@@ -211,6 +211,9 @@ function launch_compute_velocities!(model)
     return nothing
 end
 
+# Fields an advection scheme stores once per tendency evaluation rather than recomputing at every read
+update_advection_auxiliaries!(scheme, grid, velocities) = nothing
+
 function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
     grid = model.grid
     arch = grid.architecture
@@ -242,6 +245,8 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
                    model.microphysics,
                    model.microphysical_fields,
                    model.thermodynamic_constants)
+
+    update_advection_auxiliaries!(model.advection.momentum, grid, model.velocities)
 
     u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
     launch!(arch, grid, u_parameters, compute_x_momentum_tendency!, Gρu, grid, u_args)
