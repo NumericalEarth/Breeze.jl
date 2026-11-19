@@ -12,9 +12,11 @@ using Breeze.RoundingTreatments: rounding_error
 
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
 using Oceananigans.Fields: compute!
-using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
+using Oceananigans.AbstractOperations: KernelFunctionOperation
+using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ, FluxFormAdvection, WENO, BoundsPreservation
+using Oceananigans.Grids: Center
 using Oceananigans.Grids: topology, Periodic, Flat
-using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
+using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, Vᶜᶜᶜ, Δzᶜᶜᶠ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, δxᶜᵃᵃ, δyᵃᶜᵃ
 using Oceananigans.Utils: launch!, KernelParameters, sum_of_velocities, AdaptiveVerticallyImplicitDiscretization
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
@@ -661,6 +663,8 @@ function stage_tendency_split(ts, model, name, θ_name, C)
     isnothing(direction) && return tendency_split(name, θ_name, C)
     return momentum_tendency_split(ts.step_start, ts.substepper, model, direction)
 end
+
+const BoundsPreservingAdaptiveImplicitWENO = WENO{<:Any, <:Any, <:Any, <:AdaptiveVerticallyImplicitDiscretization, <:BoundsPreservation}
 
 momentum_tendency_split(::Nothing, substepper, model, direction) = SlowTendencySplit()
 momentum_tendency_split(step_start, substepper, model, direction) =
@@ -1484,8 +1488,124 @@ end
 ##### only where the vertical advection is fully explicit.
 #####
 
-prepare_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, model) =
+function prepare_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, model)
+    # Before the stage's mass flux is formed: it and the build take the explicit fraction this sets.
+    limit_explicit_scalar_transport!(ts.transport_mass_fluxes, ts, model)
     combine_scalar_mass_fluxes!(ts.transport_mass_fluxes, ts, model)
+    return nothing
+end
+
+#####
+##### The Courant number of everything that transports a scalar explicitly
+#####
+##### A bounds-preserving reconstruction keeps a species within its bounds over a forward-Euler step
+##### when the Courant numbers of the three directions sum to no more than its `maximum_courant_number`
+##### ω̂₁. Adaptive implicit vertical advection limits the Courant number of one part of that transport
+##### to its `cfl`: the explicit fraction s of the vertical velocity. The rest is not limited:
+#####
+#####   - the horizontal mass fluxes, of the stage and of its correction;
+#####   - the vertical mass flux of the stage's correction Rᵢ = Σⱼ Wᵢⱼ Fⱼ, which the operator adds to the
+#####     explicit fraction as it is (`MassConsistentVelocity`): the part of the earlier stages, known
+#####     before the stage's own mass flux is formed, and Wᵢᵢ times the stage's own explicit mass flux.
+#####
+##### With those, a cell's outflow over the forward-Euler interval Δt / C can exceed what the
+##### reconstruction guarantees although the explicit fraction respects its `cfl`: rain falling at the
+##### limit, in air that the microphysics has set moving, then leaves a cell negative before any sink is
+##### budgeted. The explicit fraction is therefore sized so that, in every cell,
+#####
+#####     (1 + |Wᵢᵢ|) r cfl′ + λˣ + λʸ + λᴿ ≤ ω̂₁
+#####
+##### with λ the mass Courant numbers Δt/C |flux| / (ρ V) of the fluxes that are not limited, taken at
+##### the larger of a cell's two faces, and r = ρᶠ Δzᶠ / (ρᶜ Δzᶜ) what a face's velocity Courant number
+##### is as a mass Courant number of the cell. The smallest cfl′ over the grid replaces `cfl` where it is
+##### smaller, by lengthening the interval the explicit fraction is sized for, which the explicit and
+##### the implicit part read alike, so the two still sum to the whole velocity.
+#####
+##### Where the fluxes that are not limited exceed ω̂₁ alone nothing of the vertical velocity is left
+##### explicit, and the bound is not guaranteed.
+#####
+
+# The largest `cfl` that keeps the cell's summed mass Courant number within `ω̂₁` (see above).
+@inline function explicit_courant_allowance(i, j, k, grid, A, wᴬ, wᵢ, advection, ρ, U, τ, ω̂₁)
+    @inbounds ρV = ρ[i, j, k] * Vᶜᶜᶜ(i, j, k, grid)
+    λˣ = max(unlimited_mass_flux(i, j, k, grid, Val(:x), A, wᴬ, wᵢ, advection, ρ, U),
+             unlimited_mass_flux(i + 1, j, k, grid, Val(:x), A, wᴬ, wᵢ, advection, ρ, U))
+    λʸ = max(unlimited_mass_flux(i, j, k, grid, Val(:y), A, wᴬ, wᵢ, advection, ρ, U),
+             unlimited_mass_flux(i, j + 1, k, grid, Val(:y), A, wᴬ, wᵢ, advection, ρ, U))
+    λᴿ = max(unlimited_mass_flux(i, j, k, grid, Val(:z), A, wᴬ, wᵢ, advection, ρ, U),
+             unlimited_mass_flux(i, j, k + 1, grid, Val(:z), A, wᴬ, wᵢ, advection, ρ, U))
+    r = max(limited_mass_flux_per_courant(i, j, k, grid, ρ), limited_mass_flux_per_courant(i, j, k + 1, grid, ρ))
+    return (ω̂₁ * ρV - τ * (λˣ + λʸ + λᴿ)) / ((1 + abs(wᵢ)) * r)
+end
+
+# The magnitude of the mass flux through a face that the explicit fraction does not limit.
+@inline unlimited_mass_flux(i, j, k, grid, direction::Union{Val{:x}, Val{:y}}, A, wᴬ, wᵢ, advection, ρ, U) =
+    abs(wᴬ * earlier_mass_flux(i, j, k, A, direction) + (1 + wᵢ) * scalar_mass_flux(i, j, k, grid, direction, advection, ρ, U))
+
+@inline unlimited_mass_flux(i, j, k, grid, direction::Val{:z}, A, wᴬ, wᵢ, advection, ρ, U) =
+    abs(wᴬ * earlier_mass_flux(i, j, k, A, direction))
+
+@inline earlier_mass_flux(i, j, k, ::Nothing, ::Val) = false
+@inline earlier_mass_flux(i, j, k, A::NamedTuple, ::Val{:x}) = @inbounds A.u[i, j, k]
+@inline earlier_mass_flux(i, j, k, A::NamedTuple, ::Val{:y}) = @inbounds A.v[i, j, k]
+@inline earlier_mass_flux(i, j, k, A::NamedTuple, ::Val{:z}) = @inbounds A.w[i, j, k]
+
+# The mass a vertical velocity at unit Courant number of its face carries through it over the interval.
+@inline limited_mass_flux_per_courant(i, j, k, grid, ρ) =
+    Azᶜᶜᶠ(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ρ) * Δzᶜᶜᶠ(i, j, k, grid)
+
+# What stage i's correction holds of the earlier stages before the stage's own mass flux is added, and
+# its weight: nothing in stage 1, W₂₁ F₁ in stage 2 (`SecondStageCorrectionMassFlux`), the sum kept for
+# the stage after that (`combine_scalar_mass_fluxes!`).
+function earlier_correction_mass_fluxes(correction, i, FT)
+    i == 1 && return nothing, zero(FT), zero(FT)
+    (; weights, mass_fluxes) = correction
+    i == 2 && return mass_fluxes[1], convert(FT, weights[2, 1]), convert(FT, weights[2, 2])
+    return mass_fluxes[i - 2], one(FT), convert(FT, weights[i, i])
+end
+
+earlier_correction_mass_fluxes(::Nothing, i, FT) = nothing, zero(FT), zero(FT)
+
+function limit_explicit_scalar_transport!(correction, ts, model)
+    ts.tableau.strong_stability_coefficient > 0 || return nothing
+    grid = model.grid
+    FT = eltype(grid)
+    advection = model.advection
+    θ_scheme = field_advection_scheme(advection, thermodynamic_density_name(model.formulation))
+    τ = max(AtmosphereModels.stage_time_step(ts, model.clock), Oceananigans.Advection.adaptive_advection_timestep(ts, model.clock))
+    isfinite(τ) || return nothing
+
+    schemes = []
+    for name in scalar_prognostic_names(model)
+        scheme = field_advection_scheme(advection, name)
+        (scheme === advection.momentum || scheme === θ_scheme) && continue
+        limited = limited_vertical_scheme(scheme)
+        isnothing(limited) || any(s -> s === limited, schemes) || push!(schemes, limited)
+    end
+
+    isempty(schemes) && return nothing
+
+    ω̂₁ = convert(FT, minimum(scheme.bounds.maximum_courant_number for scheme in schemes))
+    A, wᴬ, wᵢ = earlier_correction_mass_fluxes(correction, ts.stage[], FT)
+    flux = scalar_mass_flux_arguments(model)
+    allowance = KernelFunctionOperation{Center, Center, Center}(explicit_courant_allowance, grid, A, wᴬ, wᵢ, flux.advection, flux.ρ, flux.U,
+                                                                 convert(FT, τ), ω̂₁)
+    cfl′ = minimum(allowance)
+
+    for scheme in schemes
+        cfl = OceananigansTimeSteppers.time_discretization(scheme).cfl
+        # No less than a millionth of the limit is left explicit: the interval stays finite
+        shortening = max(min(cfl′ / cfl, one(cfl′)), convert(FT, 1e-6))
+        OceananigansTimeSteppers.time_discretization(scheme).Δt[] = τ / shortening
+    end
+
+    return nothing
+end
+
+# The vertical scheme whose explicit fraction is limited for a bound: bounds-preserving and adaptively implicit.
+limited_vertical_scheme(scheme) = nothing
+limited_vertical_scheme(scheme::FluxFormAdvection) = limited_vertical_scheme(scheme.z)
+limited_vertical_scheme(scheme::BoundsPreservingAdaptiveImplicitWENO) = scheme
 
 combine_scalar_mass_fluxes!(::Nothing, ts, model) = nothing
 

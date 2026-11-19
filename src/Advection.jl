@@ -208,13 +208,22 @@ end
     c₋ᴸ = _biased_interpolate_zᵃᵃᶠ(i, j, k,   grid, advection, LeftBias,  c)
     c₋ᴿ = _biased_interpolate_zᵃᵃᶠ(i, j, k,   grid, advection, RightBias, c)
 
-    c₊ᴸ = rescaled_reconstruction(c₊ᴸ, i, j, k,   grid, θ, c)
-    c₊ᴿ = rescaled_reconstruction(c₊ᴿ, i, j, k+1, grid, θ, c)
-    c₋ᴸ = rescaled_reconstruction(c₋ᴸ, i, j, k-1, grid, θ, c)
-    c₋ᴿ = rescaled_reconstruction(c₋ᴿ, i, j, k,   grid, θ, c)
+    c₊ᴸ = bounded_face_value(advection, rescaled_reconstruction(c₊ᴸ, i, j, k,   grid, θ, c))
+    c₊ᴿ = bounded_face_value(advection, rescaled_reconstruction(c₊ᴿ, i, j, k+1, grid, θ, c))
+    c₋ᴸ = bounded_face_value(advection, rescaled_reconstruction(c₋ᴸ, i, j, k-1, grid, θ, c))
+    c₋ᴿ = bounded_face_value(advection, rescaled_reconstruction(c₋ᴿ, i, j, k,   grid, θ, c))
 
     return c₋ᴸ, c₋ᴿ, c₊ᴸ, c₊ᴿ
 end
+
+# The limited value θ (ĉ - c) + c lies within the bounds in exact arithmetic. In floating point it
+# can land a unit in the last place of c outside them where ĉ is far outside (θ ≪ 1), and a wind
+# then carries it into an empty neighbour. Bounding the face value before the flux is formed keeps
+# the flux single-valued (it depends on the donor cell alone), hence conservative.
+#
+# TODO: the same clamp belongs in Oceananigans' `bounded_tracer_flux_divergence_{x,y,z}` (patched on
+# the local 0.118.1 fork, branch glw/perf4-bounded-face-value); once released, import it from there.
+@inline bounded_face_value(advection, ĉ) = clamp(ĉ, advection.bounds.minimum_value, advection.bounds.maximum_value)
 
 #####
 ##### Advection-consistent surface flux
