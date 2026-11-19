@@ -207,7 +207,8 @@ function height_coordinate_warm_rain_column_physics!(model, ledger; Δt, substep
                     part(μ.qᵛ, r), part(μ.qˡ, r), part(μ.qᶜˡ, r), constants, pˢᵗ, κ, δt)
         end
 
-        update_state!(model; compute_tendencies=false)
+        # The sedimentation reads its own column only: the state is diagnosed without halos (D225)
+        AM.compute_column_thermodynamic_state!(model)
 
         for r in each_region
             sedimentation || continue
@@ -219,7 +220,7 @@ function height_coordinate_warm_rain_column_physics!(model, ledger; Δt, substep
                     constants, pˢᵗ, κ, g, δt)
         end
 
-        update_state!(model; compute_tendencies = n == substeps)
+        n == substeps ? update_state!(model) : AM.compute_column_thermodynamic_state!(model)
     end
 
     return nothing

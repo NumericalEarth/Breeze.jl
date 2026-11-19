@@ -336,6 +336,30 @@ function compute_extended_closure_fields!(closure_fields::Tuple, closures::Tuple
 end
 
 function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
+    launch_auxiliary_thermodynamic_variables!(model)
+
+    fill_halo_regions!(model.temperature)
+    fill_halo_regions!(model.microphysical_fields, boundary_condition_args(model)...)
+    fill_halo_regions!(model.formulation)
+
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Diagnose the total density, temperature and moisture partition of `model` in its own cells, without
+filling halos, computing velocities, closures, forcings or tendencies. For column physics that reads
+nothing beyond its own column between two of its substeps; a full `update_state!` must follow
+before the state is used by anything else.
+"""
+function compute_column_thermodynamic_state!(model::AtmosphereModel)
+    compute_total_density!(model)
+    launch_auxiliary_thermodynamic_variables!(model)
+    return nothing
+end
+
+function launch_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
     grid = model.grid
     arch = grid.architecture
 
@@ -350,10 +374,6 @@ function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
                               model.microphysics,
                               model.microphysical_fields,
                               model.moisture_density)
-
-    fill_halo_regions!(model.temperature)
-    fill_halo_regions!(model.microphysical_fields, boundary_condition_args(model)...)
-    fill_halo_regions!(model.formulation)
 
     return nothing
 end
