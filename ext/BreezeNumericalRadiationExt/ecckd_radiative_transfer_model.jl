@@ -38,8 +38,14 @@ struct EcCKDShortwave{M, C, W, S}
     solar_constant :: S
 end
 
-# Dispatch on `atmospheric_state::ColumnWorkspace`, disjoint from RRTMGP's `AtmosphericState`.
+# Dispatch on `atmospheric_state::ColumnWorkspace`: strictly more specific than the RRTMGP
+# clear-sky model (slot 4 `BackgroundAtmosphere`) and disjoint from its all-sky model.
 const EcCKDRadiativeTransferModel = RadiativeTransferModel{<:Any, <:Any, <:Any, <:BackgroundAtmosphere, <:ColumnWorkspace}
+
+# The interface pressures of the column state are read with `AtmosphereModels.level_pressure` from
+# the dynamics that carry them (see `grid_interface_pressure`). The method is explicit because the
+# type is also a `RadiativeTransferModel` with a `BackgroundAtmosphere`, like the RRTMGP models.
+AtmosphereModels.uses_level_pressure(::EcCKDRadiativeTransferModel) = true
 
 # The gases of the column optics, in the order of the ecCKD tables: dry air (N₂, O₂ and the trace
 # gases the tables fold into it), the two spatially varying gases, and the well-mixed gases of
@@ -269,9 +275,7 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                   liquid_effective_radius,
                                   ice_effective_radius,
                                   column_batches,
-                                  schedule,
-                                  approximate_radiation_updates(grid, schedule, solar_position, surface_radiation),
-                                  radiation_cache_validity(grid))
+                                  schedule)
 end
 
 number_of_longwave_g_points(rtm::EcCKDRadiativeTransferModel) = length(rtm.longwave_solver.weights)
