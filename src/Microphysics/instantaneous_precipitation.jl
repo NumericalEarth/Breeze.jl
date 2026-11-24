@@ -73,13 +73,20 @@ AtmosphereModels.ice_mass_fraction(::IP, model) = nothing
 @inline AtmosphereModels.microphysical_tendency(::IP, name, ρ, ℳ, 𝒰, constants) = zero(ρ)
 
 # Diagnostic vapor + a precipitation-rate field (kg m⁻³ s⁻¹ of condensed/removed water).
+# The liquid and ice mass fractions of the condensate that formed in the last step, before its
+# removal, are kept for radiation (`radiative_moisture_fractions`); nothing else reads them.
 AtmosphereModels.materialize_microphysical_fields(::IP, grid, bcs) =
-    (; qᵛ = CenterField(grid), precipitation_rate = CenterField(grid))
+    (; qᵛ = CenterField(grid), precipitation_rate = CenterField(grid),
+       radiative_cloud_liquid = CenterField(grid), radiative_cloud_ice = CenterField(grid))
 
 # Prognostic vapor only; no stored condensate (all moisture is vapor between steps).
 @inline function AtmosphereModels.grid_moisture_fractions(i, j, k, grid, ::IP, ρ, qᵛ, μ)
     return MoistureMassFractions(qᵛ)
 end
+
+# Radiation sees the condensate removed in the last step: the state holds none between steps
+@inline AtmosphereModels.radiative_moisture_fractions(i, j, k, grid, ::IP, ρ, qᵛ, μ) =
+    @inbounds MoistureMassFractions(qᵛ, μ.radiative_cloud_liquid[i, j, k], μ.radiative_cloud_ice[i, j, k])
 
 @inline function AtmosphereModels.update_microphysical_fields!(μ, i, j, k, grid, ::IP, ρ, 𝒰, constants)
     @inbounds μ.qᵛ[i, j, k] = 𝒰.moisture_mass_fractions.vapor
@@ -208,5 +215,10 @@ end
         # The rate of this step, zero where nothing condensed: a cell that has stopped condensing must not
         # keep reporting the rate of an earlier step (the kernel runs once per time step).
         μ.precipitation_rate[i, j, k] = precipitation_rate
+        condensed_fraction = condensed_water_density / ρ
+        condensate = q.liquid + q.ice
+        ice_fraction = ifelse(condensate > 0, q.ice / max(condensate, eps(condensate)), zero(condensate))
+        μ.radiative_cloud_liquid[i, j, k] = condensed_fraction * (1 - ice_fraction)
+        μ.radiative_cloud_ice[i, j, k] = condensed_fraction * ice_fraction
     end
 end
