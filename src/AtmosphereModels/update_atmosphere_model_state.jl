@@ -5,7 +5,7 @@ using Oceananigans.Advection: update_advection!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
                                        update_boundary_conditions!
 using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
-                          TwoSided, Connected
+                          TwoSided, Connected, inactive_node
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
@@ -167,14 +167,18 @@ function compute_velocities!(model::AtmosphereModel)
     fill_halo_regions!(density, boundary_condition_args(model)...)
     fill_halo_regions!(model.momentum, boundary_condition_args(model)...)
 
-    # Each component over its own interior, `size(velocity)`: N+1 along its face direction when
-    # Bounded (the boundary face), N elsewhere. Computed one point further, a component divides by
-    # density halo values that are not set, and the NaN left there survives the halo fill below.
-    (; u, v, w) = model.velocities
-    (; ρu, ρv, ρw) = model.momentum
-    launch!(arch, grid, size(u), _compute_velocity!, u, ρu, grid, ℑxᶠᵃᵃ, density)
-    launch!(arch, grid, size(v), _compute_velocity!, v, ρv, grid, ℑyᵃᶠᵃ, density)
-    launch!(arch, grid, size(w), _compute_velocity!, w, ρw, grid, ℑzᵃᵃᶠ, density)
+    # Per-dim launch size from `Base.length(::Face, ::AbstractTopology, N)`:
+    # N+1 for Bounded (covers the boundary face), N for Periodic (halo refilled by
+    # the trailing `fill_halo_regions!(model.velocities)`), N for Flat.
+    Nx, Ny, Nz = size(grid)
+    TX, TY, TZ = topology(grid)
+    launch!(arch, grid, KernelParameters(1:length(Face(), TX(), Nx),
+                                         1:length(Face(), TY(), Ny),
+                                         1:length(Face(), TZ(), Nz)),
+            _compute_velocities!,
+            model.velocities.u, model.velocities.v, model.velocities.w,
+            model.momentum.ρu,   model.momentum.ρv,   model.momentum.ρw,
+            grid, model.dynamics)
 
     foreach(mask_immersed_field!, model.velocities)
     fill_halo_regions!(model.velocities)
@@ -321,9 +325,15 @@ function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
     return nothing
 end
 
-@kernel function _compute_velocity!(velocity, momentum, grid, ℑρ, ρ)
+# The launch covers N+1 in every Bounded direction, so each component also reaches one point past
+# its interior where it sits at cell centers. That point is inactive and its density is not set:
+# the component is zero there, not the NaN its division would give.
+@kernel function _compute_velocities!(u, v, w, ρu, ρv, ρw, grid, dynamics)
     i, j, k = @index(Global, NTuple)
-    @inbounds velocity[i, j, k] = momentum[i, j, k] / ℑρ(i, j, k, grid, ρ)
+    ρ = continuity_density(dynamics)
+    @inbounds u[i, j, k] = ifelse(inactive_node(i, j, k, grid, Face(), Center(), Center()), zero(eltype(u)), ρu[i, j, k] / ℑxᶠᵃᵃ(i, j, k, grid, ρ))
+    @inbounds v[i, j, k] = ifelse(inactive_node(i, j, k, grid, Center(), Face(), Center()), zero(eltype(v)), ρv[i, j, k] / ℑyᵃᶠᵃ(i, j, k, grid, ρ))
+    @inbounds w[i, j, k] = ifelse(inactive_node(i, j, k, grid, Center(), Center(), Face()), zero(eltype(w)), ρw[i, j, k] / ℑzᵃᵃᶠ(i, j, k, grid, ρ))
 end
 
 @kernel function _compute_auxiliary_thermodynamic_variables!(temperature,
