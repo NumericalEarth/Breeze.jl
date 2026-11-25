@@ -16,7 +16,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, Surface
                                ConstantRadiusParticles, AbstractSolarPosition, ApparentSolarPosition,
                                materialize_background_atmosphere, materialize_surface_property,
                                validate_surface_fractions, constant_field_property, resolve_surface_albedos,
-                               maybe_infer_solar_position, initialize_cos_zenith!,
+                               maybe_infer_solar_position, initialize_cos_zenith!, solar_irradiance_factor,
                                column_index, show_radiation_summary,
                                approximate_radiation_updates, solves_longwave_response,
                                perturbed_surface_temperature, surface_temperature_bounds,
