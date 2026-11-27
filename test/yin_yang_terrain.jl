@@ -166,7 +166,7 @@ end
             end
             fill_halo_regions!(p)
             h̃ = Breeze.TerrainFollowingDiscretization.donor_terrain(test_grid, Center(), Center())
-            worst = 0.0; within_bound = true
+            worst = 0.0; within_bound = true; extrapolated = 0
             for r in 1:2
                 panel = getregion(test_grid, r); f = panel.z.formulation; Nx, Ny, Nz = size(panel); Hx = halo_size(panel)[1]
                 for j in 1:Ny, i in (2-Hx:0..., Nx+1:Nx+Hx-1...), k in 1:Nz-1
@@ -175,17 +175,19 @@ end
                     z̃ = rₖ + getregion(h̃, r)[i, j, 1] * Breeze.TerrainFollowingDiscretization.seam_decay(rₖ, k, Center(), f)
                     δ = abs(z - z̃)
                     Δz = znode(i, j, k + 1, panel, Center(), Center(), Center()) - z
-                    δ < Δz || continue
+                    δ < Δz || (extrapolated += 1; continue)
                     error = abs(getregion(p, r)[i, j, k] - exponential(z))
                     bound = 1.2 * exponential(z) / Hₚ^2 * δ * (Δz - δ) / 2
                     within_bound &= error <= bound + 1e-9
                     worst = max(worst, error)
                 end
             end
-            return worst, within_bound
+            return worst, within_bound, extrapolated
         end
-        coarse, coarse_bounded = corrected_exponential_error(grid)
-        fine, fine_bounded = corrected_exponential_error(terrain_yin_yang_grid(; Nz=16))
+        coarse, coarse_bounded, coarse_extrapolated = corrected_exponential_error(grid)
+        fine, fine_bounded, fine_extrapolated = corrected_exponential_error(terrain_yin_yang_grid(; Nz=16))
+        @test coarse_extrapolated == 0 # no halo cell is shifted by a whole layer (no extrapolation is left untested)
+        @test fine_extrapolated == 0
         @test coarse_bounded
         @test fine_bounded
         @test 1.6 < coarse / fine < 2.5
