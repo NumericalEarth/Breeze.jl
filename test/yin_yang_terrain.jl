@@ -123,10 +123,11 @@ end
     end
 
     @testset "Seam halos hold a hydrostatic pressure at the receiver's physical heights" begin
-        # p(z) = p₀ exp(-z/H): in the halo columns over the seam mountain the constant-r fill errs by about ∂p/∂z (h - h̃) b;
-        # the physical-height correction must remove that error to interpolation accuracy.
-        p₀, Hₚ = 1e5, 8000.0
-        hydrostatic(z) = p₀ * exp(-z / Hₚ)
+        # A pressure linear in height (constant density): in the halo columns over the seam mountain the constant-r fill errs by
+        # ∂p/∂z (h - h̃) b, and the correction, linear in z, must remove that error to rounding. (An exponential profile would
+        # leave the linear interpolation error p″ δ (Δz - δ) / 2 of this coarse test grid, which is not what is tested here.)
+        p₀, ρg = 1e5, 2.5
+        hydrostatic(z) = p₀ - ρg * z
         errors = Dict{Bool, Float64}()
         for corrected in (false, true)
             Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = corrected
@@ -147,7 +148,8 @@ end
             errors[corrected] = worst
         end
         Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = true
-        @test errors[true] < errors[false] / 10
+        @test errors[false] > 1      # the constant-r fill is off by more than 1 Pa over the seam mountain
+        @test errors[true] < 1e-6    # the physical-height halos are exact for a pressure linear in height
     end
 
     @testset "Moist rest is held over flat terrain and nearly held over a seam mountain" begin
