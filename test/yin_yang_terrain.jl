@@ -11,7 +11,7 @@ using Breeze.TerrainFollowingDiscretization: materialize_terrain_with_halos!, SL
 using Oceananigans
 using Oceananigans.Grids: znode, halo_size
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Oceananigans.MultiRegion: YinYangGrid
+using Oceananigans.MultiRegion: YinYangGrid, MultiRegion
 using Oceananigans.Units
 using Oceananigans.Utils: getregion
 using Test
@@ -151,52 +151,89 @@ end
         @test errors[false] > 1      # the constant-r fill is off by more than 1 Pa over the seam mountain
         @test errors[true] < 1e-6    # the physical-height halos are exact for a pressure linear in height
 
-        # A realistic exponential profile: the corrected halo error is bounded, cell by cell, by the linear interpolation error
-        # 1.2 p″ |δ| (Δz - |δ|) / 2 of the shift δ = z - z̃ between the receiver height and the donor height in a layer Δz,
-        # and it falls by about 2× when Δz is halved (it is proportional to δ Δz for small δ).
+        # A realistic exponential profile. The constant-r fill puts Σ w p(z_d) in a halo cell, with z_d the donor heights at
+        # level k and w the table weights; with z̃ = Σ w z_d, Taylor expansion about z̃ gives Σ w p(z_d) = p(z̃) + ½ p″ Σ w (z_d - z̃)²,
+        # the horizontal mixing error, independent of Δz. The correction then interpolates the column linearly in z from z̃ to the
+        # receiver height z = z̃ + δ, adding at most the linear interpolation error p″ |δ| (Δz - |δ|) / 2 of a layer Δz. So, per cell,
+        #     |error| ≤ 1.2 [½ p″ Σ |w| (z_d - z̃)² + p″ |δ| (Δz - |δ|) / 2],
+        # and the vertical part alone, measured on halo columns set to exactly p(z̃), must halve when Δz is halved.
         Hₚ = 8000.0
         exponential(z) = 1e5 * exp(-z / Hₚ)
-        function corrected_exponential_error(test_grid)
-            Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = true
-            p = CenterField(test_grid)
-            for r in 1:2
-                panel = getregion(test_grid, r)
-                interior(getregion(p, r)) .= [exponential(znode(i, j, k, panel, Center(), Center(), Center()))
-                                              for i in 1:size(panel, 1), j in 1:size(panel, 2), k in 1:size(panel, 3)]
-            end
-            fill_halo_regions!(p)
-            h̃ = Breeze.TerrainFollowingDiscretization.donor_terrain(test_grid, Center(), Center())
-            worst = 0.0; within_bound = true; extrapolated = 0
-            for r in 1:2
-                panel = getregion(test_grid, r); f = panel.z.formulation; Nx, Ny, Nz = size(panel); Hx = halo_size(panel)[1]
-                for j in 1:Ny, i in (2-Hx:0..., Nx+1:Nx+Hx-1...), k in 1:Nz-1
-                    z = znode(i, j, k, panel, Center(), Center(), Center())
-                    rₖ = Oceananigans.Grids.rnode(k, panel, Center())
-                    z̃ = rₖ + getregion(h̃, r)[i, j, 1] * Breeze.TerrainFollowingDiscretization.seam_decay(rₖ, k, Center(), f)
-                    δ = abs(z - z̃)
-                    Δz = znode(i, j, k + 1, panel, Center(), Center(), Center()) - z
-                    δ < Δz || (extrapolated += 1; continue)
-                    error = abs(getregion(p, r)[i, j, k] - exponential(z))
-                    bound = 1.2 * exponential(z) / Hₚ^2 * δ * (Δz - δ) / 2
-                    within_bound &= error <= bound + 1e-9
-                    worst = max(worst, error)
-                end
-            end
-            return worst, within_bound, extrapolated
+        TFD = Breeze.TerrainFollowingDiscretization
+        set_exponential!(f, test_grid) = for r in 1:2
+            panel = getregion(test_grid, r)
+            interior(getregion(f, r)) .= [exponential(znode(i, j, k, panel, Center(), Center(), Center()))
+                                          for i in 1:size(panel, 1), j in 1:size(panel, 2), k in 1:size(panel, 3)]
         end
-        coarse, coarse_bounded, coarse_extrapolated = corrected_exponential_error(grid)
-        fine, fine_bounded, fine_extrapolated = corrected_exponential_error(terrain_yin_yang_grid(; Nz=16))
+        # receiver n of panel r at level k: (z, z̃, Σ |w| (z_d - z̃)², Δz)
+        function halo_geometry(test_grid, table, r, n, k)
+            panel = getregion(test_grid, r); donor_grid = getregion(test_grid, 3 - r)
+            i, j = table.receivers.i[n], table.receivers.j[n]; i₀, j₀ = table.donors.i[n], table.donors.j[n]
+            S = size(table.weights.x, 2)
+            w(a, b) = table.weights.x[n, a] * table.weights.y[n, b]
+            z_d(a, b) = znode(i₀ + a - 1, j₀ + b - 1, k, donor_grid, Center(), Center(), Center())
+            z̃ = sum(w(a, b) * z_d(a, b) for a in 1:S, b in 1:S)
+            spread = sum(abs(w(a, b)) * (z_d(a, b) - z̃)^2 for a in 1:S, b in 1:S)
+            z = znode(i, j, k, panel, Center(), Center(), Center())
+            Δz = znode(i, j, k + 1, panel, Center(), Center(), Center()) - z
+            return z, z̃, spread, Δz, i, j
+        end
+        Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = true
+        function exponential_bound_holds(test_grid)
+            p = CenterField(test_grid); set_exponential!(p, test_grid); fill_halo_regions!(p)
+            table = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(test_grid), Center(), Center())
+            holds = true; extrapolated = 0
+            for r in 1:2, n in 1:length(table), k in 1:size(test_grid, 3) - 1
+                z, z̃, spread, Δz, i, j = halo_geometry(test_grid, table, r, n, k)
+                panel = getregion(test_grid, r); Hx, Hy = halo_size(panel)[1:2]
+                outer_ring = (i == 1 - Hx) | (i == size(panel, 1) + Hx) | (j == 1 - Hy) | (j == size(panel, 2) + Hy)
+                outer_ring && continue   # the correction skips the outermost halo ring   # interior points of the table, if any
+                δ = abs(z - z̃)
+                δ < Δz || (extrapolated += 1; continue)
+                p″ = exponential(z) / Hₚ^2
+                bound = 1.2 * (p″ * spread / 2 + p″ * δ * (Δz - δ) / 2)
+                holds &= abs(getregion(p, r)[i, j, k] - exponential(z)) <= bound + 1e-9
+            end
+            return holds, extrapolated
+        end
+        # the vertical part alone: halo columns set to p(z̃) (no mixing), then corrected
+        function vertical_part(test_grid)
+            p = CenterField(test_grid); set_exponential!(p, test_grid); fill_halo_regions!(p)
+            table = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(test_grid), Center(), Center())
+            Nz = size(test_grid, 3)
+            for r in 1:2, n in 1:length(table), k in 1:Nz
+                z, z̃, _, _, i, j = halo_geometry(test_grid, table, r, n, min(k, Nz - 1))
+                k == Nz && (z̃ = Oceananigans.Grids.rnode(k, getregion(test_grid, r), Center()) +
+                                (z̃ - Oceananigans.Grids.rnode(Nz - 1, getregion(test_grid, r), Center())))   # top level: same shift
+                getregion(p, r)[i, j, k] = exponential(z̃)
+            end
+            TFD.correct_seam_halos!(p)
+            worst = 0.0
+            for r in 1:2, n in 1:length(table), k in 1:Nz - 1
+                z, _, _, _, i, j = halo_geometry(test_grid, table, r, n, k)
+                panel = getregion(test_grid, r); Hx, Hy = halo_size(panel)[1:2]
+                outer_ring = (i == 1 - Hx) | (i == size(panel, 1) + Hx) | (j == 1 - Hy) | (j == size(panel, 2) + Hy)
+                outer_ring && continue   # the correction skips the outermost halo ring
+                worst = max(worst, abs(getregion(p, r)[i, j, k] - exponential(z)))
+            end
+            return worst
+        end
+        coarse_bounded, coarse_extrapolated = exponential_bound_holds(grid)
+        fine_grid = terrain_yin_yang_grid(; Nz=16)
+        fine_bounded, fine_extrapolated = exponential_bound_holds(fine_grid)
+        @test coarse_bounded
+        @test fine_bounded
         @test coarse_extrapolated == 0 # no halo cell is shifted by a whole layer (no extrapolation is left untested)
         @test fine_extrapolated == 0
+        coarse_vertical, fine_vertical = vertical_part(grid), vertical_part(fine_grid)
+        @info "seam vertical interpolation error" coarse_vertical fine_vertical
+        @test 1.6 < coarse_vertical / fine_vertical < 2.5
         # per donor column: columns whose ground is above the receiver height are dropped, never used extrapolated
         for test_grid in (grid, terrain_yin_yang_grid(; Nz=16))
             census = Breeze.TerrainFollowingDiscretization.seam_stencil_census(test_grid)
             @info "seam stencil census" census
             @test census.extrapolated_receiver_levels == 0
         end
-        @test coarse_bounded
-        @test fine_bounded
-        @test 1.6 < coarse / fine < 2.5
     end
 
     @testset "Moist rest is held over flat terrain and nearly held over a seam mountain" begin
