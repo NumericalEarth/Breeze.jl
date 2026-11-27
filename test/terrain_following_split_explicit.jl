@@ -614,7 +614,8 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
             zᵢ₋₁ = znode(i - 1, j, k, grid, Center(), Center(), Center())
             Δx = xnode(i, j, k, grid, Center(), Center(), Center()) - xnode(i - 1, j, k, grid, Center(), Center(), Center())
             hand_difference = α * (zᵢ - zᵢ₋₁) / Δx
-            @test δxᶠᶜᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) ≈ hand_difference rtol = 1e-12
+            # The two differences round α zᵢ and α (zᵢ - zᵢ₋₁) separately: equal to a few ulps of ϕ.
+            @test δxᶠᶜᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) ≈ hand_difference atol = 8 * eps(ϕ_scale) / Δx
             largest_hand_difference = max(largest_hand_difference, abs(hand_difference))
             @test abs(∂xᶠᶜᶜ(i, j, k, grid, ϕ)) < 1e-12 * ϕ_scale / Δx
             @test abs(∂xTᶠᶜᶜ(i, j, k, grid, ϕ)) < 1e-12 * ϕ_scale / Δx
