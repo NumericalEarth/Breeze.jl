@@ -106,7 +106,7 @@ function horizontal_mean_profile(field)
 
     φ̂ = CenterField(grid)
     contributions = CenterField(grid)
-    launch!(arch, grid, :xy, _interpolate_columns_to_heights!, φ̂, contributions, field, z̄, grid, Nz)
+    @apply_regionally launch!(arch, grid, :xy, _interpolate_columns_to_heights!, φ̂, contributions, field, z̄, grid, Nz)
 
     φ_sum = Field{Nothing, Nothing, Center}(grid)
     contribution_sum = Field{Nothing, Nothing, Center}(grid)
@@ -168,7 +168,7 @@ function compute_contravariant_velocity!(model::TerrainCompressibleModel)
     w̃ = dynamics.contravariant_vertical_velocity
     ρw̃ = dynamics.contravariant_vertical_momentum
 
-    launch!(arch, grid, :xyz,
+    @apply_regionally launch!(arch, grid, :xyz,
             _compute_contravariant_velocity!,
             w̃, ρw̃,
             grid, model.momentum, dynamics.dry_density)
@@ -269,7 +269,7 @@ function initialize_vertical_momentum_perturbation!(substepper, model::TerrainCo
                                                     residual = nothing)
     grid = model.grid
     arch = architecture(grid)
-    launch!(arch, grid, :xyz, _initialize_terrain_vertical_momentum_perturbation!,
+    @apply_regionally launch!(arch, grid, :xyz, _initialize_terrain_vertical_momentum_perturbation!,
             substepper.momentum_perturbation.w,
             Uᴸ_outer.ρu, Uᴸ_outer.ρv, Uᴸ_outer.ρw,
             model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
@@ -511,7 +511,7 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
     fill_halo_regions!(Gⁿ.ρu; only_local_halos=true)
     fill_halo_regions!(Gⁿ.ρv; only_local_halos=true)
 
-    launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
+    @apply_regionally launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
             substepper.slow_vertical_momentum_tendency,
             Gⁿ.ρu, Gⁿ.ρv, Gⁿ.ρw,
             dynamics.pressure,
@@ -722,7 +722,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::TerrainCompressibleM
     Gρ = model.timestepper.Gⁿ.ρᵈ
     ρw̃ = model.dynamics.contravariant_vertical_momentum
 
-    launch!(arch, grid, :xyz, _compute_terrain_density_tendency!, Gρ, grid, model.momentum, ρw̃)
+    @apply_regionally launch!(arch, grid, :xyz, _compute_terrain_density_tendency!, Gρ, grid, model.momentum, ρw̃)
 
     return nothing
 end
@@ -747,7 +747,7 @@ function compute_terrain_temperature_and_pressure!(model::TerrainCompressibleMod
     fill_halo_regions!(prognostic_fields(model.formulation))
 
     # Compute temperature and pressure (same as non-terrain CompressibleModel)
-    launch!(arch, grid, :xyz,
+    @apply_regionally launch!(arch, grid, :xyz,
             _compute_temperature_and_pressure!,
             model.temperature,
             dynamics.pressure,
@@ -854,7 +854,7 @@ function compute_column_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, 
     qᵛ = terrain_reference_vapor_field(qᵛᵣ, grid)
     θˢ, qᵛˢ = terrain_surface_reference_fields!(pˢ, grid, p₀, θᵣ, qᵛᵣ, pˢᵗ, constants)
 
-    launch!(arch, grid, :xy, _compute_terrain_reference_state!,
+    @apply_regionally launch!(arch, grid, :xy, _compute_terrain_reference_state!,
             πᵣ, pᵣ, ρᵣ, θ, qᵛ, θˢ, qᵛˢ, pˢ, grid, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g)
 
     return nothing
@@ -884,7 +884,7 @@ function terrain_surface_reference_fields!(pˢ, grid, p₀, θᵣ, qᵛᵣ, pˢ�
     arch = architecture(grid)
 
     zˢ = Field{Center, Center, Nothing}(grid)
-    launch!(arch, grid, :xy, _compute_terrain_surface_heights!, zˢ, grid)
+    @apply_regionally launch!(arch, grid, :xy, _compute_terrain_surface_heights!, zˢ, grid)
 
     heights = Array(interior(zˢ))
     θˢ_host = map(z -> evaluate_profile(θᵣ, z), heights)
