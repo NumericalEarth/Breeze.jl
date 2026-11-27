@@ -6,6 +6,7 @@ using Breeze.AtmosphereModels: transport_velocities
 using CUDA: @allowscalar
 
 using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!, compute_acoustic_substeps, compute_contravariant_velocity!, freeze_linearization_state!, δpᴸ, terrain_horizontal_linearized_pressure_gradient_correction, terrain_slope_x_ccf, terrain_slope_y_ccf, ∇ᶻp′
+using Breeze.TerrainFollowingDiscretization: chain_rule_∂zᶜᶜᶠ
 using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′,
                                     terrain_x_linearized_pressure_gradient, terrain_y_linearized_pressure_gradient,
                                     ∂xTᶠᶜᶜ, ∂yTᶜᶠᶜ, ∂zTᶜᶜᶠ, ℑzTᵃᵃᶠ, ℑxTᶜᵃᵃ, ℑyTᵃᶜᵃ
@@ -591,6 +592,36 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
     lateral_topologies = ((Periodic, Flat, Bounded), (Bounded, Flat, Bounded),
                           (Periodic, Periodic, Bounded), (Bounded, Bounded, Bounded))
 
+    # A field linear in physical height, ϕ = α z, has no horizontal gradient at constant height. In
+    # the lowest and highest cells the chain rule's vertical derivative must not read the halo
+    # (whose zero-gradient image would give ∂ϕ/∂z = 0 on the boundary face and leave half the slope
+    # term, α (z(i) - z(i-1)) / 2Δx). The computational-coordinate difference is α (z(i) - z(i-1)) / Δx
+    # by hand, from the cell-center heights, and the slope term must cancel it.
+    @testset "Chain rule at the boundary cells for a field linear in height [$topology]" for topology in lateral_topologies
+        grid = hill_grid(topology)
+        Nx, Ny, Nz = size(grid)
+        TX, TY, _ = topology
+        α = 0.01
+        ϕ = CenterField(grid)
+        set!(ϕ, (x...) -> α * x[end])
+        fill_halo_regions!(ϕ)
+        ϕ_scale = α * 5000
+
+        js = TY === Flat ? (1:1) : (1:Ny)
+        largest_hand_difference = 0.0
+        for k in (1, Nz), j in js, i in 2:Nx
+            zᵢ = znode(i, j, k, grid, Center(), Center(), Center())
+            zᵢ₋₁ = znode(i - 1, j, k, grid, Center(), Center(), Center())
+            Δx = xnode(i, j, k, grid, Center(), Center(), Center()) - xnode(i - 1, j, k, grid, Center(), Center(), Center())
+            hand_difference = α * (zᵢ - zᵢ₋₁) / Δx
+            @test δxᶠᶜᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) ≈ hand_difference rtol = 1e-12
+            largest_hand_difference = max(largest_hand_difference, abs(hand_difference))
+            @test abs(∂xᶠᶜᶜ(i, j, k, grid, ϕ)) < 1e-12 * ϕ_scale / Δx
+            @test abs(∂xTᶠᶜᶜ(i, j, k, grid, ϕ)) < 1e-12 * ϕ_scale / Δx
+        end
+        @test largest_hand_difference > 1e-4 * α   # the hill tilts the boundary cells
+    end
+
     @testset "Topology-aware terrain operators match the halo-reading ones on filled fields [$topology]" for topology in lateral_topologies
         grid = hill_grid(topology)
         Nx, Ny, Nz = size(grid)
@@ -616,9 +647,10 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
         yfaces = TY === Flat ? (1:1) : TY === Periodic ? (1:Ny) : (1:Ny+1)
         js = TY === Flat ? (1:1) : (1:Ny)
 
-        # The old slope-inside correction, written with the halo-reading operators.
-        slope_x_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_x_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
-        slope_y_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_y_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+        # The slope-inside correction, written with the halo-reading operators and the same
+        # boundary-face rule for the vertical derivative (the adjacent interior face).
+        slope_x_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_x_ccf(i, j, k, grid) * chain_rule_∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+        slope_y_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_y_ccf(i, j, k, grid) * chain_rule_∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
         inside_x(i, j, k) = δxᶠᶜᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) - ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_∂z, ρθ′, Cᴸ)
         inside_y(i, j, k) = δyᶜᶠᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid) - ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_∂z, ρθ′, Cᴸ)
 
