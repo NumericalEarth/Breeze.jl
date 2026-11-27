@@ -25,7 +25,7 @@ using Breeze.Microphysics:
     equilibrated_moisture_mass_fractions,
     rainout_state
 
-using Breeze.AtmosphereModels: microphysics_model_update!
+using Breeze.AtmosphereModels: microphysics_model_update!, precipitation_rate
 using Oceananigans.TimeSteppers: update_state!
 
 # Condensation uses the shared density-based saturation adjustment. Rain-out then removes
@@ -229,7 +229,6 @@ end
     end
 
     @testset "the ice share of the removed water" begin
-        using Breeze.AtmosphereModels: precipitation_rate
         # warm phase: no ice, the liquid share is the total
         model = build_model(0.030)
         model.clock.last_Δt = 1.0
