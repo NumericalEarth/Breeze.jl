@@ -1,0 +1,125 @@
+include(joinpath(@__DIR__, "setup.jl"))
+
+#####
+##### Terrain-following coordinates on a YinYangGrid: the terrain of each panel is materialized from
+##### heights given on the panel's whole parent layout, so the halos (the other panel's interior) carry
+##### the same terrain as the cells they image.
+#####
+
+using Breeze
+using Breeze.TerrainFollowingDiscretization: materialize_terrain_with_halos!
+using Oceananigans
+using Oceananigans.Grids: znode, halo_size
+using Oceananigans.MultiRegion: YinYangGrid
+using Oceananigans.Units
+using Oceananigans.Utils: getregion
+using Test
+
+const mountain_height = 2000
+const mountain_width = 15 # degrees
+
+# A Gaussian mountain centred on the Yin panel's eastern edge, so that it straddles the seam
+mountain(λ, φ; λ₀=135, φ₀=30) = mountain_height * exp(-(rem(λ - λ₀, 360, RoundNearest)^2 + (φ - φ₀)^2) / mountain_width^2)
+
+# Geographic gradient of `mountain`, in m/m
+function mountain_gradient(λ, φ, radius; λ₀=135, φ₀=30)
+    Δλ = rem(λ - λ₀, 360, RoundNearest)
+    Δφ = φ - φ₀
+    h = mountain(λ, φ; λ₀, φ₀)
+    ∂h∂λ = -2Δλ / mountain_width^2 * h * 180 / π
+    ∂h∂φ = -2Δφ / mountain_width^2 * h * 180 / π
+    return ∂h∂λ / (radius * cosd(φ)), ∂h∂φ / radius
+end
+
+function terrain_yin_yang_grid(; Nφ=24, Nz=8, Lz=30kilometers, height=mountain)
+    z = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1));
+                                               formulation=TwoLevelDecay(large_scale_height=10kilometers,
+                                                                         small_scale_height=3kilometers))
+    grid = YinYangGrid(CPU(), Float64; size=(3Nφ, Nφ, Nz), z, halo=(4, 4, 3))
+    for r in 1:2
+        panel = getregion(grid, r)
+        λ = parent(panel.λᶜᶜᵃ)
+        φ = parent(panel.φᶜᶜᵃ)
+        Nx, Ny = size(panel, 1), size(panel, 2)
+        Hx, Hy = halo_size(panel)[1:2]
+        heights = [height(λ[i, j], φ[i, j]) for i in 1:Nx+2Hx, j in 1:Ny+2Hy]
+        materialize_terrain_with_halos!(panel, heights)
+    end
+    return grid
+end
+
+@testset "Yin-Yang terrain-following coordinates" begin
+    grid = terrain_yin_yang_grid()
+
+    @testset "Slopes on the rotated panel match the analytic gradient" begin
+        # The magnitude of the slope vector is independent of the panel's basis, so the rotated (Yang)
+        # panel can be checked against the geographic gradient without the basis angle.
+        panel = getregion(grid, 2)
+        f = panel.z.formulation
+        ∂x = f.∂x_h₁
+        ∂y = f.∂y_h₁
+        Nx, Ny = size(panel, 1), size(panel, 2)
+        errors = Float64[]
+        gradients = Float64[]
+        for j in 1:Ny, i in 1:Nx
+            λ, φ = panel.λᶜᶜᵃ[i, j], panel.φᶜᶜᵃ[i, j]
+            sx = (∂x[i, j, 1] + ∂x[i+1, j, 1]) / 2
+            sy = (∂y[i, j, 1] + ∂y[i, j+1, 1]) / 2
+            gx, gy = mountain_gradient(λ, φ, panel.radius)
+            push!(errors, abs(hypot(sx, sy) - hypot(gx, gy)))
+            push!(gradients, hypot(gx, gy))
+        end
+        @test maximum(gradients) > 1e-4 # the mountain reaches the Yang panel
+        @test maximum(errors) < 0.05 * maximum(gradients)
+    end
+
+    @testset "Halo terrain of each panel matches the other panel across the seam" begin
+        # The halo heights are the analytic terrain at the halo nodes; the other panel's nearest interior
+        # cell must agree within one cell of slope, for a mountain on the seam.
+        for (r, other) in ((1, 2), (2, 1))
+            panel = getregion(grid, r)
+            image = getregion(grid, other)
+            Nx, Ny = size(panel, 1), size(panel, 2)
+            Hx = halo_size(panel)[1]
+            hᵖ = panel.z.formulation.h₁
+            hⁱ = image.z.formulation.h₁
+            Δ = 2π * panel.radius / (4Ny) # nominal cell width
+            maximum_mismatch = 0.0
+            for j in 1:Ny, i in (1-Hx:0..., Nx+1:Nx+Hx...)
+                λ, φ = panel.λᶜᶜᵃ[i, j], panel.φᶜᶜᵃ[i, j]
+                @test hᵖ[i, j, 1] ≈ mountain(λ, φ)
+                distances = [abs(cosd(φ) * rem(λ - image.λᶜᶜᵃ[m, n], 360, RoundNearest)) + abs(φ - image.φᶜᶜᵃ[m, n])
+                             for m in 1:Nx, n in 1:Ny]
+                m, n = Tuple(argmin(distances))
+                maximum_mismatch = max(maximum_mismatch, abs(hᵖ[i, j, 1] - hⁱ[m, n, 1]))
+            end
+            gmax = maximum(hypot(mountain_gradient(panel.λᶜᶜᵃ[i, j], panel.φᶜᶜᵃ[i, j], panel.radius)...)
+                           for i in 1:Nx, j in 1:Ny)
+            @test 0 < maximum_mismatch < 2 * gmax * Δ
+        end
+    end
+
+    @testset "Moist rest is held over flat terrain and nearly held over a seam mountain" begin
+        θ₀(λ, φ, z) = 300 * exp(1e-4 * z / 9.81) # N = 0.01 s⁻¹
+        q₀(λ, φ, z) = 0.012 * exp(-z / 1500)     # subsaturated through the column
+        θ̄(z) = θ₀(0, 0, z)
+        q̄(z) = q₀(0, 0, z)
+        microphysics = InstantaneousPrecipitation(equilibrium=MixedPhaseEquilibrium())
+
+        for (height, umax, wmax) in (((λ, φ) -> 0.0, 1e-10, 1e-5), (mountain, 2e-2, 1e-3))
+            grid = terrain_yin_yang_grid(; height)
+            dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                            reference_potential_temperature=θ̄,
+                                            reference_vapor_mass_fraction=q̄)
+            model = AtmosphereModel(grid; dynamics, microphysics)
+            set!(model; θ=θ₀, qᵗ=q₀, ρ=HydrostaticallyBalancedDensity())
+            for _ in 1:5
+                time_step!(model, 60)
+            end
+            u = maximum(r -> maximum(abs, interior(getregion(model.velocities.u, r))), 1:2)
+            w = maximum(r -> maximum(abs, interior(getregion(model.velocities.w, r))), 1:2)
+            @test u < umax
+            @test w < wmax
+        end
+    end
+end
