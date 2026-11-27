@@ -25,6 +25,7 @@
 using Oceananigans: architecture
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: on_architecture
+using Oceananigans.Utils: MultiRegionObject
 using Oceananigans.Fields: Field, ZeroField, interior, set!
 using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ, Δzᶜᶜᶜ,
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
@@ -356,7 +357,9 @@ end
 # (impenetrable bottom by default). The terrain BC sets only the bottom; the top
 # (impenetrable lid) and horizontal sides take their usual regularised defaults.
 terrain_ρw_boundary_conditions(grid, ρw_bcs) = ρw_bcs
-terrain_ρw_boundary_conditions(::TerrainFollowingGrid, ρw_bcs) =
+terrain_ρw_boundary_conditions(::TerrainFollowingGrid, ρw_bcs) = kinematic_bottom_ρw_boundary_conditions(ρw_bcs)
+
+kinematic_bottom_ρw_boundary_conditions(ρw_bcs) =
     FieldBoundaryConditions(; west = ρw_bcs.west, east = ρw_bcs.east,
                               south = ρw_bcs.south, north = ρw_bcs.north,
                               bottom = NormalFlowBoundaryCondition(terrain_kinematic_bottom_ρw; discrete_form = true),
@@ -364,8 +367,8 @@ terrain_ρw_boundary_conditions(::TerrainFollowingGrid, ρw_bcs) =
 
 # On a `MultiRegionGrid` (e.g. Yin-Yang panels with terrain) the boundary conditions are held per
 # panel, so the kinematic bottom is installed panel by panel and the panel-seam conditions are kept.
-terrain_ρw_boundary_conditions(grid::MultiRegionGrids, ρw_bcs) =
-    construct_regionally(terrain_ρw_boundary_conditions, grid, ρw_bcs)
+kinematic_bottom_ρw_boundary_conditions(ρw_bcs::MultiRegionObject) =
+    construct_regionally(kinematic_bottom_ρw_boundary_conditions, ρw_bcs)
 
 @inline function terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics)
     slope_x = terrain_slope_x_ccf(i, j, k, grid)
