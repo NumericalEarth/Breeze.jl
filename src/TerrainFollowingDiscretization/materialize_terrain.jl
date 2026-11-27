@@ -317,3 +317,6 @@ terrain_metrics_for_formulation(f::LinearDecay, stencil) =
 
 terrain_metrics_for_formulation(f::TwoLevelDecay, stencil) =
     TerrainMetrics(f.h₁, f.∂x_h₁, f.∂y_h₁, f.z_top, stencil)
+
+terrain_metrics_for_formulation(f::SLEVEDecay, stencil) =
+    TerrainMetrics(f.h, f.∂x_h, f.∂y_h, f.z_top, stencil)

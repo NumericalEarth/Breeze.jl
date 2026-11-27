@@ -111,6 +111,14 @@ end
         Δz₁ = Oceananigans.Operators.Δzᶜᶜᶜ(i, j, 1, panel)
         exact = znode(i, j, 2, panel, Center(), Center(), Face()) - znode(i, j, 1, panel, Center(), Center(), Face())
         @test isapprox(Δz₁, exact; rtol=1e-3)
+
+        # A compressible model builds and steps on SLEVE panels
+        θ̄(z) = 300 * exp(1e-4 * z / 9.81)
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=θ̄)
+        model = AtmosphereModel(sleve_grid; dynamics)
+        set!(model; θ=(λ, φ, z) -> θ̄(z), ρ=HydrostaticallyBalancedDensity())
+        time_step!(model, 60)
+        @test all(r -> all(isfinite, interior(getregion(model.velocities.w, r))), 1:2)
     end
 
     @testset "Moist rest is held over flat terrain and nearly held over a seam mountain" begin
