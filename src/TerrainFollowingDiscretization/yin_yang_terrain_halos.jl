@@ -2,18 +2,23 @@
 ##### Seam halos at constant physical height on a terrain-following Yin-Yang grid.
 #####
 ##### Oceananigans fills each halo cell of a Yin-Yang panel by horizontal interpolation from the other panel at the same
-##### vertical index, that is at constant r. With terrain the donor columns sit at heights r + h_d b(r), so a constant-r halo
-##### value mixes donor values from different heights, and the receiver, whose own level is at r + h b(r), sees a pressure
-##### inconsistent with its levels: the pressure gradient across the seam is wrong by about ∂p/∂z (h - h̃) b, which drives a
-##### seam-localized instability at rest over steep terrain.
+##### vertical index, that is at constant r. With terrain the donor columns sit at heights r + h_d b(r), so the halo column
+##### holds the donor field at z̃(k) = r_k + h̃ b(r_k), with h̃ the donor terrain interpolated to the halo node by the same
+##### weights, while the receiver needs it at z(k) = r_k + h b(r_k), with h its own terrain there. Over steep terrain at
+##### the seam (h ≠ h̃) the halo then carries a pressure inconsistent with the receiver's levels, and the pressure gradient
+##### across the seam is wrong by about ∂p/∂z (h - h̃) b; this drives a seam-localized instability at rest.
 #####
-##### Here each halo receiver takes its own physical height z; every donor column of its stencil is interpolated linearly in
-##### z to that height first, and only then are the horizontal weights applied (and, for a horizontal vector, the rotation).
-##### For a field linear in z this is exact; otherwise the error is that of linear vertical interpolation in the donor
-##### columns. (Correcting the constant-r halo column afterwards cannot remove the horizontal mixing of donor heights,
-##### ½ p″ Var(z_d), which is why the interpolation is done column by column.) The vertical halos keep the constant-r values.
+##### After the constant-r fill, each halo column is interpolated vertically from z̃ to z. Because b > 0, the shift
+##### z - z̃ = (h - h̃) b has one sign in a column, so the column is updated in place, upward when the targets are higher and
+##### downward when they are lower, each value read before it is overwritten.
 #####
-##### TODO(Oceananigans): this belongs in the Yin-Yang interpolation itself (MultiRegion/yin_yang_halo_reconstruction.jl).
+##### Why after the fill and not donor column by donor column (D509): interpolating each donor column vertically to the
+##### receiver height before the horizontal weights replaces the mixing error ½ p″ Var_w(z_d) by a vertical interpolation
+##### error p″ δ_d (Δz - δ_d) / 2 in every donor column, with δ_d the full terrain difference across the stencil; on the
+##### seam-mountain test grid that is 483 Pa against 3.5 Pa for this correction and 16.6 Pa for the constant-r fill.
+#####
+##### TODO(Oceananigans): this belongs in the Yin-Yang interpolation itself (MultiRegion/yin_yang_halo_reconstruction.jl):
+##### interpolate each donor column to the receiver's physical height before the horizontal weights are applied.
 #####
 
 using Oceananigans.MultiRegion: YinYangGrid, YinYangField, MultiRegion
@@ -57,129 +62,81 @@ function donor_terrain(grid, ℓx, ℓy)
     return h̃
 end
 
-# Donor field `c` of panel `grid` in column (i, j), interpolated linearly in z to the height `z`, starting the search at `m₀`
-@inline function column_value_at_height(c, i, j, z, m₀, grid, ℓx, ℓy, ℓz, kmax)
-    m = clamp(m₀, 1, kmax - 1)
-    for _ in 1:kmax
-        up = (m < kmax - 1) & (znode(i, j, m + 1, grid, ℓx, ℓy, ℓz) < z)
-        m = ifelse(up, m + 1, m)
-    end
-    for _ in 1:kmax
-        down = (m > 1) & (znode(i, j, m, grid, ℓx, ℓy, ℓz) > z)
-        m = ifelse(down, m - 1, m)
-    end
-    z₁ = znode(i, j, m, grid, ℓx, ℓy, ℓz)
-    z₂ = znode(i, j, m + 1, grid, ℓx, ℓy, ℓz)
-    @inbounds return c[i, j, m] + (c[i, j, m + 1] - c[i, j, m]) * (z - z₁) / (z₂ - z₁)   # extrapolated from the end pair outside
-end
+@inline seam_source_height(i, j, m, grid, h̃, f, ℓz) = (r = rnode(m, grid, ℓz); @inbounds r + h̃[i, j, 1] * seam_decay(r, m, ℓz, f))
 
-# The horizontal interpolation of the donor columns of stencil `n` of `table`, each at height `z` (level k when k is a vertical
-# halo). A donor column whose lowest level is above `z` holds no value there (the height is below its ground), and extrapolating
-# it down by up to the terrain difference across the stencil would dominate the error. Such columns are dropped, and the
-# positive parts of the remaining weights are renormalized, as Oceananigans does for immersed donors; only when every donor
-# column is above `z` are they extrapolated, with the full weights.
-@inline function donor_columns_at_height(donor, donor_grid, loc, table::MultiRegion.YinYangInterpolationTable{S}, n, k, z, kmax) where S
-    ℓx, ℓy, ℓz = loc
-    interior_level = (k >= 1) & (k <= kmax)
-    FT = eltype(donor)
-    full = zero(FT)
-    covered = zero(FT)
-    covered_weight = zero(FT)
-    all_covered = true
-    @inbounds begin
-        i₀, j₀ = table.donors.i[n], table.donors.j[n]
-        for b in 1:S
-            for a in 1:S
-                i, j = i₀ + a - 1, j₀ + b - 1
-                w = table.weights.x[n, a] * table.weights.y[n, b]
-                v = ifelse(interior_level, column_value_at_height(donor, i, j, z, k, donor_grid, ℓx, ℓy, ℓz, kmax), donor[i, j, k])
-                above_ground = !interior_level | (znode(i, j, 1, donor_grid, ℓx, ℓy, ℓz) <= z)
-                full += w * v
-                w⁺ = ifelse(above_ground, max(0, w), zero(FT))
-                covered += w⁺ * v
-                covered_weight += w⁺
-                all_covered &= above_ground
+# The outermost halo ring is skipped: the terrain at a face stagger there would read beyond the halo
+@kernel function _seam_halo_physical_height!(c, h̃, grid, f, ℓx, ℓy, ℓz, Nx, Ny, Hx, Hy, kmax)
+    p, q = @index(Global, NTuple)
+    i, j = p - Hx + 1, q - Hy + 1
+    halo = (i < 1) | (i > Nx) | (j < 1) | (j > Ny)
+    @inbounds if halo
+        h = terrain_at_stagger(i, j, grid, seam_terrain(f), ℓx, ℓy)
+        Δh = h - h̃[i, j, 1]
+        if Δh != 0
+            upward = Δh > 0
+            # the end pairs before any overwrite, for the extrapolation beyond the source column
+            c₁, c₂ = c[i, j, 1], c[i, j, 2]
+            cₙ₋₁, cₙ = c[i, j, kmax - 1], c[i, j, kmax]
+            for n in 1:kmax
+                k = ifelse(upward, n, kmax + 1 - n)
+                r = rnode(k, grid, ℓz)
+                z = r + h * seam_decay(r, k, ℓz, f)
+                # the source level m with z̃(m) ≤ z < z̃(m + 1), clamped to 1:kmax-1 (z̃ increases with m)
+                m = 0
+                for m′ in 1:kmax
+                    m += ifelse(seam_source_height(i, j, m′, grid, h̃, f, ℓz) <= z, 1, 0)
+                end
+                m = clamp(m, 1, kmax - 1)
+                z₁ = seam_source_height(i, j, m, grid, h̃, f, ℓz)
+                z₂ = seam_source_height(i, j, m + 1, grid, h̃, f, ℓz)
+                # upward, levels ≥ k are untouched; downward, levels ≤ k; the end pairs come from the saved values
+                lower = ifelse(m == 1, c₁, ifelse(m == kmax - 1, cₙ₋₁, c[i, j, m]))
+                upper = ifelse(m == 1, c₂, ifelse(m == kmax - 1, cₙ, c[i, j, m + 1]))
+                c[i, j, k] = lower + (upper - lower) * (z - z₁) / (z₂ - z₁)
             end
         end
-    end
-    return ifelse(all_covered | (covered_weight <= 0), full, covered / ifelse(covered_weight > 0, covered_weight, one(FT)))
-end
-
-@kernel function _terrain_yin_yang_scalar!(c, grid, donor, donor_grid, loc, table, kmax)
-    n, k = @index(Global, NTuple)
-    @inbounds begin
-        i = table.receivers.i[n]
-        j = table.receivers.j[n]
-        z = znode(i, j, clamp(k, 1, kmax), grid, loc...)
-        c[i, j, k] = donor_columns_at_height(donor, donor_grid, loc, table, n, k, z, kmax)
-    end
-end
-
-@kernel function _terrain_yin_yang_vector_component!(c, grid, uᵈ, vᵈ, donor_grid, loc, locᵘ, locᵛ, tables, component, kmax)
-    n, k = @index(Global, NTuple)
-    @inbounds begin
-        u_table, v_table = tables
-        i = u_table.receivers.i[n]
-        j = u_table.receivers.j[n]
-        z = znode(i, j, clamp(k, 1, kmax), grid, loc...)
-        ũ = donor_columns_at_height(uᵈ, donor_grid, locᵘ, u_table, n, k, z, kmax)
-        ṽ = donor_columns_at_height(vᵈ, donor_grid, locᵛ, v_table, n, k, z, kmax)
-        c[i, j, k] = MultiRegion.rotated_component(component, ũ, ṽ, u_table.rotation.cosψ[n], u_table.rotation.sinψ[n])
     end
 end
 
 vertical_extent(::Center, grid) = size(grid, 3)
 vertical_extent(::Face, grid) = size(grid, 3) + 1
 
-function Oceananigans.BoundaryConditions.fill_halo_regions!(field::TerrainYinYangField, args::Vararg{Any, N}; kwargs...) where N
-    seam_correction_enabled[] || return invoke(fill_halo_regions!, Tuple{YinYangField, Vararg{Any, N}}, field, args...; kwargs...)
-    MultiRegion.without_boundary_conditions(field.boundary_conditions) && return nothing
-    MultiRegion.fill_yin_yang_vertical_halos!(field, args...)
+function correct_seam_halos!(field)
     MultiRegion.seam_halos(field) || return nothing
     grid = field.grid
-    loc = instantiated_location(field)
-    loc[3] isa Nothing && return invoke(fill_halo_regions!, Tuple{YinYangField, Vararg{Any, N}}, field, args...; kwargs...)
-    table = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(grid), loc[1], loc[2])
+    ℓx, ℓy, ℓz = instantiated_location(field)
+    ℓz isa Nothing && return nothing
+    h̃ = donor_terrain(grid, ℓx, ℓy)
     for r in 1:2
-        panel = getregion(grid, r); donor = 3 - r
-        data = getregion(field.data, r)
-        MultiRegion.launch_yin_yang_interpolation!(panel, axes(data, 3), table, _terrain_yin_yang_scalar!,
-                                                   data, panel, getregion(field.data, donor), getregion(grid, donor), loc, table,
-                                                   vertical_extent(loc[3], panel))
+        panel = getregion(grid, r)
+        Nx, Ny, Nz = size(panel)
+        Hx, Hy = halo_size(panel)[1:2]
+        kmax = vertical_extent(ℓz, panel)
+        parameters = KernelParameters((Nx + 2Hx - 2, Ny + 2Hy - 2), (0, 0))
+        launch!(architecture(panel), panel, parameters, _seam_halo_physical_height!, getregion(field.data, r), getregion(h̃.data, r),
+                panel, panel.z.formulation, ℓx, ℓy, ℓz, Nx, Ny, Hx, Hy, kmax)
     end
     return nothing
 end
 
-function Oceananigans.BoundaryConditions.fill_halo_regions!((u, v)::Tuple{TerrainYinYangXComponent, TerrainYinYangYComponent}, args::Vararg{Any, N};
+function Oceananigans.BoundaryConditions.fill_halo_regions!(field::TerrainYinYangField, args::Vararg{Any, N}; kwargs...) where N
+    invoke(fill_halo_regions!, Tuple{YinYangField, Vararg{Any, N}}, field, args...; kwargs...)
+    seam_correction_enabled[] && correct_seam_halos!(field)
+    return nothing
+end
+
+function Oceananigans.BoundaryConditions.fill_halo_regions!(uv::Tuple{TerrainYinYangXComponent, TerrainYinYangYComponent}, args::Vararg{Any, N};
                                                             kwargs...) where N
-    seam_correction_enabled[] ||
-        return invoke(fill_halo_regions!, Tuple{Tuple{MultiRegion.YinYangXComponent, MultiRegion.YinYangYComponent}, Vararg{Any, N}}, (u, v), args...; kwargs...)
-    MultiRegion.without_boundary_conditions(u.boundary_conditions) && return nothing
-    MultiRegion.fill_yin_yang_vertical_halos!(u, args...)
-    MultiRegion.fill_yin_yang_vertical_halos!(v, args...)
-    MultiRegion.seam_halos(u) || return nothing
-    grid = u.grid
-    ℓu, ℓv = MultiRegion.horizontal_location(u), MultiRegion.horizontal_location(v)
-    table(ℓ, ℓ′) = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(grid), ℓ..., ℓ′...)
-    uu, uv, vu, vv = table(ℓu, ℓu), table(ℓu, ℓv), table(ℓv, ℓu), table(ℓv, ℓv)
-    locᵘ, locᵛ = instantiated_location(u), instantiated_location(v)
-    for r in 1:2
-        panel = getregion(grid, r); donor_grid = getregion(grid, 3 - r)
-        uʳ, vʳ = getregion(u.data, r), getregion(v.data, r)
-        uᵈ, vᵈ = getregion(u.data, 3 - r), getregion(v.data, 3 - r)
-        kmax = vertical_extent(locᵘ[3], panel)
-        # u at u-receivers from both donor components (u-table at u, v-table at v), then rotated; likewise v
-        MultiRegion.launch_yin_yang_interpolation!(panel, axes(uʳ, 3), uu, _terrain_yin_yang_vector_component!,
-                                                   uʳ, panel, uᵈ, vᵈ, donor_grid, locᵘ, locᵘ, locᵛ, (uu, uv), Val(1), kmax)
-        MultiRegion.launch_yin_yang_interpolation!(panel, axes(vʳ, 3), vv, _terrain_yin_yang_vector_component!,
-                                                   vʳ, panel, uᵈ, vᵈ, donor_grid, locᵛ, locᵘ, locᵛ, (vu, vv), Val(2), kmax)
+    invoke(fill_halo_regions!, Tuple{Tuple{MultiRegion.YinYangXComponent, MultiRegion.YinYangYComponent}, Vararg{Any, N}}, uv, args...; kwargs...)
+    if seam_correction_enabled[]
+        correct_seam_halos!(uv[1])
+        correct_seam_halos!(uv[2])
     end
     return nothing
 end
 
 # On by default; a switch for A/B tests of the seam correction (a driver or test sets it before the model is built)
 const seam_correction_enabled = Ref(true)
-
 """
     seam_stencil_census(grid, ℓx = Center(), ℓy = Center(), ℓz = Center())
 
