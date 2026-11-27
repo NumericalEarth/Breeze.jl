@@ -150,6 +150,45 @@ end
         Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = true
         @test errors[false] > 1      # the constant-r fill is off by more than 1 Pa over the seam mountain
         @test errors[true] < 1e-6    # the physical-height halos are exact for a pressure linear in height
+
+        # A realistic exponential profile: the corrected halo error is bounded, cell by cell, by the linear interpolation error
+        # 1.2 p″ |δ| (Δz - |δ|) / 2 of the shift δ = z - z̃ between the receiver height and the donor height in a layer Δz,
+        # and it falls by about 2× when Δz is halved (it is proportional to δ Δz for small δ).
+        Hₚ = 8000.0
+        exponential(z) = 1e5 * exp(-z / Hₚ)
+        function corrected_exponential_error(test_grid)
+            Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = true
+            p = CenterField(test_grid)
+            for r in 1:2
+                panel = getregion(test_grid, r)
+                interior(getregion(p, r)) .= [exponential(znode(i, j, k, panel, Center(), Center(), Center()))
+                                              for i in 1:size(panel, 1), j in 1:size(panel, 2), k in 1:size(panel, 3)]
+            end
+            fill_halo_regions!(p)
+            h̃ = Breeze.TerrainFollowingDiscretization.donor_terrain(test_grid, Center(), Center())
+            worst = 0.0; within_bound = true
+            for r in 1:2
+                panel = getregion(test_grid, r); f = panel.z.formulation; Nx, Ny, Nz = size(panel); Hx = halo_size(panel)[1]
+                for j in 1:Ny, i in (2-Hx:0..., Nx+1:Nx+Hx-1...), k in 1:Nz-1
+                    z = znode(i, j, k, panel, Center(), Center(), Center())
+                    rₖ = Oceananigans.Grids.rnode(k, panel, Center())
+                    z̃ = rₖ + getregion(h̃, r)[i, j, 1] * Breeze.TerrainFollowingDiscretization.seam_decay(rₖ, k, Center(), f)
+                    δ = abs(z - z̃)
+                    Δz = znode(i, j, k + 1, panel, Center(), Center(), Center()) - z
+                    δ < Δz || continue
+                    error = abs(getregion(p, r)[i, j, k] - exponential(z))
+                    bound = 1.2 * exponential(z) / Hₚ^2 * δ * (Δz - δ) / 2
+                    within_bound &= error <= bound + 1e-9
+                    worst = max(worst, error)
+                end
+            end
+            return worst, within_bound
+        end
+        coarse, coarse_bounded = corrected_exponential_error(grid)
+        fine, fine_bounded = corrected_exponential_error(terrain_yin_yang_grid(; Nz=16))
+        @test coarse_bounded
+        @test fine_bounded
+        @test 1.6 < coarse / fine < 2.5
     end
 
     @testset "Moist rest is held over flat terrain and nearly held over a seam mountain" begin
