@@ -364,6 +364,11 @@ terrain_ρw_boundary_conditions(::TerrainFollowingGrid, ρw_bcs) =
                               bottom = NormalFlowBoundaryCondition(terrain_kinematic_bottom_ρw; discrete_form = true),
                               top = ρw_bcs.top, immersed = ρw_bcs.immersed)
 
+# On a `MultiRegionGrid` (e.g. Yin-Yang panels with terrain) the boundary conditions are held per
+# panel, so the kinematic bottom is installed panel by panel and the panel-seam conditions are kept.
+terrain_ρw_boundary_conditions(grid::MultiRegionGrids, ρw_bcs) =
+    construct_regionally(terrain_ρw_boundary_conditions, grid, ρw_bcs)
+
 @inline function terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics)
     slope_x = terrain_slope_x_ccf(i, j, k, grid)
     slope_y = terrain_slope_y_ccf(i, j, k, grid)
