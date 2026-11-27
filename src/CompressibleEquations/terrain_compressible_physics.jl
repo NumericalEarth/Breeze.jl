@@ -34,7 +34,8 @@ using Oceananigans.Grids: halo_size, inflate_halo_size
 
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
                                               SlopeInsideInterpolation,
-                                              TerrainFollowingGrid, ∂z∂x, ∂z∂y
+                                              TerrainFollowingGrid, ∂z∂x, ∂z∂y,
+                                              chain_rule_face_index, chain_rule_∂zᶜᶜᶠ
 using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!,
                              newton_hydrostatic_pressure, moist_reference_constants,
                              moist_hydrostatic_pressure, VaporEquivalentExponent
@@ -247,16 +248,20 @@ end
 # no halo fills: same arithmetic in the interior, and on the boundaries the images the fills made.
 # The slope ∂x_z reads the grid's own (static, filled) halos.
 # TODO: move to Oceananigans with the topology-aware operators of `acoustic_substepping.jl`.
+# The boundary faces take the derivative of the adjacent interior face, as `chain_rule_∂zᶜᶜᶠ`.
+@inline chain_rule_∂zTᶜᶜᶠ(i, j, k, grid, args...) =
+    ∂zTᶜᶜᶠ(i, j, chain_rule_face_index(k, size(grid, 3)), grid, args...)
+
 @inline function ∂xTᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
     ∂x_at_r = δxTᶠᵃᵃ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_f = ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, ∂zTᶜᶜᶠ, f, args...)
+    ∂z_f = ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, chain_rule_∂zTᶜᶜᶠ, f, args...)
     ∂x_z = ∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_f
 end
 
 @inline function ∂yTᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
     ∂y_at_r = δyTᵃᶠᵃ(i, j, k, grid, f, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_f = ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, ∂zTᶜᶜᶠ, f, args...)
+    ∂z_f = ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, chain_rule_∂zTᶜᶜᶠ, f, args...)
     ∂y_z = ∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_f
 end
@@ -416,12 +421,12 @@ end
 
 @inline function slope_x_times_∂z_linearized_pressure(i, j, k, grid::TerrainFollowingGrid, ρθ′, Cᴸ)
     slope = terrain_slope_x_ccf(i, j, k, grid)
-    return slope * ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+    return slope * chain_rule_∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
 end
 
 @inline function slope_y_times_∂z_linearized_pressure(i, j, k, grid::TerrainFollowingGrid, ρθ′, Cᴸ)
     slope = terrain_slope_y_ccf(i, j, k, grid)
-    return slope * ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+    return slope * chain_rule_∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
 end
 
 @inline function terrain_x_linearized_pressure_gradient(i, j, k, grid, dynamics,
@@ -650,10 +655,10 @@ end
 @inline terrain_y_gradient(i, j, k, grid, ::SlopeOutsideInterpolation, args...) = ∂yᶜᶠᶜ(i, j, k, grid, args...)
 
 @inline slope_x_times_∂z(i, j, k, grid::TerrainFollowingGrid, args...) =
-    terrain_slope_x_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, args...)
+    terrain_slope_x_ccf(i, j, k, grid) * chain_rule_∂zᶜᶜᶠ(i, j, k, grid, args...)
 
 @inline slope_y_times_∂z(i, j, k, grid::TerrainFollowingGrid, args...) =
-    terrain_slope_y_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, args...)
+    terrain_slope_y_ccf(i, j, k, grid) * chain_rule_∂zᶜᶜᶠ(i, j, k, grid, args...)
 
 @inline function terrain_x_gradient(i, j, k, grid, ::SlopeInsideInterpolation, args...)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)

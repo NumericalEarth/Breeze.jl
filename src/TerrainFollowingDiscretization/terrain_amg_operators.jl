@@ -33,6 +33,23 @@ const _C = Center
 const _F = Face
 
 #####
+##### The vertical derivative in the chain rule of the constant-height horizontal derivative
+#####
+##### The chain rule needs ∂ϕ/∂z at the cell center beside a horizontal face, the average of the
+##### face derivatives above and below. In the lowest cell the face below is the bottom boundary,
+##### where the difference reads the halo, and the zero-gradient image of a cell-centered field makes
+##### ∂ϕ/∂z vanish there (likewise on the top face). A perturbation pressure in hydrostatic balance
+##### has ∂p′/∂z ≈ −g ρ′ at the ground, so the lowest cell kept only half of its slope correction:
+##### a horizontal force of about slope · g ρ′ / 2, which feeds a growing near-surface mode over steep
+##### terrain. The boundary faces take the derivative of the adjacent interior face instead.
+#####
+
+@inline chain_rule_face_index(k, Nz) = min(max(k, 2), Nz)
+
+@inline chain_rule_∂zᶜᶜᶠ(i, j, k, grid, args...) =
+    ∂zᶜᶜᶠ(i, j, chain_rule_face_index(k, size(grid, 3)), grid, args...)
+
+#####
 ##### Coordinate slopes ∂z/∂x|_r and ∂z/∂y|_r at every stagger
 #####
 ##### Use the discrete δx(znode)·Δx⁻¹ rather than the analytic ∂z∂x from the
@@ -76,14 +93,14 @@ const _F = Face
 
 @inline function Oceananigans.Operators.∂xᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = ℑxzᶠᵃᶜ(i, j, k, grid, ∂zᶜᶜᶠ, ϕ)
+    ∂z_ϕ = ℑxzᶠᵃᶜ(i, j, k, grid, chain_rule_∂zᶜᶜᶠ, ϕ)
     ∂x_z = Oceananigans.Operators.∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂xᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = ℑxzᶠᵃᶜ(i, j, k, grid, ∂zᶜᶜᶠ, f, args...)
+    ∂z_ϕ = ℑxzᶠᵃᶜ(i, j, k, grid, chain_rule_∂zᶜᶜᶠ, f, args...)
     ∂x_z = Oceananigans.Operators.∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
@@ -150,14 +167,14 @@ end
 
 @inline function Oceananigans.Operators.∂yᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, ϕ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = ℑyzᵃᶠᶜ(i, j, k, grid, ∂zᶜᶜᶠ, ϕ)
+    ∂z_ϕ = ℑyzᵃᶠᶜ(i, j, k, grid, chain_rule_∂zᶜᶜᶠ, ϕ)
     ∂y_z = Oceananigans.Operators.∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂yᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, f, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = ℑyzᵃᶠᶜ(i, j, k, grid, ∂zᶜᶜᶠ, f, args...)
+    ∂z_ϕ = ℑyzᵃᶠᶜ(i, j, k, grid, chain_rule_∂zᶜᶜᶠ, f, args...)
     ∂y_z = Oceananigans.Operators.∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
