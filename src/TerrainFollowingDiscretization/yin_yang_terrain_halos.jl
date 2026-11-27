@@ -179,3 +179,42 @@ end
 
 # On by default; a switch for A/B tests of the seam correction (a driver or test sets it before the model is built)
 const seam_correction_enabled = Ref(true)
+
+"""
+    seam_stencil_census(grid, ℓx = Center(), ℓy = Center(), ℓz = Center())
+
+Host-side census of the seam halo stencils of a terrain-following Yin-Yang `grid` at location `(ℓx, ℓy, ℓz)`: over every
+receiver and interior level, the number of receiver levels that drop donor columns (donor ground above the receiver height),
+the largest dropped fraction of the positive stencil weight, and the number of receiver levels whose donors are all dropped,
+which fall back to extrapolation.
+"""
+function seam_stencil_census(grid, ℓx = Center(), ℓy = Center(), ℓz = Center())
+    cpu_grid = on_architecture(CPU(), grid)
+    table = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(cpu_grid), ℓx, ℓy)
+    S = size(table.weights.x, 2)
+    with_drops = 0; extrapolated = 0; largest_fraction = 0.0; levels = 0
+    for r in 1:2
+        panel = getregion(cpu_grid, r); donor_grid = getregion(cpu_grid, 3 - r)
+        kmax = vertical_extent(ℓz, panel)
+        for n in 1:length(table), k in 1:kmax
+            i, j = table.receivers.i[n], table.receivers.j[n]
+            z = znode(i, j, k, panel, ℓx, ℓy, ℓz)
+            i₀, j₀ = table.donors.i[n], table.donors.j[n]
+            dropped = 0.0; total = 0.0; kept = 0
+            for b in 1:S, a in 1:S
+                w⁺ = max(0, table.weights.x[n, a] * table.weights.y[n, b])
+                total += w⁺
+                if znode(i₀ + a - 1, j₀ + b - 1, 1, donor_grid, ℓx, ℓy, ℓz) > z
+                    dropped += w⁺
+                else
+                    kept += 1
+                end
+            end
+            levels += 1
+            dropped > 0 && (with_drops += 1; largest_fraction = max(largest_fraction, dropped / total))
+            kept == 0 && (extrapolated += 1)
+        end
+    end
+    return (; receiver_levels = levels, receiver_levels_with_drops = with_drops, largest_dropped_weight_fraction = largest_fraction,
+              extrapolated_receiver_levels = extrapolated)
+end
