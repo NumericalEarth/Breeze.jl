@@ -35,6 +35,17 @@ end
 @inline zcenter_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Nothing, Nothing, Center), topo, sz, halo)
 @inline zface_data(FT, arch, topo, sz, halo)   = new_data(FT, arch, (Nothing, Nothing, Face),   topo, sz, halo)
 
+function allocate_formulation(f::SLEVEDecay, FT, arch, sz, halo, topo, z_top)
+    if f.h !== nothing # already materialized: keep the data (see the LinearDecay method)
+        return Oceananigans.Architectures.on_architecture(arch,
+            SLEVEDecay(convert(FT, z_top), convert(FT, f.flat_fraction), convert(FT, f.decay_scale), f.h, f.∂x_h, f.∂y_h))
+    end
+    h    = centered_data(FT, arch, topo, sz, halo); fill!(h, 0)
+    ∂x_h = xface_data(FT, arch, topo, sz, halo); fill!(∂x_h, 0)
+    ∂y_h = yface_data(FT, arch, topo, sz, halo); fill!(∂y_h, 0)
+    return SLEVEDecay(convert(FT, z_top), convert(FT, f.flat_fraction), convert(FT, f.decay_scale), h, ∂x_h, ∂y_h)
+end
+
 function allocate_two_level_basis(FT, arch, sz, halo, topo)
     zc() = (a = zcenter_data(FT, arch, topo, sz, halo); fill!(a, 0); a)
     zf() = (a = zface_data(FT, arch, topo, sz, halo);   fill!(a, 0); a)
@@ -118,6 +129,13 @@ function fill_terrain_slopes!(∂x_raw, ∂y_raw, h_field, grid)
 end
 
 function materialize_formulation!(f::LinearDecay, grid, topography)
+    h_field = terrain_height_field(grid, topography)
+    parent(f.h) .= parent(h_field)
+    fill_terrain_slopes!(f.∂x_h, f.∂y_h, h_field, grid)
+    return nothing
+end
+
+function materialize_formulation!(f::SLEVEDecay, grid, topography)
     h_field = terrain_height_field(grid, topography)
     parent(f.h) .= parent(h_field)
     fill_terrain_slopes!(f.∂x_h, f.∂y_h, h_field, grid)
@@ -262,6 +280,14 @@ function copy_horizontal_parent!(dest, values, grid)
 end
 
 function materialize_formulation_with_halos!(f::LinearDecay, grid, heights)
+    ∂x, ∂y = terrain_slopes_with_halos(grid, heights)
+    copy_horizontal_parent!(f.h, heights, grid); copy_horizontal_parent!(f.∂x_h, ∂x, grid); copy_horizontal_parent!(f.∂y_h, ∂y, grid)
+    return nothing
+end
+
+function materialize_formulation_with_halos!(f::SLEVEDecay, grid, heights)
+    maximum(heights) < f.decay_scale * f.z_top ||
+        throw(ArgumentError("SLEVEDecay needs s z_top above the highest terrain, as ClimaCore's SLEVEAdaption"))
     ∂x, ∂y = terrain_slopes_with_halos(grid, heights)
     copy_horizontal_parent!(f.h, heights, grid); copy_horizontal_parent!(f.∂x_h, ∂x, grid); copy_horizontal_parent!(f.∂y_h, ∂y, grid)
     return nothing
