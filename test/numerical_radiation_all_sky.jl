@@ -279,6 +279,35 @@ previous_float_type = Oceananigans.defaults.FloatType
         @test column_fluxes(all_sky).ℐ_sw_up[end] > column_fluxes(clear_sky).ℐ_sw_up[end]
     end
 
+    @testset "A cloud time scale makes the radiative condensate independent of the time step [$(FT)]" for FT in test_float_types()
+        Oceananigans.defaults.FloatType = FT
+        grid = column_grid(FT)
+        constants = ThermodynamicConstants()
+        reference_state = ReferenceState(grid, constants; base_pressure = 101325, potential_temperature = 300)
+        qᵗ(z) = ifelse(CLOUD_BOTTOM < z < CLOUD_TOP, 0.03, 0.010 * exp(-z / 2500))
+        # The radiative condensate of one rain-out of a step Δt from the same supersaturated state
+        function radiative_condensate(microphysics, Δt)
+            model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), microphysics,
+                                    formulation = :LiquidIcePotentialTemperature)
+            set!(model; θ = z -> 300 + 5e-3 * z, qᵗ)
+            model.clock.last_Δt = Δt
+            Breeze.AtmosphereModels.microphysics_model_update!(microphysics, model)
+            μ = model.microphysical_fields
+            return @allowscalar μ.radiative_cloud_liquid[1, 1, CLOUD_CELL] + μ.radiative_cloud_ice[1, 1, CLOUD_CELL]
+        end
+        equilibrium = MixedPhaseEquilibrium(FT)
+        default = InstantaneousPrecipitation(FT; equilibrium)
+        @test isnothing(default.cloud_time_scale)
+        scaled = InstantaneousPrecipitation(FT; equilibrium, cloud_time_scale = 20minutes)
+        @test scaled.cloud_time_scale == FT(20minutes)
+        # The condensate of the step is the same for both steps (all of the supersaturation condenses); with a cloud
+        # time scale τ it is scaled by τ / Δt, so a step of 10 minutes gives twice the condensate of the default
+        q₁₀ = radiative_condensate(default, 10minutes)
+        @test q₁₀ > 0
+        @test radiative_condensate(scaled, 10minutes) ≈ 2q₁₀ rtol = 10eps(FT)
+        @test radiative_condensate(scaled, 20minutes) ≈ q₁₀ rtol = 10eps(FT)
+    end
+
     @testset "Effective radius [$(FT)]" for FT in test_float_types()
         Oceananigans.defaults.FloatType = FT
         grid = column_grid(FT)
