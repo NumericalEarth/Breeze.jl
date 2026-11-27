@@ -10,6 +10,7 @@ using Breeze
 using Breeze.TerrainFollowingDiscretization: materialize_terrain_with_halos!, SLEVEDecay
 using Oceananigans
 using Oceananigans.Grids: znode, halo_size
+using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.MultiRegion: YinYangGrid
 using Oceananigans.Units
 using Oceananigans.Utils: getregion
@@ -119,6 +120,34 @@ end
         set!(model; θ=(λ, φ, z) -> θ̄(z), ρ=HydrostaticallyBalancedDensity())
         time_step!(model, 60)
         @test all(r -> all(isfinite, interior(getregion(model.velocities.w, r))), 1:2)
+    end
+
+    @testset "Seam halos hold a hydrostatic pressure at the receiver's physical heights" begin
+        # p(z) = p₀ exp(-z/H): in the halo columns over the seam mountain the constant-r fill errs by about ∂p/∂z (h - h̃) b;
+        # the physical-height correction must remove that error to interpolation accuracy.
+        p₀, Hₚ = 1e5, 8000.0
+        hydrostatic(z) = p₀ * exp(-z / Hₚ)
+        errors = Dict{Bool, Float64}()
+        for corrected in (false, true)
+            Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = corrected
+            p = CenterField(grid)
+            for r in 1:2
+                panel = getregion(grid, r)
+                interior(getregion(p, r)) .= [hydrostatic(znode(i, j, k, panel, Center(), Center(), Center()))
+                                              for i in 1:size(panel, 1), j in 1:size(panel, 2), k in 1:size(panel, 3)]
+            end
+            fill_halo_regions!(p)
+            worst = 0.0
+            for r in 1:2
+                panel = getregion(grid, r); Nx, Ny, Nz = size(panel); Hx = halo_size(panel)[1]
+                for j in 1:Ny, i in (2-Hx:0..., Nx+1:Nx+Hx-1...), k in 1:Nz
+                    worst = max(worst, abs(getregion(p, r)[i, j, k] - hydrostatic(znode(i, j, k, panel, Center(), Center(), Center()))))
+                end
+            end
+            errors[corrected] = worst
+        end
+        Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = true
+        @test errors[true] < errors[false] / 10
     end
 
     @testset "Moist rest is held over flat terrain and nearly held over a seam mountain" begin
