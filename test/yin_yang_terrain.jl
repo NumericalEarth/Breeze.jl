@@ -188,6 +188,12 @@ end
         fine, fine_bounded, fine_extrapolated = corrected_exponential_error(terrain_yin_yang_grid(; Nz=16))
         @test coarse_extrapolated == 0 # no halo cell is shifted by a whole layer (no extrapolation is left untested)
         @test fine_extrapolated == 0
+        # per donor column: columns whose ground is above the receiver height are dropped, never used extrapolated
+        for test_grid in (grid, terrain_yin_yang_grid(; Nz=16))
+            census = Breeze.TerrainFollowingDiscretization.seam_stencil_census(test_grid)
+            @info "seam stencil census" census
+            @test census.extrapolated_receiver_levels == 0
+        end
         @test coarse_bounded
         @test fine_bounded
         @test 1.6 < coarse / fine < 2.5
