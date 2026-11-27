@@ -64,7 +64,8 @@ end
             push!(gradients, hypot(gx, gy))
         end
         @test maximum(gradients) > 1e-4 # the mountain reaches the Yang panel
-        @test maximum(errors) < 0.1 * maximum(gradients) # second order, Δ = mountain_width / 4
+        # Second order: the relative error is 5.6 %, 1.5 % and 0.39 % at Nφ = 24, 48 and 96 (ratios 3.7 and 3.9)
+        @test maximum(errors) < 0.06 * maximum(gradients)
     end
 
     @testset "Halo terrain of each panel matches the other panel across the seam" begin
