@@ -89,10 +89,11 @@ AtmosphereModels.ice_mass_fraction(::IP, model) = nothing
 @inline AtmosphereModels.microphysical_tendency(::IP, name, ρ, ℳ, 𝒰, constants) = zero(ρ)
 
 # Diagnostic vapor + a precipitation-rate field (kg m⁻³ s⁻¹ of condensed/removed water).
+# The ice share of the removed water is kept beside the total (as on glw/hamip-cloud-timescale).
 # The liquid and ice mass fractions of the condensate that formed in the last step, before its
 # removal, are kept for radiation (`radiative_moisture_fractions`); nothing else reads them.
 AtmosphereModels.materialize_microphysical_fields(::IP, grid, bcs) =
-    (; qᵛ = CenterField(grid), precipitation_rate = CenterField(grid),
+    (; qᵛ = CenterField(grid), precipitation_rate = CenterField(grid), ice_precipitation_rate = CenterField(grid),
        radiative_cloud_liquid = CenterField(grid), radiative_cloud_ice = CenterField(grid))
 
 # Prognostic vapor only; no stored condensate (all moisture is vapor between steps).
@@ -115,8 +116,10 @@ end
 # update_state! re-condense after the kernel and double-count the latent heat.
 @inline AtmosphereModels.maybe_adjust_thermodynamic_state(𝒰, ::IP, qᵛ, constants) = 𝒰
 
-AtmosphereModels.precipitation_rate(model, ::IP, ::Val{:liquid}) = model.microphysical_fields.precipitation_rate
-AtmosphereModels.precipitation_rate(model, ::IP, ::Val{:ice}) = nothing
+# The total removed water is `precipitation_rate`; its liquid and ice shares sum to it
+AtmosphereModels.precipitation_rate(model, ::IP, ::Val{:liquid}) =
+    Field(model.microphysical_fields.precipitation_rate - model.microphysical_fields.ice_precipitation_rate)
+AtmosphereModels.precipitation_rate(model, ::IP, ::Val{:ice}) = model.microphysical_fields.ice_precipitation_rate
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -233,10 +236,12 @@ end
         μ.qᵛ[i, j, k] = 𝒰ᵥ.moisture_mass_fractions.vapor
         # The rate of this step, zero where nothing condensed: a cell that has stopped condensing must not
         # keep reporting the rate of an earlier step (the kernel runs once per time step).
-        μ.precipitation_rate[i, j, k] = precipitation_rate
-        condensed_fraction = radiative_factor * condensed_water_density / ρ
+        # The ice share of what condensed, as the adjustment partitioned it
         condensate = q.liquid + q.ice
-        ice_fraction = ifelse(condensate > 0, q.ice / max(condensate, eps(condensate)), zero(condensate))
+        ice_fraction = ifelse(condensate > 0, q.ice / ifelse(condensate > 0, condensate, one(condensate)), zero(condensate))
+        μ.precipitation_rate[i, j, k] = precipitation_rate
+        μ.ice_precipitation_rate[i, j, k] = precipitation_rate * ice_fraction
+        condensed_fraction = radiative_factor * condensed_water_density / ρ
         μ.radiative_cloud_liquid[i, j, k] = condensed_fraction * (1 - ice_fraction)
         μ.radiative_cloud_ice[i, j, k] = condensed_fraction * ice_fraction
     end
