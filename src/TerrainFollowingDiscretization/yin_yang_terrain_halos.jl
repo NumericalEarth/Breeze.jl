@@ -73,24 +73,36 @@ end
     @inbounds return c[i, j, m] + (c[i, j, m + 1] - c[i, j, m]) * (z - z₁) / (z₂ - z₁)   # extrapolated from the end pair outside
 end
 
-# The horizontal interpolation of the donor columns of stencil `n` of `table`, each at height `z` (level k when k is a vertical halo)
+# The horizontal interpolation of the donor columns of stencil `n` of `table`, each at height `z` (level k when k is a vertical
+# halo). A donor column whose lowest level is above `z` holds no value there (the height is below its ground), and extrapolating
+# it down by up to the terrain difference across the stencil would dominate the error. Such columns are dropped, and the
+# positive parts of the remaining weights are renormalized, as Oceananigans does for immersed donors; only when every donor
+# column is above `z` are they extrapolated, with the full weights.
 @inline function donor_columns_at_height(donor, donor_grid, loc, table::MultiRegion.YinYangInterpolationTable{S}, n, k, z, kmax) where S
     ℓx, ℓy, ℓz = loc
     interior_level = (k >= 1) & (k <= kmax)
-    value = zero(eltype(donor))
+    FT = eltype(donor)
+    full = zero(FT)
+    covered = zero(FT)
+    covered_weight = zero(FT)
+    all_covered = true
     @inbounds begin
         i₀, j₀ = table.donors.i[n], table.donors.j[n]
         for b in 1:S
-            row = zero(eltype(donor))
             for a in 1:S
                 i, j = i₀ + a - 1, j₀ + b - 1
+                w = table.weights.x[n, a] * table.weights.y[n, b]
                 v = ifelse(interior_level, column_value_at_height(donor, i, j, z, k, donor_grid, ℓx, ℓy, ℓz, kmax), donor[i, j, k])
-                row += table.weights.x[n, a] * v
+                above_ground = !interior_level | (znode(i, j, 1, donor_grid, ℓx, ℓy, ℓz) <= z)
+                full += w * v
+                w⁺ = ifelse(above_ground, max(0, w), zero(FT))
+                covered += w⁺ * v
+                covered_weight += w⁺
+                all_covered &= above_ground
             end
-            value += table.weights.y[n, b] * row
         end
     end
-    return value
+    return ifelse(all_covered | (covered_weight <= 0), full, covered / ifelse(covered_weight > 0, covered_weight, one(FT)))
 end
 
 @kernel function _terrain_yin_yang_scalar!(c, grid, donor, donor_grid, loc, table, kmax)
