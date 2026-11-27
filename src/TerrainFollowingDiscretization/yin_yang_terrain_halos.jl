@@ -135,8 +135,8 @@ function Oceananigans.BoundaryConditions.fill_halo_regions!(uv::Tuple{TerrainYin
     return nothing
 end
 
-# On by default; a switch for A/B tests of the seam correction (a driver or test sets it before the model is built)
-const seam_correction_enabled = Ref(true)
+# OFF by default (D504 decision: unproven in practice, not needed on L49 + SLEVE); a switch for A/B tests (set before the model is built)
+const seam_correction_enabled = Ref(false)
 """
     seam_stencil_census(grid, ℓx = Center(), ℓy = Center(), ℓz = Center())
 
