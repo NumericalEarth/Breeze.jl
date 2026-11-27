@@ -202,6 +202,67 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
+Fill the terrain of `grid` from `heights`, the terrain height at every cell centre of the grid's horizontal parent
+layout, halos included (size `(Nx + 2Hx, Ny + 2Hy)`). This is for grids whose halos cannot be filled on their own, such
+as one panel of a `YinYangGrid`: the heights of the halo cells come from the same terrain as the other panel's interior,
+so the terrain and its slopes agree across the seam without a halo exchange. The slopes are computed on the interior
+and the halos (except the outermost face of each direction), from the grid's own metrics.
+
+A `TwoLevelDecay` formulation takes all of the terrain as its large-scale part (`h₂ = 0`), so the large-scale height
+alone sets how fast the terrain decays with height.
+"""
+function materialize_terrain_with_halos!(grid, heights::AbstractArray)
+    f = grid.z.formulation
+    Nx, Ny = size(grid, 1), size(grid, 2)
+    Hx, Hy = halo_size(grid)[1:2]
+    size(heights)[1:2] == (Nx + 2Hx, Ny + 2Hy) ||
+        throw(ArgumentError("heights must have the horizontal parent size $((Nx + 2Hx, Ny + 2Hy)), got $(size(heights))"))
+    materialize_formulation_with_halos!(f, grid, Array{Float64}(heights[:, :, 1]))
+    return grid
+end
+
+# Slopes at faces from cell-centre heights given on the whole parent layout (offset indices 1-H … N+H)
+function terrain_slopes_with_halos(grid, heights)
+    Nx, Ny = size(grid, 1), size(grid, 2)
+    Hx, Hy = halo_size(grid)[1:2]
+    cpu_grid = on_architecture(CPU(), grid)
+    h(i, j) = heights[i + Hx, j + Hy]
+    ∂x = zeros(Nx + 2Hx, Ny + 2Hy); ∂y = zeros(Nx + 2Hx, Ny + 2Hy)
+    for j in 1-Hy:Ny+Hy, i in 2-Hx:Nx+Hx
+        ∂x[i + Hx, j + Hy] = (h(i, j) - h(i - 1, j)) * Δx⁻¹ᶠᶜᶜ(i, j, 1, cpu_grid)
+    end
+    for j in 2-Hy:Ny+Hy, i in 1-Hx:Nx+Hx
+        ∂y[i + Hx, j + Hy] = (h(i, j) - h(i, j - 1)) * Δy⁻¹ᶜᶠᶜ(i, j, 1, cpu_grid)
+    end
+    return ∂x, ∂y
+end
+
+# Copy a horizontal (Nx + 2Hx, Ny + 2Hy) host array into the parent of a 2D terrain array of the formulation
+function copy_horizontal_parent!(dest, values, grid)
+    host = Array(parent(dest))
+    host[1:size(values, 1), 1:size(values, 2), 1] .= values
+    copyto!(parent(dest), on_architecture(architecture(grid), host))
+    return nothing
+end
+
+function materialize_formulation_with_halos!(f::LinearDecay, grid, heights)
+    ∂x, ∂y = terrain_slopes_with_halos(grid, heights)
+    copy_horizontal_parent!(f.h, heights, grid); copy_horizontal_parent!(f.∂x_h, ∂x, grid); copy_horizontal_parent!(f.∂y_h, ∂y, grid)
+    return nothing
+end
+
+function materialize_formulation_with_halos!(f::TwoLevelDecay, grid, heights)
+    ∂x, ∂y = terrain_slopes_with_halos(grid, heights)
+    zero_heights = zero(heights)
+    copy_horizontal_parent!(f.h₁, heights, grid); copy_horizontal_parent!(f.∂x_h₁, ∂x, grid); copy_horizontal_parent!(f.∂y_h₁, ∂y, grid)
+    copy_horizontal_parent!(f.h₂, zero_heights, grid); copy_horizontal_parent!(f.∂x_h₂, zero_heights, grid); copy_horizontal_parent!(f.∂y_h₂, zero_heights, grid)
+    fill_two_level_basis!(f.basis, grid, f.z_top, f.large_scale_height, f.small_scale_height)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
 Build a `TerrainMetrics` for a materialized `TerrainFollowingVerticalDiscretization`
 grid. On such grids the terrain *slope* used by the dynamics comes from the grid
 `∂z∂x` operator (formulation decay), so this object only carries the
