@@ -41,7 +41,7 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans: Oceananigans, Center, Face, Field, set!
 using Oceananigans.Architectures: architecture, on_architecture, CPU
 using Oceananigans.Fields: FractionalIndices, interpolate
-using Oceananigans.Grids: Flat, topology, znode, rnode, ξnode, ηnode, halo_size
+using Oceananigans.Grids: Flat, topology, znode, rnode, ξnode, ηnode, λnode, φnode, halo_size
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
 using Oceananigans.Models: LagrangianParticleTracking
 using Oceananigans.TimeSteppers: AbstractLagrangianParticles

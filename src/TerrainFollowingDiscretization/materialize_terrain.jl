@@ -221,6 +221,22 @@ function materialize_terrain_with_halos!(grid, heights::AbstractArray)
     return grid
 end
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Fill the terrain of `grid` from `topography(λ, φ)`, evaluated at the cell centres of the grid's horizontal layout, halos
+included (offset indices `1-Hx:Nx+Hx`, `1-Hy:Ny+Hy`). Use this rather than indexing the parent of the grid's coordinate
+arrays: those may carry more halo cells than the grid's fields, so their parent is not aligned with the terrain arrays.
+"""
+function materialize_terrain_with_halos!(grid, topography::Function)
+    Nx, Ny = size(grid, 1), size(grid, 2)
+    Hx, Hy = halo_size(grid)[1:2]
+    cpu_grid = on_architecture(CPU(), grid)
+    heights = [topography(λnode(i, j, 1, cpu_grid, Center(), Center(), Center()),
+                          φnode(i, j, 1, cpu_grid, Center(), Center(), Center())) for i in 1-Hx:Nx+Hx, j in 1-Hy:Ny+Hy]
+    return materialize_terrain_with_halos!(grid, heights)
+end
+
 # Slopes at faces from cell-centre heights given on the whole parent layout (offset indices 1-H … N+H)
 function terrain_slopes_with_halos(grid, heights)
     Nx, Ny = size(grid, 1), size(grid, 2)

@@ -37,13 +37,7 @@ function terrain_yin_yang_grid(; Nφ=24, Nz=8, Lz=30kilometers, height=mountain)
                                                                          small_scale_height=3kilometers))
     grid = YinYangGrid(CPU(), Float64; size=(3Nφ, Nφ, Nz), z, halo=(4, 4, 3))
     for r in 1:2
-        panel = getregion(grid, r)
-        λ = parent(panel.λᶜᶜᵃ)
-        φ = parent(panel.φᶜᶜᵃ)
-        Nx, Ny = size(panel, 1), size(panel, 2)
-        Hx, Hy = halo_size(panel)[1:2]
-        heights = [height(λ[i, j], φ[i, j]) for i in 1:Nx+2Hx, j in 1:Ny+2Hy]
-        materialize_terrain_with_halos!(panel, heights)
+        materialize_terrain_with_halos!(getregion(grid, r), height)
     end
     return grid
 end
