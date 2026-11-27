@@ -775,7 +775,20 @@ end
 # discrete balance (pᵣ[k] - pᵣ[k-1]) / Δz + g (ρᵣ[k] + ρᵣ[k-1]) / 2 = 0 (the Exner integration is
 # only the initial guess), with level-local moist constants Rᵐ, cᵖᵐ. The discrete balance keeps the
 # vertical momentum truncation error (-∂p/∂z - gρ) from being dominated by near-cancellation.
+# On a `MultiRegionGrid` (e.g. Yin-Yang panels) the column integration runs panel by panel; the
+# halos of the assembled fields are filled once afterwards, through the multi-region exchange.
 function compute_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, p₀, ref_spec, pˢᵗ, constants)
+    @apply_regionally compute_column_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, p₀, ref_spec,
+                                                              pˢᵗ, constants)
+    fill_halo_regions!(pᵣ)
+    fill_halo_regions!(ρᵣ)
+    fill_halo_regions!(πᵣ)
+    return nothing
+end
+
+# The reference kernel reads only the interior of θ and qᵛ (columns over `:xy`, levels 1:Nz), so
+# their halos are not filled; this keeps the per-panel call free of halo exchanges.
+function compute_column_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, p₀, ref_spec, pˢᵗ, constants)
     arch = architecture(grid)
     Nz = size(grid, 3)
 
@@ -795,17 +808,12 @@ function compute_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, p₀, r
     # is sampled at its own heights.
     θ = CenterField(grid)
     set!(θ, HeightProfile(θᵣ))
-    fill_halo_regions!(θ)
 
     qᵛ = terrain_reference_vapor_field(qᵛᵣ, grid)
     θˢ, qᵛˢ = terrain_surface_reference_fields!(pˢ, grid, p₀, θᵣ, qᵛᵣ, pˢᵗ, constants)
 
     launch!(arch, grid, :xy, _compute_terrain_reference_state!,
             πᵣ, pᵣ, ρᵣ, θ, qᵛ, θˢ, qᵛˢ, pˢ, grid, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g)
-
-    fill_halo_regions!(pᵣ)
-    fill_halo_regions!(ρᵣ)
-    fill_halo_regions!(πᵣ)
 
     return nothing
 end
@@ -818,7 +826,6 @@ terrain_reference_vapor_field(::Nothing, grid) = ZeroField(eltype(grid))
 function terrain_reference_vapor_field(qᵛᵣ, grid)
     qᵛ = CenterField(grid)
     set!(qᵛ, HeightProfile(qᵛᵣ))
-    fill_halo_regions!(qᵛ)
     return qᵛ
 end
 
