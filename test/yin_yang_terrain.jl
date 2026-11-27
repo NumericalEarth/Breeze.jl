@@ -7,7 +7,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.TerrainFollowingDiscretization: materialize_terrain_with_halos!
+using Breeze.TerrainFollowingDiscretization: materialize_terrain_with_halos!, SLEVEDecay
 using Oceananigans
 using Oceananigans.Grids: znode, halo_size
 using Oceananigans.MultiRegion: YinYangGrid
@@ -31,10 +31,9 @@ function mountain_gradient(λ, φ, radius; λ₀=135, φ₀=30)
     return ∂h∂λ / (radius * cosd(φ)), ∂h∂φ / radius
 end
 
-function terrain_yin_yang_grid(; Nφ=24, Nz=8, Lz=30kilometers, height=mountain)
-    z = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1));
-                                               formulation=TwoLevelDecay(large_scale_height=10kilometers,
-                                                                         small_scale_height=3kilometers))
+function terrain_yin_yang_grid(; Nφ=24, Nz=8, Lz=30kilometers, height=mountain,
+                                formulation=TwoLevelDecay(large_scale_height=10kilometers, small_scale_height=3kilometers))
+    z = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1)); formulation)
     grid = YinYangGrid(CPU(), Float64; size=(3Nφ, Nφ, Nz), z, halo=(4, 4, 3))
     for r in 1:2
         materialize_terrain_with_halos!(getregion(grid, r), height)
@@ -92,6 +91,26 @@ end
                            for i in 1:Nx, j in 1:Ny)
             @test 0 < maximum_mismatch < 2 * gmax * Δ
         end
+    end
+
+    @testset "SLEVE coordinate matches ClimaCore's SLEVEAdaption formula" begin
+        ηₕ, s, Lz, Nz = 0.5, 10.0, 30kilometers, 12
+        sleve_grid = terrain_yin_yang_grid(; Nz, Lz, formulation=SLEVEDecay(flat_fraction=ηₕ, decay_scale=s))
+        panel = getregion(sleve_grid, 1)
+        # ClimaCore: z = η z_top + h sinh((ηₕ - η) / s / ηₕ) / sinh(1 / s) for η ≤ ηₕ, else η z_top
+        sleve_height(r, h) = (η = r / Lz; η <= ηₕ ? r + h * sinh((ηₕ - η) / s / ηₕ) / sinh(1 / s) : r)
+        i, j = Tuple(argmax([panel.z.formulation.h[i, j, 1] for i in 1:size(panel, 1), j in 1:size(panel, 2)]))
+        h = panel.z.formulation.h[i, j, 1]
+        @test h > 1000
+        for k in 1:Nz+1
+            r = (k - 1) * Lz / Nz
+            @test znode(i, j, k, panel, Center(), Center(), Face()) ≈ sleve_height(r, h)
+        end
+        # flat coordinate surfaces above ηₕ z_top, and the layer thickness from σ matches the face difference to second order
+        @test znode(i, j, Nz, panel, Center(), Center(), Center()) ≈ (Nz - 1/2) * Lz / Nz
+        Δz₁ = Oceananigans.Operators.Δzᶜᶜᶜ(i, j, 1, panel)
+        exact = znode(i, j, 2, panel, Center(), Center(), Face()) - znode(i, j, 1, panel, Center(), Center(), Face())
+        @test isapprox(Δz₁, exact; rtol=1e-3)
     end
 
     @testset "Moist rest is held over flat terrain and nearly held over a seam mountain" begin

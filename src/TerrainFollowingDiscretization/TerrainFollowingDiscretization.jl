@@ -31,7 +31,7 @@ module TerrainFollowingDiscretization
 
 export TerrainMetrics,
        SlopeOutsideInterpolation, SlopeInsideInterpolation,
-       TerrainFollowingVerticalDiscretization, LinearDecay, TwoLevelDecay,
+       TerrainFollowingVerticalDiscretization, LinearDecay, TwoLevelDecay, SLEVEDecay,
        materialize_terrain!, materialize_terrain_with_halos!, build_terrain_metrics, ∂z∂x, ∂z∂y, TerrainFollowingGrid
 
 using Adapt: Adapt, adapt
