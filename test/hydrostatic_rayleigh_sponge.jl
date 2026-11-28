@@ -16,7 +16,9 @@ include(joinpath(@__DIR__, "hydrostatic_test_utils.jl"))
 # A flat, isentropic, non-rotating slice with a uniform wind u₀: the pressure-gradient force, the
 # advection and the kinetic-energy gradient of a uniform wind all vanish, so the sponge alone acts,
 # and every layer decays as u = u₀ exp(- γ t) with the rate of its height. A forcing applied twice
-# per stage, or once more in the gravity-wave substeps, would decay as exp(- 2 γ t).
+# per stage, or once more in the gravity-wave substeps, would decay as exp(- 2 γ t). The decay is
+# measured without the heating, which warms the sponge layers and lifts them and the lid, so that
+# their rates change during the run (by up to 1% of the rate here).
 
 const sponge_time_scale = 3600.0
 const sponge_depth = 12e3
@@ -24,11 +26,11 @@ const sponge_depth = 12e3
 timestepper_options(name) = name == :SSPRungeKutta3 ? (; timestepper = name) :
     (; timestepper = name, timestepper_kwargs = (; tableau = :MIS3C, inner_solver = VerletSubsteps()))
 
-function sponge_slice(; sponge = true, timestepper = :SSPRungeKutta3, u₀ = 20.0)
+function sponge_slice(; sponge = true, heating = true, timestepper = :SSPRungeKutta3, u₀ = 20.0)
     grid = RectilinearGrid(default_arch, FT; size = (8, 20), x = (0, 8e5), z = (0, 1), topology = (Periodic, Flat, Bounded))
     A, B = hybrid_coefficients(20; top_pressure = 240.0)
     dynamics = HydrostaticDynamics(pressure_coefficient = A, surface_pressure_coefficient = B)
-    forcing = sponge ? rayleigh_sponge_forcings(FT; time_scale = sponge_time_scale, depth = sponge_depth, vertical_velocity = false) : (;)
+    forcing = sponge ? rayleigh_sponge_forcings(FT; time_scale = sponge_time_scale, depth = sponge_depth, heating, vertical_velocity = false) : (;)
     model = hydrostatic_model(grid; dynamics, forcing, thermodynamic_constants = reference_model_constants(),
                               timestepper_options(timestepper)...)
     set!(model; pˢ = 1e5, θ = 300, u = u₀)
@@ -53,7 +55,7 @@ end
 @testset "Rayleigh sponge under HydrostaticDynamics: applied once per stage [$timestepper]" for timestepper in
         (:SSPRungeKutta3, :GravityWaveMultirateInfinitesimalStep)
 
-    model = sponge_slice(; timestepper)
+    model = sponge_slice(; timestepper, heating = false)
     γ, z, zᵗ = layer_rates(model)
     @test count(>(0), γ) ≥ 3               # several layers in the sponge
     @test iszero(γ[1])                     # and none near the ground
