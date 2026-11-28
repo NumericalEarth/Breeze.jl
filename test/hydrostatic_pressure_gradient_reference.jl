@@ -8,6 +8,7 @@ include("hydrostatic_moist_utils.jl")
 using Breeze.HydrostaticEquations: StandardAtmosphereReference, reference_potential_temperature,
                                    reference_potential_temperature_derivative, reference_geopotential,
                                    materialize_pressure_gradient_reference, layer_exner_function
+using Breeze.HydrostaticEquations: VerletSubsteps
 using Breeze.Microphysics: InstantaneousPrecipitation, MixedPhaseEquilibrium
 using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant
 using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization
@@ -107,7 +108,8 @@ function resting_mountain_model(; pressure_gradient_reference = nothing, state =
 
     microphysics = InstantaneousPrecipitation(Float64; equilibrium = MixedPhaseEquilibrium(Float64))
     dynamics = HydrostaticDynamics(; surface_geopotential = mountain, pressure_gradient_reference)
-    timestepper_kwargs = timestepper == :SSPRungeKutta3 ? (;) : (; moist_gravity_wave_operator = true)
+    timestepper_kwargs = timestepper == :SSPRungeKutta3 ? (;) :
+        (; tableau = :MIS3C, inner_solver = VerletSubsteps(), moist_gravity_wave_operator = true)
     model = AtmosphereModel(grid; dynamics, microphysics, timestepper, timestepper_kwargs,
                             thermodynamic_constants = constants,
                             formulation = moist_formulation(), momentum_advection = VectorInvariant())
