@@ -18,7 +18,8 @@ using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization
 
 @testset "StandardAtmosphereReference is in hydrostatic balance" begin
     constants = ThermodynamicConstants()
-    reference = materialize_pressure_gradient_reference(StandardAtmosphereReference(), Float64, constants)
+    grid = RectilinearGrid(CPU(), Float64; size=1, x=0, y=0, z=(0, 1), topology=(Flat, Flat, Bounded))
+    reference = materialize_pressure_gradient_reference(StandardAtmosphereReference(), grid, constants)
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
 
@@ -90,6 +91,9 @@ function resting_mountain_model(; pressure_gradient_reference = nothing, timeste
     return model
 end
 
+# Steps within the stability limit of each scheme: about 300 m s⁻¹ gravity waves on Δx = 100 km
+time_step(timestepper) = timestepper == :SSPRungeKutta3 ? 200 : 600
+
 surface_pressure_spread(model) = (pˢ = Array(interior(model.dynamics.surface_pressure)); maximum(pˢ) - minimum(pˢ))
 condensate(model) = maximum(Array(interior(model.microphysical_fields.radiative_cloud_liquid)) .+
                             Array(interior(model.microphysical_fields.radiative_cloud_ice)))
@@ -97,6 +101,7 @@ condensate(model) = maximum(Array(interior(model.microphysical_fields.radiative_
 @testset "Moist rest over a mountain: the reference reduces the pressure-gradient error [$timestepper]" for timestepper in
         (:SSPRungeKutta3, :GravityWaveMultirateInfinitesimalStep)
 
+    Δt = time_step(timestepper)
     without = resting_mountain_model(; timestepper)
     with = resting_mountain_model(; timestepper, pressure_gradient_reference = StandardAtmosphereReference())
 
@@ -112,24 +117,25 @@ condensate(model) = maximum(Array(interior(model.microphysical_fields.radiative_
     @test error_with < error_without / reference_error_reduction
 
     for _ in 1:20
-        time_step!(without, 600)
-        time_step!(with, 600)
+        time_step!(without, Δt)
+        time_step!(with, Δt)
     end
     u_without, u_with = max_abs(without.velocities.u), max_abs(with.velocities.u)
-    @info "max |u| after 20 steps of 600 s [$timestepper]: $u_without m s⁻¹ without the reference, $u_with with"
+    @info "max |u| after 20 steps of $Δt s [$timestepper]: $u_without m s⁻¹ without the reference, $u_with with"
     @test u_with < u_without / reference_error_reduction
 end
 
 @testset "Without a reference the dynamics is unchanged, bit for bit [$timestepper]" for timestepper in
         (:SSPRungeKutta3, :GravityWaveMultirateInfinitesimalStep)
 
+    Δt = time_step(timestepper)
     default = resting_mountain_model(; timestepper)
     explicit = resting_mountain_model(; timestepper, pressure_gradient_reference = nothing)
     @test isnothing(default.dynamics.pressure_gradient_reference)
 
     for _ in 1:5
-        time_step!(default, 600)
-        time_step!(explicit, 600)
+        time_step!(default, Δt)
+        time_step!(explicit, Δt)
     end
     for name in (:u, :v)
         @test Array(interior(default.velocities[name])) == Array(interior(explicit.velocities[name]))

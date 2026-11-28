@@ -14,21 +14,32 @@
 # changes the discrete force by the truncation error of the reference alone, so the error over
 # terrain scales with the departure of the state from the reference rather than with the state.
 # Both sides are linear in (θ, Φ), so the subtraction is exact: the reference adds no force of
-# its own. Only the momentum equations change: mass, water and θ are transported as before, and
+# its own. The geopotential of the reference is the model's own hydrostatic integral of θʳ(Π)
+# over the layers of each column, from Φʳ(Πˢ) at the ground: the departure Φ - Φʳ is then the
+# same discrete integral of θ - θʳ, and the error of the vertical integral of the reference,
+# which differs between columns over terrain, cancels too. Only the momentum equations change: mass, water and θ are transported as before, and
 # the hydrostatic integral, the geopotential and the moist density potential temperature θᵨ are
 # untouched (with water the force reads θᵨ, and θʳ is subtracted from θᵨ). The conversion between
 # kinetic and internal plus potential energy matches the advection of θ only to the size of the
 # discrete residual of the reference force, which is the same order as the truncation error of
 # the force itself.
 
-struct StandardAtmosphereReference{FT, A, P, C}
+struct StandardAtmosphereReference{FT, A, P, C, G}
     surface_temperature :: FT       # T₀ at the standard pressure, in K
     lapse_rate :: FT                # Γ of the troposphere, in K m⁻¹
     stratosphere_temperature :: FT  # Tˢ of the isothermal stratosphere, in K
     exponent :: A                   # a = cᵖᵈ Γ / g: T = T₀ Πᵃ in the troposphere (nothing until materialized)
     tropopause_exner_function :: P  # Πᵗ = (Tˢ / T₀)^(1 / a) (nothing until materialized)
     heat_capacity :: C              # cᵖᵈ (nothing until materialized)
+    geopotential :: G               # Φʳ at cell centers: the hydrostatic integral of θʳ (nothing until materialized)
 end
+
+@regional StandardAtmosphereReference
+
+Adapt.adapt_structure(to, reference::StandardAtmosphereReference) =
+    StandardAtmosphereReference(reference.surface_temperature, reference.lapse_rate, reference.stratosphere_temperature,
+                                reference.exponent, reference.tropopause_exner_function, reference.heat_capacity,
+                                adapt(to, reference.geopotential))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -49,7 +60,7 @@ function StandardAtmosphereReference(; surface_temperature = 288.0,
                                        lapse_rate = 0.0065,
                                        stratosphere_temperature = 216.65)
     T₀, Γ, Tˢ = promote(surface_temperature, lapse_rate, stratosphere_temperature)
-    return StandardAtmosphereReference(T₀, Γ, Tˢ, nothing, nothing, nothing)
+    return StandardAtmosphereReference(T₀, Γ, Tˢ, nothing, nothing, nothing, nothing)
 end
 
 Base.show(io::IO, reference::StandardAtmosphereReference) =
@@ -57,9 +68,10 @@ Base.show(io::IO, reference::StandardAtmosphereReference) =
               ", lapse_rate=", prettysummary(reference.lapse_rate),
               ", stratosphere_temperature=", prettysummary(reference.stratosphere_temperature), ")")
 
-materialize_pressure_gradient_reference(::Nothing, FT, constants) = nothing
+materialize_pressure_gradient_reference(::Nothing, grid, constants) = nothing
 
-function materialize_pressure_gradient_reference(reference::StandardAtmosphereReference, FT, constants)
+function materialize_pressure_gradient_reference(reference::StandardAtmosphereReference, grid, constants)
+    FT = eltype(grid)
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
     T₀ = convert(FT, reference.surface_temperature)
@@ -67,7 +79,7 @@ function materialize_pressure_gradient_reference(reference::StandardAtmosphereRe
     Tˢ = convert(FT, reference.stratosphere_temperature)
     a = convert(FT, cᵖᵈ * Γ / g)
     Πᵗ = (Tˢ / T₀)^(1 / a)
-    return StandardAtmosphereReference(T₀, Γ, Tˢ, a, Πᵗ, convert(FT, cᵖᵈ))
+    return StandardAtmosphereReference(T₀, Γ, Tˢ, a, Πᵗ, convert(FT, cᵖᵈ), CenterField(grid))
 end
 
 # θʳ(Π): T₀ Πᵃ / Π in the troposphere, Tˢ / Π above the tropopause
@@ -96,6 +108,46 @@ end
 end
 
 #####
+##### The geopotential of the reference: the model's hydrostatic integral of θʳ
+#####
+
+struct ReferencePotentialTemperature{E, R}
+    Π :: E
+    reference :: R
+end
+
+struct ReferenceSurfaceGeopotential{E, R}
+    Πᶠ :: E
+    reference :: R
+end
+
+Base.@propagate_inbounds Base.getindex(θʳ::ReferencePotentialTemperature, i, j, k) =
+    reference_potential_temperature(θʳ.reference, θʳ.Π[i, j, k])
+
+Base.@propagate_inbounds Base.getindex(Φˢʳ::ReferenceSurfaceGeopotential, i, j, k) =
+    reference_geopotential(Φˢʳ.reference, Φˢʳ.Πᶠ[i, j, 1])
+
+Adapt.adapt_structure(to, θʳ::ReferencePotentialTemperature) =
+    ReferencePotentialTemperature(adapt(to, θʳ.Π), adapt(to, θʳ.reference))
+
+Adapt.adapt_structure(to, Φˢʳ::ReferenceSurfaceGeopotential) =
+    ReferenceSurfaceGeopotential(adapt(to, Φˢʳ.Πᶠ), adapt(to, Φˢʳ.reference))
+
+compute_reference_geopotential!(::Nothing, grid, dynamics, cᵖᵈ) = nothing
+
+function compute_reference_geopotential!(reference, grid, dynamics, cᵖᵈ)
+    Π = dynamics.exner_function
+    Πᶠ = dynamics.interface_exner_function
+    @apply_regionally launch_reference_geopotential!(reference, grid, Π, Πᶠ, cᵖᵈ)
+    fill_halo_regions!(reference.geopotential)
+    return nothing
+end
+
+launch_reference_geopotential!(reference, grid, Π, Πᶠ, cᵖᵈ) =
+    launch!(architecture(grid), grid, :xy, _compute_geopotential!, reference.geopotential, grid,
+            ReferenceSurfaceGeopotential(Πᶠ, reference), ReferencePotentialTemperature(Π, reference), Π, Πᶠ, cᵖᵈ)
+
+#####
 ##### Departures from the reference, as indexable objects for the operators
 #####
 
@@ -105,9 +157,8 @@ struct PotentialTemperatureDeparture{T, E, R}
     reference :: R
 end
 
-struct GeopotentialDeparture{G, E, R}
+struct GeopotentialDeparture{G, R}
     Φ :: G
-    Π :: E
     reference :: R
 end
 
@@ -115,19 +166,19 @@ Base.@propagate_inbounds Base.getindex(θ̃::PotentialTemperatureDeparture, i, j
     θ̃.θ[i, j, k] - reference_potential_temperature(θ̃.reference, θ̃.Π[i, j, k])
 
 Base.@propagate_inbounds Base.getindex(Φ̃::GeopotentialDeparture, i, j, k) =
-    Φ̃.Φ[i, j, k] - reference_geopotential(Φ̃.reference, Φ̃.Π[i, j, k])
+    Φ̃.Φ[i, j, k] - Φ̃.reference.geopotential[i, j, k]
 
 Adapt.adapt_structure(to, θ̃::PotentialTemperatureDeparture) =
-    PotentialTemperatureDeparture(adapt(to, θ̃.θ), adapt(to, θ̃.Π), θ̃.reference)
+    PotentialTemperatureDeparture(adapt(to, θ̃.θ), adapt(to, θ̃.Π), adapt(to, θ̃.reference))
 
 Adapt.adapt_structure(to, Φ̃::GeopotentialDeparture) =
-    GeopotentialDeparture(adapt(to, Φ̃.Φ), adapt(to, Φ̃.Π), Φ̃.reference)
+    GeopotentialDeparture(adapt(to, Φ̃.Φ), adapt(to, Φ̃.reference))
 
 # The θ and Φ of the pressure-gradient force: the state itself without a reference
 pressure_gradient_potential_temperature(::Nothing, θ, Π) = θ
 pressure_gradient_potential_temperature(reference, θ, Π) = PotentialTemperatureDeparture(θ, Π, reference)
 pressure_gradient_geopotential(::Nothing, Φ, Π) = Φ
-pressure_gradient_geopotential(reference, Φ, Π) = GeopotentialDeparture(Φ, Π, reference)
+pressure_gradient_geopotential(reference, Φ, Π) = GeopotentialDeparture(Φ, reference)
 
 #####
 ##### The linearized departures of the gravity-wave substeps

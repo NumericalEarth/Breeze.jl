@@ -343,7 +343,7 @@ function AtmosphereModels.materialize_dynamics(dynamics::HydrostaticDynamics, gr
                                top_pressure, standard_pressure, nothing,
                                materialize_height_coordinate(dynamics.height_coordinate, grid, geopotential,
                                                              surface_geopotential, constants),
-                               materialize_pressure_gradient_reference(dynamics.pressure_gradient_reference, FT, constants))
+                               materialize_pressure_gradient_reference(dynamics.pressure_gradient_reference, grid, constants))
 end
 
 # The horizontal velocities are prognostic; `w` is the diagnosed velocity through the coordinate surfaces.
