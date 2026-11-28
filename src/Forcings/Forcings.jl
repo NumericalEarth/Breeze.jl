@@ -25,6 +25,7 @@ include("geostrophic_forcings.jl")
 include("subsidence_forcing.jl")
 include("specific_forcing.jl")
 include("held_suarez_forcing.jl")
+include("rayleigh_sponge.jl")
 include("temperature_forcing.jl")
 
 #####
