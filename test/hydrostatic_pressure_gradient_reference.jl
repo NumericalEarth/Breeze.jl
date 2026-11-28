@@ -79,8 +79,10 @@ function resting_mountain_model(; pressure_gradient_reference = nothing, timeste
     model = AtmosphereModel(grid; dynamics, microphysics, timestepper, thermodynamic_constants = constants,
                             formulation = moist_formulation(), momentum_advection = VectorInvariant())
 
-    set!(model; pˢ = surface_pressure)
-    p = Array(interior(model.dynamics.pressure))
+    # The state at the mid-layer pressures of each column, set in one call (on a PressureLevelGrid
+    # the density is that of the state)
+    x = xnodes(grid, Center())
+    p = [(A[k] + A[k+1]) / 2 + (B[k] + B[k+1]) / 2 * surface_pressure(x[i]) for i in 1:Nx, _ in 1:1, k in 1:Nz]
     θ = @. temperature(p) * (p₀ / p)^κ
     qᵗ = @. 0.006 * (p / p₀)^4
     set!(model; pˢ = surface_pressure, θ, qᵗ)
