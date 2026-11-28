@@ -205,7 +205,7 @@ Adapt.adapt_structure(to, dynamics::HydrostaticDynamics) =
                         dynamics.standard_pressure,
                         adapt(to, dynamics.moisture),
                         adapt(to, dynamics.height_coordinate),
-                        dynamics.pressure_gradient_reference)
+                        adapt(to, dynamics.pressure_gradient_reference))
 
 @regional HydrostaticDynamics
 
