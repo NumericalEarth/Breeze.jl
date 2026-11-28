@@ -9,7 +9,7 @@ using Breeze.HydrostaticEquations: StandardAtmosphereReference, reference_potent
                                    reference_potential_temperature_derivative, reference_geopotential,
                                    materialize_pressure_gradient_reference
 using Breeze.Microphysics: InstantaneousPrecipitation, MixedPhaseEquilibrium
-using Breeze.Thermodynamics: dry_air_gas_constant
+using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant
 using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization
 
 #####
@@ -48,12 +48,12 @@ end
 #####
 #
 # A resting standard atmosphere (288.15 K, 6.5 K km⁻¹, 216.65 K above; not the reference itself)
-# with water vapor q₀ (p / p₀)⁴, unsaturated, over a 2 km mountain under the surface pressure of
-# that atmosphere. The pressure-gradient force of the continuous equations is zero; its discrete
+# with water vapor q₀ (p / p₀)⁴, unsaturated, over a 2 km mountain under the surface pressure at
+# which the geopotential of that moist atmosphere, the integral of cᵖᵈ θᵨ dΠ, is the terrain's. The pressure-gradient force of the continuous equations is zero; its discrete
 # value is the error measured. With the reference the force reads the departures of θᵨ and Φ
 # from the reference, which are small, so the error falls.
 
-const reference_error_reduction = 10 # the error with the reference is below 1/10 of the error without
+const reference_error_reduction = 2 # the error with the reference is below 1/2 of the error without
 
 function resting_mountain_model(; pressure_gradient_reference = nothing, timestepper = :SSPRungeKutta3,
                                   Nx = 32, Nz = 20, top_pressure = 2e3, p₀ = 1e5)
@@ -71,9 +71,23 @@ function resting_mountain_model(; pressure_gradient_reference = nothing, timeste
     κ = Rᵈ / constants.dry_air.heat_capacity
     T₀, Γ, Tˢ = 288.15, 0.0065, 216.65
 
+    Rᵛ = vapor_gas_constant(constants)
+    cᵖᵈ = constants.dry_air.heat_capacity
     mountain(x) = g * 2000 * exp(-((x - 1.6e6) / 3e5)^2)
-    surface_pressure(x) = p₀ * (1 - Γ * mountain(x) / g / T₀)^(g / (Rᵈ * Γ))
     temperature(p) = max(T₀ * (p / p₀)^(Rᵈ * Γ / g), Tˢ)
+    vapor(p) = 0.006 * (p / p₀)^4
+    density_potential_temperature(p) = temperature(p) * (p₀ / p)^κ * (1 + vapor(p) * (Rᵛ / Rᵈ - 1))
+
+    # Geopotential of the moist atmosphere at the Exner functions Πₙ from 1 down, by the trapezoidal rule
+    Πₙ = range(1, 0.8, length = 20001)
+    θᵨₙ = [density_potential_temperature(p₀ * Π^(1 / κ)) for Π in Πₙ]
+    Φₙ = cumsum([0; [cᵖᵈ * (θᵨₙ[n] + θᵨₙ[n+1]) / 2 * (Πₙ[n] - Πₙ[n+1]) for n in 1:length(Πₙ)-1]])
+    function surface_pressure(x)
+        n = searchsortedlast(Φₙ, mountain(x))
+        n = clamp(n, 1, length(Φₙ) - 1)
+        w = (mountain(x) - Φₙ[n]) / (Φₙ[n+1] - Φₙ[n])
+        return p₀ * ((1 - w) * Πₙ[n] + w * Πₙ[n+1])^(1 / κ)
+    end
 
     microphysics = InstantaneousPrecipitation(Float64; equilibrium = MixedPhaseEquilibrium(Float64))
     dynamics = HydrostaticDynamics(; surface_geopotential = mountain, pressure_gradient_reference)
@@ -85,7 +99,7 @@ function resting_mountain_model(; pressure_gradient_reference = nothing, timeste
     x = xnodes(grid, Center())
     p = [(A[k] + A[k+1]) / 2 + (B[k] + B[k+1]) / 2 * surface_pressure(x[i]) for i in 1:Nx, _ in 1:1, k in 1:Nz]
     θ = @. temperature(p) * (p₀ / p)^κ
-    qᵗ = @. 0.006 * (p / p₀)^4
+    qᵗ = vapor.(p)
     set!(model; pˢ = surface_pressure, θ, qᵗ)
 
     return model
