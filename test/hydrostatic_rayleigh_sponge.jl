@@ -74,6 +74,31 @@ end
     @test all(u[.!damped] .== 20)          # below the sponge the wind is untouched
 end
 
+@testset "Rayleigh sponge with its heating: decay at the rate of the lifted layers [$timestepper]" for timestepper in
+        (:SSPRungeKutta3, :GravityWaveMultirateInfinitesimalStep)
+
+    # With the heating the layers and the lid rise, and the rate of each layer changes: the decay
+    # follows ∫ γ(z(t)) dt, accumulated here by the trapezoidal rule from the heights after each step
+    model = sponge_slice(; timestepper)
+    γ⁰, _, _ = layer_rates(model)
+    Δt, Nt = 60.0, 60
+    ∫γ = zeros(length(γ⁰))
+    for _ in 1:Nt
+        γ⁻, _, _ = layer_rates(model)
+        time_step!(model, Δt)
+        γ⁺, _, _ = layer_rates(model)
+        ∫γ .+= Δt .* (γ⁻ .+ γ⁺) ./ 2
+    end
+    u = Array(interior(model.velocities.u))[1, 1, :]
+    damped = γ⁰ .> 0
+    measured = -log.(u[damped] ./ 20) ./ ∫γ[damped]
+    frozen = -log.(u[damped] ./ 20) ./ (γ⁰[damped] .* Δt .* Nt)
+    @info "heated sponge decay / ∫ γ dt by layer [$timestepper]: $(round.(measured, digits=8)); against the initial rates: $(round.(frozen, digits=6))"
+    # The heights change by under 1% of a layer per step, so the trapezoidal rule is accurate to
+    # ~ (Δt ∂ₜγ)² / 12 relative, well below 1e-4; a second application of the forcing would give 2
+    @test all(abs.(measured .- 1) .< 1e-4)
+end
+
 @testset "Rayleigh sponge: the kinetic energy removed returns as heat [$timestepper]" for timestepper in
         (:SSPRungeKutta3, :GravityWaveMultirateInfinitesimalStep)
 
