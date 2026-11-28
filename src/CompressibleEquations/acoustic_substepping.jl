@@ -877,16 +877,19 @@ end
 # `finalize_time_averaged_velocity!` normalizes it (see Section 10).
 function remove_moisture_content!(substepper::AcousticSubstepper, model, U⁰, Δτ)
     grid = model.grid
-
-    # The divergence reads the horizontal sums across the east and north faces of each cell, which
-    # the substeps accumulate in the interior only: exchange them on distributed grids.
-    M = substepper.time_averaged_velocities
-    fill_substep_halos!((M.u, M.v), model)
-
+    fill_integrated_momentum_halos!(substepper, model)
     launch!(architecture(grid), grid, :xyz, _remove_moisture_content!,
             substepper.density_potential_temperature_perturbation,
             substepper.stage_end_moisture_content,
             fast_content_arguments(substepper, model, U⁰)..., Δτ, 1 - substepper.forward_weight)
+    return nothing
+end
+
+# `fast_content_divergence` reads the horizontal sums `M` across the east and north faces of a cell,
+# and the substeps accumulate them in the interior only: on distributed grids, exchange them first.
+function fill_integrated_momentum_halos!(substepper, model)
+    M = substepper.time_averaged_velocities
+    fill_substep_halos!((M.u, M.v), model)
     return nothing
 end
 
@@ -2503,6 +2506,7 @@ function apply_open_boundary_relaxation!(substepper, model, grid, arch, stage, n
     west, east = is_active_open_bc(bcs_u.west), is_active_open_bc(bcs_u.east)
     south, north = is_active_open_bc(bcs_v.south), is_active_open_bc(bcs_v.north)
     west || east || south || north || return nothing
+    fill_integrated_momentum_halos!(substepper, model)
 
     Nx, Ny, _ = size(grid)
     α   = substepper.open_boundary_relaxation
@@ -2543,26 +2547,22 @@ end
     end
 end
 
-# Whether a wall closes the left or the right side of a direction with topology `T`. The topology of
-# a `Distributed` grid is that of the rank: a `Bounded` direction that is partitioned is
-# `TwoSided{Closed, Connected}` on the first rank, `TwoSided{Connected, Closed}` on the last, and
-# `TwoSided{Connected, Connected}` between them, so a test for `Bounded` finds no wall at all.
-left_side_is_closed(T) = false
-left_side_is_closed(::Type{<:TwoSided{Closed}}) = true
-right_side_is_closed(T) = false
-right_side_is_closed(::Type{<:TwoSided{<:Any, Closed}}) = true
+# Whether the left and right sides of a dimension are walls. On a distributed grid either side
+# may be a seam with another rank instead.
+closed_sides(::Type{TwoSided{L, R}}) where {L, R} = (L === Closed, R === Closed)
+closed_sides(topology) = (false, false)
 
 function enforce_wall_impenetrability!(substepper, model, grid, arch)
     TX, TY, _ = topology(grid)
     Nx, Ny, _ = size(grid)
     ρu′ = substepper.momentum_perturbation.u
     ρv′ = substepper.momentum_perturbation.v
+    west, east = closed_sides(TX)
+    south, north = closed_sides(TY)
     # Auxiliary `nothing` BCs do not zero faces. Enforce zero perturbations explicitly
     # to match the topology-aware divergence and hold prescribed flow in the stage-entry state.
-    xl, xr = left_side_is_closed(TX), right_side_is_closed(TX)
-    yl, yr = left_side_is_closed(TY), right_side_is_closed(TY)
-    (xl || xr) && launch!(arch, grid, :yz, _zero_x_wall_faces!, ρu′, Nx, xl, xr)
-    (yl || yr) && launch!(arch, grid, :xz, _zero_y_wall_faces!, ρv′, Ny, yl, yr)
+    (west || east) && launch!(arch, grid, :yz, _zero_x_wall_faces!, ρu′, Nx, west, east)
+    (south || north) && launch!(arch, grid, :xz, _zero_y_wall_faces!, ρv′, Ny, south, north)
     return nothing
 end
 
