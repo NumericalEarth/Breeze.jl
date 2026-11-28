@@ -11,13 +11,19 @@ args = parse_args(ARGS)
 
 const REACTANT_COMPAT = VERSION < v"1.14-" && Base.JLOptions().check_bounds != 1
 
-# These aren't test files, they are only used as setup for other tests.
-delete!(testsuite, "setup")
-delete!(testsuite, "reactant/weno_compilation_setup")
-delete!(testsuite, "reactant/microphysics_compilation_setup")
+# These aren't test files: the setup of other tests, the MPI worker scripts that the drivers in
+# `distributed/` launch on several ranks, and the definition of the groups of CI.
+include("test_groups.jl")
+delete!(testsuite, "test_groups")
+filter!(((name, _),) -> is_test_file(name), testsuite)
 
-# MPI worker scripts are launched on several ranks by the drivers in `distributed/`, never run directly.
-filter!(((name, _),) -> !startswith(name, "mpi/"), testsuite)
+# The CPU jobs of CI each run one group of test files (see `test_groups.toml`).
+const TEST_GROUP = get(ENV, "BREEZE_TEST_GROUP", "")
+if !isempty(TEST_GROUP)
+    groups = check_test_groups(@__DIR__)
+    haskey(groups, TEST_GROUP) || error("BREEZE_TEST_GROUP=$TEST_GROUP: the groups are $(join(sort!(collect(keys(groups))), ", "))")
+    filter!(((name, _),) -> name in groups[TEST_GROUP], testsuite)
+end
 
 if filter_tests!(testsuite, args)
     # Reactant compilation tests require --check-bounds=auto (Reactant/Enzyme
