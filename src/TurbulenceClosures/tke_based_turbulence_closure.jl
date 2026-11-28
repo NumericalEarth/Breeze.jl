@@ -200,24 +200,44 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct a [`TKEBasedTurbulenceClosure`](@ref). The defaults are the calibrated configuration: a
 [`GradientLimitedMixingLength`](@ref), [`TurbulentRichardsonStabilityFunction`](@ref), the [`DoubleGaussian`](@ref)
-subgrid distribution with its latent static stability, and a [`HeatingBudgetFlux`](@ref). The mixing length has the
-wall coefficient ``ℂˢ = 0.4 (ℂᴰ⁰ / ℂᵘ⁰³)^{1/4}`` of the neutral values of `stability_functions`,
-[`neutral_wall_length_coefficient`](@ref)`(stability_functions)` (1.299067385616381 for the default stability
-functions); a `mixing_length` that is given keeps its own ``ℂˢ``.
+subgrid distribution with its latent static stability, and a [`HeatingBudgetFlux`](@ref).
+
+The other keyword arguments replace coefficients by name, whichever component holds them, as
+[`with_parameters`](@ref) does; [`closure_parameters`](@ref) lists them.
+
+Without a `mixing_length`, the mixing length is a [`GradientLimitedMixingLength`](@ref) with the
+interior slope ``ℂⁱ = 1.5609936948461662`` and the wall coefficient
+``ℂˢ = 0.4 (ℂᴰ⁰ / ℂᵘ⁰³)^{1/4}`` of the neutral values of the stability functions,
+[`neutral_wall_length_coefficient`](@ref)`(stability_functions)` (1.299067385616381 for the default
+stability functions). When coefficients are given, this ``ℂˢ`` is derived after they are replaced,
+from the stability functions in the float type `FT`, so it follows replaced ``ℂᵘ⁰`` and ``ℂᴰ⁰``,
+unless ``ℂˢ`` itself is given. A `mixing_length` that is given keeps its own ``ℂˢ``.
+
+```jldoctest
+using Breeze
+
+closure = TKEBasedTurbulenceClosure(; ℂᵘ⁰ = 0.2, ℂᴰ⁰ = 0.5)
+closure.mixing_length.ℂˢ == neutral_wall_length_coefficient(closure.stability_functions)
+
+# output
+true
+```
 """
 function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitTimeDiscretization(),
                                    FT = Oceananigans.defaults.FloatType;
                                    stability_functions = TurbulentRichardsonStabilityFunction(),
-                                   mixing_length = GradientLimitedMixingLength(ℂˢ = neutral_wall_length_coefficient(stability_functions),
-                                                                               ℂⁱ = 1.5609936948461662),
+                                   mixing_length = nothing,
                                    subgrid_distribution = DoubleGaussian(FT),
                                    static_stability = default_static_stability(subgrid_distribution),
                                    minimum_tke = 1e-6,
                                    shear = GridMeanShear(),
                                    minimum_shear_squared = nothing,
                                    negative_tke_damping_time_scale = 1minute,
-                                   heating_budget_flux = HeatingBudgetFlux(FT)) where TD
+                                   heating_budget_flux = HeatingBudgetFlux(FT),
+                                   coefficients...) where TD
 
+    derived_wall_coefficient = isnothing(mixing_length)
+    derived_wall_coefficient && (mixing_length = default_mixing_length(stability_functions))
     shear = with_minimum_shear_squared(shear, minimum_shear_squared)
     validate_shear(shear)
 
@@ -232,14 +252,33 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
     heating_budget_flux = convert_eltype(FT, heating_budget_flux)
     validate_heating_budget_flux(heating_budget_flux, static_stability, subgrid_distribution)
 
-    return TKEBasedTurbulenceClosure{TD}(mixing_length,
-                                         stability_functions,
-                                         static_stability,
-                                         convert(FT, minimum_tke),
-                                         convert_eltype(FT, shear),
-                                         convert(FT, negative_tke_damping_time_scale),
-                                         subgrid_distribution,
-                                         heating_budget_flux)
+    closure = TKEBasedTurbulenceClosure{TD}(mixing_length,
+                                            stability_functions,
+                                            static_stability,
+                                            convert(FT, minimum_tke),
+                                            convert_eltype(FT, shear),
+                                            convert(FT, negative_tke_damping_time_scale),
+                                            subgrid_distribution,
+                                            heating_budget_flux)
+
+    return with_coefficients(closure, FT, derived_wall_coefficient, NamedTuple(coefficients))
+end
+
+default_mixing_length(stability_functions) =
+    GradientLimitedMixingLength(ℂˢ = neutral_wall_length_coefficient(stability_functions), ℂⁱ = 1.5609936948461662)
+
+with_coefficients(closure, FT, derived_wall_coefficient, ::NamedTuple{()}) = closure
+
+# The coefficients replaced, in the closure's float type (integer counts stay integers); then the wall coefficient
+# derived from the replaced stability functions, unless the mixing length or ℂˢ was given
+function with_coefficients(closure, FT, derived_wall_coefficient, coefficients)
+    scalars = closure_scalars(closure)
+    converted = map((name, c) -> haskey(scalars, name) && scalars[name] isa Integer ? c : convert(FT, c),
+                    keys(coefficients), values(coefficients))
+    closure = with_parameters(closure; NamedTuple{keys(coefficients)}(converted)...)
+    derived_wall_coefficient && !haskey(coefficients, :ℂˢ) || return closure
+    ℂˢ = convert(FT, neutral_wall_length_coefficient(closure.stability_functions))
+    return with_parameters(closure; ℂˢ)
 end
 
 TKEBasedTurbulenceClosure(FT::DataType; kw...) =

@@ -55,7 +55,7 @@ end
         @test closure.negative_tke_damping_time_scale == FT(60)
         # the diffusivities have no caps
         @test !any(name -> occursin("maximum", string(name)), fieldnames(typeof(closure)))
-        @test_throws MethodError plain_closure(FT; maximum_viscosity = 100)
+        @test_throws ArgumentError plain_closure(FT; maximum_viscosity = 100)
 
         # The neutral log layer: von Kármán constant, surface TKE, Prandtl number; and the
         # stratified steady state: the critical Richardson number
@@ -151,6 +151,25 @@ column(field) = Array(interior(field, 1, 1, :))
     # A mixing length that is given keeps its wall coefficient
     @test plain_closure(FT; stability_functions = changed,
                         mixing_length = GradientLimitedMixingLength(ℂˢ = 2)).mixing_length.ℂˢ === FT(2)
+
+    # Coefficients replaced by name: the wall coefficient is derived from the replaced stability functions
+    replaced = TKEBasedTurbulenceClosure(FT; ℂᵘ⁰ = 0.12, ℂᴰ⁰ = 0.3, ℂⁱ = 1.2)
+    @test replaced.mixing_length.ℂˢ === FT(neutral_wall_length_coefficient(replaced.stability_functions))
+    @test replaced.mixing_length.ℂˢ ≈ derived.ℂˢ
+    @test replaced == with_parameters(TKEBasedTurbulenceClosure(FT; stability_functions = changed);
+                                      ℂⁱ = FT(1.2), ℂˢ = replaced.mixing_length.ℂˢ)
+    @test closure_parameters(replaced).ℂᵘ⁰ === FT(0.12)
+    @test TKEBasedTurbulenceClosure(FT; ℂᵘ⁰ = 0.12, ℂˢ = 2).mixing_length.ℂˢ === FT(2)
+    @test TKEBasedTurbulenceClosure(FT; mixing_length = GradientLimitedMixingLength(ℂˢ = 2),
+                                    ℂᵘ⁰ = 0.12).mixing_length.ℂˢ === FT(2)
+    # the default coefficients, given, give the default closure (in Float32 the wall coefficient is derived from
+    # the Float32 coefficients, within round-off of the default)
+    @test TKEBasedTurbulenceClosure(Float64; ℂᵘ⁰ = 0.15900569445804447) == TKEBasedTurbulenceClosure(Float64)
+    @test TKEBasedTurbulenceClosure(FT; ℂᵘ⁰ = 0.15900569445804447).mixing_length.ℂˢ ≈ FT(1.299067385616381)
+    shoc = SimplifiedHigherOrderClosure(FT; ℂᴾ = 1)
+    @test shoc == with_parameters(SimplifiedHigherOrderClosure(FT); ℂᴾ = FT(1))
+    @test shoc isa SimplifiedHigherOrderClosure
+    @test_throws ArgumentError TKEBasedTurbulenceClosure(FT; ℂ_not_a_coefficient = 1)
 
     @test GradientLimitedMixingLength(2).ℂⁱ == 2
     @test GradientLimitedMixingLength{FT}(2).ℂⁱ === FT(2)
