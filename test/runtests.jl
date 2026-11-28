@@ -17,7 +17,7 @@ include("test_groups.jl")
 delete!(testsuite, "test_groups")
 filter!(((name, _),) -> is_test_file(name), testsuite)
 
-# The CPU jobs of CI each run one group of test files (see `test_groups.toml`).
+# The CPU jobs of CI each run one group of test files (see `test_groups.jl`).
 const TEST_GROUP = get(ENV, "BREEZE_TEST_GROUP", "")
 if !isempty(TEST_GROUP)
     groups = check_test_groups(@__DIR__)

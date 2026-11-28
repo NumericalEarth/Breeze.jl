@@ -66,7 +66,7 @@ jobs:
   test:
     needs: check-files
     if: ${{ needs.check-files.outputs.files == 'true' }}
-    # The CPU jobs each run one group of test files (`test/test_groups.toml`); the GPU jobs run all of them.
+    # The CPU jobs each run one group of test files (`test/test_groups.jl`); the GPU jobs run all of them.
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - check-bounds ${{ matrix.check-bounds }} - ${{ github.event_name }}${{ matrix.group != 'all' && format(' - group {0}', matrix.group) || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
