@@ -409,18 +409,22 @@ Base.@propagate_inbounds Base.getindex(Φ′::GeopotentialPerturbation, i, j, k)
 # The pressure-gradient force is bilinear in θ and (Π, Φ), so its linearization is the force of
 # θ′ over the frozen Exner function with the geopotential perturbation, plus the force of the
 # frozen θ over the Exner function perturbation.
-@inline function fast_x_velocity_tendency(i, j, k, grid, θ′, pˢ′, Φ′, θᴸ, Πᴸ, dΠdpˢ, dΦdpˢ, cᵖᵈ)
+# With a `pressure_gradient_reference` the three are its linearized departures (see
+# `pressure_gradient_reference.jl`); without one they are θ′, Φ′ and θᴸ themselves.
+@inline function fast_x_velocity_tendency(i, j, k, grid, θ′, pˢ′, Φ′, θᴸ, Πᴸ, dΠdpˢ, dΦdpˢ, cᵖᵈ, reference)
     Π′ = ExnerFunctionPerturbation(dΠdpˢ, pˢ′)
     Φ′ = GeopotentialPerturbation(Φ′, dΦdpˢ, pˢ′)
-    return ( - x_pressure_gradient_acceleration(i, j, k, grid, θ′, Πᴸ, Φ′, cᵖᵈ)
-             - x_pressure_gradient_acceleration(i, j, k, grid, θᴸ, Π′, ZeroField(eltype(grid)), cᵖᵈ))
+    θ̃′, Φ̃′, θ̃ᴸ = linearized_pressure_gradient_departures(reference, θ′, Φ′, θᴸ, Π′, Πᴸ)
+    return ( - x_pressure_gradient_acceleration(i, j, k, grid, θ̃′, Πᴸ, Φ̃′, cᵖᵈ)
+             - x_pressure_gradient_acceleration(i, j, k, grid, θ̃ᴸ, Π′, ZeroField(eltype(grid)), cᵖᵈ))
 end
 
-@inline function fast_y_velocity_tendency(i, j, k, grid, θ′, pˢ′, Φ′, θᴸ, Πᴸ, dΠdpˢ, dΦdpˢ, cᵖᵈ)
+@inline function fast_y_velocity_tendency(i, j, k, grid, θ′, pˢ′, Φ′, θᴸ, Πᴸ, dΠdpˢ, dΦdpˢ, cᵖᵈ, reference)
     Π′ = ExnerFunctionPerturbation(dΠdpˢ, pˢ′)
     Φ′ = GeopotentialPerturbation(Φ′, dΦdpˢ, pˢ′)
-    return ( - y_pressure_gradient_acceleration(i, j, k, grid, θ′, Πᴸ, Φ′, cᵖᵈ)
-             - y_pressure_gradient_acceleration(i, j, k, grid, θᴸ, Π′, ZeroField(eltype(grid)), cᵖᵈ))
+    θ̃′, Φ̃′, θ̃ᴸ = linearized_pressure_gradient_departures(reference, θ′, Φ′, θᴸ, Π′, Πᴸ)
+    return ( - y_pressure_gradient_acceleration(i, j, k, grid, θ̃′, Πᴸ, Φ̃′, cᵖᵈ)
+             - y_pressure_gradient_acceleration(i, j, k, grid, θ̃ᴸ, Π′, ZeroField(eltype(grid)), cᵖᵈ))
 end
 
 #####
@@ -477,7 +481,8 @@ pressure_gradient_arguments(substepper, model) =
      substepper.linearization.Π,
      substepper.linearization.dΠdpˢ,
      substepper.linearization.dΦdpˢ,
-     model.thermodynamic_constants.dry_air.heat_capacity)
+     model.thermodynamic_constants.dry_air.heat_capacity,
+     model.dynamics.pressure_gradient_reference)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

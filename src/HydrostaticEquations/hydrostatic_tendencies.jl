@@ -328,15 +328,17 @@ function AtmosphereModels.compute_momentum_tendencies!(model::HydrostaticModel, 
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
+    reference = dynamics.pressure_gradient_reference
+    Π = dynamics.exner_function
 
     velocity_args = (model.advection.momentum,
                      model.coriolis,
                      model.velocities,
                      dynamics.density,
                      dynamics.vertical_mass_flux,
-                     model.formulation.potential_temperature,
-                     dynamics.exner_function,
-                     dynamics.geopotential,
+                     pressure_gradient_potential_temperature(reference, model.formulation.potential_temperature, Π),
+                     Π,
+                     pressure_gradient_geopotential(reference, dynamics.geopotential, Π),
                      model.thermodynamic_constants.dry_air.heat_capacity,
                      dynamics.hyperdiffusion)
 

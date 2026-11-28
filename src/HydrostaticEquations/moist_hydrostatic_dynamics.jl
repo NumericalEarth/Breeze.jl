@@ -268,7 +268,8 @@ with_moisture(dynamics, microphysics, grid) =
                         dynamics.standard_pressure,
                         HydrostaticMoisture(grid, dynamics.surface_pressure, dynamics.density,
                                             moist_stage_fallout(microphysics, grid)),
-                        dynamics.height_coordinate)
+                        dynamics.height_coordinate,
+                        dynamics.pressure_gradient_reference)
 
 # A model with a microphysics scheme carries water, and its dynamics the diagnostics of the
 # moist column
@@ -698,15 +699,17 @@ function AtmosphereModels.compute_momentum_tendencies!(model::MoistHydrostaticMo
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
+    reference = dynamics.pressure_gradient_reference
+    Π = dynamics.exner_function
 
     velocity_args = (model.advection.momentum,
                      model.coriolis,
                      model.velocities,
                      dynamics.density,
                      dynamics.vertical_mass_flux,
-                     dynamics.moisture.density_potential_temperature,
-                     dynamics.exner_function,
-                     dynamics.geopotential,
+                     pressure_gradient_potential_temperature(reference, dynamics.moisture.density_potential_temperature, Π),
+                     Π,
+                     pressure_gradient_geopotential(reference, dynamics.geopotential, Π),
                      model.thermodynamic_constants.dry_air.heat_capacity,
                      dynamics.hyperdiffusion)
 
