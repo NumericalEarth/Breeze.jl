@@ -85,22 +85,23 @@ function resting_mountain_model(; pressure_gradient_reference = nothing, state =
 
     reference = materialize_pressure_gradient_reference(StandardAtmosphereReference(), grid, constants)
     if state == :reference
-        # Φʳ(Πˢ) = Φˢ in the troposphere: Πˢ = (1 - a Φˢ / (cᵖᵈ T₀))^(1 / a)
+        # Φʳ(Πˢ) = Φˢ in the troposphere (anonymous functions: named local functions in the two
+        # branches would be the same function): Πˢ = (1 - a Φˢ / (cᵖᵈ T₀))^(1 / a)
         a, T₀ = reference.exponent, reference.surface_temperature
-        surface_pressure(x) = p₀ * (1 - a * mountain(x) / (cᵖᵈ * T₀))^(1 / (a * κ))
-        density_potential_temperature(Π) = reference_potential_temperature(reference, Π)
+        surface_pressure = x -> p₀ * (1 - a * mountain(x) / (cᵖᵈ * T₀))^(1 / (a * κ))
+        density_potential_temperature = Π -> reference_potential_temperature(reference, Π)
     else
         T₀, Γ, Tˢ = 288.15, 0.0065, 216.65
-        standard(Π) = max(T₀ * Π^(cᵖᵈ * Γ / g), Tˢ) / Π * vapor_factor(p₀ * Π^(1 / κ))
-        density_potential_temperature(Π) = standard(Π)
+        standard = Π -> max(T₀ * Π^(cᵖᵈ * Γ / g), Tˢ) / Π * vapor_factor(p₀ * Π^(1 / κ))
+        density_potential_temperature = standard
         # The geopotential of this moist atmosphere at Πₙ from 1 down, by the trapezoidal rule
         Πₙ = range(1, 0.8, length = 20001)
         θᵨₙ = standard.(Πₙ)
         Φₙ = cumsum([0; [cᵖᵈ * (θᵨₙ[n] + θᵨₙ[n+1]) / 2 * (Πₙ[n] - Πₙ[n+1]) for n in 1:length(Πₙ)-1]])
-        function surface_pressure(x)
+        surface_pressure = x -> begin
             n = clamp(searchsortedlast(Φₙ, mountain(x)), 1, length(Φₙ) - 1)
             w = (mountain(x) - Φₙ[n]) / (Φₙ[n+1] - Φₙ[n])
-            return p₀ * ((1 - w) * Πₙ[n] + w * Πₙ[n+1])^(1 / κ)
+            p₀ * ((1 - w) * Πₙ[n] + w * Πₙ[n+1])^(1 / κ)
         end
     end
 
