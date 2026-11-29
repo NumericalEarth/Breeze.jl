@@ -57,6 +57,10 @@ elseif Sys.islinux() && get(ENV, "GITHUB_ACTIONS", "false") == "true" && availab
     ENV["JULIA_TEST_MAXRSS_MB"] = "2500"
 end
 
-serial = collect(filter(startswith("distributed/"), keys(testsuite)))
+# Run alone: the distributed drivers, and the files whose worker alone takes most of the memory of a
+# runner (about 20 GiB for `closure_kernel_arguments` on Julia 1.11, and more for compiling the
+# gradient of the closure with Reactant), which ran the GPU runners out of memory among other workers.
+const MEMORY_HEAVY_TESTS = ("closure_kernel_arguments", "reactant/tke_closure_gradient")
+serial = collect(filter(name -> startswith(name, "distributed/") || name in MEMORY_HEAVY_TESTS, keys(testsuite)))
 
 runtests(Breeze, args; testsuite, serial)
