@@ -175,8 +175,9 @@ end
     return ifelse(bottom, Bˢ, zero(FT)), ifelse(bottom, Pˢ, zero(FT))
 end
 
-@kernel function _compute_applied_flux_conversions!(cl, grid, s, Kᶜ, Kᵘ, u, v, e, bottom_bcs, bc_args)
+@kernel function _compute_applied_flux_conversions!(cl, grid, closure, s, Kᶜ, Kᵘ, u, v, e, bottom_bcs, bc_args)
     i, j, k = @index(Global, NTuple)
+    closure_ij = getclosure(i, j, closure)
     B, P, Bᴸ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
     Bˢ, Pˢ = surface_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, u, v, bottom_bcs, bc_args)
     Gᑫ = store_heating_flux_conversions!(cl, i, j, k, grid, s.ρ)
@@ -187,7 +188,7 @@ end
         cl.P[i, j, k] = P + Pˢ
         cl.Bˢ[i, j, k] = Bˢ
         cl.Pˢ[i, j, k] = Pˢ
-        cl.ωᴮ[i, j, k] = -min(0, B) / applied_flux_buoyancy_sink_tke(i, j, k, grid, e)
+        cl.ωᴮ[i, j, k] = -min(0, B) / applied_flux_buoyancy_sink_tke(i, j, k, grid, closure_ij, e)
     end
 end
 
@@ -227,7 +228,7 @@ function compute_applied_flux_conversions!(fields::SubgridCloudFields{<:AppliedF
     cl = fields.cloud
     s = applied_flux_state(model)
     u, v = model.velocities.u, model.velocities.v
-    launch!(arch, grid, :xyz, _compute_applied_flux_conversions!, cl, grid, s, closure_fields.Kᶜ,
+    launch!(arch, grid, :xyz, _compute_applied_flux_conversions!, cl, grid, closure, s, closure_fields.Kᶜ,
             closure_fields.Kᵘ, u, v, tracers[TKE_NAME], applied_flux_bottom_bcs(model), boundary_condition_args(model))
     return nothing
 end
@@ -304,21 +305,42 @@ end
     return (wˡᵒʷ * Lˡᵒʷ + wᵘᵖ * Lᵘᵖ) / ρΔz
 end
 
-@kernel function _give_solved_conversions!(ρe, cl, grid, closure, s, Kᶜ, Kᵘ, u, v)
+# The conversions of the solved fluxes, from the state the solves of momentum and of the scalars produced, given to
+# the TKE before its solve. The positive part B⁺ of the buoyancy conversion is a source. The negative part B⁻, the
+# work of the diffusivities against a stable stratification, is a sink of the TKE that the diffusivities make
+# proportional to e, with the rate -B⁻ / e; it is taken in backward Euler, e ← e / (1 - Δt B⁻ / e), so the TKE pays
+#
+#     e - e / (1 - Δt B⁻ / e) = e x / (e + x),   x = -Δt B⁻ ≥ 0,
+#
+# which is -Δt B⁻ as Δt → 0 and never more than e, however large -Δt B⁻ / e is. Taken explicitly, the sink would
+# overshoot e wherever -Δt B⁻ / e > 1 / (1 + Δt ω) (ω the dissipation rate), and the TKE of a stable layer would flip
+# from step to step. What the TKE does not pay of -Δt B⁻ the internal energy pays (`_correct_tke_to_solved_conversions!`),
+# so that the energy closes. The sink is the solved conversion's, so the solve itself keeps only the dissipation rate.
+@kernel function _give_solved_conversions!(ρe, Lᵉ, cl, grid, closure, s, Kᶜ, Kᵘ, u, v)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     θʷ, qʷ, _ = distributed_water(s, grid)
     Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
-    Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, cl, @inbounds(cl.stage_time_step[1, 1, 1]))
+    Δt = @inbounds cl.stage_time_step[1, 1, 1]
+    Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, cl, Δt)
     Bᴸⁱ = solved_latent_conversionᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, qʷ, θʷ)
     Pⁱ = Pᵖ + Dᵘ
     Bⁱ = max(Bᵖ + Bᴸⁱ, zero(Bᵖ))
+    x = -Δt * min(Bᵖ + Bᴸⁱ, zero(Bᵖ))
     ℂᴾ = shear_production_fraction(closure_ij.stability_functions)
+    active = !inactive_cell(i, j, k, grid)
     @inbounds begin
+        ρᵢ = s.ρ[i, j, k]
+        e = ρe[i, j, k] / ρᵢ
+        paid = ifelse(e > 0, e * x / (e + x), zero(e))
+        ω = cl.ωᴰ[i, j, k] # the dissipation rate of the evaluation of the closure
         cl.Pⁱ[i, j, k] = Pⁱ
         cl.Bⁱ[i, j, k] = Bⁱ
         cl.Bᴸⁱ[i, j, k] = Bᴸⁱ
-        ρe[i, j, k] += cl.stage_time_step[1, 1, 1] * s.ρ[i, j, k] * (ℂᴾ * Pⁱ + Bⁱ) * !inactive_cell(i, j, k, grid)
+        cl.Bⁱ⁻[i, j, k] = -paid / Δt * active
+        cl.ωᴮ[i, j, k] = 0
+        Lᵉ[i, j, k] = -ω * active
+        ρe[i, j, k] += ρᵢ * (Δt * (ℂᴾ * Pⁱ + Bⁱ) - paid) * active
     end
 end
 
@@ -329,8 +351,8 @@ function give_solved_conversions!(closure_fields, closure, model)
     fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
     u = XFaceVelocity(model.momentum.ρu, s.ρ, grid)
     v = YFaceVelocity(model.momentum.ρv, s.ρ, grid)
-    launch!(grid.architecture, grid, :xyz, _give_solved_conversions!, model.tracers[TKE_NAME], cl, grid, closure, s,
-            closure_fields.Kᶜ, closure_fields.Kᵘ, u, v)
+    launch!(grid.architecture, grid, :xyz, _give_solved_conversions!, model.tracers[TKE_NAME], closure_fields.Lᵉ, cl, grid,
+            closure, s, closure_fields.Kᶜ, closure_fields.Kᵘ, u, v)
     return nothing
 end
 
@@ -341,33 +363,38 @@ end
     @inbounds cl.Pˢ[i, j, k] + cl.Bˢ[i, j, k] + heating_flux_conversion(cl, i, j, k) + ifelse(injected, zero(cl.Bᴸ[i, j, k]), cl.Bᴸ[i, j, k])
 
 #####
-##### The floor of e in the buoyancy sink rate
+##### The TKE of the buoyancy sink rate
 #####
 
-@inline buoyancy_sink_floor(fields, closure, FT) = closure.minimum_tke
-@inline buoyancy_sink_floor(::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, FT) = buoyancy_sink_floor_value(FT)
-@inline buoyancy_sink_floor_value(FT) = sqrt(floatmin(FT))
-
-@inline buoyancy_sink_tke(i, j, k, grid, fields, closure, e) = @inbounds max(e[i, j, k], buoyancy_sink_floor(fields, closure, grid_float_type(grid)))
+@inline buoyancy_sink_tke(i, j, k, grid, fields, closure, e) = @inbounds max(e[i, j, k], closure.minimum_tke)
 
 @inline buoyancy_sink_tke(i, j, k, grid, ::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, e) =
-    applied_flux_buoyancy_sink_tke(i, j, k, grid, e)
+    applied_flux_buoyancy_sink_tke(i, j, k, grid, closure, e)
 
-@inline positive_tkeᶜᶜᶜ(i, j, k, grid, e) = @inbounds max(e[i, j, k], zero(eltype(e)))
+@inline squared_turbulent_velocityᶜᶜᶠ(i, j, k, grid, closure, e) = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)^2
 
-@inline function applied_flux_buoyancy_sink_tke(i, j, k, grid, e)
+# The buoyancy conversion of a cell is the half-cell sum of those of its faces, -Kᶜ N², whose diffusivities
+# Kᶜ = 𝕊ᶜ ℓ u carry the TKE through the turbulent velocity u of the faces. The sink rate ωᴮ = -B⁻ / ū² of the
+# evaluation of the closure divides by the same half-cell sum of u², so that ωᴮ = 𝕊ᶜ ℓ N² / u for one face: of the
+# order of N wherever the mixing length is the buoyancy length u / N, however small e is. (The vertically implicit
+# stages take the solved conversion in backward Euler instead, `_give_solved_conversions!`.)
+@inline function applied_flux_buoyancy_sink_tke(i, j, k, grid, closure, e)
     FT = grid_float_type(grid)
     Nz = size(grid, 3)
     zᶜ = znode(i, j, k, grid, Center(), Center(), Center())
     wˡᵒʷ = ifelse(k > 1, zᶜ - znode(i, j, k, grid, Center(), Center(), Face()), zero(FT))
     wᵘᵖ = ifelse(k < Nz, znode(i, j, k + 1, grid, Center(), Center(), Face()) - zᶜ, zero(FT))
-    eˡᵒʷ = ifelse(k > 1, ℑzᵃᵃᶠ(i, j, max(k, 2), grid, positive_tkeᶜᶜᶜ, e), zero(FT))
-    eᵘᵖ = ifelse(k < Nz, ℑzᵃᵃᶠ(i, j, min(k + 1, Nz), grid, positive_tkeᶜᶜᶜ, e), zero(FT))
-    ē = (wˡᵒʷ * eˡᵒʷ + wᵘᵖ * eᵘᵖ) / (wˡᵒʷ + wᵘᵖ)
-    return max(ē, buoyancy_sink_floor_value(FT))
+    u²ˡᵒʷ = squared_turbulent_velocityᶜᶜᶠ(i, j, max(k, 2), grid, closure, e)
+    u²ᵘᵖ = squared_turbulent_velocityᶜᶜᶠ(i, j, min(k + 1, Nz), grid, closure, e)
+    w = wˡᵒʷ + wᵘᵖ
+    one_level = w == 0
+    ū² = (wˡᵒʷ * u²ˡᵒʷ + wᵘᵖ * u²ᵘᵖ) / ifelse(one_level, one(FT), w)
+    return ifelse(one_level, turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)^2, ū²)
 end
 
 const ImplicitAppliedFluxFields = SubgridCloudFields{<:AppliedFluxEnergetics}
+
+@inline store_dissipation_rate!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, i, j, k, ω) = @inbounds fields.cloud.ωᴰ[i, j, k] = ω
 
 implicit_stage(closure, model) =
     time_discretization(closure) isa VerticallyImplicitTimeDiscretization && !isnothing(model.timestepper.implicit_solver)
@@ -388,10 +415,41 @@ end
     end
 end
 
+# The scalar diffusivity of a stable face for the implicit solves of a stage, at the TKE of the backward Euler step of
+# the conversion it makes: Kᶜ = 𝕊ᶜ ℓ u carries the TKE through the turbulent velocity u (and through ℓ = u / N where
+# the stratification limits the mixing length), so the face converts -Kᶜ N² = -r u² of TKE at the rate r = Kᶜ N² / u²,
+# and the TKE that can pay for the stage is u² / (1 + Δt r). The diffusivity of the solves is the one of that TKE,
+#
+#     Kᶜ u² / (u² + Δt Kᶜ N²),
+#
+# which is Kᶜ as Δt → 0 and makes the stable conversion of a stage at most the TKE of the face, however large Δt r is.
+# Without it the solves mix a stable layer at the diffusivity of the start of the stage for the whole stage, and the
+# conversion they make outruns the TKE wherever Δt r > 1.
+@kernel function _limit_stable_diffusivity!(Kᶜ, grid, closure, N², e, Δt)
+    i, j, k = @index(Global, NTuple)
+    closure_ij = getclosure(i, j, closure)
+    @inbounds begin
+        K = Kᶜ[i, j, k]
+        u² = squared_turbulent_velocityᶜᶜᶠ(i, j, k, grid, closure_ij, e)
+        x = Δt * K * max(N²[i, j, k], zero(K))
+        Kᶜ[i, j, k] = K * u² / (u² + x)
+    end
+end
+
+function limit_stable_diffusivity!(closure_fields, closure, model, Δt)
+    solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model) || return nothing
+    grid = model.grid
+    e = SpecificValue(model.tracers[TKE_NAME], total_density(model.dynamics))
+    launch!(grid.architecture, grid, (size(grid, 1), size(grid, 2), size(grid, 3) + 1), _limit_stable_diffusivity!,
+            closure_fields.Kᶜ, grid, closure, closure_fields.N², e, Δt)
+    return nothing
+end
+
 function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
                                                              closure::FlavorOfTKEClosure, model, Δt, α)
     implicit_stage(closure, model) || return nothing
     fill!(closure_fields.subgrid_cloud.cloud.stage_time_step, α * Δt)
+    limit_stable_diffusivity!(closure_fields, closure, model, α * Δt)
     grid = model.grid
     U⁰ = model.timestepper.U⁰
     Gⁿ = model.timestepper.Gⁿ
@@ -450,6 +508,7 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
                                                              recombination::AtmosphereModels.StageRecombination)
     implicit_stage(closure, model) || return nothing
     fill!(closure_fields.subgrid_cloud.cloud.stage_time_step, Δt)
+    limit_stable_diffusivity!(closure_fields, closure, model, Δt)
     grid = model.grid
     arch = grid.architecture
     cl = closure_fields.subgrid_cloud.cloud
@@ -546,10 +605,14 @@ end
         cl.stage_surface[i, j, k] = stage_state
         cl.Bᴸⁱ[i, j, k] = Bᴸⁱ
         active = !inactive_cell(i, j, k, grid)
-        net = net_stage_conversion(X, i, j, k, converted, given, Pᵖ + Dᵘ - Pⁱ + Bᵖ + Bᴸⁱ - Bⁱ + cl.ωᴮ[i, j, k] * e)
+        # The negative solved buoyancy conversion B⁻, of which the TKE paid Bⁱ⁻ before its solve: it is not given
+        # again, and the internal energy pays what the TKE did not, Bⁱ⁻ - B⁻ ≥ 0
+        B⁻ = ifelse(injected, Bᵖ + Bᴸⁱ - Bⁱ, zero(e))
+        unpaid = ifelse(injected, cl.Bⁱ⁻[i, j, k] - B⁻, zero(e))
+        net = net_stage_conversion(X, i, j, k, converted, given, Pᵖ + Dᵘ - Pⁱ + Bᵖ + Bᴸⁱ - Bⁱ + cl.ωᴮ[i, j, k] * e) - B⁻
         ρe⁺ = ρe[i, j, k] + (Δt * ρᵢ * net + cl.stage_combination[i, j, k]) * active
         ρe⁺′ = ifelse(ρe⁺ < 0, min(ρe[i, j, k], zero(ρe⁺)), ρe⁺)
-        shortfall = ρe⁺′ - ρe⁺ # ≥ 0: energy the TKE did not pay
+        shortfall = ρe⁺′ - ρe⁺ + Δt * ρᵢ * unpaid * active # ≥ 0: energy the TKE did not pay
         ρe[i, j, k] = ρe⁺′
         cl.shortfall[i, j, k] = shortfall
         heating = ifelse(injected, Δt * ρᵢ * (ε + (1 - ℂᴾ) * Pⁱ - Bᴸⁱ), zero(e))

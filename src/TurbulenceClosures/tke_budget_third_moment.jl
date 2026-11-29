@@ -98,10 +98,14 @@ end
 
 @inline Base.getindex(s::SumOfArrays, i, j, k) = @inbounds s.a[i, j, k] + s.b[i, j, k]
 
-@inline function exchange_amplitudes!(s₁, work, i, j, grid, ℂᴸ, shape, source₁, ρ, ℓᵐ)
+# The exchange of a face shares its coefficient between its two cells in proportion to their shapes ω,
+# a (ω⁺ s⁻ - ω⁻ s⁺) / (ω⁻ + ω⁺ + ω★), with ω★ the shape below which a pair of cells barely exchanges
+@inline exchange_amplitudes!(s₁, work, i, j, grid, ℂᴸ, shape, source₁, ρ, ℓᵐ) =
+    exchange_amplitudes!(s₁, work, i, j, grid, ℂᴸ, shape, source₁, ρ, ℓᵐ, sqrt(floatmin(grid_float_type(grid))))
+
+@inline function exchange_amplitudes!(s₁, work, i, j, grid, ℂᴸ, shape, source₁, ρ, ℓᵐ, ω★)
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
-    tiny = sqrt(floatmin(FT))
     @inbounds begin
         ω⁻ = zero(FT)
         c′ = zero(FT)
@@ -115,14 +119,14 @@ end
             upper = zero(FT)
             ω⁺ = zero(FT)
             if k > 1
-                share = ω + ω⁻ + tiny
+                share = ω + ω⁻ + ω★
                 diagonal += a⁻ * ω⁻ / share
                 lower = -a⁻ * ω / share
             end
             if k < Nz
                 a = sink_exchange_coefficientᶜᶜᶠ(i, j, k + 1, grid, ℂᴸ, ρ, ℓᵐ)
                 ω⁺ = shape[i, j, k+1]
-                share = ω + ω⁺ + tiny
+                share = ω + ω⁺ + ω★
                 diagonal += a * ω⁺ / share
                 upper = -a * ω / share
                 a⁻ = a

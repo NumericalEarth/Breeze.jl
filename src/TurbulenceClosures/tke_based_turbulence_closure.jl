@@ -635,19 +635,23 @@ end
     return ifelse(turbulent, 𝕊ᴰ * e₊ * sqrt(e₊) / ℓ, zero(eᵢ))
 end
 
-@inline function tke_sink_rate(i, j, k, grid, closure, e, B, velocities, closure_fields)
+@inline function tke_dissipation_rate(i, j, k, grid, closure, e, closure_fields)
     eᵢ = @inbounds e[i, j, k]
     ℓ = mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields)
     𝕊ᴰ = dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure, closure_fields.S², closure_fields.N², e, closure_fields.ℓᵐ)
-
     τ = closure.negative_tke_damping_time_scale
-    ω = ifelse(eᵢ < 0, 1 / τ, 𝕊ᴰ * sqrt(abs(eᵢ)) / ℓ)
+    return ifelse(eᵢ < 0, 1 / τ, 𝕊ᴰ * sqrt(abs(eᵢ)) / ℓ)
+end
 
+@inline function tke_sink_rate(i, j, k, grid, closure, e, B, velocities, closure_fields)
+    ω = tke_dissipation_rate(i, j, k, grid, closure, e, closure_fields)
     B⁻ = min(0, B)
     ωᴮ = -B⁻ / buoyancy_sink_tke(i, j, k, grid, closure_fields.subgrid_cloud, closure, e)
-
     return ω + ωᴮ
 end
+
+# The dissipation rate alone, for the solves that replace the buoyancy sink rate (`_give_solved_conversions!`)
+@inline store_dissipation_rate!(fields, i, j, k, ω) = nothing
 
 @inline tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields) =
     tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields.subgrid_cloud, closure_fields)
@@ -664,6 +668,7 @@ end
     B = tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields)
     ω = tke_sink_rate(i, j, k, grid, closure_ij, e, B, velocities, closure_fields)
     active = !inactive_cell(i, j, k, grid)
+    store_dissipation_rate!(closure_fields.subgrid_cloud, i, j, k, tke_dissipation_rate(i, j, k, grid, closure_ij, e, closure_fields))
 
     @inbounds Lᵉ[i, j, k] = - ω * active
 end

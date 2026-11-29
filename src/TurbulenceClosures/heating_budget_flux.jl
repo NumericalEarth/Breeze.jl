@@ -94,7 +94,11 @@ end
     @inbounds for k in 1:Nz
         rate[i, j, k] = dissipationᶜᶜᶜ(i, j, k, grid, closure_ij, e, velocities, closure_fields) / cl.ĉᵖΠ[i, j, k]
     end
-    exchange_amplitudes!(cl.sᑫ, cl.heating_work, i, j, grid, hb.ℂᑫᴸ, TurbulentShape(e, closure_ij.minimum_tke), cl.𝒬, ρ, ℓᵐ)
+    # Two cells whose TKE is far below the minimum TKE exchange little heating, so that the ratio of two negligible
+    # TKEs does not set how the heating of quiescent air is redistributed
+    eᵐⁱⁿ = closure_ij.minimum_tke
+    exchange_amplitudes!(cl.sᑫ, cl.heating_work, i, j, grid, hb.ℂᑫᴸ, TurbulentShape(e, eᵐⁱⁿ), cl.𝒬, ρ, ℓᵐ,
+                         turbulent_shape(eᵐⁱⁿ, eᵐⁱⁿ))
     below = zero(FT)
     @inbounds begin
         cl.Jᑫ[i, j, 1] = zero(FT)
