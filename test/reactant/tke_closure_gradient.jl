@@ -2,8 +2,7 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 
 #####
 ##### Reactant forward and gradient of a column ensemble with the default `TKEBasedTurbulenceClosure`: its
-##### `DoubleGaussian` with `TKEBudgetThirdMoment`, its `HeatingBudgetFlux` and the latent static stability, on a
-##### stretched grid
+##### `DoubleGaussian` with `TKEBudgetThirdMoment` and the latent static stability, on a stretched grid
 #####
 
 using Breeze
@@ -63,8 +62,8 @@ end
     dθ_init = CenterField(grid); set!(dθ_init, 0)
     dmodel = Enzyme.make_zero(model)
     # The gradient compiles since the stability functions at the centers read the stored shear of the faces, rather
-    # than differentiating it there (the mixed-shape multiply of the inverse face and center spacings it raised
-    # through the dissipative heating rate of the heating budget flux, on a stretched grid)
+    # than differentiating it there (which raised a mixed-shape multiply of the inverse face and center spacings on a
+    # stretched grid)
     compiled_grad = @with_stack_size Reactant.@compile compile_options=compile_options grad_tke_loss(
         model, dmodel, θ_init, dθ_init, Δt, Ns)
     dθ, loss_value = @with_stack_size compiled_grad(model, dmodel, θ_init, dθ_init, Δt, Ns)

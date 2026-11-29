@@ -84,7 +84,7 @@ function grad_column_loss(model, dmodel, θ_init, dθ_init, Δt, Nsteps)
 end
 
 @testset "Reactant forward and gradient of a column [$label]" for (label, closure) in
-        (("TKEBasedTurbulenceClosure", TKEBasedTurbulenceClosure(; subgrid_distribution = nothing, heating_budget_flux = nothing)),
+        (("TKEBasedTurbulenceClosure", TKEBasedTurbulenceClosure(; subgrid_distribution = nothing)),
          ("SimplifiedHigherOrderClosure", SimplifiedHigherOrderClosure()))
     Δt = 1.0
     Ns = 2

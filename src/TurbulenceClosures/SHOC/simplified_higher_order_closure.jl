@@ -36,11 +36,10 @@ function SimplifiedHigherOrderClosure(time_discretization = VerticallyImplicitTi
                                       stability_functions = ColumnStabilityDamping(Float64),
                                       static_stability = SaturationWeightedStaticStability(CondensateFluxFraction(stratification = MeanLiquidStratification())),
                                       subgrid_distribution = shoc_distribution(Float64),
-                                      heating_budget_flux = nothing,
                                       kw...)
 
     return TKEBasedTurbulenceClosure(time_discretization, FT; mixing_length, stability_functions, static_stability,
-                                     subgrid_distribution, heating_budget_flux, kw...)
+                                     subgrid_distribution, kw...)
 end
 
 SimplifiedHigherOrderClosure(FT::DataType; kw...) =
@@ -74,6 +73,5 @@ function Base.show(io::IO, closure::SimplifiedHigherOrderClosure)
               "│   ├── stratification_number_bound: ", summary(d.stratification_number_bound), '\n',
               "│   ├── skewness: ", summary(d.skewness), '\n',
               "│   └── assumed_pdf: ", summary(d.assumed_pdf), '\n')
-    isnothing(closure.heating_budget_flux) || print(io, "├── heating_budget_flux: ", summary(closure.heating_budget_flux), '\n')
     print(io, "└── minimum_tke: ", prettysummary(closure.minimum_tke))
 end

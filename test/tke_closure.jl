@@ -11,8 +11,8 @@ using Oceananigans.BuoyancyFormulations: ∂z_b
 using Oceananigans.Units
 using Test
 
-# The closure without a subgrid distribution or a heating budget flux, which the defaults have
-plain_closure(args...; kw...) = TKEBasedTurbulenceClosure(args...; subgrid_distribution = nothing, heating_budget_flux = nothing, kw...)
+# The closure without the subgrid distribution of the defaults
+plain_closure(args...; kw...) = TKEBasedTurbulenceClosure(args...; subgrid_distribution = nothing, kw...)
 using Adapt: adapt
 
 # The mixing length is stored with the closure fields: its envelope over the column is computed by

@@ -5,12 +5,6 @@ using SpecialFunctions: erfc
 
 using Oceananigans.BoundaryConditions: BoundaryCondition, Flux, Bottom, total_boundary_flux
 
-@inline has_field(::NamedTuple{names}, ::Val{name}) where {names, name} = Val(name ∈ names)
-
-@inline stored_or_zero(cl, name::Val, i, j, k, FT) = stored_or_zero(has_field(cl, name), cl, name, i, j, k, FT)
-@inline stored_or_zero(::Val{true}, cl, ::Val{name}, i, j, k, FT) where name = @inbounds getproperty(cl, name)[i, j, k]
-@inline stored_or_zero(::Val{false}, cl, name, i, j, k, FT) = zero(FT)
-
 @inline bottom_boundary_flux(bc::BoundaryCondition{<:Flux}, i, j, grid, c, args...) =
     total_boundary_flux(bc, Bottom(), i, j, 1, grid, c, args...)
 
@@ -135,13 +129,6 @@ end
     return wˡᵒʷ, wᵘᵖ, ρΔz
 end
 
-@inline function half_cell_conversionᶜᶜᶜ(i, j, k, grid, ρ, lower, upper)
-    wˡᵒʷ, wᵘᵖ, ρΔz = half_cell_weights(i, j, k, grid, ρ)
-    wˡᵒʷ = ifelse(k > 1, wˡᵒʷ, zero(wˡᵒʷ))
-    wᵘᵖ = ifelse(k < size(grid, 3), wᵘᵖ, zero(wᵘᵖ))
-    return (wˡᵒʷ * lower + wᵘᵖ * upper) / ρΔz
-end
-
 @inline function interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
@@ -180,8 +167,7 @@ end
     closure_ij = getclosure(i, j, closure)
     B, P, Bᴸ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
     Bˢ, Pˢ = surface_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, u, v, bottom_bcs, bc_args)
-    Gᑫ = store_heating_flux_conversions!(cl, i, j, k, grid, s.ρ)
-    B = B + Bˢ + Bᴸ + Gᑫ
+    B = B + Bˢ + Bᴸ
     @inbounds begin
         cl.B[i, j, k] = B
         cl.Bᴸ[i, j, k] = Bᴸ
@@ -364,10 +350,10 @@ function give_solved_conversions!(closure_fields, closure, model)
 end
 
 @inline explicit_buoyancy_conversion(cl, i, j, k, B, injected) =
-    @inbounds ifelse(injected, max(cl.Bˢ[i, j, k] + heating_flux_conversion(cl, i, j, k), zero(B)), max(B, zero(B)))
+    @inbounds ifelse(injected, max(cl.Bˢ[i, j, k], zero(B)), max(B, zero(B)))
 
 @inline stage_state_conversion(cl, i, j, k, injected) =
-    @inbounds cl.Pˢ[i, j, k] + cl.Bˢ[i, j, k] + heating_flux_conversion(cl, i, j, k) + ifelse(injected, zero(cl.Bᴸ[i, j, k]), cl.Bᴸ[i, j, k])
+    @inbounds cl.Pˢ[i, j, k] + cl.Bˢ[i, j, k] + ifelse(injected, zero(cl.Bᴸ[i, j, k]), cl.Bᴸ[i, j, k])
 
 #####
 ##### The TKE of the buoyancy sink rate
@@ -541,12 +527,10 @@ end
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
         paid = ifelse(e > 0, e * x / (e + x), zero(e))
-        ωᴳ = heating_flux_conversion_rate(cl, i, j, k) * active
         cl.Bⁱ⁻[i, j, k] = -paid / Δt * active
-        cl.ωᴮ[i, j, k] = ωᴳ
-        store_linearized_heating_flux_conversion!(cl, i, j, k, ωᴳ * e)
-        Lᵉ[i, j, k] = -(cl.ωᴰ[i, j, k] + ωᴳ) * active
-        ρe[i, j, k] += ρᵢ * (Δt * ωᴳ * e - paid) * active
+        cl.ωᴮ[i, j, k] = 0
+        Lᵉ[i, j, k] = -cl.ωᴰ[i, j, k] * active
+        ρe[i, j, k] -= ρᵢ * paid * active
     end
 end
 
@@ -633,7 +617,7 @@ end
         net = net_stage_conversion(X, i, j, k, converted, given, Pᵖ + Dᵘ - Pⁱ + Bᵖ + Bᴸⁱ - Bⁱ + cl.ωᴮ[i, j, k] * e) - B⁻
         # Solved first, the TKE keeps what it took of the conversions of the start of the stage; the internal energy
         # takes their difference from the conversions of the solves, net - Bⁱ⁻
-        unpaid = ifelse(solved_first, cl.Bⁱ⁻[i, j, k] + linearized_heating_flux_conversion(cl, i, j, k) - net, unpaid)
+        unpaid = ifelse(solved_first, cl.Bⁱ⁻[i, j, k] - net, unpaid)
         net = ifelse(solved_first, zero(net), net)
         ρe⁺ = ρe[i, j, k] + (Δt * ρᵢ * net + cl.stage_combination[i, j, k]) * active
         ρe⁺′ = ifelse(ρe⁺ < 0, min(ρe[i, j, k], zero(ρe⁺)), ρe⁺)

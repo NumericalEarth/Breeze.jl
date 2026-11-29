@@ -247,9 +247,9 @@ Adapt.adapt_structure(to, f::SubgridCloudFields) =
     SubgridCloudFields(f.energetics, adapt(to, f.moments), adapt(to, f.cloud),
                        adapt(to, f.presolve))
 
-build_subgrid_cloud_fields(grid, ::Nothing, static_stability, tracer_names, heating_budget_flux = nothing) = nothing
+build_subgrid_cloud_fields(grid, ::Nothing, static_stability, tracer_names) = nothing
 
-function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer_names, heating_budget_flux = nothing)
+function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer_names)
     energetics = AppliedFluxEnergetics()
     moments = (τ = ZFaceField(grid), w′³ = ZFaceField(grid),
                θˡⁱ′² = ZFaceField(grid), qᵗ′² = ZFaceField(grid), θˡⁱ′qᵗ′ = ZFaceField(grid),
@@ -261,8 +261,7 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
              vapor_excess_component_fields(grid)...,
              qⁱ′sⁱ′ = CenterField(grid), qᵈ′² = CenterField(grid),
              applied_flux_conversion_fields(grid, energetics)...,
-             third_moment_fields(grid, distribution.third_moment)...,
-             heating_budget_flux_fields(grid, heating_budget_flux)...)
+             third_moment_fields(grid, distribution.third_moment)...)
     return SubgridCloudFields(energetics, moments, cloud,
                               build_presolve_fields(grid, energetics, tracer_names))
 end
@@ -503,8 +502,6 @@ end
             θˡⁱ′², qᵗ′², θˡⁱ′qᵗ′ = local_scalar_second_moments(d.variance_stability_functions, i, j, k, grid, closure, velocities,
                                                              closure_fields, e, Δθ, Δq, Δz, θˡⁱ′², qᵗ′², θˡⁱ′qᵗ′)
 
-            w′θˡⁱ′ += applied_heating_flux(cl, i, j, k)
-
             _, unit_variance, _ = interface_second_moments(sm, τ, Kᶜ, Kᵘ, 1 / Δz, zero(FT), Δz, zero(FT), zero(FT), zero(FT))
             _, unit_variance, _ = local_scalar_second_moments(d.variance_stability_functions, i, j, k, grid, closure, velocities,
                                                               closure_fields, e, zero(FT), Δz, Δz, zero(FT), unit_variance, zero(FT))
@@ -664,13 +661,7 @@ end
 
 compute_subgrid_cloud_buoyancy_derivatives!(fields, distribution, model) = compute_buoyancy_derivatives!(fields, model)
 
-function compute_budget_fluxes!(fields, closure_fields, closure, model, tracers)
-    compute_heating_budget_flux!(fields, heating_budget_flux(closure), closure_fields, closure, model, tracers)
-    return nothing
-end
-
-compute_subgrid_cloud_budget_fluxes!(fields, distribution, closure_fields, closure, model, tracers) =
-    compute_budget_fluxes!(fields, closure_fields, closure, model, tracers)
+compute_subgrid_cloud_budget_fluxes!(fields, distribution, closure_fields, closure, model, tracers) = nothing
 
 function compute_subgrid_cloud!(fields::SubgridCloudFields, closure_fields, closure, model, tracers, parameters)
     compute_subgrid_cloud_buoyancy_derivatives!(fields, subgrid_distribution(closure), model)
@@ -720,8 +711,7 @@ applied_flux_stability!(::AppliedFluxEnergetics, fields, closure_fields, closure
     @inbounds fields.cloud.B[i, j, k]
 
 closure_components(closure::TKEBasedTurbulenceClosure) =
-    (closure.mixing_length, closure.stability_functions, closure.static_stability, closure.shear, closure.subgrid_distribution,
-     closure.heating_budget_flux)
+    (closure.mixing_length, closure.stability_functions, closure.static_stability, closure.shear, closure.subgrid_distribution)
 
 rebuild_component(::Nothing, scalars, n) = nothing, n
 
@@ -732,7 +722,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a copy of the [`TKEBasedTurbulenceClosure`](@ref) `closure` in which the scalars named by the
 keyword arguments are replaced, whichever component (mixing length, stability functions, static
-stability, shear, subgrid distribution, heating budget flux) holds them. [`closure_parameters`](@ref) lists the
+stability, shear, subgrid distribution) holds them. [`closure_parameters`](@ref) lists the
 coefficients. The non-integer scalars are promoted with the replacements, so that traced scalars
 give a closure whose components all have the promoted scalar type.
 """
@@ -753,12 +743,11 @@ function with_parameters(closure::TKEBasedTurbulenceClosure{TD}; kw...) where TD
         component, n = rebuild_component(component, promoted, n)
         components = (components..., component)
     end
-    mixing_length, stability_functions, static_stability, shear, subgrid_distribution, heating_budget_flux = components
+    mixing_length, stability_functions, static_stability, shear, subgrid_distribution = components
 
     return TKEBasedTurbulenceClosure{TD}(mixing_length, stability_functions, static_stability,
                                          closure.minimum_tke, shear,
-                                         closure.negative_tke_damping_time_scale, subgrid_distribution,
-                                         heating_budget_flux)
+                                         closure.negative_tke_damping_time_scale, subgrid_distribution)
 end
 
 vapor_excess_component_fields(grid) = (a₁ = CenterField(grid), μ₁ = CenterField(grid), μ₂ = CenterField(grid),

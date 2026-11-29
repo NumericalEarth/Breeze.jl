@@ -38,7 +38,6 @@ end
     @test closure.stability_functions isa TurbulentRichardsonStabilityFunction
     @test closure.static_stability isa SaturationWeightedStaticStability
     @test closure.static_stability.fraction.stratification isa LatentStratification
-    @test closure.heating_budget_flux isa HeatingBudgetFlux
     @test d isa DoubleGaussian
     @test d.time_scale isa DissipationTimeScale
     @test d.third_moment isa TKEBudgetThirdMoment
@@ -53,7 +52,6 @@ end
     @test shoc.mixing_length isa BlendedMixingLength
     @test shoc.stability_functions isa ColumnStabilityDamping
     @test shoc.static_stability.fraction.stratification isa MeanLiquidStratification
-    @test isnothing(shoc.heating_budget_flux)
     s = shoc.subgrid_distribution
     @test s.time_scale isa ReturnToIsotropyTimeScale
     @test s.third_moment isa AlgebraicThirdMoment

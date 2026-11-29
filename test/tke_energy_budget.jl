@@ -18,11 +18,9 @@ using Test
 budget_column(f) = Array(interior(f))[1, 1, :]
 budget_column(f::ZeroField, Nz) = zeros(Nz)
 budget_column(f, Nz) = budget_column(f)
-heating_column(cl, name, n) = hasproperty(cl, name) ? budget_column(getproperty(cl, name)) : zeros(n)
 
 shoc_components(c; kw...) = (mixing_length = c.mixing_length, stability_functions = c.stability_functions,
-                             static_stability = c.static_stability, subgrid_distribution = c.subgrid_distribution,
-                             heating_budget_flux = nothing)
+                             static_stability = c.static_stability, subgrid_distribution = c.subgrid_distribution)
 
 # The updated TKE closure (the defaults), SHOC, and SHOC with the whole shear production given to the TKE
 closure_paths = (tke = NamedTuple(),
@@ -98,9 +96,7 @@ function closure_energy_conversions(model)
         x⁺[s] += h[s]; x⁻[s] -= h[s]
         β[k, s] = (buoyancy(x⁺..., k) - buoyancy(x⁻..., k)) / 2h[s]
     end
-    Jᶿ = heating_column(cl, :Jᑫ, Nz + 1) # the heating budget flux of θˡⁱ, zero without one
-    Bᶠ = [-Kᶜ[f] * sum((β[f, s] + β[f-1, s]) / 2 * (φ[f, s] - φ[f-1, s]) for s in 1:4) / Δzᶠ[f-1] +
-          (β[f, 1] + β[f-1, 1]) / 2 * Jᶿ[f] for f in 2:Nz]
+    Bᶠ = [-Kᶜ[f] * sum((β[f, s] + β[f-1, s]) / 2 * (φ[f, s] - φ[f-1, s]) for s in 1:4) / Δzᶠ[f-1] for f in 2:Nz]
     Pᶠ = [Kᵘ[f] * ((u[f] - u[f-1])^2 + (v[f] - v[f-1])^2) / Δzᶠ[f-1]^2 for f in 2:Nz]
 
     B = budget_column(cl.B)
@@ -111,7 +107,7 @@ function closure_energy_conversions(model)
     return (mean_kinetic_energy_loss = sum(ρᶠ .* Δzᶠ .* Pᶠ),
             shear_production = sum(ρ .* Δzᶜ .* budget_column(cl.P)),
             buoyancy_conversion = sum(ρᶠ .* Δzᶠ .* Bᶠ),
-            buoyancy_production = sum(ρ .* Δzᶜ .* (B .- budget_column(cl.Bᴸ) .- heating_column(cl, :Gᑫᴸ, Nz))),
+            buoyancy_production = sum(ρ .* Δzᶜ .* (B .- budget_column(cl.Bᴸ))),
             latent_production = sum(ρ .* Δzᶜ .* budget_column(cl.Bᴸ)),
             latent_conversion = sum(ρᶠ .* Δzᶠ .* Kᶜ[2:Nz] .* budget_column(cl.ΔN²ᴸ)[2:Nz]),
             dissipation = sum(ρ .* Δzᶜ .* ε),

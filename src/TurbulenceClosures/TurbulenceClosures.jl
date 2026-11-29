@@ -18,7 +18,6 @@ export TKEBasedTurbulenceClosure,
        ColumnStabilityDamping,
        DowngradientSecondMoments,
        AlgebraicThirdMoment, TKEBudgetThirdMoment,
-       HeatingBudgetFlux, heating_budget_flux_bounds,
        RationalSaturatedStratificationNumber,
        PolynomialSaturatedSkewness,
        DoubleGaussianPDF, EqualWidthDoubleGaussianPDF,
@@ -264,7 +263,6 @@ include("scalar_variance_transport.jl")
 include("variance_stability_functions.jl")
 include("applied_flux_energetics.jl")
 include("tke_budget_third_moment.jl")
-include("heating_budget_flux.jl")
 include("SHOC/simplified_higher_order_closure.jl")
 
 end # module TurbulenceClosures

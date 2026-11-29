@@ -157,7 +157,7 @@ A vertical eddy-diffusivity closure with a prognostic turbulent kinetic energy `
 ([Wagner et al. 2025](@cite Wagner25catke)): ``Kᵘ = 𝕊ᵘ ℓ \\sqrt{e}``, ``Kᶜ = 𝕊ᶜ ℓ \\sqrt{e}``, ``Kᵉ = 𝕊ᵉ ℓ \\sqrt{e}``
 and ``ε = 𝕊ᴰ e^{3/2} / ℓ``.
 """
-struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD, HB} <: AbstractScalarDiffusivity{TD, VerticalFormulation, 2}
+struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD} <: AbstractScalarDiffusivity{TD, VerticalFormulation, 2}
     mixing_length :: ML                   # the primary mixing length ℓ
     stability_functions :: SF             # 𝕊ᵘ, 𝕊ᶜ, 𝕊ᵉ, 𝕊ᴰ
     static_stability :: SS                # how N² is diagnosed
@@ -165,7 +165,6 @@ struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD, HB} <: AbstractScal
     shear :: SH                           # the squared shear S² and its floor S²ᵐⁱⁿ in Ri = N² / (S² + S²ᵐⁱⁿ)
     negative_tke_damping_time_scale :: FT # time scale on which negative e is damped, s
     subgrid_distribution :: SD            # `nothing`, or a `DoubleGaussian`
-    heating_budget_flux :: HB             # `nothing`, or a `HeatingBudgetFlux`
 end
 
 const TKEClosureArray{TD} = AbstractArray{<:TKEBasedTurbulenceClosure{TD}} where TD
@@ -177,8 +176,7 @@ function Adapt.adapt_structure(to, closure::TKEBasedTurbulenceClosure{TD}) where
                                          adapt(to, closure.minimum_tke),
                                          adapt(to, closure.shear),
                                          adapt(to, closure.negative_tke_damping_time_scale),
-                                         adapt(to, closure.subgrid_distribution),
-                                         adapt(to, closure.heating_budget_flux))
+                                         adapt(to, closure.subgrid_distribution))
 end
 """Either a single `TKEBasedTurbulenceClosure` or an ensemble array of them."""
 const FlavorOfTKEClosure{TD} = Union{TKEBasedTurbulenceClosure{TD}, TKEClosureArray{TD}} where TD
@@ -187,20 +185,19 @@ function TKEBasedTurbulenceClosure{TD}(mixing_length::ML, stability_functions::S
                                        minimum_tke::FT,
                                        shear::SH,
                                        negative_tke_damping_time_scale::FT,
-                                       subgrid_distribution::SD = nothing,
-                                       heating_budget_flux::HB = nothing) where {TD, ML, SF, SS, FT, SH, SD, HB}
-    return TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD, HB}(mixing_length, stability_functions, static_stability,
-                                                                         minimum_tke,
-                                                                         shear,
-                                                                         negative_tke_damping_time_scale,
-                                                                         subgrid_distribution, heating_budget_flux)
+                                       subgrid_distribution::SD = nothing) where {TD, ML, SF, SS, FT, SH, SD}
+    return TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD}(mixing_length, stability_functions, static_stability,
+                                                                     minimum_tke,
+                                                                     shear,
+                                                                     negative_tke_damping_time_scale,
+                                                                     subgrid_distribution)
 end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct a [`TKEBasedTurbulenceClosure`](@ref). The defaults are the calibrated configuration: a
-[`GradientLimitedMixingLength`](@ref), [`TurbulentRichardsonStabilityFunction`](@ref), the [`DoubleGaussian`](@ref)
-subgrid distribution with its latent static stability, and a [`HeatingBudgetFlux`](@ref).
+[`GradientLimitedMixingLength`](@ref), [`TurbulentRichardsonStabilityFunction`](@ref) and the [`DoubleGaussian`](@ref)
+subgrid distribution with its latent static stability.
 
 The other keyword arguments replace coefficients by name, whichever component holds them, as
 [`with_parameters`](@ref) does; [`closure_parameters`](@ref) lists them.
@@ -233,7 +230,6 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
                                    shear = GridMeanShear(),
                                    minimum_shear_squared = nothing,
                                    negative_tke_damping_time_scale = 1minute,
-                                   heating_budget_flux = HeatingBudgetFlux(FT),
                                    coefficients...) where TD
 
     derived_wall_coefficient = isnothing(mixing_length)
@@ -249,8 +245,6 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
     isnothing(subgrid_distribution) ||
         validate_variance_stability_functions(stability_functions, subgrid_distribution.variance_stability_functions)
     isnothing(subgrid_distribution) || validate_moment_time_scale(stability_functions, subgrid_distribution.time_scale)
-    heating_budget_flux = convert_eltype(FT, heating_budget_flux)
-    validate_heating_budget_flux(heating_budget_flux, static_stability, subgrid_distribution)
 
     closure = TKEBasedTurbulenceClosure{TD}(mixing_length,
                                             stability_functions,
@@ -258,8 +252,7 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
                                             convert(FT, minimum_tke),
                                             convert_eltype(FT, shear),
                                             convert(FT, negative_tke_damping_time_scale),
-                                            subgrid_distribution,
-                                            heating_budget_flux)
+                                            subgrid_distribution)
 
     return with_coefficients(closure, FT, derived_wall_coefficient, NamedTuple(coefficients))
 end
@@ -378,8 +371,7 @@ function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, trace
 
     tracer_diffusivities = NamedTuple(name => name === TKE_NAME ? Kᵉ : Kᶜ for name in tracer_names)
     implicit_linear_coefficients = NamedTuple(name => name === TKE_NAME ? Lᵉ : ZeroField() for name in tracer_names)
-    subgrid_cloud = build_subgrid_cloud_fields(grid, subgrid_distribution(closure), closure_static_stability(closure), tracer_names,
-                                               heating_budget_flux(closure))
+    subgrid_cloud = build_subgrid_cloud_fields(grid, subgrid_distribution(closure), closure_static_stability(closure), tracer_names)
 
     column_stability = column_stability_field(grid, closure_stability_functions(closure))
 
@@ -762,7 +754,6 @@ function AtmosphereModels.compute_closure_tendencies!(Gⁿ, closure_fields, clos
     add_dissipative_heating!(Gⁿ, closure_fields.subgrid_cloud, closure_fields, closure, model)
     add_shear_production_heating!(Gⁿ, closure_stability_functions(closure), closure_fields.subgrid_cloud, closure_fields, closure, model)
     draw_latent_conversion!(Gⁿ, closure_fields.subgrid_cloud, closure, model)
-    add_heating_budget_flux_tendency!(Gⁿ, closure_fields.subgrid_cloud, heating_budget_flux(closure), model)
 
     return nothing
 end
@@ -789,7 +780,6 @@ function Base.show(io::IO, closure::TKEBasedTurbulenceClosure)
     print(io, '\n',
               "├── negative_tke_damping_time_scale: ", prettysummary(closure.negative_tke_damping_time_scale), '\n',
               "├── subgrid_distribution: ", summary(closure.subgrid_distribution), "\n")
-    isnothing(closure.heating_budget_flux) || print(io, "├── heating_budget_flux: ", summary(closure.heating_budget_flux), "\n")
 end
 
 Oceananigans.prognostic_state(::TKEClosureFields) = nothing

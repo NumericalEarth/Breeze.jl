@@ -84,25 +84,6 @@ end
     return ifelse(turbulent, e₊ * (e₊ / (e₊ + eᵐⁱⁿ)), zero(e))
 end
 
-@inline function turbulent_shape_slope(e, eᵐⁱⁿ)
-    turbulent = e > 0
-    e₊ = ifelse(turbulent, e, one(e))
-    return ifelse(turbulent, e₊ * (e₊ + 2eᵐⁱⁿ) / ((e₊ + eᵐⁱⁿ) * (e₊ + eᵐⁱⁿ)), zero(e))
-end
-
-@inline function smooth_positive_part_slope(x, δ)
-    s = sqrt(x * x + δ * δ)
-    s₊ = ifelse(s > 0, s, one(s))
-    return ifelse(x >= 0, (1 + x / s₊) / 2, δ * δ / (2 * s₊ * (s₊ - x)))
-end
-
-struct TurbulentShape{X, S}
-    e :: X
-    minimum_tke :: S
-end
-
-@inline Base.getindex(shape::TurbulentShape, i, j, k) = @inbounds turbulent_shape(shape.e[i, j, k], shape.minimum_tke)
-
 struct SumOfArrays{A, B}
     a :: A
     b :: B
@@ -112,12 +93,10 @@ end
 
 # The exchange of a face shares its coefficient between its two cells in proportion to their shapes ω,
 # a (ω⁺ s⁻ - ω⁻ s⁺) / (ω⁻ + ω⁺ + ω★), with ω★ the shape below which a pair of cells barely exchanges
-@inline exchange_amplitudes!(s₁, work, i, j, grid, ℂᴸ, shape, source₁, ρ, ℓᵐ) =
-    exchange_amplitudes!(s₁, work, i, j, grid, ℂᴸ, shape, source₁, ρ, ℓᵐ, sqrt(floatmin(grid_float_type(grid))))
-
-@inline function exchange_amplitudes!(s₁, work, i, j, grid, ℂᴸ, shape, source₁, ρ, ℓᵐ, ω★)
+@inline function exchange_amplitudes!(s₁, work, i, j, grid, ℂᴸ, shape, source₁, ρ, ℓᵐ)
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
+    ω★ = sqrt(floatmin(FT))
     @inbounds begin
         ω⁻ = zero(FT)
         c′ = zero(FT)
@@ -262,7 +241,6 @@ function diagnose_third_moment!(fields::SubgridCloudFields, distribution::TKEBud
     pass_fields = pass_closure_fields(closure_fields, cl)
     fill!(parent(cl.w′³ᵇ), 0)
     compute_buoyancy_derivatives!(fields, model)
-    compute_budget_fluxes!(fields, closure_fields, closure, model, tracers)
     start_pass_closure_fields!(pass_fields, closure_fields, model.grid)
     compute_subgrid_distribution!(fields, closure_fields, closure, model)
     solve_static_stability!(closure.static_stability, fields.energetics, fields, pass_fields, closure, model, tracers, parameters)

@@ -256,7 +256,7 @@ export
     GridMeanShear,
     SimplifiedHigherOrderClosure, SHOC,
     BlendedMixingLength, ColumnStabilityDamping, DowngradientSecondMoments,
-    AlgebraicThirdMoment, TKEBudgetThirdMoment, HeatingBudgetFlux, heating_budget_flux_bounds,
+    AlgebraicThirdMoment, TKEBudgetThirdMoment,
     RationalSaturatedStratificationNumber,
     PolynomialSaturatedSkewness, DoubleGaussianPDF, EqualWidthDoubleGaussianPDF, SmoothClipping,
     closure_parameters, with_parameters,
