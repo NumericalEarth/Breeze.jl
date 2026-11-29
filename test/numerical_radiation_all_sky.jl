@@ -11,7 +11,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: _update_radiation!, total_density
+using Breeze.AtmosphereModels: _update_radiation!, total_density, specific_humidity
 using CloudMicrophysics
 using Dates: DateTime
 using GPUArraysCore: @allowscalar
@@ -243,6 +243,59 @@ previous_float_type = Oceananigans.defaults.FloatType
 
         # The top-of-grid shortwave irradiance is unchanged
         @test -cloudy.ℐ_sw_dn[Nz+1] ≈ -clear.ℐ_sw_dn[Nz+1] rtol = 1e-2
+    end
+
+    @testset "Water vapor amount relative to dry air with liquid and ice [$(FT)]" for FT in test_float_types()
+        Oceananigans.defaults.FloatType = FT
+        grid = column_grid(FT)
+        all_sky = all_sky_radiation(grid)
+
+        # Held cloud liquid and cloud ice (zero formation rates), so `set!` prescribes both exactly
+        held = ConstantRateCondensateFormation(zero(FT))
+        microphysics = OneMomentCloudMicrophysics(FT; cloud_formation = NonEquilibriumCloudFormation(held, held))
+        reference_state = ReferenceState(grid, ThermodynamicConstants(); base_pressure = 101325, potential_temperature = 300)
+        model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), microphysics,
+                                formulation = :LiquidIcePotentialTemperature, radiation = all_sky,
+                                clock = Clock(time = DateTime(2024, 6, 21, 12, 0, 0)))
+        in_cloud(z) = CLOUD_BOTTOM < z < CLOUD_TOP
+        set!(model; θ = z -> 300 + 5e-3 * z, qᵗ = z -> 0.010 * exp(-z / 2500),
+             qᶜˡ = z -> ifelse(in_cloud(z), CLOUD_LIQUID, 0), qᶜⁱ = z -> ifelse(in_cloud(z), CLOUD_LIQUID / 2, 0))
+
+        qᵛ = Array(interior(specific_humidity(model)))[1, 1, :]
+        qᶜˡ = Array(interior(model.microphysical_fields.qᶜˡ))[1, 1, :]
+        qᶜⁱ = Array(interior(model.microphysical_fields.qᶜⁱ))[1, 1, :]
+        @test qᶜˡ[CLOUD_CELL] ≈ CLOUD_LIQUID rtol = (FT == Float64 ? 1e-12 : 1e-5)
+        @test qᶜⁱ[CLOUD_CELL] ≈ CLOUD_LIQUID / 2 rtol = (FT == Float64 ? 1e-12 : 1e-5)
+        @test count(>(0), qᶜˡ) == count(>(0), qᶜⁱ) == 1
+
+        state = NumericalRadiationExt.ColumnState(all_sky, model, 0)
+        N = NumericalRadiationExt.number_of_layers(state)
+        Nₑ = N - Nz
+        @test Nₑ > 0
+        mᵈ = state.constants.dry_air.molar_mass
+        mᵛ = state.constants.vapor.molar_mass
+        layers = @allowscalar [NumericalRadiationExt.layer_state(1, 1, k, grid, state) for k in 1:N]
+        ratio = [layer.water_vapor / layer.dry_air for layer in layers]
+
+        # Grid layers (top-down in the column): the mole fraction relative to dry air divides by
+        # 1 - qᵗ with the condensate, and the cloudy layer carries both paths
+        qᵗ = qᵛ .+ qᶜˡ .+ qᶜⁱ
+        χᵛ = qᵛ ./ (1 .- qᵗ) .* (mᵈ / mᵛ)
+        tight = FT == Float64 ? 1e-12 : 1e-5
+        @test ratio[N:-1:Nₑ+1] ≈ χᵛ rtol = tight
+        cloudy = layers[N + 1 - CLOUD_CELL]
+        @test cloudy.liquid_water_path > 0 && cloudy.ice_water_path > 0
+
+        # The condensate matters: a vapor-only denominator misses the cloudy layer by ~qᶜˡ + qᶜⁱ
+        vapor_only = qᵛ[CLOUD_CELL] / (1 - qᵛ[CLOUD_CELL]) * (mᵈ / mᵛ)
+        @test abs(ratio[N + 1 - CLOUD_CELL] / vapor_only - 1) > (qᶜˡ[CLOUD_CELL] + qᶜⁱ[CLOUD_CELL]) / 2
+
+        # Extension layers (bottom-up from the grid top, layer m is column layer Nₑ + 1 - m) are
+        # clear and follow the same convention with qᵗ = qᵛ
+        extension = all_sky.atmospheric_state.extension
+        qₑ = Array(extension.qᵛ)
+        @test ratio[Nₑ:-1:1] ≈ qₑ ./ (1 .- qₑ) .* (mᵈ / mᵛ) rtol = tight
+        @test all(layer -> iszero(layer.liquid_water_path) && iszero(layer.ice_water_path), layers[1:Nₑ])
     end
 
     @testset "Effective radius [$(FT)]" for FT in test_float_types()
