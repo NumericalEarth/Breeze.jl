@@ -87,10 +87,15 @@ end
 # conversion of a stage at the TKE of its backward Euler step (the diffusivity of stable faces and the sink of the
 # TKE), instead of explicitly after the solves, they changed from (2.825963802259923, 0.004182943511429558,
 # 1.432466647025727e-7), (0.9032893275518391, 9.502628905822751e-9, 5.302631977382515e-8) and (2.672646925418039,
-# 2.1946753945856037e-6, 5.36897298882235e-8): at Δt = 3 s both discretizations give Σ e = 2.8225 ± 0.0002
-const REGRESSION = Dict("TKEBasedTurbulenceClosure" => (2.82774150186081, 0.002288595750406443, 7.904267317341452e-8),
-                        "SimplifiedHigherOrderClosure" => (0.9254162810579071, 1.452924043674938e-8, 5.50401985614727e-8),
-                        "SimplifiedHigherOrderClosure with ℂᴾ = 1" => (2.724469853476356, 5.856246115740249e-6, 5.6039271275999777e-8))
+# 2.1946753945856037e-6, 5.36897298882235e-8): at Δt = 3 s both discretizations give Σ e = 2.8225 ± 0.0002. With the
+# TKE solved first in a stage, the other prognostics at the diffusivities of the solved TKE, and without the heating
+# budget flux, they changed from (2.82774150186081, 0.002288595750406443, 7.904267317341452e-8), (0.9254162810579071,
+# 1.452924043674938e-8, 5.50401985614727e-8) and (2.724469853476356, 5.856246115740249e-6, 5.6039271275999777e-8); at
+# Δt = 3 s they are (2.8209807258378303, 0.004201932958974916, 1.0908744678021714e-7), (0.8918802419719336,
+# 4.759229398053393e-9, 4.8270203103358266e-8) and (2.661983793147742, 1.821442052351371e-6, 4.8788687198535176e-8)
+const REGRESSION = Dict("TKEBasedTurbulenceClosure" => (2.8253869543745647, 0.0025427702820857946, 7.44509001878309e-8),
+                        "SimplifiedHigherOrderClosure" => (0.9140898212065207, 1.0350123369493408e-8, 5.3853678163244395e-8),
+                        "SimplifiedHigherOrderClosure with ℂᴾ = 1" => (2.6969522241754125, 3.0708513342878036e-6, 5.4701786625262e-8))
 
 configurations = (("TKEBasedTurbulenceClosure", TKEBasedTurbulenceClosure(), AllProcesses()),
                   ("SimplifiedHigherOrderClosure", SimplifiedHigherOrderClosure(), Breeze.Microphysics.PredictedParticleProperties.CloudCondensationOnly()),
