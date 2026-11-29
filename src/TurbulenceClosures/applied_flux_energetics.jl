@@ -544,8 +544,9 @@ end
 # The diffusivities of the solves of momentum and the scalars are those of the solved TKE: the mixing length and
 # the diffusivities Kᵘ, Kᶜ = 𝕊 ℓ √e evaluated again at the TKE the stage just solved for (the static stability and
 # the shear of the start of the stage). Their conversions, formed after the solves from the fluxes the solves
-# applied, differ from the conversions the TKE took by O(Δt); the internal energy takes the difference
-# (`_correct_tke_to_solved_conversions!`), so that the energy closes.
+# applied, differ from the conversions the TKE took by O(Δt); the TKE takes the difference at the end of the stage
+# (`_correct_tke_to_solved_conversions!`), so that over the stage it receives the conversions of the fluxes that the
+# solves applied.
 function AtmosphereModels.closure_after_first_solves!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
                                                       closure::FlavorOfTKEClosure, model, Δt)
     tke_solved_first(closure_fields.subgrid_cloud, closure, model) || return nothing
@@ -582,6 +583,14 @@ function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::TK
     return nothing
 end
 
+# The buoyancy conversion B taken by a TKE e over Δt, its negative part in backward Euler: B⁺ - e x / (e + x) / Δt,
+# x = -Δt B⁻, which takes less than e
+@inline function stable_buoyancy_conversion(B, e, Δt)
+    x = -Δt * min(B, zero(B))
+    paid = ifelse(e > 0, e * x / (e + x), zero(e))
+    return max(B, zero(B)) - paid / Δt
+end
+
 @kernel function _correct_tke_to_solved_conversions!(ρe, cl, grid, closure, s, Kᶜ, Kᵘ, u, v, Lᵉ, Δt, X, injected, solved_first)
     i, j, k = @index(Global, NTuple)
     Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
@@ -615,11 +624,24 @@ end
         B⁻ = ifelse(injected, Bᵖ + Bᴸⁱ - Bⁱ, zero(e))
         unpaid = ifelse(injected, cl.Bⁱ⁻[i, j, k] - B⁻, zero(e))
         net = net_stage_conversion(X, i, j, k, converted, given, Pᵖ + Dᵘ - Pⁱ + Bᵖ + Bᴸⁱ - Bⁱ + cl.ωᴮ[i, j, k] * e) - B⁻
-        # Solved first, the TKE keeps what it took of the conversions of the start of the stage; the internal energy
-        # takes their difference from the conversions of the solves, net - Bⁱ⁻
-        unpaid = ifelse(solved_first, cl.Bⁱ⁻[i, j, k] - net, unpaid)
-        net = ifelse(solved_first, zero(net), net)
-        ρe⁺ = ρe[i, j, k] + (Δt * ρᵢ * net + cl.stage_combination[i, j, k]) * active
+        # Solved first, the TKE took the conversions of the start of the stage: Pᵉ (of which the share 1 - ℂᴾ heats)
+        # and the buoyancy conversion B with its negative part paid in backward Euler, b(B) = B⁺ - e x / (e + x) / Δt,
+        # x = -Δt B⁻. At the end of the stage it takes the difference of the conversions of the fluxes the solves
+        # applied from them, ℂᴾ (Pᵃ - Pᵉ) + b(Bᵃ) - b(B), both b at the solved TKE: so that over the stage it receives
+        # the conversions of the applied fluxes, the negative buoyancy conversion paid in backward Euler. A gain is
+        # added; a loss y = -Δt (...) is paid in backward Euler, e y / (e + y) < e. The internal energy takes the rest
+        # of what the applied fluxes converted, so that the energy closes exactly
+        ρe⁰ = ρe[i, j, k] + cl.stage_combination[i, j, k] * active
+        e⁰ = ρe⁰ / ρᵢ
+        Bᵃ = Bᵖ + stage_state - cl.Pˢ[i, j, k]
+        Dᴾ = Pᵖ + Dᵘ + cl.Pˢ[i, j, k] - Pᵉ
+        credit = ℂᴾ * Dᴾ + stable_buoyancy_conversion(Bᵃ, e⁰, Δt) - stable_buoyancy_conversion(B, e⁰, Δt)
+        y = -Δt * min(credit, zero(credit))
+        paid = ifelse(e⁰ > 0, e⁰ * y / (e⁰ + y), zero(e⁰))
+        taken = max(credit, zero(credit)) - paid / Δt
+        unpaid = ifelse(solved_first, cl.Bⁱ⁻[i, j, k] + taken - net, unpaid)
+        net = ifelse(solved_first, taken, net)
+        ρe⁺ = ρe⁰ + Δt * ρᵢ * net * active
         ρe⁺′ = ifelse(ρe⁺ < 0, min(ρe[i, j, k], zero(ρe⁺)), ρe⁺)
         shortfall = ρe⁺′ - ρe⁺ + Δt * ρᵢ * unpaid * active # energy the TKE did not pay
         ρe[i, j, k] = ρe⁺′
