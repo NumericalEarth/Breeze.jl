@@ -38,11 +38,14 @@ using Statistics
 # penetration depths ``ℓᵇ = \sqrt{e} / N``. Its interior slope ``ℂⁱ`` bounds mixing lengths in
 # elevated mixed layers by the stratified air above and below them.
 # We compare the Nakanishi–Niino constant stability functions with the calibrated rational
-# defaults. The constant configuration uses its original wall coefficient.
+# defaults. The constant configuration uses its original wall coefficient, and its subgrid
+# distribution has no variance stability functions, which are functions of the Richardson number
+# of the rational stability functions.
 
 constant_closure(; kw...) = TKEBasedTurbulenceClosure(;
     mixing_length = GradientLimitedMixingLength(ℂˢ = 1.316),
-    stability_functions = ConstantStabilityFunctions(), kw...)
+    stability_functions = ConstantStabilityFunctions(),
+    subgrid_distribution = DoubleGaussian(variance_stability_functions = nothing), kw...)
 
 closures = (NN09 = constant_closure(), Rational = TKEBasedTurbulenceClosure())
 
