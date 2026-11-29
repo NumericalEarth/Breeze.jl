@@ -256,6 +256,13 @@ solved_conversions_before_tke_solve(::SubgridCloudFields{<:AppliedFluxEnergetics
     implicit_stage(closure, model) && AtmosphereModels.closure_prognostics_solved_last(model)
 
 AtmosphereModels.solved_after_thermodynamic_variable(::FlavorOfTKEClosure, name) = name === TKE_NAME
+AtmosphereModels.solved_before_other_variables(::FlavorOfTKEClosure, name) = name === TKE_NAME
+
+# Whether the stage solves the TKE first, with the conversions of the state of the start of the stage, and then
+# momentum and the scalars at the diffusivities of the solved TKE
+tke_solved_first(fields, closure, model) = false
+tke_solved_first(::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, model) =
+    implicit_stage(closure, model) && AtmosphereModels.closure_prognostics_solved_first(model)
 
 @inline function squared_increment(i, j, k, grid, ρu, ρu⁻)
     @inbounds δ = ρu[i, j, k] - ρu⁻[i, j, k]
@@ -415,41 +422,10 @@ end
     end
 end
 
-# The scalar diffusivity of a stable face for the implicit solves of a stage, at the TKE of the backward Euler step of
-# the conversion it makes: Kᶜ = 𝕊ᶜ ℓ u carries the TKE through the turbulent velocity u (and through ℓ = u / N where
-# the stratification limits the mixing length), so the face converts -Kᶜ N² = -r u² of TKE at the rate r = Kᶜ N² / u²,
-# and the TKE that can pay for the stage is u² / (1 + Δt r). The diffusivity of the solves is the one of that TKE,
-#
-#     Kᶜ u² / (u² + Δt Kᶜ N²),
-#
-# which is Kᶜ as Δt → 0 and makes the stable conversion of a stage at most the TKE of the face, however large Δt r is.
-# Without it the solves mix a stable layer at the diffusivity of the start of the stage for the whole stage, and the
-# conversion they make outruns the TKE wherever Δt r > 1.
-@kernel function _limit_stable_diffusivity!(Kᶜ, grid, closure, N², e, Δt)
-    i, j, k = @index(Global, NTuple)
-    closure_ij = getclosure(i, j, closure)
-    @inbounds begin
-        K = Kᶜ[i, j, k]
-        u² = squared_turbulent_velocityᶜᶜᶠ(i, j, k, grid, closure_ij, e)
-        x = Δt * K * max(N²[i, j, k], zero(K))
-        Kᶜ[i, j, k] = K * u² / (u² + x)
-    end
-end
-
-function limit_stable_diffusivity!(closure_fields, closure, model, Δt)
-    solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model) || return nothing
-    grid = model.grid
-    e = SpecificValue(model.tracers[TKE_NAME], total_density(model.dynamics))
-    launch!(grid.architecture, grid, (size(grid, 1), size(grid, 2), size(grid, 3) + 1), _limit_stable_diffusivity!,
-            closure_fields.Kᶜ, grid, closure, closure_fields.N², e, Δt)
-    return nothing
-end
-
 function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
                                                              closure::FlavorOfTKEClosure, model, Δt, α)
     implicit_stage(closure, model) || return nothing
     fill!(closure_fields.subgrid_cloud.cloud.stage_time_step, α * Δt)
-    limit_stable_diffusivity!(closure_fields, closure, model, α * Δt)
     grid = model.grid
     U⁰ = model.timestepper.U⁰
     Gⁿ = model.timestepper.Gⁿ
@@ -508,7 +484,6 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
                                                              recombination::AtmosphereModels.StageRecombination)
     implicit_stage(closure, model) || return nothing
     fill!(closure_fields.subgrid_cloud.cloud.stage_time_step, Δt)
-    limit_stable_diffusivity!(closure_fields, closure, model, Δt)
     grid = model.grid
     arch = grid.architecture
     cl = closure_fields.subgrid_cloud.cloud
@@ -549,6 +524,52 @@ function AtmosphereModels.closure_before_implicit_solve!(closure_fields::TKEClos
     name ∈ keys(pre) && (parent(pre[name]) .= parent(Oceananigans.prognostic_fields(model)[name]))
     name === TKE_NAME && solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model) &&
         give_solved_conversions!(closure_fields, closure, model)
+    name === TKE_NAME && tke_solved_first(closure_fields.subgrid_cloud, closure, model) &&
+        take_stable_conversion!(closure_fields, closure, model)
+    return nothing
+end
+
+# The TKE solved first in a stage takes the buoyancy conversion of the start of the stage: its positive part in the
+# stage tendency, and its negative part B⁻ in backward Euler, as the sink of the solved conversions
+# (`_give_solved_conversions!`): the TKE pays e x / (e + x), x = -Δt B⁻. The solve keeps the dissipation rate alone.
+@kernel function _take_stable_conversion!(ρe, Lᵉ, cl, grid, ρ)
+    i, j, k = @index(Global, NTuple)
+    active = !inactive_cell(i, j, k, grid)
+    @inbounds begin
+        Δt = cl.stage_time_step[1, 1, 1]
+        x = -Δt * min(cl.B[i, j, k], zero(Δt))
+        ρᵢ = ρ[i, j, k]
+        e = ρe[i, j, k] / ρᵢ
+        paid = ifelse(e > 0, e * x / (e + x), zero(e))
+        ωᴳ = heating_flux_conversion_rate(cl, i, j, k) * active
+        cl.Bⁱ⁻[i, j, k] = -paid / Δt * active
+        cl.ωᴮ[i, j, k] = ωᴳ
+        store_linearized_heating_flux_conversion!(cl, i, j, k, ωᴳ * e)
+        Lᵉ[i, j, k] = -(cl.ωᴰ[i, j, k] + ωᴳ) * active
+        ρe[i, j, k] += ρᵢ * (Δt * ωᴳ * e - paid) * active
+    end
+end
+
+function take_stable_conversion!(closure_fields, closure, model)
+    grid = model.grid
+    launch!(grid.architecture, grid, :xyz, _take_stable_conversion!, model.tracers[TKE_NAME], closure_fields.Lᵉ,
+            closure_fields.subgrid_cloud.cloud, grid, total_density(model.dynamics))
+    return nothing
+end
+
+# The diffusivities of the solves of momentum and the scalars are those of the solved TKE: the mixing length and
+# the diffusivities Kᵘ, Kᶜ = 𝕊 ℓ √e evaluated again at the TKE the stage just solved for (the static stability and
+# the shear of the start of the stage). Their conversions, formed after the solves from the fluxes the solves
+# applied, differ from the conversions the TKE took by O(Δt); the internal energy takes the difference
+# (`_correct_tke_to_solved_conversions!`), so that the energy closes.
+function AtmosphereModels.closure_after_first_solves!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
+                                                      closure::FlavorOfTKEClosure, model, Δt)
+    tke_solved_first(closure_fields.subgrid_cloud, closure, model) || return nothing
+    ρe = model.tracers[TKE_NAME]
+    fill_halo_regions!(ρe)
+    tracers = NamedTuple{(TKE_NAME,)}((SpecificValue(ρe, total_density(model.dynamics)),))
+    compute_mixing_length_and_diffusivities!(closure_fields, closure, model, tracers, :xyz)
+    fill_halo_regions!(closure_fields)
     return nothing
 end
 
@@ -577,7 +598,7 @@ function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::TK
     return nothing
 end
 
-@kernel function _correct_tke_to_solved_conversions!(ρe, cl, grid, closure, s, Kᶜ, Kᵘ, u, v, Lᵉ, Δt, X, injected)
+@kernel function _correct_tke_to_solved_conversions!(ρe, cl, grid, closure, s, Kᶜ, Kᵘ, u, v, Lᵉ, Δt, X, injected, solved_first)
     i, j, k = @index(Global, NTuple)
     Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
     @inbounds begin
@@ -610,9 +631,13 @@ end
         B⁻ = ifelse(injected, Bᵖ + Bᴸⁱ - Bⁱ, zero(e))
         unpaid = ifelse(injected, cl.Bⁱ⁻[i, j, k] - B⁻, zero(e))
         net = net_stage_conversion(X, i, j, k, converted, given, Pᵖ + Dᵘ - Pⁱ + Bᵖ + Bᴸⁱ - Bⁱ + cl.ωᴮ[i, j, k] * e) - B⁻
+        # Solved first, the TKE keeps what it took of the conversions of the start of the stage; the internal energy
+        # takes their difference from the conversions of the solves, net - Bⁱ⁻
+        unpaid = ifelse(solved_first, cl.Bⁱ⁻[i, j, k] + linearized_heating_flux_conversion(cl, i, j, k) - net, unpaid)
+        net = ifelse(solved_first, zero(net), net)
         ρe⁺ = ρe[i, j, k] + (Δt * ρᵢ * net + cl.stage_combination[i, j, k]) * active
         ρe⁺′ = ifelse(ρe⁺ < 0, min(ρe[i, j, k], zero(ρe⁺)), ρe⁺)
-        shortfall = ρe⁺′ - ρe⁺ + Δt * ρᵢ * unpaid * active # ≥ 0: energy the TKE did not pay
+        shortfall = ρe⁺′ - ρe⁺ + Δt * ρᵢ * unpaid * active # energy the TKE did not pay
         ρe[i, j, k] = ρe⁺′
         cl.shortfall[i, j, k] = shortfall
         heating = ifelse(injected, Δt * ρᵢ * (ε + (1 - ℂᴾ) * Pⁱ - Bᴸⁱ), zero(e))
@@ -639,7 +664,8 @@ function AtmosphereModels.closure_after_implicit_solves!(closure_fields::TKEClos
     launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl, grid, closure, s,
             closure_fields.Kᶜ, closure_fields.Kᵘ, u, v, closure_fields.Lᵉ, Δt,
             recombined_stage_exchange(AtmosphereModels.closure_stage_storage(model.timestepper)),
-            solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model))
+            solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model),
+            tke_solved_first(closure_fields.subgrid_cloud, closure, model))
     launch!(grid.architecture, grid, :xyz, _apply_after_solves_heating!, s.ρθ, cl)
     return nothing
 end

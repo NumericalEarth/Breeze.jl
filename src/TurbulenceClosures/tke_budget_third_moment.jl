@@ -84,6 +84,18 @@ end
     return ifelse(turbulent, e₊ * (e₊ / (e₊ + eᵐⁱⁿ)), zero(e))
 end
 
+@inline function turbulent_shape_slope(e, eᵐⁱⁿ)
+    turbulent = e > 0
+    e₊ = ifelse(turbulent, e, one(e))
+    return ifelse(turbulent, e₊ * (e₊ + 2eᵐⁱⁿ) / ((e₊ + eᵐⁱⁿ) * (e₊ + eᵐⁱⁿ)), zero(e))
+end
+
+@inline function smooth_positive_part_slope(x, δ)
+    s = sqrt(x * x + δ * δ)
+    s₊ = ifelse(s > 0, s, one(s))
+    return ifelse(x >= 0, (1 + x / s₊) / 2, δ * δ / (2 * s₊ * (s₊ - x)))
+end
+
 struct TurbulentShape{X, S}
     e :: X
     minimum_tke :: S

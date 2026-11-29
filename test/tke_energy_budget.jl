@@ -353,8 +353,10 @@ end
     @test budget_column(shoc.tracers.ρe) == budget_column(whole.tracers.ρe)
     @test maximum(abs, P) > 0
     scale = maximum(abs, ρ .* P)
+    # SSPRungeKutta3 solves the TKE first, so the stage tendency carries the whole shear production
     injected = Breeze.TurbulenceClosures.solved_conversions_before_tke_solve(shoc.closure_fields.subgrid_cloud, shoc.closure, shoc)
-    @test injected
+    @test !injected
+    @test Breeze.TurbulenceClosures.tke_solved_first(shoc.closure_fields.subgrid_cloud, shoc.closure, shoc)
     Pᵉ = injected ? budget_column(cl.Pˢ) : P
     scale = maximum(abs, ρ .* Pᵉ)
     @test Gᵉ(whole) .- Gᵉ(shoc) ≈ 0.9 .* ρ .* Pᵉ rtol=1e-10 atol=1e-12 * scale

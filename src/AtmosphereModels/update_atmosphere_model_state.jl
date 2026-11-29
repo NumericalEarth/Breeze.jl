@@ -715,6 +715,27 @@ and last the closure's prognostics for which [`solved_after_thermodynamic_variab
 closure_prognostics_solved_last(model) = false
 
 """
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether the closure asks for the vertically implicit solve of its prognostic `name` to come first in a stage, before
+the solves of momentum and the tracers, so that their diffusivities can be those of the prognostic it solved. Time
+steppers for which [`closure_prognostics_solved_first`](@ref) holds honor it.
+"""
+solved_before_other_variables(closure, name) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether a stage of the time stepper of `model` makes the explicit update of every prognostic, then solves the
+closure's prognostics for which [`solved_before_other_variables`](@ref) holds, calls
+`closure_after_first_solves!(closure_fields, closure, model, Δt)`, and then solves momentum, the tracers and the
+thermodynamic variable. `false` unless a time stepper says so.
+"""
+closure_prognostics_solved_first(model) = false
+
+closure_after_first_solves!(closure_fields, closure, model, Δt) = nothing
+
+"""
 $(TYPEDEF)
 
 How stage ``i`` of a multirate infinitesimal step recombines the states and the slow tendencies of

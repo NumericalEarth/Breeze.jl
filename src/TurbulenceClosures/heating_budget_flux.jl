@@ -60,7 +60,8 @@ heating_budget_flux_fields(grid, ::Nothing) = NamedTuple()
 
 heating_budget_flux_fields(grid, ::HeatingBudgetFlux) =
     (𝒬 = CenterField(grid), sᑫ = CenterField(grid), heating_work = CenterField(grid),
-     dissipative_heating_rate = CenterField(grid), Jᑫ = ZFaceField(grid), Gᑫ = CenterField(grid), Gᑫᴸ = CenterField(grid))
+     dissipative_heating_rate = CenterField(grid), Jᑫ = ZFaceField(grid), Gᑫ = CenterField(grid), Gᑫᴸ = CenterField(grid),
+     Jᑫ_e⁻ = ZFaceField(grid), Jᑫ_e⁺ = ZFaceField(grid), ωᴳ = CenterField(grid), Gᑫˡ = CenterField(grid))
 
 #####
 ##### The heating: the tendency of θˡⁱ of each source, added to 𝒬
@@ -108,8 +109,40 @@ end
             ρᶠ = ℑzᵃᵃᶠ(i, j, k + 1, grid, ρ)
             δ = ℓᵐ[i, j, k+1] * (rate[i, j, k] + rate[i, j, min(k + 1, Nz)]) / 2
             cl.Jᑫ[i, j, k+1] = ifelse(k < Nz, hb.ℂᑫ * smooth_positive_part(below / ρᶠ, δ), zero(FT))
+            store_heating_flux_slopes!(cl, i, j, k + 1, grid, hb, closure_ij, e, ρ, ℓᵐ, below / ρᶠ, δ)
         end
     end
+end
+
+# The slope of the flux Jᑫ = ℂᑫ ⁺(X / ρ) of a face with respect to the TKE of the cell below (e⁻) and above (e⁺) it,
+# at the redistributed heating sᑫ of the evaluation. The integral X of 𝒬 - sᑫ below the face is the exchange flux of
+# sᑫ through the face, X = a (ω⁺ s⁻ - ω⁻ s⁺) / (ω⁻ + ω⁺ + ω★), with ω the turbulent shapes of the two cells: in a layer
+# of nearly uniform TKE it changes with small changes of the ratio of the two TKEs.
+@inline function store_heating_flux_slopes!(cl, i, j, f, grid, hb, closure, e, ρ, ℓᵐ, x, δ)
+    FT = grid_float_type(grid)
+    Nz = size(grid, 3)
+    interior = f ≤ Nz
+    fₛ = min(f, Nz)
+    eᵐⁱⁿ = closure.minimum_tke
+    ω★ = turbulent_shape(eᵐⁱⁿ, eᵐⁱⁿ)
+    @inbounds begin
+        e⁻ = e[i, j, fₛ-1]
+        e⁺ = e[i, j, fₛ]
+        s⁻ = cl.sᑫ[i, j, fₛ-1]
+        s⁺ = cl.sᑫ[i, j, fₛ]
+    end
+    ω⁻ = turbulent_shape(e⁻, eᵐⁱⁿ)
+    ω⁺ = turbulent_shape(e⁺, eᵐⁱⁿ)
+    Σ = ω⁻ + ω⁺ + ω★
+    a = sink_exchange_coefficientᶜᶜᶠ(i, j, fₛ, grid, hb.ℂᑫᴸ, ρ, ℓᵐ)
+    J_X = hb.ℂᑫ * smooth_positive_part_slope(x, δ) / ℑzᵃᵃᶠ(i, j, fₛ, grid, ρ)
+    X_ω⁻ = -a * (s⁺ * (ω⁺ + ω★) + ω⁺ * s⁻) / (Σ * Σ)
+    X_ω⁺ = a * (s⁻ * (ω⁻ + ω★) + ω⁻ * s⁺) / (Σ * Σ)
+    @inbounds begin
+        cl.Jᑫ_e⁻[i, j, f] = ifelse(interior, J_X * X_ω⁻ * turbulent_shape_slope(e⁻, eᵐⁱⁿ), zero(FT))
+        cl.Jᑫ_e⁺[i, j, f] = ifelse(interior, J_X * X_ω⁺ * turbulent_shape_slope(e⁺, eᵐⁱⁿ), zero(FT))
+    end
+    return nothing
 end
 
 compute_heating_budget_flux!(fields, ::Nothing, closure_fields, closure, model, tracers) = nothing
@@ -128,15 +161,31 @@ end
 ##### The conversions of the flux, at the centers
 #####
 
-@inline function heating_flux_conversionsᶜᶜᶠ(i, j, k, grid, cl)
+# The buoyancy of a unit flux of θˡⁱ through a face: dry and latent
+@inline function heating_flux_buoyancyᶜᶜᶠ(i, j, k, grid, cl)
     @inbounds begin
         b_θ = (cl.b_θ[i, j, k] + cl.b_θ[i, j, k-1]) / 2
         bᶜᵛ, bⁱᵛ, bˡᵛ = latent_buoyancy_derivativesᶜᶜᶠ(i, j, k, cl)
         latent = -bᶜᵛ * cl.aᴺ[i, j, k] * cl.c_θ[i, j, k] - bⁱᵛ * cl.ηⁱ[i, j, k] * cl.c_θⁱ[i, j, k] -
                  bˡᵛ * cl.ηʷⁱ[i, j, k] * cl.c_θ[i, j, k]
-        J = cl.Jᑫ[i, j, k]
     end
+    return b_θ, latent
+end
+
+@inline function heating_flux_conversionsᶜᶜᶠ(i, j, k, grid, cl)
+    b_θ, latent = heating_flux_buoyancyᶜᶜᶠ(i, j, k, grid, cl)
+    J = @inbounds cl.Jᑫ[i, j, k]
     return b_θ * J, latent * J
+end
+
+# The slope of the conversion Gᑫ of a cell with respect to its own TKE, through the fluxes of its two faces
+@inline function heating_flux_conversion_slopeᶜᶜᶜ(i, j, k, grid, ρ, cl)
+    Nz = size(grid, 3)
+    kˡ = max(k, 2)
+    kᵘ = min(k + 1, Nz)
+    lower = sum(heating_flux_buoyancyᶜᶜᶠ(i, j, kˡ, grid, cl)) * @inbounds(cl.Jᑫ_e⁺[i, j, kˡ])
+    upper = sum(heating_flux_buoyancyᶜᶜᶠ(i, j, kᵘ, grid, cl)) * @inbounds(cl.Jᑫ_e⁻[i, j, kᵘ])
+    return half_cell_conversionᶜᶜᶜ(i, j, k, grid, ρ, lower, upper)
 end
 
 @inline function heating_flux_conversionsᶜᶜᶜ(i, j, k, grid, ρ, cl)
@@ -152,12 +201,23 @@ end
 
 @inline function store_heating_flux_conversions!(::Val{true}, cl, i, j, k, grid, ρ)
     dry, latent = heating_flux_conversionsᶜᶜᶜ(i, j, k, grid, ρ, cl)
+    G_e = heating_flux_conversion_slopeᶜᶜᶜ(i, j, k, grid, ρ, cl)
     @inbounds begin
         cl.Gᑫ[i, j, k] = dry + latent
         cl.Gᑫᴸ[i, j, k] = latent
+        cl.ωᴳ[i, j, k] = max(-G_e, zero(G_e))
     end
     return dry + latent
 end
+
+# Where Gᑫ falls with the TKE of its cell it is a stiff negative feedback on e (Δt ∂Gᑫ/∂e of order -2 to -4 at
+# Δt = 300 s in a stable layer of nearly uniform TKE). The TKE solved first takes it linearized in its own e,
+# Gᑫ(e) + ∂Gᑫ/∂e (e⁺ - e), with the falling part ωᴳ = -∂Gᑫ/∂e ≥ 0 implicit (`_take_stable_conversion!`)
+@inline heating_flux_conversion_rate(cl, i, j, k) = stored_or_zero(cl, Val(:ωᴳ), i, j, k, eltype(cl.B))
+@inline store_linearized_heating_flux_conversion!(cl, i, j, k, G) = store_linearized_heating_flux_conversion!(has_field(cl, Val(:Gᑫˡ)), cl, i, j, k, G)
+@inline store_linearized_heating_flux_conversion!(::Val{false}, cl, i, j, k, G) = nothing
+@inline store_linearized_heating_flux_conversion!(::Val{true}, cl, i, j, k, G) = @inbounds cl.Gᑫˡ[i, j, k] = G
+@inline linearized_heating_flux_conversion(cl, i, j, k) = stored_or_zero(cl, Val(:Gᑫˡ), i, j, k, eltype(cl.B))
 
 @inline heating_flux_conversion(cl, i, j, k) = stored_or_zero(cl, Val(:Gᑫ), i, j, k, eltype(cl.B))
 @inline applied_heating_flux(cl, i, j, k) = stored_or_zero(cl, Val(:Jᑫ), i, j, k, eltype(cl.w′²))
