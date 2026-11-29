@@ -9,6 +9,7 @@ using Breeze
 using Breeze.TurbulenceClosures: column_closure
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
 using Oceananigans
+using Oceananigans.Architectures: on_architecture
 using Oceananigans.Grids: ColumnEnsembleSize
 using Adapt: adapt
 using Test
@@ -44,7 +45,11 @@ function test_per_column_equals_single_columns(FT, closures; kw...)
     N₁ = length(closures)
     matrix = reshape(collect(closures), N₁, 1)
     ensemble = integrate_columns(FT, grid -> per_column_closure(grid, matrix), N₁; kw...)
-    tolerance = 10 * eps(FT)
+    # On the CPU the columns of the ensemble equal the single columns to the bit. On a GPU the
+    # ensemble and the single column are different kernels (a `PerColumnCoefficient` against a
+    # number), which the compiler can fuse into different multiply-adds: differences of a few tens
+    # of eps, seen with the smooth clipping of SHOC's assumed PDF.
+    tolerance = (default_arch isa CPU ? 10 : 1000) * eps(FT)
     for (n, closure) in enumerate(closures)
         single = integrate_columns(FT, closure, 1; kw...)
         for (e, s) in zip(ensemble, single)
@@ -69,14 +74,14 @@ tke_closure(FT, ℂⁱ, ℂᴰ⁰; kw...) =
         @test closure.mixing_length.ℂⁱ isa PerColumnCoefficient
         @test Array(closure.mixing_length.ℂⁱ.values) == FT[1.2; 1.6; 2.0;;]
         @test closure.mixing_length.ℂˢ isa PerColumnCoefficient # shared scalars are per column too
-        @test all(column_closure(i, 1, closure) === closures[i, 1] for i in 1:3)
+        @test @allowscalar all(column_closure(i, 1, closure) === closures[i, 1] for i in 1:3)
 
         # A closure without per-column coefficients is its own column closure
         @test column_closure(2, 1, closures[1]) === closures[1]
 
         updated = reshape([tke_closure(FT, ℂⁱ, 3) for ℂⁱ in (2.2, 1.1, 0.9)], 3, 1)
         set_per_column_coefficients!(closure, updated)
-        @test all(column_closure(i, 1, closure) === updated[i, 1] for i in 1:3)
+        @test @allowscalar all(column_closure(i, 1, closure) === updated[i, 1] for i in 1:3)
 
         @test_throws ArgumentError per_column_closure(grid, closures[1:2, :])
         @test_throws ArgumentError per_column_closure(grid, reshape([closures[1], closures[2], SimplifiedHigherOrderClosure(FT)], 3, 1))
@@ -104,7 +109,7 @@ tke_closure(FT, ℂⁱ, ℂᴰ⁰; kw...) =
         set_per_column_coefficients!(ensemble, updated)
         @test Array(vs.ℂᵛ₃ᵐ.values) == FT[0.3; -0.2;;]
         @test Array(ensemble.subgrid_distribution.ℂᵐ.values) == FT[1.0; 3.0;;]
-        @test all(column_closure(i, 1, ensemble) === updated[i, 1] for i in 1:2)
+        @test @allowscalar all(column_closure(i, 1, ensemble) === updated[i, 1] for i in 1:2)
 
         condensation = SubgridCondensation(TurbulenceClosureStatistics(); processes = AllProcesses())
         microphysics = PredictedParticlePropertiesMicrophysics(FT; condensation)
@@ -136,7 +141,7 @@ tke_closure(FT, ℂⁱ, ℂᴰ⁰; kw...) =
             cooling = Field{Nothing, Nothing, Center}(grid)
             set!(cooling, z -> -1e-5 * (1 + z / 1000))
             drying = Field{Nothing, Nothing, Center}(grid)
-            interior(drying, 1, 1, :) .= [-1e-8 * k for k in 1:Nz]
+            interior(drying, 1, 1, :) .= on_architecture(default_arch, FT[-1e-8 * k for k in 1:Nz])
             model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state),
                                     microphysics = SaturationAdjustment(equilibrium=WarmPhaseEquilibrium()),
                                     forcing = (; θ = Forcing(cooling), qᵉ = Forcing(drying),
@@ -152,7 +157,7 @@ tke_closure(FT, ℂⁱ, ℂᴰ⁰; kw...) =
         grid = column_grid(FT, 2)
         profile = Field{Nothing, Nothing, Center}(grid)
         set!(profile, collect(FT, 1:Nz))
-        @test_broken [profile[1, 1, k] for k in 1:Nz] == 1:Nz
+        @test_broken @allowscalar [profile[1, 1, k] for k in 1:Nz] == 1:Nz
 
         single = forced_increment(1)
         ensemble = forced_increment(3)
