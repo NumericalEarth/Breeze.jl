@@ -178,8 +178,11 @@ jobs:
               # compilations reach 8 GiB, beyond the recycling threshold above, which only
               # applies between test files).  We reduce the number of jobs to avoid memory
               # issues: two cores are left free, and every job gets about 5 GiB of memory.
+              # On Julia 1.11 a single worker reaches 14 GiB and earlyoom ended the run with
+              # 12 jobs, so there every job gets 7 GiB.
               CPU_JOBS=$(($(nproc) - 2))
-              MEMORY_JOBS=$(($(awk '/MemTotal/ {print int($2 / 2^20)}' /proc/meminfo) / 5))
+              MEMORY_PER_JOB=$([[ ${{ matrix.version }} == 1.11.* ]] && echo 7 || echo 5)
+              MEMORY_JOBS=$(($(awk '/MemTotal/ {print int($2 / 2^20)}' /proc/meminfo) / MEMORY_PER_JOB))
               TEST_ARGS+=(--jobs=$((MEMORY_JOBS < CPU_JOBS ? MEMORY_JOBS : CPU_JOBS)))
           elif [[ ${{ matrix.os }} == ubuntu-* ]] && [[ ${{ matrix.version }} == 'min' ]]; then
               # With Julia v1.11 we have observed somewhat frequent OOM's in `turbulence_closures`
