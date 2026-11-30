@@ -52,7 +52,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
     fill_halo_regions!(prognostic_fields(model), boundary_condition_args(model)...)
-    compute_auxiliary_variables!(model)
+    compute_auxiliary_variables!(model; fill_momentum = false) # momentum ⊂ prognostic_fields, filled just above
     update_boundary_conditions!(prognostic_fields(model), model)
     update_radiation_fluxes!(model.radiation, model)
     compute_forcings!(model)
@@ -150,8 +150,13 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute velocities from momentum: `u = ρu / ρ` for each velocity component.
+
+Set `fill_momentum = false` when the caller has just filled the halos of `model.momentum`
+with `boundary_condition_args(model)` and has not written momentum since. Filling again
+would recompute identical halo values (and, on distributed grids, repeat a blocking
+halo exchange for each momentum component).
 """
-function compute_velocities!(model::AtmosphereModel)
+function compute_velocities!(model::AtmosphereModel; fill_momentum = true)
     grid = model.grid
     arch = grid.architecture
 
@@ -165,7 +170,7 @@ function compute_velocities!(model::AtmosphereModel)
     # would see last-stage values.
     density = continuity_density(model.dynamics)
     fill_halo_regions!(density, boundary_condition_args(model)...)
-    fill_halo_regions!(model.momentum, boundary_condition_args(model)...)
+    fill_momentum && fill_halo_regions!(model.momentum, boundary_condition_args(model)...)
 
     # Per-dim launch size from `Base.length(::Face, ::AbstractTopology, N)`:
     # N+1 for Bounded (covers the boundary face), N for Periodic (halo refilled by
@@ -275,9 +280,9 @@ Compute auxiliary model variables:
     * specific thermodynamic variable (``s = ρs / ρ`` or ``θ = ρθ / ρ``)
     * moisture mass fraction ``qᵗ = ρqᵗ / ρ``
 """
-function compute_auxiliary_variables!(model)
+function compute_auxiliary_variables!(model; fill_momentum = true)
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
-    compute_velocities!(model)
+    compute_velocities!(model; fill_momentum)
 
     # Dispatch on thermodynamic formulation type
     compute_auxiliary_thermodynamic_variables!(model)
