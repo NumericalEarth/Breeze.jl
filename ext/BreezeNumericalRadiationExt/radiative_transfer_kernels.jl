@@ -83,8 +83,8 @@ Solve the longwave and shortwave fluxes of the `batch_size = (Nx, rows)` columns
 column, stream the no-scattering longwave solver and then the two-stream shortwave solver through
 the column's layer optics, and after each sum the g points' fluxes with their weights into the
 flux fields of `rtm`. The shortwave irradiance is `f S₀ max(μ₀, 0)`, with `f` the Earth–Sun
-distance factor of the date (`solar_irradiance_factor`); at night it is zero and the shortwave
-fluxes vanish without a branch.
+distance factor of the date (`solar_irradiance_factor`); at night it is zero, the shortwave
+fluxes vanish and the columns are not solved.
 """
 function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, irradiance_factor)
     grid = state.grid
@@ -100,6 +100,11 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, irr
     faces = number_of_grid_faces(workspace)
     row_offset = state.row_offset
 
+    # TODO: `launch!` gives these kernels Oceananigans' workgroup for three-dimensional ranges,
+    # 16 × 16, which puts 16 g points of each of 16 columns in a block. On an H100, blocks of all 32
+    # g points of 16 columns, (32, 16), ran the two solver kernels 20% faster (1.44 + 1.70 ms against
+    # 1.77 + 2.20 ms for 7191 columns of 89 layers), and (32, 32) four times slower. Choosing it
+    # needs a `workgroup` keyword of `launch!` in Oceananigans, not a launch around it here.
     launch!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
             workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
             surface.surface_temperature, surface.surface_emissivity, liquid_radius, ice_radius)
@@ -150,7 +155,7 @@ end
                                (one(FT),), 1, N, transmittance, source_up)
 end
 
-# Shortwave: the horizontal irradiance at the top of the atmosphere is `S₀ μ₀`, zero at night
+# Shortwave: the horizontal irradiance at the top of the atmosphere is `S₀ μ₀` where the sun is up
 @kernel function _shortwave_g_point_fluxes!(workspace, Nx, row_offset, gas_model, cloud, mole_fractions,
                                             solar_constant, irradiance_factor,
                                             direct_surface_albedo, diffuse_surface_albedo, liquid_radius, ice_radius)
@@ -171,10 +176,20 @@ end
     ℐ_dn = GPointFluxColumn(workspace.downwelling, g, c, N)
     optics = LayerOptics(Shortwave(), gas_model, workspace, mole_fractions, cloud, liquid_radius, ice_radius, c)
 
-    streaming_shortwave_fluxes!(ℐ_up, ℐ_dn,
-                                GPointLayerOptics(optics, g), μ₀,
-                                irradiance_factor * solar_constant_at(solar_constant, i, j) * max(μ₀, 0), α_direct, α_diffuse,
-                                (one(FT),), 1, N, shortwave_scratch(g, c, workspace))
+    # In the dark the solver returns zeros, which are stored without the solve. This is a branch
+    # on a value that varies across the grid, taken by all the g points of a column alike, and
+    # what it skips is the whole cost of the work item.
+    if μ₀ > 0
+        streaming_shortwave_fluxes!(ℐ_up, ℐ_dn,
+                                    GPointLayerOptics(optics, g), μ₀,
+                                    irradiance_factor * solar_constant_at(solar_constant, i, j) * μ₀, α_direct, α_diffuse,
+                                    (one(FT),), 1, N, shortwave_scratch(g, c, workspace))
+    else
+        @inbounds for k in 1:number_of_grid_faces(workspace)
+            workspace.upwelling[g, c, k] = zero(FT)
+            workspace.downwelling[g, c, k] = zero(FT)
+        end
+    end
 end
 
 # The fluxes on face `kᶠ` of column `(i, j)`: the g points' fluxes times their weights, added in
