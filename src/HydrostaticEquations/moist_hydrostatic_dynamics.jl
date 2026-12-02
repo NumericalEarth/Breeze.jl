@@ -452,12 +452,15 @@ function AtmosphereModels.compute_total_density!(model::MoistHydrostaticModel)
     return nothing
 end
 
-# Fill the halos of several scalar fields. Oceananigans fills those that share a location and
-# boundary conditions with one kernel per side. On a multi-region grid, where a pair of fields can
-# be taken for the two components of a vector, they are filled one by one.
+# Fill the halos of several scalar fields with one call, so that Oceananigans fills together those
+# that share a location and boundary conditions. On a multi-region grid a pair of fields at the
+# locations of `u` and `v` would be taken for the two components of a vector, which rotate across
+# regions: such a pair is filled one field at a time.
 fill_scalar_halos!(grid, fields, args...) = fill_halo_regions!(fields, args...)
 
-function fill_scalar_halos!(::MultiRegion.MultiRegionGrids, fields, args...)
+const HorizontalVectorLocations = Tuple{Field{Face, Center}, Field{Center, Face}}
+
+function fill_scalar_halos!(::MultiRegion.MultiRegionGrids, fields::HorizontalVectorLocations, args...)
     foreach(field -> fill_halo_regions!(field, args...), fields)
     return nothing
 end

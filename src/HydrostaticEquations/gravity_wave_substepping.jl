@@ -343,13 +343,11 @@ function freeze_gravity_wave_linearization!(substepper::GravityWaveSubstepper, m
 
     @apply_regionally launch_linearization_derivatives!(substepper, model)
 
-    fill_halo_regions!(linearization.dΠdpˢ)
-    fill_halo_regions!(linearization.dΦdpˢ)
-
     for (c, ρc) in zip(substepper.specific_scalars, substepped_scalars(substepper, model))
         @apply_regionally launch!(model.grid.architecture, model.grid, :xyz, _compute_specific_scalar!, c, ρc, linearization.ρ)
-        fill_halo_regions!(c)
     end
+
+    fill_scalar_halos!(model.grid, (linearization.dΠdpˢ, linearization.dΦdpˢ, values(substepper.specific_scalars)...))
 
     return nothing
 end
@@ -734,8 +732,7 @@ function compute_integrated_vertical_velocity!(substepper::GravityWaveSubstepper
     @apply_regionally launch!(grid.architecture, grid, :xy, _compute_vertical_mass_flux!,
                               ∫𝐮′.ρw, ∫𝐮′.w, grid, B, ρᴸ, ∫𝐮′.u, ∫𝐮′.v)
 
-    fill_halo_regions!(∫𝐮′.w)
-    fill_coordinate_mass_flux_halos!(grid, ∫𝐮′.ρw)
+    fill_vertical_transport_halos!(grid, ∫𝐮′.w, ∫𝐮′.ρw)
 
     return nothing
 end

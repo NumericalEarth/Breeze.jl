@@ -137,8 +137,7 @@ function compute_stage_transport_velocities!(substepper::GravityWaveSubstepper, 
     @apply_regionally launch!(arch, grid, :xy, _compute_vertical_mass_flux!,
                               ∫𝐮′.ρw, ∫𝐮′.w, grid, dynamics.surface_pressure_coefficient, ρ, ∫𝐮′.u, ∫𝐮′.v)
 
-    fill_halo_regions!(∫𝐮′.w)
-    fill_coordinate_mass_flux_halos!(grid, ∫𝐮′.ρw)
+    fill_vertical_transport_halos!(grid, ∫𝐮′.w, ∫𝐮′.ρw)
 
     return nothing
 end
@@ -319,8 +318,7 @@ function advance_scalar_with_stage_transport!(ρc, ρc⁰, scratch, N, model::Mo
         split = stage_aiva_fields(grid)
         ∫𝐮′ = substepper.integrated_velocities
         @apply_regionally launch_split_stage_mass_flux!(split, grid, ∫𝐮′, Δtᵉ, cfl)
-        fill_halo_regions!(split.w)
-        fill_halo_regions!(split.ρw)
+        fill_scalar_halos!(grid, (split.w, split.ρw))
         @apply_regionally launch_implicit_scalar_stage_transport!(split, scratch, ρc, ρc⁰, N, model, substepper, name,
                                                                   weight, Δtˢ, Δtᵉ)
     end
