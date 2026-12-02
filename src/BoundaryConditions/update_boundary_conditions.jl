@@ -81,12 +81,8 @@ update_filtered_Δθᵥ!(::Nothing, coef, Tˢ, model) = nothing
 update_filtered_Δθᵥ!(fv::FilteredSurfaceVelocities, coef, Tˢ, model) = nothing
 
 function update_filtered_Δθᵥ!(fv::FilteredSurfaceVelocities, coef::StabilityCorrectedCoefficient, Tˢ, model)
-    key = (model.clock.iteration, model.clock.stage)
-    fv.last_Δθᵥ_update[] == key && return nothing
-    Δt = model.clock.last_Δt
-    isinf(Δt) && return nothing # no valid Δt yet (before first time step)
-    update_Δθᵥ!(fv, coef, Tˢ, model.grid, model.clock, Δt, surface_layer_state(model))
-    fv.last_Δθᵥ_update[] = key
+    claim_filtered_update!(fv.last_Δθᵥ_update, model.clock) || return nothing
+    update_Δθᵥ!(fv, coef, Tˢ, model.grid, model.clock, model.clock.last_Δt, surface_layer_state(model))
     return nothing
 end
 

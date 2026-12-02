@@ -60,7 +60,7 @@ function balance_adiabatically!(model::AtmosphereModel; Δt, cycles = 1, weight 
     end
 
     # Full reset (time, iteration, stage, last_Δt, …): the excursion leaves these dirty, misfiring
-    # e.g. the filtered surface state's `isinf(last_Δt)` guard. The time goes back to where it
+    # e.g. the filtered surface state's once-per-step gate. The time goes back to where it
     # started rather than to zero, which a calendar clock does not have.
     reset!(model.clock, t_init)
 
