@@ -1,10 +1,11 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: ConservationFixer
+using Breeze.AtmosphereModels: ConservationFixer, OwnedIntegrals, compute_owned_integrals!, owned_sum, positive_part
 using GPUArraysCore: @allowscalar
 using Oceananigans
 using Oceananigans: prognostic_fields
+using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.MultiRegion: YinYangGrid
 using Oceananigans.Units
 using Test
@@ -59,4 +60,20 @@ grid = YinYangGrid(default_arch, Float64; size = (48, 16, 4), z = (0, 10kilomete
     drifting = crossing_flow_model(grid, td)
     run_steps!(drifting, Δt, false)
     @test all(abs.(contents(drifting) .- M₀) .> 1e-10 .* abs.(M₀))
+end
+
+@testset "Owned integrals taken together" begin
+    model = crossing_flow_model(grid, SplitExplicitTimeDiscretization())
+    ρᵈ = prognostic_fields(model).ρᵈ
+    ρθ = prognostic_fields(model).ρθ
+    ρθ⁺ = KernelFunctionOperation{Center, Center, Center}(positive_part, grid, ρθ)
+    operands = (ρᵈ, ρθ, ρθ⁺)
+
+    # One kernel per panel and one reduction give the integral that `Integral` takes of each operand
+    integrals = OwnedIntegrals(grid, operands)
+    compute_owned_integrals!(integrals, grid)
+
+    for (n, operand) in enumerate(operands)
+        @test @allowscalar(owned_sum(integrals.sums, n)) ≈ content(operand) rtol=1e-12
+    end
 end
