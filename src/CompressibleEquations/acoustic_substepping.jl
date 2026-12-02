@@ -29,6 +29,7 @@ using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Field, CenterField, XFaceField, YFaceField, ZFaceField, architecture
 using Oceananigans.Models: boundary_condition_args
+using Oceananigans.MultiRegion: YinYangGridOfSomeKind
 using Oceananigans: fields
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection
 using Oceananigans.TimeSteppers: implicit_step!
@@ -93,8 +94,11 @@ Fields:
 - `time_averaged_vertical_velocity_cache`: the acoustic-mean transport velocity the moisture and
   tracer tendencies were built with, frozen for `scalar_substep!` and for the thermodynamic
   tendency's condensate sedimentation term (see `cache_transport_velocity!`).
+- `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
+  kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
+  on other grids.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, MP, TAV, GT, TS, WC, DC, TWC}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, MP, TAV, GT, TS, WC, DC, TWC, SV}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -134,6 +138,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, MP, TAV, GT, TS, WC, DC, TWC}
     vertical_velocity_cache :: WC                 # stage-entry predictor w, split by momentum and ρθ
     density_cache :: DC                           # stage-entry ρᵈ; `nothing` without adaptive-implicit advection
     time_averaged_vertical_velocity_cache :: TWC  # acoustic-mean w the moisture and tracer tendencies were built with
+    seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -163,7 +168,8 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.vertical_solver),
                        adapt(to, a.vertical_velocity_cache),
                        adapt(to, a.density_cache),
-                       adapt(to, a.time_averaged_vertical_velocity_cache))
+                       adapt(to, a.time_averaged_vertical_velocity_cache),
+                       adapt(to, a.seam_face_velocities))
 
 @regional AcousticSubstepper
 
@@ -237,6 +243,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     vertical_velocity_cache = cache_advecting_state ? ZFaceField(grid) : nothing
     density_cache = cache_advecting_state ? CenterField(grid) : nothing
     time_averaged_vertical_velocity_cache = ZFaceField(grid)
+    seam_face_velocities = seam_face_velocity_storage(grid)
 
     return AcousticSubstepper(Ns, acoustic_cfl, Δx_min, ω, thermodynamic_tendency_factor,
                               vertical_momentum_tendency_factor,
@@ -258,8 +265,14 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               vertical_solver,
                               vertical_velocity_cache,
                               density_cache,
-                              time_averaged_vertical_velocity_cache)
+                              time_averaged_vertical_velocity_cache,
+                              seam_face_velocities)
 end
+
+# One layer of faces per panel edge, where the halo fill of the time-averaged velocities is replaced
+seam_face_velocity_storage(grid) = nothing
+seam_face_velocity_storage(grid::YinYangGridOfSomeKind) = (u = Field{Nothing, Center, Center}(grid),
+                                                           v = Field{Center, Nothing, Center}(grid))
 
 # The tridiagonal Schur solver for (ρw)′ on `grid` (a single region), with its scratch array.
 function acoustic_vertical_solver(grid)
@@ -1336,6 +1349,9 @@ function finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ_outer)
     inv_Nτ = one(FT) / FT(Nτ)
     ωˢ⁻ = 1 - substepper.forward_weight
 
+    # The velocities at the faces between the panels of a Yin-Yang grid, from the accumulated momentum
+    compute_time_averaged_seam_face_velocities!(substepper.seam_face_velocities, substepper, model, inv_Nτ)
+
     # `model.dynamics.dry_density` and `model.momentum.*` are still the
     # stage-entry (Uᴸ) values here — the substep loop only touched
     # substepper-owned perturbation fields. They serve as ρᴸ and ρu/v/wᴸ.
@@ -1350,8 +1366,73 @@ function finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ_outer)
                               grid, model.dynamics, inv_Nτ, ωˢ⁻)
 
     fill_horizontal_velocity_halos!(substepper.time_averaged_velocities)
+    set_seam_face_velocities!(substepper.time_averaged_velocities, substepper.seam_face_velocities, grid)
 
     return nothing
+end
+
+# The east and north faces of a Yin-Yang panel are halo nodes, where the halo fill above interpolates ⟨u⟩ and
+# ⟨v⟩ from the other panel. Every substep moved the density through those faces with the halo-filled momentum
+# perturbation, though, and the halo fill is linear: the mass the loop moved is the stage-entry momentum plus
+# the halo fill of the accumulated perturbation, and the velocities at those faces are that mean momentum
+# divided by the stage-entry density, as at the interior faces (see `compute_seam_face_velocities!` in
+# `AtmosphereModels`). They are computed while the accumulation is still in `time_averaged_velocities`, and
+# kept in `seam_face_velocities` across the halo fill of the velocities.
+compute_time_averaged_seam_face_velocities!(::Nothing, substepper, model, inv_Nτ) = nothing
+
+function compute_time_averaged_seam_face_velocities!(seam_face_velocities, substepper, model, inv_Nτ)
+    Σρu′, Σρv′, _ = substepper.time_averaged_velocities
+    fill_halo_regions!((Σρu′, Σρv′))
+
+    @apply_regionally launch_time_averaged_seam_face_velocities!(seam_face_velocities.u, seam_face_velocities.v, Σρu′, Σρv′,
+                                                   model.momentum.ρu, model.momentum.ρv,
+                                                   model.dynamics.dry_density, model.grid, inv_Nτ)
+
+    return nothing
+end
+
+function launch_time_averaged_seam_face_velocities!(uˢ, vˢ, Σρu′, Σρv′, ρu, ρv, ρᴸ, grid, inv_Nτ)
+    arch = architecture(grid)
+    Nx, Ny, Nz = size(grid)
+    launch!(arch, grid, KernelParameters(1:1, 1:Ny, 1:Nz), _compute_x_seam_face_velocity!, uˢ, Σρu′, ρu, ρᴸ, grid, Nx + 1, inv_Nτ)
+    launch!(arch, grid, KernelParameters(1:Nx, 1:1, 1:Nz), _compute_y_seam_face_velocity!, vˢ, Σρv′, ρv, ρᴸ, grid, Ny + 1, inv_Nτ)
+    return nothing
+end
+
+@kernel function _compute_x_seam_face_velocity!(uˢ, Σρu′, ρu, ρᴸ, grid, i, inv_Nτ)
+    _, j, k = @index(Global, NTuple)
+    @inbounds uˢ[1, j, k] = (ρu[i, j, k] + Σρu′[i, j, k] * inv_Nτ) / ℑxᶠᵃᵃ(i, j, k, grid, ρᴸ)
+end
+
+@kernel function _compute_y_seam_face_velocity!(vˢ, Σρv′, ρv, ρᴸ, grid, j, inv_Nτ)
+    i, _, k = @index(Global, NTuple)
+    @inbounds vˢ[i, 1, k] = (ρv[i, j, k] + Σρv′[i, j, k] * inv_Nτ) / ℑyᵃᶠᵃ(i, j, k, grid, ρᴸ)
+end
+
+set_seam_face_velocities!(velocities, ::Nothing, grid) = nothing
+
+function set_seam_face_velocities!(velocities, seam_face_velocities, grid)
+    @apply_regionally launch_set_seam_face_velocities!(velocities.u, velocities.v,
+                                                       seam_face_velocities.u, seam_face_velocities.v, grid)
+    return nothing
+end
+
+function launch_set_seam_face_velocities!(u, v, uˢ, vˢ, grid)
+    arch = architecture(grid)
+    Nx, Ny, Nz = size(grid)
+    launch!(arch, grid, KernelParameters(1:1, 1:Ny, 1:Nz), _set_x_seam_face_velocity!, u, uˢ, Nx + 1)
+    launch!(arch, grid, KernelParameters(1:Nx, 1:1, 1:Nz), _set_y_seam_face_velocity!, v, vˢ, Ny + 1)
+    return nothing
+end
+
+@kernel function _set_x_seam_face_velocity!(u, uˢ, i)
+    _, j, k = @index(Global, NTuple)
+    @inbounds u[i, j, k] = uˢ[1, j, k]
+end
+
+@kernel function _set_y_seam_face_velocity!(v, vˢ, j)
+    i, _, k = @index(Global, NTuple)
+    @inbounds v[i, j, k] = vˢ[i, 1, k]
 end
 
 @kernel function _finalize_time_averaged_velocity!(u_avg, v_avg, w_avg,
