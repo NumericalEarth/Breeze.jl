@@ -138,15 +138,16 @@ end
     Δt = FT(10)
     stage = StageStart(fields, fields, false, Δt)
 
-    # c̃ = 2 - 10 × 0.1 = 1; a loss of 0.3 over 10 s asks for three times that.
+    # c̃ = 2 - 10 × 0.1 = 1; a loss of 0.3 over 10 s asks for three times that, which is 5/2
+    # more than the half of c̃ that is not weighted: φ = 1 / (1 + 5/2) = 2/7.
     @test stage_interval_is_known(stage)
     @test stage_remainder(1, 1, 1, G, stage, Val(:c)) ≈ 1
-    @test patankar_fraction(FT(1), Δt, FT(0.3)) ≈ FT(1 / 4)
+    @test patankar_fraction(FT(1), Δt, FT(0.3)) ≈ FT(2 / 7)
     @test patankar_fraction(FT(-1), Δt, FT(0.3)) == 0
     @test patankar_fraction(FT(1), Δt, FT(-0.3)) == 1
     φ = patankar_sink_fraction(1, 1, 1, G, stage, Val(:c), FT(0.3))
-    @test φ ≈ FT(1 / 4)
-    @test 1 - Δt * φ * FT(0.3) ≈ FT(1 / 4)   # c⁺ = c̃ / (1 + Δt L / c̃)
+    @test φ ≈ FT(2 / 7)
+    @test 1 - Δt * φ * FT(0.3) ≈ FT(1 / 7)   # c⁺ = (1 - β) c̃² / ((1 - β) c̃ + Δt L), β = 1/2
 
     # No loss, no limit; nothing left, no sink.
     @test patankar_sink_fraction(1, 1, 1, G, stage, Val(:c), zero(FT)) == 1
@@ -161,7 +162,7 @@ end
     initial = (; c = fill(FT(4), 1, 1, 1))
     from_initial = StageStart(initial, fields, true, Δt)
     @test stage_remainder(1, 1, 1, G, from_initial, Val(:c)) ≈ 3
-    @test patankar_sink_fraction(1, 1, 1, G, from_initial, Val(:c), FT(0.3)) ≈ FT(1 / 2)
+    @test patankar_sink_fraction(1, 1, 1, G, from_initial, Val(:c), FT(0.3)) ≈ FT(2 / 3)
 
     # A time stepper with no stage that starts from the step-start state holds no such fields.
     current_only = StageStart(nothing, fields, false, Δt)
@@ -175,7 +176,7 @@ end
     @test accumulated_tendency(1, 1, 1, G, with_separate, Val(:c)) ≈ FT(-0.15)
     @test stage_remainder(1, 1, 1, G, with_separate, Val(:c)) ≈ FT(0.5)
     φ = patankar_sink_fraction(1, 1, 1, G, with_separate, Val(:c), FT(0.3))
-    @test φ ≈ FT(1 / 7)
+    @test φ ≈ FT(2 / 13)
     @test FT(0.5) - Δt * φ * FT(0.3) > 0
     κ, φ = sequential_sink_fractions(1, 1, 1, G, with_separate, Val(:c), FT(0.1), FT(0.1))
     @test κ ≈ FT(1 / 2)
@@ -239,10 +240,10 @@ end
     stage = StageStart(fields, fields, false, Δt)
 
     # c̃ = 1. A first draw of 0.6 fits and is taken in full; a loss of 0.1 over 10 s then asks
-    # for 1 of the 0.4 that is left.
+    # for 1 of the 0.4 that is left, 0.8 more than the half of it that is not weighted.
     κ, φ = sequential_sink_fractions(1, 1, 1, G, stage, Val(:c), FT(0.06), FT(0.1))
     @test κ == 1
-    @test φ ≈ FT(0.4) / FT(1.4)
+    @test φ ≈ FT(0.4) / FT(1.2)
     @test Δt * (κ * FT(0.06) + φ * FT(0.1)) < 1
 
     # A first draw that asks for more than there is takes all of it and leaves the others nothing.
@@ -250,7 +251,7 @@ end
     @test κ ≈ FT(1 / 4)
     @test φ == 0
 
-    # No first draw: the Patankar fraction. Nothing left: no sink. Unknown interval: no limit.
+    # No first draw: the blended Patankar fraction. Nothing left: no sink. Unknown interval: no limit.
     @test sequential_sink_fractions(1, 1, 1, G, stage, Val(:c), zero(FT), FT(0.3)) ==
           (1, patankar_sink_fraction(1, 1, 1, G, stage, Val(:c), FT(0.3)))
     @test sequential_sink_fractions(1, 1, 1, fill(FT(-1), 1, 1, 1), stage, Val(:c), FT(0.4), FT(0.1)) == (0, 0)
@@ -324,7 +325,9 @@ one_cell_aerosol_fields(values) = NamedTuple{p3_aerosol_density_names}(map(v -> 
             # The explicit cloud sinks are limited against what evaporation leaves.
             @test rates.autoconversion > 0
             @test 0 < φ.cloud ≤ 1
-            long_stage && @test φ.cloud < 1
+            # They are not weighted where they ask for no more than half of it, which they
+            # do only over the longest stage here.
+            @test (φ.cloud == 1) == (Δt ≤ 200)
             explicit_loss = rates.autoconversion + rates.accretion
             @test φ.cloud ≈ patankar_fraction(ρ * qᶜˡ * remaining, Δt, ρ * explicit_loss)
             result = PPP.p3_tendencies(p3, ρ, ℳ, properties, limited_rates)
@@ -656,15 +659,23 @@ end
             ρ, 𝒰, ℳ, specific = random_p3_state(rng, p3, constants, FT)
             properties = PPP.p3_process_properties(p3, ρ, ℳ)
 
-            # A stage that starts from a state unrelated to the one the rates saw, as above. A
-            # fifth of the stages start with about as many drops as their rain needs at the bound.
+            # A stage that starts from a state unrelated to the one the rates saw, as above.
             c⁰ = map(q -> uniform!(rng) < 0.3 ? zero(FT) : ρ * q * FT(2 * uniform!(rng)), specific)
-            if uniform!(rng) < 0.2
-                ρnʳ⁰ = FT(4 * uniform!(rng)) * PPP.rain_number_from_slope(c⁰[3], parameters.minimum_rain_slope, parameters)
-                c⁰ = (c⁰[1:3]..., ρnʳ⁰, c⁰[5:end]...)
-            end
             Gᵒ = map((c, q) -> (-FT(uniform!(rng)) * c + (uniform!(rng) < 0.5 ? FT(uniform!(rng)) * ρ * q : zero(FT))) / Δt,
                      c⁰, specific)
+
+            # A sink that asks for no more than half of what the number holds above the bound is
+            # not weighted, so the floor acts only where the number is close to the bound. Half of
+            # the stages start with little more rain and ice number than their mass needs, and
+            # the other tendencies carry that number with the mass, which leaves it as close.
+            if uniform!(rng) < 0.5
+                above = 1 + FT(10.0^(-6 + 6 * uniform!(rng)))
+                nʳ_per_mass = above * PPP.rain_number_from_slope(one(FT), parameters.minimum_rain_slope, parameters)
+                nⁱ_per_mass = above * properties.nⁱ_minimum_per_mass
+                coated(c) = c[5] + ifelse(liquid_on_ice, c[9], zero(FT))
+                c⁰ = (c⁰[1:3]..., nʳ_per_mass * c⁰[3], c⁰[5], nⁱ_per_mass * coated(c⁰), c⁰[7:end]...)
+                Gᵒ = (Gᵒ[1:3]..., nʳ_per_mass * Gᵒ[3], Gᵒ[5], nⁱ_per_mass * coated(Gᵒ), Gᵒ[7:end]...)
+            end
             c̃ = NamedTuple{p3_density_names}(max.(0, c⁰ .+ Δt .* Gᵒ))
 
             fields = one_cell_fields(c⁰)

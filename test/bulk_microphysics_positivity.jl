@@ -43,7 +43,7 @@ is_water(name) = startswith(string(name), "ρq")
     budget = StageSinkBudget(1, 1, 1, G, stage, τ)
     gridless = TimescaleSinkBudget(τ)
 
-    @test patankar_fraction(FT(1), FT(10), FT(0.3)) ≈ FT(1 / 4)
+    @test patankar_fraction(FT(1), FT(10), FT(0.3)) ≈ FT(2 / 7)
     @test patankar_fraction(FT(-1), FT(10), FT(0.3)) == 0
     @test patankar_fraction(FT(1), FT(10), zero(FT)) == 1
 
@@ -53,10 +53,12 @@ is_water(name) = startswith(string(name), "ρq")
     @test sink_fraction(gridless, Val(:ρq), ρ, q, ΣS) ≈ FT(1 / 5)
 
     # On the grid c̃ = 2e-3 - 60 × 1e-5 = 1.4e-3, and the loss asks for 60 × 1e-3: the
-    # Patankar fraction leaves c̃² / (c̃ + Δt L) > 0 whatever τ is.
+    # blended Patankar fraction, which weights what the loss asks for beyond half of c̃,
+    # leaves c̃² / (c̃ + 2 Δt L) > 0 whatever τ is.
     c̃ = FT(1.4e-3)
     φ = @inferred sink_fraction(budget, Val(:ρq), ρ, q, ΣS)
-    @test φ ≈ c̃ / (c̃ + Δt * ΣS)
+    @test φ ≈ c̃ / (c̃ / 2 + Δt * ΣS)
+    @test c̃ - Δt * φ * ΣS ≈ c̃^2 / (c̃ + 2 * Δt * ΣS)
     @test c̃ - Δt * φ * ΣS > 0
     @test sink_fraction(StageSinkBudget(1, 1, 1, G, stage, FT(1)), Val(:ρq), ρ, q, ΣS) == φ
 
@@ -66,7 +68,7 @@ is_water(name) = startswith(string(name), "ρq")
     @test sink_fraction(budget, Val(:ρq), ρ, q, 0) == 1  # disabled processes return integer zeros
 
     # A diagnostic reservoir is budgeted against its content at the evaluated state.
-    @test @inferred(diagnostic_sink_fraction(budget, ρ, q, ΣS)) ≈ q / (q + Δt * ΣS)
+    @test @inferred(diagnostic_sink_fraction(budget, ρ, q, ΣS)) ≈ q / (q / 2 + Δt * ΣS)
     @test diagnostic_sink_fraction(gridless, ρ, q, ΣS) == donor_limiter(q, ΣS, τ)
 
     # A single process is capped only where its reservoir is empty.
@@ -103,7 +105,7 @@ is_water(name) = startswith(string(name), "ρq")
     Gᵖ = FT(-1e-5)
     c̃ = FT(2e-3) + Δt * (FT(-1e-5) + Gᵖ)
     g = @inferred relaxation_donor_fraction(budget, Val(:ρq), Gᵖ, FT(1e-3))
-    @test g ≈ c̃ / (c̃ + Δt * FT(1e-3))
+    @test g ≈ c̃ / (c̃ / 2 + Δt * FT(1e-3))
     @test c̃ - Δt * g * FT(1e-3) > 0
     @test relaxation_donor_fraction(budget, Val(:ρq), Gᵖ, zero(FT)) == 1
     @test relaxation_donor_fraction(gridless, Val(:ρq), Gᵖ, FT(1e-3)) == 1
