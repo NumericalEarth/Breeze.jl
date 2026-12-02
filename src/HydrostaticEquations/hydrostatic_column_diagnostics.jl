@@ -256,19 +256,28 @@ end
 #
 # `w` is the velocity through the coordinate surfaces that gives the mass flux ρw with the
 # interpolated density of `div_ρUc`.
+#
+# The divergence of each layer is computed once: while the column sum is formed it is kept in `w`,
+# on the face above the layer, where the velocity then replaces it.
 @kernel function _compute_vertical_mass_flux!(ρw, w, grid, B, ρ, u, v)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
-    ΣD = column_mass_flux_divergence(i, j, grid, ρ, u, v)
-
     @inbounds begin
+        ΣD = zero(grid)
+
+        for k in 1:Nz
+            D = horizontal_mass_flux_divergence(i, j, k, grid, ρ, u, v)
+            w[i, j, k+1] = D
+            ΣD += D
+        end
+
         ρw[i, j, 1] = zero(grid)
         w[i, j, 1] = zero(grid)
 
         for k in 1:Nz-1
             ΔB = B[i, j, k] - B[i, j, k+1]
-            D = horizontal_mass_flux_divergence(i, j, k, grid, ρ, u, v)
+            D = w[i, j, k+1]
             ρw[i, j, k+1] = ρw[i, j, k] - D + ΔB * ΣD
             w[i, j, k+1] = ρw[i, j, k+1] / ℑzᵃᵃᶠ(i, j, k+1, grid, ρ)
         end
