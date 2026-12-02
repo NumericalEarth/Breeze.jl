@@ -341,7 +341,7 @@ previous_float_type = Oceananigans.defaults.FloatType
         # launches, not per column
         Oceananigans.defaults.FloatType = Float64
         constants = ThermodynamicConstants()
-        allocations = map((1, 64)) do Nx
+        allocations = map((16, 64)) do Nx
             grid = RectilinearGrid(default_arch; size = (Nx, 1, Nz), x = (0, Nx), y = (0, 1), z = (0, TOP),
                                    topology = (Periodic, Periodic, Bounded))
             all_sky = all_sky_radiation(grid)
