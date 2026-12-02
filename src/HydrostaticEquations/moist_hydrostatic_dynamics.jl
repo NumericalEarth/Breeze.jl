@@ -1697,6 +1697,8 @@ end
     change_column_surface_pressure!(i, j, grid, - weight, ρθ, column_enthalpy, scaled, ρqˣ, dynamics, constants, κ, g)
 end
 
+AtmosphereModels.precipitation_mass_change_updates_state(::MoistHydrostaticDynamics) = true
+
 function AtmosphereModels.precipitation_mass_change!(::MoistHydrostaticDynamics, model, Δt, surface_precipitation;
                                                      in_place_condensate=nothing, stage_fallout=nothing)
     (isfinite(Δt) && Δt > 0) || return nothing
