@@ -74,20 +74,28 @@ end
     end
 end
 
-@inline set_mass_fractions_at!(i, j, k, ::Tuple{}, ::Tuple{}, ρ) = nothing
-
-@inline function set_mass_fractions_at!(i, j, k, q::Tuple, ρq::Tuple, ρ)
-    @inbounds first(q)[i, j, k] = safe_ratio(first(ρq)[i, j, k], ρ)
-    return set_mass_fractions_at!(i, j, k, Base.tail(q), Base.tail(ρq), ρ)
-end
-
-@kernel function _fill_mass_fraction_seam_halo!(q, ρ, ρq, table)
+# The halos of the water densities `ρq` and of their mass fractions `q` on both panels, from the
+# interior of the other panel. The donor stencils read interior cells alone and only halo cells
+# are written, so one kernel fills the two panels.
+@kernel function _fill_water_seam_halos!(ρq¹, q¹, ρ¹, ρq², q², ρ², table)
     n, k = @index(Global, NTuple)
     @inbounds begin
         i = table.receivers.i[n]
         j = table.receivers.j[n]
-        set_mass_fractions_at!(i, j, k, q, ρq, ρ[i, j, k])
+        fill_water_seam_halos_at!(i, j, k, n, ρq¹, q¹, ρ¹[i, j, k], ρq², ρ², table)
+        fill_water_seam_halos_at!(i, j, k, n, ρq², q², ρ²[i, j, k], ρq¹, ρ¹, table)
     end
+end
+
+@inline fill_water_seam_halos_at!(i, j, k, n, ::Tuple{}, ::Tuple{}, ρ, ::Tuple{}, donor_ρ, table) = nothing
+
+@inline function fill_water_seam_halos_at!(i, j, k, n, ρq::Tuple, q::Tuple, ρ, donor_ρq::Tuple, donor_ρ, table)
+    @inbounds begin
+        ρc = ρ * limited_mixing_ratio_interpolation(first(donor_ρq), donor_ρ, table, n, k)
+        first(ρq)[i, j, k] = ρc
+        first(q)[i, j, k] = safe_ratio(ρc, ρ)
+    end
+    return fill_water_seam_halos_at!(i, j, k, n, Base.tail(ρq), Base.tail(q), ρ, Base.tail(donor_ρq), donor_ρ, table)
 end
 
 # The mass fractions that `MixingRatio` reads for the prognostic densities of water, in their order
@@ -117,21 +125,12 @@ function fill_water_seam_halos!(model, grid::YinYangGrid)
     q = water_mass_fractions(model)
     table = interpolation_table(yin_yang_interpolation(grid), Center(), Center())
 
-    for receiver in 1:2
-        donor = 3 - receiver
-        panel = getregion(grid, receiver)
-        data(field, r) = getregion(field.data, r)
-        ρʳ = data(ρ, receiver)
-        ks = axes(ρʳ, 3)
+    data(field, r) = getregion(field.data, r)
+    ρ¹, ρ² = data(ρ, 1), data(ρ, 2)
 
-        for ρc in ρq
-            launch_yin_yang_interpolation!(panel, ks, table, _fill_water_density_seam_halo!,
-                                           data(ρc, receiver), ρʳ, data(ρc, donor), data(ρ, donor), table)
-        end
-
-        launch_yin_yang_interpolation!(panel, ks, table, _fill_mass_fraction_seam_halo!,
-                                       map(f -> data(f, receiver), q), ρʳ, map(f -> data(f, receiver), ρq), table)
-    end
+    launch_yin_yang_interpolation!(getregion(grid, 1), axes(ρ¹, 3), table, _fill_water_seam_halos!,
+                                   map(f -> data(f, 1), ρq), map(f -> data(f, 1), q), ρ¹,
+                                   map(f -> data(f, 2), ρq), map(f -> data(f, 2), q), ρ², table)
 
     return nothing
 end
