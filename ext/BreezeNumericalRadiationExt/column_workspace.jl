@@ -4,20 +4,26 @@
 ##### The columns are solved in batches of whole rows of the grid, `rows` rows of `Nx` columns at a
 ##### time (`column_batches` of the radiation model), and the workspace holds one batch. Within a batch, column `c = i + (jᵇ - 1) Nx` is the `jᵇ`-th row of the
 ##### batch, and with `N = Nz + Nₑ` layers (`Nₑ` extension layers) the arrays are laid out top-down
-##### in NumericalRadiation's convention. The fluxes are not stored here: the column kernel
-##### accumulates them directly into the flux fields of the radiation model.
+##### in NumericalRadiation's convention.
 #####
 ##### The workspace holds what is expensive to recompute for every g point: the per-layer gas
 ##### optics stencil, gas amounts and water paths, and the interface temperatures with their
 ##### brackets on the Planck source table, which a layer pass fills with one work item per layer,
-##### and the scratch the column solvers sweep through.
+##### and what the column solvers need for every g point of every column, which they solve with
+##### one work item each (`radiative_transfer_kernels.jl`): the scratch they sweep through and the
+##### g point's fluxes on the grid's faces, which a last pass sums over the g points into the flux
+##### fields of the radiation model. These arrays lead with the g point, so that the g points of a
+##### column, which read the same layers, lie next to each other in memory. With `Ng` the larger of
+##### the numbers of longwave and shortwave g points they hold `Ng Nb (7 N + 2 Nz + 4)` numbers,
+##### which is what `column_batches` caps.
 #####
 
 """
 $(TYPEDEF)
 
-Per-layer state and solver scratch of the ecCKD radiation of one batch of `Nb = Nx × rows`
-columns of `N` layers.
+Per-layer state, solver scratch and g-point fluxes of the ecCKD radiation of one batch of
+`Nb = Nx × rows` columns of `N` layers, `Nz` of them on the grid, with `Ng` the larger of the
+numbers of longwave and shortwave g points.
 
 Fields:
 - `stencil`: The gas optics stencil of every layer, a [`LayerStencils`](@ref), or `nothing` for a
@@ -29,19 +35,23 @@ Fields:
 - `source_bracket`: The bracket of every interface temperature on the Planck source table, a
   [`SourceBrackets`](@ref), or `nothing` for a gas optics model without a source table
 - `reflectance`, `transmittance`, `direct_reflectance`, `direct_diffuse_transmittance`,
-  `direct_flux`: Shortwave adding-method layer scratch, `(Nb, N)`. The longwave solution
-  reuses `transmittance` and `reflectance` for its layer transmittance and upward source.
-- `stack_albedo`, `source`: Shortwave adding-method interface scratch, `(Nb, N + 1)`
+  `direct_flux`: Shortwave adding-method layer scratch of every g point, `(Ng, Nb, N)`. The
+  longwave solution reuses `transmittance` and `reflectance` for its layer transmittance and
+  upward source.
+- `stack_albedo`, `source`: Shortwave adding-method interface scratch of every g point, `(Ng, Nb, N + 1)`
+- `upwelling`, `downwelling`: The fluxes of every g point on the grid's faces, top-down and each
+  positive in its own direction, `(Ng, Nb, Nz + 1)`; the longwave and the shortwave solution use
+  them in turn
 - `extension_pressure`: Hydrostatic pressure on the extension faces, bottom-up from the grid
   top, `(Nb, Nₑ + 1)`, or `nothing` without an overlying atmosphere
 - `cos_zenith`: Cosine of the solar zenith angle of every column of the grid, `(Nx Ny,)`
 - `extension`: The materialized [`OverlyingAtmosphereColumn`](@ref) above the grid top, or `nothing`
 - `rows`: The number of grid rows in a batch
 
-Layer and interface arrays carry separate types: Reactant's kernel arrays encode their
-dimensions in the type, and interfaces have one more vertical entry.
+Arrays of different sizes carry separate types: Reactant's kernel arrays encode their
+dimensions in the type.
 """
-struct ColumnWorkspace{FT, AF, FF, S, W, B, P, V, X}
+struct ColumnWorkspace{FT, AF, FF, GL, GI, GF, S, W, B, P, V, X}
     stencil :: S
     dry_air :: AF
     water_vapor :: AF
@@ -50,13 +60,15 @@ struct ColumnWorkspace{FT, AF, FF, S, W, B, P, V, X}
     ice_water_path :: W
     interface_temperatures :: FF
     source_bracket :: B
-    reflectance :: AF
-    transmittance :: AF
-    direct_reflectance :: AF
-    direct_diffuse_transmittance :: AF
-    direct_flux :: AF
-    stack_albedo :: FF
-    source :: FF
+    reflectance :: GL
+    transmittance :: GL
+    direct_reflectance :: GL
+    direct_diffuse_transmittance :: GL
+    direct_flux :: GL
+    stack_albedo :: GI
+    source :: GI
+    upwelling :: GF
+    downwelling :: GF
     extension_pressure :: P
     cos_zenith :: V
     extension :: X
@@ -103,13 +115,16 @@ function ColumnWorkspace{FT}(args...) where FT
     fields = NamedTuple{fieldnames(ColumnWorkspace)}(args)
     AF = typeof(fields.dry_air)
     FF = typeof(fields.interface_temperatures)
+    GL = typeof(fields.reflectance)
+    GI = typeof(fields.stack_albedo)
+    GF = typeof(fields.upwelling)
     S = typeof(fields.stencil)
     W = typeof(fields.liquid_water_path)
     B = typeof(fields.source_bracket)
     P = typeof(fields.extension_pressure)
     V = typeof(fields.cos_zenith)
     X = typeof(fields.extension)
-    return ColumnWorkspace{FT, AF, FF, S, W, B, P, V, X}(args...)
+    return ColumnWorkspace{FT, AF, FF, GL, GI, GF, S, W, B, P, V, X}(args...)
 end
 
 """
@@ -117,14 +132,20 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Allocate a zeroed [`ColumnWorkspace`](@ref) of float type `FT` on architecture `arch` for batches
 of `rows` rows of `Nx` columns of `N` layers, and the cosine of the solar zenith angle of all `Nc`
-columns of the grid. `gas_model` decides whether there are stencils to store, `cloud` whether
-there are water paths, and `extension` (a materialized [`OverlyingAtmosphereColumn`](@ref) or `nothing`)
-whether there are extension pressures.
+columns of the grid. `gas_model` gives the number of g points and decides whether there are
+stencils to store, `cloud` whether there are water paths, and `extension` (a materialized
+[`OverlyingAtmosphereColumn`](@ref) or `nothing`) whether there are extension pressures and how
+many of the `N` layers lie on the grid.
 """
 function ColumnWorkspace(arch, FT, Nx, rows, Nc, N, gas_model, cloud, extension)
     Nb = Nx * rows
+    Ng = max(length(gas_model.longwave_weights), length(gas_model.shortwave_weights))
+    Nz = N - number_of_extension_layers(extension)
     layers() = on_architecture(arch, zeros(FT, Nb, N))
     interfaces() = on_architecture(arch, zeros(FT, Nb, N + 1))
+    g_point_layers() = on_architecture(arch, zeros(FT, Ng, Nb, N))
+    g_point_interfaces() = on_architecture(arch, zeros(FT, Ng, Nb, N + 1))
+    g_point_faces() = on_architecture(arch, zeros(FT, Ng, Nb, Nz + 1))
     stencil = layer_stencils(arch, FT, Nb, N, gas_model)
     liquid_water_path = water_path_array(arch, FT, Nb, N, cloud)
     ice_water_path = water_path_array(arch, FT, Nb, N, cloud)
@@ -133,8 +154,9 @@ function ColumnWorkspace(arch, FT, Nx, rows, Nc, N, gas_model, cloud, extension)
     cos_zenith = on_architecture(arch, zeros(FT, Nc))
     return ColumnWorkspace{FT}(stencil, layers(), layers(), layers(),
                                liquid_water_path, ice_water_path, interfaces(), source_bracket,
-                               layers(), layers(), layers(), layers(), layers(),
-                               interfaces(), interfaces(),
+                               g_point_layers(), g_point_layers(), g_point_layers(), g_point_layers(), g_point_layers(),
+                               g_point_interfaces(), g_point_interfaces(),
+                               g_point_faces(), g_point_faces(),
                                extension_pressure, cos_zenith, extension, rows)
 end
 
@@ -177,6 +199,8 @@ Adapt.adapt_structure(to, workspace::ColumnWorkspace{FT}) where FT =
                         adapt(to, workspace.direct_flux),
                         adapt(to, workspace.stack_albedo),
                         adapt(to, workspace.source),
+                        adapt(to, workspace.upwelling),
+                        adapt(to, workspace.downwelling),
                         adapt(to, workspace.extension_pressure),
                         adapt(to, workspace.cos_zenith),
                         adapt(to, workspace.extension),
@@ -202,6 +226,13 @@ The number of columns of a batch, `Nb = Nx × rows`.
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
+The number of faces of the grid's layers, `Nz + 1`.
+"""
+@inline number_of_grid_faces(workspace::ColumnWorkspace) = size(workspace.upwelling, 3)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
 The batches of the rows of `grid` that `workspace` holds one at a time: the `(row_offset, size)` of
 each, with `row_offset` the number of grid rows before the batch and `size = (Nx, rows)` the columns
 it solves. Every batch is full, so the column kernels compile for one size: when the rows do not
@@ -217,14 +248,14 @@ end
 # Column `c` of the batch, row `jᵇ` of it
 @inline batch_column(i, jᵇ, Nx) = i + (jᵇ - 1) * Nx
 
-# The scratch of batch column `c`: the shortwave adding method's, and the longwave solution's
-# transmittance and upward source in two of the same rows
-@inline shortwave_scratch(c, workspace) = ShortwaveColumnScratch(view(workspace.reflectance, c, :),
-                                                                 view(workspace.transmittance, c, :),
-                                                                 view(workspace.direct_reflectance, c, :),
-                                                                 view(workspace.direct_diffuse_transmittance, c, :),
-                                                                 view(workspace.direct_flux, c, :),
-                                                                 view(workspace.stack_albedo, c, :),
-                                                                 view(workspace.source, c, :))
+# The scratch of g point `g` of batch column `c`: the shortwave adding method's, and the longwave
+# solution's transmittance and upward source in two of the same rows
+@inline shortwave_scratch(g, c, workspace) = ShortwaveColumnScratch(view(workspace.reflectance, g, c, :),
+                                                                    view(workspace.transmittance, g, c, :),
+                                                                    view(workspace.direct_reflectance, g, c, :),
+                                                                    view(workspace.direct_diffuse_transmittance, g, c, :),
+                                                                    view(workspace.direct_flux, g, c, :),
+                                                                    view(workspace.stack_albedo, g, c, :),
+                                                                    view(workspace.source, g, c, :))
 
-@inline longwave_scratch(c, workspace) = (view(workspace.transmittance, c, :), view(workspace.reflectance, c, :))
+@inline longwave_scratch(g, c, workspace) = (view(workspace.transmittance, g, c, :), view(workspace.reflectance, g, c, :))
