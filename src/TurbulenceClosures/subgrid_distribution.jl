@@ -258,7 +258,7 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
                scalar_variance_transport_fields(grid, distribution.variance_transport)...)
     cloud = (w′² = CenterField(grid), w′³ = CenterField(grid), aᶜ = CenterField(grid), qˡ = CenterField(grid), qˡ′² = CenterField(grid),
              w′qˡ′ = CenterField(grid), w′θᵛ′ = CenterField(grid), Bˡ = CenterField(grid),
-             vapor_excess_component_fields(grid)...,
+             distribution_component_fields(grid)...,
              qⁱ′sⁱ′ = CenterField(grid), qᵈ′² = CenterField(grid),
              applied_flux_conversion_fields(grid, energetics)...,
              third_moment_fields(grid, distribution.third_moment)...)
@@ -554,11 +554,10 @@ end
             mᶜ = map((yᵘ, yˡ) -> linearly_interpolate(zᵘ, zˡ, yᵘ, yˡ, zᶜ), mᵘ, mˡ)
             mᶜ = (cl.w′³[i, j, k], mᶜ...)
             thermodynamicsᵏ = level_thermodynamics(thermodynamics, i, j, k)
-            C, qˡ, qˡ′², w′qˡ′, w′θᵛ′ = assumed_pdf(d.assumed_pdf, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
-                                                   p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ, mᶜ)
-            store_vapor_excess_components!(cl, i, j, k,
-                                           component_vapor_excess(d.assumed_pdf, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
-                                                                  p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ, mᶜ))
+            (C, qˡ, qˡ′², w′qˡ′, w′θᵛ′), components =
+                assumed_pdf_and_components(d.assumed_pdf, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
+                                           p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ, mᶜ)
+            store_distribution_components!(cl, i, j, k, components)
             cl.aᶜ[i, j, k] = C
             ℓᶜ = (closure_fields.ℓᵐ[i, j, k] + closure_fields.ℓᵐ[i, j, k+1]) / 2
             uᶜ = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
@@ -750,14 +749,23 @@ function with_parameters(closure::TKEBasedTurbulenceClosure{TD}; kw...) where TD
                                          closure.negative_tke_damping_time_scale, subgrid_distribution)
 end
 
-vapor_excess_component_fields(grid) = (a₁ = CenterField(grid), μ₁ = CenterField(grid), μ₂ = CenterField(grid),
+# The components of the distribution: their weights, the statistics of their vapor excess over liquid (μ, σ) and
+# over ice (μⁱ, σⁱ, 𝕏ⁱ), and their saturation excess and its width (s, σₛ)
+distribution_component_fields(grid) = (a₁ = CenterField(grid), μ₁ = CenterField(grid), μ₂ = CenterField(grid),
                                        σ₁ = CenterField(grid), σ₂ = CenterField(grid), ωᵐ = CenterField(grid),
                                        μⁱ₁ = CenterField(grid), μⁱ₂ = CenterField(grid),
                                        σⁱ₁ = CenterField(grid), σⁱ₂ = CenterField(grid),
-                                       𝕏ⁱ₁ = CenterField(grid), 𝕏ⁱ₂ = CenterField(grid))
+                                       𝕏ⁱ₁ = CenterField(grid), 𝕏ⁱ₂ = CenterField(grid),
+                                       s₁ = CenterField(grid), s₂ = CenterField(grid),
+                                       σₛ₁ = CenterField(grid), σₛ₂ = CenterField(grid))
 
-@inline function store_vapor_excess_components!(components, i, j, k, (a, μ₁, μ₂, σ₁, σ₂, μⁱ₁, μⁱ₂, σⁱ₁, σⁱ₂, r₁, r₂))
+@inline function store_distribution_components!(components, i, j, k,
+                                                (a, μ₁, μ₂, σ₁, σ₂, μⁱ₁, μⁱ₂, σⁱ₁, σⁱ₂, r₁, r₂, s₁, s₂, σₛ₁, σₛ₂))
     @inbounds begin
+        components.s₁[i, j, k] = s₁
+        components.s₂[i, j, k] = s₂
+        components.σₛ₁[i, j, k] = σₛ₁
+        components.σₛ₂[i, j, k] = σₛ₂
         components.a₁[i, j, k] = a
         components.μ₁[i, j, k] = μ₁
         components.μ₂[i, j, k] = μ₂
