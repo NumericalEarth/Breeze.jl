@@ -115,7 +115,8 @@ end
                                   sublimation_number=30.0, deposition=-1e-6)
     φ = PPP.p3_sink_fractions(1, 1, 1, G, stage, p3, ρ, ℳ, properties, rates)
     limited = PPP.patankar_limited_rates(rates, φ)
-    @test φ.ice_number ≈ reservoirs.ρnⁱ / (reservoirs.ρnⁱ + Δt * rates.sublimation_number)
+    # The blended Patankar weight: one, since the sublimation takes less than half the ice number
+    @test φ.ice_number ≈ Breeze.AtmosphereModels.patankar_fraction(reservoirs.ρnⁱ, Δt, rates.sublimation_number)
     @test reservoirs.ρnᶜˡ + Δt * tendency_ρnᶜˡ(limited, ρ, properties.Nᶜˡ, ℳ.qᶜˡ, p3) ≥ 0
     @test 0 < limited.cloud_self_collection < rates.cloud_self_collection
     @test limited.splintering_number ≈ 60 * limited.rain_riming / (rates.cloud_riming + rates.rain_riming)
