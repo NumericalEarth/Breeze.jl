@@ -59,7 +59,7 @@ using Oceananigans.Architectures: architecture, on_architecture, CPU
 using Oceananigans.DistributedComputations: Distributed
 using Oceananigans.BoundaryConditions: BoundaryCondition, MultiRegionCommunication, PolarValue, fill_halo_regions!
 using Oceananigans.Coriolis: x_f_cross_U, y_f_cross_U, FPlane, BetaPlane, HydrostaticSphericalCoriolis
-using Oceananigans.Fields: Fields, ZeroField, set!, interior, compute!
+using Oceananigans.Fields: Fields, ZeroField, set!, interior
 using Oceananigans.Grids: Grids, AbstractGrid, AbstractVerticalCoordinate, StaticVerticalDiscretization, Bounded, Flat,
                            RectilinearGrid, LatitudeLongitudeGrid, OrthogonalSphericalShellGrid,
                            topology, znodes, minimum_xspacing, minimum_yspacing
@@ -76,7 +76,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel,
                                fixed_pressure_state_density, fill_horizontal_velocity_halos!,
                                horizontal_div_ρUc, div_ρUc, supports_prognostic_velocity,
                                copy_parent!, kernel_time_step, specific_prognostic_scalar_fields, flux_divergence,
-                               owned_integral, owned_integral_value, thermodynamic_density_name,
+                               OwnedIntegrals, compute_owned_integrals!, owned_sum, thermodynamic_density_name,
                                radiation_flux_divergence, uses_level_pressure
 using Breeze.PressureLevelDiscretization: PressureLevelGrid, MultiRegionPressureLevelGrid,
                                           layer_mass, previous_layer_mass, scalar_layer_mass, scalar_density_from_layer_mass,
