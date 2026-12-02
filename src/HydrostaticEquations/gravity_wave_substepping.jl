@@ -176,11 +176,17 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
     # `similar` would drop the boundary conditions that hold the velocities at rest on walls
     like(field) = Field(instantiated_location(field), grid; boundary_conditions=field.boundary_conditions)
     u, v = prognostic_fields.u, prognostic_fields.v
-    prognostic_like() = (pˢ = surface_field(), u = like(u), v = like(v), ρθ = center_field())
+
+    # The fields whose halos every substep fills are the velocity perturbations and the weighted
+    # perturbations that the pressure-gradient force reads. The halos of the forcing are never
+    # filled: its fields are those of the perturbations.
+    prognostic_like() = (pˢ = surface_field(), u = substep_field(grid, u), v = substep_field(grid, v), ρθ = center_field())
     perturbations = prognostic_like()
     forcing = prognostic_like()
 
-    weighted_perturbations = (pˢ = surface_field(), θ = center_field(), Φ = center_field())
+    weighted_perturbations = (pˢ = surface_field(),
+                              θ = substep_field(grid, perturbations.ρθ),
+                              Φ = substep_field(grid, perturbations.ρθ))
     mass_flux_perturbation = (ρw = ZFaceField(grid), w = ZFaceField(grid))
     integrated_velocities = (u = like(u), v = like(v), w = ZFaceField(grid), ρw = ZFaceField(grid))
 
@@ -197,6 +203,29 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
                                  mass_flux_perturbation,
                                  integrated_velocities)
 end
+
+# Grids on which the horizontal differences of the pressure-gradient force stay on one level. On
+# the others (a moving height coordinate, terrain-following levels) the gradient at constant
+# height adds the vertical difference of its argument, which reads the levels above and below.
+const SingleLevelCoordinate = Union{StaticVerticalDiscretization, PressureLevelVerticalDiscretization}
+const SingleLevelGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Any, <:SingleLevelCoordinate}
+
+# A field like `field` for the substeps to advance or diagnose. On a `SingleLevelGrid` every
+# substep kernel reads these fields at its own level only: the column kernels over the layers
+# 1:Nz, the fluxes of the frozen potential temperature through the horizontal faces of a layer,
+# and the pressure-gradient force as differences along the level. Their bottom and top halos are
+# then never read, so the fields carry no boundary conditions there and a halo fill does not
+# fill them.
+substep_field(grid, field) = Field(instantiated_location(field), grid; boundary_conditions=field.boundary_conditions)
+
+function substep_field(grid::SingleLevelGrid, field)
+    boundary_conditions = field.boundary_conditions
+    @apply_regionally horizontal_boundary_conditions = without_vertical_boundary_conditions(boundary_conditions)
+    return Field(instantiated_location(field), grid; boundary_conditions=horizontal_boundary_conditions)
+end
+
+without_vertical_boundary_conditions(bcs::FieldBoundaryConditions) =
+    FieldBoundaryConditions(bcs.west, bcs.east, bcs.south, bcs.north, nothing, nothing, bcs.immersed)
 
 # Largest wavenumber of the second-order C-grid gradient and divergence: 2 / Δ in each
 # horizontal direction that the grid has
