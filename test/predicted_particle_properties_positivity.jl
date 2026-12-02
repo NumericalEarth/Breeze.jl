@@ -182,6 +182,56 @@ end
     @test φ == 0
 end
 
+@testset "Blended Patankar fraction [$FT]" for FT in (Float32, Float64)
+    β = Breeze.AtmosphereModels.unweighted_sink_share
+    @test 0 < β < 1
+    rng = LinearCongruentialGenerator(UInt64(20261127))
+    weighted = 0
+
+    for _ in 1:10_000
+        c̃ = FT(10^(-8 + 8 * uniform!(rng)))           # what is left of the species
+        Δt = FT(10^(-1 + 4 * uniform!(rng)))           # the stage interval
+        L = c̃ / Δt * FT(10^(-3 + 5 * uniform!(rng)))  # asks for 1e-3 to 1e2 times what is left
+        φ = @inferred patankar_fraction(c̃, Δt, L)
+        @test φ isa FT
+
+        if Δt * L ≤ β * c̃
+            # A sink that asks for no more than the share β is not weighted at all,
+            # and leaves at least the rest.
+            @test φ == 1
+            @test c̃ - φ * Δt * L ≥ (1 - β) * c̃
+        else
+            # A sink that asks for more is weighted, and leaves a positive part of the
+            # rest: (1 - β) c̃² / ((1 - β) c̃ + Δt L), which is (1 - β) c̃ at the threshold.
+            weighted += 1
+            left = c̃ - φ * Δt * L
+            @test 0 < φ ≤ 1
+            @test left > 0
+            @test left ≤ (1 - β) * c̃ * (1 + 8 * eps(FT))
+            @test left ≈ (1 - β) * c̃^2 / ((1 - β) * c̃ + Δt * L) rtol=1000*eps(FT)
+
+            # It is never weighted more than the Patankar weight, to which β = 0 reduces.
+            @test φ ≥ patankar_fraction(c̃, Δt, L, 0)
+            @test patankar_fraction(c̃, Δt, L, 0) ≈ c̃ / (c̃ + Δt * L)
+        end
+    end
+
+    @test 1_000 < weighted < 9_000   # both sides of the threshold are sampled
+
+    # Continuous across the threshold Δt L = β c̃, where both forms are one.
+    c̃, Δt = FT(3e-4), FT(20)
+    L = β * c̃ / Δt
+    @test patankar_fraction(c̃, Δt, L) == 1
+    @test patankar_fraction(c̃, Δt, L * (1 + 4 * eps(FT))) ≈ 1 rtol=16*eps(FT)
+    @test patankar_fraction(c̃, Δt, L * (1 + 4 * eps(FT))) ≤ 1
+
+    # Nothing left: no sink. Nothing asked: no limit.
+    @test patankar_fraction(zero(FT), Δt, L) == 0
+    @test patankar_fraction(FT(-1), Δt, L) == 0
+    @test patankar_fraction(c̃, Δt, zero(FT)) == 1
+    @test patankar_fraction(zero(FT), Δt, zero(FT)) == 1
+end
+
 @testset "Sequential sink fractions [$FT]" for FT in (Float32, Float64)
     fields = (; c = fill(FT(2), 1, 1, 1))
     G = fill(FT(-0.1), 1, 1, 1)
