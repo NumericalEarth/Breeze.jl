@@ -857,7 +857,7 @@ end
         Δqᶜ = distributed_condensateᶜᶜᶜ(i, j, k, grid, s) - distributed_condensateᶜᶜᶜ(i, j, k-1, grid, s)
         ∂z_qᶜ = Δqᶜ / Δz
         bᵛ = cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, k-1]
-        bᶜᵛ = (cl.b_qᶜ[i, j, k] + cl.b_qᶜ[i, j, k-1] - bᵛ) / 2
+        bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cl)
         bⁱᵛ = (cl.b_qⁱ[i, j, k] + cl.b_qⁱ[i, j, k-1] - bᵛ) / 2
         bˡᵛ = (cl.b_qˡ[i, j, k] + cl.b_qˡ[i, j, k-1] - bᵛ) / 2
     end
@@ -865,8 +865,7 @@ end
     instantaneous = Val(AtmosphereModels.instantaneous_phase_relaxation(s.microphysics))
     η, ηⁱ, ηʷⁱ = saturated_response_sharesᶜᶜᶠ(instantaneous, tₑ, aʷ, i, j, k, grid, s)
     ΔN²ᴸ = η * bᶜᵛ * (∂z_qᶜ - aʷ * ∂z_s) - ηⁱ * bⁱᵛ * ∂z_sⁱ - ηʷⁱ * bˡᵛ * ∂z_s
-    return (; ΔN²ᴸ, η, ηⁱ, ηʷⁱ, aᴺ = η * aʷ, c_q, c_θ, c_qⁱ, c_θⁱ, bᶜᵛ, Δqᶜ, Δz,
-              outside = -ηⁱ * bⁱᵛ * ∂z_sⁱ - ηʷⁱ * bˡᵛ * ∂z_s)
+    return (; ΔN²ᴸ, η, ηⁱ, ηʷⁱ, aᴺ = η * aʷ, c_q, c_θ, c_qⁱ, c_θⁱ)
 end
 
 @inline function store_latent_correction!(cl, i, j, k, interior, aʷ, L)
@@ -886,7 +885,9 @@ end
     return nothing
 end
 
-@kernel function _latent_corrected_stability!(N², grid, closure, closure_fields, velocities, s, e)
+# The latent correction of the faces from the stored components of the distribution, at the static stability and the
+# mixing length the closure fields hold
+@kernel function _compute_latent_correction!(grid, closure, closure_fields, velocities, s, e)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     cl = closure_fields.subgrid_cloud.cloud
@@ -894,24 +895,47 @@ end
     kₛ = max(k, 2)
     aʷ = face_condensate_flux_fraction(i, j, kₛ, cl)
     L = latent_correctionᶜᶜᶠ(i, j, kₛ, grid, closure_ij, closure_fields, velocities, s, qʷ, θʷ, e, thermodynamics, cl, aʷ)
-    interior = k > 1
-    store_latent_correction!(cl, i, j, k, interior, aʷ, L)
+    store_latent_correction!(cl, i, j, k, k > 1, aʷ, L)
+end
+
+@inline function condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cl)
+    @inbounds begin
+        bᵛ = cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, k-1]
+        return (cl.b_qᶜ[i, j, k] + cl.b_qᶜ[i, j, k-1] - bᵛ) / 2
+    end
+end
+
+# The static stability of the applied fluxes with their latent correction
+@kernel function _latent_corrected_stability!(N², grid, closure, cl, s)
+    i, j, k = @index(Global, NTuple)
+    closure_ij = getclosure(i, j, closure)
+    kₛ = max(k, 2)
     @inbounds begin
         N²ᵇ = applied_stratificationᶜᶜᶠ(i, j, kₛ, grid, s, cl)
-        N²ᵉ = N²ᵇ - L.ΔN²ᴸ
+        N²ᵉ = N²ᵇ - cl.ΔN²ᴸ[i, j, kₛ]
         N²⁰ = N²[i, j, k]
-        N²⁺ = condensate_flux_stratification(closure_ij.static_stability.fraction.stratification, N²ᵉ, N²ᵇ, L.bᶜᵛ,
-                                             cl.qˡ[i, j, kₛ] - cl.qˡ[i, j, kₛ-1], L.Δqᶜ, L.Δz, N²⁰)
-        N²[i, j, k] = ifelse(interior, N²⁺, N²⁰)
+        bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, kₛ, cl)
+        Δqᶜ = distributed_condensateᶜᶜᶜ(i, j, kₛ, grid, s) - distributed_condensateᶜᶜᶜ(i, j, kₛ-1, grid, s)
+        N²⁺ = condensate_flux_stratification(closure_ij.static_stability.fraction.stratification, N²ᵉ, N²ᵇ, bᶜᵛ,
+                                             cl.qˡ[i, j, kₛ] - cl.qˡ[i, j, kₛ-1], Δqᶜ, Δzᶜᶜᶠ(i, j, kₛ, grid), N²⁰)
+        N²[i, j, k] = ifelse(k > 1, N²⁺, N²⁰)
     end
+end
+
+function compute_latent_correction!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, closure, model, tracers,
+                                    parameters)
+    grid = model.grid
+    launch!(grid.architecture, grid, parameters, _compute_latent_correction!, grid, closure, closure_fields,
+            model.velocities, applied_flux_state(model), tracers[TKE_NAME])
+    return nothing
 end
 
 function applied_flux_stability_pass!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, closure, model, tracers,
                                       parameters)
     grid = model.grid
-    arch = grid.architecture
-    launch!(arch, grid, parameters, _latent_corrected_stability!, closure_fields.N², grid, closure, closure_fields,
-            model.velocities, applied_flux_state(model), tracers[TKE_NAME])
+    compute_latent_correction!(fields, closure_fields, closure, model, tracers, parameters)
+    launch!(grid.architecture, grid, parameters, _latent_corrected_stability!, closure_fields.N², grid, closure,
+            fields.cloud, applied_flux_state(model))
     compute_mixing_length_and_diffusivities!(closure_fields, closure, model, tracers, parameters)
     return nothing
 end
