@@ -41,7 +41,7 @@ end
     @test d isa DoubleGaussian
     @test d.time_scale isa DissipationTimeScale
     @test d.third_moment isa TKEBudgetThirdMoment
-    @test d.assumed_pdf isa EqualWidthDoubleGaussianPDF
+    @test d.assumed_pdf isa DoubleGaussianPDF
     @test d.variance_transport isa ScalarVarianceTransport
     @test d.variance_stability_functions isa VarianceStabilityFunctions
     @test !(closure isa SimplifiedHigherOrderClosure)
@@ -92,10 +92,15 @@ end
 # budget flux, they changed from (2.82774150186081, 0.002288595750406443, 7.904267317341452e-8), (0.9254162810579071,
 # 1.452924043674938e-8, 5.50401985614727e-8) and (2.724469853476356, 5.856246115740249e-6, 5.6039271275999777e-8); at
 # Δt = 3 s they are (2.8209807258378303, 0.004201932958974916, 1.0908744678021714e-7), (0.8918802419719336,
-# 4.759229398053393e-9, 4.8270203103358266e-8) and (2.661983793147742, 1.821442052351371e-6, 4.8788687198535176e-8)
-const REGRESSION = Dict("TKEBasedTurbulenceClosure" => (2.8253869543745647, 0.0025427702820857946, 7.44509001878309e-8),
-                        "SimplifiedHigherOrderClosure" => (0.9140898212065207, 1.0350123369493408e-8, 5.3853678163244395e-8),
-                        "SimplifiedHigherOrderClosure with ℂᴾ = 1" => (2.6969522241754125, 3.0708513342878036e-6, 5.4701786625262e-8))
+# 4.759229398053393e-9, 4.8270203103358266e-8) and (2.661983793147742, 1.821442052351371e-6, 4.8788687198535176e-8).
+# With the buoyancy flux of the distribution (the condensate flux fraction of the saturation excess of its components,
+# evaluated on the diffusivities of the applied fluxes, as the whole condensate flux) and the unequal-width
+# `DoubleGaussianPDF` in the TKE closure, they changed from (2.8253869543745647, 0.0025427702820857946,
+# 7.44509001878309e-8), (0.9140898212065207, 1.0350123369493408e-8, 5.3853678163244395e-8) and (2.6969522241754125,
+# 3.0708513342878036e-6, 5.4701786625262e-8)
+const REGRESSION = Dict("TKEBasedTurbulenceClosure" => (2.8268385364333044, 0.01165986294214386, 1.142383392827956e-6),
+                        "SimplifiedHigherOrderClosure" => (0.9137447252334304, 2.416532337801701e-8, 6.090284401045138e-8),
+                        "SimplifiedHigherOrderClosure with ℂᴾ = 1" => (2.6965712370489165, 9.319532154160442e-6, 6.19530403630361e-8))
 
 configurations = (("TKEBasedTurbulenceClosure", TKEBasedTurbulenceClosure(), AllProcesses()),
                   ("SimplifiedHigherOrderClosure", SimplifiedHigherOrderClosure(), Breeze.Microphysics.PredictedParticleProperties.CloudCondensationOnly()),

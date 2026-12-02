@@ -29,13 +29,14 @@ closure_paths = (tke = NamedTuple(),
 
 function moist_tke_column(; rain = false, surface_fluxes = false, Nz = 40, H = 2400, path = :distribution, FT = Float64,
                           e₀ = z -> 0.6 * exp(-z / 500), timestepper = :SSPRungeKutta3, timestepper_kwargs = NamedTuple(),
-                          closure_keywords = NamedTuple())
+                          closure_keywords = NamedTuple(), microphysics_keywords = NamedTuple())
     grid = RectilinearGrid(CPU(), FT; size=Nz, z=(0, H), topology=(Flat, Flat, Bounded))
     constants = ThermodynamicConstants(FT)
     reference_state = ReferenceState(grid, constants; base_pressure=101500, potential_temperature=299)
     microphysics = PredictedParticlePropertiesMicrophysics(FT; thermodynamic_constants = constants,
                                                            negative_moisture_correction = nothing,
-                                                           precipitation_boundary_condition = ImpenetrableBoundaryCondition())
+                                                           precipitation_boundary_condition = ImpenetrableBoundaryCondition(),
+                                                           microphysics_keywords...)
     closure = TKEBasedTurbulenceClosure(FT; minimum_tke = 4e-4, closure_paths[path]..., closure_keywords...)
     boundary_conditions = surface_fluxes ?
         (ρθ = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.17 * 8e-3)),
@@ -357,4 +358,132 @@ end
     scale = maximum(abs, ρ .* Pᵉ)
     @test Gᵉ(whole) .- Gᵉ(shoc) ≈ 0.9 .* ρ .* Pᵉ rtol=1e-10 atol=1e-12 * scale
     @test ĉᵖΠ .* (Gᶿ(shoc) .- Gᶿ(whole)) ≈ 0.9 .* ρ .* Pᵉ rtol=1e-10 atol=1e-12 * scale
+end
+
+#####
+##### The condensate flux fraction of the distribution, the conversions it gives and the passes of the closure
+#####
+
+using Breeze.TurbulenceClosures: condensate_flux_fraction
+using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation
+using SpecialFunctions: erf
+
+mean_condensate(s, σ) = s * (1 + erf(s / (sqrt(2) * σ))) / 2 + σ * exp(-s^2 / (2σ^2)) / sqrt(2π)
+saturated_fraction(s, σ) = (1 + erf(s / (sqrt(2) * σ))) / 2
+
+@testset "Condensate flux fraction of two components [$FT]" for FT in test_float_types()
+    excesses = FT.(1e-3 .* (-30, -3, -1, -0.1, -1e-6, 0, 1e-6, 0.1, 1, 3, 30))
+    widths = FT.((0, 1e-12, 1e-6, 1e-4, 1e-3, 1e-2))
+    # In [0, 1] for every pair of components, to the rounding of the secant
+    tolerance = 10 * sqrt(eps(FT))
+    fractions = [condensate_flux_fraction(s₁, s₂, σ₁, σ₂) for s₁ in excesses, s₂ in excesses, σ₁ in widths, σ₂ in widths]
+    @test all(isfinite, fractions)
+    @test all(a -> -tolerance ≤ a ≤ 1 + tolerance, fractions)
+    @test eltype(fractions) == FT
+
+    # Saturated components carry the whole flux of the saturation excess as condensate, unsaturated ones none of it
+    @test condensate_flux_fraction(FT(3e-3), FT(2e-3), FT(1e-4), FT(2e-4)) ≈ 1
+    @test condensate_flux_fraction(FT(-3e-3), FT(-2e-3), FT(1e-4), FT(2e-4)) ≈ 0 atol=tolerance
+
+    # Equal widths: the ratio of the differences of the condensate and of the saturation excess of the components
+    for s₁ in (1e-3, 2e-4, -5e-4), s₂ in (-1e-3, 1e-4), σ in (1e-4, 5e-4, 2e-3)
+        quotient = (mean_condensate(s₁, σ) - mean_condensate(s₂, σ)) / (s₁ - s₂)
+        @test condensate_flux_fraction(FT(s₁), FT(s₂), FT(σ), FT(σ)) ≈ quotient rtol=100 * sqrt(eps(FT))
+    end
+
+    # Coincident means: the mean of the saturated fractions at the two widths
+    for s in (-2e-4, 0.0, 3e-4), (σ₁, σ₂) in ((1e-4, 1e-4), (1e-4, 6e-4))
+        @test condensate_flux_fraction(FT(s), FT(s), FT(σ₁), FT(σ₂)) ≈
+            (saturated_fraction(s, σ₁) + saturated_fraction(s, σ₂)) / 2 rtol=100 * sqrt(eps(FT))
+    end
+
+    # Unequal widths: the ratio of the differences leaves [0, 1] where the fraction does not
+    s₁, s₂, σ₁, σ₂ = -1.0e-4, -1.1e-4, 1e-4, 5e-4
+    quotient = (mean_condensate(s₁, σ₁) - mean_condensate(s₂, σ₂)) / (s₁ - s₂)
+    @test quotient < -1
+    @test 0 < condensate_flux_fraction(FT(s₁), FT(s₂), FT(σ₁), FT(σ₂)) < 1
+    @test condensate_flux_fraction(FT(s₁), FT(s₂), FT(σ₁), FT(σ₂)) ≈ condensate_flux_fraction(FT(s₁), FT(s₂), FT(σ₂), FT(σ₁))
+end
+
+function warm_cloudy_column(; subgrid_distribution = DoubleGaussian())
+    grid = RectilinearGrid(CPU(); size=40, z=(0, 2400), topology=(Flat, Flat, Bounded))
+    constants = ThermodynamicConstants()
+    reference_state = ReferenceState(grid, constants; base_pressure=101500, potential_temperature=299)
+    boundary_conditions = (ρθ = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.17 * 8e-3)),
+                           ρqᵗ = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.17 * 5.2e-5)))
+    model = AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state), thermodynamic_constants=constants,
+                            microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()),
+                            closure = TKEBasedTurbulenceClosure(; minimum_tke = 4e-4, subgrid_distribution), boundary_conditions)
+    θ₀(z) = z < 520 ? 298.7 : z < 1480 ? 298.7 + (z - 520) * 3.7 / 960 : 302.4 + (z - 1480) * 5.8 / 520
+    qᵗ₀(z) = 1e-3 * (z < 520 ? 17.0 - z * 0.7 / 520 : z < 1480 ? 16.3 - (z - 520) * 5.6 / 960 : max(4.2, 10.7 - (z - 1480) * 6.5 / 520))
+    set!(model; θ=θ₀, qᵗ = z -> qᵗ₀(z) + (500 < z < 1100 ? 1.5e-3 : 0.0), u = z -> -8.75 + max(z - 700, 0) * 1.8e-3,
+         ρe = z -> 0.6 * exp(-z / 500))
+    return model
+end
+
+@testset "The distribution of the conversions is that of the applied diffusivities ($(nameof(typeof(assumed_pdf))))" for
+        assumed_pdf in (DoubleGaussianPDF(), EqualWidthDoubleGaussianPDF())
+    model = warm_cloudy_column(subgrid_distribution = DoubleGaussian(; assumed_pdf))
+    for n in 1:10
+        time_step!(model, 60)
+    end
+    Oceananigans.TimeSteppers.update_state!(model)
+    grid = model.grid
+    Nz = size(grid, 3)
+    cf = model.closure_fields
+    cl = cf.subgrid_cloud.cloud
+    m = cf.subgrid_cloud.moments
+    ρ = budget_column(model.dynamics.reference_state.density)
+    zᶜ = znodes(grid, Center()); zᶠ = znodes(grid, Face())
+    Δzᶜ = diff(zᶠ); Δzᶠ = diff(zᶜ)
+    ρᶠ = [(ρ[k] + ρ[k-1]) / 2 for k in 2:Nz]
+    θ = budget_column(model.formulation.potential_temperature_density) ./ ρ
+    qᵗ = budget_column(model.moisture_density) ./ ρ
+    qᶜ = budget_column(model.microphysical_fields.qˡ)
+    Kᶜ = budget_column(cf.Kᶜ)[2:Nz]
+    aʷ = budget_column(cl.aʷ)[2:Nz]
+
+    # Pass 2: the fluxes of the distribution are those of the diffusivities of the applied fluxes
+    @test budget_column(m.w′θˡⁱ′)[2:Nz] ≈ -Kᶜ .* diff(θ) ./ Δzᶠ rtol=1e-12
+    @test budget_column(m.w′qᵗ′)[2:Nz] ≈ -Kᶜ .* diff(qᵗ) ./ Δzᶠ rtol=1e-12
+
+    # The fraction of the faces is that of the components of that distribution, in [0, 1]
+    aᶜᵉⁿᵗᵉʳ = condensate_flux_fraction.(budget_column(cl.s₁), budget_column(cl.s₂), budget_column(cl.σₛ₁), budget_column(cl.σₛ₂))
+    @test aʷ ≈ (aᶜᵉⁿᵗᵉʳ[2:Nz] .+ aᶜᵉⁿᵗᵉʳ[1:Nz-1]) ./ 2 rtol=1e-12
+    @test all(0 .≤ aʷ .≤ 1)
+    @test any(0.05 .< aʷ .< 0.95)
+
+    # The condensate flux is F_c = aʷ F_s: the latent conversion is Kᶜ (b_qᶜ - b_qᵛ) (∂z qᶜ - aʷ ∂z s)
+    bᶜᵛ = budget_column(cl.b_qᶜ) .- budget_column(cl.b_qᵛ)
+    bᶜᵛ = (bᶜᵛ[2:Nz] .+ bᶜᵛ[1:Nz-1]) ./ 2
+    ∂z_s = (budget_column(cl.c_q)[2:Nz] .* diff(qᵗ) .- budget_column(cl.c_θ)[2:Nz] .* diff(θ)) ./ Δzᶠ
+    scale = maximum(abs, bᶜᵛ .* ∂z_s)
+    @test budget_column(cl.N²ˡ)[2:Nz] ≈ bᶜᵛ .* aʷ .* ∂z_s rtol=1e-10 atol=1e-12 * scale
+    @test budget_column(cl.ΔN²ᴸ)[2:Nz] ≈ bᶜᵛ .* (diff(qᶜ) ./ Δzᶠ .- aʷ .* ∂z_s) rtol=1e-10 atol=1e-10 * scale
+
+    # The latent part of the buoyancy production of the TKE, which the third moment takes, is that of the faces
+    @test sum(ρ .* Δzᶜ .* budget_column(cl.Bˡ)) ≈ -sum(ρᶠ .* Δzᶠ .* Kᶜ .* budget_column(cl.N²ˡ)[2:Nz]) rtol=1e-12
+    @test maximum(abs, budget_column(cl.Bˡ)) > 0
+
+    # The whole production is the work of the applied fluxes: -Kᶜ [b_θ ∂z θ + b_qᵛ ∂z qᵗ + (b_qᶜ - b_qᵛ) aʷ ∂z s]
+    b_θ = budget_column(cl.b_θ); b_qᵛ = budget_column(cl.b_qᵛ)
+    N² = (b_θ[2:Nz] .+ b_θ[1:Nz-1]) ./ 2 .* diff(θ) ./ Δzᶠ .+ (b_qᵛ[2:Nz] .+ b_qᵛ[1:Nz-1]) ./ 2 .* diff(qᵗ) ./ Δzᶠ .+ bᶜᵛ .* aʷ .* ∂z_s
+    interior_production = sum(ρ .* Δzᶜ .* (budget_column(cl.B) .- budget_column(cl.Bˢ)))
+    @test interior_production ≈ -sum(ρᶠ .* Δzᶠ .* Kᶜ .* N²) rtol=1e-8
+end
+
+@testset "TKE energy budget across the implicit solves with the condensation of the distribution ($path)" for path in (:tke, :shoc)
+    model = moist_tke_column(; path, surface_fluxes = true, microphysics_keywords = (; condensation = SubgridCondensation(TurbulenceClosureStatistics())))
+    Δt = 10
+    Δtₛ = model.timestepper.α³ * Δt
+    for n in 1:15
+        time_step!(model, Δt)
+        b = stage_energy_budget(model, Δtₛ)
+        scale = abs(b.ΔKE) + abs(b.Δhᵈ) + abs(b.dissipated)
+        @test -b.ΔKE ≈ b.shear rtol=1e-8 atol=1e-12 * scale
+        @test -b.Δhᵈ ≈ b.buoyancy rtol=1e-7 atol=1e-11 * scale
+        @test b.Δρe + b.given_explicitly ≈ b.converted - b.dissipated + b.shortfall + b.combination rtol=1e-9 atol=1e-11 * scale
+    end
+    aʷ = budget_column(model.closure_fields.subgrid_cloud.cloud.aʷ)
+    @test all(0 .≤ aʷ .≤ 1)
 end

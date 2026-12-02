@@ -146,6 +146,18 @@ end
 
 @inline latent_conversionᶜᶜᶠ(i, j, k, grid, cl, Kᶜ) = @inbounds Kᶜ[i, j, k] * cl.ΔN²ᴸ[i, j, k]
 
+# The part of the buoyancy production that the condensate flux carries, (b_qᶜ - b_qᵛ) F_c with F_c = -aʷ Kᶜ ∂z s
+@inline latent_buoyancy_productionᶜᶜᶠ(i, j, k, grid, cl, Kᶜ) = @inbounds -Kᶜ[i, j, k] * cl.N²ˡ[i, j, k]
+
+@inline function latent_buoyancy_productionᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ)
+    Nz = size(grid, 3)
+    FT = grid_float_type(grid)
+    Bˡᵒʷ = ifelse(k > 1, latent_buoyancy_productionᶜᶜᶠ(i, j, max(k, 2), grid, cl, Kᶜ), zero(FT))
+    Bᵘᵖ = ifelse(k < Nz, latent_buoyancy_productionᶜᶜᶠ(i, j, min(k + 1, Nz), grid, cl, Kᶜ), zero(FT))
+    wˡᵒʷ, wᵘᵖ, ρΔz = half_cell_weights(i, j, k, grid, s.ρ)
+    return (wˡᵒʷ * Bˡᵒʷ + wᵘᵖ * Bᵘᵖ) / ρΔz
+end
+
 @inline function surface_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, u, v, bottom_bcs, bc_args)
     FT = grid_float_type(grid)
     Jᶿ = bottom_boundary_flux(bottom_bcs.ρθ, i, j, grid, s.ρθ, bc_args...)
@@ -171,6 +183,7 @@ end
     @inbounds begin
         cl.B[i, j, k] = B
         cl.Bᴸ[i, j, k] = Bᴸ
+        cl.Bˡ[i, j, k] = latent_buoyancy_productionᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ)
         cl.P[i, j, k] = P + Pˢ
         cl.Bˢ[i, j, k] = Bˢ
         cl.Pˢ[i, j, k] = Pˢ
@@ -283,7 +296,7 @@ end
         ∂z_sⁱ = (cl.c_qⁱ[i, j, k] * (qʷ⁺ - qʷ⁻) - cl.c_θⁱ[i, j, k] * (θ⁺ - θ⁻)) / Δz
         ∂z_qᶜ = (qᶜ⁺ - qᶜ⁻) / Δz
         bᶜᵛ, bⁱᵛ, bˡᵛ = latent_buoyancy_derivativesᶜᶜᶠ(i, j, k, cl)
-        condensate = bᶜᵛ * (cl.η[i, j, k] * ∂z_qᶜ - cl.aᴺ[i, j, k] * ∂z_s)
+        condensate = bᶜᵛ * (∂z_qᶜ - cl.aʷ[i, j, k] * ∂z_s)
         outside = - bⁱᵛ * cl.ηⁱ[i, j, k] * ∂z_sⁱ - bˡᵛ * cl.ηʷⁱ[i, j, k] * ∂z_s
         return Kᶜ[i, j, k] * (condensate + outside)
     end
@@ -777,9 +790,10 @@ end
     return ifelse(small, x * (1 / convert(FT, 2) - x * (1 / convert(FT, 6) - x / 24)), 1 + expm1(-xˢ) / xˢ)
 end
 
-@inline saturated_response_sharesᶜᶜᶠ(::Val{true}, tₑ, aʷ, i, j, k, grid, s) = (one(tₑ), zero(tₑ), zero(tₑ))
+# The shares of the saturated response, over an eddy time, of the ice and of the liquid on ice outside the distributed water
+@inline outside_response_sharesᶜᶜᶠ(::Val{true}, tₑ, aʷ, i, j, k, grid, s) = (zero(tₑ), zero(tₑ))
 
-@inline function saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, s)
+@inline function outside_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, s)
     above = cell_phase_relaxation_rates(i, j, k, grid, s)
     below = cell_phase_relaxation_rates(i, j, k-1, grid, s)
     ωˡ = (above.ωˡ + below.ωˡ) / 2
@@ -790,40 +804,46 @@ end
     FT = typeof(ω⁺)
     η⁺ = condensing_fraction(tₑ * ω⁺)
     η⁻ = condensing_fraction(tₑ * ω⁻)
-    share(ω, total, fallback) = ifelse(total > 0, ω / ifelse(total > 0, total, one(FT)), fallback)
-    η = share(ωˡ, ω⁺, one(FT)) * η⁺
-    ηⁱ = aʷ * share(ωⁱ, ω⁺, zero(FT)) * η⁺ + (1 - aʷ) * share(ωⁱ, ω⁻, zero(FT)) * η⁻
-    ηʷⁱ = aʷ * share(ωʷⁱ, ω⁺, zero(FT)) * η⁺ + (1 - aʷ) * share(ωʷⁱ, ω⁻, zero(FT)) * η⁻
-    return η, ηⁱ, ηʷⁱ
+    share(ω, total) = ifelse(total > 0, ω / ifelse(total > 0, total, one(FT)), zero(FT))
+    ηⁱ = aʷ * share(ωⁱ, ω⁺) * η⁺ + (1 - aʷ) * share(ωⁱ, ω⁻) * η⁻
+    ηʷⁱ = aʷ * share(ωʷⁱ, ω⁺) * η⁺ + (1 - aʷ) * share(ωʷⁱ, ω⁻) * η⁻
+    return ηⁱ, ηʷⁱ
 end
 
-@inline function center_condensate_flux_fraction(i, j, k, cl)
-    @inbounds begin
-        μ₁ = cl.μ₁[i, j, k]
-        μ₂ = cl.μ₂[i, j, k]
-        σ₁ = cl.σ₁[i, j, k]
-        σ₂ = cl.σ₂[i, j, k]
-    end
-    return (saturated_share_of_segment(μ₁, μ₂, σ₁) + saturated_share_of_segment(μ₁, μ₂, σ₂)) / 2
+# The condensate flux fraction aʷ of two Gaussian components of the saturation excess with means s₁, s₂ and widths
+# σₛ₁, σₛ₂: the share of the flux of the saturation excess that the components carry as a flux of condensate,
+# w′qᶜ′ = aʷ w′s′. With G(s, σ) = s Φ(s / σ) + σ φ(s / σ) the mean condensate E[s⁺] of a component, it is the
+# average of the secants of G between the two means at each width,
+#
+#     aʷ = [S(σₛ₁) + S(σₛ₂)] / 2,    S(σ) = [G(s₁, σ) - G(s₂, σ)] / (s₁ - s₂),
+#
+# and S(σ) → Φ(s̄ / σ) as s₁ → s₂. Each secant is a mean of ∂G/∂s = Φ ∈ [0, 1] between the means, so aʷ ∈ [0, 1].
+# With equal widths it is the ratio of the differences of the condensate and of the saturation excess of the
+# components. The part of that ratio that unequal widths add, the condensate carried by the flux of the variance
+# of the saturation excess, is no share of the flux of the saturation excess and is not in aʷ.
+@inline condensate_flux_fraction(s₁, s₂, σₛ₁, σₛ₂) =
+    (saturated_share_of_segment(s₁, s₂, σₛ₁) + saturated_share_of_segment(s₁, s₂, σₛ₂)) / 2
+
+@inline center_condensate_flux_fraction(i, j, k, cl) =
+    @inbounds condensate_flux_fraction(cl.s₁[i, j, k], cl.s₂[i, j, k], cl.σₛ₁[i, j, k], cl.σₛ₂[i, j, k])
+
+@inline function saturated_share_of_segment(s₁, s₂, σ)
+    FT = typeof(s₁)
+    Δs = s₁ - s₂
+    resolved = abs(Δs) > sqrt(eps(FT)) * (abs(s₁) + abs(s₂) + σ)
+    secant = (component_saturated_excess(s₁, σ) - component_saturated_excess(s₂, σ)) / ifelse(resolved, Δs, one(FT))
+    return ifelse(resolved, secant, component_saturated_fraction((s₁ + s₂) / 2, σ))
 end
 
-@inline function saturated_share_of_segment(μ₁, μ₂, σ)
-    FT = typeof(μ₁)
-    Δμ = μ₁ - μ₂
-    resolved = abs(Δμ) > sqrt(eps(FT)) * (abs(μ₁) + abs(μ₂) + σ)
-    secant = (component_saturated_excess(μ₁, σ) - component_saturated_excess(μ₂, σ)) / ifelse(resolved, Δμ, one(FT))
-    return ifelse(resolved, secant, component_saturated_fraction((μ₁ + μ₂) / 2, σ))
-end
-
-@inline function component_saturated_excess(μ, σ)
-    FT = typeof(μ)
-    z = standard_score(μ, zero(FT), σ)
+@inline function component_saturated_excess(s, σ)
+    FT = typeof(s)
+    z = standard_score(s, zero(FT), σ)
     Φ = erfc(-z / sqrt(FT(2))) / 2
     φ = exp(-z * z / 2) / sqrt(2 * FT(π))
-    return μ * Φ + σ * φ
+    return s * Φ + σ * φ
 end
 
-@inline component_saturated_fraction(μ, σ) = erfc(-standard_score(μ, zero(μ), σ) / sqrt(2 * one(μ))) / 2
+@inline component_saturated_fraction(s, σ) = erfc(-standard_score(s, zero(s), σ) / sqrt(2 * one(s))) / 2
 
 @inline face_condensate_flux_fraction(i, j, k, cl) =
     (center_condensate_flux_fraction(i, j, k, cl) + center_condensate_flux_fraction(i, j, k-1, cl)) / 2
@@ -863,21 +883,23 @@ end
     end
     tₑ = face_eddy_time(i, j, k, grid, closure_ij, closure_fields, velocities, e)
     instantaneous = Val(AtmosphereModels.instantaneous_phase_relaxation(s.microphysics))
-    η, ηⁱ, ηʷⁱ = saturated_response_sharesᶜᶜᶠ(instantaneous, tₑ, aʷ, i, j, k, grid, s)
-    ΔN²ᴸ = η * bᶜᵛ * (∂z_qᶜ - aʷ * ∂z_s) - ηⁱ * bⁱᵛ * ∂z_sⁱ - ηʷⁱ * bˡᵛ * ∂z_s
-    return (; ΔN²ᴸ, η, ηⁱ, ηʷⁱ, aᴺ = η * aʷ, c_q, c_θ, c_qⁱ, c_θⁱ)
+    ηⁱ, ηʷⁱ = outside_response_sharesᶜᶜᶠ(instantaneous, tₑ, aʷ, i, j, k, grid, s)
+    # The condensate flux is F_c = aʷ F_s, with F_s = -Kᶜ ∂z s the flux of the saturation excess: N²ˡ is its part of the
+    # stratification -B / Kᶜ of the applied fluxes, and the latent correction its difference from the mean state's
+    N²ˡ = bᶜᵛ * aʷ * ∂z_s
+    ΔN²ᴸ = bᶜᵛ * ∂z_qᶜ - N²ˡ - ηⁱ * bⁱᵛ * ∂z_sⁱ - ηʷⁱ * bˡᵛ * ∂z_s
+    return (; ΔN²ᴸ, N²ˡ, ηⁱ, ηʷⁱ, c_q, c_θ, c_qⁱ, c_θⁱ)
 end
 
 @inline function store_latent_correction!(cl, i, j, k, interior, aʷ, L)
     FT = typeof(L.ΔN²ᴸ)
     @inbounds begin
         cl.aʷ[i, j, k] = ifelse(interior, aʷ, zero(FT))
-        cl.aᴺ[i, j, k] = ifelse(interior, L.aᴺ, zero(FT))
+        cl.N²ˡ[i, j, k] = ifelse(interior, L.N²ˡ, zero(FT))
         cl.c_θ[i, j, k] = ifelse(interior, L.c_θ, zero(FT))
         cl.c_q[i, j, k] = ifelse(interior, L.c_q, zero(FT))
         cl.c_θⁱ[i, j, k] = ifelse(interior, L.c_θⁱ, zero(FT))
         cl.c_qⁱ[i, j, k] = ifelse(interior, L.c_qⁱ, zero(FT))
-        cl.η[i, j, k] = ifelse(interior, L.η, zero(FT))
         cl.ηⁱ[i, j, k] = ifelse(interior, L.ηⁱ, zero(FT))
         cl.ηʷⁱ[i, j, k] = ifelse(interior, L.ηʷⁱ, zero(FT))
         cl.ΔN²ᴸ[i, j, k] = ifelse(interior, L.ΔN²ᴸ, zero(FT))

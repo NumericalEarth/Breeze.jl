@@ -103,7 +103,12 @@ With a `subgrid_distribution` ([`DoubleGaussian`](@ref), the default) the static
 [`SaturationWeightedStaticStability`](@ref)`(`[`CondensateFluxFraction`](@ref)`())`,
 ``N² = (1 - aᴺ) N²_d + aᴺ N²_s`` with the saturated fraction ``aᴺ = w′qᶜ′ / w′s′`` of the distribution
 ([Cuijpers and Duynkerke 1993](@cite CuijpersDuynkerke1993)), the stratification that the buoyancy production of
-the TKE carries ([`LatentStratification`](@ref)).
+the TKE carries ([`LatentStratification`](@ref)). The fraction is the average of the secants of the mean condensate
+of the two components of the distribution between their mean saturation excesses, one at each component's width,
+which lies between 0 and 1. The closure evaluates the distribution twice: on the diffusivities of the initial static
+stability, for the fraction that gives ``N²`` and the diffusivities; and on those diffusivities, for the fraction of
+the buoyancy production ``B = -Kᶜ N²`` of the fluxes they apply, its latent part and the statistics of the
+subgrid condensation.
 
 ### Stability functions
 

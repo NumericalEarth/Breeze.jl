@@ -143,7 +143,7 @@ function DoubleGaussian(FT::DataType = Oceananigans.defaults.FloatType;
                              second_moments = DowngradientSecondMoments(FT),
                              third_moment = TKEBudgetThirdMoment(FT),
                              stratification_number_bound = RationalSaturatedStratificationNumber(FT),
-                             assumed_pdf = EqualWidthDoubleGaussianPDF(FT),
+                             assumed_pdf = DoubleGaussianPDF(FT),
                              skewness = PolynomialSaturatedSkewness(FT; maximum_skewness = representable_skewness(assumed_pdf)),
                              variance_transport = ScalarVarianceTransport(FT),
                              variance_stability_functions = VarianceStabilityFunctions(FT),
@@ -193,9 +193,10 @@ Base.show(io::IO, f::CondensateFluxFraction) =
 $(TYPEDEF)
 
 The static stability of [`CondensateFluxFraction`](@ref) once the distribution exists that carries the latent part of
-the subgrid condensation, `N² = N²ᶜ + (b_qˡ - b_qᵛ) [η aʷ ∂z s̄ + (1 - η) ∂z qᶜ]`: the share `aᴺ = η aʷ` of the flux of the
-saturation excess that condenses feels the saturated stratification. The static stability and the buoyancy production
-of the TKE are then one.
+the subgrid condensation, `N² = N²ᶜ + (b_qᶜ - b_qᵛ) aʷ ∂z s̄`: the share `aʷ` of the flux of the saturation excess that
+the distribution carries as a flux of condensate (`condensate_flux_fraction`) feels the saturated
+stratification, so `N²` lies between the unsaturated (`aʷ = 0`) and the saturated (`aʷ = 1`) stratification. The static
+stability and the buoyancy production of the TKE are then one, `B = -Kᶜ N²`.
 """
 struct LatentStratification end
 """
@@ -268,7 +269,7 @@ end
 
 function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
     centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bᴸⁱ, :Bⁱ, :Bⁱ⁻, :ωᴰ, :P, :Pⁱ, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :b_qᶜ, :ĉᵖΠ, :Bᵖ, :Pᵖ, :ε, :given, :stage_b_θ, :stage_b_qᵛ, :stage_b_qˡ, :stage_b_qⁱ, :stage_surface, :shortfall, :after_solves_ρθ, :stage_combination))
-    faces = (aʷ = ZFaceField(grid), aᴺ = ZFaceField(grid), ΔN²ᴸ = ZFaceField(grid), η = ZFaceField(grid), c_q = ZFaceField(grid), c_θ = ZFaceField(grid),
+    faces = (aʷ = ZFaceField(grid), N²ˡ = ZFaceField(grid), ΔN²ᴸ = ZFaceField(grid), c_q = ZFaceField(grid), c_θ = ZFaceField(grid),
              ηⁱ = ZFaceField(grid), ηʷⁱ = ZFaceField(grid), c_qⁱ = ZFaceField(grid), c_θⁱ = ZFaceField(grid))
     return merge(centers, faces, (ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
                                   stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
@@ -566,7 +567,6 @@ end
             cl.qˡ′²[i, j, k] = qˡ′²
             cl.w′qˡ′[i, j, k] = w′qˡ′
             cl.w′θᵛ′[i, j, k] = w′θᵛ′
-            cl.Bˡ[i, j, k] = (cl.b_qᶜ[i, j, k] - cl.b_qᵛ[i, j, k]) * w′qˡ′
         end
     end
 
@@ -662,16 +662,37 @@ compute_subgrid_cloud_buoyancy_derivatives!(fields, distribution, model) = compu
 
 compute_subgrid_cloud_budget_fluxes!(fields, distribution, closure_fields, closure, model, tracers) = nothing
 
+# The distribution and the diffusivities depend on each other: the fluxes and the moments of the distribution are
+# those of the diffusivities, and the diffusivities those of the static stability its condensate flux fraction gives.
+# They are evaluated in two passes, with no state carried between evaluations of the closure.
+#
+#   1. The distribution on the diffusivities of the initial static stability gives the condensate flux fraction, the
+#      static stability of the applied fluxes and their diffusivities.
+#   2. The distribution on the diffusivities of the applied fluxes gives the condensate flux fraction of the buoyancy
+#      production, its latent part and the statistics of the condensation.
+#
+# The buoyancy production is the work of the applied fluxes whichever static stability set their diffusivities, so the
+# energy closes without the passes converging.
 function compute_subgrid_cloud!(fields::SubgridCloudFields, closure_fields, closure, model, tracers, parameters)
     compute_subgrid_cloud_buoyancy_derivatives!(fields, subgrid_distribution(closure), model)
     compute_subgrid_cloud_budget_fluxes!(fields, subgrid_distribution(closure), closure_fields, closure, model, tracers)
     compute_subgrid_distribution!(fields, closure_fields, closure, model)
     solve_static_stability!(closure.static_stability, fields.energetics, fields, closure_fields, closure, model, tracers, parameters)
+    distribute_applied_fluxes!(closure.static_stability, fields.energetics, fields, closure_fields, closure, model, tracers, parameters)
     return nothing
 end
 
 solve_static_stability!(static_stability, energetics, args...) = nothing
 solve_static_stability!(::CondensateFluxFractionStability, energetics, args...) = applied_flux_stability!(energetics, args...)
+
+distribute_applied_fluxes!(static_stability, energetics, args...) = nothing
+
+function distribute_applied_fluxes!(::CondensateFluxFractionStability, ::AppliedFluxEnergetics, fields, closure_fields, closure,
+                                    model, tracers, parameters)
+    compute_subgrid_distribution!(fields, closure_fields, closure, model)
+    compute_latent_correction!(fields, closure_fields, closure, model, tracers, parameters)
+    return nothing
+end
 
 @inline function condensate_flux_stabilityᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
     km = max(k - 1, 1)
