@@ -92,9 +92,7 @@ function AtmosphereModels.compute_total_density!(model::HydrostaticModel)
                               dynamics.surface_pressure,
                               dynamics.standard_pressure, κ, g)
 
-    fill_halo_regions!(dynamics.density)
-    fill_halo_regions!(dynamics.pressure)
-    fill_halo_regions!(dynamics.exner_function)
+    fill_scalar_halos!(grid, (dynamics.density, dynamics.pressure, dynamics.exner_function))
 
     validate_layer_mass(dynamics)
 
@@ -310,9 +308,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::Hydrostat
                               dynamics.vertical_mass_flux, w, grid,
                               dynamics.surface_pressure_coefficient, dynamics.density, u, v)
 
-    fill_halo_regions!(dynamics.geopotential)
-    fill_halo_regions!(dynamics.vertical_mass_flux)
-    fill_halo_regions!(w)
+    fill_scalar_halos!(grid, (dynamics.geopotential, dynamics.vertical_mass_flux, w))
 
     compute_hydrostatic_heights!(dynamics.height_coordinate, grid, dynamics, θ, model.thermodynamic_constants)
 
@@ -381,11 +377,16 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
     @apply_regionally launch!(arch, grid, :xyz, _rediagnose_layer_density!,
                               dynamics.density, grid, densities, θᵨ, dynamics.interface_exner_function, cᵖᵈ, g)
 
-    fill_halo_regions!(dynamics.density)
-    foreach(fill_halo_regions!, densities)
+    fill_scalar_halos!(grid, (dynamics.density, densities...))
 
     return nothing
 end
+
+# The vertical fluxes of a pressure-level grid read the mass flux ρw, also in the halos (the fractions
+# of a flux limiter, the reconstructions): its halos are filled together with those of the velocity
+# `w` through the coordinate surfaces. On other grids the fluxes read `w` alone.
+fill_vertical_transport_halos!(grid, w, ρw) = fill_halo_regions!(w)
+fill_vertical_transport_halos!(grid::PressureLevelGrid, w, ρw) = fill_scalar_halos!(grid, (w, ρw))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -395,12 +396,6 @@ The velocities that transport the scalars of `HydrostaticDynamics` on `grid`: `(
 `W` a [`CoordinateMassFlux`](@ref): the velocity `w` through the coordinate surfaces with the mass
 flux `ρw` per unit area that the vertical fluxes of the pressure-level grid carry in place of `ℑz(ρ) w`.
 """
-# The vertical fluxes of a pressure-level grid read the mass flux ρw, also in the halos (the fractions
-# of a flux limiter, the reconstructions): its halos are filled with those of w. Nothing on other
-# grids, whose fluxes read w.
-fill_coordinate_mass_flux_halos!(grid, ρw) = nothing
-fill_coordinate_mass_flux_halos!(grid::PressureLevelGrid, ρw) = fill_halo_regions!(ρw)
-
 coordinate_transport_velocities(grid, u, v, w, ρw) = (; u, v, w)
 coordinate_transport_velocities(grid::PressureLevelGrid, u, v, w, ρw) = (; u, v, w = CoordinateMassFlux(w, ρw))
 

@@ -176,11 +176,17 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
     # `similar` would drop the boundary conditions that hold the velocities at rest on walls
     like(field) = Field(instantiated_location(field), grid; boundary_conditions=field.boundary_conditions)
     u, v = prognostic_fields.u, prognostic_fields.v
-    prognostic_like() = (pˢ = surface_field(), u = like(u), v = like(v), ρθ = center_field())
+
+    # The fields whose halos every substep fills are the velocity perturbations and the weighted
+    # perturbations that the pressure-gradient force reads. The halos of the forcing are never
+    # filled: its fields are those of the perturbations.
+    prognostic_like() = (pˢ = surface_field(), u = substep_field(grid, u), v = substep_field(grid, v), ρθ = center_field())
     perturbations = prognostic_like()
     forcing = prognostic_like()
 
-    weighted_perturbations = (pˢ = surface_field(), θ = center_field(), Φ = center_field())
+    weighted_perturbations = (pˢ = surface_field(),
+                              θ = substep_field(grid, perturbations.ρθ),
+                              Φ = substep_field(grid, perturbations.ρθ))
     mass_flux_perturbation = (ρw = ZFaceField(grid), w = ZFaceField(grid))
     integrated_velocities = (u = like(u), v = like(v), w = ZFaceField(grid), ρw = ZFaceField(grid))
 
@@ -197,6 +203,29 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
                                  mass_flux_perturbation,
                                  integrated_velocities)
 end
+
+# Grids on which the horizontal differences of the pressure-gradient force stay on one level. On
+# the others (a moving height coordinate, terrain-following levels) the gradient at constant
+# height adds the vertical difference of its argument, which reads the levels above and below.
+const SingleLevelCoordinate = Union{StaticVerticalDiscretization, PressureLevelVerticalDiscretization}
+const SingleLevelGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Any, <:SingleLevelCoordinate}
+
+# A field like `field` for the substeps to advance or diagnose. On a `SingleLevelGrid` every
+# substep kernel reads these fields at its own level only: the column kernels over the layers
+# 1:Nz, the fluxes of the frozen potential temperature through the horizontal faces of a layer,
+# and the pressure-gradient force as differences along the level. Their bottom and top halos are
+# then never read, so the fields carry no boundary conditions there and a halo fill does not
+# fill them.
+substep_field(grid, field) = Field(instantiated_location(field), grid; boundary_conditions=field.boundary_conditions)
+
+function substep_field(grid::SingleLevelGrid, field)
+    boundary_conditions = field.boundary_conditions
+    @apply_regionally horizontal_boundary_conditions = without_vertical_boundary_conditions(boundary_conditions)
+    return Field(instantiated_location(field), grid; boundary_conditions=horizontal_boundary_conditions)
+end
+
+without_vertical_boundary_conditions(bcs::FieldBoundaryConditions) =
+    FieldBoundaryConditions(bcs.west, bcs.east, bcs.south, bcs.north, nothing, nothing, bcs.immersed)
 
 # Largest wavenumber of the second-order C-grid gradient and divergence: 2 / Δ in each
 # horizontal direction that the grid has
@@ -314,13 +343,11 @@ function freeze_gravity_wave_linearization!(substepper::GravityWaveSubstepper, m
 
     @apply_regionally launch_linearization_derivatives!(substepper, model)
 
-    fill_halo_regions!(linearization.dΠdpˢ)
-    fill_halo_regions!(linearization.dΦdpˢ)
-
     for (c, ρc) in zip(substepper.specific_scalars, substepped_scalars(substepper, model))
         @apply_regionally launch!(model.grid.architecture, model.grid, :xyz, _compute_specific_scalar!, c, ρc, linearization.ρ)
-        fill_halo_regions!(c)
     end
+
+    fill_scalar_halos!(model.grid, (linearization.dΠdpˢ, linearization.dΦdpˢ, values(substepper.specific_scalars)...))
 
     return nothing
 end
@@ -484,6 +511,84 @@ pressure_gradient_arguments(substepper, model) =
      model.thermodynamic_constants.dry_air.heat_capacity,
      model.dynamics.pressure_gradient_reference)
 
+# A kernel configured for a grid, with its leading arguments in the form the device takes. A loop
+# that launches it many times then converts neither the grid nor the fields again, as the substeps
+# of Oceananigans' split-explicit free surface. The arguments that change between launches trail.
+struct ConfiguredKernel{K, A}
+    kernel! :: K
+    arguments :: A
+end
+
+function ConfiguredKernel(grid, workspec, kernel!, arguments...)
+    arch = grid.architecture
+    workspec = possibly_load_active_cells_map(grid, Val(workspec), false)
+    configured_kernel!, _ = configure_kernel(arch, grid, workspec, kernel!)
+    return ConfiguredKernel(configured_kernel!, convert_to_device(arch, arguments))
+end
+
+@inline (configured::ConfiguredKernel)(trailing_arguments...) =
+    configured.kernel!(configured.arguments..., trailing_arguments...)
+
+# The kernels of the substeps on one region. `launch_configured_*` launch them; the fields they
+# hold in device form belong to `substepper` and `model`, which must outlive them.
+function configure_substep_kernels(substepper, model)
+    grid = model.grid
+    B = model.dynamics.surface_pressure_coefficient
+    g = model.thermodynamic_constants.gravitational_acceleration
+    cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
+
+    (; ρ, θ, Π, Πᶠ) = substepper.linearization
+    pˢ′, u′, v′, ρθ′ = substepper.perturbations
+    F = substepper.forcing
+    weighted = substepper.weighted_perturbations
+    (; ρw, w) = substepper.mass_flux_perturbation
+    ∫𝐮′ = substepper.integrated_velocities
+
+    vertical_mass_flux = ConfiguredKernel(grid, :xy, _compute_vertical_mass_flux!, ρw, w, grid, B, ρ, u′, v′)
+
+    surface_pressure = ConfiguredKernel(grid, :xy, _step_surface_pressure_perturbation!,
+                                        pˢ′, weighted.pˢ, grid, ρ, u′, v′, F.pˢ, g)
+
+    potential_temperature = ConfiguredKernel(grid, :xyz, _step_potential_temperature_perturbation!,
+                                             ρθ′, weighted.θ, ∫𝐮′.u, ∫𝐮′.v, grid, substepper.advection, ρ, (; u=u′, v=v′), ρw,
+                                             θ, density_factor(substepper.linearization), Π, Πᶠ, weighted.pˢ, B, F.ρθ, g)
+
+    # The hydrostatic integral of the full state, applied to θ′ over the frozen Exner functions
+    geopotential = ConfiguredKernel(grid, :xy, _compute_geopotential!,
+                                    weighted.Φ, grid, ZeroField(eltype(grid)), weighted.θ, Π, Πᶠ, cᵖᵈ)
+
+    velocities = ConfiguredKernel(grid, :xyz, _step_velocity_perturbations!, u′, v′, grid,
+                                  pressure_gradient_arguments(substepper, model), F.u, F.v)
+
+    return (; vertical_mass_flux, surface_pressure, potential_temperature, geopotential, velocities)
+end
+
+# The geopotential reads θ★ in the columns of the region alone, so that the halos of the three
+# weighted perturbations are filled together once it is diagnosed.
+function launch_configured_mass_and_potential_temperature_step!(kernels, Δτ, βᵈ)
+    kernels.vertical_mass_flux()
+    kernels.surface_pressure(Δτ, βᵈ)
+    kernels.potential_temperature(Δτ, βᵈ)
+    kernels.geopotential()
+    return nothing
+end
+
+launch_configured_velocity_step!(kernels, Δτ) = kernels.velocities(Δτ)
+
+function step_mass_and_potential_temperature!(kernels, substepper::GravityWaveSubstepper, grid, Δτ, βᵈ)
+    FT = eltype(grid)
+    Δτ = kernel_time_step(grid.architecture, grid, Δτ)
+    @apply_regionally launch_configured_mass_and_potential_temperature_step!(kernels, Δτ, convert(FT, βᵈ))
+    fill_halo_regions!(values(substepper.weighted_perturbations))
+    return nothing
+end
+
+function step_velocities!(kernels, substepper::GravityWaveSubstepper, grid, Δτ)
+    @apply_regionally launch_configured_velocity_step!(kernels, kernel_time_step(grid.architecture, grid, Δτ))
+    fill_halo_regions!((substepper.perturbations.u, substepper.perturbations.v))
+    return nothing
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -494,56 +599,8 @@ of the potential temperature perturbation. With `Δτ = 0` this diagnoses them f
 perturbations as they are.
 """
 function step_mass_and_potential_temperature!(substepper::GravityWaveSubstepper, model, Δτ, βᵈ)
-    @apply_regionally launch_mass_and_potential_temperature_step!(substepper, model, Δτ, βᵈ)
-
-    weighted = substepper.weighted_perturbations
-    fill_halo_regions!(weighted.pˢ)
-    fill_halo_regions!(weighted.θ)
-
-    @apply_regionally launch_geopotential_perturbation!(substepper, model)
-    fill_halo_regions!(weighted.Φ)
-
-    return nothing
-end
-
-function launch_mass_and_potential_temperature_step!(substepper, model, Δτ, βᵈ)
-    grid = model.grid
-    arch = grid.architecture
-    B = model.dynamics.surface_pressure_coefficient
-    g = model.thermodynamic_constants.gravitational_acceleration
-    FT = eltype(grid)
-    Δτ = kernel_time_step(arch, grid, Δτ)
-    βᵈ = convert(FT, βᵈ)
-
-    (; ρ, θ, Π, Πᶠ) = substepper.linearization
-    pˢ′, u′, v′, ρθ′ = substepper.perturbations
-    F = substepper.forcing
-    weighted = substepper.weighted_perturbations
-    (; ρw, w) = substepper.mass_flux_perturbation
-    ∫𝐮′ = substepper.integrated_velocities
-
-    launch!(arch, grid, :xy, _compute_vertical_mass_flux!, ρw, w, grid, B, ρ, u′, v′)
-
-    launch!(arch, grid, :xy, _step_surface_pressure_perturbation!,
-            pˢ′, weighted.pˢ, grid, ρ, u′, v′, F.pˢ, g, Δτ, βᵈ)
-
-    launch!(arch, grid, :xyz, _step_potential_temperature_perturbation!,
-            ρθ′, weighted.θ, ∫𝐮′.u, ∫𝐮′.v, grid, substepper.advection, ρ, (; u=u′, v=v′), ρw,
-            θ, density_factor(substepper.linearization), Π, Πᶠ, weighted.pˢ, B, F.ρθ, g, Δτ, βᵈ)
-
-    return nothing
-end
-
-# The hydrostatic integral of the full state, applied to θ′ over the frozen Exner functions
-function launch_geopotential_perturbation!(substepper, model)
-    grid = model.grid
-    weighted = substepper.weighted_perturbations
-    (; Π, Πᶠ) = substepper.linearization
-    cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
-
-    launch!(grid.architecture, grid, :xy, _compute_geopotential!,
-            weighted.Φ, grid, ZeroField(eltype(grid)), weighted.θ, Π, Πᶠ, cᵖᵈ)
-
+    @apply_regionally kernels = configure_substep_kernels(substepper, model)
+    step_mass_and_potential_temperature!(kernels, substepper, model.grid, Δτ, βᵈ)
     return nothing
 end
 
@@ -555,20 +612,8 @@ pressure-gradient force of the perturbations diagnosed by
 [`step_mass_and_potential_temperature!`](@ref).
 """
 function step_velocities!(substepper::GravityWaveSubstepper, model, Δτ)
-    @apply_regionally launch_velocity_step!(substepper, model, Δτ)
-    fill_halo_regions!((substepper.perturbations.u, substepper.perturbations.v))
-    return nothing
-end
-
-function launch_velocity_step!(substepper, model, Δτ)
-    grid = model.grid
-    arch = grid.architecture
-    (; u, v) = substepper.perturbations
-    F = substepper.forcing
-
-    launch!(arch, grid, :xyz, _step_velocity_perturbations!, u, v, grid,
-            pressure_gradient_arguments(substepper, model), F.u, F.v, kernel_time_step(arch, grid, Δτ))
-
+    @apply_regionally kernels = configure_substep_kernels(substepper, model)
+    step_velocities!(kernels, substepper, model.grid, Δτ)
     return nothing
 end
 
@@ -580,15 +625,23 @@ solver, from the perturbations and with the forcing that it holds. The halos of 
 perturbations must be filled. The velocity perturbation that moves mass is added, weighted by
 the substep, to the integrated velocities.
 """
-gravity_wave_substep_loop!(substepper::GravityWaveSubstepper, model, Nτ, Δτ) =
-    gravity_wave_substep_loop!(substepper.inner_solver, substepper, model, Nτ, Δτ)
+function gravity_wave_substep_loop!(substepper::GravityWaveSubstepper, model, Nτ, Δτ)
+    # The kernels are configured and their arguments converted once for all the substeps
+    @apply_regionally kernels = configure_substep_kernels(substepper, model)
 
-function gravity_wave_substep_loop!(solver::ForwardBackwardSubsteps, substepper, model, Nτ, Δτ)
+    GC.@preserve substepper model begin
+        gravity_wave_substep_loop!(substepper.inner_solver, kernels, substepper, model.grid, Nτ, Δτ)
+    end
+
+    return nothing
+end
+
+function gravity_wave_substep_loop!(solver::ForwardBackwardSubsteps, kernels, substepper, grid, Nτ, Δτ)
     βᵈ = solver.divergence_damping
 
     for _ in 1:Nτ
-        step_mass_and_potential_temperature!(substepper, model, Δτ, βᵈ)
-        step_velocities!(substepper, model, Δτ)
+        step_mass_and_potential_temperature!(kernels, substepper, grid, Δτ, βᵈ)
+        step_velocities!(kernels, substepper, grid, Δτ)
     end
 
     return nothing
@@ -596,12 +649,12 @@ end
 
 # Half a substep of (pˢ′, ρθ′) on either side of each velocity substep; the two half substeps
 # between consecutive velocity substeps read the same velocity and are taken as one.
-function gravity_wave_substep_loop!(::VerletSubsteps, substepper, model, Nτ, Δτ)
-    step_mass_and_potential_temperature!(substepper, model, Δτ / 2, 0)
+function gravity_wave_substep_loop!(::VerletSubsteps, kernels, substepper, grid, Nτ, Δτ)
+    step_mass_and_potential_temperature!(kernels, substepper, grid, Δτ / 2, 0)
 
     for n in 1:Nτ
-        step_velocities!(substepper, model, Δτ)
-        step_mass_and_potential_temperature!(substepper, model, n == Nτ ? Δτ / 2 : Δτ, 0)
+        step_velocities!(kernels, substepper, grid, Δτ)
+        step_mass_and_potential_temperature!(kernels, substepper, grid, n == Nτ ? Δτ / 2 : Δτ, 0)
     end
 
     return nothing
@@ -679,8 +732,7 @@ function compute_integrated_vertical_velocity!(substepper::GravityWaveSubstepper
     @apply_regionally launch!(grid.architecture, grid, :xy, _compute_vertical_mass_flux!,
                               ∫𝐮′.ρw, ∫𝐮′.w, grid, B, ρᴸ, ∫𝐮′.u, ∫𝐮′.v)
 
-    fill_halo_regions!(∫𝐮′.w)
-    fill_coordinate_mass_flux_halos!(grid, ∫𝐮′.ρw)
+    fill_vertical_transport_halos!(grid, ∫𝐮′.w, ∫𝐮′.ρw)
 
     return nothing
 end

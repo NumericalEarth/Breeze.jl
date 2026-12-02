@@ -172,7 +172,10 @@ function AtmosphereModels.microphysics_model_update!(microphysics::IP, model)
 
     # The kernel mutated prognostic fields in the interior only; refill halos and recompute
     # diagnostics and tendencies so the post-update state is consistent for the next step.
-    update_state!(model)
+    # A dynamics whose mass follows its water changes the state once more below and diagnoses it
+    # again there: the tendencies of the state in between would be computed and never read.
+    compute_tendencies = !AtmosphereModels.precipitation_mass_change_updates_state(model.dynamics)
+    update_state!(model; compute_tendencies)
 
     # The water has left the air: a dynamics whose mass follows its water takes its mass, with
     # the condensate that each cell lost in place (nothing to do for the others)

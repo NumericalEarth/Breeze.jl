@@ -8,7 +8,7 @@ using Oceananigans: Center
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.MultiRegion: YinYangGrid
 using Breeze.HydrostaticEquations: VerletSubsteps, LayerMassFraction, HydrostaticConservationFixer,
-                                   ConvexStageSeamBudgets, layer_mass_density, signed_scalar_content
+                                   ConvexStageSeamBudgets, last_stage_correction, layer_mass_density, signed_scalar_content
 using Breeze.AtmosphereModels: owned_integral, owned_integral_value
 using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization
 
@@ -79,7 +79,7 @@ end
             @test abs(M¹ - M⁰) / M⁰ < 1e-12
             @test abs(W¹ - W⁰) / W⁰ < 1e-11
             @test abs(q⁺ - q⁻) < 1e-12        # the uniform mixing ratio stays uniform
-            correction = simulation.callbacks[:conservation_fixer].func.stage_budgets.last_correction
+            correction = last_stage_correction(simulation.callbacks[:conservation_fixer].func.stage_budgets)
             @test correction.mass != 0
         else
             @test abs(M¹ - M⁰) / M⁰ > 1e-11   # the seam is not conservative without the fixer

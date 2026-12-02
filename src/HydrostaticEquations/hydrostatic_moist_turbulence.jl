@@ -1064,6 +1064,11 @@ state the model is in (first-order sequential splitting after the dynamics):
 
 Rain is not mixed. The state is diagnosed again at the end, which is where the phases of the
 water adjust to the mixed state.
+
+With `compute_tendencies = false` that last diagnosis leaves the tendencies of the model as they
+were. A caller that changes the state again and calls `update_state!` before the next time step,
+as a coupler that inserts surface fluxes does, would otherwise compute tendencies that are never
+read.
 """
 # The halos of the diagnosed state that the mixing reads across columns (its closure fields are
 # computed one cell into the horizontal halos, and the bulk exchange and the conductances read
@@ -1079,7 +1084,7 @@ function fill_mixing_halos!(model)
     return nothing
 end
 
-function moist_turbulent_mixing_step!(mixing::MoistTurbulentMixing, model, Δt)
+function moist_turbulent_mixing_step!(mixing::MoistTurbulentMixing, model, Δt; compute_tendencies=true)
     (isfinite(Δt) && Δt > 0) || return nothing
 
     grid = model.grid
@@ -1115,7 +1120,7 @@ function moist_turbulent_mixing_step!(mixing::MoistTurbulentMixing, model, Δt)
 
     @apply_regionally launch_energy_mixing!(mixing, model, Δt)
 
-    update_state!(model; compute_tendencies=true)
+    update_state!(model; compute_tendencies)
 
     return nothing
 end

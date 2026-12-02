@@ -45,7 +45,7 @@ struct HydrostaticConservationFixer{T, S}
 end
 
 Base.summary(fixer::HydrostaticConservationFixer) =
-    string("HydrostaticConservationFixer of pˢ, ", join(keys(fixer.tendency_budgets.scalars), ", ", " and "))
+    string("HydrostaticConservationFixer of pˢ, ", join(keys(fixer.tendency_budgets.specific), ", ", " and "))
 Base.summary(fixer::HydrostaticConservationFixer{Nothing}) = "HydrostaticConservationFixer of the convex scalar stages"
 
 Base.show(io::IO, fixer::HydrostaticConservationFixer) = print(io, summary(fixer))
@@ -137,17 +137,45 @@ stage_seam_budgets(timestepper, model) = nothing
 @inline negative_density(i, j, k, grid, ρ, c) = @inbounds max(0, - ρ[i, j, k] * c[i, j, k])
 @inline signed_density(i, j, k, grid, ρ, c, s) = @inbounds max(0, s * (ρ[i, j, k] * c[i, j, k]))
 
+#####
+##### The integrals of a correction are taken together, in one kernel per panel (`OwnedIntegrals`), and
+##### stay on the device, where the kernels of the correction read them: no value crosses to the host.
+##### They come in two groups, each led by the integral of the mass and followed by those of the
+##### scalars in their order:
+#####
+#####   * the budgets: Eᵐ, then Eᶜ of every scalar;
+#####   * the contents: M, then Iᶜ, C⁺ and C⁻ of every scalar.
+#####
+
+# The mass (pˢ - pᵗ) / g of the atmosphere returns at the rate r = Δtˢ Eᵐ / M, where Δtˢ is the
+# length of the stage whose budgets are rates, and 1 for budgets that are already integrated
+@inline mass_return_rate(budgets, contents, Δtˢ) = Δtˢ * owned_sum(budgets, 1) / owned_sum(contents, 1)
+
+# What is left of the budget of scalar `n` once the returned mass has carried its share, over the
+# content of the part that has the sign `s` of most of the scalar: rᶜ, with s
+@inline function scalar_return_rate(budgets, contents, Δtˢ, n)
+    r = mass_return_rate(budgets, contents, Δtˢ)
+    Iᶜ = owned_sum(contents, 3n - 1)
+    C⁺ = owned_sum(contents, 3n)
+    C⁻ = owned_sum(contents, 3n + 1)
+    s = ifelse(C⁺ ≥ C⁻, 1, -1)
+    Cˢ = max(C⁺, C⁻)
+    E = Δtˢ * owned_sum(budgets, n + 1) - r * Iᶜ
+    rᶜ = ifelse(Cˢ > 0, E / Cˢ, zero(Cˢ))
+    return rᶜ, s
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the integrals over the owned cells of a Yin-Yang grid from which the seam budget of the
 layer mass `ρ` of the surface pressure `pˢ`, carried by the horizontal velocities `u` and `v` of
 `velocities`, is returned, with the budgets of the scalars whose `specific` values and horizontal
-`flux_divergences` are given by name:
+`flux_divergences` are given by name, as two `OwnedIntegrals`:
 
-- `mass.budget`: ``Eᵐ = ∫ w ∇ʰ·(ρ 𝐮) dV`` and `mass.content`: ``M = ∫ w ρ dV``;
-- for every scalar, `budget`: ``Eᶜ = ∫ w ∇ʰ·F dV``, `coupled`: ``Iᶜ = ∫ w c ∂ρ/∂pˢ (pˢ - pᵗ) dV``
-  `positive`: ``C⁺ = ∫ w \\max(0, ρ c) dV`` and `negative`: ``C⁻ = ∫ w \\max(0, -ρ c) dV``.
+- `budgets`: ``Eᵐ = ∫ w ∇ʰ·(ρ 𝐮) dV``, then ``Eᶜ = ∫ w ∇ʰ·F dV`` of every scalar;
+- `contents`: ``M = ∫ w ρ dV``, then for every scalar ``Iᶜ = ∫ w c ∂ρ/∂pˢ (pˢ - pᵗ) dV``,
+  ``C⁺ = ∫ w \\max(0, ρ c) dV`` and ``C⁻ = ∫ w \\max(0, -ρ c) dV``.
 """
 function seam_budgets(model, ρ, pˢ, velocities, specific, flux_divergences)
     grid = model.grid
@@ -157,32 +185,37 @@ function seam_budgets(model, ρ, pˢ, velocities, specific, flux_divergences)
     g = model.thermodynamic_constants.gravitational_acceleration
     center_operation(f, args...) = KernelFunctionOperation{Center, Center, Center}(f, grid, args...)
 
-    mass = (budget = owned_integral(center_operation(layer_mass_flux_divergence, ρ, velocities.u, velocities.v)),
-            content = owned_integral(ρ))
+    mass_budget = center_operation(layer_mass_flux_divergence, ρ, velocities.u, velocities.v)
 
-    scalars = map(specific, flux_divergences) do c, flux_divergence
-        (budget = owned_integral(flux_divergence),
-         coupled = owned_integral(center_operation(mass_coupled_density, c, pˢ, B, pᵗ, g)),
-         positive = owned_integral(center_operation(positive_density, ρ, c)),
-         negative = owned_integral(center_operation(negative_density, ρ, c)))
+    scalar_contents = map(values(specific)) do c
+        (center_operation(mass_coupled_density, c, pˢ, B, pᵗ, g),
+         center_operation(positive_density, ρ, c),
+         center_operation(negative_density, ρ, c))
     end
 
-    return (; ρ, pˢ, specific, mass, scalars)
+    budgets = OwnedIntegrals(grid, (mass_budget, values(flux_divergences)...))
+    contents = OwnedIntegrals(grid, (ρ, reduce((a, b) -> (a..., b...), scalar_contents; init=())...))
+
+    return (; ρ, pˢ, specific, budgets, contents)
 end
 
 #####
 ##### The correction
 #####
 
-@kernel function _return_mass_budget!(Gpˢ, pˢ, pᵗ, r)
+@kernel function _return_mass_budget!(Gpˢ, pˢ, pᵗ, budgets, contents, Δtˢ)
     i, j = @index(Global, NTuple)
+    r = convert(eltype(Gpˢ), mass_return_rate(budgets, contents, Δtˢ))
     @inbounds Gpˢ[i, j, 1] += r * (pˢ[i, j, 1] - pᵗ)
 end
 
-@kernel function _return_scalar_budget!(Gρc, grid, c, ρ, pˢ, B, pᵗ, g, r, rᶜ, s)
+@kernel function _return_scalar_budget!(Gρc, grid, c, ρ, pˢ, B, pᵗ, g, budgets, contents, n)
     i, j, k = @index(Global, NTuple)
+    FT = eltype(Gρc)
+    r = convert(FT, mass_return_rate(budgets, contents, 1))
+    rᶜ, s = scalar_return_rate(budgets, contents, 1, n)
     @inbounds Gρc[i, j, k] += r * mass_coupled_density(i, j, k, grid, c, pˢ, B, pᵗ, g) +
-                              rᶜ * signed_density(i, j, k, grid, ρ, c, s)
+                              convert(FT, rᶜ) * signed_density(i, j, k, grid, ρ, c, s)
 end
 
 """
@@ -195,34 +228,25 @@ the fluxes, and to increments when they are those of the fluxes integrated over 
 function return_seam_budgets!(targets, budgets, model)
     grid = model.grid
     arch = grid.architecture
-    FT = eltype(grid)
     dynamics = model.dynamics
     B = dynamics.surface_pressure_coefficient
     pᵗ = dynamics.top_pressure
     g = model.thermodynamic_constants.gravitational_acceleration
-    (; ρ, pˢ, specific, mass, scalars) = budgets
+    (; ρ, pˢ, specific) = budgets
+    E = budgets.budgets.sums
+    C = budgets.contents.sums
 
-    foreach(compute!, mass)
-    foreach(integrals -> foreach(compute!, integrals), scalars)
-
-    r = owned_integral_value(mass.budget) / owned_integral_value(mass.content)
+    compute_owned_integrals!(budgets.budgets, grid)
+    compute_owned_integrals!(budgets.contents, grid)
 
     for target in targets
-        @apply_regionally launch!(arch, grid, :xy, _return_mass_budget!, target.pˢ, pˢ, pᵗ, convert(FT, r))
+        @apply_regionally launch!(arch, grid, :xy, _return_mass_budget!, target.pˢ, pˢ, pᵗ, E, C, 1)
     end
 
-    for name in keys(scalars)
-        (; budget, coupled, positive, negative) = scalars[name]
-        C⁺ = owned_integral_value(positive)
-        C⁻ = owned_integral_value(negative)
-        s = ifelse(C⁺ ≥ C⁻, 1, -1)
-        Cˢ = max(C⁺, C⁻)
-        E = owned_integral_value(budget) - r * owned_integral_value(coupled)
-        rᶜ = ifelse(Cˢ > 0, E / Cˢ, zero(Cˢ))
-
+    for (n, name) in enumerate(keys(specific))
         for target in targets
             @apply_regionally launch!(arch, grid, :xyz, _return_scalar_budget!, target[name], grid,
-                                      specific[name], ρ, pˢ, B, pᵗ, g, convert(FT, r), convert(FT, rᶜ), s)
+                                      specific[name], ρ, pˢ, B, pᵗ, g, E, C, n)
         end
     end
 
@@ -300,10 +324,11 @@ end
 ##### proportion to the part of it with the sign of most of its content. The potential temperature is not a
 ##### convex-stage scalar (the substeps advance it) and is not corrected here.
 
-mutable struct ConvexStageSeamBudgets{I, R}
-    integrals :: I               # owned integrals, built once: the stage budgets (kg s⁻¹) and the contents of the state
-    recorded :: R                # Δtˢ Eᵐ and Δtˢ Eᶜ of the stage being completed (kg), with its weight
-    last_correction :: R         # what the last stage returned: r, and rᶜ per scalar (for diagnostics)
+mutable struct ConvexStageSeamBudgets{N, B, C}
+    names :: N               # the convex-stage scalars, in the order of their integrals
+    budgets :: B             # owned integrals of the stage budgets (kg s⁻¹), taken before the stage changes the scalars
+    contents :: C            # owned integrals of the contents of the state the stage completed
+    stage_time_step :: Float64 # Δtˢ of the stage whose budgets are recorded: it moved Δtˢ Eᵐ and Δtˢ Eᶜ through the seam
 end
 
 # The content of a layer per unit volume of the grid, (Δp / g) / (Az Δz) times its own area: owned_integral of it is
@@ -326,21 +351,20 @@ function convex_stage_seam_budgets(timestepper, model)
     prognostic = prognostic_fields(model)
     names = keys(substepper.specific_scalars)
     operation(f, args...) = KernelFunctionOperation{Center, Center, Center}(f, grid, args...)
+    fractions = map(name -> LayerMassFraction(prognostic[name], ρ), names)
 
-    mass = (budget = owned_integral(operation(layer_mass_flux_divergence, ρ, ∫𝐮′.u, ∫𝐮′.v)),
-            content = owned_integral(operation(layer_mass_density)))
+    scalar_budgets = map((name, r) -> operation(AtmosphereModels.div_ρUc, model.advection[name], ρ, 𝐮̂, r), names, fractions)
 
-    scalars = NamedTuple{names}(map(names) do name
-        r = LayerMassFraction(prognostic[name], ρ)
-        (budget = owned_integral(operation(AtmosphereModels.div_ρUc, model.advection[name], ρ, 𝐮̂, r)),
-         coupled = owned_integral(operation(scalar_mass_coupled, r, B, pˢ, pᵗ, g)),
-         positive = owned_integral(operation(signed_scalar_content, r, 1)),
-         negative = owned_integral(operation(signed_scalar_content, r, -1)))
-    end)
+    scalar_contents = map(fractions) do r
+        (operation(scalar_mass_coupled, r, B, pˢ, pᵗ, g),
+         operation(signed_scalar_content, r, 1),
+         operation(signed_scalar_content, r, -1))
+    end
 
-    zeros_of(names) = NamedTuple{names}(map(_ -> 0.0, names))
-    recorded = (mass = 0.0, scalars = zeros_of(names))
-    return ConvexStageSeamBudgets((; mass, scalars), recorded, recorded)
+    budgets = OwnedIntegrals(grid, (operation(layer_mass_flux_divergence, ρ, ∫𝐮′.u, ∫𝐮′.v), scalar_budgets...))
+    contents = OwnedIntegrals(grid, (operation(layer_mass_density), reduce((a, b) -> (a..., b...), scalar_contents; init=())...))
+
+    return ConvexStageSeamBudgets(names, budgets, contents, 0.0)
 end
 
 """
@@ -355,55 +379,53 @@ record_stage_seam_budgets!(fixer::HydrostaticConservationFixer, model, Δtˢ) =
     record_stage_seam_budgets!(fixer.stage_budgets, model, Δtˢ)
 
 function record_stage_seam_budgets!(budgets::ConvexStageSeamBudgets, model, Δtˢ)
-    (; mass, scalars) = budgets.integrals
-    compute!(mass.budget)
-    for integrals in scalars
-        compute!(integrals.budget)
-    end
-    budgets.recorded = (mass = Δtˢ * owned_integral_value(mass.budget),
-                        scalars = map(integrals -> Δtˢ * owned_integral_value(integrals.budget), scalars))
+    compute_owned_integrals!(budgets.budgets, model.grid)
+    budgets.stage_time_step = Δtˢ
     return nothing
 end
 
-@kernel function _return_convex_scalar_budget!(ρc, ρ, rᶜ, s)
+@kernel function _return_convex_scalar_budget!(ρc, budgets, contents, Δtˢ, n)
     i, j, k = @index(Global, NTuple)
-    @inbounds ρc[i, j, k] += rᶜ * max(0, s * ρc[i, j, k])
+    rᶜ, s = scalar_return_rate(budgets, contents, Δtˢ, n)
+    @inbounds ρc[i, j, k] += convert(eltype(ρc), rᶜ) * max(0, s * ρc[i, j, k])
 end
 
 function return_convex_stage_seam_budgets!(targets, budgets::ConvexStageSeamBudgets, model)
     grid = model.grid
     arch = grid.architecture
-    FT = eltype(grid)
     dynamics = model.dynamics
     pˢ = dynamics.surface_pressure
     pᵗ = dynamics.top_pressure
-    (; mass, scalars) = budgets.integrals
-    recorded = budgets.recorded
+    E = budgets.budgets.sums
+    C = budgets.contents.sums
+    Δtˢ = budgets.stage_time_step
     prognostic = prognostic_fields(model)
 
-    compute!(mass.content)
-    r = recorded.mass / owned_integral_value(mass.content)
+    compute_owned_integrals!(budgets.contents, grid)
 
     for target in targets
-        @apply_regionally launch!(arch, grid, :xy, _return_mass_budget!, target.pˢ, pˢ, pᵗ, convert(FT, r))
+        @apply_regionally launch!(arch, grid, :xy, _return_mass_budget!, target.pˢ, pˢ, pᵗ, E, C, Δtˢ)
     end
 
-    rᶜs = map(keys(scalars)) do name
-        integrals = scalars[name]
-        foreach(compute!, (integrals.coupled, integrals.positive, integrals.negative))
-        C⁺ = owned_integral_value(integrals.positive)
-        C⁻ = owned_integral_value(integrals.negative)
-        s = ifelse(C⁺ ≥ C⁻, 1, -1)
-        Cˢ = max(C⁺, C⁻)
-        E = recorded.scalars[name] - r * owned_integral_value(integrals.coupled)
-        rᶜ = ifelse(Cˢ > 0, E / Cˢ, zero(Cˢ))
-        @apply_regionally launch!(arch, grid, :xyz, _return_convex_scalar_budget!, prognostic[name],
-                                  dynamics.density, convert(FT, rᶜ), s)
-        rᶜ
+    for (n, name) in enumerate(budgets.names)
+        @apply_regionally launch!(arch, grid, :xyz, _return_convex_scalar_budget!, prognostic[name], E, C, Δtˢ, n)
     end
 
-    budgets.last_correction = (mass = r, scalars = NamedTuple{keys(scalars)}(rᶜs))
     return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return what the last convex scalar stage returned, for diagnostics: `mass`, the rate `r` of the surface
+pressure, and `scalars`, the rate `rᶜ` of every scalar by name. The rates are read from the device.
+"""
+function last_stage_correction(budgets::ConvexStageSeamBudgets)
+    E = on_architecture(CPU(), budgets.budgets.sums)
+    C = on_architecture(CPU(), budgets.contents.sums)
+    Δtˢ = budgets.stage_time_step
+    rates = ntuple(n -> first(scalar_return_rate(E, C, Δtˢ, n)), length(budgets.names))
+    return (mass = mass_return_rate(E, C, Δtˢ), scalars = NamedTuple{budgets.names}(rates))
 end
 
 correct_completed_stage!(fixer::HydrostaticConservationFixer{<:Any, <:ConvexStageSeamBudgets}, model, targets) =

@@ -452,12 +452,15 @@ function AtmosphereModels.compute_total_density!(model::MoistHydrostaticModel)
     return nothing
 end
 
-# Fill the halos of several scalar fields. Oceananigans fills those that share a location and
-# boundary conditions with one kernel per side. On a multi-region grid, where a pair of fields can
-# be taken for the two components of a vector, they are filled one by one.
+# Fill the halos of several scalar fields with one call, so that Oceananigans fills together those
+# that share a location and boundary conditions. On a multi-region grid a pair of fields at the
+# locations of `u` and `v` would be taken for the two components of a vector, which rotate across
+# regions: such a pair is filled one field at a time.
 fill_scalar_halos!(grid, fields, args...) = fill_halo_regions!(fields, args...)
 
-function fill_scalar_halos!(::MultiRegion.MultiRegionGrids, fields, args...)
+const HorizontalVectorLocations = Tuple{Field{Face, Center}, Field{Center, Face}}
+
+function fill_scalar_halos!(::MultiRegion.MultiRegionGrids, fields::HorizontalVectorLocations, args...)
     foreach(field -> fill_halo_regions!(field, args...), fields)
     return nothing
 end
@@ -863,31 +866,25 @@ end
 # of the two faces, ∂ₜpᶠ = B ∂ₜpˢ. The pressure change by water through the ground is accounted
 # for by the column physics, in the enthalpy it leaves in each layer.
 @kernel function _add_expansion_work!(Gρθ, grid, ρ, u, v, ρw, Π, Πᶠ, pᶠ, B, Gpˢ, θ, T, qᵛ, qˡ, qⁱ, constants, κ)
-    i, j = @index(Global, NTuple)
-    Nz = size(grid, 3)
+    i, j, k = @index(Global, NTuple)
 
     @inbounds begin
-        ∂ₜp⁺ = B[i, j, Nz+1] * Gpˢ[i, j, 1]
+        Δz = Δzᶜᶜᶜ(i, j, k, grid)
+        ∂ₜp⁻ = B[i, j, k] * Gpˢ[i, j, 1]
+        ∂ₜp⁺ = B[i, j, k+1] * Gpˢ[i, j, 1]
 
-        for k in Nz:-1:1
-            Δz = Δzᶜᶜᶜ(i, j, k, grid)
-            ∂ₜp⁻ = B[i, j, k] * Gpˢ[i, j, 1]
+        Πᵏ = Π[i, j, k]
+        Δp = pᶠ[i, j, k] - pᶠ[i, j, k+1]
+        ∂ₜΠ = ((Πᶠ[i, j, k] - Πᵏ) * ∂ₜp⁻ + (Πᵏ - Πᶠ[i, j, k+1]) * ∂ₜp⁺) / Δp
 
-            Πᵏ = Π[i, j, k]
-            Δp = pᶠ[i, j, k] - pᶠ[i, j, k+1]
-            ∂ₜΠ = ((Πᶠ[i, j, k] - Πᵏ) * ∂ₜp⁻ + (Πᵏ - Πᶠ[i, j, k+1]) * ∂ₜp⁺) / Δp
+        horizontal = Az⁻¹ᶜᶜᶜ(i, j, k, grid) * (ℑxᶜᵃᵃ(i, j, k, grid, mass_flux_δxΠ, ρ, u, Π) +
+                                                ℑyᵃᶜᵃ(i, j, k, grid, mass_flux_δyΠ, ρ, v, Π))
+        vertical = ρw[i, j, k+1] * (Πᶠ[i, j, k+1] - Πᵏ) + ρw[i, j, k] * (Πᵏ - Πᶠ[i, j, k])
+        ρ_DΠDt = ρ[i, j, k] * ∂ₜΠ + (horizontal + vertical) / Δz
 
-            horizontal = Az⁻¹ᶜᶜᶜ(i, j, k, grid) * (ℑxᶜᵃᵃ(i, j, k, grid, mass_flux_δxΠ, ρ, u, Π) +
-                                                    ℑyᵃᶜᵃ(i, j, k, grid, mass_flux_δyΠ, ρ, v, Π))
-            vertical = ρw[i, j, k+1] * (Πᶠ[i, j, k+1] - Πᵏ) + ρw[i, j, k] * (Πᵏ - Πᶠ[i, j, k])
-            ρ_DΠDt = ρ[i, j, k] * ∂ₜΠ + (horizontal + vertical) / Δz
-
-            q = MoistureMassFractions(qᵛ[i, j, k], qˡ[i, j, k], qⁱ[i, j, k])
-            𝒲 = expansion_work_coefficient(θ[i, j, k], T[i, j, k], q, κ, constants)
-            Gρθ[i, j, k] += 𝒲 * ρ_DΠDt / (κ * Πᵏ)
-
-            ∂ₜp⁺ = ∂ₜp⁻
-        end
+        q = MoistureMassFractions(qᵛ[i, j, k], qˡ[i, j, k], qⁱ[i, j, k])
+        𝒲 = expansion_work_coefficient(θ[i, j, k], T[i, j, k], q, κ, constants)
+        Gρθ[i, j, k] += 𝒲 * ρ_DΠDt / (κ * Πᵏ)
     end
 end
 
@@ -905,7 +902,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistHydrostaticMode
 
     launch!(arch, grid, :xy, _compute_surface_pressure_tendency!, Gpˢ, grid, ρ, u, v, g)
 
-    launch!(arch, grid, :xy, _add_expansion_work!,
+    launch!(arch, grid, :xyz, _add_expansion_work!,
             model.timestepper.Gⁿ.ρθ, grid, ρ, u, v, dynamics.vertical_mass_flux,
             dynamics.exner_function, dynamics.interface_exner_function, dynamics.moisture.interface_pressure,
             dynamics.surface_pressure_coefficient, Gpˢ,
@@ -1696,6 +1693,8 @@ end
 
     change_column_surface_pressure!(i, j, grid, - weight, ρθ, column_enthalpy, scaled, ρqˣ, dynamics, constants, κ, g)
 end
+
+AtmosphereModels.precipitation_mass_change_updates_state(::MoistHydrostaticDynamics) = true
 
 function AtmosphereModels.precipitation_mass_change!(::MoistHydrostaticDynamics, model, Δt, surface_precipitation;
                                                      in_place_condensate=nothing, stage_fallout=nothing)

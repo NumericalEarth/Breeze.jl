@@ -55,12 +55,14 @@ using Oceananigans.Advection: VectorInvariant, VectorInvariantKEGradientEnergyCo
                               _biased_interpolate_zᵃᵃᶠ, bias, update_advection!, update_adaptive_timestep!,
                               update_bounds_preserving_limiter!, update_flux_limiter!,
                               FluxLimitedWENO, flux_limiter_timestep
-using Oceananigans.Architectures: architecture, on_architecture, CPU
+using Oceananigans.Architectures: architecture, on_architecture, convert_to_device, CPU
 using Oceananigans.DistributedComputations: Distributed
-using Oceananigans.BoundaryConditions: BoundaryCondition, MultiRegionCommunication, PolarValue, fill_halo_regions!
+using Oceananigans.BoundaryConditions: BoundaryCondition, FieldBoundaryConditions, MultiRegionCommunication, PolarValue,
+                                       fill_halo_regions!
 using Oceananigans.Coriolis: x_f_cross_U, y_f_cross_U, FPlane, BetaPlane, HydrostaticSphericalCoriolis
-using Oceananigans.Fields: Fields, ZeroField, set!, interior, compute!
-using Oceananigans.Grids: Grids, AbstractGrid, AbstractVerticalCoordinate, StaticVerticalDiscretization, Bounded, Flat,
+using Oceananigans.Fields: Fields, ZeroField, set!, interior
+using Oceananigans.Grids: Grids, AbstractGrid, AbstractUnderlyingGrid, AbstractVerticalCoordinate, StaticVerticalDiscretization,
+                           Bounded, Flat,
                            RectilinearGrid, LatitudeLongitudeGrid, OrthogonalSphericalShellGrid,
                            topology, znodes, minimum_xspacing, minimum_yspacing
 using Oceananigans.Models: boundary_condition_args
@@ -70,15 +72,16 @@ using Oceananigans.Operators: Operators, Δzᶜᶜᶜ, Δrᶜᶜᶜ, ℑxyᶠᶠ
                               ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
 using Oceananigans.TimeSteppers: update_state!
 using Oceananigans.TurbulenceClosures: TurbulenceClosures as OceanTurbulenceClosures
-using Oceananigans.Utils: prettysummary, launch!, @apply_regionally, construct_regionally, getregion, regions
+using Oceananigans.Utils: prettysummary, launch!, configure_kernel, possibly_load_active_cells_map,
+                          @apply_regionally, construct_regionally, getregion, regions
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel,
                                fixed_pressure_state_density, fill_horizontal_velocity_halos!,
                                horizontal_div_ρUc, div_ρUc, supports_prognostic_velocity,
                                copy_parent!, kernel_time_step, specific_prognostic_scalar_fields, flux_divergence,
-                               owned_integral, owned_integral_value, thermodynamic_density_name,
+                               OwnedIntegrals, compute_owned_integrals!, owned_sum, thermodynamic_density_name,
                                radiation_flux_divergence, uses_level_pressure
-using Breeze.PressureLevelDiscretization: PressureLevelGrid, MultiRegionPressureLevelGrid,
+using Breeze.PressureLevelDiscretization: PressureLevelGrid, MultiRegionPressureLevelGrid, PressureLevelVerticalDiscretization,
                                           layer_mass, previous_layer_mass, scalar_layer_mass, scalar_density_from_layer_mass,
                                           store_previous_surface_pressure!
 using Breeze.PressureLevelDiscretization: layer_pressure_thickness as grid_layer_pressure_thickness

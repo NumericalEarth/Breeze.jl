@@ -388,6 +388,49 @@ end
     @inbounds a[i, j, k] = b[i, j, k] + c[i, j, k]
 end
 
+# a = Σₙ cₙ bₙ, summed from zero in the order of the terms
+@inline linear_combination(i, j, k, a, ::Tuple{}, ::Tuple{}) = a
+
+@inline linear_combination(i, j, k, a, c::Tuple, b::Tuple) =
+    linear_combination(i, j, k, a + first(c) * @inbounds(first(b)[i, j, k]), Base.tail(c), Base.tail(b))
+
+@inline set_linear_combinations_at!(i, j, k, ::Tuple{}, ::Tuple{}, ::Tuple{}) = nothing
+
+@inline function set_linear_combinations_at!(i, j, k, targets::Tuple, coefficients::Tuple, fields::Tuple)
+    a = first(targets)
+    @inbounds a[i, j, k] = linear_combination(i, j, k, zero(eltype(a)), first(coefficients), first(fields))
+    return set_linear_combinations_at!(i, j, k, Base.tail(targets), Base.tail(coefficients), Base.tail(fields))
+end
+
+@kernel function _set_linear_combinations!(targets, coefficients, fields)
+    i, j, k = @index(Global, NTuple)
+    set_linear_combinations_at!(i, j, k, targets, coefficients, fields)
+end
+
+# The terms of a linear combination whose coefficient does not vanish, as tuples for a kernel
+function linear_combination_terms(FT, coefficients, fields)
+    kept = findall(!iszero, coefficients)
+    return Tuple(convert(FT, coefficients[n]) for n in kept), Tuple(fields[n] for n in kept)
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Set each of the `targets`, fields of one location, to the linear combination of its `fields` with
+its `coefficients`: `targets[n] = Σₘ coefficients[n][m] fields[n][m]`, summed from zero in the
+order given, without the terms whose coefficient vanishes. One kernel sets all the targets.
+"""
+function set_linear_combinations!(targets::Tuple, coefficients::Tuple, fields::Tuple)
+    grid = first(targets).grid
+    arch = grid.architecture
+    terms = map((c, b) -> linear_combination_terms(eltype(grid), c, b), coefficients, fields)
+
+    @apply_regionally launch!(arch, grid, ssp_rk3_substep_parameters(grid, first(targets)), _set_linear_combinations!,
+                              targets, map(first, terms), map(last, terms))
+
+    return nothing
+end
+
 # a += c b, skipped for a vanishing coefficient
 function add_scaled!(a, b, c)
     iszero(c) && return nothing
@@ -480,21 +523,19 @@ function initialize_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, i
     # The stage starts from the present surface pressure (on a pressure-level grid; nothing otherwise)
     store_previous_surface_pressure!(timestepper.U⁰.pˢ.grid)
 
+    increments = [stage_increment(timestepper, j) for j in increment_stages(storage, i)]
+    tendencies = [stage_slow_tendencies(timestepper, j) for j in tendency_stages(storage, i)]
+    increment_weights = [α[i, j] for j in increment_stages(storage, i)]
+    forcing_weights = vcat([γ[i, j] / (d[i] * Δt) for j in increment_stages(storage, i)],
+                           [β[i, j] / d[i] for j in tendency_stages(storage, i)])
+
+    # The perturbation and the forcing of each variable in one kernel, term by term in this order
     for name in gravity_wave_prognostic_names
         U′ = substepper.perturbations[name]
         F = substepper.forcing[name]
-        fill!(U′, 0)
-        fill!(F, 0)
-
-        for j in increment_stages(storage, i)
-            ΔYⱼ = stage_increment(timestepper, j)
-            add_scaled!(U′, ΔYⱼ[name], α[i, j])
-            add_scaled!(F, ΔYⱼ[name], γ[i, j] / (d[i] * Δt))
-        end
-
-        for j in tendency_stages(storage, i)
-            add_scaled!(F, stage_slow_tendencies(timestepper, j)[name], β[i, j] / d[i])
-        end
+        ΔY = [ΔYⱼ[name] for ΔYⱼ in increments]
+        S = [Sⱼ[name] for Sⱼ in tendencies]
+        set_linear_combinations!((U′, F), (increment_weights, forcing_weights), (ΔY, vcat(ΔY, S)))
     end
 
     fill_halo_regions!((substepper.perturbations.u, substepper.perturbations.v))
