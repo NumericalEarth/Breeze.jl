@@ -933,15 +933,36 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Compute the dry air's share, `ρᵈ / ρ`, of the divergence of the mass flux `ρ 𝐮` that the
 moisture tendencies were built with, where `velocities` are their transport velocities: the dry
 density tendency that the dilution part of the moisture content ramps with (Section 3b). Call
-this whenever the moisture tendencies are built, with the velocities they were built with.
+this whenever the moisture tendencies are built, with the velocities they were built with, and
+with `ρᵈ` the dry density of the state they were built from: after the acoustic loop has
+recovered the stage-end continuity density, that is [`scalar_state_dry_density`](@ref).
 """
-function compute_transport_density_tendency!(substepper::AcousticSubstepper, model, velocities)
+function compute_transport_density_tendency!(substepper::AcousticSubstepper, model, velocities,
+                                             ρᵈ=model.dynamics.dry_density)
     grid = model.grid
     launch!(architecture(grid), grid, :xyz, _compute_transport_density_tendency!,
             substepper.transport_density_tendency, grid,
-            model.dynamics.dry_density, model.dynamics.total_density, velocities.u, velocities.v, velocities.w)
+            ρᵈ, model.dynamics.total_density, velocities.u, velocities.v, velocities.w)
     return nothing
 end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the dry density of the state the scalars hold, `ρ - Σρˣ`: the total density, diagnosed
+at stage entry, less the water densities. Between the acoustic loop's recovery of the stage-end
+continuity density and the scalars' update, this is the stage-entry dry density, which the
+scalar tendencies built then pair with. The stage-end `ρᵈ` would make the dry share of their mass
+flux `ρᵈ⁺ / ρᵈ⁻` times too large, so the dilution no longer cancels the compression of moisture
+that moves with the air.
+"""
+scalar_state_dry_density(model) =
+    KernelFunctionOperation{Center, Center, Center}(total_less_water_density, model.grid,
+                                                    model.dynamics.total_density, model.microphysics,
+                                                    model.moisture_density, model.microphysical_fields)
+
+@inline total_less_water_density(i, j, k, grid, ρ, microphysics, moisture_density, microphysical_fields) =
+    @inbounds ρ[i, j, k] - total_condensate_density(i, j, k, microphysics, moisture_density, microphysical_fields)
 
 @kernel function _compute_transport_density_tendency!(Gᵗρᵈ, grid, ρᵈ, ρ, u, v, w)
     i, j, k = @index(Global, NTuple)

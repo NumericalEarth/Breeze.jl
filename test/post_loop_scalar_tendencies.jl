@@ -131,6 +131,21 @@ const swept_steppers = map(coefficients -> (:MultirateInfinitesimalStep, coeffic
     @test tracer_uniformity_error(adaptive) < 1e-12
 end
 
+# The dilution of the moisture content ramps with the dry air's share of the mass flux the moisture
+# tendencies were built with. After the loop that share is formed from the stage-entry dry density, not
+# the stage-end one the loop recovered, so for a uniform mass fraction it is (1 - q) / q times the
+# moisture tendency, to round-off, wherever the loop compressed the air.
+@testset "Post-loop transport density tendency pairs with the moisture tendency" begin
+    model = uniform_scalar_bubble(; timestepper = :AcousticRungeKutta3, post_loop_scalar_tendencies = true)
+    for _ in 1:30
+        time_step!(model, 10)
+    end
+    Gᵗρᵈ = Array(interior(model.timestepper.substepper.transport_density_tendency))
+    Gρqᵛ = Array(interior(model.timestepper.Gⁿ.ρqᵛ))
+    @test maximum(abs, Gρqᵛ) > 0
+    @test maximum(abs, Gᵗρᵈ .* q₀ .- Gρqᵛ .* (1 - q₀)) / maximum(abs, Gρqᵛ) < 1e-10
+end
+
 #####
 ##### A passive scalar in a uniform wind
 #####
