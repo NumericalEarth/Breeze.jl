@@ -666,6 +666,17 @@ precipitation_mass_change!(dynamics, model, Δt, surface_precipitation; in_place
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
+Return whether `precipitation_mass_change!` of `dynamics` changes the state of the model over a
+valid time step and ends with an `update_state!` that diagnoses it again, tendencies included.
+A microphysics scheme that calls it right after its own `update_state!` then leaves the tendencies
+to that last one: those of the state in between would never be read. `false` by default, for the
+dynamics whose `precipitation_mass_change!` does nothing.
+"""
+precipitation_mass_change_updates_state(dynamics) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
 Add to `model` the water vapor `evaporation` that entered each column through the ground over a
 coupling step (a two-dimensional field in kg m⁻², negative for deposition, already limited to the
 vapor of the lowest layer), at the temperature of the lowest layer, into the moisture density of
