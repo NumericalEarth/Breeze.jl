@@ -264,8 +264,8 @@ function assemble_adiabatic_twin(model::AtmosphereModel, twin_dynamics)
     U⁰ = NamedTuple{twin_names}(model.timestepper.U⁰[remap(n)] for n in twin_names)
     # No implicit_solver: vertically-implicit diffusion is irreversible (it amplifies on the −Δt
     # step), and the closure is stripped below — the excursion must be adiabatic.
-    twin_timestepper = TimeStepper(default_timestepper(twin_dynamics), grid, twin_prognostic;
-                                   dynamics = twin_dynamics, Gⁿ, U⁰, implicit_solver = nothing)
+    twin_timestepper = atmosphere_time_stepper(default_timestepper(twin_dynamics), grid, twin_prognostic;
+                                               dynamics = twin_dynamics, Gⁿ, U⁰, implicit_solver = nothing)
 
     # Advection schemes are immutable and shared; just re-key the moisture scheme and drop precip.
     twin_scalar_names = (:ρθ, twin_moisture_name, keys(twin_tracers)...)
