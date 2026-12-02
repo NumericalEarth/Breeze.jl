@@ -658,7 +658,7 @@ function potential_temperature_response(model, pˢ, θ, qᵉ, qʳ)
     Gpˢ = Field{Center, Center, Nothing}(grid)
     set!(Gpˢ, 1)
 
-    launch!(CPU(), grid, :xy, HydrostaticEquations._add_expansion_work!, Gρθ, grid, dynamics.density,
+    launch!(CPU(), grid, :xyz, HydrostaticEquations._add_expansion_work!, Gρθ, grid, dynamics.density,
             model.velocities.u, model.velocities.v, dynamics.vertical_mass_flux, dynamics.exner_function,
             dynamics.interface_exner_function, dynamics.moisture.interface_pressure, B, Gpˢ,
             model.formulation.potential_temperature, model.temperature, water.qᵛ, water.qˡ, water.qⁱ, constants, κ)
