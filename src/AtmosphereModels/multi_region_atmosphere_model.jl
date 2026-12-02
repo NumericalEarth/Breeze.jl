@@ -6,7 +6,7 @@ using Breeze.Utils: @regional
 using Oceananigans: prognostic_fields
 using Oceananigans.AbstractOperations: Integral
 using Oceananigans.Fields: compute!
-using Oceananigans.MultiRegion: MultiRegion, ImmersedMultiRegionGrid, MultiRegionGrids
+using Oceananigans.MultiRegion: MultiRegion, ImmersedMultiRegionGrid, MultiRegionGrids, YinYangGridOfSomeKind
 using Oceananigans.Operators: div_xyᶜᶜᶜ
 using Oceananigans.Utils: Utils, @apply_regionally, regions
 using GPUArraysCore: @allowscalar
@@ -50,6 +50,42 @@ function fill_prognostic_halo_regions!(model::AtmosphereModel, args::Vararg{Any,
     scalars = Base.structdiff(prognostic_fields(model), momentum)
     fill_halo_regions!(scalars, args...; kwargs...)
     return nothing
+end
+
+#####
+##### The velocities at the faces between the panels of a Yin-Yang grid
+#####
+
+# The east and north faces of a Yin-Yang panel, at `Nx + 1` and `Ny + 1`, are halo nodes, so the halo fill
+# of the velocities interpolates u and v there from the velocities of the other panel. The mass that crosses
+# those faces is carried by the momentum, whose halo fill interpolates ρu and ρv instead, and the interpolant
+# of a quotient is not the quotient of the interpolants: with the interpolated velocity, the mass flux ℑ(ρ) u
+# that carries the scalars differs from the momentum ρu of the continuity equation, and a uniform mass
+# fraction is not steady in the cells beside those faces. After the halo fill, the velocities at those faces
+# are therefore the momentum divided by the density, as at every interior face.
+compute_seam_face_velocities!(velocities, momentum, density, grid) = nothing
+
+function compute_seam_face_velocities!(velocities, momentum, density, grid::YinYangGridOfSomeKind)
+    @apply_regionally launch_seam_face_velocities!(velocities.u, velocities.v, momentum.ρu, momentum.ρv, density, grid)
+    return nothing
+end
+
+function launch_seam_face_velocities!(u, v, ρu, ρv, ρ, grid)
+    arch = architecture(grid)
+    Nx, Ny, Nz = size(grid)
+    launch!(arch, grid, KernelParameters(Nx+1:Nx+1, 1:Ny, 1:Nz), _compute_x_face_velocity!, u, ρu, ρ, grid)
+    launch!(arch, grid, KernelParameters(1:Nx, Ny+1:Ny+1, 1:Nz), _compute_y_face_velocity!, v, ρv, ρ, grid)
+    return nothing
+end
+
+@kernel function _compute_x_face_velocity!(u, ρu, ρ, grid)
+    i, j, k = @index(Global, NTuple)
+    @inbounds u[i, j, k] = ρu[i, j, k] / ℑxᶠᵃᵃ(i, j, k, grid, ρ)
+end
+
+@kernel function _compute_y_face_velocity!(v, ρv, ρ, grid)
+    i, j, k = @index(Global, NTuple)
+    @inbounds v[i, j, k] = ρv[i, j, k] / ℑyᵃᶠᵃ(i, j, k, grid, ρ)
 end
 
 # Copy `src` into `dst`, halos included. `set!` would not do: under Reactant it copies interiors only.

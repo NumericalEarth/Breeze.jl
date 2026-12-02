@@ -176,6 +176,9 @@ function compute_velocities!(model::AtmosphereModel)
 
     fill_horizontal_velocity_halos!(model.velocities)
 
+    # Where the halo fill interpolates, it leaves velocities that carry a different mass than the momentum
+    compute_seam_face_velocities!(model.velocities, model.momentum, density, model.grid)
+
     return nothing
 end
 
