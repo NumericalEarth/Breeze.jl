@@ -431,8 +431,8 @@ using GPUArraysCore: @allowscalar
         @test size(fv.u) == (4, 4, 1)
         @test size(fv.v) == (4, 4, 1)
         @test size(fv.Δθᵥ) == (4, 4, 1)
-        @test fv.last_update[] == (0, 0)
-        @test fv.last_Δθᵥ_update[] == (0, 0)
+        @test fv.last_update[] == 0
+        @test fv.last_Δθᵥ_update[] == 0
 
         # With explicit height and timescale
         fv2 = FilteredSurfaceVelocities(grid; height=10.0, filter_timescale=60.0)
@@ -447,7 +447,7 @@ using GPUArraysCore: @allowscalar
         @test fs.height == 10.0
         @test fs.filter_timescale == 120.0
         @test size(fs.field) == (4, 4, 1)
-        @test fs.last_update[] == (0, 0)
+        @test fs.last_update[] == 0
 
         @test_throws UndefKeywordError FilteredSurfaceScalar(grid)
         @test_throws ArgumentError FilteredSurfaceScalar(grid; filter_timescale=-1)
@@ -848,25 +848,25 @@ using GPUArraysCore: @allowscalar
         fv = FilteredSurfaceVelocities(grid; height=10.0, filter_timescale=60.0)
         # Adapt to CPU (identity transform) — verifies Ref is dereferenced
         adapted = Adapt.adapt_structure(Array, fv)
-        @test adapted.last_update isa Tuple{Int, Int}
-        @test adapted.last_update == (0, 0)
+        @test adapted.last_update isa Int
+        @test adapted.last_update == 0
         @test adapted.height == 10.0
         @test adapted.filter_timescale == 60.0
 
         # Double adaptation must be idempotent (GPU halo filling adapts twice)
         adapted2 = Adapt.adapt_structure(Array, adapted)
-        @test adapted2.last_update isa Tuple{Int, Int}
-        @test adapted2.last_update == (0, 0)
+        @test adapted2.last_update isa Int
+        @test adapted2.last_update == 0
 
         fs = FilteredSurfaceScalar(grid; height=5.0, filter_timescale=30.0)
         adapted_fs = Adapt.adapt_structure(Array, fs)
-        @test adapted_fs.last_update isa Tuple{Int, Int}
-        @test adapted_fs.last_update == (0, 0)
+        @test adapted_fs.last_update isa Int
+        @test adapted_fs.last_update == 0
 
         # Double adaptation for scalar too
         adapted_fs2 = Adapt.adapt_structure(Array, adapted_fs)
-        @test adapted_fs2.last_update isa Tuple{Int, Int}
-        @test adapted_fs2.last_update == (0, 0)
+        @test adapted_fs2.last_update isa Int
+        @test adapted_fs2.last_update == 0
     end
 
     @testset "filtered_kernel_parameters" begin
@@ -886,7 +886,7 @@ using GPUArraysCore: @allowscalar
         @test filtered_range(Bounded(), 4) == 1:5
     end
 
-    @testset "update_filtered_surface_state! deduplication and isinf guard" begin
+    @testset "update_filtered_surface_state! deduplication and once-per-step gating" begin
         using Breeze.BoundaryConditions: update_filtered_surface_state!
 
         grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 40))
@@ -914,13 +914,19 @@ using GPUArraysCore: @allowscalar
         val_after_first = fv.u[1, 1, 1]
         @test val_after_first != 0  # should have been updated
 
-        # Call again with same (iteration, stage) — deduplication should prevent update
+        # Call again at the same iteration — deduplication should prevent update
         set!(u, 100.0)  # change input drastically
         update_filtered_surface_state!(fv, mock_model)
         @test fv.u[1, 1, 1] ≈ val_after_first  # unchanged due to deduplication
 
-        # Advance to new iteration — should update again
+        # An intermediate stage of the next step does not advance the filter
+        clock.stage = 2
+        update_filtered_surface_state!(fv, mock_model)
+        @test fv.u[1, 1, 1] ≈ val_after_first
+
+        # End of the next step (iteration advanced, stage reset): update again
         clock.iteration = 2
+        clock.stage = 1
         update_filtered_surface_state!(fv, mock_model)
         @test fv.u[1, 1, 1] != val_after_first  # now updated with u=100
     end
@@ -1078,11 +1084,12 @@ using GPUArraysCore: @allowscalar
         time_step!(model, Δt)
 
         # The filtered velocity should have been updated but remain lagged.
-        # With ε = Δt/τ ≈ 1/3600 and 3 RK3 stages (each with ε), the
-        # velocity barely moves from 50 toward the actual velocity.
+        # It advances once per step, by ε = Δt/τ ≈ 1/3600, from the end-of-step velocity,
+        # whatever the number of stages, so it barely moves from 50 toward the actual velocity.
         ε = Δt / τ_filter
         @test fv.u[2, 2, 1] < fv_before  # moved toward actual (< 50)
         @test fv.u[2, 2, 1] > 45.0       # but barely (still close to 50)
+        @test fv.u[2, 2, 1] ≈ (fv_before + ε * model.velocities.u[2, 2, 1]) / (1 + ε)
     end
     end # @allowscalar
 end

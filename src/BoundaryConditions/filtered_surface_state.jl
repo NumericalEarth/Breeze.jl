@@ -29,7 +29,7 @@ struct FilteredSurfaceVelocities{U, V, Θ, H, FT, R, RΘ}
     Δθᵥ :: Θ # Field{Center, Center, Nothing} — filtered surface-layer difference θᵥ(z₁) - θᵥˢ
     height :: H
     filter_timescale :: FT
-    last_update :: R      # Ref{Tuple{Int, Int}} on CPU, Tuple{Int, Int} on GPU (for u, v)
+    last_update :: R      # Ref{Int} on CPU, Int on GPU: iteration of the last u, v update
     last_Δθᵥ_update :: RΘ # independent Ref for Δθᵥ (only stability-dependent coefficients update it)
 end
 
@@ -46,8 +46,9 @@ instantaneous friction velocity and matching-velocity fluctuations
 [Shin, Yang & Howland (2025)](@cite ShinYangHowland2025)).
 
 The filtered velocities `ū`, `v̄` (and the surface-layer difference `Δθ̄ᵥ` when a
-stability-dependent bulk coefficient is attached) are updated each time step via
-an exponential (first-order) filter:
+stability-dependent bulk coefficient is attached) are updated once per time step,
+from the state at the end of the step and independently of the number of stages of
+the time stepper, via an exponential (first-order) filter:
 
     ū ← (ū + ϵ u_new) / (1 + ϵ),     ϵ = Δt / τ
 
@@ -79,7 +80,7 @@ function FilteredSurfaceVelocities(grid; filter_timescale, height=nothing)
     Δθᵥ = Field{Center, Center, Nothing}(grid)
     FT = typeof(filter_timescale)
     return FilteredSurfaceVelocities(u, v, Δθᵥ, height, FT(filter_timescale),
-                                     Ref((0, 0)), Ref((0, 0)))
+                                     Ref(0), Ref(0))
 end
 
 # `τ = Inf` gives `ϵ = Δt / τ = 0`, which freezes the filtered state at its initial value.
@@ -87,7 +88,7 @@ validate_filter_timescale(τ) = 0 < τ < Inf ||
     throw(ArgumentError("filter_timescale must be positive and finite, got $τ"))
 
 _deref(r::Ref) = r[]
-_deref(t::Tuple) = t
+_deref(last_update) = last_update # already dereferenced (repeated adaptation)
 
 Adapt.adapt_structure(to, fv::FilteredSurfaceVelocities) =
     FilteredSurfaceVelocities(Adapt.adapt(to, fv.u),
@@ -121,7 +122,7 @@ struct FilteredSurfaceScalar{F, H, FT, R}
     field :: F   # Field{Center, Center, Nothing}
     height :: H
     filter_timescale :: FT
-    last_update :: R  # Ref{Tuple{Int, Int}} on CPU, Tuple{Int, Int} on GPU
+    last_update :: R  # Ref{Int} on CPU, Int on GPU: iteration of the last update
 end
 
 """
@@ -144,7 +145,7 @@ function FilteredSurfaceScalar(grid; filter_timescale, height=nothing)
     validate_filter_timescale(filter_timescale)
     field = Field{Center, Center, Nothing}(grid)
     FT = typeof(filter_timescale)
-    return FilteredSurfaceScalar(field, height, FT(filter_timescale), Ref((0, 0)))
+    return FilteredSurfaceScalar(field, height, FT(filter_timescale), Ref(0))
 end
 
 Adapt.adapt_structure(to, fs::FilteredSurfaceScalar) =
@@ -343,22 +344,25 @@ end
 update_filtered_surface_state!(::Nothing, model) = nothing
 update_filtered_surface_state!(::Nothing, source_field, model) = nothing
 
+# Advance the filter once per step, by `clock.last_Δt`, from the state `update_state!` leaves
+# after the last stage (`awaiting_first_stage`); advancing after every stage would shorten the
+# filter timescale to τ / (number of stages). `initialize!` has set the state at iteration 0.
+# Return whether the update is due, and claim it so that repeated `update_state!` calls and a
+# filtered state shared by several boundary conditions advance it only once.
+function claim_filtered_update!(last_update, clock)
+    due = awaiting_first_stage(clock) && isfinite(clock.last_Δt) && last_update[] != clock.iteration
+    due && (last_update[] = clock.iteration)
+    return due
+end
+
 function update_filtered_surface_state!(fv::FilteredSurfaceVelocities, model)
-    key = (model.clock.iteration, model.clock.stage)
-    fv.last_update[] == key && return nothing
-    Δt = model.clock.last_Δt
-    isinf(Δt) && return nothing # no valid Δt yet (before first time step)
-    update!(fv, model.velocities, model.grid, Δt)
-    fv.last_update[] = key
+    claim_filtered_update!(fv.last_update, model.clock) || return nothing
+    update!(fv, model.velocities, model.grid, model.clock.last_Δt)
     return nothing
 end
 
 function update_filtered_surface_state!(fs::FilteredSurfaceScalar, source_field, model)
-    key = (model.clock.iteration, model.clock.stage)
-    fs.last_update[] == key && return nothing
-    Δt = model.clock.last_Δt
-    isinf(Δt) && return nothing # no valid Δt yet (before first time step)
-    update!(fs, source_field, model.grid, Δt)
-    fs.last_update[] = key
+    claim_filtered_update!(fs.last_update, model.clock) || return nothing
+    update!(fs, source_field, model.grid, model.clock.last_Δt)
     return nothing
 end
