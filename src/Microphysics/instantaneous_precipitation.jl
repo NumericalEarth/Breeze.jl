@@ -246,6 +246,9 @@ end
         μ.qᵛ[i, j, k] = 𝒰ᵥ.moisture_mass_fractions.vapor
         # The rate of this step, zero where nothing condensed: a cell that has stopped condensing must not
         # keep reporting the rate of an earlier step (the kernel runs once per time step).
+        # The ice share of what condensed, as the adjustment partitioned it
+        condensate = q.liquid + q.ice
+        ice_fraction = ifelse(condensate > 0, q.ice / ifelse(condensate > 0, condensate, one(condensate)), zero(condensate))
         μ.precipitation_rate[i, j, k] = precipitation_rate
         μ.ice_precipitation_rate[i, j, k] = precipitation_rate * ice_fraction
         condensed_fraction = radiative_factor * condensed_water_density / ρ

@@ -26,7 +26,7 @@ using Breeze.Microphysics:
     equilibrated_moisture_mass_fractions,
     rainout_state
 
-using Breeze.AtmosphereModels: microphysics_model_update!
+using Breeze.AtmosphereModels: microphysics_model_update!, precipitation_rate
 using Oceananigans.TimeSteppers: update_state!
 
 # Condensation uses the shared density-based saturation adjustment. Rain-out then removes
@@ -227,6 +227,31 @@ end
 
         @test Array(interior(model.moisture_density)) == ρq0
         @test all(Array(interior(model.microphysical_fields.precipitation_rate)) .== 0)
+    end
+
+    @testset "the ice share of the removed water" begin
+        # warm phase: no ice, the liquid share is the total
+        model = build_model(0.030)
+        model.clock.last_Δt = 1.0
+        microphysics_model_update!(model.microphysics, model)
+        total = Array(interior(model.microphysical_fields.precipitation_rate))
+        @test all(Array(interior(model.microphysical_fields.ice_precipitation_rate)) .== 0)
+        @test Array(interior(precipitation_rate(model, model.microphysics, Val(:liquid)))) ≈ total
+
+        # mixed phase below freezing: part of what condensed is ice, and the shares sum to the total
+        cold = AtmosphereModel(grid; dynamics = dyn,
+                               microphysics = InstantaneousPrecipitation(FT; equilibrium = MixedPhaseEquilibrium(FT)),
+                               thermodynamic_constants = constants)
+        set!(cold; ρ = cold.dynamics.reference_state.density, θ = 255.0, qᵗ = 0.004)
+        update_state!(cold)
+        cold.clock.last_Δt = 1.0
+        microphysics_model_update!(cold.microphysics, cold)
+        total = Array(interior(cold.microphysical_fields.precipitation_rate))
+        ice = Array(interior(cold.microphysical_fields.ice_precipitation_rate))
+        liquid = Array(interior(precipitation_rate(cold, cold.microphysics, Val(:liquid))))
+        @test all(total .> 0)
+        @test all(0 .< ice .<= total)
+        @test liquid .+ ice ≈ total
     end
 
     @testset "subsaturated ⇒ no-op" begin

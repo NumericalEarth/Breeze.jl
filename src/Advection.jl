@@ -469,6 +469,15 @@ end
     return F⁻, F⁺
 end
 
+# The limited value θ (ĉ - c) + c lies within the bounds in exact arithmetic. In floating point it
+# can land a unit in the last place of c outside them where ĉ is far outside (θ ≪ 1), and a wind
+# then carries it into an empty neighbour. Bounding the face value before the flux is formed keeps
+# the flux single-valued (it depends on the donor cell alone), hence conservative.
+#
+# TODO: the same clamp belongs in Oceananigans' `bounded_tracer_flux_divergence_{x,y,z}` (patched on
+# the local 0.118.1 fork, branch glw/perf4-bounded-face-value); once released, import it from there.
+@inline bounded_face_value(advection, ĉ) = clamp(ĉ, advection.bounds.minimum_value, advection.bounds.maximum_value)
+
 #####
 ##### Advection-consistent surface flux
 #####
