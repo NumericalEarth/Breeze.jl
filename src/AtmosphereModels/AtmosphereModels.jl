@@ -65,6 +65,8 @@ export
     initial_aerosol_number_density,
     sedimentation_velocity,
     condensate_liquid_fraction,
+    prognostic_moisture_phase_fractions,
+    saturation_adjusted_equilibrium,
     sedimentation_velocity_field,
     write_sedimentation_velocity!,
     microphysical_velocities,
@@ -156,8 +158,8 @@ using Oceananigans.Utils: prettysummary, launch!, @apply_regionally
 # Convert Δt to the kernel-compatible time type for `grid`'s architecture.
 # Metal cannot load Float64 kernel arguments, so we must convert at the launch
 # site for Float32 grids. Reactant tracing breaks if we convert outside the
-# kernel — BreezeReactantExt overrides this for `ReactantState` archs to pass
-# Δt through unchanged.
+# kernel — BreezeReactantExt overrides this for `ReactantState` archs to
+# convert to TracedRNumber in a @jit context.
 @inline kernel_time_step(arch, grid, Δt) = convert(eltype(grid), Δt)
 
 # Whether `Δt` is not yet a valid time step (NaN, infinite or non-positive, as during model
@@ -186,7 +188,9 @@ include("atmosphere_model.jl")
 
 include("atmosphere_model_buoyancy.jl")
 include("solar_position.jl")
+include("mean_solar_zenith_angle.jl")
 include("radiation_interface.jl")
+include("approximate_radiation_updates.jl")
 include("dynamics_kernel_functions.jl")
 include("implicit_vertical_advection.jl")
 include("density_weighted_implicit_diffusion.jl")

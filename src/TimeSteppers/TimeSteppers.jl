@@ -22,7 +22,7 @@ using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers,
                                  update_state!, maybe_prepare_first_time_step!, reconcile_state!
 using Oceananigans.Utils: @apply_regionally
 using Breeze.Utils: @regional
-using Breeze.AtmosphereModels: kernel_time_step, copy_parent!
+using Breeze.AtmosphereModels: AtmosphereModels, kernel_time_step, copy_parent!
 using Breeze.RoundingTreatments: RoundToNearest, materialize_rounding, rounded_add, rounding_key
 
 """
@@ -58,11 +58,12 @@ include("ssp_runge_kutta_3.jl")
 include("acoustic_substep_helpers.jl")
 include("acoustic_runge_kutta_3.jl")
 
-# Extend TimeStepper to support time steppers via Symbol
-OceananigansTimeSteppers.TimeStepper(::Val{:SSPRungeKutta3}, args...; kwargs...) =
+# Resolve Breeze's time stepper names in a Breeze-owned function, so that no Oceananigans
+# `TimeStepper` method is overwritten (Oceananigans also defines `TimeStepper(::Val{:SSPRungeKutta3})`).
+AtmosphereModels.atmosphere_time_stepper(::Val{:SSPRungeKutta3}, args...; kwargs...) =
     SSPRungeKutta3(args...; kwargs...)
 
-OceananigansTimeSteppers.TimeStepper(::Val{:AcousticRungeKutta3}, args...; kwargs...) =
+AtmosphereModels.atmosphere_time_stepper(::Val{:AcousticRungeKutta3}, args...; kwargs...) =
     AcousticRungeKutta3(args...; kwargs...)
 
 end # module

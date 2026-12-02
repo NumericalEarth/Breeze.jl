@@ -6,7 +6,7 @@ using Breeze.Utils: @regional
 using Oceananigans: prognostic_fields
 using Oceananigans.AbstractOperations: Integral
 using Oceananigans.Fields: compute!
-using Oceananigans.MultiRegion: MultiRegion, ImmersedMultiRegionGrid, MultiRegionGrids, YinYangGridOfSomeKind
+using Oceananigans.MultiRegion: MultiRegion, ImmersedMultiRegionGrid, MultiRegionField, MultiRegionGrids, YinYangGridOfSomeKind
 using Oceananigans.Operators: div_xyᶜᶜᶜ
 using Oceananigans.Utils: Utils, @apply_regionally, regions
 using GPUArraysCore: @allowscalar
@@ -18,6 +18,9 @@ const MultiRegionAtmosphereModel = AtmosphereModel{<:Any, <:Any, <:Any, <:Any, <
 
 validate_grid(::ImmersedMultiRegionGrid) =
     throw(ArgumentError("AtmosphereModel does not support an ImmersedBoundaryGrid built on a MultiRegionGrid."))
+
+# A multi-region field's interior is one array per region; reduce the field itself.
+field_all_zero(field::MultiRegionField) = all(iszero, field)
 
 @regional AtmosphereModel
 @regional AtmosphereModelBuoyancy
