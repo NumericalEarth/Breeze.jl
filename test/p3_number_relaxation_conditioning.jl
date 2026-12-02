@@ -175,6 +175,156 @@ end
 end
 
 #####
+##### The cap on a number density, which does not depend on the mass
+#####
+
+@testset "Cap of the number relaxation [$FT]" for FT in (Float32, Float64)
+    τ = FT(10)
+    lower, upper, cap = FT(2), FT(5), FT(50)
+    field = fill(zero(FT), 1, 1, 1)
+    relaxation(c̃, Δt, w) =
+        PPP.bounded_number_relaxation(c̃, lower, upper, zero(FT), τ, StageStart(field, field, false, Δt), w, cap)
+    uncapped(c̃, Δt, w) =
+        PPP.bounded_number_relaxation(c̃, lower, upper, zero(FT), τ, StageStart(field, field, false, Δt), w)
+
+    @testset "Δt = $Δt s" for Δt in FT.((1, 6, 300, 1e6))
+        # At and below the cap it changes nothing, for any weight
+        for c̃ in FT.((-3, 0, 1, 3, 7, 49, 50)), w in FT.((0, 0.3, 1))
+            @test relaxation(c̃, Δt, w) == uncapped(c̃, Δt, w)
+        end
+
+        # Above it, a number that is not weighted falls to the cap at the full rate, and stops
+        # there, to the rounding of the number it started from
+        for c̃ in FT.((51, 100, 1e17))
+            c⁺ = c̃ + Δt * relaxation(c̃, Δt, zero(FT))
+            roundoff = 8 * eps(c̃)
+            @test cap - roundoff ≤ c⁺ ≤ c̃
+            @test c⁺ ≈ (c̃ + Δt / τ * cap) / (1 + Δt / τ) atol = roundoff
+        end
+
+        # Of the relaxations to the upper bound and to the cap the stronger acts, so the number
+        # ends between the nearer of the two and where it was
+        for c̃ in FT.((51, 100, 1e17)), w in FT.((0.3, 1))
+            c⁺ = c̃ + Δt * relaxation(c̃, Δt, w)
+            @test upper - 8 * eps(c̃) ≤ c⁺ ≤ c̃
+            @test relaxation(c̃, Δt, w) == min(uncapped(c̃, Δt, w), relaxation(c̃, Δt, zero(FT)))
+        end
+
+        # Continuous across the cap, with a slope no larger than one: no switch
+        for δ in FT.((1e-1, 1e-3)), w in FT.((0, 0.3, 1))
+            @test abs(relaxation(cap + δ, Δt, w) - relaxation(cap - δ, Δt, w)) * Δt ≤ 2δ + 8 * eps(cap)
+        end
+    end
+
+    # The explicit relaxation is taken back, and stands before the first time step
+    stage = StageStart(field, field, false, FT(6))
+    @test PPP.bounded_number_relaxation(FT(100), lower, upper, FT(0.3), τ, stage, zero(FT), cap) ≈
+          relaxation(FT(100), FT(6), zero(FT)) - FT(0.3)
+    unknown = StageStart(field, field, false, FT(Inf))
+    @test iszero(PPP.bounded_number_relaxation(FT(100), lower, upper, FT(0.3), τ, unknown, zero(FT), cap))
+end
+
+#####
+##### Number without mass does not accumulate
+#####
+##### A number that is left to transport where there is no mass is bounded by nothing. Advection
+##### and open boundaries carry number into air without rain, where it has been seen to reach
+##### 2 × 10¹⁷ m⁻³, at which single-precision WENO fluxes overflow. A number density above its cap
+##### is relaxed to it whatever the mass; one below it is left alone without mass, as above.
+#####
+
+@testset "Number without mass falls to its cap [$FT]" for FT in (Float32, Float64)
+    aerosol = AerosolActivation(AerosolMode(); prognostic = true)
+    p3 = PredictedParticlePropertiesMicrophysics(FT; aerosol, negative_moisture_correction = nothing)
+    constants = ThermodynamicConstants(FT)
+    parameters = p3.process_rates
+    τ = FT(parameters.sink_limiting_timescale)
+    z = zero(FT)
+    names = (:ρqᵛ, :ρqᶜˡ, :ρqʳ, :ρnʳ, :ρqⁱ, :ρnⁱ, :ρqᶠ, :ρbᶠ, :ρqʷⁱ, :ρnᶜˡ, :ρnᵃ)
+    one_cell(values) = NamedTuple{names}(map(v -> fill(v, 1, 1, 1), values))
+
+    @test parameters.maximum_rain_number_density == FT(1e8)
+    @test parameters.maximum_cloud_number_density == FT(1e10)
+    caps = (rain = FT(parameters.maximum_rain_number_density),
+            ice = FT(parameters.maximum_ice_number_density),
+            cloud = FT(parameters.maximum_cloud_number_density))
+
+    # Air at 0.8 bar and 265 K, saturated over ice: nothing nucleates, activates, deposits or sublimates
+    T, p = FT(265), FT(8e4)
+    thermodynamic_state(qᵛ) = with_temperature(
+        LiquidIcePotentialTemperatureState(z, MoistureMassFractions(qᵛ, z, z), FT(1e5), p), T, constants)
+    qᵛ = FT(1e-3)
+    for _ in 1:10
+        qᵛ = saturation_specific_humidity(T, density(thermodynamic_state(qᵛ), constants), constants, PlanarIceSurface())
+    end
+    𝒰 = thermodynamic_state(qᵛ)
+    ρ = density(𝒰, constants)
+    ρqˢ = ρ * FT(p3.minimum_mass_mixing_ratio)
+
+    # The number tendencies over a stage that starts with the number densities `ρn` and the mass
+    # density `ρq` of rain, ice and cloud alike, with the number source `S` among the other
+    # tendencies; the relaxations among them, and the explicit relaxations that they replace.
+    function number_tendencies(ρn, ρq, S, Δt)
+        q = max(0, ρq) / ρ
+        ℳ = P3MicrophysicalState(q, ρn.cloud / ρ, q, ρn.rain / ρ, q, ρn.ice / ρ, z, z, z, z, z, z)
+        properties = PPP.p3_process_properties(p3, ρ, ℳ)
+        fields = one_cell((ρ * qᵛ, ρq, ρq, ρn.rain, ρq, ρn.ice, z, z, z, ρn.cloud, z))
+        G = one_cell((z, z, z, S.rain, z, S.ice, z, z, z, S.cloud, z))
+        stage = StageStart(fields, fields, false, Δt)
+        rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants, properties, temperature(𝒰, constants), z, z,
+                                         nothing, PPP.GridLiquidRelaxationStage(1, 1, 1, G, stage))
+        φ = PPP.p3_sink_fractions(1, 1, 1, G, stage, p3, ρ, ℳ, properties, rates)
+        limited = PPP.patankar_limited_rates(rates, φ)
+        result = PPP.p3_tendencies(p3, ρ, ℳ, properties, limited)
+        relaxations = PPP.p3_number_relaxations(1, 1, 1, G, stage, p3, ρ, ℳ, properties, limited, result)
+        processes = (rain = result.tendency_ρnʳ, ice = result.tendency_ρnⁱ, cloud = result.tendency_ρnᶜˡ)
+        relaxation = (rain = relaxations.rain, ice = relaxations.ice, cloud = relaxations.cloud)
+        explicit = (rain = ρ * limited.rain_number_correction,
+                    ice = ρ * (limited.ice_number_correction - limited.ni_limit),
+                    cloud = ρ * limited.cloud_number_correction)
+        return (; total = map(+, processes, relaxation, S), processes, relaxation, explicit)
+    end
+
+    no_source = map(zero, caps)
+    Δt = FT(6)
+
+    # At and below the cap a number without mass is left alone, as it is without a cap: the
+    # explicit relaxation toward no number is taken back, and nothing takes its place.
+    for fraction in FT.((1e-6, 0.5, 1)), ρq in (z, -ρqˢ, ρqˢ / 2)
+        ρn = map(cap -> fraction * cap, caps)
+        G = number_tendencies(ρn, ρq, no_source, Δt)
+        for species in keys(caps)
+            @test G.relaxation[species] == -G.explicit[species]
+            @test abs(G.total[species]) * Δt ≤ 10 * eps(FT) * ρn[species]
+        end
+    end
+
+    # Far above the cap it falls to it, monotonically, at the rate 1 / τ: without a source
+    # to the cap, and with a steady one (transport that keeps bringing number in) to S τ above it.
+    @testset "mass density $ρq, source $(source_fraction) cap / s" for ρq in (z, ρqˢ / 2),
+                                                                    source_fraction in FT.((0, 1e-2))
+        S = map(cap -> source_fraction * cap, caps)
+        ρn = map(_ -> FT(1e17), caps)
+        history = [ρn]
+        for _ in 1:150
+            G = number_tendencies(ρn, ρq, S, Δt)
+            ρn = map((c, g) -> c + Δt * g, ρn, G.total)
+            push!(history, ρn)
+        end
+
+        for species in keys(caps)
+            series = [h[species] for h in history]
+            limit = caps[species] + S[species] * τ
+            @test all(isfinite, series)
+            @test all(series[n+1] ≤ series[n] * (1 + 10 * eps(FT)) for n in 1:150)
+            @test series[2] ≈ (FT(1e17) + Δt * S[species] + Δt / τ * caps[species]) / (1 + Δt / τ)
+            @test series[end] ≈ limit rtol = 1e-4
+            @test maximum(series[100:end]) ≤ limit * (1 + FT(1e-4))
+        end
+    end
+end
+
+#####
 ##### Perturbation growth in a mixed-phase column
 #####
 ##### Cloud droplets (with a prognostic number), rain and ice form within a few time steps of a
@@ -184,7 +334,7 @@ end
 ##### evaluated at is out of its size bounds sets them apart by order one within two time steps.
 #####
 
-function mixed_phase_column(; perturbation = 0)
+function mixed_phase_column(; perturbation = 0, surface_total_water = 15e-3)
     grid = RectilinearGrid(default_arch; size = 40, z = (0, 10000), topology = (Flat, Flat, Bounded))
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants; base_pressure = 101500, potential_temperature = 292)
@@ -206,7 +356,7 @@ function mixed_phase_column(; perturbation = 0)
     θ = CenterField(grid)
     qᵗ = CenterField(grid)
     set!(θ, z -> (292 + 3.5e-3 * z) * wiggle(z))
-    set!(qᵗ, z -> 15e-3 * exp(-z / 2800) * wiggle(z))
+    set!(qᵗ, z -> surface_total_water * exp(-z / 2800) * wiggle(z))
     set!(model; θ, qᵗ)
 
     return model
@@ -245,4 +395,41 @@ end
     @testset "$name" for (name, g) in zip(names, growth)
         @test g < 1e-8
     end
+end
+
+#####
+##### Number without mass in a column
+#####
+##### The same column, too dry for any condensate, with far more of every number than a
+##### single-precision flux can carry: each falls to its cap, and stays there.
+#####
+
+@testset "Number without mass in a dry P3 column falls to its cap" begin
+    model = mixed_phase_column(surface_total_water = 1e-6)
+    parameters = model.microphysics.process_rates
+    fields = prognostic_fields(model)
+    caps = (ρnʳ = parameters.maximum_rain_number_density,
+            ρnⁱ = parameters.maximum_ice_number_density,
+            ρnᶜˡ = parameters.maximum_cloud_number_density)
+
+    for name in keys(caps)
+        fill!(parent(fields[name]), 1e17)
+    end
+
+    for _ in 1:150
+        time_step!(model, 6)
+    end
+
+    for name in keys(caps)
+        column = vec(Array(interior(fields[name])))
+        @test all(isfinite, column)
+        @test maximum(column) ≤ caps[name] * (1 + 1e-6)
+        @test minimum(column) ≥ caps[name] * (1 - 1e-6)
+    end
+
+    # No condensate formed, and nothing else was disturbed
+    for name in (:ρqᶜˡ, :ρqʳ, :ρqⁱ)
+        @test maximum(abs, Array(interior(fields[name]))) == 0
+    end
+    @test all(isfinite, Array(interior(fields.ρθ)))
 end
