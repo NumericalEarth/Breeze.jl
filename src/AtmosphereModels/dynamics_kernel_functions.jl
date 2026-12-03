@@ -8,7 +8,7 @@ using Oceananigans.Utils: sum_of_velocities
 @inline ∂ⱼ_𝒯₂ⱼ(i, j, k, grid, args...) = zero(grid)
 @inline ∂ⱼ_𝒯₃ⱼ(i, j, k, grid, args...) = zero(grid)
 @inline div_ρUc(i, j, k, grid, args...) = zero(grid)
-@inline horizontal_div_ρUc(i, j, k, grid, args...) = zero(grid)
+@inline div_xy_ρUc(i, j, k, grid, args...) = zero(grid)
 @inline c_div_ρU(i, j, k, grid, args...) = zero(grid)
 
 # Split-explicit substepping zeros the vertical PGF and buoyancy from the explicit

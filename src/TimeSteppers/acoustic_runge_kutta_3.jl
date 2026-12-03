@@ -30,7 +30,7 @@ using Breeze.CompressibleEquations:
     prepare_acoustic_cache!,
     freeze_linearization_state!,
     seed_time_averaged_velocities!,
-    horizontal_theta_flux_divergence
+    div_xy_ρUθ
 
 """
 $(TYPEDEF)
@@ -440,7 +440,7 @@ end
 
 acoustic_flux_divergences(grid, θ, ρu, ρv) =
     (KernelFunctionOperation{Center, Center, Center}(div_xyᶜᶜᶜ, grid, ρu, ρv),
-     KernelFunctionOperation{Center, Center, Center}(horizontal_theta_flux_divergence, grid, θ, ρu, ρv))
+     KernelFunctionOperation{Center, Center, Center}(div_xy_ρUθ, grid, θ, ρu, ρv))
 
 Oceananigans.prognostic_state(timestepper::AcousticRungeKutta3) =
     (substepper = Oceananigans.prognostic_state(timestepper.substepper),)

@@ -1649,7 +1649,7 @@ end
 
         V⁻¹ = V⁻¹ᶜᶜᶜ(i, j, k, grid)
         ∇ʰ_M  = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶜᶜ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, Ay_qᶜᶠᶜ, ρv′))
-        ∇ʰ_θM = horizontal_theta_flux_divergence(i, j, k, grid, θᴸ, ρu′, ρv′)
+        ∇ʰ_θM = div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′)
 
         ρ′★[i, j, k] = ρ′[i, j, k] +
             Δτ * (Gˢρ[i, j, k] - ∇ʰ_M) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, Fʷ, dynamics, ρu′, ρv′, ρw′)
@@ -1699,7 +1699,7 @@ end
 @inline θFʸ(i, j, k, grid, θᴸ, ρv′) = @inbounds Ayᶜᶠᶜ(i, j, k, grid) * ℑyᵃᶠᵃ(i, j, k, grid, θᴸ) * ρv′[i, j, k]
 
 # ∇ʰ·(θᴸ (ρ𝐮)′), the horizontal divergence of the Θ flux
-@inline horizontal_theta_flux_divergence(i, j, k, grid, θᴸ, ρu′, ρv′) =
+@inline div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′) =
     (δxTᶜᵃᵃ(i, j, k, grid, θFˣ, θᴸ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, θFʸ, θᴸ, ρv′)) * V⁻¹ᶜᶜᶜ(i, j, k, grid)
 
 # θᴸ · (ρw)′ at a z-face. Used in the vertical part of the perturbation
@@ -1943,7 +1943,7 @@ function apply_divergence_damping!(damping::DirectDivergenceDamping, substepper,
     ρu′ = substepper.momentum_perturbation.u
     ρv′ = substepper.momentum_perturbation.v
 
-    @apply_regionally launch!(arch, grid, :xyz, _compute_horizontal_theta_flux_divergence!, δ, grid, θᴸ, ρu′, ρv′)
+    @apply_regionally launch!(arch, grid, :xyz, _compute_div_xy_ρUθ!, δ, grid, θᴸ, ρu′, ρv′)
     fill_substep_halos!(δ, grid)
     @apply_regionally launch!(arch, grid, :xyz, _apply_direct_divergence_damping!, ρu′, ρv′, grid, δ, θᴸ, α)
 
@@ -1951,9 +1951,9 @@ function apply_divergence_damping!(damping::DirectDivergenceDamping, substepper,
 end
 
 # δ = ∇ʰ·(θᴸ(ρ𝐮)′), the divergence `_build_predictors!` uses, so the damped divergence matches the Θ equation's
-@kernel function _compute_horizontal_theta_flux_divergence!(δ, grid, θᴸ, ρu′, ρv′)
+@kernel function _compute_div_xy_ρUθ!(δ, grid, θᴸ, ρu′, ρv′)
     i, j, k = @index(Global, NTuple)
-    @inbounds δ[i, j, k] = horizontal_theta_flux_divergence(i, j, k, grid, θᴸ, ρu′, ρv′)
+    @inbounds δ[i, j, k] = div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′)
 end
 
 @kernel function _apply_direct_divergence_damping!(ρu′, ρv′, grid, δ, θᴸ, α)
