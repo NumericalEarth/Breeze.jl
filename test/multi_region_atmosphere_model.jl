@@ -46,13 +46,16 @@ function dry_explicit_model(grid)
     return model
 end
 
-# Moist, split-explicit acoustic RK3 with saturation adjustment, the TKE closure and the Held–Suarez forcing
+# A radiative cooling that varies with latitude, so that each region forces differently
+cooling(λ, φ, z, t) = -2 / 86400 * cosd(φ)
+
+# Moist, split-explicit acoustic RK3 with saturation adjustment, the TKE closure and a temperature forcing
 function moist_acoustic_model(grid)
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=4);
                                     reference_potential_temperature = z -> 300 + 3e-3 * z)
     model = AtmosphereModel(grid; dynamics, coriolis=SphericalCoriolis(), advection=WENO(),
                             microphysics=SaturationAdjustment(equilibrium=WarmPhaseEquilibrium()),
-                            closure=TKEBasedTurbulenceClosure(), forcing=held_suarez_forcings())
+                            closure=TKEBasedTurbulenceClosure(), forcing=(; E=TemperatureForcing(cooling)))
     set!(model; θ = (λ, φ, z) -> θᵢ(λ, φ, z) + 3e-3 * z,
                 qᵗ = (λ, φ, z) -> 0.02 * exp(-z / 3000) * (1 + 0.1 * cosd(2λ)),
                 u = uᵢ, ρe = 1e-2, ρ = model.dynamics.reference_state.density)
