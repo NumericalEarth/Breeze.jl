@@ -80,7 +80,7 @@ end
 
 @inline AtmosphereModels.horizontal_div_ρUc(i, j, k, grid, advection::BoundsPreservingWENO, ρ, U, c) =
     V⁻¹ᶜᶜᶜ(i, j, k, grid) * (bounded_tracer_flux_divergence_x(i, j, k, grid, advection, ρ, U.u, c) +
-                              bounded_tracer_flux_divergence_y(i, j, k, grid, advection, ρ, U.v, c))
+                             bounded_tracer_flux_divergence_y(i, j, k, grid, advection, ρ, U.v, c))
 
 # A bounds-preserving WENO whose vertical time discretization is adaptive-implicit.
 const BoundsPreservingAVIDWENO = WENO{<:Any, <:Any, <:Any, <:AdaptiveVerticallyImplicitDiscretization, <:BoundsPreservation}
