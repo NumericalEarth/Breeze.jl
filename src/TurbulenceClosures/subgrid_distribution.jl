@@ -95,7 +95,7 @@ struct AppliedFluxEnergetics end
 $(TYPEDEF)
 
 The `fraction` of [`SaturationWeightedStaticStability`](@ref) given by the closure's own [`DoubleGaussian`](@ref):
-the ratio of the subgrid condensate flux to the flux of the saturation excess.
+the ratio of the subgrid condensate flux to the flux of the potential liquid.
 """
 struct CondensateFluxFraction{S, T}
     initial_stability :: S
@@ -207,7 +207,7 @@ function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
 end
 
 # The fields of the latent correction particular to its stratification: the share η of the response of the distributed
-# condensate over an eddy time and the share aᴺ = η aʷ of the flux of the saturation excess that condenses
+# condensate over an eddy time and the share aᴺ = η aʷ of the flux of the potential liquid that condenses
 latent_correction_fields(grid, stratification) = (aᴺ = ZFaceField(grid), η = ZFaceField(grid))
 
 build_presolve_fields(grid, ::AppliedFluxEnergetics, tracer_names) = NamedTuple(name => CenterField(grid) for name in tracer_names)
@@ -615,7 +615,7 @@ solve_static_stability!(::CondensateFluxFractionStability, energetics, args...) 
 
 @inline function condensate_flux_stabilityᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
     km = max(k - 1, 1)
-    g = saturation_excess_gradientᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
+    g = potential_liquid_gradientᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
     @inbounds begin
         b_qᵛᶠ = (cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, km]) / 2
         bˡᵛaʷ⁺ = (cl.b_qᶜ[i, j, k] - cl.b_qᵛ[i, j, k]) * center_condensate_flux_fraction(i, j, k, cl)
@@ -626,7 +626,7 @@ solve_static_stability!(::CondensateFluxFractionStability, energetics, args...) 
     return N²ᶜ, N²ᵇ, g.∂zs, g.bᶜᵛ
 end
 
-@inline function saturation_excess_gradientᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
+@inline function potential_liquid_gradientᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
     km = max(k - 1, 1)
     @inbounds begin
         Δz = Δzᶜᶜᶠ(i, j, k, grid)

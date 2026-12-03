@@ -184,8 +184,8 @@ end
     return (; a, ŵ₁, ŵ₂, σw, w′θˡⁱ′, w′qᵗ′, potential_temperature, total_water, r)
 end
 
-# The saturation excess s of each component, its width σₛ, and the condensate and saturated fraction they give
-@inline function component_saturation_excess(thermodynamics, p, c)
+# The potential liquid s of each component, its width σₛ, and the condensate and saturated fraction they give
+@inline function component_potential_liquid(thermodynamics, p, c)
     r = c.r
     θˡⁱ₁, θˡⁱ₂, θˡⁱ′²₁, θˡⁱ′²₂, σθ₁, σθ₂ = c.potential_temperature
     qᵗ₁, qᵗ₂, qᵗ′²₁, qᵗ′²₂, σq₁, σq₂ = c.total_water
@@ -241,15 +241,15 @@ end
 @inline function assumed_pdf(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
                              moments_below, moments_above)
     c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
-    return mixture_statistics(thermodynamics, p, θˡⁱ, w, qᵗ, c, component_saturation_excess(thermodynamics, p, c))
+    return mixture_statistics(thermodynamics, p, θˡⁱ, w, qᵗ, c, component_potential_liquid(thermodynamics, p, c))
 end
 
-# The statistics of the vapor excess of each component, over liquid and over ice, followed by the saturation excess
+# The statistics of the vapor excess of each component, over liquid and over ice, followed by the potential liquid
 # and its width of each component, (s₁, s₂, σₛ₁, σₛ₂)
 @inline function component_vapor_excess(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
                                         moments_below, moments_above)
     c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
-    e = component_saturation_excess(thermodynamics, p, c)
+    e = component_potential_liquid(thermodynamics, p, c)
     return (component_vapor_excess(thermodynamics, p, c)..., e.s₁, e.s₂, e.σₛ₁, e.σₛ₂)
 end
 
@@ -257,7 +257,7 @@ end
 @inline function assumed_pdf_and_components(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
                                             moments_below, moments_above)
     c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
-    e = component_saturation_excess(thermodynamics, p, c)
+    e = component_potential_liquid(thermodynamics, p, c)
     statistics = mixture_statistics(thermodynamics, p, θˡⁱ, w, qᵗ, c, e)
     return statistics, (component_vapor_excess(thermodynamics, p, c)..., e.s₁, e.s₂, e.σₛ₁, e.σₛ₂)
 end

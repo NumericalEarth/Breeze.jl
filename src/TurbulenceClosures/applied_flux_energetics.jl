@@ -787,7 +787,7 @@ end
     return lin.v_q, lin.v_θ
 end
 
-@inline function mean_saturation_excess(thermodynamics, i, j, k, grid, s, θʷ, qʷ)
+@inline function mean_potential_liquid(thermodynamics, i, j, k, grid, s, θʷ, qʷ)
     lin = cell_saturation_linearization(thermodynamics, i, j, k, grid, s, θʷ)
     qᶜ = distributed_condensateᶜᶜᶜ(i, j, k, grid, s)
     return qᶜ + (qʷ - qᶜ - lin.qᵛ⁺) / lin.D
