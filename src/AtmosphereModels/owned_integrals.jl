@@ -49,7 +49,8 @@ end
 @inline function owned_column_integral(i, j, grid, w, operand, T)
     ∫f = zero(T)
     for k in 1:size(grid, 3)
-        f = w * (@inbounds(operand[i, j, k]) * Vᶜᶜᶜ(i, j, k, grid))
+        f = @inbounds(operand[i, j, k]) * Vᶜᶜᶜ(i, j, k, grid)
+        f *= w
         ∫f += ifelse(w > 0, f, zero(f))
     end
     return ∫f
