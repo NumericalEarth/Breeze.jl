@@ -97,7 +97,7 @@ end
     @testset "Halo terrain is the other panel's owned terrain, interpolated as fields are" begin
         Nφ, Nz = 24, 8
         z = TerrainFollowingVerticalDiscretization(collect(range(0, 30kilometers, length=Nz+1));
-                                                  formulation=SLEVEDecay(flat_fraction=0.5, decay_scale=10))
+                                                  formulation=SLEVEDecay(flat_fraction=0.5, decay_scale=10.0))
         yy = YinYangGrid(CPU(), Float64; size=(3Nφ, Nφ, Nz), z, halo=(4, 4, 3))
 
         # Heights on each panel's parent layout, with garbage in the halos, which must be ignored
