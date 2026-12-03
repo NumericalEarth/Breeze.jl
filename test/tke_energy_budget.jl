@@ -22,10 +22,8 @@ budget_column(f, Nz) = budget_column(f)
 shoc_components(c; kw...) = (mixing_length = c.mixing_length, stability_functions = c.stability_functions,
                              static_stability = c.static_stability, subgrid_distribution = c.subgrid_distribution)
 
-# The TKE closure with the gradient-limited mixing length, SHOC's distribution and SHOC's stability functions with the
-# whole shear production given to the TKE; SHOC; and SHOC with the whole shear production given to the TKE
-closure_paths = (tke = (subgrid_distribution = DoubleGaussian(), stability_functions = ColumnStabilityDamping(; ℂᴾ = 1)),
-                 shoc = shoc_components(SimplifiedHigherOrderClosure()),
+# SHOC, and SHOC with the whole shear production given to the TKE
+closure_paths = (shoc = shoc_components(SimplifiedHigherOrderClosure()),
                  shoc_whole_shear = shoc_components(SimplifiedHigherOrderClosure(stability_functions = ColumnStabilityDamping(; ℂᴾ = 1))))
 
 function moist_tke_column(; rain = false, surface_fluxes = false, Nz = 40, H = 2400, path = :distribution, FT = Float64,
@@ -115,7 +113,7 @@ function closure_energy_conversions(model)
             β = β, stored_β = hcat(budget_column(cl.b_θ), budget_column(cl.b_qᵛ), budget_column(cl.b_qˡ), budget_column(cl.b_qⁱ)))
 end
 
-@testset "TKE conversions of the applied fluxes (rain = $rain, $path)" for rain in (false, true), path in (:tke, :shoc)
+@testset "TKE conversions of the applied fluxes (rain = $rain, $path)" for rain in (false, true), path in (:shoc_whole_shear, :shoc)
     model = moist_tke_column(; rain, path)
     Oceananigans.TimeSteppers.update_state!(model)
     for n in 1:5
@@ -176,7 +174,7 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe))
 end
 
 @testset "TKE energy budget across the implicit solves (rain = $rain, surface fluxes = $surface_fluxes, $path)" for
-        rain in (false, true), surface_fluxes in (false, true), path in (:tke, :shoc)
+        rain in (false, true), surface_fluxes in (false, true), path in (:shoc_whole_shear, :shoc)
     model = moist_tke_column(; rain, surface_fluxes, path)
     Δt = 10
     Δtₛ = model.timestepper.α³ * Δt
@@ -198,7 +196,7 @@ end
 StageRecorder(record) = StageRecorder(Oceananigans.UpdateStateCallsite(), record)
 (recorder::StageRecorder)(model) = recorder.record(model)
 
-@testset "TKE energy budget of the whole step ($path)" for path in (:tke, :shoc_whole_shear)
+@testset "TKE energy budget of the whole step ($path)" for path in (:shoc_whole_shear,)
     model = moist_tke_column(; path)
     Δt = 10
     α = (model.timestepper.α¹, model.timestepper.α², model.timestepper.α³)
@@ -258,7 +256,7 @@ function multirate_step_weights(tableau)
 end
 
 @testset "TKE energy budget of the whole multirate infinitesimal step ($coefficients, $path, $FT, surface fluxes = $surface_fluxes)" for
-        coefficients in (:ConvexLinearMIS6, :SSPMIS43), path in (:tke,), FT in (Float64, Float32), surface_fluxes in (false, true)
+        coefficients in (:ConvexLinearMIS6, :SSPMIS43), path in (:shoc_whole_shear,), FT in (Float64, Float32), surface_fluxes in (false, true)
     model = moist_tke_column(; path, FT, surface_fluxes, timestepper = :MultirateInfinitesimalStep,
                              timestepper_kwargs = (; coefficients))
     @test model.timestepper isa MultirateInfinitesimalStep

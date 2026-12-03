@@ -513,6 +513,12 @@ end
 recombined_stage_exchange(::Nothing) = nothing
 recombined_stage_exchange(storage) = storage.recombined_exchange
 
+# Of the storage of a tuple of closures, that of the member that keeps a recombined exchange
+recombined_stage_exchange(::Tuple{}) = nothing
+recombined_stage_exchange(storages::Tuple) = first_recombined_exchange(recombined_stage_exchange(first(storages)), Base.tail(storages))
+first_recombined_exchange(::Nothing, storages) = recombined_stage_exchange(storages)
+first_recombined_exchange(exchange, storages) = exchange
+
 function AtmosphereModels.closure_before_implicit_solve!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
                                                           closure::FlavorOfTKEClosure, model, name)
     implicit_stage(closure, model) || return nothing

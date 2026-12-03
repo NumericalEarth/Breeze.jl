@@ -736,6 +736,28 @@ end
                                                     closure_fields::TKEClosureFields, model_fields) =
     closure_vapor_excess_statistics(i, j, k, grid, closure_fields.subgrid_cloud)
 
+# A tuple of closures supplies the statistics of its first member with a subgrid distribution (or of its last member)
+const DistributionClosureFields = TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:SubgridCloudFields}
+
+@inline AtmosphereModels.supersaturation_statistics(statistics::TurbulenceClosureStatistics, i, j, k, grid, closures::Tuple,
+                                                    closure_fields::Tuple, model_fields) =
+    member_supersaturation_statistics(statistics, i, j, k, grid, first(closures), first(closure_fields),
+                                      Base.tail(closures), Base.tail(closure_fields), model_fields)
+
+@inline member_supersaturation_statistics(statistics, i, j, k, grid, closure, fields, closures, closure_fields, model_fields) =
+    AtmosphereModels.supersaturation_statistics(statistics, i, j, k, grid, closures, closure_fields, model_fields)
+
+@inline member_supersaturation_statistics(statistics, i, j, k, grid, closure, fields::DistributionClosureFields,
+                                          closures, closure_fields, model_fields) =
+    AtmosphereModels.supersaturation_statistics(statistics, i, j, k, grid, closure, fields, model_fields)
+
+@inline member_supersaturation_statistics(statistics, i, j, k, grid, closure, fields, ::Tuple{}, ::Tuple{}, model_fields) =
+    AtmosphereModels.supersaturation_statistics(statistics, i, j, k, grid, closure, fields, model_fields)
+
+@inline member_supersaturation_statistics(statistics, i, j, k, grid, closure, fields::DistributionClosureFields, ::Tuple{},
+                                          ::Tuple{}, model_fields) =
+    AtmosphereModels.supersaturation_statistics(statistics, i, j, k, grid, closure, fields, model_fields)
+
 @inline function closure_vapor_excess_statistics(i, j, k, grid, ::Nothing)
     FT = grid_float_type(grid)
     return (; μ = zero(FT), σ = zero(FT), skewness = zero(FT), f⁺ = zero(FT))

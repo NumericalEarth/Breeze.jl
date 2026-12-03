@@ -14,7 +14,7 @@ using Test
 column_values(f) = Array(interior(f))[1, 1, :]
 
 # A trade-cumulus column: a mixed layer, a conditionally unstable cloud layer and an inversion, with surface fluxes
-function trade_cumulus_column(closure; FT = Float64, processes = AllProcesses())
+function trade_cumulus_column(closure; FT = Float64, processes = AllProcesses(), timestepper = :SSPRungeKutta3)
     grid = RectilinearGrid(default_arch, FT; size = 32, z = (0, 2400), topology = (Flat, Flat, Bounded))
     constants = ThermodynamicConstants(FT)
     reference_state = ReferenceState(grid, constants; base_pressure = 101500, potential_temperature = 299)
@@ -24,7 +24,7 @@ function trade_cumulus_column(closure; FT = Float64, processes = AllProcesses())
     flux(J) = FieldBoundaryConditions(bottom = FluxBoundaryCondition(FT(J)))
     boundary_conditions = (ρθ = flux(1.17 * 8e-3), ρqᵗ = flux(1.17 * 5.2e-5), ρu = flux(1.17 * 0.08), ρv = flux(0))
     model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
-                            microphysics, closure, boundary_conditions)
+                            microphysics, closure, boundary_conditions, timestepper)
     θ₀(z) = z < 520 ? 298.7 : z < 1480 ? 298.7 + (z - 520) * 3.7 / 960 : 302.4 + (z - 1480) * 5.8 / 520
     qᵗ₀(z) = 1e-3 * (z < 520 ? 17.0 - z * 0.7 / 520 : z < 1480 ? 16.3 - (z - 520) * 5.6 / 960 : max(4.2, 10.7 - (z - 1480) * 6.5 / 520))
     set!(model; θ = θ₀, qᵗ = qᵗ₀, u = z -> -8.75 + 1.8e-3 * max(z - 700, 0), ρe = z -> 1.17 * 0.6 * exp(-z / 500))
@@ -166,4 +166,24 @@ end
     centroid(e) = sum(z .* e) / sum(e)
     @test centroid(ρe(carried)) > centroid(ρe(still)) + 50
     @test all(≥(0), ρe(carried))
+end
+
+#####
+##### A closure in a tuple keeps its hooks around the implicit solves of a stage
+#####
+
+@testset "SHOC in a closure tuple [$timestepper]" for timestepper in (:SSPRungeKutta3, :MultirateInfinitesimalStep)
+    function stepped(closure)
+        model = trade_cumulus_column(closure; timestepper,
+                                     processes = Breeze.Microphysics.PredictedParticleProperties.CloudCondensationOnly())
+        for _ in 1:4
+            time_step!(model, 30)
+        end
+        return model
+    end
+    alone = stepped(SimplifiedHigherOrderClosure())
+    paired = stepped((SimplifiedHigherOrderClosure(), VerticalScalarDiffusivity(ν = 0, κ = 0)))
+    for name in (:ρe, :ρθ)
+        @test column_values(Oceananigans.prognostic_fields(paired)[name]) == column_values(Oceananigans.prognostic_fields(alone)[name])
+    end
 end

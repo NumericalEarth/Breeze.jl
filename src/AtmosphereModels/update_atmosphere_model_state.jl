@@ -796,3 +796,40 @@ Return `timestepper` holding the stage storage of the closure (see
 `AtmosphereModel` calls this once both exist. The default returns `timestepper` unchanged.
 """
 materialize_closure_stage_storage(timestepper, closure_fields, closure, grid) = timestepper
+
+#####
+##### The hooks of a tuple of closures: each member's, in the order of the tuple
+#####
+
+for hook in (:closure_after_implicit_solves!, :closure_before_thermodynamic_solve!, :closure_before_implicit_solve!,
+             :closure_after_first_solves!)
+    @eval begin
+        $hook(::Tuple{}, ::Tuple{}, model, argument) = nothing
+
+        function $hook(closure_fields::Tuple, closures::Tuple, model, argument)
+            $hook(first(closure_fields), first(closures), model, argument)
+            $hook(Base.tail(closure_fields), Base.tail(closures), model, argument)
+            return nothing
+        end
+    end
+end
+
+closure_before_stage_combination!(::Tuple{}, ::Tuple{}, model, Δt, α) = nothing
+
+function closure_before_stage_combination!(closure_fields::Tuple, closures::Tuple, model, Δt, α)
+    closure_before_stage_combination!(first(closure_fields), first(closures), model, Δt, member_recombination(α, first))
+    closure_before_stage_combination!(Base.tail(closure_fields), Base.tail(closures), model, Δt, member_recombination(α, Base.tail))
+    return nothing
+end
+
+# The recombination of the members of a tuple of closures: each with its own stage storage
+member_recombination(α, part) = α
+member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple}, part) =
+    StageRecombination(r.stage, r.stages, r.state_weights, r.tendency_weights, r.step_start_state, part(r.storage))
+member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple{}}, part) = r
+
+solved_after_thermodynamic_variable(closures::Tuple, name) = any(closure -> solved_after_thermodynamic_variable(closure, name), closures)
+solved_before_other_variables(closures::Tuple, name) = any(closure -> solved_before_other_variables(closure, name), closures)
+
+build_closure_stage_storage(closure_fields::Tuple, closures::Tuple, grid, stages) =
+    map((fields, closure) -> build_closure_stage_storage(fields, closure, grid, stages), closure_fields, closures)
