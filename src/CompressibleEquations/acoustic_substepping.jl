@@ -29,7 +29,7 @@ using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Field, CenterField, XFaceField, YFaceField, ZFaceField, architecture, location
 using Oceananigans.Models: boundary_condition_args
-using Oceananigans: Forcings, fields
+using Oceananigans: fields
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
 using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, solve!
@@ -2210,12 +2210,10 @@ factorized_implicit_solver(grid) =
                              upper_diagonal = VerticallyImplicitDiffusionUpperDiagonal(),
                              factorized = true)
 
-# The coefficients take a trailing `forcing` since CliMA/Oceananigans.jl#6548 (Oceananigans 0.119).
-const implicit_forcing_argument = isdefined(Forcings, :implicit_forcing_coefficient) ? (nothing,) : ()
-
 # The coefficient arguments `Oceananigans.TimeSteppers.implicit_step!` passes to `solve!`: the vertically
 # implicit closures (`nothing` for the substep's solve, which integrates advection alone), the advection
-# scheme with its velocity and density, and the boundary conditions of `field`.
+# scheme with its velocity and density, the boundary conditions of `field`, and the forcing (`nothing`: the
+# solve has no implicit forcing).
 # TODO: this mirrors `implicit_step!`; an Oceananigans helper returning these arguments would remove the duplication.
 function implicit_step_solver_arguments(field, closure, closure_fields, tracer_index, clock, model_fields, Δt,
                                         advection, w, density)
@@ -2223,7 +2221,7 @@ function implicit_step_solver_arguments(field, closure, closure_fields, tracer_i
     LX, LY, LZ = location(field)
     bcs = field.boundary_conditions
     return (implicit_closure, implicit_closure_fields, tracer_index, LX(), LY(), LZ(), Δt, clock, model_fields,
-            advection, w, density, bcs.top, bcs.bottom, bcs.immersed, field, implicit_forcing_argument...)
+            advection, w, density, bcs.top, bcs.bottom, bcs.immersed, field, nothing)
 end
 
 # The vertically implicit closures among `closure`, as `implicit_step!` selects them: `nothing` when there are none.
@@ -2291,7 +2289,7 @@ end
 @inline implicit_step_arguments(shared, column, ϕ) =
     (shared.closure, shared.closure_fields, column.tracer_index, column.ℓx, column.ℓy, column.ℓz,
      shared.Δt, shared.clock, shared.model_fields, column.advection, column.w, shared.density,
-     column.top, column.bottom, column.immersed, ϕ, implicit_forcing_argument...)
+     column.top, column.bottom, column.immersed, ϕ, nothing)
 
 # Scratch for the post-loop column sweeps: the implicit solver's own array plus the stored
 # factorization of the loop's (ρw)′ solver, free once the loop has run and recomputed before the
