@@ -42,51 +42,9 @@ DoubleGaussianPDF(FT::DataType = Oceananigans.defaults.FloatType; clipping = Smo
                             convert_eltype(FT, clipping))
 
 Adapt.@adapt_structure DoubleGaussianPDF
-"""
-$(TYPEDEF)
-
-The double-Gaussian PDF of [`DoubleGaussianPDF`](@ref) with the within-component variances of θˡⁱ and qᵗ shared
-equally between the two components, as for vertical velocity.
-"""
-struct EqualWidthDoubleGaussianPDF{FT, CP} <: AbstractDoubleGaussianPDF
-    ℂᵍ₀ :: FT
-    ℂᵍˢ :: FT
-    ℂᵍˢˢ :: FT
-    potential_temperature_tolerance :: FT
-    total_water_tolerance :: FT
-    vertical_velocity_tolerance :: FT
-    minimum_updraft_fraction :: FT
-    maximum_updraft_fraction :: FT
-    clipping :: CP
-end
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return an `EqualWidthDoubleGaussianPDF` with the coefficients and tolerances of [`DoubleGaussianPDF`](@ref), its
-bounds imposed by `clipping`. Every field is a keyword argument.
-"""
-function EqualWidthDoubleGaussianPDF(FT::DataType = Oceananigans.defaults.FloatType; ℂᵍ₀ = 0.4, clipping = SmoothClipping(FT), kw...)
-    0 < ℂᵍ₀ < 1 || throw(ArgumentError("ℂᵍ₀ must be in (0, 1), got $ℂᵍ₀"))
-    return component_from_keywords(EqualWidthDoubleGaussianPDF, FT,
-                                   (ℂᵍ₀ = ℂᵍ₀, ℂᵍˢ = 0, ℂᵍˢˢ = 0,
-                                    potential_temperature_tolerance = 1e-2, total_water_tolerance = 1e-4,
-                                    vertical_velocity_tolerance = 2e-2,
-                                    minimum_updraft_fraction = 0.01, maximum_updraft_fraction = 0.99), kw,
-                                   convert_eltype(FT, clipping))
-end
-
-Adapt.@adapt_structure EqualWidthDoubleGaussianPDF
-
 const ComponentDoubleGaussianPDF = AbstractDoubleGaussianPDF
 
 @inline within_component_share(pdf::DoubleGaussianPDF, Sk) = pdf.ℂᵍ₁
-
-@inline function within_component_share(pdf::EqualWidthDoubleGaussianPDF, Sk)
-    x = 2 * pdf.ℂᵍ₀ - 1
-    y₀ = x / sqrt(1 - x * x)
-    y = y₀ + pdf.ℂᵍˢ * Sk + pdf.ℂᵍˢˢ * Sk * Sk
-    return (1 + y / sqrt(1 + y * y)) / 2
-end
 
 @inline representable_skewness(pdf::ComponentDoubleGaussianPDF) =
     representable_skewness(pdf.minimum_updraft_fraction, pdf.maximum_updraft_fraction,
@@ -133,33 +91,6 @@ end
     x₂ = x̂₂ * σ + x̄
 
     return x₁, x₂, x′²₁, x′²₂, zero_safe_sqrt(x′²₁), zero_safe_sqrt(x′²₂)
-end
-
-@inline function realizable_correlation(r₀, one_minus_share, x̄, σ, ŵ₁, ŵ₂)
-    FT = typeof(r₀)
-    t₁ = r₀ * r₀ / one_minus_share
-    positive = x̄ > 0
-    t₂ = r₀ * σ / ifelse(positive, x̄, one(FT))
-    t₂² = t₂ * t₂
-    ŵ₁⁻² = 1 / (ŵ₁ * ŵ₁)
-    ŵ₂⁻² = 1 / (ŵ₂ * ŵ₂)
-    r = r₀ / sqrt(sqrt(1 + t₁ * t₁ + t₂² * t₂² * (ŵ₁⁻² * ŵ₁⁻² + ŵ₂⁻² * ŵ₂⁻²)))
-    return ifelse(positive, r, zero(FT))
-end
-
-@inline function scalar_component_parameters(clipping, flux, σw₊, σ₊, variance, x̄, ŵ₁, ŵ₂, Sk, a, skewed,
-                                             pdf::EqualWidthDoubleGaussianPDF)
-    r₀ = clip_between(clipping, flux / (σw₊ * σ₊), -1, 1, 1)
-    one_minus_share = 1 - within_component_share(pdf, Sk)
-    r = realizable_correlation(r₀, one_minus_share, x̄, σ₊, ŵ₁, ŵ₂)
-    x̂₁ = -r / ŵ₂
-    x̂₂ = -r / ŵ₁
-    x′²ᵢ = max(0, 1 - r * r / one_minus_share) * variance
-    σ = zero_safe_sqrt(variance)
-    x₁ = x̂₁ * σ + x̄
-    x₂ = x̂₂ * σ + x̄
-    σᵢ = zero_safe_sqrt(x′²ᵢ)
-    return x₁, x₂, x′²ᵢ, x′²ᵢ, σᵢ, σᵢ
 end
 
 @inline function component_condensate(qᵗ, qᵛ⁺, β, cᵖᵐℒ⁻¹, ∂Tˡ∂θ, θˡⁱ′², qᵗ′², σθ, σq, r)

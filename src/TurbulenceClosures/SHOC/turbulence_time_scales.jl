@@ -137,7 +137,3 @@ function compute_column_stability!(::ColumnStabilityDamping, λ, grid, closure, 
     launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_column_stability_damping!, λ, grid, closure, N², pressure, g)
     return nothing
 end
-
-#####
-##### The rate norm of a limit of a time scale, for `StratificationLimitedMomentTimeScale`
-#####

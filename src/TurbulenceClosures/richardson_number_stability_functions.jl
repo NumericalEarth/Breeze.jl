@@ -55,8 +55,8 @@ The functions are continuous, with a kink at neutral.
 Mixed integer and float arguments are promoted to a single float type.
 
 Defaults are calibrated to the Shen et al. (2022) LES library, as described in the turbulence-closure
-manual, with the paired mixing length `GradientLimitedMixingLength(ℂˢ = 0.7877315198717979, ℂⁱ = 1.777871783491512)`.
-[`TurbulentRichardsonStabilityFunction`](@ref) is the default of `TKEBasedTurbulenceClosure`.
+manual, with the paired mixing length `GradientLimitedMixingLength(ℂˢ = 0.7877315198717979, ℂⁱ = 1.777871783491512)`:
+the defaults of `TKEBasedTurbulenceClosure`.
 
 ```jldoctest
 using Breeze

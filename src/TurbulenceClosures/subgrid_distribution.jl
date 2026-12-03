@@ -2,81 +2,6 @@ using Oceananigans.Grids: znode
 using Oceananigans.Operators: Δzᶜᶜᶠ
 
 #####
-##### The time scale of the moments
-#####
-"""
-$(TYPEDEF)
-
-The time scale of the moments from the mixing length, the turbulent velocity and the static stability: `ℂᵗ` eddy
-turnover times, limited by the buoyancy period so that `τ N < ℂᴺ`.
-"""
-struct StratificationLimitedMomentTimeScale{P, FT}
-    ℂᵗ :: FT
-    ℂᴺ :: FT
-    minimum_buoyancy_frequency :: FT
-end
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return a [`StratificationLimitedMomentTimeScale`](@ref): `ℂᵗ = 1` eddy turnover, the limit `ℂᴺ = 4.5` on `τ N` and
-the exponent `p = 4` of its norm by default.
-"""
-StratificationLimitedMomentTimeScale(FT::DataType = Oceananigans.defaults.FloatType;
-                                     ℂᵗ = 1, ℂᴺ = 4.5, exponent = 4, minimum_buoyancy_frequency = 1e-4) =
-    StratificationLimitedMomentTimeScale{exponent, FT}(convert(FT, ℂᵗ), convert(FT, ℂᴺ), convert(FT, minimum_buoyancy_frequency))
-
-function Adapt.adapt_structure(to, ts::StratificationLimitedMomentTimeScale{P}) where P
-    ℂᵗ = adapt(to, ts.ℂᵗ)
-    return StratificationLimitedMomentTimeScale{P, typeof(ℂᵗ)}(ℂᵗ, adapt(to, ts.ℂᴺ), adapt(to, ts.minimum_buoyancy_frequency))
-end
-
-convert_eltype(::Type{FT}, ts::StratificationLimitedMomentTimeScale{P}) where {P, FT} =
-    StratificationLimitedMomentTimeScale{P, FT}(convert(FT, ts.ℂᵗ), convert(FT, ts.ℂᴺ), convert(FT, ts.minimum_buoyancy_frequency))
-
-Base.summary(ts::StratificationLimitedMomentTimeScale{P}) where P =
-    string("StratificationLimitedMomentTimeScale(ℂᵗ = ", prettysummary(ts.ℂᵗ), ", ℂᴺ = ", prettysummary(ts.ℂᴺ), ", p = ", P, ")")
-
-@inline function moment_time_scale(ts::StratificationLimitedMomentTimeScale{P}, ℓ, u, N²) where P
-    N²₊ = max(N², zero(N²))
-    τᵉ = ts.ℂᵗ * ℓ / u
-    τ₀ = τᵉ / sqrt(1 + τᵉ * τᵉ * N²₊)
-    Nₘᵢₙ = ts.minimum_buoyancy_frequency
-    N⁺ = N²₊ / (sqrt(N²₊ + Nₘᵢₙ * Nₘᵢₙ) + Nₘᵢₙ)
-    return τ₀ / rate_norm_factor(Val(P), τ₀ * N⁺ / ts.ℂᴺ)
-end
-
-#####
-##### Time scales of the second moments from the scalar-variance budget
-#####
-"""
-$(TYPEDEF)
-
-The time scale of the second moments from the variance budget of a scalar in local equilibrium, with the
-scalar-variance dissipation time `ℓ / (ℂᵠ 𝕊ᴰ √e)` tied to that of the TKE.
-"""
-struct DissipationTimeScale{FT, T3}
-    ℂᵠ :: FT
-    third_moment_time_scale :: T3
-end
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return a [`DissipationTimeScale`](@ref).
-"""
-DissipationTimeScale(FT::DataType = Oceananigans.defaults.FloatType; ℂᵠ = 2,
-                     third_moment_time_scale = StratificationLimitedMomentTimeScale(FT)) =
-    DissipationTimeScale(convert(FT, ℂᵠ), third_moment_time_scale)
-
-for TS in (:DissipationTimeScale,)
-    @eval begin
-        Adapt.adapt_structure(to, ts::$TS) = $TS(adapt(to, ts.ℂᵠ), adapt(to, ts.third_moment_time_scale))
-        convert_eltype(::Type{FT}, ts::$TS) where FT = $TS(convert(FT, ts.ℂᵠ), convert_eltype(FT, ts.third_moment_time_scale))
-        Base.summary(ts::$TS) = string($(string(TS)), "(ℂᵠ = ", prettysummary(ts.ℂᵠ), ", third moment: ",
-                                       summary(ts.third_moment_time_scale), ")")
-    end
-end
-
-#####
 ##### The return-to-isotropy time scale of the stability functions
 #####
 """
@@ -95,17 +20,10 @@ Base.show(io::IO, ts::ReturnToIsotropyTimeScale) = print(io, summary(ts))
 
 validate_moment_time_scale(stability_functions, time_scale) = nothing
 
-@inline function moment_time_scaleᶜᶜᶠ(i, j, k, grid, ts::DissipationTimeScale, closure, velocities, closure_fields, e, ℓ, u)
-    𝕊ᴰ = dissipation_stability_functionᶜᶜᶠ(i, j, k, grid, closure, velocities, closure_fields.N², e, closure_fields.ℓᵐ)
-    return 2 * ℓ / (ts.ℂᵠ * 𝕊ᴰ * u)
-end
-
 @inline moment_time_scaleᶜᶜᶠ(i, j, k, grid, ::ReturnToIsotropyTimeScale, closure, velocities, closure_fields, e, ℓ, u) =
     return_to_isotropy_time_scaleᶜᶜᶠ(i, j, k, grid, closure.stability_functions, closure, closure_fields, ℓ, u)
 
 @inline third_moment_time_scale(::ReturnToIsotropyTimeScale, τ, ℓ, u, N²) = τ
-@inline third_moment_time_scale(ts::DissipationTimeScale, τ, ℓ, u, N²) =
-    moment_time_scale(ts.third_moment_time_scale, ℓ, u, N²)
 
 #####
 ##### Part 1: the subgrid distribution
@@ -137,17 +55,18 @@ Adapt.@adapt_structure DoubleGaussian
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return a [`DoubleGaussian`](@ref). The defaults are the components of the calibrated TKE closure.
+Return a [`DoubleGaussian`](@ref). The defaults are the components of E3SM `shoc.F90`, those of
+[`SimplifiedHigherOrderClosure`](@ref), whose time scale needs the stability functions [`ColumnStabilityDamping`](@ref).
 """
 function DoubleGaussian(FT::DataType = Oceananigans.defaults.FloatType;
-                             time_scale = DissipationTimeScale(FT; ℂᵠ = 1.3),
+                             time_scale = ReturnToIsotropyTimeScale(),
                              second_moments = DowngradientSecondMoments(FT),
-                             third_moment = TKEBudgetThirdMoment(FT),
+                             third_moment = AlgebraicThirdMoment(FT),
                              stratification_number_bound = RationalSaturatedStratificationNumber(FT),
-                             assumed_pdf = EqualWidthDoubleGaussianPDF(FT),
-                             skewness = PolynomialSaturatedSkewness(FT; maximum_skewness = representable_skewness(assumed_pdf)),
-                             variance_transport = ScalarVarianceTransport(FT),
-                             variance_stability_functions = VarianceStabilityFunctions(FT),
+                             assumed_pdf = DoubleGaussianPDF(FT),
+                             skewness = PolynomialSaturatedSkewness(FT),
+                             variance_transport = nothing,
+                             variance_stability_functions = nothing,
                              tke_transport = nothing,
                              ℂᵐ = 1)
     variance_transport = convert_component(FT, variance_transport)
@@ -187,20 +106,11 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a [`CondensateFluxFraction`](@ref).
 """
-CondensateFluxFraction(initial_stability = DryStaticStability(); stratification = LatentStratification()) =
+CondensateFluxFraction(initial_stability = DryStaticStability(); stratification = MeanLiquidStratification()) =
     CondensateFluxFraction(initial_stability, stratification)
 
 Base.show(io::IO, f::CondensateFluxFraction) =
     print(io, "CondensateFluxFraction(", summary(f.initial_stability), stratification_summary(f.stratification), ")")
-"""
-$(TYPEDEF)
-
-The static stability of [`CondensateFluxFraction`](@ref) once the distribution exists that carries the latent part of
-the subgrid condensation, `N² = N²ᶜ + (b_qˡ - b_qᵛ) [η aʷ ∂z s̄ + (1 - η) ∂z qᶜ]`: the share `aᴺ = η aʷ` of the flux of the
-saturation excess that condenses feels the saturated stratification. The static stability and the buoyancy production
-of the TKE are then one.
-"""
-struct LatentStratification end
 """
 $(TYPEDEF)
 
@@ -209,13 +119,10 @@ the distribution's mean liquid as its condensate (the Brunt–Väisälä frequen
 """
 struct MeanLiquidStratification end
 
-Base.summary(::LatentStratification) = "LatentStratification()"
 Base.summary(::MeanLiquidStratification) = "MeanLiquidStratification()"
 
-stratification_summary(::LatentStratification) = ""
 stratification_summary(stratification) = string(", ", summary(stratification))
 
-@inline condensate_flux_stratification(::LatentStratification, N²ᵉ, N²ᵇ, bˡᵛ, Δqˡ, Δqᶜ, Δz, N²⁰) = N²ᵉ
 @inline condensate_flux_stratification(::MeanLiquidStratification, N²ᵉ, N²ᵇ, bˡᵛ, Δqˡ, Δqᶜ, Δz, N²⁰) = N²ᵇ + bˡᵛ * (Δqˡ - Δqᶜ) / Δz
 
 const CondensateFluxFractionStability = SaturationWeightedStaticStability{<:CondensateFluxFraction}
@@ -234,6 +141,26 @@ function validate_subgrid_coupling(static_stability, distribution)
     end
     return nothing
 end
+
+#####
+##### The components a scheme outside Breeze may supply, and their absence
+#####
+
+# The scalar second moments of a local diagnosis with stability functions of their own
+@inline local_scalar_second_moments(::Nothing, i, j, k, grid, closure, velocities, closure_fields, e, Δθ, Δq, Δz,
+                                    θˡⁱ′², qᵗ′², θˡⁱ′qᵗ′) = (θˡⁱ′², qᵗ′², θˡⁱ′qᵗ′)
+
+validate_variance_stability_functions(stability_functions, ::Nothing) = nothing
+
+# The transport of the scalar second moments
+scalar_variance_transport_fields(grid, ::Nothing) = NamedTuple()
+@inline transport_scalar_variances!(::Nothing, m, cl, i, j, grid, d, closure, closure_fields, g, θ, e) = nothing
+
+# A third moment with fields, an evaluation and a transport of TKE of its own
+third_moment_fields(grid, third_moment) = NamedTuple()
+diagnose_third_moment!(fields, distribution, closure_fields, closure, model, tracers, parameters) = nothing
+compute_tke_budget!(fields, distribution, closure_fields, closure, model, tracers) = nothing
+@inline tke_budget_transportᶜᶜᶜ(i, j, k, grid, distribution, fields) = zero(grid)
 
 #####
 ##### Fields
@@ -260,7 +187,7 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
                unit_variance = ZFaceField(grid), qⁱ′² = ZFaceField(grid), qⁱ′sⁱ′ = ZFaceField(grid), qᵈ′² = ZFaceField(grid),
                scalar_variance_transport_fields(grid, distribution.variance_transport)...)
     cloud = (w′² = CenterField(grid), w′³ = CenterField(grid), aᶜ = CenterField(grid), qˡ = CenterField(grid), qˡ′² = CenterField(grid),
-             w′qˡ′ = CenterField(grid), w′θᵛ′ = CenterField(grid), Bˡ = CenterField(grid),
+             w′qˡ′ = CenterField(grid), w′θᵛ′ = CenterField(grid),
              distribution_component_fields(grid)...,
              qⁱ′sⁱ′ = CenterField(grid), qᵈ′² = CenterField(grid),
              applied_flux_conversion_fields(grid, energetics)...,
@@ -575,7 +502,6 @@ end
             cl.qˡ′²[i, j, k] = qˡ′²
             cl.w′qˡ′[i, j, k] = w′qˡ′
             cl.w′θᵛ′[i, j, k] = w′θᵛ′
-            cl.Bˡ[i, j, k] = (cl.b_qᶜ[i, j, k] - cl.b_qᵛ[i, j, k]) * w′qˡ′
         end
     end
 
@@ -728,8 +654,6 @@ closure_components(closure::TKEBasedTurbulenceClosure) =
 
 rebuild_component(::Nothing, scalars, n) = nothing, n
 
-component_constructor(::Type{<:StratificationLimitedMomentTimeScale{P}}) where P =
-    (ℂᵗ, ℂᴺ, N) -> StratificationLimitedMomentTimeScale{P, typeof(ℂᵗ)}(ℂᵗ, ℂᴺ, N)
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

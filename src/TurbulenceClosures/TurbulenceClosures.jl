@@ -8,7 +8,7 @@ export TKEBasedTurbulenceClosure,
        GradientLimitedMixingLength,
        ConstantStabilityFunctions,
        RationalStabilityFunction,
-       TurbulentRichardsonStabilityFunction, neutral_wall_length_coefficient,
+       neutral_wall_length_coefficient,
        DryStaticStability,
        MoistStaticStability,
        SaturationWeightedStaticStability,
@@ -17,16 +17,15 @@ export TKEBasedTurbulenceClosure,
        BlendedMixingLength,
        ColumnStabilityDamping,
        DowngradientSecondMoments,
-       AlgebraicThirdMoment, TKEBudgetThirdMoment,
+       AlgebraicThirdMoment,
        RationalSaturatedStratificationNumber,
        PolynomialSaturatedSkewness,
-       DoubleGaussianPDF, EqualWidthDoubleGaussianPDF,
+       DoubleGaussianPDF,
        SmoothClipping,
        closure_parameters, with_parameters,
        per_column_closure, set_per_column_coefficients!, PerColumnCoefficient,
-       DoubleGaussian, ScalarVarianceTransport, CondensateFluxFraction, LatentStratification, MeanLiquidStratification,
-       StratificationLimitedMomentTimeScale, DissipationTimeScale, ReturnToIsotropyTimeScale,
-       VarianceStabilityFunctions
+       DoubleGaussian, CondensateFluxFraction, MeanLiquidStratification,
+       ReturnToIsotropyTimeScale
 
 using Adapt: Adapt, adapt
 using DocStringExtensions: TYPEDEF
@@ -247,7 +246,6 @@ include("tke_based_turbulence_closure.jl")
 include("per_column_coefficients.jl")
 include("shear.jl")
 include("richardson_number_stability_functions.jl")
-include("turbulent_richardson_stability_functions.jl")
 
 include("closure_parameters.jl")
 include("clipping.jl")
@@ -262,10 +260,7 @@ include("SHOC/assumed_pdfs.jl")
 
 include("subgrid_distribution.jl")
 include("tke_transport.jl")
-include("scalar_variance_transport.jl")
-include("variance_stability_functions.jl")
 include("applied_flux_energetics.jl")
-include("tke_budget_third_moment.jl")
 include("SHOC/simplified_higher_order_closure.jl")
 
 end # module TurbulenceClosures

@@ -53,17 +53,15 @@ constant ``κ`` = `von_karman_constant`:
 ```
 
 In a neutral surface layer, where shear production balances dissipation, the mixing length
-``ℓ = ℂˢ z`` gives the eddy viscosity ``ℂᵘ⁰ ℓ \\sqrt{e} = κ u_\\star z`` for this ``ℂˢ``. It is the
-default wall coefficient of [`TKEBasedTurbulenceClosure`](@ref), from the stability functions it
-is given.
+``ℓ = ℂˢ z`` gives the eddy viscosity ``ℂᵘ⁰ ℓ \\sqrt{e} = κ u_\\star z`` for this ``ℂˢ``.
 
 ```jldoctest
 using Breeze
 
-neutral_wall_length_coefficient(TurbulentRichardsonStabilityFunction())
+neutral_wall_length_coefficient(RationalStabilityFunction())
 
 # output
-1.299067385616381
+0.7877315198717979
 ```
 """
 function neutral_wall_length_coefficient(stability_functions; von_karman_constant = 0.4)
@@ -197,36 +195,29 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Construct a [`TKEBasedTurbulenceClosure`](@ref). The defaults are the calibrated configuration: a
-[`GradientLimitedMixingLength`](@ref), [`TurbulentRichardsonStabilityFunction`](@ref) and the [`DoubleGaussian`](@ref)
-subgrid distribution with its latent static stability.
+Construct a [`TKEBasedTurbulenceClosure`](@ref): by default a [`GradientLimitedMixingLength`](@ref) and
+[`RationalStabilityFunction`](@ref), with the [`MoistStaticStability`](@ref) and no subgrid distribution. With a
+`subgrid_distribution` the default static stability is the [`SaturationWeightedStaticStability`](@ref) of its
+[`CondensateFluxFraction`](@ref).
 
 The other keyword arguments replace coefficients by name, whichever component holds them, as
 [`with_parameters`](@ref) does; [`closure_parameters`](@ref) lists them.
 
-Without a `mixing_length`, the mixing length is a [`GradientLimitedMixingLength`](@ref) with the
-interior slope ``ℂⁱ = 1.5609936948461662`` and the wall coefficient
-``ℂˢ = 0.4 (ℂᴰ⁰ / ℂᵘ⁰³)^{1/4}`` of the neutral values of the stability functions,
-[`neutral_wall_length_coefficient`](@ref)`(stability_functions)` (1.299067385616381 for the default
-stability functions). When coefficients are given, this ``ℂˢ`` is derived after they are replaced,
-from the stability functions in the float type `FT`, so it follows replaced ``ℂᵘ⁰`` and ``ℂᴰ⁰``,
-unless ``ℂˢ`` itself is given. A `mixing_length` that is given keeps its own ``ℂˢ``.
-
 ```jldoctest
 using Breeze
 
-closure = TKEBasedTurbulenceClosure(; ℂᵘ⁰ = 0.2, ℂᴰ⁰ = 0.5)
-closure.mixing_length.ℂˢ == neutral_wall_length_coefficient(closure.stability_functions)
+closure = TKEBasedTurbulenceClosure(; ℂᵘ⁰ = 0.2)
+closure.stability_functions.ℂᵘ⁰
 
 # output
-true
+0.2
 ```
 """
 function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitTimeDiscretization(),
                                    FT = Oceananigans.defaults.FloatType;
-                                   stability_functions = TurbulentRichardsonStabilityFunction(),
-                                   mixing_length = nothing,
-                                   subgrid_distribution = DoubleGaussian(FT),
+                                   mixing_length = GradientLimitedMixingLength(ℂˢ = 0.7877315198717979, ℂⁱ = 1.777871783491512),
+                                   stability_functions = RationalStabilityFunction(),
+                                   subgrid_distribution = nothing,
                                    static_stability = default_static_stability(subgrid_distribution),
                                    minimum_tke = 1e-6,
                                    shear = GridMeanShear(),
@@ -234,8 +225,6 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
                                    negative_tke_damping_time_scale = 1minute,
                                    coefficients...) where TD
 
-    derived_wall_coefficient = isnothing(mixing_length)
-    derived_wall_coefficient && (mixing_length = default_mixing_length(stability_functions))
     shear = with_minimum_shear_squared(shear, minimum_shear_squared)
     validate_shear(shear)
 
@@ -256,24 +245,17 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
                                             convert(FT, negative_tke_damping_time_scale),
                                             subgrid_distribution)
 
-    return with_coefficients(closure, FT, derived_wall_coefficient, NamedTuple(coefficients))
+    return with_coefficients(closure, FT, NamedTuple(coefficients))
 end
 
-default_mixing_length(stability_functions) =
-    GradientLimitedMixingLength(ℂˢ = neutral_wall_length_coefficient(stability_functions), ℂⁱ = 1.5609936948461662)
+with_coefficients(closure, FT, ::NamedTuple{()}) = closure
 
-with_coefficients(closure, FT, derived_wall_coefficient, ::NamedTuple{()}) = closure
-
-# The coefficients replaced, in the closure's float type (integer counts stay integers); then the wall coefficient
-# derived from the replaced stability functions, unless the mixing length or ℂˢ was given
-function with_coefficients(closure, FT, derived_wall_coefficient, coefficients)
+# The coefficients replaced, in the closure's float type (integer counts stay integers)
+function with_coefficients(closure, FT, coefficients)
     scalars = closure_scalars(closure)
     converted = map((name, c) -> haskey(scalars, name) && scalars[name] isa Integer ? c : convert(FT, c),
                     keys(coefficients), values(coefficients))
-    closure = with_parameters(closure; NamedTuple{keys(coefficients)}(converted)...)
-    derived_wall_coefficient && !haskey(coefficients, :ℂˢ) || return closure
-    ℂˢ = convert(FT, neutral_wall_length_coefficient(closure.stability_functions))
-    return with_parameters(closure; ℂˢ)
+    return with_parameters(closure; NamedTuple{keys(coefficients)}(converted)...)
 end
 
 TKEBasedTurbulenceClosure(FT::DataType; kw...) =

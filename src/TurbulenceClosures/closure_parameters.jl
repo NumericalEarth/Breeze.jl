@@ -46,14 +46,6 @@ end
 component_scalar_names(::Val, name) = ()
 @inline rebuild_component(choice::Val, scalars, n) = choice, n
 
-@inline component_scalars(sf::TurbulentRichardsonStabilityFunction) = stability_coefficients(sf)
-component_scalar_names(::TurbulentRichardsonStabilityFunction, name) = TURBULENT_RICHARDSON_COEFFICIENTS
-@inline function rebuild_component(::TurbulentRichardsonStabilityFunction, scalars, n)
-    m = length(TURBULENT_RICHARDSON_COEFFICIENTS)
-    return TurbulentRichardsonStabilityFunction(ntuple(i -> scalars[n + i - 1], Val(m))...), n + m
-end
-@inline map_scalars(f, sf::TurbulentRichardsonStabilityFunction) = TurbulentRichardsonStabilityFunction(map(f, stability_coefficients(sf))...)
-
 convert_eltype(::Type{FT}, component::AbstractSubgridDistributionComponent) where FT =
     map_scalars(scalar -> convert(FT, scalar), component)
 
