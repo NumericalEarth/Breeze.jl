@@ -8,6 +8,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using Breeze.AtmosphereModels: scalar_tendencies_in_update_state
 using Breeze.CompressibleEquations: seed_time_averaged_velocities!
 using Oceananigans
 using Oceananigans.BoundaryConditions: fill_halo_regions!
@@ -117,10 +118,13 @@ end
             seed_time_averaged_velocities!(model.timestepper.substepper, model)
         end
 
+        # A stepper that builds the tracer tendencies after each acoustic loop leaves them out of `update_state!`
+        pre_loop_tracer_tendencies = scalar_tendencies_in_update_state(model.timestepper)
+
         update_state!(model)
         @test seam_flux_mismatch(u, v, ρu, ρv, ρᵈ) ≤ rounding
         @test uniform_fraction_tendency(Gⁿ.ρθ, Gⁿ.ρᵈ, θ₀, flux_divergence_scale) ≤ rounding
-        @test uniform_fraction_tendency(Gⁿ.c, Gⁿ.ρᵈ, c₀, flux_divergence_scale) ≤ rounding
+        pre_loop_tracer_tendencies && @test uniform_fraction_tendency(Gⁿ.c, Gⁿ.ρᵈ, c₀, flux_divergence_scale) ≤ rounding
 
         for _ in 1:5
             time_step!(model, Δt)
@@ -131,9 +135,12 @@ end
 
         if time_discretization isa SplitExplicitTimeDiscretization
             @test seam_flux_mismatch(time_averaged_momentum(model)...) ≤ rounding
-        else
-            # The time-averaged velocities of the acoustic loop divide the mean momentum by the density at
-            # the entry of a stage, so they keep a mass fraction uniform to the change of the density over it
+        end
+
+        # Tracer tendencies built before the acoustic loop divide the mean momentum by the density at the entry
+        # of a stage, so they keep a mass fraction uniform only to the change of the density over it. Those of
+        # the explicit stepper, and those built after the loop with its own mass flux, keep it uniform.
+        if time_discretization isa ExplicitTimeStepping || !pre_loop_tracer_tendencies
             @test uniform_fraction_error(ρc, ρᵈ, c₀) ≤ rounding
         end
     finally
