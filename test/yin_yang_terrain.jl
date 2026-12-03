@@ -94,6 +94,46 @@ end
         end
     end
 
+    @testset "Halo terrain is the other panel's owned terrain, interpolated as fields are" begin
+        Nφ, Nz = 24, 8
+        z = TerrainFollowingVerticalDiscretization(collect(range(0, 30kilometers, length=Nz+1));
+                                                  formulation=SLEVEDecay(flat_fraction=0.5, decay_scale=10))
+        yy = YinYangGrid(CPU(), Float64; size=(3Nφ, Nφ, Nz), z, halo=(4, 4, 3))
+
+        # Heights on each panel's parent layout, with garbage in the halos, which must be ignored
+        heights = map(1:2) do r
+            panel = getregion(yy, r)
+            Hx, Hy = halo_size(panel)[1:2]
+            parent_heights = fill(1e4, size(panel, 1) + 2Hx, size(panel, 2) + 2Hy)
+            for j in 1:size(panel, 2), i in 1:size(panel, 1)
+                parent_heights[i + Hx, j + Hy] = mountain(panel.λᶜᶜᵃ[i, j], panel.φᶜᶜᵃ[i, j])
+            end
+            parent_heights
+        end
+        materialize_terrain_with_halos!(yy, heights)
+
+        # The reference: the owned heights in a field whose halos the Yin-Yang interpolation fills
+        reference = Field{Center, Center, Nothing}(yy)
+        for r in 1:2
+            panel = getregion(yy, r)
+            interior(getregion(reference, r)) .= [mountain(panel.λᶜᶜᵃ[i, j], panel.φᶜᶜᵃ[i, j]) for i in 1:size(panel, 1), j in 1:size(panel, 2)]
+        end
+        invoke(fill_halo_regions!, Tuple{MultiRegion.YinYangField}, reference)
+
+        table = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(yy), Center(), Center())
+        @test length(table) > 0
+        for r in 1:2
+            panel = getregion(yy, r)
+            h = panel.z.formulation.h
+            href = getregion(reference, r)
+            Nx, Ny = size(panel, 1), size(panel, 2)
+            @test all(h[i, j, 1] == href[i, j, 1] for i in 1:Nx, j in 1:Ny)   # owned heights unchanged
+            receivers = zip(table.receivers.i, table.receivers.j)
+            @test all(h[i, j, 1] == href[i, j, 1] for (i, j) in receivers)      # halo heights are the neighbour interpolation
+            @test maximum(h[i, j, 1] for (i, j) in receivers) < 1e4             # none of the halo garbage survives
+        end
+    end
+
     @testset "SLEVE coordinate matches ClimaCore's SLEVEAdaption formula" begin
         ηₕ, s, Lz, Nz = 0.5, 10.0, 30kilometers, 12
         sleve_grid = terrain_yin_yang_grid(; Nz, Lz, formulation=SLEVEDecay(flat_fraction=ηₕ, decay_scale=s))
