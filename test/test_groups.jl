@@ -130,6 +130,7 @@ const TEST_GROUPS = Dict(
         "reactant/moisture_initialization",
         "reactant/p3_microphysics",
         "reactant/radiation_schedule",
+        "reactant/split_explicit_traced_time_step",
         "reactant/surface_flux_time_series",
         "reactant/tke_closure_gradient",
         "reactant/unit",

@@ -27,7 +27,7 @@ using Breeze.AtmosphereModels:
     tracer_specific_to_density!
 
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
-                                     compute_transport_density_tendency!
+                                     compute_transport_density_tendency!, scalar_state_dry_density
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics
 
 const TerrainCompressibleAcousticModel =
@@ -276,12 +276,14 @@ cache_transport_density_tendency!(::PostLoopScalarTendencies, substepper, model)
 
 # After the post-loop build: freeze the transport velocity it used, and evaluate the divergence of
 # its mass flux, which is paired with the tendencies just built when they predict the next
-# stage's (`moisture_forcing`).
+# stage's (`moisture_forcing`). The loop has recovered the stage-end continuity density, so the dry
+# share is formed from the stage-entry dry density the tendencies were built from.
 function cache_post_loop_transport!(model)
     substepper = model.timestepper.substepper
     w_cache = substepper.time_averaged_vertical_velocity_cache
     copyto!(parent(w_cache), parent(transport_velocities(model).w))
-    compute_transport_density_tendency!(substepper, model, transport_velocities(model))
+    compute_transport_density_tendency!(substepper, model, transport_velocities(model),
+                                        scalar_state_dry_density(model))
     return nothing
 end
 

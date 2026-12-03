@@ -933,15 +933,36 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Compute the dry air's share, `ρᵈ / ρ`, of the divergence of the mass flux `ρ 𝐮` that the
 moisture tendencies were built with, where `velocities` are their transport velocities: the dry
 density tendency that the dilution part of the moisture content ramps with (Section 3b). Call
-this whenever the moisture tendencies are built, with the velocities they were built with.
+this whenever the moisture tendencies are built, with the velocities they were built with, and
+with `ρᵈ` the dry density of the state they were built from: after the acoustic loop has
+recovered the stage-end continuity density, that is [`scalar_state_dry_density`](@ref).
 """
-function compute_transport_density_tendency!(substepper::AcousticSubstepper, model, velocities)
+function compute_transport_density_tendency!(substepper::AcousticSubstepper, model, velocities,
+                                             ρᵈ=model.dynamics.dry_density)
     grid = model.grid
     launch!(architecture(grid), grid, :xyz, _compute_transport_density_tendency!,
             substepper.transport_density_tendency, grid,
-            model.dynamics.dry_density, model.dynamics.total_density, velocities.u, velocities.v, velocities.w)
+            ρᵈ, model.dynamics.total_density, velocities.u, velocities.v, velocities.w)
     return nothing
 end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the dry density of the state the scalars hold, `ρ - Σρˣ`: the total density, diagnosed
+at stage entry, less the water densities. Between the acoustic loop's recovery of the stage-end
+continuity density and the scalars' update, this is the stage-entry dry density, which the
+scalar tendencies built then pair with. The stage-end `ρᵈ` would make the dry share of their mass
+flux `ρᵈ⁺ / ρᵈ⁻` times too large, so the dilution no longer cancels the compression of moisture
+that moves with the air.
+"""
+scalar_state_dry_density(model) =
+    KernelFunctionOperation{Center, Center, Center}(total_less_water_density, model.grid,
+                                                    model.dynamics.total_density, model.microphysics,
+                                                    model.moisture_density, model.microphysical_fields)
+
+@inline total_less_water_density(i, j, k, grid, ρ, microphysics, moisture_density, microphysical_fields) =
+    @inbounds ρ[i, j, k] - total_condensate_density(i, j, k, microphysics, moisture_density, microphysical_fields)
 
 @kernel function _compute_transport_density_tendency!(Gᵗρᵈ, grid, ρᵈ, ρ, u, v, w)
     i, j, k = @index(Global, NTuple)
@@ -972,7 +993,7 @@ function compute_acoustic_substeps(Δx_min::Number, Δt, thermodynamic_constants
     γᵈ   = cᵖᵈ / (cᵖᵈ - Rᵈ)
     cᵃᶜ  = sqrt(γᵈ * Rᵈ * FT(300))
 
-    return max(1, ceil(Int, abs(FT(Δt)) * cᵃᶜ / (acoustic_cfl * Δx_min)))
+    return max(1, ceil(Int, abs(Δt) * cᵃᶜ / (acoustic_cfl * Δx_min)))
 end
 
 compute_acoustic_substeps(grid, Δt, thermodynamic_constants, acoustic_cfl) =
@@ -1311,7 +1332,7 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
     FT   = eltype(grid)
     g    = convert(FT, model.thermodynamic_constants.gravitational_acceleration)
     Gⁿρw = model.timestepper.Gⁿ.ρw
-    direction = convert(FT, sign(Δτ))
+    direction = sign(kernel_time_step(arch, grid, Δτ))
 
     ref = model.dynamics.reference_state
 
@@ -2139,7 +2160,7 @@ function apply_divergence_damping!(damping::ThermalDivergenceDamping, substepper
             substepper.density_potential_temperature_perturbation,
             substepper.previous_density_potential_temperature_perturbation,
             substepper.linearization_potential_temperature,
-            grid, convert(FT, Δτ), x_damping_scale, y_damping_scale)
+            grid, kernel_time_step(arch, grid, Δτ), x_damping_scale, y_damping_scale)
 
     return nothing
 end
@@ -2316,7 +2337,7 @@ function finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ_outer)
     grid = model.grid
     arch = architecture(grid)
     FT   = eltype(grid)
-    inv_Nτ = one(FT) / FT(Nτ)
+    inv_Nτ = one(FT) / Nτ
     ωˢ⁻ = 1 - substepper.forward_weight
 
     # `model.dynamics.dry_density` and `model.momentum.*` are still the
@@ -2832,7 +2853,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # Substep count Nτ and size Δτ for this stage, which covers β·Δt (β = dᵢ of the outer tableau;
     # 1/3, 1/2, 1 under WS-RK3). The distribution decides how to split: ProportionalSubsteps fits
     # ⌈β·N⌉ substeps to each stage's interval; ConstantSubstepSize/MonolithicFirstStage share Δτ ≈ Δt/N.
-    Δt_FT = FT(Δt)
+    Δt_FT = kernel_time_step(arch, grid, Δt)
     Nτ, Δτ = stage_substep_count_and_size(substepper.substep_distribution, β_stage, Δt_FT,
                                           substepper.minimum_horizontal_spacing, constants,
                                           substepper.acoustic_cfl, substepper.substeps)
@@ -2901,7 +2922,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # prognostic state dispatch correctly in `getbc` (see #717).
     fill_halo_regions!((model.dynamics.dry_density, ρᵡ), boundary_condition_args(model)...)
     fill_halo_regions!(model.momentum, boundary_condition_args(model)...)
-    AtmosphereModels.compute_velocities!(model)
+    AtmosphereModels.compute_velocities!(model; fill_momentum = false) # momentum filled just above
 
     return nothing
 end
