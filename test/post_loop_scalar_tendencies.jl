@@ -640,7 +640,16 @@ end
 # The moist bubble of the positivity tests (multirate_infinitesimal_step.jl,
 # bulk_microphysics_positivity.jl), carried by a 20 m s⁻¹ wind: bounded advection of every
 # scalar, no repair of negative densities, and strong-stability-preserving coefficients.
-function advected_cloud_extrema(microphysics; coefficients = :SSPMIS43, structured = true, Δt = 10, Nt = 120)
+#
+# The bounded scheme keeps a scalar non-negative over a forward-Euler step whose Courant numbers
+# add up to no more than 5/18, and the longest forward-Euler step of a coefficient set is Δt / C.
+# So the time step is the one whose forward-Euler steps are `forward_euler_step` long: with the
+# wind reaching 25 m s⁻¹ and rain falling through downdrafts at 11 m s⁻¹, 4 s is a Courant number
+# of 0.25. With Δt = 10 s for every set, the forward-Euler steps of `:ConvexLinearMIS4` are 7.7 s
+# long, a Courant number of 0.48, and advection and sedimentation alone leave rain negative in the
+# one-moment scheme, at -1e-4 times its maximum, before any sink is budgeted.
+function advected_cloud_extrema(microphysics; coefficients = :SSPMIS43, structured = true,
+                                forward_euler_step = 4, duration = 1200)
     FT = Float64
     grid = RectilinearGrid(default_arch, FT; size = (32, 24), halo = (5, 5),
                            x = (-10e3, 10e3), z = (0, 12e3), topology = (Periodic, Flat, Bounded))
@@ -664,7 +673,9 @@ function advected_cloud_extrema(microphysics; coefficients = :SSPMIS43, structur
     minima = Dict(name => Inf for name in names)
     maxima = Dict(name => -Inf for name in names)
 
-    for _ in 1:Nt
+    Δt = forward_euler_step * model.timestepper.tableau.strong_stability_coefficient
+
+    for _ in 1:ceil(Int, duration / Δt)
         time_step!(model, Δt)
         for name in names
             minima[name] = min(minima[name], minimum(prognostics[name]))
