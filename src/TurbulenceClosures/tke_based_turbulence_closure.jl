@@ -356,7 +356,9 @@ function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, trace
     ℓˢᶜ = CenterField(grid)
     Lᵉ = CenterField(grid)
 
-    tracer_diffusivities = NamedTuple(name => name === TKE_NAME ? Kᵉ : Kᶜ for name in tracer_names)
+    stratification = latent_stratification(closure_static_stability(closure))
+    tracer_diffusivities = NamedTuple(name => name === TKE_NAME ? Kᵉ : tracer_diffusivity_field(stratification, closure, name, Kᶜ)
+                                      for name in tracer_names)
     implicit_linear_coefficients = NamedTuple(name => name === TKE_NAME ? Lᵉ : ZeroField() for name in tracer_names)
     subgrid_cloud = build_subgrid_cloud_fields(grid, subgrid_distribution(closure), closure_static_stability(closure), tracer_names)
 
@@ -370,6 +372,11 @@ subgrid_distribution(closure::TKEBasedTurbulenceClosure) = closure.subgrid_distr
 subgrid_distribution(closure::TKEClosureArray) = first(closure).subgrid_distribution
 closure_static_stability(closure::TKEBasedTurbulenceClosure) = closure.static_stability
 closure_static_stability(closure::TKEClosureArray) = first(closure).static_stability
+
+# The diffusivity of the solve of the scalar `name`: Kᶜ, unless the stratification of the latent correction transports
+# that scalar itself (`transport_distributed_water!`)
+tracer_diffusivity_field(stratification, closure, name, Kᶜ) = Kᶜ
+
 closure_stability_functions(closure::TKEBasedTurbulenceClosure) = closure.stability_functions
 closure_stability_functions(closure::TKEClosureArray) = first(closure).stability_functions
 closure_mixing_length(closure::TKEBasedTurbulenceClosure) = closure.mixing_length

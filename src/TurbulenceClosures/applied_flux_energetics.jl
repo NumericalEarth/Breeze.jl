@@ -604,6 +604,7 @@ end
 @kernel function _correct_tke_to_solved_conversions!(ρe, cl, grid, closure, s, Kᶜ, Kᵘ, u, v, Lᵉ, Δt, X, injected, solved_first)
     i, j, k = @index(Global, NTuple)
     Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
+    Wᵗ = distributed_water_transport_work(latent_stratification(getclosure(i, j, closure).static_stability), cl, i, j, k)
     @inbounds begin
         ρᵢ = s.ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
@@ -616,7 +617,7 @@ end
         Bᵉ = explicit_buoyancy_conversion(cl, i, j, k, B, injected)
         given = Pᵉ + Pⁱ + Bᵉ + Bⁱ - cl.ωᴮ[i, j, k] * e
         stage_state = stage_state_conversion(cl, i, j, k, injected)
-        converted = Pᵖ + Dᵘ + Bᵖ + Bᴸⁱ + stage_state
+        converted = with_transport_work(Pᵖ + Dᵘ + Bᵖ + Bᴸⁱ + stage_state, Wᵗ)
         ε = (-Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e
         cl.Pᵖ[i, j, k] = Pᵖ + Dᵘ
         cl.Bᵖ[i, j, k] = Bᵖ
@@ -633,7 +634,8 @@ end
         # again, and the internal energy pays what the TKE did not, Bⁱ⁻ - B⁻ ≥ 0
         B⁻ = ifelse(injected, Bᵖ + Bᴸⁱ - Bⁱ, zero(e))
         unpaid = ifelse(injected, cl.Bⁱ⁻[i, j, k] - B⁻, zero(e))
-        net = net_stage_conversion(X, i, j, k, converted, given, Pᵖ + Dᵘ - Pⁱ + Bᵖ + Bᴸⁱ - Bⁱ + cl.ωᴮ[i, j, k] * e) - B⁻
+        net = net_stage_conversion(X, i, j, k, converted, given,
+                                   with_transport_work(Pᵖ + Dᵘ - Pⁱ + Bᵖ + Bᴸⁱ - Bⁱ + cl.ωᴮ[i, j, k] * e, Wᵗ)) - B⁻
         # Solved first, the TKE keeps what it took of the conversions of the start of the stage; the internal energy
         # takes their difference from the conversions of the solves, net - Bⁱ⁻
         unpaid = ifelse(solved_first, cl.Bⁱ⁻[i, j, k] - net, unpaid)
@@ -654,8 +656,20 @@ end
     @inbounds ρθ[i, j, k] += cl.after_solves_ρθ[i, j, k]
 end
 
+# The vertical transport of the distributed water qʷ = qᵛ + qᶜˡ by a stratification that transports it itself, in
+# place of the downgradient fluxes of vapor and cloud liquid of the solves (see `tracer_diffusivity_field`), from the
+# state the solves produced; `nothing` for a stratification that does not
+transport_distributed_water!(stratification, closure_fields, closure, model, Δt) = nothing
+
+# The work of that transport beyond the work of the downgradient fluxes of the solved state, in a cell
+@inline distributed_water_transport_work(stratification, cl, i, j, k) = nothing
+
+@inline with_transport_work(conversion, ::Nothing) = conversion
+@inline with_transport_work(conversion, work) = conversion + work
+
 function AtmosphereModels.closure_after_implicit_solves!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
                                                           closure::FlavorOfTKEClosure, model, Δt)
+    transport_distributed_water!(latent_stratification(closure_static_stability(closure)), closure_fields, closure, model, Δt)
     implicit_stage(closure, model) || return nothing
     grid = model.grid
     cl = closure_fields.subgrid_cloud.cloud
