@@ -11,7 +11,6 @@ using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_diverg
 using Breeze.RoundingTreatments: rounding_error
 
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
-using Oceananigans.Fields: compute!
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ, FluxFormAdvection, WENO, BoundsPreservation
 using Oceananigans.Grids: Center
@@ -2220,8 +2219,8 @@ function AtmosphereModels.correct_acoustic_state!(ts::MultirateInfinitesimalStep
     fixer.last_callsite[] = callsite
     after_loop || return nothing
 
-    foreach(compute!, budgets.mean)
-    foreach(compute!, budgets.after)
+    AtmosphereModels.compute_owned_integrals!(budgets.mean, model.grid)
+    AtmosphereModels.compute_owned_integrals!(budgets.after, model.grid)
     interval = ts.tableau.d[ts.stage[]] * ts.current_Δt[]
     AtmosphereModels.return_acoustic_seam_mass!(fixer, model, contents, budgets.mean, budgets.after, interval)
 

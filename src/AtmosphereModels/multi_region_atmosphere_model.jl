@@ -5,7 +5,7 @@
 using Breeze.Utils: @regional
 using Oceananigans: prognostic_fields
 using Oceananigans.AbstractOperations: Integral
-using Oceananigans.Fields: compute!
+using Oceananigans.Architectures: CPU, on_architecture
 using Oceananigans.MultiRegion: MultiRegion, ImmersedMultiRegionGrid, MultiRegionGrids
 using Oceananigans.Operators: div_xyᶜᶜᶜ
 using Oceananigans.Utils: Utils, @apply_regionally, regions
@@ -66,9 +66,9 @@ MultiRegion.YinYangConservationFixer(model::AtmosphereModel) = ConservationFixer
 
 struct ConservationFixer{D, E, C, A, I, L}
     densities :: D            # name => the density ρc of each prognostic scalar at the callsite, the tracers as total density × mass fraction
-    seam_budgets :: E         # name => ∫ ∇ʰ·F dV, the seam budget E of the horizontal fluxes F of the tendency of ρc
-    positive_contents :: C    # name => ∫ max(0, ρc) dV, the content C⁺
-    acoustic_budgets :: A     # (; entry, after, mean) seam budgets of the acoustic loop (see `acoustic_divergences`), `nothing` without one
+    seam_budgets :: E         # OwnedIntegrals of ∇ʰ·F of every density, in the order of `densities`: the seam budgets E
+    positive_contents :: C    # OwnedIntegrals of max(0, ρc) of every density, in the order of `densities`: the contents C⁺
+    acoustic_budgets :: A     # (; entry, after, mean) OwnedIntegrals of the acoustic loop's flux divergences (see `acoustic_divergences`), `nothing` without one
     corrected_iteration :: I  # the iteration whose third stage the acoustic correction last completed
     last_callsite :: L        # the (iteration, stage) of the last call, which tells a stage's second call from its first
 end
@@ -111,15 +111,23 @@ function ConservationFixer(model::AtmosphereModel)
     grid = model.grid
     names = (:ρᵈ, closure_scalar_names(model)...)
     densities = NamedTuple{names}(map(name -> scalar_density(model, name), names))
-    seam_budgets = NamedTuple{names}(map(name -> owned_integral(flux_divergence(model, name)), names))
-    positive_parts = map(ρc -> KernelFunctionOperation{Center, Center, Center}(positive_part, grid, ρc), densities)
-    positive_contents = map(owned_integral, positive_parts)
-    acoustic_budgets = acoustic_seam_budgets(acoustic_divergences(model))
+    seam_budgets = OwnedIntegrals(grid, map(name -> flux_divergence(model, name), names))
+    positive_parts = map(ρc -> KernelFunctionOperation{Center, Center, Center}(positive_part, grid, ρc), values(densities))
+    positive_contents = OwnedIntegrals(grid, positive_parts)
+    acoustic_budgets = acoustic_seam_budgets(grid, acoustic_divergences(model))
     return ConservationFixer(densities, seam_budgets, positive_contents, acoustic_budgets, Ref(0), Ref((-1, -1)))
 end
 
-acoustic_seam_budgets(::Nothing) = nothing
-acoustic_seam_budgets(divergences) = map(fluxes -> map(owned_integral, fluxes), divergences)
+acoustic_seam_budgets(grid, ::Nothing) = nothing
+acoustic_seam_budgets(grid, divergences) = map(fluxes -> OwnedIntegrals(grid, fluxes), divergences)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the seam budget `E` of every density of `fixer` from its last call, by name, read from the device.
+"""
+seam_budget_values(fixer::ConservationFixer) =
+    NamedTuple{keys(fixer.densities)}(Tuple(on_architecture(CPU(), fixer.seam_budgets.sums)[1, 1, :, 1]))
 
 @inline positive_part(i, j, k, grid, ρc) = @inbounds max(0, ρc[i, j, k])
 
@@ -167,40 +175,47 @@ acoustic_divergences(model) = nothing
 ##### The corrections
 #####
 
-# A density without a positive part is left alone
-removal_rate(∫f, C⁺) = ifelse(C⁺ > 0, owned_integral_value(∫f) / C⁺, zero(C⁺))
+# A density without a positive part is left alone. The integrals are those of `OwnedIntegrals`, on the device:
+# `n` is the position of the budget among the integrals `E` and `m` that of the density's content among `C`
+@inline function removal_rate(E, n, C, m)
+    C⁺ = owned_sum(C, m)
+    return ifelse(C⁺ > 0, owned_sum(E, n) / C⁺, zero(C⁺))
+end
 
 # The tendency of ρc gains back the seam budget E, in proportion to the positive part of ρc
-@kernel function _correct_tendency!(G, ρc, r)
+@kernel function _correct_tendency!(G, ρc, E, C, n)
     i, j, k = @index(Global, NTuple)
+    r = convert(eltype(G), removal_rate(E, n, C, n))
     @inbounds G[i, j, k] += r * max(0, ρc[i, j, k])
 end
 
-# The state after the third stage gains back the mass Δt E that the acoustic loop moved through the seam, where
-# E = mean − entry is the budget of the flux of the mean momentum perturbation
-@kernel function _correct_density!(ρc, a)
+# The state gains back the mass `interval` E that the acoustic loop moved through the seam, where E is the
+# budget of the flux of the mean momentum perturbation, `mean` less `before`
+@kernel function _correct_density!(ρc, mean, before, C, n, m, interval)
     i, j, k = @index(Global, NTuple)
+    a = convert(eltype(ρc), interval * (removal_rate(mean, n, C, m) - removal_rate(before, n, C, m)))
     @inbounds ρc[i, j, k] += a * max(0, ρc[i, j, k])
 end
 
 # At the `TracerTendencyCallsite` of every stage, the tendencies about to be integrated have just been computed
 # from the current state, so the fixer evaluates their fluxes from the same state and corrects them. The state
 # of the acoustic loop is corrected afterwards, from the budget of the uncorrected state, and the entry
-# divergences of its third stage are recorded last, from the state that stage starts from.
+# divergences of its third stage are recorded last, from the state that stage starts from. The integrals stay
+# on the device, where the kernels of the corrections read them.
 function (fixer::ConservationFixer)(model)
     grid = model.grid
     arch = architecture(grid)
-    foreach(compute!, fixer.seam_budgets)
-    foreach(compute!, fixer.positive_contents)
-    contents = map(owned_integral_value, fixer.positive_contents)
+    compute_owned_integrals!(fixer.seam_budgets, grid)
+    compute_owned_integrals!(fixer.positive_contents, grid)
+    E = fixer.seam_budgets.sums
+    C = fixer.positive_contents.sums
     Gⁿ = model.timestepper.Gⁿ
 
-    for name in keys(fixer.densities)
-        r = removal_rate(fixer.seam_budgets[name], contents[name])
-        @apply_regionally launch!(arch, grid, :xyz, _correct_tendency!, Gⁿ[name], fixer.densities[name], r)
+    for (n, name) in enumerate(keys(fixer.densities))
+        @apply_regionally launch!(arch, grid, :xyz, _correct_tendency!, Gⁿ[name], fixer.densities[name], E, C, n)
     end
 
-    correct_acoustic_state!(fixer, model, contents, fixer.acoustic_budgets)
+    correct_acoustic_state!(fixer, model, C, fixer.acoustic_budgets)
     return nothing
 end
 
@@ -218,18 +233,19 @@ function correct_acoustic_state!(timestepper, fixer, model, contents, budgets)
 
     if correcting(fixer, clock)
         fixer.corrected_iteration[] = clock.iteration
-        foreach(compute!, budgets.mean)
+        compute_owned_integrals!(budgets.mean, model.grid)
         return_acoustic_seam_mass!(fixer, model, contents, budgets.mean, budgets.entry, clock.last_Δt)
     end
 
-    clock.stage == 3 && foreach(compute!, budgets.entry)
+    clock.stage == 3 && compute_owned_integrals!(budgets.entry, model.grid)
 
     return nothing
 end
 
 # The dry density and the thermodynamic density, the densities the acoustic loop moves, gain back the mass
 # that the flux of the momentum perturbation carried through the seam over `interval`: its budget is that of
-# the flux of the mean momentum less that of the momentum the stage was entered with (`before`)
+# the flux of the mean momentum less that of the momentum the stage was entered with (`before`). `contents`
+# are the sums of the fixer's `positive_contents`.
 function return_acoustic_seam_mass!(fixer, model, contents, mean, before, interval)
     grid = model.grid
     arch = architecture(grid)
@@ -237,9 +253,9 @@ function return_acoustic_seam_mass!(fixer, model, contents, mean, before, interv
     interval = convert(eltype(grid), interval)
 
     for (n, name) in enumerate(names)
-        C⁺ = contents[name]
-        a = interval * (removal_rate(mean[n], C⁺) - removal_rate(before[n], C⁺))
-        @apply_regionally launch!(arch, grid, :xyz, _correct_density!, fixer.densities[name], a)
+        m = findfirst(==(name), keys(fixer.densities))
+        @apply_regionally launch!(arch, grid, :xyz, _correct_density!, fixer.densities[name],
+                                  mean.sums, before.sums, contents, n, m, interval)
         # The rest of the step reads these densities across the region boundaries
         fill_halo_regions!(fixer.densities[name])
     end
