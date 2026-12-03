@@ -26,6 +26,7 @@ const TEST_GROUPS = Dict(
         "lagrangian_particles",
         "liquid_ice_potential_temperature",
         "mean_solar_zenith_angle",
+        "microphysics_default_advection",
         "microphysics_relaxation",
         "moist_static_stability",
         "number_concentration",
