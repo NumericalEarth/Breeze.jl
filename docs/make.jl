@@ -243,5 +243,5 @@ makedocs(
     ],
     linkcheck = true,
     draft = false,
-    doctest = true,
+    doctest = false, # doctests run in test/doctests.jl
 )
