@@ -1,8 +1,8 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 #####
-##### The calibrated configurations of TKEBasedTurbulenceClosure: the defaults (the updated TKE closure) and
-##### SimplifiedHigherOrderClosure, with P3 condensing from the closure's distribution
+##### The configurations of TKEBasedTurbulenceClosure: its defaults and SimplifiedHigherOrderClosure, with P3
+##### condensing from the closure's distribution
 #####
 
 using Breeze
@@ -31,20 +31,24 @@ function trade_cumulus_column(closure; FT = Float64, processes = AllProcesses())
     return model
 end
 
-@testset "The constructors' defaults are the calibrated configurations" begin
+@testset "The constructors' defaults" begin
     closure = TKEBasedTurbulenceClosure()
-    d = closure.subgrid_distribution
     @test closure.mixing_length isa GradientLimitedMixingLength
-    @test closure.stability_functions isa TurbulentRichardsonStabilityFunction
-    @test closure.static_stability isa SaturationWeightedStaticStability
-    @test closure.static_stability.fraction.stratification isa LatentStratification
-    @test d isa DoubleGaussian
-    @test d.time_scale isa DissipationTimeScale
-    @test d.third_moment isa TKEBudgetThirdMoment
-    @test d.assumed_pdf isa EqualWidthDoubleGaussianPDF
-    @test d.variance_transport isa ScalarVarianceTransport
-    @test d.variance_stability_functions isa VarianceStabilityFunctions
+    @test closure.stability_functions isa RationalStabilityFunction
+    @test closure.static_stability isa MoistStaticStability
+    @test isnothing(closure.subgrid_distribution)
     @test !(closure isa SimplifiedHigherOrderClosure)
+
+    # A distribution brings the saturation-weighted static stability of its condensate flux fraction, and its defaults
+    # are the components of SHOC
+    d = DoubleGaussian()
+    @test TKEBasedTurbulenceClosure(; subgrid_distribution = d, stability_functions = ColumnStabilityDamping()).static_stability isa
+          SaturationWeightedStaticStability
+    @test d.time_scale isa ReturnToIsotropyTimeScale
+    @test d.third_moment isa AlgebraicThirdMoment
+    @test d.assumed_pdf isa DoubleGaussianPDF
+    @test isnothing(d.variance_transport) && isnothing(d.variance_stability_functions) && isnothing(d.tke_transport)
+    @test CondensateFluxFraction().stratification isa MeanLiquidStratification
     @test isbits(closure)
 
     shoc = SimplifiedHigherOrderClosure()
@@ -79,7 +83,7 @@ end
     @test startswith(sprint(show, closure), "TKEBasedTurbulenceClosure{VerticallyImplicitTimeDiscretization}")
 end
 
-# One short column of each calibrated configuration: finite, realizable, and the same as when it was calibrated
+# One short column of each configuration: finite, realizable, and the same as when it was calibrated
 # Σ e (m² s⁻²), the largest cloud fraction and Σ ρqᶜˡ (kg m⁻³) after 20 minutes, with the P3 vapor limited by the
 # vapor and activation a channel of the implicit liquid relaxation (#1243); at the calibrated commit they were
 # (2.825995495882156, 0.0041570081060038, 1.5924532691005748e-7), (0.9032918412584622, 9.494176956646707e-9,
@@ -93,12 +97,10 @@ end
 # 1.452924043674938e-8, 5.50401985614727e-8) and (2.724469853476356, 5.856246115740249e-6, 5.6039271275999777e-8); at
 # Δt = 3 s they are (2.8209807258378303, 0.004201932958974916, 1.0908744678021714e-7), (0.8918802419719336,
 # 4.759229398053393e-9, 4.8270203103358266e-8) and (2.661983793147742, 1.821442052351371e-6, 4.8788687198535176e-8)
-const REGRESSION = Dict("TKEBasedTurbulenceClosure" => (2.8253869543745647, 0.0025427702820857946, 7.44509001878309e-8),
-                        "SimplifiedHigherOrderClosure" => (0.9140898212065207, 1.0350123369493408e-8, 5.3853678163244395e-8),
+const REGRESSION = Dict("SimplifiedHigherOrderClosure" => (0.9140898212065207, 1.0350123369493408e-8, 5.3853678163244395e-8),
                         "SimplifiedHigherOrderClosure with ℂᴾ = 1" => (2.6969522241754125, 3.0708513342878036e-6, 5.4701786625262e-8))
 
-configurations = (("TKEBasedTurbulenceClosure", TKEBasedTurbulenceClosure(), AllProcesses()),
-                  ("SimplifiedHigherOrderClosure", SimplifiedHigherOrderClosure(), Breeze.Microphysics.PredictedParticleProperties.CloudCondensationOnly()),
+configurations = (("SimplifiedHigherOrderClosure", SimplifiedHigherOrderClosure(), Breeze.Microphysics.PredictedParticleProperties.CloudCondensationOnly()),
                   ("SimplifiedHigherOrderClosure with ℂᴾ = 1", with_parameters(SimplifiedHigherOrderClosure(); ℂᴾ = 1.0),
                    Breeze.Microphysics.PredictedParticleProperties.CloudCondensationOnly()))
 
@@ -118,4 +120,50 @@ configurations = (("TKEBasedTurbulenceClosure", TKEBasedTurbulenceClosure(), All
     @test all(≥(0), column_values(model.closure_fields.Kᶜ))
     regression = (sum(e), maximum(column_values(cloud.aᶜ)), sum(column_values(model.microphysical_fields.ρqᶜˡ)))
     @test all(isapprox.(regression, REGRESSION[label]; rtol = 1e-6))
+end
+
+#####
+##### The transport of TKE by a velocity of the distribution's `tke_transport`, in the implicit solve of ρe
+#####
+
+# A transport of the TKE with a uniform upward velocity w₀ in the interior faces, zero on the boundary faces
+struct UniformTKETransport{FT}
+    w₀ :: FT
+end
+
+Breeze.TurbulenceClosures.convert_eltype(::Type{FT}, t::UniformTKETransport) where FT = UniformTKETransport(convert(FT, t.w₀))
+Breeze.TurbulenceClosures.tke_transport_fields(grid, ::UniformTKETransport) = (wᵉ = ZFaceField(grid),)
+
+function Breeze.TurbulenceClosures.compute_tke_transport_velocity!(fields, t::UniformTKETransport, closure, model)
+    wᵉ = fields.cloud.wᵉ
+    Nz = size(model.grid, 3)
+    set!(wᵉ, t.w₀)
+    interior(wᵉ, :, :, 1) .= 0
+    interior(wᵉ, :, :, Nz+1) .= 0
+    return nothing
+end
+
+@testset "TKE transport by a velocity of the distribution" begin
+    closure(w₀) = SimplifiedHigherOrderClosure(; subgrid_distribution = Breeze.TurbulenceClosures.shoc_distribution(Float64;
+                                                                                                         tke_transport = UniformTKETransport(w₀)))
+    function stepped(closure)
+        grid = RectilinearGrid(default_arch; size = 16, z = (0, 1600), topology = (Flat, Flat, Bounded))
+        model = AtmosphereModel(grid; closure, advection = nothing)
+        set!(model; θ = z -> 300 + 3e-3 * z, qᵗ = 5e-3, ρe = z -> 0.5 * exp(-((z - 400) / 150)^2))
+        for _ in 1:4
+            time_step!(model, 100)
+        end
+        return model
+    end
+    ρe(model) = column_values(model.tracers.ρe)
+
+    # A zero velocity is no transport, bit for bit
+    @test ρe(stepped(closure(0.0))) == ρe(stepped(SimplifiedHigherOrderClosure()))
+
+    # An upward velocity at a Courant number of 1.6 per step moves the TKE up and keeps it non-negative
+    still, carried = stepped(closure(0.0)), stepped(closure(1.6))
+    z = Array(znodes(still.grid, Center()))
+    centroid(e) = sum(z .* e) / sum(e)
+    @test centroid(ρe(carried)) > centroid(ρe(still)) + 50
+    @test all(≥(0), ρe(carried))
 end

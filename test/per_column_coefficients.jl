@@ -62,7 +62,7 @@ end
 
 tke_closure(FT, ℂⁱ, ℂᴰ⁰; kw...) =
     TKEBasedTurbulenceClosure(FT; mixing_length = GradientLimitedMixingLength(ℂˢ=1.3, ℂⁱ=ℂⁱ),
-                              stability_functions = TurbulentRichardsonStabilityFunction(ℂᴰ⁰=ℂᴰ⁰), kw...)
+                              stability_functions = RationalStabilityFunction(ℂᴰ⁰=ℂᴰ⁰), kw...)
 
 @testset "Per-column closure coefficients [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
@@ -91,23 +91,21 @@ tke_closure(FT, ℂⁱ, ℂᴰ⁰; kw...) =
         test_per_column_equals_single_columns(FT, [tke_closure(FT, ℂⁱ, ℂᴰ⁰) for (ℂⁱ, ℂᴰ⁰) in ((1.2, 2.0), (1.6, 2.5), (2.0, 3.0))])
     end
 
-    @testset "DoubleGaussian with VarianceStabilityFunctions and ℂᵐ, P3 with AllProcesses: per column equals single columns" begin
-        # The coefficients of the variance stability functions and the mixing time ℂᵐ, which the
-        # microphysics reads through ωᵐ, vary from column to column
-        stability(ℂᵛ₁⁰, ℂᵛ₃ᵐ) = VarianceStabilityFunctions(FT; ℂᵛ₁⁰, ℂᵛ₂⁰ = ℂᵛ₁⁰, ℂᵛ₃ᵐ)
-        closure(ℂᵛ₁⁰, ℂᵛ₃ᵐ, ℂᵐ) =
-            tke_closure(FT, 1.4, 2.0; subgrid_distribution = DoubleGaussian(FT; variance_stability_functions = stability(ℂᵛ₁⁰, ℂᵛ₃ᵐ), ℂᵐ))
-        closures = [closure(0.5, 0.9, 0.5), closure(0.9, 0.6, 2.0)]
+    @testset "DoubleGaussian with ℂᵐ, P3 with AllProcesses: per column equals single columns" begin
+        # The mixing time ℂᵐ, which the microphysics reads through ωᵐ, and a coefficient of the second moments vary
+        # from column to column
+        closure(ℂᵛ₁, ℂᵐ) = with_parameters(SimplifiedHigherOrderClosure(FT); ℂᵛ₁ = FT(ℂᵛ₁), ℂᵐ = FT(ℂᵐ))
+        closures = [closure(0.5, 0.5), closure(0.9, 2.0)]
 
         grid = column_grid(FT, 2)
         ensemble = per_column_closure(grid, reshape(closures, 2, 1))
-        vs = ensemble.subgrid_distribution.variance_stability_functions
-        @test vs.ℂᵛ₁⁰ isa PerColumnCoefficient
-        @test Array(vs.ℂᵛ₃ᵐ.values) == FT[0.9; 0.6;;]
+        sm = ensemble.subgrid_distribution.second_moments
+        @test sm.ℂᵛ₁ isa PerColumnCoefficient
+        @test Array(sm.ℂᵛ₁.values) == FT[0.5; 0.9;;]
         @test Array(ensemble.subgrid_distribution.ℂᵐ.values) == FT[0.5; 2.0;;]
-        updated = reshape([closure(0.7, 0.3, 1.0), closure(1.1, -0.2, 3.0)], 2, 1)
+        updated = reshape([closure(0.7, 1.0), closure(1.1, 3.0)], 2, 1)
         set_per_column_coefficients!(ensemble, updated)
-        @test Array(vs.ℂᵛ₃ᵐ.values) == FT[0.3; -0.2;;]
+        @test Array(sm.ℂᵛ₁.values) == FT[0.7; 1.1;;]
         @test Array(ensemble.subgrid_distribution.ℂᵐ.values) == FT[1.0; 3.0;;]
         @test @allowscalar all(column_closure(i, 1, ensemble) === updated[i, 1] for i in 1:2)
 

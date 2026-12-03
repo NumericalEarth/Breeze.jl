@@ -49,7 +49,7 @@ all_processes = subgrid_p3(AllProcesses())
     @test subgrid_process_distribution(only_condensation.condensation, gaussian(1e-3), 1e-2, 1e-2, 1e-4) === nothing
 
     # ℂᵐ is a coefficient of the closure's distribution, and sets the mixing rate it stores
-    closure = TKEBasedTurbulenceClosure()
+    closure = SimplifiedHigherOrderClosure()
     @test closure_parameters(closure).ℂᵐ == 1
     @test with_parameters(closure; ℂᵐ = 3).subgrid_distribution.ℂᵐ == 3
 end
@@ -129,7 +129,7 @@ end
     condensation = SubgridCondensation(TurbulenceClosureStatistics(); processes = AllProcesses())
     microphysics = PredictedParticlePropertiesMicrophysics(; condensation)
     for ℂᵐ in (1, 4)
-        closure = with_parameters(TKEBasedTurbulenceClosure(); ℂᵐ)
+        closure = with_parameters(SimplifiedHigherOrderClosure(); ℂᵐ)
         model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), microphysics, closure)
         set!(model; θ = z -> ifelse(z < 800, 290.0, 290.0 + 8 * (1 - exp(-(z - 800) / 100))),
                     qᵗ = z -> ifelse(z < 800, 10e-3, 4e-3), u = z -> 5 * z / 1600, ρe = z -> 1.2 * 0.3 * exp(-z / 800))
@@ -144,39 +144,6 @@ end
     end
 end
 
-# Perfectly correlated scalar moments: with VarianceStabilityFunctions the local covariance of θˡⁱ and qᵗ is
-# 𝕏ᵛ √(θˡⁱ′² qᵗ′²), so ℂᵛ₃ = ±1 makes the joint distribution of the components degenerate (the saturation excess of
-# a component can have no spread). The column must stay finite there and near there, and the distribution P3 reads
-# must stay realizable.
-
-@testset "P3 subgrid microphysics: a column at perfectly and nearly perfectly correlated θˡⁱ and qᵗ" begin
-    grid = RectilinearGrid(CPU(); size=24, z=(0, 1800), topology=(Flat, Flat, Bounded))
-    reference_state = ReferenceState(grid, ThermodynamicConstants(); base_pressure=101325, potential_temperature=289)
-    condensation = SubgridCondensation(TurbulenceClosureStatistics(); processes = AllProcesses())
-    microphysics = PredictedParticlePropertiesMicrophysics(; condensation)
-    boundary_conditions = (; ρθ = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.2 * 1.5e-2)),
-                             ρqᵗ = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.2 * 1.5e-5)))
-    for 𝕏ᵛ in (1, -1, 0.999, -0.999)
-        variance_stability_functions = VarianceStabilityFunctions(; ℂᵛ₃⁻ = 𝕏ᵛ, ℂᵛ₃ᵐ = 𝕏ᵛ, ℂᵛ₃⁺ = 𝕏ᵛ)
-        closure = TKEBasedTurbulenceClosure(; subgrid_distribution = DoubleGaussian(; variance_stability_functions))
-        model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), microphysics, closure, boundary_conditions)
-        # A stratocumulus-topped mixed layer, saturated below its inversion
-        set!(model; θ = z -> z < 840 ? 289.0 : 297.5 + cbrt(z - 840), qᵗ = z -> z < 840 ? 9.5e-3 : 1.5e-3, u = 7,
-                    ρe = z -> 1.2 * 0.5 * exp(-z / 900))
-        for _ in 1:20
-            time_step!(model, 60)
-        end
-        fields = Oceananigans.prognostic_fields(model)
-        @test all(name -> all(isfinite, Array(interior(fields[name]))), keys(fields))
-        cloud = model.closure_fields.subgrid_cloud.cloud
-        @test any(Array(interior(model.microphysical_fields.qᶜˡ)) .> 0)
-        @test all(σ -> all(x -> isfinite(x) && x ≥ 0, Array(interior(σ))), (cloud.σ₁, cloud.σ₂))
-        moments = model.closure_fields.subgrid_cloud.moments
-        θ², q², θq = map(f -> Array(interior(f)), (moments.θˡⁱ′², moments.qᵗ′², moments.θˡⁱ′qᵗ′))
-        @test all(θq .^ 2 .≤ θ² .* q² .* (1 + 1e-10) .+ floatmin())
-    end
-end
-
 column_values(f) = Array(interior(f))[1, 1, :]
 
 function cold_column(; ice = true, FT = Float64)
@@ -187,7 +154,7 @@ function cold_column(; ice = true, FT = Float64)
     microphysics = PredictedParticlePropertiesMicrophysics(FT; thermodynamic_constants = constants, condensation,
                                                            negative_moisture_correction = nothing,
                                                            precipitation_boundary_condition = ImpenetrableBoundaryCondition())
-    closure = TKEBasedTurbulenceClosure(FT)
+    closure = SimplifiedHigherOrderClosure(FT)
     model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
                             microphysics, closure)
     # The initial sounding of ISDAC (Ovchinnikov et al. 2014) below 1 km

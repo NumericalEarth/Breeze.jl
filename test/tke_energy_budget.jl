@@ -22,8 +22,9 @@ budget_column(f, Nz) = budget_column(f)
 shoc_components(c; kw...) = (mixing_length = c.mixing_length, stability_functions = c.stability_functions,
                              static_stability = c.static_stability, subgrid_distribution = c.subgrid_distribution)
 
-# The updated TKE closure (the defaults), SHOC, and SHOC with the whole shear production given to the TKE
-closure_paths = (tke = NamedTuple(),
+# The TKE closure with the gradient-limited mixing length, SHOC's distribution and SHOC's stability functions with the
+# whole shear production given to the TKE; SHOC; and SHOC with the whole shear production given to the TKE
+closure_paths = (tke = (subgrid_distribution = DoubleGaussian(), stability_functions = ColumnStabilityDamping(; ℂᴾ = 1)),
                  shoc = shoc_components(SimplifiedHigherOrderClosure()),
                  shoc_whole_shear = shoc_components(SimplifiedHigherOrderClosure(stability_functions = ColumnStabilityDamping(; ℂᴾ = 1))))
 

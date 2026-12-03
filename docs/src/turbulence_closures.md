@@ -99,65 +99,22 @@ using the local moist density and excludes precipitation, while the loading term
 condensate. ``N²_s`` nearly vanishes
 on a saturated adiabat, so mixing is not shut off inside stratocumulus.
 
-With a `subgrid_distribution` ([`DoubleGaussian`](@ref), the default) the static stability is
+With a `subgrid_distribution` ([`DoubleGaussian`](@ref)) the static stability is
 [`SaturationWeightedStaticStability`](@ref)`(`[`CondensateFluxFraction`](@ref)`())`,
 ``N² = (1 - aᴺ) N²_d + aᴺ N²_s`` with the saturated fraction ``aᴺ = w′qᶜ′ / w′s′`` of the distribution
-([Cuijpers and Duynkerke 1993](@cite CuijpersDuynkerke1993)), the stratification that the buoyancy production of
-the TKE carries ([`LatentStratification`](@ref)).
+([Cuijpers and Duynkerke 1993](@cite CuijpersDuynkerke1993)), here the stratification of the grid-mean state with
+the distribution's mean liquid as its condensate ([`MeanLiquidStratification`](@ref)).
 
 ### Stability functions
 
-The default is [`TurbulentRichardsonStabilityFunction`](@ref). Its argument is the turbulent
-Richardson number, formed from the stratification number ``α_N = τ² N²`` and the shear number
-``α_S = τ² (S² + S²ᵐⁱⁿ)`` of turbulence with the time scale ``τ = ℓ / \sqrt{e}``:
-
-```math
-Riᵗ = Riᵗ⁻ + (Riᵗ⁺ - Riᵗ⁻) \frac{1 + s}{2}, \qquad
-Riᵗ^± = \frac{α_N}{ℂᴿⁱ^± α_S + ℂᵅ}, \qquad
-s = \frac{x}{\sqrt{1 + x²}}, \qquad x = \frac{α_N}{δ \min(ℂᴿⁱ^± α_S + ℂᵅ)},
-```
-
-a blend, with ``δ = 1/4``, of a number for the unstable side and one for the stable side by a smooth
-sign of ``α_N``. It is ``Ri / ℂᴿⁱ⁻`` (unstable) or ``Ri / ℂᴿⁱ⁺`` (stable) where the shear is strong,
-with ``Ri = N² / (S² + S²ᵐⁱⁿ)``, exactly ``α_N / ℂᵅ`` where the shear vanishes, increasing in ``α_N``
-and smooth through ``N² = 0``, where its slope is the mean of the slopes of the two sides. Each of the four functions takes its strongly unstable,
-neutral and strongly stable values ``ℂ⁻, ℂ⁰, ℂ⁺`` at ``v = -1, 0, 1``, with
-``v = Riᵗ / \sqrt{1 + Riᵗ²}``, through a quadratic in ``v`` of its logarithm:
-
-```math
-\ln 𝕊 = \ln ℂ⁰ + \tfrac{1}{2} \ln(ℂ⁺ / ℂ⁻) \, v + \left[\tfrac{1}{2} \ln(ℂ⁺ ℂ⁻) - \ln ℂ⁰\right] v².
-```
-
-The functions are positive, smooth and without branches for any positive coefficients. The squared
-shear ``S²`` and its floor ``S²ᵐⁱⁿ = 10⁻¹⁰ \, \mathrm{s⁻²}`` come from the closure's `shear`,
-[`GridMeanShear`](@ref).
-
-The fifteen coefficients are what [`closure_parameters`](@ref) lists. For a calibration,
-`Breeze.TurbulenceClosures.stability_coefficient_bounds` gives each an independent interval,
-``[0.05, 20]`` by default, except ``ℂᵅ ≥ 4.37``: at any shear the logarithmic slope of a function in
-``α_N`` is at most ``0.699 × 1.044 \ln(20 / 0.05) / ℂᵅ`` (1.044 is the largest slope of the blend), and
-this bound keeps it below one, the width condition of the stability functions. The defaults are hand-tuned starting values for calibration
-(``e / u★² = 3.75`` and ``κ = 0.4`` in the neutral surface layer, mixing decreasing with stability):
-
-| Function | Strongly unstable | Neutral | Strongly stable |
-|:--|--:|--:|--:|
-| momentum | 0.361 | 0.159 | 0.135 |
-| scalars | 0.45 | 0.199 | 0.09 |
-| TKE | 0.361 | 0.159 | 0.135 |
-| dissipation | 0.447 | 0.447 | 0.447 |
-
-with ``ℂᴿⁱ⁻ = 16``, ``ℂᴿⁱ⁺ = 0.33`` and ``ℂᵅ = 4.4``. Under strong shear ``ℂᴿⁱ⁺ = 0.33`` puts the
-stable functions halfway through their transition, ``v = 1/2``, at ``Ri = 0.20``, where turbulence
-observations show marginal stability (``v = 0.1`` at ``Ri = 0.045``, ``v = 0.9`` at ``Ri = 0.69``);
-``ℂᴿⁱ⁻ = 16`` puts the unstable halfway point at ``Ri = -9.2``. The mixing length's wall coefficient is ``ℂˢ = 0.4 (ℂᴰ⁰ / ℂᵘ⁰³)^{1/4} ≈ 1.30``,
-[`neutral_wall_length_coefficient`](@ref) of the stability functions, which [`TKEBasedTurbulenceClosure`](@ref)
-computes from the stability functions it is given unless a mixing length is given, and its
-interior slope ``ℂⁱ ≈ 1.56``.
-
-[`RationalStabilityFunction`](@ref) is
+The default is [`RationalStabilityFunction`](@ref),
 ``S(Ri) = C⁰ + (C^± - C⁰) x / (1 + x)`` with ``x = |Ri| / Ri^±``, which is continuous but kinked at
-neutral. The floor ``S²ᵐⁱⁿ`` keeps ``Ri`` finite where the shear vanishes, but there the functions
-pass from neutral to their limits over ``|N²| ∼ Ri^± S²ᵐⁱⁿ``, a step in ``N²``.
+neutral. The Richardson number is ``Ri = N² / (S² + S²ᵐⁱⁿ)``, with the squared shear ``S²`` and its floor
+``S²ᵐⁱⁿ = 10⁻¹⁰ \, \mathrm{s⁻²}`` of the closure's `shear`, [`GridMeanShear`](@ref). The floor keeps ``Ri``
+finite and continuous where the shear vanishes, as in uniform or absent wind: there ``N² / S²`` would jump
+between the stable and unstable limits with the sign of a rounding-level ``N²``. With the floor the
+functions pass from neutral to their limits over ``|N²| ∼ Ri^± S²ᵐⁱⁿ``, and where ``S² ≫ S²ᵐⁱⁿ``
+``Ri`` differs from ``N² / S²`` by the relative amount ``S²ᵐⁱⁿ / S²`` at most.
 Its calibrated coefficients (rounded) are
 
 | Function | Unstable limit | Neutral | Stable limit |
@@ -167,8 +124,9 @@ Its calibrated coefficients (rounded) are
 | TKE | 312 | 0.0735 | 16.4 |
 | dissipation | 2.59 | 0.0554 | 0.0507 |
 
-with ``Ri⁻ ≈ 6.56`` and ``Ri⁺ ≈ 15.1``, paired with ``ℂˢ ≈ 0.788`` (``= 0.4 (ℂᴰ⁰ / ℂᵘ⁰³)^{1/4}``)
-and ``ℂⁱ ≈ 1.78``. These coefficients are calibrated to the
+with ``Ri⁻ ≈ 6.56`` and ``Ri⁺ ≈ 15.1``. The wall coefficient of the default mixing length is
+``ℂˢ = 0.4 (ℂᴰ⁰ / ℂᵘ⁰³)^{1/4} ≈ 0.788``, [`neutral_wall_length_coefficient`](@ref) of these stability functions.
+The coefficients, with ``ℂⁱ``, are calibrated to the
 [Shen et al. (2022)](@cite Shen2022) LES library of low clouds using stochastic gradient descent.
 
 [`ConstantStabilityFunctions`](@ref) give ``Pr = ℂᵘ / ℂᶜ``, a log layer with

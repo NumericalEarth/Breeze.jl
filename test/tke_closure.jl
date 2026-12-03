@@ -126,46 +126,28 @@ end
 
 column(field) = Array(interior(field, 1, 1, :))
 
-@testset "Calibrated defaults and split mixing length [$(FT)]" for FT in test_float_types()
-    closure = plain_closure(FT)
+@testset "Defaults and split mixing length [$(FT)]" for FT in test_float_types()
+    closure = TKEBasedTurbulenceClosure(FT)
     sf = closure.stability_functions
     @test adapt(identity, closure) === closure
     @test adapt(identity, closure.mixing_length) === closure.mixing_length
     @test adapt(identity, sf) === sf
-    @test sf isa TurbulentRichardsonStabilityFunction{FT}
-    @test closure.mixing_length.ℂˢ === FT(1.299067385616381)
-    @test closure.mixing_length.ℂⁱ === FT(1.5609936948461662)
-    @test closure.mixing_length.ℂˢ * (sf.ℂᵘ⁰^3 / sf.ℂᴰ⁰)^(1/4) ≈ 0.4 rtol=1e-6
-    @test sf.ℂᵘ⁰ / sf.ℂᶜ⁰ ≈ 0.15900569445804447 / 0.19872163735761372
-    @test neutral_wall_length_coefficient(TurbulentRichardsonStabilityFunction()) === 1.299067385616381
+    @test sf isa RationalStabilityFunction{FT}
+    @test isnothing(closure.subgrid_distribution)
+    @test closure.static_stability isa MoistStaticStability
+    @test closure.mixing_length.ℂˢ === FT(0.7877315198717979)
+    @test closure.mixing_length.ℂⁱ === FT(1.777871783491512)
+    # The wall coefficient of the defaults is the neutral one of their stability functions
+    @test neutral_wall_length_coefficient(RationalStabilityFunction()) === 0.7877315198717979
+    changed = RationalStabilityFunction(; ℂᵘ⁰ = 0.12, ℂᴰ⁰ = 0.3)
+    @test neutral_wall_length_coefficient(changed) ≈ 0.4 * (0.3 / 0.12^3)^(1/4)
+    @test neutral_wall_length_coefficient(changed; von_karman_constant = 0.41) ≈ 0.41 * (0.3 / 0.12^3)^(1/4)
 
-    # The default wall coefficient follows the neutral values of the stability functions given
-    changed = TurbulentRichardsonStabilityFunction(; ℂᵘ⁰ = 0.12, ℂᴰ⁰ = 0.3)
-    derived = plain_closure(FT; stability_functions = changed).mixing_length
-    @test derived.ℂˢ === FT(0.4 * (0.3 / 0.12^3)^(1/4))
-    @test derived.ℂⁱ === FT(1.5609936948461662)
-    @test neutral_wall_length_coefficient(changed; von_karman_constant = 0.41) ≈ 0.41 / 0.4 * derived.ℂˢ
-    constant = ConstantStabilityFunctions()
-    @test plain_closure(FT; stability_functions = constant).mixing_length.ℂˢ ===
-          FT(neutral_wall_length_coefficient(constant))
-    # A mixing length that is given keeps its wall coefficient
-    @test plain_closure(FT; stability_functions = changed,
-                        mixing_length = GradientLimitedMixingLength(ℂˢ = 2)).mixing_length.ℂˢ === FT(2)
-
-    # Coefficients replaced by name: the wall coefficient is derived from the replaced stability functions
-    replaced = TKEBasedTurbulenceClosure(FT; ℂᵘ⁰ = 0.12, ℂᴰ⁰ = 0.3, ℂⁱ = 1.2)
-    @test replaced.mixing_length.ℂˢ === FT(neutral_wall_length_coefficient(replaced.stability_functions))
-    @test replaced.mixing_length.ℂˢ ≈ derived.ℂˢ
-    @test replaced == with_parameters(TKEBasedTurbulenceClosure(FT; stability_functions = changed);
-                                      ℂⁱ = FT(1.2), ℂˢ = replaced.mixing_length.ℂˢ)
+    # Coefficients replaced by name, whichever component holds them
+    replaced = TKEBasedTurbulenceClosure(FT; ℂᵘ⁰ = 0.12, ℂⁱ = 1.2)
+    @test replaced == with_parameters(TKEBasedTurbulenceClosure(FT); ℂᵘ⁰ = FT(0.12), ℂⁱ = FT(1.2))
     @test closure_parameters(replaced).ℂᵘ⁰ === FT(0.12)
-    @test TKEBasedTurbulenceClosure(FT; ℂᵘ⁰ = 0.12, ℂˢ = 2).mixing_length.ℂˢ === FT(2)
-    @test TKEBasedTurbulenceClosure(FT; mixing_length = GradientLimitedMixingLength(ℂˢ = 2),
-                                    ℂᵘ⁰ = 0.12).mixing_length.ℂˢ === FT(2)
-    # the default coefficients, given, give the default closure (in Float32 the wall coefficient is derived from
-    # the Float32 coefficients, within round-off of the default)
-    @test TKEBasedTurbulenceClosure(Float64; ℂᵘ⁰ = 0.15900569445804447) == TKEBasedTurbulenceClosure(Float64)
-    @test TKEBasedTurbulenceClosure(FT; ℂᵘ⁰ = 0.15900569445804447).mixing_length.ℂˢ ≈ FT(1.299067385616381)
+    @test replaced.mixing_length.ℂˢ === FT(0.7877315198717979)
     shoc = SimplifiedHigherOrderClosure(FT; ℂᴾ = 1)
     @test shoc == with_parameters(SimplifiedHigherOrderClosure(FT); ℂᴾ = FT(1))
     @test shoc isa SimplifiedHigherOrderClosure

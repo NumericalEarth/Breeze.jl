@@ -87,7 +87,8 @@ function measured_closure_kernels(closure)
     return copy(ARGUMENT_SIZES)
 end
 
-per_column(template) = grid -> per_column_closure(grid, reshape([with_parameters(template; ℂᵐ = 1 + n / 100) for n in 1:3], 3, 1))
+per_column(template; name = :ℂᵐ) =
+    grid -> per_column_closure(grid, reshape([with_parameters(template; NamedTuple{(name,)}((1 + n / 100,))...) for n in 1:3], 3, 1))
 
 # The default leaves a margin of a quarter below the limit, for the context of the kernel and for growth
 const maximum_argument_size = 24 * 1024
@@ -95,7 +96,7 @@ const maximum_argument_size = 24 * 1024
 @testset "Device arguments of the closure kernels below $(maximum_argument_size ÷ 1024) KiB" begin
     @test sizeof(DeviceArrayStandIn{Float64, 3}) == sizeof(CUDA.CuDeviceArray{Float64, 3, CUDA.AS.Global})
     configurations = ("TKEBasedTurbulenceClosure" => TKEBasedTurbulenceClosure(),
-                      "TKEBasedTurbulenceClosure, per column" => per_column(TKEBasedTurbulenceClosure()),
+                      "TKEBasedTurbulenceClosure, per column" => per_column(TKEBasedTurbulenceClosure(); name = :ℂᵘ⁰),
                       "SimplifiedHigherOrderClosure" => SimplifiedHigherOrderClosure(),
                       "SimplifiedHigherOrderClosure, per column" => per_column(SimplifiedHigherOrderClosure()))
     for (label, closure) in configurations

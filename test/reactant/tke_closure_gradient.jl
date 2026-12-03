@@ -1,8 +1,8 @@
 include(joinpath(dirname(@__DIR__), "setup.jl"))
 
 #####
-##### Reactant forward and gradient of a column ensemble with the default `TKEBasedTurbulenceClosure`: its
-##### `DoubleGaussian` with `TKEBudgetThirdMoment` and the latent static stability, on a stretched grid
+##### Reactant forward and gradient of a column ensemble with the default `TKEBasedTurbulenceClosure`, on a stretched
+##### grid
 #####
 
 using Breeze
