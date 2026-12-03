@@ -99,21 +99,19 @@ parameters = (; σᵇ = 0.7,          # top of the frictional boundary layer
 
 parameters = map(Oceananigans.defaults.FloatType, parameters)
 
-# The atmosphere is dry, so its pressure is ``p = ρᵈ Rᵈ T``. The surface pressure ``pˢ`` in ``σ = p / pˢ``
-# is extrapolated from the lowest cell center to the ground in hydrostatic balance at the temperature of
-# that cell. The latitude ``φ`` is the geographic latitude of each cell, which either panel knows.
-
-@inline dry_air_pressure(i, j, k, fields, parameters) = @inbounds fields.ρᵈ[i, j, k] * parameters.Rᵈ * fields.T[i, j, k]
+# Under `CompressibleDynamics` a forcing reads the model's pressure as `fields.p`. The surface
+# pressure ``pˢ`` in ``σ = p / pˢ`` is extrapolated from the lowest cell center to the ground in
+# hydrostatic balance at the temperature of that cell. The latitude ``φ`` is the geographic latitude of each cell, which either panel knows.
 
 @inline function surface_pressure(i, j, grid, fields, parameters)
-    p₁ = dry_air_pressure(i, j, 1, fields, parameters)
+    p₁ = @inbounds fields.p[i, j, 1]
     T₁ = @inbounds fields.T[i, j, 1]
     Δz = znode(i, j, 1, grid, Center(), Center(), Center()) - znode(i, j, 1, grid, Center(), Center(), Face())
     return p₁ * exp(parameters.g * Δz / (parameters.Rᵈ * T₁))
 end
 
 @inline σᶜᶜᶜ(i, j, k, grid, fields, parameters) =
-    dry_air_pressure(i, j, k, fields, parameters) / surface_pressure(i, j, grid, fields, parameters)
+    @inbounds fields.p[i, j, k] / surface_pressure(i, j, grid, fields, parameters)
 
 @inline boundary_layer_fraction(σ, parameters) = max(0, (σ - parameters.σᵇ) / (1 - parameters.σᵇ))
 
@@ -139,7 +137,7 @@ end
 @inline function temperature_relaxation(i, j, k, grid, clock, fields, parameters)
     (; kᵃ, kˢ) = parameters
     φ = φnode(i, j, k, grid, Center(), Center(), Center())
-    p = dry_air_pressure(i, j, k, fields, parameters)
+    p = @inbounds fields.p[i, j, k]
     σ = p / surface_pressure(i, j, grid, fields, parameters)
     kᵀ = kᵃ + (kˢ - kᵃ) * boundary_layer_fraction(σ, parameters) * cos(deg2rad(φ))^4
     Tᵉ = equilibrium_temperature(φ, p, parameters)

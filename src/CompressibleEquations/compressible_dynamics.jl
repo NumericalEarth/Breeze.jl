@@ -504,6 +504,11 @@ Returns the density field as a prognostic variable.
 """
 AtmosphereModels.dynamics_prognostic_fields(dynamics::CompressibleDynamics) = (; ρᵈ=dynamics.dry_density)
 
+# Both are full three-dimensional fields, so they adapt like the temperature and are safe to look up
+# positionally; see `AtmosphereModels.dynamics_auxiliary_fields`.
+AtmosphereModels.dynamics_auxiliary_fields(dynamics::CompressibleDynamics) =
+    (; p=dynamics.pressure, ρ=dynamics.total_density)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

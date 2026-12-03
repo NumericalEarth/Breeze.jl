@@ -355,7 +355,7 @@ function AtmosphereModel(grid;
     # agree on ordering, or forcings will read the wrong field. `auxiliary_model_fields`
     # is the single definition both sites go through.
     model_fields = merge(prognostic_model_fields, fields(formulation), velocities,
-                         auxiliary_model_fields(temperature), microphysical_fields)
+                         auxiliary_model_fields(temperature, dynamics), microphysical_fields)
     continuity_density_field = continuity_density(dynamics)
     mass_density = total_density(dynamics)
 
@@ -818,20 +818,29 @@ combine_forcing_values(a, b) = (a, b)
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-The non-prognostic fields exposed alongside the prognostic ones by `Oceananigans.fields(model)`,
-which is the temperature and nothing else. Forcings and boundary functions resolve their
-`field_dependencies` to positional indices into this tuple and index it with those at runtime, so
-every site that assembles the model's field tuple must obtain the auxiliaries here rather than
-rebuild the tuple, and every entry must adapt to the *same* device-side type.
+The non-prognostic fields exposed alongside the prognostic ones by `Oceananigans.fields(model)`:
+the temperature, followed by [`dynamics_auxiliary_fields`](@ref). Forcings and boundary functions
+resolve their `field_dependencies` to positional indices into this tuple and index it with those at
+runtime, so every site that assembles the model's field tuple must obtain the auxiliaries here
+rather than rebuild the tuple, and every entry must adapt to the *same* device-side type.
+"""
+auxiliary_model_fields(temperature, dynamics) = merge((; T=temperature), dynamics_auxiliary_fields(dynamics))
 
-That second requirement is what keeps the thermodynamic pressure and density out:
-`Adapt.adapt_structure` unwraps a three-dimensional `Field` to its `OffsetArray` but preserves the
-`Field` around a dimension-reduced one, such as an anelastic reference profile, so admitting them
-would make the positional lookup a non-concrete `Union` and the GPU compiler would then reject
-every kernel that performs one. Boundary conditions receive them as a second tuple instead, from
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Fields of `dynamics` exposed in `Oceananigans.fields(model)`, after the temperature. None by
+default. `CompressibleDynamics` adds its pressure `p` and total density `ρ`, so that forcings can
+read them by name.
+
+Dynamics whose pressure and density are dimension-reduced, such as the anelastic reference
+profiles, must not add them: `Adapt.adapt_structure` unwraps a three-dimensional `Field` to its
+`OffsetArray` but preserves the `Field` around a dimension-reduced one, which would make the
+positional lookup a non-concrete `Union` that the GPU compiler rejects in every kernel that performs
+one. Boundary conditions receive pressure and density as a second tuple instead, from
 [`dynamics_thermodynamic_fields`](@ref), and read them by name.
 """
-auxiliary_model_fields(temperature) = (; T=temperature)
+dynamics_auxiliary_fields(dynamics) = NamedTuple()
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -839,7 +848,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 The pressure and density the model's own thermodynamics is evaluated with, which surface-flux
 boundary conditions read to diagnose the surface state below `(i, j)`. `boundary_condition_args`
 passes this tuple after the model field tuple, and Breeze's own boundary conditions merge the two;
-see [`auxiliary_model_fields`](@ref) for why it has to arrive separately.
+see [`dynamics_auxiliary_fields`](@ref) for why it has to arrive separately.
 
 These are [`dynamics_pressure`](@ref) and [`total_density`](@ref), both of which are always
 actual `Field`s: prognostic under `CompressibleDynamics`, the hydrostatic reference profile under
@@ -853,7 +862,7 @@ dynamics_thermodynamic_fields(dynamics) =
 
 function Oceananigans.fields(model::AtmosphereModel)
     formulation_fields = fields(model.formulation)
-    auxiliary = auxiliary_model_fields(model.temperature)
+    auxiliary = auxiliary_model_fields(model.temperature, model.dynamics)
     return merge(prognostic_fields(model), formulation_fields, model.velocities, auxiliary, model.microphysical_fields)
 end
 

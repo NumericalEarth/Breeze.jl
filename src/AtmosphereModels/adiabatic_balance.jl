@@ -276,7 +276,7 @@ function assemble_adiabatic_twin(model::AtmosphereModel, twin_dynamics)
     continuity_density_field = continuity_density(twin_dynamics)
     mass_density = total_density(twin_dynamics)
     twin_model_fields = merge(twin_prognostic, fields(formulation), model.velocities,
-                              auxiliary_model_fields(model.temperature),
+                              auxiliary_model_fields(model.temperature, twin_dynamics),
                               twin_microphysical)
     twin_forcing = atmosphere_model_forcing(NamedTuple(), twin_prognostic, twin_model_fields,
                                             grid, model.coriolis, continuity_density_field, mass_density,
