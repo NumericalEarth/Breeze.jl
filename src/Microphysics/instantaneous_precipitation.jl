@@ -171,10 +171,18 @@ function AtmosphereModels.microphysics_model_update!(microphysics::IP, model)
 
     # The kernel mutated prognostic fields in the interior only; refill halos and recompute
     # diagnostics and tendencies so the post-update state is consistent for the next step.
-    update_state!(model)
+    update_state!(model; compute_tendencies = end_of_step_tendencies[])
 
     return nothing
 end
+
+"""
+Whether the update of `InstantaneousPrecipitation` at the end of a time step computes the tendencies of
+the state it leaves (`true` by default). A coupler that changes the state again before the next time
+step and diagnoses it there, tendencies included (as the surface and radiative sources of a coupled
+atmosphere do), never reads those tendencies, and can set it to `false`. The state is unchanged.
+"""
+const end_of_step_tendencies = Ref(true)
 
 # Pressure-closed cores keep their density weighting fixed when condensate leaves.
 @inline rainout_state(𝒰, qᵛ, ρqᵛ, ρᵈ) = with_moisture(𝒰, MoistureMassFractions(qᵛ))
