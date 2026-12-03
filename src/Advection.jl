@@ -73,7 +73,7 @@ end
 # The horizontal part of `div_ρUc`, from the same face fluxes
 @inline AtmosphereModels.horizontal_div_ρUc(i, j, k, grid, advection, ρ, U, c) =
     V⁻¹ᶜᶜᶜ(i, j, k, grid) * (δxᶜᵃᵃ(i, j, k, grid, tracer_mass_flux_x, ρ, advection, U.u, c) +
-                              δyᵃᶜᵃ(i, j, k, grid, tracer_mass_flux_y, ρ, advection, U.v, c))
+                             δyᵃᶜᵃ(i, j, k, grid, tracer_mass_flux_y, ρ, advection, U.v, c))
 
 @inline AtmosphereModels.horizontal_div_ρUc(i, j, k, grid, ::Nothing, ρ, U, c) = zero(grid)
 @inline AtmosphereModels.horizontal_div_ρUc(i, j, k, grid, ::BoundsPreservingWENO, ρ, U, ::ZeroField) = zero(grid)
