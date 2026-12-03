@@ -264,9 +264,8 @@ end
     return ∂y_at_r - ∂y_z * ∂z_f
 end
 
-# Divergence damping differentiates at constant physical height.
-@inline x_damping_gradient(i, j, k, grid::TerrainFollowingGrid, args...) = ∂xTᶠᶜᶜ(i, j, k, grid, args...)
-@inline y_damping_gradient(i, j, k, grid::TerrainFollowingGrid, args...) = ∂yTᶜᶠᶜ(i, j, k, grid, args...)
+# D551 test tree: divergence damping differentiates along coordinate surfaces (no -(∂x z)·∂z D cross term),
+# as WRF does for its horizontal damping. The generic (non-terrain) methods in acoustic_substepping.jl apply.
 
 function initialize_vertical_momentum_perturbation!(substepper, model::TerrainCompressibleModel, Uᴸ_outer,
                                                     residual = nothing)
