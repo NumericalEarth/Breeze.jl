@@ -1,4 +1,11 @@
 """
+Supertype of the assumed double-Gaussian PDFs of a [`DoubleGaussian`](@ref): two Gaussian components in vertical
+velocity, θˡⁱ and qᵗ. A subtype supplies `within_component_share(pdf, Sk)` and `scalar_component_parameters`, and has
+the fields `minimum_updraft_fraction`, `maximum_updraft_fraction`, the three tolerances and `clipping`.
+"""
+abstract type AbstractDoubleGaussianPDF <: AbstractSubgridDistributionComponent end
+
+"""
 $(TYPEDEF)
 
 The Analytic Double Gaussian 1 of Larson et al. (2002), the assumed PDF of E3SM `shoc.F90`
@@ -6,7 +13,7 @@ The Analytic Double Gaussian 1 of Larson et al. (2002), the assumed PDF of E3SM 
 and widths follow from the first three moments of vertical velocity and the second moments of
 the scalars, each condensing where it is saturated.
 """
-struct DoubleGaussianPDF{FT, CP} <: AbstractSubgridDistributionComponent
+struct DoubleGaussianPDF{FT, CP} <: AbstractDoubleGaussianPDF
     ℂᵍ₁ :: FT
     ℂᵍ₂ :: FT
     ℂᵍ₃ :: FT
@@ -41,7 +48,7 @@ $(TYPEDEF)
 The double-Gaussian PDF of [`DoubleGaussianPDF`](@ref) with the within-component variances of θˡⁱ and qᵗ shared
 equally between the two components, as for vertical velocity.
 """
-struct EqualWidthDoubleGaussianPDF{FT, CP} <: AbstractSubgridDistributionComponent
+struct EqualWidthDoubleGaussianPDF{FT, CP} <: AbstractDoubleGaussianPDF
     ℂᵍ₀ :: FT
     ℂᵍˢ :: FT
     ℂᵍˢˢ :: FT
@@ -70,7 +77,7 @@ end
 
 Adapt.@adapt_structure EqualWidthDoubleGaussianPDF
 
-const ComponentDoubleGaussianPDF = Union{DoubleGaussianPDF, EqualWidthDoubleGaussianPDF}
+const ComponentDoubleGaussianPDF = AbstractDoubleGaussianPDF
 
 @inline within_component_share(pdf::DoubleGaussianPDF, Sk) = pdf.ℂᵍ₁
 

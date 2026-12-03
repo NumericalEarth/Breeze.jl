@@ -176,7 +176,15 @@ end
         cl.Pˢ[i, j, k] = Pˢ
         cl.ωᴮ[i, j, k] = -min(0, B) / applied_flux_buoyancy_sink_tke(i, j, k, grid, closure_ij, e)
     end
+    store_latent_buoyancy_production!(latent_stratification(closure_ij.static_stability), cl, i, j, k, grid, s, Kᶜ)
 end
+
+# The stratification of the latent correction of a static stability: that of its `CondensateFluxFraction`, or `nothing`
+@inline latent_stratification(static_stability) = nothing
+@inline latent_stratification(ss::SaturationWeightedStaticStability{<:CondensateFluxFraction}) = ss.fraction.stratification
+
+# The part of the buoyancy production of a cell that the condensate flux carries, for a stratification that stores it
+@inline store_latent_buoyancy_production!(stratification, cl, i, j, k, grid, s, Kᶜ) = nothing
 
 function applied_flux_state(model)
     ρ = total_density(model.dynamics)
@@ -270,7 +278,7 @@ end
     return bᶜᵛ, bⁱᵛ, bˡᵛ
 end
 
-@inline function solved_latent_conversionᶜᶜᶠ(i, j, k, grid, s, cl, Kᶜ, qʷ, θʷ)
+@inline function solved_latent_conversionᶜᶜᶠ(i, j, k, grid, stratification, s, cl, Kᶜ, qʷ, θʷ)
     @inbounds begin
         θ⁺ = θʷ[i, j, k]
         θ⁻ = θʷ[i, j, k-1]
@@ -283,17 +291,22 @@ end
         ∂z_sⁱ = (cl.c_qⁱ[i, j, k] * (qʷ⁺ - qʷ⁻) - cl.c_θⁱ[i, j, k] * (θ⁺ - θ⁻)) / Δz
         ∂z_qᶜ = (qᶜ⁺ - qᶜ⁻) / Δz
         bᶜᵛ, bⁱᵛ, bˡᵛ = latent_buoyancy_derivativesᶜᶜᶠ(i, j, k, cl)
-        condensate = bᶜᵛ * (cl.η[i, j, k] * ∂z_qᶜ - cl.aᴺ[i, j, k] * ∂z_s)
+        condensate = bᶜᵛ * solved_condensate_stratification(stratification, cl, i, j, k, ∂z_qᶜ, ∂z_s)
         outside = - bⁱᵛ * cl.ηⁱ[i, j, k] * ∂z_sⁱ - bˡᵛ * cl.ηʷⁱ[i, j, k] * ∂z_s
         return Kᶜ[i, j, k] * (condensate + outside)
     end
 end
 
-@inline function solved_latent_conversionᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, qʷ, θʷ)
+# The condensate part of the solved latent conversion of a face, over b_qᶜ - b_qᵛ: the share η of the response of the
+# distributed condensate over an eddy time times the departure of its gradient from that of the condensate flux
+@inline solved_condensate_stratification(stratification, cl, i, j, k, ∂z_qᶜ, ∂z_s) =
+    @inbounds cl.η[i, j, k] * ∂z_qᶜ - cl.aᴺ[i, j, k] * ∂z_s
+
+@inline function solved_latent_conversionᶜᶜᶜ(i, j, k, grid, stratification, s, cl, Kᶜ, qʷ, θʷ)
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
-    Lˡᵒʷ = ifelse(k > 1, solved_latent_conversionᶜᶜᶠ(i, j, max(k, 2), grid, s, cl, Kᶜ, qʷ, θʷ), zero(FT))
-    Lᵘᵖ = ifelse(k < Nz, solved_latent_conversionᶜᶜᶠ(i, j, min(k + 1, Nz), grid, s, cl, Kᶜ, qʷ, θʷ), zero(FT))
+    Lˡᵒʷ = ifelse(k > 1, solved_latent_conversionᶜᶜᶠ(i, j, max(k, 2), grid, stratification, s, cl, Kᶜ, qʷ, θʷ), zero(FT))
+    Lᵘᵖ = ifelse(k < Nz, solved_latent_conversionᶜᶜᶠ(i, j, min(k + 1, Nz), grid, stratification, s, cl, Kᶜ, qʷ, θʷ), zero(FT))
     wˡᵒʷ, wᵘᵖ, ρΔz = half_cell_weights(i, j, k, grid, s.ρ)
     return (wˡᵒʷ * Lˡᵒʷ + wᵘᵖ * Lᵘᵖ) / ρΔz
 end
@@ -316,7 +329,7 @@ end
     Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
     Δt = @inbounds cl.stage_time_step[1, 1, 1]
     Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, cl, Δt)
-    Bᴸⁱ = solved_latent_conversionᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, qʷ, θʷ)
+    Bᴸⁱ = solved_latent_conversionᶜᶜᶜ(i, j, k, grid, latent_stratification(closure_ij.static_stability), s, cl, Kᶜ, qʷ, θʷ)
     Pⁱ = Pᵖ + Dᵘ
     Bⁱ = max(Bᵖ + Bᴸⁱ, zero(Bᵖ))
     x = -Δt * min(Bᵖ + Bᴸⁱ, zero(Bᵖ))
@@ -825,7 +838,8 @@ end
 
 @inline component_saturated_fraction(μ, σ) = erfc(-standard_score(μ, zero(μ), σ) / sqrt(2 * one(μ))) / 2
 
-@inline face_condensate_flux_fraction(i, j, k, cl) =
+# The condensate flux fraction aʷ of face k, the mean of those of the components of its two cells
+@inline face_condensate_flux_fraction(stratification, i, j, k, cl) =
     (center_condensate_flux_fraction(i, j, k, cl) + center_condensate_flux_fraction(i, j, k-1, cl)) / 2
 
 @inline function face_eddy_time(i, j, k, grid, closure_ij, closure_fields, velocities, e)
@@ -835,7 +849,7 @@ end
     return ℓ / (𝕊ᴰ * u)
 end
 
-@inline function latent_correctionᶜᶜᶠ(i, j, k, grid, closure_ij, closure_fields, velocities, s, qʷ, θʷ, e, thermodynamics, cl,
+@inline function latent_correctionᶜᶜᶠ(stratification, i, j, k, grid, closure_ij, closure_fields, velocities, s, qʷ, θʷ, e, thermodynamics, cl,
                                       aʷ)
     @inbounds begin
         θ⁺ = θʷ[i, j, k]
@@ -868,7 +882,7 @@ end
     return (; ΔN²ᴸ, η, ηⁱ, ηʷⁱ, aᴺ = η * aʷ, c_q, c_θ, c_qⁱ, c_θⁱ)
 end
 
-@inline function store_latent_correction!(cl, i, j, k, interior, aʷ, L)
+@inline function store_latent_correction!(stratification, cl, i, j, k, interior, aʷ, L)
     FT = typeof(L.ΔN²ᴸ)
     @inbounds begin
         cl.aʷ[i, j, k] = ifelse(interior, aʷ, zero(FT))
@@ -893,9 +907,11 @@ end
     cl = closure_fields.subgrid_cloud.cloud
     θʷ, qʷ, thermodynamics = distributed_water(s, grid)
     kₛ = max(k, 2)
-    aʷ = face_condensate_flux_fraction(i, j, kₛ, cl)
-    L = latent_correctionᶜᶜᶠ(i, j, kₛ, grid, closure_ij, closure_fields, velocities, s, qʷ, θʷ, e, thermodynamics, cl, aʷ)
-    store_latent_correction!(cl, i, j, k, k > 1, aʷ, L)
+    stratification = latent_stratification(closure_ij.static_stability)
+    aʷ = face_condensate_flux_fraction(stratification, i, j, kₛ, cl)
+    L = latent_correctionᶜᶜᶠ(stratification, i, j, kₛ, grid, closure_ij, closure_fields, velocities, s, qʷ, θʷ, e, thermodynamics,
+                             cl, aʷ)
+    store_latent_correction!(stratification, cl, i, j, k, k > 1, aʷ, L)
 end
 
 @inline function condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cl)
@@ -905,8 +921,12 @@ end
     end
 end
 
-# The static stability of the applied fluxes with their latent correction
-@kernel function _latent_corrected_stability!(N², grid, closure, cl, s)
+# The static stability of the mixing length from that of the applied fluxes, N², for the stratification of the latent
+# correction: N² itself unless the stratification gives the mixing length its own
+@inline condensate_flux_length_stratification(stratification, N², cl, i, j, k) = N²
+
+# The static stability of the applied fluxes with their latent correction, and that of the mixing length
+@kernel function _latent_corrected_stability!(N², N²ℓ, grid, closure, cl, s)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     kₛ = max(k, 2)
@@ -916,9 +936,12 @@ end
         N²⁰ = N²[i, j, k]
         bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, kₛ, cl)
         Δqᶜ = distributed_condensateᶜᶜᶜ(i, j, kₛ, grid, s) - distributed_condensateᶜᶜᶜ(i, j, kₛ-1, grid, s)
-        N²⁺ = condensate_flux_stratification(closure_ij.static_stability.fraction.stratification, N²ᵉ, N²ᵇ, bᶜᵛ,
+        stratification = closure_ij.static_stability.fraction.stratification
+        N²⁺ = condensate_flux_stratification(stratification, N²ᵉ, N²ᵇ, bᶜᵛ,
                                              cl.qˡ[i, j, kₛ] - cl.qˡ[i, j, kₛ-1], Δqᶜ, Δzᶜᶜᶠ(i, j, kₛ, grid), N²⁰)
+        N²ℓ⁺ = condensate_flux_length_stratification(stratification, N²⁺, cl, i, j, kₛ)
         N²[i, j, k] = ifelse(k > 1, N²⁺, N²⁰)
+        N²ℓ[i, j, k] = ifelse(k > 1, N²ℓ⁺, N²⁰)
     end
 end
 
@@ -934,7 +957,7 @@ function applied_flux_stability_pass!(fields::SubgridCloudFields{<:AppliedFluxEn
                                       parameters)
     grid = model.grid
     compute_latent_correction!(fields, closure_fields, closure, model, tracers, parameters)
-    launch!(grid.architecture, grid, parameters, _latent_corrected_stability!, closure_fields.N², grid, closure,
+    launch!(grid.architecture, grid, parameters, _latent_corrected_stability!, closure_fields.N², closure_fields.N²ℓ, grid, closure,
             fields.cloud, applied_flux_state(model))
     compute_mixing_length_and_diffusivities!(closure_fields, closure, model, tracers, parameters)
     return nothing

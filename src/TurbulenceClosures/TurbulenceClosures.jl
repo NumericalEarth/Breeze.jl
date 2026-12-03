@@ -69,6 +69,8 @@ using Oceananigans.TurbulenceClosures:
     _viscous_flux_wx, _viscous_flux_wy, _viscous_flux_wz,
     _diffusive_flux_x, _diffusive_flux_y, _diffusive_flux_z
 
+using Oceananigans.Advection: densityᶜᶜᶜ, densityᶜᶜᶠ
+using Oceananigans.Operators: Az, volume
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.Utils: Utils, KernelParameters, launch!, prettysummary
 
@@ -259,6 +261,7 @@ include("pdf_saturation.jl")
 include("SHOC/assumed_pdfs.jl")
 
 include("subgrid_distribution.jl")
+include("tke_transport.jl")
 include("scalar_variance_transport.jl")
 include("variance_stability_functions.jl")
 include("applied_flux_energetics.jl")

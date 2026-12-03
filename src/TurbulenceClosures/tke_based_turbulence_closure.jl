@@ -125,6 +125,8 @@ GradientLimitedMixingLength(ℂˢ::Number, ℂⁱ::Number) = GradientLimitedMixi
 GradientLimitedMixingLength{FT}(ℂˢ) where FT = GradientLimitedMixingLength{FT}(ℂˢ, ℂˢ)
 GradientLimitedMixingLength{FT}(ℂˢ, ℂⁱ) where FT = GradientLimitedMixingLength(convert(FT, ℂˢ), convert(FT, ℂⁱ), one(FT))
 
+const BuoyancyLengthLimitedMixingLength = Union{LocalMinimumMixingLength, GradientLimitedMixingLength}
+
 Adapt.@adapt_structure LocalMinimumMixingLength
 Adapt.@adapt_structure GradientLimitedMixingLength
 
@@ -325,6 +327,7 @@ struct TKEClosureFields{K, N, L, KC, LC, SG, CS, C}
     Kᶜ :: K # eddy diffusivity for scalars, at (Center, Center, Face)
     Kᵉ :: K # eddy diffusivity for turbulent kinetic energy, at (Center, Center, Face)
     N² :: N # static stability, at (Center, Center, Face)
+    N²ℓ :: N # static stability that limits the mixing length, at (Center, Center, Face)
     S² :: N # effective squared shear of the stability functions, at (Center, Center, Face), without its floor
     ℓᵐ :: N # the primary mixing length, at (Center, Center, Face)
     ℓˢ :: N # stratification-only envelope, before capping at the surface length
@@ -341,6 +344,7 @@ Adapt.adapt_structure(to, fields::TKEClosureFields) =
                      adapt(to, fields.Kᶜ),
                      adapt(to, fields.Kᵉ),
                      adapt(to, fields.N²),
+                     adapt(to, fields.N²ℓ),
                      adapt(to, fields.S²),
                      adapt(to, fields.ℓᵐ),
                      adapt(to, fields.ℓˢ),
@@ -363,6 +367,7 @@ function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, trace
     Kᶜ = ZFaceField(grid, boundary_conditions=bcs.Kᶜ)
     Kᵉ = ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
     N² = ZFaceField(grid)
+    N²ℓ = ZFaceField(grid)
     S² = ZFaceField(grid)
     ℓ = ZFaceField(grid)
     ℓˢ = ZFaceField(grid)
@@ -375,7 +380,7 @@ function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, trace
 
     column_stability = column_stability_field(grid, closure_stability_functions(closure))
 
-    return TKEClosureFields(Kᵘ, Kᶜ, Kᵉ, N², S², ℓ, ℓˢ, ℓˢᶜ, Lᵉ, tracer_diffusivities, implicit_linear_coefficients, subgrid_cloud,
+    return TKEClosureFields(Kᵘ, Kᶜ, Kᵉ, N², N²ℓ, S², ℓ, ℓˢ, ℓˢᶜ, Lᵉ, tracer_diffusivities, implicit_linear_coefficients, subgrid_cloud,
                             column_stability)
 end
 
@@ -385,6 +390,13 @@ closure_static_stability(closure::TKEBasedTurbulenceClosure) = closure.static_st
 closure_static_stability(closure::TKEClosureArray) = first(closure).static_stability
 closure_stability_functions(closure::TKEBasedTurbulenceClosure) = closure.stability_functions
 closure_stability_functions(closure::TKEClosureArray) = first(closure).stability_functions
+closure_mixing_length(closure::TKEBasedTurbulenceClosure) = closure.mixing_length
+closure_mixing_length(closure::TKEClosureArray) = first(closure).mixing_length
+
+# The static stability a mixing length reads. The buoyancy length ℂˡᵇ √e / N of the lengths that have one is that
+# of the static stability of the mixing length, N²ℓ; the others read the static stability N² itself.
+@inline mixing_length_stratification(::AbstractMixingLength, closure_fields) = closure_fields.N²
+@inline mixing_length_stratification(::BuoyancyLengthLimitedMixingLength, closure_fields) = closure_fields.N²ℓ
 
 column_stability_field(grid, stability_functions) = nothing
 
@@ -556,17 +568,17 @@ column_kernel_parameters(::KernelParameters{S, O}) where {S, O} = KernelParamete
     mixing_lengthᶜᶜᶜ(i, j, k, grid, closure.mixing_length, closure, e, closure_fields)
 
 @inline mixing_lengthᶜᶜᶜ(i, j, k, grid, ::LocalMinimumMixingLength, closure, e, closure_fields) =
-    local_mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields.N²)
+    local_mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields.N²ℓ)
 
 @inline function mixing_lengthᶜᶜᶜ(i, j, k, grid, ml::GradientLimitedMixingLength, closure, e, closure_fields)
     ℓᶠ = @inbounds closure_fields.ℓˢᶜ[i, j, k]
-    return min(ℓᶠ, local_mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields.N²))
+    return min(ℓᶠ, local_mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields.N²ℓ))
 end
 
 @inline function mixing_lengthᶜᶜᶜ(i, j, k, grid, ml::AbstractMixingLength, closure, e, closure_fields)
     ℓˢ = closure_fields.ℓˢ
     ℓᶠ = @inbounds min(ℓˢ[i, j, k], ℓˢ[i, j, k+1]) + interior_slope(ml) * Δzᶜᶜᶜ(i, j, k, grid) / 2
-    return min(ℓᶠ, local_mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields.N²))
+    return min(ℓᶠ, local_mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields.N²ℓ))
 end
 
 #####
@@ -584,10 +596,13 @@ end
     @inbounds S²[i, j, k] = effective_shear_squaredᶜᶜᶠ(i, j, k, grid, closure_ij, velocities, e, closure_fields.ℓᵐ)
 end
 
-@kernel function _compute_tke_static_stability!(N², grid, closure, tracers, buoyancy, closure_fields)
+# The static stability, and that of the mixing length, which is the same until a subgrid distribution gives its own
+@kernel function _compute_tke_static_stability!(N², N²ℓ, grid, closure, tracers, buoyancy, closure_fields)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
-    @inbounds N²[i, j, k] = static_stabilityᶜᶜᶠ(i, j, k, grid, closure_ij.static_stability, buoyancy, tracers, closure_fields)
+    N²ᵢ = static_stabilityᶜᶜᶠ(i, j, k, grid, closure_ij.static_stability, buoyancy, tracers, closure_fields)
+    @inbounds N²[i, j, k] = N²ᵢ
+    @inbounds N²ℓ[i, j, k] = N²ᵢ
 end
 
 @kernel function _compute_tke_closure_fields!(closure_fields, grid, closure, velocities, tracers)
@@ -621,7 +636,8 @@ end
 @inline function dissipationᶜᶜᶜ(i, j, k, grid, closure, e, velocities, closure_fields)
     eᵢ = @inbounds e[i, j, k]
     ℓ = mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields)
-    𝕊ᴰ = dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure, closure_fields.S², closure_fields.N², e, closure_fields.ℓᵐ)
+    𝕊ᴰ = dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure, closure_fields.S², closure_fields.N², e, closure_fields.ℓᵐ,
+                                           closure_fields.N²ℓ)
     turbulent = eᵢ > 0
     e₊ = ifelse(turbulent, eᵢ, one(eᵢ))
     return ifelse(turbulent, 𝕊ᴰ * e₊ * sqrt(e₊) / ℓ, zero(eᵢ))
@@ -630,7 +646,8 @@ end
 @inline function tke_dissipation_rate(i, j, k, grid, closure, e, closure_fields)
     eᵢ = @inbounds e[i, j, k]
     ℓ = mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields)
-    𝕊ᴰ = dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure, closure_fields.S², closure_fields.N², e, closure_fields.ℓᵐ)
+    𝕊ᴰ = dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure, closure_fields.S², closure_fields.N², e, closure_fields.ℓᵐ,
+                                           closure_fields.N²ℓ)
     τ = closure.negative_tke_damping_time_scale
     return ifelse(eᵢ < 0, 1 / τ, 𝕊ᴰ * sqrt(abs(eᵢ)) / ℓ)
 end
@@ -677,6 +694,7 @@ function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
     diagnose_third_moment!(closure_fields.subgrid_cloud, subgrid_distribution(closure), closure_fields, closure, model, tracers, parameters)
 
     compute_subgrid_cloud!(closure_fields.subgrid_cloud, closure_fields, closure, model, tracers, parameters)
+    compute_tke_transport_velocity!(closure_fields.subgrid_cloud, tke_transport(subgrid_distribution(closure)), closure, model)
     compute_applied_flux_conversions!(closure_fields.subgrid_cloud, closure_fields, closure, model, tracers)
     compute_tke_budget!(closure_fields.subgrid_cloud, subgrid_distribution(closure), closure_fields, closure, model, tracers)
 
@@ -694,7 +712,7 @@ function compute_stability_and_diffusivities!(closure_fields, closure, model, tr
     launch!(arch, grid, parameters, _compute_tke_shear_squared!,
             closure_fields.S², grid, closure, model.velocities, tracers[TKE_NAME], closure_fields)
     launch!(arch, grid, parameters, _compute_tke_static_stability!,
-            closure_fields.N², grid, closure, tracers, buoyancy, closure_fields)
+            closure_fields.N², closure_fields.N²ℓ, grid, closure, tracers, buoyancy, closure_fields)
 
     compute_mixing_length_and_diffusivities!(closure_fields, closure, model, tracers, parameters)
 
@@ -704,7 +722,7 @@ end
 function compute_mixing_length_and_diffusivities!(closure_fields, closure, model, tracers, parameters)
     grid = model.grid
     compute_mixing_length!(closure_fields.ℓᵐ, closure_fields.ℓˢ, closure_fields.ℓˢᶜ, grid, closure, tracers[TKE_NAME],
-                           closure_fields.N²; parameters)
+                           mixing_length_stratification(closure_mixing_length(closure), closure_fields); parameters)
     compute_column_stability!(closure_fields.column_stability, grid, closure, closure_fields.N², model; parameters)
     launch!(grid.architecture, grid, parameters, _compute_tke_closure_fields!, closure_fields, grid, closure, model.velocities, tracers)
     return nothing
@@ -738,8 +756,9 @@ compute_subgrid_cloud!(::Nothing, closure_fields, closure, model, tracers, param
     sinks = explicit_tke_sinks(i, j, k, grid, closure_ij, closure_fields, e)
 
     T = tke_budget_transportᶜᶜᶜ(i, j, k, grid, closure_ij.subgrid_distribution, closure_fields.subgrid_cloud)
+    Tʷ = explicit_tke_transport(i, j, k, grid, closure_ij, closure_fields.subgrid_cloud, ρe, ρ)
 
-    @inbounds Gρe[i, j, k] += ρᵢ * (P + B⁺ + T + sinks)
+    @inbounds Gρe[i, j, k] += ρᵢ * (P + B⁺ + T + sinks) + Tʷ
 end
 
 function AtmosphereModels.compute_closure_tendencies!(Gⁿ, closure_fields, closure::FlavorOfTKEClosure, model)

@@ -151,7 +151,8 @@ end
     return dissipation_stability_function(closure.stability_functions, Ri)
 end
 
-@inline function dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure::RichardsonStabilityClosure, S²ᶠ, N², e=nothing, ℓ=nothing)
+@inline function dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure::RichardsonStabilityClosure, S²ᶠ, N², e=nothing, ℓ=nothing,
+                                                    N²ℓ=nothing)
     Ri = Riᶜᶜᶜ(i, j, k, grid, closure, S²ᶠ, N², e, ℓ)
     return dissipation_stability_function(closure.stability_functions, Ri)
 end

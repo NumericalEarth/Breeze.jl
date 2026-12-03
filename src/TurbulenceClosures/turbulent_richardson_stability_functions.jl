@@ -171,13 +171,15 @@ const TurbulentRichardsonClosure = TKEBasedTurbulenceClosure{<:Any, <:Any, <:TRS
     return τ² * @inbounds(N²[i, j, k]), τ² * S²
 end
 
-# At the centers, from the stored effective squared shear of the faces, S²ᶠ
-@inline function stratification_and_shear_numbersᶜᶜᶜ(i, j, k, grid, closure, S²ᶠ, N², e, ℓ)
+# At the centers, from the stored effective squared shear of the faces, S²ᶠ. The time scale is that of the mixing
+# length of the centers, so its buoyancy limit takes the static stability of the mixing length, N²ℓ.
+@inline function stratification_and_shear_numbersᶜᶜᶜ(i, j, k, grid, closure, S²ᶠ, N², e, ℓ, N²ℓ)
     S² = ℑbzᵃᵃᶜ(i, j, k, grid, face_valueᶜᶜᶠ, S²ᶠ) + closure.shear.minimum_shear_squared
     N²ᵢ = ℑbzᵃᵃᶜ(i, j, k, grid, face_valueᶜᶜᶠ, N²)
+    N²ℓᵢ = ℑbzᵃᵃᶜ(i, j, k, grid, face_valueᶜᶜᶠ, N²ℓ)
     τʷ = ℑbzᵃᵃᶜ(i, j, k, grid, face_valueᶜᶜᶠ, ℓ) / turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
     ml = closure.mixing_length
-    τᵇ⁻¹ = sqrt(max(N²ᵢ, zero(N²ᵢ))) / buoyancy_length_coefficient(ml)
+    τᵇ⁻¹ = sqrt(max(N²ℓᵢ, zero(N²ℓᵢ))) / buoyancy_length_coefficient(ml)
     τ = inv(max(inv(τʷ), τᵇ⁻¹))
     τ² = τ * τ
     return τ² * N²ᵢ, τ² * S²
@@ -203,7 +205,7 @@ end
     return dissipation_stability_function(closure.stability_functions, αᴺ, αˢ)
 end
 
-@inline function dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure::TurbulentRichardsonClosure, S²ᶠ, N², e, ℓ)
-    αᴺ, αˢ = stratification_and_shear_numbersᶜᶜᶜ(i, j, k, grid, closure, S²ᶠ, N², e, ℓ)
+@inline function dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure::TurbulentRichardsonClosure, S²ᶠ, N², e, ℓ, N²ℓ)
+    αᴺ, αˢ = stratification_and_shear_numbersᶜᶜᶜ(i, j, k, grid, closure, S²ᶠ, N², e, ℓ, N²ℓ)
     return dissipation_stability_function(closure.stability_functions, αᴺ, αˢ)
 end

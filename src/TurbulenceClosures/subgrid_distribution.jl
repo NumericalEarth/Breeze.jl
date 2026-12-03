@@ -120,7 +120,7 @@ the model, on the phase of the condensate of the water it distributes (`condensa
 liquid and ice for mixed-phase saturation adjustment. With P3 the distributed water is the vapor and the cloud
 liquid, which condenses over liquid; P3's ice enters through its relaxation rate and the saturation excess over ice.
 """
-struct DoubleGaussian{TS, SM, TM, SB, SK, PDF, VT, VS, FT}
+struct DoubleGaussian{TS, SM, TM, SB, SK, PDF, VT, VS, TT, FT}
     time_scale :: TS
     second_moments :: SM
     third_moment :: TM
@@ -129,6 +129,7 @@ struct DoubleGaussian{TS, SM, TM, SB, SK, PDF, VT, VS, FT}
     assumed_pdf :: PDF
     variance_transport :: VT
     variance_stability_functions :: VS
+    tke_transport :: TT
     ℂᵐ :: FT
 end
 
@@ -147,19 +148,21 @@ function DoubleGaussian(FT::DataType = Oceananigans.defaults.FloatType;
                              skewness = PolynomialSaturatedSkewness(FT; maximum_skewness = representable_skewness(assumed_pdf)),
                              variance_transport = ScalarVarianceTransport(FT),
                              variance_stability_functions = VarianceStabilityFunctions(FT),
+                             tke_transport = nothing,
                              ℂᵐ = 1)
     variance_transport = convert_component(FT, variance_transport)
     variance_stability_functions = convert_component(FT, variance_stability_functions)
+    tke_transport = convert_component(FT, tke_transport)
     return DoubleGaussian(time_scale, second_moments, third_moment, stratification_number_bound,
                                skewness, assumed_pdf, variance_transport,
-                               variance_stability_functions, convert(FT, ℂᵐ))
+                               variance_stability_functions, tke_transport, convert(FT, ℂᵐ))
 end
 
 convert_eltype(::Type{FT}, d::DoubleGaussian) where FT =
     DoubleGaussian(convert_eltype(FT, d.time_scale), map(c -> convert_component(FT, c),
                         (d.second_moments, d.third_moment, d.stratification_number_bound, d.skewness,
                          d.assumed_pdf, d.variance_transport,
-                         d.variance_stability_functions, d.ℂᵐ))...)
+                         d.variance_stability_functions, d.tke_transport, d.ℂᵐ))...)
 
 convert_component(FT, ::Nothing) = nothing
 convert_component(FT, c) = convert_eltype(FT, c)
@@ -261,18 +264,24 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
              distribution_component_fields(grid)...,
              qⁱ′sⁱ′ = CenterField(grid), qᵈ′² = CenterField(grid),
              applied_flux_conversion_fields(grid, energetics)...,
-             third_moment_fields(grid, distribution.third_moment)...)
+             latent_correction_fields(grid, latent_stratification(static_stability))...,
+             third_moment_fields(grid, distribution.third_moment)...,
+             tke_transport_fields(grid, distribution.tke_transport)...)
     return SubgridCloudFields(energetics, moments, cloud,
                               build_presolve_fields(grid, energetics, tracer_names))
 end
 
 function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
     centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bᴸⁱ, :Bⁱ, :Bⁱ⁻, :ωᴰ, :P, :Pⁱ, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :b_qᶜ, :ĉᵖΠ, :Bᵖ, :Pᵖ, :ε, :given, :stage_b_θ, :stage_b_qᵛ, :stage_b_qˡ, :stage_b_qⁱ, :stage_surface, :shortfall, :after_solves_ρθ, :stage_combination))
-    faces = (aʷ = ZFaceField(grid), aᴺ = ZFaceField(grid), ΔN²ᴸ = ZFaceField(grid), η = ZFaceField(grid), c_q = ZFaceField(grid), c_θ = ZFaceField(grid),
+    faces = (aʷ = ZFaceField(grid), ΔN²ᴸ = ZFaceField(grid), c_q = ZFaceField(grid), c_θ = ZFaceField(grid),
              ηⁱ = ZFaceField(grid), ηʷⁱ = ZFaceField(grid), c_qⁱ = ZFaceField(grid), c_θⁱ = ZFaceField(grid))
     return merge(centers, faces, (ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
                                   stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
 end
+
+# The fields of the latent correction particular to its stratification: the share η of the response of the distributed
+# condensate over an eddy time and the share aᴺ = η aʷ of the flux of the saturation excess that condenses
+latent_correction_fields(grid, stratification) = (aᴺ = ZFaceField(grid), η = ZFaceField(grid))
 
 build_presolve_fields(grid, ::AppliedFluxEnergetics, tracer_names) = NamedTuple(name => CenterField(grid) for name in tracer_names)
 #####
@@ -667,8 +676,13 @@ function compute_subgrid_cloud!(fields::SubgridCloudFields, closure_fields, clos
     compute_subgrid_cloud_budget_fluxes!(fields, subgrid_distribution(closure), closure_fields, closure, model, tracers)
     compute_subgrid_distribution!(fields, closure_fields, closure, model)
     solve_static_stability!(closure.static_stability, fields.energetics, fields, closure_fields, closure, model, tracers, parameters)
+    distribute_applied_fluxes!(latent_stratification(closure_static_stability(closure)), fields.energetics, fields, closure_fields,
+                               closure, model, tracers, parameters)
     return nothing
 end
+
+# A further evaluation of the distribution on the diffusivities of the applied fluxes, for a stratification that has one
+distribute_applied_fluxes!(stratification, energetics, fields, closure_fields, closure, model, tracers, parameters) = nothing
 
 solve_static_stability!(static_stability, energetics, args...) = nothing
 solve_static_stability!(::CondensateFluxFractionStability, energetics, args...) = applied_flux_stability!(energetics, args...)
