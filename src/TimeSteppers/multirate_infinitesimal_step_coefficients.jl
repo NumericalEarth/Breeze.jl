@@ -117,23 +117,28 @@ function strong_stability_coefficient(α, β, γ)
     M = zeros(n, n)
     M[2:n, 1:s] .= K
 
-    # Absolutely monotonic at r: M (I + r M)⁻¹ ≥ 0 and (I + r M)⁻¹ 𝟏 ≥ 0.
-    function absolutely_monotonic(r)
+    # Absolutely monotonic at r: M (I + r M)⁻¹ ≥ 0 and (I + r M)⁻¹ 𝟏 ≥ 0, to within `tolerance`.
+    function absolutely_monotonic(r, tolerance)
         inverse = zeros(n, n)
         for column in 1:n, row in 1:n
             identity = row == column ? 1.0 : 0.0
             inverse[row, column] = identity - r * sum(M[row, m] * inverse[m, column] for m in 1:row-1; init=0.0)
         end
-        tolerance = 1e-12
         return all(M * inverse .≥ -tolerance) && all(sum(inverse, dims=2) .≥ -tolerance)
     end
 
-    absolutely_monotonic(1e-9) || return 0.0
+    # Whether there is a decomposition at all is decided to within the round-off of the coefficients.
+    absolutely_monotonic(1e-9, 1e-12) || return 0.0
 
+    # The radius is bisected without a tolerance, so that the result never exceeds it: `Δt / C` is
+    # the interval sinks are budgeted over (`AtmosphereModels.stage_time_step`), and a sink that
+    # takes all of a species over an interval shorter than the forward-Euler step that applies it
+    # takes more than all of it. A tolerance of 1e-12 overestimates `C` by as many parts in 1e12
+    # as the inverse of the slope of the entry that changes sign: 4 to 15 for the sets below.
     lower, upper = 0.0, 16.0
     for _ in 1:60
         r = (lower + upper) / 2
-        absolutely_monotonic(r) ? (lower = r) : (upper = r)
+        absolutely_monotonic(r, 0.0) ? (lower = r) : (upper = r)
     end
 
     return lower
