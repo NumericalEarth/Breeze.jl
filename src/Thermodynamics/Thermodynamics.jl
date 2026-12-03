@@ -15,7 +15,7 @@ export ThermodynamicConstants, ReferenceState, ExnerReferenceState, compute_refe
        liquid_latent_heat, ice_latent_heat,
        saturation_vapor_pressure, saturation_vapor_pressure_log_slope,
        saturation_vapor_pressure_liquid_fraction_log_slope, saturation_specific_humidity, supersaturation,
-       air_pressure, psychrometric_correction,
+       air_pressure, psychrometric_correction, isobaric_saturation_adjustment_factor,
        equilibrium_saturation_specific_humidity, adjustment_saturation_specific_humidity,
        dewpoint_temperature,
        vapor_pressure, relative_humidity,

@@ -148,6 +148,46 @@ the P3 scheme.
 """
 @inline psychrometric_correction(ℒ, qᵛ⁺, cᵖ, ∂ln_pᵛ⁺∂T) = 1 + ℒ * qᵛ⁺ * ∂ln_pᵛ⁺∂T / cᵖ
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the saturation adjustment factor at fixed pressure, ``Γ = 1 + dq^{v+}/dq^c``: the change of the
+supersaturation ``q^v - q^{v+}`` per unit of condensate ``q^c`` formed from vapor at fixed total water and enthalpy,
+
+```math
+Γ = 1 - q^{v+} \\frac{R^v}{R^m} + \\frac{ℒ}{c^{pm}} \\frac{∂ q^{v+}}{∂ T} , \\qquad
+\\frac{∂ q^{v+}}{∂ T} = q^{v+} \\frac{∂ \\ln p^{v+}}{∂ T} .
+```
+
+The latent heat warms the air by ``ℒ / c^{pm}`` per unit of condensate, which raises ``q^{v+}``; with
+``q^{v+} = p^{v+} R^m / (p R^v)`` the vapor lost lowers it at ``q^{v+} R^v / R^m``. `qᵛ⁺` is the saturation
+specific humidity over the condensing surface, `ℒ` the latent heat of the condensate, `∂ln_pᵛ⁺∂T` the logarithmic
+slope of the saturation vapor pressure over that surface ([`saturation_vapor_pressure_log_slope`](@ref)), and `q`
+the moisture mass fractions of ``R^m`` and ``c^{pm}``.
+
+This is the one linearization of saturation at fixed pressure: the relaxation of a supersaturation by condensation
+takes the time ``Γ τ``, and the equilibrium condensate of a parcel changes by ``1 / Γ`` per unit of its total water.
+
+```jldoctest
+using Breeze.Thermodynamics
+
+constants = ThermodynamicConstants()
+q = MoistureMassFractions(0.015)
+Γ = isobaric_saturation_adjustment_factor(0.015, 2.5e6, 0.064, q, constants)
+round(Γ, digits=3)
+
+# output
+3.334
+```
+"""
+@inline function isobaric_saturation_adjustment_factor(qᵛ⁺, ℒ, ∂ln_pᵛ⁺∂T, q, constants)
+    Rᵛ = vapor_gas_constant(constants)
+    Rᵐ = mixture_gas_constant(q, constants)
+    cᵖᵐ = mixture_heat_capacity(q, constants)
+    ∂qᵛ⁺∂T = qᵛ⁺ * ∂ln_pᵛ⁺∂T
+    return 1 - qᵛ⁺ * Rᵛ / Rᵐ + ∂qᵛ⁺∂T * ℒ / cᵖᵐ
+end
+
 #####
 ##### Phase equilibrium types
 #####

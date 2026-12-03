@@ -10,7 +10,7 @@ using Oceananigans.BoundaryConditions: BoundaryCondition, Flux, Bottom, total_bo
 
 @inline bottom_boundary_flux(bc, i, j, grid, c, args...) = zero(grid)
 
-using Breeze.Thermodynamics: mixture_heat_capacity, mixture_gas_constant, exner_exponent,
+using Breeze.Thermodynamics: isobaric_saturation_adjustment_factor, mixture_heat_capacity, mixture_gas_constant, exner_exponent,
                              VaporEquivalentExponent, DryExponent
 
 @inline exner_exponent_moisture_derivative(::DryExponent, R̂, ĉᵖ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ) = zero(R̂)
@@ -757,7 +757,7 @@ end
     ℒ, log_slope = condensate_latent_heat_and_log_slope(equilibrium, constants, T)
     ∂qᵛ⁺∂T = qᵛ⁺ * log_slope
     B = θʷ * Π * ((cᵖᵛ - cᵖᵈ) + ĉᵖ * ln_p * κ′) - (cᵖᵛ - cᵖᵈ) * T
-    D = 1 - qᵛ⁺ * Rᵛ / Rᵐ + ∂qᵛ⁺∂T * ℒ / cᵖᵐ
+    D = isobaric_saturation_adjustment_factor(qᵛ⁺, ℒ, log_slope, q, constants)
     v_q = 1 - qᵛ⁺ * (Rᵛ - Rᵈ) / Rᵐ - ∂qᵛ⁺∂T * B / cᵖᵐ
     v_θ = ∂qᵛ⁺∂T * ĉᵖ * Π / cᵖᵐ
     return (; qᵛ⁺, v_q, v_θ, D)
