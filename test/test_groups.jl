@@ -28,6 +28,7 @@ const TEST_GROUPS = Dict(
         "mean_solar_zenith_angle",
         "microphysics_relaxation",
         "moist_static_stability",
+        "multi_region_atmosphere_model",
         "number_concentration",
         "numerical_radiation_column_round_trip",
         "open_boundary_momentum",
@@ -46,6 +47,7 @@ const TEST_GROUPS = Dict(
         "terrain_following_latlon",
         "unit_tests",
         "utils",
+        "yin_yang_atmosphere_model",
     ],
     "2" => [
         "acoustic_substepping_components",
@@ -84,6 +86,8 @@ const TEST_GROUPS = Dict(
         "terrain_following_split_explicit",
         "tke_closure",
         "tke_physics",
+        "yin_yang_seam_fluxes",
+        "yin_yang_tke_closure",
     ],
     "3" => [
         "acoustic_substepping_open_boundaries",
@@ -137,6 +141,7 @@ const TEST_GROUPS = Dict(
         "turbulence_closures",
         "vertical_diffusion",
         "wall_fluxes",
+        "yin_yang_conservation",
     ],
 )
 
