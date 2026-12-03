@@ -262,7 +262,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The coefficient of ``q_{k+1}`` in row `k` of the vertically implicit solve of the prognostic `q`
 contributed by `closure` with fields `closure_fields`, for the closure scalar `id` (a `Val` index
@@ -280,7 +280,7 @@ The closure's contribution to the diagonal is not supplied separately: it is der
 @inline closure_implicit_upper_diagonal(i, j, k, grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) = zero(grid)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The coefficient of ``q_{k′}`` in row `k′ + 1` of the vertically implicit solve contributed by
 `closure` (the `LinearAlgebra.Tridiagonal` convention, as in Oceananigans' `ivd_lower_diagonal`).
@@ -291,7 +291,7 @@ across the bottom boundary face. The default is zero.
 @inline closure_implicit_lower_diagonal(i, j, k′, grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) = zero(grid)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The linear coefficient `λ` of row `k` contributed by `closure`, the Breeze analogue of
 Oceananigans' `implicit_linear_coefficient` for the closure-supplied transport: the solve treats
