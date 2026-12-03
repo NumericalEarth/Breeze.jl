@@ -519,8 +519,7 @@ equivalent seed radius, but those are not two independent parameters.
 
 The count deliberately excludes thermodynamic and transport properties; prescribed
 aerosol distributions and cloud number; Boolean pathway choices; `NumericalFloors`;
-sink-limiter iterations and its safety timescale; the numerical caps on the rain and cloud
-number densities; small-mass cleanup thresholds; and quadrature or
+sink-limiter iterations and its safety timescale; small-mass cleanup thresholds; and quadrature or
 lookup-table resolution. Those must be measured, specified, compared, or convergence
 tested rather than silently absorbed into ``\mathbb{C}``. Coefficients embedded in the
 external ice tables are also outside the 83: they require a versioned table generator
@@ -586,8 +585,6 @@ acts on only one species.
 | ``\mathbb{C}_{\mathrm{form},4}`` | `AerosolActivation.activation_timescale` | Droplet activation relaxation time [s], default 1 |
 | ``\mathbb{C}_{\mathrm{homf},2}`` | `homogeneous_freezing_timescale` | Homogeneous freezing relaxation time [s], default 10 |
 | ``\mathbb{C}_{\mathrm{phas},2}`` | `maximum_ice_number_density` | Global ice number cap [m⁻³], ``2 \times 10^6`` |
-| | `maximum_rain_number_density` | Numerical cap on the rain number density [m⁻³], default ``10^8``; not a free parameter |
-| | `maximum_cloud_number_density` | Numerical cap on the prognostic cloud droplet number density [m⁻³], default ``10^{10}``; not a free parameter |
 | ``T_0``           | | Freezing point, 273.15 K |
 
 ## [Particle Properties](@id p3_particle_properties)
@@ -3011,21 +3008,20 @@ interval that need not match that timescale:
   that is below ``n_{\min}``: the floor limits a rate and repairs no state. It is adapted
   from [Breeze PR 1078](https://github.com/NumericalEarth/Breeze.jl/pull/1078);
 - the relaxations of number towards its size-distribution bounds and of ice number
-  towards its cap are advanced by backward Euler over the stage. The size bounds are
-  proportional to the mass, so they close on zero where the stage leaves none, and the
-  relaxation down to the upper one is weighted by
-  ``\mathrm{clamp}((q̃ - q^s) / q^s, 0, 1)``, with ``q̃`` the mass density the stage leaves
-  and ``q^s = ρ \,`` `minimum_mass_mixing_ratio`: a cell that transport empties of mass
-  keeps its number for the mass that returns. Number left alone in this way is bounded by
-  nothing, and number that advection or an open boundary carries into air without the
-  species would accumulate there, so each number density is also relaxed, at the full rate
-  and whatever the mass, down to a cap that does not depend on the mass:
-  `maximum_rain_number_density` (``10^8`` m⁻³), `maximum_cloud_number_density`
-  (``10^{10}`` m⁻³, where the droplet number is prognostic) and
-  `maximum_ice_number_density`. Of the weighted relaxation to the size bound and the
-  relaxation to the cap, the stronger acts, which is continuous in the number and the
-  mass. With a steady number source ``S`` into a cell without mass, the number settles at
-  the cap plus ``S τ_\text{sink}``;
+  towards its cap are advanced by backward Euler over the stage, towards the bounds of
+  the mass density ``q̃`` that the stage leaves: with ``ñ`` what it leaves of the number
+  and ``q̃ n_1 ≤ n ≤ q̃ n_2`` the bounds, the number ends the stage at
+  ``ñ + Δt \, (\mathrm{clamp}(ñ, q̃ n_1, q̃ n_2) - ñ) / (τ_\text{sink} + Δt)``. The
+  number is slaved to the mass by these bounds everywhere, as in P3
+  ([Morrison & Milbrandt (2015a)](@cite Morrison2015parameterization)) and in the
+  two-moment schemes of Morrison and of Seifert and Beheng. The bounds are proportional
+  to the mass, so where the stage leaves none they close on zero, and number without
+  mass decays to zero: one stage leaves ``τ_\text{sink} / (τ_\text{sink} + Δt)`` of it,
+  which is never negative. Nothing else bounds a number without mass, and number that
+  advection or an open boundary carries into air without the species would otherwise
+  accumulate there; with a steady number source ``S`` into such a cell the number
+  settles at ``S τ_\text{sink}``. The ice number density is capped at
+  `maximum_ice_number_density` as well, whatever the ice mass;
 - rime mass and volume loss is bounded by what the stage leaves of each.
 
 Under a strong-stability-preserving multirate step the stage interval is
@@ -3036,7 +3032,11 @@ to vapor" cleanup, because that requires state mutation with a paired ``θ``
 correction.
 
 The advection operator is a separate matter: unless it is bounds-preserving, a
-stage update can return any density negative. P3's `negative_moisture_correction`
+stage update can return any density negative. Bounds-preserving advection of the P3
+masses and numbers, such as `WENO(bounds = (0, Inf))`, is required: because the number
+is slaved to the mass, a cell that advection leaves with a non-positive mass and a
+positive number loses that number, and mass carried back into it has only the number of
+the lower size bound, the largest particles the scheme admits, which fall fastest. P3's `negative_moisture_correction`
 is `nothing` by default, because a repair that overwrites the prognostics between
 stages breaks multistage time integration. Passing `SpeciesBorrowing()` applies a
 repair at the top of `update_state!`, before the rates see the state. It:

@@ -582,40 +582,22 @@ end
 # The bounds per unit mass, `n₁` and `n₂`, are those of the state the rates are evaluated at
 # where they depend on it (the table bracket of ice, the shape parameter of cloud droplets).
 #
-# Where the stage leaves no mass, the bounds close on zero, and the relaxation toward the upper
-# one would drain the number. Transport that is not sign-preserving leaves such cells next to
-# falling rain, with the number still positive; mass that is carried back into a drained cell
-# has no number to go with it, its mean size sits at the largest the scheme admits, and its
-# fall speed is the largest there is. The relaxation down to the upper bound is therefore
-# weighted by
+# The number is slaved to the mass by these bounds everywhere, as it is in P3 and in the
+# two-moment schemes of Morrison and of Seifert and Beheng. Where the stage leaves no mass the
+# bounds close on zero, and a number without mass decays to zero at the rate `1 / τ`: over one
+# stage it goes from `c̃` to `c̃ τ / (τ + Δt)`, which is not negative for any `Δt`. Nothing
+# else bounds a number without mass, and transport can pile it up: number that advection or an
+# open boundary carries into air without the species would stay there, and more would arrive.
+# (A rain number density of 2 × 10¹⁷ m⁻³ with no rain mass was seen at the corner of a nested
+# domain while such number was left to transport; single-precision WENO fluxes overflow there.)
+# With a steady source `S` of number into a cell without mass, the stage leaves `S (τ + Δt)`
+# before the relaxation and `S τ` after it.
 #
-#     w(q̃) = clamp((q̃ - qˢ) / qˢ, 0, 1),    qˢ = ρ * minimum_mass_mixing_ratio,
-#
-# with `qˢ` the mass density below which P3 treats a species as absent:
-#
-#     c⁺ = c̃ + Δt (max(c̃, q̃ n₁) - c̃ + w(q̃) (min(c̃, q̃ n₂) - c̃)) / (τ + Δt).
-#
-# A number above its upper bound is left to transport below `qˢ`, relaxed in full above
-# `2 qˢ`, and the weight is linear in between. The relaxation up to the lower bound is not
-# weighted: with no mass that bound is zero, and it is what brings a negative number back. The
-# tendency is still continuous in `c̃` and `q̃`, divides by no mass, and leaves `c⁺` between
-# `c̃` and the bound.
-#
-# A number that is left to transport is bounded by nothing, and transport can pile it up:
-# number that advection or an open boundary carries into air without the species stays there,
-# and more arrives. (A rain number density of 2 × 10¹⁷ m⁻³ with no rain mass has been seen at
-# the corner of a nested domain, where single-precision WENO fluxes overflow.) Each number
-# density therefore also has a cap `nᶜ` that does not depend on the mass, and the relaxation
-# down to it is not weighted:
-#
-#     c⁺ = c̃ + Δt (max(c̃, q̃ n₁) - c̃ + min(w(q̃) (min(c̃, q̃ n₂) - c̃), min(c̃, nᶜ) - c̃)) / (τ + Δt).
-#
-# Of the two relaxations downward the stronger acts, so a number above the cap falls to it at
-# the rate `1 / τ` whatever the mass, and one below it is relaxed as above: left alone without
-# mass, so that a cell which transport empties of mass keeps the number for the mass that
-# returns. The caps are `maximum_rain_number_density`, `maximum_cloud_number_density` and
-# `maximum_ice_number_density`, the first two far above any number the processes produce. The
-# minimum of two continuous functions is continuous, so there is still no switch.
+# This asks transport to keep the mass that goes with a number. Advection that is not
+# sign-preserving leaves cells next to falling rain with a non-positive mass and a positive
+# number; that number is drained, the mass carried back into such a cell has only the number of
+# the lower bound, the largest particles the scheme admits, and it falls fastest. The P3 numbers
+# and masses therefore need bounds-preserving advection, such as `WENO(bounds = (0, Inf))`.
 
 struct P3NumberRelaxations{FT}
     cloud :: FT  # tendency replacing the explicit cloud number relaxation, minus that relaxation
@@ -627,40 +609,17 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The tendency that relaxes a number density into the bounds `lower ≤ c ≤ upper` implicitly over
-the coming stage, minus the explicit relaxation tendency `explicit` that the process rates
-already carry:
-`(max(c̃, lower) - c̃ + min(weight * (min(c̃, upper) - c̃), min(c̃, cap) - c̃)) / (τ + Δt) - explicit`,
-which is `(clamp(c̃, lower, upper) - c̃) / (τ + Δt) - explicit` for a `weight` of one and no `cap`.
+the coming stage, at the rate `1 / τ`, minus the explicit relaxation tendency `explicit` that
+the process rates already carry: `(clamp(c̃, lower, upper) - c̃) / (τ + Δt) - explicit`.
 
 `c̃` is the number density that the stage start and every tendency but the relaxation leave,
-and the bounds, with `lower ≤ upper`, are those of the mass that they leave. A number below
-`lower` rises to it at the rate `1 / τ`, and one above `upper` falls to it at the rate
-`weight / τ`, with `weight` the [`number_relaxation_weight`](@ref) of that mass, between zero
-and one. A number above `cap`, a bound that does not depend on the mass, with `lower ≤ cap`,
-falls to it at the rate `1 / τ` whatever the `weight`: the stronger of the two relaxations
-downward acts. Zero (so that the explicit relaxation stands) before the first time step, when
-the stage interval is not known.
+and the bounds, with `lower ≤ upper`, are those of the mass that they leave. Without mass both
+are zero, and the number decays to `c̃ τ / (τ + Δt)` over the stage. Zero (so that the explicit
+relaxation stands) before the first time step, when the stage interval is not known.
 """
-@inline function bounded_number_relaxation(c̃, lower, upper, explicit, τ, stage, weight = one(c̃),
-                                           cap = oftype(c̃, Inf))
-    to_upper = weight * (min(c̃, upper) - c̃)
-    to_cap = min(c̃, cap) - c̃
-    implicit = (max(c̃, lower) - c̃ + min(to_upper, to_cap)) / (τ + stage.Δt)
+@inline function bounded_number_relaxation(c̃, lower, upper, explicit, τ, stage)
+    implicit = (clamp(c̃, lower, upper) - c̃) / (τ + stage.Δt)
     return ifelse(AM.stage_interval_is_known(stage), implicit - explicit, zero(explicit))
-end
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The weight of the relaxation of a number down to the upper size bound of the mass density `q̃`
-that the stage leaves: `clamp((q̃ - qˢ) / qˢ, 0, 1)`, with `qˢ` the mass density below which
-the species is treated as absent. Zero for `q̃ ≤ qˢ`, where there is no mass whose size the
-number could be bounded by, and one for `q̃ ≥ 2 qˢ`. A threshold `qˢ` of zero gives the step at
-`q̃ = 0`.
-"""
-@inline function number_relaxation_weight(q̃, qˢ)
-    ramp = clamp((q̃ - qˢ) / max(qˢ, floatmin(qˢ)), zero(q̃), one(q̃))
-    return ifelse(qˢ > 0, ramp, ifelse(q̃ > 0, one(q̃), zero(q̃)))
 end
 
 # What the stage start and every tendency leave of the field `name`, given the P3 process
@@ -672,31 +631,28 @@ end
     FT = typeof(ρ)
     parameters = p3.process_rates
     τ = parameters.sink_limiting_timescale
-    ρqˢ = ρ * FT(p3.minimum_mass_mixing_ratio) # the mass density below which a species is absent
 
     # Rain: the bounds on the slope of the exponential distribution, `λ₁ ≤ λʳ ≤ λ₂`, bound the
-    # number by `q̃ λ³ / π ρʷ`, and the number density is capped.
+    # number by `q̃ λ³ / π ρʷ`.
     rain_explicit = ρ * rates.rain_number_correction
     ρq̃ʳ = max(0, stage_remainder_with(i, j, k, G.ρqʳ, stage, Val(:ρqʳ), result.tendency_ρqʳ))
     ρñʳ = stage_remainder_with(i, j, k, G.ρnʳ, stage, Val(:ρnʳ), result.tendency_ρnʳ - rain_explicit)
-    rain_cap = FT(parameters.maximum_rain_number_density)
-    rain_upper = min(rain_number_from_slope(ρq̃ʳ, parameters.maximum_rain_slope, parameters), rain_cap)
-    rain_lower = min(rain_number_from_slope(ρq̃ʳ, parameters.minimum_rain_slope, parameters), rain_upper)
-    rain = bounded_number_relaxation(ρñʳ, rain_lower, rain_upper, rain_explicit, τ, stage,
-                                     number_relaxation_weight(ρq̃ʳ, ρqˢ), rain_cap)
+    rain = bounded_number_relaxation(ρñʳ,
+                                     rain_number_from_slope(ρq̃ʳ, parameters.minimum_rain_slope, parameters),
+                                     rain_number_from_slope(ρq̃ʳ, parameters.maximum_rain_slope, parameters),
+                                     rain_explicit, τ, stage)
 
     # Ice: the λ limiter bounds the number per unit of total ice mass (with the liquid coating
-    # where it is tracked), and the number density is capped, with or without ice mass.
+    # where it is tracked), and the number density is capped.
     ice_explicit = ρ * (rates.ice_number_correction - rates.ni_limit)
     ρq̃ⁱ = max(0, stage_remainder_with(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ), result.tendency_ρqⁱ))
     ρq̃ʷⁱ = max(0, stage_remainder_with(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ), result.tendency_ρqʷⁱ))
     ρq̃ⁱ = ρq̃ⁱ + ifelse(liquid_fraction_routing_active(parameters), ρq̃ʷⁱ, zero(ρ))
     ρñⁱ = stage_remainder_with(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ), result.tendency_ρnⁱ - ice_explicit)
-    ice_cap = FT(parameters.maximum_ice_number_density)
-    ice_upper = min(maximum_ice_number(properties.nⁱ_maximum_per_mass, ρq̃ⁱ), ice_cap)
+    ice_upper = min(maximum_ice_number(properties.nⁱ_maximum_per_mass, ρq̃ⁱ),
+                    FT(parameters.maximum_ice_number_density))
     ice_lower = min(properties.nⁱ_minimum_per_mass * ρq̃ⁱ, ice_upper)
-    ice = bounded_number_relaxation(ρñⁱ, ice_lower, ice_upper, ice_explicit, τ, stage,
-                                    number_relaxation_weight(ρq̃ⁱ, ρqˢ), ice_cap)
+    ice = bounded_number_relaxation(ρñⁱ, ice_lower, ice_upper, ice_explicit, τ, stage)
 
     cloud = p3_cloud_number_relaxation(i, j, k, G, stage, p3, p3.aerosol, ρ, ℳ, properties, rates, result, τ)
 
@@ -713,7 +669,7 @@ end
 
 # Cloud droplets: the bounds on the mean droplet diameter bound the number by
 # `6 q̃ λ³ / π ρʷ (μ + 1)(μ + 2)(μ + 3)` at the bounds of the slope `λ`, with the shape
-# parameter `μ` of the state the rates are evaluated at, and the number density is capped.
+# parameter `μ` of the state the rates are evaluated at.
 @inline function p3_cloud_number_relaxation(i, j, k, G, stage, p3, ::AerosolActivation, ρ, ℳ,
                                             properties, rates, result, τ)
     FT = typeof(ρ)
@@ -723,11 +679,9 @@ end
     ρñᶜˡ = stage_remainder_with(i, j, k, G.ρnᶜˡ, stage, Val(:ρnᶜˡ), result.tendency_ρnᶜˡ - explicit)
     μᶜˡ = liu_daum_shape_parameter(max(ℳ.nᶜˡ, FT(p3.minimum_number_mixing_ratio)) * ρ, p3.cloud.shape)
     minimum_slope, maximum_slope = cloud_slope_bounds(μᶜˡ, parameters)
-    cap = FT(parameters.maximum_cloud_number_density)
-    upper = min(cloud_number_from_slope(ρq̃ᶜˡ, maximum_slope, μᶜˡ, parameters.liquid_water_density), cap)
-    lower = min(cloud_number_from_slope(ρq̃ᶜˡ, minimum_slope, μᶜˡ, parameters.liquid_water_density), upper)
-    weight = number_relaxation_weight(ρq̃ᶜˡ, ρ * FT(p3.minimum_mass_mixing_ratio))
-    return bounded_number_relaxation(ρñᶜˡ, lower, upper, explicit, τ, stage, weight, cap)
+    lower = cloud_number_from_slope(ρq̃ᶜˡ, minimum_slope, μᶜˡ, parameters.liquid_water_density)
+    upper = cloud_number_from_slope(ρq̃ᶜˡ, maximum_slope, μᶜˡ, parameters.liquid_water_density)
+    return bounded_number_relaxation(ρñᶜˡ, lower, upper, explicit, τ, stage)
 end
 
 #####

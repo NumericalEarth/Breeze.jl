@@ -283,14 +283,6 @@ struct ProcessRate{FT, VE, LF}
     # Applied as a relaxation sink whenever nⁱ × ρ exceeds the maximum.
     maximum_ice_number_density :: FT         # ℂᵖʰᵃˢ₂ [1/m³]
 
-    # Numerical limits on the rain and cloud droplet number densities, far above any that
-    # the processes produce. The size bounds limit a number by its mass, and are not applied
-    # downward where there is no mass; these limits are, so that number which transport
-    # carries into air without rain or cloud cannot accumulate there. The cloud limit acts
-    # only where the droplet number is prognostic.
-    maximum_rain_number_density :: FT        # [1/m³]
-    maximum_cloud_number_density :: FT       # [1/m³]
-
     # Liquid fraction clipping threshold (Milbrandt et al. 2025)
     # Fl < this: instantly freeze all qwi to rime; Fl > (1 - this): fully melt to rain.
     # Implemented as a relaxation drain over refreezing_timescale.
@@ -367,14 +359,6 @@ Unicode identifier, such as `ℂᵃᵘᵗᵒ₁`. The public fields and construc
 descriptive; each calibratable field comment records its exact `ℂ` symbol. Physical
 constants, case inputs, switches, and numerical safeguards do not receive `ℂ`. See the
 [complete calibration inventory](@ref p3_calibration_inventory).
-
-`maximum_rain_number_density` and `maximum_cloud_number_density` are numerical
-safeguards, not calibratable values: caps on the rain and cloud droplet number densities,
-far above any number the processes produce, toward which a larger number is relaxed over
-`sink_limiting_timescale` whether or not the cell holds rain or cloud mass. They keep
-number that transport carries into air without rain or cloud from accumulating there. The
-cloud cap acts only where the droplet number is prognostic. `maximum_ice_number_density`
-is the corresponding, physically motivated cap on the ice number density.
 
 Ice terminal-velocity, projected-area, collection, and ventilation integrals are
 read from the P3 lookup tables by [`read_lookup_tables`](@ref).
@@ -583,11 +567,6 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         # configured maximum divided by ρ.
         maximum_ice_number_density = 2e6,  # [1/m³]
 
-        # Numerical limits on the rain and cloud droplet number densities, applied by
-        # the same relaxation whether or not there is mass.
-        maximum_rain_number_density = 1e8,   # [1/m³]
-        maximum_cloud_number_density = 1e10, # [1/m³]
-
         # Liquid fraction clipping (Milbrandt et al. 2025)
         liquid_fraction_clipping_threshold = 0.01,
         complete_melting_liquid_fraction = 0.99,
@@ -693,8 +672,6 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         FT(sink_limiting_timescale),
         Int(coupled_sink_limiting_iterations),
         FT(maximum_ice_number_density),
-        FT(maximum_rain_number_density),
-        FT(maximum_cloud_number_density),
         FT(liquid_fraction_clipping_threshold),
         FT(complete_melting_liquid_fraction),
         FT(tiny_ice_to_rain_threshold),
