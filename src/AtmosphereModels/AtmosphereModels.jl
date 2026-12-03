@@ -177,8 +177,8 @@ using Oceananigans.Utils: prettysummary, launch!
 # Convert Δt to the kernel-compatible time type for `grid`'s architecture.
 # Metal cannot load Float64 kernel arguments, so we must convert at the launch
 # site for Float32 grids. Reactant tracing breaks if we convert outside the
-# kernel — BreezeReactantExt overrides this for `ReactantState` archs to pass
-# Δt through unchanged.
+# kernel — BreezeReactantExt overrides this for `ReactantState` archs to
+# convert to TracedRNumber in a @jit context.
 @inline kernel_time_step(arch, grid, Δt) = convert(eltype(grid), Δt)
 
 # Whether `Δt` is not yet a valid time step (NaN, infinite or non-positive, as during model

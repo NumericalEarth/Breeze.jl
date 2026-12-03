@@ -2946,11 +2946,20 @@ multi-stage time stepper applies rates evaluated at one state to another, over a
 interval that need not match that timescale:
 
 - every explicit sink is advanced in Patankar form against what the state the coming stage
-  starts from, and every other tendency, leave of its donor, ``c̃``: the loss ``L``
-  becomes ``L c̃ / (c̃ + Δt L)``, so ``c̃ / (1 + Δt L / c̃) ≥ 0`` for any stage
-  interval ``Δt``. Each transfer is scaled by the fraction of the species it draws
-  on, which scales the recipient's gain by the same factor and conserves the
-  exchange;
+  starts from, and every other tendency, leave of its donor, ``c̃``. The Patankar weight
+  ``c̃ / (c̃ + Δt L)`` on the loss ``L`` leaves ``c̃ / (1 + Δt L / c̃) ≥ 0`` for any stage
+  interval ``Δt``, but it is ``1 - Δt L / c̃ + O(Δt^2)``, below one wherever there is a
+  sink, which makes every sink first-order accurate in ``Δt``. The weight is therefore
+  blended with the explicit loss: the loss becomes ``φ L`` with
+  ```math
+  φ = \frac{c̃}{c̃ + \max(0, Δt L - β c̃)} , \qquad β = \frac{1}{2} ,
+  ```
+  which is exactly one where the sinks ask for no more than the share ``β`` of what is
+  left, ``Δt L ≤ β c̃``, and is continuous in ``c̃``, ``Δt`` and ``L``. Where they ask
+  for more, they leave ``c̃ - φ Δt L = (1 - β) c̃^2 / ((1 - β) c̃ + Δt L)``, which is
+  ``(1 - β) c̃`` at ``Δt L = β c̃``, decreases with ``Δt L``, and is positive for any
+  ``Δt``. Each transfer is scaled by the fraction of the species it draws on, which
+  scales the recipient's gain by the same factor and conserves the exchange;
 - the vapor exchange of liquid is a relaxation, and is advanced by backward Euler over
   the stage in place of the saturation-adjustment caps: cloud liquid relaxes towards
   its equilibrium condensate ``\max(0, s̄) / ξ^l`` at the droplets' vapor relaxation rate
@@ -2989,7 +2998,7 @@ interval that need not match that timescale:
   mass at the tabulated lower ``λ`` bound for ice, whose mass includes the liquid
   coating where it is tracked. With ``ñ`` what the stage and the sinks that remove number
   with mass leave of the number, the number-only loss ``L`` is advanced in Patankar form
-  against ``b = \max(0, ñ - n_{\min})`` and becomes ``L b / (b + Δt L)``. The number
+  against ``b = \max(0, ñ - n_{\min})`` and becomes ``L b / (b + \max(0, Δt L - β b))``. The number
   then approaches ``n_{\min}`` over a long stage and does not pass it for any ``Δt``,
   and the sink is switched off where ``ñ`` is already below ``n_{\min}``. The fraction is
   no larger than the Patankar fraction of all the explicit number sinks together, and

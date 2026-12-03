@@ -76,8 +76,8 @@ Concrete subtypes:
     ``Δτ = Δt/N`` (``N`` rounded up to a multiple of 6 so ``β N`` is integral),
     with stage-dependent counts ``Nτ = β N``.
 
-  - [`MonolithicFirstStage`](@ref) — stage 1 collapses to a single substep of
-    size ``Δt/3``; stages 2 and 3 are the same as `ConstantSubstepSize`.
+  - [`MonolithicFirstStage`](@ref) — every stage shorter than ``5 Δt / 12`` takes a
+    single substep over its interval; longer stages are the same as `ConstantSubstepSize`.
 """
 abstract type AcousticSubstepDistribution end
 
@@ -115,11 +115,14 @@ struct ConstantSubstepSize <: AcousticSubstepDistribution end
 """
 $(TYPEDEF)
 
-Acoustic substep distribution where stage 1 collapses to a single substep
-of size ``Δt/3``; stages 2 and 3 are the same as
-[`ConstantSubstepSize`](@ref) (``N/2`` and ``N`` substeps of size
-``Δτ = Δt/N``). Under a multirate infinitesimal step, every stage shorter than
-``5 Δt / 12`` takes a single substep over its interval.
+Acoustic substep distribution where every stage shorter than ``5 Δt / 12`` takes a
+single substep over its interval ``β Δt``, and longer stages are the same as
+[`ConstantSubstepSize`](@ref).
+
+The name comes from WS-RK3, whose only such stage is the first (``β = 1/3``): stage 1
+takes one substep of size ``Δt/3``, and stages 2 and 3 take ``N/2`` and ``N`` substeps
+of size ``Δτ = Δt/N``. Under a multirate infinitesimal step, more than one stage, and
+not necessarily the first, can be shorter than ``5 Δt / 12``.
 """
 struct MonolithicFirstStage <: AcousticSubstepDistribution end
 

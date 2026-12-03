@@ -985,7 +985,8 @@ transport_density_forcing_weights(::PostLoopScalarTendencies, β, d, i, ks) = ma
 # After the post-loop build, which left the dry air's share of the divergence of the stage's mass
 # flux Fᵢ in the transport density tendency (`cache_post_loop_transport!`): add that of the mass
 # flux Rᵢ of the stage's correction, which the scalars' tendencies carry too, and add the sum to
-# the accumulators of later stages.
+# the accumulators of later stages. Its dry share, like that of Fᵢ, is formed from the stage-entry
+# dry density, since the loop has recovered the stage-end one (`scalar_state_dry_density`).
 function complete_transport_density_tendency!(ts::MultirateInfinitesimalStep, model)
     i = ts.stage[]
     (; β, d) = ts.tableau
@@ -997,7 +998,7 @@ function complete_transport_density_tendency!(ts::MultirateInfinitesimalStep, mo
     R = stage_correction_mass_fluxes(ts.transport_mass_fluxes, ts, model)
     launch!(architecture(grid), grid, :xyz, _complete_transport_density_tendency!,
             ts.substepper.transport_density_tendency, map(k -> T[k - 1], ks), grid, R,
-            model.dynamics.dry_density, total_density(model.dynamics), forcing_weights(β, d, i, ks))
+            scalar_state_dry_density(model), total_density(model.dynamics), forcing_weights(β, d, i, ks))
     return nothing
 end
 

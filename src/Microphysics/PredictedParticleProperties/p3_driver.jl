@@ -209,8 +209,8 @@ struct GridLiquidRelaxationStage{I, G, S}
 end
 
 # What the stage start and every other tendency leave of the cloud, the rain and the liquid
-# coating of ice, per unit mass, and the vapor that the stage starts with above the current
-# fields, which the rates are evaluated at.
+# coating of ice, per unit mass, the vapor that the stage starts with above the current
+# fields, which the rates are evaluated at, and the vapor tendency accumulated so far.
 @inline function liquid_relaxation_stage(grid_stage::GridLiquidRelaxationStage, aerosol, ρ)
     i, j, k = grid_stage.i, grid_stage.j, grid_stage.k
     G = grid_stage.tendencies
@@ -223,10 +223,12 @@ end
     qʷⁱ = AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)) / ρ
     @inbounds ρqᵛ = stage.current.ρqᵛ[i, j, k]
     Δqᵛ = (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
+    Gᵛ = AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)) / ρ
     unbounded = convert(typeof(Δt), Inf)
     return LiquidRelaxationStage(Δt, ifelse(active, qᶜˡ, zero(qᶜˡ)), ifelse(active, nᶜˡ, zero(nᶜˡ)), active,
                                  ifelse(active, Δqᵛ, zero(Δqᵛ)),
-                                 ifelse(active, qʳ, unbounded), ifelse(active, qʷⁱ, unbounded))
+                                 ifelse(active, qʳ, unbounded), ifelse(active, qʷⁱ, unbounded),
+                                 ifelse(active, Gᵛ, zero(Gᵛ)))
 end
 
 @inline liquid_interval(s::GridLiquidRelaxationStage, fallback) =
@@ -362,14 +364,14 @@ end
     φʷⁱ = patankar_sink_fraction(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ), ρ * coating_loss)
 
     # The number-only sinks, floored at the fewest particles that can carry the mass the stage
-    # and the mass sinks leave. A Patankar-limited loss leaves the fraction `φ` of what it is
-    # drawn from. The sinks that are scaled by the smaller of two fractions are counted as
-    # `patankar_limited_rates` scales them.
+    # and the mass sinks leave. A loss `L` that is weighted by `φ` leaves `c̃ - φ Δt L` of the
+    # `c̃` it is drawn from. The sinks that are scaled by the smaller of two fractions are
+    # counted as `patankar_limited_rates` scales them.
     Δt = stage.Δt
     known = AM.stage_interval_is_known(stage)
 
-    ρqʳ_left = φʳ * max(0, max(0, AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ))) -
-                           Δt * κʳ * ρ * rates.rain_evaporation)
+    ρqʳ_left = max(0, max(0, AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ))) -
+                      Δt * ρ * (κʳ * rates.rain_evaporation + φʳ * rain_loss))
     ρnʳ_min = rain_number_from_slope(ρqʳ_left, p3.process_rates.minimum_rain_slope, p3.process_rates)
     ρnʳ_left = max(0, AM.stage_remainder(i, j, k, G.ρnʳ, stage, Val(:ρnʳ))) -
                Δt * ρ * (min(κʳ, κⁿʳ) * rates.rain_evaporation_number +
@@ -379,7 +381,7 @@ end
     # The ice mass that sets the size bound includes the liquid coating where it is tracked.
     ρqʷⁱ_left = max(0, AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ))) -
                 Δt * ρ * (φʷⁱ * (coating_loss - coating_shedding) + min(φᶜˡ, φʷⁱ) * coating_shedding)
-    ρqⁱ_left = φⁱ * max(0, AM.stage_remainder(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ))) +
+    ρqⁱ_left = max(0, max(0, AM.stage_remainder(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ))) - Δt * ρ * φⁱ * ice_loss) +
                ifelse(liquid_on_ice, max(0, ρqʷⁱ_left), zero(ρ))
     ρnⁱ_min = properties.nⁱ_minimum_per_mass * ρqⁱ_left
     dry_number_loss = rates.melting_number + (rates.sublimation_number - rates.coating_evaporation_number)
