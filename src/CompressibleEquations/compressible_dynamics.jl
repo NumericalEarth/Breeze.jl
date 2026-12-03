@@ -585,11 +585,13 @@ default_timestepper(::SplitExplicitTimeDiscretization) = :AcousticRungeKutta3
 default_timestepper(::ExplicitTimeStepping) = :SSPRungeKutta3
 
 # The slow tendencies of `SplitExplicitTimeDiscretization` omit the vertical pressure gradient and the
-# buoyancy, which only the acoustic substeps of `AcousticRungeKutta3` integrate
+# buoyancy, which only the acoustic substeps of `AcousticRungeKutta3` and `MultirateInfinitesimalStep` integrate
 AtmosphereModels.validate_timestepper(::Val{:AcousticRungeKutta3}, ::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) = nothing
+AtmosphereModels.validate_timestepper(::Val{:MultirateInfinitesimalStep}, ::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) = nothing
 
 AtmosphereModels.validate_timestepper(::Val{name}, ::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) where name =
-    throw(ArgumentError("CompressibleDynamics(SplitExplicitTimeDiscretization()) requires timestepper = :AcousticRungeKutta3, got :$name."))
+    throw(ArgumentError(string("CompressibleDynamics(SplitExplicitTimeDiscretization()) requires timestepper = ",
+                               ":AcousticRungeKutta3 or :MultirateInfinitesimalStep, got :", name, ".")))
 
 #####
 ##### Show methods
