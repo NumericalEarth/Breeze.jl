@@ -26,10 +26,11 @@ global_interior(field) = interior(field)
 global_interior(field::Field{<:Any, <:Any, <:Any, <:Any, <:MultiRegionGrid}) =
     cat((interior(getregion(field, r)) for r in regions(field.grid))...; dims=partition_dimension(field.grid.partition))
 
-# Every prognostic field of the two models agrees to `rtol`, which is bit for bit at zero
-function test_prognostic_fields_agree(single, multi; rtol=0)
+# Every prognostic field of the two models agrees to `rtol`, which is bit for bit at zero, or to `atol`,
+# for a field that is zero but for rounding, whose rounding differs between the kernels of the regions
+function test_prognostic_fields_agree(single, multi; rtol=0, atol=0)
     for (name, field) in pairs(prognostic_fields(single))
-        @test global_interior(field) ≈ global_interior(prognostic_fields(multi)[name]) rtol=rtol
+        @test global_interior(field) ≈ global_interior(prognostic_fields(multi)[name]) rtol=rtol atol=atol
     end
 end
 
@@ -148,7 +149,9 @@ end
             single = open_boundary_model(box)
             multi = open_boundary_model(MultiRegionGrid(box; partition=XPartition(2)))
             step_both!(single, multi, 2, 2)
-            test_prognostic_fields_agree(single, multi; rtol=rounding)
+            # ρv is zero but for rounding, so it agrees to the rounding of the momentum, not to its own
+            atol = rounding * maximum(abs, single.momentum.ρu)
+            test_prognostic_fields_agree(single, multi; rtol=rounding, atol)
             ρu = global_interior(multi.momentum.ρu)
             @test all(==(6), view(ρu, 1, :, :)) && all(==(6), view(ρu, size(box, 1) + 1, :, :))
         end
