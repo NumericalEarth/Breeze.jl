@@ -237,10 +237,22 @@ neither allocates nor advects it.
   and `P3Microphysics`, defaulting to `DiagnosticVaporExcess()`.
   With `DiagnosticVaporExcess()`, the field is not allocated and is
   absent from `prognostic_field_names`; diagnostics that need local saturation use
-  ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the bounded G&M (2008)
+  ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the G&M (2008)
   adjustment fires before the M&G rates, shifting the local ``q^v``,
   ``q^{cl}``, and ``T`` (and thus ``q^{v+l}(T)``) so that
-  ``q^v - q^{v+l}`` matches the advected ``δq^{v+l}``. The M&G semi-analytic
+  ``q^v - q^{v+l}`` matches the advected ``δq^{v+l}``. With ``Γ^l`` the saturation
+  response of the host's constraint, the cloud-water increment is
+  ``ε = C - φ E``, with a condensing part
+  ``C = \max(0, q^v - q^{v+l} - \max(0, δq^{v+l})) / Γ^l`` and an evaporating part
+  ``E = \max(0, δq^{v+l} - (q^v - q^{v+l})) / Γ^l``, of which at most one is non-zero.
+  Neither is clamped. Condensate forms from vapor above saturation only, so condensation
+  relaxes the excess toward the positive part of the prognostic one: where
+  ``δq^{v+l} < 0`` it condenses nothing in subsaturated air, and takes air that the host
+  diagnoses as supersaturated to saturation and no further. Since ``Γ^l ≥ 1``, it never
+  asks for more than the vapor. Evaporation is weighted by the blended Patankar fraction
+  ``φ = q^{cl} / (q^{cl} + \max(0, E - q^{cl}/2))`` (see
+  Positivity under [Prognostic Variables and Tendencies](@ref p3_prognostics)), which is one where it asks for no more than
+  half the cloud and leaves ``q^{cl} + ε > 0`` where it asks for more. The M&G semi-analytic
   rates then run on this post-G&M state — the "diagnostic vapor excess"
   they see is ``q^v_{\text{post-GM}} - q^{v+l}(T_{\text{post-GM}})``, not the
   host's ``δq^{v+l}`` field. Like the end-of-step ``δq^{v+l}`` reset, the
@@ -2510,7 +2522,7 @@ mass / number ratio. Breeze runs with ``μ^r = 0``.
 | Symbol | Name | Units | Description |
 |--------|------|-------|-------------|
 | ``ρq^v`` | Water vapor density | kg/m³ | The host-coupled moisture variable |
-| ``ρδq^{v+l}`` | Density-weighted vapor excess over liquid, ``δq^{v+l} = q^v - q^{v+l}`` | kg/m³ | Prognostic vapor-excess path, selected by the `vapor_excess` keyword, which defaults to `DiagnosticVaporExcess()`. With `DiagnosticVaporExcess()`, the field is not allocated and is absent from `prognostic_field_names`; diagnostics use ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the bounded G&M (2008) adjustment is active. |
+| ``ρδq^{v+l}`` | Density-weighted vapor excess over liquid, ``δq^{v+l} = q^v - q^{v+l}`` | kg/m³ | Prognostic vapor-excess path, selected by the `vapor_excess` keyword, which defaults to `DiagnosticVaporExcess()`. With `DiagnosticVaporExcess()`, the field is not allocated and is absent from `prognostic_field_names`; diagnostics use ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the G&M (2008) adjustment is active. |
 
 ### Derived Quantities
 

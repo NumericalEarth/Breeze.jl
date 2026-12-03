@@ -6,7 +6,8 @@ using Breeze
 using Breeze.AtmosphereModels: StageStart, accumulated_tendency, patankar_fraction, patankar_sink_fraction,
                                 sequential_sink_fractions, stage_interval_is_known, stage_remainder
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions,
-                             LiquidIcePotentialTemperatureState, PlanarLiquidSurface, PlanarIceSurface,
+                             LiquidIcePotentialTemperatureState, LiquidIceDensityState,
+                             PlanarLiquidSurface, PlanarIceSurface,
                              saturation_specific_humidity, density, temperature, with_temperature,
                              air_pressure
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticlePropertiesMicrophysics,
@@ -258,6 +259,137 @@ end
     unknown = StageStart(fields, fields, false, FT(Inf))
     @test sequential_sink_fractions(1, 1, 1, G, unknown, Val(:c), FT(0.4), FT(0.1)) == (1, 1)
     @test sequential_sink_fractions(1, 1, 1, G, unknown, Val(:c), zero(FT), zero(FT)) == (1, 1)
+end
+
+#####
+##### The alignment with a prognostic vapor excess keeps cloud and vapor non-negative
+#####
+##### The cloud-water increment is the equilibrium condensate of the vapor above the positive
+##### part of the prognostic excess, less a Patankar-weighted evaporation: no clamp. It is
+##### compared with the clamped increment it replaces, which it reproduces wherever no clamp
+##### was active and the evaporation asks for no more than half the cloud.
+#####
+
+@testset "Prognostic vapor excess alignment keeps cloud and vapor non-negative [$FT]" for FT in (Float32, Float64)
+    constants = ThermodynamicConstants(FT)
+    p3 = PredictedParticlePropertiesMicrophysics(FT; vapor_excess=Breeze.PrognosticVaporExcess())
+    β = Breeze.AtmosphereModels.unweighted_sink_share
+    pˢᵗ = FT(1e5)
+    rng = LinearCongruentialGenerator(UInt64(20261202))
+    unclamped = weighted = subsaturated_target = saturating = tiny = 0
+
+    for n in 1:20_000
+        T = FT(230 + 75 * uniform!(rng))
+        P = FT(3e4 + 7e4 * uniform!(rng))
+        # Cloud from none to a few g/kg, and what transport can leave: zero or slightly negative
+        qᶜˡ = FT(10^(-10 + 8 * uniform!(rng)))
+        n % 7 == 0 && (qᶜˡ = zero(FT))
+        n % 11 == 0 && (qᶜˡ = -FT(1e-9) * FT(uniform!(rng)))
+        qˡ = max(0, qᶜˡ)
+
+        # Vapor from half of saturation to 20% above it, and none at all
+        closure = iseven(n) ? :pressure : :density
+        dry = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), MoistureMassFractions(zero(FT), qˡ, zero(FT)), pˢᵗ, P),
+                               T, constants)
+        qᵛ = saturation_specific_humidity(T, density(dry, constants), constants, PlanarLiquidSurface()) *
+             FT(0.5 + 0.7 * uniform!(rng))
+        n % 13 == 0 && (qᵛ = zero(FT))
+        q = MoistureMassFractions(qᵛ, qˡ, zero(FT))
+        𝒰ᵖ = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, pˢᵗ, P), T, constants)
+        𝒰 = closure == :pressure ? 𝒰ᵖ :
+            with_temperature(LiquidIceDensityState(zero(FT), q, pˢᵗ, density(𝒰ᵖ, constants)), T, constants)
+        ρᵗʰ = density(𝒰, constants)
+        qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
+        s = qᵛ - qᵛ⁺ˡ
+
+        # A prognostic excess near the diagnosed one, of either sign, and far from it
+        spread = FT(10^(-9 + 6.5 * uniform!(rng))) * FT(2 * uniform!(rng) - 1)
+        δqᵛ⁺ˡ = if n % 5 == 0
+            qᵛ⁺ˡ * FT(-1.5 + 1.8 * uniform!(rng))
+        elseif n % 17 == 0
+            zero(FT)
+        else
+            s + spread
+        end
+
+        aligned = @inferred PPP.prognostic_vapor_excess_adjustment(p3, qᶜˡ, qᵛ⁺ˡ, δqᵛ⁺ˡ, T, ρᵗʰ, 𝒰, constants)
+        ε = aligned.cloud_water_adjustment
+        @test ε isa FT
+        @test isfinite(ε)
+
+        # Positivity, with no clamp: cloud that is there stays there, vapor is never overdrawn.
+        # What the weight leaves of the cloud, qᶜˡ² / (qᶜˡ + 2E), is positive; it is below the
+        # rounding of qᶜˡ where the evaporation asks for more than qᶜˡ / eps.
+        @test aligned.qᶜˡ ≥ min(0, qᶜˡ)
+        asked = max(0, δqᵛ⁺ˡ - s)
+        (qᶜˡ > 0) & (asked < qᶜˡ / (8 * eps(FT))) && @test aligned.qᶜˡ > 0
+        qᶜˡ ≤ 0 && @test ε ≥ 0
+        @test aligned.qᵛ ≥ 0
+        @test aligned.q.vapor == qᵛ - ε
+        @test aligned.q.liquid == qˡ + ε
+        @test aligned.qᶜˡ == qᶜˡ + ε
+
+        # The clamped increment that this one replaces
+        Γˡ = Breeze.Microphysics.thermodynamic_adjustment_factor(qᵛ⁺ˡ, T, 𝒰, constants)
+        @test Γˡ ≥ 1
+        raw = (qᵛ - qᵛ⁺ˡ - δqᵛ⁺ˡ) / Γˡ
+        evaporation_clamp = raw < -max(0, qᶜˡ)
+        ε¹ = max(raw, -max(0, qᶜˡ))
+        sign_clamp = (δqᵛ⁺ˡ < 0) & (ε¹ > 0)
+        ε² = ifelse(sign_clamp, zero(FT), ε¹)
+        dead_band = abs(ε²) < 100 * eps(FT) * max(qᵛ⁺ˡ, qᵛ)
+
+        if sign_clamp
+            # Subsaturated by the prognostic excess: the old increment was zero, whatever the
+            # host diagnosed, and jumped to `s / Γˡ` at δqᵛ⁺ˡ = 0. This one condenses the
+            # host's supersaturation only, and is the same at δqᵛ⁺ˡ = 0.
+            at_zero = PPP.prognostic_vapor_excess_adjustment(p3, qᶜˡ, qᵛ⁺ˡ, zero(FT), T, ρᵗʰ, 𝒰, constants)
+            @test ε == max(0, s) / Γˡ
+            @test ε == max(0, at_zero.cloud_water_adjustment)
+            s ≤ 0 ? (subsaturated_target += 1) : (saturating += 1)
+            # It leaves the air no lower than saturation, to first order in ε
+            s > 0 && @test aligned.qᵛ - aligned.qᵛ⁺ˡ > -FT(0.2) * s - 100 * eps(FT) * qᵛ⁺ˡ
+        elseif evaporation_clamp | (-raw > β * max(0, qᶜˡ))
+            # Evaporation that asks for more than half the cloud is weighted
+            weighted += 1
+            @test raw ≤ ε ≤ 0
+            @test ε ≥ -max(0, qᶜˡ)
+            @test ε ≈ -max(0, qᶜˡ) * raw / (raw - (1 - β) * max(0, qᶜˡ)) atol=eps(FT)*max(0, qᶜˡ) rtol=100*eps(FT)
+        else
+            # No clamp was active: the increment is the same, to the last bit. That includes
+            # the increments that the dead band used to zero.
+            @test ε == raw
+            dead_band ? (tiny += 1) : (unclamped += 1)
+        end
+    end
+
+    # Every regime is sampled
+    @test unclamped > 2_000
+    @test weighted > 2_000
+    @test subsaturated_target > 200
+    @test saturating > 200
+    FT == Float32 && @test tiny > 20
+
+    # Continuous across the threshold of the weight and across δqᵛ⁺ˡ = 0
+    T, P, qᶜˡ = FT(285), FT(9e4), FT(1e-4)
+    q₀ = MoistureMassFractions(zero(FT), qᶜˡ, zero(FT))
+    𝒰₀ = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q₀, pˢᵗ, P), T, constants)
+    qᵛ = saturation_specific_humidity(T, density(𝒰₀, constants), constants, PlanarLiquidSurface()) * FT(1.01)
+    𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), MoistureMassFractions(qᵛ, qᶜˡ, zero(FT)), pˢᵗ, P),
+                         T, constants)
+    ρᵗʰ = density(𝒰, constants)
+    qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
+    s = qᵛ - qᵛ⁺ˡ
+    @test s > 0
+    increment(δ) = PPP.prognostic_vapor_excess_adjustment(p3, qᶜˡ, qᵛ⁺ˡ, δ, T, ρᵗʰ, 𝒰, constants).cloud_water_adjustment
+    @test increment(-s / 1000) == increment(zero(FT)) == increment(-10 * s) > 0
+    @test increment(s / 1000) ≈ increment(zero(FT)) rtol=2e-3
+    @test increment(s) == 0
+    Γˡ = Breeze.Microphysics.thermodynamic_adjustment_factor(qᵛ⁺ˡ, T, 𝒰, constants)
+    δ½ = s + Γˡ * qᶜˡ / 2      # asks for half the cloud
+    @test increment(δ½) ≈ -qᶜˡ / 2 rtol=1e-4
+    @test increment(δ½ * (1 + FT(1e-3))) ≈ increment(δ½) rtol=FT(0.1)
+    @test -qᶜˡ < increment(s + 100 * Γˡ * qᶜˡ) < -FT(0.99) * qᶜˡ
 end
 
 #####

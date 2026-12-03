@@ -27,21 +27,36 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Bounded Grabowski–Morrison saturation adjustment applied before the
+Grabowski–Morrison saturation adjustment applied before the
 Morrison–Gettelman semi-analytic rates. It aligns `qᵛ`, `qᶜˡ`, `T`, `qᵛ⁺ˡ`, and
 `qᵛ⁺ⁱ` with each other before the per-species rate equations are evaluated.
 
 Given the advected vapor excess over liquid ``δqᵛ⁺ˡ``, the diagnostic local
 ``qᵛ - qᵛ⁺ˡ``, and the saturation response ``Γˡ = 1 + dqᵛ⁺ˡ/dqᶜˡ`` of
-`Microphysics.thermodynamic_adjustment_factor`, compute the cloud-water increment
+`Microphysics.thermodynamic_adjustment_factor`, the cloud-water increment that would
+bring the two together is ``(qᵛ - qᵛ⁺ˡ - δqᵛ⁺ˡ) / Γˡ``. It is applied as a condensing and
+an evaporating part, of which at most one is non-zero,
 
 ```math
-ε = (qᵛ - qᵛ⁺ˡ - δqᵛ⁺ˡ) / Γˡ
+ε = C - φ E , \\qquad
+C = \\frac{\\max(0, \\, qᵛ - qᵛ⁺ˡ - \\max(0, δqᵛ⁺ˡ))}{Γˡ} , \\qquad
+E = \\frac{\\max(0, \\, δqᵛ⁺ˡ - (qᵛ - qᵛ⁺ˡ))}{Γˡ} .
 ```
 
-clamped to physical limits: ``ε`` cannot evaporate more cloud than is locally
-available (``ε ≥ -qᶜˡ``), and when the advected ``δqᵛ⁺ˡ`` is negative
-``ε ≤ 0`` (no spurious condensation). The returned ``rate = ε / τ`` is
+Condensation relaxes the vapor excess toward that of liquid in equilibrium with it, as the
+implicit relaxation does (`liquid_equilibrium_condensate`): condensate forms from vapor above
+saturation only, so the target of the condensing branch is the positive part of the prognostic
+excess, and ``C`` is the difference between the equilibrium condensates of the diagnosed and
+the prognostic excess. Where ``δqᵛ⁺ˡ ≥ 0`` it is ``(qᵛ - qᵛ⁺ˡ - δqᵛ⁺ˡ) / Γˡ``. Where
+``δqᵛ⁺ˡ < 0`` the adjustment condenses nothing in subsaturated air and no more than
+``(qᵛ - qᵛ⁺ˡ) / Γˡ``, which takes the air to saturation, where the host diagnoses a
+supersaturation; ``C`` is continuous across ``δqᵛ⁺ˡ = 0``. Since ``Γˡ ≥ 1``, ``C ≤ qᵛ``.
+
+Evaporation draws on the cloud, and is weighted by the blended Patankar fraction
+``φ = qᶜˡ / (qᶜˡ + \\max(0, E - qᶜˡ/2))`` of `AtmosphereModels.patankar_fraction`: ``φ = 1``
+where it asks for no more than half the cloud, and ``qᶜˡ + ε > 0`` where it asks for more.
+
+The returned ``rate = ε / τ`` is
 sized to `sink_limiting_timescale`, so one host step with
 ``dt = sink_limiting_timescale`` reproduces the one-shot ``ε`` exactly. If
 the host integrates with ``dt ≠ τ`` the vapor-excess alignment relaxes over multiple
@@ -96,14 +111,16 @@ end
     # cloud lowers qᵛ - qᵛ⁺ˡ by Γˡ ε to first order and the aligned excess lands on δqᵛ⁺ˡ.
     Γˡ = thermodynamic_adjustment_factor(qᵛ⁺ˡ, T, 𝒰, constants)
 
-    cloud_water_adjustment = (qᵛ - qᵛ⁺ˡ - δqᵛ⁺ˡ) / Γˡ
-    cloud_water_adjustment = max(cloud_water_adjustment, -max(0, qᶜˡ))
-    cloud_water_adjustment = ifelse(δqᵛ⁺ˡ < 0,
-                                    min(cloud_water_adjustment, zero(FT)),
-                                    cloud_water_adjustment)
-    cloud_water_adjustment = ifelse(abs(cloud_water_adjustment) <
-                                    100 * eps(FT) * max(qᵛ⁺ˡ, qᵛ),
-                                    zero(FT), cloud_water_adjustment)
+    # Condensation forms liquid from vapor above saturation only: its target is the positive
+    # part of the prognostic excess, so that it takes the air no lower than saturation where
+    # the prognostic excess is negative, and condenses nothing in subsaturated air.
+    vapor_excess = qᵛ - qᵛ⁺ˡ
+    condensation = max(0, vapor_excess - max(0, δqᵛ⁺ˡ)) / Γˡ
+    # Evaporation draws on the cloud, in Patankar form: all of it where it asks for no more
+    # than half the cloud, and less than the cloud where it asks for more.
+    evaporation = max(0, δqᵛ⁺ˡ - vapor_excess) / Γˡ
+    φ = patankar_fraction(qᶜˡ, 1, evaporation)
+    cloud_water_adjustment = condensation - φ * evaporation
     adjusted_moisture = MoistureMassFractions(qᵛ - cloud_water_adjustment,
                                               q.liquid + cloud_water_adjustment,
                                               q.ice)
