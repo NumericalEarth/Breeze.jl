@@ -71,7 +71,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_
                                thermodynamic_density_name, specific_prognostic_moisture,
                                moisture_prognostic_name, condensate_field_names, condensate_liquid_fraction,
                                prognostic_moisture_phase_fractions, saturation_adjusted_equilibrium,
-                               total_condensate_density
+                               total_condensate_density, kernel_time_step
 using Breeze.PotentialTemperatureFormulations: PotentialTemperatureFormulations, LiquidIcePotentialTemperatureFormulation
 using Breeze.Solvers: NewtonSolver
 using Breeze.RoundingTreatments: RoundToNearest, offset_rounding_key, rounded_add, rounding_key, rounding_error
