@@ -7,6 +7,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using Breeze.AtmosphereModels: fill_bounded_halo_regions!
 using Breeze.TurbulenceClosures: TKE_NAME
 using Oceananigans
 using Oceananigans.BoundaryConditions: fill_halo_regions!
@@ -45,10 +46,26 @@ panel_minimum(field, r) = minimum(Array(parent(getregion(field, r))))
             @test panel_minimum(K, r) ≥ 0
         end
 
-        # The interpolation alone, without the clipping of the closure fields, does overshoot below
-        # zero, so the test above is not vacuous
+        # The unbounded interpolation does overshoot below zero, so the test above is not vacuous
         fill_halo_regions!(Kᵘ)
         @test min(panel_minimum(Kᵘ, 1), panel_minimum(Kᵘ, 2)) < 0
+    end
+
+    @testset "Bounded halo fill stays within the donor range" begin
+        # A step between 0 and 6, bounded and unbounded, in the interior and above an immersed bottom
+        bottom_grid = ImmersedBoundaryGrid(grid, GridFittedBottom((λ, φ) -> ifelse(sind(4λ) > 0.5, 500, 0)))
+        for g in (grid, bottom_grid)
+            c = CenterField(g)
+            set!(c, (λ, φ, z) -> ifelse(mod(floor(λ / 10), 2) == 0, 6, 0))
+            fill_bounded_halo_regions!(c)
+            for r in 1:2
+                data = Array(parent(getregion(c, r)))
+                @test minimum(data) ≥ 0
+                @test maximum(data) ≤ 6
+            end
+            fill_halo_regions!(c)
+            @test min(panel_minimum(c, 1), panel_minimum(c, 2)) < 0
+        end
     end
 
     @testset "Sheared, heated state steps stably; edges match the interior and lat-lon" begin

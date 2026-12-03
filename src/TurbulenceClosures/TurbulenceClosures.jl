@@ -15,11 +15,10 @@ using DocStringExtensions: TYPEDEF, TYPEDFIELDS
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Oceananigans
-using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions, fill_halo_regions!
+using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions
 using Oceananigans.BuoyancyFormulations: ∂z_b
 using Oceananigans.Fields: CenterField, ZFaceField, ZeroField
 using Oceananigans.Grids: Center, Face, inactive_cell
-using Oceananigans.MultiRegion: YinYangGridOfSomeKind
 
 using Oceananigans.Operators:
     # Face-centered difference operators with area metrics
@@ -58,7 +57,7 @@ using Breeze.Utils: @regional
 using ..AtmosphereModels: AtmosphereModels
 using ..BoundaryConditions: BoundaryConditions as AtmosphereBoundaryConditions, DefaultGustiness, TKEGustiness
 
-using Breeze.AtmosphereModels: grid_moisture_fractions, dynamics_pressure, standard_pressure, total_density, thermodynamic_state_density,
+using Breeze.AtmosphereModels: fill_bounded_halo_regions!, grid_moisture_fractions, dynamics_pressure, standard_pressure, total_density, thermodynamic_state_density,
                               precipitating_mass_fraction
 using Breeze.AtmosphereModels.Diagnostics: microphysics_phase_equilibrium
 using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant, saturation_specific_humidity,
