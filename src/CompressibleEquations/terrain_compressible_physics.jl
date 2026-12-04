@@ -29,7 +29,9 @@ using Oceananigans.Utils: MultiRegionObject
 using Oceananigans.Fields: Field, ZeroField, interior, set!
 using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ, Δzᶜᶜᶜ,
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
-using Oceananigans.BoundaryConditions: fill_halo_regions!, NormalFlowBoundaryCondition, FieldBoundaryConditions
+using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, NormalFlowBoundaryCondition,
+                                      FieldBoundaryConditions, BoundaryCondition, MultiRegionCommunication
+using Oceananigans: instantiated_location
 using Oceananigans.Grids: halo_size, inflate_halo_size
 
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
@@ -510,11 +512,11 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
         substepper.vertical_pressure_tendency_factor
 
     # The kernel reads Gⁿρu and Gⁿρv at face i + 1 and j + 1. On periodic dimensions that face is the
-    # image of face 1, so a local halo fill provides it; seams between ranks are computed instead (see
-    # `horizontal_momentum_tendency_kernel_parameters`), so no halos are communicated here. The fill
+    # image of face 1, so a local halo fill provides it; seams between ranks or Yin-Yang panels are computed
+    # instead (see `horizontal_momentum_tendency_kernel_parameters`), so no halos are communicated here. The fill
     # comes after the boundary-flux and closure tendencies are added, so the image includes them.
-    fill_halo_regions!(Gⁿ.ρu; only_local_halos=true)
-    fill_halo_regions!(Gⁿ.ρv; only_local_halos=true)
+    fill_local_tendency_halos!(Gⁿ.ρu)
+    fill_local_tendency_halos!(Gⁿ.ρv)
 
     @apply_regionally launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
             substepper.slow_vertical_momentum_tendency,
@@ -528,6 +530,22 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
 
     return nothing
 end
+
+# The local halos of a horizontal momentum tendency, before `_assemble_terrain_slow_vertical_momentum_tendency!` reads it.
+fill_local_tendency_halos!(G) = fill_local_tendency_halos!(G, G.boundary_conditions)
+fill_local_tendency_halos!(G, boundary_conditions) = fill_halo_regions!(G; only_local_halos=true)
+
+# One panel of a connected multi-region grid, such as a Yin-Yang panel: all four horizontal sides are seams with the
+# other panels, held as `MultiRegionCommunication` conditions that only the multi-region fill of the whole field can serve
+# (filled on the panel alone, they index buffers the panel does not have). This function runs panel by panel, and its
+# kernel needs no horizontal halo there: face N + 1 of a seam is computed by the tendency kernels (see
+# `extended_tendency_faces`). So, as the Yin-Yang fill of Oceananigans does for each panel, only the bottom and top are filled.
+const SeamBoundaryCondition = BoundaryCondition{<:MultiRegionCommunication}
+const PanelBoundaryConditions = FieldBoundaryConditions{<:SeamBoundaryCondition, <:SeamBoundaryCondition,
+                                                        <:SeamBoundaryCondition, <:SeamBoundaryCondition}
+
+fill_local_tendency_halos!(G, boundary_conditions::PanelBoundaryConditions) =
+    fill_bottom_and_top_halo!(G.data, boundary_conditions, G.indices, instantiated_location(G), G.grid)
 
 # `_assemble_terrain_slow_vertical_momentum_tendency!` averages Gρu and Gρv onto cell centers, so
 # it reads them at face i + 1 and j + 1. Where that face is a seam between ranks, no interior launch
