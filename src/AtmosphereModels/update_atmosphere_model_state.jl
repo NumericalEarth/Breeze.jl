@@ -4,8 +4,8 @@ using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite
 using Oceananigans.Advection: update_advection!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
                                        update_boundary_conditions!
-using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
-                          TwoSided, Connected
+using Oceananigans.Grids: topology, halo_size, horizontally_extended_interior_kernel_parameters,
+                          TwoSided, Connected, Flat, inactive_node
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
@@ -171,23 +171,31 @@ function compute_velocities!(model::AtmosphereModel; fill_momentum = true)
     fill_halo_regions!(density, boundary_condition_args(model)...)
     fill_momentum && fill_halo_regions!(model.momentum, boundary_condition_args(model)...)
 
-    # Per-dim launch size from `Base.length(::Face, ::AbstractTopology, N)`:
-    # N+1 for Bounded (covers the boundary face), N for Periodic (halo refilled by
-    # the trailing `fill_halo_regions!(model.velocities)`), N for Flat.
-    Nx, Ny, Nz = size(grid)
-    TX, TY, TZ = topology(grid)
-    launch!(arch, grid, KernelParameters(1:length(Face(), TX(), Nx),
-                                         1:length(Face(), TY(), Ny),
-                                         1:length(Face(), TZ(), Nz)),
-            _compute_velocities!,
+    # Velocities are computed through the halos, from the density and momentum halos filled above,
+    # so that across a seam between ranks only local halos need filling.
+    launch!(arch, grid, velocity_kernel_parameters(grid), _compute_velocities!,
             model.velocities.u, model.velocities.v, model.velocities.w,
             model.momentum.ρu,   model.momentum.ρv,   model.momentum.ρw,
             grid, model.dynamics)
 
     foreach(mask_immersed_field!, model.velocities)
-    fill_halo_regions!(model.velocities)
+    fill_halo_regions!(model.velocities; only_local_halos=true)
 
     return nothing
+end
+
+# Every point of a direction but its first halo point, where the interpolation of the density to
+# a face would read outside the array.
+velocity_range(::Flat, N, H) = 1:N
+velocity_range(topo, N, H) = 2-H:N+H
+
+function velocity_kernel_parameters(grid)
+    Nx, Ny, Nz = size(grid)
+    Hx, Hy, Hz = halo_size(grid)
+    TX, TY, TZ = topology(grid)
+    return KernelParameters(velocity_range(TX(), Nx, Hx),
+                            velocity_range(TY(), Ny, Hy),
+                            velocity_range(TZ(), Nz, Hz))
 end
 
 function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
@@ -329,12 +337,14 @@ function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
     return nothing
 end
 
+# The launch covers the halos. Past a Bounded side a point is inactive and its density is not set:
+# the component is zero there, not the NaN its division would give. The face on a Bounded side is active.
 @kernel function _compute_velocities!(u, v, w, ρu, ρv, ρw, grid, dynamics)
     i, j, k = @index(Global, NTuple)
     ρ = continuity_density(dynamics)
-    @inbounds u[i, j, k] = ρu[i, j, k] / ℑxᶠᵃᵃ(i, j, k, grid, ρ)
-    @inbounds v[i, j, k] = ρv[i, j, k] / ℑyᵃᶠᵃ(i, j, k, grid, ρ)
-    @inbounds w[i, j, k] = ρw[i, j, k] / ℑzᵃᵃᶠ(i, j, k, grid, ρ)
+    @inbounds u[i, j, k] = ifelse(inactive_node(i, j, k, grid, Face(), Center(), Center()), zero(eltype(u)), ρu[i, j, k] / ℑxᶠᵃᵃ(i, j, k, grid, ρ))
+    @inbounds v[i, j, k] = ifelse(inactive_node(i, j, k, grid, Center(), Face(), Center()), zero(eltype(v)), ρv[i, j, k] / ℑyᵃᶠᵃ(i, j, k, grid, ρ))
+    @inbounds w[i, j, k] = ifelse(inactive_node(i, j, k, grid, Center(), Center(), Face()), zero(eltype(w)), ρw[i, j, k] / ℑzᵃᵃᶠ(i, j, k, grid, ρ))
 end
 
 @kernel function _compute_auxiliary_thermodynamic_variables!(temperature,
