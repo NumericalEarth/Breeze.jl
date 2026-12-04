@@ -177,11 +177,13 @@ jobs:
               # concurrent jobs, some of them reaching a large memory usage (the Reactant
               # compilations reach 8 GiB, beyond the recycling threshold above, which only
               # applies between test files).  We reduce the number of jobs to avoid memory
-              # issues: two cores are left free, and every job gets about 5 GiB of memory.
+              # issues: two cores are left free, and every job gets about 6 GiB of memory.
               # On Julia 1.11 a single worker reaches 14 GiB and earlyoom ended the run with
-              # 12 jobs, so there every job gets 7 GiB.
+              # 12 jobs, so there every job gets 7 GiB. With the multi-region and Yin-Yang
+              # tests added to the default group, 5 GiB per job also let earlyoom end the
+              # Julia 1.13 run, hence 6 GiB there.
               CPU_JOBS=$(($(nproc) - 2))
-              MEMORY_PER_JOB=$([[ ${{ matrix.version }} == 1.11.* ]] && echo 7 || echo 5)
+              MEMORY_PER_JOB=$([[ ${{ matrix.version }} == 1.11.* ]] && echo 7 || echo 6)
               MEMORY_JOBS=$(($(awk '/MemTotal/ {print int($2 / 2^20)}' /proc/meminfo) / MEMORY_PER_JOB))
               TEST_ARGS+=(--jobs=$((MEMORY_JOBS < CPU_JOBS ? MEMORY_JOBS : CPU_JOBS)))
           elif [[ ${{ matrix.os }} == ubuntu-* ]] && [[ ${{ matrix.version }} == 'min' ]]; then
