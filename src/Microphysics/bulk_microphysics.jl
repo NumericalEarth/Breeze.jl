@@ -13,6 +13,7 @@ using Breeze.Thermodynamics:
     exner_exponent,
     specific_heat_difference,
     saturation_vapor_pressure_log_slope,
+    isobaric_saturation_adjustment_factor,
     PlanarLiquidSurface,
     PlanarIceSurface
 
@@ -123,18 +124,9 @@ Base.summary(::ConstantRateCondensateFormation) = "ConstantRateCondensateFormati
 # qᵛ⁺ = pᵛ⁺ / (ρ Rᵛ T) and ∂ ln pᵛ⁺ / ∂T that of the model's saturation vapor pressure over the phase's surface
 # (`∂ln_pᵛ⁺∂T`, `saturation_vapor_pressure_log_slope`). Forming condensate changes Rᵐ by
 # −Rᵛ dqᶜ and cᵖᵐ by −Δcᵖ dqᶜ, where Δcᵖ = cᵖᵛ − cᶜ is the phase's `specific_heat_difference`.
+# At fixed pressure (reference-pressure states) the factor is Thermodynamics'
+# `isobaric_saturation_adjustment_factor` (see `thermodynamic_adjustment_factor` below).
 #
-# Fixed pressure: the enthalpy is conserved, so condensate heats by dT = ℒ dqᶜ / cᵖᵐ, and with
-# ρ = p / (Rᵐ T) the saturation specific humidity is qᵛ⁺ = pᵛ⁺ Rᵐ / (p Rᵛ): the heating raises
-# it at qᵛ⁺ ∂ ln pᵛ⁺ / ∂T per kelvin, and the vapor lost lowers it at qᵛ⁺ Rᵛ / Rᵐ per unit qᶜ.
-@inline function saturation_response(𝒰::AbstractReferencePressureState, qᵛ⁺, T, ℒ, Δcᵖ, ∂ln_pᵛ⁺∂T, constants)
-    q = 𝒰.moisture_mass_fractions
-    cᵖᵐ = mixture_heat_capacity(q, constants)
-    Rᵐ = mixture_gas_constant(q, constants)
-    Rᵛ = vapor_gas_constant(constants)
-    return qᵛ⁺ * (ℒ * ∂ln_pᵛ⁺∂T / cᵖᵐ - Rᵛ / Rᵐ)
-end
-
 # Fixed θ and ρ: H = ĉᵖ Π θ with Π = (ρ Rᵐ T / pˢᵗ)^κ. Phase exchange holds total water,
 # ĉᵖ, and κ fixed, with dH = cᵖᵐ dT - ℒ dqᶜ and dRᵐ = -Rᵛ dqᶜ. Differentiating gives
 # (cᵖᵐ - κ H / T) dT = (ℒ - κ H Rᵛ / Rᵐ) dqᶜ. This agrees with the constant-internal-energy
@@ -191,6 +183,11 @@ its chosen Exner exponent and the temperature its `temperature_solver` returns.
 
 @inline thermodynamic_adjustment_factor(qᵛ⁺, T, 𝒰, ℒ, Δcᵖ, ∂ln_pᵛ⁺∂T, constants) =
     1 + saturation_response(𝒰, qᵛ⁺, T, ℒ, Δcᵖ, ∂ln_pᵛ⁺∂T, constants)
+
+# Fixed pressure: the one linearization of saturation of Thermodynamics, which the TKE closure's coefficients of the
+# potential liquid share
+@inline thermodynamic_adjustment_factor(qᵛ⁺, T, 𝒰::AbstractReferencePressureState, ℒ, Δcᵖ, ∂ln_pᵛ⁺∂T, constants) =
+    isobaric_saturation_adjustment_factor(qᵛ⁺, ℒ, ∂ln_pᵛ⁺∂T, 𝒰.moisture_mass_fractions, constants)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
