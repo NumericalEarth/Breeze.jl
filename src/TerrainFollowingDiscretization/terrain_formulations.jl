@@ -216,3 +216,64 @@ end
     @inbounds return f.∂y_h₁[i, j, 1] * sleve_b₁(f.basis, k, ℓz) +
                      f.∂y_h₂[i, j, 1] * sleve_b₂(f.basis, k, ℓz)
 end
+
+#####
+##### SLEVEDecay — single-scale SLEVE as in ClimaCore's `SLEVEAdaption` (src/Hypsography/Hypsography.jl):
+#####   b(r) = sinh((ηₕ − η) / (s ηₕ)) / sinh(1 / s)  for η = r / z_top ≤ ηₕ,  b(r) = 0 above,
+##### so the coordinate surfaces are flat above ηₕ z_top. For large s the decay is nearly linear in r up to
+##### ηₕ z_top, which spreads the terrain compression over the column instead of piling it into the lowest layer.
+#####
+
+"""
+$(TYPEDEF)
+
+Single-scale SLEVE terrain-following formulation, as ClimaCore's `SLEVEAdaption`: the terrain decays as
+``b(r) = \\sinh[(η_h - η)/(s η_h)] / \\sinh(1/s)`` with ``η = r / z_{top}`` and vanishes above
+``η_h z_{top}``, where the coordinate surfaces are flat. `flat_fraction` is ``η_h`` and `decay_scale` is ``s``
+(dimensionless; ClimaAtmos uses ``η_h = 0.7`` and ``s = 10``). The derivative of ``b`` is discontinuous at
+``η_h z_{top}``, so the layer thickness over terrain jumps there by the fraction ``h / (s η_h z_{top}) \\coth(1/s)``.
+"""
+struct SLEVEDecay{FT, P, H, SX, SY} <: AbstractTerrainFormulation
+    z_top         :: FT
+    flat_fraction :: P   # ηₕ: the coordinate surfaces are flat above ηₕ z_top
+    decay_scale   :: P   # s (dimensionless)
+    h             :: H   # terrain height (Center, Center)
+    ∂x_h          :: SX  # ∂h/∂x (Face, Center)
+    ∂y_h          :: SY  # ∂h/∂y (Center, Face)
+end
+
+SLEVEDecay(; flat_fraction, decay_scale) = SLEVEDecay(nothing, flat_fraction, decay_scale, nothing, nothing, nothing)
+
+Adapt.adapt_structure(to, f::SLEVEDecay) =
+    SLEVEDecay(f.z_top, f.flat_fraction, f.decay_scale, Adapt.adapt(to, f.h), Adapt.adapt(to, f.∂x_h), Adapt.adapt(to, f.∂y_h))
+
+Oceananigans.Architectures.on_architecture(arch, f::SLEVEDecay) =
+    SLEVEDecay(f.z_top, f.flat_fraction, f.decay_scale,
+               Oceananigans.Architectures.on_architecture(arch, f.h),
+               Oceananigans.Architectures.on_architecture(arch, f.∂x_h),
+               Oceananigans.Architectures.on_architecture(arch, f.∂y_h))
+
+@inline function b_sleve(r, f::SLEVEDecay)
+    ηₕ, s = f.flat_fraction, f.decay_scale
+    η = r / f.z_top
+    return ifelse(η < ηₕ, sinh((ηₕ - η) / (s * ηₕ)) / sinh(1 / s), zero(r))
+end
+
+@inline function b′_sleve(r, f::SLEVEDecay)
+    ηₕ, s = f.flat_fraction, f.decay_scale
+    η = r / f.z_top
+    return ifelse(η < ηₕ, -cosh((ηₕ - η) / (s * ηₕ)) / (s * ηₕ * f.z_top * sinh(1 / s)), zero(r))
+end
+
+@inline function terrain_following_σ(i, j, k, grid, f::SLEVEDecay, ℓx, ℓy, ℓz)
+    h = terrain_at_stagger(i, j, grid, f.h, ℓx, ℓy)
+    return 1 + h * b′_sleve(rnode(k, grid, ℓz), f)
+end
+
+@inline function terrain_following_Δz_surface(i, j, k, grid, f::SLEVEDecay, ℓx, ℓy, ℓz)
+    h = terrain_at_stagger(i, j, grid, f.h, ℓx, ℓy)
+    return h * b_sleve(rnode(k, grid, ℓz), f)
+end
+
+@inline terrain_following_∂z∂x(i, j, k, grid, f::SLEVEDecay, ℓz) = @inbounds f.∂x_h[i, j, 1] * b_sleve(rnode(k, grid, ℓz), f)
+@inline terrain_following_∂z∂y(i, j, k, grid, f::SLEVEDecay, ℓz) = @inbounds f.∂y_h[i, j, 1] * b_sleve(rnode(k, grid, ℓz), f)

@@ -148,6 +148,7 @@ const TEST_GROUPS = Dict(
         "vertical_diffusion",
         "wall_fluxes",
         "yin_yang_conservation",
+        "yin_yang_terrain",
     ],
 )
 
