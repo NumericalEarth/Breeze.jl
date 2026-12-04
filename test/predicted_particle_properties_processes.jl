@@ -98,6 +98,32 @@ function p3_process_rates_with(FT; kwargs...)
     return P3ProcessRates(values...)
 end
 
+@testset "Stage number budgets follow the applied donor transfers" begin
+    p3 = P3Microphysics(Float64; aerosol = PPP.AerosolActivation(PPP.AerosolMode(Float64)))
+    ρ, Δt = 1.0, 2.0
+    ℳ = P3MicrophysicalState(1e-3, 1e8, 1e-3, 1e5, 1e-4, 2e4, 0.0, 0.0, 2e-4, 0.0, 0.0, 0.0)
+    properties = PPP.p3_process_properties(p3, ρ, ℳ)
+    reservoirs = (; ρqᵛ=0.01, ρqᶜˡ=0.0, ρnᶜˡ=10.0, ρqʳ=1e-3, ρnʳ=1e7,
+                    ρqⁱ=0.0, ρnⁱ=2e4, ρqʷⁱ=2e-4)
+    fields = map(x -> fill(x, 1, 1, 1), reservoirs)
+    G = map(x -> zero(x), fields)
+    stage = Breeze.AtmosphereModels.StageStart(fields, fields, false, Δt)
+    rates = p3_process_rates_with(Float64; cloud_self_collection=1e8, cloud_homogeneous_number=1e7,
+                                  rain_homogeneous_number=1e7, homogeneous_number_excess=1e7,
+                                  cloud_riming=1e-4, rain_riming=2e-4, splintering_number=60.0,
+                                  coating_evaporation=1e-6, coating_evaporation_number=20.0,
+                                  sublimation_number=30.0, deposition=-1e-6)
+    φ = PPP.p3_sink_fractions(1, 1, 1, G, stage, p3, ρ, ℳ, properties, rates)
+    limited = PPP.patankar_limited_rates(rates, φ)
+    # The blended Patankar weight: one, since the sublimation takes less than half the ice number
+    @test φ.ice_number ≈ Breeze.AtmosphereModels.patankar_fraction(reservoirs.ρnⁱ, Δt, rates.sublimation_number)
+    @test reservoirs.ρnᶜˡ + Δt * tendency_ρnᶜˡ(limited, ρ, properties.Nᶜˡ, ℳ.qᶜˡ, p3) ≥ 0
+    @test 0 < limited.cloud_self_collection < rates.cloud_self_collection
+    @test limited.splintering_number ≈ 60 * limited.rain_riming / (rates.cloud_riming + rates.rain_riming)
+    @test limited.sublimation_number ≈ rates.coating_evaporation_number * min(φ.coating, φ.ice_number)
+    @test reservoirs.ρnⁱ + Δt * tendency_ρnⁱ(limited, ρ) ≈ p3.process_rates.maximum_ice_number_density
+end
+
 # Build a real p3 with a specific `process_rates`/`warm_rain_scheme`. Used in
 # tests that only need to exercise `tendency_ρnʳ` / `tendency_ρnᶜˡ` (which read
 # both fields). Prefer this over a NamedTuple shim so future field additions to
@@ -503,6 +529,7 @@ end
             FT(0),      # post_process_clipping
             # Sublimation number loss
             FT(0.0),    # sublimation_number
+            FT(0.0),    # coating_evaporation_number
             # Phase 2: Aggregation (positive magnitude)
             FT(500.0),  # aggregation
             FT(0.0),    # ni_limit (global Nⁱ cap; zero in warm-environment test)
@@ -531,6 +558,7 @@ end
             FT(0.0),    # cloud_homogeneous_number
             FT(0.0),    # rain_homogeneous_mass
             FT(0.0),    # rain_homogeneous_number
+            FT(0.0),    # homogeneous_number_excess
             FT(0.0),    # cloud_warm_collection (warm environment test)
             FT(0.0),    # cloud_warm_collection_number
             FT(0.0),    # rain_warm_collection
@@ -1171,9 +1199,10 @@ end
         @test limited.ccn_activation_number < ccn_activation_number
         @test limited.rain_cond < rain_cond
         @test limited.coat_cond < coat_cond
-        @test limited.dep < dep
-        @test limited.nuc_q < nuc_q
-        @test limited.nuc_n < nuc_n
+        # Deposition and nucleation are limited by the vapor, of which there is plenty, not by its excess over ice
+        @test limited.dep == dep
+        @test limited.nuc_q == nuc_q
+        @test limited.nuc_n == nuc_n
 
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
         ℒˡ = Breeze.Thermodynamics.liquid_latent_heat(T, constants)
@@ -1185,19 +1214,20 @@ end
                           limited.rain_cond + limited.coat_cond
         @test cond_sink_total * dt_safety <= qcon_cap + FT(10) * eps(FT)
 
-        # Ice satadj cap: dep + nuc_q ≤ qdep_cap/dt_safety, evaluated against
-        # the post-liquid thermodynamic state.
+        # Deposition and nucleation remove no more than the vapor the liquid sinks leave over `dt_safety`
         net_liquid = max(zero(FT), limited.cond) + limited.ccn_activation_mass +
                      limited.rain_cond + limited.coat_cond -
                      rain_evap - coat_evap - max(zero(FT), -limited.cond)
         qᵛ_after = qᵛ - net_liquid * dt_safety
-        T_after = T + net_liquid * ℒˡ * dt_safety / constants.dry_air.heat_capacity
-        qᵛ⁺ⁱ_after = adjustment_saturation_specific_humidity(T_after, P, qᵗ, constants, PlanarIceSurface())
-        ℒⁱ_after = Breeze.Thermodynamics.ice_latent_heat(T_after, constants)
-        ξⁱ_after = PPP.ice_psychrometric_correction(constants, ℒⁱ_after, qᵛ⁺ⁱ_after, Rᵛ, T_after)
-        qdep_cap = max(zero(FT), qᵛ_after - qᵛ⁺ⁱ_after) / ξⁱ_after
         dep_sink_total = max(zero(FT), limited.dep) + limited.nuc_q
-        @test dep_sink_total * dt_safety <= qdep_cap + FT(10) * eps(FT)
+        @test dep_sink_total * dt_safety <= qᵛ_after + FT(10) * eps(FT)
+
+        # With little vapor they are scaled to it, and the vapor stays non-negative
+        scarce = PPP.limit_vapor_rates(zero(FT), zero(FT), zero(FT), zero(FT), zero(FT),
+                                       FT(1e-3), zero(FT), zero(FT), FT(1e-3), FT(5e2),
+                                       FT(1e-4), qᵛ⁺ˡ, T, P, qᵗ, constants, dt_safety, FT(273.15))
+        @test (scarce.dep + scarce.nuc_q) * dt_safety ≈ FT(1e-4)
+        @test scarce.nuc_n / scarce.nuc_q ≈ FT(5e2) / FT(1e-3)
     end
 
     @testset "Prescribed droplet activation and the vapor caps share one psychrometric convention" begin
@@ -1276,7 +1306,7 @@ end
         @test limited.rain_evap < rain_evap
         @test limited.coat_evap < coat_evap
         @test limited.cond > cond  # less negative → smaller magnitude
-        @test limited.dep > dep    # sublimation reduced
+        @test limited.dep == dep   # sublimation is limited by the ice mass in the per-species budgets, not here
 
         # Verify the liquid evaporation cap: |cond_neg| + rain_evap + coat_evap ≤ qevp_cap/dt_safety
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
