@@ -445,10 +445,11 @@ previous_float_type = Oceananigans.defaults.FloatType
 
     @testset "Allocation scaling" begin
         # The update allocates only the fixed overhead of its kernel launches, not per column:
-        # 1 and 64 columns allocate the same, within 1 KiB
+        # 16 and 64 columns allocate the same, within 1 KiB. (A single column is one block of
+        # work items of the solvers, which a multithreaded CPU runs without spawning tasks.)
         Oceananigans.defaults.FloatType = Float64
         constants = ThermodynamicConstants()
-        allocations = map((1, 64)) do Nx
+        allocations = map((16, 64)) do Nx
             grid = RectilinearGrid(default_arch; size = (Nx, 1, 8), x = (0, Nx), y = (0, 1), z = (0, 3kilometers),
                                    topology = (Periodic, Periodic, Bounded))
             radiation = RadiativeTransferModel(grid, EcCKDOptics(), constants;
