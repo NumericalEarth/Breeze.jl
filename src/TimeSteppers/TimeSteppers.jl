@@ -60,6 +60,7 @@ include("acoustic_substep_helpers.jl")
 include("acoustic_runge_kutta_3.jl")
 include("multirate_infinitesimal_step_coefficients.jl")
 include("multirate_infinitesimal_step.jl")
+include("single_column_multirate_infinitesimal_step.jl")
 
 # Resolve Breeze's time stepper names in a Breeze-owned function, so that no Oceananigans
 # `TimeStepper` method is overwritten (Oceananigans also defines `TimeStepper(::Val{:SSPRungeKutta3})`).
