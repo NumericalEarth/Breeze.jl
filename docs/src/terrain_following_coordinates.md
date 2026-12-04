@@ -16,7 +16,7 @@ terrain well-balanced.
 
 The user-facing implementation is [`TerrainFollowingVerticalDiscretization`](@ref)
 (TFVD). TFVD stores the reference vertical coordinate and a formulation
-(`LinearDecay` or `TwoLevelDecay`) that evaluates the physical height, vertical
+(`LinearDecay`, `TwoLevelDecay`, or `SLEVEDecay`) that evaluates the physical height, vertical
 Jacobian, and terrain slopes used by the dynamics.
 
 ## Continuous formulation
@@ -255,6 +255,27 @@ choice is ``s_1 = z_\text{top}/2`` (large-scale slow decay) and ``s_2 = 2.5 \tex
 (small-scale fast decay) — the small scale is the cos² modulation, the large
 scale is the Gaussian envelope.
 
+### SLEVEDecay (single-scale SLEVE)
+
+[`SLEVEDecay`](@ref Breeze.TerrainFollowingDiscretization.SLEVEDecay) is the single-scale
+SLEVE coordinate used by ClimaCore's `SLEVEAdaption`. With ``\eta = r / z_\text{top}``,
+a flat fraction ``\eta_h`` and a dimensionless decay scale ``s``,
+
+```math
+b(r) = \frac{\sinh\!\big((\eta_h - \eta) / (s \, \eta_h)\big)}{\sinh(1/s)} \quad (\eta < \eta_h) ,
+\qquad b(r) = 0 \quad (\eta \ge \eta_h) ,
+```
+
+so the coordinate surfaces are exactly flat above ``\eta_h z_\text{top}``. For large ``s``
+the decay is nearly linear in ``r`` below ``\eta_h z_\text{top}``, which spreads the
+terrain compression over the column instead of piling it into the lowest layer.
+The derivative of ``b`` jumps at ``\eta_h z_\text{top}``, so the layer thickness over
+terrain changes there by the fraction ``h \coth(1/s) / (s \, \eta_h z_\text{top})``.
+
+```julia
+formulation = SLEVEDecay(flat_fraction = 0.7, decay_scale = 10)
+```
+
 ### Hybrid / Klemp (2011)
 
 Not yet implemented but easy to add as a new `AbstractTerrainFormulation` (see
@@ -417,6 +438,35 @@ grid = RectilinearGrid(
 hill(x, y) = 250 * exp(-(x / 5e3)^2) * cos(π * x / 4e3)^2
 materialize_terrain!(grid, hill)
 ```
+
+### Terrain on a Yin-Yang grid
+
+Each panel of a Yin-Yang grid is a latitude-longitude grid whose halos image the other
+panel's interior, so a panel's halo terrain cannot be filled by a local boundary
+condition. `materialize_terrain_with_halos!` fills the terrain of both panels at once:
+
+```julia
+using Oceananigans.MultiRegion: YinYangGrid
+
+z = TerrainFollowingVerticalDiscretization(collect(range(0, 30e3, length = Nz + 1));
+                                           formulation = SLEVEDecay(flat_fraction = 0.5, decay_scale = 10))
+grid = YinYangGrid(CPU(), Float64; size = (3Nφ, Nφ, Nz), z, halo = (4, 4, 3))
+materialize_terrain_with_halos!(grid, (λ, φ) -> 2000 * exp(-((λ - 135)^2 + (φ - 30)^2) / 15^2))
+```
+
+Only each panel's owned (interior) heights are used. The halo heights are the other
+panel's owned terrain interpolated to the halo nodes by the same Yin-Yang interpolation
+that fills the halos of every field, so a halo column carries exactly the terrain its
+fields are interpolated from. The heights may also be given as a pair of arrays, one per
+panel, on the panel's interior or parent layout (halo values are then ignored). The
+slopes of each panel, halos included, come from its own metrics. A `TwoLevelDecay`
+formulation takes the whole terrain as its large-scale part on a Yin-Yang grid.
+
+The Yin-Yang halo interpolation works at constant ``r``, so over terrain that differs
+across the seam a halo cell holds the donor field at a height ``\tilde{z} = r + \tilde{h} b(r)``
+rather than at the receiver's ``z = r + h b(r)``. An optional correction,
+`Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = true` (off by default),
+interpolates each halo column vertically from ``\tilde{z}`` to ``z`` after the fill.
 
 The pressure-gradient stencil ([`TerrainMetrics`](@ref)) is built automatically by
 `CompressibleDynamics` from the grid; the default stencil is
@@ -970,8 +1020,11 @@ is carried by ``\rho w``'s bottom boundary condition and applied automatically b
 ## API reference
 
   - [`TerrainFollowingVerticalDiscretization`](@ref) — terrain-following vertical coordinate
-  - [`LinearDecay`](@ref), [`TwoLevelDecay`](@ref) — basis formulations
+  - [`LinearDecay`](@ref), [`TwoLevelDecay`](@ref),
+    [`SLEVEDecay`](@ref Breeze.TerrainFollowingDiscretization.SLEVEDecay) — basis formulations
   - [`materialize_terrain!`](@ref) — evaluate ``h``, fill slopes
+  - [`materialize_terrain_with_halos!`](@ref Breeze.TerrainFollowingDiscretization.materialize_terrain_with_halos!) —
+    fill the terrain of grids whose halos cannot be filled on their own, such as a Yin-Yang grid
   - [`TerrainMetrics`](@ref) — PGF stencil object (built automatically by
     `CompressibleDynamics` on TFVD grids; `build_terrain_metrics` is also
     exported as an advanced/manual entry point)

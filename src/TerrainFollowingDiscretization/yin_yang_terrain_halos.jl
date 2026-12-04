@@ -12,7 +12,7 @@
 ##### z - z̃ = (h - h̃) b has one sign in a column, so the column is updated in place, upward when the targets are higher and
 ##### downward when they are lower, each value read before it is overwritten.
 #####
-##### Why after the fill and not donor column by donor column (D509): interpolating each donor column vertically to the
+##### Why after the fill and not donor column by donor column: interpolating each donor column vertically to the
 ##### receiver height before the horizontal weights replaces the mixing error ½ p″ Var_w(z_d) by a vertical interpolation
 ##### error p″ δ_d (Δz - δ_d) / 2 in every donor column, with δ_d the full terrain difference across the stencil; on the
 ##### seam-mountain test grid that is 483 Pa against 3.5 Pa for this correction and 16.6 Pa for the constant-r fill.
@@ -126,8 +126,8 @@ end
 ##### panel's owned cells. Their terrain must be the same interpolation of the other panel's owned terrain, or the halo
 ##### fields sit on a terrain the other panel does not have. Heights prepared independently at the halo nodes (from a DEM,
 ##### say) differ from that interpolation wherever the terrain is rough, the land mask is resolved differently, or the
-##### source holds no data in the outer halo; on the v2e AMIP terrain at Nφ = 45 that is 13 % of the Yin halo cells and
-##### 24 % of the Yang halo cells by more than 10 m, up to 670 m.
+##### source holds no data in the outer halo; on a realistic Earth topography at Nφ = 45 that is 13 % of the Yin halo
+##### cells and 24 % of the Yang halo cells by more than 10 m, up to 670 m.
 #####
 
 # The owned (interior) heights of one panel, from heights on the panel's parent layout, on its interior, or a function of (λ, φ)
@@ -197,10 +197,12 @@ function Oceananigans.BoundaryConditions.fill_halo_regions!(uv::Tuple{TerrainYin
     return nothing
 end
 
-# OFF by default (D504 decision: unproven in practice, not needed on L49 + SLEVE); a switch for A/B tests (set before the model is built)
+# Off by default: the correction is not yet proven in long runs, and SLEVE grids with a thin lowest layer run without it.
+# A switch for comparisons; set it before the model is built.
 const seam_correction_enabled = Ref(false)
+
 """
-    seam_stencil_census(grid, ℓx = Center(), ℓy = Center(), ℓz = Center())
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Host-side census of the seam halo stencils of a terrain-following Yin-Yang `grid` at location `(ℓx, ℓy, ℓz)`: over every
 receiver and interior level, the number of receiver levels that drop donor columns (donor ground above the receiver height),

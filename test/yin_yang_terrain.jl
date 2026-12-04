@@ -276,7 +276,7 @@ end
                 @test census.extrapolated_receiver_levels == 0
             end
             finally
-            # back to the production default (off), whatever the testset did
+            # back to the default (off), whatever the testset did
             Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = false
         end
     end

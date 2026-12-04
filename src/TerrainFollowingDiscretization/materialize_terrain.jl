@@ -224,7 +224,8 @@ Fill the terrain of `grid` from `heights`, the terrain height at every cell cent
 layout, halos included (size `(Nx + 2Hx, Ny + 2Hy)`). This is for grids whose halos cannot be filled on their own, such
 as one panel of a `YinYangGrid`: the heights of the halo cells come from the same terrain as the other panel's interior,
 so the terrain and its slopes agree across the seam without a halo exchange. The slopes are computed on the interior
-and the halos (except the outermost face of each direction), from the grid's own metrics.
+and the halos (except the outermost face of each direction), from the grid's own metrics. For a whole `YinYangGrid`, the
+method for the grid derives the halo heights from the other panel's owned terrain instead.
 
 A `TwoLevelDecay` formulation takes all of the terrain as its large-scale part (`h₂ = 0`), so the large-scale height
 alone sets how fast the terrain decays with height.
