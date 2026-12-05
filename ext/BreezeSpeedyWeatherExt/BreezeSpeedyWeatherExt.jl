@@ -202,10 +202,16 @@ function grid_divergence!(out, U, V, op)
     return nothing
 end
 
+# The last degree of the spectrum (lmax) exists only for the recursions of vector quantities: ζ and δ
+# vanish there and the gradient of a scalar's coefficients there is not a gradient. Scalars are kept
+# below it, or the pressure gradient force of their last degree feeds a growing mode (l = 61–63 at T63).
+truncate_last_degree!(s) = (s.data .*= (s.spectrum.l_indices .< s.spectrum.lmax); nothing)
+
 # Horizontal gradient, in grid space, of the field in the grid variable `work`
 function grid_gradient!(outˣ, outʸ, work, op)
     S = op.spectral_scratch
     to_spectral!(S.a, work, op)
+    truncate_last_degree!(S.a)
     ∇!(S.b, S.c, S.a, op.transform; radius = op.radius)
     to_grid!(outˣ, S.b, op; unscale_coslat = true)
     to_grid!(outʸ, S.c, op; unscale_coslat = true)
@@ -425,12 +431,14 @@ function spectral_projection!(model, Δt)
     # Surface pressure
     grid_data(op.grid_surface) .= surface(pˢ)
     to_spectral!(op.spectral_surface, op.grid_surface, op)
+    truncate_last_degree!(op.spectral_surface)
     to_grid!(op.grid_surface, op.spectral_surface, op)
     surface(pˢ) .= grid_data(op.grid_surface)
 
     # Potential temperature, damped, then its density with the projected surface pressure
     to_spectral!(S.a, G.work, op)
     S.a.data .*= d
+    truncate_last_degree!(S.a)
     to_grid!(G.work, S.a, op)
     launch!(arch, grid, :xyz, _multiply_by_layer_density!, ρθ, grid, grid_data(G.work), A, B, pˢ, g)
 
