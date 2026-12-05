@@ -36,8 +36,7 @@ module HydrostaticEquations
 export
     HydrostaticDynamics,
     HydrostaticModel,
-    HydrostaticSpectralDynamics,
-    GlobalDryMassFixer
+    HydrostaticSpectralDynamics
 
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index

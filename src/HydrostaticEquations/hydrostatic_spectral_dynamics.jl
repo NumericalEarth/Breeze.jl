@@ -1,121 +1,98 @@
 #####
-##### HydrostaticSpectralDynamics: a spectral transform, semi-implicit hydrostatic dynamical core.
+##### HydrostaticSpectralDynamics: HydrostaticDynamics with spectral horizontal derivatives
 #####
-##### The user-facing constructor builds a skeleton that holds only numerical parameters. The
-##### spectral core itself (spherical harmonic transforms, the semi-implicit leapfrog and its
-##### vertical solver) comes from SpeedyWeather.jl, so `materialize_dynamics` and the grid
-##### constructor below have methods only in the extension `BreezeSpeedyWeatherExt`, loaded with
-##### `using SpeedyWeather`.
+##### The prognostic variables, the vertical discretization, the column diagnostics, the physics
+##### interfaces and the time steppers are those of `HydrostaticDynamics`. What changes is the
+##### horizontal: the grid is a list of the columns of a Gaussian grid (a Flat × Flat
+##### `OrthogonalSphericalShellGrid`, built by `spectral_column_grid`), and every horizontal
+##### derivative (the divergence of the mass and potential temperature fluxes, the vorticity, and the
+##### gradients of the kinetic energy, the geopotential and the Exner function) is computed with
+##### spherical harmonic transforms. The transforms are those of SpeedyWeather.jl, loaded with
+##### `using SpeedyWeather`, which provides the extension `BreezeSpeedyWeatherExt`.
 #####
 
 """
 $(TYPEDEF)
 
-Hydrostatic primitive equations solved with the spectral transform method on a full Gaussian
-grid, in the style of ECHAM: vorticity, divergence, temperature and the logarithm of the surface
-pressure are spherical harmonic coefficients, the nonlinear terms are evaluated on the grid, and
-gravity waves are treated semi-implicitly within a leapfrog step filtered by the
-Robert–Asselin–Williams filter. The vertical coordinate is ``σ = p / pˢ``.
-
-The spectral transforms and the semi-implicit leapfrog are those of
-[SpeedyWeather.jl](https://github.com/SpeedyWeather/SpeedyWeather.jl), so this dynamics requires
-`using SpeedyWeather`.
-
-Grid-point physics runs on an Oceananigans `LatitudeLongitudeGrid` whose columns are the columns
-of the Gaussian grid (see [`gaussian_latitude_longitude_grid`](@ref)): each step the spectral state
-is transformed to grid-point fields on that grid, the physics tendencies are computed there with
-ordinary Oceananigans kernels, and they are transformed back to spectral space.
+The spectral horizontal discretization of [`HydrostaticSpectralDynamics`](@ref): every horizontal
+derivative is computed with spherical harmonic transforms, and at the end of every time step the
+prognostic variables are projected on the spherical harmonics of the truncation and `u`, `v` and
+`θ` are damped by an implicit hyperdiffusion `(∇²)ᵖ` whose damping time at the truncation
+wavenumber is `hyperdiffusion_time_scale`. Materialized by the extension `BreezeSpeedyWeatherExt`.
 """
-struct HydrostaticSpectralDynamics{FT, F, M, S, U}
-    robert_filter :: FT              # ν, Robert–Asselin filter coefficient
-    williams_filter :: FT            # α, Williams filter coefficient (α = 1 is pure Robert–Asselin)
-    implicit_centering :: FT         # 1/2 ≤ centering ≤ 1 of the semi-implicit gravity-wave terms
-    hyperdiffusion_time_scale :: FT  # damping time scale of the smallest resolved scale (s)
-    forcing :: F                     # grid-point forcing, e.g. `HeldSuarezParameters`, or nothing
-    mass_fixer :: M                  # `GlobalDryMassFixer` or nothing
-    spectral_model :: S              # the spectral core, `Nothing` until materialized
-    grid_state :: U                  # grid-point fields on the Oceananigans grid, `Nothing` until materialized
+struct SpectralHorizontalDiscretization{FT}
+    hyperdiffusion_time_scale :: FT   # damping time of the truncation wavenumber, s
+    hyperdiffusion_order :: Int       # p in (∇²)ᵖ
 end
+
+Base.summary(::SpectralHorizontalDiscretization) = "SpectralHorizontalDiscretization"
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return a skeleton of [`HydrostaticSpectralDynamics`](@ref), materialized on a full Gaussian
-`LatitudeLongitudeGrid` built with [`gaussian_latitude_longitude_grid`](@ref).
+Return [`HydrostaticDynamics`](@ref) whose horizontal derivatives are computed with the spectral
+transform method, in the style of ECHAM, on the columns of a Gaussian grid.
+
+The prognostic variables are those of `HydrostaticDynamics`: the surface pressure `pˢ`, the
+horizontal velocities `u` and `v`, and the potential temperature density `ρθ`, on a pure-σ
+coordinate whose grid label is `z = 1 - σ` and whose model top is `p = 0`. Breeze's time stepper
+advances them; at the end of every step `u`, `v`, `ρθ` and `pˢ` are projected on the spherical
+harmonics of the truncation, and `u`, `v` and `θ` are damped by an implicit hyperdiffusion. Breeze's
+column physics, forcings and diagnostics act on the columns as they do for any `HydrostaticDynamics`.
+The Coriolis force is part of the spectral dynamics: build the model with `coriolis = nothing`.
+
+Build the grid with [`spectral_column_grid`](@ref). Requires `using SpeedyWeather`.
 
 Keyword arguments
 =================
 
-- `robert_filter`: Robert–Asselin filter coefficient of the leapfrog. Default: 0.1.
-- `williams_filter`: Williams filter coefficient; 1 is the Robert–Asselin filter alone. Default: 0.53.
-- `implicit_centering`: off-centering of the semi-implicit terms, from 1/2 (centered) to 1
-  (backward). Default: 1.
-- `hyperdiffusion_time_scale`: damping time of the smallest resolved scale, in seconds. Default: 4 hours.
-- `forcing`: grid-point forcing; `nothing` or `HeldSuarezParameters()` for the forcing of
-  [Held and Suarez (1994)](@cite HeldSuarez1994). Default: `nothing`.
-- `mass_fixer`: `GlobalDryMassFixer()` restores the global integral of the surface pressure after
-  every step, as in ECHAM, or `nothing`. Default: `GlobalDryMassFixer()`.
+- `surface_pressure`: initial surface pressure in Pa. Default: 1e5.
+- `standard_pressure`: reference pressure of the potential temperature, in Pa. Default: 1e5.
+- `surface_geopotential`: geopotential of the ground, in m² s⁻². Default: 0.
+- `hyperdiffusion_time_scale`: damping time, in seconds, of the truncation wavenumber by the
+  implicit hyperdiffusion of the vorticity, the divergence and the potential temperature.
+  Default: 4 hours.
+- `hyperdiffusion_order`: the power `p` of the hyperdiffusion `(∇²)ᵖ`. Default: 2.
 """
 function HydrostaticSpectralDynamics(FT = Oceananigans.defaults.FloatType;
-                                     robert_filter = 0.1,
-                                     williams_filter = 0.53,
-                                     implicit_centering = 1,
+                                     surface_pressure = 1e5,
+                                     standard_pressure = 1e5,
+                                     surface_geopotential = 0,
                                      hyperdiffusion_time_scale = 4 * 3600,
-                                     forcing = nothing,
-                                     mass_fixer = GlobalDryMassFixer())
+                                     hyperdiffusion_order = 2)
 
-    1/2 ≤ implicit_centering ≤ 1 ||
-        throw(ArgumentError("implicit_centering must be between 1/2 and 1, got $implicit_centering"))
+    hyperdiffusion_order ≥ 1 ||
+        throw(ArgumentError("hyperdiffusion_order must be at least 1, got $hyperdiffusion_order"))
 
-    return HydrostaticSpectralDynamics(convert(FT, robert_filter),
-                                       convert(FT, williams_filter),
-                                       convert(FT, implicit_centering),
-                                       convert(FT, hyperdiffusion_time_scale),
-                                       forcing, mass_fixer, nothing, nothing)
+    horizontal = SpectralHorizontalDiscretization(convert(FT, hyperdiffusion_time_scale), hyperdiffusion_order)
+    standard_pressure = convert(FT, standard_pressure)
+    top_pressure = zero(FT)
+
+    return HydrostaticDynamics(nothing, nothing, surface_pressure, surface_geopotential,
+                               nothing, nothing, nothing, nothing, nothing, nothing,
+                               nothing, nothing, top_pressure, standard_pressure,
+                               nothing, false, nothing, horizontal)
 end
 
-"""
-$(TYPEDEF)
+# The finite-volume discretization needs no materialization
+materialize_horizontal_operator(::Nothing, grid, dynamics) = nothing
 
-Global dry-mass fixer of [`HydrostaticSpectralDynamics`](@ref). The spectral core conserves the
-global mean of ``\\log pˢ`` (its ``l = 0`` coefficient), not the global mean of ``pˢ``, which is the
-dry mass; the two differ by the variance of ``\\log pˢ``. After each step the fixer adds the constant
-``\\log(M₀ / M)`` to ``\\log pˢ``, where ``M`` is the area-weighted mean of ``pˢ`` and ``M₀`` its
-initial value, as in ECHAM.
-"""
-struct GlobalDryMassFixer{T, A}
-    target_mean_surface_pressure :: T  # M₀, `Nothing` until materialized
-    cell_area :: A                     # horizontal cell areas, `Nothing` until materialized
-end
+# Without the extension; `BreezeSpeedyWeatherExt` adds the method for `SpectralHorizontalDiscretization`
+materialize_horizontal_operator(horizontal, grid, dynamics) =
+    throw(ArgumentError("HydrostaticSpectralDynamics requires `using SpeedyWeather`, which provides its " *
+                        "spherical harmonic transforms."))
 
 """
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
+    spectral_column_grid(architecture = CPU(), FT = Oceananigans.defaults.FloatType;
+                         truncation, σ_faces, ring_grid = :octahedral, radius = 6.371e6, halo = 3)
 
-Return a skeleton of the [`GlobalDryMassFixer`](@ref), materialized with the dynamics.
-"""
-GlobalDryMassFixer() = GlobalDryMassFixer(nothing, nothing)
-
-function Base.show(io::IO, dynamics::HydrostaticSpectralDynamics)
-    print(io, "HydrostaticSpectralDynamics(robert_filter=", dynamics.robert_filter,
-              ", williams_filter=", dynamics.williams_filter,
-              ", implicit_centering=", dynamics.implicit_centering, ")")
-end
-
-"""
-    gaussian_latitude_longitude_grid(architecture = CPU(), FT = Oceananigans.defaults.FloatType;
-                                     truncation, σ_faces, halo = (3, 3, 3))
-
-Return a `LatitudeLongitudeGrid` whose cells are the columns of the full Gaussian grid of the
-triangular `truncation` (quadratic, alias-free for quadratic terms), for grid-point physics under
-[`HydrostaticSpectralDynamics`](@ref). The cells are `Nλ = 4 Nφ / 2` longitudes, starting at 0°,
-by `Nφ` latitudes. The latitude faces are placed so that each cell has the area of its Gaussian
-quadrature weight, `sin φ⁺ - sin φ⁻ = w`, so area integrals over the grid are the Gaussian
-quadrature; the cell centers are the face midpoints, within 3% of a cell of the Gaussian latitudes away from the
-poles and within 20% in the two polar rings (whose faces include the poles).
-
-The vertical coordinate is `z = 1 - σ` at the `σ_faces`, which run from the ground (`σ = 1`) to
-the model top (`σ = 0`).
+Return a grid whose cells are the columns of the Gaussian grid of the triangular `truncation`
+(quadratic: alias-free for quadratic terms): an `OrthogonalSphericalShellGrid` with topology
+`(Flat, Flat, Bounded)` and size `(N, 1, Nz)`, `N` the number of columns, carrying the longitude,
+latitude and area of each column. `ring_grid` is `:octahedral` (octahedral Gaussian) or `:full`
+(full Gaussian). The vertical coordinate is `z = 1 - σ` at the `σ_faces`, from the ground
+(`σ = 1`) to the model top (`σ = 0`).
 
 Requires `using SpeedyWeather`.
 """
-function gaussian_latitude_longitude_grid end
+function spectral_column_grid end

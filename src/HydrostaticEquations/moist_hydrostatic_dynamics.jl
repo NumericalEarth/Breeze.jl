@@ -269,7 +269,8 @@ with_moisture(dynamics, microphysics, grid) =
                         HydrostaticMoisture(grid, dynamics.surface_pressure, dynamics.density,
                                             moist_stage_fallout(microphysics, grid)),
                         dynamics.height_coordinate,
-                        dynamics.pressure_gradient_reference)
+                        dynamics.pressure_gradient_reference,
+                        dynamics.horizontal_operator)
 
 # A model with a microphysics scheme carries water, and its dynamics the diagnostics of the
 # moist column
