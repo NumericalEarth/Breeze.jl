@@ -194,8 +194,8 @@ function AtmosphereModel(grid;
         # TODO: check that tracer+momentum advection were not independently set.
         scalar_advection = momentum_advection = advection
     else
-        (momentum_advection isa DefaultValue) && (momentum_advection = Centered(order=2))
-        (scalar_advection isa DefaultValue) && (scalar_advection = Centered(order=2))
+        (momentum_advection isa DefaultValue) && (momentum_advection = Centered(eltype(grid); order=2))
+        (scalar_advection isa DefaultValue) && (scalar_advection = Centered(eltype(grid); order=2))
     end
 
     # Check halos and throw an error if the grid's halo is too small

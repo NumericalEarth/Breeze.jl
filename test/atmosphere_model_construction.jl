@@ -155,3 +155,10 @@ end
         @test model.clock.iteration == 1
     end
 end
+
+@testset "Default advection takes the grid's float type" begin
+    Oceananigans.defaults.FloatType = Float64
+    grid = RectilinearGrid(default_arch, Float32; size=(4, 4, 4), extent=(1, 1, 1))
+    model = AtmosphereModel(grid)
+    @test all(scheme -> eltype(scheme) == Float32, values(model.advection))
+end
