@@ -186,14 +186,21 @@ end
 # The part of the buoyancy production of a cell that the condensate flux carries, for a stratification that stores it
 @inline store_latent_buoyancy_production!(stratification, cl, i, j, k, grid, s, Kᶜ) = nothing
 
+# The horizontal momentum of the model: its densities, or the velocities of a dynamics that carries
+# those instead (`HydrostaticDynamics`, whose subgrid distribution does not read them)
+x_momentum(momentum) = momentum.ρu
+y_momentum(momentum) = momentum.ρv
+x_momentum(momentum::NamedTuple{(:u, :v)}) = momentum.u
+y_momentum(momentum::NamedTuple{(:u, :v)}) = momentum.v
+
 function applied_flux_state(model)
     ρ = total_density(model.dynamics)
     return (ρ = ρ,
             ρθ = distribution_potential_temperature_density(model),
             ρqᵛᵉ = model.moisture_density,
             qᵛᵉ = AtmosphereModels.specific_prognostic_moisture(model),
-            ρu = model.momentum.ρu,
-            ρv = model.momentum.ρv,
+            ρu = x_momentum(model.momentum),
+            ρv = y_momentum(model.momentum),
             T = model.temperature,
             p = dynamics_pressure(model.dynamics),
             standard_pressure = standard_pressure(model.dynamics),

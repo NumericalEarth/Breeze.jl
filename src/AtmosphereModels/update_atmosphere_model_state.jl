@@ -167,10 +167,6 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute velocities from momentum: `u = ρu / ρ` for each velocity component.
 
-Set `fill_momentum = false` when the caller has just filled the halos of `model.momentum`
-with `boundary_condition_args(model)` and has not written momentum since. Filling again
-would recompute identical halo values (and, on distributed grids, repeat a blocking
-halo exchange for each momentum component).
 """
 function compute_velocities!(model::AtmosphereModel)
     # Ensure halos are filled before velocity computation (not every caller is `update_state!`).
@@ -303,9 +299,9 @@ Compute auxiliary model variables:
     * specific thermodynamic variable (``s = ρs / ρ`` or ``θ = ρθ / ρ``)
     * moisture mass fraction ``qᵗ = ρqᵗ / ρ``
 """
-function compute_auxiliary_variables!(model; fill_momentum = true)
+function compute_auxiliary_variables!(model)
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
-    compute_velocities!(model; fill_momentum)
+    compute_velocities!(model)
 
     # Dispatch on thermodynamic formulation type
     compute_auxiliary_thermodynamic_variables!(model)

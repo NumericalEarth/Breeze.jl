@@ -13,29 +13,35 @@ using Breeze.TurbulenceClosures: SimplifiedHigherOrderClosure, MoistStaticStabil
 ##### (`MoistTurbulentMixing`), in the heights of the column. Single columns, Float64, CPU.
 #####
 
-const columns_directory = joinpath(@__DIR__, "hydrostatic_moist_columns")
+using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization
+using Breeze.Microphysics: MixedPhaseEquilibrium
 
-function shoc_column(name; microphysics = mixed_phase_microphysics(), e = 0.1)
-    column, header = read_column(joinpath(columns_directory, name * ".csv"))
-    Nz = length(column.k)
-    grid = RectilinearGrid(CPU(), Float64; size=Nz, x=0, y=0, z=(0, 1), topology=(Flat, Flat, Bounded))
-    A = vcat(column.A_lower, column.A_upper[end])
-    B = vcat(column.B_lower, column.B_upper[end])
-    dynamics = HydrostaticDynamics(pressure_coefficient=A, surface_pressure_coefficient=B)
-    model = AtmosphereModel(grid; dynamics, microphysics, tracers = :ρe, formulation = moist_formulation(),
-                            momentum_advection = VectorInvariant())
-    set_column_state!(model, header["dry_surface_pressure_Pa"], column.theta, column.r_e, column.r_r)
-    ρᵗ = Array(interior(model.dynamics.moisture.total_density))
-    interior(model.velocities.u) .= reshape([10 * (k / Nz)^0.3 for k in 1:Nz], 1, 1, Nz)
-    interior(model.tracers.ρe) .= ρᵗ .* e
+# A moist column on a PressureLevelGrid, as the hydrostatic AMIP configuration, nearly saturated in
+# its lower half so that the subgrid distribution forms partial clouds, with a sheared wind and
+# turbulent kinetic energy
+function shoc_column(microphysics; Nz = 24, top_pressure = 2e4, p₀ = 1e5, e = 0.5)
+    η = range(1, top_pressure / p₀, length = Nz + 1)
+    B = [max(0, (x - 0.4) / 0.6) for x in η]
+    A = [x * p₀ - b * p₀ for (x, b) in zip(η, B)]
+    A[1] = 0; B[1] = 1; B[end] = 0; A[end] = top_pressure
+    grid = RectilinearGrid(CPU(), Float64; size=Nz, x=0, y=0, z = PressureLevelVerticalDiscretization(A, B),
+                           topology=(Flat, Flat, Bounded))
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(), microphysics, tracers = :ρe,
+                            formulation = moist_formulation(), momentum_advection = VectorInvariant())
+    set!(model; pˢ = p₀, θ = z -> 290 + 4e-3 * z, qᵗ = z -> 0.0115 * exp(-z / 2200), u = z -> 2 + 4e-3 * z)
+    ρ = Array(interior(model.dynamics.density))
+    interior(model.tracers.ρe) .= ρ .* e
     update_state!(model; compute_tendencies=false)
     return model
 end
 
+microphysics_cases = (("0M mixed phase", () -> Breeze.Microphysics.InstantaneousPrecipitation(Float64; equilibrium = MixedPhaseEquilibrium(Float64))),
+                      ("1M mixed phase", () -> mixed_phase_microphysics()))
+
 @testset "SimplifiedHigherOrderClosure on moist HydrostaticDynamics" begin
-    for name in ("moist_tropical", "midlatitude_frontal")
+    for (name, microphysics) in microphysics_cases
         @testset "Mixing and subgrid cloud [$name]" begin
-            model = shoc_column(name)
+            model = shoc_column(microphysics())
             mixing = MoistTurbulentMixing(model; closure = SimplifiedHigherOrderClosure(Float64))
             @test mixing.closure.static_stability isa MoistStaticStability
             @test !isnothing(mixing.closure_fields.subgrid_cloud)

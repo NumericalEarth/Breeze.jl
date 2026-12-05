@@ -604,9 +604,8 @@ end
 # of the column, `MoistStaticStability`: the saturated fraction of its default static stability is
 # the condensate flux of the energetics of the stages of a model closure, which the budgets of the
 # column replace. A closure without one is used as it is.
-hydrostatic_static_stability(closure, ::Nothing) = closure
-
 function hydrostatic_static_stability(closure::TKEBasedTurbulenceClosure{TD}, distribution) where TD
+    isnothing(distribution) && return closure
     closure.static_stability isa MoistStaticStability && return closure
     return TKEBasedTurbulenceClosure{TD}(closure.mixing_length, closure.stability_functions, MoistStaticStability(),
                                          closure.minimum_tke, closure.shear, closure.negative_tke_damping_time_scale,
