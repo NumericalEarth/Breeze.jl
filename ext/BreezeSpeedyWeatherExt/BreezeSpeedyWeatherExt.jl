@@ -13,7 +13,7 @@ module BreezeSpeedyWeatherExt
 ##### tendencies it transforms to spectral space with its own.
 #####
 
-using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticSpectralDynamics
+using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticSpectralDynamics, GlobalDryMassFixer
 using Breeze.AtmosphereModels: AtmosphereModels
 using Breeze.Forcings: HeldSuarezParameters, equilibrium_temperature, thermal_relaxation_rate,
                        momentum_damping_rate
@@ -21,8 +21,9 @@ using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 using Oceananigans: Oceananigans, CenterField, Field
 using Oceananigans.Architectures: CPU, GPU, architecture
-using Oceananigans.Fields: interior
+using Oceananigans.Fields: interior, set!
 using Oceananigans.Grids: Grids, LatitudeLongitudeGrid, Periodic, Bounded, Center, φnode, znode, znodes
+using Oceananigans.Operators: Azᶜᶜᶜ
 using Oceananigans.TimeSteppers: TimeSteppers
 using Oceananigans.Utils: launch!
 
@@ -288,15 +289,16 @@ function AtmosphereModels.materialize_dynamics(dynamics::HydrostaticSpectralDyna
     # Scale the prognostic variables and transform them to the grid, ready to step
     SpeedyWeather.initialize!(simulation; steps = 1)
     copy_spectral_grid_state!(state, simulation.variables)
+    mass_fixer = materialize_mass_fixer(dynamics.mass_fixer, state.pˢ)
 
     return HydrostaticSpectralDynamics(dynamics.robert_filter,
                                        dynamics.williams_filter,
                                        dynamics.implicit_centering,
                                        dynamics.hyperdiffusion_time_scale,
-                                       forcing, simulation, state)
+                                       forcing, mass_fixer, simulation, state)
 end
 
-const MaterializedSpectralDynamics = HydrostaticSpectralDynamics{<:Any, <:Any, <:SpeedyWeather.Simulation}
+const MaterializedSpectralDynamics = HydrostaticSpectralDynamics{<:Any, <:Any, <:Any, <:SpeedyWeather.Simulation}
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -312,6 +314,46 @@ function TimeSteppers.time_step!(dynamics::MaterializedSpectralDynamics, Δt)
     time_stepping.Δt_millisec == Δt_millisecond || SpeedyWeather.set!(time_stepping, Δt_millisecond)
     SpeedyWeather.time_step!(simulation)
     copy_current_grid_state!(dynamics)
+    fix_dry_mass!(dynamics.mass_fixer, dynamics)
+    return nothing
+end
+
+#####
+##### Global dry-mass fixer
+#####
+
+materialize_mass_fixer(::Nothing, pˢ) = nothing
+
+# The fixer keeps the area weights normalized to sum to one, so the area-weighted mean of pˢ is a
+# single fused reduction
+function materialize_mass_fixer(::GlobalDryMassFixer, pˢ)
+    grid = pˢ.grid
+    Nλ, Nφ, _ = size(grid)
+    cpu_area = [Azᶜᶜᶜ(i, j, 1, grid) for i in 1:Nλ, j in 1:Nφ]
+    area_weight = Field{Center, Center, Nothing}(grid)
+    set!(area_weight, reshape(cpu_area ./ sum(cpu_area), Nλ, Nφ, 1))
+    target = area_mean(pˢ, area_weight)
+    return GlobalDryMassFixer(target, area_weight)
+end
+
+area_mean(c, weight) = sum(interior(c) .* interior(weight))
+
+fix_dry_mass!(::Nothing, dynamics) = nothing
+
+# The l = 0 coefficient of a field is its global mean times √(4π) in SpeedyWeather's normalization
+function fix_dry_mass!(fixer::GlobalDryMassFixer, dynamics)
+    pˢ = dynamics.grid_state.pˢ
+    M = area_mean(pˢ, fixer.cell_area)
+    ratio = fixer.target_mean_surface_pressure / M
+    δ = log(ratio) * sqrt(4π)
+
+    log_pˢ = dynamics.spectral_model.variables.prognostic.pressure
+    for step in 1:2
+        coefficients = SpeedyWeather.get_step(log_pˢ, step).data
+        view(coefficients, 1:1) .+= δ
+    end
+
+    interior(pˢ) .*= ratio
     return nothing
 end
 

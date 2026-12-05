@@ -26,12 +26,13 @@ of the Gaussian grid (see [`gaussian_latitude_longitude_grid`](@ref)): each step
 is transformed to grid-point fields on that grid, the physics tendencies are computed there with
 ordinary Oceananigans kernels, and they are transformed back to spectral space.
 """
-struct HydrostaticSpectralDynamics{FT, F, S, U}
+struct HydrostaticSpectralDynamics{FT, F, M, S, U}
     robert_filter :: FT              # ν, Robert–Asselin filter coefficient
     williams_filter :: FT            # α, Williams filter coefficient (α = 1 is pure Robert–Asselin)
     implicit_centering :: FT         # 1/2 ≤ centering ≤ 1 of the semi-implicit gravity-wave terms
     hyperdiffusion_time_scale :: FT  # damping time scale of the smallest resolved scale (s)
     forcing :: F                     # grid-point forcing, e.g. `HeldSuarezParameters`, or nothing
+    mass_fixer :: M                  # `GlobalDryMassFixer` or nothing
     spectral_model :: S              # the spectral core, `Nothing` until materialized
     grid_state :: U                  # grid-point fields on the Oceananigans grid, `Nothing` until materialized
 end
@@ -52,13 +53,16 @@ Keyword arguments
 - `hyperdiffusion_time_scale`: damping time of the smallest resolved scale, in seconds. Default: 4 hours.
 - `forcing`: grid-point forcing; `nothing` or `HeldSuarezParameters()` for the forcing of
   [Held and Suarez (1994)](@cite HeldSuarez1994). Default: `nothing`.
+- `mass_fixer`: `GlobalDryMassFixer()` restores the global integral of the surface pressure after
+  every step, as in ECHAM, or `nothing`. Default: `GlobalDryMassFixer()`.
 """
 function HydrostaticSpectralDynamics(FT = Oceananigans.defaults.FloatType;
                                      robert_filter = 0.1,
                                      williams_filter = 0.53,
                                      implicit_centering = 1,
                                      hyperdiffusion_time_scale = 4 * 3600,
-                                     forcing = nothing)
+                                     forcing = nothing,
+                                     mass_fixer = GlobalDryMassFixer())
 
     1/2 ≤ implicit_centering ≤ 1 ||
         throw(ArgumentError("implicit_centering must be between 1/2 and 1, got $implicit_centering"))
@@ -67,8 +71,29 @@ function HydrostaticSpectralDynamics(FT = Oceananigans.defaults.FloatType;
                                        convert(FT, williams_filter),
                                        convert(FT, implicit_centering),
                                        convert(FT, hyperdiffusion_time_scale),
-                                       forcing, nothing, nothing)
+                                       forcing, mass_fixer, nothing, nothing)
 end
+
+"""
+$(TYPEDEF)
+
+Global dry-mass fixer of [`HydrostaticSpectralDynamics`](@ref). The spectral core conserves the
+global mean of ``\\log pˢ`` (its ``l = 0`` coefficient), not the global mean of ``pˢ``, which is the
+dry mass; the two differ by the variance of ``\\log pˢ``. After each step the fixer adds the constant
+``\\log(M₀ / M)`` to ``\\log pˢ``, where ``M`` is the area-weighted mean of ``pˢ`` and ``M₀`` its
+initial value, as in ECHAM.
+"""
+struct GlobalDryMassFixer{T, A}
+    target_mean_surface_pressure :: T  # M₀, `Nothing` until materialized
+    cell_area :: A                     # horizontal cell areas, `Nothing` until materialized
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return a skeleton of the [`GlobalDryMassFixer`](@ref), materialized with the dynamics.
+"""
+GlobalDryMassFixer() = GlobalDryMassFixer(nothing, nothing)
 
 function Base.show(io::IO, dynamics::HydrostaticSpectralDynamics)
     print(io, "HydrostaticSpectralDynamics(robert_filter=", dynamics.robert_filter,
@@ -85,7 +110,8 @@ triangular `truncation` (quadratic, alias-free for quadratic terms), for grid-po
 [`HydrostaticSpectralDynamics`](@ref). The cells are `Nλ = 4 Nφ / 2` longitudes, starting at 0°,
 by `Nφ` latitudes. The latitude faces are placed so that each cell has the area of its Gaussian
 quadrature weight, `sin φ⁺ - sin φ⁻ = w`, so area integrals over the grid are the Gaussian
-quadrature; the cell centers lie within a small fraction of a cell of the Gaussian latitudes.
+quadrature; the cell centers are the face midpoints, within 3% of a cell of the Gaussian latitudes away from the
+poles and within 20% in the two polar rings (whose faces include the poles).
 
 The vertical coordinate is `z = 1 - σ` at the `σ_faces`, which run from the ground (`σ = 1`) to
 the model top (`σ = 0`).
