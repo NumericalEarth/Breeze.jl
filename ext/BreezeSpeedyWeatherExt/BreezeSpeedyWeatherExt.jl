@@ -22,7 +22,9 @@ using Breeze: Breeze
 using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, SpectralHorizontalDiscretization,
                                    validate_dry_state, _compute_geopotential!, compute_reference_geopotential!,
                                    rediagnose_layer_density!, fill_scalar_halos!, compute_hydrostatic_heights!,
-                                   step_vertical_diffusion!
+                                   step_vertical_diffusion!, momentum_advection_u, momentum_advection_v,
+                                   vertical_advection_u, vertical_advection_v
+using Oceananigans.Advection: VectorInvariant
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel
 
 using Oceananigans: Oceananigans
@@ -45,22 +47,25 @@ using OffsetArrays: OffsetArray
 #####
 
 # Carried in the `conformal_mapping` slot of the column grid, so that the operator can rebuild the
-# transform of the grid
+# transform of the grid. Plain data: it goes to the GPU with the grid.
 struct SpectralColumns
     truncation :: Int
-    ring_grid :: Symbol
+    octahedral :: Bool
 end
 
 speedy_architecture(::CPU) = SpeedyWeather.CPU()
 speedy_architecture(::GPU) = SpeedyWeather.GPU()
 
-speedy_ring_grid(s::Symbol) = s === :octahedral ? OctahedralGaussianGrid :
-                              s === :full ? FullGaussianGrid :
-                              throw(ArgumentError("ring_grid must be :octahedral or :full, got :$s"))
+function spectral_columns(truncation, ring_grid::Symbol)
+    ring_grid ∈ (:octahedral, :full) || throw(ArgumentError("ring_grid must be :octahedral or :full, got :$ring_grid"))
+    return SpectralColumns(truncation, ring_grid === :octahedral)
+end
+
+speedy_ring_grid(columns::SpectralColumns) = columns.octahedral ? OctahedralGaussianGrid : FullGaussianGrid
 
 speedy_spectral_grid(arch, FT, columns::SpectralColumns, Nz) =
     SpectralGrid(; NF = FT, truncation = columns.truncation, nlayers = Nz,
-                   Grid = speedy_ring_grid(columns.ring_grid), architecture = speedy_architecture(arch))
+                   Grid = speedy_ring_grid(columns), architecture = speedy_architecture(arch))
 
 function validate_σ_faces(σ)
     length(σ) ≥ 2 || throw(ArgumentError("σ_faces needs at least two faces"))
@@ -76,7 +81,7 @@ function HydrostaticEquations.spectral_column_grid(arch = CPU(), FT = Oceananiga
     σ_faces = collect(Float64, σ_faces)
     validate_σ_faces(σ_faces)
     Nz = length(σ_faces) - 1
-    columns = SpectralColumns(truncation, ring_grid)
+    columns = spectral_columns(truncation, ring_grid)
 
     spectral_grid = speedy_spectral_grid(CPU(), Float64, columns, Nz)
     ring = spectral_grid.grid
@@ -346,6 +351,25 @@ function AtmosphereModels.compute_dynamics_tendency!(model::SpectralHydrostaticM
 
     return nothing
 end
+
+#####
+##### Momentum advection on the column grid: the horizontal advection and its metric terms are in the
+##### spectral vector-invariant tendency; Breeze keeps the vertical advection by the mass flux of continuity.
+#####
+
+const ColumnGrid = OrthogonalSphericalShellGrid{<:Any, Flat, Flat, Bounded}
+
+@inline HydrostaticEquations.momentum_advection_u(i, j, k, grid::ColumnGrid, advection, ρ, ρw, u, v) =
+    vertical_advection_u(i, j, k, grid, advection, ρ, ρw, u)
+
+@inline HydrostaticEquations.momentum_advection_v(i, j, k, grid::ColumnGrid, advection, ρ, ρw, u, v) =
+    vertical_advection_v(i, j, k, grid, advection, ρ, ρw, v)
+
+@inline HydrostaticEquations.momentum_advection_u(i, j, k, grid::ColumnGrid, advection::VectorInvariant, ρ, ρw, u, v) =
+    vertical_advection_u(i, j, k, grid, advection.vertical_advection_scheme, ρ, ρw, u)
+
+@inline HydrostaticEquations.momentum_advection_v(i, j, k, grid::ColumnGrid, advection::VectorInvariant, ρ, ρw, u, v) =
+    vertical_advection_v(i, j, k, grid, advection.vertical_advection_scheme, ρ, ρw, v)
 
 #####
 ##### End of step: projection on the spherical harmonics with an implicit hyperdiffusion
