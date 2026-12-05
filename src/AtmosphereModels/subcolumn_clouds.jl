@@ -250,7 +250,7 @@ function Base.show(io::IO, clouds::SubcolumnClouds)
               "└── seed: ", Int(clouds.seed))
 end
 
-# The subcolumns reach the kernels without the link of a closure, which is resolved on the host
+# The subcolumns reach the kernels without the fields of a closure, which are resolved on the host
 Adapt.adapt_structure(to, clouds::SubcolumnClouds) =
     SubcolumnClouds(adapt(to, clouds.cloud_fraction), clouds.overlap, clouds.condensate_inhomogeneity, clouds.seed)
 
@@ -349,62 +349,44 @@ standard deviation of the in-cloud condensate of each layer, which replaces the
 σ² = \frac{aᶜ (qˡ′² + qˡ²)}{qˡ²} - 1 .
 ```
 
-The fields are those of a closure: the model's own closure, or a closure that runs outside the
-model (the `MoistTurbulentMixing` of `HydrostaticDynamics`), given with
-[`link_subgrid_cloud!`](@ref). Where no closure is linked or found, or where the distribution
-holds no cloud in a cell, the cell is that of the `fallback` source.
+The fields are those of a closure: given as `fields`, for a closure that runs outside the model
+(the `MoistTurbulentMixing` of `HydrostaticDynamics`, whose
+`closure_fields.subgrid_cloud.cloud` they are), or else those of the closure of the model. Where
+there are none, or where the distribution holds no cloud in a cell, the cell is that of the
+`fallback` source.
 
 Fields:
 - `fallback`: The source of the cells the distribution does not cover
-- `link`: The fields `(aᶜ, qˡ, qˡ′²)` of the linked closure, or `nothing`
+- `fields`: The `aᶜ`, `qˡ` and `qˡ′²` of the closure, or `nothing` for the closure of the model
 """
-struct SubgridDistributionCloudFraction{F, L}
+struct SubgridDistributionCloudFraction{F, C}
     fallback :: F
-    link :: L
+    fields :: C
 end
 
+# The fields are resolved on the host for every solve (`resolve_cloud_fraction_source`)
 Adapt.adapt_structure(to, s::SubgridDistributionCloudFraction) = adapt(to, s.fallback)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Construct a [`SubgridDistributionCloudFraction`](@ref) with the `fallback` source. Without a
-`grid` it can only use the closure of the model; with the `grid` of the model a closure outside
-the model can be linked to it with [`link_subgrid_cloud!`](@ref).
+Construct a [`SubgridDistributionCloudFraction`](@ref) with the `fallback` source and the subgrid
+cloud `fields` of a closure outside the model (a `NamedTuple` with `aᶜ`, `qˡ` and `qˡ′²`), or
+`nothing` for the closure of the model.
 """
-SubgridDistributionCloudFraction(grid = nothing; fallback = HomogeneousCloudFraction()) =
-    SubgridDistributionCloudFraction(fallback, subgrid_cloud_link(grid))
+SubgridDistributionCloudFraction(; fallback = HomogeneousCloudFraction(), fields = nothing) =
+    SubgridDistributionCloudFraction(fallback, distribution_fields(fields))
 
-subgrid_cloud_link(::Nothing) = nothing
-
-function subgrid_cloud_link(grid)
-    F = typeof(CenterField(grid))
-    return Ref{Union{Nothing, NTuple{3, F}}}(nothing)
-end
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Link the subgrid cloud `fields` of a closure (a `NamedTuple` with `aᶜ`, `qˡ` and `qˡ′²`) to
-`source`, a [`SubgridDistributionCloudFraction`](@ref) built with the grid of the model.
-"""
-function link_subgrid_cloud!(source::SubgridDistributionCloudFraction, fields)
-    isnothing(source.link) &&
-        throw(ArgumentError("SubgridDistributionCloudFraction was built without a grid; build it with the grid of the model to link a closure."))
-    source.link[] = (fields.aᶜ, fields.qˡ, fields.qˡ′²)
-    return source
-end
+distribution_fields(::Nothing) = nothing
+distribution_fields(fields) = (fields.aᶜ, fields.qˡ, fields.qˡ′²)
 
 Base.show(io::IO, s::SubgridDistributionCloudFraction) =
-    print(io, "SubgridDistributionCloudFraction(fallback=", s.fallback, ", linked=", is_linked(s.link), ")")
-
-is_linked(::Nothing) = false
-is_linked(link) = !isnothing(link[])
+    print(io, "SubgridDistributionCloudFraction(fallback=", s.fallback, ", fields=", isnothing(s.fields) ? "model closure" : "given", ")")
 
 materialize_parameters(FT, s::SubgridDistributionCloudFraction) =
-    SubgridDistributionCloudFraction(materialize_parameters(FT, s.fallback), s.link)
+    SubgridDistributionCloudFraction(materialize_parameters(FT, s.fallback), s.fields)
 
-# The source a radiation solve evaluates, with the fields of the closure: those linked, or those of
+# The source a radiation solve evaluates, with the fields of the closure: those given, or those of
 # the closure of the model, or the fallback when there are none
 struct DistributedCloud{A, L, V, F}
     fraction :: A
@@ -421,25 +403,22 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The cloud fraction source that the radiation of `model` evaluates in its kernels for `source`: the
 source itself, except for a [`SubgridDistributionCloudFraction`](@ref), which gives the fields of
-the closure it is linked to, or of the closure of the model, or else its fallback.
+the closure it was given, or of the closure of the model, or else its fallback.
 """
 resolve_cloud_fraction_source(source, model) = source
 
 function resolve_cloud_fraction_source(source::SubgridDistributionCloudFraction, model)
-    fields = linked_or_model_subgrid_cloud(source.link, model)
+    fields = given_or_model_subgrid_cloud(source.fields, model)
     isnothing(fields) && return source.fallback
     aᶜ, qˡ, qˡ′² = fields
     return DistributedCloud(aᶜ, qˡ, qˡ′², source.fallback)
 end
 
-linked_or_model_subgrid_cloud(link, model) = linked_or_model_subgrid_cloud(link[], link, model)
-linked_or_model_subgrid_cloud(::Nothing, model) = model_subgrid_cloud(model.closure_fields)
-linked_or_model_subgrid_cloud(::Nothing, link, model) = model_subgrid_cloud(model.closure_fields)
-linked_or_model_subgrid_cloud(fields, link, model) = fields
+given_or_model_subgrid_cloud(fields, model) = fields
+given_or_model_subgrid_cloud(::Nothing, model) = model_subgrid_cloud(closure_fields_subgrid_cloud(model.closure_fields))
 
-model_subgrid_cloud(closure_fields) = model_subgrid_cloud(closure_fields, closure_fields_subgrid_cloud(closure_fields))
-model_subgrid_cloud(closure_fields, ::Nothing) = nothing
-model_subgrid_cloud(closure_fields, subgrid_cloud) = (subgrid_cloud.cloud.aᶜ, subgrid_cloud.cloud.qˡ, subgrid_cloud.cloud.qˡ′²)
+model_subgrid_cloud(::Nothing) = nothing
+model_subgrid_cloud(subgrid_cloud) = (subgrid_cloud.cloud.aᶜ, subgrid_cloud.cloud.qˡ, subgrid_cloud.cloud.qˡ′²)
 
 closure_fields_subgrid_cloud(closure_fields) =
     hasproperty(closure_fields, :subgrid_cloud) ? closure_fields.subgrid_cloud : nothing
