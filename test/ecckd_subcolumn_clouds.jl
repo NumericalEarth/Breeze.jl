@@ -13,7 +13,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: _update_radiation!, sample_subcolumn!, subcolumn_key, subgrid_cloud,
-                               materialize_subcolumn_clouds, overlap_parameter
+                               materialize_subcolumn_clouds, overlap_parameter,
+                               SubgridDistributionCloudFraction, resolve_cloud_fraction_source, subgrid_condensate_spread
 using Breeze.Thermodynamics: MoistureMassFractions, WarmPhaseEquilibrium, saturation_specific_humidity
 using CloudMicrophysics
 using Dates: DateTime
@@ -36,7 +37,7 @@ const NumericalRadiationExt = Base.get_extension(Breeze, :BreezeNumericalRadiati
 
 # The condensate scalings of `M` subcolumns, as an `(M, N)` matrix, of columns whose top-down
 # layers have cloud fractions `fractions`
-function subcolumn_scalings(clouds, fractions; M = 20000, iteration = 0, spectrum = 1, region = 0, Δz = 500.0)
+function subcolumn_scalings(clouds, fractions; M = 20000, iteration = 0, spectrum = 1, region = 0, Δz = 500.0, spreads = nothing)
     FT = Float64
     clouds = materialize_subcolumn_clouds(FT, clouds)
     N = length(fractions)
@@ -48,7 +49,8 @@ function subcolumn_scalings(clouds, fractions; M = 20000, iteration = 0, spectru
     # The subcolumns of g point 1 of `M` columns, which are independent draws
     scalings = zeros(FT, M, N)
     for m in 1:M
-        sample_subcolumn!(scaling, fraction, overlap, clouds, 1, 1, 3, m, N, key)
+        sample_subcolumn!(scaling, fraction, overlap, clouds, 1, 1, 3, m, N, key,
+                          isnothing(spreads) ? nothing : reshape(collect(FT, spreads), 1, N))
         scalings[m, :] .= scaling[1, 1, :]
     end
     return scalings
@@ -121,6 +123,21 @@ sampling_tolerance(p, M = 20000) = 4 * sqrt(p * (1 - p) / M) + 1e-12
         @test abs(std(s[:, 1]) - σ) ≤ 0.1 * σ
         # Partly cloudy: the mean over all subcolumns is still the grid mean
         @test abs(mean(s[:, 2]) - 1) ≤ 0.05
+    end
+
+    @testset "Per-layer spread of the in-cloud condensate" begin
+        # Spreads of their own in layers 1-3; a negative spread is the subcolumns' own (0.3 here)
+        σ = [0.0, 0.5, 1.0, -1.0]
+        s = subcolumn_scalings(SubcolumnClouds(condensate_inhomogeneity = 0.3), [1, 1, 1, 1]; spreads = σ)
+        @test all(==(1), s[:, 1])
+        for (k, σₖ) in ((2, 0.5), (3, 1.0), (4, 0.3))
+            @test abs(mean(s[:, k]) - 1) ≤ 0.04
+            @test abs(std(s[:, k]) - σₖ) ≤ 0.1 * σₖ
+        end
+        # Without an inhomogeneity of the subcolumns, a negative spread is homogeneous condensate
+        h = subcolumn_scalings(SubcolumnClouds(), [1, 1]; spreads = [-1.0, 0.5])
+        @test all(==(1), h[:, 1])
+        @test abs(std(h[:, 2]) - 0.5) ≤ 0.05
     end
 
     @testset "Reproducible, and fresh every iteration and spectrum" begin
@@ -304,6 +321,44 @@ previous_float_type = Oceananigans.defaults.FloatType
         cloudy_model(grid, unbatched)
         cloudy_model(grid, batched)
         @test fluxes(batched) == fluxes(unbatched)
+    end
+
+    @testset "Cloud fraction, condensate and variance of a subgrid distribution" begin
+        reference = all_sky_radiation(grid)
+        model = cloudy_model(grid, reference)
+        qᶜˡ = Array(interior(model.microphysical_fields.qᶜˡ))
+
+        # The fields of a closure's distribution: here homogeneous (aᶜ = 1 with the model's
+        # condensate and no variance), which is the radiation without subgrid clouds, bit for bit
+        fields = (aᶜ = CenterField(grid), qˡ = CenterField(grid), qˡ′² = CenterField(grid))
+        set!(fields.aᶜ, (qᶜˡ .> 0) .* 1.0)
+        set!(fields.qˡ, qᶜˡ)
+        source = SubgridDistributionCloudFraction(; fields)
+        @test resolve_cloud_fraction_source(source, model) isa Breeze.AtmosphereModels.DistributedCloud
+        homogeneous = all_sky_radiation(grid; subgrid_clouds = SubcolumnClouds(cloud_fraction = source))
+        @test !isnothing(homogeneous.atmospheric_state.condensate_spread)
+        cloudy_model(grid, homogeneous)
+        @test fluxes(homogeneous) == fluxes(reference)
+
+        # Without fields and without a closure in the model, the fallback (homogeneous clouds) applies
+        fallback = all_sky_radiation(grid; subgrid_clouds = SubcolumnClouds(cloud_fraction = SubgridDistributionCloudFraction()))
+        cloudy_model(grid, fallback)
+        @test fluxes(fallback) == fluxes(reference)
+
+        # A partial cloud of the same grid-mean condensate with a variance: the spread of the
+        # cloudy layer is the relative standard deviation of the in-cloud condensate
+        aᶜ = 0.4
+        set!(fields.aᶜ, (qᶜˡ .> 0) .* aᶜ)
+        set!(fields.qˡ′², (qᶜˡ .> 0) .* 2 .* qᶜˡ .^ 2)
+        partial = all_sky_radiation(grid; subgrid_clouds = SubcolumnClouds(cloud_fraction = SubgridDistributionCloudFraction(; fields)))
+        cloudy_model(grid, partial)
+        resolved = resolve_cloud_fraction_source(SubgridDistributionCloudFraction(; fields), model)
+        σ = subgrid_condensate_spread(resolved, 1, 1, CLOUD_CELL)
+        @test σ ≈ sqrt(aᶜ * (2 + 1) - 1) rtol = 1e-4
+        N = NumericalRadiationExt.number_of_layers(partial.atmospheric_state)
+        @test Array(partial.atmospheric_state.cloud_fraction)[1, N + 1 - CLOUD_CELL] ≈ aᶜ
+        @test all(f -> all(isfinite, f), fluxes(partial))
+        @test fluxes(partial) != fluxes(reference)
     end
 
     @testset "Subgrid clouds need cloud optics" begin
