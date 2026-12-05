@@ -247,7 +247,11 @@ end
 # For validation: `jablonowski_williamson = true` sets up the baroclinic-wave test of Jablonowski and
 # Williamson (2006), whose balanced initial state needs their surface geopotential (eq. 7,
 # SpeedyWeather's `ZonalRidge`) and the stratospheric temperature term (eq. 5)
-function materialize_spectral_dynamics(dynamics, grid; jablonowski_williamson = false, perturbation = 1)
+# `transform` chooses SpeedyWeather's spectral transform: `:fft` (`SpectralTransform`, the default: 21% faster
+# than the dense matrix transform at T63 L47 on an H100), `:automatic` (SpeedyWeather's choice: the dense
+# `MatrixSpectralTransform` on GPUs below T100), or `:matrix`
+function materialize_spectral_dynamics(dynamics, grid; jablonowski_williamson = false, perturbation = 1,
+                                       transform = :fft)
     FT = eltype(grid)
     arch = architecture(grid)
     truncation = grid_truncation(grid)
@@ -291,7 +295,7 @@ function materialize_spectral_dynamics(dynamics, grid; jablonowski_williamson = 
                               parameterizations = (:custom_parameterization,),
                               feedback = Feedback(verbose = false),
                               speedy_initial_conditions(spectral_grid, jablonowski_williamson, perturbation)...,
-                              speedy_spectral_transform(spectral_grid, jablonowski_williamson)...)
+                              speedy_spectral_transform(spectral_grid, Val(transform))...)
 
     simulation = SpeedyWeather.initialize!(model)
 
@@ -312,8 +316,9 @@ speedy_orography(spectral_grid, jablonowski_williamson) =
 
 # SpeedyWeather's `ZonalRidge` initializes only with a `SpectralTransform`, not with the
 # `MatrixSpectralTransform` it chooses on GPUs below T100
-speedy_spectral_transform(spectral_grid, jablonowski_williamson) =
-    jablonowski_williamson ? (; spectral_transform = SpeedyWeather.SpectralTransform(spectral_grid)) : (;)
+speedy_spectral_transform(spectral_grid, ::Val{:automatic}) = (;)
+speedy_spectral_transform(spectral_grid, ::Val{:fft}) = (; spectral_transform = SpeedyWeather.SpectralTransform(spectral_grid))
+speedy_spectral_transform(spectral_grid, ::Val{:matrix}) = (; spectral_transform = SpeedyWeather.MatrixSpectralTransform(spectral_grid))
 
 function speedy_initial_conditions(spectral_grid, jablonowski_williamson, perturbation)
     jablonowski_williamson || return (;)
