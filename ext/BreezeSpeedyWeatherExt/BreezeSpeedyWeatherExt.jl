@@ -23,7 +23,6 @@ using Oceananigans: Oceananigans, CenterField, Field
 using Oceananigans.Architectures: CPU, GPU, architecture
 using Oceananigans.Fields: interior, set!
 using Oceananigans.Grids: Grids, LatitudeLongitudeGrid, Periodic, Bounded, Center, φnode, znode, znodes
-using Oceananigans.Operators: Azᶜᶜᶜ
 using Oceananigans.TimeSteppers: TimeSteppers
 using Oceananigans.Utils: launch!
 
@@ -329,11 +328,20 @@ materialize_mass_fixer(::Nothing, pˢ) = nothing
 function materialize_mass_fixer(::GlobalDryMassFixer, pˢ)
     grid = pˢ.grid
     Nλ, Nφ, _ = size(grid)
-    cpu_area = [Azᶜᶜᶜ(i, j, 1, grid) for i in 1:Nλ, j in 1:Nφ]
     area_weight = Field{Center, Center, Nothing}(grid)
-    set!(area_weight, reshape(cpu_area ./ sum(cpu_area), Nλ, Nφ, 1))
+    set!(area_weight, normalized_cell_areas(grid))
     target = area_mean(pˢ, area_weight)
     return GlobalDryMassFixer(target, area_weight)
+end
+
+# On the host from the latitude faces, so it works for grids on any architecture: the area of a
+# cell is proportional to sin φ⁺ - sin φ⁻, the same in every longitude
+function normalized_cell_areas(grid)
+    Nλ, Nφ, _ = size(grid)
+    φᶠ = Array(Grids.φnodes(grid, Grids.Face()))[1:Nφ+1]
+    Δsin = diff(sind.(Float64.(φᶠ)))
+    w = repeat(reshape(Δsin ./ (Nλ * sum(Δsin)), 1, Nφ, 1), Nλ, 1, 1)
+    return w
 end
 
 area_mean(c, weight) = sum(interior(c) .* interior(weight))
