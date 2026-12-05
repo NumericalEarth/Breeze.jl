@@ -156,10 +156,10 @@ end
     p₀ = parameters.reference_pressure
     κ = parameters.exner_exponent
 
-    # Radians, because `sind` and `cosd` promote Float32 to Float64, which Metal cannot compile
-    φʳ = deg2rad(φ)
-    sin²φ = sin(φʳ)^2
-    cos²φ = cos(φʳ)^2
+    # `sinpi` and `cospi` of degrees / 180: `sind` and `cosd` promote Float32 to Float64, which Metal
+    # cannot compile, and the range reduction of `sin` and `cos` on the GPU has a Float64 path
+    sin²φ = sinpi(φ / 180)^2
+    cos²φ = cospi(φ / 180)^2
     Tᵉ = (Tᵉ₀ - ΔTʸ * sin²φ - Δθᶻ * log(p / p₀) * cos²φ) * (p / p₀)^κ
 
     return max(Tᵐⁱⁿ, Tᵉ)
@@ -169,7 +169,7 @@ end
 @inline function thermal_relaxation_rate(parameters, φ, σ)
     kᵃ = parameters.atmosphere_relaxation_rate
     kˢ = parameters.surface_relaxation_rate
-    return kᵃ + (kˢ - kᵃ) * boundary_layer_fraction(parameters, σ) * cos(deg2rad(φ))^4
+    return kᵃ + (kˢ - kᵃ) * boundary_layer_fraction(parameters, σ) * cospi(φ / 180)^4
 end
 
 # The Rayleigh friction rate kᵘ at σ = p / pˢ

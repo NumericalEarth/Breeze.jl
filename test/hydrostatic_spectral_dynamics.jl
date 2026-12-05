@@ -51,3 +51,31 @@ end
     rectilinear = RectilinearGrid(CPU(), FT; size = (4, 4, 4), extent = (1, 1, 1))
     @test_throws ArgumentError AtmosphereModel(rectilinear; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing)
 end
+
+@testset "A Float32 HydrostaticSpectralDynamics model is built in Float32" begin
+    default = Oceananigans.defaults.FloatType
+    Oceananigans.defaults.FloatType = Float64
+    try
+        grid32 = spectral_column_grid(CPU(), Float32; truncation = 31, σ_faces)
+        for timestepper in (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+            model = AtmosphereModel(grid32; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing,
+                                    forcing = held_suarez_forcings(), timestepper)
+            @test all(f -> eltype(f) == Float32, values(Oceananigans.fields(model)))
+            @test all(scheme -> eltype(scheme) == Float32, values(model.advection))
+            @test model.thermodynamic_constants.dry_air.heat_capacity isa Float32
+            op = model.dynamics.horizontal_operator
+            for name in fieldnames(typeof(op))
+                value = getfield(op, name)
+                value isa AbstractFloat && @test value isa Float32
+                value isa AbstractArray && @test real(eltype(value)) == Float32
+            end
+            set!(model; θ = 300)
+            time_step!(model, 600)
+            time_step!(model, 600)
+            @test maximum(abs, interior(model.velocities.u)) < 1f-3
+            @test eltype(model.dynamics.surface_pressure) == Float32
+        end
+    finally
+        Oceananigans.defaults.FloatType = default
+    end
+end

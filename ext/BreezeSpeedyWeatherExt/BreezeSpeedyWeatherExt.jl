@@ -139,6 +139,11 @@ Base.summary(::SpectralHorizontalOperator) = "SpectralHorizontalOperator"
 
 const ΩEarth = 7.292e-5
 
+# Internal benchmarking switch (not public API): :fft (default) or :matrix
+const SPECTRAL_TRANSFORM = Ref(:fft)
+spectral_transform(spectral_grid, kind::Symbol) =
+    kind === :matrix ? SpeedyWeather.MatrixSpectralTransform(spectral_grid) : SpectralTransform(spectral_grid)
+
 function HydrostaticEquations.materialize_horizontal_operator(discretization::SpectralHorizontalDiscretization, grid, dynamics)
     grid isa OrthogonalSphericalShellGrid && grid.conformal_mapping isa SpectralColumns ||
         throw(ArgumentError("HydrostaticSpectralDynamics needs the grid of `spectral_column_grid`."))
@@ -148,7 +153,7 @@ function HydrostaticEquations.materialize_horizontal_operator(discretization::Sp
     Nz = size(grid, 3)
     N = size(grid, 1)
     spectral_grid = speedy_spectral_grid(arch, FT, grid.conformal_mapping, Nz)
-    transform = SpectralTransform(spectral_grid)
+    transform = spectral_transform(spectral_grid, SPECTRAL_TRANSFORM[])
 
     grid_variable(n = Nz) = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, n)
     spectral_variable(n = Nz) = zeros(spectral_grid.SpectralVariable3D, spectral_grid.spectrum, n)
@@ -170,7 +175,7 @@ function HydrostaticEquations.materialize_horizontal_operator(discretization::Sp
 
     return SpectralHorizontalOperator(transform, grid_scratch, spectral_scratch, spectral_surface, grid_variable(1),
                                       coslat, f, Δz, damping, convert(FT, grid.radius),
-                                      discretization.hyperdiffusion_time_scale, discretization.hyperdiffusion_order,
+                                      convert(FT, discretization.hyperdiffusion_time_scale), discretization.hyperdiffusion_order,
                                       Ref(zero(FT)), spectral_grid.spectrum.lmax)
 end
 
