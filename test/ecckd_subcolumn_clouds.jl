@@ -1,0 +1,281 @@
+include(joinpath(@__DIR__, "setup.jl"))
+
+#####
+##### Subgrid clouds sampled by McICA in the ecCKD radiation
+#####
+##### The subcolumn generator is tested on its own for its statistics (the subcolumns are cloudy
+##### as often as the cloud fraction, and overlap as the overlap rule says), its condensate
+##### (unbiased in the mean) and its reproducibility. In the radiation, homogeneous cloud fractions
+##### must reproduce the radiation without subgrid clouds bit for bit, partial clouds must shade
+##### less than homogeneous ones, and the fluxes must be reproducible and independent of the
+##### batching of the columns.
+#####
+
+using Breeze
+using Breeze.AtmosphereModels: _update_radiation!, sample_subcolumn!, subcolumn_key, subgrid_cloud,
+                               materialize_subcolumn_clouds, overlap_parameter
+using Breeze.Thermodynamics: MoistureMassFractions, WarmPhaseEquilibrium, saturation_specific_humidity
+using CloudMicrophysics
+using Dates: DateTime
+using NCDatasets
+using NumericalRadiation: NumericalRadiation
+using Oceananigans
+using Oceananigans.Units
+using Statistics: mean, std
+using Test
+
+const CloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+using .CloudMicrophysicsExt: OneMomentCloudMicrophysics
+
+const NumericalRadiationExt = Base.get_extension(Breeze, :BreezeNumericalRadiationExt)
+
+#####
+##### The generator on its own
+#####
+
+# The condensate scalings of `M` subcolumns of one column whose top-down layers have cloud
+# fractions `fractions`: one subcolumn per "g point", as an `(M, N)` matrix
+function subcolumn_scalings(clouds, fractions; M = 20000, iteration = 0, spectrum = 1, Δz = 500.0)
+    FT = Float64
+    clouds = materialize_subcolumn_clouds(FT, clouds)
+    N = length(fractions)
+    scaling = zeros(FT, M, 1, N)
+    fraction = reshape(collect(FT, fractions), 1, N)
+    α = overlap_parameter(clouds.overlap, Δz)
+    overlap = isnothing(α) ? nothing : fill(α, 1, N)
+    key = subcolumn_key(clouds, iteration, spectrum)
+    for g in 1:M
+        sample_subcolumn!(scaling, fraction, overlap, clouds, g, 1, 3, 5, N, key)
+    end
+    return scaling[:, 1, :]
+end
+
+cloudy(scalings) = scalings .> 0
+cover(scalings) = mean(any(cloudy(scalings), dims = 2))
+
+# Four standard deviations of the mean of `M` Bernoulli draws of probability `p`
+sampling_tolerance(p, M = 20000) = 4 * sqrt(p * (1 - p) / M) + 1e-12
+
+@testset "McICA subcolumn generator" begin
+    @testset "Cloudy as often as the cloud fraction" begin
+        fractions = [0, 0.3, 0.3, 0, 0.6, 1]
+        for overlap in (MaximumRandomOverlap(), ExponentialOverlap(decorrelation_length = 1000))
+            s = subcolumn_scalings(SubcolumnClouds(; overlap), fractions)
+            frequency = vec(mean(cloudy(s), dims = 1))
+            for (f, p) in zip(fractions, frequency)
+                @test abs(p - f) ≤ sampling_tolerance(f)
+            end
+            # A clear layer is never cloudy and a full one always is, with its grid-mean condensate
+            @test all(iszero, s[:, 1])
+            @test all(==(1), s[:, 6])
+            # The in-cloud condensate is the grid mean over the cloud fraction, so the mean over
+            # the subcolumns is the grid mean
+            @test all(x -> x == 0 || x ≈ 1 / 0.3, s[:, 2])
+            @test abs(mean(s[:, 5]) - 1) ≤ sampling_tolerance(0.6) / 0.6
+        end
+    end
+
+    @testset "Maximum-random overlap" begin
+        # Adjacent layers of the same cloud fraction overlap maximally: every subcolumn is cloudy
+        # in all of them or in none, so the total cover is the cloud fraction
+        s = subcolumn_scalings(SubcolumnClouds(), [0.4, 0.4, 0.4])
+        @test all(row -> all(row) || !any(row), eachrow(cloudy(s)))
+        @test abs(cover(s) - 0.4) ≤ sampling_tolerance(0.4)
+
+        # A smaller cloud below a larger one lies within it
+        s = subcolumn_scalings(SubcolumnClouds(), [0.6, 0.3])
+        @test all(cloudy(s)[:, 1] .| .!cloudy(s)[:, 2])
+        @test abs(cover(s) - 0.6) ≤ sampling_tolerance(0.6)
+
+        # Clouds separated by a clear layer overlap randomly
+        s = subcolumn_scalings(SubcolumnClouds(), [0.4, 0, 0.4])
+        @test abs(cover(s) - (1 - 0.6^2)) ≤ sampling_tolerance(0.64)
+    end
+
+    @testset "Exponential overlap" begin
+        # An infinite decorrelation length is maximum overlap, even across a clear layer
+        s = subcolumn_scalings(SubcolumnClouds(overlap = ExponentialOverlap(decorrelation_length = Inf)), [0.4, 0, 0.4])
+        @test all(cloudy(s)[:, 1] .== cloudy(s)[:, 3])
+        @test abs(cover(s) - 0.4) ≤ sampling_tolerance(0.4)
+
+        # A vanishing one is random overlap
+        s = subcolumn_scalings(SubcolumnClouds(overlap = ExponentialOverlap(decorrelation_length = 0)), [0.4, 0.4])
+        @test abs(cover(s) - (1 - 0.6^2)) ≤ sampling_tolerance(0.64)
+
+        # In between, the cover of two adjacent layers is between the two (α = e⁻¹ at Δz = L)
+        s = subcolumn_scalings(SubcolumnClouds(overlap = ExponentialOverlap(decorrelation_length = 500)), [0.4, 0.4])
+        α = exp(-1)
+        expected = α * 0.4 + (1 - α) * (1 - 0.6^2)
+        @test abs(cover(s) - expected) ≤ sampling_tolerance(expected)
+    end
+
+    @testset "Inhomogeneous in-cloud condensate" begin
+        σ = 0.7
+        s = subcolumn_scalings(SubcolumnClouds(condensate_inhomogeneity = σ), [1, 0.5])
+        @test all(>(0), s[:, 1])
+        @test abs(mean(s[:, 1]) - 1) ≤ 0.03
+        @test abs(std(s[:, 1]) - σ) ≤ 0.1 * σ
+        # Partly cloudy: the mean over all subcolumns is still the grid mean
+        @test abs(mean(s[:, 2]) - 1) ≤ 0.05
+    end
+
+    @testset "Reproducible, and fresh every iteration and spectrum" begin
+        clouds = SubcolumnClouds(condensate_inhomogeneity = 0.5)
+        fractions = [0.2, 0.5, 0.5, 0.1]
+        reference = subcolumn_scalings(clouds, fractions; M = 256)
+        @test subcolumn_scalings(clouds, fractions; M = 256) == reference
+        @test subcolumn_scalings(clouds, fractions; M = 256, iteration = 1) != reference
+        @test subcolumn_scalings(clouds, fractions; M = 256, spectrum = 2) != reference
+        @test subcolumn_scalings(SubcolumnClouds(condensate_inhomogeneity = 0.5, seed = 7), fractions; M = 256) != reference
+    end
+
+    @testset "Cloud fraction sources" begin
+        constants = ThermodynamicConstants()
+        T, ρ = 290.0, 1.1
+        qᵛ⁺ = saturation_specific_humidity(T, ρ, constants, WarmPhaseEquilibrium())
+        source = RelativeHumidityCloudFraction(critical_relative_humidity = 0.8, minimum_cloud_fraction = 0.01)
+        cell(qᵛ, qˡ) = subgrid_cloud(source, 1, 1, 1, nothing, ρ, T, MoistureMassFractions(qᵛ, qˡ), constants, nothing)
+
+        @test cell(qᵛ⁺, 1e-4).fraction == 1                         # saturated
+        @test cell(0.5qᵛ⁺, 1e-4).fraction == 0.01                   # dry, but there is condensate
+        @test cell(0.9qᵛ⁺, 0.0).fraction == 0                       # no condensate, no cloud
+        @test cell(0.9qᵛ⁺, 1e-4).fraction ≈ 1 - sqrt(0.1 / 0.2)     # Sundqvist
+        @test cell(0.9qᵛ⁺, 1e-4).liquid == 1e-4                     # the microphysics' condensate
+
+        homogeneous = subgrid_cloud(HomogeneousCloudFraction(), 1, 1, 1, nothing, ρ, T, MoistureMassFractions(0.5qᵛ⁺, 1e-6), constants, nothing)
+        @test homogeneous.fraction == 1
+
+        # The Gaussian distribution of a vanishing width is the saturation excess, all cloud or none
+        narrow = GaussianCloudFraction(relative_width = 1e-6)
+        excess = 1e-3
+        gaussian = subgrid_cloud(narrow, 1, 1, 1, nothing, ρ, T, MoistureMassFractions(qᵛ⁺ + excess), constants, nothing)
+        @test gaussian.fraction ≈ 1
+        @test gaussian.liquid ≈ excess rtol = 1e-3
+        @test gaussian.ice == 0
+        dry = subgrid_cloud(narrow, 1, 1, 1, nothing, ρ, T, MoistureMassFractions(qᵛ⁺ - excess), constants, nothing)
+        @test dry.fraction ≈ 0 atol = 1e-12
+        @test dry.liquid ≈ 0 atol = 1e-12
+        # A wider one is partly cloudy at saturation, with half the cell cloudy
+        saturated = subgrid_cloud(GaussianCloudFraction(relative_width = 0.05), 1, 1, 1, nothing, ρ, T,
+                                  MoistureMassFractions(qᵛ⁺), constants, nothing)
+        @test saturated.fraction ≈ 0.5
+        @test saturated.liquid ≈ 0.05 * qᵛ⁺ / sqrt(2π)
+    end
+end
+
+#####
+##### McICA in the ecCKD radiation
+#####
+
+const Nz = 20
+const TOP = 10kilometers
+const CLOUD_BOTTOM = 1kilometer
+const CLOUD_TOP = 1.5kilometers
+const CLOUD_CELL = 3
+const CLOUD_LIQUID = 0.5e-3   # kg kg⁻¹
+
+function all_sky_radiation(grid; kw...)
+    return RadiativeTransferModel(grid, EcCKDOptics(clouds = CloudScatteringTables()), ThermodynamicConstants();
+                                  surface_temperature = 300, surface_emissivity = 0.98, surface_albedo = 0.1,
+                                  solar_constant = 1361, solar_position = FixedCosineZenith(0.5), kw...)
+end
+
+held_liquid_microphysics(FT) =
+    OneMomentCloudMicrophysics(FT; cloud_formation = NonEquilibriumCloudFormation(ConstantRateCondensateFormation(zero(FT))))
+
+# A column with a cloud of 0.5 g kg⁻¹ at 1–1.5 km in nearly saturated air, so that its relative
+# humidity cloud fraction is partial (or clear, with `cloud_liquid = 0`)
+function cloudy_model(grid, radiation; cloud_liquid = CLOUD_LIQUID)
+    constants = ThermodynamicConstants()
+    reference_state = ReferenceState(grid, constants; base_pressure = 101325, potential_temperature = 300)
+    dynamics = AnelasticDynamics(reference_state)
+    clock = Clock(time = DateTime(2024, 6, 21, 12, 0, 0))
+    microphysics = held_liquid_microphysics(eltype(grid))
+    model = AtmosphereModel(grid; clock, dynamics, microphysics, formulation = :LiquidIcePotentialTemperature, radiation)
+    in_cloud(z) = CLOUD_BOTTOM < z < CLOUD_TOP
+    θ(x, y, z) = 300 + 5e-3 * z
+    qᵗ(x, y, z) = ifelse(in_cloud(z), 0.0165, 0.010 * exp(-z / 2500)) + 1e-4 * x / 1000
+    qᶜˡ(x, y, z) = ifelse(in_cloud(z), cloud_liquid, 0)
+    # A single column takes functions of height only
+    on_grid(f) = topology(grid, 1) === Flat ? (z -> f(0, 0, z)) : f
+    set!(model; θ = on_grid(θ), qᵗ = on_grid(qᵗ), qᶜˡ = on_grid(qᶜˡ))
+    return model
+end
+
+fluxes(radiation) = map(f -> Array(interior(f)), (radiation.upwelling_longwave_flux, radiation.downwelling_longwave_flux,
+                                                  radiation.upwelling_shortwave_flux, radiation.downwelling_shortwave_flux))
+
+column_grid(FT) = radiation_column_grid(FT, Nz, TOP)
+
+# Several columns, in several rows, for the batching
+columns_grid(FT) = RectilinearGrid(default_arch, FT; size = (3, 4, Nz), x = (0, 3kilometers), y = (0, 4kilometers),
+                                   z = (0, TOP), topology = (Periodic, Periodic, Bounded))
+
+previous_float_type = Oceananigans.defaults.FloatType
+
+@testset "McICA in the ecCKD radiation [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = column_grid(FT)
+
+    @testset "Homogeneous cloud fractions are the radiation without subgrid clouds, bit for bit" begin
+        homogeneous = all_sky_radiation(grid)
+        sampled = all_sky_radiation(grid; subgrid_clouds = SubcolumnClouds(cloud_fraction = HomogeneousCloudFraction()))
+        @test isnothing(homogeneous.atmospheric_state.subcolumn_scaling)
+        @test occursin("with McICA subcolumns", sprint(show, sampled))
+        cloudy_model(grid, homogeneous)
+        cloudy_model(grid, sampled)
+        @test fluxes(sampled) == fluxes(homogeneous)
+        @test Array(interior(sampled.flux_divergence)) == Array(interior(homogeneous.flux_divergence))
+    end
+
+    @testset "Partial clouds shade less than homogeneous ones" begin
+        clear = all_sky_radiation(grid)
+        homogeneous = all_sky_radiation(grid)
+        partial = all_sky_radiation(grid; subgrid_clouds = SubcolumnClouds())
+        cloudy_model(grid, clear; cloud_liquid = 0)
+        cloudy_model(grid, homogeneous)
+        model = cloudy_model(grid, partial)
+
+        N = NumericalRadiationExt.number_of_layers(partial.atmospheric_state)
+        aᶜ = Array(partial.atmospheric_state.cloud_fraction)[1, N + 1 - CLOUD_CELL]
+        @test 0 < aᶜ < 1
+        @test count(>(0), Array(partial.atmospheric_state.cloud_fraction)) == 1
+
+        surface_sunlight(radiation) = -Array(interior(radiation.downwelling_shortwave_flux))[1, 1, 1]
+        @test surface_sunlight(homogeneous) < surface_sunlight(partial) < surface_sunlight(clear)
+        @test all(f -> all(isfinite, f), fluxes(partial))
+
+        # The same iteration draws the same subcolumns; the next draws new ones
+        reference = fluxes(partial)
+        _update_radiation!(partial, model)
+        @test fluxes(partial) == reference
+        model.clock.iteration += 1
+        _update_radiation!(partial, model)
+        @test fluxes(partial) != reference
+
+        # Exponential overlap with inhomogeneous condensate runs, and differs from maximum-random
+        exponential = all_sky_radiation(grid; subgrid_clouds = SubcolumnClouds(overlap = ExponentialOverlap(), condensate_inhomogeneity = 0.7))
+        cloudy_model(grid, exponential)
+        @test all(f -> all(isfinite, f), fluxes(exponential))
+        @test !isnothing(exponential.atmospheric_state.overlap_parameter)
+        @test surface_sunlight(homogeneous) < surface_sunlight(exponential) < surface_sunlight(clear)
+    end
+
+    @testset "Independent of the batching of the columns" begin
+        grid = columns_grid(FT)
+        clouds = SubcolumnClouds(overlap = ExponentialOverlap(), condensate_inhomogeneity = 0.5)
+        unbatched = all_sky_radiation(grid; subgrid_clouds = clouds)
+        batched = all_sky_radiation(grid; subgrid_clouds = clouds, column_batches = 3)
+        cloudy_model(grid, unbatched)
+        cloudy_model(grid, batched)
+        @test fluxes(batched) == fluxes(unbatched)
+    end
+
+    @testset "Subgrid clouds need cloud optics" begin
+        @test_throws ArgumentError RadiativeTransferModel(grid, EcCKDOptics(), ThermodynamicConstants();
+                                                          surface_temperature = 300, surface_albedo = 0.1,
+                                                          subgrid_clouds = SubcolumnClouds())
+    end
+end
+
+Oceananigans.defaults.FloatType = previous_float_type

@@ -89,6 +89,12 @@ export
     AllSkyOptics,
     EcCKDOptics,
     CloudScatteringTables,
+    SubcolumnClouds,
+    HomogeneousCloudFraction,
+    RelativeHumidityCloudFraction,
+    GaussianCloudFraction,
+    MaximumRandomOverlap,
+    ExponentialOverlap,
     OverlyingAtmosphereColumn,
     standard_atmosphere_temperature,
 
@@ -201,6 +207,8 @@ include("compute_hydrostatic_pressure.jl")
 
 include("Diagnostics/Diagnostics.jl")
 using .Diagnostics
+
+include("subcolumn_clouds.jl")
 
 # set_atmosphere_model requires Diagnostics for SaturationSpecificHumidity
 include("set_moisture.jl")

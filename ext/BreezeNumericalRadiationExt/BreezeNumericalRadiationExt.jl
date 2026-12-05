@@ -24,7 +24,10 @@ using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, Surface
                                bottom_face_pressure, top_face_pressure,
                                overlying_atmosphere_faces,
                                dynamics_pressure, total_density, specific_prognostic_moisture,
-                               grid_moisture_fractions
+                               grid_moisture_fractions,
+                               SubcolumnClouds, MaximumRandomOverlap, ExponentialOverlap,
+                               materialize_subcolumn_clouds, subgrid_cloud, overlap_parameter,
+                               subcolumn_key, sample_subcolumn!
 using Breeze.Thermodynamics: ThermodynamicConstants, dry_air_gas_constant
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
@@ -43,7 +46,7 @@ using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
 using Oceananigans.Architectures: architecture, on_architecture, array_type
 using Oceananigans.Fields: ZFaceField, CenterField, AbstractField
 using Oceananigans.Grids: AbstractGrid, Center, Face, znode, znodes
-using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ, ∂zᶜᶜᶠ
+using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ, Δzᶜᶜᶠ, ∂zᶜᶜᶠ
 using Oceananigans.Utils: launch!, IterationInterval, prettysummary
 
 using Adapt: Adapt, adapt

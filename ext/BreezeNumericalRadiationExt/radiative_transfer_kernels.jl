@@ -87,8 +87,12 @@ fluxes vanish without a branch.
 
 When `rtm` solves the longwave response of its approximate updates, the longwave solver runs a
 second time at the perturbed surface temperature, into the longwave responses.
+
+With subgrid clouds, every work item first draws its g point's subcolumn of its column, keyed by
+the model `iteration` (`sample_subcolumn!`); the longwave response sees the same subcolumns as the
+longwave fluxes.
 """
-function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
+function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, iteration = 0)
     grid = state.grid
     arch = architecture(grid)
     workspace = rtm.atmospheric_state
@@ -101,10 +105,13 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
     Nx, rows = batch_size
     faces = number_of_grid_faces(workspace)
     row_offset = state.row_offset
+    longwave_key = subcolumn_key(workspace.subcolumns, iteration, LONGWAVE_SUBCOLUMNS)
+    shortwave_key = subcolumn_key(workspace.subcolumns, iteration, SHORTWAVE_SUBCOLUMNS)
 
     launch!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
             workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
-            surface.surface_temperature, UnperturbedSurface(), surface.surface_emissivity, liquid_radius, ice_radius)
+            surface.surface_temperature, UnperturbedSurface(), surface.surface_emissivity, liquid_radius, ice_radius,
+            longwave_key)
 
     launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
@@ -117,7 +124,8 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
 
         launch!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
                 workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
-                surface.surface_temperature, perturbation, surface.surface_emissivity, liquid_radius, ice_radius)
+                surface.surface_temperature, perturbation, surface.surface_emissivity, liquid_radius, ice_radius,
+                longwave_key)
 
         launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
                 updates.upwelling_longwave_response, updates.downwelling_longwave_response,
@@ -127,7 +135,8 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
     launch!(arch, grid, (length(gas_model.shortwave_weights), Nx, rows), _shortwave_g_point_fluxes!,
             workspace, Nx, row_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
             shortwave.solar_constant,
-            surface.direct_surface_albedo, surface.diffuse_surface_albedo, liquid_radius, ice_radius)
+            surface.direct_surface_albedo, surface.diffuse_surface_albedo, liquid_radius, ice_radius,
+            shortwave_key)
 
     launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
@@ -135,6 +144,17 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
 
     return nothing
 end
+
+# The longwave and shortwave g points draw independent subcolumns
+const LONGWAVE_SUBCOLUMNS = 1
+const SHORTWAVE_SUBCOLUMNS = 2
+
+# The subcolumn of g point `g` of column `(i, j)` (batch column `c`), drawn into the workspace for
+# the layer optics to read; nothing to draw for homogeneous clouds
+@inline draw_subcolumn!(workspace, g, c, i, j, N, ::Nothing) = nothing
+@inline draw_subcolumn!(workspace, g, c, i, j, N, key) =
+    sample_subcolumn!(workspace.subcolumn_scaling, workspace.cloud_fraction, workspace.overlap_parameter,
+                      workspace.subcolumns, g, c, i, j, N, key)
 
 @inline solar_constant_at(solar_constant::Number, i, j) = solar_constant
 @inline solar_constant_at(solar_constant::AbstractArray, i, j) = @inbounds solar_constant[i, j]
@@ -153,7 +173,8 @@ end
 # Longwave: no downwelling flux enters the top of the atmosphere; the surface emits `ε B(T₀)` per
 # g point and reflects `1 - ε` of the downwelling flux
 @kernel function _longwave_g_point_fluxes!(workspace, Nx, row_offset, gas_model, cloud, mole_fractions,
-                                           surface_temperature, perturbation, surface_emissivity, liquid_radius, ice_radius)
+                                           surface_temperature, perturbation, surface_emissivity, liquid_radius, ice_radius,
+                                           key)
     g, i, jᵇ = @index(Global, NTuple)
 
     FT = eltype(workspace)
@@ -165,6 +186,8 @@ end
         T₀ = solve_surface_temperature(surface_temperature[i, j, 1], perturbation)
         ε = surface_emissivity[i, j, 1]
     end
+
+    draw_subcolumn!(workspace, g, c, i, j, N, key)
 
     ℐ_up = GPointFluxColumn(workspace.upwelling, g, c, N)
     ℐ_dn = GPointFluxColumn(workspace.downwelling, g, c, N)
@@ -180,7 +203,8 @@ end
 # Shortwave: the horizontal irradiance at the top of the atmosphere is `S₀ μ₀`, zero at night
 @kernel function _shortwave_g_point_fluxes!(workspace, Nx, row_offset, gas_model, cloud, mole_fractions,
                                             solar_constant,
-                                            direct_surface_albedo, diffuse_surface_albedo, liquid_radius, ice_radius)
+                                            direct_surface_albedo, diffuse_surface_albedo, liquid_radius, ice_radius,
+                                            key)
     g, i, jᵇ = @index(Global, NTuple)
 
     FT = eltype(workspace)
@@ -193,6 +217,8 @@ end
         α_diffuse = diffuse_surface_albedo[i, j, 1]
         μ₀ = workspace.cos_zenith[column_index(i, j, Nx)]
     end
+
+    draw_subcolumn!(workspace, g, c, i, j, N, key)
 
     ℐ_up = GPointFluxColumn(workspace.upwelling, g, c, N)
     ℐ_dn = GPointFluxColumn(workspace.downwelling, g, c, N)
@@ -246,7 +272,7 @@ function AtmosphereModels.solve_radiative_transfer!(rtm::EcCKDRadiativeTransferM
         state = ColumnState(rtm, model, row_offset)
         compute_extension_pressure!(state, batch_size)
         compute_layer_state!(workspace, state, gas_model, batch_size)
-        solve_columns!(rtm, state, batch_size)
+        solve_columns!(rtm, state, batch_size, model.clock.iteration)
     end
 
     return nothing

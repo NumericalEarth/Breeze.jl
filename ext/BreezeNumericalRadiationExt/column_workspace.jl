@@ -15,7 +15,8 @@
 ##### fields of the radiation model. These arrays lead with the g point, so that the g points of a
 ##### column, which read the same layers, lie next to each other in memory. With `Ng` the larger of
 ##### the numbers of longwave and shortwave g points they hold `Ng Nb (7 N + 2 Nz + 4)` numbers,
-##### which is what `column_batches` caps.
+##### which is what `column_batches` caps. Subgrid clouds (McICA) add the cloud fraction of every
+##### layer and the condensate scaling of every g point's subcolumn, `Ng Nb N` numbers more.
 #####
 
 """
@@ -46,12 +47,18 @@ Fields:
   top, `(Nb, Nₑ + 1)`, or `nothing` without an overlying atmosphere
 - `cos_zenith`: Cosine of the solar zenith angle of every column of the grid, `(Nx Ny,)`
 - `extension`: The materialized [`OverlyingAtmosphereColumn`](@ref) above the grid top, or `nothing`
+- `cloud_fraction`: Layer cloud fractions, `(Nb, N)`, or `nothing` without subgrid clouds
+- `overlap_parameter`: The overlap parameter between every layer and the one above it, `(Nb, N)`,
+  or `nothing` without subgrid clouds or for maximum-random overlap
+- `subcolumn_scaling`: The factor that turns each layer's grid-mean condensate into that of the
+  subcolumn of every g point, `(Ng, Nb, N)`, or `nothing` without subgrid clouds
+- `subcolumns`: The materialized [`SubcolumnClouds`](@ref), or `nothing` for homogeneous clouds
 - `rows`: The number of grid rows in a batch
 
 Arrays of different sizes carry separate types: Reactant's kernel arrays encode their
 dimensions in the type.
 """
-struct ColumnWorkspace{FT, AF, FF, GL, GI, GF, S, W, B, P, V, X}
+struct ColumnWorkspace{FT, AF, FF, GL, GI, GF, S, W, B, P, V, X, CF, OP, SS, SC}
     stencil :: S
     dry_air :: AF
     water_vapor :: AF
@@ -72,6 +79,10 @@ struct ColumnWorkspace{FT, AF, FF, GL, GI, GF, S, W, B, P, V, X}
     extension_pressure :: P
     cos_zenith :: V
     extension :: X
+    cloud_fraction :: CF
+    overlap_parameter :: OP
+    subcolumn_scaling :: SS
+    subcolumns :: SC
     rows :: Int
 end
 
@@ -124,7 +135,11 @@ function ColumnWorkspace{FT}(args...) where FT
     P = typeof(fields.extension_pressure)
     V = typeof(fields.cos_zenith)
     X = typeof(fields.extension)
-    return ColumnWorkspace{FT, AF, FF, GL, GI, GF, S, W, B, P, V, X}(args...)
+    CF = typeof(fields.cloud_fraction)
+    OP = typeof(fields.overlap_parameter)
+    SS = typeof(fields.subcolumn_scaling)
+    SC = typeof(fields.subcolumns)
+    return ColumnWorkspace{FT, AF, FF, GL, GI, GF, S, W, B, P, V, X, CF, OP, SS, SC}(args...)
 end
 
 """
@@ -135,9 +150,10 @@ of `rows` rows of `Nx` columns of `N` layers, and the cosine of the solar zenith
 columns of the grid. `gas_model` gives the number of g points and decides whether there are
 stencils to store, `cloud` whether there are water paths, and `extension` (a materialized
 [`OverlyingAtmosphereColumn`](@ref) or `nothing`) whether there are extension pressures and how
-many of the `N` layers lie on the grid.
+many of the `N` layers lie on the grid. `subcolumns` (a materialized [`SubcolumnClouds`](@ref)
+or `nothing`) decides whether there are cloud fractions and subcolumns to store.
 """
-function ColumnWorkspace(arch, FT, Nx, rows, Nc, N, gas_model, cloud, extension)
+function ColumnWorkspace(arch, FT, Nx, rows, Nc, N, gas_model, cloud, extension, subcolumns = nothing)
     Nb = Nx * rows
     Ng = max(length(gas_model.longwave_weights), length(gas_model.shortwave_weights))
     Nz = N - number_of_extension_layers(extension)
@@ -152,13 +168,26 @@ function ColumnWorkspace(arch, FT, Nx, rows, Nc, N, gas_model, cloud, extension)
     source_bracket = source_brackets(arch, FT, Nb, N, gas_model)
     extension_pressure = extension_pressure_array(arch, FT, Nb, extension)
     cos_zenith = on_architecture(arch, zeros(FT, Nc))
+    cloud_fraction = subcolumn_array(subcolumns, layers)
+    overlap_parameter = overlap_parameter_array(subcolumns, layers)
+    subcolumn_scaling = subcolumn_array(subcolumns, g_point_layers)
     return ColumnWorkspace{FT}(stencil, layers(), layers(), layers(),
                                liquid_water_path, ice_water_path, interfaces(), source_bracket,
                                g_point_layers(), g_point_layers(), g_point_layers(), g_point_layers(), g_point_layers(),
                                g_point_interfaces(), g_point_interfaces(),
                                g_point_faces(), g_point_faces(),
-                               extension_pressure, cos_zenith, extension, rows)
+                               extension_pressure, cos_zenith, extension,
+                               cloud_fraction, overlap_parameter, subcolumn_scaling, subcolumns, rows)
 end
+
+# Arrays that only subgrid clouds need, and of those the overlap parameters only an overlap that has them
+subcolumn_array(::Nothing, allocate) = nothing
+subcolumn_array(subcolumns, allocate) = allocate()
+
+overlap_parameter_array(::Nothing, allocate) = nothing
+overlap_parameter_array(subcolumns::SubcolumnClouds, allocate) = overlap_parameter_array(subcolumns.overlap, allocate)
+overlap_parameter_array(::MaximumRandomOverlap, allocate) = nothing
+overlap_parameter_array(::ExponentialOverlap, allocate) = allocate()
 
 function layer_stencils(arch, FT, Nb, N, ::EcCKDTabulatedGasOpticsModel)
     indices() = on_architecture(arch, zeros(Int32, Nb, N))
@@ -204,6 +233,10 @@ Adapt.adapt_structure(to, workspace::ColumnWorkspace{FT}) where FT =
                         adapt(to, workspace.extension_pressure),
                         adapt(to, workspace.cos_zenith),
                         adapt(to, workspace.extension),
+                        adapt(to, workspace.cloud_fraction),
+                        adapt(to, workspace.overlap_parameter),
+                        adapt(to, workspace.subcolumn_scaling),
+                        workspace.subcolumns,
                         workspace.rows)
 
 Base.eltype(::ColumnWorkspace{FT}) where FT = FT
