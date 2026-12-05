@@ -34,21 +34,24 @@ const NumericalRadiationExt = Base.get_extension(Breeze, :BreezeNumericalRadiati
 ##### The generator on its own
 #####
 
-# The condensate scalings of `M` subcolumns of one column whose top-down layers have cloud
-# fractions `fractions`: one subcolumn per "g point", as an `(M, N)` matrix
-function subcolumn_scalings(clouds, fractions; M = 20000, iteration = 0, spectrum = 1, Δz = 500.0)
+# The condensate scalings of `M` subcolumns, as an `(M, N)` matrix, of columns whose top-down
+# layers have cloud fractions `fractions`
+function subcolumn_scalings(clouds, fractions; M = 20000, iteration = 0, spectrum = 1, region = 0, Δz = 500.0)
     FT = Float64
     clouds = materialize_subcolumn_clouds(FT, clouds)
     N = length(fractions)
-    scaling = zeros(FT, M, 1, N)
+    scaling = zeros(FT, 1, 1, N)
     fraction = reshape(collect(FT, fractions), 1, N)
     α = overlap_parameter(clouds.overlap, Δz)
     overlap = isnothing(α) ? nothing : fill(α, 1, N)
-    key = subcolumn_key(clouds, iteration, spectrum)
-    for g in 1:M
-        sample_subcolumn!(scaling, fraction, overlap, clouds, g, 1, 3, 5, N, key)
+    key = subcolumn_key(clouds, iteration, spectrum, region)
+    # The subcolumns of g point 1 of `M` columns, which are independent draws
+    scalings = zeros(FT, M, N)
+    for m in 1:M
+        sample_subcolumn!(scaling, fraction, overlap, clouds, 1, 1, 3, m, N, key)
+        scalings[m, :] .= scaling[1, 1, :]
     end
-    return scaling[:, 1, :]
+    return scalings
 end
 
 cloudy(scalings) = scalings .> 0
@@ -127,6 +130,8 @@ sampling_tolerance(p, M = 20000) = 4 * sqrt(p * (1 - p) / M) + 1e-12
         @test subcolumn_scalings(clouds, fractions; M = 256) == reference
         @test subcolumn_scalings(clouds, fractions; M = 256, iteration = 1) != reference
         @test subcolumn_scalings(clouds, fractions; M = 256, spectrum = 2) != reference
+        # The columns of another part of the domain, at the same grid indices, draw their own subcolumns
+        @test subcolumn_scalings(clouds, fractions; M = 256, region = 1) != reference
         @test subcolumn_scalings(SubcolumnClouds(condensate_inhomogeneity = 0.5, seed = 7), fractions; M = 256) != reference
     end
 

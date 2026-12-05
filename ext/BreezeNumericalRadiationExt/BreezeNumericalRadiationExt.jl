@@ -27,7 +27,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, Surface
                                grid_moisture_fractions,
                                SubcolumnClouds, MaximumRandomOverlap, ExponentialOverlap,
                                materialize_subcolumn_clouds, subgrid_cloud, overlap_parameter,
-                               subcolumn_key, sample_subcolumn!
+                               subcolumn_key, subcolumn_region, sample_subcolumn!
 using Breeze.Thermodynamics: ThermodynamicConstants, dry_air_gas_constant
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 

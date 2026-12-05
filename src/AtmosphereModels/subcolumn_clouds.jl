@@ -18,6 +18,8 @@
 using Breeze.Thermodynamics: saturation_specific_humidity, equilibrated_surface,
                              PlanarLiquidSurface, PlanarIceSurface, PlanarMixedPhaseSurface
 using .Diagnostics: microphysics_phase_equilibrium
+using Oceananigans.Architectures: architecture
+using Oceananigans.DistributedComputations: Distributed
 using Random123: philox
 using SpecialFunctions: erf
 
@@ -336,20 +338,33 @@ layer keeps the rank of the upper one. Maximum-random overlap takes none (`nothi
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-The key of the random numbers of the subcolumns of `clouds` at model `iteration`, for the spectral
-region numbered `spectrum` (so that the longwave and shortwave g points draw different subcolumns):
-three `UInt32`s that key and complete the counter of a Philox generator. Without subgrid clouds
-there is no key.
+The index of the part of the domain whose columns `grid` holds, which the subcolumn generator
+folds into its counter so that the columns of different parts, which share their grid indices
+`(i, j)`, draw different subcolumns: the MPI rank of a distributed grid, and zero otherwise. A grid
+of several regions (such as a panel of a Yin-Yang grid) extends this to return its region.
 """
-@inline subcolumn_key(::Nothing, iteration, spectrum) = nothing
-@inline subcolumn_key(clouds::SubcolumnClouds, iteration, spectrum) =
-    (clouds.seed, iteration % UInt32, spectrum % UInt32)
+subcolumn_region(grid) = subcolumn_region(architecture(grid))
+subcolumn_region(arch) = 0
+subcolumn_region(arch::Distributed) = arch.local_rank
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The key of the random numbers of the subcolumns of `clouds` at model `iteration`, for the spectral
+region numbered `spectrum` (so that the longwave and shortwave g points draw different subcolumns)
+and the part of the domain numbered `region` ([`subcolumn_region`](@ref)): three `UInt32`s that key
+and complete the counter of a Philox generator. The g point, `spectrum` and `region` share one word
+of the counter, with 12, 4 and 16 bits. Without subgrid clouds there is no key.
+"""
+@inline subcolumn_key(::Nothing, iteration, spectrum, region = 0) = nothing
+@inline subcolumn_key(clouds::SubcolumnClouds, iteration, spectrum, region = 0) =
+    (clouds.seed, iteration % UInt32, ((spectrum % UInt32) & 0xf) << 12 | ((region % UInt32) & 0xffff) << 16)
 
 # Four 32-bit random words for layer `k` of g point `g` of column `(i, j)`: one call of
 # Philox4x32-7 (Salmon et al. 2011), as for `StochasticRounding`
 @inline function subcolumn_random_bits(i, j, k, g, key)
-    seed, iteration, spectrum = key
-    counter = (i % UInt32, j % UInt32, k % UInt32, (g % UInt32) | (spectrum << 24))
+    seed, iteration, spectrum_and_region = key
+    counter = (i % UInt32, j % UInt32, k % UInt32, ((g % UInt32) & 0xfff) | spectrum_and_region)
     return philox((seed, iteration), counter, Val(7))
 end
 

@@ -89,10 +89,10 @@ When `rtm` solves the longwave response of its approximate updates, the longwave
 second time at the perturbed surface temperature, into the longwave responses.
 
 With subgrid clouds, every work item first draws its g point's subcolumn of its column, keyed by
-the model `iteration` (`sample_subcolumn!`); the longwave response sees the same subcolumns as the
-longwave fluxes.
+the model `iteration` and the `region` of the domain (`sample_subcolumn!`, `subcolumn_region`); the
+longwave response sees the same subcolumns as the longwave fluxes.
 """
-function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, iteration = 0)
+function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, iteration = 0, region = 0)
     grid = state.grid
     arch = architecture(grid)
     workspace = rtm.atmospheric_state
@@ -105,8 +105,8 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, ite
     Nx, rows = batch_size
     faces = number_of_grid_faces(workspace)
     row_offset = state.row_offset
-    longwave_key = subcolumn_key(workspace.subcolumns, iteration, LONGWAVE_SUBCOLUMNS)
-    shortwave_key = subcolumn_key(workspace.subcolumns, iteration, SHORTWAVE_SUBCOLUMNS)
+    longwave_key = subcolumn_key(workspace.subcolumns, iteration, LONGWAVE_SUBCOLUMNS, region)
+    shortwave_key = subcolumn_key(workspace.subcolumns, iteration, SHORTWAVE_SUBCOLUMNS, region)
 
     launch!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
             workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
@@ -272,7 +272,7 @@ function AtmosphereModels.solve_radiative_transfer!(rtm::EcCKDRadiativeTransferM
         state = ColumnState(rtm, model, row_offset)
         compute_extension_pressure!(state, batch_size)
         compute_layer_state!(workspace, state, gas_model, batch_size)
-        solve_columns!(rtm, state, batch_size, model.clock.iteration)
+        solve_columns!(rtm, state, batch_size, model.clock.iteration, subcolumn_region(grid))
     end
 
     return nothing
