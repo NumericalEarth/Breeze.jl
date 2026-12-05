@@ -18,8 +18,9 @@
 using Breeze.Thermodynamics: saturation_specific_humidity, equilibrated_surface,
                              PlanarLiquidSurface, PlanarIceSurface, PlanarMixedPhaseSurface
 using .Diagnostics: microphysics_phase_equilibrium
-using Oceananigans.Architectures: architecture
+using Oceananigans.Architectures: AbstractArchitecture, architecture
 using Oceananigans.DistributedComputations: Distributed
+using Oceananigans.Grids: AbstractGrid
 using Random123: philox
 using SpecialFunctions: erf
 
@@ -343,8 +344,8 @@ folds into its counter so that the columns of different parts, which share their
 `(i, j)`, draw different subcolumns: the MPI rank of a distributed grid, and zero otherwise. A grid
 of several regions (such as a panel of a Yin-Yang grid) extends this to return its region.
 """
-subcolumn_region(grid) = subcolumn_region(architecture(grid))
-subcolumn_region(arch) = 0
+subcolumn_region(grid::AbstractGrid) = subcolumn_region(architecture(grid))
+subcolumn_region(::AbstractArchitecture) = 0
 subcolumn_region(arch::Distributed) = arch.local_rank
 
 """
