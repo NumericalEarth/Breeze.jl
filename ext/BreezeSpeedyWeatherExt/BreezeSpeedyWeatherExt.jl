@@ -125,9 +125,9 @@ end
 # The physics is a "global" parameterization: it launches its own kernels on the Oceananigans grid,
 # so it has nothing to do inside SpeedyWeather's fused column kernel and is never adapted into it.
 Adapt.adapt_structure(to, ::GridPointPhysics) = nothing
-SpeedyWeather.parameterization!(ij, vars, ::GridPointPhysics, model) = nothing
+SpeedyWeather.parameterization!(ij, vars::SpeedyWeather.AbstractVariables, ::GridPointPhysics, model) = nothing
 
-function SpeedyWeather.parameterization!(vars, physics::GridPointPhysics, model)
+function SpeedyWeather.parameterization!(vars::SpeedyWeather.AbstractVariables, physics::GridPointPhysics, model)
     copy_spectral_grid_state!(physics.state, vars)
     compute_grid_point_tendencies!(physics.tendencies, physics.state, physics.forcing)
     add_grid_point_tendencies!(vars, physics.tendencies)
