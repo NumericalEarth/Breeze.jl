@@ -1,0 +1,426 @@
+#####
+##### MIS3C with an exact (exponential) fast gravity-wave solve in spectral × vertical-mode space
+#####
+##### design/mis3c_exponential_fast_operator.md (HSD decision 18). The fast operator is the linearization of
+##### the discrete σ equations of HydrostaticDynamics about a resting isothermal state at `reference_temperature`,
+##### in the variables δ (divergence), 𝒯 = Πⁿ ρθ′/ρⁿ, μ = pˢ′/pˢⁿ and P = H̃ 𝒯 + b̃ μ, which decouple per spherical
+##### harmonic and vertical mode into oscillators x′ = c_l y + f, y′ = -λ x + h with c_l = l(l+1)/a².
+##### Each MIS stage is the plain multirate recombination of the full tendencies on the grid plus a spectral
+##### correction ("correction form", §3 of the design): a divergent wind correction and the column operators
+##### Δσᵀ and 𝒜 applied to the net integrated divergence for pˢ and ρθ.
+#####
+
+using Breeze.TimeSteppers: multirate_infinitesimal_step_tableau, maybe_prepare_first_time_step!, store_initial_state!,
+                           SSPRungeKutta3
+using Breeze.AtmosphereModels: copy_parent!, microphysics_model_update!, end_of_microphysics_update!
+using Oceananigans: prognostic_fields
+using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, AbstractTimeStepper, tick_stage!,
+                                 update_state!, compute_flux_bc_tendencies!
+using Oceananigans.Utils: time_difference_in_seconds
+# LinearAlgebra through SpeedyWeather, which imports it: Breeze does not depend on it
+const LinearAlgebra = SpeedyWeather.LinearAlgebra
+using .LinearAlgebra: eigen, inv, cond, mul!, transpose
+
+const gravity_wave_names = (:pˢ, :u, :v, :ρθ)
+
+struct ExponentialMultirateInfinitesimalStep{TB, U0, TG, RG, RY, TI, FT} <: AbstractTimeStepper
+    tableau :: TB
+    U⁰ :: U0
+    Gⁿ :: TG
+    stage_tendencies :: RG    # G(Yᵢ₋₁) of each stage
+    stage_increments :: RY    # ΔYᵢ of each stage
+    implicit_solver :: TI
+    reference_temperature :: FT
+    fast :: Base.RefValue{Any}  # the SpectralGravityWaveOperator, built at the first step
+end
+
+Base.summary(::ExponentialMultirateInfinitesimalStep) = "ExponentialMultirateInfinitesimalStep(MIS3C)"
+
+function ExponentialMultirateInfinitesimalStep(grid, prognostic_fields; reference_temperature = 240, kwargs...)
+    ssp = SSPRungeKutta3(grid, prognostic_fields; kwargs...)
+    FT = eltype(grid)
+    copies() = map(f -> similar(f), ssp.Gⁿ)
+    tableau = multirate_infinitesimal_step_tableau(Val(:MIS3C), FT)
+    return ExponentialMultirateInfinitesimalStep(tableau, ssp.U⁰, ssp.Gⁿ, Tuple(copies() for _ in 1:3),
+                                                 Tuple(copies() for _ in 1:3), ssp.implicit_solver,
+                                                 convert(FT, reference_temperature), Ref{Any}(nothing))
+end
+
+OceananigansTimeSteppers.TimeStepper(::Val{:ExponentialMultirateInfinitesimalStep}, grid, prognostic_fields;
+                                     reference_temperature = 240, dynamics = nothing, kwargs...) =
+    ExponentialMultirateInfinitesimalStep(grid, prognostic_fields; reference_temperature, dynamics, kwargs...)
+
+AtmosphereModels.timestepper_uses_dynamics(::Val{:ExponentialMultirateInfinitesimalStep}) = true
+AtmosphereModels.validate_timestepper(::Val{:ExponentialMultirateInfinitesimalStep}, ::HydrostaticDynamics) = nothing
+
+Oceananigans.prognostic_state(::ExponentialMultirateInfinitesimalStep) = nothing
+Oceananigans.restore_prognostic_state!(ts::ExponentialMultirateInfinitesimalStep, ::Nothing) = ts
+
+#####
+##### The vertical operator (§1 of the design), built on the CPU in Float64
+#####
+
+# Layer and face Exner functions of `layer_exner_function` at the surface pressure pˢ in pure σ
+function reference_exner_functions(σ, pˢ, pˢᵗ, κ)
+    Nz = length(σ) - 1
+    Πᶠ = [(σ[k] * pˢ / pˢᵗ)^κ for k in 1:Nz+1]
+    Π = [(σ[k] * Πᶠ[k] - σ[k+1] * Πᶠ[k+1]) / ((1 + κ) * (σ[k] - σ[k+1])) for k in 1:Nz]
+    return Π, Πᶠ
+end
+
+"""
+    vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ = 1e5)
+
+Return `(; M, H̃, 𝒜, b̃, Δσ)` of the linear gravity-wave operator about a resting state with layer
+temperatures `Tr` (a vector, or a number for isothermal) on the σ faces `σ` (ground first).
+"""
+function vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ = 1e5)
+    σ = collect(Float64, σ)
+    Nz = length(σ) - 1
+    Tr = Tr isa Number ? fill(Float64(Tr), Nz) : collect(Float64, Tr)
+    Δσ = [σ[k] - σ[k+1] for k in 1:Nz]
+    Π, Πᶠ = reference_exner_functions(σ, pˢ, pˢᵗ, κ)
+    θ = Tr ./ Π
+
+    H = zeros(Nz, Nz)
+    for k in 1:Nz
+        for j in 1:k-1
+            H[k, j] = cᵖᵈ * (Πᶠ[j] - Πᶠ[j+1])
+        end
+        H[k, k] = cᵖᵈ * (Πᶠ[k] - Π[k])
+    end
+
+    # Running sums of continuity, W = S δ on faces 1..Nz+1
+    S = zeros(Nz + 1, Nz)
+    for k in 2:Nz, j in 1:Nz
+        S[k, j] = Δσ[j] * ((1 - σ[k]) - (j < k ? 1 : 0))
+    end
+
+    # Interface θ of `interface_potential_temperature`
+    θᶠ = zeros(Nz + 1)
+    for k in 2:Nz
+        ΔΠ⁻ = Π[k-1] - Πᶠ[k]
+        ΔΠ⁺ = Πᶠ[k] - Π[k]
+        θᶠ[k] = (ΔΠ⁻ * θ[k-1] + ΔΠ⁺ * θ[k]) / (ΔΠ⁻ + ΔΠ⁺)
+    end
+
+    A = zeros(Nz, Nz + 1)
+    for k in 1:Nz
+        k > 1 && (A[k, k] = (θ[k] - θᶠ[k]) / Δσ[k])
+        k < Nz && (A[k, k+1] = (θᶠ[k+1] - θ[k]) / Δσ[k])
+    end
+
+    H̃ = H * LinearAlgebra.Diagonal(1 ./ Π)
+    𝒜 = LinearAlgebra.Diagonal(Π) * A * S + Tr * transpose(Δσ)
+    b̃ = κ * cᵖᵈ .* Tr .- (1 - κ) .* (H * θ)
+    M = H̃ * 𝒜 + b̃ * transpose(Δσ)
+
+    return (; M, H̃, 𝒜, b̃, Δσ)
+end
+
+#####
+##### The φ-functions of the exact propagator (§2)
+#####
+
+function propagator_functions(z::Float64)
+    z₀ = 1e-2
+    if abs(z) ≤ z₀
+        C  = 1 - z/2 + z^2/24 - z^3/720
+        φ₁ = 1 - z/6 + z^2/120 - z^3/5040
+        φ₂ = 1/2 - z/24 + z^2/720 - z^3/40320
+        φ₃ = 1/6 - z/120 + z^2/5040 - z^3/362880
+    elseif z > 0
+        s = sqrt(z)
+        C = cos(s)
+        φ₁ = sin(s) / s
+        φ₂ = (sin(s/2) / (s/2))^2 / 2
+        φ₃ = (1 - φ₁) / z
+    else
+        s = sqrt(-z)
+        C = cosh(s)
+        φ₁ = sinh(s) / s
+        φ₂ = (C - 1) / (-z)
+        φ₃ = (φ₁ - 1) / (-z)
+    end
+    return C, φ₁, φ₂, φ₃
+end
+
+#####
+##### The operator
+#####
+
+struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA}
+    Δt :: FT
+    Eᵀ :: CM            # complex Nz × Nz: layer = modal * Eᵀ
+    E⁻ᵀ :: CM           # modal = layer * E⁻ᵀ
+    E⁻¹H̃ᵀ :: CM
+    E⁻¹b̃ :: CM          # 1 × Nz
+    𝒜ᵀ :: RM            # real Nz × Nz, for grid GEMMs
+    Δσ :: RV            # real Nz × 1
+    tables :: TB        # per stage (C, τφ₁, τ²φ₂, τ³φ₃), nlm × Nz
+    c_l :: CL           # nlm × 1
+    λ :: LV             # 1 × Nz
+    modal :: MS         # (x, y, gδ, gP) per stage: nlm × Nz complex
+    frozen :: GA        # (pˢ = N × 1, ρ = N × Nz, Π = N × Nz) at the start of the step
+    spectral :: SA      # scratch: (a, b, zero) spectral variables, one-layer scratch
+end
+
+function build_fast_operator(ts, model, Δt)
+    op = model.dynamics.horizontal_operator
+    grid = model.grid
+    arch = grid.architecture
+    FT = eltype(grid)
+    Nz = size(grid, 3)
+    N = size(grid, 1)
+
+    constants = model.thermodynamic_constants
+    cᵖᵈ = constants.dry_air.heat_capacity
+    κ = Breeze.Thermodynamics.dry_air_gas_constant(constants) / cᵖᵈ
+    pˢᵗ = model.dynamics.standard_pressure
+    σ = 1 .- collect(Float64, Array(Oceananigans.Grids.znodes(on_architecture(CPU(), grid), Face())))
+
+    V = vertical_gravity_wave_matrices(σ, Float64(ts.reference_temperature); κ, cᵖᵈ, pˢᵗ)
+    decomposition = eigen(V.M)
+    λ = decomposition.values
+    maximum(abs, imag.(λ)) ≤ 1e-10 * maximum(abs, λ) ||
+        error("The gravity-wave operator of the reference has complex eigenvalues")
+    λ = real.(λ)
+    E = real.(decomposition.vectors)
+    cond(E) < 1e4 || error("The vertical modes of the gravity-wave operator are ill-conditioned: cond(E) = $(cond(E))")
+    minimum(λ) > -1e-10 * maximum(λ) || error("The reference is statically unstable: λ = $(minimum(λ))")
+    E⁻¹ = inv(E)
+
+    device(x) = on_architecture(arch, x)
+    CT = Complex{FT}
+    Eᵀ = device(CT.(transpose(E)))
+    E⁻ᵀ = device(CT.(transpose(E⁻¹)))
+    E⁻¹H̃ᵀ = device(CT.(transpose(E⁻¹ * V.H̃)))
+    E⁻¹b̃ = device(CT.(reshape(E⁻¹ * V.b̃, 1, Nz)))
+    𝒜ᵀ = device(FT.(transpose(V.𝒜)))
+    Δσ = device(FT.(reshape(V.Δσ, Nz, 1)))
+
+    spectrum = op.spectral_surface.spectrum
+    l = Array(spectrum.l_indices) .- 1
+    a = Float64(op.radius)
+    c_l = l .* (l .+ 1) ./ a^2
+    nlm = length(c_l)
+    d = ts.tableau.d
+
+    tables = map(1:3) do i
+        τ = Float64(d[i] * Δt)
+        C = zeros(nlm, Nz); τφ₁ = zeros(nlm, Nz); τ²φ₂ = zeros(nlm, Nz); τ³φ₃ = zeros(nlm, Nz)
+        for m in 1:Nz, lm in 1:nlm
+            Cᵢ, φ₁, φ₂, φ₃ = propagator_functions(c_l[lm] * λ[m] * τ^2)
+            C[lm, m] = Cᵢ; τφ₁[lm, m] = τ * φ₁; τ²φ₂[lm, m] = τ^2 * φ₂; τ³φ₃[lm, m] = τ^3 * φ₃
+        end
+        (; C = device(FT.(C)), τφ₁ = device(FT.(τφ₁)), τ²φ₂ = device(FT.(τ²φ₂)), τ³φ₃ = device(FT.(τ³φ₃)))
+    end
+
+    modal_array() = device(zeros(CT, nlm, Nz))
+    modal = Tuple((; x = modal_array(), y = modal_array(), gδ = modal_array(), gP = modal_array()) for _ in 1:3)
+    frozen = (; pˢ = device(zeros(FT, N, 1)), ρ = device(zeros(FT, N, Nz)), Π = device(zeros(FT, N, Nz)))
+
+    S = op.spectral_scratch
+    spectral = (; zero = similar(S.a), work = similar(S.a))
+    fill!(spectral.zero.data, 0)
+
+    return SpectralGravityWaveOperator(convert(FT, Δt), Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃, 𝒜ᵀ, Δσ, Tuple(tables),
+                                       device(FT.(reshape(c_l, :, 1))), device(FT.(reshape(λ, 1, :))),
+                                       modal, frozen, spectral)
+end
+
+function fast_operator(ts, model, Δt)
+    fast = ts.fast[]
+    if isnothing(fast) || fast.Δt != Δt
+        fast = build_fast_operator(ts, model, Δt)
+        ts.fast[] = fast
+    end
+    return fast
+end
+
+function freeze_linearization!(fast, model)
+    fast.frozen.pˢ .= surface(model.dynamics.surface_pressure)
+    fast.frozen.ρ .= columns(model.dynamics.density)
+    fast.frozen.Π .= columns(model.dynamics.exner_function)
+    return nothing
+end
+
+#####
+##### A stage
+#####
+
+# Transform the gravity-wave tendencies G of stage i to modal space: ĝδ and ĝP
+function modal_tendencies!(fast, op, G, i)
+    Gs = op.grid_scratch
+    S = op.spectral_scratch
+    c = op.coslat
+    m = fast.modal[i]
+    frozen = fast.frozen
+
+    grid_data(Gs.U) .= columns(G.u) ./ c
+    grid_data(Gs.V) .= columns(G.v) ./ c
+    to_spectral!(S.a, Gs.U, op)
+    to_spectral!(S.b, Gs.V, op)
+    divergence!(S.c, S.a, S.b, op.transform; radius = op.radius)
+    mul!(m.gδ, S.c.data, fast.E⁻ᵀ)
+
+    grid_data(Gs.work) .= frozen.Π .* columns(G.ρθ) ./ frozen.ρ
+    to_spectral!(S.d, Gs.work, op)
+    grid_data(op.grid_surface) .= surface(G.pˢ) ./ frozen.pˢ
+    to_spectral!(op.spectral_surface, op.grid_surface, op)
+    mul!(m.gP, S.d.data, fast.E⁻¹H̃ᵀ)
+    m.gP .+= op.spectral_surface.data .* fast.E⁻¹b̃
+    return nothing
+end
+
+# The exact solve of stage i in modal space; returns the spectral layer-space correction of the
+# divergence δ̂ᶜ in S.c and the net integrated divergence Î in S.d
+function modal_stage!(fast, op, tableau, i, Δt)
+    (; α, β, γ, d) = tableau
+    m = fast.modal
+    T = fast.tables[i]
+    c_l = fast.c_l
+    λ = fast.λ
+    τ = d[i] * Δt
+    S = op.spectral_scratch
+
+    x₀ = fast.spectral.work.data   # nlm × Nz complex scratch
+    y₀ = similar(x₀); fG = similar(x₀); f = similar(x₀); hG = similar(x₀); h = similar(x₀)
+    Σβx = similar(x₀); Σβy = similar(x₀)
+    fill!(x₀, 0); fill!(y₀, 0); fill!(Σβx, 0); fill!(Σβy, 0)
+    fill!(fG, 0); fill!(hG, 0)
+
+    for j in 1:i-1
+        x₀ .+= α[i, j] .* m[j].x
+        y₀ .+= α[i, j] .* m[j].y
+        fG .+= (γ[i, j] / Δt) .* m[j].x
+        hG .+= (γ[i, j] / Δt) .* m[j].y
+    end
+    for j in 1:i
+        fG .+= β[i, j] .* m[j].gδ
+        hG .+= β[i, j] .* m[j].gP
+        if j > 1
+            Σβx .+= β[i, j] .* m[j-1].x
+            Σβy .+= β[i, j] .* m[j-1].y
+        end
+    end
+    fG ./= d[i]
+    hG ./= d[i]
+    f .= fG .- c_l .* Σβy ./ d[i]
+    h .= hG .+ λ .* Σβx ./ d[i]
+
+    x = m[i].x
+    y = m[i].y
+    X = similar(x₀)
+    @. x = T.C * x₀ + c_l * T.τφ₁ * y₀ + T.τφ₁ * f + c_l * T.τ²φ₂ * h
+    @. X = T.τφ₁ * x₀ + c_l * T.τ²φ₂ * y₀ + T.τ²φ₂ * f + c_l * T.τ³φ₃ * h
+    @. y = y₀ + τ * h - λ * X
+
+    # Corrections: xᶜ = xᵢ - x₀ - τ fᴳ, X̃ = X - Δt Σβ xⱼ₋₁, back to layers
+    xᶜ = fG
+    @. xᶜ = x - x₀ - τ * fG
+    @. X = X - Δt * Σβx
+    mul!(S.c.data, xᶜ, fast.Eᵀ)
+    mul!(S.d.data, X, fast.Eᵀ)
+    return nothing
+end
+
+# The grid corrections of stage i from the spectral δ̂ᶜ (S.c) and Î (S.d), added to the increments ΔY
+function add_spectral_corrections!(ΔY, fast, op)
+    Gs = op.grid_scratch
+    S = op.spectral_scratch
+    frozen = fast.frozen
+
+    UV_from_vordiv!(S.a, S.b, fast.spectral.zero, S.c, op.transform; radius = op.radius)
+    to_grid!(Gs.U, S.a, op; unscale_coslat = true)
+    to_grid!(Gs.V, S.b, op; unscale_coslat = true)
+    to_grid!(Gs.work, S.d, op)
+    Ĩ = grid_data(Gs.work)
+
+    columns(ΔY.u) .+= grid_data(Gs.U)
+    columns(ΔY.v) .+= grid_data(Gs.V)
+
+    # ρθ: -(ρⁿ/Πⁿ) 𝒜 Ĩ (column GEMM), pˢ: -pˢⁿ Δσᵀ Ĩ
+    𝒜Ĩ = grid_data(Gs.D)   # free scratch until the next tendency evaluation
+    mul!(𝒜Ĩ, Ĩ, fast.𝒜ᵀ)
+    columns(ΔY.ρθ) .-= frozen.ρ ./ frozen.Π .* 𝒜Ĩ
+    ΣĨ = view(grid_data(Gs.Fθ), :, 1:1)
+    mul!(ΣĨ, Ĩ, fast.Δσ)
+    # The correction of pˢ without its global mean (l = 0): Ĩ has none, but pˢⁿ Ĩ does where
+    # pˢⁿ varies, and the fast waves move mass without creating it
+    grid_data(op.grid_surface) .= .- frozen.pˢ .* ΣĨ
+    to_spectral!(op.spectral_surface, op.grid_surface, op)
+    fill!(view(op.spectral_surface.data, 1:1, :), 0)
+    to_grid!(op.grid_surface, op.spectral_surface, op)
+    surface(ΔY.pˢ) .+= grid_data(op.grid_surface)
+    return nothing
+end
+
+#####
+##### Time stepping
+#####
+
+const ExponentialMultirateModel = AtmosphereModel{<:SpectralHydrostaticDynamics, <:Any, <:Any, <:ExponentialMultirateInfinitesimalStep}
+
+function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, Δt; callbacks = [])
+    maybe_prepare_first_time_step!(model, Δt, callbacks)
+
+    ts = model.timestepper
+    tableau = ts.tableau
+    (; α, β, γ, c) = tableau
+    op = model.dynamics.horizontal_operator
+    fast = fast_operator(ts, model, Δt)
+    prognostic = prognostic_fields(model)
+    names = keys(prognostic)
+
+    tⁿ⁺¹ = model.clock.time + Δt
+    store_initial_state!(model)
+    freeze_linearization!(fast, model)
+
+    for i in 1:3
+        compute_flux_bc_tendencies!(model)
+        Gᵢ = ts.stage_tendencies[i]
+        for name in names
+            copy_parent!(Gᵢ[name], ts.Gⁿ[name])
+        end
+
+        modal_tendencies!(fast, op, Gᵢ, i)
+        modal_stage!(fast, op, tableau, i, Δt)
+
+        # Plain multirate recombination on the grid
+        ΔYᵢ = ts.stage_increments[i]
+        for name in names
+            Y = parent(ΔYᵢ[name])
+            Y .= (Δt * β[i, 1]) .* parent(ts.stage_tendencies[1][name])
+            for j in 2:i
+                Y .+= (Δt * β[i, j]) .* parent(ts.stage_tendencies[j][name])
+            end
+            for j in 1:i-1
+                Y .+= (α[i, j] + γ[i, j]) .* parent(ts.stage_increments[j][name])
+            end
+        end
+
+        add_spectral_corrections!(ΔYᵢ, fast, op)
+
+        for name in names
+            parent(prognostic[name]) .= parent(ts.U⁰[name]) .+ parent(ΔYᵢ[name])
+        end
+
+        if i < 3
+            cⁱ⁻¹ = i == 1 ? zero(eltype(c)) : c[i-1]
+            tick_stage!(model.clock, (c[i] - cⁱ⁻¹) * Δt)
+            update_state!(model, callbacks; compute_tendencies = true)
+        end
+    end
+
+    corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
+    tick_stage!(model.clock, corrected_Δt, Δt)
+
+    AtmosphereModels.implicit_dynamics_step!(model.dynamics, model, Δt)
+    update_state!(model, callbacks; compute_tendencies = true)
+
+    microphysics_model_update!(model.microphysics, model)
+    end_of_microphysics_update!(model.dynamics, model)
+
+    return nothing
+end
