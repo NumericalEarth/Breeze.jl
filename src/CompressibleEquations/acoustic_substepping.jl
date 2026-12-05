@@ -927,6 +927,14 @@ function launch_remove_moisture_content!(substepper, model, U⁰, Δτ)
     return nothing
 end
 
+# `fast_content_divergence` reads the horizontal sums `M` across the east and north faces of a cell,
+# and the substeps accumulate them in the interior only: on distributed grids, exchange them first.
+function fill_integrated_momentum_halos!(substepper, model)
+    M = substepper.time_averaged_velocities
+    fill_substep_halos!((M.u, M.v), model)
+    return nothing
+end
+
 # The arguments of `fast_content_divergence` after the indices, up to the substep size.
 function fast_content_arguments(substepper, model, U⁰)
     M = substepper.time_averaged_velocities
@@ -967,16 +975,37 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Compute the dry air's share, `ρᵈ / ρ`, of the divergence of the mass flux `ρ 𝐮` that the
 moisture tendencies were built with, where `velocities` are their transport velocities: the dry
 density tendency that the dilution part of the moisture content ramps with (Section 3b). Call
-this whenever the moisture tendencies are built, with the velocities they were built with.
+this whenever the moisture tendencies are built, with the velocities they were built with, and
+with `ρᵈ` the dry density of the state they were built from: after the acoustic loop has
+recovered the stage-end continuity density, that is [`scalar_state_dry_density`](@ref).
 """
-function compute_transport_density_tendency!(substepper::AcousticSubstepper, model, velocities)
+function compute_transport_density_tendency!(substepper::AcousticSubstepper, model, velocities,
+                                             ρᵈ=model.dynamics.dry_density)
     grid = model.grid
     @apply_regionally launch!(architecture(grid), grid, :xyz, _compute_transport_density_tendency!,
                               substepper.transport_density_tendency, grid,
-                              model.dynamics.dry_density, model.dynamics.total_density,
+                              ρᵈ, model.dynamics.total_density,
                               velocities.u, velocities.v, velocities.w)
     return nothing
 end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the dry density of the state the scalars hold, `ρ - Σρˣ`: the total density, diagnosed
+at stage entry, less the water densities. Between the acoustic loop's recovery of the stage-end
+continuity density and the scalars' update, this is the stage-entry dry density, which the
+scalar tendencies built then pair with. The stage-end `ρᵈ` would make the dry share of their mass
+flux `ρᵈ⁺ / ρᵈ⁻` times too large, so the dilution no longer cancels the compression of moisture
+that moves with the air.
+"""
+scalar_state_dry_density(model) =
+    KernelFunctionOperation{Center, Center, Center}(total_less_water_density, model.grid,
+                                                    model.dynamics.total_density, model.microphysics,
+                                                    model.moisture_density, model.microphysical_fields)
+
+@inline total_less_water_density(i, j, k, grid, ρ, microphysics, moisture_density, microphysical_fields) =
+    @inbounds ρ[i, j, k] - total_condensate_density(i, j, k, microphysics, moisture_density, microphysical_fields)
 
 @kernel function _compute_transport_density_tendency!(Gᵗρᵈ, grid, ρᵈ, ρ, u, v, w)
     i, j, k = @index(Global, NTuple)
@@ -1007,7 +1036,7 @@ function compute_acoustic_substeps(Δx_min::Number, Δt, thermodynamic_constants
     γᵈ   = cᵖᵈ / (cᵖᵈ - Rᵈ)
     cᵃᶜ  = sqrt(γᵈ * Rᵈ * FT(300))
 
-    return max(1, ceil(Int, abs(FT(Δt)) * cᵃᶜ / (acoustic_cfl * Δx_min)))
+    return max(1, ceil(Int, abs(Δt) * cᵃᶜ / (acoustic_cfl * Δx_min)))
 end
 
 compute_acoustic_substeps(grid, Δt, thermodynamic_constants, acoustic_cfl) =
@@ -1355,7 +1384,7 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
     FT   = eltype(grid)
     g    = convert(FT, model.thermodynamic_constants.gravitational_acceleration)
     Gⁿρw = model.timestepper.Gⁿ.ρw
-    direction = convert(FT, sign(Δτ))
+    direction = sign(kernel_time_step(arch, grid, Δτ))
 
     ref = model.dynamics.reference_state
 
@@ -1562,30 +1591,19 @@ end
 #####
 ##### What the rounded state lacks of the exact one
 #####
-#####
-##### A stage of a multirate infinitesimal step starts from Uⁿ + Σⱼ αᵢⱼ ΔYⱼ and is forced with
-##### γᵢⱼ ΔYⱼ / Δt, where ΔYⱼ = Yⱼ − Uⁿ are the increments of earlier stages. Three sums on the way
-##### round a small increment into a state of the size of Uⁿ: the recovery Yⱼ = Yⱼ₋₁ + U′ at the
-##### end of a stage, the start state U⁰ = Uⁿ + Σⱼ αᵢⱼ ΔYⱼ, and the last recovery, Uⁿ⁺¹. Each
-##### rounding of the first two kinds is a perturbation of one unit in the last place that later
-##### stages recombine with weights of either sign, where a scheme whose stages start from Uⁿ
-##### (Wicker–Skamarock) makes only the last. They are also where increments below one unit in
-##### the last place are lost.
-#####
-##### Neither sum needs to round what the loop integrates, because the loop integrates
-##### perturbations: the rounding errors, exact in floating point (`rounding_error`), are added
-##### back to the small quantity that is formed next from the rounded state. That of a stage's
-##### state is kept in a field per acoustic prognostic (the *residual*) until the next stage is
-##### assembled; that of a start state is evaluated from its two terms where the loop starts:
+##### A multirate infinitesimal step forms states of the size of Uⁿ from small increments at the end of
+##### a stage, at the start of the next and at Uⁿ⁺¹. The loop integrates perturbations, so the rounding
+##### errors of the first two sums (exact in floating point, `rounding_error`) are added back to the
+##### small quantity formed next from the rounded state, and only the last recovery rounds, with the
+##### time stepper's round-off treatment (see the Round-off section of the documentation):
 #####
 #####   end of stage j:      Yⱼ = fl(Yⱼ₋₁ + U′),           residual = (Yⱼ₋₁ + U′) − Yⱼ
 #####   assembly of stage i: ΔYⱼ = (Yⱼ − Uⁿ) + residual
 #####   start of stage i:    U⁰ = fl(Uⁿ + Zᵢ),   U′ = (U⁰ − Yᵢ₋₁) + [(Uⁿ + Zᵢ) − U⁰]
 #####
-##### The differences in parentheses are exact (the states are within a factor of two of each
-##### other), so the increments and the loop's start state are those of exact sums to the
-##### precision of the *increment*. Only the last recovery rounds, and it takes the time
-##### stepper's round-off treatment.
+##### The residual of a stage's state is kept in a field per acoustic prognostic until the next stage is
+##### assembled; that of a start state is evaluated from its two terms where the loop starts. The
+##### differences in parentheses are exact (the states are within a factor of two of each other).
 #####
 
 # The residuals of the start state of the current stage of `timestepper`, a `NamedTuple` with keys
@@ -1744,13 +1762,13 @@ horizontal_substep_form(timestepper) = ForwardBackwardSubsteps()
 
 # R(U) - R(Uⁿ), where R(U) = P(U) - 𝖫 U is the pressure gradient and buoyancy less the loop's linear
 # operator. Differencing from the step-start state Uⁿ cancels the hydrostatic parts exactly.
-struct StageEntryForceRemainder{D, S, P, R, RD, WN, TC}
+struct StageEntryForceRemainder{D, S, P, R, RD, MN, TC}
     direction :: D
-    pressure_gradient_stencil :: S          # of the horizontal gradients; `nothing` in height coordinates
-    pressure_remainder :: P                 # Cᴸ [(ρθ − ρθⁿ) − Wⁿ] − (p − pⁿ); see `compute_pressure_remainder!`
-    total_density :: R                      # ρ
-    dry_density :: RD                       # ρᵈ
-    step_start_water_density :: WN          # (ρ - ρᵈ)ⁿ
+    pressure_gradient_stencil :: S           # of the horizontal gradients; `nothing` in height coordinates
+    pressure_remainder :: P                  # Cᴸ [(ρθ − ρθⁿ) − Wⁿ] − (p − pⁿ); see `compute_pressure_remainder!`
+    total_density :: R                       # ρ
+    dry_density :: RD                        # ρᵈ
+    step_start_total_moisture_density :: MN  # (ρ - ρᵈ)ⁿ
     thermodynamic_constants :: TC
 end
 
@@ -1760,7 +1778,7 @@ Adapt.adapt_structure(to, r::SEFR) =
     StageEntryForceRemainder(r.direction, r.pressure_gradient_stencil,
                              adapt(to, r.pressure_remainder),
                              adapt(to, r.total_density), adapt(to, r.dry_density),
-                             adapt(to, r.step_start_water_density),
+                             adapt(to, r.step_start_total_moisture_density),
                              r.thermodynamic_constants)
 
 # Fields holding the outer-step-start state that a `StageEntryForceRemainder` is measured from, and
@@ -1771,7 +1789,7 @@ Adapt.adapt_structure(to, r::SEFR) =
 # loops, so it shares the storage of `substepper`'s scaled thermodynamic tendency, which each loop
 # rebuilds when it starts and nothing reads once the loop has ended.
 step_start_force_state(grid, substepper) = (pressure = CenterField(grid),
-                                            water_density = CenterField(grid),
+                                            total_moisture_density = CenterField(grid),
                                             condensate_mass_fraction = CenterField(grid),
                                             pressure_remainder = substepper.scaled_thermodynamic_tendency)
 
@@ -1781,7 +1799,7 @@ store_step_start_force_state!(step_start, model) =
 function launch_step_start_force_state!(step_start, model)
     grid = model.grid
     parent(step_start.pressure) .= parent(model.dynamics.pressure)
-    parent(step_start.water_density) .= parent(model.dynamics.total_density) .- parent(model.dynamics.dry_density)
+    parent(step_start.total_moisture_density) .= parent(model.dynamics.total_density) .- parent(model.dynamics.dry_density)
     fill!(parent(step_start.pressure_remainder), 0)
     launch!(architecture(grid), grid, :xyz, _store_condensate_mass_fraction!,
             step_start.condensate_mass_fraction, grid, model.microphysics, model.dynamics.total_density,
@@ -1879,7 +1897,7 @@ end
 #
 # and δp = p₀ (exp(δ ln p) − 1). δρθ, δρᵛ and δρᵈ are exact differences of the prognostic densities,
 # δr and γ − γ₀ are formed from them without cancellation, and the logarithm and exponential are
-# those of `log_one_plus` and `exponential_minus_one`, so δp has the relative accuracy of the
+# `log1p` and `expm1`, so δp has the relative accuracy of the
 # arithmetic rather than that of p. It equals the difference of the diagnosed pressures up to the
 # rounding of those.
 @inline function clear_air_pressure_change(i, j, k, grid, formulation::LiquidIcePotentialTemperatureFormulation,
@@ -1917,10 +1935,10 @@ end
     γ = 1 / (1 - κ)
     δγ = γ * γ₀ * clear_air_exner_exponent_change(κ̂, r, r₀, δr, constants)
 
-    δlnm = log_one_plus(Rᵛ * δr / (Rᵈ + r₀ * Rᵛ))
-    δlnp = γ * (log_one_plus(δρᵡ / ρ̂ᵡ₀) + δlnm) + δγ * log(p̂₀ / pˢᵗ) / γ₀
+    δlnm = log1p(Rᵛ * δr / (Rᵈ + r₀ * Rᵛ))
+    δlnp = γ * (log1p(δρᵡ / ρ̂ᵡ₀) + δlnm) + δγ * log(p̂₀ / pˢᵗ) / γ₀
 
-    return p₀ * exponential_minus_one(δlnp)
+    return p₀ * expm1(δlnp)
 end
 
 # The Exner exponent of air with vapor mixing ratio r and no condensate (`exner_exponent`), where
@@ -1943,20 +1961,6 @@ end
     return δr * (Rᵛ * cᵖᵈ - Rᵈ * cᵖᵛ) / ((cᵖᵈ + r * cᵖᵛ) * (cᵖᵈ + r₀ * cᵖᵛ))
 end
 
-# ln(1 + x) and exp(x) − 1 to the relative accuracy of the arithmetic for small x, from `log` and
-# `exp` alone (Kahan): the rounding of 1 + x, or of exp(x), is undone by the factor it is multiplied by.
-@inline function log_one_plus(x)
-    u = 1 + x
-    d = u - 1
-    return ifelse(d == 0, x, log(u) * x / ifelse(d == 0, one(d), d))
-end
-
-@inline function exponential_minus_one(x)
-    u = exp(x)
-    l = log(u)
-    return ifelse(l == 0, x, (u - 1) * x / ifelse(l == 0, one(l), l))
-end
-
 function StageEntryForceRemainder(direction, substepper::AcousticSubstepper, model, step_start)
     dynamics = model.dynamics
 
@@ -1965,18 +1969,18 @@ function StageEntryForceRemainder(direction, substepper::AcousticSubstepper, mod
                                     step_start.pressure_remainder,
                                     dynamics.total_density,
                                     dynamics.dry_density,
-                                    step_start.water_density,
+                                    step_start.total_moisture_density,
                                     model.thermodynamic_constants)
 end
 
 @inline linearized_pressure_remainder(i, j, k, grid, r) = @inbounds r.pressure_remainder[i, j, k]
 
-# (ρ − ρᵈ) − (ρ − ρᵈ)ⁿ: the change of the water loading since the step start.
-@inline function water_density_change(i, j, k, grid, r)
+# (ρ − ρᵈ) − (ρ − ρᵈ)ⁿ: the change of the moisture loading since the step start.
+@inline function total_moisture_density_change(i, j, k, grid, r)
     @inbounds begin
         ρ = r.total_density[i, j, k]
         ρᵈ = r.dry_density[i, j, k]
-        ρˣⁿ = r.step_start_water_density[i, j, k]
+        ρˣⁿ = r.step_start_total_moisture_density[i, j, k]
     end
     return (ρ - ρᵈ) - ρˣⁿ
 end
@@ -2001,7 +2005,7 @@ pressure_gradient_stencil(dynamics) = nothing
 @inline function force_remainder(i, j, k, grid, r::SEFR{Val{:z}})
     g = r.thermodynamic_constants.gravitational_acceleration
     ∂z_R = ∂zᶜᶜᶠ(i, j, k, grid, linearized_pressure_remainder, r)
-    δρˣ = ℑzᵃᵃᶠ(i, j, k, grid, water_density_change, r)
+    δρˣ = ℑzᵃᵃᶠ(i, j, k, grid, total_moisture_density_change, r)
     interior_face = (k > 1) & (k < size(grid, 3) + 1)
     return ifelse(interior_face, ∂z_R - g * δρˣ, zero(grid))
 end
@@ -2009,7 +2013,7 @@ end
 # The substeps run under `ReactantCore.@trace`: a plain loop on ordinary arrays, a single traced
 # `while` loop under Reactant, so the compiled program holds one copy of the substep body rather
 # than `Nτ`. Reverse-mode differentiation of that loop caches a minimal cut of its values (`mincut`).
-function run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
+function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
     @trace mincut=true track_numbers=false for n in 1:Nτ
         acoustic_substep!(model, substepper, stage, advection, n)
     end
@@ -2407,7 +2411,7 @@ function finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ_outer)
     grid = model.grid
     arch = architecture(grid)
     FT   = eltype(grid)
-    inv_Nτ = one(FT) / FT(Nτ)
+    inv_Nτ = one(FT) / Nτ
     ωˢ⁻ = 1 - substepper.forward_weight
 
     # The velocities at the faces between the panels of a Yin-Yang grid, from the accumulated momentum
@@ -2543,19 +2547,19 @@ end
 # recovery and halo fill.
 #
 # Each sum is rounded with the round-off treatment `rounding` (see `RoundingTreatments`);
-# `key` seeds its random numbers, offset by one per prognostic.
+# `key` seeds its random numbers, offset by one per prognostic with `offset_rounding_key`.
 @kernel function _recover_full_state!(ρ, ρθ, m,
                                       ρ′, ρθ′, ρu′, ρv′, ρw′,
                                       ρᴸ, ρuᴸ, ρvᴸ, ρwᴸ, ρθᴸ,
                                       grid, dynamics, rounding, key, residual)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        ρᵐ⁺  = rounded_add(rounding, ρᴸ[i, j, k],  ρ′[i, j, k],  i, j, k, key + 0x00000001)
-        ρθᵐ⁺ = rounded_add(rounding, ρθᴸ[i, j, k], ρθ′[i, j, k], i, j, k, key + 0x00000002)
-        ρuᵐ⁺ = rounded_add(rounding, ρuᴸ[i, j, k], ρu′[i, j, k], i, j, k, key + 0x00000003)
-        ρvᵐ⁺ = rounded_add(rounding, ρvᴸ[i, j, k], ρv′[i, j, k], i, j, k, key + 0x00000004)
+        ρᵐ⁺  = rounded_add(rounding, ρᴸ[i, j, k],  ρ′[i, j, k],  i, j, k, offset_rounding_key(key, 1))
+        ρθᵐ⁺ = rounded_add(rounding, ρθᴸ[i, j, k], ρθ′[i, j, k], i, j, k, offset_rounding_key(key, 2))
+        ρuᵐ⁺ = rounded_add(rounding, ρuᴸ[i, j, k], ρu′[i, j, k], i, j, k, offset_rounding_key(key, 3))
+        ρvᵐ⁺ = rounded_add(rounding, ρvᴸ[i, j, k], ρv′[i, j, k], i, j, k, offset_rounding_key(key, 4))
         ρwᵐ⁺ = recovered_vertical_momentum(residual.ρw, rounding, i, j, k, grid, dynamics, ρwᴸ[i, j, k],
-                                           ρu′, ρv′, ρw′, key + 0x00000005)
+                                           ρu′, ρv′, ρw′, offset_rounding_key(key, 5))
 
         # The residuals are those of round-to-nearest sums: a stage that carries them rounds to nearest.
         store_rounding_error!(residual.ρ,  i, j, k, ρᴸ[i, j, k],  ρ′[i, j, k],  ρᵐ⁺)
@@ -2665,6 +2669,7 @@ function apply_open_boundary_relaxation!(substepper, model, grid, arch, stage, n
     west, east = is_active_open_bc(bcs_u.west), is_active_open_bc(bcs_u.east)
     south, north = is_active_open_bc(bcs_v.south), is_active_open_bc(bcs_v.north)
     west || east || south || north || return nothing
+    fill_integrated_momentum_halos!(substepper, model)
 
     Nx, Ny, _ = size(grid)
     α   = substepper.open_boundary_relaxation
@@ -2689,24 +2694,26 @@ end
 
 # Zero normal perturbations at walls and prescribed-flow faces.
 
-@kernel function _zero_x_wall_face!(ρu′, iᶠ)
+@kernel function _zero_x_wall_faces!(ρu′, Nx, left, right)
     j, k = @index(Global, NTuple)
-    @inbounds ρu′[iᶠ, j, k] = 0
+    @inbounds begin
+        left && (ρu′[1, j, k] = 0)
+        right && (ρu′[Nx + 1, j, k] = 0)
+    end
 end
 
-@kernel function _zero_y_wall_face!(ρv′, jᶠ)
+@kernel function _zero_y_wall_faces!(ρv′, Ny, left, right)
     i, k = @index(Global, NTuple)
-    @inbounds ρv′[i, jᶠ, k] = 0
+    @inbounds begin
+        left && (ρv′[i, 1, k] = 0)
+        right && (ρv′[i, Ny + 1, k] = 0)
+    end
 end
 
-# Whether a wall closes the left or the right side of a direction with topology `T`. The topology of
-# a `Distributed` grid is that of the rank: a `Bounded` direction that is partitioned is
-# `TwoSided{Closed, Connected}` on the first rank, `TwoSided{Connected, Closed}` on the last, and
-# `TwoSided{Connected, Connected}` between them, so a test for `Bounded` finds no wall at all.
-left_side_is_closed(T) = false
-left_side_is_closed(::Type{<:TwoSided{Closed}}) = true
-right_side_is_closed(T) = false
-right_side_is_closed(::Type{<:TwoSided{<:Any, Closed}}) = true
+# Whether the left and right sides of a dimension are walls. On a distributed grid either side
+# may be a seam with another rank instead.
+closed_sides(::Type{TwoSided{L, R}}) where {L, R} = (L === Closed, R === Closed)
+closed_sides(topology) = (false, false)
 
 # The y-face at a pole of a latitude-longitude grid has zero width, so no mass crosses it. Oceananigans gives the
 # wall-normal momentum a `PolarValue` normal-flow condition there, which is not the plain impenetrable one: without
@@ -2719,12 +2726,12 @@ function enforce_wall_impenetrability!(substepper, model, grid, arch)
     Nx, Ny, _ = size(grid)
     ρu′ = substepper.momentum_perturbation.u
     ρv′ = substepper.momentum_perturbation.v
+    west, east = closed_sides(TX)
+    south, north = closed_sides(TY)
     # Auxiliary `nothing` BCs do not zero faces. Enforce zero perturbations explicitly
     # to match the topology-aware divergence and hold prescribed flow in the stage-entry state.
-    left_side_is_closed(TX)  && launch!(arch, grid, :yz, _zero_x_wall_face!, ρu′, 1)
-    right_side_is_closed(TX) && launch!(arch, grid, :yz, _zero_x_wall_face!, ρu′, Nx + 1)
-    left_side_is_closed(TY)  && launch!(arch, grid, :xz, _zero_y_wall_face!, ρv′, 1)
-    right_side_is_closed(TY) && launch!(arch, grid, :xz, _zero_y_wall_face!, ρv′, Ny + 1)
+    (west || east) && launch!(arch, grid, :yz, _zero_x_wall_faces!, ρu′, Nx, west, east)
+    (south || north) && launch!(arch, grid, :xz, _zero_y_wall_faces!, ρv′, Ny, south, north)
     return nothing
 end
 
@@ -2764,7 +2771,8 @@ factorized_implicit_solver(grid) =
 
 # The coefficient arguments `Oceananigans.TimeSteppers.implicit_step!` passes to `solve!`: the vertically
 # implicit closures (`nothing` for the substep's solve, which integrates advection alone), the advection
-# scheme with its velocity and density, and the boundary conditions of `field`.
+# scheme with its velocity and density, the boundary conditions of `field`, and the forcing (`nothing`: the
+# solve has no implicit forcing).
 # TODO: this mirrors `implicit_step!`; an Oceananigans helper returning these arguments would remove the duplication.
 function implicit_step_solver_arguments(field, closure, closure_fields, tracer_index, clock, model_fields, Δt,
                                         advection, w, density)
@@ -2772,7 +2780,7 @@ function implicit_step_solver_arguments(field, closure, closure_fields, tracer_i
     LX, LY, LZ = location(field)
     bcs = field.boundary_conditions
     return (implicit_closure, implicit_closure_fields, tracer_index, LX(), LY(), LZ(), Δt, clock, model_fields,
-            advection, w, density, bcs.top, bcs.bottom, bcs.immersed, field)
+            advection, w, density, bcs.top, bcs.bottom, bcs.immersed, field, nothing)
 end
 
 # The vertically implicit closures among `closure`, as `implicit_step!` selects them: `nothing` when there are none.
@@ -2806,8 +2814,8 @@ function implicit_steps_in_place!(requests, implicit_solver::BatchedTridiagonalS
     one_by_one = batch_size == 1 || size(implicit_solver.grid, 3) < 2
 
     for batch in Iterators.partition(needed, one_by_one ? 1 : batch_size)
-        fields = Tuple(first(request) for request in batch)
-        columns = Tuple(implicit_step_column(request...) for request in batch)
+        fields = Tuple(Any[first(request) for request in batch])
+        columns = Tuple(Any[implicit_step_column(request...) for request in batch])
         if one_by_one
             args = implicit_step_arguments(shared, first(columns), first(fields))
             ϕ = first(fields)
@@ -2840,7 +2848,7 @@ end
 @inline implicit_step_arguments(shared, column, ϕ) =
     (shared.closure, shared.closure_fields, column.tracer_index, column.ℓx, column.ℓy, column.ℓz,
      shared.Δt, shared.clock, shared.model_fields, column.advection, column.w, shared.density,
-     column.top, column.bottom, column.immersed, ϕ)
+     column.top, column.bottom, column.immersed, ϕ, nothing)
 
 # Scratch for the post-loop column sweeps: the implicit solver's own array plus the stored
 # factorization of the loop's (ρw)′ solver, free once the loop has run and recomputed before the
@@ -2958,6 +2966,7 @@ function launch_acoustic_column_step!(substepper, model, stage, advection, n)
     # perturbation, applied to the predictor between Step B and Step C so the pressure
     # solve and recovery substitution see a transport-consistent ρθ′★ (issue #897).
     implicit_advection_substep!(model, substepper, advection, Δτ)
+    fill_halo_regions!(substepper.density_potential_temperature_predictor)
 
     launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),
             _build_vertical_rhs!,
@@ -3010,7 +3019,7 @@ stage depend on `substepper.substep_distribution`. `advection` is the advection 
 thermodynamic density. The recovery of the full state from the stage-entry state and
 the accumulated perturbations is rounded with the round-off treatment `rounding`.
 """
-function acoustic_substep_loop!(model::AtmosphereModel, substepper, Δt, β_stage, Uᴸ, advection, rounding)
+function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_stage, Uᴸ, advection, rounding)
     grid = model.grid
     arch = architecture(grid)
     FT = eltype(grid)
@@ -3019,7 +3028,7 @@ function acoustic_substep_loop!(model::AtmosphereModel, substepper, Δt, β_stag
     # Substep count Nτ and size Δτ for this stage, which covers β·Δt (β = dᵢ of the outer tableau;
     # 1/3, 1/2, 1 under WS-RK3). The distribution decides how to split: ProportionalSubsteps fits
     # ⌈β·N⌉ substeps to each stage's interval; ConstantSubstepSize/MonolithicFirstStage share Δτ ≈ Δt/N.
-    Δt_FT = FT(Δt)
+    Δt_FT = kernel_time_step(arch, grid, Δt)
     Nτ, Δτ = stage_substep_count_and_size(substepper.substep_distribution, β_stage, Δt_FT,
                                           substepper.minimum_horizontal_spacing, constants,
                                           substepper.acoustic_cfl, substepper.substeps)
@@ -3050,7 +3059,7 @@ function acoustic_substep_loop!(model::AtmosphereModel, substepper, Δt, β_stag
     # The solvers are built, and so factored, region by region
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, constants, δτᵐ⁺)
-    run_acoustic_substeps!(Nτ, model, substepper, stage, advection)
+    acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
 
     # Stage-end: convert the accumulated momentum perturbations into a
     # time-averaged velocity field. Read by `update_state!` through
@@ -3067,9 +3076,9 @@ function acoustic_substep_loop!(model::AtmosphereModel, substepper, Δt, β_stag
     # recovery kernel reads them as Uᴸ AND writes the full state back to the
     # same fields; per-thread read-before-write makes this aliasing safe
     # because all reads are local to the same grid point. The sums are rounded with `rounding`;
-    # field number 0 keeps their keys apart from those of the scalar updates.
+    # field numbers from 0x8000 keep their keys apart from those of the scalar updates.
     ρᵡ = thermodynamic_density(model.formulation)
-    key = rounding_key(rounding, model.clock.iteration, model.clock.stage, 0)
+    key = rounding_key(rounding, model.clock.iteration, model.clock.stage, 0x8000)
     residual = recovered_state_residual(model.timestepper)
     @apply_regionally launch!(arch, grid, :xyz, _recover_full_state!,
                               model.dynamics.dry_density, ρᵡ,

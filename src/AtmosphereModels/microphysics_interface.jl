@@ -435,7 +435,24 @@ before it adds its own to `G`.
 #
 #     c⁺ = c̃ / (1 + Δt L / c̃)
 #
-# is non-negative for any `Δt`. That is the explicit loss scaled by `φ = c̃ / (c̃ + Δt L)`.
+# is non-negative for any `Δt`. That is the explicit loss scaled by `c̃ / (c̃ + Δt L)`, which
+# is `1 - Δt L / c̃ + O(Δt²)`: below one wherever there is a sink, so that every sink is
+# advanced to first order in `Δt`, including those that ask for a small part of `c̃`.
+#
+# The weight is therefore blended with the explicit loss. A loss that asks for no more than
+# the share `β` of `c̃` (`unweighted_sink_share`) is taken in full, and only what it asks for
+# beyond that share enters the denominator:
+#
+#     φ = c̃ / (c̃ + max(0, Δt L - β c̃)).
+#
+# `φ` is exactly one where `Δt L ≤ β c̃`, where the sink keeps the accuracy of the time
+# stepper, and it is continuous in `c̃`, `Δt` and `L`. Where the loss asks for more,
+#
+#     c⁺ = c̃ - φ Δt L = (1 - β) c̃² / ((1 - β) c̃ + Δt L),
+#
+# which is `(1 - β) c̃` at `Δt L = β c̃`, decreases with `Δt L`, and is positive for any `Δt`.
+# `β = 0` is the Patankar weight, and `β` has to be less than one.
+#
 # Where each process is one transfer between species, scaling a transfer by the `φ` of the
 # species it draws on (the smallest, where it draws on several) scales the recipient's gain
 # by the same factor and conserves the exchange exactly. Gains are left out of `c̃`, which
@@ -470,26 +487,34 @@ negative value.
     return c⁰ + stage.Δt * Gᵒ
 end
 
+# The share of what is left of a species that its sinks can take without being weighted.
+const unweighted_sink_share = 1//2
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-The Patankar weight `φ = c̃ / (c̃ + Δt L)` on a loss rate `L` drawn over `Δt` from the
-content `c̃`. `φ = 0` where nothing is left to give, and `φ = 1` where nothing is asked.
+The blended Patankar weight `φ = c̃ / (c̃ + max(0, Δt L - β c̃))` on a loss rate `L` drawn
+over `Δt` from the content `c̃`. `φ = 1` exactly where the loss asks for no more than the
+share `β` of `c̃`, and `c̃ - φ Δt L > 0` where it asks for more, for any `Δt`. `φ = 0` where
+nothing is left to give. `β = 0` is the Patankar weight `c̃ / (c̃ + Δt L)`.
 """
-@inline function patankar_fraction(c̃, Δt, L)
+@inline function patankar_fraction(c̃, Δt, L, β=unweighted_sink_share)
     available = max(0, c̃)
     demand = Δt * max(0, L)
-    φ = available / (available + demand)
-    return ifelse(available + demand > 0, φ, one(φ))
+    excess = max(0, demand - β * available)
+    φ = available / (available + excess)
+    return ifelse(available + excess > 0, φ, one(φ))
 end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-The Patankar weight `φ = c̃ / (c̃ + Δt L)` on the sinks of a species with loss rate `L`
-(a density tendency), where `c̃ = c⁰ + Δt Gᵒ` is what the state the coming stage starts
-from and every other tendency leave of it. `φ = 0` where nothing is left, and `φ = 1`
-before the first time step, when the stage interval is not known.
+The blended Patankar weight `φ = c̃ / (c̃ + max(0, Δt L - β c̃))` (see
+[`patankar_fraction`](@ref)) on the sinks of a species with loss rate `L` (a density
+tendency), where `c̃ = c⁰ + Δt Gᵒ` is what the state the coming stage starts from and every
+other tendency leave of it. `φ = 1` where the sinks ask for no more than the share `β` of
+`c̃`, `φ = 0` where nothing is left, and `φ = 1` before the first time step, when the stage
+interval is not known.
 """
 @inline function patankar_sink_fraction(i, j, k, G, stage::StageStart, name, L)
     c̃ = stage_remainder(i, j, k, G, stage, name)
@@ -512,8 +537,9 @@ The fractions `(κ, φ)` on the sinks of a species that are split in sequence. T
 `first_loss` is drawn first and limited only by what the state the coming stage starts from
 and every other tendency leave of the species, `c̃ = c⁰ + Δt Gᵒ`: `κ = min(1, c̃ / (Δt L¹))`,
 which is exactly one where the draw fits. The loss rate `other_loss` is then weighted by the
-Patankar fraction `φ = c̃′ / (c̃′ + Δt L)` against the rest, `c̃′ = c̃ - Δt κ L¹`. Together they
-remove no more than `c̃` for any `Δt`. Both are one before the first time step, when the stage
+blended Patankar fraction `φ = c̃′ / (c̃′ + max(0, Δt L - β c̃′))` against the rest,
+`c̃′ = c̃ - Δt κ L¹` (see [`patankar_fraction`](@ref)). Together they remove no more than `c̃`
+for any `Δt`. Both are one before the first time step, when the stage
 interval is not known.
 """
 @inline function sequential_sink_fractions(i, j, k, G, stage::StageStart, name, first_loss, other_loss)
@@ -1466,15 +1492,16 @@ core) turns it into the change of the continuity-density-weighted prognostic.
 @inline sedimentation_tendency(i, j, k, grid, condensates, wᵗ, formulation, dynamics, constants,
                                microphysics, microphysical_fields, specific_prognostic_moisture, temperature) =
     sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, explicit_condensate_mass_fluxes,
-                                   formulation, dynamics, constants, microphysics, microphysical_fields,
-                                   specific_prognostic_moisture, temperature)
+                                   total_density(dynamics), formulation, dynamics, constants, microphysics,
+                                   microphysical_fields, specific_prognostic_moisture, temperature)
 
 # The tendency from the part of each condensate's mass fluxes that `mass_fluxes` selects:
 # `explicit_condensate_mass_fluxes` for the part the tracer tendency applies,
-# `implicit_condensate_mass_fluxes` for the remainder the adaptive implicit solve applied.
+# `implicit_condensate_mass_fluxes` for the remainder the adaptive implicit solve applied. `ρ` is
+# the total density that weighted the mass fluxes: the one the solve was weighted with for the latter.
 @inline sedimentation_content_tendency(i, j, k, grid, ::Tuple{}, args...) = zero(grid)
 
-@inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes, formulation, dynamics,
+@inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, formulation, dynamics,
                                                 constants, microphysics, microphysical_fields, specific_prognostic_moisture,
                                                 temperature)
     # Content of the cells below, at, and above k; each face draws on the two cells flanking it.
@@ -1486,12 +1513,12 @@ core) turns it into the change of the continuity-density-weighted prognostic.
                             microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
     c⁺ = condensate_content(i, j, min(k + 1, grid.Nz), grid, formulation, dynamics, constants,
                             microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
-    ρ = total_density(dynamics)
     ρᵈ = continuity_density(dynamics)
     Φ⁻, Φ⁺ = condensate_content_fluxes(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
-    ρᶠ⁻ = ℑzᵃᵃᶠ(i, j, k,     grid, ρ)
-    ρᶠ⁺ = ℑzᵃᵃᶠ(i, j, k + 1, grid, ρ)
-    @inbounds density_ratio = ρᵈ[i, j, k] / ρ[i, j, k] # one anelastic, qᵈ compressible
+    ρᶠ⁻ = densityᶜᶜᶠ(i, j, k,     grid, ρ)
+    ρᶠ⁺ = densityᶜᶜᶠ(i, j, k + 1, grid, ρ)
+    # anelastic: 1; compressible: qᵈ, provided ρᵈ and ρ are from the same time
+    @inbounds density_ratio = ρᵈ[i, j, k] / densityᶜᶜᶜ(i, j, k, grid, ρ)
     return -(density_ratio * V⁻¹ᶜᶜᶜ(i, j, k, grid) * (ρᶠ⁺ * Φ⁺ - ρᶠ⁻ * Φ⁻))
 end
 
@@ -1600,7 +1627,7 @@ apply microphysics processes that operate on the full model state by the full `�
 rather than through the per-stage tendency interface. It runs after the time-stepper's
 `update_state!` has refreshed the diagnostic state it reads. Schemes that mutate
 prognostic fields here are responsible for restoring a consistent model state (halos,
-diagnostics, and tendencies) before returning — e.g. by calling `update_state!`.
+diagnostics, and tendencies) before returning, by calling `update_state_between_radiation_solves!`.
 Defaults to a no-op; specific microphysics schemes extend this function.
 """
 microphysics_model_update!(microphysics::Nothing, model) = nothing

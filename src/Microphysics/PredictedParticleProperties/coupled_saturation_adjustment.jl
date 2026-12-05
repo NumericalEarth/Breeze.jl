@@ -21,26 +21,42 @@ struct P3CoupledVaporRates{FT}
     coating_evaporation :: FT
     cloud_relaxation :: FT  # vapor relaxation coefficient of cloud liquid [s⁻¹]
     rain_relaxation :: FT   # vapor relaxation coefficient of rain [s⁻¹]
+    ice_relaxation :: FT    # vapor relaxation coefficient of dry ice, εⁱ [s⁻¹], before its calibration factor
 end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Bounded Grabowski–Morrison saturation adjustment applied before the
+Grabowski–Morrison saturation adjustment applied before the
 Morrison–Gettelman semi-analytic rates. It aligns `qᵛ`, `qᶜˡ`, `T`, `qᵛ⁺ˡ`, and
 `qᵛ⁺ⁱ` with each other before the per-species rate equations are evaluated.
 
 Given the advected vapor excess over liquid ``δqᵛ⁺ˡ``, the diagnostic local
 ``qᵛ - qᵛ⁺ˡ``, and the saturation response ``Γˡ = 1 + dqᵛ⁺ˡ/dqᶜˡ`` of
-`Microphysics.thermodynamic_adjustment_factor`, compute the cloud-water increment
+`Microphysics.thermodynamic_adjustment_factor`, the cloud-water increment that would
+bring the two together is ``(qᵛ - qᵛ⁺ˡ - δqᵛ⁺ˡ) / Γˡ``. It is applied as a condensing and
+an evaporating part, of which at most one is non-zero,
 
 ```math
-ε = (qᵛ - qᵛ⁺ˡ - δqᵛ⁺ˡ) / Γˡ
+ε = C - φ E , \\qquad
+C = \\frac{\\max(0, \\, qᵛ - qᵛ⁺ˡ - \\max(0, δqᵛ⁺ˡ))}{Γˡ} , \\qquad
+E = \\frac{\\max(0, \\, δqᵛ⁺ˡ - (qᵛ - qᵛ⁺ˡ))}{Γˡ} .
 ```
 
-clamped to physical limits: ``ε`` cannot evaporate more cloud than is locally
-available (``ε ≥ -qᶜˡ``), and when the advected ``δqᵛ⁺ˡ`` is negative
-``ε ≤ 0`` (no spurious condensation). The returned ``rate = ε / τ`` is
+Condensation relaxes the vapor excess toward that of liquid in equilibrium with it, as the
+implicit relaxation does (`liquid_equilibrium_condensate`): condensate forms from vapor above
+saturation only, so the target of the condensing branch is the positive part of the prognostic
+excess, and ``C`` is the difference between the equilibrium condensates of the diagnosed and
+the prognostic excess. Where ``δqᵛ⁺ˡ ≥ 0`` it is ``(qᵛ - qᵛ⁺ˡ - δqᵛ⁺ˡ) / Γˡ``. Where
+``δqᵛ⁺ˡ < 0`` the adjustment condenses nothing in subsaturated air and no more than
+``(qᵛ - qᵛ⁺ˡ) / Γˡ``, which takes the air to saturation, where the host diagnoses a
+supersaturation; ``C`` is continuous across ``δqᵛ⁺ˡ = 0``. Since ``Γˡ ≥ 1``, ``C ≤ qᵛ``.
+
+Evaporation draws on the cloud, and is weighted by the blended Patankar fraction
+``φ = qᶜˡ / (qᶜˡ + \\max(0, E - qᶜˡ/2))`` of `AtmosphereModels.patankar_fraction`: ``φ = 1``
+where it asks for no more than half the cloud, and ``qᶜˡ + ε > 0`` where it asks for more.
+
+The returned ``rate = ε / τ`` is
 sized to `sink_limiting_timescale`, so one host step with
 ``dt = sink_limiting_timescale`` reproduces the one-shot ``ε`` exactly. If
 the host integrates with ``dt ≠ τ`` the vapor-excess alignment relaxes over multiple
@@ -95,14 +111,16 @@ end
     # cloud lowers qᵛ - qᵛ⁺ˡ by Γˡ ε to first order and the aligned excess lands on δqᵛ⁺ˡ.
     Γˡ = thermodynamic_adjustment_factor(qᵛ⁺ˡ, T, 𝒰, constants)
 
-    cloud_water_adjustment = (qᵛ - qᵛ⁺ˡ - δqᵛ⁺ˡ) / Γˡ
-    cloud_water_adjustment = max(cloud_water_adjustment, -max(0, qᶜˡ))
-    cloud_water_adjustment = ifelse(δqᵛ⁺ˡ < 0,
-                                    min(cloud_water_adjustment, zero(FT)),
-                                    cloud_water_adjustment)
-    cloud_water_adjustment = ifelse(abs(cloud_water_adjustment) <
-                                    100 * eps(FT) * max(qᵛ⁺ˡ, qᵛ),
-                                    zero(FT), cloud_water_adjustment)
+    # Condensation forms liquid from vapor above saturation only: its target is the positive
+    # part of the prognostic excess, so that it takes the air no lower than saturation where
+    # the prognostic excess is negative, and condenses nothing in subsaturated air.
+    vapor_excess = qᵛ - qᵛ⁺ˡ
+    condensation = max(0, vapor_excess - max(0, δqᵛ⁺ˡ)) / Γˡ
+    # Evaporation draws on the cloud, in Patankar form: all of it where it asks for no more
+    # than half the cloud, and less than the cloud where it asks for more.
+    evaporation = max(0, δqᵛ⁺ˡ - vapor_excess) / Γˡ
+    φ = patankar_fraction(qᶜˡ, 1, evaporation)
+    cloud_water_adjustment = condensation - φ * evaporation
     adjusted_moisture = MoistureMassFractions(qᵛ - cloud_water_adjustment,
                                               q.liquid + cloud_water_adjustment,
                                               q.ice)
@@ -145,11 +163,10 @@ drives diffusional growth and, with [`PrognosticVaporExcess`](@ref), the prognos
 saturation-adjustment caps in `limit_vapor_rates`. Resolved vapor transport,
 turbulent mixing, radiation, and user forcing are omitted.
 """
-@inline function external_vapor_excess_forcing(qᵛ⁺, ℒ, T, P, temperature_tendency,
+@inline function external_vapor_excess_forcing(qᵛ⁺, surface, T, P, temperature_tendency,
                                                pressure_tendency, constants)
-    FT = typeof(T)
-    Rᵛ = FT(vapor_gas_constant(constants))
-    dqᵛ⁺_dT = qᵛ⁺ * ℒ / (Rᵛ * T^2)
+    # ∂qᵛ⁺/∂T at fixed pressure and composition, with the model's saturation vapor pressure over `surface`
+    dqᵛ⁺_dT = qᵛ⁺ * saturation_vapor_pressure_log_slope(T, constants, surface)
     return qᵛ⁺ * pressure_tendency / P - dqᵛ⁺_dT * temperature_tendency
 end
 
@@ -160,6 +177,29 @@ end
     integrated_diameter = nᶜˡ_bounded * (μᶜˡ + 1) / max(λᶜˡ, FT(floors.divisor))
     active = qᶜˡ >= p3.minimum_mass_mixing_ratio
     return ifelse(active, 2 * FT(π) * ρ * Dᵛ * integrated_diameter, zero(FT))
+end
+
+# The vapor relaxation coefficient εˡ of cloud liquid for the `cloud_relaxation` option of P3:
+# that of the droplets' diffusional growth, or εˡ = ξˡ / τ so that ωˡ = εˡ / ξˡ = 1 / τ.
+@inline cloud_relaxation_coefficient(::DiffusionalGrowthRelaxation, p3, ξˡ, args...) =
+    cloud_vapor_relaxation_coefficient(p3, args...)
+
+@inline cloud_relaxation_coefficient(::CondensationTimescaleRelaxation, p3, ξˡ, args...) =
+    ξˡ / convert(typeof(ξˡ), p3.cloud.condensation_timescale)
+
+# The phase relaxation rate ωˡ of cloud liquid from its relaxation coefficient
+@inline cloud_phase_relaxation_rate(::DiffusionalGrowthRelaxation, p3, coefficients) =
+    coefficients.cloud_relaxation / coefficients.ξˡ
+
+@inline cloud_phase_relaxation_rate(::CondensationTimescaleRelaxation, p3, coefficients) =
+    1 / convert(typeof(coefficients.ξˡ), p3.cloud.condensation_timescale)
+
+# The phase relaxation rate ωˡ = εˡ / ξˡ of the cloud liquid of a cell, with the relaxation coefficient εˡ of the
+# coupled solver and the psychrometric correction ξˡ of the subgrid distribution
+@inline function p3_cloud_phase_relaxation_rate(p3, ξˡ, qᶜˡ, ρ, transport, cloud)
+    cloud_relaxation = cloud_relaxation_coefficient(p3.cloud_relaxation, p3, ξˡ, qᶜˡ, ρ, transport.Dᵛ,
+                                                    cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ)
+    return cloud_phase_relaxation_rate(p3.cloud_relaxation, p3, (; cloud_relaxation, ξˡ))
 end
 
 @inline function rain_vapor_relaxation_coefficient(p3, qʳ, nʳ, ρ, transport)
@@ -230,14 +270,14 @@ end
     ℒⁱ = sublimation_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
 
-    dqᵛ⁺ˡ_dT = qᵛ⁺ˡ * ℒˡ / (Rᵛ * T^2)
-    dqᵛ⁺ⁱ_dT = qᵛ⁺ⁱ * ℒⁱ / (Rᵛ * T^2)
+    dqᵛ⁺ˡ_dT = qᵛ⁺ˡ * saturation_vapor_pressure_log_slope(T, constants, PlanarLiquidSurface())
+    dqᵛ⁺ⁱ_dT = qᵛ⁺ⁱ * saturation_vapor_pressure_log_slope(T, constants, PlanarIceSurface())
     # Psychrometric correction factors over liquid (ξˡ) and ice (ξⁱ) surfaces.
     ξˡ = 1 + ℒˡ * dqᵛ⁺ˡ_dT / cᵖᵈ
     ξⁱ = 1 + ℒⁱ * dqᵛ⁺ⁱ_dT / cᵖᵈ
 
-    cloud_relaxation = cloud_vapor_relaxation_coefficient(p3, qᶜˡ, ρ, transport.Dᵛ,
-                                                          μᶜˡ, λᶜˡ, nᶜˡ_bounded)
+    cloud_relaxation = cloud_relaxation_coefficient(p3.cloud_relaxation, p3, ξˡ, qᶜˡ, ρ, transport.Dᵛ,
+                                                    μᶜˡ, λᶜˡ, nᶜˡ_bounded)
     rain_relaxation = rain_vapor_relaxation_coefficient(p3, qʳ, nʳ, ρ, transport)
     # `qⁱ` is the dry ice mass; `qⁱ_total` and `Fˡ` gate the relaxation and tiny-mass overrides.
     qⁱ_total = total_ice_mass(qⁱ, qʷⁱ)
@@ -278,7 +318,7 @@ cloud/precipitation fraction framework is handled separately.
                                                      temperature_tendency,
                                                      pressure_tendency,
                                                      lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ),
-                                                     Γ = nothing)
+                                                     Γ = nothing, distribution = nothing)
     FT = typeof(qᶜˡ)
     parameters = p3.process_rates
     floors = parameters.floors
@@ -294,7 +334,6 @@ cloud/precipitation fraction framework is handled separately.
     ξˡ = coefficients.ξˡ
     ξⁱ = coefficients.ξⁱ
     ℒˡ = coefficients.ℒˡ
-    Rᵛ = coefficients.Rᵛ
     qⁱ_total = coefficients.qⁱ_total
     Fˡ = coefficients.Fˡ
 
@@ -307,7 +346,7 @@ cloud/precipitation fraction framework is handled separately.
     # the post-G&M value, not the host-advected `δqᵛ⁺ˡ`.
     vapor_excess = qᵛ - qᵛ⁺ˡ
     bergeron_driver = -(qᵛ⁺ˡ - qᵛ⁺ⁱ) * ice_liquid_coupling * dry_ice_relaxation
-    external_driver = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, temperature_tendency,
+    external_driver = external_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T, P, temperature_tendency,
                                                     pressure_tendency, constants)
     total_driver = external_driver + bergeron_driver
 
@@ -320,6 +359,10 @@ cloud/precipitation fraction framework is handled separately.
     raw_ice_growth = growth_share(dry_ice_relaxation, ξⁱ, total_driver, total_relaxation,
                                   vapor_excess, transient_response) +
                      (qᵛ⁺ˡ - qᵛ⁺ⁱ) * dry_ice_relaxation / ξⁱ
+    # With the subgrid distribution of every process, the dry ice exchanges vapor in each part of the cell at the
+    # local vapor excesses and against the cloud liquid of that part
+    raw_ice_growth = subgrid_ice_growth(distribution, raw_ice_growth, coefficients, external_driver,
+                                        rain_relaxation + coating_relaxation, τ)
     # Liquid-on-ice coating uses `ξˡ` (like cloud) since the surface condenses
     # vapor as liquid; no Bergeron contribution because the surface is already
     # at liquid saturation.
@@ -368,7 +411,77 @@ cloud/precipitation fraction framework is handled separately.
 
     return P3CoupledVaporRates{FT}(condensation, rain_evaporation, rain_condensation,
                                    deposition, coating_condensation, coating_evaporation,
-                                   cloud_relaxation, rain_relaxation)
+                                   cloud_relaxation, rain_relaxation, dry_ice_relaxation)
+end
+
+# The vapor growth of dry ice over the subgrid distribution. The ice fills the cell; at each point it grows as on the
+# grid mean, at the local vapor excess over liquid δ, the local excess over ice δⁱ (whose difference Δ = δⁱ - δ replaces
+# qᵛ⁺ˡ - qᵛ⁺ⁱ, also in the Bergeron driver) and the local total relaxation ε, whose cloud liquid relaxes at r εᶜˡ:
+#
+#   G = (εⁱ / ε) [D (1 - ϖ / ε) + δ ϖ] / ξⁱ + Δ εⁱ / ξⁱ,   D = D̄ - Δ c εⁱ,   ϖ = (1 - e^{-ε τ}) / τ,
+#
+# with ϖ the transient response over the time scale τ.
+#
+# In the saturated part s > 0 the cloud liquid is the placed equilibrium condensate, so δ = (1 - λ) s,
+# δⁱ = bᵢ + (βⁱᵢ - ξⁱˡ λ / ξˡ) s and r(s) = (χ / f⁺)^{2/3} (χ s / ⟨s⁺⟩)^{1/3} (ε ∝ Nᶜˡ^{2/3} qᶜˡ^{1/3} at a fixed droplet
+# shape): G is integrated over s with the Gauss-Legendre rule of the placement. G is linear in δⁱ at given ε, so the
+# residual of the excess over ice, independent of s, averages out exactly. In the subsaturated part the cloud liquid
+# is uniform, r = ψ, so G is evaluated at the part's moments (`ice_exchange_parts`), weighted by its fraction. With
+# the same relaxation everywhere (no cloud liquid) the sum is the grid-mean rate; it differs where the cloud liquid
+# of the saturated part takes the vapor excess there faster than the ice does, while the ice of the subsaturated
+# part takes its own excess alone. The ice of each part relaxes at its own εⁱ±, εⁱ times its relative ice
+# (`ice_part_scales`: the ice placed with its covariance with the excess over ice, its number with its mass).
+# `uniform_relaxation` is the relaxation of the rain and the liquid coating, which fill the cell.
+@inline subgrid_ice_growth(::Nothing, grid_mean, args...) = grid_mean
+
+# G at one point. Its limit without relaxation, ε → 0, is taken exactly and no rate is a divisor there: the ice is
+# part of the total (εⁱ c ≤ ε), so its share εⁱ / ε is then zero, and ϖ / ε → 1 (ϖ is formed with `expm1`, so that
+# 1 - ϖ / ε vanishes with ε τ instead of rounding to 1).
+@inline function local_ice_growth(ice_relaxation, ice_liquid_coupling, ξⁱ, total_relaxation, τ, external_driver,
+                                  vapor_excess, excess_difference)
+    transient_response = -expm1(-total_relaxation * τ) / τ
+    share = safe_ratio(ice_relaxation, total_relaxation, zero(total_relaxation))
+    relative_transient_response = safe_ratio(transient_response, total_relaxation, one(total_relaxation))
+    driver = external_driver - excess_difference * ice_liquid_coupling * ice_relaxation
+    return share * (driver * (1 - relative_transient_response) + vapor_excess * transient_response) / ξⁱ +
+           excess_difference * ice_relaxation / ξⁱ
+end
+
+@inline function subgrid_ice_growth(d, grid_mean, coefficients, external_driver, uniform_relaxation, τ)
+    FT = typeof(grid_mean)
+    scale⁺, scale⁻ = ice_part_scales(d)
+    εⁱ⁺ = coefficients.dry_ice_relaxation * scale⁺
+    εⁱ⁻ = coefficients.dry_ice_relaxation * scale⁻
+    c = coefficients.ice_liquid_coupling
+    ξⁱ = coefficients.ξⁱ
+    εᶜˡ = coefficients.cloud_relaxation
+
+    # The saturated part, over s
+    s⁺ = d.positive_excess
+    # The droplets' relaxation at s is εᶜˡ (χ / f⁺)^(2/3) (χ s / s⁺)^(1/3): the liquid χ q̄ᶜˡ is placed over the saturated
+    # fraction f⁺ in proportion to s. Its coefficient εᶜˡ χ / (f⁺^(2/3) s⁺^(1/3)) is one ratio, with each power taken
+    # before the division: in a strongly subsaturated cell f⁺ and s⁺ are subnormal, and χ / s⁺ alone overflows,
+    # so that a cell without cloud liquid (εᶜˡ = 0) multiplied zero by infinity. A rate that overflows still has its
+    # limit in `local_ice_growth`.
+    droplet_relaxation = safe_ratio(εᶜˡ * max(0, d.χ),
+                                    positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, convert(FT, 1//3)),
+                                    zero(FT))
+    λⁱ = d.ξⁱˡ * d.λ / d.ξˡ
+    saturated = positive_part_quadrature(d) do s, i
+        @inbounds βⁱᵢ = d.βⁱ[i]
+        @inbounds bᵢ = d.mⁱ[i] - βⁱᵢ * d.m[i]
+        ε = uniform_relaxation + εⁱ⁺ * c + droplet_relaxation * positive_power(s, convert(FT, 1//3))
+        δ = (1 - d.λ) * s
+        δⁱ = bᵢ + (βⁱᵢ - λⁱ) * s
+        local_ice_growth(εⁱ⁺, c, ξⁱ, ε, τ, external_driver, δ, δⁱ - δ)
+    end
+
+    # The subsaturated part, at its moments
+    _, part = ice_exchange_parts(d)
+    ε⁻ = uniform_relaxation + εⁱ⁻ * c + εᶜˡ * d.subsaturated_share
+    subsaturated = local_ice_growth(εⁱ⁻, c, ξⁱ, ε⁻, τ, part.P * external_driver, part.Pδ, part.Pδⁱ - part.Pδ)
+
+    return ifelse(d.degenerate, grid_mean, saturated + subsaturated)
 end
 
 #####
@@ -385,19 +498,23 @@ end
 # drops. The phase relaxation rates are the coefficients of the vapor excess in the condensation
 # rates:
 #
-#   ωˡ = εˡ / ξˡ,   ωⁱ = ℂᵈⁱᶠᶠ₁ εⁱ / ξⁱ + εʷⁱ / ξˡ,   ωᶜ = ωˡ + ωⁱ,
+#   ωˡ = εˡ / ξˡ,   ωᵈⁱ = ℂᵈⁱᶠᶠ₁ εⁱ / ξⁱ,   ωʷⁱ = εʷⁱ / ξˡ,   ωⁱ = ωᵈⁱ + ωʷⁱ,   ωᶜ = ωˡ + ωⁱ,
 #
 # with εⁱ the dry-ice and εʷⁱ the liquid-coated-ice coefficient (one of them is zero) and ℂᵈⁱᶠᶠ₁
-# the deposition calibration factor. Rain is not condensate that the subgrid condensation acts
+# the deposition calibration factor. With `CondensationTimescaleRelaxation` εˡ = ξˡ / τ, so that
+# ωˡ = 1 / τ with τ the condensation timescale of the cloud droplets. Rain is not condensate that the subgrid condensation acts
 # on and is not included. The same εˡ and ξˡ drive `coupled_saturation_adjustment_rates`.
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return the phase relaxation rates `(; ωˡ, ωⁱ, ωᶜ)` [s⁻¹] of P3 at density `ρ`, microphysical state
-`ℳ` and thermodynamic state `𝒰`: the coefficients of the vapor excess in the condensation rate
-of cloud liquid (``ωˡ = 4π Dᵛ Nᶜˡ r̄ / ξˡ``) and the deposition rate of ice (``ωⁱ``), and their sum
-``ωᶜ = ωˡ + ωⁱ``.
+Return the phase relaxation rates `(; ωˡ, ωⁱ, ωᶜ, ωʷⁱ, ωᵈⁱ)` [s⁻¹] of P3 at density `ρ`, microphysical state
+`ℳ` and thermodynamic state `𝒰`, the coefficients of the vapor excess in the rates of vapor exchange:
+
+- `ωˡ`, of the condensation of cloud liquid: ``4π Dᵛ Nᶜˡ r̄ / ξˡ`` with `DiffusionalGrowthRelaxation`, and
+  ``1 / τ``, ``τ`` the condensation timescale of the cloud droplets, with `CondensationTimescaleRelaxation`;
+- `ωᵈⁱ`, of the deposition on dry ice, and `ωʷⁱ`, of the condensation on the liquid coating of ice;
+- `ωⁱ`, of the ice, ``ωᵈⁱ + ωʷⁱ``, and `ωᶜ`, of all of the condensate, ``ωˡ + ωⁱ``.
 """
 @inline function p3_phase_relaxation_rates(p3, ρ, ℳ, 𝒰, constants)
     T = temperature(𝒰, constants)
@@ -422,8 +539,9 @@ end
 
 @inline function phase_relaxation_rates(p3, coefficients)
     ℂᵈⁱᶠᶠ₁ = p3.process_rates.calibration_factor_deposition
-    ωˡ = coefficients.cloud_relaxation / coefficients.ξˡ
-    ωⁱ = ℂᵈⁱᶠᶠ₁ * coefficients.dry_ice_relaxation / coefficients.ξⁱ +
-         coefficients.coating_relaxation / coefficients.ξˡ
-    return (; ωˡ, ωⁱ, ωᶜ = ωˡ + ωⁱ)
+    ωˡ = cloud_phase_relaxation_rate(p3.cloud_relaxation, p3, coefficients)
+    ωʷⁱ = coefficients.coating_relaxation / coefficients.ξˡ
+    ωᵈⁱ = ℂᵈⁱᶠᶠ₁ * coefficients.dry_ice_relaxation / coefficients.ξⁱ
+    ωⁱ = ωᵈⁱ + ωʷⁱ
+    return (; ωˡ, ωⁱ, ωᶜ = ωˡ + ωⁱ, ωʷⁱ, ωᵈⁱ)
 end

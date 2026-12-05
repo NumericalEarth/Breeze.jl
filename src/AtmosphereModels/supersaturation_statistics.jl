@@ -9,7 +9,7 @@
 #     the subgrid distribution of the vapor excess over liquid, δqᵛ⁺ˡ = qᵛ - qᵛ⁺ˡ, in one cell.
 #     A microphysics that condenses over the subgrid distribution (P3 with
 #     `SubgridCondensation(statistics)`) calls it. The `statistics` object selects the source:
-#     `PrescribedStatistics` and `PrescribedPlumeStatistics` here; a turbulence closure may add
+#     `PrescribedStatistics` and `PrescribedMixtureStatistics` here; a turbulence closure may add
 #     its own source type.
 #
 #   * `phase_relaxation_rate(i, j, k, grid, microphysics, microphysical_fields, 𝒰, constants)`:
@@ -41,12 +41,12 @@ The result is an isbits `NamedTuple` in one of two forms:
    - `σ ≥ 0`: standard deviation of ``δqᵛ⁺ˡ`` [kg kg⁻¹];
    - `skewness`: skewness of ``δqᵛ⁺ˡ`` (dimensionless; informational);
    - `f⁺ ∈ [0, 1]`: supersaturated fraction of the cell.
-2. A mixture of Gaussian plumes, `(; a, μ, σ)`, each a tuple with one entry per plume:
-   - `a`: plume weights, ``Σ aᵢ = 1``;
-   - `μ`: plume means ``μᵢ`` of ``δqᵛ⁺ˡ`` [kg kg⁻¹];
-   - `σ`: within-plume standard deviations ``σᵢ ≥ 0`` [kg kg⁻¹].
+2. A mixture of Gaussian components, `(; a, μ, σ)`, each a tuple with one entry per component:
+   - `a`: component weights, ``Σ aᵢ = 1``;
+   - `μ`: component means ``μᵢ`` of ``δqᵛ⁺ˡ`` [kg kg⁻¹];
+   - `σ`: within-component standard deviations ``σᵢ ≥ 0`` [kg kg⁻¹].
 
-The microphysics uses its own grid-mean vapor excess ``\\bar{μ}`` as the mean of the
+The microphysics uses its own grid-mean vapor excess ``μ̄`` as the mean of the
 distribution: it reads only `σ` from the first form, and only the offsets ``μᵢ - Σⱼ aⱼ μⱼ``
 and the `σᵢ` from the second. The source's means need therefore not agree exactly with the
 microphysics' saturation. All entries must be finite; `σ` may be zero.
@@ -81,31 +81,39 @@ end
 """
 $(TYPEDEF)
 
-Prescribed Gaussian plumes of the vapor excess over liquid: weights `a`, means `μ` and
-within-plume standard deviations `σ`, each a tuple with one entry per plume (see
+A prescribed mixture of Gaussian components of the vapor excess over liquid: weights `a`, means `μ` and
+within-component standard deviations `σ`, each a tuple with one entry per component (see
 [`supersaturation_statistics`](@ref)).
 
 ```jldoctest
-julia> using Breeze.AtmosphereModels: PrescribedPlumeStatistics, supersaturation_statistics
+julia> using Breeze.AtmosphereModels: PrescribedMixtureStatistics, supersaturation_statistics
 
-julia> s = PrescribedPlumeStatistics((0.3, 0.7), (6e-4, -2e-4), (1e-4, 2e-4));
+julia> s = PrescribedMixtureStatistics((0.3, 0.7), (6e-4, -2e-4), (1e-4, 2e-4));
 
 julia> supersaturation_statistics(s, 1, 1, 1, nothing, nothing, nothing, nothing).a
 (0.3, 0.7)
 ```
 """
-struct PrescribedPlumeStatistics{A, M, S} <: AbstractSupersaturationStatistics
-    "Plume weights"
+struct PrescribedMixtureStatistics{A, M, S} <: AbstractSupersaturationStatistics
+    "Component weights"
     a :: A
-    "Plume means of the vapor excess over liquid, kg kg⁻¹"
+    "Component means of the vapor excess over liquid, kg kg⁻¹"
     μ :: M
-    "Within-plume standard deviations of the vapor excess over liquid, kg kg⁻¹"
+    "Within-component standard deviations of the vapor excess over liquid, kg kg⁻¹"
     σ :: S
 end
 
-@inline supersaturation_statistics(statistics::PrescribedPlumeStatistics, i, j, k, grid,
+@inline supersaturation_statistics(statistics::PrescribedMixtureStatistics, i, j, k, grid,
                                    closure, closure_fields, model_fields) =
     (; a = statistics.a, μ = statistics.μ, σ = statistics.σ)
+
+# The standard score (a - b) / σ, regular at σ = 0: (a - b) / √(σ² + δ²) with δ the round-off of a - b
+@inline function standard_score(a, b, σ)
+    FT = typeof(σ)
+    x = a - b
+    δ = eps(FT) * (abs(a) + abs(b)) + floatmin(FT)
+    return ifelse(isfinite(x), x / hypotenuse(σ, δ), x)
+end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -124,7 +132,7 @@ supersaturation_statistics_model_fields(model) =
 #####
 
 """
-    phase_relaxation_rate(i, j, k, grid, microphysics, microphysical_fields, 𝒰, constants)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return ``ωᶜ`` [s⁻¹], the rate at which the condensate of cell `(i, j, k)` converts vapor
 excess into condensate, so that the condensation rate is ``ωᶜ δqᵛ⁺`` (with the latent-heat
@@ -133,11 +141,27 @@ feedback on the saturation already included). `𝒰` is the thermodynamic state 
 
 * No microphysics, or one without phase change (the default): ``ωᶜ = 0``.
 * Saturation adjustment: ``ωᶜ = ∞``; see also [`instantaneous_phase_relaxation`](@ref).
-* `PredictedParticlePropertiesMicrophysics`: ``ωᶜ = ωˡ + ωⁱ`` from the cloud droplet and ice
-  populations; see its documentation.
+* `PredictedParticlePropertiesMicrophysics`: ``ωᶜ = ωˡ + ωᵈⁱ + ωʷⁱ`` from the cloud droplets, the dry ice and
+  the liquid coating of the ice; see its documentation.
 """
 @inline phase_relaxation_rate(i, j, k, grid, microphysics, microphysical_fields, 𝒰, constants) =
     zero(eltype(grid))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return `(; ωˡ, ωᵈⁱ, ωʷⁱ)` [s⁻¹]: the phase relaxation rate ``ωˡ`` of the condensate in the water that a subgrid
+distribution distributes (the equilibrium condensate of `condensate_phase_equilibrium`: cloud liquid, or the
+condensate of a saturation adjustment), and those of the condensate outside it, which fills the cell: ``ωᵈⁱ`` of
+the ice, on which vapor deposits at saturation over ice (the dry ice of P3 and the ice of non-equilibrium cloud
+formation), and ``ωʷⁱ`` of the liquid on ice, on which vapor condenses at saturation over liquid (P3's liquid coating
+of ice). Their sum is [`phase_relaxation_rate`](@ref). The default is `ωˡ = phase_relaxation_rate(...)` and
+`ωᵈⁱ = ωʷⁱ = 0`, a microphysics with nothing outside the distributed water.
+"""
+@inline function phase_relaxation_rates(i, j, k, grid, microphysics, microphysical_fields, 𝒰, constants)
+    ωˡ = phase_relaxation_rate(i, j, k, grid, microphysics, microphysical_fields, 𝒰, constants)
+    return (; ωˡ, ωᵈⁱ = zero(ωˡ), ωʷⁱ = zero(ωˡ))
+end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

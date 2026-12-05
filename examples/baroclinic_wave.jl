@@ -216,9 +216,8 @@ end
 #
 # We use fully compressible dynamics with **acoustic substepping** via
 # [`SplitExplicitTimeDiscretization`](@ref Breeze.CompressibleEquations.SplitExplicitTimeDiscretization)
-# and its default outer time stepper, [`MultirateInfinitesimalStep`](@ref).
-# (Passing `timestepper = :AcousticRungeKutta3` to `AtmosphereModel` selects
-# Wicker–Skamarock RK3 instead.) Acoustic substepping handles the
+# and the [`AcousticRungeKutta3`](@ref)
+# (Wicker–Skamarock RK3) outer loop. Acoustic substepping handles the
 # fast acoustic-mode pressure gradient and buoyancy via a vertically-implicit
 # inner loop, so the outer time step is limited only by the *advective*
 # CFL — about 100× larger than the acoustic-CFL-limited Δt the fully

@@ -1,11 +1,12 @@
 using Oceananigans: ReactantState, initialize!
+using Oceananigans.Architectures: on_architecture
 using Oceananigans.TimeSteppers: Clock
 using Oceananigans.Utils: IterationInterval
-using Reactant: TracedRNumber, @trace
-using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, update_state!, reconcile_state!
+using Reactant: TracedRNumber, unwrapped_eltype, @trace
+using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, reconcile_state!
 using Breeze.AtmosphereModels: AtmosphereModels
 using Breeze.Microphysics: Microphysics, DCMIP2016KesslerMicrophysics
-using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, CompressibleAcousticModel
+using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, CompressibleAcousticModel, MultirateInfinitesimalStep
 
 const ReactantSSPRungeKutta3Model = AtmosphereModel{<:Any, <:Any, <:ReactantState, <:SSPRungeKutta3}
 
@@ -16,7 +17,7 @@ const ReactantSSPRungeKutta3Model = AtmosphereModel{<:Any, <:Any, <:ReactantStat
 function TimeSteppers.prepare_first_time_step!(model::ReactantSSPRungeKutta3Model, Δt)
     model.clock.last_Δt = Δt
     reconcile_state!(model)
-    update_state!(model; compute_tendencies = isnothing(model.radiation))
+    AtmosphereModels.update_state_between_radiation_solves!(model; compute_tendencies = isnothing(model.radiation))
     initialize_radiation!(model.radiation, model)
     return nothing
 end
@@ -24,8 +25,27 @@ end
 initialize_radiation!(::Nothing, model) = nothing
 
 function initialize_radiation!(radiation, model)
-    AtmosphereModels._update_radiation!(radiation, model)
-    update_state!(model)
+    AtmosphereModels.solve_scheduled_radiation!(radiation, model)
+    AtmosphereModels.update_state_between_radiation_solves!(model)
+    return nothing
+end
+
+# The single-column multirate infinitesimal step. `time_step!` sets the outer step and the stage
+# that the next tendencies feed before it prepares the first step, so that the stage interval of
+# the first tendencies is known (`AtmosphereModels.stage_time_step`); the same is done here.
+# Without it the first step of a traced loop uses the tendencies of `set!`, which are built
+# before any step is known and so hold the explicit microphysical rates.
+const ReactantSingleColumnMultirateModel =
+    AtmosphereModel{<:AnelasticDynamics, <:Any, <:ReactantState, <:MultirateInfinitesimalStep}
+
+function TimeSteppers.prepare_first_time_step!(model::ReactantSingleColumnMultirateModel, Δt)
+    timestepper = model.timestepper
+    timestepper.current_Δt[] = Δt
+    timestepper.next_stage[] = 1
+    model.clock.last_Δt = Δt
+    reconcile_state!(model)
+    update_state!(model; compute_tendencies = isnothing(model.radiation))
+    initialize_radiation!(model.radiation, model)
     return nothing
 end
 
@@ -36,9 +56,8 @@ function OceananigansTimeSteppers.first_time_step!(model::ReactantSSPRungeKutta3
     return nothing
 end
 
-# Reactant tracing breaks if Δt is materialized via `convert` outside the kernel;
-# pass it through unchanged and let in-kernel arithmetic see the traced value.
-@inline AtmosphereModels.kernel_time_step(::ReactantState, grid, Δt) = Δt
+@inline AtmosphereModels.kernel_time_step(arch, grid, Δt::TracedRNumber) =
+    convert(TracedRNumber{unwrapped_eltype(eltype(grid))}, Δt)
 
 # A traced Δt is a time step: traced stepping sets `last_Δt` before the first step, and the
 # eager guard cannot branch on a traced value.
@@ -67,12 +86,16 @@ end
 
 function AtmosphereModels.conditionally_update_radiation!(due::TracedRNumber{Bool}, rtm, model)
     @trace track_numbers=false if due
-        AtmosphereModels._update_radiation!(rtm, model)
+        AtmosphereModels.solve_scheduled_radiation!(rtm, model)
     end
     return nothing
 end
 
 AtmosphereModels.validate_schedule(schedule::IterationInterval, ::ReactantState) = schedule
+
+# Reactant has no updates between solves; validity is a device array so compiled steps can change it
+AtmosphereModels.approximate_radiation_updates(::ReactantState, grid, schedule, solar_position) = nothing
+AtmosphereModels.radiation_cache_validity(arch::ReactantState) = on_architecture(arch, [false])
 
 AtmosphereModels.validate_schedule(schedule, ::ReactantState) =
     throw(ArgumentError("The radiation schedule $(summary(schedule)) cannot be used on ReactantState. " *

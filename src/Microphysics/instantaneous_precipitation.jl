@@ -17,6 +17,7 @@ using Oceananigans: Oceananigans, CenterField, Field, Integral
 using Oceananigans.Architectures: architecture
 using Oceananigans.TimeSteppers: update_state!
 using Oceananigans.Utils: launch!, @apply_regionally
+using Oceananigans.Utils: launch!
 using KernelAbstractions: @index, @kernel
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 

@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.TurbulenceClosures: TKE_NAME, TKEClosureFields, absorb_stratification_coefficient, dissipationᶜᶜᶜ,
-                                 tke_sink_rate
+                                 tke_sink_rate, momentum_stability_function, tracer_stability_function, dissipation_stability_function
 using Oceananigans
 using Oceananigans.TimeSteppers: update_state!, time_discretization
 using Oceananigans.TurbulenceClosures: VerticallyImplicitTimeDiscretization, ExplicitTimeDiscretization,
@@ -10,6 +10,9 @@ using Oceananigans.TurbulenceClosures: VerticallyImplicitTimeDiscretization, Exp
 using Oceananigans.BuoyancyFormulations: ∂z_b
 using Oceananigans.Units
 using Test
+
+# The closure without the subgrid distribution of the defaults
+plain_closure(args...; kw...) = TKEBasedTurbulenceClosure(args...; subgrid_distribution = nothing, kw...)
 using Adapt: adapt
 
 # The mixing length is stored with the closure fields: its envelope over the column is computed by
@@ -34,7 +37,7 @@ end
 @testset "TKEBasedTurbulenceClosure construction [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
 
-    closure = TKEBasedTurbulenceClosure(mixing_length = GradientLimitedMixingLength(),
+    closure = plain_closure(mixing_length = GradientLimitedMixingLength(),
                                         stability_functions = ConstantStabilityFunctions())
     @test closure isa TKEBasedTurbulenceClosure
     @test time_discretization(closure) isa VerticallyImplicitTimeDiscretization
@@ -48,11 +51,11 @@ end
         @test ℂˢ ≈ 1.316
         @test (sf.ℂᵘ, sf.ℂᶜ, sf.ℂᵉ, sf.ℂᴰ) == FT.((0.149, 0.201, 0.298, 0.388))
         @test closure.minimum_tke == FT(1e-6)
-        @test closure.minimum_shear_squared == FT(1e-10)
+        @test closure.shear.minimum_shear_squared == FT(1e-10)
         @test closure.negative_tke_damping_time_scale == FT(60)
-        @test isinf(closure.maximum_viscosity)
-        @test isinf(closure.maximum_tracer_diffusivity)
-        @test isinf(closure.maximum_tke_diffusivity)
+        # the diffusivities have no caps
+        @test !any(name -> occursin("maximum", string(name)), fieldnames(typeof(closure)))
+        @test_throws ArgumentError plain_closure(FT; maximum_viscosity = 100)
 
         # The neutral log layer: von Kármán constant, surface TKE, Prandtl number; and the
         # stratified steady state: the critical Richardson number
@@ -63,26 +66,24 @@ end
     end
 
     @testset "keyword arguments, promotion and float type" begin
-        closure = TKEBasedTurbulenceClosure(; mixing_length = GradientLimitedMixingLength(ℂˢ = 1),
+        closure = plain_closure(; mixing_length = GradientLimitedMixingLength(ℂˢ = 1),
                                               stability_functions = ConstantStabilityFunctions(ℂᵘ = 0.3, ℂᶜ = 0.3, ℂᵉ = 1, ℂᴰ = 1),
-                                              maximum_viscosity = 100,
                                               minimum_tke = 1e-8,
                                               minimum_shear_squared = 1e-12,
                                               negative_tke_damping_time_scale = 10minutes)
         @test closure.mixing_length.ℂˢ === FT(1)
         @test closure.stability_functions.ℂᵘ === FT(0.3)
         @test closure.stability_functions.ℂᵉ === FT(1)
-        @test closure.maximum_viscosity === FT(100)
         @test closure.minimum_tke === FT(1e-8)
-        @test closure.minimum_shear_squared === FT(1e-12)
+        @test closure.shear.minimum_shear_squared === FT(1e-12)
         @test closure.negative_tke_damping_time_scale === FT(600)
-        @test_throws ArgumentError TKEBasedTurbulenceClosure(FT; minimum_shear_squared = 0)
-        @test_throws ArgumentError TKEBasedTurbulenceClosure(FT; minimum_shear_squared = -1e-10)
+        @test_throws ArgumentError plain_closure(FT; minimum_shear_squared = 0)
+        @test_throws ArgumentError plain_closure(FT; minimum_shear_squared = -1e-10)
 
-        explicit = TKEBasedTurbulenceClosure(ExplicitTimeDiscretization())
+        explicit = plain_closure(ExplicitTimeDiscretization())
         @test time_discretization(explicit) isa ExplicitTimeDiscretization
 
-        closure32 = TKEBasedTurbulenceClosure(Float32; stability_functions = ConstantStabilityFunctions())
+        closure32 = plain_closure(Float32; stability_functions = ConstantStabilityFunctions())
         @test closure32.mixing_length isa GradientLimitedMixingLength{Float32}
         @test closure32.stability_functions isa ConstantStabilityFunctions{Float32}
         @test closure32.minimum_tke isa Float32
@@ -100,7 +101,7 @@ end
         @test occursin("ℂˢ", str)
         @test occursin("ConstantStabilityFunctions", str)
         @test occursin("MoistStaticStability", str)
-        @test occursin("DryStaticStability", sprint(show, TKEBasedTurbulenceClosure(static_stability = DryStaticStability())))
+        @test occursin("DryStaticStability", sprint(show, plain_closure(static_stability = DryStaticStability())))
         @test occursin("minimum_tke", str)
         @test occursin("minimum_shear_squared", str)
         @test occursin("ℂᴰ", sprint(show, ConstantStabilityFunctions()))
@@ -125,17 +126,33 @@ end
 
 column(field) = Array(interior(field, 1, 1, :))
 
-@testset "Calibrated defaults and split mixing length [$(FT)]" for FT in test_float_types()
+@testset "Defaults and split mixing length [$(FT)]" for FT in test_float_types()
     closure = TKEBasedTurbulenceClosure(FT)
     sf = closure.stability_functions
     @test adapt(identity, closure) === closure
     @test adapt(identity, closure.mixing_length) === closure.mixing_length
     @test adapt(identity, sf) === sf
     @test sf isa RationalStabilityFunction{FT}
+    @test isnothing(closure.subgrid_distribution)
+    @test closure.static_stability isa MoistStaticStability
     @test closure.mixing_length.ℂˢ === FT(0.7877315198717979)
     @test closure.mixing_length.ℂⁱ === FT(1.777871783491512)
-    @test closure.mixing_length.ℂˢ * (sf.ℂᵘ⁰^3 / sf.ℂᴰ⁰)^(1/4) ≈ 0.4 rtol=1e-6
-    @test sf.ℂᵘ⁰ / sf.ℂᶜ⁰ ≈ 0.7999974525668859
+    # The wall coefficient of the defaults is the neutral one of their stability functions
+    @test neutral_wall_length_coefficient(RationalStabilityFunction()) === 0.7877315198717979
+    changed = RationalStabilityFunction(; ℂᵘ⁰ = 0.12, ℂᴰ⁰ = 0.3)
+    @test neutral_wall_length_coefficient(changed) ≈ 0.4 * (0.3 / 0.12^3)^(1/4)
+    @test neutral_wall_length_coefficient(changed; von_karman_constant = 0.41) ≈ 0.41 * (0.3 / 0.12^3)^(1/4)
+
+    # Coefficients replaced by name, whichever component holds them
+    replaced = TKEBasedTurbulenceClosure(FT; ℂᵘ⁰ = 0.12, ℂⁱ = 1.2)
+    @test replaced == with_parameters(TKEBasedTurbulenceClosure(FT); ℂᵘ⁰ = FT(0.12), ℂⁱ = FT(1.2))
+    @test closure_parameters(replaced).ℂᵘ⁰ === FT(0.12)
+    @test replaced.mixing_length.ℂˢ === FT(0.7877315198717979)
+    shoc = SimplifiedHigherOrderClosure(FT; ℂᴾ = 1)
+    @test shoc == with_parameters(SimplifiedHigherOrderClosure(FT); ℂᴾ = FT(1))
+    @test shoc isa SimplifiedHigherOrderClosure
+    @test_throws ArgumentError TKEBasedTurbulenceClosure(FT; ℂ_not_a_coefficient = 1)
+
     @test GradientLimitedMixingLength(2).ℂⁱ == 2
     @test GradientLimitedMixingLength{FT}(2).ℂⁱ === FT(2)
     @test GradientLimitedMixingLength(ℂˢ=2, ℂⁱ=0.5).ℂⁱ === 0.5
@@ -146,7 +163,7 @@ column(field) = Array(interior(field, 1, 1, :))
         grid = RectilinearGrid(default_arch, FT; size=length(faces)-1, z=FT.(faces),
                               topology=(Flat, Flat, Bounded))
         ml = GradientLimitedMixingLength(ℂˢ=Cs, ℂⁱ=Ci)
-        closure = TKEBasedTurbulenceClosure(FT; mixing_length=ml, static_stability=DryStaticStability())
+        closure = plain_closure(FT; mixing_length=ml, static_stability=DryStaticStability())
         model = AtmosphereModel(grid; closure, advection=nothing)
         θ(z) = 300 + 0.01 * (min(z, 300) + max(z-700, 0))
         set!(model; θ)
@@ -171,6 +188,15 @@ column(field) = Array(interior(field, 1, 1, :))
         lengths = column(Field(KernelFunctionOperation{Center, Center, Center}(
             Breeze.TurbulenceClosures.mixing_lengthᶜᶜᶜ, grid, closure, e, model.closure_fields)))
         @test lengths ≈ Cs .* Array(znodes(grid, Center())) rtol=1e-5
+
+        # The mixing length functions take any object with `mixing_length` and `minimum_tke` as
+        # the closure and any named tuple with `ℓˢ`, `ℓˢᶜ` and `N²ℓ` as the closure fields: other closures
+        # reuse them (SimplifiedHigherOrderClosure with a GradientLimitedMixingLength).
+        context = (mixing_length = closure.mixing_length, minimum_tke = closure.minimum_tke)
+        fields = (ℓˢ = model.closure_fields.ℓˢ, ℓˢᶜ = model.closure_fields.ℓˢᶜ, N²ℓ = model.closure_fields.N²ℓ)
+        other_lengths = column(Field(KernelFunctionOperation{Center, Center, Center}(
+            Breeze.TurbulenceClosures.mixing_lengthᶜᶜᶜ, grid, context, e, fields)))
+        @test other_lengths == lengths
     end
 end
 
@@ -180,7 +206,7 @@ end
     Lz = 1000
     grid = RectilinearGrid(default_arch; size = Nz, z = (0, Lz), topology = (Flat, Flat, Bounded))
     zf = znodes(grid, Face())
-    closure = TKEBasedTurbulenceClosure(mixing_length = GradientLimitedMixingLength(),
+    closure = plain_closure(mixing_length = GradientLimitedMixingLength(),
                                         stability_functions = ConstantStabilityFunctions())
 
     @testset "the TKE tracer and the closure fields" begin
@@ -279,7 +305,7 @@ end
         Cᴺ = FT(0.76)
         legacy = ConstantStabilityFunctions(ℂᵘ = 0.196, ℂᶜ = 0.265, ℂᵉ = 0.392, ℂᴰ = 0.295)
         mixing_length, stability_functions = absorb_stratification_coefficient(Cᴺ, legacy)
-        mapped = TKEBasedTurbulenceClosure(; mixing_length, stability_functions)
+        mapped = plain_closure(; mixing_length, stability_functions)
         @test mapped.mixing_length.ℂˢ ≈ 1 / Cᴺ
         @test mapped.stability_functions.ℂᵘ * mapped.mixing_length.ℂˢ ≈ legacy.ℂᵘ
         @test mapped.stability_functions.ℂᴰ / mapped.mixing_length.ℂˢ ≈ legacy.ℂᴰ
@@ -377,7 +403,7 @@ end
         lengths = Dict()
         N² = nothing
         for (name, mixing_length) in (:local => LocalMinimumMixingLength(ℂˢ = ℂˢ), :integral => IntegralMixingLength(ℂˢ = ℂˢ), :envelope => GradientLimitedMixingLength(ℂˢ = ℂˢ))
-            model = AtmosphereModel(grid; closure = TKEBasedTurbulenceClosure(; mixing_length), advection = nothing)
+            model = AtmosphereModel(grid; closure = plain_closure(; mixing_length), advection = nothing)
             set!(model; θ = θᵢ)
             set_tke!(model, e₀)
             lengths[name] = column(diagnosed_mixing_length(model))
@@ -432,18 +458,7 @@ end
         ℓᵇ = [N²[k] > 0 ? sqrt(e₀) / sqrt(N²[k]) : Inf for k in eachindex(zf_stretched)]
         @test all(isapprox.(ℓ, brute_force_envelope(stretched, ℓᵇ, ℂˢ); rtol = 1e-6))
     end
-    @testset "diffusivity caps" begin
-        capped = TKEBasedTurbulenceClosure(maximum_viscosity = 1e-3, maximum_tracer_diffusivity = 2e-3,
-                                           maximum_tke_diffusivity = 3e-3)
-        model = AtmosphereModel(grid; closure = capped, advection = nothing)
-        set!(model; θ = 300)
-        set_tke!(model, FT(1))
-        @test maximum(column(model.closure_fields.Kᵘ)) ≈ 1e-3
-        @test maximum(column(model.closure_fields.Kᶜ)) ≈ 2e-3
-        @test maximum(column(model.closure_fields.Kᵉ)) ≈ 3e-3
-    end
-
-    @testset "a sheared, capped boundary layer stays finite and positive" begin
+    @testset "a sheared boundary layer under an inversion stays finite and positive" begin
         model = AtmosphereModel(grid; closure, advection = nothing)
         θᵢ(z) = 300 + 0.01 * max(0, z - 500)
         uᵢ(z) = 5 * min(1, z / 300)
@@ -474,7 +489,7 @@ end
         @test model.closure_fields.tupled_implicit_linear_coefficients.ρe === model.closure_fields.Lᵉ
         @test model.closure_fields.tupled_implicit_linear_coefficients.ρθ isa Oceananigans.Fields.ZeroField
 
-        # Neutral air, no buoyancy flux: Lᵉ = - Sᴰ √e / ℓ with ℓ = ℂˢ z at the cell centers
+        # Neutral air, no buoyancy flux: Lᵉ = - 𝕊ᴰ √e / ℓ with ℓ = ℂˢ z at the cell centers
         Lᵉ = column(model.closure_fields.Lᵉ)
         zc = znodes(grid, Center())
         ℂᴰ = closure.stability_functions.ℂᴰ
@@ -577,8 +592,7 @@ end
     @testset "dissipation decays TKE at the analytic rate" begin
         # No TKE diffusion, no wind, no stratification: each cell decays as ∂ₜe = -ℂᴰ e^{3/2}/ℓ
         # with ℓ = ℂˢ z, i.e. e(t) = (e₀^{-1/2} + ℂᴰ t / 2ℓ)^{-2}
-        undiffused = TKEBasedTurbulenceClosure(maximum_tke_diffusivity = 0,
-                                             stability_functions = ConstantStabilityFunctions())
+        undiffused = plain_closure(stability_functions = ConstantStabilityFunctions(ℂᵉ = 0))
         model = AtmosphereModel(grid; closure = undiffused, advection = nothing)
         e₀ = FT(1)
         set!(model; θ = 300)
@@ -603,12 +617,11 @@ end
 
     @testset "negative TKE is damped on the damping time scale" begin
         τ = FT(60)
-        # Without tracer diffusivity the buoyancy flux -Kᶜ N² vanishes exactly. Otherwise the
+        # Without tracer diffusivity (ℂᶜ = 0) the buoyancy flux -Kᶜ N² vanishes exactly. Otherwise the
         # rounding-level N² that the stages leave in a Float32 neutral column would add its
         # buoyancy sink rate -B⁻ / eᵐⁱⁿ, which applies below the minimum TKE, to the damping.
-        undiffused = TKEBasedTurbulenceClosure(mixing_length = GradientLimitedMixingLength(),
-                                               stability_functions = ConstantStabilityFunctions(),
-                                               maximum_tracer_diffusivity = 0)
+        undiffused = plain_closure(mixing_length = GradientLimitedMixingLength(),
+                                               stability_functions = ConstantStabilityFunctions(ℂᶜ = 0))
         model = AtmosphereModel(grid; closure = undiffused, advection = nothing)
         set!(model; θ = 300)
         set_tke!(model, FT(-0.1))
@@ -623,7 +636,7 @@ end
     end
 
     @testset "explicit time discretization" begin
-        explicit = TKEBasedTurbulenceClosure(ExplicitTimeDiscretization())
+        explicit = plain_closure(ExplicitTimeDiscretization())
         model = AtmosphereModel(grid; closure = explicit, advection = nothing)
         set!(model; θ = z -> 300 + 0.003z, u = z -> 5 * min(1, z / 300))
         set_tke!(model, FT(0.1))
@@ -660,14 +673,14 @@ using Breeze.TurbulenceClosures: static_stabilityᶜᶜᶠ
     interior_faces = 2:Nz
 
     @test isbits(MoistStaticStability())
-    moist = TKEBasedTurbulenceClosure(static_stability = MoistStaticStability())
+    moist = plain_closure(static_stability = MoistStaticStability())
     @test moist.static_stability isa MoistStaticStability
     @test occursin("MoistStaticStability", sprint(show, moist))
 
     # A model with saturation adjustment and its stored N² for a given static stability
     function stored_N²(static_stability, equilibrium; θ, qᵗ)
         microphysics = SaturationAdjustment(; equilibrium)
-        closure = TKEBasedTurbulenceClosure(; static_stability)
+        closure = plain_closure(; static_stability)
         model = AtmosphereModel(grid; closure, microphysics, advection = nothing)
         set!(model; θ, qᵗ)
         set_tke!(model, FT(0.1))
@@ -682,12 +695,12 @@ using Breeze.TurbulenceClosures: static_stabilityᶜᶜᶠ
         θ₀ = 288
         qᵗ₀ = 13e-3
         N²ᵈ, dry_model = stored_N²(DryStaticStability(), WarmPhaseEquilibrium(); θ = θ₀, qᵗ = qᵗ₀)
-        N²ˢ, moist_model = stored_N²(MoistStaticStability(), WarmPhaseEquilibrium(); θ = θ₀, qᵗ = qᵗ₀)
+        N²⁺, moist_model = stored_N²(MoistStaticStability(), WarmPhaseEquilibrium(); θ = θ₀, qᵗ = qᵗ₀)
 
         qˡ = column(moist_model.microphysical_fields.qˡ)
         @test all(qˡ .> 1e-4)
         @test all(N²ᵈ[interior_faces] .> 5e-5)
-        @test maximum(abs, N²ˢ[interior_faces]) < 0.1 * maximum(N²ᵈ[interior_faces])
+        @test maximum(abs, N²⁺[interior_faces]) < 0.1 * maximum(N²ᵈ[interior_faces])
     end
 
     @testset "the dry branch is selected where the air is subsaturated" begin
@@ -695,21 +708,21 @@ using Breeze.TurbulenceClosures: static_stabilityᶜᶜᶠ
         # interpolated state
         qᵗ(z) = ifelse(z < Lz / 2, 4e-3, 13e-3)
         N²ᵈ, _ = stored_N²(DryStaticStability(), WarmPhaseEquilibrium(); θ = 288, qᵗ)
-        N²ˢ, model = stored_N²(MoistStaticStability(), WarmPhaseEquilibrium(); θ = 288, qᵗ)
+        N²⁺, model = stored_N²(MoistStaticStability(), WarmPhaseEquilibrium(); θ = 288, qᵗ)
         qˡ = column(model.microphysical_fields.qˡ)
         k★ = Nz ÷ 2 + 1 # the first cloudy cell
         @test qˡ[k★-1] == 0
         @test qˡ[k★] > 0
 
         # Both centers subsaturated: exactly the dry value; both saturated: reduced stability
-        @test all(N²ˢ[2:k★-1] .== N²ᵈ[2:k★-1])
-        @test all(N²ˢ[k★+1:Nz] .< N²ᵈ[k★+1:Nz])
-        @test all(isfinite, N²ˢ)
+        @test all(N²⁺[2:k★-1] .== N²ᵈ[2:k★-1])
+        @test all(N²⁺[k★+1:Nz] .< N²ᵈ[k★+1:Nz])
+        @test all(isfinite, N²⁺)
 
         # The KernelFunctionOperation form of the same diagnostic agrees with the stored field
         op = KernelFunctionOperation{Center, Center, Face}(static_stabilityᶜᶜᶠ, grid, MoistStaticStability(),
                                                            buoyancy_force(model), buoyancy_tracers(model))
-        @test column(Field(op)) == N²ˢ
+        @test column(Field(op)) == N²⁺
     end
 
     @testset "mixed phase" begin
@@ -718,12 +731,12 @@ using Breeze.TurbulenceClosures: static_stabilityᶜᶜᶠ
         # saturated adiabat, much less stable than the dry value
         equilibrium = MixedPhaseEquilibrium()
         N²ᵈ, _ = stored_N²(DryStaticStability(), equilibrium; θ = 250, qᵗ = 1.5e-3)
-        N²ˢ, model = stored_N²(MoistStaticStability(), equilibrium; θ = 250, qᵗ = 1.5e-3)
+        N²⁺, model = stored_N²(MoistStaticStability(), equilibrium; θ = 250, qᵗ = 1.5e-3)
         qⁱ = column(model.microphysical_fields.qⁱ)
         @test all(qⁱ .> 0)
-        @test all(isfinite, N²ˢ)
+        @test all(isfinite, N²⁺)
         @test all(N²ᵈ[interior_faces] .> 0)
-        @test maximum(abs, N²ˢ[interior_faces]) < 0.2 * maximum(N²ᵈ[interior_faces])
+        @test maximum(abs, N²⁺[interior_faces]) < 0.2 * maximum(N²ᵈ[interior_faces])
     end
 end
 
@@ -750,19 +763,19 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
 
     Riᶠ(model) = column(Field(KernelFunctionOperation{Center, Center, Face}(Riᶜᶜᶠ, grid, model.closure,
                                                                            model.velocities,
-                                                                           model.closure_fields.N²)))
+                                                                           model.closure_fields.N², nothing, nothing)))
 
     @testset "a windless column with stable and unstable layers stays finite" begin
         # No shear, so Ri = N² / S²ᵐⁱⁿ at every interface, large and finite, and the sign changes
         # at mid-depth. At the cell center there Ri is formed from the reconstructed N² and S².
-        closure = TKEBasedTurbulenceClosure()
+        closure = plain_closure(stability_functions = RationalStabilityFunction())
         sf = closure.stability_functions
         model = AtmosphereModel(grid; closure, advection = nothing)
         θᵢ(z) = 300 - 0.005 * min(z, Lz / 2) + 0.01 * max(0, z - Lz / 2)
         set!(model; θ = θᵢ)
         set_tke!(model, FT(0.5))
 
-        Ri = column(Field(KernelFunctionOperation{Center, Center, Face}(Riᶜᶜᶠ, grid, model.closure, model.velocities, model.closure_fields.N²)))
+        Ri = column(Field(KernelFunctionOperation{Center, Center, Face}(Riᶜᶜᶠ, grid, model.closure, model.velocities, model.closure_fields.N², nothing, nothing)))
         @test all(isfinite, Ri[interior_faces])
         @test all(abs.(Ri[interior_faces]) .> 1e4 * max(sf.Ri⁻, sf.Ri⁺))
         @test any(Ri[interior_faces] .< 0) && any(Ri[interior_faces] .> 0)
@@ -782,7 +795,7 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
     end
 
     @testset "with the moist static stability" begin
-        closure = TKEBasedTurbulenceClosure(; static_stability = MoistStaticStability())
+        closure = plain_closure(; static_stability = MoistStaticStability(), stability_functions = RationalStabilityFunction())
         microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium())
         model = AtmosphereModel(grid; closure, microphysics, advection = nothing)
         set!(model; θ = 288, qᵗ = z -> ifelse(z < Lz / 2, 4e-3, 13e-3), u = z -> 0.005 * z)
@@ -812,12 +825,12 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
         @test mixed.Ri⁺ === FT(2)
         @test mixed.ℂᵘ⁰ === FT(0.15439310625401925)
 
-        closure = TKEBasedTurbulenceClosure(stability_functions = RationalStabilityFunction())
+        closure = plain_closure(stability_functions = RationalStabilityFunction())
         @test closure.stability_functions isa RationalStabilityFunction{FT}
         @test isbits(closure)
-        closure32 = TKEBasedTurbulenceClosure(Float32; stability_functions = RationalStabilityFunction())
+        closure32 = plain_closure(Float32; stability_functions = RationalStabilityFunction())
         @test closure32.stability_functions isa RationalStabilityFunction{Float32}
-        closure64 = TKEBasedTurbulenceClosure(Float64; stability_functions = RationalStabilityFunction())
+        closure64 = plain_closure(Float64; stability_functions = RationalStabilityFunction())
         @test closure64.stability_functions isa RationalStabilityFunction{Float64}
 
         str = sprint(show, closure)
@@ -885,9 +898,9 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
     end
 
     @testset "the shear floor makes the Richardson number continuous" begin
-        closure = TKEBasedTurbulenceClosure(FT)
+        closure = plain_closure(FT; stability_functions = RationalStabilityFunction())
         sf = closure.stability_functions
-        S²ᵐⁱⁿ = closure.minimum_shear_squared
+        S²ᵐⁱⁿ = closure.shear.minimum_shear_squared
         functions = (momentum_stability_function, tracer_stability_function,
                      tke_stability_function, dissipation_stability_function)
         endpoints = ((sf.ℂᵘ⁻, sf.ℂᵘ⁰, sf.ℂᵘ⁺), (sf.ℂᶜ⁻, sf.ℂᶜ⁰, sf.ℂᶜ⁺),
@@ -950,7 +963,7 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
         # Uniform wind, so S² = 0 at every interface. One-ulp changes of ρθ at alternate levels give
         # N² of either sign at the rounding level, which Ri = N² / (S² + S²ᵐⁱⁿ) maps to nearly
         # neutral, where N² / S² sent every interface to the stable or the unstable limit
-        closure = TKEBasedTurbulenceClosure()
+        closure = plain_closure(stability_functions = RationalStabilityFunction())
         function closure_fields(perturb)
             model = AtmosphereModel(grid; closure, advection = nothing)
             set!(model; θ = 300, u = 5)
@@ -998,7 +1011,7 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
         θᵢ(z) = 300 + 0.01z
         uᵢ(z) = 0.02z
         fields = map((ConstantStabilityFunctions(; constants...), rational)) do stability_functions
-            closure = TKEBasedTurbulenceClosure(; stability_functions)
+            closure = plain_closure(; stability_functions)
             model = AtmosphereModel(grid; closure, advection = nothing)
             set!(model; θ = θᵢ, u = uᵢ)
             set_tke!(model, FT(0.5))
@@ -1013,14 +1026,14 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
 
     @testset "in a model: neutral, stable and unstable columns" begin
         sf = RationalStabilityFunction()
-        closure = TKEBasedTurbulenceClosure(; mixing_length = GradientLimitedMixingLength(ℂˢ = 1.131),
+        closure = plain_closure(; mixing_length = GradientLimitedMixingLength(ℂˢ = 1.131),
                                               stability_functions = sf)
         ℂˢ = closure.mixing_length.ℂˢ
         e₀ = FT(0.5)
         model = AtmosphereModel(grid; closure, advection = nothing)
 
         # Neutral shear: Ri = 0, so the neutral endpoints exactly, with no plateau needed to get
-        # them, and the dissipation ℂᴰ⁰ √e / (ℂˢ z) — Sᴰ multiplies ε, it does not divide it
+        # them, and the dissipation ℂᴰ⁰ √e / (ℂˢ z) — 𝕊ᴰ multiplies ε, it does not divide it
         set!(model; θ = 300, u = z -> 0.01 * z)
         set_tke!(model, e₀)
         Kᵘ = column(model.closure_fields.Kᵘ)
@@ -1067,7 +1080,7 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
         # No shear, so Ri = N² / S²ᵐⁱⁿ at every interface, finite but far beyond both transition
         # scales: the rational functions are within O(Ri± / |Ri|) of their asymptotes there
         sf = RationalStabilityFunction()
-        closure = TKEBasedTurbulenceClosure(stability_functions = sf)
+        closure = plain_closure(stability_functions = sf)
         model = AtmosphereModel(grid; closure, advection = nothing)
         θᵢ(z) = 300 - 0.005 * min(z, Lz / 2) + 0.01 * max(0, z - Lz / 2)
         set!(model; θ = θᵢ)
@@ -1103,7 +1116,7 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
     end
 
     @testset "with the moist static stability" begin
-        closure = TKEBasedTurbulenceClosure(stability_functions = RationalStabilityFunction(),
+        closure = plain_closure(stability_functions = RationalStabilityFunction(),
                                             static_stability = MoistStaticStability())
         microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium())
         model = AtmosphereModel(grid; closure, microphysics, advection = nothing)

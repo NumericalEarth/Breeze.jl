@@ -3,20 +3,25 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans: prognostic_fields, fields
 using Oceananigans.TimeSteppers:
     AbstractTimeStepper,
+    next_time,
     tick_stage!,
     update_state!,
     compute_flux_bc_tendencies!,
     step_lagrangian_particles!,
     implicit_step!
 
-using Breeze.AtmosphereModels: AtmosphereModel, compute_pressure_correction!, make_pressure_correction!,
+using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, compute_pressure_correction!, make_pressure_correction!,
                                 microphysics_model_update!, end_of_microphysics_update!, field_advection_scheme,
                                 compute_closure_tendencies!,
                                 closure_scalar_index, skip_vertical_diffusion,
                                 implicit_advection_density, implicit_advection_velocities,
                                 implicit_step_scheme, implicit_sedimentation_step!,
-                                thermodynamic_density_name, implicit_dynamics_step!
+                                thermodynamic_density_name,
+                                closure_before_stage_combination!, closure_before_implicit_solve!,
+                                closure_before_thermodynamic_solve!, closure_after_implicit_solves!,
+                                closure_after_first_solves!, implicit_dynamics_step!
 using Oceananigans.Fields: Field
+
 using Oceananigans.Utils: launch!, time_difference_in_seconds, KernelParameters
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 
@@ -64,6 +69,13 @@ struct SSPRungeKutta3{FT, U0, TG, TI, R} <: AbstractTimeStepper
     implicit_solver :: TI
     rounding :: R
 end
+
+# The stage updates every prognostic explicitly, then solves the closure's prognostics that ask to come first, then
+# momentum and the tracers in the order of the prognostic fields, the thermodynamic variable last
+AtmosphereModels.closure_prognostics_solved_first(::AtmosphereModel{<:Any, <:Any, <:Any, <:SSPRungeKutta3}) = true
+
+# A Shu-Osher stage u^(m) = (1 - α) u^(0) + α (u^(m-1) + Δt G) sits at cₘ = αₘ (cₘ₋₁ + 1)
+AtmosphereModels.stage_abscissae(ts::SSPRungeKutta3) = (ts.α¹, ts.α² * (ts.α¹ + 1))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -155,6 +167,8 @@ function launch_ssp_rk3_substep!(model, Δt, α)
     thermodynamic_name = thermodynamic_density_name(model.formulation)
     rounding = model.timestepper.rounding
 
+    closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, α)
+
     # The stage starts from the present surface pressure (on a pressure-level grid, see
     # `layer_mass_scalar_stages.jl`; nothing otherwise)
     store_previous_surface_pressure!(grid)
@@ -164,16 +178,29 @@ function launch_ssp_rk3_substep!(model, Δt, α)
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
         scalar = Val(name ∈ scalar_names)
         launch_scalar_ssp_rk3_substep!(grid, scalar, rounding, arch, u, u⁰, G, kernel_Δt, α, key)
+    end
 
+    # The closure's prognostics that ask for it are solved first, so that the diffusivities of the other solves can be
+    # those of the solved closure prognostics
+    for (name, u) in zip(names, prognostic)
+        AtmosphereModels.solved_before_other_variables(model.closure, name) || continue
+        closure_before_implicit_solve!(model.closure_fields, model.closure, model, name)
+        implicit_stage_step!(model, name, u, α * Δt)
+    end
+    closure_after_first_solves!(model.closure_fields, model.closure, model, α * Δt)
+
+    for (name, u) in zip(names, prognostic)
         # Dynamics-specific prognostics (the compressible dry density, the kinematic driver's
         # density) are advanced explicitly and have no diffusivity to apply; momentum and every
         # scalar take the solve, momentum with `field_index = nothing` (viscosity) and the
         # scalars with their position in the closure's scalar names (see `closure_scalar_index`).
         skip_vertical_diffusion(model, name) && continue
+        AtmosphereModels.solved_before_other_variables(model.closure, name) && continue
 
-        # The thermodynamic variable's solve waits for the tracers' solves (see below).
+        # The thermodynamic variable's solve waits for the tracers' solves (see below)
         name === thermodynamic_name && continue
 
+        closure_before_implicit_solve!(model.closure_fields, model.closure, model, name)
         implicit_stage_step!(model, name, u, α * Δt)
     end
 
@@ -182,7 +209,9 @@ function launch_ssp_rk3_substep!(model, Δt, α)
     # variable, so the moved content takes the same transport and diffusion as the rest of the
     # field (see `implicit_sedimentation_step!`).
     isnothing(model.timestepper.implicit_solver) || implicit_sedimentation_step!(model, α * Δt, model.velocities)
+    closure_before_thermodynamic_solve!(model.closure_fields, model.closure, model, α * Δt)
     implicit_stage_step!(model, thermodynamic_name, prognostic[thermodynamic_name], α * Δt)
+    closure_after_implicit_solves!(model.closure_fields, model.closure, model, α * Δt)
 
     return nothing
 end
@@ -312,16 +341,12 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     α² = ts.α²
     α³ = ts.α³
 
-    # Stage abscissae: a Shu-Osher stage u^(m) = (1 - α) u^(0) + α (u^(m-1) + Δt G) has
-    # Butcher row sum cₘ = αₘ (cₘ₋₁ + 1), so u^(1) sits at tⁿ + Δt but u^(2) sits at
-    # tⁿ + Δt/2. Evaluating G(u^(2)) at tⁿ + Δt instead breaks the order conditions
-    # (Σbᵢcᵢ = 5/6 ≠ 1/2) and leaves `clock.stage` stuck at 2, so per-stage work keyed on
-    # `(iteration, stage)`, such as the filtered surface state, skips the third stage.
-    c¹ = α¹              # = 1
-    c² = α² * (c¹ + 1)   # = 1/2
+    # u^(1) sits at tⁿ + Δt but u^(2) at tⁿ + Δt/2; evaluating G(u^(2)) at tⁿ + Δt breaks third order
+    c¹, c² = AtmosphereModels.stage_abscissae(ts)  # = 1, 1/2
 
-    # Compute the next time step a priori to reduce floating point error accumulation
-    tⁿ⁺¹ = model.clock.time + Δt
+    # Compute the next time a priori to reduce floating point error accumulation; `next_time`
+    # also serves a calendar clock, whose `time` cannot take a `Δt` in seconds directly.
+    tⁿ⁺¹ = next_time(model.clock, Δt)
 
     # Store u^(0) for use in stages 2 and 3
     store_initial_state!(model)
@@ -353,7 +378,7 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
 
     # Back to tⁿ + Δt/2, the abscissa of u^(2); `corrected_Δt` below restores the Δt/2.
     tick_stage!(model.clock, (c² - c¹) * Δt)
-    update_state!(model, callbacks; compute_tendencies = true)
+    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
 
     #
     # Third stage: u^(3) = 1/3 u^(0) + 2/3 (u^(2) + Δt * G(u^(2)))
@@ -373,7 +398,7 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
     implicit_dynamics_step!(model.dynamics, model, Δt)
 
-    update_state!(model, callbacks; compute_tendencies = true)
+    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
 
     # Apply the operator-split microphysics update exactly once per step, on the post-RK
     # state just refreshed by `update_state!`. A no-op for tendency-interface schemes.

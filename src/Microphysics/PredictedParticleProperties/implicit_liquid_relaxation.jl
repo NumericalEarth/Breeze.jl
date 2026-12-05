@@ -7,12 +7,16 @@
 # cloud (`c̃ = c⁰ + Δt Gᵒ`, see `AtmosphereModels.stage_remainder`), instead of being capped by
 # the vapor excess over `sink_limiting_timescale`:
 #
-#   * cloud liquid relaxes toward its equilibrium condensate (`liquid_equilibrium_condensate`)
-#     at the droplets' vapor relaxation rate `εˡ`. With `ξˡ` the psychrometric correction, the
-#     saturation excess of total water `s̄ = qᵛ - qᵛ⁺ˡ + ξˡ qᶜˡ` is unchanged by condensation,
-#     the vapor excess of a cloud `c` is `s̄ - ξˡ c`, and the cloud grows at
-#     `εˡ (s̄ - ξˡ c) / ξˡ = εˡ (s̄ / ξˡ - c)`: a relaxation toward `s̄ / ξˡ` at rate `εˡ`;
-#   * rain condenses and evaporates on the vapor excess `s̄ - ξˡ c̃` at its rate `εʳ`.
+#   * cloud and rain see the vapor excess that the stage starts from, divided by the
+#     psychrometric correction ξˡ. It is the vapor excess of the thermodynamic rate state with
+#     the vapor that the stage starts with above that state returned to it, with its latent heat
+#     (`ξˡ Δqᵛ`): where the stages of a step all start from the step start, the rate state of a
+#     later stage has already been brought toward saturation by an earlier one, and its vapor
+#     excess alone would add almost nothing to the cloud the stage starts from. Cloud also sees
+#     the subgrid condensation correlation Γ;
+#   * their relaxation coefficients are evaluated at that same state. Cloud can evaporate
+#     at most the stage remainder c̃, so its target is max(0, max(0, c̃) + (qᵛ - qᵛ⁺ˡ + Γ) / ξˡ),
+#     which is non-negative where transport leaves a negative remainder too.
 #
 # Cloud and rain draw on one vapor excess, so they are relaxed together
 # (`AtmosphereModels.shared_excess_relaxation_rates`): the excess decays as
@@ -27,8 +31,9 @@
 # rates are (`compute_p3_process_rates`): that budget would cap them again.
 #
 # Activation relaxes the droplet number toward the activated number over the activation time
-# scale in the same way, with the seed mass of the activated droplets. Its target is capped by
-# the aerosol available, so it asks for no more than the reservoir holds.
+# scale, with the seed mass of the activated droplets, as a third channel of the same relaxation:
+# its share of the decaying excess is ωᵃ / (εˡ + εʳ + ωᵃ). Its target is capped by the aerosol
+# available, so it asks for no more than the reservoir holds.
 #
 # Ice deposition, the liquid coating of ice and ice nucleation are left to the explicit rates and
 # their caps in `limit_ice_vapor_rates`. Where ice shares the vapor, the liquid and ice exchange
@@ -44,20 +49,68 @@ What the coming stage starts from for the implicit liquid relaxation: the stage 
 and the cloud liquid mass `qᶜˡ` and number `nᶜˡ` per unit mass that the stage start and every
 other tendency leave. `active` is false before the first time step, when the stage interval is
 not known; the explicit rates are used then.
+
+`Δqᵛ` is the vapor per unit mass that the stage starts with above that of the state the rates
+are evaluated at, which is zero where the stage starts from that state. `qʳ` and `qʷⁱ` are the
+rain and the liquid coating of ice that the stage start and every other tendency leave, which
+bound what the stage can evaporate of them where the ice-phase caps project that evaporation.
+`Gᵛ` is the tendency of the vapor per unit mass accumulated so far (transport and every other
+tendency but the microphysics'): the vapor available to the stage is that of its start plus
+`Δt Gᵛ`, which bounds what condensation and activation remove over the stage.
 """
 struct LiquidRelaxationStage{FT, B}
     Δt :: FT
     qᶜˡ :: FT
     nᶜˡ :: FT
     active :: B
+    Δqᵛ :: FT
+    qʳ :: FT
+    qʷⁱ :: FT
+    Gᵛ :: FT
 end
+
+# A stage that starts from the state the rates see, with no other vapor tendency and with rain
+# and coating that do not bound their evaporation (single-cell tests).
+LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active) =
+    LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, zero(Δt), convert(typeof(Δt), Inf), convert(typeof(Δt), Inf), zero(Δt))
+
+# A stage with the vapor offset, rain and coating of a stage and no other vapor tendency
+LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ) =
+    LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ, zero(Δt))
 
 # A stage that is already evaluated (single-cell tests). The grid kernel passes one that reads
 # the tendencies where the relaxation needs them; see `GridLiquidRelaxationStage`.
 @inline liquid_relaxation_stage(stage::LiquidRelaxationStage, aerosol, ρ) = stage
+@inline liquid_relaxation_stage(::Nothing, aerosol, ρ) = nothing
+
+# What the ice-phase limits (`limit_ice_vapor_rates`) need of the stage to project the vapor it
+# leaves: the vapor the stage starts with above the rate state, the vapor tendency of every other
+# process, and the rain and the liquid coating of ice that the stage leaves to evaporate. The evaporation rates of
+# both can ask for more, and are limited to that afterwards (`p3_sink_fractions`). Without a
+# stage the projection starts from the rate state and both are budgeted afterwards.
+@inline stage_vapor_offset(::Nothing, FT) = zero(FT)
+@inline stage_vapor_offset(stage::LiquidRelaxationStage, FT) = ifelse(stage.active, stage.Δqᵛ, zero(FT))
+
+# The vapor relaxation coefficient of dry ice with which deposition is relaxed implicitly over the
+# stage (`limit_ice_vapor_rates`): zero, which keeps the explicit rate, without a stage
+@inline stage_ice_relaxation(::Nothing, εⁱ) = zero(εⁱ)
+@inline stage_ice_relaxation(stage::LiquidRelaxationStage, εⁱ) = ifelse(stage.active, εⁱ, zero(εⁱ))
+
+@inline stage_vapor_tendency(::Nothing, FT) = zero(FT)
+@inline stage_vapor_tendency(stage::LiquidRelaxationStage, FT) = ifelse(stage.active, stage.Gᵛ, zero(FT))
+
+@inline stage_rain(::Nothing, FT) = convert(FT, Inf)
+@inline stage_rain(stage::LiquidRelaxationStage, FT) = ifelse(stage.active, max(0, stage.qʳ), convert(FT, Inf))
+
+@inline stage_coating(::Nothing, FT) = convert(FT, Inf)
+@inline stage_coating(stage::LiquidRelaxationStage, FT) =
+    ifelse(stage.active, max(0, stage.qʷⁱ), convert(FT, Inf))
 
 # Whether the liquid vapor exchange is relaxed implicitly over the coming stage: not for the
 # gridless rates, and not before the first time step.
+@inline liquid_interval(::Nothing, fallback) = fallback
+@inline liquid_interval(stage::LiquidRelaxationStage, fallback) = ifelse(stage.active, stage.Δt, fallback)
+
 @inline liquid_relaxation_is_active(::Nothing) = false
 @inline liquid_relaxation_is_active(stage::LiquidRelaxationStage) = stage.active
 
@@ -84,8 +137,9 @@ so the relaxation keeps its bounds.
 # replace where the stage interval is known; the liquid coating of ice keeps the explicit rates.
 # `cloud_relaxation` and `rain_relaxation` are the relaxation coefficients that the coupled
 # explicit rates were built with (`coupled_saturation_adjustment_rates`), at the same state.
-@inline function implicit_liquid_vapor_rates(liquid_stage, liquid_rates, p3, ρ, ℳ, state, constants,
-                                             cloud_water_adjustment, cloud_relaxation, rain_relaxation, Γ)
+@inline function implicit_liquid_vapor_rates(stage, liquid_rates, p3, ρ, ℳ, state, constants,
+                                             cloud_water_adjustment, cloud_relaxation, rain_relaxation, Γ,
+                                             distribution = nothing)
     FT = typeof(ρ)
     parameters = p3.process_rates
     τ = parameters.sink_limiting_timescale
@@ -94,53 +148,122 @@ so the relaxation keeps its bounds.
     qᵛ⁺ˡ = state.qᵛ⁺ˡ
 
     # The psychrometric correction of the coupled explicit rates, evaluated at the same state.
-    Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
-    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
+    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
 
-    # The saturation excess of total water and the cloud's equilibrium condensate. No model of
-    # condensation is attached to P3 here, so the hook is called with `nothing`.
-    vapor_excess = qᵛ - qᵛ⁺ˡ
-    saturation_excess = vapor_excess + ξˡ * max(0, ℳ.qᶜˡ)
-    equilibrium_condensate = liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ)
-
+    # The vapor excess that the stage starts from. The cloud below is what the stage start
+    # leaves, so the vapor and the heat must refer to that start too: the vapor that the stage
+    # starts with above the rate state is returned to the rate state with its latent heat, which
+    # raises the vapor excess by `ξˡ Δqᵛ`. It is exact where phase changes of liquid alone
+    # separate the two states. Vapor that transport moved between them is weighted likewise,
+    # and deposition by the latent heat of vaporization, for want of the heat the stage starts
+    # from; TODO: diagnose the thermodynamic state of the stage start instead. The cloud's
+    # equilibrium condensate is that of the subgrid distribution where the `condensation`
+    # option supplies Γ.
+    vapor_excess = qᵛ - qᵛ⁺ˡ + ξˡ * stage.Δqᵛ
     # Tiny cloud in subsaturated air evaporates no slower than over `sink_limiting_timescale`
     subsaturated = vapor_excess / max(qᵛ⁺ˡ, FT(parameters.floors.divisor)) <
                    -parameters.subsaturation_evaporation_threshold
     tiny_cloud = subsaturated & (ℳ.qᶜˡ < parameters.tiny_mass_evaporation_threshold) & (ℳ.qᶜˡ > 0)
     cloud_relaxation = ifelse(tiny_cloud, max(cloud_relaxation, 1 / τ), cloud_relaxation)
 
-    # Read the stage here, where it is first needed, rather than carrying it through the rates.
     # With a prognostic vapor excess the rates see a state whose cloud is shifted by
     # `cloud_water_adjustment` to align the vapor excess with the prognostic one (`ℳ` and `state`
     # are that state), and the alignment is applied as its own rate. The cloud the stage leaves
     # is shifted likewise, so the relaxation is driven by the aligned vapor excess, as the
     # explicit rates are, and does not also carry out the alignment.
-    stage = liquid_relaxation_stage(liquid_stage, p3.aerosol, ρ)
     Δt = stage.Δt
     c̃ = stage.qᶜˡ + cloud_water_adjustment
-    cloud_excess = equilibrium_condensate - c̃
-    rain_excess = saturation_excess / ξˡ - c̃
-    cloud_rate, rain_rate = AM.shared_excess_relaxation_rates((cloud_excess, rain_excess),
-                                                              (cloud_relaxation, rain_relaxation), Δt)
+    # Transported cloud changes the available donor. Only a vapor deficit at the
+    # thermodynamic rate state drives evaporation. A negative remainder is not a donor: the
+    # target is that of no cloud, and the cloud relaxes toward it from the remainder itself,
+    # so the deficit is refilled from vapor.
+    rain_excess = vapor_excess / ξˡ
+    saturation_excess = vapor_excess + ξˡ * max(0, c̃)
+    cloud_excess = liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ) - c̃
+    # Activation relaxes toward its own target (`implicit_cloud_droplet_activation`) at its own
+    # rate ωᵃ, drawing on the same vapor excess as cloud growth and rain: activation, cloud and
+    # rain are channels of one backward-Euler relaxation of the vapor, which decays over the
+    # stage as x⁺ = x / (1 + Δt (εᶜˡ + εʳ + ωᵃ)). Each channel takes ωᵢ xᵢ / (1 + Δt Σω) of its own
+    # excess, so that together they do not carry the vapor past saturation for any stage interval.
+    # Activation alone over the stage is ωᵃ xᵃ / (1 + Δt ωᵃ); the shared decay replaces its
+    # denominator. A channel that does not act (no supersaturation, or no seed to add) does not
+    # slow the others.
+    #
+    # Activation sees the vapor of the explicit rates (`p3_activation_vapor`): with a subgrid
+    # distribution, the mean vapor excess of the part of the cell above its threshold; with
+    # `CloudCondensationOnly`, prescribed-number droplets are seeded at the vapor that cloud liquid
+    # sees, qᵛ + Γ. Without cloud the droplets' relaxation rate is zero, so this seed is what
+    # starts cloud in a cell whose subgrid distribution is saturated and whose grid mean is not.
+    # The grid-mean vapor it sees is that of the stage start, qᵛ⁺ˡ + vapor_excess. Activation is
+    # then a channel of the activating part of the cell, which relaxes the grid-mean vapor at its
+    # rate times the fraction of the cell it covers.
+    #
+    # The droplets that activation seeds grow over the same stage: the cloud channel relaxes at
+    # the coefficient of the droplets the stage leaves, its cloud and the seeds, not at that of
+    # the rate state, which has none where the stage starts cloud. Otherwise a seeded cell waits
+    # a stage before it grows, a lag that grows with the number of stages. The seeds depend on
+    # the shared decay in turn; one pass of the coupled step evaluates the coefficient at the
+    # seeds of the decay without them.
+    activating = p3_activation_vapor(p3, Γ, qᵛ⁺ˡ + vapor_excess, qᵛ⁺ˡ, distribution)
+    activation = implicit_cloud_droplet_activation(p3.aerosol, p3, Δt, c̃, stage.nᶜˡ, ℳ,
+                                                   activating.qᵛ, qᵛ⁺ˡ, ξˡ, T, ρ)
+    ωᵃ = ifelse(activation.mass > 0, activation.relaxation, zero(FT))
+    activation_share = activating.fraction * (1 + Δt * ωᵃ) /
+                       (1 + Δt * (cloud_relaxation + rain_relaxation + activating.fraction * ωᵃ))
+    cloud_relaxation = seeded_cloud_relaxation(p3, cloud_relaxation, activation, activation_share,
+                                               c̃, stage.nᶜˡ, Δt, ρ, state.Dᵛ)
+    shared_decay = 1 + Δt * (cloud_relaxation + rain_relaxation + activating.fraction * ωᵃ)
+    cloud_rate = cloud_relaxation * cloud_excess / shared_decay
+    rain_rate = rain_relaxation * rain_excess / shared_decay
+    activation_share = activating.fraction * (1 + Δt * ωᵃ) / shared_decay
+    activation = (; mass = activation.mass * activation_share, number = activation.number * activation_share)
 
     # Tiny rain in subsaturated air: the backstop of the explicit rates (no target)
     tiny_rain = subsaturated & (ℳ.qʳ < parameters.tiny_mass_evaporation_threshold)
     rain_cond = ifelse(tiny_rain, zero(FT), max(0, rain_rate))
     rain_evap = ifelse(tiny_rain, max(0, ℳ.qʳ) / τ, max(0, -rain_rate))
 
-    activation = implicit_cloud_droplet_activation(p3.aerosol, p3, Δt, c̃, stage.nᶜˡ, ℳ,
-                                                   qᵛ, qᵛ⁺ˡ, ξˡ, T, ρ)
+    # Diffusional growth and the seed mass of activation draw on one vapor: the vapor the stage
+    # starts with plus what every other tendency adds or removes over the stage, `Δt Gᵛ`. Where
+    # they ask for more of it together, they are scaled together, so that the vapor stays
+    # non-negative. It is the only limit: the shared relaxation above already keeps them from
+    # passing saturation, and growth and activation may still remove vapor where the grid mean is
+    # subsaturated (growth on the subgrid correlation Γ, the refill of a negative cloud
+    # remainder, the seed of activation). The seed mass and the number take the same fraction,
+    # which keeps the size of the activated droplets.
+    available_vapor = max(0, qᵛ + stage.Δqᵛ + Δt * stage.Gᵛ)
+    growth = max(0, cloud_rate) + rain_cond
+    shared_fraction = sink_limiting_factor(growth + activation.mass, available_vapor, Δt)
+    cloud_rate = ifelse(cloud_rate > 0, shared_fraction * cloud_rate, cloud_rate)
+    rain_cond = shared_fraction * rain_cond
 
     a = stage.active
     return (; cond = ifelse(a, cloud_rate, liquid_rates.cond),
-            ccn_activation_mass = ifelse(a, activation.mass, liquid_rates.ccn_activation_mass),
-            ccn_activation_number = ifelse(a, activation.number, liquid_rates.ccn_activation_number),
+            ccn_activation_mass = ifelse(a, shared_fraction * activation.mass, liquid_rates.ccn_activation_mass),
+            ccn_activation_number = ifelse(a, shared_fraction * activation.number, liquid_rates.ccn_activation_number),
             rain_cond = ifelse(a, rain_cond, liquid_rates.rain_cond),
             rain_evap = ifelse(a, rain_evap, liquid_rates.rain_evap),
             coat_cond = liquid_rates.coat_cond,
             coat_evap = liquid_rates.coat_evap)
 end
+
+# The vapor relaxation coefficient of the cloud droplets that the stage leaves where activation
+# seeds them: its cloud `c̃` and number `ñ` with the seed mass and number of `activation` over
+# `Δt` (the share `activation_share` of it that the shared decay leaves), and the prescribed
+# number where the number is not prognostic. Where activation seeds nothing, the coefficient of
+# the rate state, `cloud_relaxation`.
+@inline function seeded_cloud_relaxation(p3, cloud_relaxation, activation, activation_share, c̃, ñ, Δt, ρ, Dᵛ)
+    seeded = activation.mass > 0
+    qᶜˡ = max(0, c̃) + Δt * activation_share * activation.mass
+    nᶜˡ = seeded_cloud_number(p3.aerosol, p3, max(0, ñ) + Δt * activation_share * activation.number, ρ)
+    dsd = diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+    seeded_relaxation = cloud_vapor_relaxation_coefficient(p3, qᶜˡ, ρ, Dᵛ, dsd.μᶜˡ, dsd.λᶜˡ, dsd.nᶜˡ)
+    return ifelse(seeded, max(cloud_relaxation, seeded_relaxation), cloud_relaxation)
+end
+
+@inline seeded_cloud_number(::Nothing, p3, n, ρ) = p3.cloud.number_concentration / ρ
+@inline seeded_cloud_number(aerosol, p3, n, ρ) = n
 
 #####
 ##### Implicit activation
@@ -159,7 +282,7 @@ end
     mass = max(0, AM.implicit_relaxation_rate(c̃, target, 1 / τ, Δt))
     S = (qᵛ - qᵛ⁺ˡ) / max(qᵛ⁺ˡ, parameters.floors.saturation_mass_fraction)
     supersaturated = S > parameters.activation_supersaturation_threshold
-    return (; mass = ifelse(supersaturated, mass, zero(FT)), number = zero(FT))
+    return (; mass = ifelse(supersaturated, mass, zero(FT)), number = zero(FT), relaxation = 1 / τ)
 end
 
 @inline activation_pool(aerosol::AerosolActivation{<:Any, false}, nᵃ) = sum_aerosol_number(aerosol)
@@ -177,5 +300,5 @@ end
     seed_mass = 4 * FT(π) / 3 * aerosol.liquid_water_density * aerosol.activated_droplet_radius^3
     supersaturated = S > aerosol.activation_supersaturation_threshold
     number = ifelse(supersaturated, number, zero(FT))
-    return (; mass = number * seed_mass, number)
+    return (; mass = number * seed_mass, number, relaxation = 1 / aerosol.activation_timescale)
 end

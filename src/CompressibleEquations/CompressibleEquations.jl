@@ -50,14 +50,16 @@ export
     ExplicitTimeStepping,
     prepare_acoustic_cache!,
     freeze_linearization_state!,
-    acoustic_substep_loop!,
-    compute_transport_density_tendency!
+    acoustic_rk3_substep_loop!,
+    compute_transport_density_tendency!,
+    scalar_state_dry_density
 
 using DocStringExtensions: TYPEDEF
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
 
-using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceField, ZFaceField, prognostic_fields
+using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceField, ZFaceField, prognostic_fields,
+                    KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: rnode, znode
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ,
@@ -69,10 +71,11 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_
                                thermodynamic_density_name, specific_prognostic_moisture,
                                moisture_prognostic_name, condensate_field_names, condensate_liquid_fraction,
                                prognostic_moisture_phase_fractions, saturation_adjusted_equilibrium,
-                               fill_horizontal_velocity_halos!, copy_parent!
+                               fill_horizontal_velocity_halos!, copy_parent!,
+                               total_condensate_density, kernel_time_step
 using Breeze.PotentialTemperatureFormulations: PotentialTemperatureFormulations, LiquidIcePotentialTemperatureFormulation
 using Breeze.Solvers: NewtonSolver
-using Breeze.RoundingTreatments: RoundToNearest, rounded_add, rounding_key, rounding_error
+using Breeze.RoundingTreatments: RoundToNearest, offset_rounding_key, rounded_add, rounding_key, rounding_error
 using Breeze.Thermodynamics: absolute_zero_latent_heat, mixture_heat_capacity, mixture_gas_constant, dry_air_gas_constant, MoistureMassFractions,
                              vapor_equivalent_heat_capacity, condensate_latent_energy, exner_exponent,
                              VaporEquivalentExponent, DryExponent,

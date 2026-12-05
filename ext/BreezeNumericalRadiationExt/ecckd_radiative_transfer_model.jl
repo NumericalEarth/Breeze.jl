@@ -38,8 +38,7 @@ struct EcCKDShortwave{M, C, W, S}
     solar_constant :: S
 end
 
-# Dispatch on `atmospheric_state::ColumnWorkspace`: strictly more specific than the RRTMGP
-# clear-sky model (slot 4 `BackgroundAtmosphere`) and disjoint from its all-sky model.
+# Dispatch on `atmospheric_state::ColumnWorkspace`, disjoint from RRTMGP's `AtmosphericState`.
 const EcCKDRadiativeTransferModel = RadiativeTransferModel{<:Any, <:Any, <:Any, <:BackgroundAtmosphere, <:ColumnWorkspace}
 
 # The interface pressures of the column state are read with `AtmosphereModels.level_pressure` from
@@ -277,7 +276,9 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                   liquid_effective_radius,
                                   ice_effective_radius,
                                   column_batches,
-                                  schedule)
+                                  schedule,
+                                  approximate_radiation_updates(grid, schedule, solar_position, surface_radiation),
+                                  radiation_cache_validity(grid))
 end
 
 number_of_longwave_g_points(rtm::EcCKDRadiativeTransferModel) = length(rtm.longwave_solver.weights)

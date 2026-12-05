@@ -367,7 +367,7 @@ end
             coefficient(marker, k, advection) = @allowscalar Oceananigans.Solvers.get_coefficient(
                 1, 1, k, grid, marker, nothing, ZDirection(),
                 model.closure, model.closure_fields, nothing, Center(), Center(), Face(),
-                Δt, model.clock, Oceananigans.fields(model), advection, nothing, ρ, bcs..., ρw)
+                Δt, model.clock, Oceananigans.fields(model), advection, nothing, ρ, bcs..., ρw, nothing)
 
             du(k, advection=scheme) = coefficient(VerticallyImplicitDiffusionUpperDiagonal(), k, advection)
             dl(k, advection=scheme) = coefficient(VerticallyImplicitDiffusionLowerDiagonal(), k, advection)
@@ -470,10 +470,10 @@ end
     field_bcs(q) = (q.boundary_conditions.top, q.boundary_conditions.bottom, q.boundary_conditions.immersed, q)
 
     # The argument list `implicit_step!` calls the solver with, `(advection, w, density)` and the
-    # field's three boundary conditions, then the field itself, last.
+    # field's three boundary conditions, then the field itself and its forcing.
     coefficient_arguments(marker, ℓz, id, bcs) =
         (1, 1, 8, grid, marker, nothing, ZDirection(),
-         model.closure, model.closure_fields, id, c, c, ℓz, 1.0, clock, mf, scheme, w, ρ, bcs...)
+         model.closure, model.closure_fields, id, c, c, ℓz, 1.0, clock, mf, scheme, w, ρ, bcs..., nothing)
 
     # `ρc` at z-Centers and `ρw` at z-Faces take the same seam and differ only in `ℓz`, which
     # selects the mirrored coefficients.

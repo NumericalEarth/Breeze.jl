@@ -122,6 +122,16 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, irr
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
             workspace, Nx, row_offset, gas_model.shortwave_weights)
 
+    # The longwave fluxes at the perturbed surface temperature, into the longwave responses
+    if solves_longwave_response(rtm)
+        updates = rtm.approximate_updates
+        launch!(architecture(grid), grid, batch_size, _column_perturbed_surface_longwave_fluxes!,
+                updates.upwelling_longwave_response, updates.downwelling_longwave_response,
+                rtm.atmospheric_state, state, longwave.gas_model, longwave.cloud, longwave.mole_fractions,
+                surface.surface_temperature, surface_temperature_bounds(rtm), surface.surface_emissivity,
+                rtm.liquid_effective_radius.radius, rtm.ice_effective_radius.radius)
+    end
+
     return nothing
 end
 
@@ -217,15 +227,36 @@ end
     end
 end
 
+@kernel function _column_perturbed_surface_longwave_fluxes!(upwelling_longwave, downwelling_longwave,
+                                                            workspace, state, gas_model, longwave_cloud, mole_fractions,
+                                                            surface_temperature, T₀_bounds, surface_emissivity,
+                                                            liquid_radius, ice_radius)
+    i, jᵇ = @index(Global, NTuple)
+
+    j = jᵇ + state.row_offset
+    c = batch_column(i, jᵇ, state.grid.Nx)
+    N = number_of_layers(state)
+    Nₑ = number_of_extension_layers(state.extension)
+
+    @inbounds begin
+        T₀ = perturbed_surface_temperature(surface_temperature[i, j, 1], T₀_bounds)
+        ε = surface_emissivity[i, j, 1]
+    end
+
+    column_longwave_fluxes!(upwelling_longwave, downwelling_longwave, i, j, c, Nₑ, N,
+                            workspace, gas_model, longwave_cloud, mole_fractions,
+                            liquid_radius, ice_radius, T₀, ε)
+end
+
+AtmosphereModels.solver_cos_zenith(rtm::EcCKDRadiativeTransferModel) = rtm.atmospheric_state.cos_zenith
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Update the ecCKD radiative fluxes of `rtm` from the current state of `model`. Batch by batch:
-integrate the extension pressures above the columns' tops, store the per-layer state, and solve
-the columns into the flux fields. Then compute the flux divergence.
+Solve the ecCKD fluxes of `rtm` for the current state of `model`, batch by batch: integrate the
+extension pressures, store the per-layer state, and solve the columns into the flux fields.
 """
-function AtmosphereModels._update_radiation!(rtm::EcCKDRadiativeTransferModel, model)
-    assert_bound_surface_temperature(rtm)
+function AtmosphereModels.solve_radiative_transfer!(rtm::EcCKDRadiativeTransferModel, model)
     grid = model.grid
     workspace = rtm.atmospheric_state
     gas_model = rtm.longwave_solver.gas_model
@@ -239,8 +270,6 @@ function AtmosphereModels._update_radiation!(rtm::EcCKDRadiativeTransferModel, m
         compute_layer_state!(workspace, state, gas_model, batch_size)
         solve_columns!(rtm, state, batch_size, irradiance_factor)
     end
-
-    compute_radiation_flux_divergence!(rtm, grid)
 
     return nothing
 end

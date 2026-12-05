@@ -1,8 +1,7 @@
 module Advection
 
 export div_ρUc,
-       bottom_advective_tracer_flux,
-       FrozenWeightsWENO
+       bottom_advective_tracer_flux
 
 using Oceananigans.Advection:
     Advection as OceananigansAdvection,
@@ -10,9 +9,6 @@ using Oceananigans.Advection:
     _advective_tracer_flux_y,
     _advective_tracer_flux_z,
     AdaptiveImplicitVerticalAdvection,
-    AbstractUpwindBiasedAdvectionScheme,
-    _biased_interpolate_xᶠᵃᵃ,
-    _biased_interpolate_yᵃᶠᵃ,
     _biased_interpolate_zᵃᵃᶠ,
     _symmetric_interpolate_xᶠᵃᵃ,
     _symmetric_interpolate_yᵃᶠᵃ,
@@ -22,11 +18,12 @@ using Oceananigans.Advection:
     BoundsPreservation,
     BoundsPreservingWENO,
     FunctionStencil,
+    LeftBias,
+    RightBias,
+    upwind_biased_product,
+    rescaled_reconstruction,
     implicit_vertical_velocityᶜᶜᶠ,
     explicit_velocity_scaleᶜᶜᶠ,
-    materialize_advection,
-    adapt_advection_order,
-    update_adaptive_timestep!,
     vertical_scheme,
     WENO,
     FluxLimitedWENO,
@@ -41,10 +38,8 @@ using Oceananigans.Advection:
     transport_x,
     transport_y
 
-using Adapt: Adapt, adapt
-using Oceananigans: Oceananigans, CenterField
+using Adapt: Adapt
 using Oceananigans.AbstractOperations: KernelFunctionOperation
-using Oceananigans.Architectures: Architectures, on_architecture
 using Oceananigans.Fields: Field, ZeroField
 using Oceananigans.Grids: Center, AbstractGrid, Flat
 using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, Az⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Azᶜᶜᶠ
@@ -54,7 +49,7 @@ using DocStringExtensions: TYPEDEF
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 using DocStringExtensions: TYPEDSIGNATURES
 
-using Breeze.TimeSteppers: tendencies_feed_first_stage, MassConsistentVelocity
+using Breeze.TimeSteppers: MassConsistentVelocity
 
 using ..AtmosphereModels:
     AtmosphereModels,

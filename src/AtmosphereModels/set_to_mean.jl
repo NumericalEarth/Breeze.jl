@@ -368,6 +368,10 @@ function default_hydrostatic_surface_pressure(model, θ, qᵛ, reference_state, 
     return pˢ
 end
 
+# Whether an array of interior data is all zero; extensions specialize it for arrays that cannot be reduced in
+# place (see `BreezeReactantExt`).
+data_all_zero(data) = all(iszero, data)
+
 has_nonzero_mass_fraction(::Nothing) = false
 
 function has_nonzero_mass_fraction(mass_fraction)

@@ -18,9 +18,19 @@ delete!(testsuite, "hydrostatic_moist_utils")
 delete!(testsuite, "hydrostatic_yin_yang_utils")
 delete!(testsuite, "reactant/weno_compilation_setup")
 delete!(testsuite, "reactant/microphysics_compilation_setup")
+# These aren't test files: the setup of other tests, the MPI worker scripts that the drivers in
+# `distributed/` launch on several ranks, and the definition of the groups of CI.
+include("test_groups.jl")
+delete!(testsuite, "test_groups")
+filter!(((name, _),) -> is_test_file(name), testsuite)
 
-# MPI worker scripts are launched on several ranks by the drivers in `distributed/`, never run directly.
-filter!(((name, _),) -> !startswith(name, "mpi/"), testsuite)
+# The CPU jobs of CI each run one group of test files (see `test_groups.jl`).
+const TEST_GROUP = get(ENV, "BREEZE_TEST_GROUP", "")
+if !isempty(TEST_GROUP)
+    groups = check_test_groups(@__DIR__)
+    haskey(groups, TEST_GROUP) || error("BREEZE_TEST_GROUP=$TEST_GROUP: the groups are $(join(sort!(collect(keys(groups))), ", "))")
+    filter!(((name, _),) -> name in groups[TEST_GROUP], testsuite)
+end
 
 if filter_tests!(testsuite, args)
     # Reactant compilation tests require --check-bounds=auto (Reactant/Enzyme
@@ -29,12 +39,6 @@ if filter_tests!(testsuite, args)
         if startswith(key, "reactant/") && !REACTANT_COMPAT
             delete!(testsuite, key)
         end
-    end
-
-    # CI runs some tests on one runner only: BREEZE_TEST_SKIP holds space-separated name prefixes
-    # (for example "distributed/ doctests quality_assurance") to leave out of a full run.
-    for prefix in split(get(ENV, "BREEZE_TEST_SKIP", ""))
-        filter!(((name, _),) -> !startswith(name, prefix), testsuite)
     end
 end
 
@@ -60,6 +64,10 @@ elseif Sys.islinux() && get(ENV, "GITHUB_ACTIONS", "false") == "true" && availab
     ENV["JULIA_TEST_MAXRSS_MB"] = "2500"
 end
 
-serial = collect(filter(startswith("distributed/"), keys(testsuite)))
+# Run alone: the distributed drivers, and the files whose worker alone takes most of the memory of a
+# runner (about 20 GiB for `closure_kernel_arguments` on Julia 1.11, and more for compiling the
+# gradient of the closure with Reactant), which ran the GPU runners out of memory among other workers.
+const MEMORY_HEAVY_TESTS = ("closure_kernel_arguments", "reactant/tke_closure_gradient")
+serial = collect(filter(name -> startswith(name, "distributed/") || name in MEMORY_HEAVY_TESTS, keys(testsuite)))
 
 runtests(Breeze, args; testsuite, serial)

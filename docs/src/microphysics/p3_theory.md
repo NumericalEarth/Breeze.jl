@@ -237,10 +237,22 @@ neither allocates nor advects it.
   and `P3Microphysics`, defaulting to `DiagnosticVaporExcess()`.
   With `DiagnosticVaporExcess()`, the field is not allocated and is
   absent from `prognostic_field_names`; diagnostics that need local saturation use
-  ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the bounded G&M (2008)
+  ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the G&M (2008)
   adjustment fires before the M&G rates, shifting the local ``q^v``,
   ``q^{cl}``, and ``T`` (and thus ``q^{v+l}(T)``) so that
-  ``q^v - q^{v+l}`` matches the advected ``δq^{v+l}``. The M&G semi-analytic
+  ``q^v - q^{v+l}`` matches the advected ``δq^{v+l}``. With ``Γ^l`` the saturation
+  response of the host's constraint, the cloud-water increment is
+  ``ε = C - φ E``, with a condensing part
+  ``C = \max(0, q^v - q^{v+l} - \max(0, δq^{v+l})) / Γ^l`` and an evaporating part
+  ``E = \max(0, δq^{v+l} - (q^v - q^{v+l})) / Γ^l``, of which at most one is non-zero.
+  Neither is clamped. Condensate forms from vapor above saturation only, so condensation
+  relaxes the excess toward the positive part of the prognostic one: where
+  ``δq^{v+l} < 0`` it condenses nothing in subsaturated air, and takes air that the host
+  diagnoses as supersaturated to saturation and no further. Since ``Γ^l ≥ 1``, it never
+  asks for more than the vapor. Evaporation is weighted by the blended Patankar fraction
+  ``φ = q^{cl} / (q^{cl} + \max(0, E - q^{cl}/2))`` (see
+  Positivity under [Prognostic Variables and Tendencies](@ref p3_prognostics)), which is one where it asks for no more than
+  half the cloud and leaves ``q^{cl} + ε > 0`` where it asks for more. The M&G semi-analytic
   rates then run on this post-G&M state — the "diagnostic vapor excess"
   they see is ``q^v_{\text{post-GM}} - q^{v+l}(T_{\text{post-GM}})``, not the
   host's ``δq^{v+l}`` field. Like the end-of-step ``δq^{v+l}`` reset, the
@@ -2510,7 +2522,7 @@ mass / number ratio. Breeze runs with ``μ^r = 0``.
 | Symbol | Name | Units | Description |
 |--------|------|-------|-------------|
 | ``ρq^v`` | Water vapor density | kg/m³ | The host-coupled moisture variable |
-| ``ρδq^{v+l}`` | Density-weighted vapor excess over liquid, ``δq^{v+l} = q^v - q^{v+l}`` | kg/m³ | Prognostic vapor-excess path, selected by the `vapor_excess` keyword, which defaults to `DiagnosticVaporExcess()`. With `DiagnosticVaporExcess()`, the field is not allocated and is absent from `prognostic_field_names`; diagnostics use ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the bounded G&M (2008) adjustment is active. |
+| ``ρδq^{v+l}`` | Density-weighted vapor excess over liquid, ``δq^{v+l} = q^v - q^{v+l}`` | kg/m³ | Prognostic vapor-excess path, selected by the `vapor_excess` keyword, which defaults to `DiagnosticVaporExcess()`. With `DiagnosticVaporExcess()`, the field is not allocated and is absent from `prognostic_field_names`; diagnostics use ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the G&M (2008) adjustment is active. |
 
 ### Derived Quantities
 
@@ -2946,11 +2958,20 @@ multi-stage time stepper applies rates evaluated at one state to another, over a
 interval that need not match that timescale:
 
 - every explicit sink is advanced in Patankar form against what the state the coming stage
-  starts from, and every other tendency, leave of its donor, ``c̃``: the loss ``L``
-  becomes ``L c̃ / (c̃ + Δt L)``, so ``c̃ / (1 + Δt L / c̃) ≥ 0`` for any stage
-  interval ``Δt``. Each transfer is scaled by the fraction of the species it draws
-  on, which scales the recipient's gain by the same factor and conserves the
-  exchange;
+  starts from, and every other tendency, leave of its donor, ``c̃``. The Patankar weight
+  ``c̃ / (c̃ + Δt L)`` on the loss ``L`` leaves ``c̃ / (1 + Δt L / c̃) ≥ 0`` for any stage
+  interval ``Δt``, but it is ``1 - Δt L / c̃ + O(Δt^2)``, below one wherever there is a
+  sink, which makes every sink first-order accurate in ``Δt``. The weight is therefore
+  blended with the explicit loss: the loss becomes ``φ L`` with
+  ```math
+  φ = \frac{c̃}{c̃ + \max(0, Δt L - β c̃)} , \qquad β = \frac{1}{2} ,
+  ```
+  which is exactly one where the sinks ask for no more than the share ``β`` of what is
+  left, ``Δt L ≤ β c̃``, and is continuous in ``c̃``, ``Δt`` and ``L``. Where they ask
+  for more, they leave ``c̃ - φ Δt L = (1 - β) c̃^2 / ((1 - β) c̃ + Δt L)``, which is
+  ``(1 - β) c̃`` at ``Δt L = β c̃``, decreases with ``Δt L``, and is positive for any
+  ``Δt``. Each transfer is scaled by the fraction of the species it draws on, which
+  scales the recipient's gain by the same factor and conserves the exchange;
 - the vapor exchange of liquid is a relaxation, and is advanced by backward Euler over
   the stage in place of the saturation-adjustment caps: cloud liquid relaxes towards
   its equilibrium condensate ``\max(0, s̄) / ξ^l`` at the droplets' vapor relaxation rate
@@ -2989,7 +3010,7 @@ interval that need not match that timescale:
   mass at the tabulated lower ``λ`` bound for ice, whose mass includes the liquid
   coating where it is tracked. With ``ñ`` what the stage and the sinks that remove number
   with mass leave of the number, the number-only loss ``L`` is advanced in Patankar form
-  against ``b = \max(0, ñ - n_{\min})`` and becomes ``L b / (b + Δt L)``. The number
+  against ``b = \max(0, ñ - n_{\min})`` and becomes ``L b / (b + \max(0, Δt L - β b))``. The number
   then approaches ``n_{\min}`` over a long stage and does not pass it for any ``Δt``,
   and the sink is switched off where ``ñ`` is already below ``n_{\min}``. The fraction is
   no larger than the Patankar fraction of all the explicit number sinks together, and
@@ -2999,7 +3020,20 @@ interval that need not match that timescale:
   that is below ``n_{\min}``: the floor limits a rate and repairs no state. It is adapted
   from [Breeze PR 1078](https://github.com/NumericalEarth/Breeze.jl/pull/1078);
 - the relaxations of number towards its size-distribution bounds and of ice number
-  towards its cap are advanced by backward Euler over the stage;
+  towards its cap are advanced by backward Euler over the stage, towards the bounds of
+  the mass density ``q̃`` that the stage leaves: with ``ñ`` what it leaves of the number
+  and ``q̃ n_1 ≤ n ≤ q̃ n_2`` the bounds, the number ends the stage at
+  ``ñ + Δt \, (\mathrm{clamp}(ñ, q̃ n_1, q̃ n_2) - ñ) / (τ_\text{sink} + Δt)``. The
+  number is slaved to the mass by these bounds everywhere, as in P3
+  ([Morrison & Milbrandt (2015a)](@cite Morrison2015parameterization)) and in the
+  two-moment schemes of Morrison and of Seifert and Beheng. The bounds are proportional
+  to the mass, so where the stage leaves none they close on zero, and number without
+  mass decays to zero: one stage leaves ``τ_\text{sink} / (τ_\text{sink} + Δt)`` of it,
+  which is never negative. Nothing else bounds a number without mass, and number that
+  advection or an open boundary carries into air without the species would otherwise
+  accumulate there; with a steady number source ``S`` into such a cell the number
+  settles at ``S τ_\text{sink}``. The ice number density is capped at
+  `maximum_ice_number_density` as well, whatever the ice mass;
 - rime mass and volume loss is bounded by what the stage leaves of each.
 
 Under a strong-stability-preserving multirate step the stage interval is
@@ -3010,7 +3044,11 @@ to vapor" cleanup, because that requires state mutation with a paired ``θ``
 correction.
 
 The advection operator is a separate matter: unless it is bounds-preserving, a
-stage update can return any density negative. P3's `negative_moisture_correction`
+stage update can return any density negative. Bounds-preserving advection of the P3
+masses and numbers, such as `WENO(bounds = (0, Inf))`, is required: because the number
+is slaved to the mass, a cell that advection leaves with a non-positive mass and a
+positive number loses that number, and mass carried back into it has only the number of
+the lower size bound, the largest particles the scheme admits, which fall fastest. P3's `negative_moisture_correction`
 is `nothing` by default, because a repair that overwrites the prognostics between
 stages breaks multistage time integration. Passing `SpeciesBorrowing()` applies a
 repair at the top of `update_state!`, before the rates see the state. It:

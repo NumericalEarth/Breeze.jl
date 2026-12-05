@@ -10,6 +10,18 @@ using Oceananigans.Diagnostics: Diagnostics as OceananigansDiagnostics, NaNCheck
 using Oceananigans.Fields: TracerFields
 using Oceananigans.Models: Models, validate_model_halo, validate_tracer_advection
 using Oceananigans.TimeSteppers: TimeSteppers, TimeStepper, AbstractLagrangianParticles, step_lagrangian_particles!
+
+"""
+    atmosphere_time_stepper(name, args...; kwargs...)
+
+Build the time stepper `name` (a `Symbol` or an `AbstractTimeStepper`) for an `AtmosphereModel`.
+Breeze's own steppers (`:SSPRungeKutta3`, `:AcousticRungeKutta3`) extend this function in
+`Breeze.TimeSteppers`; every other name falls through to `Oceananigans.TimeSteppers.TimeStepper`.
+Resolving names here, rather than by extending `TimeStepper`, keeps Breeze from overwriting
+methods that Oceananigans defines for the same names.
+"""
+atmosphere_time_stepper(name::Symbol, args...; kwargs...) = atmosphere_time_stepper(Val(name), args...; kwargs...)
+atmosphere_time_stepper(name, args...; kwargs...) = TimeStepper(name, args...; kwargs...)
 using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, build_closure_fields,
                                        closure_required_tracers, VerticallyImplicitTimeDiscretization
 using Oceananigans.TimeSteppers: time_discretization
@@ -182,6 +194,7 @@ function AtmosphereModel(grid;
     # Validate that the radiation's solar position can read the clock, and that its schedule
     # can be evaluated on this architecture (before anything is traced)
     validate_radiation(radiation, clock, grid.architecture)
+    initialize_radiation_schedule!(radiation, clock)
 
     if !(advection isa DefaultValue)
         # TODO: check that tracer+momentum advection were not independently set.
@@ -249,6 +262,7 @@ function AtmosphereModel(grid;
 
     # Materialize dynamics and formulation
     dynamics = materialize_dynamics(dynamics, grid, regularized_boundary_conditions, thermodynamic_constants, microphysics, formulation)
+    validate_dynamics_halo(dynamics, grid, momentum_advection, closure)
     formulation = materialize_formulation(formulation, dynamics, grid, regularized_boundary_conditions)
 
     # Adaptive implicit vertical advection is supported for all prognostics with SSPRungeKutta3
@@ -326,13 +340,13 @@ function AtmosphereModel(grid;
     # Only pass `dynamics` to time steppers that accept it (Breeze's acoustic and SSP steppers).
     # Oceananigans' built-in time steppers (RungeKutta3, QuasiAdamsBashforth2) do not.
     if timestepper_uses_dynamics(timestepper)
-        timestepper = TimeStepper(timestepper, grid, prognostic_model_fields; dynamics, implicit_solver,
-                                  cache_advecting_state = advection_needs_solver,
-                                  moisture_forcing_names = moisture_forcing_names(microphysics),
-                                  microphysical_names = prognostic_field_names(microphysics),
-                                  timestepper_kwargs...)
+        timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; dynamics, implicit_solver,
+                                              cache_advecting_state = advection_needs_solver,
+                                              moisture_forcing_names = moisture_forcing_names(microphysics),
+                                              microphysical_names = prognostic_field_names(microphysics),
+                                              timestepper_kwargs...)
     else
-        timestepper = TimeStepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
+        timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
     end
     pressure_solver = dynamics_pressure_solver(dynamics, grid)
 
@@ -362,6 +376,9 @@ function AtmosphereModel(grid;
     # grid architecture; a scalar closure just gets `with_tracers`.
     closure = materialize_closure(closure, scalar_names, arch)
     closure_fields = build_closure_fields(nothing, grid, clock, scalar_names, regularized_boundary_conditions, closure)
+
+    # What the closure keeps from stage to stage of a time stepper that recombines its stages.
+    timestepper = materialize_closure_stage_storage(timestepper, closure_fields, closure, grid)
 
     model = AtmosphereModel(arch,
                             grid,
