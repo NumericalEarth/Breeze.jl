@@ -405,6 +405,35 @@ absorption only and neglects longwave cloud scattering (ecRad's
 With
 `clouds = nothing` (the default) the sky is clear whatever the microphysics holds.
 
+### Subgrid clouds (McICA)
+
+By default every cell with condensate is entirely cloudy. With `subgrid_clouds =`
+[`SubcolumnClouds`](@ref)`()` cells can be partly cloudy, and the radiation samples them with
+the Monte Carlo Independent Column Approximation (McICA): each g-point sees one random
+subcolumn of its column, in which every layer is either clear or cloudy with the in-cloud
+condensate. Averaged over the g-points, the fluxes estimate those of the partly cloudy
+column without bias, at the cost of one homogeneous solve per g-point:
+
+```julia
+subgrid_clouds = SubcolumnClouds(cloud_fraction = RelativeHumidityCloudFraction(critical_relative_humidity = 0.8),
+                                 overlap = ExponentialOverlap(decorrelation_length = 2000),
+                                 condensate_inhomogeneity = 0.7)
+
+radiation = RadiativeTransferModel(grid, EcCKDOptics(clouds = CloudScatteringTables()), constants;
+                                   surface_temperature = 300, surface_albedo = 0.1, subgrid_clouds)
+```
+
+The cloud fraction comes from [`HomogeneousCloudFraction`](@ref) (the default behaviour,
+sampled), [`RelativeHumidityCloudFraction`](@ref) (Sundqvist's diagnostic, applied to the
+microphysics' condensate) or [`GaussianCloudFraction`](@ref) (a Gaussian distribution of
+the saturation excess, which diagnoses the condensate with the fraction, for microphysics
+that retain no condensate). The layers overlap by [`MaximumRandomOverlap`](@ref) (the default)
+or [`ExponentialOverlap`](@ref), and the in-cloud condensate is homogeneous or lognormal with
+relative standard deviation `condensate_inhomogeneity`. The subcolumns are drawn from
+counter-based random numbers keyed by the `seed` and the model iteration, with the column,
+layer and g-point as the counter, so they are bitwise reproducible across runs and
+architectures and independent of `column_batches`.
+
 ### Sign and units conventions
 
 NumericalRadiation solves each column top-down with longwave and shortwave fluxes positive

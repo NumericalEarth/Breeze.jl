@@ -123,6 +123,15 @@ function materialize_solar_constant(solar_constant::AbstractArray, grid)
     return on_architecture(architecture(grid), convert(Array{eltype(grid)}, solar_constant))
 end
 
+# Subgrid clouds sample the cloud optics, which a clear sky does not have
+validate_subgrid_clouds(::Nothing, clouds) = nothing
+validate_subgrid_clouds(subgrid_clouds::SubcolumnClouds, clouds) = nothing
+validate_subgrid_clouds(::SubcolumnClouds, ::Nothing) =
+    throw(ArgumentError("`subgrid_clouds` sample the cloud optics, which a clear sky has none of; " *
+                        "pass `EcCKDOptics(clouds = CloudScatteringTables())` with them."))
+validate_subgrid_clouds(subgrid_clouds, clouds) =
+    throw(ArgumentError("`subgrid_clouds` must be `SubcolumnClouds` or `nothing`; received $(summary(subgrid_clouds))."))
+
 effective_radius_model(FT, model::ConstantRadiusParticles) = ConstantRadiusParticles(convert(FT, model.radius))
 effective_radius_model(FT, model) =
     throw(ArgumentError("EcCKDOptics supports only `ConstantRadiusParticles` effective radius models for now; " *
@@ -181,6 +190,9 @@ table) is carried by the gas optics model.
   separate set of kernel launches with one work item per g point of every column, so on a GPU
   keep `Ng` times the columns of a batch to several times the number of work items the GPU runs
   at once.
+- `subgrid_clouds`: [`SubcolumnClouds`](@ref) for partly cloudy cells sampled by McICA, each g
+  point seeing one random subcolumn of its column, or `nothing` (default) for homogeneous clouds,
+  each cell with condensate entirely cloudy. Requires `optics.clouds`.
 """
 function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  optics::EcCKDOptics,
@@ -197,7 +209,8 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  liquid_effective_radius = ConstantRadiusParticles(10e-6),
                                                  ice_effective_radius = ConstantRadiusParticles(30e-6),
                                                  overlying_atmosphere = OverlyingAtmosphereColumn(eltype(grid)),
-                                                 column_batches = nothing)
+                                                 column_batches = nothing,
+                                                 subgrid_clouds = nothing)
 
     FT = eltype(grid)
     arch = architecture(grid)
@@ -209,6 +222,8 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                  direct_surface_albedo, diffuse_surface_albedo)
 
     validate_background_gases(background_atmosphere)
+    validate_subgrid_clouds(subgrid_clouds, optics.clouds)
+    subgrid_clouds = materialize_subcolumn_clouds(FT, subgrid_clouds)
 
     liquid_effective_radius = effective_radius_model(FT, liquid_effective_radius)
     ice_effective_radius = effective_radius_model(FT, ice_effective_radius)
@@ -235,7 +250,7 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
     Nx, Ny, Nz = size(grid)
     N = Nz + number_of_extension_layers(extension)
     rows = resolve_column_batch_rows(column_batches, Ny)
-    workspace = ColumnWorkspace(arch, FT, Nx, rows, Nx * Ny, N, gas_model, longwave_cloud, extension)
+    workspace = ColumnWorkspace(arch, FT, Nx, rows, Nx * Ny, N, gas_model, longwave_cloud, extension, subgrid_clouds)
     initialize_cos_zenith!(workspace.cos_zenith, solar_position)
 
     surface_emissivity = constant_field_property(surface_emissivity, FT)
@@ -287,7 +302,8 @@ number_of_shortwave_g_points(rtm::EcCKDRadiativeTransferModel) = length(rtm.shor
 optics_summary(rtm::EcCKDRadiativeTransferModel) =
     string("EcCKDOptics with ", number_of_longwave_g_points(rtm), " longwave and ",
            number_of_shortwave_g_points(rtm), " shortwave g-points, ",
-           isnothing(rtm.longwave_solver.cloud) ? "clear sky" : "all sky")
+           isnothing(rtm.longwave_solver.cloud) ? "clear sky" : "all sky",
+           isnothing(rtm.atmospheric_state.subcolumns) ? "" : " with McICA subcolumns")
 
 function Base.show(io::IO, rtm::EcCKDRadiativeTransferModel)
     show_radiation_summary(io, rtm)

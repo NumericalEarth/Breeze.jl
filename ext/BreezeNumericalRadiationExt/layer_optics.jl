@@ -72,6 +72,9 @@ end
     end
     store_water_path!(workspace.liquid_water_path, c, k, layer.liquid_water_path)
     store_water_path!(workspace.ice_water_path, c, k, layer.ice_water_path)
+    store_cloud_fraction!(workspace.cloud_fraction, c, k, layer.cloud_fraction)
+    store_overlap_parameter!(workspace.overlap_parameter, c, k, i, jᵇ + state.row_offset, grid, workspace)
+    store_condensate_spread!(workspace.condensate_spread, c, k, i, jᵇ + state.row_offset, grid, state)
     store_layer_stencil!(workspace.stencil, c, k, layer_stencil(gas_model, layer))
 end
 
@@ -85,6 +88,33 @@ end
 
 @inline store_water_path!(::Nothing, c, k, path) = nothing
 @inline store_water_path!(paths, c, k, path) = @inbounds paths[c, k] = path
+
+@inline store_cloud_fraction!(::Nothing, c, k, aᶜ) = nothing
+@inline store_cloud_fraction!(fractions, c, k, aᶜ) = @inbounds fractions[c, k] = aᶜ
+
+@inline store_overlap_parameter!(::Nothing, c, k, i, j, grid, workspace) = nothing
+
+# The spread of the in-cloud condensate of layer `k` (top-down) of column `(i, j)`, from the cloud
+# fraction source of `state` (`subgrid_condensate_spread`); negative, the subcolumns' own, where the
+# source has none and in the extension layers above the grid
+@inline store_condensate_spread!(::Nothing, c, k, i, j, grid, state) = nothing
+
+@inline function store_condensate_spread!(spread, c, k, i, j, grid, state)
+    FT = eltype(spread)
+    Nz = size(grid, 3)
+    Nₑ = number_of_extension_layers(state.extension)
+    σ = layer_spread_value(FT, subgrid_condensate_spread(state.cloud_fraction, i, j, clamp(Nz + Nₑ + 1 - k, 1, Nz)))
+    @inbounds spread[c, k] = ifelse(k ≤ Nₑ, -one(FT), σ)
+    return nothing
+end
+
+@inline layer_spread_value(FT, ::Nothing) = -one(FT)
+@inline layer_spread_value(FT, σ) = convert(FT, σ)
+
+@inline function store_overlap_parameter!(α, c, k, i, j, grid, workspace)
+    @inbounds α[c, k] = layer_overlap_parameter(i, j, k, grid, workspace.subcolumns.overlap, workspace.extension)
+    return nothing
+end
 
 @inline store_layer_stencil!(::Nothing, c, k, stencil) = nothing
 
@@ -134,6 +164,11 @@ end
 @inline stored_water_path(c, k, ::Nothing) = false
 @inline stored_water_path(c, k, paths) = @inbounds paths[c, k]
 
+# The water path of layer `k` in the subcolumn of g point `g` of batch column `c`: the grid mean
+# with homogeneous clouds, and otherwise the grid mean times the subcolumn's condensate scaling
+@inline subcolumn_water_path(path, g, c, k, ::Nothing) = path
+@inline subcolumn_water_path(path, g, c, k, scaling) = @inbounds path * scaling[g, c, k]
+
 # The bracket of interface `k` of batch column `c` on the Planck source table, rebuilt from its
 # stored lower index and weight; `nothing` for a model without a source table
 @inline stored_source_bracket(c, k, ::Nothing) = nothing
@@ -167,7 +202,8 @@ plus the cloud absorption of both phases, and the Planck sources at the layer's 
 interfaces. The shortwave functor returns `(τₐ, τₛ, 𝒢)`: the gas absorption optical depth, the
 Rayleigh scattering of the layer's air (the dry-air amount, which in the dry convention is the
 layer's total mass over `mᵈ`, as in NumericalRadiation's array path), and the scattering of both
-cloud phases folded in.
+cloud phases folded in. With subgrid clouds the cloud phases see the condensate of g point `g`'s
+subcolumn, which the column kernel has drawn into the workspace (`sample_subcolumn!`).
 
 Fields:
 - `gas_model`: ecCKD gas optics model
@@ -207,8 +243,8 @@ end
 
     gases = layer_gas_amounts(stored_layer_gases(c, k, workspace), optics.mole_fractions)
     stencil = stored_layer_stencil(c, k, workspace.stencil)
-    liquid_water_path = stored_water_path(c, k, workspace.liquid_water_path)
-    ice_water_path = stored_water_path(c, k, workspace.ice_water_path)
+    liquid_water_path = subcolumn_water_path(stored_water_path(c, k, workspace.liquid_water_path), g, c, k, workspace.subcolumn_scaling)
+    ice_water_path = subcolumn_water_path(stored_water_path(c, k, workspace.ice_water_path), g, c, k, workspace.subcolumn_scaling)
 
     τ = longwave_optical_depth(gas_model, g, gases, stencil) +
         cloud_absorption_optical_depth(optics.liquid_cloud, g, optics.liquid_bracket, liquid_water_path) +
@@ -226,8 +262,8 @@ end
 
     gases = layer_gas_amounts(stored_layer_gases(c, k, workspace), optics.mole_fractions)
     stencil = stored_layer_stencil(c, k, workspace.stencil)
-    liquid_water_path = stored_water_path(c, k, workspace.liquid_water_path)
-    ice_water_path = stored_water_path(c, k, workspace.ice_water_path)
+    liquid_water_path = subcolumn_water_path(stored_water_path(c, k, workspace.liquid_water_path), g, c, k, workspace.subcolumn_scaling)
+    ice_water_path = subcolumn_water_path(stored_water_path(c, k, workspace.ice_water_path), g, c, k, workspace.subcolumn_scaling)
 
     τₐ = shortwave_optical_depth(gas_model, g, gases, stencil)
     τₛ = rayleigh_optical_depth(gas_model, g, gases.dry_air)

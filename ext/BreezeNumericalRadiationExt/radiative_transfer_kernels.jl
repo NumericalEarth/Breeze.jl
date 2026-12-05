@@ -85,8 +85,15 @@ the column's layer optics, and after each sum the g points' fluxes with their we
 flux fields of `rtm`. The shortwave irradiance is `f S₀ max(μ₀, 0)`, with `f` the Earth–Sun
 distance factor of the date (`solar_irradiance_factor`); at night it is zero, the shortwave
 fluxes vanish and the columns are not solved.
+
+When `rtm` solves the longwave response of its approximate updates, the longwave solver runs a
+second time at the perturbed surface temperature, into the longwave responses.
+
+With subgrid clouds, every work item first draws its g point's subcolumn of its column, keyed by
+the model `iteration` and the `region` of the domain (`sample_subcolumn!`, `subcolumn_region`); the
+longwave response sees the same subcolumns as the longwave fluxes.
 """
-function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, irradiance_factor)
+function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, irradiance_factor, iteration = 0, region = 0)
     grid = state.grid
     arch = architecture(grid)
     workspace = rtm.atmospheric_state
@@ -99,49 +106,76 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, irr
     Nx, rows = batch_size
     faces = number_of_grid_faces(workspace)
     row_offset = state.row_offset
+    longwave_key = subcolumn_key(workspace.subcolumns, iteration, LONGWAVE_SUBCOLUMNS, region)
+    shortwave_key = subcolumn_key(workspace.subcolumns, iteration, SHORTWAVE_SUBCOLUMNS, region)
 
-    # TODO: `launch!` gives these kernels Oceananigans' workgroup for three-dimensional ranges,
-    # 16 × 16, which puts 16 g points of each of 16 columns in a block. On an H100, blocks of all 32
-    # g points of 16 columns, (32, 16), ran the two solver kernels 20% faster (1.44 + 1.70 ms against
-    # 1.77 + 2.20 ms for 7191 columns of 89 layers), and (32, 32) four times slower. Choosing it
-    # needs a `workgroup` keyword of `launch!` in Oceananigans, not a launch around it here.
     launch!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
             workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
-            surface.surface_temperature, surface.surface_emissivity, liquid_radius, ice_radius)
+            surface.surface_temperature, UnperturbedSurface(), surface.surface_emissivity, liquid_radius, ice_radius,
+            longwave_key)
 
     launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
             workspace, Nx, row_offset, gas_model.longwave_weights)
 
+    # The longwave fluxes at the perturbed surface temperature, into the longwave responses
+    if solves_longwave_response(rtm)
+        updates = rtm.approximate_updates
+        perturbation = PerturbedSurface(surface_temperature_bounds(rtm))
+
+        launch!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
+                workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
+                surface.surface_temperature, perturbation, surface.surface_emissivity, liquid_radius, ice_radius,
+                longwave_key)
+
+        launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
+                updates.upwelling_longwave_response, updates.downwelling_longwave_response,
+                workspace, Nx, row_offset, gas_model.longwave_weights)
+    end
+
     launch!(arch, grid, (length(gas_model.shortwave_weights), Nx, rows), _shortwave_g_point_fluxes!,
             workspace, Nx, row_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
             shortwave.solar_constant, irradiance_factor,
-            surface.direct_surface_albedo, surface.diffuse_surface_albedo, liquid_radius, ice_radius)
+            surface.direct_surface_albedo, surface.diffuse_surface_albedo, liquid_radius, ice_radius,
+            shortwave_key)
 
     launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
             workspace, Nx, row_offset, gas_model.shortwave_weights)
 
-    # The longwave fluxes at the perturbed surface temperature, into the longwave responses
-    if solves_longwave_response(rtm)
-        updates = rtm.approximate_updates
-        launch!(architecture(grid), grid, batch_size, _column_perturbed_surface_longwave_fluxes!,
-                updates.upwelling_longwave_response, updates.downwelling_longwave_response,
-                rtm.atmospheric_state, state, longwave.gas_model, longwave.cloud, longwave.mole_fractions,
-                surface.surface_temperature, surface_temperature_bounds(rtm), surface.surface_emissivity,
-                rtm.liquid_effective_radius.radius, rtm.ice_effective_radius.radius)
-    end
-
     return nothing
 end
+
+# The longwave and shortwave g points draw independent subcolumns
+const LONGWAVE_SUBCOLUMNS = 1
+const SHORTWAVE_SUBCOLUMNS = 2
+
+# The subcolumn of g point `g` of column `(i, j)` (batch column `c`), drawn into the workspace for
+# the layer optics to read; nothing to draw for homogeneous clouds
+@inline draw_subcolumn!(workspace, g, c, i, j, N, ::Nothing) = nothing
+@inline draw_subcolumn!(workspace, g, c, i, j, N, key) =
+    sample_subcolumn!(workspace.subcolumn_scaling, workspace.cloud_fraction, workspace.overlap_parameter,
+                      workspace.subcolumns, g, c, i, j, N, key, workspace.condensate_spread)
 
 @inline solar_constant_at(solar_constant::Number, i, j) = solar_constant
 @inline solar_constant_at(solar_constant::AbstractArray, i, j) = @inbounds solar_constant[i, j]
 
+# The surface temperature of a longwave solve: the surface's own, or the perturbed one of the
+# solve for the longwave response, limited to `bounds` (`perturbed_surface_temperature`)
+struct UnperturbedSurface end
+
+struct PerturbedSurface{B}
+    bounds :: B
+end
+
+@inline solve_surface_temperature(T₀, ::UnperturbedSurface) = T₀
+@inline solve_surface_temperature(T₀, perturbation::PerturbedSurface) = perturbed_surface_temperature(T₀, perturbation.bounds)
+
 # Longwave: no downwelling flux enters the top of the atmosphere; the surface emits `ε B(T₀)` per
 # g point and reflects `1 - ε` of the downwelling flux
 @kernel function _longwave_g_point_fluxes!(workspace, Nx, row_offset, gas_model, cloud, mole_fractions,
-                                           surface_temperature, surface_emissivity, liquid_radius, ice_radius)
+                                           surface_temperature, perturbation, surface_emissivity, liquid_radius, ice_radius,
+                                           key)
     g, i, jᵇ = @index(Global, NTuple)
 
     FT = eltype(workspace)
@@ -150,9 +184,11 @@ end
     N = number_of_layers(workspace)
 
     @inbounds begin
-        T₀ = surface_temperature[i, j, 1]
+        T₀ = solve_surface_temperature(surface_temperature[i, j, 1], perturbation)
         ε = surface_emissivity[i, j, 1]
     end
+
+    draw_subcolumn!(workspace, g, c, i, j, N, key)
 
     ℐ_up = GPointFluxColumn(workspace.upwelling, g, c, N)
     ℐ_dn = GPointFluxColumn(workspace.downwelling, g, c, N)
@@ -165,10 +201,11 @@ end
                                (one(FT),), 1, N, transmittance, source_up)
 end
 
-# Shortwave: the horizontal irradiance at the top of the atmosphere is `S₀ μ₀` where the sun is up
+# Shortwave: the horizontal irradiance at the top of the atmosphere is `S₀ μ₀`, zero at night
 @kernel function _shortwave_g_point_fluxes!(workspace, Nx, row_offset, gas_model, cloud, mole_fractions,
                                             solar_constant, irradiance_factor,
-                                            direct_surface_albedo, diffuse_surface_albedo, liquid_radius, ice_radius)
+                                            direct_surface_albedo, diffuse_surface_albedo, liquid_radius, ice_radius,
+                                            key)
     g, i, jᵇ = @index(Global, NTuple)
 
     FT = eltype(workspace)
@@ -181,6 +218,8 @@ end
         α_diffuse = diffuse_surface_albedo[i, j, 1]
         μ₀ = workspace.cos_zenith[column_index(i, j, Nx)]
     end
+
+    draw_subcolumn!(workspace, g, c, i, j, N, key)
 
     ℐ_up = GPointFluxColumn(workspace.upwelling, g, c, N)
     ℐ_dn = GPointFluxColumn(workspace.downwelling, g, c, N)
@@ -227,26 +266,6 @@ end
     end
 end
 
-@kernel function _column_perturbed_surface_longwave_fluxes!(upwelling_longwave, downwelling_longwave,
-                                                            workspace, state, gas_model, longwave_cloud, mole_fractions,
-                                                            surface_temperature, T₀_bounds, surface_emissivity,
-                                                            liquid_radius, ice_radius)
-    i, jᵇ = @index(Global, NTuple)
-
-    j = jᵇ + state.row_offset
-    c = batch_column(i, jᵇ, state.grid.Nx)
-    N = number_of_layers(state)
-    Nₑ = number_of_extension_layers(state.extension)
-
-    @inbounds begin
-        T₀ = perturbed_surface_temperature(surface_temperature[i, j, 1], T₀_bounds)
-        ε = surface_emissivity[i, j, 1]
-    end
-
-    column_longwave_fluxes!(upwelling_longwave, downwelling_longwave, i, j, c, Nₑ, N,
-                            workspace, gas_model, longwave_cloud, mole_fractions,
-                            liquid_radius, ice_radius, T₀, ε)
-end
 
 AtmosphereModels.solver_cos_zenith(rtm::EcCKDRadiativeTransferModel) = rtm.atmospheric_state.cos_zenith
 
@@ -268,7 +287,7 @@ function AtmosphereModels.solve_radiative_transfer!(rtm::EcCKDRadiativeTransferM
         state = ColumnState(rtm, model, row_offset)
         compute_extension_pressure!(state, batch_size)
         compute_layer_state!(workspace, state, gas_model, batch_size)
-        solve_columns!(rtm, state, batch_size, irradiance_factor)
+        solve_columns!(rtm, state, batch_size, irradiance_factor, model.clock.iteration, subcolumn_region(grid))
     end
 
     return nothing

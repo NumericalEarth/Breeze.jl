@@ -114,6 +114,8 @@ The following table also uses a few conventions that suffuse the source code and
 | ``pᵛ``                              | `pᵛ`   |                                     | Vapor pressure (partial pressure of water vapor), ``pᵛ = ρ qᵛ Rᵛ T``           |
 | ``pᵛ⁺``                             | `pᵛ⁺`  |                                     | Saturation vapor pressure                                                      |
 | ``\mathscr{H}``                     | `ℋ`    | `RelativeHumidity(model)`           | Relative humidity, ``ℋ = pᵛ / pᵛ⁺``                                            |
+| ``\mathscr{H}^c``                   | `ℋᶜ`   | `RelativeHumidityCloudFraction`     | Critical relative humidity at which clouds form                                |
+| ``a^c``                             | `aᶜ`   | `SubcolumnClouds`                   | Cloud fraction, the fraction of a cell that is cloudy                          |
 | ``\mathscr{S}``                     | `𝒮`    | `supersaturation(T, ρ, q, c, surf)`, `Supersaturation(model)` | Supersaturation, ``𝒮 = pᵛ / pᵛ⁺ - 1``            |
 | ``ξ``                               | `ξ`    | `psychrometric_correction`           | Psychrometric correction, ``ξ = 1 + ℒ qᵛ⁺ (∂ \ln pᵛ⁺ / ∂T) / cᵖ`` with the slope of the model's saturation vapor pressure (``ℒ² qᵛ⁺ / (cᵖ Rᵛ T²)`` with the Clausius–Clapeyron formula); ``ξˡ`` and ``ξⁱ`` name the liquid and ice phase |
 | ``δqˡ``, ``δqⁱ``                    | `δqˡ`, `δqⁱ` |                               | Saturation-adjustment increments, ``δq = (qᵛ - qᵛ⁺) / ξ`` for the liquid and ice phase |

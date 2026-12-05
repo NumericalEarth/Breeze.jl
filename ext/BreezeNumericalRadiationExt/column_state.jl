@@ -16,9 +16,10 @@ $(TYPEDEF)
 The model fields, constants and overlying atmosphere from which [`layer_state`](@ref) and
 [`interface_temperature`](@ref) compute the state of the extended columns, and the batch of
 columns being solved: the extension pressures are those of the batch whose first row follows
-`row_offset` rows of the grid.
+`row_offset` rows of the grid. `cloud_fraction` is the source of the cloud fraction and radiative
+condensate of the radiation's [`SubcolumnClouds`](@ref), or `nothing` for homogeneous clouds.
 """
-struct ColumnState{G, P, L, T, D, M, MP, MF, O, X, XP, C}
+struct ColumnState{G, P, L, T, D, M, MP, MF, O, X, XP, C, CF}
     grid :: G
     pressure :: P
     level_pressures :: L  # `level_pressure_source` of the dynamics: the pressures of the z-faces, or nothing
@@ -32,6 +33,7 @@ struct ColumnState{G, P, L, T, D, M, MP, MF, O, X, XP, C}
     extension_pressure :: XP
     row_offset :: Int
     constants :: C
+    cloud_fraction :: CF
 end
 
 Adapt.adapt_structure(to, state::ColumnState) =
@@ -47,7 +49,8 @@ Adapt.adapt_structure(to, state::ColumnState) =
                 adapt(to, state.extension),
                 adapt(to, state.extension_pressure),
                 state.row_offset,
-                adapt(to, state.constants))
+                adapt(to, state.constants),
+                adapt(to, state.cloud_fraction))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -70,8 +73,12 @@ function ColumnState(rtm, model, row_offset)
                        workspace.extension,
                        workspace.extension_pressure,
                        row_offset,
-                       model.thermodynamic_constants)
+                       model.thermodynamic_constants,
+                       resolve_cloud_fraction_source(cloud_fraction_source(workspace.subcolumns), model))
 end
+
+cloud_fraction_source(::Nothing) = nothing
+cloud_fraction_source(subcolumns::SubcolumnClouds) = subcolumns.cloud_fraction
 
 @inline number_of_layers(state::ColumnState) = size(state.grid, 3) + number_of_extension_layers(state.extension)
 
@@ -82,8 +89,10 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Pressure, temperature, molar amounts (mol m⁻²) of dry air, water vapor and ozone, and liquid and
-ice water paths (kg m⁻²) of grid cell `k` of column `(i, j)`.
+Pressure, temperature, molar amounts (mol m⁻²) of dry air, water vapor and ozone, liquid and
+ice water paths (kg m⁻²) and cloud fraction of grid cell `k` of column `(i, j)`. The water paths
+and cloud fraction are those of the cloud fraction source of `state` ([`subgrid_cloud`](@ref)):
+without subgrid clouds, the microphysics' condensate in homogeneous clouds.
 
 The gas amounts follow the "dry" convention of the ecCKD tables: the dry-air amount
 is the layer's total mass over the dry molar mass, `ρ Δz / mᵈ` (`Δp / (g mᵈ)` for a hydrostatic
@@ -103,14 +112,16 @@ downwelling longwave by -0.2 W m⁻².
         χ³ = state.ozone[i, j, k]
         q = radiative_moisture_fractions(i, j, k, grid, state.microphysics, ρ, state.moisture[i, j, k], state.microphysical_fields)
     end
+    cloud = subgrid_cloud(state.cloud_fraction, i, j, k, grid, ρ, T, q, state.constants, state.microphysics)
     dry_air_moles = ρ * Δz / mᵈ
     return (pressure = p,
             temperature = T,
             dry_air = dry_air_moles,
             water_vapor = ρ * max(0, q.vapor) * Δz / mᵛ,
             ozone = χ³ * dry_air_moles,
-            liquid_water_path = ρ * max(0, q.liquid) * Δz,
-            ice_water_path = ρ * max(0, q.ice) * Δz)
+            liquid_water_path = ρ * max(0, cloud.liquid) * Δz,
+            ice_water_path = ρ * max(0, cloud.ice) * Δz,
+            cloud_fraction = cloud.fraction)
 end
 
 """
@@ -141,7 +152,8 @@ amount `Δp / (g mᵈ)`, the water vapor and ozone as their mole fractions times
             water_vapor = χᵛ * dry_air_moles,
             ozone = χ³ * dry_air_moles,
             liquid_water_path = zero(dry_air_moles),
-            ice_water_path = zero(dry_air_moles))
+            ice_water_path = zero(dry_air_moles),
+            cloud_fraction = zero(dry_air_moles))
 end
 
 """
@@ -302,4 +314,24 @@ function interface_pressure(i, j, k, grid, state, extension)
     k > Nₑ && return grid_interface_pressure(i, j, Nz + Nₑ + 2 - k, grid, state)
     c = batch_column(i, j - state.row_offset, grid.Nx)
     return @inbounds state.extension_pressure[c, Nₑ + 2 - k]
+end
+
+#####
+##### Overlap parameters
+#####
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The overlap parameter of `overlap` between column layer `k` (top-down) of column `(i, j)` and the
+layer above it, from the distance between the centers of the two: zero (the layers' clouds are
+independent) for the top layer of the grid and above it, where the layer above holds no cloud.
+"""
+@inline function layer_overlap_parameter(i, j, k, grid, overlap, extension)
+    Nz = size(grid, 3)
+    N = Nz + number_of_extension_layers(extension)
+    kᶜ = clamp(N + 1 - k, 1, Nz - 1)   # the grid cell of the layer, with a cell above it
+    Δz = Δzᶜᶜᶠ(i, j, kᶜ + 1, grid)
+    α = overlap_parameter(overlap, Δz)
+    return ifelse(N + 1 - k < Nz, α, zero(α))
 end
