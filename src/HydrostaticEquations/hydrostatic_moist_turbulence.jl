@@ -32,7 +32,7 @@ using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceField, ZFaceField, Field
 using Oceananigans.BoundaryConditions: fill_halo_regions!, getbc, Bottom
-using Oceananigans.Grids: AbstractGrid, topology
+using Oceananigans.Grids: Grids, AbstractGrid, topology
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.Operators: Operators, Δzᶜᶜᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ
 using Oceananigans.TimeSteppers: update_state!, time_discretization
@@ -52,11 +52,14 @@ using Breeze.HydrostaticEquations: HydrostaticPressureGrid, HydrostaticHeightCoo
                                    change_column_surface_pressure!, column_mass_densities,
                                    from_x_faces, from_y_faces, specific_kinetic_energy, surface_pressure_kinetic_energy
 using Breeze.Thermodynamics: dry_air_gas_constant, absolute_zero_latent_heat
-using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure, TKE_NAME, buoyancy_productionᶜᶜᶠ,
-                                 log_dry_potential_temperatureᶜᶜᶜ,
+using Breeze.TurbulenceClosures: TurbulenceClosures, TKEBasedTurbulenceClosure, TKEClosureFields, TKE_NAME, buoyancy_productionᶜᶜᶠ,
+                                 log_dry_potential_temperatureᶜᶜᶜ, MoistStaticStability,
                                  clip_negative_halo_diffusivities!,
-                                 _compute_tke_static_stability!, _compute_mixing_length!,
-                                 _compute_tke_closure_fields!, _compute_tke_implicit_linear_coefficient!
+                                 _compute_tke_static_stability!, _compute_tke_shear_squared!,
+                                 compute_mixing_length!, mixing_length_stratification, closure_mixing_length,
+                                 compute_column_stability!, subgrid_distribution,
+                                 _compute_tke_closure_fields!, _compute_tke_implicit_linear_coefficient!,
+                                 _compute_subgrid_distribution!, SpecificValue, applied_flux_state
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, @regional
 
 using DocStringExtensions: TYPEDEF
@@ -147,6 +150,12 @@ const GridOfHeights = Union{PhysicalHeightGrid, HydrostaticPressureGrid}
 
 closure_height_grid(grid, heights, ::Nothing) = PhysicalHeightGrid(grid, heights)
 closure_height_grid(grid, heights, coordinate::HydrostaticHeightCoordinate) = coordinate.grid
+
+# Heights of the nodes above the ground, for the kernels that interpolate in height (the assumed
+# PDF of a subgrid distribution)
+@inline Grids.znode(i, j, k, grid::PhysicalHeightGrid, ::Center, ::Center, ::Face) = @inbounds grid.interface_height[i, j, k]
+@inline Grids.znode(i, j, k, grid::PhysicalHeightGrid, ::Center, ::Center, ::Center) =
+    @inbounds grid.interface_height[i, j, k] + grid.layer_depth[i, j, k] / 2
 
 #####
 ##### Differences of logarithms between two layers
@@ -463,6 +472,7 @@ function MoistTurbulentMixing(model::MoistHydrostaticModel;
         throw(ArgumentError("MoistTurbulentMixing requires the tracer :$TKE_NAME, the density of turbulent " *
                             "kinetic energy: build the model with tracers = :$TKE_NAME."))
 
+    closure = hydrostatic_static_stability(closure, subgrid_distribution(closure))
     closure_fields = build_closure_fields(grid, model.clock, tuple(TKE_NAME), NamedTuple(), closure)
 
     scratch = (specific_turbulent_kinetic_energy = CenterField(grid),
@@ -553,17 +563,29 @@ function launch_closure_fields_in_height!(mixing, model)
     buoyancy = AtmosphereModelBuoyancy(dynamics, model.formulation, constants, model.microphysics, model.microphysical_fields)
     tracers = NamedTuple{(TKE_NAME, :T, :qᵛᵉ)}((e, model.temperature, specific_prognostic_moisture(model)))
 
-    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_static_stability!,
-            closure_fields.N², physical_grid, closure, tracers, buoyancy)
+    # The kernels of the closure see the fields without the subgrid cloud: its methods there belong
+    # to the energetics of the stages of a model closure, which the budgets of the column replace.
+    # The subgrid cloud is diagnosed after the diffusivities (`compute_column_subgrid_cloud!`).
+    column_fields = without_subgrid_cloud(closure_fields)
 
-    launch!(arch, grid, :xy, _compute_mixing_length!,
-            closure_fields.ℓᵐ, closure_fields.ℓˢ, physical_grid, closure, e, closure_fields.N²)
+    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_shear_squared!,
+            closure_fields.S², physical_grid, closure, model.velocities, e, column_fields)
+
+    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_static_stability!,
+            closure_fields.N², closure_fields.N²ℓ, physical_grid, closure, tracers, buoyancy, column_fields)
+
+    compute_mixing_length!(closure_fields.ℓᵐ, closure_fields.ℓˢ, closure_fields.ℓˢᶜ, physical_grid, closure, e,
+                           mixing_length_stratification(closure_mixing_length(closure), closure_fields))
+
+    compute_column_stability!(closure_fields.column_stability, physical_grid, closure, closure_fields.N², model)
 
     launch!(arch, grid, :xyz, _compute_tke_closure_fields!,
-            closure_fields, physical_grid, closure, model.velocities, tracers)
+            column_fields, physical_grid, closure, model.velocities, tracers)
+
+    compute_column_subgrid_cloud!(closure_fields.subgrid_cloud, closure_fields, physical_grid, closure, e, model)
 
     launch!(arch, grid, :xyz, _compute_tke_implicit_linear_coefficient!,
-            closure_fields.Lᵉ, physical_grid, closure, closure_fields, model.velocities, tracers)
+            closure_fields.Lᵉ, physical_grid, closure, column_fields, model.velocities, tracers)
 
     launch!(arch, grid, :xy, _compute_moist_conductances!,
             C.scalar, C.momentum, C.energy, grid, closure_fields.Kᶜ, closure_fields.Kᵘ, closure_fields.Kᵉ,
@@ -571,6 +593,40 @@ function launch_closure_fields_in_height!(mixing, model)
             moisture.interface_pressure,
             dry_air_gas_constant(constants), constants.dry_air.heat_capacity, constants.gravitational_acceleration)
 
+    return nothing
+end
+
+#####
+##### A subgrid distribution in the heights of the column
+#####
+
+# A closure with a subgrid distribution (`SimplifiedHigherOrderClosure`) takes the static stability
+# of the column, `MoistStaticStability`: the saturated fraction of its default static stability is
+# the condensate flux of the energetics of the stages of a model closure, which the budgets of the
+# column replace. A closure without one is used as it is.
+hydrostatic_static_stability(closure, ::Nothing) = closure
+
+function hydrostatic_static_stability(closure::TKEBasedTurbulenceClosure{TD}, distribution) where TD
+    closure.static_stability isa MoistStaticStability && return closure
+    return TKEBasedTurbulenceClosure{TD}(closure.mixing_length, closure.stability_functions, MoistStaticStability(),
+                                         closure.minimum_tke, closure.shear, closure.negative_tke_damping_time_scale,
+                                         distribution)
+end
+
+without_subgrid_cloud(f::TKEClosureFields) =
+    TKEClosureFields(f.Kᵘ, f.Kᶜ, f.Kᵉ, f.N², f.N²ℓ, f.S², f.ℓᵐ, f.ℓˢ, f.ℓˢᶜ, f.Lᵉ,
+                     f.tupled_tracer_diffusivities, f.tupled_implicit_linear_coefficients, nothing, f.column_stability)
+
+# The double-Gaussian distribution of each column, from the diffusivities and the state of the
+# step: the moments, the cloud fraction `aᶜ`, the distributed liquid `qˡ` and its variance `qˡ′²`,
+# that radiation reads (`subgrid_cloud_of`). The specific turbulent kinetic energy is that of the
+# scratch, already divided by the density.
+compute_column_subgrid_cloud!(::Nothing, closure_fields, physical_grid, closure, e, model) = nothing
+
+function compute_column_subgrid_cloud!(fields, closure_fields, physical_grid, closure, e, model)
+    grid = model.grid
+    launch!(grid.architecture, grid, :xy, _compute_subgrid_distribution!, closure_fields, physical_grid, closure,
+            SpecificValue(e, nothing), model.velocities, applied_flux_state(model))
     return nothing
 end
 

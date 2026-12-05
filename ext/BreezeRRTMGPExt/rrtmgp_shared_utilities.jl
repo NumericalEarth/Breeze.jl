@@ -64,7 +64,6 @@ end
 # TODO: This clamping should ideally be done internally in RRTMGP.jl.
 const rrtmgp_temperature_bounds = (160, 355)
 
-@kernel function _update_rrtmgp_gas_state!(as, grid, p, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
 @kernel function _update_rrtmgp_gas_state!(as, grid, p, level_pressures, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
     i, j, k = @index(Global, NTuple)
 

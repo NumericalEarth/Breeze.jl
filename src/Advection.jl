@@ -36,7 +36,16 @@ using Oceananigans.Advection:
     upwind_face_flux_z,
     face_factor,
     transport_x,
-    transport_y
+    transport_y,
+    AbstractUpwindBiasedAdvectionScheme,
+    _biased_interpolate_xᶠᵃᵃ,
+    _biased_interpolate_yᵃᶠᵃ,
+    adapt_advection_order,
+    bounded_tracer_flux_divergence_x,
+    bounded_tracer_flux_divergence_y,
+    bounded_tracer_flux_divergence_z,
+    materialize_advection,
+    update_adaptive_timestep!
 
 using Adapt: Adapt
 using Oceananigans.AbstractOperations: KernelFunctionOperation
