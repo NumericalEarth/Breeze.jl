@@ -28,7 +28,8 @@ using Oceananigans.Utils: launch!
 
 using SpeedyWeather: SpeedyWeather, SpectralGrid, FullGaussianGrid, PrimitiveDryModel, Geometry,
                      SigmaCoordinates, Leapfrog, ImplicitPrimitiveEquation, HyperDiffusion,
-                     NoOrography, AquaPlanetMask, Feedback
+                     NoOrography, ZonalRidge, AquaPlanetMask, Feedback, ZonalWind,
+                     PressureOnOrography, JablonowskiTemperature
 
 using Adapt: Adapt
 using Dates: Millisecond, Second
@@ -240,6 +241,13 @@ tendencies on `grid`.
 """
 function AtmosphereModels.materialize_dynamics(dynamics::HydrostaticSpectralDynamics, grid,
                                                boundary_conditions = nothing, constants = nothing)
+    return materialize_spectral_dynamics(dynamics, grid)
+end
+
+# For validation: `jablonowski_williamson = true` sets up the baroclinic-wave test of Jablonowski and
+# Williamson (2006), whose balanced initial state needs their surface geopotential (eq. 7,
+# SpeedyWeather's `ZonalRidge`) and the stratospheric temperature term (eq. 5)
+function materialize_spectral_dynamics(dynamics, grid; jablonowski_williamson = false, perturbation = 1)
     FT = eltype(grid)
     arch = architecture(grid)
     truncation = grid_truncation(grid)
@@ -267,7 +275,7 @@ function AtmosphereModels.materialize_dynamics(dynamics::HydrostaticSpectralDyna
     model = PrimitiveDryModel(spectral_grid;
                               geometry, time_stepping, implicit, horizontal_diffusion,
                               drag = nothing,
-                              orography = NoOrography(spectral_grid),
+                              orography = speedy_orography(spectral_grid, jablonowski_williamson),
                               land_sea_mask = AquaPlanetMask(spectral_grid),
                               ocean = nothing,
                               sea_ice = nothing,
@@ -281,7 +289,9 @@ function AtmosphereModels.materialize_dynamics(dynamics::HydrostaticSpectralDyna
                               radiation = nothing,
                               custom_parameterization = physics,
                               parameterizations = (:custom_parameterization,),
-                              feedback = Feedback(verbose = false))
+                              feedback = Feedback(verbose = false),
+                              speedy_initial_conditions(spectral_grid, jablonowski_williamson, perturbation)...,
+                              speedy_spectral_transform(spectral_grid, jablonowski_williamson)...)
 
     simulation = SpeedyWeather.initialize!(model)
 
@@ -295,6 +305,23 @@ function AtmosphereModels.materialize_dynamics(dynamics::HydrostaticSpectralDyna
                                        dynamics.implicit_centering,
                                        dynamics.hyperdiffusion_time_scale,
                                        forcing, mass_fixer, simulation, state)
+end
+
+speedy_orography(spectral_grid, jablonowski_williamson) =
+    jablonowski_williamson ? ZonalRidge(spectral_grid) : NoOrography(spectral_grid)
+
+# SpeedyWeather's `ZonalRidge` initializes only with a `SpectralTransform`, not with the
+# `MatrixSpectralTransform` it chooses on GPUs below T100
+speedy_spectral_transform(spectral_grid, jablonowski_williamson) =
+    jablonowski_williamson ? (; spectral_transform = SpeedyWeather.SpectralTransform(spectral_grid)) : (;)
+
+function speedy_initial_conditions(spectral_grid, jablonowski_williamson, perturbation)
+    jablonowski_williamson || return (;)
+    FT = spectral_grid.NF
+    initial_conditions = (; vordiv = ZonalWind{FT}(; perturb_uₚ = perturbation),
+                            pres = PressureOnOrography(),
+                            temp = JablonowskiTemperature{FT}(; ΔT = 4.8e5, Tmin = 0))
+    return (; initial_conditions)
 end
 
 const MaterializedSpectralDynamics = HydrostaticSpectralDynamics{<:Any, <:Any, <:Any, <:SpeedyWeather.Simulation}
