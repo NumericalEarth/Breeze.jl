@@ -20,6 +20,7 @@ using Dates: DateTime
 using NCDatasets
 using NumericalRadiation: NumericalRadiation
 using Oceananigans
+using Oceananigans.Grids: topology
 using Oceananigans.Units
 using Statistics: mean, std
 using Test
