@@ -235,10 +235,16 @@ previous_float_type = Oceananigans.defaults.FloatType
     end
 
     @testset "Partial clouds shade less than homogeneous ones" begin
-        clear = all_sky_radiation(grid)
+        # The clear reference is the clear sky of the same state, which is what a subcolumn that
+        # draws no cloud sees (bit for bit, as numerical_radiation_all_sky checks). Removing the
+        # condensate instead (`cloud_liquid = 0`) would leave its water as vapor, which absorbs
+        # sunlight: that reference is about 0.4 W m⁻² darker at the surface than a clear subcolumn.
+        clear = RadiativeTransferModel(grid, EcCKDOptics(), ThermodynamicConstants();
+                                       surface_temperature = 300, surface_emissivity = 0.98, surface_albedo = 0.1,
+                                       solar_constant = 1361, solar_position = FixedCosineZenith(0.5))
         homogeneous = all_sky_radiation(grid)
         partial = all_sky_radiation(grid; subgrid_clouds = SubcolumnClouds())
-        cloudy_model(grid, clear; cloud_liquid = 0)
+        cloudy_model(grid, clear)
         cloudy_model(grid, homogeneous)
         model = cloudy_model(grid, partial)
 
@@ -248,7 +254,28 @@ previous_float_type = Oceananigans.defaults.FloatType
         @test count(>(0), Array(partial.atmospheric_state.cloud_fraction)) == 1
 
         surface_sunlight(radiation) = -Array(interior(radiation.downwelling_shortwave_flux))[1, 1, 1]
-        @test surface_sunlight(homogeneous) < surface_sunlight(partial) < surface_sunlight(clear)
+
+        # The surface sunlight of the subcolumns of `iterations` successive iterations. One
+        # iteration draws one subcolumn per g point (32 in the shortwave), and with a cloud
+        # fraction near 0.06 all of them are clear about one time in six, so a single iteration
+        # need not shade at all. Over 16 iterations (512 draws) the chance that none is cloudy is
+        # below 10⁻¹²; the draws are deterministic, so this is a fixed, meaningful sample.
+        function sampled_surface_sunlight(radiation, model; iterations = 16)
+            sunlight = map(0:iterations-1) do iteration
+                model.clock.iteration = iteration
+                _update_radiation!(radiation, model)
+                surface_sunlight(radiation)
+            end
+            model.clock.iteration = 0
+            _update_radiation!(radiation, model)
+            return sunlight
+        end
+
+        # No subcolumn is brighter than the clear sky, and on average partial clouds shade, but
+        # less than homogeneous ones
+        sunlight = sampled_surface_sunlight(partial, model)
+        @test all(≤(surface_sunlight(clear)), sunlight)
+        @test surface_sunlight(homogeneous) < mean(sunlight) < surface_sunlight(clear)
         @test all(f -> all(isfinite, f), fluxes(partial))
 
         # The same iteration draws the same subcolumns; the next draws new ones
@@ -261,10 +288,12 @@ previous_float_type = Oceananigans.defaults.FloatType
 
         # Exponential overlap with inhomogeneous condensate runs, and differs from maximum-random
         exponential = all_sky_radiation(grid; subgrid_clouds = SubcolumnClouds(overlap = ExponentialOverlap(), condensate_inhomogeneity = 0.7))
-        cloudy_model(grid, exponential)
+        exponential_model = cloudy_model(grid, exponential)
         @test all(f -> all(isfinite, f), fluxes(exponential))
         @test !isnothing(exponential.atmospheric_state.overlap_parameter)
-        @test surface_sunlight(homogeneous) < surface_sunlight(exponential) < surface_sunlight(clear)
+        sunlight = sampled_surface_sunlight(exponential, exponential_model)
+        @test all(≤(surface_sunlight(clear)), sunlight)
+        @test surface_sunlight(homogeneous) < mean(sunlight) < surface_sunlight(clear)
     end
 
     @testset "Independent of the batching of the columns" begin
