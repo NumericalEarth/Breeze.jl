@@ -35,7 +35,8 @@ module HydrostaticEquations
 
 export
     HydrostaticDynamics,
-    HydrostaticModel
+    HydrostaticModel,
+    HydrostaticSpectralDynamics
 
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
@@ -117,5 +118,6 @@ include("moist_hydrostatic_dynamics.jl")
 include("moist_bounded_water_advection.jl")
 include("moist_seam_water_halos.jl")
 include("moist_stage_scalar_transport.jl")
+include("hydrostatic_spectral_dynamics.jl")
 
 end # module

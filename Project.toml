@@ -26,12 +26,14 @@ CloudMicrophysics = "6a9e3e04-43cd-43ba-94b9-e8782df3c71b"
 NumericalRadiation = "cd8119b0-1744-44d6-9ede-6ad1ad750b26"
 RRTMGP = "a01a1ee8-cea4-48fc-987c-fc7878d79da1"
 Reactant = "3c362404-f566-11ee-1572-e11a4b42c853"
+SpeedyWeather = "9e226e20-d153-4fed-8a5b-493def4f21a9"
 
 [extensions]
 BreezeCloudMicrophysicsExt = ["CloudMicrophysics", "SpecialFunctions"]
 BreezeNumericalRadiationExt = "NumericalRadiation"
 BreezeRRTMGPExt = ["ClimaComms", "RRTMGP"]
 BreezeReactantExt = "Reactant"
+BreezeSpeedyWeatherExt = "SpeedyWeather"
 
 [compat]
 Adapt = "4.3.0"
@@ -53,6 +55,7 @@ RRTMGP = "0.22, 0.23, 1"
 Reactant = "0.2.268 - 0.2.274, 0.2.278"
 ReactantCore = "0.1"
 SpecialFunctions = "2"
+SpeedyWeather = "0.23, 0.24, 0.25"
 Statistics = "<0.0.1, 1"
 julia = "1.11.9"
 
