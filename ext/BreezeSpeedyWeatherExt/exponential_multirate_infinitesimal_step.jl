@@ -6,8 +6,9 @@
 ##### in the variables δ (divergence), 𝒯 = Πⁿ ρθ′/ρⁿ, μ = pˢ′/pˢⁿ and P = H̃ 𝒯 + b̃ μ, which decouple per spherical
 ##### harmonic and vertical mode into oscillators x′ = c_l y + f, y′ = -λ x + h with c_l = l(l+1)/a².
 ##### Each MIS stage is the plain multirate recombination of the full tendencies on the grid plus a spectral
-##### correction ("correction form", §3 of the design): a divergent wind correction and the column operators
-##### Δσᵀ and 𝒜 applied to the net integrated divergence for pˢ and ρθ.
+##### correction ("correction form", §3 of the design): a divergent wind correction, and for the surface
+##### pressure and the scalars the transport by the net displacement of that correction, in the flux form of
+##### the model on the state frozen at the start of the step (design/moist_dynamics.md §2.3).
 #####
 
 using Breeze.TimeSteppers: multirate_infinitesimal_step_tableau, maybe_prepare_first_time_step!, store_initial_state!,
@@ -21,6 +22,15 @@ using Oceananigans.Utils: time_difference_in_seconds
 # LinearAlgebra through SpeedyWeather, which imports it: Breeze does not depend on it
 const LinearAlgebra = SpeedyWeather.LinearAlgebra
 using .LinearAlgebra: eigen, inv, cond, mul!, transpose
+
+# Internal switches of the prototype ladder (not public API).
+# `FAST_CORRECTION`: `:flux`, the corrections of the surface pressure and of the scalars are the flux
+# divergences of the correction transport on the frozen state; `:reference`, they are the column operators
+# of the resting reference, Δσᵀ and 𝒜, applied to the net integrated divergence.
+# `FAST_RESYNC`: with `:flux`, the modal pressure of a stage is recomputed from the increments that the
+# stage has made, whose scalars the reference operator did not make.
+const FAST_CORRECTION = Ref(:flux)
+const FAST_RESYNC = Ref(true)
 
 struct ExponentialMultirateInfinitesimalStep{TB, U0, TG, RG, RY, TI, FT} <: AbstractTimeStepper
     tableau :: TB
@@ -172,7 +182,7 @@ end
 ##### The operator
 #####
 
-struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2}
+struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2, GW}
     Δt :: FT
     Eᵀ :: CM            # complex Nz × Nz: layer = modal * Eᵀ
     E⁻ᵀ :: CM           # modal = layer * E⁻ᵀ
@@ -184,10 +194,12 @@ struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2}
     c_l :: CL           # nlm × 1
     λ :: LV             # 1 × Nz
     modal :: MS         # (x, y, gδ, gP) per stage: nlm × Nz complex
-    frozen :: GA        # (pˢ = N × 1, ρ = N × Nz, Π = N × Nz) at the start of the step; on a pressure-level
-                        # grid pˢ is pˢ - pᵗ and ρ the layer mass Δp / g, the units of the increments of ρθ
+    frozen :: GA        # (pˢ = N × 1, ρ = N × Nz, Π = N × Nz, Πᶠ = N × (Nz + 1)) at the start of the step; on a
+                        # pressure-level grid pˢ is pˢ - pᵗ and ρ the layer mass Δp / g, the units of the
+                        # increments of the scalars
     spectral :: SA      # scratch: (zero, work) spectral variables
     scratch :: MS2      # modal scratch of a stage, nlm × Nz complex
+    correction_mass_flux :: GW   # N × (Nz + 1): the mass flux of the correction transport through the z-faces
 end
 
 function build_fast_operator(ts, model, Δt)
@@ -242,7 +254,8 @@ function build_fast_operator(ts, model, Δt)
 
     modal_array() = device(zeros(CT, nlm, Nz))
     modal = Tuple((; x = modal_array(), y = modal_array(), gδ = modal_array(), gP = modal_array()) for _ in 1:3)
-    frozen = (; pˢ = device(zeros(FT, N, 1)), ρ = device(zeros(FT, N, Nz)), Π = device(zeros(FT, N, Nz)))
+    frozen = (; pˢ = device(zeros(FT, N, 1)), ρ = device(zeros(FT, N, Nz)), Π = device(zeros(FT, N, Nz)),
+                Πᶠ = device(zeros(FT, N, Nz + 1)))
 
     S = op.spectral_scratch
     spectral = (; zero = similar(S.a), work = similar(S.a))
@@ -251,7 +264,8 @@ function build_fast_operator(ts, model, Δt)
     return SpectralGravityWaveOperator(convert(FT, Δt), Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃, 𝒜ᵀ, Δσ, Tuple(tables),
                                        device(FT.(reshape(c_l, :, 1))), device(FT.(reshape(λ, 1, :))),
                                        modal, frozen, spectral,
-                                       NamedTuple{(:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)}(Tuple(modal_array() for _ in 1:9)))
+                                       NamedTuple{(:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)}(Tuple(modal_array() for _ in 1:9)),
+                                       device(zeros(FT, N, Nz + 1)))
 end
 
 function fast_operator(ts, model, Δt)
@@ -269,6 +283,7 @@ function freeze_linearization!(grid, fast, model)
     fast.frozen.pˢ .= surface(model.dynamics.surface_pressure)
     fast.frozen.ρ .= columns(model.dynamics.density)
     fast.frozen.Π .= columns(model.dynamics.exner_function)
+    fast.frozen.Πᶠ .= columns(model.dynamics.interface_exner_function)
     return nothing
 end
 
@@ -281,6 +296,7 @@ function freeze_linearization!(grid::PressureLevelGrid, fast, model)
     launch!(grid.architecture, grid, :xyz, _compute_layer_mass!, fast.frozen.ρ,
             dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
     fast.frozen.Π .= columns(dynamics.exner_function)
+    fast.frozen.Πᶠ .= columns(dynamics.interface_exner_function)
     return nothing
 end
 
@@ -308,12 +324,23 @@ function modal_tendencies!(fast, op, G, i, ρχ_name)
     divergence!(S.c, S.a, S.b, op.transform; radius = op.radius)
     mul!(m.gδ, S.c.data, fast.E⁻ᵀ)
 
-    grid_data(Gs.work) .= frozen.Π .* columns(G[ρχ_name]) ./ frozen.ρ
+    modal_pressure!(m.gP, fast, op, G[ρχ_name], G.pˢ)
+    return nothing
+end
+
+# The modal pressure P̂ = E⁻¹ [H̃ Πⁿ δ(ρχ) / ρⁿ + b̃ δpˢ / pˢⁿ] of a tendency or of an increment of the
+# thermodynamic density and of the surface pressure, in the units of the stages
+function modal_pressure!(P̂, fast, op, δρχ, δpˢ)
+    Gs = op.grid_scratch
+    S = op.spectral_scratch
+    frozen = fast.frozen
+
+    grid_data(Gs.work) .= frozen.Π .* columns(δρχ) ./ frozen.ρ
     to_spectral!(S.d, Gs.work, op)
-    grid_data(op.grid_surface) .= surface(G.pˢ) ./ frozen.pˢ
+    grid_data(op.grid_surface) .= surface(δpˢ) ./ frozen.pˢ
     to_spectral!(op.spectral_surface, op.grid_surface, op)
-    mul!(m.gP, S.d.data, fast.E⁻¹H̃ᵀ)
-    m.gP .+= op.spectral_surface.data .* fast.E⁻¹b̃
+    mul!(P̂, S.d.data, fast.E⁻¹H̃ᵀ)
+    P̂ .+= op.spectral_surface.data .* fast.E⁻¹b̃
     return nothing
 end
 
@@ -366,7 +393,8 @@ function modal_stage!(fast, op, tableau, i, Δt)
     return nothing
 end
 
-# The grid corrections of stage i from the spectral δ̂ᶜ (S.c) and Î (S.d), added to the increments ΔY
+# The grid corrections of stage i from the spectral δ̂ᶜ (S.c) and Î (S.d), added to the increments ΔY,
+# with the column operators of the reference (`FAST_CORRECTION[] = :reference`)
 function add_spectral_corrections!(ΔY, fast, op, ρχ_name)
     Gs = op.grid_scratch
     S = op.spectral_scratch
@@ -398,8 +426,137 @@ function add_spectral_corrections!(ΔY, fast, op, ρχ_name)
     return nothing
 end
 
-# The correction of the water (design/moist_spectral_path.md §2.5 has the stages recombine the water as
-# ρθ; this is what that takes). The exact fast solve corrects the surface pressure of the stage by δpˢ, which
+#####
+##### The corrections in flux form (design/moist_dynamics.md §2.3)
+#####
+##### The exact solve gives the divergence correction δ̂ᶜ and the net integrated divergence Î of the
+##### correction. The surface pressure and the scalars take the transport by the displacement
+##### 𝐔ᶜ = ∇ ∇⁻² Î of the state frozen at the start of the step, with the operators of the model:
+#####
+#####   Dᶜ = ∇·(mⁿ 𝐔ᶜ),   Wᶜ the vertical mass flux of continuity for Dᶜ,   δpˢ = - g Σₖ Dᶜ,
+#####   δ(m c) = - ∇·(mⁿ cⁿ 𝐔ᶜ) - (Wᶜ⁺ cᶠ⁺ - Wᶜ⁻ cᶠ⁻)   for every scalar c,
+#####
+##### so that the mass of a layer changes by ΔB δpˢ / g = - Dᶜ - (Wᶜ⁺ - Wᶜ⁻), a uniform c stays uniform,
+##### and the integral of every scalar and of the surface pressure is kept: every term is a horizontal
+##### divergence or a difference of vertical fluxes.
+#####
+
+# The value on the z-faces of the specific scalar of the frozen state: with the weights of
+# `interface_potential_temperature` for the thermodynamic variable, centered for the others
+struct ExnerWeightedInterface end
+struct CenteredInterface end
+
+@inline function frozen_interface_value(i, j, k, Nz, ::CenteredInterface, ρc⁰, ρ⁰, Π⁰, Πᶠ⁰)
+    k⁻ = max(k - 1, 1)
+    k⁺ = min(k, Nz)
+    return @inbounds (ρc⁰[i, j, k⁻] / ρ⁰[i, k⁻] + ρc⁰[i, j, k⁺] / ρ⁰[i, k⁺]) / 2
+end
+
+@inline function frozen_interface_value(i, j, k, Nz, ::ExnerWeightedInterface, ρc⁰, ρ⁰, Π⁰, Πᶠ⁰)
+    k⁻ = max(k - 1, 1)
+    k⁺ = min(k, Nz)
+    @inbounds begin
+        c⁻ = ρc⁰[i, j, k⁻] / ρ⁰[i, k⁻]
+        c⁺ = ρc⁰[i, j, k⁺] / ρ⁰[i, k⁺]
+        ΔΠ⁻ = Π⁰[i, k⁻] - Πᶠ⁰[i, k]
+        ΔΠ⁺ = Πᶠ⁰[i, k] - Π⁰[i, k⁺]
+    end
+    ΔΠ = ΔΠ⁻ + ΔΠ⁺
+    boundary = ΔΠ == 0
+    safe_ΔΠ = ifelse(boundary, one(ΔΠ), ΔΠ)
+    return ifelse(boundary, c⁺, (ΔΠ⁻ * c⁻ + ΔΠ⁺ * c⁺) / safe_ΔΠ)
+end
+
+# The mass flux Wᶜ of the correction through the z-faces, as `_compute_spectral_vertical_mass_flux!`,
+# and the correction of the surface pressure
+@kernel function _compute_correction_mass_flux!(Wᶜ, δpˢ, grid, B, Dᶜ, g)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    ΣD = zero(grid)
+    for k in 1:Nz
+        @inbounds ΣD += Dᶜ[i, k]
+    end
+
+    @inbounds begin
+        Wᶜ[i, 1] = zero(grid)
+        for k in 1:Nz-1
+            ΔB = B[i, j, k] - B[i, j, k+1]
+            Wᶜ[i, k+1] = Wᶜ[i, k] - Dᶜ[i, k] + ΔB * ΣD
+        end
+        Wᶜ[i, Nz+1] = zero(grid)
+        δpˢ[i, 1] = - g * ΣD
+    end
+end
+
+@kernel function _add_flux_form_correction!(δρc, grid, Fᶜ, Wᶜ, ρc⁰, ρ⁰, Π⁰, Πᶠ⁰, interface)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    c⁻ = frozen_interface_value(i, j, k, Nz, interface, ρc⁰, ρ⁰, Π⁰, Πᶠ⁰)
+    c⁺ = frozen_interface_value(i, j, k + 1, Nz, interface, ρc⁰, ρ⁰, Π⁰, Πᶠ⁰)
+    @inbounds δρc[i, j, k] -= (Fᶜ[i, k] + Wᶜ[i, k+1] * c⁺ - Wᶜ[i, k] * c⁻) / stage_layer_depth(i, j, k, grid)
+end
+
+# The mass per unit area of the layers of the frozen state
+frozen_layer_mass!(m, grid, fast, op) = (m .= fast.frozen.ρ .* op.layer_thickness; nothing)
+frozen_layer_mass!(m, grid::PressureLevelGrid, fast, op) = (m .= fast.frozen.ρ; nothing)
+
+# The grid corrections of stage i from the spectral δ̂ᶜ (S.c) and Î (S.d), added to the increments ΔY:
+# the divergent wind, and the flux form for the surface pressure and the scalars `names`, whose initial
+# state `U⁰` and increments are in the units of the stages. Leaves the correction of the surface
+# pressure in `op.grid_surface`.
+function add_flux_form_corrections!(ΔY, U⁰, fast, op, model, names, ρχ_name)
+    grid = model.grid
+    arch = grid.architecture
+    Gs = op.grid_scratch
+    S = op.spectral_scratch
+    frozen = fast.frozen
+    c = op.coslat
+    g = model.thermodynamic_constants.gravitational_acceleration
+    B = model.dynamics.surface_pressure_coefficient
+
+    UV_from_vordiv!(S.a, S.b, fast.spectral.zero, S.c, op.transform; radius = op.radius)
+    to_grid!(Gs.U, S.a, op; unscale_coslat = true)
+    to_grid!(Gs.V, S.b, op; unscale_coslat = true)
+    columns(ΔY.u) .+= grid_data(Gs.U)
+    columns(ΔY.v) .+= grid_data(Gs.V)
+
+    # The mass flux of the correction transport, mⁿ 𝐔ᶜ / cos φ (free scratch until the next tendencies)
+    UV_from_vordiv!(S.a, S.b, fast.spectral.zero, S.d, op.transform; radius = op.radius)
+    to_grid!(Gs.Eˣ, S.a, op; unscale_coslat = true)
+    to_grid!(Gs.Eʸ, S.b, op; unscale_coslat = true)
+    m = grid_data(Gs.work)
+    frozen_layer_mass!(m, grid, fast, op)
+    mUᶜ = grid_data(Gs.Eˣ)
+    mVᶜ = grid_data(Gs.Eʸ)
+    mUᶜ .*= m ./ c
+    mVᶜ .*= m ./ c
+
+    # Mass: Dᶜ, Wᶜ and the correction of the surface pressure
+    grid_data(Gs.U) .= mUᶜ
+    grid_data(Gs.V) .= mVᶜ
+    grid_divergence!(Gs.D, Gs.U, Gs.V, op)
+    Wᶜ = fast.correction_mass_flux
+    δpˢ = grid_data(op.grid_surface)
+    launch!(arch, grid, :xy, _compute_correction_mass_flux!, Wᶜ, δpˢ, grid, B, grid_data(Gs.D), g)
+    surface(ΔY.pˢ) .+= δpˢ
+
+    # The scalars, each with the same operator on its specific value of the frozen state
+    for name in names
+        ρc⁰ = U⁰[name]
+        interface = name === ρχ_name ? ExnerWeightedInterface() : CenteredInterface()
+        grid_data(Gs.U) .= mUᶜ .* columns(ρc⁰) ./ frozen.ρ
+        grid_data(Gs.V) .= mVᶜ .* columns(ρc⁰) ./ frozen.ρ
+        grid_divergence!(Gs.Fθ, Gs.U, Gs.V, op)
+        launch!(arch, grid, :xyz, _add_flux_form_correction!, ΔY[name], grid, grid_data(Gs.Fθ), Wᶜ,
+                ρc⁰, frozen.ρ, frozen.Π, frozen.Πᶠ, interface)
+    end
+
+    return nothing
+end
+
+# The correction of the water with the column operators of the reference (design/moist_spectral_path.md
+# §2.5 has the stages recombine the water as ρθ; this is what that takes). The exact fast solve corrects the surface pressure of the stage by δpˢ, which
 # is in `op.grid_surface`, and with it the mass of every layer by ΔB δpˢ / g. The water of the layer takes
 # the same correction at its mass fraction qⁿ of the start of the step,
 #
@@ -453,6 +610,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
     grid = model.grid
     scalar_names = layer_mass_scalar_names(model)
     ρχ_name = thermodynamic_density_name(model.formulation)
+    flux_form = FAST_CORRECTION[] === :flux
 
     tⁿ⁺¹ = model.clock.time + Δt
     store_initial_state!(model)
@@ -485,8 +643,16 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
             end
         end
 
-        add_spectral_corrections!(ΔYᵢ, fast, op, ρχ_name)
+        if flux_form
+            add_flux_form_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, (ρχ_name,), ρχ_name)
+        else
+            add_spectral_corrections!(ΔYᵢ, fast, op, ρχ_name)
+        end
         add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model)
+
+        # The modal pressure of the stage, from the increments it has made: their scalars are those of
+        # the frozen state, not of the reference that the modal solve advanced
+        flux_form && FAST_RESYNC[] && i < 3 && modal_pressure!(fast.modal[i].y, fast, op, ΔYᵢ[ρχ_name], ΔYᵢ.pˢ)
 
         # The surface pressure and the velocities first: the scalars of a pressure-level grid take
         # their density from their mass per unit area at the new surface pressure

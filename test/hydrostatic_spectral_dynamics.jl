@@ -83,6 +83,44 @@ end
     @test maximum(abs, θ .- 300) < 1e-8
 end
 
+# The fast corrections of MIS3C-exponential in flux form: the surface pressure and the potential
+# temperature take the divergence of a flux, so that their integrals are kept to rounding in a flow with
+# fast waves, without a fix of the global mean
+@testset "MIS3C-exponential fast correction [$correction, $(nameof(typeof(test_grid.z)))]" for correction in (:flux, :reference),
+        test_grid in (grid, spectral_column_grid(CPU(), FT; truncation = 31,
+                                                 z = PressureLevelVerticalDiscretization(200 .* (1 .- collect(σ_faces)), collect(σ_faces))))
+
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    default = BreezeSpeedyWeatherExt.FAST_CORRECTION[]
+    BreezeSpeedyWeatherExt.FAST_CORRECTION[] = correction
+    try
+        model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                                coriolis = nothing, timestepper = :ExponentialMultirateInfinitesimalStep)
+        pᵗ = model.dynamics.top_pressure
+        λ = [test_grid.λᶜᶜᵃ[i, 1] for i in 1:N]
+        φ = [test_grid.φᶜᶜᵃ[i, 1] for i in 1:N]
+        # An unbalanced warm anomaly and a zonal flow: gravity waves from the first step
+        θ₀ = [300 + 20 * k / Nz + 2 * cosd(φ[i])^2 * cosd(λ[i]) for i in 1:N, j in 1:1, k in 1:Nz]
+        u₀ = [20 * cosd(φ[i]) for i in 1:N, j in 1:1, k in 1:Nz]
+        set!(model; u = u₀, v = 0, θ = θ₀)
+
+        pˢ = model.dynamics.surface_pressure
+        mass() = sum((interior(pˢ)[:, 1, 1] .- pᵗ) .* area)
+        m₀ = mass()
+
+        for _ in 1:6
+            time_step!(model, 1200)
+        end
+
+        @test maximum(abs, interior(pˢ) .- 1e5) > 1
+        @test all(isfinite, interior(model.velocities.u))
+        @test maximum(abs, interior(model.velocities.u)) < 60
+        @test abs(mass() / m₀ - 1) < 1e-13
+    finally
+        BreezeSpeedyWeatherExt.FAST_CORRECTION[] = default
+    end
+end
+
 # Rung T1a of the moist path: moist air at rest. The water is carried by the spectral flux form with
 # the mass flux of continuity; nothing moves, so nothing may change.
 @testset "Moist HydrostaticSpectralDynamics at rest [$timestepper]" for timestepper in
