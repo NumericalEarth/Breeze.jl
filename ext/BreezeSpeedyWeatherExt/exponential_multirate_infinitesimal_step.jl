@@ -785,7 +785,13 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
     corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
     tick_stage!(model.clock, corrected_Δt, Δt)
 
-    AtmosphereModels.implicit_dynamics_step!(model.dynamics, model, Δt)
+    # The filter of moist air diagnoses the state that the last stage has left: it is checked below, projected
+    ts.validates_state[] = false
+    try
+        AtmosphereModels.implicit_dynamics_step!(model.dynamics, model, Δt)
+    finally
+        ts.validates_state[] = true
+    end
     update_state!(model, callbacks; compute_tendencies = true)
 
     microphysics_model_update!(model.microphysics, model)
