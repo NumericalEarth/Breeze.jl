@@ -44,7 +44,21 @@ Link `closure` and its `closure_fields` to `statistics`.
 link_closure!(statistics::LinkedClosureStatistics, closure, closure_fields) =
     (statistics.link[] = (closure, closure_fields); statistics)
 
-AtmosphereModels.supersaturation_closure(statistics::LinkedClosureStatistics, model) = statistics.link[]
+# A model on one region of a multi-region grid (`getregion(model, r)`) reads the closure fields of that region
+function AtmosphereModels.supersaturation_closure(statistics::LinkedClosureStatistics, model)
+    closure, closure_fields = statistics.link[]
+    isnothing(closure_fields) && return (closure, closure_fields) # not linked: no spread
+    return (closure, regional_closure_fields(closure_fields, model.grid))
+end
+
+function regional_closure_fields(closure_fields, grid)
+    linked_grid = closure_fields.Kᶜ.grid
+    linked_grid isa MultiRegionGrids || return closure_fields
+    for r in regions(linked_grid)
+        getregion(linked_grid, r) === grid && return getregion(closure_fields, r)
+    end
+    throw(ArgumentError("the closure fields linked to LinkedClosureStatistics are not on the grid of the model or of one of its regions"))
+end
 
 Adapt.adapt_structure(to, ::LinkedClosureStatistics) = TurbulenceClosureStatistics()
 

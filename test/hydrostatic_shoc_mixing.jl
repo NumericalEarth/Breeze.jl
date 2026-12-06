@@ -98,3 +98,29 @@ end
     # The model's own statistics source reads the model's closure
     @test supersaturation_closure(TurbulenceClosureStatistics(), model) == (model.closure, model.closure_fields)
 end
+
+@testset "P3 condensation from the statistics of the hydrostatic SHOC" begin
+    P3PP = Breeze.Microphysics.PredictedParticleProperties
+    statistics = LinkedClosureStatistics()
+    microphysics = P3PP.PredictedParticlePropertiesMicrophysics(Float64; condensation = P3PP.SubgridCondensation(statistics))
+    model = shoc_column(microphysics)
+    mixing = MoistTurbulentMixing(model; closure = calibrated_simplified_higher_order_closure(Float64))
+    closure, closure_fields = supersaturation_closure(model.microphysics.condensation.statistics, model)
+    @test closure_fields === mixing.closure_fields
+    W⁰ = sum(column_water(model))
+    for _ in 1:6
+        time_step!(model, 300.0)
+        moist_turbulent_mixing_step!(mixing, model, 300.0)
+    end
+    # The statistics P3 reads are SHOC's: a spread where the distribution holds cloud
+    fields = P3PP.subgrid_supersaturation_fields(model.microphysics.condensation, model)
+    @test fields[2] === mixing.closure_fields
+    σ = [Breeze.AtmosphereModels.supersaturation_statistics(model.microphysics.condensation.statistics, 1, 1, k, model.grid, fields...).σ
+         for k in 1:size(model.grid, 3)]
+    @info "P3 + SHOC" maximum(σ) extrema(Array(interior(mixing.closure_fields.subgrid_cloud.cloud.aᶜ))) maximum(Array(interior(model.microphysical_fields.ρqᶜˡ)))
+    σ = map(s -> maximum(s), σ)   # the largest spread of the components of each cell
+    @test all(isfinite, σ) && maximum(σ) > 0
+    @test all(name -> all(isfinite, Array(interior(model.microphysical_fields[name]))), keys(model.microphysical_fields))
+    @test all(isfinite, Array(interior(model.tracers.ρe)))
+    @test sum(column_water(model)) > 0.5W⁰
+end

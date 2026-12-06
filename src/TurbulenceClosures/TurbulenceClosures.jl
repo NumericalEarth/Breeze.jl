@@ -37,7 +37,8 @@ using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditio
 using Oceananigans.BuoyancyFormulations: ∂z_b
 using Oceananigans.Fields: CenterField, ZFaceField, ZeroField
 using Oceananigans.Grids: Center, Face, inactive_cell
-using Oceananigans.MultiRegion: YinYangGridOfSomeKind
+using Oceananigans.MultiRegion: YinYangGridOfSomeKind, MultiRegionGrids
+using Oceananigans.Utils: getregion, regions
 using Oceananigans.Fields: Field, CenterField, XFaceField, YFaceField, ZFaceField, ZeroField, interior
 using Oceananigans.Grids: AbstractGrid, AbstractUnderlyingGrid, Bounded, Center, Face, Flat, inactive_cell
 
