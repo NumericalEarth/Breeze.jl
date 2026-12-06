@@ -41,6 +41,7 @@ using SpeedyWeather.RingGrids: RingGrids
 using Adapt: Adapt
 using KernelAbstractions: @kernel, @index
 using OffsetArrays: OffsetArray
+using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, PressureLevelGrid
 
 #####
 ##### The grid
@@ -76,11 +77,21 @@ function validate_σ_faces(σ)
 end
 
 function HydrostaticEquations.spectral_column_grid(arch = CPU(), FT = Oceananigans.defaults.FloatType;
-                                                   truncation, σ_faces, ring_grid = :octahedral,
-                                                   radius = 6.371e6, halo = 3)
-    σ_faces = collect(Float64, σ_faces)
-    validate_σ_faces(σ_faces)
-    Nz = length(σ_faces) - 1
+                                                   truncation, σ_faces = nothing, z = nothing,
+                                                   ring_grid = :octahedral, radius = 6.371e6, halo = 3)
+    # Either σ faces (a σ grid with p_top = 0) or a PressureLevelVerticalDiscretization (p_top = A[end] > 0)
+    if z isa PressureLevelVerticalDiscretization
+        isnothing(σ_faces) || throw(ArgumentError("give either σ_faces or z, not both"))
+        Nz = length(z.pressure_coefficient) - 1
+        vertical = z
+    else
+        isnothing(z) || throw(ArgumentError("z must be a PressureLevelVerticalDiscretization"))
+        isnothing(σ_faces) && throw(ArgumentError("give σ_faces or z"))
+        σ_faces = collect(Float64, σ_faces)
+        validate_σ_faces(σ_faces)
+        Nz = length(σ_faces) - 1
+        vertical = 1 .- σ_faces
+    end
     columns = spectral_columns(truncation, ring_grid)
 
     spectral_grid = speedy_spectral_grid(CPU(), Float64, columns, Nz)
@@ -98,7 +109,7 @@ function HydrostaticEquations.spectral_column_grid(arch = CPU(), FT = Oceananiga
     end
 
     z_grid = RectilinearGrid(arch, FT; size = Oceananigans.Grids.ColumnEnsembleSize(Nz = Nz, ensemble = (N, 1), Hz = halo),
-                             z = 1 .- σ_faces, topology = (Flat, Flat, Bounded))
+                             z = vertical, topology = (Flat, Flat, Bounded))
 
     column_array(values) = on_architecture(arch, OffsetArray(reshape(collect(FT, values), N, 1), 0, 0))
     λ = column_array(lond)
