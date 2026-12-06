@@ -1,0 +1,486 @@
+#####
+##### A batched spherical harmonic transform for the column grid
+#####
+##### The transform of SpeedyTransforms factored in its Legendre and Fourier parts, each one kernel for
+##### all the columns (layers × fields) of a pass:
+#####
+#####   analysis  (grid → spectral):  a discrete Fourier transform of every ring (one thread per ring,
+#####                                 order and column), then the Legendre quadrature (one thread per
+#####                                 harmonic and column);
+#####   synthesis (spectral → grid):  the Legendre sums (one thread per ring, order and column), then
+#####                                 the Fourier sums (one thread per grid point and column).
+#####
+##### The rings are transformed with their discrete Fourier sums, truncated at the orders the Legendre
+##### transform keeps, in place of FFTs: at the truncations of a climate model (T42–T127) a ring has
+##### 20–400 points and the cost of launching an FFT per ring length exceeds that of the sums. The
+##### arithmetic is that of SpeedyTransforms' `SpectralTransform` (same polynomials, quadrature weights
+##### and truncation of the orders per ring), so that the two agree to rounding.
+#####
+
+using Oceananigans.Architectures: device
+
+struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, MC, GT}
+    npoints :: Int
+    nlat_half :: Int
+    nharmonics :: Int
+    nrows :: Int                    # (ring, order) pairs of a hemisphere within the truncation
+    max_columns :: Int
+    lmax :: Int                     # 1-based last degree of the spectrum
+    radius :: FT
+
+    polynomials_transposed :: V     # Legendre polynomials, (ring, harmonic) flattened
+    quadrature_polynomials :: M     # Legendre polynomials times the solid angle of a point, (harmonic, ring)
+    synthesis_weights :: V          # per row: 1 for the zonal mean and the Nyquist order, else 2
+    row_indices :: MI               # 5 × nrows, ordered by order then ring: ring, order, harmonic offset, degrees, Fourier row
+    harmonic_indices :: MI          # 4 × nharmonics: order, parity sign, first row, last row
+    point_rings :: VI               # the ring of each grid point
+    ring_indices :: MI              # 5 × nlat: first point - 1, points, Fourier row offset, orders, twiddle offset
+    fourier_rows :: MI              # 2 × 2nrows, ordered by ring then order: ring, order (0-based)
+    quarter_points :: MI            # 2 × (npoints / 4 + nlat): ring, and point (0-based) of its first quarter
+    folded :: Bool                  # whether every ring has a multiple of four points
+    twiddles :: VC                  # exp(2πi t / nlon) of every northern ring
+    coslat⁻¹ :: M                   # npoints × 1
+    mean_polynomial :: FT           # the Legendre polynomial of the harmonic l = 0, the same on every ring
+    gradients :: GT                 # recursion factors of the spectral derivatives, per harmonic
+    degrees :: VI                   # 1-based degree of each harmonic
+    orders :: VI                    # 1-based order of each harmonic
+
+    fourier :: MC                   # scratch: 2nrows × max_columns (north, then south)
+    spectral :: MC                  # nharmonics × max_columns
+    spectral_work :: MC             # nharmonics × max_columns
+    grid :: M                       # npoints × max_columns: the input of a pass, and the output of the stage passes
+    derivatives :: M                # npoints × max_columns: the horizontal derivatives of the current state
+end
+
+Base.summary(::BatchedSpectralTransform) = "BatchedSpectralTransform"
+Adapt.adapt_structure(to, ::BatchedSpectralTransform) = nothing
+
+gradient_data(x::Array) = x
+gradient_data(x) = Array(x.data)
+
+function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius)
+    spectral_grid = speedy_spectral_grid(CPU(), Float64, columns, 1)
+    S = SpectralTransform(spectral_grid)
+
+    nlat_half = S.grid.nlat_half
+    nlat = S.nlat
+    nlat == 2nlat_half || throw(ArgumentError("The batched spectral transform needs a grid with an even number of rings"))
+    all(o -> o ≈ 1, S.lon_offsets) || throw(ArgumentError("The batched spectral transform needs rings that start at the prime meridian"))
+
+    rings = S.rings
+    nlons = S.nlons
+    npoints = last(rings[end])
+    l_indices = Array(S.spectrum.l_indices)
+    m_indices = Array(S.spectrum.m_indices)
+    nharmonics = length(l_indices)
+    mmax = S.spectrum.mmax
+    P = Array(S.legendre_polynomials.data)                      # nharmonics × nlat_half
+    ΔΩ = Array(S.solid_angles)
+
+    norders = S.mmax_truncation .+ 1                            # orders kept on each northern ring
+    fourier_offsets = cumsum(norders) .- norders
+    nrows = sum(norders)
+
+    # Rows ordered by order then ring: neighbouring threads of the Legendre synthesis hold neighbouring rings
+    row_indices = zeros(Int32, 5, nrows)
+    synthesis_weights = zeros(Float64, nrows)
+    first_row = zeros(Int32, mmax)
+    last_row = fill(Int32(-1), mmax)
+    r = 0
+    for m in 1:mmax
+        harmonics = findall(==(m), m_indices)
+        first_row[m] = r + 1
+        for j in 1:nlat_half
+            m ≤ norders[j] || continue
+            r += 1
+            row_indices[:, r] .= (j, m, first(harmonics) - 1, length(harmonics), fourier_offsets[j] + m)
+            nyquist = 2(m - 1) == nlons[j]
+            synthesis_weights[r] = (m == 1 || nyquist) ? 1 : 2
+        end
+        last_row[m] = r
+    end
+
+    harmonic_indices = zeros(Int32, 4, nharmonics)
+    for lm in 1:nharmonics
+        l, m = l_indices[lm], m_indices[lm]
+        harmonic_indices[:, lm] .= (m, iseven(l - m) ? 1 : -1, first_row[m], last_row[m])
+    end
+
+    twiddle_offsets = cumsum(nlons) .- nlons
+    twiddles = zeros(ComplexF64, sum(nlons))
+    for j in 1:nlat_half, t in 0:nlons[j]-1
+        twiddles[twiddle_offsets[j] + t + 1] = cispi(2t / nlons[j])
+    end
+
+    point_rings = zeros(Int32, npoints)
+    ring_indices = zeros(Int32, 5, nlat)
+    fourier_rows = zeros(Int32, 2, 2nrows)
+    coslat⁻¹ = zeros(Float64, npoints, 1)
+    latd = RingGrids.get_latd(S.grid)
+    for j in 1:nlat
+        south = j > nlat_half
+        jⁿ = south ? nlat - j + 1 : j
+        length(rings[j]) == nlons[jⁿ] || error("The rings of the grid are not symmetric about the equator")
+        offset = fourier_offsets[jⁿ] + (south ? nrows : 0)
+        ring_indices[:, j] .= (first(rings[j]) - 1, nlons[jⁿ], offset, norders[jⁿ], twiddle_offsets[jⁿ])
+        point_rings[rings[j]] .= j
+        coslat⁻¹[rings[j]] .= inv(cosd(latd[j]))
+        for m in 1:norders[jⁿ]
+            fourier_rows[:, offset + m] .= (j, m - 1)
+        end
+    end
+
+    # The first quarter of each ring, both ends included: the Fourier sums of the four points
+    # ±λ and π ± λ share their cosines and sines up to signs
+    folded = all(n -> n % 4 == 0, nlons)
+    quarter_points = zeros(Int32, 2, folded ? sum(n -> n ÷ 4 + 1, nlons) * 2 : 0)
+    if folded
+        Q = 0
+        for j in 1:nlat, i in 0:(length(rings[j]) ÷ 4)
+            Q += 1
+            quarter_points[:, Q] .= (j, i)
+        end
+    end
+
+    quadrature_polynomials = P .* reshape(ΔΩ[1:nlat_half], 1, nlat_half)
+    polynomials_transposed = vec(permutedims(P))
+
+    G = S.gradients
+    gradient_names = (:grad_x_vordiv, :grad_y_vordiv1, :grad_y_vordiv2, :grad_y1, :grad_y2,
+                      :vordiv_to_uv_x, :vordiv_to_uv1, :vordiv_to_uv2)
+    on_device(x) = on_architecture(arch, x)
+    real_array(x) = on_device(FT.(x))
+    gradients = NamedTuple{gradient_names}(Tuple(real_array(vec(gradient_data(getproperty(G, name)))) for name in gradient_names))
+
+    CT = Complex{FT}
+    return BatchedSpectralTransform(npoints, nlat_half, nharmonics, nrows, max_columns, S.spectrum.lmax, convert(FT, radius),
+                                    real_array(polynomials_transposed), real_array(quadrature_polynomials),
+                                    real_array(synthesis_weights), on_device(row_indices), on_device(harmonic_indices),
+                                    on_device(point_rings), on_device(ring_indices), on_device(fourier_rows),
+                                    on_device(quarter_points), folded,
+                                    on_device(convert(Vector{CT}, twiddles)), real_array(coslat⁻¹), convert(FT, P[1, 1]), gradients,
+                                    on_device(convert(Vector{Int32}, l_indices)), on_device(convert(Vector{Int32}, m_indices)),
+                                    on_device(zeros(CT, 2nrows, max_columns)),
+                                    on_device(zeros(CT, nharmonics, max_columns)),
+                                    on_device(zeros(CT, nharmonics, max_columns)),
+                                    on_device(zeros(FT, npoints, max_columns)),
+                                    on_device(zeros(FT, npoints, max_columns)))
+end
+
+#####
+##### The kernels of the transform
+#####
+
+@inline muladd_complex(x::Real, z::Complex, a::Complex) = Complex(muladd(x, real(z), real(a)), muladd(x, imag(z), imag(a)))
+
+# One thread per (ring, order) of both hemispheres and column: the discrete Fourier sum of the ring
+@kernel inbounds = true function _fourier_analysis!(F, f, fourier_rows, ring_indices, twiddles)
+    R, c = @index(Global, NTuple)
+    j = fourier_rows[1, R]
+    m = fourier_rows[2, R]
+    first_point = ring_indices[1, j]
+    n = ring_indices[2, j]
+    twiddle_offset = ring_indices[5, j]
+
+    FT = eltype(f)
+    a = zero(FT)
+    b = zero(FT)
+    t = zero(n)
+    for i in 1:n
+        w = twiddles[twiddle_offset + t + 1]
+        x = f[first_point + i, c]
+        a = muladd(x, real(w), a)
+        b = muladd(x, imag(w), b)
+        t += m
+        t -= ifelse(t ≥ n, n, zero(n))
+    end
+
+    F[R, c] = Complex(a, -b)
+end
+
+# The same sum on a ring of 4q points, a quarter of the terms: the points i, n - i, n/2 - i and n/2 + i
+# share cos(m λᵢ) and sin(m λᵢ) up to the parity of the order
+@kernel inbounds = true function _folded_fourier_analysis!(F, f, fourier_rows, ring_indices, twiddles)
+    R, c = @index(Global, NTuple)
+    j = fourier_rows[1, R]
+    m = fourier_rows[2, R]
+    p₀ = ring_indices[1, j] + 1
+    n = ring_indices[2, j]
+    twiddle_offset = ring_indices[5, j]
+    h = n >> 1
+    q = n >> 2
+
+    FT = eltype(f)
+    s = ifelse(iseven(m), one(FT), -one(FT))
+    a = f[p₀, c] + s * f[p₀ + h, c]
+    b = zero(FT)
+    t = zero(n)
+    for i in 1:q-1
+        t += m
+        t -= ifelse(t ≥ n, n, zero(n))
+        w = twiddles[twiddle_offset + t + 1]
+        x₁ = f[p₀ + i, c]
+        x₂ = f[p₀ + n - i, c]
+        x₃ = f[p₀ + h - i, c]
+        x₄ = f[p₀ + h + i, c]
+        a = muladd((x₁ + x₂) + s * (x₃ + x₄), real(w), a)
+        b = muladd((x₁ - x₂) - s * (x₃ - x₄), imag(w), b)
+    end
+
+    # The quarter points, of angle m π / 2
+    t += m
+    t -= ifelse(t ≥ n, n, zero(n))
+    w = twiddles[twiddle_offset + t + 1]
+    x₁ = f[p₀ + q, c]
+    x₂ = f[p₀ + 3q, c]
+    a = muladd(x₁ + x₂, real(w), a)
+    b = muladd(x₁ - x₂, imag(w), b)
+
+    F[R, c] = Complex(a, -b)
+end
+
+# One thread per harmonic and column: the Gaussian quadrature over the rings that keep its order
+@kernel inbounds = true function _legendre_analysis!(spectral, F, quadrature_polynomials, harmonic_indices, row_indices, nrows)
+    lm, c = @index(Global, NTuple)
+    sign = convert(real(eltype(F)), harmonic_indices[2, lm])
+
+    s = zero(eltype(spectral))
+    for r in harmonic_indices[3, lm]:harmonic_indices[4, lm]
+        j = row_indices[1, r]
+        R = row_indices[5, r]
+        z = muladd_complex(sign, F[R + nrows, c], F[R, c])
+        s = muladd_complex(quadrature_polynomials[lm, j], z, s)
+    end
+
+    spectral[lm, c] = s
+end
+
+# One thread per (ring, order) of a hemisphere and column: the Legendre sums of the northern ring and
+# of its mirror image, from the sums over the harmonics that are even and odd about the equator
+@kernel inbounds = true function _legendre_synthesis!(g, spectral, polynomials_transposed, row_indices, synthesis_weights,
+                                                      nlat_half, nrows)
+    r, c = @index(Global, NTuple)
+    j = row_indices[1, r]
+    offset = row_indices[3, r]
+    ndegrees = row_indices[4, r]
+    R = row_indices[5, r]
+
+    odd_length = isodd(ndegrees)
+    npairs = ndegrees - odd_length
+
+    even = zero(eltype(g))
+    odd = zero(eltype(g))
+    p = offset * nlat_half + j
+    l = one(ndegrees)
+    while l < npairs
+        even = muladd_complex(polynomials_transposed[p], spectral[offset + l, c], even)
+        odd = muladd_complex(polynomials_transposed[p + nlat_half], spectral[offset + l + 1, c], odd)
+        p += 2nlat_half
+        l += 2
+    end
+
+    if odd_length
+        even = muladd_complex(polynomials_transposed[p], spectral[offset + ndegrees, c], even)
+    end
+
+    w = synthesis_weights[r]
+    g[R, c] = w * (even + odd)
+    g[R + nrows, c] = w * (even - odd)
+end
+
+# One thread per grid point and column: the Fourier sum over the orders its ring keeps
+@kernel inbounds = true function _fourier_synthesis!(f, g, point_rings, ring_indices, twiddles)
+    p, c = @index(Global, NTuple)
+    j = point_rings[p]
+    first_point = ring_indices[1, j]
+    n = ring_indices[2, j]
+    row_offset = ring_indices[3, j]
+    norders = ring_indices[4, j]
+    twiddle_offset = ring_indices[5, j]
+    i = convert(typeof(n), p - 1) - first_point
+
+    s = zero(eltype(f))
+    t = zero(n)
+    for m in 1:norders
+        w = twiddles[twiddle_offset + t + 1]
+        z = g[row_offset + m, c]
+        s = muladd(real(z), real(w), s)
+        s = muladd(-imag(z), imag(w), s)
+        t += i
+        t -= ifelse(t ≥ n, n, zero(n))
+    end
+
+    f[p, c] = s
+end
+
+# One thread per point of the first quarter of a ring and column: the Fourier sums of the four points
+# i, n - i, n/2 - i and n/2 + i, from the sums over the even and the odd orders
+@kernel inbounds = true function _folded_fourier_synthesis!(f, g, quarter_points, ring_indices, twiddles)
+    Q, c = @index(Global, NTuple)
+    j = quarter_points[1, Q]
+    i = quarter_points[2, Q]
+    p₀ = ring_indices[1, j] + 1
+    n = ring_indices[2, j]
+    row_offset = ring_indices[3, j]
+    norders = ring_indices[4, j]
+    twiddle_offset = ring_indices[5, j]
+    h = n >> 1
+
+    FT = eltype(f)
+    Aᵉ = zero(FT)
+    Aᵒ = zero(FT)
+    Bᵉ = zero(FT)
+    Bᵒ = zero(FT)
+    t = zero(n)
+    m = one(norders)
+    while m < norders
+        w = twiddles[twiddle_offset + t + 1]
+        z = g[row_offset + m, c]
+        Aᵉ = muladd(real(z), real(w), Aᵉ)
+        Bᵉ = muladd(imag(z), imag(w), Bᵉ)
+        t += i
+        t -= ifelse(t ≥ n, n, zero(n))
+
+        w = twiddles[twiddle_offset + t + 1]
+        z = g[row_offset + m + 1, c]
+        Aᵒ = muladd(real(z), real(w), Aᵒ)
+        Bᵒ = muladd(imag(z), imag(w), Bᵒ)
+        t += i
+        t -= ifelse(t ≥ n, n, zero(n))
+        m += 2
+    end
+
+    if isodd(norders)
+        w = twiddles[twiddle_offset + t + 1]
+        z = g[row_offset + norders, c]
+        Aᵉ = muladd(real(z), real(w), Aᵉ)
+        Bᵉ = muladd(imag(z), imag(w), Bᵉ)
+    end
+
+    A⁺ = Aᵉ + Aᵒ
+    A⁻ = Aᵉ - Aᵒ
+    B⁺ = Bᵉ + Bᵒ
+    B⁻ = Bᵉ - Bᵒ
+    f[p₀ + i, c] = A⁺ - B⁺
+    f[p₀ + ifelse(i == 0, zero(n), n - i), c] = A⁺ + B⁺
+    f[p₀ + h - i, c] = A⁻ + B⁻
+    f[p₀ + h + i, c] = A⁻ - B⁻
+end
+
+const transform_workgroup = 256
+
+launch_transform_kernel!(arch, kernel!, ndrange, args...) =
+    (kernel!(device(arch), transform_workgroup)(args...; ndrange); nothing)
+
+"""
+    analysis!(spectral, f, T, arch, ncolumns)
+
+Transform the first `ncolumns` columns of the grid values `f` (points × columns) to the spherical
+harmonic coefficients `spectral` (harmonics × columns).
+"""
+function analysis!(spectral, f, T::BatchedSpectralTransform, arch, ncolumns)
+    fourier_analysis! = T.folded ? _folded_fourier_analysis! : _fourier_analysis!
+    launch_transform_kernel!(arch, fourier_analysis!, (2T.nrows, ncolumns),
+                             T.fourier, f, T.fourier_rows, T.ring_indices, T.twiddles)
+    launch_transform_kernel!(arch, _legendre_analysis!, (T.nharmonics, ncolumns),
+                             spectral, T.fourier, T.quadrature_polynomials, T.harmonic_indices, T.row_indices, T.nrows)
+    return nothing
+end
+
+"""
+    synthesis!(f, spectral, T, arch, ncolumns)
+
+Transform the first `ncolumns` columns of the spherical harmonic coefficients `spectral` to the grid
+values `f`.
+"""
+function synthesis!(f, spectral, T::BatchedSpectralTransform, arch, ncolumns)
+    launch_transform_kernel!(arch, _legendre_synthesis!, (T.nrows, ncolumns),
+                             T.fourier, spectral, T.polynomials_transposed, T.row_indices, T.synthesis_weights,
+                             T.nlat_half, T.nrows)
+    if T.folded
+        launch_transform_kernel!(arch, _folded_fourier_synthesis!, (size(T.quarter_points, 2), ncolumns),
+                                 f, T.fourier, T.quarter_points, T.ring_indices, T.twiddles)
+    else
+        launch_transform_kernel!(arch, _fourier_synthesis!, (T.npoints, ncolumns),
+                                 f, T.fourier, T.point_rings, T.ring_indices, T.twiddles)
+    end
+    return nothing
+end
+
+#####
+##### The spectral derivatives of SpeedyTransforms, harmonic by harmonic
+#####
+
+# The neighbours of a harmonic in degree, wrapped at the ends of the spectrum, where their factors vanish
+@inline previous_harmonic(lm, nharmonics) = ifelse(lm == 1, nharmonics, lm - 1)
+@inline next_harmonic(lm, nharmonics) = ifelse(lm == nharmonics, one(lm), lm + 1)
+
+# The terms of the divergence and the curl of the vector whose components over cos φ have the
+# coefficients u and v, in the columns cu and cv: i m u, and the two terms of the meridional derivative of v
+@inline function vector_derivative_terms(u, v, lm, cu, cv, G, nharmonics)
+    first_harmonic = lm == 1
+    @inbounds begin
+        z = u[lm, cu]
+        m = G.grad_x_vordiv[lm]
+        ∂λ = Complex(-m * imag(z), m * real(z))
+        ∂θ⁻ = G.grad_y_vordiv1[lm] * v[previous_harmonic(lm, nharmonics), cv]
+        ∂θ⁺ = G.grad_y_vordiv2[lm] * v[next_harmonic(lm, nharmonics), cv]
+    end
+    ∂λ = ifelse(first_harmonic, zero(∂λ), ∂λ)
+    ∂θ⁻ = ifelse(first_harmonic, zero(∂θ⁻), ∂θ⁻)
+    return ∂λ, ∂θ⁻, ∂θ⁺
+end
+
+@inline function spectral_divergence(u, v, lm, cu, cv, G, nharmonics)
+    ∂λ, ∂θ⁻, ∂θ⁺ = vector_derivative_terms(u, v, lm, cu, cv, G, nharmonics)
+    return ifelse(lm == nharmonics, zero(∂λ), ∂λ - ∂θ⁻ + ∂θ⁺)
+end
+
+@inline function spectral_curl(u, v, lm, cu, cv, G, nharmonics)
+    ∂λ, ∂θ⁻, ∂θ⁺ = vector_derivative_terms(v, u, lm, cv, cu, G, nharmonics)
+    return ifelse(lm == nharmonics, zero(∂λ), ∂λ + ∂θ⁻ - ∂θ⁺)
+end
+
+# A scalar below the last degree of the spectrum (see `truncate_last_degree!`)
+@inline truncated_scalar(p, lm, c, degrees, lmax) = @inbounds ifelse(degrees[lm] < lmax, p[lm, c], zero(eltype(p)))
+
+# The gradient of the scalar in column c, kept below the last degree
+@inline function spectral_gradient(p, lm, c, G, degrees, orders, lmax, nharmonics)
+    FT = real(eltype(p))
+    lm⁻ = previous_harmonic(lm, nharmonics)
+    lm⁺ = next_harmonic(lm, nharmonics)
+    @inbounds begin
+        m = convert(FT, orders[lm] - 1)
+        z = truncated_scalar(p, lm, c, degrees, lmax)
+        ∂λ = Complex(-m * imag(z), m * real(z))
+        ∂θ⁻ = G.grad_y1[lm] * truncated_scalar(p, lm⁻, c, degrees, lmax)
+        ∂θ⁺ = G.grad_y2[lm] * truncated_scalar(p, lm⁺, c, degrees, lmax)
+    end
+    ∂θ⁻ = ifelse(lm == 1, zero(∂θ⁻), ∂θ⁻)
+    ∂θ⁺ = ifelse(lm == nharmonics, zero(∂θ⁺), ∂θ⁺)
+    return ∂λ, ∂θ⁻ + ∂θ⁺
+end
+
+# The coefficients of (u, v) cos φ of the flow whose vorticity and divergence are given at the
+# harmonic and at its neighbours in degree (`UV_from_vordiv!`), on the unit sphere
+@inline function velocity_from_vorticity_divergence(ζ⁻, ζ, ζ⁺, δ⁻, δ, δ⁺, lm, G, degrees, lmax)
+    @inbounds begin
+        l = degrees[lm]
+        first_harmonic = lm == 1
+        second_last_row = (l == lmax - 1) & !first_harmonic
+        last_row = (l == lmax) & !first_harmonic
+
+        a = G.vordiv_to_uv1[lm]
+        a = ifelse(first_harmonic, zero(a), a)
+        b = G.vordiv_to_uv2[lm]
+        b = ifelse(second_last_row | last_row, zero(b), b)
+        x = G.vordiv_to_uv_x[lm]
+        x = ifelse(last_row, zero(x), x)
+    end
+
+    ∂ζθ = muladd(b, ζ⁺, -a * ζ⁻)
+    ∂δθ = muladd(a, δ⁻, -b * δ⁺)
+    U = Complex(-x * imag(δ), x * real(δ)) + ∂ζθ
+    V = Complex(-x * imag(ζ), x * real(ζ)) + ∂δθ
+    return U, V
+end
