@@ -58,8 +58,8 @@ end
 
 subgrid_supersaturation_fields(::GridMeanCondensation, model) = nothing
 
-subgrid_supersaturation_fields(::SubgridCondensation, model) =
-    (model.closure, model.closure_fields, AM.supersaturation_statistics_model_fields(model))
+subgrid_supersaturation_fields(condensation::SubgridCondensation, model) =
+    (AM.supersaturation_closure(condensation.statistics, model)..., AM.supersaturation_statistics_model_fields(model))
 
 @inline subgrid_supersaturation_statistics(i, j, k, grid, ::GridMeanCondensation, fields) = nothing
 

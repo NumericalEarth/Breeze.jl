@@ -15,7 +15,8 @@ using Breeze
 using Breeze.AtmosphereModels: _update_radiation!, sample_subcolumn!, subcolumn_key, subgrid_cloud,
                                materialize_subcolumn_clouds, overlap_parameter,
                                SubgridDistributionCloudFraction, resolve_cloud_fraction_source, subgrid_condensate_spread
-using Breeze.Thermodynamics: MoistureMassFractions, WarmPhaseEquilibrium, saturation_specific_humidity
+using Breeze.Thermodynamics: MoistureMassFractions, WarmPhaseEquilibrium, PlanarIceSurface, saturation_specific_humidity
+using Breeze.AtmosphereModels: IceSupersaturationCloudFraction
 using CloudMicrophysics
 using Dates: DateTime
 using NCDatasets
@@ -183,6 +184,33 @@ sampling_tolerance(p, M = 20000) = 4 * sqrt(p * (1 - p) / M) + 1e-12
                                   MoistureMassFractions(qᵛ⁺), constants, nothing)
         @test saturated.fraction ≈ 0.5
         @test saturated.liquid ≈ 0.05 * qᵛ⁺ / sqrt(2π)
+    end
+
+    @testset "Separate liquid and ice cloud fractions of a subgrid distribution" begin
+        constants = ThermodynamicConstants()
+        T, ρ = 250.0, 0.8
+        qᵛ⁺ⁱ = saturation_specific_humidity(T, ρ, constants, PlanarIceSurface())
+        ice = IceSupersaturationCloudFraction(critical_relative_humidity = 0.8, minimum_cloud_fraction = 0.01)
+        source(aᶜ) = Breeze.AtmosphereModels.DistributedCloud(fill(aᶜ, 1, 1, 1), fill(1e-5, 1, 1, 1), fill(0.0, 1, 1, 1),
+                                                              HomogeneousCloudFraction(), ice)
+        cell(aᶜ, qᵛ, qˡ, qⁱ) = subgrid_cloud(source(aᶜ), 1, 1, 1, nothing, ρ, T, MoistureMassFractions(qᵛ, qˡ, qⁱ), constants, nothing)
+
+        # Liquid alone: the distribution's fraction over the microphysics' own condensate
+        liquid = cell(0.3, 0.5qᵛ⁺ⁱ, 2e-5, 0.0)
+        @test liquid.fraction == 0.3
+        @test liquid.liquid == 2e-5
+        @test liquid.ice == 0
+        # Liquid where the distribution has no cloud: the fallback's (homogeneous)
+        @test cell(0.0, 0.5qᵛ⁺ⁱ, 2e-5, 0.0).fraction == 1
+        # Ice alone: the ice source's fraction (Sundqvist over ice), at least the minimum
+        @test cell(0.3, 0.9qᵛ⁺ⁱ, 0.0, 1e-5).fraction ≈ 1 - sqrt(0.1 / 0.2)
+        @test cell(0.3, 0.5qᵛ⁺ⁱ, 0.0, 1e-5).fraction == 0.01
+        # Both: the larger of the two, the condensate unchanged
+        both = cell(0.3, 0.9qᵛ⁺ⁱ, 2e-5, 1e-5)
+        @test both.fraction ≈ max(0.3, 1 - sqrt(0.1 / 0.2))
+        @test (both.liquid, both.ice) == (2e-5, 1e-5)
+        # No condensate, no cloud
+        @test cell(0.3, qᵛ⁺ⁱ, 0.0, 0.0).fraction == 0
     end
 end
 

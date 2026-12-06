@@ -116,6 +116,15 @@ end
 end
 
 """
+    supersaturation_closure(statistics, model)
+
+The closure and closure fields passed to [`supersaturation_statistics`](@ref) for the source
+`statistics`: the model's own by default. A source may supply a closure that is not the model's,
+such as the turbulent mixing that the hydrostatic dynamics applies as column physics.
+"""
+supersaturation_closure(statistics, model) = (model.closure, model.closure_fields)
+
+"""
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The model fields passed to [`supersaturation_statistics`](@ref) as `model_fields`: the

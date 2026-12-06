@@ -279,5 +279,6 @@ include("subgrid_distribution.jl")
 include("tke_transport.jl")
 include("applied_flux_energetics.jl")
 include("SHOC/simplified_higher_order_closure.jl")
+include("SHOC/calibrated_coefficients.jl")
 
 end # module TurbulenceClosures

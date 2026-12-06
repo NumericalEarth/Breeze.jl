@@ -62,3 +62,39 @@ microphysics_cases = (("0M mixed phase", () -> Breeze.Microphysics.Instantaneous
         end
     end
 end
+
+#####
+##### Calibrated coefficients, and P3's link to the statistics of the mixing
+#####
+
+using Breeze.TurbulenceClosures: calibrated_simplified_higher_order_closure, CALIBRATED_SHOC_COEFFICIENTS, closure_parameters,
+                                 LinkedClosureStatistics, link_closure!, TurbulenceClosureStatistics
+using Breeze.AtmosphereModels: supersaturation_closure
+using Adapt: adapt
+
+@testset "Calibrated SimplifiedHigherOrderClosure" begin
+    closure = calibrated_simplified_higher_order_closure(Float64)
+    @test closure isa SimplifiedHigherOrderClosure
+    parameters = closure_parameters(closure)
+    @test issubset(keys(CALIBRATED_SHOC_COEFFICIENTS), keys(parameters))
+    @test all(name -> parameters[name] == CALIBRATED_SHOC_COEFFICIENTS[name], keys(CALIBRATED_SHOC_COEFFICIENTS))
+    @test parameters.ℂᴰ₂ ≈ 1.5284960607958198 * parameters.ℂᴰ₁
+    # The published defaults stay the default
+    @test closure_parameters(SimplifiedHigherOrderClosure(Float64)).ℂˡ₄ != parameters.ℂˡ₄
+end
+
+@testset "Statistics of a linked closure" begin
+    statistics = LinkedClosureStatistics()
+    @test supersaturation_closure(statistics, nothing) == (nothing, nothing)
+    @test adapt(Array, statistics) === TurbulenceClosureStatistics()
+
+    microphysics = (; condensation = (; statistics))
+    model = shoc_column(mixed_phase_microphysics())
+    mixing = MoistTurbulentMixing(model; closure = SimplifiedHigherOrderClosure(Float64))
+    Breeze.HydrostaticMoistTurbulence.link_condensation_statistics!(microphysics, mixing.closure, mixing.closure_fields)
+    closure, closure_fields = supersaturation_closure(statistics, model)
+    @test closure === mixing.closure
+    @test closure_fields === mixing.closure_fields
+    # The model's own statistics source reads the model's closure
+    @test supersaturation_closure(TurbulenceClosureStatistics(), model) == (model.closure, model.closure_fields)
+end

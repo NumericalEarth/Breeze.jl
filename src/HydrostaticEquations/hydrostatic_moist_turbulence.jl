@@ -59,7 +59,7 @@ using Breeze.TurbulenceClosures: TurbulenceClosures, TKEBasedTurbulenceClosure, 
                                  compute_mixing_length!, mixing_length_stratification, closure_mixing_length,
                                  compute_column_stability!, subgrid_distribution,
                                  _compute_tke_closure_fields!, _compute_tke_implicit_linear_coefficient!,
-                                 _compute_subgrid_distribution!, SpecificValue, applied_flux_state
+                                 _compute_subgrid_distribution!, LinkedClosureStatistics, link_closure!, SpecificValue, applied_flux_state
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, @regional
 
 using DocStringExtensions: TYPEDEF
@@ -123,6 +123,10 @@ Base.show(io::IO, grid::PhysicalHeightGrid) = print(io, summary(grid))
 @inline Operators.Δzᶜᶠᶜ(i, j, k, grid::PhysicalHeightGrid) = ℑyᵃᶠᵃ(i, j, k, grid.underlying_grid, grid.layer_depth)
 @inline Operators.Δzᶠᶜᶠ(i, j, k, grid::PhysicalHeightGrid) = ℑxᶠᵃᵃ(i, j, k, grid.underlying_grid, grid.interface_spacing)
 @inline Operators.Δzᶜᶠᶠ(i, j, k, grid::PhysicalHeightGrid) = ℑyᵃᶠᵃ(i, j, k, grid.underlying_grid, grid.interface_spacing)
+
+# Horizontal spacings come from the underlying (horizontal) grid, e.g. for SHOC's mixing length.
+@inline Operators.Δxᶜᶜᶜ(i, j, k, grid::PhysicalHeightGrid) = Operators.Δxᶜᶜᶜ(i, j, k, grid.underlying_grid)
+@inline Operators.Δyᶜᶜᶜ(i, j, k, grid::PhysicalHeightGrid) = Operators.Δyᶜᶜᶜ(i, j, k, grid.underlying_grid)
 
 @inline Operators.Δz⁻¹ᶜᶜᶜ(i, j, k, grid::PhysicalHeightGrid) = 1 / Δzᶜᶜᶜ(i, j, k, grid)
 @inline Operators.Δz⁻¹ᶜᶜᶠ(i, j, k, grid::PhysicalHeightGrid) = 1 / Operators.Δzᶜᶜᶠ(i, j, k, grid)
@@ -489,11 +493,22 @@ function MoistTurbulentMixing(model::MoistHydrostaticModel;
                vapor_exchange = Field{Center, Center, Nothing}(grid),
                conductances = (scalar = ZFaceField(grid), momentum = ZFaceField(grid), energy = ZFaceField(grid)))
 
+    link_condensation_statistics!(model.microphysics, closure, closure_fields)
+
     return MoistTurbulentMixing(closure, closure_fields, height_fields(grid), surface_flux_fields(grid),
                                 surface_exchange, scratch, turbulence_ledger(grid))
 end
 
 @regional MoistTurbulentMixing
+
+# A microphysics whose subgrid condensation takes the statistics of a linked closure (such as P3's
+# `SubgridCondensation(LinkedClosureStatistics())`) reads those of this mixing
+function link_condensation_statistics!(microphysics, closure, closure_fields)
+    condensation = hasproperty(microphysics, :condensation) ? microphysics.condensation : nothing
+    statistics = hasproperty(condensation, :statistics) ? condensation.statistics : nothing
+    statistics isa LinkedClosureStatistics && link_closure!(statistics, closure, closure_fields)
+    return nothing
+end
 
 # TODO: the step ends with `update_state!(model; compute_tendencies=true)`, whose tendency kernels
 # use the advection schemes of the model. A model on a `Float32` grid built without explicit schemes

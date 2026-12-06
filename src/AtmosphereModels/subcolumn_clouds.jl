@@ -329,6 +329,47 @@ end
 end
 
 #####
+##### Ice cloud fraction from the relative humidity over ice
+#####
+
+"""
+$(TYPEDEF)
+
+The cloud fraction of [`RelativeHumidityCloudFraction`](@ref) with the relative humidity over ice
+``ℋⁱ = qᵛ / qᵛ⁺ⁱ``: ``aⁱ = 1 - \\sqrt{(1 - \\min(ℋⁱ, 1)) / (1 - ℋᶜ)}`` above the critical ``ℋᶜ``, at least
+`minimum_cloud_fraction` in a cell with condensate and zero in a cell without. Meant as the ice
+cloud fraction of a [`SubgridDistributionCloudFraction`](@ref).
+
+Fields:
+- `critical_relative_humidity`: The relative humidity over ice ``ℋᶜ`` at which ice clouds form
+- `minimum_cloud_fraction`: The smallest cloud fraction of a cell with condensate
+"""
+struct IceSupersaturationCloudFraction{FT}
+    critical_relative_humidity :: FT
+    minimum_cloud_fraction :: FT
+end
+
+IceSupersaturationCloudFraction(; critical_relative_humidity = 0.8, minimum_cloud_fraction = 0.01) =
+    IceSupersaturationCloudFraction(promote(critical_relative_humidity, minimum_cloud_fraction)...)
+
+Base.show(io::IO, s::IceSupersaturationCloudFraction) =
+    print(io, "IceSupersaturationCloudFraction(critical_relative_humidity=", s.critical_relative_humidity,
+              ", minimum_cloud_fraction=", s.minimum_cloud_fraction, ")")
+
+materialize_parameters(FT, s::IceSupersaturationCloudFraction) =
+    IceSupersaturationCloudFraction(convert(FT, s.critical_relative_humidity), convert(FT, s.minimum_cloud_fraction))
+
+@inline function subgrid_cloud(source::IceSupersaturationCloudFraction, i, j, k, grid, ρ, T, q, constants, microphysics)
+    qᵛ⁺ⁱ = saturation_specific_humidity(T, ρ, constants, PlanarIceSurface())
+    ℋ = max(0, q.vapor) / qᵛ⁺ⁱ
+    ℋᶜ = source.critical_relative_humidity
+    aᶜ = 1 - sqrt(max(0, 1 - min(ℋ, 1)) / (1 - ℋᶜ))
+    qᶜ = max(0, q.liquid) + max(0, q.ice)
+    aᶜ = ifelse(qᶜ > 0, max(aᶜ, source.minimum_cloud_fraction), zero(aᶜ))
+    return (fraction = aᶜ, liquid = q.liquid, ice = q.ice)
+end
+
+#####
 ##### Cloud fraction from the subgrid distribution of a turbulence closure
 #####
 
@@ -358,10 +399,16 @@ there are none, or where the distribution holds no cloud in a cell, the cell is 
 Fields:
 - `fallback`: The source of the cells the distribution does not cover
 - `fields`: The `aᶜ`, `qˡ` and `qˡ′²` of the closure, or `nothing` for the closure of the model
+- `ice`: `nothing` (the condensate of the distribution, split as above), or the source of a separate
+  ice cloud fraction (such as [`IceSupersaturationCloudFraction`](@ref)). With an ice source the
+  condensate is the microphysics' own (prognostic) liquid and ice: the liquid cloud fraction is the
+  distribution's ``aᶜ`` (the fallback's where it has none), the ice cloud fraction the ice source's,
+  and the layer's cloud fraction their maximum.
 """
-struct SubgridDistributionCloudFraction{F, C}
+struct SubgridDistributionCloudFraction{F, C, I}
     fallback :: F
     fields :: C
+    ice :: I
 end
 
 # The fields are resolved on the host for every solve (`resolve_cloud_fraction_source`)
@@ -372,31 +419,35 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct a [`SubgridDistributionCloudFraction`](@ref) with the `fallback` source and the subgrid
 cloud `fields` of a closure outside the model (a `NamedTuple` with `aᶜ`, `qˡ` and `qˡ′²`), or
-`nothing` for the closure of the model.
+`nothing` for the closure of the model, and the source of a separate `ice` cloud fraction, or `nothing`.
 """
-SubgridDistributionCloudFraction(; fallback = HomogeneousCloudFraction(), fields = nothing) =
-    SubgridDistributionCloudFraction(fallback, distribution_fields(fields))
+SubgridDistributionCloudFraction(; fallback = HomogeneousCloudFraction(), fields = nothing, ice = nothing) =
+    SubgridDistributionCloudFraction(fallback, distribution_fields(fields), ice)
 
 distribution_fields(::Nothing) = nothing
 distribution_fields(fields) = (fields.aᶜ, fields.qˡ, fields.qˡ′²)
 
 Base.show(io::IO, s::SubgridDistributionCloudFraction) =
-    print(io, "SubgridDistributionCloudFraction(fallback=", s.fallback, ", fields=", isnothing(s.fields) ? "model closure" : "given", ")")
+    print(io, "SubgridDistributionCloudFraction(fallback=", s.fallback, ", fields=", isnothing(s.fields) ? "model closure" : "given",
+              ", ice=", s.ice, ")")
 
 materialize_parameters(FT, s::SubgridDistributionCloudFraction) =
-    SubgridDistributionCloudFraction(materialize_parameters(FT, s.fallback), s.fields)
+    SubgridDistributionCloudFraction(materialize_parameters(FT, s.fallback), s.fields, materialize_parameters(FT, s.ice))
 
 # The source a radiation solve evaluates, with the fields of the closure: those given, or those of
 # the closure of the model, or the fallback when there are none
-struct DistributedCloud{A, L, V, F}
+struct DistributedCloud{A, L, V, F, I}
     fraction :: A
     condensate :: L
     variance :: V
     fallback :: F
+    ice :: I
 end
 
+DistributedCloud(fraction, condensate, variance, fallback) = DistributedCloud(fraction, condensate, variance, fallback, nothing)
+
 Adapt.adapt_structure(to, s::DistributedCloud) =
-    DistributedCloud(adapt(to, s.fraction), adapt(to, s.condensate), adapt(to, s.variance), adapt(to, s.fallback))
+    DistributedCloud(adapt(to, s.fraction), adapt(to, s.condensate), adapt(to, s.variance), adapt(to, s.fallback), adapt(to, s.ice))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -411,7 +462,7 @@ function resolve_cloud_fraction_source(source::SubgridDistributionCloudFraction,
     fields = given_or_model_subgrid_cloud(source.fields, model)
     isnothing(fields) && return source.fallback
     aᶜ, qˡ, qˡ′² = fields
-    return DistributedCloud(aᶜ, qˡ, qˡ′², source.fallback)
+    return DistributedCloud(aᶜ, qˡ, qˡ′², source.fallback, source.ice)
 end
 
 given_or_model_subgrid_cloud(fields, model) = fields
@@ -427,7 +478,24 @@ closure_fields_subgrid_cloud(closure_fields) =
 # source has none of its own (the `condensate_inhomogeneity` of the subcolumns applies)
 @inline subgrid_condensate_spread(source, i, j, k) = nothing
 
-@inline function subgrid_cloud(source::DistributedCloud, i, j, k, grid, ρ, T, q, constants, microphysics)
+# With a separate ice source: the liquid cloud of the distribution (or of the fallback) and the ice
+# cloud of the ice source, each over the microphysics' own condensate, merged at maximum overlap
+@inline function subgrid_cloud(source::DistributedCloud{<:Any, <:Any, <:Any, <:Any, <:Any}, i, j, k, grid, ρ, T, q,
+                               constants, microphysics)
+    FT = typeof(T)
+    @inbounds aᶜ = clamp(convert(FT, source.fraction[i, j, k]), zero(FT), one(FT))
+    qˡ = max(0, q.liquid)
+    qⁱ = max(0, q.ice)
+    liquid_only = (vapor = q.vapor, liquid = q.liquid, ice = zero(q.ice))
+    ice_only = (vapor = q.vapor, liquid = zero(q.liquid), ice = q.ice)
+    fallback = subgrid_cloud(source.fallback, i, j, k, grid, ρ, T, liquid_only, constants, microphysics)
+    aˡ = ifelse(qˡ > 0, ifelse(aᶜ > 0, aᶜ, convert(FT, fallback.fraction)), zero(FT))
+    aⁱ = ifelse(qⁱ > 0, convert(FT, subgrid_cloud(source.ice, i, j, k, grid, ρ, T, ice_only, constants, microphysics).fraction), zero(FT))
+    return (fraction = max(aˡ, aⁱ), liquid = q.liquid, ice = q.ice)
+end
+
+@inline function subgrid_cloud(source::DistributedCloud{<:Any, <:Any, <:Any, <:Any, Nothing}, i, j, k, grid, ρ, T, q,
+                               constants, microphysics)
     FT = typeof(T)
     @inbounds begin
         aᶜ = convert(FT, source.fraction[i, j, k])

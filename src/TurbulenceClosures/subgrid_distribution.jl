@@ -173,6 +173,8 @@ struct SubgridCloudFields{BF, M, C, P}
     presolve :: P # every closure scalar just before its implicit solve (the stage energy budget), or `nothing`
 end
 
+@regional SubgridCloudFields
+
 Adapt.adapt_structure(to, f::SubgridCloudFields) =
     SubgridCloudFields(f.energetics, adapt(to, f.moments), adapt(to, f.cloud),
                        adapt(to, f.presolve))
