@@ -14,8 +14,10 @@ module BreezeSpeedyWeatherExt
 #####   ∂ₜ𝐕   += -(ζ + f) 𝐤×𝐕 - ∇(K + Φ) - cᵖᵈ θ ∇Π
 #####
 ##### and, at the end of each time step, projects u, v (through ζ and δ), θ and pˢ on the spherical
-##### harmonics of the truncation with an implicit hyperdiffusion. SpeedyWeather is used for the
-##### transforms and the grid only: it owns no state and no time step.
+##### harmonics of the truncation with an implicit hyperdiffusion. In moist air the water is carried
+##### by the same mass flux, filled where it is negative, and neither projected nor damped: what the
+##### projection filters is then the density potential temperature, at fixed water. SpeedyWeather is used
+##### for the transforms and the grid only: it owns no state and no time step.
 #####
 
 using Breeze: Breeze
@@ -31,7 +33,8 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Sp
                                    add_stage_microphysical_tendencies!,
                                    water_density_names, flux_carried_value,
                                    compute_density_potential_temperature!,
-                                   buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment
+                                   buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment,
+                                   compute_filter_tangent!
 using Breeze.Thermodynamics: MoistureMassFractions, dry_air_gas_constant
 using Oceananigans.Advection: VectorInvariant
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, thermodynamic_density, thermodynamic_density_name
@@ -136,7 +139,7 @@ end
 ##### The operator
 #####
 
-struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT}
+struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT, WF}
     transform :: T
     grid_scratch :: SG          # NamedTuple of N × Nz grid variables
     spectral_scratch :: SV      # NamedTuple of Nz-layer spectral variables
@@ -151,6 +154,7 @@ struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT}
     hyperdiffusion_order :: Int
     damping_time_step :: Base.RefValue{FT}
     lmax :: Int
+    water_fill :: WF            # the neighbours of the columns and the diagnostics of the fill of negative water
 end
 
 Adapt.adapt_structure(to, ::SpectralHorizontalOperator) = nothing
@@ -196,7 +200,8 @@ function HydrostaticEquations.materialize_horizontal_operator(discretization::Sp
     return SpectralHorizontalOperator(transform, grid_scratch, spectral_scratch, spectral_surface, grid_variable(1),
                                       coslat, f, Δz, damping, convert(FT, grid.radius),
                                       convert(FT, discretization.hyperdiffusion_time_scale), discretization.hyperdiffusion_order,
-                                      Ref(zero(FT)), spectral_grid.spectrum.lmax)
+                                      Ref(zero(FT)), spectral_grid.spectrum.lmax,
+                                      WaterFill(arch, speedy_spectral_grid(CPU(), Float64, grid.conformal_mapping, Nz).grid))
 end
 
 # `M` is the moisture of the dynamics: `Nothing` for dry air, `HydrostaticMoisture` with a microphysics scheme
@@ -722,6 +727,44 @@ function HydrostaticEquations.project_surface_pressure!(op::SpectralHorizontalOp
     return nothing
 end
 
+# Internal prototyping switch (not public API). What the projection filters in moist air: `:buoyancy`, the
+# density potential temperature at fixed water; `:thermodynamic`, the specific thermodynamic variable of
+# the formulation, as in dry air (a control: where a jump of the water is compensated in the density by a
+# jump of that variable, the filter smooths one and not the other, and makes a buoyancy anomaly).
+const FILTERED_VARIABLE = Ref(:buoyancy)
+
+filters_buoyancy(model) = false
+filters_buoyancy(model::MoistSpectralHydrostaticModel) = FILTERED_VARIABLE[] === :buoyancy
+
+# The filter of moist air (design/moist_dynamics.md §4, rule 4): the water is neither transformed nor
+# damped, so the filter must not act on what the water compensates. It smooths the density potential
+# temperature θᵨ, which the pressure-gradient force reads, and the thermodynamic variable takes the
+# increment through the tangent at fixed water, δχ = δθᵨ / a. The state that the last stage has left is
+# diagnosed for it: the temperature and the partition of the water (nothing else reads them before the
+# `update_state!` that follows the projection), then θᵨ, a = ∂θᵨ/∂χ, and the content Λq of the water.
+function diagnose_filtered_buoyancy!(θᵨ, a, Λq, model)
+    AtmosphereModels.compute_column_thermodynamic_state!(model)
+    field = model.dynamics.moisture.density_potential_temperature
+    compute_density_potential_temperature!(field, model)
+    grid_data(θᵨ) .= columns(field)
+    compute_filter_tangent!(grid_columns(a), grid_columns(Λq), model.formulation, model.microphysics, model)
+    return nothing
+end
+
+# ρχ of the filtered state with the layer density of the projected surface pressure pˢ. θᵨ⁺ is the
+# filtered θᵨ. Where the projection has changed the mass of a layer, from Δp⁻ to Δp, at fixed masses of
+# water, the mass fractions have changed by qˣ (Δp⁻ / Δp - 1), and χ takes the content of that change,
+# as for any change of the water alone (§4, rule 3): `content` is 1 then, 0 when the mass fractions are kept.
+@kernel function _multiply_filtered_by_layer_density!(ρχ, grid, χ, θᵨ, θᵨ⁺, a, Λq, content, A, B, pˢ, pˢ⁻, g)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        Δp = layer_pressure_thickness(i, j, k, A, B, pˢ)
+        Δp⁻ = (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ⁻[i, 1]
+        δχ = (θᵨ⁺[i, k] - θᵨ[i, k]) / a[i, k] - content * Λq[i, k] * (Δp⁻ / Δp - 1)
+        ρχ[i, j, k] = (χ[i, k] + δχ) * Δp / (g * Δzᶜᶜᶜ(i, j, k, grid))
+    end
+end
+
 function spectral_projection!(model, Δt)
     op = model.dynamics.horizontal_operator
     grid = model.grid
@@ -735,9 +778,14 @@ function spectral_projection!(model, Δt)
     B = dynamics.surface_pressure_coefficient
     pˢ = dynamics.surface_pressure
     ρθ = thermodynamic_density(model.formulation)
+    buoyancy = filters_buoyancy(model)
 
     update_damping!(op, Δt)
     d = op.damping
+
+    # Moist air: θᵨ of the new state in Πˣ, its tangent in Πʸ and the content of the water in Eʸ (free
+    # scratch until the next tendencies)
+    buoyancy && diagnose_filtered_buoyancy!(G.Πˣ, G.Πʸ, G.Eʸ, model)
 
     # θ of the new state, with the layer density of the surface pressure before its projection
     launch!(arch, grid, :xyz, _divide_by_layer_density!, grid_data(G.work), grid, ρθ, A, B, pˢ, g)
@@ -747,16 +795,28 @@ function spectral_projection!(model, Δt)
     # the water and the tracers keep their masses per unit area.
     mass_densities = projected_mass_densities(model)
     pˢ⁻ = view(grid_data(G.Fq), :, 1:1)
-    isempty(mass_densities) || (pˢ⁻ .= surface(pˢ))
+    (isempty(mass_densities) && !buoyancy) || (pˢ⁻ .= surface(pˢ))
     HydrostaticEquations.project_surface_pressure!(op, dynamics)
     isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
 
-    # Potential temperature, damped, then its density with the projected surface pressure
-    to_spectral!(S.a, G.work, op)
-    S.a.data .*= d
-    truncate_last_degree!(S.a)
-    to_grid!(G.work, S.a, op)
-    launch!(arch, grid, :xyz, _multiply_by_layer_density!, ρθ, grid, grid_data(G.work), A, B, pˢ, g)
+    if buoyancy
+        # The density potential temperature, damped; the thermodynamic variable follows at fixed water,
+        # then its density with the projected surface pressure
+        to_spectral!(S.a, G.Πˣ, op)
+        S.a.data .*= d
+        truncate_last_degree!(S.a)
+        to_grid!(G.Eˣ, S.a, op)
+        content = convert(eltype(grid), !isempty(mass_densities))
+        launch!(arch, grid, :xyz, _multiply_filtered_by_layer_density!, ρθ, grid, grid_data(G.work),
+                grid_data(G.Πˣ), grid_data(G.Eˣ), grid_data(G.Πʸ), grid_data(G.Eʸ), content, A, B, pˢ, pˢ⁻, g)
+    else
+        # Potential temperature, damped, then its density with the projected surface pressure
+        to_spectral!(S.a, G.work, op)
+        S.a.data .*= d
+        truncate_last_degree!(S.a)
+        to_grid!(G.work, S.a, op)
+        launch!(arch, grid, :xyz, _multiply_by_layer_density!, ρθ, grid, grid_data(G.work), A, B, pˢ, g)
+    end
 
     # Velocities, through the damped vorticity and divergence
     u = columns(model.velocities.u)
@@ -778,12 +838,15 @@ function spectral_projection!(model, Δt)
     return nothing
 end
 
+# The end of the step: the water that the stages have left negative is filled, then the projection
 function AtmosphereModels.implicit_dynamics_step!(dynamics::SpectralHydrostaticDynamics, model, Δt)
+    fill_negative_water!(model)
     spectral_projection!(model, Δt)
     step_vertical_diffusion!(dynamics.vertical_diffusion, model, Δt)
     return nothing
 end
 
+include("water_fill.jl")
 include("exponential_multirate_infinitesimal_step.jl")
 
 end # module

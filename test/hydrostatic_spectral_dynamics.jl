@@ -293,10 +293,41 @@ end
         ℒˡ = Breeze.Thermodynamics.liquid_latent_heat(model.temperature[i, j, k], constants)
         @test Λ.vapor == 0
         @test Λ.liquid ≈ ℒˡ / (constants.dry_air.heat_capacity * dynamics.exner_function[i, j, k]) rtol = 0.1
-        @test HE.filtered_thermodynamic_variable(i, j, k, pressure_grid, arguments...) ≈ θ[i, j, k] + Λ.liquid * qˡ[i, j, k]
     end
-    i, j, k = Tuple(clear)
-    @test HE.filtered_thermodynamic_variable(i, j, k, pressure_grid, arguments...) == θ[i, j, k]
+
+    # The contents of the prognostic densities of water: the moisture of the scheme carries that of cloud
+    # liquid where there is cloud and none in clear air, the rain that of liquid
+    Λᵉ = zeros(FT, size(pressure_grid)...)
+    Λʳ = zeros(FT, size(pressure_grid)...)
+    HE.compute_water_density_content!(Λᵉ, model, 1)
+    HE.compute_water_density_content!(Λʳ, model, 2)
+    for cell in (cloudy, clear)
+        i, j, k = Tuple(cell)
+        Λ = HE.composition_content(i, j, k, pressure_grid, arguments...)
+        @test Λʳ[cell] == Λ.liquid
+        @test Λᵉ[cell] == (cell == cloudy ? Λ.liquid : 0)
+    end
+
+    # What the filter of the projection reads: a = ∂θᵨ/∂χ of the tangent of the buoyancy, and Σ Λˣ qˣ
+    a = zeros(FT, size(pressure_grid)...)
+    Λq = zeros(FT, size(pressure_grid)...)
+    HE.compute_filter_tangent!(a, Λq, model.formulation, model.microphysics, model)
+    tangent = HE.buoyancy_tangent_fields(model)
+    HE.compute_buoyancy_tangent!(tangent, model.formulation, model.microphysics, model)
+    @test a == interior(tangent.a)
+    ρ = interior(dynamics.density)
+    @test Λq ≈ Λᵉ .* interior(model.moisture_density) ./ ρ .+ Λʳ .* interior(model.microphysical_fields.ρqʳ) ./ ρ
+    @test_throws ArgumentError HE.compute_filter_tangent!(a, Λq, nothing, model.microphysics, model)
+
+    # What the fill of negative water carries: the ratio of the tangents of the buoyancy in the water and in
+    # the thermodynamic variable, which is the content of the rain less its loading
+    Λᵇ = zeros(FT, size(pressure_grid)...)
+    for n in 1:2
+        HE.compute_water_density_buoyancy_content!(Λᵇ, model.formulation, model.microphysics, model, n)
+        @test Λᵇ ≈ interior(tangent.e[n]) ./ interior(tangent.a) rtol = 1e-13
+    end
+    @test all(Λᵇ .< Λʳ)
+    @test_throws ArgumentError HE.compute_water_density_buoyancy_content!(Λᵇ, nothing, model.microphysics, model, 1)
 end
 
 # The tangent of the buoyancy m θᵨ, which the fast operator of moist air acts on, against centered
@@ -523,6 +554,256 @@ end
     @test minimum(ratio) > 1
     @test maximum(ratio) < 5
     phase == :warm && @test maximum(ratio) > 2
+end
+
+# Rules 3 and 4 of design/moist_dynamics.md §4 and the fill of §5.1.
+
+@testset "Neighbours of the columns of the Gaussian grid" begin
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing)
+    neighbours = Array(model.dynamics.horizontal_operator.water_fill.neighbours)
+    @test neighbours == BreezeSpeedyWeatherExt.ring_neighbours(BreezeSpeedyWeatherExt.speedy_spectral_grid(CPU(), Float64, grid.conformal_mapping, Nz).grid)
+    @test size(neighbours, 1) == N
+    @test eltype(neighbours) == Int32
+    @test all(0 .≤ neighbours .≤ N)
+    degree = [count(>(0), neighbours[c, :]) for c in 1:N]
+    @test minimum(degree) ≥ 4
+    @test maximum(degree) == size(neighbours, 2)
+    # No column is its own neighbour, none is listed twice, and the relation is symmetric
+    @test all(c ∉ neighbours[c, :] for c in 1:N)
+    @test all(allunique(filter(>(0), neighbours[c, :])) for c in 1:N)
+    @test all(c ∈ neighbours[n, :] for c in 1:N for n in neighbours[c, :] if n > 0)
+    # The neighbours are near: within three mean spacings of the grid
+    λ = [grid.λᶜᶜᵃ[i, 1] for i in 1:N]
+    φ = [grid.φᶜᶜᵃ[i, 1] for i in 1:N]
+    angle(c, n) = acosd(clamp(sind(φ[c]) * sind(φ[n]) + cosd(φ[c]) * cosd(φ[n]) * cosd(λ[c] - λ[n]), -1, 1))
+    spacing = sqrt(4π / N) * 180 / π
+    @test maximum(angle(c, n) for c in 1:N for n in neighbours[c, :] if n > 0) < 3 * spacing
+end
+
+@testset "Fill of negative water [$(nameof(typeof(test_grid.z)))]" for test_grid in
+        (grid, spectral_column_grid(CPU(), FT; truncation = 31,
+                                    z = PressureLevelVerticalDiscretization(200 .* (1 .- collect(σ_faces)), collect(σ_faces))))
+
+    HE = Breeze.HydrostaticEquations
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
+        cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
+    model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, microphysics,
+                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+    dynamics = model.dynamics
+    fill = dynamics.horizontal_operator.water_fill
+    neighbours = Array(fill.neighbours)
+    ρθ = model.formulation.potential_temperature_density
+    ρqᵉ = model.moisture_density
+    ρqʳ = model.microphysical_fields.ρqʳ
+    T = model.temperature
+    θᵨ = dynamics.moisture.density_potential_temperature
+
+    # A warm isothermal atmosphere with a little vapor (no cloud), and rain of 1 g/kg in the middle layers
+    set!(model; pˢ = 1e5, θ = 300)
+    Π = Array(interior(dynamics.exner_function))
+    set!(model; θ = 290 ./ Π, qᵗ = 2e-3)
+    ρ = Array(interior(dynamics.density))
+    rain = zeros(FT, N, 1, Nz)
+    rain[:, 1, 3:6] .= 1e-3
+    start = (; ρθ = Array(interior(ρθ)), ρqᵉ = Array(interior(ρqᵉ)), ρqʳ = rain .* ρ)
+
+    # The thickness of the layers of the pressure-level grid follows the state: the volumes are those of
+    # the state that is filled
+    volumes() = [area[i] * Oceananigans.Operators.Δzᶜᶜᶜ(i, 1, k, test_grid) for i in 1:N, j in 1:1, k in 1:Nz]
+    mass(f, volume) = sum(Float64.(Array(interior(f))) .* volume)
+
+    # The state with the water `ρqᵉ` and `ρqʳ`, diagnosed, then filled: what the fill has changed
+    function filled(ρqᵉ′, ρqʳ′)
+        interior(ρθ) .= start.ρθ
+        interior(ρqᵉ) .= ρqᵉ′
+        interior(ρqʳ) .= ρqʳ′
+        Oceananigans.TimeSteppers.update_state!(model)
+        volume = volumes()
+        before = (; ρθ = Array(interior(ρθ)), ρqᵉ = Array(interior(ρqᵉ)), ρqʳ = Array(interior(ρqʳ)), T = Array(interior(T)),
+                    θᵨ = Array(interior(θᵨ)), X = mass(ρθ, volume), Qᵉ = mass(ρqᵉ, volume), Qʳ = mass(ρqʳ, volume), volume)
+        BreezeSpeedyWeatherExt.fill_negative_water!(model)
+        after = (; ρθ = Array(interior(ρθ)), ρqᵉ = Array(interior(ρqᵉ)), ρqʳ = Array(interior(ρqʳ)),
+                   X = mass(ρθ, volume), Qᵉ = mass(ρqᵉ, volume), Qʳ = mass(ρqʳ, volume))
+        Oceananigans.TimeSteppers.update_state!(model)
+        return before, (; after..., T = Array(interior(T)), θᵨ = Array(interior(θᵨ)))
+    end
+
+    rain_scale = 1e-3 * sum(ρ .* volumes())
+    conserves(before, after) = abs(after.Qᵉ / before.Qᵉ - 1) < 1e-13 && abs(after.Qʳ - before.Qʳ) < 1e-13 * rain_scale &&
+                               abs(after.X / before.X - 1) < 1e-13
+
+    defaults = (BreezeSpeedyWeatherExt.WATER_FILL[], BreezeSpeedyWeatherExt.WATER_FILL_DIAGNOSTICS[])
+    BreezeSpeedyWeatherExt.WATER_FILL_DIAGNOSTICS[] = true
+    try
+        # 1. Nothing is negative: nothing is done
+        before, after = filled(start.ρqᵉ, start.ρqʳ)
+        @test after.ρqᵉ == before.ρqᵉ
+        @test after.ρqʳ == before.ρqʳ
+        @test after.ρθ == before.ρθ
+        @test fill.diagnostics.negative == [0, 0]
+        @test fill.diagnostics.negative_cells == [0, 0]
+
+        # 2. Negative cells with water above and below them: the column fills them. Vapor in one cell
+        # out of 37 at levels 2 to 7, rain at level 4 of one column out of 11.
+        ρqᵉ′ = copy(start.ρqᵉ)
+        ρqʳ′ = copy(start.ρqʳ)
+        for i in 1:N, k in 2:Nz-1
+            (i + 5k) % 37 == 0 && (ρqᵉ′[i, 1, k] = - 0.3 * start.ρqᵉ[i, 1, k])
+            i % 11 == 0 && k == 4 && (ρqʳ′[i, 1, k] = - 0.2 * start.ρqʳ[i, 1, k])
+        end
+        before, after = filled(ρqᵉ′, ρqʳ′)
+        @test count(<(0), before.ρqᵉ) > 50
+        @test count(<(0), before.ρqʳ) > 50
+        @test fill.diagnostics.negative_cells == [count(<(0), before.ρqᵉ), count(<(0), before.ρqʳ)]
+        @test fill.diagnostics.negative[2] ≈ - sum(min.(before.ρqʳ, 0) .* before.volume)
+        @test fill.diagnostics.left_by_columns == [0, 0]
+        @test fill.diagnostics.global_scalings == [0, 0]
+        @test minimum(after.ρqᵉ) ≥ 0
+        @test minimum(after.ρqʳ) ≥ 0
+        @test conserves(before, after)
+        # The cells that were negative are at zero, and nothing has changed away from them
+        @test all(after.ρqᵉ[before.ρqᵉ .< 0] .== 0)
+        @test all(after.ρqʳ[before.ρqʳ .< 0] .== 0)
+        near(negative) = [any(negative[i, 1, max(k-1, 1):min(k+1, Nz)]) for i in 1:N, j in 1:1, k in 1:Nz]
+        away = .!near(before.ρqᵉ .< 0) .& .!near(before.ρqʳ .< 0)
+        @test count(away) > N
+        @test after.ρqᵉ[away] == before.ρqᵉ[away]
+        @test after.ρqʳ[away] == before.ρqʳ[away]
+        @test after.ρθ[away] == before.ρθ[away]
+        # The water that fills a cell carries what keeps the buoyancy of the cell it leaves: the fluxes are in
+        # ρθ, and the density potential temperature stays where it was in the cells that gave. In those that
+        # took it moves by the difference of the two tangents, a fraction of what the control below moves.
+        changed = (after.ρqᵉ .!= before.ρqᵉ) .| (after.ρqʳ .!= before.ρqʳ)
+        @test count(changed) > 100
+        @test maximum(abs, after.ρθ[changed] .- before.ρθ[changed]) > 1e-3 * maximum(ρ)
+        @test maximum(abs, after.θᵨ .- before.θᵨ) < 0.05
+        gave_rain = after.ρqʳ .< before.ρqʳ
+        @test count(gave_rain) > 50
+
+        # A control, the content that keeps the temperature: vapor has none, and the cells that gave rain
+        # keep their temperature. The loading has moved with the water, and the buoyancy with it.
+        BreezeSpeedyWeatherExt.WATER_FILL[] = :content
+        before, after = filled(ρqᵉ′, ρqʳ′)
+        vapor_only = near(before.ρqᵉ .< 0) .& .!near(before.ρqʳ .< 0)
+        @test after.ρθ[vapor_only] == before.ρθ[vapor_only]
+        @test minimum(after.ρqʳ) ≥ 0
+        @test conserves(before, after)
+        @test maximum(abs, after.T[gave_rain] .- before.T[gave_rain]) < 0.02
+        @test maximum(abs, after.θᵨ .- before.θᵨ) > 0.1
+
+        # Another, no content: the rain that leaves a cell leaves its latent heat there
+        BreezeSpeedyWeatherExt.WATER_FILL[] = :mass
+        before, after = filled(ρqᵉ′, ρqʳ′)
+        @test after.ρθ == before.ρθ
+        @test minimum(after.ρqʳ) ≥ 0
+        @test maximum(abs, after.T[gave_rain] .- before.T[gave_rain]) > 0.1
+        BreezeSpeedyWeatherExt.WATER_FILL[] = :none
+        before, after = filled(ρqᵉ′, ρqʳ′)
+        @test after.ρqʳ == before.ρqʳ
+        BreezeSpeedyWeatherExt.WATER_FILL[] = :buoyancy
+
+        # 3. Columns whose rain is negative at every level it has: the columns next to them fill them
+        ρqʳ′ = copy(start.ρqʳ)
+        holes = 40:97:N
+        ρqʳ′[holes, 1, :] .*= -0.5
+        before, after = filled(start.ρqᵉ, ρqʳ′)
+        @test fill.diagnostics.left_by_columns[2] ≈ fill.diagnostics.negative[2]
+        @test fill.diagnostics.left_by_rings == [0, 0]
+        @test fill.diagnostics.global_scalings == [0, 0]
+        @test minimum(after.ρqʳ) ≥ 0
+        @test all(after.ρqʳ[holes, 1, :] .== 0)
+        @test conserves(before, after)
+        touched = falses(N)
+        for c in holes
+            touched[c] = true
+            touched[filter(>(0), neighbours[c, :])] .= true
+        end
+        @test after.ρqʳ[.!touched, 1, :] == before.ρqʳ[.!touched, 1, :]
+        @test after.ρθ[.!touched, 1, :] == before.ρθ[.!touched, 1, :]
+        @test all(after.ρqʳ[touched, 1, 3:6] .< before.ρqʳ[touched, 1, 3:6] .|| before.ρqʳ[touched, 1, 3:6] .< 0)
+        @test maximum(abs, after.θᵨ .- before.θᵨ) < 0.05
+        @test after.ρqᵉ == before.ρqᵉ
+
+        # 4. A neighbour that is asked for more than it holds gives all it has, and what is left negative
+        # then is taken from all the rain in proportion: rain in one column out of 50, negative elsewhere
+        ρqʳ′ = - 0.01 .* start.ρqʳ
+        ρqʳ′[1:50:N, 1, :] .= start.ρqʳ[1:50:N, 1, :]
+        before, after = filled(start.ρqᵉ, ρqʳ′)
+        @test before.Qʳ > 0
+        @test fill.diagnostics.left_by_rings[2] > 0
+        @test fill.diagnostics.global_scalings == [0, 1]
+        @test minimum(after.ρqʳ) ≥ 0
+        @test conserves(before, after)
+        @test after.ρqᵉ == before.ρqᵉ
+
+        # More negative rain than rain: all of it goes, and nothing is left negative
+        before, after = filled(start.ρqᵉ, start.ρqʳ .* [i % 10 == 0 ? 1 : -1 for i in 1:N])
+        @test before.Qʳ < 0
+        @test minimum(after.ρqʳ) ≥ 0
+        @test maximum(after.ρqʳ) == 0
+    finally
+        BreezeSpeedyWeatherExt.WATER_FILL[], BreezeSpeedyWeatherExt.WATER_FILL_DIAGNOSTICS[] = defaults
+    end
+end
+
+# The projection of moist air filters the density potential temperature at fixed water. In a sector the air
+# holds twelve times the vapor of the air around it, and is colder by what gives it the same density: the
+# pressure-gradient force sees no edge, and the filter must make none. A filter of the potential
+# temperature itself smooths its jump and leaves that of the vapor.
+@testset "The projection filters the buoyancy and leaves the water [$variable]" for variable in (:buoyancy, :thermodynamic)
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
+        cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
+    σ = collect(σ_faces)
+    pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z = PressureLevelVerticalDiscretization(200 .* (1 .- σ), σ))
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, microphysics,
+                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+    dynamics = model.dynamics
+    constants = model.thermodynamic_constants
+    Rᵈ = Breeze.Thermodynamics.dry_air_gas_constant(constants)
+    Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
+
+    set!(model; pˢ = 1e5, θ = 300)
+    Π = Array(interior(dynamics.exner_function))
+    λ = [pressure_grid.λᶜᶜᵃ[i, 1] for i in 1:N]
+    φ = [pressure_grid.φᶜᶜᵃ[i, 1] for i in 1:N]
+    q = [90 ≤ λ[i] < 270 && abs(φ[i]) ≤ 60 && k ≤ 2 ? 12e-3 : 1e-3 for i in 1:N, j in 1:1, k in 1:Nz]
+    set!(model; θ = 300 ./ (1 .+ (Rᵛ / Rᵈ - 1) .* q) ./ Π, qᵗ = q)
+
+    θ = model.formulation.potential_temperature
+    θᵨ = dynamics.moisture.density_potential_temperature
+    @test maximum(abs, interior(θᵨ) .* Π .- 300) < 1e-9
+    @test maximum(interior(θ, :, 1, 1)) - minimum(interior(θ, :, 1, 1)) > 1.5
+    @test maximum(abs, interior(model.microphysical_fields.qˡ)) == 0
+    θ₀ = Array(interior(θ))
+    # The water of a layer is its density times its thickness, which on this grid follows the temperature
+    thickness() = [Oceananigans.Operators.Δzᶜᶜᶜ(i, 1, k, pressure_grid) for i in 1:N, j in 1:1, k in 1:Nz]
+    water₀ = (Array(interior(model.moisture_density)) .* thickness(), Array(interior(model.microphysical_fields.ρqʳ)))
+
+    default = BreezeSpeedyWeatherExt.FILTERED_VARIABLE[]
+    BreezeSpeedyWeatherExt.FILTERED_VARIABLE[] = variable
+    try
+        BreezeSpeedyWeatherExt.spectral_projection!(model, 1200)
+    finally
+        BreezeSpeedyWeatherExt.FILTERED_VARIABLE[] = default
+    end
+    Oceananigans.TimeSteppers.update_state!(model)
+
+    @test Array(interior(model.moisture_density)) .* thickness() ≈ water₀[1] rtol = 1e-13
+    @test Array(interior(model.microphysical_fields.ρqʳ)) == water₀[2]
+    if variable == :buoyancy
+        @test maximum(abs, interior(θ) .- θ₀) < 1e-7
+        @test maximum(abs, interior(θᵨ) .* Π .- 300) < 1e-7
+    else
+        @test maximum(abs, interior(θ) .- θ₀) > 0.1
+        @test maximum(abs, interior(θᵨ) .* Π .- 300) > 0.1
+    end
 end
 
 @testset "HydrostaticSpectralDynamics needs the column grid" begin

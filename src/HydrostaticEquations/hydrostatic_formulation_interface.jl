@@ -13,7 +13,9 @@
 #   compute_buoyancy_tangent!(tangent, formulation, microphysics, model)   the tangent of m θᵨ in X, Qˣ and pˢ
 #   buoyancy_increment(i, j, k, tangent, δX, δQ, δpˢ)   its application to an increment or a tendency
 #   composition_content(i, j, k, grid, formulation, …)  Λˣ: X carried per unit of water moved at fixed T and p
-#   filtered_thermodynamic_variable(i, j, k, grid, formulation, …)   the variable free of composition, χ + Σ Λˣ qˣ
+#   compute_water_density_content!(Λ, model, n)     Λ of the n-th prognostic density of water, in every cell
+#   compute_water_density_buoyancy_content!(Λ, formulation, microphysics, model, n)   Λᵇ: X per unit of that water moved at fixed θᵨ
+#   compute_filter_tangent!(a, Λq, formulation, microphysics, model)   what a filter of θᵨ at fixed water needs
 #
 # Each has a method for `LiquidIcePotentialTemperatureFormulation`. The other formulations are
 # dispatch targets: their methods throw until they are written.
@@ -110,28 +112,120 @@ The contents of the condensate are those of `AtmosphereModels.condensate_content
     return (; vapor = zero(χˡ), liquid = - χˡ, ice = - χⁱ)
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return the specific thermodynamic variable of `formulation` at cell `(i, j, k)` without the content of
-its condensate, `χ + Λˡ qˡ + Λⁱ qⁱ` (see `composition_content`): the variable that a spectral
-filter or a diffusion may smooth where the water stays in place, without turning the imprint of the
-condensate into heat.
-"""
-@inline filtered_thermodynamic_variable(i, j, k, grid, formulation, args...) = unsupported_formulation(formulation)
-
-@inline function filtered_thermodynamic_variable(i, j, k, grid, formulation::LiquidIcePotentialTemperatureFormulation,
-                                                 dynamics, constants, microphysics, microphysical_fields,
-                                                 specific_prognostic_moisture, temperature)
+# The contents of the prognostic densities of water, in the order of `water_density_names`: the moisture
+# density of the scheme carries the content of the phases that a change of it takes at fixed temperature
+# (`prognostic_moisture_phase_fractions`: vapor in clear air, cloud condensate in the cloudy cells of a
+# scheme that adjusts to saturation), and every other density that of its phase.
+@inline function water_density_contents(i, j, k, grid, formulation, dynamics, constants, microphysics, microphysical_fields,
+                                        specific_prognostic_moisture, temperature, liquid_fractions)
     Λ = composition_content(i, j, k, grid, formulation, dynamics, constants, microphysics,
                             microphysical_fields, specific_prognostic_moisture, temperature)
     @inbounds begin
         ρ = AtmosphereModels.total_density(dynamics)[i, j, k]
         qᵛᵉ = specific_prognostic_moisture[i, j, k]
-        χ = formulation.potential_temperature[i, j, k]
     end
     q = AtmosphereModels.grid_moisture_fractions(i, j, k, grid, microphysics, ρ, qᵛᵉ, microphysical_fields)
-    return χ + Λ.liquid * q.liquid + Λ.ice * q.ice
+    fᵛ, fˡ, fⁱ = AtmosphereModels.prognostic_moisture_phase_fractions(i, j, k, grid, microphysics, microphysical_fields, q)
+    moisture = fᵛ * Λ.vapor + fˡ * Λ.liquid + fⁱ * Λ.ice
+    return (moisture, map(f -> f * Λ.liquid + (1 - f) * Λ.ice, liquid_fractions)...)
+end
+
+# What the kernels of the contents read of the model
+function water_content_arguments(model)
+    microphysics = model.microphysics
+    condensate_names = AtmosphereModels.prognostic_field_names(microphysics)
+    liquid_fractions = map(name -> AtmosphereModels.condensate_liquid_fraction(microphysics, Val(name)), condensate_names)
+    return (model.formulation, model.dynamics, model.thermodynamic_constants, microphysics, model.microphysical_fields,
+            AtmosphereModels.specific_prognostic_moisture(model), model.temperature, liquid_fractions)
+end
+
+# A state that has not been diagnosed (a temperature of zero) has no content
+@inline finite_or_zero(Λ) = ifelse(isfinite(Λ), Λ, zero(Λ))
+
+@kernel function _compute_water_density_content!(Λ, n, grid, arguments)
+    i, j, k = @index(Global, NTuple)
+    contents = water_density_contents(i, j, k, grid, arguments...)
+    @inbounds Λ[i, j, k] = finite_or_zero(contents[n])
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Compute, in every cell, the content `Λ` of the specific thermodynamic variable per unit of the `n`-th
+prognostic density of water of moist `model`, in the order of `water_density_names(model)` (see
+`composition_content`), from the temperature and the partition of the water that `update_state!` has
+diagnosed. An operation that moves the mass `f` of that water alone out of a cell and into another
+adds `Λ f` to the thermodynamic variable `X` of the cell it leaves and takes it from the cell it enters,
+so that it moves water at the temperature of the cell it leaves and not heat.
+"""
+function compute_water_density_content!(Λ, model, n)
+    grid = model.grid
+    launch!(grid.architecture, grid, :xyz, _compute_water_density_content!, Λ, n, grid, water_content_arguments(model))
+    return nothing
+end
+
+@inline carried_content(i, j, k, ::Tuple{}, ::Tuple{}, ρ) = zero(ρ)
+@inline carried_content(i, j, k, contents::Tuple, densities::Tuple, ρ) =
+    @inbounds first(contents) * first(densities)[i, j, k] / ρ + carried_content(i, j, k, Base.tail(contents), Base.tail(densities), ρ)
+
+# The content that keeps the buoyancy: water that leaves a cell with Λᵇ of the thermodynamic variable per unit
+# of water, Λᵇ = eˣ / a of the tangent of `compute_buoyancy_tangent!`, leaves θᵨ of the cell where it was, to
+# first order, and so does the cell that takes it. It is the content of `compute_water_density_content!`
+# less what the loading and the virtual effect of that water weigh in θᵨ.
+@kernel function _compute_water_density_buoyancy_content!(Λ, n, grid, s, constants)
+    i, j, k = @index(Global, NTuple)
+    ∂θᵨ = buoyancy_sensitivities(i, j, k, grid, s, constants)
+    e = (∂θᵨ.moisture, map(f -> f * ∂θᵨ.liquid + (1 - f) * ∂θᵨ.ice, s.liquid_fractions)...)
+    @inbounds Λ[i, j, k] = finite_or_zero(e[n] / ∂θᵨ.a)
+end
+
+compute_water_density_buoyancy_content!(Λ, formulation, microphysics, model, n, equilibrium...) = unsupported_formulation(formulation)
+
+function compute_water_density_buoyancy_content!(Λ, formulation::LiquidIcePotentialTemperatureFormulation, microphysics, model, n,
+                                                 equilibrium = AtmosphereModels.saturation_adjusted_equilibrium(microphysics))
+    grid = model.grid
+    state = buoyancy_tangent_state(formulation, microphysics, model, equilibrium)
+    launch!(grid.architecture, grid, :xyz, _compute_water_density_buoyancy_content!, Λ, n, grid, state,
+            model.thermodynamic_constants)
+    return nothing
+end
+
+@kernel function _compute_filter_tangent!(a, Λq, grid, s, densities, arguments, constants)
+    i, j, k = @index(Global, NTuple)
+    ∂θᵨ = buoyancy_sensitivities(i, j, k, grid, s, constants)
+    contents = water_density_contents(i, j, k, grid, arguments...)
+    @inbounds begin
+        ρ = s.ρ[i, j, k]
+        a[i, j, k] = ∂θᵨ.a
+        Λq[i, j, k] = finite_or_zero(carried_content(i, j, k, contents, densities, ifelse(ρ == 0, one(ρ), ρ)))
+    end
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Compute what the end-of-step filter of a hydrostatic core needs of moist `model` at its current
+state, which has been diagnosed: `a = ∂θᵨ/∂χ`, the sensitivity of the density potential temperature to
+the specific thermodynamic variable at fixed water and pressure, and `Λq = Σₓ Λˣ qˣ`, the content of the
+thermodynamic variable that the prognostic water carries (see `compute_water_density_content!`).
+
+The filter smooths the density potential temperature `θᵨ`, which is what the pressure-gradient force
+reads, and leaves the water as it is: the thermodynamic variable takes `δχ = δθᵨ / a`, the tangent of
+`compute_buoyancy_tangent!` at fixed water. A jump of `χ` that a jump of the water compensates in `θᵨ`
+(the virtual effect of vapor, the loading and the latent content of condensate) is then left alone
+with its water, where a filter of `χ` itself would turn it into buoyancy. `a` is taken along the adjusted
+partition in the cloudy cells of a scheme that adjusts to the phase `equilibrium`, as the diagnosis does.
+"""
+compute_filter_tangent!(a, Λq, formulation, microphysics, model, equilibrium...) = unsupported_formulation(formulation)
+
+function compute_filter_tangent!(a, Λq, formulation::LiquidIcePotentialTemperatureFormulation, microphysics, model,
+                                 equilibrium = AtmosphereModels.saturation_adjusted_equilibrium(microphysics))
+    grid = model.grid
+    constants = model.thermodynamic_constants
+    state = buoyancy_tangent_state(formulation, microphysics, model, equilibrium)
+    launch!(grid.architecture, grid, :xyz, _compute_filter_tangent!, a, Λq, grid, state, water_densities(model),
+            water_content_arguments(model), constants)
+    return nothing
 end
 
 #####
@@ -212,6 +306,17 @@ compute_buoyancy_tangent!(tangent, formulation, microphysics, model, equilibrium
 function compute_buoyancy_tangent!(tangent, formulation::LiquidIcePotentialTemperatureFormulation, microphysics, model,
                                    equilibrium = AtmosphereModels.saturation_adjusted_equilibrium(microphysics))
     grid = model.grid
+    constants = model.thermodynamic_constants
+    state = buoyancy_tangent_state(formulation, microphysics, model, equilibrium)
+
+    launch!(grid.architecture, grid, :xyz, _compute_buoyancy_tangent!, tangent.a, tangent.e, tangent.sᵖ, grid,
+            state, constants, constants.gravitational_acceleration)
+
+    return nothing
+end
+
+# What the kernels of the tangent read of the model
+function buoyancy_tangent_state(formulation::LiquidIcePotentialTemperatureFormulation, microphysics, model, equilibrium)
     dynamics = model.dynamics
     constants = model.thermodynamic_constants
     water = hydrostatic_water_fields(microphysics, model.microphysical_fields)
@@ -219,19 +324,14 @@ function compute_buoyancy_tangent!(tangent, formulation::LiquidIcePotentialTempe
     liquid_fractions = map(name -> AtmosphereModels.condensate_liquid_fraction(microphysics, Val(name)), condensate_names)
     condensates = map(name -> model.microphysical_fields[name], condensate_names)
 
-    state = (; χ = formulation.potential_temperature, T = model.temperature,
-               Π = dynamics.exner_function, Πᶠ = dynamics.interface_exner_function,
-               ρ = dynamics.density, qᵛ = water.qᵛ, qˡ = water.qˡ, qⁱ = water.qⁱ,
-               ρqᵐ = model.moisture_density, condensates, liquid_fractions,
-               A = dynamics.pressure_coefficient, B = dynamics.surface_pressure_coefficient,
-               pˢ = dynamics.surface_pressure, p = dynamics.pressure,
-               κ = dry_air_gas_constant(constants) / constants.dry_air.heat_capacity,
-               microphysics, equilibrium, microphysical_fields = model.microphysical_fields)
-
-    launch!(grid.architecture, grid, :xyz, _compute_buoyancy_tangent!, tangent.a, tangent.e, tangent.sᵖ, grid,
-            state, constants, constants.gravitational_acceleration)
-
-    return nothing
+    return (; χ = formulation.potential_temperature, T = model.temperature,
+              Π = dynamics.exner_function, Πᶠ = dynamics.interface_exner_function,
+              ρ = dynamics.density, qᵛ = water.qᵛ, qˡ = water.qˡ, qⁱ = water.qⁱ,
+              ρqᵐ = model.moisture_density, condensates, liquid_fractions,
+              A = dynamics.pressure_coefficient, B = dynamics.surface_pressure_coefficient,
+              pˢ = dynamics.surface_pressure, p = dynamics.pressure,
+              κ = dry_air_gas_constant(constants) / constants.dry_air.heat_capacity,
+              microphysics, equilibrium, microphysical_fields = model.microphysical_fields)
 end
 
 # The sensitivities of θᵨ with the partition held, (; a, vapor, liquid, ice, exner): to χ, to the mass

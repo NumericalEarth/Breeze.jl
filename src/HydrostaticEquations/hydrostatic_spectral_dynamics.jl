@@ -46,8 +46,10 @@ The Coriolis force is part of the spectral dynamics: build the model with `corio
 With a microphysics scheme the model is that of moist `HydrostaticDynamics`: the pressure-gradient
 force is that of the density potential temperature, and the prognostic densities of water are
 carried along the coordinate surfaces by the spectral divergence of their fluxes, `∇·(m q 𝐕)` with
-the mass flux of continuity. That transport is not bounded: the water is neither projected on the
-spherical harmonics nor damped, and its mass fractions can undershoot.
+the mass flux of continuity. That transport is not bounded. The water is neither projected on the
+spherical harmonics nor damped: at the end of every step the water that is negative is filled by
+conservative fluxes from the cells next to it, which carry what keeps the buoyancy of both cells,
+and the hyperdiffusion that damps `θ` in dry air damps the density potential temperature at fixed water.
 
 Build the grid with [`spectral_column_grid`](@ref). Requires `using SpeedyWeather`.
 
