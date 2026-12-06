@@ -373,13 +373,30 @@ function rain_fall_speed end
 # The horizontal velocities, whose kinetic energy the water carries through the ground
 horizontal_velocities(model) = (u = model.velocities.u, v = model.velocities.v)
 
-column_mass_densities(model) = (water_densities(model)..., values(model.tracers)...)
+column_mass_densities(model) = (transported_water_densities(model)..., values(model.tracers)...)
+
+# Every prognostic density that the moisture carries: the moisture density and all the prognostic
+# densities of the microphysics scheme, water or not (number moments, rime volume), in the order of
+# `prognostic_field_names`. These are carried at a fixed value per unit mass when the mass of a
+# layer changes, and transported as mass fractions.
+transported_water_densities(model) = (model.moisture_density,
+                                      map(name -> model.microphysical_fields[name],
+                                          AtmosphereModels.prognostic_field_names(model.microphysics))...)
 
 # The prognostic densities of water: the moisture density and the prognostic densities of the
-# microphysics scheme, all of which are water in the supported schemes
+# microphysics scheme that are masses of water (`condensate_field_names`). A number moment or a
+# property of a population (P3's ρnʳ, ρnⁱ, the rime ρqᶠ already counted in ρqⁱ, ρbᶠ) is not water.
+# For a scheme whose prognostic densities are all water this is `transported_water_densities`.
 water_densities(model) = (model.moisture_density,
                           map(name -> model.microphysical_fields[name],
-                              AtmosphereModels.prognostic_field_names(model.microphysics))...)
+                              prognostic_water_names(model.microphysics))...)
+
+prognostic_water_names(microphysics) = prognostic_water_names(AtmosphereModels.prognostic_field_names(microphysics),
+                                                              AtmosphereModels.condensate_field_names(microphysics))
+prognostic_water_names(::Tuple{}, condensates) = ()
+prognostic_water_names(names::Tuple, condensates) =
+    first(names) ∈ condensates ? (first(names), prognostic_water_names(Base.tail(names), condensates)...) :
+                                 prognostic_water_names(Base.tail(names), condensates)
 
 @inline sum_at(i, j, k, ::Tuple{}) = 0
 @inline sum_at(i, j, k, fields::Tuple) = @inbounds first(fields)[i, j, k] + sum_at(i, j, k, Base.tail(fields))
@@ -538,7 +555,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Throw an `ArgumentError` unless every prognostic density of water of `model` is a number.
 """
 function validate_moist_state(model)
-    for ρq in water_densities(model)
+    for ρq in transported_water_densities(model)
         (isfinite(minimum(ρq)) && isfinite(maximum(ρq))) ||
             throw(ArgumentError("A density of water of HydrostaticDynamics is not a number: the integration has failed."))
     end
@@ -553,7 +570,7 @@ end
 @inline cell_state_defects(ρ, ρqˣ...) = ifelse(ρ > 0, 0x00, 0x01) | ifelse(all_finite(ρqˣ...), 0x00, 0x02)
 
 # The defects of all the cells of `model`, in one reduction over the dry density and the densities of water
-state_defects(model) = state_defects(model.grid, model.dynamics.density, water_densities(model))
+state_defects(model) = state_defects(model.grid, model.dynamics.density, transported_water_densities(model))
 
 state_defects(grid, ρ, ρqˣ) = mapreduce(cell_state_defects, |, interior(ρ), map(interior, ρqˣ)...; init=0x00)
 
@@ -1087,6 +1104,74 @@ function add_sedimentation_tendencies!(model)
             water_densities(model), model.formulation.potential_temperature, dynamics.exner_function, model.temperature,
             model.thermodynamic_constants, sedimentation_euler_step(model), weight, stage, per_volume, to_layer_mass)
 
+    add_moment_sedimentation_tendencies!(model)
+
+    return nothing
+end
+
+#####
+##### Sedimentation of the moments that are not masses of water
+#####
+#
+# A scheme with several moments per category (P3: the numbers ρnʳ, ρnⁱ, the rime mass ρqᶠ and
+# volume ρbᶠ) declares a `sedimentation_velocity` for moments that are not in
+# `condensate_field_names`: they fall with their category (the number moments with its
+# number-weighted speed, the rime with the mass-weighted speed of the ice) but carry no water and no
+# enthalpy, so `model.sedimentation` does not hold them. They fall here with the same implicit
+# donor-cell flux over the forward Euler step of the stage as the masses (`fall_through_cell!`):
+#
+#   C⁺ = (C + Δtᵉ F⁺) / (1 + r Δtᵉ) ,   F⁻ = r C⁺ ,   G += (F⁺ - F⁻) / Δz ,
+#
+# so they stay non-negative at any Courant number, and a moment that falls at the speed of its mass
+# keeps its ratio to that mass. What falls through the ground leaves the model; nothing enters
+# through the top.
+
+sedimenting_moment_names(microphysics, μ) = sedimenting_moment_names(microphysics, μ,
+                                                                     AtmosphereModels.prognostic_field_names(microphysics),
+                                                                     AtmosphereModels.condensate_field_names(microphysics))
+sedimenting_moment_names(microphysics, μ, ::Tuple{}, condensates) = ()
+function sedimenting_moment_names(microphysics, μ, names::Tuple, condensates)
+    name = first(names)
+    rest = sedimenting_moment_names(microphysics, μ, Base.tail(names), condensates)
+    moment = name ∉ condensates && !isnothing(AtmosphereModels.sedimentation_velocity(microphysics, μ, Val(name)))
+    return moment ? (name, rest...) : rest
+end
+
+@inline fall_moments_through_cell!(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, Δz, Δtᵉ) = ()
+
+@inline function fall_moments_through_cell!(i, j, k, grid, G::Tuple, C::Tuple, W::Tuple, inflows::Tuple, Δz, Δtᵉ)
+    F⁺ = first(inflows)
+    @inbounds begin
+        rate = max(0, - first(W)[i, j, k]) / Δz
+        Cᵏ = max(0, first(C)[i, j, k]) * Δz
+    end
+    C⁺, _ = AtmosphereModels.implicit_upwind_fall(Cᵏ, Δtᵉ * F⁺, rate * Δtᵉ)
+    F⁻ = rate * C⁺
+    @inbounds first(G)[i, j, k] += (F⁺ - F⁻) / Δz
+    return (F⁻, fall_moments_through_cell!(i, j, k, grid, Base.tail(G), Base.tail(C), Base.tail(W), Base.tail(inflows), Δz, Δtᵉ)...)
+end
+
+@kernel function _add_moment_sedimentation_tendencies!(G, C, W, grid, Δtᵉ)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    inflows = no_inflows(grid, C)
+    for k in Nz:-1:1
+        Δz = Δzᶜᶜᶜ(i, j, k, grid)
+        inflows = fall_moments_through_cell!(i, j, k, grid, G, C, W, inflows, Δz, Δtᵉ)
+    end
+end
+
+function add_moment_sedimentation_tendencies!(model)
+    microphysics = model.microphysics
+    μ = model.microphysical_fields
+    names = sedimenting_moment_names(microphysics, μ)
+    isempty(names) && return nothing
+    grid = model.grid
+    Gⁿ = model.timestepper.Gⁿ
+    G = map(name -> Gⁿ[name], names)
+    C = map(name -> μ[name], names)
+    W = map(name -> AtmosphereModels.sedimentation_velocity(microphysics, μ, Val(name)), names)
+    launch!(grid.architecture, grid, :xy, _add_moment_sedimentation_tendencies!, G, C, W, grid, sedimentation_euler_step(model))
     return nothing
 end
 
