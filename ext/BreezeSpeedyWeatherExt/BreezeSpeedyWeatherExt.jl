@@ -1000,6 +1000,7 @@ end
 include("water_fill.jl")
 include("batched_spectral_transform.jl")
 include("batched_spectral_dynamics.jl")
+include("batched_water_fill.jl")
 include("exponential_multirate_infinitesimal_step.jl")
 include("batched_exponential_stage.jl")
 
