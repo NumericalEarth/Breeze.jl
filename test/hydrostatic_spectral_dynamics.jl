@@ -182,6 +182,64 @@ end
     @test maximum(abs, interior(dynamics.moisture.ledger.surface_rain)) == 0
 end
 
+# Rung M2 of the moist ladder, in short: a uniform mass fraction of water in a flow with fast waves stays
+# uniform, because the water takes the transport of every stage that the mass takes, its fast correction
+# included. Without the correction of the water the stages dilute it.
+@testset "Uniform water under MIS3C-exponential [water correction: $water_correction]" for water_correction in (true, false)
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
+        cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
+
+    pᵗ = 200
+    σ = collect(σ_faces)
+    z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
+    pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
+
+    default = BreezeSpeedyWeatherExt.WATER_CORRECTION[]
+    BreezeSpeedyWeatherExt.WATER_CORRECTION[] = water_correction
+    try
+        model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                                coriolis = nothing, microphysics, timestepper = :ExponentialMultirateInfinitesimalStep,
+                                formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+        dynamics = model.dynamics
+
+        # An unbalanced warm anomaly and a zonal flow, and a uniform unsaturated total water
+        set!(model; pˢ = 1e5, θ = 300)
+        p = Array(interior(dynamics.pressure))
+        Π = Array(interior(dynamics.exner_function))
+        λ = reshape([pressure_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+        φ = reshape([pressure_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+        T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+        u₀ = 20 .* cosd.(φ) .* ones(1, 1, Nz)
+        q₀ = 1e-5
+        set!(model; u = u₀, v = 0, θ = T ./ Π, qᵗ = q₀)
+
+        pˢ = dynamics.surface_pressure
+        ρqᵉ = model.moisture_density
+        ρqʳ = model.microphysical_fields.ρqʳ
+        specific_water() = (interior(ρqᵉ) .+ interior(ρqʳ)) ./ interior(dynamics.density)
+        Δσ = reshape(σ[1:end-1] .- σ[2:end], 1, 1, Nz)
+        water() = sum(specific_water() .* Δσ .* (interior(pˢ) .- pᵗ) .* area)
+        W₀ = water()
+
+        for _ in 1:6
+            time_step!(model, 1200)
+        end
+
+        @test maximum(abs, interior(pˢ) .- 1e5) > 1
+        @test maximum(abs, interior(model.microphysical_fields.qˡ)) == 0
+        @test abs(water() / W₀ - 1) < 1e-12
+        if water_correction
+            @test maximum(abs, specific_water() ./ q₀ .- 1) < 1e-11
+        else
+            @test maximum(abs, specific_water() ./ q₀ .- 1) > 1e-8
+        end
+    finally
+        BreezeSpeedyWeatherExt.WATER_CORRECTION[] = default
+    end
+end
+
 # The spectral core reads the thermodynamic formulation through the interface of the hydrostatic cores
 @testset "Formulation interface of the hydrostatic cores" begin
     HE = Breeze.HydrostaticEquations

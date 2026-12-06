@@ -29,8 +29,12 @@ using .LinearAlgebra: eigen, inv, cond, mul!, transpose
 # of the resting reference, Δσᵀ and 𝒜, applied to the net integrated divergence.
 # `FAST_RESYNC`: with `:flux`, the modal pressure of a stage is recomputed from the increments that the
 # stage has made, whose scalars the reference operator did not make.
+# `WATER_CORRECTION`: the densities of water take the correction of the stage with the mass and the
+# thermodynamic density (in flux form, or with `:reference` at the mass fraction of the frozen state);
+# `false` leaves them to the plain recombination, which does not keep a uniform mass fraction uniform.
 const FAST_CORRECTION = Ref(:flux)
 const FAST_RESYNC = Ref(true)
+const WATER_CORRECTION = Ref(true)
 
 struct ExponentialMultirateInfinitesimalStep{TB, U0, TG, RG, RY, TI, FT} <: AbstractTimeStepper
     tableau :: TB
@@ -556,9 +560,10 @@ function add_flux_form_corrections!(ΔY, U⁰, fast, op, model, names, ρχ_name
 end
 
 # The correction of the water with the column operators of the reference (design/moist_spectral_path.md
-# §2.5 has the stages recombine the water as ρθ; this is what that takes). The exact fast solve corrects the surface pressure of the stage by δpˢ, which
-# is in `op.grid_surface`, and with it the mass of every layer by ΔB δpˢ / g. The water of the layer takes
-# the same correction at its mass fraction qⁿ of the start of the step,
+# §2.5 has the stages recombine the water as ρθ; this is what that takes). The exact fast solve corrects
+# the surface pressure of the stage by δpˢ, which is in `op.grid_surface`, and with it the mass of every
+# layer by ΔB δpˢ / g. The water of the layer takes the same correction at its mass fraction qⁿ of the
+# start of the step,
 #
 #   δ(m q) = qⁿ ΔB δpˢ / g ,
 #
@@ -580,11 +585,11 @@ end
 
 # `U⁰` and the increments are in the units of the stages (on a pressure-level grid masses per unit area,
 # as `fast.frozen.ρ`; on the σ grid densities per unit of the coordinate)
-function add_water_corrections!(ΔY, U⁰, fast, op, model)
+function add_water_corrections!(ΔY, U⁰, fast, op, model, names)
     grid = model.grid
     g = model.thermodynamic_constants.gravitational_acceleration
     B = model.dynamics.surface_pressure_coefficient
-    for name in water_density_names(model)
+    for name in names
         launch!(grid.architecture, grid, :xyz, _add_water_correction!,
                 ΔY[name], grid, U⁰[name], fast.frozen.ρ, B, grid_data(op.grid_surface), g)
     end
@@ -611,6 +616,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
     scalar_names = layer_mass_scalar_names(model)
     ρχ_name = thermodynamic_density_name(model.formulation)
     flux_form = FAST_CORRECTION[] === :flux
+    water_names = WATER_CORRECTION[] ? water_density_names(model) : ()
 
     tⁿ⁺¹ = model.clock.time + Δt
     store_initial_state!(model)
@@ -643,12 +649,14 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
             end
         end
 
+        # The water takes the correction of the mass and of the thermodynamic density: the same
+        # transport, so that its mass fractions follow the continuity that the stage has
         if flux_form
-            add_flux_form_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, (ρχ_name,), ρχ_name)
+            add_flux_form_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, (ρχ_name, water_names...), ρχ_name)
         else
             add_spectral_corrections!(ΔYᵢ, fast, op, ρχ_name)
+            add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, water_names)
         end
-        add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model)
 
         # The modal pressure of the stage, from the increments it has made: their scalars are those of
         # the frozen state, not of the reference that the modal solve advanced
