@@ -8,7 +8,7 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Gr
                                    convex_stage_seam_budgets, record_stage_seam_budgets!,
                                    compute_stage_transport_velocities!, advance_scalar_with_stage_transport!,
                                    complete_scalar_stage_transport!,
-                                   withhold_scalar_transport!
+                                   withhold_scalar_transport!, withheld_scalar_transport
 
 #####
 ##### How a stage advances the prognostic scalars that the substeps do not
@@ -275,6 +275,13 @@ const ConvexGravityWaveMultirateInfinitesimalStep =
 # The stages transport the scalars: their tendencies keep the forcing alone
 HydrostaticEquations.leave_scalar_transport_to_stages!(timestepper::ConvexGravityWaveMultirateInfinitesimalStep, model) =
     withhold_scalar_transport!(model, keys(timestepper.substepper.specific_scalars))
+
+# ... and hand that transport to the microphysics, whose sink budgets must count it, for a scheme
+# that asks for it (`budgets_sinks_against_stage_transport`). Off by default, which leaves every
+# scheme budgeting against the forcing alone, as before; P3 asks for it (h2p3, DECISIONS D3).
+AtmosphereModels.separate_stage_tendencies(timestepper::ConvexGravityWaveMultirateInfinitesimalStep, model) =
+    HydrostaticEquations.budgets_sinks_against_stage_transport(model.microphysics) ?
+        withheld_scalar_transport(model.grid, keys(timestepper.substepper.specific_scalars)) : nothing
 
 # The registers of the stages. With `TwoRegisterStorage` (diagonal `β`, `α` and `γ` on the first
 # subdiagonal) stage `i` reads only its own slow tendency and the increment of stage `i - 1`, so one

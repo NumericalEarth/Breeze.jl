@@ -20,6 +20,11 @@ const HP3 = PredictedParticlePropertiesMicrophysics
 HydrostaticEquations.supports_hydrostatic_dynamics(::HP3) = true
 HydrostaticEquations.requires_pressure_level_grid(::HP3) = true
 
+# P3's sink limits and implicit liquid relaxation budget against what the stage leaves of each
+# species, c⁰ + Δt Gᵒ, which must hold the transport the convex stages apply (h2p3 job 25311:
+# without it cloud liquid reached -4e-2 of its maximum at Δt = 600 s)
+HydrostaticEquations.budgets_sinks_against_stage_transport(::HP3) = true
+
 # The phases as `moisture_fractions` of P3 bins them: all liquid is cloud, rain and the liquid on ice,
 # all ice is ρqⁱ (whose rime ρqᶠ is part of it). The dynamics computes no fall speed (`wʳ = nothing`).
 #
