@@ -712,15 +712,26 @@ function launch_compute_flux_bc_tendencies!(model)
     # Compute boundary flux contributions
     prognostic_model_fields = prognostic_fields(model)
     args = (arch, boundary_condition_args(model)...)
-    field_indices = 1:length(prognostic_model_fields)
     Gⁿ = model.timestepper.Gⁿ
 
     # TODO: should we call tracer_density_to_specific!(model) here?
-    foreach(q -> compute_x_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
-    foreach(q -> compute_y_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
-    foreach(q -> compute_z_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
+    compute_each_flux_bc_tendency!(values(Gⁿ), values(prognostic_model_fields), args)
 
     return nothing
+end
+
+# Field by field with the types of the tendency and of the field known to the compiler: looping over
+# their indices dispatches on every field at run time, which costs more than the fields without flux
+# boundary conditions, for which there is nothing to compute.
+@inline compute_each_flux_bc_tendency!(Gⁿ::Tuple, ::Tuple{}, args) = nothing
+
+@inline function compute_each_flux_bc_tendency!(Gⁿ::Tuple, fields::Tuple, args)
+    G = first(Gⁿ)
+    c = first(fields)
+    compute_x_bcs!(G, c, args...)
+    compute_y_bcs!(G, c, args...)
+    compute_z_bcs!(G, c, args...)
+    return compute_each_flux_bc_tendency!(Base.tail(Gⁿ), Base.tail(fields), args)
 end
 
 #####
