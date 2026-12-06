@@ -1,0 +1,343 @@
+#####
+##### The spectral horizontal operator with the batched transform: every field and layer of a pass in
+##### one analysis and one synthesis, and the grid-point and spectral work of a pass in one kernel each.
+#####
+##### Columns of a pass: field f of layer k is column (f - 1) Nz + k, and a surface field follows the
+##### layered ones.
+#####
+
+using Breeze.PressureLevelDiscretization: layer_mass_tendency
+
+const BatchedOperator = SpectralHorizontalOperator{<:BatchedSpectralTransform}
+
+# The widest pass: the eight fields of the horizontal derivatives and the two components of the flux
+# of every density of water, and a surface field
+batched_transform_columns(Nz, nwater = 0) = (8 + 2nwater) * Nz + 1
+
+water_density_fields(model, fields = Oceananigans.prognostic_fields(model)) =
+    map(name -> fields[name], transported_scalar_names(model))
+
+mass_flux_divergence(op) = grid_data(op.grid_scratch.D)
+mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); view(op.transform.derivatives, :, Nz+1:2Nz))
+
+#####
+##### The spectral horizontal derivatives of the current state
+#####
+
+# The mass of a layer per unit area that the mass flux carries, the weight of the flux of potential
+# temperature, and the depth that its divergence is per unit of: on the σ grid ρ Δz, ρ and 1, on a
+# pressure-level grid the layer mass Δp / g, twice, and the depth of the cell (see `compute_flux_divergences!`)
+@inline flux_layer_mass(i, j, k, grid, ρ, Δz, A, B, pˢ, g) = @inbounds ρ[i, j, k] * Δz[1, k]
+@inline flux_layer_mass(i, j, k, grid::PressureLevelGrid, ρ, Δz, A, B, pˢ, g) = layer_pressure_thickness(i, j, k, A, B, pˢ) / g
+@inline scalar_flux_weight(i, j, k, grid, ρ, A, B, pˢ, g) = @inbounds ρ[i, j, k]
+@inline scalar_flux_weight(i, j, k, grid::PressureLevelGrid, ρ, A, B, pˢ, g) = layer_pressure_thickness(i, j, k, A, B, pˢ) / g
+@inline flux_divergence_depth(i, j, k, grid) = one(eltype(grid))
+@inline flux_divergence_depth(i, j, k, grid::PressureLevelGrid) = Δzᶜᶜᶜ(i, j, k, grid)
+
+# The components over cos φ of the flux of every density of water, m q 𝐕 with q = ρq / ρ, in the columns
+# from `column` on: q times the mass flux, so that the flux of a uniform q is q times the mass flux
+@inline pack_water_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, ρ, mu, mv) = nothing
+
+@inline function pack_water_fluxes!(F, i, j, k, column, Nz, ρq::Tuple, ρ, mu, mv)
+    @inbounds begin
+        q = first(ρq)[i, j, k] / ρ[i, j, k]
+        F[i, column] = mu * q
+        F[i, column + Nz] = mv * q
+    end
+    return pack_water_fluxes!(F, i, j, k, column + 2Nz, Nz, Base.tail(ρq), ρ, mu, mv)
+end
+
+@kernel function _pack_derivative_fields!(F, grid, u, v, ρ, θ, ρq, Φ, Π, coslat, Δz, A, B, pˢ, g)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    @inbounds begin
+        c = coslat[i, 1]
+        uᵢ = u[i, j, k]
+        vᵢ = v[i, j, k]
+        m = flux_layer_mass(i, j, k, grid, ρ, Δz, A, B, pˢ, g)
+        mθ = scalar_flux_weight(i, j, k, grid, ρ, A, B, pˢ, g) * θ[i, j, k]
+        F[i, k] = uᵢ / c
+        F[i, Nz + k] = vᵢ / c
+        mu = m * uᵢ / c
+        mv = m * vᵢ / c
+        F[i, 2Nz + k] = mu
+        F[i, 3Nz + k] = mv
+        F[i, 4Nz + k] = mθ * uᵢ / c
+        F[i, 5Nz + k] = mθ * vᵢ / c
+        F[i, 6Nz + k] = (uᵢ^2 + vᵢ^2) / 2 + Φ[i, j, k]
+        F[i, 7Nz + k] = Π[i, j, k]
+        pack_water_fluxes!(F, i, j, k, 8Nz + k, Nz, ρq, ρ, mu, mv)
+    end
+end
+
+# The divergence of a flux, kept below the last degree as the scalars are (see `grid_divergence!`)
+@inline function truncated_divergence(S, lm, cu, cv, G, degrees, lmax, nharmonics)
+    δ = spectral_divergence(S, S, lm, cu, cv, G, nharmonics)
+    return @inbounds ifelse(degrees[lm] < lmax, δ, zero(δ))
+end
+
+# From the coefficients of u/c, v/c, the fluxes over c, K + Φ and Π: those of ζ, D, ∇·(ρχ𝐕),
+# ∇(K + Φ) and ∇Π (the gradients times cos φ), and of the flux divergence of every density of water
+@kernel inbounds = true function _spectral_derivatives!(W, S, G, degrees, orders, lmax, nharmonics, Nz, nwater, radius⁻¹)
+    lm, k = @index(Global, NTuple)
+    W[lm, k] = spectral_curl(S, S, lm, k, Nz + k, G, nharmonics) * radius⁻¹
+    W[lm, Nz + k] = truncated_divergence(S, lm, 2Nz + k, 3Nz + k, G, degrees, lmax, nharmonics) * radius⁻¹
+    W[lm, 2Nz + k] = truncated_divergence(S, lm, 4Nz + k, 5Nz + k, G, degrees, lmax, nharmonics) * radius⁻¹
+    for n in 1:nwater
+        cu = (6 + 2n) * Nz + k
+        W[lm, (6 + n) * Nz + k] = truncated_divergence(S, lm, cu, cu + Nz, G, degrees, lmax, nharmonics) * radius⁻¹
+    end
+    Eˣ, Eʸ = spectral_gradient(S, lm, 6Nz + k, G, degrees, orders, lmax, nharmonics)
+    W[lm, 3Nz + k] = Eˣ * radius⁻¹
+    W[lm, 4Nz + k] = Eʸ * radius⁻¹
+    Πˣ, Πʸ = spectral_gradient(S, lm, 7Nz + k, G, degrees, orders, lmax, nharmonics)
+    W[lm, 5Nz + k] = Πˣ * radius⁻¹
+    W[lm, 6Nz + k] = Πʸ * radius⁻¹
+end
+
+function compute_spectral_derivatives!(model, T::BatchedSpectralTransform)
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    op = dynamics.horizontal_operator
+    Nz = size(grid, 3)
+    u, v, _ = model.velocities
+    g = model.thermodynamic_constants.gravitational_acceleration
+    ρq = water_density_fields(model)
+    nwater = length(ρq)
+
+    ensure_columns!(T, batched_transform_columns(Nz, nwater))
+
+    launch!(arch, grid, :xyz, _pack_derivative_fields!, T.grid, grid, u, v, dynamics.density,
+            flux_carried_value(model.formulation), ρq, dynamics.geopotential, dynamics.exner_function,
+            op.coslat, op.layer_thickness, dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient,
+            dynamics.surface_pressure, g)
+
+    analysis!(T.spectral, T.grid, T, arch, (8 + 2nwater) * Nz)
+
+    launch_transform_kernel!(arch, _spectral_derivatives!, (T.nharmonics, Nz), T.spectral_work, T.spectral,
+                             T.gradients, T.degrees, T.orders, T.lmax, T.nharmonics, Nz, nwater, inv(T.radius))
+
+    synthesis!(T.derivatives, T.spectral_work, T, arch, (7 + nwater) * Nz)
+
+    return nothing
+end
+
+# ∂ₜ(ρq) -= ∇·(m q 𝐕) / Δz for every density of water, from the columns from `column` on
+@inline subtract_water_flux_divergences!(::Tuple{}, i, j, k, D, column, Nz, Δz) = nothing
+
+@inline function subtract_water_flux_divergences!(Gρq::Tuple, i, j, k, D, column, Nz, Δz)
+    @inbounds first(Gρq)[i, j, k] -= D[i, column] / Δz
+    return subtract_water_flux_divergences!(Base.tail(Gρq), i, j, k, D, column + Nz, Nz, Δz)
+end
+
+# `_add_spectral_tendencies!` with the derivatives of the batched transform, and the flux divergences
+# of the densities of water: θ is the potential temperature of the pressure-gradient force
+@kernel function _add_batched_spectral_tendencies!(Gpˢ, Gρχ, Gu, Gv, Gρq, grid, u, v, θ, D, f, coslat⁻¹, cᵖᵈ, g)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    ΣD = zero(grid)
+    @inbounds begin
+        c⁻¹ = coslat⁻¹[i, 1]
+        for k in 1:Nz
+            ΣD += D[i, Nz + k]
+            ζᵃ = D[i, k] + f[i, 1]
+            cᵖθ = cᵖᵈ * θ[i, j, k]
+            Gρχ[i, j, k] -= D[i, 2Nz + k] / flux_divergence_depth(i, j, k, grid)
+            Gu[i, j, k] += ζᵃ * v[i, j, k] - D[i, 3Nz + k] * c⁻¹ - cᵖθ * (D[i, 5Nz + k] * c⁻¹)
+            Gv[i, j, k] += - ζᵃ * u[i, j, k] - D[i, 4Nz + k] * c⁻¹ - cᵖθ * (D[i, 6Nz + k] * c⁻¹)
+            subtract_water_flux_divergences!(Gρq, i, j, k, D, 7Nz + k, Nz, Δzᶜᶜᶜ(i, j, k, grid))
+        end
+
+        Gpˢ[i, j, 1] = - g * ΣD
+    end
+end
+
+function add_batched_spectral_tendencies!(model, T, θ, Gρq)
+    grid = model.grid
+    op = model.dynamics.horizontal_operator
+    Gⁿ = model.timestepper.Gⁿ
+    u, v, _ = model.velocities
+    Gρχ = Gⁿ[thermodynamic_density_name(model.formulation)]
+    cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
+    g = model.thermodynamic_constants.gravitational_acceleration
+
+    launch!(grid.architecture, grid, :xy, _add_batched_spectral_tendencies!,
+            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, Gρq, grid, u, v, θ, T.derivatives, op.coriolis_parameter, T.coslat⁻¹, cᵖᵈ, g)
+
+    return nothing
+end
+
+add_spectral_tendencies!(model, T::BatchedSpectralTransform) =
+    add_batched_spectral_tendencies!(model, T, flux_carried_value(model.formulation), ())
+
+# `_add_spectral_expansion_work!` with the gradient of the Exner function of the batched transform
+@kernel function _add_batched_spectral_expansion_work!(Gρθ, grid, ρ, u, v, ρw, Π, Πᶠ, pᶠ, B, Gpˢ, θ, T, qᵛ, qˡ, qⁱ,
+                                                       D, coslat⁻¹, constants, κ)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    @inbounds begin
+        Δz = Δzᶜᶜᶜ(i, j, k, grid)
+        c⁻¹ = coslat⁻¹[i, 1]
+        ∂ₜp⁻ = B[i, j, k] * Gpˢ[i, j, 1]
+        ∂ₜp⁺ = B[i, j, k+1] * Gpˢ[i, j, 1]
+
+        Πᵏ = Π[i, j, k]
+        Δp = pᶠ[i, j, k] - pᶠ[i, j, k+1]
+        ∂ₜΠ = ((Πᶠ[i, j, k] - Πᵏ) * ∂ₜp⁻ + (Πᵏ - Πᶠ[i, j, k+1]) * ∂ₜp⁺) / Δp
+
+        horizontal = u[i, j, k] * (D[i, 5Nz + k] * c⁻¹) + v[i, j, k] * (D[i, 6Nz + k] * c⁻¹)
+        vertical = ρw[i, j, k+1] * (Πᶠ[i, j, k+1] - Πᵏ) + ρw[i, j, k] * (Πᵏ - Πᶠ[i, j, k])
+        ρ_DΠDt = ρ[i, j, k] * (∂ₜΠ + horizontal) + vertical / Δz
+
+        q = MoistureMassFractions(qᵛ[i, j, k], qˡ[i, j, k], qⁱ[i, j, k])
+        𝒲 = expansion_work_coefficient(θ[i, j, k], T[i, j, k], q, κ, constants)
+        Gρθ[i, j, k] += 𝒲 * ρ_DΠDt / (κ * Πᵏ)
+    end
+end
+
+# Moist air, as `add_moist_spectral_tendencies!` field by field: the flux divergences of the densities of
+# water are with those of the mass and of the thermodynamic density, in the same kernel
+function add_moist_spectral_tendencies!(model, T::BatchedSpectralTransform)
+    grid = model.grid
+    dynamics = model.dynamics
+    Gⁿ = model.timestepper.Gⁿ
+    u, v, _ = model.velocities
+    θ = flux_carried_value(model.formulation)
+    Gρχ = Gⁿ[thermodynamic_density_name(model.formulation)]
+    constants = model.thermodynamic_constants
+    κ = dry_air_gas_constant(constants) / constants.dry_air.heat_capacity
+    water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+
+    add_batched_spectral_tendencies!(model, T, dynamics.moisture.density_potential_temperature, water_density_fields(model, Gⁿ))
+
+    launch!(grid.architecture, grid, :xyz, _add_batched_spectral_expansion_work!,
+            Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux,
+            dynamics.exner_function, dynamics.interface_exner_function, dynamics.moisture.interface_pressure,
+            dynamics.surface_pressure_coefficient, Gⁿ.pˢ, θ, model.temperature, water.qᵛ, water.qˡ, water.qⁱ,
+            T.derivatives, T.coslat⁻¹, constants, κ)
+
+    leave_scalar_transport_to_stages!(model.timestepper, model)
+    add_stage_microphysical_tendencies!(model.microphysics, model)
+
+    return nothing
+end
+
+#####
+##### End of step: projection on the spherical harmonics with an implicit hyperdiffusion
+#####
+
+@inline hybrid_pressure_thickness(i, j, k, A, B, pˢ::Number) =
+    @inbounds (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ
+
+# θ of the new state, with the layer density of the surface pressure before its projection, u/c, v/c and pˢ
+@kernel function _pack_projection_fields!(F, grid, ρθ, u, v, pˢ, coslat, A, B, g)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    @inbounds begin
+        c = coslat[i, 1]
+        F[i, k] = ρθ[i, j, k] * g * Δzᶜᶜᶜ(i, j, k, grid) / layer_pressure_thickness(i, j, k, A, B, pˢ)
+        F[i, Nz + k] = u[i, j, k] / c
+        F[i, 2Nz + k] = v[i, j, k] / c
+        if k == 1
+            F[i, 3Nz + 1] = pˢ[i, j, 1]
+        end
+    end
+end
+
+# In place: θ damped and kept below the last degree, and the part of pˢ of the last degree, which the
+# projection takes out of the grid values (see `project_surface_pressure!`); in W the damped vorticity
+# and divergence
+@kernel inbounds = true function _damp_spectral_state!(W, S, damping, G, degrees, lmax, nharmonics, Nz, radius⁻¹)
+    lm, k = @index(Global, NTuple)
+    d = damping[lm, 1]
+    below_last_degree = degrees[lm] < lmax
+    S[lm, k] = ifelse(below_last_degree, S[lm, k] * d, zero(eltype(S)))
+    W[lm, Nz + k] = spectral_curl(S, S, lm, Nz + k, 2Nz + k, G, nharmonics) * radius⁻¹ * d
+    W[lm, 2Nz + k] = spectral_divergence(S, S, lm, Nz + k, 2Nz + k, G, nharmonics) * radius⁻¹ * d
+    if k == 1
+        S[lm, 3Nz + 1] = ifelse(below_last_degree, zero(eltype(S)), S[lm, 3Nz + 1])
+    end
+end
+
+@kernel inbounds = true function _velocity_from_damped_vorticity_divergence!(S, W, G, degrees, lmax, nharmonics, Nz, radius)
+    lm, k = @index(Global, NTuple)
+    lm⁻ = previous_harmonic(lm, nharmonics)
+    lm⁺ = next_harmonic(lm, nharmonics)
+    cζ = Nz + k
+    cδ = 2Nz + k
+    U, V = velocity_from_vorticity_divergence(W[lm⁻, cζ], W[lm, cζ], W[lm⁺, cζ], W[lm⁻, cδ], W[lm, cδ], W[lm⁺, cδ],
+                                              lm, G, degrees, lmax)
+    S[lm, Nz + k] = U * radius
+    S[lm, 2Nz + k] = V * radius
+end
+
+# One thread per column: the surface pressure without its part of the last degree, the density of the
+# damped θ with it, and the velocities. The surface pressure before the projection is left in pˢ⁻.
+@kernel function _unpack_projected_fields!(ρθ, u, v, pˢ, pˢ⁻, grid, F, coslat⁻¹, A, B, g)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    @inbounds begin
+        c⁻¹ = coslat⁻¹[i, 1]
+        pˢ⁰ = pˢ[i, j, 1]
+        pˢ⁺ = pˢ⁰ - F[i, 3Nz + 1]
+        pˢ⁻[i, 1] = pˢ⁰
+        pˢ[i, j, 1] = pˢ⁺
+        for k in 1:Nz
+            ρθ[i, j, k] = F[i, k] * hybrid_pressure_thickness(i, j, k, A, B, pˢ⁺) / (g * Δzᶜᶜᶜ(i, j, k, grid))
+            u[i, j, k] = F[i, Nz + k] * c⁻¹
+            v[i, j, k] = F[i, 2Nz + k] * c⁻¹
+        end
+    end
+end
+
+# The surface pressure without its part of the last degree (see the method of the operator of
+# SpeedyTransforms)
+function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dynamics)
+    T = op.transform
+    arch = architecture(dynamics.surface_pressure)
+    pˢ = surface(dynamics.surface_pressure)
+    F = view(T.grid, :, 1:1)
+    ŝ = view(T.spectral, :, 1:1)
+    F .= pˢ
+    analysis!(T.spectral, F, T, arch, 1)
+    ŝ .*= (T.degrees .== T.lmax)
+    synthesis!(F, T.spectral, T, arch, 1)
+    pˢ .-= F
+    return nothing
+end
+
+function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
+    op = model.dynamics.horizontal_operator
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    Nz = size(grid, 3)
+    g = model.thermodynamic_constants.gravitational_acceleration
+    A = dynamics.pressure_coefficient
+    B = dynamics.surface_pressure_coefficient
+    pˢ = dynamics.surface_pressure
+    ρθ = thermodynamic_density(model.formulation)
+    u, v, _ = model.velocities
+
+    update_damping!(op, Δt)
+
+    launch!(arch, grid, :xyz, _pack_projection_fields!, T.grid, grid, ρθ, u, v, pˢ, op.coslat, A, B, g)
+    analysis!(T.spectral, T.grid, T, arch, 3Nz + 1)
+    launch_transform_kernel!(arch, _damp_spectral_state!, (T.nharmonics, Nz), T.spectral_work, T.spectral, op.damping,
+                             T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, inv(T.radius))
+    launch_transform_kernel!(arch, _velocity_from_damped_vorticity_divergence!, (T.nharmonics, Nz), T.spectral, T.spectral_work,
+                             T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, T.radius)
+    synthesis!(T.grid, T.spectral, T, arch, 3Nz + 1)
+
+    # The water and the tracers of moist air keep their masses per unit area where the projection has
+    # changed the surface pressure (`keep_layer_masses!`): pˢ⁻ is free until the next derivatives
+    pˢ⁻ = view(T.derivatives, :, 1:1)
+    launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid, T.coslat⁻¹, A, B, g)
+    mass_densities = projected_mass_densities(model)
+    isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
+
+    return nothing
+end
