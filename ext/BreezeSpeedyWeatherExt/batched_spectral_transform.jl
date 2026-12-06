@@ -51,6 +51,9 @@ mutable struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, MC, GT}
     spectral_work :: MC             # nharmonics × max_columns
     grid :: M                       # npoints × max_columns: the input of a pass, and the output of the stage passes
     derivatives :: M                # npoints × max_columns: the horizontal derivatives of the current state
+
+    fourier_plans :: Any            # `FourierPlans` of the Fourier stage with FFTs, built at their first use, or nothing
+    fourier_plans_failed :: Bool    # the FFT plans of the architecture could not be built: the Fourier sums are used
 end
 
 Base.summary(::BatchedSpectralTransform) = "BatchedSpectralTransform"
@@ -71,6 +74,7 @@ function ensure_columns!(T::BatchedSpectralTransform, ncolumns)
     T.spectral_work = widened(T.spectral_work)
     T.grid = widened(T.grid)
     T.derivatives = widened(T.derivatives)
+    T.fourier_plans = nothing
     T.max_columns = ncolumns
     return nothing
 end
@@ -184,7 +188,8 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
                                     on_device(zeros(CT, nharmonics, max_columns)),
                                     on_device(zeros(CT, nharmonics, max_columns)),
                                     on_device(zeros(FT, npoints, max_columns)),
-                                    on_device(zeros(FT, npoints, max_columns)))
+                                    on_device(zeros(FT, npoints, max_columns)),
+                                    nothing, false)
 end
 
 #####
@@ -392,6 +397,196 @@ const transform_workgroup = 256
 launch_transform_kernel!(arch, kernel!, ndrange, args...) =
     (kernel!(device(arch), transform_workgroup)(args...; ndrange); nothing)
 
+#####
+##### The Fourier stage with FFTs, for high truncations
+#####
+##### The Fourier sums of the kernels above cost O(points × orders) per column, the FFT of a ring
+##### O(points log points), but the FFTs need one plan per ring length and each plan one launch for all
+##### the columns of its two rings: the sums win where the launches dominate (to about T170 with the
+##### fields of 49 layers on an H100, measured), the FFTs above. The rings are gathered into one buffer
+##### and the kept orders scattered from another by one kernel each.
+#####
+
+const AbstractFFTs = SpeedyWeather.SpeedyTransforms.AbstractFFTs
+
+# Internal benchmarking switch (not public API): the Fourier stage of the batched transform is :dft (the
+# Fourier sums), :fft, or :auto, which takes the faster of the two for the truncation and the number of
+# columns of a pass (`uses_fourier_plans`)
+const FOURIER_STAGE = Ref(:auto)
+
+mutable struct FourierPlans{R, C, RB, CB, PF, PB, MI, MO}
+    columns :: Int          # the columns of a hemisphere in a block: the plans transform them all
+    real :: R               # the rings: for each ring length a block of points × 2columns (north, then south)
+    complex :: C            # their orders: for each ring length a block of (points ÷ 2 + 1) × 2columns
+    real_blocks :: RB       # the blocks, as matrices that share the memory of `real` and `complex`
+    complex_blocks :: CB
+    forward :: PF           # a real-to-complex plan per ring length
+    backward :: PB          # a complex-to-real plan per ring length
+    block_offsets :: MI     # 2 × nlat_half: the offsets of the blocks in `real` and in `complex`
+    order_indices :: MO     # 2 × orders of all blocks of a column: northern ring, order (0-based)
+end
+
+function FourierPlans(T::BatchedSpectralTransform, columns)
+    ring_indices = Array(T.ring_indices)
+    nlons = [Int(ring_indices[2, j]) for j in 1:T.nlat_half]
+    nfreqs = nlons .÷ 2 .+ 1
+    real_lengths = nlons .* 2columns
+    complex_lengths = nfreqs .* 2columns
+    real_offsets = cumsum(real_lengths) .- real_lengths
+    complex_offsets = cumsum(complex_lengths) .- complex_lengths
+
+    real = fill!(similar(T.grid, sum(real_lengths)), 0)
+    complex = fill!(similar(T.fourier, sum(complex_lengths)), 0)
+    block(a, offset, n) = reshape(view(a, offset+1:offset+n*2columns), n, 2columns)
+    real_blocks = [block(real, real_offsets[j], nlons[j]) for j in 1:T.nlat_half]
+    complex_blocks = [block(complex, complex_offsets[j], nfreqs[j]) for j in 1:T.nlat_half]
+    forward = [AbstractFFTs.plan_rfft(b, 1) for b in real_blocks]
+    backward = [AbstractFFTs.plan_brfft(b, n, 1) for (b, n) in zip(complex_blocks, nlons)]
+
+    block_offsets = permutedims(hcat(real_offsets, complex_offsets))
+    order_indices = zeros(Int32, 2, sum(nfreqs))
+    q = 0
+    for j in 1:T.nlat_half, m in 0:nfreqs[j]-1
+        q += 1
+        order_indices[:, q] .= (j, m)
+    end
+
+    on_device(x) = copyto!(similar(T.ring_indices, eltype(x), size(x)), x)
+    return FourierPlans(columns, real, complex, real_blocks, complex_blocks, forward, backward,
+                        on_device(block_offsets), on_device(order_indices))
+end
+
+# Seconds on an H100 (measured at T255 and T341 with 392 columns): the Fourier sums of a column, which
+# grow as the cube of the truncation, against a launch per ring length and the gather and the scatter
+function uses_fourier_plans(T, arch, ncolumns)
+    kind = FOURIER_STAGE[]
+    kind === :dft && return false
+    kind === :fft && return true
+    kind === :auto || throw(ArgumentError("FOURIER_STAGE must be :auto, :dft or :fft, got :$kind"))
+    arch isa CPU && return false
+    sums = 2.2e-5 * (T.nlat_half / 192)^3 * ncolumns
+    plans = 1.2e-5 * T.nlat_half + 3e-4
+    return sums > plans
+end
+
+# The plans of the transform, or nothing where the Fourier sums are to be used
+function fourier_plans(T, arch, ncolumns)
+    (T.fourier_plans_failed || !uses_fourier_plans(T, arch, ncolumns)) && return nothing
+    plans = T.fourier_plans
+    if isnothing(plans)
+        try
+            plans = FourierPlans(T, T.max_columns)
+        catch err
+            # No FFT of the arrays of the architecture (on a GPU, its FFT package is not loaded)
+            @warn "The batched spectral transform could not plan FFTs and uses its Fourier sums" exception = err maxlog = 1
+            T.fourier_plans_failed = true
+            return nothing
+        end
+        T.fourier_plans = plans
+    end
+    return plans
+end
+
+# The northern ring of the ring length of ring j, and whether j is in the southern hemisphere
+@inline function block_position(j, nlat, ring_indices)
+    south = j > nlat ÷ 2
+    return ifelse(south, nlat + 1 - j, j), south
+end
+
+# One thread per grid point and column: the point to its place in the block of its ring length
+@kernel inbounds = true function _gather_rings!(B, f, point_rings, ring_indices, block_offsets, nlat, C)
+    p, c = @index(Global, NTuple)
+    j = Int(point_rings[p])
+    jⁿ, south = block_position(j, nlat, ring_indices)
+    n = Int(ring_indices[2, j])
+    i = p - 1 - Int(ring_indices[1, j])
+    column = c - 1 + ifelse(south, C, 0)
+    B[block_offsets[1, jⁿ] + column * n + i + 1] = f[p, c]
+end
+
+@kernel inbounds = true function _scatter_rings!(f, B, point_rings, ring_indices, block_offsets, nlat, C)
+    p, c = @index(Global, NTuple)
+    j = Int(point_rings[p])
+    jⁿ, south = block_position(j, nlat, ring_indices)
+    n = Int(ring_indices[2, j])
+    i = p - 1 - Int(ring_indices[1, j])
+    column = c - 1 + ifelse(south, C, 0)
+    f[p, c] = B[block_offsets[1, jⁿ] + column * n + i + 1]
+end
+
+# One thread per (ring, order) of both hemispheres and column: the orders that the ring keeps
+@kernel inbounds = true function _scatter_orders!(F, Z, fourier_rows, ring_indices, block_offsets, nlat, C)
+    R, c = @index(Global, NTuple)
+    j = Int(fourier_rows[1, R])
+    m = Int(fourier_rows[2, R])
+    jⁿ, south = block_position(j, nlat, ring_indices)
+    nfreq = Int(ring_indices[2, j]) ÷ 2 + 1
+    column = c - 1 + ifelse(south, C, 0)
+    F[R, c] = Z[block_offsets[2, jⁿ] + column * nfreq + m + 1]
+end
+
+# One thread per order of a ring length and column, for its two rings: the coefficients of the
+# complex-to-real transform, which sums both signs of an order, from those of the Fourier sum of the
+# synthesis, which carry the weight 2 of the orders that are neither the mean nor the Nyquist order
+@kernel inbounds = true function _gather_orders!(Z, g, order_indices, ring_indices, block_offsets, nlat, C)
+    q, c = @index(Global, NTuple)
+    jⁿ = Int(order_indices[1, q])
+    m = Int(order_indices[2, q])
+    n = Int(ring_indices[2, jⁿ])
+    nfreq = n ÷ 2 + 1
+    kept = m < ring_indices[4, jⁿ]
+    unpaired = (m == 0) | (2m == n)
+    for hemisphere in 0:1
+        j = ifelse(hemisphere == 0, jⁿ, nlat + 1 - jⁿ)
+        row = ifelse(kept, Int(ring_indices[3, j]) + m + 1, 1)
+        z = g[row, c]
+        z = ifelse(unpaired, Complex(real(z), zero(real(z))), z / 2)
+        column = c - 1 + hemisphere * C
+        Z[block_offsets[2, jⁿ] + column * nfreq + m + 1] = ifelse(kept, z, zero(z))
+    end
+end
+
+function fourier_analysis!(F, f, T, plans::FourierPlans, arch, ncolumns)
+    nlat = 2T.nlat_half
+    launch_transform_kernel!(arch, _gather_rings!, (T.npoints, ncolumns),
+                             plans.real, f, T.point_rings, T.ring_indices, plans.block_offsets, nlat, plans.columns)
+    for j in 1:T.nlat_half
+        SpeedyWeather.LinearAlgebra.mul!(plans.complex_blocks[j], plans.forward[j], plans.real_blocks[j])
+    end
+    launch_transform_kernel!(arch, _scatter_orders!, (2T.nrows, ncolumns),
+                             F, plans.complex, T.fourier_rows, T.ring_indices, plans.block_offsets, nlat, plans.columns)
+    return nothing
+end
+
+function fourier_analysis!(F, f, T, ::Nothing, arch, ncolumns)
+    kernel! = T.folded ? _folded_fourier_analysis! : _fourier_analysis!
+    launch_transform_kernel!(arch, kernel!, (2T.nrows, ncolumns), F, f, T.fourier_rows, T.ring_indices, T.twiddles)
+    return nothing
+end
+
+function fourier_synthesis!(f, F, T, plans::FourierPlans, arch, ncolumns)
+    nlat = 2T.nlat_half
+    launch_transform_kernel!(arch, _gather_orders!, (size(plans.order_indices, 2), ncolumns),
+                             plans.complex, F, plans.order_indices, T.ring_indices, plans.block_offsets, nlat, plans.columns)
+    for j in 1:T.nlat_half
+        SpeedyWeather.LinearAlgebra.mul!(plans.real_blocks[j], plans.backward[j], plans.complex_blocks[j])
+    end
+    launch_transform_kernel!(arch, _scatter_rings!, (T.npoints, ncolumns),
+                             f, plans.real, T.point_rings, T.ring_indices, plans.block_offsets, nlat, plans.columns)
+    return nothing
+end
+
+function fourier_synthesis!(f, F, T, ::Nothing, arch, ncolumns)
+    if T.folded
+        launch_transform_kernel!(arch, _folded_fourier_synthesis!, (size(T.quarter_points, 2), ncolumns),
+                                 f, F, T.quarter_points, T.ring_indices, T.twiddles)
+    else
+        launch_transform_kernel!(arch, _fourier_synthesis!, (T.npoints, ncolumns),
+                                 f, F, T.point_rings, T.ring_indices, T.twiddles)
+    end
+    return nothing
+end
+
 """
     analysis!(spectral, f, T, arch, ncolumns)
 
@@ -399,9 +594,7 @@ Transform the first `ncolumns` columns of the grid values `f` (points × columns
 harmonic coefficients `spectral` (harmonics × columns).
 """
 function analysis!(spectral, f, T::BatchedSpectralTransform, arch, ncolumns)
-    fourier_analysis! = T.folded ? _folded_fourier_analysis! : _fourier_analysis!
-    launch_transform_kernel!(arch, fourier_analysis!, (2T.nrows, ncolumns),
-                             T.fourier, f, T.fourier_rows, T.ring_indices, T.twiddles)
+    fourier_analysis!(T.fourier, f, T, fourier_plans(T, arch, ncolumns), arch, ncolumns)
     launch_transform_kernel!(arch, _legendre_analysis!, (T.nharmonics, ncolumns),
                              spectral, T.fourier, T.quadrature_polynomials, T.harmonic_indices, T.row_indices, T.nrows)
     return nothing
@@ -417,13 +610,7 @@ function synthesis!(f, spectral, T::BatchedSpectralTransform, arch, ncolumns)
     launch_transform_kernel!(arch, _legendre_synthesis!, (T.nrows, ncolumns),
                              T.fourier, spectral, T.polynomials_transposed, T.row_indices, T.synthesis_weights,
                              T.nlat_half, T.nrows)
-    if T.folded
-        launch_transform_kernel!(arch, _folded_fourier_synthesis!, (size(T.quarter_points, 2), ncolumns),
-                                 f, T.fourier, T.quarter_points, T.ring_indices, T.twiddles)
-    else
-        launch_transform_kernel!(arch, _fourier_synthesis!, (T.npoints, ncolumns),
-                                 f, T.fourier, T.point_rings, T.ring_indices, T.twiddles)
-    end
+    fourier_synthesis!(f, T.fourier, T, fourier_plans(T, arch, ncolumns), arch, ncolumns)
     return nothing
 end
 
