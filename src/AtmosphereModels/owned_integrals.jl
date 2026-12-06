@@ -62,10 +62,26 @@ end
     return store_owned_column_integrals!(columns, i, j, n + 1, grid, w, operands...)
 end
 
-@kernel function _integrate_owned_columns!(columns, grid, weights, operands)
+@kernel function _integrate_owned_columns!(columns, grid, weights, first_operand, operands)
     i, j = @index(Global, NTuple)
     @inbounds w = weights[i, j, 1]
-    store_owned_column_integrals!(columns, i, j, 1, grid, w, operands...)
+    store_owned_column_integrals!(columns, i, j, first_operand, grid, w, operands...)
+end
+
+# The operands are integrated a few per kernel: every operand carries its grid, and a kernel takes its
+# arguments in a parameter space of 32 KiB on current NVIDIA GPUs, which the integrands of a scheme with
+# many prognostic densities exceed in one launch (h2p3, P3: 59.8 KiB). Each operand's integral is the
+# same whatever the grouping.
+const owned_integrals_per_kernel = 4
+
+integrate_owned_columns!(panels, grid, weights, first_operand, ::Tuple{}) = nothing
+
+function integrate_owned_columns!(panels, grid, weights, first_operand, operands::Tuple)
+    n = min(owned_integrals_per_kernel, length(operands))
+    group = ntuple(m -> operands[m], n)
+    rest = ntuple(m -> operands[n + m], length(operands) - n)
+    @apply_regionally launch!(architecture(grid), grid, :xy, _integrate_owned_columns!, panels, grid, weights, first_operand, group)
+    return integrate_owned_columns!(panels, grid, weights, first_operand + n, rest)
 end
 
 """
@@ -74,9 +90,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Evaluate the owned integrals of `integrals` from the current state of their operands, on the device.
 """
 function compute_owned_integrals!(integrals::OwnedIntegrals, grid)
-    arch = architecture(grid)
-    @apply_regionally launch!(arch, grid, :xy, _integrate_owned_columns!,
-                              integrals.panels, grid, integrals.weights, integrals.operands)
+    integrate_owned_columns!(integrals.panels, grid, integrals.weights, 1, integrals.operands)
     sum!(integrals.sums, integrals.columns)
     return nothing
 end
