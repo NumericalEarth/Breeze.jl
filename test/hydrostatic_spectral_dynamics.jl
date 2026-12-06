@@ -1268,6 +1268,60 @@ end
         @test before.Qʳ < 0
         @test minimum(after.ρqʳ) ≥ 0
         @test maximum(after.ρqʳ) == 0
+
+        # 5. The fill of the batched path (every species in the same kernels, nothing read by the host) against
+        # the one above, which is the one that runs when the diagnostics are measured: the columns, the
+        # neighbours, the global scaling, and both species negative at once
+        column_holes_ρqᵉ = copy(start.ρqᵉ)
+        column_holes_ρqʳ = copy(start.ρqʳ)
+        for i in 1:N, k in 2:Nz-1
+            (i + 5k) % 37 == 0 && (column_holes_ρqᵉ[i, 1, k] = - 0.3 * start.ρqᵉ[i, 1, k])
+            i % 11 == 0 && k == 4 && (column_holes_ρqʳ[i, 1, k] = - 0.2 * start.ρqʳ[i, 1, k])
+        end
+        ring_holes_ρqʳ = copy(start.ρqʳ)
+        ring_holes_ρqʳ[40:97:N, 1, :] .*= -0.5
+        scarce_ρqʳ = - 0.01 .* start.ρqʳ
+        scarce_ρqʳ[1:50:N, 1, :] .= start.ρqʳ[1:50:N, 1, :]
+        ring_holes_ρqᵉ = copy(start.ρqᵉ)
+        ring_holes_ρqᵉ[15:83:N, 1, :] .*= -0.5
+        cases = ((start.ρqᵉ, start.ρqʳ), (column_holes_ρqᵉ, column_holes_ρqʳ), (start.ρqᵉ, ring_holes_ρqʳ),
+                 (start.ρqᵉ, scarce_ρqʳ), (ring_holes_ρqᵉ, scarce_ρqʳ),
+                 (start.ρqᵉ, start.ρqʳ .* [i % 10 == 0 ? 1 : -1 for i in 1:N]))
+        close(a, b, scale) = maximum(abs, a .- b) ≤ 1e-12 * scale
+        water() = (; ρθ = Array(interior(ρθ)), ρqᵉ = Array(interior(ρqᵉ)), ρqʳ = Array(interior(ρqʳ)))
+        # Both fills of the same diagnosed state (an update of the state of the pressure-level grid changes
+        # the thickness of its layers, and the densities with it)
+        function filled_by_both(ρqᵉ′, ρqʳ′)
+            interior(ρθ) .= start.ρθ
+            interior(ρqᵉ) .= ρqᵉ′
+            interior(ρqʳ) .= ρqʳ′
+            Oceananigans.TimeSteppers.update_state!(model)
+            before = water()
+            BreezeSpeedyWeatherExt.WATER_FILL_DIAGNOSTICS[] = true
+            BreezeSpeedyWeatherExt.fill_negative_water!(model)
+            reference = water()
+            interior(ρθ) .= before.ρθ
+            interior(ρqᵉ) .= before.ρqᵉ
+            interior(ρqʳ) .= before.ρqʳ
+            BreezeSpeedyWeatherExt.WATER_FILL_DIAGNOSTICS[] = false
+            counted = BreezeSpeedyWeatherExt.water_fill_global_scalings(model)
+            BreezeSpeedyWeatherExt.fill_negative_water!(model)
+            return before, reference, water(), BreezeSpeedyWeatherExt.water_fill_global_scalings(model) .- counted
+        end
+        for mode in (:buoyancy, :content, :mass), (c, (ρqᵉ′, ρqʳ′)) in enumerate(cases)
+            BreezeSpeedyWeatherExt.WATER_FILL[] = mode
+            before, reference, batched, scalings = filled_by_both(ρqᵉ′, ρqʳ′)
+            @test close(batched.ρqᵉ, reference.ρqᵉ, maximum(abs, start.ρqᵉ))
+            @test close(batched.ρqʳ, reference.ρqʳ, maximum(abs, start.ρqʳ))
+            @test close(batched.ρθ, reference.ρθ, maximum(abs, start.ρθ))
+            @test minimum(batched.ρqᵉ) ≥ 0
+            @test minimum(batched.ρqʳ) ≥ 0
+            c == 1 && @test batched == before
+            c == 2 && @test batched.ρqʳ != before.ρqʳ
+            # The steps in which all the water of a species was scaled are counted on the device
+            @test scalings == (c ≥ 4 ? [0, 1] : [0, 0])
+        end
+        BreezeSpeedyWeatherExt.WATER_FILL[] = :buoyancy
     finally
         BreezeSpeedyWeatherExt.WATER_FILL[], BreezeSpeedyWeatherExt.WATER_FILL_DIAGNOSTICS[] = defaults
     end
@@ -1402,4 +1456,176 @@ end
     SpeedyWeather.transform!(g, s, S)
     ext.synthesis!(T.grid, s.data, T, CPU(), ncolumns)
     @test T.grid ≈ g.data rtol = 1e-12
+end
+
+# The Fourier stage of high truncations (FFT plans per ring length) against the Fourier sums
+@testset "Batched spectral transform with FFT plans [$ring_grid]" for ring_grid in (:octahedral, :full)
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    default = ext.FOURIER_STAGE[]
+    ncolumns = 5
+    columns = ext.spectral_columns(21, ring_grid)
+    T = ext.BatchedSpectralTransform(CPU(), Float64, columns, ncolumns; radius = 6.371e6)
+    f = [sin(3p + c) + cos(p * c / 7) for p in 1:T.npoints, c in 1:ncolumns]
+
+    try
+        ext.FOURIER_STAGE[] = :dft
+        sums = zeros(ComplexF64, T.nharmonics, ncolumns)
+        ext.analysis!(sums, f, T, CPU(), ncolumns)
+        g_sums = zero(f)
+        ext.synthesis!(g_sums, sums, T, CPU(), ncolumns)
+
+        # Fewer columns than the plans transform: the others are left alone
+        ext.FOURIER_STAGE[] = :fft
+        for n in (ncolumns, 2)
+            ffts = zeros(ComplexF64, T.nharmonics, ncolumns)
+            ext.analysis!(ffts, f, T, CPU(), n)
+            @test T.fourier_plans isa ext.FourierPlans
+            @test !T.fourier_plans_failed
+            @test ffts[:, 1:n] ≈ sums[:, 1:n] rtol = 1e-12
+            @test all(iszero, ffts[:, n+1:end])
+            g_ffts = zero(f)
+            ext.synthesis!(g_ffts, sums, T, CPU(), n)
+            @test g_ffts[:, 1:n] ≈ g_sums[:, 1:n] rtol = 1e-12
+            @test all(iszero, g_ffts[:, n+1:end])
+        end
+
+        # The plans follow the scratch when it is widened
+        ext.ensure_columns!(T, 2ncolumns)
+        @test isnothing(T.fourier_plans)
+        wide = hcat(f, f)
+        ffts = zeros(ComplexF64, T.nharmonics, 2ncolumns)
+        ext.analysis!(ffts, wide, T, CPU(), 2ncolumns)
+        @test ffts[:, ncolumns+1:end] ≈ sums rtol = 1e-12
+
+        # The automatic choice: the Fourier sums on the CPU
+        ext.FOURIER_STAGE[] = :auto
+        @test !ext.uses_fourier_plans(T, CPU(), ncolumns)
+    finally
+        ext.FOURIER_STAGE[] = default
+    end
+end
+
+@testset "Batched spectral dynamics against SpeedyTransforms' transforms [$timestepper]" for timestepper in
+        (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    default = ext.SPECTRAL_TRANSFORM[]
+    σ = collect(range(1, 0, length = 5))
+    σᶜ = (σ[1:end-1] .+ σ[2:end]) ./ 2
+
+    function stepped_state(transform, z_or_σ)
+        ext.SPECTRAL_TRANSFORM[] = transform
+        small_grid = z_or_σ isa PressureLevelVerticalDiscretization ?
+            spectral_column_grid(CPU(), Float64; truncation = 21, z = z_or_σ) :
+            spectral_column_grid(CPU(), Float64; truncation = 21, σ_faces = z_or_σ)
+        model = AtmosphereModel(small_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
+                                coriolis = nothing, forcing = held_suarez_forcings(Float64), timestepper,
+                                tracers = (:c, :d))
+        M = size(small_grid, 1)
+        λ = [small_grid.λᶜᶜᵃ[i, 1] for i in 1:M]
+        φ = [small_grid.φᶜᶜᵃ[i, 1] for i in 1:M]
+        θ = [300 * σᶜ[k]^(-2/7) + 2 * cosd(φ[i]) * sind(2λ[i]) for i in 1:M, _ in 1:1, k in 1:4]
+        u = [20 * cosd(φ[i]) * σᶜ[k] + 3 * sind(3λ[i]) * cosd(φ[i])^2 for i in 1:M, _ in 1:1, k in 1:4]
+        # The tracers of dry air are in the passes of the mass flux: one uniform per unit mass, one not
+        d = [1 + cosd(φ[i]) * sind(2λ[i]) / 2 + σᶜ[k] for i in 1:M, _ in 1:1, k in 1:4]
+        set!(model; u, v = 0, θ)
+        ρ = interior(model.dynamics.density)
+        interior(model.tracers.c) .= ρ
+        interior(model.tracers.d) .= ρ .* d
+        for _ in 1:3
+            time_step!(model, 600)
+        end
+        return map(f -> Array(interior(f)), (model.dynamics.surface_pressure, model.velocities.u, model.velocities.v,
+                                             model.formulation.potential_temperature_density,
+                                             model.tracers.c, model.tracers.d, model.dynamics.density))
+    end
+
+    try
+        for z_or_σ in (σ, PressureLevelVerticalDiscretization(200 .* (1 .- σ), σ))
+            batched = stepped_state(:batched, z_or_σ)
+            reference = stepped_state(:fft, z_or_σ)
+            for (a, b) in zip(batched, reference)
+                @test a ≈ b rtol = 1e-9
+            end
+            @test maximum(abs, batched[2]) > 10
+            @test maximum(abs, batched[5] ./ batched[7] .- 1) < 1e-11
+            @test maximum(abs, batched[6] ./ batched[7] .- 1) > 0.1
+        end
+    finally
+        ext.SPECTRAL_TRANSFORM[] = default
+    end
+end
+
+# Moist air: the flux divergences and the flux-form corrections of the densities of water are in the
+# passes and the kernels of the mass and of the thermodynamic density, and the switches of the
+# prototype ladder take the same paths as field by field
+# The last case has cloud: the fast operator acts on the buoyancy through its equilibrium tangent there.
+# The last case carries twelve passive tracers with the water: the batched passes take every transported
+# density of the model; in the clear case with tracers, the one that is uniform per unit mass stays so
+# of the model, however many
+@testset "Batched moist spectral dynamics against SpeedyTransforms' transforms [$timestepper, $correction, water correction: $water_correction, q = $q₀, $ntracers tracers]" for
+        (timestepper, correction, water_correction, q₀, ntracers) in ((:SSPRungeKutta3, :flux, true, 1e-4, 0),
+                                                                      (:ExponentialMultirateInfinitesimalStep, :flux, true, 1e-4, 2),
+                                                                      (:ExponentialMultirateInfinitesimalStep, :flux, false, 1e-4, 0),
+                                                                      (:ExponentialMultirateInfinitesimalStep, :reference, true, 1e-4, 0),
+                                                                      (:ExponentialMultirateInfinitesimalStep, :flux, true, 2e-2, 0),
+                                                                      (:ExponentialMultirateInfinitesimalStep, :flux, true, 2e-2, 12))
+
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    defaults = (ext.SPECTRAL_TRANSFORM[], ext.FAST_CORRECTION[], ext.WATER_CORRECTION[])
+    σ = collect(range(1, 0, length = 5))
+    z = PressureLevelVerticalDiscretization(200 .* (1 .- σ), σ)
+
+    tracers = Tuple(Symbol(:c, n) for n in 1:ntracers)
+
+    function stepped_state(transform)
+        ext.SPECTRAL_TRANSFORM[] = transform
+        microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(Float64;
+            cloud_formation = SaturationAdjustment(Float64; equilibrium = WarmPhaseEquilibrium()))
+        small_grid = spectral_column_grid(CPU(), Float64; truncation = 21, z)
+        model = AtmosphereModel(small_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
+                                coriolis = nothing, microphysics, timestepper, tracers,
+                                formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+        M = size(small_grid, 1)
+        set!(model; pˢ = 1e5, θ = 300)
+        p = Array(interior(model.dynamics.pressure))
+        Π = Array(interior(model.dynamics.exner_function))
+        λ = reshape([small_grid.λᶜᶜᵃ[i, 1] for i in 1:M], M, 1, 1)
+        φ = reshape([small_grid.φᶜᶜᵃ[i, 1] for i in 1:M], M, 1, 1)
+        T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+        u = 20 .* cosd.(φ) .* ones(1, 1, 4) .+ 3 .* sind.(3 .* λ) .* cosd.(φ) .^ 2
+        qᵗ = q₀ .* (p ./ 1e5) .^ 2 .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2)
+        set!(model; u, v = 0, θ = T ./ Π, qᵗ)
+        ρ = Array(interior(model.dynamics.density))
+        for (n, name) in enumerate(tracers)
+            # The first tracer is uniform per unit mass
+            interior(model.tracers[name]) .= n == 1 ? ρ .* 1e-3 : ρ .* 1e-3 .* (1 .+ cosd.(φ) .* sind.(n .* λ) ./ 2) .* (p ./ 1e5) .^ (n / 4)
+        end
+        for _ in 1:3
+            time_step!(model, 600)
+        end
+        return map(f -> Array(interior(f)), (model.dynamics.surface_pressure, model.velocities.u, model.velocities.v,
+                                             model.formulation.potential_temperature_density, model.moisture_density,
+                                             model.microphysical_fields.qˡ, values(model.tracers)...,
+                                             model.dynamics.density))
+    end
+
+    try
+        ext.FAST_CORRECTION[] = correction
+        ext.WATER_CORRECTION[] = water_correction
+        batched = stepped_state(:batched)
+        reference = stepped_state(:fft)
+        for (a, b) in zip(batched, reference)
+            @test a ≈ b rtol = 1e-9
+        end
+        @test maximum(abs, batched[1] .- 1e5) > 1
+        @test maximum(batched[5]) > 2 * minimum(batched[5]) > 0
+        @test (maximum(batched[6]) > 1e-4) == (q₀ > 1e-3)
+        @test length(batched) == 7 + ntracers
+        # Without rain through the ground, which takes mass from the layers and none of the tracer
+        ntracers > 0 && q₀ < 1e-3 && @test maximum(abs, batched[7] ./ batched[end] ./ 1e-3 .- 1) < 1e-11
+    finally
+        ext.SPECTRAL_TRANSFORM[], ext.FAST_CORRECTION[], ext.WATER_CORRECTION[] = defaults
+    end
 end
