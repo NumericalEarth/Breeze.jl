@@ -28,6 +28,19 @@ end
 Base.summary(::SpectralHorizontalDiscretization) = "SpectralHorizontalDiscretization"
 
 """
+    default_hyperdiffusion_time_scale(truncation)
+
+Damping time, in seconds, of the truncation wavenumber `truncation` by the hyperdiffusion of
+[`HydrostaticSpectralDynamics`](@ref) when none is given: 4 hours at T32, inversely proportional to
+the truncation, `4 h × 32 / truncation`. This is the resolution scaling of the default horizontal
+diffusion of SpeedyWeather.jl (`HyperDiffusion`: `time_scale = 4 h`, `resolution_scaling = 1`,
+reference truncation 32), so that the damping keeps pace with the faster growth of grid-scale
+features at higher resolution. A fixed 4 hours lets energy pile up at the truncation (spectral
+blocking) at T255.
+"""
+default_hyperdiffusion_time_scale(truncation) = 4 * 3600 * 32 / truncation
+
+"""
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return [`HydrostaticDynamics`](@ref) whose horizontal derivatives are computed with the spectral
@@ -61,20 +74,22 @@ Keyword arguments
 - `surface_geopotential`: geopotential of the ground, in m² s⁻². Default: 0.
 - `hyperdiffusion_time_scale`: damping time, in seconds, of the truncation wavenumber by the
   implicit hyperdiffusion of the vorticity, the divergence and the potential temperature.
-  Default: 4 hours.
+  Default: `nothing`, which takes [`default_hyperdiffusion_time_scale`](@ref) of the grid's
+  truncation (T31 4.1 h, T63 2.03 h, T127 1.01 h, T255 0.50 h).
 - `hyperdiffusion_order`: the power `p` of the hyperdiffusion `(∇²)ᵖ`. Default: 2.
 """
 function HydrostaticSpectralDynamics(FT = Oceananigans.defaults.FloatType;
                                      surface_pressure = 1e5,
                                      standard_pressure = 1e5,
                                      surface_geopotential = 0,
-                                     hyperdiffusion_time_scale = 4 * 3600,
+                                     hyperdiffusion_time_scale = nothing,
                                      hyperdiffusion_order = 2)
 
     hyperdiffusion_order ≥ 1 ||
         throw(ArgumentError("hyperdiffusion_order must be at least 1, got $hyperdiffusion_order"))
 
-    horizontal = SpectralHorizontalDiscretization(convert(FT, hyperdiffusion_time_scale), hyperdiffusion_order)
+    τ = isnothing(hyperdiffusion_time_scale) ? nothing : convert(FT, hyperdiffusion_time_scale)
+    horizontal = SpectralHorizontalDiscretization(τ, hyperdiffusion_order)
     standard_pressure = convert(FT, standard_pressure)
     # The model top of the σ grid. On a pressure-level grid the hybrid coefficients, and with them the
     # pressure of the model top, are those of the grid (`grid_hybrid_coefficients`).

@@ -199,7 +199,9 @@ function HydrostaticEquations.materialize_horizontal_operator(discretization::Sp
 
     return SpectralHorizontalOperator(transform, grid_scratch, spectral_scratch, spectral_surface, grid_variable(1),
                                       coslat, f, Δz, damping, convert(FT, grid.radius),
-                                      convert(FT, discretization.hyperdiffusion_time_scale), discretization.hyperdiffusion_order,
+                                      convert(FT, something(discretization.hyperdiffusion_time_scale,
+                                                            HydrostaticEquations.default_hyperdiffusion_time_scale(grid.conformal_mapping.truncation))),
+                                      discretization.hyperdiffusion_order,
                                       Ref(zero(FT)), spectral_grid.spectrum.lmax,
                                       WaterFill(arch, speedy_spectral_grid(CPU(), Float64, grid.conformal_mapping, Nz).grid))
 end
@@ -634,6 +636,10 @@ end
 #####
 
 const ColumnGrid = OrthogonalSphericalShellGrid{<:Any, Flat, Flat, Bounded}
+
+# The velocities of the column grid are geographic (eastward and northward): `set!` must not rotate
+# them, which would read the latitude of neighbouring columns of an N × 1 array out of bounds
+Oceananigans.Models.HydrostaticFreeSurfaceModels.intrinsic_coordinate_grid(::ColumnGrid) = false
 
 @inline HydrostaticEquations.momentum_advection_u(i, j, k, grid::ColumnGrid, advection, ρ, ρw, u, v) =
     vertical_advection_u(i, j, k, grid, advection, ρ, ρw, u)

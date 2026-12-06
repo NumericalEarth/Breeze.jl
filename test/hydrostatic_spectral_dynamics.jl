@@ -806,6 +806,27 @@ end
     end
 end
 
+@testset "Hyperdiffusion time scale scales with the truncation" begin
+    @test Breeze.HydrostaticEquations.default_hyperdiffusion_time_scale(32) == 4 * 3600
+    @test Breeze.HydrostaticEquations.default_hyperdiffusion_time_scale(255) ≈ 4 * 3600 * 32 / 255
+    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing)
+    @test model.dynamics.horizontal_operator.hyperdiffusion_time_scale ≈ 4 * 3600 * 32 / 31
+    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(hyperdiffusion_time_scale = 3600), coriolis = nothing)
+    @test model.dynamics.horizontal_operator.hyperdiffusion_time_scale == 3600
+end
+
+@testset "set! takes geographic velocities on the column grid" begin
+    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing)
+    φ = [grid.φᶜᶜᵃ[i, 1] for i in 1:N]
+    u₀ = [20 * cosd(φ[i]) for i in 1:N, j in 1:1, k in 1:Nz]
+    v₀ = [5 * sind(2φ[i]) for i in 1:N, j in 1:1, k in 1:Nz]
+    set!(model; u = u₀, v = v₀, θ = 300)
+    # No rotation: the eastward and northward components are stored as given, in every column
+    @test interior(model.velocities.u) ≈ u₀
+    @test interior(model.velocities.v) ≈ v₀
+    @test !any(isnan, interior(model.velocities.u)) && !any(isnan, interior(model.velocities.v))
+end
+
 @testset "HydrostaticSpectralDynamics needs the column grid" begin
     rectilinear = RectilinearGrid(CPU(), FT; size = (4, 4, 4), extent = (1, 1, 1))
     @test_throws ArgumentError AtmosphereModel(rectilinear; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing)
