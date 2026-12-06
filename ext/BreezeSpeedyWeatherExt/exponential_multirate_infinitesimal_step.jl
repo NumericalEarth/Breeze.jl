@@ -174,7 +174,7 @@ end
 ##### The operator
 #####
 
-struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2}
+struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2, BM}
     Δt :: FT
     Eᵀ :: CM            # complex Nz × Nz: layer = modal * Eᵀ
     E⁻ᵀ :: CM           # modal = layer * E⁻ᵀ
@@ -190,6 +190,7 @@ struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2}
                         # grid pˢ is pˢ - pᵗ and ρ the layer mass Δp / g, the units of the increments of ρθ
     spectral :: SA      # scratch: (zero, work) spectral variables
     scratch :: MS2      # modal scratch of a stage, nlm × Nz complex
+    batched :: BM       # (Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃) real, for the kernels of the batched stage
 end
 
 function build_fast_operator(ts, model, Δt)
@@ -242,6 +243,9 @@ function build_fast_operator(ts, model, Δt)
         (; C = device(FT.(C)), τφ₁ = device(FT.(τφ₁)), τ²φ₂ = device(FT.(τ²φ₂)), τ³φ₃ = device(FT.(τ³φ₃)))
     end
 
+    batched = (; Eᵀ = device(FT.(transpose(E))), E⁻ᵀ = device(FT.(transpose(E⁻¹))),
+                 E⁻¹H̃ᵀ = device(FT.(transpose(E⁻¹ * V.H̃))), E⁻¹b̃ = device(FT.(reshape(E⁻¹ * V.b̃, 1, Nz))))
+
     modal_array() = device(zeros(CT, nlm, Nz))
     modal = Tuple((; x = modal_array(), y = modal_array(), gδ = modal_array(), gP = modal_array()) for _ in 1:3)
     frozen = (; pˢ = device(zeros(FT, N, 1)), ρ = device(zeros(FT, N, Nz)), Π = device(zeros(FT, N, Nz)))
@@ -253,7 +257,8 @@ function build_fast_operator(ts, model, Δt)
     return SpectralGravityWaveOperator(convert(FT, Δt), Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃, 𝒜ᵀ, Δσ, Tuple(tables),
                                        device(FT.(reshape(c_l, :, 1))), device(FT.(reshape(λ, 1, :))),
                                        modal, frozen, spectral,
-                                       NamedTuple{(:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)}(Tuple(modal_array() for _ in 1:9)))
+                                       NamedTuple{(:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)}(Tuple(modal_array() for _ in 1:9)),
+                                       batched)
 end
 
 function fast_operator(ts, model, Δt)
@@ -399,6 +404,51 @@ function add_spectral_corrections!(ΔY, fast, op)
     return nothing
 end
 
+# Stage i with SpeedyTransforms' transforms, field by field
+function exponential_stage!(model, ts, fast, op, transform, i, Δt, prognostic, names, scalar_names)
+    grid = model.grid
+    tableau = ts.tableau
+    (; α, β, γ) = tableau
+
+    Gᵢ = ts.stage_tendencies[i]
+    for name in names
+        copy_parent!(Gᵢ[name], ts.Gⁿ[name])
+    end
+    # On a pressure-level grid the tendencies of the scalars become those of their masses per
+    # unit area, with the depths of the state they were computed on (nothing on the σ grid)
+    store_previous_surface_pressure!(grid)
+    convert_tendencies_to_layer_mass!(grid, Gᵢ, scalar_names)
+
+    modal_tendencies!(fast, op, Gᵢ, i)
+    modal_stage!(fast, op, tableau, i, Δt)
+
+    # Plain multirate recombination on the grid
+    ΔYᵢ = ts.stage_increments[i]
+    for name in names
+        Y = parent(ΔYᵢ[name])
+        Y .= (Δt * β[i, 1]) .* parent(ts.stage_tendencies[1][name])
+        for j in 2:i
+            Y .+= (Δt * β[i, j]) .* parent(ts.stage_tendencies[j][name])
+        end
+        for j in 1:i-1
+            Y .+= (α[i, j] + γ[i, j]) .* parent(ts.stage_increments[j][name])
+        end
+    end
+
+    add_spectral_corrections!(ΔYᵢ, fast, op)
+
+    # The surface pressure and the velocities first: the scalars of a pressure-level grid take
+    # their density from their mass per unit area at the new surface pressure
+    for name in names
+        name ∈ scalar_names || set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(false))
+    end
+    for name in scalar_names
+        set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(true))
+    end
+
+    return nothing
+end
+
 #####
 ##### Time stepping
 #####
@@ -424,41 +474,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
 
     for i in 1:3
         compute_flux_bc_tendencies!(model)
-        Gᵢ = ts.stage_tendencies[i]
-        for name in names
-            copy_parent!(Gᵢ[name], ts.Gⁿ[name])
-        end
-        # On a pressure-level grid the tendencies of the scalars become those of their masses per
-        # unit area, with the depths of the state they were computed on (nothing on the σ grid)
-        store_previous_surface_pressure!(grid)
-        convert_tendencies_to_layer_mass!(grid, Gᵢ, scalar_names)
-
-        modal_tendencies!(fast, op, Gᵢ, i)
-        modal_stage!(fast, op, tableau, i, Δt)
-
-        # Plain multirate recombination on the grid
-        ΔYᵢ = ts.stage_increments[i]
-        for name in names
-            Y = parent(ΔYᵢ[name])
-            Y .= (Δt * β[i, 1]) .* parent(ts.stage_tendencies[1][name])
-            for j in 2:i
-                Y .+= (Δt * β[i, j]) .* parent(ts.stage_tendencies[j][name])
-            end
-            for j in 1:i-1
-                Y .+= (α[i, j] + γ[i, j]) .* parent(ts.stage_increments[j][name])
-            end
-        end
-
-        add_spectral_corrections!(ΔYᵢ, fast, op)
-
-        # The surface pressure and the velocities first: the scalars of a pressure-level grid take
-        # their density from their mass per unit area at the new surface pressure
-        for name in names
-            name ∈ scalar_names || set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(false))
-        end
-        for name in scalar_names
-            set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(true))
-        end
+        exponential_stage!(model, ts, fast, op, op.transform, i, Δt, prognostic, names, scalar_names)
 
         if i < 3
             cⁱ⁻¹ = i == 1 ? zero(eltype(c)) : c[i-1]
