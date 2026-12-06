@@ -1261,6 +1261,28 @@ end
 # of the water among its phases, so this holds with ice and needs only the total water.
 @inline layer_enthalpy_density(ρ, ρqᵗ, Π, θ, cᵖᵈ, cᵖᵛ) = (cᵖᵈ * (ρ - ρqᵗ) + cᵖᵛ * ρqᵗ) * Π * θ
 
+# The dry air that crosses the lower face of layer `k`, upward, as a weight per unit area, when
+# water of weight `R` falls through that face and water of weight `P` through the ground. The
+# layers above the face lose the water R, while the pressure thickness of each of them changes by
+# - ΔB P only: what the coordinate does not take from them comes back as dry air through the
+# face, R - (B - Bᵗᵒᵖ) P. It is upward where rain leaves faster than the coordinate follows, and
+# downward above the rain. Nothing but the water crosses the ground.
+@inline function relabelled_dry_air(i, j, k, grid, B, R, P)
+    Nz = size(grid, 3)
+    U = @inbounds R - (B[i, j, k] - B[i, j, Nz+1]) * P
+    return ifelse(k == 1, zero(U), U)
+end
+
+# The enthalpy that the dry air `U` (`relabelled_dry_air`) carries through the lower face of layer
+# `k`, cᵖᵈ T U at the temperature of the layer it leaves. Without it the layers would exchange
+# dry air but not its enthalpy, and water moving through an isothermal column would cool the
+# layers it leaves and warm the others.
+@inline function relabelled_dry_air_enthalpy(i, j, k, T, U, cᵖᵈ)
+    below = max(k - 1, 1)
+    Tᵈ = @inbounds ifelse(U > 0, T[i, j, below], T[i, j, k])
+    return cᵖᵈ * Tᵈ * U
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -1275,6 +1297,11 @@ to the nonzero value of `column_enthalpy` that the caller has left there (which 
 zero), and θ is the potential temperature of that enthalpy at the new layer Exner function and
 composition. Without a change of the surface pressure, a layer whose enthalpy was not given is
 left as it is, bit for bit.
+
+The mass of a layer becomes that of the coordinate, so a layer that has lost more water than
+`ΔB δpˢ / g`, or less, holds more dry air than before, or less. A caller that moves water between
+the layers gives every layer the enthalpy that this dry air carries with it
+(`relabelled_dry_air`); a layer whose enthalpy is kept exchanges the dry air without it.
 """
 @inline function change_column_surface_pressure!(i, j, grid, δpˢ, ρθ, column_enthalpy, scaled, ρqˣ, dynamics,
                                                  constants, κ, g)
@@ -1336,10 +1363,15 @@ end
 # rain and passes on λ times that. This is positive for any λ, so there is nothing to subcycle.
 #
 # The rain that leaves a layer carries the enthalpy of liquid water at the temperature of that
-# layer, hˡ = cˡ T - ℒˡ₀, into the layer below or through the ground. The enthalpy of the layers
-# changes only by what the rain carries, so the potential energy that the fall releases stays in
-# the air as heat (the frictional dissipation of falling rain), and the column loses hˡ + Φˢ per
-# unit mass of rain reaching the ground. The rain reaching the ground lowers the surface pressure
+# layer, hˡ = cˡ T - ℒˡ₀, into the layer below or through the ground. The mass of a layer is that
+# of the coordinate, ΔB of what the column loses, whatever rain the layer lost or gained, so dry
+# air takes the place of the rain between the layers (`relabelled_dry_air`), and it carries its
+# enthalpy cᵖᵈ T at the temperature of the layer it leaves. The enthalpy of the column changes
+# only by what the rain takes through the ground, so the potential energy that the fall releases
+# stays in the air as heat (the frictional dissipation of falling rain), and the column loses
+# hˡ + Φˢ per unit mass of rain reaching the ground; and since everything that crosses a face
+# does so at the temperature of the layer it leaves, rain falling through an isothermal column
+# changes no temperature. The rain reaching the ground lowers the surface pressure
 # by its weight, and every layer is then expressed again at its new pressure from its enthalpy
 # (`change_column_surface_pressure!`). The velocities are held, so the column also loses the
 # kinetic energy of the mass that the change takes from its layers, P Σ ΔB 𝒦
@@ -1355,6 +1387,7 @@ end
     Πᶠ = dynamics.interface_exner_function
     Φˢ = dynamics.surface_geopotential
     Φ = dynamics.geopotential
+    B = dynamics.surface_pressure_coefficient
     cᵖᵈ = constants.dry_air.heat_capacity
     cᵖᵛ = constants.vapor.heat_capacity
     cˡ = constants.liquid.heat_capacity
@@ -1362,19 +1395,23 @@ end
 
     @inbounds begin
         inflow = zero(grid)         # weight of the rain entering through the upper face
-        enthalpy_inflow = zero(grid)
         friction = zero(grid)
         courant = zero(grid)
 
+        # The rain of every layer and the weight of the rain through its lower face, which
+        # `column_enthalpy` holds until the enthalpies are formed
         for k in Nz:-1:1
             Δz = Δzᶜᶜᶜ(i, j, k, grid)
             ρᵏ = ρ[i, j, k]
             ρqʳᵏ = ρqʳ[i, j, k]
-            Tᵏ = T[i, j, k]
 
             ρᵖʰ = physical_density(i, j, k, p, T, qᵛ, qˡ, qⁱ, constants)
-            # The fall speed of the rain of the layer before this sweep, or with `inflow_fall_speed`
-            # of that rain together with what enters it from above in this sweep
+            # The fall speed of the rain of the layer together with what enters it from above in
+            # this sweep (`inflow_fall_speed`), or of the rain of the layer before the sweep alone.
+            # The second is not a continuous function of the state where a layer holds no rain:
+            # the fall speed rises steeply from zero, so rain at the level of rounding, of either
+            # sign, decides whether the layer keeps all the rain that enters it or passes a finite
+            # part of it on, and identical columns part.
             ρqʳᵛ = ifelse(inflow_fall_speed, ρqʳᵏ + inflow / (g * Δz), ρqʳᵏ)
             V = positive_rain_fall_speed(microphysics, ρᵖʰ, ρqʳᵛ / (ρᵏ - ρqʳᵏ + ρqʳᵛ))
             # The hydrostatic integral, which is the depth on the physical-height grid wherever its heights are
@@ -1383,14 +1420,9 @@ end
 
             Wʳ = g * Δz * ρqʳᵏ
             Wʳ⁺, outflow = AtmosphereModels.implicit_upwind_fall(Wʳ, inflow, λ)
-            hˡ = cˡ * Tᵏ - ℒˡ₀
             crossed = (inflow != 0) | (outflow != 0)
 
-            # Enthalpy of the layer per unit of the coordinate, before and after
-            ℋ = layer_enthalpy_density(ρᵏ, sum_at(i, j, k, ρqˣ), Π[i, j, k], θ[i, j, k], cᵖᵈ, cᵖᵛ)
-            ℋ⁺ = ℋ + (enthalpy_inflow - outflow * hˡ) / (g * Δz)
-
-            column_enthalpy[i, j, k] = ifelse(crossed, ℋ⁺, zero(ℋ⁺))
+            column_enthalpy[i, j, k] = outflow
             ρqʳ[i, j, k] = ifelse(crossed, Wʳ⁺ / (g * Δz), ρqʳᵏ)
 
             # Geopotential the rain falls through to the layer below, or to the ground
@@ -1400,7 +1432,34 @@ end
             courant = max(courant, λ)
 
             inflow = outflow
+        end
+
+        # The enthalpy of every layer per unit of the coordinate: what it was, with what the rain
+        # and the dry air that takes its place carry through the two faces of the layer
+        ground = inflow             # weight of the rain through the ground
+        inflow = zero(grid)
+        enthalpy_inflow = zero(grid)
+        dry_enthalpy_outflow = zero(grid)
+
+        for k in Nz:-1:1
+            Δz = Δzᶜᶜᶜ(i, j, k, grid)
+            outflow = column_enthalpy[i, j, k]
+            hˡ = cˡ * T[i, j, k] - ℒˡ₀
+
+            U = relabelled_dry_air(i, j, k, grid, B, outflow, ground)
+            dry_enthalpy_inflow = relabelled_dry_air_enthalpy(i, j, k, T, U, cᵖᵈ)
+
+            # The water of the layer before the sweep
+            ρqᵗ = sum_at(i, j, k, ρqˣ) - (inflow - outflow) / (g * Δz)
+            ℋ = layer_enthalpy_density(ρ[i, j, k], ρqᵗ, Π[i, j, k], θ[i, j, k], cᵖᵈ, cᵖᵛ)
+            ℋ⁺ = ℋ + (enthalpy_inflow - outflow * hˡ + dry_enthalpy_inflow - dry_enthalpy_outflow) / (g * Δz)
+
+            changed = (inflow != 0) | (outflow != 0) | (ground != 0)
+            column_enthalpy[i, j, k] = ifelse(changed, ℋ⁺, zero(ℋ⁺))
+
+            inflow = outflow
             enthalpy_inflow = outflow * hˡ
+            dry_enthalpy_outflow = dry_enthalpy_inflow
         end
 
         kinetic_outflow = - surface_pressure_kinetic_energy(i, j, grid, - inflow, dynamics.surface_pressure_coefficient,
@@ -1514,12 +1573,15 @@ last one. The result is that of `n` separate calls over `Δt / n`.
 
 The rates and the fall speed are those of `microphysics`, evaluated with the density of the air
 in kg m⁻³ and with the physical depth of the layers, neither of which is a quantity of the grid.
+The rain of a layer falls at the speed of that rain together with the rain that enters the layer
+from above in the same sweep, so that rain falls through a layer that held none; with
+`inflow_fall_speed = false` it falls at the speed of the rain the layer held before the sweep.
 The rain reaching the ground, its enthalpy and geopotential, and the heating of the air by the
 fall are accumulated in the ledger of the dynamics, `model.dynamics.moisture.ledger`.
 """
 function warm_rain_column_physics!(microphysics, model::MoistHydrostaticModel;
                                    Δt=model.clock.last_Δt, sources=true, sedimentation=true, substeps=1,
-                                   inflow_fall_speed=false)
+                                   inflow_fall_speed=true)
     (isfinite(Δt) && Δt > 0) || return nothing
     substeps ≥ 1 || throw(ArgumentError("substeps must be a positive integer, got $substeps"))
     (sources | sedimentation) || return nothing
@@ -1640,7 +1702,9 @@ end
 #
 #   ℋ★ = Π [cᵖᵈ ρ + (cᵖᵛ - cᵖᵈ) (ρqᵗ - Δt (𝒲⁺ - 𝒲⁻) / Δz)] (ρθ - Δt Θ / Δz) / ρ ,
 #
-# plus what the water carried in and out, Δt (𝒬⁺ - 𝒬⁻) / Δz. The column then loses the weight of the
+# plus what the water carried in and out, Δt (𝒬⁺ - 𝒬⁻) / Δz, and what the dry air that takes the
+# place of the water between the layers carries at the temperature of the layer it leaves
+# (`relabelled_dry_air`), as in `sediment_column_rain!`. The column then loses the weight of the
 # water through the ground (`change_column_surface_pressure!`), and its energy changes by
 #
 #   - Δt 𝒬₁ - Φˢ P Δt - P Δt Σ ΔB 𝒦 ,   P = 𝒲₁ ,
@@ -1649,35 +1713,40 @@ end
 # layer at the stage it fell, the mass with the geopotential of the ground, and the kinetic energy
 # of the held velocities.
 @kernel function _change_mass_by_stage_fallout!(ρθ, column_enthalpy, scaled, ρqˣ, ledger, grid, dynamics, velocities,
-                                                fallout, constants, κ, g, Δt)
+                                                fallout, T, constants, κ, g, Δt)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     ρ = dynamics.density
     Π = dynamics.exner_function
     Φˢ = dynamics.surface_geopotential
+    B = dynamics.surface_pressure_coefficient
     cᵖᵈ = constants.dry_air.heat_capacity
     cᵖᵛ = constants.vapor.heat_capacity
 
     @inbounds begin
         𝒲⁺ = zero(grid)  # nothing falls through the model top
         𝒬⁺ = zero(grid)
+        𝒟⁺ = zero(grid)  # the enthalpy of the dry air that takes the place of the water, upward
+        𝒲ˢ = fallout.water_flux[i, j, 1]
 
         for k in Nz:-1:1
             Δz = Δzᶜᶜᶜ(i, j, k, grid)
             𝒲⁻ = fallout.water_flux[i, j, k]
             𝒬⁻ = fallout.enthalpy_flux[i, j, k]
             Θ = fallout.potential_temperature_increment[i, j, k]
+            𝒟⁻ = relabelled_dry_air_enthalpy(i, j, k, T, relabelled_dry_air(i, j, k, grid, B, 𝒲⁻, 𝒲ˢ), cᵖᵈ)
 
             ρᵏ = ρ[i, j, k]
             ρqᵗ★ = sum_at(i, j, k, ρqˣ) - Δt * (𝒲⁺ - 𝒲⁻) / Δz
             θ★ = (ρθ[i, j, k] - Δt * Θ / Δz) / ρᵏ
             ℋ★ = layer_enthalpy_density(ρᵏ, ρqᵗ★, Π[i, j, k], θ★, cᵖᵈ, cᵖᵛ)
 
-            touched = (𝒲⁺ != 0) | (𝒲⁻ != 0) | (Θ != 0)
-            column_enthalpy[i, j, k] = ifelse(touched, ℋ★ + Δt * (𝒬⁺ - 𝒬⁻) / Δz, zero(ℋ★))
+            touched = (𝒲⁺ != 0) | (𝒲⁻ != 0) | (Θ != 0) | (𝒲ˢ != 0)
+            column_enthalpy[i, j, k] = ifelse(touched, ℋ★ + Δt * (𝒬⁺ - 𝒬⁻ + 𝒟⁻ - 𝒟⁺) / Δz, zero(ℋ★))
 
             𝒲⁺ = 𝒲⁻
             𝒬⁺ = 𝒬⁻
+            𝒟⁺ = 𝒟⁻
         end
 
         # The lower face of the lowest layer is the ground
@@ -1714,7 +1783,8 @@ function AtmosphereModels.precipitation_mass_change!(::MoistHydrostaticDynamics,
     if !isnothing(stage_fallout)
         @apply_regionally launch!(grid.architecture, grid, :xy, _change_mass_by_stage_fallout!,
                                   ρθ, column_enthalpy, column_mass_densities(model), water_densities(model), ledger, grid,
-                                  dynamics, horizontal_velocities(model), stage_fallout, constants, κ, g, Δt)
+                                  dynamics, horizontal_velocities(model), stage_fallout, model.temperature,
+                                  constants, κ, g, Δt)
     elseif isnothing(in_place_condensate)
         @apply_regionally launch!(grid.architecture, grid, :xy, _change_mass_by_precipitation!,
                                   ρθ, column_enthalpy, column_mass_densities(model), water_densities(model), ledger, grid,

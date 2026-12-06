@@ -297,6 +297,55 @@ end
 end
 
 #####
+##### T4i: composition is not heat. Rain falling through an isothermal column at rest moves at the
+##### temperature of the air it leaves and of the air it joins, so it changes no temperature; the
+##### dry air that takes its place between the layers carries its enthalpy too.
+#####
+
+@testset "T4i: rain falling through an isothermal column changes no temperature" begin
+    column, _ = column_state("moist_tropical")
+    model = moist_column_model(column)
+    constants = model.thermodynamic_constants
+    g = constants.gravitational_acceleration
+    cᵖᵈ, cᵖᵛ, cˡ = constants.dry_air.heat_capacity, constants.vapor.heat_capacity, constants.liquid.heat_capacity
+    ℒˡ₀ = absolute_zero_latent_heat(constants, constants.liquid)
+    ledger = model.dynamics.moisture.ledger
+    Nz = size(model.grid, 3)
+    T₀, pˢ₀ = 250.0, 1e5
+
+    # A little vapor everywhere (no cloud) and rain of 1 g/kg in the middle third of the layers
+    qᵉ = fill(1e-4, Nz)
+    qʳ = [Nz ÷ 3 < k ≤ 2Nz ÷ 3 ? 1e-3 : 0.0 for k in 1:Nz]
+    set_total_column_state!(model, pˢ₀, fill(T₀, Nz), qᵉ, qʳ)
+    Π = Array(interior(model.dynamics.exner_function))[1, 1, :]
+    θ = [(((1 - qᵉ[k] - qʳ[k]) * cᵖᵈ + qᵉ[k] * cᵖᵛ + qʳ[k] * cˡ) * T₀ - ℒˡ₀ * qʳ[k]) /
+         (((1 - qᵉ[k] - qʳ[k]) * cᵖᵈ + (qᵉ[k] + qʳ[k]) * cᵖᵛ) * Π[k]) for k in 1:Nz]
+    set_total_column_state!(model, pˢ₀, θ, qᵉ, qʳ)
+
+    temperature_change() = maximum(abs, Array(interior(model.temperature)) .- T₀)
+    @test temperature_change() < 1e-10
+
+    water₀, energy₀ = column_water(model)[1], column_energy(model)[1]
+    rain₀ = pˢ₀ / g * sum(qʳ .* (column.B_lower .- column.B_upper))
+    worst = 0.0
+    for _ in 1:72
+        warm_rain_column_physics!(model.microphysics, model; Δt=300, sources=false)
+        worst = max(worst, temperature_change())
+    end
+
+    pˢ = model.dynamics.moisture.total_surface_pressure[1, 1, 1]
+    rain = ledger.surface_rain[1, 1, 1]
+    water, energy = column_water(model)[1], column_energy(model)[1]
+    @info "T4i: largest |T - T₀| = $worst K; rain $rain of $rain₀ kg m⁻²; pˢ residual $((pˢ - pˢ₀ + g * rain) / pˢ₀)"
+
+    @test worst < 1e-9
+    @test rain > 0.5 * rain₀
+    @test abs(pˢ - pˢ₀ + g * rain) ≤ ledger_relative * pˢ₀
+    @test abs(water - water₀ + rain) ≤ ledger_relative * water₀
+    @test abs(energy - energy₀ + ledger.precipitation_energy[1, 1, 1]) ≤ ledger_relative * abs(energy₀)
+end
+
+#####
 ##### T4f: the mass of the water that a generic microphysics precipitates (`precipitation_mass_change!`)
 #####
 
@@ -580,7 +629,8 @@ function sediment_heavy_rain(Δt, steps)
     lowest = (Inf, Inf)
 
     for _ in 1:steps
-        warm_rain_column_physics!(model.microphysics, model; Δt, sources=false)
+        # The Courant number of the derivation is that of the rain each layer holds before the sweep
+        warm_rain_column_physics!(model.microphysics, model; Δt, sources=false, inflow_fall_speed=false)
         lowest = min.(lowest, (minimum(model.microphysical_fields.ρqʳ), minimum(model.moisture_density)))
     end
 
