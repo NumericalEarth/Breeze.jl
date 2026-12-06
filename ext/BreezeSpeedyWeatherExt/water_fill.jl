@@ -306,7 +306,7 @@ function fill_negative_water!(model::MoistSpectralHydrostaticModel)
     G = op.grid_scratch
     fill = op.water_fill
     neighbours = fill.neighbours
-    diagnostics = resize_diagnostics!(fill.diagnostics, length(water_density_names(model)))
+    diagnostics = resize_diagnostics!(fill.diagnostics, length(water_mass_names(model)))
     measure = WATER_FILL_DIAGNOSTICS[]
     prognostic = Oceananigans.prognostic_fields(model)
     ρχ = thermodynamic_density(model.formulation)
@@ -320,7 +320,7 @@ function fill_negative_water!(model::MoistSpectralHydrostaticModel)
 
     diagnostics.steps += 1
 
-    for (n, name) in enumerate(water_density_names(model))
+    for (n, name) in enumerate(water_mass_names(model))
         ρq = prognostic[name]
 
         if measure

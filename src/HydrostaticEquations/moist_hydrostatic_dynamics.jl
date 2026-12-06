@@ -374,13 +374,23 @@ function rain_fall_speed end
 # The horizontal velocities, whose kinetic energy the water carries through the ground
 horizontal_velocities(model) = (u = model.velocities.u, v = model.velocities.v)
 
-column_mass_densities(model) = (water_densities(model)..., values(model.tracers)...)
+column_mass_densities(model) = (water_densities(model)..., passive_microphysical_densities(model)..., values(model.tracers)...)
 
-# The prognostic densities of water: the moisture density and the prognostic densities of the
-# microphysics scheme, all of which are water in the supported schemes
+# The prognostic densities of water, which carry mass: the moisture density and the condensate masses
+# that the microphysics scheme declares (`AtmosphereModels.moisture_forcing_names`). They make up the
+# total water of the coordinate, of the buoyancy and of the enthalpy of a layer.
 water_densities(model) = (model.moisture_density,
                           map(name -> model.microphysical_fields[name],
-                              AtmosphereModels.prognostic_field_names(model.microphysics))...)
+                              AtmosphereModels.condensate_field_names(model.microphysics))...)
+
+# The other prognostic densities of the scheme (number, rime and volume moments, aerosol): they carry
+# no mass, and are carried per unit mass as the tracers of the model are
+function passive_microphysical_densities(model)
+    microphysics = model.microphysics
+    masses = AtmosphereModels.condensate_field_names(microphysics)
+    names = filter(name -> name ∉ masses, AtmosphereModels.prognostic_field_names(microphysics))
+    return map(name -> model.microphysical_fields[name], names)
+end
 
 @inline sum_at(i, j, k, ::Tuple{}) = 0
 @inline sum_at(i, j, k, fields::Tuple) = @inbounds first(fields)[i, j, k] + sum_at(i, j, k, Base.tail(fields))
@@ -1091,11 +1101,58 @@ function add_sedimentation_tendencies!(model)
     return nothing
 end
 
+# The fall of a prognostic density of the scheme that is not a mass of water (a number, rime or volume
+# moment), with the velocity that the scheme declares for it: the implicit donor-cell fall of
+# `fall_through_cell!`. It moves no mass of the coordinate and no enthalpy.
+@kernel function _add_passive_sedimentation_tendency!(G, grid, ρc, w, Δtᵉ)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    @inbounds begin
+        F⁺ = zero(grid)  # nothing falls through the model top
+        for k in Nz:-1:1
+            Δz = Δzᶜᶜᶜ(i, j, k, grid)
+            rate = max(0, - w[i, j, k]) / Δz
+            W = max(0, ρc[i, j, k]) * Δz
+            W⁺, _ = AtmosphereModels.implicit_upwind_fall(W, Δtᵉ * F⁺, rate * Δtᵉ)
+            F⁻ = rate * W⁺
+            G[i, j, k] += (F⁺ - F⁻) / Δz
+            F⁺ = F⁻
+        end
+    end
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Add the sedimentation of the prognostic densities of the microphysics of `model` that are not masses
+of water (number, rime and volume moments) to their tendencies, each with the velocity that the scheme
+declares for it (`AtmosphereModels.sedimentation_velocity`). One density at a time: the kernel takes
+one field whatever the number of moments. Nothing for a scheme without such moments.
+"""
+function add_passive_sedimentation_tendencies!(model)
+    grid = model.grid
+    microphysics = model.microphysics
+    μ = model.microphysical_fields
+    Gⁿ = model.timestepper.Gⁿ
+    masses = AtmosphereModels.condensate_field_names(microphysics)
+    Δtᵉ = sedimentation_euler_step(model)
+
+    for name in AtmosphereModels.prognostic_field_names(microphysics)
+        name ∈ masses && continue
+        w = AtmosphereModels.sedimentation_velocity(microphysics, μ, Val(name))
+        isnothing(w) && continue
+        launch!(grid.architecture, grid, :xy, _add_passive_sedimentation_tendency!, Gⁿ[name], grid, μ[name], w, Δtᵉ)
+    end
+
+    return nothing
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Add the tendencies of `microphysics` to those of the stage of `model` that is being built: the
-sedimentation of its condensate, then its sources (`compute_microphysical_tendencies!`), whose
+sedimentation of its condensate and of its other moments, then its sources (`compute_microphysical_tendencies!`), whose
 sink budgets read every other tendency of the stage, the sedimentation included. Nothing for a
 scheme that does not run through the generic interface (see `requires_pressure_level_grid`),
 which acts in its own column physics once per time step.
@@ -1103,6 +1160,7 @@ which acts in its own column physics once per time step.
 function add_stage_microphysical_tendencies!(microphysics, model)
     requires_pressure_level_grid(microphysics) || return nothing
     add_sedimentation_tendencies!(model)
+    add_passive_sedimentation_tendencies!(model)
     AtmosphereModels.compute_microphysical_tendencies!(microphysics, model)
     return nothing
 end

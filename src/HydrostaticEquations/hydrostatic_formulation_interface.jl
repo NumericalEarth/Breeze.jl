@@ -22,21 +22,17 @@
 
 unsupported_formulation(formulation) = unsupported_by_hydrostatic_dynamics("the $(summary(formulation))")
 
-# The prognostic densities of water, by name, in the order of `water_densities`
-water_density_names(model) = ()
-water_density_names(model::MoistHydrostaticModel) =
-    (AtmosphereModels.moisture_prognostic_name(model.microphysics),
-     AtmosphereModels.prognostic_field_names(model.microphysics)...)
-
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the names of the prognostic variables that the gravity waves of `model`, an `AtmosphereModel`
 with `HydrostaticDynamics`, couple: the surface pressure, the horizontal velocities, the
-thermodynamic density of the formulation and the densities of water.
+thermodynamic density of the formulation and the densities of water, which are the moisture density
+and the condensate masses of the microphysics scheme (`AtmosphereModels.moisture_forcing_names`).
 """
-gravity_wave_names(model) =
-    (:pˢ, :u, :v, thermodynamic_density_name(model.formulation), water_density_names(model)...)
+gravity_wave_names(model) = (:pˢ, :u, :v, thermodynamic_density_name(model.formulation))
+gravity_wave_names(model::MoistHydrostaticModel) =
+    (:pˢ, :u, :v, thermodynamic_density_name(model.formulation), AtmosphereModels.moisture_forcing_names(model.microphysics)...)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -112,7 +108,7 @@ The contents of the condensate are those of `AtmosphereModels.condensate_content
     return (; vapor = zero(χˡ), liquid = - χˡ, ice = - χⁱ)
 end
 
-# The contents of the prognostic densities of water, in the order of `water_density_names`: the moisture
+# The contents of the prognostic densities of water, in the order of `water_densities`: the moisture
 # density of the scheme carries the content of the phases that a change of it takes at fixed temperature
 # (`prognostic_moisture_phase_fractions`: vapor in clear air, cloud condensate in the cloudy cells of a
 # scheme that adjusts to saturation), and every other density that of its phase.
@@ -133,7 +129,7 @@ end
 # What the kernels of the contents read of the model
 function water_content_arguments(model)
     microphysics = model.microphysics
-    condensate_names = AtmosphereModels.prognostic_field_names(microphysics)
+    condensate_names = AtmosphereModels.condensate_field_names(microphysics)
     liquid_fractions = map(name -> AtmosphereModels.condensate_liquid_fraction(microphysics, Val(name)), condensate_names)
     return (model.formulation, model.dynamics, model.thermodynamic_constants, microphysics, model.microphysical_fields,
             AtmosphereModels.specific_prognostic_moisture(model), model.temperature, liquid_fractions)
@@ -152,7 +148,7 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute, in every cell, the content `Λ` of the specific thermodynamic variable per unit of the `n`-th
-prognostic density of water of moist `model`, in the order of `water_density_names(model)` (see
+prognostic density of water of moist `model`, in the order of `water_densities(model)` (see
 `composition_content`), from the temperature and the partition of the water that `update_state!` has
 diagnosed. An operation that moves the mass `f` of that water alone out of a cell and into another
 adds `Λ f` to the thermodynamic variable `X` of the cell it leaves and takes it from the cell it enters,
@@ -282,11 +278,11 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the fields `(; a, e, sᵖ)` of the tangent of the buoyancy of moist `model` (see
-`compute_buoyancy_tangent!`), with one field of `e` for each of `water_density_names(model)`.
+`compute_buoyancy_tangent!`), with one field of `e` for each of `water_densities(model)`.
 """
 function buoyancy_tangent_fields(model)
     grid = model.grid
-    return (; a = CenterField(grid), e = map(name -> CenterField(grid), water_density_names(model)), sᵖ = CenterField(grid))
+    return (; a = CenterField(grid), e = map(ρq -> CenterField(grid), water_densities(model)), sᵖ = CenterField(grid))
 end
 
 """
@@ -295,7 +291,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Compute the `tangent = (; a, e, sᵖ)` of the buoyancy `Θᵨ = m θᵨ` of the layers of moist `model` at its
 current state, which `update_state!` has diagnosed: `δΘᵨ = a δX + Σₓ eˣ δQˣ + sᵖ δpˢ` for increments of
 the thermodynamic variable `X = m χ` and of the water `Qˣ = m qˣ` as masses per unit area, and of the
-surface pressure. `e` holds one field for each of `water_density_names(model)`.
+surface pressure. `e` holds one field for each of `water_densities(model)`.
 
 The partition of the water between its phases is held, as the scheme carries it, except in the cloudy
 cells of a scheme that adjusts the partition of its moisture to the phase `equilibrium`, where the tangent
@@ -320,7 +316,7 @@ function buoyancy_tangent_state(formulation::LiquidIcePotentialTemperatureFormul
     dynamics = model.dynamics
     constants = model.thermodynamic_constants
     water = hydrostatic_water_fields(microphysics, model.microphysical_fields)
-    condensate_names = AtmosphereModels.prognostic_field_names(microphysics)
+    condensate_names = AtmosphereModels.condensate_field_names(microphysics)
     liquid_fractions = map(name -> AtmosphereModels.condensate_liquid_fraction(microphysics, Val(name)), condensate_names)
     condensates = map(name -> model.microphysical_fields[name], condensate_names)
 
@@ -506,7 +502,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the increment `δΘᵨ = a δX + Σₓ eˣ δQˣ + sᵖ δpˢ` of the buoyancy of cell `(i, j, k)` for the
 increments, or the tendencies, `δX` of the thermodynamic variable, `δQ` of the water (a tuple in the
-order of `water_density_names`) and `δpˢ` of the surface pressure, with the `tangent` of
+order of `water_densities`) and `δpˢ` of the surface pressure, with the `tangent` of
 `compute_buoyancy_tangent!`.
 """
 @inline buoyancy_increment(i, j, k, tangent, δX, δQ, δpˢ) =

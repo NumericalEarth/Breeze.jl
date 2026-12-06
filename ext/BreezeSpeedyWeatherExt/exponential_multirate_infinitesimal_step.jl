@@ -32,8 +32,8 @@ using .LinearAlgebra: eigen, inv, cond, mul!, transpose
 # of the resting reference, Δσᵀ and 𝒜, applied to the net integrated divergence.
 # `FAST_RESYNC`: with `:flux`, the modal pressure of a stage is recomputed from the increments that the
 # stage has made, whose scalars the reference operator did not make.
-# `WATER_CORRECTION`: the densities of water take the correction of the stage with the mass and the
-# thermodynamic density (in flux form, or with `:reference` at the mass fraction of the frozen state);
+# `WATER_CORRECTION`: the transported densities (the water, the other moments of the microphysics and the
+# tracers) take the correction of the stage with the mass and the thermodynamic density (in flux form, or with `:reference` at the mass fraction of the frozen state);
 # `false` leaves them to the plain recombination, which does not keep a uniform mass fraction uniform.
 # `BUOYANCY_TANGENT`: in moist air, the modal pressure is that of the buoyancy m θᵨ, through its tangent:
 # `:equilibrium`, along the adjusted partition of the water in the cloudy cells of a scheme that adjusts
@@ -73,6 +73,21 @@ OceananigansTimeSteppers.TimeStepper(::Val{:ExponentialMultirateInfinitesimalSte
 
 AtmosphereModels.timestepper_uses_dynamics(::Val{:ExponentialMultirateInfinitesimalStep}) = true
 AtmosphereModels.validate_timestepper(::Val{:ExponentialMultirateInfinitesimalStep}, ::HydrostaticDynamics) = nothing
+
+# The weights of the tendencies of the stages in the state at the end of a step, for what the stages do
+# not correct: ΔYᵢ = Σₗ (αᵢₗ + γᵢₗ) ΔYₗ + Δt Σⱼ βᵢⱼ Gⱼ, so that the weight of Gⱼ in ΔYᵢ is
+# bᵢⱼ = βᵢⱼ + Σₗ (αᵢₗ + γᵢₗ) bₗⱼ. The sedimentation of the stages books what it moved with them.
+function HydrostaticEquations.stage_tendency_weights(ts::ExponentialMultirateInfinitesimalStep)
+    (; α, β, γ) = ts.tableau
+    b = zeros(eltype(β), 3, 3)
+    for i in 1:3, j in 1:i
+        b[i, j] = β[i, j]
+        for l in j:i-1
+            b[i, j] += (α[i, l] + γ[i, l]) * b[l, j]
+        end
+    end
+    return (b[3, 1], b[3, 2], b[3, 3])
+end
 
 Oceananigans.prognostic_state(::ExponentialMultirateInfinitesimalStep) = nothing
 Oceananigans.restore_prognostic_state!(ts::ExponentialMultirateInfinitesimalStep, ::Nothing) = ts
@@ -378,7 +393,7 @@ end
 function buoyancy_temperature!(𝒯, fast, model::MoistSpectralHydrostaticModel, δ, ρχ_name)
     if use_buoyancy_tangent()
         grid = model.grid
-        δρq = map(name -> δ[name], water_density_names(model))
+        δρq = map(name -> δ[name], water_mass_names(model))
         launch!(grid.architecture, grid, :xyz, _compute_buoyancy_temperature!, 𝒯, fast.frozen.Π, fast.frozen.ρ,
                 fast.tangent, δ[ρχ_name], δρq, δ.pˢ)
     else
@@ -677,7 +692,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
     scalar_names = layer_mass_scalar_names(model)
     ρχ_name = thermodynamic_density_name(model.formulation)
     flux_form = FAST_CORRECTION[] === :flux
-    water_names = WATER_CORRECTION[] ? water_density_names(model) : ()
+    carried_names = WATER_CORRECTION[] ? transported_scalar_names(model) : ()
 
     tⁿ⁺¹ = model.clock.time + Δt
     store_initial_state!(model)
@@ -710,13 +725,14 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
             end
         end
 
-        # The water takes the correction of the mass and of the thermodynamic density: the same
-        # transport, so that its mass fractions follow the continuity that the stage has
+        # Every transported density (the water, the other moments of the microphysics, the tracers) takes
+        # the correction of the mass and of the thermodynamic density: the same transport, so that its
+        # value per unit mass follows the continuity that the stage has
         if flux_form
-            add_flux_form_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, (ρχ_name, water_names...), ρχ_name)
+            add_flux_form_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, (ρχ_name, carried_names...), ρχ_name)
         else
             add_spectral_corrections!(ΔYᵢ, fast, op, ρχ_name)
-            add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, water_names)
+            add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, carried_names)
         end
 
         # The modal pressure of the stage, from the increments it has made: their scalars are those of

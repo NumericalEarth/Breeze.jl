@@ -240,6 +240,237 @@ end
     end
 end
 
+# The spectral core transports whatever prognostic densities `AtmosphereModel` has built, with the mass flux
+# of continuity: the water of any microphysics scheme, which carries mass, and every other density, at its
+# value per unit mass. The schemes below are the zero-moment one (vapor alone), the mixed-phase one-moment
+# one (vapor and cloud, rain, snow) and none (dry air); `c` is a tracer of the user.
+spectral_test_microphysics(::Val{:dry}) = nothing
+spectral_test_microphysics(::Val{:zero_moment}) =
+    Breeze.Microphysics.InstantaneousPrecipitation(FT; equilibrium = Breeze.Microphysics.MixedPhaseEquilibrium(FT))
+spectral_test_microphysics(::Val{:mixed_phase_one_moment}) =
+    Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt).OneMomentCloudMicrophysics(FT;
+        cloud_formation = SaturationAdjustment(FT; equilibrium = Breeze.Microphysics.MixedPhaseEquilibrium(FT)))
+
+function spectral_test_model(scheme, timestepper; tracers = ())
+    pᵗ = 200
+    σ = collect(σ_faces)
+    z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
+    pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
+    microphysics = spectral_test_microphysics(Val(scheme))
+    formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent())
+    kw = isnothing(microphysics) ? (;) : (; microphysics, formulation)
+    return AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                           coriolis = nothing, timestepper, tracers, kw...)
+end
+
+@testset "Water classes come from the microphysics interface" begin
+    HE = Breeze.HydrostaticEquations
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+
+    dry = spectral_test_model(:dry, :SSPRungeKutta3; tracers = (:c, :d))
+    @test BreezeSpeedyWeatherExt.transported_scalar_names(dry) == (:c, :d)
+
+    zero_moment = spectral_test_model(:zero_moment, :SSPRungeKutta3; tracers = (:c,))
+    @test BreezeSpeedyWeatherExt.water_mass_names(zero_moment) == (:ρqᵛ,)
+    @test BreezeSpeedyWeatherExt.transported_scalar_names(zero_moment) == (:ρqᵛ, :c)
+    @test HE.water_densities(zero_moment) == (zero_moment.moisture_density,)
+
+    mixed = spectral_test_model(:mixed_phase_one_moment, :SSPRungeKutta3; tracers = (:c,))
+    μ = mixed.microphysical_fields
+    @test BreezeSpeedyWeatherExt.water_mass_names(mixed) == (:ρqᵉ, :ρqʳ, :ρqˢⁿ)
+    @test BreezeSpeedyWeatherExt.transported_scalar_names(mixed) == (:ρqᵉ, :ρqʳ, :ρqˢⁿ, :c)
+    @test HE.water_densities(mixed) == (mixed.moisture_density, μ.ρqʳ, μ.ρqˢⁿ)
+    @test HE.passive_microphysical_densities(mixed) == ()
+    @test HE.column_mass_densities(mixed) == (mixed.moisture_density, μ.ρqʳ, μ.ρqˢⁿ, mixed.tracers.c)
+    @test HE.gravity_wave_names(mixed) == (:pˢ, :u, :v, :ρθ, :ρqᵉ, :ρqʳ, :ρqˢⁿ)
+end
+
+# Rungs T1a and M2 for every scheme, with a tracer of the user: at rest nothing changes; in a flow with
+# fast waves a uniform mass fraction of water and a uniform tracer per unit mass stay uniform, and the
+# masses of the air, of the water and of the tracer are kept. The microphysics of the stages is off in the
+# flow (no process may change the water); the scheme still diagnoses the state.
+@testset "Uniform water and tracer [$scheme, $timestepper]" for scheme in (:dry, :zero_moment, :mixed_phase_one_moment),
+        timestepper in (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    HE = Breeze.HydrostaticEquations
+    moist = scheme !== :dry
+    pᵗ = 200
+    σ = collect(σ_faces)
+    Δσ = reshape(σ[1:end-1] .- σ[2:end], 1, 1, Nz)
+    Δt = timestepper === :SSPRungeKutta3 ? 300 : 1200
+
+    default = BreezeSpeedyWeatherExt.STAGE_MICROPHYSICS[]
+    BreezeSpeedyWeatherExt.STAGE_MICROPHYSICS[] = :none
+    try
+        for flow in (false, true)
+            model = spectral_test_model(scheme, timestepper; tracers = (:c,))
+            dynamics = model.dynamics
+            pressure_grid = model.grid
+            pˢ = dynamics.surface_pressure
+            ρ = dynamics.density
+            c = model.tracers.c
+
+            set!(model; pˢ = 1e5, θ = 300)
+            p = Array(interior(dynamics.pressure))
+            Π = Array(interior(dynamics.exner_function))
+            λ = reshape([pressure_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+            φ = reshape([pressure_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+            T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ flow .* 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+            u₀ = flow .* 20 .* cosd.(φ) .* ones(1, 1, Nz)
+            q₀ = 1e-5
+            c₀ = 3
+            if moist
+                set!(model; u = u₀, v = 0, θ = T ./ Π, qᵗ = q₀)
+            else
+                set!(model; u = u₀, v = 0, θ = T ./ Π)
+            end
+            interior(c) .= c₀ .* interior(ρ)
+
+            water_fields = moist ? HE.water_densities(model) : ()
+            specific_water() = sum(interior(ρq) for ρq in water_fields; init = zero(interior(ρ))) ./ interior(ρ)
+            layer_mass() = Δσ .* (interior(pˢ) .- pᵗ) .* area
+            water() = sum(specific_water() .* layer_mass())
+            tracer() = sum(interior(c) ./ interior(ρ) .* layer_mass())
+            mass() = sum(layer_mass())
+            W₀, C₀, M₀ = water(), tracer(), mass()
+
+            for _ in 1:(flow ? 6 : 10)
+                time_step!(model, Δt)
+            end
+
+            if flow
+                @test maximum(abs, interior(pˢ) .- 1e5) > 1
+            else
+                @test maximum(abs, interior(model.velocities.u)) < 1e-8
+                @test maximum(abs, interior(pˢ) .- 1e5) < 1e-6
+            end
+            @test maximum(abs, interior(c) ./ interior(ρ) ./ c₀ .- 1) < 1e-11
+            @test abs(tracer() / C₀ - 1) < 1e-12
+            @test abs(mass() / M₀ - 1) < 1e-12
+            if moist
+                @test maximum(abs, specific_water() ./ q₀ .- 1) < 1e-11
+                @test abs(water() / W₀ - 1) < 1e-12
+                @test maximum(abs, interior(dynamics.moisture.ledger.surface_rain)) == 0
+            end
+        end
+    finally
+        BreezeSpeedyWeatherExt.STAGE_MICROPHYSICS[] = default
+    end
+end
+
+# Rung M5 with the mixed-phase scheme: composition is not heat. Rain and snow fall through an isothermal
+# atmosphere at rest, with the sedimentation of the stages alone (no source). The water that leaves a layer
+# carries its enthalpy at the temperature of the layer, and so does the dry air that takes its place between
+# the layers of the coordinate: no temperature changes, nothing moves, and the surface pressure drops by
+# the weight of what reached the ground.
+@testset "Rain and snow fall through isothermal air without heating [$species, $timestepper]" for species in (:rain, :snow),
+        timestepper in (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    default = BreezeSpeedyWeatherExt.STAGE_MICROPHYSICS[]
+    BreezeSpeedyWeatherExt.STAGE_MICROPHYSICS[] = :sedimentation
+    try
+        model = spectral_test_model(:mixed_phase_one_moment, timestepper; tracers = (:c,))
+        dynamics = model.dynamics
+        constants = model.thermodynamic_constants
+        g = constants.gravitational_acceleration
+        pˢ = dynamics.surface_pressure
+        ρ = dynamics.density
+        μ = model.microphysical_fields
+
+        # T₀ everywhere, a little vapor, and the condensate in two layers
+        T₀ = 280
+        qᵛ = 1e-4
+        qᶠ = 1e-3
+        set!(model; pˢ = 1e5, θ = 300)
+        Π = Array(interior(dynamics.exner_function))
+        falling = zeros(FT, N, 1, Nz)
+        falling[:, :, 5:6] .= qᶠ
+        qˡ = species === :rain ? falling : zero(falling)
+        qⁱ = species === :snow ? falling : zero(falling)
+        θ = similar(Π)
+        for k in 1:Nz, i in 1:N
+            q = Breeze.Thermodynamics.MoistureMassFractions(qᵛ, qˡ[i, 1, k], qⁱ[i, 1, k])
+            θ[i, 1, k] = (Breeze.Thermodynamics.mixture_heat_capacity(q, constants) * T₀ -
+                          Breeze.Thermodynamics.condensate_latent_energy(q, constants)) /
+                         (Breeze.Thermodynamics.vapor_equivalent_heat_capacity(q, constants) * Π[i, 1, k])
+        end
+        set!(model; u = 0, v = 0, θ, qᵗ = qᵛ)
+        interior(model.formulation.potential_temperature_density) .= θ .* interior(ρ)
+        interior(model.moisture_density) .= qᵛ .* interior(ρ)
+        interior(μ.ρqʳ) .= qˡ .* interior(ρ)
+        interior(μ.ρqˢⁿ) .= qⁱ .* interior(ρ)
+        interior(model.tracers.c) .= interior(ρ)
+        Oceananigans.TimeSteppers.update_state!(model)
+
+        T = model.temperature
+        @test maximum(abs, interior(T) .- T₀) < 1e-6
+        condensate() = sum((interior(μ.ρqʳ) .+ interior(μ.ρqˢⁿ)) ./ interior(ρ))
+        F₀ = condensate()
+
+        Δt = timestepper === :SSPRungeKutta3 ? 300 : 1200
+        for _ in 1:(7200 ÷ Δt)
+            time_step!(model, Δt)
+        end
+
+        surface_water = interior(dynamics.moisture.ledger.surface_rain)
+        @test condensate() < 0.9 * F₀                      # it has fallen
+        @test maximum(surface_water) > 0                   # and some of it through the ground
+        if species === :rain && timestepper === :ExponentialMultirateInfinitesimalStep
+            # Open: rain that crosses several layers per time step is heated by some hundredths of a kelvin
+            # under MIS3C, whose stages are not convex combinations of forward steps (SSPRungeKutta3 and
+            # the slower snow pass)
+            @test_broken maximum(abs, interior(T) .- T₀) < 0.02
+            @test maximum(abs, interior(T) .- T₀) < 0.2
+        else
+            @test maximum(abs, interior(T) .- T₀) < 0.02
+        end
+        @test maximum(abs, interior(model.velocities.u)) < 1e-3
+        @test maximum(abs, interior(model.velocities.v)) < 1e-3
+        @test maximum(abs, (1e5 .- interior(pˢ)) .- g .* surface_water) < 1e-6
+        @test (maximum(interior(pˢ)) - minimum(interior(pˢ))) / 1e5 < 5e-5
+        # The tracer keeps its mass per unit area where the surface pressure has dropped
+        @test maximum(abs, interior(model.tracers.c) ./ interior(ρ) .* (interior(pˢ) .- 200) ./ (1e5 - 200) .- 1) < 1e-9
+    finally
+        BreezeSpeedyWeatherExt.STAGE_MICROPHYSICS[] = default
+    end
+end
+
+# A tracer per unit mass that is not uniform is carried in flux form: its mass is kept, on the σ grid too
+@testset "Mass of a tracer of dry air on the σ grid [$timestepper]" for timestepper in
+        (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+
+    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, timestepper, tracers = (:c, :d))
+    ρ = model.dynamics.density
+    pˢ = model.dynamics.surface_pressure
+    λ = reshape([grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    σᶜ = reshape((σ_faces[1:end-1] .+ σ_faces[2:end]) ./ 2, 1, 1, Nz)
+    Δσ = reshape(σ_faces[1:end-1] .- σ_faces[2:end], 1, 1, Nz)
+
+    set!(model; pˢ = 1e5, u = 20 .* cosd.(φ) .* ones(1, 1, Nz), v = 0,
+                θ = 300 .* σᶜ .^ -0.2 .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ))
+    interior(model.tracers.c) .= interior(ρ)
+    interior(model.tracers.d) .= (1 .+ cosd.(φ) .* sind.(λ) .* σᶜ) .* interior(ρ)
+
+    tracer_mass(ρc) = sum(interior(ρc) ./ interior(ρ) .* Δσ .* interior(pˢ) .* area)
+    C₀, D₀ = tracer_mass(model.tracers.c), tracer_mass(model.tracers.d)
+    d₀ = Array(interior(model.tracers.d) ./ interior(ρ))
+
+    Δt = timestepper === :SSPRungeKutta3 ? 300 : 1200
+    for _ in 1:6
+        time_step!(model, Δt)
+    end
+
+    @test maximum(abs, interior(pˢ) .- 1e5) > 1
+    @test maximum(abs, interior(model.tracers.c) ./ interior(ρ) .- 1) < 1e-11
+    @test abs(tracer_mass(model.tracers.c) / C₀ - 1) < 1e-12
+    @test abs(tracer_mass(model.tracers.d) / D₀ - 1) < 1e-12
+    @test maximum(abs, interior(model.tracers.d) ./ interior(ρ) .- d₀) > 1e-6
+end
+
 # The spectral core reads the thermodynamic formulation through the interface of the hydrostatic cores
 @testset "Formulation interface of the hydrostatic cores" begin
     HE = Breeze.HydrostaticEquations

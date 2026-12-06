@@ -14,10 +14,12 @@ module BreezeSpeedyWeatherExt
 #####   ∂ₜ𝐕   += -(ζ + f) 𝐤×𝐕 - ∇(K + Φ) - cᵖᵈ θ ∇Π
 #####
 ##### and, at the end of each time step, projects u, v (through ζ and δ), θ and pˢ on the spherical
-##### harmonics of the truncation with an implicit hyperdiffusion. In moist air the water is carried
-##### by the same mass flux, filled where it is negative, and neither projected nor damped: what the
-##### projection filters is then the density potential temperature, at fixed water. SpeedyWeather is used
-##### for the transforms and the grid only: it owns no state and no time step.
+##### harmonics of the truncation with an implicit hyperdiffusion. Every other prognostic density that
+##### `AtmosphereModel` has built (the water of the microphysics scheme, its other moments, the tracers) is
+##### carried by the same mass flux, at its value per unit mass, and is neither projected nor damped. In
+##### moist air the water is filled where it is negative, and what the projection filters is the density
+##### potential temperature, at fixed water. SpeedyWeather is used for the transforms and the grid only: it
+##### owns no state and no time step.
 #####
 
 using Breeze: Breeze
@@ -27,11 +29,12 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Sp
                                    step_vertical_diffusion!, momentum_advection_u, momentum_advection_v,
                                    vertical_advection_u, vertical_advection_v,
                                    HydrostaticMoisture, hydrostatic_water_fields, water_mass_fractions,
-                                   column_mass_densities, carried_microphysical_densities,
+                                   carried_microphysical_densities,
                                    _compute_rain_sedimentation_velocity!,
                                    expansion_work_coefficient, leave_scalar_transport_to_stages!,
-                                   add_stage_microphysical_tendencies!,
-                                   water_density_names, flux_carried_value,
+                                   add_stage_microphysical_tendencies!, add_sedimentation_tendencies!,
+                                   add_passive_sedimentation_tendencies!,
+                                   requires_pressure_level_grid, flux_carried_value,
                                    compute_density_potential_temperature!,
                                    buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment,
                                    compute_filter_tangent!
@@ -221,9 +224,27 @@ const MoistSpectralHydrostaticModel = AtmosphereModel{<:SpectralDynamics{<:Hydro
 
 # The model reaches the thermodynamic formulation through the interface of the hydrostatic cores
 # (`hydrostatic_formulation_interface.jl`): χ = `flux_carried_value(formulation)` is the specific
-# variable that the mass flux carries, ρχ = `thermodynamic_density(formulation)` its density, and
-# `water_density_names(model)` the prognostic densities of water, which the spectral flux form
-# transports along the coordinate surfaces.
+# variable that the mass flux carries, and ρχ = `thermodynamic_density(formulation)` its density.
+
+# The prognostic densities that the mass flux carries besides the thermodynamic density: whatever
+# `AtmosphereModel` has built. Of these the model has two classes, which the spectral flux form
+# transports alike, each at its value per unit of total mass:
+#
+#   - the densities of water, which carry mass: the moisture density and the condensate masses that
+#     the microphysics scheme declares (`AtmosphereModels.moisture_forcing_names`). They are part of
+#     the surface pressure, of the mass of the layers and of the buoyancy.
+#   - every other density, which is passive: the other moments of the scheme (number, rime, volume),
+#     aerosol, the tracers of the user and of the closures.
+#
+# Dry air carries its tracers only: its moisture density is zero and stays so (`validate_dry_state`).
+transported_scalar_names(model::DrySpectralHydrostaticModel) = keys(model.tracers)
+
+function transported_scalar_names(model::MoistSpectralHydrostaticModel)
+    ρχ_name = thermodynamic_density_name(model.formulation)
+    return filter(name -> name !== ρχ_name, Breeze.TimeSteppers.layer_mass_scalar_names(model))
+end
+
+water_mass_names(model::MoistSpectralHydrostaticModel) = AtmosphereModels.moisture_forcing_names(model.microphysics)
 
 # The velocities of the columns are the eastward and northward components: `set!` takes them as they
 # are. The rotation into the basis of an `OrthogonalSphericalShellGrid` reads the latitudes of the
@@ -509,6 +530,8 @@ function AtmosphereModels.compute_dynamics_tendency!(model::DrySpectralHydrostat
             grid_data(G.ζ), op.coriolis_parameter, grid_data(G.D), grid_data(G.Fθ),
             grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g)
 
+    add_spectral_scalar_transport!(model)
+
     return nothing
 end
 
@@ -536,11 +559,12 @@ end
     @inbounds Gρq[i, j, k] -= F[i, k] / Δzᶜᶜᶜ(i, j, k, grid)
 end
 
-# ∂ₜ(ρq) -= ∇·(m q 𝐕) / Δz for every prognostic density of water (design/moist_spectral_path.md §2.5),
-# with the mass fraction per unit total mass q = ρq / ρ and the mass flux m𝐕 whose divergence D is that
-# of continuity: the vertical flux form of `scalar_tendency`, carried by the mass flux of the same D,
-# completes it. Unbounded: a smoke test, never a benchmark.
-function add_spectral_water_transport!(model)
+# ∂ₜ(ρc) -= ∇·(m c 𝐕) / Δz for every transported density (`transported_scalar_names`), with its value per
+# unit total mass c = ρc / ρ and the mass flux m𝐕 whose divergence D is that of continuity: the vertical
+# flux form of `scalar_tendency`, carried by the mass flux of the same D, completes it. One density at a
+# time, through the same scratch: the kernels take one field whatever the number of tracers. Unbounded.
+function add_spectral_scalar_transport!(model, names = transported_scalar_names(model))
+    isempty(names) && return nothing
     grid = model.grid
     op = model.dynamics.horizontal_operator
     G = op.grid_scratch
@@ -554,10 +578,17 @@ function add_spectral_water_transport!(model)
     m = grid_data(G.work)
     layer_mass_weights!(m, grid, model, op)
 
-    for name in water_density_names(model)
-        ρq = columns(prognostic[name])
-        grid_data(G.U) .= m .* u ./ c .* (ρq ./ ρ)
-        grid_data(G.V) .= m .* v ./ c .* (ρq ./ ρ)
+    for name in names
+        if name ∈ keys(model.tracers)
+            # `update_state!` holds the tracers as their values per unit mass while it builds the tendencies
+            q = columns(model.tracers[name])
+            grid_data(G.U) .= m .* u ./ c .* q
+            grid_data(G.V) .= m .* v ./ c .* q
+        else
+            ρq = columns(prognostic[name])
+            grid_data(G.U) .= m .* u ./ c .* (ρq ./ ρ)
+            grid_data(G.V) .= m .* v ./ c .* (ρq ./ ρ)
+        end
         grid_divergence!(G.Fq, G.U, G.V, op)
         launch!(grid.architecture, grid, :xyz, _subtract_layer_flux_divergence!, Gⁿ[name], grid, grid_data(G.Fq))
     end
@@ -614,7 +645,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
             grid_data(G.ζ), op.coriolis_parameter, grid_data(G.D), grid_data(G.Fθ),
             grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g)
 
-    add_spectral_water_transport!(model)
+    add_spectral_scalar_transport!(model)
 
     launch!(arch, grid, :xyz, _add_spectral_expansion_work!,
             Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux,
@@ -625,8 +656,28 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
     # As `MoistHydrostaticModel`: a time stepper that transports the scalars itself takes the
     # transport out of their tendencies, then the microphysics of the stages
     leave_scalar_transport_to_stages!(model.timestepper, model)
-    add_stage_microphysical_tendencies!(model.microphysics, model)
+    add_stage_microphysics!(model.microphysics, model)
 
+    return nothing
+end
+
+# Internal prototyping switch (not public API), to be set before the first time step. What the microphysics
+# scheme does in the stages, through the interface of `AtmosphereModel`: `:all`, the sedimentation of its
+# condensate and its sources; `:sedimentation`, the fall alone (no conversion, evaporation or melting);
+# `:none`, nothing, so that the dynamics carries a state of water that no process changes. The diagnosis
+# of the state, and with it the adjustment to saturation of a scheme that adjusts, is not part of this.
+const STAGE_MICROPHYSICS = Ref(:all)
+
+function add_stage_microphysics!(microphysics, model)
+    mode = STAGE_MICROPHYSICS[]
+    if mode === :all
+        add_stage_microphysical_tendencies!(microphysics, model)
+    elseif mode === :sedimentation
+        if requires_pressure_level_grid(microphysics)
+            add_sedimentation_tendencies!(model)
+            add_passive_sedimentation_tendencies!(model)
+        end
+    end
     return nothing
 end
 
@@ -692,11 +743,14 @@ end
     end
 end
 
-# The densities whose mass per unit area the projection of the surface pressure keeps: the water and
-# the tracers of moist air, which are neither transformed nor damped
-projected_mass_densities(model) = ()
-projected_mass_densities(model::MoistSpectralHydrostaticModel) =
-    PROJECTION_KEEPS_WATER_MASS[] ? column_mass_densities(model) : ()
+# The densities whose mass per unit area the projection of the surface pressure keeps: every transported
+# density (the water, the other moments of the microphysics and the tracers), which is neither
+# transformed nor damped
+function projected_mass_densities(model)
+    PROJECTION_KEEPS_WATER_MASS[] || return ()
+    prognostic = Oceananigans.prognostic_fields(model)
+    return map(name -> prognostic[name], transported_scalar_names(model))
+end
 
 # Internal prototyping switch (not public API): `false` keeps the mass fractions through the projection
 # of the surface pressure instead (on a pressure-level grid)
