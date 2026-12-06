@@ -149,7 +149,7 @@ end
 ##### The operator
 #####
 
-struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA}
+struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2}
     Δt :: FT
     Eᵀ :: CM            # complex Nz × Nz: layer = modal * Eᵀ
     E⁻ᵀ :: CM           # modal = layer * E⁻ᵀ
@@ -162,7 +162,8 @@ struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA}
     λ :: LV             # 1 × Nz
     modal :: MS         # (x, y, gδ, gP) per stage: nlm × Nz complex
     frozen :: GA        # (pˢ = N × 1, ρ = N × Nz, Π = N × Nz) at the start of the step
-    spectral :: SA      # scratch: (a, b, zero) spectral variables, one-layer scratch
+    spectral :: SA      # scratch: (zero, work) spectral variables
+    scratch :: MS2      # modal scratch of a stage, nlm × Nz complex
 end
 
 function build_fast_operator(ts, model, Δt)
@@ -226,7 +227,8 @@ function build_fast_operator(ts, model, Δt)
 
     return SpectralGravityWaveOperator(convert(FT, Δt), Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃, 𝒜ᵀ, Δσ, Tuple(tables),
                                        device(FT.(reshape(c_l, :, 1))), device(FT.(reshape(λ, 1, :))),
-                                       modal, frozen, spectral)
+                                       modal, frozen, spectral,
+                                       NamedTuple{(:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)}(Tuple(modal_array() for _ in 1:9)))
 end
 
 function fast_operator(ts, model, Δt)
@@ -284,9 +286,7 @@ function modal_stage!(fast, op, tableau, i, Δt)
     τ = d[i] * Δt
     S = op.spectral_scratch
 
-    x₀ = fast.spectral.work.data   # nlm × Nz complex scratch
-    y₀ = similar(x₀); fG = similar(x₀); f = similar(x₀); hG = similar(x₀); h = similar(x₀)
-    Σβx = similar(x₀); Σβy = similar(x₀)
+    (; x₀, y₀, fG, f, hG, h, Σβx, Σβy, X) = fast.scratch
     fill!(x₀, 0); fill!(y₀, 0); fill!(Σβx, 0); fill!(Σβy, 0)
     fill!(fG, 0); fill!(hG, 0)
 
@@ -311,7 +311,6 @@ function modal_stage!(fast, op, tableau, i, Δt)
 
     x = m[i].x
     y = m[i].y
-    X = similar(x₀)
     @. x = T.C * x₀ + c_l * T.τφ₁ * y₀ + T.τφ₁ * f + c_l * T.τ²φ₂ * h
     @. X = T.τφ₁ * x₀ + c_l * T.τ²φ₂ * y₀ + T.τ²φ₂ * f + c_l * T.τ³φ₃ * h
     @. y = y₀ + τ * h - λ * X
