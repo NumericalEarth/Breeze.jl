@@ -26,12 +26,14 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Sp
                                    vertical_advection_u, vertical_advection_v,
                                    HydrostaticMoisture, hydrostatic_water_fields, water_mass_fractions,
                                    column_mass_densities, carried_microphysical_densities,
-                                   _compute_density_potential_temperature!, _compute_rain_sedimentation_velocity!,
+                                   _compute_rain_sedimentation_velocity!,
                                    expansion_work_coefficient, leave_scalar_transport_to_stages!,
-                                   add_stage_microphysical_tendencies!
+                                   add_stage_microphysical_tendencies!,
+                                   water_density_names, flux_carried_value,
+                                   compute_density_potential_temperature!
 using Breeze.Thermodynamics: MoistureMassFractions, dry_air_gas_constant
 using Oceananigans.Advection: VectorInvariant
-using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel
+using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, thermodynamic_density, thermodynamic_density_name
 
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: CPU, GPU, architecture, on_architecture
@@ -209,12 +211,11 @@ const SpectralHydrostaticDynamics = SpectralDynamics
 const DrySpectralHydrostaticModel = AtmosphereModel{<:SpectralDynamics{Nothing}}
 const MoistSpectralHydrostaticModel = AtmosphereModel{<:SpectralDynamics{<:HydrostaticMoisture}}
 
-# The prognostic densities of water, which the spectral flux form transports along the coordinate
-# surfaces, as (names, fields)
-spectral_water_names(model) = ()
-spectral_water_names(model::MoistSpectralHydrostaticModel) =
-    (AtmosphereModels.moisture_prognostic_name(model.microphysics),
-     AtmosphereModels.prognostic_field_names(model.microphysics)...)
+# The model reaches the thermodynamic formulation through the interface of the hydrostatic cores
+# (`hydrostatic_formulation_interface.jl`): χ = `flux_carried_value(formulation)` is the specific
+# variable that the mass flux carries, ρχ = `thermodynamic_density(formulation)` its density, and
+# `water_density_names(model)` the prognostic densities of water, which the spectral flux form
+# transports along the coordinate surfaces.
 
 # The velocities of the columns are the eastward and northward components: `set!` takes them as they
 # are. The rotation into the basis of an `OrthogonalSphericalShellGrid` reads the latitudes of the
@@ -338,7 +339,7 @@ function compute_spectral_derivatives!(model)
     u = columns(model.velocities.u)
     v = columns(model.velocities.v)
     ρ = columns(model.dynamics.density)
-    θ = columns(model.formulation.potential_temperature)
+    χ = columns(flux_carried_value(model.formulation))
     Φ = columns(model.dynamics.geopotential)
     Π = columns(model.dynamics.exner_function)
 
@@ -350,8 +351,8 @@ function compute_spectral_derivatives!(model)
     curl!(S.c, S.a, S.b, op.transform; radius = op.radius)
     to_grid!(G.ζ, S.c, op)
 
-    # Divergences of the fluxes of mass and of potential temperature
-    compute_flux_divergences!(model.grid, model, op, u, v, ρ, θ)
+    # Divergences of the fluxes of mass and of the thermodynamic variable
+    compute_flux_divergences!(model.grid, model, op, u, v, ρ, χ)
 
     # ∇(K + Φ) and ∇Π
     grid_data(G.work) .= (u .^ 2 .+ v .^ 2) ./ 2 .+ Φ
@@ -393,7 +394,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::DrySpectr
     arch = grid.architecture
     dynamics = model.dynamics
     u, v, w = model.velocities
-    θ = model.formulation.potential_temperature
+    θ = flux_carried_value(model.formulation)
     cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
 
     validate_dry_state(model)
@@ -428,14 +429,13 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
     dynamics = model.dynamics
     constants = model.thermodynamic_constants
     u, v, w = model.velocities
-    θ = model.formulation.potential_temperature
+    χ = flux_carried_value(model.formulation)
     θᵨ = dynamics.moisture.density_potential_temperature
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
 
-    launch!(arch, grid, :xyz, _compute_density_potential_temperature!,
-            θᵨ, grid, θ, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, constants)
+    compute_density_potential_temperature!(θᵨ, model)
 
     launch!(arch, grid, :xy, _compute_geopotential!,
             dynamics.geopotential, grid, dynamics.surface_geopotential,
@@ -456,7 +456,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
                 θᵨ, dynamics.interface_exner_function, dynamics.pressure, model.temperature,
                 water.qᵛ, water.qˡ, water.qⁱ, constants, cᵖᵈ, g)
 
-    fill_scalar_halos!(grid, (θ, θᵨ, dynamics.geopotential, water_mass_fractions(model)...))
+    fill_scalar_halos!(grid, (χ, θᵨ, dynamics.geopotential, water_mass_fractions(model)...))
     fill_scalar_halos!(grid, (dynamics.vertical_mass_flux, w))
 
     compute_hydrostatic_heights!(dynamics.height_coordinate, grid, dynamics, θᵨ, constants)
@@ -491,12 +491,13 @@ function AtmosphereModels.compute_dynamics_tendency!(model::DrySpectralHydrostat
     G = op.grid_scratch
     Gⁿ = model.timestepper.Gⁿ
     u, v, _ = model.velocities
-    θ = model.formulation.potential_temperature
+    θ = flux_carried_value(model.formulation)
+    Gρχ = Gⁿ[thermodynamic_density_name(model.formulation)]
     cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
     g = model.thermodynamic_constants.gravitational_acceleration
 
     launch!(grid.architecture, grid, :xy, _add_spectral_tendencies!,
-            Gⁿ.pˢ, Gⁿ.ρθ, Gⁿ.u, Gⁿ.v, grid, u, v, θ,
+            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, grid, u, v, θ,
             grid_data(G.ζ), op.coriolis_parameter, grid_data(G.D), grid_data(G.Fθ),
             grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g)
 
@@ -545,7 +546,7 @@ function add_spectral_water_transport!(model)
     m = grid_data(G.work)
     layer_mass_weights!(m, grid, model, op)
 
-    for name in spectral_water_names(model)
+    for name in water_density_names(model)
         ρq = columns(prognostic[name])
         grid_data(G.U) .= m .* u ./ c .* (ρq ./ ρ)
         grid_data(G.V) .= m .* v ./ c .* (ρq ./ ρ)
@@ -589,7 +590,8 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
     G = op.grid_scratch
     Gⁿ = model.timestepper.Gⁿ
     u, v, _ = model.velocities
-    θ = model.formulation.potential_temperature
+    θ = flux_carried_value(model.formulation)
+    Gρχ = Gⁿ[thermodynamic_density_name(model.formulation)]
     θᵨ = dynamics.moisture.density_potential_temperature
     constants = model.thermodynamic_constants
     cᵖᵈ = constants.dry_air.heat_capacity
@@ -600,14 +602,14 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
     # The kernel of dry air: the flux divergence is that of the liquid-ice potential temperature,
     # and the potential temperature of its pressure-gradient force is θᵨ
     launch!(arch, grid, :xy, _add_spectral_tendencies!,
-            Gⁿ.pˢ, Gⁿ.ρθ, Gⁿ.u, Gⁿ.v, grid, u, v, θᵨ,
+            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, grid, u, v, θᵨ,
             grid_data(G.ζ), op.coriolis_parameter, grid_data(G.D), grid_data(G.Fθ),
             grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g)
 
     add_spectral_water_transport!(model)
 
     launch!(arch, grid, :xyz, _add_spectral_expansion_work!,
-            Gⁿ.ρθ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux,
+            Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux,
             dynamics.exner_function, dynamics.interface_exner_function, dynamics.moisture.interface_pressure,
             dynamics.surface_pressure_coefficient, Gⁿ.pˢ, θ, model.temperature, water.qᵛ, water.qˡ, water.qⁱ,
             grid_data(G.Πˣ), grid_data(G.Πʸ), constants, κ)
@@ -731,7 +733,7 @@ function spectral_projection!(model, Δt)
     A = dynamics.pressure_coefficient
     B = dynamics.surface_pressure_coefficient
     pˢ = dynamics.surface_pressure
-    ρθ = model.formulation.potential_temperature_density
+    ρθ = thermodynamic_density(model.formulation)
 
     update_damping!(op, Δt)
     d = op.damping

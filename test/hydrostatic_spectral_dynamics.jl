@@ -144,6 +144,65 @@ end
     @test maximum(abs, interior(dynamics.moisture.ledger.surface_rain)) == 0
 end
 
+# The spectral core reads the thermodynamic formulation through the interface of the hydrostatic cores
+@testset "Formulation interface of the hydrostatic cores" begin
+    HE = Breeze.HydrostaticEquations
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
+        cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
+
+    pᵗ = 200
+    σ = collect(σ_faces)
+    z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
+    pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
+
+    dry = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing)
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, microphysics,
+                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+
+    @test HE.gravity_wave_names(dry) == (:pˢ, :u, :v, :ρθ)
+    @test HE.gravity_wave_names(model) == (:pˢ, :u, :v, :ρθ, :ρqᵉ, :ρqʳ)
+    @test HE.flux_carried_value(model.formulation) === model.formulation.potential_temperature
+    @test_throws ArgumentError HE.flux_carried_value(nothing)
+    @test_throws ArgumentError HE.composition_content(1, 1, 1, pressure_grid, nothing)
+
+    # A warm column that is saturated in its lowest layers and clear above
+    dynamics = model.dynamics
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    T = max.(295 .* (p ./ 1e5) .^ 0.19, 210)
+    set!(model; θ = T ./ Π, qᵗ = 2.5e-2 .* (p ./ 1e5) .^ 4)
+    qˡ = interior(model.microphysical_fields.qˡ)
+    @test maximum(qˡ) > 1e-3
+    @test minimum(qˡ) == 0
+
+    # θᵨ = Rᵐ T / (Rᵈ Π) from the temperature is that of the liquid-ice potential temperature
+    θᵨ = dynamics.moisture.density_potential_temperature
+    from_temperature = similar(θᵨ)
+    HE.compute_density_potential_temperature!(from_temperature, nothing, model)
+    @test maximum(abs, interior(from_temperature) ./ interior(θᵨ) .- 1) < 1e-12
+
+    # The content of the condensate and the variable without it, in a cloudy cell and in a clear one
+    constants = model.thermodynamic_constants
+    arguments = (model.formulation, dynamics, constants, model.microphysics, model.microphysical_fields,
+                 Breeze.AtmosphereModels.specific_prognostic_moisture(model), model.temperature)
+    θ = model.formulation.potential_temperature
+    cloudy = argmax(qˡ)
+    clear = argmin(qˡ)
+    for cell in (cloudy, clear)
+        i, j, k = Tuple(cell)
+        Λ = HE.composition_content(i, j, k, pressure_grid, arguments...)
+        ℒˡ = Breeze.Thermodynamics.liquid_latent_heat(model.temperature[i, j, k], constants)
+        @test Λ.vapor == 0
+        @test Λ.liquid ≈ ℒˡ / (constants.dry_air.heat_capacity * dynamics.exner_function[i, j, k]) rtol = 0.1
+        @test HE.filtered_thermodynamic_variable(i, j, k, pressure_grid, arguments...) ≈ θ[i, j, k] + Λ.liquid * qˡ[i, j, k]
+    end
+    i, j, k = Tuple(clear)
+    @test HE.filtered_thermodynamic_variable(i, j, k, pressure_grid, arguments...) == θ[i, j, k]
+end
+
 @testset "HydrostaticSpectralDynamics needs the column grid" begin
     rectilinear = RectilinearGrid(CPU(), FT; size = (4, 4, 4), extent = (1, 1, 1))
     @test_throws ArgumentError AtmosphereModel(rectilinear; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing)

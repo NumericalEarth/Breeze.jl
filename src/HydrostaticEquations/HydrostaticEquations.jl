@@ -118,6 +118,7 @@ include("moist_hydrostatic_dynamics.jl")
 include("moist_bounded_water_advection.jl")
 include("moist_seam_water_halos.jl")
 include("moist_stage_scalar_transport.jl")
+include("hydrostatic_formulation_interface.jl")
 include("hydrostatic_spectral_dynamics.jl")
 
 end # module

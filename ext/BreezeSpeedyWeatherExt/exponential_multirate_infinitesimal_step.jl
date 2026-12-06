@@ -22,8 +22,6 @@ using Oceananigans.Utils: time_difference_in_seconds
 const LinearAlgebra = SpeedyWeather.LinearAlgebra
 using .LinearAlgebra: eigen, inv, cond, mul!, transpose
 
-const gravity_wave_names = (:pˢ, :u, :v, :ρθ)
-
 struct ExponentialMultirateInfinitesimalStep{TB, U0, TG, RG, RY, TI, FT} <: AbstractTimeStepper
     tableau :: TB
     U⁰ :: U0
@@ -296,7 +294,7 @@ set_stage_state!(grid::PressureLevelGrid, u, u⁰, δ, ::Val{true}) = set_scalar
 #####
 
 # Transform the gravity-wave tendencies G of stage i to modal space: ĝδ and ĝP
-function modal_tendencies!(fast, op, G, i)
+function modal_tendencies!(fast, op, G, i, ρχ_name)
     Gs = op.grid_scratch
     S = op.spectral_scratch
     c = op.coslat
@@ -310,7 +308,7 @@ function modal_tendencies!(fast, op, G, i)
     divergence!(S.c, S.a, S.b, op.transform; radius = op.radius)
     mul!(m.gδ, S.c.data, fast.E⁻ᵀ)
 
-    grid_data(Gs.work) .= frozen.Π .* columns(G.ρθ) ./ frozen.ρ
+    grid_data(Gs.work) .= frozen.Π .* columns(G[ρχ_name]) ./ frozen.ρ
     to_spectral!(S.d, Gs.work, op)
     grid_data(op.grid_surface) .= surface(G.pˢ) ./ frozen.pˢ
     to_spectral!(op.spectral_surface, op.grid_surface, op)
@@ -369,7 +367,7 @@ function modal_stage!(fast, op, tableau, i, Δt)
 end
 
 # The grid corrections of stage i from the spectral δ̂ᶜ (S.c) and Î (S.d), added to the increments ΔY
-function add_spectral_corrections!(ΔY, fast, op)
+function add_spectral_corrections!(ΔY, fast, op, ρχ_name)
     Gs = op.grid_scratch
     S = op.spectral_scratch
     frozen = fast.frozen
@@ -386,7 +384,7 @@ function add_spectral_corrections!(ΔY, fast, op)
     # ρθ: -(ρⁿ/Πⁿ) 𝒜 Ĩ (column GEMM), pˢ: -pˢⁿ Δσᵀ Ĩ
     𝒜Ĩ = grid_data(Gs.D)   # free scratch until the next tendency evaluation
     mul!(𝒜Ĩ, Ĩ, fast.𝒜ᵀ)
-    columns(ΔY.ρθ) .-= frozen.ρ ./ frozen.Π .* 𝒜Ĩ
+    columns(ΔY[ρχ_name]) .-= frozen.ρ ./ frozen.Π .* 𝒜Ĩ
     ΣĨ = view(grid_data(Gs.Fθ), :, 1:1)
     mul!(ΣĨ, Ĩ, fast.Δσ)
     # The correction of pˢ without its global mean (l = 0): Ĩ has none, but pˢⁿ Ĩ does where
@@ -429,7 +427,7 @@ function add_water_corrections!(ΔY, U⁰, fast, op, model)
     grid = model.grid
     g = model.thermodynamic_constants.gravitational_acceleration
     B = model.dynamics.surface_pressure_coefficient
-    for name in spectral_water_names(model)
+    for name in water_density_names(model)
         launch!(grid.architecture, grid, :xyz, _add_water_correction!,
                 ΔY[name], grid, U⁰[name], fast.frozen.ρ, B, grid_data(op.grid_surface), g)
     end
@@ -454,6 +452,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
     names = keys(prognostic)
     grid = model.grid
     scalar_names = layer_mass_scalar_names(model)
+    ρχ_name = thermodynamic_density_name(model.formulation)
 
     tⁿ⁺¹ = model.clock.time + Δt
     store_initial_state!(model)
@@ -470,7 +469,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
         store_previous_surface_pressure!(grid)
         convert_tendencies_to_layer_mass!(grid, Gᵢ, scalar_names)
 
-        modal_tendencies!(fast, op, Gᵢ, i)
+        modal_tendencies!(fast, op, Gᵢ, i, ρχ_name)
         modal_stage!(fast, op, tableau, i, Δt)
 
         # Plain multirate recombination on the grid
@@ -486,7 +485,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
             end
         end
 
-        add_spectral_corrections!(ΔYᵢ, fast, op)
+        add_spectral_corrections!(ΔYᵢ, fast, op, ρχ_name)
         add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model)
 
         # The surface pressure and the velocities first: the scalars of a pressure-level grid take
