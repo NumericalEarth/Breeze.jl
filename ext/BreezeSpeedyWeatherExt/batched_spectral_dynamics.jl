@@ -247,6 +247,22 @@ end
     end
 end
 
+# Moist air, with the filter of the buoyancy (`filters_buoyancy`): the density potential temperature takes the
+# place of θ in the transform
+@kernel function _pack_buoyancy_projection_fields!(F, grid, θᵨ, u, v, pˢ, coslat)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    @inbounds begin
+        c = coslat[i, 1]
+        F[i, k] = θᵨ[i, j, k]
+        F[i, Nz + k] = u[i, j, k] / c
+        F[i, 2Nz + k] = v[i, j, k] / c
+        if k == 1
+            F[i, 3Nz + 1] = pˢ[i, j, 1]
+        end
+    end
+end
+
 # In place: θ damped and kept below the last degree, and the part of pˢ of the last degree, which the
 # projection takes out of the grid values (see `project_surface_pressure!`); in W the damped vorticity
 # and divergence
@@ -293,6 +309,36 @@ end
     end
 end
 
+# The same with the filter of the buoyancy: F holds the damped density potential temperature, and the
+# thermodynamic variable χ takes its increment at fixed water, δχ = δθᵨ / a, and the content of the change
+# of the mass fractions where the projection has changed the mass of a layer at fixed masses of water
+# (see `_multiply_filtered_by_layer_density!`)
+@kernel function _unpack_filtered_fields!(ρχ, u, v, pˢ, pˢ⁻, grid, F, θᵨ, a, Λq, content, coslat⁻¹, A, B, g)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    @inbounds begin
+        c⁻¹ = coslat⁻¹[i, 1]
+        pˢ⁰ = pˢ[i, j, 1]
+        pˢ⁺ = pˢ⁰ - F[i, 3Nz + 1]
+        pˢ⁻[i, 1] = pˢ⁰
+        # χ of the state before the projection, with the thickness of the layers of that state (that of a
+        # pressure-level grid follows the surface pressure), and its increment
+        for k in 1:Nz
+            Δp⁻ = hybrid_pressure_thickness(i, j, k, A, B, pˢ⁰)
+            Δp = hybrid_pressure_thickness(i, j, k, A, B, pˢ⁺)
+            χ = ρχ[i, j, k] * g * Δzᶜᶜᶜ(i, j, k, grid) / Δp⁻
+            δχ = (F[i, k] - θᵨ[i, j, k]) / a[i, 1, k] - content * Λq[i, 1, k] * (Δp⁻ / Δp - 1)
+            ρχ[i, j, k] = χ + δχ
+        end
+        pˢ[i, j, 1] = pˢ⁺
+        for k in 1:Nz
+            ρχ[i, j, k] *= hybrid_pressure_thickness(i, j, k, A, B, pˢ⁺) / (g * Δzᶜᶜᶜ(i, j, k, grid))
+            u[i, j, k] = F[i, Nz + k] * c⁻¹
+            v[i, j, k] = F[i, 2Nz + k] * c⁻¹
+        end
+    end
+end
+
 # The surface pressure without its part of the last degree (see the method of the operator of
 # SpeedyTransforms)
 function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dynamics)
@@ -324,7 +370,23 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
 
     update_damping!(op, Δt)
 
-    launch!(arch, grid, :xyz, _pack_projection_fields!, T.grid, grid, ρθ, u, v, pˢ, op.coslat, A, B, g)
+    # Moist air: the filter acts on the density potential temperature of the new state at fixed water
+    # (`diagnose_filtered_buoyancy!`). Its tangent a and the content Λq of the water are free scratch
+    # until the next derivatives, next to pˢ⁻.
+    buoyancy = filters_buoyancy(model)
+    N = size(grid, 1)
+    a = reshape(view(T.derivatives, :, 2:Nz+1), N, 1, Nz)
+    Λq = reshape(view(T.derivatives, :, Nz+2:2Nz+1), N, 1, Nz)
+
+    if buoyancy
+        AtmosphereModels.compute_column_thermodynamic_state!(model)
+        θᵨ = model.dynamics.moisture.density_potential_temperature
+        compute_density_potential_temperature!(θᵨ, model)
+        compute_filter_tangent!(a, Λq, model.formulation, model.microphysics, model)
+        launch!(arch, grid, :xyz, _pack_buoyancy_projection_fields!, T.grid, grid, θᵨ, u, v, pˢ, op.coslat)
+    else
+        launch!(arch, grid, :xyz, _pack_projection_fields!, T.grid, grid, ρθ, u, v, pˢ, op.coslat, A, B, g)
+    end
     analysis!(T.spectral, T.grid, T, arch, 3Nz + 1)
     launch_transform_kernel!(arch, _damp_spectral_state!, (T.nharmonics, Nz), T.spectral_work, T.spectral, op.damping,
                              T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, inv(T.radius))
@@ -335,8 +397,14 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     # The water and the tracers of moist air keep their masses per unit area where the projection has
     # changed the surface pressure (`keep_layer_masses!`): pˢ⁻ is free until the next derivatives
     pˢ⁻ = view(T.derivatives, :, 1:1)
-    launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid, T.coslat⁻¹, A, B, g)
     mass_densities = projected_mass_densities(model)
+    if buoyancy
+        content = convert(eltype(grid), !isempty(mass_densities))
+        launch!(arch, grid, :xy, _unpack_filtered_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid,
+                model.dynamics.moisture.density_potential_temperature, a, Λq, content, T.coslat⁻¹, A, B, g)
+    else
+        launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid, T.coslat⁻¹, A, B, g)
+    end
     isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
 
     return nothing
