@@ -783,6 +783,7 @@ function AtmosphereModels.implicit_dynamics_step!(dynamics::SpectralHydrostaticD
     return nothing
 end
 
+include("batched_spectral_transform.jl")
 include("exponential_multirate_infinitesimal_step.jl")
 
 end # module
