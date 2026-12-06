@@ -121,7 +121,7 @@ fill_water_seam_halos!(model, grid) = nothing
 function fill_water_seam_halos!(model, grid::YinYangGrid)
     dynamics = model.dynamics
     ρ = dynamics.density
-    ρq = water_densities(model)
+    ρq = transported_water_densities(model)
     q = water_mass_fractions(model)
     table = interpolation_table(yin_yang_interpolation(grid), Center(), Center())
 

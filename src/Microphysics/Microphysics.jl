@@ -45,6 +45,7 @@ include("hydrostatic_instantaneous_precipitation.jl")
 
 include("PredictedParticleProperties/PredictedParticleProperties.jl")
 using .PredictedParticleProperties
+include("hydrostatic_p3.jl")
 
 # Re-export key P3 types
 export PredictedParticlePropertiesMicrophysics, P3Microphysics,
