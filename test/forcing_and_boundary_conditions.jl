@@ -411,6 +411,40 @@ end
     @test all(Array(interior(model.timestepper.Gⁿ.ρu, :, :, 1)) .≈ FT(-8.75) / Δz)
 end
 
+# Under `CompressibleDynamics` the pressure and density are three-dimensional fields, so they join
+# `fields(model)` and forcings can read them by name.
+@testset "Compressible pressure and density reach forcings [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch;
+                           size = (6, 6, 6), halo = (5, 5, 5),
+                           x = (0, 1), y = (0, 1), z = (0, 1),
+                           topology = (Periodic, Periodic, Bounded))
+
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps = 2,
+                                                                    damping = NoDivergenceDamping());
+                                    reference_potential_temperature = FT(300),
+                                    base_pressure = FT(1e5),
+                                    standard_pressure = FT(1e5))
+
+    @inline pressure_times_density(i, j, k, grid, clock, fields) = @inbounds fields.p[i, j, k] * fields.ρ[i, j, k]
+    forcing = (; ρc = Forcing(pressure_times_density, discrete_form = true))
+    model = AtmosphereModel(grid; dynamics, tracers = :ρc, forcing)
+
+    model_fields = Oceananigans.fields(model)
+    @test model_fields.p === model.dynamics.pressure
+    @test model_fields.ρ === model.dynamics.total_density
+
+    adapted_fields = adapt(nothing, model_fields)
+    lookup = Base.infer_return_type(getindex, Tuple{typeof(adapted_fields), Int})
+    @test all(T -> T <: AbstractArray && !(T <: Oceananigans.Fields.AbstractField), Base.uniontypes(lookup))
+
+    set!(model, ρ = (x, y, z) -> FT(1), θ = (x, y, z) -> FT(300))
+    update_state!(model)
+
+    expected = Array(interior(model.dynamics.pressure)) .* Array(interior(model.dynamics.total_density))
+    @test Array(interior(model.timestepper.Gⁿ.ρc)) ≈ expected
+end
+
 @testset "Time-dependent Open BC on momentum [$FT]" for FT in test_float_types()
     # Regression test for #717: `compute_velocities!` refilled the density and
     # momentum halos without threading `model.clock`/`fields(model)`, so a
