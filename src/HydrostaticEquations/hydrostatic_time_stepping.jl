@@ -83,6 +83,8 @@ enters by a route the checks of the forcing and of the boundary conditions do no
 the integration instead of being carried with the constants of dry air.
 """
 function validate_dry_state(model)
+    validates_state(model.timestepper) || return nothing
+
     ρqᵛ = model.moisture_density
     (iszero(minimum(ρqᵛ)) && iszero(maximum(ρqᵛ))) ||
         throw(ArgumentError("The equations of HydrostaticDynamics are those of dry air, and the moisture " *
