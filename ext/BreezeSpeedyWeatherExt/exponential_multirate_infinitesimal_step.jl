@@ -5,6 +5,9 @@
 ##### the discrete σ equations of HydrostaticDynamics about a resting isothermal state at `reference_temperature`,
 ##### in the variables δ (divergence), 𝒯 = Πⁿ ρθ′/ρⁿ, μ = pˢ′/pˢⁿ and P = H̃ 𝒯 + b̃ μ, which decouple per spherical
 ##### harmonic and vertical mode into oscillators x′ = c_l y + f, y′ = -λ x + h with c_l = l(l+1)/a².
+##### In moist air the operator acts on the buoyancy: 𝒯 = Πⁿ (ρθᵨ)′/ρⁿ, with (ρθᵨ)′ from the increments of
+##### the thermodynamic density, of the water and of the surface pressure through the tangent of the
+##### formulation, frozen at the start of the step (design/moist_dynamics.md §3).
 ##### Each MIS stage is the plain multirate recombination of the full tendencies on the grid plus a spectral
 ##### correction ("correction form", §3 of the design): a divergent wind correction, and for the surface
 ##### pressure and the scalars the transport by the net displacement of that correction, in the flux form of
@@ -32,9 +35,13 @@ using .LinearAlgebra: eigen, inv, cond, mul!, transpose
 # `WATER_CORRECTION`: the densities of water take the correction of the stage with the mass and the
 # thermodynamic density (in flux form, or with `:reference` at the mass fraction of the frozen state);
 # `false` leaves them to the plain recombination, which does not keep a uniform mass fraction uniform.
+# `BUOYANCY_TANGENT`: in moist air, `:held`, the modal pressure is that of the buoyancy m θᵨ, through its
+# tangent with the partition of the water held; `:none`, that of the thermodynamic density alone, as
+# in dry air.
 const FAST_CORRECTION = Ref(:flux)
 const FAST_RESYNC = Ref(true)
 const WATER_CORRECTION = Ref(true)
+const BUOYANCY_TANGENT = Ref(:held)
 
 struct ExponentialMultirateInfinitesimalStep{TB, U0, TG, RG, RY, TI, FT} <: AbstractTimeStepper
     tableau :: TB
@@ -186,7 +193,7 @@ end
 ##### The operator
 #####
 
-struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2, GW}
+struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2, GW, BT}
     Δt :: FT
     Eᵀ :: CM            # complex Nz × Nz: layer = modal * Eᵀ
     E⁻ᵀ :: CM           # modal = layer * E⁻ᵀ
@@ -204,7 +211,13 @@ struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2, 
     spectral :: SA      # scratch: (zero, work) spectral variables
     scratch :: MS2      # modal scratch of a stage, nlm × Nz complex
     correction_mass_flux :: GW   # N × (Nz + 1): the mass flux of the correction transport through the z-faces
+    tangent :: BT       # moist air: the tangent (a, e, sᵖ) of the buoyancy at the start of the step, in the
+                        # units of the increments of the scalars; `nothing` in dry air
 end
+
+# The tangent of the buoyancy of the frozen state: moist air only
+buoyancy_tangent(model) = nothing
+buoyancy_tangent(model::MoistSpectralHydrostaticModel) = buoyancy_tangent_fields(model)
 
 function build_fast_operator(ts, model, Δt)
     op = model.dynamics.horizontal_operator
@@ -269,7 +282,7 @@ function build_fast_operator(ts, model, Δt)
                                        device(FT.(reshape(c_l, :, 1))), device(FT.(reshape(λ, 1, :))),
                                        modal, frozen, spectral,
                                        NamedTuple{(:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)}(Tuple(modal_array() for _ in 1:9)),
-                                       device(zeros(FT, N, Nz + 1)))
+                                       device(zeros(FT, N, Nz + 1)), buoyancy_tangent(model))
 end
 
 function fast_operator(ts, model, Δt)
@@ -288,6 +301,7 @@ function freeze_linearization!(grid, fast, model)
     fast.frozen.ρ .= columns(model.dynamics.density)
     fast.frozen.Π .= columns(model.dynamics.exner_function)
     fast.frozen.Πᶠ .= columns(model.dynamics.interface_exner_function)
+    freeze_buoyancy_tangent!(fast, model)
     return nothing
 end
 
@@ -301,8 +315,26 @@ function freeze_linearization!(grid::PressureLevelGrid, fast, model)
             dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
     fast.frozen.Π .= columns(dynamics.exner_function)
     fast.frozen.Πᶠ .= columns(dynamics.interface_exner_function)
+    freeze_buoyancy_tangent!(fast, model)
     return nothing
 end
+
+# The tangent of the buoyancy at the state the step starts from, which `update_state!` has diagnosed.
+# The formulation gives sᵖ for the mass of a layer per unit area; on the σ grid the increments of the
+# scalars are per unit of the coordinate.
+freeze_buoyancy_tangent!(fast, model) = nothing
+
+function freeze_buoyancy_tangent!(fast, model::MoistSpectralHydrostaticModel)
+    use_buoyancy_tangent() || return nothing
+    compute_buoyancy_tangent!(fast.tangent, model.formulation, model.microphysics, model)
+    scale_to_stage_units!(model.grid, fast.tangent.sᵖ, model.dynamics.horizontal_operator)
+    return nothing
+end
+
+use_buoyancy_tangent() = BUOYANCY_TANGENT[] !== :none
+
+scale_to_stage_units!(grid, sᵖ, op) = (columns(sᵖ) ./= op.layer_thickness; nothing)
+scale_to_stage_units!(grid::PressureLevelGrid, sᵖ, op) = nothing
 
 # The state of a stage from the initial state and the increment of the stage. On a pressure-level
 # grid the scalars are recombined as masses per unit area (see `layer_mass_scalar_stages.jl`).
@@ -314,7 +346,7 @@ set_stage_state!(grid::PressureLevelGrid, u, u⁰, δ, ::Val{true}) = set_scalar
 #####
 
 # Transform the gravity-wave tendencies G of stage i to modal space: ĝδ and ĝP
-function modal_tendencies!(fast, op, G, i, ρχ_name)
+function modal_tendencies!(fast, op, model, G, i, ρχ_name)
     Gs = op.grid_scratch
     S = op.spectral_scratch
     c = op.coslat
@@ -328,18 +360,44 @@ function modal_tendencies!(fast, op, G, i, ρχ_name)
     divergence!(S.c, S.a, S.b, op.transform; radius = op.radius)
     mul!(m.gδ, S.c.data, fast.E⁻ᵀ)
 
-    modal_pressure!(m.gP, fast, op, G[ρχ_name], G.pˢ)
+    modal_pressure!(m.gP, fast, op, model, G, ρχ_name)
     return nothing
 end
 
-# The modal pressure P̂ = E⁻¹ [H̃ Πⁿ δ(ρχ) / ρⁿ + b̃ δpˢ / pˢⁿ] of a tendency or of an increment of the
-# thermodynamic density and of the surface pressure, in the units of the stages
-function modal_pressure!(P̂, fast, op, δρχ, δpˢ)
+# 𝒯 = Πⁿ δ(ρθᵨ) / ρⁿ of the tendencies or of the increments δ of the prognostic variables. In dry air
+# θᵨ is the potential temperature; in moist air δ(ρθᵨ) is the increment of the buoyancy, from those of
+# the thermodynamic density, of the water and of the surface pressure.
+function buoyancy_temperature!(𝒯, fast, model, δ, ρχ_name)
+    𝒯 .= fast.frozen.Π .* columns(δ[ρχ_name]) ./ fast.frozen.ρ
+    return nothing
+end
+
+function buoyancy_temperature!(𝒯, fast, model::MoistSpectralHydrostaticModel, δ, ρχ_name)
+    if use_buoyancy_tangent()
+        grid = model.grid
+        δρq = map(name -> δ[name], water_density_names(model))
+        launch!(grid.architecture, grid, :xyz, _compute_buoyancy_temperature!, 𝒯, fast.frozen.Π, fast.frozen.ρ,
+                fast.tangent, δ[ρχ_name], δρq, δ.pˢ)
+    else
+        𝒯 .= fast.frozen.Π .* columns(δ[ρχ_name]) ./ fast.frozen.ρ
+    end
+    return nothing
+end
+
+@kernel function _compute_buoyancy_temperature!(𝒯, Π⁰, ρ⁰, tangent, δρχ, δρq, δpˢ)
+    i, j, k = @index(Global, NTuple)
+    @inbounds 𝒯[i, k] = Π⁰[i, k] * buoyancy_increment(i, j, k, tangent, δρχ, δρq, δpˢ) / ρ⁰[i, k]
+end
+
+# The modal pressure P̂ = E⁻¹ [H̃ Πⁿ δ(ρθᵨ) / ρⁿ + b̃ δpˢ / pˢⁿ] of the tendencies or of the increments δ of
+# the prognostic variables, in the units of the stages
+function modal_pressure!(P̂, fast, op, model, δ, ρχ_name)
     Gs = op.grid_scratch
     S = op.spectral_scratch
     frozen = fast.frozen
+    δpˢ = δ.pˢ
 
-    grid_data(Gs.work) .= frozen.Π .* columns(δρχ) ./ frozen.ρ
+    buoyancy_temperature!(grid_data(Gs.work), fast, model, δ, ρχ_name)
     to_spectral!(S.d, Gs.work, op)
     grid_data(op.grid_surface) .= surface(δpˢ) ./ frozen.pˢ
     to_spectral!(op.spectral_surface, op.grid_surface, op)
@@ -633,7 +691,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
         store_previous_surface_pressure!(grid)
         convert_tendencies_to_layer_mass!(grid, Gᵢ, scalar_names)
 
-        modal_tendencies!(fast, op, Gᵢ, i, ρχ_name)
+        modal_tendencies!(fast, op, model, Gᵢ, i, ρχ_name)
         modal_stage!(fast, op, tableau, i, Δt)
 
         # Plain multirate recombination on the grid
@@ -660,7 +718,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
 
         # The modal pressure of the stage, from the increments it has made: their scalars are those of
         # the frozen state, not of the reference that the modal solve advanced
-        flux_form && FAST_RESYNC[] && i < 3 && modal_pressure!(fast.modal[i].y, fast, op, ΔYᵢ[ρχ_name], ΔYᵢ.pˢ)
+        flux_form && FAST_RESYNC[] && i < 3 && modal_pressure!(fast.modal[i].y, fast, op, model, ΔYᵢ, ρχ_name)
 
         # The surface pressure and the velocities first: the scalars of a pressure-level grid take
         # their density from their mass per unit area at the new surface pressure

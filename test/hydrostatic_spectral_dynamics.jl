@@ -299,6 +299,147 @@ end
     @test HE.filtered_thermodynamic_variable(i, j, k, pressure_grid, arguments...) == θ[i, j, k]
 end
 
+# The tangent of the buoyancy m θᵨ, which the fast operator of moist air acts on, against centered
+# differences of the diagnosis of the model: the prognostic variables are perturbed one at a time, the
+# state is diagnosed again by `update_state!`, and the difference of m θᵨ is compared, cell by cell, with
+# the `tangent` of the unperturbed state applied to the differences of m χ, of the water m qˣ and of the
+# surface pressure. Returns the largest relative error over the `checked` cells for each variable.
+cloud_condensate(μ) = Array(interior(μ.qᶜˡ))
+
+function buoyancy_tangent_errors(model, tangent, ΔA, ΔB; checked = trues(size(model.grid)...))
+    HE = Breeze.HydrostaticEquations
+    dynamics = model.dynamics
+    g = model.thermodynamic_constants.gravitational_acceleration
+    water = HE.water_densities(model)
+    ρχ = Breeze.AtmosphereModels.thermodynamic_density(model.formulation)
+    pˢ = dynamics.surface_pressure
+    a = Array(interior(tangent.a))
+    e = map(eˣ -> Array(interior(eˣ)), tangent.e)
+    sᵖ = Array(interior(tangent.sᵖ))
+
+    # Every evaluation starts from the prognostic state as it is now
+    prognostic = values(Oceananigans.prognostic_fields(model))
+    saved = map(field -> copy(parent(field)), prognostic)
+    restore!() = foreach((field, start) -> copyto!(parent(field), start), prognostic, saved)
+
+    function diagnose()
+        Oceananigans.TimeSteppers.update_state!(model)
+        m = (ΔA .+ ΔB .* Array(interior(pˢ))) ./ g
+        ρ = Array(interior(dynamics.density))
+        return (; pˢ = Array(interior(pˢ)),
+                  Θ = m .* Array(interior(dynamics.moisture.density_potential_temperature)),
+                  X = m .* Array(interior(model.formulation.potential_temperature)),
+                  Q = map(ρq -> m .* Array(interior(ρq)) ./ ρ, water),
+                  cloud = cloud_condensate(model.microphysical_fields))
+    end
+
+    base = diagnose()
+    ρ₀ = Array(interior(dynamics.density))
+    fields = (ρχ, water..., pˢ)
+    amplitudes = (1e-4 .* Array(interior(ρχ)), map(ρq -> 1e-5 .* ρ₀, water)..., fill(20.0, size(interior(pˢ))))
+
+    errors = map(fields, amplitudes) do field, δ
+        start = Array(interior(field))
+        interior(field) .= start .+ δ
+        plus = diagnose()
+        restore!()
+        interior(field) .= start .- δ
+        minus = diagnose()
+        restore!()
+        ΔΘ = plus.Θ .- minus.Θ
+        tangent_ΔΘ = a .* (plus.X .- minus.X) .+ sᵖ .* (plus.pˢ .- minus.pˢ)
+        for (eˣ, Q⁺, Q⁻) in zip(e, plus.Q, minus.Q)
+            tangent_ΔΘ .+= eˣ .* (Q⁺ .- Q⁻)
+        end
+        cells = checked .& ((base.cloud .> 0) .== (plus.cloud .> 0) .== (minus.cloud .> 0))
+        maximum(abs.(tangent_ΔΘ .- ΔΘ)[cells] ./ abs.(ΔΘ)[cells])
+    end
+    diagnose()
+
+    return errors
+end
+
+@testset "Tangent of the buoyancy, partition held [$(nameof(typeof(test_grid.z)))]" for test_grid in
+        (grid, spectral_column_grid(CPU(), FT; truncation = 31,
+                                    z = PressureLevelVerticalDiscretization(200 .* (1 .- collect(σ_faces)), collect(σ_faces))))
+
+    HE = Breeze.HydrostaticEquations
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
+        cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
+    model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, microphysics,
+                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+    dynamics = model.dynamics
+    constants = model.thermodynamic_constants
+    μ = model.microphysical_fields
+    σ = collect(σ_faces)
+    pᵗ = test_grid isa PressureLevelGrid ? 200 : 0
+    ΔB = reshape(σ[1:end-1] .- σ[2:end], 1, 1, Nz)
+    ΔA = - pᵗ .* ΔB
+
+    # No water: the tangent is that of dry air
+    set!(model; pˢ = 1e5, θ = 300)
+    tangent = HE.buoyancy_tangent_fields(model)
+    HE.compute_buoyancy_tangent!(tangent, model.formulation, model.microphysics, model)
+    @test all(interior(tangent.a) .== 1)
+    @test maximum(abs, interior(tangent.sᵖ)) < 1e-12 * 300 * maximum(ΔB) / constants.gravitational_acceleration
+
+    # A surface pressure and a temperature that vary, clear air with vapor everywhere, rain in some of the
+    # layers, and cloud in the lowest layers of the warm columns
+    λ = reshape([test_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([test_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    set!(model; pˢ = 1e5 .+ 2000 .* sind.(φ) .* cosd.(λ), θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    T = max.(280 .* (p ./ 1e5) .^ 0.19, 210) .+ 15 .* cosd.(φ) .^ 2 .+ 3 .* cosd.(λ)
+    set!(model; θ = T ./ Π, qᵗ = (4e-3 .+ 2.2e-2 .* cosd.(φ) .^ 4) .* (p ./ 1e5) .^ 3)
+    interior(μ.ρqʳ)[:, :, 2:4] .= 1e-3 .* interior(dynamics.density)[:, :, 2:4] .* (1 .+ cosd.(λ)) ./ 2
+    Oceananigans.TimeSteppers.update_state!(model)
+
+    HE.compute_buoyancy_tangent!(tangent, model.formulation, model.microphysics, model)
+    a = Array(interior(tangent.a))
+    e = map(eˣ -> Array(interior(eˣ)), tangent.e)
+    cloud = cloud_condensate(μ)
+    rain = Array(interior(μ.ρqʳ))
+    clear = cloud .== 0
+    @test count(clear) > N * Nz ÷ 2
+    @test count(.!clear) > N ÷ 20
+    @test maximum(rain[clear]) > 1e-4
+
+    # Vapor in clear air without rain: a = Rᵐ / Rᵈ and eᵛ = (Rᵛ / Rᵈ - 1) θ, the virtual effect
+    Rᵈ = Breeze.Thermodynamics.dry_air_gas_constant(constants)
+    Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
+    θ = Array(interior(model.formulation.potential_temperature))
+    qᵛ = Array(interior(μ.qᵛ))
+    no_condensate = clear .& (rain .== 0)
+    @test maximum(abs, (a .- (1 .+ (Rᵛ / Rᵈ - 1) .* qᵛ))[no_condensate]) < 1e-12
+    @test maximum(abs, (e[1] ./ θ .- (Rᵛ / Rᵈ - 1))[no_condensate]) < 1e-12
+
+    # Condensate that arrives at the temperature of the cell takes its content Λˡ out of χ: what is left
+    # of its sensitivity is the loading, a Λˡ = eˡ + θᵨ Rᵈ / Rᵐ, in clear and in cloudy cells
+    arguments = (model.formulation, dynamics, constants, model.microphysics, μ,
+                 Breeze.AtmosphereModels.specific_prognostic_moisture(model), model.temperature)
+    θᵨ = dynamics.moisture.density_potential_temperature
+    rainy = findall(rain .> 0)
+    @test maximum(cloud[rainy]) > 1e-4
+    @test minimum(cloud[rainy]) == 0
+    for cell in (rainy[argmax(cloud[rainy])], rainy[argmin(cloud[rainy])])
+        i, j, k = Tuple(cell)
+        Λ = HE.composition_content(i, j, k, test_grid, arguments...)
+        q = Breeze.Thermodynamics.MoistureMassFractions(qᵛ[i, j, k], μ.qˡ[i, j, k])
+        Rᵐ = Breeze.Thermodynamics.mixture_gas_constant(q, constants)
+        @test a[i, j, k] * Λ.liquid ≈ e[2][i, j, k] + θᵨ[i, j, k] * Rᵈ / Rᵐ rtol = 1e-10
+    end
+
+    # In clear air, with or without rain, the held partition is the partition of the model
+    ε_θ, ε_moisture, ε_rain, ε_pˢ = buoyancy_tangent_errors(model, tangent, ΔA, ΔB; checked = clear)
+    @test ε_θ < 2e-4
+    @test ε_moisture < 2e-4
+    @test ε_rain < 2e-4
+    @test ε_pˢ < 2e-3
+end
+
 @testset "HydrostaticSpectralDynamics needs the column grid" begin
     rectilinear = RectilinearGrid(CPU(), FT; size = (4, 4, 4), extent = (1, 1, 1))
     @test_throws ArgumentError AtmosphereModel(rectilinear; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing)

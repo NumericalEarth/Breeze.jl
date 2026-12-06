@@ -30,7 +30,8 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Sp
                                    expansion_work_coefficient, leave_scalar_transport_to_stages!,
                                    add_stage_microphysical_tendencies!,
                                    water_density_names, flux_carried_value,
-                                   compute_density_potential_temperature!
+                                   compute_density_potential_temperature!,
+                                   buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment
 using Breeze.Thermodynamics: MoistureMassFractions, dry_air_gas_constant
 using Oceananigans.Advection: VectorInvariant
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, thermodynamic_density, thermodynamic_density_name
