@@ -54,6 +54,7 @@ mutable struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, MC, GT}
 
     fourier_plans :: Any            # `FourierPlans` of the Fourier stage with FFTs, built at their first use, or nothing
     fourier_plans_failed :: Bool    # the FFT plans of the architecture could not be built: the Fourier sums are used
+    water_fill_scalings :: Any      # per density of water, the steps whose fill has scaled all of it, or nothing
 end
 
 Base.summary(::BatchedSpectralTransform) = "BatchedSpectralTransform"
@@ -189,7 +190,7 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
                                     on_device(zeros(CT, nharmonics, max_columns)),
                                     on_device(zeros(FT, npoints, max_columns)),
                                     on_device(zeros(FT, npoints, max_columns)),
-                                    nothing, false)
+                                    nothing, false, nothing)
 end
 
 #####

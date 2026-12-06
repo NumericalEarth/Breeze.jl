@@ -362,7 +362,11 @@ has_negative_water!(scratch, ρq) = (scratch .= columns(ρq); minimum(scratch) <
 
 fill_negative_water!(model) = nothing
 
-function fill_negative_water!(model::MoistSpectralHydrostaticModel)
+fill_negative_water!(model::MoistSpectralHydrostaticModel) =
+    fill_negative_water!(model, model.dynamics.horizontal_operator.transform)
+
+# `transform` selects the fill: this one, species by species, unless a method is more specific
+function fill_negative_water!(model, transform)
     WATER_FILL[] === :none && return nothing
     grid = model.grid
     arch = grid.architecture
