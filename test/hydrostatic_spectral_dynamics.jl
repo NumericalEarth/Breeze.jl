@@ -1172,6 +1172,53 @@ end
     @test T.grid ≈ g.data rtol = 1e-12
 end
 
+# The Fourier stage of high truncations (FFT plans per ring length) against the Fourier sums
+@testset "Batched spectral transform with FFT plans [$ring_grid]" for ring_grid in (:octahedral, :full)
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    default = ext.FOURIER_STAGE[]
+    ncolumns = 5
+    columns = ext.spectral_columns(21, ring_grid)
+    T = ext.BatchedSpectralTransform(CPU(), Float64, columns, ncolumns; radius = 6.371e6)
+    f = [sin(3p + c) + cos(p * c / 7) for p in 1:T.npoints, c in 1:ncolumns]
+
+    try
+        ext.FOURIER_STAGE[] = :dft
+        sums = zeros(ComplexF64, T.nharmonics, ncolumns)
+        ext.analysis!(sums, f, T, CPU(), ncolumns)
+        g_sums = zero(f)
+        ext.synthesis!(g_sums, sums, T, CPU(), ncolumns)
+
+        # Fewer columns than the plans transform: the others are left alone
+        ext.FOURIER_STAGE[] = :fft
+        for n in (ncolumns, 2)
+            ffts = zeros(ComplexF64, T.nharmonics, ncolumns)
+            ext.analysis!(ffts, f, T, CPU(), n)
+            @test T.fourier_plans isa ext.FourierPlans
+            @test !T.fourier_plans_failed
+            @test ffts[:, 1:n] ≈ sums[:, 1:n] rtol = 1e-12
+            @test all(iszero, ffts[:, n+1:end])
+            g_ffts = zero(f)
+            ext.synthesis!(g_ffts, sums, T, CPU(), n)
+            @test g_ffts[:, 1:n] ≈ g_sums[:, 1:n] rtol = 1e-12
+            @test all(iszero, g_ffts[:, n+1:end])
+        end
+
+        # The plans follow the scratch when it is widened
+        ext.ensure_columns!(T, 2ncolumns)
+        @test isnothing(T.fourier_plans)
+        wide = hcat(f, f)
+        ffts = zeros(ComplexF64, T.nharmonics, 2ncolumns)
+        ext.analysis!(ffts, wide, T, CPU(), 2ncolumns)
+        @test ffts[:, ncolumns+1:end] ≈ sums rtol = 1e-12
+
+        # The automatic choice: the Fourier sums on the CPU
+        ext.FOURIER_STAGE[] = :auto
+        @test !ext.uses_fourier_plans(T, CPU(), ncolumns)
+    finally
+        ext.FOURIER_STAGE[] = default
+    end
+end
+
 @testset "Batched spectral dynamics against SpeedyTransforms' transforms [$timestepper]" for timestepper in
         (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
 
