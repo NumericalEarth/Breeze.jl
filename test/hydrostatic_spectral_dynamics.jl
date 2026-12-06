@@ -304,7 +304,7 @@ end
 # state is diagnosed again by `update_state!`, and the difference of m θᵨ is compared, cell by cell, with
 # the `tangent` of the unperturbed state applied to the differences of m χ, of the water m qˣ and of the
 # surface pressure. Returns the largest relative error over the `checked` cells for each variable.
-cloud_condensate(μ) = Array(interior(μ.qᶜˡ))
+cloud_condensate(μ) = haskey(μ, :qᶜⁱ) ? Array(interior(μ.qᶜˡ)) .+ Array(interior(μ.qᶜⁱ)) : Array(interior(μ.qᶜˡ))
 
 function buoyancy_tangent_errors(model, tangent, ΔA, ΔB; checked = trues(size(model.grid)...))
     HE = Breeze.HydrostaticEquations
@@ -397,7 +397,7 @@ end
     interior(μ.ρqʳ)[:, :, 2:4] .= 1e-3 .* interior(dynamics.density)[:, :, 2:4] .* (1 .+ cosd.(λ)) ./ 2
     Oceananigans.TimeSteppers.update_state!(model)
 
-    HE.compute_buoyancy_tangent!(tangent, model.formulation, model.microphysics, model)
+    HE.compute_buoyancy_tangent!(tangent, model.formulation, model.microphysics, model, nothing)
     a = Array(interior(tangent.a))
     e = map(eˣ -> Array(interior(eˣ)), tangent.e)
     cloud = cloud_condensate(μ)
@@ -433,11 +433,96 @@ end
     end
 
     # In clear air, with or without rain, the held partition is the partition of the model
+    HE.compute_buoyancy_tangent!(tangent, model.formulation, model.microphysics, model, nothing)
+    @test Array(interior(tangent.a))[clear] == a[clear]
     ε_θ, ε_moisture, ε_rain, ε_pˢ = buoyancy_tangent_errors(model, tangent, ΔA, ΔB; checked = clear)
     @test ε_θ < 2e-4
     @test ε_moisture < 2e-4
     @test ε_rain < 2e-4
     @test ε_pˢ < 2e-3
+end
+
+# In the cloudy cells of a scheme that adjusts to saturation the model diagnoses the buoyancy on the adjusted
+# partition, and the tangent follows it: warm cloud on both grids, mixed-phase cloud on the pressure-level grid
+@testset "Tangent of the buoyancy, adjusted partition [$phase, $(nameof(typeof(test_grid.z)))]" for (phase, test_grid) in
+        ((:warm, grid),
+         (:warm, spectral_column_grid(CPU(), FT; truncation = 31,
+                                      z = PressureLevelVerticalDiscretization(200 .* (1 .- collect(σ_faces)), collect(σ_faces)))),
+         (:mixed, spectral_column_grid(CPU(), FT; truncation = 31,
+                                       z = PressureLevelVerticalDiscretization(200 .* (1 .- collect(σ_faces)), collect(σ_faces)))))
+
+    HE = Breeze.HydrostaticEquations
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    equilibrium = phase == :warm ? WarmPhaseEquilibrium() : Breeze.Microphysics.MixedPhaseEquilibrium(FT)
+    # The differences of the diagnosis need an adjustment converged well below them
+    solver = SecantSolver(FT; abstol = 1e-11, maxiter = 60)
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
+        cloud_formation = SaturationAdjustment(FT; equilibrium, solver))
+    model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, microphysics,
+                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+    dynamics = model.dynamics
+    μ = model.microphysical_fields
+    σ = collect(σ_faces)
+    pᵗ = test_grid isa PressureLevelGrid ? 200 : 0
+    ΔB = reshape(σ[1:end-1] .- σ[2:end], 1, 1, Nz)
+    ΔA = - pᵗ .* ΔB
+
+    # Cloud in the lower layers of the warm and moist columns, rain (and snow) in some of the layers
+    λ = reshape([test_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([test_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    set!(model; pˢ = 1e5 .+ 2000 .* sind.(φ) .* cosd.(λ), θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    Tˢ, qˢ = phase == :warm ? (280, 2.2e-2) : (255, 5e-3)
+    T = max.(Tˢ .* (p ./ 1e5) .^ 0.19, 210) .+ 15 .* cosd.(φ) .^ 2 .+ 3 .* cosd.(λ)
+    set!(model; θ = T ./ Π, qᵗ = (qˢ / 5 .+ qˢ .* cosd.(φ) .^ 4) .* (p ./ 1e5) .^ 3)
+    interior(μ.ρqʳ)[:, :, 2:4] .= 1e-3 .* interior(dynamics.density)[:, :, 2:4] .* (1 .+ cosd.(λ)) ./ 2
+    phase == :mixed && (interior(μ.ρqˢⁿ)[:, :, 1:3] .= 5e-4 .* interior(dynamics.density)[:, :, 1:3] .* (1 .+ sind.(λ)) ./ 2)
+    Oceananigans.TimeSteppers.update_state!(model)
+
+    cloud = cloud_condensate(μ)
+    cloudy = cloud .> 1e-5
+    clear = cloud .== 0
+    @test count(cloudy) > N ÷ 20
+    T = Array(interior(model.temperature))
+    if phase == :mixed
+        # Away from the ends of the range of temperature of the mixed phase, where its liquid fraction has a kink
+        cloudy .&= (abs.(T .- 273.15) .> 1) .& (abs.(T .- 233.15) .> 1)
+        @test count(cloudy .& (T .< 272) .& (T .> 234)) > N ÷ 20
+        @test maximum(Array(interior(μ.qᶜⁱ))[cloudy]) > 1e-5
+        @test maximum(Array(interior(μ.ρqˢⁿ))[cloudy]) > 0
+    end
+    @test maximum(Array(interior(μ.ρqʳ))[cloudy]) > 0
+
+    # The tangent of the model in cloud is that of the adjusted partition, which is the default
+    tangent = HE.buoyancy_tangent_fields(model)
+    HE.compute_buoyancy_tangent!(tangent, model.formulation, model.microphysics, model)
+    a = Array(interior(tangent.a))
+    e = map(eˣ -> Array(interior(eˣ)), tangent.e)
+    sᵖ = Array(interior(tangent.sᵖ))
+    # and with the partition held, which is the same elsewhere (before the differences move the state)
+    held = HE.buoyancy_tangent_fields(model)
+    HE.compute_buoyancy_tangent!(held, model.formulation, model.microphysics, model, nothing)
+    aʰ = Array(interior(held.a))
+    @test aʰ[clear] == a[clear]
+    @test Array(interior(held.sᵖ))[clear] == sᵖ[clear]
+    @test all(map((eʰ, eˣ) -> Array(interior(eʰ))[clear] == eˣ[clear], held.e, e))
+
+    errors = buoyancy_tangent_errors(model, tangent, ΔA, ΔB; checked = cloudy)
+    @test all(<(2e-4), errors[1:end-1])
+    @test errors[end] < 2e-3
+    @test all(>(0), a[cloudy])
+
+    # With the partition held the tangent is not that of the model in cloud: a buoyancy larger by about 1 / ζ
+    # for the same change of the thermodynamic variable, more so in warm air
+    held_errors = buoyancy_tangent_errors(model, held, ΔA, ΔB; checked = cloudy)
+    @test held_errors[1] > 0.1
+    ratio = aʰ[cloudy] ./ a[cloudy]
+    @info "held / adjusted a in cloud" phase extrema(ratio) held_errors errors
+    @test minimum(ratio) > 1
+    @test maximum(ratio) < 5
+    phase == :warm && @test maximum(ratio) > 2
 end
 
 @testset "HydrostaticSpectralDynamics needs the column grid" begin

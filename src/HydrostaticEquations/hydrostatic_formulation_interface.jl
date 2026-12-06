@@ -161,6 +161,28 @@ end
 # The moisture density of a scheme takes the sensitivities of the phases that a change of it takes at
 # fixed temperature (`prognostic_moisture_phase_fractions`), and its other densities of water those of
 # their phase (`condensate_liquid_fraction`).
+#
+# Where the scheme adjusts the partition of its moisture to saturation (`saturation_adjusted_equilibrium`)
+# and the cell holds cloud, the model diagnoses θᵨ on the adjusted partition, and the tangent is taken
+# along it (as NumericalEarth/Breeze.jl#1264 does for the pressure of the compressible core). There
+# qᵛ = q⁺(T, p, qᵗ), the cloud condensate is qᶜ = qᵉ - q⁺, a fraction λ(T) of it liquid, and the
+# temperature solves T = Tʰ(χ, q(T), Π), with Tʰ the temperature of a held partition. With ∂ₓTʰ the
+# derivatives at the held partition, ∂ᶜTʰ = λ ∂ˡTʰ + (1 - λ) ∂ⁱTʰ, and
+#
+#   ζ = 1 / (1 + γ) ,     γ = (∂ᶜTʰ - ∂ᵛTʰ) ∂q⁺/∂T - (∂ˡTʰ - ∂ⁱTʰ) qᶜ dλ/dT     (γ ≈ (ℒ / cᵖᵐ) ∂q⁺/∂T) ,
+#
+# a change of a variable y at the adjusted partition changes the temperature by ζ times what it changes
+# it by at the temperature held, where the water it brings goes to the condensate but for the change of
+# q⁺ with qᵗ or p:
+#
+#   dT/dχ = ζ ∂Tʰ/∂χ ,     dT/dqᵉ = ζ [∂ᶜTʰ - (∂ᶜTʰ - ∂ᵛTʰ) ∂q⁺/∂qᵗ] ,     dT/dΠ = ζ [∂Tʰ/∂Π - (∂ᶜTʰ - ∂ᵛTʰ) ∂q⁺/∂Π] ,
+#   dθᵨ/dy = θᵨ [(Rᵛ dqᵛ/dy - Rᵈ dqᵗ/dy) / Rᵐ + (dT/dy) / T] - (θᵨ / Π) δ(y, Π) ,     dqᵛ/dy = (∂q⁺/∂T) dT/dy + ∂q⁺/∂y .
+#
+# Warming evaporates cloud, which takes most of the heat: ζ is about 1/3 at 290 K and 1000 hPa, and a is smaller than
+# with the partition held by that much. The rain and the snow of such a scheme are held as they are, but
+# their sensitivities are those at the adjusted partition of the cloud too. ∂q⁺/∂T, ∂q⁺/∂p, ∂q⁺/∂qᵗ and
+# dλ/dT are centered differences of the saturation specific humidity and of the liquid fraction that
+# the adjustment itself uses, so that they follow its phase equilibrium and saturation vapor pressure.
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -181,11 +203,14 @@ current state, which `update_state!` has diagnosed: `δΘᵨ = a δX + Σₓ eˣ
 the thermodynamic variable `X = m χ` and of the water `Qˣ = m qˣ` as masses per unit area, and of the
 surface pressure. `e` holds one field for each of `water_density_names(model)`.
 
-The partition of the water between its phases is held, as the scheme carries it.
+The partition of the water between its phases is held, as the scheme carries it, except in the cloudy
+cells of a scheme that adjusts the partition of its moisture to the phase `equilibrium`, where the tangent
+is that of the adjusted partition. With `equilibrium = nothing` the partition is held everywhere.
 """
-compute_buoyancy_tangent!(tangent, formulation, microphysics, model) = unsupported_formulation(formulation)
+compute_buoyancy_tangent!(tangent, formulation, microphysics, model, equilibrium...) = unsupported_formulation(formulation)
 
-function compute_buoyancy_tangent!(tangent, formulation::LiquidIcePotentialTemperatureFormulation, microphysics, model)
+function compute_buoyancy_tangent!(tangent, formulation::LiquidIcePotentialTemperatureFormulation, microphysics, model,
+                                   equilibrium = AtmosphereModels.saturation_adjusted_equilibrium(microphysics))
     grid = model.grid
     dynamics = model.dynamics
     constants = model.thermodynamic_constants
@@ -199,8 +224,9 @@ function compute_buoyancy_tangent!(tangent, formulation::LiquidIcePotentialTempe
                ρ = dynamics.density, qᵛ = water.qᵛ, qˡ = water.qˡ, qⁱ = water.qⁱ,
                ρqᵐ = model.moisture_density, condensates, liquid_fractions,
                A = dynamics.pressure_coefficient, B = dynamics.surface_pressure_coefficient,
-               pˢ = dynamics.surface_pressure,
-               microphysics, microphysical_fields = model.microphysical_fields)
+               pˢ = dynamics.surface_pressure, p = dynamics.pressure,
+               κ = dry_air_gas_constant(constants) / constants.dry_air.heat_capacity,
+               microphysics, equilibrium, microphysical_fields = model.microphysical_fields)
 
     launch!(grid.architecture, grid, :xyz, _compute_buoyancy_tangent!, tangent.a, tangent.e, tangent.sᵖ, grid,
             state, constants, constants.gravitational_acceleration)
@@ -260,8 +286,76 @@ end
     held = held_partition_sensitivities(χ, T, Π, q, constants)
     fᵛ, fˡ, fⁱ = AtmosphereModels.prognostic_moisture_phase_fractions(i, j, k, grid, s.microphysics, s.microphysical_fields, q)
     moisture = fᵛ * held.vapor + fˡ * held.liquid + fⁱ * held.ice
+    held_partition = (; held.θᵨ, held.a, moisture, held.liquid, held.ice, held.exner)
 
-    return (; held.θᵨ, held.a, moisture, held.liquid, held.ice, held.exner)
+    # The cell holds cloud where the moisture of the scheme changes no vapor at fixed temperature: the
+    # cloud is then the moisture that is not vapor, and fˡ its liquid fraction
+    @inbounds begin
+        ρ = s.ρ[i, j, k]
+        qᵉ = s.ρqᵐ[i, j, k] / ifelse(ρ == 0, one(ρ), ρ)
+        p = s.p[i, j, k]
+    end
+    cloudy = fᵛ == 0
+    qᶜ = max(0, qᵉ - q.vapor)
+
+    return adjusted_partition_sensitivities(s.equilibrium, held_partition, held, cloudy, fˡ, qᶜ, T, Π, p, q, s.κ, constants)
+end
+
+@inline equilibrium_liquid_fraction(equilibrium, T) = surface_liquid_fraction(Thermodynamics.equilibrated_surface(equilibrium, T))
+@inline surface_liquid_fraction(::Thermodynamics.PlanarLiquidSurface) = true
+@inline surface_liquid_fraction(::Thermodynamics.PlanarIceSurface) = false
+@inline surface_liquid_fraction(surface::Thermodynamics.PlanarMixedPhaseSurface) = surface.liquid_fraction
+
+@inline adjusted_partition_sensitivities(::Nothing, held_partition, args...) = held_partition
+
+@inline function adjusted_partition_sensitivities(equilibrium, held_partition, held, cloudy, λ, qᶜ, T, Π, p, q, κ, constants)
+    FT = typeof(T)
+    Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = vapor_gas_constant(constants)
+    Rᵐ = mixture_gas_constant(q, constants)
+    θᵨ = held.θᵨ
+    qᵗ = q.vapor + q.liquid + q.ice
+
+    # The saturation specific humidity and the liquid fraction of the adjustment, and their derivatives
+    δT = convert(FT, 1) / 8
+    δp = p / 256
+    δq = convert(FT, 1) / 64
+    safe_δp = ifelse(δp == 0, one(δp), δp)
+    q⁺ᵀ⁺ = Thermodynamics.adjustment_saturation_specific_humidity(T + δT, p, qᵗ, constants, equilibrium)
+    q⁺ᵀ⁻ = Thermodynamics.adjustment_saturation_specific_humidity(T - δT, p, qᵗ, constants, equilibrium)
+    q⁺ᵖ⁺ = Thermodynamics.adjustment_saturation_specific_humidity(T, p + δp, qᵗ, constants, equilibrium)
+    q⁺ᵖ⁻ = Thermodynamics.adjustment_saturation_specific_humidity(T, p - δp, qᵗ, constants, equilibrium)
+    q⁺ᵗ⁺ = Thermodynamics.adjustment_saturation_specific_humidity(T, p, qᵗ + δq, constants, equilibrium)
+    q⁺ᵗ⁻ = Thermodynamics.adjustment_saturation_specific_humidity(T, p, qᵗ - δq, constants, equilibrium)
+    ∂q⁺∂T = (q⁺ᵀ⁺ - q⁺ᵀ⁻) / 2δT
+    ∂q⁺∂qᵗ = (q⁺ᵗ⁺ - q⁺ᵗ⁻) / 2δq
+    ∂q⁺∂Π = (q⁺ᵖ⁺ - q⁺ᵖ⁻) / 2safe_δp * p / (κ * Π)
+    ∂λ∂T = (equilibrium_liquid_fraction(equilibrium, T + δT) - equilibrium_liquid_fraction(equilibrium, T - δT)) / 2δT
+
+    # The temperature along the adjusted partition
+    ∂ᶜT = λ * held.∂T∂qˡ + (1 - λ) * held.∂T∂qⁱ
+    ∂ᶜᵛT = ∂ᶜT - held.∂T∂qᵛ
+    γ = ∂ᶜᵛT * ∂q⁺∂T - (held.∂T∂qˡ - held.∂T∂qⁱ) * qᶜ * ∂λ∂T
+    ζ = 1 / (1 + γ)
+    dTdχ = ζ * held.∂T∂χ
+    dTdqᵉ = ζ * (∂ᶜT - ∂ᶜᵛT * ∂q⁺∂qᵗ)
+    dTdqˡ = ζ * (held.∂T∂qˡ - ∂ᶜᵛT * ∂q⁺∂qᵗ)
+    dTdqⁱ = ζ * (held.∂T∂qⁱ - ∂ᶜᵛT * ∂q⁺∂qᵗ)
+    dTdΠ = ζ * (held.∂T∂Π - ∂ᶜᵛT * ∂q⁺∂Π)
+
+    # θᵨ = Rᵐ T / (Rᵈ Π) with Rᵐ = (1 - qᵗ) Rᵈ + qᵛ Rᵛ and qᵛ = q⁺(T, p, qᵗ)
+    a = θᵨ * (Rᵛ * ∂q⁺∂T * dTdχ / Rᵐ + dTdχ / T)
+    moisture = θᵨ * ((Rᵛ * (∂q⁺∂T * dTdqᵉ + ∂q⁺∂qᵗ) - Rᵈ) / Rᵐ + dTdqᵉ / T)
+    liquid = θᵨ * ((Rᵛ * (∂q⁺∂T * dTdqˡ + ∂q⁺∂qᵗ) - Rᵈ) / Rᵐ + dTdqˡ / T)
+    ice = θᵨ * ((Rᵛ * (∂q⁺∂T * dTdqⁱ + ∂q⁺∂qᵗ) - Rᵈ) / Rᵐ + dTdqⁱ / T)
+    exner = θᵨ * (Rᵛ * (∂q⁺∂T * dTdΠ + ∂q⁺∂Π) / Rᵐ + dTdΠ / T - 1 / Π)
+
+    return (; θᵨ,
+              a = ifelse(cloudy, a, held_partition.a),
+              moisture = ifelse(cloudy, moisture, held_partition.moisture),
+              liquid = ifelse(cloudy, liquid, held_partition.liquid),
+              ice = ifelse(cloudy, ice, held_partition.ice),
+              exner = ifelse(cloudy, exner, held_partition.exner))
 end
 
 @inline write_condensate_sensitivities!(i, j, k, ::Tuple{}, ::Tuple{}, ::Tuple{}, ρ, liquid, ice) = zero(ρ)

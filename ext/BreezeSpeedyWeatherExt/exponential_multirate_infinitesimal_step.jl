@@ -35,13 +35,14 @@ using .LinearAlgebra: eigen, inv, cond, mul!, transpose
 # `WATER_CORRECTION`: the densities of water take the correction of the stage with the mass and the
 # thermodynamic density (in flux form, or with `:reference` at the mass fraction of the frozen state);
 # `false` leaves them to the plain recombination, which does not keep a uniform mass fraction uniform.
-# `BUOYANCY_TANGENT`: in moist air, `:held`, the modal pressure is that of the buoyancy m θᵨ, through its
-# tangent with the partition of the water held; `:none`, that of the thermodynamic density alone, as
-# in dry air.
+# `BUOYANCY_TANGENT`: in moist air, the modal pressure is that of the buoyancy m θᵨ, through its tangent:
+# `:equilibrium`, along the adjusted partition of the water in the cloudy cells of a scheme that adjusts
+# to saturation, and with the partition held elsewhere; `:held`, with the partition held everywhere;
+# `:none`, the modal pressure is that of the thermodynamic density alone, as in dry air.
 const FAST_CORRECTION = Ref(:flux)
 const FAST_RESYNC = Ref(true)
 const WATER_CORRECTION = Ref(true)
-const BUOYANCY_TANGENT = Ref(:held)
+const BUOYANCY_TANGENT = Ref(:equilibrium)
 
 struct ExponentialMultirateInfinitesimalStep{TB, U0, TG, RG, RY, TI, FT} <: AbstractTimeStepper
     tableau :: TB
@@ -326,7 +327,9 @@ freeze_buoyancy_tangent!(fast, model) = nothing
 
 function freeze_buoyancy_tangent!(fast, model::MoistSpectralHydrostaticModel)
     use_buoyancy_tangent() || return nothing
-    compute_buoyancy_tangent!(fast.tangent, model.formulation, model.microphysics, model)
+    microphysics = model.microphysics
+    equilibrium = BUOYANCY_TANGENT[] === :equilibrium ? AtmosphereModels.saturation_adjusted_equilibrium(microphysics) : nothing
+    compute_buoyancy_tangent!(fast.tangent, model.formulation, microphysics, model, equilibrium)
     scale_to_stage_units!(model.grid, fast.tangent.sᵖ, model.dynamics.horizontal_operator)
     return nothing
 end
