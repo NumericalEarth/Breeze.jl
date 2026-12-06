@@ -1090,3 +1090,24 @@ end
         Oceananigans.defaults.FloatType = default
     end
 end
+
+@testset "Batched spectral transform against SpeedyTransforms [$ring_grid]" for ring_grid in (:octahedral, :full)
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    columns = ext.spectral_columns(21, ring_grid)
+    ncolumns = 3
+    T = ext.BatchedSpectralTransform(CPU(), Float64, columns, ncolumns; radius = 6.371e6)
+    spectral_grid = ext.speedy_spectral_grid(CPU(), Float64, columns, ncolumns)
+    S = SpeedyWeather.SpectralTransform(spectral_grid)
+
+    f = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, ncolumns)
+    f.data .= [sin(i + 0.3k) + 0.1 * cos(7i * k) for i in 1:T.npoints, k in 1:ncolumns]
+    s = zeros(spectral_grid.SpectralVariable3D, spectral_grid.spectrum, ncolumns)
+    SpeedyWeather.transform!(s, f, S)
+    ext.analysis!(T.spectral, f.data, T, CPU(), ncolumns)
+    @test T.spectral ≈ s.data rtol = 1e-12
+
+    g = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, ncolumns)
+    SpeedyWeather.transform!(g, s, S)
+    ext.synthesis!(T.grid, s.data, T, CPU(), ncolumns)
+    @test T.grid ≈ g.data rtol = 1e-12
+end
