@@ -976,6 +976,44 @@ end
         @test before.Qʳ < 0
         @test minimum(after.ρqʳ) ≥ 0
         @test maximum(after.ρqʳ) == 0
+
+        # 5. The fill of the batched path (every species in the same kernels, nothing read by the host) against
+        # the one above, which is the one that runs when the diagnostics are measured: the columns, the
+        # neighbours, the global scaling, and both species negative at once
+        column_holes_ρqᵉ = copy(start.ρqᵉ)
+        column_holes_ρqʳ = copy(start.ρqʳ)
+        for i in 1:N, k in 2:Nz-1
+            (i + 5k) % 37 == 0 && (column_holes_ρqᵉ[i, 1, k] = - 0.3 * start.ρqᵉ[i, 1, k])
+            i % 11 == 0 && k == 4 && (column_holes_ρqʳ[i, 1, k] = - 0.2 * start.ρqʳ[i, 1, k])
+        end
+        ring_holes_ρqʳ = copy(start.ρqʳ)
+        ring_holes_ρqʳ[40:97:N, 1, :] .*= -0.5
+        scarce_ρqʳ = - 0.01 .* start.ρqʳ
+        scarce_ρqʳ[1:50:N, 1, :] .= start.ρqʳ[1:50:N, 1, :]
+        ring_holes_ρqᵉ = copy(start.ρqᵉ)
+        ring_holes_ρqᵉ[15:83:N, 1, :] .*= -0.5
+        cases = ((start.ρqᵉ, start.ρqʳ), (column_holes_ρqᵉ, column_holes_ρqʳ), (start.ρqᵉ, ring_holes_ρqʳ),
+                 (start.ρqᵉ, scarce_ρqʳ), (ring_holes_ρqᵉ, scarce_ρqʳ),
+                 (start.ρqᵉ, start.ρqʳ .* [i % 10 == 0 ? 1 : -1 for i in 1:N]))
+        close(a, b, scale) = maximum(abs, a .- b) ≤ 1e-12 * scale
+        for mode in (:buoyancy, :content, :mass), (c, (ρqᵉ′, ρqʳ′)) in enumerate(cases)
+            BreezeSpeedyWeatherExt.WATER_FILL[] = mode
+            BreezeSpeedyWeatherExt.WATER_FILL_DIAGNOSTICS[] = true
+            before, reference = filled(ρqᵉ′, ρqʳ′)
+            scalings = copy(fill.diagnostics.global_scalings)
+            BreezeSpeedyWeatherExt.WATER_FILL_DIAGNOSTICS[] = false
+            counted = BreezeSpeedyWeatherExt.water_fill_global_scalings(model)
+            before, batched = filled(ρqᵉ′, ρqʳ′)
+            @test close(batched.ρqᵉ, reference.ρqᵉ, maximum(abs, start.ρqᵉ))
+            @test close(batched.ρqʳ, reference.ρqʳ, maximum(abs, start.ρqʳ))
+            @test close(batched.ρθ, reference.ρθ, maximum(abs, start.ρθ))
+            @test minimum(batched.ρqᵉ) ≥ 0
+            @test minimum(batched.ρqʳ) ≥ 0
+            c == 1 && @test batched.ρqʳ == before.ρqʳ && batched.ρθ == before.ρθ
+            # The steps in which all the water of a species was scaled are counted on the device
+            @test BreezeSpeedyWeatherExt.water_fill_global_scalings(model) .- counted == (c ≥ 4 ? [0, 1] : [0, 0])
+        end
+        BreezeSpeedyWeatherExt.WATER_FILL[] = :buoyancy
     finally
         BreezeSpeedyWeatherExt.WATER_FILL[], BreezeSpeedyWeatherExt.WATER_FILL_DIAGNOSTICS[] = defaults
     end
