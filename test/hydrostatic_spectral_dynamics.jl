@@ -1204,11 +1204,13 @@ end
 # Moist air: the flux divergences and the flux-form corrections of the densities of water are in the
 # passes and the kernels of the mass and of the thermodynamic density, and the switches of the
 # prototype ladder take the same paths as field by field
-@testset "Batched moist spectral dynamics against SpeedyTransforms' transforms [$timestepper, $correction, water correction: $water_correction]" for
-        (timestepper, correction, water_correction) in ((:SSPRungeKutta3, :flux, true),
-                                                        (:ExponentialMultirateInfinitesimalStep, :flux, true),
-                                                        (:ExponentialMultirateInfinitesimalStep, :flux, false),
-                                                        (:ExponentialMultirateInfinitesimalStep, :reference, true))
+# The last case has cloud: the fast operator acts on the buoyancy through its equilibrium tangent there.
+@testset "Batched moist spectral dynamics against SpeedyTransforms' transforms [$timestepper, $correction, water correction: $water_correction, q = $q₀]" for
+        (timestepper, correction, water_correction, q₀) in ((:SSPRungeKutta3, :flux, true, 1e-4),
+                                                            (:ExponentialMultirateInfinitesimalStep, :flux, true, 1e-4),
+                                                            (:ExponentialMultirateInfinitesimalStep, :flux, false, 1e-4),
+                                                            (:ExponentialMultirateInfinitesimalStep, :reference, true, 1e-4),
+                                                            (:ExponentialMultirateInfinitesimalStep, :flux, true, 2e-2))
 
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
@@ -1232,13 +1234,14 @@ end
         φ = reshape([small_grid.φᶜᶜᵃ[i, 1] for i in 1:M], M, 1, 1)
         T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
         u = 20 .* cosd.(φ) .* ones(1, 1, 4) .+ 3 .* sind.(3 .* λ) .* cosd.(φ) .^ 2
-        qᵗ = 1e-4 .* (p ./ 1e5) .^ 2 .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2)
+        qᵗ = q₀ .* (p ./ 1e5) .^ 2 .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2)
         set!(model; u, v = 0, θ = T ./ Π, qᵗ)
         for _ in 1:3
             time_step!(model, 600)
         end
         return map(f -> Array(interior(f)), (model.dynamics.surface_pressure, model.velocities.u, model.velocities.v,
-                                             model.formulation.potential_temperature_density, model.moisture_density))
+                                             model.formulation.potential_temperature_density, model.moisture_density,
+                                             model.microphysical_fields.qˡ))
     end
 
     try
@@ -1251,6 +1254,7 @@ end
         end
         @test maximum(abs, batched[1] .- 1e5) > 1
         @test maximum(batched[5]) > 2 * minimum(batched[5]) > 0
+        @test (maximum(batched[6]) > 1e-4) == (q₀ > 1e-3)
     finally
         ext.SPECTRAL_TRANSFORM[], ext.FAST_CORRECTION[], ext.WATER_CORRECTION[] = defaults
     end
