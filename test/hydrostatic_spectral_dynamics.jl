@@ -6,6 +6,7 @@ using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, P
 using Oceananigans
 using Oceananigans.TimeSteppers: time_step!
 using SpeedyWeather: SpeedyWeather
+using CloudMicrophysics: CloudMicrophysics
 using Test
 
 # One grid for the whole file: kernels compile once. T31 on the octahedral Gaussian grid, 8 layers
@@ -80,6 +81,67 @@ end
     # θ = ρθ / ρ stays uniform, with the density of the air ρ of the pressure-level grid
     θ = interior(ρθ) ./ interior(model.dynamics.density)
     @test maximum(abs, θ .- 300) < 1e-8
+end
+
+# Rung T1a of the moist path: moist air at rest. The water is carried by the spectral flux form with
+# the mass flux of continuity; nothing moves, so nothing may change.
+@testset "Moist HydrostaticSpectralDynamics at rest [$timestepper]" for timestepper in
+        (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
+        cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
+
+    pᵗ = 200
+    σ = collect(σ_faces)
+    z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
+    pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
+
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, microphysics, timestepper,
+                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+
+    # Moist dynamics with the spectral operator, and the methods of the spectral core
+    dynamics = model.dynamics
+    @test dynamics.moisture isa Breeze.HydrostaticEquations.HydrostaticMoisture
+    @test model isa BreezeSpeedyWeatherExt.MoistSpectralHydrostaticModel
+    @test !(model isa BreezeSpeedyWeatherExt.DrySpectralHydrostaticModel)
+
+    # Flat surface pressure, a temperature and an unsaturated total water that depend on the pressure alone
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    T = max.(288 .* (p ./ 1e5) .^ 0.19, 210)
+    set!(model; θ = T ./ Π, qᵗ = 5e-3 .* (p ./ 1e5) .^ 4)
+
+    pˢ = dynamics.surface_pressure
+    ρqᵉ = model.moisture_density
+    ρqʳ = model.microphysical_fields.ρqʳ
+    specific_water() = (interior(ρqᵉ) .+ interior(ρqʳ)) ./ interior(dynamics.density)
+    Δp = reshape(σ[1:end-1] .- σ[2:end], 1, 1, Nz) .* (interior(pˢ) .- pᵗ)
+    water() = sum(specific_water() .* Δp .* area)
+    q₀ = specific_water()
+    W₀ = water()
+    θ = model.formulation.potential_temperature
+    θᵨ = dynamics.moisture.density_potential_temperature
+
+    # The water changes the density potential temperature of the pressure-gradient force, and none condenses
+    @test maximum(abs, interior(θᵨ) ./ interior(θ) .- 1) > 1e-3
+    @test maximum(abs, interior(model.microphysical_fields.qˡ)) == 0
+
+    for _ in 1:30
+        time_step!(model, 600)
+    end
+
+    @test maximum(abs, interior(model.velocities.u)) < 1e-8
+    @test maximum(abs, interior(model.velocities.v)) < 1e-8
+    @test maximum(abs, interior(pˢ) .- 1e5) < 1e-6
+    @test maximum(abs, specific_water() ./ q₀ .- 1) < 1e-8
+    @test abs(water() / W₀ - 1) < 1e-12
+    # No precipitation
+    @test maximum(abs, interior(ρqʳ)) == 0
+    @test maximum(abs, interior(dynamics.moisture.ledger.surface_rain)) == 0
 end
 
 @testset "HydrostaticSpectralDynamics needs the column grid" begin

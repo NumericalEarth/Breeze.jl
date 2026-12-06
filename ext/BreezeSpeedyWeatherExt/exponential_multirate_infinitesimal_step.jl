@@ -399,6 +399,42 @@ function add_spectral_corrections!(ΔY, fast, op)
     return nothing
 end
 
+# The correction of the water (design/moist_spectral_path.md §2.5 has the stages recombine the water as
+# ρθ; this is what that takes). The exact fast solve corrects the surface pressure of the stage by δpˢ, which
+# is in `op.grid_surface`, and with it the mass of every layer by ΔB δpˢ / g. The water of the layer takes
+# the same correction at its mass fraction qⁿ of the start of the step,
+#
+#   δ(m q) = qⁿ ΔB δpˢ / g ,
+#
+# so that the water follows the continuity that the stage has: without it a uniform mass fraction does
+# not stay uniform, because the plain recombination of the flux-form tendencies carries the water with
+# the mass that the stage would have without its fast correction. The correction is not in flux form (as
+# that of the surface pressure, whose global mean is removed): for a mass fraction that is not uniform
+# it changes the global water at second order in the departures from the reference.
+@inline stage_layer_depth(i, j, k, grid) = Δzᶜᶜᶜ(i, j, k, grid)
+@inline stage_layer_depth(i, j, k, grid::PressureLevelGrid) = one(eltype(grid))
+
+@kernel function _add_water_correction!(δρq, grid, ρq⁰, ρ⁰, B, δpˢ, g)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        δm = (B[i, j, k] - B[i, j, k+1]) * δpˢ[i, 1] / (g * stage_layer_depth(i, j, k, grid))
+        δρq[i, j, k] += ρq⁰[i, j, k] / ρ⁰[i, k] * δm
+    end
+end
+
+# `U⁰` and the increments are in the units of the stages (on a pressure-level grid masses per unit area,
+# as `fast.frozen.ρ`; on the σ grid densities per unit of the coordinate)
+function add_water_corrections!(ΔY, U⁰, fast, op, model)
+    grid = model.grid
+    g = model.thermodynamic_constants.gravitational_acceleration
+    B = model.dynamics.surface_pressure_coefficient
+    for name in spectral_water_names(model)
+        launch!(grid.architecture, grid, :xyz, _add_water_correction!,
+                ΔY[name], grid, U⁰[name], fast.frozen.ρ, B, grid_data(op.grid_surface), g)
+    end
+    return nothing
+end
+
 #####
 ##### Time stepping
 #####
@@ -450,6 +486,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
         end
 
         add_spectral_corrections!(ΔYᵢ, fast, op)
+        add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model)
 
         # The surface pressure and the velocities first: the scalars of a pressure-level grid take
         # their density from their mass per unit area at the new surface pressure

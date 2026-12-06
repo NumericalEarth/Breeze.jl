@@ -43,6 +43,12 @@ harmonics of the truncation, and `u`, `v` and `θ` are damped by an implicit hyp
 column physics, forcings and diagnostics act on the columns as they do for any `HydrostaticDynamics`.
 The Coriolis force is part of the spectral dynamics: build the model with `coriolis = nothing`.
 
+With a microphysics scheme the model is that of moist `HydrostaticDynamics`: the pressure-gradient
+force is that of the density potential temperature, and the prognostic densities of water are
+carried along the coordinate surfaces by the spectral divergence of their fluxes, `∇·(m q 𝐕)` with
+the mass flux of continuity. That transport is not bounded: the water is neither projected on the
+spherical harmonics nor damped, and its mass fractions can undershoot.
+
 Build the grid with [`spectral_column_grid`](@ref). Requires `using SpeedyWeather`.
 
 Keyword arguments
