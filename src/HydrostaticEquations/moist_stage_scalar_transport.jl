@@ -75,13 +75,39 @@ transports the scalars with the mass flux of each of its stages asks for it thro
 function withhold_scalar_transport!(model::MoistHydrostaticModel, names)
     grid = model.grid
     model_fields = Oceananigans.fields(model)
+    withheld = withheld_scalar_transport(grid, names)
 
     for name in names
-        launch!(grid.architecture, grid, :xyz, _compute_scalar_forcing!,
-                model.timestepper.Gⁿ[name], grid, model.forcing[name], model.clock, model_fields)
+        launch!(grid.architecture, grid, :xyz, _withhold_scalar_transport!,
+                withheld[name], model.timestepper.Gⁿ[name], grid, model.forcing[name], model.clock, model_fields)
     end
 
     return nothing
+end
+
+# What `withhold_scalar_transport!` takes out of the tendencies, the transport by the mass flux of
+# the state, is kept: the stages apply a transport of their own (by the mass flux of the stage), and
+# a microphysics scheme that budgets its sinks against what the stage leaves of a species
+# (`AtmosphereModels.stage_remainder`) must count it, or it removes what transport removes too
+# (h2p3: negative cloud liquid of P3 under the convex stages). The time stepper hands it over
+# through `AtmosphereModels.separate_stage_tendencies`. One set per grid (a region on a
+# multi-region grid) and per set of names.
+# TODO: hold these in the GravityWaveSubstepper rather than in a cache keyed by grid.
+const withheld_transport_scratch = IdDict{Any, Any}()
+
+# Whether `microphysics` budgets its sinks against the transport of the stage as well (see above).
+# False by default, which keeps the earlier behavior of every scheme bit for bit.
+budgets_sinks_against_stage_transport(microphysics) = false
+withheld_scalar_transport(grid, names) =
+    get!(() -> NamedTuple{Tuple(names)}(map(_ -> CenterField(grid), Tuple(names))), withheld_transport_scratch, (grid, Tuple(names)))
+
+@kernel function _withhold_scalar_transport!(T, Gρc, grid, forcing, clock, model_fields)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        F = forcing(i, j, k, grid, clock, model_fields)
+        T[i, j, k] = Gρc[i, j, k] - F
+        Gρc[i, j, k] = F
+    end
 end
 
 """
