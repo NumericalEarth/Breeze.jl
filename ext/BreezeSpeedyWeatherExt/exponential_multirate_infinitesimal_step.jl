@@ -53,7 +53,11 @@ struct ExponentialMultirateInfinitesimalStep{TB, U0, TG, RG, RY, TI, FT} <: Abst
     implicit_solver :: TI
     reference_temperature :: FT
     fast :: Base.RefValue{Any}  # the SpectralGravityWaveOperator, built at the first step
+    validates_state :: Base.RefValue{Bool}  # whether `update_state!` checks the state: not after the stages of a step
 end
+
+# The state is checked once per step, when it is updated at the end of the step
+HydrostaticEquations.validates_state(ts::ExponentialMultirateInfinitesimalStep) = ts.validates_state[]
 
 Base.summary(::ExponentialMultirateInfinitesimalStep) = "ExponentialMultirateInfinitesimalStep(MIS3C)"
 
@@ -64,7 +68,7 @@ function ExponentialMultirateInfinitesimalStep(grid, prognostic_fields; referenc
     tableau = multirate_infinitesimal_step_tableau(Val(:MIS3C), FT)
     return ExponentialMultirateInfinitesimalStep(tableau, ssp.U⁰, ssp.Gⁿ, Tuple(copies() for _ in 1:3),
                                                  Tuple(copies() for _ in 1:3), ssp.implicit_solver,
-                                                 convert(FT, reference_temperature), Ref{Any}(nothing))
+                                                 convert(FT, reference_temperature), Ref{Any}(nothing), Ref(true))
 end
 
 OceananigansTimeSteppers.TimeStepper(::Val{:ExponentialMultirateInfinitesimalStep}, grid, prognostic_fields;
@@ -780,7 +784,14 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
         if i < 3
             cⁱ⁻¹ = i == 1 ? zero(eltype(c)) : c[i-1]
             tick_stage!(model.clock, (c[i] - cⁱ⁻¹) * Δt)
-            update_state!(model, callbacks; compute_tendencies = true)
+
+            # The state is checked once, when it is updated at the end of the step
+            ts.validates_state[] = false
+            try
+                update_state!(model, callbacks; compute_tendencies = true)
+            finally
+                ts.validates_state[] = true
+            end
         end
     end
 
