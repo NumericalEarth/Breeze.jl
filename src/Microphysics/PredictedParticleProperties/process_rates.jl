@@ -771,6 +771,16 @@ end
     # Convert implicit rates to equivalent rates for the explicit reservoir budgets.
     liquid_weight = liquid_dt / dt_safety
 
+    # Deposition nucleation relaxes the ice number toward the Cooper number over
+    # `ice_nucleation_timescale` τ. Advanced by backward Euler over the stage, it closes the gap
+    # (N - nⁱ) Δt / (τ + Δt) and never passes N; explicit, a stage longer than τ would nucleate
+    # Δt / τ times the gap.
+    τⁿᵘᶜˡ = FT(parameters.ice_nucleation_timescale)
+    nucleation_dt = ifelse(liquid_relaxation_is_active(liquid_stage), liquid_dt, zero(FT))
+    nucleation_weight = τⁿᵘᶜˡ / (τⁿᵘᶜˡ + nucleation_dt)
+    nuc_q = nuc_q * nucleation_weight
+    nuc_n = nuc_n * nucleation_weight
+
     # --- Vapor sinks ---
     # The saturation-adjustment caps are applied before the per-species conservation
     # budgets, so the cloud/rain/ice budgets below must see the final vapor-limited

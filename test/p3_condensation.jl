@@ -260,3 +260,26 @@ end
     @test ωᶜ isa FT
     @test ωᶜ ≥ 0
 end
+
+@testset "P3 deposition nucleation does not pass the Cooper number in one long step [$FT]" for FT in (Float32, Float64)
+    # Ice-supersaturated, below liquid saturation, at 250 K: nucleation relaxes the ice number toward the
+    # Cooper number N over `ice_nucleation_timescale` (10 s). A 60 s step must not overshoot N.
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch, FT; size = 1, z = (6000, 6250), topology = (Flat, Flat, Bounded))
+    constants = ThermodynamicConstants(FT)
+    reference_state = ReferenceState(grid, constants; base_pressure = 101500, potential_temperature = 292)
+    model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
+                            microphysics = P3Microphysics(FT))
+    set!(model; θ = 313, qᵗ = 1.2e-3)
+
+    parameters = model.microphysics.process_rates
+    T = @allowscalar model.temperature[1, 1, 1]
+    N = min(parameters.ice_nucleation_coefficient *
+            exp(parameters.ice_nucleation_temperature_coefficient * (parameters.freezing_temperature - T)),
+            parameters.maximum_ice_nucleation_concentration)
+
+    time_step!(model, 60)
+    ρnⁱ = @allowscalar model.microphysical_fields.ρnⁱ[1, 1, 1]
+    @test @allowscalar(model.microphysical_fields.ρqᶜˡ[1, 1, 1]) == 0
+    @test 0 < ρnⁱ ≤ N
+end
