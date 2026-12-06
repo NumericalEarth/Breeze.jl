@@ -35,7 +35,9 @@ transform method, in the style of ECHAM, on the columns of a Gaussian grid.
 
 The prognostic variables are those of `HydrostaticDynamics`: the surface pressure `pˢ`, the
 horizontal velocities `u` and `v`, and the potential temperature density `ρθ`, on a pure-σ
-coordinate whose grid label is `z = 1 - σ` and whose model top is `p = 0`. Breeze's time stepper
+coordinate whose grid label is `z = 1 - σ` and whose model top is `p = 0`, or on the hybrid
+coordinate of a pressure-level grid, whose model top is at the pressure of its highest face
+(see [`spectral_column_grid`](@ref)). Breeze's time stepper
 advances them; at the end of every step `u`, `v`, `ρθ` and `pˢ` are projected on the spherical
 harmonics of the truncation, and `u`, `v` and `θ` are damped by an implicit hyperdiffusion. Breeze's
 column physics, forcings and diagnostics act on the columns as they do for any `HydrostaticDynamics`.
@@ -66,6 +68,8 @@ function HydrostaticSpectralDynamics(FT = Oceananigans.defaults.FloatType;
 
     horizontal = SpectralHorizontalDiscretization(convert(FT, hyperdiffusion_time_scale), hyperdiffusion_order)
     standard_pressure = convert(FT, standard_pressure)
+    # The model top of the σ grid. On a pressure-level grid the hybrid coefficients, and with them the
+    # pressure of the model top, are those of the grid (`grid_hybrid_coefficients`).
     top_pressure = zero(FT)
 
     return HydrostaticDynamics(nothing, nothing, surface_pressure, surface_geopotential,
@@ -84,14 +88,18 @@ materialize_horizontal_operator(horizontal, grid, dynamics) =
 
 """
     spectral_column_grid(architecture = CPU(), FT = Oceananigans.defaults.FloatType;
-                         truncation, σ_faces, ring_grid = :octahedral, radius = 6.371e6, halo = 3)
+                         truncation, σ_faces = nothing, z = nothing,
+                         ring_grid = :octahedral, radius = 6.371e6, halo = 3)
 
 Return a grid whose cells are the columns of the Gaussian grid of the triangular `truncation`
 (quadratic: alias-free for quadratic terms): an `OrthogonalSphericalShellGrid` with topology
 `(Flat, Flat, Bounded)` and size `(N, 1, Nz)`, `N` the number of columns, carrying the longitude,
 latitude and area of each column. `ring_grid` is `:octahedral` (octahedral Gaussian) or `:full`
 (full Gaussian). The vertical coordinate is `z = 1 - σ` at the `σ_faces`, from the ground
-(`σ = 1`) to the model top (`σ = 0`).
+(`σ = 1`) to the model top (`σ = 0`). Alternatively `z` is a
+[`PressureLevelVerticalDiscretization`](@ref Breeze.PressureLevelDiscretization.PressureLevelVerticalDiscretization)
+with hybrid coefficients `A` and `B`: the grid is then a pressure-level grid whose face pressures are
+`A + B pˢ` and whose model top is at the pressure `A[end] > 0`.
 
 Requires `using SpeedyWeather`.
 """

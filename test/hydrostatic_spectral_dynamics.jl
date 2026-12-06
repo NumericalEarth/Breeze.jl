@@ -2,6 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.HydrostaticEquations: spectral_column_grid
+using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, PressureLevelGrid
 using Oceananigans
 using Oceananigans.TimeSteppers: time_step!
 using SpeedyWeather: SpeedyWeather
@@ -45,6 +46,40 @@ end
     @test maximum(abs, interior(model.velocities.v)) < 1e-6
     @test maximum(abs, interior(pˢ) .- 1e5) < 1e-3
     @test abs(mass() / m₀ - 1) < 1e-12
+end
+
+@testset "HydrostaticSpectralDynamics at rest on a pressure-level grid [$timestepper]" for timestepper in
+        (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+
+    # p = pᵗ + σ (pˢ - pᵗ) with the model top at pᵗ = 200 Pa
+    pᵗ = 200
+    σ = collect(σ_faces)
+    z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
+    pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
+    @test pressure_grid isa PressureLevelGrid
+
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, timestepper)
+    @test model.dynamics.top_pressure == pᵗ
+
+    set!(model; θ = 300)
+    pˢ = model.dynamics.surface_pressure
+    mass() = sum((interior(pˢ)[:, 1, 1] .- pᵗ) .* area)
+    m₀ = mass()
+    ρθ = model.formulation.potential_temperature_density
+    Δp = (σ[1:end-1] .- σ[2:end]) .* (1e5 - pᵗ)
+
+    for _ in 1:6
+        time_step!(model, 600)
+    end
+
+    @test maximum(abs, interior(model.velocities.u)) < 1e-6
+    @test maximum(abs, interior(model.velocities.v)) < 1e-6
+    @test maximum(abs, interior(pˢ) .- 1e5) < 1e-3
+    @test abs(mass() / m₀ - 1) < 1e-12
+    # θ = ρθ / ρ stays uniform, with the density of the air ρ of the pressure-level grid
+    θ = interior(ρθ) ./ interior(model.dynamics.density)
+    @test maximum(abs, θ .- 300) < 1e-8
 end
 
 @testset "HydrostaticSpectralDynamics needs the column grid" begin

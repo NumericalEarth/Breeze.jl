@@ -11,7 +11,8 @@
 #####
 
 using Breeze.TimeSteppers: multirate_infinitesimal_step_tableau, maybe_prepare_first_time_step!, store_initial_state!,
-                           SSPRungeKutta3
+                           SSPRungeKutta3, layer_mass_scalar_names, convert_tendencies_to_layer_mass!, set_scalar_sum!
+using Breeze.PressureLevelDiscretization: store_previous_surface_pressure!
 using Breeze.AtmosphereModels: copy_parent!, microphysics_model_update!, end_of_microphysics_update!
 using Oceananigans: prognostic_fields
 using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, AbstractTimeStepper, tick_stage!,
@@ -118,6 +119,30 @@ function vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ =
     return (; M, H̃, 𝒜, b̃, Δσ)
 end
 
+# The matrices of the grid, from its σ faces z = 1 - σ
+function grid_gravity_wave_matrices(grid, model, Tr; κ, cᵖᵈ, pˢᵗ)
+    σ = 1 .- collect(Float64, Array(Oceananigans.Grids.znodes(on_architecture(CPU(), grid), Face())))
+    return vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ)
+end
+
+# On a pressure-level grid, whose model top is at pᵗ > 0, the reference is the σ operator of the mass
+# above the model top taken out (design/moist_spectral_path.md §1.3): σ = (p - pᵗ) / (pˢ - pᵗ) on the
+# faces, with μ = pˢ′ / (pˢ - pᵗ) and the layer mass Δp / g in the place of ρ. For p = pᵗ + σ (pˢ - pᵗ),
+# that is A = pᵗ (1 - σ) and B = σ, the continuity and the potential temperature parts of the operator are
+# those of the model at any surface pressure, and its Exner functions are those of σ (pˢ - pᵗ), which
+# differ from the model's by O(pᵗ / p). For other hybrid coefficients σ is taken at the standard
+# pressure, and the operator is a reference only: the stages are consistent with any reference
+# (correction form), and their stability is to be checked.
+function grid_gravity_wave_matrices(grid::PressureLevelGrid, model, Tr; κ, cᵖᵈ, pˢᵗ)
+    Nz = size(grid, 3)
+    z = on_architecture(CPU(), grid.z)
+    p = [Float64(z.pressure_coefficient[k]) + Float64(z.surface_pressure_coefficient[k]) * Float64(pˢᵗ) for k in 1:Nz+1]
+    σ = (p .- p[end]) ./ (p[1] - p[end])
+    σ[1] = 1
+    σ[end] = 0
+    return vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ)
+end
+
 #####
 ##### The φ-functions of the exact propagator (§2)
 #####
@@ -161,7 +186,8 @@ struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2}
     c_l :: CL           # nlm × 1
     λ :: LV             # 1 × Nz
     modal :: MS         # (x, y, gδ, gP) per stage: nlm × Nz complex
-    frozen :: GA        # (pˢ = N × 1, ρ = N × Nz, Π = N × Nz) at the start of the step
+    frozen :: GA        # (pˢ = N × 1, ρ = N × Nz, Π = N × Nz) at the start of the step; on a pressure-level
+                        # grid pˢ is pˢ - pᵗ and ρ the layer mass Δp / g, the units of the increments of ρθ
     spectral :: SA      # scratch: (zero, work) spectral variables
     scratch :: MS2      # modal scratch of a stage, nlm × Nz complex
 end
@@ -178,9 +204,8 @@ function build_fast_operator(ts, model, Δt)
     cᵖᵈ = constants.dry_air.heat_capacity
     κ = Breeze.Thermodynamics.dry_air_gas_constant(constants) / cᵖᵈ
     pˢᵗ = model.dynamics.standard_pressure
-    σ = 1 .- collect(Float64, Array(Oceananigans.Grids.znodes(on_architecture(CPU(), grid), Face())))
 
-    V = vertical_gravity_wave_matrices(σ, Float64(ts.reference_temperature); κ, cᵖᵈ, pˢᵗ)
+    V = grid_gravity_wave_matrices(grid, model, Float64(ts.reference_temperature); κ, cᵖᵈ, pˢᵗ)
     decomposition = eigen(V.M)
     λ = decomposition.values
     maximum(abs, imag.(λ)) ≤ 1e-10 * maximum(abs, λ) ||
@@ -240,12 +265,31 @@ function fast_operator(ts, model, Δt)
     return fast
 end
 
-function freeze_linearization!(fast, model)
+freeze_linearization!(fast, model) = freeze_linearization!(model.grid, fast, model)
+
+function freeze_linearization!(grid, fast, model)
     fast.frozen.pˢ .= surface(model.dynamics.surface_pressure)
     fast.frozen.ρ .= columns(model.dynamics.density)
     fast.frozen.Π .= columns(model.dynamics.exner_function)
     return nothing
 end
+
+# On a pressure-level grid the model top is at pᵗ > 0, so that the mass of a column is (pˢ - pᵗ) / g,
+# and the stages advance ρθ through its mass per unit area: the mass scale of a layer is Δp / g
+function freeze_linearization!(grid::PressureLevelGrid, fast, model)
+    dynamics = model.dynamics
+    g = model.thermodynamic_constants.gravitational_acceleration
+    fast.frozen.pˢ .= surface(dynamics.surface_pressure) .- dynamics.top_pressure
+    launch!(grid.architecture, grid, :xyz, _compute_layer_mass!, fast.frozen.ρ,
+            dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
+    fast.frozen.Π .= columns(dynamics.exner_function)
+    return nothing
+end
+
+# The state of a stage from the initial state and the increment of the stage. On a pressure-level
+# grid the scalars are recombined as masses per unit area (see `layer_mass_scalar_stages.jl`).
+set_stage_state!(grid, u, u⁰, δ, scalar) = (parent(u) .= parent(u⁰) .+ parent(δ); nothing)
+set_stage_state!(grid::PressureLevelGrid, u, u⁰, δ, ::Val{true}) = set_scalar_sum!(u, u⁰, δ)
 
 #####
 ##### A stage
@@ -371,6 +415,8 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
     fast = fast_operator(ts, model, Δt)
     prognostic = prognostic_fields(model)
     names = keys(prognostic)
+    grid = model.grid
+    scalar_names = layer_mass_scalar_names(model)
 
     tⁿ⁺¹ = model.clock.time + Δt
     store_initial_state!(model)
@@ -382,6 +428,10 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
         for name in names
             copy_parent!(Gᵢ[name], ts.Gⁿ[name])
         end
+        # On a pressure-level grid the tendencies of the scalars become those of their masses per
+        # unit area, with the depths of the state they were computed on (nothing on the σ grid)
+        store_previous_surface_pressure!(grid)
+        convert_tendencies_to_layer_mass!(grid, Gᵢ, scalar_names)
 
         modal_tendencies!(fast, op, Gᵢ, i)
         modal_stage!(fast, op, tableau, i, Δt)
@@ -401,8 +451,13 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
 
         add_spectral_corrections!(ΔYᵢ, fast, op)
 
+        # The surface pressure and the velocities first: the scalars of a pressure-level grid take
+        # their density from their mass per unit area at the new surface pressure
         for name in names
-            parent(prognostic[name]) .= parent(ts.U⁰[name]) .+ parent(ΔYᵢ[name])
+            name ∈ scalar_names || set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(false))
+        end
+        for name in scalar_names
+            set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(true))
         end
 
         if i < 3
