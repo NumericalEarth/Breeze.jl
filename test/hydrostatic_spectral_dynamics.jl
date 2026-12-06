@@ -578,3 +578,45 @@ end
     ext.synthesis!(T.grid, s.data, T, CPU(), ncolumns)
     @test T.grid ≈ g.data rtol = 1e-12
 end
+
+@testset "Batched spectral dynamics against SpeedyTransforms' transforms [$timestepper]" for timestepper in
+        (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    default = ext.SPECTRAL_TRANSFORM[]
+    σ = collect(range(1, 0, length = 5))
+    σᶜ = (σ[1:end-1] .+ σ[2:end]) ./ 2
+
+    function stepped_state(transform, z_or_σ)
+        ext.SPECTRAL_TRANSFORM[] = transform
+        small_grid = z_or_σ isa PressureLevelVerticalDiscretization ?
+            spectral_column_grid(CPU(), Float64; truncation = 21, z = z_or_σ) :
+            spectral_column_grid(CPU(), Float64; truncation = 21, σ_faces = z_or_σ)
+        model = AtmosphereModel(small_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
+                                coriolis = nothing, forcing = held_suarez_forcings(Float64), timestepper)
+        M = size(small_grid, 1)
+        λ = [small_grid.λᶜᶜᵃ[i, 1] for i in 1:M]
+        φ = [small_grid.φᶜᶜᵃ[i, 1] for i in 1:M]
+        θ = [300 * σᶜ[k]^(-2/7) + 2 * cosd(φ[i]) * sind(2λ[i]) for i in 1:M, _ in 1:1, k in 1:4]
+        u = [20 * cosd(φ[i]) * σᶜ[k] + 3 * sind(3λ[i]) * cosd(φ[i])^2 for i in 1:M, _ in 1:1, k in 1:4]
+        set!(model; intrinsic_velocities = true, u, v = 0, θ)
+        for _ in 1:3
+            time_step!(model, 600)
+        end
+        return map(f -> Array(interior(f)), (model.dynamics.surface_pressure, model.velocities.u, model.velocities.v,
+                                             model.formulation.potential_temperature_density))
+    end
+
+    try
+        for z_or_σ in (σ, PressureLevelVerticalDiscretization(200 .* (1 .- σ), σ))
+            batched = stepped_state(:batched, z_or_σ)
+            reference = stepped_state(:fft, z_or_σ)
+            for (a, b) in zip(batched, reference)
+                @test a ≈ b rtol = 1e-9
+            end
+            @test maximum(abs, batched[2]) > 10
+        end
+    finally
+        ext.SPECTRAL_TRANSFORM[] = default
+    end
+end

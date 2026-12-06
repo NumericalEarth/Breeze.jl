@@ -31,7 +31,7 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Sp
                                    add_stage_microphysical_tendencies!,
                                    water_density_names, flux_carried_value,
                                    compute_density_potential_temperature!,
-                                   buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment
+                                   buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment, water_increment
 using Breeze.Thermodynamics: MoistureMassFractions, dry_air_gas_constant
 using Oceananigans.Advection: VectorInvariant
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, thermodynamic_density, thermodynamic_density_name
@@ -159,10 +159,17 @@ Base.summary(::SpectralHorizontalOperator) = "SpectralHorizontalOperator"
 
 const ΩEarth = 7.292e-5
 
-# Internal benchmarking switch (not public API): :fft (default) or :matrix
-const SPECTRAL_TRANSFORM = Ref(:fft)
-spectral_transform(spectral_grid, kind::Symbol) =
-    kind === :matrix ? SpeedyWeather.MatrixSpectralTransform(spectral_grid) : SpectralTransform(spectral_grid)
+# Internal benchmarking switch (not public API): :batched (default; `batched_spectral_transform.jl`), or
+# SpeedyTransforms' own transforms, field by field: :fft or :matrix
+const SPECTRAL_TRANSFORM = Ref(:batched)
+
+function spectral_transform(spectral_grid, kind::Symbol, arch, grid)
+    kind === :batched && return BatchedSpectralTransform(arch, eltype(grid), grid.conformal_mapping,
+                                                         batched_transform_columns(size(grid, 3)); radius = grid.radius)
+    kind === :matrix && return SpeedyWeather.MatrixSpectralTransform(spectral_grid)
+    kind === :fft && return SpectralTransform(spectral_grid)
+    throw(ArgumentError("SPECTRAL_TRANSFORM must be :batched, :fft or :matrix, got :$kind"))
+end
 
 function HydrostaticEquations.materialize_horizontal_operator(discretization::SpectralHorizontalDiscretization, grid, dynamics)
     grid isa OrthogonalSphericalShellGrid && grid.conformal_mapping isa SpectralColumns ||
@@ -173,7 +180,7 @@ function HydrostaticEquations.materialize_horizontal_operator(discretization::Sp
     Nz = size(grid, 3)
     N = size(grid, 1)
     spectral_grid = speedy_spectral_grid(arch, FT, grid.conformal_mapping, Nz)
-    transform = spectral_transform(spectral_grid, SPECTRAL_TRANSFORM[])
+    transform = spectral_transform(spectral_grid, SPECTRAL_TRANSFORM[], arch, grid)
 
     grid_variable(n = Nz) = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, n)
     spectral_variable(n = Nz) = zeros(spectral_grid.SpectralVariable3D, spectral_grid.spectrum, n)
@@ -331,7 +338,9 @@ function compute_flux_divergences!(grid::PressureLevelGrid, model, op, u, v, ρ,
     return nothing
 end
 
-function compute_spectral_derivatives!(model)
+compute_spectral_derivatives!(model) = compute_spectral_derivatives!(model, model.dynamics.horizontal_operator.transform)
+
+function compute_spectral_derivatives!(model, transform)
     op = model.dynamics.horizontal_operator
     G = op.grid_scratch
     S = op.spectral_scratch
@@ -409,7 +418,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::DrySpectr
 
     compute_spectral_derivatives!(model)
 
-    D = grid_data(dynamics.horizontal_operator.grid_scratch.D)
+    D = mass_flux_divergence(dynamics.horizontal_operator)
     launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
             dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
 
@@ -447,7 +456,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
 
     compute_spectral_derivatives!(model)
 
-    D = grid_data(dynamics.horizontal_operator.grid_scratch.D)
+    D = mass_flux_divergence(dynamics.horizontal_operator)
     launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
             dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
 
@@ -486,7 +495,10 @@ end
     @inbounds Gpˢ[i, j, 1] = - g * ΣD
 end
 
-function AtmosphereModels.compute_dynamics_tendency!(model::DrySpectralHydrostaticModel)
+AtmosphereModels.compute_dynamics_tendency!(model::DrySpectralHydrostaticModel) =
+    add_spectral_tendencies!(model, model.dynamics.horizontal_operator.transform)
+
+function add_spectral_tendencies!(model, transform)
     grid = model.grid
     op = model.dynamics.horizontal_operator
     G = op.grid_scratch
@@ -583,7 +595,10 @@ end
     end
 end
 
-function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrostaticModel)
+AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrostaticModel) =
+    add_moist_spectral_tendencies!(model, model.dynamics.horizontal_operator.transform)
+
+function add_moist_spectral_tendencies!(model, transform)
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
@@ -722,7 +737,9 @@ function HydrostaticEquations.project_surface_pressure!(op::SpectralHorizontalOp
     return nothing
 end
 
-function spectral_projection!(model, Δt)
+spectral_projection!(model, Δt) = spectral_projection!(model, Δt, model.dynamics.horizontal_operator.transform)
+
+function spectral_projection!(model, Δt, transform)
     op = model.dynamics.horizontal_operator
     grid = model.grid
     arch = grid.architecture
@@ -785,6 +802,8 @@ function AtmosphereModels.implicit_dynamics_step!(dynamics::SpectralHydrostaticD
 end
 
 include("batched_spectral_transform.jl")
+include("batched_spectral_dynamics.jl")
 include("exponential_multirate_infinitesimal_step.jl")
+include("batched_exponential_stage.jl")
 
 end # module

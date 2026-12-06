@@ -19,7 +19,8 @@
 
 using Oceananigans.Architectures: device
 
-struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, MC, GT}
+# Mutable for its scratch, which `ensure_columns!` widens when a pass has more columns
+mutable struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, MC, GT}
     npoints :: Int
     nlat_half :: Int
     nharmonics :: Int
@@ -54,6 +55,25 @@ end
 
 Base.summary(::BatchedSpectralTransform) = "BatchedSpectralTransform"
 Adapt.adapt_structure(to, ::BatchedSpectralTransform) = nothing
+
+"""
+    ensure_columns!(T, ncolumns)
+
+Widen the scratch of `T` to `ncolumns` columns if it has fewer: the passes of a model with water
+transform two more fields of every layer per density of water, whose number the operator does not
+know when it is built. The contents of the scratch are not kept.
+"""
+function ensure_columns!(T::BatchedSpectralTransform, ncolumns)
+    ncolumns ≤ T.max_columns && return nothing
+    widened(a) = fill!(similar(a, size(a, 1), ncolumns), 0)
+    T.fourier = widened(T.fourier)
+    T.spectral = widened(T.spectral)
+    T.spectral_work = widened(T.spectral_work)
+    T.grid = widened(T.grid)
+    T.derivatives = widened(T.derivatives)
+    T.max_columns = ncolumns
+    return nothing
+end
 
 gradient_data(x::Array) = x
 gradient_data(x) = Array(x.data)
