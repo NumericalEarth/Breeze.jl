@@ -100,6 +100,29 @@ function AtmosphereModels.compute_total_density!(model::HydrostaticModel)
 end
 
 """
+Whether `validate_layer_mass` and `validate_dry_state` check the state. Each check needs a minimum
+or a maximum of a field on the host, for which the host waits for the device: a time stepper may
+switch the checks off for the stages of a step and leave them on for the update of the state that
+ends the step, because a state that is not a number stays so until then. See `without_state_validation`.
+"""
+const STATE_VALIDATION = Ref(true)
+
+"""
+    without_state_validation(f)
+
+Call `f()` with the checks of `STATE_VALIDATION` switched off.
+"""
+function without_state_validation(f)
+    validation = STATE_VALIDATION[]
+    STATE_VALIDATION[] = false
+    try
+        return f()
+    finally
+        STATE_VALIDATION[] = validation
+    end
+end
+
+"""
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Throw an error unless every layer of `HydrostaticDynamics` has a positive mass, that is a
@@ -113,6 +136,8 @@ state is set, and after every stage of a time step. A layer whose mass is not po
 a number, stops the integration, because every later result would be meaningless.
 """
 function validate_layer_mass(dynamics::HydrostaticDynamics)
+    STATE_VALIDATION[] || return nothing
+
     ρ = minimum(dynamics.density)
 
     ρ > 0 ||

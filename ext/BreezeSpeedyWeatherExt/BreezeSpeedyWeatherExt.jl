@@ -20,7 +20,7 @@ module BreezeSpeedyWeatherExt
 
 using Breeze: Breeze
 using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, SpectralHorizontalDiscretization,
-                                   validate_dry_state, _compute_geopotential!, compute_reference_geopotential!,
+                                   validate_dry_state, without_state_validation, _compute_geopotential!, compute_reference_geopotential!,
                                    rediagnose_layer_density!, fill_scalar_halos!, compute_hydrostatic_heights!,
                                    step_vertical_diffusion!, momentum_advection_u, momentum_advection_v,
                                    vertical_advection_u, vertical_advection_v

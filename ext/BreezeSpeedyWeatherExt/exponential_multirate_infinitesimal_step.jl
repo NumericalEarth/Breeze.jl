@@ -479,7 +479,11 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
         if i < 3
             cⁱ⁻¹ = i == 1 ? zero(eltype(c)) : c[i-1]
             tick_stage!(model.clock, (c[i] - cⁱ⁻¹) * Δt)
-            update_state!(model, callbacks; compute_tendencies = true)
+
+            # The state is checked once, when it is updated at the end of the step
+            without_state_validation() do
+                update_state!(model, callbacks; compute_tendencies = true)
+            end
         end
     end
 
