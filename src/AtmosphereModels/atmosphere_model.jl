@@ -34,6 +34,12 @@ using Oceananigans.Utils: launch!, prettytime, prettykeys, with_tracers
 # accept the requested scheme as-is.
 validate_momentum_advection(momentum_advection, grid) = momentum_advection
 
+# Scalars missing from a partial `scalar_advection` NamedTuple take `default_advection`.
+# TODO: Oceananigans' `validate_tracer_advection` fills them with `Centered()`, which is built in
+# `Oceananigans.defaults.FloatType` rather than `eltype(grid)`. Fix it there and drop this method.
+validate_scalar_advection(scalar_advection, grid, default_advection) = validate_tracer_advection(scalar_advection, grid)
+validate_scalar_advection(scalar_advection::NamedTuple, grid, default_advection) = default_advection, scalar_advection
+
 struct DefaultValue end
 
 const ParticlesOrNothing = Union{Nothing, AbstractLagrangianParticles}
@@ -190,19 +196,21 @@ function AtmosphereModel(grid;
     validate_radiation(radiation, clock, grid.architecture)
     initialize_radiation_schedule!(radiation, clock)
 
+    default_advection = Centered(eltype(grid); order=2)
+
     if !(advection isa DefaultValue)
         # TODO: check that tracer+momentum advection were not independently set.
         scalar_advection = momentum_advection = advection
     else
-        (momentum_advection isa DefaultValue) && (momentum_advection = Centered(eltype(grid); order=2))
-        (scalar_advection isa DefaultValue) && (scalar_advection = Centered(eltype(grid); order=2))
+        (momentum_advection isa DefaultValue) && (momentum_advection = default_advection)
+        (scalar_advection isa DefaultValue) && (scalar_advection = default_advection)
     end
 
     # Check halos and throw an error if the grid's halo is too small
     validate_model_halo(grid, momentum_advection, scalar_advection, closure)
 
     momentum_advection = validate_momentum_advection(momentum_advection, grid)
-    default_scalar_advection, scalar_advection = validate_tracer_advection(scalar_advection, grid)
+    default_scalar_advection, scalar_advection = validate_scalar_advection(scalar_advection, grid, default_advection)
     particles = validate_particles(particles, grid)
 
     arch = grid.architecture

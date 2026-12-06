@@ -159,6 +159,10 @@ end
 @testset "Default advection takes the grid's float type" begin
     Oceananigans.defaults.FloatType = Float64
     grid = RectilinearGrid(default_arch, Float32; size=(4, 4, 4), extent=(1, 1, 1))
-    model = AtmosphereModel(grid)
-    @test all(scheme -> eltype(scheme) == Float32, values(model.advection))
+
+    # A partial `scalar_advection` leaves the other scalars to the default scheme
+    for kwargs in (NamedTuple(), (; scalar_advection = (; ρθ = WENO(Float32))))
+        model = AtmosphereModel(grid; kwargs...)
+        @test all(scheme -> eltype(scheme) == Float32, values(model.advection))
+    end
 end
