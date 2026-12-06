@@ -394,6 +394,7 @@ function add_spectral_corrections!(ΔY, fast, op)
     grid_data(op.grid_surface) .= .- frozen.pˢ .* ΣĨ
     to_spectral!(op.spectral_surface, op.grid_surface, op)
     fill!(view(op.spectral_surface.data, 1:1, :), 0)
+    truncate_last_degree!(op.spectral_surface)
     to_grid!(op.grid_surface, op.spectral_surface, op)
     surface(ΔY.pˢ) .+= grid_data(op.grid_surface)
     return nothing

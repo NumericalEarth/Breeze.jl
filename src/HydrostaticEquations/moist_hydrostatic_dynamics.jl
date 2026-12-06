@@ -1904,6 +1904,7 @@ function Fields.set!(model::MoistHydrostaticModel; pˢ=nothing, kw...)
                             "variables are the velocities u and v."))
 
     isnothing(pˢ) || set!(model.dynamics.surface_pressure, pˢ)
+    isnothing(pˢ) || project_surface_pressure!(model.dynamics.horizontal_operator, model.dynamics)
     diagnose_layer_mass_of_new_state!(model)
     invoke(set!, Tuple{AtmosphereModel}, model; kw...)
     validate_moist_hydrostatic_state(model)

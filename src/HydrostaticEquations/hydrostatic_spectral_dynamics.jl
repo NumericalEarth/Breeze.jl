@@ -84,6 +84,10 @@ function HydrostaticSpectralDynamics(FT = Oceananigans.defaults.FloatType;
                                nothing, false, nothing, horizontal)
 end
 
+# The surface pressure that a user has set, on the harmonics that the spectral dynamics keeps
+# (`BreezeSpeedyWeatherExt`). Nothing for the finite-volume discretization.
+project_surface_pressure!(horizontal_operator, dynamics) = nothing
+
 # The finite-volume discretization needs no materialization
 materialize_horizontal_operator(::Nothing, grid, dynamics) = nothing
 

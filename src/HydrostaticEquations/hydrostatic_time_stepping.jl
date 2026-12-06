@@ -175,6 +175,7 @@ function AtmosphereModels.initialize_model_thermodynamics!(model::HydrostaticMod
     validate_velocity_forcing(model.forcing.u, :u)
     validate_velocity_forcing(model.forcing.v, :v)
 
+    project_surface_pressure!(model.dynamics.horizontal_operator, model.dynamics)
     diagnose_layer_mass_of_new_state!(model)
 
     return nothing
@@ -212,6 +213,7 @@ function Fields.set!(model::HydrostaticModel; pˢ=nothing, kw...)
                             "variables are the velocities u and v."))
 
     isnothing(pˢ) || set!(model.dynamics.surface_pressure, pˢ)
+    isnothing(pˢ) || project_surface_pressure!(model.dynamics.horizontal_operator, model.dynamics)
     diagnose_layer_mass_of_new_state!(model)
     invoke(set!, Tuple{AtmosphereModel}, model; kw...)
     validate_dry_state(model)

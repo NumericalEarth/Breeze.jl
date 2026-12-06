@@ -35,7 +35,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel
 
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: CPU, GPU, architecture, on_architecture
-using Oceananigans.Fields: interior
+using Oceananigans.Fields: interior, set!
 using Oceananigans.Grids: Grids, OrthogonalSphericalShellGrid, RectilinearGrid, Flat, Bounded, Face, znodes
 using Oceananigans.Operators: Δzᶜᶜᶜ
 using Oceananigans.Utils: launch!
@@ -216,6 +216,15 @@ spectral_water_names(model::MoistSpectralHydrostaticModel) =
     (AtmosphereModels.moisture_prognostic_name(model.microphysics),
      AtmosphereModels.prognostic_field_names(model.microphysics)...)
 
+# The velocities of the columns are the eastward and northward components: `set!` takes them as they
+# are. The rotation into the basis of an `OrthogonalSphericalShellGrid` reads the latitudes of the
+# neighbours of a cell, which a list of columns does not have.
+function AtmosphereModels.set_geographic_vectors!(model::AtmosphereModel{<:SpectralDynamics}, kw)
+    haskey(kw, :u) && set!(model.velocities.u, kw[:u])
+    haskey(kw, :v) && set!(model.velocities.v, kw[:v])
+    return nothing
+end
+
 #####
 ##### Fields of the column grid as N × Nz arrays, and the transforms of the grid variables
 #####
@@ -227,21 +236,26 @@ grid_data(g) = g.data
 to_spectral!(s, g, op) = transform!(s, g, op.transform)
 to_grid!(g, s, op; unscale_coslat = false) = transform!(g, s, op.transform; unscale_coslat)
 
+# The last degree of the spectrum (lmax) exists only for the recursions of vector quantities: ζ and δ
+# vanish there and the gradient of a scalar's coefficients there is not a gradient. Scalars are kept
+# below it, or the pressure gradient force of their last degree feeds a growing mode (l = 61–63 at T63).
+truncate_last_degree!(s) = (s.data .*= (s.spectrum.l_indices .< s.spectrum.lmax); nothing)
+
 # Horizontal divergence, in grid space, of the vector field whose components divided by cos φ are
-# in the grid variables U and V
+# in the grid variables U and V. The divergence of a flux is a tendency of a scalar and is kept below
+# the last degree as the scalars are: the mass flux divergence, hence the tendency of the surface
+# pressure and the vertical mass flux, and the flux divergence of every scalar take the same linear
+# truncation, so that the flux of a uniform mass fraction q stays q times the mass flux, and the
+# dynamics leaves the surface pressure on the harmonics that the end-of-step projection keeps.
 function grid_divergence!(out, U, V, op)
     S = op.spectral_scratch
     to_spectral!(S.a, U, op)
     to_spectral!(S.b, V, op)
     divergence!(S.c, S.a, S.b, op.transform; radius = op.radius)
+    truncate_last_degree!(S.c)
     to_grid!(out, S.c, op)
     return nothing
 end
-
-# The last degree of the spectrum (lmax) exists only for the recursions of vector quantities: ζ and δ
-# vanish there and the gradient of a scalar's coefficients there is not a gradient. Scalars are kept
-# below it, or the pressure gradient force of their last degree feeds a growing mode (l = 61–63 at T63).
-truncate_last_degree!(s) = (s.data .*= (s.spectrum.l_indices .< s.spectrum.lmax); nothing)
 
 # Horizontal gradient, in grid space, of the field in the grid variable `work`
 function grid_gradient!(outˣ, outʸ, work, op)
@@ -687,6 +701,24 @@ function keep_layer_masses!(grid::PressureLevelGrid, densities, dynamics, pˢ⁻
     return nothing
 end
 
+# The surface pressure on the spherical harmonics below the last degree: at the end of a step, and when
+# the surface pressure is set, so that the first step starts from a state that the projection keeps.
+# The part of the last degree is taken out of the grid values, which are otherwise left as they are:
+# the analysis of a field of the truncation on the octahedral grid is exact to about 1e-11 only, so a
+# synthesis of the truncated coefficients would change the mass of every column by that much at every
+# step, without a flux, where the dynamics has left nothing to remove.
+keep_last_degree!(s) = (s.data .*= (s.spectrum.l_indices .== s.spectrum.lmax); nothing)
+
+function HydrostaticEquations.project_surface_pressure!(op::SpectralHorizontalOperator, dynamics)
+    pˢ = dynamics.surface_pressure
+    grid_data(op.grid_surface) .= surface(pˢ)
+    to_spectral!(op.spectral_surface, op.grid_surface, op)
+    keep_last_degree!(op.spectral_surface)
+    to_grid!(op.grid_surface, op.spectral_surface, op)
+    surface(pˢ) .-= grid_data(op.grid_surface)
+    return nothing
+end
+
 function spectral_projection!(model, Δt)
     op = model.dynamics.horizontal_operator
     grid = model.grid
@@ -707,15 +739,13 @@ function spectral_projection!(model, Δt)
     # θ of the new state, with the layer density of the surface pressure before its projection
     launch!(arch, grid, :xyz, _divide_by_layer_density!, grid_data(G.work), grid, ρθ, A, B, pˢ, g)
 
-    # Surface pressure
+    # Surface pressure. The dynamics leaves it below the last degree (`grid_divergence!`): the projection
+    # changes it only where the column physics has changed the mass of a column on the grid, and then
+    # the water and the tracers keep their masses per unit area.
     mass_densities = projected_mass_densities(model)
     pˢ⁻ = view(grid_data(G.Fq), :, 1:1)
     isempty(mass_densities) || (pˢ⁻ .= surface(pˢ))
-    grid_data(op.grid_surface) .= surface(pˢ)
-    to_spectral!(op.spectral_surface, op.grid_surface, op)
-    truncate_last_degree!(op.spectral_surface)
-    to_grid!(op.grid_surface, op.spectral_surface, op)
-    surface(pˢ) .= grid_data(op.grid_surface)
+    HydrostaticEquations.project_surface_pressure!(op, dynamics)
     isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
 
     # Potential temperature, damped, then its density with the projected surface pressure
