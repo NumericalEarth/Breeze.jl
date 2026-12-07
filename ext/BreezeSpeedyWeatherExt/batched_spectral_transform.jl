@@ -402,10 +402,21 @@ launch_transform_kernel!(arch, kernel!, ndrange, args...) =
 ##### The Fourier stage with FFTs, for high truncations
 #####
 ##### The Fourier sums of the kernels above cost O(points × orders) per column, the FFT of a ring
-##### O(points log points), but the FFTs need one plan per ring length and each plan one launch for all
-##### the columns of its two rings: the sums win where the launches dominate (to about T170 with the
-##### fields of 49 layers on an H100, measured), the FFTs above. The rings are gathered into one buffer
-##### and the kept orders scattered from another by one kernel each.
+##### O(points log points), but an FFT plan transforms sequences of one length and costs at least one
+##### launch whatever it transforms: the sums win where the launches dominate (to about T170 with the
+##### fields of 49 layers on an H100, measured), the FFTs above. The launches are kept few in three ways:
+#####
+#####   - the two rings of a ring length are one complex sequence, north + i south: the plans are complex
+#####     to complex and their batch is the columns. A real transform would take a kernel before or after
+#####     the FFT, and the FFT packages copy the input of a complex-to-real transform, which they destroy;
+#####   - a ring of n points is transformed with the plan of a ring of N = 2ᵏ n points where the grid has
+#####     one, its points at every 2ᵏ-th place of a sequence of zeros: the transform of length N of that
+#####     sequence is the transform of length n of the ring, periodic in the order, and the synthesis of
+#####     length N of the orders of the ring is the ring at every 2ᵏ-th point. Both are exact. On the
+#####     octahedral grid, whose rings have 4 more points each, the longer half of the ring lengths
+#####     transforms the shorter half with it;
+#####   - the rings are gathered into one buffer and the kept orders scattered from another by one kernel
+#####     each, for all the ring lengths.
 #####
 
 const AbstractFFTs = SpeedyWeather.SpeedyTransforms.AbstractFFTs
@@ -415,58 +426,72 @@ const AbstractFFTs = SpeedyWeather.SpeedyTransforms.AbstractFFTs
 # columns of a pass (`uses_fourier_plans`)
 const FOURIER_STAGE = Ref(:auto)
 
-mutable struct FourierPlans{R, C, RB, CB, PF, PB, MI, MO}
-    columns :: Int          # the columns of a hemisphere in a block: the plans transform them all
-    real :: R               # the rings: for each ring length a block of points × 2columns (north, then south)
-    complex :: C            # their orders: for each ring length a block of (points ÷ 2 + 1) × 2columns
-    real_blocks :: RB       # the blocks, as matrices that share the memory of `real` and `complex`
-    complex_blocks :: CB
-    forward :: PF           # a real-to-complex plan per ring length
-    backward :: PB          # a complex-to-real plan per ring length
-    block_offsets :: MI     # 2 × nlat_half: the offsets of the blocks in `real` and in `complex`
-    order_indices :: MO     # 2 × orders of all blocks of a column: northern ring, order (0-based)
+mutable struct FourierPlans{Z, ZB, PF, PB, MB, MS}
+    columns :: Int          # the columns of a block: the plans transform them all
+    input :: Z              # for each plan a block of length × (rings × columns) sequences, north + i south
+    output :: Z
+    input_blocks :: ZB      # the blocks, as matrices that share the memory of `input` and `output`
+    output_blocks :: ZB
+    forward :: PF           # a complex-to-complex plan per block
+    backward :: PB          # its unnormalized inverse
+    ring_blocks :: MB       # 4 × nlat_half: offset of the block of the ring, its length N, its rings, the place of the ring among them (0-based)
+    sequence_slots :: MS    # 2 × slots of all the sequences of a column: northern ring, place in the sequence (0-based)
+end
+
+# The length of the plan that transforms the rings of n points: the longest 2ᵏ n among the ring lengths
+function plan_length(n, lengths)
+    while 2n ∈ lengths
+        n = 2n
+    end
+    return n
 end
 
 function FourierPlans(T::BatchedSpectralTransform, columns)
     ring_indices = Array(T.ring_indices)
     nlons = [Int(ring_indices[2, j]) for j in 1:T.nlat_half]
-    nfreqs = nlons .÷ 2 .+ 1
-    real_lengths = nlons .* 2columns
-    complex_lengths = nfreqs .* 2columns
-    real_offsets = cumsum(real_lengths) .- real_lengths
-    complex_offsets = cumsum(complex_lengths) .- complex_lengths
+    lengths = Set(nlons)
+    ring_lengths = [plan_length(n, lengths) for n in nlons]
+    plan_lengths = sort(unique(ring_lengths))
+    members = [findall(==(N), ring_lengths) for N in plan_lengths]
+    block_lengths = [N * length(rings) * columns for (N, rings) in zip(plan_lengths, members)]
+    block_offsets = cumsum(block_lengths) .- block_lengths
 
-    real = fill!(similar(T.grid, sum(real_lengths)), 0)
-    complex = fill!(similar(T.fourier, sum(complex_lengths)), 0)
-    block(a, offset, n) = reshape(view(a, offset+1:offset+n*2columns), n, 2columns)
-    real_blocks = [block(real, real_offsets[j], nlons[j]) for j in 1:T.nlat_half]
-    complex_blocks = [block(complex, complex_offsets[j], nfreqs[j]) for j in 1:T.nlat_half]
-    forward = [AbstractFFTs.plan_rfft(b, 1) for b in real_blocks]
-    backward = [AbstractFFTs.plan_brfft(b, n, 1) for (b, n) in zip(complex_blocks, nlons)]
+    input = fill!(similar(T.fourier, sum(block_lengths)), 0)
+    output = fill!(similar(T.fourier, sum(block_lengths)), 0)
+    block(a, h) = reshape(view(a, block_offsets[h]+1:block_offsets[h]+block_lengths[h]), plan_lengths[h], :)
+    input_blocks = [block(input, h) for h in eachindex(plan_lengths)]
+    output_blocks = [block(output, h) for h in eachindex(plan_lengths)]
+    forward = [AbstractFFTs.plan_fft(b, 1) for b in input_blocks]
+    backward = [AbstractFFTs.plan_bfft(b, 1) for b in input_blocks]
 
-    block_offsets = permutedims(hcat(real_offsets, complex_offsets))
-    order_indices = zeros(Int32, 2, sum(nfreqs))
+    ring_blocks = zeros(Int, 4, T.nlat_half)
+    for (h, rings) in enumerate(members), (r, j) in enumerate(rings)
+        ring_blocks[:, j] .= (block_offsets[h], plan_lengths[h], length(rings), r - 1)
+    end
+    sequence_slots = zeros(Int32, 2, sum(ring_lengths))
     q = 0
-    for j in 1:T.nlat_half, m in 0:nfreqs[j]-1
+    for j in 1:T.nlat_half, i in 0:ring_lengths[j]-1
         q += 1
-        order_indices[:, q] .= (j, m)
+        sequence_slots[:, q] .= (j, i)
     end
 
     on_device(x) = copyto!(similar(T.ring_indices, eltype(x), size(x)), x)
-    return FourierPlans(columns, real, complex, real_blocks, complex_blocks, forward, backward,
-                        on_device(block_offsets), on_device(order_indices))
+    return FourierPlans(columns, input, output, input_blocks, output_blocks, forward, backward,
+                        on_device(ring_blocks), on_device(sequence_slots))
 end
 
-# Seconds on an H100 (measured at T255 and T341 with 392 columns): the Fourier sums of a column, which
-# grow as the cube of the truncation, against a launch per ring length and the gather and the scatter
+# Seconds on an H100 (measured at T127 and T255 with 1 to 392 columns): the Fourier sums of a column, which
+# grow as the cube of the truncation, against the launches of the plans, which do not depend on the
+# columns, and the gather, the transforms and the scatter of a column
 function uses_fourier_plans(T, arch, ncolumns)
     kind = FOURIER_STAGE[]
     kind === :dft && return false
     kind === :fft && return true
     kind === :auto || throw(ArgumentError("FOURIER_STAGE must be :auto, :dft or :fft, got :$kind"))
     arch isa CPU && return false
-    sums = 2.2e-5 * (T.nlat_half / 192)^3 * ncolumns
-    plans = 1.2e-5 * T.nlat_half + 3e-4
+    resolution = T.nlat_half / 192
+    sums = 2.2e-5 * resolution^3 * ncolumns
+    plans = 1.1e-3 * resolution^1.5 + 1.5e-6 * resolution^2 * ncolumns
     return sums > plans
 end
 
@@ -488,74 +513,87 @@ function fourier_plans(T, arch, ncolumns)
     return plans
 end
 
-# The northern ring of the ring length of ring j, and whether j is in the southern hemisphere
-@inline function block_position(j, nlat, ring_indices)
-    south = j > nlat ÷ 2
-    return ifelse(south, nlat + 1 - j, j), south
+# Where place i of the sequence of northern ring jⁿ and column c is in the buffers
+@inline function sequence_address(ring_blocks, jⁿ, c, i)
+    N = ring_blocks[2, jⁿ]
+    return ring_blocks[1, jⁿ] + ((c - 1) * ring_blocks[3, jⁿ] + ring_blocks[4, jⁿ]) * N + i + 1
 end
 
-# One thread per grid point and column: the point to its place in the block of its ring length
-@kernel inbounds = true function _gather_rings!(B, f, point_rings, ring_indices, block_offsets, nlat, C)
+# One thread per place of the sequences and column: the points of the two rings of a ring length as
+# north + i south at every (N ÷ n)-th place, and zero between them
+@kernel inbounds = true function _gather_rings!(Z, f, sequence_slots, ring_indices, ring_blocks, nlat)
+    s, c = @index(Global, NTuple)
+    jⁿ = Int(sequence_slots[1, s])
+    i = Int(sequence_slots[2, s])
+    stride = ring_blocks[2, jⁿ] ÷ Int(ring_indices[2, jⁿ])
+    point = i ÷ stride
+    on_ring = point * stride == i
+    north = Int(ring_indices[1, jⁿ]) + point + 1
+    south = Int(ring_indices[1, nlat + 1 - jⁿ]) + point + 1
+    z = Complex(f[ifelse(on_ring, north, 1), c], f[ifelse(on_ring, south, 1), c])
+    Z[sequence_address(ring_blocks, jⁿ, c, i)] = ifelse(on_ring, z, zero(z))
+end
+
+# One thread per point of the northern hemisphere and column: its value and that of the same point of
+# the southern ring, the real and imaginary parts of every (N ÷ n)-th place
+@kernel inbounds = true function _scatter_rings!(f, Z, point_rings, ring_indices, ring_blocks, nlat)
     p, c = @index(Global, NTuple)
-    j = Int(point_rings[p])
-    jⁿ, south = block_position(j, nlat, ring_indices)
-    n = Int(ring_indices[2, j])
-    i = p - 1 - Int(ring_indices[1, j])
-    column = c - 1 + ifelse(south, C, 0)
-    B[block_offsets[1, jⁿ] + column * n + i + 1] = f[p, c]
+    jⁿ = Int(point_rings[p])
+    point = p - 1 - Int(ring_indices[1, jⁿ])
+    stride = ring_blocks[2, jⁿ] ÷ Int(ring_indices[2, jⁿ])
+    z = Z[sequence_address(ring_blocks, jⁿ, c, point * stride)]
+    f[p, c] = real(z)
+    f[Int(ring_indices[1, nlat + 1 - jⁿ]) + point + 1, c] = imag(z)
 end
 
-@kernel inbounds = true function _scatter_rings!(f, B, point_rings, ring_indices, block_offsets, nlat, C)
-    p, c = @index(Global, NTuple)
-    j = Int(point_rings[p])
-    jⁿ, south = block_position(j, nlat, ring_indices)
-    n = Int(ring_indices[2, j])
-    i = p - 1 - Int(ring_indices[1, j])
-    column = c - 1 + ifelse(south, C, 0)
-    f[p, c] = B[block_offsets[1, jⁿ] + column * n + i + 1]
-end
-
-# One thread per (ring, order) of both hemispheres and column: the orders that the ring keeps
-@kernel inbounds = true function _scatter_orders!(F, Z, fourier_rows, ring_indices, block_offsets, nlat, C)
+# One thread per (ring, order) of both hemispheres and column: with Z the transform of north + i south,
+# the transform of the northern ring is (Z(m) + Z̄(-m)) / 2 and that of the southern (Z(m) - Z̄(-m)) / 2i
+@kernel inbounds = true function _scatter_orders!(F, Z, fourier_rows, ring_blocks, nlat)
     R, c = @index(Global, NTuple)
     j = Int(fourier_rows[1, R])
     m = Int(fourier_rows[2, R])
-    jⁿ, south = block_position(j, nlat, ring_indices)
-    nfreq = Int(ring_indices[2, j]) ÷ 2 + 1
-    column = c - 1 + ifelse(south, C, 0)
-    F[R, c] = Z[block_offsets[2, jⁿ] + column * nfreq + m + 1]
+    south = j > nlat ÷ 2
+    jⁿ = ifelse(south, nlat + 1 - j, j)
+    N = ring_blocks[2, jⁿ]
+    z⁺ = Z[sequence_address(ring_blocks, jⁿ, c, m)]
+    z⁻ = conj(Z[sequence_address(ring_blocks, jⁿ, c, ifelse(m == 0, 0, N - m))])
+    Δ = z⁺ - z⁻
+    F[R, c] = ifelse(south, Complex(imag(Δ), -real(Δ)), z⁺ + z⁻) / 2
 end
 
-# One thread per order of a ring length and column, for its two rings: the coefficients of the
-# complex-to-real transform, which sums both signs of an order, from those of the Fourier sum of the
-# synthesis, which carry the weight 2 of the orders that are neither the mean nor the Nyquist order
-@kernel inbounds = true function _gather_orders!(Z, g, order_indices, ring_indices, block_offsets, nlat, C)
-    q, c = @index(Global, NTuple)
-    jⁿ = Int(order_indices[1, q])
-    m = Int(order_indices[2, q])
+# One thread per place of the sequences and column: the coefficients of the two rings of a ring length
+# for the inverse transform of length N, which sums the orders of both signs. Those of the Fourier sum of
+# the synthesis carry the weight 2 of the orders that are neither the mean nor the Nyquist order of the
+# ring; the order -m takes the conjugate, and the orders that the ring does not keep are zero
+@kernel inbounds = true function _gather_orders!(Z, g, sequence_slots, ring_indices, ring_blocks, nlat)
+    s, c = @index(Global, NTuple)
+    jⁿ = Int(sequence_slots[1, s])
+    μ = Int(sequence_slots[2, s])
+    N = ring_blocks[2, jⁿ]
     n = Int(ring_indices[2, jⁿ])
-    nfreq = n ÷ 2 + 1
+    negative = 2μ > N
+    m = ifelse(negative, N - μ, μ)
     kept = m < ring_indices[4, jⁿ]
-    unpaired = (m == 0) | (2m == n)
-    for hemisphere in 0:1
-        j = ifelse(hemisphere == 0, jⁿ, nlat + 1 - jⁿ)
-        row = ifelse(kept, Int(ring_indices[3, j]) + m + 1, 1)
-        z = g[row, c]
-        z = ifelse(unpaired, Complex(real(z), zero(real(z))), z / 2)
-        column = c - 1 + hemisphere * C
-        Z[block_offsets[2, jⁿ] + column * nfreq + m + 1] = ifelse(kept, z, zero(z))
-    end
+    zⁿ = g[ifelse(kept, Int(ring_indices[3, jⁿ]) + m + 1, 1), c]
+    zˢ = g[ifelse(kept, Int(ring_indices[3, nlat + 1 - jⁿ]) + m + 1, 1), c]
+    # The mean is alone; the Nyquist order of the ring is real, alone where it is that of the plan too
+    real_order = (m == 0) | (2m == n)
+    weight = ifelse((m == 0) | (2m == N), one(real(zⁿ)), one(real(zⁿ)) / 2)
+    zⁿ = ifelse(real_order, Complex(real(zⁿ), zero(real(zⁿ))), ifelse(negative, conj(zⁿ), zⁿ)) * weight
+    zˢ = ifelse(real_order, Complex(real(zˢ), zero(real(zˢ))), ifelse(negative, conj(zˢ), zˢ)) * weight
+    z = Complex(real(zⁿ) - imag(zˢ), imag(zⁿ) + real(zˢ))
+    Z[sequence_address(ring_blocks, jⁿ, c, μ)] = ifelse(kept, z, zero(z))
 end
 
 function fourier_analysis!(F, f, T, plans::FourierPlans, arch, ncolumns)
     nlat = 2T.nlat_half
-    launch_transform_kernel!(arch, _gather_rings!, (T.npoints, ncolumns),
-                             plans.real, f, T.point_rings, T.ring_indices, plans.block_offsets, nlat, plans.columns)
-    for j in 1:T.nlat_half
-        SpeedyWeather.LinearAlgebra.mul!(plans.complex_blocks[j], plans.forward[j], plans.real_blocks[j])
+    launch_transform_kernel!(arch, _gather_rings!, (size(plans.sequence_slots, 2), ncolumns),
+                             plans.input, f, plans.sequence_slots, T.ring_indices, plans.ring_blocks, nlat)
+    for h in eachindex(plans.forward)
+        SpeedyWeather.LinearAlgebra.mul!(plans.output_blocks[h], plans.forward[h], plans.input_blocks[h])
     end
     launch_transform_kernel!(arch, _scatter_orders!, (2T.nrows, ncolumns),
-                             F, plans.complex, T.fourier_rows, T.ring_indices, plans.block_offsets, nlat, plans.columns)
+                             F, plans.output, T.fourier_rows, plans.ring_blocks, nlat)
     return nothing
 end
 
@@ -567,13 +605,13 @@ end
 
 function fourier_synthesis!(f, F, T, plans::FourierPlans, arch, ncolumns)
     nlat = 2T.nlat_half
-    launch_transform_kernel!(arch, _gather_orders!, (size(plans.order_indices, 2), ncolumns),
-                             plans.complex, F, plans.order_indices, T.ring_indices, plans.block_offsets, nlat, plans.columns)
-    for j in 1:T.nlat_half
-        SpeedyWeather.LinearAlgebra.mul!(plans.real_blocks[j], plans.backward[j], plans.complex_blocks[j])
+    launch_transform_kernel!(arch, _gather_orders!, (size(plans.sequence_slots, 2), ncolumns),
+                             plans.input, F, plans.sequence_slots, T.ring_indices, plans.ring_blocks, nlat)
+    for h in eachindex(plans.backward)
+        SpeedyWeather.LinearAlgebra.mul!(plans.output_blocks[h], plans.backward[h], plans.input_blocks[h])
     end
-    launch_transform_kernel!(arch, _scatter_rings!, (T.npoints, ncolumns),
-                             f, plans.real, T.point_rings, T.ring_indices, plans.block_offsets, nlat, plans.columns)
+    launch_transform_kernel!(arch, _scatter_rings!, (T.npoints ÷ 2, ncolumns),
+                             f, plans.output, T.point_rings, T.ring_indices, plans.ring_blocks, nlat)
     return nothing
 end
 
