@@ -643,9 +643,13 @@ end
 
 # `_add_expansion_work!` of `HydrostaticEquations` with the horizontal advection of the Exner
 # function from its spectral gradient: ρ DΠ/Dt = ρ (∂ₜΠ + 𝐕·∇Π) + [ρw⁺ (Πᶠ⁺ - Π) + ρw⁻ (Π - Πᶠ⁻)] / Δz
+# The gradient of the Exner function at a cell: from the pair of its components on the grid
+@inline exner_gradient(i, k, ∇Π::Tuple) = @inbounds (∇Π[1][i, k], ∇Π[2][i, k])
+
 @kernel function _add_spectral_expansion_work!(Gρθ, grid, ρ, u, v, ρw, Π, Πᶠ, pᶠ, B, Gpˢ, θ, T, qᵛ, qˡ, qⁱ,
-                                               Πˣ, Πʸ, constants, κ)
+                                               ∇Π, constants, κ)
     i, j, k = @index(Global, NTuple)
+    Πˣ, Πʸ = exner_gradient(i, k, ∇Π)
 
     @inbounds begin
         Δz = Δzᶜᶜᶜ(i, j, k, grid)
@@ -656,7 +660,7 @@ end
         Δp = pᶠ[i, j, k] - pᶠ[i, j, k+1]
         ∂ₜΠ = ((Πᶠ[i, j, k] - Πᵏ) * ∂ₜp⁻ + (Πᵏ - Πᶠ[i, j, k+1]) * ∂ₜp⁺) / Δp
 
-        horizontal = u[i, j, k] * Πˣ[i, k] + v[i, j, k] * Πʸ[i, k]
+        horizontal = u[i, j, k] * Πˣ + v[i, j, k] * Πʸ
         vertical = ρw[i, j, k+1] * (Πᶠ[i, j, k+1] - Πᵏ) + ρw[i, j, k] * (Πᵏ - Πᶠ[i, j, k])
         ρ_DΠDt = ρ[i, j, k] * (∂ₜΠ + horizontal) + vertical / Δz
 
@@ -699,7 +703,7 @@ function add_moist_spectral_tendencies!(model, transform)
             Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux,
             dynamics.exner_function, dynamics.interface_exner_function, dynamics.moisture.interface_pressure,
             dynamics.surface_pressure_coefficient, Gⁿ.pˢ, θ, model.temperature, water.qᵛ, water.qˡ, water.qⁱ,
-            grid_data(G.Πˣ), grid_data(G.Πʸ), constants, κ)
+            (grid_data(G.Πˣ), grid_data(G.Πʸ)), constants, κ)
 
     # As `MoistHydrostaticModel`: a time stepper that transports the scalars itself takes the
     # transport out of their tendencies, then the microphysics of the stages
@@ -783,8 +787,9 @@ function update_damping!(op, Δt)
 end
 
 # θ = ρθ / ρ, and ρθ = θ ρ, with the layer density ρ = (ΔA + ΔB pˢ) / (g Δz) of the surface pressure pˢ
-@inline layer_pressure_thickness(i, j, k, A, B, pˢ) =
-    @inbounds (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ[i, j, 1]
+@inline layer_pressure_thickness(i, j, k, A, B, pˢ) = layer_pressure_thickness(i, j, k, A, B, @inbounds pˢ[i, j, 1])
+@inline layer_pressure_thickness(i, j, k, A, B, pˢ::Number) =
+    @inbounds (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ
 
 @kernel function _divide_by_layer_density!(θ, grid, ρθ, A, B, pˢ, g)
     i, j, k = @index(Global, NTuple)
