@@ -2722,8 +2722,24 @@ implicit_advection_substep!(model, substepper, advection, Δτ) = nothing
 
 function implicit_advection_substep!(model, substepper, advection::AdaptiveImplicitVerticalAdvection, Δτ)
     ρθ′ = substepper.density_potential_temperature_predictor
+    ρ′ = substepper.density_predictor
+    θᴸ = substepper.linearization_potential_temperature
+    grid = model.grid
+    arch = architecture(grid)
+
+    # The withheld transport acts on the potential-temperature part of (ρθ)′ only. Its mass part
+    # θᴸ ρ′ is already carried by the acoustic mass flux, and ρ′ takes no implicit transport, so
+    # solving for the whole (ρθ)′ would move θᴸ ρ′ a second time and spoil θ = ρθ / ρᵈ even in a
+    # uniform-θ atmosphere, by an amount that grows with the implicit Courant number.
+    launch!(arch, grid, :xyz, _add_scaled_density!, ρθ′, θᴸ, ρ′, -1)
     solve!(ρθ′, substepper.implicit_advection_solver, ρθ′)
+    launch!(arch, grid, :xyz, _add_scaled_density!, ρθ′, θᴸ, ρ′, +1)
     return nothing
+end
+
+@kernel function _add_scaled_density!(ρθ′, θᴸ, ρ′, sign)
+    i, j, k = @index(Global, NTuple)
+    @inbounds ρθ′[i, j, k] += sign * θᴸ[i, j, k] * ρ′[i, j, k]
 end
 
 # The (ρθ)′ implicit-advection system is the same on every substep of a stage — its coefficients depend only on
