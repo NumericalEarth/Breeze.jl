@@ -1296,7 +1296,10 @@ end
         u = [20 * cosd(φ[i]) * σᶜ[k] + 3 * sind(3λ[i]) * cosd(φ[i])^2 for i in 1:M, _ in 1:1, k in 1:4]
         # The tracers of dry air are in the passes of the mass flux: one uniform per unit mass, one not
         d = [1 + cosd(φ[i]) * sind(2λ[i]) / 2 + σᶜ[k] for i in 1:M, _ in 1:1, k in 1:4]
-        set!(model; u, v = 0, θ, c = 1, d)
+        set!(model; u, v = 0, θ)
+        ρ = interior(model.dynamics.density)
+        interior(model.tracers.c) .= ρ
+        interior(model.tracers.d) .= ρ .* d
         for _ in 1:3
             time_step!(model, 600)
         end
