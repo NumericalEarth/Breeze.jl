@@ -284,6 +284,70 @@ end
 end
 
 #####
+##### What the dry air carries
+#####
+##### The fill moves water between cells at fixed masses of the layers: dry air takes the place of the
+##### water, the other way. The densities that are carried per unit of dry air (the moments of the
+##### microphysics that are not masses of water, and the tracers) go with it. A cell whose water the fill
+##### has raised by δ has lost the dry air δ, with ρc / ρᵈ of the cell; a cell whose water it has lowered
+##### has gained dry air, with the mean of what the others lost (the transfers of the fill are not kept
+##### pair by pair). The mass of each density is kept, and a density that is uniform per unit of dry
+##### air stays so.
+#####
+
+@kernel function _total_water!(total, ρqˣ)
+    i, j, k = @index(Global, NTuple)
+    @inbounds total[i, k] = water_sum(i, j, k, ρqˣ)
+end
+
+# The mass of ρc that the dry air leaving the cell takes (zero where the cell has gained dry air), and
+# the mass of that dry air. ρᵈ is that of the cell before the fill, with the layer density of the
+# surface pressure.
+@kernel function _mass_taken_with_dry_air!(taken, dry, grid, ρc, ρqˣ, total⁻, A, B, pˢ, g)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        V = cell_volume(i, j, k, grid)
+        δ = water_sum(i, j, k, ρqˣ) - total⁻[i, k]
+        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δzᶜᶜᶜ(i, j, k, grid)) - total⁻[i, k]
+        lost = δ > 0
+        taken[i, k] = ifelse(lost, V * δ * ρc[i, j, k] / ρᵈ, zero(δ))
+        dry[i, k] = ifelse(lost, V * δ, zero(δ))
+    end
+end
+
+@kernel function _carry_with_dry_air!(ρc, grid, ρqˣ, total⁻, taken, mean)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        δ = water_sum(i, j, k, ρqˣ) - total⁻[i, k]
+        V = cell_volume(i, j, k, grid)
+        ρc[i, j, k] += ifelse(δ > 0, - taken[i, k] / V, ifelse(δ < 0, - mean * δ, zero(δ)))
+    end
+end
+
+# The densities that the dry air carries (see `projected_dry_air_densities`)
+function dry_air_carried_densities(model)
+    prognostic = Oceananigans.prognostic_fields(model)
+    names = filter(name -> name ∉ water_mass_names(model), transported_scalar_names(model))
+    return map(name -> prognostic[name], names)
+end
+
+function carry_with_dry_air!(model, densities, water, total⁻, taken, dry)
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    g = model.thermodynamic_constants.gravitational_acceleration
+    for ρc in densities
+        launch!(arch, grid, :xyz, _mass_taken_with_dry_air!, taken, dry, grid, ρc, water, total⁻, dynamics.pressure_coefficient,
+                dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
+        moved = sum(dry)
+        moved > 0 || continue
+        mean = convert(eltype(grid), sum(taken) / moved)
+        launch!(arch, grid, :xyz, _carry_with_dry_air!, ρc, grid, water, total⁻, taken, mean)
+    end
+    return nothing
+end
+
+#####
 ##### The fill
 #####
 
@@ -318,6 +382,13 @@ function fill_negative_water!(model::MoistSpectralHydrostaticModel)
     Λ = WATER_FILL[] === :mass ? nothing : grid_data(G.D)
     scratch = (; positive = grid_data(G.Eˣ), negative = grid_data(G.Eʸ), content = grid_data(G.Fθ))
 
+    # What the dry air carries follows it: the water before the first fill, in scratch that is free
+    # until the projection
+    carried = dry_air_carried_densities(model)
+    water = map(name -> prognostic[name], water_mass_names(model))
+    total⁻ = grid_data(G.Πˣ)
+    filled = false
+
     diagnostics.steps += 1
 
     for (n, name) in enumerate(water_mass_names(model))
@@ -334,6 +405,11 @@ function fill_negative_water!(model::MoistSpectralHydrostaticModel)
         end
 
         has_negative_water!(scratch.negative, ρq) || continue
+
+        if !filled && !isempty(carried)
+            launch!(arch, grid, :xyz, _total_water!, total⁻, water)
+        end
+        filled = true
 
         WATER_FILL[] === :content && compute_water_density_content!(grid_columns(G.D), model, n)
         WATER_FILL[] === :buoyancy && compute_water_density_buoyancy_content!(grid_columns(G.D), model.formulation, model.microphysics, model, n)
@@ -363,6 +439,8 @@ function fill_negative_water!(model::MoistSpectralHydrostaticModel)
         launch!(arch, grid, :xyz, _scale_water!, ρq, ρχ, Λ, kept, Λ̄)
         @debug "The pairwise fill left negative $name: scaled all of it" kept
     end
+
+    filled && !isempty(carried) && carry_with_dry_air!(model, carried, water, total⁻, grid_data(G.Πʸ), grid_data(G.Eʸ))
 
     return nothing
 end

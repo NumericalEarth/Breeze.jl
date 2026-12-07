@@ -1341,6 +1341,61 @@ end
     return cᵖᵈ * Tᵈ * U
 end
 
+# The densities of `scaled` (`column_mass_densities`) that are not masses of water `ρqˣ`, which come
+# first in it: the other moments of the microphysics and the tracers
+@inline passive_column_densities(scaled::Tuple, ::Tuple{}) = scaled
+@inline passive_column_densities(scaled::Tuple, ρqˣ::Tuple) = passive_column_densities(Base.tail(scaled), Base.tail(ρqˣ))
+
+# The weight of the water through the lower face of layer `k`, `scale` times the register `R`: nothing
+# through the model top
+@inline function water_through_face(i, j, k, grid, R, scale)
+    Nz = size(grid, 3)
+    return @inbounds ifelse(k > Nz, zero(scale), scale * R[i, j, min(k, Nz)])
+end
+
+# The density of the dry air of layer `k` before the water moved, with `ρqˣ` the water after it
+@inline function dry_air_density_before(i, j, k, grid, ρ, ρqˣ, R, scale, g)
+    δW = water_through_face(i, j, k + 1, grid, R, scale) - water_through_face(i, j, k, grid, R, scale)
+    return @inbounds ρ[i, j, k] - sum_at(i, j, k, ρqˣ) + δW / (g * Δzᶜᶜᶜ(i, j, k, grid))
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Carry the passive densities of column `(i, j)` (`passive`: the moments of the microphysics that are
+not masses of water, and the tracers) with the dry air that takes the place of the water between the
+layers (`relabelled_dry_air`), when water of weight `scale * R[i, j, k]` has crossed the lower face
+of every layer `k` and the surface pressure is about to lose the weight of what crossed the ground
+(`change_column_surface_pressure!`, which then keeps the mass of every density in each layer).
+The dry air `U` through a face carries `U c / ρᵈ` of the layer it leaves, with `ρᵈ` the density of
+its dry air before the water moved: without it the layers would exchange dry air but not what it
+holds, and a tracer that is uniform per unit of dry air would not stay so where water falls. `ρqˣ`
+is the water after it moved, `ρ` the density of the coordinate before the change of the surface
+pressure. Nothing changes where no water moved.
+"""
+@inline carry_with_relabelled_dry_air!(i, j, grid, ::Tuple{}, ρ, ρqˣ, B, R, scale, g) = nothing
+
+@inline function carry_with_relabelled_dry_air!(i, j, grid, passive::Tuple, ρ, ρqˣ, B, R, scale, g)
+    Nz = size(grid, 3)
+    ρc = first(passive)
+
+    @inbounds begin
+        P = water_through_face(i, j, 1, grid, R, scale)
+        𝒞⁺ = zero(P)  # through the upper face of the layer, upward: nothing through the model top
+
+        for k in Nz:-1:1
+            U = relabelled_dry_air(i, j, k, grid, B, water_through_face(i, j, k, grid, R, scale), P)
+            donor = ifelse(U > 0, max(k - 1, 1), k)
+            𝒞⁻ = U * ρc[i, j, donor] / dry_air_density_before(i, j, donor, grid, ρ, ρqˣ, R, scale, g)
+            δ = 𝒞⁻ - 𝒞⁺
+            ρc[i, j, k] = ifelse(δ == 0, ρc[i, j, k], ρc[i, j, k] + δ / (g * Δzᶜᶜᶜ(i, j, k, grid)))
+            𝒞⁺ = 𝒞⁻
+        end
+    end
+
+    return carry_with_relabelled_dry_air!(i, j, grid, Base.tail(passive), ρ, ρqˣ, B, R, scale, g)
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -1491,6 +1546,9 @@ end
 
             inflow = outflow
         end
+
+        # The dry air that takes the place of the rain carries the tracers of the layer it leaves
+        carry_with_relabelled_dry_air!(i, j, grid, passive_column_densities(scaled, ρqˣ), ρ, ρqˣ, B, column_enthalpy, one(g), g)
 
         # The enthalpy of every layer per unit of the coordinate: what it was, with what the rain
         # and the dry air that takes its place carry through the two faces of the layer
@@ -1725,6 +1783,17 @@ end
         enthalpy_outflow = zero(grid)
         frozen = zero(grid)          # Pⁱ Δt
 
+        # The condensate removed from a layer and above it has crossed the lower face of the layer
+        # (`column_enthalpy` holds its weight until the enthalpies are formed), and the dry air that
+        # takes its place carries the tracers of the layer it leaves
+        through = zero(grid)
+        for k in Nz:-1:1
+            through += g * Δzᶜᶜᶜ(i, j, k, grid) * Δt * removed.total[i, j, k]
+            column_enthalpy[i, j, k] = through
+        end
+        carry_with_relabelled_dry_air!(i, j, grid, passive_column_densities(scaled, ρqˣ), ρ, ρqˣ,
+                                       dynamics.surface_pressure_coefficient, column_enthalpy, one(g), g)
+
         for k in 1:Nz
             Δz = Δzᶜᶜᶜ(i, j, k, grid)
             ρc = Δt * removed.total[i, j, k]
@@ -1786,6 +1855,9 @@ end
         𝒬⁺ = zero(grid)
         𝒟⁺ = zero(grid)  # the enthalpy of the dry air that takes the place of the water, upward
         𝒲ˢ = fallout.water_flux[i, j, 1]
+
+        # The dry air that takes the place of the water carries the tracers of the layer it leaves
+        carry_with_relabelled_dry_air!(i, j, grid, passive_column_densities(scaled, ρqˣ), ρ, ρqˣ, B, fallout.water_flux, g * Δt, g)
 
         for k in Nz:-1:1
             Δz = Δzᶜᶜᶜ(i, j, k, grid)

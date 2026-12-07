@@ -359,6 +359,64 @@ end
     end
 end
 
+# What the dry air holds stays with it where water falls. In a cloudy flow that rains, tracers that are
+# uniform per unit of dry air stay uniform: the water that falls between the layers and through the ground
+# is replaced by dry air, which carries the tracers of the layer it leaves; the projection of the surface
+# pressure adds or takes dry air with what it holds; and so does the fill of negative water. The mass of a
+# tracer that is not uniform is kept.
+@testset "Uniform tracers of dry air in a flow that rains [$timestepper]" for timestepper in (:ExponentialMultirateInfinitesimalStep,)
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    HE = Breeze.HydrostaticEquations
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
+        cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
+
+    pᵗ = 200
+    σ = collect(σ_faces)
+    z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
+    pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, microphysics, timestepper, tracers = (:c, :d, :e),
+                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+    dynamics = model.dynamics
+    ρ = dynamics.density
+
+    # A zonal flow with waves, and water that condenses and rains
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    λ = reshape([pressure_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([pressure_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+    u = 20 .* cosd.(φ) .* ones(1, 1, Nz) .+ 3 .* sind.(3 .* λ) .* cosd.(φ) .^ 2
+    set!(model; u, v = 0, θ = T ./ Π, qᵗ = 2e-2 .* (p ./ 1e5) .^ 2 .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2))
+
+    dry_air() = interior(ρ) .- sum(interior(ρq) for ρq in HE.water_densities(model))
+    Δσ = reshape(σ[1:end-1] .- σ[2:end], 1, 1, Nz)
+    mass(ρc) = sum(ρc ./ interior(ρ) .* Δσ .* (interior(dynamics.surface_pressure) .- pᵗ) .* area)
+
+    # Two tracers that are uniform per unit of dry air, and one that is not
+    c₀, d₀ = 1e-3, 7
+    interior(model.tracers.c) .= c₀ .* dry_air()
+    interior(model.tracers.d) .= d₀ .* dry_air()
+    interior(model.tracers.e) .= dry_air() .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2) .* sqrt.(p ./ 1e5)
+    Oceananigans.TimeSteppers.update_state!(model)
+    E₀ = mass(interior(model.tracers.e))
+    D₀ = mass(dry_air())
+
+    for _ in 1:100
+        time_step!(model, 600)
+    end
+
+    # It has rained, and the water is not uniform
+    @test maximum(interior(dynamics.moisture.ledger.surface_rain)) > 1
+    @test maximum(abs, interior(model.tracers.c) ./ interior(ρ) ./ c₀ .- 1) > 1e-3
+
+    @test maximum(abs, interior(model.tracers.c) ./ dry_air() ./ c₀ .- 1) < 1e-12
+    @test maximum(abs, interior(model.tracers.d) ./ dry_air() ./ d₀ .- 1) < 1e-12
+    @test abs(mass(interior(model.tracers.e)) / E₀ - 1) < 1e-12
+    @test abs(mass(dry_air()) / D₀ - 1) < 1e-12
+end
+
 # Rung M5 with the mixed-phase scheme: composition is not heat. Rain and snow fall through an isothermal
 # atmosphere at rest, with the sedimentation of the stages alone (no source). The water that leaves a layer
 # carries its enthalpy at the temperature of the layer, and so does the dry air that takes its place between
@@ -430,8 +488,11 @@ end
         @test maximum(abs, interior(model.velocities.v)) < 1e-3
         @test maximum(abs, (1e5 .- interior(pˢ)) .- g .* surface_water) < 1e-6
         @test (maximum(interior(pˢ)) - minimum(interior(pˢ))) / 1e5 < 5e-5
-        # The tracer keeps its mass per unit area where the surface pressure has dropped
-        @test maximum(abs, interior(model.tracers.c) ./ interior(ρ) .* (interior(pˢ) .- 200) ./ (1e5 - 200) .- 1) < 1e-9
+        # The tracer follows the dry air that takes the place of the water between the layers, and keeps its
+        # mass per unit area in the column where the surface pressure has dropped
+        Δσ = reshape(σ_faces[1:end-1] .- σ_faces[2:end], 1, 1, Nz)
+        column_tracer = sum(interior(model.tracers.c) ./ interior(ρ) .* Δσ, dims = 3) .* (interior(pˢ) .- 200) ./ (1e5 - 200)
+        @test maximum(abs, column_tracer .- 1) < 1e-9
     finally
         BreezeSpeedyWeatherExt.STAGE_MICROPHYSICS[] = default
     end

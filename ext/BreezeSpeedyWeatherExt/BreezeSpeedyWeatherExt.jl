@@ -752,6 +752,58 @@ function projected_mass_densities(model)
     return map(name -> prognostic[name], transported_scalar_names(model))
 end
 
+# Of those, the masses of water, and the densities that are carried per unit of dry air (the other
+# moments of the microphysics and the tracers). The projection changes the mass of a layer without a
+# flux, at fixed masses of water: what it adds or takes is dry air, and what the dry air holds per
+# unit mass stays. A density carried by the dry air therefore follows the mass of the dry air of its
+# layer, and one that is uniform per unit of dry air stays so where precipitation has left the last
+# degree in the surface pressure. Without water the dry air is the mass of the layer, and its
+# densities are kept as the water is.
+projected_water_densities(model) = ()
+projected_dry_air_densities(model) = ()
+
+function projected_water_densities(model::MoistSpectralHydrostaticModel)
+    PROJECTION_KEEPS_WATER_MASS[] || return ()
+    prognostic = Oceananigans.prognostic_fields(model)
+    return map(name -> prognostic[name], water_mass_names(model))
+end
+
+function projected_dry_air_densities(model::MoistSpectralHydrostaticModel)
+    PROJECTION_KEEPS_WATER_MASS[] || return ()
+    prognostic = Oceananigans.prognostic_fields(model)
+    names = filter(name -> name ∉ water_mass_names(model), transported_scalar_names(model))
+    return map(name -> prognostic[name], names)
+end
+
+@inline water_sum(i, j, k, ::Tuple{}) = false
+@inline water_sum(i, j, k, ρqˣ::Tuple) = @inbounds first(ρqˣ)[i, j, k] + water_sum(i, j, k, Base.tail(ρqˣ))
+
+# ρc follows the dry air of its layer: ρᵈ = ρ - Σ ρqˣ with the layer density ρ = Δp / (g Δz) of the
+# surface pressure, before and after the projection (the masses of the water are kept: `ρqˣ` is the
+# water before the projection). With
+# `rediagnosed`, `update_state!` will carry ρc at a fixed specific value to the density of the new
+# surface pressure (a pressure-level grid): the factor Δp⁻ / Δp is taken here.
+@kernel function _follow_dry_air!(ρc, grid, ρqˣ, A, B, pˢ, pˢ⁻, g, rediagnosed)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        Δp⁻ = (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ⁻[i, 1]
+        Δp = layer_pressure_thickness(i, j, k, A, B, pˢ)
+        ρqᵗ = water_sum(i, j, k, ρqˣ)
+        gΔz = g * Δzᶜᶜᶜ(i, j, k, grid)
+        dry = (Δp / gΔz - ρqᵗ) / (Δp⁻ / gΔz - ρqᵗ)
+        ρc[i, j, k] *= ifelse(rediagnosed, Δp⁻ / Δp, one(Δp)) * dry
+    end
+end
+
+function follow_dry_air!(grid, densities, water, dynamics, pˢ⁻, g)
+    rediagnosed = grid isa PressureLevelGrid
+    for ρc in densities
+        launch!(grid.architecture, grid, :xyz, _follow_dry_air!, ρc, grid, water,
+                dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure, pˢ⁻, g, rediagnosed)
+    end
+    return nothing
+end
+
 # Internal prototyping switch (not public API): `false` keeps the mass fractions through the projection
 # of the surface pressure instead (on a pressure-level grid)
 const PROJECTION_KEEPS_WATER_MASS = Ref(true)
@@ -854,10 +906,18 @@ function spectral_projection!(model, Δt)
     # changes it only where the column physics has changed the mass of a column on the grid, and then
     # the water and the tracers keep their masses per unit area.
     mass_densities = projected_mass_densities(model)
+    dry_air_densities = projected_dry_air_densities(model)
+    water = projected_water_densities(model)
     pˢ⁻ = view(grid_data(G.Fq), :, 1:1)
     (isempty(mass_densities) && !buoyancy) || (pˢ⁻ .= surface(pˢ))
     HydrostaticEquations.project_surface_pressure!(op, dynamics)
-    isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
+    if isempty(dry_air_densities)
+        isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
+    else
+        # What the dry air carries first: it reads the water before the water is scaled
+        follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
+        keep_layer_masses!(grid, water, dynamics, pˢ⁻)
+    end
 
     if buoyancy
         # The density potential temperature, damped; the thermodynamic variable follows at fixed water,
