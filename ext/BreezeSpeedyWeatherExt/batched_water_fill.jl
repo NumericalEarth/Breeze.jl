@@ -265,7 +265,8 @@ function water_fill_scratch(op::BatchedOperator)
     (; grid, derivatives) = op.transform.scratch
     layers(a, n) = (; data = view(a, :, (n-1)*Nz+1:n*Nz))
     return (; U = layers(grid, 1), V = layers(grid, 2), ζ = layers(grid, 3), D = layers(grid, 4),
-              Eˣ = layers(derivatives, 1), Eʸ = layers(derivatives, 2), Fθ = layers(derivatives, 3))
+              Eˣ = layers(derivatives, 1), Eʸ = layers(derivatives, 2), Fθ = layers(derivatives, 3),
+              Πˣ = layers(derivatives, 4), Πʸ = layers(derivatives, 5))
 end
 
 function fill_negative_water!(model, T::BatchedSpectralTransform)
@@ -283,13 +284,22 @@ function fill_negative_water!(model, T::BatchedSpectralTransform)
     N, _, Nz = size(grid)
     nw = length(densities)
 
-    ensure_columns!(T, 2nw * Nz + 4nw)
+    # What the dry air carries follows it (`carry_with_dry_air!` of `water_fill.jl`): the water before the
+    # fill, the mass taken with the dry air and that dry air are three more groups of columns. Without a
+    # fill no dry air moves, and nothing is carried.
+    carried = dry_air_carried_densities(model)
+    ncarry = isempty(carried) ? 0 : 3Nz
+
+    ensure_columns!(T, 2nw * Nz + max(4nw, ncarry))
     Λ = reshape(view(T.scratch.grid, :, 1:nw*Nz), N, Nz, nw)
     available = reshape(view(T.scratch.grid, :, nw*Nz+1:2nw*Nz), N, Nz, nw)
     lowest = view(T.scratch.grid, :, 2nw*Nz+1:2nw*Nz+nw)
     masses = view(T.scratch.grid, :, 2nw*Nz+nw+1:2nw*Nz+4nw)
     request = reshape(view(T.scratch.derivatives, :, 1:nw*Nz), N, Nz, nw)
     requested = reshape(view(T.scratch.derivatives, :, nw*Nz+1:2nw*Nz), N, Nz, nw)
+
+    carry(n) = view(T.scratch.derivatives, :, (2nw+n-1)*Nz+1:(2nw+n)*Nz)
+    isempty(carried) || launch!(arch, grid, :xyz, _total_water!, carry(1), densities)
 
     op.water_fill.diagnostics.steps += 1
 
@@ -314,6 +324,8 @@ function fill_negative_water!(model, T::BatchedSpectralTransform)
     size(scratch.water_fill_scalings, 2) == nw ||
         (scratch.water_fill_scalings = fill!(similar(scratch.water_fill_scalings, 1, nw), 0))
     scratch.water_fill_scalings .+= scaled
+
+    isempty(carried) || carry_with_dry_air!(model, carried, densities, carry(1), carry(2), carry(3))
 
     return nothing
 end

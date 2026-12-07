@@ -738,12 +738,13 @@ function exponential_stage!(model, ts, fast, op, transform, i, Δt, prognostic, 
     ΔYᵢ = ts.stage_increments[i]
     for name in names
         Y = parent(ΔYᵢ[name])
-        Y .= (Δt * β[i, 1]) .* parent(ts.stage_tendencies[1][name])
+        FT = eltype(Y) # the coefficients enter the broadcasts in the float type of the fields
+        Y .= convert(FT, Δt * β[i, 1]) .* parent(ts.stage_tendencies[1][name])
         for j in 2:i
-            Y .+= (Δt * β[i, j]) .* parent(ts.stage_tendencies[j][name])
+            Y .+= convert(FT, Δt * β[i, j]) .* parent(ts.stage_tendencies[j][name])
         end
         for j in 1:i-1
-            Y .+= (α[i, j] + γ[i, j]) .* parent(ts.stage_increments[j][name])
+            Y .+= convert(FT, α[i, j] + γ[i, j]) .* parent(ts.stage_increments[j][name])
         end
     end
 

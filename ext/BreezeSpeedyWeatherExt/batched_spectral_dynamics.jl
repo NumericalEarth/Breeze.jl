@@ -444,7 +444,17 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     else
         launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.scratch.grid, T.coslat⁻¹, A, B, g)
     end
-    isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
+
+    # What the dry air carries follows the dry air of its layer, from the water before it is scaled
+    # (`follow_dry_air!`, as the projection field by field)
+    dry_air_densities = projected_dry_air_densities(model)
+    if isempty(dry_air_densities)
+        isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
+    else
+        water = projected_water_densities(model)
+        follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
+        keep_layer_masses!(grid, water, dynamics, pˢ⁻)
+    end
 
     return nothing
 end
