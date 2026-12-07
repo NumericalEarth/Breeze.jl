@@ -452,10 +452,13 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
                              T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, T.radius)
     synthesis!(T.grid, T.spectral, T, arch, 3Nz + 1)
 
-    # The water and the tracers of moist air keep their masses per unit area where the projection has
-    # changed the surface pressure (`keep_layer_masses!`): pˢ⁻ is free until the next derivatives
+    # The water of moist air keeps its masses per unit area where the projection has changed the surface
+    # pressure (`keep_layer_masses!`), and what the dry air carries follows the dry air of its layer
+    # (`follow_dry_air!`), as field by field: pˢ⁻ is free until the next derivatives
     pˢ⁻ = view(T.derivatives, :, 1:1)
     mass_densities = projected_mass_densities(model)
+    dry_air_densities = projected_dry_air_densities(model)
+    water = projected_water_densities(model)
     if buoyancy
         content = convert(eltype(grid), !isempty(mass_densities))
         launch!(arch, grid, :xy, _unpack_filtered_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid,
@@ -463,7 +466,13 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     else
         launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid, T.coslat⁻¹, A, B, g)
     end
-    isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
+    if isempty(dry_air_densities)
+        isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
+    else
+        # What the dry air carries first: it reads the water before the water is scaled
+        follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
+        keep_layer_masses!(grid, water, dynamics, pˢ⁻)
+    end
 
     return nothing
 end

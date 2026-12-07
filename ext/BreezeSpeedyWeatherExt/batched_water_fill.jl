@@ -277,7 +277,12 @@ function fill_negative_water!(model, T::BatchedSpectralTransform)
     N, _, Nz = size(grid)
     nw = length(densities)
 
-    ensure_columns!(T, 2nw * Nz + 4nw)
+    # What the dry air carries follows it (`carry_with_dry_air!` of `water_fill.jl`): the water before
+    # the fill, and the scratch of the masses that the dry air takes, after that of the fill
+    carried = dry_air_carried_densities(model)
+    nc = isempty(carried) ? 0 : 3
+
+    ensure_columns!(T, 2nw * Nz + 4nw + nc * Nz)
     Λ = reshape(view(T.grid, :, 1:nw*Nz), N, Nz, nw)
     available = reshape(view(T.grid, :, nw*Nz+1:2nw*Nz), N, Nz, nw)
     lowest = view(T.grid, :, 2nw*Nz+1:2nw*Nz+nw)
@@ -286,6 +291,14 @@ function fill_negative_water!(model, T::BatchedSpectralTransform)
     requested = reshape(view(T.derivatives, :, nw*Nz+1:2nw*Nz), N, Nz, nw)
 
     op.water_fill.diagnostics.steps += 1
+
+    if !isempty(carried)
+        first_carried = 2nw * Nz + 4nw
+        total⁻ = view(T.grid, :, first_carried+1:first_carried+Nz)
+        taken = view(T.grid, :, first_carried+Nz+1:first_carried+2Nz)
+        dry = view(T.grid, :, first_carried+2Nz+1:first_carried+3Nz)
+        launch!(arch, grid, :xyz, _total_water!, total⁻, densities)
+    end
 
     compute_water_contents!(Λ, model, mode)
     launch!(arch, grid, :xy, _fill_all_columns!, lowest, densities, ρχ, grid, Λ)
@@ -307,5 +320,37 @@ function fill_negative_water!(model, T::BatchedSpectralTransform)
     isnothing(T.water_fill_scalings) && (T.water_fill_scalings = fill!(similar(totals, Int32, 1, nw), 0))
     T.water_fill_scalings .+= scaled
 
+    isempty(carried) || carry_with_dry_air_on_device!(model, carried, densities, total⁻, taken, dry)
+
+    return nothing
+end
+
+# `_carry_with_dry_air!` of `water_fill.jl`, with the masses that the dry air has taken left on the
+# device (`moved` and `all_taken` are their 1 × 1 sums): nothing where the fill has moved no water
+@kernel function _carry_with_dry_air_on_device!(ρc, grid, ρqˣ, total⁻, taken, all_taken, moved)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        δ = water_sum(i, j, k, ρqˣ) - total⁻[i, k]
+        V = cell_volume(i, j, k, grid)
+        some = moved[1, 1] > 0
+        mean = all_taken[1, 1] / ifelse(some, moved[1, 1], one(δ))
+        change = ifelse(δ > 0, - taken[i, k] / V, ifelse(δ < 0, - mean * δ, zero(δ)))
+        ρc[i, j, k] += ifelse(some, change, zero(δ))
+    end
+end
+
+# `carry_with_dry_air!` of `water_fill.jl` without a read by the host: the kernels are always launched
+function carry_with_dry_air_on_device!(model, densities, water, total⁻, taken, dry)
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    g = model.thermodynamic_constants.gravitational_acceleration
+    for ρc in densities
+        launch!(arch, grid, :xyz, _mass_taken_with_dry_air!, taken, dry, grid, ρc, water, total⁻, dynamics.pressure_coefficient,
+                dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
+        moved = sum(dry; dims = (1, 2))
+        all_taken = sum(taken; dims = (1, 2))
+        launch!(arch, grid, :xyz, _carry_with_dry_air_on_device!, ρc, grid, water, total⁻, taken, all_taken, moved)
+    end
     return nothing
 end
