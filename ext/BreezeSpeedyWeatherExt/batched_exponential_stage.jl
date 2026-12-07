@@ -340,6 +340,10 @@ function stage_coefficients(tableau, i, Δt, FT)
               d = convert(FT, d[i]), τ = convert(FT, d[i] * Δt), Δt = convert(FT, Δt))
 end
 
+# The batched stage keeps two modal arrays of the scratch of a stage, and has the modal matrices real
+modal_scratch_names(::BatchedSpectralTransform) = (:fG, :X)
+batched_modal_matrices(::BatchedSpectralTransform, matrices) = matrices
+
 function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i, Δt, prognostic, names, scalar_names)
     grid = model.grid
     arch = grid.architecture
