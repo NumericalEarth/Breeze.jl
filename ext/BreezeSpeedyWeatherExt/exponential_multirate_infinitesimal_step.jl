@@ -701,7 +701,7 @@ function exponential_stage!(model, ts, fast, op, transform, i, Δt, prognostic, 
     (; α, β, γ) = tableau
     ρχ_name = thermodynamic_density_name(model.formulation)
     flux_form = FAST_CORRECTION[] === :flux
-    water_names = WATER_CORRECTION[] ? transported_scalar_names(model) : ()
+    carried_names = WATER_CORRECTION[] ? transported_scalar_names(model) : ()
 
     Gᵢ = ts.stage_tendencies[i]
     for name in names
@@ -728,13 +728,14 @@ function exponential_stage!(model, ts, fast, op, transform, i, Δt, prognostic, 
         end
     end
 
-    # The water takes the correction of the mass and of the thermodynamic density: the same
-    # transport, so that its mass fractions follow the continuity that the stage has
+    # Every transported density (the water, the other moments of the microphysics, the tracers) takes
+    # the correction of the mass and of the thermodynamic density: the same transport, so that its
+    # value per unit mass follows the continuity that the stage has
     if flux_form
-        add_flux_form_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, (ρχ_name, water_names...), ρχ_name)
+        add_flux_form_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, (ρχ_name, carried_names...), ρχ_name)
     else
         add_spectral_corrections!(ΔYᵢ, fast, op, ρχ_name)
-        add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, water_names)
+        add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, carried_names)
     end
 
     # The modal pressure of the stage, from the increments it has made: their scalars are those of
