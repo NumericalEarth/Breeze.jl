@@ -114,24 +114,44 @@ The hour angle ``ω`` is zero at solar noon and increases by 15° per hour
 - `longitude`: longitude in degrees (positive East)
 """
 function hour_angle(datetime::AbstractDateTime, longitude)
-    # Get UTC hour as a decimal
-    hour_utc = Dates.hour(datetime) + Dates.minute(datetime) / 60 + Dates.second(datetime) / 3600
-
     # Day of year for equation of time
     doy = day_of_year(datetime)
     eot = equation_of_time(doy)
 
+    return hour_angle(utc_hour(datetime), eot / 60, longitude)
+end
+
+# UTC hour as a decimal
+utc_hour(datetime::AbstractDateTime) = Dates.hour(datetime) + Dates.minute(datetime) / 60 + Dates.second(datetime) / 3600
+
+# The hour angle (radians) from the UTC hour, the equation of time in hours, and the longitude in degrees
+@inline function hour_angle(hour_utc, equation_hours, longitude)
     # Time offset due to longitude (in hours, 15° per hour)
     time_offset = longitude / 15
 
     # True solar time (in hours)
-    solar_time = hour_utc + time_offset + eot / 60
+    solar_time = hour_utc + time_offset + equation_hours
 
     # Hour angle: 0 at solar noon, increases by 15° per hour
     # Convert to radians
-    ω = deg2rad(15 * (solar_time - 12))
+    return deg2rad(15 * (solar_time - 12))
+end
 
-    return ω
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return what the cosine of the solar zenith angle needs of `datetime` alone, in the float type `FT`:
+the sine and the cosine of the solar declination, the UTC hour, and the equation of time in hours.
+They are computed once on the host, in `Float64`; a kernel that takes them and the coordinates of a
+column in `FT` computes in `FT` only (see [`cos_solar_zenith_angle`](@ref)).
+"""
+function solar_date_parameters(FT, datetime::AbstractDateTime)
+    doy = day_of_year(datetime)
+    δ = solar_declination(doy)
+    return (sin_declination = convert(FT, sin(δ)),
+            cos_declination = convert(FT, cos(δ)),
+            utc_hour = convert(FT, utc_hour(datetime)),
+            equation_hours = convert(FT, equation_of_time(doy) / 60))
 end
 
 """
@@ -159,12 +179,16 @@ where:
 A value between -1 and 1. Negative values indicate the sun is below the horizon.
 """
 function cos_solar_zenith_angle(datetime::AbstractDateTime, longitude, latitude)
-    φ = deg2rad(latitude)
-    doy = day_of_year(datetime)
-    δ = solar_declination(doy)
-    ω = hour_angle(datetime, longitude)
+    return cos_solar_zenith_angle(solar_date_parameters(Float64, datetime), longitude, latitude)
+end
 
-    cos_θz = sin(φ) * sin(δ) + cos(φ) * cos(δ) * cos(ω)
+# From the parameters of the date (`solar_date_parameters`): the arithmetic is in their float type and
+# that of the coordinates
+@inline function cos_solar_zenith_angle(date::NamedTuple, longitude, latitude)
+    φ = deg2rad(latitude)
+    ω = hour_angle(date.utc_hour, date.equation_hours, longitude)
+
+    cos_θz = sin(φ) * date.sin_declination + cos(φ) * date.cos_declination * cos(ω)
 
     return cos_θz
 end
