@@ -1166,7 +1166,7 @@ end
     @test T.grid ≈ g.data rtol = 1e-12
 end
 
-# The Fourier stage of high truncations (FFT plans per ring length) against the Fourier sums
+# The Fourier stage of high truncations (complex FFT plans, shared by the ring lengths) against the Fourier sums
 @testset "Batched spectral transform with FFT plans [$ring_grid]" for ring_grid in (:octahedral, :full)
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     default = ext.FOURIER_STAGE[]
@@ -1188,6 +1188,8 @@ end
             ffts = zeros(ComplexF64, T.nharmonics, ncolumns)
             ext.analysis!(ffts, f, T, CPU(), n)
             @test T.fourier_plans isa ext.FourierPlans
+            # A plan transforms the rings of its length and those of that length over a power of two
+            @test length(T.fourier_plans.forward) == (ring_grid == :full ? 1 : 10) < T.nlat_half
             @test !T.fourier_plans_failed
             @test ffts[:, 1:n] ≈ sums[:, 1:n] rtol = 1e-12
             @test all(iszero, ffts[:, n+1:end])
