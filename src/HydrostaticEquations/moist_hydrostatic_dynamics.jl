@@ -729,13 +729,17 @@ end
 
 # An energy source Q changes ρθ at Q / (ĉᵖ Π): the enthalpy of a layer is ρ ĉᵖ Π θ per unit of the
 # coordinate, with ĉᵖ = qᵈ cᵖᵈ + qᵗ cᵖᵛ = cᵖᵈ + qᵗ (cᵖᵛ - cᵖᵈ) and qᵗ the mass fraction of all water.
+# The radiative flux divergence of the model's radiation is one, as in dry air
+# (`hydrostatic_potential_temperature_tendency`).
 # The expansion work is added by `compute_dynamics_tendency!`, once the tendency of the surface
 # pressure that it needs is known.
 @inline function moist_hydrostatic_potential_temperature_tendency(i, j, k, grid, advection, ρ, velocities, ρw, θ, Π, Πᶠ,
                                                                   cᵖᵈ, cᵖᵛ, ρqˣ, hyperdiffusion, ρθ_forcing,
-                                                                  ρE_forcing, clock, model_fields)
+                                                                  ρE_forcing, radiation_flux_divergence_field,
+                                                                  clock, model_fields)
 
-    Q = ρE_forcing(i, j, k, grid, clock, model_fields)
+    Q = ρE_forcing(i, j, k, grid, clock, model_fields) +
+        radiation_flux_divergence(i, j, k, grid, radiation_flux_divergence_field)
     qᵗ = @inbounds sum_at(i, j, k, ρqˣ) / ρ[i, j, k]
     ĉᵖ = cᵖᵈ + qᵗ * (cᵖᵛ - cᵖᵈ)
 
@@ -770,6 +774,7 @@ function AtmosphereModels.compute_thermodynamic_tendency!(model::MoistHydrostati
                dynamics.hyperdiffusion,
                model.forcing.ρθ,
                model.forcing.ρE,
+               radiation_flux_divergence(model.radiation),
                model.clock,
                Oceananigans.fields(model))
 
