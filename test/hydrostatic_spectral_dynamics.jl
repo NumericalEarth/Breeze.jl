@@ -1437,6 +1437,23 @@ end
     end
 end
 
+# The stages of the MIS3C-exponential step do not check the state: the update that ends the step does, and
+# the time stepper checks again after a step that has thrown
+@testset "MIS3C-exponential state validation" begin
+    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, timestepper = :ExponentialMultirateInfinitesimalStep)
+    set!(model; θ = 300)
+    validates_state = Breeze.HydrostaticEquations.validates_state
+    time_step!(model, 600)
+    @test validates_state(model.timestepper)
+
+    # A surface pressure that is not a number: so are the layer masses, through the stages and until
+    # the update of the state that ends the step, which stops the integration
+    fill!(model.dynamics.surface_pressure, NaN)
+    @test_throws DomainError time_step!(model, 600)
+    @test validates_state(model.timestepper)
+end
+
 @testset "Batched spectral transform against SpeedyTransforms [$ring_grid]" for ring_grid in (:octahedral, :full)
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     columns = ext.spectral_columns(21, ring_grid)
@@ -1449,62 +1466,68 @@ end
     f.data .= [sin(i + 0.3k) + 0.1 * cos(7i * k) for i in 1:T.npoints, k in 1:ncolumns]
     s = zeros(spectral_grid.SpectralVariable3D, spectral_grid.spectrum, ncolumns)
     SpeedyWeather.transform!(s, f, S)
-    ext.analysis!(T.spectral, f.data, T, CPU(), ncolumns)
-    @test T.spectral ≈ s.data rtol = 1e-12
+    ext.analysis!(T.scratch.spectral, f.data, T, CPU(), ncolumns)
+    @test T.scratch.spectral ≈ s.data rtol = 1e-12
 
     g = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, ncolumns)
     SpeedyWeather.transform!(g, s, S)
-    ext.synthesis!(T.grid, s.data, T, CPU(), ncolumns)
-    @test T.grid ≈ g.data rtol = 1e-12
+    ext.synthesis!(T.scratch.grid, s.data, T, CPU(), ncolumns)
+    @test T.scratch.grid ≈ g.data rtol = 1e-12
 end
 
 # The Fourier stage of high truncations (complex FFT plans, shared by the ring lengths) against the Fourier sums
 @testset "Batched spectral transform with FFT plans [$ring_grid]" for ring_grid in (:octahedral, :full)
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
-    default = ext.FOURIER_STAGE[]
     ncolumns = 5
     columns = ext.spectral_columns(21, ring_grid)
-    T = ext.BatchedSpectralTransform(CPU(), Float64, columns, ncolumns; radius = 6.371e6)
+    transform(stage) = ext.BatchedSpectralTransform(CPU(), Float64, columns, ncolumns; radius = 6.371e6, fourier_stage = stage)
+    Tˢ = transform(:dft)
+    T = transform(:fft)
     f = [sin(3p + c) + cos(p * c / 7) for p in 1:T.npoints, c in 1:ncolumns]
 
-    try
-        ext.FOURIER_STAGE[] = :dft
-        sums = zeros(ComplexF64, T.nharmonics, ncolumns)
-        ext.analysis!(sums, f, T, CPU(), ncolumns)
-        g_sums = zero(f)
-        ext.synthesis!(g_sums, sums, T, CPU(), ncolumns)
+    @test isnothing(Tˢ.scratch.fourier_plans)
+    sums = zeros(ComplexF64, T.nharmonics, ncolumns)
+    ext.analysis!(sums, f, Tˢ, CPU(), ncolumns)
+    g_sums = zero(f)
+    ext.synthesis!(g_sums, sums, Tˢ, CPU(), ncolumns)
 
-        # Fewer columns than the plans transform: the others are left alone
-        ext.FOURIER_STAGE[] = :fft
-        for n in (ncolumns, 2)
-            ffts = zeros(ComplexF64, T.nharmonics, ncolumns)
-            ext.analysis!(ffts, f, T, CPU(), n)
-            @test T.fourier_plans isa ext.FourierPlans
-            # A plan transforms the rings of its length and those of that length over a power of two
-            @test length(T.fourier_plans.forward) == (ring_grid == :full ? 1 : 10) < T.nlat_half
-            @test !T.fourier_plans_failed
-            @test ffts[:, 1:n] ≈ sums[:, 1:n] rtol = 1e-12
-            @test all(iszero, ffts[:, n+1:end])
-            g_ffts = zero(f)
-            ext.synthesis!(g_ffts, sums, T, CPU(), n)
-            @test g_ffts[:, 1:n] ≈ g_sums[:, 1:n] rtol = 1e-12
-            @test all(iszero, g_ffts[:, n+1:end])
-        end
+    # The plans are built with the transform, of a concrete type: one for the rings of a length and those
+    # of that length over a power of two
+    @test isconcretetype(typeof(T.scratch))
+    @test T.scratch.fourier_plans isa ext.FourierPlans
+    @test length(T.scratch.fourier_plans.forward) == (ring_grid == :full ? 1 : 10) < T.nlat_half
 
-        # The plans follow the scratch when it is widened
-        ext.ensure_columns!(T, 2ncolumns)
-        @test isnothing(T.fourier_plans)
-        wide = hcat(f, f)
-        ffts = zeros(ComplexF64, T.nharmonics, 2ncolumns)
-        ext.analysis!(ffts, wide, T, CPU(), 2ncolumns)
-        @test ffts[:, ncolumns+1:end] ≈ sums rtol = 1e-12
-
-        # The automatic choice: the Fourier sums on the CPU
-        ext.FOURIER_STAGE[] = :auto
-        @test !ext.uses_fourier_plans(T, CPU(), ncolumns)
-    finally
-        ext.FOURIER_STAGE[] = default
+    # Fewer columns than the plans transform: the others are left alone
+    for n in (ncolumns, 2)
+        ffts = zeros(ComplexF64, T.nharmonics, ncolumns)
+        ext.analysis!(ffts, f, T, CPU(), n)
+        @test ffts[:, 1:n] ≈ sums[:, 1:n] rtol = 1e-12
+        @test all(iszero, ffts[:, n+1:end])
+        g_ffts = zero(f)
+        ext.synthesis!(g_ffts, sums, T, CPU(), n)
+        @test g_ffts[:, 1:n] ≈ g_sums[:, 1:n] rtol = 1e-12
+        @test all(iszero, g_ffts[:, n+1:end])
     end
+
+    # The plans follow the scratch when it is widened
+    ext.ensure_columns!(T, 2ncolumns)
+    @test T.scratch.fourier_plans.columns == T.scratch.max_columns == 2ncolumns
+    wide = hcat(f, f)
+    ffts = zeros(ComplexF64, T.nharmonics, 2ncolumns)
+    ext.analysis!(ffts, wide, T, CPU(), 2ncolumns)
+    @test ffts[:, ncolumns+1:end] ≈ sums rtol = 1e-12
+
+    # The automatic choice: the Fourier sums on the CPU, and no plans; the default of a model
+    Tᵃ = transform(:auto)
+    @test isnothing(Tᵃ.scratch.fourier_plans)
+    @test isnothing(ext.fourier_plans(Tᵃ, ncolumns))
+    @test ext.BatchedSpectralTransform(CPU(), Float64, columns, 1; radius = 6.371e6).fourier_stage === ext.FOURIER_STAGE[] === :auto
+    @test_throws ArgumentError transform(:fftw)
+
+    # The cost model of the automatic choice: the plans for many columns of a high truncation
+    @test ext.plans_are_faster(192, 392)
+    @test !ext.plans_are_faster(192, 1)
+    @test !ext.plans_are_faster(48, 160)
 end
 
 @testset "Batched spectral dynamics against SpeedyTransforms' transforms [$timestepper]" for timestepper in

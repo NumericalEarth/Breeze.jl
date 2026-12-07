@@ -10,7 +10,7 @@
 ##### filled, and the masses of the global scaling are summed by column first.
 #####
 ##### Scratch (free between the last stage and the projection): the contents Λ and the water that the cells
-##### can give in `T.grid`, the requests in `T.derivatives`, as N × Nz × species arrays.
+##### can give in `T.scratch.grid`, the requests in `T.scratch.derivatives`, as N × Nz × species arrays.
 #####
 
 using Breeze.HydrostaticEquations: buoyancy_tangent_state, buoyancy_sensitivities, water_density_contents,
@@ -249,17 +249,13 @@ end
     scale_species!(i, j, k, 1, nw, densities, ρχ, Λ, totals)
 end
 
-"""
-    water_fill_global_scalings(model)
-
-Return, for each density of water of `model`, the number of steps in which the fill of the batched path
-has scaled all the water of the species, because the fluxes between pairs of cells had left some of it
-negative. The count is kept on the device; `fill.diagnostics.global_scalings` counts the steps of the
-fill of `water_fill.jl`, which runs with `WATER_FILL_DIAGNOSTICS[]`.
-"""
+# For each density of water of `model`, the number of steps in which the fill of the batched path has
+# scaled all the water of the species, because the fluxes between pairs of cells had left some of it
+# negative. The count is kept on the device; `fill.diagnostics.global_scalings` counts the steps of the
+# fill of `water_fill.jl`, which runs with `WATER_FILL_DIAGNOSTICS[]`.
 function water_fill_global_scalings(model)
-    counts = model.dynamics.horizontal_operator.transform.water_fill_scalings
-    return isnothing(counts) ? zeros(Int, length(water_densities(model))) : Int.(vec(Array(counts)))
+    counts = model.dynamics.horizontal_operator.transform.scratch.water_fill_scalings
+    return isempty(counts) ? zeros(Int, length(water_densities(model))) : Int.(vec(Array(counts)))
 end
 
 function fill_negative_water!(model, T::BatchedSpectralTransform)
@@ -284,14 +280,14 @@ function fill_negative_water!(model, T::BatchedSpectralTransform)
     ncarry = isempty(carried) ? 0 : 3Nz
 
     ensure_columns!(T, 2nw * Nz + max(4nw, ncarry))
-    Λ = reshape(view(T.grid, :, 1:nw*Nz), N, Nz, nw)
-    available = reshape(view(T.grid, :, nw*Nz+1:2nw*Nz), N, Nz, nw)
-    lowest = view(T.grid, :, 2nw*Nz+1:2nw*Nz+nw)
-    masses = view(T.grid, :, 2nw*Nz+nw+1:2nw*Nz+4nw)
-    request = reshape(view(T.derivatives, :, 1:nw*Nz), N, Nz, nw)
-    requested = reshape(view(T.derivatives, :, nw*Nz+1:2nw*Nz), N, Nz, nw)
+    Λ = reshape(view(T.scratch.grid, :, 1:nw*Nz), N, Nz, nw)
+    available = reshape(view(T.scratch.grid, :, nw*Nz+1:2nw*Nz), N, Nz, nw)
+    lowest = view(T.scratch.grid, :, 2nw*Nz+1:2nw*Nz+nw)
+    masses = view(T.scratch.grid, :, 2nw*Nz+nw+1:2nw*Nz+4nw)
+    request = reshape(view(T.scratch.derivatives, :, 1:nw*Nz), N, Nz, nw)
+    requested = reshape(view(T.scratch.derivatives, :, nw*Nz+1:2nw*Nz), N, Nz, nw)
 
-    carry(n) = view(T.derivatives, :, (2nw+n-1)*Nz+1:(2nw+n)*Nz)
+    carry(n) = view(T.scratch.derivatives, :, (2nw+n-1)*Nz+1:(2nw+n)*Nz)
     isempty(carried) || launch!(arch, grid, :xyz, _total_water!, carry(1), densities)
 
     op.water_fill.diagnostics.steps += 1
@@ -313,8 +309,10 @@ function fill_negative_water!(model, T::BatchedSpectralTransform)
     launch!(arch, grid, :xyz, _scale_all_water!, densities, ρχ, Λ, totals)
 
     scaled = view(totals, 1:1, nw+1:2nw) .< 0
-    isnothing(T.water_fill_scalings) && (T.water_fill_scalings = fill!(similar(totals, Int32, 1, nw), 0))
-    T.water_fill_scalings .+= scaled
+    scratch = T.scratch
+    size(scratch.water_fill_scalings, 2) == nw ||
+        (scratch.water_fill_scalings = fill!(similar(scratch.water_fill_scalings, 1, nw), 0))
+    scratch.water_fill_scalings .+= scaled
 
     isempty(carried) || carry_with_dry_air!(model, carried, densities, carry(1), carry(2), carry(3))
 
