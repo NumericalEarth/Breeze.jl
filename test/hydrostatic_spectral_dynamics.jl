@@ -363,12 +363,15 @@ end
 # uniform per unit of dry air stay uniform: the water that falls between the layers and through the ground
 # is replaced by dry air, which carries the tracers of the layer it leaves; the projection of the surface
 # pressure adds or takes dry air with what it holds; and so does the fill of negative water. The mass of a
-# tracer that is not uniform is kept.
-@testset "Uniform tracers of dry air in a flow that rains [$timestepper]" for timestepper in (:ExponentialMultirateInfinitesimalStep,)
+# tracer that is not uniform is kept. With the warm-phase scheme the rain falls in the column physics of
+# the time step; with the mixed-phase one, rain and snow fall once per time step after the stages of MIS3C.
+@testset "Uniform tracers of dry air in a flow that rains [$(nameof(typeof(equilibrium))), $timestepper]" for
+        equilibrium in (WarmPhaseEquilibrium(), Breeze.Microphysics.MixedPhaseEquilibrium(FT)),
+        timestepper in (:ExponentialMultirateInfinitesimalStep,)
+
     BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
     HE = Breeze.HydrostaticEquations
-    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
-        cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT; cloud_formation = SaturationAdjustment(FT; equilibrium))
 
     pᵗ = 200
     σ = collect(σ_faces)
@@ -411,9 +414,11 @@ end
     @test maximum(interior(dynamics.moisture.ledger.surface_rain)) > 1
     @test maximum(abs, interior(model.tracers.c) ./ interior(ρ) ./ c₀ .- 1) > 1e-3
 
-    @test maximum(abs, interior(model.tracers.c) ./ dry_air() ./ c₀ .- 1) < 1e-12
-    @test maximum(abs, interior(model.tracers.d) ./ dry_air() ./ d₀ .- 1) < 1e-12
-    @test abs(mass(interior(model.tracers.e)) / E₀ - 1) < 1e-12
+    # Measured: 1.2e-14 and 3e-14 (warm phase), 5.5e-13 and 3e-11 (mixed phase)
+    warm = equilibrium isa WarmPhaseEquilibrium
+    @test maximum(abs, interior(model.tracers.c) ./ dry_air() ./ c₀ .- 1) < (warm ? 1e-12 : 5e-12)
+    @test maximum(abs, interior(model.tracers.d) ./ dry_air() ./ d₀ .- 1) < (warm ? 1e-12 : 5e-12)
+    @test abs(mass(interior(model.tracers.e)) / E₀ - 1) < (warm ? 1e-12 : 1e-9)
     @test abs(mass(dry_air()) / D₀ - 1) < 1e-12
 end
 
@@ -475,15 +480,9 @@ end
         surface_water = interior(dynamics.moisture.ledger.surface_rain)
         @test condensate() < 0.9 * F₀                      # it has fallen
         @test maximum(surface_water) > 0                   # and some of it through the ground
-        if species === :rain && timestepper === :ExponentialMultirateInfinitesimalStep
-            # Open: rain that crosses several layers per time step is heated by some hundredths of a kelvin
-            # under MIS3C, whose stages are not convex combinations of forward steps (SSPRungeKutta3 and
-            # the slower snow pass)
-            @test_broken maximum(abs, interior(T) .- T₀) < 0.02
-            @test maximum(abs, interior(T) .- T₀) < 0.2
-        else
-            @test maximum(abs, interior(T) .- T₀) < 0.02
-        end
+        # Rain crosses several layers per time step: under MIS3C, whose stages are not convex combinations
+        # of forward steps, it falls once per time step, after the stages
+        @test maximum(abs, interior(T) .- T₀) < 0.02
         @test maximum(abs, interior(model.velocities.u)) < 1e-3
         @test maximum(abs, interior(model.velocities.v)) < 1e-3
         @test maximum(abs, (1e5 .- interior(pˢ)) .- g .* surface_water) < 1e-6

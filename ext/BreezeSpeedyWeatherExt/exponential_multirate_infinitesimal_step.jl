@@ -89,6 +89,10 @@ function HydrostaticEquations.stage_tendency_weights(ts::ExponentialMultirateInf
     return (b[3, 1], b[3, 2], b[3, 3])
 end
 
+# The stages of MIS3C recombine the tendencies with weights of both signs: the condensate falls once
+# per time step, after the stages (design/mis_sedimentation.md)
+HydrostaticEquations.sedimentation_in_stages(::ExponentialMultirateInfinitesimalStep) = false
+
 Oceananigans.prognostic_state(::ExponentialMultirateInfinitesimalStep) = nothing
 Oceananigans.restore_prognostic_state!(ts::ExponentialMultirateInfinitesimalStep, ::Nothing) = ts
 
@@ -761,6 +765,8 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
     AtmosphereModels.implicit_dynamics_step!(model.dynamics, model, Δt)
     update_state!(model, callbacks; compute_tendencies = true)
 
+    # The fall of the condensate over the step, which the end of the microphysics update takes out of the column
+    sediment_stage_fallout!(model, Δt)
     microphysics_model_update!(model.microphysics, model)
     end_of_microphysics_update!(model.dynamics, model)
 

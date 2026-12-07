@@ -32,8 +32,9 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Sp
                                    carried_microphysical_densities,
                                    _compute_rain_sedimentation_velocity!,
                                    expansion_work_coefficient, leave_scalar_transport_to_stages!,
-                                   add_stage_microphysical_tendencies!, add_sedimentation_tendencies!,
-                                   add_passive_sedimentation_tendencies!,
+                                   add_sedimentation_tendencies!,
+                                   add_passive_sedimentation_tendencies!, sedimentation_in_stages,
+                                   sediment_over_time_step!,
                                    requires_pressure_level_grid, flux_carried_value,
                                    compute_density_potential_temperature!,
                                    buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment,
@@ -670,14 +671,27 @@ const STAGE_MICROPHYSICS = Ref(:all)
 
 function add_stage_microphysics!(microphysics, model)
     mode = STAGE_MICROPHYSICS[]
-    if mode === :all
-        add_stage_microphysical_tendencies!(microphysics, model)
-    elseif mode === :sedimentation
-        if requires_pressure_level_grid(microphysics)
-            add_sedimentation_tendencies!(model)
-            add_passive_sedimentation_tendencies!(model)
-        end
+    requires_pressure_level_grid(microphysics) || return nothing
+    mode === :none && return nothing
+
+    # The fall is in the stages that are convex combinations of forward steps (design/mis_sedimentation.md)
+    if sedimentation_in_stages(model.timestepper)
+        add_sedimentation_tendencies!(model)
+        add_passive_sedimentation_tendencies!(model)
     end
+
+    mode === :all && AtmosphereModels.compute_microphysical_tendencies!(microphysics, model)
+
+    return nothing
+end
+
+# The fall of the condensate over a whole time step, for a time stepper that does not have it in its
+# stages: after the dynamics of the step, from its diagnosed state, and before the end of the
+# microphysics update takes the fallout out of the column
+function sediment_stage_fallout!(model, Δt)
+    requires_pressure_level_grid(model.microphysics) || return nothing
+    STAGE_MICROPHYSICS[] === :none && return nothing
+    sedimentation_in_stages(model.timestepper) || sediment_over_time_step!(model, Δt)
     return nothing
 end
 
