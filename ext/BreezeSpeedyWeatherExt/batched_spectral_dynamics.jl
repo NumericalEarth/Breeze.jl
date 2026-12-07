@@ -21,6 +21,14 @@ transported_tracer_names(model) = filter(name -> name ∈ keys(model.tracers), t
 transported_density_names(model) = filter(name -> name ∉ keys(model.tracers), transported_scalar_names(model))
 batched_scalar_names(model) = (transported_density_names(model)..., transported_tracer_names(model)...)
 
+# The kernels take the transported densities by groups of `TRANSPORT_GROUP`: the first group with the
+# fields of the dynamics, the others in a kernel of their own. The parameters of a GPU kernel are bounded
+# (32 KiB with CUDA), and the recursion on the tuple of the fields is compiled statically for short tuples
+# only, so the number of densities of the model must not set the size of one kernel
+const TRANSPORT_GROUP = 8
+first_transport_group(n) = 1:min(TRANSPORT_GROUP, n)
+next_transport_groups(n) = [m:min(m + TRANSPORT_GROUP - 1, n) for m in TRANSPORT_GROUP+1:TRANSPORT_GROUP:n]
+
 mass_flux_divergence(op) = grid_data(op.grid_scratch.D)
 mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); view(op.transform.derivatives, :, Nz+1:2Nz))
 
@@ -84,6 +92,17 @@ end
     end
 end
 
+# The fluxes of a further group of transported densities, in the columns after `first_column`
+@kernel function _pack_transported_fluxes!(F, grid, u, v, ρ, ρq, tracers, coslat, Δz, A, B, pˢ, g, first_column)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    @inbounds begin
+        c = coslat[i, 1]
+        m = flux_layer_mass(i, j, k, grid, ρ, Δz, A, B, pˢ, g)
+        pack_transported_fluxes!(F, i, j, k, first_column + k, Nz, ρq, tracers, ρ, m * u[i, j, k] / c, m * v[i, j, k] / c)
+    end
+end
+
 # The divergence of a flux, kept below the last degree as the scalars are (see `grid_divergence!`)
 @inline function truncated_divergence(S, lm, cu, cv, G, degrees, lmax, nharmonics)
     δ = spectral_divergence(S, S, lm, cu, cv, G, nharmonics)
@@ -118,16 +137,24 @@ function compute_spectral_derivatives!(model, T::BatchedSpectralTransform)
     u, v, _ = model.velocities
     g = model.thermodynamic_constants.gravitational_acceleration
     prognostic = Oceananigans.prognostic_fields(model)
-    ρq = map(name -> prognostic[name], transported_density_names(model))
-    c = map(name -> model.tracers[name], transported_tracer_names(model))
-    nwater = length(ρq) + length(c)
+    names = batched_scalar_names(model)
+    tracer_names = keys(model.tracers)
+    densities(group) = map(name -> prognostic[name], filter(name -> name ∉ tracer_names, names[group]))
+    tracers(group) = map(name -> model.tracers[name], filter(name -> name ∈ tracer_names, names[group]))
+    nwater = length(names)
 
     ensure_columns!(T, batched_transform_columns(Nz, nwater))
 
+    group = first_transport_group(nwater)
     launch!(arch, grid, :xyz, _pack_derivative_fields!, T.grid, grid, u, v, dynamics.density,
-            flux_carried_value(model.formulation), ρq, c, dynamics.geopotential, dynamics.exner_function,
-            op.coslat, op.layer_thickness, dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient,
-            dynamics.surface_pressure, g)
+            flux_carried_value(model.formulation), densities(group), tracers(group), dynamics.geopotential,
+            dynamics.exner_function, op.coslat, op.layer_thickness, dynamics.pressure_coefficient,
+            dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
+    for group in next_transport_groups(nwater)
+        launch!(arch, grid, :xyz, _pack_transported_fluxes!, T.grid, grid, u, v, dynamics.density,
+                densities(group), tracers(group), op.coslat, op.layer_thickness, dynamics.pressure_coefficient,
+                dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g, (6 + 2first(group)) * Nz)
+    end
 
     analysis!(T.spectral, T.grid, T, arch, (8 + 2nwater) * Nz)
 
@@ -170,6 +197,12 @@ end
     end
 end
 
+@kernel function _subtract_transported_flux_divergences!(Gρq, grid, D, first_column)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    subtract_water_flux_divergences!(Gρq, i, j, k, D, first_column + k, Nz, Δzᶜᶜᶜ(i, j, k, grid))
+end
+
 function add_batched_spectral_tendencies!(model, T, θ)
     grid = model.grid
     op = model.dynamics.horizontal_operator
@@ -180,8 +213,16 @@ function add_batched_spectral_tendencies!(model, T, θ)
     g = model.thermodynamic_constants.gravitational_acceleration
     Gρq = map(name -> Gⁿ[name], batched_scalar_names(model))
 
+    nscalars = length(Gρq)
+    Nz = size(grid, 3)
+
     launch!(grid.architecture, grid, :xy, _add_batched_spectral_tendencies!,
-            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, Gρq, grid, u, v, θ, T.derivatives, op.coriolis_parameter, T.coslat⁻¹, cᵖᵈ, g)
+            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, Gρq[first_transport_group(nscalars)], grid, u, v, θ, T.derivatives,
+            op.coriolis_parameter, T.coslat⁻¹, cᵖᵈ, g)
+    for group in next_transport_groups(nscalars)
+        launch!(grid.architecture, grid, :xyz, _subtract_transported_flux_divergences!, Gρq[group], grid,
+                T.derivatives, (6 + first(group)) * Nz)
+    end
 
     return nothing
 end
