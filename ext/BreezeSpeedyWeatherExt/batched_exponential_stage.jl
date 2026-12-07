@@ -171,6 +171,19 @@ end
     end
 end
 
+# The fluxes of a further group of scalars, in the columns after `first_column`
+@kernel function _pack_scalar_correction_fluxes!(F, grid, X, coslat⁻¹, ρ⁰, Δz, ρc⁰, first_column)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    @inbounds begin
+        c⁻¹ = coslat⁻¹[i, 1]
+        m = frozen_layer_mass(i, k, grid, ρ⁰, Δz)
+        mU = X[i, 2Nz + k] * c⁻¹ * (m * c⁻¹)
+        mV = X[i, 3Nz + k] * c⁻¹ * (m * c⁻¹)
+        pack_scalar_fluxes!(F, i, j, k, first_column + k, Nz, ρc⁰, ρ⁰, mU, mV)
+    end
+end
+
 # The divergences of the mass flux of the correction and of the flux of every scalar
 @kernel inbounds = true function _correction_flux_divergences!(W, S, G, degrees, lmax, nharmonics, Nz, nscalars, radius⁻¹)
     lm, k = @index(Global, NTuple)
@@ -263,11 +276,8 @@ end
     end
 end
 
-# The transported densities beyond the first `FLUX_CORRECTION_GROUP`, by groups: a bundle is eight fields
-# among the arguments of a kernel, and the parameters of a GPU kernel are bounded (32 KiB with CUDA), so
-# the number of densities of the model must not set the size of one kernel
-const FLUX_CORRECTION_GROUP = 8
-
+# The transported densities beyond the first group (`TRANSPORT_GROUP`): a bundle is eight fields among the
+# arguments of a kernel
 @kernel function _apply_scalar_flux_form_corrections!(water, grid, F, first_column, Wᶜ, ρ⁰, Π⁰, Πᶠ⁰, b, a,
                                                       ::Val{set_scalar}) where set_scalar
     i, j, k = @index(Global, NTuple)
@@ -421,8 +431,13 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
         X = T.derivatives   # free until the derivatives of the next state
         synthesis!(X, T.spectral_work, T, arch, 4Nz)
 
-        ρc⁰ = (U⁰[ρχ_name], map(name -> U⁰[name], flux_names)...)
-        launch!(arch, grid, :xyz, _pack_correction_fluxes!, T.grid, grid, X, T.coslat⁻¹, frozen.ρ, op.layer_thickness, ρc⁰)
+        ρc⁰ = map(name -> U⁰[name], flux_names)
+        launch!(arch, grid, :xyz, _pack_correction_fluxes!, T.grid, grid, X, T.coslat⁻¹, frozen.ρ, op.layer_thickness,
+                (U⁰[ρχ_name], ρc⁰[first_transport_group(nwater)]...))
+        for group in next_transport_groups(nwater)
+            launch!(arch, grid, :xyz, _pack_scalar_correction_fluxes!, T.grid, grid, X, T.coslat⁻¹, frozen.ρ,
+                    op.layer_thickness, ρc⁰[group], (2 + 2first(group)) * Nz)
+        end
         analysis!(T.spectral, T.grid, T, arch, (4 + 2nwater) * Nz)
         launch_transform_kernel!(arch, _correction_flux_divergences!, (T.nharmonics, Nz), T.spectral_work, T.spectral,
                                  T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, 1 + nwater, inv(T.radius))
@@ -438,13 +453,12 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
         water = map(flux_names) do name
             (; ΔYᵢ = ΔYᵢ[name], state = prognostic[name], U⁰ = U⁰[name], G = stage_tendencies(name), ΔY = previous_increments(name))
         end
-        group = FLUX_CORRECTION_GROUP
         launch!(arch, grid, :xyz, _apply_flux_form_corrections!, column_fields(ΔYᵢ), column_fields(prognostic),
-                column_fields(U⁰), G, ΔY, water[1:min(group, nwater)], resync, grid, X, T.grid, Wᶜ, T.coslat⁻¹,
+                column_fields(U⁰), G, ΔY, water[first_transport_group(nwater)], resync, grid, X, T.grid, Wᶜ, T.coslat⁻¹,
                 frozen.ρ, frozen.Π, frozen.Πᶠ, b, a, Val(scalar_is_density))
-        for n in group+1:group:nwater
-            launch!(arch, grid, :xyz, _apply_scalar_flux_form_corrections!, water[n:min(n + group - 1, nwater)], grid,
-                    T.grid, (1 + n) * Nz, Wᶜ, frozen.ρ, frozen.Π, frozen.Πᶠ, b, a, Val(scalar_is_density))
+        for group in next_transport_groups(nwater)
+            launch!(arch, grid, :xyz, _apply_scalar_flux_form_corrections!, water[group], grid,
+                    T.grid, (1 + first(group)) * Nz, Wᶜ, frozen.ρ, frozen.Π, frozen.Πᶠ, b, a, Val(scalar_is_density))
         end
 
     else
