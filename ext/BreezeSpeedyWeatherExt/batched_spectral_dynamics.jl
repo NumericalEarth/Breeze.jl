@@ -40,13 +40,13 @@ mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); vi
 @inline flux_layer_mass(i, j, k, grid, ρ, Δz, A, B, pˢ, g) = @inbounds ρ[i, j, k] * Δz[1, k]
 @inline flux_layer_mass(i, j, k, grid::PressureLevelGrid, ρ, Δz, A, B, pˢ, g) = layer_pressure_thickness(i, j, k, A, B, pˢ) / g
 @inline scalar_flux_weight(i, j, k, grid, ρ, A, B, pˢ, g) = @inbounds ρ[i, j, k]
-@inline scalar_flux_weight(i, j, k, grid::PressureLevelGrid, ρ, A, B, pˢ, g) = layer_pressure_thickness(i, j, k, A, B, pˢ) / g
+@inline scalar_flux_weight(i, j, k, grid::PressureLevelGrid, ρ, A, B, pˢ, g) = flux_layer_mass(i, j, k, grid, ρ, nothing, A, B, pˢ, g)
 @inline flux_divergence_depth(i, j, k, grid) = one(eltype(grid))
 @inline flux_divergence_depth(i, j, k, grid::PressureLevelGrid) = Δzᶜᶜᶜ(i, j, k, grid)
 
 # The components over cos φ of the flux of every transported density, m q 𝐕 with q = ρq / ρ, in the columns
 # from `column` on: q times the mass flux, so that the flux of a uniform q is q times the mass flux.
-# The densities first, then the tracers, which hold q
+# The densities first, of a cell whose density is ρ, then the tracers, which hold q
 @inline pack_transported_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, ::Tuple{}, ρ, mu, mv) = nothing
 
 @inline function pack_transported_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, c::Tuple, ρ, mu, mv)
@@ -60,7 +60,7 @@ end
 
 @inline function pack_transported_fluxes!(F, i, j, k, column, Nz, ρq::Tuple, c::Tuple, ρ, mu, mv)
     @inbounds begin
-        q = first(ρq)[i, j, k] / ρ[i, j, k]
+        q = first(ρq)[i, j, k] / ρ
         F[i, column] = mu * q
         F[i, column + Nz] = mv * q
     end
@@ -86,7 +86,7 @@ end
         F[i, 5Nz + k] = mθ * vᵢ / c
         F[i, 6Nz + k] = (uᵢ^2 + vᵢ^2) / 2 + Φ[i, j, k]
         F[i, 7Nz + k] = Π[i, j, k]
-        pack_transported_fluxes!(F, i, j, k, 8Nz + k, Nz, ρq, tracers, ρ, mu, mv)
+        pack_transported_fluxes!(F, i, j, k, 8Nz + k, Nz, ρq, tracers, ρ[i, j, k], mu, mv)
     end
 end
 
@@ -97,7 +97,7 @@ end
     @inbounds begin
         c = coslat[i, 1]
         m = flux_layer_mass(i, j, k, grid, ρ, Δz, A, B, pˢ, g)
-        pack_transported_fluxes!(F, i, j, k, first_column + k, Nz, ρq, tracers, ρ, m * u[i, j, k] / c, m * v[i, j, k] / c)
+        pack_transported_fluxes!(F, i, j, k, first_column + k, Nz, ρq, tracers, ρ[i, j, k], m * u[i, j, k] / c, m * v[i, j, k] / c)
     end
 end
 
@@ -228,30 +228,12 @@ end
 add_spectral_tendencies!(model, T::BatchedSpectralTransform) =
     add_batched_spectral_tendencies!(model, T, flux_carried_value(model.formulation))
 
-# `_add_spectral_expansion_work!` with the gradient of the Exner function of the batched transform
-@kernel function _add_batched_spectral_expansion_work!(Gρθ, grid, ρ, u, v, ρw, Π, Πᶠ, pᶠ, B, Gpˢ, θ, T, qᵛ, qˡ, qⁱ,
-                                                       D, coslat⁻¹, constants, κ)
-    i, j, k = @index(Global, NTuple)
-    Nz = size(grid, 3)
-
-    @inbounds begin
-        Δz = Δzᶜᶜᶜ(i, j, k, grid)
-        c⁻¹ = coslat⁻¹[i, 1]
-        ∂ₜp⁻ = B[i, j, k] * Gpˢ[i, j, 1]
-        ∂ₜp⁺ = B[i, j, k+1] * Gpˢ[i, j, 1]
-
-        Πᵏ = Π[i, j, k]
-        Δp = pᶠ[i, j, k] - pᶠ[i, j, k+1]
-        ∂ₜΠ = ((Πᶠ[i, j, k] - Πᵏ) * ∂ₜp⁻ + (Πᵏ - Πᶠ[i, j, k+1]) * ∂ₜp⁺) / Δp
-
-        horizontal = u[i, j, k] * (D[i, 5Nz + k] * c⁻¹) + v[i, j, k] * (D[i, 6Nz + k] * c⁻¹)
-        vertical = ρw[i, j, k+1] * (Πᶠ[i, j, k+1] - Πᵏ) + ρw[i, j, k] * (Πᵏ - Πᶠ[i, j, k])
-        ρ_DΠDt = ρ[i, j, k] * (∂ₜΠ + horizontal) + vertical / Δz
-
-        q = MoistureMassFractions(qᵛ[i, j, k], qˡ[i, j, k], qⁱ[i, j, k])
-        𝒲 = expansion_work_coefficient(θ[i, j, k], T[i, j, k], q, κ, constants)
-        Gρθ[i, j, k] += 𝒲 * ρ_DΠDt / (κ * Πᵏ)
-    end
+# The gradient of the Exner function for `_add_spectral_expansion_work!`, from the derivatives of the batched
+# transform, which are over cos φ
+@inline function exner_gradient(i, k, ∇Π::NamedTuple)
+    (; derivatives, coslat⁻¹, Nz) = ∇Π
+    @inbounds c⁻¹ = coslat⁻¹[i, 1]
+    return @inbounds (derivatives[i, 5Nz + k] * c⁻¹, derivatives[i, 6Nz + k] * c⁻¹)
 end
 
 # Moist air, as `add_moist_spectral_tendencies!` field by field: the flux divergences of the densities of
@@ -269,11 +251,12 @@ function add_moist_spectral_tendencies!(model, T::BatchedSpectralTransform)
 
     add_batched_spectral_tendencies!(model, T, dynamics.moisture.density_potential_temperature)
 
-    launch!(grid.architecture, grid, :xyz, _add_batched_spectral_expansion_work!,
+    ∇Π = (; derivatives = T.scratch.derivatives, T.coslat⁻¹, Nz = size(grid, 3))
+    launch!(grid.architecture, grid, :xyz, _add_spectral_expansion_work!,
             Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux,
             dynamics.exner_function, dynamics.interface_exner_function, dynamics.moisture.interface_pressure,
             dynamics.surface_pressure_coefficient, Gⁿ.pˢ, θ, model.temperature, water.qᵛ, water.qˡ, water.qⁱ,
-            T.scratch.derivatives, T.coslat⁻¹, constants, κ)
+            ∇Π, constants, κ)
 
     leave_scalar_transport_to_stages!(model.timestepper, model)
     add_stage_microphysics!(model.microphysics, model)
@@ -284,9 +267,6 @@ end
 #####
 ##### End of step: projection on the spherical harmonics with an implicit hyperdiffusion
 #####
-
-@inline hybrid_pressure_thickness(i, j, k, A, B, pˢ::Number) =
-    @inbounds (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ
 
 # θ of the new state, with the layer density of the surface pressure before its projection, u/c, v/c and pˢ
 @kernel function _pack_projection_fields!(F, grid, ρθ, u, v, pˢ, coslat, A, B, g)
@@ -358,7 +338,7 @@ end
         pˢ⁻[i, 1] = pˢ⁰
         pˢ[i, j, 1] = pˢ⁺
         for k in 1:Nz
-            ρθ[i, j, k] = F[i, k] * hybrid_pressure_thickness(i, j, k, A, B, pˢ⁺) / (g * Δzᶜᶜᶜ(i, j, k, grid))
+            ρθ[i, j, k] = F[i, k] * layer_pressure_thickness(i, j, k, A, B, pˢ⁺) / (g * Δzᶜᶜᶜ(i, j, k, grid))
             u[i, j, k] = F[i, Nz + k] * c⁻¹
             v[i, j, k] = F[i, 2Nz + k] * c⁻¹
         end
@@ -380,15 +360,15 @@ end
         # χ of the state before the projection, with the thickness of the layers of that state (that of a
         # pressure-level grid follows the surface pressure), and its increment
         for k in 1:Nz
-            Δp⁻ = hybrid_pressure_thickness(i, j, k, A, B, pˢ⁰)
-            Δp = hybrid_pressure_thickness(i, j, k, A, B, pˢ⁺)
+            Δp⁻ = layer_pressure_thickness(i, j, k, A, B, pˢ⁰)
+            Δp = layer_pressure_thickness(i, j, k, A, B, pˢ⁺)
             χ = ρχ[i, j, k] * g * Δzᶜᶜᶜ(i, j, k, grid) / Δp⁻
             δχ = (F[i, k] - θᵨ[i, j, k]) / a[i, 1, k] - content * Λq[i, 1, k] * (Δp⁻ / Δp - 1)
             ρχ[i, j, k] = χ + δχ
         end
         pˢ[i, j, 1] = pˢ⁺
         for k in 1:Nz
-            ρχ[i, j, k] *= hybrid_pressure_thickness(i, j, k, A, B, pˢ⁺) / (g * Δzᶜᶜᶜ(i, j, k, grid))
+            ρχ[i, j, k] *= layer_pressure_thickness(i, j, k, A, B, pˢ⁺) / (g * Δzᶜᶜᶜ(i, j, k, grid))
             u[i, j, k] = F[i, Nz + k] * c⁻¹
             v[i, j, k] = F[i, 2Nz + k] * c⁻¹
         end
