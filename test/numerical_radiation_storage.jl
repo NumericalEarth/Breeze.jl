@@ -27,8 +27,8 @@ Adapt.adapt_storage(::Val{:sizes_in_types}, array::Array) = SizeTypedArray(array
                                                                 temperature_grid = FT[220, 300],
                                                                 longwave_absorption = ones(FT, 2, 2, 2, 2),
                                                                 shortwave_absorption = ones(FT, 2, 2, 2, 2))
-    # Two batch rows of one column, 7 layers, an all-sky workspace (any cloud but `nothing`)
-    workspace = NumericalRadiationExt.ColumnWorkspace(CPU(), FT, 1, 2, 4, 7, gas_model, :cloud, extension)
+    # A batch of two of the four columns, 7 layers, an all-sky workspace (any cloud but `nothing`)
+    workspace = NumericalRadiationExt.ColumnWorkspace(CPU(), FT, 2, 4, 7, gas_model, :cloud, extension)
     workspace = adapt(Val(:sizes_in_types), workspace)
 
     @test eltype(workspace) === FT

@@ -1,7 +1,7 @@
 #####
 ##### Column radiative transfer
 #####
-##### The columns are solved in batches of whole rows (`column_workspace.jl`). Per batch, a layer pass
+##### The columns are solved in batches of consecutive columns (`column_workspace.jl`). Per batch, a layer pass
 ##### stores the per-layer state with one work item per layer (`layer_optics.jl`). The longwave and
 ##### then the shortwave fluxes are solved with NumericalRadiation's streaming solvers, one g point
 ##### of one column per work item, reading the layer optics through the functors of
@@ -78,7 +78,7 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Solve the longwave and shortwave fluxes of the `batch_size = (Nx, rows)` columns of the batch of
+Solve the longwave and shortwave fluxes of the `batch_size` columns of the batch of
 `state`, whose layer state the layer pass has stored in `rtm`'s workspace: per g point of every
 column, stream the no-scattering longwave solver and then the two-stream shortwave solver through
 the column's layer optics, and after each sum the g points' fluxes with their weights into the
@@ -97,44 +97,44 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, irr
     gas_model = longwave.gas_model
     liquid_radius = rtm.liquid_effective_radius.radius
     ice_radius = rtm.ice_effective_radius.radius
-    Nx, rows = batch_size
+    Nx = size(grid, 1)
     faces = number_of_grid_faces(workspace)
-    row_offset = state.row_offset
+    column_offset = state.column_offset
 
-    # TODO: `launch!` gives these kernels Oceananigans' workgroup for three-dimensional ranges,
+    # TODO: `launch!` gives these kernels Oceananigans' workgroup for multi-dimensional ranges,
     # 16 × 16, which puts 16 g points of each of 16 columns in a block. On an H100, blocks of all 32
     # g points of 16 columns, (32, 16), ran the two solver kernels 20% faster (1.44 + 1.70 ms against
     # 1.77 + 2.20 ms for 7191 columns of 89 layers), and (32, 32) four times slower. Choosing it
     # needs a `workgroup` keyword of `launch!` in Oceananigans, not a launch around it here.
-    launch!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
-            workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
+    launch!(arch, grid, (length(gas_model.longwave_weights), batch_size), _longwave_g_point_fluxes!,
+            workspace, Nx, column_offset, gas_model, longwave.cloud, longwave.mole_fractions,
             surface.surface_temperature, SurfaceTemperature(), surface.surface_emissivity, liquid_radius, ice_radius)
 
-    launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
+    launch!(arch, grid, (batch_size, faces), _sum_g_point_fluxes!,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
-            workspace, Nx, row_offset, gas_model.longwave_weights)
+            workspace, Nx, column_offset, gas_model.longwave_weights)
 
-    launch!(arch, grid, (length(gas_model.shortwave_weights), Nx, rows), _shortwave_g_point_fluxes!,
-            workspace, Nx, row_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
+    launch!(arch, grid, (length(gas_model.shortwave_weights), batch_size), _shortwave_g_point_fluxes!,
+            workspace, Nx, column_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
             shortwave.solar_constant, irradiance_factor,
             surface.direct_surface_albedo, surface.diffuse_surface_albedo, liquid_radius, ice_radius)
 
-    launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
+    launch!(arch, grid, (batch_size, faces), _sum_g_point_fluxes!,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
-            workspace, Nx, row_offset, gas_model.shortwave_weights)
+            workspace, Nx, column_offset, gas_model.shortwave_weights)
 
     # The longwave fluxes at the perturbed surface temperature, into the longwave responses
     if solves_longwave_response(rtm)
         updates = rtm.approximate_updates
 
-        launch!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
-                workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
+        launch!(arch, grid, (length(gas_model.longwave_weights), batch_size), _longwave_g_point_fluxes!,
+                workspace, Nx, column_offset, gas_model, longwave.cloud, longwave.mole_fractions,
                 surface.surface_temperature, PerturbedSurfaceTemperature(surface_temperature_bounds(rtm)), surface.surface_emissivity,
                 liquid_radius, ice_radius)
 
-        launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
+        launch!(arch, grid, (batch_size, faces), _sum_g_point_fluxes!,
                 updates.upwelling_longwave_response, updates.downwelling_longwave_response,
-                workspace, Nx, row_offset, gas_model.longwave_weights)
+                workspace, Nx, column_offset, gas_model.longwave_weights)
     end
 
     return nothing
@@ -156,13 +156,14 @@ end
 
 # Longwave: no downwelling flux enters the top of the atmosphere; the surface emits `ε B(T₀)` per
 # g point and reflects `1 - ε` of the downwelling flux
-@kernel function _longwave_g_point_fluxes!(workspace, Nx, row_offset, gas_model, cloud, mole_fractions,
+@kernel function _longwave_g_point_fluxes!(workspace, Nx, column_offset, gas_model, cloud, mole_fractions,
                                            surface_temperature, solved_temperature, surface_emissivity, liquid_radius, ice_radius)
-    g, i, jᵇ = @index(Global, NTuple)
+    g, c = @index(Global, NTuple)
 
     FT = eltype(workspace)
-    j = jᵇ + row_offset
-    c = batch_column(i, jᵇ, Nx)
+    ℓ = c + column_offset
+    i = column_i(ℓ, Nx)
+    j = column_j(ℓ, Nx)
     N = number_of_layers(workspace)
 
     @inbounds begin
@@ -182,20 +183,21 @@ end
 end
 
 # Shortwave: the horizontal irradiance at the top of the atmosphere is `S₀ μ₀` where the sun is up
-@kernel function _shortwave_g_point_fluxes!(workspace, Nx, row_offset, gas_model, cloud, mole_fractions,
+@kernel function _shortwave_g_point_fluxes!(workspace, Nx, column_offset, gas_model, cloud, mole_fractions,
                                             solar_constant, irradiance_factor,
                                             direct_surface_albedo, diffuse_surface_albedo, liquid_radius, ice_radius)
-    g, i, jᵇ = @index(Global, NTuple)
+    g, c = @index(Global, NTuple)
 
     FT = eltype(workspace)
-    j = jᵇ + row_offset
-    c = batch_column(i, jᵇ, Nx)
+    ℓ = c + column_offset
+    i = column_i(ℓ, Nx)
+    j = column_j(ℓ, Nx)
     N = number_of_layers(workspace)
 
     @inbounds begin
         α_direct = direct_surface_albedo[i, j, 1]
         α_diffuse = diffuse_surface_albedo[i, j, 1]
-        μ₀ = workspace.cos_zenith[column_index(i, j, Nx)]
+        μ₀ = workspace.cos_zenith[ℓ]
     end
 
     ℐ_up = GPointFluxColumn(workspace.upwelling, g, c, N)
@@ -221,12 +223,13 @@ end
 # The fluxes on face `kᶠ` of column `(i, j)`: the g points' fluxes times their weights, added in
 # the order of the g points. The flux fields are positive upward, so the downwelling flux is
 # stored negative.
-@kernel function _sum_g_point_fluxes!(upwelling, downwelling, workspace, Nx, row_offset, weights)
-    i, jᵇ, kᶠ = @index(Global, NTuple)
+@kernel function _sum_g_point_fluxes!(upwelling, downwelling, workspace, Nx, column_offset, weights)
+    c, kᶠ = @index(Global, NTuple)
 
     FT = eltype(workspace)
-    j = jᵇ + row_offset
-    c = batch_column(i, jᵇ, Nx)
+    ℓ = c + column_offset
+    i = column_i(ℓ, Nx)
+    j = column_j(ℓ, Nx)
     k = number_of_grid_faces(workspace) + 1 - kᶠ
     ℐ_up = zero(FT)
     ℐ_dn = zero(FT)
@@ -258,8 +261,10 @@ function AtmosphereModels.solve_radiative_transfer!(rtm::EcCKDRadiativeTransferM
 
     irradiance_factor = convert(eltype(grid), solar_irradiance_factor(rtm.solar_position, model.clock))
 
-    for (row_offset, batch_size) in column_batches(workspace, grid)
-        state = ColumnState(rtm, model, row_offset)
+    batch_size = batch_columns(workspace)
+
+    for column_offset in column_batches(workspace, grid)
+        state = ColumnState(rtm, model, column_offset)
         compute_extension_pressure!(state, batch_size)
         compute_layer_state!(workspace, state, gas_model, batch_size)
         solve_columns!(rtm, state, batch_size, irradiance_factor)

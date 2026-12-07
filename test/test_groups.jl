@@ -182,6 +182,7 @@ const TEST_GROUPS = Dict(
         "hydrostatic_restart",
         "hydrostatic_spectral_dynamics",
         "hydrostatic_spectral_sigma_one_moment",
+        "ecckd_spectral_columns",
         "hydrostatic_split_explicit",
         "hydrostatic_split_explicit_stability",
         "hydrostatic_surface_heating_smoke",
