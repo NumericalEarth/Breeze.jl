@@ -10,6 +10,18 @@ using Oceananigans.Diagnostics: Diagnostics as OceananigansDiagnostics, NaNCheck
 using Oceananigans.Fields: TracerFields
 using Oceananigans.Models: Models, validate_model_halo, validate_tracer_advection
 using Oceananigans.TimeSteppers: TimeSteppers, TimeStepper, AbstractLagrangianParticles, step_lagrangian_particles!
+
+"""
+    atmosphere_time_stepper(name, args...; kwargs...)
+
+Build the time stepper `name` (a `Symbol` or an `AbstractTimeStepper`) for an `AtmosphereModel`.
+Breeze's own steppers (`:SSPRungeKutta3`, `:AcousticRungeKutta3`) extend this function in
+`Breeze.TimeSteppers`; every other name falls through to `Oceananigans.TimeSteppers.TimeStepper`.
+Resolving names here, rather than by extending `TimeStepper`, keeps Breeze from overwriting
+methods that Oceananigans defines for the same names.
+"""
+atmosphere_time_stepper(name::Symbol, args...; kwargs...) = atmosphere_time_stepper(Val(name), args...; kwargs...)
+atmosphere_time_stepper(name, args...; kwargs...) = TimeStepper(name, args...; kwargs...)
 using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, build_closure_fields,
                                        closure_required_tracers, VerticallyImplicitTimeDiscretization
 using Oceananigans.TimeSteppers: time_discretization
@@ -35,6 +47,9 @@ rather than producing wrong trajectories at run time (see
 `TerrainFollowingDiscretization/lagrangian_particles.jl`).
 """
 validate_particles(particles, grid) = particles
+
+# Extended for the grids on which `AtmosphereModel` is not supported
+validate_grid(grid) = nothing
 
 tupleit(t::Tuple) = t
 tupleit(t) = tuple(t)
@@ -160,11 +175,14 @@ function AtmosphereModel(grid;
                          radiation = nothing,
                          particles::ParticlesOrNothing = nothing)
 
+    validate_grid(grid)
+
     # Use default dynamics if not specified
     isnothing(dynamics) && (dynamics = default_dynamics(grid, thermodynamic_constants))
 
     # Use default timestepper for the dynamics if not specified
     isnothing(timestepper) && (timestepper = default_timestepper(dynamics))
+    validate_timestepper(timestepper, dynamics)
 
     # Validate that velocity boundary conditions are only provided for dynamics that support them
     validate_velocity_boundary_conditions(dynamics, boundary_conditions)
@@ -248,7 +266,7 @@ function AtmosphereModel(grid;
     formulation = materialize_formulation(formulation, dynamics, grid, regularized_boundary_conditions)
 
     # Adaptive implicit vertical advection is supported for all prognostics with SSPRungeKutta3
-    # (per-substep solve) and with AcousticRungeKutta3 (moisture and tracers via the generic
+    # (per-substep solve) and with the acoustic time steppers (moisture and tracers via the generic
     # implicit step; momentum and the thermodynamic variable via a per-stage solve after the
     # acoustic substep loop — see TimeSteppers/acoustic_substep_helpers.jl). On terrain-following
     # grids the split partitions the contravariant velocity (see `advecting_vertical_velocity`).
@@ -322,10 +340,13 @@ function AtmosphereModel(grid;
     # Only pass `dynamics` to time steppers that accept it (Breeze's acoustic and SSP steppers).
     # Oceananigans' built-in time steppers (RungeKutta3, QuasiAdamsBashforth2) do not.
     if timestepper_uses_dynamics(timestepper)
-        timestepper = TimeStepper(timestepper, grid, prognostic_model_fields; dynamics, implicit_solver,
-                                  cache_advecting_state = advection_needs_solver, timestepper_kwargs...)
+        timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; dynamics, implicit_solver,
+                                              cache_advecting_state = advection_needs_solver,
+                                              moisture_forcing_names = moisture_forcing_names(microphysics),
+                                              microphysical_names = prognostic_field_names(microphysics),
+                                              timestepper_kwargs...)
     else
-        timestepper = TimeStepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
+        timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
     end
     pressure_solver = dynamics_pressure_solver(dynamics, grid)
 
@@ -337,7 +358,7 @@ function AtmosphereModel(grid;
     # agree on ordering, or forcings will read the wrong field. `auxiliary_model_fields`
     # is the single definition both sites go through.
     model_fields = merge(prognostic_model_fields, fields(formulation), velocities,
-                         auxiliary_model_fields(temperature), microphysical_fields)
+                         auxiliary_model_fields(temperature, dynamics), microphysical_fields)
     continuity_density_field = continuity_density(dynamics)
     mass_density = total_density(dynamics)
 
@@ -399,11 +420,16 @@ function AtmosphereModel(grid;
     return model
 end
 
+# Extended, on `Val`s of the time stepper name, by dynamics that only one time stepper integrates
+validate_timestepper(timestepper, dynamics) = nothing
+validate_timestepper(name::Symbol, dynamics) = validate_timestepper(Val(name), dynamics)
+
 # Breeze's acoustic and SSP time steppers accept a `dynamics` keyword;
 # Oceananigans' built-in steppers (RungeKutta3, QuasiAdamsBashforth2) do not.
 timestepper_uses_dynamics(::Val) = false
 timestepper_uses_dynamics(::Val{:SSPRungeKutta3}) = true
 timestepper_uses_dynamics(::Val{:AcousticRungeKutta3}) = true
+timestepper_uses_dynamics(::Val{:MultirateInfinitesimalStep}) = true
 timestepper_uses_dynamics(s::Symbol) = timestepper_uses_dynamics(Val(s))
 
 function Base.summary(model::AtmosphereModel)
@@ -696,6 +722,8 @@ function atmosphere_model_forcing(user_forcings::NamedTuple, prognostic_fields, 
 
     # Keep `density` as the continuity-density compatibility entry for other forcing
     # materializers; SpecificForcing selects between the two explicit densities by target.
+    # `pressure` is the pressure of the model's thermodynamics: diagnosed under `CompressibleDynamics`,
+    # the reference pressure under `AnelasticDynamics`.
     # The moisture state and thermodynamic constants let forcings that convert between
     # thermodynamic variables (e.g. `TemperatureForcing`) form the same local moisture mass
     # fractions as the tendency kernels.
@@ -703,6 +731,7 @@ function atmosphere_model_forcing(user_forcings::NamedTuple, prognostic_fields, 
                          density=continuity_density_field,
                          continuity_density=continuity_density_field,
                          total_density=mass_density,
+                         pressure=dynamics_pressure(dynamics),
                          continuity_density_names,
                          specific_fields,
                          microphysics,
@@ -793,20 +822,29 @@ combine_forcing_values(a, b) = (a, b)
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-The non-prognostic fields exposed alongside the prognostic ones by `Oceananigans.fields(model)`,
-which is the temperature and nothing else. Forcings and boundary functions resolve their
-`field_dependencies` to positional indices into this tuple and index it with those at runtime, so
-every site that assembles the model's field tuple must obtain the auxiliaries here rather than
-rebuild the tuple, and every entry must adapt to the *same* device-side type.
+The non-prognostic fields exposed alongside the prognostic ones by `Oceananigans.fields(model)`:
+the temperature, followed by [`dynamics_auxiliary_fields`](@ref). Forcings and boundary functions
+resolve their `field_dependencies` to positional indices into this tuple and index it with those at
+runtime, so every site that assembles the model's field tuple must obtain the auxiliaries here
+rather than rebuild the tuple, and every entry must adapt to the *same* device-side type.
+"""
+auxiliary_model_fields(temperature, dynamics) = merge((; T=temperature), dynamics_auxiliary_fields(dynamics))
 
-That second requirement is what keeps the thermodynamic pressure and density out:
-`Adapt.adapt_structure` unwraps a three-dimensional `Field` to its `OffsetArray` but preserves the
-`Field` around a dimension-reduced one, such as an anelastic reference profile, so admitting them
-would make the positional lookup a non-concrete `Union` and the GPU compiler would then reject
-every kernel that performs one. Boundary conditions receive them as a second tuple instead, from
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Fields of `dynamics` exposed in `Oceananigans.fields(model)`, after the temperature. None by
+default. `CompressibleDynamics` adds its pressure `p` and total density `ρ`, so that forcings can
+read them by name.
+
+Dynamics whose pressure and density are dimension-reduced, such as the anelastic reference
+profiles, must not add them: `Adapt.adapt_structure` unwraps a three-dimensional `Field` to its
+`OffsetArray` but preserves the `Field` around a dimension-reduced one, which would make the
+positional lookup a non-concrete `Union` that the GPU compiler rejects in every kernel that performs
+one. Boundary conditions receive pressure and density as a second tuple instead, from
 [`dynamics_thermodynamic_fields`](@ref), and read them by name.
 """
-auxiliary_model_fields(temperature) = (; T=temperature)
+dynamics_auxiliary_fields(dynamics) = NamedTuple()
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -814,7 +852,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 The pressure and density the model's own thermodynamics is evaluated with, which surface-flux
 boundary conditions read to diagnose the surface state below `(i, j)`. `boundary_condition_args`
 passes this tuple after the model field tuple, and Breeze's own boundary conditions merge the two;
-see [`auxiliary_model_fields`](@ref) for why it has to arrive separately.
+see [`dynamics_auxiliary_fields`](@ref) for why it has to arrive separately.
 
 These are [`dynamics_pressure`](@ref) and [`total_density`](@ref), both of which are always
 actual `Field`s: prognostic under `CompressibleDynamics`, the hydrostatic reference profile under
@@ -828,7 +866,7 @@ dynamics_thermodynamic_fields(dynamics) =
 
 function Oceananigans.fields(model::AtmosphereModel)
     formulation_fields = fields(model.formulation)
-    auxiliary = auxiliary_model_fields(model.temperature)
+    auxiliary = auxiliary_model_fields(model.temperature, model.dynamics)
     return merge(prognostic_fields(model), formulation_fields, model.velocities, auxiliary, model.microphysical_fields)
 end
 
