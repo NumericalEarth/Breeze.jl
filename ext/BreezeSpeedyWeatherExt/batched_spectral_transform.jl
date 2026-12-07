@@ -515,10 +515,10 @@ function planned_fourier_stage(stage, arch, ring_indices, nlat_half, fourier, co
     end
 end
 
-# The cost model of the :auto stage, in seconds on an H100 (measured at T127 and T255, of 192 rings per
-# hemisphere, with 1 to 392 columns): the Fourier sums of a column grow as the cube of the truncation; the
-# plans cost their launches, which do not depend on the columns, and the gather, the transforms and the
-# scatter of a column
+# The cost model of the :auto stage, in seconds on an H100 at T255, which has 192 rings per hemisphere
+# (measured at T127 and T255 with 1 to 392 columns): the Fourier sums of a column grow as the cube of the
+# truncation; the plans cost their launches, which do not depend on the columns, and the gather, the
+# transforms and the scatter of a column
 const reference_nlat_half = 192
 const fourier_sum_seconds_per_column = 2.2e-5
 const fourier_plan_launch_seconds = 1.1e-3
