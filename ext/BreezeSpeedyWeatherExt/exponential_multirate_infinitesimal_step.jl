@@ -268,14 +268,14 @@ function build_fast_operator(ts, model, Δt)
     minimum(λ) > -1e-10 * maximum(λ) || error("The reference is statically unstable: λ = $(minimum(λ))")
     E⁻¹ = inv(E)
 
-    device(x) = on_architecture(arch, x)
+    on_device(x) = on_architecture(arch, x)
     CT = Complex{FT}
-    Eᵀ = device(CT.(transpose(E)))
-    E⁻ᵀ = device(CT.(transpose(E⁻¹)))
-    E⁻¹H̃ᵀ = device(CT.(transpose(E⁻¹ * V.H̃)))
-    E⁻¹b̃ = device(CT.(reshape(E⁻¹ * V.b̃, 1, Nz)))
-    𝒜ᵀ = device(FT.(transpose(V.𝒜)))
-    Δσ = device(FT.(reshape(V.Δσ, Nz, 1)))
+    Eᵀ = on_device(CT.(transpose(E)))
+    E⁻ᵀ = on_device(CT.(transpose(E⁻¹)))
+    E⁻¹H̃ᵀ = on_device(CT.(transpose(E⁻¹ * V.H̃)))
+    E⁻¹b̃ = on_device(CT.(reshape(E⁻¹ * V.b̃, 1, Nz)))
+    𝒜ᵀ = on_device(FT.(transpose(V.𝒜)))
+    Δσ = on_device(FT.(reshape(V.Δσ, Nz, 1)))
 
     spectrum = op.spectral_surface.spectrum
     l = Array(spectrum.l_indices) .- 1
@@ -291,26 +291,26 @@ function build_fast_operator(ts, model, Δt)
             Cᵢ, φ₁, φ₂, φ₃ = propagator_functions(c_l[lm] * λ[m] * τ^2)
             C[lm, m] = Cᵢ; τφ₁[lm, m] = τ * φ₁; τ²φ₂[lm, m] = τ^2 * φ₂; τ³φ₃[lm, m] = τ^3 * φ₃
         end
-        (; C = device(FT.(C)), τφ₁ = device(FT.(τφ₁)), τ²φ₂ = device(FT.(τ²φ₂)), τ³φ₃ = device(FT.(τ³φ₃)))
+        (; C = on_device(FT.(C)), τφ₁ = on_device(FT.(τφ₁)), τ²φ₂ = on_device(FT.(τ²φ₂)), τ³φ₃ = on_device(FT.(τ³φ₃)))
     end
 
-    batched = (; Eᵀ = device(FT.(transpose(E))), E⁻ᵀ = device(FT.(transpose(E⁻¹))),
-                 E⁻¹H̃ᵀ = device(FT.(transpose(E⁻¹ * V.H̃))), E⁻¹b̃ = device(FT.(reshape(E⁻¹ * V.b̃, 1, Nz))))
+    batched = (; Eᵀ = on_device(FT.(transpose(E))), E⁻ᵀ = on_device(FT.(transpose(E⁻¹))),
+                 E⁻¹H̃ᵀ = on_device(FT.(transpose(E⁻¹ * V.H̃))), E⁻¹b̃ = on_device(FT.(reshape(E⁻¹ * V.b̃, 1, Nz))))
 
-    modal_array() = device(zeros(CT, nlm, Nz))
+    modal_array() = on_device(zeros(CT, nlm, Nz))
     modal = Tuple((; x = modal_array(), y = modal_array(), gδ = modal_array(), gP = modal_array()) for _ in 1:3)
-    frozen = (; pˢ = device(zeros(FT, N, 1)), ρ = device(zeros(FT, N, Nz)), Π = device(zeros(FT, N, Nz)),
-                Πᶠ = device(zeros(FT, N, Nz + 1)))
+    frozen = (; pˢ = on_device(zeros(FT, N, 1)), ρ = on_device(zeros(FT, N, Nz)), Π = on_device(zeros(FT, N, Nz)),
+                Πᶠ = on_device(zeros(FT, N, Nz + 1)))
 
     S = op.spectral_scratch
     spectral = (; zero = similar(S.a), work = similar(S.a))
     fill!(spectral.zero.data, 0)
 
     return SpectralGravityWaveOperator(convert(FT, Δt), Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃, 𝒜ᵀ, Δσ, Tuple(tables),
-                                       device(FT.(reshape(c_l, :, 1))), device(FT.(reshape(λ, 1, :))),
+                                       on_device(FT.(reshape(c_l, :, 1))), on_device(FT.(reshape(λ, 1, :))),
                                        modal, frozen, spectral,
                                        NamedTuple{(:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)}(Tuple(modal_array() for _ in 1:9)),
-                                       device(zeros(FT, N, Nz + 1)), buoyancy_tangent(model),
+                                       on_device(zeros(FT, N, Nz + 1)), buoyancy_tangent(model),
                                        batched)
 end
 
@@ -765,13 +765,11 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
     ts = model.timestepper
-    tableau = ts.tableau
-    (; α, β, γ, c) = tableau
+    c = ts.tableau.c
     op = model.dynamics.horizontal_operator
     fast = fast_operator(ts, model, Δt)
     prognostic = prognostic_fields(model)
     names = keys(prognostic)
-    grid = model.grid
     scalar_names = layer_mass_scalar_names(model)
 
     tⁿ⁺¹ = model.clock.time + Δt
