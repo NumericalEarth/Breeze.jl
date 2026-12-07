@@ -2,8 +2,10 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.CelestialMechanics: cos_solar_zenith_angle, day_of_year, hour_angle,
-                                 solar_declination, equation_of_time
+                                 solar_declination, equation_of_time, solar_date_parameters
+using Breeze.AtmosphereModels: update_apparent_zenith!
 using Dates
+using Oceananigans
 using Dates: AbstractDateTime, DateTime, UTInstant, Millisecond
 using Test
 
@@ -76,5 +78,35 @@ Dates.second(dt::WrappedDateTime) = Dates.second(_as_datetime(dt))
 
         @test cos_solar_zenith_angle(1, 1, grid, WrappedDateTime(dt)) ==
               cos_solar_zenith_angle(1, 1, grid, dt)
+    end
+
+    # The kernel of the zenith angle of every column takes the date as numbers of the float type of the
+    # grid, computed on the host: it has no Float64 on a Float32 grid. In Float64 the values are those
+    # of `cos_solar_zenith_angle(datetime, λ, φ)`, bit for bit.
+    @testset "Zenith angle of the columns of a grid in its float type [$FT]" for FT in (Float32, Float64)
+        dt = DateTime(2024, 2, 29, 18, 30, 15)
+        date = solar_date_parameters(FT, dt)
+        @test all(value isa FT for value in date)
+        @test cos_solar_zenith_angle(date, FT(-125), FT(47)) isa FT
+
+        grid = LatitudeLongitudeGrid(CPU(), FT; size = (8, 6, 2), longitude = (0, 360), latitude = (-75, 75), z = (0, 1000))
+        @test Core.Compiler.return_type(cos_solar_zenith_angle, Tuple{typeof(date), FT, FT}) == FT
+        cos_zenith = zeros(FT, 8 * 6)
+        update_apparent_zenith!(cos_zenith, nothing, grid, dt)
+        λ = Oceananigans.Grids.λnodes(grid, Center())
+        φ = Oceananigans.Grids.φnodes(grid, Center())
+        reference = [max(cos_solar_zenith_angle(dt, Float64(λ[i]), Float64(φ[j])), 0) for i in 1:8, j in 1:6]
+        @test maximum(reference) > 0.5
+        if FT == Float64
+            @test reshape(cos_zenith, 8, 6) == reference
+            # And those are the formula written out, in the order of its operations
+            δ = solar_declination(day_of_year(dt))
+            solar_time(λ) = (18 + 30 / 60 + 15 / 3600) + λ / 15 + equation_of_time(day_of_year(dt)) / 60
+            written_out = [max(sin(deg2rad(φ[j])) * sin(δ) + cos(deg2rad(φ[j])) * cos(δ) * cos(deg2rad(15 * (solar_time(λ[i]) - 12))), 0)
+                           for i in 1:8, j in 1:6]
+            @test reference == written_out
+        else
+            @test reshape(cos_zenith, 8, 6) ≈ reference atol = 1e-5
+        end
     end
 end

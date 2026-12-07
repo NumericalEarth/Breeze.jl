@@ -228,7 +228,7 @@ end
 using Dates: AbstractDateTime, Millisecond, Dates
 using Oceananigans.Architectures: architecture
 using Oceananigans.Grids: λnode, φnode, Center
-using Breeze.CelestialMechanics: cos_solar_zenith_angle, earth_sun_distance_factor, day_of_year
+using Breeze.CelestialMechanics: cos_solar_zenith_angle, earth_sun_distance_factor, day_of_year, solar_date_parameters
 
 compute_datetime(dt::AbstractDateTime, epoch) = dt
 compute_datetime(t::Number, epoch::AbstractDateTime) = epoch + Millisecond(round(Int, 1000t))
@@ -355,18 +355,21 @@ function update_apparent_zenith!(cos_zenith, coordinate::Tuple, grid, datetime)
     return nothing
 end
 
-# Per-column (λ, φ) from the grid: launch a 2D kernel
+# Per-column (λ, φ) from the grid: launch a 2D kernel. What depends on the date alone (declination,
+# equation of time, UTC hour) is computed on the host and enters the kernel in the float type of the
+# grid: the kernel has no `Float64` on a `Float32` grid.
 function update_apparent_zenith!(cos_zenith, ::Nothing, grid, datetime)
     arch = architecture(grid)
-    launch!(arch, grid, :xy, _update_apparent_zenith!, cos_zenith, grid, datetime)
+    date = solar_date_parameters(eltype(grid), datetime)
+    launch!(arch, grid, :xy, _update_apparent_zenith!, cos_zenith, grid, date)
     return nothing
 end
 
-@kernel function _update_apparent_zenith!(cos_zenith, grid, datetime)
+@kernel function _update_apparent_zenith!(cos_zenith, grid, date)
     i, j = @index(Global, NTuple)
     λ = λnode(i, j, 1, grid, Center(), Center(), Center())
     φ = φnode(i, j, 1, grid, Center(), Center(), Center())
-    cos_θz = cos_solar_zenith_angle(datetime, λ, φ)
+    cos_θz = cos_solar_zenith_angle(date, λ, φ)
     c = column_index(i, j, grid.Nx)
     @inbounds cos_zenith[c] = max(cos_θz, 0)  # Clamp to positive (sun above horizon)
 end
