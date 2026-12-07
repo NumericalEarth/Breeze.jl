@@ -1,10 +1,13 @@
 #####
 ##### Column workspace: the per-column storage of the ecCKD radiation, for one batch of columns
 #####
-##### The columns are solved in batches of whole rows of the grid, `rows` rows of `Nx` columns at a
-##### time (`column_batches` of the radiation model), and the workspace holds one batch. Within a batch, column `c = i + (jᵇ - 1) Nx` is the `jᵇ`-th row of the
-##### batch, and with `N = Nz + Nₑ` layers (`Nₑ` extension layers) the arrays are laid out top-down
-##### in NumericalRadiation's convention.
+##### The columns of the grid are numbered linearly, `ℓ = i + (j - 1) Nx` (`column_index`), and solved
+##### in batches of `Nb` consecutive columns, whatever the `(Nx, Ny)` shape of the grid: whole rows of
+##### the grid (`column_batches` of the radiation model, `Nb = Nx × rows`), or any number of columns
+##### (`column_batch_size`), which is what batches a list of columns, `(Nx, Ny) = (N, 1)`. The
+##### workspace holds one batch. Column `c` of the batch that follows `column_offset` columns of the
+##### grid is column `ℓ = c + column_offset`, and with `N = Nz + Nₑ` layers (`Nₑ` extension layers)
+##### the arrays are laid out top-down in NumericalRadiation's convention.
 #####
 ##### The workspace holds what is expensive to recompute for every g point: the per-layer gas
 ##### optics stencil, gas amounts and water paths, and the interface temperatures with their
@@ -22,7 +25,7 @@
 $(TYPEDEF)
 
 Per-layer state, solver scratch and g-point fluxes of the ecCKD radiation of one batch of
-`Nb = Nx × rows` columns of `N` layers, `Nz` of them on the grid, with `Ng` the larger of the
+`Nb` columns of `N` layers, `Nz` of them on the grid, with `Ng` the larger of the
 numbers of longwave and shortwave g points.
 
 Fields:
@@ -46,7 +49,8 @@ Fields:
   top, `(Nb, Nₑ + 1)`, or `nothing` without an overlying atmosphere
 - `cos_zenith`: Cosine of the solar zenith angle of every column of the grid, `(Nx Ny,)`
 - `extension`: The materialized [`OverlyingAtmosphereColumn`](@ref) above the grid top, or `nothing`
-- `rows`: The number of grid rows in a batch
+
+The number of columns of a batch is the first dimension of the layer arrays (`batch_columns`).
 
 Arrays of different sizes carry separate types: Reactant's kernel arrays encode their
 dimensions in the type.
@@ -72,7 +76,6 @@ struct ColumnWorkspace{FT, AF, FF, GL, GI, GF, S, W, B, P, V, X}
     extension_pressure :: P
     cos_zenith :: V
     extension :: X
-    rows :: Int
 end
 
 """
@@ -131,14 +134,13 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Allocate a zeroed [`ColumnWorkspace`](@ref) of float type `FT` on architecture `arch` for batches
-of `rows` rows of `Nx` columns of `N` layers, and the cosine of the solar zenith angle of all `Nc`
+of `Nb` columns of `N` layers, and the cosine of the solar zenith angle of all `Nc`
 columns of the grid. `gas_model` gives the number of g points and decides whether there are
 stencils to store, `cloud` whether there are water paths, and `extension` (a materialized
 [`OverlyingAtmosphereColumn`](@ref) or `nothing`) whether there are extension pressures and how
 many of the `N` layers lie on the grid.
 """
-function ColumnWorkspace(arch, FT, Nx, rows, Nc, N, gas_model, cloud, extension)
-    Nb = Nx * rows
+function ColumnWorkspace(arch, FT, Nb, Nc, N, gas_model, cloud, extension)
     Ng = max(length(gas_model.longwave_weights), length(gas_model.shortwave_weights))
     Nz = N - number_of_extension_layers(extension)
     layers() = on_architecture(arch, zeros(FT, Nb, N))
@@ -157,7 +159,7 @@ function ColumnWorkspace(arch, FT, Nx, rows, Nc, N, gas_model, cloud, extension)
                                g_point_layers(), g_point_layers(), g_point_layers(), g_point_layers(), g_point_layers(),
                                g_point_interfaces(), g_point_interfaces(),
                                g_point_faces(), g_point_faces(),
-                               extension_pressure, cos_zenith, extension, rows)
+                               extension_pressure, cos_zenith, extension)
 end
 
 function layer_stencils(arch, FT, Nb, N, ::EcCKDTabulatedGasOpticsModel)
@@ -203,8 +205,7 @@ Adapt.adapt_structure(to, workspace::ColumnWorkspace{FT}) where FT =
                         adapt(to, workspace.downwelling),
                         adapt(to, workspace.extension_pressure),
                         adapt(to, workspace.cos_zenith),
-                        adapt(to, workspace.extension),
-                        workspace.rows)
+                        adapt(to, workspace.extension))
 
 Base.eltype(::ColumnWorkspace{FT}) where FT = FT
 Base.eltype(::Type{<:ColumnWorkspace{FT}}) where FT = FT
@@ -219,7 +220,7 @@ The number of layers of the extended columns, `N = Nz + Nₑ`.
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-The number of columns of a batch, `Nb = Nx × rows`.
+The number of columns of a batch, `Nb`.
 """
 @inline batch_columns(workspace::ColumnWorkspace) = size(workspace.dry_air, 1)
 
@@ -233,20 +234,39 @@ The number of faces of the grid's layers, `Nz + 1`.
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-The batches of the rows of `grid` that `workspace` holds one at a time: the `(row_offset, size)` of
-each, with `row_offset` the number of grid rows before the batch and `size = (Nx, rows)` the columns
-it solves. Every batch is full, so the column kernels compile for one size: when the rows do not
-divide `Ny`, the final batch overlaps the one before it (as for the RRTMGP optics), and the
-overlapping columns are solved twice.
+The batches of the columns of `grid` that `workspace` holds one at a time: the `column_offset` of
+each, the number of columns of the grid (in the linear order `ℓ = i + (j - 1) Nx`) before the batch,
+which solves columns `column_offset .+ (1:Nb)`. Every batch is full, so the column kernels compile
+for one size: when `Nb` does not divide the number of columns, the final batch overlaps the one
+before it (as for the RRTMGP optics), and the overlapping columns are solved twice, to the same
+values.
 """
 function column_batches(workspace::ColumnWorkspace, grid)
-    Nx, Ny = size(grid, 1), size(grid, 2)
-    rows = workspace.rows
-    return ((min(j₀, Ny - rows), (Nx, rows)) for j₀ in 0:rows:Ny-1)
+    Nc = size(grid, 1) * size(grid, 2)
+    Nb = batch_columns(workspace)
+    return (min(c₀, Nc - Nb) for c₀ in 0:Nb:Nc-1)
 end
 
-# Column `c` of the batch, row `jᵇ` of it
-@inline batch_column(i, jᵇ, Nx) = i + (jᵇ - 1) * Nx
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The number of columns of a batch of the ecCKD radiation on a grid of `(Nx, Ny)` columns:
+`column_batch_size` consecutive columns in the linear order `ℓ = i + (j - 1) Nx` (at most all of
+them), or the whole rows of `column_batches` batches, or with neither all the columns.
+"""
+resolve_column_batch_size(::Nothing, column_batches, Nx, Ny) = Nx * resolve_column_batch_rows(column_batches, Ny)
+
+function resolve_column_batch_size(column_batch_size::Integer, column_batches, Nx, Ny)
+    isnothing(column_batches) ||
+        throw(ArgumentError("give either column_batch_size (columns per batch) or column_batches " *
+                            "(number of batches of whole rows), not both"))
+    column_batch_size ≥ 1 || throw(ArgumentError("column_batch_size must be at least 1; got $column_batch_size"))
+    return min(Int(column_batch_size), Nx * Ny)
+end
+
+# The grid indices of column `ℓ = i + (j - 1) Nx` (the inverse of `column_index`)
+@inline column_i(ℓ, Nx) = rem(ℓ - 1, Nx) + 1
+@inline column_j(ℓ, Nx) = div(ℓ - 1, Nx) + 1
 
 # The scratch of g point `g` of batch column `c`: the shortwave adding method's, and the longwave
 # solution's transmittance and upward source in two of the same rows

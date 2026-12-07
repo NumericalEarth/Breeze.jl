@@ -182,6 +182,11 @@ table) is carried by the gas optics model.
   separate set of kernel launches with one work item per g point of every column, so on a GPU
   keep `Ng` times the columns of a batch to several times the number of work items the GPU runs
   at once.
+- `column_batch_size`: Number of columns of a batch (default: `nothing`), instead of
+  `column_batches`: the batches are then `column_batch_size` consecutive columns in the linear
+  order `ℓ = i + (j - 1) Nx`, whatever the `(Nx, Ny)` shape of the grid. This is how to batch a list
+  of columns, `(Nx, Ny) = (N, 1)` (the grid of `spectral_column_grid`), which has one row. When it
+  does not divide the number of columns, the final batch overlaps the one before it.
 """
 function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  optics::EcCKDOptics,
@@ -198,7 +203,8 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  liquid_effective_radius = ConstantRadiusParticles(10e-6),
                                                  ice_effective_radius = ConstantRadiusParticles(30e-6),
                                                  overlying_atmosphere = OverlyingAtmosphereColumn(eltype(grid)),
-                                                 column_batches = nothing)
+                                                 column_batches = nothing,
+                                                 column_batch_size = nothing)
 
     FT = eltype(grid)
     arch = architecture(grid)
@@ -235,8 +241,8 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
 
     Nx, Ny, Nz = size(grid)
     N = Nz + number_of_extension_layers(extension)
-    rows = resolve_column_batch_rows(column_batches, Ny)
-    workspace = ColumnWorkspace(arch, FT, Nx, rows, Nx * Ny, N, gas_model, longwave_cloud, extension)
+    Nb = resolve_column_batch_size(column_batch_size, column_batches, Nx, Ny)
+    workspace = ColumnWorkspace(arch, FT, Nb, Nx * Ny, N, gas_model, longwave_cloud, extension)
     initialize_cos_zenith!(workspace.cos_zenith, solar_position)
 
     surface_emissivity = constant_field_property(surface_emissivity, FT)
@@ -290,7 +296,11 @@ optics_summary(rtm::EcCKDRadiativeTransferModel) =
 
 function Base.show(io::IO, rtm::EcCKDRadiativeTransferModel)
     show_radiation_summary(io, rtm)
-    print(io, "├── diffuse_surface_albedo: ", rtm.surface_radiation.diffuse_surface_albedo, "\n",
-              "├── optics: ", optics_summary(rtm), "\n",
+    print(io, "├── diffuse_surface_albedo: ", rtm.surface_radiation.diffuse_surface_albedo, "\n")
+    Nx, Ny, _ = size(rtm.flux_divergence)
+    Nb = batch_columns(rtm.atmospheric_state)
+    isnothing(rtm.column_batches) && Nb < Nx * Ny &&
+        print(io, "├── column_batch_size: ", Nb, " columns (", cld(Nx * Ny, Nb), " batches of ", Nx * Ny, " columns)\n")
+    print(io, "├── optics: ", optics_summary(rtm), "\n",
               "└── overlying_atmosphere: ", extension_summary(rtm.atmospheric_state.extension))
 end

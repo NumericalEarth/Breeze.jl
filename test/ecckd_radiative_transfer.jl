@@ -468,15 +468,17 @@ previous_float_type = Oceananigans.defaults.FloatType
     @testset "Column batches" begin
         # Three batches of 2 rows of 3 columns (the last overlapping the second, since 2 rows do
         # not divide 5) solve the same fluxes as one batch of the whole grid, bit for bit, and
-        # hold only one batch of per-column storage
+        # hold only one batch of per-column storage. So do batches of consecutive columns that are
+        # not whole rows: 4 columns (four batches, the last overlapping the third), 7 columns, 1
+        # column, and a size beyond the grid, which is one batch of all 15 columns.
         Oceananigans.defaults.FloatType = Float64
         constants = ThermodynamicConstants()
         grid = RectilinearGrid(default_arch; size = (3, 5, 8), x = (0, 3), y = (0, 5), z = (0, 3kilometers),
                                topology = (Periodic, Periodic, Bounded))
-        fluxes = map((3, nothing)) do column_batches
+        function solve(; kw...)
             radiation = RadiativeTransferModel(grid, EcCKDOptics(clouds = CloudScatteringTables()), constants;
                                                surface_temperature = 300, surface_albedo = 0.1,
-                                               solar_position = FixedCosineZenith(0.5), column_batches)
+                                               solar_position = FixedCosineZenith(0.5), kw...)
             reference_state = ReferenceState(grid, constants; base_pressure = 101325, potential_temperature = 300)
             model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state),
                                     formulation = :LiquidIcePotentialTemperature, radiation,
@@ -486,20 +488,38 @@ previous_float_type = Oceananigans.defaults.FloatType
             qᵗ(x, y, z) = (1 + 0.1 * x + 0.3 * y) * 0.012 * exp(-z / 2500)
             set!(model; θ, qᵗ)
             workspace = radiation.atmospheric_state
-            return (rows = workspace.rows, columns = NumericalRadiationExt.batch_columns(workspace),
+            return (columns = NumericalRadiationExt.batch_columns(workspace),
+                    offsets = collect(NumericalRadiationExt.column_batches(workspace, grid)),
+                    summary = sprint(show, radiation),
                     lw_up = Array(interior(radiation.upwelling_longwave_flux)),
                     lw_dn = Array(interior(radiation.downwelling_longwave_flux)),
                     sw_up = Array(interior(radiation.upwelling_shortwave_flux)),
                     sw_dn = Array(interior(radiation.downwelling_shortwave_flux)))
         end
-        batched, whole = fluxes
-        @test batched.rows == 2 && batched.columns == 6
-        @test whole.rows == 5 && whole.columns == 15
-        @test batched.lw_up == whole.lw_up
-        @test batched.lw_dn == whole.lw_dn
-        @test batched.sw_up == whole.sw_up
-        @test batched.sw_dn == whole.sw_dn
-        @test length(unique(batched.lw_up[:, :, end])) == 15
+        whole = solve()
+        @test whole.columns == 15 && whole.offsets == [0]
+        @test length(unique(whole.lw_up[:, :, end])) == 15
+        @test !occursin("column_batch_size", whole.summary)
+
+        batched = Any[solve(column_batches = 3)]
+        @test batched[1].columns == 6 && batched[1].offsets == [0, 6, 9]
+
+        for (column_batch_size, columns, offsets) in ((4, 4, [0, 4, 8, 11]), (7, 7, [0, 7, 8]), (1, 1, collect(0:14)), (100, 15, [0]))
+            linear = solve(; column_batch_size)
+            @test linear.columns == columns && linear.offsets == offsets
+            @test occursin("column_batch_size: $columns columns", linear.summary) == (columns < 15)
+            push!(batched, linear)
+        end
+
+        for b in batched
+            @test b.lw_up == whole.lw_up
+            @test b.lw_dn == whole.lw_dn
+            @test b.sw_up == whole.sw_up
+            @test b.sw_dn == whole.sw_dn
+        end
+
+        @test_throws ArgumentError solve(column_batches = 3, column_batch_size = 4)
+        @test_throws ArgumentError solve(column_batch_size = 0)
     end
 
     @testset "Scheduling" begin

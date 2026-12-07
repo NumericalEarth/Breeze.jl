@@ -49,22 +49,22 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the gas optics stencil, gas amounts and water paths of every layer and the temperature of
-every interface, with its bracket on the Planck source table, of the `batch_size = (Nx, rows)` columns of the batch of `state`, and store them in
+every interface, with its bracket on the Planck source table, of the `batch_size` columns of the batch of `state`, and store them in
 `workspace` for the column kernel.
 """
 function compute_layer_state!(workspace, state, gas_model, batch_size)
     grid = state.grid
     N = number_of_layers(workspace)
     arch = architecture(grid)
-    launch!(arch, grid, (batch_size..., N), _compute_layer_state!, workspace, grid, state, gas_model)
-    launch!(arch, grid, (batch_size..., N + 1), _compute_interface_temperature!, workspace, grid, state, gas_model)
+    launch!(arch, grid, (batch_size, N), _compute_layer_state!, workspace, grid, state, gas_model)
+    launch!(arch, grid, (batch_size, N + 1), _compute_interface_temperature!, workspace, grid, state, gas_model)
     return nothing
 end
 
 @kernel function _compute_layer_state!(workspace, grid, state, gas_model)
-    i, jᵇ, k = @index(Global, NTuple)
-    c = batch_column(i, jᵇ, grid.Nx)
-    layer = layer_state(i, jᵇ + state.row_offset, k, grid, state)
+    c, k = @index(Global, NTuple)
+    ℓ = c + state.column_offset
+    layer = layer_state(column_i(ℓ, grid.Nx), column_j(ℓ, grid.Nx), k, grid, state)
     @inbounds begin
         workspace.dry_air[c, k] = layer.dry_air
         workspace.water_vapor[c, k] = layer.water_vapor
@@ -76,9 +76,9 @@ end
 end
 
 @kernel function _compute_interface_temperature!(workspace, grid, state, gas_model)
-    i, jᵇ, k = @index(Global, NTuple)
-    c = batch_column(i, jᵇ, grid.Nx)
-    T = interface_temperature(i, jᵇ + state.row_offset, k, grid, state)
+    c, k = @index(Global, NTuple)
+    ℓ = c + state.column_offset
+    T = interface_temperature(column_i(ℓ, grid.Nx), column_j(ℓ, grid.Nx), k, grid, state)
     @inbounds workspace.interface_temperatures[c, k] = T
     store_source_bracket!(workspace.source_bracket, c, k, source_table_bracket(gas_model, T))
 end
