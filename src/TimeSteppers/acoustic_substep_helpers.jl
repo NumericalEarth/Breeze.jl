@@ -72,7 +72,7 @@ stage_start_state(timestepper, model) = timestepper.U⁰
 function cache_transport_velocity!(model)
     substepper = model.timestepper.substepper
     w_cache = substepper.time_averaged_vertical_velocity_cache
-    copyto!(parent(w_cache), parent(transport_velocities(model).w))
+    copy_parent!(w_cache, transport_velocities(model).w)
 
     # The moisture's part of the loop's pressure pairs the moisture tendencies with the divergence
     # of the mass flux they were built with, which the next acoustic loop likewise overwrites.
@@ -139,10 +139,11 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
 
     # The scalars' implicit solves, several fields per column thread, once every scalar has taken
     # its explicit update: no scalar's implicit coefficients depend on another scalar.
+    # The solvers and their scratch are per region; a tuple of requests is split into regions.
     if !isnothing(implicit_solver)
-        scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
-        implicit_steps_in_place!(implicit_requests, implicit_solver, scratch, model.closure, model.closure_fields,
-                                 model.clock, fields(model), kernel_Δt, ρ)
+        @apply_regionally scalar_implicit_steps!(Tuple(implicit_requests), model.timestepper.substepper, implicit_solver,
+                                                 model.closure, model.closure_fields, model.clock, fields(model),
+                                                 kernel_Δt, ρ)
     end
 
     # The tracers' solves have just moved sedimenting condensate implicitly; move its latent
@@ -154,6 +155,13 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     isnothing(model.timestepper.implicit_solver) ||
         implicit_sedimentation_step!(model, Δt_stage, velocities, model.formulation, ρ)
 
+    return nothing
+end
+
+function scalar_implicit_steps!(requests, substepper, implicit_solver, closure, closure_fields, clock, model_fields,
+                                Δt, density)
+    scratch = implicit_step_scratch(substepper, implicit_solver)
+    implicit_steps_in_place!(requests, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density)
     return nothing
 end
 
@@ -281,7 +289,7 @@ cache_transport_density_tendency!(::PostLoopScalarTendencies, substepper, model)
 function cache_post_loop_transport!(model)
     substepper = model.timestepper.substepper
     w_cache = substepper.time_averaged_vertical_velocity_cache
-    copyto!(parent(w_cache), parent(transport_velocities(model).w))
+    copy_parent!(w_cache, transport_velocities(model).w)
     compute_transport_density_tendency!(substepper, model, transport_velocities(model),
                                         scalar_state_dry_density(model))
     return nothing
@@ -331,8 +339,8 @@ post_loop_scalar_tendency_kernel(timestepper, model) = add_scalar_tendency!
 # wᴸ = wᵉ + wⁱ). The full wᴸ is cached, not the clipped wᵉ, which loses the remainder in
 # saturated cells.
 cache_advecting_state!(model) =
-    cache_advecting_state!(model.timestepper.substepper.vertical_velocity_cache,
-                           model.timestepper.substepper.density_cache, model)
+    @apply_regionally cache_advecting_state!(model.timestepper.substepper.vertical_velocity_cache,
+                                             model.timestepper.substepper.density_cache, model)
 
 cache_advecting_state!(::Nothing, ::Nothing, model) = nothing
 
@@ -398,8 +406,8 @@ function add_implicit_advection_tendency!(model, advection::AdaptiveImplicitVert
     w, ρᵈ = advecting_state(model)
     θ_name = thermodynamic_density_name(model.formulation)
     ρθ = prognostic_fields(model)[θ_name]
-    launch!(architecture(grid), grid, :xyz, _implicit_advection_base_tendency!,
-            model.timestepper.Gⁿ[θ_name], grid, scheme, td, w, ρθ, ρᵈ)
+    @apply_regionally launch!(architecture(grid), grid, :xyz, _implicit_advection_base_tendency!,
+                              model.timestepper.Gⁿ[θ_name], grid, scheme, td, w, ρθ, ρᵈ)
     return nothing
 end
 
@@ -415,7 +423,7 @@ postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ) = implici
 # tridiagonal system, the operator split WRF and CM1 use. The advecting velocity must be the one
 # the field's slow tendency was built with (the stage-entry predictor velocities).
 implicit_substep!(model, Δt_stage) =
-    implicit_substep!(model, model.timestepper.implicit_solver, Δt_stage)
+    @apply_regionally implicit_substep!(model, model.timestepper.implicit_solver, Δt_stage)
 
 # No implicit solver ⇒ nothing in the model is vertically implicit.
 implicit_substep!(model, ::Nothing, Δt_stage) = nothing

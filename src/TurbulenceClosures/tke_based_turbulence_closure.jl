@@ -337,8 +337,18 @@ Adapt.adapt_structure(to, fields::TKEClosureFields) =
                      adapt(to, fields.subgrid_cloud),
                      adapt(to, fields.column_stability))
 
-BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...; kw...) =
-    fill_halo_regions!((fields.Kᵘ, fields.Kᶜ, fields.Kᵉ), args...; kw...)
+@regional TKEClosureFields
+
+# The halos of a Yin-Yang panel are interpolated from the other panel with 4 × 4 Lagrange stencils, which
+# overshoot: next to a sharp jump in the diffusivity, such as the edge of a turbulent layer, they would produce
+# negative diffusivities in the halo. A negative `Kᵘ` beside the panel edge makes the vertical viscosity of the
+# edge velocity anti-diffusive and the shear production there negative, which grows a two-grid-point
+# oscillation in u and negative TKE until the model blows up. The bounded fill keeps the halos within the
+# range of their nonnegative donors.
+function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...; kw...)
+    fill_bounded_halo_regions!((fields.Kᵘ, fields.Kᶜ, fields.Kᵉ), args...; kw...)
+    return nothing
+end
 
 function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure)
     face_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Face()))
@@ -674,6 +684,11 @@ end
 function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
                                                          closure::FlavorOfTKEClosure,
                                                          model; parameters = :xyz)
+    @apply_regionally launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
+    return nothing
+end
+
+function launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
     grid = model.grid
     arch = grid.architecture
     tracers = Oceananigans.TurbulenceClosures.buoyancy_tracers(model)
@@ -751,6 +766,11 @@ compute_subgrid_cloud!(::Nothing, closure_fields, closure, model, tracers, param
 end
 
 function AtmosphereModels.compute_closure_tendencies!(Gⁿ, closure_fields, closure::FlavorOfTKEClosure, model)
+    @apply_regionally launch_add_tke_tendencies!(Gⁿ, closure_fields, closure, model)
+    return nothing
+end
+
+function launch_add_tke_tendencies!(Gⁿ, closure_fields, closure, model)
     grid = model.grid
     arch = grid.architecture
     ρ = AtmosphereModels.total_density(model.dynamics)
