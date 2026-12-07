@@ -757,13 +757,35 @@ end
 # as the closure has them. The sinks are a linear term of the tridiagonal system, solved by
 # `diffuse_column!` with the mass μ′ = μ (1 - Δt Lᵉ).
 #
+# The buoyancy flux of an unstable face is that of the backward Euler step, not - Kᶜ N² of the state
+# the step starts from (`released_buoyancy_productionᶜᶜᶠ`).
+#
 # `heating` is what the enthalpy of the layer receives, in J m⁻²: minus the energy that the
 # turbulent kinetic energy takes from buoyancy, plus what its sinks return, minus the turbulent
 # kinetic energy that the lowest layer gains with the vapor of the ground, which `ρe` keeps through
 # the change of the surface pressure. The kinetic energy that the vapor brings is not taken from
 # the enthalpy: it crosses the ground with the vapor and is booked with the surface fluxes
 # (`_express_enthalpy_as_potential_temperature!`).
-@kernel function _step_turbulent_kinetic_energy!(ρe, e, μ′, γ, heating, ledger, grid, ρᵗ⁺, ρᵗ, Cᵉ, Cᵘ, Lᵉ, Kᶜ, N²,
+# The buoyancy flux through an unstable z-face (N² < 0) over one backward Euler step of the scalars.
+# The step mixes with the fluxes of the state it ends on, and it removes the instability it starts
+# from: between two layers a distance Δh apart the difference of buoyancy relaxes as
+# δb⁺ = δb / (1 + 2 D), with D = Kᶜ Δt / Δh² the diffusion number of the face, so the flux of the step is
+#
+#   B = - Kᶜ N² / (1 + 2 D) .
+#
+# For D ≪ 1 it is the flux - Kᶜ N² of the closure. For D ≫ 1 it is - N² Δh² / (2 Δt): over the step,
+# the potential energy that the unstable stratification of the face holds, and no more. The flux of
+# the initial state held over the step, Δt Kᶜ |N²|, is 2 D times what the mixing can release; the
+# diffusivity grows with the energy, so with long steps that source runs away (e of 100 m² s⁻² and Kᶜ
+# of 10⁵ m² s⁻¹ in convecting columns at Δt = 1200 s). A stable face (N² > 0) keeps the flux of the
+# closure, which is a sink in its implicit coefficient Lᵉ.
+@inline function released_buoyancy_productionᶜᶜᶠ(i, j, k, grid, Kᶜ, N², Δhᶠ, Δt)
+    B = buoyancy_productionᶜᶜᶠ(i, j, k, grid, Kᶜ, N²)
+    D = @inbounds Δt * Kᶜ[i, j, k] / Δhᶠ[i, j, k]^2
+    return ifelse(B > 0, B / (1 + 2 * D), B)
+end
+
+@kernel function _step_turbulent_kinetic_energy!(ρe, e, μ′, γ, heating, ledger, grid, ρᵗ⁺, ρᵗ, Cᵉ, Cᵘ, Lᵉ, Kᶜ, N², Δhᶠ,
                                                  u, v, u★, v★, Δt)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
@@ -781,7 +803,7 @@ end
 
         𝒫 = (from_x_faces(i, j, k, grid, x_velocity_dissipation, u, u★, ρᵗ⁺, Cᵘ, Δt) +
              from_y_faces(i, j, k, grid, y_velocity_dissipation, v, v★, ρᵗ⁺, Cᵘ, Δt))
-        B = ℑbzᵃᵃᶜ(i, j, k, grid, buoyancy_productionᶜᶜᶠ, Kᶜ, N²)
+        B = ℑbzᵃᵃᶜ(i, j, k, grid, released_buoyancy_productionᶜᶜᶠ, Kᶜ, N², Δhᶠ, Δt)
         ℬ = Δt * μ * max(0, B)
 
         μ′[i, j, k] = μ * (1 - Δt * Lᵉ[i, j, k])
@@ -1011,7 +1033,8 @@ function launch_energy_mixing!(mixing, model, Δt)
     launch!(arch, grid, :xy, _step_turbulent_kinetic_energy!,
             model.tracers[TKE_NAME], scratch.specific_turbulent_kinetic_energy, scratch.implicit_mass, γ,
             scratch.heating, conversions, grid, scratch.total_density, dynamics.density, C.energy, C.momentum,
-            closure_fields.Lᵉ, closure_fields.Kᶜ, closure_fields.N², u, v, scratch.x_velocity, scratch.y_velocity, Δt)
+            closure_fields.Lᵉ, closure_fields.Kᶜ, closure_fields.N², mixing.heights.interface_spacing,
+            u, v, scratch.x_velocity, scratch.y_velocity, Δt)
 
     ρ = dynamics.density
     ρqᵗ = scratch.initial_water_density
