@@ -134,26 +134,35 @@ surface_precipitation_flux(dynamics::MoistHydrostaticDynamics) =
 # heating is not a flux through a boundary: it is the potential energy that falling rain leaves
 # in the air it falls through, reported beside the fluxes.
 #
-# The accumulated fluxes are Float64 whatever the float type of the grid: over years a column holds
+# The accumulated fluxes are compensated sums in the float type of the grid: over years a column holds
 # thousands of kg m⁻² of rain, where the spacing of Float32 (about 5e-4 kg m⁻² at 6000 kg m⁻²) is
-# not small beside the rain of one step, so Float32 totals would drop or round the light rain.
-# The Courant number is a running maximum, not a sum, and keeps the float type of the grid.
+# not small beside the rain of one step, so a plain Float32 total would drop or round the light rain.
+# Each total has a carry (`*_carry`) that holds what the additions have rounded away, so that the
+# total is the sum of its increments to the rounding of the total itself, with no arithmetic wider
+# than that of the grid (a device may have no Float64). `total - carry`, taken in a wider type, is
+# the sum to the rounding of the carry.
+# The Courant number is a running maximum, not a sum.
 function precipitation_ledger(grid)
     return (surface_rain = accumulation_field(grid),                              # kg m⁻²
             precipitation_energy = accumulation_field(grid),                      # J m⁻²: P (cˡ T - ℒˡ₀ + Φˢ) + kinetic
             precipitation_kinetic_energy = accumulation_field(grid),              # J m⁻²: the kinetic part, P Σ ΔB 𝒦
             rain_frictional_heating = accumulation_field(grid),                   # J m⁻²
-            maximum_sedimentation_courant = Field{Center, Center, Nothing}(grid)) # V Δt / (physical depth)
+            maximum_sedimentation_courant = Field{Center, Center, Nothing}(grid), # V Δt / (physical depth)
+            surface_rain_carry = accumulation_field(grid),                        # what the totals have rounded away
+            precipitation_energy_carry = accumulation_field(grid),
+            precipitation_kinetic_energy_carry = accumulation_field(grid),
+            rain_frictional_heating_carry = accumulation_field(grid))
 end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return a two-dimensional `Field{Center, Center, Nothing}` on `grid` with element type `Float64`,
-for a total accumulated over an integration. A total that grows over years while each time step
-adds a small increment loses those increments in `Float32`, whatever the float type of the grid.
+Return a two-dimensional `Field{Center, Center, Nothing}` on `grid`, in the float type of the grid,
+for a total accumulated over an integration or for the carry of one. A total that grows over years
+while each time step adds a small increment loses those increments in `Float32`; `accumulate_ledger!`
+with a carry keeps them.
 """
-accumulation_field(grid) = Field{Center, Center, Nothing}(grid, Float64)
+accumulation_field(grid) = Field{Center, Center, Nothing}(grid)
 
 # Add `increment` to the accumulated total `ledger[i, j, 1]`, in the element type of the total
 @inline function accumulate_ledger!(ledger, i, j, increment)
@@ -161,21 +170,40 @@ accumulation_field(grid) = Field{Center, Center, Nothing}(grid, Float64)
     return nothing
 end
 
+# Add `increment` to the accumulated total `ledger[i, j, 1]` with the compensation of Kahan: `carry`
+# holds what the additions have rounded the total up by (the sum of the increments is total - carry),
+# is taken from the increment before it is added, and takes the rounding of this addition, which is
+# recovered exactly from the larger of the two terms.
+@inline function accumulate_ledger!(ledger, carry, i, j, increment)
+    @inbounds begin
+        total = ledger[i, j, 1]
+        compensated = convert(eltype(ledger), increment) - carry[i, j, 1]
+        new_total = total + compensated
+        carry[i, j, 1] = ifelse(abs(total) ≥ abs(compensated), (new_total - total) - compensated, (new_total - compensated) - total)
+        ledger[i, j, 1] = new_total
+    end
+    return nothing
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Restore the fields of `ledger` from the checkpointed state `from`, converting the saved data to the
-element type of each field. Checkpoints written before the accumulated totals were `Float64` hold
-them in the float type of the grid.
+element type of each field: checkpoints written while the accumulated totals were `Float64` on every
+grid hold them in `Float64`. A field that `from` does not have is set to zero: checkpoints written
+before the totals were compensated sums have no carries.
 """
 function restore_ledger!(ledger::NamedTuple, from)
     for name in keys(ledger)
-        restore_ledger_field!(ledger[name], from[name])
+        restore_ledger_field!(ledger[name], haskey(from, name) ? from[name] : nothing)
     end
     return ledger
 end
 
-restore_ledger_field!(field, ::Nothing) = nothing
+function restore_ledger_field!(field, ::Nothing)
+    fill!(field, 0)
+    return nothing
+end
 
 function restore_ledger_field!(field, from)
     FT = eltype(field)
@@ -1665,10 +1693,10 @@ end
 
         kinetic_outflow = - surface_pressure_kinetic_energy(i, j, grid, - inflow, dynamics.surface_pressure_coefficient,
                                                             velocities.u, velocities.v, g)
-        accumulate_ledger!(ledger.surface_rain, i, j, inflow / g)
-        accumulate_ledger!(ledger.precipitation_energy, i, j, (enthalpy_inflow + inflow * Φˢ[i, j, 1]) / g + kinetic_outflow)
-        accumulate_ledger!(ledger.precipitation_kinetic_energy, i, j, kinetic_outflow)
-        accumulate_ledger!(ledger.rain_frictional_heating, i, j, friction)
+        accumulate_ledger!(ledger.surface_rain, ledger.surface_rain_carry, i, j, inflow / g)
+        accumulate_ledger!(ledger.precipitation_energy, ledger.precipitation_energy_carry, i, j, (enthalpy_inflow + inflow * Φˢ[i, j, 1]) / g + kinetic_outflow)
+        accumulate_ledger!(ledger.precipitation_kinetic_energy, ledger.precipitation_kinetic_energy_carry, i, j, kinetic_outflow)
+        accumulate_ledger!(ledger.rain_frictional_heating, ledger.rain_frictional_heating_carry, i, j, friction)
         add_surface_precipitation!(dynamics.moisture.surface_precipitation, i, j, inflow / g, zero(inflow), step_Δt)
         ledger.maximum_sedimentation_courant[i, j, 1] = max(ledger.maximum_sedimentation_courant[i, j, 1], courant)
     end
@@ -1828,10 +1856,10 @@ end
         outflow = g * Δt * surface_precipitation[i, j, 1]
         kinetic_outflow = - surface_pressure_kinetic_energy(i, j, grid, - outflow, dynamics.surface_pressure_coefficient,
                                                             velocities.u, velocities.v, g)
-        accumulate_ledger!(ledger.surface_rain, i, j, outflow / g)
-        accumulate_ledger!(ledger.precipitation_energy, i, j, kinetic_outflow)
+        accumulate_ledger!(ledger.surface_rain, ledger.surface_rain_carry, i, j, outflow / g)
+        accumulate_ledger!(ledger.precipitation_energy, ledger.precipitation_energy_carry, i, j, kinetic_outflow)
         add_surface_precipitation!(dynamics.moisture.surface_precipitation, i, j, outflow / g, zero(outflow), Δt)
-        accumulate_ledger!(ledger.precipitation_kinetic_energy, i, j, kinetic_outflow)
+        accumulate_ledger!(ledger.precipitation_kinetic_energy, ledger.precipitation_kinetic_energy_carry, i, j, kinetic_outflow)
     end
 
     change_column_surface_pressure!(i, j, grid, - outflow, ρθ, column_enthalpy, scaled, ρqˣ, dynamics, constants, κ, g)
@@ -1896,9 +1924,9 @@ end
 
         kinetic_outflow = - surface_pressure_kinetic_energy(i, j, grid, - weight, dynamics.surface_pressure_coefficient,
                                                             velocities.u, velocities.v, g)
-        accumulate_ledger!(ledger.surface_rain, i, j, weight / g)
-        accumulate_ledger!(ledger.precipitation_energy, i, j, enthalpy_outflow + weight * Φˢ[i, j, 1] / g + kinetic_outflow)
-        accumulate_ledger!(ledger.precipitation_kinetic_energy, i, j, kinetic_outflow)
+        accumulate_ledger!(ledger.surface_rain, ledger.surface_rain_carry, i, j, weight / g)
+        accumulate_ledger!(ledger.precipitation_energy, ledger.precipitation_energy_carry, i, j, enthalpy_outflow + weight * Φˢ[i, j, 1] / g + kinetic_outflow)
+        accumulate_ledger!(ledger.precipitation_kinetic_energy, ledger.precipitation_kinetic_energy_carry, i, j, kinetic_outflow)
         add_surface_precipitation!(dynamics.moisture.surface_precipitation, i, j, weight / g, frozen, Δt)
     end
 
@@ -1969,9 +1997,9 @@ end
         enthalpy_outflow = Δt * 𝒬⁺
         kinetic_outflow = - surface_pressure_kinetic_energy(i, j, grid, - weight, dynamics.surface_pressure_coefficient,
                                                             velocities.u, velocities.v, g)
-        accumulate_ledger!(ledger.surface_rain, i, j, weight / g)
-        accumulate_ledger!(ledger.precipitation_energy, i, j, enthalpy_outflow + weight * Φˢ[i, j, 1] / g + kinetic_outflow)
-        accumulate_ledger!(ledger.precipitation_kinetic_energy, i, j, kinetic_outflow)
+        accumulate_ledger!(ledger.surface_rain, ledger.surface_rain_carry, i, j, weight / g)
+        accumulate_ledger!(ledger.precipitation_energy, ledger.precipitation_energy_carry, i, j, enthalpy_outflow + weight * Φˢ[i, j, 1] / g + kinetic_outflow)
+        accumulate_ledger!(ledger.precipitation_kinetic_energy, ledger.precipitation_kinetic_energy_carry, i, j, kinetic_outflow)
         add_surface_precipitation!(dynamics.moisture.surface_precipitation, i, j, weight / g,
                                    Δt * fallout.frozen_surface_water_flux[i, j, 1], Δt)
     end
