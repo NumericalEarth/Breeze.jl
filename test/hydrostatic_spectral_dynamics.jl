@@ -1227,18 +1227,22 @@ end
             spectral_column_grid(CPU(), Float64; truncation = 21, z = z_or_σ) :
             spectral_column_grid(CPU(), Float64; truncation = 21, σ_faces = z_or_σ)
         model = AtmosphereModel(small_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
-                                coriolis = nothing, forcing = held_suarez_forcings(Float64), timestepper)
+                                coriolis = nothing, forcing = held_suarez_forcings(Float64), timestepper,
+                                tracers = (:c, :d))
         M = size(small_grid, 1)
         λ = [small_grid.λᶜᶜᵃ[i, 1] for i in 1:M]
         φ = [small_grid.φᶜᶜᵃ[i, 1] for i in 1:M]
         θ = [300 * σᶜ[k]^(-2/7) + 2 * cosd(φ[i]) * sind(2λ[i]) for i in 1:M, _ in 1:1, k in 1:4]
         u = [20 * cosd(φ[i]) * σᶜ[k] + 3 * sind(3λ[i]) * cosd(φ[i])^2 for i in 1:M, _ in 1:1, k in 1:4]
-        set!(model; intrinsic_velocities = true, u, v = 0, θ)
+        # The tracers of dry air are in the passes of the mass flux: one uniform per unit mass, one not
+        d = [1 + cosd(φ[i]) * sind(2λ[i]) / 2 + σᶜ[k] for i in 1:M, _ in 1:1, k in 1:4]
+        set!(model; u, v = 0, θ, c = 1, d)
         for _ in 1:3
             time_step!(model, 600)
         end
         return map(f -> Array(interior(f)), (model.dynamics.surface_pressure, model.velocities.u, model.velocities.v,
-                                             model.formulation.potential_temperature_density))
+                                             model.formulation.potential_temperature_density,
+                                             model.tracers.c, model.tracers.d, model.dynamics.density))
     end
 
     try
@@ -1249,6 +1253,8 @@ end
                 @test a ≈ b rtol = 1e-9
             end
             @test maximum(abs, batched[2]) > 10
+            @test maximum(abs, batched[5] ./ batched[7] .- 1) < 1e-11
+            @test maximum(abs, batched[6] ./ batched[7] .- 1) > 0.1
         end
     finally
         ext.SPECTRAL_TRANSFORM[] = default
@@ -1259,7 +1265,8 @@ end
 # passes and the kernels of the mass and of the thermodynamic density, and the switches of the
 # prototype ladder take the same paths as field by field
 # The last case has cloud: the fast operator acts on the buoyancy through its equilibrium tangent there.
-# The last case carries twelve passive tracers with the water: the batched passes take the prognostic fields
+# The last case carries twelve passive tracers with the water: the batched passes take every transported
+# density of the model, and the tracer that is uniform per unit mass stays so
 # of the model, however many
 @testset "Batched moist spectral dynamics against SpeedyTransforms' transforms [$timestepper, $correction, water correction: $water_correction, q = $q₀, $ntracers tracers]" for
         (timestepper, correction, water_correction, q₀, ntracers) in ((:SSPRungeKutta3, :flux, true, 1e-4, 0),
@@ -1297,14 +1304,16 @@ end
         set!(model; u, v = 0, θ = T ./ Π, qᵗ)
         ρ = Array(interior(model.dynamics.density))
         for (n, name) in enumerate(tracers)
-            interior(model.tracers[name]) .= ρ .* 1e-3 .* (1 .+ cosd.(φ) .* sind.(n .* λ) ./ 2) .* (p ./ 1e5) .^ (n / 4)
+            # The first tracer is uniform per unit mass
+            interior(model.tracers[name]) .= n == 1 ? ρ .* 1e-3 : ρ .* 1e-3 .* (1 .+ cosd.(φ) .* sind.(n .* λ) ./ 2) .* (p ./ 1e5) .^ (n / 4)
         end
         for _ in 1:3
             time_step!(model, 600)
         end
         return map(f -> Array(interior(f)), (model.dynamics.surface_pressure, model.velocities.u, model.velocities.v,
                                              model.formulation.potential_temperature_density, model.moisture_density,
-                                             model.microphysical_fields.qˡ, values(model.tracers)...))
+                                             model.microphysical_fields.qˡ, values(model.tracers)...,
+                                             model.dynamics.density))
     end
 
     try
@@ -1318,7 +1327,8 @@ end
         @test maximum(abs, batched[1] .- 1e5) > 1
         @test maximum(batched[5]) > 2 * minimum(batched[5]) > 0
         @test (maximum(batched[6]) > 1e-4) == (q₀ > 1e-3)
-        @test length(batched) == 6 + ntracers
+        @test length(batched) == 7 + ntracers
+        ntracers > 0 && @test maximum(abs, batched[7] ./ batched[end] ./ 1e-3 .- 1) < 1e-11
     finally
         ext.SPECTRAL_TRANSFORM[], ext.FAST_CORRECTION[], ext.WATER_CORRECTION[] = defaults
     end
