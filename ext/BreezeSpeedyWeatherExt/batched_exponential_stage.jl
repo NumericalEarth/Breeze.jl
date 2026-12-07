@@ -263,6 +263,18 @@ end
     end
 end
 
+# The transported densities beyond the first `FLUX_CORRECTION_GROUP`, by groups: a bundle is eight fields
+# among the arguments of a kernel, and the parameters of a GPU kernel are bounded (32 KiB with CUDA), so
+# the number of densities of the model must not set the size of one kernel
+const FLUX_CORRECTION_GROUP = 8
+
+@kernel function _apply_scalar_flux_form_corrections!(water, grid, F, first_column, Wᶜ, ρ⁰, Π⁰, Πᶠ⁰, b, a,
+                                                      ::Val{set_scalar}) where set_scalar
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    apply_water_corrections!(water, i, j, k, grid, Nz, F, first_column + k, Wᶜ, ρ⁰, Π⁰, Πᶠ⁰, b, a, set_scalar)
+end
+
 # The modal pressure of `modal_pressure!` from the coefficients S of Πⁿ δ(ρχ) / ρⁿ and of δpˢ / pˢⁿ
 @kernel inbounds = true function _modal_pressure!(P̂, S, E⁻¹H̃ᵀ, E⁻¹b̃, Nz)
     lm, n = @index(Global, NTuple)
@@ -426,9 +438,14 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
         water = map(flux_names) do name
             (; ΔYᵢ = ΔYᵢ[name], state = prognostic[name], U⁰ = U⁰[name], G = stage_tendencies(name), ΔY = previous_increments(name))
         end
+        group = FLUX_CORRECTION_GROUP
         launch!(arch, grid, :xyz, _apply_flux_form_corrections!, column_fields(ΔYᵢ), column_fields(prognostic),
-                column_fields(U⁰), G, ΔY, water, resync, grid, X, T.grid, Wᶜ, T.coslat⁻¹, frozen.ρ, frozen.Π, frozen.Πᶠ,
-                b, a, Val(scalar_is_density))
+                column_fields(U⁰), G, ΔY, water[1:min(group, nwater)], resync, grid, X, T.grid, Wᶜ, T.coslat⁻¹,
+                frozen.ρ, frozen.Π, frozen.Πᶠ, b, a, Val(scalar_is_density))
+        for n in group+1:group:nwater
+            launch!(arch, grid, :xyz, _apply_scalar_flux_form_corrections!, water[n:min(n + group - 1, nwater)], grid,
+                    T.grid, (1 + n) * Nz, Wᶜ, frozen.ρ, frozen.Π, frozen.Πᶠ, b, a, Val(scalar_is_density))
+        end
 
     else
         synthesis!(T.grid, T.spectral_work, T, arch, 5Nz)
