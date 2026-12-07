@@ -41,27 +41,27 @@ mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); vi
 # The components over cos φ of the flux of every transported density, m q 𝐕 with q = ρq / ρ, in the columns
 # from `column` on: q times the mass flux, so that the flux of a uniform q is q times the mass flux.
 # The densities first, then the tracers, which hold q
-@inline pack_scalar_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, ::Tuple{}, ρ, mu, mv) = nothing
+@inline pack_transported_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, ::Tuple{}, ρ, mu, mv) = nothing
 
-@inline function pack_scalar_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, c::Tuple, ρ, mu, mv)
+@inline function pack_transported_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, c::Tuple, ρ, mu, mv)
     @inbounds begin
         q = first(c)[i, j, k]
         F[i, column] = mu * q
         F[i, column + Nz] = mv * q
     end
-    return pack_scalar_fluxes!(F, i, j, k, column + 2Nz, Nz, (), Base.tail(c), ρ, mu, mv)
+    return pack_transported_fluxes!(F, i, j, k, column + 2Nz, Nz, (), Base.tail(c), ρ, mu, mv)
 end
 
-@inline function pack_scalar_fluxes!(F, i, j, k, column, Nz, ρq::Tuple, c::Tuple, ρ, mu, mv)
+@inline function pack_transported_fluxes!(F, i, j, k, column, Nz, ρq::Tuple, c::Tuple, ρ, mu, mv)
     @inbounds begin
         q = first(ρq)[i, j, k] / ρ[i, j, k]
         F[i, column] = mu * q
         F[i, column + Nz] = mv * q
     end
-    return pack_scalar_fluxes!(F, i, j, k, column + 2Nz, Nz, Base.tail(ρq), c, ρ, mu, mv)
+    return pack_transported_fluxes!(F, i, j, k, column + 2Nz, Nz, Base.tail(ρq), c, ρ, mu, mv)
 end
 
-@kernel function _pack_derivative_fields!(F, grid, u, v, ρ, θ, ρq, c, Φ, Π, coslat, Δz, A, B, pˢ, g)
+@kernel function _pack_derivative_fields!(F, grid, u, v, ρ, θ, ρq, tracers, Φ, Π, coslat, Δz, A, B, pˢ, g)
     i, j, k = @index(Global, NTuple)
     Nz = size(grid, 3)
     @inbounds begin
@@ -80,7 +80,7 @@ end
         F[i, 5Nz + k] = mθ * vᵢ / c
         F[i, 6Nz + k] = (uᵢ^2 + vᵢ^2) / 2 + Φ[i, j, k]
         F[i, 7Nz + k] = Π[i, j, k]
-        pack_scalar_fluxes!(F, i, j, k, 8Nz + k, Nz, ρq, c, ρ, mu, mv)
+        pack_transported_fluxes!(F, i, j, k, 8Nz + k, Nz, ρq, tracers, ρ, mu, mv)
     end
 end
 
