@@ -1326,11 +1326,11 @@ end
 # prototype ladder take the same paths as field by field
 # The last case has cloud: the fast operator acts on the buoyancy through its equilibrium tangent there.
 # The last case carries twelve passive tracers with the water: the batched passes take every transported
-# density of the model, and the tracer that is uniform per unit mass stays so
+# density of the model; in the clear case with tracers, the one that is uniform per unit mass stays so
 # of the model, however many
 @testset "Batched moist spectral dynamics against SpeedyTransforms' transforms [$timestepper, $correction, water correction: $water_correction, q = $q₀, $ntracers tracers]" for
         (timestepper, correction, water_correction, q₀, ntracers) in ((:SSPRungeKutta3, :flux, true, 1e-4, 0),
-                                                                      (:ExponentialMultirateInfinitesimalStep, :flux, true, 1e-4, 0),
+                                                                      (:ExponentialMultirateInfinitesimalStep, :flux, true, 1e-4, 2),
                                                                       (:ExponentialMultirateInfinitesimalStep, :flux, false, 1e-4, 0),
                                                                       (:ExponentialMultirateInfinitesimalStep, :reference, true, 1e-4, 0),
                                                                       (:ExponentialMultirateInfinitesimalStep, :flux, true, 2e-2, 0),
@@ -1388,7 +1388,8 @@ end
         @test maximum(batched[5]) > 2 * minimum(batched[5]) > 0
         @test (maximum(batched[6]) > 1e-4) == (q₀ > 1e-3)
         @test length(batched) == 7 + ntracers
-        ntracers > 0 && @test maximum(abs, batched[7] ./ batched[end] ./ 1e-3 .- 1) < 1e-11
+        # Without rain through the ground, which takes mass from the layers and none of the tracer
+        ntracers > 0 && q₀ < 1e-3 && @test maximum(abs, batched[7] ./ batched[end] ./ 1e-3 .- 1) < 1e-11
     finally
         ext.SPECTRAL_TRANSFORM[], ext.FAST_CORRECTION[], ext.WATER_CORRECTION[] = defaults
     end
