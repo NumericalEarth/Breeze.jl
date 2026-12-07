@@ -17,15 +17,23 @@
 ##### and truncation of the orders per ring), so that the two agree to rounding.
 #####
 
-using Oceananigans.Architectures: device
+# The scratch of a transform, mutable so that `ensure_columns!` can widen it when a pass has more columns
+mutable struct BatchedTransformScratch{M, MC, FP, MS}
+    max_columns :: Int
+    fourier :: MC                   # 2nrows × max_columns (north, then south)
+    spectral :: MC                  # nharmonics × max_columns
+    spectral_work :: MC             # nharmonics × max_columns
+    grid :: M                       # npoints × max_columns: the input of a pass, and the output of the stage passes
+    derivatives :: M                # npoints × max_columns: the horizontal derivatives of the current state
+    fourier_plans :: FP             # `FourierPlans` of max_columns columns, or nothing for a transform that never uses them
+    water_fill_scalings :: MS       # 1 × densities of water: the steps whose fill has scaled all the water of each
+end
 
-# Mutable for its scratch, which `ensure_columns!` widens when a pass has more columns
-mutable struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, MC, GT}
+struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, GT, S}
     npoints :: Int
     nlat_half :: Int
     nharmonics :: Int
     nrows :: Int                    # (ring, order) pairs of a hemisphere within the truncation
-    max_columns :: Int
     lmax :: Int                     # 1-based last degree of the spectrum
     radius :: FT
 
@@ -41,49 +49,45 @@ mutable struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, MC, GT}
     folded :: Bool                  # whether every ring has a multiple of four points
     twiddles :: VC                  # exp(2πi t / nlon) of every northern ring
     coslat⁻¹ :: M                   # npoints × 1
-    mean_polynomial :: FT           # the Legendre polynomial of the harmonic l = 0, the same on every ring
     gradients :: GT                 # recursion factors of the spectral derivatives, per harmonic
     degrees :: VI                   # 1-based degree of each harmonic
     orders :: VI                    # 1-based order of each harmonic
 
-    fourier :: MC                   # scratch: 2nrows × max_columns (north, then south)
-    spectral :: MC                  # nharmonics × max_columns
-    spectral_work :: MC             # nharmonics × max_columns
-    grid :: M                       # npoints × max_columns: the input of a pass, and the output of the stage passes
-    derivatives :: M                # npoints × max_columns: the horizontal derivatives of the current state
-
-    fourier_plans :: Any            # `FourierPlans` of the Fourier stage with FFTs, built at their first use, or nothing
-    fourier_plans_failed :: Bool    # the FFT plans of the architecture could not be built: the Fourier sums are used
-    water_fill_scalings :: Any      # per density of water, the steps whose fill has scaled all of it, or nothing
+    fourier_stage :: Symbol         # :dft, :fft or :auto (see `FOURIER_STAGE`), fixed when the transform is built
+    scratch :: S
 end
 
 Base.summary(::BatchedSpectralTransform) = "BatchedSpectralTransform"
 Adapt.adapt_structure(to, ::BatchedSpectralTransform) = nothing
 
-"""
-    ensure_columns!(T, ncolumns)
-
-Widen the scratch of `T` to `ncolumns` columns if it has fewer: the passes of a model with water
-transform two more fields of every layer per density of water, whose number the operator does not
-know when it is built. The contents of the scratch are not kept.
-"""
+# Widen the scratch of `T` to `ncolumns` columns if it has fewer: the passes of a model with water transform
+# two more fields of every layer per transported density, whose number the operator does not know when it
+# is built. The contents of the scratch are not kept. A comparison of two integers once the scratch is wide
+# enough, which it is from the first step of a model on.
 function ensure_columns!(T::BatchedSpectralTransform, ncolumns)
-    ncolumns ≤ T.max_columns && return nothing
+    scratch = T.scratch
+    ncolumns ≤ scratch.max_columns && return nothing
     widened(a) = fill!(similar(a, size(a, 1), ncolumns), 0)
-    T.fourier = widened(T.fourier)
-    T.spectral = widened(T.spectral)
-    T.spectral_work = widened(T.spectral_work)
-    T.grid = widened(T.grid)
-    T.derivatives = widened(T.derivatives)
-    T.fourier_plans = nothing
-    T.max_columns = ncolumns
+    scratch.fourier = widened(scratch.fourier)
+    scratch.spectral = widened(scratch.spectral)
+    scratch.spectral_work = widened(scratch.spectral_work)
+    scratch.grid = widened(scratch.grid)
+    scratch.derivatives = widened(scratch.derivatives)
+    scratch.fourier_plans = widened_plans(scratch.fourier_plans, T, scratch.fourier, ncolumns)
+    scratch.max_columns = ncolumns
     return nothing
 end
 
 gradient_data(x::Array) = x
 gradient_data(x) = Array(x.data)
 
-function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius)
+# `fourier_stage` is not a public option: the default of the internal switch, read here once, is what a
+# model gets, and the tests and benchmarks of the stage build their transforms with the other values
+function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius, fourier_stage = FOURIER_STAGE[])
+    fourier_stage ∈ (:auto, :dft, :fft) ||
+        throw(ArgumentError("The Fourier stage must be :auto, :dft or :fft, got :$fourier_stage"))
+
+
     spectral_grid = speedy_spectral_grid(CPU(), Float64, columns, 1)
     S = SpectralTransform(spectral_grid)
 
@@ -178,19 +182,24 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
     gradients = NamedTuple{gradient_names}(Tuple(real_array(vec(gradient_data(getproperty(G, name)))) for name in gradient_names))
 
     CT = Complex{FT}
-    return BatchedSpectralTransform(npoints, nlat_half, nharmonics, nrows, max_columns, S.spectrum.lmax, convert(FT, radius),
+    device_ring_indices = on_device(ring_indices)
+    fourier = on_device(zeros(CT, 2nrows, max_columns))
+    plans = planned_fourier_stage(fourier_stage, arch, device_ring_indices, nlat_half, fourier, max_columns)
+    scratch = BatchedTransformScratch(max_columns, fourier,
+                                      on_device(zeros(CT, nharmonics, max_columns)),
+                                      on_device(zeros(CT, nharmonics, max_columns)),
+                                      on_device(zeros(FT, npoints, max_columns)),
+                                      on_device(zeros(FT, npoints, max_columns)),
+                                      plans, on_device(zeros(Int32, 1, 0)))
+
+    return BatchedSpectralTransform(npoints, nlat_half, nharmonics, nrows, S.spectrum.lmax, convert(FT, radius),
                                     real_array(polynomials_transposed), real_array(quadrature_polynomials),
                                     real_array(synthesis_weights), on_device(row_indices), on_device(harmonic_indices),
-                                    on_device(point_rings), on_device(ring_indices), on_device(fourier_rows),
+                                    on_device(point_rings), device_ring_indices, on_device(fourier_rows),
                                     on_device(quarter_points), folded,
-                                    on_device(convert(Vector{CT}, twiddles)), real_array(coslat⁻¹), convert(FT, P[1, 1]), gradients,
+                                    on_device(convert(Vector{CT}, twiddles)), real_array(coslat⁻¹), gradients,
                                     on_device(convert(Vector{Int32}, l_indices)), on_device(convert(Vector{Int32}, m_indices)),
-                                    on_device(zeros(CT, 2nrows, max_columns)),
-                                    on_device(zeros(CT, nharmonics, max_columns)),
-                                    on_device(zeros(CT, nharmonics, max_columns)),
-                                    on_device(zeros(FT, npoints, max_columns)),
-                                    on_device(zeros(FT, npoints, max_columns)),
-                                    nothing, false, nothing)
+                                    fourier_stage, scratch)
 end
 
 #####
@@ -393,6 +402,10 @@ end
     f[p₀ + h + i, c] = A⁻ - B⁻
 end
 
+# The kernels of the transform and of the spectral work of a pass range over (rows, harmonics or points) ×
+# columns, not over the cells of a grid, and the transform is built and used without a grid (from the
+# `SpectralColumns` alone, as the tests of the transform do): they are launched on the device of the
+# architecture directly rather than with `launch!`, which lays out the work of a kernel from a grid.
 const transform_workgroup = 256
 
 launch_transform_kernel!(arch, kernel!, ndrange, args...) =
@@ -419,14 +432,17 @@ launch_transform_kernel!(arch, kernel!, ndrange, args...) =
 #####     each, for all the ring lengths.
 #####
 
+# TODO: AbstractFFTs is reached through SpeedyTransforms, which plans its own FFTs with it, because it is
+# not a dependency of Breeze. Depend on it directly (a new entry of [weakdeps], which is not ours to add)
+# when the extension is given one.
 const AbstractFFTs = SpeedyWeather.SpeedyTransforms.AbstractFFTs
 
-# Internal benchmarking switch (not public API): the Fourier stage of the batched transform is :dft (the
-# Fourier sums), :fft, or :auto, which takes the faster of the two for the truncation and the number of
-# columns of a pass (`uses_fourier_plans`)
+# Internal benchmarking switch (not public API): the Fourier stage of the batched transforms built from now
+# on is :dft (the Fourier sums), :fft, or :auto, which takes the faster of the two for the truncation and
+# the number of columns of a pass (`uses_fourier_plans`). A transform keeps the stage it was built with.
 const FOURIER_STAGE = Ref(:auto)
 
-mutable struct FourierPlans{Z, ZB, PF, PB, MB, MS}
+struct FourierPlans{Z, ZB, PF, PB, MB, MS}
     columns :: Int          # the columns of a block: the plans transform them all
     input :: Z              # for each plan a block of length × (rings × columns) sequences, north + i south
     output :: Z
@@ -446,9 +462,10 @@ function plan_length(n, lengths)
     return n
 end
 
-function FourierPlans(T::BatchedSpectralTransform, columns)
-    ring_indices = Array(T.ring_indices)
-    nlons = [Int(ring_indices[2, j]) for j in 1:T.nlat_half]
+# The plans of `columns` columns for the rings of `device_ring_indices`, with buffers like `fourier`
+function FourierPlans(device_ring_indices, nlat_half, fourier, columns)
+    ring_indices = Array(device_ring_indices)
+    nlons = [Int(ring_indices[2, j]) for j in 1:nlat_half]
     lengths = Set(nlons)
     ring_lengths = [plan_length(n, lengths) for n in nlons]
     plan_lengths = sort(unique(ring_lengths))
@@ -456,61 +473,72 @@ function FourierPlans(T::BatchedSpectralTransform, columns)
     block_lengths = [N * length(rings) * columns for (N, rings) in zip(plan_lengths, members)]
     block_offsets = cumsum(block_lengths) .- block_lengths
 
-    input = fill!(similar(T.fourier, sum(block_lengths)), 0)
-    output = fill!(similar(T.fourier, sum(block_lengths)), 0)
+    input = fill!(similar(fourier, sum(block_lengths)), 0)
+    output = fill!(similar(fourier, sum(block_lengths)), 0)
     block(a, h) = reshape(view(a, block_offsets[h]+1:block_offsets[h]+block_lengths[h]), plan_lengths[h], :)
     input_blocks = [block(input, h) for h in eachindex(plan_lengths)]
     output_blocks = [block(output, h) for h in eachindex(plan_lengths)]
     forward = [AbstractFFTs.plan_fft(b, 1) for b in input_blocks]
     backward = [AbstractFFTs.plan_bfft(b, 1) for b in input_blocks]
 
-    ring_blocks = zeros(Int, 4, T.nlat_half)
+    ring_blocks = zeros(Int, 4, nlat_half)
     for (h, rings) in enumerate(members), (r, j) in enumerate(rings)
         ring_blocks[:, j] .= (block_offsets[h], plan_lengths[h], length(rings), r - 1)
     end
     sequence_slots = zeros(Int32, 2, sum(ring_lengths))
     q = 0
-    for j in 1:T.nlat_half, i in 0:ring_lengths[j]-1
+    for j in 1:nlat_half, i in 0:ring_lengths[j]-1
         q += 1
         sequence_slots[:, q] .= (j, i)
     end
 
-    on_device(x) = copyto!(similar(T.ring_indices, eltype(x), size(x)), x)
+    on_device(x) = copyto!(similar(device_ring_indices, eltype(x), size(x)), x)
     return FourierPlans(columns, input, output, input_blocks, output_blocks, forward, backward,
                         on_device(ring_blocks), on_device(sequence_slots))
 end
 
-# Seconds on an H100 (measured at T127 and T255 with 1 to 392 columns): the Fourier sums of a column, which
-# grow as the cube of the truncation, against the launches of the plans, which do not depend on the
-# columns, and the gather, the transforms and the scatter of a column
-function uses_fourier_plans(T, arch, ncolumns)
-    kind = FOURIER_STAGE[]
-    kind === :dft && return false
-    kind === :fft && return true
-    kind === :auto || throw(ArgumentError("FOURIER_STAGE must be :auto, :dft or :fft, got :$kind"))
-    arch isa CPU && return false
-    resolution = T.nlat_half / 192
-    sums = 2.2e-5 * resolution^3 * ncolumns
-    plans = 1.1e-3 * resolution^1.5 + 1.5e-6 * resolution^2 * ncolumns
+# The plans of a widened scratch
+widened_plans(::Nothing, T, fourier, ncolumns) = nothing
+widened_plans(::FourierPlans, T, fourier, ncolumns) = FourierPlans(T.ring_indices, T.nlat_half, fourier, ncolumns)
+
+# The plans of a transform, built with it, or nothing for one that never uses them: the stage of Fourier
+# sums, and the :auto stage on a CPU, where the sums of the kernels are always taken
+function planned_fourier_stage(stage, arch, ring_indices, nlat_half, fourier, columns)
+    (stage === :dft || (stage === :auto && arch isa CPU)) && return nothing
+    try
+        return FourierPlans(ring_indices, nlat_half, fourier, columns)
+    catch err
+        # No FFT of the arrays of the architecture: its FFT package is not loaded
+        err isa MethodError || rethrow()
+        @warn "The batched spectral transform could not plan FFTs and uses its Fourier sums" exception = err
+        return nothing
+    end
+end
+
+# The cost model of the :auto stage, in seconds on an H100 (measured at T127 and T255, of 192 rings per
+# hemisphere, with 1 to 392 columns): the Fourier sums of a column grow as the cube of the truncation; the
+# plans cost their launches, which do not depend on the columns, and the gather, the transforms and the
+# scatter of a column
+const reference_nlat_half = 192
+const fourier_sum_seconds_per_column = 2.2e-5
+const fourier_plan_launch_seconds = 1.1e-3
+const fourier_plan_seconds_per_column = 1.5e-6
+
+function plans_are_faster(nlat_half, ncolumns)
+    resolution = nlat_half / reference_nlat_half
+    sums = fourier_sum_seconds_per_column * resolution^3 * ncolumns
+    plans = fourier_plan_launch_seconds * resolution^1.5 + fourier_plan_seconds_per_column * resolution^2 * ncolumns
     return sums > plans
 end
 
-# The plans of the transform, or nothing where the Fourier sums are to be used
-function fourier_plans(T, arch, ncolumns)
-    (T.fourier_plans_failed || !uses_fourier_plans(T, arch, ncolumns)) && return nothing
-    plans = T.fourier_plans
-    if isnothing(plans)
-        try
-            plans = FourierPlans(T, T.max_columns)
-        catch err
-            # No FFT of the arrays of the architecture (on a GPU, its FFT package is not loaded)
-            @warn "The batched spectral transform could not plan FFTs and uses its Fourier sums" exception = err maxlog = 1
-            T.fourier_plans_failed = true
-            return nothing
-        end
-        T.fourier_plans = plans
-    end
-    return plans
+# Whether a pass of `ncolumns` columns takes the plans of the transform
+uses_fourier_plans(T, ::Nothing, ncolumns) = false
+uses_fourier_plans(T, ::FourierPlans, ncolumns) = T.fourier_stage === :fft || plans_are_faster(T.nlat_half, ncolumns)
+
+# The plans of the transform for a pass, or nothing where it takes the Fourier sums
+function fourier_plans(T, ncolumns)
+    plans = T.scratch.fourier_plans
+    return uses_fourier_plans(T, plans, ncolumns) ? plans : nothing
 end
 
 # Where place i of the sequence of northern ring jⁿ and column c is in the buffers
@@ -590,7 +618,7 @@ function fourier_analysis!(F, f, T, plans::FourierPlans, arch, ncolumns)
     launch_transform_kernel!(arch, _gather_rings!, (size(plans.sequence_slots, 2), ncolumns),
                              plans.input, f, plans.sequence_slots, T.ring_indices, plans.ring_blocks, nlat)
     for h in eachindex(plans.forward)
-        SpeedyWeather.LinearAlgebra.mul!(plans.output_blocks[h], plans.forward[h], plans.input_blocks[h])
+        mul!(plans.output_blocks[h], plans.forward[h], plans.input_blocks[h])
     end
     launch_transform_kernel!(arch, _scatter_orders!, (2T.nrows, ncolumns),
                              F, plans.output, T.fourier_rows, plans.ring_blocks, nlat)
@@ -608,7 +636,7 @@ function fourier_synthesis!(f, F, T, plans::FourierPlans, arch, ncolumns)
     launch_transform_kernel!(arch, _gather_orders!, (size(plans.sequence_slots, 2), ncolumns),
                              plans.input, F, plans.sequence_slots, T.ring_indices, plans.ring_blocks, nlat)
     for h in eachindex(plans.backward)
-        SpeedyWeather.LinearAlgebra.mul!(plans.output_blocks[h], plans.backward[h], plans.input_blocks[h])
+        mul!(plans.output_blocks[h], plans.backward[h], plans.input_blocks[h])
     end
     launch_transform_kernel!(arch, _scatter_rings!, (T.npoints ÷ 2, ncolumns),
                              f, plans.output, T.point_rings, T.ring_indices, plans.ring_blocks, nlat)
@@ -626,30 +654,22 @@ function fourier_synthesis!(f, F, T, ::Nothing, arch, ncolumns)
     return nothing
 end
 
-"""
-    analysis!(spectral, f, T, arch, ncolumns)
-
-Transform the first `ncolumns` columns of the grid values `f` (points × columns) to the spherical
-harmonic coefficients `spectral` (harmonics × columns).
-"""
+# Transform the first `ncolumns` columns of the grid values `f` (points × columns) to the spherical
+# harmonic coefficients `spectral` (harmonics × columns)
 function analysis!(spectral, f, T::BatchedSpectralTransform, arch, ncolumns)
-    fourier_analysis!(T.fourier, f, T, fourier_plans(T, arch, ncolumns), arch, ncolumns)
+    fourier_analysis!(T.scratch.fourier, f, T, fourier_plans(T, ncolumns), arch, ncolumns)
     launch_transform_kernel!(arch, _legendre_analysis!, (T.nharmonics, ncolumns),
-                             spectral, T.fourier, T.quadrature_polynomials, T.harmonic_indices, T.row_indices, T.nrows)
+                             spectral, T.scratch.fourier, T.quadrature_polynomials, T.harmonic_indices, T.row_indices, T.nrows)
     return nothing
 end
 
-"""
-    synthesis!(f, spectral, T, arch, ncolumns)
-
-Transform the first `ncolumns` columns of the spherical harmonic coefficients `spectral` to the grid
-values `f`.
-"""
+# Transform the first `ncolumns` columns of the spherical harmonic coefficients `spectral` to the grid
+# values `f`
 function synthesis!(f, spectral, T::BatchedSpectralTransform, arch, ncolumns)
     launch_transform_kernel!(arch, _legendre_synthesis!, (T.nrows, ncolumns),
-                             T.fourier, spectral, T.polynomials_transposed, T.row_indices, T.synthesis_weights,
+                             T.scratch.fourier, spectral, T.polynomials_transposed, T.row_indices, T.synthesis_weights,
                              T.nlat_half, T.nrows)
-    fourier_synthesis!(f, T.fourier, T, fourier_plans(T, arch, ncolumns), arch, ncolumns)
+    fourier_synthesis!(f, T.scratch.fourier, T, fourier_plans(T, ncolumns), arch, ncolumns)
     return nothing
 end
 

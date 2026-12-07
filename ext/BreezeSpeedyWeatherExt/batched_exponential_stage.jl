@@ -400,20 +400,20 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
     # Moist air: the fast operator acts on the buoyancy, through its tangent frozen at the start of the step
     tangent = model isa MoistSpectralHydrostaticModel && use_buoyancy_tangent() ? fast.tangent : nothing
     Gρq = isnothing(tangent) ? () : map(name -> Gᵢ[name], water_mass_names(model))
-    launch!(arch, grid, :xyz, _pack_stage_tendencies!, T.grid, gravity_wave_fields(Gᵢ, ρχ_name),
+    launch!(arch, grid, :xyz, _pack_stage_tendencies!, T.scratch.grid, gravity_wave_fields(Gᵢ, ρχ_name),
             gravity_wave_fields(ts.Gⁿ, ρχ_name), grid, op.coslat, frozen.Π, frozen.ρ, frozen.pˢ, tangent, Gρq)
 
-    analysis!(T.spectral, T.grid, T, arch, 3Nz + 1)
+    analysis!(T.scratch.spectral, T.scratch.grid, T, arch, 3Nz + 1)
 
     R = fast.batched
     xᶜ = fast.scratch.fG
     X̃ = fast.scratch.X
     launch_transform_kernel!(arch, _modal_stage!, (T.nharmonics, Nz),
-                             modal[i].x, modal[i].y, modal[i].gδ, modal[i].gP, xᶜ, X̃, T.spectral, previous_stages(modal, i),
+                             modal[i].x, modal[i].y, modal[i].gδ, modal[i].gP, xᶜ, X̃, T.scratch.spectral, previous_stages(modal, i),
                              fast.tables[i], fast.c_l, fast.λ, R.E⁻ᵀ, R.E⁻¹H̃ᵀ, R.E⁻¹b̃, T.gradients,
                              stage_coefficients(tableau, i, Δt, FT), T.nharmonics, Nz, inv(T.radius))
 
-    launch_transform_kernel!(arch, _layer_corrections!, (T.nharmonics, Nz), T.spectral_work, xᶜ, X̃, R.Eᵀ,
+    launch_transform_kernel!(arch, _layer_corrections!, (T.nharmonics, Nz), T.scratch.spectral_work, xᶜ, X̃, R.Eᵀ,
                              T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, T.radius)
 
     # Recombination coefficients: Δt βᵢⱼ of the stage tendencies and αᵢⱼ + γᵢⱼ of the stage increments
@@ -428,53 +428,53 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
 
     if flux_form
         nwater = length(flux_names)
-        X = T.derivatives   # free until the derivatives of the next state
-        synthesis!(X, T.spectral_work, T, arch, 4Nz)
+        X = T.scratch.derivatives   # free until the derivatives of the next state
+        synthesis!(X, T.scratch.spectral_work, T, arch, 4Nz)
 
         ρc⁰ = map(name -> U⁰[name], flux_names)
-        launch!(arch, grid, :xyz, _pack_correction_fluxes!, T.grid, grid, X, T.coslat⁻¹, frozen.ρ, op.layer_thickness,
+        launch!(arch, grid, :xyz, _pack_correction_fluxes!, T.scratch.grid, grid, X, T.coslat⁻¹, frozen.ρ, op.layer_thickness,
                 (U⁰[ρχ_name], ρc⁰[first_transport_group(nwater)]...))
         for group in next_transport_groups(nwater)
-            launch!(arch, grid, :xyz, _pack_scalar_correction_fluxes!, T.grid, grid, X, T.coslat⁻¹, frozen.ρ,
+            launch!(arch, grid, :xyz, _pack_scalar_correction_fluxes!, T.scratch.grid, grid, X, T.coslat⁻¹, frozen.ρ,
                     op.layer_thickness, ρc⁰[group], (2 + 2first(group)) * Nz)
         end
-        analysis!(T.spectral, T.grid, T, arch, (4 + 2nwater) * Nz)
-        launch_transform_kernel!(arch, _correction_flux_divergences!, (T.nharmonics, Nz), T.spectral_work, T.spectral,
+        analysis!(T.scratch.spectral, T.scratch.grid, T, arch, (4 + 2nwater) * Nz)
+        launch_transform_kernel!(arch, _correction_flux_divergences!, (T.nharmonics, Nz), T.scratch.spectral_work, T.scratch.spectral,
                                  T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, 1 + nwater, inv(T.radius))
-        synthesis!(T.grid, T.spectral_work, T, arch, (2 + nwater) * Nz)
+        synthesis!(T.scratch.grid, T.scratch.spectral_work, T, arch, (2 + nwater) * Nz)
 
         # Πⁿ δ(ρχ) / ρⁿ and δpˢ / pˢⁿ of the increments of the stage, for its modal pressure
         resync = view(X, :, 2Nz+1:3Nz+1)
         Wᶜ = fast.correction_mass_flux
         launch!(arch, grid, :xy, _apply_correction_mass_flux!, Wᶜ, ΔYᵢ.pˢ, prognostic.pˢ, U⁰.pˢ,
                 stage_tendencies(:pˢ), previous_increments(:pˢ), resync, grid,
-                model.dynamics.surface_pressure_coefficient, T.grid, frozen.pˢ, g, b, a)
+                model.dynamics.surface_pressure_coefficient, T.scratch.grid, frozen.pˢ, g, b, a)
 
         water = map(flux_names) do name
             (; ΔYᵢ = ΔYᵢ[name], state = prognostic[name], U⁰ = U⁰[name], G = stage_tendencies(name), ΔY = previous_increments(name))
         end
         launch!(arch, grid, :xyz, _apply_flux_form_corrections!, column_fields(ΔYᵢ), column_fields(prognostic),
-                column_fields(U⁰), G, ΔY, water[first_transport_group(nwater)], resync, grid, X, T.grid, Wᶜ, T.coslat⁻¹,
+                column_fields(U⁰), G, ΔY, water[first_transport_group(nwater)], resync, grid, X, T.scratch.grid, Wᶜ, T.coslat⁻¹,
                 frozen.ρ, frozen.Π, frozen.Πᶠ, b, a, Val(scalar_is_density))
         for group in next_transport_groups(nwater)
             launch!(arch, grid, :xyz, _apply_scalar_flux_form_corrections!, water[group], grid,
-                    T.grid, (1 + first(group)) * Nz, Wᶜ, frozen.ρ, frozen.Π, frozen.Πᶠ, b, a, Val(scalar_is_density))
+                    T.scratch.grid, (1 + first(group)) * Nz, Wᶜ, frozen.ρ, frozen.Π, frozen.Πᶠ, b, a, Val(scalar_is_density))
         end
 
     else
-        synthesis!(T.grid, T.spectral_work, T, arch, 5Nz)
+        synthesis!(T.scratch.grid, T.scratch.spectral_work, T, arch, 5Nz)
 
         launch!(arch, grid, :xyz, _apply_reference_corrections!, column_fields(ΔYᵢ), column_fields(prognostic),
-                column_fields(U⁰), G, ΔY, T.grid, Nz, T.coslat⁻¹, fast.𝒜ᵀ, fast.Δσ, frozen.ρ, frozen.Π, frozen.pˢ,
+                column_fields(U⁰), G, ΔY, T.scratch.grid, Nz, T.coslat⁻¹, fast.𝒜ᵀ, fast.Δσ, frozen.ρ, frozen.Π, frozen.pˢ,
                 b, a, Val(scalar_is_density))
 
         # The correction of pˢ without its global mean (l = 0) and below the last degree
-        δpˢ = view(T.grid, :, 5Nz+1:5Nz+1)
-        ŝ = view(T.spectral, :, 1:1)
-        analysis!(T.spectral, δpˢ, T, arch, 1)
+        δpˢ = view(T.scratch.grid, :, 5Nz+1:5Nz+1)
+        ŝ = view(T.scratch.spectral, :, 1:1)
+        analysis!(T.scratch.spectral, δpˢ, T, arch, 1)
         ŝ .*= (T.degrees .< T.lmax)
-        fill!(view(T.spectral, 1:1, 1:1), 0)
-        synthesis!(δpˢ, T.spectral, T, arch, 1)
+        fill!(view(T.scratch.spectral, 1:1, 1:1), 0)
+        synthesis!(δpˢ, T.scratch.spectral, T, arch, 1)
 
         launch!(arch, grid, :xy, _apply_surface_pressure_correction!, ΔYᵢ.pˢ, prognostic.pˢ, U⁰.pˢ,
                 stage_tendencies(:pˢ), previous_increments(:pˢ), grid_data(op.grid_surface), δpˢ, b, a)
@@ -501,10 +501,10 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
     # The modal pressure of the stage, from the increments it has made (see the field-by-field stage):
     # in moist air that of the buoyancy, from the increments of every density of water
     if flux_form && FAST_RESYNC[] && i < 3
-        resync = view(T.derivatives, :, 2Nz+1:3Nz+1)
+        resync = view(T.scratch.derivatives, :, 2Nz+1:3Nz+1)
         isnothing(tangent) || buoyancy_temperature!(view(resync, :, 1:Nz), fast, model, ΔYᵢ, ρχ_name)
-        analysis!(T.spectral, resync, T, arch, Nz + 1)
-        launch_transform_kernel!(arch, _modal_pressure!, (T.nharmonics, Nz), modal[i].y, T.spectral, R.E⁻¹H̃ᵀ, R.E⁻¹b̃, Nz)
+        analysis!(T.scratch.spectral, resync, T, arch, Nz + 1)
+        launch_transform_kernel!(arch, _modal_pressure!, (T.nharmonics, Nz), modal[i].y, T.scratch.spectral, R.E⁻¹H̃ᵀ, R.E⁻¹b̃, Nz)
     end
     for name in other_names
         set_stage_state!(grid, prognostic[name], U⁰[name], ΔYᵢ[name], Val(name ∈ scalar_names))

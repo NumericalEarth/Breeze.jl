@@ -6,8 +6,6 @@
 ##### layered ones.
 #####
 
-using Breeze.PressureLevelDiscretization: layer_mass_tendency
-
 const BatchedOperator = SpectralHorizontalOperator{<:BatchedSpectralTransform}
 
 # The widest pass: the eight fields of the horizontal derivatives and the two components of the flux
@@ -30,7 +28,7 @@ first_transport_group(n) = 1:min(TRANSPORT_GROUP, n)
 next_transport_groups(n) = [m:min(m + TRANSPORT_GROUP - 1, n) for m in TRANSPORT_GROUP+1:TRANSPORT_GROUP:n]
 
 mass_flux_divergence(op) = grid_data(op.grid_scratch.D)
-mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); view(op.transform.derivatives, :, Nz+1:2Nz))
+mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); view(op.transform.scratch.derivatives, :, Nz+1:2Nz))
 
 #####
 ##### The spectral horizontal derivatives of the current state
@@ -146,22 +144,22 @@ function compute_spectral_derivatives!(model, T::BatchedSpectralTransform)
     ensure_columns!(T, batched_transform_columns(Nz, nwater))
 
     group = first_transport_group(nwater)
-    launch!(arch, grid, :xyz, _pack_derivative_fields!, T.grid, grid, u, v, dynamics.density,
+    launch!(arch, grid, :xyz, _pack_derivative_fields!, T.scratch.grid, grid, u, v, dynamics.density,
             flux_carried_value(model.formulation), densities(group), tracers(group), dynamics.geopotential,
             dynamics.exner_function, op.coslat, op.layer_thickness, dynamics.pressure_coefficient,
             dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
     for group in next_transport_groups(nwater)
-        launch!(arch, grid, :xyz, _pack_transported_fluxes!, T.grid, grid, u, v, dynamics.density,
+        launch!(arch, grid, :xyz, _pack_transported_fluxes!, T.scratch.grid, grid, u, v, dynamics.density,
                 densities(group), tracers(group), op.coslat, op.layer_thickness, dynamics.pressure_coefficient,
                 dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g, (6 + 2first(group)) * Nz)
     end
 
-    analysis!(T.spectral, T.grid, T, arch, (8 + 2nwater) * Nz)
+    analysis!(T.scratch.spectral, T.scratch.grid, T, arch, (8 + 2nwater) * Nz)
 
-    launch_transform_kernel!(arch, _spectral_derivatives!, (T.nharmonics, Nz), T.spectral_work, T.spectral,
+    launch_transform_kernel!(arch, _spectral_derivatives!, (T.nharmonics, Nz), T.scratch.spectral_work, T.scratch.spectral,
                              T.gradients, T.degrees, T.orders, T.lmax, T.nharmonics, Nz, nwater, inv(T.radius))
 
-    synthesis!(T.derivatives, T.spectral_work, T, arch, (7 + nwater) * Nz)
+    synthesis!(T.scratch.derivatives, T.scratch.spectral_work, T, arch, (7 + nwater) * Nz)
 
     return nothing
 end
@@ -217,11 +215,11 @@ function add_batched_spectral_tendencies!(model, T, θ)
     Nz = size(grid, 3)
 
     launch!(grid.architecture, grid, :xy, _add_batched_spectral_tendencies!,
-            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, Gρq[first_transport_group(nscalars)], grid, u, v, θ, T.derivatives,
+            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, Gρq[first_transport_group(nscalars)], grid, u, v, θ, T.scratch.derivatives,
             op.coriolis_parameter, T.coslat⁻¹, cᵖᵈ, g)
     for group in next_transport_groups(nscalars)
         launch!(grid.architecture, grid, :xyz, _subtract_transported_flux_divergences!, Gρq[group], grid,
-                T.derivatives, (6 + first(group)) * Nz)
+                T.scratch.derivatives, (6 + first(group)) * Nz)
     end
 
     return nothing
@@ -275,7 +273,7 @@ function add_moist_spectral_tendencies!(model, T::BatchedSpectralTransform)
             Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux,
             dynamics.exner_function, dynamics.interface_exner_function, dynamics.moisture.interface_pressure,
             dynamics.surface_pressure_coefficient, Gⁿ.pˢ, θ, model.temperature, water.qᵛ, water.qˡ, water.qⁱ,
-            T.derivatives, T.coslat⁻¹, constants, κ)
+            T.scratch.derivatives, T.coslat⁻¹, constants, κ)
 
     leave_scalar_transport_to_stages!(model.timestepper, model)
     add_stage_microphysics!(model.microphysics, model)
@@ -403,12 +401,12 @@ function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dyn
     T = op.transform
     arch = architecture(dynamics.surface_pressure)
     pˢ = surface(dynamics.surface_pressure)
-    F = view(T.grid, :, 1:1)
-    ŝ = view(T.spectral, :, 1:1)
+    F = view(T.scratch.grid, :, 1:1)
+    ŝ = view(T.scratch.spectral, :, 1:1)
     F .= pˢ
-    analysis!(T.spectral, F, T, arch, 1)
+    analysis!(T.scratch.spectral, F, T, arch, 1)
     ŝ .*= (T.degrees .== T.lmax)
-    synthesis!(F, T.spectral, T, arch, 1)
+    synthesis!(F, T.scratch.spectral, T, arch, 1)
     pˢ .-= F
     return nothing
 end
@@ -433,35 +431,35 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     # until the next derivatives, next to pˢ⁻.
     buoyancy = filters_buoyancy(model)
     N = size(grid, 1)
-    a = reshape(view(T.derivatives, :, 2:Nz+1), N, 1, Nz)
-    Λq = reshape(view(T.derivatives, :, Nz+2:2Nz+1), N, 1, Nz)
+    a = reshape(view(T.scratch.derivatives, :, 2:Nz+1), N, 1, Nz)
+    Λq = reshape(view(T.scratch.derivatives, :, Nz+2:2Nz+1), N, 1, Nz)
 
     if buoyancy
         AtmosphereModels.compute_column_thermodynamic_state!(model)
         θᵨ = model.dynamics.moisture.density_potential_temperature
         compute_density_potential_temperature!(θᵨ, model)
         compute_filter_tangent!(a, Λq, model.formulation, model.microphysics, model)
-        launch!(arch, grid, :xyz, _pack_buoyancy_projection_fields!, T.grid, grid, θᵨ, u, v, pˢ, op.coslat)
+        launch!(arch, grid, :xyz, _pack_buoyancy_projection_fields!, T.scratch.grid, grid, θᵨ, u, v, pˢ, op.coslat)
     else
-        launch!(arch, grid, :xyz, _pack_projection_fields!, T.grid, grid, ρθ, u, v, pˢ, op.coslat, A, B, g)
+        launch!(arch, grid, :xyz, _pack_projection_fields!, T.scratch.grid, grid, ρθ, u, v, pˢ, op.coslat, A, B, g)
     end
-    analysis!(T.spectral, T.grid, T, arch, 3Nz + 1)
-    launch_transform_kernel!(arch, _damp_spectral_state!, (T.nharmonics, Nz), T.spectral_work, T.spectral, op.damping,
+    analysis!(T.scratch.spectral, T.scratch.grid, T, arch, 3Nz + 1)
+    launch_transform_kernel!(arch, _damp_spectral_state!, (T.nharmonics, Nz), T.scratch.spectral_work, T.scratch.spectral, op.damping,
                              T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, inv(T.radius))
-    launch_transform_kernel!(arch, _velocity_from_damped_vorticity_divergence!, (T.nharmonics, Nz), T.spectral, T.spectral_work,
+    launch_transform_kernel!(arch, _velocity_from_damped_vorticity_divergence!, (T.nharmonics, Nz), T.scratch.spectral, T.scratch.spectral_work,
                              T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, T.radius)
-    synthesis!(T.grid, T.spectral, T, arch, 3Nz + 1)
+    synthesis!(T.scratch.grid, T.scratch.spectral, T, arch, 3Nz + 1)
 
     # The water and the tracers of moist air keep their masses per unit area where the projection has
     # changed the surface pressure (`keep_layer_masses!`): pˢ⁻ is free until the next derivatives
-    pˢ⁻ = view(T.derivatives, :, 1:1)
+    pˢ⁻ = view(T.scratch.derivatives, :, 1:1)
     mass_densities = projected_mass_densities(model)
     if buoyancy
         content = convert(eltype(grid), !isempty(mass_densities))
-        launch!(arch, grid, :xy, _unpack_filtered_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid,
+        launch!(arch, grid, :xy, _unpack_filtered_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.scratch.grid,
                 model.dynamics.moisture.density_potential_temperature, a, Λq, content, T.coslat⁻¹, A, B, g)
     else
-        launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid, T.coslat⁻¹, A, B, g)
+        launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.scratch.grid, T.coslat⁻¹, A, B, g)
     end
     isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
 

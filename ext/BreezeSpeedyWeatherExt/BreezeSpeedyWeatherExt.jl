@@ -44,7 +44,7 @@ using Oceananigans.Advection: VectorInvariant
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, thermodynamic_density, thermodynamic_density_name
 
 using Oceananigans: Oceananigans
-using Oceananigans.Architectures: CPU, GPU, architecture, on_architecture
+using Oceananigans.Architectures: CPU, GPU, architecture, on_architecture, device
 using Oceananigans.Fields: interior, set!
 using Oceananigans.Grids: Grids, OrthogonalSphericalShellGrid, RectilinearGrid, Flat, Bounded, Face, znodes
 using Oceananigans.Operators: Δzᶜᶜᶜ
@@ -57,7 +57,7 @@ using SpeedyWeather.RingGrids: RingGrids
 using Adapt: Adapt
 using KernelAbstractions: @kernel, @index
 using OffsetArrays: OffsetArray
-using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, PressureLevelGrid
+using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, PressureLevelGrid, layer_mass_tendency
 
 #####
 ##### The grid
