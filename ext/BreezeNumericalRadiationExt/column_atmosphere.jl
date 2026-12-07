@@ -33,19 +33,19 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Column `(i, j)` of `model` as NumericalRadiation's `ColumnAtmosphere` on the host: the layer and
 interface states that the layer pass of `rtm` computes (with the extension pressures of the batch
-of columns that holds row `j`, computed here), the gas amounts of [`layer_gas_amounts`](@ref), the surface
+of columns that holds the column, computed here), the gas amounts of [`layer_gas_amounts`](@ref), the surface
 temperature and emissivity at `(i, j)`, the column's cosine of the solar zenith angle, and the
 thermodynamic constants of `model` as NumericalRadiation's `PhysicalConstants`.
 """
 function column_atmosphere(rtm::EcCKDRadiativeTransferModel, model, i, j)
     workspace = rtm.atmospheric_state
-    rows = workspace.rows
-    row_offset = min(rows * fld(j - 1, rows), size(model.grid, 2) - rows)   # the batch that solves row `j`
-    state = ColumnState(rtm, model, row_offset)
-    compute_extension_pressure!(state, (size(model.grid, 1), rows))
     grid = model.grid
-    N = number_of_layers(state)
+    Nb = batch_columns(workspace)
     c = column_index(i, j, grid.Nx)
+    column_offset = min(Nb * fld(c - 1, Nb), size(grid, 1) * size(grid, 2) - Nb)   # the batch that solves the column
+    state = ColumnState(rtm, model, column_offset)
+    compute_extension_pressure!(state, Nb)
+    N = number_of_layers(state)
 
     layers, interface_temperatures, interface_pressures, surface, cos_zenith = @allowscalar begin
         ([layer_state(i, j, k, grid, state) for k in 1:N],
