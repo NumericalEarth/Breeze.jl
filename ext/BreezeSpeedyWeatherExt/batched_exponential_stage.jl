@@ -360,9 +360,10 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
     flux_form = FAST_CORRECTION[] === :flux
     FAST_CORRECTION[] ∈ (:flux, :reference) ||
         throw(ArgumentError("FAST_CORRECTION must be :flux or :reference, got :$(FAST_CORRECTION[])"))
-    water_names = WATER_CORRECTION[] ? transported_scalar_names(model) : ()
-    # The densities of water that take the correction in flux form with the thermodynamic density
-    flux_names = flux_form ? water_names : ()
+    carried_names = WATER_CORRECTION[] ? transported_scalar_names(model) : ()
+    # The transported densities (the water, the other moments of the microphysics, the tracers), which take
+    # the correction in flux form with the thermodynamic density
+    flux_names = flux_form ? carried_names : ()
     wave_names = (:u, :v, :pˢ, ρχ_name)
     other_names = filter(name -> name ∉ wave_names && name ∉ flux_names, names)
 
@@ -464,7 +465,7 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
         parent(ΔYᵢ[name]) .= scaled.(b[1], parent(Gₙ[1])) .+ scaled.(b[2], parent(Gₙ[2])) .+ scaled.(b[3], parent(Gₙ[3])) .+
                              scaled.(a[1], parent(ΔYₙ[1])) .+ scaled.(a[2], parent(ΔYₙ[2]))
     end
-    flux_form || add_water_corrections!(ΔYᵢ, U⁰, fast, op, model, water_names)
+    flux_form || add_water_corrections!(ΔYᵢ, U⁰, fast, op, model, carried_names)
 
     # The modal pressure of the stage, from the increments it has made (see the field-by-field stage):
     # in moist air that of the buoyancy, from the increments of every density of water

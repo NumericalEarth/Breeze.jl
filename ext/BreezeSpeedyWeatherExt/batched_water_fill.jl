@@ -259,7 +259,7 @@ fill of `water_fill.jl`, which runs with `WATER_FILL_DIAGNOSTICS[]`.
 """
 function water_fill_global_scalings(model)
     counts = model.dynamics.horizontal_operator.transform.water_fill_scalings
-    return isnothing(counts) ? zeros(Int, length(water_density_names(model))) : Int.(vec(Array(counts)))
+    return isnothing(counts) ? zeros(Int, length(water_densities(model))) : Int.(vec(Array(counts)))
 end
 
 function fill_negative_water!(model, T::BatchedSpectralTransform)
