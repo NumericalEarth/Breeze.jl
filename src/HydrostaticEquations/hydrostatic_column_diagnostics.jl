@@ -100,7 +100,7 @@ function AtmosphereModels.compute_total_density!(model::HydrostaticModel)
 end
 
 """
-    validates_state(timestepper)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Whether `update_state!` checks the state of a model with `timestepper` (`validate_layer_mass` and
 `validate_dry_state`). Each check needs a minimum or a maximum of a field on the host, for which the
