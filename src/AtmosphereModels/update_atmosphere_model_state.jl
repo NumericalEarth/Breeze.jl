@@ -1,9 +1,9 @@
 using ..Thermodynamics: Thermodynamics, mixture_gas_constant
 
-using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite
+using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
 using Oceananigans.Advection: update_advection!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
-                                       update_boundary_conditions!
+                                       update_boundary_conditions!, _compute_z_bcs!, NotFluxBC
 using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
                           TwoSided, Connected
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
@@ -623,8 +623,27 @@ function launch_compute_flux_bc_tendencies!(model)
     # TODO: should we call tracer_density_to_specific!(model) here?
     foreach(q -> compute_x_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
     foreach(q -> compute_y_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
-    foreach(q -> compute_z_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
+    foreach(q -> compute_tendency_range_z_bcs!(Gⁿ[q], prognostic_model_fields[q], model, args...), field_indices)
 
+    return nothing
+end
+
+# `compute_z_bcs!` covers the interior columns 1:N. Dynamics that compute horizontal momentum
+# tendencies at face N + 1 on a rank whose right side is a seam (`horizontal_momentum_tendency_kernel_parameters`)
+# need the bottom and top fluxes of that face too, so the flux boundary conditions cover the same range.
+function compute_tendency_range_z_bcs!(Gc, c, model, arch, args...)
+    bcs = c.boundary_conditions
+    if isnothing(Gc) || (bcs.bottom isa NotFluxBC && bcs.top isa NotFluxBC) ||
+       horizontal_momentum_tendency_kernel_parameters(model) == (:xyz, :xyz)
+        return compute_z_bcs!(Gc, c, arch, args...)
+    end
+
+    grid = model.grid
+    Nx, Ny, _ = size(grid)
+    TX, TY, _ = topology(grid)
+    loc = instantiated_location(Gc)
+    horizontal = KernelParameters(tendency_range(loc[1], TX(), Nx), tendency_range(loc[2], TY(), Ny))
+    launch!(arch, grid, horizontal, _compute_z_bcs!, Gc, loc, grid, c, bcs.bottom, bcs.top, Tuple(args))
     return nothing
 end
 
