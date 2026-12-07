@@ -364,8 +364,12 @@ function compute_spectral_derivatives!(model, transform)
     # Divergences of the fluxes of mass and of the thermodynamic variable
     compute_flux_divergences!(model.grid, model, op, u, v, ρ, χ)
 
-    # ∇(K + Φ) and ∇Π
-    grid_data(G.work) .= (u .^ 2 .+ v .^ 2) ./ 2 .+ Φ
+    # ∇(K + Φ) and ∇Π (∇Φ alone for semi-Lagrangian transport)
+    if semilagrangian_transport()
+        grid_data(G.work) .= Φ
+    else
+        grid_data(G.work) .= (u .^ 2 .+ v .^ 2) ./ 2 .+ Φ
+    end
     grid_gradient!(G.Eˣ, G.Eʸ, G.work, op)
     grid_data(G.work) .= Π
     grid_gradient!(G.Πˣ, G.Πʸ, G.work, op)
@@ -479,15 +483,22 @@ end
 ##### finite-volume horizontal terms vanish on the column grid, and the spectral ones are added here.
 #####
 
-@kernel function _add_spectral_tendencies!(Gpˢ, Gρθ, Gu, Gv, grid, u, v, θ, ζ, f, D, Fθ, Eˣ, Eʸ, Πˣ, Πʸ, cᵖᵈ, g)
+# Transport of the spectral tendencies: `:eulerian` (all terms) or `:semilagrangian` (slbench SISL stepper:
+# the horizontal transport — relative vorticity ζ k×𝐕, ∇K and the flux divergence of the thermodynamic
+# density — is left out, because the semi-Lagrangian stepper does it by interpolation at departure points;
+# Coriolis, ∇Φ, the pressure-gradient force and continuity stay).
+const SPECTRAL_TRANSPORT = Ref(:eulerian)
+semilagrangian_transport() = SPECTRAL_TRANSPORT[] === :semilagrangian
+
+@kernel function _add_spectral_tendencies!(Gpˢ, Gρθ, Gu, Gv, grid, u, v, θ, ζ, f, D, Fθ, Eˣ, Eʸ, Πˣ, Πʸ, cᵖᵈ, g, sl)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
     ΣD = zero(grid)
     @inbounds for k in 1:Nz
         ΣD += D[i, k]
-        ζᵃ = ζ[i, k] + f[i, 1]
-        Gρθ[i, j, k] -= Fθ[i, k]
+        ζᵃ = ifelse(sl, zero(grid), ζ[i, k]) + f[i, 1]
+        Gρθ[i, j, k] -= ifelse(sl, zero(grid), Fθ[i, k])
         Gu[i, j, k] += ζᵃ * v[i, j, k] - Eˣ[i, k] - cᵖᵈ * θ[i, j, k] * Πˣ[i, k]
         Gv[i, j, k] += - ζᵃ * u[i, j, k] - Eʸ[i, k] - cᵖᵈ * θ[i, j, k] * Πʸ[i, k]
     end
@@ -512,7 +523,7 @@ function add_spectral_tendencies!(model, transform)
     launch!(grid.architecture, grid, :xy, _add_spectral_tendencies!,
             Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, grid, u, v, θ,
             grid_data(G.ζ), op.coriolis_parameter, grid_data(G.D), grid_data(G.Fθ),
-            grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g)
+            grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g, semilagrangian_transport())
 
     return nothing
 end
@@ -620,9 +631,9 @@ function add_moist_spectral_tendencies!(model, transform)
     launch!(arch, grid, :xy, _add_spectral_tendencies!,
             Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, grid, u, v, θᵨ,
             grid_data(G.ζ), op.coriolis_parameter, grid_data(G.D), grid_data(G.Fθ),
-            grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g)
+            grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g, semilagrangian_transport())
 
-    add_spectral_water_transport!(model)
+    semilagrangian_transport() || add_spectral_water_transport!(model)
 
     launch!(arch, grid, :xyz, _add_spectral_expansion_work!,
             Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux,

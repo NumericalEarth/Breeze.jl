@@ -47,7 +47,7 @@ mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); vi
     return pack_water_fluxes!(F, i, j, k, column + 2Nz, Nz, Base.tail(ρq), ρ, mu, mv)
 end
 
-@kernel function _pack_derivative_fields!(F, grid, u, v, ρ, θ, ρq, Φ, Π, coslat, Δz, A, B, pˢ, g)
+@kernel function _pack_derivative_fields!(F, grid, u, v, ρ, θ, ρq, Φ, Π, coslat, Δz, A, B, pˢ, g, sl)
     i, j, k = @index(Global, NTuple)
     Nz = size(grid, 3)
     @inbounds begin
@@ -64,7 +64,7 @@ end
         F[i, 3Nz + k] = mv
         F[i, 4Nz + k] = mθ * uᵢ / c
         F[i, 5Nz + k] = mθ * vᵢ / c
-        F[i, 6Nz + k] = (uᵢ^2 + vᵢ^2) / 2 + Φ[i, j, k]
+        F[i, 6Nz + k] = ifelse(sl, zero(uᵢ), (uᵢ^2 + vᵢ^2) / 2) + Φ[i, j, k]
         F[i, 7Nz + k] = Π[i, j, k]
         pack_water_fluxes!(F, i, j, k, 8Nz + k, Nz, ρq, ρ, mu, mv)
     end
@@ -111,7 +111,7 @@ function compute_spectral_derivatives!(model, T::BatchedSpectralTransform)
     launch!(arch, grid, :xyz, _pack_derivative_fields!, T.grid, grid, u, v, dynamics.density,
             flux_carried_value(model.formulation), ρq, dynamics.geopotential, dynamics.exner_function,
             op.coslat, op.layer_thickness, dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient,
-            dynamics.surface_pressure, g)
+            dynamics.surface_pressure, g, semilagrangian_transport())
 
     analysis!(T.spectral, T.grid, T, arch, (8 + 2nwater) * Nz)
 
@@ -133,7 +133,7 @@ end
 
 # `_add_spectral_tendencies!` with the derivatives of the batched transform, and the flux divergences
 # of the densities of water: θ is the potential temperature of the pressure-gradient force
-@kernel function _add_batched_spectral_tendencies!(Gpˢ, Gρχ, Gu, Gv, Gρq, grid, u, v, θ, D, f, coslat⁻¹, cᵖᵈ, g)
+@kernel function _add_batched_spectral_tendencies!(Gpˢ, Gρχ, Gu, Gv, Gρq, grid, u, v, θ, D, f, coslat⁻¹, cᵖᵈ, g, sl)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
@@ -142,12 +142,12 @@ end
         c⁻¹ = coslat⁻¹[i, 1]
         for k in 1:Nz
             ΣD += D[i, Nz + k]
-            ζᵃ = D[i, k] + f[i, 1]
+            ζᵃ = ifelse(sl, zero(grid), D[i, k]) + f[i, 1]
             cᵖθ = cᵖᵈ * θ[i, j, k]
-            Gρχ[i, j, k] -= D[i, 2Nz + k] / flux_divergence_depth(i, j, k, grid)
+            Gρχ[i, j, k] -= ifelse(sl, zero(grid), D[i, 2Nz + k] / flux_divergence_depth(i, j, k, grid))
             Gu[i, j, k] += ζᵃ * v[i, j, k] - D[i, 3Nz + k] * c⁻¹ - cᵖθ * (D[i, 5Nz + k] * c⁻¹)
             Gv[i, j, k] += - ζᵃ * u[i, j, k] - D[i, 4Nz + k] * c⁻¹ - cᵖθ * (D[i, 6Nz + k] * c⁻¹)
-            subtract_water_flux_divergences!(Gρq, i, j, k, D, 7Nz + k, Nz, Δzᶜᶜᶜ(i, j, k, grid))
+            sl || subtract_water_flux_divergences!(Gρq, i, j, k, D, 7Nz + k, Nz, Δzᶜᶜᶜ(i, j, k, grid))
         end
 
         Gpˢ[i, j, 1] = - g * ΣD
@@ -164,7 +164,7 @@ function add_batched_spectral_tendencies!(model, T, θ, Gρq)
     g = model.thermodynamic_constants.gravitational_acceleration
 
     launch!(grid.architecture, grid, :xy, _add_batched_spectral_tendencies!,
-            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, Gρq, grid, u, v, θ, T.derivatives, op.coriolis_parameter, T.coslat⁻¹, cᵖᵈ, g)
+            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, Gρq, grid, u, v, θ, T.derivatives, op.coriolis_parameter, T.coslat⁻¹, cᵖᵈ, g, semilagrangian_transport())
 
     return nothing
 end
