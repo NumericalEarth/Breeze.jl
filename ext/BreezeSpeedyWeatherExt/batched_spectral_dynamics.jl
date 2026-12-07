@@ -11,11 +11,15 @@ using Breeze.PressureLevelDiscretization: layer_mass_tendency
 const BatchedOperator = SpectralHorizontalOperator{<:BatchedSpectralTransform}
 
 # The widest pass: the eight fields of the horizontal derivatives and the two components of the flux
-# of every density of water, and a surface field
-batched_transform_columns(Nz, nwater = 0) = (8 + 2nwater) * Nz + 1
+# of every transported density, and a surface field
+batched_transform_columns(Nz, nscalars = 0) = (8 + 2nscalars) * Nz + 1
 
-water_density_fields(model, fields = Oceananigans.prognostic_fields(model)) =
-    map(name -> fields[name], transported_scalar_names(model))
+# The densities that the mass flux carries (`transported_scalar_names`: the water, the other moments of
+# the microphysics, the tracers), in the order of the columns of a pass: the tracers last, since
+# `update_state!` holds them as their values per unit mass while the derivatives and the tendencies are built
+transported_tracer_names(model) = filter(name -> name ∈ keys(model.tracers), transported_scalar_names(model))
+transported_density_names(model) = filter(name -> name ∉ keys(model.tracers), transported_scalar_names(model))
+batched_scalar_names(model) = (transported_density_names(model)..., transported_tracer_names(model)...)
 
 mass_flux_divergence(op) = grid_data(op.grid_scratch.D)
 mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); view(op.transform.derivatives, :, Nz+1:2Nz))
@@ -34,20 +38,30 @@ mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); vi
 @inline flux_divergence_depth(i, j, k, grid) = one(eltype(grid))
 @inline flux_divergence_depth(i, j, k, grid::PressureLevelGrid) = Δzᶜᶜᶜ(i, j, k, grid)
 
-# The components over cos φ of the flux of every density of water, m q 𝐕 with q = ρq / ρ, in the columns
-# from `column` on: q times the mass flux, so that the flux of a uniform q is q times the mass flux
-@inline pack_water_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, ρ, mu, mv) = nothing
+# The components over cos φ of the flux of every transported density, m q 𝐕 with q = ρq / ρ, in the columns
+# from `column` on: q times the mass flux, so that the flux of a uniform q is q times the mass flux.
+# The densities first, then the tracers, which hold q
+@inline pack_scalar_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, ::Tuple{}, ρ, mu, mv) = nothing
 
-@inline function pack_water_fluxes!(F, i, j, k, column, Nz, ρq::Tuple, ρ, mu, mv)
+@inline function pack_scalar_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, c::Tuple, ρ, mu, mv)
+    @inbounds begin
+        q = first(c)[i, j, k]
+        F[i, column] = mu * q
+        F[i, column + Nz] = mv * q
+    end
+    return pack_scalar_fluxes!(F, i, j, k, column + 2Nz, Nz, (), Base.tail(c), ρ, mu, mv)
+end
+
+@inline function pack_scalar_fluxes!(F, i, j, k, column, Nz, ρq::Tuple, c::Tuple, ρ, mu, mv)
     @inbounds begin
         q = first(ρq)[i, j, k] / ρ[i, j, k]
         F[i, column] = mu * q
         F[i, column + Nz] = mv * q
     end
-    return pack_water_fluxes!(F, i, j, k, column + 2Nz, Nz, Base.tail(ρq), ρ, mu, mv)
+    return pack_scalar_fluxes!(F, i, j, k, column + 2Nz, Nz, Base.tail(ρq), c, ρ, mu, mv)
 end
 
-@kernel function _pack_derivative_fields!(F, grid, u, v, ρ, θ, ρq, Φ, Π, coslat, Δz, A, B, pˢ, g)
+@kernel function _pack_derivative_fields!(F, grid, u, v, ρ, θ, ρq, c, Φ, Π, coslat, Δz, A, B, pˢ, g)
     i, j, k = @index(Global, NTuple)
     Nz = size(grid, 3)
     @inbounds begin
@@ -66,7 +80,7 @@ end
         F[i, 5Nz + k] = mθ * vᵢ / c
         F[i, 6Nz + k] = (uᵢ^2 + vᵢ^2) / 2 + Φ[i, j, k]
         F[i, 7Nz + k] = Π[i, j, k]
-        pack_water_fluxes!(F, i, j, k, 8Nz + k, Nz, ρq, ρ, mu, mv)
+        pack_scalar_fluxes!(F, i, j, k, 8Nz + k, Nz, ρq, c, ρ, mu, mv)
     end
 end
 
@@ -77,7 +91,7 @@ end
 end
 
 # From the coefficients of u/c, v/c, the fluxes over c, K + Φ and Π: those of ζ, D, ∇·(ρχ𝐕),
-# ∇(K + Φ) and ∇Π (the gradients times cos φ), and of the flux divergence of every density of water
+# ∇(K + Φ) and ∇Π (the gradients times cos φ), and of the flux divergence of every transported density
 @kernel inbounds = true function _spectral_derivatives!(W, S, G, degrees, orders, lmax, nharmonics, Nz, nwater, radius⁻¹)
     lm, k = @index(Global, NTuple)
     W[lm, k] = spectral_curl(S, S, lm, k, Nz + k, G, nharmonics) * radius⁻¹
@@ -103,13 +117,15 @@ function compute_spectral_derivatives!(model, T::BatchedSpectralTransform)
     Nz = size(grid, 3)
     u, v, _ = model.velocities
     g = model.thermodynamic_constants.gravitational_acceleration
-    ρq = water_density_fields(model)
-    nwater = length(ρq)
+    prognostic = Oceananigans.prognostic_fields(model)
+    ρq = map(name -> prognostic[name], transported_density_names(model))
+    c = map(name -> model.tracers[name], transported_tracer_names(model))
+    nwater = length(ρq) + length(c)
 
     ensure_columns!(T, batched_transform_columns(Nz, nwater))
 
     launch!(arch, grid, :xyz, _pack_derivative_fields!, T.grid, grid, u, v, dynamics.density,
-            flux_carried_value(model.formulation), ρq, dynamics.geopotential, dynamics.exner_function,
+            flux_carried_value(model.formulation), ρq, c, dynamics.geopotential, dynamics.exner_function,
             op.coslat, op.layer_thickness, dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient,
             dynamics.surface_pressure, g)
 
@@ -123,7 +139,7 @@ function compute_spectral_derivatives!(model, T::BatchedSpectralTransform)
     return nothing
 end
 
-# ∂ₜ(ρq) -= ∇·(m q 𝐕) / Δz for every density of water, from the columns from `column` on
+# ∂ₜ(ρq) -= ∇·(m q 𝐕) / Δz for every transported density, from the columns from `column` on
 @inline subtract_water_flux_divergences!(::Tuple{}, i, j, k, D, column, Nz, Δz) = nothing
 
 @inline function subtract_water_flux_divergences!(Gρq::Tuple, i, j, k, D, column, Nz, Δz)
@@ -132,7 +148,7 @@ end
 end
 
 # `_add_spectral_tendencies!` with the derivatives of the batched transform, and the flux divergences
-# of the densities of water: θ is the potential temperature of the pressure-gradient force
+# of the transported densities: θ is the potential temperature of the pressure-gradient force
 @kernel function _add_batched_spectral_tendencies!(Gpˢ, Gρχ, Gu, Gv, Gρq, grid, u, v, θ, D, f, coslat⁻¹, cᵖᵈ, g)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
@@ -154,7 +170,7 @@ end
     end
 end
 
-function add_batched_spectral_tendencies!(model, T, θ, Gρq)
+function add_batched_spectral_tendencies!(model, T, θ)
     grid = model.grid
     op = model.dynamics.horizontal_operator
     Gⁿ = model.timestepper.Gⁿ
@@ -162,6 +178,7 @@ function add_batched_spectral_tendencies!(model, T, θ, Gρq)
     Gρχ = Gⁿ[thermodynamic_density_name(model.formulation)]
     cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
     g = model.thermodynamic_constants.gravitational_acceleration
+    Gρq = map(name -> Gⁿ[name], batched_scalar_names(model))
 
     launch!(grid.architecture, grid, :xy, _add_batched_spectral_tendencies!,
             Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, Gρq, grid, u, v, θ, T.derivatives, op.coriolis_parameter, T.coslat⁻¹, cᵖᵈ, g)
@@ -170,7 +187,7 @@ function add_batched_spectral_tendencies!(model, T, θ, Gρq)
 end
 
 add_spectral_tendencies!(model, T::BatchedSpectralTransform) =
-    add_batched_spectral_tendencies!(model, T, flux_carried_value(model.formulation), ())
+    add_batched_spectral_tendencies!(model, T, flux_carried_value(model.formulation))
 
 # `_add_spectral_expansion_work!` with the gradient of the Exner function of the batched transform
 @kernel function _add_batched_spectral_expansion_work!(Gρθ, grid, ρ, u, v, ρw, Π, Πᶠ, pᶠ, B, Gpˢ, θ, T, qᵛ, qˡ, qⁱ,
@@ -211,7 +228,7 @@ function add_moist_spectral_tendencies!(model, T::BatchedSpectralTransform)
     κ = dry_air_gas_constant(constants) / constants.dry_air.heat_capacity
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
 
-    add_batched_spectral_tendencies!(model, T, dynamics.moisture.density_potential_temperature, water_density_fields(model, Gⁿ))
+    add_batched_spectral_tendencies!(model, T, dynamics.moisture.density_potential_temperature)
 
     launch!(grid.architecture, grid, :xyz, _add_batched_spectral_expansion_work!,
             Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux,
@@ -220,7 +237,7 @@ function add_moist_spectral_tendencies!(model, T::BatchedSpectralTransform)
             T.derivatives, T.coslat⁻¹, constants, κ)
 
     leave_scalar_transport_to_stages!(model.timestepper, model)
-    add_stage_microphysical_tendencies!(model.microphysics, model)
+    add_stage_microphysics!(model.microphysics, model)
 
     return nothing
 end
