@@ -162,7 +162,7 @@ closure_height_grid(grid, heights, coordinate::HydrostaticHeightCoordinate) = co
     x = (a - b) / (a + b)
     x² = x^2
     series = 2 * x * (1 + x² * (1//3 + x² * (1//5 + x² * (1//7 + x² * 1//9))))
-    return ifelse(abs(x) < 1//20, series, log(a / b))
+    return ifelse(20 * abs(x) < 1, series, log(a / b))
 end
 
 # The closure differentiates ln θᵨ (unsaturated branch) and ln θ of the dry potential temperature

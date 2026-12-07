@@ -436,31 +436,39 @@ function modal_stage!(fast, op, tableau, i, Δt)
     T = fast.tables[i]
     c_l = fast.c_l
     λ = fast.λ
-    τ = d[i] * Δt
     S = op.spectral_scratch
 
     (; x₀, y₀, fG, f, hG, h, Σβx, Σβy, X) = fast.scratch
     fill!(x₀, 0); fill!(y₀, 0); fill!(Σβx, 0); fill!(Σβy, 0)
     fill!(fG, 0); fill!(hG, 0)
 
+    # The coefficients of the tableau are Float64: converted to the float type of the arrays on the host,
+    # so that the broadcasts compute in that type alone (a device may have no Float64)
+    FT = real(eltype(x₀))
+    dᵢ = convert(FT, d[i])
+    τ = convert(FT, d[i] * Δt)
+    Δtᶠ = convert(FT, Δt)
     for j in 1:i-1
-        x₀ .+= α[i, j] .* m[j].x
-        y₀ .+= α[i, j] .* m[j].y
-        fG .+= (γ[i, j] / Δt) .* m[j].x
-        hG .+= (γ[i, j] / Δt) .* m[j].y
+        αᵢⱼ = convert(FT, α[i, j])
+        γᵢⱼ = convert(FT, γ[i, j] / Δt)
+        x₀ .+= αᵢⱼ .* m[j].x
+        y₀ .+= αᵢⱼ .* m[j].y
+        fG .+= γᵢⱼ .* m[j].x
+        hG .+= γᵢⱼ .* m[j].y
     end
     for j in 1:i
-        fG .+= β[i, j] .* m[j].gδ
-        hG .+= β[i, j] .* m[j].gP
+        βᵢⱼ = convert(FT, β[i, j])
+        fG .+= βᵢⱼ .* m[j].gδ
+        hG .+= βᵢⱼ .* m[j].gP
         if j > 1
-            Σβx .+= β[i, j] .* m[j-1].x
-            Σβy .+= β[i, j] .* m[j-1].y
+            Σβx .+= βᵢⱼ .* m[j-1].x
+            Σβy .+= βᵢⱼ .* m[j-1].y
         end
     end
-    fG ./= d[i]
-    hG ./= d[i]
-    f .= fG .- c_l .* Σβy ./ d[i]
-    h .= hG .+ λ .* Σβx ./ d[i]
+    fG ./= dᵢ
+    hG ./= dᵢ
+    f .= fG .- c_l .* Σβy ./ dᵢ
+    h .= hG .+ λ .* Σβx ./ dᵢ
 
     x = m[i].x
     y = m[i].y
@@ -471,7 +479,7 @@ function modal_stage!(fast, op, tableau, i, Δt)
     # Corrections: xᶜ = xᵢ - x₀ - τ fᴳ, X̃ = X - Δt Σβ xⱼ₋₁, back to layers
     xᶜ = fG
     @. xᶜ = x - x₀ - τ * fG
-    @. X = X - Δt * Σβx
+    @. X = X - Δtᶠ * Σβx
     mul!(S.c.data, xᶜ, fast.Eᵀ)
     mul!(S.d.data, X, fast.Eᵀ)
     return nothing
@@ -720,12 +728,13 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
         ΔYᵢ = ts.stage_increments[i]
         for name in names
             Y = parent(ΔYᵢ[name])
-            Y .= (Δt * β[i, 1]) .* parent(ts.stage_tendencies[1][name])
+            FT = eltype(Y) # the coefficients enter the broadcasts in the float type of the fields
+            Y .= convert(FT, Δt * β[i, 1]) .* parent(ts.stage_tendencies[1][name])
             for j in 2:i
-                Y .+= (Δt * β[i, j]) .* parent(ts.stage_tendencies[j][name])
+                Y .+= convert(FT, Δt * β[i, j]) .* parent(ts.stage_tendencies[j][name])
             end
             for j in 1:i-1
-                Y .+= (α[i, j] + γ[i, j]) .* parent(ts.stage_increments[j][name])
+                Y .+= convert(FT, α[i, j] + γ[i, j]) .* parent(ts.stage_increments[j][name])
             end
         end
 
