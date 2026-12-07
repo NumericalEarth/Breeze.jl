@@ -232,17 +232,29 @@ struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2, 
     frozen :: GA        # (pˢ = N × 1, ρ = N × Nz, Π = N × Nz, Πᶠ = N × (Nz + 1)) at the start of the step; on a
                         # pressure-level grid pˢ is pˢ - pᵗ and ρ the layer mass Δp / g, the units of the
                         # increments of the scalars
-    spectral :: SA      # scratch: (zero, work) spectral variables
-    scratch :: MS2      # modal scratch of a stage, nlm × Nz complex
+    spectral :: SA      # scratch: (zero, work) spectral variables, or nothing for the batched stage
+    scratch :: MS2      # modal scratch of a stage, nlm × Nz complex (`modal_scratch_names`)
     correction_mass_flux :: GW   # N × (Nz + 1): the mass flux of the correction transport through the z-faces
     tangent :: BT       # moist air: the tangent (a, e, sᵖ) of the buoyancy at the start of the step, in the
                         # units of the increments of the scalars; `nothing` in dry air
-    batched :: BM       # (Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃) real, for the kernels of the batched stage
+    batched :: BM       # (Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃) real, for the kernels of the batched stage, or nothing
 end
 
 # The tangent of the buoyancy of the frozen state: moist air only
 buoyancy_tangent(model) = nothing
 buoyancy_tangent(model::MoistSpectralHydrostaticModel) = buoyancy_tangent_fields(model)
+
+# What the stage needs for the transform of the operator. Field by field: nine modal arrays and two spectral
+# variables; the batched stage has methods for its two modal arrays and the real matrices of its kernels.
+modal_scratch_names(transform) = (:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)
+batched_modal_matrices(transform, matrices) = nothing
+stage_spectral_scratch(::Nothing) = nothing
+
+function stage_spectral_scratch(S)
+    spectral = (; zero = similar(S.a), work = similar(S.a))
+    fill!(spectral.zero.data, 0)
+    return spectral
+end
 
 function build_fast_operator(ts, model, Δt)
     op = model.dynamics.horizontal_operator
@@ -294,22 +306,22 @@ function build_fast_operator(ts, model, Δt)
         (; C = on_device(FT.(C)), τφ₁ = on_device(FT.(τφ₁)), τ²φ₂ = on_device(FT.(τ²φ₂)), τ³φ₃ = on_device(FT.(τ³φ₃)))
     end
 
-    batched = (; Eᵀ = on_device(FT.(transpose(E))), E⁻ᵀ = on_device(FT.(transpose(E⁻¹))),
-                 E⁻¹H̃ᵀ = on_device(FT.(transpose(E⁻¹ * V.H̃))), E⁻¹b̃ = on_device(FT.(reshape(E⁻¹ * V.b̃, 1, Nz))))
+    real_matrices = (; Eᵀ = FT.(transpose(E)), E⁻ᵀ = FT.(transpose(E⁻¹)),
+                       E⁻¹H̃ᵀ = FT.(transpose(E⁻¹ * V.H̃)), E⁻¹b̃ = FT.(reshape(E⁻¹ * V.b̃, 1, Nz)))
+    batched = batched_modal_matrices(op.transform, map(on_device, real_matrices))
 
     modal_array() = on_device(zeros(CT, nlm, Nz))
     modal = Tuple((; x = modal_array(), y = modal_array(), gδ = modal_array(), gP = modal_array()) for _ in 1:3)
     frozen = (; pˢ = on_device(zeros(FT, N, 1)), ρ = on_device(zeros(FT, N, Nz)), Π = on_device(zeros(FT, N, Nz)),
                 Πᶠ = on_device(zeros(FT, N, Nz + 1)))
 
-    S = op.spectral_scratch
-    spectral = (; zero = similar(S.a), work = similar(S.a))
-    fill!(spectral.zero.data, 0)
+    spectral = stage_spectral_scratch(op.spectral_scratch)
+    scratch_names = modal_scratch_names(op.transform)
 
     return SpectralGravityWaveOperator(convert(FT, Δt), Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃, 𝒜ᵀ, Δσ, Tuple(tables),
                                        on_device(FT.(reshape(c_l, :, 1))), on_device(FT.(reshape(λ, 1, :))),
                                        modal, frozen, spectral,
-                                       NamedTuple{(:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)}(Tuple(modal_array() for _ in 1:9)),
+                                       NamedTuple{scratch_names}(Tuple(modal_array() for _ in scratch_names)),
                                        on_device(zeros(FT, N, Nz + 1)), buoyancy_tangent(model),
                                        batched)
 end

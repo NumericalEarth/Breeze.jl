@@ -8,6 +8,9 @@
 
 const BatchedOperator = SpectralHorizontalOperator{<:BatchedSpectralTransform}
 
+# The batched transform has its own scratch: the operator builds none of that of the field-by-field path
+field_by_field_scratch(::BatchedSpectralTransform, grid_variable, spectral_variable) = (nothing, nothing)
+
 # The widest pass: the eight fields of the horizontal derivatives and the two components of the flux
 # of every transported density, and a surface field
 batched_transform_columns(Nz, nscalars = 0) = (8 + 2nscalars) * Nz + 1
