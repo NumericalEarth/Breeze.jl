@@ -79,7 +79,19 @@ end
     dⁱ = merge(d, (; mⁱ, βⁱ, σʳ, ξⁱˡ))
     γⁱ = ice_placement_contrast(statistics, dⁱ, max(0, qⁱ))
     ν = liquid_departure_scale(statistics, dⁱ)
-    return merge(dⁱ, (; γⁱ, ν))
+    return merge(dⁱ, (; γⁱ, ν, ωᵐ, placement = processes.liquid_placement))
+end
+
+# The placement of the distribution `d` with the cloud liquid `qᶜˡ` in place of its own: the same distribution of
+# the total-water saturation excess s̄ (which phase changes of liquid leave unchanged) and the same mixing rate ωᵐ,
+# with the phase relaxation rate ωˡ of the cell's droplet number `nᶜˡ` at `qᶜˡ`. At the cloud of `d` it is the
+# placement of `d`. The implicit liquid relaxation evaluates it at the cloud the stage ends with
+# (`end_of_stage_cloud_equilibrium`).
+@inline function placement_with_cloud_liquid(d, qᶜˡ, p3, ρ, transport, nᶜˡ)
+    q̄ᶜˡ = max(0, qᶜˡ)
+    cloud = diagnose_cloud_dsd(p3, q̄ᶜˡ, nᶜˡ, ρ)
+    ωˡ = p3_cloud_phase_relaxation_rate(p3, d.ξˡ, q̄ᶜˡ, ρ, transport, cloud)
+    return placed_cloud_liquid(d.placement, d.a, d.m, d.σ, d.mean_excess, d.ξˡ, q̄ᶜˡ, d.qᵛ⁺ˡ, ωˡ, d.ωᵐ)
 end
 
 #####

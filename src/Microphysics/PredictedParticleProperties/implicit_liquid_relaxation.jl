@@ -130,6 +130,113 @@ so the relaxation keeps its bounds.
 @inline liquid_equilibrium_condensate(::Nothing, saturation_excess, ξˡ) = max(0, saturation_excess) / ξˡ
 @inline liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ) = max(0, saturation_excess + Γ) / ξˡ
 
+#####
+##### The equilibrium condensate at the cloud the stage ends with
+#####
+
+# Without a placement (grid mean, `CloudCondensationOnly`) the equilibrium condensate does not depend on the cloud.
+@inline cloud_relaxation_target(::Nothing, Γ, saturation_excess, ξˡ, args...) =
+    liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ)
+
+@inline cloud_relaxation_target(distribution, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, state, nᶜˡ) =
+    end_of_stage_cloud_equilibrium(distribution, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, state, nᶜˡ).equilibrium
+
+# The equilibrium condensate q★(q) = max(0, s̄ + Γ(q)) / ξˡ of the placement of `d` at the cloud liquid `q`
+@inline function placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ)
+    placement = placement_with_cloud_liquid(d, q, p3, ρ, transport, nᶜˡ)
+    return liquid_equilibrium_condensate(placed_condensation_correlation(placement, Γ), saturation_excess, ξˡ)
+end
+
+# Iterations of the bracketed solve for the cloud the stage ends with (`end_of_stage_cloud_equilibrium`)
+const end_of_stage_cloud_iterations = 64
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The cloud liquid `q` that the stage ends with and the equilibrium condensate q★(q) that the cloud relaxes toward,
+evaluated at that cloud: the solution of the backward-Euler step in the placement,
+
+    q = q₀ + w q★(q),
+
+where `q₀ = (1 - w) c̃ + Δt aᵐ` is the cloud the stage would end with toward no condensate, `w < 1` the share of
+its excess that the stage closes, and q★(q) the equilibrium condensate (`liquid_equilibrium_condensate`) of
+the placement of the subgrid distribution `d` at the cloud liquid `q` (`placement_with_cloud_liquid`). The
+placement at the cloud the stage starts from instead would move the target with the cloud the stage leaves:
+q★ falls steeply with the cloud, so each stage would jump to a target lagged by a stage.
+
+q★ is non-negative, so `q₀` bounds the solution below, and where q★ does not increase with the cloud,
+`q₀ + w q★(q₀)` bounds it above. The solve keeps that bracket. Each iteration takes the regula falsi point of
+the bracket, with the Illinois correction (Dowell and Jarratt, 1971) that halves the residual of an end kept
+twice in a row, or its midpoint where the previous iteration did not halve the bracket, geometric where the
+bracket spans more than a factor of four: it converges superlinearly where q★ is smooth, at least halves the
+bracket (or its logarithm) every second iteration where it is not, and never leaves the bracket. The cloud and
+q★ it returns are interpolated linearly across the final bracket at the root of the residual, so that
+`q = q₀ + w q★` holds to round-off whatever the iterations leave. Where q★ jumps (below P3's smallest cloud
+mass, where the droplets' relaxation rate vanishes), the cloud the stage ends with sits on the jump and q★
+lies between its sides.
+
+The `iterations` are fixed. On a sweep of mixtures, vapor excesses, clouds and stage shares (3456 states),
+`end_of_stage_cloud_iterations` brings every cloud above 2 × 10⁻¹² kg/kg to round-off, a residual
+|q - q₀ - w q★(q)| of 4 eps of the cloud or a bracket of 2 eps of it (where q★ is steep), at Float64 and Float32;
+85 % of them take 16 iterations or fewer (`test/p3_subgrid_microphysics.jl` checks a subset). Where q★ increases with the cloud
+and the upper bound fails, the solve ends at that bound. With `w = 0`, or without condensate at `q₀`, the
+bracket is a point. Also returned is the `bracket` the iterations leave.
+"""
+@inline function end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, transport, nᶜˡ,
+                                                iterations = end_of_stage_cloud_iterations)
+    # The bracket [lower, upper], q★ at its ends, the residuals r = q - q₀ - w q★(q) there, and the residuals
+    # that choose the regula falsi point (`rˡ`, `rᵘ` with the Illinois correction)
+    lower = q₀
+    q★ˡ = placed_equilibrium_condensate(d, lower, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ)
+    upper = q₀ + w * q★ˡ
+    q★ᵘ = placed_equilibrium_condensate(d, upper, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ)
+    residualˡ = -w * q★ˡ
+    residualᵘ = w * (q★ˡ - q★ᵘ)
+    rˡ = residualˡ
+    rᵘ = residualᵘ
+    kept = 0
+    halved = true
+    for _ in 1:iterations
+        width = upper - lower
+        bracketed = rᵘ > rˡ
+        falsi = (lower * rᵘ - upper * rˡ) / ifelse(bracketed, rᵘ - rˡ, one(rᵘ))
+        falsi = min(max(ifelse(bracketed, falsi, upper), lower), upper)
+        # The midpoint is geometric where the bracket spans more than a factor of four, so that a root many orders
+        # of magnitude below the bracket's width is reached in a few halvings of its logarithm
+        positive_lower = max(lower, eps(upper) * upper)
+        spread = (positive_lower > 0) & (upper > 4 * positive_lower)
+        midpoint = ifelse(spread, sqrt(max(0, positive_lower * upper)), (lower + upper) / 2)
+        q = ifelse(halved & !spread, falsi, midpoint)
+        q★ = placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ)
+        r = q - q₀ - w * q★
+        below = r < 0
+        # Illinois: the end that is kept a second time in a row has its residual halved
+        rᵘ = ifelse(below & (kept == 1), rᵘ / 2, rᵘ)
+        rˡ = ifelse(!below & (kept == -1), rˡ / 2, rˡ)
+        # A root hit exactly closes the bracket on it
+        lower = ifelse(below | (r == 0), q, lower)
+        q★ˡ = ifelse(below | (r == 0), q★, q★ˡ)
+        residualˡ = ifelse(below | (r == 0), r, residualˡ)
+        rˡ = ifelse(below | (r == 0), r, rˡ)
+        upper = ifelse(below, upper, q)
+        q★ᵘ = ifelse(below, q★ᵘ, q★)
+        residualᵘ = ifelse(below, residualᵘ, r)
+        rᵘ = ifelse(below, rᵘ, r)
+        kept = ifelse(below, 1, -1)
+        halved = 2 * (upper - lower) <= width
+    end
+    # The root of the residual interpolated linearly across the bracket, and q★ interpolated alike: then
+    # q = q₀ + w q★ holds to round-off. Where q★ is smooth, the interpolated q★ is q★(q) to within the bracket;
+    # where q★ jumps inside the bracket (where the cloud reaches P3's smallest mass or none), the cloud the stage
+    # ends with sits on the jump and the equilibrium condensate lies between its sides.
+    bracketed = residualᵘ > residualˡ
+    θ = min(max(-residualˡ / ifelse(bracketed, residualᵘ - residualˡ, one(residualᵘ)), zero(w)), one(w))
+    θ = ifelse(bracketed, θ, one(w))
+    cloud_liquid = lower + θ * (upper - lower)
+    equilibrium = q★ˡ + θ * (q★ᵘ - q★ˡ)
+    return (; cloud_liquid, equilibrium, bracket = upper - lower)
+end
+
 # Gridless rates (parcels, tests): the explicit caps of `limit_liquid_vapor_rates`.
 @inline implicit_liquid_vapor_rates(::Nothing, liquid_rates, args...) = liquid_rates
 
@@ -180,7 +287,6 @@ so the relaxation keeps its bounds.
     # so the deficit is refilled from vapor.
     rain_excess = vapor_excess / ξˡ
     saturation_excess = vapor_excess + ξˡ * max(0, c̃)
-    cloud_excess = liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ) - c̃
     # Activation relaxes toward its own target (`implicit_cloud_droplet_activation`) at its own
     # rate ωᵃ, drawing on the same vapor excess as cloud growth and rain: activation, cloud and
     # rain are channels of one backward-Euler relaxation of the vapor, which decays over the
@@ -214,10 +320,19 @@ so the relaxation keeps its bounds.
     cloud_relaxation = seeded_cloud_relaxation(p3, cloud_relaxation, activation, activation_share,
                                                c̃, stage.nᶜˡ, Δt, ρ, state.Dᵛ)
     shared_decay = 1 + Δt * (cloud_relaxation + rain_relaxation + activating.fraction * ωᵃ)
-    cloud_rate = cloud_relaxation * cloud_excess / shared_decay
-    rain_rate = rain_relaxation * rain_excess / shared_decay
     activation_share = activating.fraction * (1 + Δt * ωᵃ) / shared_decay
     activation = (; mass = activation.mass * activation_share, number = activation.number * activation_share)
+
+    # The cloud the stage ends with is q⁺ = c̃ + w (q★ - c̃) + Δt aᵐ, where w = Δt εᶜˡ / (1 + Δt Σω) is the share
+    # of its excess that the shared decay closes over the stage, aᵐ the seed mass of activation and q★ the
+    # equilibrium condensate. Where the placement of the subgrid distribution sets q★, it depends on the cloud
+    # liquid; it is evaluated at q⁺, the cloud the stage ends with (`end_of_stage_cloud_equilibrium`).
+    w = Δt * cloud_relaxation / shared_decay
+    q₀ = c̃ - w * c̃ + Δt * activation.mass
+    target = cloud_relaxation_target(distribution, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, state, ℳ.nᶜˡ)
+    cloud_excess = target - c̃
+    cloud_rate = cloud_relaxation * cloud_excess / shared_decay
+    rain_rate = rain_relaxation * rain_excess / shared_decay
 
     # Tiny rain in subsaturated air: the backstop of the explicit rates (no target)
     tiny_rain = subsaturated & (ℳ.qʳ < parameters.tiny_mass_evaporation_threshold)
