@@ -1208,17 +1208,16 @@ end
 # The stages of the MIS3C-exponential step do not check the state: the update that ends the step does, and
 # the time stepper checks again after a step that has thrown
 @testset "MIS3C-exponential state validation" begin
-    z = PressureLevelVerticalDiscretization(200 .* (1 .- collect(σ_faces)), collect(σ_faces))
-    test_grid = spectral_column_grid(CPU(), FT; truncation = 21, z)
-    model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
                             coriolis = nothing, timestepper = :ExponentialMultirateInfinitesimalStep)
     set!(model; θ = 300)
     validates_state = Breeze.HydrostaticEquations.validates_state
     time_step!(model, 600)
     @test validates_state(model.timestepper)
 
-    # A surface pressure below the pressure of the model top: layers of negative mass
-    fill!(model.dynamics.surface_pressure, 100)
+    # A surface pressure that is not a number: so are the layer masses, through the stages and until
+    # the update of the state that ends the step, which stops the integration
+    fill!(model.dynamics.surface_pressure, NaN)
     @test_throws DomainError time_step!(model, 600)
     @test validates_state(model.timestepper)
 end
