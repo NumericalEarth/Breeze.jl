@@ -142,19 +142,6 @@ end
 @inline frozen_layer_mass(i, k, grid, ρ⁰, Δz) = @inbounds ρ⁰[i, k] * Δz[1, k]
 @inline frozen_layer_mass(i, k, grid::PressureLevelGrid, ρ⁰, Δz) = @inbounds ρ⁰[i, k]
 
-# The components over cos φ of the flux of the correction transport of every scalar: its specific value
-# of the frozen state times the mass flux, in the columns from `column` on
-@inline pack_scalar_fluxes!(F, i, j, k, column, Nz, ::Tuple{}, ρ⁰, mU, mV) = nothing
-
-@inline function pack_scalar_fluxes!(F, i, j, k, column, Nz, ρc⁰::Tuple, ρ⁰, mU, mV)
-    @inbounds begin
-        c = first(ρc⁰)[i, j, k] / ρ⁰[i, k]
-        F[i, column] = mU * c
-        F[i, column + Nz] = mV * c
-    end
-    return pack_scalar_fluxes!(F, i, j, k, column + 2Nz, Nz, Base.tail(ρc⁰), ρ⁰, mU, mV)
-end
-
 # From the synthesis X of the layer corrections: the mass flux mⁿ 𝐔ᶜ / cos φ of the correction
 # transport, and the flux of every scalar
 @kernel function _pack_correction_fluxes!(F, grid, X, coslat⁻¹, ρ⁰, Δz, ρc⁰)
@@ -167,7 +154,7 @@ end
         mV = X[i, 3Nz + k] * c⁻¹ * (m * c⁻¹)
         F[i, k] = mU
         F[i, Nz + k] = mV
-        pack_scalar_fluxes!(F, i, j, k, 2Nz + k, Nz, ρc⁰, ρ⁰, mU, mV)
+        pack_transported_fluxes!(F, i, j, k, 2Nz + k, Nz, ρc⁰, (), ρ⁰[i, k], mU, mV)
     end
 end
 
@@ -180,7 +167,7 @@ end
         m = frozen_layer_mass(i, k, grid, ρ⁰, Δz)
         mU = X[i, 2Nz + k] * c⁻¹ * (m * c⁻¹)
         mV = X[i, 3Nz + k] * c⁻¹ * (m * c⁻¹)
-        pack_scalar_fluxes!(F, i, j, k, first_column + k, Nz, ρc⁰, ρ⁰, mU, mV)
+        pack_transported_fluxes!(F, i, j, k, first_column + k, Nz, ρc⁰, (), ρ⁰[i, k], mU, mV)
     end
 end
 
@@ -199,20 +186,9 @@ end
 @kernel function _apply_correction_mass_flux!(Wᶜ, ΔYᵢ, pˢ, pˢ⁰, G, ΔY, R, grid, B, Dᶜ, pˢⁿ, g, b, a)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
-
-    ΣD = zero(grid)
-    for k in 1:Nz
-        @inbounds ΣD += Dᶜ[i, k]
-    end
+    ΣD = correction_mass_flux!(Wᶜ, i, j, grid, B, Dᶜ)
 
     @inbounds begin
-        Wᶜ[i, 1] = zero(grid)
-        for k in 1:Nz-1
-            ΔB = B[i, j, k] - B[i, j, k+1]
-            Wᶜ[i, k+1] = Wᶜ[i, k] - Dᶜ[i, k] + ΔB * ΣD
-        end
-        Wᶜ[i, Nz+1] = zero(grid)
-
         δ = stage_sum(i, j, 1, G, ΔY, b, a) - g * ΣD
         ΔYᵢ[i, j, 1] = δ
         pˢ[i, j, 1] = pˢ⁰[i, j, 1] + δ

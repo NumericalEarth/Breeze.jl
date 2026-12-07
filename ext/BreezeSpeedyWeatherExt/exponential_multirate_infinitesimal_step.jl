@@ -568,10 +568,9 @@ end
     return ifelse(boundary, c⁺, (ΔΠ⁻ * c⁻ + ΔΠ⁺ * c⁺) / safe_ΔΠ)
 end
 
-# The mass flux Wᶜ of the correction through the z-faces, as `_compute_spectral_vertical_mass_flux!`,
-# and the correction of the surface pressure
-@kernel function _compute_correction_mass_flux!(Wᶜ, δpˢ, grid, B, Dᶜ, g)
-    i, j = @index(Global, NTuple)
+# The mass flux Wᶜ of the correction through the z-faces of a column from its divergence Dᶜ, as
+# `_compute_spectral_vertical_mass_flux!`. Returns the divergence summed over the column.
+@inline function correction_mass_flux!(Wᶜ, i, j, grid, B, Dᶜ)
     Nz = size(grid, 3)
 
     ΣD = zero(grid)
@@ -586,8 +585,16 @@ end
             Wᶜ[i, k+1] = Wᶜ[i, k] - Dᶜ[i, k] + ΔB * ΣD
         end
         Wᶜ[i, Nz+1] = zero(grid)
-        δpˢ[i, 1] = - g * ΣD
     end
+
+    return ΣD
+end
+
+# The mass flux of the correction, and the correction of the surface pressure
+@kernel function _compute_correction_mass_flux!(Wᶜ, δpˢ, grid, B, Dᶜ, g)
+    i, j = @index(Global, NTuple)
+    ΣD = correction_mass_flux!(Wᶜ, i, j, grid, B, Dᶜ)
+    @inbounds δpˢ[i, 1] = - g * ΣD
 end
 
 @kernel function _add_flux_form_correction!(δρc, grid, Fᶜ, Wᶜ, ρc⁰, ρ⁰, Π⁰, Πᶠ⁰, interface)
