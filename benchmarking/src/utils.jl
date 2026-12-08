@@ -102,15 +102,14 @@ function benchmark_time_stepping(model;
         if ad
             θ_init  = CenterField(grid); set!(θ_init,  (args...) -> FT(300.0))
             dθ_init = CenterField(grid); set!(dθ_init, 0)
-            dmodel  = Enzyme.make_zero(model)
             if verbose
-                @info "  Compiling grad_loss!(model, dmodel, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=true)..."
+                @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=true)..."
             end
             compiled_grad!, compile_timings = timed_reactant_compile() do
                 Reactant.@compile compile_options=reactant_compile_options() grad_loss!(
-                    model, dmodel, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
+                    model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
             end
-            invoke! = () -> compiled_grad!(model, dmodel, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
+            invoke! = () -> compiled_grad!(model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
         else
             if verbose
                 @info "  Compiling step_loop!(model, Δt, $(time_steps)) with Reactant (raise=true)..."
