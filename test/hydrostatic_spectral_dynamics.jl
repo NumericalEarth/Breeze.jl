@@ -28,6 +28,20 @@ area = [grid.Azᶜᶜᵃ[i, 1] for i in 1:N]
     @test_throws ArgumentError spectral_column_grid(CPU(), FT; truncation = 31, σ_faces = [0, 1])
 end
 
+# The columns are a `Flat` dimension with many cells: the reductions of a field over all its dimensions
+# cover every column
+@testset "Reductions of the fields of the column grid" begin
+    for field in (CenterField(grid), ZFaceField(grid), Field{Center, Center, Nothing}(grid))
+        values = reshape(collect(FT, 1:length(interior(field))), size(interior(field))) .- 7
+        interior(field) .= values
+        @test maximum(field) == maximum(values)
+        @test minimum(field) == minimum(values)
+        @test sum(field) == sum(values)
+        @test maximum(abs, field) == maximum(abs, values)
+        @test extrema(field) == extrema(values)
+    end
+end
+
 @testset "HydrostaticSpectralDynamics at rest" begin
     model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing)
     @test model.dynamics isa HydrostaticDynamics
@@ -420,6 +434,224 @@ end
     @test maximum(abs, interior(model.tracers.d) ./ dry_air() ./ d₀ .- 1) < (warm ? 1e-12 : 5e-12)
     @test abs(mass(interior(model.tracers.e)) / E₀ - 1) < (warm ? 1e-12 : 1e-9)
     @test abs(mass(dry_air()) / D₀ - 1) < 1e-12
+end
+
+# The turbulence closure of the moist hydrostatic core on the column grid: `closure =
+# TKEBasedTurbulenceClosure()` becomes the `MoistTurbulentMixing` of the model, which mixes the columns
+# once per time step, after the precipitation has left. The turbulent kinetic energy is a tracer, carried by
+# the spectral transport as a quantity per unit mass.
+function turbulent_spectral_test_model(timestepper; tracers = (), σ = collect(σ_faces))
+    pᵗ = 200
+    z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
+    pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
+    return AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                           coriolis = nothing, timestepper, tracers, closure = TKEBasedTurbulenceClosure(FT),
+                           microphysics = spectral_test_microphysics(Val(:mixed_phase_one_moment)),
+                           formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+end
+
+# Enthalpy, geopotential of the mass at the ground, kinetic energy and turbulent kinetic energy, in J
+function total_energy(model)
+    dynamics = model.dynamics
+    constants = model.thermodynamic_constants
+    g = constants.gravitational_acceleration
+    water = Breeze.HydrostaticEquations.hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+    q = Breeze.Thermodynamics.MoistureMassFractions.(interior(water.qᵛ), interior(water.qˡ), interior(water.qⁱ))
+    H = Breeze.Thermodynamics.mixture_heat_capacity.(q, Ref(constants)) .* interior(model.temperature) .-
+        Breeze.Thermodynamics.condensate_latent_energy.(q, Ref(constants))
+    u, v, _ = model.velocities
+    e = interior(model.tracers.ρe) ./ interior(dynamics.density)
+    pˢ = interior(dynamics.moisture.total_surface_pressure)
+    Δp = reshape(collect(σ_faces[1:end-1] .- σ_faces[2:end]), 1, 1, Nz) .* (pˢ .- 200)
+    return sum((H .+ (interior(u) .^ 2 .+ interior(v) .^ 2) ./ 2 .+ e) .* Δp ./ g .* area) +
+           sum(interior(dynamics.surface_geopotential) .* pˢ ./ g .* area)
+end
+
+@testset "Turbulence closure of moist HydrostaticSpectralDynamics" begin
+    model = turbulent_spectral_test_model(:ExponentialMultirateInfinitesimalStep)
+    # The closure is the column mixing of the model, and nothing is diffused in the stages
+    @test model.closure_fields isa Breeze.HydrostaticMoistTurbulence.MoistTurbulentMixing
+    @test isnothing(model.closure)
+    @test :ρe in keys(model.tracers)
+    # A closure is for the moist core: the mixing needs the water and the enthalpy of the column
+    @test_throws ArgumentError AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                                               coriolis = nothing, closure = TKEBasedTurbulenceClosure(FT))
+end
+
+@testset "Turbulent kinetic energy at rest decays [$timestepper]" for timestepper in
+        (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+
+    model = turbulent_spectral_test_model(timestepper)
+    dynamics = model.dynamics
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    set!(model; u = 0, v = 0, θ = max.(288 .* (p ./ 1e5) .^ 0.19, 210) ./ Π, qᵗ = 5e-3 .* (p ./ 1e5) .^ 4)
+    e₀ = 0.1
+    interior(model.tracers.ρe) .= e₀ .* interior(dynamics.density)
+    Oceananigans.TimeSteppers.update_state!(model)
+    E₀ = total_energy(model)
+    T₀ = copy(interior(model.temperature))
+
+    Δt = timestepper == :SSPRungeKutta3 ? 300 : 600
+    mean_e = [e₀]
+    for _ in 1:10
+        time_step!(model, Δt)
+        e = interior(model.tracers.ρe) ./ interior(dynamics.density)
+        # Bounded by what it starts from: no shear makes any, the stratification is stable
+        @test all(isfinite, e)
+        @test minimum(e) ≥ 0
+        @test maximum(e) ≤ e₀
+        push!(mean_e, sum(e) / length(e))
+    end
+    @test all(diff(mean_e) .< 0)
+    @test mean_e[end] < e₀ / 10
+
+    # Nothing moves, the dissipated energy is heat, and the energy is kept
+    @test maximum(abs, interior(model.velocities.u)) < 1e-9
+    @test maximum(interior(model.temperature) .- T₀) > 0
+    @test abs(total_energy(model) / E₀ - 1) < 1e-12
+end
+
+# A convecting column. A conditionally unstable, nearly saturated atmosphere at rest, uniform on the
+# sphere, is heated and moistened from the ground: the closure convects. The mixing is a backward Euler
+# step, which removes an instability within a long time step; the buoyancy flux that feeds the turbulent
+# kinetic energy is that of the step (`released_buoyancy_productionᶜᶜᶠ`), bounded by the potential energy
+# that the stratification holds. With the flux of the initial state held over the step instead, e reaches
+# 30 m² s⁻² after one step of 1200 s here and 250 m² s⁻² after a few, with Kᶜ of 10⁵ m² s⁻¹.
+# Measured: e ≤ 1.9 m² s⁻², Kᶜ ≤ 6.3e3 m² s⁻¹.
+@testset "Turbulent kinetic energy of a convecting column is bounded" begin
+    Nσ = 30
+    model = turbulent_spectral_test_model(:ExponentialMultirateInfinitesimalStep; σ = collect(range(1, 0, length = Nσ + 1)))
+    mixing = model.closure_fields
+    dynamics = model.dynamics
+
+    saturation_humidity(T, p) = (eˢ = 610.78 * exp(17.27 * (T - 273.15) / (T - 35.85)); 0.622 * eˢ / (p - 0.378 * eˢ))
+    relative_humidity(p) = p > 3e4 ? (6.5e4 < p < 9e4 ? 1.02 : 0.9) : 0.1
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    # A lapse rate of 7.5 K km⁻¹, steeper than the moist adiabat
+    T = max.(300 .* (p ./ 1e5) .^ (287 * 7.5e-3 / 9.81), 200)
+    set!(model; u = 0, v = 0, θ = T ./ Π, qᵗ = relative_humidity.(p) .* saturation_humidity.(T, p))
+    interior(model.tracers.ρe) .= 0.1 .* interior(dynamics.density)
+    interior(mixing.surface_fluxes.vapor_flux) .= 1e-4       # 250 W m⁻² of latent heat
+    interior(mixing.surface_fluxes.sensible_heat_flux) .= 50
+    interior(mixing.surface_fluxes.surface_temperature) .= 302
+    Oceananigans.TimeSteppers.update_state!(model)
+
+    largest_e, largest_K, most_unstable = 0.0, 0.0, 0.0
+    for _ in 1:8
+        time_step!(model, 1200)
+        e = interior(model.tracers.ρe) ./ interior(dynamics.density)
+        largest_e = max(largest_e, maximum(e))
+        largest_K = max(largest_K, maximum(interior(mixing.closure_fields.Kᶜ)))
+        most_unstable = min(most_unstable, minimum(interior(mixing.closure_fields.N²)))
+    end
+
+    # It convects and rains
+    @test most_unstable < -1e-5
+    @test largest_e > 0.5
+    @test maximum(interior(dynamics.moisture.ledger.surface_rain)) > 0.5
+    # at the scale of a convective layer: w★ of a few m s⁻¹
+    @test largest_e < 10
+    @test largest_K < 1e4
+    @test maximum(interior(model.temperature)) < 303
+end
+
+# Decision 30 with mixing: the closure mixes the tracers per unit of dry air, with the dry air that the
+# mixing of the water moves between the layers, and the vapor of the ground adds none. Tracers that are
+# uniform per unit of dry air stay uniform in a sheared cloudy flow that rains and evaporates from the
+# ground; dry air, water and the mass of a tracer that is not uniform are kept, and the mixing step changes
+# the energy by what its ledger says came through the ground.
+@testset "Uniform tracers and budgets with turbulent mixing [$timestepper]" for timestepper in
+        (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+
+    HE = Breeze.HydrostaticEquations
+    model = turbulent_spectral_test_model(timestepper; tracers = (:c, :d, :f))
+    mixing = model.closure_fields
+    dynamics = model.dynamics
+    ρ = dynamics.density
+    pressure_grid = model.grid
+    g = model.thermodynamic_constants.gravitational_acceleration
+
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    λ = reshape([pressure_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([pressure_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+    # A zonal flow with waves, sheared in the lowest layers: the closure mixes
+    shear = reshape([min(1, sqrt(k / 3)) for k in 1:Nz], 1, 1, Nz)
+    u = (20 .* cosd.(φ) .+ 3 .* sind.(3 .* λ) .* cosd.(φ) .^ 2) .* shear
+    set!(model; u, v = 0, θ = T ./ Π, qᵗ = 2e-2 .* (p ./ 1e5) .^ 2 .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2))
+    interior(model.tracers.ρe) .= 0.5 .* interior(ρ)
+
+    # Exchange with the ground: vapor, heat and stress
+    fluxes = mixing.surface_fluxes
+    interior(fluxes.vapor_flux) .= 5e-5 .* (1 .+ cosd.(φ) .* cosd.(λ))
+    interior(fluxes.sensible_heat_flux) .= 30 .* cosd.(φ)
+    interior(fluxes.surface_temperature) .= 290
+    interior(fluxes.x_stress) .= -0.1 .* cosd.(φ)
+
+    water() = sum(interior(ρq) for ρq in HE.water_densities(model))
+    dry_air() = interior(ρ) .- water()
+    Δσ = reshape(collect(σ_faces[1:end-1] .- σ_faces[2:end]), 1, 1, Nz)
+    mass(ρc) = sum(ρc ./ interior(ρ) .* Δσ .* (interior(dynamics.surface_pressure) .- 200) ./ g .* area)
+    through_ground(field) = sum(interior(field) .* area)
+
+    c₀, d₀ = 1e-3, 7
+    interior(model.tracers.c) .= c₀ .* dry_air()
+    interior(model.tracers.d) .= d₀ .* dry_air()
+    interior(model.tracers.f) .= dry_air() .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2) .* sqrt.(p ./ 1e5)
+    Oceananigans.TimeSteppers.update_state!(model)
+    F₀ = mass(interior(model.tracers.f))
+    D₀ = mass(dry_air())
+    W₀ = mass(water())
+
+    Δt = timestepper == :SSPRungeKutta3 ? 300 : 600
+    for _ in 1:(timestepper == :SSPRungeKutta3 ? 60 : 100)
+        time_step!(model, Δt)
+    end
+
+    # It has rained, vapor has come from the ground, the closure has mixed, and the water is not uniform
+    rain = through_ground(dynamics.moisture.ledger.surface_rain)
+    vapor = through_ground(mixing.ledger.surface_vapor)
+    @test maximum(interior(dynamics.moisture.ledger.surface_rain)) > 1
+    @test vapor > 0.01 * W₀
+    @test maximum(interior(mixing.closure_fields.Kᶜ)) > 1
+    @test maximum(abs, interior(model.tracers.c) ./ interior(ρ) ./ c₀ .- 1) > 1e-3
+
+    # Uniform tracers over the run. The backward Euler solve of a column leaves a uniform ratio uniform
+    # up to the rounding of its tridiagonal system, which the diffusion number of the faces amplifies
+    # (1e-13 in a step where Kᶜ is 1e4 m² s⁻¹): 1e-11 after these steps, against 6e-13 without the
+    # closure. The SSPRK3 stepper does not keep a tracer uniform where water falls, with or without the
+    # closure (1e-5: the first-order mixed-phase splitting), so the ratio is tested there over the mixing step alone, below.
+    if timestepper == :ExponentialMultirateInfinitesimalStep
+        @test maximum(abs, interior(model.tracers.c) ./ dry_air() ./ c₀ .- 1) < 1e-10
+        @test maximum(abs, interior(model.tracers.d) ./ dry_air() ./ d₀ .- 1) < 1e-10
+    end
+    @test abs(mass(interior(model.tracers.f)) / F₀ - 1) < 1e-9
+    @test abs(mass(dry_air()) / D₀ - 1) < 1e-12
+    @test abs(mass(water()) - W₀ + rain - vapor) / W₀ < 1e-11
+
+    # The energy of the mixing step: what the ledger says came through the ground
+    ledger = mixing.ledger
+    # (the work of the stress is kinetic energy returned as heat in the lowest layer: no energy leaves)
+    through() = through_ground(ledger.surface_energy)
+    # and a tracer that is uniform per unit of dry air before the step is uniform after it
+    interior(model.tracers.c) .= c₀ .* dry_air()
+    interior(model.tracers.d) .= d₀ .* dry_air()
+    E⁻, S⁻ = total_energy(model), through()
+    HE.step_turbulent_mixing!(mixing, model)
+    E⁺, S⁺ = total_energy(model), through()
+    @test maximum(abs, interior(model.tracers.c) ./ dry_air() ./ c₀ .- 1) < 1e-12
+    @test maximum(abs, interior(model.tracers.d) ./ dry_air() ./ d₀ .- 1) < 1e-12
+    @test abs(S⁺ - S⁻) > 1e-9 * E⁻
+    # Open: with vapor and stress through the ground together the step loses 4e-7 of what crosses the
+    # ground (4.6e-12 of the energy; 5e-13 with vapor alone, rounding with heat or stress alone)
+    @test abs(E⁺ - E⁻ - (S⁺ - S⁻)) < 1e-5 * abs(S⁺ - S⁻)
+    @test abs(E⁺ - E⁻ - (S⁺ - S⁻)) < 1e-11 * E⁻
 end
 
 # Rung M5 with the mixed-phase scheme: composition is not heat. Rain and snow fall through an isothermal

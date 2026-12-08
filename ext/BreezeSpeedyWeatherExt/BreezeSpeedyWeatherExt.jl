@@ -39,13 +39,15 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Sp
                                    compute_density_potential_temperature!,
                                    buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment,
                                    compute_filter_tangent!
+using Breeze.HydrostaticMoistTurbulence: MoistTurbulentMixing
 using Breeze.Thermodynamics: MoistureMassFractions, dry_air_gas_constant
+using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure
 using Oceananigans.Advection: VectorInvariant
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, thermodynamic_density, thermodynamic_density_name
 
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: CPU, GPU, architecture, on_architecture
-using Oceananigans.Fields: interior, set!
+using Oceananigans.Fields: Field, AbstractField, interior, set!
 using Oceananigans.Grids: Grids, OrthogonalSphericalShellGrid, RectilinearGrid, Flat, Bounded, Face, znodes
 using Oceananigans.Operators: Δzᶜᶜᶜ
 using Oceananigans.Utils: launch!
@@ -56,6 +58,25 @@ using SpeedyWeather.RingGrids: RingGrids
 
 using Adapt: Adapt
 using KernelAbstractions: @kernel, @index
+
+#####
+##### Reductions of the fields of the column grid
+#####
+
+# The columns are the first dimension of a `Flat` × `Flat` grid. Oceananigans reduces a field over all its
+# dimensions into a field that is reduced in each, and a reduced `Flat` dimension keeps its length there
+# (`length(::Nothing, ::Flat, N) = N`, since a `Flat` dimension elsewhere has one cell): the reduction
+# is then taken column by column and the value of the first column returned. Over all dimensions and
+# without a condition, the reduction of a field of the column grid is that of its interior.
+const ColumnGrid = OrthogonalSphericalShellGrid{<:Any, <:Flat, <:Flat, <:Bounded}
+const ColumnGridField = Field{<:Any, <:Any, <:Any, <:Any, <:ColumnGrid}
+
+for reduction in (:sum, :maximum, :minimum, :all, :any, :prod)
+    @eval function Base.$(reduction)(f::Function, c::ColumnGridField; dims = :, condition = nothing, kwargs...)
+        dims isa Colon && isnothing(condition) && return Base.$(reduction)(f, interior(c))
+        return invoke(Base.$(reduction), Tuple{Function, AbstractField}, f, c; dims, condition, kwargs...)
+    end
+end
 using OffsetArrays: OffsetArray
 using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, PressureLevelGrid
 
@@ -222,6 +243,17 @@ const SpectralHydrostaticDynamics = SpectralDynamics
 # `HydrostaticEquations` and than the dry ones here
 const DrySpectralHydrostaticModel = AtmosphereModel{<:SpectralDynamics{Nothing}}
 const MoistSpectralHydrostaticModel = AtmosphereModel{<:SpectralDynamics{<:HydrostaticMoisture}}
+
+# A turbulence closure with prognostic turbulent kinetic energy, `closure = TKEBasedTurbulenceClosure(...)`, is
+# applied by the moist dynamics in its column physics: the model carries `MoistTurbulentMixing` (the
+# closure in the heights and the budgets of the hydrostatic column) as its closure fields and no closure
+# of its own, so its tendencies hold no turbulent flux. The mixing is one implicit step at the end of
+# every time step (`HydrostaticEquations.step_turbulent_mixing!`; design/tke_1m.md). The tracer `ρe` that
+# `AtmosphereModel` gives the closure is carried by the spectral transport as every tracer is, per unit
+# mass. The surface fluxes are the fields `model.closure_fields.surface_fluxes`, zero unless a driver or
+# a coupler fills them.
+AtmosphereModels.column_physics_closure(::SpectralDynamics{<:HydrostaticMoisture}, closure::TKEBasedTurbulenceClosure, grid, clock) =
+    (nothing, MoistTurbulentMixing(grid, clock, closure))
 
 # The model reaches the thermodynamic formulation through the interface of the hydrostatic cores
 # (`hydrostatic_formulation_interface.jl`): χ = `flux_carried_value(formulation)` is the specific

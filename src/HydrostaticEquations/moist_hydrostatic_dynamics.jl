@@ -344,9 +344,16 @@ requires_pressure_level_grid(microphysics) = false
 # checked here, once, and not in each of the `update_state!`s of the step
 function AtmosphereModels.end_of_microphysics_update!(dynamics::MoistHydrostaticDynamics, model)
     remove_stage_fallout!(dynamics.moisture.fallout, model)
+    step_turbulent_mixing!(model.closure_fields, model)
     validate_time_step_state(model)
     return nothing
 end
+
+# The turbulent mixing of a model whose dynamics applies its closure in the column physics
+# (`AtmosphereModels.column_physics_closure`), once per time step and last: on the state that the
+# dynamics, the microphysics and the fall of the condensate have left, after the water that fell has
+# been taken out of the column. `HydrostaticMoistTurbulence` adds the method of `MoistTurbulentMixing`.
+step_turbulent_mixing!(closure_fields, model) = nothing
 
 remove_stage_fallout!(::Nothing, model) = nothing
 
