@@ -628,3 +628,24 @@ end
         @test maximum(abs, structured[name] .- accumulated[name]) ≤ 4000 * eps(scale)
     end
 end
+
+# A closure that acts around the implicit solves (the applied-flux energetics of the TKE closure) needs a time stepper
+# that calls it there. The compressible split-explicit steppers call none of its hooks (their acoustic loop advances
+# momentum and the thermodynamic variable), which the model constructor says; the single-column step calls them.
+@testset "MIS: the closure's hooks around the implicit solves, 3-D compressible against single column" begin
+    using Breeze.AtmosphereModels: closure_solve_hooks_called
+    grid = RectilinearGrid(default_arch; size = (4, 4, 8), x = (0, 400), y = (0, 400), z = (0, 800),
+                           topology = (Periodic, Periodic, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5, standard_pressure = 1e5,
+                                    reference_potential_temperature = 300)
+    pattern = r"calls none of the closure's hooks around the vertically implicit solves"
+    compressible = @test_logs (:warn, pattern) match_mode = :any AtmosphereModel(grid; dynamics,
+        closure = SimplifiedHigherOrderClosure(), timestepper = :MultirateInfinitesimalStep)
+    @test !closure_solve_hooks_called(compressible)
+
+    column = RectilinearGrid(default_arch; size = 8, z = (0, 800), topology = (Flat, Flat, Bounded))
+    single_column = @test_logs min_level = Base.CoreLogging.Warn AtmosphereModel(column;
+        closure = SimplifiedHigherOrderClosure(), timestepper = :MultirateInfinitesimalStep)
+    @test single_column.dynamics isa AnelasticDynamics
+    @test closure_solve_hooks_called(single_column)
+end

@@ -765,6 +765,31 @@ closure_prognostics_solved_first(model) = false
 closure_after_first_solves!(closure_fields, closure, model, Δt) = nothing
 
 """
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Check, once `model` is built, that its time stepper calls the hooks the closure needs around the vertically implicit
+solves of a stage. A closure that needs them extends this; a time stepper calls them when
+[`closure_prognostics_solved_first`](@ref) or [`closure_prognostics_solved_last`](@ref) holds. `nothing` by default.
+"""
+validate_closure_time_stepping(closure_fields, closure, model) = nothing
+
+validate_closure_time_stepping(::Tuple{}, ::Tuple{}, model) = nothing
+
+function validate_closure_time_stepping(closure_fields::Tuple, closures::Tuple, model)
+    validate_closure_time_stepping(first(closure_fields), first(closures), model)
+    validate_closure_time_stepping(Base.tail(closure_fields), Base.tail(closures), model)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether a stage of the time stepper of `model` calls the hooks of the closure around its vertically implicit solves
+(`closure_before_implicit_solve!` and the others), in one of the two orders of the solves.
+"""
+closure_solve_hooks_called(model) = closure_prognostics_solved_first(model) || closure_prognostics_solved_last(model)
+
+"""
 $(TYPEDEF)
 
 How stage ``i`` of a multirate infinitesimal step recombines the states and the slow tendencies of

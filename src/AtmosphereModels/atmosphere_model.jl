@@ -405,6 +405,9 @@ function AtmosphereModel(grid;
                             radiation,
                             particles)
 
+    # A closure that acts around the implicit solves needs a time stepper that calls it there
+    validate_closure_time_stepping(closure_fields, closure, model)
+
     # Initialize thermodynamics (dynamics-specific)
     initialize_model_thermodynamics!(model)
 
