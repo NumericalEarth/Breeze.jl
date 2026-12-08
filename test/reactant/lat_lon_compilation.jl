@@ -74,8 +74,9 @@ function loss(simulation, θ_init)
     return mean(interior(model.temperature) .^ 2)
 end
 
-function grad_loss(simulation, dsimulation, θ_init, dθ_init)
+function grad_loss(simulation, θ_init, dθ_init)
     parent(dθ_init) .= 0
+    dsimulation = Enzyme.make_zero(simulation)
     _, loss_value = Enzyme.autodiff(
         Enzyme.set_strong_zero(Enzyme.ReverseWithPrimal),
         loss, Enzyme.Active,
@@ -105,11 +106,10 @@ end
         model = AtmosphereModel(grid; dynamics=make_dynamics(), coriolis=SphericalCoriolis())
         simulation = Simulation(model; Δt, stop_iteration=Ns, verbose=false)
         θ_init, dθ_init = make_init_fields(grid)
-        dsimulation = Enzyme.make_zero(simulation)
 
         compiled_grad = @with_stack_size Reactant.@compile raise=true raise_first=true sync=true grad_loss(
-            simulation, dsimulation, θ_init, dθ_init)
-        dθ, loss_val = @with_stack_size compiled_grad(simulation, dsimulation, θ_init, dθ_init)
+            simulation, θ_init, dθ_init)
+        dθ, loss_val = @with_stack_size compiled_grad(simulation, θ_init, dθ_init)
         ad_grad = @allowscalar Array(interior(dθ))
 
         # ── Raise backward ──
