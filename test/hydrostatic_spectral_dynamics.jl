@@ -436,6 +436,102 @@ end
     @test abs(mass(dry_air()) / D₀ - 1) < 1e-12
 end
 
+# Implicit-explicit vertical advection of the multirate step (an internal switch of the extension, on by
+# default): the part of the vertical mass flux above a Courant number of 1 is advected once per step by a
+# backward Euler upwind solve. Thin layers in the middle of the column and a long time step take the
+# vertical Courant number past 4. The mass of a tracer and of the dry air are kept, and a tracer that is
+# uniform per unit of dry air stays so. Without a face above the limit the step is bitwise the explicit one.
+function implicit_advection_test_run(; thin, Δt, steps, vertical_advection, equilibrium)
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    HE = Breeze.HydrostaticEquations
+    previous = BreezeSpeedyWeatherExt.VERTICAL_ADVECTION[]
+    BreezeSpeedyWeatherExt.VERTICAL_ADVECTION[] = vertical_advection
+
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT; cloud_formation = SaturationAdjustment(FT; equilibrium))
+    pᵗ = 200
+    σ = FT[1, 0.85, 0.7, 0.6, 0.5 + 2thin, 0.5 + thin, 0.5, 0.5 - thin, 0.5 - 2thin, 0.4, 0.25, 0.1, 0]
+    Nσ = length(σ) - 1
+    z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
+    pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, microphysics, timestepper = :ExponentialMultirateInfinitesimalStep, tracers = (:c, :d, :e),
+                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+    dynamics = model.dynamics
+    ρ = dynamics.density
+    g = model.thermodynamic_constants.gravitational_acceleration
+
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    λ = reshape([pressure_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([pressure_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+    u = 20 .* cosd.(φ) .* ones(1, 1, Nσ) .+ 3 .* sind.(3 .* λ) .* cosd.(φ) .^ 2
+    set!(model; u, v = 0, θ = T ./ Π, qᵗ = 2e-2 .* (p ./ 1e5) .^ 2 .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2))
+
+    dry_air() = interior(ρ) .- sum(interior(ρq) for ρq in HE.water_densities(model))
+    Δσ = reshape(σ[1:end-1] .- σ[2:end], 1, 1, Nσ)
+    layer_mass() = Δσ .* (interior(dynamics.surface_pressure) .- pᵗ) ./ g
+    mass(ρc) = sum(ρc ./ interior(ρ) .* layer_mass() .* area)
+
+    c₀, d₀ = 1e-3, 7
+    interior(model.tracers.c) .= c₀ .* dry_air()
+    interior(model.tracers.d) .= d₀ .* dry_air()
+    interior(model.tracers.e) .= dry_air() .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2) .* sqrt.(p ./ 1e5)
+    Oceananigans.TimeSteppers.update_state!(model)
+    E₀ = mass(interior(model.tracers.e))
+    D₀ = mass(dry_air())
+
+    # The Courant number of the whole mass flux: the field of the model holds its explicit part
+    implicit = dynamics.horizontal_operator.implicit_advection
+    function courant()
+        W = interior(dynamics.vertical_mass_flux)[:, :, 2:Nσ] .+ reshape(implicit.mass_flux[:, 2:Nσ], N, 1, Nσ - 1)
+        m = layer_mass()
+        return maximum(abs.(W) ./ min.(m[:, :, 1:Nσ-1], m[:, :, 2:Nσ])) * Δt
+    end
+
+    ν = zero(FT)
+    implicit_steps = 0
+    for _ in 1:steps
+        time_step!(model, Δt)
+        ν = max(ν, courant())
+        implicit_steps += implicit.step_active[]
+    end
+
+    BreezeSpeedyWeatherExt.VERTICAL_ADVECTION[] = previous
+
+    return (; ν, implicit_steps,
+              c = maximum(abs, interior(model.tracers.c) ./ dry_air() ./ c₀ .- 1),
+              d = maximum(abs, interior(model.tracers.d) ./ dry_air() ./ d₀ .- 1),
+              e = abs(mass(interior(model.tracers.e)) / E₀ - 1),
+              dry = abs(mass(dry_air()) / D₀ - 1),
+              finite = all(isfinite, interior(model.temperature)),
+              state = map(f -> Array(interior(f)), Oceananigans.prognostic_fields(model)))
+end
+
+@testset "Implicit-explicit vertical advection at a vertical Courant number of 4" begin
+    # Layers of 2.5 hPa at a time step of 1800 s. Mixed phase: the stage microphysics of the warm-phase
+    # scheme does not survive these layers at this time step, with or without the scheme.
+    mixed = Breeze.Microphysics.MixedPhaseEquilibrium(FT)
+    r = implicit_advection_test_run(thin = 2.5e-4, Δt = 1800, steps = 20, vertical_advection = :implicit_explicit, equilibrium = mixed)
+    @test r.finite
+    @test r.ν ≥ 4
+    @test r.implicit_steps == 20
+    # Measured: Courant number up to 11.1; 5.7e-15 and 5.8e-15; 2.9e-12; 0
+    @test r.c < 1e-12
+    @test r.d < 1e-12
+    @test r.e < 1e-10
+    @test r.dry < 1e-12
+
+    # No face above the limit: the same bits with and without the scheme
+    a = implicit_advection_test_run(thin = 0.02, Δt = 600, steps = 10, vertical_advection = :implicit_explicit, equilibrium = WarmPhaseEquilibrium())
+    b = implicit_advection_test_run(thin = 0.02, Δt = 600, steps = 10, vertical_advection = :explicit, equilibrium = WarmPhaseEquilibrium())
+    @test a.implicit_steps == 0
+    @test a.ν < 1
+    @test all(a.state[name] == b.state[name] for name in keys(a.state))
+end
+
 # The turbulence closure of the moist hydrostatic core on the column grid: `closure =
 # TKEBasedTurbulenceClosure()` becomes the `MoistTurbulentMixing` of the model, which mixes the columns
 # once per time step, after the precipitation has left. The turbulent kinetic energy is a tracer, carried by

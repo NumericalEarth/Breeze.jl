@@ -691,6 +691,8 @@ end
 const ExponentialMultirateModel = AtmosphereModel{<:SpectralHydrostaticDynamics, <:Any, <:Any, <:ExponentialMultirateInfinitesimalStep}
 
 function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, Δt; callbacks = [])
+    # The time step of the implicit-explicit split of the vertical mass flux, before the first tendencies
+    set_implicit_advection_time_step!(model, Δt)
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
     ts = model.timestepper
@@ -705,6 +707,8 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
     ρχ_name = thermodynamic_density_name(model.formulation)
     flux_form = FAST_CORRECTION[] === :flux
     carried_names = WATER_CORRECTION[] ? transported_scalar_names(model) : ()
+    advected_names = (ρχ_name, transported_scalar_names(model)...)
+    b = HydrostaticEquations.stage_tendency_weights(ts)
 
     tⁿ⁺¹ = model.clock.time + Δt
     store_initial_state!(model)
@@ -720,6 +724,10 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
         # unit area, with the depths of the state they were computed on (nothing on the σ grid)
         store_previous_surface_pressure!(grid)
         convert_tendencies_to_layer_mass!(grid, Gᵢ, scalar_names)
+
+        # The part of the vertical mass flux that the stages leave to the implicit step crosses the layers
+        # with the specific values of the start of the step (implicit_vertical_advection.jl)
+        add_implicit_flux_placeholders!(Gᵢ, ts.U⁰, fast, op, model, advected_names, i, b[i])
 
         modal_tendencies!(fast, op, model, Gᵢ, i, ρχ_name)
         modal_stage!(fast, op, tableau, i, Δt)
@@ -757,6 +765,8 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
         for name in names
             name ∈ scalar_names || set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(false))
         end
+        # The implicit part of the vertical advection of the step, with the layer masses of the last stage
+        i == 3 && step_implicit_vertical_advection!(ΔYᵢ, ts.U⁰, fast, op, model, advected_names, Δt)
         for name in scalar_names
             set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(true))
         end

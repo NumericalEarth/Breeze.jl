@@ -164,7 +164,7 @@ end
 ##### The operator
 #####
 
-struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT, WF}
+struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT, WF, IA}
     transform :: T
     grid_scratch :: SG          # NamedTuple of N × Nz grid variables
     spectral_scratch :: SV      # NamedTuple of Nz-layer spectral variables
@@ -180,6 +180,7 @@ struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT, WF}
     damping_time_step :: Base.RefValue{FT}
     lmax :: Int
     water_fill :: WF            # the neighbours of the columns and the diagnostics of the fill of negative water
+    implicit_advection :: IA    # the implicit part of the vertical mass flux (implicit_vertical_advection.jl)
 end
 
 Adapt.adapt_structure(to, ::SpectralHorizontalOperator) = nothing
@@ -228,7 +229,8 @@ function HydrostaticEquations.materialize_horizontal_operator(discretization::Sp
                                                             HydrostaticEquations.default_hyperdiffusion_time_scale(grid.conformal_mapping.truncation))),
                                       discretization.hyperdiffusion_order,
                                       Ref(zero(FT)), spectral_grid.spectrum.lmax,
-                                      WaterFill(arch, speedy_spectral_grid(CPU(), Float64, grid.conformal_mapping, Nz).grid))
+                                      WaterFill(arch, speedy_spectral_grid(CPU(), Float64, grid.conformal_mapping, Nz).grid),
+                                      ImplicitVerticalAdvection(arch, FT, N, Nz))
 end
 
 # `M` is the moisture of the dynamics: `Nothing` for dry air, `HydrostaticMoisture` with a microphysics scheme
@@ -473,6 +475,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::DrySpectr
     D = grid_data(dynamics.horizontal_operator.grid_scratch.D)
     launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
             dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
+    split_vertical_mass_flux!(model)
 
     fill_scalar_halos!(grid, (dynamics.geopotential, dynamics.vertical_mass_flux, w))
 
@@ -511,6 +514,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
     D = grid_data(dynamics.horizontal_operator.grid_scratch.D)
     launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
             dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
+    split_vertical_mass_flux!(model)
 
     isnothing(water.wʳ) ||
         launch!(arch, grid, :xyz, _compute_rain_sedimentation_velocity!,
@@ -564,6 +568,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::DrySpectralHydrostat
             grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g)
 
     add_spectral_scalar_transport!(model)
+    hold_tendency_mass_flux!(model)
 
     return nothing
 end
@@ -630,8 +635,9 @@ function add_spectral_scalar_transport!(model, names = transported_scalar_names(
 end
 
 # `_add_expansion_work!` of `HydrostaticEquations` with the horizontal advection of the Exner
-# function from its spectral gradient: ρ DΠ/Dt = ρ (∂ₜΠ + 𝐕·∇Π) + [ρw⁺ (Πᶠ⁺ - Π) + ρw⁻ (Π - Πᶠ⁻)] / Δz
-@kernel function _add_spectral_expansion_work!(Gρθ, grid, ρ, u, v, ρw, Π, Πᶠ, pᶠ, B, Gpˢ, θ, T, qᵛ, qˡ, qⁱ,
+# function from its spectral gradient: ρ DΠ/Dt = ρ (∂ₜΠ + 𝐕·∇Π) + [ρw⁺ (Πᶠ⁺ - Π) + ρw⁻ (Π - Πᶠ⁻)] / Δz,
+# with the whole mass flux of continuity: `ρw` and the part `Wⁱ` that the stages leave to the implicit step
+@kernel function _add_spectral_expansion_work!(Gρθ, grid, ρ, u, v, ρw, Wⁱ, Π, Πᶠ, pᶠ, B, Gpˢ, θ, T, qᵛ, qˡ, qⁱ,
                                                Πˣ, Πʸ, constants, κ)
     i, j, k = @index(Global, NTuple)
 
@@ -645,7 +651,7 @@ end
         ∂ₜΠ = ((Πᶠ[i, j, k] - Πᵏ) * ∂ₜp⁻ + (Πᵏ - Πᶠ[i, j, k+1]) * ∂ₜp⁺) / Δp
 
         horizontal = u[i, j, k] * Πˣ[i, k] + v[i, j, k] * Πʸ[i, k]
-        vertical = ρw[i, j, k+1] * (Πᶠ[i, j, k+1] - Πᵏ) + ρw[i, j, k] * (Πᵏ - Πᶠ[i, j, k])
+        vertical = (ρw[i, j, k+1] + Wⁱ[i, k+1]) * (Πᶠ[i, j, k+1] - Πᵏ) + (ρw[i, j, k] + Wⁱ[i, k]) * (Πᵏ - Πᶠ[i, j, k])
         ρ_DΠDt = ρ[i, j, k] * (∂ₜΠ + horizontal) + vertical / Δz
 
         q = MoistureMassFractions(qᵛ[i, j, k], qˡ[i, j, k], qⁱ[i, j, k])
@@ -681,7 +687,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
     add_spectral_scalar_transport!(model)
 
     launch!(arch, grid, :xyz, _add_spectral_expansion_work!,
-            Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux,
+            Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux, op.implicit_advection.mass_flux,
             dynamics.exner_function, dynamics.interface_exner_function, dynamics.moisture.interface_pressure,
             dynamics.surface_pressure_coefficient, Gⁿ.pˢ, θ, model.temperature, water.qᵛ, water.qˡ, water.qⁱ,
             grid_data(G.Πˣ), grid_data(G.Πʸ), constants, κ)
@@ -690,6 +696,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
     # transport out of their tendencies, then the microphysics of the stages
     leave_scalar_transport_to_stages!(model.timestepper, model)
     add_stage_microphysics!(model.microphysics, model)
+    hold_tendency_mass_flux!(model)
 
     return nothing
 end
@@ -1035,6 +1042,7 @@ function AtmosphereModels.implicit_dynamics_step!(dynamics::SpectralHydrostaticD
 end
 
 include("water_fill.jl")
+include("implicit_vertical_advection.jl")
 include("exponential_multirate_infinitesimal_step.jl")
 
 end # module
