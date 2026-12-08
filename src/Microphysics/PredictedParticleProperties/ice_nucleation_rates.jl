@@ -24,8 +24,9 @@ distribution, in which the vapor passed in is the value of the whole cell.
 - `qᵛ⁺ˡ`: Saturation vapor mass fraction over liquid [kg/kg], on which the distribution is centred
 
 # Returns
-- Tuple `(nucleated_mass_rate, nucleated_number_rate)`: mass rate [kg/kg/s]
-  and number rate [1/kg/s]
+- Tuple `(nucleated_mass_rate, nucleated_number_rate, fraction)`: mass rate [kg/kg/s], number rate [1/kg/s],
+  and the nucleating fraction of the cell, which sets the time scale ``τ / f`` of the relaxation that
+  `compute_p3_process_rates` advances by backward Euler
 """
 @inline function deposition_nucleation_rate(p3, T, qᵛ, qᵛ⁺ⁱ, nⁱ, ρ, distribution, qᵛ⁺ˡ)
     FT = typeof(T)
@@ -63,7 +64,7 @@ distribution, in which the vapor passed in is the value of the whole cell.
     nucleated_number_rate = ifelse(active, nucleated_number_rate, zero(FT))
     nucleated_mass_rate = ifelse(active, nucleated_mass_rate, zero(FT))
 
-    return nucleated_mass_rate, nucleated_number_rate
+    return nucleated_mass_rate, nucleated_number_rate, fraction
 end
 
 # The nucleating fraction where nucleation can act, below the temperature threshold `T★`: above it both rates are
