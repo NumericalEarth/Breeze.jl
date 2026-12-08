@@ -257,9 +257,18 @@ has scaled all the water of the species, because the fluxes between pairs of cel
 negative. The count is kept on the device; `fill.diagnostics.global_scalings` counts the steps of the
 fill of `water_fill.jl`, which runs with `WATER_FILL_DIAGNOSTICS[]`.
 """
-function water_fill_global_scalings(model)
-    counts = model.dynamics.horizontal_operator.transform.water_fill_scalings
+water_fill_global_scalings(model) = water_fill_global_scalings(model, model.dynamics.horizontal_operator.transform)
+
+function water_fill_global_scalings(model, T::BatchedSpectralTransform)
+    counts = T.water_fill_scalings
     return isnothing(counts) ? zeros(Int, length(water_densities(model))) : Int.(vec(Array(counts)))
+end
+
+# Field by field, the fill of `water_fill.jl` is the only one, and its diagnostics count the scalings
+function water_fill_global_scalings(model, transform)
+    counts = model.dynamics.horizontal_operator.water_fill.diagnostics.global_scalings
+    n = length(water_densities(model))
+    return length(counts) == n ? copy(counts) : zeros(Int, n)
 end
 
 function fill_negative_water!(model, T::BatchedSpectralTransform)
