@@ -60,8 +60,9 @@ function loss(model, θ_init, initial_state, Δt, Nsteps)
     return mean(interior(model.temperature) .^ 2)
 end
 
-function grad_loss(model, dmodel, θ_init, dθ_init, initial_state, Δt, Nsteps)
+function grad_loss(model, θ_init, dθ_init, initial_state, Δt, Nsteps)
     parent(dθ_init) .= 0
+    dmodel = Enzyme.make_zero(model)
     _, loss_value = Enzyme.autodiff(
         Enzyme.set_strong_zero(Enzyme.ReverseWithPrimal),
         loss, Enzyme.Active,
@@ -97,11 +98,10 @@ function run_microphysics_tests(scheme_label, microphysics, initial_state)
                 model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), microphysics)
                 θ_init  = CenterField(grid); set!(θ_init,  (args...) -> 300.0)
                 dθ_init = CenterField(grid); set!(dθ_init, 0)
-                dmodel  = Enzyme.make_zero(model)
 
                 compiled_grad = @with_stack_size Reactant.@compile raise=true raise_first=true sync=true grad_loss(
-                    model, dmodel, θ_init, dθ_init, initial_state, Δt, Ns)
-                dθ, loss_val = @with_stack_size compiled_grad(model, dmodel, θ_init, dθ_init, initial_state, Δt, Ns)
+                    model, θ_init, dθ_init, initial_state, Δt, Ns)
+                dθ, loss_val = @with_stack_size compiled_grad(model, θ_init, dθ_init, initial_state, Δt, Ns)
                 ad_grad = @allowscalar Array(interior(dθ))
 
                 @test loss_val > 0
