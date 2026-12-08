@@ -102,7 +102,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Return the phase equilibrium of the condensate in the water that a subgrid distribution of a turbulence closure
 distributes for `microphysics`: the condensate that is in equilibrium with the vapor on the time scale of the
 turbulence. It is the equilibrium of the saturation adjustment of a scheme that has one
-(`microphysics_phase_equilibrium`): [`WarmPhaseEquilibrium`](@ref), or [`MixedPhaseEquilibrium`](@ref), whose
+(`microphysics_phase_equilibrium`): [`WarmPhaseEquilibrium`](@ref), or [`MixedPhaseEquilibrium`](@ref Breeze.Thermodynamics.MixedPhaseEquilibrium), whose
 condensate is partitioned between liquid and ice by temperature. A scheme with prognostic cloud liquid (P3,
 `NonEquilibriumCloudFormation`) distributes its vapor and cloud liquid: the condensate of that water is the cloud
 liquid, which the scheme relaxes toward saturation over liquid, so the equilibrium is `WarmPhaseEquilibrium()`. The
