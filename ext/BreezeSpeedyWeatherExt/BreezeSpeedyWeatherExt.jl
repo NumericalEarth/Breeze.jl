@@ -38,7 +38,9 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Sp
                                    requires_pressure_level_grid, flux_carried_value,
                                    compute_density_potential_temperature!,
                                    buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment, water_increment,
-                                   compute_filter_tangent!
+                                   compute_filter_tangent!,
+                                   buoyancy_tangent_state, buoyancy_sensitivities, water_density_contents,
+                                   water_content_arguments, finite_or_zero, water_densities
 using Breeze.HydrostaticMoistTurbulence: MoistTurbulentMixing
 using Breeze.Thermodynamics: MoistureMassFractions, dry_air_gas_constant
 using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure

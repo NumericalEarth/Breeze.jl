@@ -13,9 +13,6 @@
 ##### can give in `T.scratch.grid`, the requests in `T.scratch.derivatives`, as N × Nz × species arrays.
 #####
 
-using Breeze.HydrostaticEquations: buoyancy_tangent_state, buoyancy_sensitivities, water_density_contents,
-                                   water_content_arguments, finite_or_zero, water_densities
-
 # The content of one species, as `content_at` reads it
 struct SpeciesContent{A}
     data :: A
