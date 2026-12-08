@@ -27,6 +27,9 @@ const FullSpectrumRadiativeTransferModel = RadiativeTransferModel{<:Any, <:Any, 
 # RRTMGP clamps the surface temperature into its Planck tables
 AtmosphereModels.surface_temperature_bounds(::FullSpectrumRadiativeTransferModel) = rrtmgp_temperature_bounds
 
+# The level pressures are read with `level_pressure` (see `update_rrtmgp_gas_state!`)
+AtmosphereModels.uses_level_pressure(::FullSpectrumRadiativeTransferModel) = true
+
 # Shared by the clear-sky and all-sky `RadiativeTransferModel` docstrings.
 const full_spectrum_keywords_docstring = """
 - `background_atmosphere`: Background atmospheric gas composition (default: `BackgroundAtmosphere()`).

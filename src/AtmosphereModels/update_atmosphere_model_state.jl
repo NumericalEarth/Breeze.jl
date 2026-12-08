@@ -65,12 +65,20 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
 
     # Refresh per-scheme advection state — the adaptive-implicit split time step and any
     # bounds-preserving limiter — before the tendencies that consume it.
-    @apply_regionally update_advection!(model.advection, model)
+    update_advection_state!(model, compute_tendencies)
 
     compute_tendencies && compute_tendencies!(model, callbacks)
 
     @apply_regionally tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
 
+    return nothing
+end
+
+# The advection state is refreshed in every `update_state!`, whether or not tendencies follow,
+# because the vertically-implicit solves of the next stage read it too. A model whose advection
+# state only the tendencies read may skip the refresh when none are computed.
+function update_advection_state!(model, compute_tendencies)
+    @apply_regionally update_advection!(model.advection, model)
     return nothing
 end
 
@@ -367,6 +375,35 @@ function compute_extended_closure_fields!(closure_fields::Tuple, closures::Tuple
 end
 
 function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
+    launch_auxiliary_thermodynamic_variables!(model)
+    fill_auxiliary_thermodynamic_halos!(model)
+    return nothing
+end
+
+# The halos of the auxiliary thermodynamic variables. A model that fills the ones its kernels
+# read together with other halos, later in `update_state!`, extends this to do nothing.
+function fill_auxiliary_thermodynamic_halos!(model)
+    fill_halo_regions!(model.temperature)
+    fill_halo_regions!(model.microphysical_fields, boundary_condition_args(model)...)
+    fill_halo_regions!(model.formulation)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Diagnose the total density, temperature and moisture partition of `model` in its own cells, without
+filling halos, computing velocities, closures, forcings or tendencies. For column physics that reads
+nothing beyond its own column between two of its substeps; a full `update_state!` must follow
+before the state is used by anything else.
+"""
+function compute_column_thermodynamic_state!(model::AtmosphereModel)
+    compute_total_density!(model)
+    launch_auxiliary_thermodynamic_variables!(model)
+    return nothing
+end
+
+function launch_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
     grid = model.grid
     arch = grid.architecture
 
@@ -381,10 +418,6 @@ function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
                               model.microphysics,
                               model.microphysical_fields,
                               model.moisture_density)
-
-    fill_halo_regions!(model.temperature)
-    fill_halo_regions!(model.microphysical_fields, boundary_condition_args(model)...)
-    fill_halo_regions!(model.formulation)
 
     return nothing
 end
@@ -407,6 +440,24 @@ end
                                                              microphysical_fields,
                                                              moisture_density)
     i, j, k = @index(Global, NTuple)
+
+    compute_cell_thermodynamic_variables!(i, j, k, grid, temperature, specific_prognostic_moisture,
+                                          formulation, dynamics, constants, microphysics,
+                                          microphysical_fields, moisture_density)
+end
+
+# The auxiliary thermodynamic variables of one cell. A kernel that advances a column through
+# several states (the column physics of moist `HydrostaticDynamics`) diagnoses each of them with
+# this function, so that it reads what `update_state!` would have computed.
+@inline function compute_cell_thermodynamic_variables!(i, j, k, grid,
+                                                       temperature,
+                                                       specific_prognostic_moisture,
+                                                       formulation,
+                                                       dynamics,
+                                                       constants,
+                                                       microphysics,
+                                                       microphysical_fields,
+                                                       moisture_density)
 
     compute_auxiliary_thermodynamic_variables!(formulation, dynamics, i, j, k, grid)
 
@@ -434,6 +485,8 @@ end
 
     T = Thermodynamics.temperature(𝒰₁, constants)
     @inbounds temperature[i, j, k] = T
+
+    return nothing
 end
 
 function compute_tendencies!(model::AtmosphereModel, callbacks=[])

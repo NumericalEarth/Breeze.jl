@@ -11,17 +11,18 @@ using Oceananigans.TimeSteppers:
     implicit_step!
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, compute_pressure_correction!, make_pressure_correction!,
-                                microphysics_model_update!, field_advection_scheme,
+                                microphysics_model_update!, end_of_microphysics_update!, field_advection_scheme,
                                 compute_closure_tendencies!,
                                 closure_scalar_index, skip_vertical_diffusion,
                                 implicit_advection_density, implicit_advection_velocities,
                                 implicit_step_scheme, implicit_sedimentation_step!,
-                                thermodynamic_density_name,
+                                thermodynamic_density_name, implicit_dynamics_step!,
                                 closure_before_stage_combination!, closure_before_implicit_solve!,
                                 closure_before_thermodynamic_solve!, closure_after_implicit_solves!,
                                 closure_after_first_solves!
 
-using Oceananigans.Utils: launch!, time_difference_in_seconds
+using Oceananigans.Fields: Field
+using Oceananigans.Utils: launch!, time_difference_in_seconds, KernelParameters
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 
 """
@@ -166,9 +167,16 @@ function launch_ssp_rk3_substep!(model, Δt, α)
 
     closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, α)
 
-    for (field_number, (u, u⁰, G)) in enumerate(zip(prognostic, U⁰, Gⁿ))
+    # The stage starts from the present surface pressure (on a pressure-level grid, see
+    # `layer_mass_scalar_stages.jl`; nothing otherwise)
+    store_previous_surface_pressure!(grid)
+    names = keys(prognostic)
+    scalar_names = layer_mass_scalar_names(model)
+
+    for (field_number, (name, u, u⁰, G)) in enumerate(zip(names, prognostic, U⁰, Gⁿ))
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
-        launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, α, key)
+        scalar = Val(name ∈ scalar_names)
+        launch_scalar_ssp_rk3_substep!(grid, scalar, rounding, arch, u, u⁰, G, kernel_Δt, α, key)
     end
 
     # The closure's prognostics that ask for it first, then momentum and every scalar, the thermodynamic variable last
@@ -224,12 +232,21 @@ function implicit_stage_step!(model, name, u, Δt)
     return nothing
 end
 
+# The points a stage update visits: the whole grid, except for a prognostic that is reduced in
+# the vertical (the surface pressure of `HydrostaticDynamics`), which has one level to update.
+ssp_rk3_substep_parameters(grid, u) = :xyz
+
+function ssp_rk3_substep_parameters(grid, ::Field{<:Any, <:Any, Nothing})
+    Nx, Ny, _ = size(grid)
+    return KernelParameters(1:Nx, 1:Ny, 1:1)
+end
+
 # Round-to-nearest keeps the original Shu-Osher kernel, so the default is bitwise unchanged.
 launch_ssp_rk3_substep!(::RoundToNearest, arch, grid, u, u⁰, G, Δt, α, key) =
-    launch!(arch, grid, :xyz, _ssp_rk3_substep!, u, u⁰, G, Δt, α)
+    launch!(arch, grid, ssp_rk3_substep_parameters(grid, u), _ssp_rk3_substep!, u, u⁰, G, Δt, α)
 
 launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, Δt, α, key) =
-    launch!(arch, grid, :xyz, _rounded_ssp_rk3_substep!, u, u⁰, G, Δt, α, rounding, key)
+    launch!(arch, grid, ssp_rk3_substep_parameters(grid, u), _rounded_ssp_rk3_substep!, u, u⁰, G, Δt, α, rounding, key)
 
 @kernel function _ssp_rk3_substep!(u, u⁰, G, Δt, α)
     i, j, k = @index(Global, NTuple)
@@ -261,6 +278,10 @@ function store_initial_state!(model)
     for (u⁰, u) in zip(U⁰, prognostic_fields(model))
         copy_parent!(u⁰, u)
     end
+
+    # On a pressure-level grid the stages recombine the masses of the scalars per unit area
+    store_initial_layer_masses!(model.grid, U⁰, layer_mass_scalar_names(model))
+
     return nothing
 end
 
@@ -354,12 +375,14 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     tick_stage!(model.clock, corrected_Δt, Δt)
 
     step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
+    implicit_dynamics_step!(model.dynamics, model, Δt)
 
     AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
 
     # Apply the operator-split microphysics update exactly once per step, on the post-RK
     # state just refreshed by `update_state!`. A no-op for tendency-interface schemes.
     microphysics_model_update!(model.microphysics, model)
+    end_of_microphysics_update!(model.dynamics, model)
 
     # Advect particles once per step, over the full Δt, with the velocity of the state
     # just refreshed to tⁿ⁺¹: Xⁿ⁺¹ = Xⁿ + Δt u(Xⁿ, tⁿ⁺¹) — consistent, but first order,
