@@ -287,9 +287,6 @@ end
     r₂ = residual(x₂)
     tolerance = rounding_noise(scale)
     for _ in 1:solver.iterations
-        # No step once the residual is rounding noise or the slope is undefined: a select, not a
-        # branch, so the loop still unrolls to straight-line code. The denominator is one where
-        # no step is taken, so neither the step nor its derivative divides by zero.
         Δr = r₂ - r₁
         stepping = (abs(r₂) > tolerance) & (Δr != 0)
         Δx = ifelse(stepping, r₂ * (x₂ - x₁) / ifelse(stepping, Δr, one(Δr)), zero(x₂))
