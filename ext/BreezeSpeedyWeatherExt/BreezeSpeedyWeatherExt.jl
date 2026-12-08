@@ -900,12 +900,28 @@ filters_buoyancy(model::MoistSpectralHydrostaticModel) = FILTERED_VARIABLE[] ===
 # increment through the tangent at fixed water, δχ = δθᵨ / a. The state that the last stage has left is
 # diagnosed for it: the temperature and the partition of the water (nothing else reads them before the
 # `update_state!` that follows the projection), then θᵨ, a = ∂θᵨ/∂χ, and the content Λq of the water.
+#
+# The tangent is that of the level, the mean of a = ∂θᵨ/∂χ over its columns. The filter is a diffusion along
+# the level: it keeps the integral of what it smooths, and the thermodynamic variable must keep its own,
+# which is the enthalpy of the level. With the tangent of each cell it does not: along the adjusted
+# partition a cloudy cell has about half the tangent of a clear one, so the cloudy cells, which the filter
+# cools, gave twice what the clear cells around them received (2 to 12 W m⁻² lost in the global mean once
+# the boundary layer was cloudy, at T63 and a time step of 1200 s). With one tangent per level the
+# increments of χ sum as those of θᵨ do; the smoothing of θᵨ in a cell is then a / ā of the filter's.
 function diagnose_filtered_buoyancy!(θᵨ, a, Λq, model)
     AtmosphereModels.compute_column_thermodynamic_state!(model)
     field = model.dynamics.moisture.density_potential_temperature
     compute_density_potential_temperature!(field, model)
     grid_data(θᵨ) .= columns(field)
     compute_filter_tangent!(grid_columns(a), grid_columns(Λq), model.formulation, model.microphysics, model)
+    replace_by_level_mean!(grid_data(a), model.grid)
+    return nothing
+end
+
+# The mean of `a` (N × Nz) over the columns of every level, weighted by their areas, in every column
+function replace_by_level_mean!(a, grid)
+    area = parent(grid.Azᶜᶜᵃ)
+    a .= sum(a .* area, dims = 1) ./ sum(area)
     return nothing
 end
 
