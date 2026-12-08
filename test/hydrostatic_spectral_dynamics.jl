@@ -1434,15 +1434,16 @@ end
     @test model.dynamics.horizontal_operator.hyperdiffusion_time_scale == 3600
 end
 
-# The transport scheme is a trait of the type of the time stepper (no keyword): the time steppers that
-# advance the tendencies take the Eulerian one, whose methods are the spectral dynamics as it was. The
-# semi-Lagrangian methods come with their time stepper.
+# The transport scheme is a trait of the type of the momentum advection of the model: every advection
+# scheme of Breeze is Eulerian, whose methods are the spectral dynamics as it was. The semi-Lagrangian
+# methods come with their advection type and their time stepper.
 @testset "Transport scheme of the time stepper [$timestepper]" for timestepper in (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing, timestepper)
     eulerian = ext.EulerianSpectralTransport()
     semilagrangian = ext.SemiLagrangianTransport()
-    @test ext.spectral_transport(model.timestepper) === eulerian
+    @test ext.spectral_transport(model.advection.momentum) === eulerian
+    @test ext.spectral_transport(WENO(order = 5)) === eulerian
     @test ext.spectral_transport(model) === eulerian
     @test @inferred(ext.spectral_transport(model)) === eulerian
     @test isnothing(ext.check_transport(eulerian, model.timestepper))

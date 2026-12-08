@@ -82,8 +82,7 @@ end
 # per time step, after the stages (design/mis_sedimentation.md)
 sedimentation_in_stages(::ExponentialMultirateInfinitesimalStep) = false
 
-# The stages carry the scalars and the momentum with the Eulerian transport
-spectral_transport(::ExponentialMultirateInfinitesimalStep) = EulerianSpectralTransport()
+# The stages advance the tendencies, which must hold the transport
 check_transport(::SemiLagrangianTransport, timestepper::ExponentialMultirateInfinitesimalStep) = transportless_tendencies_error(timestepper)
 
 Oceananigans.prognostic_state(::ExponentialMultirateInfinitesimalStep) = nothing

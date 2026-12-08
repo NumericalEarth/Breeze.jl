@@ -168,10 +168,6 @@ function AtmosphereModel(grid;
     # Use default dynamics if not specified
     isnothing(dynamics) && (dynamics = default_dynamics(grid, thermodynamic_constants))
 
-    # Use default timestepper for the dynamics if not specified
-    isnothing(timestepper) && (timestepper = default_timestepper(dynamics))
-    validate_timestepper(timestepper, dynamics)
-
     # Validate that velocity boundary conditions are only provided for dynamics that support them
     validate_velocity_boundary_conditions(dynamics, boundary_conditions)
 
@@ -328,17 +324,13 @@ function AtmosphereModel(grid;
         implicit_solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
     end
 
-    # Only pass `dynamics` to time steppers that accept it (Breeze's acoustic and SSP steppers).
-    # Oceananigans' built-in time steppers (RungeKutta3, QuasiAdamsBashforth2) do not.
-    if timestepper_uses_dynamics(timestepper)
-        timestepper = TimeStepper(timestepper, grid, prognostic_model_fields; dynamics, implicit_solver,
-                                  cache_advecting_state = advection_needs_solver,
-                                  moisture_forcing_names = moisture_forcing_names(microphysics),
-                                  microphysical_names = prognostic_field_names(microphysics),
-                                  timestepper_kwargs...)
-    else
-        timestepper = TimeStepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
-    end
+    # The time stepper of the dynamics and of its momentum advection: the default of the dynamics when
+    # none is given (`timestepper = nothing`), validated and built by `materialize_timestepper`
+    dynamics_stepper_kwargs = (cache_advecting_state = advection_needs_solver,
+                               moisture_forcing_names = moisture_forcing_names(microphysics),
+                               microphysical_names = prognostic_field_names(microphysics))
+    timestepper = materialize_timestepper(timestepper, dynamics, materialized_advection.momentum, grid, prognostic_model_fields;
+                                          implicit_solver, dynamics_stepper_kwargs, timestepper_kwargs...)
     pressure_solver = dynamics_pressure_solver(dynamics, grid)
 
     moisture_specific = moisture_specific_name(microphysics)
@@ -434,6 +426,36 @@ timestepper_uses_dynamics(::Val{:SSPRungeKutta3}) = true
 timestepper_uses_dynamics(::Val{:AcousticRungeKutta3}) = true
 timestepper_uses_dynamics(::Val{:MultirateInfinitesimalStep}) = true
 timestepper_uses_dynamics(s::Symbol) = timestepper_uses_dynamics(Val(s))
+
+"""
+    materialize_timestepper(timestepper, dynamics, momentum_advection, grid, prognostic_fields;
+                            implicit_solver, dynamics_stepper_kwargs, timestepper_kwargs...)
+
+Return the time stepper of an `AtmosphereModel`, built by its constructor from the `timestepper` keyword
+(a name, or `nothing` for the default), the materialized `dynamics` and the materialized
+`momentum_advection`. The default method takes `default_timestepper(dynamics)` when `timestepper` is
+`nothing`, validates the name for the dynamics (`validate_timestepper`) and builds the `TimeStepper` of
+that name with `timestepper_kwargs`; a time stepper that accepts the dynamics (`timestepper_uses_dynamics`)
+also takes `dynamics` and `dynamics_stepper_kwargs`.
+
+A dynamics extends this function for a momentum advection scheme that needs a time stepper of its own.
+"""
+function materialize_timestepper(timestepper, dynamics, momentum_advection, grid, prognostic_fields;
+                                 implicit_solver, dynamics_stepper_kwargs = NamedTuple(), timestepper_kwargs...)
+
+    # Use default timestepper for the dynamics if not specified
+    isnothing(timestepper) && (timestepper = default_timestepper(dynamics))
+    validate_timestepper(timestepper, dynamics)
+
+    # Only pass `dynamics` to time steppers that accept it (Breeze's acoustic and SSP steppers).
+    # Oceananigans' built-in time steppers (RungeKutta3, QuasiAdamsBashforth2) do not.
+    if timestepper_uses_dynamics(timestepper)
+        return TimeStepper(timestepper, grid, prognostic_fields; dynamics, implicit_solver,
+                           dynamics_stepper_kwargs..., timestepper_kwargs...)
+    else
+        return TimeStepper(timestepper, grid, prognostic_fields; implicit_solver, timestepper_kwargs...)
+    end
+end
 
 function Base.summary(model::AtmosphereModel)
     A = nameof(typeof(model.grid.architecture))

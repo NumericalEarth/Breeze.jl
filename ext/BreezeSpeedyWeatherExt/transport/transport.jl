@@ -10,8 +10,10 @@
 #####   - `SemiLagrangianTransport`: the tendencies hold no transport, which the time stepper does along
 #####     its trajectories.
 #####
-##### The scheme is a trait of the type of the time stepper, `spectral_transport(timestepper)`: there is no
-##### keyword for it. Six functions take it as their first argument, and nothing else depends on it:
+##### The scheme is a trait of the type of the momentum advection of the model, `spectral_transport(advection)`:
+##### the `advection` (or `momentum_advection`) keyword of `AtmosphereModel` selects it, and the time stepper
+##### follows from it (`AtmosphereModels.materialize_timestepper`). Six functions
+##### take the scheme as their first argument, and nothing else depends on it:
 #####
 #####   compute_spectral_derivatives!(transport, model)             (dynamics/spectral_derivatives.jl)
 #####   set_transport_mass_flux!(transport, model)                  (here)
@@ -34,11 +36,11 @@ struct SemiLagrangianTransport <: AbstractSpectralTransport end
 Base.summary(::EulerianSpectralTransport) = "EulerianSpectralTransport"
 Base.summary(::SemiLagrangianTransport) = "SemiLagrangianTransport"
 
-# The trait. A time stepper of the extension gives its scheme with its type (steppers/); the time steppers
-# of Breeze advance the tendencies, which then hold the transport.
-spectral_transport(timestepper) = EulerianSpectralTransport()
-spectral_transport(::SSPRungeKutta3) = EulerianSpectralTransport()
-spectral_transport(model::AtmosphereModel) = spectral_transport(model.timestepper)
+# The trait. Every advection scheme of Breeze and of Oceananigans is Eulerian: on the column grid the
+# spectral dynamics takes its vertical scheme and does the horizontal transport itself. A semi-Lagrangian
+# advection type gives `SemiLagrangianTransport()` with its own method.
+spectral_transport(advection) = EulerianSpectralTransport()
+spectral_transport(model::AtmosphereModel) = spectral_transport(model.advection.momentum)
 
 # The vertical mass flux that the column kernels of the tendencies read, once continuity has diagnosed
 # all of it in `dynamics.vertical_mass_flux`. Eulerian: the part below the Courant limit of the
