@@ -14,6 +14,7 @@ const TEST_GROUPS = Dict(
         "balance_adiabatically",
         "boundary_conditions",
         "bulk_flux_gustiness",
+        "closure_implicit_coefficients",
         "closure_kernel_arguments",
         "cloud_microphysics_2M",
         "diagnostics",
