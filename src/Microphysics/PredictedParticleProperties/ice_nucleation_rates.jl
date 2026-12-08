@@ -42,7 +42,7 @@ distribution, in which the vapor passed in is the value of the whole cell.
     floors = parameters.floors
 
     # The fraction of the cell at or above the supersaturation threshold over ice (the threshold is inclusive)
-    fraction = nucleating_fraction(distribution, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, floors.saturation_mass_fraction)
+    fraction = nucleating_fraction_below(ℂⁿᵘᶜˡ₁, T, distribution, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, floors.saturation_mass_fraction)
     nucleation_active = (T < ℂⁿᵘᶜˡ₁) & (fraction > 0)
 
     # Number density of ice-nucleating particles, Nⁱⁿᵖ = ℂⁿᵘᶜˡ₅ exp(ℂⁿᵘᶜˡ₆ (T₀ - T)) [1/m³]
@@ -64,6 +64,16 @@ distribution, in which the vapor passed in is the value of the whole cell.
     nucleated_mass_rate = ifelse(active, nucleated_mass_rate, zero(FT))
 
     return nucleated_mass_rate, nucleated_number_rate
+end
+
+# The nucleating fraction where nucleation can act, below the temperature threshold `T★`: above it both rates are
+# zero whatever the fraction. The fraction of a subgrid distribution is a quadrature, skipped there (an early return,
+# see `subgrid_microphysics.jl`); without a distribution the fraction is the cell's, evaluated everywhere.
+@inline nucleating_fraction_below(T★, T, distribution::Nothing, args...) = nucleating_fraction(distribution, args...)
+
+@inline function nucleating_fraction_below(T★, T, distribution, args...)
+    T < T★ || return zero(T)
+    return nucleating_fraction(distribution, args...)
 end
 
 @inline function immersion_freezing_rate_coefficient(nucleation_rate_coefficient,
