@@ -19,24 +19,34 @@
     @inbounds Gpˢ[i, j, 1] = - g * ΣD
 end
 
-function AtmosphereModels.compute_dynamics_tendency!(model::DrySpectralHydrostaticModel)
+# The spectral tendencies of the surface pressure, of the thermodynamic density and of the velocities,
+# with the transport of the Eulerian scheme: `θᵖ` is the potential temperature of the pressure-gradient
+# force, θ in dry air and θᵨ in moist air
+function add_spectral_dynamics_tendencies!(::EulerianSpectralTransport, model, θᵖ)
     grid = model.grid
     op = model.dynamics.horizontal_operator
     G = op.grid_scratch
     Gⁿ = model.timestepper.Gⁿ
     u, v, _ = model.velocities
-    θ = flux_carried_value(model.formulation)
     Gρχ = Gⁿ[thermodynamic_density_name(model.formulation)]
     cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
     g = model.thermodynamic_constants.gravitational_acceleration
 
     launch!(grid.architecture, grid, :xy, _add_spectral_tendencies!,
-            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, grid, u, v, θ,
+            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, grid, u, v, θᵖ,
             grid_data(G.ζ), op.coriolis_parameter, grid_data(G.D), grid_data(G.Fθ),
             grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g)
 
-    add_spectral_scalar_transport!(model)
-    hold_tendency_mass_flux!(model)
+    return nothing
+end
+
+function AtmosphereModels.compute_dynamics_tendency!(model::DrySpectralHydrostaticModel)
+    transport = spectral_transport(model)
+    θ = flux_carried_value(model.formulation)
+
+    add_spectral_dynamics_tendencies!(transport, model, θ)
+    add_spectral_scalar_transport!(transport, model)
+    hold_tendency_mass_flux!(transport, model)
 
     return nothing
 end
@@ -88,15 +98,13 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
     g = constants.gravitational_acceleration
     κ = dry_air_gas_constant(constants) / cᵖᵈ
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+    transport = spectral_transport(model)
 
     # The kernel of dry air: the flux divergence is that of the liquid-ice potential temperature,
     # and the potential temperature of its pressure-gradient force is θᵨ
-    launch!(arch, grid, :xy, _add_spectral_tendencies!,
-            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, grid, u, v, θᵨ,
-            grid_data(G.ζ), op.coriolis_parameter, grid_data(G.D), grid_data(G.Fθ),
-            grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g)
+    add_spectral_dynamics_tendencies!(transport, model, θᵨ)
 
-    add_spectral_scalar_transport!(model)
+    add_spectral_scalar_transport!(transport, model)
 
     launch!(arch, grid, :xyz, _add_spectral_expansion_work!,
             Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux, op.implicit_advection.mass_flux,
@@ -108,7 +116,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
     # transport out of their tendencies, then the microphysics of the stages
     leave_scalar_transport_to_stages!(model.timestepper, model)
     add_stage_microphysics!(model.microphysics, model)
-    hold_tendency_mass_flux!(model)
+    hold_tendency_mass_flux!(transport, model)
 
     return nothing
 end

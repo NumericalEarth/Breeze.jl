@@ -1434,6 +1434,26 @@ end
     @test model.dynamics.horizontal_operator.hyperdiffusion_time_scale == 3600
 end
 
+# The transport scheme is a trait of the type of the time stepper (no keyword): the time steppers that
+# advance the tendencies take the Eulerian one, whose methods are the spectral dynamics as it was. The
+# semi-Lagrangian methods come with their time stepper.
+@testset "Transport scheme of the time stepper [$timestepper]" for timestepper in (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing, timestepper)
+    eulerian = ext.EulerianSpectralTransport()
+    semilagrangian = ext.SemiLagrangianTransport()
+    @test ext.spectral_transport(model.timestepper) === eulerian
+    @test ext.spectral_transport(model) === eulerian
+    @test @inferred(ext.spectral_transport(model)) === eulerian
+    @test isnothing(ext.check_transport(eulerian, model.timestepper))
+    @test_throws ArgumentError ext.check_transport(semilagrangian, model.timestepper)
+    @test_throws "not yet implemented" ext.compute_spectral_derivatives!(semilagrangian, model)
+    @test_throws "not yet implemented" ext.set_transport_mass_flux!(semilagrangian, model)
+    @test_throws "not yet implemented" ext.add_spectral_dynamics_tendencies!(semilagrangian, model, nothing)
+    @test_throws "not yet implemented" ext.add_spectral_scalar_transport!(semilagrangian, model)
+    @test_throws "not yet implemented" ext.hold_tendency_mass_flux!(semilagrangian, model)
+end
+
 @testset "set! takes geographic velocities on the column grid" begin
     model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing)
     φ = [grid.φᶜᶜᵃ[i, 1] for i in 1:N]

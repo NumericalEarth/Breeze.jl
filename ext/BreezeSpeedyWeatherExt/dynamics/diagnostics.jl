@@ -35,8 +35,10 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::DrySpectr
     u, v, w = model.velocities
     θ = flux_carried_value(model.formulation)
     cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
+    transport = spectral_transport(model)
 
     validate_dry_state(model)
+    check_transport(transport, model.timestepper)
 
     launch!(arch, grid, :xy, _compute_geopotential!,
             dynamics.geopotential, grid, dynamics.surface_geopotential,
@@ -45,12 +47,12 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::DrySpectr
 
     rediagnose_layer_density!(grid, model, θ)
 
-    compute_spectral_derivatives!(model)
+    compute_spectral_derivatives!(transport, model)
 
     D = grid_data(dynamics.horizontal_operator.grid_scratch.D)
     launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
             dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
-    split_vertical_mass_flux!(model)
+    set_transport_mass_flux!(transport, model)
 
     fill_scalar_halos!(grid, (dynamics.geopotential, dynamics.vertical_mass_flux, w))
 
@@ -74,7 +76,9 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+    transport = spectral_transport(model)
 
+    check_transport(transport, model.timestepper)
     compute_density_potential_temperature!(θᵨ, model)
 
     launch!(arch, grid, :xy, _compute_geopotential!,
@@ -84,12 +88,12 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
 
     rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
 
-    compute_spectral_derivatives!(model)
+    compute_spectral_derivatives!(transport, model)
 
     D = grid_data(dynamics.horizontal_operator.grid_scratch.D)
     launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
             dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
-    split_vertical_mass_flux!(model)
+    set_transport_mass_flux!(transport, model)
 
     isnothing(water.wʳ) ||
         launch!(arch, grid, :xyz, _compute_rain_sedimentation_velocity!,

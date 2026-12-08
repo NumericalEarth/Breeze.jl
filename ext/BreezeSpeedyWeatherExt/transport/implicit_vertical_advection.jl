@@ -87,7 +87,7 @@ end
 
 # The implicit mass flux of the state whose tendencies are being computed: the stages read this copy,
 # whatever diagnoses the state again before they do
-function hold_tendency_mass_flux!(model)
+function hold_tendency_mass_flux!(::EulerianSpectralTransport, model)
     ia = model.dynamics.horizontal_operator.implicit_advection
     (ia.active[] || ia.tendency_active[]) && copyto!(ia.tendency_mass_flux, ia.mass_flux)
     ia.tendency_active[] = ia.active[]

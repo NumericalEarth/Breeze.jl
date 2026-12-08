@@ -84,6 +84,9 @@ include("operator/spectral_operator.jl")
 include("operator/transforms.jl")
 include("operator/gravity_wave_matrices.jl")
 
+# The transport schemes that the dynamics core dispatches on
+include("transport/transport.jl")
+
 # The dynamics core
 include("dynamics/prognostics.jl")
 include("dynamics/spectral_derivatives.jl")
@@ -94,6 +97,7 @@ include("dynamics/physics_coupling.jl")
 # Transport
 include("transport/eulerian_spectral_transport.jl")
 include("transport/implicit_vertical_advection.jl")
+include("transport/semilagrangian_transport.jl")
 
 # The end of the step
 include("end_of_step/projection.jl")

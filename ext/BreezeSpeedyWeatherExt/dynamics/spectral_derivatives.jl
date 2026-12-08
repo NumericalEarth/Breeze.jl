@@ -59,7 +59,7 @@ function compute_flux_divergences!(grid::PressureLevelGrid, model, op, u, v, ρ,
     return nothing
 end
 
-function compute_spectral_derivatives!(model)
+function compute_spectral_derivatives!(::EulerianSpectralTransport, model)
     op = model.dynamics.horizontal_operator
     G = op.grid_scratch
     S = op.spectral_scratch
