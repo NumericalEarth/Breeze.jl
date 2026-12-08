@@ -721,9 +721,9 @@ end
     shed = shed + inactive_coating_cleanup
     shed_n = shed_n + inactive_coating_cleanup / parameters.shed_drop_mass
     refrz = phase2.refreezing
-    # Deposition nucleation relaxes nⁱ toward the Cooper number N at the rate (N - nⁱ) / τⁿᵘᶜ.
-    # Advanced by backward Euler over a stage of length Δt it closes the gap by
-    # (N - nⁱ) Δt / (τⁿᵘᶜ + Δt) and never passes N, which weights the explicit rate by
+    # Deposition nucleation relaxes nⁱ toward the ice-nucleating particle number nⁱⁿᵖ at the
+    # rate (nⁱⁿᵖ - nⁱ) / τⁿᵘᶜ. Advanced by backward Euler over a stage of length Δt it closes
+    # the gap by (nⁱⁿᵖ - nⁱ) Δt / (τⁿᵘᶜ + Δt) and never passes nⁱⁿᵖ, which weights the explicit rate by
     # τⁿᵘᶜ / (τⁿᵘᶜ + Δt). Without a stage (gridless rates, before the first time step) Δt = 0
     # and the explicit rate is kept.
     τⁿᵘᶜ = convert(FT, parameters.ice_nucleation_timescale)

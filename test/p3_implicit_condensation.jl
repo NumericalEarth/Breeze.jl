@@ -405,7 +405,7 @@ end
     end
 end
 
-@testset "Deposition nucleation never passes the Cooper number over a stage [$FT]" for FT in (Float32, Float64)
+@testset "Deposition nucleation never passes nⁱⁿᵖ over a stage [$FT]" for FT in (Float32, Float64)
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT)
     T = FT(250)
@@ -417,7 +417,7 @@ end
                                             zero(FT), zero(FT), nothing, stage)
     explicit = rates(nothing).nucleation_number
     τ = FT(p3.process_rates.ice_nucleation_timescale)
-    # With no ice the gap to the Cooper number is the explicit rate times τ
+    # With no ice the gap to the ice-nucleating particle number nⁱⁿᵖ is the explicit rate times τ
     gap = explicit * τ
     @test explicit > 0
     for Δt in FT.((2, 10, 60, 600))
