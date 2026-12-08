@@ -707,6 +707,15 @@ mixed_tracers(tracers::NamedTuple) = Tuple(tracers[name] for name in keys(tracer
 # off-diagonal entries are not positive and every row sums to mᵈ: χ⁺ is a convex combination of χ,
 # so a tracer that is uniform per unit of dry air stays uniform, and none leaves the bounds of its
 # column, for any time step. The sum of the rows is Σ mᵈ⁺ χ⁺ = Σ mᵈ χ: the mass of the tracer is kept.
+#
+# The system is solved for the change of the ratio: with A its matrix, A δχ = mᵈ χ - A χ, and since the
+# rows of A sum to mᵈ the right-hand side of row `k` is a sum of differences of χ between neighbours,
+#
+#   lower (χ[k] - χ[k-1]) + upper (χ[k] - χ[k+1]) ,
+#
+# which vanishes to the last bit where χ is uniform: a uniform tracer is then returned as it came. Solved
+# for χ⁺ itself, the Thomas algorithm returns a uniform ratio with its rounding amplified by the diffusion
+# number of the faces (1e-13 in a step where Kᶜ is 1e4 m² s⁻¹).
 # Without water, or where the water is uniform, this is the diffusion of the mass fraction.
 #
 # `ρqᵗ` is the density of all water before the mixing and `ρqˣ` the water after it; `ρᵗ⁺` the density
@@ -720,13 +729,16 @@ mixed_tracers(tracers::NamedTuple) = Tuple(tracers[name] for name in keys(tracer
             χ[i, j, k] = ρc[i, j, k] / (ρ[i, j, k] - ρqᵗ[i, j, k])
         end
 
+        # The system is solved for the change δχ = χ⁺ - χ, which the tracer density holds until the end
+        δχ = ρc
+
         F⁺ = Fᵈ[i, j, 2]
         D⁺ = C[i, j, 2] * (dry_air_fraction(i, j, 1, ρ, ρqᵗ) + dry_air_fraction(i, j, 2, ρ, ρqᵗ)) / 2
         mᵈ = layer_mass_per_area(i, j, 1, grid, ρ) * dry_air_fraction(i, j, 1, ρ, ρqᵗ)
 
         β = mᵈ - Δt * F⁺ + Δt * (D⁺ + max(F⁺, 0))
         upper = - Δt * (D⁺ + max(-F⁺, 0))
-        χ[i, j, 1] = mᵈ * χ[i, j, 1] / β
+        δχ[i, j, 1] = upper * (χ[i, j, 1] - χ[i, j, 2]) / β
 
         for k in 2:Nz
             F⁻ = F⁺
@@ -741,16 +753,17 @@ mixed_tracers(tracers::NamedTuple) = Tuple(tracers[name] for name in keys(tracer
 
             γ[i, j, k] = upper / β
             β = diagonal - lower * γ[i, j, k]
-            χ[i, j, k] = (mᵈ * χ[i, j, k] - lower * χ[i, j, k-1]) / β
             upper = - Δt * (D⁺ + max(-F⁺, 0))
+            residual = lower * (χ[i, j, k] - χ[i, j, k-1]) + upper * (χ[i, j, k] - χ[i, j, m])
+            δχ[i, j, k] = (residual - lower * δχ[i, j, k-1]) / β
         end
 
         for k in Nz-1:-1:1
-            χ[i, j, k] -= γ[i, j, k+1] * χ[i, j, k+1]
+            δχ[i, j, k] -= γ[i, j, k+1] * δχ[i, j, k+1]
         end
 
         for k in 1:Nz
-            ρc[i, j, k] = χ[i, j, k] * (ρᵗ⁺[i, j, k] - sum_at(i, j, k, ρqˣ))
+            ρc[i, j, k] = (χ[i, j, k] + δχ[i, j, k]) * (ρᵗ⁺[i, j, k] - sum_at(i, j, k, ρqˣ))
         end
     end
 end
