@@ -21,11 +21,12 @@ using Breeze.Microphysics:
     InstantaneousPrecipitation,
     SaturationAdjustment,
     WarmPhaseEquilibrium,
+    MixedPhaseEquilibrium,
     adjust_thermodynamic_state,
     equilibrated_moisture_mass_fractions,
     rainout_state
 
-using Breeze.AtmosphereModels: microphysics_model_update!
+using Breeze.AtmosphereModels: microphysics_model_update!, precipitation_rate
 using Oceananigans.TimeSteppers: update_state!
 
 # Condensation uses the shared density-based saturation adjustment. Rain-out then removes
@@ -212,6 +213,47 @@ end
         @test all(prate .> 0)
     end
 
+    @testset "a cell that stops condensing reports no precipitation" begin
+        model = build_model(0.030)
+        model.clock.last_Δt = 1.0
+        microphysics_model_update!(model.microphysics, model)
+        @test all(Array(interior(model.microphysical_fields.precipitation_rate)) .> 0)
+
+        # Dry the air well below saturation: the next step condenses nothing
+        interior(model.moisture_density) .*= FT(0.2)
+        update_state!(model)
+        ρq0 = Array(interior(model.moisture_density))
+        microphysics_model_update!(model.microphysics, model)
+
+        @test Array(interior(model.moisture_density)) == ρq0
+        @test all(Array(interior(model.microphysical_fields.precipitation_rate)) .== 0)
+    end
+
+    @testset "the ice share of the removed water" begin
+        # warm phase: no ice, the liquid share is the total
+        model = build_model(0.030)
+        model.clock.last_Δt = 1.0
+        microphysics_model_update!(model.microphysics, model)
+        total = Array(interior(model.microphysical_fields.precipitation_rate))
+        @test all(Array(interior(model.microphysical_fields.ice_precipitation_rate)) .== 0)
+        @test Array(interior(precipitation_rate(model, model.microphysics, Val(:liquid)))) ≈ total
+
+        # mixed phase below freezing: part of what condensed is ice, and the shares sum to the total
+        cold = AtmosphereModel(grid; dynamics = dyn,
+                               microphysics = InstantaneousPrecipitation(FT; equilibrium = MixedPhaseEquilibrium(FT)),
+                               thermodynamic_constants = constants)
+        set!(cold; ρ = cold.dynamics.reference_state.density, θ = 255.0, qᵗ = 0.004)
+        update_state!(cold)
+        cold.clock.last_Δt = 1.0
+        microphysics_model_update!(cold.microphysics, cold)
+        total = Array(interior(cold.microphysical_fields.precipitation_rate))
+        ice = Array(interior(cold.microphysical_fields.ice_precipitation_rate))
+        liquid = Array(interior(precipitation_rate(cold, cold.microphysics, Val(:liquid))))
+        @test all(total .> 0)
+        @test all(0 .< ice .<= total)
+        @test liquid .+ ice ≈ total
+    end
+
     @testset "subsaturated ⇒ no-op" begin
         model = build_model(0.001)
         ρθ0 = Array(interior(model.formulation.potential_temperature_density))
@@ -228,4 +270,40 @@ end
         @test ρq1 ≈ ρq0 rtol = roundtrip_tolerance
         @test all(prate .== 0)
     end
+end
+
+# The liquid and ice shares of the removed water sum to the total, cell by cell, on every dynamics
+function cold_ip_model(kind)
+    grid = RectilinearGrid(CPU(), Float64; size=4, z=(0, 4000), topology=(Flat, Flat, Bounded))
+    constants = ThermodynamicConstants(Float64)
+    microphysics = InstantaneousPrecipitation(Float64; equilibrium = MixedPhaseEquilibrium(Float64))
+    if kind === :compressible
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5, standard_pressure = 1e5,
+                                        reference_potential_temperature = z -> 255.0)
+        model = AtmosphereModel(grid; dynamics, microphysics, thermodynamic_constants = constants)
+        set!(model; ρ = model.dynamics.reference_state.density, θ = 255.0, qᵗ = 0.01)
+    else
+        reference_state = ReferenceState(grid, constants; base_pressure = 1e5, potential_temperature = 255.0)
+        model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), microphysics,
+                                thermodynamic_constants = constants)
+        set!(model; θ = 255.0, qᵗ = 0.01)
+    end
+    update_state!(model)
+    return model
+end
+
+@testset "InstantaneousPrecipitation: liquid + ice rates = removed water [$kind]" for kind in (:compressible, :anelastic)
+    model = cold_ip_model(kind)
+    model.clock.last_Δt = 1.0
+    microphysics_model_update!(model.microphysics, model)
+
+    total = Array(interior(model.microphysical_fields.precipitation_rate))
+    liquid = Array(interior(compute!(Breeze.AtmosphereModels.precipitation_rate(model, :liquid))))
+    ice = Array(interior(Breeze.AtmosphereModels.precipitation_rate(model, :ice)))
+    # One subtraction and one addition of numbers no larger than the total
+    rate_split_rounding = 4 * eps(Float64)
+    @test all(total .> 0)
+    @test maximum(abs, liquid .+ ice .- total) ≤ rate_split_rounding * maximum(total)
+    @test all(ice .≥ 0) && all(liquid .≥ -rate_split_rounding * maximum(total))
+    @test sum(ice) > 0 # cold enough for ice under the mixed-phase equilibrium
 end
