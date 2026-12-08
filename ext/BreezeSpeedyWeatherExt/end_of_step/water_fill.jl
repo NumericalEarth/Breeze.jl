@@ -29,9 +29,6 @@
 ##### when the fill runs.
 #####
 
-using Oceananigans.Operators: Azᶜᶜᵃ
-using Breeze.HydrostaticEquations: compute_water_density_content!, compute_water_density_buoyancy_content!
-
 # Internal switches of the prototype ladder (not public API).
 # `WATER_FILL`: `:buoyancy`, the fill carries what keeps the density potential temperature; `:content`, the
 # content of the water at the temperature of the cell (a control: the buoyancy moves with the water);

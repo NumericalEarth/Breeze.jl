@@ -38,7 +38,7 @@ reference truncation 32), so that the damping keeps pace with the faster growth 
 features at higher resolution. A fixed 4 hours lets energy pile up at the truncation (spectral
 blocking) at T255.
 """
-default_hyperdiffusion_time_scale(truncation) = 4 * 3600 * 32 / truncation
+function default_hyperdiffusion_time_scale end   # the method is in `BreezeSpeedyWeatherExt`
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

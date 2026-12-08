@@ -1218,21 +1218,14 @@ function passive_sedimentation_names(model)
     end
 end
 
-# Whether the fall of the condensate is part of the tendencies of the stages of `timestepper`. It is
-# where every stage is a convex combination of forward steps, which the implicit fall then keeps
-# non-negative. A time stepper whose stages are not (it recombines the tendencies of its stages with
-# weights of both signs) leaves negative condensate ahead of a front that crosses more than one layer
-# per time step: it lets the condensate fall once per time step instead (`sediment_over_time_step!`).
-sedimentation_in_stages(timestepper) = true
-
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Let the condensate of `model` (and the other moments of its microphysics that fall) fall over the
 time step `Δt` in one implicit sweep from the state of the model, which must have been diagnosed, and
 book what fell as the fallout of the time step: `remove_stage_fallout!` then takes its mass out of the
-column and makes the enthalpy of every layer exact. For a time stepper without
-`sedimentation_in_stages`. Each layer falls at the speed of what it holds and of what enters it
+column and makes the enthalpy of every layer exact. For a time stepper whose stages do not hold
+the fall. Each layer falls at the speed of what it holds and of what enters it
 (`mixed_fall_speed`), so the condensate crosses the layers that hold none. The tendencies of the model
 are used as work space: they must be built again before a stage reads them, which the `update_state!`
 that ends `remove_stage_fallout!` does. Nothing when nothing sediments.
