@@ -1524,6 +1524,18 @@ end
     @test ext.BatchedSpectralTransform(CPU(), Float64, columns, 1; radius = 6.371e6).fourier_stage === ext.FOURIER_STAGE[] === :auto
     @test_throws ArgumentError transform(:fftw)
 
+    # The automatic choice plans for all the columns of a scratch where its widest pass takes the plans,
+    # else for one, which no pass uses: the plans are rebuilt when a wider scratch takes them
+    @test ext.planned_columns(:fft, 48, 5) == 5
+    @test ext.planned_columns(:auto, 48, 160) == 1
+    @test ext.planned_columns(:auto, 192, 392) == 392
+    dormant = ext.build_fourier_plans(T.ring_indices, T.nlat_half, T.scratch.fourier, 1)
+    Tᵈ = transform(:auto)
+    @test !ext.uses_fourier_plans(Tᵈ, dormant, 1)
+    @test ext.widened_plans(dormant, Tᵈ, T.scratch.fourier, 2ncolumns) === dormant
+    @test ext.widened_plans(dormant, T, T.scratch.fourier, 2ncolumns).columns == 2ncolumns
+    @test !ext.uses_fourier_plans(T, dormant, 2)
+
     # The cost model of the automatic choice: the plans for many columns of a high truncation
     @test ext.plans_are_faster(192, 392)
     @test !ext.plans_are_faster(192, 1)
