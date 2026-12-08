@@ -58,6 +58,7 @@ model.clock.last_Δt
 prepare_first_time_step!(model, Δt) = maybe_prepare_first_time_step!(model, Δt, [])
 
 include("ssp_runge_kutta_3.jl")
+include("closure_implicit_solves.jl")
 include("acoustic_substep_helpers.jl")
 include("acoustic_runge_kutta_3.jl")
 include("multirate_infinitesimal_step_coefficients.jl")

@@ -94,10 +94,10 @@ Fields:
 - `vertical_solver`: factorized `BatchedTridiagonalSolver` of the implicit (ρw)′ update, factored once
   per stage (`factor_vertical_solver!`) so that each substep solves by substitution.
 - `vertical_velocity_cache`, `density_cache`: the stage-entry predictor velocity and the dry
-  density that weights it, frozen for `implicit_substep!` (see `cache_advecting_state!`); `nothing` without
+  density that weights it, frozen for `dynamical_implicit_steps!` (see `cache_advecting_state!`); `nothing` without
   adaptive-implicit advection.
 - `time_averaged_vertical_velocity_cache`: the acoustic-mean transport velocity the moisture and
-  tracer tendencies were built with, frozen for `scalar_substep!` and for the thermodynamic
+  tracer tendencies were built with, frozen for `stage_scalar_implicit_steps!` and for the thermodynamic
   tendency's condensate sedimentation term (see `cache_transport_velocity!`).
 - `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`

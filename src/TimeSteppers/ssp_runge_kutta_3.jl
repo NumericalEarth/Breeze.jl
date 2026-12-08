@@ -162,8 +162,6 @@ function launch_ssp_rk3_substep!(model, Δt, α)
     kernel_Δt = kernel_time_step(arch, grid, Δt)
 
     prognostic = prognostic_fields(model)
-    names = keys(prognostic)
-    thermodynamic_name = thermodynamic_density_name(model.formulation)
     rounding = model.timestepper.rounding
 
     closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, α)
@@ -173,38 +171,18 @@ function launch_ssp_rk3_substep!(model, Δt, α)
         launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, α, key)
     end
 
-    # The closure's prognostics that ask for it are solved first, so that the diffusivities of the other solves can be
-    # those of the solved closure prognostics
-    for (name, u) in zip(names, prognostic)
-        AtmosphereModels.solved_before_other_variables(model.closure, name) || continue
-        closure_before_implicit_solve!(model.closure_fields, model.closure, model, name)
-        implicit_stage_step!(model, name, u, α * Δt)
-    end
-    closure_after_first_solves!(model.closure_fields, model.closure, model, α * Δt)
-
-    for (name, u) in zip(names, prognostic)
-        # Dynamics-specific prognostics (the compressible dry density, the kinematic driver's
-        # density) are advanced explicitly and have no diffusivity to apply; momentum and every
-        # scalar take the solve, momentum with `field_index = nothing` (viscosity) and the
-        # scalars with their position in the closure's scalar names (see `closure_scalar_index`).
-        skip_vertical_diffusion(model, name) && continue
-        AtmosphereModels.solved_before_other_variables(model.closure, name) && continue
-
-        # The thermodynamic variable's solve waits for the tracers' solves (see below)
-        name === thermodynamic_name && continue
-
-        closure_before_implicit_solve!(model.closure_fields, model.closure, model, name)
-        implicit_stage_step!(model, name, u, α * Δt)
-    end
-
-    # The tracers' solves have just moved sedimenting condensate implicitly. Move its content
-    # with it, from the state the solves produced, and only then solve the thermodynamic
-    # variable, so the moved content takes the same transport and diffusion as the rest of the
-    # field (see `implicit_sedimentation_step!`).
-    isnothing(model.timestepper.implicit_solver) || implicit_sedimentation_step!(model, α * Δt, model.velocities)
-    closure_before_thermodynamic_solve!(model.closure_fields, model.closure, model, α * Δt)
-    implicit_stage_step!(model, thermodynamic_name, prognostic[thermodynamic_name], α * Δt)
-    closure_after_implicit_solves!(model.closure_fields, model.closure, model, α * Δt)
+    # The closure's prognostics that ask for it first, then momentum and every scalar, the thermodynamic variable last
+    # (`implicit_solves_with_closure_hooks!`). Dynamics-specific prognostics (the compressible dry density, the
+    # kinematic driver's density) are advanced explicitly and have no diffusivity to apply; momentum and every scalar
+    # take the solve, momentum with `field_index = nothing` (viscosity) and the scalars with their position in the
+    # closure's scalar names (see `closure_scalar_index`). The tracers' solves move sedimenting condensate implicitly;
+    # its content moves with it, from the state the solves produced, before the solve of the thermodynamic variable,
+    # so that the moved content takes the same transport and diffusion as the rest of the field (see
+    # `implicit_sedimentation_step!`).
+    solve!(names) = foreach(name -> implicit_stage_step!(model, name, prognostic[name], α * Δt), names)
+    solved(name) = !skip_vertical_diffusion(model, name)
+    sediment!() = isnothing(model.timestepper.implicit_solver) || implicit_sedimentation_step!(model, α * Δt, model.velocities)
+    implicit_solves_with_closure_hooks!(solve!, solved, sediment!, model, α * Δt)
 
     return nothing
 end

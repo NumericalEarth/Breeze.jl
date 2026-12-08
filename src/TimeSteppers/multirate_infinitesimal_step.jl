@@ -524,6 +524,9 @@ closure_before_stage_recombination!(ts::MultirateInfinitesimalStep, model, Δt_s
 
 AtmosphereModels.closure_stage_storage(ts::MultirateInfinitesimalStep) = ts.closure_storage
 
+closure_before_acoustic_stage!(ts::MultirateInfinitesimalStep, model, Δt_stage, β) =
+    closure_before_stage_recombination!(ts, model, Δt_stage)
+
 @inline function final_stage_increment(ts::MultirateInfinitesimalStep)
     c = ts.tableau.c
     s = length(c)
