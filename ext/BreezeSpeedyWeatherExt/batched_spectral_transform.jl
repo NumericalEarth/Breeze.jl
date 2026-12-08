@@ -25,7 +25,7 @@ mutable struct BatchedTransformScratch{M, MC, FP, MS}
     spectral_work :: MC             # nharmonics × max_columns
     grid :: M                       # npoints × max_columns: the input of a pass, and the output of the stage passes
     derivatives :: M                # npoints × max_columns: the horizontal derivatives of the current state
-    fourier_plans :: FP             # `FourierPlans` of max_columns columns, or nothing for a transform that never uses them
+    fourier_plans :: FP             # `FourierPlans`, of max_columns columns where a pass uses them, or nothing (`planned_fourier_stage`)
     water_fill_scalings :: MS       # 1 × densities of water: the steps whose fill has scaled all the water of each
 end
 
@@ -86,7 +86,6 @@ gradient_data(x) = Array(x.data)
 function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius, fourier_stage = FOURIER_STAGE[])
     fourier_stage ∈ (:auto, :dft, :fft) ||
         throw(ArgumentError("The Fourier stage must be :auto, :dft or :fft, got :$fourier_stage"))
-
 
     spectral_grid = speedy_spectral_grid(CPU(), Float64, columns, 1)
     S = SpectralTransform(spectral_grid)
@@ -406,6 +405,7 @@ end
 # columns, not over the cells of a grid, and the transform is built and used without a grid (from the
 # `SpectralColumns` alone, as the tests of the transform do): they are launched on the device of the
 # architecture directly rather than with `launch!`, which lays out the work of a kernel from a grid.
+# The work group is not tuned: 256 is the size the kernels were first written with, and no other was measured.
 const transform_workgroup = 256
 
 launch_transform_kernel!(arch, kernel!, ndrange, args...) =
@@ -462,8 +462,9 @@ function plan_length(n, lengths)
     return n
 end
 
-# The plans of `columns` columns for the rings of `device_ring_indices`, with buffers like `fourier`
-function FourierPlans(device_ring_indices, nlat_half, fourier, columns)
+# The plans of `columns` columns for the rings of `device_ring_indices`, with buffers like `fourier`, or
+# nothing where the arrays of the architecture have no FFT (`plan_blocks`)
+function build_fourier_plans(device_ring_indices, nlat_half, fourier, columns)
     ring_indices = Array(device_ring_indices)
     nlons = [Int(ring_indices[2, j]) for j in 1:nlat_half]
     lengths = Set(nlons)
@@ -478,8 +479,8 @@ function FourierPlans(device_ring_indices, nlat_half, fourier, columns)
     block(a, h) = reshape(view(a, block_offsets[h]+1:block_offsets[h]+block_lengths[h]), plan_lengths[h], :)
     input_blocks = [block(input, h) for h in eachindex(plan_lengths)]
     output_blocks = [block(output, h) for h in eachindex(plan_lengths)]
-    forward = [AbstractFFTs.plan_fft(b, 1) for b in input_blocks]
-    backward = [AbstractFFTs.plan_bfft(b, 1) for b in input_blocks]
+    forward, backward = plan_blocks(input_blocks)
+    isnothing(forward) && return nothing
 
     ring_blocks = zeros(Int, 4, nlat_half)
     for (h, rings) in enumerate(members), (r, j) in enumerate(rings)
@@ -497,22 +498,40 @@ function FourierPlans(device_ring_indices, nlat_half, fourier, columns)
                         on_device(ring_blocks), on_device(sequence_slots))
 end
 
-# The plans of a widened scratch
-widened_plans(::Nothing, T, fourier, ncolumns) = nothing
-widened_plans(::FourierPlans, T, fourier, ncolumns) = FourierPlans(T.ring_indices, T.nlat_half, fourier, ncolumns)
+# The complex-to-complex plans of the blocks and their unnormalized inverses, or nothing where the arrays
+# of the architecture have no FFT (its FFT package is not loaded): only the method error of the planning
+# call itself is taken for that
+function plan_blocks(blocks)
+    try
+        return [AbstractFFTs.plan_fft(b, 1) for b in blocks], [AbstractFFTs.plan_bfft(b, 1) for b in blocks]
+    catch err
+        (err isa MethodError && (err.f === AbstractFFTs.plan_fft || err.f === AbstractFFTs.plan_bfft)) || rethrow()
+        @warn "The batched spectral transform could not plan FFTs and uses its Fourier sums" exception = err
+        return nothing, nothing
+    end
+end
+
+# The columns of the plans of a scratch of `ncolumns` columns: all of them where a pass can take the plans
+# (the :fft stage, and the :auto stage where they are faster for the widest pass), else one. Plans of one
+# column are never used (`uses_fourier_plans`): they hold the place, and the concrete type, of the plans
+# that a wider scratch may need, for about the memory of one field of one layer, where plans of all the
+# columns would take that of the Fourier scratch twice over.
+planned_columns(stage, nlat_half, ncolumns) =
+    (stage === :fft || plans_are_faster(nlat_half, ncolumns)) ? ncolumns : 1
 
 # The plans of a transform, built with it, or nothing for one that never uses them: the stage of Fourier
 # sums, and the :auto stage on a CPU, where the sums of the kernels are always taken
-function planned_fourier_stage(stage, arch, ring_indices, nlat_half, fourier, columns)
+function planned_fourier_stage(stage, arch, ring_indices, nlat_half, fourier, ncolumns)
     (stage === :dft || (stage === :auto && arch isa CPU)) && return nothing
-    try
-        return FourierPlans(ring_indices, nlat_half, fourier, columns)
-    catch err
-        # No FFT of the arrays of the architecture: its FFT package is not loaded
-        err isa MethodError || rethrow()
-        @warn "The batched spectral transform could not plan FFTs and uses its Fourier sums" exception = err
-        return nothing
-    end
+    return build_fourier_plans(ring_indices, nlat_half, fourier, planned_columns(stage, nlat_half, ncolumns))
+end
+
+# The plans of a widened scratch: rebuilt where its passes can take them, else left as they are
+widened_plans(::Nothing, T, fourier, ncolumns) = nothing
+
+function widened_plans(plans::FourierPlans, T, fourier, ncolumns)
+    columns = planned_columns(T.fourier_stage, T.nlat_half, ncolumns)
+    return columns == plans.columns ? plans : build_fourier_plans(T.ring_indices, T.nlat_half, fourier, columns)
 end
 
 # The cost model of the :auto stage, in seconds on an H100 at T255, which has 192 rings per hemisphere
@@ -533,7 +552,8 @@ end
 
 # Whether a pass of `ncolumns` columns takes the plans of the transform
 uses_fourier_plans(T, ::Nothing, ncolumns) = false
-uses_fourier_plans(T, ::FourierPlans, ncolumns) = T.fourier_stage === :fft || plans_are_faster(T.nlat_half, ncolumns)
+uses_fourier_plans(T, plans::FourierPlans, ncolumns) =
+    ncolumns ≤ plans.columns && (T.fourier_stage === :fft || plans_are_faster(T.nlat_half, ncolumns))
 
 # The plans of the transform for a pass, or nothing where it takes the Fourier sums
 function fourier_plans(T, ncolumns)
