@@ -15,6 +15,8 @@ using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, Liqu
                              with_temperature, with_moisture, saturation_specific_humidity,
                              PlanarLiquidSurface, PlanarIceSurface, density, temperature, air_pressure
 using Enzyme: Enzyme, autodiff, Forward, Duplicated, Const
+using Breeze.AtmosphereModels: PrescribedStatistics
+using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
 using Test
 
 const PPP = PredictedParticleProperties
@@ -403,4 +405,79 @@ end
         # backward Euler toward a target capped by the reservoir: never more than nᵃ in one stage
         @test 0 ≤ Δt * r.ccn_activation_number ≤ nᵃ * (1 + 1e-12)
     end
+end
+
+@testset "Deposition nucleation never passes nⁱⁿᵖ over a stage [$FT]" for FT in (Float32, Float64)
+    constants = ThermodynamicConstants(FT)
+    p3 = P3Microphysics(FT)
+    T = FT(250)
+    𝒰 = cell_state(FT(1e-3), zero(FT), constants; T)
+    ice_saturation = saturation_specific_humidity(T, density(𝒰, constants), constants, PlanarIceSurface())
+    𝒰 = cell_state(FT(1.1) * ice_saturation, zero(FT), constants; T)
+    ℳ = cell_microphysics(zero(FT), zero(FT))
+    rates(stage) = compute_p3_process_rates(p3, one(FT), ℳ, 𝒰, constants, nothing, T,
+                                            zero(FT), zero(FT), nothing, stage)
+    explicit = rates(nothing).nucleation_number
+    τ = FT(p3.process_rates.ice_nucleation_timescale)
+    # With no ice the gap to the ice-nucleating particle number nⁱⁿᵖ is the explicit rate times τ
+    gap = explicit * τ
+    @test explicit > 0
+    for Δt in FT.((2, 10, 60, 600))
+        implicit = rates(LiquidRelaxationStage(Δt, zero(FT), zero(FT), true)).nucleation_number
+        @test implicit ≈ explicit * τ / (τ + Δt)
+        @test Δt * implicit < gap
+    end
+    @test rates(LiquidRelaxationStage(FT(60), zero(FT), zero(FT), false)).nucleation_number == explicit
+end
+
+# With a subgrid distribution, nucleation acts in the fraction f of the cell above the threshold, at the rate
+# f (nⁱⁿᵖ - nⁱ) / τ: its backward Euler over a stage weights the explicit rate by τ / (τ + f Δt), so that a long
+# stage converges to the short stages' march, and f = 1 (the grid mean) keeps τ / (τ + Δt).
+@testset "Deposition nucleation in a subgrid nucleating fraction: backward Euler at the time scale τ / f [$FT]" for FT in (Float32, Float64)
+    constants = ThermodynamicConstants(FT)
+    T = FT(250)
+    𝒰⁰ = cell_state(FT(1e-3), zero(FT), constants; T)
+    ice_saturation = saturation_specific_humidity(T, density(𝒰⁰, constants), constants, PlanarIceSurface())
+    𝒰 = cell_state(FT(1.1) * ice_saturation, zero(FT), constants; T)
+    ρ = density(𝒰, constants)
+    grid_mean = P3Microphysics(FT)
+    subgrid = P3Microphysics(FT; condensation = SubgridCondensation(PrescribedStatistics(zero(FT)); processes = AllProcesses()))
+    # A distribution of the vapor excess wide enough that part of the cell is below the nucleation threshold
+    statistics = (; a = FT.((0.5, 0.5)), μ = FT.((1e-5, -1e-5)), σ = FT.((6e-5, 6e-5)), f⁺ = FT(0.5), ωᵐ = zero(FT))
+    mⁱ = FT(grid_mean.process_rates.nucleated_ice_mass)   # the ice the nucleated crystals carry
+    rates(p3, stats, stage; nⁱ = zero(FT)) =
+        compute_p3_process_rates(p3, ρ, P3MicrophysicalState(zero(FT), zero(FT), zero(FT), zero(FT), nⁱ * mⁱ, nⁱ,
+                                                             ntuple(_ -> zero(FT), 6)...),
+                                 𝒰, constants, nothing, T, zero(FT), zero(FT), stats, stage).nucleation_number
+    stage(Δt) = LiquidRelaxationStage(FT(Δt), zero(FT), zero(FT), true)
+    τ = FT(grid_mean.process_rates.ice_nucleation_timescale)
+
+    # The grid mean nucleates in the whole cell (f = 1): its weight is τ / (τ + Δt), bitwise
+    whole = rates(grid_mean, nothing, nothing)
+    @test whole > 0
+    for Δt in FT.((2, 60))
+        @test rates(grid_mean, nothing, stage(Δt)) == whole * (τ / (τ + Δt))
+    end
+
+    explicit = rates(subgrid, statistics, nothing)
+    f = explicit / whole
+    @test 0 < f < 1
+    for Δt in FT.((2, 60, 600))
+        implicit = rates(subgrid, statistics, stage(Δt))
+        @test implicit ≈ explicit * τ / (τ + f * Δt)
+        @test Δt * implicit < whole * τ    # the stage never passes the ice-nucleating particle number
+    end
+
+    # The gap g = nⁱⁿᵖ - nⁱ closed over 60 s by stages of Δt ∈ (60, 20, 6, 2) s, each taking the weight of the model's
+    # stage (independent of nⁱ): backward Euler of g' = -f g / τ, which converges to 1 - exp(-f 60 / τ) as Δt → 0, and
+    # at every Δt is closer to it than the weight τ / (τ + Δt) that ignores the fraction
+    closed(Δt, weight) = 1 - (1 - Δt * f * weight / τ)^round(Int, 60 / Δt)
+    exact = 1 - exp(-f * 60 / τ)
+    errors = map(FT.((60, 20, 6, 2))) do Δt
+        weight = rates(subgrid, statistics, stage(Δt)) / explicit
+        abs(closed(Δt, weight) - exact), abs(closed(Δt, τ / (τ + Δt)) - exact)
+    end
+    @test issorted(first.(errors); rev = true)
+    @test first(errors[end]) < FT(0.01) * exact
+    @test all(e -> e[1] < e[2], errors)
 end

@@ -4,13 +4,13 @@ using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite
 using Oceananigans.Advection: update_advection!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
                                        update_boundary_conditions!
-using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
-                          TwoSided, Connected
+using Oceananigans.Grids: Flat, topology, TwoSided, Connected
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
 using Oceananigans.TimeSteppers: TimeSteppers, Clock
 using Oceananigans.TurbulenceClosures: compute_closure_fields!
+using Oceananigans.TurbulenceClosures.Smagorinskys: LagrangianAveragedDynamicSmagorinsky
 using Oceananigans.Units: Time
 using Oceananigans.Utils: launch!, KernelParameters
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
@@ -51,6 +51,8 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
 
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
+    # Synchronous: nothing completes an asynchronous fill here, so on a `Distributed` grid the halos
+    # of every prognostic that is not filled again below (the tracers) would never be received.
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
     compute_auxiliary_variables!(model; fill_momentum = false) # momentum ⊂ prognostic_fields, filled just above
     update_boundary_conditions!(prognostic_fields(model), model)
@@ -309,7 +311,10 @@ function compute_auxiliary_variables!(model; fill_momentum = true)
     # closure arrays (e.g. CATKE) have non-`nothing` closure fields and are handled as usual.
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
         # Oceananigans closures launch on `model.grid`, so a multi-region model computes them region by region
-        @apply_regionally compute_horizontally_extended_closure_fields!(model)
+        @apply_regionally compute_extended_closure_fields!(model.closure_fields, model.closure, model)
+        # The local fill imposes the boundary conditions of the closure fields and the periodic
+        # images within a rank. Nothing is exchanged between ranks: the halo cells the tendencies
+        # read have just been computed.
         fill_halo_regions!(model.closure_fields; only_local_halos=true)
     end
 
@@ -318,11 +323,46 @@ function compute_auxiliary_variables!(model; fill_momentum = true)
     return nothing
 end
 
-# Closure fields are computed one cell past the interior in x and y, from inputs whose halos are
-# already filled, so that across a seam between ranks only local halos need filling.
-function compute_horizontally_extended_closure_fields!(model)
-    parameters = horizontally_extended_interior_kernel_parameters(model.grid)
-    compute_closure_fields!(model.closure_fields, model.closure, model; parameters)
+#####
+##### Closure fields, computed one cell into the horizontal halos
+#####
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the kernel parameters over which the fields of `closure` are computed on `grid`: the
+interior plus one cell into the halo in every horizontal direction that is not `Flat`.
+The fallback `:xyz` (the interior alone) applies to closures whose fields cannot be computed
+from the halos of the model state.
+"""
+function closure_fields_kernel_parameters(grid, closure)
+    Nx, Ny, Nz = size(grid)
+    TX, TY, _ = topology(grid)
+    ii = TX === Flat ? (1:Nx) : (0:Nx+1)
+    jj = TY === Flat ? (1:Ny) : (0:Ny+1)
+    return KernelParameters(ii, jj, 1:Nz)
+end
+
+# An array of closures (a per-column ensemble) is indexed by column, and has no halo columns.
+closure_fields_kernel_parameters(grid, ::AbstractArray) = :xyz
+
+# The Lagrangian-averaged coefficient is advanced in the interior by `step_closure_prognostics!`,
+# from its own previous values, so that its halos hold nothing a viscosity could be computed from.
+# TODO: on a `Distributed` grid this closure is wrong next to a rank boundary, in Oceananigans too:
+# `𝒥ᴸᴹ` and `𝒥ᴹᴹ` are time-stepped state whose halos must be exchanged after each update, as must
+# those of `Σ` and `Σ̄`, which Oceananigans fills with `only_local_halos=true` before filtering them.
+closure_fields_kernel_parameters(grid, ::LagrangianAveragedDynamicSmagorinsky) = :xyz
+
+compute_extended_closure_fields!(closure_fields, closure, model) =
+    compute_closure_fields!(closure_fields, closure, model;
+                            parameters = closure_fields_kernel_parameters(model.grid, closure))
+
+# Each closure of a tuple over its own region
+compute_extended_closure_fields!(::Tuple{}, ::Tuple{}, model) = nothing
+
+function compute_extended_closure_fields!(closure_fields::Tuple, closures::Tuple, model)
+    compute_extended_closure_fields!(first(closure_fields), first(closures), model)
+    compute_extended_closure_fields!(Base.tail(closure_fields), Base.tail(closures), model)
     return nothing
 end
 
@@ -656,3 +696,164 @@ end
 
 compute_closure_tendencies!(Gⁿ, closure_fields::Tuple, closures::Tuple, model) =
     throw(ArgumentError("The numbers of closures and closure fields must match."))
+
+#####
+##### Closure work around the vertically implicit solves of a stage
+#####
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Hooks a closure may extend to act on the state around the vertically implicit solves of a
+Runge–Kutta stage of length `Δt` (the stage's `α Δt`), so that what it adds is formed from the
+state the solves produce:
+
+* `closure_before_stage_combination!(closure_fields, closure, model, Δt, α)` — before the explicit
+  update ``u = (1 - α) u⁰ + α (u + Δt G)`` of the stage, with the step's `Δt` and the stage's `α`.
+  A multirate infinitesimal step passes the stage's `Δt` (its ``dᵢ Δt``) and a
+  [`StageRecombination`](@ref) in place of `α`;
+* `closure_before_implicit_solve!(closure_fields, closure, model, name)` — just before the solve of
+  the prognostic `name` (after its explicit stage update);
+* `closure_before_thermodynamic_solve!(closure_fields, closure, model, Δt)` — after the solves of
+  momentum and every tracer, before the solve of the thermodynamic variable;
+* `closure_after_implicit_solves!(closure_fields, closure, model, Δt)` — after every solve.
+
+All are no-ops by default.
+"""
+closure_before_stage_combination!(closure_fields, closure, model, Δt, α) = nothing
+closure_after_implicit_solves!(closure_fields, closure, model, Δt) = nothing
+closure_before_thermodynamic_solve!(closure_fields, closure, model, Δt) = nothing
+closure_before_implicit_solve!(closure_fields, closure, model, name) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether the closure asks for the vertically implicit solve of its prognostic `name` to follow the solve of the
+thermodynamic variable, so that it can form, before that solve, what the solves of momentum, the tracers and the
+thermodynamic variable converted. Time steppers for which [`closure_prognostics_solved_last`](@ref) holds honor it.
+"""
+solved_after_thermodynamic_variable(closure, name) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether a stage of the time stepper of `model` solves momentum, then the tracers, then the thermodynamic variable,
+and last the closure's prognostics for which [`solved_after_thermodynamic_variable`](@ref) holds, calling
+`closure_before_implicit_solve!` just before each of these. `false` unless a time stepper says so.
+"""
+closure_prognostics_solved_last(model) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether the closure asks for the vertically implicit solve of its prognostic `name` to come first in a stage, before
+the solves of momentum and the tracers, so that their diffusivities can be those of the prognostic it solved. Time
+steppers for which [`closure_prognostics_solved_first`](@ref) holds honor it.
+"""
+solved_before_other_variables(closure, name) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether a stage of the time stepper of `model` makes the explicit update of every prognostic, then solves the
+closure's prognostics for which [`solved_before_other_variables`](@ref) holds, calls
+`closure_after_first_solves!(closure_fields, closure, model, Δt)`, and then solves momentum, the tracers and the
+thermodynamic variable. `false` unless a time stepper says so.
+"""
+closure_prognostics_solved_first(model) = false
+
+closure_after_first_solves!(closure_fields, closure, model, Δt) = nothing
+
+"""
+$(TYPEDEF)
+
+How stage ``i`` of a multirate infinitesimal step recombines the states and the slow tendencies of
+the stages before it. Without the fast tendency, the state its vertically implicit solves start
+from is
+
+```math
+Vᵢ = Σⱼ₌₀^{i-1} wᵢⱼ Yⱼ + dᵢ Δt Σⱼ₌₁^{i} bᵢⱼ Sⱼ , \\qquad Y₀ = Uⁿ , \\quad Sⱼ = S(Yⱼ₋₁) ,
+```
+
+with ``wᵢⱼ = αᵢⱼ + γᵢⱼ`` for ``j ≥ 1``, ``wᵢ₀ = 1 - Σⱼ wᵢⱼ`` and ``bᵢⱼ = βᵢⱼ / dᵢ`` (``Σⱼ bᵢⱼ = 1``).
+The weights of the states sum to one but need not be positive.
+
+Fields
+======
+
+- `stage`, `stages`: ``i`` and the number of stages ``s``.
+- `state_weights`: ``(wᵢ₀, …, wᵢ,ᵢ₋₁)``.
+- `tendency_weights`: ``(bᵢ₁, …, bᵢᵢ)``.
+- `step_start_state`: the prognostic fields of ``Uⁿ``.
+- `storage`: what the closure keeps from stage to stage (see [`closure_stage_storage`](@ref)).
+"""
+struct StageRecombination{W, B, U, S}
+    stage :: Int
+    stages :: Int
+    state_weights :: W
+    tendency_weights :: B
+    step_start_state :: U
+    storage :: S
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+What a closure keeps from stage to stage of `timestepper` (see [`StageRecombination`](@ref)), or
+`nothing` for a time stepper whose stages recombine nothing the closure accounts for.
+"""
+closure_stage_storage(timestepper) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The fields a closure with `closure_fields` keeps from stage to stage of a time stepper with
+`stages` stages that recombines them (see [`StageRecombination`](@ref)). `nothing` by default.
+"""
+build_closure_stage_storage(closure_fields, closure, grid, stages) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return `timestepper` holding the stage storage of the closure (see
+[`build_closure_stage_storage`](@ref)). The time stepper is built before the closure fields, so
+`AtmosphereModel` calls this once both exist. The default returns `timestepper` unchanged.
+"""
+materialize_closure_stage_storage(timestepper, closure_fields, closure, grid) = timestepper
+
+#####
+##### The hooks of a tuple of closures: each member's, in the order of the tuple
+#####
+
+for hook in (:closure_after_implicit_solves!, :closure_before_thermodynamic_solve!, :closure_before_implicit_solve!,
+             :closure_after_first_solves!)
+    @eval begin
+        $hook(::Tuple{}, ::Tuple{}, model, argument) = nothing
+
+        function $hook(closure_fields::Tuple, closures::Tuple, model, argument)
+            $hook(first(closure_fields), first(closures), model, argument)
+            $hook(Base.tail(closure_fields), Base.tail(closures), model, argument)
+            return nothing
+        end
+    end
+end
+
+closure_before_stage_combination!(::Tuple{}, ::Tuple{}, model, Δt, α) = nothing
+
+function closure_before_stage_combination!(closure_fields::Tuple, closures::Tuple, model, Δt, α)
+    closure_before_stage_combination!(first(closure_fields), first(closures), model, Δt, member_recombination(α, first))
+    closure_before_stage_combination!(Base.tail(closure_fields), Base.tail(closures), model, Δt, member_recombination(α, Base.tail))
+    return nothing
+end
+
+# The recombination of the members of a tuple of closures: each with its own stage storage
+member_recombination(α, part) = α
+member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple}, part) =
+    StageRecombination(r.stage, r.stages, r.state_weights, r.tendency_weights, r.step_start_state, part(r.storage))
+member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple{}}, part) = r
+
+solved_after_thermodynamic_variable(closures::Tuple, name) = any(closure -> solved_after_thermodynamic_variable(closure, name), closures)
+solved_before_other_variables(closures::Tuple, name) = any(closure -> solved_before_other_variables(closure, name), closures)
+
+build_closure_stage_storage(closure_fields::Tuple, closures::Tuple, grid, stages) =
+    map((fields, closure) -> build_closure_stage_storage(fields, closure, grid, stages), closure_fields, closures)

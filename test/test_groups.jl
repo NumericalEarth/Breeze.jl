@@ -14,6 +14,8 @@ const TEST_GROUPS = Dict(
         "balance_adiabatically",
         "boundary_conditions",
         "bulk_flux_gustiness",
+        "closure_implicit_coefficients",
+        "closure_kernel_arguments",
         "cloud_microphysics_2M",
         "diagnostics",
         "distributed/open_boundary_seams",
@@ -48,6 +50,7 @@ const TEST_GROUPS = Dict(
         "stochastic_rounding",
         "terrain_divergence_damping",
         "terrain_following_latlon",
+        "tke_closure_configurations",
         "unit_tests",
         "utils",
         "yin_yang_atmosphere_model",
@@ -78,7 +81,10 @@ const TEST_GROUPS = Dict(
         "numerical_radiation_storage",
         "overlying_atmosphere_column",
         "p3_reference_process_routing",
+        "p3_subgrid_microphysics",
         "p3_subgrid_supersaturation",
+        "per_column_coefficients",
+        "per_column_p3_coefficients",
         "piecewise_linear_stretching",
         "post_loop_scalar_tendencies",
         "predicted_particle_properties_integrals",
@@ -124,6 +130,7 @@ const TEST_GROUPS = Dict(
         "reactant/advection_diffusion_ad",
         "reactant/centered_compilation",
         "reactant/correctness",
+        "reactant/kernel_math_functions",
         "reactant/kessler_sedimentation_substeps",
         "reactant/lat_lon_compilation",
         "reactant/moisture_initialization",
@@ -131,6 +138,7 @@ const TEST_GROUPS = Dict(
         "reactant/radiation_schedule",
         "reactant/split_explicit_traced_time_step",
         "reactant/surface_flux_time_series",
+        "reactant/tke_closure_gradient",
         "reactant/unit",
         "reactant/weno5",
         "reactant/weno5_bounds01",
@@ -143,6 +151,7 @@ const TEST_GROUPS = Dict(
         "substepper_rest_state",
         "substepper_structural",
         "temperature_forcing",
+        "tke_energy_budget",
         "tracer_dynamics",
         "turbulence_closures",
         "vertical_diffusion",
@@ -152,7 +161,7 @@ const TEST_GROUPS = Dict(
 )
 
 # The files that are not tests: the setup of other tests, and the MPI scripts launched by `distributed/`.
-const NOT_TEST_FILES = ("setup", "reactant/weno_compilation_setup", "reactant/microphysics_compilation_setup")
+const NOT_TEST_FILES = ("setup", "per_column_setup", "reactant/weno_compilation_setup", "reactant/microphysics_compilation_setup")
 is_test_file(name) = !(name in NOT_TEST_FILES) && !startswith(name, "mpi/")
 
 # The names of the test files under `dir`, as `ParallelTestRunner.find_tests` names them.
