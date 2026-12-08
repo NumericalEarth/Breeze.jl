@@ -61,6 +61,11 @@ OceananigansTimeSteppers.TimeStepper(::Val{:ExponentialMultirateInfinitesimalSte
     ExponentialMultirateInfinitesimalStep(grid, prognostic_fields; reference_temperature, dynamics, kwargs...)
 
 AtmosphereModels.timestepper_uses_dynamics(::Val{:ExponentialMultirateInfinitesimalStep}) = true
+
+# The default time stepper of the spectral dynamics (`timestepper = nothing`), with the implicit-explicit
+# vertical advection: gravity waves do not limit its time step (1200 s at T63, against 300 s for
+# `:SSPRungeKutta3`)
+AtmosphereModels.default_timestepper(::SpectralHydrostaticDynamics) = :ExponentialMultirateInfinitesimalStep
 AtmosphereModels.validate_timestepper(::Val{:ExponentialMultirateInfinitesimalStep}, ::HydrostaticDynamics) = nothing
 
 # The weights of the tendencies of the stages in the state at the end of a step, for what the stages do
