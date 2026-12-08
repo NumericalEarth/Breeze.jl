@@ -29,7 +29,7 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [sources]
 Breeze = {path = ".."}
-Oceananigans = {url = "https://github.com/CliMA/Oceananigans.jl", rev = "main"}
+Oceananigans = {url = "https://github.com/CliMA/Oceananigans.jl", rev = "256e2f19f386f047b515135ff83ac0967769e81c"}
 
 [compat]
 Adapt = "4.3.0"
