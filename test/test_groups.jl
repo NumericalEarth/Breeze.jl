@@ -84,6 +84,7 @@ const TEST_GROUPS = Dict(
         "p3_subgrid_microphysics",
         "p3_subgrid_supersaturation",
         "per_column_coefficients",
+        "per_column_p3_coefficients",
         "piecewise_linear_stretching",
         "post_loop_scalar_tendencies",
         "predicted_particle_properties_integrals",
@@ -160,7 +161,7 @@ const TEST_GROUPS = Dict(
 )
 
 # The files that are not tests: the setup of other tests, and the MPI scripts launched by `distributed/`.
-const NOT_TEST_FILES = ("setup", "reactant/weno_compilation_setup", "reactant/microphysics_compilation_setup")
+const NOT_TEST_FILES = ("setup", "per_column_setup", "reactant/weno_compilation_setup", "reactant/microphysics_compilation_setup")
 is_test_file(name) = !(name in NOT_TEST_FILES) && !startswith(name, "mpi/")
 
 # The names of the test files under `dir`, as `ParallelTestRunner.find_tests` names them.
