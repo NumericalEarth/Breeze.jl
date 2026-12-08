@@ -45,16 +45,15 @@ distribution, in which the vapor passed in is the value of the whole cell.
     fraction = nucleating_fraction(distribution, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, floors.saturation_mass_fraction)
     nucleation_active = (T < ℂⁿᵘᶜˡ₁) & (fraction > 0)
 
-    # Cooper (1986): N_ice = c_nuc × exp(b_nuc × (T₀ - T)) [1/m³]
-    # Default c_nuc = 5.0 /m³ = 0.005 /L from Cooper (1986), divided by ρ for [1/kg]
+    # Number density of ice-nucleating particles, Nⁱⁿᵖ = ℂⁿᵘᶜˡ₅ exp(ℂⁿᵘᶜˡ₆ (T₀ - T)) [1/m³]
+    # (Cooper 1986, ℂⁿᵘᶜˡ₅ = 5 m⁻³), capped at ℂⁿᵘᶜˡ₃, and per unit mass nⁱⁿᵖ = Nⁱⁿᵖ / ρ [1/kg]
     supercooling = freezing_temperature - T
-    cooper_number = ℂⁿᵘᶜˡ₅ * exp(ℂⁿᵘᶜˡ₆ * supercooling) / ρ
+    Nⁱⁿᵖ = min(ℂⁿᵘᶜˡ₅ * exp(ℂⁿᵘᶜˡ₆ * supercooling), ℂⁿᵘᶜˡ₃)
+    nⁱⁿᵖ = Nⁱⁿᵖ / ρ
 
-    # Limit to maximum and subtract existing ice
-    equilibrium_number = min(cooper_number, ℂⁿᵘᶜˡ₃ / ρ)
-
-    # Nucleation rate: relaxation toward equilibrium
-    nucleated_number_rate = max(0, equilibrium_number - nⁱ) / ℂⁿᵘᶜˡ₄ * fraction
+    # Explicit relaxation of the ice number toward nⁱⁿᵖ in the nucleating fraction of the cell; advanced by
+    # backward Euler over the stage in `compute_p3_process_rates`
+    nucleated_number_rate = max(0, nⁱⁿᵖ - nⁱ) / ℂⁿᵘᶜˡ₄ * fraction
 
     # Mass nucleation rate
     nucleated_mass_rate = nucleated_number_rate * ℂᶠᵒʳᵐ₁

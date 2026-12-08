@@ -730,8 +730,16 @@ end
     shed = shed + inactive_coating_cleanup
     shed_n = shed_n + inactive_coating_cleanup / parameters.shed_drop_mass
     refrz = phase2.refreezing
-    nuc_q = phase2.nucleation_mass
-    nuc_n = phase2.nucleation_number
+    # Deposition nucleation relaxes nⁱ toward the ice-nucleating particle number nⁱⁿᵖ at the
+    # rate (nⁱⁿᵖ - nⁱ) / τⁿᵘᶜ. Advanced by backward Euler over a stage of length Δt it closes
+    # the gap by (nⁱⁿᵖ - nⁱ) Δt / (τⁿᵘᶜ + Δt) and never passes nⁱⁿᵖ, which weights the explicit rate by
+    # τⁿᵘᶜ / (τⁿᵘᶜ + Δt). Without a stage (gridless rates, before the first time step) Δt = 0
+    # and the explicit rate is kept.
+    τⁿᵘᶜ = convert(FT, parameters.ice_nucleation_timescale)
+    nucleation_interval = liquid_interval(liquid_stage, zero(FT))
+    nucleation_weight = τⁿᵘᶜ / (τⁿᵘᶜ + nucleation_interval)
+    nuc_q = nucleation_weight * phase2.nucleation_mass
+    nuc_n = nucleation_weight * phase2.nucleation_number
     cloud_frz_q = phase2.cloud_freezing_mass
     cloud_frz_n = phase2.cloud_freezing_number
     rain_frz_q = phase2.rain_freezing_mass
