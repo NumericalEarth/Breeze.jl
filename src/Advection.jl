@@ -8,6 +8,7 @@ using Oceananigans.Advection:
     _advective_tracer_flux_x,
     _advective_tracer_flux_y,
     _advective_tracer_flux_z,
+    div_Uc,
     AdaptiveImplicitVerticalAdvection,
     biased_interpolate_zᶜᶜᶠ,
     BoundsPreservation,
@@ -26,14 +27,16 @@ using Oceananigans.Advection:
 
 using Adapt: Adapt
 using Oceananigans.AbstractOperations: KernelFunctionOperation
+using Oceananigans.Architectures: architecture
 using Oceananigans.Fields: Field, ZeroField
-using Oceananigans.Grids: Center
+using Oceananigans.Grids: Center, Flat, topology
 using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Azᶜᶜᶠ
-using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization
+using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!, worksize
 using Oceananigans.TimeSteppers: time_discretization
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 using Breeze.TimeSteppers: MassConsistentVelocity
+using KernelAbstractions: @index, @kernel
 
 using ..AtmosphereModels:
     AtmosphereModels,
@@ -60,6 +63,33 @@ const AIVA = AdaptiveImplicitVerticalAdvection
         δyᵃᶜᵃ(i, j, k, grid, tracer_mass_flux_y, ρ, advection, U.v, c) +
         δzᵃᵃᶜ(i, j, k, grid, tracer_mass_flux_z, ρ, advection, U.w, c))
 end
+
+@kernel function _compute_tracer_mass_fluxes!(Fx, Fy, Fz, grid, advection, ρ, U, c)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        Fx[i, j, k] = tracer_mass_flux_x(i, j, k, grid, ρ, advection, U.u, c)
+        Fy[i, j, k] = tracer_mass_flux_y(i, j, k, grid, ρ, advection, U.v, c)
+        Fz[i, j, k] = tracer_mass_flux_z(i, j, k, grid, ρ, advection, U.w, c)
+    end
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Compute the advective mass fluxes of tracer `c`, carried by velocities `U` through density `ρ`,
+through every cell face once, into `fluxes = (; x, y, z)`: fields at `(Face, Center, Center)`,
+`(Center, Face, Center)` and `(Center, Center, Face)`. `div_ρUc(i, j, k, grid, fluxes)` is then
+the divergence that `div_ρUc(i, j, k, grid, advection, ρ, U, c)` obtains by reconstructing both
+faces of every cell.
+"""
+function compute_tracer_mass_fluxes!(fluxes, grid, advection, ρ, U, c)
+    faces = worksize(grid) .+ (topology(grid) .!= Flat) # the far face of the last cell included
+    launch!(architecture(grid), grid, KernelParameters(faces, (0, 0, 0)), _compute_tracer_mass_fluxes!,
+            fluxes.x, fluxes.y, fluxes.z, grid, advection, ρ, U, c)
+    return nothing
+end
+
+@inline AtmosphereModels.div_ρUc(i, j, k, grid, fluxes::NamedTuple{(:x, :y, :z)}) = div_Uc(i, j, k, grid, fluxes)
 
 # Fallback for nothing advection
 @inline AtmosphereModels.div_ρUc(i, j, k, grid, ::Nothing, ρ, U, c) = zero(grid)
