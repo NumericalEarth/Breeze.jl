@@ -524,30 +524,6 @@ recombined_stage_exchange(storages::Tuple) = first_recombined_exchange(recombine
 first_recombined_exchange(::Nothing, storages) = recombined_stage_exchange(storages)
 first_recombined_exchange(exchange, storages) = exchange
 
-# The applied-flux energetics forms the TKE's conversions and the work of the distributed-water transport around the
-# implicit solves of a stage. A time stepper that calls none of the hooks there (the compressible split-explicit
-# steppers, whose acoustic loop advances momentum and the thermodynamic variable) leaves the TKE with its explicit
-# conversions and the energy of the stage unreconciled, and a latent stratification that transports the distributed
-# water itself transports none: that one refuses such a time stepper (`validate_latent_time_stepping`).
-function AtmosphereModels.validate_closure_time_stepping(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
-                                                          closure, model)
-    (implicit_stage(closure, model) && !AtmosphereModels.closure_solve_hooks_called(model)) || return nothing
-    validate_latent_time_stepping(latent_stratification(closure_static_stability(closure)), closure, model)
-    @warn string("The time stepper ", nameof(typeof(model.timestepper)), " calls none of the closure's hooks around the ",
-                 "vertically implicit solves, so the applied-flux energetics of ", summary(closure), " forms no solved ",
-                 "conversions: the TKE takes its explicit conversions and the energy of a stage is not reconciled. ",
-                 "SSPRungeKutta3 and the single-column MultirateInfinitesimalStep call them.") maxlog = 1
-    return nothing
-end
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Refuse a time stepper that calls none of the hooks around the implicit solves, for a latent `stratification` that
-needs them (see `validate_closure_time_stepping`). `nothing` by default.
-"""
-validate_latent_time_stepping(stratification, closure, model) = nothing
-
 function AtmosphereModels.closure_before_implicit_solve!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
                                                           closure::FlavorOfTKEClosure, model, name)
     implicit_stage(closure, model) || return nothing
