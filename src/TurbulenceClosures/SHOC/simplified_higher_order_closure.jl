@@ -6,6 +6,16 @@ implements it (`shoc.F90`, pinned at E3SM `ba53243f`), as a configuration of [`T
 the TKE closure with SHOC's mixing length ([`BlendedMixingLength`](@ref)), SHOC's return-to-isotropy time scale
 and diffusivities as stability functions ([`ColumnStabilityDamping`](@ref)) and a [`DoubleGaussian`](@ref)
 subgrid distribution. A closure is a `SimplifiedHigherOrderClosure` when it has these three component types.
+
+Differences from E3SM and combinations of coefficients that the closure cannot tell apart:
+
+- The buoyancy production of the TKE is the downgradient flux `-Kᶜ N²` of the static stability (with the latent
+  and surface parts of `AppliedFluxEnergetics`), not
+  the buoyancy flux of the assumed PDF: the PDF's `w′θᵛ′` and `w′qˡ′` are diagnosed but not read by the TKE
+  budget, which E3SM takes from the PDF.
+- The dissipation coefficients `ℂᴰ₁, …, ℂᴰ₅` enter only through one product,
+  `𝕊ᴰ = ℂᴰ₁³ / ℂᴰ₂⁴ × (ℂᴰ₃ + ℂᴰ₄) / ℂᴰ₅`, and the mixing length coefficients `ℂˡ₁` and `ℂˡ₂` only through
+  their ratio `ℂˡ₁ / ℂˡ₂`. Calibrating more than one coefficient of each group fits a single quantity.
 """
 const SimplifiedHigherOrderClosure{TD} = TKEBasedTurbulenceClosure{TD, <:BlendedMixingLength, <:ColumnStabilityDamping,
                                                                    <:Any, <:Any, <:Any, <:DoubleGaussian} where TD
