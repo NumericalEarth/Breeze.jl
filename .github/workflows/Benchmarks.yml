@@ -39,11 +39,8 @@ jobs:
           # TEMPORARY: only the kernel AD entry runs, and the "Publish benchmarks" job is
           # removed with it; restore both from main before merging
           # Kernel AD: the AD job's model and loop, differentiating the kernel bodies
-          # themselves (--kernels kernelad, EnzymeAD/Reactant.jl#3472, now merged) instead
-          # of the raised kernels. The Julia side is Reactant.jl at `reactant_rev` (main),
-          # with the registered Reactant_jll it resolves.
-          # Every other entry keeps the registered Reactant and Reactant_jll. `mode` keeps
-          # its artifact names apart from the AD job's.
+          # themselves (--kernels kernelad, EnzymeAD/Reactant.jl#3472, released in 0.2.312)
+          # instead of the raised kernels. `mode` keeps its artifact names apart from the AD job's.
           - dynamics: 'compressible_splitexplicit'
             microphysics: 'nothing'
             grid: '128x128x32'
@@ -51,10 +48,6 @@ jobs:
             backend: 'reactant'
             topology: 'PBB'
             mode: 'kernelad'
-            reactant_rev: 'main'
-            # POLYGEIST_GPU_KERNEL_BLOCK_SIZE for the run: convert-parallel-to-gpu1 then picks
-            # each kernel's block from its loop bounds
-            kernelad_block_size: '256'
             # TEMPORARY: dump every MLIR pass pipeline to check the launch shapes of the compiled kernels
             dump_mlir: 'mlir_dumps'
             # The compile of the checkpointed program, with about twice the jit regions of the
@@ -98,22 +91,6 @@ jobs:
       - name: df after cleanup
         run: |
           df -hT
-      - name: Use Reactant.jl at `reactant_rev`
-        # Reactant.jl from source at `reactant_rev`, for the kernel AD entry
-        if: ${{ matrix.reactant_rev }}
-        shell: julia --color=yes --project {0}
-        env:
-          JULIA_PKG_PRECOMPILE_AUTO: '0'
-        run: |
-          using Pkg
-          # `reactant_rev` fixes Reactant here, and its version can differ from the project's
-          # exact Reactant compat, so drop the bound for this entry. `Pkg.compat` checks the
-          # manifest against `[sources]`, so resolve first: the manifest is gitignored.
-          # The image rebuilt on 2026-11-05 has no registry, which `resolve` does not install
-          isempty(Pkg.Registry.reachable_registries()) && Pkg.Registry.add("General")
-          Pkg.resolve()
-          Pkg.compat("Reactant", nothing)
-          Pkg.add(url = "https://github.com/EnzymeAD/Reactant.jl", rev = "${{ matrix.reactant_rev }}")
       - name: Instantiate benchmarking environment
         shell: julia --color=yes --project {0}
         run: |
@@ -141,10 +118,6 @@ jobs:
           PROBE_EXPERIMENTS: ${{ matrix.probe_experiments }}
           PROBE_STRIP_CTORS: ${{ matrix.probe_strip_ctors }}
         run: |
-          # An empty POLYGEIST_GPU_KERNEL_BLOCK_SIZE would still be read, as a block size of 0
-          if [[ -n "${{ matrix.kernelad_block_size }}" ]]; then
-              export POLYGEIST_GPU_KERNEL_BLOCK_SIZE="${{ matrix.kernelad_block_size }}"
-          fi
           if [[ -n "${{ matrix.probe_run }}" ]]; then
               if [[ -n "${{ matrix.probe_cuda_module_loading }}" ]]; then
                   export CUDA_MODULE_LOADING="${{ matrix.probe_cuda_module_loading }}"
