@@ -46,12 +46,16 @@ const configurations = [(tableau, inner_solver) for tableau in tableaux for inne
         @test model.timestepper isa GravityWaveMultirateInfinitesimalStep
     end
 
-    # No default scheme: both the outer scheme and the inner solver must be chosen
+    # The outer scheme has no default and must be chosen
     @test_throws ArgumentError hydrostatic_model(grid; dynamics=dynamics(), timestepper=:GravityWaveMultirateInfinitesimalStep)
     @test_throws ArgumentError hydrostatic_model(grid; dynamics=dynamics(), timestepper=:GravityWaveMultirateInfinitesimalStep,
-                                                 timestepper_kwargs=(; tableau=:MIS3C))
-    @test_throws ArgumentError hydrostatic_model(grid; dynamics=dynamics(), timestepper=:GravityWaveMultirateInfinitesimalStep,
                                                  timestepper_kwargs=(; inner_solver=VerletSubsteps()))
+
+    # The inner solver defaults to forward-backward substeps with a divergence damping of 0.1
+    model = hydrostatic_model(grid; dynamics=dynamics(), timestepper=:GravityWaveMultirateInfinitesimalStep,
+                              timestepper_kwargs=(; tableau=:MIS3C))
+    @test model.timestepper.substepper.inner_solver isa ForwardBackwardSubsteps
+    @test model.timestepper.substepper.inner_solver.divergence_damping == 0.1
     @test_throws ArgumentError hydrostatic_model(grid; dynamics=dynamics(), split_explicit(:MIS2, VerletSubsteps())...)
     @test_throws ArgumentError ForwardBackwardSubsteps(divergence_damping=-0.1)
 

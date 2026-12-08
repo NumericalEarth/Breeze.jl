@@ -158,8 +158,8 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Construct a `GravityWaveMultirateInfinitesimalStep` time stepper for
 [`HydrostaticDynamics`](@ref Breeze.HydrostaticEquations.HydrostaticDynamics).
 
-Neither the outer scheme nor the inner solver has a default: no combination is established as
-the one to use, and both must be chosen.
+The outer scheme has no default and must be chosen. The inner solver defaults to forward-backward
+substeps with a divergence damping of 0.1.
 
 Keyword arguments
 =================
@@ -175,7 +175,10 @@ Keyword arguments
   non-negative. With any other tableau the scalar update is not bounds preserving.
 - `inner_solver`: the integrator of the gravity waves,
   [`VerletSubsteps`](@ref Breeze.HydrostaticEquations.VerletSubsteps)`()` or
-  [`ForwardBackwardSubsteps`](@ref Breeze.HydrostaticEquations.ForwardBackwardSubsteps)`(divergence_damping=0.1)`. Required.
+  [`ForwardBackwardSubsteps`](@ref Breeze.HydrostaticEquations.ForwardBackwardSubsteps)`(divergence_damping=0.1)`.
+  Default: `ForwardBackwardSubsteps(divergence_damping=0.1)`, whose damping removes the grid-scale
+  divergent modes that undamped Verlet substeps leave to grow at short time steps; the substeps are
+  then first order accurate in time.
 - `substeps`: number of substeps in a time step; a stage that covers the fraction ``d`` of it
   takes ``⌈d N⌉``. With `nothing`, the default, every stage takes the smallest number that keeps
   its Courant number below `cfl`.
@@ -238,10 +241,12 @@ function GravityWaveMultirateInfinitesimalStep(grid, prognostic_fields;
                             "Use timestepper = :SSPRungeKutta3, or ask for the gravity-wave operator of moist air " *
                             "with timestepper_kwargs = (moist_gravity_wave_operator = true, ...)."))
 
-    (isnothing(tableau) || isnothing(inner_solver)) &&
-        throw(ArgumentError("GravityWaveMultirateInfinitesimalStep has no default scheme. Choose both with " *
-                            "timestepper_kwargs = (tableau = :MIS3C, :MIS4a or :WickerSkamarock3, " *
-                            "inner_solver = VerletSubsteps() or ForwardBackwardSubsteps(divergence_damping=0.1))."))
+    isnothing(tableau) &&
+        throw(ArgumentError("GravityWaveMultirateInfinitesimalStep has no default outer scheme. Choose one with " *
+                            "timestepper_kwargs = (tableau = :MIS3C, :MIS4a or :WickerSkamarock3, ...)."))
+
+    # Qualified: the unqualified name is the substep form of the acoustic loop in this module
+    isnothing(inner_solver) && (inner_solver = HydrostaticEquations.ForwardBackwardSubsteps(divergence_damping=0.1))
 
     # Qualified: the unqualified name is the substep form of the acoustic loop in this module
     inner_solver isa Union{HydrostaticEquations.ForwardBackwardSubsteps, VerletSubsteps} ||
