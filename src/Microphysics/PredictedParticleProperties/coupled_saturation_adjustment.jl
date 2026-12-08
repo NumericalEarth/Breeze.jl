@@ -449,9 +449,13 @@ end
 
 @inline function subgrid_ice_growth(d, grid_mean, coefficients, external_driver, uniform_relaxation, τ)
     FT = typeof(grid_mean)
+    # The quadrature of the saturated part is skipped where the grid mean is taken, and where there is no ice: every
+    # term of the growth is then a product with a dry-ice relaxation rate that is zero (see `subgrid_microphysics.jl`)
+    d.degenerate && return grid_mean
     scale⁺, scale⁻ = ice_part_scales(d)
     εⁱ⁺ = coefficients.dry_ice_relaxation * scale⁺
     εⁱ⁻ = coefficients.dry_ice_relaxation * scale⁻
+    (εⁱ⁺ == 0) & (εⁱ⁻ == 0) && return zero(FT)
     c = coefficients.ice_liquid_coupling
     ξⁱ = coefficients.ξⁱ
     εᶜˡ = coefficients.cloud_relaxation
@@ -481,7 +485,7 @@ end
     ε⁻ = uniform_relaxation + εⁱ⁻ * c + εᶜˡ * d.subsaturated_share
     subsaturated = local_ice_growth(εⁱ⁻, c, ξⁱ, ε⁻, τ, part.P * external_driver, part.Pδ, part.Pδⁱ - part.Pδ)
 
-    return ifelse(d.degenerate, grid_mean, saturated + subsaturated)
+    return saturated + subsaturated
 end
 
 #####

@@ -62,7 +62,7 @@ using Oceananigans.TurbulenceClosures:
 #
 # `density` weights the diffusion half of the row, leaving the density the solve is
 # called with to the advection half. The two are the same field everywhere except in
-# `implicit_substep!`, which freezes the stage-entry `(w, ρᵈ)` so that the explicit and implicit
+# `dynamical_implicit_steps!`, which freezes the stage-entry `(w, ρᵈ)` so that the explicit and implicit
 # halves of the *advective* flux partition one transport (see `cache_advecting_state!`). The
 # diffusion half has no such pairing to keep: it reconstructs the specific variable as `q / ρᵈ`
 # from the field it is solving for, which the acoustic loop has already advanced, so it needs the

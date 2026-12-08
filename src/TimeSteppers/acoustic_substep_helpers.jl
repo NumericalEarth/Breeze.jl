@@ -66,7 +66,7 @@ end
 stage_start_state(timestepper, model) = timestepper.U⁰
 
 # Freeze the time-averaged transport velocity the moisture and tracer tendencies were just built
-# from: the next acoustic loop rebuilds it, and the implicit remainder in `scalar_substep!` (and
+# from: the next acoustic loop rebuilds it, and the implicit remainder in `stage_scalar_implicit_steps!` (and
 # `implicit_sedimentation_step!`) must split the same velocity the explicit fraction in Gⁿ was
 # scaled by (invariant: ⟨w⟩ = wᵉ + wⁱ). Called once per stage, after each tendency computation.
 function cache_transport_velocity!(model)
@@ -89,71 +89,41 @@ tendency_transport_velocities(model) =
     merge(transport_velocities(model), (; w = model.timestepper.substepper.time_averaged_vertical_velocity_cache))
 
 # Wicker–Skamarock stage update u = u⁰ + Δt G of the non-acoustic scalars (moisture, microphysics,
-# tracers), followed by their implicit solves over `Δt_stage`. `kernel_Δt` is `Δt_stage` as the
-# kernels take it (`kernel_time_step`).
+# tracers). Their implicit solves follow, with those of momentum and the thermodynamic variable, in
+# `acoustic_stage_implicit_solves!`. `kernel_Δt` is `Δt_stage` as the kernels take it (`kernel_time_step`).
 function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     grid = model.grid
     arch = grid.architecture
     U⁰ = stage_start_state(model.timestepper, model)
     Gⁿ = model.timestepper.Gⁿ
     prognostic = prognostic_fields(model)
-    names = keys(prognostic)
     acoustic_names = acoustic_prognostic_names(model)
 
-    # Water species and tracers advect as mass fractions of the total density ρ = ρᵈ + Σρˣ
-    # (see `scalar_tendency`), so the implicit solve is weighted with the same density; only
-    # `update_state!` refreshes `total_density`, so it still holds the value the tendencies were
-    # built with, which is the density of the mass flux through the faces. The cells have been
-    # compressed by the acoustic loop since (see `scalar_implicit_density`). The vertical velocity
-    # is frozen for the same reason (`cache_transport_velocity!`): the acoustic loop has already
-    # overwritten the live time-averaged field with this stage's average, while `Gⁿ` was scaled
-    # by the previous one.
-    ρ = scalar_implicit_density(model)
-    velocities = tendency_transport_velocities(model)
-    implicit_solver = model.timestepper.implicit_solver
-    implicit_requests = []
-
-    for (field_number, (name, u, u⁰, G)) in enumerate(zip(names, prognostic, U⁰, Gⁿ))
+    for (field_number, (name, u, u⁰, G)) in enumerate(zip(keys(prognostic), prognostic, U⁰, Gⁿ))
         name ∈ acoustic_names && continue
-
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
         launch_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, key)
-
-        field_index = closure_scalar_index(model, name)
-        advection = field_advection_scheme(model.advection, name)
-
-        # Guarded on the solver rather than on `needs_implicit_solver(advection)`; see the note in
-        # ssp_runge_kutta_3.jl for why that predicate would drop the mass-flux weighting.
-        if !isnothing(implicit_solver)
-            # The explicit tendency advected this species with the full transport velocity —
-            # dynamical plus microphysical (terminal) — so the implicit half must split the
-            # same combined velocity, or precipitating species lose the withheld fraction of
-            # their sedimentation flux wherever the split engages (issue #914);
-            # `implicit_advection_velocities` forms that sum and lets the implicit remainder
-            # carry sedimenting condensate out through the bottom.
-            w = implicit_advection_velocities(model.dynamics, velocities, name,
-                                              model.microphysics, model.microphysical_fields)
-            push!(implicit_requests, (u, field_index, implicit_step_scheme(advection), w))
-        end
     end
 
-    # The scalars' implicit solves, several fields per column thread, once every scalar has taken
-    # its explicit update: no scalar's implicit coefficients depend on another scalar.
-    if !isnothing(implicit_solver)
-        scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
-        implicit_steps_in_place!(implicit_requests, implicit_solver, scratch, model.closure, model.closure_fields,
-                                 model.clock, fields(model), kernel_Δt, ρ)
-    end
+    return nothing
+end
 
-    # The tracers' solves have just moved sedimenting condensate implicitly; move its latent
-    # content with it, from the state the solves produced and with the same frozen velocity
-    # (see `implicit_sedimentation_step!`). The thermodynamic variable's post-loop solve follows
-    # in `implicit_substep!`, so the moved content takes the same closure diffusion as the rest
-    # of the field; its implicit vertical transport ran inside the substep loop, before this
-    # step (a first-order splitting difference).
-    isnothing(model.timestepper.implicit_solver) ||
-        implicit_sedimentation_step!(model, Δt_stage, velocities, model.formulation, ρ)
+# The implicit solve of the scalar `name`: (field, closure tracer index, scheme, velocities). The
+# explicit tendency advected the species with the full transport velocity, dynamical plus
+# microphysical (terminal), so the implicit half must split the same combined velocity, or
+# precipitating species lose the withheld fraction of their sedimentation flux wherever the split
+# engages (issue #914); `implicit_advection_velocities` forms that sum and lets the implicit
+# remainder carry sedimenting condensate out through the bottom.
+function scalar_implicit_request(model, name, velocities)
+    advection = field_advection_scheme(model.advection, name)
+    w = implicit_advection_velocities(model.dynamics, velocities, name, model.microphysics, model.microphysical_fields)
+    return (prognostic_fields(model)[name], closure_scalar_index(model, name), implicit_step_scheme(advection), w)
+end
 
+function scalar_implicit_steps!(requests, substepper, implicit_solver, closure, closure_fields, clock, model_fields,
+                                Δt, density)
+    scratch = implicit_step_scratch(substepper, implicit_solver)
+    implicit_steps_in_place!(requests, implicit_solver, scratch, closure, closure_fields, clock, model_fields, Δt, density)
     return nothing
 end
 
@@ -215,8 +185,6 @@ end
 
 PostLoopScalarTendencies() = PostLoopScalarTendencies(nothing)
 
-@regional PostLoopScalarTendencies
-
 scalar_tendency_timing(post_loop_scalar_tendencies::Bool) =
     post_loop_scalar_tendencies ? PostLoopScalarTendencies() : PreLoopScalarTendencies()
 
@@ -250,7 +218,7 @@ keep_previous_scalar_tendencies!(::Nothing, model) = nothing
 function keep_previous_scalar_tendencies!(previous_tendencies, model)
     Gⁿ = model.timestepper.Gⁿ
     for name in moisture_forcing_names(model.microphysics)
-        copy_parent!(previous_tendencies[name], Gⁿ[name])
+        copyto!(parent(previous_tendencies[name]), parent(Gⁿ[name]))
     end
     return nothing
 end
@@ -266,7 +234,7 @@ prepare_scalar_tendencies!(::PreLoopScalarTendencies, model) = nothing
 function prepare_scalar_tendencies!(::PostLoopScalarTendencies, model)
     Gⁿ = model.timestepper.Gⁿ
     for name in scalar_prognostic_names(model)
-        @apply_regionally fill!(parent(Gⁿ[name]), 0)
+        fill!(parent(Gⁿ[name]), 0)
     end
     return nothing
 end
@@ -297,8 +265,10 @@ end
 compute_post_loop_scalar_tendencies!(::PreLoopScalarTendencies, model, Δt, callbacks) = nothing
 
 function compute_post_loop_scalar_tendencies!(timing::PostLoopScalarTendencies, model, Δt, callbacks)
-    # The builds and assemblies launch region by region; the callbacks run once, on the whole model
-    @apply_regionally launch_post_loop_scalar_tendencies!(model)
+    tracer_density_to_specific!(model)
+    prepare_post_loop_scalar_tendencies!(model.timestepper, model)
+    kernel = post_loop_scalar_tendency_kernel(model.timestepper, model)
+    compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel)
 
     for callback in callbacks
         callback.callsite isa TendencyCallsite && callback(model)
@@ -306,18 +276,10 @@ function compute_post_loop_scalar_tendencies!(timing::PostLoopScalarTendencies, 
 
     keep_previous_scalar_tendencies!(timing.previous_tendencies, model)
     cache_post_loop_transport!(model)
-    @apply_regionally complete_post_loop_scalar_tendencies!(model.timestepper, model, Δt)
+    complete_post_loop_scalar_tendencies!(model.timestepper, model, Δt)
     # The assembly may read the prognostic fields (see `StateIncrement`), so the tracers are densities again.
-    @apply_regionally tracer_specific_to_density!(model)
-    @apply_regionally assemble_post_loop_stage_forcing!(model.timestepper, model, Δt)
-    return nothing
-end
-
-function launch_post_loop_scalar_tendencies!(model)
-    tracer_density_to_specific!(model)
-    prepare_post_loop_scalar_tendencies!(model.timestepper, model)
-    kernel = post_loop_scalar_tendency_kernel(model.timestepper, model)
-    compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel)
+    tracer_specific_to_density!(model)
+    assemble_post_loop_stage_forcing!(model.timestepper, model, Δt)
     return nothing
 end
 
@@ -334,7 +296,7 @@ post_loop_scalar_tendency_kernel(timestepper, model) = add_scalar_tendency!
 ##### Implicit vertical solve for the acoustic prognostics
 #####
 
-# Freeze the stage-entry advecting velocity and its weighting density so `implicit_substep!` sizes
+# Freeze the stage-entry advecting velocity and its weighting density so `dynamical_implicit_steps!` sizes
 # the withheld remainder from the state whose fluxes the slow tendencies split (invariant:
 # wᴸ = wᵉ + wⁱ). The full wᴸ is cached, not the clipped wᵉ, which loses the remainder in
 # saturated cells.
@@ -417,18 +379,40 @@ end
 postloop_thermodynamic_scheme(advection, ρ) = implicit_step_scheme(advection, ρ)
 postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ) = implicit_step_scheme(nothing, ρ)
 
-# Post-loop vertically-implicit solve of momentum and the thermodynamic variable (continuity takes
-# none: its tendency is the acoustic mass-flux divergence). Each field's solve combines the upwind
-# remainder of adaptive implicit vertical advection with implicit closure diffusion in one
-# tridiagonal system, the operator split WRF and CM1 use. The advecting velocity must be the one
-# the field's slow tendency was built with (the stage-entry predictor velocities).
-implicit_substep!(model, Δt_stage) =
-    @apply_regionally implicit_substep!(model, model.timestepper.implicit_solver, Δt_stage)
+# The vertically implicit solves of a stage, after its acoustic loop and the explicit update of the
+# scalars, in the order of every time stepper (`implicit_solves_with_closure_hooks!`): the closure's
+# prognostics that ask for it (the TKE) first, then momentum and the other scalars, the content of the
+# condensate the scalars' solves sedimented, and the thermodynamic variable last, with the closure's
+# hooks around them. Continuity takes no solve: its tendency is the acoustic mass-flux divergence.
+# Each field's solve combines the upwind remainder of adaptive implicit vertical advection with
+# implicit closure diffusion in one tridiagonal system, the operator split WRF and CM1 use. The
+# solves of momentum and the thermodynamic variable, and those of the scalars, are each batched
+# (several fields per column thread): no field's implicit coefficients depend on another's solve.
+acoustic_stage_implicit_solves!(model, Δt_stage) =
+    acoustic_stage_implicit_solves!(model, model.timestepper.implicit_solver, Δt_stage)
 
 # No implicit solver ⇒ nothing in the model is vertically implicit.
-implicit_substep!(model, ::Nothing, Δt_stage) = nothing
+acoustic_stage_implicit_solves!(model, ::Nothing, Δt_stage) = nothing
 
-function implicit_substep!(model, implicit_solver, Δt_stage)
+function acoustic_stage_implicit_solves!(model, implicit_solver, Δt_stage)
+    acoustic = acoustic_prognostic_names(model)
+    momentum = keys(model.momentum)
+    θ = thermodynamic_density_name(model.formulation)
+    solved(name) = name ∈ momentum || name ∉ acoustic
+    function solve!(names)
+        dynamical = filter(name -> name ∈ momentum || name === θ, names)
+        scalars = filter(name -> name ∉ acoustic, names)
+        isempty(dynamical) || @apply_regionally dynamical_implicit_steps!(model, implicit_solver, dynamical, Δt_stage)
+        isempty(scalars) || @apply_regionally stage_scalar_implicit_steps!(model, implicit_solver, scalars, Δt_stage)
+        return nothing
+    end
+    sediment!() = @apply_regionally scalar_implicit_sedimentation_step!(model, Δt_stage)
+    implicit_solves_with_closure_hooks!(solve!, solved, sediment!, model, Δt_stage)
+    return nothing
+end
+
+# The solves of the momentum components and of the thermodynamic variable among `names`
+function dynamical_implicit_steps!(model, implicit_solver, names, Δt_stage)
     # Momentum and the thermodynamic variable are continuity-density-weighted (ρu = ρᵈ u, ρθ = ρᵈ θ).
     # Frozen stage-entry (w, ρᵈ), so the explicit and implicit halves partition one transport.
     w, ρᵈ = advecting_state(model)
@@ -451,10 +435,9 @@ function implicit_substep!(model, implicit_solver, Δt_stage)
     θ_velocities = merge(slow_thermodynamic_velocities(model), (; w))
 
     # One request per field: (field, closure tracer index, scheme, velocities).
-    requests = [(prognostic.ρu, nothing, momentum_scheme, (; w)),
-                (prognostic.ρv, nothing, momentum_scheme, (; w)),
-                (prognostic.ρw, nothing, momentum_scheme, (; w)),
-                (prognostic[θ_name], closure_scalar_index(model, θ_name), θ_scheme, θ_velocities)]
+    request(name) = name === θ_name ? (prognostic[θ_name], closure_scalar_index(model, θ_name), θ_scheme, θ_velocities) :
+                                      (prognostic[name], nothing, momentum_scheme, (; w))
+    requests = [request(name) for name in names]
 
     scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
     implicit_steps_in_place!(requests, implicit_solver, scratch, model.closure, model.closure_fields,
@@ -462,6 +445,32 @@ function implicit_substep!(model, implicit_solver, Δt_stage)
 
     return nothing
 end
+
+# The solves of the scalars `names`. Water species and tracers advect as mass fractions of the total
+# density ρ = ρᵈ + Σρˣ (see `scalar_tendency`), so the implicit solve is weighted with the same density;
+# only `update_state!` refreshes `total_density`, so it still holds the value the tendencies were
+# built with, which is the density of the mass flux through the faces. The cells have been
+# compressed by the acoustic loop since (see `scalar_implicit_density`). The vertical velocity is
+# frozen for the same reason (`cache_transport_velocity!`): the acoustic loop has already overwritten
+# the live time-averaged field with this stage's average, while `Gⁿ` was scaled by the previous one.
+function stage_scalar_implicit_steps!(model, implicit_solver, names, Δt_stage)
+    grid = model.grid
+    kernel_Δt = kernel_time_step(grid.architecture, grid, Δt_stage)
+    velocities = tendency_transport_velocities(model)
+    requests = map(name -> scalar_implicit_request(model, name, velocities), names)
+    scalar_implicit_steps!(requests, model.timestepper.substepper, implicit_solver, model.closure, model.closure_fields,
+                           model.clock, fields(model), kernel_Δt, scalar_implicit_density(model))
+    return nothing
+end
+
+# The scalars' solves have just moved sedimenting condensate implicitly; move its latent content with
+# it, from the state the solves produced and with the same frozen velocity and density (see
+# `implicit_sedimentation_step!`). The thermodynamic variable's solve follows, so the moved content
+# takes the same closure diffusion as the rest of the field; its implicit vertical transport ran
+# inside the substep loop, before this step (a first-order splitting difference).
+scalar_implicit_sedimentation_step!(model, Δt_stage) =
+    implicit_sedimentation_step!(model, Δt_stage, tendency_transport_velocities(model), model.formulation,
+                                 scalar_implicit_density(model))
 
 #####
 ##### The state update between the stages of a multistage step

@@ -329,6 +329,8 @@ end
 # overshoot e wherever -Δt B⁻ / e > 1 / (1 + Δt ω) (ω the dissipation rate), and the TKE of a stable layer would flip
 # from step to step. What the TKE does not pay of -Δt B⁻ the internal energy pays (`_correct_tke_to_solved_conversions!`),
 # so that the energy closes. The sink is the solved conversion's, so the solve itself keeps only the dissipation rate.
+# A stratification that transports the distributed water itself has done so before (`closure_before_implicit_solve!`),
+# so the buoyancy conversion is that of the fluxes it applied: their work enters with the solved conversions.
 @kernel function _give_solved_conversions!(ρe, Lᵉ, cl, grid, closure, s, Kᶜ, Kᵘ, u, v)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
@@ -336,10 +338,13 @@ end
     Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
     Δt = @inbounds cl.stage_time_step[1, 1, 1]
     Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, cl, Δt)
-    Bᴸⁱ = solved_latent_conversionᶜᶜᶜ(i, j, k, grid, latent_stratification(closure_ij.static_stability), s, cl, Kᶜ, qʷ, θʷ)
+    stratification = latent_stratification(closure_ij.static_stability)
+    Bᴸⁱ = solved_latent_conversionᶜᶜᶜ(i, j, k, grid, stratification, s, cl, Kᶜ, qʷ, θʷ)
+    # With the work of a transport of the distributed water that preceded this solve (`transport_distributed_water!`)
+    Bˢᵒˡ = with_transport_work(Bᵖ + Bᴸⁱ, distributed_water_transport_work(stratification, cl, i, j, k))
     Pⁱ = Pᵖ + Dᵘ
-    Bⁱ = max(Bᵖ + Bᴸⁱ, zero(Bᵖ))
-    x = -Δt * min(Bᵖ + Bᴸⁱ, zero(Bᵖ))
+    Bⁱ = max(Bˢᵒˡ, zero(Bᵖ))
+    x = -Δt * min(Bˢᵒˡ, zero(Bᵖ))
     ℂᴾ = shear_production_fraction(closure_ij.stability_functions)
     active = !inactive_cell(i, j, k, grid)
     @inbounds begin
@@ -534,8 +539,13 @@ function AtmosphereModels.closure_before_implicit_solve!(closure_fields::TKEClos
     name === :ρv && (interior(cl.ρv⁻) .= interior(model.momentum.ρv); fill_halo_regions!(cl.ρv⁻))
     pre = closure_fields.subgrid_cloud.presolve
     name ∈ keys(pre) && (parent(pre[name]) .= parent(Oceananigans.prognostic_fields(model)[name]))
-    name === TKE_NAME && solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model) &&
+    if name === TKE_NAME && solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model)
+        # The TKE is solved last: the distributed water is transported from the state the solves of the scalars and of
+        # the thermodynamic variable produced, before the TKE takes the conversions of that state
+        transport_distributed_water!(latent_stratification(closure_static_stability(closure)), closure_fields, closure, model,
+                                     cl.stage_time_step)
         give_solved_conversions!(closure_fields, closure, model)
+    end
     name === TKE_NAME && tke_solved_first(closure_fields.subgrid_cloud, closure, model) &&
         take_stable_conversion!(closure_fields, closure, model)
     return nothing
@@ -639,7 +649,7 @@ end
         active = !inactive_cell(i, j, k, grid)
         # The negative solved buoyancy conversion B⁻, of which the TKE paid Bⁱ⁻ before its solve: it is not given
         # again, and the internal energy pays what the TKE did not, Bⁱ⁻ - B⁻ ≥ 0
-        B⁻ = ifelse(injected, Bᵖ + Bᴸⁱ - Bⁱ, zero(e))
+        B⁻ = ifelse(injected, with_transport_work(Bᵖ + Bᴸⁱ, Wᵗ) - Bⁱ, zero(e))
         unpaid = ifelse(injected, cl.Bⁱ⁻[i, j, k] - B⁻, zero(e))
         net = net_stage_conversion(X, i, j, k, converted, given,
                                    with_transport_work(Pᵖ + Dᵘ - Pⁱ + Bᵖ + Bᴸⁱ - Bⁱ + cl.ωᴮ[i, j, k] * e, Wᵗ)) - B⁻
@@ -665,8 +675,15 @@ end
 
 # The vertical transport of the distributed water qʷ = qᵛ + qᶜˡ by a stratification that transports it itself, in
 # place of the downgradient fluxes of vapor and cloud liquid of the solves (see `tracer_diffusivity_field`), from the
-# state the solves produced; `nothing` for a stratification that does not
+# state the solves produced; `nothing` for a stratification that does not. It follows the solves of the scalars and of
+# the thermodynamic variable: after every solve of a stage that solves the TKE first, and just before the solve of the
+# TKE of a stage that solves it last, whose solved conversions then hold the work of the transport. `Δt` is the time
+# step of the stage, a number or the stored `stage_time_step` (see `time_step_value`).
 transport_distributed_water!(stratification, closure_fields, closure, model, Δt) = nothing
+
+# The time step of a stage inside a kernel, from a number or from the field that stores it
+@inline time_step_value(Δt::Number) = Δt
+@inline time_step_value(Δt) = @inbounds Δt[1, 1, 1]
 
 # The work of that transport beyond the work of the downgradient fluxes of the solved state, in a cell
 @inline distributed_water_transport_work(stratification, cl, i, j, k) = nothing
@@ -676,7 +693,8 @@ transport_distributed_water!(stratification, closure_fields, closure, model, Δt
 
 function AtmosphereModels.closure_after_implicit_solves!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
                                                           closure::FlavorOfTKEClosure, model, Δt)
-    transport_distributed_water!(latent_stratification(closure_static_stability(closure)), closure_fields, closure, model, Δt)
+    solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model) ||
+        transport_distributed_water!(latent_stratification(closure_static_stability(closure)), closure_fields, closure, model, Δt)
     implicit_stage(closure, model) || return nothing
     grid = model.grid
     cl = closure_fields.subgrid_cloud.cloud

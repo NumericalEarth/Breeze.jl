@@ -59,7 +59,7 @@
 # center and is tapered smoothly to zero above 15 km:
 #
 # ```math
-# u'(λ, φ, z) = u_p \, \mathcal{T}(z) \, \exp\!\left(-\left(\frac{d}{r_p}\right)^2\right)
+# u'(λ, φ, z) = u_p \, \mathcal{T}(z) \, \exp\!\left(-d^2/r_p^2\right)
 # ```
 #
 # where ``d`` is the great-circle distance, ``r_p = 0.1\,a``, ``u_p = 1`` m/s,
@@ -183,7 +183,7 @@ potential_temperature(λ, φ, z) = virtual_temperature(λ, φ, z) * (p₀ / pres
 # u = -Ω a \cos φ + \sqrt{Ω^2 a^2 \cos^2 φ + a \cos φ \, U(φ, z)}
 # ```
 #
-# where ``U = (g/a) K \int τ_2 \, T_v \, (\cos^{K-1} φ - \cos^{K+1} φ)``.
+# where ``U = (g/a) K \left( \int_0^z τ_2(z') \, \mathrm{d}z' \right) T_v \, (\cos^{K-1} φ - \cos^{K+1} φ)``.
 
 function zonal_velocity(λ, φ, z)
     _, _, _, ∫τ₂ = τ_and_integrals(z)

@@ -12,12 +12,9 @@ using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_diverg
 using Breeze.RoundingTreatments: rounding_error
 
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
-using Oceananigans.Fields: compute!
-using Oceananigans.AbstractOperations: KernelFunctionOperation
-using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ, FluxFormAdvection, WENO, BoundsPreservation
-using Oceananigans.Grids: Center
+using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
 using Oceananigans.Grids: topology, Periodic, Flat
-using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, Vᶜᶜᶜ, Δzᶜᶜᶠ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, δxᶜᵃᵃ, δyᵃᶜᵃ
+using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
 using Oceananigans.Utils: launch!, KernelParameters, sum_of_velocities, AdaptiveVerticallyImplicitDiscretization
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
@@ -185,7 +182,6 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                       Ref(1), Ref(1), Ref(NaN), nothing)
 end
 
-@regional MultirateInfinitesimalStep
 # The substepper of the fast tendency (see `single_column_multirate_infinitesimal_step.jl` for
 # the dynamics that have none).
 multirate_substepper(grid, dynamics, prognostic_fields; kw...) =
@@ -286,8 +282,6 @@ struct ScalarMassFluxCorrection{W, F}
     weights :: W      # W = β⁻¹ diag(d) - I, the weight of each stage's mass flux in each stage's correction
     mass_fluxes :: F  # stages 3 to s: the part known so far of the correction's mass flux Rᵢ = Σⱼ Wᵢⱼ Fⱼ; the first holds F₁ through stage 2
 end
-
-@regional ScalarMassFluxCorrection
 
 # `nothing` with pre-loop scalar tendencies, whose mass fluxes are those of the preceding loops
 # whatever the tableau, and with a diagonal `β`, whose stages each apply their own flux alone.
@@ -530,6 +524,9 @@ closure_before_stage_recombination!(ts::MultirateInfinitesimalStep, model, Δt_s
 
 AtmosphereModels.closure_stage_storage(ts::MultirateInfinitesimalStep) = ts.closure_storage
 
+closure_before_acoustic_stage!(ts::MultirateInfinitesimalStep, model, Δt_stage, β) =
+    closure_before_stage_recombination!(ts, model, Δt_stage)
+
 @inline function final_stage_increment(ts::MultirateInfinitesimalStep)
     c = ts.tableau.c
     s = length(c)
@@ -590,8 +587,6 @@ function stage_tendency_split(ts, model, name, θ_name, C)
     isnothing(direction) && return tendency_split(name, θ_name, C)
     return momentum_tendency_split(ts.step_start, ts.substepper, model, direction)
 end
-
-const BoundsPreservingAdaptiveImplicitWENO = WENO{<:Any, <:Any, <:Any, <:AdaptiveVerticallyImplicitDiscretization, <:BoundsPreservation}
 
 momentum_tendency_split(::Nothing, substepper, model, direction) = SlowTendencySplit()
 momentum_tendency_split(step_start, substepper, model, direction) =
@@ -833,8 +828,6 @@ end
 Adapt.adapt_structure(to, s::StageStartState) =
     StageStartState(adapt(to, s.Uⁿ), adapt(to, s.offset), adapt(to, s.weight), s.rounding, adapt(to, s.key))
 
-@regional StageStartState
-
 Base.size(s::StageStartState) = size(s.Uⁿ)
 
 Base.@propagate_inbounds Base.getindex(s::StageStartState, i::Int, j::Int, k::Int) =
@@ -857,8 +850,6 @@ end
 
 Adapt.adapt_structure(to, r::StartStateResidual) =
     StartStateResidual(adapt(to, r.Uⁿ), adapt(to, r.offset), adapt(to, r.weight), adapt(to, r.recovered), adapt(to, r.recovered_weight))
-
-@regional StartStateResidual
 
 Base.size(r::StartStateResidual) = size(r.Uⁿ)
 
@@ -886,8 +877,6 @@ StateIncrement(u, Uⁿ, residual) = StateIncrement{eltype(u), typeof(u), typeof(
 
 Adapt.adapt_structure(to, d::StateIncrement) = StateIncrement(adapt(to, d.u), adapt(to, d.Uⁿ), adapt(to, d.residual))
 
-@regional StateIncrement
-
 Base.size(d::StateIncrement) = size(d.u)
 
 Base.@propagate_inbounds Base.getindex(d::StateIncrement, i::Int, j::Int, k::Int) =
@@ -912,8 +901,6 @@ end
 WeightedSum(terms, weights) = WeightedSum{eltype(weights), typeof(terms), typeof(weights)}(terms, weights)
 
 Adapt.adapt_structure(to, s::WeightedSum) = WeightedSum(adapt(to, s.terms), adapt(to, s.weights))
-
-@regional WeightedSum
 
 Base.size(s::WeightedSum) = size(first(s.terms))
 
@@ -991,14 +978,6 @@ function assemble_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt)
     C = fast_tendency_scratch(ts, θ_name)
     compute_fast_thermodynamic_tendency!(ts.storage, C, ts.substepper, model)
     compute_pressure_remainder!(ts.step_start, ts.substepper, model, ts.Uⁿ)
-    # The assemblies read and write each point alone, so they launch region by region
-    @apply_regionally assemble_pre_loop_stage_forcing!(ts, model, Δt)
-    return nothing
-end
-
-function assemble_pre_loop_stage_forcing!(ts, model, Δt)
-    θ_name = thermodynamic_density_name(model.formulation)
-    C = fast_tendency_scratch(ts, θ_name)
     assemble_transport_density_tendency!(ts, model, Δt)
     for name in pre_loop_assembly_names(ts.scalar_tendencies, model)
         assemble_stage_forcing!(ts, model, Δt, name, stage_tendency_split(ts, model, name, θ_name, C))
@@ -1330,124 +1309,8 @@ end
 ##### advection is fully explicit.
 #####
 
-function prepare_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, model)
-    # Before the stage's mass flux is formed: it and the build take the explicit fraction this sets.
-    limit_explicit_scalar_transport!(ts.transport_mass_fluxes, ts, model)
+prepare_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, model) =
     combine_scalar_mass_fluxes!(ts.transport_mass_fluxes, ts, model)
-    return nothing
-end
-
-#####
-##### The Courant number of everything that transports a scalar explicitly
-#####
-##### A bounds-preserving reconstruction keeps a species within its bounds over a forward-Euler step
-##### when the Courant numbers of the three directions sum to no more than its `maximum_courant_number`
-##### ω̂₁. Adaptive implicit vertical advection limits the Courant number of one part of that transport
-##### to its `cfl`: the explicit fraction s of the vertical velocity. The rest is not limited:
-#####
-#####   - the horizontal mass fluxes, of the stage and of its correction;
-#####   - the vertical mass flux of the stage's correction Rᵢ = Σⱼ Wᵢⱼ Fⱼ, which the operator adds to the
-#####     explicit fraction as it is (`MassConsistentVelocity`): the part of the earlier stages, known
-#####     before the stage's own mass flux is formed, and Wᵢᵢ times the stage's own explicit mass flux.
-#####
-##### With those, a cell's outflow over the forward-Euler interval Δt / C can exceed what the
-##### reconstruction guarantees although the explicit fraction respects its `cfl`: rain falling at the
-##### limit, in air that the microphysics has set moving, then leaves a cell negative before any sink is
-##### budgeted. The explicit fraction is therefore sized so that, in every cell,
-#####
-#####     (1 + |Wᵢᵢ|) r cfl′ + λˣ + λʸ + λᴿ ≤ ω̂₁
-#####
-##### with λ the mass Courant numbers Δt/C |flux| / (ρ V) of the fluxes that are not limited, taken at
-##### the larger of a cell's two faces, and r = ρᶠ Δzᶠ / (ρᶜ Δzᶜ) what a face's velocity Courant number
-##### is as a mass Courant number of the cell. The smallest cfl′ over the grid replaces `cfl` where it is
-##### smaller, by lengthening the interval the explicit fraction is sized for, which the explicit and
-##### the implicit part read alike, so the two still sum to the whole velocity.
-#####
-##### Where the fluxes that are not limited exceed ω̂₁ alone nothing of the vertical velocity is left
-##### explicit, and the bound is not guaranteed.
-#####
-
-# The largest `cfl` that keeps the cell's summed mass Courant number within `ω̂₁` (see above).
-@inline function explicit_courant_allowance(i, j, k, grid, A, wᴬ, wᵢ, advection, ρ, U, τ, ω̂₁)
-    @inbounds ρV = ρ[i, j, k] * Vᶜᶜᶜ(i, j, k, grid)
-    λˣ = max(unlimited_mass_flux(i, j, k, grid, Val(:x), A, wᴬ, wᵢ, advection, ρ, U),
-             unlimited_mass_flux(i + 1, j, k, grid, Val(:x), A, wᴬ, wᵢ, advection, ρ, U))
-    λʸ = max(unlimited_mass_flux(i, j, k, grid, Val(:y), A, wᴬ, wᵢ, advection, ρ, U),
-             unlimited_mass_flux(i, j + 1, k, grid, Val(:y), A, wᴬ, wᵢ, advection, ρ, U))
-    λᴿ = max(unlimited_mass_flux(i, j, k, grid, Val(:z), A, wᴬ, wᵢ, advection, ρ, U),
-             unlimited_mass_flux(i, j, k + 1, grid, Val(:z), A, wᴬ, wᵢ, advection, ρ, U))
-    r = max(limited_mass_flux_per_courant(i, j, k, grid, ρ), limited_mass_flux_per_courant(i, j, k + 1, grid, ρ))
-    return (ω̂₁ * ρV - τ * (λˣ + λʸ + λᴿ)) / ((1 + abs(wᵢ)) * r)
-end
-
-# The magnitude of the mass flux through a face that the explicit fraction does not limit.
-@inline unlimited_mass_flux(i, j, k, grid, direction::Union{Val{:x}, Val{:y}}, A, wᴬ, wᵢ, advection, ρ, U) =
-    abs(wᴬ * earlier_mass_flux(i, j, k, A, direction) + (1 + wᵢ) * scalar_mass_flux(i, j, k, grid, direction, advection, ρ, U))
-
-@inline unlimited_mass_flux(i, j, k, grid, direction::Val{:z}, A, wᴬ, wᵢ, advection, ρ, U) =
-    abs(wᴬ * earlier_mass_flux(i, j, k, A, direction))
-
-@inline earlier_mass_flux(i, j, k, ::Nothing, ::Val) = false
-@inline earlier_mass_flux(i, j, k, A::NamedTuple, ::Val{:x}) = @inbounds A.u[i, j, k]
-@inline earlier_mass_flux(i, j, k, A::NamedTuple, ::Val{:y}) = @inbounds A.v[i, j, k]
-@inline earlier_mass_flux(i, j, k, A::NamedTuple, ::Val{:z}) = @inbounds A.w[i, j, k]
-
-# The mass a vertical velocity at unit Courant number of its face carries through it over the interval.
-@inline limited_mass_flux_per_courant(i, j, k, grid, ρ) =
-    Azᶜᶜᶠ(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ρ) * Δzᶜᶜᶠ(i, j, k, grid)
-
-# What stage i's correction holds of the earlier stages before the stage's own mass flux is added, and
-# its weight: nothing in stage 1, W₂₁ F₁ in stage 2 (`SecondStageCorrectionMassFlux`), the sum kept for
-# the stage after that (`combine_scalar_mass_fluxes!`).
-function earlier_correction_mass_fluxes(correction, i, FT)
-    i == 1 && return nothing, zero(FT), zero(FT)
-    (; weights, mass_fluxes) = correction
-    i == 2 && return mass_fluxes[1], convert(FT, weights[2, 1]), convert(FT, weights[2, 2])
-    return mass_fluxes[i - 2], one(FT), convert(FT, weights[i, i])
-end
-
-earlier_correction_mass_fluxes(::Nothing, i, FT) = nothing, zero(FT), zero(FT)
-
-function limit_explicit_scalar_transport!(correction, ts, model)
-    ts.tableau.strong_stability_coefficient > 0 || return nothing
-    grid = model.grid
-    FT = eltype(grid)
-    advection = model.advection
-    θ_scheme = field_advection_scheme(advection, thermodynamic_density_name(model.formulation))
-    τ = max(AtmosphereModels.stage_time_step(ts, model.clock), Oceananigans.Advection.adaptive_advection_timestep(ts, model.clock))
-    isfinite(τ) || return nothing
-
-    schemes = []
-    for name in scalar_prognostic_names(model)
-        scheme = field_advection_scheme(advection, name)
-        (scheme === advection.momentum || scheme === θ_scheme) && continue
-        limited = limited_vertical_scheme(scheme)
-        isnothing(limited) || any(s -> s === limited, schemes) || push!(schemes, limited)
-    end
-
-    isempty(schemes) && return nothing
-
-    ω̂₁ = convert(FT, minimum(scheme.bounds.maximum_courant_number for scheme in schemes))
-    A, wᴬ, wᵢ = earlier_correction_mass_fluxes(correction, ts.stage[], FT)
-    flux = scalar_mass_flux_arguments(model)
-    allowance = KernelFunctionOperation{Center, Center, Center}(explicit_courant_allowance, grid, A, wᴬ, wᵢ, flux.advection, flux.ρ, flux.U,
-                                                                 convert(FT, τ), ω̂₁)
-    cfl′ = minimum(allowance)
-
-    for scheme in schemes
-        cfl = OceananigansTimeSteppers.time_discretization(scheme).cfl
-        # No less than a millionth of the limit is left explicit: the interval stays finite
-        shortening = max(min(cfl′ / cfl, one(cfl′)), convert(FT, 1e-6))
-        OceananigansTimeSteppers.time_discretization(scheme).Δt[] = τ / shortening
-    end
-
-    return nothing
-end
-
-# The vertical scheme whose explicit fraction is limited for a bound: bounds-preserving and adaptively implicit.
-limited_vertical_scheme(scheme) = nothing
-limited_vertical_scheme(scheme::FluxFormAdvection) = limited_vertical_scheme(scheme.z)
-limited_vertical_scheme(scheme::BoundsPreservingAdaptiveImplicitWENO) = scheme
 
 combine_scalar_mass_fluxes!(::Nothing, ts, model) = nothing
 
@@ -1918,36 +1781,6 @@ function store_outer_step_state!(ts::MultirateInfinitesimalStep, model)
 end
 
 #####
-##### The seam budget of the acoustic loop on a Yin-Yang grid
-#####
-
-# Later stages start from, and are forced with, the states of earlier ones, so the state of every stage
-# gains back what its acoustic loop moved through the seam, over the interval dᵢ Δt of the stage. With
-# `PostLoopScalarTendencies` the callbacks at the `TendencyCallsite` run a second time in a stage, right
-# after its loop, when the perturbations, the mean velocities and the linearization are those of that loop
-# and the momentum is as the loop left it: that call corrects the state, from the budgets evaluated then
-# (`after`, see `acoustic_divergences`).
-#
-# TODO: with `PreLoopScalarTendencies` there is no call between a stage's loop and its scalar update, and
-# the loop's budget is not returned. With a `β` that is not diagonal the thermodynamic tendency is also
-# recombined apart from its fast part, whose seam budget the tendency correction then weights as slow.
-function AtmosphereModels.correct_acoustic_state!(ts::MultirateInfinitesimalStep, fixer, model, contents, budgets)
-    clock = model.clock
-    # The call before a stage's loop, in `update_state!`, announces the stage as the next one
-    callsite = (clock.iteration, ts.next_stage[])
-    after_loop = fixer.last_callsite[] == callsite && ts.next_stage[] == ts.stage[]
-    fixer.last_callsite[] = callsite
-    after_loop || return nothing
-
-    foreach(compute!, budgets.mean)
-    foreach(compute!, budgets.after)
-    interval = ts.tableau.d[ts.stage[]] * ts.current_Δt[]
-    AtmosphereModels.return_acoustic_seam_mass!(fixer, model, contents, budgets.mean, budgets.after, interval)
-
-    return nothing
-end
-
-#####
 ##### Time stepping
 #####
 
@@ -1962,7 +1795,7 @@ function OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt;
     s = length(d)
     tⁿ⁺¹ = next_time(model.clock, Δt)
 
-    @apply_regionally store_outer_step_state!(ts, model)
+    store_outer_step_state!(ts, model)
     store_step_start_state!(ts.step_start, model)
     freeze_linearization_state!(ts.substepper, model)
 
@@ -1978,7 +1811,7 @@ function OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt;
             update_stage_state!(model, callbacks, i)
             # After the update, so that the increments are those of the state it leaves,
             # with its negative-moisture correction (see `stage_increment_source`).
-            @apply_regionally store_stage_increment!(ts, model, i, Δt)
+            store_stage_increment!(ts, model, i, Δt)
             cache_transport_velocity!(model)
         end
     end

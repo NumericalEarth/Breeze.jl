@@ -7,7 +7,7 @@ const FlatHorizontalGrid = AbstractGrid{<:Any, <:Flat, <:Flat, <:Bounded}
 const SingleColumnMultirateModel =
     AtmosphereModel{<:AnelasticDynamics, <:Any, <:Any, <:MultirateInfinitesimalStep, <:FlatHorizontalGrid}
 
-AtmosphereModels.closure_prognostics_solved_last(::SingleColumnMultirateModel) = true
+AtmosphereModels.closure_prognostics_solved_first(::SingleColumnMultirateModel) = true
 
 function multirate_substepper(grid, ::AnelasticDynamics, prognostic_fields; kw...)
     grid isa FlatHorizontalGrid ||
@@ -54,31 +54,19 @@ function single_column_multirate_stage!(model, Δt, dᵢ)
     U⁰ = stage_start_state(ts, model)
     Gⁿ = ts.Gⁿ
     prognostic = prognostic_fields(model)
-    thermodynamic_name = thermodynamic_density_name(model.formulation)
 
     rounding = stage_rounding(ts, ts.stage[])
 
-    for (field_number, (name, u, u⁰, G)) in enumerate(zip(keys(prognostic), prognostic, U⁰, Gⁿ))
+    for (field_number, (u, u⁰, G)) in enumerate(zip(prognostic, U⁰, Gⁿ))
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
         launch_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, key)
-
-        skip_vertical_diffusion(model, name) && continue
-        name === thermodynamic_name && continue
-        AtmosphereModels.solved_after_thermodynamic_variable(model.closure, name) && continue
-
-        closure_before_implicit_solve!(model.closure_fields, model.closure, model, name)
-        implicit_stage_step!(model, name, u, Δt_stage)
     end
 
-    isnothing(ts.implicit_solver) || implicit_sedimentation_step!(model, Δt_stage, model.velocities)
-    closure_before_thermodynamic_solve!(model.closure_fields, model.closure, model, Δt_stage)
-    implicit_stage_step!(model, thermodynamic_name, prognostic[thermodynamic_name], Δt_stage)
-    for (name, u) in zip(keys(prognostic), prognostic)
-        AtmosphereModels.solved_after_thermodynamic_variable(model.closure, name) || continue
-        closure_before_implicit_solve!(model.closure_fields, model.closure, model, name)
-        implicit_stage_step!(model, name, u, Δt_stage)
-    end
-    closure_after_implicit_solves!(model.closure_fields, model.closure, model, Δt_stage)
+    # The solves of the stage in the order of every time stepper, the TKE first (`implicit_solves_with_closure_hooks!`)
+    solve!(names) = foreach(name -> implicit_stage_step!(model, name, prognostic[name], Δt_stage), names)
+    solved(name) = !skip_vertical_diffusion(model, name)
+    sediment!() = isnothing(ts.implicit_solver) || implicit_sedimentation_step!(model, Δt_stage, model.velocities)
+    implicit_solves_with_closure_hooks!(solve!, solved, sediment!, model, Δt_stage)
 
     compute_pressure_correction!(model, Δt_stage)
     make_pressure_correction!(model, Δt_stage)

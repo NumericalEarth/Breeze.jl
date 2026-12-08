@@ -128,14 +128,16 @@ end
     end
 end
 
-function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe))
+# `ρ` is the density of the stage's solves and conversions: the reference density of anelastic dynamics, the total
+# density at the start of the stage of compressible dynamics
+function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
+                             ρ = budget_column(model.dynamics.reference_state.density))
     grid = model.grid
     Nz = size(grid, 3)
     cf = model.closure_fields
     cl = cf.subgrid_cloud.cloud
     pre = cf.subgrid_cloud.presolve
     μ = model.microphysical_fields
-    ρ = budget_column(model.dynamics.reference_state.density)
     zᶜ = znodes(grid, Center()); zᶠ = znodes(grid, Face())
     Δzᶜ = diff(zᶠ); Δzᶠ = diff(zᶜ)
 
@@ -356,4 +358,81 @@ end
     scale = maximum(abs, ρ .* Pᵉ)
     @test Gᵉ(whole) .- Gᵉ(shoc) ≈ 0.9 .* ρ .* Pᵉ rtol=1e-10 atol=1e-12 * scale
     @test ĉᵖΠ .* (Gᶿ(shoc) .- Gᶿ(whole)) ≈ 0.9 .* ρ .* Pᵉ rtol=1e-10 atol=1e-12 * scale
+end
+
+#####
+##### The compressible split-explicit steppers: the TKE solved first, with the closure's hooks around the solves
+#####
+
+# The moist column of `moist_tke_column` on a 3-D grid with compressible dynamics, horizontally uniform, over the
+# discrete reference state (neutral, θ = 300 K), with a sheared wind, a moist layer and a TKE
+function compressible_moist_tke_column(; timestepper, path = :shoc_whole_shear, Nz = 24, H = 2400, FT = Float64,
+                                        closure = TKEBasedTurbulenceClosure(FT; minimum_tke = 4e-4, closure_paths[path]...))
+    grid = RectilinearGrid(CPU(), FT; size = (2, 2, Nz), x = (0, 200), y = (0, 200), z = (0, H),
+                           topology = (Periodic, Periodic, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5, standard_pressure = 1e5,
+                                    reference_potential_temperature = 300)
+    microphysics = PredictedParticlePropertiesMicrophysics(FT; negative_moisture_correction = nothing,
+                                                           precipitation_boundary_condition = ImpenetrableBoundaryCondition())
+    model = AtmosphereModel(grid; dynamics, microphysics, closure, timestepper)
+    reference = model.dynamics.reference_state
+    Rᵈ = Breeze.dry_air_gas_constant(model.thermodynamic_constants)
+    parent(model.dynamics.dry_density) .= parent(reference.density)
+    ρθ = Breeze.AtmosphereModels.thermodynamic_density(model.formulation)
+    parent(ρθ) .= parent(reference.pressure) ./ (Rᵈ .* parent(reference.exner_function))
+    ρ = interior(model.dynamics.dry_density)
+    z = reshape(collect(znodes(grid, Center())), 1, 1, :)
+    interior(model.moisture_density) .= ρ .* ifelse.(500 .< z .< 1100, FT(0.012), FT(0.006))
+    interior(model.momentum.ρu) .= ρ .* (-8.75 .+ 1.8e-3 .* max.(z .- 700, 0))
+    interior(Oceananigans.prognostic_fields(model).ρe) .= ρ .* 0.6 .* exp.(-z ./ 500)
+    Oceananigans.BoundaryConditions.fill_halo_regions!(Oceananigans.prognostic_fields(model))
+    Oceananigans.TimeSteppers.update_state!(model)
+    return model
+end
+
+# The stages of a step as a multirate infinitesimal step: its tableau, or that of Wicker–Skamarock RK3 (every stage
+# from Uⁿ, with the tendency of the stage before it)
+step_tableau(ts::MultirateInfinitesimalStep) = ts.tableau
+step_tableau(ts::AcousticRungeKutta3) = (; d = [ts.β₁, ts.β₂, ts.β₃], β = [ts.β₁ 0 0; 0 ts.β₂ 0; 0 0 ts.β₃])
+
+@testset "TKE energy budget per stage of the compressible $timestepper (TKE solved first)" for
+        timestepper in (:MultirateInfinitesimalStep, :AcousticRungeKutta3)
+    model = compressible_moist_tke_column(; timestepper)
+    @test Breeze.AtmosphereModels.closure_prognostics_solved_first(model)
+    @test Breeze.TurbulenceClosures.tke_solved_first(model.closure_fields.subgrid_cloud, model.closure, model)
+    Δt = 2
+    (; d, β) = step_tableau(model.timestepper)
+    s = length(d)
+    storage = Breeze.AtmosphereModels.closure_stage_storage(model.timestepper)
+    @test !isnothing(storage)
+    Δzᶜ = diff(znodes(model.grid, Face()))
+    density() = budget_column(Breeze.AtmosphereModels.total_density(model.dynamics))
+    time_step!(model, Δt) # the first step's preparation runs `update_state!` once more
+    for n in 1:2
+        ρ = density()   # the density of the solves of the first stage
+        stages = []
+        recorder = StageRecorder(model -> begin
+            i = length(stages) + 1
+            # At the callsite the scalars are specific (as in the single-column multirate test): ρe = e ρ
+            b = stage_energy_budget(model, d[i] * Δt; ρe = budget_column(model.tracers.ρe) .* density(), ρ)
+            exchange = d[i] * Δt * sum(ρ .* Δzᶜ .* budget_column(storage.recombined_exchange))
+            push!(stages, merge(b, (; exchange)))
+            ρ = density()
+        end)
+        time_step!(model, Δt; callbacks = [recorder])
+        @test length(stages) == s
+        cl = model.closure_fields.subgrid_cloud.cloud
+        @test all(==(d[s] * Δt), Array(interior(cl.stage_time_step)))   # the hooks ran, with the stage's interval
+        fields = Oceananigans.prognostic_fields(model)
+        @test all(name -> all(isfinite, interior(fields[name])), keys(fields))
+        # Vapor and cloud liquid take the closure's diffusivity in the scalars' solves, which run in 3-D too
+        diffusivities = model.closure_fields.tupled_tracer_diffusivities
+        @test diffusivities.ρqᵛ === model.closure_fields.Kᶜ && maximum(interior(model.closure_fields.Kᶜ)) > 0
+        for (i, b) in enumerate(stages)
+            sscale = abs(b.Δρe) + abs(b.solved) + abs(b.dissipated) + abs(b.exchange)
+            @test b.Δρe ≈ b.solved + b.exchange - b.dissipated + b.shortfall + b.combination rtol=1e-9 atol=1e-11 * sscale
+            recombined = Δt * sum(β[i, j] * (stages[j].stage_state_rate - stages[j].given_rate) for j in 1:i)
+            @test b.exchange ≈ recombined rtol=1e-8 atol=1e-13 * sscale
+        end
+    end
 end

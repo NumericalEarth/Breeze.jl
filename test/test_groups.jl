@@ -14,6 +14,7 @@ const TEST_GROUPS = Dict(
         "balance_adiabatically",
         "boundary_conditions",
         "bulk_flux_gustiness",
+        "closure_implicit_coefficients",
         "closure_kernel_arguments",
         "cloud_microphysics_2M",
         "diagnostics",
@@ -29,6 +30,7 @@ const TEST_GROUPS = Dict(
         "mean_solar_zenith_angle",
         "microphysics_relaxation",
         "moist_static_stability",
+        "multi_region_atmosphere_model",
         "number_concentration",
         "numerical_radiation_column_round_trip",
         "open_boundary_momentum",
@@ -51,6 +53,7 @@ const TEST_GROUPS = Dict(
         "tke_closure_configurations",
         "unit_tests",
         "utils",
+        "yin_yang_atmosphere_model",
     ],
     "2" => [
         "acoustic_substepping_components",
@@ -81,6 +84,7 @@ const TEST_GROUPS = Dict(
         "p3_subgrid_microphysics",
         "p3_subgrid_supersaturation",
         "per_column_coefficients",
+        "per_column_p3_coefficients",
         "piecewise_linear_stretching",
         "post_loop_scalar_tendencies",
         "predicted_particle_properties_integrals",
@@ -93,6 +97,8 @@ const TEST_GROUPS = Dict(
         "terrain_following_split_explicit",
         "tke_closure",
         "tke_physics",
+        "yin_yang_seam_fluxes",
+        "yin_yang_tke_closure",
     ],
     "3" => [
         "acoustic_substepping_open_boundaries",
@@ -150,11 +156,12 @@ const TEST_GROUPS = Dict(
         "turbulence_closures",
         "vertical_diffusion",
         "wall_fluxes",
+        "yin_yang_conservation",
     ],
 )
 
 # The files that are not tests: the setup of other tests, and the MPI scripts launched by `distributed/`.
-const NOT_TEST_FILES = ("setup", "reactant/weno_compilation_setup", "reactant/microphysics_compilation_setup")
+const NOT_TEST_FILES = ("setup", "per_column_setup", "reactant/weno_compilation_setup", "reactant/microphysics_compilation_setup")
 is_test_file(name) = !(name in NOT_TEST_FILES) && !startswith(name, "mpi/")
 
 # The names of the test files under `dir`, as `ParallelTestRunner.find_tests` names them.

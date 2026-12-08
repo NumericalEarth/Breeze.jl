@@ -16,7 +16,7 @@ using Oceananigans.TimeSteppers:
 
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 
-using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, SlowDynamics, microphysics_model_update!, end_of_microphysics_update!,
+using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, SlowDynamics, microphysics_model_update!,
                                 compute_closure_tendencies!, refreshes_state_after_update, invalid_time_step,
                                 continuity_density, thermodynamic_density
 
@@ -32,7 +32,7 @@ using Breeze.CompressibleEquations:
     prepare_acoustic_cache!,
     freeze_linearization_state!,
     seed_time_averaged_velocities!,
-    horizontal_theta_flux_divergence
+    div_xy_ρUθ
 
 # Outer time steppers that drive the acoustic substep loop. Subtypes carry `U⁰`, `Gⁿ`,
 # `implicit_solver` and `substepper`.
@@ -75,8 +75,10 @@ Fields
 - `scalar_tendencies`: when the moisture and tracer tendencies are built,
   `PreLoopScalarTendencies` (between stages, the default) or
   `PostLoopScalarTendencies` (after each stage's own acoustic loop).
+- `closure_storage`: what a turbulence closure keeps from stage to stage for its energy budget
+  (see `StageRecombination`); `nothing` otherwise.
 """
-struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST} <: AcousticTimeStepper
+struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CS} <: AcousticTimeStepper
     β₁ :: FT
     β₂ :: FT
     β₃ :: FT
@@ -86,6 +88,7 @@ struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST} <: AcousticTimeStepper
     substepper :: AS
     rounding :: R
     scalar_tendencies :: ST
+    closure_storage :: CS
 end
 
 AtmosphereModels.stage_abscissae(ts::AcousticRungeKutta3) = (ts.β₁, ts.β₂)
@@ -141,10 +144,46 @@ function AcousticRungeKutta3(grid, prognostic_fields;
     substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state)
     AS = typeof(substepper)
 
-    return AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST}(β₁, β₂, β₃, U⁰, Gⁿ,
-                                                          implicit_solver, substepper, rounding,
-                                                          scalar_tendencies)
+    return AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, Nothing}(β₁, β₂, β₃, U⁰, Gⁿ,
+                                                                   implicit_solver, substepper, rounding,
+                                                                   scalar_tendencies, nothing)
 end
+
+# Every Wicker–Skamarock stage starts from Uⁿ: as a multirate infinitesimal step, stage i recombines
+# the state Uⁿ alone and the slow tendency of the stage before it alone, Yᵢ = Uⁿ + βᵢ Δt S(Yᵢ₋₁).
+function AtmosphereModels.materialize_closure_stage_storage(ts::AcousticRungeKutta3, closure_fields, closure, grid)
+    storage = build_closure_stage_storage(closure_fields, closure, grid, 3)
+    return AcousticRungeKutta3(ts.β₁, ts.β₂, ts.β₃, ts.U⁰, ts.Gⁿ, ts.implicit_solver, ts.substepper, ts.rounding,
+                               ts.scalar_tendencies, storage)
+end
+
+AtmosphereModels.closure_stage_storage(ts::AcousticRungeKutta3) = ts.closure_storage
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The [`StageRecombination`](@ref Breeze.AtmosphereModels.StageRecombination) of the Wicker–Skamarock
+stage of fraction `β`: the state Uⁿ alone (weight 1) and the slow tendency of the stage before it alone.
+"""
+function wicker_skamarock_recombination(ts::AcousticRungeKutta3, β)
+    i = β == ts.β₁ ? 1 : β == ts.β₂ ? 2 : 3
+    FT = typeof(ts.β₁)
+    state_weights = ntuple(j -> ifelse(j == 1, one(FT), zero(FT)), i)
+    tendency_weights = ntuple(j -> ifelse(j == i, one(FT), zero(FT)), i)
+    return StageRecombination(i, 3, state_weights, tendency_weights, ts.U⁰, ts.closure_storage)
+end
+
+# Before the stage's forcing is assembled, with the momentum of the state the stage starts from in the
+# prognostic fields and the closure's conversions those of that state (see `closure_before_stage_combination!`).
+closure_before_acoustic_stage!(ts::AcousticRungeKutta3, model, Δt_stage, β) =
+    closure_before_stage_combination!(model.closure_fields, model.closure, model, Δt_stage,
+                                      wicker_skamarock_recombination(ts, β))
+
+# The stage solves the closure's prognostics first, then momentum and the scalars, the thermodynamic variable
+# last (`acoustic_stage_implicit_solves!`), as every time stepper does
+AtmosphereModels.closure_prognostics_solved_first(::AtmosphereModel{<:CompressibleDynamics, <:Any, <:Any, <:AcousticTimeStepper}) = true
+
+@regional AcousticRungeKutta3
 
 # The substepper every `AcousticTimeStepper` drives, built from the model's prognostic fields.
 build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state = false) =
@@ -153,8 +192,6 @@ build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_sta
                        prognostic_momentum = (ρu = prognostic_fields.ρu,
                                               ρv = prognostic_fields.ρv,
                                               ρw = prognostic_fields.ρw))
-
-@regional AcousticRungeKutta3
 
 #####
 ##### Adaptive-implicit vertical advection split time step
@@ -232,9 +269,10 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # about the RK stage-entry state). Add the boundary flux and closure tendencies to them.
     # With `PostLoopScalarTendencies`, `update_state!` built no scalar tendencies: zero them
     # first, so the boundary flux and closure sources are what the post-loop build adds to.
-    prepare_scalar_tendencies!(ts.scalar_tendencies, model)
+    @noinline prepare_scalar_tendencies!(ts.scalar_tendencies, model)
     @noinline compute_flux_bc_tendencies!(model)
     @noinline compute_closure_tendencies!(model)
+    @noinline closure_before_acoustic_stage!(ts, model, kernel_time_step(model.grid.architecture, model.grid, β * Δt), β)
 
     # Base-state part of the IMEX vertical-advection split's implicit half (a no-op unless
     # the thermodynamic scheme is adaptive-implicit); the perturbation part is solved per
@@ -245,7 +283,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # start state (a no-op for Wicker–Skamarock RK3, whose stages all start from Uⁿ and apply
     # only the latest tendency). With `PostLoopScalarTendencies` the scalars are assembled after
     # the loop, from their post-loop tendencies.
-    assemble_stage_forcing!(ts, model, Δt)
+    @noinline assemble_stage_forcing!(ts, model, Δt)
 
     # Linearized acoustic substep loop: Nτ substeps of size Δτ = Δt/N.
     θ_advection = field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation))
@@ -254,20 +292,16 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # With `PostLoopScalarTendencies`, build the scalar tendencies now, with the transport
     # velocity this loop just averaged, and assemble the scalars' stage forcing from them
     # (see acoustic_substep_helpers.jl).
-    compute_post_loop_scalar_tendencies!(ts.scalar_tendencies, model, Δt, callbacks)
+    @noinline compute_post_loop_scalar_tendencies!(ts.scalar_tendencies, model, Δt, callbacks)
 
-    # Update remaining scalars (tracers) using WS-RK3, their implicit solves included. It runs
-    # before the post-loop solves because it ends by moving the condensate content of the mass
-    # the tracers' solves sedimented, which then takes the thermodynamic variable's post-loop
-    # closure diffusion; that variable's implicit vertical transport was already applied inside
-    # the substep loop (see `implicit_sedimentation_step!`).
-    @noinline scalar_stage_update!(model, β * Δt, rounding)
+    # The explicit update of the remaining scalars (tracers), which the acoustic loop does not advance
+    @noinline scalar_rk3_substep!(model, β * Δt, rounding)
 
-    # Vertically-implicit solve for the acoustic prognostics (momentum and the thermodynamic
-    # variable) over the stage interval β Δt: the implicit remainder of adaptive implicit
-    # vertical advection combined with vertically-implicit closure diffusion. A no-op when
-    # the timestepper has no implicit solver.
-    @noinline implicit_substep!(model, β * Δt)
+    # The vertically implicit solves of the stage over β Δt, the closure's prognostics first and the
+    # thermodynamic variable last, with the closure's hooks around them: the implicit remainder of
+    # adaptive implicit vertical advection combined with vertically-implicit closure diffusion. A no-op
+    # when the timestepper has no implicit solver.
+    @noinline acoustic_stage_implicit_solves!(model, β * Δt)
 
     return nothing
 end
@@ -363,7 +397,7 @@ function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, �
     tick_stage!(model.clock, β₁ * Δt)
     update_state!(model, callbacks; compute_tendencies = true)
     # Freeze the transport velocity the scalar tendencies were just built with; the next
-    # stage's acoustic loop overwrites the live field before `scalar_substep!` reads it.
+    # stage's acoustic loop overwrites the live field before `stage_scalar_implicit_steps!` reads it.
     # (With `PostLoopScalarTendencies` the stage refreezes it after its own loop.)
     cache_transport_velocity!(model)
 
@@ -406,7 +440,6 @@ function complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
     # Apply the operator-split microphysics update exactly once per step, on the post-RK
     # state just refreshed by `update_state!`. A no-op for tendency-interface schemes.
     microphysics_model_update!(model.microphysics, model)
-    end_of_microphysics_update!(model.dynamics, model)
 
     # After the step's last tendency build, which is the one inside the microphysics update for a
     # scheme that refreshes the state itself (`refreshes_state_after_update`): the transport density
@@ -456,7 +489,7 @@ skip_pre_microphysics_tendencies(microphysics, Δt, callbacks) =
 ##### content fluxes with the mass fluxes the tracer tendencies apply.
 #####
 ##### The implicit remainder of a scalar update must split the SAME velocity
-##### its explicit fraction was scaled by, so `scalar_substep!` reads a frozen
+##### its explicit fraction was scaled by, so `stage_scalar_implicit_steps!` reads a frozen
 ##### copy (`cache_transport_velocity!`) instead of this live field — by then
 ##### the stage's own acoustic loop has already rebuilt it. At outer-step start
 ##### `freeze_linearization_state!` seeds the live field with `model.velocities`
@@ -490,6 +523,27 @@ AtmosphereModels.scalar_tendencies_in_update_state(ts::AcousticTimeStepper) =
     scalar_tendencies_in_update_state(ts.scalar_tendencies)
 AtmosphereModels.thermodynamic_transport_velocities(model::CompressibleAcousticModel) = slow_thermodynamic_velocities(model)
 
+# The acoustic loop moves the dry density with the momentum perturbation (ρu)′ of its substeps and the
+# thermodynamic density with θᴸ (ρu)′, where θᴸ is θ at the entry of the stage. Its transport velocity
+# ⟨u⟩ = (ρuᴸ + ⟨(ρu)′⟩) / ℑ(ρᴸ) averages the perturbation over the stage, so the seam budget of the
+# loop's fluxes is that of the flux of the mean momentum ⟨u⟩ ℑ(ρᴸ), with ρᴸ = ρᵈ − ρ′ the density the
+# stage started from, less that of the flux of the momentum ρuᴸ at the entry of the stage.
+function AtmosphereModels.acoustic_divergences(model::CompressibleAcousticModel)
+    substepper = model.timestepper.substepper
+    ρᵈ = continuity_density(model.dynamics)
+    ρθ = thermodynamic_density(model.formulation)
+    ρᴸ = ρᵈ - substepper.density_perturbation
+    mean_ρu = substepper.time_averaged_velocities.u * ρᴸ
+    mean_ρv = substepper.time_averaged_velocities.v * ρᴸ
+    entry = acoustic_flux_divergences(model.grid, ρθ / ρᵈ, model.momentum.ρu, model.momentum.ρv)
+    mean = acoustic_flux_divergences(model.grid, substepper.linearization_potential_temperature, mean_ρu, mean_ρv)
+    return (; entry, mean)
+end
+
+acoustic_flux_divergences(grid, θ, ρu, ρv) =
+    (KernelFunctionOperation{Center, Center, Center}(div_xyᶜᶜᶜ, grid, ρu, ρv),
+     KernelFunctionOperation{Center, Center, Center}(div_xy_ρUθ, grid, θ, ρu, ρv))
+
 # The loop's pressure ramps with the moisture tendencies in the tendency storage, or, when they
 # are built after the loop, with those the stage before built (see `PostLoopScalarTendencies`).
 CompressibleEquations.moisture_forcing(ts::AcousticRungeKutta3, model, name) =
@@ -505,41 +559,6 @@ const SplitExplicitCompressibleDynamics = CompressibleDynamics{<:SplitExplicitTi
 
 AtmosphereModels.adiabatic_twin_timestepper(::AcousticRungeKutta3, ::SplitExplicitCompressibleDynamics) =
     :AcousticRungeKutta3, NamedTuple()
-
-# The seam budgets of the acoustic loop on a Yin-Yang grid (see `ConservationFixer`). The loop moves the dry
-# density with the momentum perturbation (ρu)′ of its substeps and the thermodynamic density with θᴸ (ρu)′.
-# Its transport velocity ⟨u⟩ = (ρuᴸ + ⟨(ρu)′⟩) / ℑ(ρᴸ) averages the perturbation over the stage, so the seam
-# budget of the loop's fluxes is that of the flux of the mean momentum ⟨u⟩ ℑ(ρᴸ), with ρᴸ = ρᵈ − ρ′ the
-# density the stage was entered with, less that of the flux of the momentum ρuᴸ it was entered with.
-#
-# θᴸ is the potential temperature the loop linearizes about. The substepper caches it with the sensitivity Λᴴ
-# of the pressure to the moisture content added, whose flux the end of a stage takes off the thermodynamic
-# density again (`remove_moisture_content!`), so Λᴴ is taken off here. It is exactly zero without moisture.
-#
-# `entry` is evaluated before the loop, from the state the stage is entered with: Wicker–Skamarock stages
-# refresh θᴸ to that state, whose potential temperature is ρθ / ρᵈ. `after` evaluates the same budget once
-# the loop has run, from the recovered state less the perturbations the loop left, with the θᴸ it used: a
-# multirate infinitesimal step keeps the θᴸ of the start of the step, which the callsite before the first
-# stage does not hold yet.
-function AtmosphereModels.acoustic_divergences(model::CompressibleAcousticModel)
-    substepper = model.timestepper.substepper
-    ρᵈ = continuity_density(model.dynamics)
-    ρθ = thermodynamic_density(model.formulation)
-    ρᴸ = ρᵈ - substepper.density_perturbation
-    θᴸ = substepper.linearization_potential_temperature - substepper.fixed_composition_sensitivity
-    ρuᴸ = model.momentum.ρu - substepper.momentum_perturbation.u
-    ρvᴸ = model.momentum.ρv - substepper.momentum_perturbation.v
-    mean_ρu = substepper.time_averaged_velocities.u * ρᴸ
-    mean_ρv = substepper.time_averaged_velocities.v * ρᴸ
-    entry = acoustic_flux_divergences(model.grid, ρθ / ρᵈ, model.momentum.ρu, model.momentum.ρv)
-    after = acoustic_flux_divergences(model.grid, θᴸ, ρuᴸ, ρvᴸ)
-    mean = acoustic_flux_divergences(model.grid, θᴸ, mean_ρu, mean_ρv)
-    return (; entry, after, mean)
-end
-
-acoustic_flux_divergences(grid, θ, ρu, ρv) =
-    (KernelFunctionOperation{Center, Center, Center}(div_xyᶜᶜᶜ, grid, ρu, ρv),
-     KernelFunctionOperation{Center, Center, Center}(horizontal_theta_flux_divergence, grid, θ, ρu, ρv))
 
 Oceananigans.prognostic_state(timestepper::AcousticTimeStepper) =
     (substepper = Oceananigans.prognostic_state(timestepper.substepper),)

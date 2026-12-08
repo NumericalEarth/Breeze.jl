@@ -297,7 +297,7 @@ function gravity_wave_seam_budgets(substepper::GravityWaveSubstepper, pˢ⁰, mo
     specific = merge(NamedTuple{(θ_name,)}((substepper.linearization.θ,)), substepper.specific_scalars)
 
     flux_divergences = map(specific) do cᴸ
-        KernelFunctionOperation{Center, Center, Center}(horizontal_div_ρUc, grid, substepper.advection, ρᴸ, (; u, v), cᴸ)
+        KernelFunctionOperation{Center, Center, Center}(div_xy_ρUc, grid, substepper.advection, ρᴸ, (; u, v), cᴸ)
     end
 
     return seam_budgets(model, ρᴸ, pˢ⁰, (; u, v), specific, flux_divergences)

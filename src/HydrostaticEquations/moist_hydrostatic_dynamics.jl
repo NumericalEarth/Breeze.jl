@@ -637,7 +637,7 @@ AtmosphereModels.fill_auxiliary_thermodynamic_halos!(::MoistHydrostaticModel) = 
 
 # The halos of the prognostic velocities are filled with those of the other prognostic variables,
 # at the start of `update_state!`. On a distributed grid that fill may not be complete yet.
-function AtmosphereModels.compute_velocities!(model::MoistHydrostaticModel)
+function AtmosphereModels.compute_velocities!(model::MoistHydrostaticModel; kw...)
     model.grid.architecture isa Distributed &&
         fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
     return nothing

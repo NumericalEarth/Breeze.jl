@@ -129,7 +129,8 @@ end
             @test size(column_grid) == (1, 1, size(grid, 3))
             @test znodes(column_grid, Center()) == znodes(getregion(grid, 1), Center())
 
-            model = AtmosphereModel(grid; dynamics, advection = WENO(order=5), forcing = held_suarez_forcings())
+            forcing = (; E = TemperatureForcing((λ, φ, z, t) -> -2 / 86400 * cosd(φ)))
+            model = AtmosphereModel(grid; dynamics, advection = WENO(order=5), forcing)
             @test size(model.dynamics.reference_state.pressure) == (1, 1, size(grid, 3))
 
             @test_throws ArgumentError AtmosphereModel(ImmersedBoundaryGrid(grid, GridFittedBottom((λ, φ) -> -1)))

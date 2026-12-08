@@ -175,7 +175,10 @@ end
 ##### Materialization: build the horizontal average of the specific field
 #####
 
-horizontally_averaged(specific_field, grid) = Average(specific_field, dims=(1, 2)) |> Field
+# The average is allocated here and first computed by `compute_forcing!`, at the first state update.
+# Computed here, it would be an eager reduction during model construction, which on `ReactantState`
+# indexes the array element by element outside any compiled program and errors.
+horizontally_averaged(specific_field, grid) = Field(Average(specific_field, dims=(1, 2)); compute=false)
 horizontally_averaged(specific_field, ::AbstractGrid{<:Any, <:Flat, <:Flat}) = specific_field
 
 function AtmosphereModels.materialize_atmosphere_model_forcing(forcing::SubsidenceForcing,

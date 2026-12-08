@@ -425,7 +425,7 @@ AtmosphereModels.transport_velocities(model::HydrostaticModel) =
                                     model.dynamics.vertical_mass_flux)
 
 # The horizontal velocities are prognostic: only their halos need filling
-function AtmosphereModels.compute_velocities!(model::HydrostaticModel)
+function AtmosphereModels.compute_velocities!(model::HydrostaticModel; kw...)
     fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
     return nothing
 end

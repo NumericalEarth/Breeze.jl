@@ -29,6 +29,7 @@ using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Field, CenterField, XFaceField, YFaceField, ZFaceField, architecture, location
 using Oceananigans.Models: boundary_condition_args
+using Oceananigans.MultiRegion: MultiRegionField, MultiRegionGrids, YinYangGridOfSomeKind
 using Oceananigans: fields
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
@@ -48,10 +49,9 @@ using Oceananigans.Operators:
     Axᶠᶜᶜ, Ayᶜᶠᶜ, V⁻¹ᶜᶜᶜ
 
 using Oceananigans.Utils: launch!
-using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver, PolarValue
+using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU
-using Oceananigans.MultiRegion: MultiRegionGrids, YinYangGridOfSomeKind
 using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_node,
                           topology,
                           minimum_xspacing, minimum_yspacing, minimum_zspacing
@@ -94,10 +94,10 @@ Fields:
 - `vertical_solver`: factorized `BatchedTridiagonalSolver` of the implicit (ρw)′ update, factored once
   per stage (`factor_vertical_solver!`) so that each substep solves by substitution.
 - `vertical_velocity_cache`, `density_cache`: the stage-entry predictor velocity and the dry
-  density that weights it, frozen for `implicit_substep!` (see `cache_advecting_state!`); `nothing` without
+  density that weights it, frozen for `dynamical_implicit_steps!` (see `cache_advecting_state!`); `nothing` without
   adaptive-implicit advection.
 - `time_averaged_vertical_velocity_cache`: the acoustic-mean transport velocity the moisture and
-  tracer tendencies were built with, frozen for `scalar_substep!` and for the thermodynamic
+  tracer tendencies were built with, frozen for `stage_scalar_implicit_steps!` and for the thermodynamic
   tendency's condensate sedimentation term (see `cache_transport_velocity!`).
 - `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
@@ -203,9 +203,9 @@ fill_substep_halos!(fields, grid::AbstractGrid) = fill_architecture_halos!(field
 fill_architecture_halos!(fields, ::Union{CPU, GPU}) = nothing
 fill_architecture_halos!(fields, arch) = fill_halo_regions!(fields)
 
-# The regions of a multi-region grid are connected like the ranks of a distributed one: the topology-aware
-# operators read the halos of a `Connected` side. A horizontal vector is passed as the pair of its
-# components, which a connected multi-region grid rotates across regions.
+# The regions of a multi-region grid are connected through their halos, which the kernels read
+# like those of distributed ranks. Horizontal momentum is filled as a pair, `(ρu′, ρv′)`, since a
+# Yin-Yang grid rotates it across panels.
 fill_substep_halos!(fields, grid::MultiRegionGrids) = fill_halo_regions!(fields)
 
 # TODO: delete this block once Oceananigans' topology-aware operators dispatch on every `AbstractGrid`
@@ -382,8 +382,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     slow_vertical_momentum_tendency = ZFaceField(grid)
     vertical_solver_source_term = ZFaceField(grid) # RHS stays FT, like the (ρw)′ solve target
 
-    # Factored once per stage; the substeps solve by substitution. The column solver is sized by the
-    # region it solves on, so one is built per region.
+    # Factored once per stage; the substeps solve by substitution. The column solvers are sized by the
+    # region they solve on, so one is built per region.
     vertical_solver = construct_regionally(acoustic_vertical_solver, grid)
 
     vertical_velocity_cache = cache_advecting_state ? ZFaceField(grid) : nothing
@@ -427,7 +427,7 @@ seam_face_velocity_storage(grid) = nothing
 seam_face_velocity_storage(grid::YinYangGridOfSomeKind) = (u = Field{Nothing, Center, Center}(grid),
                                                            v = Field{Center, Nothing, Center}(grid))
 
-# The tridiagonal Schur solver for (ρw)′ on `grid` (a single region)
+# The factorized tridiagonal Schur solver for (ρw)′ on `grid` (a single region).
 acoustic_vertical_solver(grid) =
     BatchedTridiagonalSolver(grid;
                              lower_diagonal = AcousticTridiagLower(),
@@ -908,22 +908,11 @@ end
 # `finalize_time_averaged_velocity!` normalizes it (see Section 10).
 function remove_moisture_content!(substepper::AcousticSubstepper, model, U⁰, Δτ)
     grid = model.grid
-
-    # The divergence reads the horizontal sums across the east and north faces of each cell, which
-    # the substeps accumulate in the interior only: exchange them on distributed grids.
-    M = substepper.time_averaged_velocities
-    fill_substep_halos!((M.u, M.v), model)
-
-    @apply_regionally launch_remove_moisture_content!(substepper, model, U⁰, Δτ)
-    return nothing
-end
-
-function launch_remove_moisture_content!(substepper, model, U⁰, Δτ)
-    grid = model.grid
-    launch!(architecture(grid), grid, :xyz, _remove_moisture_content!,
-            substepper.density_potential_temperature_perturbation,
-            substepper.stage_end_moisture_content,
-            fast_content_arguments(substepper, model, U⁰)..., Δτ, 1 - substepper.forward_weight)
+    fill_integrated_momentum_halos!(substepper, model)
+    @apply_regionally launch!(architecture(grid), grid, :xyz, _remove_moisture_content!,
+                              substepper.density_potential_temperature_perturbation,
+                              substepper.stage_end_moisture_content,
+                              fast_content_arguments(substepper, model, U⁰)..., Δτ, 1 - substepper.forward_weight)
     return nothing
 end
 
@@ -984,8 +973,7 @@ function compute_transport_density_tendency!(substepper::AcousticSubstepper, mod
     grid = model.grid
     @apply_regionally launch!(architecture(grid), grid, :xyz, _compute_transport_density_tendency!,
                               substepper.transport_density_tendency, grid,
-                              ρᵈ, model.dynamics.total_density,
-                              velocities.u, velocities.v, velocities.w)
+                              ρᵈ, model.dynamics.total_density, velocities.u, velocities.v, velocities.w)
     return nothing
 end
 
@@ -1793,10 +1781,7 @@ step_start_force_state(grid, substepper) = (pressure = CenterField(grid),
                                             condensate_mass_fraction = CenterField(grid),
                                             pressure_remainder = substepper.scaled_thermodynamic_tendency)
 
-store_step_start_force_state!(step_start, model) =
-    @apply_regionally launch_step_start_force_state!(step_start, model)
-
-function launch_step_start_force_state!(step_start, model)
+function store_step_start_force_state!(step_start, model)
     grid = model.grid
     parent(step_start.pressure) .= parent(model.dynamics.pressure)
     parent(step_start.total_moisture_density) .= parent(model.dynamics.total_density) .- parent(model.dynamics.dry_density)
@@ -1820,12 +1805,6 @@ end
 # state relative to the stage-entry state, and ς = 1 where microphysics does not adjust the moisture
 # partition. The substepper's cached pressure coefficient must be the one frozen at the outer-step start.
 function compute_pressure_remainder!(step_start, substepper, model, Uⁿ)
-    @apply_regionally launch_pressure_remainder!(step_start, substepper, model, Uⁿ)
-    fill_halo_regions!(step_start.pressure_remainder)
-    return nothing
-end
-
-function launch_pressure_remainder!(step_start, substepper, model, Uⁿ)
     grid = model.grid
     state, _ = moisture_content_arguments(substepper, model, Uⁿ)
     moisture_name = moisture_prognostic_name(model.microphysics)
@@ -1837,6 +1816,7 @@ function launch_pressure_remainder!(step_start, substepper, model, Uⁿ)
             Uⁿ[ρᵡ_name], thermodynamic_density(model.formulation),
             Uⁿ.ρᵈ, Uⁿ[moisture_name], values(Uⁿ[condensate_names]),
             model.moisture_density, values(model.microphysical_fields[condensate_names]))
+    fill_halo_regions!(step_start.pressure_remainder)
     return nothing
 end
 
@@ -2022,15 +2002,12 @@ function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
 end
 
 # Apply the last substep's fused divergence damping and, for `SymmetricSubsteps`, the half substep
-# of the momentum that closes the stage; exchange the halos of (ρu)′, (ρv)′ on distributed grids, and
-# enforce impenetrability, as the loop does after its explicit horizontal step.
+# of the momentum that closes the stage; exchange the halos of (ρu)′, (ρv)′ on distributed and
+# multi-region grids, and enforce impenetrability, as the loop does after its explicit horizontal step.
 function finish_horizontal_momentum_perturbations!(model, substepper, stage)
-    grid = model.grid
-    form = horizontal_substep_form(model.timestepper)
-    model = regional_substep_view(model)
-    close_horizontal_momentum_substeps!(form, substepper, model, stage.Δτ)
+    close_horizontal_momentum_substeps!(horizontal_substep_form(model.timestepper), substepper, model, stage.Δτ)
     fill_substep_halos!((substepper.momentum_perturbation.u, substepper.momentum_perturbation.v), model)
-    @apply_regionally enforce_wall_impenetrability!(substepper, model, grid, architecture(grid))
+    @apply_regionally enforce_wall_impenetrability!(substepper, regional_substep_view(model))
     return nothing
 end
 
@@ -2038,11 +2015,9 @@ close_horizontal_momentum_substeps!(::ForwardBackwardSubsteps, substepper, model
     apply_divergence_damping!(fused_divergence_damping(substepper.damping), substepper, model.grid, Δτ,
                               model.thermodynamic_constants)
 
-function close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ)
-    damping = fused_divergence_damping(substepper.damping)
-    @apply_regionally explicit_horizontal_step!(damping, substepper, model, Δτ, Δτ / 2)
-    return nothing
-end
+close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ) =
+    @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper,
+                                                regional_substep_view(model), Δτ, Δτ / 2)
 
 # Build per-column predictors `ρ′★`, `ρθ′★` (cell centers) AND
 # the explicit RHS for the tridiagonal `(ρw)′ᵐ⁺` solve at z-faces.
@@ -2063,7 +2038,7 @@ end
 
         V⁻¹ = V⁻¹ᶜᶜᶜ(i, j, k, grid)
         ∇ʰ_M  = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶜᶜ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, Ay_qᶜᶠᶜ, ρv′))
-        ∇ʰ_θM = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, θFˣ, θᴸ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, θFʸ, θᴸ, ρv′))
+        ∇ʰ_θM = div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′)
 
         ρ′★[i, j, k] = ρ′[i, j, k] +
             Δτ * (Gˢρ[i, j, k] - ∇ʰ_M) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, Fʷ, dynamics, ρu′, ρv′, ρw′)
@@ -2111,6 +2086,10 @@ end
 # divergence of the perturbation θ-flux.
 @inline θFˣ(i, j, k, grid, θᴸ, ρu′) = @inbounds Axᶠᶜᶜ(i, j, k, grid) * ℑxᶠᵃᵃ(i, j, k, grid, θᴸ) * ρu′[i, j, k]
 @inline θFʸ(i, j, k, grid, θᴸ, ρv′) = @inbounds Ayᶜᶠᶜ(i, j, k, grid) * ℑyᵃᶠᵃ(i, j, k, grid, θᴸ) * ρv′[i, j, k]
+
+# ∇ʰ·(θᴸ (ρ𝐮)′), the horizontal divergence of the Θ flux
+@inline div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′) =
+    (δxTᶜᵃᵃ(i, j, k, grid, θFˣ, θᴸ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, θFʸ, θᴸ, ρv′)) * V⁻¹ᶜᶜᶜ(i, j, k, grid)
 
 # θᴸ · (ρw)′ at a z-face. Used in the vertical part of the perturbation
 # θ-flux divergence; passed to `∂zᶜᶜᶜ` so the divergence is computed at
@@ -2230,7 +2209,7 @@ function apply_divergence_damping!(damping::ThermalDivergenceDamping, substepper
                               substepper.density_potential_temperature_perturbation,
                               substepper.previous_density_potential_temperature_perturbation,
                               substepper.linearization_potential_temperature,
-                              grid, convert(FT, Δτ), x_damping_scale, y_damping_scale)
+                              grid, kernel_time_step(arch, grid, Δτ), x_damping_scale, y_damping_scale)
 
     return nothing
 end
@@ -2353,23 +2332,17 @@ function apply_divergence_damping!(damping::DirectDivergenceDamping, substepper,
     ρu′ = substepper.momentum_perturbation.u
     ρv′ = substepper.momentum_perturbation.v
 
-    @apply_regionally launch!(arch, grid, :xyz, _compute_horizontal_theta_flux_divergence!, δ, grid, θᴸ, ρu′, ρv′)
+    @apply_regionally launch!(arch, grid, :xyz, _compute_div_xy_ρUθ!, δ, grid, θᴸ, ρu′, ρv′)
     fill_substep_halos!(δ, grid)
     @apply_regionally launch!(arch, grid, :xyz, _apply_direct_divergence_damping!, ρu′, ρv′, grid, δ, θᴸ, α)
 
     return nothing
 end
 
-# δ = ∇ʰ·(θᴸ(ρ𝐮)′): area-weighted horizontal Θ-flux divergence, using the same flux-form (θFˣ, θFʸ)
-# `build_predictors!` uses for ∇ʰ_θM (so the damped divergence matches the one in the Θ equation).
-# ∇ʰ·(θᴸ (ρ𝐮)′), the horizontal divergence of the Θ flux that `_build_predictors!` takes
-@inline horizontal_theta_flux_divergence(i, j, k, grid, θᴸ, ρu′, ρv′) =
-    (δxTᶜᵃᵃ(i, j, k, grid, θFˣ, θᴸ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, θFʸ, θᴸ, ρv′)) * V⁻¹ᶜᶜᶜ(i, j, k, grid)
-
-@kernel function _compute_horizontal_theta_flux_divergence!(δ, grid, θᴸ, ρu′, ρv′)
+# δ = ∇ʰ·(θᴸ(ρ𝐮)′), the divergence `_build_predictors!` uses, so the damped divergence matches the Θ equation's
+@kernel function _compute_div_xy_ρUθ!(δ, grid, θᴸ, ρu′, ρv′)
     i, j, k = @index(Global, NTuple)
-    @inbounds δ[i, j, k] = (δxTᶜᵃᵃ(i, j, k, grid, θFˣ, θᴸ, ρu′) +
-                            δyTᵃᶜᵃ(i, j, k, grid, θFʸ, θᴸ, ρv′)) * V⁻¹ᶜᶜᶜ(i, j, k, grid)
+    @inbounds δ[i, j, k] = div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′)
 end
 
 @kernel function _apply_direct_divergence_damping!(ρu′, ρv′, grid, δ, θᴸ, α)
@@ -2405,7 +2378,6 @@ end
 ##### (Uᴸ_stage) values here. Dividing by ρᴸ ignores ρ's variation over the
 ##### loop, small for acoustic perturbations.
 #####
-
 
 function finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ_outer)
     grid = model.grid
@@ -2662,15 +2634,26 @@ end
     return @inbounds content[i, j, k] - remaining_interval * (Gˢρᵡ[i, j, k] - Gρᵡ[i, j, k]) - Δτ * ∇_ΛM
 end
 
-# `n` substeps of the stage have run.
-function apply_open_boundary_relaxation!(substepper, model, grid, arch, stage, n)
-    bcs_u = model.momentum.ρu.boundary_conditions
-    bcs_v = model.momentum.ρv.boundary_conditions
-    west, east = is_active_open_bc(bcs_u.west), is_active_open_bc(bcs_u.east)
-    south, north = is_active_open_bc(bcs_v.south), is_active_open_bc(bcs_v.north)
-    west || east || south || north || return nothing
-    fill_integrated_momentum_halos!(substepper, model)
+# The west, east, south and north sides at which the substeps relax ρ′ and (ρθ)′ toward the open boundary
+open_sides(ρu, ρv) = (is_active_open_bc(ρu.boundary_conditions.west), is_active_open_bc(ρu.boundary_conditions.east),
+                      is_active_open_bc(ρv.boundary_conditions.south), is_active_open_bc(ρv.boundary_conditions.north))
 
+# Whether any side of any region is open: a multi-region field holds the boundary conditions of each region
+has_open_sides(ρu, ρv) = any(open_sides(ρu, ρv))
+has_open_sides(ρu::MultiRegionField, ρv) = any(any, construct_regionally(open_sides, ρu, ρv).regional_objects)
+
+# `n` substeps of the stage have run.
+function apply_open_boundary_relaxation!(substepper, model, stage, n)
+    has_open_sides(model.momentum.ρu, model.momentum.ρv) || return nothing
+    fill_integrated_momentum_halos!(substepper, model)
+    @apply_regionally launch_open_boundary_relaxation!(substepper, model, stage, n)
+    return nothing
+end
+
+function launch_open_boundary_relaxation!(substepper, model, stage, n)
+    grid = model.grid
+    arch = architecture(grid)
+    west, east, south, north = open_sides(model.momentum.ρu, model.momentum.ρv)
     Nx, Ny, _ = size(grid)
     α   = substepper.open_boundary_relaxation
     ρ′  = substepper.density_perturbation
@@ -2711,17 +2694,13 @@ end
 end
 
 # Whether the left and right sides of a dimension are walls. On a distributed grid either side
-# may be a seam with another rank instead.
+# may be a seam with another rank, and on a multi-region grid with another region, instead.
 closed_sides(::Type{TwoSided{L, R}}) where {L, R} = (L === Closed, R === Closed)
 closed_sides(topology) = (false, false)
 
-# The y-face at a pole of a latitude-longitude grid has zero width, so no mass crosses it. Oceananigans gives the
-# wall-normal momentum a `PolarValue` normal-flow condition there, which is not the plain impenetrable one: without
-# this method the momentum perturbation on the pole face is never pinned in the substeps, and takes tendencies
-# computed with the metrics of a face of zero area.
-@inline is_impenetrable_wall(::BoundaryCondition{<:NormalFlow, <:PolarValue}) = true
-
-function enforce_wall_impenetrability!(substepper, model, grid, arch)
+function enforce_wall_impenetrability!(substepper, model)
+    grid = model.grid
+    arch = architecture(grid)
     TX, TY, _ = topology(grid)
     Nx, Ny, _ = size(grid)
     ρu′ = substepper.momentum_perturbation.u
@@ -2743,8 +2722,24 @@ implicit_advection_substep!(model, substepper, advection, Δτ) = nothing
 
 function implicit_advection_substep!(model, substepper, advection::AdaptiveImplicitVerticalAdvection, Δτ)
     ρθ′ = substepper.density_potential_temperature_predictor
+    ρ′ = substepper.density_predictor
+    θᴸ = substepper.linearization_potential_temperature
+    grid = model.grid
+    arch = architecture(grid)
+
+    # The withheld transport acts on the potential-temperature part of (ρθ)′ only. Its mass part
+    # θᴸ ρ′ is already carried by the acoustic mass flux, and ρ′ takes no implicit transport, so
+    # solving for the whole (ρθ)′ would move θᴸ ρ′ a second time and spoil θ = ρθ / ρᵈ even in a
+    # uniform-θ atmosphere, by an amount that grows with the implicit Courant number.
+    launch!(arch, grid, :xyz, _add_scaled_density!, ρθ′, θᴸ, ρ′, -1)
     solve!(ρθ′, substepper.implicit_advection_solver, ρθ′)
+    launch!(arch, grid, :xyz, _add_scaled_density!, ρθ′, θᴸ, ρ′, +1)
     return nothing
+end
+
+@kernel function _add_scaled_density!(ρθ′, θᴸ, ρ′, sign)
+    i, j, k = @index(Global, NTuple)
+    @inbounds ρθ′[i, j, k] += sign * θᴸ[i, j, k] * ρ′[i, j, k]
 end
 
 # The (ρθ)′ implicit-advection system is the same on every substep of a stage — its coefficients depend only on
@@ -2879,32 +2874,42 @@ end
 # Reactant can trace the calling loop with no captured state.
 function acoustic_substep!(model, substepper, stage, advection, n)
     grid = model.grid
-    arch = architecture(grid)
     constants = model.thermodynamic_constants
-    Δτ = stage.Δτ
-    form = horizontal_substep_form(model.timestepper)
-
-    # The launches below run region by region, on the parts of the model that they read
+    # The interval the horizontal momentum takes in this substep (`SymmetricSubsteps` halve the
+    # first), read off the time stepper before the regional view below leaves it out
+    Δτᵐ = momentum_substep(horizontal_substep_form(model.timestepper), stage.Δτ, n)
     model = regional_substep_view(model)
+    ρu′ = substepper.momentum_perturbation.u
+    ρv′ = substepper.momentum_perturbation.v
 
     # Step A: explicit horizontal forward of (ρu)′, (ρv)′, after the divergence damping of the
-    # substep before when that is fused into this step. `SymmetricSubsteps` halve the first.
-    Δτᵐ = momentum_substep(form, Δτ, n)
-    damping = fused_divergence_damping(substepper.damping)
-    @apply_regionally explicit_horizontal_step!(damping, substepper, model, Δτ, Δτᵐ)
+    # substep before when that is fused into this step.
+    @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper, model,
+                                                stage.Δτ, Δτᵐ)
 
-    # Exchanges between ranks and regions only (`fill_substep_halos!`), here and below: the kernels
-    # read no other halos. The pair is filled together, which a connected multi-region grid rotates.
-    fill_substep_halos!((substepper.momentum_perturbation.u, substepper.momentum_perturbation.v), model)
+    # Distributed and multi-region exchanges only (`fill_substep_halos!`), here and below: the kernels
+    # read no other halos.
+    fill_substep_halos!((ρu′, ρv′), model)
 
     # Impenetrability on the wall-normal momentum perturbations, before the
     # predictor takes their horizontal divergence (mass conservation).
-    @apply_regionally enforce_wall_impenetrability!(substepper, model, grid, arch)
+    @apply_regionally enforce_wall_impenetrability!(substepper, model)
 
-    # Steps B, C, D: predictors, the implicit (ρw)′ column solve, and the recovery of ρ′, (ρθ)′.
     # (old (ρθ)′ is stashed into ρθ′ˢ⁻ inside `_build_predictors!`; its halos are filled with
     # those of the new (ρθ)′ after Step D, before the damping that reads them.)
-    @apply_regionally launch_acoustic_column_step!(substepper, model, stage, advection, n)
+
+    # Step B: the predictors ρ′★, ρθ′★, with the implicit half of the thermodynamic perturbation's
+    # vertical advection applied to ρθ′★.
+    @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection)
+    fill_halo_regions!(substepper.density_potential_temperature_predictor)
+
+    # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′.
+    @apply_regionally launch_acoustic_column_solve!(substepper, model, stage)
+
+    # Per-substep open-boundary enforcement (issue #738): relax the outermost
+    # open-boundary cell of ρ′, (ρθ)′ toward the prescribed wall value, before
+    # the halo fill, so the boundary cell tracks the prescribed inflow state.
+    apply_open_boundary_relaxation!(substepper, model, stage, n)
 
     # ρ′ takes no fill: nothing in the loop reads its halos (see `initialize_stage_perturbations!`).
     fill_substep_halos!(post_recovery_halo_fields(substepper.damping, substepper), model)
@@ -2914,7 +2919,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # this substep's last reader of them: the next substep's explicit step adds to them and then
     # fills their halos and enforces impenetrability, and the last substep's are finished by
     # `finish_horizontal_momentum_perturbations!`.
-    apply_divergence_damping!(separate_divergence_damping(substepper.damping), substepper, grid, Δτ, constants)
+    apply_divergence_damping!(separate_divergence_damping(substepper.damping), substepper, grid, stage.Δτ, constants)
     # (time-averaged velocity accumulation is fused into `_post_solve_recovery!`)
     return nothing
 end
@@ -2927,28 +2932,15 @@ regional_substep_view(model) =
        thermodynamic_constants = model.thermodynamic_constants, momentum = model.momentum,
        timestepper = (; Gⁿ = model.timestepper.Gⁿ))
 
-# Steps B, C and D: the column predictors, the tridiagonal (ρw)′ solve and the post-solve recovery,
-# which are local to each column and so to each region. The caller fills the halos.
-function launch_acoustic_column_step!(substepper, model, stage, advection, n)
+# Step B on one region: the column predictors, then the implicit half of the IMEX vertical-advection
+# split for the thermodynamic perturbation, applied to the predictor before Step C so the pressure
+# solve and recovery substitution see a transport-consistent ρθ′★ (issue #897).
+function launch_acoustic_predictors!(substepper, model, stage, advection)
     grid = model.grid
     arch = architecture(grid)
-    FT = eltype(grid)
-    constants = model.thermodynamic_constants
-    g = convert(FT, constants.gravitational_acceleration)
-    ω = FT(substepper.forward_weight)
     Gⁿ = model.timestepper.Gⁿ
-    (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ) = stage
+    (; Δτ, δτˢ⁻, Gˢρᵡ) = stage
 
-    # Implicit-vertical-damping prefactors. When the damping strategy
-    # is `ThermalDivergenceDamping(damp_vertical=true)`, the
-    # vertical part of the divergence damping is folded into the
-    # tridiag with `dᵐ⁺ = ω·α·Δz²` on the LHS and
-    # `dˢ⁻ = (1−ω)·α·Δz²` on the predictor RHS. Both reduce to
-    # zero for `NoDivergenceDamping` or when the user opts out via
-    # `damp_vertical=false`.
-    _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
-
-    # Step B: build predictors ρ′★, ρθ′★ (3D), then the (ρw)′ᵐ⁺ tridiag RHS (3D).
     # `_build_predictors!` also stashes old (ρθ)′ into ρθ′ˢ⁻.
     launch!(arch, grid, :xyz, _build_predictors!,
             substepper.density_predictor,
@@ -2962,11 +2954,29 @@ function launch_acoustic_column_step!(substepper, model, stage, advection, n)
             Gⁿ.ρᵈ, Gˢρᵡ, substepper.thermodynamic_tendency_factor,
             substepper.linearization_potential_temperature)
 
-    # Implicit half of the IMEX vertical-advection split for the thermodynamic
-    # perturbation, applied to the predictor between Step B and Step C so the pressure
-    # solve and recovery substitution see a transport-consistent ρθ′★ (issue #897).
     implicit_advection_substep!(model, substepper, advection, Δτ)
-    fill_halo_regions!(substepper.density_potential_temperature_predictor)
+
+    return nothing
+end
+
+# Steps C and D on one region: the (ρw)′ tridiagonal RHS and solve, and the post-solve recovery,
+# which are local to each column. The caller fills the halos.
+function launch_acoustic_column_solve!(substepper, model, stage)
+    grid = model.grid
+    arch = architecture(grid)
+    FT = eltype(grid)
+    g = convert(FT, model.thermodynamic_constants.gravitational_acceleration)
+    ω = FT(substepper.forward_weight)
+    (; Δτ, δτᵐ⁺, δτˢ⁻) = stage
+
+    # Implicit-vertical-damping prefactors. When the damping strategy
+    # is `ThermalDivergenceDamping(damp_vertical=true)`, the
+    # vertical part of the divergence damping is folded into the
+    # tridiag with `dᵐ⁺ = ω·α·Δz²` on the LHS and
+    # `dˢ⁻ = (1−ω)·α·Δz²` on the predictor RHS. Both reduce to
+    # zero for `NoDivergenceDamping` or when the user opts out via
+    # `damp_vertical=false`.
+    _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
 
     launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),
             _build_vertical_rhs!,
@@ -3001,11 +3011,6 @@ function launch_acoustic_column_step!(substepper, model, stage, advection, n)
             substepper.time_averaged_velocities,
             grid, model.dynamics, δτᵐ⁺,
             substepper.linearization_potential_temperature)
-
-    # Per-substep open-boundary enforcement (issue #738): relax the outermost
-    # open-boundary cell of ρ′, (ρθ)′ toward the prescribed wall value, before
-    # the halo fill, so the boundary cell tracks the prescribed inflow state.
-    apply_open_boundary_relaxation!(substepper, model, grid, arch, stage, n)
 
     return nothing
 end
@@ -3056,7 +3061,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
 
     Gˢρᵡ = substepper.scaled_thermodynamic_tendency
     stage = (; Δτ, δτᵐ⁺, δτˢ⁻, Gˢρᵡ, U⁰ = Uᴸ, forcing_interval)
-    # The solvers are built, and so factored, region by region
+    # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, constants, δτᵐ⁺)
     acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
@@ -3098,7 +3103,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # prognostic state dispatch correctly in `getbc` (see #717).
     fill_halo_regions!((model.dynamics.dry_density, ρᵡ), boundary_condition_args(model)...)
     fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
-    AtmosphereModels.compute_velocities!(model)
+    AtmosphereModels.compute_velocities!(model; fill_momentum = false) # momentum filled just above
 
     return nothing
 end
@@ -3107,10 +3112,10 @@ end
 # `prepare_acoustic_cache!` must have run for this stage.
 function compute_linearized_thermodynamic_flux_divergence!(C, substepper::AcousticSubstepper, model)
     grid = model.grid
-    @apply_regionally launch!(architecture(grid), grid, :xyz, _linearized_thermodynamic_flux_divergence!,
-                              C, grid, model.dynamics, substepper.linearization_potential_temperature,
-                              substepper.fixed_composition_sensitivity,
-                              model.momentum.ρu, model.momentum.ρv, model.momentum.ρw)
+    launch!(architecture(grid), grid, :xyz, _linearized_thermodynamic_flux_divergence!,
+            C, grid, model.dynamics, substepper.linearization_potential_temperature,
+            substepper.fixed_composition_sensitivity,
+            model.momentum.ρu, model.momentum.ρv, model.momentum.ρw)
     return nothing
 end
 

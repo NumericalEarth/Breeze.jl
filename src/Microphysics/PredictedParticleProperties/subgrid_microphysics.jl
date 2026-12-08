@@ -79,7 +79,19 @@ end
     dⁱ = merge(d, (; mⁱ, βⁱ, σʳ, ξⁱˡ))
     γⁱ = ice_placement_contrast(statistics, dⁱ, max(0, qⁱ))
     ν = liquid_departure_scale(statistics, dⁱ)
-    return merge(dⁱ, (; γⁱ, ν))
+    return merge(dⁱ, (; γⁱ, ν, ωᵐ, placement = processes.liquid_placement))
+end
+
+# The placement of the distribution `d` with the cloud liquid `qᶜˡ` in place of its own: the same distribution of
+# the total-water saturation excess s̄ (which phase changes of liquid leave unchanged) and the same mixing rate ωᵐ,
+# with the phase relaxation rate ωˡ of the cell's droplet number `nᶜˡ` at `qᶜˡ`. At the cloud of `d` it is the
+# placement of `d`. The implicit liquid relaxation evaluates it at the cloud the stage ends with
+# (`end_of_stage_cloud_equilibrium`).
+@inline function placement_with_cloud_liquid(d, qᶜˡ, p3, ρ, transport, nᶜˡ)
+    q̄ᶜˡ = max(0, qᶜˡ)
+    cloud = diagnose_cloud_dsd(p3, q̄ᶜˡ, nᶜˡ, ρ)
+    ωˡ = p3_cloud_phase_relaxation_rate(p3, d.ξˡ, q̄ᶜˡ, ρ, transport, cloud)
+    return placed_cloud_liquid(d.placement, d.a, d.m, d.σ, d.mean_excess, d.ξˡ, q̄ᶜˡ, d.qᵛ⁺ˡ, ωˡ, d.ωᵐ)
 end
 
 #####
@@ -151,15 +163,20 @@ const gauss_hermite_weights = (0.37301225767907614, 0.11723990766175905, 0.00963
     return ifelse(present, fₛ^β * placed_cloud_liquid_moment(d, β, threshold / fₛ, γ), zero(f))
 end
 
+# The rates of the placement select between forms of a cell with `ifelse` elsewhere, but the quadratures of a form
+# the cell does not take are skipped with an early return: they are of the order of 10³ powers, exponentials and
+# error functions per cell, and the cells of a column without cloud, rain or ice (most of them) take the cheap form.
+# The result is the one the selection would return. These forms are those of a subgrid distribution, which the
+# Reactant-traced forward of the tests does not use (without a distribution the rates are the grid-mean ones).
 @inline function departed_liquid_moment(::Val{true}, d, β, threshold, γ)
     FT = typeof(threshold)
-    placed = placed_cloud_liquid_moment(d, β, threshold, γ)
+    d.ν > 0 || return placed_cloud_liquid_moment(d, β, threshold, γ)
     terms = map(gauss_hermite_nodes, gauss_hermite_weights) do ζ, w
         f⁺ = 1 + d.ν * convert(FT, ζ)
         f⁻ = 1 - d.ν * convert(FT, ζ)
         convert(FT, w) * (scaled_placed_moment(d, β, threshold, γ, f⁺) + scaled_placed_moment(d, β, threshold, γ, f⁻))
     end
-    return ifelse(d.ν > 0, sum(terms), placed)
+    return sum(terms)
 end
 
 @inline function p3_ice_liquid_psychrometric_correction(qᵛ⁺ⁱ, q, T, constants)
@@ -318,20 +335,24 @@ end
 
 @inline function placed_condensation_correlation(d, Γ)
     FT = typeof(d.qᶜˡ)
+    d.degenerate && return Γ
     s⁺ = d.positive_excess
-    saturated_density = safe_ratio(mixture_partial_moment(d, convert(FT, 4//3), zero(FT)),
-                                   positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, convert(FT, 1//3)),
-                                   zero(FT))
+    # `safe_ratio` returns zero where the denominator vanishes: the 4/3 moment is skipped there
+    density_scale = positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, convert(FT, 1//3))
+    saturated_density = density_scale > 0 ? mixture_partial_moment(d, convert(FT, 4//3), zero(FT)) / density_scale :
+                                            zero(FT)
     saturated = d.χ * (1 - d.λ) * saturated_density
     ψ = d.subsaturated_share
     subsaturated = ψ * (d.negative_excess - d.ξˡ * d.f⁻ * ψ * d.qᶜˡ)
     vapor_excess = d.mean_excess - d.ξˡ * d.qᶜˡ
-    return ifelse(d.degenerate, Γ, saturated + subsaturated - vapor_excess)
+    return saturated + subsaturated - vapor_excess
 end
 
 @inline function placed_cloud_liquid_moment(d, β, threshold, γ = zero(β))
     FT = typeof(threshold)
     q̄ = d.qᶜˡ
+    resolved = (q̄ > 0) & !d.degenerate
+    resolved || return ifelse(q̄ >= threshold, positive_power(q̄, β), zero(FT))
     s⁺ = d.positive_excess
     saturated_liquid = d.χ * q̄
     saturated_present = (saturated_liquid > 0) & (s⁺ > 0) & (d.f⁺ > 0)
@@ -350,9 +371,7 @@ end
     subsaturated = d.f⁻ * ψₛ^γ * subsaturated_liquidₛ^β
     subsaturated = ifelse(subsaturated_present & (d.subsaturated_liquid >= threshold), subsaturated, zero(FT))
 
-    resolved = (q̄ > 0) & !d.degenerate
-    grid_mean = ifelse(q̄ >= threshold, positive_power(q̄, β), zero(FT))
-    return ifelse(resolved, saturated + subsaturated, grid_mean)
+    return saturated + subsaturated
 end
 
 #####
@@ -371,10 +390,10 @@ end
     ℂᵃᵘᵗᵒ₂ = parameters.autoconversion_exponent_cloud
     ℂᵃᵘᵗᵒ₃ = parameters.autoconversion_exponent_droplet
     ℂᵃᵘᵗᵒ₄ = parameters.autoconversion_threshold
+    d.degenerate && return rain_autoconversion_rate(p3, qᶜˡ, Nᶜˡ, ρ, qʳ)
     scaled_cloud_number = Nᶜˡ / parameters.autoconversion_reference_concentration
     moment = departed_liquid_moment(d, ℂᵃᵘᵗᵒ₂, ℂᵃᵘᵗᵒ₄, ℂᵃᵘᵗᵒ₃)
-    subgrid = ℂᵃᵘᵗᵒ₁ * moment * scaled_cloud_number^ℂᵃᵘᵗᵒ₃
-    return ifelse(d.degenerate, rain_autoconversion_rate(p3, qᶜˡ, Nᶜˡ, ρ, qʳ), subgrid)
+    return ℂᵃᵘᵗᵒ₁ * moment * scaled_cloud_number^ℂᵃᵘᵗᵒ₃
 end
 
 @inline subgrid_accretion_rate(::Nothing, p3, qᶜˡ, qʳ, ρ) = rain_accretion_rate(p3, qᶜˡ, qʳ, ρ)
@@ -387,11 +406,11 @@ end
     parameters = p3.process_rates
     ℂᵃᶜᶜʳ₁ = parameters.accretion_coefficient
     ℂᵃᶜᶜʳ₂ = parameters.accretion_exponent
+    d.degenerate && return rain_accretion_rate(p3, qᶜˡ, qʳ, ρ)
     qʳ₊ = max(0, qʳ)
-    rain_present = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    qʳ₊ >= p3.minimum_mass_mixing_ratio || return zero(FT)   # no rain to accrete
     moment = departed_liquid_moment(d, ℂᵃᶜᶜʳ₂, p3.minimum_mass_mixing_ratio)
-    subgrid = ifelse(rain_present, ℂᵃᶜᶜʳ₁ * moment * qʳ₊^ℂᵃᶜᶜʳ₂, zero(FT))
-    return ifelse(d.degenerate, rain_accretion_rate(p3, qᶜˡ, qʳ, ρ), subgrid)
+    return ℂᵃᶜᶜʳ₁ * moment * qʳ₊^ℂᵃᶜᶜʳ₂
 end
 
 @inline function vapor_excess_exceedance(d, threshold)

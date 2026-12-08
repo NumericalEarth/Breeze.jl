@@ -504,6 +504,11 @@ Returns the density field as a prognostic variable.
 """
 AtmosphereModels.dynamics_prognostic_fields(dynamics::CompressibleDynamics) = (; ρᵈ=dynamics.dry_density)
 
+# Both are full three-dimensional fields, so they adapt like the temperature and are safe to look up
+# positionally; see `AtmosphereModels.dynamics_auxiliary_fields`.
+AtmosphereModels.dynamics_auxiliary_fields(dynamics::CompressibleDynamics) =
+    (; p=dynamics.pressure, ρ=dynamics.total_density)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -580,14 +585,13 @@ default_timestepper(::SplitExplicitTimeDiscretization) = :AcousticRungeKutta3
 default_timestepper(::ExplicitTimeStepping) = :SSPRungeKutta3
 
 # The slow tendencies of `SplitExplicitTimeDiscretization` omit the vertical pressure gradient and the
-# buoyancy, which only the acoustic substeps of `MultirateInfinitesimalStep` and `AcousticRungeKutta3` integrate
-const AcousticTimeStepperName = Union{Val{:MultirateInfinitesimalStep}, Val{:AcousticRungeKutta3}}
-
-AtmosphereModels.validate_timestepper(::AcousticTimeStepperName, ::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) = nothing
+# buoyancy, which only the acoustic substeps of `AcousticRungeKutta3` and `MultirateInfinitesimalStep` integrate
+AtmosphereModels.validate_timestepper(::Val{:AcousticRungeKutta3}, ::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) = nothing
+AtmosphereModels.validate_timestepper(::Val{:MultirateInfinitesimalStep}, ::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) = nothing
 
 AtmosphereModels.validate_timestepper(::Val{name}, ::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) where name =
-    throw(ArgumentError("CompressibleDynamics(SplitExplicitTimeDiscretization()) requires timestepper = " *
-                        ":MultirateInfinitesimalStep or :AcousticRungeKutta3, got :$name."))
+    throw(ArgumentError(string("CompressibleDynamics(SplitExplicitTimeDiscretization()) requires timestepper = ",
+                               ":AcousticRungeKutta3 or :MultirateInfinitesimalStep, got :", name, ".")))
 
 #####
 ##### Show methods

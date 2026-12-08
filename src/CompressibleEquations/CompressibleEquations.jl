@@ -71,8 +71,8 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_
                                thermodynamic_density_name, specific_prognostic_moisture,
                                moisture_prognostic_name, condensate_field_names, condensate_liquid_fraction,
                                prognostic_moisture_phase_fractions, saturation_adjusted_equilibrium,
-                               fill_horizontal_velocity_halos!, copy_parent!,
-                               total_condensate_density, kernel_time_step
+                               total_condensate_density, kernel_time_step, fill_horizontal_velocity_halos!,
+                               copy_parent!
 using Breeze.PotentialTemperatureFormulations: PotentialTemperatureFormulations, LiquidIcePotentialTemperatureFormulation
 using Breeze.Solvers: NewtonSolver
 using Breeze.RoundingTreatments: RoundToNearest, offset_rounding_key, rounded_add, rounding_key, rounding_error
@@ -84,11 +84,6 @@ using Breeze.Thermodynamics: absolute_zero_latent_heat, mixture_heat_capacity, m
                              equilibrated_surface, saturation_vapor_pressure,
                              PlanarLiquidSurface, PlanarIceSurface, PlanarMixedPhaseSurface,
                              LiquidIceDensityState
-
-using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_fractions,
-                               base_pressure, standard_pressure, thermodynamic_density,
-                               thermodynamic_density_name, specific_prognostic_moisture
-using Breeze.PotentialTemperatureFormulations: PotentialTemperatureFormulations, LiquidIcePotentialTemperatureFormulation
 using Breeze.Utils: @regional, TYPEDSIGNATURES_WITH_DEFAULTS
 
 using ReactantCore: @trace

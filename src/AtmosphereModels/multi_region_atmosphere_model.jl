@@ -6,9 +6,14 @@ using Breeze.Utils: @regional
 using Oceananigans: prognostic_fields
 using Oceananigans.AbstractOperations: Integral
 using Oceananigans.Fields: compute!
-using Oceananigans.MultiRegion: MultiRegion, ImmersedMultiRegionGrid, MultiRegionGrids, YinYangGridOfSomeKind
+using Oceananigans: instantiated_location
+using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
+using Oceananigans.MultiRegion: MultiRegion, ImmersedMultiRegionGrid, MultiRegionField, MultiRegionGrids, YinYangGridOfSomeKind,
+                                YinYangField, YinYangInterpolationTable, immersed_scalar_donor,
+                                interpolation_table, launch_yin_yang_interpolation!, seam_halos, yin_yang_interpolation
+using KernelAbstractions.Extras.LoopInfo: @unroll
 using Oceananigans.Operators: div_xyᶜᶜᶜ
-using Oceananigans.Utils: Utils, @apply_regionally, regions
+using Oceananigans.Utils: Utils, @apply_regionally, getregion, regions
 using GPUArraysCore: @allowscalar
 
 const MultiRegionAtmosphereModel = AtmosphereModel{<:Any, <:Any, <:Any, <:Any, <:MultiRegionGrids}
@@ -18,6 +23,9 @@ const MultiRegionAtmosphereModel = AtmosphereModel{<:Any, <:Any, <:Any, <:Any, <
 
 validate_grid(::ImmersedMultiRegionGrid) =
     throw(ArgumentError("AtmosphereModel does not support an ImmersedBoundaryGrid built on a MultiRegionGrid."))
+
+# A multi-region field's interior is one array per region; reduce the field itself.
+field_all_zero(field::MultiRegionField) = all(iszero, field)
 
 @regional AtmosphereModel
 @regional AtmosphereModelBuoyancy
@@ -40,6 +48,77 @@ function fill_horizontal_velocity_halos!(𝐯::NamedTuple{(:u, :v)}, args::Varar
     fill_halo_regions!((𝐯.u, 𝐯.v), args...; kwargs...)
     return nothing
 end
+
+#####
+##### Bounded halo interpolation
+#####
+
+# TODO: move to Oceananigans.MultiRegion as an option of the Yin-Yang halo fill, so the bound is applied in
+# `_interpolate_yin_yang_scalar!` itself rather than in a second pass over the receivers.
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Fill the halos of `field` like `fill_halo_regions!`, but keep every value interpolated across a Yin-Yang
+seam within the range of the donor values it was interpolated from. The 4 × 4 Lagrange stencils of the
+Yin-Yang halo fill overshoot next to sharp gradients, so a field that is nonnegative in the interior can
+receive negative halo values; bounded, it cannot. On grids without a seam this is `fill_halo_regions!`.
+"""
+fill_bounded_halo_regions!(field, args...; kwargs...) = fill_halo_regions!(field, args...; kwargs...)
+
+fill_bounded_halo_regions!(fields::Tuple, args...; kwargs...) =
+    foreach(field -> fill_bounded_halo_regions!(field, args...; kwargs...), fields)
+
+function fill_bounded_halo_regions!(field::YinYangField, args...; kwargs...)
+    fill_halo_regions!(field, args...; kwargs...)
+    seam_halos(field) || return nothing
+
+    grid = field.grid
+    loc = instantiated_location(field)
+    table = interpolation_table(yin_yang_interpolation(grid), loc[1], loc[2])
+    for r in 1:2
+        donor = 3 - r
+        data = getregion(field.data, r)
+        launch_yin_yang_interpolation!(getregion(grid, r), axes(data, 3), table, _bound_yin_yang_halo!,
+                                       data, getregion(field.data, donor), getregion(grid, donor), loc, table)
+    end
+    return nothing
+end
+
+@kernel function _bound_yin_yang_halo!(c, donor, donor_grid, loc, table)
+    n, k = @index(Global, NTuple)
+    @inbounds begin
+        i = table.receivers.i[n]
+        j = table.receivers.j[n]
+        lower, upper = donor_bounds(donor, donor_grid, loc, table, n, k)
+        value = c[i, j, k]
+        # Without a wet donor the bounds are empty and the receiver is left as interpolated
+        c[i, j, k] = ifelse(lower ≤ upper, clamp(value, lower, upper), value)
+    end
+end
+
+# The minimum and maximum of the donors of receiver `n`, skipping immersed donors
+@inline function donor_bounds(donor, grid, loc, table::YinYangInterpolationTable{S}, n, k) where S
+    FT = eltype(donor)
+    lower = typemax(FT)
+    upper = typemin(FT)
+    @inbounds begin
+        i₀, j₀ = table.donors.i[n], table.donors.j[n]
+        @unroll for b in 1:S
+            @unroll for a in 1:S
+                i, j = i₀ + a - 1, j₀ + b - 1
+                wet = !immersed_donor(i, j, k, grid, loc)
+                d = donor[i, j, k]
+                lower = ifelse(wet, min(lower, d), lower)
+                upper = ifelse(wet, max(upper, d), upper)
+            end
+        end
+    end
+    return lower, upper
+end
+
+@inline immersed_donor(i, j, k, grid, loc) = false
+@inline immersed_donor(i, j, k, grid::ImmersedBoundaryGrid, loc) = immersed_scalar_donor(i, j, k, grid, loc...)
 
 # Dynamics without prognostic momentum carry an empty momentum tuple
 fill_horizontal_velocity_halos!(::NamedTuple{()}, args...; kwargs...) = nothing
@@ -100,13 +179,12 @@ copy_parent!(dst, src) = @apply_regionally copyto!(parent(dst), parent(src))
 # Oceananigans' `add_conservation_fixer!` builds the fixer of a Yin-Yang grid through `YinYangConservationFixer`
 MultiRegion.YinYangConservationFixer(model::AtmosphereModel) = ConservationFixer(model)
 
-struct ConservationFixer{D, E, C, A, I, L}
+struct ConservationFixer{D, E, C, A, I}
     densities :: D            # name => the density ρc of each prognostic scalar at the callsite, the tracers as total density × mass fraction
     seam_budgets :: E         # name => ∫ ∇ʰ·F dV, the seam budget E of the horizontal fluxes F of the tendency of ρc
     positive_contents :: C    # name => ∫ max(0, ρc) dV, the content C⁺
-    acoustic_budgets :: A     # (; entry, after, mean) seam budgets of the acoustic loop (see `acoustic_divergences`), `nothing` without one
+    acoustic_budgets :: A     # (; entry, mean) seam budgets of the acoustic loop (see `acoustic_divergences`), `nothing` without one
     corrected_iteration :: I  # the iteration whose third stage the acoustic correction last completed
-    last_callsite :: L        # the (iteration, stage) of the last call, which tells a stage's second call from its first
 end
 
 # Over the panels of a Yin-Yang grid, `Integral` weights every cell by the fraction of it that its panel owns
@@ -151,7 +229,7 @@ function ConservationFixer(model::AtmosphereModel)
     positive_parts = map(ρc -> KernelFunctionOperation{Center, Center, Center}(positive_part, grid, ρc), densities)
     positive_contents = map(owned_integral, positive_parts)
     acoustic_budgets = acoustic_seam_budgets(acoustic_divergences(model))
-    return ConservationFixer(densities, seam_budgets, positive_contents, acoustic_budgets, Ref(0), Ref((-1, -1)))
+    return ConservationFixer(densities, seam_budgets, positive_contents, acoustic_budgets, Ref(0))
 end
 
 acoustic_seam_budgets(::Nothing) = nothing
@@ -187,13 +265,13 @@ function flux_divergence(model, name)
 
     buoyancy = AtmosphereModelBuoyancy(model.dynamics, model.formulation, model.thermodynamic_constants,
                                        model.microphysics, model.microphysical_fields)
-    args = (field_advection_scheme(model.advection, name), ρ, U, specific_prognostic_scalar_fields(model)[name],
+    args = (field_advection_scheme(model.advection, name), ρ, U, specific_closure_scalar_fields(model)[name],
             model.closure, model.closure_fields, closure_scalar_index(model, name), model.clock, fields(model), buoyancy)
     return KernelFunctionOperation{Center, Center, Center}(horizontal_flux_divergence, grid, args...)
 end
 
 @inline horizontal_flux_divergence(i, j, k, grid, advection, ρ, U, c, closure, closure_fields, id, clock, model_fields, buoyancy) =
-    horizontal_div_ρUc(i, j, k, grid, advection, ρ, U, c) +
+    div_xy_ρUc(i, j, k, grid, advection, ρ, U, c) +
     ∇ʰ_dot_Jᶜ(i, j, k, grid, ρ, closure, closure_fields, id, c, clock, model_fields, buoyancy)
 
 # The flux divergences of the acoustic loop, for dynamics that have one
@@ -242,43 +320,31 @@ end
 
 correct_acoustic_state!(fixer, model, contents, ::Nothing) = nothing
 
-# When, and from which budgets, the state is corrected depends on how the time stepper's stages start
-correct_acoustic_state!(fixer, model, contents, budgets) =
-    correct_acoustic_state!(model.timestepper, fixer, model, contents, budgets)
-
 # Every stage of `AcousticRungeKutta3` restarts from Uⁿ, so only the third's state is kept and corrected, once
 correcting(fixer, clock) = clock.stage == 1 && fixer.corrected_iteration[] != clock.iteration
 
-function correct_acoustic_state!(timestepper, fixer, model, contents, budgets)
+function correct_acoustic_state!(fixer, model, contents, budgets)
+    grid = model.grid
+    arch = architecture(grid)
     clock = model.clock
+
+    # The dry density and the thermodynamic density, the densities the acoustic loop moves
+    names = (:ρᵈ, thermodynamic_density_name(model.formulation))
 
     if correcting(fixer, clock)
         fixer.corrected_iteration[] = clock.iteration
         foreach(compute!, budgets.mean)
-        return_acoustic_seam_mass!(fixer, model, contents, budgets.mean, budgets.entry, clock.last_Δt)
+        Δt = convert(eltype(grid), clock.last_Δt)
+        for (n, name) in enumerate(names)
+            C⁺ = contents[name]
+            a = Δt * (removal_rate(budgets.mean[n], C⁺) - removal_rate(budgets.entry[n], C⁺))
+            @apply_regionally launch!(arch, grid, :xyz, _correct_density!, fixer.densities[name], a)
+            # The rest of the step reads these densities across the region boundaries
+            fill_halo_regions!(fixer.densities[name])
+        end
     end
 
     clock.stage == 3 && foreach(compute!, budgets.entry)
-
-    return nothing
-end
-
-# The dry density and the thermodynamic density, the densities the acoustic loop moves, gain back the mass
-# that the flux of the momentum perturbation carried through the seam over `interval`: its budget is that of
-# the flux of the mean momentum less that of the momentum the stage was entered with (`before`)
-function return_acoustic_seam_mass!(fixer, model, contents, mean, before, interval)
-    grid = model.grid
-    arch = architecture(grid)
-    names = (:ρᵈ, thermodynamic_density_name(model.formulation))
-    interval = convert(eltype(grid), interval)
-
-    for (n, name) in enumerate(names)
-        C⁺ = contents[name]
-        a = interval * (removal_rate(mean[n], C⁺) - removal_rate(before[n], C⁺))
-        @apply_regionally launch!(arch, grid, :xyz, _correct_density!, fixer.densities[name], a)
-        # The rest of the step reads these densities across the region boundaries
-        fill_halo_regions!(fixer.densities[name])
-    end
 
     return nothing
 end

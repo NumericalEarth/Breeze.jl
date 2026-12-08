@@ -80,7 +80,7 @@ end
 # Convergence of the flux of potential temperature. The fluxes are the mass fluxes of
 # continuity times θ reconstructed by `advection`.
 @inline potential_temperature_flux_convergence(i, j, k, grid, advection, ρ, velocities, ρw, θ, Π, Πᶠ) =
-    ( - horizontal_div_ρUc(i, j, k, grid, advection, ρ, velocities, θ)
+    ( - div_xy_ρUc(i, j, k, grid, advection, ρ, velocities, θ)
       - V⁻¹ᶜᶜᶜ(i, j, k, grid) * δzᵃᵃᶜ(i, j, k, grid, vertical_potential_temperature_flux, advection, ρw, θ, Π, Πᶠ))
 
 # An energy source Q (W per unit area and unit of the grid's vertical coordinate) changes ρθ at

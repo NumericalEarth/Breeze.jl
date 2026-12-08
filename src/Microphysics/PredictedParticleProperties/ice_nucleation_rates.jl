@@ -24,8 +24,9 @@ distribution, in which the vapor passed in is the value of the whole cell.
 - `qᵛ⁺ˡ`: Saturation vapor mass fraction over liquid [kg/kg], on which the distribution is centred
 
 # Returns
-- Tuple `(nucleated_mass_rate, nucleated_number_rate)`: mass rate [kg/kg/s]
-  and number rate [1/kg/s]
+- Tuple `(nucleated_mass_rate, nucleated_number_rate, fraction)`: mass rate [kg/kg/s], number rate [1/kg/s],
+  and the nucleating fraction of the cell, which sets the time scale ``τ / f`` of the relaxation that
+  `compute_p3_process_rates` advances by backward Euler
 """
 @inline function deposition_nucleation_rate(p3, T, qᵛ, qᵛ⁺ⁱ, nⁱ, ρ, distribution, qᵛ⁺ˡ)
     FT = typeof(T)
@@ -42,19 +43,18 @@ distribution, in which the vapor passed in is the value of the whole cell.
     floors = parameters.floors
 
     # The fraction of the cell at or above the supersaturation threshold over ice (the threshold is inclusive)
-    fraction = nucleating_fraction(distribution, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, floors.saturation_mass_fraction)
+    fraction = nucleating_fraction_below(ℂⁿᵘᶜˡ₁, T, distribution, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, floors.saturation_mass_fraction)
     nucleation_active = (T < ℂⁿᵘᶜˡ₁) & (fraction > 0)
 
-    # Cooper (1986): N_ice = c_nuc × exp(b_nuc × (T₀ - T)) [1/m³]
-    # Default c_nuc = 5.0 /m³ = 0.005 /L from Cooper (1986), divided by ρ for [1/kg]
+    # Number density of ice-nucleating particles, Nⁱⁿᵖ = ℂⁿᵘᶜˡ₅ exp(ℂⁿᵘᶜˡ₆ (T₀ - T)) [1/m³]
+    # (Cooper 1986, ℂⁿᵘᶜˡ₅ = 5 m⁻³), capped at ℂⁿᵘᶜˡ₃, and per unit mass nⁱⁿᵖ = Nⁱⁿᵖ / ρ [1/kg]
     supercooling = freezing_temperature - T
-    cooper_number = ℂⁿᵘᶜˡ₅ * exp(ℂⁿᵘᶜˡ₆ * supercooling) / ρ
+    Nⁱⁿᵖ = min(ℂⁿᵘᶜˡ₅ * exp(ℂⁿᵘᶜˡ₆ * supercooling), ℂⁿᵘᶜˡ₃)
+    nⁱⁿᵖ = Nⁱⁿᵖ / ρ
 
-    # Limit to maximum and subtract existing ice
-    equilibrium_number = min(cooper_number, ℂⁿᵘᶜˡ₃ / ρ)
-
-    # Nucleation rate: relaxation toward equilibrium
-    nucleated_number_rate = max(0, equilibrium_number - nⁱ) / ℂⁿᵘᶜˡ₄ * fraction
+    # Explicit relaxation of the ice number toward nⁱⁿᵖ in the nucleating fraction of the cell; advanced by
+    # backward Euler over the stage in `compute_p3_process_rates`
+    nucleated_number_rate = max(0, nⁱⁿᵖ - nⁱ) / ℂⁿᵘᶜˡ₄ * fraction
 
     # Mass nucleation rate
     nucleated_mass_rate = nucleated_number_rate * ℂᶠᵒʳᵐ₁
@@ -64,7 +64,17 @@ distribution, in which the vapor passed in is the value of the whole cell.
     nucleated_number_rate = ifelse(active, nucleated_number_rate, zero(FT))
     nucleated_mass_rate = ifelse(active, nucleated_mass_rate, zero(FT))
 
-    return nucleated_mass_rate, nucleated_number_rate
+    return nucleated_mass_rate, nucleated_number_rate, fraction
+end
+
+# The nucleating fraction where nucleation can act, below the temperature threshold `T★`: above it both rates are
+# zero whatever the fraction. The fraction of a subgrid distribution is a quadrature, skipped there (an early return,
+# see `subgrid_microphysics.jl`); without a distribution the fraction is the cell's, evaluated everywhere.
+@inline nucleating_fraction_below(T★, T, distribution::Nothing, args...) = nucleating_fraction(distribution, args...)
+
+@inline function nucleating_fraction_below(T★, T, distribution, args...)
+    T < T★ || return zero(T)
+    return nucleating_fraction(distribution, args...)
 end
 
 @inline function immersion_freezing_rate_coefficient(nucleation_rate_coefficient,

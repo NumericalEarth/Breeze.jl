@@ -339,19 +339,19 @@ Adapt.adapt_structure(to, fields::TKEClosureFields) =
 
 @regional TKEClosureFields
 
+# The halos of a Yin-Yang panel are interpolated from the other panel with 4 × 4 Lagrange stencils, which
+# overshoot: next to a sharp jump in the diffusivity, such as the edge of a turbulent layer, they would produce
+# negative diffusivities in the halo. A negative `Kᵘ` beside the panel edge makes the vertical viscosity of the
+# edge velocity anti-diffusive and the shear production there negative, which grows a two-grid-point
+# oscillation in u and negative TKE until the model blows up. The bounded fill keeps the halos within the
+# range of their nonnegative donors.
 function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...; kw...)
-    diffusivities = (fields.Kᵘ, fields.Kᶜ, fields.Kᵉ)
-    fill_halo_regions!(diffusivities, args...; kw...)
-    clip_negative_halo_diffusivities!(diffusivities, fields.Kᵘ.grid)
+    fill_bounded_halo_regions!((fields.Kᵘ, fields.Kᶜ, fields.Kᵉ), args...; kw...)
     return nothing
 end
 
-# The halos of a Yin-Yang panel are interpolated from the other panel with 4 × 4 Lagrange stencils,
-# which overshoot: next to a sharp jump in the diffusivity, such as the edge of a turbulent layer,
-# they produce negative diffusivities in the halo. A negative `Kᵘ` beside the panel edge makes the
-# vertical viscosity of the edge velocity anti-diffusive and the shear production there negative,
-# which grows a two-grid-point oscillation in u and negative TKE until the model blows up. The
-# interior diffusivities are nonnegative, so clipping the whole panel removes only the overshoots.
+# The interior diffusivities are nonnegative: the column physics of the hydrostatic dynamics clips the
+# Lagrange-interpolated Yin-Yang halos of its own diffusivities.
 clip_negative_halo_diffusivities!(diffusivities, grid) = nothing
 
 function clip_negative_halo_diffusivities!(diffusivities, ::YinYangGridOfSomeKind)

@@ -22,7 +22,9 @@
 using Breeze
 using Oceananigans
 using Oceananigans.Units
+using Oceananigans.Grids: φnode, znode
 using Oceananigans.MultiRegion: remapped_field
+using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ
 using Printf
 using CairoMakie
 using CUDA
@@ -54,13 +56,100 @@ grid = YinYangGrid(GPU(); size=(135, 45, Nz), halo=(5, 5, 5), z)
 constants = ThermodynamicConstants()
 g = constants.gravitational_acceleration
 cᵖᵈ = constants.dry_air.heat_capacity
+Rᵈ = dry_air_gas_constant(constants)
 
 T₀ = 250
 θᵣ(z) = T₀ * exp(g * z / (cᵖᵈ * T₀))
 
 dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=θᵣ)
 coriolis = SphericalCoriolis()
-forcing = held_suarez_forcings()
+
+# ## The Held–Suarez forcing
+#
+# Momentum is damped by Rayleigh friction and temperature relaxes toward an equilibrium ``Tᵉ``,
+#
+# ```math
+# ∂_t (ρu) = \dotsb - kᵘ ρu , \qquad ∂_t (ρv) = \dotsb - kᵘ ρv , \qquad ∂_t T = \dotsb - kᵀ (T - Tᵉ) ,
+# ```
+#
+# with
+#
+# ```math
+# \begin{aligned}
+# Tᵉ &= \max \left \{ Tᵐⁱⁿ, \left [ Tᵉ₀ - ΔTʸ \sin^2 φ - Δθᶻ \log \left ( \frac{p}{p₀} \right ) \cos^2 φ \right ] \left ( \frac{p}{p₀} \right )^κ \right \} , \\
+# kᵀ &= kᵃ + (kˢ - kᵃ) \max \left ( 0, \frac{σ - σᵇ}{1 - σᵇ} \right ) \cos^4 φ , \\
+# kᵘ &= kᶠ \max \left ( 0, \frac{σ - σᵇ}{1 - σᵇ} \right ) .
+# \end{aligned}
+# ```
+#
+# The parameters are those of the paper, where ``kᵘ`` is ``k_v``. We convert them to the precision of
+# the model, so that the forcing does not compute in `Float64` on the GPU.
+
+parameters = (; σᵇ = 0.7,          # top of the frictional boundary layer
+                kᶠ = 1 / day,      # Rayleigh friction rate at the surface
+                kᵃ = 1 / 40days,   # relaxation rate of the free atmosphere
+                kˢ = 1 / 4days,    # relaxation rate at the equatorial surface
+                ΔTʸ = 60,          # equator-to-pole difference of Tᵉ (K)
+                Δθᶻ = 10,          # static stability of Tᵉ (K)
+                Tᵉ₀ = 315,         # Tᵉ at the equatorial surface (K)
+                Tᵐⁱⁿ = 200,        # stratospheric floor of Tᵉ (K)
+                p₀ = 1e5,          # reference pressure of Tᵉ (Pa)
+                κ = 2/7,           # exponent of p / p₀ in Tᵉ
+                Rᵈ, g)
+
+parameters = map(Oceananigans.defaults.FloatType, parameters)
+
+# Under `CompressibleDynamics` a forcing reads the model's pressure as `fields.p`. The surface
+# pressure ``pˢ`` in ``σ = p / pˢ`` is extrapolated from the lowest cell center to the ground in
+# hydrostatic balance at the temperature of that cell. The latitude ``φ`` is the geographic latitude of each cell, which either panel knows.
+
+@inline function surface_pressure(i, j, grid, fields, parameters)
+    p₁ = @inbounds fields.p[i, j, 1]
+    T₁ = @inbounds fields.T[i, j, 1]
+    Δz = znode(i, j, 1, grid, Center(), Center(), Center()) - znode(i, j, 1, grid, Center(), Center(), Face())
+    return p₁ * exp(parameters.g * Δz / (parameters.Rᵈ * T₁))
+end
+
+@inline σᶜᶜᶜ(i, j, k, grid, fields, parameters) =
+    @inbounds fields.p[i, j, k] / surface_pressure(i, j, grid, fields, parameters)
+
+@inline boundary_layer_fraction(σ, parameters) = max(0, (σ - parameters.σᵇ) / (1 - parameters.σᵇ))
+
+@inline function x_momentum_friction(i, j, k, grid, clock, fields, parameters)
+    σ = ℑxᶠᵃᵃ(i, j, k, grid, σᶜᶜᶜ, fields, parameters)
+    kᵘ = parameters.kᶠ * boundary_layer_fraction(σ, parameters)
+    return @inbounds - kᵘ * fields.ρu[i, j, k]
+end
+
+@inline function y_momentum_friction(i, j, k, grid, clock, fields, parameters)
+    σ = ℑyᵃᶠᵃ(i, j, k, grid, σᶜᶜᶜ, fields, parameters)
+    kᵘ = parameters.kᶠ * boundary_layer_fraction(σ, parameters)
+    return @inbounds - kᵘ * fields.ρv[i, j, k]
+end
+
+@inline function equilibrium_temperature(φ, p, parameters)
+    (; Tᵉ₀, ΔTʸ, Δθᶻ, Tᵐⁱⁿ, p₀, κ) = parameters
+    φʳ = deg2rad(φ)
+    Tᵉ = (Tᵉ₀ - ΔTʸ * sin(φʳ)^2 - Δθᶻ * log(p / p₀) * cos(φʳ)^2) * (p / p₀)^κ
+    return max(Tᵐⁱⁿ, Tᵉ)
+end
+
+@inline function temperature_relaxation(i, j, k, grid, clock, fields, parameters)
+    (; kᵃ, kˢ) = parameters
+    φ = φnode(i, j, k, grid, Center(), Center(), Center())
+    p = @inbounds fields.p[i, j, k]
+    σ = p / surface_pressure(i, j, grid, fields, parameters)
+    kᵀ = kᵃ + (kˢ - kᵃ) * boundary_layer_fraction(σ, parameters) * cos(deg2rad(φ))^4
+    Tᵉ = equilibrium_temperature(φ, p, parameters)
+    return @inbounds - kᵀ * (fields.T[i, j, k] - Tᵉ)
+end
+
+# The friction acts on the momentum densities. The relaxation is a temperature tendency, which
+# [`TemperatureForcing`](@ref) converts for the thermodynamic variable that the model evolves.
+
+forcing = (ρu = Forcing(x_momentum_friction; discrete_form=true, parameters),
+           ρv = Forcing(y_momentum_friction; discrete_form=true, parameters),
+           E = TemperatureForcing(Forcing(temperature_relaxation; discrete_form=true, parameters)))
 
 model = AtmosphereModel(grid; dynamics, coriolis, forcing,
                         advection = WENO(order=5),

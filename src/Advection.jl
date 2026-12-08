@@ -348,17 +348,16 @@ const FluxLimitedAVIDWENO = WENO{<:Any, <:Any, <:Any, <:AdaptiveVerticallyImplic
     flux_limited_flux_divergence(i, j, k, grid, advection, ρ, U, c)
 
 # The horizontal part of `div_ρUc`, from the same face fluxes
-@inline AtmosphereModels.horizontal_div_ρUc(i, j, k, grid, advection, ρ, U, c) =
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, advection, ρ, U, c) =
     V⁻¹ᶜᶜᶜ(i, j, k, grid) * (δxᶜᵃᵃ(i, j, k, grid, tracer_mass_flux_x, ρ, advection, U.u, c) +
-                              δyᵃᶜᵃ(i, j, k, grid, tracer_mass_flux_y, ρ, advection, U.v, c))
+                             δyᵃᶜᵃ(i, j, k, grid, tracer_mass_flux_y, ρ, advection, U.v, c))
 
-@inline AtmosphereModels.horizontal_div_ρUc(i, j, k, grid, ::Nothing, ρ, U, c) = zero(grid)
-@inline AtmosphereModels.horizontal_div_ρUc(i, j, k, grid, ::BoundsPreservingWENO, ρ, U, ::ZeroField) = zero(grid)
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, ::Nothing, ρ, U, c) = zero(grid)
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, ::BoundsPreservingWENO, ρ, U, ::ZeroField) = zero(grid)
 
-@inline function AtmosphereModels.horizontal_div_ρUc(i, j, k, grid, advection::BoundsPreservingWENO, ρ, U, c)
-    return V⁻¹ᶜᶜᶜ(i, j, k, grid) * (clamped_face_flux_x_divergence(i, j, k, grid, advection, ρ, U.u, c) +
-                                     clamped_face_flux_y_divergence(i, j, k, grid, advection, ρ, U.v, c))
-end
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, advection::BoundsPreservingWENO, ρ, U, c) =
+    V⁻¹ᶜᶜᶜ(i, j, k, grid) * (bounded_tracer_flux_divergence_x(i, j, k, grid, advection, ρ, U.u, c) +
+                             bounded_tracer_flux_divergence_y(i, j, k, grid, advection, ρ, U.v, c))
 
 # A bounds-preserving WENO whose vertical time discretization is adaptive-implicit.
 const BoundsPreservingAVIDWENO = WENO{<:Any, <:Any, <:Any, <:AdaptiveVerticallyImplicitDiscretization, <:BoundsPreservation}

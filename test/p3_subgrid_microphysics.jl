@@ -207,3 +207,95 @@ total_water(model) = (μ = model.microphysical_fields; ρ = column_values(model.
     centers = sum(ρ .* diff(zᶠ) .* column_values(cl.Bᴸ))
     @test centers ≈ faces rtol = 1e-10
 end
+
+@testset "P3 subgrid microphysics: the equilibrium condensate at the cloud the stage ends with [$FT]" for FT in (Float64, Float32)
+    # The cloud the stage ends with, q = q₀ + w q★(q), with q★ the equilibrium condensate of the placement at q
+    constants = ThermodynamicConstants(FT)
+    p3 = P3Microphysics(FT; condensation = SubgridCondensation(PrescribedStatistics(zero(FT)); processes = AllProcesses()))
+    T = FT(288)
+    𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), MoistureMassFractions(FT(1e-2), zero(FT), zero(FT)),
+                                                            FT(1e5), FT(9e4)), T, constants)
+    ρ = density(𝒰, constants)
+    qᵛ⁺ˡ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
+    transport = PPP.air_transport_properties(T, FT(9e4), constants)
+    nᶜˡ = FT(1e8)
+    statistics(a, μ, σ₁, σ₂, ωᵐ) = (; a = FT.((a, 1 - a)), μ = FT.((μ, -a * μ / (1 - a))), σ = FT.((σ₁, σ₂)), f⁺ = FT(a),
+                                     ωᵐ = FT(ωᵐ))
+    worst = zero(FT)
+    for stats in (statistics(0.1, 1.5e-3, 3e-4, 2e-4, 0), statistics(0.05, 5e-4, 1e-4, 5e-5, 1e-2),
+                  statistics(0.2, 1.5e-3, 3e-4, 5e-5, 1e-3)),
+        excess in (-1e-3, -2e-4, 2e-4), qᶜˡ in (1e-5, 2e-4, 1e-3), w in (0.1, 0.5, 0.97, 0.999), c̃ in (0.0, 2e-4, 2e-3)
+
+        qᵛ = qᵛ⁺ˡ + FT(excess)
+        q = MoistureMassFractions(qᵛ, FT(qᶜˡ), zero(FT))
+        cloud = PPP.diagnose_cloud_dsd(p3, FT(qᶜˡ), nᶜˡ, ρ)
+        d = subgrid_process_distribution(p3.condensation, stats, qᵛ, qᵛ⁺ˡ, FT(qᶜˡ), q, T, constants, p3, ρ, transport, cloud)
+        Γ = PPP.placed_condensation_correlation(d, zero(FT))
+        saturation_excess = qᵛ - qᵛ⁺ˡ + d.ξˡ * FT(c̃)
+        q★(x) = PPP.placed_equilibrium_condensate(d, x, Γ, saturation_excess, d.ξˡ, p3, ρ, transport, nᶜˡ)
+
+        # At the cloud of the distribution, the placement is that of the distribution
+        placement = PPP.placement_with_cloud_liquid(d, FT(qᶜˡ), p3, ρ, transport, nᶜˡ)
+        @test placement.χ == d.χ && placement.λ == d.λ && placement.subsaturated_share == d.subsaturated_share
+
+        q₀ = FT(c̃) * (1 - FT(w))
+        solution = PPP.end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, d.ξˡ, q₀, FT(w), p3, ρ, transport, nᶜˡ)
+        q⁺ = solution.cloud_liquid
+        @test q₀ ≤ q⁺ ≤ q₀ + FT(w) * q★(q₀)
+        # The relaxation ends at the cloud whose equilibrium condensate it relaxes toward
+        @test abs(q⁺ - q₀ - FT(w) * solution.equilibrium) ≤ 4 * eps(FT) * max(q₀, q⁺, FT(w) * q★(q₀))
+        # and that is the equilibrium condensate at q⁺, to round-off, where q★ is continuous (above P3's smallest
+        # cloud mass, below which the droplets' relaxation rate and with it the placement jump)
+        # (or, where q★ is steep, to a bracket of the round-off of q⁺)
+        if q⁺ > 200 * p3.minimum_mass_mixing_ratio
+            residual = abs(q⁺ - q₀ - FT(w) * q★(q⁺)) / max(q⁺, FT(w) * q★(q⁺))
+            worst = max(worst, residual)
+            @test residual ≤ 4 * eps(FT) || solution.bracket ≤ 2 * eps(FT) * q⁺
+        end
+    end
+    @info "End-of-stage cloud [$FT]: largest |q⁺ - q₀ - w q★(q⁺)| / q⁺ above 2e-12 kg/kg of $(worst / eps(FT)) eps (steep q★ converges to a bracket of 2 eps instead)"
+end
+
+# A shallow cloud layer on the BOMEX sounding (Siebesma et al. 2003, moistened by 1.5 g/kg around 900 m), with
+# the TKE closure's distribution and its surface fluxes. Its cloud adjusts to the placed equilibrium over the first
+# steps; with the placement evaluated at the cloud the stage starts from, each stage of a long step jumped to a
+# lagged target and the first 30 minutes held about 12 % more cloud at Δt = 300 s than at Δt = 10 s.
+function cloud_layer_column(; FT = Float64)
+    grid = RectilinearGrid(CPU(), FT; size = 40, z = (0, 3000), topology = (Flat, Flat, Bounded))
+    constants = ThermodynamicConstants(FT)
+    reference_state = ReferenceState(grid, constants; base_pressure = 101500, potential_temperature = 299.1)
+    boundary_conditions = (; ρθ = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.16 * 8e-3)),
+                             ρqᵗ = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.16 * 5.2e-5)))
+    condensation = SubgridCondensation(TurbulenceClosureStatistics(); processes = AllProcesses())
+    microphysics = PredictedParticlePropertiesMicrophysics(FT; thermodynamic_constants = constants, condensation)
+    closure = TKEBasedTurbulenceClosure(FT; subgrid_distribution = DoubleGaussian(FT), stability_functions = ColumnStabilityDamping())
+    model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
+                            microphysics, closure, boundary_conditions)
+    θˡ(z) = z < 520 ? 298.7 : z < 1480 ? 298.7 + (z - 520) * 3.7 / 960 :
+            z < 2000 ? 302.4 + (z - 1480) * 5.8 / 520 : 308.2 + (z - 2000) * 3.65 / 1000
+    qᵗ(z) = 1e-3 * (z < 520 ? 17 - 0.7z / 520 : z < 1480 ? 16.3 - 5.6 * (z - 520) / 960 :
+            z < 2000 ? 10.7 - 6.5 * (z - 1480) / 520 : 4.2 - 1.2 * (z - 2000) / 1000) + 1.5e-3 * exp(-((z - 900) / 400)^2)
+    set!(model; θ = θˡ, qᵗ, u = z -> z < 700 ? -8.75 : -8.75 + 1.8e-3 * (z - 700), ρe = z -> 1.1 * max(0, 1 - z / 2000) + 1e-4)
+    return model
+end
+
+liquid_water_path(model) = (ρ = column_values(model.dynamics.reference_state.density);
+    1000 * sum(ρ .* column_values(model.microphysical_fields.qᶜˡ) .* diff(znodes(model.grid, Face()))))
+
+@testset "P3 subgrid microphysics: the cloud of a column at long and short time steps" begin
+    # The liquid water path every 5 minutes over the first 30
+    function liquid_water_paths(Δt)
+        model = cloud_layer_column()
+        paths = Float64[]
+        for n in 1:round(Int, 1800 / Δt)
+            time_step!(model, Δt)
+            n * Δt % 300 == 0 && push!(paths, liquid_water_path(model))
+        end
+        return paths
+    end
+    long = liquid_water_paths(300)
+    short = liquid_water_paths(10)
+    @info "Liquid water path every 5 minutes (g/m²): Δt = 300 s $(round.(long, sigdigits = 3)), Δt = 10 s $(round.(short, sigdigits = 3))"
+    @test all(isfinite, long) && minimum(short) > 1
+    @test abs(sum(long) - sum(short)) ≤ sum(short) / 20
+end

@@ -54,7 +54,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
     # Synchronous: nothing completes an asynchronous fill here, so on a `Distributed` grid the halos
     # of every prognostic that is not filled again below (the tracers) would never be received.
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
-    compute_auxiliary_variables!(model)
+    compute_auxiliary_variables!(model; fill_momentum = false) # momentum ⊂ prognostic_fields, filled just above
     update_boundary_conditions!(prognostic_fields(model), model)
     update_radiation_fluxes!(model.radiation, model)
     compute_forcings!(model)
@@ -126,13 +126,13 @@ end
 # The specific field each scheme reconstructs, keyed like `advection`. `momentum` limits
 # nothing; the rest name a scalar Breeze advects as a mass fraction.
 @inline function reconstructed_fields(model, advection::NamedTuple{names}) where names
-    everything = merge((; momentum = nothing), specific_prognostic_scalar_fields(model))
+    everything = merge((; momentum = nothing), specific_closure_scalar_fields(model))
     return NamedTuple{names}(everything)
 end
 
 # The specific field of each closure scalar, in the order of `closure_scalar_names`. The tracers
 # are specific only between `tracer_density_to_specific!` and `tracer_specific_to_density!`.
-@inline function specific_prognostic_scalar_fields(model)
+@inline function specific_closure_scalar_fields(model)
     θ = NamedTuple{(thermodynamic_density_name(model.formulation),)}((specific_thermodynamic_field(model.formulation),))
     q = NamedTuple{(moisture_prognostic_name(model.microphysics),)}((specific_prognostic_moisture(model),))
     micro = NamedTuple{prognostic_field_names(model.microphysics)}(
@@ -140,6 +140,9 @@ end
             prognostic_field_names(model.microphysics)))
     return merge(θ, q, micro, model.tracers)
 end
+
+# The prognostic scalars in specific form, by the name the hydrostatic dynamics use
+@inline specific_prognostic_scalar_fields(model) = specific_closure_scalar_fields(model)
 
 function tracer_density_to_specific!(tracers, density)
     # TODO: do all tracers a single kernel
@@ -168,7 +171,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Compute velocities from momentum: `u = ρu / ρ` for each velocity component.
 
 """
-function compute_velocities!(model::AtmosphereModel)
+function compute_velocities!(model::AtmosphereModel; fill_momentum = true)
     # Ensure halos are filled before velocity computation (not every caller is `update_state!`).
     # Thread clock and model fields so time-dependent boundary conditions
     # (e.g. continuous-callable or FieldTimeSeries Open BCs) on density/momentum
@@ -178,7 +181,7 @@ function compute_velocities!(model::AtmosphereModel)
     # would see last-stage values.
     density = continuity_density(model.dynamics)
     fill_halo_regions!(density, boundary_condition_args(model)...)
-    fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
+    fill_momentum && fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
 
     @apply_regionally launch_compute_velocities!(model)
 
@@ -299,9 +302,9 @@ Compute auxiliary model variables:
     * specific thermodynamic variable (``s = ρs / ρ`` or ``θ = ρθ / ρ``)
     * moisture mass fraction ``qᵗ = ρqᵗ / ρ``
 """
-function compute_auxiliary_variables!(model)
+function compute_auxiliary_variables!(model; fill_momentum = true)
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
-    compute_velocities!(model)
+    compute_velocities!(model; fill_momentum)
 
     # Dispatch on thermodynamic formulation type
     compute_auxiliary_thermodynamic_variables!(model)

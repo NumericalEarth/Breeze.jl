@@ -134,6 +134,7 @@ struct P3Phase2Rates{FT}
     whole_particle_clipping :: Bool
     nucleation_mass :: FT
     nucleation_number :: FT
+    nucleation_fraction :: FT  # the nucleating fraction of the cell (0 or 1 without a subgrid distribution)
     cloud_freezing_mass :: FT
     cloud_freezing_number :: FT
     rain_freezing_mass :: FT
@@ -496,7 +497,7 @@ end
     # Ice nucleation
     # =========================================================================
     nucleation_existing_number = ifelse(whole_particle_clipping, zero(FT), nⁱ)
-    nuc_q, nuc_n = deposition_nucleation_rate(
+    nuc_q, nuc_n, nuc_f = deposition_nucleation_rate(
         p3, T, qᵛ, qᵛ⁺ⁱ, nucleation_existing_number, ρ, distribution, state.qᵛ⁺ˡ)
     cloud_frz_q, cloud_frz_n = immersion_freezing_cloud_rate(p3, qᶜˡ, Nᶜˡ, T, ρ)
     μʳ = zero(FT)
@@ -525,7 +526,7 @@ end
         cloud_rim, cloud_rim_n, rain_rim, rain_rim_n, ρᶠ_new,
         wg_cloud, wg_rain, wg_shed, wg_shed_n, wg_densif_mass, wg_densif_vol,
         shed, shed_n, refrz, complete_melt, melt_n, whole_particle_clipping,
-        nuc_q, nuc_n, cloud_frz_q, cloud_frz_n, rain_frz_q, rain_frz_n,
+        nuc_q, nuc_n, nuc_f, cloud_frz_q, cloud_frz_n, rain_frz_q, rain_frz_n,
         cloud_warm_q, cloud_warm_n, rain_warm_q, rain_warm_n
     )
 end
@@ -730,8 +731,17 @@ end
     shed = shed + inactive_coating_cleanup
     shed_n = shed_n + inactive_coating_cleanup / parameters.shed_drop_mass
     refrz = phase2.refreezing
-    nuc_q = phase2.nucleation_mass
-    nuc_n = phase2.nucleation_number
+    # Deposition nucleation relaxes nⁱ toward the ice-nucleating particle number nⁱⁿᵖ at the
+    # rate f (nⁱⁿᵖ - nⁱ) / τⁿᵘᶜ, f the nucleating fraction of the cell. Advanced by backward Euler
+    # over a stage of length Δt it closes the gap by (nⁱⁿᵖ - nⁱ) f Δt / (τⁿᵘᶜ + f Δt) and never passes
+    # nⁱⁿᵖ, which weights the explicit rate by τⁿᵘᶜ / (τⁿᵘᶜ + f Δt) (f = 1 or 0 without a subgrid
+    # distribution). Without a stage (gridless rates, before the first time step) Δt = 0 and the
+    # explicit rate is kept.
+    τⁿᵘᶜ = convert(FT, parameters.ice_nucleation_timescale)
+    nucleation_interval = liquid_interval(liquid_stage, zero(FT))
+    nucleation_weight = τⁿᵘᶜ / (τⁿᵘᶜ + phase2.nucleation_fraction * nucleation_interval)
+    nuc_q = nucleation_weight * phase2.nucleation_mass
+    nuc_n = nucleation_weight * phase2.nucleation_number
     cloud_frz_q = phase2.cloud_freezing_mass
     cloud_frz_n = phase2.cloud_freezing_number
     rain_frz_q = phase2.rain_freezing_mass
