@@ -824,20 +824,26 @@ end
 @inline water_sum(i, j, k, ::Tuple{}) = false
 @inline water_sum(i, j, k, ρqˣ::Tuple) = @inbounds first(ρqˣ)[i, j, k] + water_sum(i, j, k, Base.tail(ρqˣ))
 
-# ρc follows the dry air of its layer: ρᵈ = ρ - Σ ρqˣ with the layer density ρ = Δp / (g Δz) of the
-# surface pressure, before and after the projection (the masses of the water are kept: `ρqˣ` is the
-# water before the projection). With
-# `rediagnosed`, `update_state!` will carry ρc at a fixed specific value to the density of the new
-# surface pressure (a pressure-level grid): the factor Δp⁻ / Δp is taken here.
+# ρc follows the dry air of its layer: its mass per unit area is multiplied by that of the dry air after
+# the projection over that before it, (Δp - g W) / (Δp⁻ - g W), with W the mass of the water of the
+# layer, which the projection keeps (`ρqˣ` is the water before the projection).
+#
+# The masses are those of the surface pressure before the projection. On the σ grid a density is a mass
+# per unit of the coordinate, W = ρqᵗ Δz. On a pressure-level grid (`rediagnosed`) a density is read
+# with the depth Δp / (g ρ) of the current surface pressure, and the kernel runs after the projection:
+# the water before it is W = ρqᵗ Δz Δp⁻ / Δp. With the depth of the projected surface pressure
+# instead, W was off by Δp / Δp⁻ and the ratio by q (δp / p)² in every layer whose mass the
+# projection changes, always of one sign: 5e-14 per step in the lowest layer of the columns where
+# rain leaves the last degree in the surface pressure. `update_state!` will then carry ρc at a fixed
+# specific value to the density of the new surface pressure: the factor Δp⁻ / Δp is taken here.
 @kernel function _follow_dry_air!(ρc, grid, ρqˣ, A, B, pˢ, pˢ⁻, g, rediagnosed)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         Δp⁻ = (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ⁻[i, 1]
         Δp = layer_pressure_thickness(i, j, k, A, B, pˢ)
-        ρqᵗ = water_sum(i, j, k, ρqˣ)
-        gΔz = g * Δzᶜᶜᶜ(i, j, k, grid)
-        dry = (Δp / gΔz - ρqᵗ) / (Δp⁻ / gΔz - ρqᵗ)
-        ρc[i, j, k] *= ifelse(rediagnosed, Δp⁻ / Δp, one(Δp)) * dry
+        kept = ifelse(rediagnosed, Δp⁻ / Δp, one(Δp))
+        gW = water_sum(i, j, k, ρqˣ) * g * Δzᶜᶜᶜ(i, j, k, grid) * kept
+        ρc[i, j, k] *= kept * (Δp - gW) / (Δp⁻ - gW)
     end
 end
 
