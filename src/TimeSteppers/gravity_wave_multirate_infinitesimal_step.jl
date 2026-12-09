@@ -594,6 +594,60 @@ function complete_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, mod
 
     set_completed_scalars!(timestepper.scalar_stages, timestepper, model, i)
 
+    closure_solves_of_stage!(timestepper, model, i, Δt)
+
+    return nothing
+end
+
+# The vertically implicit solves of the closure of the model over stage `i`, of length dᵢ Δt, on the state the stage
+# completed, in the order of every time stepper (`implicit_solves_with_closure_hooks!`). The later stages read the
+# increment ΔYᵢ of this stage rather than its state, so the change the solves make is added to ΔYᵢ, in the units of
+# the stages (`stage_unit_value`). Nothing without a closure.
+function closure_solves_of_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, model, i, Δt)
+    isnothing(model.closure) && return nothing
+
+    Δtᵢ = timestepper.tableau.d[i] * Δt
+    ΔYᵢ = stage_increment(timestepper, i)
+
+    add_stage_values!(ΔYᵢ, model, -1)
+
+    solve!(names) = stage_implicit_solves!(model.closure_fields, model, names, Δtᵢ)
+    solved(name) = !skip_vertical_diffusion(model, name)
+    implicit_solves_with_closure_hooks!(solve!, solved, () -> nothing, model, Δtᵢ)
+
+    add_stage_values!(ΔYᵢ, model, +1)
+
+    return nothing
+end
+
+# The value of a prognostic in the units of the increments of the stages: the velocities and the surface pressure as
+# they are; the potential temperature density per unit volume of the cell at the start of the stage, as the substeps
+# advance it (`set_substepped_scalar_sum!`); every other scalar as its mass per unit area at the present surface
+# pressure (`set_scalar_sum!`). On a grid that is not a `PressureLevelGrid` every value is the prognostic itself.
+@inline stage_unit_value(i, j, k, grid, ρc, ::Val{:plain}) = @inbounds ρc[i, j, k]
+@inline stage_unit_value(i, j, k, grid, ρc, ::Val{:mass}) = present_scalar_layer_mass(i, j, k, grid, ρc)
+@inline stage_unit_value(i, j, k, grid, ρc, ::Val{:volume}) =
+    present_scalar_layer_mass(i, j, k, grid, ρc) / layer_mass_tendency(i, j, k, grid, one(grid))
+
+@inline present_scalar_layer_mass(i, j, k, grid, ρc) = @inbounds ρc[i, j, k]
+@inline present_scalar_layer_mass(i, j, k, grid::PressureLevelGrid, ρc) =
+    @inbounds layer_mass(i, j, k, grid) * ρc[i, j, k] / grid.z.density[i, j, k]
+
+stage_unit(name) = name === :ρθ ? Val(:volume) : name ∈ gravity_wave_prognostic_names ? Val(:plain) : Val(:mass)
+
+@kernel function _add_stage_value!(ΔY, grid, ρc, sign, unit)
+    i, j, k = @index(Global, NTuple)
+    @inbounds ΔY[i, j, k] += sign * stage_unit_value(i, j, k, grid, ρc, unit)
+end
+
+function add_stage_values!(ΔY, model, sign)
+    prognostic = prognostic_fields(model)
+    for name in keys(ΔY)
+        a = ΔY[name]
+        grid = a.grid
+        @apply_regionally launch!(grid.architecture, grid, ssp_rk3_substep_parameters(grid, a), _add_stage_value!,
+                                  a, grid, prognostic[name], convert(eltype(grid), sign), stage_unit(name))
+    end
     return nothing
 end
 

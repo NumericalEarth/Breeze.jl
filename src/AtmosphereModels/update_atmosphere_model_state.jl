@@ -875,6 +875,46 @@ Return `timestepper` holding the stage storage of the closure (see
 materialize_closure_stage_storage(timestepper, closure_fields, closure, grid) = timestepper
 
 #####
+##### The closure of a dynamics that evaluates it in a geometry of its own
+#####
+#
+# A dynamics whose vertical coordinate is not a height (`HydrostaticDynamics`) evaluates the `closure` of the model in
+# the heights of its columns and solves the closure's fluxes in the budgets of its own coordinate. These four
+# functions are where it does so; their defaults are the closure as every other dynamics has it.
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The `closure` of a model with `dynamics`, before its tracers are filled in. The default is `closure`.
+"""
+dynamics_closure(dynamics, closure) = closure
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Build the fields of `closure` for a model with `dynamics`. The default is `build_closure_fields` on `grid`.
+"""
+build_dynamics_closure_fields(dynamics, grid, clock, scalar_names, boundary_conditions, closure, microphysics) =
+    build_closure_fields(nothing, grid, clock, scalar_names, boundary_conditions, closure)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The vertically implicit diffusion solver of the time stepper of a model with `dynamics` and a closure with the time
+discretization `time_discretization`. The default is the tridiagonal solver of `grid` for a vertically implicit closure.
+"""
+dynamics_implicit_diffusion_solver(dynamics, time_discretization, grid) = implicit_diffusion_solver(time_discretization, grid)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Solve the prognostics `names` (a tuple) of `model` vertically implicitly over a stage of length `Δt`, the `solve!` of
+`implicit_solves_with_closure_hooks!`. `TimeSteppers` defines the default, the solve of each with the implicit solver
+of the time stepper; closure fields that solve in their own coordinate extend it.
+"""
+function stage_implicit_solves! end
+
+#####
 ##### The hooks of a tuple of closures: each member's, in the order of the tuple
 #####
 

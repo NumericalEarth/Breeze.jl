@@ -327,7 +327,7 @@ function AtmosphereModel(grid;
                                                         prognostic_microphysical_fields,
                                                         tracers)
 
-    implicit_solver = implicit_diffusion_solver(time_discretization(closure), grid)
+    implicit_solver = dynamics_implicit_diffusion_solver(dynamics, time_discretization(closure), grid)
 
     # Build a vertical tridiagonal solver for adaptive implicit vertical advection even when the
     # closure is explicit. When both are present, the diffusion and advection diagonals are summed
@@ -374,8 +374,9 @@ function AtmosphereModel(grid;
     # Fill the closure's tracer-indexed diffusivities. For a per-column *array* of closures,
     # `materialize_closure` (extended in `SingleColumnMode`) maps over the array and moves it to the
     # grid architecture; a scalar closure just gets `with_tracers`.
-    closure = materialize_closure(closure, scalar_names, arch)
-    closure_fields = build_closure_fields(nothing, grid, clock, scalar_names, regularized_boundary_conditions, closure)
+    closure = materialize_closure(dynamics_closure(dynamics, closure), scalar_names, arch)
+    closure_fields = build_dynamics_closure_fields(dynamics, grid, clock, scalar_names, regularized_boundary_conditions,
+                                                   closure, microphysics)
 
     # What the closure keeps from stage to stage of a time stepper that recombines its stages.
     timestepper = materialize_closure_stage_storage(timestepper, closure_fields, closure, grid)
