@@ -38,8 +38,10 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Sp
                                    sediment_over_time_step!,
                                    requires_pressure_level_grid, flux_carried_value,
                                    compute_density_potential_temperature!,
-                                   buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment,
-                                   compute_filter_tangent!
+                                   buoyancy_tangent_fields, compute_buoyancy_tangent!, buoyancy_increment, water_increment,
+                                   compute_filter_tangent!,
+                                   buoyancy_tangent_state, buoyancy_sensitivities, water_density_contents,
+                                   water_content_arguments, finite_or_zero, water_densities
 using Breeze.HydrostaticMoistTurbulence: MoistTurbulentMixing
 using Breeze.Thermodynamics: MoistureMassFractions, dry_air_gas_constant
 using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure
@@ -61,7 +63,7 @@ using Adapt: Adapt
 using KernelAbstractions: @kernel, @index
 
 using OffsetArrays: OffsetArray
-using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, PressureLevelGrid
+using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, PressureLevelGrid, layer_mass_tendency
 
 using Breeze.TimeSteppers: multirate_infinitesimal_step_tableau, maybe_prepare_first_time_step!, store_initial_state!,
                            SSPRungeKutta3, layer_mass_scalar_names, convert_tendencies_to_layer_mass!, set_scalar_sum!
@@ -95,6 +97,7 @@ include("dynamics/spectral_derivatives.jl")
 include("dynamics/diagnostics.jl")
 include("dynamics/tendencies.jl")
 include("dynamics/physics_coupling.jl")
+include("dynamics/batched_dynamics.jl")
 
 # Transport
 include("transport/eulerian_spectral_transport.jl")
@@ -104,8 +107,10 @@ include("transport/semilagrangian_transport.jl")
 # The end of the step
 include("end_of_step/projection.jl")
 include("end_of_step/water_fill.jl")
+include("end_of_step/batched_water_fill.jl")
 
 # The time steppers
 include("steppers/exponential_multirate_infinitesimal_step.jl")
+include("steppers/batched_exponential_stage.jl")
 
 end # module

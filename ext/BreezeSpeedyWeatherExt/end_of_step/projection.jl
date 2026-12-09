@@ -17,8 +17,9 @@ function update_damping!(op, Δt)
 end
 
 # θ = ρθ / ρ, and ρθ = θ ρ, with the layer density ρ = (ΔA + ΔB pˢ) / (g Δz) of the surface pressure pˢ
-@inline layer_pressure_thickness(i, j, k, A, B, pˢ) =
-    @inbounds (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ[i, j, 1]
+@inline layer_pressure_thickness(i, j, k, A, B, pˢ) = layer_pressure_thickness(i, j, k, A, B, @inbounds pˢ[i, j, 1])
+@inline layer_pressure_thickness(i, j, k, A, B, pˢ::Number) =
+    @inbounds (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ
 
 @kernel function _divide_by_layer_density!(θ, grid, ρθ, A, B, pˢ, g)
     i, j, k = @index(Global, NTuple)
@@ -153,11 +154,16 @@ end
 # Internal prototyping switch (not public API): `:last_degree` is the previous projection.
 const SURFACE_PRESSURE_PROJECTION = Ref(:truncation)
 
+# The area mean of the surface pressure, as a 1 × 1 array on the architecture of the grid
+function area_mean(pˢ)
+    area = parent(pˢ.grid.Azᶜᶜᵃ)
+    return sum(surface(pˢ) .* area, dims = 1) ./ sum(area, dims = 1)
+end
+
 function HydrostaticEquations.project_surface_pressure!(op::SpectralHorizontalOperator, dynamics)
     pˢ = dynamics.surface_pressure
     if SURFACE_PRESSURE_PROJECTION[] === :truncation
-        area = parent(pˢ.grid.Azᶜᶜᵃ)
-        p̄ = sum(surface(pˢ) .* area, dims=1) ./ sum(area, dims=1)
+        p̄ = area_mean(pˢ)
         grid_data(op.grid_surface) .= surface(pˢ) .- p̄
         to_spectral!(op.spectral_surface, op.grid_surface, op)
         truncate_last_degree!(op.spectral_surface)
@@ -322,7 +328,10 @@ end
 # Whether the global mass M of a density (its cell masses in `m`) has one clear sign
 dominant_sign(M, m) = abs(M) ≥ compensated_sum(abs.(m)) / 2
 
-function spectral_projection!(model, Δt)
+spectral_projection!(model, Δt) = spectral_projection!(model, Δt, model.dynamics.horizontal_operator.transform)
+
+# Field by field; the batched transform has its own method
+function spectral_projection!(model, Δt, transform)
     op = model.dynamics.horizontal_operator
     grid = model.grid
     arch = grid.architecture

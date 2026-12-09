@@ -59,7 +59,11 @@ function compute_flux_divergences!(grid::PressureLevelGrid, model, op, u, v, ρ,
     return nothing
 end
 
-function compute_spectral_derivatives!(::EulerianSpectralTransport, model)
+compute_spectral_derivatives!(transport::EulerianSpectralTransport, model) =
+    compute_spectral_derivatives!(transport, model, model.dynamics.horizontal_operator.transform)
+
+# Field by field, with the transforms of SpeedyTransforms; the batched transform has its own method
+function compute_spectral_derivatives!(::EulerianSpectralTransport, model, transform)
     op = model.dynamics.horizontal_operator
     G = op.grid_scratch
     S = op.spectral_scratch
@@ -91,6 +95,9 @@ function compute_spectral_derivatives!(::EulerianSpectralTransport, model)
 
     return nothing
 end
+
+# The mass flux divergence of each layer, which continuity reads (the batched transform has its own method)
+mass_flux_divergence(op) = grid_data(op.grid_scratch.D)
 
 # The mass of the layers per unit area, m = ρ Δz, which the fluxes along the coordinate surfaces
 # carry: with the same operations as `compute_flux_divergences!`, so that the flux of a uniform

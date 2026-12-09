@@ -4,8 +4,8 @@
 
 struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT, WF, IA}
     transform :: T
-    grid_scratch :: SG          # NamedTuple of N × Nz grid variables
-    spectral_scratch :: SV      # NamedTuple of Nz-layer spectral variables
+    grid_scratch :: SG          # NamedTuple of N × Nz grid variables, or nothing (`field_by_field_scratch`)
+    spectral_scratch :: SV      # NamedTuple of Nz-layer spectral variables, or nothing
     spectral_surface :: S2      # one-layer spectral variable, for pˢ
     grid_surface :: G2          # one-layer grid variable
     coslat :: C                 # cos φ of each column, N × 1
@@ -27,10 +27,17 @@ Base.summary(::SpectralHorizontalOperator) = "SpectralHorizontalOperator"
 
 const ΩEarth = 7.292e-5
 
-# Internal benchmarking switch (not public API): :fft (default) or :matrix
-const SPECTRAL_TRANSFORM = Ref(:fft)
-spectral_transform(spectral_grid, kind::Symbol) =
-    kind === :matrix ? SpeedyWeather.MatrixSpectralTransform(spectral_grid) : SpectralTransform(spectral_grid)
+# Internal benchmarking switch (not public API): :batched (default; `operator/batched_transform.jl`), or
+# SpeedyTransforms' own transforms, field by field: :fft or :matrix
+const SPECTRAL_TRANSFORM = Ref(:batched)
+
+function spectral_transform(spectral_grid, kind::Symbol, arch, grid)
+    kind === :batched && return BatchedSpectralTransform(arch, eltype(grid), grid.conformal_mapping,
+                                                         batched_transform_columns(size(grid, 3)); radius = grid.radius)
+    kind === :matrix && return SpeedyWeather.MatrixSpectralTransform(spectral_grid)
+    kind === :fft && return SpectralTransform(spectral_grid)
+    throw(ArgumentError("SPECTRAL_TRANSFORM must be :batched, :fft or :matrix, got :$kind"))
+end
 
 # The default of `hyperdiffusion_time_scale` (the docstring is with the function, in `HydrostaticEquations`)
 HydrostaticEquations.default_hyperdiffusion_time_scale(truncation) = 4 * 3600 * (63 / truncation)^1.5
@@ -44,15 +51,12 @@ function HydrostaticEquations.materialize_horizontal_operator(discretization::Sp
     Nz = size(grid, 3)
     N = size(grid, 1)
     spectral_grid = speedy_spectral_grid(arch, FT, grid.conformal_mapping, Nz)
-    transform = spectral_transform(spectral_grid, SPECTRAL_TRANSFORM[])
+    transform = spectral_transform(spectral_grid, SPECTRAL_TRANSFORM[], arch, grid)
 
     grid_variable(n = Nz) = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, n)
     spectral_variable(n = Nz) = zeros(spectral_grid.SpectralVariable3D, spectral_grid.spectrum, n)
 
-    grid_names = (:U, :V, :ζ, :D, :Fθ, :Fq, :Eˣ, :Eʸ, :Πˣ, :Πʸ, :work)
-    spectral_names = (:a, :b, :c, :d)
-    grid_scratch = NamedTuple{grid_names}(Tuple(grid_variable() for _ in grid_names))
-    spectral_scratch = NamedTuple{spectral_names}(Tuple(spectral_variable() for _ in spectral_names))
+    grid_scratch, spectral_scratch = field_by_field_scratch(transform, grid_variable, spectral_variable)
 
     cpu_grid = on_architecture(CPU(), grid)
     φ = [cpu_grid.φᶜᶜᵃ[i, 1] for i in 1:N, _ in 1:1]
@@ -72,6 +76,16 @@ function HydrostaticEquations.materialize_horizontal_operator(discretization::Sp
                                       Ref(zero(FT)), spectral_grid.spectrum.lmax,
                                       WaterFill(arch, speedy_spectral_grid(CPU(), Float64, grid.conformal_mapping, Nz).grid),
                                       ImplicitVerticalAdvection(arch, FT, N, Nz))
+end
+
+# The scratch of the dynamics that transforms field by field: N × Nz grid variables and spectral variables of
+# Nz layers. A transform with its own scratch has a method that builds none.
+function field_by_field_scratch(transform, grid_variable, spectral_variable)
+    grid_names = (:U, :V, :ζ, :D, :Fθ, :Fq, :Eˣ, :Eʸ, :Πˣ, :Πʸ, :work)
+    spectral_names = (:a, :b, :c, :d)
+    grid_scratch = NamedTuple{grid_names}(Tuple(grid_variable() for _ in grid_names))
+    spectral_scratch = NamedTuple{spectral_names}(Tuple(spectral_variable() for _ in spectral_names))
+    return grid_scratch, spectral_scratch
 end
 
 # `M` is the moisture of the dynamics: `Nothing` for dry air, `HydrostaticMoisture` with a microphysics scheme

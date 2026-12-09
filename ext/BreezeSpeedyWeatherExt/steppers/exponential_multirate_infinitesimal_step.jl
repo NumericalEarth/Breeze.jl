@@ -124,7 +124,7 @@ end
 ##### The operator
 #####
 
-struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2, GW, BT}
+struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2, GW, BT, BM}
     Δt :: FT
     Eᵀ :: CM            # complex Nz × Nz: layer = modal * Eᵀ
     E⁻ᵀ :: CM           # modal = layer * E⁻ᵀ
@@ -139,16 +139,29 @@ struct SpectralGravityWaveOperator{FT, CM, RM, RV, TB, CL, LV, MS, GA, SA, MS2, 
     frozen :: GA        # (pˢ = N × 1, ρ = N × Nz, Π = N × Nz, Πᶠ = N × (Nz + 1)) at the start of the step; on a
                         # pressure-level grid pˢ is pˢ - pᵗ and ρ the layer mass Δp / g, the units of the
                         # increments of the scalars
-    spectral :: SA      # scratch: (zero, work) spectral variables
-    scratch :: MS2      # modal scratch of a stage, nlm × Nz complex
+    spectral :: SA      # scratch: (zero, work) spectral variables, or nothing for the batched stage
+    scratch :: MS2      # modal scratch of a stage, nlm × Nz complex (`modal_scratch_names`)
     correction_mass_flux :: GW   # N × (Nz + 1): the mass flux of the correction transport through the z-faces
     tangent :: BT       # moist air: the tangent (a, e, sᵖ) of the buoyancy at the start of the step, in the
                         # units of the increments of the scalars; `nothing` in dry air
+    batched :: BM       # (Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃) real, for the kernels of the batched stage, or nothing
 end
 
 # The tangent of the buoyancy of the frozen state: moist air only
 buoyancy_tangent(model) = nothing
 buoyancy_tangent(model::MoistSpectralHydrostaticModel) = buoyancy_tangent_fields(model)
+
+# What the stage needs for the transform of the operator. Field by field: nine modal arrays and two spectral
+# variables; the batched stage has methods for its two modal arrays and the real matrices of its kernels.
+modal_scratch_names(transform) = (:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)
+batched_modal_matrices(transform, matrices) = nothing
+stage_spectral_scratch(::Nothing) = nothing
+
+function stage_spectral_scratch(S)
+    spectral = (; zero = similar(S.a), work = similar(S.a))
+    fill!(spectral.zero.data, 0)
+    return spectral
+end
 
 function build_fast_operator(ts, model, Δt)
     op = model.dynamics.horizontal_operator
@@ -174,14 +187,14 @@ function build_fast_operator(ts, model, Δt)
     minimum(λ) > -1e-10 * maximum(λ) || error("The reference is statically unstable: λ = $(minimum(λ))")
     E⁻¹ = inv(E)
 
-    device(x) = on_architecture(arch, x)
+    on_device(x) = on_architecture(arch, x)
     CT = Complex{FT}
-    Eᵀ = device(CT.(transpose(E)))
-    E⁻ᵀ = device(CT.(transpose(E⁻¹)))
-    E⁻¹H̃ᵀ = device(CT.(transpose(E⁻¹ * V.H̃)))
-    E⁻¹b̃ = device(CT.(reshape(E⁻¹ * V.b̃, 1, Nz)))
-    𝒜ᵀ = device(FT.(transpose(V.𝒜)))
-    Δσ = device(FT.(reshape(V.Δσ, Nz, 1)))
+    Eᵀ = on_device(CT.(transpose(E)))
+    E⁻ᵀ = on_device(CT.(transpose(E⁻¹)))
+    E⁻¹H̃ᵀ = on_device(CT.(transpose(E⁻¹ * V.H̃)))
+    E⁻¹b̃ = on_device(CT.(reshape(E⁻¹ * V.b̃, 1, Nz)))
+    𝒜ᵀ = on_device(FT.(transpose(V.𝒜)))
+    Δσ = on_device(FT.(reshape(V.Δσ, Nz, 1)))
 
     spectrum = op.spectral_surface.spectrum
     l = Array(spectrum.l_indices) .- 1
@@ -197,23 +210,27 @@ function build_fast_operator(ts, model, Δt)
             Cᵢ, φ₁, φ₂, φ₃ = propagator_functions(c_l[lm] * λ[m] * τ^2)
             C[lm, m] = Cᵢ; τφ₁[lm, m] = τ * φ₁; τ²φ₂[lm, m] = τ^2 * φ₂; τ³φ₃[lm, m] = τ^3 * φ₃
         end
-        (; C = device(FT.(C)), τφ₁ = device(FT.(τφ₁)), τ²φ₂ = device(FT.(τ²φ₂)), τ³φ₃ = device(FT.(τ³φ₃)))
+        (; C = on_device(FT.(C)), τφ₁ = on_device(FT.(τφ₁)), τ²φ₂ = on_device(FT.(τ²φ₂)), τ³φ₃ = on_device(FT.(τ³φ₃)))
     end
 
-    modal_array() = device(zeros(CT, nlm, Nz))
-    modal = Tuple((; x = modal_array(), y = modal_array(), gδ = modal_array(), gP = modal_array()) for _ in 1:3)
-    frozen = (; pˢ = device(zeros(FT, N, 1)), ρ = device(zeros(FT, N, Nz)), Π = device(zeros(FT, N, Nz)),
-                Πᶠ = device(zeros(FT, N, Nz + 1)))
+    real_matrices = (; Eᵀ = FT.(transpose(E)), E⁻ᵀ = FT.(transpose(E⁻¹)),
+                       E⁻¹H̃ᵀ = FT.(transpose(E⁻¹ * V.H̃)), E⁻¹b̃ = FT.(reshape(E⁻¹ * V.b̃, 1, Nz)))
+    batched = batched_modal_matrices(op.transform, map(on_device, real_matrices))
 
-    S = op.spectral_scratch
-    spectral = (; zero = similar(S.a), work = similar(S.a))
-    fill!(spectral.zero.data, 0)
+    modal_array() = on_device(zeros(CT, nlm, Nz))
+    modal = Tuple((; x = modal_array(), y = modal_array(), gδ = modal_array(), gP = modal_array()) for _ in 1:3)
+    frozen = (; pˢ = on_device(zeros(FT, N, 1)), ρ = on_device(zeros(FT, N, Nz)), Π = on_device(zeros(FT, N, Nz)),
+                Πᶠ = on_device(zeros(FT, N, Nz + 1)))
+
+    spectral = stage_spectral_scratch(op.spectral_scratch)
+    scratch_names = modal_scratch_names(op.transform)
 
     return SpectralGravityWaveOperator(convert(FT, Δt), Eᵀ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃, 𝒜ᵀ, Δσ, Tuple(tables),
-                                       device(FT.(reshape(c_l, :, 1))), device(FT.(reshape(λ, 1, :))),
+                                       on_device(FT.(reshape(c_l, :, 1))), on_device(FT.(reshape(λ, 1, :))),
                                        modal, frozen, spectral,
-                                       NamedTuple{(:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)}(Tuple(modal_array() for _ in 1:9)),
-                                       device(zeros(FT, N, Nz + 1)), buoyancy_tangent(model))
+                                       NamedTuple{scratch_names}(Tuple(modal_array() for _ in scratch_names)),
+                                       on_device(zeros(FT, N, Nz + 1)), buoyancy_tangent(model),
+                                       batched)
 end
 
 function fast_operator(ts, model, Δt)
@@ -472,10 +489,9 @@ end
     return ifelse(boundary, c⁺, (ΔΠ⁻ * c⁻ + ΔΠ⁺ * c⁺) / safe_ΔΠ)
 end
 
-# The mass flux Wᶜ of the correction through the z-faces, as `_compute_spectral_vertical_mass_flux!`,
-# and the correction of the surface pressure
-@kernel function _compute_correction_mass_flux!(Wᶜ, δpˢ, grid, B, Dᶜ, g)
-    i, j = @index(Global, NTuple)
+# The mass flux Wᶜ of the correction through the z-faces of a column from its divergence Dᶜ, as
+# `_compute_spectral_vertical_mass_flux!`. Returns the divergence summed over the column.
+@inline function correction_mass_flux!(Wᶜ, i, j, grid, B, Dᶜ)
     Nz = size(grid, 3)
 
     ΣD = zero(grid)
@@ -490,8 +506,16 @@ end
             Wᶜ[i, k+1] = Wᶜ[i, k] - Dᶜ[i, k] + ΔB * ΣD
         end
         Wᶜ[i, Nz+1] = zero(grid)
-        δpˢ[i, 1] = - g * ΣD
     end
+
+    return ΣD
+end
+
+# The mass flux of the correction, and the correction of the surface pressure
+@kernel function _compute_correction_mass_flux!(Wᶜ, δpˢ, grid, B, Dᶜ, g)
+    i, j = @index(Global, NTuple)
+    ΣD = correction_mass_flux!(Wᶜ, i, j, grid, B, Dᶜ)
+    @inbounds δpˢ[i, 1] = - g * ΣD
 end
 
 @kernel function _add_flux_form_correction!(δρc, grid, Fᶜ, Wᶜ, ρc⁰, ρ⁰, Π⁰, Πᶠ⁰, interface)
@@ -603,6 +627,77 @@ end
 
 const ExponentialMultirateModel = AtmosphereModel{<:SpectralDynamics, <:Any, <:Any, <:ExponentialMultirateInfinitesimalStep}
 
+# Stage i of the step with the transforms of SpeedyTransforms, field by field: the gravity-wave
+# tendencies of the stage, the exact modal solve, the multirate recombination and its corrections, and
+# in the last stage the implicit part of the vertical advection. The batched transform has its own method.
+function exponential_stage!(model, ts, fast, op, transform, i, Δt, prognostic, names, scalar_names)
+    grid = model.grid
+    tableau = ts.tableau
+    (; α, β, γ) = tableau
+    ρχ_name = thermodynamic_density_name(model.formulation)
+    flux_form = FAST_CORRECTION[] === :flux
+    carried_names = WATER_CORRECTION[] ? transported_scalar_names(model) : ()
+    advected_names = (ρχ_name, transported_scalar_names(model)...)
+    b = HydrostaticEquations.stage_tendency_weights(ts)
+
+    Gᵢ = ts.stage_tendencies[i]
+    for name in names
+        copy_parent!(Gᵢ[name], ts.Gⁿ[name])
+    end
+    # On a pressure-level grid the tendencies of the scalars become those of their masses per
+    # unit area, with the depths of the state they were computed on (nothing on the σ grid)
+    store_previous_surface_pressure!(grid)
+    convert_tendencies_to_layer_mass!(grid, Gᵢ, scalar_names)
+
+    # The part of the vertical mass flux that the stages leave to the implicit step crosses the layers
+    # with the specific values of the start of the step (implicit_vertical_advection.jl)
+    add_implicit_flux_placeholders!(Gᵢ, ts.U⁰, fast, op, model, advected_names, i, b[i])
+
+    modal_tendencies!(fast, op, model, Gᵢ, i, ρχ_name)
+    modal_stage!(fast, op, tableau, i, Δt)
+
+    # Plain multirate recombination on the grid
+    ΔYᵢ = ts.stage_increments[i]
+    for name in names
+        Y = parent(ΔYᵢ[name])
+        FT = eltype(Y) # the coefficients enter the broadcasts in the float type of the fields
+        Y .= convert(FT, Δt * β[i, 1]) .* parent(ts.stage_tendencies[1][name])
+        for j in 2:i
+            Y .+= convert(FT, Δt * β[i, j]) .* parent(ts.stage_tendencies[j][name])
+        end
+        for j in 1:i-1
+            Y .+= convert(FT, α[i, j] + γ[i, j]) .* parent(ts.stage_increments[j][name])
+        end
+    end
+
+    # Every transported density (the water, the other moments of the microphysics, the tracers) takes
+    # the correction of the mass and of the thermodynamic density: the same transport, so that its
+    # value per unit mass follows the continuity that the stage has
+    if flux_form
+        add_flux_form_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, (ρχ_name, carried_names...), ρχ_name)
+    else
+        add_spectral_corrections!(ΔYᵢ, fast, op, ρχ_name)
+        add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, carried_names)
+    end
+
+    # The modal pressure of the stage, from the increments it has made: their scalars are those of
+    # the frozen state, not of the reference that the modal solve advanced
+    flux_form && FAST_RESYNC[] && i < 3 && modal_pressure!(fast.modal[i].y, fast, op, model, ΔYᵢ, ρχ_name)
+
+    # The surface pressure and the velocities first: the scalars of a pressure-level grid take
+    # their density from their mass per unit area at the new surface pressure
+    for name in names
+        name ∈ scalar_names || set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(false))
+    end
+    # The implicit part of the vertical advection of the step, with the layer masses of the last stage
+    i == 3 && step_implicit_vertical_advection!(ΔYᵢ, ts.U⁰, fast, op, model, advected_names, Δt)
+    for name in scalar_names
+        set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(true))
+    end
+
+    return nothing
+end
+
 function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, Δt; callbacks = [])
     # The time step of the implicit-explicit split of the vertical mass flux, before the first tendencies
     set_implicit_advection_time_step!(model, Δt)
@@ -620,13 +715,7 @@ function exponential_multirate_step!(model, ts, tableau, op, fast, Δt, callback
     (; α, β, γ, c) = tableau
     prognostic = prognostic_fields(model)
     names = keys(prognostic)
-    grid = model.grid
     scalar_names = layer_mass_scalar_names(model)
-    ρχ_name = thermodynamic_density_name(model.formulation)
-    flux_form = FAST_CORRECTION[] === :flux
-    carried_names = WATER_CORRECTION[] ? transported_scalar_names(model) : ()
-    advected_names = (ρχ_name, transported_scalar_names(model)...)
-    b = HydrostaticEquations.stage_tendency_weights(ts)
 
     tⁿ⁺¹ = model.clock.time + Δt
     store_initial_state!(model)
@@ -634,60 +723,7 @@ function exponential_multirate_step!(model, ts, tableau, op, fast, Δt, callback
 
     for i in 1:3
         compute_flux_bc_tendencies!(model)
-        Gᵢ = ts.stage_tendencies[i]
-        for name in names
-            copy_parent!(Gᵢ[name], ts.Gⁿ[name])
-        end
-        # On a pressure-level grid the tendencies of the scalars become those of their masses per
-        # unit area, with the depths of the state they were computed on (nothing on the σ grid)
-        store_previous_surface_pressure!(grid)
-        convert_tendencies_to_layer_mass!(grid, Gᵢ, scalar_names)
-
-        # The part of the vertical mass flux that the stages leave to the implicit step crosses the layers
-        # with the specific values of the start of the step (implicit_vertical_advection.jl)
-        add_implicit_flux_placeholders!(Gᵢ, ts.U⁰, fast, op, model, advected_names, i, b[i])
-
-        modal_tendencies!(fast, op, model, Gᵢ, i, ρχ_name)
-        modal_stage!(fast, op, tableau, i, Δt)
-
-        # Plain multirate recombination on the grid
-        ΔYᵢ = ts.stage_increments[i]
-        for name in names
-            Y = parent(ΔYᵢ[name])
-            FT = eltype(Y) # the coefficients enter the broadcasts in the float type of the fields
-            Y .= convert(FT, Δt * β[i, 1]) .* parent(ts.stage_tendencies[1][name])
-            for j in 2:i
-                Y .+= convert(FT, Δt * β[i, j]) .* parent(ts.stage_tendencies[j][name])
-            end
-            for j in 1:i-1
-                Y .+= convert(FT, α[i, j] + γ[i, j]) .* parent(ts.stage_increments[j][name])
-            end
-        end
-
-        # Every transported density (the water, the other moments of the microphysics, the tracers) takes
-        # the correction of the mass and of the thermodynamic density: the same transport, so that its
-        # value per unit mass follows the continuity that the stage has
-        if flux_form
-            add_flux_form_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, (ρχ_name, carried_names...), ρχ_name)
-        else
-            add_spectral_corrections!(ΔYᵢ, fast, op, ρχ_name)
-            add_water_corrections!(ΔYᵢ, ts.U⁰, fast, op, model, carried_names)
-        end
-
-        # The modal pressure of the stage, from the increments it has made: their scalars are those of
-        # the frozen state, not of the reference that the modal solve advanced
-        flux_form && FAST_RESYNC[] && i < 3 && modal_pressure!(fast.modal[i].y, fast, op, model, ΔYᵢ, ρχ_name)
-
-        # The surface pressure and the velocities first: the scalars of a pressure-level grid take
-        # their density from their mass per unit area at the new surface pressure
-        for name in names
-            name ∈ scalar_names || set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(false))
-        end
-        # The implicit part of the vertical advection of the step, with the layer masses of the last stage
-        i == 3 && step_implicit_vertical_advection!(ΔYᵢ, ts.U⁰, fast, op, model, advected_names, Δt)
-        for name in scalar_names
-            set_stage_state!(grid, prognostic[name], ts.U⁰[name], ΔYᵢ[name], Val(true))
-        end
+        exponential_stage!(model, ts, fast, op, op.transform, i, Δt, prognostic, names, scalar_names)
 
         if i < 3
             cⁱ⁻¹ = i == 1 ? zero(eltype(c)) : c[i-1]

@@ -359,12 +359,19 @@ has_negative_water!(scratch, ρq) = (scratch .= columns(ρq); minimum(scratch) <
 
 fill_negative_water!(model) = nothing
 
-function fill_negative_water!(model::MoistSpectralHydrostaticModel)
+# The grid variables that the fill takes as scratch: U, V, ζ, D, Eˣ, Eʸ, Fθ, Πˣ and Πʸ
+water_fill_scratch(op) = op.grid_scratch
+
+fill_negative_water!(model::MoistSpectralHydrostaticModel) =
+    fill_negative_water!(model, model.dynamics.horizontal_operator.transform)
+
+# `transform` selects the fill: this one, species by species, unless a method is more specific
+function fill_negative_water!(model, transform)
     WATER_FILL[] === :none && return nothing
     grid = model.grid
     arch = grid.architecture
     op = model.dynamics.horizontal_operator
-    G = op.grid_scratch
+    G = water_fill_scratch(op)
     fill = op.water_fill
     neighbours = fill.neighbours
     diagnostics = resize_diagnostics!(fill.diagnostics, length(water_mass_names(model)))
