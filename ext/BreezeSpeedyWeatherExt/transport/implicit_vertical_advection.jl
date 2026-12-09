@@ -30,19 +30,31 @@ const EXPLICIT_VERTICAL_COURANT = Ref(1.0)
 # The state of the scheme, in the horizontal operator: the implicit mass flux Wⁱ of the diagnosed state,
 # that of the state the tendencies were computed on, the flux W̄ of the step (N × (Nz + 1) each), the time
 # step of the split (zero: no split), and whether Wⁱ is non-zero in the state, in the tendencies, in the step
-struct ImplicitVerticalAdvection{W, FT}
+struct ImplicitVerticalAdvection{W, FT, S}
     mass_flux :: W
     tendency_mass_flux :: W
     step_mass_flux :: W
     time_step :: Base.RefValue{FT}
     active :: Base.RefValue{Bool}
     tendency_active :: Base.RefValue{Bool}
-    step_active :: Base.RefValue{Bool}
+    step_active :: S
 end
+
+# Whether the flux W̄ of the last step is non-zero. The step does not read it: it launches whenever the
+# scheme has run (`launched`), so that no step waits on the device. Queried as `step_active[]`, a
+# diagnostic, it reads W̄ on the host.
+struct StepFlux{W}
+    launched :: Base.RefValue{Bool}
+    flux :: W
+end
+
+Base.getindex(s::StepFlux) = s.launched[] && any(!iszero, s.flux)
+Base.setindex!(s::StepFlux, launched::Bool) = (s.launched[] = launched; s)
 
 function ImplicitVerticalAdvection(arch, FT, N, Nz)
     face_array() = on_architecture(arch, zeros(FT, N, Nz + 1))
-    return ImplicitVerticalAdvection(face_array(), face_array(), face_array(), Ref(zero(FT)), Ref(false), Ref(false), Ref(false))
+    W̄ = face_array()
+    return ImplicitVerticalAdvection(face_array(), face_array(), W̄, Ref(zero(FT)), Ref(false), Ref(false), StepFlux(Ref(false), W̄))
 end
 
 @kernel function _split_vertical_mass_flux!(ρw, Wⁱ, grid, A, B, pˢ, ν_gΔt)
@@ -81,8 +93,11 @@ function split_vertical_mass_flux!(model)
     ν_gΔt = convert(FT, EXPLICIT_VERTICAL_COURANT[] / (g * Δt))
     launch!(grid.architecture, grid, :xy, _split_vertical_mass_flux!, dynamics.vertical_mass_flux, ia.mass_flux, grid,
             dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure, ν_gΔt)
-    ia.active[] = any(!iszero, ia.mass_flux)
-    ia.active[] && explicit_transport_velocity!(grid, model)
+    # The split is not read on the host (a synchronization at every state update): with IEVA on, the stages and the
+    # implicit step always take the implicit part, which is exactly zero where the explicit Courant limit holds,
+    # and the transport velocity is computed again from the explicit part, which is then the whole flux, bit for bit
+    ia.active[] = true
+    explicit_transport_velocity!(grid, model)
     return nothing
 end
 
@@ -133,7 +148,7 @@ end
 # and the flux of the step, W̄ += bᵢ Wⁱ
 function add_implicit_flux_placeholders!(G, U⁰, fast, op, model, names, i, bᵢ)
     ia = op.implicit_advection
-    i == 1 && (ia.step_active[] && fill!(ia.step_mass_flux, 0); ia.step_active[] = false)
+    i == 1 && (ia.step_active.launched[] && fill!(ia.step_mass_flux, 0); ia.step_active[] = false)
     ia.tendency_active[] || return nothing
 
     grid = model.grid
@@ -167,8 +182,7 @@ end
 #
 # with D = W⁺ₖ₊₁ - W⁻ₖ in flux form (column sums m: the mass is kept) and D = W⁺ₖ - W⁻ₖ₊₁, without the
 # last term of the right-hand side, in advective form (row sums m: a maximum principle).
-@kernel function _step_implicit_vertical_advection!(f, grid, form, U⁰, ρ⁰, W̄, γ, d, A, B, pˢ, g, Δt)
-    i, j = @index(Global, NTuple)
+@inline function implicit_column_step!(f, i, j, grid, form, U⁰, ρ⁰, W̄, γ, d, A, B, pˢ, g, Δt)
     Nz = size(grid, 3)
 
     @inbounds begin
@@ -209,6 +223,36 @@ end
             f[i, j, k] += staged_change(i, j, k, grid, form, d[i, k], m)
         end
     end
+    return nothing
+end
+
+@kernel function _step_implicit_vertical_advection!(f, grid, form, U⁰, ρ⁰, W̄, γ, d, A, B, pˢ, g, Δt)
+    i, j = @index(Global, NTuple)
+    implicit_column_step!(f, i, j, grid, form, U⁰, ρ⁰, W̄, γ, d, A, B, pˢ, g, Δt)
+end
+
+# Whether the stages left any flux of a column to the implicit step: where they did not, every field of
+# the column is left as it is (the solve would change it by exactly zero)
+@inline function column_has_implicit_flux(i, grid, W̄)
+    Nz = size(grid, 3)
+    any = false
+    for k in 2:Nz
+        @inbounds any |= !iszero(W̄[i, k])
+    end
+    return any
+end
+
+@inline implicit_column_steps!(::Tuple{}, i, j, grid, W̄, γ, d, A, B, pˢ, g, Δt) = nothing
+@inline function implicit_column_steps!(fields::Tuple, i, j, grid, W̄, γ, d, A, B, pˢ, g, Δt)
+    (f, form, U⁰, ρ⁰) = first(fields)
+    implicit_column_step!(f, i, j, grid, form, U⁰, ρ⁰, W̄, γ, d, A, B, pˢ, g, Δt)
+    return implicit_column_steps!(Base.tail(fields), i, j, grid, W̄, γ, d, A, B, pˢ, g, Δt)
+end
+
+# One thread per column for a group of fields (velocities and scalars), the columns without implicit flux skipped
+@kernel function _step_implicit_vertical_advection_group!(fields, grid, W̄, γ, d, A, B, pˢ, g, Δt)
+    i, j = @index(Global, NTuple)
+    column_has_implicit_flux(i, grid, W̄) && implicit_column_steps!(fields, i, j, grid, W̄, γ, d, A, B, pˢ, g, Δt)
 end
 
 # Two N × Nz arrays of scratch for the solve (the batched transform has a method)
@@ -218,7 +262,7 @@ implicit_advection_scratch(op) = (grid_data(op.grid_scratch.U), grid_data(op.gri
 # velocities in place, and the increments `ΔY` of the scalars `names`, in the units of the stages
 function step_implicit_vertical_advection!(ΔY, U⁰, fast, op, model, names, Δt)
     ia = op.implicit_advection
-    ia.step_active[] || return nothing
+    ia.step_active.launched[] || return nothing
 
     grid = model.grid
     arch = grid.architecture
@@ -228,11 +272,12 @@ function step_implicit_vertical_advection!(ΔY, U⁰, fast, op, model, names, Δ
     Δt = convert(eltype(grid), Δt)
     mass = (dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g, Δt)
 
-    for u in (model.velocities.u, model.velocities.v)
-        launch!(arch, grid, :xy, _step_implicit_vertical_advection!, u, grid, Val(false), nothing, nothing, ia.step_mass_flux, γ, d, mass...)
-    end
-    for name in names
-        launch!(arch, grid, :xy, _step_implicit_vertical_advection!, ΔY[name], grid, Val(true), U⁰[name], fast.frozen.ρ, ia.step_mass_flux, γ, d, mass...)
+    # All the fields in one launch per group of eight (the parameters of a kernel are bounded)
+    fields = ((model.velocities.u, Val(false), nothing, nothing), (model.velocities.v, Val(false), nothing, nothing),
+              map(name -> (ΔY[name], Val(true), U⁰[name], fast.frozen.ρ), names)...)
+    for m in 1:8:length(fields)
+        group = fields[m:min(m + 7, length(fields))]
+        launch!(arch, grid, :xy, _step_implicit_vertical_advection_group!, group, grid, ia.step_mass_flux, γ, d, mass...)
     end
     return nothing
 end

@@ -506,7 +506,7 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
 
     # The implicit part of the vertical advection of the step, with the layer masses of the last stage:
     # the velocities in place, the increments of the scalars, which then set their state again
-    if i == 3 && ia.step_active[]
+    if i == 3 && ia.step_active.launched[]
         step_implicit_vertical_advection!(ΔYᵢ, U⁰, fast, op, model, advected_names, Δt)
         for name in advected_names
             set_stage_state!(grid, prognostic[name], U⁰[name], ΔYᵢ[name], Val(name ∈ scalar_names))
