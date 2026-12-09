@@ -46,7 +46,7 @@ using Oceananigans.Advection: VectorInvariant
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, thermodynamic_density, thermodynamic_density_name
 
 using Oceananigans: Oceananigans
-using Oceananigans.Architectures: CPU, GPU, architecture, on_architecture
+using Oceananigans.Architectures: CPU, GPU, architecture, on_architecture, device
 using Oceananigans.Fields: Field, AbstractField, interior, set!
 using Oceananigans.Grids: Grids, OrthogonalSphericalShellGrid, RectilinearGrid, Flat, Bounded, Face, znodes
 using Oceananigans.Operators: Δzᶜᶜᶜ
@@ -82,6 +82,7 @@ using .LinearAlgebra: eigen, inv, cond, mul!, transpose
 include("grid/column_grid.jl")
 include("operator/spectral_operator.jl")
 include("operator/transforms.jl")
+include("operator/batched_transform.jl")
 include("operator/gravity_wave_matrices.jl")
 
 # The transport schemes that the dynamics core dispatches on
