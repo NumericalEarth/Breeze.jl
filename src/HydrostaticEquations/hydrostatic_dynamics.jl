@@ -63,8 +63,11 @@ the gravity waves.
 
 Not supported, and rejected with an `ArgumentError`:
 
-- Turbulence closures. Dissipation is not a `closure` of the model but part of the dynamics: see
-  `hyperdiffusion` and `vertical_diffusion` below.
+- Turbulence closures other than a vertically implicit `TKEBasedTurbulenceClosure` (such as
+  `SimplifiedHigherOrderClosure`) of moist dynamics, which is evaluated in the heights of the
+  columns and solved in the budgets of the coordinate in the stages of the time stepper
+  (`HydrostaticMoistTurbulence`). Dry dissipation is part of the dynamics: see `hyperdiffusion`
+  and `vertical_diffusion` below.
 - Moisture in a model without microphysics: its equations are those of dry air, so the moisture
   density must remain zero and may not be forced.
 - Every microphysics scheme other than the warm-phase one-moment scheme with saturation

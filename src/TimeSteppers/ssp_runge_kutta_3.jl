@@ -19,7 +19,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, compute_pressu
                                 thermodynamic_density_name,
                                 closure_before_stage_combination!, closure_before_implicit_solve!,
                                 closure_before_thermodynamic_solve!, closure_after_implicit_solves!,
-                                closure_after_first_solves!, implicit_dynamics_step!
+                                closure_after_first_solves!, implicit_dynamics_step!, stage_implicit_solves!
 using Oceananigans.Fields: Field
 
 using Oceananigans.Utils: launch!, time_difference_in_seconds, KernelParameters
@@ -187,11 +187,18 @@ function launch_ssp_rk3_substep!(model, Δt, α)
     # its content moves with it, from the state the solves produced, before the solve of the thermodynamic variable,
     # so that the moved content takes the same transport and diffusion as the rest of the field (see
     # `implicit_sedimentation_step!`).
-    solve!(names) = foreach(name -> implicit_stage_step!(model, name, prognostic[name], α * Δt), names)
+    solve!(names) = stage_implicit_solves!(model.closure_fields, model, names, α * Δt)
     solved(name) = !skip_vertical_diffusion(model, name)
     sediment!() = isnothing(model.timestepper.implicit_solver) || implicit_sedimentation_step!(model, α * Δt, model.velocities)
     implicit_solves_with_closure_hooks!(solve!, solved, sediment!, model, α * Δt)
 
+    return nothing
+end
+
+# The solves of a stage with the implicit solver of the time stepper, one prognostic after the other
+function AtmosphereModels.stage_implicit_solves!(closure_fields, model, names, Δt)
+    prognostic = prognostic_fields(model)
+    foreach(name -> implicit_stage_step!(model, name, prognostic[name], Δt), names)
     return nothing
 end
 
