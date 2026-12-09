@@ -340,6 +340,61 @@ supports_hydrostatic_dynamics(::Nothing) = true
 # which it is on a `PressureLevelGrid` only (the grid of the label coordinate holds labels)
 requires_pressure_level_grid(microphysics) = false
 
+# Whether such a scheme evaluates its rates and fall speeds at the density of the air
+# (`AtmosphereModels.microphysical_air_density`), and so may also run on the grid of a label coordinate
+# of a dynamics that allows it (`label_grid_microphysics`). Extended where the scheme is defined.
+air_density_microphysics(microphysics) = false
+
+# Whether the dynamics lets such a scheme run on the grid of its label coordinate: its stages hold the
+# sedimentation with the physical depth of `sedimentation_layer_depth`. Extended by the spectral dynamics.
+label_grid_microphysics(dynamics) = false
+
+# Whether `model` runs its microphysics through the generic interface on a grid whose Δz is not a depth,
+# which it may not
+unsupported_label_grid_microphysics(model) =
+    requires_pressure_level_grid(model.microphysics) && !has_pressure_levels(model.grid) &&
+    !(air_density_microphysics(model.microphysics) && label_grid_microphysics(model.dynamics))
+
+#####
+##### The density of the air and the depth of a layer, where the coordinate is a label
+#####
+#
+# On the grid of a label coordinate the total density of the dynamics is the mass of a layer per unit
+# area and unit label, ρ = Δp / (g Δz) with Δz the label depth. The rates and the fall speeds of a
+# scheme are evaluated at the density of the air of the equation of state, ρᵐ = p / (Rᵐ T), and the
+# condensate falls through the physical depth of the layer, Δp / (g ρᵐ) = ρ Δz / ρᵐ. On a
+# PressureLevelGrid both are those of the grid, which already holds them.
+
+@inline AtmosphereModels.microphysical_air_density(i, j, k, grid, ::MoistHydrostaticDynamics, ρ, 𝒰, constants) =
+    Thermodynamics.density(𝒰, constants)
+
+@inline AtmosphereModels.microphysical_air_density(i, j, k, grid::PressureLevelGrid, ::MoistHydrostaticDynamics, ρ, 𝒰, constants) = ρ
+
+# What the depth of a layer is computed from: the pressure, the temperature and the mass fractions of water
+function sedimentation_air_state(model)
+    water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+    return (; p = model.dynamics.pressure, T = model.temperature, qᵛ = water.qᵛ, qˡ = water.qˡ, qⁱ = water.qⁱ,
+              constants = model.thermodynamic_constants)
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the physical depth in m of layer `k` of column `(i, j)` through which condensate falls, the
+depth of the fall rate `V / Δz`: `Δzᶜᶜᶜ` of a grid whose vertical coordinate is a height or of a
+`PressureLevelGrid`, and on the grid of a label coordinate `ρ Δz / ρᵐ`, the mass of the layer per
+unit area over the density of the air at its pressure, temperature and water (`air`, from
+`sedimentation_air_state`).
+"""
+@inline sedimentation_layer_depth(i, j, k, grid, ρ, air) = physical_layer_depth_of_label(i, j, k, grid, ρ, air)
+@inline sedimentation_layer_depth(i, j, k, grid::PressureLevelGrid, ρ, air) = Δzᶜᶜᶜ(i, j, k, grid)
+
+@inline function physical_layer_depth_of_label(i, j, k, grid, ρ, air)
+    ρᵐ = physical_density(i, j, k, air.p, air.T, air.qᵛ, air.qˡ, air.qⁱ, air.constants)
+    safe_ρᵐ = ifelse(ρᵐ > 0, ρᵐ, one(ρᵐ))
+    return @inbounds ρ[i, j, k] * Δzᶜᶜᶜ(i, j, k, grid) / safe_ρᵐ
+end
+
 # The end of the time step, whatever the scheme and whoever applies its column physics: the state is
 # checked here, once, and not in each of the `update_state!`s of the step
 function AtmosphereModels.end_of_microphysics_update!(dynamics::MoistHydrostaticDynamics, model)
@@ -1027,10 +1082,12 @@ end
     return ifelse(M > 0, (W * V + M⁺ * V⁺) / ifelse(M > 0, M, one(M)), V)
 end
 
-@inline fall_through_cell!(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, Δz, Δtᵉ, T, T⁺, constants, inflow_fall_speed) =
+@inline fall_through_cell!(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, Δz, Δzᵐ, Δtᵉ, T, T⁺, constants, inflow_fall_speed) =
     ((), (), zero(grid), zero(grid), zero(grid), zero(grid), zero(grid), zero(grid))
 
-@inline function fall_through_cell!(i, j, k, grid, G::Tuple, condensates::Tuple, inflows::Tuple, speeds::Tuple, Δz, Δtᵉ, T, T⁺,
+# `Δz` is the depth of the cell in the grid's coordinate, which W and the tendency are per unit of, and
+# `Δzᵐ` its physical depth, through which the condensate falls (`sedimentation_layer_depth`)
+@inline function fall_through_cell!(i, j, k, grid, G::Tuple, condensates::Tuple, inflows::Tuple, speeds::Tuple, Δz, Δzᵐ, Δtᵉ, T, T⁺,
                                     constants, inflow_fall_speed)
     condensate = first(condensates)
     F⁺ = first(inflows)
@@ -1041,7 +1098,7 @@ end
     end
 
     V = ifelse(inflow_fall_speed, mixed_fall_speed(W, V, Δtᵉ * F⁺, first(speeds)), V)
-    rate = V / Δz
+    rate = V / Δzᵐ
     courant = rate * Δtᵉ
     W⁺, _ = AtmosphereModels.implicit_upwind_fall(W, Δtᵉ * F⁺, courant)
     F⁻ = rate * W⁺
@@ -1052,7 +1109,7 @@ end
 
     outflows, fallen, ΣF⁻, ΣF⁺, Σ𝒬⁻, Σ𝒬⁺, largest, ΣFⁱ⁻ =
         fall_through_cell!(i, j, k, grid, Base.tail(G), Base.tail(condensates), Base.tail(inflows), Base.tail(speeds),
-                           Δz, Δtᵉ, T, T⁺, constants, inflow_fall_speed)
+                           Δz, Δzᵐ, Δtᵉ, T, T⁺, constants, inflow_fall_speed)
     return ((F⁻, outflows...), (V, fallen...), ΣF⁻ + F⁻, ΣF⁺ + F⁺, Σ𝒬⁻ + F⁻ * h⁻, Σ𝒬⁺ + F⁺ * h⁺, max(largest, courant),
             ΣFⁱ⁻ + (1 - condensate.liquid_fraction) * F⁻)
 end
@@ -1075,7 +1132,7 @@ end
 # `to_layer_mass` (the last stage) the sum is multiplied by the depth of the layer (see
 # `substepped_potential_temperature`).
 @kernel function _add_sedimentation_tendencies!(Gρθ, G, fallout, ledger, grid, condensates, ρ, ρqˣ, θ, Π, T, constants, Δtᵉ,
-                                                weight, stage, per_volume, to_layer_mass, inflow_fall_speed)
+                                                weight, stage, per_volume, to_layer_mass, inflow_fall_speed, air)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     cᵖᵈ = constants.dry_air.heat_capacity
@@ -1089,8 +1146,9 @@ end
 
         for k in Nz:-1:1
             Δz = Δzᶜᶜᶜ(i, j, k, grid)
+            Δzᵐ = sedimentation_layer_depth(i, j, k, grid, ρ, air)
             inflows, speeds, F⁻, F⁺, 𝒬⁻, 𝒬⁺, courant, frozen⁻ =
-                fall_through_cell!(i, j, k, grid, G, condensates, inflows, speeds, Δz, Δtᵉ,
+                fall_through_cell!(i, j, k, grid, G, condensates, inflows, speeds, Δz, Δzᵐ, Δtᵉ,
                                    T[i, j, k], T[i, j, min(k + 1, Nz)], constants, inflow_fall_speed)
 
             Πᵏ = Π[i, j, k]
@@ -1155,7 +1213,8 @@ function launch_sedimentation!(model, Δtᵉ, weight, stage, per_volume, to_laye
     launch!(grid.architecture, grid, :xy, _add_sedimentation_tendencies!,
             Gⁿ.ρθ, G, dynamics.moisture.fallout, dynamics.moisture.ledger, grid, values(sedimentation), dynamics.density,
             water_densities(model), model.formulation.potential_temperature, dynamics.exner_function, model.temperature,
-            model.thermodynamic_constants, Δtᵉ, weight, stage, per_volume, to_layer_mass, inflow_fall_speed)
+            model.thermodynamic_constants, Δtᵉ, weight, stage, per_volume, to_layer_mass, inflow_fall_speed,
+            sedimentation_air_state(model))
 
     return nothing
 end
@@ -1163,7 +1222,7 @@ end
 # The fall of a prognostic density of the scheme that is not a mass of water (a number, rime or volume
 # moment), with the velocity that the scheme declares for it: the implicit donor-cell fall of
 # `fall_through_cell!`. It moves no mass of the coordinate and no enthalpy.
-@kernel function _add_passive_sedimentation_tendency!(G, grid, ρc, w, Δtᵉ, inflow_fall_speed)
+@kernel function _add_passive_sedimentation_tendency!(G, grid, ρc, w, Δtᵉ, inflow_fall_speed, ρ, air)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
@@ -1175,7 +1234,7 @@ end
             V = max(0, - w[i, j, k])
             W = max(0, ρc[i, j, k]) * Δz
             V = ifelse(inflow_fall_speed, mixed_fall_speed(W, V, Δtᵉ * F⁺, V⁺), V)
-            rate = V / Δz
+            rate = V / sedimentation_layer_depth(i, j, k, grid, ρ, air)
             W⁺, _ = AtmosphereModels.implicit_upwind_fall(W, Δtᵉ * F⁺, rate * Δtᵉ)
             F⁻ = rate * W⁺
             G[i, j, k] += (F⁺ - F⁻) / Δz
@@ -1201,7 +1260,7 @@ function add_passive_sedimentation_tendencies!(model, Δtᵉ = sedimentation_eul
     for name in passive_sedimentation_names(model)
         w = AtmosphereModels.sedimentation_velocity(model.microphysics, μ, Val(name))
         launch!(grid.architecture, grid, :xy, _add_passive_sedimentation_tendency!, Gⁿ[name], grid, μ[name], w, Δtᵉ,
-                inflow_fall_speed)
+                inflow_fall_speed, model.dynamics.density, sedimentation_air_state(model))
     end
 
     return nothing

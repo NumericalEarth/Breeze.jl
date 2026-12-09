@@ -480,8 +480,10 @@ end
     μ = extract_microphysical_prognostics(i, j, k, microphysics, microphysical_fields)
     𝒰₁ = maybe_adjust_thermodynamic_state(𝒰₀, microphysics, qᵛᵉ, constants, μ, ρ)
 
+    # The fall speeds are those of the air (`microphysical_air_density`), the mass fractions those of `ρ`
+    ρᵐ = microphysical_air_density(i, j, k, grid, dynamics, ρ, 𝒰₁, constants)
     update_microphysical_fields!(microphysical_fields, i, j, k, grid,
-                                 microphysics, ρ, 𝒰₁, constants)
+                                 microphysics, ρ, 𝒰₁, constants, ρᵐ)
 
     T = Thermodynamics.temperature(𝒰₁, constants)
     @inbounds temperature[i, j, k] = T
