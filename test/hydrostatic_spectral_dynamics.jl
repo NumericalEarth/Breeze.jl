@@ -1707,6 +1707,23 @@ end
     end
 end
 
+# The stages of the MIS3C-exponential step do not check the state: the update that ends the step does, and
+# the time stepper checks again after a step that has thrown
+@testset "MIS3C-exponential state validation" begin
+    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, timestepper = :ExponentialMultirateInfinitesimalStep)
+    set!(model; θ = 300)
+    validates_state = Breeze.HydrostaticEquations.validates_state
+    time_step!(model, 600)
+    @test validates_state(model.timestepper)
+
+    # A surface pressure that is not a number: so are the layer masses, through the stages and until
+    # the update of the state that ends the step, which stops the integration
+    fill!(model.dynamics.surface_pressure, NaN)
+    @test_throws DomainError time_step!(model, 600)
+    @test validates_state(model.timestepper)
+end
+
 @testset "Batched spectral transform against SpeedyTransforms [$ring_grid]" for ring_grid in (:octahedral, :full)
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     columns = ext.spectral_columns(21, ring_grid)
