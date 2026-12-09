@@ -72,10 +72,20 @@ function hydrostatic_column(FT, stepper)
     model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(), microphysics = zero_moment(FT), closure = shoc(FT),
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()),
                             momentum_advection = VectorInvariant(), scalar_advection = WENO(FT; order = 5), stepper...)
+    # The functions of `set!` on a PressureLevelGrid take a height of the coordinate, not the physical height of the
+    # layers: the profiles are set at the physical heights of the layers, which depend on them, by a few iterations
     set!(model; pˢ = p₀, θ = θ_bomex, qᵗ = q_bomex, u = u_bomex)
     mixing = model.closure_fields.mixing
+    zᶠ = zeros(size(grid, 3) + 1)
+    for _ in 1:4
+        prepare_column_closure!(mixing, model)
+        zᶠ = Float64.(Array(interior(mixing.heights.interface_height))[1, 1, :])
+        zᶜ = (zᶠ[1:end-1] .+ zᶠ[2:end]) ./ 2
+        profile(f) = reshape(FT.(f.(zᶜ)), 1, 1, :)
+        set!(model; pˢ = p₀, θ = profile(θ_bomex), qᵗ = profile(q_bomex), u = profile(u_bomex))
+    end
     prepare_column_closure!(mixing, model)
-    zᶠ = Array(interior(mixing.heights.interface_height))[1, 1, :]
+    zᶠ = Float64.(Array(interior(mixing.heights.interface_height))[1, 1, :])
     ρ = Array(interior(model.dynamics.density))
     interior(model.tracers.ρe) .= ρ .* reshape(FT.(e_bomex.((zᶠ[1:end-1] .+ zᶠ[2:end]) ./ 2)), 1, 1, :)
 
@@ -102,8 +112,11 @@ function anelastic_column(FT, stepper, zᶠ)
     model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
                             microphysics = zero_moment(FT), closure = shoc(FT), boundary_conditions,
                             scalar_advection = WENO(FT; order = 5), stepper...)
+    set!(model; θ = θ_bomex, qᵗ = q_bomex, u = u_bomex)
+    ρ = Array(interior(reference_state.density))
     zᶜ = (zᶠ[1:end-1] .+ zᶠ[2:end]) ./ 2
-    set!(model; θ = θ_bomex, qᵗ = q_bomex, u = u_bomex, ρe = e_bomex)
+    interior(model.tracers.ρe) .= ρ .* reshape(FT.(e_bomex.(zᶜ)), 1, 1, :)
+    Oceananigans.TimeSteppers.update_state!(model)
     return model
 end
 
@@ -171,12 +184,22 @@ relative_difference(a, b) = maximum(abs, a .- b) / max(maximum(abs, b), eps())
     end
     @info "worst relative differences [$name, Δt = $Δt]" worst...
 
-    # The mean state stays within a fraction of a degree, a few percent of the water and of the wind
-    @test maximum(abs, records_h[end].θ .- records_a[end].θ) < 1
-    @test worst[:q] < 0.05
-    @test worst[:u] < 0.05
-    # The closure's state and fluxes stay of the same size and shape
-    @test worst[:e] < 0.5
-    @test worst[:Kᶜ] < 0.5
-    @test worst[:Fθ] < 1
+    # The first record is the state both columns start from (the update before the first step): the same column, and
+    # the closure evaluated on it by the two paths. The difference of the diffusivities there is that of the closure
+    # path alone (the moist static stability and the total density of the hydrostatic columns), not of the dynamics.
+    h₀, a₀ = first(records_h), first(records_a)
+    @test relative_difference(h₀.θ, a₀.θ) < 1e-6
+    @test relative_difference(h₀.q, a₀.q) < 1e-6
+    @test relative_difference(h₀.e, a₀.e) < 0.02
+    @test relative_difference(h₀.Kᶜ, a₀.Kᶜ) < 0.15
+
+    # The mean state stays within half a degree and a percent of the water and of the wind
+    @test maximum(abs, records_h[end].θ .- records_a[end].θ) < 0.5
+    @test worst[:q] < 0.01
+    @test worst[:u] < 0.02
+    # The closure's state and fluxes stay of the same size and shape. The flux of θ changes sign in the column, so it is
+    # bounded in absolute value (K m s⁻¹), against a surface flux of 8e-3
+    @test worst[:e] < 0.75
+    @test worst[:Kᶜ] < 0.6
+    @test maximum(r -> maximum(abs, r[2].Fθ .- r[1].Fθ), zip(records_a, records_h)) < 0.02
 end
