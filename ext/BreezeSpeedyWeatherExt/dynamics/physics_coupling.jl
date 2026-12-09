@@ -52,3 +52,10 @@ function sediment_stage_fallout!(model, Δt)
     sedimentation_in_stages(model.timestepper) || sediment_over_time_step!(model, Δt)
     return nothing
 end
+
+# A scheme that evaluates its rates and fall speeds at the density of the air
+# (`HydrostaticEquations.air_density_microphysics`) runs through the stages on the σ grid as on a
+# pressure-level grid: the stages hold its sedimentation through the physical depth of every layer
+# (`HydrostaticEquations.sedimentation_layer_depth`), and the water that falls through the ground
+# leaves the column with the fallout of the stages, as there.
+HydrostaticEquations.label_grid_microphysics(::SpectralDynamics) = true

@@ -573,6 +573,18 @@ backward Euler for the excess, `x⁺ = x / (1 + Δt Σω)`, split by `ωᵢ / Σ
     return map((xᵢ, ωᵢ) -> ωᵢ * xᵢ / D, x, ω)
 end
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the density of the air in kg m⁻³ at which a microphysics scheme evaluates its rates and
+fall speeds at cell `(i, j, k)`, given the total density `ρ` of `dynamics` (`total_density`) and
+the thermodynamic state `𝒰`. It is `ρ` itself, the default, wherever the density of the dynamics
+is that of the air. A dynamics whose vertical coordinate is a label, and whose densities are masses
+per unit of that label, returns the density of the equation of state instead; the mass fractions
+and the tendencies of the scheme stay in the densities of the dynamics.
+"""
+@inline microphysical_air_density(i, j, k, grid, dynamics, ρ, 𝒰, constants) = ρ
+
 # No microphysics: nothing to add.
 compute_microphysical_tendencies!(::Nothing, model) = nothing
 
@@ -926,6 +938,11 @@ Schemes should implement [`update_microphysical_auxiliaries!`](@ref), not this f
     @inbounds μ.qᵛ[i, j, k] = 𝒰.moisture_mass_fractions.vapor
     return nothing
 end
+
+# With the density of the air `ρᵐ` at which the scheme evaluates its fall speeds (see
+# `microphysical_air_density`). A scheme that does not take it is updated with `ρ` alone.
+@inline update_microphysical_fields!(μ, i, j, k, grid, microphysics, ρ, 𝒰, constants, ρᵐ) =
+    update_microphysical_fields!(μ, i, j, k, grid, microphysics, ρ, 𝒰, constants)
 
 @inline function update_microphysical_fields!(μ, i, j, k, grid, microphysics, ρ, 𝒰, constants)
     # velocities are not used for auxiliary field updates, pass zeros
