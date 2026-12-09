@@ -22,7 +22,12 @@ end
 # The spectral tendencies of the surface pressure, of the thermodynamic density and of the velocities,
 # with the transport of the Eulerian scheme: `θᵖ` is the potential temperature of the pressure-gradient
 # force, θ in dry air and θᵨ in moist air
-function add_spectral_dynamics_tendencies!(::EulerianSpectralTransport, model, θᵖ)
+add_spectral_dynamics_tendencies!(transport::EulerianSpectralTransport, model, θᵖ) =
+    add_spectral_dynamics_tendencies!(transport, model, θᵖ, model.dynamics.horizontal_operator.transform)
+
+# Field by field; the batched transform has its own method, which also takes the flux divergences of the
+# transported densities out of their tendencies (`add_spectral_scalar_transport!`)
+function add_spectral_dynamics_tendencies!(::EulerianSpectralTransport, model, θᵖ, transform)
     grid = model.grid
     op = model.dynamics.horizontal_operator
     G = op.grid_scratch
@@ -59,9 +64,15 @@ end
 # `_add_expansion_work!` of `HydrostaticEquations` with the horizontal advection of the Exner
 # function from its spectral gradient: ρ DΠ/Dt = ρ (∂ₜΠ + 𝐕·∇Π) + [ρw⁺ (Πᶠ⁺ - Π) + ρw⁻ (Π - Πᶠ⁻)] / Δz,
 # with the whole mass flux of continuity: `ρw` and the part `Wⁱ` that the stages leave to the implicit step
+# The gradient of the Exner function at a cell: from the pair of its components on the grid (the batched
+# transform has a method for its own derivatives)
+@inline exner_gradient(i, k, ∇Π::Tuple) = @inbounds (∇Π[1][i, k], ∇Π[2][i, k])
+exner_gradient_fields(op) = (grid_data(op.grid_scratch.Πˣ), grid_data(op.grid_scratch.Πʸ))
+
 @kernel function _add_spectral_expansion_work!(Gρθ, grid, ρ, u, v, ρw, Wⁱ, Π, Πᶠ, pᶠ, B, Gpˢ, θ, T, qᵛ, qˡ, qⁱ,
-                                               Πˣ, Πʸ, constants, κ)
+                                               ∇Π, constants, κ)
     i, j, k = @index(Global, NTuple)
+    Πˣ, Πʸ = exner_gradient(i, k, ∇Π)
 
     @inbounds begin
         Δz = Δzᶜᶜᶜ(i, j, k, grid)
@@ -72,7 +83,7 @@ end
         Δp = pᶠ[i, j, k] - pᶠ[i, j, k+1]
         ∂ₜΠ = ((Πᶠ[i, j, k] - Πᵏ) * ∂ₜp⁻ + (Πᵏ - Πᶠ[i, j, k+1]) * ∂ₜp⁺) / Δp
 
-        horizontal = u[i, j, k] * Πˣ[i, k] + v[i, j, k] * Πʸ[i, k]
+        horizontal = u[i, j, k] * Πˣ + v[i, j, k] * Πʸ
         vertical = (ρw[i, j, k+1] + Wⁱ[i, k+1]) * (Πᶠ[i, j, k+1] - Πᵏ) + (ρw[i, j, k] + Wⁱ[i, k]) * (Πᵏ - Πᶠ[i, j, k])
         ρ_DΠDt = ρ[i, j, k] * (∂ₜΠ + horizontal) + vertical / Δz
 
@@ -87,7 +98,6 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
     arch = grid.architecture
     dynamics = model.dynamics
     op = dynamics.horizontal_operator
-    G = op.grid_scratch
     Gⁿ = model.timestepper.Gⁿ
     u, v, _ = model.velocities
     θ = flux_carried_value(model.formulation)
@@ -110,7 +120,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
             Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux, op.implicit_advection.mass_flux,
             dynamics.exner_function, dynamics.interface_exner_function, dynamics.moisture.interface_pressure,
             dynamics.surface_pressure_coefficient, Gⁿ.pˢ, θ, model.temperature, water.qᵛ, water.qˡ, water.qⁱ,
-            grid_data(G.Πˣ), grid_data(G.Πʸ), constants, κ)
+            exner_gradient_fields(op), constants, κ)
 
     # As `MoistHydrostaticModel`: a time stepper that transports the scalars itself takes the
     # transport out of their tendencies, then the microphysics of the stages

@@ -11,7 +11,12 @@ end
 # unit total mass c = ρc / ρ and the mass flux m𝐕 whose divergence D is that of continuity: the vertical
 # flux form of `scalar_tendency`, carried by the mass flux of the same D, completes it. One density at a
 # time, through the same scratch: the kernels take one field whatever the number of tracers. Unbounded.
-function add_spectral_scalar_transport!(::EulerianSpectralTransport, model, names = transported_scalar_names(model))
+add_spectral_scalar_transport!(transport::EulerianSpectralTransport, model, names = transported_scalar_names(model)) =
+    add_spectral_scalar_transport!(transport, model, names, model.dynamics.horizontal_operator.transform)
+
+# Field by field; the batched transform takes the fluxes with the derivatives and their divergences with
+# the dynamics tendencies (its methods of `compute_spectral_derivatives!` and `add_spectral_dynamics_tendencies!`)
+function add_spectral_scalar_transport!(::EulerianSpectralTransport, model, names, transform)
     isempty(names) && return nothing
     grid = model.grid
     op = model.dynamics.horizontal_operator

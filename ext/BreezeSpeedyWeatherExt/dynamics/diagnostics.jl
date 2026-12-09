@@ -49,7 +49,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::DrySpectr
 
     compute_spectral_derivatives!(transport, model)
 
-    D = grid_data(dynamics.horizontal_operator.grid_scratch.D)
+    D = mass_flux_divergence(dynamics.horizontal_operator)
     launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
             dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
     set_transport_mass_flux!(transport, model)
@@ -90,7 +90,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
 
     compute_spectral_derivatives!(transport, model)
 
-    D = grid_data(dynamics.horizontal_operator.grid_scratch.D)
+    D = mass_flux_divergence(dynamics.horizontal_operator)
     launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
             dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
     set_transport_mass_flux!(transport, model)
