@@ -324,7 +324,7 @@ end
 # In place: θ damped and kept below the last degree, and the part of pˢ of the last degree, which the
 # projection takes out of the grid values (see `project_surface_pressure!`); in W the damped vorticity
 # and divergence
-@kernel inbounds = true function _damp_spectral_state!(W, S, damping, G, degrees, lmax, nharmonics, Nz, radius⁻¹)
+@kernel inbounds = true function _damp_spectral_state!(W, S, damping, G, degrees, lmax, nharmonics, Nz, radius⁻¹, full)
     lm, k = @index(Global, NTuple)
     d = damping[lm, 1]
     below_last_degree = degrees[lm] < lmax
@@ -332,7 +332,7 @@ end
     W[lm, Nz + k] = spectral_curl(S, S, lm, Nz + k, 2Nz + k, G, nharmonics) * radius⁻¹ * d
     W[lm, 2Nz + k] = spectral_divergence(S, S, lm, Nz + k, 2Nz + k, G, nharmonics) * radius⁻¹ * d
     if k == 1
-        S[lm, 3Nz + 1] = ifelse(below_last_degree, zero(eltype(S)), S[lm, 3Nz + 1])
+        S[lm, 3Nz + 1] = ifelse(below_last_degree == full, S[lm, 3Nz + 1], zero(eltype(S)))   # DIAG: full = the truncated pˢ; else its last degree
     end
 end
 
@@ -350,13 +350,13 @@ end
 
 # One thread per column: the surface pressure without its part of the last degree, the density of the
 # damped θ with it, and the velocities. The surface pressure before the projection is left in pˢ⁻.
-@kernel function _unpack_projected_fields!(ρθ, u, v, pˢ, pˢ⁻, grid, F, coslat⁻¹, A, B, g)
+@kernel function _unpack_projected_fields!(ρθ, u, v, pˢ, pˢ⁻, grid, F, coslat⁻¹, A, B, g, γ)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     @inbounds begin
         c⁻¹ = coslat⁻¹[i, 1]
         pˢ⁰ = pˢ[i, j, 1]
-        pˢ⁺ = pˢ⁰ - F[i, 3Nz + 1]
+        pˢ⁺ = pˢ⁰ - ifelse(γ > 0, γ * (pˢ⁰ - F[i, 3Nz + 1]), F[i, 3Nz + 1])   # DIAG: γ > 0, F holds the truncated pˢ
         pˢ⁻[i, 1] = pˢ⁰
         pˢ[i, j, 1] = pˢ⁺
         for k in 1:Nz
@@ -371,13 +371,13 @@ end
 # thermodynamic variable χ takes its increment at fixed water, δχ = δθᵨ / a, and the content of the change
 # of the mass fractions where the projection has changed the mass of a layer at fixed masses of water
 # (see `_multiply_filtered_by_layer_density!`)
-@kernel function _unpack_filtered_fields!(ρχ, u, v, pˢ, pˢ⁻, grid, F, θᵨ, a, Λq, content, coslat⁻¹, A, B, g)
+@kernel function _unpack_filtered_fields!(ρχ, u, v, pˢ, pˢ⁻, grid, F, θᵨ, a, Λq, content, coslat⁻¹, A, B, g, γ)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     @inbounds begin
         c⁻¹ = coslat⁻¹[i, 1]
         pˢ⁰ = pˢ[i, j, 1]
-        pˢ⁺ = pˢ⁰ - F[i, 3Nz + 1]
+        pˢ⁺ = pˢ⁰ - ifelse(γ > 0, γ * (pˢ⁰ - F[i, 3Nz + 1]), F[i, 3Nz + 1])   # DIAG: γ > 0, F holds the truncated pˢ
         pˢ⁻[i, 1] = pˢ⁰
         # χ of the state before the projection, with the thickness of the layers of that state (that of a
         # pressure-level grid follows the surface pressure), and its increment
@@ -407,9 +407,16 @@ function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dyn
     ŝ = view(T.spectral, :, 1:1)
     F .= pˢ
     analysis!(T.spectral, F, T, arch, 1)
-    ŝ .*= (T.degrees .== T.lmax)
-    synthesis!(F, T.spectral, T, arch, 1)
-    pˢ .-= F
+    γ = SURFACE_PRESSURE_PROJECTION[]
+    if γ > 0   # DIAG: the part of pˢ outside the truncation (and of the last degree), a fraction γ of it
+        ŝ .*= (T.degrees .< T.lmax)
+        synthesis!(F, T.spectral, T, arch, 1)
+        pˢ .-= convert(eltype(pˢ), γ) .* (pˢ .- F)
+    else
+        ŝ .*= (T.degrees .== T.lmax)
+        synthesis!(F, T.spectral, T, arch, 1)
+        pˢ .-= F
+    end
     return nothing
 end
 
@@ -447,7 +454,7 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     end
     analysis!(T.spectral, T.grid, T, arch, 3Nz + 1)
     launch_transform_kernel!(arch, _damp_spectral_state!, (T.nharmonics, Nz), T.spectral_work, T.spectral, op.damping,
-                             T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, inv(T.radius))
+                             T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, inv(T.radius), SURFACE_PRESSURE_PROJECTION[] > 0)
     launch_transform_kernel!(arch, _velocity_from_damped_vorticity_divergence!, (T.nharmonics, Nz), T.spectral, T.spectral_work,
                              T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, T.radius)
     synthesis!(T.grid, T.spectral, T, arch, 3Nz + 1)
@@ -462,9 +469,9 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     if buoyancy
         content = convert(eltype(grid), !isempty(mass_densities))
         launch!(arch, grid, :xy, _unpack_filtered_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid,
-                model.dynamics.moisture.density_potential_temperature, a, Λq, content, T.coslat⁻¹, A, B, g)
+                model.dynamics.moisture.density_potential_temperature, a, Λq, content, T.coslat⁻¹, A, B, g, convert(eltype(grid), SURFACE_PRESSURE_PROJECTION[]))
     else
-        launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid, T.coslat⁻¹, A, B, g)
+        launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid, T.coslat⁻¹, A, B, g, convert(eltype(grid), SURFACE_PRESSURE_PROJECTION[]))
     end
     if isempty(dry_air_densities)
         isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)

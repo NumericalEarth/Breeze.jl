@@ -837,6 +837,11 @@ end
 # of the surface pressure instead (on a pressure-level grid)
 const PROJECTION_KEEPS_WATER_MASS = Ref(true)
 
+# DIAG (amipdiag): fraction of the part of pˢ outside the truncation that the projection removes per step
+# (0: only the last degree, as fd0499f0), and a hook around the end-of-step operations
+const SURFACE_PRESSURE_PROJECTION = Ref(0.0)
+const DIAG_HOOK = Ref{Any}(nothing)
+
 # On the σ grid a density per unit of the coordinate is its mass per unit area, whatever the surface
 # pressure. On a pressure-level grid `update_state!` carries the densities at fixed specific values
 # with the density of the new surface pressure: scaled here by Δp⁻ / Δp, they keep their mass.
@@ -991,8 +996,12 @@ end
 
 # The end of the step: the water that the stages have left negative is filled, then the projection
 function AtmosphereModels.implicit_dynamics_step!(dynamics::SpectralHydrostaticDynamics, model, Δt)
+    h = DIAG_HOOK[]
+    isnothing(h) || h(:before_fill)
     fill_negative_water!(model)
+    isnothing(h) || h(:before_projection)
     spectral_projection!(model, Δt)
+    isnothing(h) || h(:after_projection)
     step_vertical_diffusion!(dynamics.vertical_diffusion, model, Δt)
     return nothing
 end
