@@ -95,6 +95,7 @@ const TEST_GROUPS = Dict(
         "terrain_following_metrics",
         "terrain_following_reference_state",
         "terrain_following_split_explicit",
+        "betts_miller_convection",
         "tke_closure",
         "tke_physics",
         "yin_yang_seam_fluxes",

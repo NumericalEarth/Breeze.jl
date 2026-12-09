@@ -575,8 +575,8 @@ end
 # the shear of the start of the stage). Their conversions, formed after the solves from the fluxes the solves
 # applied, differ from the conversions the TKE took by O(Δt); the internal energy takes the difference
 # (`_correct_tke_to_solved_conversions!`), so that the energy closes.
-function AtmosphereModels.closure_after_first_solves!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
-                                                      closure::FlavorOfTKEClosure, model, Δt)
+function tke_after_first_solves!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
+                                 closure::FlavorOfTKEClosure, model, Δt)
     tke_solved_first(closure_fields.subgrid_cloud, closure, model) || return nothing
     ρe = model.tracers[TKE_NAME]
     fill_halo_regions!(ρe)

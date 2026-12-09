@@ -255,6 +255,7 @@ export
     DryStaticStability, MoistStaticStability, SaturationWeightedStaticStability,
     GridMeanShear,
     SimplifiedHigherOrderClosure, SHOC,
+    BettsMillerConvection, CloudTopDetrainment,
     BlendedMixingLength, ColumnStabilityDamping, DowngradientSecondMoments,
     AlgebraicThirdMoment,
     RationalSaturatedStratificationNumber,

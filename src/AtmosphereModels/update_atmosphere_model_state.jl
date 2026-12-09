@@ -765,6 +765,17 @@ closure_prognostics_solved_first(model) = false
 closure_after_first_solves!(closure_fields, closure, model, Δt) = nothing
 
 """
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The length of the whole time step, when `closure_after_first_solves!` is called with the stage length `Δt` in the
+final stage of a step of `timestepper`, and zero in the other stages. A process that the closure applies once per
+step in that hook, such as convection, uses it: its increment then enters the state at the end of the step
+unweighted by the recombination of the stages. Time steppers that call `closure_after_first_solves!` extend it.
+"""
+final_stage_time_step(timestepper, clock, Δt) =
+    throw(ArgumentError("final_stage_time_step is not defined for $(nameof(typeof(timestepper)))."))
+
+"""
 $(TYPEDEF)
 
 How stage ``i`` of a multirate infinitesimal step recombines the states and the slow tendencies of

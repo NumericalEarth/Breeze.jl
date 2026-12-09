@@ -25,7 +25,8 @@ export TKEBasedTurbulenceClosure,
        closure_parameters, with_parameters,
        per_column_closure, set_per_column_coefficients!, PerColumnCoefficient,
        DoubleGaussian, CondensateFluxFraction, MeanLiquidStratification,
-       ReturnToIsotropyTimeScale
+       ReturnToIsotropyTimeScale,
+       BettsMillerConvection, CloudTopDetrainment
 
 using Adapt: Adapt, adapt
 using DocStringExtensions: TYPEDEF
@@ -276,5 +277,6 @@ include("subgrid_distribution.jl")
 include("tke_transport.jl")
 include("applied_flux_energetics.jl")
 include("SHOC/simplified_higher_order_closure.jl")
+include("betts_miller_convection.jl")
 
 end # module TurbulenceClosures

@@ -684,7 +684,8 @@ function with_parameters(closure::TKEBasedTurbulenceClosure{TD}; kw...) where TD
 
     return TKEBasedTurbulenceClosure{TD}(mixing_length, stability_functions, static_stability,
                                          closure.minimum_tke, shear,
-                                         closure.negative_tke_damping_time_scale, subgrid_distribution)
+                                         closure.negative_tke_damping_time_scale, subgrid_distribution,
+                                         closure.convection)
 end
 
 # The components of the distribution: their weights, the statistics of their vapor excess over liquid (μ, σ) and
