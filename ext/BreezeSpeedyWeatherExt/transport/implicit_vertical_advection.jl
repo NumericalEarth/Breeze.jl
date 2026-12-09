@@ -211,6 +211,9 @@ end
     end
 end
 
+# Two N × Nz arrays of scratch for the solve (the batched transform has a method)
+implicit_advection_scratch(op) = (grid_data(op.grid_scratch.U), grid_data(op.grid_scratch.V))
+
 # After the third stage, once the surface pressure and the velocities of the stage are set: the
 # velocities in place, and the increments `ΔY` of the scalars `names`, in the units of the stages
 function step_implicit_vertical_advection!(ΔY, U⁰, fast, op, model, names, Δt)
@@ -221,9 +224,7 @@ function step_implicit_vertical_advection!(ΔY, U⁰, fast, op, model, names, Δ
     arch = grid.architecture
     dynamics = model.dynamics
     g = model.thermodynamic_constants.gravitational_acceleration
-    Gs = op.grid_scratch
-    γ = grid_data(Gs.U)   # free scratch between the corrections of the last stage and the fill
-    d = grid_data(Gs.V)
+    γ, d = implicit_advection_scratch(op)   # free scratch between the corrections of the last stage and the fill
     Δt = convert(eltype(grid), Δt)
     mass = (dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g, Δt)
 
