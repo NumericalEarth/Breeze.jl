@@ -200,8 +200,8 @@ function AtmosphereModel(grid;
         # TODO: check that tracer+momentum advection were not independently set.
         scalar_advection = momentum_advection = advection
     else
-        (momentum_advection isa DefaultValue) && (momentum_advection = Centered(order=2))
-        (scalar_advection isa DefaultValue) && (scalar_advection = Centered(order=2))
+        (momentum_advection isa DefaultValue) && (momentum_advection = Centered(eltype(grid); order=2))
+        (scalar_advection isa DefaultValue) && (scalar_advection = Centered(eltype(grid); order=2))
     end
 
     # Check halos and throw an error if the grid's halo is too small
@@ -327,6 +327,11 @@ function AtmosphereModel(grid;
                                                         prognostic_microphysical_fields,
                                                         tracers)
 
+    # A dynamics that applies the closure itself, in its own column physics, takes it here (its tracers,
+    # its boundary conditions and its halo have been set up above, as for any closure): the model then
+    # carries no closure, and what the dynamics has built of it as its closure fields.
+    closure, column_closure_fields = column_physics_closure(dynamics, closure, grid, clock)
+
     implicit_solver = implicit_diffusion_solver(time_discretization(closure), grid)
 
     # Build a vertical tridiagonal solver for adaptive implicit vertical advection even when the
@@ -375,7 +380,9 @@ function AtmosphereModel(grid;
     # `materialize_closure` (extended in `SingleColumnMode`) maps over the array and moves it to the
     # grid architecture; a scalar closure just gets `with_tracers`.
     closure = materialize_closure(closure, scalar_names, arch)
-    closure_fields = build_closure_fields(nothing, grid, clock, scalar_names, regularized_boundary_conditions, closure)
+    closure_fields = isnothing(column_closure_fields) ?
+                     build_closure_fields(nothing, grid, clock, scalar_names, regularized_boundary_conditions, closure) :
+                     column_closure_fields
 
     # What the closure keeps from stage to stage of a time stepper that recombines its stages.
     timestepper = materialize_closure_stage_storage(timestepper, closure_fields, closure, grid)
@@ -422,6 +429,16 @@ function AtmosphereModel(grid;
 
     return model
 end
+
+"""
+    column_physics_closure(dynamics, closure, grid, clock)
+
+Return `(closure, closure_fields)` for a model with the materialized `dynamics`: the `closure` as it
+is and `nothing`, for which `AtmosphereModel` builds the closure fields and applies the closure in its
+tendencies (the default); or `nothing` and the object with which the dynamics applies the closure
+itself, once per time step in its column physics, which the model then carries as its closure fields.
+"""
+column_physics_closure(dynamics, closure, grid, clock) = (closure, nothing)
 
 # Extended, on `Val`s of the time stepper name, by dynamics that only one time stepper integrates
 validate_timestepper(timestepper, dynamics) = nothing
