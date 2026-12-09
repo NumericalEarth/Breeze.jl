@@ -1555,10 +1555,15 @@ end
 end
 
 @testset "Hyperdiffusion time scale scales with the truncation" begin
-    @test Breeze.HydrostaticEquations.default_hyperdiffusion_time_scale(32) == 4 * 3600
-    @test Breeze.HydrostaticEquations.default_hyperdiffusion_time_scale(255) ≈ 4 * 3600 * 32 / 255
+    τ = Breeze.HydrostaticEquations.default_hyperdiffusion_time_scale
+    @test τ(63) == 4 * 3600
+    @test τ(31) / 3600 ≈ 11.6 atol = 0.05
+    @test τ(42) / 3600 ≈ 7.35 atol = 0.005
+    @test τ(127) / 3600 ≈ 1.40 atol = 0.005
+    @test τ(255) / 3600 ≈ 0.49 atol = 0.005
+    @test τ(126) / τ(63) ≈ 2^-1.5
     model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing, timestepper = :SSPRungeKutta3)
-    @test model.dynamics.horizontal_operator.hyperdiffusion_time_scale ≈ 4 * 3600 * 32 / 31
+    @test model.dynamics.horizontal_operator.hyperdiffusion_time_scale ≈ 4 * 3600 * (63 / 31)^1.5
     model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(hyperdiffusion_time_scale = 3600), coriolis = nothing, timestepper = :SSPRungeKutta3)
     @test model.dynamics.horizontal_operator.hyperdiffusion_time_scale == 3600
 end

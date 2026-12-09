@@ -31,12 +31,25 @@ Base.summary(::SpectralHorizontalDiscretization) = "SpectralHorizontalDiscretiza
     default_hyperdiffusion_time_scale(truncation)
 
 Damping time, in seconds, of the truncation wavenumber `truncation` by the hyperdiffusion of
-[`HydrostaticSpectralDynamics`](@ref) when none is given: 4 hours at T32, inversely proportional to
-the truncation, `4 h × 32 / truncation`. This is the resolution scaling of the default horizontal
-diffusion of SpeedyWeather.jl (`HyperDiffusion`: `time_scale = 4 h`, `resolution_scaling = 1`,
-reference truncation 32), so that the damping keeps pace with the faster growth of grid-scale
-features at higher resolution. A fixed 4 hours lets energy pile up at the truncation (spectral
-blocking) at T255.
+[`HydrostaticSpectralDynamics`](@ref) when none is given: 4 hours at T63 and shorter at higher
+truncation, `4 h × (63 / truncation)^1.5`.
+
+| truncation | time scale |
+|:-----------|:-----------|
+| T31        | 11.6 h     |
+| T42        | 7.35 h     |
+| T63        | 4 h        |
+| T127       | 1.40 h     |
+| T255       | 0.49 h     |
+
+The anchor and the exponent are empirical, for the default hyperdiffusion `∇⁴`. At T63, 4 hours is
+the weakest damping that leaves no energy piled up at the truncation (spectral blocking) in the
+kinetic energy spectrum of the Held-Suarez climate; 2 hours makes the tail of that spectrum much
+steeper than `n⁻³` and the Jablonowski-Williamson wave shallower. A time scale inversely
+proportional to the truncation, from the same anchor, lets energy pile up at T127 and T255; the
+power 3/2 does not, and gives the 1.5 and 0.5 hours of ECHAM6 at T127 and T255
+(Stevens et al., 2013, doi:10.1002/jame.20015, Table 1). The values at T31 and T42 follow from the
+rule and have not been tested.
 """
 function default_hyperdiffusion_time_scale end   # the method is in `BreezeSpeedyWeatherExt`
 
@@ -75,7 +88,7 @@ Keyword arguments
 - `hyperdiffusion_time_scale`: damping time, in seconds, of the truncation wavenumber by the
   implicit hyperdiffusion of the vorticity, the divergence and the potential temperature.
   Default: `nothing`, which takes [`default_hyperdiffusion_time_scale`](@ref) of the grid's
-  truncation (T31 4.1 h, T63 2.03 h, T127 1.01 h, T255 0.50 h).
+  truncation (T63 4 h, T127 1.40 h, T255 0.49 h).
 - `hyperdiffusion_order`: the power `p` of the hyperdiffusion `(∇²)ᵖ`. Default: 2.
 """
 function HydrostaticSpectralDynamics(FT = Oceananigans.defaults.FloatType;
