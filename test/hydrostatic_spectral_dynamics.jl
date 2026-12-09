@@ -1777,3 +1777,91 @@ end
         Oceananigans.defaults.FloatType = default
     end
 end
+
+@testset "Batched spectral transform against SpeedyTransforms [$ring_grid]" for ring_grid in (:octahedral, :full)
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    columns = ext.spectral_columns(21, ring_grid)
+    ncolumns = 3
+    T = ext.BatchedSpectralTransform(CPU(), Float64, columns, ncolumns; radius = 6.371e6)
+    spectral_grid = ext.speedy_spectral_grid(CPU(), Float64, columns, ncolumns)
+    S = SpeedyWeather.SpectralTransform(spectral_grid)
+
+    f = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, ncolumns)
+    f.data .= [sin(i + 0.3k) + 0.1 * cos(7i * k) for i in 1:T.npoints, k in 1:ncolumns]
+    s = zeros(spectral_grid.SpectralVariable3D, spectral_grid.spectrum, ncolumns)
+    SpeedyWeather.transform!(s, f, S)
+    ext.analysis!(T.scratch.spectral, f.data, T, CPU(), ncolumns)
+    @test T.scratch.spectral ≈ s.data rtol = 1e-12
+
+    g = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, ncolumns)
+    SpeedyWeather.transform!(g, s, S)
+    ext.synthesis!(T.scratch.grid, s.data, T, CPU(), ncolumns)
+    @test T.scratch.grid ≈ g.data rtol = 1e-12
+end
+
+# The Fourier stage of high truncations (complex FFT plans, shared by the ring lengths) against the Fourier sums
+@testset "Batched spectral transform with FFT plans [$ring_grid]" for ring_grid in (:octahedral, :full)
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    ncolumns = 5
+    columns = ext.spectral_columns(21, ring_grid)
+    transform(stage) = ext.BatchedSpectralTransform(CPU(), Float64, columns, ncolumns; radius = 6.371e6, fourier_stage = stage)
+    Tˢ = transform(:dft)
+    T = transform(:fft)
+    f = [sin(3p + c) + cos(p * c / 7) for p in 1:T.npoints, c in 1:ncolumns]
+
+    @test isnothing(Tˢ.scratch.fourier_plans)
+    sums = zeros(ComplexF64, T.nharmonics, ncolumns)
+    ext.analysis!(sums, f, Tˢ, CPU(), ncolumns)
+    g_sums = zero(f)
+    ext.synthesis!(g_sums, sums, Tˢ, CPU(), ncolumns)
+
+    # The plans are built with the transform, of a concrete type: one for the rings of a length and those
+    # of that length over a power of two
+    @test isconcretetype(typeof(T.scratch))
+    @test T.scratch.fourier_plans isa ext.FourierPlans
+    @test length(T.scratch.fourier_plans.forward) == (ring_grid == :full ? 1 : 10) < T.nlat_half
+
+    # Fewer columns than the plans transform: the others are left alone
+    for n in (ncolumns, 2)
+        ffts = zeros(ComplexF64, T.nharmonics, ncolumns)
+        ext.analysis!(ffts, f, T, CPU(), n)
+        @test ffts[:, 1:n] ≈ sums[:, 1:n] rtol = 1e-12
+        @test all(iszero, ffts[:, n+1:end])
+        g_ffts = zero(f)
+        ext.synthesis!(g_ffts, sums, T, CPU(), n)
+        @test g_ffts[:, 1:n] ≈ g_sums[:, 1:n] rtol = 1e-12
+        @test all(iszero, g_ffts[:, n+1:end])
+    end
+
+    # The plans follow the scratch when it is widened
+    ext.ensure_columns!(T, 2ncolumns)
+    @test T.scratch.fourier_plans.columns == T.scratch.max_columns == 2ncolumns
+    wide = hcat(f, f)
+    ffts = zeros(ComplexF64, T.nharmonics, 2ncolumns)
+    ext.analysis!(ffts, wide, T, CPU(), 2ncolumns)
+    @test ffts[:, ncolumns+1:end] ≈ sums rtol = 1e-12
+
+    # The automatic choice: the Fourier sums on the CPU, and no plans; the default of a model
+    Tᵃ = transform(:auto)
+    @test isnothing(Tᵃ.scratch.fourier_plans)
+    @test isnothing(ext.fourier_plans(Tᵃ, ncolumns))
+    @test ext.BatchedSpectralTransform(CPU(), Float64, columns, 1; radius = 6.371e6).fourier_stage === ext.FOURIER_STAGE[] === :auto
+    @test_throws ArgumentError transform(:fftw)
+
+    # The automatic choice plans for all the columns of a scratch where its widest pass takes the plans,
+    # else for one, which no pass uses: the plans are rebuilt when a wider scratch takes them
+    @test ext.planned_columns(:fft, 48, 5) == 5
+    @test ext.planned_columns(:auto, 48, 160) == 1
+    @test ext.planned_columns(:auto, 192, 392) == 392
+    dormant = ext.build_fourier_plans(T.ring_indices, T.nlat_half, T.scratch.fourier, 1)
+    Tᵈ = transform(:auto)
+    @test !ext.uses_fourier_plans(Tᵈ, dormant, 1)
+    @test ext.widened_plans(dormant, Tᵈ, T.scratch.fourier, 2ncolumns) === dormant
+    @test ext.widened_plans(dormant, T, T.scratch.fourier, 2ncolumns).columns == 2ncolumns
+    @test !ext.uses_fourier_plans(T, dormant, 2)
+
+    # The cost model of the automatic choice: the plans for many columns of a high truncation
+    @test ext.plans_are_faster(192, 392)
+    @test !ext.plans_are_faster(192, 1)
+    @test !ext.plans_are_faster(48, 160)
+end
