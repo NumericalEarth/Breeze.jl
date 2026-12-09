@@ -82,7 +82,30 @@ function split_vertical_mass_flux!(model)
     launch!(grid.architecture, grid, :xy, _split_vertical_mass_flux!, dynamics.vertical_mass_flux, ia.mass_flux, grid,
             dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure, ν_gΔt)
     ia.active[] = any(!iszero, ia.mass_flux)
+    ia.active[] && explicit_transport_velocity!(grid, model)
     return nothing
+end
+
+# The scalars of a grid without pressure levels are carried by the velocity `w` through the coordinate
+# surfaces (`HydrostaticEquations.coordinate_transport_velocities`), which `_compute_spectral_vertical_mass_flux!`
+# computed from the whole mass flux: it is computed again from the explicit part, which the stages carry, so
+# that the part the implicit step carries is not carried twice. A pressure-level grid carries its scalars with
+# the mass flux itself.
+explicit_transport_velocity!(grid::PressureLevelGrid, model) = nothing
+
+function explicit_transport_velocity!(grid, model)
+    dynamics = model.dynamics
+    launch!(grid.architecture, grid, :xy, _explicit_transport_velocity!, model.velocities.w, grid,
+            dynamics.vertical_mass_flux, dynamics.density)
+    return nothing
+end
+
+@kernel function _explicit_transport_velocity!(w, grid, ρw, ρ)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    @inbounds for k in 1:Nz-1
+        w[i, j, k+1] = 2 * ρw[i, j, k+1] / (ρ[i, j, k] + ρ[i, j, k+1])
+    end
 end
 
 # The implicit mass flux of the state whose tendencies are being computed: the stages read this copy,
