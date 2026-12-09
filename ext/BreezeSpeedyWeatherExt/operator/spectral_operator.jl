@@ -79,9 +79,6 @@ const SpectralDynamics{M} = HydrostaticDynamics{<:Any, <:Any, <:Any, <:Any, <:An
                                                 <:Any, <:Any, <:Any, <:Any, <:Any, M, <:Any, <:Any,
                                                 <:SpectralHorizontalOperator}
 
-# Dry or moist: the end-of-step projection and the time stepper
-const SpectralHydrostaticDynamics = SpectralDynamics
-
 # The methods of the moist model are more specific than those of `MoistHydrostaticModel` of
 # `HydrostaticEquations` and than the dry ones here
 const DrySpectralHydrostaticModel = AtmosphereModel{<:SpectralDynamics{Nothing}}

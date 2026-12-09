@@ -1,7 +1,7 @@
 #####
 ##### Semi-Lagrangian transport: the methods of the transport functions (transport/transport.jl) for the
 ##### tendencies without transport. Not yet implemented: they come with the semi-Lagrangian semi-implicit
-##### time stepper (design/spectral_ext_layout.md §3 and §7):
+##### time stepper:
 #####
 #####   compute_spectral_derivatives!       D per layer, ∇Φ and ∇Π only
 #####   set_transport_mass_flux!            `dynamics.vertical_mass_flux = 0`, all of the mass flux of

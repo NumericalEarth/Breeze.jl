@@ -16,7 +16,7 @@ function reference_exner_functions(σ, pˢ, pˢᵗ, κ)
 end
 
 """
-    vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ = 1e5)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `(; M, H̃, 𝒜, b̃, Δσ, σ, Π, Πᶠ)` of the linear gravity-wave operator about a resting state with layer
 temperatures `Tr` (a vector, or a number for isothermal) on the σ faces `σ` (ground first). `σ` is
@@ -75,7 +75,7 @@ function grid_gravity_wave_matrices(grid, model, Tr; κ, cᵖᵈ, pˢᵗ)
 end
 
 # On a pressure-level grid, whose model top is at pᵗ > 0, the reference is the σ operator of the mass
-# above the model top taken out (design/moist_spectral_path.md §1.3): σ = (p - pᵗ) / (pˢ - pᵗ) on the
+# above the model top taken out: σ = (p - pᵗ) / (pˢ - pᵗ) on the
 # faces, with μ = pˢ′ / (pˢ - pᵗ) and the layer mass Δp / g in the place of ρ. For p = pᵗ + σ (pˢ - pᵗ),
 # that is A = pᵗ (1 - σ) and B = σ, the continuity and the potential temperature parts of the operator are
 # those of the model at any surface pressure. Its Exner functions are those of the pressure σ pˢ with

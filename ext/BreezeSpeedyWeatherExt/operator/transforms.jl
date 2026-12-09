@@ -24,7 +24,7 @@ function grid_divergence!(out, U, V, op)
     S = op.spectral_scratch
     to_spectral!(S.a, U, op)
     to_spectral!(S.b, V, op)
-    divergence!(S.c, S.a, S.b, op.transform; radius = op.radius)
+    divergence!(S.c, S.a, S.b, op.transform; radius=op.radius)
     truncate_last_degree!(S.c)
     to_grid!(out, S.c, op)
     return nothing
@@ -35,9 +35,9 @@ function grid_gradient!(outˣ, outʸ, work, op)
     S = op.spectral_scratch
     to_spectral!(S.a, work, op)
     truncate_last_degree!(S.a)
-    ∇!(S.b, S.c, S.a, op.transform; radius = op.radius)
-    to_grid!(outˣ, S.b, op; unscale_coslat = true)
-    to_grid!(outʸ, S.c, op; unscale_coslat = true)
+    ∇!(S.b, S.c, S.a, op.transform; radius=op.radius)
+    to_grid!(outˣ, S.b, op; unscale_coslat=true)
+    to_grid!(outʸ, S.c, op; unscale_coslat=true)
     return nothing
 end
 

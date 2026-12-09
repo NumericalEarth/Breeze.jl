@@ -6,7 +6,7 @@
 # applied by the moist dynamics in its column physics: the model carries `MoistTurbulentMixing` (the
 # closure in the heights and the budgets of the hydrostatic column) as its closure fields and no closure
 # of its own, so its tendencies hold no turbulent flux. The mixing is one implicit step at the end of
-# every time step (`HydrostaticEquations.step_turbulent_mixing!`; design/tke_1m.md). The tracer `ρe` that
+# every time step (`HydrostaticEquations.step_turbulent_mixing!`). The tracer `ρe` that
 # `AtmosphereModel` gives the closure is carried by the spectral transport as every tracer is, per unit
 # mass. The surface fluxes are the fields `model.closure_fields.surface_fluxes`, zero unless a driver or
 # a coupler fills them.
@@ -32,7 +32,7 @@ function add_stage_microphysics!(microphysics, model)
     requires_pressure_level_grid(microphysics) || return nothing
     mode === :none && return nothing
 
-    # The fall is in the stages that are convex combinations of forward steps (design/mis_sedimentation.md)
+    # The fall is in the stages that are convex combinations of forward steps
     if sedimentation_in_stages(model.timestepper)
         add_sedimentation_tendencies!(model)
         add_passive_sedimentation_tendencies!(model)

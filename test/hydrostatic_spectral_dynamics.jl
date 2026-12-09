@@ -1232,7 +1232,7 @@ end
     phase == :warm && @test maximum(ratio) > 2
 end
 
-# Rules 3 and 4 of design/moist_dynamics.md §4 and the fill of §5.1.
+# The moist filter at fixed water and the conservative fill of the water.
 
 @testset "Neighbours of the columns of the Gaussian grid" begin
     BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
