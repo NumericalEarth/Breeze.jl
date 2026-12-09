@@ -1261,8 +1261,12 @@ AtmosphereModels.compute_closure_tendencies!(Gⁿ, ::ColumnClosureFields, ::TKEB
 Oceananigans.BoundaryConditions.fill_halo_regions!(::ColumnClosureFields, args...; kwargs...) = nothing
 
 Oceananigans.prognostic_state(fields::ColumnClosureFields) = Oceananigans.prognostic_state(fields.mixing)
-Oceananigans.restore_prognostic_state!(fields::ColumnClosureFields, from) =
-    (Oceananigans.restore_prognostic_state!(fields.mixing, from); fields)
+function Oceananigans.restore_prognostic_state!(fields::ColumnClosureFields, from::NamedTuple)
+    Oceananigans.restore_prognostic_state!(fields.mixing, from)
+    return fields
+end
+
+Oceananigans.restore_prognostic_state!(fields::ColumnClosureFields, ::Nothing) = fields
 
 const ImplicitTKEClosure = TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}
 

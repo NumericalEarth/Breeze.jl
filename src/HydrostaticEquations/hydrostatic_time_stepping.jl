@@ -185,8 +185,8 @@ end
 # `HydrostaticDynamics`, in `HydrostaticMoistTurbulence`. Every other closure is refused.
 validate_hydrostatic_closure(::Nothing, closure_fields) = nothing
 validate_hydrostatic_closure(closure, closure_fields) =
-    unsupported_by_hydrostatic_dynamics("the turbulence closure $(summary(closure)), other than a vertically implicit " *
-                                        "TKEBasedTurbulenceClosure with moist HydrostaticDynamics,")
+    unsupported_by_hydrostatic_dynamics("turbulence closures other than a vertically implicit TKEBasedTurbulenceClosure " *
+                                        "of moist dynamics (got $(summary(closure))),")
 
 # The diagnosis of the layer mass checks it
 validate_new_layer_mass(model) = nothing
