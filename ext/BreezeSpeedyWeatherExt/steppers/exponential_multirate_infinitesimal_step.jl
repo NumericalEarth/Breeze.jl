@@ -61,6 +61,11 @@ OceananigansTimeSteppers.TimeStepper(::Val{:ExponentialMultirateInfinitesimalSte
     ExponentialMultirateInfinitesimalStep(grid, prognostic_fields; reference_temperature, dynamics, kwargs...)
 
 AtmosphereModels.timestepper_uses_dynamics(::Val{:ExponentialMultirateInfinitesimalStep}) = true
+
+# The default time stepper of the spectral dynamics (`timestepper = nothing`), with the implicit-explicit
+# vertical advection: gravity waves do not limit its time step (1200 s at T63, against 300 s for
+# `:SSPRungeKutta3`)
+AtmosphereModels.default_timestepper(::SpectralHydrostaticDynamics) = :ExponentialMultirateInfinitesimalStep
 AtmosphereModels.validate_timestepper(::Val{:ExponentialMultirateInfinitesimalStep}, ::HydrostaticDynamics) = nothing
 
 # The weights of the tendencies of the stages in the state at the end of a step, for what the stages do
@@ -82,8 +87,7 @@ end
 # per time step, after the stages
 sedimentation_in_stages(::ExponentialMultirateInfinitesimalStep) = false
 
-# The stages carry the scalars and the momentum with the Eulerian transport
-spectral_transport(::ExponentialMultirateInfinitesimalStep) = EulerianSpectralTransport()
+# The stages advance the tendencies, which must hold the transport
 check_transport(::SemiLagrangianTransport, timestepper::ExponentialMultirateInfinitesimalStep) = transportless_tendencies_error(timestepper)
 
 Oceananigans.prognostic_state(::ExponentialMultirateInfinitesimalStep) = nothing
