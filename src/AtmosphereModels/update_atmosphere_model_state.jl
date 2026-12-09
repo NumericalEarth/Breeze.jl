@@ -199,7 +199,7 @@ function launch_compute_velocities!(model)
             model.momentum.ρu,   model.momentum.ρv,   model.momentum.ρw,
             grid, model.dynamics)
 
-    foreach(mask_immersed_field!, model.velocities)
+    map(mask_immersed_field!, values(model.velocities))
 
     return nothing
 end
@@ -494,7 +494,7 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
         common_args...)
 
     Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
-    launch_scalar_tendency!(kernel, arch, grid, moist_name, Gρqᵛᵉ, ρq_args)
+    launch_scalar_tendency!(kernel, arch, grid, Val(moist_name), Gρqᵛᵉ, ρq_args)
 
     #####
     ##### Tracer density tendencies
@@ -503,19 +503,19 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
     # Pass specific (per-mass) fields for scalar advection: div_ρUc computes ∇·(ρ₀uq),
     # so passing density-weighted ρ₀q would double-count ρ₀.
     scalars = specific_scalar_fields(model)
-    for (i, name) in enumerate(keys(scalars))
-        ρc = scalars[name]
+    foreach_name(keys(scalars)) do name_val
+        name = unval(name_val)
 
         scalar_args = (
-            ρc,
-            Val(i + 2),
-            Val(name),
+            scalars[name],
+            Val(name_position(name, keys(scalars)) + 2),
+            name_val,
             model.forcing[name],
             model.advection[name],
             common_args...)
 
         Gρc = getproperty(model.timestepper.Gⁿ, name)
-        launch_scalar_tendency!(kernel, arch, grid, name, Gρc, scalar_args)
+        launch_scalar_tendency!(kernel, arch, grid, name_val, Gρc, scalar_args)
     end
 
     #####
@@ -551,7 +551,7 @@ function specific_scalar_fields(model)
 end
 
 # Build one scalar's tendency `Gc` with `kernel`, a kernel function writing `Gc` alone or a
-# `SplitScalarTendencies` (below).
+# `SplitScalarTendencies` (below). `name` is the scalar's name as a `Val`.
 launch_scalar_tendency!(kernel, arch, grid, name, Gc, args) = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
 
 # Adds the non-advective part of each scalar's tendency to `Gⁿ` and assigns the advective part to
@@ -561,7 +561,7 @@ struct SplitScalarTendencies{C}
     advective_tendencies :: C
 end
 
-advective_tendency_storage(split::SplitScalarTendencies, name) = get(split.advective_tendencies, name, nothing)
+advective_tendency_storage(split::SplitScalarTendencies, ::Val{name}) where name = get(split.advective_tendencies, name, nothing)
 
 launch_scalar_tendency!(split::SplitScalarTendencies, arch, grid, name, Gc, args) =
     launch_split_scalar_tendency!(advective_tendency_storage(split, name), arch, grid, Gc, args)
@@ -617,13 +617,18 @@ function launch_compute_flux_bc_tendencies!(model)
     # Compute boundary flux contributions
     prognostic_model_fields = prognostic_fields(model)
     args = (arch, boundary_condition_args(model)...)
-    field_indices = 1:length(prognostic_model_fields)
+    # The tendencies are looked up by position, unrolled with `ntuple` over a `Val` so that each
+    # lookup is inferred; the launches then `map` over the two tuples of fields together, because a
+    # closure that looks up the fields by position is compiled for a run-time position.
+    N = Val(length(prognostic_model_fields))
     Gⁿ = model.timestepper.Gⁿ
+    tendencies = ntuple(q -> Gⁿ[q], N)
+    fields = values(prognostic_model_fields)
 
     # TODO: should we call tracer_density_to_specific!(model) here?
-    foreach(q -> compute_x_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
-    foreach(q -> compute_y_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
-    foreach(q -> compute_z_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
+    map((G, u) -> compute_x_bcs!(G, u, args...), tendencies, fields)
+    map((G, u) -> compute_y_bcs!(G, u, args...), tendencies, fields)
+    map((G, u) -> compute_z_bcs!(G, u, args...), tendencies, fields)
 
     return nothing
 end

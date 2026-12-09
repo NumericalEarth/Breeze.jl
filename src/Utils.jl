@@ -197,6 +197,54 @@ macro adapt_architecture(T)
 end
 
 #####
+##### Loops whose index is known at compile time
+#####
+##### A loop over the names of the prognostic fields, or over the stages of a time stepper, whose body
+##### looks up a `NamedTuple` of fields by the name or sizes a tuple by the stage, cannot be inferred
+##### when the index is a run-time value: each lookup costs a dynamic dispatch, which copies the
+##### structs it is passed to the heap. These helpers pass the index to the body as the type parameter
+##### of a `Val` instead, so the body is compiled for each value and its lookups are static. They
+##### recurse over tuples of `Val`s, which inference follows whatever their length.
+#####
+
+# The value a `Val` carries.
+@inline unval(::Val{x}) where x = x
+
+# The names in the tuple `names` for which `predicate` holds, in order. Unlike `filter`, the result
+# is known at compile time wherever `names` is and `predicate` is for each name.
+@inline select_names(predicate, ::Tuple{}) = ()
+
+@inline function select_names(predicate, names::Tuple)
+    rest = select_names(predicate, Base.tail(names))
+    return predicate(first(names)) ? (first(names), rest...) : rest
+end
+
+# The position of `name` in the tuple `names`, or `nothing`; known at compile time wherever both are.
+@inline name_position(name, names::Tuple) = name_position(name, names, 1)
+@inline name_position(name, ::Tuple{}, n) = nothing
+@inline name_position(name, names::Tuple, n) = first(names) === name ? n : name_position(name, Base.tail(names), n + 1)
+
+# Call `f(Val(name), args...)` for each name in the tuple `names`, which must be known at compile time.
+@inline foreach_name(f, names::Tuple, args...) = foreach_val(f, map(Val, names), args...)
+
+# Call `f(Val(i), args...)` with the value `i` of `1:n`.
+@inline with_index(f, i, ::Val{n}, args...) where n = with_val(f, i, ntuple(Val, Val(n)), args...)
+
+@inline foreach_val(f, ::Tuple{}, args...) = nothing
+
+@inline function foreach_val(f, vals::Tuple, args...)
+    f(first(vals), args...)
+    return foreach_val(f, Base.tail(vals), args...)
+end
+
+@inline with_val(f, i, ::Tuple{}, args...) = throw(ArgumentError("$i is not one of the values given"))
+
+@inline function with_val(f, i, vals::Tuple, args...)
+    i == unval(first(vals)) && return f(first(vals), args...)
+    return with_val(f, i, Base.tail(vals), args...)
+end
+
+#####
 ##### Regional access for container structs on multi-region grids
 #####
 

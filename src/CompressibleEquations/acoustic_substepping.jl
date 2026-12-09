@@ -466,10 +466,9 @@ function seed_time_averaged_velocities!(substepper::AcousticSubstepper, model)
     velocities = outer_step_start_transport_velocities(model)
 
     # Full parent arrays, halos included. The three staggered components have different array
-    # sizes, so each is copied over its own bounds.
-    for (avg, src) in zip(substepper.time_averaged_velocities, velocities)
-        copy_parent!(avg, src)
-    end
+    # sizes, so each is copied over its own bounds. `map` unrolls over the components, of different
+    # types, where a `for` loop would dispatch on each at run time.
+    map(copy_parent!, values(substepper.time_averaged_velocities), values(velocities))
 
     return nothing
 end
@@ -778,19 +777,19 @@ end
     PotentialTemperatureFormulations.potential_temperature_content(Δq, κ̂, q, constants, T, θ, ĉᵖ, Π)
 
 # The liquid fraction of each condensate mass the scheme carries: the phase its sensitivity is
-# that of. A scheme declares it per mass with `condensate_liquid_fraction`.
-function condensate_liquid_fractions(microphysics, names)
-    fractions = map(name -> condensate_liquid_fraction(microphysics, Val(name)), names)
+# that of. A scheme declares it per mass with `condensate_liquid_fraction`. The names are passed as
+# `Val`s, so that each fraction is known at compile time.
+condensate_liquid_fractions(microphysics, names) =
+    map(name -> declared_condensate_liquid_fraction(microphysics, name), names)
 
-    for (name, fraction) in zip(names, fractions)
-        isnothing(fraction) &&
-            throw(ArgumentError("The condensate mass $name of $(nameof(typeof(microphysics))) declares no " *
-                                "condensate_liquid_fraction, which the acoustic substep loop needs to " *
-                                "project its tendency onto the pressure: define " *
-                                "AtmosphereModels.condensate_liquid_fraction(microphysics, ::Val{:$name})."))
-    end
-
-    return fractions
+function declared_condensate_liquid_fraction(microphysics, name::Val)
+    fraction = condensate_liquid_fraction(microphysics, name)
+    isnothing(fraction) &&
+        throw(ArgumentError("The condensate mass $(unval(name)) of $(nameof(typeof(microphysics))) declares no " *
+                            "condensate_liquid_fraction, which the acoustic substep loop needs to " *
+                            "project its tendency onto the pressure: define " *
+                            "AtmosphereModels.condensate_liquid_fraction(microphysics, ::Val{:$(unval(name))})."))
+    return fraction
 end
 
 # Σ over the condensate masses of their sensitivity times the value of `fields` at (i, j, k). A
@@ -805,29 +804,36 @@ end
 end
 
 # Everything the content of a stage is evaluated from: the stage-entry state the sensitivities are
-# evaluated at, the start state, and the slow tendencies.
-function moisture_content_arguments(substepper, model, U⁰)
+# evaluated at (`moisture_content_state`), and the start state and the slow tendencies
+# (`moisture_content_densities`).
+moisture_content_arguments(substepper, model, U⁰) =
+    moisture_content_state(substepper, model), moisture_content_densities(substepper, model, U⁰)
+
+# The condensate names are mapped as `Val`s below, so that the calls for each are compiled for it.
+function moisture_content_state(substepper, model)
+    microphysics = model.microphysics
+    condensate_vals = map(Val, condensate_field_names(microphysics))
+    return (; formulation = model.formulation, dynamics = model.dynamics, microphysics,
+            equilibrium = saturation_adjusted_equilibrium(microphysics),
+            microphysical_fields = model.microphysical_fields, constants = model.thermodynamic_constants,
+            ρᵈ = model.dynamics.dry_density, ρ = model.dynamics.total_density,
+            qᵛᵉ = specific_prognostic_moisture(model), Λᴴ = substepper.fixed_composition_sensitivity,
+            liquid_fractions = condensate_liquid_fractions(microphysics, condensate_vals))
+end
+
+function moisture_content_densities(substepper, model, U⁰)
     microphysics = model.microphysics
     Gⁿ = model.timestepper.Gⁿ
     moisture_name = moisture_prognostic_name(microphysics)
     condensate_names = condensate_field_names(microphysics)
-
-    state = (; formulation = model.formulation, dynamics = model.dynamics, microphysics,
-             equilibrium = saturation_adjusted_equilibrium(microphysics),
-             microphysical_fields = model.microphysical_fields, constants = model.thermodynamic_constants,
-             ρᵈ = model.dynamics.dry_density, ρ = model.dynamics.total_density,
-             qᵛᵉ = specific_prognostic_moisture(model), Λᴴ = substepper.fixed_composition_sensitivity,
-             liquid_fractions = condensate_liquid_fractions(microphysics, condensate_names))
-
+    condensate_vals = map(Val, condensate_names)
     timestepper = model.timestepper
-    densities = (; ρᵈ⁰ = U⁰.ρᵈ, Gᵗρᵈ = substepper.transport_density_tendency, Gˢρᵈ = Gⁿ.ρᵈ,
-                 ρqᵐ⁰ = U⁰[moisture_name], ρqᵐ = model.moisture_density,
-                 Gρqᵐ = moisture_forcing(timestepper, model, moisture_name),
-                 ρqᶜ⁰ = values(U⁰[condensate_names]),
-                 ρqᶜ = values(model.microphysical_fields[condensate_names]),
-                 Gρqᶜ = map(name -> moisture_forcing(timestepper, model, name), condensate_names))
-
-    return state, densities
+    return (; ρᵈ⁰ = U⁰.ρᵈ, Gᵗρᵈ = substepper.transport_density_tendency, Gˢρᵈ = Gⁿ.ρᵈ,
+              ρqᵐ⁰ = U⁰[moisture_name], ρqᵐ = model.moisture_density,
+              Gρqᵐ = moisture_forcing(timestepper, model, moisture_name),
+              ρqᶜ⁰ = values(U⁰[condensate_names]),
+              ρqᶜ = values(model.microphysical_fields[condensate_names]),
+              Gρqᶜ = map(name -> moisture_forcing(timestepper, model, unval(name)), condensate_vals))
 end
 
 # The slow tendency of the moisture or condensate density `name` that the content ramps with over
@@ -1479,22 +1485,33 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
             substepper.time_averaged_velocities.v,
             substepper.time_averaged_velocities.w)
 
-    # Prognostic perturbations: rewind init. The per-stage Uᴸ for ρ and
-    # ρθ is held in `model.dynamics.dry_density` and the formulation's ρθ
-    # field — untouched by the substep loop, so they equal the per-stage
-    # linearization base.
-    ρᵡ = thermodynamic_density(model.formulation)
-    ρᵡ_name = thermodynamic_density_name(model.formulation)
-    # The stashed (ρθ)′ˢ⁻ starts equal to (ρθ)′: the divergence damping measures the change of
-    # (ρθ)′ over a substep, and none has run. A damping applied at the start of the first
-    # substep (see `fused_divergence_damping`) then adds exactly zero.
+    # Prognostic perturbations: rewind init (`launch_initialize_stage_perturbations!`).
     # The loop integrates the pressure, so the thermodynamic perturbation (and the copy the divergence
     # damping differences) also gains the moisture content of the start state, and the slow forcing the
     # rate of that content (Section 3b). Both are added in the same launch as the rewind, which also
     # evaluates what the end of the stage takes off again, after the slow tendencies have ramped over
     # `forcing_interval` (`remove_moisture_content!`).
     state, densities = moisture_content_arguments(substepper, model, Uᴸ_outer)
-    launch!(arch, grid, :xyz, _initialize_stage_perturbations!,
+    launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities, forcing_interval, residual)
+    # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
+    initialize_vertical_momentum_perturbation!(substepper, model, Uᴸ_outer, residual)
+
+    return nothing
+end
+
+# A function barrier: the slow tendencies in `densities` are of a different type at each stage of a
+# multirate step (`moisture_forcing`), so their type is not known in the caller. Behind the barrier
+# it is, and the launch is compiled for it rather than dispatched argument by argument.
+function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities, forcing_interval, residual)
+    grid = model.grid
+    # The per-stage Uᴸ for ρ and ρθ is held in `model.dynamics.dry_density` and the formulation's ρθ
+    # field — untouched by the substep loop, so they equal the per-stage linearization base.
+    # The stashed (ρθ)′ˢ⁻ starts equal to (ρθ)′: the divergence damping measures the change of
+    # (ρθ)′ over a substep, and none has run. A damping applied at the start of the first
+    # substep (see `fused_divergence_damping`) then adds exactly zero.
+    ρᵡ = thermodynamic_density(model.formulation)
+    ρᵡ_name = thermodynamic_density_name(model.formulation)
+    launch!(architecture(grid), grid, :xyz, _initialize_stage_perturbations!,
             substepper.density_perturbation,
             substepper.density_potential_temperature_perturbation,
             substepper.previous_density_potential_temperature_perturbation,
@@ -1506,9 +1523,6 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
             Uᴸ_outer.ρᵈ, Uᴸ_outer[ρᵡ_name], Uᴸ_outer.ρu, Uᴸ_outer.ρv,
             model.dynamics.dry_density, ρᵡ, model.momentum.ρu, model.momentum.ρv,
             grid, state, densities, forcing_interval, residual_fields(residual))
-    # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
-    initialize_vertical_momentum_perturbation!(substepper, model, Uᴸ_outer, residual)
-
     return nothing
 end
 
@@ -1806,7 +1820,7 @@ end
 # partition. The substepper's cached pressure coefficient must be the one frozen at the outer-step start.
 function compute_pressure_remainder!(step_start, substepper, model, Uⁿ)
     grid = model.grid
-    state, _ = moisture_content_arguments(substepper, model, Uⁿ)
+    state = moisture_content_state(substepper, model)
     moisture_name = moisture_prognostic_name(model.microphysics)
     condensate_names = condensate_field_names(model.microphysics)
     ρᵡ_name = thermodynamic_density_name(model.formulation)
@@ -2161,7 +2175,11 @@ post_recovery_halo_fields(::ThermalDivergenceDamping, substepper) =
 @inline function implicit_damping_factors(damping::ThermalDivergenceDamping, ω, grid, FT)
     damping.damp_vertical || return (zero(FT), zero(FT))
     α    = convert(FT, damping.coefficient)
-    Δz   = convert(FT, minimum_zspacing(grid))
+    # TODO: `minimum_zspacing` reduces over the grid, and its result is not inferred in Oceananigans
+    # (the keyword method of `minimum` on a `KernelFunctionOperation` returns `Any`). The assertion
+    # keeps the launches that take these factors inferred; the reduction itself runs on every call,
+    # so Oceananigans could also store the minimum spacing of a static grid.
+    Δz   = convert(FT, minimum_zspacing(grid))::FT
     base = α * Δz^2
     return (convert(FT, ω) * base, convert(FT, 1 - ω) * base)
 end

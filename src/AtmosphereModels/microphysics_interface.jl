@@ -691,13 +691,15 @@ never itself prognostic and therefore works for any of them.
 """
 const total_moisture_density_name = :ρqᵗ
 
+# Foldable, so that a name known at compile time gives one known at compile time, and the field it
+# looks up in a `NamedTuple` is inferred (`specific_prognostic_moisture`, `specific_scalar_fields`).
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Strip the leading `ρ` from a density-weighted field name to obtain
 the specific (per-mass) name. For example, `:ρqᶜˡ` → `:qᶜˡ`.
 """
-specific_field_name(name::Symbol) = (s = string(name); Symbol(s[nextind(s, 1):end]))
+Base.@assume_effects :foldable specific_field_name(name::Symbol) = (s = string(name); Symbol(s[nextind(s, 1):end]))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
