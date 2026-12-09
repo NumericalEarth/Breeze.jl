@@ -18,8 +18,11 @@ end
 """
     vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ = 1e5)
 
-Return `(; M, H̃, 𝒜, b̃, Δσ)` of the linear gravity-wave operator about a resting state with layer
-temperatures `Tr` (a vector, or a number for isothermal) on the σ faces `σ` (ground first).
+Return `(; M, H̃, 𝒜, b̃, Δσ, σ, Π, Πᶠ)` of the linear gravity-wave operator about a resting state with layer
+temperatures `Tr` (a vector, or a number for isothermal) on the σ faces `σ` (ground first). `σ` is
+returned as the Float64 faces the operator was built on, and `Π`, `Πᶠ` are the layer and face Exner
+functions of `reference_exner_functions(σ, pˢ, pˢᵗ, κ)` that define it, so that a reference potential
+temperature `Tr ./ Π` is that of the operator exactly.
 """
 function vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ = 1e5)
     σ = collect(Float64, σ)
@@ -62,7 +65,7 @@ function vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ =
     b̃ = κ * cᵖᵈ .* Tr .- (1 - κ) .* (H * θ)
     M = H̃ * 𝒜 + b̃ * transpose(Δσ)
 
-    return (; M, H̃, 𝒜, b̃, Δσ)
+    return (; M, H̃, 𝒜, b̃, Δσ, σ, Π, Πᶠ)
 end
 
 # The matrices of the grid, from its σ faces z = 1 - σ
@@ -75,8 +78,9 @@ end
 # above the model top taken out (design/moist_spectral_path.md §1.3): σ = (p - pᵗ) / (pˢ - pᵗ) on the
 # faces, with μ = pˢ′ / (pˢ - pᵗ) and the layer mass Δp / g in the place of ρ. For p = pᵗ + σ (pˢ - pᵗ),
 # that is A = pᵗ (1 - σ) and B = σ, the continuity and the potential temperature parts of the operator are
-# those of the model at any surface pressure, and its Exner functions are those of σ (pˢ - pᵗ), which
-# differ from the model's by O(pᵗ / p). For other hybrid coefficients σ is taken at the standard
+# those of the model at any surface pressure. Its Exner functions are those of the pressure σ pˢ with
+# pˢ = 1e5 Pa (the default of `vertical_gravity_wave_matrices`), that is (σ 1e5 / pˢᵗ)^κ, which differ
+# from the model's by O(pᵗ / p): a reference choice, consistent in correction form. For other hybrid coefficients σ is taken at the standard
 # pressure, and the operator is a reference only: the stages are consistent with any reference
 # (correction form), and their stability is to be checked.
 function grid_gravity_wave_matrices(grid::PressureLevelGrid, model, Tr; κ, cᵖᵈ, pˢᵗ)

@@ -135,6 +135,23 @@ end
     end
 end
 
+# The gravity-wave matrices return the faces and the reference Exner functions they are built on, so that a
+# reference θ = Tr / Π is that of the operator exactly (σ grid and pressure-level grid)
+@testset "Reference Exner functions of the gravity-wave matrices [$(nameof(typeof(test_grid.z)))]" for test_grid in
+        (grid, spectral_column_grid(CPU(), FT; truncation = 31,
+                                    z = PressureLevelVerticalDiscretization(200 .* (1 .- collect(σ_faces)), collect(σ_faces))))
+
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    κ, cᵖᵈ, pˢᵗ = 2 / 7, 1004.0, 1e5
+    V = BreezeSpeedyWeatherExt.grid_gravity_wave_matrices(test_grid, nothing, 250.0; κ, cᵖᵈ, pˢᵗ)
+    Π, Πᶠ = BreezeSpeedyWeatherExt.reference_exner_functions(V.σ, 1e5, pˢᵗ, κ)
+    @test length(V.σ) == Nz + 1
+    @test V.σ[1] == 1 && V.σ[end] == 0
+    @test V.Π == Π
+    @test V.Πᶠ == Πᶠ
+    @test V.Δσ == V.σ[1:Nz] .- V.σ[2:Nz+1]
+end
+
 # Rung T1a of the moist path: moist air at rest. The water is carried by the spectral flux form with
 # the mass flux of continuity; nothing moves, so nothing may change.
 @testset "Moist HydrostaticSpectralDynamics at rest [$timestepper]" for timestepper in
