@@ -350,13 +350,13 @@ end
 
 # One thread per column: the surface pressure without its part of the last degree, the density of the
 # damped θ with it, and the velocities. The surface pressure before the projection is left in pˢ⁻.
-@kernel function _unpack_projected_fields!(ρθ, u, v, pˢ, pˢ⁻, grid, F, coslat⁻¹, A, B, g, γ)
+@kernel function _unpack_projected_fields!(ρθ, u, v, pˢ, pˢ⁻, grid, F, coslat⁻¹, A, B, g, γ, m)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     @inbounds begin
         c⁻¹ = coslat⁻¹[i, 1]
         pˢ⁰ = pˢ[i, j, 1]
-        pˢ⁺ = pˢ⁰ - ifelse(γ > 0, γ * (pˢ⁰ - F[i, 3Nz + 1]), F[i, 3Nz + 1])   # DIAG: γ > 0, F holds the truncated pˢ
+        pˢ⁺ = pˢ⁰ - ifelse(γ > 0, γ * (pˢ⁰ - F[i, 3Nz + 1] - m), F[i, 3Nz + 1])   # DIAG: γ > 0, F holds the truncated pˢ; m is the mean of what is removed
         pˢ⁻[i, 1] = pˢ⁰
         pˢ[i, j, 1] = pˢ⁺
         for k in 1:Nz
@@ -371,13 +371,13 @@ end
 # thermodynamic variable χ takes its increment at fixed water, δχ = δθᵨ / a, and the content of the change
 # of the mass fractions where the projection has changed the mass of a layer at fixed masses of water
 # (see `_multiply_filtered_by_layer_density!`)
-@kernel function _unpack_filtered_fields!(ρχ, u, v, pˢ, pˢ⁻, grid, F, θᵨ, a, Λq, content, coslat⁻¹, A, B, g, γ)
+@kernel function _unpack_filtered_fields!(ρχ, u, v, pˢ, pˢ⁻, grid, F, θᵨ, a, Λq, content, coslat⁻¹, A, B, g, γ, m)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     @inbounds begin
         c⁻¹ = coslat⁻¹[i, 1]
         pˢ⁰ = pˢ[i, j, 1]
-        pˢ⁺ = pˢ⁰ - ifelse(γ > 0, γ * (pˢ⁰ - F[i, 3Nz + 1]), F[i, 3Nz + 1])   # DIAG: γ > 0, F holds the truncated pˢ
+        pˢ⁺ = pˢ⁰ - ifelse(γ > 0, γ * (pˢ⁰ - F[i, 3Nz + 1] - m), F[i, 3Nz + 1])   # DIAG: γ > 0, F holds the truncated pˢ; m is the mean of what is removed
         pˢ⁻[i, 1] = pˢ⁰
         # χ of the state before the projection, with the thickness of the layers of that state (that of a
         # pressure-level grid follows the surface pressure), and its increment
@@ -397,6 +397,18 @@ end
     end
 end
 
+# DIAG: the area mean of what the projection on the truncation removes from pˢ. The synthesis of a field of
+# the truncation is exact to rounding only, and in Float32 that leaves a mean of the order of one unit in
+# the last place of pˢ at every step (a spurious source of mass of 0.4 Pa a day at T63 and 1200 s);
+# with the mean taken out, the projection changes the mass of the atmosphere by rounding without a sign.
+function removed_surface_pressure_mean(grid, pˢ, F)
+    SURFACE_PRESSURE_PROJECTION_KEEPS_MEAN[] || return zero(eltype(pˢ))
+    area = parent(grid.Azᶜᶜᵃ)
+    size(area, 1) == size(pˢ, 1) || return zero(eltype(pˢ))
+    area = reshape(area, :, 1)
+    return convert(eltype(pˢ), sum(Float64.(area) .* Float64.(pˢ .- F)) / sum(Float64.(area)))
+end
+
 # The surface pressure without its part of the last degree (see the method of the operator of
 # SpeedyTransforms)
 function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dynamics)
@@ -411,7 +423,8 @@ function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dyn
     if γ > 0   # DIAG: the part of pˢ outside the truncation (and of the last degree), a fraction γ of it
         ŝ .*= (T.degrees .< T.lmax)
         synthesis!(F, T.spectral, T, arch, 1)
-        pˢ .-= convert(eltype(pˢ), γ) .* (pˢ .- F)
+        m = removed_surface_pressure_mean(dynamics.surface_pressure.grid, pˢ, F)
+        pˢ .-= convert(eltype(pˢ), γ) .* (pˢ .- F .- m)
     else
         ŝ .*= (T.degrees .== T.lmax)
         synthesis!(F, T.spectral, T, arch, 1)
@@ -466,12 +479,14 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     mass_densities = projected_mass_densities(model)
     dry_air_densities = projected_dry_air_densities(model)
     water = projected_water_densities(model)
+    γᵖ = convert(eltype(grid), SURFACE_PRESSURE_PROJECTION[])
+    mᵖ = γᵖ > 0 ? removed_surface_pressure_mean(grid, surface(pˢ), view(T.grid, :, 3Nz+1:3Nz+1)) : zero(eltype(grid))
     if buoyancy
         content = convert(eltype(grid), !isempty(mass_densities))
         launch!(arch, grid, :xy, _unpack_filtered_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid,
-                model.dynamics.moisture.density_potential_temperature, a, Λq, content, T.coslat⁻¹, A, B, g, convert(eltype(grid), SURFACE_PRESSURE_PROJECTION[]))
+                model.dynamics.moisture.density_potential_temperature, a, Λq, content, T.coslat⁻¹, A, B, g, γᵖ, mᵖ)
     else
-        launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid, T.coslat⁻¹, A, B, g, convert(eltype(grid), SURFACE_PRESSURE_PROJECTION[]))
+        launch!(arch, grid, :xy, _unpack_projected_fields!, ρθ, u, v, pˢ, pˢ⁻, grid, T.grid, T.coslat⁻¹, A, B, g, γᵖ, mᵖ)
     end
     if isempty(dry_air_densities)
         isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)

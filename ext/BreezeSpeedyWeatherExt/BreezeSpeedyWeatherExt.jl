@@ -840,6 +840,10 @@ const PROJECTION_KEEPS_WATER_MASS = Ref(true)
 # DIAG (amipdiag): fraction of the part of pˢ outside the truncation that the projection removes per step
 # (0: only the last degree, as fd0499f0), and a hook around the end-of-step operations
 const SURFACE_PRESSURE_PROJECTION = Ref(0.0)
+# with the projection on the truncation (SURFACE_PRESSURE_PROJECTION > 0), the area mean of what it removes
+# is put back: only the deviation from the area mean is projected (a Float32 synthesis otherwise adds
+# about 0.4 Pa of mean pˢ per day at T63, 1200 s)
+const SURFACE_PRESSURE_PROJECTION_KEEPS_MEAN = Ref(true)
 const DIAG_HOOK = Ref{Any}(nothing)
 
 # On the σ grid a density per unit of the coordinate is its mass per unit area, whatever the surface
