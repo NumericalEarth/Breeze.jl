@@ -123,18 +123,52 @@ end
 
 # The surface pressure on the spherical harmonics below the last degree: at the end of a step, and when
 # the surface pressure is set, so that the first step starts from a state that the projection keeps.
-# The part of the last degree is taken out of the grid values, which are otherwise left as they are:
-# the analysis of a field of the truncation on the octahedral grid is exact to about 1e-11 only, so a
-# synthesis of the truncated coefficients would change the mass of every column by that much at every
-# step, without a flux, where the dynamics has left nothing to remove.
+#
+# The grid holds more values than the truncation has coefficients (10944 columns against 2016 complex
+# harmonics below the last degree at T63 on the octahedral grid), and every spectral operator of the
+# dynamics (the divergence of the mass flux, the gradients of the pressure-gradient force, the fast
+# operator of the time stepper) reads and writes the part of a field on the harmonics only. The dynamics
+# therefore leaves the rest of the surface pressure as it finds it, and cannot remove it: the column
+# physics puts mass there (precipitation takes it out of a column and evaporation adds it, column by
+# column), and what it puts there stays. With `:last_degree`, which took only the last degree out of the
+# grid values, that part grew without bound where the difference of evaporation and precipitation between
+# neighbouring columns is steady: 17 hPa in the root mean square and -408 to +252 hPa in single columns
+# in the mean of days 1350 to 1380 of a T63 L49 run with prescribed sea surface temperatures, which
+# failed at day 1402, while the part of its surface pressure on the harmonics stayed between 565 and
+# 1021 hPa.
+# `:truncation` (the default) replaces the grid values by the synthesis of the coefficients below the last
+# degree. The analysis of a field of the truncation is exact to rounding only (about 1e-11 relative in
+# Float64, 1e-7 in Float32), so the projection changes the mass of every column by that much at every
+# step without a flux; `spectral_projection!` keeps the masses of the water and of what the dry air
+# carries through it (`keep_layer_masses!`, `follow_dry_air!`).
+#
+# The mass of the atmosphere, the harmonic l = 0, must not take that error: an analysis followed by a
+# synthesis returns a uniform field times a factor that differs from 1 by the rounding of the transform,
+# always on the same side, and 1e-7 of 1000 hPa at every step is a source of mass (0.4 Pa per day in
+# Float32 at T63 and a time step of 1200 s). The deviation from the area mean is therefore what is
+# transformed, and the mean is added to its synthesis: the error of the transform is then relative to the
+# deviations, whose mean is zero, and a uniform surface pressure is kept bit for bit.
+#
+# Internal prototyping switch (not public API): `:last_degree` is the previous projection.
+const SURFACE_PRESSURE_PROJECTION = Ref(:truncation)
 
 function HydrostaticEquations.project_surface_pressure!(op::SpectralHorizontalOperator, dynamics)
     pˢ = dynamics.surface_pressure
-    grid_data(op.grid_surface) .= surface(pˢ)
-    to_spectral!(op.spectral_surface, op.grid_surface, op)
-    keep_last_degree!(op.spectral_surface)
-    to_grid!(op.grid_surface, op.spectral_surface, op)
-    surface(pˢ) .-= grid_data(op.grid_surface)
+    if SURFACE_PRESSURE_PROJECTION[] === :truncation
+        area = parent(pˢ.grid.Azᶜᶜᵃ)
+        p̄ = sum(surface(pˢ) .* area, dims = 1) ./ sum(area, dims = 1)
+        grid_data(op.grid_surface) .= surface(pˢ) .- p̄
+        to_spectral!(op.spectral_surface, op.grid_surface, op)
+        truncate_last_degree!(op.spectral_surface)
+        to_grid!(op.grid_surface, op.spectral_surface, op)
+        surface(pˢ) .= p̄ .+ grid_data(op.grid_surface)
+    else
+        grid_data(op.grid_surface) .= surface(pˢ)
+        to_spectral!(op.spectral_surface, op.grid_surface, op)
+        keep_last_degree!(op.spectral_surface)
+        to_grid!(op.grid_surface, op.spectral_surface, op)
+        surface(pˢ) .-= grid_data(op.grid_surface)
+    end
     return nothing
 end
 
@@ -192,6 +226,60 @@ end
     end
 end
 
+# The mass of a density carried by the dry air in every cell, and its ratio to the dry air of the cell
+# (both with the depths and the surface pressure of the state before the projection)
+@kernel function _cell_masses!(m, r, grid, ρc, ρqˣ, A, B, pˢ, g)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        Δz = Δzᶜᶜᶜ(i, j, k, grid)
+        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δz) - water_sum(i, j, k, ρqˣ)
+        m[i, k] = Azᶜᶜᵃ(i, j, k, grid) * Δz * ρc[i, j, k]
+        r[i, k] = ρc[i, j, k] / ρᵈ
+    end
+end
+
+# The sum of the cell masses in the float type of the grid, compensated (Neumaier), on the host
+function compensated_sum(m)
+    x = Array(m)
+    total = zero(eltype(x))
+    carry = zero(eltype(x))
+    for a in x
+        t = total + a
+        carry += ifelse(abs(total) ≥ abs(a), (total - t) + a, (a - t) + total)
+        total = t
+    end
+    return total + carry
+end
+
+function global_mass!(m, r, grid, ρc, water, dynamics, g)
+    launch!(grid.architecture, grid, :xyz, _cell_masses!, m, r, grid, ρc, water, dynamics.pressure_coefficient,
+            dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
+    return compensated_sum(m)
+end
+
+# Whether a density is uniform per unit of dry air to rounding (its ratios `r` to the dry air of the cells)
+function uniform_ratio(r)
+    lo, hi = extrema(r)
+    return hi - lo ≤ 16 * eps(eltype(r)) * max(abs(lo), abs(hi))
+end
+
+# Following the dry air of each layer keeps the ratio ρc / ρᵈ of every cell, and the projection moves dry
+# air between the columns: the global mass of a density that is not uniform per unit of dry air changes by
+# Σ (ρc / ρᵈ - its mean) δmᵈ (2e-9 relative per projection in the unit tests). It is restored by a
+# global factor M₀ / M. A density that is uniform per unit of dry air to rounding keeps its mass, as the
+# dry air does, and is left untouched, so its constancy is kept bit for bit. The water keeps its own masses
+# layer by layer (`keep_layer_masses!`). Both masses are read with the cell volumes of the grid as it
+# stands when the projection runs.
+function restore_global_masses!(m, r, grid, densities, M₀, skip, water, dynamics, g)
+    for (ρc, M⁰, uniform) in zip(densities, M₀, skip)
+        uniform && continue
+        M = global_mass!(m, r, grid, ρc, water, dynamics, g)
+        (iszero(M) || M == M⁰) && continue
+        parent(ρc) .*= M⁰ / M
+    end
+    return nothing
+end
+
 function spectral_projection!(model, Δt)
     op = model.dynamics.horizontal_operator
     grid = model.grid
@@ -217,14 +305,19 @@ function spectral_projection!(model, Δt)
     # θ of the new state, with the layer density of the surface pressure before its projection
     launch!(arch, grid, :xyz, _divide_by_layer_density!, grid_data(G.work), grid, ρθ, A, B, pˢ, g)
 
-    # Surface pressure. The dynamics leaves it below the last degree (`grid_divergence!`): the projection
-    # changes it only where the column physics has changed the mass of a column on the grid, and then
-    # the water and the tracers keep their masses per unit area.
+    # Surface pressure. The dynamics leaves its part on the harmonics below the last degree
+    # (`grid_divergence!`) and does not touch the rest: the projection takes out what the column physics
+    # has put outside the truncation (`project_surface_pressure!`), and then the water and the tracers
+    # keep their masses per unit area.
     mass_densities = projected_mass_densities(model)
     dry_air_densities = projected_dry_air_densities(model)
     water = projected_water_densities(model)
     pˢ⁻ = view(grid_data(G.Fq), :, 1:1)
     (isempty(mass_densities) && !buoyancy) || (pˢ⁻ .= surface(pˢ))
+    # G.U and G.V are free until the velocities: the cell masses of the global sums
+    m, r = grid_data(G.U), grid_data(G.V)
+    M₀ = map(ρc -> global_mass!(m, r, grid, ρc, water, dynamics, g), dry_air_densities)
+    skip = map(ρc -> (global_mass!(m, r, grid, ρc, water, dynamics, g); uniform_ratio(r)), dry_air_densities)
     HydrostaticEquations.project_surface_pressure!(op, dynamics)
     if isempty(dry_air_densities)
         isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
@@ -232,6 +325,7 @@ function spectral_projection!(model, Δt)
         # What the dry air carries first: it reads the water before the water is scaled
         follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
         keep_layer_masses!(grid, water, dynamics, pˢ⁻)
+        restore_global_masses!(m, r, grid, dry_air_densities, M₀, skip, water, dynamics, g)
     end
 
     if buoyancy

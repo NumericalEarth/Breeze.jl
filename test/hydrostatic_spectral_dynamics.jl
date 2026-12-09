@@ -1425,6 +1425,135 @@ end
     end
 end
 
+# The surface pressure is projected on the truncation. The column physics changes the mass of single
+# columns (precipitation takes water out, evaporation adds it), and the part of that change outside the
+# truncation is in no spectral operator of the dynamics: only the projection can remove it. Here one
+# column loses half of its water, as if it had rained there, in an atmosphere at rest. After one
+# projection the surface pressure is on the harmonics below the last degree again; the mass of the
+# atmosphere and the water of every layer are kept, the dry air takes the difference, and tracers that
+# are uniform per unit of dry air stay uniform. The projection of the last degree alone
+# (`SURFACE_PRESSURE_PROJECTION[] = :last_degree`, an internal switch of the extension) leaves it there.
+@testset "The projection takes the surface pressure back to the truncation [$projection, $(nameof(typeof(test_grid.z)))]" for
+        projection in (:truncation, :last_degree),
+        (pᵗ, test_grid) in ((0, grid),
+                            (200, spectral_column_grid(CPU(), FT; truncation = 31,
+                                                       z = PressureLevelVerticalDiscretization(200 .* (1 .- collect(σ_faces)), collect(σ_faces)))))
+
+    HE = Breeze.HydrostaticEquations
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
+        cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
+    model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, timestepper = :SSPRungeKutta3, microphysics, tracers = (:c, :d),
+                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+    dynamics = model.dynamics
+    op = dynamics.horizontal_operator
+    pˢ = dynamics.surface_pressure
+    ρ = dynamics.density
+
+    # The part of the surface pressure that is not on the harmonics below the last degree
+    function outside_truncation()
+        op.grid_surface.data .= view(interior(pˢ), :, 1, 1:1)
+        BreezeSpeedyWeatherExt.to_spectral!(op.spectral_surface, op.grid_surface, op)
+        BreezeSpeedyWeatherExt.truncate_last_degree!(op.spectral_surface)
+        BreezeSpeedyWeatherExt.to_grid!(op.grid_surface, op.spectral_surface, op)
+        return interior(pˢ)[:, 1, 1] .- vec(op.grid_surface.data)
+    end
+
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    λ = reshape([test_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([test_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    θ = max.(288 .* (p ./ 1e5) .^ 0.19, 210) ./ Π
+    q = 1.5e-2 .* (p ./ 1e5) .^ 2 .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2)
+    set!(model; θ, qᵗ = q)
+    @test maximum(abs, outside_truncation()) < 1e-6
+
+    # Rain in one column: half of the water of every layer leaves, and the surface pressure with it
+    Δσ = reshape(σ_faces[1:end-1] .- σ_faces[2:end], 1, 1, Nz)
+    i₀ = argmin(vec(@. abs(φ - 20) + abs(λ - 120)))
+    δ = sum(q[i₀, 1, :] .* Δσ[1, 1, :]) * (1e5 - pᵗ) / 2
+    interior(pˢ)[i₀, 1, 1] -= δ
+    q[i₀, 1, :] .*= (1e5 - pᵗ) / (1e5 - δ - pᵗ) / 2
+    set!(model; θ, qᵗ = q)
+
+    water_densities() = sum(interior(ρq) for ρq in HE.water_densities(model))
+    layer_mass() = Δσ .* (interior(pˢ) .- pᵗ)
+    water() = water_densities() ./ interior(ρ) .* layer_mass()
+    dry_air() = interior(ρ) .- water_densities()
+    dry_air_mass() = sum(dry_air() ./ interior(ρ) .* layer_mass() .* area)
+    mass() = sum(interior(pˢ) .* area)
+
+    c₀, d₀ = 1e-3, 7
+    interior(model.tracers.c) .= c₀ .* dry_air()
+    interior(model.tracers.d) .= d₀ .* dry_air()
+    Oceananigans.TimeSteppers.update_state!(model)
+
+    pˢ₀ = Array(interior(pˢ))
+    outside₀ = outside_truncation()
+    W₀, D₀, M₀ = water(), dry_air_mass(), mass()
+    @test 100 < δ < 1000
+    @test abs(outside₀[i₀]) > 0.5δ
+    @test sum(W₀[i₀, 1, :]) ≈ δ
+
+    default = BreezeSpeedyWeatherExt.SURFACE_PRESSURE_PROJECTION[]
+    BreezeSpeedyWeatherExt.SURFACE_PRESSURE_PROJECTION[] = projection
+    try
+        BreezeSpeedyWeatherExt.spectral_projection!(model, 1200)
+    finally
+        BreezeSpeedyWeatherExt.SURFACE_PRESSURE_PROJECTION[] = default
+    end
+    Oceananigans.TimeSteppers.update_state!(model)
+
+    outside = outside_truncation()
+    @info "Projection of the surface pressure" projection pᵗ δ outside₀[i₀] maximum(abs, outside) maximum(abs, interior(pˢ) .- pˢ₀) maximum(abs, water() ./ W₀ .- 1) maximum(abs, interior(model.tracers.c) ./ dry_air() ./ c₀ .- 1) maximum(abs, interior(model.tracers.d) ./ dry_air() ./ d₀ .- 1) (dry_air_mass() / D₀ - 1) (mass() / M₀ - 1)
+    if projection === :truncation
+        @test maximum(abs, outside) < 1e-6
+        @test abs(interior(pˢ)[i₀, 1, 1] - pˢ₀[i₀, 1, 1]) > 0.5δ
+    else
+        @test abs(outside[i₀]) > 0.5δ
+    end
+    @test maximum(abs, water() ./ W₀ .- 1) < 1e-12
+    @test maximum(abs, interior(model.tracers.c) ./ dry_air() ./ c₀ .- 1) < 1e-12
+    @test maximum(abs, interior(model.tracers.d) ./ dry_air() ./ d₀ .- 1) < 1e-12
+    @test abs(dry_air_mass() / D₀ - 1) < 1e-12
+    @test abs(mass() / M₀ - 1) < 1e-12
+end
+
+# The projection is not a source of mass in Float32. An analysis followed by a synthesis returns a uniform
+# field times a factor that differs from 1 by the rounding of the transform, always on the same side:
+# applied to the whole surface pressure at every step, that is a source of mass of the atmosphere. The
+# projection transforms the deviation from the area mean instead. A uniform surface pressure is kept bit
+# for bit, and the mean of one with mountains and waves stays within the rounding of its columns.
+@testset "The projection of the surface pressure keeps the mass of the atmosphere in Float32" begin
+    grid32 = spectral_column_grid(CPU(), Float32; truncation = 31, σ_faces)
+    model = AtmosphereModel(grid32; dynamics = HydrostaticSpectralDynamics(Float32), coriolis = nothing, timestepper = :SSPRungeKutta3)
+    dynamics = model.dynamics
+    pˢ = dynamics.surface_pressure
+    project!() = Breeze.HydrostaticEquations.project_surface_pressure!(dynamics.horizontal_operator, dynamics)
+    mean_pressure() = sum(Float64.(interior(pˢ)[:, 1, 1]) .* area) / sum(area)
+
+    interior(pˢ) .= 101325
+    project!()
+    @test all(interior(pˢ) .== 101325)
+
+    λ = [grid32.λᶜᶜᵃ[i, 1] for i in 1:N]
+    φ = [grid32.φᶜᶜᵃ[i, 1] for i in 1:N]
+    interior(pˢ)[:, 1, 1] .= @. 1f5 + 1500 * cosd(φ) * sind(3λ) - 35000 * exp(-((φ - 30)^2 + (λ - 90)^2) / 400)
+    project!()
+    p₀ = mean_pressure()
+    drift = 0.0
+    for _ in 1:500
+        project!()
+        drift = max(drift, abs(mean_pressure() / p₀ - 1))
+    end
+    @info "Mean surface pressure through 500 projections in Float32" p₀ drift
+    @test minimum(interior(pˢ)) < 8f4
+    @test drift < 1e-7
+end
+
 @testset "Hyperdiffusion time scale scales with the truncation" begin
     @test Breeze.HydrostaticEquations.default_hyperdiffusion_time_scale(32) == 4 * 3600
     @test Breeze.HydrostaticEquations.default_hyperdiffusion_time_scale(255) ≈ 4 * 3600 * 32 / 255
