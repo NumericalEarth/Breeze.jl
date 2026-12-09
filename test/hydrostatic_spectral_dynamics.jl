@@ -1232,7 +1232,7 @@ end
     phase == :warm && @test maximum(ratio) > 2
 end
 
-# The filter of moist air and the conservative fill of the water.
+# The moist filter at fixed water and the conservative fill of the water.
 
 @testset "Neighbours of the columns of the Gaussian grid" begin
     BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)

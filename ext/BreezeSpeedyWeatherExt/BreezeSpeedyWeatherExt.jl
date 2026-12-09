@@ -23,10 +23,11 @@ module BreezeSpeedyWeatherExt
 #####
 
 using Breeze: Breeze
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, SpectralHorizontalDiscretization,
                                    validate_dry_state, _compute_geopotential!, compute_reference_geopotential!,
                                    rediagnose_layer_density!, fill_scalar_halos!, compute_hydrostatic_heights!,
-                                   step_vertical_diffusion!, momentum_advection_u, momentum_advection_v,
+                                   step_vertical_diffusion!,
                                    vertical_advection_u, vertical_advection_v,
                                    HydrostaticMoisture, hydrostatic_water_fields, water_mass_fractions,
                                    carried_microphysical_densities,
@@ -48,7 +49,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, thermodynamic_
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: CPU, GPU, architecture, on_architecture
 using Oceananigans.Fields: Field, AbstractField, interior, set!
-using Oceananigans.Grids: Grids, OrthogonalSphericalShellGrid, RectilinearGrid, Flat, Bounded, Face, znodes
+using Oceananigans.Grids: OrthogonalSphericalShellGrid, RectilinearGrid, Flat, Bounded, Face
 using Oceananigans.Operators: Δzᶜᶜᶜ
 using Oceananigans.Utils: launch!
 
@@ -76,7 +77,7 @@ using Breeze.HydrostaticEquations: compute_water_density_content!, compute_water
 
 # LinearAlgebra through SpeedyWeather, which imports it: Breeze does not depend on it
 const LinearAlgebra = SpeedyWeather.LinearAlgebra
-using .LinearAlgebra: eigen, inv, cond, mul!, transpose
+using .LinearAlgebra: eigen, cond, mul!
 
 # The grid and the operator
 include("grid/column_grid.jl")

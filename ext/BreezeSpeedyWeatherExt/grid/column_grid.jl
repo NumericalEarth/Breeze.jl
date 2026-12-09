@@ -70,8 +70,8 @@ function HydrostaticEquations.spectral_column_grid(arch = CPU(), FT = Oceananiga
 
     spectral_grid = speedy_spectral_grid(CPU(), Float64, columns, Nz)
     ring = spectral_grid.grid
-    lond, latd = RingGrids.get_londlatds(ring)
-    N = length(latd)
+    longitudes, latitudes = RingGrids.get_londlatds(ring)
+    N = length(latitudes)
 
     # The area of a column: its ring's Gaussian weight shared equally by the points of the ring
     w = RingGrids.get_quadrature_weights(ring)
@@ -82,12 +82,12 @@ function HydrostaticEquations.spectral_column_grid(arch = CPU(), FT = Oceananiga
         end
     end
 
-    z_grid = RectilinearGrid(arch, FT; size = Oceananigans.Grids.ColumnEnsembleSize(Nz = Nz, ensemble = (N, 1), Hz = halo),
+    z_grid = RectilinearGrid(arch, FT; size = Oceananigans.Grids.ColumnEnsembleSize(Nz=Nz, ensemble=(N, 1), Hz=halo),
                              z = vertical, topology = (Flat, Flat, Bounded))
 
     column_array(values) = on_architecture(arch, OffsetArray(reshape(collect(FT, values), N, 1), 0, 0))
-    λ = column_array(lond)
-    φ = column_array(latd)
+    λ = column_array(longitudes)
+    φ = column_array(latitudes)
     A = column_array(area)
     Δ = column_array(sqrt.(area))
 

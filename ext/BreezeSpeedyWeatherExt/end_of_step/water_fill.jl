@@ -82,7 +82,7 @@ function bracketing_points(λ, λ₀, n)
 end
 
 """
-    ring_neighbours(ring_grid)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the table `Int32[N, K]` of the neighbours of the `N` columns of a grid of RingGrids: the two
 next columns of the ring, and the two columns of each adjacent ring that bracket the longitude of the
@@ -90,9 +90,9 @@ column (across the pole, for the first and the last ring, the columns of the sam
 side). The relation is made symmetric, and a row is filled with zeros after its last neighbour.
 """
 function ring_neighbours(ring)
-    lond, _ = RingGrids.get_londlatds(ring)
+    longitudes, _ = RingGrids.get_londlatds(ring)
     rings = collect(RingGrids.eachring(ring))
-    N = length(lond)
+    N = length(longitudes)
     nrings = length(rings)
     adjacent = [Set{Int}() for _ in 1:N]
     connect!(c, n) = c == n || (push!(adjacent[c], n); push!(adjacent[n], c))
@@ -104,8 +104,8 @@ function ring_neighbours(ring)
             for j′ in (j - 1, j + 1)
                 # Across the pole: the same ring, half a turn away
                 other = 1 ≤ j′ ≤ nrings ? rings[j′] : points
-                λ = 1 ≤ j′ ≤ nrings ? lond[c] : lond[c] + 180
-                for q in bracketing_points(λ, lond[first(other)], length(other))
+                λ = 1 ≤ j′ ≤ nrings ? longitudes[c] : longitudes[c] + 180
+                for q in bracketing_points(λ, longitudes[first(other)], length(other))
                     connect!(c, other[q + 1])
                 end
             end

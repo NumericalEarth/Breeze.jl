@@ -3,15 +3,16 @@
 #####
 
 function update_damping!(op, Δt)
-    op.damping_time_step[] == Δt && return nothing
     FT = eltype(op.damping)
+    # Compared and stored in FT, the type of the key, so that a Δt that is not an FT number keeps the damping
+    op.damping_time_step[] == convert(FT, Δt) && return nothing
     l = Array(op.spectral_surface.spectrum.l_indices) .- 1   # degree of each coefficient
     L = op.lmax - 1
     τ = op.hyperdiffusion_time_scale
     p = op.hyperdiffusion_order
     d = @. 1 / (1 + Δt / τ * (l * (l + 1) / (L * (L + 1)))^p)
     copyto!(op.damping, reshape(convert(Vector{FT}, d), :, 1))
-    op.damping_time_step[] = Δt
+    op.damping_time_step[] = convert(FT, Δt)
     return nothing
 end
 
@@ -156,7 +157,7 @@ function HydrostaticEquations.project_surface_pressure!(op::SpectralHorizontalOp
     pˢ = dynamics.surface_pressure
     if SURFACE_PRESSURE_PROJECTION[] === :truncation
         area = parent(pˢ.grid.Azᶜᶜᵃ)
-        p̄ = sum(surface(pˢ) .* area, dims = 1) ./ sum(area, dims = 1)
+        p̄ = sum(surface(pˢ) .* area, dims=1) ./ sum(area, dims=1)
         grid_data(op.grid_surface) .= surface(pˢ) .- p̄
         to_spectral!(op.spectral_surface, op.grid_surface, op)
         truncate_last_degree!(op.spectral_surface)
@@ -208,7 +209,7 @@ end
 # The mean of `a` (N × Nz) over the columns of every level, weighted by their areas, in every column
 function replace_by_level_mean!(a, grid)
     area = parent(grid.Azᶜᶜᵃ)
-    a .= sum(a .* area, dims = 1) ./ sum(area)
+    a .= sum(a .* area, dims=1) ./ sum(area)
     return nothing
 end
 
@@ -354,13 +355,13 @@ function spectral_projection!(model, Δt)
     grid_data(G.V) .= v ./ c
     to_spectral!(S.a, G.U, op)
     to_spectral!(S.b, G.V, op)
-    curl!(S.c, S.a, S.b, op.transform; radius = op.radius)
-    divergence!(S.d, S.a, S.b, op.transform; radius = op.radius)
+    curl!(S.c, S.a, S.b, op.transform; radius=op.radius)
+    divergence!(S.d, S.a, S.b, op.transform; radius=op.radius)
     S.c.data .*= d
     S.d.data .*= d
-    UV_from_vordiv!(S.a, S.b, S.c, S.d, op.transform; radius = op.radius)
-    to_grid!(G.U, S.a, op; unscale_coslat = true)
-    to_grid!(G.V, S.b, op; unscale_coslat = true)
+    UV_from_vordiv!(S.a, S.b, S.c, S.d, op.transform; radius=op.radius)
+    to_grid!(G.U, S.a, op; unscale_coslat=true)
+    to_grid!(G.V, S.b, op; unscale_coslat=true)
     u .= grid_data(G.U)
     v .= grid_data(G.V)
 
@@ -368,7 +369,7 @@ function spectral_projection!(model, Δt)
 end
 
 # The end of the step: the water that the stages have left negative is filled, then the projection
-function AtmosphereModels.implicit_dynamics_step!(dynamics::SpectralHydrostaticDynamics, model, Δt)
+function AtmosphereModels.implicit_dynamics_step!(dynamics::SpectralDynamics, model, Δt)
     fill_negative_water!(model)
     spectral_projection!(model, Δt)
     step_vertical_diffusion!(dynamics.vertical_diffusion, model, Δt)

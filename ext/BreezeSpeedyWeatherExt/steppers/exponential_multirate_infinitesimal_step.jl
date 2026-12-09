@@ -65,7 +65,7 @@ AtmosphereModels.timestepper_uses_dynamics(::Val{:ExponentialMultirateInfinitesi
 # The default time stepper of the spectral dynamics (`timestepper = nothing`), with the implicit-explicit
 # vertical advection: gravity waves do not limit its time step (1200 s at T63, against 300 s for
 # `:SSPRungeKutta3`)
-AtmosphereModels.default_timestepper(::SpectralHydrostaticDynamics) = :ExponentialMultirateInfinitesimalStep
+AtmosphereModels.default_timestepper(::SpectralDynamics) = :ExponentialMultirateInfinitesimalStep
 AtmosphereModels.validate_timestepper(::Val{:ExponentialMultirateInfinitesimalStep}, ::HydrostaticDynamics) = nothing
 
 # The weights of the tendencies of the stages in the state at the end of a step, for what the stages do
@@ -218,7 +218,9 @@ end
 
 function fast_operator(ts, model, Δt)
     fast = ts.fast[]
-    if isnothing(fast) || fast.Δt != Δt
+    # The key is compared in the float type of the operator, which stores it: a Float32 operator
+    # with a Δt that is not a Float32 number is not rebuilt every step
+    if isnothing(fast) || fast.Δt != convert(typeof(fast.Δt), Δt)
         fast = build_fast_operator(ts, model, Δt)
         ts.fast[] = fast
     end
@@ -290,7 +292,7 @@ function modal_tendencies!(fast, op, model, G, i, ρχ_name)
     grid_data(Gs.V) .= columns(G.v) ./ c
     to_spectral!(S.a, Gs.U, op)
     to_spectral!(S.b, Gs.V, op)
-    divergence!(S.c, S.a, S.b, op.transform; radius = op.radius)
+    divergence!(S.c, S.a, S.b, op.transform; radius=op.radius)
     mul!(m.gδ, S.c.data, fast.E⁻ᵀ)
 
     modal_pressure!(m.gP, fast, op, model, G, ρχ_name)
@@ -403,9 +405,9 @@ function add_spectral_corrections!(ΔY, fast, op, ρχ_name)
     S = op.spectral_scratch
     frozen = fast.frozen
 
-    UV_from_vordiv!(S.a, S.b, fast.spectral.zero, S.c, op.transform; radius = op.radius)
-    to_grid!(Gs.U, S.a, op; unscale_coslat = true)
-    to_grid!(Gs.V, S.b, op; unscale_coslat = true)
+    UV_from_vordiv!(S.a, S.b, fast.spectral.zero, S.c, op.transform; radius=op.radius)
+    to_grid!(Gs.U, S.a, op; unscale_coslat=true)
+    to_grid!(Gs.V, S.b, op; unscale_coslat=true)
     to_grid!(Gs.work, S.d, op)
     Ĩ = grid_data(Gs.work)
 
@@ -518,16 +520,16 @@ function add_flux_form_corrections!(ΔY, U⁰, fast, op, model, names, ρχ_name
     g = model.thermodynamic_constants.gravitational_acceleration
     B = model.dynamics.surface_pressure_coefficient
 
-    UV_from_vordiv!(S.a, S.b, fast.spectral.zero, S.c, op.transform; radius = op.radius)
-    to_grid!(Gs.U, S.a, op; unscale_coslat = true)
-    to_grid!(Gs.V, S.b, op; unscale_coslat = true)
+    UV_from_vordiv!(S.a, S.b, fast.spectral.zero, S.c, op.transform; radius=op.radius)
+    to_grid!(Gs.U, S.a, op; unscale_coslat=true)
+    to_grid!(Gs.V, S.b, op; unscale_coslat=true)
     columns(ΔY.u) .+= grid_data(Gs.U)
     columns(ΔY.v) .+= grid_data(Gs.V)
 
     # The mass flux of the correction transport, mⁿ 𝐔ᶜ / cos φ (free scratch until the next tendencies)
-    UV_from_vordiv!(S.a, S.b, fast.spectral.zero, S.d, op.transform; radius = op.radius)
-    to_grid!(Gs.Eˣ, S.a, op; unscale_coslat = true)
-    to_grid!(Gs.Eʸ, S.b, op; unscale_coslat = true)
+    UV_from_vordiv!(S.a, S.b, fast.spectral.zero, S.d, op.transform; radius=op.radius)
+    to_grid!(Gs.Eˣ, S.a, op; unscale_coslat=true)
+    to_grid!(Gs.Eʸ, S.b, op; unscale_coslat=true)
     m = grid_data(Gs.work)
     frozen_layer_mass!(m, grid, fast, op)
     mUᶜ = grid_data(Gs.Eˣ)
@@ -599,7 +601,7 @@ end
 ##### Time stepping
 #####
 
-const ExponentialMultirateModel = AtmosphereModel{<:SpectralHydrostaticDynamics, <:Any, <:Any, <:ExponentialMultirateInfinitesimalStep}
+const ExponentialMultirateModel = AtmosphereModel{<:SpectralDynamics, <:Any, <:Any, <:ExponentialMultirateInfinitesimalStep}
 
 function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, Δt; callbacks = [])
     # The time step of the implicit-explicit split of the vertical mass flux, before the first tendencies
@@ -608,9 +610,14 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
 
     ts = model.timestepper
     tableau = ts.tableau
-    (; α, β, γ, c) = tableau
     op = model.dynamics.horizontal_operator
     fast = fast_operator(ts, model, Δt)
+    # A function barrier: `ts.fast` is a `RefValue{Any}`, so the step is compiled for the concrete operator
+    return exponential_multirate_step!(model, ts, tableau, op, fast, Δt, callbacks)
+end
+
+function exponential_multirate_step!(model, ts, tableau, op, fast, Δt, callbacks)
+    (; α, β, γ, c) = tableau
     prognostic = prognostic_fields(model)
     names = keys(prognostic)
     grid = model.grid
@@ -685,7 +692,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
         if i < 3
             cⁱ⁻¹ = i == 1 ? zero(eltype(c)) : c[i-1]
             tick_stage!(model.clock, (c[i] - cⁱ⁻¹) * Δt)
-            update_state!(model, callbacks; compute_tendencies = true)
+            update_state!(model, callbacks; compute_tendencies=true)
         end
     end
 
@@ -693,7 +700,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
     tick_stage!(model.clock, corrected_Δt, Δt)
 
     AtmosphereModels.implicit_dynamics_step!(model.dynamics, model, Δt)
-    update_state!(model, callbacks; compute_tendencies = true)
+    update_state!(model, callbacks; compute_tendencies=true)
 
     # The fall of the condensate over the step, which the end of the microphysics update takes out of the column
     sediment_stage_fallout!(model, Δt)

@@ -77,7 +77,7 @@ function compute_spectral_derivatives!(::EulerianSpectralTransport, model)
     grid_data(G.V) .= v ./ c
     to_spectral!(S.a, G.U, op)
     to_spectral!(S.b, G.V, op)
-    curl!(S.c, S.a, S.b, op.transform; radius = op.radius)
+    curl!(S.c, S.a, S.b, op.transform; radius=op.radius)
     to_grid!(G.ζ, S.c, op)
 
     # Divergences of the fluxes of mass and of the thermodynamic variable

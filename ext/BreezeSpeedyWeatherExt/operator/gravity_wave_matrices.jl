@@ -16,7 +16,7 @@ function reference_exner_functions(σ, pˢ, pˢᵗ, κ)
 end
 
 """
-    vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ = 1e5)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `(; M, H̃, 𝒜, b̃, Δσ, σ, Π, Πᶠ)` of the linear gravity-wave operator about a resting state with layer
 temperatures `Tr` (a vector, or a number for isothermal) on the σ faces `σ` (ground first). `σ` is
