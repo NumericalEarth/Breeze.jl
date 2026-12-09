@@ -825,6 +825,46 @@ end
     end
 end
 
+# Implicit-explicit vertical advection on the σ grid: the scalars there are carried by the velocity through the
+# coordinate surfaces, which must hold only the explicit part of the mass flux, or the implicit part is carried
+# twice. Thin layers and a long time step activate it. A uniform tracer stays uniform (6e-3 after 8 steps when
+# the velocity held the whole flux; the same run on a pressure-level grid gives 8e-15), and the mass of the tracer
+# is kept.
+@testset "Implicit-explicit vertical advection keeps a uniform tracer on the σ grid" begin
+    thin = 2.5e-4
+    σ_thin = FT[1, 0.85, 0.7, 0.6, 0.5 + 2thin, 0.5 + thin, 0.5, 0.5 - thin, 0.5 - 2thin, 0.4, 0.25, 0.1, 0]
+    Nσ = length(σ_thin) - 1
+    thin_grid = spectral_column_grid(CPU(), FT; truncation = 31, σ_faces = σ_thin)
+    model = AtmosphereModel(thin_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing,
+                            timestepper = :ExponentialMultirateInfinitesimalStep, tracers = (:c,))
+    dynamics = model.dynamics
+    ρ = dynamics.density
+    pˢ = dynamics.surface_pressure
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    λ = reshape([thin_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([thin_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+    u = 20 .* cosd.(φ) .* ones(1, 1, Nσ) .+ 3 .* sind.(3 .* λ) .* cosd.(φ) .^ 2
+    set!(model; u, v = 0, θ = T ./ Π)
+    interior(model.tracers.c) .= interior(ρ)
+    Oceananigans.TimeSteppers.update_state!(model)
+    Δσ = reshape(σ_thin[1:end-1] .- σ_thin[2:end], 1, 1, Nσ)
+    tracer_mass() = sum(interior(model.tracers.c) ./ interior(ρ) .* Δσ .* interior(pˢ) .* area)
+    C₀ = tracer_mass()
+
+    implicit_steps = 0
+    for _ in 1:8
+        time_step!(model, 1800)
+        implicit_steps += dynamics.horizontal_operator.implicit_advection.step_active[]
+    end
+
+    @test implicit_steps ≥ 3
+    @test maximum(abs, interior(model.tracers.c) ./ interior(ρ) .- 1) < 1e-12
+    @test abs(tracer_mass() / C₀ - 1) < 1e-12
+end
+
 # A tracer per unit mass that is not uniform is carried in flux form: its mass is kept, on the σ grid too
 @testset "Mass of a tracer of dry air on the σ grid [$timestepper]" for timestepper in
         (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
