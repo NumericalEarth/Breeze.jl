@@ -163,6 +163,7 @@ function launch_ssp_rk3_substep!(model, Δt, α)
     kernel_Δt = kernel_time_step(arch, grid, Δt)
 
     prognostic = prognostic_fields(model)
+    names = keys(prognostic)
     rounding = model.timestepper.rounding
 
     closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, α)
