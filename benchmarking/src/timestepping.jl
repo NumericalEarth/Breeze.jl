@@ -62,8 +62,9 @@ function loss(model, θ_init, Δt, Nsteps, checkpointing, mincut)
     return mean(interior(model.temperature) .^ 2)
 end
 
-function grad_loss!(model, dmodel, θ_init, dθ_init, Δt, Nsteps, checkpointing, mincut)
+function grad_loss!(model, θ_init, dθ_init, Δt, Nsteps, checkpointing, mincut)
     parent(dθ_init) .= 0
+    dmodel = Enzyme.make_zero(model)
     _, loss_value = Enzyme.autodiff(
         Enzyme.set_strong_zero(Enzyme.ReverseWithPrimal),
         loss, Enzyme.Active,
