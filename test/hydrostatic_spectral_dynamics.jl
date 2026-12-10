@@ -453,6 +453,79 @@ end
     @test abs(mass(dry_air()) / D₀ - 1) < 1e-12
 end
 
+# The global mass fixer of the projection with a tracer of no clear sign, and SSPRK3 in a flow that rains.
+# A tracer z = ρᵈ cos φ sin λ has a global mass of zero to rounding: a factor M₀ / M would be arbitrary,
+# so the fixer adds M₀ - M in proportion to the dry air instead; the tracer must survive and keep its
+# mass. Under SSPRK3 with mixed-phase 1M a uniform tracer per unit of dry air is NOT kept to rounding
+# (pre-existing, decision 54: about 5e-6 on σ and PLVD; the exponential multirate step keeps it to 6e-15,
+# see the testset above): recorded with a bound, not fixed.
+function raining_tracer_run(equilibrium, timestepper, Δt, steps)
+    BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
+    HE = Breeze.HydrostaticEquations
+    microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT; cloud_formation = SaturationAdjustment(FT; equilibrium))
+    pᵗ = 200
+    σ = collect(σ_faces)
+    z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
+    pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+                            coriolis = nothing, microphysics, timestepper, tracers = (:c, :z),
+                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
+    dynamics = model.dynamics
+    ρ = dynamics.density
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    λ = reshape([pressure_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([pressure_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+    u = 20 .* cosd.(φ) .* ones(1, 1, Nz) .+ 3 .* sind.(3 .* λ) .* cosd.(φ) .^ 2
+    set!(model; u, v = 0, θ = T ./ Π, qᵗ = 2e-2 .* (p ./ 1e5) .^ 2 .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2))
+
+    dry_air() = interior(ρ) .- sum(interior(ρq) for ρq in HE.water_densities(model))
+    Δσ = reshape(σ[1:end-1] .- σ[2:end], 1, 1, Nz)
+    mass(ρc) = sum(ρc ./ interior(ρ) .* Δσ .* (interior(dynamics.surface_pressure) .- pᵗ) .* area)
+
+    c₀ = 1e-3
+    interior(model.tracers.c) .= c₀ .* dry_air()
+    interior(model.tracers.z) .= dry_air() .* cosd.(φ) .* sind.(λ)
+    Oceananigans.TimeSteppers.update_state!(model)
+    Z₀ = mass(interior(model.tracers.z))
+    Zabs = mass(abs.(interior(model.tracers.z)))
+    amplitude₀ = maximum(abs, interior(model.tracers.z) ./ dry_air())
+
+    for _ in 1:steps
+        time_step!(model, Δt)
+    end
+
+    return (; rain = maximum(interior(dynamics.moisture.ledger.surface_rain)),
+              drift = maximum(abs, interior(model.tracers.c) ./ dry_air() ./ c₀ .- 1),
+              amplitude = maximum(abs, interior(model.tracers.z) ./ dry_air()) / amplitude₀,
+              z_mass = abs(mass(interior(model.tracers.z)) - Z₀) / Zabs,
+              Z₀ = Z₀ / Zabs)
+end
+
+@testset "Global mass fixer with a sign-indefinite tracer [$(nameof(typeof(equilibrium)))]" for
+        equilibrium in (WarmPhaseEquilibrium(), Breeze.Microphysics.MixedPhaseEquilibrium(FT))
+    r = raining_tracer_run(equilibrium, :ExponentialMultirateInfinitesimalStep, 600, 10)
+    @test abs(r.Z₀) < 1e-12        # a global mass of zero to rounding
+    @test r.rain > 0
+    # A factor M₀ / M took the amplitude to 0.28 (warm) or 1.2 (mixed) after one step and to ~1e-5 after two
+    @test 0.5 < r.amplitude < 1.5
+    @test r.z_mass < 1e-12
+    @test r.drift < 1e-12           # the uniform tracer stays uniform
+end
+
+@testset "Uniform tracer of dry air under SSPRK3 in a flow that rains [mixed phase]" begin
+    r = raining_tracer_run(Breeze.Microphysics.MixedPhaseEquilibrium(FT), :SSPRungeKutta3, 300, 10)
+    @test r.rain > 0
+    @test 0.5 < r.amplitude < 1.5
+    @test r.z_mass < 1e-12
+    # Known limit (decision 54, review R1-2): ~7e-6 after 10 steps under SSPRK3 (σ 4.9e-6, PLVD 4.6e-6 in
+    # longer runs); the exponential multirate step keeps the same tracer to ~6e-15
+    @info "SSPRK3 mixed-phase uniform tracer drift" r.drift
+    @test r.drift < 1e-4
+end
+
 # Implicit-explicit vertical advection of the multirate step (an internal switch of the extension, on by
 # default): the part of the vertical mass flux above a Courant number of 1 is advected once per step by a
 # backward Euler upwind solve. Thin layers in the middle of the column and a long time step take the
