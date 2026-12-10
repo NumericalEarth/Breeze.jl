@@ -53,9 +53,12 @@ end
         @test closure.minimum_tke == FT(1e-6)
         @test closure.shear.minimum_shear_squared == FT(1e-10)
         @test closure.negative_tke_damping_time_scale == FT(60)
-        # the diffusivities have no caps
-        @test !any(name -> occursin("maximum", string(name)), fieldnames(typeof(closure)))
-        @test_throws ArgumentError plain_closure(FT; maximum_viscosity = 100)
+        # the diffusivity caps are off by default
+        @test closure.maximum_viscosity == closure.maximum_tracer_diffusivity == closure.maximum_tke_diffusivity == FT(Inf)
+        capped = plain_closure(FT; maximum_viscosity = 100)
+        @test capped.maximum_viscosity === FT(100)
+        @test adapt(Array, capped).maximum_viscosity === FT(100)
+        @test occursin("maximum_viscosity: 100", sprint(show, capped))
 
         # The neutral log layer: von Kármán constant, surface TKE, Prandtl number; and the
         # stratified steady state: the critical Richardson number
@@ -261,6 +264,32 @@ end
         # The ratios Kᶜ/Kᵘ, Kᵉ/Kᵘ are the stability-function ratios
         @test all(Kᶜ[interior_faces] ./ Kᵘ[interior_faces] .≈ sf.ℂᶜ / sf.ℂᵘ)
         @test all(Kᵉ[interior_faces] ./ Kᵘ[interior_faces] .≈ sf.ℂᵉ / sf.ℂᵘ)
+    end
+
+    @testset "the diffusivity caps" begin
+        diffusivities(c) = begin
+            m = AtmosphereModel(grid; closure = c, advection = nothing)
+            set!(m; θ = 300)
+            set_tke!(m, FT(0.5))
+            map(K -> column(K), (m.closure_fields.Kᵘ, m.closure_fields.Kᶜ, m.closure_fields.Kᵉ))
+        end
+        free = diffusivities(closure)
+        caps = (FT(50), FT(60), FT(70))
+        @test all(maximum.(free) .> caps)
+        capped = diffusivities(plain_closure(mixing_length = GradientLimitedMixingLength(),
+                                             stability_functions = ConstantStabilityFunctions(),
+                                             maximum_viscosity = caps[1], maximum_tracer_diffusivity = caps[2],
+                                             maximum_tke_diffusivity = caps[3]))
+        for n in 1:3
+            @test maximum(capped[n]) == caps[n]
+            @test capped[n] == min.(free[n], caps[n])
+        end
+        # an explicit Inf is the default, bit for bit
+        inf = diffusivities(plain_closure(mixing_length = GradientLimitedMixingLength(),
+                                          stability_functions = ConstantStabilityFunctions(),
+                                          maximum_viscosity = Inf, maximum_tracer_diffusivity = Inf,
+                                          maximum_tke_diffusivity = Inf))
+        @test all(inf .== free)
     end
 
     @testset "the buoyancy penetration depth" begin

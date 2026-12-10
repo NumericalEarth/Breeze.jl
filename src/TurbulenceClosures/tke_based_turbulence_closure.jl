@@ -156,11 +156,19 @@ $(TYPEDEF)
 A vertical eddy-diffusivity closure with a prognostic turbulent kinetic energy ``e``, in the spirit of CATKE
 ([Wagner et al. 2025](@cite Wagner25catke)): ``Kᵘ = 𝕊ᵘ ℓ \\sqrt{e}``, ``Kᶜ = 𝕊ᶜ ℓ \\sqrt{e}``, ``Kᵉ = 𝕊ᵉ ℓ \\sqrt{e}``
 and ``ε = 𝕊ᴰ e^{3/2} / ℓ``.
+
+The three `maximum_*` diffusivities (m² s⁻¹, `Inf` by default) clip the diffusivities where they are computed,
+``Kᵘ = \\min(𝕊ᵘ ℓ \\sqrt{e}, Kᵘₘₐₓ)`` and likewise ``Kᶜ``, ``Kᵉ``, so every consumer (the tendencies, the column
+solves and their conductances) sees the clipped values. A cap is a numerical guard, not part of the physics; with the
+default `Inf` the diffusivities are unchanged bit for bit.
 """
 struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD} <: AbstractScalarDiffusivity{TD, VerticalFormulation, 2}
     mixing_length :: ML                   # the primary mixing length ℓ
     stability_functions :: SF             # 𝕊ᵘ, 𝕊ᶜ, 𝕊ᵉ, 𝕊ᴰ
     static_stability :: SS                # how N² is diagnosed
+    maximum_viscosity :: FT               # upper bound on Kᵘ, m² s⁻¹
+    maximum_tracer_diffusivity :: FT      # upper bound on Kᶜ, m² s⁻¹
+    maximum_tke_diffusivity :: FT         # upper bound on Kᵉ, m² s⁻¹
     minimum_tke :: FT                     # floor on e inside √e, m² s⁻²
     shear :: SH                           # the squared shear S² and its floor S²ᵐⁱⁿ in Ri = N² / (S² + S²ᵐⁱⁿ)
     negative_tke_damping_time_scale :: FT # time scale on which negative e is damped, s
@@ -173,6 +181,9 @@ function Adapt.adapt_structure(to, closure::TKEBasedTurbulenceClosure{TD}) where
     return TKEBasedTurbulenceClosure{TD}(adapt(to, closure.mixing_length),
                                          adapt(to, closure.stability_functions),
                                          adapt(to, closure.static_stability),
+                                         adapt(to, closure.maximum_viscosity),
+                                         adapt(to, closure.maximum_tracer_diffusivity),
+                                         adapt(to, closure.maximum_tke_diffusivity),
                                          adapt(to, closure.minimum_tke),
                                          adapt(to, closure.shear),
                                          adapt(to, closure.negative_tke_damping_time_scale),
@@ -182,12 +193,14 @@ end
 const FlavorOfTKEClosure{TD} = Union{TKEBasedTurbulenceClosure{TD}, TKEClosureArray{TD}} where TD
 
 function TKEBasedTurbulenceClosure{TD}(mixing_length::ML, stability_functions::SF, static_stability::SS,
-                                       minimum_tke::FT,
+                                       maximum_viscosity::FT, maximum_tracer_diffusivity::FT,
+                                       maximum_tke_diffusivity::FT, minimum_tke::FT,
                                        shear::SH,
                                        negative_tke_damping_time_scale::FT,
                                        subgrid_distribution::SD = nothing) where {TD, ML, SF, SS, FT, SH, SD}
     return TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD}(mixing_length, stability_functions, static_stability,
-                                                                     minimum_tke,
+                                                                     maximum_viscosity, maximum_tracer_diffusivity,
+                                                                     maximum_tke_diffusivity, minimum_tke,
                                                                      shear,
                                                                      negative_tke_damping_time_scale,
                                                                      subgrid_distribution)
@@ -219,6 +232,9 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
                                    stability_functions = RationalStabilityFunction(),
                                    subgrid_distribution = nothing,
                                    static_stability = default_static_stability(subgrid_distribution),
+                                   maximum_viscosity = Inf,
+                                   maximum_tracer_diffusivity = Inf,
+                                   maximum_tke_diffusivity = Inf,
                                    minimum_tke = 1e-6,
                                    shear = GridMeanShear(),
                                    minimum_shear_squared = nothing,
@@ -240,6 +256,9 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
     closure = TKEBasedTurbulenceClosure{TD}(mixing_length,
                                             stability_functions,
                                             static_stability,
+                                            convert(FT, maximum_viscosity),
+                                            convert(FT, maximum_tracer_diffusivity),
+                                            convert(FT, maximum_tke_diffusivity),
                                             convert(FT, minimum_tke),
                                             convert_eltype(FT, shear),
                                             convert(FT, negative_tke_damping_time_scale),
@@ -629,9 +648,9 @@ end
 
     𝕊ᵘ, 𝕊ᶜ, 𝕊ᵉ = diffusivity_stability_functionsᶜᶜᶠ(i, j, k, grid, closure_ij, velocities, e, closure_fields)
 
-    Kᵘ = 𝕊ᵘ * K
-    Kᶜ = 𝕊ᶜ * K
-    Kᵉ = 𝕊ᵉ * K
+    Kᵘ = min(𝕊ᵘ * K, closure_ij.maximum_viscosity)
+    Kᶜ = min(𝕊ᶜ * K, closure_ij.maximum_tracer_diffusivity)
+    Kᵉ = min(𝕊ᵉ * K, closure_ij.maximum_tke_diffusivity)
 
     FT = grid_float_type(grid)
     @inbounds begin
@@ -815,6 +834,9 @@ function Base.show(io::IO, closure::TKEBasedTurbulenceClosure)
     show_stability_function_lines(io, closure.stability_functions, "│   ")
     print(io, '\n',
               "├── static_stability: ", summary(closure.static_stability), '\n',
+              "├── maximum_viscosity: ", prettysummary(closure.maximum_viscosity), '\n',
+              "├── maximum_tracer_diffusivity: ", prettysummary(closure.maximum_tracer_diffusivity), '\n',
+              "├── maximum_tke_diffusivity: ", prettysummary(closure.maximum_tke_diffusivity), '\n',
               "├── minimum_tke: ", prettysummary(closure.minimum_tke), '\n',
               "├── shear: ")
     show(io, closure.shear)

@@ -656,7 +656,8 @@ function hydrostatic_static_stability(closure::TKEBasedTurbulenceClosure{TD}, di
     isnothing(distribution) && return closure
     closure.static_stability isa MoistStaticStability && return closure
     return TKEBasedTurbulenceClosure{TD}(closure.mixing_length, closure.stability_functions, MoistStaticStability(),
-                                         closure.minimum_tke, closure.shear, closure.negative_tke_damping_time_scale,
+                                         closure.maximum_viscosity, closure.maximum_tracer_diffusivity,
+                                         closure.maximum_tke_diffusivity, closure.minimum_tke, closure.shear, closure.negative_tke_damping_time_scale,
                                          distribution)
 end
 

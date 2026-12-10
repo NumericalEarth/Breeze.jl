@@ -685,7 +685,8 @@ function with_parameters(closure::TKEBasedTurbulenceClosure{TD}; kw...) where TD
     mixing_length, stability_functions, static_stability, shear, subgrid_distribution = components
 
     return TKEBasedTurbulenceClosure{TD}(mixing_length, stability_functions, static_stability,
-                                         closure.minimum_tke, shear,
+                                         closure.maximum_viscosity, closure.maximum_tracer_diffusivity,
+                                         closure.maximum_tke_diffusivity, closure.minimum_tke, shear,
                                          closure.negative_tke_damping_time_scale, subgrid_distribution)
 end
 
