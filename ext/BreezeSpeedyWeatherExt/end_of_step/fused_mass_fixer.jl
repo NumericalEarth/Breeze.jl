@@ -229,3 +229,88 @@ restore_global_masses!(m, r, grid, densities, before::AbstractArray, water, dyna
 
 restore_global_masses!(m, r, grid, densities, (M₀, skip, dominant)::Tuple, water, dynamics, g) =
     restore_global_masses!(m, r, grid, densities, M₀, skip, dominant, water, dynamics, g)
+
+#####
+##### What the dry air carries through the fill of the water, on the device
+#####
+##### `carry_with_dry_air!` (water_fill.jl) sums, for every density, the mass that the dry air leaving the
+##### cells takes and the mass of that dry air, on the host. Here both are compensated sums of all the
+##### densities together on the device, and the densities take what the dry air brings in one launch.
+##### The sums of the host are not compensated: the mean ratio differs from theirs in its last bits.
+#####
+
+# Internal prototyping switch (not public API): `:device`, or `:host` (`carry_with_dry_air!`)
+const DRY_AIR_CARRY = Ref(:device)
+
+@inline function taken_with_dry_air(i, j, k, grid, ρc, ρqˣ, total⁻, A, B, pˢ, g)
+    @inbounds begin
+        V = cell_volume(i, j, k, grid)
+        δ = water_sum(i, j, k, ρqˣ) - total⁻[i, k]
+        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δzᶜᶜᶜ(i, j, k, grid)) - total⁻[i, k]
+        lost = δ > 0
+        return ifelse(lost, V * δ * ρc[i, j, k] / ρᵈ, zero(δ)), ifelse(lost, V * δ, zero(δ)), δ, V
+    end
+end
+
+@inline function column_taken!(P, i, d, grid, ρc, ρqˣ, total⁻, A, B, pˢ, g, Nz)
+    FT = eltype(P)
+    s = c = zero(FT)
+    for k in 1:Nz
+        taken, _, _, _ = taken_with_dry_air(i, 1, k, grid, ρc, ρqˣ, total⁻, A, B, pˢ, g)
+        s, c = neumaier(s, c, convert(FT, taken))
+    end
+    @inbounds P[i, 1, d] = s
+    @inbounds P[i, 2, d] = c
+    return nothing
+end
+
+@inline function column_moved!(P, i, d, grid, ρc, ρqˣ, total⁻, A, B, pˢ, g, Nz)
+    FT = eltype(P)
+    s = c = zero(FT)
+    for k in 1:Nz
+        _, dry, _, _ = taken_with_dry_air(i, 1, k, grid, ρc, ρqˣ, total⁻, A, B, pˢ, g)
+        s, c = neumaier(s, c, convert(FT, dry))
+    end
+    @inbounds P[i, 1, d] = s
+    @inbounds P[i, 2, d] = c
+    return nothing
+end
+
+@kernel function _dry_air_carry_columns!(P, grid, densities, ρqˣ, total⁻, A, B, pˢ, g, Nz)
+    i = @index(Global)
+    D = length(densities)
+    ntuple(d -> column_taken!(P, i, d, grid, densities[d], ρqˣ, total⁻, A, B, pˢ, g, Nz), Val(D))
+    column_moved!(P, i, D + 1, grid, densities[1], ρqˣ, total⁻, A, B, pˢ, g, Nz)
+end
+
+# As `_carry_with_dry_air!`, with the mass taken from the cell and the mean ratio of the dry air that moved
+@kernel function _carry_all_with_dry_air!(densities, grid, ρqˣ, total⁻, S, A, B, pˢ, g)
+    i, j, k = @index(Global, NTuple)
+    D = length(densities)
+    FT = eltype(S)
+    @inbounds begin
+        moved = S[1, 1, D+1] + S[1, 2, D+1]
+        ntuple(Val(D)) do d
+            ρc = densities[d]
+            taken, _, δ, V = taken_with_dry_air(i, j, k, grid, ρc, ρqˣ, total⁻, A, B, pˢ, g)
+            mean = convert(FT, (S[1, 1, d] + S[1, 2, d]) / moved)
+            moved > 0 && (ρc[i, j, k] += ifelse(δ > 0, - convert(FT, taken) / V, ifelse(δ < 0, - mean * δ, zero(δ))))
+            nothing
+        end
+    end
+end
+
+function device_carry_with_dry_air!(model, densities, water, total⁻)
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    g = model.thermodynamic_constants.gravitational_acceleration
+    A, B, pˢ = dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure
+    N, _, Nz = size(grid)
+    D = length(densities)
+    P = similar(parent(first(densities)), eltype(grid), N, 2, D + 1)
+    launch_transform_kernel!(arch, _dry_air_carry_columns!, N, P, grid, densities, water, total⁻, A, B, pˢ, g, Nz)
+    S = reduce_mass_fixer_rows!(arch, P, Val(2))
+    launch!(arch, grid, :xyz, _carry_all_with_dry_air!, densities, grid, water, total⁻, S, A, B, pˢ, g)
+    return nothing
+end
