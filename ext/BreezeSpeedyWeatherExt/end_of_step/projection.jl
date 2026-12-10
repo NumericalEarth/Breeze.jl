@@ -239,6 +239,17 @@ end
     end
 end
 
+# Adds the share δ ρᵈ of a global mass correction to every cell: δ = (M⁰ - M) / Mᵈ, with the dry air of the cell
+# from the surface pressure after the projection
+@kernel function _add_dry_air_share!(ρc, grid, δ, ρqˣ, A, B, pˢ, g)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        Δz = Δzᶜᶜᶜ(i, j, k, grid)
+        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δz) - water_sum(i, j, k, ρqˣ)
+        ρc[i, j, k] += δ * ρᵈ
+    end
+end
+
 # The sum of the cell masses in the float type of the grid, compensated (Neumaier), on the host
 function compensated_sum(m)
     x = Array(m)
@@ -267,19 +278,49 @@ end
 # Following the dry air of each layer keeps the ratio ρc / ρᵈ of every cell, and the projection moves dry
 # air between the columns: the global mass of a density that is not uniform per unit of dry air changes by
 # Σ (ρc / ρᵈ - its mean) δmᵈ (2e-9 relative per projection in the unit tests). It is restored by a
-# global factor M₀ / M. A density that is uniform per unit of dry air to rounding keeps its mass, as the
-# dry air does, and is left untouched, so its constancy is kept bit for bit. The water keeps its own masses
-# layer by layer (`keep_layer_masses!`). Both masses are read with the cell volumes of the grid as it
-# stands when the projection runs.
-function restore_global_masses!(m, r, grid, densities, M₀, skip, water, dynamics, g)
-    for (ρc, M⁰, uniform) in zip(densities, M₀, skip)
+# global factor M₀ / M when the density has a global mass of one clear sign (`dominant`: |M₀| ≥ Σ|m| / 2,
+# so at most a quarter of its absolute mass has the other sign; a positive tracer with small undershoots
+# is one). For any other density (sign-indefinite, or a global mass near zero) that factor is arbitrary,
+# so the difference M₀ - M is added instead in proportion to the dry air of each cell: its ratio to the
+# dry air changes by the same (M₀ - M) / Mᵈ everywhere. A density that is uniform per unit of dry air to
+# rounding keeps its mass, as the dry air does, and is left untouched, so its constancy is kept bit for
+# bit. The water keeps its own masses layer by layer (`keep_layer_masses!`). Both masses are read with
+# the cell volumes of the grid as it stands when the projection runs.
+function restore_global_masses!(m, r, grid, densities, M₀, skip, dominant, water, dynamics, g)
+    for (ρc, M⁰, uniform, multiplicative) in zip(densities, M₀, skip, dominant)
         uniform && continue
         M = global_mass!(m, r, grid, ρc, water, dynamics, g)
-        (iszero(M) || M == M⁰) && continue
-        parent(ρc) .*= M⁰ / M
+        M == M⁰ && continue
+        if multiplicative && !iszero(M) && sign(M) == sign(M⁰)
+            parent(ρc) .*= M⁰ / M
+        else
+            Mᵈ = global_dry_mass!(m, grid, water, dynamics, g)
+            δ = (M⁰ - M) / Mᵈ
+            launch!(grid.architecture, grid, :xyz, _add_dry_air_share!, ρc, grid, δ, water,
+                    dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient,
+                    dynamics.surface_pressure, g)
+        end
     end
     return nothing
 end
+
+@kernel function _cell_dry_masses!(m, grid, ρqˣ, A, B, pˢ, g)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        Δz = Δzᶜᶜᶜ(i, j, k, grid)
+        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δz) - water_sum(i, j, k, ρqˣ)
+        m[i, k] = Azᶜᶜᵃ(i, j, k, grid) * Δz * ρᵈ
+    end
+end
+
+function global_dry_mass!(m, grid, water, dynamics, g)
+    launch!(grid.architecture, grid, :xyz, _cell_dry_masses!, m, grid, water, dynamics.pressure_coefficient,
+            dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
+    return compensated_sum(m)
+end
+
+# Whether the global mass M of a density (its cell masses in `m`) has one clear sign
+dominant_sign(M, m) = abs(M) ≥ compensated_sum(abs.(m)) / 2
 
 function spectral_projection!(model, Δt)
     op = model.dynamics.horizontal_operator
@@ -319,6 +360,8 @@ function spectral_projection!(model, Δt)
     m, r = grid_data(G.U), grid_data(G.V)
     M₀ = map(ρc -> global_mass!(m, r, grid, ρc, water, dynamics, g), dry_air_densities)
     skip = map(ρc -> (global_mass!(m, r, grid, ρc, water, dynamics, g); uniform_ratio(r)), dry_air_densities)
+    dominant = map((ρc, M) -> (global_mass!(m, r, grid, ρc, water, dynamics, g); dominant_sign(M, m)),
+                   dry_air_densities, M₀)
     HydrostaticEquations.project_surface_pressure!(op, dynamics)
     if isempty(dry_air_densities)
         isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
@@ -326,7 +369,7 @@ function spectral_projection!(model, Δt)
         # What the dry air carries first: it reads the water before the water is scaled
         follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
         keep_layer_masses!(grid, water, dynamics, pˢ⁻)
-        restore_global_masses!(m, r, grid, dry_air_densities, M₀, skip, water, dynamics, g)
+        restore_global_masses!(m, r, grid, dry_air_densities, M₀, skip, dominant, water, dynamics, g)
     end
 
     if buoyancy
