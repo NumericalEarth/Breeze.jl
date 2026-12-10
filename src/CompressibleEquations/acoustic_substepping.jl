@@ -32,6 +32,7 @@ using Oceananigans.Models: boundary_condition_args
 using Oceananigans.MultiRegion: MultiRegionField, MultiRegionGrids, YinYangGridOfSomeKind
 using Oceananigans: fields
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection
+using Oceananigans.ImmersedBoundaries: MutableGridOfSomeKind
 using Oceananigans.Grids: ZDirection, rnode, znode, node, Periodic, TwoSided, Closed
 using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, solve!
 using Oceananigans.TurbulenceClosures: vertically_implicit_closures, VerticallyImplicitDiffusionLowerDiagonal,
@@ -338,7 +339,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     vertical_pressure_tendency_factor = convert(FT, split_explicit.vertical_pressure_tendency_factor)
     final_stage_vertical_pressure_tendency_factor = convert(FT, split_explicit.final_stage_vertical_pressure_tendency_factor)
 
-    damping = split_explicit.damping
+    # Store the minimum vertical spacing of the implicit vertical damping (`materialize_damping`).
+    damping = materialize_damping(grid, split_explicit.damping)
     # Evaluate the ramp into a 1D z-face profile now, so the substep kernels never touch it.
     sponge = materialize_sponge(grid, split_explicit.sponge)
     substep_distribution = split_explicit.substep_distribution
@@ -2175,14 +2177,38 @@ post_recovery_halo_fields(::ThermalDivergenceDamping, substepper) =
 @inline function implicit_damping_factors(damping::ThermalDivergenceDamping, ω, grid, FT)
     damping.damp_vertical || return (zero(FT), zero(FT))
     α    = convert(FT, damping.coefficient)
-    # TODO: `minimum_zspacing` reduces over the grid, and its result is not inferred in Oceananigans
-    # (the keyword method of `minimum` on a `KernelFunctionOperation` returns `Any`). The assertion
-    # keeps the launches that take these factors inferred; the reduction itself runs on every call,
-    # so Oceananigans could also store the minimum spacing of a static grid.
-    Δz   = convert(FT, minimum_zspacing(grid))::FT
+    Δz   = damping_vertical_spacing(damping.minimum_vertical_spacing, grid, FT)
     base = α * Δz^2
     return (convert(FT, ω) * base, convert(FT, 1 - ω) * base)
 end
+
+# The minimum vertical spacing Δz of the implicit vertical damping: stored when the substepper is
+# built (`materialize_damping`), or computed on every call where it is not.
+# TODO: `minimum_zspacing` is not inferred in Oceananigans (the keyword method of `minimum` on a
+# `KernelFunctionOperation` returns `Any`). The assertion keeps the launches that take the damping
+# factors inferred.
+@inline damping_vertical_spacing(::Nothing, grid, FT) = convert(FT, minimum_zspacing(grid))::FT
+@inline damping_vertical_spacing(Δz, grid, FT) = convert(FT, Δz)
+
+# Store the minimum vertical spacing of the implicit vertical damping, which otherwise reduces over
+# the grid on every substep (`implicit_damping_factors`). Only a damping that folds the vertical part
+# into the column solve needs it.
+materialize_damping(grid, damping) = damping
+
+function materialize_damping(grid, damping::ThermalDivergenceDamping)
+    damping.damp_vertical || return damping
+    Δz = static_minimum_zspacing(grid)
+    return ThermalDivergenceDamping(damping.coefficient, damping.length_scale, damping.damp_vertical, Δz)
+end
+
+# The minimum vertical spacing of a grid whose vertical spacing is fixed, or `nothing` where it changes
+# in time (a `MutableVerticalDiscretization`): then it is computed on every substep.
+static_minimum_zspacing(grid) = convert(eltype(grid), minimum_zspacing(grid))
+static_minimum_zspacing(::MutableGridOfSomeKind) = nothing
+
+# The regions of a multi-region grid share their vertical discretization.
+static_minimum_zspacing(grid::MultiRegionGrids) =
+    isnothing(static_minimum_zspacing(grid[1])) ? nothing : convert(eltype(grid), minimum_zspacing(grid))
 
 # Klemp, Skamarock & Ha (2018) acoustic divergence damping (MPAS form).
 # In the linearized acoustic mode,
