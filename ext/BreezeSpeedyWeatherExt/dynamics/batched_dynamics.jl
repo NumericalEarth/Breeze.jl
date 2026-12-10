@@ -137,7 +137,7 @@ function compute_spectral_derivatives!(transport::EulerianSpectralTransport, mod
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
-    op = dynamics.horizontal_operator
+    op = dynamics.discretization
     Nz = size(grid, 3)
     u, v, _ = model.velocities
     g = model.thermodynamic_constants.gravitational_acceleration
@@ -210,7 +210,7 @@ end
 
 function add_batched_spectral_tendencies!(model, T, θ)
     grid = model.grid
-    op = model.dynamics.horizontal_operator
+    op = model.dynamics.discretization
     Gⁿ = model.timestepper.Gⁿ
     u, v, _ = model.velocities
     Gρχ = Gⁿ[thermodynamic_density_name(model.formulation)]
@@ -401,7 +401,7 @@ function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dyn
 end
 
 function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
-    op = model.dynamics.horizontal_operator
+    op = model.dynamics.discretization
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics

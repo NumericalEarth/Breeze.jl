@@ -42,7 +42,7 @@ end
 # The default of `hyperdiffusion_time_scale` (the docstring is with the function, in `HydrostaticEquations`)
 HydrostaticEquations.default_hyperdiffusion_time_scale(truncation) = 4 * 3600 * (63 / truncation)^1.5
 
-function HydrostaticEquations.materialize_horizontal_operator(discretization::SpectralHorizontalDiscretization, grid, dynamics)
+function HydrostaticEquations.materialize_discretization(discretization::SpectralHorizontalDiscretization, grid, dynamics)
     grid isa OrthogonalSphericalShellGrid && grid.conformal_mapping isa SpectralColumns ||
         throw(ArgumentError("HydrostaticSpectralDynamics needs the grid of `spectral_column_grid`."))
 

@@ -45,7 +45,7 @@ end
 @testset "HydrostaticSpectralDynamics at rest" begin
     model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
     @test model.dynamics isa HydrostaticDynamics
-    @test !isnothing(model.dynamics.horizontal_operator)
+    @test !isnothing(model.dynamics.discretization)
 
     set!(model; θ = 300)
     pˢ = model.dynamics.surface_pressure
@@ -574,7 +574,7 @@ function implicit_advection_test_run(; thin, Δt, steps, vertical_advection, equ
     D₀ = mass(dry_air())
 
     # The Courant number of the whole mass flux: the field of the model holds its explicit part
-    implicit = dynamics.horizontal_operator.implicit_advection
+    implicit = dynamics.discretization.implicit_advection
     function courant()
         W = interior(dynamics.vertical_mass_flux)[:, :, 2:Nσ] .+ reshape(implicit.mass_flux[:, 2:Nσ], N, 1, Nσ - 1)
         m = layer_mass()
@@ -947,7 +947,7 @@ end
     implicit_steps = 0
     for _ in 1:8
         time_step!(model, 1800)
-        implicit_steps += dynamics.horizontal_operator.implicit_advection.step_active[]
+        implicit_steps += dynamics.discretization.implicit_advection.step_active[]
     end
 
     @test implicit_steps ≥ 3
@@ -1310,7 +1310,7 @@ end
 @testset "Neighbours of the columns of the Gaussian grid" begin
     BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
-    neighbours = Array(model.dynamics.horizontal_operator.water_fill.neighbours)
+    neighbours = Array(model.dynamics.discretization.water_fill.neighbours)
     @test neighbours == BreezeSpeedyWeatherExt.ring_neighbours(BreezeSpeedyWeatherExt.speedy_spectral_grid(CPU(), Float64, grid.conformal_mapping, Nz).grid)
     @test size(neighbours, 1) == N
     @test eltype(neighbours) == Int32
@@ -1343,7 +1343,7 @@ end
                             coriolis = nothing, timestepper = :SSPRungeKutta3, microphysics,
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
     dynamics = model.dynamics
-    fill = dynamics.horizontal_operator.water_fill
+    fill = dynamics.discretization.water_fill
     neighbours = Array(fill.neighbours)
     ρθ = model.formulation.potential_temperature_density
     ρqᵉ = model.moisture_density
@@ -1632,7 +1632,7 @@ end
                             coriolis = nothing, timestepper = :SSPRungeKutta3, microphysics, tracers = (:c, :d),
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
     dynamics = model.dynamics
-    op = dynamics.horizontal_operator
+    op = dynamics.discretization
     pˢ = dynamics.surface_pressure
     ρ = dynamics.density
 
@@ -1721,7 +1721,7 @@ end
     model = AtmosphereModel(grid32; dynamics = HydrostaticSpectralDynamics(Float32), coriolis = nothing, timestepper = :SSPRungeKutta3)
     dynamics = model.dynamics
     pˢ = dynamics.surface_pressure
-    project!() = Breeze.HydrostaticEquations.project_surface_pressure!(dynamics.horizontal_operator, dynamics)
+    project!() = Breeze.HydrostaticEquations.project_surface_pressure!(dynamics.discretization, dynamics)
     mean_pressure() = sum(Float64.(interior(pˢ)[:, 1, 1]) .* area) / sum(area)
 
     interior(pˢ) .= 101325
@@ -1752,9 +1752,9 @@ end
     @test τ(255) / 3600 ≈ 0.49 atol = 0.005
     @test τ(126) / τ(63) ≈ 2^-1.5
     model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing, timestepper = :SSPRungeKutta3)
-    @test model.dynamics.horizontal_operator.hyperdiffusion_time_scale ≈ 4 * 3600 * (63 / 31)^1.5
+    @test model.dynamics.discretization.hyperdiffusion_time_scale ≈ 4 * 3600 * (63 / 31)^1.5
     model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(hyperdiffusion_time_scale = 3600), coriolis = nothing, timestepper = :SSPRungeKutta3)
-    @test model.dynamics.horizontal_operator.hyperdiffusion_time_scale == 3600
+    @test model.dynamics.discretization.hyperdiffusion_time_scale == 3600
 end
 
 @testset "Default time stepper of the spectral dynamics" begin
@@ -1820,7 +1820,7 @@ end
             @test all(f -> eltype(f) == Float32, values(Oceananigans.fields(model)))
             @test all(scheme -> eltype(scheme) == Float32, values(model.advection))
             @test model.thermodynamic_constants.dry_air.heat_capacity isa Float32
-            op = model.dynamics.horizontal_operator
+            op = model.dynamics.discretization
             for name in fieldnames(typeof(op))
                 value = getfield(op, name)
                 value isa AbstractFloat && @test value isa Float32

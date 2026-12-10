@@ -23,13 +23,13 @@ end
 # with the transport of the Eulerian scheme: `θᵖ` is the potential temperature of the pressure-gradient
 # force, θ in dry air and θᵨ in moist air
 add_spectral_dynamics_tendencies!(transport::EulerianSpectralTransport, model, θᵖ) =
-    add_spectral_dynamics_tendencies!(transport, model, θᵖ, model.dynamics.horizontal_operator.transform)
+    add_spectral_dynamics_tendencies!(transport, model, θᵖ, model.dynamics.discretization.transform)
 
 # Field by field; the batched transform has its own method, which also takes the flux divergences of the
 # transported densities out of their tendencies (`add_spectral_scalar_transport!`)
 function add_spectral_dynamics_tendencies!(::EulerianSpectralTransport, model, θᵖ, transform)
     grid = model.grid
-    op = model.dynamics.horizontal_operator
+    op = model.dynamics.discretization
     G = op.grid_scratch
     Gⁿ = model.timestepper.Gⁿ
     u, v, _ = model.velocities
@@ -97,7 +97,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
-    op = dynamics.horizontal_operator
+    op = dynamics.discretization
     Gⁿ = model.timestepper.Gⁿ
     u, v, _ = model.velocities
     θ = flux_carried_value(model.formulation)

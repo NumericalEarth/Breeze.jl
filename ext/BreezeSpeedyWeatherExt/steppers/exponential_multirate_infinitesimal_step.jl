@@ -168,7 +168,7 @@ function stage_spectral_scratch(S)
 end
 
 function build_fast_operator(ts, model, Δt)
-    op = model.dynamics.horizontal_operator
+    op = model.dynamics.discretization
     grid = model.grid
     arch = grid.architecture
     FT = eltype(grid)
@@ -283,7 +283,7 @@ function freeze_buoyancy_tangent!(fast, model::MoistSpectralHydrostaticModel)
     microphysics = model.microphysics
     equilibrium = BUOYANCY_TANGENT[] === :equilibrium ? AtmosphereModels.saturation_adjusted_equilibrium(microphysics) : nothing
     compute_buoyancy_tangent!(fast.tangent, model.formulation, microphysics, model, equilibrium)
-    scale_to_stage_units!(model.grid, fast.tangent.sᵖ, model.dynamics.horizontal_operator)
+    scale_to_stage_units!(model.grid, fast.tangent.sᵖ, model.dynamics.discretization)
     return nothing
 end
 
@@ -709,7 +709,7 @@ function OceananigansTimeSteppers.time_step!(model::ExponentialMultirateModel, �
 
     ts = model.timestepper
     tableau = ts.tableau
-    op = model.dynamics.horizontal_operator
+    op = model.dynamics.discretization
     fast = fast_operator(ts, model, Δt)
     # A function barrier: `ts.fast` is a `RefValue{Any}`, so the step is compiled for the concrete operator
     return exponential_multirate_step!(model, ts, tableau, op, fast, Δt, callbacks)

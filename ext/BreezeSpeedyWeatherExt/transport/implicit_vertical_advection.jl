@@ -78,7 +78,7 @@ end
 # model, which the tendencies of the stages read; the implicit part goes to the operator
 function split_vertical_mass_flux!(model)
     dynamics = model.dynamics
-    ia = dynamics.horizontal_operator.implicit_advection
+    ia = dynamics.discretization.implicit_advection
     Δt = ia.time_step[]
 
     if Δt == 0
@@ -126,7 +126,7 @@ end
 # The implicit mass flux of the state whose tendencies are being computed: the stages read this copy,
 # whatever diagnoses the state again before they do
 function hold_tendency_mass_flux!(::EulerianSpectralTransport, model)
-    ia = model.dynamics.horizontal_operator.implicit_advection
+    ia = model.dynamics.discretization.implicit_advection
     (ia.active[] || ia.tendency_active[]) && copyto!(ia.tendency_mass_flux, ia.mass_flux)
     ia.tendency_active[] = ia.active[]
     return nothing
@@ -134,7 +134,7 @@ end
 
 # The time step of the split, before the tendencies of the step are computed
 function set_implicit_advection_time_step!(model, Δt)
-    ia = model.dynamics.horizontal_operator.implicit_advection
+    ia = model.dynamics.discretization.implicit_advection
     ia.time_step[] = VERTICAL_ADVECTION[] === :implicit_explicit ? Δt : zero(Δt)
     return nothing
 end

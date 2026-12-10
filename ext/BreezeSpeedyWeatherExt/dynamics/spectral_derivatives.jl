@@ -60,11 +60,11 @@ function compute_flux_divergences!(grid::PressureLevelGrid, model, op, u, v, ρ,
 end
 
 compute_spectral_derivatives!(transport::EulerianSpectralTransport, model) =
-    compute_spectral_derivatives!(transport, model, model.dynamics.horizontal_operator.transform)
+    compute_spectral_derivatives!(transport, model, model.dynamics.discretization.transform)
 
 # Field by field, with the transforms of SpeedyTransforms; the batched transform has its own method
 function compute_spectral_derivatives!(::EulerianSpectralTransport, model, transform)
-    op = model.dynamics.horizontal_operator
+    op = model.dynamics.discretization
     G = op.grid_scratch
     S = op.spectral_scratch
     c = op.coslat

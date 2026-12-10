@@ -298,7 +298,7 @@ with_moisture(dynamics, microphysics, grid) =
                                             moist_stage_fallout(microphysics, grid)),
                         dynamics.height_coordinate,
                         dynamics.pressure_gradient_reference,
-                        dynamics.horizontal_operator)
+                        dynamics.discretization)
 
 # A model with a microphysics scheme carries water, and its dynamics the diagnostics of the
 # moist column
@@ -2275,7 +2275,7 @@ function Fields.set!(model::MoistHydrostaticModel; pˢ=nothing, kw...)
                             "variables are the velocities u and v."))
 
     isnothing(pˢ) || set!(model.dynamics.surface_pressure, pˢ)
-    isnothing(pˢ) || project_surface_pressure!(model.dynamics.horizontal_operator, model.dynamics)
+    isnothing(pˢ) || project_surface_pressure!(model.dynamics.discretization, model.dynamics)
     diagnose_layer_mass_of_new_state!(model)
     invoke(set!, Tuple{AtmosphereModel}, model; kw...)
     validate_moist_hydrostatic_state(model)

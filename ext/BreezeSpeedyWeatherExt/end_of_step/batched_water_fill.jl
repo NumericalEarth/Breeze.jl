@@ -251,7 +251,7 @@ end
 # negative. The count is kept on the device; `fill.diagnostics.global_scalings` counts the steps of the
 # fill of `water_fill.jl`, which runs with `WATER_FILL_DIAGNOSTICS[]`.
 function water_fill_global_scalings(model)
-    counts = model.dynamics.horizontal_operator.transform.scratch.water_fill_scalings
+    counts = model.dynamics.discretization.transform.scratch.water_fill_scalings
     return isempty(counts) ? zeros(Int, length(water_densities(model))) : Int.(vec(Array(counts)))
 end
 
@@ -274,7 +274,7 @@ function fill_negative_water!(model, T::BatchedSpectralTransform)
 
     grid = model.grid
     arch = grid.architecture
-    op = model.dynamics.horizontal_operator
+    op = model.dynamics.discretization
     neighbours = op.water_fill.neighbours
     densities = water_densities(model)
     ρχ = thermodynamic_density(model.formulation)

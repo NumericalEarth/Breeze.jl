@@ -328,11 +328,11 @@ end
 # Whether the global mass M of a density (its cell masses in `m`) has one clear sign
 dominant_sign(M, m) = abs(M) ≥ compensated_sum(abs.(m)) / 2
 
-spectral_projection!(model, Δt) = spectral_projection!(model, Δt, model.dynamics.horizontal_operator.transform)
+spectral_projection!(model, Δt) = spectral_projection!(model, Δt, model.dynamics.discretization.transform)
 
 # Field by field; the batched transform has its own method
 function spectral_projection!(model, Δt, transform)
-    op = model.dynamics.horizontal_operator
+    op = model.dynamics.discretization
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
