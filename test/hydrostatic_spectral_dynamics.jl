@@ -42,8 +42,8 @@ end
     end
 end
 
-@testset "HydrostaticSpectralDynamics at rest" begin
-    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
+@testset "Spectral HydrostaticDynamics at rest" begin
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
     @test model.dynamics isa HydrostaticDynamics
     @test !isnothing(model.dynamics.discretization)
 
@@ -63,7 +63,7 @@ end
     @test abs(mass() / m₀ - 1) < 1e-12
 end
 
-@testset "HydrostaticSpectralDynamics at rest on a pressure-level grid [$timestepper]" for timestepper in
+@testset "Spectral HydrostaticDynamics at rest on a pressure-level grid [$timestepper]" for timestepper in
         (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
 
     # p = pᵗ + σ (pˢ - pᵗ) with the model top at pᵗ = 200 Pa
@@ -73,7 +73,7 @@ end
     pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
     @test pressure_grid isa PressureLevelGrid
 
-    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, timestepper)
     @test model.dynamics.top_pressure == pᵗ
 
@@ -108,7 +108,7 @@ end
     default = BreezeSpeedyWeatherExt.FAST_CORRECTION[]
     BreezeSpeedyWeatherExt.FAST_CORRECTION[] = correction
     try
-        model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+        model = AtmosphereModel(test_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                                 coriolis = nothing, timestepper = :ExponentialMultirateInfinitesimalStep)
         pᵗ = model.dynamics.top_pressure
         λ = [test_grid.λᶜᶜᵃ[i, 1] for i in 1:N]
@@ -154,7 +154,7 @@ end
 
 # Rung T1a of the moist path: moist air at rest. The water is carried by the spectral flux form with
 # the mass flux of continuity; nothing moves, so nothing may change.
-@testset "Moist HydrostaticSpectralDynamics at rest [$timestepper]" for timestepper in
+@testset "Moist spectral HydrostaticDynamics at rest [$timestepper]" for timestepper in
         (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
 
     BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
@@ -167,7 +167,7 @@ end
     z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
     pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
 
-    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, microphysics, timestepper,
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
 
@@ -230,7 +230,7 @@ end
     default = BreezeSpeedyWeatherExt.WATER_CORRECTION[]
     BreezeSpeedyWeatherExt.WATER_CORRECTION[] = water_correction
     try
-        model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+        model = AtmosphereModel(pressure_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                                 coriolis = nothing, microphysics, timestepper = :ExponentialMultirateInfinitesimalStep,
                                 formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
         dynamics = model.dynamics
@@ -290,7 +290,7 @@ function spectral_test_model(scheme, timestepper; tracers = ())
     microphysics = spectral_test_microphysics(Val(scheme))
     formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent())
     kw = isnothing(microphysics) ? (;) : (; microphysics, formulation)
-    return AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    return AtmosphereModel(pressure_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                            coriolis = nothing, timestepper, tracers, kw...)
 end
 
@@ -408,7 +408,7 @@ end
     σ = collect(σ_faces)
     z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
     pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
-    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, microphysics, timestepper, tracers = (:c, :d, :e),
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
     dynamics = model.dynamics
@@ -467,7 +467,7 @@ function raining_tracer_run(equilibrium, timestepper, Δt, steps)
     σ = collect(σ_faces)
     z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
     pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
-    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, microphysics, timestepper, tracers = (:c, :z),
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
     dynamics = model.dynamics
@@ -544,7 +544,7 @@ function implicit_advection_test_run(; thin, Δt, steps, vertical_advection, equ
     Nσ = length(σ) - 1
     z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
     pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
-    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, microphysics, timestepper = :ExponentialMultirateInfinitesimalStep, tracers = (:c, :d, :e),
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
     dynamics = model.dynamics
@@ -630,7 +630,7 @@ function turbulent_spectral_test_model(timestepper; tracers = (), σ = collect(�
     pᵗ = 200
     z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
     pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
-    return AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    return AtmosphereModel(pressure_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                            coriolis = nothing, timestepper, tracers, closure = TKEBasedTurbulenceClosure(FT),
                            microphysics = spectral_test_microphysics(Val(:mixed_phase_one_moment)),
                            formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
@@ -653,14 +653,14 @@ function total_energy(model)
            sum(interior(dynamics.surface_geopotential) .* pˢ ./ g .* area)
 end
 
-@testset "Turbulence closure of moist HydrostaticSpectralDynamics" begin
+@testset "Turbulence closure of moist spectral HydrostaticDynamics" begin
     model = turbulent_spectral_test_model(:ExponentialMultirateInfinitesimalStep)
     # The closure is the column mixing of the model, and nothing is diffused in the stages
     @test model.closure_fields isa Breeze.HydrostaticMoistTurbulence.MoistTurbulentMixing
     @test isnothing(model.closure)
     @test :ρe in keys(model.tracers)
     # A closure is for the moist core: the mixing needs the water and the enthalpy of the column
-    @test_throws ArgumentError AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    @test_throws ArgumentError AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                                                coriolis = nothing, closure = TKEBasedTurbulenceClosure(FT))
 end
 
@@ -925,7 +925,7 @@ end
     σ_thin = FT[1, 0.85, 0.7, 0.6, 0.5 + 2thin, 0.5 + thin, 0.5, 0.5 - thin, 0.5 - 2thin, 0.4, 0.25, 0.1, 0]
     Nσ = length(σ_thin) - 1
     thin_grid = spectral_column_grid(CPU(), FT; truncation = 31, σ_faces = σ_thin)
-    model = AtmosphereModel(thin_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing,
+    model = AtmosphereModel(thin_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing,
                             timestepper = :ExponentialMultirateInfinitesimalStep, tracers = (:c,))
     dynamics = model.dynamics
     ρ = dynamics.density
@@ -959,7 +959,7 @@ end
 @testset "Mass of a tracer of dry air on the σ grid [$timestepper]" for timestepper in
         (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
 
-    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, timestepper, tracers = (:c, :d))
     ρ = model.dynamics.density
     pˢ = model.dynamics.surface_pressure
@@ -1001,8 +1001,8 @@ end
     z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
     pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
 
-    dry = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
-    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    dry = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, timestepper = :SSPRungeKutta3, microphysics,
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
 
@@ -1147,7 +1147,7 @@ end
     BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
     microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
         cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
-    model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(test_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, timestepper = :SSPRungeKutta3, microphysics,
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
     dynamics = model.dynamics
@@ -1238,7 +1238,7 @@ end
     solver = SecantSolver(FT; abstol = 1e-11, maxiter = 60)
     microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
         cloud_formation = SaturationAdjustment(FT; equilibrium, solver))
-    model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(test_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, timestepper = :SSPRungeKutta3, microphysics,
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
     dynamics = model.dynamics
@@ -1309,7 +1309,7 @@ end
 
 @testset "Neighbours of the columns of the Gaussian grid" begin
     BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
-    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
     neighbours = Array(model.dynamics.discretization.water_fill.neighbours)
     @test neighbours == BreezeSpeedyWeatherExt.ring_neighbours(BreezeSpeedyWeatherExt.speedy_spectral_grid(CPU(), Float64, grid.conformal_mapping, Nz).grid)
     @test size(neighbours, 1) == N
@@ -1339,7 +1339,7 @@ end
     BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
         cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
-    model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(test_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, timestepper = :SSPRungeKutta3, microphysics,
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
     dynamics = model.dynamics
@@ -1564,7 +1564,7 @@ end
         cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
     σ = collect(σ_faces)
     pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z = PressureLevelVerticalDiscretization(200 .* (1 .- σ), σ))
-    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(pressure_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, timestepper = :SSPRungeKutta3, microphysics,
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
     dynamics = model.dynamics
@@ -1628,7 +1628,7 @@ end
     BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(FT;
         cloud_formation = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()))
-    model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(test_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, timestepper = :SSPRungeKutta3, microphysics, tracers = (:c, :d),
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
     dynamics = model.dynamics
@@ -1718,7 +1718,7 @@ end
 # for bit, and the mean of one with mountains and waves stays within the rounding of its columns.
 @testset "The projection of the surface pressure keeps the mass of the atmosphere in Float32" begin
     grid32 = spectral_column_grid(CPU(), Float32; truncation = 31, σ_faces)
-    model = AtmosphereModel(grid32; dynamics = HydrostaticSpectralDynamics(Float32), coriolis = nothing, timestepper = :SSPRungeKutta3)
+    model = AtmosphereModel(grid32; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
     dynamics = model.dynamics
     pˢ = dynamics.surface_pressure
     project!() = Breeze.HydrostaticEquations.project_surface_pressure!(dynamics.discretization, dynamics)
@@ -1751,15 +1751,15 @@ end
     @test τ(127) / 3600 ≈ 1.40 atol = 0.005
     @test τ(255) / 3600 ≈ 0.49 atol = 0.005
     @test τ(126) / τ(63) ≈ 2^-1.5
-    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing, timestepper = :SSPRungeKutta3)
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
     @test model.dynamics.discretization.hyperdiffusion_time_scale ≈ 4 * 3600 * (63 / 31)^1.5
-    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(hyperdiffusion_time_scale = 3600), coriolis = nothing, timestepper = :SSPRungeKutta3)
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(hyperdiffusion_time_scale = 3600), surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
     @test model.dynamics.discretization.hyperdiffusion_time_scale == 3600
 end
 
 @testset "Default time stepper of the spectral dynamics" begin
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
-    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing)
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing)
     @test model.timestepper isa ext.ExponentialMultirateInfinitesimalStep
     @test ext.VERTICAL_ADVECTION[] === :implicit_explicit
     set!(model; θ = 300)
@@ -1767,7 +1767,7 @@ end
     @test all(isfinite, interior(model.dynamics.surface_pressure))
     @test maximum(abs, interior(model.velocities.u)) < 1e-6
     # The time steppers of Breeze stay available by name
-    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing, timestepper = :SSPRungeKutta3)
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
     @test model.timestepper isa Breeze.TimeSteppers.SSPRungeKutta3
 end
 
@@ -1776,7 +1776,7 @@ end
 # methods come with their advection type and their time stepper.
 @testset "Transport scheme of the time stepper [$timestepper]" for timestepper in (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
-    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing, timestepper)
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing, timestepper)
     eulerian = ext.EulerianSpectralTransport()
     semilagrangian = ext.SemiLagrangianTransport()
     @test ext.spectral_transport(model.advection.momentum) === eulerian
@@ -1793,7 +1793,7 @@ end
 end
 
 @testset "set! takes geographic velocities on the column grid" begin
-    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing, timestepper = :SSPRungeKutta3)
     φ = [grid.φᶜᶜᵃ[i, 1] for i in 1:N]
     u₀ = [20 * cosd(φ[i]) for i in 1:N, j in 1:1, k in 1:Nz]
     v₀ = [5 * sind(2φ[i]) for i in 1:N, j in 1:1, k in 1:Nz]
@@ -1804,18 +1804,36 @@ end
     @test !any(isnan, interior(model.velocities.u)) && !any(isnan, interior(model.velocities.v))
 end
 
-@testset "HydrostaticSpectralDynamics needs the column grid" begin
+@testset "SpectralTransform needs the column grid" begin
     rectilinear = RectilinearGrid(CPU(), FT; size = (4, 4, 4), extent = (1, 1, 1))
-    @test_throws ArgumentError AtmosphereModel(rectilinear; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing)
+    @test_throws ArgumentError AtmosphereModel(rectilinear; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing)
 end
 
-@testset "A Float32 HydrostaticSpectralDynamics model is built in Float32" begin
+@testset "The discretization of HydrostaticDynamics on the column grid" begin
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    @test SpectralTransform() isa SpectralTransform
+    @test SpectralTransform(hyperdiffusion_time_scale = 3600, hyperdiffusion_order = 3).hyperdiffusion_order == 3
+    @test_throws ArgumentError SpectralTransform(hyperdiffusion_order = 0)
+    @test summary(SpectralTransform()) == "SpectralTransform"
+
+    # Without a discretization the dynamics is spectral on the column grid, with the defaults of SpectralTransform()
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(surface_pressure = 1e5), coriolis = nothing)
+    @test model.dynamics.discretization isa ext.SpectralHorizontalOperator
+    @test model.dynamics.discretization.hyperdiffusion_order == 2
+    @test model.timestepper isa ext.ExponentialMultirateInfinitesimalStep
+
+    # and finite volumes on every other grid
+    rectilinear = RectilinearGrid(CPU(), FT; size = (4, 4, 4), extent = (1e5, 1e5, 1))
+    @test Breeze.HydrostaticEquations.default_discretization(rectilinear) === FiniteVolume()
+end
+
+@testset "A Float32 spectral HydrostaticDynamics model is built in Float32" begin
     default = Oceananigans.defaults.FloatType
     Oceananigans.defaults.FloatType = Float64
     try
         grid32 = spectral_column_grid(CPU(), Float32; truncation = 31, σ_faces)
         for timestepper in (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
-            model = AtmosphereModel(grid32; dynamics = HydrostaticSpectralDynamics(), coriolis = nothing,
+            model = AtmosphereModel(grid32; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing,
                                     forcing = held_suarez_forcings(), timestepper)
             @test all(f -> eltype(f) == Float32, values(Oceananigans.fields(model)))
             @test all(scheme -> eltype(scheme) == Float32, values(model.advection))
@@ -1840,7 +1858,7 @@ end
 # The stages of the MIS3C-exponential step do not check the state: the update that ends the step does, and
 # the time stepper checks again after a step that has thrown
 @testset "MIS3C-exponential state validation" begin
-    model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                             coriolis = nothing, timestepper = :ExponentialMultirateInfinitesimalStep)
     set!(model; θ = 300)
     validates_state = Breeze.HydrostaticEquations.validates_state
@@ -1955,7 +1973,7 @@ end
         small_grid = z_or_σ isa PressureLevelVerticalDiscretization ?
             spectral_column_grid(CPU(), Float64; truncation = 21, z = z_or_σ) :
             spectral_column_grid(CPU(), Float64; truncation = 21, σ_faces = z_or_σ)
-        model = AtmosphereModel(small_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
+        model = AtmosphereModel(small_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                                 coriolis = nothing, forcing = held_suarez_forcings(Float64), timestepper,
                                 tracers = (:c, :d))
         M = size(small_grid, 1)
@@ -2021,7 +2039,7 @@ end
         microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(Float64;
             cloud_formation = SaturationAdjustment(Float64; equilibrium = WarmPhaseEquilibrium()))
         small_grid = spectral_column_grid(CPU(), Float64; truncation = 21, z)
-        model = AtmosphereModel(small_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
+        model = AtmosphereModel(small_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                                 coriolis = nothing, microphysics, timestepper, tracers,
                                 formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()))
         M = size(small_grid, 1)

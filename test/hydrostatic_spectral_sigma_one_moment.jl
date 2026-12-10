@@ -10,7 +10,7 @@ using SpeedyWeather: SpeedyWeather
 using CloudMicrophysics: CloudMicrophysics
 using Test
 
-# The mixed-phase one-moment scheme on the native σ grid of HydrostaticSpectralDynamics. The σ grid's vertical
+# The mixed-phase one-moment scheme on the native σ grid of HydrostaticDynamics(discretization = SpectralTransform()). The σ grid's vertical
 # coordinate is a label and its densities are masses per unit area and unit label; the scheme evaluates its
 # rates and fall speeds at the density of the air, ρᵐ = p / (Rᵐ T), and its condensate falls through the
 # physical depth of every layer, Δp / (g ρᵐ) = ρ Δσ / ρᵐ.
@@ -34,7 +34,7 @@ mixed_phase_one_moment() =
 
 function sigma_one_moment_model(column_grid = grid; timestepper = :ExponentialMultirateInfinitesimalStep, tracers = ())
     formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent())
-    return AtmosphereModel(column_grid; dynamics = HydrostaticSpectralDynamics(surface_pressure = 1e5),
+    return AtmosphereModel(column_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
                            coriolis = nothing, microphysics = mixed_phase_one_moment(), formulation, timestepper, tracers)
 end
 

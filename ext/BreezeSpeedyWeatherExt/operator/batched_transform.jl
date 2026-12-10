@@ -88,7 +88,7 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
         throw(ArgumentError("The Fourier stage must be :auto, :dft or :fft, got :$fourier_stage"))
 
     spectral_grid = speedy_spectral_grid(CPU(), Float64, columns, 1)
-    S = SpectralTransform(spectral_grid)
+    S = SpeedyTransforms.SpectralTransform(spectral_grid)
 
     nlat_half = S.grid.nlat_half
     nlat = S.nlat

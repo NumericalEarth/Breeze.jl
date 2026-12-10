@@ -35,16 +35,23 @@ function spectral_transform(spectral_grid, kind::Symbol, arch, grid)
     kind === :batched && return BatchedSpectralTransform(arch, eltype(grid), grid.conformal_mapping,
                                                          batched_transform_columns(size(grid, 3)); radius = grid.radius)
     kind === :matrix && return SpeedyWeather.MatrixSpectralTransform(spectral_grid)
-    kind === :fft && return SpectralTransform(spectral_grid)
+    kind === :fft && return SpeedyTransforms.SpectralTransform(spectral_grid)
     throw(ArgumentError("SPECTRAL_TRANSFORM must be :batched, :fft or :matrix, got :$kind"))
 end
 
 # The default of `hyperdiffusion_time_scale` (the docstring is with the function, in `HydrostaticEquations`)
 HydrostaticEquations.default_hyperdiffusion_time_scale(truncation) = 4 * 3600 * (63 / truncation)^1.5
 
-function HydrostaticEquations.materialize_discretization(discretization::SpectralHorizontalDiscretization, grid, dynamics)
-    grid isa OrthogonalSphericalShellGrid && grid.conformal_mapping isa SpectralColumns ||
-        throw(ArgumentError("HydrostaticSpectralDynamics needs the grid of `spectral_column_grid`."))
+# The grid of `spectral_column_grid`
+is_spectral_column_grid(grid) = grid isa OrthogonalSphericalShellGrid && grid.conformal_mapping isa SpectralColumns
+
+# `HydrostaticDynamics` without a discretization is spectral on the grid of `spectral_column_grid`
+HydrostaticEquations.default_discretization(grid::OrthogonalSphericalShellGrid) =
+    is_spectral_column_grid(grid) ? SpectralTransform() : FiniteVolume()
+
+function HydrostaticEquations.materialize_discretization(discretization::SpectralTransform, grid, dynamics)
+    is_spectral_column_grid(grid) ||
+        throw(ArgumentError("HydrostaticDynamics(discretization = SpectralTransform()) needs the grid of `spectral_column_grid`."))
 
     arch = architecture(grid)
     FT = eltype(grid)

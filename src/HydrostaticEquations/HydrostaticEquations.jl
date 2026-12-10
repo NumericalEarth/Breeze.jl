@@ -37,7 +37,7 @@ export
     FiniteVolume,
     HydrostaticDynamics,
     HydrostaticModel,
-    HydrostaticSpectralDynamics
+    SpectralTransform
 
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index

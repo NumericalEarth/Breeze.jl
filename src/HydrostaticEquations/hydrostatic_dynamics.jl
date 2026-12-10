@@ -147,9 +147,10 @@ Keyword arguments
   [`physical_height_grid`](@ref Breeze.HydrostaticEquations.physical_height_grid), for kernel
   functions written for a height coordinate. The dynamics does not read it. Default `false`.
 - `discretization`: the horizontal discretization, [`FiniteVolume`](@ref Breeze.HydrostaticEquations.FiniteVolume)`()`
-  (finite volumes on the grid) or `SpectralTransform()` (spherical harmonic transforms on the columns of
-  a Gaussian grid). Default: `nothing`, which takes the discretization of the grid: `FiniteVolume()`
-  on every grid but the grid of `spectral_column_grid`.
+  (finite volumes on the grid) or [`SpectralTransform`](@ref Breeze.HydrostaticEquations.SpectralTransform)`()`
+  (spherical harmonic transforms on the columns of a Gaussian grid). Default: `nothing`, which takes the
+  discretization of the grid: `SpectralTransform()` on the grid of `spectral_column_grid` and
+  `FiniteVolume()` on every other grid.
 - `pressure_gradient_reference`: `nothing` (default) or a reference atmosphere such as
   [`StandardAtmosphereReference`](@ref Breeze.HydrostaticEquations.StandardAtmosphereReference)
   whose pressure-gradient force, zero in the continuous equations, is subtracted from the discrete

@@ -1,7 +1,7 @@
 module BreezeSpeedyWeatherExt
 
 #####
-##### The spectral horizontal operator of HydrostaticSpectralDynamics
+##### The spectral horizontal operator of HydrostaticDynamics(discretization = SpectralTransform())
 #####
 ##### The model is Breeze's: an `AtmosphereModel` with `HydrostaticDynamics`, its prognostic fields,
 ##### column diagnostics, physics and time stepper. The grid is the list of the columns of a
@@ -24,7 +24,7 @@ module BreezeSpeedyWeatherExt
 
 using Breeze: Breeze
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
-using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, SpectralHorizontalDiscretization,
+using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, SpectralTransform, FiniteVolume,
                                    validate_dry_state, _compute_geopotential!, compute_reference_geopotential!,
                                    rediagnose_layer_density!, fill_scalar_halos!, compute_hydrostatic_heights!,
                                    step_vertical_diffusion!,
@@ -56,7 +56,7 @@ using Oceananigans.Operators: Δzᶜᶜᶜ
 using Oceananigans.Utils: launch!
 
 using SpeedyWeather: SpeedyWeather, SpectralGrid, FullGaussianGrid, OctahedralGaussianGrid
-using SpeedyWeather.SpeedyTransforms: SpectralTransform, transform!, curl!, divergence!, ∇!, UV_from_vordiv!
+using SpeedyWeather.SpeedyTransforms: SpeedyTransforms, transform!, curl!, divergence!, ∇!, UV_from_vordiv!
 using SpeedyWeather.RingGrids: RingGrids
 
 using Adapt: Adapt

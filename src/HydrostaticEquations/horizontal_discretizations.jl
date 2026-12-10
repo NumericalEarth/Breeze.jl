@@ -12,7 +12,7 @@ $(TYPEDEF)
 The finite-volume horizontal discretization of [`HydrostaticDynamics`](@ref): the fluxes, the
 vorticity and the gradients along the coordinate surfaces are those of the cells and faces of
 the grid. It is the discretization of `HydrostaticDynamics` on every grid but the grid of
-`spectral_column_grid`.
+`spectral_column_grid`, whose is [`SpectralTransform`](@ref).
 """
 struct FiniteVolume{S}
     substeps :: S   # inner solver of the gravity-wave substeps, or nothing
