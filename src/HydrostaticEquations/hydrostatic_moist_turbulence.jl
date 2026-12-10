@@ -40,7 +40,6 @@ using Oceananigans.TimeSteppers: update_state!, time_discretization
 using Oceananigans.TurbulenceClosures: TurbulenceClosures as OceanTurbulenceClosures,
                                        VerticallyImplicitTimeDiscretization, build_closure_fields
 using Oceananigans.TurbulenceClosures.TKEBasedVerticalDiffusivities: ℑbzᵃᵃᶜ
-using Oceananigans.TurbulenceClosures: shear_production
 using Oceananigans.Utils: KernelParameters, launch!, @apply_regionally
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModelBuoyancy, specific_prognostic_moisture, dynamics_thermodynamic_fields,
@@ -1280,10 +1279,11 @@ cloud and the coupling of the cloud to radiation and microphysics are not solved
 
 The surface fluxes are those of `mixing.surface_fluxes`, zero unless set.
 """
-struct ColumnClosureFields{M, L, W}
+struct ColumnClosureFields{M, L, W, T}
     mixing :: M
     ledger_start :: L  # the ledger of the mixing at the start of the solves of a stage
     ledger_weight :: W # the weight of the solves of the stage in the step (`closure_stage_weight!`)
+    trial_velocities :: T # the velocities of the trial momentum solve that gives the shear production
 end
 
 @regional ColumnClosureFields
@@ -1322,7 +1322,10 @@ function AtmosphereModels.build_dynamics_closure_fields(dynamics::MoistHydrostat
 end
 
 function ColumnClosureFields(mixing::MoistTurbulentMixing, grid)
-    return ColumnClosureFields(mixing, turbulence_ledger(grid), Ref(one(eltype(grid))))
+    trial_velocities = (x_velocity = XFaceField(grid), x_velocity★ = XFaceField(grid),
+                        y_velocity = YFaceField(grid), y_velocity★ = YFaceField(grid))
+    return ColumnClosureFields(mixing, turbulence_ledger(grid), Ref(one(eltype(grid))),
+                               trial_velocities)
 end
 
 # The time stepper solves the closure in every stage, and the change of a stage reaches the end of the step with a
@@ -1362,8 +1365,9 @@ HydrostaticEquations.validate_hydrostatic_closure(::ImplicitTKEClosure, ::Column
 #
 # 1. before the solve of `ρe`: the state of the explicit update of the stage, the surface fluxes,
 #    the heights, and the closure's fields in those heights (`prepare_column_closure!`);
-# 2. the solve of `ρe`, with the production of the start of the stage explicit and the sinks
-#    implicit, as the closure has them (`_step_turbulent_kinetic_energy_first!`);
+# 2. the solve of `ρe`, with the shear production the kinetic energy that a trial of the momentum
+#    solve removes (`launch_trial_velocity_mixing!`), the buoyancy source explicit and the sinks
+#    implicit (`_step_turbulent_kinetic_energy_first!`);
 # 3. after it, the mixing length, the diffusivities and the conductances again,
 #    at the solved turbulent kinetic energy;
 # 4. the water that does not fall, with the vapor of the ground, then the velocities, with the
@@ -1435,7 +1439,13 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
     Δt = convert(eltype(model.grid), Δt)
     prognostic = Oceananigans.prognostic_fields(model)
 
-    TKE_NAME ∈ names && @apply_regionally launch_turbulent_kinetic_energy_first!(mixing, model, Δt)
+    if TKE_NAME ∈ names
+        trial = fields.trial_velocities
+        @apply_regionally launch_trial_velocity_mixing!(trial, mixing, model, Δt, :u ∈ names)
+        fill_halo_regions!((trial.x_velocity, trial.y_velocity))
+        fill_halo_regions!((trial.x_velocity★, trial.y_velocity★))
+        @apply_regionally launch_turbulent_kinetic_energy_first!(mixing, trial, model, Δt)
+    end
 
     if any(name -> prognostic[name] === model.moisture_density, names)
         @apply_regionally launch_water_mixing!(mixing, model, Δt)
@@ -1471,18 +1481,53 @@ end
 mixed_tracer(model, name, field) =
     !(name ∈ (:u, :v, :w, TKE_NAME, thermodynamic_density_name(model.formulation)) || field === model.moisture_density)
 
+# The trial of the momentum solve of the stage, on copies of the velocities: the stress of the ground
+# and the backward Euler step of `launch_velocity_mixing!`, with the conductances of the start of
+# the stage and the mass of the layers before the water is mixed. The kinetic energy it removes is
+# the shear production of the turbulent kinetic energy (`_step_turbulent_kinetic_energy_first!`):
+# an explicit Kᵘ S² would book up to (1 + r)², r = Δt Kᵘ / Δz², more than the solve removes where
+# the column is stiff (the lowest interface, whose jump the stress of the ground makes every step).
+# Without the velocities in the solves of the stage the copies are left as they are: no production.
+function launch_trial_velocity_mixing!(trial, mixing, model, Δt, mixes_velocities)
+    grid = model.grid
+    arch = grid.architecture
+    scratch = mixing.scratch
+    fluxes = mixing.surface_fluxes
+    u, v, _ = model.velocities
+    ρᵗ = model.dynamics.density
+    C = scratch.conductances.momentum
+    γ = scratch.eliminated_diagonal
+
+    parent(trial.x_velocity) .= parent(u)
+    parent(trial.y_velocity) .= parent(v)
+    parent(trial.x_velocity★) .= parent(u)
+    parent(trial.y_velocity★) .= parent(v)
+
+    if mixes_velocities
+        launch!(arch, grid, :xy, _apply_surface_stress!, trial.x_velocity, trial.x_velocity★, grid, ρᵗ, fluxes.x_stress, Δt, ℑxᶠᵃᵃ)
+        launch!(arch, grid, :xy, _apply_surface_stress!, trial.y_velocity, trial.y_velocity★, grid, ρᵗ, fluxes.y_stress, Δt, ℑyᵃᶠᵃ)
+        launch!(arch, grid, :xy, _diffuse_velocity!, trial.x_velocity, γ, grid, ρᵗ, C, Δt, ℑxᶠᵃᵃ)
+        launch!(arch, grid, :xy, _diffuse_velocity!, trial.y_velocity, γ, grid, ρᵗ, C, Δt, ℑyᵃᶠᵃ)
+    end
+
+    return nothing
+end
+
 # One backward Euler step of e per unit total mass, first in the stage, with the mass of the
 # layers before the water is mixed:
 #
-#   μ (e⁺ - eⁿ) = Δt [Cᵉ⁺ (e⁺[k+1] - e⁺[k]) - Cᵉ⁻ (e⁺[k] - e⁺[k-1])] + Δt μ (Kᵘ S² + B⁺ + Lᵉ e⁺) ,
+#   μ (e⁺ - eⁿ) = Δt [Cᵉ⁺ (e⁺[k+1] - e⁺[k]) - Cᵉ⁻ (e⁺[k] - e⁺[k-1])] + 𝒫 + Δt μ (B⁺ + Lᵉ e⁺) ,
 #
-# the shear production Kᵘ S² of the closure in the heights of the column, rather than the kinetic
-# energy the mixing of the velocities removes, which is not known yet. `heating` starts with minus
-# what the turbulent kinetic energy takes from the shear and from buoyancy, plus what its sinks
-# return. The buoyancy flux of an unstable face is that of the backward Euler step, as in
+# 𝒫 the kinetic energy that the trial momentum solve (`launch_trial_velocity_mixing!`, from u★ to
+# u⁺) removes from the layer, as `_step_turbulent_kinetic_energy!` of `moist_turbulent_mixing_step!`
+# takes it from the momentum solve. The heat of the velocity mixing (`_heat_by_mixed_velocities!`)
+# is then what the real solve removes less 𝒫: zero but for the change of the conductances after
+# this solve and of the mass of the layers by the water. `heating` starts with minus what the
+# turbulent kinetic energy takes from the shear and from buoyancy, plus what its sinks return.
+# The buoyancy flux of an unstable face is that of the backward Euler step, as in
 # `_step_turbulent_kinetic_energy!` (`released_buoyancy_productionᶜᶜᶠ`).
-@kernel function _step_turbulent_kinetic_energy_first!(ρe, e, μ′, γ, heating, ledger, grid, physical_grid, ρᵗ, Cᵉ, Lᵉ,
-                                                       Kᵘ, Kᶜ, N², Δhᶠ, u, v, Δt)
+@kernel function _step_turbulent_kinetic_energy_first!(ρe, e, μ′, γ, heating, ledger, grid, ρᵗ, Cᵉ, Cᵘ, Lᵉ,
+                                                       Kᶜ, N², Δhᶠ, u⁺, u★, v⁺, v★, Δt)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
@@ -1492,7 +1537,8 @@ mixed_tracer(model, name, field) =
 
     @inbounds for k in 1:Nz
         μ = ρᵗ[i, j, k] * Δzᶜᶜᶜ(i, j, k, grid)
-        𝒫 = Δt * μ * shear_production(i, j, k, physical_grid, Kᵘ, u, u, v, v)
+        𝒫 = (from_x_faces(i, j, k, grid, x_velocity_dissipation, u⁺, u★, ρᵗ, Cᵘ, Δt) +
+             from_y_faces(i, j, k, grid, y_velocity_dissipation, v⁺, v★, ρᵗ, Cᵘ, Δt))
         B = ℑbzᵃᵃᶜ(i, j, k, grid, released_buoyancy_productionᶜᶜᶠ, Kᶜ, N², Δhᶠ, Δt)
         ℬ = Δt * μ * max(0, B)
 
@@ -1523,13 +1569,11 @@ mixed_tracer(model, name, field) =
     end
 end
 
-function launch_turbulent_kinetic_energy_first!(mixing, model, Δt)
+function launch_turbulent_kinetic_energy_first!(mixing, trial, model, Δt)
     grid = model.grid
     scratch = mixing.scratch
     closure_fields = mixing.closure_fields
     ledger = mixing.ledger
-    u, v, _ = model.velocities
-    physical_grid = closure_height_grid(grid, mixing.heights, model.dynamics.height_coordinate)
     conversions = (shear_production = ledger.shear_production,
                    buoyancy_source = ledger.buoyancy_source,
                    turbulent_kinetic_energy_sinks = ledger.turbulent_kinetic_energy_sinks,
@@ -1537,9 +1581,9 @@ function launch_turbulent_kinetic_energy_first!(mixing, model, Δt)
 
     launch!(grid.architecture, grid, :xy, _step_turbulent_kinetic_energy_first!,
             model.tracers[TKE_NAME], scratch.specific_turbulent_kinetic_energy, scratch.implicit_mass,
-            scratch.eliminated_diagonal, scratch.heating, conversions, grid, physical_grid, model.dynamics.density,
-            scratch.conductances.energy, closure_fields.Lᵉ, closure_fields.Kᵘ, closure_fields.Kᶜ, closure_fields.N²,
-            mixing.heights.interface_spacing, u, v, Δt)
+            scratch.eliminated_diagonal, scratch.heating, conversions, grid, model.dynamics.density,
+            scratch.conductances.energy, scratch.conductances.momentum, closure_fields.Lᵉ, closure_fields.Kᶜ, closure_fields.N²,
+            interface_spacing(mixing, model), trial.x_velocity, trial.x_velocity★, trial.y_velocity, trial.y_velocity★, Δt)
 
     return nothing
 end
