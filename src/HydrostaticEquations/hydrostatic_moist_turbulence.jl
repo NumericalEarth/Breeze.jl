@@ -1441,7 +1441,7 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
 
     if TKE_NAME ∈ names
         trial = fields.trial_velocities
-        @apply_regionally launch_trial_velocity_mixing!(trial, mixing, model, Δt, :u ∈ names)
+        @apply_regionally launch_trial_velocity_mixing!(trial, mixing, model, Δt)
         fill_halo_regions!((trial.x_velocity, trial.y_velocity))
         fill_halo_regions!((trial.x_velocity★, trial.y_velocity★))
         @apply_regionally launch_turbulent_kinetic_energy_first!(mixing, trial, model, Δt)
@@ -1487,8 +1487,10 @@ mixed_tracer(model, name, field) =
 # the shear production of the turbulent kinetic energy (`_step_turbulent_kinetic_energy_first!`):
 # an explicit Kᵘ S² would book up to (1 + r)², r = Δt Kᵘ / Δz², more than the solve removes where
 # the column is stiff (the lowest interface, whose jump the stress of the ground makes every step).
-# Without the velocities in the solves of the stage the copies are left as they are: no production.
-function launch_trial_velocity_mixing!(trial, mixing, model, Δt, mixes_velocities)
+# `implicit_solves_with_closure_hooks!` solves the turbulent kinetic energy alone, first, and the
+# velocities after it in the same stage, so the trial always runs (with u⁺ = u★ = u it would book the
+# explicit Δt C δu² again).
+function launch_trial_velocity_mixing!(trial, mixing, model, Δt)
     grid = model.grid
     arch = grid.architecture
     scratch = mixing.scratch
@@ -1500,15 +1502,11 @@ function launch_trial_velocity_mixing!(trial, mixing, model, Δt, mixes_velociti
 
     parent(trial.x_velocity) .= parent(u)
     parent(trial.y_velocity) .= parent(v)
-    parent(trial.x_velocity★) .= parent(u)
-    parent(trial.y_velocity★) .= parent(v)
 
-    if mixes_velocities
-        launch!(arch, grid, :xy, _apply_surface_stress!, trial.x_velocity, trial.x_velocity★, grid, ρᵗ, fluxes.x_stress, Δt, ℑxᶠᵃᵃ)
-        launch!(arch, grid, :xy, _apply_surface_stress!, trial.y_velocity, trial.y_velocity★, grid, ρᵗ, fluxes.y_stress, Δt, ℑyᵃᶠᵃ)
-        launch!(arch, grid, :xy, _diffuse_velocity!, trial.x_velocity, γ, grid, ρᵗ, C, Δt, ℑxᶠᵃᵃ)
-        launch!(arch, grid, :xy, _diffuse_velocity!, trial.y_velocity, γ, grid, ρᵗ, C, Δt, ℑyᵃᶠᵃ)
-    end
+    launch!(arch, grid, :xy, _apply_surface_stress!, trial.x_velocity, trial.x_velocity★, grid, ρᵗ, fluxes.x_stress, Δt, ℑxᶠᵃᵃ)
+    launch!(arch, grid, :xy, _apply_surface_stress!, trial.y_velocity, trial.y_velocity★, grid, ρᵗ, fluxes.y_stress, Δt, ℑyᵃᶠᵃ)
+    launch!(arch, grid, :xy, _diffuse_velocity!, trial.x_velocity, γ, grid, ρᵗ, C, Δt, ℑxᶠᵃᵃ)
+    launch!(arch, grid, :xy, _diffuse_velocity!, trial.y_velocity, γ, grid, ρᵗ, C, Δt, ℑyᵃᶠᵃ)
 
     return nothing
 end
