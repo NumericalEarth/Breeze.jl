@@ -429,10 +429,7 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     water = projected_water_densities(model)
     m = view(T.scratch.derivatives, :, 2Nz+2:3Nz+1)
     r = view(T.scratch.derivatives, :, 3Nz+2:4Nz+1)
-    M₀ = map(ρc -> global_mass!(m, r, grid, ρc, water, dynamics, g), dry_air_densities)
-    skip = map(ρc -> (global_mass!(m, r, grid, ρc, water, dynamics, g); uniform_ratio(r)), dry_air_densities)
-    dominant = map((ρc, M) -> (global_mass!(m, r, grid, ρc, water, dynamics, g); dominant_sign(M, m)),
-                   dry_air_densities, M₀)
+    before = isempty(dry_air_densities) ? nothing : global_mass_fixer_before(grid, dry_air_densities, m, r, water, dynamics, g)
 
     # The mean of the surface pressure, which the projection keeps
     p̄ = projection_surface_mean(pˢ)
@@ -474,7 +471,7 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     else
         follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
         keep_layer_masses!(grid, water, dynamics, pˢ⁻)
-        restore_global_masses!(m, r, grid, dry_air_densities, M₀, skip, dominant, water, dynamics, g)
+        restore_global_masses!(m, r, grid, dry_air_densities, before, water, dynamics, g)
     end
 
     return nothing

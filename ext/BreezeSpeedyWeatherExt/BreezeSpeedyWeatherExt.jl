@@ -106,6 +106,7 @@ include("transport/semilagrangian_transport.jl")
 
 # The end of the step
 include("end_of_step/projection.jl")
+include("end_of_step/fused_mass_fixer.jl")
 include("end_of_step/water_fill.jl")
 include("end_of_step/batched_water_fill.jl")
 

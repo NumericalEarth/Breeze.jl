@@ -367,10 +367,7 @@ function spectral_projection!(model, Δt, transform)
     (isempty(mass_densities) && !buoyancy) || (pˢ⁻ .= surface(pˢ))
     # G.U and G.V are free until the velocities: the cell masses of the global sums
     m, r = grid_data(G.U), grid_data(G.V)
-    M₀ = map(ρc -> global_mass!(m, r, grid, ρc, water, dynamics, g), dry_air_densities)
-    skip = map(ρc -> (global_mass!(m, r, grid, ρc, water, dynamics, g); uniform_ratio(r)), dry_air_densities)
-    dominant = map((ρc, M) -> (global_mass!(m, r, grid, ρc, water, dynamics, g); dominant_sign(M, m)),
-                   dry_air_densities, M₀)
+    before = isempty(dry_air_densities) ? nothing : global_mass_fixer_before(grid, dry_air_densities, m, r, water, dynamics, g)
     HydrostaticEquations.project_surface_pressure!(op, dynamics)
     if isempty(dry_air_densities)
         isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
@@ -378,7 +375,7 @@ function spectral_projection!(model, Δt, transform)
         # What the dry air carries first: it reads the water before the water is scaled
         follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
         keep_layer_masses!(grid, water, dynamics, pˢ⁻)
-        restore_global_masses!(m, r, grid, dry_air_densities, M₀, skip, dominant, water, dynamics, g)
+        restore_global_masses!(m, r, grid, dry_air_densities, before, water, dynamics, g)
     end
 
     if buoyancy
