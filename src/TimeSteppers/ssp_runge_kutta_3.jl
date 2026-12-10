@@ -19,7 +19,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, compute_pressu
                                 thermodynamic_density_name, implicit_dynamics_step!,
                                 closure_before_stage_combination!, closure_before_implicit_solve!,
                                 closure_before_thermodynamic_solve!, closure_after_implicit_solves!,
-                                closure_after_first_solves!, stage_implicit_solves!
+                                closure_after_first_solves!, stage_implicit_solves!, closure_stage_weight!
 
 using Oceananigans.Fields: Field
 using Oceananigans.Utils: launch!, time_difference_in_seconds, KernelParameters
@@ -187,6 +187,9 @@ function launch_ssp_rk3_substep!(model, Δt, α)
     # its content moves with it, from the state the solves produced, before the solve of the thermodynamic variable,
     # so that the moved content takes the same transport and diffusion as the rest of the field (see
     # `implicit_sedimentation_step!`).
+    # The solves of a stage reach the end of the step multiplied by the coefficients α of the later stages
+    ts = model.timestepper
+    closure_stage_weight!(model.closure_fields, α == ts.α¹ ? ts.α² * ts.α³ : α == ts.α² ? ts.α³ : one(α))
     solve!(names) = stage_implicit_solves!(model.closure_fields, model, names, α * Δt)
     solved(name) = !skip_vertical_diffusion(model, name)
     sediment!() = isnothing(model.timestepper.implicit_solver) || implicit_sedimentation_step!(model, α * Δt, model.velocities)

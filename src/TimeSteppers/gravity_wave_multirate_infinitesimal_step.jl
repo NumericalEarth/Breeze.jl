@@ -351,6 +351,19 @@ function HydrostaticEquations.stage_tendency_weights(ts::GravityWaveMultirateInf
     return b[stages, :]
 end
 
+# The weight vᵢ of the increment ΔYᵢ of stage `i` in ΔYₛ, the increment of the step, by the recursion of the increments
+# ΔYₖ = Σₗ (αₖₗ + γₖₗ) ΔYₗ + ...: vₛ = 1 and vₗ = Σₖ (αₖₗ + γₖₗ) vₖ over the later stages k that read ΔYₗ
+function stage_increment_weights(ts::GravityWaveMultirateInfinitesimalStep)
+    (; α, γ) = ts.tableau
+    stages = number_of_stages(ts.tableau)
+    v = zeros(eltype(α), stages)
+    v[stages] = 1
+    for k in stages:-1:2, l in increment_stages(ts.storage, k)
+        v[l] += (α[k, l] + γ[k, l]) * v[k]
+    end
+    return v
+end
+
 # The substeps advance ρθ as an increment per unit volume (`set_substepped_scalar_sum!`)
 HydrostaticEquations.substepped_potential_temperature(::GravityWaveMultirateInfinitesimalStep) = true
 
@@ -610,6 +623,7 @@ function closure_solves_of_stage!(timestepper::GravityWaveMultirateInfinitesimal
     ΔYᵢ = stage_increment(timestepper, i)
 
     add_stage_values!(ΔYᵢ, model, -1)
+    AtmosphereModels.closure_stage_weight!(model.closure_fields, stage_increment_weights(timestepper)[i])
 
     solve!(names) = stage_implicit_solves!(model.closure_fields, model, names, Δtᵢ)
     solved(name) = !skip_vertical_diffusion(model, name)
