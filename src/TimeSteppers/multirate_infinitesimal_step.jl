@@ -327,9 +327,9 @@ residuals_share_perturbation_storage(grid, ::TerrainCompressibleDynamics) = fals
 
 # The residual field of prognostic `name`, or `nothing` for a field that carries none: the moisture,
 # microphysical and tracer fields, and every field of a tableau that recombines no increments.
-stage_residual(::Nothing, model, name) = nothing
+@inline stage_residual(::Nothing, model, name) = nothing
 
-function stage_residual(residual, model, name)
+@inline function stage_residual(residual, model, name)
     name === :ρᵈ && return residual.ρ
     name === thermodynamic_density_name(model.formulation) && return residual.ρᵡ
     return get(residual, name, nothing)
@@ -343,7 +343,8 @@ function CompressibleEquations.start_state_residual(ts::MultirateInfinitesimalSt
     θ_name = thermodynamic_density_name(model.formulation)
     names = (:ρᵈ, θ_name, :ρu, :ρv, :ρw)
 
-    residuals = map(names) do name
+    residuals = map(map(Val, names)) do name_val
+        name = unval(name_val)
         (; offset, weight, state_weight) = stage_offset(ts, model, name)
         recovered = iszero(state_weight) ? nothing : stage_residual(ts.residual, model, name)
         StartStateResidual(ts.Uⁿ[name], offset, weight, recovered, state_weight)
@@ -394,11 +395,11 @@ fast_tendency_storage(::AccumulatorStorage, ::PostLoopScalarTendencies, grid, pr
 
 # Where the slow tendency of post-loop scalar `name` is between stages: in fields kept for that,
 # or, where there are none, in the scratch of its fast tendency (see `multirate_scalar_tendency_timing`).
-previous_scalar_tendency(ts::MultirateInfinitesimalStep, name) =
+@inline previous_scalar_tendency(ts::MultirateInfinitesimalStep, name) =
     previous_scalar_tendency(ts.scalar_tendencies.previous_tendencies, ts, name)
 
-previous_scalar_tendency(::Nothing, ts, name) = fast_tendency_scratch(ts, name)
-previous_scalar_tendency(previous_tendencies, ts, name) = previous_tendencies[name]
+@inline previous_scalar_tendency(::Nothing, ts, name) = fast_tendency_scratch(ts, name)
+@inline previous_scalar_tendency(previous_tendencies, ts, name) = previous_tendencies[name]
 
 # When the scalar tendencies are built. Built after the loop, those of the moisture and condensate
 # densities are kept until the next stage's loop, whose pressure they predict (see
@@ -416,10 +417,10 @@ multirate_scalar_tendency_timing(::TwoRegisterStorage, post_loop_scalar_tendenci
 
 # The scratch for the fast part of `name`'s tendency: its own field, or the one the substepper
 # shares between two loops (see `fast_tendency_storage`).
-fast_tendency_scratch(ts::MultirateInfinitesimalStep, name) = fast_tendency_scratch(ts.fast_tendency, ts.substepper, name)
-fast_tendency_scratch(scratch::NamedTuple, substepper, name) = get(scratch, name, substepper.stage_end_moisture_content)
-fast_tendency_scratch(::Nothing, substepper, name) = nothing
-fast_tendency_scratch(scratch, substepper, name) = scratch
+@inline fast_tendency_scratch(ts::MultirateInfinitesimalStep, name) = fast_tendency_scratch(ts.fast_tendency, ts.substepper, name)
+@inline fast_tendency_scratch(scratch::NamedTuple, substepper, name) = get(scratch, name, substepper.stage_end_moisture_content)
+@inline fast_tendency_scratch(::Nothing, substepper, name) = nothing
+@inline fast_tendency_scratch(scratch, substepper, name) = scratch
 
 # MIS assumes one fast operator for the whole step: the linearization coefficients (θᴸ, the
 # pressure coefficients) stay at the values `freeze_linearization_state!` computed from Uⁿ.
@@ -511,12 +512,12 @@ Adapt.adapt_structure(to, s::StageEntryForceSplit) = StageEntryForceSplit(adapt(
 @inline keep_slow_tendency!(i, j, k, split, slow) = nothing
 @inline keep_slow_tendency!(i, j, k, s::PartitionedTendencySplit, slow) = @inbounds s.advective_tendency[i, j, k] = slow
 
-tendency_split(name, θ_name, C) = name === :ρᵈ ? ContinuityTendencySplit() :
+@inline tendency_split(name, θ_name, C) = name === :ρᵈ ? ContinuityTendencySplit() :
                                   name === θ_name ? FastSlowTendencySplit(C) : SlowTendencySplit()
 
 # The momentum's slow part includes the stage-entry force remainder when the stepper holds the
 # step-start state it is measured from (`ts.step_start`). Otherwise the momentum tendency alone is slow.
-function stage_tendency_split(ts, model, name, θ_name, C)
+@inline function stage_tendency_split(ts, model, name, θ_name, C)
     direction = name === :ρu ? Val(:x) : name === :ρv ? Val(:y) : name === :ρw ? Val(:z) : nothing
     isnothing(direction) && return tendency_split(name, θ_name, C)
     return momentum_tendency_split(ts.step_start, ts.substepper, model, direction)
@@ -850,11 +851,11 @@ end
 # The offset Zᵢ = Σⱼ αᵢⱼ ΔYⱼ of field `name` in the current stage i ≥ 2: an array, the weight it
 # takes, and the weight in the product of the two of an increment that is read from the prognostic
 # field (zero when none is).
-stage_offset(ts::MultirateInfinitesimalStep, model, name) = stage_offset(ts.storage, ts, model, name)
+@inline stage_offset(ts::MultirateInfinitesimalStep, model, name) = stage_offset(ts.storage, ts, model, name)
 
 # Stage 2 starts from Uⁿ + α₂₁ ΔY₁, with the raw ΔY₁ in the storage of stage 3's offset, and stage
 # i ≥ 3 from Uⁿ + Zᵢ.
-function stage_offset(::AccumulatorStorage, ts, model, name)
+@inline function stage_offset(::AccumulatorStorage, ts, model, name)
     i = ts.stage[]
     FT = eltype(ts.tableau.d)
     weight = i == 2 ? ts.tableau.α[2, 1] : one(FT)
@@ -862,7 +863,7 @@ function stage_offset(::AccumulatorStorage, ts, model, name)
 end
 
 # Stage i starts from Uⁿ + αᵢ,ᵢ₋₁ ΔYᵢ₋₁, with ΔYᵢ₋₁ read from the prognostic field.
-function stage_offset(::TwoRegisterStorage, ts, model, name)
+@inline function stage_offset(::TwoRegisterStorage, ts, model, name)
     i = ts.stage[]
     weight = ts.tableau.α[i, i - 1]
     offset = StateIncrement(prognostic_fields(model)[name], ts.Uⁿ[name], nothing)
@@ -881,7 +882,8 @@ function stage_start_state(ts::MultirateInfinitesimalStep, model)
     starts_from_step_start(ts) && return ts.Uⁿ
     names = keys(ts.Uⁿ)
 
-    start_states = map(names) do name
+    start_states = map(map(Val, names)) do name_val
+        name = unval(name_val)
         (; offset, weight) = stage_offset(ts, model, name)
         rounding = start_state_rounding(ts, stage_residual(ts.residual, model, name))
         key = start_state_rounding_key(ts, model, name)
@@ -891,14 +893,23 @@ function stage_start_state(ts::MultirateInfinitesimalStep, model)
     return NamedTuple{names}(start_states)
 end
 
-# Weights of stage j's contributions to the stages k = i+1, …, s that still need them.
-later_stages(i, s) = ntuple(m -> i + m, s - i)
-forcing_weights(β, d, j, ks) = map(k -> β[k, j] / d[k], ks)
-increment_weights(γ, d, Δt, j, ks) = map(k -> γ[k, j] / (d[k] * Δt), ks)
-offset_weights(α, j, ks) = map(k -> α[k, j], ks)
+# Weights of stage j's contributions to the stages k = i+1, …, s that still need them. With the stage
+# and the number of stages known at compile time (`with_current_stage`), so is the length of every
+# tuple over the later stages, and the kernels that take them are inferred.
+@inline later_stages(::Val{i}, ::Val{s}) where {i, s} = ntuple(m -> i + m, Val(s - i))
+@inline forcing_weights(β, d, j, ks) = map(k -> β[k, j] / d[k], ks)
+@inline increment_weights(γ, d, Δt, j, ks) = map(k -> γ[k, j] / (d[k] * Δt), ks)
+@inline offset_weights(α, j, ks) = map(k -> α[k, j], ks)
 
 # Accumulators of stages ks (k ≥ 3) of field `name`.
-accumulator_fields(ts, name, ks, part) = map(k -> getproperty(ts.accumulators[k - 2], part)[name], ks)
+@inline accumulator_fields(ts, name, ks, part) = map(k -> getproperty(ts.accumulators[k - 2], part)[name], ks)
+
+# The number of stages of a time stepper with `AccumulatorStorage`, as a `Val`: stages 3 to s each
+# have accumulators, so it is known at compile time.
+static_number_of_stages(ts::MultirateInfinitesimalStep) = Val(length(ts.accumulators) + 2)
+
+# Call `f(Val(i), args...)` with the current stage i of a time stepper with `AccumulatorStorage`.
+@inline with_current_stage(f, ts, args...) = with_index(f, ts.stage[], static_number_of_stages(ts), args...)
 
 # Assemble the start state and slow forcing of the current stage. On entry `Gⁿ` holds the full
 # tendency at Yᵢ₋₁. With `PostLoopScalarTendencies` the scalars are assembled after the loop instead.
@@ -913,8 +924,8 @@ function assemble_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt)
     compute_fast_thermodynamic_tendency!(ts.storage, C, ts.substepper, model)
     compute_pressure_remainder!(ts.step_start, ts.substepper, model, ts.Uⁿ)
     assemble_transport_density_tendency!(ts, model, Δt)
-    for name in pre_loop_assembly_names(ts.scalar_tendencies, model)
-        assemble_stage_forcing!(ts, model, Δt, name, stage_tendency_split(ts, model, name, θ_name, C))
+    foreach_name(pre_loop_assembly_names(ts.scalar_tendencies, model)) do name
+        assemble_stage_forcing!(ts, model, Δt, name, stage_tendency_split(ts, model, unval(name), θ_name, C))
     end
     return nothing
 end
@@ -958,12 +969,13 @@ end
     @inbounds Gᵗ[i, j, k] = weighted_sum(i, j, k, terms, weights) + wβᵢ * Gᵗ[i, j, k]
 end
 
-function assemble_transport_density_tendency!(::AccumulatorStorage, ts, model, Δt)
-    i = ts.stage[]
+assemble_transport_density_tendency!(::AccumulatorStorage, ts, model, Δt) =
+    with_current_stage(assemble_transport_density_tendency!, ts, ts, model, Δt)
+
+function assemble_transport_density_tendency!(::Val{i}, ts, model, Δt) where i
     (; β, γ, d) = ts.tableau
-    s = length(d)
     grid = model.grid
-    ks = later_stages(i, s)
+    ks = later_stages(Val(i), static_number_of_stages(ts))
     T = ts.transport_density_accumulators
     Tᵢ = i == 1 ? nothing : T[i - 1]
     wγᵢ = i == 1 ? zero(eltype(d)) : γ[i, i - 1] / (d[i] * Δt)
@@ -988,12 +1000,14 @@ transport_density_forcing_weights(::PostLoopScalarTendencies, β, d, i, ks) = ma
 # the accumulators of later stages. Its dry share, like that of Fᵢ, is formed from the stage-entry
 # dry density, since the loop has recovered the stage-end one (`scalar_state_dry_density`).
 function complete_transport_density_tendency!(ts::MultirateInfinitesimalStep, model)
-    i = ts.stage[]
+    is_diagonal(ts.tableau.β) && return nothing
+    return with_current_stage(complete_transport_density_tendency!, ts, ts, model)
+end
+
+function complete_transport_density_tendency!(::Val{i}, ts, model) where i
     (; β, d) = ts.tableau
-    s = length(d)
-    is_diagonal(β) && return nothing
     grid = model.grid
-    ks = later_stages(i, s)
+    ks = later_stages(Val(i), static_number_of_stages(ts))
     T = ts.transport_density_accumulators
     R = stage_correction_mass_fluxes(ts.transport_mass_fluxes, ts, model)
     launch!(architecture(grid), grid, :xyz, _complete_transport_density_tendency!,
@@ -1045,9 +1059,9 @@ end
 # The start state U⁰ = Uⁿ + Zᵢ adds the small Zᵢ to the state, as a stage update does, so it takes
 # the time stepper's round-off treatment. Its field numbers follow those of the stage updates
 # (`scalar_substep!`), so the two draw different random numbers in the same stage.
-function start_state_rounding_key(ts::MultirateInfinitesimalStep, model, name)
+@inline function start_state_rounding_key(ts::MultirateInfinitesimalStep, model, name)
     names = keys(prognostic_fields(model))
-    field_number = length(names) + findfirst(==(name), names)
+    field_number = length(names) + name_position(name, names)
     return rounding_key(ts.rounding, model.clock.iteration, model.clock.stage, field_number)
 end
 
@@ -1084,16 +1098,17 @@ assemble_post_loop_stage_forcing!(::PreLoopScalarTendencies, ts, model, Δt) = n
 function assemble_post_loop_stage_forcing!(::PostLoopScalarTendencies, ts, model, Δt)
     complete_transport_density_tendency!(ts, model)
     deferred_names = deferred_advection_names(ts, model)
-    for name in scalar_prognostic_names(model)
-        name ∈ deferred_names && continue # assembled already (`complete_post_loop_scalar_tendencies!`)
-        assemble_stage_forcing!(ts, model, Δt, name, post_loop_tendency_split(ts.storage, ts, name))
+    # The others are assembled already (`complete_post_loop_scalar_tendencies!`).
+    names = select_names(name -> name ∉ deferred_names, scalar_prognostic_names(model))
+    foreach_name(names) do name
+        assemble_stage_forcing!(ts, model, Δt, name, post_loop_tendency_split(ts.storage, ts, unval(name)))
     end
     start_scalar_mass_flux_sums!(ts.transport_mass_fluxes, ts, model)
     return nothing
 end
 
-post_loop_tendency_split(::AccumulatorStorage, ts, name) = PartitionedTendencySplit(fast_tendency_scratch(ts, name))
-post_loop_tendency_split(::TwoRegisterStorage, ts, name) = SlowTendencySplit() # the build has added the whole tendency to `Gⁿ`
+@inline post_loop_tendency_split(::AccumulatorStorage, ts, name) = PartitionedTendencySplit(fast_tendency_scratch(ts, name))
+@inline post_loop_tendency_split(::TwoRegisterStorage, ts, name) = SlowTendencySplit() # the build has added the whole tendency to `Gⁿ`
 
 # The post-loop scalars whose advective tendency has no field of its own (see
 # `fast_tendency_storage`): the build left it out, and it is built and assembled one scalar at a
@@ -1104,7 +1119,7 @@ deferred_advection_names(ts::MultirateInfinitesimalStep, model) =
 deferred_advection_names(scalar_tendencies, fast_tendency, model) = ()
 
 deferred_advection_names(::PostLoopScalarTendencies, fast_tendency::NamedTuple, model) =
-    filter(name -> !haskey(fast_tendency, name), scalar_prognostic_names(model))
+    select_names(name -> !haskey(fast_tendency, name), scalar_prognostic_names(model))
 
 # Build the advective tendency of each of those scalars, as the build would have, and assemble its
 # stage forcing, before the next one's is built in the same scratch. This follows the
@@ -1122,11 +1137,12 @@ function complete_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, m
     R = stage_correction_mass_fluxes(ts.transport_mass_fluxes, ts, model)
     scalars = specific_scalar_fields(model)
 
-    for name in names
+    foreach_name(names) do name_val
+        name = unval(name_val)
         launch!(architecture(grid), grid, :xyz, _compute_scalar_advective_tendency!, C, grid, R,
-                scalars[name], Val(name), model.advection[name], model.dynamics, transport_velocities(model),
+                scalars[name], name_val, model.advection[name], model.dynamics, transport_velocities(model),
                 model.microphysics, model.microphysical_fields)
-        assemble_stage_forcing!(ts, model, Δt, name, TransientPartitionedTendencySplit(C))
+        assemble_stage_forcing!(ts, model, Δt, name_val, TransientPartitionedTendencySplit(C))
     end
 
     return nothing
@@ -1189,15 +1205,15 @@ Base.@propagate_inbounds Base.getindex(G::PredictedStageForcing, i::Int, j::Int,
     G.weight * G.previous_tendency[i, j, k] + weighted_term(G.first, G.first_weight, i, j, k) +
     weighted_term(G.second, G.second_weight, i, j, k)
 
-CompressibleEquations.moisture_forcing(ts::MultirateInfinitesimalStep, model, name) =
+@inline CompressibleEquations.moisture_forcing(ts::MultirateInfinitesimalStep, model, name) =
     stage_moisture_forcing(ts.scalar_tendencies, ts, model, name)
 
-stage_moisture_forcing(::PostLoopScalarTendencies, ts::MultirateInfinitesimalStep, model, name) =
+@inline stage_moisture_forcing(::PostLoopScalarTendencies, ts::MultirateInfinitesimalStep, model, name) =
     predicted_stage_forcing(ts.storage, ts, model, name)
 
 # The increments of the scalars are stored before the next stage starts (`store_stage_increment!`), so
 # the accumulated forcing of stage i ≥ 3 is complete but for its own tendency when its loop starts.
-function predicted_stage_forcing(::AccumulatorStorage, ts, model, name)
+@inline function predicted_stage_forcing(::AccumulatorStorage, ts, model, name)
     i = ts.stage[]
     (; β, γ, d) = ts.tableau
     FT = eltype(model.grid)
@@ -1219,7 +1235,7 @@ end
 # Sᵢ₋₁ plus the increment's part of the stage forcing, read where the stage's assembly will read it
 # after the loop (`increment_forcing`): nothing changes the scalars in between.
 # A stage that no increment forces (every stage of Wicker–Skamarock RK3) takes Sᵢ₋₁ as it is.
-function predicted_stage_forcing(::TwoRegisterStorage, ts, model, name)
+@inline function predicted_stage_forcing(::TwoRegisterStorage, ts, model, name)
     FT = eltype(model.grid)
     S = previous_scalar_tendency(ts, name)
     Δt = convert(FT, ts.current_Δt[])
@@ -1254,29 +1270,33 @@ combine_scalar_mass_fluxes!(::Nothing, ts, model) = nothing
 # build. Stage 1 (R₁ = 0) only has F₁ to keep, in the storage of A₃. Stage 2 forms its R₂ from F₁
 # and F₂ where the build reads it (`SecondStageCorrectionMassFlux`), and starts the sums over F₁
 # once the build is done (`start_scalar_mass_flux_sums!`).
-function combine_scalar_mass_fluxes!(correction, ts, model)
-    i = ts.stage[]
-    i == 2 && return nothing
-    s = number_of_stages(ts.tableau)
-    grid = model.grid
-    arch = architecture(grid)
-    FT = eltype(grid)
-    (; weights, mass_fluxes) = correction
-    (; advection, ρ, U) = scalar_mass_flux_arguments(model)
+combine_scalar_mass_fluxes!(correction, ts, model) = with_current_stage(combine_scalar_mass_fluxes!, ts, correction, ts, model)
 
-    ks = later_stages(max(i, 2), s)
+function combine_scalar_mass_fluxes!(stage::Val{i}, correction, ts, model) where i
+    i == 2 && return nothing
+    grid = model.grid
+    FT = eltype(grid)
+    weights = correction.weights
+    ks = later_stages(Val(max(i, 2)), static_number_of_stages(ts))
     wᵢ = convert(FT, weights[i, i])
     wᵏ = map(k -> convert(FT, weights[k, i]), ks)
+    foreach_name(combine_scalar_mass_flux!, keys(mass_flux_directions), stage, ks, wᵢ, wᵏ, correction.mass_fluxes, model)
+    return nothing
+end
 
-    for (name, direction) in pairs(mass_flux_directions)
-        parameters = mass_flux_parameters(grid, direction)
-        if i == 1
-            launch!(arch, grid, parameters, _store_scalar_mass_flux!, mass_fluxes[1][name], grid, direction, advection, ρ, U)
-        else
-            A = map(k -> mass_fluxes[k - 2][name], ks)
-            launch!(arch, grid, parameters, _combine_scalar_mass_fluxes!,
-                    mass_fluxes[i - 2][name], A, grid, direction, advection, ρ, U, wᵢ, wᵏ)
-        end
+function combine_scalar_mass_flux!(::Val{name}, ::Val{i}, ks, wᵢ, wᵏ, mass_fluxes, model) where {name, i}
+    grid = model.grid
+    arch = architecture(grid)
+    direction = mass_flux_directions[name]
+    parameters = mass_flux_parameters(grid, direction)
+    (; advection, ρ, U) = scalar_mass_flux_arguments(model)
+
+    if i == 1
+        launch!(arch, grid, parameters, _store_scalar_mass_flux!, mass_fluxes[1][name], grid, direction, advection, ρ, U)
+    else
+        A = map(k -> mass_fluxes[k - 2][name], ks)
+        launch!(arch, grid, parameters, _combine_scalar_mass_fluxes!,
+                mass_fluxes[i - 2][name], A, grid, direction, advection, ρ, U, wᵢ, wᵏ)
     end
 
     return nothing
@@ -1287,17 +1307,18 @@ start_scalar_mass_flux_sums!(::Nothing, ts, model) = nothing
 # After stage 2's build: Aₖ = Wₖ₁ F₁ + Wₖ₂ F₂ for the stages k ≥ 3.
 function start_scalar_mass_flux_sums!(correction, ts, model)
     ts.stage[] == 2 || return nothing
-    s = number_of_stages(ts.tableau)
     grid = model.grid
     FT = eltype(grid)
     (; weights, mass_fluxes) = correction
     (; advection, ρ, U) = scalar_mass_flux_arguments(model)
 
-    ks = later_stages(2, s)
+    ks = later_stages(Val(2), static_number_of_stages(ts))
     w¹ = map(k -> convert(FT, weights[k, 1]), ks)
     w² = map(k -> convert(FT, weights[k, 2]), ks)
 
-    for (name, direction) in pairs(mass_flux_directions)
+    foreach_name(keys(mass_flux_directions)) do name_val
+        name = unval(name_val)
+        direction = mass_flux_directions[name]
         A = map(k -> mass_fluxes[k - 2][name], ks)
         launch!(architecture(grid), grid, mass_flux_parameters(grid, direction), _start_scalar_mass_flux_sums!,
                 A, mass_fluxes[1][name], grid, direction, advection, ρ, U, w¹, w²)
@@ -1557,7 +1578,7 @@ assemble_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt, name, split)
     @inbounds G[i, j, k] = full_tendency(i, j, k, grid, split, G) + weighted_sum(i, j, k, terms, weights)
 end
 
-function assemble_stage_forcing!(::TwoRegisterStorage, ts, model, Δt, name, split)
+function assemble_stage_forcing!(::TwoRegisterStorage, ts, model, Δt, ::Val{name}, split) where name
     grid = model.grid
     G = ts.Gⁿ[name]
     terms, weights = increment_forcing(stage_increment_source(model, name), ts, model, Δt, name)
@@ -1572,7 +1593,7 @@ function assemble_stage_forcing!(::TwoRegisterStorage, ts, model, Δt, name, spl
 end
 
 # The increment ΔYᵢ₋₁ of the stage before the current one, read from the prognostic field.
-prognostic_increment(source::IncrementFromState, ts, model, name) =
+@inline prognostic_increment(source::IncrementFromState, ts, model, name) =
     StateIncrement(source.u, ts.Uⁿ[name], stage_residual(ts.residual, model, name))
 
 forcing_weight(tableau, Δt, i, j) = tableau.γ[i, j] / (tableau.d[i] * Δt)
@@ -1583,7 +1604,7 @@ is_known_zero(w) = iszero(w)
 
 # The increment ΔYᵢ₋₁ that forces field `name` in the current stage and its weight wᵢ,ᵢ₋₁, as a
 # tuple of terms and a tuple of weights.
-function increment_forcing(source, ts, model, Δt, name)
+@inline function increment_forcing(source, ts, model, Δt, name)
     i = ts.stage[]
     i == 1 && return (), ()
     return (prognostic_increment(source, ts, model, name),), (forcing_weight(ts.tableau, Δt, i, i - 1),)
@@ -1595,15 +1616,17 @@ store_stage_increment!(::TwoRegisterStorage, ts, model, i, Δt) = nothing
 ##### Stage assembly with accumulators
 #####
 
-function assemble_stage_forcing!(::AccumulatorStorage, ts, model, Δt, name, split)
-    i = ts.stage[]
+assemble_stage_forcing!(::AccumulatorStorage, ts, model, Δt, name, split) =
+    with_current_stage(assemble_stage_forcing!, ts, ts, model, Δt, name, split)
+
+function assemble_stage_forcing!(::Val{i}, ts, model, Δt, ::Val{name}, split) where {i, name}
     (; α, β, γ, d) = ts.tableau
-    s = length(d)
+    s = static_number_of_stages(ts)
     grid = model.grid
     arch = architecture(grid)
 
     wᵢ = β[i, i] / d[i] - 1
-    ks = later_stages(max(i, 2), s)
+    ks = later_stages(Val(max(i, 2)), s)
 
     G = ts.Gⁿ[name]
     Uⁿ = ts.Uⁿ[name]
@@ -1655,50 +1678,55 @@ const fold_stage_increments = Ref(true)
 # fields are stored once `update_state!` has run (`store_stage_increment!`): with post-loop scalar
 # tendencies the loop's pressure needs their part of the stage forcing before the loop
 # (`PredictedStageForcing`).
-stage_increment_source(model, name) = stage_increment_source(model.timestepper.storage, model, name)
+@inline stage_increment_source(model, name) = stage_increment_source(model.timestepper.storage, model, name)
 
-function stage_increment_source(storage, model, name)
+@inline function stage_increment_source(storage, model, name)
     folded = model.timestepper.fold_stage_increments && name ∈ acoustic_prognostic_names(model)
     return folded ? IncrementFromState(prognostic_fields(model)[name]) : StoredIncrement()
 end
 
 # With two registers there is nowhere to store an increment: every field forms its own from the
 # prognostic field, which holds the state `update_state!` left until the stage updates it.
-stage_increment_source(::TwoRegisterStorage, model, name) = IncrementFromState(prognostic_fields(model)[name])
+@inline stage_increment_source(::TwoRegisterStorage, model, name) = IncrementFromState(prognostic_fields(model)[name])
 
 # Fold the increment ΔYᵢ = Yᵢ - Uⁿ of the stage just completed into the later stages' accumulators,
 # with Yᵢ the state `update_state!` has left.
 store_stage_increment!(ts::MultirateInfinitesimalStep, model, i, Δt) =
     store_stage_increment!(ts.storage, ts, model, i, convert(eltype(model.grid), Δt))
 
-function store_stage_increment!(::AccumulatorStorage, ts, model, i, Δt)
+store_stage_increment!(::AccumulatorStorage, ts, model, i, Δt) =
+    with_index(store_stage_increments!, i, static_number_of_stages(ts), ts, model, Δt)
+
+store_stage_increments!(stage, ts, model, Δt) =
+    foreach_name(store_stage_increment!, keys(prognostic_fields(model)), stage, ts, model, Δt)
+
+function store_stage_increment!(::Val{name}, ::Val{i}, ts, model, Δt) where {name, i}
+    stage_increment_source(model, name) isa StoredIncrement || return nothing
     (; α, γ, d) = ts.tableau
-    s = length(d)
+    s = static_number_of_stages(ts)
     grid = model.grid
     arch = architecture(grid)
-    ks = later_stages(max(i, 2), s)
+    ks = later_stages(Val(max(i, 2)), s)
+    u = prognostic_fields(model)[name]
+    Uⁿ = ts.Uⁿ[name]
+    parameters = stage_assembly_parameters(model, u)
+    residual = stage_residual(ts.residual, model, name)
 
-    for (name, u) in pairs(prognostic_fields(model))
-        stage_increment_source(model, name) isa StoredIncrement || continue
-        Uⁿ = ts.Uⁿ[name]
-        parameters = stage_assembly_parameters(model, u)
-        residual = stage_residual(ts.residual, model, name)
-        if i == 1
-            launch!(arch, grid, parameters, _store_first_increment!,
-                    ts.accumulators[1].offset[name], u, Uⁿ, residual)
-        elseif i == 2
-            # Stage 3's offset holds the raw ΔY₁, and the offsets of stages 4 to s are first written here.
-            later = later_stages(3, s)
-            launch!(arch, grid, parameters, _accumulate_second_increment!,
-                    accumulator_fields(ts, name, ks, :forcing), ts.accumulators[1].offset[name],
-                    accumulator_fields(ts, name, later, :offset), u, Uⁿ,
-                    increment_weights(γ, d, Δt, 2, ks), α[3, 1], α[3, 2],
-                    offset_weights(α, 1, later), offset_weights(α, 2, later), residual)
-        else
-            launch!(arch, grid, parameters, _accumulate_increment!,
-                    accumulator_fields(ts, name, ks, :forcing), accumulator_fields(ts, name, ks, :offset),
-                    u, Uⁿ, increment_weights(γ, d, Δt, i, ks), offset_weights(α, i, ks), residual)
-        end
+    if i == 1
+        launch!(arch, grid, parameters, _store_first_increment!,
+                ts.accumulators[1].offset[name], u, Uⁿ, residual)
+    elseif i == 2
+        # Stage 3's offset holds the raw ΔY₁, and the offsets of stages 4 to s are first written here.
+        later = later_stages(Val(3), s)
+        launch!(arch, grid, parameters, _accumulate_second_increment!,
+                accumulator_fields(ts, name, ks, :forcing), ts.accumulators[1].offset[name],
+                accumulator_fields(ts, name, later, :offset), u, Uⁿ,
+                increment_weights(γ, d, Δt, 2, ks), α[3, 1], α[3, 2],
+                offset_weights(α, 1, later), offset_weights(α, 2, later), residual)
+    else
+        launch!(arch, grid, parameters, _accumulate_increment!,
+                accumulator_fields(ts, name, ks, :forcing), accumulator_fields(ts, name, ks, :offset),
+                u, Uⁿ, increment_weights(γ, d, Δt, i, ks), offset_weights(α, i, ks), residual)
     end
 
     return nothing
@@ -1708,7 +1736,7 @@ end
 function store_outer_step_state!(ts::MultirateInfinitesimalStep, model)
     grid = model.grid
     arch = architecture(grid)
-    for (uⁿ, u) in zip(ts.Uⁿ, prognostic_fields(model))
+    map(ts.Uⁿ, prognostic_fields(model)) do uⁿ, u
         launch!(arch, grid, stage_assembly_parameters(model, u), _store_outer_step_state!, uⁿ, u)
     end
     return nothing

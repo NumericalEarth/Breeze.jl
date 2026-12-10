@@ -523,9 +523,9 @@ The index under which the prognostic field `name` enters the vertically-implicit
 for momentum, which is diffused with the closure's viscosity, and `Val(i)` for the `i`th closure
 scalar, which is diffused with `diffusivity(closure, closure_fields, Val(i))`.
 """
-function closure_scalar_index(model::AtmosphereModel, name::Symbol)
+@inline function closure_scalar_index(model::AtmosphereModel, name::Symbol)
     name ∈ keys(model.momentum) && return nothing
-    return Val(findfirst(==(name), closure_scalar_names(model)))
+    return Val(name_position(name, closure_scalar_names(model)))
 end
 
 """

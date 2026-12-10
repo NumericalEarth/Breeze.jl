@@ -237,25 +237,24 @@ Fields
   al. 2018 eq. (32) shows is algebraically equivalent to a vertical
   divergence damping with diffusivity ``γ_z = c² Δτ s/2`` where
   ``s = 2\\omega - 1``.
+- `minimum_vertical_spacing`: Not a keyword argument. The minimum vertical
+  grid spacing ``Δz`` of ``γ_z``, stored when the model is built and
+  `damp_vertical = true`. It is `nothing` otherwise, and on a grid whose
+  vertical spacing changes in time, where it is computed on every substep.
 """
-struct ThermalDivergenceDamping{FT, LS} <: AcousticDampingStrategy
+struct ThermalDivergenceDamping{FT, LS, Z} <: AcousticDampingStrategy
     coefficient :: FT
     length_scale :: LS
     damp_vertical :: Bool
+    minimum_vertical_spacing :: Z
 end
 
 function ThermalDivergenceDamping(; coefficient = 0.1,
                                     length_scale = nothing,
                                     damp_vertical = false)
     FT = Oceananigans.defaults.FloatType
-
-    if length_scale === nothing
-        return ThermalDivergenceDamping{FT, Nothing}(convert(FT, coefficient), nothing, damp_vertical)
-    else
-        return ThermalDivergenceDamping{FT, FT}(convert(FT, coefficient),
-                                                convert(FT, length_scale),
-                                                damp_vertical)
-    end
+    length_scale = isnothing(length_scale) ? nothing : convert(FT, length_scale)
+    return ThermalDivergenceDamping(convert(FT, coefficient), length_scale, damp_vertical, nothing)
 end
 
 """
@@ -380,11 +379,9 @@ See also [`ExplicitTimeStepping`](@ref).
 convert_acoustic_parameter(::Type{FT}, damping::NoDivergenceDamping) where FT = damping
 
 function convert_acoustic_parameter(::Type{FT}, damping::ThermalDivergenceDamping) where FT
-    length_scale = damping.length_scale === nothing ? nothing : convert(FT, damping.length_scale)
-    LS = typeof(length_scale)
-    return ThermalDivergenceDamping{FT, LS}(convert(FT, damping.coefficient),
-                                           length_scale,
-                                           damping.damp_vertical)
+    length_scale = isnothing(damping.length_scale) ? nothing : convert(FT, damping.length_scale)
+    Δz = isnothing(damping.minimum_vertical_spacing) ? nothing : convert(FT, damping.minimum_vertical_spacing)
+    return ThermalDivergenceDamping(convert(FT, damping.coefficient), length_scale, damping.damp_vertical, Δz)
 end
 
 convert_acoustic_parameter(::Type{FT}, damping::DirectDivergenceDamping) where FT =

@@ -84,7 +84,7 @@ using Breeze.Thermodynamics: absolute_zero_latent_heat, mixture_heat_capacity, m
                              equilibrated_surface, saturation_vapor_pressure,
                              PlanarLiquidSurface, PlanarIceSurface, PlanarMixedPhaseSurface,
                              LiquidIceDensityState
-using Breeze.Utils: @regional, TYPEDSIGNATURES_WITH_DEFAULTS
+using Breeze.Utils: @regional, TYPEDSIGNATURES_WITH_DEFAULTS, unval
 
 using ReactantCore: @trace
 
