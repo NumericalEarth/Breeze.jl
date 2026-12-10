@@ -913,6 +913,15 @@ of the time stepper; closure fields that solve in their own coordinate extend it
 """
 function stage_implicit_solves! end
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Give `closure_fields` the weight with which the change that the implicit solves of the coming stage make reaches the
+state at the end of the time step, so that what the closure books over the stage (a ledger) can be booked with that
+weight. The time steppers call it before the solves of every stage. The default does nothing.
+"""
+closure_stage_weight!(closure_fields, weight) = nothing
+
 #####
 ##### The hooks of a tuple of closures: each member's, in the order of the tuple
 #####

@@ -31,6 +31,7 @@ using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceField, ZFaceField, Field
+using Oceananigans.Fields: ZeroField, interior
 using Oceananigans.BoundaryConditions: fill_halo_regions!, getbc, Bottom
 using Oceananigans.Grids: Grids, AbstractGrid, topology
 using Oceananigans.Models: boundary_condition_args
@@ -273,7 +274,11 @@ function turbulence_ledger(grid)
             shear_production = Field{Center, Center, Nothing}(grid),      # J m⁻²: kinetic energy → TKE
             buoyancy_source = Field{Center, Center, Nothing}(grid),       # J m⁻²: enthalpy → TKE (B > 0)
             turbulent_kinetic_energy_sinks = Field{Center, Center, Nothing}(grid), # J m⁻²: TKE → enthalpy
-            water_kinetic_energy = Field{Center, Center, Nothing}(grid))  # J m⁻²: enthalpy → TKE of the vapor of the ground
+            water_kinetic_energy = Field{Center, Center, Nothing}(grid),  # J m⁻²: enthalpy → TKE of the vapor of the ground
+            # J m⁻²: kinetic energy → enthalpy directly, the kinetic energy that the mixing of the velocities removes
+            # beyond the shear production the turbulent kinetic energy takes (the closure of the model,
+            # `ColumnClosureFields`, only; zero for `moist_turbulent_mixing_step!`, whose shear production is all of it)
+            mean_kinetic_energy_heating = Field{Center, Center, Nothing}(grid))
 end
 
 """
@@ -755,6 +760,35 @@ function launch_water_mixing!(mixing, model, Δt)
     return nothing
 end
 
+# One backward Euler step of the mass fraction c = ρc / ρ of a tracer other than the water that does
+# not fall (the condensates and the number moments of the microphysics, and the tracers of the
+# model other than the turbulent kinetic energy), with the scalar conductances and the total mass
+# of the layers for weights, as `_mix_water!` without a flux through the ground: Σ μ c is kept.
+@kernel function _mix_tracer!(ρc, c, γ, grid, ρ, C, Δt)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    @inbounds for k in 1:Nz
+        c[i, j, k] = ρc[i, j, k] / ρ[i, j, k]
+    end
+
+    diffuse_column!(c, γ, i, j, grid, Δt, ρ, C, layer_mass_per_area, face_conductance)
+
+    @inbounds for k in 1:Nz
+        ρc[i, j, k] = ρ[i, j, k] * c[i, j, k]
+    end
+end
+
+# The water mixing reads `mixing_ratio` and `eliminated_diagonal` as scratch, which are free again here
+function launch_tracer_mixing!(mixing, model, ρc, Δt)
+    grid = model.grid
+    scratch = mixing.scratch
+    launch!(grid.architecture, grid, :xy, _mix_tracer!,
+            ρc, scratch.mixing_ratio, scratch.eliminated_diagonal, grid, model.dynamics.density,
+            scratch.conductances.scalar, Δt)
+    return nothing
+end
+
 #####
 ##### Velocities
 #####
@@ -1131,7 +1165,10 @@ function launch_surface_energy_sources!(mixing, model, Δt)
 end
 
 # The backward Euler step of the enthalpy with the heating of the scratch, then its potential temperature
-function launch_enthalpy_solve!(mixing, model, Δt)
+# `precipitation_mixed`: whether the falling water has been mixed with the water that does not fall
+# (the closure of the model, `ColumnClosureFields`, mixes every tracer as the anelastic closure does).
+# The flux of enthalpy then carries the enthalpy of all the water, and the falling water is not set apart.
+function launch_enthalpy_solve!(mixing, model, Δt, precipitation_mixed=false)
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
@@ -1157,7 +1194,7 @@ function launch_enthalpy_solve!(mixing, model, Δt)
     cᵖᵛ = constants.vapor.heat_capacity
 
     launch!(arch, grid, :xy, _solve_enthalpy!,
-            θ̃, γ, grid, ρ, ρqᵗ, (rain = water.ρqʳ, snow = water.ρqˢ), A, B, pˢ, model.formulation.potential_temperature,
+            θ̃, γ, grid, ρ, ρqᵗ, falling_water(water, precipitation_mixed, grid), A, B, pˢ, model.formulation.potential_temperature,
             moisture.density_potential_temperature, Π, dynamics.interface_exner_function, model.temperature,
             C.scalar, scratch.heating, constants, g, Δt)
 
@@ -1168,6 +1205,9 @@ function launch_enthalpy_solve!(mixing, model, Δt)
 
     return nothing
 end
+
+falling_water(water, precipitation_mixed, grid) =
+    precipitation_mixed ? (rain = ZeroField(eltype(grid)), snow = ZeroField(eltype(grid))) : (rain = water.ρqʳ, snow = water.ρqˢ)
 
 #####
 ##### One step
@@ -1269,9 +1309,11 @@ as the subgrid cloud of the model's closure.
 
 The surface fluxes are those of `mixing.surface_fluxes`, zero unless set.
 """
-struct ColumnClosureFields{M, SG}
+struct ColumnClosureFields{M, SG, L, W}
     mixing :: M
     subgrid_cloud :: SG
+    ledger_start :: L  # the ledger of the mixing at the start of the solves of a stage
+    ledger_weight :: W # the weight of the solves of the stage in the step (`closure_stage_weight!`)
 end
 
 @regional ColumnClosureFields
@@ -1305,9 +1347,39 @@ AtmosphereModels.dynamics_closure(::MoistHydrostaticDynamics, closure::ImplicitT
 
 AtmosphereModels.build_dynamics_closure_fields(::MoistHydrostaticDynamics, grid, clock, scalar_names, boundary_conditions,
                                                closure::ImplicitTKEClosure, microphysics) =
-    ColumnClosureFields(column_mixing(grid, clock, microphysics, closure, nothing))
+    ColumnClosureFields(column_mixing(grid, clock, microphysics, closure, nothing), grid)
 
-ColumnClosureFields(mixing::MoistTurbulentMixing) = ColumnClosureFields(mixing, mixing.closure_fields.subgrid_cloud)
+function ColumnClosureFields(mixing::MoistTurbulentMixing, grid)
+    return ColumnClosureFields(mixing, mixing.closure_fields.subgrid_cloud, turbulence_ledger(grid), Ref(one(eltype(grid))))
+end
+
+# The time stepper solves the closure in every stage, and the change of a stage reaches the end of the step with a
+# weight (`closure_stage_weight!`): the ledger books what the solves of the stage exchange times that weight, so that
+# it holds what the step exchanged
+function AtmosphereModels.closure_stage_weight!(fields::ColumnClosureFields, weight)
+    fields.ledger_weight[] = weight
+    return nothing
+end
+
+function AtmosphereModels.closure_after_implicit_solves!(fields::ColumnClosureFields, closure, model, Δt)
+    w = convert(eltype(model.grid), fields.ledger_weight[])
+    for name in keys(fields.ledger_start)
+        @apply_regionally weigh_ledger_increment!(getproperty(fields.mixing.ledger, name), getproperty(fields.ledger_start, name), w)
+    end
+    return nothing
+end
+
+function weigh_ledger_increment!(ledger, start, w)
+    L = interior(ledger)
+    L₀ = interior(start)
+    L .= L₀ .+ w .* (L .- L₀)
+    return nothing
+end
+
+function copy_ledger!(start, ledger)
+    interior(start) .= interior(ledger)
+    return nothing
+end
 
 # The solves are those of the columns, not of a tridiagonal solver of the grid
 AtmosphereModels.dynamics_implicit_diffusion_solver(::HydrostaticDynamics, time_discretization, grid) = nothing
@@ -1332,7 +1404,12 @@ HydrostaticEquations.validate_hydrostatic_closure(::ImplicitTKEClosure, ::Column
 # The energy closes as in `moist_turbulent_mixing_step!`: the kinetic energy the velocities lose is
 # what the turbulent kinetic energy gains by shear production, plus heat.
 function AtmosphereModels.closure_before_implicit_solve!(fields::ColumnClosureFields, closure, model, name)
-    name === TKE_NAME && prepare_column_closure!(fields.mixing, model)
+    if name === TKE_NAME
+        for ledger_name in keys(fields.ledger_start)
+            @apply_regionally copy_ledger!(getproperty(fields.ledger_start, ledger_name), getproperty(fields.mixing.ledger, ledger_name))
+        end
+        prepare_column_closure!(fields.mixing, model)
+    end
     return nothing
 end
 
@@ -1394,6 +1471,16 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
         fill_halo_regions!(mixing.scratch.total_density)
     end
 
+    # Every other tracer (the condensates and number moments of the microphysics, falling or not,
+    # and the tracers of the model) with the scalar diffusivity, as the anelastic closure mixes
+    # them, after the water mixing has kept the water of the start of the solves
+    # (`initial_water_density`), with which the enthalpy solve weighs the layers
+    for name in names
+        mixed_tracer(model, name, prognostic[name]) || continue
+        ρc = prognostic[name]
+        @apply_regionally launch_tracer_mixing!(mixing, model, ρc, Δt)
+    end
+
     if :u ∈ names
         @apply_regionally launch_surface_stress!(mixing, model, Δt)
         fill_halo_regions!((mixing.scratch.x_velocity, mixing.scratch.y_velocity))
@@ -1401,10 +1488,17 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
         fill_halo_regions!((u, v))
     end
 
-    thermodynamic_density_name(model.formulation) ∈ names && @apply_regionally launch_enthalpy_solve!(mixing, model, Δt)
+    thermodynamic_density_name(model.formulation) ∈ names &&
+        @apply_regionally launch_enthalpy_solve!(mixing, model, Δt, true)
 
     return nothing
 end
+
+# The tracers that `ColumnClosureFields` mixes with the scalar diffusivity besides the water that
+# does not fall: every prognostic scalar but the velocities, the thermodynamic density, the
+# turbulent kinetic energy and the moisture density
+mixed_tracer(model, name, field) =
+    !(name ∈ (:u, :v, :w, TKE_NAME, thermodynamic_density_name(model.formulation)) || field === model.moisture_density)
 
 # One backward Euler step of e per unit total mass, first in the stage, with the mass of the
 # layers before the water is mixed:
@@ -1452,6 +1546,8 @@ end
         ledger.shear_production[i, j, 1] += production
         ledger.buoyancy_source[i, j, 1] += buoyancy_source
         ledger.turbulent_kinetic_energy_sinks[i, j, 1] += sinks
+        # The heat of the velocity mixing of the stage is its dissipation (`_heat_by_mixed_velocities!`) less this
+        ledger.mean_kinetic_energy_heating[i, j, 1] -= production
     end
 end
 
@@ -1464,7 +1560,8 @@ function launch_turbulent_kinetic_energy_first!(mixing, model, Δt)
     physical_grid = closure_height_grid(grid, mixing.heights, model.dynamics.height_coordinate)
     conversions = (shear_production = ledger.shear_production,
                    buoyancy_source = ledger.buoyancy_source,
-                   turbulent_kinetic_energy_sinks = ledger.turbulent_kinetic_energy_sinks)
+                   turbulent_kinetic_energy_sinks = ledger.turbulent_kinetic_energy_sinks,
+                   mean_kinetic_energy_heating = ledger.mean_kinetic_energy_heating)
 
     launch!(grid.architecture, grid, :xy, _step_turbulent_kinetic_energy_first!,
             model.tracers[TKE_NAME], scratch.specific_turbulent_kinetic_energy, scratch.implicit_mass,
@@ -1483,6 +1580,7 @@ end
     Nz = size(grid, 3)
 
     water_energy = zero(grid)
+    dissipation = zero(grid)
 
     @inbounds for k in 1:Nz
         Δz = Δzᶜᶜᶜ(i, j, k, grid)
@@ -1494,9 +1592,13 @@ end
         ρe[i, j, k] = ρᵗ⁺[i, j, k] * e[i, j, k]
 
         water_energy += δμ * e[i, j, k]
+        dissipation += 𝒫
     end
 
-    @inbounds ledger.water_kinetic_energy[i, j, 1] += water_energy
+    @inbounds begin
+        ledger.water_kinetic_energy[i, j, 1] += water_energy
+        ledger.mean_kinetic_energy_heating[i, j, 1] += dissipation
+    end
 end
 
 function launch_heating_by_mixed_velocities!(mixing, model, Δt)
@@ -1504,9 +1606,10 @@ function launch_heating_by_mixed_velocities!(mixing, model, Δt)
     scratch = mixing.scratch
     ledger = mixing.ledger
     u, v, _ = model.velocities
-    # The ledger books the shear production the turbulent kinetic energy took, not the heat of
-    # the rest of the kinetic energy the velocities lost
-    conversions = (; water_kinetic_energy = ledger.water_kinetic_energy)
+    # The ledger books the shear production the turbulent kinetic energy took (in the solve of the
+    # turbulent kinetic energy) and the heat of the rest of the kinetic energy the velocities lost
+    conversions = (; water_kinetic_energy = ledger.water_kinetic_energy,
+                     mean_kinetic_energy_heating = ledger.mean_kinetic_energy_heating)
 
     launch!(grid.architecture, grid, :xy, _heat_by_mixed_velocities!,
             model.tracers[TKE_NAME], scratch.heating, conversions, grid, scratch.specific_turbulent_kinetic_energy,
