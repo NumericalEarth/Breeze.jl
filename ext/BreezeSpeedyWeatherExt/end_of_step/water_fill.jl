@@ -329,6 +329,7 @@ function dry_air_carried_densities(model)
 end
 
 function carry_with_dry_air!(model, densities, water, total⁻, taken, dry)
+    DRY_AIR_CARRY[] === :device && return device_carry_with_dry_air!(model, densities, water, total⁻)
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
