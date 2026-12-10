@@ -37,6 +37,38 @@ include(joinpath(@__DIR__, "hydrostatic_test_utils.jl"))
                                                                                     surface_pressure_coefficient=B[1:5]))
 end
 
+@testset "HydrostaticDynamics discretization" begin
+    grid = RectilinearGrid(default_arch, FT; size=(4, 4, 5), x=(0, 1e5), y=(0, 1e5), z=(0, 1))
+
+    # Without a discretization the dynamics takes that of the grid: finite volumes
+    @test HydrostaticDynamics().discretization === nothing
+    model = hydrostatic_model(grid; dynamics=HydrostaticDynamics())
+    @test model.dynamics.discretization === FiniteVolume()
+
+    model = hydrostatic_model(grid; dynamics=HydrostaticDynamics(discretization=FiniteVolume()))
+    @test model.dynamics.discretization === FiniteVolume()
+    @test summary(FiniteVolume()) == "FiniteVolume()"
+    @test summary(FiniteVolume(substeps=VerletSubsteps())) == "FiniteVolume(substeps=VerletSubsteps())"
+    @test_throws ArgumentError FiniteVolume(substeps=3)
+
+    # The substeps of the discretization are the inner solver of the gravity-wave substeps, unless
+    # the time stepper is given one
+    dynamics = HydrostaticDynamics(discretization=FiniteVolume(substeps=VerletSubsteps()))
+    model = hydrostatic_model(grid; dynamics, timestepper=:GravityWaveMultirateInfinitesimalStep,
+                              timestepper_kwargs=(; tableau=:MIS3C))
+    @test model.timestepper.substepper.inner_solver === VerletSubsteps()
+
+    forward_backward = HydrostaticEquations.ForwardBackwardSubsteps(divergence_damping=0.1)
+    model = hydrostatic_model(grid; dynamics, timestepper=:GravityWaveMultirateInfinitesimalStep,
+                              timestepper_kwargs=(; tableau=:MIS3C, inner_solver=forward_backward))
+    @test model.timestepper.substepper.inner_solver === forward_backward
+
+    # and without either, the default
+    model = hydrostatic_model(grid; dynamics=HydrostaticDynamics(), timestepper=:GravityWaveMultirateInfinitesimalStep,
+                              timestepper_kwargs=(; tableau=:MIS3C))
+    @test model.timestepper.substepper.inner_solver === forward_backward
+end
+
 #####
 ##### Unsupported configurations are rejected
 #####

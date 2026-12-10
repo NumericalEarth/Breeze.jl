@@ -34,6 +34,7 @@ is the only prognostic mass equation, and ``ρ w`` is diagnosed from the rest.
 module HydrostaticEquations
 
 export
+    FiniteVolume,
     HydrostaticDynamics,
     HydrostaticModel
 
@@ -98,6 +99,7 @@ using DocStringExtensions: TYPEDEF
 include("grid_scale_hyperdiffusion.jl")
 include("vertical_diffusion.jl")
 include("pressure_gradient_reference.jl")
+include("horizontal_discretizations.jl")
 include("hydrostatic_dynamics.jl")
 
 # Define type aliases after HydrostaticDynamics is defined

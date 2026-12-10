@@ -176,7 +176,9 @@ Keyword arguments
 - `inner_solver`: the integrator of the gravity waves,
   [`VerletSubsteps`](@ref Breeze.HydrostaticEquations.VerletSubsteps)`()` or
   [`ForwardBackwardSubsteps`](@ref Breeze.HydrostaticEquations.ForwardBackwardSubsteps)`(divergence_damping=0.1)`.
-  Default: `ForwardBackwardSubsteps(divergence_damping=0.1)`, whose damping removes the grid-scale
+  Default: the `substeps` of the discretization of the dynamics,
+  `HydrostaticDynamics(discretization = FiniteVolume(substeps = ...))`, and without them
+  `ForwardBackwardSubsteps(divergence_damping=0.1)`, whose damping removes the grid-scale
   divergent modes that undamped Verlet substeps leave to grow at short time steps; the substeps are
   then first order accurate in time.
 - `substeps`: number of substeps in a time step; a stage that covers the fraction ``d`` of it
@@ -245,7 +247,9 @@ function GravityWaveMultirateInfinitesimalStep(grid, prognostic_fields;
         throw(ArgumentError("GravityWaveMultirateInfinitesimalStep has no default outer scheme. Choose one with " *
                             "timestepper_kwargs = (tableau = :MIS3C, :MIS4a or :WickerSkamarock3, ...)."))
 
+    # The inner solver of the timestepper_kwargs, or that of the discretization of the dynamics, or the default.
     # Qualified: the unqualified name is the substep form of the acoustic loop in this module
+    isnothing(inner_solver) && (inner_solver = HydrostaticEquations.gravity_wave_inner_solver(dynamics.discretization))
     isnothing(inner_solver) && (inner_solver = HydrostaticEquations.ForwardBackwardSubsteps(divergence_damping=0.1))
 
     # Qualified: the unqualified name is the substep form of the acoustic loop in this module

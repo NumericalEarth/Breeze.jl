@@ -2,7 +2,7 @@
 ##### HydrostaticDynamics definition
 #####
 
-struct HydrostaticDynamics{A, B, PS, GS, D, P, E, EF, G, W, HD, VD, FT, M, HC, R}
+struct HydrostaticDynamics{A, B, PS, GS, D, P, E, EF, G, W, HD, VD, FT, M, HC, R, HO}
     pressure_coefficient :: A          # A at z-faces, in Pa: p = A + B pˢ
     surface_pressure_coefficient :: B  # B at z-faces: p = A + B pˢ
     surface_pressure :: PS             # pˢ (prognostic, two-dimensional)
@@ -20,6 +20,7 @@ struct HydrostaticDynamics{A, B, PS, GS, D, P, E, EF, G, W, HD, VD, FT, M, HC, R
     moisture :: M                      # HydrostaticMoisture: the diagnostics of the moist column, or nothing (dry air)
     height_coordinate :: HC            # HydrostaticHeightCoordinate: the grid of physical heights, or nothing
     pressure_gradient_reference :: R   # reference atmosphere subtracted from the pressure-gradient force, or nothing
+    discretization :: HO               # horizontal discretization: FiniteVolume
 end
 
 """
@@ -145,6 +146,9 @@ Keyword arguments
   heights of the hydrostatic column in meters, updated in every `update_state!` and returned by
   [`physical_height_grid`](@ref Breeze.HydrostaticEquations.physical_height_grid), for kernel
   functions written for a height coordinate. The dynamics does not read it. Default `false`.
+- `discretization`: the horizontal discretization, [`FiniteVolume`](@ref Breeze.HydrostaticEquations.FiniteVolume)`()`
+  (finite volumes on the grid). Default: `nothing`, which takes the discretization of the grid,
+  `FiniteVolume()`.
 - `pressure_gradient_reference`: `nothing` (default) or a reference atmosphere such as
   [`StandardAtmosphereReference`](@ref Breeze.HydrostaticEquations.StandardAtmosphereReference)
   whose pressure-gradient force, zero in the continuous equations, is subtracted from the discrete
@@ -173,7 +177,8 @@ function HydrostaticDynamics(; surface_pressure = 101325,
                                hyperdiffusion = nothing,
                                vertical_diffusion = nothing,
                                physical_height_grid :: Bool = false,
-                               pressure_gradient_reference = nothing)
+                               pressure_gradient_reference = nothing,
+                               discretization = nothing)
 
     isnothing(pressure_coefficient) == isnothing(surface_pressure_coefficient) ||
         throw(ArgumentError("pressure_coefficient and surface_pressure_coefficient must be given together."))
@@ -185,7 +190,7 @@ function HydrostaticDynamics(; surface_pressure = 101325,
                                nothing, nothing, nothing, nothing, nothing, nothing,
                                hyperdiffusion, vertical_diffusion,
                                top_pressure, standard_pressure, nothing, physical_height_grid,
-                               pressure_gradient_reference)
+                               pressure_gradient_reference, discretization)
 end
 
 Adapt.adapt_structure(to, dynamics::HydrostaticDynamics) =
@@ -205,7 +210,8 @@ Adapt.adapt_structure(to, dynamics::HydrostaticDynamics) =
                         dynamics.standard_pressure,
                         adapt(to, dynamics.moisture),
                         adapt(to, dynamics.height_coordinate),
-                        adapt(to, dynamics.pressure_gradient_reference))
+                        adapt(to, dynamics.pressure_gradient_reference),
+                        adapt(to, dynamics.discretization))
 
 @regional HydrostaticDynamics
 
@@ -343,7 +349,8 @@ function AtmosphereModels.materialize_dynamics(dynamics::HydrostaticDynamics, gr
                                top_pressure, standard_pressure, nothing,
                                materialize_height_coordinate(dynamics.height_coordinate, grid, geopotential,
                                                              surface_geopotential, constants),
-                               materialize_pressure_gradient_reference(dynamics.pressure_gradient_reference, grid, constants))
+                               materialize_pressure_gradient_reference(dynamics.pressure_gradient_reference, grid, constants),
+                               materialize_discretization(dynamics.discretization, grid, dynamics))
 end
 
 # The horizontal velocities are prognostic; `w` is the diagnosed velocity through the coordinate surfaces.
