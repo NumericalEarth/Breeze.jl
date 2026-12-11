@@ -13,13 +13,17 @@ export sum_properties,
        transform_to_diameter,
        jacobian_diameter_transform,
        @adapt_architecture,
-       @regional
+       @regional,
+       field_restart_state,
+       restore_field_restart_state!,
+       restart_field_container
 
 using Adapt: Adapt
 using DocStringExtensions: DocStringExtensions
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Utils: getregion, _getregion
+using Oceananigans.Fields: Field
 
 #####
 ##### Docstring signatures
@@ -248,6 +252,74 @@ macro regional(T)
         @inline Oceananigans.Utils.getregion(x::$T, r) = $T($(outer_args...))
         @inline Oceananigans.Utils._getregion(x::$T, r) = $T($(inner_args...))
     end
+end
+
+#####
+##### Restart state of diagnosed fields that are state across steps
+#####
+
+# A container of closure fields whose every `Field` must survive a restart extends
+# `restart_field_container(::T) = true`; `field_restart_state` then walks its properties (and those of any
+# `NamedTuple`/`Tuple` or other such container inside it) and saves each distinct `Field` once, halos
+# included, under the path of its first occurrence. Aliased fields (a `NamedTuple` that points at fields
+# saved elsewhere) are saved once and restored once. Anything that is not a `Field` or a container is skipped.
+restart_field_container(x) = false
+
+function restart_fields(x)
+    found = Pair{Symbol, Any}[]
+    collect_restart_fields!(found, IdDict{Any, Nothing}(), x, "")
+    return found
+end
+
+collect_restart_fields!(found, seen, x, path) = restart_field_container(x) ? collect_restart_container!(found, seen, x, path) : found
+
+function collect_restart_fields!(found, seen, field::Field, path)
+    if !haskey(seen, field)
+        seen[field] = nothing
+        push!(found, Symbol(path) => field)
+    end
+    return found
+end
+
+function collect_restart_fields!(found, seen, t::Union{NamedTuple, Tuple}, path)
+    for (name, value) in pairs(t)
+        collect_restart_fields!(found, seen, value, child_path(path, name))
+    end
+    return found
+end
+
+function collect_restart_container!(found, seen, x, path)
+    for name in propertynames(x)
+        collect_restart_fields!(found, seen, getproperty(x, name), child_path(path, name))
+    end
+    return found
+end
+
+child_path(path, name) = isempty(path) ? string(name) : string(path, ".", name)
+
+"""
+    field_restart_state(container)
+
+The restart state of every distinct `Field` in `container` (see `restart_field_container`), as a
+`NamedTuple` keyed by the path of each field, such as `Symbol("closure_fields.Kᵘ")`.
+"""
+function field_restart_state(x)
+    found = restart_fields(x)
+    names = Tuple(first(p) for p in found)
+    return NamedTuple{names}(Tuple(Oceananigans.prognostic_state(last(p)) for p in found))
+end
+
+"""
+    restore_field_restart_state!(container, from)
+
+Restore the fields of `container` from `from = field_restart_state(...)`. A field of the container
+that `from` lacks is left as it is.
+"""
+function restore_field_restart_state!(x, from)
+    for (name, field) in restart_fields(x)
+        haskey(from, name) && Oceananigans.restore_prognostic_state!(field, getproperty(from, name))
+    end
+    return x
 end
 
 end # module Utils

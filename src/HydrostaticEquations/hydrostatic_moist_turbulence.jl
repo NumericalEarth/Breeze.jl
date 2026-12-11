@@ -59,7 +59,8 @@ using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure, TKE_NAME, buoyancy_p
                                  compute_mixing_length!, mixing_length_stratification, closure_mixing_length,
                                  compute_column_stability!, subgrid_distribution,
                                  _compute_tke_closure_fields!, _compute_tke_implicit_linear_coefficient!
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, @regional
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, @regional, field_restart_state, restore_field_restart_state!
+import Breeze.Utils: restart_field_container
 
 using DocStringExtensions: TYPEDEF
 
@@ -516,11 +517,21 @@ end
 Base.summary(mixing::MoistTurbulentMixing) = string("MoistTurbulentMixing(", summary(mixing.closure), ")")
 Base.show(io::IO, mixing::MoistTurbulentMixing) = print(io, summary(mixing))
 
-# The ledger accumulates over the integration, so a restart carries it on
-Oceananigans.prognostic_state(mixing::MoistTurbulentMixing) = Oceananigans.prognostic_state(mixing.ledger)
+# The ledger accumulates over the integration, so a restart carries it on. The closure fields (diffusivities,
+# lengths, stabilities), heights, surface fluxes and scratch of the mixing are diagnosed in one step and some are
+# read in the next, so the restart carries all of them too, halos included: a resumed run continues bitwise.
+restart_field_container(::MoistTurbulentMixing) = true
+
+Oceananigans.prognostic_state(mixing::MoistTurbulentMixing) =
+    (ledger = Oceananigans.prognostic_state(mixing.ledger), closure_state = field_restart_state(mixing))
 
 function Oceananigans.restore_prognostic_state!(mixing::MoistTurbulentMixing, from::NamedTuple)
-    Oceananigans.restore_prognostic_state!(mixing.ledger, from)
+    if haskey(from, :closure_state)
+        restore_field_restart_state!(mixing, from.closure_state)
+        Oceananigans.restore_prognostic_state!(mixing.ledger, from.ledger)
+    else # older checkpoints hold the ledger only
+        Oceananigans.restore_prognostic_state!(mixing.ledger, from)
+    end
     return mixing
 end
 
@@ -1302,9 +1313,22 @@ AtmosphereModels.compute_extended_closure_fields!(::ColumnClosureFields, closure
 AtmosphereModels.compute_closure_tendencies!(Gⁿ, ::ColumnClosureFields, ::TKEBasedTurbulenceClosure, model) = nothing
 Oceananigans.BoundaryConditions.fill_halo_regions!(::ColumnClosureFields, args...; kwargs...) = nothing
 
-Oceananigans.prognostic_state(fields::ColumnClosureFields) = Oceananigans.prognostic_state(fields.mixing)
+# The closure's state across steps: the mixing (ledger and every diagnosed field, see `MoistTurbulentMixing`) and the
+# fields of the stage solves (`ledger_start`, the trial velocities) with the stage weight
+restart_field_container(::ColumnClosureFields) = true
+
+Oceananigans.prognostic_state(fields::ColumnClosureFields) =
+    (ledger = Oceananigans.prognostic_state(fields.mixing.ledger), closure_state = field_restart_state(fields),
+     ledger_weight = fields.ledger_weight[])
+
 function Oceananigans.restore_prognostic_state!(fields::ColumnClosureFields, from::NamedTuple)
-    Oceananigans.restore_prognostic_state!(fields.mixing, from)
+    if haskey(from, :closure_state)
+        restore_field_restart_state!(fields, from.closure_state)
+        Oceananigans.restore_prognostic_state!(fields.mixing.ledger, from.ledger)
+        fields.ledger_weight[] = from.ledger_weight
+    else # older checkpoints hold the ledger only
+        Oceananigans.restore_prognostic_state!(fields.mixing, from)
+    end
     return fields
 end
 
