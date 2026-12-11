@@ -181,6 +181,7 @@ const TEST_GROUPS = Dict(
         "hydrostatic_rayleigh_sponge",
         "hydrostatic_restart",
         "hydrostatic_spectral_dynamics",
+        "hydrostatic_spectral_sigma_one_moment",
         "hydrostatic_split_explicit",
         "hydrostatic_split_explicit_stability",
         "hydrostatic_surface_heating_smoke",
