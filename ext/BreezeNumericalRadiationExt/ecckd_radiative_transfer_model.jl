@@ -41,6 +41,11 @@ end
 # Dispatch on `atmospheric_state::ColumnWorkspace`, disjoint from RRTMGP's `AtmosphericState`.
 const EcCKDRadiativeTransferModel = RadiativeTransferModel{<:Any, <:Any, <:Any, <:BackgroundAtmosphere, <:ColumnWorkspace}
 
+# The interface pressures of the column state are read with `AtmosphereModels.level_pressure` from
+# the dynamics that carry them (see `grid_interface_pressure`). The method is explicit because the
+# type is also a `RadiativeTransferModel` with a `BackgroundAtmosphere`, like the RRTMGP models.
+AtmosphereModels.uses_level_pressure(::EcCKDRadiativeTransferModel) = true
+
 # The gases of the column optics, in the order of the ecCKD tables: dry air (N₂, O₂ and the trace
 # gases the tables fold into it), the two spatially varying gases, and the well-mixed gases of
 # `BackgroundAtmosphere` the reference models tabulate.
