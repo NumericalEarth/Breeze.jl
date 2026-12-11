@@ -2276,29 +2276,26 @@ end
     @test abs(on.residual) < abs(off.residual)
 end
 
-# Gate 2: an exact-configuration restart with the fixer on. The reference is recomputed from the state and
-# the ledgers at the start of every step, so the fixer keeps nothing between steps: a model restored from the
-# prognostic state of a completed step continues as the uninterrupted run does, bitwise wherever the run
-# without the fixer does. On the pressure-level grid of this branch the restart is not bitwise even without
-# the fixer (the density of the grid is history; its fix is on another branch): there the fixer must not
-# make the restart worse, and with the uninterrupted run updated at the restart point both are bitwise.
-# `resync`: the uninterrupted run is updated where the other restarts. MIS3C-exponential ends its step with
-# physics after its last `update_state!`, so a restart, which updates the restored state, starts from fresher
-# diagnostics than the uninterrupted run; updated at the same point, the two are compared exactly.
-function restart_differences(build, Δt; resync = false)
+# Gate 2: an exact-configuration restart with the fixer on and off. The reference of the fixer is recomputed
+# from the state and the ledgers at the start of every step, so the fixer keeps nothing between steps. The
+# model is restored with its prognostic state and its diagnosed state (`diagnostic_restart_state`), without
+# `update_state!`: MIS3C-exponential ends its step with physics after its last `update_state!`, and
+# `update_state!` re-diagnoses the density of a pressure-level grid and the saturation adjustment only to
+# rounding, so a restart that called it would start from a state that differs in the last bits.
+function restart_differences(build, Δt)
     continuous = build()
     for n in 1:6
         time_step!(continuous, Δt)
-        n == 3 && resync && Oceananigans.TimeSteppers.update_state!(continuous)
     end
     restarted = build()
     for _ in 1:3
         time_step!(restarted, Δt)
     end
     state = deepcopy(Oceananigans.prognostic_state(restarted))
+    diagnosed = deepcopy(Breeze.AtmosphereModels.diagnostic_restart_state(restarted))
     restarted = build()
     Oceananigans.restore_prognostic_state!(restarted, state)
-    Oceananigans.TimeSteppers.update_state!(restarted)
+    Breeze.AtmosphereModels.restore_diagnostic_restart_state!(restarted, diagnosed)
     for _ in 1:3
         time_step!(restarted, Δt)
     end
@@ -2307,17 +2304,11 @@ function restart_differences(build, Δt; resync = false)
                 for name in keys(fields))
 end
 
-@testset "Energy fixer, restart from the prognostic state [$case]" for (case, build, Δt) in
+@testset "Energy fixer, restart from the prognostic and diagnosed state [$case]" for (case, build, Δt) in
         (("dry, σ", () -> dry_energy_fixer_model(energy_fixer_grids.σ), 900), ("moist, pressure levels", moist_energy_fixer_model, 600))
     off = with_energy_fixer(() -> restart_differences(build, Δt), false)
     on = with_energy_fixer(() -> restart_differences(build, Δt), true)
     @info "Energy fixer, restart [$case]: largest differences from the uninterrupted run" off on
-    @test all(iszero, values(on)) == all(iszero, values(off))
-    case == "dry, σ" && @test all(iszero, values(on))
-    @test maximum(values(on)) ≤ 10 * maximum(values(off)) + eps()
-    # Measured: dry σ bitwise; moist pressure levels 1e-9 in ρθ with and without the fixer, bitwise with `resync`
-    off = with_energy_fixer(() -> restart_differences(build, Δt; resync = true), false)
-    on = with_energy_fixer(() -> restart_differences(build, Δt; resync = true), true)
     @test all(iszero, values(off))
     @test all(iszero, values(on))
 end
