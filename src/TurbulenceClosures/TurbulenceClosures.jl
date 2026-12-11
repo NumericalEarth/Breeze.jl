@@ -77,7 +77,8 @@ using Oceananigans.Operators: Az, volume
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.Utils: Utils, @apply_regionally, KernelParameters, launch!, prettysummary
 
-using Breeze.Utils: @regional
+using Breeze.Utils: @regional, field_restart_state, restore_field_restart_state!
+import Breeze.Utils: restart_field_container
 using ..AtmosphereModels: AtmosphereModels
 using ..BoundaryConditions: BoundaryConditions as AtmosphereBoundaryConditions, DefaultGustiness, TKEGustiness
 

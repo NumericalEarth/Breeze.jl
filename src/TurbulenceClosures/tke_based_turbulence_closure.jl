@@ -845,5 +845,11 @@ function Base.show(io::IO, closure::TKEBasedTurbulenceClosure)
               "├── subgrid_distribution: ", summary(closure.subgrid_distribution), "\n")
 end
 
-Oceananigans.prognostic_state(::TKEClosureFields) = nothing
+# The diffusivities, lengths, stabilities and the subgrid cloud are diagnosed in one step and read in the next (the
+# lagged statistics of P3, McICA's cloud, the diffusivities before they are rediagnosed), so a restart carries every
+# one of them, halos included: a resumed run then continues bitwise
+restart_field_container(::TKEClosureFields) = true
+Oceananigans.prognostic_state(closure_fields::TKEClosureFields) = field_restart_state(closure_fields)
+Oceananigans.restore_prognostic_state!(closure_fields::TKEClosureFields, from) = restore_field_restart_state!(closure_fields, from)
+# Older checkpoints hold nothing for these fields
 Oceananigans.restore_prognostic_state!(closure_fields::TKEClosureFields, ::Nothing) = closure_fields

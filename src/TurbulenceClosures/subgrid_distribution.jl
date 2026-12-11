@@ -174,6 +174,7 @@ struct SubgridCloudFields{BF, M, C, P}
 end
 
 @regional SubgridCloudFields
+restart_field_container(::SubgridCloudFields) = true
 
 Adapt.adapt_structure(to, f::SubgridCloudFields) =
     SubgridCloudFields(f.energetics, adapt(to, f.moments), adapt(to, f.cloud),
