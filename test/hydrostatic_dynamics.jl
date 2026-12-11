@@ -63,10 +63,9 @@ end
                               timestepper_kwargs=(; tableau=:MIS3C, inner_solver=forward_backward))
     @test model.timestepper.substepper.inner_solver === forward_backward
 
-    # and without either, the default
-    model = hydrostatic_model(grid; dynamics=HydrostaticDynamics(), timestepper=:GravityWaveMultirateInfinitesimalStep,
-                              timestepper_kwargs=(; tableau=:MIS3C))
-    @test model.timestepper.substepper.inner_solver === forward_backward
+    @test_throws ArgumentError hydrostatic_model(grid; dynamics=HydrostaticDynamics(),
+                                                 timestepper=:GravityWaveMultirateInfinitesimalStep,
+                                                 timestepper_kwargs=(; tableau=:MIS3C))
 end
 
 #####

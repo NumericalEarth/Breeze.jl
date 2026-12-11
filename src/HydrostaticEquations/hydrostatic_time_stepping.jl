@@ -83,6 +83,8 @@ enters by a route the checks of the forcing and of the boundary conditions do no
 the integration instead of being carried with the constants of dry air.
 """
 function validate_dry_state(model)
+    validates_state(model.timestepper) || return nothing
+
     ρqᵛ = model.moisture_density
     (iszero(minimum(ρqᵛ)) && iszero(maximum(ρqᵛ))) ||
         throw(ArgumentError("The equations of HydrostaticDynamics are those of dry air, and the moisture " *
@@ -161,7 +163,7 @@ function AtmosphereModels.initialize_model_thermodynamics!(model::HydrostaticMod
     supports_hydrostatic_dynamics(model.microphysics) ||
         unsupported_by_hydrostatic_dynamics("the microphysics $(summary(model.microphysics)), which has not " *
                                             "been adapted to its vertical coordinate,")
-    requires_pressure_level_grid(model.microphysics) && !has_pressure_levels(model.grid) &&
+    unsupported_label_grid_microphysics(model) &&
         throw(ArgumentError("HydrostaticDynamics with $(summary(model.microphysics)) requires a PressureLevelGrid " *
                             "(z = PressureLevelVerticalDiscretization(A, B)): the scheme reads Δz as a physical " *
                             "depth, and on this grid Δz is a label of the coordinate."))
@@ -175,6 +177,7 @@ function AtmosphereModels.initialize_model_thermodynamics!(model::HydrostaticMod
     validate_velocity_forcing(model.forcing.u, :u)
     validate_velocity_forcing(model.forcing.v, :v)
 
+    project_surface_pressure!(model.dynamics.discretization, model.dynamics)
     diagnose_layer_mass_of_new_state!(model)
 
     return nothing
@@ -212,6 +215,7 @@ function Fields.set!(model::HydrostaticModel; pˢ=nothing, kw...)
                             "variables are the velocities u and v."))
 
     isnothing(pˢ) || set!(model.dynamics.surface_pressure, pˢ)
+    isnothing(pˢ) || project_surface_pressure!(model.dynamics.discretization, model.dynamics)
     diagnose_layer_mass_of_new_state!(model)
     invoke(set!, Tuple{AtmosphereModel}, model; kw...)
     validate_dry_state(model)

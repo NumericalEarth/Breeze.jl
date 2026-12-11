@@ -20,6 +20,7 @@ export
     CompressibleModel,
     HydrostaticDynamics,
     FiniteVolume,
+    SpectralTransform,
     SplitExplicitTimeDiscretization,
     AcousticOuterScheme,
     WickerSkamarock3,
@@ -333,7 +334,7 @@ include("KinematicDriver/KinematicDriver.jl")
 using .KinematicDriver: PrescribedDensity, PrescribedDynamics, KinematicModel
 
 include("HydrostaticEquations/HydrostaticEquations.jl")
-using .HydrostaticEquations: HydrostaticDynamics, FiniteVolume
+using .HydrostaticEquations: HydrostaticDynamics, FiniteVolume, SpectralTransform
 
 include("TimeSteppers/TimeSteppers.jl")
 using .TimeSteppers

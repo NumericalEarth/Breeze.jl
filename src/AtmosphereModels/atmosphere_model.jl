@@ -180,10 +180,6 @@ function AtmosphereModel(grid;
     # Use default dynamics if not specified
     isnothing(dynamics) && (dynamics = default_dynamics(grid, thermodynamic_constants))
 
-    # Use default timestepper for the dynamics if not specified
-    isnothing(timestepper) && (timestepper = default_timestepper(dynamics))
-    validate_timestepper(timestepper, dynamics)
-
     # Validate that velocity boundary conditions are only provided for dynamics that support them
     validate_velocity_boundary_conditions(dynamics, boundary_conditions)
 
@@ -200,8 +196,8 @@ function AtmosphereModel(grid;
         # TODO: check that tracer+momentum advection were not independently set.
         scalar_advection = momentum_advection = advection
     else
-        (momentum_advection isa DefaultValue) && (momentum_advection = Centered(order=2))
-        (scalar_advection isa DefaultValue) && (scalar_advection = Centered(order=2))
+        (momentum_advection isa DefaultValue) && (momentum_advection = Centered(eltype(grid); order=2))
+        (scalar_advection isa DefaultValue) && (scalar_advection = Centered(eltype(grid); order=2))
     end
 
     # Check halos and throw an error if the grid's halo is too small
@@ -327,6 +323,11 @@ function AtmosphereModel(grid;
                                                         prognostic_microphysical_fields,
                                                         tracers)
 
+    # A dynamics that applies the closure itself, in its own column physics, takes it here (its tracers,
+    # its boundary conditions and its halo have been set up above, as for any closure): the model then
+    # carries no closure, and what the dynamics has built of it as its closure fields.
+    closure, column_closure_fields = column_physics_closure(dynamics, closure, grid, clock)
+
     implicit_solver = implicit_diffusion_solver(time_discretization(closure), grid)
 
     # Build a vertical tridiagonal solver for adaptive implicit vertical advection even when the
@@ -337,17 +338,13 @@ function AtmosphereModel(grid;
         implicit_solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
     end
 
-    # Only pass `dynamics` to time steppers that accept it (Breeze's acoustic and SSP steppers).
-    # Oceananigans' built-in time steppers (RungeKutta3, QuasiAdamsBashforth2) do not.
-    if timestepper_uses_dynamics(timestepper)
-        timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; dynamics, implicit_solver,
-                                              cache_advecting_state = advection_needs_solver,
-                                              moisture_forcing_names = moisture_forcing_names(microphysics),
-                                              microphysical_names = prognostic_field_names(microphysics),
-                                              timestepper_kwargs...)
-    else
-        timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
-    end
+    # The time stepper of the dynamics and of its momentum advection: the default of the dynamics when
+    # none is given (`timestepper = nothing`), validated and built by `materialize_timestepper`
+    dynamics_stepper_kwargs = (cache_advecting_state = advection_needs_solver,
+                               moisture_forcing_names = moisture_forcing_names(microphysics),
+                               microphysical_names = prognostic_field_names(microphysics))
+    timestepper = materialize_timestepper(timestepper, dynamics, materialized_advection.momentum, grid, prognostic_model_fields;
+                                          implicit_solver, dynamics_stepper_kwargs, timestepper_kwargs...)
     pressure_solver = dynamics_pressure_solver(dynamics, grid)
 
     moisture_specific = moisture_specific_name(microphysics)
@@ -375,7 +372,9 @@ function AtmosphereModel(grid;
     # `materialize_closure` (extended in `SingleColumnMode`) maps over the array and moves it to the
     # grid architecture; a scalar closure just gets `with_tracers`.
     closure = materialize_closure(closure, scalar_names, arch)
-    closure_fields = build_closure_fields(nothing, grid, clock, scalar_names, regularized_boundary_conditions, closure)
+    closure_fields = isnothing(column_closure_fields) ?
+                     build_closure_fields(nothing, grid, clock, scalar_names, regularized_boundary_conditions, closure) :
+                     column_closure_fields
 
     # What the closure keeps from stage to stage of a time stepper that recombines its stages.
     timestepper = materialize_closure_stage_storage(timestepper, closure_fields, closure, grid)
@@ -423,6 +422,16 @@ function AtmosphereModel(grid;
     return model
 end
 
+"""
+    column_physics_closure(dynamics, closure, grid, clock)
+
+Return `(closure, closure_fields)` for a model with the materialized `dynamics`: the `closure` as it
+is and `nothing`, for which `AtmosphereModel` builds the closure fields and applies the closure in its
+tendencies (the default); or `nothing` and the object with which the dynamics applies the closure
+itself, once per time step in its column physics, which the model then carries as its closure fields.
+"""
+column_physics_closure(dynamics, closure, grid, clock) = (closure, nothing)
+
 # Extended, on `Val`s of the time stepper name, by dynamics that only one time stepper integrates
 validate_timestepper(timestepper, dynamics) = nothing
 validate_timestepper(name::Symbol, dynamics) = validate_timestepper(Val(name), dynamics)
@@ -434,6 +443,36 @@ timestepper_uses_dynamics(::Val{:SSPRungeKutta3}) = true
 timestepper_uses_dynamics(::Val{:AcousticRungeKutta3}) = true
 timestepper_uses_dynamics(::Val{:MultirateInfinitesimalStep}) = true
 timestepper_uses_dynamics(s::Symbol) = timestepper_uses_dynamics(Val(s))
+
+"""
+    materialize_timestepper(timestepper, dynamics, momentum_advection, grid, prognostic_fields;
+                            implicit_solver, dynamics_stepper_kwargs, timestepper_kwargs...)
+
+Return the time stepper of an `AtmosphereModel`, built by its constructor from the `timestepper` keyword
+(a name, or `nothing` for the default), the materialized `dynamics` and the materialized
+`momentum_advection`. The default method takes `default_timestepper(dynamics)` when `timestepper` is
+`nothing`, validates the name for the dynamics (`validate_timestepper`) and builds the `TimeStepper` of
+that name with `timestepper_kwargs`; a time stepper that accepts the dynamics (`timestepper_uses_dynamics`)
+also takes `dynamics` and `dynamics_stepper_kwargs`.
+
+A dynamics extends this function for a momentum advection scheme that needs a time stepper of its own.
+"""
+function materialize_timestepper(timestepper, dynamics, momentum_advection, grid, prognostic_fields;
+                                 implicit_solver, dynamics_stepper_kwargs = NamedTuple(), timestepper_kwargs...)
+
+    # Use default timestepper for the dynamics if not specified
+    isnothing(timestepper) && (timestepper = default_timestepper(dynamics))
+    validate_timestepper(timestepper, dynamics)
+
+    # Only pass `dynamics` to time steppers that accept it (Breeze's acoustic and SSP steppers).
+    # Oceananigans' built-in time steppers (RungeKutta3, QuasiAdamsBashforth2) do not.
+    if timestepper_uses_dynamics(timestepper)
+        return atmosphere_time_stepper(timestepper, grid, prognostic_fields; dynamics, implicit_solver,
+                                       dynamics_stepper_kwargs..., timestepper_kwargs...)
+    else
+        return atmosphere_time_stepper(timestepper, grid, prognostic_fields; implicit_solver, timestepper_kwargs...)
+    end
+end
 
 function Base.summary(model::AtmosphereModel)
     A = nameof(typeof(model.grid.architecture))

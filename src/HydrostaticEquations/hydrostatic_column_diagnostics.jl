@@ -94,10 +94,20 @@ function AtmosphereModels.compute_total_density!(model::HydrostaticModel)
 
     fill_scalar_halos!(grid, (dynamics.density, dynamics.pressure, dynamics.exner_function))
 
-    validate_layer_mass(dynamics)
+    validates_state(model.timestepper) && validate_layer_mass(dynamics)
 
     return nothing
 end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether `update_state!` checks the state of a model with `timestepper` (`validate_layer_mass` and
+`validate_dry_state`). Each check needs a minimum or a maximum of a field on the host, for which the
+host waits for the device: a time stepper may return `false` for the stages of a step and `true` for
+the update of the state that ends the step, because a state that is not a number stays so until then.
+"""
+validates_state(timestepper) = true
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

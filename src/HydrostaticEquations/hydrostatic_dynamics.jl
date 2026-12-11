@@ -20,7 +20,7 @@ struct HydrostaticDynamics{A, B, PS, GS, D, P, E, EF, G, W, HD, VD, FT, M, HC, R
     moisture :: M                      # HydrostaticMoisture: the diagnostics of the moist column, or nothing (dry air)
     height_coordinate :: HC            # HydrostaticHeightCoordinate: the grid of physical heights, or nothing
     pressure_gradient_reference :: R   # reference atmosphere subtracted from the pressure-gradient force, or nothing
-    discretization :: HO               # horizontal discretization: FiniteVolume
+    discretization :: HO               # horizontal discretization: FiniteVolume, or a spectral transform operator
 end
 
 """
@@ -147,8 +147,10 @@ Keyword arguments
   [`physical_height_grid`](@ref Breeze.HydrostaticEquations.physical_height_grid), for kernel
   functions written for a height coordinate. The dynamics does not read it. Default `false`.
 - `discretization`: the horizontal discretization, [`FiniteVolume`](@ref Breeze.HydrostaticEquations.FiniteVolume)`()`
-  (finite volumes on the grid). Default: `nothing`, which takes the discretization of the grid,
-  `FiniteVolume()`.
+  (finite volumes on the grid) or [`SpectralTransform`](@ref Breeze.HydrostaticEquations.SpectralTransform)`()`
+  (spherical harmonic transforms on the columns of a Gaussian grid). Default: `nothing`, which takes the
+  discretization of the grid: `SpectralTransform()` on the grid of `spectral_column_grid` and
+  `FiniteVolume()` on every other grid.
 - `pressure_gradient_reference`: `nothing` (default) or a reference atmosphere such as
   [`StandardAtmosphereReference`](@ref Breeze.HydrostaticEquations.StandardAtmosphereReference)
   whose pressure-gradient force, zero in the continuous equations, is subtracted from the discrete
@@ -290,12 +292,15 @@ function validate_hybrid_coefficients(grid, A, B, standard_pressure)
     return nothing
 end
 
+broadcast_column!(column, data) = (interior(column) .= data; nothing)
+
 # A column of z-face values, readable in kernels at any (i, j)
 function z_face_column_field(grid, values)
     column = Field{Nothing, Nothing, Face}(grid)
     FT = eltype(grid)
     data = on_architecture(architecture(grid), reshape(convert(Vector{FT}, values), 1, 1, :))
-    @apply_regionally copyto!(interior(column), data)
+    # Broadcast, not copy: on a grid with Flat horizontal directions the reduced field keeps every column
+    @apply_regionally broadcast_column!(column, data)
     return column
 end
 
