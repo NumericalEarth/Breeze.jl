@@ -58,6 +58,8 @@ using Oceananigans.Utils: launch!
 using SpeedyWeather: SpeedyWeather, SpectralGrid, FullGaussianGrid, OctahedralGaussianGrid
 using SpeedyWeather.SpeedyTransforms: SpectralTransform, transform!, curl!, divergence!, ∇!, UV_from_vordiv!
 using SpeedyWeather.RingGrids: RingGrids
+using SpeedyWeather: SpeedyTransforms
+using SpeedyWeather.LowerTriangularArrays: LowerTriangularArray
 
 using Adapt: Adapt
 using KernelAbstractions: @kernel, @index

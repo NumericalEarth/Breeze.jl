@@ -1875,6 +1875,46 @@ end
     @test T.scratch.grid ≈ g.data rtol = 1e-12
 end
 
+# External drivers call SpeedyWeather's transforms with the transform of the operator: a batched transform
+# goes to the SpectralTransform it was built for, the one a :fft model has
+@testset "SpeedyWeather's transform! with the batched transform of a model" begin
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    default = ext.SPECTRAL_TRANSFORM[]
+    operator(kind) = try
+        ext.SPECTRAL_TRANSFORM[] = kind
+        grid = spectral_column_grid(CPU(), Float64; truncation = 21, σ_faces = collect(range(1, 0, length = 5)))
+        model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5), coriolis = nothing)
+        model.dynamics.horizontal_operator
+    finally
+        ext.SPECTRAL_TRANSFORM[] = default
+    end
+    T = operator(:batched).transform
+    S = operator(:fft).transform
+    @test T isa ext.BatchedSpectralTransform
+    @test ext.speedy_transform(T) isa SpeedyWeather.SpectralTransform
+    @test ext.speedy_transform(T) === ext.speedy_transform(T)   # built once
+
+    nlayers = 4
+    f = zeros(Float64, S.grid, nlayers)
+    f.data .= [sin(i + 0.3k) + 0.1 * cos(7i * k) for i in axes(f.data, 1), k in 1:nlayers]
+    sᵀ = zeros(ComplexF64, S.spectrum, nlayers)
+    sˢ = zeros(ComplexF64, S.spectrum, nlayers)
+    SpeedyWeather.transform!(sᵀ, f, T)
+    SpeedyWeather.transform!(sˢ, f, S)
+    @test sᵀ.data ≈ sˢ.data rtol = 1e-13
+
+    gᵀ = zeros(Float64, S.grid, nlayers)
+    gˢ = zeros(Float64, S.grid, nlayers)
+    SpeedyWeather.transform!(gᵀ, sˢ, T)
+    SpeedyWeather.transform!(gˢ, sˢ, S)
+    @test gᵀ.data ≈ gˢ.data rtol = 1e-13
+    SpeedyWeather.transform!(gᵀ, sˢ, T; unscale_coslat = true)
+    SpeedyWeather.transform!(gˢ, sˢ, S; unscale_coslat = true)
+    @test gᵀ.data ≈ gˢ.data rtol = 1e-13
+
+    @test SpeedyWeather.transform(f, T).data ≈ sˢ.data rtol = 1e-13
+end
+
 # The Fourier stage of high truncations (complex FFT plans, shared by the ring lengths) against the Fourier sums
 @testset "Batched spectral transform with FFT plans [$ring_grid]" for ring_grid in (:octahedral, :full)
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
