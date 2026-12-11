@@ -154,6 +154,7 @@ export
     BulkSensibleHeatFlux,
     BulkVaporFlux,
     PolynomialCoefficient,
+    SimilarityDragCoefficient,
     FittedStabilityFunction,
     FilteredSurfaceVelocities,
     FilteredSurfaceScalar,

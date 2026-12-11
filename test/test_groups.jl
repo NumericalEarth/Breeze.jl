@@ -44,6 +44,7 @@ const TEST_GROUPS = Dict(
         "quality_assurance",
         "reference_states",
         "saturation_adjustment",
+        "similarity_drag_coefficient",
         "static_energy_phase_changes",
         "stochastic_rounding",
         "terrain_divergence_damping",
