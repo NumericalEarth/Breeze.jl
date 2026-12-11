@@ -70,7 +70,7 @@ struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, GT, S, SG}
     fourier_stage :: Symbol         # :dft, :fft or :auto (see `FOURIER_STAGE`), fixed when the transform is built
     scratch :: S
 
-    speedy_spectral_grid :: SG      # the SpectralGrid of SpeedyWeather the transform is for
+    for_spectral_grid :: SG         # the SpectralGrid of SpeedyWeather the transform is for
     speedy :: Base.RefValue{Any}    # its `SpectralTransform`, built when first needed (`speedy_transform`)
 end
 
@@ -101,7 +101,7 @@ gradient_data(x) = Array(x.data)
 # `fourier_stage` is not a public option: the default of the internal switch, read here once, is what a
 # model gets, and the tests and benchmarks of the stage build their transforms with the other values
 function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius, fourier_stage = FOURIER_STAGE[],
-                                  speedy_spectral_grid = nothing)
+                                  for_spectral_grid = nothing)
     fourier_stage ∈ (:auto, :dft, :fft) ||
         throw(ArgumentError("The Fourier stage must be :auto, :dft or :fft, got :$fourier_stage"))
 
@@ -217,7 +217,7 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
                                     on_device(convert(Vector{CT}, twiddles)), real_array(coslat⁻¹), gradients,
                                     on_device(convert(Vector{Int32}, l_indices)), on_device(convert(Vector{Int32}, m_indices)),
                                     fourier_stage, scratch,
-                                    something(speedy_spectral_grid, spectral_grid), Ref{Any}(nothing))
+                                    something(for_spectral_grid, spectral_grid), Ref{Any}(nothing))
 end
 
 """
@@ -227,7 +227,7 @@ The `SpeedyTransforms.SpectralTransform` of the grid that `T` transforms: the tr
 `:fft` model has in its place, which SpeedyWeather's functions take. Built on the first call, and kept.
 """
 function speedy_transform(T::BatchedSpectralTransform)
-    isnothing(T.speedy[]) && (T.speedy[] = SpectralTransform(T.speedy_spectral_grid))
+    isnothing(T.speedy[]) && (T.speedy[] = SpectralTransform(T.for_spectral_grid))
     return T.speedy[]
 end
 

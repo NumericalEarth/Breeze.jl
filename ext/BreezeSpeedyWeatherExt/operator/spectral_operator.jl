@@ -34,7 +34,7 @@ const SPECTRAL_TRANSFORM = Ref(:batched)
 function spectral_transform(spectral_grid, kind::Symbol, arch, grid)
     kind === :batched && return BatchedSpectralTransform(arch, eltype(grid), grid.conformal_mapping,
                                                          batched_transform_columns(size(grid, 3)); radius = grid.radius,
-                                                         speedy_spectral_grid = spectral_grid)
+                                                         for_spectral_grid = spectral_grid)
     kind === :matrix && return SpeedyWeather.MatrixSpectralTransform(spectral_grid)
     kind === :fft && return SpeedyTransforms.SpectralTransform(spectral_grid)
     throw(ArgumentError("SPECTRAL_TRANSFORM must be :batched, :fft or :matrix, got :$kind"))
