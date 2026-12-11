@@ -4,7 +4,7 @@ using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Fields: AbstractField
 using Oceananigans.Grids: AbstractGrid, Center, Face, Flat
 using Oceananigans.Operators: ∂zᶜᶜᶠ, Δzᶜᶜᶜ
-using Oceananigans.Advection: Centered, UpwindBiased, AbstractUpwindBiasedAdvectionScheme, _biased_interpolate_zᵃᵃᶠ, bias
+using Oceananigans.Advection: Centered, UpwindBiased, AbstractUpwindBiasedAdvectionScheme, biased_interpolate_zᶜᶜᶠ, bias
 using Oceananigans.Utils: prettysummary
 using Adapt: Adapt
 
@@ -149,7 +149,7 @@ end
 # face and given explicitly at the two boundary faces
 @inline function w_ϕᵃᵃᶠ(i, j, k, grid, scheme, w, ϕ, lower_bound)
     @inbounds wᵏ = w[i, j, k]
-    ϕ̃ = _biased_interpolate_zᵃᵃᶠ(i, j, k, grid, scheme, bias(wᵏ), ϕ)
+    ϕ̃ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, scheme, bias(wᵏ), ϕ)
     ϕᵇ = boundary_upwind_value(i, j, k, grid, wᵏ, ϕ, lower_bound)
     boundary = (k == 1) | (k == grid.Nz + 1)
     return wᵏ * ifelse(boundary, ϕᵇ, ϕ̃)
