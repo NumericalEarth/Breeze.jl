@@ -870,6 +870,16 @@ function launch_surface_stress!(mixing, model, Δt)
     return nothing
 end
 
+# Whether the stress of the ground is zero everywhere, halos included, as in a coupled model whose exchange applies
+# it (operator split): then `_apply_surface_stress!` adds `Δt * 0 / μ` and only copies the velocities, and a copy
+# of the parent arrays (halos included) gives the same velocities and the same halos without the kernels and the
+# halo fill. A reduction per call, on the device.
+zero_surface_stress(fluxes) = all_zero_parent(parent(fluxes.x_stress)) && all_zero_parent(parent(fluxes.y_stress))
+all_zero_parent(a::AbstractArray) = !any(!iszero, a)
+all_zero_parent(a::Oceananigans.Utils.MultiRegionObject) = all(all_zero_parent, a.regional_objects)
+
+copy_parent!(destination, source) = (parent(destination) .= parent(source); nothing)
+
 function launch_velocity_mixing!(mixing, model, Δt)
     grid = model.grid
     arch = grid.architecture
@@ -1456,7 +1466,8 @@ function prepare_column_closure!(mixing, model)
     fill_mixing_halos!(model)
 
     compute_bulk_surface_fluxes!(fluxes, mixing.surface_exchange, model)
-    fill_halo_regions!((fluxes.x_stress, fluxes.y_stress))
+    # A stress that is zero, halos included, keeps zero halos
+    zero_surface_stress(fluxes) || fill_halo_regions!((fluxes.x_stress, fluxes.y_stress))
 
     compute_physical_heights!(mixing.heights, model)
 
@@ -1496,9 +1507,17 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
 
     if TKE_NAME ∈ names
         trial = fields.trial_velocities
-        @apply_regionally launch_trial_velocity_mixing!(trial, mixing, model, Δt)
-        fill_halo_regions!((trial.x_velocity, trial.y_velocity))
-        fill_halo_regions!((trial.x_velocity★, trial.y_velocity★))
+        if zero_surface_stress(mixing.surface_fluxes)
+            # The trial starts from the velocities themselves, whose halos are filled (`prepare_column_closure!`)
+            @apply_regionally copy_parent!(trial.x_velocity★, u)
+            @apply_regionally copy_parent!(trial.y_velocity★, v)
+            @apply_regionally launch_trial_velocity_mixing!(trial, mixing, model, Δt, false)
+            fill_halo_regions!((trial.x_velocity, trial.y_velocity))
+        else
+            @apply_regionally launch_trial_velocity_mixing!(trial, mixing, model, Δt)
+            fill_halo_regions!((trial.x_velocity, trial.y_velocity))
+            fill_halo_regions!((trial.x_velocity★, trial.y_velocity★))
+        end
         @apply_regionally launch_turbulent_kinetic_energy_first!(mixing, trial, model, Δt)
     end
 
@@ -1518,8 +1537,14 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
     end
 
     if :u ∈ names
-        @apply_regionally launch_surface_stress!(mixing, model, Δt)
-        fill_halo_regions!((mixing.scratch.x_velocity, mixing.scratch.y_velocity))
+        if zero_surface_stress(mixing.surface_fluxes)
+            # No stress: the columns the diffusion starts from are the velocities, halos included
+            @apply_regionally copy_parent!(mixing.scratch.x_velocity, u)
+            @apply_regionally copy_parent!(mixing.scratch.y_velocity, v)
+        else
+            @apply_regionally launch_surface_stress!(mixing, model, Δt)
+            fill_halo_regions!((mixing.scratch.x_velocity, mixing.scratch.y_velocity))
+        end
         @apply_regionally launch_velocity_mixing!(mixing, model, Δt)
         fill_halo_regions!((u, v))
     end
@@ -1545,7 +1570,7 @@ mixed_tracer(model, name, field) =
 # `implicit_solves_with_closure_hooks!` solves the turbulent kinetic energy alone, first, and the
 # velocities after it in the same stage, so the trial always runs (with u⁺ = u★ = u it would book the
 # explicit Δt C δu² again).
-function launch_trial_velocity_mixing!(trial, mixing, model, Δt)
+function launch_trial_velocity_mixing!(trial, mixing, model, Δt, apply_stress=true)
     grid = model.grid
     arch = grid.architecture
     scratch = mixing.scratch
@@ -1558,8 +1583,10 @@ function launch_trial_velocity_mixing!(trial, mixing, model, Δt)
     parent(trial.x_velocity) .= parent(u)
     parent(trial.y_velocity) .= parent(v)
 
-    launch!(arch, grid, :xy, _apply_surface_stress!, trial.x_velocity, trial.x_velocity★, grid, ρᵗ, fluxes.x_stress, Δt, ℑxᶠᵃᵃ)
-    launch!(arch, grid, :xy, _apply_surface_stress!, trial.y_velocity, trial.y_velocity★, grid, ρᵗ, fluxes.y_stress, Δt, ℑyᵃᶠᵃ)
+    if apply_stress
+        launch!(arch, grid, :xy, _apply_surface_stress!, trial.x_velocity, trial.x_velocity★, grid, ρᵗ, fluxes.x_stress, Δt, ℑxᶠᵃᵃ)
+        launch!(arch, grid, :xy, _apply_surface_stress!, trial.y_velocity, trial.y_velocity★, grid, ρᵗ, fluxes.y_stress, Δt, ℑyᵃᶠᵃ)
+    end
     launch!(arch, grid, :xy, _diffuse_velocity!, trial.x_velocity, γ, grid, ρᵗ, C, Δt, ℑxᶠᵃᵃ)
     launch!(arch, grid, :xy, _diffuse_velocity!, trial.y_velocity, γ, grid, ρᵗ, C, Δt, ℑyᵃᶠᵃ)
 
