@@ -27,16 +27,20 @@ Base.summary(::SpectralHorizontalOperator) = "SpectralHorizontalOperator"
 
 const ΩEarth = 7.292e-5
 
-# Internal benchmarking switch (not public API): :batched (default; `operator/batched_transform.jl`), or
+# Internal benchmarking switch (not public API): :batched (default; `operator/batched_transform.jl`), :speedy_batched
+# (the same packed passes through SpeedyTransforms' `transform!`), or
 # SpeedyTransforms' own transforms, field by field: :fft or :matrix
 const SPECTRAL_TRANSFORM = Ref(:batched)
 
 function spectral_transform(spectral_grid, kind::Symbol, arch, grid)
     kind === :batched && return BatchedSpectralTransform(arch, eltype(grid), grid.conformal_mapping,
                                                          batched_transform_columns(size(grid, 3)); radius = grid.radius)
+    kind === :speedy_batched && return BatchedSpectralTransform(arch, eltype(grid), grid.conformal_mapping,
+                                                                batched_transform_columns(size(grid, 3)); radius = grid.radius,
+                                                                speedy_stage_grid = spectral_grid)
     kind === :matrix && return SpeedyWeather.MatrixSpectralTransform(spectral_grid)
     kind === :fft && return SpectralTransform(spectral_grid)
-    throw(ArgumentError("SPECTRAL_TRANSFORM must be :batched, :fft or :matrix, got :$kind"))
+    throw(ArgumentError("SPECTRAL_TRANSFORM must be :batched, :speedy_batched, :fft or :matrix, got :$kind"))
 end
 
 # The default of `hyperdiffusion_time_scale` (the docstring is with the function, in `HydrostaticEquations`)

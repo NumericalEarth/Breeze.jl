@@ -18,7 +18,7 @@
 #####
 
 # The scratch of a transform, mutable so that `ensure_columns!` can widen it when a pass has more columns
-mutable struct BatchedTransformScratch{M, MC, FP, MS}
+mutable struct BatchedTransformScratch{M, MC, FP, MS, SS}
     max_columns :: Int
     fourier :: MC                   # 2nrows × max_columns (north, then south)
     spectral :: MC                  # nharmonics × max_columns
@@ -27,6 +27,8 @@ mutable struct BatchedTransformScratch{M, MC, FP, MS}
     derivatives :: M                # npoints × max_columns: the horizontal derivatives of the current state
     fourier_plans :: FP             # `FourierPlans`, of max_columns columns where a pass uses them, or nothing (`planned_fourier_stage`)
     water_fill_scalings :: MS       # 1 × densities of water: the steps whose fill has scaled all the water of each
+    speedy :: SS                    # SpeedyTransforms' `SpectralTransform` of max_columns layers that the passes go through, or
+                                    # nothing: the Fourier and Legendre stages of this file (`SPECTRAL_TRANSFORM`, :speedy_batched)
 end
 
 struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, GT, S}
@@ -74,16 +76,26 @@ function ensure_columns!(T::BatchedSpectralTransform, ncolumns)
     scratch.grid = widened(scratch.grid)
     scratch.derivatives = widened(scratch.derivatives)
     scratch.fourier_plans = widened_plans(scratch.fourier_plans, T, scratch.fourier, ncolumns)
+    scratch.speedy = widened_speedy_transform(scratch.speedy, ncolumns)
     scratch.max_columns = ncolumns
     return nothing
 end
+
+# SpeedyTransforms' transform of the model's grid and float type, with scratch for `ncolumns` columns
+speedy_stage(::Nothing, FT, ncolumns) = nothing
+speedy_stage(spectral_grid, FT, ncolumns) = SpectralTransform(spectral_grid.spectrum, spectral_grid.grid; NF = FT, nlayers = ncolumns)
+
+widened_speedy_transform(::Nothing, ncolumns) = nothing
+widened_speedy_transform(S::SpectralTransform, ncolumns) =
+    SpectralTransform(S.spectrum, S.grid; NF = eltype(S.solid_angles), nlayers = ncolumns)
 
 gradient_data(x::Array) = x
 gradient_data(x) = Array(x.data)
 
 # `fourier_stage` is not a public option: the default of the internal switch, read here once, is what a
 # model gets, and the tests and benchmarks of the stage build their transforms with the other values
-function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius, fourier_stage = FOURIER_STAGE[])
+function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius, fourier_stage = FOURIER_STAGE[],
+                                  speedy_stage_grid = nothing)
     fourier_stage ∈ (:auto, :dft, :fft) ||
         throw(ArgumentError("The Fourier stage must be :auto, :dft or :fft, got :$fourier_stage"))
 
@@ -189,7 +201,8 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
                                       on_device(zeros(CT, nharmonics, max_columns)),
                                       on_device(zeros(FT, npoints, max_columns)),
                                       on_device(zeros(FT, npoints, max_columns)),
-                                      plans, on_device(zeros(Int32, 1, 0)))
+                                      plans, on_device(zeros(Int32, 1, 0)),
+                                      speedy_stage(speedy_stage_grid, FT, max_columns))
 
     return BatchedSpectralTransform(npoints, nlat_half, nharmonics, nrows, S.spectrum.lmax, convert(FT, radius),
                                     real_array(polynomials_transposed), real_array(quadrature_polynomials),
@@ -676,7 +689,28 @@ end
 
 # Transform the first `ncolumns` columns of the grid values `f` (points × columns) to the spherical
 # harmonic coefficients `spectral` (harmonics × columns)
-function analysis!(spectral, f, T::BatchedSpectralTransform, arch, ncolumns)
+analysis!(spectral, f, T::BatchedSpectralTransform, arch, ncolumns) = analysis!(spectral, f, T, T.scratch.speedy, arch, ncolumns)
+synthesis!(f, spectral, T::BatchedSpectralTransform, arch, ncolumns) = synthesis!(f, spectral, T, T.scratch.speedy, arch, ncolumns)
+
+# Through SpeedyTransforms: the first `ncolumns` columns of the packed matrices as a `Field` and a
+# `LowerTriangularArray` of the transform's grid and spectrum. The wrappers hold views of the same
+# buffers at every call, so that the CUDA graphs of the Fourier stage, keyed on the device pointers of the
+# buffers and on the number of columns, are captured once and replayed.
+function analysis!(spectral, f, T::BatchedSpectralTransform, S::SpectralTransform, arch, ncolumns)
+    field = RingGrids.Field(view(f, :, 1:ncolumns), S.grid)
+    coeffs = LowerTriangularArray(view(spectral, :, 1:ncolumns), S.spectrum)
+    transform!(coeffs, field, S)
+    return nothing
+end
+
+function synthesis!(f, spectral, T::BatchedSpectralTransform, S::SpectralTransform, arch, ncolumns)
+    field = RingGrids.Field(view(f, :, 1:ncolumns), S.grid)
+    coeffs = LowerTriangularArray(view(spectral, :, 1:ncolumns), S.spectrum)
+    transform!(field, coeffs, S)
+    return nothing
+end
+
+function analysis!(spectral, f, T::BatchedSpectralTransform, ::Nothing, arch, ncolumns)
     fourier_analysis!(T.scratch.fourier, f, T, fourier_plans(T, ncolumns), arch, ncolumns)
     launch_transform_kernel!(arch, _legendre_analysis!, (T.nharmonics, ncolumns),
                              spectral, T.scratch.fourier, T.quadrature_polynomials, T.harmonic_indices, T.row_indices, T.nrows)
@@ -685,7 +719,7 @@ end
 
 # Transform the first `ncolumns` columns of the spherical harmonic coefficients `spectral` to the grid
 # values `f`
-function synthesis!(f, spectral, T::BatchedSpectralTransform, arch, ncolumns)
+function synthesis!(f, spectral, T::BatchedSpectralTransform, ::Nothing, arch, ncolumns)
     launch_transform_kernel!(arch, _legendre_synthesis!, (T.nrows, ncolumns),
                              T.scratch.fourier, spectral, T.polynomials_transposed, T.row_indices, T.synthesis_weights,
                              T.nlat_half, T.nrows)
