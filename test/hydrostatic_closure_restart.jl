@@ -5,7 +5,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 ##### subgrid cloud, the diffusivities, lengths, stabilities, heights, the trial velocities and the ledger) are state
 ##### across steps (McICA and P3 read the subgrid cloud before the first closure solve of a step), so the restart state
 ##### carries them. A run of 6 + 4 steps is compared with 6 steps, a restart state taken as the AMIP driver takes it
-##### (`prognostic_state` to the host, `restore_prognostic_state!` into a model built from scratch, `update_state!`),
+##### (`prognostic_state` and `diagnostic_restart_state` to the host, both restored into a model built from scratch,
+##### no `update_state!`, which re-diagnoses the state only to rounding),
 ##### and 4 more steps. Expected: every closure field restored bitwise, and the restarted run equal to the uninterrupted
 ##### one bitwise in every prognostic and closure field. Single column, Float64, CPU.
 #####
@@ -19,6 +20,7 @@ using Breeze.Utils: restart_fields
 using Oceananigans
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.TimeSteppers: update_state!
+using Breeze.AtmosphereModels: diagnostic_restart_state, restore_diagnostic_restart_state!
 using Test
 
 include("hydrostatic_moist_utils.jl")
@@ -51,6 +53,7 @@ prognostic_snapshot(model) = Dict(string(name) => Array(interior(field)) for (na
     @test continuous.closure_fields isa ColumnClosureFields
     foreach(_ -> time_step!(continuous, Δt), 1:6)
     saved = deepcopy(on_architecture(CPU(), Oceananigans.prognostic_state(continuous)))
+    diagnosed = deepcopy(on_architecture(CPU(), diagnostic_restart_state(continuous)))
     at_checkpoint = closure_snapshot(continuous)
     foreach(_ -> time_step!(continuous, Δt), 1:4)
 
@@ -64,7 +67,7 @@ prognostic_snapshot(model) = Dict(string(name) => Array(interior(field)) for (na
     @test all(restored[name] == at_checkpoint[name] for name in keys(at_checkpoint)) # bitwise, halos included
     @test restarted.closure_fields.ledger_weight[] == continuous.closure_fields.ledger_weight[]
 
-    update_state!(restarted)
+    restore_diagnostic_restart_state!(restarted, deepcopy(diagnosed))
     foreach(_ -> time_step!(restarted, Δt), 1:4)
     @test restarted.clock.iteration == continuous.clock.iteration == 10
 
