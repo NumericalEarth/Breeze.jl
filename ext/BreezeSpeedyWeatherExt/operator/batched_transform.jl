@@ -17,6 +17,20 @@
 ##### and truncation of the orders per ring), so that the two agree to rounding.
 #####
 
+"""
+    BatchedSpectralTransform
+
+The spherical harmonic transform of the spectral dynamics: SpeedyTransforms' transform factored in its
+Fourier and Legendre parts, each one kernel for all the layers and fields of a pass. It is the
+`transform` of the horizontal operator of a model (`model.dynamics.horizontal_operator.transform`).
+
+It can be passed wherever a SpeedyWeather transform is expected in `SpeedyTransforms.transform!`
+(spectral → grid and grid → spectral, with or without explicit scratch memory) and `transform`: those
+calls go to the plain `SpeedyTransforms.SpectralTransform` it was built for (see
+[`speedy_transform`](@ref)), built the first time it is needed and kept.
+"""
+BatchedSpectralTransform
+
 # The scratch of a transform, mutable so that `ensure_columns!` can widen it when a pass has more columns
 mutable struct BatchedTransformScratch{M, MC, FP, MS}
     max_columns :: Int
@@ -29,7 +43,7 @@ mutable struct BatchedTransformScratch{M, MC, FP, MS}
     water_fill_scalings :: MS       # 1 × densities of water: the steps whose fill has scaled all the water of each
 end
 
-struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, GT, S}
+struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, GT, S, SG}
     npoints :: Int
     nlat_half :: Int
     nharmonics :: Int
@@ -55,6 +69,9 @@ struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, GT, S}
 
     fourier_stage :: Symbol         # :dft, :fft or :auto (see `FOURIER_STAGE`), fixed when the transform is built
     scratch :: S
+
+    speedy_spectral_grid :: SG      # the SpectralGrid of SpeedyWeather the transform is for
+    speedy :: Base.RefValue{Any}    # its `SpectralTransform`, built when first needed (`speedy_transform`)
 end
 
 Base.summary(::BatchedSpectralTransform) = "BatchedSpectralTransform"
@@ -83,7 +100,8 @@ gradient_data(x) = Array(x.data)
 
 # `fourier_stage` is not a public option: the default of the internal switch, read here once, is what a
 # model gets, and the tests and benchmarks of the stage build their transforms with the other values
-function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius, fourier_stage = FOURIER_STAGE[])
+function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius, fourier_stage = FOURIER_STAGE[],
+                                  speedy_spectral_grid = nothing)
     fourier_stage ∈ (:auto, :dft, :fft) ||
         throw(ArgumentError("The Fourier stage must be :auto, :dft or :fft, got :$fourier_stage"))
 
@@ -198,8 +216,31 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
                                     on_device(quarter_points), folded,
                                     on_device(convert(Vector{CT}, twiddles)), real_array(coslat⁻¹), gradients,
                                     on_device(convert(Vector{Int32}, l_indices)), on_device(convert(Vector{Int32}, m_indices)),
-                                    fourier_stage, scratch)
+                                    fourier_stage, scratch,
+                                    something(speedy_spectral_grid, spectral_grid), Ref{Any}(nothing))
 end
+
+"""
+    speedy_transform(T::BatchedSpectralTransform)
+
+The `SpeedyTransforms.SpectralTransform` of the grid that `T` transforms: the transform that a
+`:fft` model has in its place, which SpeedyWeather's functions take. Built on the first call, and kept.
+"""
+function speedy_transform(T::BatchedSpectralTransform)
+    isnothing(T.speedy[]) && (T.speedy[] = SpectralTransform(T.speedy_spectral_grid))
+    return T.speedy[]
+end
+
+# SpeedyWeather's transforms, with a batched transform in place of theirs: the same calls on `speedy_transform`
+SpeedyTransforms.transform!(field::RingGrids.AbstractField, coeffs::LowerTriangularArray, T::BatchedSpectralTransform; kwargs...) =
+    transform!(field, coeffs, speedy_transform(T); kwargs...)
+SpeedyTransforms.transform!(coeffs::LowerTriangularArray, field::RingGrids.AbstractField, T::BatchedSpectralTransform) =
+    transform!(coeffs, field, speedy_transform(T))
+SpeedyTransforms.transform!(field::RingGrids.AbstractField, coeffs::LowerTriangularArray, scratch_memory, T::BatchedSpectralTransform; kwargs...) =
+    transform!(field, coeffs, scratch_memory, speedy_transform(T); kwargs...)
+SpeedyTransforms.transform!(coeffs::LowerTriangularArray, field::RingGrids.AbstractField, scratch_memory, T::BatchedSpectralTransform) =
+    transform!(coeffs, field, scratch_memory, speedy_transform(T))
+SpeedyTransforms.transform(x, T::BatchedSpectralTransform; kwargs...) = SpeedyTransforms.transform(x, speedy_transform(T); kwargs...)
 
 #####
 ##### The kernels of the transform
