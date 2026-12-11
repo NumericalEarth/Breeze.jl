@@ -55,7 +55,9 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticPressureGrid
 using Breeze.Thermodynamics: dry_air_gas_constant, absolute_zero_latent_heat
 using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure, TKE_NAME, buoyancy_productionᶜᶜᶠ,
                                  log_dry_potential_temperatureᶜᶜᶜ,
-                                 _compute_tke_static_stability!, _compute_mixing_length!,
+                                 _compute_tke_static_stability!, _compute_tke_shear_squared!,
+                                 compute_mixing_length!, mixing_length_stratification, closure_mixing_length,
+                                 compute_column_stability!,
                                  _compute_tke_closure_fields!, _compute_tke_implicit_linear_coefficient!
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, @regional
 
@@ -577,11 +579,19 @@ function launch_closure_fields_in_height!(mixing, model)
     buoyancy = AtmosphereModelBuoyancy(dynamics, model.formulation, constants, model.microphysics, model.microphysical_fields)
     tracers = NamedTuple{(TKE_NAME, :T, :qᵛᵉ)}((e, model.temperature, specific_prognostic_moisture(model)))
 
-    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_static_stability!,
-            closure_fields.N², physical_grid, closure, tracers, buoyancy)
+    # The order of the closure itself (`compute_stability_and_diffusivities!`): the shear and the static stability of
+    # the faces between two layers, the mixing length from the static stability it reads, the stability of the column
+    # for the stability functions that have one, and the diffusivities
+    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_shear_squared!,
+            closure_fields.S², physical_grid, closure, model.velocities, e, closure_fields)
 
-    launch!(arch, grid, :xy, _compute_mixing_length!,
-            closure_fields.ℓᵐ, closure_fields.ℓˢ, physical_grid, closure, e, closure_fields.N²)
+    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_static_stability!,
+            closure_fields.N², closure_fields.N²ℓ, physical_grid, closure, tracers, buoyancy, closure_fields)
+
+    compute_mixing_length!(closure_fields.ℓᵐ, closure_fields.ℓˢ, closure_fields.ℓˢᶜ, physical_grid, closure, e,
+                           mixing_length_stratification(closure_mixing_length(closure), closure_fields))
+
+    compute_column_stability!(closure_fields.column_stability, physical_grid, closure, closure_fields.N², model)
 
     launch!(arch, grid, :xyz, _compute_tke_closure_fields!,
             closure_fields, physical_grid, closure, model.velocities, tracers)
