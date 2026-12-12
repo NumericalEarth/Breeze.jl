@@ -7,30 +7,37 @@
 
 using Oceananigans.Grids: AbstractGrid
 using Oceananigans.Fields: ConstantField
+using GPUArraysCore: @allowscalar
 using InteractiveUtils: subtypes
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Compute the initial radiative fluxes of `rtm` from the current model state; the computation
-itself is `_update_radiation!(rtm, model)`. Called by `update_state!`.
+Update the radiative fluxes of `rtm` from the current model state, by a full solve when one is
+due and between solves otherwise; the solve itself is `_update_radiation!(rtm, model)`. Called by
+`update_state!`.
 
 `update_state!` runs several times per time step: after each Runge-Kutta stage, and again after an
-operator-split update such as Kessler microphysics. Radiation is updated
+operator-split update such as Kessler microphysics. Full radiation solves run
 
 - at initialization: by every `update_state!` between steps at iteration 0 (`clock.stage == 1`),
   that is model construction, `set!` and the preparation of the first step, which all see the
   initial state;
-- during time stepping: once at the end of every step after which `rtm.schedule` actuates, by
-  `update_radiation_at_end_of_step!`, which the time steppers call after the last
-  Runge-Kutta stage and after any operator-split microphysics update. The fluxes therefore
-  describe the end-of-step state that the next step starts from, and the tendencies of that
-  next step's first stage are rebuilt with them. `update_state!` never updates radiation
-  during time stepping.
+- during time stepping: once at the end of every step after which `rtm.schedule` actuates, on the
+  end-of-step clock. Breeze's time steppers call [`update_radiation_at_end_of_step!`](@ref) after
+  the last Runge-Kutta stage and after any operator-split microphysics update, and it rebuilds the
+  next step's first-stage tendencies with the new fluxes. Time steppers that do not (Oceananigans'
+  `QuasiAdamsBashforth2` and `RungeKutta3`, see [`solves_radiation_at_end_of_step`](@ref)) solve
+  in the `update_state!` that ends the step, before it builds those tendencies. Either way the
+  fluxes describe the end-of-step state that the next step starts from.
 
-The schedule is evaluated on the end-of-step clock. With `schedule = IterationInterval(80)` and
-`Δt = 7.5` s, the fluxes are computed from the initial state and then every 600 s, from the
-states at iterations 80, 160, …, at the end of the steps that reach them.
+With `schedule = IterationInterval(80)` and `Δt = 7.5` s, the fluxes are computed from the initial
+state and then every 600 s, from the states at iterations 80, 160, …, at the end of the steps that
+reach them.
+
+Every other `update_state!` updates the fluxes between solves instead (see
+[`update_radiation_between_solves!`](@ref)). A checkpoint restored without the radiation cache
+solves at the next `update_state!`.
 
 Under Reactant the iteration is traced: `BreezeReactantExt` applies the scheduled end-of-step
 update with a traced conditional, which requires a stateless schedule such as
@@ -40,12 +47,35 @@ traced window calls before its loop of `time_step!`.
 """
 function update_radiation!(rtm, model)
     isnothing(rtm) && return nothing
-    due = radiation_initialization_due(model.clock)
+    due = radiation_update_due(rtm.schedule, model.clock, model) | !radiation_cache_is_valid(rtm)
     conditionally_update_radiation!(due, rtm, model)
     return nothing
 end
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether `update_state!` solves the radiation at `clock`: at initialization, and, for a time stepper
+that does not call [`update_radiation_at_end_of_step!`](@ref) itself, in the `update_state!` that
+ends a step after which `schedule` actuates.
+"""
+function radiation_update_due(schedule, clock, model)
+    radiation_initialization_due(clock) && return true
+    solves_radiation_at_end_of_step(model.timestepper) && return false
+    return awaiting_first_stage(clock) && schedule(model)
+end
+
 radiation_initialization_due(clock) = clock.iteration == 0 && clock.stage == 1
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether `timestepper` calls [`update_radiation_at_end_of_step!`](@ref) at the end of each step.
+Breeze's time steppers do, after their operator-split microphysics update; extended in
+`TimeSteppers`. For any other time stepper (Oceananigans' `QuasiAdamsBashforth2` and
+`RungeKutta3`) the `update_state!` that ends the step solves scheduled radiation.
+"""
+solves_radiation_at_end_of_step(timestepper) = false
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -65,7 +95,11 @@ function update_radiation_at_end_of_step!(model, callbacks=[])
 end
 
 function conditionally_update_radiation!(due::Bool, rtm, model)
-    due && _update_radiation!(rtm, model)
+    if due
+        solve_scheduled_radiation!(rtm, model)
+    else
+        update_radiation_between_solves!(rtm, model)
+    end
     return nothing
 end
 
@@ -80,11 +114,11 @@ end
 # is still current, so only the forcings and tendencies are recomputed. As in `update_state!`,
 # the tendencies see the tracers as specific quantities.
 function update_radiation_and_tendencies!(rtm, model, callbacks)
-    _update_radiation!(rtm, model)
+    solve_scheduled_radiation!(rtm, model)
     compute_forcings!(model)
-    tracer_density_to_specific!(model)
+    @apply_regionally tracer_density_to_specific!(model)
     compute_tendencies!(model, callbacks)
-    tracer_specific_to_density!(model)
+    @apply_regionally tracer_specific_to_density!(model)
     return nothing
 end
 
@@ -101,7 +135,7 @@ validate_schedule(schedule, arch) = schedule
 # Fallback: no radiation
 update_radiation!(::Nothing, model) = nothing
 
-# Internal function that actually computes radiation (implemented by extensions)
+# Internal function that actually computes radiation (see the `RadiativeTransferModel` method below)
 _update_radiation!(::Nothing, model) = nothing
 
 # Extract the radiation flux divergence field from radiation (nothing-safe)
@@ -112,7 +146,7 @@ radiation_flux_divergence(radiation) = radiation.flux_divergence
 @inline radiation_flux_divergence(i, j, k, grid, ::Nothing) = zero(eltype(grid))
 @inline radiation_flux_divergence(i, j, k, grid, flux_divergence) = @inbounds flux_divergence[i, j, k]
 
-struct RadiativeTransferModel{SC<:Union{Number, AbstractArray}, SOP, SP, BA, AS, LW, SW, F, H, LER, IER, CB, S}
+struct RadiativeTransferModel{SC<:Union{Number, AbstractArray}, SOP, SP, BA, AS, LW, SW, F, H, LER, IER, CB, S, U, V}
     solar_constant :: SC # a scalar or an (Nx, Ny) array of per-column values
     solar_position :: SOP # AbstractSolarPosition: how to obtain cos(θ_z) on each update
     surface_radiation :: SP
@@ -122,14 +156,85 @@ struct RadiativeTransferModel{SC<:Union{Number, AbstractArray}, SOP, SP, BA, AS,
     shortwave_solver :: SW
     upwelling_longwave_flux :: F
     downwelling_longwave_flux :: F
-    upwelling_shortwave_flux :: F # Zero for non-scattering gray optics
+    upwelling_shortwave_flux :: F
     downwelling_shortwave_flux :: F
     flux_divergence :: H # Center field: -dF_net/dz in W/m³
     liquid_effective_radius :: LER # Model for cloud liquid effective radius (Nothing for gray/clear-sky)
     ice_effective_radius :: IER    # Model for cloud ice effective radius (Nothing for gray/clear-sky)
     column_batches :: CB  # Number of column batches for the RRTMGP solve (Nothing for one unbatched solve)
     schedule :: S  # Update schedule (default: IterationInterval(1) = every step)
+    approximate_updates :: U # ApproximateRadiationUpdates, or Nothing
+    cache_valid :: V # false until the fluxes are solved, e.g. after a restart without them
 end
+
+# The constructor without the last two fields, for backends without updates between solves
+function RadiativeTransferModel(solar_constant::Union{Number, AbstractArray}, solar_position, surface_radiation, background_atmosphere,
+                                atmospheric_state, longwave_solver, shortwave_solver, up_lw, down_lw,
+                                up_sw, down_sw, divergence, liquid_radius, ice_radius, batches, schedule)
+    return RadiativeTransferModel(solar_constant, solar_position, surface_radiation, background_atmosphere,
+                                 atmospheric_state, longwave_solver, shortwave_solver, up_lw, down_lw,
+                                 up_sw, down_sw, divergence, liquid_radius, ice_radius, batches, schedule,
+                                 nothing, radiation_cache_validity(divergence.grid))
+end
+
+solve_scheduled_radiation!(rtm, model) = _update_radiation!(rtm, model)
+
+function solve_scheduled_radiation!(rtm::RadiativeTransferModel, model)
+    _update_radiation!(rtm, model)
+    set_radiation_cache_validity!(rtm.cache_valid, true)
+    return nothing
+end
+
+# A host `Ref`; `BreezeReactantExt` uses a device array that compiled updates can change
+radiation_cache_validity(grid::AbstractGrid) = radiation_cache_validity(architecture(grid))
+radiation_cache_validity(arch) = Ref(false)
+
+radiation_cache_is_valid(radiation) = true
+radiation_cache_is_valid(rtm::RadiativeTransferModel) = radiation_cache_is_valid(rtm.cache_valid)
+radiation_cache_is_valid(valid::Bool) = valid
+radiation_cache_is_valid(valid::Ref) = valid[]
+radiation_cache_is_valid(valid::AbstractArray) = @allowscalar only(valid)
+
+function set_radiation_cache_validity!(valid::Ref, value)
+    valid[] = value
+    return nothing
+end
+
+function set_radiation_cache_validity!(valid::AbstractArray, value)
+    fill!(valid, value)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Solve the radiative transfer of `rtm` for the current state of `model`, for every backend: set
+[`solver_cos_zenith`](@ref) (see [`update_solve_cos_zenith!`](@ref)), call
+[`solve_radiative_transfer!`](@ref), then [`complete_radiation_solve!`](@ref).
+"""
+function _update_radiation!(rtm::RadiativeTransferModel, model)
+    assert_bound_surface_temperature(rtm)
+    update_solve_cos_zenith!(solver_cos_zenith(rtm), rtm, model)
+    solve_radiative_transfer!(rtm, model)
+    complete_radiation_solve!(rtm, model)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The per-column solar cosine that the solver of `rtm` reads. Implemented by each backend.
+"""
+function solver_cos_zenith end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Solve the four flux fields of `rtm` for the current state of `model` and, when
+[`solves_longwave_response`](@ref), the longwave fluxes at the perturbed surface temperature into
+the longwave responses. Implemented by each backend and called by [`_update_radiation!`](@ref).
+"""
+function solve_radiative_transfer! end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -685,7 +790,8 @@ end
 #####
 
 using Oceananigans.Architectures: architecture
-using Oceananigans.Grids: xnode, ynode, znode, Center, Face
+using Oceananigans.Grids: xnode, ynode, znode, λnode, φnode, RectilinearGrid, Center, Face
+using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
 using Breeze.CelestialMechanics: SingleColumnGrid
 
 """
@@ -696,6 +802,16 @@ backend stores its per-column arrays in this order.
 """
 @inline column_index(i, j, Nx) = i + (j - 1) * Nx
 
+const RectilinearUnderlyingGrid = Union{RectilinearGrid,
+                                        ImmersedBoundaryGrid{<:Any, <:Any, <:Any, <:Any, <:RectilinearGrid}}
+
+# The longitude and latitude (degrees) of column (i, j); `x` and `y` stand in for them on a rectilinear grid
+@inline column_longitude(i, j, grid) = λnode(i, j, 1, grid, Center(), Center(), Center())
+@inline column_longitude(i, j, grid::RectilinearUnderlyingGrid) = xnode(i, j, 1, grid, Center(), Center(), Center())
+
+@inline column_latitude(i, j, grid) = φnode(i, j, 1, grid, Center(), Center(), Center())
+@inline column_latitude(i, j, grid::RectilinearUnderlyingGrid) = ynode(i, j, 1, grid, Center(), Center(), Center())
+
 #####
 ##### Solar position: infer (λ, φ) from a single-column grid when the user gave none
 #####
@@ -704,11 +820,7 @@ backend stores its per-column arrays in this order.
 maybe_infer_solar_position(sp::ApparentSolarPosition{Nothing}, grid::SingleColumnGrid) =
     ApparentSolarPosition(grid_inferred_coordinate(grid), sp.epoch)
 
-function grid_inferred_coordinate(grid::SingleColumnGrid)
-    λ = xnode(1, 1, 1, grid, Center(), Center(), Center())
-    φ = ynode(1, 1, 1, grid, Center(), Center(), Center())
-    return (λ, φ)
-end
+grid_inferred_coordinate(grid::SingleColumnGrid) = (column_longitude(1, 1, grid), column_latitude(1, 1, grid))
 
 # Otherwise (3D grid or explicit coordinate): leave as-is — per-column kernels
 # will read λ/φ from the grid as needed.

@@ -5,7 +5,8 @@ using Dates: DateTime, Second
 using GPUArraysCore: @allowscalar
 using Oceananigans
 using Oceananigans.Units
-using Breeze.AtmosphereModels: update_radiation_at_end_of_step!, _update_radiation!
+using Breeze.AtmosphereModels: update_radiation_at_end_of_step!, _update_radiation!, radiation_update_due
+using Breeze.TimeSteppers: SSPRungeKutta3
 using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
 using Breeze.Thermodynamics: TetensFormula
 using Test
@@ -54,14 +55,15 @@ const OPTICS = (GrayOptics(), EcCKDOptics())
 
         clock = Clock(time=DateTime(2024, 6, 21, 16, 0, 0))
         model = AtmosphereModel(grid; clock, dynamics,
-                                formulation = :LiquidIcePotentialTemperature, radiation)
+                                formulation = :LiquidIcePotentialTemperature, radiation, advection = nothing)
 
         # set! triggers update_state! at iteration 0 → radiation always fires
         θ(z) = 300 + FT(0.01) * z / 1000
         qᵗ(z) = FT(0.015) * exp(-z / 2500)
         set!(model; θ=θ, qᵗ=qᵗ)
 
-        ℐ_lw_up = radiation.upwelling_longwave_flux
+        # Only a full solve rewrites this reference
+        ℐ_lw_up = radiation.approximate_updates.solved_upwelling_longwave_flux
         flux_div = radiation.flux_divergence
 
         # Radiation should have been computed at iteration 0
@@ -70,7 +72,7 @@ const OPTICS = (GrayOptics(), EcCKDOptics())
             @test any(interior(flux_div) .!= 0)
         end
 
-        # Zero out the fluxes to detect whether radiation fires
+        # Zero the saved flux to detect whether a full solve fires
         interior(ℐ_lw_up) .= 0
         interior(flux_div) .= 0
 
@@ -133,13 +135,13 @@ const OPTICS = (GrayOptics(), EcCKDOptics())
 
         clock = Clock(time=FT(0))
         model = AtmosphereModel(grid; clock, dynamics,
-                                formulation = :LiquidIcePotentialTemperature, radiation)
+                                formulation = :LiquidIcePotentialTemperature, radiation, advection = nothing)
 
         θ(z) = 300 + FT(0.01) * z / 1000
         qᵗ(z) = FT(0.015) * exp(-z / 2500)
         set!(model; θ=θ, qᵗ=qᵗ)
 
-        ℐ_lw_up = radiation.upwelling_longwave_flux
+        ℐ_lw_up = radiation.approximate_updates.solved_upwelling_longwave_flux
         flux_div = radiation.flux_divergence
 
         # Radiation should have been computed at iteration 0
@@ -148,7 +150,7 @@ const OPTICS = (GrayOptics(), EcCKDOptics())
         # Initialize the schedule so it tracks time from t=0
         Oceananigans.initialize!(radiation.schedule, model)
 
-        # Zero out fluxes to detect updates
+        # Zero the saved flux to detect full solves
         interior(ℐ_lw_up) .= 0
         interior(flux_div) .= 0
 
@@ -211,7 +213,7 @@ const OPTICS = (GrayOptics(), EcCKDOptics())
 
         clock = Clock(time=DateTime(2024, 6, 21, 16, 0, 0))
         model = AtmosphereModel(grid; clock, dynamics,
-                                formulation = :LiquidIcePotentialTemperature, radiation)
+                                formulation = :LiquidIcePotentialTemperature, radiation, advection = nothing)
 
         θ(x, y, z) = 300 + FT(0.01) * z / 1000
         qᵗ(x, y, z) = FT(0.015) * exp(-z / 2500)
@@ -254,6 +256,26 @@ const OPTICS = (GrayOptics(), EcCKDOptics())
         @test scheduled == [(3, 1), (6, 1)]
     end
 
+    # A time stepper that does not call `update_radiation_at_end_of_step!` (Oceananigans'
+    # `QuasiAdamsBashforth2` and `RungeKutta3`) solves scheduled radiation in the `update_state!`
+    # that ends each step, at stage 1 after the iteration advances. A single-stage stepper keeps the
+    # clock at stage 1 throughout, so the schedule must not wait for a later stage.
+    @testset "Scheduled solves without an end-of-step update" begin
+        for (interval, scheduled) in ((1, 1:7), (3, (3, 6)))
+            schedule = IterationInterval(interval)
+            for iteration in 1:7, stage in 1:3
+                clock = Clock(time=0.1iteration, iteration=iteration, stage=stage)
+                due = stage == 1 && iteration in scheduled
+                @test radiation_update_due(schedule, clock, (; clock, timestepper=nothing)) == due
+                # Breeze's time steppers solve in `update_radiation_at_end_of_step!` instead
+                @test !radiation_update_due(schedule, clock, (; clock, timestepper=SSPRungeKutta3(1.0, 0.25, 2/3, nothing, nothing, nothing, nothing)))
+            end
+            # Initialization solves whatever the time stepper
+            clock = Clock(time=0.0)
+            @test radiation_update_due(schedule, clock, (; clock, timestepper=nothing))
+        end
+    end
+
     # The fluxes change only on scheduled steps and then equal a fresh computation from the
     # end-of-step state, after the operator-split Kessler update; the tendencies the next step's
     # first stage uses are built with them
@@ -264,8 +286,9 @@ const OPTICS = (GrayOptics(), EcCKDOptics())
                                            surface_temperature = 300,
                                            surface_emissivity = 0.98,
                                            surface_albedo = 0.1,
-                                           solar_position = ApparentSolarPosition(coordinate = (0, 45),
-                                                                                  epoch      = DateTime(2024, 6, 21, 16, 0, 0)),
+                                           # A fixed sun over a constant surface temperature: the
+                                           # fluxes change only when they are solved
+                                           solar_position = FixedCosineZenith(0.6),
                                            schedule = IterationInterval(3))
         model_dynamics = dynamics == :anelastic ?
             AnelasticDynamics(ReferenceState(grid, constants; base_pressure=101500, potential_temperature=299)) :
