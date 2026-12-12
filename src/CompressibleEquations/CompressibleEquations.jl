@@ -58,7 +58,7 @@ using DocStringExtensions: TYPEDEF
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
 
-using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceField, ZFaceField, prognostic_fields,
+using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceField, ZFaceField,
                     KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: rnode, znode
