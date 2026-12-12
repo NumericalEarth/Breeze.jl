@@ -111,7 +111,7 @@ function HydrostaticSpectralDynamics(FT = Oceananigans.defaults.FloatType;
     return HydrostaticDynamics(nothing, nothing, surface_pressure, surface_geopotential,
                                nothing, nothing, nothing, nothing, nothing, nothing,
                                nothing, nothing, top_pressure, standard_pressure,
-                               nothing, false, nothing, horizontal)
+                               nothing, false, nothing, horizontal, nothing)
 end
 
 # The surface pressure that a user has set, on the harmonics that the spectral dynamics keeps

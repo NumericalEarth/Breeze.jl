@@ -2106,3 +2106,39 @@ end
         ext.SPECTRAL_TRANSFORM[], ext.FAST_CORRECTION[], ext.WATER_CORRECTION[] = defaults
     end
 end
+
+# The density of a pressure-level grid is re-diagnosed once for each state (`rediagnose_layer_density!`):
+# calls of `update_state!` after the first leave the density, the prognostic densities and every
+# diagnostic bitwise as they are, so that a restart, which calls it once more, gives the same state.
+@testset "update_state! is idempotent on a pressure-level grid [$scheme]" for scheme in (:dry, :mixed_phase_one_moment)
+    model = spectral_test_model(scheme, :SSPRungeKutta3)
+    dynamics = model.dynamics
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    λ = reshape([model.grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([model.grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+    u₀ = 20 .* cosd.(φ) .* ones(1, 1, Nz)
+    if scheme === :dry
+        set!(model; u = u₀, v = 0, θ = T ./ Π)
+    else
+        set!(model; u = u₀, v = 0, θ = T ./ Π, qᵗ = 1e-3)
+    end
+    for _ in 1:3
+        time_step!(model, 300)
+    end
+
+    diagnostics = (; ρ = dynamics.density, θ = model.formulation.potential_temperature,
+                     Φ = dynamics.geopotential, ρw = dynamics.vertical_mass_flux)
+    snapshot() = Dict(string(name) => copy(interior(field))
+                      for (name, field) in pairs(merge(Oceananigans.prognostic_fields(model), diagnostics)))
+    snapshots = map(1:3) do _
+        Oceananigans.TimeSteppers.update_state!(model)
+        snapshot()
+    end
+    for name in sort(collect(keys(snapshots[1])))
+        @test snapshots[2][name] == snapshots[1][name] # bitwise
+        @test snapshots[3][name] == snapshots[1][name]
+    end
+end
