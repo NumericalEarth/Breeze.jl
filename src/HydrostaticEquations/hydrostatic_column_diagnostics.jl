@@ -408,7 +408,7 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
     @apply_regionally AtmosphereModels.tracer_specific_to_density!(model)
     @apply_regionally AtmosphereModels.tracer_density_to_specific!(model)
     AtmosphereModels.fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
-    AtmosphereModels.compute_auxiliary_variables!(model; fill_momentum = false)
+    AtmosphereModels.compute_auxiliary_variables!(model)
 
     return true
 end
