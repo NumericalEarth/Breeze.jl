@@ -126,6 +126,9 @@ function AtmosphereModels.microphysics_model_update!(microphysics::IP, model)
     # Skip before the first step (Δt invalid during construction).
     invalid_time_step(Δt) && return nothing
 
+    # The kernel reads θˡⁱ and the densities diagnosed from the post-RK state
+    AtmosphereModels.refresh_for_microphysics!(model)
+
     constants = model.thermodynamic_constants
     formulation = model.formulation
     ρθˡⁱ = formulation.potential_temperature_density
@@ -138,10 +141,6 @@ function AtmosphereModels.microphysics_model_update!(microphysics::IP, model)
 
     @apply_regionally launch!(arch, grid, :xyz, _instantaneous_precipitation_update!,
                               grid, formulation, model.dynamics, saturation_adjustment, constants, kernel_Δt, ρθˡⁱ, ρqᵛ, μ)
-
-    # The kernel mutated prognostic fields in the interior only; refill halos and recompute
-    # diagnostics and tendencies so the post-update state is consistent for the next step.
-    AtmosphereModels.update_state_between_radiation_solves!(model)
 
     return nothing
 end
@@ -181,7 +180,7 @@ end
 
         # Condensation: saturation adjustment with θˡⁱ held fixed, at the cell's density on the
         # compressible core and at its pressure otherwise. The state reads θˡⁱ = ρθˡⁱ/ρᵈ from the
-        # formulation's diagnostic field, which `update_state!` refreshes just before this
+        # formulation's diagnostic field, which `refresh_for_microphysics!` refreshes just before this
         # operator-split update. Delegated to the shared #765 secant. Subsaturated cells
         # short-circuit untouched, matching the original large-scale-condensation behavior.
         𝒰₀  = diagnose_thermodynamic_state(i, j, k, grid, formulation, dynamics, MoistureMassFractions(qᵗ))

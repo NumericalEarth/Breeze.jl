@@ -333,7 +333,7 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
 
     # Back to tⁿ + Δt/2, the abscissa of u^(2); `corrected_Δt` below restores the Δt/2.
     tick_stage!(model.clock, (c² - c¹) * Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
+    update_state!(model, callbacks; compute_tendencies = true)
 
     #
     # Third stage: u^(3) = 1/3 u^(0) + 2/3 (u^(2) + Δt * G(u^(2)))
@@ -352,11 +352,13 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
 
     step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
 
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
-
-    # Apply the operator-split microphysics update exactly once per step, on the post-RK
-    # state just refreshed by `update_state!`. A no-op for tendency-interface schemes.
+    # Apply the operator-split microphysics update exactly once per step, to the post-RK state.
+    # A no-op for tendency-interface schemes.
     microphysics_model_update!(model.microphysics, model)
+
+    # The state the next step starts from: solves scheduled radiation and builds the tendencies
+    # of the next step's first stage.
+    update_state!(model, callbacks; compute_tendencies = true)
 
     # Advect particles once per step, over the full Δt, with the velocity of the state
     # just refreshed to tⁿ⁺¹: Xⁿ⁺¹ = Xⁿ + Δt u(Xⁿ, tⁿ⁺¹) — consistent, but first order,

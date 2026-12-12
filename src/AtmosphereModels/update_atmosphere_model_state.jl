@@ -36,25 +36,12 @@ end
 # the operator-split microphysics update (`microphysics_model_update!`), which mutates
 # prognostic fields by a full `Δt` and so must run exactly once per step — the
 # time-steppers invoke it directly. (The tendency-interface microphysics still runs
-# every RK stage as part of `compute_tendencies!`.)
-TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendencies=true) =
-    update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
-
-# `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies)
-
-function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; compute_tendencies)
-    fix_negative_moisture!(model)  # fix negative moisture from advection
-    compute_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)
-    @apply_regionally tracer_density_to_specific!(model) # convert tracer density to specific tracer distribution
-
-    Oceananigans.Models.update_model_field_time_series!(model, model.clock)
-
-    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
-    compute_auxiliary_variables!(model; fill_momentum = false) # momentum ⊂ prognostic_fields, filled just above
+# every RK stage as part of `compute_tendencies!`.) Radiation decides for itself whether
+# to solve (see `update_radiation!`).
+function TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendencies=true)
+    refresh_diagnostic_state!(model)
     update_boundary_conditions!(prognostic_fields(model), model)
-    update_radiation_fluxes!(model.radiation, model)
+    update_radiation!(model.radiation, model)
     compute_forcings!(model)
 
     for callback in callbacks
@@ -69,6 +56,36 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
 
     @apply_regionally tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
 
+    return nothing
+end
+
+# The part of `update_state!` that diagnoses the state from the prognostic fields: halos and
+# auxiliary variables. Leaves the tracers as specific quantities, for the caller to convert back.
+function refresh_diagnostic_state!(model)
+    fix_negative_moisture!(model)  # fix negative moisture from advection
+    compute_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)
+    @apply_regionally tracer_density_to_specific!(model) # convert tracer density to specific tracer distribution
+
+    Oceananigans.Models.update_model_field_time_series!(model, model.clock)
+
+    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+    compute_auxiliary_variables!(model; fill_momentum = false) # momentum ⊂ prognostic_fields, filled just above
+
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Refresh the halos and diagnostic variables an operator-split microphysics update reads
+(temperature, pressure, the diagnostic thermodynamic variable, specific moisture), without
+updating boundary conditions or radiation or computing tendencies. Called at the start of a
+`microphysics_model_update!` that mutates prognostic fields; the time stepper's `update_state!`
+after it then rebuilds the full state from the updated prognostics.
+"""
+function refresh_for_microphysics!(model)
+    refresh_diagnostic_state!(model)
+    @apply_regionally tracer_specific_to_density!(model)
     return nothing
 end
 

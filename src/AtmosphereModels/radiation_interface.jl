@@ -13,52 +13,54 @@ using InteractiveUtils: subtypes
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Update the radiative fluxes of `rtm` from the current model state when they are due; the
-computation itself is `_update_radiation!(rtm, model)`.
+Update the radiative fluxes of `rtm` from the current model state, by a full solve when one is
+due and between solves otherwise; the solve itself is `_update_radiation!(rtm, model)`. Called by
+`update_state!`.
 
-`update_state!` runs several times per time step: after each Runge-Kutta stage, and again after an
-operator-split update such as Kessler microphysics. Full radiation solves run
+The full solve runs at most once per time step; every other `update_state!` applies the cheap
+update between solves (see [`update_radiation_between_solves!`](@ref)), once per Runge-Kutta stage.
+Only an `update_state!` at the start of a step ([`start_of_step`](@ref)) can solve: the one that
+ends the previous step, whose state is the one the next step starts from, and any `update_state!`
+between steps (model construction, `set!`, `run!`). It solves
 
-- at initialization: by every `update_state!` between steps at iteration 0 (`clock.stage == 1`),
-  that is model construction, `set!` and the preparation of the first step, which all see the
-  initial state;
-- during time stepping: once per iteration `n > 0` at which `rtm.schedule` actuates, by the
-  first-stage `update_state!` of the step that begins at `n` (the clock is then at stage 2 in
-  Breeze's Runge-Kutta steppers). The new fluxes enter from the second stage of that step. Later
-  stages, the end of the step and operator-split updates do not run scheduled solves.
+- at iteration 0, so the initial fluxes describe the initial state whatever the schedule;
+- when `rtm.schedule` actuates;
+- when the radiation cache is invalid, e.g. after a checkpoint restored without it.
 
 With `schedule = IterationInterval(80)` and `Δt = 7.5` s, the fluxes are computed from the initial
-state and then every 600 s, in the steps that begin at iterations 80, 160, …
+state and then every 600 s, from the states at iterations 80, 160, ….
 
-Every other `update_state!` updates the fluxes between solves instead (see
-[`update_radiation_between_solves!`](@ref)). A checkpoint restored without the radiation cache
-solves at the next `update_state!` outside a step, or else at the next first stage.
-
-Under Reactant the iteration is traced: `BreezeReactantExt` applies the scheduled update with a
-traced conditional, which requires a stateless schedule such as `IterationInterval`, and computes
-the initial fluxes in `Breeze.TimeSteppers.prepare_first_time_step!`
-(also called by `first_time_step!`), which a traced window calls before its loop of `time_step!`.
+The decision is a single `ReactantCore.traced_if`: an ordinary conditional natively, and a traced
+conditional under Reactant, where the iteration is traced and the schedule must be stateless, such
+as `IterationInterval`. The stage is not traced, so the stages within a step trace no solve.
 """
 function update_radiation!(rtm, model)
     isnothing(rtm) && return nothing
-    due = radiation_update_due(rtm.schedule, model.clock, model) | !radiation_cache_is_valid(rtm)
-    conditionally_update_radiation!(due, rtm, model)
+    clock = model.clock
+    start_of_step(clock) || return update_radiation_between_solves!(rtm, model)
+
+    due = (clock.iteration == 0) | rtm.schedule(model) | !radiation_cache_is_valid(rtm)
+
+    # `traced_if` is what `ReactantCore.@trace if` expands to, called directly because the macro's
+    # expansion boxes its result variable
+    traced_if(due, solve_radiation_branch, update_radiation_branch, (; rtm, model); track_numbers=Union{})
+
     return nothing
 end
 
-function radiation_update_due(schedule, clock, model)
-    initialization = clock.iteration == 0 && clock.stage == 1
-    return initialization || (clock.iteration > 0 && clock.stage == 2 && schedule(model))
-end
+solve_radiation_branch(args) = (solve_scheduled_radiation!(args.rtm, args.model), )
+update_radiation_branch(args) = (update_radiation_between_solves!(args.rtm, args.model), )
 
-function conditionally_update_radiation!(due::Bool, rtm, model)
-    if due
-        solve_scheduled_radiation!(rtm, model)
-    else
-        update_radiation_between_solves!(rtm, model)
-    end
-    return nothing
-end
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether `clock` is at the start of a time step. The clock's stage is the next stage to run: a
+multi-stage time stepper counts it up after each intermediate stage, and its last stage adds 1 to
+the iteration and resets the stage to 1. So the `update_state!` after the last stage of a step,
+and any `update_state!` between steps, sees `start_of_step(clock)`, while those after
+intermediate stages do not.
+"""
+start_of_step(clock) = clock.stage == 1
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

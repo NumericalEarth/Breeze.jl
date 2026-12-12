@@ -19,8 +19,8 @@ State for updating a [`RadiativeTransferModel`](@ref)'s fluxes between solves
 - scales the solved shortwave fluxes by `μ₀ / μ̄₀`, where `μ₀` is the current cosine of the solar
   zenith angle and `μ̄₀` is its sunlit mean over the radiation window, which the solve used for the
   slant path
-  ([Hogan and Hirahara, 2015](@cite HoganHirahara2015)). The window runs from the solving step to
-  the next solving step. If the interval is unknown, the solve uses the current sun.
+  ([Hogan and Hirahara, 2015](@cite HoganHirahara2015)). The window runs from one scheduled solve, at the end of a
+  step, to the next. If the interval is unknown, the solve uses the current sun.
 
 If a step boundary finds `μ₀ > 4 μ̄₀` in any column, sunlight the solve did not average over, the
 whole grid solves again. With no known interval on a grid crossed by the terminator, that happens
@@ -88,14 +88,10 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Seconds by which the radiation window of a solve at `clock` starts before `clock`: the first stage's
-offset at the first-stage update (`clock.stage == 2`), so the window starts with the step, and
-zero otherwise.
+Seconds by which the radiation window of a solve at `clock` starts before `clock`: zero, since
+scheduled solves run at the end of a step, where the window to the next solve starts.
 """
-function radiation_window_lead(clock)
-    lead = clock.last_stage_Δt
-    return ifelse((clock.stage == 2) & isfinite(lead), max(0, lead), zero(lead))
-end
+radiation_window_lead(clock) = zero(clock.last_stage_Δt)
 
 # The first two stage abscissae of `timestepper`, or `nothing`; extended in `TimeSteppers`
 stage_abscissae(timestepper) = nothing
@@ -110,23 +106,22 @@ function stage_step_duration((first_stage, second_stage), clock)
     return isfinite(duration) && duration > 0 ? duration : clock.last_Δt
 end
 
-# Offsets from the step start to its first stage and to `clock`, or `nothing` if the timing is unknown
-function radiation_step_offsets(timestepper, clock, lead)
+# Seconds from the start of the current step to `clock`, or `nothing` if the timing is unknown.
+# Between steps (`clock.stage == 1`) the current step starts at `clock`.
+function radiation_step_offset(timestepper, clock)
     Δt = radiation_step_duration(timestepper, clock)
     isfinite(Δt) && Δt > 0 || return nothing
-    offsets = stage_offsets(stage_abscissae(timestepper), clock, lead)
-    (isnothing(offsets) || !isfinite(last(offsets))) && return nothing
-    return offsets
+    offset = stage_offset(stage_abscissae(timestepper), clock)
+    (isnothing(offset) || !isfinite(offset)) && return nothing
+    return offset
 end
 
-stage_offsets(::Nothing, clock, lead) = clock.stage == 2 ? (lead, lead) : nothing
+stage_offset(::Nothing, clock) = clock.stage == 1 ? zero(clock.last_stage_Δt) : nothing
 
-function stage_offsets((first_stage, second_stage), clock, lead)
-    current_offset = ifelse(clock.stage == 1, zero(lead),
-                           ifelse(clock.stage == 2, clock.last_stage_Δt,
-                                  second_stage * (clock.last_stage_Δt / (second_stage - first_stage))))
-    return first_stage * stage_step_duration((first_stage, second_stage), clock), current_offset
-end
+stage_offset((first_stage, second_stage), clock) =
+    ifelse(clock.stage == 1, zero(clock.last_stage_Δt),
+           ifelse(clock.stage == 2, clock.last_stage_Δt,
+                  second_stage * (clock.last_stage_Δt / (second_stage - first_stage))))
 
 # Start the schedule at the model's clock, as `run!` does for callbacks; a schedule belongs to one model
 initialize_radiation_schedule!(radiation, clock) = nothing
@@ -140,44 +135,42 @@ initialize_radiation_schedule!(schedule, radiation, clock) = nothing
 initialize_radiation_schedule!(schedule::Union{TimeInterval, SpecifiedTimes}, radiation, clock) =
     Oceananigans.initialize!(schedule, (; clock))
 
-# Between steps, the next step's first stage can still solve
-awaiting_first_stage(clock) = clock.stage == 1 && clock.iteration > 0
-
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Length in seconds of the radiation window of a solve at `clock`, from `lead` seconds before `clock`
-to the start of the next solving step, or zero when the next solve is unknown.
+to the next scheduled solve, or zero when the next solve is unknown.
 
-`TimeInterval` and `SpecifiedTimes` solve in the first step whose first stage reaches the next time
-`t★`, located with the last time step and the stage abscissae of `timestepper` (or up to `t★`
-when the step timing is unknown). `IterationInterval` solves at its next actuating iteration.
-Does not advance the schedule.
+Scheduled solves run in the `update_state!` that ends a step after which the schedule actuates, on
+the clock the next step starts from (see `update_radiation!`). `TimeInterval` and `SpecifiedTimes` therefore solve at the end of the first step that reaches
+the next time `t★`, located with the last time step and the stage abscissae of `timestepper` (or at
+`t★` when the step timing is unknown); `IterationInterval` solves at the end of the next step that
+reaches an actuating iteration. A solve at the end of an actuating step waits a whole interval for
+the next. Does not advance the schedule.
 """
 function radiation_interval(schedule::Union{TimeInterval, SpecifiedTimes}, clock, lead, timestepper=nothing)
     t★ = next_actuation_time(schedule)
-    (t★ === Inf || t★ <= clock.time) && return zero(lead) # already due: actuates at the next step
+    t★ === Inf && return zero(lead)
     remaining = time_difference_in_seconds(t★, clock.time)
-    offsets = radiation_step_offsets(timestepper, clock, lead)
-    isnothing(offsets) && return finite_radiation_interval(remaining + lead)
-    first_stage_offset, current_offset = offsets
+    offset = radiation_step_offset(timestepper, clock)
+    isnothing(offset) && return finite_radiation_interval(remaining + lead)
 
-    # The solving step's first stage must reach t★; a first stage already past cannot solve again
+    # The solving step must end at or after t★; the current step is the earliest that can solve
     Δt = radiation_step_duration(timestepper, clock)
-    earliest_step = ifelse(awaiting_first_stage(clock), 0, 1)
-    steps = max(earliest_step, ceil((remaining + current_offset - first_stage_offset) / Δt))
-    return finite_radiation_interval(steps * Δt - current_offset + lead)
+    steps = max(1, ceil((remaining + offset) / Δt))
+    return finite_radiation_interval(steps * Δt - offset + lead)
 end
 
 # TODO: an Oceananigans function for the iterations until a schedule next actuates would replace this
 # arithmetic (it has only `actuates_next_iteration` and `next_actuation_time(::IterationInterval) = Inf`).
 function radiation_interval(schedule::IterationInterval, clock, lead, timestepper=nothing)
-    steps = mod(schedule.offset - clock.iteration, schedule.interval)
-    steps = ifelse(steps == 0 && !awaiting_first_stage(clock), schedule.interval, steps)
+    # Steps from the start of the current step (iteration `n`) to the end of the first step that
+    # reaches an actuating iteration `m > n`
+    steps = mod(schedule.offset - clock.iteration - 1, schedule.interval) + 1
     interval = steps * radiation_step_duration(timestepper, clock)
-    offsets = radiation_step_offsets(timestepper, clock, lead)
-    if !isnothing(offsets)
-        interval += lead - last(offsets)
+    offset = radiation_step_offset(timestepper, clock)
+    if !isnothing(offset)
+        interval += lead - offset
     end
     return finite_radiation_interval(interval)
 end

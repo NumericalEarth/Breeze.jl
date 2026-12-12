@@ -702,7 +702,7 @@ end
     set!(model.formulation.potential_temperature_density, reshape(ρ_prof .* θˡⁱ_init, 1, 1, Nz))
     model.clock.last_Δt = Δt
     # Refresh the diagnostic state from the prognostics, then apply the operator-split
-    # Kessler update once, mirroring how the time-steppers call it after `update_state!`.
+    # Kessler update once, which refreshes the diagnostics it reads itself.
     update_state!(model)
     microphysics_model_update!(model.microphysics, model)
 
@@ -782,7 +782,9 @@ end
     qʳ_ref = ρʳ_ref ./ (ρᵈ .+ ρᵗ_ref)
 
     model.clock.last_Δt = Δt
+    # As in a time step: the operator-split update, then the `update_state!` that ends the step
     microphysics_model_update!(model.microphysics, model)
+    update_state!(model)
 
     rtol = 1e-10
     for i in 1:Nx, j in 1:Nx
@@ -909,6 +911,9 @@ end
         @test column(model.microphysical_fields.ρqʳ) ≈ ρᵈ .* rʳ_ref rtol=rtol
         @test column(model.formulation.potential_temperature_density) ≈ ρᵈ .* θˡⁱ_ref rtol=rtol
         @test column(model.moisture_density) == zeros(FT, Nz)
+        # The flux is the precipitation rate times the diagnosed total density, which `update_state!`
+        # refreshes from the updated prognostics (as the time steppers do after the update)
+        update_state!(model)
         precipitation_flux = Array(interior(compute!(bottom_precipitation_flux(model))))
         @test all(≈(surface_mass_flux_legacy; rtol), precipitation_flux)
         @test surface_mass_flux_legacy > 0

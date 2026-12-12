@@ -1,9 +1,8 @@
 using Oceananigans: ReactantState, initialize!
 using Oceananigans.Architectures: on_architecture
-using Oceananigans.TimeSteppers: Clock
 using Oceananigans.Utils: IterationInterval
-using Reactant: TracedRNumber, unwrapped_eltype, @trace
-using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, reconcile_state!
+using Reactant: TracedRNumber, unwrapped_eltype
+using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, reconcile_state!, update_state!
 using Breeze.AtmosphereModels: AtmosphereModels
 using Breeze.Microphysics: Microphysics, DCMIP2016KesslerMicrophysics
 using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, CompressibleAcousticModel
@@ -11,22 +10,12 @@ using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, CompressibleAcousticMod
 const ReactantSSPRungeKutta3Model = AtmosphereModel{<:Any, <:Any, <:ReactantState, <:SSPRungeKutta3}
 
 # The eager preparation of `maybe_prepare_first_time_step!`, which Reactant skips because its guard
-# branches on the traced iteration. The traced `update_state!` cannot tell that it runs at
-# initialization either (see `radiation_update_due`), so the initial radiative fluxes are computed
-# here explicitly, and the tendencies refreshed with them.
+# branches on the traced iteration. Its `update_state!` solves the initial radiative fluxes, as
+# every `update_state!` at iteration 0 does (see `update_radiation!`).
 function TimeSteppers.prepare_first_time_step!(model::ReactantSSPRungeKutta3Model, Δt)
     model.clock.last_Δt = Δt
     reconcile_state!(model)
-    AtmosphereModels.update_state_between_radiation_solves!(model; compute_tendencies = isnothing(model.radiation))
-    initialize_radiation!(model.radiation, model)
-    return nothing
-end
-
-initialize_radiation!(::Nothing, model) = nothing
-
-function initialize_radiation!(radiation, model)
-    AtmosphereModels.solve_scheduled_radiation!(radiation, model)
-    AtmosphereModels.update_state_between_radiation_solves!(model)
+    update_state!(model)
     return nothing
 end
 
@@ -55,23 +44,9 @@ OceananigansTimeSteppers.maybe_prepare_first_time_step!(model::CompressibleAcous
 ##### Radiation schedules (see `update_radiation!`)
 #####
 
-# The clock's time and iteration are traced but its stage is not, so only the first-stage
-# `update_state!` of a step carries a traced conditional. Initialization (iteration 0, between
-# steps) is not traced: `prepare_first_time_step!` computes the initial fluxes explicitly.
-const TracedClock = Clock{<:TracedRNumber}
-
-function AtmosphereModels.radiation_update_due(schedule::IterationInterval, clock::TracedClock, model)
-    clock.stage == 2 || return false
-    return (clock.iteration > 0) & schedule(model)
-end
-
-function AtmosphereModels.conditionally_update_radiation!(due::TracedRNumber{Bool}, rtm, model)
-    @trace track_numbers=false if due
-        AtmosphereModels.solve_scheduled_radiation!(rtm, model)
-    end
-    return nothing
-end
-
+# The clock's time and iteration are traced but its stage is not, so `update_radiation!` decides
+# between steps with a traced conditional on the stateless `IterationInterval`, and the stages
+# within a step trace no solve.
 AtmosphereModels.validate_schedule(schedule::IterationInterval, ::ReactantState) = schedule
 
 # Reactant has no updates between solves; validity is a device array so compiled steps can change it

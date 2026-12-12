@@ -1,7 +1,8 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: update_radiation_between_solves!, _update_radiation!, surface_temperature_bounds
+using Breeze.AtmosphereModels: update_radiation_between_solves!, update_radiation!, _update_radiation!,
+                               surface_temperature_bounds
 using Breeze.CelestialMechanics: cos_solar_zenith_angle
 using Dates
 using GPUArraysCore: @allowscalar
@@ -9,7 +10,7 @@ using Oceananigans
 using Oceananigans.Units
 using Oceananigans: UpdateStateCallsite, prognostic_state, restore_prognostic_state!
 using Oceananigans.TimeSteppers: update_state!
-using Oceananigans.Utils: SpecifiedTimes
+using Oceananigans.Utils: SpecifiedTimes, next_actuation_time
 using Test
 
 # Load both radiation extensions
@@ -220,18 +221,19 @@ end
             model = radiating_column(grid; epoch, schedule, clock)
             @test solved_cosine(model) ≈ first_half_hour
 
-            # Actuate at the first listed time; the next solve is another half hour away.
+            # Actuate in the update that ends the step reaching the first listed time; the next solve is
+            # another half hour away.
             model.clock.time += ifelse(model.clock.time isa DateTime, Minute(30), 30minutes)
             model.clock.iteration = 1
-            model.clock.stage = 2
-            update_state!(model; compute_tendencies=false)
+            update_radiation!(model.radiation, model)
             @test solved_cosine(model) ≈ second_half_hour
             expected = -model.radiation.solar_constant * cos_solar_zenith_angle(epoch + Minute(30), 0, 45)
             @test top_downwelling_shortwave(model.radiation) ≈ expected rtol = sqrt(eps(FT))
 
             # Exhaust explicit times without trying to sample an infinite interval.
             model.clock.time += ifelse(model.clock.time isa DateTime, Hour(1), 1hours)
-            update_state!(model; compute_tendencies=false)
+            model.clock.iteration = 2
+            update_radiation!(model.radiation, model)
             @test all(isfinite, column(model.radiation.downwelling_shortwave_flux))
         end
 
@@ -378,10 +380,12 @@ end
         for _ in 1:12
             time_step!(model, 10minutes; callbacks=[callback])
         end
+        count_solves(model) # the solve at the end of the last step follows its last state update
 
-        # The first step solves again with its time step known, and the hourly schedule twice more.
-        # Along the terminator no stage finds sunlight its solve did not average over.
-        @test solves[] == 3
+        # The hourly schedule solves at the end of the sixth and twelfth steps. The window of the
+        # initial solve already ends at the first of them, so the first step does not solve again,
+        # and along the terminator no stage finds sunlight its solve did not average over.
+        @test solves[] == 2
         @test model.radiation.schedule.actuations == 2
     end
 
@@ -409,9 +413,7 @@ end
         model = radiating_column(grid; solar_position, schedule=make_schedule())
         model.clock.time = FT(12hours)
         model.clock.iteration = 10
-        model.clock.stage = 2
-        update_state!(model; compute_tendencies=false)
-        model.clock.stage = 1
+        update_radiation!(model.radiation, model)
         saved = prognostic_state(model)
         without_cache = merge(saved, (; radiation=drop(saved.radiation, :approximate_updates, :cache_valid)))
         without_radiation = drop(saved, :radiation)
@@ -435,7 +437,13 @@ end
             for (restored_flux, expected_flux) in zip(longwave_columns(restored.radiation), longwave_columns(model.radiation))
                 @test restored_flux ≈ expected_flux rtol = sqrt(eps(FT))
             end
-            @test prognostic_state(restored.radiation.schedule) == schedule_state
+            # The update at the start of a step consults the schedule: an actuation due now is
+            # consumed by this solve, and a stateless schedule is unchanged
+            if schedule_kind === :hourly
+                @test next_actuation_time(restored.radiation.schedule) > restored.clock.time
+            else
+                @test prognostic_state(restored.radiation.schedule) == schedule_state
+            end
         end
     end
 

@@ -1,6 +1,6 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
-using Breeze.AtmosphereModels: radiation_interval, radiation_update_due, radiation_window_lead
+using Breeze.AtmosphereModels: radiation_interval, radiation_window_lead
 using Breeze.TimeSteppers: SSPRungeKutta3, AcousticRungeKutta3
 using Dates: DateTime, Millisecond, Second
 using Oceananigans: Oceananigans, Clock, IterationInterval, TimeInterval, prognostic_state
@@ -10,19 +10,17 @@ using Test
 advance_window_time(time::Number, seconds) = time + seconds
 advance_window_time(time::DateTime, seconds) = time + Millisecond(round(Int, 1000seconds))
 
-# The next solving step, found by evaluating the schedule at future first-stage clocks
-function next_radiation_step_start(schedule, clock, step_start, first_stage, Δt)
+# The end of the next solving step, found by evaluating the schedule at future end-of-step clocks
+# (stage 1, iteration advanced), where scheduled solves run
+function next_radiation_step_end(schedule, clock, step_start, Δt)
     future_schedule = deepcopy(schedule)
     future_clock = deepcopy(clock)
     future = (; clock=future_clock)
-    for step in 0:20
-        step == 0 && clock.stage != 1 && continue
+    for step in 1:20
         future_clock.iteration = clock.iteration + step
-        future_clock.stage = 2
-        future_clock.time = advance_window_time(step_start, (step + first_stage) * Δt)
-        if radiation_update_due(future_schedule, future_clock, future)
-            return advance_window_time(step_start, step * Δt)
-        end
+        future_clock.stage = 1
+        future_clock.time = advance_window_time(step_start, step * Δt)
+        future_schedule(future) && return future_clock.time
     end
     error("No radiation solve found within the test window")
 end
@@ -44,14 +42,14 @@ end
         lead = radiation_window_lead(clock)
         window_start = advance_window_time(clock.time, -lead)
 
-        # The window must end at the start of the step whose first stage the schedule actuates
+        # The window must end at the end of the step after which the schedule actuates
         function test_window(schedule)
             duration = radiation_interval(schedule, clock, lead, timestepper)
-            next_start = next_radiation_step_start(schedule, clock, step_start, first_stage, Δt)
-            @test duration ≈ time_difference_in_seconds(next_start, window_start) rtol=8eps(FT)
+            next_end = next_radiation_step_end(schedule, clock, step_start, Δt)
+            @test duration ≈ time_difference_in_seconds(next_end, window_start) rtol=8eps(FT)
         end
 
-        # Exact first-stage boundaries must not round up to an extra step
+        # Exact step boundaries must not round up to an extra step
         for interval in (900, 3600, 3700, 3800, 4200)
             next_time = advance_window_time(step_start, interval)
             period = step_start isa DateTime ? Second(interval) : FT(interval)
@@ -70,7 +68,7 @@ end
 
     @testset "Equivalent hourly schedules use the same solar window" begin
         for (timestepper, (first_stage, _)) in steppers
-            clock = Clock(time=first_stage * Δt, last_Δt=Δt, last_stage_Δt=first_stage * Δt, iteration=6, stage=2)
+            clock = Clock(time=FT(0), last_Δt=Δt, last_stage_Δt=(1 - first_stage) * Δt, iteration=6, stage=1)
             schedule = TimeInterval(FT(3600))
             Oceananigans.initialize!(schedule, (; clock))
             lead = radiation_window_lead(clock)
@@ -80,11 +78,15 @@ end
         end
     end
 
+    # A solve within a step (after a restart without the radiation cache) whose step has grown:
+    # the window runs from the solve to the end of the fourth step, timed with the new step
     @testset "Step growth at the first RK stage" begin
         for (timestepper, (first_stage, _)) in steppers
-            lead = first_stage * FT(10)
-            clock = Clock(time=lead, iteration=4, stage=2, last_Δt=FT(5), last_stage_Δt=lead)
-            @test radiation_interval(IterationInterval(4), clock, lead, timestepper) ≈ FT(40)
+            offset = first_stage * FT(10)
+            clock = Clock(time=offset, iteration=4, stage=2, last_Δt=FT(5), last_stage_Δt=offset)
+            lead = radiation_window_lead(clock)
+            @test iszero(lead)
+            @test radiation_interval(IterationInterval(4), clock, lead, timestepper) ≈ FT(40) - offset
         end
     end
 
@@ -93,8 +95,8 @@ end
             clock = Clock(time=FT(0), last_Δt=Δt, iteration=iteration)
             schedule = TimeInterval(FT(100))
             lead = radiation_window_lead(clock)
-            next_start = next_radiation_step_start(schedule, clock, clock.time, first_stage, Δt)
-            @test radiation_interval(schedule, clock, lead, timestepper) == next_start
+            next_end = next_radiation_step_end(schedule, clock, clock.time, Δt)
+            @test radiation_interval(schedule, clock, lead, timestepper) == next_end
         end
 
         clock = Clock(time=FT(0))
