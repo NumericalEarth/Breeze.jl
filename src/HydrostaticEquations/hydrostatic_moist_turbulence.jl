@@ -54,7 +54,9 @@ using Breeze.HydrostaticEquations: HydrostaticPressureGrid, HydrostaticHeightCoo
 using Breeze.Thermodynamics: dry_air_gas_constant, absolute_zero_latent_heat
 using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure, TKE_NAME, buoyancy_productionᶜᶜᶠ,
                                  log_dry_potential_temperatureᶜᶜᶜ,
-                                 _compute_tke_static_stability!, _compute_mixing_length!,
+                                 _compute_tke_static_stability!, _compute_tke_shear_squared!,
+                                 compute_mixing_length!, mixing_length_stratification, closure_mixing_length,
+                                 compute_column_stability!, subgrid_distribution,
                                  _compute_tke_closure_fields!, _compute_tke_implicit_linear_coefficient!
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, @regional
 
@@ -215,7 +217,12 @@ function launch_physical_heights!(heights, grid, dynamics, constants)
     return nothing
 end
 
-# The heights of a model with a physical height grid are those of its last `update_state!`
+# The heights of a model with a physical height grid are those of its last `update_state!`, so
+# `mixing.heights` stays unset: the height between two layers is that of the grid
+interface_spacing(mixing, model) = interface_spacing(mixing.heights, model.dynamics.height_coordinate)
+interface_spacing(heights, ::Nothing) = heights.interface_spacing
+interface_spacing(heights, coordinate::HydrostaticHeightCoordinate) = coordinate.grid.z.interface_spacing
+
 compute_physical_heights!(heights, model) = compute_physical_heights!(heights, model, model.dynamics.height_coordinate)
 compute_physical_heights!(heights, model, ::HydrostaticHeightCoordinate) = nothing
 
@@ -458,6 +465,11 @@ function MoistTurbulentMixing(model::MoistHydrostaticModel;
                             "VerticallyImplicitTimeDiscretization: the sinks of the turbulent kinetic energy " *
                             "are solved with its diffusion."))
 
+    # The subgrid cloud of a subgrid distribution (`SimplifiedHigherOrderClosure`) is not diagnosed in the columns
+    isnothing(subgrid_distribution(closure)) ||
+        throw(ArgumentError("MoistTurbulentMixing does not support a TKEBasedTurbulenceClosure with a subgrid " *
+                            "distribution, got $(summary(closure))."))
+
     haskey(model.tracers, TKE_NAME) ||
         throw(ArgumentError("MoistTurbulentMixing requires the tracer :$TKE_NAME, the density of turbulent " *
                             "kinetic energy: build the model with tracers = :$TKE_NAME."))
@@ -552,11 +564,17 @@ function launch_closure_fields_in_height!(mixing, model)
     buoyancy = AtmosphereModelBuoyancy(dynamics, model.formulation, constants, model.microphysics, model.microphysical_fields)
     tracers = NamedTuple{(TKE_NAME, :T, :qᵛᵉ)}((e, model.temperature, specific_prognostic_moisture(model)))
 
-    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_static_stability!,
-            closure_fields.N², physical_grid, closure, tracers, buoyancy)
+    # The kernels of the closure in the order of its own evaluation (`compute_stability_and_diffusivities!`)
+    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_shear_squared!,
+            closure_fields.S², physical_grid, closure, model.velocities, e, closure_fields)
 
-    launch!(arch, grid, :xy, _compute_mixing_length!,
-            closure_fields.ℓᵐ, closure_fields.ℓˢ, physical_grid, closure, e, closure_fields.N²)
+    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_static_stability!,
+            closure_fields.N², closure_fields.N²ℓ, physical_grid, closure, tracers, buoyancy, closure_fields)
+
+    compute_mixing_length!(closure_fields.ℓᵐ, closure_fields.ℓˢ, closure_fields.ℓˢᶜ, physical_grid, closure, e,
+                           mixing_length_stratification(closure_mixing_length(closure), closure_fields))
+
+    compute_column_stability!(closure_fields.column_stability, physical_grid, closure, closure_fields.N², model)
 
     launch!(arch, grid, :xyz, _compute_tke_closure_fields!,
             closure_fields, physical_grid, closure, model.velocities, tracers)
@@ -1032,7 +1050,7 @@ function launch_energy_mixing!(mixing, model, Δt)
     launch!(arch, grid, :xy, _step_turbulent_kinetic_energy!,
             model.tracers[TKE_NAME], scratch.specific_turbulent_kinetic_energy, scratch.implicit_mass, γ,
             scratch.heating, conversions, grid, scratch.total_density, dynamics.density, C.energy, C.momentum,
-            closure_fields.Lᵉ, closure_fields.Kᶜ, closure_fields.N², mixing.heights.interface_spacing,
+            closure_fields.Lᵉ, closure_fields.Kᶜ, closure_fields.N², interface_spacing(mixing, model),
             u, v, scratch.x_velocity, scratch.y_velocity, Δt)
 
     ρ = dynamics.density
