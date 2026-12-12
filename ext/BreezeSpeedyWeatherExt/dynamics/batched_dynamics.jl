@@ -333,7 +333,7 @@ end
 @inline projected_surface_pressure(pˢ⁰, F, p̄) = @inbounds p̄[1, 1] + F
 
 # The mean of the surface pressure that the projection keeps, or nothing for `:last_degree`
-projection_surface_mean(pˢ) = SURFACE_PRESSURE_PROJECTION[] === :truncation ? area_mean(pˢ) : nothing
+projection_surface_mean(pˢ, T = nothing) = SURFACE_PRESSURE_PROJECTION[] === :truncation ? area_mean(pˢ, T, :projection_mean) : nothing
 keeps_truncation() = SURFACE_PRESSURE_PROJECTION[] === :truncation
 
 @kernel function _pack_projection_fields!(F, grid, ρθ, u, v, pˢ, p̄, coslat, A, B, g)
@@ -453,7 +453,7 @@ function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dyn
     F = view(T.scratch.grid, :, 1:1)
     ŝ = view(T.scratch.spectral, :, 1:1)
     if keeps_truncation()
-        p̄ = area_mean(dynamics.surface_pressure)
+        p̄ = area_mean(dynamics.surface_pressure, T, :surface_mean)
         F .= pˢ .- p̄
         analysis!(T.scratch.spectral, F, T, arch, 1)
         ŝ .*= (T.degrees .< T.lmax)
@@ -501,7 +501,7 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     before = isempty(dry_air_densities) ? nothing : global_mass_fixer_before(grid, dry_air_densities, m, r, water, dynamics, g)
 
     # The mean of the surface pressure, which the projection keeps
-    p̄ = projection_surface_mean(pˢ)
+    p̄ = projection_surface_mean(pˢ, T)
 
     if buoyancy
         AtmosphereModels.compute_column_thermodynamic_state!(model)
@@ -509,7 +509,7 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
         compute_density_potential_temperature!(θᵨ, model)
         compute_filter_tangent!(a, Λq, model.formulation, model.microphysics, model)
         # One tangent per level, so that the filter keeps the enthalpy of the level (`diagnose_filtered_buoyancy!`)
-        replace_by_level_mean!(reshape(a, N, Nz), grid)
+        replace_by_level_mean!(reshape(a, N, Nz), grid, T)
         launch!(arch, grid, :xyz, _pack_buoyancy_projection_fields!, T.scratch.grid, grid, θᵨ, u, v, pˢ, p̄, op.coslat)
     else
         launch!(arch, grid, :xyz, _pack_projection_fields!, T.scratch.grid, grid, ρθ, u, v, pˢ, p̄, op.coslat, A, B, g)

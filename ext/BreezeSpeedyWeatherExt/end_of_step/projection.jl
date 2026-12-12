@@ -155,9 +155,18 @@ end
 const SURFACE_PRESSURE_PROJECTION = Ref(:truncation)
 
 # The area mean of the surface pressure, as a 1 × 1 array on the architecture of the grid
-function area_mean(pˢ)
+# (in the workspaces `key` of the transform `T` when it keeps them: the same sums, without allocations)
+function area_mean(pˢ, T = nothing, key = :area_mean)
     area = parent(pˢ.grid.Azᶜᶜᵃ)
-    return sum(surface(pˢ) .* area, dims = 1) ./ sum(area, dims = 1)
+    T isa BatchedSpectralTransform || return sum(surface(pˢ) .* area, dims = 1) ./ sum(area, dims = 1)
+    s = surface(pˢ)
+    FT = eltype(s)
+    weighted = workspace(T, Symbol(key, :_weighted), s, FT, size(s)...)
+    weighted .= s .* area
+    mean = sum!(workspace(T, key, s, FT, 1, 1), weighted)
+    total = get!(() -> sum(area, dims = 1), T.scratch.workspaces, :area_total)
+    mean ./= total
+    return mean
 end
 
 function HydrostaticEquations.project_surface_pressure!(op::SpectralHorizontalOperator, dynamics)
@@ -213,9 +222,18 @@ function diagnose_filtered_buoyancy!(θᵨ, a, Λq, model)
 end
 
 # The mean of `a` (N × Nz) over the columns of every level, weighted by their areas, in every column
-function replace_by_level_mean!(a, grid)
+function replace_by_level_mean!(a, grid, T = nothing)
     area = parent(grid.Azᶜᶜᵃ)
-    a .= sum(a .* area, dims=1) ./ sum(area)
+    if T isa BatchedSpectralTransform   # the same sums, without allocations or a copy to the host per call
+        FT = eltype(a)
+        weighted = workspace(T, :level_mean_weighted, a, FT, size(a)...)
+        weighted .= a .* area
+        sums = sum!(workspace(T, :level_mean_sums, a, FT, 1, size(a, 2)), weighted)
+        total = get!(() -> sum(area), T.scratch.workspaces, :area_sum)::eltype(area)
+        a .= sums ./ total
+    else
+        a .= sum(a .* area, dims=1) ./ sum(area)
+    end
     return nothing
 end
 
