@@ -126,13 +126,11 @@ end
 #####
 #
 # The density of a `PressureLevelGrid` is history: it converts the prognostic densities to specific
-# values and is re-diagnosed from them, so the checkpoint carries it with the dynamics. Expected,
-# before the first run: bitwise, as above. Measured: not bitwise. The pickup calls `update_state!`
-# once more than the uninterrupted run, and the re-diagnosis of the density is idempotent only to
-# a rounding (the specific values (ρ⁺ / ρ) ρc / ρ⁺ and ρc / ρ differ in the last place), which the
-# four restarted steps amplify to a few hundred eps (largest: u, 1.6e-13 relative). The tolerance
-# is 4096 eps of each field's largest value; a missing density in the checkpoint gives differences
-# of order one.
+# values and is re-diagnosed from them, so the checkpoint carries it with the dynamics, together with
+# the stamp of the state whose density was last diagnosed. The re-diagnosis is idempotent only to a
+# rounding (the specific values (ρ⁺ / ρ) ρc / ρ⁺ and ρc / ρ differ in the last place), so it is done
+# once for each state: `update_state!` is idempotent, and the pickup, which calls it once more than
+# the uninterrupted run, gives the same state. Expected: bitwise, as above.
 
 using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization
 
@@ -174,8 +172,36 @@ end
     @test keys(continuous) == keys(restarted)
     for name in sort(collect(keys(continuous)))
         @info "Restart on a PressureLevelGrid, $name: largest difference $(maximum(abs, restarted[name] .- continuous[name]))"
-        restart_rounding = 4096 * eps(FT) * maximum(abs, continuous[name])
-        @test maximum(abs, restarted[name] .- continuous[name]) ≤ restart_rounding
+        @test restarted[name] == continuous[name] # bitwise
     end
-    @test maximum(abs, ρʳ .- ρ) ≤ 4096 * eps(FT) * maximum(abs, ρ)
+    @test ρʳ == ρ # bitwise
+end
+
+#####
+##### `update_state!` is idempotent on a pressure-level grid
+#####
+#
+# A state whose density has been re-diagnosed is not re-diagnosed again: `update_state!` called any
+# number of times leaves the density, the prognostic densities and every diagnostic as the first call left them.
+
+function idempotence_snapshot(model)
+    fields = merge(Oceananigans.prognostic_fields(model),
+                   (; ρ = model.dynamics.density, θ = model.formulation.potential_temperature,
+                      Φ = model.dynamics.geopotential, ρw = model.dynamics.vertical_mass_flux, w = model.velocities.w))
+    return Dict(string(name) => Array(interior(field)) for (name, field) in pairs(fields))
+end
+
+@testset "update_state! is idempotent on a PressureLevelGrid" begin
+    model = build_pressure_level()
+    for _ in 1:3
+        time_step!(model, Δt)
+    end
+    snapshots = map(1:3) do _
+        Oceananigans.TimeSteppers.update_state!(model)
+        idempotence_snapshot(model)
+    end
+    for name in sort(collect(keys(snapshots[1])))
+        @test snapshots[2][name] == snapshots[1][name] # bitwise
+        @test snapshots[3][name] == snapshots[1][name]
+    end
 end

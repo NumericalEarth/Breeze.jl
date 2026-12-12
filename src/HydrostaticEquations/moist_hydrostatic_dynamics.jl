@@ -298,7 +298,8 @@ with_moisture(dynamics, microphysics, grid) =
                                             moist_stage_fallout(microphysics, grid)),
                         dynamics.height_coordinate,
                         dynamics.pressure_gradient_reference,
-                        dynamics.discretization)
+                        dynamics.discretization,
+                        dynamics.density_stamp)
 
 # A model with a microphysics scheme carries water, and its dynamics the diagnostics of the
 # moist column
@@ -692,7 +693,8 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistHydr
                               θᵨ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
 
-    rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+    rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields)) &&
+        return nothing
 
     @apply_regionally launch!(arch, grid, :xy, _compute_vertical_mass_flux!,
                               dynamics.vertical_mass_flux, w, grid,
@@ -1945,7 +1947,7 @@ AtmosphereModels.dynamics_restart_state(dynamics::MoistHydrostaticDynamics) =
 
 moist_restart_state(grid, dynamics) = Oceananigans.prognostic_state(dynamics.moisture.ledger)
 moist_restart_state(::PressureLevelGrid, dynamics) = (ledger = Oceananigans.prognostic_state(dynamics.moisture.ledger),
-                                                      density = coordinate_restart_state(dynamics.density))
+                                                      coordinate = coordinate_restart_state(dynamics))
 
 function AtmosphereModels.restore_dynamics_restart_state!(dynamics::MoistHydrostaticDynamics, from::NamedTuple)
     restore_moist_restart_state!(dynamics.density.grid, dynamics, from)
@@ -1956,7 +1958,7 @@ restore_moist_restart_state!(grid, dynamics, from) = restore_ledger!(dynamics.mo
 
 function restore_moist_restart_state!(::PressureLevelGrid, dynamics, from)
     restore_ledger!(dynamics.moisture.ledger, from.ledger)
-    restore_coordinate_state!(dynamics.density, from.density)
+    restore_coordinate_state!(dynamics, from.coordinate)
     return nothing
 end
 

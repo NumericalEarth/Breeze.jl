@@ -302,7 +302,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::Hydrostat
                               θ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
 
-    rediagnose_layer_density!(grid, model, θ)
+    rediagnose_layer_density!(grid, model, θ) && return nothing
 
     @apply_regionally launch!(arch, grid, :xy, _compute_vertical_mass_flux!,
                               dynamics.vertical_mass_flux, w, grid,
@@ -361,9 +361,18 @@ density potential temperature `θᵨ`: `ρ = Δp / (g Δz)` with `Δz = cᵖᵈ 
 density of `model` (and `extra_densities`) is carried with it at a fixed specific value. Nothing on
 any other grid, whose layer mass is diagnosed with the surface pressure.
 
-The specific values change by a rounding: `(ρ⁺ / ρ) ρc / ρ⁺` differs from `ρc / ρ` in the last place.
+The density is diagnosed once for each state, so that `update_state!` is idempotent: the specific
+values change by a rounding (`(ρ⁺ / ρ) ρc / ρ⁺` differs from `ρc / ρ` in the last place), so a
+diagnosis repeated on its own result would move the state in a cycle of roundings. A stamp of the
+state (the densities, the surface pressure and the density) is kept: a state that is the result
+of the last diagnosis is not diagnosed again. When the density is diagnosed, the auxiliary variables
+are computed again from the new state, as for a state that is not diagnosed, so that they do not
+depend on how often `update_state!` is called; the stamp is carried by a restart.
+
+Return `true` when the density was diagnosed and the auxiliary variables computed again, so that the
+caller is done, and `false` otherwise.
 """
-rediagnose_layer_density!(grid, model, θᵨ, extra_densities=()) = nothing
+rediagnose_layer_density!(grid, model, θᵨ, extra_densities=()) = false
 
 function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_densities=())
     dynamics = model.dynamics
@@ -371,6 +380,9 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
     densities = (hydrostatic_scalar_densities(model)..., extra_densities...)
+    stamped = (densities..., dynamics.surface_pressure, dynamics.density)
+
+    state_stamp(stamped) == dynamics.density_stamp[] && return false
 
     # Region by region on a multi-region grid, each with the pressure thickness of its own grid
     arch = grid.architecture
@@ -379,7 +391,40 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
 
     fill_scalar_halos!(grid, (dynamics.density, densities...))
 
-    return nothing
+    dynamics.density_stamp[] = state_stamp(stamped)
+
+    # The auxiliary variables of the new state, as `update_state!` computes them for a state that is not
+    # diagnosed again: the tracers are specific here, and are made so with the new density
+    @apply_regionally AtmosphereModels.tracer_specific_to_density!(model)
+    @apply_regionally AtmosphereModels.tracer_density_to_specific!(model)
+    AtmosphereModels.fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+    AtmosphereModels.compute_auxiliary_variables!(model; fill_momentum = false)
+
+    return true
+end
+
+# The density of a pressure-level grid is diagnosed with its own stamp; there is none on other grids
+coordinate_density_stamp(grid) = nothing
+coordinate_density_stamp(::PressureLevelGrid) = Ref(zero(UInt64))
+
+# A stamp of the interior values of `fields`: the wrapping sum of a mix of the bits of each value
+# with the number of its field, so that a state that changes in any value has (but for a chance of
+# 2⁻⁶⁴, or a permutation of the values of a field) another stamp. The stamp of a state is never zero, the stamp of a model whose density was never diagnosed.
+@inline function mix_bits(x, n)
+    h = (reinterpret(Unsigned, x) % UInt64) ⊻ (n * 0x9e3779b97f4a7c15)
+    h = (h ⊻ (h >> 30)) * 0xbf58476d1ce4e5b9
+    h = (h ⊻ (h >> 27)) * 0x94d049bb133111eb
+    return h ⊻ (h >> 31)
+end
+
+field_stamp(field, n) = mapreduce(x -> mix_bits(x, n), +, interior(field); init = zero(UInt64))
+
+function state_stamp(fields)
+    stamp = zero(UInt64)
+    for (n, field) in enumerate(fields)
+        stamp += field_stamp(field, UInt64(n))
+    end
+    return ifelse(stamp == 0, one(UInt64), stamp)
 end
 
 # The vertical fluxes of a pressure-level grid read the mass flux ρw, also in the halos (the fractions

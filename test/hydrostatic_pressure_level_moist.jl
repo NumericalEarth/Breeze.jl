@@ -111,3 +111,36 @@ flux_limited_weno() = WENO(order=5, bounds=BoundsPreservation(0, 1; flux_limiter
     @test abs(dry_residual) ≤ budget_bound
     @test rained > 0
 end
+
+#####
+##### `update_state!` is idempotent on a moist pressure-level grid
+#####
+#
+# The density is re-diagnosed once for each state (see `hydrostatic_restart.jl`): calls of `update_state!`
+# after the first leave the density, the prognostic densities and every diagnostic bitwise as they are.
+
+@testset "Moist update_state! is idempotent on a PressureLevelGrid" begin
+    model = pressure_level_slice(flux_limited_weno)
+    box(x, lower, upper) = lower < x < upper
+    rain(x, z) = box(x, 5e5, 7e5) * box(z, 2000, 5000) * 2e-3
+    set!(model; pˢ=1e5, θ = (x, z) -> 288 + 4.5e-3z + 2 * exp(-((x - 4e5) / 2e5)^2), u=20)
+    set!(model; qᵗ = (x, z) -> box(x, 2e5, 9e5) * 0.016 * exp(-z / 2000) + rain(x, z), qʳ = rain)
+    for _ in 1:3
+        time_step!(model, 1200)
+    end
+
+    dynamics = model.dynamics
+    diagnostics = (; ρ = dynamics.density, θ = model.formulation.potential_temperature,
+                     θᵨ = dynamics.moisture.density_potential_temperature, Φ = dynamics.geopotential,
+                     ρw = dynamics.vertical_mass_flux, T = model.temperature)
+    snapshot() = Dict(string(name) => copy(interior(field))
+                      for (name, field) in pairs(merge(Oceananigans.prognostic_fields(model), diagnostics)))
+    snapshots = map(1:3) do _
+        Oceananigans.TimeSteppers.update_state!(model)
+        snapshot()
+    end
+    for name in sort(collect(keys(snapshots[1])))
+        @test snapshots[2][name] == snapshots[1][name] # bitwise
+        @test snapshots[3][name] == snapshots[1][name]
+    end
+end
