@@ -182,11 +182,11 @@ end
 
 # A closure is evaluated in the heights of the columns and solved in the budgets of the coordinate when its fields
 # are built for it (`build_dynamics_closure_fields`): the vertically implicit `TKEBasedTurbulenceClosure` of moist
-# `HydrostaticDynamics`, in `HydrostaticMoistTurbulence`. Every other closure is refused.
+# `HydrostaticDynamics` without a subgrid distribution, in `HydrostaticMoistTurbulence`. Every other closure is refused.
 validate_hydrostatic_closure(::Nothing, closure_fields) = nothing
 validate_hydrostatic_closure(closure, closure_fields) =
     unsupported_by_hydrostatic_dynamics("turbulence closures other than a vertically implicit TKEBasedTurbulenceClosure " *
-                                        "of moist dynamics (got $(summary(closure))),")
+                                        "without a subgrid distribution, of moist dynamics (got $(summary(closure))),")
 
 # The diagnosis of the layer mass checks it
 validate_new_layer_mass(model) = nothing

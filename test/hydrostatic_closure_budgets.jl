@@ -1,7 +1,7 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 #####
-##### Budgets of SimplifiedHigherOrderClosure as the `closure` of moist HydrostaticDynamics (`ColumnClosureFields`, solved in
+##### Budgets of a TKEBasedTurbulenceClosure as the `closure` of moist HydrostaticDynamics (`ColumnClosureFields`, solved in
 ##### the stages of the time stepper): the water and the tracers the closure mixes, and the enthalpy against the ledger of
 ##### the closure, in a closed column with one-moment microphysics. Single columns, Float64, CPU.
 #####
@@ -11,8 +11,8 @@ using Breeze.HydrostaticMoistTurbulence: ColumnClosureFields, prepare_column_clo
 using Breeze.AtmosphereModels: stage_implicit_solves!
 using Breeze.Microphysics: MixedPhaseEquilibrium
 using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization
-using Breeze.TurbulenceClosures: SimplifiedHigherOrderClosure
 using Breeze.HydrostaticEquations: VerletSubsteps
+using Breeze.TurbulenceClosures: SimplifiedHigherOrderClosure
 using Oceananigans
 using Oceananigans.Operators: Δzᶜᶜᶜ
 using Oceananigans.TimeSteppers: update_state!
@@ -27,7 +27,7 @@ steppers = (SSPRK3 = (; timestepper = :SSPRungeKutta3),
 
 # A moist column on a PressureLevelGrid, nearly saturated in its lower half, with a sheared wind, turbulent kinetic energy,
 # and a passive tracer in one layer
-function closure_budget_column(stepper; Nz = 24, top_pressure = 2e4, p₀ = 1e5, e = 0.5, tracer_layer = 6)
+function closure_budget_column(stepper; closure = TKEBasedTurbulenceClosure(Float64), Nz = 24, top_pressure = 2e4, p₀ = 1e5, e = 0.5, tracer_layer = 6)
     η = range(1, top_pressure / p₀, length = Nz + 1)
     B = [max(0, (x - 0.4) / 0.6) for x in η]
     A = [x * p₀ - b * p₀ for (x, b) in zip(η, B)]
@@ -35,7 +35,7 @@ function closure_budget_column(stepper; Nz = 24, top_pressure = 2e4, p₀ = 1e5,
     grid = RectilinearGrid(CPU(), Float64; size = Nz, x = 0, y = 0, z = PressureLevelVerticalDiscretization(A, B),
                            topology = (Flat, Flat, Bounded))
     model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(), microphysics = mixed_phase_microphysics(),
-                            closure = SimplifiedHigherOrderClosure(Float64), tracers = (:ρc,),
+                            closure, tracers = (:ρc,),
                             formulation = moist_formulation(), momentum_advection = VectorInvariant(), stepper...)
     set!(model; pˢ = p₀, θ = z -> 290 + 4e-3 * z, qᵗ = z -> 0.016 * exp(-z / 2200), u = z -> 2 + 6e-3 * z)
     ρ = Array(interior(model.dynamics.density))
@@ -51,6 +51,9 @@ column_amount(model, ρc) = sum(ρc[1, 1, k] * Δzᶜᶜᶜ(1, 1, k, model.grid)
 ledger_value(ledger, name) = getproperty(ledger, name)[1, 1, 1]
 
 @testset "Budgets of the closure of moist HydrostaticDynamics" begin
+    # The subgrid cloud of a closure with a subgrid distribution is not solved in the stages: refused
+    @test_throws "turbulence closures" closure_budget_column(steppers.SSPRK3; closure = SimplifiedHigherOrderClosure(Float64))
+
     @testset "A tracer mixed by the closure alone" begin
         model = closure_budget_column(steppers.SSPRK3)
         fields = model.closure_fields

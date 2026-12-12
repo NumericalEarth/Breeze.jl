@@ -1,7 +1,7 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 #####
-##### SimplifiedHigherOrderClosure as the `closure` of moist HydrostaticDynamics, against the same closure of an anelastic
+##### A TKEBasedTurbulenceClosure as the `closure` of moist HydrostaticDynamics, against the same closure of an anelastic
 ##### single column, stage by stage: the closure's state (TKE, diffusivities), its fluxes and the mean state (θ, qᵗ, u).
 #####
 #
@@ -22,7 +22,6 @@ using Breeze.AtmosphereModels: specific_prognostic_moisture
 using Breeze.HydrostaticMoistTurbulence: ColumnClosureFields, prepare_column_closure!, compute_physical_heights!
 using Breeze.Microphysics: MixedPhaseEquilibrium
 using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization
-using Breeze.TurbulenceClosures: SimplifiedHigherOrderClosure
 using Breeze.HydrostaticEquations: VerletSubsteps
 using Oceananigans
 using Oceananigans: UpdateStateCallsite
@@ -54,7 +53,7 @@ function amip_like_levels(; σᵗ = 0.55, Δσ₁ = 0.005, r = 1.12)
     return A, B
 end
 
-shoc(FT) = SimplifiedHigherOrderClosure(FT)
+tke(FT) = TKEBasedTurbulenceClosure(FT)
 zero_moment(FT) = Breeze.Microphysics.InstantaneousPrecipitation(FT; equilibrium = MixedPhaseEquilibrium(FT))
 
 hydrostatic_steppers = (MIS = (timestepper = :GravityWaveMultirateInfinitesimalStep,
@@ -69,7 +68,7 @@ function hydrostatic_column(FT, stepper)
     A, B = amip_like_levels()
     grid = RectilinearGrid(CPU(), FT; size = length(A) - 1, x = 0, y = 0, z = PressureLevelVerticalDiscretization(A, B),
                            topology = (Flat, Flat, Bounded))
-    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(), microphysics = zero_moment(FT), closure = shoc(FT),
+    model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(), microphysics = zero_moment(FT), closure = tke(FT),
                             formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent()),
                             momentum_advection = VectorInvariant(), scalar_advection = WENO(FT; order = 5), stepper...)
     # The functions of `set!` on a PressureLevelGrid take a height of the coordinate, not the physical height of the
@@ -110,7 +109,7 @@ function anelastic_column(FT, stepper, zᶠ)
                            ρqᵗ = FieldBoundaryConditions(bottom = FluxBoundaryCondition(FT(ρ₀ * w′q′))),
                            ρu = FieldBoundaryConditions(bottom = FluxBoundaryCondition(FT(ρ₀ * u★²))))
     model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
-                            microphysics = zero_moment(FT), closure = shoc(FT), boundary_conditions,
+                            microphysics = zero_moment(FT), closure = tke(FT), boundary_conditions,
                             scalar_advection = WENO(FT; order = 5), stepper...)
     set!(model; θ = θ_bomex, qᵗ = q_bomex, u = u_bomex)
     ρ = Array(interior(reference_state.density))
@@ -156,12 +155,11 @@ end
 
 relative_difference(a, b) = maximum(abs, a .- b) / max(maximum(abs, b), eps())
 
-@testset "SHOC closure of HydrostaticDynamics vs the anelastic single column [$name, Δt = $Δt]" for
+@testset "TKE closure of HydrostaticDynamics vs the anelastic single column [$name, Δt = $Δt]" for
         name in (:MIS, :SSPRK3), Δt in (360, 720)
     FT = Float32
     hydrostatic, zᶠ = hydrostatic_column(FT, hydrostatic_steppers[name])
     @test hydrostatic.closure_fields isa ColumnClosureFields
-    @test !isnothing(hydrostatic.closure_fields.subgrid_cloud)
     anelastic = anelastic_column(FT, anelastic_steppers[name], zᶠ)
 
     steps = round(Int, 3600 / Δt)
