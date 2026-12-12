@@ -16,7 +16,6 @@ module AnelasticEquations
 export
     AnelasticDynamics,
     AnelasticConjugateGradientSolver,
-    DefaultPressureSolver,
     AnelasticModel,
     solve_for_anelastic_pressure!
 

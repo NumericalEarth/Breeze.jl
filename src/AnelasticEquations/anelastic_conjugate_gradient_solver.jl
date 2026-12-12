@@ -29,16 +29,19 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Settings for the conjugate-gradient anelastic pressure solve, preconditioned by the
 Fourier–tridiagonal solve, which replace this object when the model is built. It is what
-[`DefaultPressureSolver`](@ref) becomes on an `ImmersedBoundaryGrid`, and can be passed on any
+the default becomes on an `ImmersedBoundaryGrid`, and can be passed on any
 grid as `AnelasticDynamics(reference_state; pressure_solver=...)`. `reltol` and `abstol` apply to
-the volume-normalized residual; `maxiter` caps the iterations per solve; `float_type` is that of
-the Fourier–tridiagonal preconditioner (see [`DefaultPressureSolver`](@ref)).
+the volume-normalized residual; `maxiter` caps the iterations per solve. The Fourier–tridiagonal
+preconditioner takes the `pressure_solver_float_type` of `AnelasticDynamics`.
 """
-AnelasticConjugateGradientSolver(; reltol=1e-8, abstol=1e-10, maxiter=100, float_type=Float64) =
-    AnelasticConjugateGradientSolver{float_type}(promote(reltol, abstol)..., maxiter)
+AnelasticConjugateGradientSolver(; reltol=1e-8, abstol=1e-10, maxiter=100) =
+    AnelasticConjugateGradientSolver{Nothing}(promote(reltol, abstol)..., maxiter)
+
+pressure_solver_specification(s::AnelasticConjugateGradientSolver, FT) =
+    AnelasticConjugateGradientSolver{FT}(s.reltol, s.abstol, s.maxiter)
 
 Base.summary(s::AnelasticConjugateGradientSolver{FT}) where FT =
-    string("AnelasticConjugateGradientSolver(reltol=", s.reltol, ", maxiter=", s.maxiter, ", float_type=", FT, ")")
+    string("AnelasticConjugateGradientSolver(reltol=", s.reltol, ", maxiter=", s.maxiter, ")")
 
 #####
 ##### Operator: V ∇·(ρᵣ ∇φ)

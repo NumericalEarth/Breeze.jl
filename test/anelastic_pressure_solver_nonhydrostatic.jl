@@ -12,7 +12,7 @@ using Oceananigans
     constants = ThermodynamicConstants(FT)
     reference_state = ReferenceState(grid, constants)
 
-    dynamics = AnelasticDynamics(reference_state; pressure_solver=DefaultPressureSolver(FT))
+    dynamics = AnelasticDynamics(reference_state; pressure_solver_float_type=FT)
     parent(dynamics.reference_state.density) .= 1
 
     anelastic = AtmosphereModel(grid; thermodynamic_constants=constants, dynamics)
@@ -56,7 +56,7 @@ end
     constants = ThermodynamicConstants(FT)
     reference_state = ReferenceState(grid, constants)
 
-    dynamics = AnelasticDynamics(reference_state; pressure_solver=DefaultPressureSolver(ST))
+    dynamics = AnelasticDynamics(reference_state; pressure_solver_float_type=ST)
     parent(dynamics.reference_state.density) .= 1
     model = AtmosphereModel(grid; thermodynamic_constants=constants, dynamics)
 

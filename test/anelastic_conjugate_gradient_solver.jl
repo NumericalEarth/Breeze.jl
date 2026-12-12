@@ -34,7 +34,7 @@ end
 
 # ρU / Δx ≈ 23 kg m⁻³ s⁻¹; the Fourier–tridiagonal solve alone leaves about 0.4 next to the body
 @testset "AnelasticConjugateGradientSolver on an ImmersedBoundaryGrid" begin
-    @test near_body_divergence(DefaultPressureSolver()) < 1e-5
+    @test near_body_divergence(nothing) < 1e-5
     @test near_body_divergence(AnelasticConjugateGradientSolver(reltol=1e-10, abstol=1e-12)) < 1e-6
 end
 
