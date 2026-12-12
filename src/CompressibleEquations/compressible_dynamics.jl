@@ -503,6 +503,7 @@ Return prognostic fields specific to compressible dynamics.
 Returns the density field as a prognostic variable.
 """
 AtmosphereModels.dynamics_prognostic_fields(dynamics::CompressibleDynamics) = (; ρᵈ=dynamics.dry_density)
+AtmosphereModels.continuity_density_is_prognostic(::CompressibleDynamics) = true
 
 # Both are full three-dimensional fields, so they adapt like the temperature and are safe to look up
 # positionally; see `AtmosphereModels.dynamics_auxiliary_fields`.

@@ -734,9 +734,9 @@ function compute_terrain_temperature_and_pressure!(model::TerrainCompressibleMod
     arch = architecture(grid)
     dynamics = model.dynamics
 
-    # Ensure halos are filled
-    fill_halo_regions!(dynamics.dry_density)
-    fill_halo_regions!(prognostic_fields(model.formulation))
+    # The halos of the dry density and the thermodynamic prognostic are already filled:
+    # `update_state!` fills every prognostic field, with `boundary_condition_args(model)`,
+    # before computing the auxiliary variables, and nothing writes them in between.
 
     # Compute temperature and pressure (same as non-terrain CompressibleModel)
     launch!(arch, grid, :xyz,

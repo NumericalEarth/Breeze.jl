@@ -378,10 +378,9 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::Compressi
     arch = grid.architecture
     dynamics = model.dynamics
 
-    # Ensure halos are filled
-    # These fields are needed for pressure computation via equation of state
-    fill_halo_regions!(dynamics.dry_density)
-    fill_halo_regions!(prognostic_fields(model.formulation))
+    # The halos of the dry density and the thermodynamic prognostic are already filled:
+    # `update_state!` fills every prognostic field, with `boundary_condition_args(model)`,
+    # before computing the auxiliary variables, and nothing writes them in between.
 
     @apply_regionally launch!(arch, grid, :xyz,
                               _compute_temperature_and_pressure!,
