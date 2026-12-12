@@ -45,7 +45,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::DrySpectr
             θ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
 
-    rediagnose_layer_density!(grid, model, θ)
+    rediagnose_layer_density!(grid, model, θ) && return nothing
 
     compute_spectral_derivatives!(transport, model)
 
@@ -86,7 +86,8 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
             θᵨ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
 
-    rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+    rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields)) &&
+        return nothing
 
     compute_spectral_derivatives!(transport, model)
 
