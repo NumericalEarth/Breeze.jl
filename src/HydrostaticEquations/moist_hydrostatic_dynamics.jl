@@ -493,10 +493,36 @@ end
 # The layer mass and the Exner functions of moist air are those of dry air at the total surface
 # pressure: what the kernels of moist air read in addition is the total pressure of the z-faces.
 @kernel function _compute_moist_layer_mass_and_exner_functions!(ρ, p, Π, Πᶠ, pᶠ, grid, A, B, pˢ, pˢᵗ, κ, g)
-    i, j = @index(Global, NTuple)
-    compute_column_moist_layer_mass_and_exner_functions!(i, j, grid, ρ, p, Π, Πᶠ, pᶠ, A, B, pˢ, pˢᵗ, κ, g)
+    i, j, k = @index(Global, NTuple)
+    compute_moist_layer_mass_and_exner_functions!(i, j, k, grid, ρ, p, Π, Πᶠ, pᶠ, A, B, pˢ, pˢᵗ, κ, g)
 end
 
+# Pointwise, over (column, level): the layer k recomputes the pressure and the Exner function of both its
+# faces, as the scan of a column did, and writes its upper face (the first layer also the lowest face)
+@inline function compute_moist_layer_mass_and_exner_functions!(i, j, k, grid, ρ, p, Π, Πᶠ, pᶠ, A, B, pˢ, pˢᵗ, κ, g)
+    @inbounds begin
+        p⁻ = interface_pressure(i, j, k, A, B, pˢ)
+        Πᶠ⁻ = (p⁻ / pˢᵗ)^κ
+        p⁺ = interface_pressure(i, j, k+1, A, B, pˢ)
+        Πᶠ⁺ = (p⁺ / pˢᵗ)^κ
+        Δp = layer_pressure_thickness(i, j, k, A, B, pˢ)
+        Πᵏ = layer_exner_function(p⁻, Πᶠ⁻, p⁺, Πᶠ⁺, Δp, κ)
+
+        ρ[i, j, k] = coordinate_layer_density(i, j, k, grid, ρ, Δp, g)
+        Π[i, j, k] = Πᵏ
+        p[i, j, k] = pˢᵗ * Πᵏ^(1 / κ)
+        pᶠ[i, j, k+1] = p⁺
+        Πᶠ[i, j, k+1] = Πᶠ⁺
+        if k == 1
+            pᶠ[i, j, 1] = p⁻
+            Πᶠ[i, j, 1] = Πᶠ⁻
+        end
+    end
+
+    return nothing
+end
+
+# The same, as a scan of the column i (for the column kernels)
 @inline function compute_column_moist_layer_mass_and_exner_functions!(i, j, grid, ρ, p, Π, Πᶠ, pᶠ, A, B, pˢ, pˢᵗ, κ, g)
     Nz = size(grid, 3)
 
@@ -534,7 +560,7 @@ function AtmosphereModels.compute_total_density!(model::MoistHydrostaticModel)
     κ = dry_air_gas_constant(constants) / constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
 
-    @apply_regionally launch!(arch, grid, :xy, _compute_moist_layer_mass_and_exner_functions!,
+    @apply_regionally launch!(arch, grid, :xyz, _compute_moist_layer_mass_and_exner_functions!,
                               dynamics.density,
                               dynamics.pressure,
                               dynamics.exner_function,
