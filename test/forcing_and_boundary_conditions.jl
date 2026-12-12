@@ -524,6 +524,7 @@ end
     # refilled the dry density and the formulation prognostics without threading
     # `model.clock`/`fields(model)`, re-evaluating a time-dependent lateral BC with no
     # clock and clobbering the correctly-timed halo `compute_velocities!` had just used.
+    # (Those refills were redundant and are gone; this guards against their return.)
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch; size=(8, 8, 4),
                            x=(0, 1000), y=(0, 1000), z=(0, 200),
@@ -631,8 +632,9 @@ end
                                                                                                    terrain in (false, true),
                                                                                                    name in (:ρᵈ, :ρθ)
     # Regression test: a discrete-form condition is called as f(i, j, grid, clock, fields).
-    # The auxiliary fills in `compute_auxiliary_dynamics_variables!` (flat and terrain) used to
-    # omit the clock and fields, so such a condition on ρᵈ or ρθ threw a MethodError.
+    # `update_state!` used to refill ρᵈ and ρθ in `compute_auxiliary_dynamics_variables!`
+    # (flat and terrain) without the clock and fields, so such a condition threw a MethodError.
+    # Every halo fill of ρᵈ and ρθ in `update_state!` must thread them.
     Oceananigans.defaults.FloatType = FT
     z = terrain ? TerrainFollowingVerticalDiscretization(collect(FT, 0:100:400); formulation=LinearDecay()) : (0, 400)
     grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 400), y=(0, 400), z)
@@ -651,9 +653,10 @@ end
 
     field = name === :ρᵈ ? model.dynamics.dry_density : thermodynamic_density(model.formulation)
     @allowscalar field[1, 1, 0] = -900 # sentinel
-    Breeze.AtmosphereModels.compute_auxiliary_dynamics_variables!(model)
+    update_state!(model; compute_tendencies=false)
 
-    # A `Value` condition sets the boundary-face value, so the halo is 2 f - interior.
+    # A `Value` condition sets the boundary-face value, so the halo is 2 f - interior. The
+    # prognostic halos are filled before the velocities are diagnosed, so `fields.u` is still 2.
     expected = 2 * (5 + 2) - @allowscalar(field[1, 1, 1])
     @test @allowscalar(field[1, 1, 0]) ≈ expected
 end

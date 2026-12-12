@@ -3103,7 +3103,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # prognostic state dispatch correctly in `getbc` (see #717).
     fill_halo_regions!((model.dynamics.dry_density, ρᵡ), boundary_condition_args(model)...)
     fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
-    AtmosphereModels.compute_velocities!(model; fill_momentum = false) # momentum filled just above
+    AtmosphereModels.compute_velocities!(model; fill_momentum = false, fill_density = false) # filled just above
 
     return nothing
 end
