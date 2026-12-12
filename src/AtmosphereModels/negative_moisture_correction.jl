@@ -242,19 +242,23 @@ end
 ##### Vertical borrowing helpers
 #####
 
+using Oceananigans.Grids: inactive_cell
+
 @inline vertical_borrow!(ρqᵛᵉ, i, j, grid, ::Nothing) = nothing
 
 @inline function vertical_borrow!(ρqᵛᵉ, i, j, grid, ::VerticalBorrowing)
     Nz = size(grid, 3)
     # Sweep from top to bottom, pushing deficit to level below (more moisture there).
     # Breeze convention: k = 1 is bottom, k = Nz is top.
+    # On an immersed grid the column ends at its lowest active cell: no deficit is pushed into
+    # or out of the body.
     for k = Nz:-1:2
         @inbounds ρqᵛ_k = ρqᵛᵉ[i, j, k]
         Δz_k = Δzᶜᶜᶜ(i, j, k, grid)
         Δz_below = Δzᶜᶜᶜ(i, j, k - 1, grid)
 
         # Mass deficit [kg/m²] to push downward (positive when the level is negative)
-        negative = ρqᵛ_k < 0
+        negative = (ρqᵛ_k < 0) & !inactive_cell(i, j, k - 1, grid)
         deficit = ifelse(negative, -ρqᵛ_k * Δz_k, zero(ρqᵛ_k))
 
         # Assigned, not incremented, because -ρqᵛ Δz / Δz need not round back to -ρqᵛ
@@ -262,11 +266,11 @@ end
         @inbounds ρqᵛᵉ[i, j, k - 1] -= deficit / Δz_below   # receive deficit
     end
 
-    # If bottom level still negative, borrow from level above.
+    # If the bottom (lowest active) level is still negative, borrow from the level above.
     # Use ifelse (not if/else) for GPU kernel compatibility.
-    # When Nz < 2, clamp indices to 1 so reads are valid but dq_mass = 0.
-    k_bot = 1
-    k_top = min(2, Nz)  # safe index: equals 2 when Nz ≥ 2, equals Nz when Nz < 2
+    # When the column has fewer than two active levels, k_top == k_bot and dq_mass = 0.
+    k_bot = lowest_active_level(i, j, grid)
+    k_top = min(k_bot + 1, Nz)
 
     @inbounds ρqᵛ_bot = ρqᵛᵉ[i, j, k_bot]
     @inbounds ρqᵛ_top = ρqᵛᵉ[i, j, k_top]
@@ -274,7 +278,7 @@ end
     Δz_bot = Δzᶜᶜᶜ(i, j, k_bot, grid)
     Δz_top = Δzᶜᶜᶜ(i, j, k_top, grid)
 
-    can_borrow = (Nz ≥ 2) & (ρqᵛ_bot < 0) & (ρqᵛ_top > 0)
+    can_borrow = (k_top > k_bot) & (ρqᵛ_bot < 0) & (ρqᵛ_top > 0)
     needed = -ρqᵛ_bot * Δz_bot       # mass needed at bottom [kg/m²]
     available = ρqᵛ_top * Δz_top      # mass available above [kg/m²]
     dq_mass = ifelse(can_borrow, min(needed, available), zero(ρqᵛ_bot))
@@ -285,6 +289,16 @@ end
 
     @inbounds ρqᵛᵉ[i, j, k_bot] = ifelse(funded, zero(ρqᵛ_bot), ρqᵛ_bot + dq_mass / Δz_bot)
     @inbounds ρqᵛᵉ[i, j, k_top] = ifelse(drained, zero(ρqᵛ_top), ρqᵛ_top - dq_mass / Δz_top)
+end
+
+# The lowest cell of column (i, j) outside an immersed body: 1 without one.
+@inline function lowest_active_level(i, j, grid)
+    Nz = size(grid, 3)
+    k_bot = Nz
+    for k = Nz:-1:1
+        k_bot = ifelse(inactive_cell(i, j, k, grid), k_bot, k)
+    end
+    return k_bot
 end
 
 #####

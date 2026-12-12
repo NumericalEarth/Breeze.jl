@@ -74,6 +74,7 @@ const TEST_GROUPS = Dict(
         "gray_radiative_transfer",
         "immersed_bulk_fluxes",
         "immersed_compressible_density",
+        "immersed_grid_fitted_bottom",
         "kessler_forcing_stability",
         "microphysics_saturation_density",
         "moist_state_conversion",
