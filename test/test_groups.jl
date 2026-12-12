@@ -66,6 +66,7 @@ const TEST_GROUPS = Dict(
         "compressible_saturation_adjustment",
         "datetime_clock",
         "dcmip2016_kessler",
+        "dcmip2016_kessler_conservation",
         "distributed/acoustic_wave",
         "distributed/bomex",
         "doctests",
