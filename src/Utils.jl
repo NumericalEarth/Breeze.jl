@@ -1,8 +1,8 @@
 """
 Small, scheme-independent helpers shared across Breeze: property sums, guarded arithmetic, the
 Chebyshev–Gauss quadrature used to tabulate size-distribution integrals, and the
-`@adapt_architecture` macro that generates architecture-transfer methods for
-container structs.
+`@adapt_architecture` and `@regional` macros that generate architecture-transfer and
+multi-region access methods for container structs.
 """
 module Utils
 
@@ -11,12 +11,14 @@ export sum_properties,
        chebyshev_gauss_nodes_weights,
        transform_to_diameter,
        jacobian_diameter_transform,
-       @adapt_architecture
+       @adapt_architecture,
+       @regional
 
 using Adapt: Adapt
 using DocStringExtensions: DocStringExtensions
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: on_architecture
+using Oceananigans.Utils: getregion, _getregion
 
 #####
 ##### Docstring signatures
@@ -25,11 +27,27 @@ using Oceananigans.Architectures: on_architecture
 # `DocStringExtensions.TYPEDSIGNATURES` with the default values of positional and keyword
 # arguments shown, as in `f(x, n::Int64=3; Δt=0.001)`. Breeze docstrings use it in place of
 # `TYPEDSIGNATURES`.
-const TYPEDSIGNATURES_WITH_DEFAULTS = DocStringExtensions.TypedMethodSignatures(defaults = true)
+#
+# Showing default values requires DocStringExtensions v0.10, where `TypedMethodSignatures` has
+# keyword arguments. In v0.9 it is an empty struct, so `hasmethod` tells the two versions apart
+# and v0.9 falls back to `TYPEDSIGNATURES` (as in SpeedyWeather/SpeedyWeather.jl#1398 and
+# CliMA/Oceananigans.jl#6490).
+const TYPEDSIGNATURES_WITH_DEFAULTS =
+    if hasmethod(DocStringExtensions.TypedMethodSignatures, Tuple{}, (:defaults,))
+        DocStringExtensions.TypedMethodSignatures(defaults = true)
+    else
+        DocStringExtensions.TYPEDSIGNATURES
+    end
 
 # `TYPEDSIGNATURES_WITH_DEFAULTS` without the inferred return type, for methods whose return
 # type is too long to be worth printing, such as a `Union` of deeply parametrized types.
-const TYPEDSIGNATURES_WITH_DEFAULTS_NO_RETURN = DocStringExtensions.TypedMethodSignatures(defaults = true, returns = false)
+# DocStringExtensions v0.9 cannot omit the return type and falls back to `TYPEDSIGNATURES`.
+const TYPEDSIGNATURES_WITH_DEFAULTS_NO_RETURN =
+    if hasmethod(DocStringExtensions.TypedMethodSignatures, Tuple{}, (:defaults, :returns))
+        DocStringExtensions.TypedMethodSignatures(defaults = true, returns = false)
+    else
+        DocStringExtensions.TYPEDSIGNATURES
+    end
 
 #####
 ##### Sums of selected properties
@@ -176,6 +194,32 @@ macro adapt_architecture(T)
         Adapt.adapt_structure(to, x::$T) = $T($(adapt_args...))
         Oceananigans.Architectures.on_architecture(arch, x::$T) = $T($(on_arch_args...))
     end)
+end
+
+#####
+##### Regional access for container structs on multi-region grids
+#####
+
+# TODO: this macro belongs in Oceananigans.Utils, which writes these methods by hand for each of its containers.
+"""
+    @regional T
+
+Generate `Oceananigans.Utils.getregion` and `_getregion` methods for `T` that rebuild it from the
+regionalized fields, so that a `T` holding fields on a `MultiRegionGrid` can be passed to
+`@apply_regionally`. `T` must be defined when the macro is expanded, and its type parameters must
+be deducible from the arguments of its positional constructor.
+"""
+macro regional(T)
+    fields = fieldnames(getfield(__module__, T))
+
+    # The two methods alternate as in Oceananigans, to keep the recursion through nested containers inferable
+    outer_args = [:(_getregion(getfield(x, $(QuoteNode(f))), r)) for f in fields]
+    inner_args = [:(getregion(getfield(x, $(QuoteNode(f))), r)) for f in fields]
+    T = esc(T)
+    return quote
+        @inline Oceananigans.Utils.getregion(x::$T, r) = $T($(outer_args...))
+        @inline Oceananigans.Utils._getregion(x::$T, r) = $T($(inner_args...))
+    end
 end
 
 end # module Utils

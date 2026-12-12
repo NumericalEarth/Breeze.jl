@@ -19,6 +19,8 @@ struct SubsidenceForcing{W, A, S, B}
     inflow_lower_bound :: B
 end
 
+@regional SubsidenceForcing
+
 Adapt.adapt_structure(to, sf::SubsidenceForcing) =
     SubsidenceForcing(Adapt.adapt(to, sf.subsidence_vertical_velocity),
                       Adapt.adapt(to, sf.averaged_field),
@@ -173,7 +175,10 @@ end
 ##### Materialization: build the horizontal average of the specific field
 #####
 
-horizontally_averaged(specific_field, grid) = Average(specific_field, dims=(1, 2)) |> Field
+# The average is allocated here and first computed by `compute_forcing!`, at the first state update.
+# Computed here, it would be an eager reduction during model construction, which on `ReactantState`
+# indexes the array element by element outside any compiled program and errors.
+horizontally_averaged(specific_field, grid) = Field(Average(specific_field, dims=(1, 2)); compute=false)
 horizontally_averaged(specific_field, ::AbstractGrid{<:Any, <:Flat, <:Flat}) = specific_field
 
 function AtmosphereModels.materialize_atmosphere_model_forcing(forcing::SubsidenceForcing,
@@ -187,6 +192,7 @@ function AtmosphereModels.materialize_atmosphere_model_forcing(forcing::Subsiden
     end
 
     grid = field.grid
+    validate_subsidence_grid(grid)
 
     if forcing.subsidence_vertical_velocity isa AbstractField
         wˢ = forcing.subsidence_vertical_velocity
@@ -210,6 +216,14 @@ function AtmosphereModels.materialize_atmosphere_model_forcing(forcing::Subsiden
 
     return SubsidenceForcing(wˢ, averaged_field, forcing.advection, inflow_lower_bound)
 end
+
+validate_subsidence_grid(grid) = nothing
+validate_subsidence_grid(::YinYangGridOfSomeKind) = nothing
+
+# TODO: the halo exchange of a partitioned MultiRegionGrid in Oceananigans indexes the partitioned
+# direction of a field reduced over it, which throws a BoundsError in `fill_halo_regions!`
+validate_subsidence_grid(::MultiRegionGrids) =
+    throw(ArgumentError("SubsidenceForcing needs a horizontal average, whose halos a partitioned MultiRegionGrid cannot fill."))
 
 #####
 ##### compute_forcing! for subsidence forcing

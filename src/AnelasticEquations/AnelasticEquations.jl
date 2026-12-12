@@ -23,16 +23,19 @@ using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Oceananigans, CenterField, XFaceField, YFaceField, ZFaceField
-using Oceananigans.Architectures: Architectures, architecture
+using Oceananigans.Architectures: Architectures, architecture, on_architecture
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Fields: set!
-using Oceananigans.Grids: AbstractGrid, ZDirection, Center, Face, inactive_cell, peripheral_node, with_number_type
+using Oceananigans.DistributedComputations: Distributed, DistributedFourierTridiagonalPoissonSolver,
+                                            child_architecture, partition_coordinate, reconstruct_global_grid
+using Oceananigans.Grids: AbstractGrid, ZDirection, Center, Face, inactive_cell, peripheral_node, topology, with_number_type
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid, mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
+using Oceananigans.MultiRegion: MultiRegionGrids
 using Oceananigans.Operators: Δzᵃᵃᶜ, Δzᵃᵃᶠ, divᶜᶜᶜ, Δzᶜᶜᶜ, ℑzᵃᵃᶠ, ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, ∂zᶜᶜᶠ,
                               Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, Vᶜᶜᶜ, V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ
 using Oceananigans.Solvers: Solvers, solve!, FourierTridiagonalPoissonSolver, AbstractHomogeneousNeumannFormulation,
-                            ConjugateGradientSolver, ZeroMeanGaugeCondition, VolumeInverseNorm
+                            ConjugateGradientSolver, ZeroMeanGaugeCondition, VolumeInverseNorm, poisson_eigenvalues
 using Oceananigans.Utils: prettysummary, launch!
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, dynamics_pressure, fixed_pressure_state_density,
