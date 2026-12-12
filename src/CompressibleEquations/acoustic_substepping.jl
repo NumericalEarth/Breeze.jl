@@ -52,7 +52,7 @@ using Oceananigans.Utils: launch!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU
-using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_node,
+using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_node, immersed_peripheral_node,
                           topology,
                           minimum_xspacing, minimum_yspacing, minimum_zspacing
 
@@ -1295,7 +1295,8 @@ end
     damp_term = - dᵐ⁺ * Δz⁻¹ᵏ⁻ * Δz⁻¹ᶠ
 
     # Upper sponge is local in z (Rayleigh-type), so no off-diagonal coupling.
-    return pgf_term + buoy_term + damp_term
+    # Faces touching an immersed body are decoupled, like `ivd_lower_diagonal` in Oceananigans.
+    return (pgf_term + buoy_term + damp_term) * !immersed_peripheral_node(i, j, kᶠ, grid, Center(), Center(), Face())
 end
 
 @inline function get_coefficient(i, j, k, grid, ::AcousticTridiagDiagonal, p, ::ZDirection,
@@ -1317,7 +1318,7 @@ end
     damp_diag  = dᵐ⁺ * (Δz⁻¹ᵏ⁺ + Δz⁻¹ᵏ⁻) * Δz⁻¹ᶠ
     spnge_diag = sponge_term_diag(i, j, k, grid, sponge, δτᵐ⁺)
 
-    return 1 + (pgf_diag + buoy_diag + damp_diag + spnge_diag) * (k > 1)
+    return 1 + (pgf_diag + buoy_diag + damp_diag + spnge_diag) * active_acoustic_face(i, j, k, grid)
 end
 
 @inline function get_coefficient(i, j, k, grid, ::AcousticTridiagUpper, p, ::ZDirection,
@@ -1334,8 +1335,11 @@ end
     damp_term = - dᵐ⁺ * Δz⁻¹ᵏ⁺ * Δz⁻¹ᶠ
 
     # Upper sponge is local in z (Rayleigh-type), so no off-diagonal coupling.
-    return (pgf_term + buoy_term + damp_term) * (k > 1)
+    return (pgf_term + buoy_term + damp_term) * active_acoustic_face(i, j, k, grid)
 end
+
+# Rows solved for (ρw)′: not the bottom face, and not a face touching an immersed body.
+@inline active_acoustic_face(i, j, k, grid) = (k > 1) & !immersed_peripheral_node(i, j, k, grid, Center(), Center(), Face())
 
 #####
 ##### Section 7 — Slow vertical-momentum tendency assembly
@@ -1644,10 +1648,17 @@ fill_residual_halos!(residual, model) = nothing
         ∂x_p = ∂x_pᴸ + ∂x_p′
         ∂y_p = ∂y_pᴸ + ∂y_p′
 
-        ρu′[i, j, k] += Δτᵐ * (Gⁿρu[i, j, k] - ∂x_p)
-        ρv′[i, j, k] += Δτᵐ * (Gⁿρv[i, j, k] - ∂y_p)
+        ρu′[i, j, k] = conditionalᶠᶜᶜ(i, j, k, grid, ρu′[i, j, k] + Δτᵐ * (Gⁿρu[i, j, k] - ∂x_p))
+        ρv′[i, j, k] = conditionalᶜᶠᶜ(i, j, k, grid, ρv′[i, j, k] + Δτᵐ * (Gⁿρv[i, j, k] - ∂y_p))
     end
 end
+
+# Momentum on faces touching an immersed body is zero, so no mass or (ρθ) flux crosses the body
+# and the state stored inside it never reaches the fluid.
+# TODO: upstream to Oceananigans next to `conditional_uᶠᶜᶜ` in `ImmersedBoundaries/conditional_differences.jl`.
+@inline conditionalᶠᶜᶜ(i, j, k, grid, ρu) = ifelse(immersed_peripheral_node(i, j, k, grid, Face(), Center(), Center()), zero(ρu), ρu)
+@inline conditionalᶜᶠᶜ(i, j, k, grid, ρv) = ifelse(immersed_peripheral_node(i, j, k, grid, Center(), Face(), Center()), zero(ρv), ρv)
+@inline conditionalᶜᶜᶠ(i, j, k, grid, ρw) = ifelse(immersed_peripheral_node(i, j, k, grid, Center(), Center(), Face()), zero(ρw), ρw)
 
 # The same step preceded by the `ThermalDivergenceDamping` correction of the substep before,
 #
@@ -1675,8 +1686,8 @@ end
         ρu′ᵈ = ρu′[i, j, k] - x_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, x_damping_scale)
         ρv′ᵈ = ρv′[i, j, k] - y_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, y_damping_scale)
 
-        ρu′[i, j, k] = ρu′ᵈ + Δτᵐ * (Gⁿρu[i, j, k] - ∂x_p)
-        ρv′[i, j, k] = ρv′ᵈ + Δτᵐ * (Gⁿρv[i, j, k] - ∂y_p)
+        ρu′[i, j, k] = conditionalᶠᶜᶜ(i, j, k, grid, ρu′ᵈ + Δτᵐ * (Gⁿρu[i, j, k] - ∂x_p))
+        ρv′[i, j, k] = conditionalᶜᶠᶜ(i, j, k, grid, ρv′ᵈ + Δτᵐ * (Gⁿρv[i, j, k] - ∂y_p))
     end
 end
 
@@ -2078,7 +2089,7 @@ end
         # (tridiag b[1] = 1 ⇒ (ρw)′[1] = 0; impenetrability w(top) = 0). Branchless (launched over
         # 1:Nz+1, no warp divergence); the boundary stencils read unfilled k=0/Nz+1 halos but the
         # result is discarded.
-        ρw′_rhs[i, j, k] = ifelse((k != 1) & (k != Nz + 1), rhs, zero(rhs))
+        ρw′_rhs[i, j, k] = ifelse(active_acoustic_face(i, j, k, grid) & (k != Nz + 1), rhs, zero(rhs))
     end
 end
 
@@ -2291,8 +2302,8 @@ end
     i, j, k = @index(Global, NTuple)
 
     @inbounds begin
-        ρu′[i, j, k] -= x_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, x_damping_scale)
-        ρv′[i, j, k] -= y_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, y_damping_scale)
+        ρu′[i, j, k] = conditionalᶠᶜᶜ(i, j, k, grid, ρu′[i, j, k] - x_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, x_damping_scale))
+        ρv′[i, j, k] = conditionalᶜᶠᶜ(i, j, k, grid, ρv′[i, j, k] - y_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, y_damping_scale))
     end
 end
 
@@ -2348,8 +2359,10 @@ end
 @kernel function _apply_direct_divergence_damping!(ρu′, ρv′, grid, δ, θᴸ, α)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        ρu′[i, j, k] += α * Δxᶠᶜᶜ(i, j, k, grid)^2 * x_damping_gradient(i, j, k, grid, δ) / ℑxᶠᵃᵃ(i, j, k, grid, θᴸ)
-        ρv′[i, j, k] += α * Δyᶜᶠᶜ(i, j, k, grid)^2 * y_damping_gradient(i, j, k, grid, δ) / ℑyᵃᶠᵃ(i, j, k, grid, θᴸ)
+        Δρu′ = α * Δxᶠᶜᶜ(i, j, k, grid)^2 * x_damping_gradient(i, j, k, grid, δ) / ℑxᶠᵃᵃ(i, j, k, grid, θᴸ)
+        Δρv′ = α * Δyᶜᶠᶜ(i, j, k, grid)^2 * y_damping_gradient(i, j, k, grid, δ) / ℑyᵃᶠᵃ(i, j, k, grid, θᴸ)
+        ρu′[i, j, k] = conditionalᶠᶜᶜ(i, j, k, grid, ρu′[i, j, k] + Δρu′)
+        ρv′[i, j, k] = conditionalᶜᶠᶜ(i, j, k, grid, ρv′[i, j, k] + Δρv′)
     end
 end
 
@@ -2542,9 +2555,9 @@ end
         ρ[i, j, k]  = ρᵐ⁺
         ρθ[i, j, k] = ρθᵐ⁺
 
-        m.ρu[i, j, k] = ρuᵐ⁺
-        m.ρv[i, j, k] = ρvᵐ⁺
-        m.ρw[i, j, k] = ρwᵐ⁺
+        m.ρu[i, j, k] = conditionalᶠᶜᶜ(i, j, k, grid, ρuᵐ⁺)
+        m.ρv[i, j, k] = conditionalᶜᶠᶜ(i, j, k, grid, ρvᵐ⁺)
+        m.ρw[i, j, k] = conditionalᶜᶜᶠ(i, j, k, grid, ρwᵐ⁺)
     end
 end
 
