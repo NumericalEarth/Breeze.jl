@@ -1441,8 +1441,8 @@ function prepare_column_closure!(mixing, model)
 
     compute_physical_heights!(mixing.heights, model)
 
+    # The kernels of the closure read e = ρe/ρ in its own column only: its halos are not filled
     @apply_regionally launch_specific_energies!(mixing, model)
-    fill_halo_regions!(mixing.scratch.specific_turbulent_kinetic_energy)
 
     @apply_regionally launch_closure_fields_in_height!(mixing, model)
     # Bounded by its donors across a Yin-Yang seam, so that no halo holds a negative conductance
@@ -1454,7 +1454,6 @@ end
 function AtmosphereModels.closure_after_first_solves!(fields::ColumnClosureFields, closure, model, Δt)
     mixing = fields.mixing
     C = mixing.scratch.conductances
-    fill_halo_regions!(mixing.scratch.specific_turbulent_kinetic_energy)
     @apply_regionally launch_diffusivities_in_height!(mixing, model, false)
     fill_bounded_halo_regions!(C.momentum)
     return nothing

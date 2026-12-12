@@ -144,7 +144,7 @@ surface_precipitation_flux(dynamics::MoistHydrostaticDynamics) =
 # The Courant number is a running maximum, not a sum.
 function precipitation_ledger(grid)
     return (surface_rain = accumulation_field(grid),                              # kg m⁻²
-            precipitation_energy = accumulation_field(grid),                      # J m⁻²: P (cˡ T - ℒˡ₀ + Φˢ) + kinetic
+            precipitation_energy = accumulation_field(grid),                      # J m⁻²: P (h + Φˢ) + kinetic, h = cˡ T - ℒˡ₀ or cⁱ T - ℒⁱ₀
             precipitation_kinetic_energy = accumulation_field(grid),              # J m⁻²: the kinetic part, P Σ ΔB 𝒦
             rain_frictional_heating = accumulation_field(grid),                   # J m⁻²
             maximum_sedimentation_courant = Field{Center, Center, Nothing}(grid), # V Δt / (physical depth)
