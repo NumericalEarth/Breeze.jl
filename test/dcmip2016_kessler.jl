@@ -911,6 +911,9 @@ end
         @test column(model.microphysical_fields.ρqʳ) ≈ ρᵈ .* rʳ_ref rtol=rtol
         @test column(model.formulation.potential_temperature_density) ≈ ρᵈ .* θˡⁱ_ref rtol=rtol
         @test column(model.moisture_density) == zeros(FT, Nz)
+        # The flux is the precipitation rate times the diagnosed total density, which `update_state!`
+        # refreshes from the updated prognostics (as the time steppers do after the update)
+        update_state!(model)
         precipitation_flux = Array(interior(compute!(bottom_precipitation_flux(model))))
         @test all(≈(surface_mass_flux_legacy; rtol), precipitation_flux)
         @test surface_mass_flux_legacy > 0
