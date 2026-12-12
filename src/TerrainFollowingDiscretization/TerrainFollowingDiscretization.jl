@@ -31,17 +31,17 @@ module TerrainFollowingDiscretization
 
 export TerrainMetrics,
        SlopeOutsideInterpolation, SlopeInsideInterpolation,
-       TerrainFollowingVerticalDiscretization, LinearDecay, TwoLevelDecay,
-       materialize_terrain!, build_terrain_metrics, ∂z∂x, ∂z∂y, TerrainFollowingGrid
+       TerrainFollowingVerticalDiscretization, LinearDecay, TwoLevelDecay, SLEVEDecay,
+       materialize_terrain!, materialize_terrain_with_halos!, build_terrain_metrics, ∂z∂x, ∂z∂y, TerrainFollowingGrid
 
 using Adapt: Adapt, adapt
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 using DocStringExtensions: TYPEDEF
 using KernelAbstractions: @kernel, @index
-using Oceananigans: Oceananigans, Center, Face, Field, set!
-using Oceananigans.Architectures: architecture
+using Oceananigans: Oceananigans, Center, Face, Field, set!, instantiated_location
+using Oceananigans.Architectures: architecture, on_architecture, CPU
 using Oceananigans.Fields: FractionalIndices, interpolate
-using Oceananigans.Grids: Flat, topology, znode, rnode, ξnode, ηnode
+using Oceananigans.Grids: Flat, topology, znode, rnode, ξnode, ηnode, λnode, φnode, halo_size
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
 using Oceananigans.Models: LagrangianParticleTracking
 using Oceananigans.TimeSteppers: AbstractLagrangianParticles
@@ -56,6 +56,7 @@ include("terrain_formulations.jl")
 include("terrain_following_vertical_discretization.jl")
 include("terrain_amg_operators.jl")
 include("materialize_terrain.jl")
+include("yin_yang_terrain_halos.jl")
 include("lagrangian_particles.jl")
 
 end # module
