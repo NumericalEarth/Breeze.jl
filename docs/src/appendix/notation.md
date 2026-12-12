@@ -100,6 +100,8 @@ The following table also uses a few conventions that suffuse the source code and
 | ``N^a``                             | `Nᵃ`   |                                     | Volumetric aerosol number density, ``Nᵃ = ρ nᵃ`` (1/m³)                        |
 | ``n^{ccn}``                         | `nᶜᶜⁿ` |                                     | Cloud condensation nuclei activated per unit mass (1/kg); the activation rate ``∂nᶜᶜⁿ/∂t`` is a source of ``nᶜˡ`` |
 | ``N^{ccn}``                         | `Nᶜᶜⁿ` |                                     | Volumetric CCN number density, ``Nᶜᶜⁿ = ρ nᶜᶜⁿ`` (1/m³)                        |
+| ``n^{inp}``                         | `nⁱⁿᵖ` |                                     | Ice-nucleating particles per unit mass (1/kg); the ice number that deposition nucleation relaxes toward (Cooper 1986 in P3) |
+| ``N^{inp}``                         | `Nⁱⁿᵖ` |                                     | Volumetric ice-nucleating particle number density, ``Nⁱⁿᵖ = ρ nⁱⁿᵖ`` (1/m³)     |
 | ``q^{ccn}``                         | `qᶜᶜⁿ` |                                     | Mass fraction condensed onto newly activated CCN (kg/kg)                       |
 | ``\mathbb{W}^{cl}``                 | `𝕎ᶜˡ`  |                                     | Terminal velocity of cloud liquid (scalar, positive downward)                  |
 | ``\mathbb{W}^{ci}``                 | `𝕎ᶜⁱ`  |                                     | Terminal velocity of cloud ice (scalar, positive downward)                     |
