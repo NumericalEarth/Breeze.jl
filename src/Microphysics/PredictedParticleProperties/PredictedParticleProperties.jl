@@ -47,6 +47,8 @@ module PredictedParticleProperties
 export
     # Main scheme type
     PredictedParticlePropertiesMicrophysics,
+    GridMeanCondensation,
+    SubgridCondensation,
     P3Microphysics,
     P3MicrophysicalState,
     ProcessRate,
@@ -113,13 +115,16 @@ export
     sum_aerosol_number,
     aerosol_activation_rate
 
-using DocStringExtensions: TYPEDSIGNATURES, TYPEDFIELDS, TYPEDEF
-using SpecialFunctions: erf
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+
+using DocStringExtensions: TYPEDFIELDS, TYPEDEF
+using SpecialFunctions: erf, erfc
 
 using Adapt: Adapt
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: CPU, on_architecture
 using Breeze.AtmosphereModels: prognostic_field_names
+using Breeze.Microphysics: thermodynamic_adjustment_factor
 using Breeze.Thermodynamics: MoistureMassFractions,
                              PlanarIceSurface,
                              PlanarLiquidSurface,
@@ -130,6 +135,7 @@ using Breeze.Thermodynamics: MoistureMassFractions,
                              dry_air_gas_constant,
                              ice_latent_heat,
                              liquid_latent_heat,
+                             mixture_gas_constant,
                              mixture_heat_capacity,
                              psychrometric_correction,
                              saturation_specific_humidity,
@@ -234,10 +240,12 @@ include("rain_quadrature.jl")
 ##### and the coupled saturation-adjustment solver
 #####
 
+include("subgrid_supersaturation.jl")
 include("process_rate_helpers.jl")
 include("tabulated_kernels.jl")
 include("cloud_droplet_activation_rates.jl")
 include("coupled_saturation_adjustment.jl")
+include("implicit_liquid_relaxation.jl")
 
 #####
 ##### P3ProcessRates struct + constructor and the per-process rate calculations

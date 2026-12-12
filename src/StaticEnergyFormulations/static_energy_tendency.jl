@@ -60,7 +60,7 @@ end
                                         temperature_field)
 
     specific_energy = formulation.specific_energy
-    ρ_field = dynamics_density(dynamics)
+    ρ_field = continuity_density(dynamics)
 
     # Compute the buoyancy flux term, ρᵣ w b
     buoyancy_flux = ℑzᵃᵃᶜ(i, j, k, grid, w_buoyancy_forceᶜᶜᶠ,
@@ -125,7 +125,7 @@ AtmosphereModels.set_thermodynamic_variable!(model::StaticEnergyModel, ::Val{:ρ
 
 function AtmosphereModels.set_thermodynamic_variable!(model::StaticEnergyModel, ::Val{:s}, value)
     set!(model.formulation.specific_energy, value)
-    ρ = dynamics_density(model.dynamics)
+    ρ = continuity_density(model.dynamics)
     s = model.formulation.specific_energy
     set!(model.formulation.energy_density, ρ * s)
     return nothing
@@ -141,17 +141,17 @@ function AtmosphereModels.set_thermodynamic_variable!(model::StaticEnergyModel, 
 
     grid = model.grid
     arch = grid.architecture
-    launch!(arch, grid, :xyz,
-            _energy_density_from_potential_temperature!,
-            formulation.energy_density,
-            formulation.specific_energy,
-            grid,
-            θ,
-            specific_prognostic_moisture(model),
-            model.dynamics,
-            model.microphysics,
-            model.microphysical_fields,
-            model.thermodynamic_constants)
+    @apply_regionally launch!(arch, grid, :xyz,
+                              _energy_density_from_potential_temperature!,
+                              formulation.energy_density,
+                              formulation.specific_energy,
+                              grid,
+                              θ,
+                              specific_prognostic_moisture(model),
+                              model.dynamics,
+                              model.microphysics,
+                              model.microphysical_fields,
+                              model.thermodynamic_constants)
 
     return nothing
 end
@@ -170,7 +170,7 @@ end
     @inbounds begin
         pᵣ = dynamics_pressure(dynamics)[i, j, k]
         ρ = total_density(dynamics)[i, j, k]      # total ρ (mass fractions)
-        ρᵈ = dynamics_density(dynamics)[i, j, k]  # coupling density ρᵈ (ρs = ρᵈs)
+        ρᵈ = continuity_density(dynamics)[i, j, k]  # continuity density ρᵈ (ρs = ρᵈs)
         qᵛᵉ = specific_prognostic_moisture[i, j, k]
         θ = potential_temperature[i, j, k]
     end
@@ -197,7 +197,7 @@ end
 #####
 
 """
-    $(TYPEDSIGNATURES)
+    $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Set the thermodynamic state from temperature ``T``.
 
@@ -215,17 +215,17 @@ function AtmosphereModels.set_thermodynamic_variable!(model::StaticEnergyModel, 
     arch = grid.architecture
     formulation = model.formulation
 
-    launch!(arch, grid, :xyz,
-            _energy_density_from_temperature!,
-            formulation.energy_density,
-            formulation.specific_energy,
-            grid,
-            T_field,
-            specific_prognostic_moisture(model),
-            model.dynamics,
-            model.microphysics,
-            model.microphysical_fields,
-            model.thermodynamic_constants)
+    @apply_regionally launch!(arch, grid, :xyz,
+                              _energy_density_from_temperature!,
+                              formulation.energy_density,
+                              formulation.specific_energy,
+                              grid,
+                              T_field,
+                              specific_prognostic_moisture(model),
+                              model.dynamics,
+                              model.microphysics,
+                              model.microphysical_fields,
+                              model.thermodynamic_constants)
 
     return nothing
 end
@@ -243,7 +243,7 @@ end
 
     @inbounds begin
         ρ = total_density(dynamics)[i, j, k]      # total ρ (mass fractions)
-        ρᵈ = dynamics_density(dynamics)[i, j, k]  # coupling density ρᵈ (ρs = ρᵈs)
+        ρᵈ = continuity_density(dynamics)[i, j, k]  # continuity density ρᵈ (ρs = ρᵈs)
         qᵛᵉ = specific_prognostic_moisture[i, j, k]
         T = temperature_field[i, j, k]
     end

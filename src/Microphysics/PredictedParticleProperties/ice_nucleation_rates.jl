@@ -3,7 +3,7 @@
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute ice nucleation rate from deposition/condensation freezing.
 
@@ -49,16 +49,15 @@ than a grid-mean vapor state.
     # The supersaturation threshold is inclusive
     nucleation_active = (T < ℂⁿᵘᶜˡ₁) & (Sⁱ >= ℂⁿᵘᶜˡ₂)
 
-    # Cooper (1986): N_ice = c_nuc × exp(b_nuc × (T₀ - T)) [1/m³]
-    # Default c_nuc = 5.0 /m³ = 0.005 /L from Cooper (1986), divided by ρ for [1/kg]
+    # Number density of ice-nucleating particles, Nⁱⁿᵖ = ℂⁿᵘᶜˡ₅ exp(ℂⁿᵘᶜˡ₆ (T₀ - T)) [1/m³]
+    # (Cooper 1986, ℂⁿᵘᶜˡ₅ = 5 m⁻³), capped at ℂⁿᵘᶜˡ₃, and per unit mass nⁱⁿᵖ = Nⁱⁿᵖ / ρ [1/kg]
     supercooling = freezing_temperature - T
-    cooper_number = ℂⁿᵘᶜˡ₅ * exp(ℂⁿᵘᶜˡ₆ * supercooling) / ρ
+    Nⁱⁿᵖ = min(ℂⁿᵘᶜˡ₅ * exp(ℂⁿᵘᶜˡ₆ * supercooling), ℂⁿᵘᶜˡ₃)
+    nⁱⁿᵖ = Nⁱⁿᵖ / ρ
 
-    # Limit to maximum and subtract existing ice
-    equilibrium_number = min(cooper_number, ℂⁿᵘᶜˡ₃ / ρ)
-
-    # Nucleation rate: relaxation toward equilibrium
-    nucleated_number_rate = max(0, equilibrium_number - nⁱ) / ℂⁿᵘᶜˡ₄
+    # Explicit relaxation of the ice number toward nⁱⁿᵖ; advanced by backward Euler over
+    # the stage in `compute_p3_process_rates`
+    nucleated_number_rate = max(0, nⁱⁿᵖ - nⁱ) / ℂⁿᵘᶜˡ₄
 
     # Mass nucleation rate
     nucleated_mass_rate = nucleated_number_rate * ℂᶠᵒʳᵐ₁
@@ -94,7 +93,7 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 [Barklie and Gokhale (1959)](@cite BarklieGokhale1959) stochastic immersion
 freezing, shared by the cloud and rain paths.
@@ -152,7 +151,7 @@ gamma PSD the mass (6th moment) rate carries the correction
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute immersion freezing rate of cloud droplets using the
 [Barklie and Gokhale (1959)](@cite BarklieGokhale1959) stochastic volume-dependent
@@ -187,7 +186,7 @@ negligible for small droplets.
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute immersion freezing rate of rain drops.
 
@@ -222,7 +221,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Instantaneous homogeneous freezing, shared by the cloud and rain paths: below the
 homogeneous freezing threshold the whole population is transferred to ice over
@@ -245,7 +244,7 @@ number per unit mass [1/kg].
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute homogeneous freezing rate of cloud droplets.
 
@@ -285,7 +284,7 @@ round.((Q, N), sigdigits=4)
     homogeneous_freezing_rate(p3, qᶜˡ, Nᶜˡ / ρ, T)  # Nᶜˡ is [1/m³]; nᶜˡ = Nᶜˡ/ρ
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute homogeneous freezing rate of rain drops.
 
@@ -325,7 +324,7 @@ round.((Q, N), sigdigits=4)
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute secondary ice production from rime splintering (Hallett-Mossop effect).
 

@@ -306,7 +306,7 @@ function TKEBasedTurbulenceClosure{TD}(mixing_length::ML, stability_functions::S
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct a [`TKEBasedTurbulenceClosure`](@ref) with the given time discretization (default
 `VerticallyImplicitTimeDiscretization()`), float type, mixing length, stability functions, static
@@ -373,7 +373,7 @@ TKEBasedTurbulenceClosure(FT::DataType; kw...) =
 @inline convert_eltype(::Type{FT}, ss::MoistStaticStability) where FT = ss
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Convert the parameters of the normalization ``ℓ = \\min(z, Cᴺ \\sqrt{e} / N)`` — a coefficient
 ``Cᴺ`` on the stratification length and none on the wall distance — to the present
@@ -409,6 +409,16 @@ end
 const TKE_NAME = :ρe
 
 Oceananigans.TurbulenceClosures.closure_required_tracers(::FlavorOfTKEClosure) = tuple(TKE_NAME)
+
+# Bulk surface fluxes constructed without a gustiness take theirs from the subgrid TKE
+# next to the wall, in the floating-point type of the closure
+const TKEClosureOf{FT} = TKEBasedTurbulenceClosure{<:Any, <:Any, <:Any, <:Any, FT} where FT
+
+AtmosphereBoundaryConditions.materialize_gustiness(::DefaultGustiness, ::TKEClosureOf{FT}) where FT =
+    TKEGustiness(FT)
+
+AtmosphereBoundaryConditions.materialize_gustiness(::DefaultGustiness, ::AbstractArray{<:TKEClosureOf{FT}}) where FT =
+    TKEGustiness(FT)
 
 function Utils.with_tracers(tracer_names, closure::FlavorOfTKEClosure)
     TKE_NAME ∈ tracer_names ||
@@ -454,8 +464,18 @@ Adapt.adapt_structure(to, fields::TKEClosureFields) =
                      adapt(to, fields.tupled_tracer_diffusivities),
                      adapt(to, fields.tupled_implicit_linear_coefficients))
 
-BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...; kw...) =
-    fill_halo_regions!((fields.Kᵘ, fields.Kᶜ, fields.Kᵉ), args...; kw...)
+@regional TKEClosureFields
+
+# The halos of a Yin-Yang panel are interpolated from the other panel with 4 × 4 Lagrange stencils, which
+# overshoot: next to a sharp jump in the diffusivity, such as the edge of a turbulent layer, they would produce
+# negative diffusivities in the halo. A negative `Kᵘ` beside the panel edge makes the vertical viscosity of the
+# edge velocity anti-diffusive and the shear production there negative, which grows a two-grid-point
+# oscillation in u and negative TKE until the model blows up. The bounded fill keeps the halos within the
+# range of their nonnegative donors.
+function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...; kw...)
+    fill_bounded_halo_regions!((fields.Kᵘ, fields.Kᶜ, fields.Kᵉ), args...; kw...)
+    return nothing
+end
 
 function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure)
     face_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Face()))
@@ -517,7 +537,7 @@ const ConstantStabilityClosure = TKEBasedTurbulenceClosure{<:Any, <:Any, <:Const
 @inline face_valueᶜᶜᶠ(i, j, k, grid, field) = @inbounds field[i, j, k]
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The buoyancy penetration depth ``ℓᵇ = \\sqrt{e} / N`` at (Center, Center, Face): how far an eddy
 with kinetic energy ``e`` — floored at `minimum_tke` and reconstructed at the face from the cell
@@ -643,7 +663,7 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the primary mixing length at every face of every column, by the formulation of
 `closure.mixing_length` ([`LocalMinimumMixingLength`](@ref), [`IntegralMixingLength`](@ref) or
@@ -658,11 +678,16 @@ end
 
 # One thread per column. A backend that runs loops over k slowly inside a kernel (Reactant, where
 # they become one round of launches per level on GPU) may extend this for a whole-array form.
-compute_mixing_length!(ℓ, ℓˢ, grid, closure, e, N²) =
-    launch!(grid.architecture, grid, :xy, _compute_mixing_length!, ℓ, ℓˢ, grid, closure, e, N²)
+compute_mixing_length!(ℓ, ℓˢ, grid, closure, e, N²; parameters = :xyz) =
+    launch!(grid.architecture, grid, column_kernel_parameters(parameters),
+            _compute_mixing_length!, ℓ, ℓˢ, grid, closure, e, N²)
+
+# The horizontal part of the volume kernel parameters, for kernels that run one thread per column.
+column_kernel_parameters(::Symbol) = :xy
+column_kernel_parameters(::KernelParameters{S, O}) where {S, O} = KernelParameters(S[1:2], O[1:2])
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The mixing length at cell center `(i, j, k)`, where the dissipation lives with ``e``. For the local
 minimum it is the local minimum at the center, with ``N²`` reconstructed from the two adjacent faces.
@@ -725,14 +750,14 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Shear production ``Kᵘ S²`` at (Center, Center, Face).
 """
 @inline shear_productionᶜᶜᶠ(i, j, k, grid, Kᵘ, u, v) = @inbounds Kᵘ[i, j, k] * shearᶜᶜᶠ(i, j, k, grid, u, v)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Buoyancy production ``-Kᶜ N²`` at (Center, Center, Face) from the stored diffusivity and static
 stability; negative in stable stratification.
@@ -740,7 +765,7 @@ stability; negative in stable stratification.
 @inline buoyancy_productionᶜᶜᶠ(i, j, k, grid, Kᶜ, N²) = @inbounds -Kᶜ[i, j, k] * N²[i, j, k]
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The dissipation rate ``ε = Sᴰ e^{3/2} / ℓ`` at cell centers, from the specific turbulent kinetic
 energy field `e`, the velocities and the closure fields, whose stored ``ℓ`` and ``N²`` it reads;
@@ -755,7 +780,7 @@ closure's TKE budget with a large-eddy simulation's. Negative ``e`` dissipates n
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The rate at which the sinks of the TKE equation remove turbulent kinetic energy, ``-Lᵉ ≥ 0``:
 the dissipation rate ``ω = Sᴰ \\sqrt{e} / ℓ`` — or, where ``e`` is negative, the damping rate
@@ -809,6 +834,11 @@ end
 function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
                                                          closure::FlavorOfTKEClosure,
                                                          model; parameters = :xyz)
+    @apply_regionally launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
+    return nothing
+end
+
+function launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
     grid = model.grid
     arch = grid.architecture
     tracers = Oceananigans.TurbulenceClosures.buoyancy_tracers(model)
@@ -817,7 +847,7 @@ function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
     launch!(arch, grid, parameters, _compute_tke_static_stability!,
             closure_fields.N², grid, closure, tracers, buoyancy)
 
-    compute_mixing_length!(closure_fields.ℓᵐ, closure_fields.ℓˢ, grid, closure, tracers[TKE_NAME], closure_fields.N²)
+    compute_mixing_length!(closure_fields.ℓᵐ, closure_fields.ℓˢ, grid, closure, tracers[TKE_NAME], closure_fields.N²; parameters)
 
     launch!(arch, grid, parameters, _compute_tke_closure_fields!,
             closure_fields, grid, closure, model.velocities, tracers)
@@ -842,7 +872,7 @@ end
                            closure_fields, e) = @inbounds closure_fields.Lᵉ[i, j, k] * e
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Add the local sources of the TKE equation, ``ρ (P + B⁺)`` — shear production, formed from ``Kᵘ``
 and the velocities at the current Runge–Kutta stage, and the positive
@@ -873,6 +903,11 @@ end
 # Called by the time steppers at the start of every stage, after the flux boundary conditions have
 # been added to the tendencies; the tracers hold their density-weighted values here.
 function AtmosphereModels.compute_closure_tendencies!(Gⁿ, closure_fields, closure::FlavorOfTKEClosure, model)
+    @apply_regionally launch_add_tke_tendencies!(Gⁿ, closure_fields, closure, model)
+    return nothing
+end
+
+function launch_add_tke_tendencies!(Gⁿ, closure_fields, closure, model)
     grid = model.grid
     arch = grid.architecture
     ρ = AtmosphereModels.total_density(model.dynamics)

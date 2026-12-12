@@ -2,10 +2,10 @@
 ##### Time discretization types for CompressibleDynamics
 #####
 ##### Two top-level choices:
-#####   - SplitExplicitTimeDiscretization — Wicker-Skamarock RK3 outer loop
-#####     with an inner substep that evolves linearized acoustic perturbations
-#####     about each RK stage-entry state. The default uses off-centered
-#####     Crank-Nicolson and Klemp 2018 horizontal divergence damping.
+#####   - SplitExplicitTimeDiscretization — a multistage outer loop (a multirate
+#####     infinitesimal step by default, or Wicker-Skamarock RK3) with an inner
+#####     substep that evolves linearized acoustic perturbations. The default uses
+#####     off-centered Crank-Nicolson and Klemp 2018 horizontal divergence damping.
 #####   - ExplicitTimeStepping — fully explicit time-stepping. Tendencies
 #####     (advection + PGF + buoyancy) are computed together; the time-step
 #####     is bounded by the acoustic CFL.
@@ -18,17 +18,19 @@
 """
 $(TYPEDEF)
 
-Abstract supertype for the outer Runge–Kutta scheme that drives the acoustic
-substep loop. The current implementation supports a single concrete subtype:
+Abstract supertype for the outer Runge–Kutta scheme of
+[`AcousticRungeKutta3`](@ref Breeze.TimeSteppers.AcousticRungeKutta3), whose stages all
+restart from the step-start state. There is a single concrete subtype:
 
   - [`WickerSkamarock3`](@ref) — three-stage Wicker–Skamarock RK3 with stage
-    fractions ``β = (1/3, 1/2, 1)``. This is the only outer scheme supported
-    today and the default for [`SplitExplicitTimeDiscretization`](@ref).
+    fractions ``β = (1/3, 1/2, 1)``.
 
-The interface exists to make the outer-scheme commitment explicit in the
-type system and to provide a clean extension point for a future Multirate
-Infinitesimal Step (MIS) outer scheme. A concrete subtype is expected to
-provide a [`stage_fractions`](@ref) method returning its stage-fraction tuple.
+A concrete subtype is expected to provide a [`stage_fractions`](@ref) method returning
+its stage-fraction tuple. The other outer time stepper of
+[`SplitExplicitTimeDiscretization`](@ref),
+[`MultirateInfinitesimalStep`](@ref Breeze.TimeSteppers.MultirateInfinitesimalStep), is
+not described by this interface: its coefficients are a
+[`MultirateInfinitesimalStepTableau`](@ref Breeze.TimeSteppers.MultirateInfinitesimalStepTableau).
 """
 abstract type AcousticOuterScheme end
 
@@ -45,7 +47,7 @@ linearized perturbations about each RK stage-entry state.
 struct WickerSkamarock3 <: AcousticOuterScheme end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the stage-fraction tuple ``(β_1, β_2, β_3)`` for the outer Runge–Kutta
 scheme. For [`WickerSkamarock3`](@ref) this is the canonical
@@ -54,14 +56,14 @@ scheme. For [`WickerSkamarock3`](@ref) this is the canonical
 stage_fractions(::WickerSkamarock3) = (1//3, 1//2, 1//1)
 
 #####
-##### Acoustic substep distribution across the WS-RK3 stages
+##### Acoustic substep distribution across the stages of the outer scheme
 #####
 
 """
 $(TYPEDEF)
 
 Abstract supertype for the choice of how acoustic substeps are distributed
-across the three Wicker–Skamarock RK3 stages.
+across the stages of the outer scheme, each of which covers a fraction ``β`` of the outer step.
 
 Concrete subtypes:
 
@@ -74,20 +76,24 @@ Concrete subtypes:
     ``Δτ = Δt/N`` (``N`` rounded up to a multiple of 6 so ``β N`` is integral),
     with stage-dependent counts ``Nτ = β N``.
 
-  - [`MonolithicFirstStage`](@ref) — stage 1 collapses to a single substep of
-    size ``Δt/3``; stages 2 and 3 are the same as `ConstantSubstepSize`.
+  - [`MonolithicFirstStage`](@ref) — every stage shorter than ``5 Δt / 12`` takes a
+    single substep over its interval; longer stages are the same as `ConstantSubstepSize`.
 """
 abstract type AcousticSubstepDistribution end
 
 """
 $(TYPEDEF)
 
-Acoustic substep distribution where each WS-RK3 stage independently covers its
+Acoustic substep distribution where each stage of the outer scheme independently covers its
 interval ``β_\\mathrm{stage} Δt`` with ``Nτ = ⌈β_\\mathrm{stage} N⌉`` substeps of
 size ``Δτ = β_\\mathrm{stage} Δt / Nτ``. The count is proportional to the stage
 fraction and the size is fitted so the substeps exactly tile each stage — exact
 coverage at the minimum substep count (no global quantization; Δτ may differ
 slightly by stage).
+
+When the substep count is adaptive (`substeps = nothing`), a stage covering more
+than half of ``Δt`` takes at least two substeps: a single acoustic substep over
+most of the outer step can be unstable even below the acoustic CFL target.
 
 This is the default.
 """
@@ -100,17 +106,23 @@ Acoustic substep distribution where every stage uses the same substep size
 ``Δτ = Δt/N``. ``N`` is rounded up to a multiple of 6 (= LCM of the WS-RK3 stage
 denominators 2 and 3) so the per-stage count ``Nτ = β_\\mathrm{stage} N`` is an
 exact integer and each stage covers exactly ``β Δt`` — uniform Δτ, at the cost of
-over-resolving (substep count is the next multiple of 6 ≥ the CFL minimum).
+over-resolving (substep count is the next multiple of 6 ≥ the CFL minimum). A stage
+whose ``β N`` is not an integer, as in most multirate infinitesimal step tableaux, takes
+``\\mathrm{round}(β N)`` substeps sized to cover ``β Δt`` exactly.
 """
 struct ConstantSubstepSize <: AcousticSubstepDistribution end
 
 """
 $(TYPEDEF)
 
-Acoustic substep distribution where stage 1 collapses to a single substep
-of size ``Δt/3``; stages 2 and 3 are the same as
-[`ConstantSubstepSize`](@ref) (``N/2`` and ``N`` substeps of size
-``Δτ = Δt/N``).
+Acoustic substep distribution where every stage shorter than ``5 Δt / 12`` takes a
+single substep over its interval ``β Δt``, and longer stages are the same as
+[`ConstantSubstepSize`](@ref).
+
+The name comes from WS-RK3, whose only such stage is the first (``β = 1/3``): stage 1
+takes one substep of size ``Δt/3``, and stages 2 and 3 take ``N/2`` and ``N`` substeps
+of size ``Δτ = Δt/N``. Under a multirate infinitesimal step, more than one stage, and
+not necessarily the first, can be shorter than ``5 Δt / 12``.
 """
 struct MonolithicFirstStage <: AcousticSubstepDistribution end
 
@@ -282,11 +294,14 @@ $(TYPEDEF)
 
 Split-explicit time discretization for compressible dynamics.
 
-Outer integration is the Wicker–Skamarock RK3 scheme
-([Wicker and Skamarock 2002](@cite WickerSkamarock2002)) with stage
-fractions ``β = (1/3, 1/2, 1)``. Within each stage, an inner substep loop
-evolves linearized acoustic perturbations about each RK stage-entry
-state. The vertically implicit solve uses an off-centered Crank-Nicolson
+Outer integration is by default the Wicker–Skamarock RK3 scheme
+([Wicker and Skamarock 2002](@cite WickerSkamarock2002))
+with stage fractions ``β = (1/3, 1/2, 1)``; passing `timestepper = :MultirateInfinitesimalStep`
+to `AtmosphereModel` selects a multirate infinitesimal step
+([`MultirateInfinitesimalStep`](@ref Breeze.TimeSteppers.MultirateInfinitesimalStep)) instead. Within each stage, an inner substep loop
+evolves linearized acoustic perturbations, about the step-start state under a multirate
+infinitesimal step and about each stage-entry state under Wicker–Skamarock RK3.
+The vertically implicit solve uses an off-centered Crank-Nicolson
 scheme with off-centering parameter ``\\omega`` (default 0.65; ``\\omega = 0.5``
 is classic centered CN).
 
@@ -336,7 +351,7 @@ Fields
   lid. Default `nothing` (off). Passing `UpperSponge(; ...)` enables it
   with the configured `damping_rate` and `depth`.
 - `substep_distribution`: How acoustic substeps are distributed across the
-  three WS-RK3 stages.
+  stages of the outer scheme.
 - `open_boundary_relaxation`: Per-substep relaxation factor ``α \\in (0, 1]``
   applied at the outermost open-boundary cell of ``ρ′,(ρθ)′`` to enforce the
   prescribed wall value across the acoustic substeps. Default ``α = 0.5``,
@@ -380,8 +395,15 @@ $(TYPEDEF)
 
 Abstract supertype for upper-sponge ramp shapes. A concrete `AbstractRamp`
 is callable as `(ramp)(z, sponge_top, depth)` and returns a value in
-``[0, 1]``: zero below ``z_{\\rm sponge\\_top} - \\text{depth}``, rising
-to one at the lid ``z = z_{\\rm sponge\\_top}``.
+``[0, 1]``, rising monotonically to one at the lid ``z = z_{\\rm sponge\\_top}``.
+
+Most shapes have *compact support*, meaning they are exactly zero below the
+layer base ``z_{\\rm sponge\\_top} - \\text{depth}``; [`GaussianRamp`](@ref)
+deliberately does not, and instead carries a weak tail all the way down.
+
+Choose a shape on absorption behaviour alone. [`UpperSponge`](@ref) evaluates
+the ramp once per z-face at construction and stores the resulting 1D profile,
+so the substep loop never sees the shape, however expensive it is to evaluate.
 """
 abstract type AbstractRamp end
 
@@ -408,8 +430,9 @@ Hermite cubic "smoothstep" sponge ramp. ``s² (3 − 2s)`` where
 
 Has zero derivative at both the layer base and the lid, so absorbs
 upgoing waves smoothly without the reflective kink of [`LinearRamp`](@ref).
-Functionally equivalent to [`Sin2Ramp`](@ref) but ~5–10× cheaper inside
-the GPU kernel (no transcendental). Recommended default.
+Functionally equivalent to [`Sin2Ramp`](@ref). The default, and the shape to
+prefer when the dynamics just below the sponge must be provably untouched;
+see [`GaussianRamp`](@ref) for the trade against far-field cleanliness.
 """
 struct CubicRamp <: AbstractRamp end
 
@@ -423,9 +446,8 @@ end
 $(TYPEDEF)
 
 ``\\sin^2`` sponge ramp from Klemp, Dudhia & Hassiotis (2008). Same
-zero-derivative-at-both-ends behaviour as [`CubicRamp`](@ref), but with
-a transcendental call. Provided for parity with WRF (`damp_opt = 3`) /
-MPAS-Atmosphere; prefer `CubicRamp` for performance in new code.
+zero-derivative-at-both-ends behaviour as [`CubicRamp`](@ref). Provided for
+parity with WRF (`damp_opt = 3`) / MPAS-Atmosphere.
 """
 struct Sin2Ramp <: AbstractRamp end
 
@@ -438,21 +460,61 @@ end
 """
 $(TYPEDEF)
 
-Implicit upper Rayleigh sponge for the substepper inner loop. Damps the
-acoustic vertical momentum perturbation toward zero inside a layer of thickness
-`depth` below the model lid, with peak damping rate `damping_rate` (in 1/s) at
-the lid scaled by `ramp(z)`. The damped variable is ``(ρw)′`` for
-height-coordinate dynamics and ``(ρ\tilde{w})′`` for terrain-following
-dynamics.
+Gaussian sponge ramp, ``\\exp[-(z - H)^2 / \\text{depth}^2]``, reaching 1 at the lid and
+``e^{-1}`` one `depth` below it. Unlike [`CubicRamp`](@ref), [`Sin2Ramp`](@ref) and
+[`LinearRamp`](@ref) it is **not** clamped to zero at the layer base: a weak tail continues all
+the way down.
 
-The damping is applied **inside the column tridiag** as a CN-weighted
-contribution (paralleling the existing implicit divergence-damping
-treatment): ``δτᵐ⁺ × \\text{rate} × \\text{ramp}(z)`` on the LHS diagonal,
-``δτˢ⁻ × \\text{rate} × \\text{ramp}(z)`` on the explicit-half RHS. This
-matches the Rayleigh-layer form of the Klemp, Dudhia & Hassiotis (2008)
-absorbing treatment used in WRF (`damp_opt=3`) and MPAS-Atmosphere. The
-profile shape is controlled by `ramp`; use [`Sin2Ramp`](@ref) for the
-classic ``\\sin^2`` profile.
+That tail is the point: on a long mountain-wave integration a compactly-supported ramp leaves a
+residual in the far field, worst downstream of the ridge, that a tailed one removes at half the
+`depth`. Neither deepening nor strengthening the clamped ramp substitutes — both come out worse
+downstream, and with a slightly *larger* core wave, so what they add is reflection rather than
+absorption. A clamped ramp's relative gradient `(1/γ)|∂z γ|` is unbounded at its base, and
+deepening it only moves that base closer to the wave; a Gaussian has no base to reflect off.
+
+What the tail costs is weak damping below the nominal layer. For a steadily forced wave that is
+not `exp(-rate × ramp × t)`: the response equilibrates against advection, so the amplitude cost
+scales with `rate × ramp(z) / (U k)`, which on the Schär case is 10% at `z = H/2` and 0.07% at
+`H/4`. Measured rms `w` over `0.5 < z < 10` km differs from the clamped ramp by 0.4%. Prefer a
+clamped ramp when the dynamics just below the sponge must be provably untouched, and this one
+when a quiet far field matters more.
+"""
+struct GaussianRamp <: AbstractRamp end
+
+@inline (::GaussianRamp)(z, sponge_top, depth) = exp(-(z - sponge_top)^2 / depth^2)
+
+"""
+$(TYPEDEF)
+
+Implicit upper Rayleigh sponge for the substepper. Damps the vertical momentum
+toward zero inside a layer of thickness `depth` below the model lid, with peak
+damping rate `damping_rate` (in 1/s) at the lid scaled by `ramp(z)`.
+
+The damping acts on the **total** momentum, which the substep loop carries as
+``ρw = ρw^L + (ρw)′``, so it is applied in two matching pieces:
+
+  - the stage-entry part ``-\\text{rate} × \\text{ramp}(z) × ρw^L`` is a known
+    constant across the substeps and enters the slow tendency ``G^s_{ρw}``. This
+    half targets the **Cartesian** ``ρw`` on every grid, height-coordinate and
+    terrain-following alike, because a horizontally uniform wind over sloping
+    coordinate surfaces has ``ρw = 0`` but ``ρ\\tilde{w} = -\\text{slope} · ρu``,
+    so damping ``ρ\\tilde{w}^L`` would drive the mean flow to follow the
+    coordinate surfaces;
+  - the acoustic perturbation part is CN-weighted **inside the column tridiag**
+    (paralleling the implicit divergence damping): ``δτᵐ⁺ × \\text{rate} ×
+    \\text{ramp}(z)`` on the LHS diagonal, ``δτˢ⁻ × \\text{rate} ×
+    \\text{ramp}(z)`` on the explicit-half RHS. This half acts on whichever
+    vertical-momentum perturbation the substep evolves, ``(ρw)′`` in height
+    coordinates and ``(ρ\\tilde{w})′`` in terrain-following coordinates. Either
+    way it needs no Cartesian correction, since the mean-flow offset lives
+    entirely in the stage-entry state.
+
+Damping ``(ρw)′`` alone would not absorb anything: the perturbation measures the
+*change* over an RK stage, so a quasi-steady gravity wave passes through
+untouched. This split matches the Rayleigh-layer form of the Klemp, Dudhia &
+Hassiotis (2008) absorbing treatment used in WRF (`damp_opt=3`) and
+MPAS-Atmosphere. The profile shape is controlled by `ramp`; use
+[`Sin2Ramp`](@ref) for the classic ``\\sin^2`` profile.
 
 # Keyword arguments
 
@@ -483,41 +545,72 @@ classic ``\\sin^2`` profile.
 
 - `ramp`: an [`AbstractRamp`](@ref) controlling the profile shape.
   Default [`CubicRamp()`](@ref). Other built-ins: [`Sin2Ramp()`](@ref),
-  [`LinearRamp()`](@ref). Custom shapes are supported by subtyping
-  `AbstractRamp` and defining `(::MyRamp)(z, sponge_top, depth)`.
+  [`GaussianRamp()`](@ref), [`LinearRamp()`](@ref). Custom shapes are
+  supported by subtyping `AbstractRamp` and defining
+  `(::MyRamp)(z, sponge_top, depth)`.
 
-The ramp depends only on the reference vertical coordinate (no horizontal
+- `mask`: optional extra damping region, a function `mask(x, y, z)` of the
+  face node coordinates (`λ, φ, z` on a `LatitudeLongitudeGrid`) returning a
+  value in ``[0, 1]``. The damping rate becomes
+  ``γ = \\text{rate} × \\max(\\text{ramp}(z), \\text{mask}(x, y, z))``, so the
+  same implicit Rayleigh treatment covers, for example, the lateral relaxation
+  zone of a nested limited-area model. Default `nothing` (lid layer only).
+  Because the damping is implicit, it removes the `rate × Δt ≲ 2.5` stability
+  limit that an explicit `Relaxation`
+  forcing on `ρw` imposes on the outer time step.
+
+Without a `mask`, the ramp depends only on the reference vertical coordinate (no horizontal
 variation), so the sponge does not break zonal symmetry and remains uniform
-over terrain-following grids.
+over terrain-following grids. That is also what makes the damping rate
+``γ(z) = \\text{rate} × \\text{ramp}(z)`` a 1D profile over z-faces:
+`UpperSponge(; ...)` is a lightweight skeleton with `damping_profile = nothing`,
+and `materialize_sponge` evaluates `ramp` once per face at
+`AcousticSubstepper` construction and stores the result. The substep kernels
+then read `γ` with a single load instead of re-evaluating the shape twice per
+face per acoustic substep.
 """
-struct UpperSponge{FT, R <: AbstractRamp}
+struct UpperSponge{FT, R <: AbstractRamp, M, P}
     damping_rate :: FT
     depth :: FT
     ramp :: R
+    mask :: M
+    damping_profile :: P
 end
 
-function UpperSponge(; damping_rate = 0.2, depth = 5e3, ramp = CubicRamp())
+function UpperSponge(; damping_rate = 0.2, depth = 5e3, ramp = CubicRamp(), mask = nothing)
     ramp isa AbstractRamp ||
-        throw(ArgumentError("`ramp` must be an `<:AbstractRamp` (e.g. `CubicRamp()`, `Sin2Ramp()`, `LinearRamp()`)"))
+        throw(ArgumentError("`ramp` must be an `<:AbstractRamp` (e.g. `CubicRamp()`, `Sin2Ramp()`, `GaussianRamp()`, `LinearRamp()`)"))
     FT = Oceananigans.defaults.FloatType
-    return UpperSponge{FT, typeof(ramp)}(convert(FT, damping_rate),
-                                           convert(FT, depth),
-                                           ramp)
+    return UpperSponge(convert(FT, damping_rate), convert(FT, depth), ramp, mask, nothing)
 end
+
+# The substep kernels read only the precomputed `damping_profile`; `ramp` and `mask` were
+# evaluated into it at construction, so the (possibly closure-valued) mask stays on the host.
+Adapt.adapt_structure(to, sponge::UpperSponge) =
+    UpperSponge(sponge.damping_rate,
+                sponge.depth,
+                sponge.ramp,
+                nothing,
+                adapt(to, sponge.damping_profile))
+
+# On a MultiRegionGrid `damping_profile` is a multi-region field: the substepper's regional kernels need the
+# panel's own field (without this the whole MultiRegionObject reaches the GPU kernel as a non-bitstype argument).
+@regional UpperSponge
 
 convert_acoustic_parameter(::Type{FT}, ::Nothing) where FT = nothing
 
+# Only the scalars are converted here: this runs on the gridless skeleton, and
+# `materialize_sponge` rebuilds both them and `damping_profile` at the grid's float type.
 convert_acoustic_parameter(::Type{FT}, sponge::UpperSponge) where FT =
-    UpperSponge{FT, typeof(sponge.ramp)}(convert(FT, sponge.damping_rate),
-                                        convert(FT, sponge.depth),
-                                        sponge.ramp)
+    UpperSponge(convert(FT, sponge.damping_rate), convert(FT, sponge.depth),
+                sponge.ramp, sponge.mask, sponge.damping_profile)
 
 """
 $(TYPEDEF)
 
 Time discretization for fully compressible dynamics that integrates slow
-terms with a Wicker-Skamarock RK3 outer loop and acoustic terms with
-split-explicit inner substeps.
+terms with a multistage outer loop (Wicker–Skamarock RK3 by default,
+or a multirate infinitesimal step) and acoustic terms with split-explicit inner substeps.
 
 The constructor accepts `substeps` or an `acoustic_cfl` for choosing the
 number of acoustic substeps, a `forward_weight` for off-centering the acoustic

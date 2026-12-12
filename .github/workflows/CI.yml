@@ -46,12 +46,30 @@ jobs:
               - "test/**"
               - "Project.toml"
 
+  check-test-groups:
+    needs: check-files
+    if: ${{ needs.check-files.outputs.files == 'true' }}
+    name: Check test groups
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Check out repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: "Install Julia"
+        uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
+        with:
+          version: "1.13.2"
+      - name: Every test file is in exactly one group
+        run: |
+          julia --startup-file=no test/test_groups.jl
+
   test:
     needs: check-files
     if: ${{ needs.check-files.outputs.files == 'true' }}
-    name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - check-bounds ${{ matrix.check-bounds }} - ${{ github.event_name }}
+    # The CPU jobs each run one group of test files (`test/test_groups.jl`); the GPU jobs run all of them.
+    name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - check-bounds ${{ matrix.check-bounds }} - ${{ github.event_name }}${{ matrix.group != 'all' && format(' - group {0}', matrix.group) || '' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     container:
       image: ${{ (startsWith(matrix.os, 'aws-linux-nvidia-gpu-') && format('ghcr.io/numericalearth/breeze-docker-images:test-julia_{0}', matrix.version) ) || '' }}
       options: --gpus=all
@@ -72,6 +90,10 @@ jobs:
           - "default"
         check-bounds:
           - "yes"
+        group:
+          - "1"
+          - "2"
+          - "3"
         exclude:
           - version: "min"
             os: windows-latest
@@ -82,10 +104,12 @@ jobs:
             os: aws-linux-nvidia-gpu-l4-4xl
             arch: "default"
             check-bounds: "auto"
+            group: "all"
           - version: "1.11.9"
             os: aws-linux-nvidia-gpu-l4-4xl
             arch: "default"
             check-bounds: "auto"
+            group: "all"
     steps:
       - name: df before cleanup
         if: ${{ startsWith(matrix.os, 'aws-linux-nvidia-gpu-') }}
@@ -103,7 +127,7 @@ jobs:
       - name: "Check out repository"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: "Install Julia"
-        uses: julia-actions/setup-julia@fa02766e078afaaf09b14210362cee14137e6a32 # v3.0.2
+        uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
         # On the self-hosted GPU runners we use a Docker image with Julia pre-installed.
         if: ${{ ! startsWith(matrix.os, 'aws-linux-nvidia-gpu-') }}
         with:
@@ -153,9 +177,14 @@ jobs:
               # concurrent jobs, some of them reaching a large memory usage (the Reactant
               # compilations reach 8 GiB, beyond the recycling threshold above, which only
               # applies between test files).  We reduce the number of jobs to avoid memory
-              # issues: two cores are left free, and every job gets about 5 GiB of memory.
+              # issues: two cores are left free, and every job gets about 6 GiB of memory.
+              # On Julia 1.11 a single worker reaches 14 GiB and earlyoom ended the run with
+              # 12 jobs, so there every job gets 7 GiB. With the multi-region and Yin-Yang
+              # tests added to the default group, 5 GiB per job also let earlyoom end the
+              # Julia 1.13 run, hence 6 GiB there.
               CPU_JOBS=$(($(nproc) - 2))
-              MEMORY_JOBS=$(($(awk '/MemTotal/ {print int($2 / 2^20)}' /proc/meminfo) / 5))
+              MEMORY_PER_JOB=$([[ ${{ matrix.version }} == 1.11.* ]] && echo 7 || echo 6)
+              MEMORY_JOBS=$(($(awk '/MemTotal/ {print int($2 / 2^20)}' /proc/meminfo) / MEMORY_PER_JOB))
               TEST_ARGS+=(--jobs=$((MEMORY_JOBS < CPU_JOBS ? MEMORY_JOBS : CPU_JOBS)))
           elif [[ ${{ matrix.os }} == ubuntu-* ]] && [[ ${{ matrix.version }} == 'min' ]]; then
               # With Julia v1.11 we have observed somewhat frequent OOM's in `turbulence_closures`
@@ -171,6 +200,9 @@ jobs:
               # than the single one it'd use by default, but cap at 3.
               NPROCM1="$(($(sysctl -n hw.logicalcpu)-1))"
               TEST_ARGS+=(--jobs="$((${NPROCM1} < 3 ? ${NPROCM1} : 3))")
+          fi
+          if [[ ${{ matrix.group }} != all ]]; then
+              echo "BREEZE_TEST_GROUP=${{ matrix.group }}" | tee -a "${GITHUB_ENV}"
           fi
           echo "runtest_test_args=${TEST_ARGS[@]}" | tee -a "${GITHUB_ENV}"
       - name: Install earlyoom
@@ -217,7 +249,7 @@ jobs:
           earlyoom -m 2 -s 100 -r 60 --prefer 'julia'
         background: true
       - name: Run tests
-        uses: julia-actions/julia-runtest@6e050c8013b833b1195105ff2fce9cd802f53271 # v1.12.0
+        uses: julia-actions/julia-runtest@e89ac6c957d7c4d7e0cb3162f12d8290a008f9d1 # v1.13.0
         with:
           check_bounds: "${{ matrix.check-bounds }}"
           optimize: "0"
@@ -227,22 +259,119 @@ jobs:
       - name: Stop earlyoom
         cancel: earlyoom
       - name: "Upload Manifest"
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         timeout-minutes: 2
         with:
-          name: manifest-${{ matrix.version }}-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.check-bounds }}
+          name: manifest-${{ matrix.version }}-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.check-bounds }}-${{ matrix.group }}
           path: '**/Manifest*.toml'
           retention-days: 90
           overwrite: false
       - name: "Upload Reactant MLIR dumps as artifacts"
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 15
         if: always()
         with:
-          name: mlir-dumps-${{ matrix.version }}-${{ matrix.os }}
+          name: mlir-dumps-${{ matrix.version }}-${{ matrix.os }}-${{ matrix.group }}
           path: "${{ env.TMPDIR }}"
           if-no-files-found: ignore
           retention-days: 7
+      - name: "Process Julia coverage files"
+        uses: julia-actions/julia-processcoverage@03114f09f119417c3242a9fb6e0b722676aedf38 # v1.2.2
+      - name: "Upload coverage data to CodeCov"
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov.info
+        continue-on-error: true
+
+  # The required check keeps the name the Julia min ubuntu job had before the groups: it passes when
+  # every group of that job passed.
+  test-groups-required:
+    needs: [check-files, test]
+    if: ${{ always() && needs.check-files.outputs.files == 'true' }}
+    name: Julia min - ubuntu-latest - default - check-bounds yes - ${{ github.event_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Every group of Julia min on ubuntu-latest passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: "Julia min - ubuntu-latest - default - check-bounds yes - ${{ github.event_name }} - group "
+        run: |
+          gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?filter=latest&per_page=100" \
+              --jq ".jobs[] | select(.name | startswith(env.PREFIX)) | \"\(.conclusion) \(.name)\"" | tee conclusions.txt
+          groups=$(wc -l < conclusions.txt)
+          passed=$(grep -c '^success ' conclusions.txt || true)
+          [[ ${groups} -eq 3 && ${passed} -eq 3 ]] || { echo "${passed} of ${groups} groups passed (3 expected)"; exit 1; }
+
+  test-distributed-gpu:
+    needs: check-files
+    if: ${{ needs.check-files.outputs.files == 'true' }}
+    name: Distributed MPI tests - Julia ${{ matrix.version }} - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/numericalearth/breeze-docker-images:test-julia_${{ matrix.version }}
+      options: --gpus=all
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - "1.13.2"
+        os:
+          - aws-linux-nvidia-gpu-t4x4
+    steps:
+      - name: "Check out repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show versioninfo
+        run: |
+          julia --compile=min -O0 -e 'using InteractiveUtils; versioninfo()'
+          nvidia-smi
+      - name: Prepare test environment
+        shell: bash
+        run: |
+          git config --global --add safe.directory ${PWD}
+          # The Docker image forces the CUDA runtime through a global `LocalPreferences.toml`,
+          # which is ignored by the test environment, see the `test` job above.
+          cp -v /usr/local/share/julia/environments/breeze/LocalPreferences.toml test/.
+      - name: Instantiate test environment
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          julia --project=test --color=yes -e 'using Pkg; Pkg.instantiate()'
+      - name: Ensure all GPUs are usable
+        shell: bash
+        run: |
+          julia --project=test -O0 --color=yes -e '
+          using CUDA
+          CUDA.versioninfo()
+          @assert CUDA.functional(true)
+          @assert length(CUDA.devices()) >= 4 "Expected at least 4 GPUs, found $(length(CUDA.devices()))"
+          '
+      - name: Set TMPDIR and create directory
+        shell: bash
+        run: |
+          export TMPDIR="${GITHUB_WORKSPACE}/tmp"
+          mkdir -vp "${TMPDIR}"
+          echo "TMPDIR=${TMPDIR}" | tee -a "${GITHUB_ENV}"
+      - name: Run tests
+        uses: julia-actions/julia-runtest@e89ac6c957d7c4d7e0cb3162f12d8290a008f9d1 # v1.13.0
+        with:
+          check_bounds: "auto"
+          optimize: "0"
+          test_args: "--verbose --quickfail distributed"
+      - name: "Upload Manifest"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        timeout-minutes: 2
+        with:
+          name: manifest-distributed-${{ matrix.version }}-${{ matrix.os }}
+          path: '**/Manifest*.toml'
+          retention-days: 90
+          overwrite: false
       - name: "Process Julia coverage files"
         uses: julia-actions/julia-processcoverage@03114f09f119417c3242a9fb6e0b722676aedf38 # v1.2.2
       - name: "Upload coverage data to CodeCov"

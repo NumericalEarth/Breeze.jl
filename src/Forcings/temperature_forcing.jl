@@ -17,7 +17,7 @@ struct TemperatureForcing{F, M, MF, Q, D, C}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Forcing by a prescribed temperature tendency ``∂ₜT`` (K s⁻¹), such as the large-scale heating
 of a single-column case. Supply it under the specific energy key `E`, as in
@@ -63,6 +63,8 @@ Adapt.adapt_structure(to, forcing::TemperatureForcing) =
                        Adapt.adapt(to, forcing.specific_prognostic_moisture),
                        Adapt.adapt(to, forcing.density),
                        Adapt.adapt(to, forcing.thermodynamic_constants))
+
+@regional TemperatureForcing
 
 Base.summary(forcing::TemperatureForcing) =
     string("TemperatureForcing with temperature_tendency: ", prettysummary(forcing.temperature_tendency))

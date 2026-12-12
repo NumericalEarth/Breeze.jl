@@ -373,10 +373,12 @@ end
 
 # The same positional lookup, under `AnelasticDynamics`, whose pressure and density are
 # dimension-reduced reference profiles rather than the compressible case's three-dimensional
-# prognostics. `Adapt.adapt` unwraps a three-dimensional `Field` to its `OffsetArray` but keeps a
-# reduced one wrapped, so admitting either to `fields(model)` makes the lookup a non-concrete
-# `Union`, and the GPU compiler then rejects every kernel that performs one. Adapting with
-# `nothing` reproduces those device-side types on CPU CI as well.
+# prognostics. `Adapt.adapt` unwraps a three-dimensional `Field` to its data array but keeps a
+# reduced one wrapped, so admitting either to `fields(model)` would leave a `Field` among the
+# device-side arrays, and the GPU compiler then rejects every kernel that looks one up. Adapting
+# with `nothing` reproduces those device-side types on CPU CI as well. The lookup itself is not
+# concrete: Oceananigans encodes the array size in its type, so face-located fields in a `Bounded`
+# direction differ from centred ones; it is resolved at compile time through `Val` indices.
 @testset "Model field tuple stays positionally inferable [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch;
@@ -392,7 +394,7 @@ end
 
     model_fields = adapt(nothing, Oceananigans.fields(model))
     lookup = Base.infer_return_type(getindex, Tuple{typeof(model_fields), Int})
-    @test isconcretetype(lookup)
+    @test all(T -> T <: AbstractArray && !(T <: Oceananigans.Fields.AbstractField), Base.uniontypes(lookup))
 
     # The thermodynamic pressure and density surface fluxes read reach them through the second
     # field tuple instead, which is where they have to live for the lookup above to compile.
@@ -407,6 +409,40 @@ end
 
     Δz = FT(1 / 8)
     @test all(Array(interior(model.timestepper.Gⁿ.ρu, :, :, 1)) .≈ FT(-8.75) / Δz)
+end
+
+# Under `CompressibleDynamics` the pressure and density are three-dimensional fields, so they join
+# `fields(model)` and forcings can read them by name.
+@testset "Compressible pressure and density reach forcings [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch;
+                           size = (6, 6, 6), halo = (5, 5, 5),
+                           x = (0, 1), y = (0, 1), z = (0, 1),
+                           topology = (Periodic, Periodic, Bounded))
+
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps = 2,
+                                                                    damping = NoDivergenceDamping());
+                                    reference_potential_temperature = FT(300),
+                                    base_pressure = FT(1e5),
+                                    standard_pressure = FT(1e5))
+
+    @inline pressure_times_density(i, j, k, grid, clock, fields) = @inbounds fields.p[i, j, k] * fields.ρ[i, j, k]
+    forcing = (; ρc = Forcing(pressure_times_density, discrete_form = true))
+    model = AtmosphereModel(grid; dynamics, tracers = :ρc, forcing)
+
+    model_fields = Oceananigans.fields(model)
+    @test model_fields.p === model.dynamics.pressure
+    @test model_fields.ρ === model.dynamics.total_density
+
+    adapted_fields = adapt(nothing, model_fields)
+    lookup = Base.infer_return_type(getindex, Tuple{typeof(adapted_fields), Int})
+    @test all(T -> T <: AbstractArray && !(T <: Oceananigans.Fields.AbstractField), Base.uniontypes(lookup))
+
+    set!(model, ρ = (x, y, z) -> FT(1), θ = (x, y, z) -> FT(300))
+    update_state!(model)
+
+    expected = Array(interior(model.dynamics.pressure)) .* Array(interior(model.dynamics.total_density))
+    @test Array(interior(model.timestepper.Gⁿ.ρc)) ≈ expected
 end
 
 @testset "Time-dependent Open BC on momentum [$FT]" for FT in test_float_types()
@@ -1229,7 +1265,7 @@ end
     pˢᵗ = standard_pressure(model.dynamics)
     p = Array(interior(dynamics_pressure(model.dynamics)))[:, :, 1]
     ρ = Array(interior(total_density(model.dynamics)))[:, :, 1]
-    ρᵈ = Array(interior(dynamics_density(model.dynamics)))[:, :, 1]
+    ρᵈ = Array(interior(continuity_density(model.dynamics)))[:, :, 1]
     Π = [exner_function(LiquidIcePotentialTemperatureState(zero(FT), q, pˢᵗ, pᵢⱼ), constants) for pᵢⱼ in p]
 
     ρθ = thermodynamic_density(model.formulation)

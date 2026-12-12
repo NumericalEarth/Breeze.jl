@@ -7,8 +7,7 @@
 # output fields and the radiation update) is built here once.
 
 using Oceananigans.Utils: launch!
-using Oceananigans.Grids: xnode
-using Oceananigans.Grids: AbstractGrid, Center, Flat
+using Oceananigans.Grids: AbstractGrid, Flat
 
 using Breeze.AtmosphereModels: AtmosphereModels,
                                BackgroundAtmosphere, materialize_background_atmosphere,
@@ -22,8 +21,11 @@ using RRTMGP: RRTMGPSolver, lookup_tables
 using RRTMGP.AtmosphericStates: AtmosphericState
 using RRTMGP.BCs: LwBCs, SwBCs
 
-# Dispatch on background_atmosphere = BackgroundAtmosphere for full-spectrum (clear-sky or all-sky) radiation
-const FullSpectrumRadiativeTransferModel = RadiativeTransferModel{<:Any, <:Any, <:Any, <:BackgroundAtmosphere}
+# RRTMGP's state distinguishes its full-spectrum solvers from other spectral backends.
+const FullSpectrumRadiativeTransferModel = RadiativeTransferModel{<:Any, <:Any, <:Any, <:BackgroundAtmosphere, <:AtmosphericState}
+
+# RRTMGP clamps the surface temperature into its Planck tables
+AtmosphereModels.surface_temperature_bounds(::FullSpectrumRadiativeTransferModel) = rrtmgp_temperature_bounds
 
 # Shared by the clear-sky and all-sky `RadiativeTransferModel` docstrings.
 const full_spectrum_keywords_docstring = """
@@ -44,7 +46,7 @@ const full_spectrum_keywords_docstring = """
 $(column_batches_docstring)"""
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Build a full-spectrum `RadiativeTransferModel` that solves with `radiation_method`. Clear-sky
 passes `nothing` for `cloud_state` and the effective radii; all-sky passes a `CloudState` and the
@@ -160,7 +162,9 @@ function full_spectrum_radiative_transfer_model(grid, radiation_method, constant
                                   liquid_effective_radius,
                                   ice_effective_radius,
                                   column_batches,
-                                  schedule)
+                                  schedule,
+                                  approximate_radiation_updates(grid, schedule, solar_position, surface_radiation),
+                                  radiation_cache_validity(grid))
 end
 
 # Mapping from RRTMGP's internal gas names to BackgroundAtmosphere field names
@@ -242,7 +246,7 @@ _set_longitude_from_grid!(rrtmgp_λ, ::AbstractGrid{<:Any, <:Flat}) = (fill!(rrt
 
 @kernel function _set_longitude_from_grid_kernel!(rrtmgp_λ, grid)
     i, j = @index(Global, NTuple)
-    λ = xnode(i, j, 1, grid, Center(), Center(), Center())
+    λ = column_longitude(i, j, grid)
     c = column_index(i, j, grid.Nx)
     @inbounds rrtmgp_λ[c] = λ
 end
@@ -251,16 +255,15 @@ end
 ##### Update radiation
 #####
 
-"""
-$(TYPEDSIGNATURES)
+AtmosphereModels.solver_cos_zenith(rtm::FullSpectrumRadiativeTransferModel) = rtm.longwave_solver.sws.bcs.cos_zenith
 
-Update the full-spectrum radiative fluxes from the current model state, including the cloud
-state for all-sky radiation.
 """
-function AtmosphereModels._update_radiation!(rtm::FullSpectrumRadiativeTransferModel, model)
-    assert_bound_surface_temperature(rtm)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Solve the full-spectrum fluxes for the current model state, including clouds for all-sky optics.
+"""
+function AtmosphereModels.solve_radiative_transfer!(rtm::FullSpectrumRadiativeTransferModel, model)
     grid = model.grid
-    clock = model.clock
     solver = rtm.longwave_solver
 
     # Surface emissivity and albedos, re-read in case they evolve
@@ -275,15 +278,9 @@ function AtmosphereModels._update_radiation!(rtm::FullSpectrumRadiativeTransferM
                                rtm.liquid_effective_radius,
                                rtm.ice_effective_radius)
 
-    # Update solar zenith angle from the solar_position specification
-    update_cos_zenith!(solver.sws.bcs.cos_zenith, rtm.solar_position, grid, clock)
-
     # Longwave and shortwave, one batch of columns at a time; night columns (`cos_zenith ≤ 0`)
     # get zero fluxes, which RRTMGP handles internally.
     solve_radiation_batches!(rtm, solver, grid)
-
-    # Compute radiation flux divergence
-    compute_radiation_flux_divergence!(rtm, grid)
 
     return nothing
 end

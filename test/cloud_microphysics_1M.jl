@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: microphysical_velocities, sedimentation_velocity, condensate_liquid_fraction,
-                               total_density, dynamics_density, standard_pressure,
+                               total_density, continuity_density, standard_pressure,
                                implicit_advection_velocities, density_weighted_advection_diagonal,
                                implicit_advection_density, implicit_step_scheme, closure_scalar_index,
                                liquid_fraction_content, specific_prognostic_moisture
@@ -19,7 +19,7 @@ BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysics
 using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics
 using Breeze.Microphysics: ConstantRateCondensateFormation
 
-using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
+using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition, fill_halo_regions!
 using Oceananigans.TimeSteppers: update_state!, implicit_step!
 using Oceananigans: fields
 using Oceananigans.Fields: ZeroField, ZFaceField
@@ -480,8 +480,8 @@ end
 
     # With a uniform synthetic content and enthalpy (no sensible heat moves between cells), the
     # heat the post-solve step moves is χ times the mass the solve moved, cell by cell (the
-    # anelastic coupling ratio is one), outflow through the bottom included, so the column loses
-    # deficit with the rain that leaves.
+    # anelastic continuity-to-total density ratio is one), outflow through the bottom included,
+    # so the column loses deficit with the rain that leaves.
     χ = FT(-2500)
     uniform_content = UniformContent(χ)
     ρθ = model.formulation.potential_temperature_density
@@ -577,7 +577,7 @@ end
     ρθₐ⁰ = Array(interior(ρθₐ, 1, 1, :))
     Breeze.AtmosphereModels.implicit_sedimentation_step!(acoustic_model, Δtₐ, acoustic_model.velocities, uniform_content)
     Δρθₐ = Array(interior(ρθₐ, 1, 1, :)) .- ρθₐ⁰
-    qᵈₐ = Array(interior(dynamics_density(acoustic_model.dynamics), 1, 1, :)) ./
+    qᵈₐ = Array(interior(continuity_density(acoustic_model.dynamics), 1, 1, :)) ./
           Array(interior(total_density(acoustic_model.dynamics), 1, 1, :))
     @test Δρθₐ ≈ qᵈₐ .* χ .* Δρqʳₐ
 
@@ -588,6 +588,68 @@ end
     time_step!(acoustic_model, Δtₐ)
     @test all(isfinite, interior(acoustic_model.formulation.potential_temperature_density))
     @test all(isfinite, interior(acoustic_model.microphysical_fields.ρqʳ))
+end
+
+@testset "Adaptive implicit sedimentation heat follows the solved mass after an acoustic loop [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    Nz = 8
+    Δz = FT(100)
+    Δt = FT(10)
+    grid = RectilinearGrid(default_arch; size=Nz, z=(0, Nz * Δz), topology=(Flat, Flat, Bounded))
+    adaptive = AdaptiveVerticallyImplicitDiscretization(FT; cfl=0.05)
+    column(f) = Array(interior(f, 1, 1, :))
+
+    # The scalar update of one acoustic stage, with no explicit tendency, after a loop that changed the
+    # dry density by the factor `compression`: the total density is still that of the stage entry.
+    for ε in (0, FT(1e-2))
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+        scalar_advection = (; ρqʳ = WENO(FT; order=5, time_discretization=adaptive))
+        model = AtmosphereModel(grid; dynamics, microphysics=OneMomentCloudMicrophysics(FT), scalar_advection,
+                                timestepper=:AcousticRungeKutta3)
+        set!(model; ρ=model.dynamics.reference_state.density, θ=300, qᵗ=0.005, qᶜˡ=0,
+             qʳ=z -> ifelse(z > Nz * Δz / 2, FT(1e-3), FT(0)))
+        Oceananigans.TimeSteppers.time_discretization(model.advection.ρqʳ).Δt[] = Δt
+
+        ts = model.timestepper
+        for name in keys(ts.U⁰)
+            parent(ts.U⁰[name]) .= parent(Oceananigans.prognostic_fields(model)[name])
+            parent(ts.Gⁿ[name]) .= 0
+        end
+        Breeze.TimeSteppers.cache_advecting_state!(model)
+
+        ρᵈ = continuity_density(model.dynamics)
+        qᵈ = column(ρᵈ) ./ column(total_density(model.dynamics)) # unchanged by the loop
+        compression = CenterField(grid)
+        set!(compression, z -> 1 + ε * cospi(z / (Nz * Δz)))
+        interior(ρᵈ) .*= interior(compression)
+        fill_halo_regions!(ρᵈ)
+
+        μ = model.microphysical_fields
+        ρθ = model.formulation.potential_temperature_density
+        ρqʳ⁰ = column(μ.ρqʳ)
+        ρθ⁰ = column(ρθ)
+        Breeze.TimeSteppers.scalar_substep!(model, Δt, Δt, Breeze.RoundToNearest())
+        Δρqʳ = column(μ.ρqʳ) .- ρqʳ⁰
+        Δρθ = column(ρθ) .- ρθ⁰
+        @test maximum(abs.(Δρqʳ)) > 0
+
+        # The mass that fell through each face, integrated down from the top, carries the content of the
+        # cell above it, and the dry mass fraction converts the change of θ into that of ρᵈ θ. Neither
+        # depends on how far the loop compressed the cells.
+        F = zeros(FT, Nz + 1)
+        for k in Nz:-1:1
+            F[k] = F[k+1] + Δz * Δρqʳ[k]
+        end
+        temperature = Breeze.AtmosphereModels.content_temperature(model.formulation, model.temperature)
+        content(k) = @allowscalar Breeze.AtmosphereModels.condensate_content(
+            1, 1, k, grid, model.formulation, model.dynamics, model.thermodynamic_constants, model.microphysics, μ,
+            specific_prognostic_moisture(model), temperature)
+        c = [content(k) for k in 1:Nz]
+        Δρθ_expected = expected_sedimentation_tendency(Nz, Δz, ones(FT, Nz + 1), F, [cₖ.χ[1] for cₖ in c],
+                                                       [cₖ.h[1] for cₖ in c], [cₖ.∂φ∂h for cₖ in c];
+                                                       density_ratio = qᵈ)
+        @test maximum(abs, Δρθ .- Δρθ_expected) < FT(1e-4) * maximum(abs, Δρθ_expected)
+    end
 end
 
 @testset "The SSP RK3 stage solves ρθ after moving the implicitly sedimented content [$(FT)]" for FT in test_float_types()
@@ -727,8 +789,8 @@ end
     χ = [cₖ.χ[1] for cₖ in c]
     h = [cₖ.h[1] for cₖ in c]
     β = [cₖ.∂φ∂h for cₖ in c]
-    qᵈ = column(dynamics_density(model.dynamics)) ./ column(total_density(model.dynamics))
-    Sθ_expected = expected_sedimentation_tendency(Nz, Δz, ones(FT, Nz + 1), F, χ, h, β; coupling = qᵈ)
+    qᵈ = column(continuity_density(model.dynamics)) ./ column(total_density(model.dynamics))
+    Sθ_expected = expected_sedimentation_tendency(Nz, Δz, ones(FT, Nz + 1), F, χ, h, β; density_ratio = qᵈ)
     tolerance = sqrt(eps(FT)) * maximum(abs.(Sθ_expected))
     @test Sθ ≈ Sθ_expected
 
@@ -1078,7 +1140,7 @@ end
     qᵛ = column(μ.qᵛ)
     ρ = total_density(model.dynamics)
     ρᶜ = column(ρ)
-    qᵈ = column(dynamics_density(model.dynamics)) ./ ρᶜ
+    qᵈ = column(continuity_density(model.dynamics)) ./ ρᶜ
     ρᶠ = [(@allowscalar ℑzᵃᵃᶠ(1, 1, k, grid, ρ)) for k in 1:Nz+1]
     wʳ = [(@allowscalar μ.wʳ[1, 1, k]) for k in 1:Nz+1]
     qʳᶠ = [(@allowscalar ℑzᵃᵃᶠ(1, 1, k, grid, μ.qʳ)) for k in 1:Nz+1]
@@ -1105,7 +1167,7 @@ end
     enthalpy = [constants.liquid.heat_capacity * T[k] - Breeze.Thermodynamics.absolute_zero_latent_heat(constants, constants.liquid) for k in 1:Nz]
     β = [heating_response(:LiquidIcePotentialTemperature, T[k], q[k], p[k], pˢᵗ; fixed_volume=true) for k in 1:Nz]
     expected(renormalize) = expected_sedimentation_tendency(Nz, Δz, ρᶠ, Φ, content(; renormalize), enthalpy, β;
-                                                            coupling = qᵈ)
+                                                            density_ratio = qᵈ)
 
     @test maximum(abs.(G)) > 0
     @test G ≈ expected(true)

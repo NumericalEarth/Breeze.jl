@@ -10,6 +10,8 @@ using Test
 
 BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
 using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMicrophysics
+using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
+using Breeze.Thermodynamics: TetensFormula
 
 const NSPIN = 6
 const NRESTART = 4
@@ -25,7 +27,7 @@ end
 θᵢ(x, y, z) = 300 + 2 * sin(2π * x / 1_000) * cos(2π * y / 1_000) * exp(-z / 500)
 uᵢ(x, y, z) = 0.5 * cos(2π * x / 1_000) * sin(2π * z / 1_000)
 
-function anelastic_model(FT; microphysics=nothing, closure=nothing, optics=nothing)
+function anelastic_model(FT; microphysics=nothing, closure=nothing, optics=nothing, timestepper_kwargs=NamedTuple())
     grid = test_grid(FT)
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -39,15 +41,17 @@ function anelastic_model(FT; microphysics=nothing, closure=nothing, optics=nothi
                                                                       epoch = DateTime(2024, 6, 21, 16)),
                                schedule = TimeInterval(0.9))
 
-    model = AtmosphereModel(grid; thermodynamic_constants=constants, dynamics, microphysics, closure, radiation)
+    model = AtmosphereModel(grid; thermodynamic_constants=constants, dynamics, microphysics, closure, radiation,
+                            timestepper_kwargs)
     set!(model; θ=θᵢ, qᵗ=0.015, u=uᵢ)
     return model
 end
 
-function compressible_model(FT; time_discretization=ExplicitTimeStepping(), microphysics=nothing, closure=nothing)
+function compressible_model(FT; time_discretization=ExplicitTimeStepping(), microphysics=nothing, closure=nothing,
+                            timestepper=nothing, timestepper_kwargs=NamedTuple(), model_kwargs...)
     grid = test_grid(FT)
     dynamics = CompressibleDynamics(time_discretization; reference_potential_temperature=300)
-    model = AtmosphereModel(grid; dynamics, microphysics, closure)
+    model = AtmosphereModel(grid; dynamics, microphysics, closure, timestepper, timestepper_kwargs, model_kwargs...)
     set!(model; ρ=model.dynamics.reference_state.density, θ=θᵢ, qᵗ=0.015, u=uᵢ)
     return model
 end
@@ -122,6 +126,13 @@ end
         @testset "gray radiation" begin
             test_bitwise_restart(() -> anelastic_model(FT; optics=GrayOptics()))
         end
+
+        # Stochastic rounding keeps no state: its random numbers are a hash of the seed and the
+        # iteration, which the checkpoint restores.
+        @testset "stochastic rounding" begin
+            rounding = StochasticRounding(seed = 11)
+            test_bitwise_restart(() -> anelastic_model(FT; timestepper_kwargs = (; rounding)))
+        end
     end
 
     @testset "Compressible dynamics" begin
@@ -133,12 +144,57 @@ end
             test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization()))
         end
 
+        @testset "split-explicit, multirate infinitesimal step" begin
+            test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
+                                                          timestepper=:MultirateInfinitesimalStep,
+                                                          timestepper_kwargs=(; coefficients=:TVDMISB)))
+        end
+
+        @testset "split-explicit, multirate infinitesimal step, post-loop scalar tendencies" begin
+            test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
+                                                          timestepper=:MultirateInfinitesimalStep,
+                                                          timestepper_kwargs=(; coefficients=:TVDMISB,
+                                                                                post_loop_scalar_tendencies=true)))
+        end
+
+        # The first stage after the restart gives its loop the moisture tendencies of the last
+        # stage before it, which the time stepper keeps in fields of its own.
+        @testset "split-explicit, Wicker-Skamarock, post-loop scalar tendencies" begin
+            test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
+                                                          timestepper=:AcousticRungeKutta3,
+                                                          timestepper_kwargs=(; post_loop_scalar_tendencies=true)))
+        end
+
+        # The storage of a multirate infinitesimal step follows its coefficients (two registers or
+        # accumulators). None of it outlives a step but the moisture tendencies of the last
+        # stage, which the sets with a diagonal `β` keep in fields of their own.
+        @testset "split-explicit, multirate infinitesimal step [$coefficients]" for coefficients in (:LowStorageMIS52,)
+            test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
+                                                          timestepper=:MultirateInfinitesimalStep,
+                                                          timestepper_kwargs=(; coefficients)))
+        end
+
         @testset "non-equilibrium microphysics, two species" begin
             test_bitwise_restart(() -> compressible_model(FT; microphysics=OneMomentCloudMicrophysics()))
         end
 
+        # The scheme rebuilds the tendencies in its own update at the end of the step, and the
+        # checkpointed transport density tendency has to be the one paired with them.
+        @testset "split-explicit, Kessler microphysics" begin
+            thermodynamic_constants = ThermodynamicConstants(FT; saturation_vapor_pressure=TetensFormula(FT))
+            test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
+                                                          microphysics=DCMIP2016KesslerMicrophysics(FT),
+                                                          thermodynamic_constants))
+        end
+
         @testset "prognostic TKE closure" begin
             test_bitwise_restart(() -> compressible_model(FT; closure=TKEBasedTurbulenceClosure()))
+        end
+
+        @testset "split-explicit, stochastic rounding" begin
+            rounding = StochasticRounding(seed = 11)
+            test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
+                                                          timestepper_kwargs = (; rounding)))
         end
     end
 end

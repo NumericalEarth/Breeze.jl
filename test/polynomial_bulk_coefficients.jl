@@ -157,6 +157,23 @@ using GPUArraysCore: @allowscalar
         # Monotonicity: more unstable → more negative ζ
         @test bulk_to_flux_richardson_number(-1.0, α, β, mapping) < bulk_to_flux_richardson_number(-0.5, α, β, mapping)
 
+        # Free convection (light wind, Riᴮ ≪ 0) stays unstable: the quadratic fit is held at its vertex
+        # rather than turning back through zero to stable ζ
+        ζ_free = [bulk_to_flux_richardson_number(Riᴮ, α, β, mapping) for Riᴮ in (-10.0, -50.0, -500.0)]
+        @test all(ζ_free .< bulk_to_flux_richardson_number(-1.0, α, β, mapping))
+        @test issorted(ζ_free; rev=true) || all(ζ_free .≈ ζ_free[end])
+
+        # At a 37 m first level over the ocean the unstable fit turns back through zero near
+        # Riᴮ ≈ -17, and light winds give Riᴮ ~ -100. Over the whole unstable range ζ is negative,
+        # never increases as Riᴮ decreases, and is constant below the vertex.
+        α₃₇ = log(37 / 1.5e-4)
+        Riᴮ_sweep = range(-200, -1e-3, length=2001)
+        ζ_sweep = [bulk_to_flux_richardson_number(Riᴮ, α₃₇, β, mapping) for Riᴮ in Riᴮ_sweep]
+        @test all(ζ_sweep .< 0)
+        @test issorted(ζ_sweep)
+        @test bulk_to_flux_richardson_number(-60.0, α₃₇, β, mapping) == bulk_to_flux_richardson_number(-200.0, α₃₇, β, mapping)
+        @test bulk_to_flux_richardson_number(-60.0, α₃₇, β, mapping) < bulk_to_flux_richardson_number(-1.0, α₃₇, β, mapping)
+
         # Monotonicity: more stable → more positive ζ
         @test bulk_to_flux_richardson_number(0.5, α, β, mapping) > bulk_to_flux_richardson_number(0.1, α, β, mapping)
 
@@ -689,6 +706,31 @@ using GPUArraysCore: @allowscalar
         ε = 1.0
         expected_u = (0.0 + ε * 3.0) / (1 + ε)
         @test fv.u[1, 1, 1] ≈ expected_u atol=1e-6
+    end
+
+    @testset "Height interpolation in filtered update on a LatitudeLongitudeGrid" begin
+        grid = LatitudeLongitudeGrid(default_arch; size=(4, 4, 4),
+                                     longitude=(100, 140), latitude=(10, 50), z=(0, 40))
+
+        # Linear in z, so interpolation to the reference height is exact; varying in λ and φ, so that
+        # reading the wrong column gives the wrong value.
+        height = 10.0
+        f(λ, φ, z) = λ + 2φ + z
+        u = XFaceField(grid)
+        v = YFaceField(grid)
+        set!(u, f)
+        set!(v, f)
+
+        fv = FilteredSurfaceVelocities(grid; height, filter_timescale=1)
+        Breeze.BoundaryConditions.initialize!(fv, (; u, v), grid)
+
+        expected_u = Field{Face, Center, Nothing}(grid)
+        expected_v = Field{Center, Face, Nothing}(grid)
+        set!(expected_u, (λ, φ) -> f(λ, φ, height))
+        set!(expected_v, (λ, φ) -> f(λ, φ, height))
+
+        @test interior(fv.u) ≈ interior(expected_u)
+        @test interior(fv.v) ≈ interior(expected_v)
     end
 
     @testset "Wind speed dispatch with FilteredSurfaceVelocities" begin

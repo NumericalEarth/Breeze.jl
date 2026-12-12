@@ -13,6 +13,7 @@ using Breeze.Thermodynamics:
     MoistureMixingRatio,
     PlanarLiquidSurface,
     TetensFormula,
+    mixture_gas_constant,
     saturation_specific_humidity,
     temperature,
     with_moisture
@@ -99,11 +100,20 @@ rain_inventory(model, Δz) = sum(column(model.microphysical_fields.ρqʳ) .* Δz
 water_inventory(model, Δz) = sum(sum(water_densities(model)) .* Δz)
 surface_flux(model) = first(Array(interior(compute!(bottom_precipitation_flux(model)))))
 
+# Saturation specific humidity at the thermodynamic state density ρᵗʰ = pᵣ / (Rᵐ T) of the
+# current state, which is where the scheme saturates (on the anelastic core qᵛ = ρqᵛ / ρᵣ is
+# saturated when it equals this qᵛ⁺)
 saturation_profile(model) = begin
-    ρ = column(model.dynamics.reference_state.density)
+    ρᵣ = column(model.dynamics.reference_state.density)
+    pᵣ = column(model.dynamics.reference_state.pressure)
     T = column(model.temperature)
+    ρqᵛ, ρqᶜˡ, ρqʳ = water_densities(model)
     constants = model.thermodynamic_constants
-    [saturation_specific_humidity(T[k], ρ[k], constants, PlanarLiquidSurface()) for k in eachindex(T)]
+    map(eachindex(T)) do k
+        q = MoistureMassFractions(ρqᵛ[k] / ρᵣ[k], (ρqᶜˡ[k] + ρqʳ[k]) / ρᵣ[k])
+        ρᵗʰ = pᵣ[k] / (mixture_gas_constant(q, constants) * T[k])
+        saturation_specific_humidity(T[k], ρᵗʰ, constants, PlanarLiquidSurface())
+    end
 end
 
 # Budget tolerance relative to the column inventory: round-off accumulated over cells,
@@ -341,7 +351,7 @@ end
                 # One Newton step of the adjustment, linearized about the invariant, removes the
                 # bulk of the supersaturation (measured against the model's refreshed temperature)
                 ρ = column(model.dynamics.reference_state.density)
-                q⁺₁ = [saturation_specific_humidity(T₁[k], ρ[k], model.thermodynamic_constants, PlanarLiquidSurface()) for k in 1:Nz]
+                q⁺₁ = saturation_profile(model)
                 qᵛ₁ = ρqᵛ₁ ./ ρ
                 qᵛ₀ = ρqᵛ₀ ./ ρ
                 @test maximum(abs.(qᵛ₁ .- q⁺₁) ./ q⁺₁) < 0.1 * maximum(abs.(qᵛ₀ .- q⁺) ./ q⁺)
@@ -351,22 +361,19 @@ end
 end
 
 #####
-##### Negative inputs: clipped on entry, a documented source, not covered by the budgets above
+##### Negative inputs: passed through unclipped, so the budget closes for them too
 #####
 
-@testset "Kessler clips negative inputs on entry [$FT]" for FT in all_float_types()
-    # Advection can hand the kernel negative partial densities. The kernel clips them to zero
-    # before doing anything else (as the DCMIP2016 Fortran does), which *creates* exactly the
-    # clipped mass. The budget tests above therefore hold for non-negative states only; this
-    # test pins the size of the source so it is not mistaken for closure.
+@testset "Kessler leaves negative inputs unclipped and conserves water [$FT]" for FT in all_float_types()
+    # Advection can hand the kernel negative partial densities. The kernel does not clip them:
+    # the process rates and the rain fall speed use the non-negative parts, so a negative value
+    # neither produces rain nor falls, and the prognostic water budget still closes.
     faces = junction_faces(FT)
     Δz = diff(faces)
     microphysics = sedimentation_only_microphysics(FT)
     model = column_model(FT, faces, microphysics)
     z = cell_centers(faces)
     Nz = length(z)
-    # A dry, raining column keeps the inventory small, so the created mass stands out from the
-    # round-off of the inventory difference at either precision
     set_water!(model; qᵛ = zeros(FT, Nz), qᶜˡ = zeros(FT, Nz), qʳ = FT.(rain_profile.(z)))
 
     # Negative vapor in one cell and negative rain in another, written straight into the
@@ -378,23 +385,21 @@ end
     ρqʳ[Nz-3] = -FT(4e-5) * ρ[Nz-3]
     set!(model.moisture_density, reshape(ρqᵛ, 1, 1, Nz))
     set!(model.microphysical_fields.ρqʳ, reshape(ρqʳ, 1, 1, Nz))
-    clipped = -(ρqᵛ[5] * Δz[5] + ρqʳ[Nz-3] * Δz[Nz-3])
+    injected = -(ρqᵛ[5] * Δz[5] + ρqʳ[Nz-3] * Δz[Nz-3])
 
-    # The injected signal must stand well clear of the round-off floor of the inventory sums,
-    # eps(FT) × W₀ × Nz, so that the bound below (relative to the created mass) is meaningful
+    # The injected negative mass stands well clear of the round-off floor of the inventory sums,
+    # so a clip (which would create exactly `injected`) could not hide in the tolerance
     W₀ = water_inventory(model, Δz)
-    @test clipped / (eps(FT) * W₀ * Nz) ≥ 1000
+    @test injected / (eps(FT) * W₀ * Nz) ≥ 1000
 
     Δt = FT(20)
     kessler_step!(model, Δt)
     W₁ = water_inventory(model, Δz)
     ρqᵛ₁, ρqᶜˡ₁, ρqʳ₁ = water_densities(model)
 
-    @test all(ρqᵛ₁ .≥ 0)
-    @test all(ρqʳ₁ .≥ 0)
-    @test ρqᵛ₁[5] == 0
-    # The water created is exactly the clipped mass, nothing more
-    @test W₁ + surface_flux(model) * Δt - W₀ ≈ clipped rtol=budget_rtol(FT)
+    @test ρqᵛ₁[5] ≈ ρqᵛ[5] rtol=(FT === Float64 ? 1e-12 : 1e-5)
+    @test ρqʳ₁[Nz-3] < 0
+    @test abs(W₁ + surface_flux(model) * Δt - W₀) < 1e-3 * injected
 end
 
 #####

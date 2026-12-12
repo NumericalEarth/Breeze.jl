@@ -42,6 +42,7 @@ examples = [
     Example("Cloudy thermal bubble", "cloudy_thermal_bubble"; build_always=true, gpu=false),
     Example("Cloudy Kelvin-Helmholtz instability", "cloudy_kelvin_helmholtz"; build_always=true, gpu=false),
     Example("Baroclinic wave on the sphere", "baroclinic_wave"; build_always=true, gpu=true),
+    Example("Held-Suarez on the Yin-Yang grid", "held_suarez_yin_yang"; build_always=false, gpu=true),
     Example("Diurnal cycle of radiative convection", "radiative_convection"; build_always=false, gpu=true),
     Example("Shallow cumulus convection (BOMEX)", "bomex"; build_always=true, gpu=true),
     Example("Precipitating shallow cumulus (RICO)", "rico"; build_always=false, gpu=true),
@@ -229,6 +230,7 @@ makedocs(
             "Governing equations" => "dycore_equations_algorithms.md",
             "Anelastic dynamics" => "anelastic_dynamics.md",
             "Compressible dynamics" => "compressible_dynamics.md",
+            "Round-off in reduced precision" => "round_off.md",
             "Single column mode" => "single_column_mode.md",
             "Terrain-following coordinates" => "terrain_following_coordinates.md",
         ],
@@ -241,6 +243,8 @@ makedocs(
         "Contributors guide" => "contributing.md",
     ],
     linkcheck = true,
+    # The CM1 test pages time out from CI runners
+    linkcheck_ignore = [r"www2\.mmm\.ucar\.edu/people/bryan/cm1"],
     draft = false,
     doctest = true,
 )

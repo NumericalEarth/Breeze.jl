@@ -62,7 +62,9 @@ Departures from the DCMIP2016 Fortran (`kessler.f90` in [DOI: 10.5281/zenodo.129
 cell thickness instead of level spacing in the sedimentation divergence and CFL bound (the top cell
 is a full cell, not a half cell); sedimentation moves the partial density `ρqʳ` (`= ρᵈ rʳ`) rather
 than `ρ rʳ` with a fixed total density; the accretion rate sees the post-sedimentation rain; and
-`θˡⁱ` is carried through phase change instead of incrementing `T` by `ℒˡᵣ Δrˡ / cᵖᵈ`.
+`θˡⁱ` is carried through phase change instead of incrementing `T` by `ℒˡᵣ Δrˡ / cᵖᵈ`; negative water
+is not clipped; autoconversion cannot carry cloud below its threshold within a step; and the
+saturation mixing ratio is formed with the dry fraction of the condensate-laden air.
 """
 function kessler_column_reference!(θ, ρᵛ, ρᶜˡ, ρʳ, ρ, ϱ, p, Δz, Δt, pˢᵗ, constants, microphysics, dry_air_coupled)
     Nz = length(θ)
@@ -134,10 +136,10 @@ function kessler_column_reference!(θ, ρᵛ, ρᶜˡ, ρʳ, ρ, ϱ, p, Δz, Δt
         return ∂T∂qˡ * (1 - qᵗ)
     end
 
-    # Clip negative inputs (as the kernel does)
-    ρᵛ .= max.(0, ρᵛ)
-    ρᶜˡ .= max.(0, ρᶜˡ)
-    ρʳ .= max.(0, ρʳ)
+    # Negative inputs pass through unclipped (as in the kernel); rates use non-negative parts.
+    # The rain flux out of a cell is limited to its content, and a cell keeps the complement.
+    outflow(ρʳᵏ, 𝕎ʳᵏ, Δzᵏ, Δtᵏ) = max(0, ρʳᵏ) * min(𝕎ʳᵏ, Δzᵏ / Δtᵏ)
+    retained(ρʳᵏ, 𝕎ʳᵏ, Δzᵏ, Δtᵏ) = ρʳᵏ > 0 ? ρʳᵏ * (1 - min(𝕎ʳᵏ * Δtᵏ / Δzᵏ, 1)) : ρʳᵏ
 
     𝕎ʳ = zeros(FT, Nz)
     ρ₁ = ρ[1]
@@ -159,7 +161,7 @@ function kessler_column_reference!(θ, ρᵛ, ρᶜˡ, ρʳ, ρ, ϱ, p, Δz, Δt
     surface_mass_flux = zero(FT)
 
     for s in 1:Ns
-        surface_mass_flux += ρʳ[1] * 𝕎ʳ[1]
+        surface_mass_flux += outflow(ρʳ[1], 𝕎ʳ[1], Δz[1], Δtₛ)
 
         for k in 1:Nz
             # Temperature of the incoming state
@@ -168,9 +170,8 @@ function kessler_column_reference!(θ, ρᵛ, ρᶜˡ, ρʳ, ρ, ϱ, p, Δz, Δt
 
             # Upwind flux-form sedimentation of the rain partial density (cell k+1 is still
             # at its start-of-substep value)
-            Fᵗᵒᵖ = k < Nz ? ρʳ[k+1] * 𝕎ʳ[k+1] : zero(FT)
-            Fᵇᵒᵗ = ρʳ[k] * 𝕎ʳ[k]
-            ρʳ[k] = max(0, ρʳ[k] + Δtₛ * (Fᵗᵒᵖ - Fᵇᵒᵗ) / Δz[k])
+            Fᵗᵒᵖ = k < Nz ? outflow(ρʳ[k+1], 𝕎ʳ[k+1], Δz[k+1], Δtₛ) : zero(FT)
+            ρʳ[k] = retained(ρʳ[k], 𝕎ʳ[k], Δz[k], Δtₛ) + Δtₛ * Fᵗᵒᵖ / Δz[k]
 
             # Post-sedimentation mixing ratios; θˡⁱ after sedimentation at fixed T
             ρᵈ = dry_density(k, ρᵛ[k] + ρᶜˡ[k] + ρʳ[k])
@@ -181,30 +182,39 @@ function kessler_column_reference!(θ, ρᵛ, ρᶜˡ, ρʳ, ρ, ϱ, p, Δz, Δt
             ∂T∂rˡ = temperature_slope(θ₁, rᵛ, rᶜˡ + rʳ, p[k])
             f₅ = a * T_DCMIP2016 * ∂T∂rˡ
 
-            # Autoconversion and accretion (KW eq. 2.13)
-            Aʳ = max(0, k₁ * (rᶜˡ - rᶜˡ★))
-            denom = 1 + Δtₛ * k₂ * rʳ^βᵃᶜᶜ
-            Δrᴾ = rᶜˡ - (rᶜˡ - Δtₛ * Aʳ) / denom
-            rᶜˡ = max(0, rᶜˡ - Δrᴾ)
-            rʳ = max(0, rʳ + Δrᴾ)
+            # Autoconversion (capped at the excess over the threshold) and accretion (KW eq. 2.13)
+            rᶜˡ⁺ = max(0, rᶜˡ)
+            excess = max(0, rᶜˡ⁺ - rᶜˡ★)
+            ΔrᴬΔt = min(Δtₛ * k₁ * excess, excess)
+            denom = 1 + Δtₛ * k₂ * max(0, rʳ)^βᵃᶜᶜ
+            Δrᴾ = rᶜˡ⁺ - (rᶜˡ⁺ - ΔrᴬΔt) / denom
+            rᶜˡ = rᶜˡ - Δrᴾ
+            rʳ = rʳ + Δrᴾ
 
-            # Saturation adjustment: one Newton step linearized about θˡⁱ
-            qᵛ⁺ = saturation_specific_humidity(T, ρ[k], constants, PlanarLiquidSurface())
-            rᵛ⁺ = qᵛ⁺ / (1 - qᵛ⁺)
+            # Saturation adjustment: one Newton step linearized about θˡⁱ. The saturation specific
+            # humidity is at the thermodynamic state density of the post-sedimentation state —
+            # ρᵈ (1 + rᵗ) on the dry-air-coupled core, p / (Rᵐ T) at fixed pressure — and becomes a
+            # mixing ratio through the dry fraction of that (condensate-laden) air.
+            rᵗ = rᵛ + rᶜˡ + rʳ
+            qᵛᵏ = rᵛ / (1 + rᵗ)
+            qᵗᵏ = rᵗ / (1 + rᵗ)
+            ρᵗʰ = dry_air_coupled ? ρᵈ * (1 + rᵗ) : p[k] / (((1 - qᵗᵏ) * Rᵈ + qᵛᵏ * Rᵛ) * T)
+            qᵛ⁺ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
+            rᵛ⁺ = qᵛ⁺ * (1 + rᵗ)
             Δrˢᵃᵗ = (rᵛ - rᵛ⁺) / (1 + rᵛ⁺ * f₅ / (T - δT)^2)
 
             # Rain evaporation (KW eq. 2.14)
             ρᵏ = ρ[k] * Cᵨ
-            ρrʳ = ρᵏ * rʳ
+            ρrʳ = ρᵏ * max(0, rʳ)
             Vᵉᵛ = (Cᵉᵛ₁ + Cᵉᵛ₂ * ρrʳ^βᵉᵛ₁) * ρrʳ^βᵉᵛ₂
             Dᵗʰ = Cᵈⁱᶠᶠ / (p[k] * rᵛ⁺) + Cᵗʰᵉʳᵐ
             Δrᵛ⁺ = max(0, rᵛ⁺ - rᵛ)
             Ėʳ = Vᵉᵛ / Dᵗʰ * Δrᵛ⁺ / (ρᵏ * rᵛ⁺ + FT(1e-20))
-            Δrᴱmax = max(0, -Δrˢᵃᵗ - rᶜˡ)
-            Δrᴱ = min(min(Δtₛ * Ėʳ, Δrᴱmax), rʳ)
+            Δrᴱmax = max(0, -Δrˢᵃᵗ - max(0, rᶜˡ))
+            Δrᴱ = min(min(Δtₛ * Ėʳ, Δrᴱmax), max(0, rʳ))
 
-            Δrᶜ = max(Δrˢᵃᵗ, -rᶜˡ)
-            rᵛ = max(0, rᵛ - Δrᶜ + Δrᴱ)
+            Δrᶜ = max(Δrˢᵃᵗ, -max(0, rᶜˡ))
+            rᵛ = rᵛ - Δrᶜ + Δrᴱ
             rᶜˡ = rᶜˡ + Δrᶜ
             rʳ = rʳ - Δrᴱ
 
@@ -242,7 +252,8 @@ for rain sedimentation CFL constraints. Returns the substep-mean surface rain ma
 """
 function dcmip2016_fortran_kessler!(T, qᵛ, qᶜˡ, qʳ, ρ, p, Δt, z, constants, microphysics;
                                              sedimentation_density = ρ,
-                                             dry_air_coupled = false)
+                                             dry_air_coupled = false,
+                                             isochoric = false)
     Nz = length(T)
     FT = eltype(T)
 
@@ -347,8 +358,12 @@ function dcmip2016_fortran_kessler!(T, qᵛ, qᶜˡ, qʳ, ρ, p, Δt, z, constan
             rᶜˡ_new = max(0.0, rᶜˡ[k] - Δrᴾ)
             rʳ_new = max(0.0, rʳ[k] + Δrᴾ + Δr𝕎)
 
-            # Saturation adjustment
-            qᵛ⁺ = saturation_specific_humidity(T[k], ρ[k], constants, PlanarLiquidSurface())
+            # Saturation adjustment. The Fortran saturation mixing ratio depends on pressure and
+            # temperature alone (rvs = 3.8 / p exp(...)), so on a fixed-pressure (anelastic) column
+            # it is evaluated at the thermodynamic state density at (p, T), not at the density that
+            # weights the rain. On the compressible core the update is isochoric: saturation is at ρ.
+            ρᵗʰ = isochoric ? ρ[k] : p[k] / (mixture_gas_constant(q, constants) * T[k])
+            qᵛ⁺ = saturation_specific_humidity(T[k], ρᵗʰ, constants, PlanarLiquidSurface())
             rᵛ⁺ = qᵛ⁺ / (1 - qᵛ⁺)
             Δrˢᵃᵗ = (rᵛ[k] - rᵛ⁺) / (1 + rᵛ⁺ * f₅ / (T[k] - T_offset)^2)
 
@@ -413,10 +428,13 @@ end
 
 The per-cell adjustment block of the DCMIP2016 Fortran (autoconversion and accretion,
 saturation adjustment, rain evaporation) with its own `f₅ = a T_DCMIP2016 ℒˡᵣ / cᵖᵈ`,
-extracted verbatim from `dcmip2016_fortran_kessler!` for a scalar comparison.
+extracted verbatim from `dcmip2016_fortran_kessler!` for a scalar comparison. The conversion of
+the saturation specific humidity to a mixing ratio can be swapped (`saturation_mixing_ratio`) to
+compare the rest of the block with the corrected conversion.
 Returns `(rᵛ, rᶜˡ, rʳ, Δrˡ)`.
 """
-function legacy_kessler_adjustment(rᵛ, rᶜˡ, rʳ, T, ρ, p, Δt, constants, microphysics)
+function legacy_kessler_adjustment(rᵛ, rᶜˡ, rʳ, T, ρ, p, Δt, constants, microphysics;
+                                   saturation_mixing_ratio = (qᵛ⁺, rᵗ) -> qᵛ⁺ / (1 - qᵛ⁺))
     f₅ = saturation_adjustment_coefficient(microphysics.dcmip_temperature_scale, constants)
     T_offset = constants.saturation_vapor_pressure.liquid_temperature_offset
     k₁   = microphysics.autoconversion_rate
@@ -438,7 +456,7 @@ function legacy_kessler_adjustment(rᵛ, rᶜˡ, rʳ, T, ρ, p, Δt, constants, 
     rʳ_new = max(0.0, rʳ + Δrᴾ)
 
     qᵛ⁺ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
-    rᵛ⁺ = qᵛ⁺ / (1 - qᵛ⁺)
+    rᵛ⁺ = saturation_mixing_ratio(qᵛ⁺, rᵛ + rᶜˡ_new + rʳ_new)
     Δrˢᵃᵗ = (rᵛ - rᵛ⁺) / (1 + rᵛ⁺ * f₅ / (T - T_offset)^2)
 
     ρᵏ = ρ * Cᵨ
@@ -816,9 +834,11 @@ end
     microphysics = DCMIP2016KesslerMicrophysics(FT)
 
     @testset "Process formulas with the legacy latent-heating slope" begin
-        # With ∂T/∂rˡ = ℒˡᵣ/cᵖᵈ the current step reproduces the Fortran adjustment block
-        # exactly: autoconversion, accretion, the single-step saturation adjustment and rain
-        # evaporation are untouched. Only the slope input and the temperature update policy changed.
+        # With ∂T/∂rˡ = ℒˡᵣ/cᵖᵈ and the corrected saturation mixing ratio rᵛ⁺ = qᵛ⁺ (1 + rᵗ), the
+        # current step reproduces the Fortran adjustment block exactly: autoconversion, accretion,
+        # the single-step saturation adjustment and rain evaporation are untouched. Only the slope
+        # input, the saturation conversion and the temperature update policy changed.
+        corrected(qᵛ⁺, rᵗ) = qᵛ⁺ * (1 + rᵗ)
         ℒ_over_cᵖᵈ = constants.liquid.reference_latent_heat / constants.dry_air.heat_capacity
         δT = constants.saturation_vapor_pressure.liquid_temperature_offset
         for (T, ρ, p) in ((FT(295), FT(1.15), FT(98000)), (FT(280), FT(0.95), FT(80000)), (FT(262), FT(0.7), FT(55000)))
@@ -829,8 +849,9 @@ end
                       (0.6rᵛ⁺,  0.0,    1.5e-3), # subsaturated rain
                       (1.0rᵛ⁺,  2.5e-3, 5e-4))   # saturated, cloud above the autoconversion threshold, rain
             for (rᵛ, rᶜˡ, rʳ) in states, Δt in (FT(2), FT(20))
-                legacy = legacy_kessler_adjustment(rᵛ, rᶜˡ, rʳ, T, ρ, p, Δt, constants, microphysics)
-                current = step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, T, ℒ_over_cᵖᵈ, ρ, p, Δt, microphysics, constants, δT, FT)
+                legacy = legacy_kessler_adjustment(rᵛ, rᶜˡ, rʳ, T, ρ, p, Δt, constants, microphysics;
+                                                   saturation_mixing_ratio = corrected)
+                current = step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, T, ℒ_over_cᵖᵈ, ρ, ρ, p, Δt, microphysics, constants, δT, FT)
                 @test all(isapprox.(current, legacy; rtol = 1e-14, atol = 1e-20))
             end
         end
@@ -1001,4 +1022,75 @@ end
     tetens_constants = ThermodynamicConstants(FT; saturation_vapor_pressure = TetensFormula(FT))
     model = AtmosphereModel(grid; microphysics, thermodynamic_constants=tetens_constants)
     @test model.microphysics isa DCMIP2016KesslerMicrophysics
+end
+
+@testset "Kessler leaves negative water unclipped and conserves water" begin
+    using Breeze.Microphysics: step_kessler_microphysics, mass_fractions_to_mixing_ratios
+    using Breeze.Thermodynamics: TetensFormulaThermodynamicConstants
+    FT = Float64
+    microphysics = DCMIP2016KesslerMicrophysics()
+    constants = ThermodynamicConstants(FT; saturation_vapor_pressure = TetensFormula())
+    ∂T∂rˡ = constants.liquid.reference_latent_heat / constants.dry_air.heat_capacity
+    δT = constants.saturation_vapor_pressure.liquid_temperature_offset
+    T, ρ, p, Δt = FT(285), FT(1.1), FT(9e4), FT(10)
+
+    # Advection undershoots: negative cloud and rain in subsaturated air
+    rᵛ, rᶜˡ, rʳ = FT(5e-3), FT(-1e-5), FT(-2e-6)
+    rᵛ⁺, rᶜˡ⁺, rʳ⁺, _ = step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, T, ∂T∂rˡ, ρ, ρ, p, Δt,
+                                                   microphysics, constants, δT, FT)
+    @test rᶜˡ⁺ == rᶜˡ
+    @test rʳ⁺ == rʳ
+    @test rᵛ⁺ + rᶜˡ⁺ + rʳ⁺ ≈ rᵛ + rᶜˡ + rʳ
+
+    # Negative mass fractions convert without clipping
+    rᵛ₂, rᶜˡ₂, rʳ₂ = mass_fractions_to_mixing_ratios(FT(5e-3), FT(-1e-5), FT(-2e-6), FT(1))
+    @test rᶜˡ₂ < 0
+    @test rʳ₂ < 0
+    @test isfinite(kessler_terminal_velocity(FT(-1e-6), ρ, ρ, microphysics))
+end
+
+@testset "Kessler saturation mixing ratio counts condensate as water, not dry air" begin
+    # An exactly saturated cloudy parcel: the vapor density equals the saturation vapor density,
+    # qᵛ = ρᵛ / ρ = qᵛ⁺(T, ρ). Its dry-air mixing ratio is rᵛ = qᵛ⁺ (1 + rᵗ), with rᵗ counting the
+    # cloud water. The step must neither condense nor evaporate.
+    FT = Float64
+    microphysics = DCMIP2016KesslerMicrophysics(FT)
+    constants = ThermodynamicConstants(FT; saturation_vapor_pressure = TetensFormula(FT))
+    ∂T∂rˡ = constants.liquid.reference_latent_heat / constants.dry_air.heat_capacity
+    δT = constants.saturation_vapor_pressure.liquid_temperature_offset
+
+    for (T, ρ, p) in ((FT(290), FT(1.15), FT(97000)), (FT(275), FT(0.9), FT(75000)))
+        qᵛ⁺ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
+        rᶜˡ, rʳ = FT(5e-3), FT(1e-3)
+        rᵛ = qᵛ⁺ * (1 + rᶜˡ + rʳ) / (1 - qᵛ⁺) # solves rᵛ = qᵛ⁺ (1 + rᵛ + rᶜˡ + rʳ)
+        @test rᵛ / (1 + rᵛ + rᶜˡ + rʳ) ≈ qᵛ⁺ rtol=1e-14
+
+        # Not vacuous: the condensate-blind conversion would see this parcel as supersaturated
+        @test rᵛ > qᵛ⁺ / (1 - qᵛ⁺) * (1 + 1e-3)
+
+        _, _, _, Δrˡ = step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, T, ∂T∂rˡ, ρ, ρ, p, FT(1), microphysics, constants, δT, FT)
+        @test abs(Δrˡ) < 1e-12 * rᵛ
+    end
+end
+
+@testset "Kessler autoconversion cannot carry cloud below its threshold" begin
+    using Breeze.Microphysics: cloud_to_rain_production
+    FT = Float64
+    microphysics = DCMIP2016KesslerMicrophysics(FT)
+    k₁ = microphysics.autoconversion_rate
+    rᶜˡ★ = microphysics.autoconversion_threshold
+    rᶜˡ = FT(3e-3)
+
+    # Δt k₁ > 1 without rain: the uncapped explicit step k₁ Δt (rᶜˡ - rᶜˡ★) would exceed the cloud
+    for Δt in (FT(1.5) / k₁, FT(5) / k₁, FT(100) / k₁)
+        Δrᴾ = cloud_to_rain_production(rᶜˡ, zero(FT), Δt, microphysics)
+        @test Δt * k₁ * (rᶜˡ - rᶜˡ★) > rᶜˡ - rᶜˡ★
+        @test rᶜˡ - Δrᴾ ≈ rᶜˡ★ rtol=1e-14
+        # With rain, accretion may take the cloud below the threshold, never below zero
+        @test 0 ≤ rᶜˡ - cloud_to_rain_production(rᶜˡ, FT(2e-3), Δt, microphysics) ≤ rᶜˡ★
+    end
+
+    # Δt k₁ ≤ 1: the explicit autoconversion step is unchanged
+    Δt = FT(0.5) / k₁
+    @test cloud_to_rain_production(rᶜˡ, zero(FT), Δt, microphysics) ≈ Δt * k₁ * (rᶜˡ - rᶜˡ★) rtol=1e-14
 end

@@ -68,10 +68,11 @@ consequences:
 - **Hard prognostic clamps are replaced by tendency-form relaxations.** The global
   ice-number cap, for example, becomes a relaxation sink toward ``N^i_{\max}/ρ``
   over `sink_limiting_timescale` (default 10 s) rather than an instantaneous cap.
-- **Per-Δt depletion rates use a fixed timescale.** Cooper nucleation and
-  homogeneous freezing relax over `ice_nucleation_timescale` /
-  `homogeneous_freezing_timescale` (both 10 s by default) rather than over
-  ``1/Δt``; CCN activation uses its own `aerosol.activation_timescale`
+- **Per-Δt depletion rates use a fixed timescale.** Homogeneous freezing relaxes
+  over `homogeneous_freezing_timescale` (10 s by default) rather than over
+  ``1/Δt``. Cooper nucleation relaxes over `ice_nucleation_timescale`, advanced by
+  backward Euler over the stage where the stage interval is known (see Ice
+  Nucleation below); CCN activation uses its own `aerosol.activation_timescale`
   (default 1 s). Every per-species sink budget is likewise sized against
   `sink_limiting_timescale`. For a single forward update no longer than that
   interval, the limited P3 sinks cannot remove more than their donor reservoir.
@@ -81,10 +82,11 @@ consequences:
   and compressible formulations carry energy through whichever prognostic
   thermodynamic variable they were built with, ``ρθ`` or ``ρs``. P3 assembles no
   tendency for either.
-- **Negative densities are repaired by the host, not by P3.** The advection
-  operator is not positive-definite, so `update_state!` applies P3's
-  `negative_moisture_correction` (a `SpeciesBorrowing` by default) before the
-  rates are evaluated; see [Prognostic Equations](@ref p3_prognostics).
+- **P3 does not repair negative densities by default.** Its process tendencies are
+  sign-preserving over each time-stepper stage, so transport is the only remaining
+  source of negative values. An optional `negative_moisture_correction`
+  (`SpeciesBorrowing`) can repair them at the top of `update_state!`; see
+  [Prognostic Equations](@ref p3_prognostics).
 
 These choices are noted in context throughout the documentation.
 
@@ -236,13 +238,31 @@ neither allocates nor advects it.
   and `P3Microphysics`, defaulting to `DiagnosticVaporExcess()`.
   With `DiagnosticVaporExcess()`, the field is not allocated and is
   absent from `prognostic_field_names`; diagnostics that need local saturation use
-  ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the bounded G&M (2008)
+  ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the G&M (2008)
   adjustment fires before the M&G rates, shifting the local ``q^v``,
   ``q^{cl}``, and ``T`` (and thus ``q^{v+l}(T)``) so that
-  ``q^v - q^{v+l}`` matches the advected ``δq^{v+l}``. The M&G semi-analytic
+  ``q^v - q^{v+l}`` matches the advected ``δq^{v+l}``. With ``Γ^l`` the saturation
+  response of the host's constraint, the cloud-water increment is
+  ``ε = C - φ E``, with a condensing part
+  ``C = \max(0, q^v - q^{v+l} - \max(0, δq^{v+l})) / Γ^l`` and an evaporating part
+  ``E = \max(0, δq^{v+l} - (q^v - q^{v+l})) / Γ^l``, of which at most one is non-zero.
+  Neither is clamped. Condensate forms from vapor above saturation only, so condensation
+  relaxes the excess toward the positive part of the prognostic one: where
+  ``δq^{v+l} < 0`` it condenses nothing in subsaturated air, and takes air that the host
+  diagnoses as supersaturated to saturation and no further. Since ``Γ^l ≥ 1``, it never
+  asks for more than the vapor. Evaporation is weighted by the blended Patankar fraction
+  ``φ = q^{cl} / (q^{cl} + \max(0, E - q^{cl}/2))`` (see
+  Positivity under [Prognostic Variables and Tendencies](@ref p3_prognostics)), which is one where it asks for no more than
+  half the cloud and leaves ``q^{cl} + ε > 0`` where it asks for more. The M&G semi-analytic
   rates then run on this post-G&M state — the "diagnostic vapor excess"
   they see is ``q^v_{\text{post-GM}} - q^{v+l}(T_{\text{post-GM}})``, not the
-  host's ``δq^{v+l}`` field. The G&M adjustment and the end-of-step
+  host's ``δq^{v+l}`` field. Like the end-of-step ``δq^{v+l}`` reset, the
+  post-G&M state is the host's own state at the new composition: it keeps the host's
+  conserved thermodynamic variable, at fixed pressure on the anelastic core and in
+  parcels and at fixed density on the compressible core. The increment is sized by the
+  saturation response under that same constraint (the bulk schemes'
+  `thermodynamic_adjustment_factor`), not by the dry-air ``c^{pd}`` psychrometric
+  factor of the M&G rates. The G&M adjustment and the end-of-step
   ``δq^{v+l}`` reset both relax over `sink_limiting_timescale`, so they land
   exactly when the host integrates with
   ``\Delta t = \text{sink\_limiting\_timescale}``. The ``δq^{v+l}`` tendency
@@ -330,7 +350,8 @@ fraction [kg/kg] and ``ρq^x`` a partial density [kg/m³].
 identifiers, the species label rides in the superscript — ``q^{cl}``, ``n^r``,
 ``ρq^i`` — never in the subscript. The labels are `cl` (cloud liquid), `r` (rain),
 `i` (dry ice), `f` (rime, i.e. frozen accretion), `wi` (liquid coating on ice),
-`v` (vapor), and `a` (aerosol). Subscripts are reserved for process names,
+`v` (vapor), `a` (aerosol), and `inp` (ice-nucleating particles, ``N^{inp}``,
+``n^{inp}``). Subscripts are reserved for process names,
 thresholds, and indices. Where a symbol carries both, the code form puts the
 species superscript immediately after the letter and the subscript last, so the
 rain PSD intercept ``N_0^r`` is `Nʳ₀` — the species stays adjacent to the letter it
@@ -1777,41 +1798,34 @@ Active when ``T < \mathbb{C}_{\mathrm{nucl},1} = 258.15`` K (``-15°``C) and the
 supersaturation ``\mathscr{S}^i \ge \mathbb{C}_{\mathrm{nucl},2}`` (default 5%).
 [Cooper (1986)](@cite Cooper1986):
 
-```math
-n_\text{Cooper} = \mathbb{C}_{\mathrm{nucl},5}
-    \exp\!\left[\mathbb{C}_{\mathrm{nucl},6}(T_0 - T)\right] \rho^{-1},
-```
-
-with ``\mathbb{C}_{\mathrm{nucl},5} = 5`` m⁻³ and
-``\mathbb{C}_{\mathrm{nucl},6} = 0.304`` K⁻¹. The equilibrium
-ice number is capped at the global maximum:
+the number density of ice-nucleating particles is
 
 ```math
-n_\text{eq} = \min\!\left(n_\text{Cooper},\;
-    \mathbb{C}_{\mathrm{nucl},3}/ρ\right),\qquad
-\mathbb{C}_{\mathrm{nucl},3} = 10^5\,\mathrm{m}^{-3}.
+N^{inp} = \min\!\left(\mathbb{C}_{\mathrm{nucl},5}
+    \exp\!\left[\mathbb{C}_{\mathrm{nucl},6}(T_0 - T)\right],\;
+    \mathbb{C}_{\mathrm{nucl},3}\right),
 ```
 
-An instantaneous rate ``(n_\text{eq} - n^i)/Δt`` would require the host Δt, so
-Breeze uses a fixed-timescale relaxation toward ``n_\text{eq}`` instead:
+with ``\mathbb{C}_{\mathrm{nucl},5} = 5`` m⁻³, ``\mathbb{C}_{\mathrm{nucl},6} = 0.304`` K⁻¹,
+and the cap ``\mathbb{C}_{\mathrm{nucl},3} = 10^5`` m⁻³. Per unit mass,
+``n^{inp} = N^{inp}/ρ``. The ice number relaxes toward ``n^{inp}`` over the timescale
+``τ^{nucl} = \mathbb{C}_{\mathrm{nucl},4} = 10`` s. Advanced by backward Euler over a
+stage of length ``Δt``, the relaxation closes the gap by ``(n^{inp} - n^i)\,Δt/(τ^{nucl} + Δt)``
+and never passes ``n^{inp}``, which gives the rate
 
 ```math
 \dot{n}_\text{nucl} = \max\!\left(0,\,
-    \frac{n_\text{eq} - n^i}{\mathbb{C}_{\mathrm{nucl},4}}\right),
-\qquad \mathbb{C}_{\mathrm{nucl},4} = 10\;\mathrm{s}.
+    \frac{n^{inp} - n^i}{τ^{nucl} + Δt}\right).
 ```
+
+Where the stage interval is not known (the gridless rates, and before the first time step),
+``Δt = 0`` and the relaxation is explicit.
 
 The mass rate is
 ``\dot{q}_\text{nucl} = \mathbb{C}_{\mathrm{form},1}
 \dot{n}_\text{nucl}``, where the default
 ``\mathbb{C}_{\mathrm{form},1} = (4π/3) ρ_i (1\,μ\mathrm{m})^3`` uses
 ``ρ_i = 900`` kg/m³.
-
-!!! note "Tendency-only relaxation timescale"
-    A subcycling implementation can use ``1/Δt`` because it knows its own Δt;
-    Breeze's tendency-only P3 does not see the host Δt and falls back to a
-    fixed 10 s relaxation. For ``Δt \ll 10`` s this under-produces and for
-    ``Δt \gg 10`` s it over-produces relative to a Δt-paced rate.
 
 #### Global ice-number cap
 
@@ -2503,7 +2517,7 @@ mass / number ratio. Breeze runs with ``μ^r = 0``.
 | Symbol | Name | Units | Description |
 |--------|------|-------|-------------|
 | ``ρq^v`` | Water vapor density | kg/m³ | The host-coupled moisture variable |
-| ``ρδq^{v+l}`` | Density-weighted vapor excess over liquid, ``δq^{v+l} = q^v - q^{v+l}`` | kg/m³ | Prognostic vapor-excess path, selected by the `vapor_excess` keyword, which defaults to `DiagnosticVaporExcess()`. With `DiagnosticVaporExcess()`, the field is not allocated and is absent from `prognostic_field_names`; diagnostics use ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the bounded G&M (2008) adjustment is active. |
+| ``ρδq^{v+l}`` | Density-weighted vapor excess over liquid, ``δq^{v+l} = q^v - q^{v+l}`` | kg/m³ | Prognostic vapor-excess path, selected by the `vapor_excess` keyword, which defaults to `DiagnosticVaporExcess()`. With `DiagnosticVaporExcess()`, the field is not allocated and is absent from `prognostic_field_names`; diagnostics use ``q^v - q^{v+l}(T)`` directly. With `PrognosticVaporExcess()`, the G&M (2008) adjustment is active. |
 
 ### Derived Quantities
 
@@ -2932,20 +2946,107 @@ tendency.
 
 #### Positivity
 
-The saturation-adjustment caps and per-species sink-limiting factors bound P3
-sinks against the donor reservoirs available over `sink_limiting_timescale`.
-Thus, for a single forward update no longer than that interval, limited P3 sinks
-alone cannot make the corresponding mass or number reservoirs negative. This is
-not an unconditional positivity guarantee for an arbitrary host timestep or RK
-stage. The optional ``ρδq^{v+l}`` prognostic is also excluded: subsaturation is
+The saturation-adjustment caps and per-species sink-limiting factors bound the
+gridless P3 rates against the donor reservoirs available over
+`sink_limiting_timescale`. On the grid, the tendency kernel goes further, because a
+multi-stage time stepper applies rates evaluated at one state to another, over an
+interval that need not match that timescale:
+
+- every explicit sink is advanced in Patankar form against what the state the coming stage
+  starts from, and every other tendency, leave of its donor, ``c̃``. The Patankar weight
+  ``c̃ / (c̃ + Δt L)`` on the loss ``L`` leaves ``c̃ / (1 + Δt L / c̃) ≥ 0`` for any stage
+  interval ``Δt``, but it is ``1 - Δt L / c̃ + O(Δt^2)``, below one wherever there is a
+  sink, which makes every sink first-order accurate in ``Δt``. The weight is therefore
+  blended with the explicit loss: the loss becomes ``φ L`` with
+  ```math
+  φ = \frac{c̃}{c̃ + \max(0, Δt L - β c̃)} , \qquad β = \frac{1}{2} ,
+  ```
+  which is exactly one where the sinks ask for no more than the share ``β`` of what is
+  left, ``Δt L ≤ β c̃``, and is continuous in ``c̃``, ``Δt`` and ``L``. Where they ask
+  for more, they leave ``c̃ - φ Δt L = (1 - β) c̃^2 / ((1 - β) c̃ + Δt L)``, which is
+  ``(1 - β) c̃`` at ``Δt L = β c̃``, decreases with ``Δt L``, and is positive for any
+  ``Δt``. Each transfer is scaled by the fraction of the species it draws on, which
+  scales the recipient's gain by the same factor and conserves the exchange;
+- the vapor exchange of liquid is a relaxation, and is advanced by backward Euler over
+  the stage in place of the saturation-adjustment caps: cloud liquid relaxes towards
+  its equilibrium condensate ``\max(0, s̄) / ξ^l`` at the droplets' vapor relaxation rate
+  ``ε^l``, with ``s̄ = q^v - q^{v+l} + ξ^l q^{cl}`` the saturation excess of total water,
+  which condensation leaves unchanged. Rain condenses and evaporates on the same vapor
+  excess at its rate ``ε^r``, so the two are relaxed together, the excess decaying by
+  ``1 / (1 + Δt (ε^l + ε^r))`` and split between them by ``ε / (ε^l + ε^r)``. Droplet
+  activation relaxes towards the activated number (or seed mass) in the same way.
+  Each update is a convex combination of what the stage leaves of the cloud and a
+  non-negative target, applied as the tendency ``(c^+ - c̃) / Δt``, so it neither
+  overshoots the target nor depends on `sink_limiting_timescale`, and it reduces to
+  the explicit rate as ``ε Δt → 0``. Ice deposition, the liquid coating of ice
+  and ice nucleation keep the explicit caps;
+- the implicit transfers are not weighted by the Patankar fraction as well, which would
+  limit them twice: a reservoir relaxed at rate ``ω`` would keep
+  ``(1 + ω Δt) / (1 + 2 ω Δt)`` of itself over a stage in place of ``1 / (1 + ω Δt)``.
+  Each is drawn from its donor first, in full, and the explicit sinks of that donor are
+  advanced in Patankar form against what it leaves, ``c̃ - Δt L^1``: cloud evaporation
+  before the other sinks of cloud liquid, rain evaporation before the other sinks of
+  rain, and condensation on cloud and rain and the seed mass of activation before the
+  other sinks of vapor. Activation is the only sink of the aerosol reservoir. A first
+  draw is limited to ``c̃``, by the factor ``\min(1, c̃ / (Δt L^1))``, which is one
+  wherever the draw fits: always for cloud evaporation and activation where the stage
+  starts from the state the rates saw, since both relax their own donor. Rain
+  evaporation relaxes the vapor deficit and not the rain, so this limit is what keeps
+  it within the rain present. Cloud and rain evaporation are likewise left out of the
+  cloud and rain budgets over `sink_limiting_timescale`, which would otherwise cap them
+  when a stage is shorter than that timescale;
+- a number sink that removes no mass, which is self-collection for rain and aggregation
+  for ice, is limited against less than the number present. Limited against the whole
+  number, it can remove nearly all of it while the mass stays ("mass without number"),
+  and the size bounds then give that mass the largest particles the scheme admits, which
+  fall fastest. The mass ``m̃`` that the stage and the limited mass sinks leave needs at
+  least ``n_{\min}`` particles: ``m̃ \, \mathbb{C}_{r,1}^3 / (π ρ_w)`` for rain, with
+  ``\mathbb{C}_{r,1}`` = `minimum_rain_slope`, and ``m̃`` times the inverse mean particle
+  mass at the tabulated lower ``λ`` bound for ice, whose mass includes the liquid
+  coating where it is tracked. With ``ñ`` what the stage and the sinks that remove number
+  with mass leave of the number, the number-only loss ``L`` is advanced in Patankar form
+  against ``b = \max(0, ñ - n_{\min})`` and becomes ``L b / (b + \max(0, Δt L - β b))``. The number
+  then approaches ``n_{\min}`` over a long stage and does not pass it for any ``Δt``,
+  and the sink is switched off where ``ñ`` is already below ``n_{\min}``. The fraction is
+  no larger than the Patankar fraction of all the explicit number sinks together, and
+  equals it where ``n_{\min} = 0``. The sinks that remove number with mass (evaporation,
+  melting, sublimation, and the riming, freezing and collection of rain) keep the
+  fraction of their mass transfer and are not floored, and nothing is added to a number
+  that is below ``n_{\min}``: the floor limits a rate and repairs no state. It is adapted
+  from [Breeze PR 1078](https://github.com/NumericalEarth/Breeze.jl/pull/1078);
+- the relaxations of number towards its size-distribution bounds and of ice number
+  towards its cap are advanced by backward Euler over the stage, towards the bounds of
+  the mass density ``q̃`` that the stage leaves: with ``ñ`` what it leaves of the number
+  and ``q̃ n_1 ≤ n ≤ q̃ n_2`` the bounds, the number ends the stage at
+  ``ñ + Δt \, (\mathrm{clamp}(ñ, q̃ n_1, q̃ n_2) - ñ) / (τ_\text{sink} + Δt)``. The
+  number is slaved to the mass by these bounds everywhere, as in P3
+  ([Morrison & Milbrandt (2015a)](@cite Morrison2015parameterization)) and in the
+  two-moment schemes of Morrison and of Seifert and Beheng. The bounds are proportional
+  to the mass, so where the stage leaves none they close on zero, and number without
+  mass decays to zero: one stage leaves ``τ_\text{sink} / (τ_\text{sink} + Δt)`` of it,
+  which is never negative. Nothing else bounds a number without mass, and number that
+  advection or an open boundary carries into air without the species would otherwise
+  accumulate there; with a steady number source ``S`` into such a cell the number
+  settles at ``S τ_\text{sink}``. The ice number density is capped at
+  `maximum_ice_number_density` as well, whatever the ice mass;
+- rime mass and volume loss is bounded by what the stage leaves of each.
+
+Under a strong-stability-preserving multirate step the stage interval is
+``Δt / C``, with ``C`` the strong-stability coefficient of the coefficient set, so
+P3 keeps every density non-negative over the whole step as long as transport does. The optional ``ρδq^{v+l}`` prognostic is also excluded: subsaturation is
 legitimately negative. Breeze does not implement a post-step "return small mass
 to vapor" cleanup, because that requires state mutation with a paired ``θ``
 correction.
 
-The advection operator is a separate matter: it is not positive-definite, so a
-stage update can return any density negative. `AtmosphereModel` therefore applies
-P3's `negative_moisture_correction` at the top of `update_state!`, before the
-rates see the state. The default `SpeciesBorrowing`:
+The advection operator is a separate matter: unless it is bounds-preserving, a
+stage update can return any density negative. Bounds-preserving advection of the P3
+masses and numbers, such as `WENO(bounds = (0, Inf))`, is required: because the number
+is slaved to the mass, a cell that advection leaves with a non-positive mass and a
+positive number loses that number, and mass carried back into it has only the number of
+the lower size bound, the largest particles the scheme admits, which fall fastest. P3's `negative_moisture_correction`
+is `nothing` by default, because a repair that overwrites the prognostics between
+stages breaks multistage time integration. Passing `SpeciesBorrowing()` applies a
+repair at the top of `update_state!`, before the rates see the state. It:
 
 - borrows along the chain
   ``ρq^{wi} \leftarrow ρq^i \leftarrow ρq^r \leftarrow ρq^{cl} \leftarrow ρq^v``,
@@ -2965,9 +3066,8 @@ rates see the state. The default `SpeciesBorrowing`:
 
 Passing `SpeciesBorrowing(vertical_borrowing = VerticalBorrowing())` additionally
 redistributes leftover vapor deficits within each column;
-`negative_moisture_correction = nothing` disables the repair, in which case the
-process rates still clamp what they read at zero but the prognostic fields keep
-their negative mass.
+without a repair, the process rates still clamp what they read at zero but the
+prognostic fields keep any negative mass that transport leaves.
 
 #### Consistency
 

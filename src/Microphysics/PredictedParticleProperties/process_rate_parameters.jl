@@ -22,7 +22,7 @@ struct NumericalFloors{FT}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct the numerical floors shared by the P3 process rates: the smallest value each
 quantity is allowed to take before it enters a division or a logarithm, so that a
@@ -329,7 +329,7 @@ struct ProcessRate{FT, VE, LF}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct process rate parameters with default values from P3 literature.
 
@@ -504,7 +504,7 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         maximum_ice_nucleation_concentration = 100e3,
         ice_nucleation_timescale = 10.0,
         ice_nucleation_coefficient = 5.0,
-        # Cooper (1986): N = c exp(b (T₀ - T)) with b = 0.304 K⁻¹
+        # Cooper (1986): Nⁱⁿᵖ = ℂⁿᵘᶜˡ₅ exp(ℂⁿᵘᶜˡ₆ (T₀ - T)) with ℂⁿᵘᶜˡ₆ = 0.304 K⁻¹
         ice_nucleation_temperature_coefficient = 0.304,
 
         # Immersion freezing

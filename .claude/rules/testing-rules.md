@@ -25,6 +25,14 @@ Pkg.test("Breeze")
 - Include both unit tests and integration tests
 - Test numerical accuracy where analytical solutions exist
 - Use minimal grid sizes to reduce CI time
+- Most CI time is compilation. Kernels are compiled for a grid's size and topology, so a second
+  size or topology in a file compiles every kernel again: reuse one grid across testsets where the
+  size is not what is being tested
+- `MultirateInfinitesimalStep` takes two to four times longer to compile than
+  `AcousticRungeKutta3`, so test it only where the time stepper is what is being tested
+- Sweeps over configurations that each compile their own model (coefficient sets, terrain
+  formulations, topologies) run one representative, and all members where
+  `BREEZE_TEST_EXHAUSTIVE=true`: use `test_sweep` and `exhaustive_tests` from `test/setup.jl`
 
 ## Debugging
 
@@ -36,4 +44,17 @@ Pkg.test("Breeze")
 
 - Ensure all explicit imports are correct (tests check this automatically)
 - Always add tests for new functionality
-- Make sure test files are actually included / discoverable by `runtests.jl`
+- Every `test/*.jl` file is discovered automatically as a test. Helper files must be removed from
+  the test suite in `test/runtests.jl`, as `setup` is
+- `reactant/` tests run only with `--check-bounds=auto` on Julia older than 1.14
+
+## Distributed (MPI) Tests
+
+Multi-rank tests use a driver/worker split, following Oceananigans.jl's `test/distributed`:
+
+- `test/distributed/<name>.jl` is a normal ParallelTestRunner test (a *driver*), run serially. It
+  launches `mpiexec -n N julia ... test/mpi/<name>.jl <args>` and checks the exit status and a
+  sentinel line.
+- `test/mpi/<name>.jl` is the *worker*, run in lockstep on every rank. `test/mpi/` is excluded from
+  autodiscovery in `test/runtests.jl`. Workers can be run stand-alone:
+  `mpiexec -n 4 julia --project=test test/mpi/acoustic_wave.jl xy`.

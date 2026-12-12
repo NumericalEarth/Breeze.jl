@@ -41,7 +41,8 @@ For static energy, ``χ = s``, the source encodes the pressure work.
 strategies:
 
 - [`SplitExplicitTimeDiscretization`](@ref Breeze.CompressibleEquations.SplitExplicitTimeDiscretization):
-  Wicker–Skamarock RK3 outer integration with an inner acoustic substep loop. The outer step
+  A multistage outer integration with an inner acoustic substep loop: Wicker–Skamarock RK3
+  by default, or a multirate infinitesimal step. The outer step
   is bounded by the **advective** CFL (``Δt \sim Δx / U``); the inner substep is bounded by the
   **horizontal acoustic** CFL (``Δτ \sim Δx / c_s``). This is the recommended choice and the
   rest of this page describes its design.
@@ -49,6 +50,11 @@ strategies:
 - [`ExplicitTimeStepping`](@ref Breeze.CompressibleEquations.ExplicitTimeStepping): All
   tendencies (advection, pressure gradient, buoyancy) computed together. The time step is
   bounded by the full 3-D acoustic CFL ``Δt < \min(Δx, Δy, Δz)/c_s``.
+
+Both time steppers accept a round-off treatment for their stage updates, for example
+`timestepper_kwargs = (; rounding = StochasticRounding())`, which removes the bias that
+round-to-nearest introduces for slow tendencies in `Float32`; see
+[Round-off in reduced precision](@ref round-off-section).
 
 ## Split-explicit time integration
 
@@ -73,6 +79,16 @@ vertical momentum. `HydrostaticSphericalCoriolis()` omits that coupling. This ch
 independent of whether the dynamics evolve prognostic vertical momentum: nonhydrostatic
 models may still use the traditional approximation when the benchmark or forcing assumes it.
 
+Each panel of a Yin-Yang grid steps all of its cells with its own fluxes and interpolates its halos
+from the other panel, so the two panels disagree on the flux through the curve that divides the
+sphere between them, and the total content of every density drifts. `add_conservation_fixer!(simulation)`
+adds the callback that removes that spurious mass, evaluated from the model's own fluxes, from the
+tendencies of every stage, and from the state the acoustic loop leaves after the third stage of
+`AcousticRungeKutta3`. Each density loses its own spurious mass in proportion to its positive part,
+which keeps it non-negative and keeps a uniform mixing ratio uniform. Momentum is not corrected, so
+the fixer conserves momentum and changes the velocity by the inverse of the factor by which it
+changes the dry density, which differs from one by the relative spurious mass of a stage.
+
 ### Slow/fast decomposition and linearization point
 
 Let ``U = (ρ, ρ\boldsymbol{u}, ρθ, ρq^t, …)`` be the prognostic state vector. The right-hand
@@ -82,8 +98,8 @@ side is decomposed into
 ∂_t U = G^{\text{slow}}(U) + G^{\text{fast}}(U; U^L) ,
 ```
 
-where the **slow operator** ``G^{\text{slow}}`` is evaluated once per outer RK stage from the
-current RK predictor state and held fixed during that stage's substep loop. It contains
+where the **slow operator** ``G^{\text{slow}}`` is evaluated once per outer stage from the
+current stage-entry state and held fixed during that stage's substep loop. It contains
 advective flux divergences, Coriolis and other body forces, subgrid stresses, microphysics,
 radiation, and boundary flux tendencies. The ordinary momentum-tendency kernels run in a
 mode that excludes pressure-gradient and buoyancy forces; those forces are reintroduced in
@@ -91,24 +107,224 @@ the acoustic substep loop as a stage-entry background contribution plus a linear
 perturbation contribution.
 
 The **fast operator** ``G^{\text{fast}}`` is the linearization of the acoustic and buoyancy
-dynamics about the **RK stage-entry state** ``U^L``. The cached background fields are
-refreshed before every RK stage:
+dynamics about a **linearization state** ``U^L``, whose background fields are cached:
 
 ```math
-ρ^L, \quad (ρθ)^L, \quad p^L, \quad
-Π^L = (p^L / p^{st})^κ, \quad θ^L = (ρθ)^L/ρ^L, \quad γ^m R^m\big|_L .
+ρ^L, \quad (ρθ)^L, \quad p^L, \quad θ^L = (ρθ)^L/ρ^L, \quad C^L .
 ```
 
-The outer-step-start state ``U^n`` is also stored. Stages 2 and 3 initialize perturbations
-with the rewind term ``U^n - U^L`` so that the full state at the beginning of every
-substep loop is still ``U^n`` while the linearized coefficients come from the current RK
-predictor. This is Breeze's current stage-rewind formulation for preserving the
-Wicker-Skamarock RK3 invariant. It should not be read as identical to every production
+When the cache is refreshed depends on the outer scheme. [`AcousticRungeKutta3`](@ref) refreshes
+it before every stage, so ``U^L`` is the stage-entry state. [`MultirateInfinitesimalStep`](@ref),
+the default, linearizes once per outer step: the coefficients ``θ^L`` and ``C^L`` are those of the
+outer-step-start state ``U^n`` for every stage, so that all stages share one fast operator, while
+the stage-entry pressure gradient and buoyancy are still evaluated at each stage's entry state.
+The part of that stage-entry force which the frozen operator does not carry is slow, and is
+recombined across stages with the other slow tendencies. (`relinearize_stages = true` refreshes
+the cache every stage under a multirate infinitesimal step as well, at first-order accuracy for
+a non-diagonal tableau.)
+
+``C^L`` is the slope ``∂p/∂(ρθ)`` of the compressible core's equation of state at ``U^L``, at
+fixed dry density and composition. With ``p = ρ R^m T`` and the temperature inverted from
+``c^p_m T = \hat{c}^p Π θ^{li} + H^c``, where ``Π = (p / p^{st})^{\hat κ}`` with the formulation's
+Exner exponent ``\hat κ``, ``\hat{c}^p`` is the vapor-equivalent heat capacity and
+``H^c = ℒ^l_0 q^l + ℒ^i_0 q^i`` the condensate latent energy, the slope is the dry-air
+``γ p / (ρθ)`` with an effective heat-capacity ratio ``γ^e``:
+
+```math
+C^L = \frac{γ^e p^L}{(ρθ)^L} , \qquad
+\frac{1}{γ^e} = 1 - \hat κ + \frac{H^c}{\hat{c}^p Π θ} ,
+```
+
+where ``\hat{c}^p Π θ = c^p_m T - H^c``. This is the slope at the root that an iterating
+`temperature_solver` converges to. With `temperature_solver = nothing`, the core closes with the
+non-iterated inversion ``T = \tilde{T} + \hat γ H^c / c^p_m`` instead, where ``\tilde{T}`` is the
+condensate-free root and ``\hat γ = 1 / (1 - \hat κ)``, so that the latent shift is the heating at
+fixed density. Its slope has ``γ^e = \hat γ (1 - \hat γ H^c / (c^p_m T))``.
+The implementation evaluates ``C^L = ρ R^m θ ∂T/∂θ / (ρθ)^L`` by propagating the temperature
+sensitivity through the selected inversion's actual iterations. Thus zero iterations agree with
+`nothing`, and a solve stopped before convergence uses the slope of its returned temperature.
+Without condensate all give ``γ^e = 1 / (1 - \hat κ)``, which is
+``γ^m = c^p_m / c^v_m`` with the vapor-equivalent exponent and ``γ^d`` with the dry one; condensate
+lowers it. In dry air ``C^L = γ^d R^d (p^L / p^{st})^{κ^d}``.
+
+The substep loop also moves the dry density and holds the water densities fixed. The water and
+tracer tendencies are built either between stages or after each stage's own loop
+(`post_loop_scalar_tendencies` in `timestepper_kwargs`). Built between stages, they advect the
+water with the preceding loop's mean velocity (the outer-step-start velocity in stage 1;
+[#1089](https://github.com/NumericalEarth/Breeze.jl/issues/1089)), so the water follows the
+loop-mean compression of the air, one stage late, but not the acoustic oscillation within a loop.
+Because the preceding loop's mean differs from the one continuity applies, a uniform mass fraction
+does not stay uniform. Built after each stage's own loop, from its mean mass flux, as WRF and MPAS
+do, their fluxes are exactly ``q / (1 - q)`` times the dry-mass flux the stage applied, and a
+uniform mass fraction stays uniform to round-off. This is the default of
+[`MultirateInfinitesimalStep`](@ref); [`AcousticRungeKutta3`](@ref) builds them between stages
+unless `post_loop_scalar_tendencies = true`. Under
+a multirate infinitesimal step the whole post-loop tendency, advection included, is recombined
+across stages with the tableau like any other slow tendency. Leaving the advective part at weight
+one from the current stage would keep the fluxes paired with continuity's, but it integrates
+advection with a first-order, anti-diffusive method that amplifies scalars at every Courant
+number. Recombined, the tendencies of earlier stages carry the mass fluxes ``F_j`` of those stages'
+loops, while stage ``i`` moves the dry air with ``d_i F_i``. Each stage therefore transports the
+water and the tracers with the mass flux ``F_j + R_j``,
+``R_j = \sum_{k \le j} W_{jk} F_k``, ``W = β^{-1} \mathrm{diag}(d) - I``, for which the recombined
+fluxes carry the stage's own: ``\sum_j β_{ij} (F_j + R_j) = d_i F_i``. With it the stage applies
+exactly its own mass flux to a uniform mass fraction, which stays uniform to round-off with every
+coefficient set. ``F_j + R_j`` is the slow mass flux that the stages would recombine into the dry
+air's own, and one reconstruction of the scalar carries both parts, so the scalars keep the order
+of accuracy of the slow method where the mass flux changes during a step. The correction is
+recombined with the rest of the tendency, so a strong-stability-preserving coefficient set still
+advances the scalars by convex combinations of forward-Euler steps of their own advection
+operator. Under adaptive implicit vertical advection the implicit remainder
+forms the mass fraction it transports with the density the loop has compressed the cell to,
+for the same reason.
+
+The pressure that the loop integrates changes with the water densities over a stage, through
+their stage forcing and the dilution it is paired with. Built after the loop, a stage's water
+tendencies are not in hand when its loop starts. The loop is given the forcing with the tendencies
+that the stage before built in place of the stage's own (in the first stage, those of the last
+stage of the step before): the same transport, of the mass fractions one stage earlier. What the
+loop's pressure missed of the change of the water over the stage reaches the next stage with the
+state it starts from. Without this the loop would see the water one stage late, which amplifies
+the vertical velocity where a sharp vapor gradient is advected
+([#1093](https://github.com/NumericalEarth/Breeze.jl/issues/1093)) and makes a multirate
+infinitesimal step first-order accurate.
+
+The loop linearizes at
+fixed composition. This is exact for the slow, loop-mean compression, where it keeps the loop
+consistent with the re-diagnosed pressure in balanced flow, and it gives the moist adiabatic
+compressibility. For the oscillation itself the re-diagnosed state is closer to fixed water
+densities, against which ``C^L`` is stiffer by ``ρ^v R^v / (ρ^d R^d)`` in ``c^2``, about 3% for
+20 g/kg of vapor.
+
+At fixed composition and ``ρθ``, the pressure depends on the dry density only through the
+condensate latent energy:
+
+```math
+\frac{∂p}{∂ρ^d} = C^L θ^L \frac{H^c}{c^p_m T - H^c}
+```
+
+at the converged root. Without condensate this vanishes for every inversion, so
+``p' = C^L (ρθ)'`` is the complete linearization. In cloud the loop omits it; for 5 g/kg of cloud
+liquid it is about 5% of ``C^L θ^L``.
+
+Where the microphysics adjusts the partition of its moisture density to saturation, as
+saturation adjustment does in cloud, the pressure that the core re-diagnoses is that of the
+adjusted partition: the vapor density is the saturation one, ``ρ^{v+}(T)``, and the cloud
+condensate takes up the rest of the moisture density, a fraction ``λ(T)`` of it as liquid.
+Warming evaporates condensate, which takes up most of the heat. The loop linearizes that
+pressure there. Let ``\bar{C}^L`` be the slope above, at the held partition, and ``Λ^x`` the
+thermodynamic density that a unit of phase ``x`` holds at fixed pressure,
+``∂p/∂ρ^x = - \bar{C}^L Λ^x``, with ``Λ^c = λ Λ^l + (1 - λ) Λ^i`` that of the cloud condensate.
+A change at the held temperature puts the moisture into the cloud condensate; the temperature
+then moves, and with it the partition. With ``s^v = \mathrm{d}ρ^{v+}/\mathrm{d}T`` and ``ρ^c`` the
+cloud condensate density, eliminating the temperature between the two and
+``p = (ρ^d R^d + ρ^v R^v) T`` gives the slope at fixed densities,
+
+```math
+\frac{∂p}{∂(ρθ)} = ζ \, \bar{C}^L , \qquad
+ζ = \frac{1}{1 + \bar{C}^L σ} , \qquad
+σ = \frac{(Λ^v - Λ^c) \, s^v + (Λ^l - Λ^i) \, ρ^c \, \mathrm{d}λ/\mathrm{d}T}{ρ R^m + R^v T s^v} ,
+```
+
+and, at fixed ``ρθ`` and mixing ratios,
+
+```math
+\frac{∂p}{∂ρ^d} = ζ \, \bar{C}^L \left( Λ^H + E \right) , \qquad
+Λ^H = θ^L \frac{H^c}{c^p_m T - H^c} , \qquad
+E = (Λ^v - Λ^c) \frac{ρ^v}{ρ^d} + R^d T σ .
+```
+
+``ζ`` is about 0.4 at 290 K: at fixed densities the adjusted pressure responds to the
+thermodynamic density at less than half the rate of a held partition, and a unit of dry air
+adds the rest of its partial pressure, so that ``E`` is about as large as ``θ``. The loop's own
+flux compresses the air at fixed ``θ`` and mixing ratios, and along that path the adjusted
+pressure follows the moist adiabat. There the loop's coefficient is the slope along its flux,
+
+```math
+C^L = ζ \, \bar{C}^L \left( 1 + \frac{E}{θ^L + Λ^H} \right) ,
+```
+
+which is 10 to 15% below ``\bar{C}^L``, the ratio of the equilibrium to the frozen sound speed
+squared. A loop that linearized at the held partition would be that much stiffer than the
+pressure which the next stage re-diagnoses, and grid-scale modes in saturated air would grow at
+large time steps without divergence damping
+([#1086](https://github.com/NumericalEarth/Breeze.jl/issues/1086)). What does not follow the
+loop's flux, the state a stage starts from and its slow tendencies, enters the loop's pressure
+with the slopes above, in units of ``C^L``. ``s^v`` and ``\mathrm{d}λ/\mathrm{d}T`` are centered
+differences of the saturation vapor density and liquid fraction that the adjustment itself
+uses, so they follow the selected saturation vapor pressure and phase equilibrium.
+
+The momentum is the dry-mass momentum ``ρ^d \boldsymbol{u}``, and the compressible core applies
+the full pressure gradient and gravity ``-∇p - g ρ \hat{\boldsymbol{z}}`` to it. Its acoustic
+inertia is therefore ``ρ^d`` rather than ``ρ``. Thus the sound speed is ``\sqrt{γ^e p / ρ^d}``. In
+unsaturated air ``γ^e = γ^m`` with the vapor-equivalent exponent, so the sound speed exceeds the
+mixture value ``\sqrt{γ^m R^m T}`` by the factor ``\sqrt{ρ / ρ^d}``, about 1% for 20 g/kg of
+vapor. With the dry exponent, ``γ^e = γ^d``; it exceeds ``γ^m`` by a further 0.2% at 20 g/kg
+because that formulation's adiabat uses ``κ^d``. In unsaturated air ``C^L`` gives the substep loop
+the same speed as the stage-entry pressure gradient and
+[`ExplicitTimeStepping`](@ref Breeze.CompressibleEquations.ExplicitTimeStepping), which both use
+the exact equation of state. In cloud they differ: the loop omits ``∂p/∂ρ^d``, which lowers its
+``c^2`` by the fraction ``H^c / (c^p_m T - H^c)``, and holds the composition fixed. Where
+saturation adjustment re-equilibrates the condensate at every stage, the loop has the sound speed
+along the moist adiabat, as the pressure that the adjustment re-diagnoses does. Weighting the pressure
+gradient and gravity by ``ρ^d / ρ``, as WRF-ARW does, would give ``c^2 = γ^e R^m T`` with the same
+``C^L``, which is ``γ^m R^m T`` in unsaturated air with the vapor-equivalent exponent
+([#1210](https://github.com/NumericalEarth/Breeze.jl/issues/1210)).
+
+Only the substep loop linearizes the equation of state:
+[`ExplicitTimeStepping`](@ref Breeze.CompressibleEquations.ExplicitTimeStepping) diagnoses the full
+pressure from it every stage, and anelastic dynamics hold the thermodynamic pressure at the
+reference state.
+
+Saturation adjustment also evaluates its residual with the selected temperature inversion.
+This keeps the adjusted vapor and condensate in equilibrium at the temperature that the
+dynamics diagnose, including with non-iterated or stopped temperature solves. Any error of the
+inversion therefore moves into the condensate. The non-iterated inversion overshoots the root by
+about ``\hat κ (\hat γ H^c / c^p_m)^2 / (2 \tilde{T})``, a few tenths of a kelvin for 5 g/kg of cloud
+liquid, which leaves about 1% less condensate than the converged equilibrium. One Newton step
+removes nearly all of it.
+
+The outer-step-start state ``U^n`` is also stored. A stage whose start state ``U^0`` differs from
+its entry state initializes the perturbations with the rewind term ``U^0 - U^L_{\text{entry}}``,
+so that the full state at the beginning of its substep loop is ``U^0``. Under Wicker–Skamarock RK3
+every stage starts from ``U^0 = U^n``, which is Breeze's stage-rewind formulation for preserving
+the Wicker–Skamarock invariant; under a multirate infinitesimal step stage ``i`` starts from
+``U^0 = U^n + \sum_j α_{ij} (Y_j - U^n)``, a combination of the earlier stage results ``Y_j``. It should not be read as identical to every production
 small-step implementation: for example, MPAS-Atmosphere stores stage-state increments
 with different bookkeeping rather than literally initializing these Breeze perturbation
 fields to ``U^n - U^L``.
 
-### Outer scheme: Wicker–Skamarock RK3
+### Outer schemes
+
+The default outer scheme for [`SplitExplicitTimeDiscretization`](@ref) is Wicker–Skamarock RK3,
+[`AcousticRungeKutta3`](@ref). Select [`MultirateInfinitesimalStep`](@ref), with its default
+`:ConvexLinearMIS6` coefficients, with `timestepper = :MultirateInfinitesimalStep`.
+
+A multirate infinitesimal step
+([Wensch et al. 2009](@cite WenschKnothGalant2009); [Knoth and Wensch 2014](@cite KnothWensch2014))
+with ``s`` stages and coefficients ``α``, ``β``, ``γ`` integrates, in stage ``i``,
+
+```math
+∂_τ V = G^{\text{fast}}(V) + \frac{1}{d_i} \left [ \sum_{j \le i} β_{ij} \, G^{\text{slow}}(Y_{j-1})
+        + \sum_{j < i} γ_{ij} \frac{Y_j - U^n}{Δt} \right ] , \qquad
+V(0) = U^n + \sum_{j < i} α_{ij} (Y_j - U^n) ,
+```
+
+over the interval ``d_i Δt``, with ``d_i = \sum_j β_{ij}``, ``Y_0 = U^n``, and sets ``Y_i`` to the
+result; ``U^{n+1} = Y_s``. The acoustic substep loop is the integrator of each stage. The default
+`:ConvexLinearMIS6` set has six stages and a diagonal ``β``; `:SSPMIS43`, `:MIS4a`, `:TVDMISB`, `:WickerSkamarock3`
+and others are also available
+(see [`MultirateInfinitesimalStep`](@ref)). Wicker–Skamarock RK3 is the special case
+``α = γ = 0``, ``β = \mathrm{diag}(1/3, 1/2, 1)``.
+
+A substep advances the horizontal momentum with the old pressure and then the pressure with the
+new momentum, which leaves the momentum half a substep behind the pressure. Stages that start from
+or are forced with the increments of earlier stages (``α ≠ 0`` or ``γ ≠ 0``) cannot tolerate that
+skew: it amplifies the acoustic modes. Their first substep therefore advances the horizontal
+momentum over ``Δτ / 2`` and the stage closes with another ``Δτ / 2``, so that each stage is a
+sequence of symmetric substeps (momentum over ``Δτ / 2``, pressure over ``Δτ``, momentum over
+``Δτ / 2``). The stages of Wicker–Skamarock RK3 all start from ``U^n`` and keep the plain
+forward–backward substeps.
 
 The [`AcousticRungeKutta3`](@ref) time stepper is the three-stage Wicker–Skamarock RK3
 ([Wicker and Skamarock 2002](@cite WickerSkamarock2002)) with stage fractions
@@ -127,24 +343,26 @@ previous-stage state. The acoustic substep loop is invoked inside ``R(\cdot)`` t
 perturbations about the current stage-entry state, initialized with the rewind term
 described above.
 
-The acoustic substep size is **constant** across all stages,
+With either outer scheme, a stage covers a fraction ``β_k`` of the outer step (``β_k = d_k``
+for a multirate infinitesimal step). By default
+([`ProportionalSubsteps`](@ref Breeze.CompressibleEquations.ProportionalSubsteps)) each stage
+tiles its own interval exactly, with
 
 ```math
-Δτ = Δt / N ,
+N_τ = \max(\lceil β_k N \rceil, \, 1) , \qquad Δτ = β_k Δt / N_τ ,
 ```
 
-while the substep count varies by stage:
-
-```math
-N_τ = \max(\mathrm{round}(β_k N), \, 1) ,
-```
-
-so the canonical Wicker–Skamarock distribution is ``N/3, N/2, N`` substeps in stages 1, 2, 3
-respectively. This keeps the acoustic CFL number identical at every stage. The substep
-distribution is selectable via the `substep_distribution` keyword
-([`AcousticSubstepDistribution`](@ref Breeze.CompressibleEquations.AcousticSubstepDistribution));
-[`MonolithicFirstStage`](@ref Breeze.CompressibleEquations.MonolithicFirstStage) is also
-available as an alternative that collapses stage 1 to a single substep of size ``Δt/3``.
+substeps for a fixed full-step count ``N``, so ``Δτ`` can differ slightly between stages. With
+the adaptive default `substeps = nothing`, ``N_τ`` is instead the acoustic-CFL count for the
+stage interval ``β_k Δt``, and a stage covering more than half of the outer step takes at
+least two substeps. The distribution is selectable via the `substep_distribution` keyword
+([`AcousticSubstepDistribution`](@ref Breeze.CompressibleEquations.AcousticSubstepDistribution)).
+[`ConstantSubstepSize`](@ref Breeze.CompressibleEquations.ConstantSubstepSize) shares one substep
+size ``Δτ = Δt / N`` between all stages, with ``N`` rounded up to a multiple of 6 and
+``N_τ = \max(\mathrm{round}(β_k N), 1)``: the canonical Wicker–Skamarock distribution of
+``N/3, N/2, N`` substeps in stages 1, 2, 3.
+[`MonolithicFirstStage`](@ref Breeze.CompressibleEquations.MonolithicFirstStage) is the same
+except that it collapses stage 1 to a single substep of size ``Δt/3``.
 
 ### Linearized perturbation equations
 
@@ -162,13 +380,14 @@ inside the substep loop is
 \end{aligned}
 ```
 
-Each ``G^s`` is the slow tendency for that variable, held constant across the ``N_τ``
-substeps of a given RK stage. For vertical momentum, ``G^s_{ρw}`` is assembled by adding the
+Each ``G^s`` is the slow tendency for that variable (under a multirate infinitesimal step, the
+stage's combination of slow tendencies and increments), held constant across the ``N_τ``
+substeps of a given stage. For vertical momentum, ``G^s_{ρw}`` is assembled by adding the
 stage-entry vertical pressure-gradient and buoyancy imbalance,
-``-∂_z(p^L - p_r) - g(ρ^L - ρ_r)``, to the slow non-pressure tendency. The acoustic
-linearized pressure coefficient
-``C^L = γ^m R^m\big|_L Π^L`` and the temperature-flux factor ``θ^L`` are cached for the
-stage, which is what makes each stage's substep system linear.
+``-∂_z(p^L - p_r) - g(ρ^L - ρ_r)``, to the slow non-pressure tendency. The linearized pressure
+coefficient ``C^L`` and the temperature-flux factor ``θ^L`` are cached (for the stage under
+Wicker–Skamarock RK3, for the outer step under a multirate infinitesimal step), which is
+what makes each stage's substep system linear.
 
 ### Terrain-following fast acoustic system
 
@@ -378,7 +597,7 @@ The horizontal divergence in the mass and ``ρθ`` equations is taken from the j
 horizontal momenta ``(ρu)'_{τ+Δτ}, (ρv)'_{τ+Δτ}`` (forward–backward coupling). Substituting
 the discrete updates of ``ρ'`` and ``(ρθ)'`` into the vertical-momentum equation yields a
 tridiagonal Schur system at z-faces, with diagonals proportional to
-``ω^2 Δτ^2`` and the local ``C^L = γ R^m Π^L`` and ``g`` coefficients. Importantly, the
+``ω^2 Δτ^2`` and the local ``C^L`` and ``g`` coefficients. Importantly, the
 pressure perturbation is ``p' = C^L (ρθ)'`` at cell centers, so the discrete pressure
 gradient is the gradient of this product, not ``C^L`` interpolated to a face times
 ``∂(ρθ)'``. After the tridiag is solved the perturbations of ``ρ'`` and ``(ρθ)'`` are
@@ -391,6 +610,18 @@ floating-point noise through the non-normal substep operator (see
 A fully implicit backward Euler scheme is obtained with ``ω = 1`` and offers the most dissipation.
 The default ``ω = 0.65`` adds modest dissipation; the dimensionless parameter ``ε = 2ω - 1 = 0.3`` quantifies the deviation from centered.
 
+### Lateral boundary conditions
+
+Each substep zeros normal momentum perturbations on bounded lateral faces, including prescribed-flow
+faces. Prescribed momentum is carried by the stage-entry state, with BCs reapplied after stage recovery.
+This deliberately replaces west/south open-face updates, matching east/north.
+
+At active `NormalFlowBoundaryCondition` sides, the outermost ``ρ'`` and ``(ρθ)'`` cells relax
+toward prescribed scalar values each substep, controlled by `open_boundary_relaxation`.
+With moisture, the loop's ``(ρθ)'`` also holds the moisture's part of the pressure, which the end
+of the stage takes off every cell. The target of the relaxation holds the same content, evaluated
+after each substep, so that the boundary cell relaxes toward the prescribed ``ρθ`` itself.
+
 ### Recovery
 
 After ``N_τ`` substeps, the full prognostic state is recovered by addition:
@@ -401,8 +632,8 @@ After ``N_τ`` substeps, the full prognostic state is recovered by addition:
 
 There is no Exner-to-``ρθ`` conversion and no convex blend, because the perturbation system
 already advances the same prognostic variables as the outer scheme. The slow tendencies
-``G^s`` are applied through the substep loop, so the WS-RK3 stage update
-``U^{(k)} = U^n + β_k Δt R(U^{(k-1)})`` falls out of the same loop.
+``G^s`` are applied through the substep loop, so the stage update of the outer scheme (for
+WS-RK3, ``U^{(k)} = U^n + β_k Δt R(U^{(k-1)})``) falls out of the same loop.
 
 ## [Klemp divergence damping](@id klemp-damping)
 
@@ -555,12 +786,12 @@ split-explicit acoustic loop can dominate the cost. In the same RICO harness the
 run failed at ``\mathrm{CFL} = 1.4`` and completed at ``\mathrm{CFL} = 0.7``. Benchmark
 both the accepted ``Δt`` and the acoustic substep count ``N`` when comparing formulations.
 
-The default `substeps = nothing` adaptively chooses ``N`` from the horizontal acoustic CFL
-each step:
+The default `substeps = nothing` adaptively chooses the substep count of each stage from the
+horizontal acoustic CFL of its interval ``β_k Δt``:
 
 ```math
-N \approx
-\left\lceil \frac{Δt \, c^{ac}}{ν \, Δx_\min} \right\rceil ,
+N_τ \approx
+\left\lceil \frac{β_k Δt \, c^{ac}}{ν \, Δx_\min} \right\rceil ,
 ```
 
 with ``c^{ac} = \sqrt{γ^d R^d T_r}`` evaluated at a nominal reference temperature ``T_r = 300\,``K and
@@ -568,7 +799,8 @@ with ``c^{ac} = \sqrt{γ^d R^d T_r}`` evaluated at a nominal reference temperatu
 conventional safety factor of ``2``). Lower ``ν`` produces more substeps and a shorter
 ``Δτ``; raise it (closer to the linear stability bound of ``1``) only after verifying that
 the resulting acoustic noise level remains acceptable. The setting is ignored when
-`substeps` is given an explicit integer, which pins ``Δτ = Δt / N`` for reproducibility.
+`substeps` is given an explicit integer ``N``, which pins the substep counts
+(``\lceil β_k N \rceil`` per stage by default) for reproducibility.
 
 ## Defaults and verification
 

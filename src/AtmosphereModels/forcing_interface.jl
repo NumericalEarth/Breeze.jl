@@ -6,7 +6,8 @@
 
 """
     materialize_atmosphere_model_boundary_conditions(boundary_conditions, grid, formulation,
-                                                    dynamics, microphysics, thermodynamic_constants)
+                                                    dynamics, microphysics, thermodynamic_constants,
+                                                    closure = nothing)
 
 Regularize boundary conditions for an `AtmosphereModel`. This function is extended
 by the `BoundaryConditions` module to provide atmosphere-specific boundary condition handling.
@@ -27,6 +28,9 @@ materialization time.
 
 The `microphysics` argument specifies the microphysics scheme used to compute moisture
 fractions for mixture heat capacity and virtual potential temperature calculations.
+
+The turbulence `closure` sets the gustiness that bulk fluxes constructed without one take:
+the subgrid turbulent kinetic energy under a `TKEBasedTurbulenceClosure`, a constant otherwise.
 
 Nothing about the model state is captured here: surface fluxes read the pressure, density,
 temperature and moisture they need from the model field tuple at evaluation time.
@@ -53,13 +57,14 @@ Materialize a forcing for an `AtmosphereModel` field. This function is extended
 by the `Forcings` module to handle atmosphere-specific forcing types like subsidence
 and geostrophic forcings.
 
-The `context` argument provides additional information needed for materialization,
-such as grid, reference state, and thermodynamic constants.
+The `context` argument is a `NamedTuple` of what forcings may need at materialization time:
+the Coriolis parameter, the coupling and total densities, the dynamics pressure, the
+thermodynamic constants, and the specific fields keyed by name.
 """
 function materialize_atmosphere_model_forcing end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute any fields or quantities needed by a forcing before it is applied.
 This function is extended by the `Forcings` module for forcing types that
@@ -68,7 +73,7 @@ require pre-computation (e.g., `SubsidenceForcing` which computes horizontal ave
 compute_forcing!(forcing) = nothing # Fallback - do nothing
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `true` if `forcing` produces a density-weighted tendency `F_{ρϕ}` directly
 (i.e., already includes the multiplication by `ρ`).
