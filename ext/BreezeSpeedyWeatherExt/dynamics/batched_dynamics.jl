@@ -180,24 +180,33 @@ end
 end
 
 # `_add_spectral_tendencies!` with the derivatives of the batched transform, and the flux divergences
-# of the transported densities: θ is the potential temperature of the pressure-gradient force
-@kernel function _add_batched_spectral_tendencies!(Gpˢ, Gρχ, Gu, Gv, Gρq, grid, u, v, θ, D, f, coslat⁻¹, cᵖᵈ, g)
+# of the transported densities: θ is the potential temperature of the pressure-gradient force. Pointwise,
+# over (column, level), so that the launch fills the device; the surface pressure, a sum over the levels
+# of a column, is `_add_batched_surface_pressure_tendency!`
+@kernel function _add_batched_spectral_tendencies!(Gρχ, Gu, Gv, Gρq, grid, u, v, θ, D, f, coslat⁻¹, cᵖᵈ)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    @inbounds begin
+        c⁻¹ = coslat⁻¹[i, 1]
+        ζᵃ = D[i, k] + f[i, 1]
+        cᵖθ = cᵖᵈ * θ[i, j, k]
+        Gρχ[i, j, k] -= D[i, 2Nz + k] / flux_divergence_depth(i, j, k, grid)
+        Gu[i, j, k] += ζᵃ * v[i, j, k] - D[i, 3Nz + k] * c⁻¹ - cᵖθ * (D[i, 5Nz + k] * c⁻¹)
+        Gv[i, j, k] += - ζᵃ * u[i, j, k] - D[i, 4Nz + k] * c⁻¹ - cᵖθ * (D[i, 6Nz + k] * c⁻¹)
+        subtract_water_flux_divergences!(Gρq, i, j, k, D, 7Nz + k, Nz, Δzᶜᶜᶜ(i, j, k, grid))
+    end
+end
+
+@kernel function _add_batched_surface_pressure_tendency!(Gpˢ, grid, D, g)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
     ΣD = zero(grid)
     @inbounds begin
-        c⁻¹ = coslat⁻¹[i, 1]
         for k in 1:Nz
             ΣD += D[i, Nz + k]
-            ζᵃ = D[i, k] + f[i, 1]
-            cᵖθ = cᵖᵈ * θ[i, j, k]
-            Gρχ[i, j, k] -= D[i, 2Nz + k] / flux_divergence_depth(i, j, k, grid)
-            Gu[i, j, k] += ζᵃ * v[i, j, k] - D[i, 3Nz + k] * c⁻¹ - cᵖθ * (D[i, 5Nz + k] * c⁻¹)
-            Gv[i, j, k] += - ζᵃ * u[i, j, k] - D[i, 4Nz + k] * c⁻¹ - cᵖθ * (D[i, 6Nz + k] * c⁻¹)
-            subtract_water_flux_divergences!(Gρq, i, j, k, D, 7Nz + k, Nz, Δzᶜᶜᶜ(i, j, k, grid))
         end
-
         Gpˢ[i, j, 1] = - g * ΣD
     end
 end
@@ -221,9 +230,10 @@ function add_batched_spectral_tendencies!(model, T, θ)
     nscalars = length(Gρq)
     Nz = size(grid, 3)
 
-    launch!(grid.architecture, grid, :xy, _add_batched_spectral_tendencies!,
-            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, Gρq[first_transport_group(nscalars)], grid, u, v, θ, T.scratch.derivatives,
-            op.coriolis_parameter, T.coslat⁻¹, cᵖᵈ, g)
+    launch!(grid.architecture, grid, :xy, _add_batched_surface_pressure_tendency!, Gⁿ.pˢ, grid, T.scratch.derivatives, g)
+    launch!(grid.architecture, grid, :xyz, _add_batched_spectral_tendencies!,
+            Gρχ, Gⁿ.u, Gⁿ.v, Gρq[first_transport_group(nscalars)], grid, u, v, θ, T.scratch.derivatives,
+            op.coriolis_parameter, T.coslat⁻¹, cᵖᵈ)
     for group in next_transport_groups(nscalars)
         launch!(grid.architecture, grid, :xyz, _subtract_transported_flux_divergences!, Gρq[group], grid,
                 T.scratch.derivatives, (6 + first(group)) * Nz)
