@@ -161,6 +161,9 @@ const TEST_GROUPS = Dict(
     "4" => [
         "held_suarez_forcing",
         "hydrostatic_baroclinic_wave",
+        "hydrostatic_closure_budgets",
+        "hydrostatic_closure_column_equivalence",
+        "hydrostatic_closure_restart",
         "hydrostatic_dynamics",
         "hydrostatic_energy_flux",
         "hydrostatic_energy_ledger",
