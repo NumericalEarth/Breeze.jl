@@ -8,6 +8,7 @@ using Oceananigans.Utils: sum_of_velocities
 @inline ∂ⱼ_𝒯₂ⱼ(i, j, k, grid, args...) = zero(grid)
 @inline ∂ⱼ_𝒯₃ⱼ(i, j, k, grid, args...) = zero(grid)
 @inline div_ρUc(i, j, k, grid, args...) = zero(grid)
+@inline div_xy_ρUc(i, j, k, grid, args...) = zero(grid)
 @inline c_div_ρU(i, j, k, grid, args...) = zero(grid)
 
 # Split-explicit substepping zeros the vertical PGF and buoyancy from the explicit
@@ -27,20 +28,21 @@ Similar to Oceananigans' `∇_dot_qᶜ` signature with the additional density fa
 Oceananigans `qᶜ` is the kinematic tracer flux.
 """
 @inline ∇_dot_Jᶜ(i, j, k, grid, args...) = zero(grid)
+@inline ∇ʰ_dot_Jᶜ(i, j, k, grid, args...) = zero(grid)
 
 #####
 ##### Buoyancy force interpolation and products
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Interpolate buoyancy force to z-face location.
 """
 @inline buoyancy_forceᶜᶜᶠ(i, j, k, grid, args...) = ℑzᵃᵃᶠ(i, j, k, grid, buoyancy_forceᶜᶜᶜ, args...)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the product of vertical velocity and buoyancy force at z-face location.
 Used for the buoyancy flux term in the energy equation.
@@ -147,13 +149,43 @@ end
                                  clock,
                                  model_fields)
 
+    ρ_field = total_density(dynamics)  # total ρ: water/tracer mass-fraction advection & diffusion
+    closure_buoyancy = AtmosphereModelBuoyancy(dynamics, formulation, constants, microphysics, microphysical_fields)
+
+    # The sum of `scalar_advective_tendency` and `nonadvective_scalar_tendency` below, in this
+    # association order; the terms are spelled out rather than summed from the two parts so the
+    # round-off of every path that builds the full tendency at once is unchanged.
+    return ( scalar_advective_tendency(i, j, k, grid, c, name, advection, dynamics, velocities, microphysics, microphysical_fields)
+             + c_div_ρU(i, j, k, grid, dynamics, velocities, c) # for PrescribedDynamics
+             - ∇_dot_Jᶜ(i, j, k, grid, ρ_field, closure, closure_fields, id, c, clock, model_fields, closure_buoyancy)
+             + c_forcing(i, j, k, grid, clock, model_fields))
+end
+
+# The advective part of `scalar_tendency`: -∇·(ρ 𝐔ᵗ c), with 𝐔ᵗ the transport plus sedimentation velocity.
+@inline function scalar_advective_tendency(i, j, k, grid, c, name, advection, dynamics, velocities, microphysics, microphysical_fields)
     Uᵖ = microphysical_velocities(microphysics, microphysical_fields, name)
     Uᵗ = sum_of_velocities(velocities, Uᵖ)
-    ρ_field = total_density(dynamics)  # total ρ: water/tracer mass-fraction advection & diffusion
-    closure_buoyancy = AtmosphereModelBuoyancy(dynamics, formulation, constants)
+    return - div_ρUc(i, j, k, grid, advection, total_density(dynamics), Uᵗ, c)
+end
 
-    return ( - div_ρUc(i, j, k, grid, advection, ρ_field, Uᵗ, c)
-             + c_div_ρU(i, j, k, grid, dynamics, velocities, c) # for PrescribedDynamics
+# The same, taking the argument list of `scalar_tendency`, which a kernel can pass through whole.
+@inline function scalar_advective_tendency(i, j, k, grid, c, id, name, c_forcing, advection, dynamics, formulation,
+                                           constants, specific_prognostic_moisture, velocities, microphysics,
+                                           microphysical_fields, args...)
+    return scalar_advective_tendency(i, j, k, grid, c, name, advection, dynamics, velocities, microphysics,
+                                     microphysical_fields)
+end
+
+# The rest of `scalar_tendency`, with its signature: closure diffusion, forcing and the flux-form
+# correction of prescribed dynamics. Microphysical sources are added separately.
+@inline function nonadvective_scalar_tendency(i, j, k, grid, c, id, name, c_forcing, advection, dynamics, formulation,
+                                              constants, specific_prognostic_moisture, velocities, microphysics,
+                                              microphysical_fields, closure, closure_fields, clock, model_fields)
+
+    ρ_field = total_density(dynamics)
+    closure_buoyancy = AtmosphereModelBuoyancy(dynamics, formulation, constants, microphysics, microphysical_fields)
+
+    return ( c_div_ρU(i, j, k, grid, dynamics, velocities, c)
              - ∇_dot_Jᶜ(i, j, k, grid, ρ_field, closure, closure_fields, id, c, clock, model_fields, closure_buoyancy)
              + c_forcing(i, j, k, grid, clock, model_fields))
 end

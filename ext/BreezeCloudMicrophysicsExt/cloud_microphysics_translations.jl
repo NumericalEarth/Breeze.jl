@@ -25,7 +25,7 @@ const Γ = SF.gamma
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the thermodynamic factor ``G`` that controls the rate of diffusional
 growth of cloud droplets and rain drops.
@@ -67,7 +67,7 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the cloud-ice deposition relaxation timescale for the
 CloudMicrophysics `TemperatureDependent` option.
@@ -77,7 +77,7 @@ for use from Breeze GPU kernels.
 """
 @inline function temperature_dependent_ice_relaxation_timescale(
     cloud_ice::CloudIce,
-    air_properties::AirProperties,
+    air::AirProperties,
     frostenberg,
     qᶜⁱ,
     T,
@@ -86,7 +86,7 @@ for use from Breeze GPU kernels.
     Tᶜ = min(T - frostenberg.T_freeze, 0)
     Nᶜⁱ = exp(9 * log(-Tᶜ / 10))
     ρᵢ = cloud_ice.ρᵢ
-    Dᵛ = air_properties.D_vapor
+    Dᵛ = air.D_vapor
     r = max(ifelse(
         Nᶜⁱ > ϵ_numerics(FT),
         cbrt(3 * qᶜⁱ / (4 * FT(π) * Nᶜⁱ * ρᵢ)),
@@ -96,10 +96,13 @@ for use from Breeze GPU kernels.
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute supersaturation-dependent autoconversion of cloud ice to snow using
 Breeze thermodynamics.
+
+The supersaturation is evaluated at the thermodynamic state density `ρᵗʰ`; the size
+distribution uses the total density `ρ`, which weights the prognostic condensate.
 """
 @inline function ice_autoconversion_with_supersaturation(
     option::WithSupersaturation,
@@ -107,6 +110,7 @@ Breeze thermodynamics.
     q::MoistureMassFractions{FT},
     qᶜⁱ::FT,
     ρ::FT,
+    ρᵗʰ::FT,
     T::FT,
     Tᶠ::FT,
     constants,
@@ -114,7 +118,7 @@ Breeze thermodynamics.
     (; pdf, mass) = parameters.cloud.ice
     (; me, Δm) = mass
     r_ice_snow = parameters.process_params.snow_autoconversion.r_ice_snow
-    𝒮 = supersaturation(T, ρ, q, constants, PlanarIceSurface())
+    𝒮 = supersaturation(T, ρᵗʰ, q, constants, PlanarIceSurface())
     G = diffusional_growth_factor_ice(parameters.air_properties, T, constants)
     n₀ = get_n0(pdf)
     λ⁻¹ = lambda_inverse(pdf, mass, qᶜⁱ, ρ)
@@ -128,13 +132,13 @@ Breeze thermodynamics.
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute melting of cloud ice to cloud liquid using Breeze thermodynamics.
 """
 @inline function cloud_ice_melting(
     cloud_ice::CloudIce,
-    air_properties::AirProperties,
+    air::AirProperties,
     qᶜⁱ::FT,
     ρ::FT,
     T::FT,
@@ -142,7 +146,7 @@ Compute melting of cloud ice to cloud liquid using Breeze thermodynamics.
     constants,
 ) where {FT}
     (; pdf, mass) = cloud_ice
-    K = air_properties.K_therm
+    K = air.K_therm
     ℒf = ice_latent_heat(T, constants) - liquid_latent_heat(T, constants)
     n₀ = get_n0(pdf)
     λ⁻¹ = lambda_inverse(pdf, mass, qᶜⁱ, ρ)
@@ -156,7 +160,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the rain evaporation rate (dqʳ/dt, negative for evaporation).
 
@@ -169,7 +173,10 @@ that uses Breeze's internal thermodynamics instead of Thermodynamics.jl.
 - `aps`: Air properties (kinematic viscosity, vapor diffusivity, thermal conductivity)
 - `q`: `MoistureMassFractions` containing vapor, liquid, and ice mass fractions
 - `qʳ`: Rain specific humidity
-- `ρ`: Air density
+- `ρ`: Total density, which weights the prognostic rain ``ρqʳ``; used for the size distribution.
+  On the anelastic core this is the reference density ``ρᵣ``.
+- `ρᵗʰ`: Thermodynamic state density, `density(𝒰, constants)`; used for the supersaturation.
+  On the compressible core ``ρᵗʰ = ρ``.
 - `T`: Temperature
 - `constants`: Breeze ThermodynamicConstants
 
@@ -183,6 +190,7 @@ Rate of change of rain specific humidity (negative = evaporation)
     q::MoistureMassFractions{FT},
     qʳ::FT,
     ρ::FT,
+    ρᵗʰ::FT,
     T::FT,
     constants,
 ) where {FT}
@@ -193,7 +201,7 @@ Rate of change of rain specific humidity (negative = evaporation)
     bᵥ = vent.b
 
     # Compute supersaturation (𝒮 < 0 means subsaturated → evaporation)
-    𝒮 = supersaturation(T, ρ, q, constants, PlanarLiquidSurface())
+    𝒮 = supersaturation(T, ρᵗʰ, q, constants, PlanarLiquidSurface())
 
     G = diffusional_growth_factor(aps, T, constants)
     n₀ = get_n0(pdf, qʳ, ρ)
@@ -225,9 +233,9 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Compute the snow sublimation/deposition rate (dqˢ/dt).
+Compute the snow sublimation/deposition rate (dqˢⁿ/dt).
 
 Positive values mean deposition (vapor → snow), negative means sublimation (snow → vapor).
 Unlike rain evaporation, both signs are physical for snow.
@@ -240,8 +248,9 @@ for snow that uses Breeze's internal thermodynamics instead of Thermodynamics.jl
 - `vel`: Snow terminal velocity parameters
 - `aps`: Air properties (kinematic viscosity, vapor diffusivity, thermal conductivity)
 - `q`: `MoistureMassFractions` containing vapor, liquid, and ice mass fractions
-- `qˢ`: Snow specific humidity
-- `ρ`: Air density
+- `qˢⁿ`: Snow specific humidity
+- `ρ`: Total density, which weights the prognostic snow; used for the size distribution
+- `ρᵗʰ`: Thermodynamic state density, `density(𝒰, constants)`; used for the supersaturation
 - `T`: Temperature
 - `constants`: Breeze ThermodynamicConstants
 
@@ -253,8 +262,9 @@ Rate of change of snow specific humidity (positive = deposition, negative = subl
     vel::Blk1MVelTypeSnow{FT},
     aps::AirProperties{FT},
     q::MoistureMassFractions{FT},
-    qˢ::FT,
+    qˢⁿ::FT,
     ρ::FT,
+    ρᵗʰ::FT,
     T::FT,
     constants,
 ) where {FT}
@@ -265,12 +275,12 @@ Rate of change of snow specific humidity (positive = deposition, negative = subl
     bᵥ = vent.b
 
     # Supersaturation over ice (𝒮 > 0 → deposition, 𝒮 < 0 → sublimation)
-    𝒮 = supersaturation(T, ρ, q, constants, PlanarIceSurface())
+    𝒮 = supersaturation(T, ρᵗʰ, q, constants, PlanarIceSurface())
 
     G = diffusional_growth_factor_ice(aps, T, constants)
-    n₀ = get_n0(pdf, qˢ, ρ)
+    n₀ = get_n0(pdf, qˢⁿ, ρ)
     v₀ = get_v0(vel, ρ)
-    λ⁻¹ = lambda_inverse(pdf, mass, qˢ, ρ)
+    λ⁻¹ = lambda_inverse(pdf, mass, qˢⁿ, ρ)
 
     # Ventilated sublimation/deposition rate from Mason equation
     base_rate = 4 * FT(π) * n₀ / ρ * 𝒮 * G * λ⁻¹^2
@@ -285,7 +295,7 @@ Rate of change of snow specific humidity (positive = deposition, negative = subl
     rate = base_rate * ventilation
 
     # Both sublimation (𝒮 < 0) and deposition (𝒮 > 0) are physical for snow
-    has_snow = qˢ > ϵ_numerics(FT)
+    has_snow = qˢⁿ > ϵ_numerics(FT)
     return ifelse(has_snow, rate, zero(FT))
 end
 
@@ -294,9 +304,9 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Compute the snow melting rate (dqˢ/dt due to melting, always non-negative).
+Compute the snow melting rate (dqˢⁿ/dt due to melting, always non-negative).
 
 Sensible-heat-driven melting: heat from warm air (``T > Tᶠ``) melts snow to rain.
 The rate is proportional to (``T - Tᶠ``) and includes ventilation corrections.
@@ -308,7 +318,7 @@ that uses Breeze's internal thermodynamics instead of Thermodynamics.jl.
 - `snow_params`: Snow microphysics parameters (pdf, mass, vent)
 - `vel`: Snow terminal velocity parameters
 - `aps`: Air properties (kinematic viscosity, vapor diffusivity, thermal conductivity)
-- `qˢ`: Snow specific humidity
+- `qˢⁿ`: Snow specific humidity
 - `ρ`: Air density
 - `T`: Temperature
 - `Tᶠ`: Freezing temperature
@@ -321,7 +331,7 @@ Rate of snow mass lost to melting [kg/kg/s] (always non-negative)
     (; pdf, mass, vent)::Snow{FT},
     vel::Blk1MVelTypeSnow{FT},
     aps::AirProperties{FT},
-    qˢ::FT,
+    qˢⁿ::FT,
     ρ::FT,
     T::FT,
     Tᶠ::FT,
@@ -336,9 +346,9 @@ Rate of snow mass lost to melting [kg/kg/s] (always non-negative)
     # Latent heat of fusion: ℒⁱ(vapor→ice) - ℒˡ(vapor→liquid) = ℒf(liquid→ice)
     ℒf = ice_latent_heat(T, constants) - liquid_latent_heat(T, constants)
 
-    n₀ = get_n0(pdf, qˢ, ρ)
+    n₀ = get_n0(pdf, qˢⁿ, ρ)
     v₀ = get_v0(vel, ρ)
-    λ⁻¹ = lambda_inverse(pdf, mass, qˢ, ρ)
+    λ⁻¹ = lambda_inverse(pdf, mass, qˢⁿ, ρ)
 
     # Sensible-heat-driven melting rate
     base_rate = 4 * FT(π) * n₀ / ρ * K_therm / ℒf * (T - Tᶠ) * λ⁻¹^2
@@ -353,7 +363,7 @@ Rate of snow mass lost to melting [kg/kg/s] (always non-negative)
     melt_rate = base_rate * ventilation
 
     # Only melt when snow exists and temperature is above freezing
-    melting = (qˢ > ϵ_numerics(FT)) & (T > Tᶠ)
+    melting = (qˢⁿ > ϵ_numerics(FT)) & (T > Tᶠ)
     return ifelse(melting, melt_rate, zero(FT))
 end
 
@@ -362,7 +372,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the thermal melt factor for warm accretion processes.
 
@@ -404,7 +414,7 @@ end
 using CloudMicrophysics.Microphysics2M: pdf_rain_parameters, Γ_incl
 
 """
-    rain_evaporation_2m(sb, aps, q, qʳ, ρ, Nʳ, T, constants)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the two-moment rain evaporation rate returning both number and mass tendencies.
 
@@ -416,7 +426,8 @@ that uses Breeze's internal thermodynamics instead of Thermodynamics.jl.
 - `aps`: Air properties (kinematic viscosity, vapor diffusivity, thermal conductivity)
 - `q`: `MoistureMassFractions` containing vapor, liquid, and ice mass fractions
 - `qʳ`: Rain specific humidity [kg/kg]
-- `ρ`: Air density [kg/m³]
+- `ρ`: Total density, which weights the prognostic rain [kg/m³]; used for the size distribution
+- `ρᵗʰ`: Thermodynamic state density, `density(𝒰, constants)` [kg/m³]; used for the supersaturation
 - `Nʳ`: Rain number concentration [1/m³]
 - `T`: Temperature [K]
 - `constants`: Breeze ThermodynamicConstants
@@ -432,6 +443,7 @@ Named tuple `(; evap_rate_0, evap_rate_1)` where:
     q::MoistureMassFractions{FT},
     qʳ::FT,
     ρ::FT,
+    ρᵗʰ::FT,
     Nʳ::FT,
     T::FT,
     constants,
@@ -443,7 +455,7 @@ Named tuple `(; evap_rate_0, evap_rate_1)` where:
     ρᴸ = pdf_r.ρw
 
     # Compute supersaturation over liquid (negative means subsaturated)
-    𝒮 = supersaturation(T, ρ, q, constants, PlanarLiquidSurface())
+    𝒮 = supersaturation(T, ρᵗʰ, q, constants, PlanarLiquidSurface())
 
     # Condition: evaporate only when rain exists and air is subsaturated
     evaporating = (Nʳ > ϵ_numerics(FT)) & (𝒮 < zero(FT))
@@ -537,7 +549,7 @@ particles when air becomes supersaturated. This struct bundles the parameters ne
 to compute the activation source term for cloud droplet number concentration.
 
 # Fields
-- `activation_parameters`: `AerosolActivationParameters` from CloudMicrophysics.jl
+- `activation`: `AerosolActivationParameters` from CloudMicrophysics.jl
 - `aerosol_distribution`: Aerosol size distribution (modes with number, size, hygroscopicity)
 - `nucleation_timescale`: Nucleation timescale [s] for converting activation deficit to rate (default: 1s)
 
@@ -546,7 +558,7 @@ to compute the activation source term for cloud droplet number concentration.
     aerosol types. J. Geophys. Res., 105(D5), 6837-6844.
 """
 struct AerosolActivation{AP, AD, FT}
-    activation_parameters :: AP
+    activation :: AP
     aerosol_distribution :: AD
     nucleation_timescale :: FT
 end
@@ -566,7 +578,7 @@ Base.summary(::AerosolActivation) = "AerosolActivation"
 #####
 
 """
-    max_supersaturation_breeze(aerosol_activation, aps, ρ, ℳ, 𝒰, constants)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the maximum supersaturation using the [Abdul-Razzak and Ghan (2000)](@cite AbdulRazzakGhan2000)
 parameterization.
@@ -600,7 +612,7 @@ Maximum supersaturation (dimensionless, e.g., 0.01 = 1% supersaturation)
 
     # Extract from thermodynamic state
     T = temperature(𝒰, constants)
-    p = 𝒰.reference_pressure
+    p = air_pressure(𝒰, constants)
     q = 𝒰.moisture_mass_fractions
     qᵛ = q.vapor
     qˡ = q.liquid
@@ -611,7 +623,7 @@ Maximum supersaturation (dimensionless, e.g., 0.01 = 1% supersaturation)
     Nˡ = ℳ.nᶜˡ * ρ  # convert from per-mass to per-volume
     Nⁱ = zero(FT)   # warm phase: no ice
 
-    ap = aerosol_activation.activation_parameters
+    ap = aerosol_activation.activation
     ad = aerosol_activation.aerosol_distribution
 
     # Thermodynamic properties from Breeze
@@ -628,8 +640,10 @@ Maximum supersaturation (dimensionless, e.g., 0.01 = 1% supersaturation)
     Rᵐ = mixture_gas_constant(q, constants)
     cᵖᵐ = mixture_heat_capacity(q, constants)
 
-    # Vapor pressure
-    pᵛ = qᵛ * ρ * Rᵛ * T
+    # Vapor pressure, from the thermodynamic state density (the total density ρ, which weights
+    # the prognostic number and condensate, is ρᵣ on the anelastic core)
+    ρᵗʰ = density(𝒰, constants)
+    pᵛ = qᵛ * ρᵗʰ * Rᵛ * T
 
     # Diffusional growth factor G (Eq. 13.28 in Pruppacher & Klett)
     G = diffusional_growth_factor(aps, T, constants) / ρᴸ
@@ -709,7 +723,7 @@ end
 # Helper function to compute Sᵐᵃˣ
 # Dispatches on aerosol_activation type to enable different activation schemes
 @inline function compute_smax(aerosol_activation, A::FT, α::FT, γ::FT, G::FT, w::FT, ρᴸ::FT) where FT
-    ap = aerosol_activation.activation_parameters
+    ap = aerosol_activation.activation
     ad = aerosol_activation.aerosol_distribution
 
     # Use safe positive w to avoid NaN in computation; result is 0 when w ≤ 0

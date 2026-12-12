@@ -3,6 +3,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using GPUArraysCore: @allowscalar
 using Oceananigans
+using Oceananigans.OrthogonalSphericalShellGrids: RotatedLatitudeLongitudeGrid
+using Oceananigans.Units
 using Test
 
 #####
@@ -16,7 +18,7 @@ using Test
 
     p₀ = FT(101325)
     θ₀ = FT(300)
-    reference_state = ReferenceState(grid, constants, surface_pressure=p₀, potential_temperature=θ₀)
+    reference_state = ReferenceState(grid, constants, base_pressure=p₀, potential_temperature=θ₀)
     dynamics = AnelasticDynamics(reference_state)
     model = AtmosphereModel(grid; thermodynamic_constants=constants, dynamics, formulation)
 
@@ -76,7 +78,7 @@ end
     dynamics = CompressibleDynamics(ExplicitTimeStepping();
                                     terrain_metrics = metrics,
                                     reference_potential_temperature = θ_profile,
-                                    surface_pressure = FT(101325),
+                                    base_pressure = FT(101325),
                                     standard_pressure = FT(1e5))
     model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants)
 
@@ -104,7 +106,7 @@ end
 
     p₀ = FT(101500)
     θ₀ = FT(300)
-    reference_state = ReferenceState(grid, constants, surface_pressure=p₀, potential_temperature=θ₀)
+    reference_state = ReferenceState(grid, constants, base_pressure=p₀, potential_temperature=θ₀)
     dynamics = AnelasticDynamics(reference_state)
 
     # Test with no microphysics first (no saturation adjustment effects)
@@ -159,7 +161,7 @@ end
 
     grid = RectilinearGrid(default_arch; size=(1, 1, 8), x=(0, 1e3), y=(0, 1e3), z=(0, 1e3))
     constants = ThermodynamicConstants(FT)
-    reference_state = ReferenceState(grid, constants; surface_pressure=101325, potential_temperature=300)
+    reference_state = ReferenceState(grid, constants; base_pressure=101325, potential_temperature=300)
     microphysics = SaturationAdjustment(FT; equilibrium=WarmPhaseEquilibrium())
 
     @testset "Scalar ℋ (subsaturated)" begin
@@ -208,4 +210,34 @@ end
         ℋ_field = RelativeHumidityField(model)
         @test @allowscalar all(x -> x ≤ 1.01, interior(ℋ_field))
     end
+end
+
+#####
+##### Horizontal velocities on a grid whose intrinsic basis is rotated from (east, north)
+#####
+
+@testset "Setting geographic velocities on a RotatedLatitudeLongitudeGrid" begin
+    grid = RotatedLatitudeLongitudeGrid(default_arch, Float64;
+                                        size = (6, 6, 4),
+                                        longitude = (40, 80),
+                                        latitude = (-20, 20),
+                                        z = (0, 10kilometers),
+                                        north_pole = (0, 0),
+                                        topology = (Bounded, Bounded, Bounded))
+
+    dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature=300)
+    model = AtmosphereModel(grid; dynamics)
+
+    # Away from the walls, where the velocity vanishes
+    u_interior() = interior(model.velocities.u, 2:5, 2:5, :)
+    v_interior() = interior(model.velocities.v, 2:5, 2:5, :)
+
+    set!(model; θ=300, ρ=1, u=10, v=0, intrinsic_velocities=true)
+    @test all(x -> x ≈ 10, u_interior())
+    @test all(iszero, v_interior())
+
+    # The eastward flow points mostly along grid-y on this grid
+    set!(model; u=10, v=0)
+    @test maximum(abs, u_interior() .- 10) > 1
+    @test maximum(abs, v_interior()) > 1
 end

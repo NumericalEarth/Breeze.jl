@@ -51,7 +51,7 @@ using CloudMicrophysics.Parameters:
 #####
 
 """
-    default_aerosol_activation(FT = Float64; τⁿᵘᶜ = 1)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Create a default `AerosolActivation` representing a typical continental aerosol population.
 
@@ -88,22 +88,23 @@ microphysics = TwoMomentCloudMicrophysics(aerosol_activation = nothing)
 ```
 """
 function default_aerosol_activation(FT::DataType = Float64; τⁿᵘᶜ = 1)
-    # Default continental aerosol mode using κ-Köhler theory
+    # Default continental aerosol mode using κ-Köhler theory, in the float type FT so that
+    # the activated fraction does not promote Float32 tendencies to Float64
     # Mode_κ(r_dry, stdev, N, vol_mix_ratio, mass_mix_ratio, molar_mass, kappa)
-    r_dry = 0.05e-6           # 50 nm dry radius
-    stdev = 2.0               # geometric standard deviation
-    Nᵃ₀ = 100e6               # 100 cm⁻³
-    vol_mix_ratio = (1.0,)    # single component
-    mass_mix_ratio = (1.0,)
-    molar_mass = (0.132,)     # ammonium sulfate ~132 g/mol
-    kappa = (0.5,)            # hygroscopicity
+    r_dry = FT(0.05e-6)          # 50 nm dry radius
+    stdev = FT(2)                # geometric standard deviation
+    Nᵃ₀ = FT(100e6)              # 100 cm⁻³
+    vol_mix_ratio = (FT(1),)     # single component
+    mass_mix_ratio = (FT(1),)
+    molar_mass = (FT(0.132),)    # ammonium sulfate ~132 g/mol
+    kappa = (FT(0.5),)           # hygroscopicity
 
     mode = CMAM.Mode_κ(r_dry, stdev, Nᵃ₀, vol_mix_ratio, mass_mix_ratio, molar_mass, kappa)
     aerosol_distribution = CMAM.AerosolDistribution((mode,))
 
-    activation_parameters = AerosolActivationParameters(FT)
+    activation = AerosolActivationParameters(FT)
 
-    return AerosolActivation(activation_parameters, aerosol_distribution, FT(τⁿᵘᶜ))
+    return AerosolActivation(activation, aerosol_distribution, FT(τⁿᵘᶜ))
 end
 
 
@@ -115,11 +116,12 @@ Parameters for two-moment ([Seifert and Beheng, 2006](@cite SeifertBeheng2006)) 
 # Fields
 - `warm_processes`: [Seifert and Beheng (2006)](@cite SeifertBeheng2006) parameters bundling autoconversion, accretion, self-collection,
   breakup, evaporation, number adjustment, and size distribution parameters
-- `air_properties`: `AirProperties` for thermodynamic calculations
+- `air`: `AirProperties` for thermodynamic calculations
 - `cloud_liquid_fall_velocity`: `StokesRegimeVelType` for cloud droplet terminal velocity
 - `rain_fall_velocity`: `SB2006VelType` or `Chen2022VelTypeRain` for raindrop terminal velocity
 - `aerosol_activation`: `AerosolActivation` parameters for cloud droplet nucleation (or `nothing` to disable)
-- `τⁿᵘᵐ`: Timescale [s] for per-reservoir tendency limiting (default: 10)
+- `τⁿᵘᵐ`: Numerical timescale [s] for relaxing negative values, and for per-reservoir sink
+  limiting of the gridless tendencies (default: 10)
 
 # References
 
@@ -131,7 +133,7 @@ Parameters for two-moment ([Seifert and Beheng, 2006](@cite SeifertBeheng2006)) 
 """
 struct TwoMomentCategories{W, AP, LV, RV, AA, TL} <: AbstractNumberConcentrationCategories
     warm_processes :: W
-    air_properties :: AP
+    air :: AP
     cloud_liquid_fall_velocity :: LV
     rain_fall_velocity :: RV
     aerosol_activation :: AA
@@ -141,26 +143,24 @@ end
 Base.summary(::TwoMomentCategories) = "TwoMomentCategories"
 
 """
-    two_moment_cloud_microphysics_categories(FT = Oceananigans.defaults.FloatType;
-                                             warm_processes = SB2006(FT),
-                                             air_properties = AirProperties(FT),
-                                             cloud_liquid_fall_velocity = StokesRegimeVelType(FT),
-                                             rain_fall_velocity = SB2006VelType(FT),
-                                             aerosol_activation = default_aerosol_activation(FT))
+$(TYPEDSIGNATURES_WITH_DEFAULTS_NO_RETURN)
 
 Construct `TwoMomentCategories` with default [Seifert-Beheng 2006](@cite SeifertBeheng2006)
 parameters and aerosol activation.
 
 # Keyword arguments
 - `warm_processes`: [Seifert-Beheng 2006](@cite SeifertBeheng2006) parameters for warm-rain microphysics
-- `air_properties`: Air properties for thermodynamic calculations
+- `air`: Air properties for thermodynamic calculations
 - `cloud_liquid_fall_velocity`: Terminal velocity parameters for cloud droplets (Stokes regime)
 - `rain_fall_velocity`: Terminal velocity parameters for rain drops
 - `aerosol_activation`: Aerosol activation parameters (default: continental aerosol).
   Set to `nothing` to disable activation (not recommended for physical simulations).
-- `τⁿᵘᵐ`: Timescale [s] for per-reservoir tendency limiting.
-  Must satisfy `τⁿᵘᵐ ≥ Δt` to prevent reservoir overdraw.
-  Default: 10 seconds.
+- `τⁿᵘᵐ`: Numerical timescale [s]. In an `AtmosphereModel`, sinks are budgeted against
+  the state and interval of each time-stepper stage, which keeps every reservoir
+  non-negative for any time step, and `τⁿᵘᵐ` is the timescale over which a value that
+  transport left negative relaxes back to zero. For the gridless tendencies used by parcel
+  models it is also the timescale for per-reservoir sink limiting, which prevents overdraw
+  within a step no longer than `τⁿᵘᵐ`. Default: 10 seconds.
 
 # References
 * Seifert, A. and Beheng, K. D. (2006). A two-moment cloud microphysics
@@ -169,13 +169,13 @@ parameters and aerosol activation.
 """
 function two_moment_cloud_microphysics_categories(FT::DataType = Oceananigans.defaults.FloatType;
                                                   warm_processes = SB2006(FT),
-                                                  air_properties = AirProperties(FT),
+                                                  air = AirProperties(FT),
                                                   cloud_liquid_fall_velocity = StokesRegimeVelType(FT),
                                                   rain_fall_velocity = SB2006VelType(FT),
                                                   aerosol_activation = default_aerosol_activation(FT),
                                                   τⁿᵘᵐ = FT(10))
 
-    return TwoMomentCategories(warm_processes, air_properties,
+    return TwoMomentCategories(warm_processes, air,
                                cloud_liquid_fall_velocity, rain_fall_velocity,
                                aerosol_activation, τⁿᵘᵐ)
 end
@@ -187,6 +187,8 @@ const TwoMomentCloudMicrophysics = BulkMicrophysics{<:Any, <:CM2MCategories}
 # Warm-phase non-equilibrium with 2M precipitation
 const WarmPhaseNonEquilibrium2M = BulkMicrophysics{<:WarmPhaseNE, <:CM2MCategories}
 const WPNE2M = WarmPhaseNonEquilibrium2M
+
+@inline AtmosphereModels.precipitating_mass_fraction(i, j, k, ::WPNE2M, μ) = @inbounds μ.qʳ[i, j, k]
 
 
 #####
@@ -220,10 +222,7 @@ end
 end
 
 """
-    TwoMomentCloudMicrophysics(FT = Oceananigans.defaults.FloatType;
-                               cloud_formation = NonEquilibriumCloudFormation(nothing, nothing),
-                               categories = two_moment_cloud_microphysics_categories(FT),
-                               precipitation_boundary_condition = nothing)
+$(TYPEDSIGNATURES_WITH_DEFAULTS_NO_RETURN)
 
 Return a `TwoMomentCloudMicrophysics` microphysics scheme for warm-rain precipitation
 using the [Seifert and Beheng (2006)](@cite SeifertBeheng2006) two-moment parameterization.
@@ -332,8 +331,9 @@ materialize_2m_condensate_formation(::Any, categories) = ConstantRateCondensateF
 # Default fallback for tendencies (state-based)
 @inline AtmosphereModels.microphysical_tendency(bμp::TwoMomentCloudMicrophysics, name, ρ, ℳ, 𝒰, constants) = zero(ρ)
 
-# Default fallback for velocities
-@inline AtmosphereModels.microphysical_velocities(bμp::TwoMomentCloudMicrophysics, μ, name) = nothing
+# Liquid fraction of each condensate mass (1 liquid, 0 ice), for the latent heat its sedimentation carries
+@inline AtmosphereModels.condensate_liquid_fraction(bμp::WPNE2M, ::Val{:ρqᶜˡ}) = 1
+@inline AtmosphereModels.condensate_liquid_fraction(bμp::WPNE2M, ::Val{:ρqʳ})  = 1
 
 #####
 ##### Relaxation timescale for non-equilibrium cloud formation
@@ -368,21 +368,19 @@ const two_moment_center_field_names = (:ρqᶜˡ, :ρnᶜˡ, :ρqʳ, :ρnʳ, :ρ
 function AtmosphereModels.materialize_microphysical_fields(bμp::WPNE2M, grid, bcs)
     center_fields = center_field_tuple(grid, two_moment_center_field_names...)
 
-    # Terminal velocities (negative = downward)
-    # bottom = nothing ensures the kernel-set value is preserved during fill_halo_regions!
-    w_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Face()); bottom=nothing)
+    # Sedimentation velocity fields (vertical components): mass- and number-weighted
+    # velocities for cloud liquid and rain
+    wᶜˡ = AtmosphereModels.sedimentation_velocity_field(grid)
+    wⁿᶜˡ = AtmosphereModels.sedimentation_velocity_field(grid)
+    wʳ = AtmosphereModels.sedimentation_velocity_field(grid)
+    wⁿʳ = AtmosphereModels.sedimentation_velocity_field(grid)
 
-    # Cloud liquid terminal velocity (mass-weighted)
-    wᶜˡ = ZFaceField(grid; boundary_conditions=w_bcs)
-    # Cloud liquid terminal velocity (number-weighted)
-    wᶜˡₙ = ZFaceField(grid; boundary_conditions=w_bcs)
-    # Rain terminal velocity (mass-weighted)
-    wʳ = ZFaceField(grid; boundary_conditions=w_bcs)
-    # Rain terminal velocity (number-weighted)
-    wʳₙ = ZFaceField(grid; boundary_conditions=w_bcs)
-
-    return (; zip(two_moment_center_field_names, center_fields)..., wᶜˡ, wᶜˡₙ, wʳ, wʳₙ)
+    return (; zip(two_moment_center_field_names, center_fields)..., wᶜˡ, wⁿᶜˡ, wʳ, wⁿʳ)
 end
+
+# Diagnostic liquid (cloud liquid + rain), used e.g. by `set_to_mean!`
+AtmosphereModels.liquid_mass_fraction(::WPNE2M, model) = model.microphysical_fields.qˡ
+AtmosphereModels.ice_mass_fraction(::WPNE2M, model) = nothing
 
 #####
 ##### Update microphysical fields (diagnostics + terminal velocities)
@@ -420,17 +418,18 @@ end
     # Local copy of CM2.cloud_terminal_velocity with 2//3 → FT(2/3)
     # so that Rational literals don't appear inside Reactant-traced code.
     FT = eltype(q_liq)
-    ϵN = CloudMicrophysics.Utilities.ϵ_numerics_2M_N(FT)
-    ϵM = CloudMicrophysics.Utilities.ϵ_numerics_2M_M(FT)
+    # CloudMicrophysics 0.47 uses one smallness threshold, `cbrt(floatmin(FT))`,
+    # for both the mass and number variables of the 2-moment scheme.
+    ϵ = CloudMicrophysics.Utilities.ϵ_numerics(FT)
 
     (; νc, μc) = pdf_c
     (; Bc) = CM2.pdf_cloud_parameters_mass(pdf_c, q_liq, ρₐ, N_liq)
 
     prefactor = FT(1 / 18) * (6 / ρw / π)^FT(2 / 3) * (ρw / ρₐ - 1) * grav / ν_air
 
-    vt0 = ifelse(N_liq < ϵN, FT(0),
+    vt0 = ifelse(N_liq < ϵ, FT(0),
         prefactor * CloudMicrophysics.DistributionTools.generalized_gamma_Mⁿ(νc, μc, Bc, N_liq, FT(2 / 3)) / N_liq)
-    vt1 = ifelse(q_liq < ϵM, FT(0),
+    vt1 = ifelse(q_liq < ϵ, FT(0),
         prefactor * CloudMicrophysics.DistributionTools.generalized_gamma_Mⁿ(νc, μc, Bc, N_liq, FT(5 / 3)) / ρₐ / q_liq)
 
     return (vt0, vt1)
@@ -455,42 +454,22 @@ end
     Nʳ_min = ρ * qʳ⁺ / sb.pdf_r.xr_max
     Nʳ = max(ρ * max(0, nʳ), Nʳ_min)
 
-    # Cloud liquid terminal velocities: (number-weighted, mass-weighted)
-    𝕎_cl = cloud_terminal_velocity(sb.pdf_c, categories.cloud_liquid_fall_velocity,
+    # Cloud liquid sedimentation velocities: (number-weighted, mass-weighted)
+    𝕎ᶜˡ = cloud_terminal_velocity(sb.pdf_c, categories.cloud_liquid_fall_velocity,
                                    qᶜˡ⁺, ρ, Nᶜˡ)
 
-    wᶜˡₙ = -𝕎_cl[1]  # number-weighted, negative = downward
-    wᶜˡ = -𝕎_cl[2]   # mass-weighted
+    # Rain sedimentation velocities: (number-weighted, mass-weighted)
+    𝕎ʳ = CM2.rain_terminal_velocity(sb, categories.rain_fall_velocity, qʳ⁺, ρ, Nʳ)
 
-    # Rain terminal velocities: (number-weighted, mass-weighted)
-    𝕎  = CM2.rain_terminal_velocity(sb, categories.rain_fall_velocity, qʳ⁺, ρ, Nʳ)
-
-    wʳₙ = -𝕎[1]  # number-weighted
-    wʳ = -𝕎[2]   # mass-weighted
-
-    # Apply bottom boundary condition
+    # Store signed velocities (negative = downward) with the bottom boundary condition applied
     bc = bμp.precipitation_boundary_condition
-    wᶜˡ₀  = bottom_terminal_velocity(bc, wᶜˡ)
-    wᶜˡₙ₀ = bottom_terminal_velocity(bc, wᶜˡₙ)
-    wʳ₀   = bottom_terminal_velocity(bc, wʳ)
-    wʳₙ₀  = bottom_terminal_velocity(bc, wʳₙ)
-
-    @inbounds begin
-        μ.wᶜˡ[i, j, k]  = ifelse(k == 1, wᶜˡ₀,  wᶜˡ)
-        μ.wᶜˡₙ[i, j, k] = ifelse(k == 1, wᶜˡₙ₀, wᶜˡₙ)
-        μ.wʳ[i, j, k]   = ifelse(k == 1, wʳ₀,   wʳ)
-        μ.wʳₙ[i, j, k]  = ifelse(k == 1, wʳₙ₀,  wʳₙ)
-    end
+    write_sedimentation_velocity!(μ.wⁿᶜˡ, i, j, k, bc, 𝕎ᶜˡ[1]) # number-weighted
+    write_sedimentation_velocity!(μ.wᶜˡ, i, j, k, bc, 𝕎ᶜˡ[2])  # mass-weighted
+    write_sedimentation_velocity!(μ.wⁿʳ, i, j, k, bc, 𝕎ʳ[1])   # number-weighted
+    write_sedimentation_velocity!(μ.wʳ, i, j, k, bc, 𝕎ʳ[2])    # mass-weighted
 
     return nothing
 end
-
-#####
-##### specific_prognostic_moisture_from_total: convert qᵗ to qᵛᵉ
-#####
-
-# NE two-moment: qᵛ = qᵗ - qᶜˡ - qʳ (subtract all condensate)
-@inline AtmosphereModels.specific_prognostic_moisture_from_total(bμp::WPNE2M, qᵗ, ℳ::WarmPhaseTwoMomentState) = max(0, qᵗ - ℳ.qᶜˡ - ℳ.qʳ)
 
 #####
 ##### Moisture fraction computation
@@ -518,32 +497,20 @@ end
 @inline AtmosphereModels.maybe_adjust_thermodynamic_state(𝒰₀, bμp::WPNE2M, qᵛ, constants) = 𝒰₀
 
 #####
-##### Microphysical velocities for advection
+##### Sedimentation velocity interface for advection
 #####
 
-# Cloud liquid mass: use mass-weighted terminal velocity
-@inline function AtmosphereModels.microphysical_velocities(bμp::WPNE2M, μ, ::Val{:ρqᶜˡ})
-    wᶜˡ = μ.wᶜˡ
-    return (; u = ZeroField(), v = ZeroField(), w = wᶜˡ)
-end
+# Cloud liquid mass: use mass-weighted sedimentation velocity
+@inline AtmosphereModels.sedimentation_velocity(bμp::WPNE2M, μ, ::Val{:ρqᶜˡ}) = μ.wᶜˡ
 
-# Cloud liquid number: use number-weighted terminal velocity
-@inline function AtmosphereModels.microphysical_velocities(bμp::WPNE2M, μ, ::Val{:ρnᶜˡ})
-    wᶜˡₙ = μ.wᶜˡₙ
-    return (; u = ZeroField(), v = ZeroField(), w = wᶜˡₙ)
-end
+# Cloud liquid number: use number-weighted sedimentation velocity
+@inline AtmosphereModels.sedimentation_velocity(bμp::WPNE2M, μ, ::Val{:ρnᶜˡ}) = μ.wⁿᶜˡ
 
-# Rain mass: use mass-weighted terminal velocity
-@inline function AtmosphereModels.microphysical_velocities(bμp::WPNE2M, μ, ::Val{:ρqʳ})
-    wʳ = μ.wʳ
-    return (; u = ZeroField(), v = ZeroField(), w = wʳ)
-end
+# Rain mass: use mass-weighted sedimentation velocity
+@inline AtmosphereModels.sedimentation_velocity(bμp::WPNE2M, μ, ::Val{:ρqʳ}) = μ.wʳ
 
-# Rain number: use number-weighted terminal velocity
-@inline function AtmosphereModels.microphysical_velocities(bμp::WPNE2M, μ, ::Val{:ρnʳ})
-    wʳₙ = μ.wʳₙ
-    return (; u = ZeroField(), v = ZeroField(), w = wʳₙ)
-end
+# Rain number: use number-weighted sedimentation velocity
+@inline AtmosphereModels.sedimentation_velocity(bμp::WPNE2M, μ, ::Val{:ρnʳ}) = μ.wⁿʳ
 
 #####
 ##### Microphysical tendencies
@@ -565,11 +532,11 @@ end
 # then grows existing droplets with the remaining supersaturation.
 #####
 
-@inline function wpne2m_tendencies(bμp::WPNE2M, ρ, ℳ::WarmPhaseTwoMomentState, 𝒰, constants)
+@inline function wpne2m_tendencies(bμp::WPNE2M, ρ, ℳ::WarmPhaseTwoMomentState, 𝒰, constants,
+                                   budget = TimescaleSinkBudget(bμp.categories.τⁿᵘᵐ))
     categories = bμp.categories
     sb = categories.warm_processes
     τᶜˡ = liquid_relaxation_timescale(bμp.cloud_formation, categories)
-    τⁿᵘᵐ = categories.τⁿᵘᵐ
 
     qᶜˡ = ℳ.qᶜˡ
     qʳ = ℳ.qʳ
@@ -585,25 +552,28 @@ end
     q = 𝒰.moisture_mass_fractions
     qᵛ = q.vapor
 
-    qᵛ⁺ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
+    # Saturation uses the thermodynamic state density; the total density ρ weights the
+    # tendencies (ρᵣ on the anelastic core).
+    ρᵗʰ = density(𝒰, constants)
+    qᵛ⁺ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
 
     # ===== Process rates =====
 
     # Aerosol activation (vapor → new cloud droplets)
-    Sᵃᶜᵗ = aerosol_activation_mass_tendency(categories.aerosol_activation, categories.air_properties,
+    Sᵃᶜᵗ = aerosol_activation_mass_tendency(categories.aerosol_activation, categories.air,
                                              ρ, ℳ, 𝒰, constants)
-    dNᶜˡ_act = aerosol_activation_tendency(categories.aerosol_activation, categories.air_properties,
+    dNᶜˡ_act = aerosol_activation_tendency(categories.aerosol_activation, categories.air,
                                             ρ, ℳ, 𝒰, constants)
 
     # Condensation on existing droplets, budget reduced by activation
-    Sᶜᵒⁿᵈ = condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, ρ, q, τᶜˡ, constants)
+    Sᶜᵒⁿᵈ = condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, constants)
     Sᶜᵒⁿᵈ = ifelse(isnan(Sᶜᵒⁿᵈ), zero(Sᶜᵒⁿᵈ), Sᶜᵒⁿᵈ)
     Sᶜᵒⁿᵈ_min = -max(0, qᶜˡ) / τᶜˡ
     Sᶜᵒⁿᵈ_eff = max(Sᶜᵒⁿᵈ - Sᵃᶜᵗ, Sᶜᵒⁿᵈ_min)
 
     # Rain evaporation (mass and number)
-    evap = rain_evaporation_2m(sb, categories.air_properties, q, max(0, qʳ), ρ, Nʳ, T, constants)
-    Sᵉᵛᵃᵖ = max(evap.evap_rate_1, -max(0, qʳ) / τⁿᵘᵐ)
+    evap = rain_evaporation_2m(sb, categories.air, q, max(0, qʳ), ρ, ρᵗʰ, Nʳ, T, constants)
+    Sᵉᵛᵃᵖ = max(evap.evap_rate_1, -sink_rate_cap(budget, qʳ))
     dNʳ_evap = evap.evap_rate_0
 
     # Collection: cloud liquid ↔ rain
@@ -632,94 +602,81 @@ end
 
     # ===== Coupled per-reservoir sink limiting =====
     #
-    # For each reservoir we compute separate limiting factors for mass and number,
-    # then use the MOST RESTRICTIVE (minimum) for both. This ensures microphysics
-    # cannot deplete mass faster than number or vice versa.
-
-    ε = eps(typeof(qᵛ))
+    # Each reservoir's sinks are scaled to what it can give (see `sink_fraction`). Cloud and
+    # rain carry a mass and a number, which are budgeted separately and then coupled (see
+    # `coupled_sink_fractions`), so that microphysics cannot remove more particles than mass.
 
     # Vapor (mass only — no number counterpart, no coupling needed)
     vapor_sink = max(0, Sᶜᵒⁿᵈ_eff) + max(0, Sᵃᶜᵗ)
-    max_vapor_rate = max(0, qᵛ) / τⁿᵘᵐ
-    α_vapor = ifelse(vapor_sink > max_vapor_rate, max_vapor_rate / max(vapor_sink, ε), one(qᵛ))
+    α_vapor = sink_fraction(budget, Val(:ρqᵛ), ρ, qᵛ, vapor_sink)
 
-    # Cloud liquid: coupled mass + number
+    # Cloud liquid: coupled mass + number. The number sinks are density tendencies.
     cloud_mass_sink   = -au.dq_lcl_dt - ac.dq_lcl_dt + max(0, -Sᶜᵒⁿᵈ_eff)
-    max_cloud_mass    = max(0, qᶜˡ) / τⁿᵘᵐ
-    α_cloud_mass      = ifelse(cloud_mass_sink > max_cloud_mass,
-                               max_cloud_mass / max(cloud_mass_sink, ε), one(qᶜˡ))
-
     cloud_number_sink = -au.dN_lcl_dt - dNᶜˡ_sc - ac.dN_lcl_dt - dNᶜˡ_adj_dn
-    max_cloud_number  = max(0, Nᶜˡ) / τⁿᵘᵐ
-    α_cloud_number    = ifelse(cloud_number_sink > max_cloud_number,
-                               max_cloud_number / max(cloud_number_sink, ε), one(Nᶜˡ))
-
-    α_cloud = min(α_cloud_mass, α_cloud_number)
+    α_cloud_mass      = sink_fraction(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, cloud_mass_sink)
+    α_cloud_number    = sink_fraction(budget, Val(:ρnᶜˡ), ρ, nᶜˡ, cloud_number_sink / ρ)
+    α_cloudᵐ, α_cloud, α_cloudⁿ = coupled_sink_fractions(budget, α_cloud_mass, α_cloud_number)
 
     # Rain: coupled mass + number
     rain_mass_sink   = max(0, -Sᵉᵛᵃᵖ)
-    max_rain_mass    = max(0, qʳ) / τⁿᵘᵐ
-    α_rain_mass      = ifelse(rain_mass_sink > max_rain_mass,
-                              max_rain_mass / max(rain_mass_sink, ε), one(qʳ))
-
     rain_number_sink = -dNʳ_sc - dNʳ_evap - dNʳ_adj_dn
-    max_rain_number  = max(0, Nʳ) / τⁿᵘᵐ
-    α_rain_number    = ifelse(rain_number_sink > max_rain_number,
-                              max_rain_number / max(rain_number_sink, ε), one(Nʳ))
-
-    α_rain = min(α_rain_mass, α_rain_number)
+    α_rain_mass      = sink_fraction(budget, Val(:ρqʳ), ρ, qʳ, rain_mass_sink)
+    α_rain_number    = sink_fraction(budget, Val(:ρnʳ), ρ, nʳ, rain_number_sink / ρ)
+    α_rainᵐ, α_rain, α_rainⁿ = coupled_sink_fractions(budget, α_rain_mass, α_rain_number)
 
     # Aerosol (number only — no mass counterpart)
     aerosol_source = max(0, dNᶜˡ_act)
-    max_aerosol_rate = max(0, Nᵃ) / τⁿᵘᵐ
-    α_aerosol = ifelse(aerosol_source > max_aerosol_rate,
-                       max_aerosol_rate / max(aerosol_source, ε), one(Nᵃ))
+    α_aerosol = sink_fraction(budget, Val(:ρnᵃ), ρ, nᵃ, aerosol_source / ρ)
 
     # ===== Apply coupled limiting =====
 
     # Limited process rates
-    Sᶜᵒⁿᵈ_lim    = α_vapor * max(0, Sᶜᵒⁿᵈ_eff) - α_cloud * max(0, -Sᶜᵒⁿᵈ_eff)
+    Sᶜᵒⁿᵈ_lim    = α_vapor * max(0, Sᶜᵒⁿᵈ_eff) - α_cloudᵐ * max(0, -Sᶜᵒⁿᵈ_eff)
     Sᵃᶜᵗ_lim     = α_vapor * Sᵃᶜᵗ
-    Sᵉᵛᵃᵖ_lim    = α_rain * Sᵉᵛᵃᵖ
-    au_dq_lcl_lim = α_cloud * au.dq_lcl_dt
-    ac_dq_lcl_lim = α_cloud * ac.dq_lcl_dt
+    Sᵉᵛᵃᵖ_lim    = α_rainᵐ * Sᵉᵛᵃᵖ
+    au_dq_lcl_lim = α_cloudᵐ * au.dq_lcl_dt
+    ac_dq_lcl_lim = α_cloudᵐ * ac.dq_lcl_dt
 
     # Mass tendencies — conserved: ρqᵛ_phys + ρqᶜˡ_phys + ρqʳ_phys = 0
     ρqᵛ_phys  = ρ * (-(Sᶜᵒⁿᵈ_lim + Sᵃᶜᵗ_lim) - Sᵉᵛᵃᵖ_lim)
     ρqᶜˡ_phys = ρ * (  Sᶜᵒⁿᵈ_lim + Sᵃᶜᵗ_lim  + au_dq_lcl_lim + ac_dq_lcl_lim)
     ρqʳ_phys  = ρ * (                           -au_dq_lcl_lim - ac_dq_lcl_lim + Sᵉᵛᵃᵖ_lim)
 
-    # Cloud number: sinks use SAME α_cloud as mass, sources limited by aerosol budget
-    Σ_dNᶜˡ = (α_cloud * (au.dN_lcl_dt + dNᶜˡ_sc + ac.dN_lcl_dt + dNᶜˡ_adj_dn)
+    # Cloud number: the sinks that accompany a mass transfer are coupled to it, those that
+    # change number alone are limited by the number; sources are limited by the aerosol budget
+    Σ_dNᶜˡ = (α_cloud * (au.dN_lcl_dt + ac.dN_lcl_dt)
+              + α_cloudⁿ * (dNᶜˡ_sc + dNᶜˡ_adj_dn)
               + dNᶜˡ_adj_up
               + α_aerosol * dNᶜˡ_act)
 
-    # Rain number: cloud→rain sources scaled by α_cloud, rain sinks by α_rain
+    # Rain number: cloud→rain sources scaled as the cloud sinks they come from, rain sinks by the rain budget
     Σ_dNʳ = (α_cloud * au.dN_rai_dt + dNʳ_br + dNʳ_adj_up
-             + α_rain * (dNʳ_sc + dNʳ_evap + dNʳ_adj_dn))
+             + α_rain * dNʳ_evap
+             + α_rainⁿ * (dNʳ_sc + dNʳ_adj_dn))
 
     # Aerosol number: activation sink
     dNᵃ_lim = -α_aerosol * dNᶜˡ_act
 
     # ===== Numerical relaxation guards =====
 
-    # Mass: conserved routing v→cl, cl→r, r→v
-    δᵛ  = ifelse(qᵛ  ≥ 0, zero(ρqᵛ_phys),  -ρ * qᵛ  / τⁿᵘᵐ - ρqᵛ_phys)
-    δᶜˡ = ifelse(qᶜˡ ≥ 0, zero(ρqᶜˡ_phys), -ρ * qᶜˡ / τⁿᵘᵐ - ρqᶜˡ_phys)
-    δʳ  = ifelse(qʳ  ≥ 0, zero(ρqʳ_phys),  -ρ * qʳ  / τⁿᵘᵐ - ρqʳ_phys)
+    # Mass: conserved by taking each correction from the reservoir's exchange partner. Negative
+    # vapor relaxes by drawing on cloud liquid, negative cloud liquid on rain, negative rain on vapor.
+    δᵛ  = negative_value_relaxation(budget, Val(:ρqᵛ),  ρ, qᵛ,  ρqᵛ_phys)
+    δᶜˡ = negative_value_relaxation(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, ρqᶜˡ_phys)
+    δʳ  = negative_value_relaxation(budget, Val(:ρqʳ),  ρ, qʳ,  ρqʳ_phys)
 
-    ρqᵛ  = ρqᵛ_phys  + δᵛ  - δʳ
-    ρqᶜˡ = ρqᶜˡ_phys + δᶜˡ - δᵛ
-    ρqʳ  = ρqʳ_phys  + δʳ  - δᶜˡ
+    gᵛ  = relaxation_donor_fraction(budget, Val(:ρqᵛ),  ρqᵛ_phys,  δʳ)
+    gᶜˡ = relaxation_donor_fraction(budget, Val(:ρqᶜˡ), ρqᶜˡ_phys, δᵛ)
+    gʳ  = relaxation_donor_fraction(budget, Val(:ρqʳ),  ρqʳ_phys,  δᶜˡ)
 
-    # Number: relaxation for negative values
-    Sⁿᵘᵐ_cl   = -Nᶜˡ / τⁿᵘᵐ
-    Sⁿᵘᵐ_rain = -Nʳ  / τⁿᵘᵐ
-    Sⁿᵘᵐ_aer  = -Nᵃ  / τⁿᵘᵐ
+    ρqᵛ  = ρqᵛ_phys  + gᶜˡ * δᵛ  - gᵛ  * δʳ
+    ρqᶜˡ = ρqᶜˡ_phys + gʳ  * δᶜˡ - gᶜˡ * δᵛ
+    ρqʳ  = ρqʳ_phys  + gᵛ  * δʳ  - gʳ  * δᶜˡ
 
-    ρnᶜˡ = ifelse(nᶜˡ ≥ 0, Σ_dNᶜˡ, Sⁿᵘᵐ_cl)
-    ρnʳ  = ifelse(nʳ  ≥ 0, Σ_dNʳ,  Sⁿᵘᵐ_rain)
-    ρnᵃ  = ifelse(nᵃ  ≥ 0, dNᵃ_lim, Sⁿᵘᵐ_aer)
+    # Number: relaxation for negative values. Numbers are not conserved, so nothing is drawn on.
+    ρnᶜˡ = Σ_dNᶜˡ  + negative_value_relaxation(budget, Val(:ρnᶜˡ), ρ, nᶜˡ, Σ_dNᶜˡ)
+    ρnʳ  = Σ_dNʳ   + negative_value_relaxation(budget, Val(:ρnʳ),  ρ, nʳ,  Σ_dNʳ)
+    ρnᵃ  = dNᵃ_lim + negative_value_relaxation(budget, Val(:ρnᵃ),  ρ, nᵃ,  dNᵃ_lim)
 
     return (; ρqᵛ, ρqᶜˡ, ρqʳ, ρnᶜˡ, ρnʳ, ρnᵃ)
 end
@@ -771,10 +728,11 @@ const rⁿᵘᶜ = 5e-11  # 0.05 nm
     velocities⁺ = (; u = ℳ.velocities.u, v = ℳ.velocities.v, w = w⁺)
     ℳ⁺ = WarmPhaseTwoMomentState(ℳ.qᶜˡ, ℳ.nᶜˡ, ℳ.qʳ, ℳ.nʳ, ℳ.nᵃ, velocities⁺)
 
-    # Supersaturation - activation only occurs when air is supersaturated (S > 0)
+    # Supersaturation - activation only occurs when air is supersaturated (𝒮 > 0).
+    # It is evaluated at the thermodynamic state density, not at ρ (ρᵣ on the anelastic core).
     T = temperature(𝒰, constants)
     q = 𝒰.moisture_mass_fractions
-    S = supersaturation(T, ρ, q, constants, PlanarLiquidSurface())
+    𝒮 = supersaturation(T, density(𝒰, constants), q, constants, PlanarLiquidSurface())
 
     # Target: fraction of available aerosol that should activate
     N★ = aerosol_activated_fraction(aerosol_activation, aps, ρ, ℳ⁺, 𝒰, constants) * Nᵃ⁺
@@ -786,13 +744,13 @@ const rⁿᵘᶜ = 5e-11  # 0.05 nm
     τⁿᵘᶜ = aerosol_activation.nucleation_timescale
 
     # Convert to rate [1/m³/s], zero if subsaturated
-    dNᶜˡ_act = ifelse(S > 0, ΔNᵃᶜᵗ / τⁿᵘᶜ, zero(ρ))
+    dNᶜˡ_act = ifelse(𝒮 > 0, ΔNᵃᶜᵗ / τⁿᵘᶜ, zero(ρ))
 
     return dNᶜˡ_act
 end
 
 """
-    aerosol_activation_mass_tendency(aerosol_activation, aps, ρ, ℳ, 𝒰, constants)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the cloud liquid mass tendency from aerosol activation.
 
@@ -802,9 +760,9 @@ the corresponding mass source term for cloud liquid water.
 
 The activation radius is derived from Köhler theory:
 ```math
-r_{act} = \\frac{2A}{3 S}
+r_{act} = \\frac{2A}{3 𝒮}
 ```
-where ``A = 2σ/(ρ_w R_v T)`` is the curvature parameter and ``S`` is the
+where ``A = 2σ/(ρ_w R_v T)`` is the curvature parameter and ``𝒮`` is the
 instantaneous supersaturation. See eq. 19 in [Abdul-Razzak et al. (1998)](@cite AbdulRazzakGhan1998).
 
 The mass tendency is then:
@@ -827,7 +785,7 @@ Mass tendency for cloud liquid [kg/kg/s]
     constants,
 ) where {FT}
 
-    ap = aerosol_activation.activation_parameters
+    ap = aerosol_activation.activation
 
     # Compute number tendency using the disequilibrium approach
     dNᶜˡ_act = aerosol_activation_tendency(aerosol_activation, aps, ρ, ℳ, 𝒰, constants)
@@ -838,7 +796,7 @@ Mass tendency for cloud liquid [kg/kg/s]
 
     # Compute activation radius from Köhler theory
     # A = 2σ / (ρw * Rv * T) is the curvature parameter
-    # r_act = 2A / (3S) for the critical radius at supersaturation S
+    # r_act = 2A / (3𝒮) for the critical radius at supersaturation 𝒮
     Rᵛ = vapor_gas_constant(constants)
     ρᴸ = ap.ρ_w  # intrinsic density of liquid water [kg/m³]
     σ = ap.σ     # surface tension [N/m]
@@ -847,12 +805,12 @@ Mass tendency for cloud liquid [kg/kg/s]
 
     # Use instantaneous supersaturation to compute activation radius
     # Following CloudMicrophysics parcel model: use r_nuc as fallback when no activation or no supersaturation
-    S = supersaturation(T, ρ, q, constants, PlanarLiquidSurface())
+    𝒮 = supersaturation(T, density(𝒰, constants), q, constants, PlanarLiquidSurface())
 
-    # Compute radius: rᵃᶜᵗ = 2A / (3S), capped at 1 μm (1e-6 m)
-    # Use rⁿᵘᶜ as fallback when S is negligible (no supersaturation) or no activation
-    is_activating = (dNᶜˡ_act > eps(FT)) & (S > eps(FT))
-    rᵃᶜᵗ = ifelse(is_activating, min(FT(1e-6), 2 * A / (3 * max(S, eps(FT)))), rⁿᵘᶜ)
+    # Compute radius: rᵃᶜᵗ = 2A / (3𝒮), capped at 1 μm (1e-6 m)
+    # Use rⁿᵘᶜ as fallback when 𝒮 is negligible (no supersaturation) or no activation
+    is_activating = (dNᶜˡ_act > eps(FT)) & (𝒮 > eps(FT))
+    rᵃᶜᵗ = ifelse(is_activating, min(FT(1e-6), 2 * A / (3 * max(𝒮, eps(FT)))), FT(rⁿᵘᶜ))
 
     # Mass of a single activated droplet [kg]
     # m = (4π/3) * r³ * ρᴸ
@@ -866,7 +824,7 @@ Mass tendency for cloud liquid [kg/kg/s]
 end
 
 """
-    aerosol_activated_fraction(aerosol_activation, aps, ρ, ℳ, 𝒰, constants)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the fraction of aerosol that activates given current thermodynamic conditions.
 Uses the maximum supersaturation to determine which aerosol modes activate.
@@ -880,7 +838,7 @@ Uses the maximum supersaturation to determine which aerosol modes activate.
     constants,
 ) where {FT}
 
-    ap = aerosol_activation.activation_parameters
+    ap = aerosol_activation.activation
     ad = aerosol_activation.aerosol_distribution
 
     # Compute maximum supersaturation
@@ -908,7 +866,7 @@ Uses the maximum supersaturation to determine which aerosol modes activate.
         # Guard against log(0) or log(negative): when Sᵐᵃˣ ≈ 0, no activation occurs
         Sᵐᵃˣ_safe = max(eps(FT), Sᵐᵃˣ)
         Sᶜʳⁱᵗ_safe = max(eps(FT), Sᶜʳⁱᵗ)
-        ϕ = 2 * log(Sᶜʳⁱᵗ_safe / Sᵐᵃˣ_safe) / 3 / sqrt(2) / log(mode.stdev)
+        ϕ = 2 * log(Sᶜʳⁱᵗ_safe / Sᵐᵃˣ_safe) / 3 / sqrt(FT(2)) / log(mode.stdev)
         fᵃᶜᵗ = (1 - erf(ϕ)) / 2
 
         Nᵃᶜᵗ += fᵃᶜᵗ * Nᵐᵒᵈᵉ
@@ -935,48 +893,15 @@ end
 ##### Fused microphysics tendency for WPNE2M
 #####
 #
-# All 6 tendencies are computed together in `wpne2m_tendencies`. We override
-# `compute_microphysical_tendencies!` to compute the bundle once per cell and
-# write to all 6 G fields in a single kernel.
+# All 6 tendencies are computed together in `wpne2m_tendencies`, budgeted against the
+# coming stage, and written to their G fields in a single kernel (see sink_budgets.jl).
 
-@kernel function _compute_wpne2m_tendencies!(Gρqᵛ, Gρqᶜˡ, Gρqʳ, Gρnᶜˡ, Gρnʳ, Gρnᵃ,
-                                             grid, microphysics, dynamics, formulation,
-                                             constants, specific_prognostic_moisture,
-                                             microphysical_fields, velocities)
-    i, j, k = @index(Global, NTuple)
+@inline fused_tendencies(bμp::WPNE2M, ρ, ℳ, 𝒰, constants, budget) = wpne2m_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget)
 
-    ρ_field = AtmosphereModels.total_density(dynamics)
-    @inbounds ρ = ρ_field[i, j, k]
-    @inbounds qᵛ = specific_prognostic_moisture[i, j, k]
+# WPNE2M's microphysical_state stores velocities (aerosol activation depends on w),
+# so we need the full grid_microphysical_state which interpolates u, v, w to centers.
+@inline fused_microphysical_state(i, j, k, grid, bμp::WPNE2M, μ, ρ, 𝒰, velocities) =
+    AtmosphereModels.grid_microphysical_state(i, j, k, grid, bμp, μ, ρ, 𝒰, velocities)
 
-    # Reconstruct moisture fractions and thermodynamic state at this cell.
-    q = AtmosphereModels.grid_moisture_fractions(i, j, k, grid, microphysics, ρ, qᵛ, microphysical_fields)
-    𝒰 = AtmosphereModels.diagnose_thermodynamic_state(i, j, k, grid, formulation, dynamics, q)
-
-    # WPNE2M's microphysical_state stores velocities (aerosol activation depends on w),
-    # so we need the full grid_microphysical_state which interpolates u, v, w to centers.
-    ℳ = AtmosphereModels.grid_microphysical_state(i, j, k, grid, microphysics, microphysical_fields, ρ, 𝒰, velocities)
-
-    G = wpne2m_tendencies(microphysics, ρ, ℳ, 𝒰, constants)
-
-    @inbounds Gρqᵛ[i, j, k]  += G.ρqᵛ
-    @inbounds Gρqᶜˡ[i, j, k] += G.ρqᶜˡ
-    @inbounds Gρqʳ[i, j, k]  += G.ρqʳ
-    @inbounds Gρnᶜˡ[i, j, k] += G.ρnᶜˡ
-    @inbounds Gρnʳ[i, j, k]  += G.ρnʳ
-    @inbounds Gρnᵃ[i, j, k]  += G.ρnᵃ
-end
-
-function AtmosphereModels.compute_microphysical_tendencies!(microphysics::WPNE2M, model)
-    grid = model.grid
-    arch = grid.architecture
-    G = model.timestepper.Gⁿ
-
-    launch!(arch, grid, :xyz, _compute_wpne2m_tendencies!,
-            G.ρqᵛ, G.ρqᶜˡ, G.ρqʳ, G.ρnᶜˡ, G.ρnʳ, G.ρnᵃ,
-            grid, microphysics, model.dynamics, model.formulation,
-            model.thermodynamic_constants, AtmosphereModels.specific_prognostic_moisture(model),
-            model.microphysical_fields, AtmosphereModels.transport_velocities(model))
-
-    return nothing
-end
+AtmosphereModels.compute_microphysical_tendencies!(microphysics::WPNE2M, model) =
+    compute_fused_bulk_tendencies!(microphysics, model)

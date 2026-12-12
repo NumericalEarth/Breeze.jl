@@ -21,7 +21,9 @@ Fields
 - `total_density`: Diagnosed total air density ρ = ρᵈ + Σρˣ (used for thermodynamics, scalar advection, EOS, buoyancy)
 - `pressure`: Diagnostic pressure field p = ρ Rᵐ T
 - `standard_pressure`: Reference pressure pˢᵗ for potential temperature (default 10⁵ Pa)
-- `surface_pressure`: Mean pressure at the bottom of the atmosphere p₀
+- `base_pressure`: Mean pressure of the reference atmosphere at ``z = 0`` (p₀). The
+  pressure at the ground is [`surface_pressure`](@ref AtmosphereModels.surface_pressure), which
+  the reference state derives from it
 - `time_discretization`: Time discretization scheme ([`SplitExplicitTimeDiscretization`](@ref) or [`ExplicitTimeStepping`](@ref))
 - `reference_state`: The single fixed hydrostatically-balanced reference state for base-state
   pressure/buoyancy correction (perturbation-form PGF), or `nothing` when disabled. An
@@ -47,7 +49,7 @@ struct CompressibleDynamics{TD, D, DT, P, FT, RS, TM, CV, CM}
     total_density :: DT                        # ρ = ρᵈ + Σρˣ (diagnosed; thermo/advection/EOS/buoyancy)
     pressure :: P                              # p = ρ R^m T (diagnostic)
     standard_pressure :: FT                    # pˢᵗ (reference pressure for potential temperature)
-    surface_pressure :: FT                     # p₀ (mean pressure at the bottom of the atmosphere)
+    base_pressure :: FT                     # p₀ (reference-atmosphere pressure at z = 0)
     reference_state :: RS                      # single grid-polymorphic ExnerReferenceState (1D flat / 3D terrain) or Nothing
     terrain_metrics :: TM                      # TerrainMetrics for terrain-following coordinates (or Nothing) — the "is terrain?" signal
     contravariant_vertical_velocity :: CV      # w̃ diagnostic field (or Nothing)
@@ -63,7 +65,7 @@ struct AutoReference end
 Base.summary(::AutoReference) = "auto (standard-atmosphere reference)"
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct `CompressibleDynamics`. The density and pressure fields are materialized
 later in the model constructor.
@@ -78,7 +80,9 @@ Keyword Arguments
 =================
 
 - `standard_pressure`: Reference pressure for potential temperature (default: 10⁵ Pa)
-- `surface_pressure`: Mean surface pressure (default: 101325.0 Pa)
+- `base_pressure`: Mean pressure of the reference atmosphere at ``z = 0``
+  (default: 101325.0 Pa). A datum, not the pressure at the ground: over terrain, or on a domain
+  whose bottom is raised, the two differ by ``O(ρgh)``
 - `reference_potential_temperature`: Potential temperature for building a fixed
   hydrostatically-balanced reference state used in base-state subtraction. Can be a constant `θ₀`
   or a function `θ(z)`. Default: `nothing`, which uses the automatic `θᵣ = 288` K profile when
@@ -113,7 +117,7 @@ Keyword Arguments
 """
 function CompressibleDynamics(time_discretization::TD = ExplicitTimeStepping();
                               standard_pressure = 1e5,
-                              surface_pressure = 101325.0,
+                              base_pressure = 101325.0,
                               reference_potential_temperature = nothing,
                               reference_temperature = nothing,
                               reference_vapor_mass_fraction = nothing,
@@ -121,7 +125,10 @@ function CompressibleDynamics(time_discretization::TD = ExplicitTimeStepping();
                               terrain_metrics = nothing,
                               reference_state = :auto,
                               temperature_tolerance = nothing,
-                              temperature_maxiter = nothing) where TD
+                              temperature_maxiter = nothing,
+                              surface_pressure = nothing) where TD
+
+    reject_renamed_surface_pressure(surface_pressure)
 
     if temperature_tolerance !== nothing || temperature_maxiter !== nothing
         throw(ArgumentError("The `temperature_tolerance` and `temperature_maxiter` keyword arguments \
@@ -135,9 +142,9 @@ function CompressibleDynamics(time_discretization::TD = ExplicitTimeStepping();
     reference_state === :auto || reference_state === nothing ||
         throw(ArgumentError("`reference_state` must be `:auto` or `nothing`; received $(repr(reference_state))."))
 
-    FT = float(promote_type(typeof(standard_pressure), typeof(surface_pressure)))
+    FT = float(promote_type(typeof(standard_pressure), typeof(base_pressure)))
     pˢᵗ = convert(FT, standard_pressure)
-    p₀ = convert(FT, surface_pressure)
+    p₀ = convert(FT, base_pressure)
     # An explicit reference profile (θ₀, T₀, or a moist NamedTuple). `nothing` means none was given.
     # If reference_temperature or reference_vapor_mass_fraction is present, wrap in a NamedTuple to
     # distinguish from a bare θ₀ spec.
@@ -182,11 +189,13 @@ Adapt.adapt_structure(to, dynamics::CompressibleDynamics) =
                          adapt(to, dynamics.total_density),
                          adapt(to, dynamics.pressure),
                          dynamics.standard_pressure,
-                         dynamics.surface_pressure,
+                         dynamics.base_pressure,
                          adapt(to, dynamics.reference_state),
                          adapt(to, dynamics.terrain_metrics),
                          adapt(to, dynamics.contravariant_vertical_velocity),
                          adapt(to, dynamics.contravariant_vertical_momentum))
+
+@regional CompressibleDynamics
 
 # The compressible θˡⁱ→T inversion is implicit (T = (ρRᵐT/pˢᵗ)^κ θ + ΔL/cᵖᵐ), so the
 # default temperature solver iterates to convergence. The anelastic inversion is
@@ -216,7 +225,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Materialize a stub `CompressibleDynamics` into a full dynamics object with density and pressure fields.
 """
@@ -233,7 +242,7 @@ function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, g
 
     FT = eltype(grid)
     standard_pressure = convert(FT, dynamics.standard_pressure)
-    surface_pressure = convert(FT, dynamics.surface_pressure)
+    base_pressure = convert(FT, dynamics.base_pressure)
 
     # The reference-spec slot, set by the constructor:
     #   `nothing`           → reference explicitly disabled,
@@ -268,10 +277,10 @@ function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, g
         nothing
     elseif auto_reference
         build_reference_state(grid, terrain_metrics, FT(288),
-                              surface_pressure, standard_pressure, thermodynamic_constants)
+                              base_pressure, standard_pressure, thermodynamic_constants)
     else
         build_reference_state(grid, terrain_metrics, ref_spec,
-                              surface_pressure, standard_pressure, thermodynamic_constants)
+                              base_pressure, standard_pressure, thermodynamic_constants)
     end
 
     # Contravariant transport fields exist on terrain grids regardless of the reference state.
@@ -290,11 +299,11 @@ function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, g
     if reference_state isa ExnerReferenceState
         seed_pressure!(pressure, grid, reference_state.pressure)
     else
-        seed_pressure!(pressure, grid, surface_pressure)
+        seed_pressure!(pressure, grid, base_pressure)
     end
 
     return CompressibleDynamics(dynamics.time_discretization, density, total_density, pressure,
-                                standard_pressure, surface_pressure, reference_state,
+                                standard_pressure, base_pressure, reference_state,
                                 terrain_metrics,
                                 contravariant_vertical_velocity,
                                 contravariant_vertical_momentum)
@@ -318,19 +327,19 @@ end
 # Explicit-profile reference on a height-coordinate grid: a 1D-column `ExnerReferenceState`
 # (or 3D when the profile depends on the horizontal coordinates). The terrain-following method is
 # defined in `terrain_compressible_physics.jl`.
-build_reference_state(grid, ::Nothing, ref_spec, surface_pressure, standard_pressure, constants) =
-    ExnerReferenceState(grid, constants; surface_pressure, standard_pressure, exner_kwargs(ref_spec)...)
+build_reference_state(grid, ::Nothing, ref_spec, base_pressure, standard_pressure, constants) =
+    ExnerReferenceState(grid, constants; base_pressure, standard_pressure, exner_kwargs(ref_spec)...)
 
 function seed_pressure!(pressure, grid, pressure_reference)
     arch = grid.architecture
-    launch!(arch, grid, :xyz, _seed_pressure_from_field!, pressure, pressure_reference)
+    @apply_regionally launch!(arch, grid, :xyz, _seed_pressure_from_field!, pressure, pressure_reference)
     fill_halo_regions!(pressure)
     return nothing
 end
 
 function seed_pressure!(pressure, grid, pressure_value::Number)
     arch = grid.architecture
-    launch!(arch, grid, :xyz, _seed_pressure_from_value!, pressure, pressure_value)
+    @apply_regionally launch!(arch, grid, :xyz, _seed_pressure_from_value!, pressure, pressure_value)
     fill_halo_regions!(pressure)
     return nothing
 end
@@ -350,7 +359,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the dynamics pressure for `CompressibleDynamics`.
 For compressible dynamics, there is no background/anomaly decomposition - returns the
@@ -359,7 +368,7 @@ prognostic pressure field, computed diagnostically from the equation of state.
 AtmosphereModels.dynamics_pressure(dynamics::CompressibleDynamics) = dynamics.pressure
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the pressure anomaly for `CompressibleDynamics`.
 For compressible dynamics, there is no decomposition - returns zero.
@@ -367,7 +376,7 @@ For compressible dynamics, there is no decomposition - returns zero.
 AtmosphereModels.pressure_anomaly(dynamics::CompressibleDynamics) = 0
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the total pressure for `CompressibleDynamics`, in Pa.
 """
@@ -387,14 +396,14 @@ AtmosphereModels.total_pressure(dynamics::CompressibleDynamics) = dynamics.press
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the prognostic density field for `CompressibleDynamics`.
 """
-AtmosphereModels.dynamics_density(dynamics::CompressibleDynamics) = dynamics.dry_density
+AtmosphereModels.continuity_density(dynamics::CompressibleDynamics) = dynamics.dry_density
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a `CompressibleDynamics` identical to `dynamics` but with its `time_discretization`
 replaced. Every field (densities, pressure, reference and terrain states) is shared by
@@ -407,14 +416,14 @@ with_time_discretization(dynamics::CompressibleDynamics, time_discretization) =
                          dynamics.total_density,
                          dynamics.pressure,
                          dynamics.standard_pressure,
-                         dynamics.surface_pressure,
+                         dynamics.base_pressure,
                          dynamics.reference_state,
                          dynamics.terrain_metrics,
                          dynamics.contravariant_vertical_velocity,
                          dynamics.contravariant_vertical_momentum)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a copy of `time_discretization` with its upper sponge removed. The adiabatic-balance
 excursion must be reversible, and the sponge (like divergence damping) is an irreversible term;
@@ -431,7 +440,6 @@ without_sponge(td::SplitExplicitTimeDiscretization) =
                                     td.vertical_momentum_tendency_factor,
                                     td.vertical_pressure_tendency_factor,
                                     td.final_stage_vertical_pressure_tendency_factor,
-                                    td.apply_first_substep_pressure_gradient,
                                     td.damping,
                                     nothing,
                                     td.substep_distribution,
@@ -452,8 +460,33 @@ AtmosphereModels.adiabatic_twin_dynamics(dynamics::CompressibleDynamics, time_st
 
 # Total air density ρ = ρᵈ + Σρˣ (diagnosed once per update into `total_density`); this is the
 # density used by the thermodynamics, scalar advection, equation of state, and buoyancy. The
-# coupling density `dynamics_density` (ρᵈ) is used only by velocity/momentum/continuity/ρθ.
+# continuity density `continuity_density` (ρᵈ) is used only by velocity/momentum/continuity/ρθ.
 AtmosphereModels.total_density(dynamics::CompressibleDynamics) = dynamics.total_density
+
+# Sedimentation drains the diagnosed total density but not the prognostic dry density (its
+# continuity has no sedimentation source), so every mass fraction renormalizes: the composition
+# moves toward the falling phase along q̂ˣ − q (see `sedimentation_composition_increment`).
+@inline function AtmosphereModels.sedimentation_composition_increment(::CompressibleDynamics, q, phase)
+    q̂ = AtmosphereModels.unit_composition(phase, q)
+    return MoistureMassFractions(q̂.vapor - q.vapor, q̂.liquid - q.liquid, q̂.ice - q.ice)
+end
+
+# Isolated sedimentation holds gas partial densities fixed: dp/p = dT/T and
+# ρ cᵛᵐ dT/dt = Q_h - Σ hˣ rˣ. With ĉᵖ Π θ = cᵖᵐ T − Hᶜ and Π = (p / pˢᵗ)^κ,
+# dθ/dT = cᵖᵐ [1 - κ(1 - Hᶜ / (cᵖᵐ T))] / (ĉᵖ Π).
+# Only phase enthalpy crosses a face; mixture subtraction belongs in the local χ.
+@inline function PotentialTemperatureFormulations.sedimentation_thermal_response(::CompressibleDynamics, κ̂,
+                                                                                q, constants, T, Π)
+    cᵖᵐ = mixture_heat_capacity(q, constants)
+    Rᵐ = mixture_gas_constant(q, constants)
+    ĉᵖ = vapor_equivalent_heat_capacity(q, constants)
+    κ = exner_exponent(κ̂, q, constants)
+    Hᶜ = condensate_latent_energy(q, constants)
+    hˡ = constants.liquid.heat_capacity * T - absolute_zero_latent_heat(constants, constants.liquid)
+    hⁱ = constants.ice.heat_capacity * T - absolute_zero_latent_heat(constants, constants.ice)
+    β = cᵖᵐ * (1 - κ * (1 - Hᶜ / (cᵖᵐ * T))) / (ĉᵖ * (cᵖᵐ - Rᵐ) * Π)
+    return (hˡ, hⁱ), β
+end
 
 #####
 ##### Prognostic fields
@@ -464,23 +497,44 @@ AtmosphereModels.prognostic_dynamics_field_names(::CompressibleDynamics) = (:ρ�
 AtmosphereModels.additional_dynamics_field_names(::CompressibleDynamics) = ()
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return prognostic fields specific to compressible dynamics.
 Returns the density field as a prognostic variable.
 """
 AtmosphereModels.dynamics_prognostic_fields(dynamics::CompressibleDynamics) = (; ρᵈ=dynamics.dry_density)
 
+# Both are full three-dimensional fields, so they adapt like the temperature and are safe to look up
+# positionally; see `AtmosphereModels.dynamics_auxiliary_fields`.
+AtmosphereModels.dynamics_auxiliary_fields(dynamics::CompressibleDynamics) =
+    (; p=dynamics.pressure, ρ=dynamics.total_density)
+
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a standard surface pressure for boundary condition regularization.
 For compressible dynamics, uses the standard atmospheric pressure (101325 Pa).
 """
-AtmosphereModels.surface_pressure(dynamics::CompressibleDynamics) = dynamics.surface_pressure
+AtmosphereModels.base_pressure(dynamics::CompressibleDynamics) = dynamics.base_pressure
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the reference pressure at the bottom face of each column, as a 2D field. Requires a
+materialized reference state: with `reference_state = nothing` there is no reference atmosphere
+whose ground pressure could be reported.
+"""
+AtmosphereModels.surface_pressure(dynamics::CompressibleDynamics) =
+    compressible_surface_pressure(dynamics.reference_state)
+
+compressible_surface_pressure(reference_state::ExnerReferenceState) = reference_state.surface_pressure
+
+compressible_surface_pressure(reference_state) =
+    throw(ArgumentError("CompressibleDynamics with reference_state=$(summary(reference_state)) carries \
+                         no materialized reference-state surface pressure"))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the standard pressure for potential temperature calculations.
 """
@@ -489,42 +543,13 @@ AtmosphereModels.standard_pressure(dynamics::CompressibleDynamics) = dynamics.st
 AtmosphereModels.dynamics_reference_state(dynamics::CompressibleDynamics) = dynamics.reference_state
 
 """
-$(TYPEDSIGNATURES)
-
-Return a reference state suitable for boundary-condition diagnostics.
-
-Boundary conditions are materialized before `materialize_dynamics` runs, so the
-stub `CompressibleDynamics.reference_state` field still holds the reference *spec*
-rather than an `ExnerReferenceState`. This method builds explicit and automatic
-references on demand using the same grid-dependent logic as `materialize_dynamics`,
-so boundary conditions that require a reference profile can be materialized before
-the dynamics. When the reference is disabled (`nothing`) or the dynamics has already
-been materialized, the existing value is returned.
-"""
-function AtmosphereModels.boundary_conditions_reference_state(dynamics::CompressibleDynamics, grid, thermodynamic_constants)
-    ref_spec = dynamics.reference_state
-    ref_spec === nothing && return nothing
-    ref_spec isa ExnerReferenceState && return ref_spec
-
-    standard_pressure = dynamics.standard_pressure
-    surface_pressure = dynamics.surface_pressure
-    terrain_metrics = materialize_terrain_metrics(dynamics, grid)
-    reference_profile = ref_spec isa AutoReference ? eltype(grid)(288) : ref_spec
-
-    return build_reference_state(grid, terrain_metrics, reference_profile,
-                                 surface_pressure, standard_pressure, thermodynamic_constants)
-end
-
-"""
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 `BulkDrag` under `CompressibleDynamics` requires the user to supply
 `surface_temperature` explicitly. Unlike `AnelasticDynamics`, compressible
 dynamics does not carry a reference profile from which a surface temperature
-can be unambiguously derived. A clean default would require either coupling
-to a surface model or diagnosing the surface state from the prognostic fields
-(which would make ρ₀ grid-dependent and break MO consistency at the surface);
-both are out of scope for now.
+can be unambiguously derived. A clean default requires coupling to a surface
+model or an explicitly prescribed surface temperature.
 """
 AtmosphereModels.default_drag_surface_temperature(::CompressibleDynamics, grid, constants) =
     throw(ArgumentError(
@@ -538,7 +563,7 @@ AtmosphereModels.default_drag_surface_temperature(::CompressibleDynamics, grid, 
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `nothing` for `CompressibleDynamics` - no pressure solver is needed.
 Pressure is computed directly from the equation of state.
@@ -546,7 +571,7 @@ Pressure is computed directly from the equation of state.
 AtmosphereModels.dynamics_pressure_solver(dynamics::CompressibleDynamics, grid) = nothing
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the default timestepper for `CompressibleDynamics` based on its `time_discretization`.
 
@@ -558,6 +583,15 @@ AtmosphereModels.default_timestepper(dynamics::CompressibleDynamics) =
 
 default_timestepper(::SplitExplicitTimeDiscretization) = :AcousticRungeKutta3
 default_timestepper(::ExplicitTimeStepping) = :SSPRungeKutta3
+
+# The slow tendencies of `SplitExplicitTimeDiscretization` omit the vertical pressure gradient and the
+# buoyancy, which only the acoustic substeps of `AcousticRungeKutta3` and `MultirateInfinitesimalStep` integrate
+AtmosphereModels.validate_timestepper(::Val{:AcousticRungeKutta3}, ::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) = nothing
+AtmosphereModels.validate_timestepper(::Val{:MultirateInfinitesimalStep}, ::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) = nothing
+
+AtmosphereModels.validate_timestepper(::Val{name}, ::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) where name =
+    throw(ArgumentError(string("CompressibleDynamics(SplitExplicitTimeDiscretization()) requires timestepper = ",
+                               ":AcousticRungeKutta3 or :MultirateInfinitesimalStep, got :", name, ".")))
 
 #####
 ##### Show methods
@@ -617,7 +651,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the pressure field for potential temperature diagnostics.
 For compressible dynamics, uses the actual pressure field.
@@ -625,16 +659,15 @@ For compressible dynamics, uses the actual pressure field.
 AtmosphereModels.Diagnostics.dynamics_pressure_for_potential_temperature(dynamics::CompressibleDynamics) = dynamics.pressure
 
 """
-$(TYPEDSIGNATURES)
-
-Return the density field for potential temperature diagnostics.
-For compressible dynamics, uses the diagnosed total air density (the moisture fractions need total ρ).
-"""
-AtmosphereModels.Diagnostics.dynamics_density_for_potential_temperature(dynamics::CompressibleDynamics) = dynamics.total_density
-
-"""
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the standard pressure for potential temperature diagnostics.
 """
 AtmosphereModels.Diagnostics.dynamics_standard_pressure(dynamics::CompressibleDynamics) = dynamics.standard_pressure
+
+# The compressible core closes the thermodynamics through `temperature_and_pressure`, which only
+# inverts liquid-ice potential temperature. Reject static energy at construction rather than with a
+# `MethodError` on the first state update.
+AtmosphereModels.materialize_formulation(::Val{:StaticEnergy}, ::CompressibleDynamics, grid, boundary_conditions) =
+    throw(ArgumentError("CompressibleDynamics does not yet support formulation=:StaticEnergy; " *
+                        "use formulation=:LiquidIcePotentialTemperature"))

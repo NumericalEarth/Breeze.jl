@@ -1,28 +1,88 @@
 """
-Small, scheme-independent helpers shared across Breeze: guarded arithmetic, the
+Small, scheme-independent helpers shared across Breeze: property sums, guarded arithmetic, the
 Chebyshev–Gauss quadrature used to tabulate size-distribution integrals, and the
-`@adapt_architecture` macro that generates architecture-transfer methods for
-container structs.
+`@adapt_architecture` and `@regional` macros that generate architecture-transfer and
+multi-region access methods for container structs.
 """
 module Utils
 
-export safe_divide,
+export sum_properties,
+       safe_divide,
        chebyshev_gauss_nodes_weights,
        transform_to_diameter,
        jacobian_diameter_transform,
-       @adapt_architecture
+       @adapt_architecture,
+       @regional
 
 using Adapt: Adapt
-using DocStringExtensions: TYPEDSIGNATURES
+using DocStringExtensions: DocStringExtensions
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: on_architecture
+using Oceananigans.Utils: getregion, _getregion
+
+#####
+##### Docstring signatures
+#####
+
+# `DocStringExtensions.TYPEDSIGNATURES` with the default values of positional and keyword
+# arguments shown, as in `f(x, n::Int64=3; Δt=0.001)`. Breeze docstrings use it in place of
+# `TYPEDSIGNATURES`.
+#
+# Showing default values requires DocStringExtensions v0.10, where `TypedMethodSignatures` has
+# keyword arguments. In v0.9 it is an empty struct, so `hasmethod` tells the two versions apart
+# and v0.9 falls back to `TYPEDSIGNATURES` (as in SpeedyWeather/SpeedyWeather.jl#1398 and
+# CliMA/Oceananigans.jl#6490).
+const TYPEDSIGNATURES_WITH_DEFAULTS =
+    if hasmethod(DocStringExtensions.TypedMethodSignatures, Tuple{}, (:defaults,))
+        DocStringExtensions.TypedMethodSignatures(defaults = true)
+    else
+        DocStringExtensions.TYPEDSIGNATURES
+    end
+
+# `TYPEDSIGNATURES_WITH_DEFAULTS` without the inferred return type, for methods whose return
+# type is too long to be worth printing, such as a `Union` of deeply parametrized types.
+# DocStringExtensions v0.9 cannot omit the return type and falls back to `TYPEDSIGNATURES`.
+const TYPEDSIGNATURES_WITH_DEFAULTS_NO_RETURN =
+    if hasmethod(DocStringExtensions.TypedMethodSignatures, Tuple{}, (:defaults, :returns))
+        DocStringExtensions.TypedMethodSignatures(defaults = true, returns = false)
+    else
+        DocStringExtensions.TYPEDSIGNATURES
+    end
+
+#####
+##### Sums of selected properties
+#####
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the sum of the properties of `object` selected by the nonempty tuple `names`.
+Properties may be scalars, fields, or other values supporting `+`.
+
+A single selected property is returned unchanged. No scalar zero is added, so the
+sum also supports lazy field expressions. Callers handle empty selections.
+
+```jldoctest
+using Breeze.Utils: sum_properties
+sum_properties((a=1, b=2, c=4), (:a, :c))
+
+# output
+5
+```
+"""
+@inline sum_properties(object, names::Tuple{Symbol}) = getproperty(object, first(names))
+
+@inline function sum_properties(object, names::Tuple{Symbol, Vararg})
+    value = getproperty(object, first(names))
+    return value + sum_properties(object, Base.tail(names))
+end
 
 #####
 ##### Guarded arithmetic
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `a / b`, or `default` where `b` is exactly zero. Branch-free, so it is
 safe inside GPU kernels.
@@ -42,7 +102,7 @@ safe_divide(1.0, 0.0, -1.0)
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute Chebyshev–Gauss quadrature nodes and weights for `n` points.
 
@@ -87,7 +147,7 @@ chebyshev_gauss_nodes_weights(n::Int) =
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Map a Chebyshev–Gauss node `x ∈ [-1, 1]` to a particle diameter `D ∈ [0, ∞)`
 using `D = (scale/λ) (1+x)/(1-x+ε)`. The default `scale = 10` covers more than
@@ -99,7 +159,7 @@ using `D = (scale/λ) (1+x)/(1-x+ε)`. The default `scale = 10` covers more than
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Jacobian `dD/dx` of the diameter transform used by [`transform_to_diameter`](@ref).
 """
@@ -134,6 +194,32 @@ macro adapt_architecture(T)
         Adapt.adapt_structure(to, x::$T) = $T($(adapt_args...))
         Oceananigans.Architectures.on_architecture(arch, x::$T) = $T($(on_arch_args...))
     end)
+end
+
+#####
+##### Regional access for container structs on multi-region grids
+#####
+
+# TODO: this macro belongs in Oceananigans.Utils, which writes these methods by hand for each of its containers.
+"""
+    @regional T
+
+Generate `Oceananigans.Utils.getregion` and `_getregion` methods for `T` that rebuild it from the
+regionalized fields, so that a `T` holding fields on a `MultiRegionGrid` can be passed to
+`@apply_regionally`. `T` must be defined when the macro is expanded, and its type parameters must
+be deducible from the arguments of its positional constructor.
+"""
+macro regional(T)
+    fields = fieldnames(getfield(__module__, T))
+
+    # The two methods alternate as in Oceananigans, to keep the recursion through nested containers inferable
+    outer_args = [:(_getregion(getfield(x, $(QuoteNode(f))), r)) for f in fields]
+    inner_args = [:(getregion(getfield(x, $(QuoteNode(f))), r)) for f in fields]
+    T = esc(T)
+    return quote
+        @inline Oceananigans.Utils.getregion(x::$T, r) = $T($(outer_args...))
+        @inline Oceananigans.Utils._getregion(x::$T, r) = $T($(inner_args...))
+    end
 end
 
 end # module Utils

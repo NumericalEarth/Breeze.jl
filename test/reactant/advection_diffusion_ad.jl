@@ -73,12 +73,11 @@ function build_case(N, L, κ)
     T⁰  = CenterField(grid)
     dT⁰ = CenterField(grid)
     set!(dT⁰, 0.0)
-    dmodel = Enzyme.make_zero(model)
 
     xc = Reactant.to_rarray(Array(xnodes(grid, Center())))
     yc = Reactant.to_rarray(Array(ynodes(grid, Center())))
 
-    return model, dmodel, T⁰, dT⁰, xc, yc, L / N
+    return model, T⁰, dT⁰, xc, yc, L / N
 end
 
 function loss(model, T⁰, θ, xc, yc, Δt, Nₛ, Δx)
@@ -99,9 +98,10 @@ function loss(model, T⁰, θ, xc, yc, Δt, Nₛ, Δx)
     return Δx^2 * sum(interior(model.tracers.ρc) .^ 2)
 end
 
-function grad_loss(model, dmodel, T⁰, dT⁰, θ, dθ, xc, yc, Δt, Nₛ, Δx)
+function grad_loss(model, T⁰, dT⁰, θ, dθ, xc, yc, Δt, Nₛ, Δx)
     parent(dT⁰) .= 0
     dθ .= 0
+    dmodel = Enzyme.make_zero(model)
     _, J = Enzyme.autodiff(
         Enzyme.set_strong_zero(Enzyme.ReverseWithPrimal),
         loss, Enzyme.Active,
@@ -130,14 +130,15 @@ end
         Nₛ = ceil(Int, _t_f / Δt)
         Δt = _t_f / Nₛ
 
-        model, dmodel, T⁰, dT⁰, xc, yc, _ = build_case(N, _L, _κ)
+        model, T⁰, dT⁰, xc, yc, _ = build_case(N, _L, _κ)
         θ  = Reactant.to_rarray(Float64[_A, _σ₀, _U₀])
         dθ = Reactant.to_rarray(zeros(3))
 
-        compiled = Reactant.@compile raise_first = true raise = true sync = true grad_loss(
-            model, dmodel, T⁰, dT⁰, θ, dθ, xc, yc, Δt, Nₛ, Δx)
+        compile_options = CompileOptions(; raise_first = true, raise = true, sync = true)
+        compiled = @with_stack_size Reactant.@compile compile_options=compile_options grad_loss(
+                model, T⁰, dT⁰, θ, dθ, xc, yc, Δt, Nₛ, Δx)
 
-        dθ_result, J_ad = compiled(model, dmodel, T⁰, dT⁰, θ, dθ, xc, yc, Δt, Nₛ, Δx)
+        dθ_result, J_ad = compiled(model, T⁰, dT⁰, θ, dθ, xc, yc, Δt, Nₛ, Δx)
         J_ad  = Float64(J_ad)
         grads = Array(dθ_result)
 

@@ -6,10 +6,10 @@
 ##### handed — splits on `|ρw|` instead of `|w|`, inconsistently with the implicit solve. The AIVA
 ##### methods below scale the vertical momentum flux with the velocity CFL instead.
 #####
-##### The vertically-implicit *diffusion* half of the tridiagonal row is not mass-flux weighted
+##### The vertically-implicit *diffusion* half of the tridiagonal row is not density weighted
 ##### upstream: Breeze's prognostics are density weighted while the explicit flux divergence forms
-##### `∂z(ρ κ ∂z c)` on the *specific* variable. The z-Center coefficients in
-##### `mass_weighted_implicit_diffusion.jl` fix that; `ρw` is not yet weighted (see #944).
+##### `∂z(ρ κ ∂z c)` on the *specific* variable. The coefficients in
+##### `density_weighted_implicit_diffusion.jl` fix that at both z-locations.
 
 using Oceananigans.Advection:
     AdaptiveImplicitVerticalAdvection,
@@ -44,33 +44,55 @@ const AIVA = AdaptiveImplicitVerticalAdvection
 end
 
 # Assembles the scheme object that configures a prognostic's tridiagonal row. It travels in
-# `implicit_step!`'s `advection` slot and adds the mass-flux-weighted diffusion coefficients for
-# every z-Center prognostic. `ρw` passes through unwrapped: upstream owns its z-Face coefficients,
-# and its diffusion half is not yet weighted (see #944). Explicit schemes are still wrapped, since
-# the diffusion half needs the weighting either way.
+# `implicit_step!`'s `advection` slot and adds the density-weighted diffusion coefficients, which
+# dispatch on the field's z-location: `ρw` takes the z-Face row, everything else the z-Center one.
+# Explicit schemes are wrapped too, since the diffusion half needs the weighting either way; the
+# advection half passes `ℓz` through to upstream's coefficients unchanged.
 #
-# `diffusion_density` weights the diffusion half when it must differ from the density the solve is
-# called with, which happens only under the acoustic substepper (see `MassWeightedImplicitDiffusion`).
-implicit_step_advection(advection, name::Symbol, diffusion_density=nothing) =
-    name === :ρw ? advection : MassWeightedImplicitDiffusion(advection, diffusion_density)
+# `density` weights the diffusion half when it must differ from the density the solve is
+# called with, which happens only under the acoustic substepper (see `DensityWeightedImplicitOperator`).
+implicit_step_scheme(advection, density=nothing) = DensityWeightedImplicitOperator(advection, density)
 
 # Density weighting the advective flux of each prognostic. Momentum and the thermodynamic
-# variable are carried by the coupling density (`ρu = ρᵈ u`, `ρθ = ρᵈ θ`; see `dynamics_density`),
+# variable are carried by the continuity density (`ρu = ρᵈ u`, `ρθ = ρᵈ θ`; see `continuity_density`),
 # while water species and tracers advect as mass fractions of the total density ρ = ρᵈ + Σρˣ
 # (see `scalar_tendency`). The implicit solve must weight its upwind coefficients with the same
 # density the explicit flux divergence uses; on the anelastic core the two densities coincide.
 function implicit_advection_density(dynamics, formulation, name::Symbol)
-    coupling = name === :ρu || name === :ρv || name === :ρw ||
-               name === thermodynamic_density_name(formulation)
-    return coupling ? dynamics_density(dynamics) : total_density(dynamics)
+    continuity_weighted = name === :ρu || name === :ρv || name === :ρw ||
+                          name === thermodynamic_density_name(formulation)
+    return continuity_weighted ? continuity_density(dynamics) : total_density(dynamics)
 end
+
+"""
+$(TYPEDEF)
+
+Wrap a sedimenting tracer's total vertical velocity so the adaptive implicit solve includes
+both transport and sedimentation, including outflow through the bottom boundary (see
+`density_weighted_advection_diagonal`).
+
+$(TYPEDFIELDS)
+"""
+struct OutflowEnabledVelocity{W}
+    velocity :: W
+end
+
+@inline Base.getindex(w::OutflowEnabledVelocity, i, j, k) = @inbounds w.velocity[i, j, k]
+
+Adapt.adapt_structure(to, w::OutflowEnabledVelocity) = OutflowEnabledVelocity(adapt(to, w.velocity))
 
 # Velocities whose vertical component the implicit solve splits — these must match the velocity
 # each prognostic's tendency advects with. Momentum advects with the (possibly contravariant)
-# advecting vertical velocity; every other prognostic advects with `velocities` as given.
-function implicit_advection_velocities(dynamics, velocities, name::Symbol)
+# advecting vertical velocity; scalars advect with `velocities` plus, for a sedimenting
+# microphysical tracer, its sedimentation velocity — the same sum `scalar_tendency` forms — and
+# that total is wrapped so the solve lets the tracer leave through the bottom boundary.
+function implicit_advection_velocities(dynamics, velocities, name::Symbol, microphysics, microphysical_fields)
     momentum = name === :ρu || name === :ρv || name === :ρw
-    return momentum ? (; w = advecting_vertical_velocity(dynamics, velocities)) : velocities
+    momentum && return (; w = advecting_vertical_velocity(dynamics, velocities))
+    sedimentation = microphysical_velocities(microphysics, microphysical_fields, Val(name))
+    isnothing(sedimentation) && return velocities
+    total = sum_of_velocities(velocities, sedimentation)
+    return merge(total, (; w = OutflowEnabledVelocity(total.w)))
 end
 
 #####

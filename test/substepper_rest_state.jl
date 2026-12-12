@@ -26,13 +26,11 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze: dynamics_density
+using Breeze: continuity_density
 using Breeze.CompressibleEquations: AcousticSubstepper,
                                     freeze_linearization_state!,
                                     assemble_slow_vertical_momentum_tendency!,
                                     enforce_wall_impenetrability!
-using Breeze.TimeSteppers: compute_slow_momentum_tendencies!,
-                           compute_slow_scalar_tendencies!
 
 using Oceananigans
 using Oceananigans.TimeSteppers: update_state!
@@ -82,12 +80,12 @@ function _build_rest_model(arch; substeps = nothing,
     td = SplitExplicitTimeDiscretization(; td_kwargs...)
     # Use the isentropic θ̄(z) reference path (`_compute_exner_reference!`),
     # which the moist baroclinic wave example uses and which gives discrete
-    # hydrostatic balance to ulp via Newton iteration. Align surface_pressure
+    # hydrostatic balance to ulp via Newton iteration. Align base_pressure
     # with standard_pressure so Π_surface = 1 and tests are bit-identical
     # against an analytic isothermal reference.
     dyn = CompressibleDynamics(td;
                                reference_potential_temperature = θ_isothermal_ref,
-                               surface_pressure = 1e5,
+                               base_pressure = 1e5,
                                standard_pressure = 1e5)
     return AtmosphereModel(grid; dynamics = dyn,
                                   thermodynamic_constants = constants)
@@ -182,7 +180,7 @@ end
 
     Δp = maximum(abs, interior(model.dynamics.pressure) .- interior(ref.pressure))
     p_scale = maximum(abs, interior(ref.pressure))
-    Δρ = maximum(abs, interior(dynamics_density(model.dynamics)) .- interior(ref.density))
+    Δρ = maximum(abs, interior(continuity_density(model.dynamics)) .- interior(ref.density))
 
     # Contract: Δp ≤ 100 ulp of p, Δρ exactly zero.
     @test Δp <= 100 * eps(Float64) * p_scale
@@ -205,8 +203,6 @@ end
 
     sub = model.timestepper.substepper
     freeze_linearization_state!(sub, model)
-    compute_slow_momentum_tendencies!(model)
-    compute_slow_scalar_tendencies!(model)
     assemble_slow_vertical_momentum_tendency!(sub, model)
 
     max_slow_ρw = maximum(abs, interior(sub.slow_vertical_momentum_tendency))
@@ -229,7 +225,6 @@ end
 #####
 
 function _track_rest_drift(model, Δt; n_steps = 200, sample_every = 10)
-    ref = model.dynamics.reference_state
     set_rest_state!(model)
 
     drift = Float64[]
@@ -271,7 +266,9 @@ end
     # exact-rest contract.
     Δt_cases = (0.5, 20.0)
 
-    n_steps = 200
+    # The instability this guards against doubled `max|w|` every outer step and ran the
+    # density negative within about 15 of them, so 60 steps are far past its onset.
+    n_steps = 60
     bound   = 1e-10
 
     for Δt in Δt_cases
@@ -370,7 +367,7 @@ total_dry_mass(model) = sum(Float64.(interior(model.dynamics.dry_density)))
     constants = ThermodynamicConstants(eltype(grid))
     dyn = CompressibleDynamics(SplitExplicitTimeDiscretization();
                                reference_potential_temperature = θ_isothermal_ref,
-                               surface_pressure = 1e5, standard_pressure = 1e5)
+                               base_pressure = 1e5, standard_pressure = 1e5)
     model = AtmosphereModel(grid; dynamics = dyn,
                                   thermodynamic_constants = constants,
                                   coriolis = FPlane(f = eltype(grid)(f)))
@@ -395,7 +392,7 @@ total_dry_mass(model) = sum(Float64.(interior(model.dynamics.dry_density)))
     @test relative_drift <= 1e-12
 end
 #####
-##### T8 — Unit test for _zero_x_wall_face! and _zero_y_wall_face! kernels
+##### T8 — Unit test for the _zero_x_wall_faces! and _zero_y_wall_faces! kernels
 #####
 ##### Direct coverage of the wall-zeroing kernels called by
 ##### `enforce_wall_impenetrability!`. Fills the momentum perturbation
@@ -412,7 +409,7 @@ end
     constants = ThermodynamicConstants(eltype(grid))
     dyn = CompressibleDynamics(SplitExplicitTimeDiscretization();
                                reference_potential_temperature = θ_isothermal_ref,
-                               surface_pressure = 1e5, standard_pressure = 1e5)
+                               base_pressure = 1e5, standard_pressure = 1e5)
     model = AtmosphereModel(grid; dynamics = dyn,
                                   thermodynamic_constants = constants)
 
@@ -424,8 +421,7 @@ end
     fill!(parent(ρu′), 1)
     fill!(parent(ρv′), 1)
 
-    arch = Oceananigans.architecture(grid)
-    enforce_wall_impenetrability!(sub, model, grid, arch)
+    enforce_wall_impenetrability!(sub, model)
 
     # x-wall faces: ρu′[1, :, :] and ρu′[Nx+1, :, :] must be zero.
     ρu_arr = Array(interior(ρu′, :, :, :))

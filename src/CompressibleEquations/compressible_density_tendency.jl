@@ -2,7 +2,7 @@
 ##### Tendencies for CompressibleDynamics
 #####
 
-using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, ∂zᶜᶜᶠ, div_xyᶜᶜᶜ
+using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, ∂zᶜᶜᶠ
 
 ##### Pressure gradient
 @inline AtmosphereModels.x_pressure_gradient(i, j, k, grid, d::CompressibleDynamics) = ∂xᶠᶜᶜ(i, j, k, grid, d.pressure)
@@ -17,7 +17,7 @@ end
 # For SplitExplicitTimeDiscretization's explicit pressure-gradient interface,
 # zero only the vertical PGF and buoyancy. The horizontal pressure gradient
 # remains available to ordinary explicit-tendency paths. Acoustic RK stages
-# use `SlowTendencyMode`, which zeros all momentum PGF components and then
+# use `SlowDynamics`, which zeros all momentum PGF components and then
 # reinstates the stage-entry horizontal PGF plus linearized perturbation PGF
 # inside the acoustic substep loop.
 @inline AtmosphereModels.explicit_z_pressure_gradient(i, j, k, grid,
@@ -29,18 +29,8 @@ end
 @inline ∂z_reference_pressureᶜᶜᶠ(i, j, k, grid, ref::ExnerReferenceState) = ∂zᶜᶜᶠ(i, j, k, grid, ref.pressure)
 
 ##### Density tendency
-"""
-$(TYPEDSIGNATURES)
 
-Compute the density tendency for compressible dynamics using the continuity equation.
-
-The density evolves according to:
-```math
-\\partial_t \\rho = -\\boldsymbol{\\nabla \\cdot \\,} (\\rho \\boldsymbol{u})
-```
-
-Since momentum `ρu` is already available, this is simply the negative divergence of momentum.
-"""
+# Continuity equation ∂t ρ = -∇⋅(ρu): the negative divergence of the prognostic momentum.
 function AtmosphereModels.compute_dynamics_tendency!(model::CompressibleModel)
     grid = model.grid
     arch = grid.architecture

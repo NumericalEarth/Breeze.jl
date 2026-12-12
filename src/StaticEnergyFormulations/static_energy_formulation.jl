@@ -11,8 +11,12 @@ Moist static energy is a conserved quantity in adiabatic, frictionless flow that
 sensible heat, gravitational potential energy, and latent heat:
 
 ```math
-s = cᵖᵐ T + g z - ℒˡᵣ qˡ - ℒⁱᵣ qⁱ
+s = cᵖᵐ T + g z - ℒˡ₀ qˡ - ℒⁱ₀ qⁱ
 ```
+
+Here ``ℒˡ₀ = ℒˡᵣ − (cᵖᵛ − cˡ) Tᵣ`` and ``ℒⁱ₀ = ℒⁱᵣ − (cᵖᵛ − cⁱ) Tᵣ`` are the latent heats
+of condensation and deposition extrapolated to zero kelvin. Pairing the reference latent heats
+``ℒᵣ`` with ``cᵖᵐ T`` would give incorrect phase-change heating.
 
 The energy density equation includes a buoyancy flux term following [Pauluis2008](@citet).
 """
@@ -24,6 +28,8 @@ end
 Adapt.adapt_structure(to, formulation::StaticEnergyFormulation) =
     StaticEnergyFormulation(adapt(to, formulation.energy_density),
                             adapt(to, formulation.specific_energy))
+
+@regional StaticEnergyFormulation
 
 function BoundaryConditions.fill_halo_regions!(formulation::StaticEnergyFormulation)
     fill_halo_regions!(formulation.specific_energy)
@@ -63,7 +69,7 @@ end
 #####
 
 function AtmosphereModels.compute_auxiliary_thermodynamic_variables!(formulation::StaticEnergyFormulation, dynamics, i, j, k, grid)
-    ρ = dynamics_density(dynamics)
+    ρ = continuity_density(dynamics)
     @inbounds begin
         ρᵢ = ρ[i, j, k]
         ρs = formulation.energy_density[i, j, k]
@@ -77,7 +83,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Build a `StaticEnergyState` at grid point `(i, j, k)` from the given
 `formulation`, `dynamics`, and pre-computed moisture mass fractions `q`.

@@ -3,17 +3,21 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Test
 
 using Breeze
-using Breeze.AtmosphereModels: AtmosphereModels
+using Breeze.AtmosphereModels: AtmosphereModels, condensate_liquid_fraction, microphysical_velocities,
+                               sedimentation_velocity
+using Breeze.Thermodynamics: MoistureMassFractions, LiquidIcePotentialTemperatureState
 using Breeze.Microphysics.PredictedParticleProperties: AerosolActivation,
                                                        AerosolMode,
                                                        PredictedParticlePropertiesMicrophysics
 using Breeze.ParcelModels: step_parcel_state!
+using GPUArraysCore: @allowscalar
 
 using Oceananigans: Bounded, CPU, Center, CenterField, Face, Field, Flat, GridFittedBottom,
-                     ImmersedBoundaryGrid, RectilinearGrid, compute!, set!, time_step!
+                     ImmersedBoundaryGrid, RectilinearGrid, WENO, compute!, set!, time_step!
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Oceananigans.Fields: interior, location
+using Oceananigans.Operators: ℑzᵃᵃᶠ
 using Oceananigans.TimeSteppers: update_state!
 
 @testset "P3 atmosphere integration" begin
@@ -92,7 +96,7 @@ using Oceananigans.TimeSteppers: update_state!
                                extent = (100, 100, 100))
         constants = ThermodynamicConstants(FT)
         reference_state = ReferenceState(grid, constants;
-                                         surface_pressure = FT(101325),
+                                         base_pressure = FT(101325),
                                          potential_temperature = FT(285))
         dynamics = AnelasticDynamics(reference_state)
         p3 = PredictedParticlePropertiesMicrophysics(FT)
@@ -137,6 +141,71 @@ using Oceananigans.TimeSteppers: update_state!
         @test second_rain_source != first_rain_source
     end
 
+@testset "P3 numbers without mass decay to zero for any time step [$FT]" for FT in test_float_types()
+    # Rain and ice number with no mass, in dry air: the only process acting is the
+    # relaxation of each number towards its bound, which is zero without mass. Advanced
+    # explicitly over τ = sink_limiting_timescale it overshoots through zero for Δt > τ
+    # and is unstable for Δt ≳ 2.5 τ under Wicker–Skamarock RK3. Advanced implicitly over
+    # each stage, the number stays positive and decays for any Δt.
+    grid = RectilinearGrid(default_arch, FT; size = (6, 6, 6), halo = (5, 5, 5),
+                           x = (0, 6e3), y = (0, 6e3), z = (0, 6e3))
+    p3 = PredictedParticlePropertiesMicrophysics(FT; negative_moisture_correction = nothing)
+    τ = p3.process_rates.sink_limiting_timescale
+
+    compressible = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                        reference_potential_temperature = 300)
+
+    for (dynamics, Δt) in ((compressible, 5), (compressible, 45), (nothing, 45))
+        model = if isnothing(dynamics)
+            constants = ThermodynamicConstants(FT)
+            reference_state = ReferenceState(grid, constants; base_pressure = FT(101325),
+                                             potential_temperature = FT(300))
+            AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state),
+                            thermodynamic_constants = constants, microphysics = p3)
+        else
+            # Wicker–Skamarock RK3, whose last stage restarts from the step-start state (below)
+            AtmosphereModel(grid; advection = WENO(), dynamics, microphysics = p3,
+                            timestepper = :AcousticRungeKutta3)
+        end
+
+        if isnothing(dynamics)
+            set!(model; θ = FT(300), qᵛ = FT(1e-4), enforce_mass_conservation = false)
+        else
+            set!(model; θ = 300, u = 0, qᵗ = FT(1e-4), ρ = model.dynamics.reference_state.density)
+        end
+
+        μ = model.microphysical_fields
+        fill!(parent(μ.ρnʳ), 1)
+        fill!(parent(μ.ρnⁱ), 1000)
+        update_state!(model)
+
+        time_step!(model, Δt)
+        time_step!(model, Δt)
+
+        ρnʳ₁ = Array(interior(μ.ρnʳ))
+        ρnⁱ₁ = Array(interior(μ.ρnⁱ))
+        time_step!(model, Δt)
+        ρnʳ₂ = Array(interior(μ.ρnʳ))
+        ρnⁱ₂ = Array(interior(μ.ρnⁱ))
+
+        @test all(ρnʳ₂ .> 0)
+        @test all(ρnⁱ₂ .> 0)
+
+        # No overshoot, over steps shorter and longer than τ. The compressible stepper
+        # restarts its last stage from the step-start state, so the decay over a step is
+        # exactly backward Euler over Δt.
+        @test Δt < τ || Δt > 2.5τ
+        if !isnothing(dynamics)
+            decay = FT(τ / (τ + Δt))
+            @test all(isapprox.(ρnʳ₂ ./ ρnʳ₁, decay; rtol = 1e-3))
+            @test all(isapprox.(ρnⁱ₂ ./ ρnⁱ₁, decay; rtol = 1e-3))
+        else
+            @test all(ρnʳ₂ .< ρnʳ₁)
+            @test all(ρnⁱ₂ .< ρnⁱ₁)
+        end
+    end
+end
+
 @testset "P3 has no droplet-number state in the prescribed-Nᶜˡ path" begin
         # In the prescribed-Nᶜˡ path the droplet number is the scheme parameter at every
         # microphysics call, so it is not a state variable. Carrying `ρnᶜˡ`
@@ -148,7 +217,7 @@ using Oceananigans.TimeSteppers: update_state!
                                extent = (100, 100, 100))
         constants = ThermodynamicConstants(FT)
         reference_state = ReferenceState(grid, constants;
-                                         surface_pressure = FT(101325),
+                                         base_pressure = FT(101325),
                                          potential_temperature = FT(285))
         dynamics = AnelasticDynamics(reference_state)
 
@@ -184,8 +253,7 @@ using Oceananigans.TimeSteppers: update_state!
         # The rates still see the prescribed parameter, so cloud processes are active.
         @test any(Array(interior(μ.ρqʳ)) .> 0)
 
-        # The aerosol-activation path does carry both, and there `μ.nᶜˡ` is the specific
-        # counterpart that `compute_tendencies!` advects, so it must equal `ρnᶜˡ / ρ`.
+        # With aerosol activation, the advected diagnostic must satisfy nᶜˡ = ρnᶜˡ / ρ.
         prognostic = PredictedParticlePropertiesMicrophysics(FT;
             aerosol = AerosolActivation(AerosolMode(FT)))
         @test :ρnᶜˡ ∈ AtmosphereModels.prognostic_field_names(prognostic)
@@ -204,36 +272,41 @@ using Oceananigans.TimeSteppers: update_state!
         @test all(≈(droplet_number), Array(interior(μₐ.nᶜˡ)))
         @test number_concentration(aerosol_model, :cloud_liquid) === μₐ.ρnᶜˡ
 
-        # Rime mass with no rime volume is not a representable P3 state: ρᶠ = qᶠ/bᶠ is
-        # undefined, so `consistent_rime_state` zeroes both. The repair has to reach the
-        # prognostics, otherwise the hidden rime sits still while the ice carrying it is
-        # transported away, and reappears once bᶠ grows back.
+        # Rime mass with no rime volume, or exceeding the dry ice mass, is not a
+        # representable P3 state. The process rates see a consistent rime state, but it is
+        # never written back: the prognostics keep what transport and the tendencies gave
+        # them, and the advected specific fields are their raw ratios, so transport stays
+        # consistent with the prognostics.
         set!(model; qⁱ = FT(0.002), qᶠ = FT(0.0005), enforce_mass_conservation = false)
+        ρqᶠ_before = cpu(μ.ρqᶠ)
         update_state!(model)
 
         ρ = density()
-        @test all(==(0), cpu(μ.ρqᶠ))
-        @test all(==(0), cpu(μ.ρbᶠ))
+        @test cpu(μ.ρqᶠ) == ρqᶠ_before
+        @test all(>(0), cpu(μ.ρqᶠ))
         @test cpu(μ.qᶠ) ≈ cpu(μ.ρqᶠ) ./ ρ
         @test cpu(μ.bᶠ) ≈ cpu(μ.ρbᶠ) ./ ρ
 
-        # Rime mass exceeding the dry ice mass is capped at that mass, at fixed rime
-        # density. Rime is a component of the ice mass rather than an independent
-        # reservoir, so capping it must leave the total density untouched.
         rime_density = FT(400)
         dry_ice = FT(1e-4)
         excess_rime = FT(1e-3)
         set!(model; qⁱ = dry_ice, qᶠ = excess_rime, bᶠ = excess_rime / rime_density,
              enforce_mass_conservation = false)
-        density_before_repair = density()
+        density_before = density()
+        ρqᶠ_before = cpu(μ.ρqᶠ)
         update_state!(model)
 
         ρ = density()
-        @test ρ ≈ density_before_repair
-        @test all(≈(dry_ice), cpu(μ.ρqᶠ) ./ ρ)
-        @test all(≈(dry_ice / rime_density), cpu(μ.ρbᶠ) ./ ρ)
+        @test ρ ≈ density_before
+        @test cpu(μ.ρqᶠ) == ρqᶠ_before
         @test cpu(μ.qᶠ) ≈ cpu(μ.ρqᶠ) ./ ρ
         @test cpu(μ.bᶠ) ≈ cpu(μ.ρbᶠ) ./ ρ
+
+        # What the rates see is the consistent state: rime capped at the dry ice mass.
+        ℳ = @allowscalar AtmosphereModels.grid_microphysical_state(1, 1, 1, model.grid, model.microphysics,
+                                                                   μ, ρ[1, 1, 1], nothing,
+                                                                   model.velocities)
+        @test ℳ.qᶠ ≈ dry_ice
     end
 
     @testset "P3 parcel substeps write back a consistent rime state" begin
@@ -276,7 +349,7 @@ using Oceananigans.TimeSteppers: update_state!
                                extent = (100, 100, 200))
         constants = ThermodynamicConstants(FT)
         reference_state = ReferenceState(grid, constants;
-                                         surface_pressure = FT(101325),
+                                         base_pressure = FT(101325),
                                          potential_temperature = FT(285))
         dynamics = AnelasticDynamics(reference_state)
         model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
@@ -285,7 +358,7 @@ using Oceananigans.TimeSteppers: update_state!
 
         # `div_ρUc` reads these as advecting velocities via `Az_qᶜᶜᶠ`, so they must be
         # located at (Center, Center, Face) like the resolved `w`.
-        velocity_names = (:wᶜˡ, :wᶜˡₙ, :wʳ, :wʳₙ, :wⁱ, :wⁱₙ)
+        velocity_names = (:wᶜˡ, :wⁿᶜˡ, :wʳ, :wⁿʳ, :wⁱ, :wⁿⁱ)
         for name in velocity_names
             @test location(μ[name]) === (Center, Center, Face)
             @test location(μ[name]) === location(model.velocities.w)
@@ -301,7 +374,7 @@ using Oceananigans.TimeSteppers: update_state!
                                    extent = (100, 100, 200))
             constants = ThermodynamicConstants(FT)
             reference_state = ReferenceState(grid, constants;
-                                             surface_pressure = FT(101325),
+                                             base_pressure = FT(101325),
                                              potential_temperature = FT(285))
             dynamics = AnelasticDynamics(reference_state)
             p3 = PredictedParticlePropertiesMicrophysics(FT; precipitation_boundary_condition)
@@ -354,16 +427,19 @@ using Oceananigans.TimeSteppers: update_state!
                                extent = (100, 100, 100))
         constants = ThermodynamicConstants(FT)
         reference_state = ReferenceState(grid, constants;
-                                         surface_pressure = FT(101325),
+                                         base_pressure = FT(101325),
                                          potential_temperature = FT(285))
         dynamics = AnelasticDynamics(reference_state)
-        p3 = PredictedParticlePropertiesMicrophysics(FT)
+        # The repair is opt-in: P3's process tendencies are sign-preserving over each stage,
+        # and a repair that overwrites the prognostics between stages breaks multistage
+        # time integration.
+        @test isnothing(AtmosphereModels.negative_moisture_correction(PredictedParticlePropertiesMicrophysics(FT)))
+
+        p3 = PredictedParticlePropertiesMicrophysics(FT; negative_moisture_correction = AtmosphereModels.SpeciesBorrowing())
         model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
                                 microphysics = p3)
         μ = model.microphysical_fields
 
-        # The repair is opt-out, not opt-in: P3 carries eight prognostic densities in the
-        # default configuration, through a non-positive-definite advection operator.
         @test AtmosphereModels.negative_moisture_correction(p3) isa AtmosphereModels.SpeciesBorrowing
         @test AtmosphereModels.correction_moisture_fields(p3, μ) ===
               (μ.ρqʷⁱ, μ.ρqⁱ, μ.ρqʳ, μ.ρqᶜˡ)
@@ -426,20 +502,20 @@ using Oceananigans.TimeSteppers: update_state!
         @test only_value(μ.ρbᶠ) == 0
         @test only_value(μ.ρnʳ) == 0
 
-        # The predicted supersaturation is left alone: subsaturation is legitimately negative.
+        # The prognostic vapor excess is left alone: subsaturation is legitimately negative.
         # The field exists only when the switch is on, so check it on such a model.
         supersaturation_p3 =
-            PredictedParticlePropertiesMicrophysics(FT; predict_supersaturation = true)
+            PredictedParticlePropertiesMicrophysics(FT; vapor_excess = PrognosticVaporExcess())
         supersaturation_model = AtmosphereModel(
             grid; dynamics, thermodynamic_constants = constants,
             microphysics = supersaturation_p3)
-        supersaturation_fields = supersaturation_model.microphysical_fields
-        @test !any(field === supersaturation_fields.ρsᵛ⁺ˡ for field in
+        vapor_excess_fields = supersaturation_model.microphysical_fields
+        @test !any(field === vapor_excess_fields.ρδqᵛ⁺ˡ for field in
                    AtmosphereModels.correction_number_fields(
-                       supersaturation_p3, supersaturation_fields))
-        set!(supersaturation_fields.ρsᵛ⁺ˡ, FT(-1e-5))
+                       supersaturation_p3, vapor_excess_fields))
+        set!(vapor_excess_fields.ρδqᵛ⁺ˡ, FT(-1e-5))
         AtmosphereModels.fix_negative_moisture!(supersaturation_model)
-        @test only_value(supersaturation_fields.ρsᵛ⁺ˡ) ≈ FT(-1e-5)
+        @test only_value(vapor_excess_fields.ρδqᵛ⁺ˡ) ≈ FT(-1e-5)
     end
 
     @testset "P3 initialization is consistent for total and dry density inputs" begin
@@ -450,7 +526,7 @@ using Oceananigans.TimeSteppers: update_state!
 
         function make_model()
             dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
-                                            surface_pressure = FT(1e5),
+                                            base_pressure = FT(1e5),
                                             standard_pressure = FT(1e5),
                                             reference_potential_temperature = z -> FT(280))
             return AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
@@ -465,9 +541,8 @@ using Oceananigans.TimeSteppers: update_state!
         qⁱ = FT(0.002)
         qʷⁱ = FT(0.001)
         qᶠ = FT(0.0005)
-        # Rime mass needs a rime volume to go with it: `consistent_rime_state` zeroes both
-        # when `bᶠ` vanishes, and `clamp_rime_state!` writes that repair back. Pick a rime
-        # density inside [minimum_rime_density, maximum_rime_density] so the state survives.
+        # Rime mass needs a rime volume to go with it, at a rime density inside
+        # [minimum_rime_density, maximum_rime_density], to be a representable state.
         rime_density = FT(400)
         bᶠ = qᶠ / rime_density
         nⁱ = FT(1e4)
@@ -587,7 +662,7 @@ using Oceananigans.TimeSteppers: update_state!
         # automatic standard-atmosphere reference so this exercises the no-reference path.
         dynamics_without_reference =
             CompressibleDynamics(SplitExplicitTimeDiscretization();
-                                 surface_pressure = FT(1e5),
+                                 base_pressure = FT(1e5),
                                  standard_pressure = FT(1e5),
                                  reference_state = nothing)
         model_without_reference =
@@ -640,7 +715,7 @@ using Oceananigans.TimeSteppers: update_state!
                                extent = (100, 100, 100))
         constants = ThermodynamicConstants(FT)
         reference_state = ReferenceState(grid, constants;
-                                         surface_pressure = FT(101325),
+                                         base_pressure = FT(101325),
                                          potential_temperature = FT(285))
         dynamics = AnelasticDynamics(reference_state)
         # The point of the budget check below is that the cloud -> rain conversion conserves
@@ -682,7 +757,7 @@ using Oceananigans.TimeSteppers: update_state!
             extent = (100, 100, 100))
         dynamics = CompressibleDynamics(
             SplitExplicitTimeDiscretization();
-            surface_pressure = FT(1e5),
+            base_pressure = FT(1e5),
             standard_pressure = FT(1e5),
             reference_potential_temperature = z -> FT(280))
         model = AtmosphereModel(
@@ -699,5 +774,153 @@ using Oceananigans.TimeSteppers: update_state!
 
         @test all(isfinite, Array(interior(μ.ρqᶜˡ)))
         @test all(isfinite, Array(interior(model.moisture_density)))
+    end
+
+    @testset "P3 sedimentation velocity interface" begin
+        FT = Float64
+        grid = RectilinearGrid(default_arch, FT; size = (2, 2, 4), extent = (100, 100, 100))
+        constants = ThermodynamicConstants(FT)
+        reference_state = ReferenceState(grid, constants;
+                                         base_pressure = FT(101325),
+                                         potential_temperature = FT(250))
+        dynamics = AnelasticDynamics(reference_state)
+        p3 = PredictedParticlePropertiesMicrophysics(FT)
+        model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
+                                microphysics = p3)
+        μ = model.microphysical_fields
+
+        # Every additive condensate mass declares the phase of the enthalpy it carries. Liquid
+        # on ice falls with the ice (below) but is liquid: no fusion enthalpy has been released
+        # for it. Rime mass `ρqᶠ` lives inside the dry ice mass `ρqⁱ` and rime volume `ρbᶠ` is
+        # an ice property, so neither is a condensate mass and neither carries a phase.
+        @test condensate_liquid_fraction(p3, Val(:ρqᶜˡ)) == 1
+        @test condensate_liquid_fraction(p3, Val(:ρqʳ)) == 1
+        @test condensate_liquid_fraction(p3, Val(:ρqʷⁱ)) == 1
+        @test condensate_liquid_fraction(p3, Val(:ρqⁱ)) == 0
+        @test isnothing(condensate_liquid_fraction(p3, Val(:ρqᶠ)))
+        @test isnothing(condensate_liquid_fraction(p3, Val(:ρbᶠ)))
+        @test isnothing(condensate_liquid_fraction(p3, Val(:ρnʳ)))
+
+        # Every sedimenting prognostic reaches the advection operator through the generic
+        # `microphysical_velocities` wrapper, which reads `sedimentation_velocity`.
+        for (name, speed) in ((:ρqᶜˡ, :wᶜˡ), (:ρqʳ, :wʳ), (:ρnʳ, :wⁿʳ),
+                              (:ρqⁱ, :wⁱ), (:ρnⁱ, :wⁿⁱ), (:ρqᶠ, :wⁱ),
+                              (:ρbᶠ, :wⁱ), (:ρqʷⁱ, :wⁱ))
+            @test sedimentation_velocity(p3, μ, Val(name)) === getproperty(μ, speed)
+            @test microphysical_velocities(p3, μ, Val(name)).w === getproperty(μ, speed)
+        end
+
+        # Non-sedimenting prognostics stay stationary.
+        @test isnothing(sedimentation_velocity(p3, μ, Val(:ρnᵃ)))
+        @test isnothing(microphysical_velocities(p3, μ, Val(:ρnᵃ)))
+
+        # The four condensate masses sediment: rime mass, rime volume and the number moments
+        # fall too, but are not masses and carry no latent heat.
+        sedimentation = model.sedimentation
+        @test keys(sedimentation) == (:ρqᶜˡ, :ρqʳ, :ρqⁱ, :ρqʷⁱ)
+        @test sedimentation.ρqᶜˡ.velocity === μ.wᶜˡ && sedimentation.ρqᶜˡ.specific_humidity === μ.qᶜˡ
+        @test sedimentation.ρqᶜˡ.liquid_fraction == 1
+        @test sedimentation.ρqʳ.velocity === μ.wʳ && sedimentation.ρqʳ.specific_humidity === μ.qʳ
+        @test sedimentation.ρqʳ.liquid_fraction == 1
+        @test sedimentation.ρqⁱ.velocity === μ.wⁱ && sedimentation.ρqⁱ.specific_humidity === μ.qⁱ
+        @test sedimentation.ρqⁱ.liquid_fraction == 0
+        @test sedimentation.ρqʷⁱ.velocity === μ.wⁱ && sedimentation.ρqʷⁱ.specific_humidity === μ.qʷⁱ
+        @test sedimentation.ρqʷⁱ.liquid_fraction == 1
+    end
+
+    @testset "Sedimentation heat transport bins liquid on ice by phase" begin
+        FT = Float64
+        Nz = 6
+        grid = RectilinearGrid(default_arch, FT; size = (1, 1, Nz), x = (0, 100), y = (0, 100), z = (0, 600))
+        constants = ThermodynamicConstants(FT)
+        reference_state = ReferenceState(grid, constants;
+                                         base_pressure = FT(101325),
+                                         potential_temperature = FT(250))
+        dynamics = AnelasticDynamics(reference_state)
+        model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
+                                microphysics = PredictedParticlePropertiesMicrophysics(FT))
+
+        # Wet ice aloft: cloud liquid, dry ice, and liquid carried on the ice. With no
+        # winds, no closure, and no forcing, the only ρθ tendency is the sedimentation
+        # transport of the condensate content.
+        blob(x, y, z) = ifelse(200 < z < 400, FT(0.001), FT(0))
+        set!(model; θ = FT(250), qᵛ = FT(0.0005),
+             qᶜˡ = blob, qʷⁱ = blob, qⁱ = (x, y, z) -> 2 * blob(x, y, z),
+             nⁱ = (x, y, z) -> 1e5 * (blob(x, y, z) > 0),
+             enforce_mass_conservation = false)
+        update_state!(model)
+
+        μ = model.microphysical_fields
+        column(f) = Array(interior(f, 1, 1, :))
+        qᶜˡ = column(μ.qᶜˡ)
+        qʳ = column(μ.qʳ)
+        qʷⁱ = column(μ.qʷⁱ)
+        qⁱ = column(μ.qⁱ)
+        qᵛ = column(μ.qᵛ)
+        wᶜˡ = column(μ.wᶜˡ)
+        wʳ = column(μ.wʳ)
+        wⁱ = column(μ.wⁱ)
+        θ = column(model.formulation.potential_temperature)
+        G = column(model.timestepper.Gⁿ.ρθ)
+        pᵣ = column(model.dynamics.reference_state.pressure)
+        pˢᵗ = reference_state.standard_pressure
+        ρᵣ = model.dynamics.reference_state.density
+        ρᵣᶠ = [(@allowscalar ℑzᵃᵃᶠ(1, 1, k, grid, ρᵣ)) for k in 1:Nz+1]
+
+        # The content per unit falling mass of each phase is ∂θˡⁱ/∂qˣ at fixed temperature, the
+        # enthalpy it carries the static-energy content hˣ − hᵈ, and the heating response ∂θˡⁱ/∂h
+        # (see `condensate_content` and `heating_response` in setup.jl), at the temperature the
+        # kernel diagnoses from θ and q; the thermodynamic liquid includes the liquid on ice.
+        q = [MoistureMassFractions(qᵛ[k], qᶜˡ[k] + qʳ[k] + qʷⁱ[k], qⁱ[k]) for k in 1:Nz]
+        T = [Breeze.Thermodynamics.temperature(LiquidIcePotentialTemperatureState(θ[k], q[k], pˢᵗ, pᵣ[k]), constants)
+             for k in 1:Nz]
+        content(phase) = [condensate_content(:LiquidIcePotentialTemperature, phase, T[k], q[k], pᵣ[k], pˢᵗ) for k in 1:Nz]
+        enthalpy(phase) = [condensate_content(:StaticEnergy, phase, T[k], q[k], pᵣ[k], pˢᵗ) for k in 1:Nz]
+        χˡ, χⁱ, hˡ, hⁱ = content(:liquid), content(:ice), enthalpy(:liquid), enthalpy(:ice)
+        β = [heating_response(:LiquidIcePotentialTemperature, T[k], q[k], pᵣ[k], pˢᵗ) for k in 1:Nz]
+
+        # Phase-resolved advective sedimentation mass fluxes: with zero resolved velocity
+        # and the default Centered(order=2) scheme, each condensate's flux at face k is
+        # its fall speed times its face-interpolated humidity. qʷⁱ contributes its
+        # ice-speed flux to Φˡ; with no transport velocity every flux is downward, so the
+        # flux through a cell's upper face brings the enthalpy of the cell above.
+        face(q_field) = [(@allowscalar ℑzᵃᵃᶠ(1, 1, k, grid, q_field)) for k in 1:Nz+1]
+        qᶜˡᶠ, qʳᶠ, qʷⁱᶠ, qⁱᶠ = face(μ.qᶜˡ), face(μ.qʳ), face(μ.qʷⁱ), face(μ.qⁱ)
+        Φˡ = @. wᶜˡ * qᶜˡᶠ + wʳ * qʳᶠ + wⁱ * qʷⁱᶠ
+        Φⁱ = @. wⁱ * qⁱᶠ
+
+        Δz = FT(100)
+        G_expected = expected_sedimentation_tendency(Nz, Δz, ρᵣᶠ, Φˡ, χˡ, hˡ, β) .+
+                     expected_sedimentation_tendency(Nz, Δz, ρᵣᶠ, Φⁱ, χⁱ, hⁱ, β)
+
+        @test maximum(abs.(G)) > 0
+        @test G ≈ G_expected
+
+        # Binning qʷⁱ as ice instead (the ice content at wⁱ) must not reproduce the model:
+        # the difference is the fusion enthalpy of the liquid-on-ice flux.
+        Φʷ = @. wⁱ * qʷⁱᶠ
+        G_as_ice = G_expected .+ expected_sedimentation_tendency(Nz, Δz, ρᵣᶠ, Φʷ, χⁱ .- χˡ, hⁱ .- hˡ, β)
+        @test !(G ≈ G_as_ice)
+    end
+
+    @testset "P3 bottom precipitation flux" begin
+        FT = Float64
+        grid = RectilinearGrid(default_arch, FT; size = (2, 2, 4), extent = (100, 100, 100))
+        constants = ThermodynamicConstants(FT)
+        reference_state = ReferenceState(grid, constants;
+                                         base_pressure = FT(101325),
+                                         potential_temperature = FT(285))
+        dynamics = AnelasticDynamics(reference_state)
+        model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
+                                microphysics = PredictedParticlePropertiesMicrophysics(FT))
+
+        set!(model; θ = FT(285), qᵛ = FT(0.01), qᶜˡ = FT(0.003), qʳ = FT(0.001),
+             enforce_mass_conservation = false)
+
+        flux = bottom_precipitation_flux(model)
+        @test flux isa Field
+        compute!(flux)
+        @test @allowscalar(flux[1, 1]) > 0
+        @test all(isfinite, Array(interior(flux)))
     end
 end

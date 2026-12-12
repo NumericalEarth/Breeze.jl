@@ -25,6 +25,8 @@ Adapt.adapt_structure(to, k::SaturationSpecificHumidityKernelFunction) =
                                              adapt(to, k.dynamics),
                                              adapt(to, k.thermodynamic_constants))
 
+@regional SaturationSpecificHumidityKernelFunction
+
 const C = Center
 const SaturationSpecificHumidity = KernelFunctionOperation{C, C, C, <:Any, <:Any, <:SaturationSpecificHumidityKernelFunction}
 
@@ -33,7 +35,7 @@ struct EquilibriumFlavor end
 struct TotalMoistureFlavor end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a `KernelFunctionOperation` representing the specified flavor
 of *saturation specific humidity* ``qᵛ⁺``.
@@ -95,7 +97,7 @@ end
 @inline microphysics_phase_equilibrium(μ) = WarmPhaseEquilibrium()
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the *saturation total specific moisture* under the assumption that all moisture is vapor at saturation,
 ``qᵗ = qᵛ⁺``. With this assumption, the equation of state for moist air can be solved in closed form, yielding an
@@ -123,9 +125,6 @@ See the [Atmosphere Thermodynamics](@ref Thermodynamics-section) section of the 
     return ϵᵈᵛ * pᵛ⁺ / (p + δᵈᵛ * pᵛ⁺)
 end
 
-# A dry surface has no saturation humidity (see `DrySurface`).
-@inline saturation_total_specific_moisture(T, pᵣ, constants, ::DrySurface) = zero(T)
-
 #####
 ##### Kernel function implementation
 #####
@@ -144,7 +143,7 @@ function (d::SaturationSpecificHumidityKernelFunction)(i, j, k, grid)
         qᵛᵉ = @inbounds d.specific_prognostic_moisture[i, j, k]
         q = grid_moisture_fractions(i, j, k, grid, d.microphysics, @inbounds(d.density[i, j, k]),
                                     qᵛᵉ, d.microphysical_fields)
-        ρ = gas_phase_density(i, j, k, d.dynamics, T, q, constants)
+        ρ = thermodynamic_state_density(i, j, k, d.dynamics, T, q, constants)
         return saturation_specific_humidity(T, ρ, constants, surface)
 
     elseif d.flavor isa EquilibriumFlavor

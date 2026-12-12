@@ -51,7 +51,7 @@ p₀ = 1e5   # Pa
 constants = ThermodynamicConstants()
 
 reference_state = ReferenceState(grid, constants,
-                                 surface_pressure = p₀,
+                                 base_pressure = p₀,
                                  potential_temperature = θ₀)
 
 dynamics = AnelasticDynamics(reference_state)
@@ -140,6 +140,9 @@ nothing #hide
 
 advection = WENO(order=9)   # WENO(order=5), Centered(order=6) are too dissipative
 
+# In this example, we choose `closure = SmagorinskyLilly` to facilitate comparison with legacy LES.
+# In general, `Smagorinsky(coefficient = DynamicCoefficient(averaging = LagrangianAveraging()))` is
+# the more robust approach under non-canonical and/or horizontally heterogeneous conditions.
 closure = SmagorinskyLilly()
 
 model = AtmosphereModel(grid; dynamics, coriolis, advection, forcing, closure,
@@ -228,7 +231,7 @@ avg_output_interval = 10minutes
 simulation.output_writers[:averages] = JLD2Writer(model, merge(avg_outputs, avg_∂z_outputs);
                                                   filename = avg_filename,
                                                   schedule = AveragedTimeInterval(avg_output_interval),
-                                                  overwrite_existing = true)
+                                                  overwrite_files = true)
 
 # ### Instantaneous slices for animation
 
@@ -259,7 +262,7 @@ slice_outputs = (
 simulation.output_writers[:slices] = JLD2Writer(model, slice_outputs;
                                                 filename = "abl_slices.jld2",
                                                 schedule = TimeInterval(5minutes),
-                                                overwrite_existing = true)
+                                                overwrite_files = true)
 
 # ### Go time
 

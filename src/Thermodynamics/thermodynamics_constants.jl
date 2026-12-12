@@ -69,7 +69,7 @@ Adapt.adapt_structure(to, pt::CondensedPhase) =
                    adapt(to, pt.density))
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `CondensedPhase` with specified parameters converted to `FT`.
 
@@ -182,7 +182,7 @@ function Adapt.adapt_structure(to, constants::ThermodynamicConstants)
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `ThermodynamicConstants` with parameters that represent gaseous mixture of dry "air"
 and vapor, as well as condensed liquid and ice phases.
@@ -232,7 +232,7 @@ const TC = ThermodynamicConstants
 @inline dry_air_gas_constant(constants::TC) = constants.molar_gas_constant / constants.dry_air.molar_mass
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the latent heat of vaporization (vapor → liquid) at temperature `T`.
 
@@ -254,7 +254,7 @@ where ``ℒˡᵣ`` is the reference latent heat at the energy reference temperat
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the latent heat of sublimation (vapor → ice) at temperature `T`.
 
@@ -312,6 +312,9 @@ end
 @inline MoistureMassFractions(vapor::FT) where FT = MoistureMassFractions(vapor, zero(vapor), zero(vapor))
 @inline MoistureMassFractions(vapor::FT, liquid::FT) where FT = MoistureMassFractions(vapor, liquid, zero(vapor))
 
+@inline MoistureMassFractions{FT}(q::MoistureMassFractions) where FT =
+    MoistureMassFractions(convert(FT, q.vapor), convert(FT, q.liquid), convert(FT, q.ice))
+
 const MMF = MoistureMassFractions
 Base.zero(::Type{MMF{FT}}) where FT = MoistureMassFractions(zero(FT), zero(FT), zero(FT))
 
@@ -331,7 +334,7 @@ end
 @inline dry_air_mass_fraction(q::MMF) = 1 - total_specific_moisture(q)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the gas constant of moist air mixture [in J/(kg K)] given the specific humidity
 `q` and thermodynamic parameters `constants`.
@@ -362,7 +365,7 @@ where:
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the heat capacity of a mixture of dry air, vapor, liquid, and ice, where
 the mass fractions of vapor, liquid, and ice are given by `q`.
@@ -391,6 +394,34 @@ The liquid and ice phases are assumed to be incompressible.
     return qᵈ * cᵖᵈ + qᵛ * cᵖᵛ + qˡ * cˡ + qⁱ * cⁱ
 end
 
+# The vapor-equivalent heat capacity ĉᵖ = qᵈ cᵖᵈ + qᵗ cᵖᵛ, with qᵈ = 1 - qᵗ: the heat capacity at constant
+# pressure a parcel would have if all of its water were vapor. Unlike `mixture_heat_capacity`, ĉᵖ does
+# not change when water changes phase. It normalizes the liquid-ice potential temperature θˡⁱ.
+@inline function vapor_equivalent_heat_capacity(q::MMF, constants::TC)
+    qᵗ = total_specific_moisture(q)
+    qᵈ = 1 - qᵗ
+    cᵖᵈ = constants.dry_air.heat_capacity
+    cᵖᵛ = constants.vapor.heat_capacity
+    return qᵈ * cᵖᵈ + qᵗ * cᵖᵛ
+end
+
+# The vapor-equivalent gas constant R̂ = qᵈ Rᵈ + qᵗ Rᵛ: the gas constant a parcel would have if all of its
+# water were vapor. It equals `mixture_gas_constant` in unsaturated air, and κ̂ = R̂ / ĉᵖ is the exponent
+# of the `VaporEquivalentExponent` Exner function.
+@inline function vapor_equivalent_gas_constant(q::MMF, constants::TC)
+    qᵗ = total_specific_moisture(q)
+    qᵈ = 1 - qᵗ
+    Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = vapor_gas_constant(constants)
+    return qᵈ * Rᵈ + qᵗ * Rᵛ
+end
+
+# The latent energy ℒˡ₀ qˡ + ℒⁱ₀ qⁱ of the condensate, with the latent heats extrapolated to absolute
+# zero (`absolute_zero_latent_heat`). The enthalpy relative to all-vapor water is cᵖᵐ T minus this.
+@inline condensate_latent_energy(q::MMF, constants) =
+    absolute_zero_latent_heat(constants, constants.liquid) * q.liquid +
+    absolute_zero_latent_heat(constants, constants.ice) * q.ice
+
 #####
 ##### Equation of state
 #####
@@ -401,7 +432,7 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the vapor pressure from the ideal gas law:
 
@@ -415,7 +446,7 @@ pᵛ = ρ qᵛ Rᵛ T
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the relative humidity as the ratio of vapor pressure to saturation vapor pressure:
 
@@ -478,7 +509,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Convert `MoistureMassFractions` to `MoistureMixingRatio`.
 
@@ -495,7 +526,7 @@ where ``qᵗ`` is the total specific moisture and ``qᵈ = 1 - qᵗ`` is the dry
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Convert `MoistureMixingRatio` to `MoistureMassFractions`.
 
@@ -512,7 +543,7 @@ where ``rᵗ`` is the total mixing ratio.
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the gas constant of a moist air mixture given moisture mixing ratios.
 
@@ -523,7 +554,7 @@ Converts mixing ratios to mass fractions and calls `mixture_gas_constant(q::MMF,
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the heat capacity of a moist air mixture given moisture mixing ratios.
 

@@ -1,20 +1,23 @@
 using ..Thermodynamics:
+    LiquidIcePotentialTemperatureState,
     MoistureMassFractions,
     MoistureMixingRatio,
     PlanarLiquidSurface,
-    mixture_gas_constant,
-    mixture_heat_capacity,
+    density,
     saturation_specific_humidity,
     temperature,
     TetensFormulaThermodynamicConstants,
     total_mixing_ratio,
     total_specific_moisture,
-    with_moisture
+    with_moisture,
+    with_temperature
 
 using ..AtmosphereModels:
-    dynamics_density,
+    continuity_density,
     dynamics_pressure,
+    thermodynamic_state_density,
     kernel_time_step,
+    liquid_ice_exner_exponent,
     standard_pressure,
     total_density
 
@@ -25,11 +28,10 @@ using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: architecture
 using Oceananigans.Fields: interpolate
 using Oceananigans.Grids: Center, znode
-using Oceananigans.TimeSteppers: update_state!
-using Oceananigans.Utils: launch!
+using Oceananigans.Utils: launch!, @apply_regionally
 
 using Adapt: Adapt, adapt
-using DocStringExtensions: TYPEDSIGNATURES
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 using KernelAbstractions: @index, @kernel
 
 """
@@ -66,10 +68,11 @@ struct DCMIP2016KesslerMicrophysics{FT}
 
     # Numerical
     substep_cfl :: FT
+    maximum_sedimentation_substeps :: Int
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct a DCMIP2016 implementation of the [Kessler (1969)](@cite Kessler1969) warm-rain bulk microphysics scheme.
 
@@ -151,6 +154,12 @@ Ventilation: `(Cᵉᵛ₁ + Cᵉᵛ₂ × (ρ rʳ)^βᵉᵛ₁) × (ρ rʳ)^β�
 
 ## Numerical
 - `substep_cfl`: CFL safety factor for sedimentation subcycling (default: 0.8)
+- `maximum_sedimentation_substeps`: Static bound on the number of sedimentation substeps, for
+  architectures whose kernels cannot loop a data-dependent number of times (Reactant reverse mode;
+  required there, see `sedimentation_substep_limit`). A step that needs more substeps is not
+  truncated: its update is NaN. Choose it from eager control runs, in which
+  `microphysical_fields.sedimentation_substeps` records the most substeps each column has needed.
+  Ignored by eager architectures (default: 0, no bound).
 """
 function DCMIP2016KesslerMicrophysics(FT = Oceananigans.defaults.FloatType;
                                       dcmip_temperature_scale               = 237.3,
@@ -167,7 +176,8 @@ function DCMIP2016KesslerMicrophysics(FT = Oceananigans.defaults.FloatType;
                                       evaporation_ventilation_exponent_2    = 0.525,
                                       diffusivity_coefficient               = 2.55e8,
                                       thermal_conductivity_coefficient      = 5.4e5,
-                                      substep_cfl                           = 0.8)
+                                      substep_cfl                           = 0.8,
+                                      maximum_sedimentation_substeps        = 0)
 
     return DCMIP2016KesslerMicrophysics{FT}(convert(FT, dcmip_temperature_scale),
                                             convert(FT, terminal_velocity_coefficient),
@@ -183,7 +193,8 @@ function DCMIP2016KesslerMicrophysics(FT = Oceananigans.defaults.FloatType;
                                             convert(FT, evaporation_ventilation_exponent_2),
                                             convert(FT, diffusivity_coefficient),
                                             convert(FT, thermal_conductivity_coefficient),
-                                            convert(FT, substep_cfl))
+                                            convert(FT, substep_cfl),
+                                            Int(maximum_sedimentation_substeps))
 end
 
 const DCMIP2016KM = DCMIP2016KesslerMicrophysics
@@ -207,7 +218,7 @@ function AtmosphereModels.validate_microphysics(::DCMIP2016KM, thermodynamic_con
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the names of prognostic microphysical fields for the Kessler scheme.
 
@@ -216,6 +227,12 @@ Return the names of prognostic microphysical fields for the Kessler scheme.
 - `:ρqʳ`: Density-weighted rain mass fraction (kg/m³).
 """
 AtmosphereModels.prognostic_field_names(::DCMIP2016KM) = (:ρqᶜˡ, :ρqʳ)
+
+# Both condensate masses are liquid. Neither sediments through the tracer interface (the scheme's
+# own column kernel moves the rain); the acoustic substep loop reads the phase to project their
+# tendencies onto its pressure.
+@inline AtmosphereModels.condensate_liquid_fraction(::DCMIP2016KM, ::Val{:ρqᶜˡ}) = 1
+@inline AtmosphereModels.condensate_liquid_fraction(::DCMIP2016KM, ::Val{:ρqʳ}) = 1
 
 # Gridless microphysical state: convert density-weighted prognostics to specific quantities.
 # The grid-indexed version is a generic wrapper that extracts μ from fields and calls this.
@@ -237,7 +254,7 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Create and return the microphysical fields for the Kessler scheme.
 
@@ -252,6 +269,8 @@ Create and return the microphysical fields for the Kessler scheme.
 - `precipitation_rate`: Surface precipitation rate (m/s), obtained by normalizing the
   substep-mean rain mass flux by the final surface air density.
 - `𝕎ʳ`: Rain terminal velocity (m/s).
+- `sedimentation_substeps`: The largest number of sedimentation substeps each column has needed
+  since the model was built (see `maximum_sedimentation_substeps`).
 """
 function AtmosphereModels.materialize_microphysical_fields(::DCMIP2016KM, grid, boundary_conditions)
     # Prognostic fields (density-weighted)
@@ -266,8 +285,9 @@ function AtmosphereModels.materialize_microphysical_fields(::DCMIP2016KM, grid, 
     # Precipitation and velocity diagnostics
     precipitation_rate = Field{Center, Center, Nothing}(grid)
     𝕎ʳ = CenterField(grid)
+    sedimentation_substeps = Field{Center, Center, Nothing}(grid)
 
-    return (; ρqᶜˡ, ρqʳ, qᵛ, qᶜˡ, qʳ, precipitation_rate, 𝕎ʳ)
+    return (; ρqᶜˡ, ρqʳ, qᵛ, qᶜˡ, qʳ, precipitation_rate, 𝕎ʳ, sedimentation_substeps)
 end
 
 #####
@@ -279,7 +299,7 @@ end
 # DCMIP2016Kessler's microphysical_state doesn't use 𝒰.
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the thermodynamic state without adjustment.
 
@@ -289,10 +309,6 @@ The Kessler scheme performs its own saturation adjustment internally via the ker
 
 AtmosphereModels.moisture_prognostic_name(::DCMIP2016KM) = :ρqᵛ
 
-# DCMIP2016 Kessler stores vapor as prognostic; subtract all condensate from total.
-@inline function AtmosphereModels.specific_prognostic_moisture_from_total(::DCMIP2016KM, qᵗ, ℳ::AtmosphereModels.WarmRainState)
-    return max(0, qᵗ - ℳ.qᶜˡ - ℳ.qʳ)
-end
 AtmosphereModels.liquid_mass_fraction(::DCMIP2016KM, model) = model.microphysical_fields.qᶜˡ + model.microphysical_fields.qʳ
 
 # Grid model: prognostic stores true vapor; construct fractions directly from fields.
@@ -304,17 +320,13 @@ AtmosphereModels.liquid_mass_fraction(::DCMIP2016KM, model) = model.microphysica
 end
 AtmosphereModels.ice_mass_fraction(::DCMIP2016KM, model) = nothing
 
-"""
-$(TYPEDSIGNATURES)
+# Rain sedimentation is applied by the scheme's own column kernel, so no tracer
+# advertises a sedimentation velocity and the generic fallback (`nothing`) stands.
 
-Return `nothing`.
-
-Rain sedimentation is handled internally by the kernel rather than through the advection interface.
-"""
-@inline AtmosphereModels.microphysical_velocities(::DCMIP2016KM, μ, name) = nothing
+@inline AtmosphereModels.precipitating_mass_fraction(i, j, k, ::DCMIP2016KM, μ) = @inbounds μ.qʳ[i, j, k]
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return zero tendency.
 
@@ -323,12 +335,16 @@ All microphysical source/sink terms are applied directly to the prognostic field
 """
 @inline AtmosphereModels.microphysical_tendency(::DCMIP2016KM, name, ρ, ℳ, 𝒰, constants) = zero(ρ)
 
+# Kessler is operator-split: its tendency is identically zero, so the default per-cell kernel would
+# only add zero to every moisture tendency. Skip the launch.
+AtmosphereModels.compute_microphysical_tendencies!(::DCMIP2016KM, model) = nothing
+
 #####
 ##### Precipitation rate and surface flux diagnostics
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the liquid precipitation rate field for the DCMIP2016 Kessler microphysics scheme.
 
@@ -346,21 +362,21 @@ AtmosphereModels.precipitation_rate(model, ::DCMIP2016KM, ::Val{:liquid}) = mode
 AtmosphereModels.precipitation_rate(model, ::DCMIP2016KM, ::Val{:ice}) = nothing
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return the surface precipitation flux field for the DCMIP2016 Kessler microphysics scheme.
+Return the bottom precipitation flux field for the DCMIP2016 Kessler microphysics scheme.
 
-The surface precipitation flux is the substep-mean ``ρ^r v^t_{rain}`` at the surface.
+The bottom precipitation flux is the substep-mean ``ρ^r v^t_{rain}`` at the lowest face.
 The stored precipitation rate is normalized so multiplying it by the final total density
 recovers this mass flux exactly. Units are kg/m²/s.
 
-This implements the Breeze `surface_precipitation_flux(model)` interface.
+This implements the Breeze `bottom_precipitation_flux(model)` interface.
 """
-function AtmosphereModels.surface_precipitation_flux(model, ::DCMIP2016KM)
+function AtmosphereModels.bottom_precipitation_flux(model, ::DCMIP2016KM)
     grid = model.grid
     μ = model.microphysical_fields
     ρ = total_density(model.dynamics)
-    # surface_precipitation_flux = ρ × precipitation_rate (kg/m²/s)
+    # bottom_precipitation_flux = ρ × precipitation_rate (kg/m²/s)
     kernel = DCMIP2016KesslerSurfaceFluxKernel(μ.precipitation_rate, ρ)
     op = KernelFunctionOperation{Center, Center, Nothing}(kernel, grid)
     return Field(op)
@@ -376,14 +392,14 @@ Adapt.adapt_structure(to, k::DCMIP2016KesslerSurfaceFluxKernel) =
                                       adapt(to, k.density))
 
 @inline function (kernel::DCMIP2016KesslerSurfaceFluxKernel)(i, j, k_idx, grid)
-    # surface_precipitation_flux = ρ × precipitation_rate
+    # bottom_precipitation_flux = ρ × precipitation_rate
     @inbounds P = kernel.precipitation_rate[i, j]
     @inbounds ρ = kernel.density[i, j, 1]
     return ρ * P
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute rain terminal velocity (m/s) following Klemp and Wilhelmson (1978) eq. 2.15.
 
@@ -399,11 +415,11 @@ and ``β^𝕎`` is the `terminal_velocity_exponent`.
     a𝕎 = microphysics.terminal_velocity_coefficient
     Cᵨ = microphysics.density_scale
     β𝕎 = microphysics.terminal_velocity_exponent
-    return a𝕎 * (rʳ * Cᵨ * ρ)^β𝕎 * sqrt(ρ₁ / ρ)
+    return a𝕎 * (max(0, rʳ) * Cᵨ * ρ)^β𝕎 * sqrt(ρ₁ / ρ)
 end
 
 """
-    cloud_to_rain_production(rᶜˡ, rʳ, Δt, microphysics)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute cloud-to-rain production rate from autoconversion and accretion
 ([Klemp and Wilhelmson 1978](@cite Klemp1978), eq. 2.13).
@@ -424,9 +440,14 @@ The formula uses an implicit time integration for numerical stability.
     k₂   = microphysics.accretion_rate
     βᵃᶜᶜ = microphysics.accretion_exponent
 
-    Aʳ = max(0, k₁ * (rᶜˡ - rᶜˡ★))      # Autoconversion rate
-    denom = 1 + Δt * k₂ * rʳ^βᵃᶜᶜ       # Implicit accretion factor
-    Δrᴾ = rᶜˡ - (rᶜˡ - Δt * Aʳ) / denom
+    # Rates use the non-negative parts of the mixing ratios, so a negative value (left by
+    # advection, which the scheme does not clip) neither produces rain nor makes the power
+    # law undefined; the production never exceeds the available cloud water.
+    rᶜˡ⁺ = max(0, rᶜˡ)
+    rʳ⁺ = max(0, rʳ)
+    Aʳ = max(0, k₁ * (rᶜˡ⁺ - rᶜˡ★))     # Autoconversion rate
+    denom = 1 + Δt * k₂ * rʳ⁺^βᵃᶜᶜ      # Implicit accretion factor
+    Δrᴾ = rᶜˡ⁺ - (rᶜˡ⁺ - Δt * Aʳ) / denom
     return Δrᴾ
 end
 
@@ -434,8 +455,11 @@ end
 ##### Main update function - launches GPU kernel
 #####
 
+# The grid-model update below rebuilds all tendencies after changing the state.
+AtmosphereModels.refreshes_state_after_update(::DCMIP2016KM) = true
+
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Apply the Kessler microphysics to the model.
 
@@ -450,24 +474,24 @@ afterwards to restore a consistent model state (halos, diagnostics, and tendenci
 function AtmosphereModels.microphysics_model_update!(microphysics::DCMIP2016KM, model)
     grid = model.grid
     arch = architecture(grid)
-    Nz = grid.Nz
     Δt = model.clock.last_Δt
 
     # Skip microphysics update if timestep is zero, infinite, or invalid
     # (e.g., during model construction before any time step has been taken)
-    (isnan(Δt) || isinf(Δt) || Δt ≤ 0) && return nothing
+    invalid_time_step(Δt) && return nothing
 
     # Total density weights water mass fractions and enters the Kessler air-density corrections.
-    # The coupling density weights the thermodynamic prognostic ρθˡⁱ and, for compressible
-    # dynamics, is the dry-air carrier of Kessler mixing ratios. These fields alias for anelastic
-    # dynamics and are distinct (total and dry density) for compressible dynamics.
+    # The continuity density weights the thermodynamic prognostic ρθˡⁱ and, for compressible
+    # dynamics, is the dry-air density Kessler mixing ratios are relative to. These fields alias
+    # for anelastic dynamics and are distinct (total and dry density) for compressible dynamics.
     ρ = total_density(model.dynamics)
-    ρᵈ = dynamics_density(model.dynamics)
+    ρᵈ = continuity_density(model.dynamics)
     dry_air_coupled = ρ !== ρᵈ
     p = dynamics_pressure(model.dynamics)
 
-    # Standard pressure (reference pressure for the Exner function, pˢᵗ)
-    pˢᵗ = standard_pressure(model.dynamics)
+    # Standard pressure (reference pressure for the Exner function, pˢᵗ) and Exner exponent
+    pˢᵗ = convert(eltype(grid), standard_pressure(model.dynamics))
+    κ̂ = liquid_ice_exner_exponent(model.formulation)
 
     # Thermodynamic constants for liquid-ice potential temperature conversion
     constants = model.thermodynamic_constants
@@ -483,14 +507,16 @@ function AtmosphereModels.microphysics_model_update!(microphysics::DCMIP2016KM, 
     μ = model.microphysical_fields
 
     kernel_Δt = kernel_time_step(arch, grid, Δt)
+    substep_limit = sedimentation_substep_limit(arch, microphysics)
 
-    launch!(arch, grid, :xy, _microphysical_update!,
-            microphysics, grid, Nz, kernel_Δt, ρ, ρᵈ, dry_air_coupled,
-            p, pˢᵗ, constants, θˡⁱ, ρθˡⁱ, ρqᵛ, μ)
+    Nz = size(grid, 3)
+    @apply_regionally launch!(arch, grid, :xy, _microphysical_update!,
+                              microphysics, grid, Nz, kernel_Δt, substep_limit, model.dynamics, ρ, ρᵈ, dry_air_coupled,
+                              p, pˢᵗ, κ̂, constants, θˡⁱ, ρθˡⁱ, ρqᵛ, μ)
 
     # The kernel mutated prognostic fields in the interior; refill halos and recompute
     # diagnostics and tendencies so the post-update state is consistent for the next step.
-    update_state!(model)
+    AtmosphereModels.update_state_between_radiation_solves!(model)
 
     return nothing
 end
@@ -514,16 +540,21 @@ end
 # the Eulerian grid kernel and the Lagrangian parcel model.
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Apply one Kessler microphysics step: autoconversion, accretion, saturation adjustment,
 rain evaporation, and condensation.
 
 `Δr𝕎` is the sedimentation flux divergence (zero for parcel models).
 
+`ρ` is the total density, which weights the rain in the evaporation rate (KW eq. 2.14); `ρᵗʰ` is
+the thermodynamic state density, at which the saturation specific humidity is evaluated. They
+coincide on the compressible core and in parcel models; on the anelastic core `ρ` is the
+reference density ``ρᵣ`` and `ρᵗʰ = pᵣ / (Rᵐ T)`.
+
 Returns `(rᵛ, rᶜˡ, rʳ, Δrˡ)`.
 """
-@inline function step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, Δr𝕎, T, ρ, p, Δt,
+@inline function step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, Δr𝕎, T, ρ, ρᵗʰ, p, Δt,
                                            microphysics, constants, f₅, δT, FT)
     surface = PlanarLiquidSurface()
     Cᵨ     = microphysics.density_scale
@@ -536,11 +567,11 @@ Returns `(rᵛ, rᶜˡ, rʳ, Δrˡ)`.
 
     # Autoconversion + Accretion: cloud → rain (KW eq. 2.13)
     Δrᴾ = cloud_to_rain_production(rᶜˡ, rʳ, Δt, microphysics)
-    rᶜˡ = max(0, rᶜˡ - Δrᴾ)
-    rʳ = max(0, rʳ + Δrᴾ + Δr𝕎)
+    rᶜˡ = rᶜˡ - Δrᴾ
+    rʳ = rʳ + Δrᴾ + Δr𝕎
 
-    # Saturation specific humidity
-    qᵛ⁺ = saturation_specific_humidity(T, ρ, constants, surface)
+    # Saturation specific humidity, at the thermodynamic state density
+    qᵛ⁺ = saturation_specific_humidity(T, ρᵗʰ, constants, surface)
     rᵛ⁺ = qᵛ⁺ / (1 - qᵛ⁺)
 
     # Saturation adjustment
@@ -548,17 +579,17 @@ Returns `(rᵛ, rᶜˡ, rʳ, Δrˡ)`.
 
     # Rain evaporation (KW eq. 2.14)
     ρᵏ = Cᵨ * ρ
-    ρrʳ = ρᵏ * rʳ
+    ρrʳ = ρᵏ * max(0, rʳ)
     Vᵉᵛ = (Cᵉᵛ₁ + Cᵉᵛ₂ * ρrʳ^βᵉᵛ₁) * ρrʳ^βᵉᵛ₂
     Dᵗʰ = Cᵈⁱᶠᶠ / (p * rᵛ⁺) + Cᵗʰᵉʳᵐ
     Δrᵛ⁺ = max(0, rᵛ⁺ - rᵛ)
     Ėʳ = Vᵉᵛ / Dᵗʰ * Δrᵛ⁺ / (ρᵏ * rᵛ⁺ + FT(1e-20))
-    Δrᴱmax = max(0, -Δrˢᵃᵗ - rᶜˡ)
-    Δrᴱ = min(min(Δt * Ėʳ, Δrᴱmax), rʳ)
+    Δrᴱmax = max(0, -Δrˢᵃᵗ - max(0, rᶜˡ))
+    Δrᴱ = min(min(Δt * Ėʳ, Δrᴱmax), max(0, rʳ))
 
     # Condensation (limited by available cloud water)
-    Δrᶜ = max(Δrˢᵃᵗ, -rᶜˡ)
-    rᵛ = max(0, rᵛ - Δrᶜ + Δrᴱ)
+    Δrᶜ = max(Δrˢᵃᵗ, -max(0, rᶜˡ))
+    rᵛ = rᵛ - Δrᶜ + Δrᴱ
     rᶜˡ = rᶜˡ + Δrᶜ
     rʳ = rʳ - Δrᴱ
 
@@ -568,7 +599,7 @@ Returns `(rᵛ, rᶜˡ, rʳ, Δrˡ)`.
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Convert from mixing ratios back to mass fractions.
 
@@ -588,17 +619,17 @@ Returns `(qᵛ, qᶜˡ, qʳ, qᵗ)`.
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Convert from mass fractions to mixing ratios.
 
 Returns `(rᵛ, rᶜˡ, rʳ)` mixing ratios for use in Kessler physics.
 """
 @inline function mass_fractions_to_mixing_ratios(qᵛ, ρqᶜˡ, ρqʳ, ρ)
-    qᶜˡ = max(0, ρqᶜˡ / ρ)
-    qʳ  = max(0, ρqʳ / ρ)
+    # Negative values left by advection pass through unclipped, so the scheme conserves water.
+    qᶜˡ = ρqᶜˡ / ρ
+    qʳ  = ρqʳ / ρ
     qˡ_sum = qᶜˡ + qʳ
-    qᵛ = max(0, qᵛ)
 
     q = MoistureMassFractions(qᵛ, qˡ_sum)
     r = MoistureMixingRatio(q)
@@ -620,11 +651,50 @@ end
 # 3. Convert mixing ratios → mass fractions; update prognostic fields
 #
 # Note: Breeze uses liquid-ice potential temperature (θˡⁱ), related to T by:
-#   T = Π θˡⁱ + ℒˡᵣ qˡ / cᵖᵐ
+#   ĉᵖ Π θˡⁱ = cᵖᵐ T - ℒˡ₀ qˡ ,
+# with the Exner exponent of the formulation; the conversions go through the state's own
+# `temperature` and `with_temperature`.
 
-@kernel function _microphysical_update!(microphysics, grid, Nz, Δt,
-                                        density, coupling_density, dry_air_coupled,
-                                        pressure, pˢᵗ, constants,
+# The number of sedimentation substeps is data dependent. Differentiating a loop with a data-dependent
+# trip count needs a cache of dynamic size, which Reactant cannot compile, so an architecture may
+# return a static bound `Val(N)` (BreezeReactantExt returns `maximum_sedimentation_substeps`): the
+# loop then always runs `N` substeps, those after the needed `Ns` leaving every field as they find
+# it. A step that needs more than `N`, or whose count is not finite, is not truncated: its substep is
+# NaN, so its whole update is, and `sedimentation_substeps` records the count needed (`Inf` if not
+# finite). Without a bound the loop runs `Ns` substeps.
+sedimentation_substep_limit(arch, microphysics) = nothing
+
+@inline substep_loop_length(Ns, ::Nothing) = Ns
+@inline substep_loop_length(Ns, ::Val{N}) where N = N
+
+# Without a static bound, counts above this are rejected as well: they cannot be looped
+const maximum_representable_substeps = 2^24
+
+@inline substep_bound(::Nothing) = maximum_representable_substeps
+@inline substep_bound(::Val{N}) where N = N
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The sedimentation substeps for a step `Δt` whose rain CFL limit is `max_Δt`, validated before the
+count becomes an integer. The ratio `Δt / max_Δt` must be finite and positive, and the count needed,
+`max(1, ceil(Δt / max_Δt))`, at most the bound (`substep_limit`'s, or
+`maximum_representable_substeps`). Return `(Nₛ, valid, needed)`: `Nₛ` is the count as a float when
+valid and `1` otherwise, so it is always a safe loop operand; `needed` is the count needed, `Inf` if
+the ratio is not finite and positive. An invalid step is not clipped: the kernel makes its update NaN.
+"""
+@inline function sedimentation_substeps(Δt, max_Δt, substep_limit)
+    ratio = Δt / max_Δt
+    representable = isfinite(ratio) & (ratio > 0)
+    needed = ifelse(representable, max(one(ratio), ceil(ratio)), oftype(ratio, Inf))
+    valid = needed ≤ substep_bound(substep_limit)
+    Nₛ = ifelse(valid, needed, one(ratio))
+    return Nₛ, valid, needed
+end
+
+@kernel function _microphysical_update!(microphysics, grid, Nz, Δt, substep_limit, dynamics,
+                                        density, continuity_density_field, dry_air_coupled,
+                                        pressure, pˢᵗ, κ̂, constants,
                                         θˡⁱ, ρθˡⁱ, ρqᵛ, μ)
     i, j = @index(Global, NTuple)
     FT = eltype(grid)
@@ -651,7 +721,8 @@ end
     ##### PHASE 1: Convert mass fraction → mixing ratio
     #####
 
-    max_Δt = Δt
+    # Δt may be a traced scalar (Reactant), which must not seed a loop-carried float
+    max_Δt = convert(FT, Δt)
     zᵏ = znode(i, j, 1, grid, Center(), Center(), Center())
 
     for k = 1:(Nz-1)
@@ -689,9 +760,15 @@ end
     end
 
     # Subcycling for CFL constraint on rain sedimentation
-    Ns = max(1, ceil(Int, Δt / max_Δt))
-    inv_Ns = inv(FT(Ns))
+    # The count is validated as a float (`sedimentation_substeps`) and becomes an integer only for the
+    # loop bound, through unsafe_trunc of a value known to be a representable integer: no error path
+    # in the kernel, and no integer-to-float conversion, which Reactant cannot export to XLA.
+    Nₛ, valid, needed = sedimentation_substeps(Δt, max_Δt, substep_limit)
+    Ns = unsafe_trunc(Int, Nₛ) # 1 ≤ Nₛ ≤ the bound, an integer
+    inv_Ns = inv(Nₛ)
     Δtₛ = Δt * inv_Ns
+    Δtₛ = ifelse(valid, Δtₛ, oftype(Δtₛ, NaN)) # an invalid step's update is NaN
+    @inbounds μ.sedimentation_substeps[i, j, 1] = max(μ.sedimentation_substeps[i, j, 1], needed)
     # Fˢᵘʳᶠ: accumulated surface rain mass flux over subcycles.
     Fˢᵘʳᶠ = zero(FT)
 
@@ -699,21 +776,22 @@ end
     ##### PHASE 2: Subcycle microphysics (in mixing ratio space)
     #####
 
-    for m = 1:Ns
+    for m = 1:substep_loop_length(Ns, substep_limit)
+        active = m ≤ Ns
 
         # Accumulate surface rain mass flux. Kessler mixing ratios are dry-air based for
         # compressible dynamics (ρʳ = ρᵈrʳ); the anelastic path retains its fixed-density
         # mass-fraction flux (ρʳ = ρqʳ).
         @inbounds begin
             ρ₁ = density[i, j, 1]
-            ρᵈ₁ = coupling_density[i, j, 1]
+            ρᵈ₁ = continuity_density_field[i, j, 1]
             rᵛ₁ = μ.qᵛ[i, j, 1]
             rᶜˡ₁ = μ.qᶜˡ[i, j, 1]
             rʳ₁ = μ.qʳ[i, j, 1]
             rᵗ₁ = rᵛ₁ + rᶜˡ₁ + rʳ₁
             qʳ₁ = rʳ₁ / (1 + rᵗ₁)
             ρqʳ₁ = ifelse(dry_air_coupled, ρᵈ₁ * rʳ₁, ρ₁ * qʳ₁)
-            Fˢᵘʳᶠ += ρqʳ₁ * μ.𝕎ʳ[i, j, 1]
+            Fˢᵘʳᶠ += ifelse(active, ρqʳ₁ * μ.𝕎ʳ[i, j, 1], zero(FT))
         end
 
         zᵏ = znode(i, j, 1, grid, Center(), Center(), Center())
@@ -729,49 +807,42 @@ end
 
                 # Compute temperature from θˡⁱ
                 rˡ = rᶜˡ + rʳ
-                r = MoistureMixingRatio(rᵛ, rˡ)
-                cᵖᵐ = mixture_heat_capacity(r, constants)
-                Rᵐ  = mixture_gas_constant(r, constants)
-                q = MoistureMassFractions(r)
-                qˡ = q.liquid
-                Π = (p / pˢᵗ)^(Rᵐ / cᵖᵐ)
-                Tᵏ = Π * θˡⁱᵏ + ℒˡᵣ * qˡ / cᵖᵐ
+                q = MoistureMassFractions(MoistureMixingRatio(rᵛ, rˡ))
+                Tᵏ = temperature(LiquidIcePotentialTemperatureState(θˡⁱᵏ, q, pˢᵗ, p, κ̂), constants)
+                ρᵗʰ = thermodynamic_state_density(i, j, k, dynamics, Tᵏ, q, constants)
 
                 # Rain sedimentation flux (upstream differencing)
-                ρᵏ = Cᵨ * coupling_density[i, j, k]
+                ρᵏ = Cᵨ * continuity_density_field[i, j, k]
                 𝕎ʳᵏ = μ.𝕎ʳ[i, j, k]
                 zᵏ⁺¹ = znode(i, j, k+1, grid, Center(), Center(), Center())
                 Δz = zᵏ⁺¹ - zᵏ
-                ρᵏ⁺¹ = Cᵨ * coupling_density[i, j, k+1]
+                ρᵏ⁺¹ = Cᵨ * continuity_density_field[i, j, k+1]
                 rʳᵏ⁺¹ = μ.qʳ[i, j, k+1]
                 𝕎ʳᵏ⁺¹ = μ.𝕎ʳ[i, j, k+1]
                 Δr𝕎 = Δtₛ * (ρᵏ⁺¹ * rʳᵏ⁺¹ * 𝕎ʳᵏ⁺¹ - ρᵏ * rʳ * 𝕎ʳᵏ) / (ρᵏ * Δz)
                 zᵏ = zᵏ⁺¹
 
                 # Core microphysics step
-                rᵛ, rᶜˡ, rʳ, Δrˡ = step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, Δr𝕎, Tᵏ, ρ, p, Δtₛ,
-                                                             microphysics, constants, f₅, δT, FT)
+                rᵛ⁺, rᶜˡ⁺, rʳ⁺, Δrˡ = step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, Δr𝕎, Tᵏ, ρ, ρᵗʰ, p, Δtₛ,
+                                                                microphysics, constants, f₅, δT, FT)
 
-                μ.qᵛ[i, j, k]  = rᵛ
-                μ.qᶜˡ[i, j, k] = rᶜˡ
-                μ.qʳ[i, j, k]  = rʳ
+                μ.qᵛ[i, j, k]  = ifelse(active, rᵛ⁺, rᵛ)
+                μ.qᶜˡ[i, j, k] = ifelse(active, rᶜˡ⁺, rᶜˡ)
+                μ.qʳ[i, j, k]  = ifelse(active, rʳ⁺, rʳ)
+                rᵛ, rᶜˡ, rʳ = rᵛ⁺, rᶜˡ⁺, rʳ⁺
 
                 # Update θˡⁱ from latent heating
                 ΔT_phase = ℒˡᵣ / cᵖᵈ * Δrˡ
                 T = Tᵏ + ΔT_phase
 
                 rˡ = rᶜˡ + rʳ
-                r = MoistureMixingRatio(rᵛ, rˡ)
-                cᵖᵐ = mixture_heat_capacity(r, constants)
-                Rᵐ  = mixture_gas_constant(r, constants)
-                q = MoistureMassFractions(r)
-                qˡ = q.liquid
-                Π = (p / pˢᵗ)^(Rᵐ / cᵖᵐ)
-                θˡⁱ_new = (T - ℒˡᵣ * qˡ / cᵖᵐ) / Π
+                q = MoistureMassFractions(MoistureMixingRatio(rᵛ, rˡ))
+                𝒰₀ = LiquidIcePotentialTemperatureState(zero(T), q, pˢᵗ, p, κ̂)
+                θˡⁱ_new = with_temperature(𝒰₀, T, constants).potential_temperature
 
-                θˡⁱ[i, j, k]  = θˡⁱ_new
-                ρᵈ = coupling_density[i, j, k]
-                ρθˡⁱ[i, j, k] = ρᵈ * θˡⁱ_new
+                θˡⁱ[i, j, k]  = ifelse(active, θˡⁱ_new, θˡⁱᵏ)
+                ρᵈ = continuity_density_field[i, j, k]
+                ρθˡⁱ[i, j, k] = ifelse(active, ρᵈ * θˡⁱ_new, ρθˡⁱ[i, j, k])
             end
         end
 
@@ -787,13 +858,9 @@ end
 
             # Compute temperature from θˡⁱ
             rˡ = rᶜˡ + rʳ
-            r = MoistureMixingRatio(rᵛ, rˡ)
-            cᵖᵐ = mixture_heat_capacity(r, constants)
-            Rᵐ  = mixture_gas_constant(r, constants)
-            q = MoistureMassFractions(r)
-            qˡ = q.liquid
-            Π = (p / pˢᵗ)^(Rᵐ / cᵖᵐ)
-            Tᵏ = Π * θˡⁱᵏ + ℒˡᵣ * qˡ / cᵖᵐ
+            q = MoistureMassFractions(MoistureMixingRatio(rᵛ, rˡ))
+            Tᵏ = temperature(LiquidIcePotentialTemperatureState(θˡⁱᵏ, q, pˢᵗ, p, κ̂), constants)
+            ρᵗʰ = thermodynamic_state_density(i, j, k, dynamics, Tᵏ, q, constants)
 
             # Rain sedimentation flux at top boundary
             𝕎ʳᵏ = μ.𝕎ʳ[i, j, k]
@@ -803,29 +870,26 @@ end
             Δr𝕎 = -Δtₛ * rʳ * 𝕎ʳᵏ / Δz_half
 
             # Core microphysics step (shared with ParcelModel)
-            rᵛ, rᶜˡ, rʳ, Δrˡ = step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, Δr𝕎, Tᵏ, ρ, p, Δtₛ,
-                                                         microphysics, constants, f₅, δT, FT)
+            rᵛ⁺, rᶜˡ⁺, rʳ⁺, Δrˡ = step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, Δr𝕎, Tᵏ, ρ, ρᵗʰ, p, Δtₛ,
+                                                            microphysics, constants, f₅, δT, FT)
 
-            μ.qᵛ[i, j, k]  = rᵛ
-            μ.qᶜˡ[i, j, k] = rᶜˡ
-            μ.qʳ[i, j, k]  = rʳ
+            μ.qᵛ[i, j, k]  = ifelse(active, rᵛ⁺, rᵛ)
+            μ.qᶜˡ[i, j, k] = ifelse(active, rᶜˡ⁺, rᶜˡ)
+            μ.qʳ[i, j, k]  = ifelse(active, rʳ⁺, rʳ)
+            rᵛ, rᶜˡ, rʳ = rᵛ⁺, rᶜˡ⁺, rʳ⁺
 
             # Update θˡⁱ from latent heating
             ΔT_phase = ℒˡᵣ / cᵖᵈ * Δrˡ
             T = Tᵏ + ΔT_phase
 
             rˡ = rᶜˡ + rʳ
-            r = MoistureMixingRatio(rᵛ, rˡ)
-            cᵖᵐ = mixture_heat_capacity(r, constants)
-            Rᵐ  = mixture_gas_constant(r, constants)
-            q = MoistureMassFractions(r)
-            qˡ = q.liquid
-            Π = (p / pˢᵗ)^(Rᵐ / cᵖᵐ)
-            θˡⁱ_new = (T - ℒˡᵣ * qˡ / cᵖᵐ) / Π
+            q = MoistureMassFractions(MoistureMixingRatio(rᵛ, rˡ))
+            𝒰₀ = LiquidIcePotentialTemperatureState(zero(T), q, pˢᵗ, p, κ̂)
+            θˡⁱ_new = with_temperature(𝒰₀, T, constants).potential_temperature
 
-            θˡⁱ[i, j, k]  = θˡⁱ_new
-            ρᵈ = coupling_density[i, j, k]
-            ρθˡⁱ[i, j, k] = ρᵈ * θˡⁱ_new
+            θˡⁱ[i, j, k]  = ifelse(active, θˡⁱ_new, θˡⁱᵏ)
+            ρᵈ = continuity_density_field[i, j, k]
+            ρθˡⁱ[i, j, k] = ifelse(active, ρᵈ * θˡⁱ_new, ρθˡⁱ[i, j, k])
         end
 
         # Update terminal velocities for next subcycle
@@ -843,7 +907,7 @@ end
     @inbounds begin
         rᵗ₁ = μ.qᵛ[i, j, 1] + μ.qᶜˡ[i, j, 1] + μ.qʳ[i, j, 1]
         final_surface_density = ifelse(dry_air_coupled,
-                                       coupling_density[i, j, 1] * (1 + rᵗ₁),
+                                       continuity_density_field[i, j, 1] * (1 + rᵗ₁),
                                        density[i, j, 1])
         precipitation_rate_field[i, j, 1] = Fˢᵘʳᶠ * inv_Ns / final_surface_density
     end
@@ -855,7 +919,7 @@ end
     for k = 1:Nz
         @inbounds begin
             ρ = density[i, j, k]
-            ρᵈ = coupling_density[i, j, k]
+            ρᵈ = continuity_density_field[i, j, k]
             rᵛ = μ.qᵛ[i, j, k]
             rᶜˡ = μ.qᶜˡ[i, j, k]
             rʳ = μ.qʳ[i, j, k]
@@ -881,7 +945,7 @@ end
 #####
 #
 # DCMIP2016 has specific auxiliary fields (no qˡ total liquid field).
-# Rain sedimentation is handled by the internal kernel, not microphysical_velocities.
+# Rain sedimentation is handled by the internal kernel, not sedimentation_velocity.
 
 @inline function AtmosphereModels.update_microphysical_auxiliaries!(μ, i, j, k, grid, ::DCMIP2016KM, ℳ::AtmosphereModels.WarmRainState, ρ, 𝒰, constants)
     # State fields
@@ -892,7 +956,7 @@ end
     @inbounds μ.qᵛ[i, j, k] = 𝒰.moisture_mass_fractions.vapor
 
     # Note: DCMIP2016 does NOT have a qˡ (total liquid) field
-    # Rain sedimentation is handled internally, not via microphysical_velocities
+    # Rain sedimentation is handled internally, not via sedimentation_velocity
 
     return nothing
 end
@@ -905,7 +969,7 @@ end
 # Rain sedimentation is not applicable to a Lagrangian parcel (rain falls with the parcel).
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Apply DCMIP2016 Kessler microphysics to a parcel model.
 
@@ -922,25 +986,27 @@ function AtmosphereModels.microphysics_model_update!(microphysics::DCMIP2016KM, 
     Δt = model.clock.last_Δt
 
     # Skip microphysics update if timestep is zero, infinite, or invalid
-    (isnan(Δt) || isinf(Δt) || Δt ≤ 0) && return nothing
+    invalid_time_step(Δt) && return nothing
 
     state = model.dynamics.state
     constants = model.thermodynamic_constants
 
-    # Extract parcel state
-    ρ = state.ρ
+    # Extract parcel state. The stored prognostics are weighted by the environmental
+    # density `ρᵉ`; the microphysical rates use the parcel's own density `ρ`.
+    ρᵉ = state.ρ
     𝒰 = state.𝒰
     μ = state.μ
+    ρ = density(𝒰, constants)
 
     # Get pressure at parcel height (interpolate from environmental profile)
     p_parcel = interpolate(state.z, model.dynamics.pressure)
 
     # Convert mass fractions → mixing ratios (shared helper).
     # Parcel model stores total moisture in qᵗ; compute vapor by subtracting condensate.
-    qᶜˡ_s = max(0, μ.ρqᶜˡ / ρ)
-    qʳ_s = max(0, μ.ρqʳ / ρ)
-    qᵛ_s = max(0, state.qᵗ - qᶜˡ_s - qʳ_s)
-    rᵛ, rᶜˡ, rʳ = mass_fractions_to_mixing_ratios(qᵛ_s, μ.ρqᶜˡ, μ.ρqʳ, ρ)
+    qᶜˡ_s = μ.ρqᶜˡ / ρᵉ
+    qʳ_s = μ.ρqʳ / ρᵉ
+    qᵛ_s = state.qᵗ - qᶜˡ_s - qʳ_s
+    rᵛ, rᶜˡ, rʳ = mass_fractions_to_mixing_ratios(qᵛ_s, μ.ρqᶜˡ, μ.ρqʳ, ρᵉ)
 
     # Temperature from thermodynamic state
     T = temperature(𝒰, constants)
@@ -950,28 +1016,25 @@ function AtmosphereModels.microphysics_model_update!(microphysics::DCMIP2016KM, 
     δT = constants.saturation_vapor_pressure.liquid_temperature_offset
     FT = typeof(ρ)
 
-    # Core microphysics step (no sedimentation for parcel: Δr𝕎 = 0)
-    rᵛ, rᶜˡ, rʳ, _ = step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, zero(FT), T, ρ, p_parcel, Δt,
+    # Core microphysics step (no sedimentation for parcel: Δr𝕎 = 0). The parcel's own density ρ is
+    # its thermodynamic state density, so it serves for both the rain rates and the saturation.
+    rᵛ, rᶜˡ, rʳ, _ = step_kessler_microphysics(rᵛ, rᶜˡ, rʳ, zero(FT), T, ρ, ρ, p_parcel, Δt,
                                                microphysics, constants, f₅, δT, FT)
 
     # Convert mixing ratios → mass fractions (shared helper)
     _, qᶜˡ, qʳ, qᵗ = mixing_ratios_to_mass_fractions(rᵛ, rᶜˡ, rʳ)
 
     # Update parcel state (parcel model stores total moisture in qᵗ)
-    state.μ = (; ρqᶜˡ = ρ * qᶜˡ, ρqʳ = ρ * qʳ)
+    state.μ = (; ρqᶜˡ = ρᵉ * qᶜˡ, ρqʳ = ρᵉ * qʳ)
     state.qᵗ = qᵗ
-    state.ρqᵗ = ρ * qᵗ
+    state.ρqᵗ = ρᵉ * qᵗ
 
     # Update thermodynamic state with new moisture fractions.
-    # Parcel models conserve specific static energy; latent heating is implicit.
+    # The parcel's thermodynamic variable is conserved; latent heating is implicit.
     rˡ = rᶜˡ + rʳ
     r = MoistureMixingRatio(rᵛ, rˡ)
     q = MoistureMassFractions(r)
     state.𝒰 = with_moisture(𝒰, q)
-
-    # Keep static energy consistent with the thermodynamic state.
-    state.ℰ = state.𝒰.static_energy
-    state.ρℰ = ρ * state.ℰ
 
     return nothing
 end

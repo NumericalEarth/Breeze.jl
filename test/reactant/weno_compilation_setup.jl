@@ -73,8 +73,9 @@ function loss(model, θ_init, Δt, Nsteps)
     return mean(interior(model.temperature) .^ 2)
 end
 
-function grad_loss(model, dmodel, θ_init, dθ_init, Δt, Nsteps)
+function grad_loss(model, θ_init, dθ_init, Δt, Nsteps)
     parent(dθ_init) .= 0
+    dmodel = Enzyme.make_zero(model)
     _, loss_value = Enzyme.autodiff(
         Enzyme.set_strong_zero(Enzyme.ReverseWithPrimal),
         loss, Enzyme.Active,
@@ -94,6 +95,9 @@ function run_weno_tests(scheme_label, scheme)
         Δt = 0.02
 
         @testset "$label" for (label, topo, nd) in topologies
+            # Force release of memory
+            GC.gc(true); GC.gc(false); GC.gc(true)
+
             grid = make_grid(topo, nd)
 
             # ── Build ──
@@ -112,12 +116,11 @@ function run_weno_tests(scheme_label, scheme)
             model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), advection=scheme)
 
             θ_init, dθ_init = make_init_fields(grid)
-            dmodel = Enzyme.make_zero(model)
             Ns = 1
 
-            compiled_grad = Reactant.@compile raise=true raise_first=true sync=true grad_loss(
-                model, dmodel, θ_init, dθ_init, Δt, Ns)
-            dθ, loss_val = compiled_grad(model, dmodel, θ_init, dθ_init, Δt, Ns)
+            compiled_grad = @with_stack_size Reactant.@compile raise=true raise_first=true sync=true grad_loss(
+                model, θ_init, dθ_init, Δt, Ns)
+            dθ, loss_val = compiled_grad(model, θ_init, dθ_init, Δt, Ns)
             ad_grad = @allowscalar Array(interior(dθ))
 
             # ── Raise backward ──

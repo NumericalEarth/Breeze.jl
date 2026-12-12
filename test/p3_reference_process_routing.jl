@@ -6,7 +6,8 @@ import Breeze
 using Breeze.Microphysics.PredictedParticleProperties:
     P3MicrophysicalState,
     PredictedParticlePropertiesMicrophysics,
-    ProcessRateParameters,
+    ProcessRate,
+    NoLiquidFraction,
     compute_p3_process_rates,
     immersion_freezing_cloud_rate,
     immersion_freezing_rain_rate,
@@ -25,6 +26,7 @@ using Breeze.Microphysics.PredictedParticleProperties:
 using Breeze.Thermodynamics:
     LiquidIcePotentialTemperatureState,
     MoistureMassFractions,
+    density,
     PlanarIceSurface,
     PlanarLiquidSurface,
     ThermodynamicConstants,
@@ -40,6 +42,18 @@ function routing_thermodynamic_state(air_temperature, pressure, vapor,
     moisture = MoistureMassFractions(vapor, cloud + rain + coating, dry_ice)
     state = LiquidIcePotentialTemperatureState(zero(FT), moisture, FT(1e5), pressure)
     return with_temperature(state, air_temperature, constants)
+end
+
+# Liquid saturation vapor fraction of the air at `air_temperature` and `pressure` with condensate
+# `liquid`, `ice`: saturation uses that state's thermodynamic state density, which depends on
+# the vapor, so iterate to the fixed point.
+function saturated_vapor(air_temperature, pressure, liquid, ice, constants)
+    vapor = zero(air_temperature)
+    for _ in 1:20
+        moist_density = density(air_temperature, pressure, MoistureMassFractions(vapor, liquid, ice), constants)
+        vapor = saturation_specific_humidity(air_temperature, moist_density, constants, PlanarLiquidSurface())
+    end
+    return vapor
 end
 
 function routing_derived_state(p3, air_density, microphysical_state,
@@ -79,6 +93,7 @@ function routing_derived_state(p3, air_density, microphysical_state,
         vapor_saturation_liquid,
         vapor_saturation_ice,
         moisture,
+        air_density,
         transport.Dᵛ,
         transport.Kᵃ,
         transport.ν,
@@ -188,11 +203,12 @@ end
         properties = PPP.p3_process_properties(
             p3, air_density, microphysical_state)
 
+        # Condensation heating outweighs conduction, so nothing refreezes.
         @test rates.post_process_clipping == 1
-        @test rates.refreezing ≈ FT(9.89e-10)
-        @test rates.clipping_dry_mass ≈ FT(1e-9)
-        @test rates.clipping_rime_mass ≈ FT(9.945e-10)
-        @test rates.clipping_rime_volume ≈ FT(1.112638888888889e-12)
+        @test rates.refreezing == 0
+        @test rates.clipping_dry_mass ≈ dry_ice / τ
+        @test rates.clipping_rime_mass ≈ rime_mass / τ
+        @test rates.clipping_rime_volume ≈ rime_volume / τ
 
         dry_ice_after = dry_ice +
             τ * tendency_ρqⁱ(rates, air_density) / air_density
@@ -240,8 +256,7 @@ end
         @test cloud_mass_rate / cloud_number_rate ≈ expected_cloud_particle_mass
 
         pressure = FT(8e4)
-        cloud_vapor = saturation_specific_humidity(
-            air_temperature, air_density, constants, PlanarLiquidSurface())
+        cloud_vapor = saturated_vapor(air_temperature, pressure, cloud_mass, zero(FT), constants)
         cloud_thermodynamic_state = routing_thermodynamic_state(
             air_temperature, pressure, cloud_vapor,
             cloud_mass, zero(FT), zero(FT), zero(FT), constants)
@@ -270,8 +285,7 @@ end
         @test rain_mass_rate > rain_mass / τ
         @test rain_mass_rate / rain_number_rate ≈ expected_rain_particle_mass
 
-        rain_vapor = saturation_specific_humidity(
-            air_temperature, air_density, constants, PlanarLiquidSurface())
+        rain_vapor = saturated_vapor(air_temperature, pressure, rain_mass, zero(FT), constants)
         rain_thermodynamic_state = routing_thermodynamic_state(
             air_temperature, pressure, rain_vapor,
             zero(FT), rain_mass, zero(FT), zero(FT), constants)
@@ -343,7 +357,7 @@ end
 
     @testset "non-liquid-fraction mode uses the fast routing" begin
         FT = Float64
-        process_rates = ProcessRateParameters(FT; liquid_fraction_active = false)
+        process_rates = ProcessRate(FT; liquid_fraction = NoLiquidFraction())
         p3 = PredictedParticlePropertiesMicrophysics(FT; process_rates)
         constants = ThermodynamicConstants(FT)
         τ = process_rates.sink_limiting_timescale
@@ -353,19 +367,21 @@ end
         @test p3.process_rates.tiny_ice_to_rain_threshold == FT(1e-12)
         overridden_qsmall = FT(3e-9)
         p3_overridden = PredictedParticlePropertiesMicrophysics(
-            FT; process_rates = ProcessRateParameters(
-                FT; liquid_fraction_active = false,
+            FT; process_rates = ProcessRate(
+                FT; liquid_fraction = NoLiquidFraction(),
                 tiny_ice_to_rain_threshold = overridden_qsmall))
         @test p3_overridden.process_rates.tiny_ice_to_rain_threshold == overridden_qsmall
 
         mixed_precision = PredictedParticlePropertiesMicrophysics(
-            Float64; process_rates = ProcessRateParameters(
-                Float32; liquid_fraction_active = false))
+            Float64; process_rates = ProcessRate(
+                Float32; liquid_fraction = NoLiquidFraction()))
         @test mixed_precision.process_rates.tiny_ice_to_rain_threshold isa Float32
         @test mixed_precision.process_rates.tiny_ice_to_rain_threshold == Float32(1e-12)
 
-        wet_growth_temperature = process_rates.freezing_temperature - FT(1e-3)
-        wet_growth_vapor = FT(0.02)
+        # Partial wet growth: part of the collection freezes, the rest sheds.
+        wet_growth_temperature = process_rates.freezing_temperature - FT(1)
+        wet_growth_vapor = saturation_specific_humidity(
+            wet_growth_temperature, air_density, constants, PlanarLiquidSurface())
         wet_growth_cloud = FT(1e-3)
         wet_growth_cloud_number = FT(3e8)
         wet_growth_rain = FT(1e-3)
@@ -425,8 +441,8 @@ end
 
         @test coated_wet_growth_props.qⁱ_total == wet_growth_props.qⁱ_total
         @test coated_wet_growth_props.Fˡ == wet_growth_props.Fˡ == 0
-        @test coated_wet_growth_fall_speeds.wⁱ == wet_growth_fall_speeds.wⁱ
-        @test coated_wet_growth_fall_speeds.wⁱₙ == wet_growth_fall_speeds.wⁱₙ
+        @test coated_wet_growth_fall_speeds.𝕎ⁱ == wet_growth_fall_speeds.𝕎ⁱ
+        @test coated_wet_growth_fall_speeds.𝕎ⁿⁱ == wet_growth_fall_speeds.𝕎ⁿⁱ
         @test coated_wet_growth_rates.cloud_riming ≈ wet_growth_rates.cloud_riming
         @test coated_wet_growth_rates.rain_riming ≈ wet_growth_rates.rain_riming
         @test coated_wet_growth_rates.shedding ≈ inactive_coating / τ
@@ -438,8 +454,7 @@ end
         dry_ice = FT(1e-10)
         coating = FT(2e-5)
         ice_number = FT(2e3)
-        vapor = saturation_specific_humidity(
-            air_temperature, air_density, constants, PlanarLiquidSurface())
+        vapor = saturated_vapor(air_temperature, pressure, coating, dry_ice, constants)
         thermodynamic_state = routing_thermodynamic_state(
             air_temperature, pressure, vapor,
             zero(FT), zero(FT), dry_ice, coating, constants)

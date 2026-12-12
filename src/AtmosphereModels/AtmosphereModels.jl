@@ -9,19 +9,21 @@ export
     AdiabaticBalancer,
     HydrostaticallyBalancedDensity,
     # Dynamics interface (dynamics types exported by their respective modules)
-    dynamics_density,
+    continuity_density,
     dynamics_pressure,
     total_density,
+    sedimentation_composition_increment,
     pressure_anomaly,
     total_pressure,
     buoyancy_forceᶜᶜᶜ,
-    SlowTendencyMode,
-    HorizontalSlowMode,
+    SlowDynamics,
     compute_pressure_correction!,
     make_pressure_correction!,
     # Thermodynamic formulation interface (formulation types exported by their respective modules)
+    specific_thermodynamic_field,
     thermodynamic_density_name,
     thermodynamic_density,
+    total_energy_density_name,
     DefaultTemperatureSolver,
     default_temperature_solver,
     # Helpers
@@ -31,9 +33,12 @@ export
     liquid_ice_potential_temperature_density,
     liquid_ice_potential_temperature,
     precipitation_rate,
-    surface_precipitation_flux,
+    bottom_precipitation_flux,
+    precipitation_flux,
+    MicrophysicalProcessRate,
     specific_humidity,
     moisture_prognostic_name,
+    total_moisture_density_name,
     moisture_specific_name,
     specific_prognostic_moisture,
 
@@ -43,6 +48,15 @@ export
     SpeciesBorrowing,
     AbstractNumberConcentrationCategories,
 
+    # Subgrid supersaturation statistics and the phase relaxation rate
+    AbstractSupersaturationStatistics,
+    PrescribedStatistics,
+    PrescribedPlumeStatistics,
+    supersaturation_statistics,
+    supersaturation_statistics_model_fields,
+    phase_relaxation_rate,
+    instantaneous_phase_relaxation,
+
     # Microphysics interface
     AbstractMicrophysicalState,
     NothingMicrophysicalState,
@@ -51,14 +65,35 @@ export
     microphysical_tendency,
     microphysical_tendencies,
     compute_microphysical_tendencies!,
+    StageStart,
+    stage_start_value,
+    stage_starts_from_initial_state,
+    initial_state_fields,
+    stage_time_step,
+    separate_stage_tendencies,
+    accumulated_tendency,
+    stage_interval_is_known,
+    stage_remainder,
+    patankar_fraction,
+    patankar_sink_fraction,
+    sequential_sink_fractions,
+    implicit_relaxation,
+    implicit_relaxation_rate,
+    shared_excess_relaxation_rates,
     moisture_fractions,
     grid_moisture_fractions,
-    specific_prognostic_moisture_from_total,
     update_microphysical_fields!,
     update_microphysical_auxiliaries!,
     aerosol_field_names,
     initial_aerosol_number,
     initial_aerosol_number_density,
+    sedimentation_velocity,
+    condensate_liquid_fraction,
+    prognostic_moisture_phase_fractions,
+    saturation_adjusted_equilibrium,
+    sedimentation_velocity_field,
+    write_sedimentation_velocity!,
+    microphysical_velocities,
 
     # Interface functions (extended by BoundaryConditions and Forcings)
     materialize_atmosphere_model_boundary_conditions,
@@ -72,9 +107,14 @@ export
     standard_ozone_profile,
     materialize_background_atmosphere,
     materialize_surface_property,
+    resolve_column_batch_rows,
     GrayOptics,
     ClearSkyOptics,
     AllSkyOptics,
+    EcCKDOptics,
+    CloudScatteringTables,
+    OverlyingAtmosphereColumn,
+    standard_atmosphere_temperature,
 
     # Solar position specifications
     AbstractSolarPosition,
@@ -112,27 +152,44 @@ export
     compute_y_momentum_tendency!,
     compute_z_momentum_tendency!,
 
-    # Architecture-dispatched helper for safely converting Δt to a kernel arg
-    kernel_time_step
+    # Multi-region grids
+    fill_horizontal_velocity_halos!,
+    fill_prognostic_halo_regions!,
+    copy_parent!,
 
-using DocStringExtensions: TYPEDSIGNATURES, TYPEDEF, TYPEDFIELDS
+    # Architecture-dispatched helpers for safely converting Δt to a kernel arg,
+    # and for skipping operator-split updates before the first step
+    kernel_time_step,
+    invalid_time_step,
+
+    # Radiation schedules that the architecture can evaluate
+    validate_schedule
+
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+
+using DocStringExtensions: TYPEDEF, TYPEDFIELDS
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
 
-using Oceananigans: Oceananigans, CenterField, fields
+using Oceananigans: Oceananigans, Center, Face, CenterField, fields
 using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions, regularize_field_boundary_conditions, fill_halo_regions!
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
-using Oceananigans.Operators: Δzᶜᶜᶜ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
+using Oceananigans.Operators: Δzᶜᶜᶜ, ∂zᶜᶜᶜ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
 using Oceananigans.Solvers: Solvers
 using Oceananigans.TimeSteppers: TimeSteppers
-using Oceananigans.Utils: prettysummary, launch!
+using Oceananigans.Utils: prettysummary, launch!, @apply_regionally
 
 # Convert Δt to the kernel-compatible time type for `grid`'s architecture.
 # Metal cannot load Float64 kernel arguments, so we must convert at the launch
 # site for Float32 grids. Reactant tracing breaks if we convert outside the
-# kernel — BreezeReactantExt overrides this for `ReactantState` archs to pass
-# Δt through unchanged.
+# kernel — BreezeReactantExt overrides this for `ReactantState` archs to
+# convert to TracedRNumber in a @jit context.
 @inline kernel_time_step(arch, grid, Δt) = convert(eltype(grid), Δt)
+
+# Whether `Δt` is not yet a valid time step (NaN, infinite or non-positive, as during model
+# construction), so that operator-split updates skip themselves. BreezeReactantExt overrides it
+# for traced Δt, on which the guard cannot branch; traced time stepping sets `last_Δt` first.
+@inline invalid_time_step(Δt) = isnan(Δt) || isinf(Δt) || Δt ≤ 0
 
 #####
 ##### Interfaces (define the contract that dynamics implementations must fulfill)
@@ -140,6 +197,7 @@ using Oceananigans.Utils: prettysummary, launch!
 
 include("forcing_interface.jl")
 include("microphysics_interface.jl")
+include("supersaturation_statistics.jl")
 include("dynamics_interface.jl")
 include("formulation_interface.jl")
 
@@ -155,13 +213,17 @@ include("atmosphere_model.jl")
 
 include("atmosphere_model_buoyancy.jl")
 include("solar_position.jl")
+include("mean_solar_zenith_angle.jl")
 include("radiation_interface.jl")
+include("approximate_radiation_updates.jl")
 include("dynamics_kernel_functions.jl")
 include("implicit_vertical_advection.jl")
-include("mass_weighted_implicit_diffusion.jl")
+include("density_weighted_implicit_diffusion.jl")
+include("multi_region_atmosphere_model.jl")
 include("cell_advection_timescale.jl")
 include("negative_moisture_correction.jl")
 include("update_atmosphere_model_state.jl")
+include("checkpointing.jl")
 include("compute_hydrostatic_pressure.jl")
 
 #####
@@ -172,6 +234,7 @@ include("Diagnostics/Diagnostics.jl")
 using .Diagnostics
 
 # set_atmosphere_model requires Diagnostics for SaturationSpecificHumidity
+include("set_moisture.jl")
 include("set_atmosphere_model.jl")
 include("set_to_mean.jl")
 

@@ -14,12 +14,10 @@ using ..Thermodynamics:
     density,
     exner_function
 
-using DocStringExtensions: TYPEDSIGNATURES
-
 using Oceananigans: Oceananigans, Center, Field, KernelFunctionOperation
 using Oceananigans.BuoyancyFormulations: BuoyancyFormulations,
-    AbstractBuoyancyFormulation,
-    buoyancy_perturbationᶜᶜᶜ
+                                         AbstractBuoyancyFormulation,
+                                         buoyancy_perturbationᶜᶜᶜ
 using Oceananigans.Grids: AbstractGrid
 using Oceananigans.Operators: ∂zᶜᶜᶠ
 
@@ -29,12 +27,14 @@ using ..Thermodynamics:
     Thermodynamics,
     ThermodynamicConstants,
     ReferenceState,
+    reject_renamed_surface_pressure,
     mixture_heat_capacity,
     mixture_gas_constant,
     saturation_specific_humidity,
     adjustment_saturation_specific_humidity
 
 using Breeze.Solvers: SecantSolver, secant_solve
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 struct MoistAirBuoyancy{RS, AT} <: AbstractBuoyancyFormulation{Nothing}
     reference_state :: RS
@@ -46,7 +46,7 @@ Adapt.adapt_structure(to, mb::MoistAirBuoyancy) =
                      adapt(to, mb.thermodynamic_constants))
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a `MoistAirBuoyancy` formulation that can be provided as input to an
 `Oceananigans.NonhydrostaticModel`.
@@ -79,7 +79,10 @@ model = NonhydrostaticModel(grid; buoyancy, tracers = (:θ, :qᵗ))
 NonhydrostaticModel{CPU, RectilinearGrid}(time = 0 seconds, iteration = 0)
 ├── grid: 1×1×8 RectilinearGrid{Float64, Periodic, Periodic, Bounded} on CPU with 1×1×3 halo
 ├── timestepper: RungeKutta3TimeStepper
-├── advection scheme: Centered(order=2)
+├── advection scheme:
+│   ├── momentum: Centered(order=2)
+│   ├── θ: Centered(order=2)
+│   └── qᵗ: Centered(order=2)
 ├── tracers: (θ, qᵗ)
 ├── closure: Nothing
 ├── buoyancy: MoistAirBuoyancy with ĝ = NegativeZDirection()
@@ -87,13 +90,16 @@ NonhydrostaticModel{CPU, RectilinearGrid}(time = 0 seconds, iteration = 0)
 ```
 """
 function MoistAirBuoyancy(grid;
-                          surface_pressure = 101325,
+                          base_pressure = 101325,
                           reference_potential_temperature = 288,
                           standard_pressure = 1e5,
-                          thermodynamic_constants = ThermodynamicConstants(eltype(grid)))
+                          thermodynamic_constants = ThermodynamicConstants(eltype(grid)),
+                          surface_pressure = nothing)
+
+    reject_renamed_surface_pressure(surface_pressure)
 
     reference_state = ReferenceState(grid, thermodynamic_constants;
-                                     surface_pressure,
+                                     base_pressure,
                                      potential_temperature = reference_potential_temperature,
                                      standard_pressure)
 
@@ -145,12 +151,12 @@ end
 #####
 
 # Solve
-# θ = T/Π ( 1 - ℒ qˡ / (cᵖᵐ T))
+# ĉᵖ Π θ = cᵖᵐ T - ℒˡ₀ qˡ
 # for temperature T with qˡ = max(0, q - qᵛ⁺).
-# root of: f(T) = T - Π θ - ℒ qˡ / cᵖᵐ
+# root of: f(T) = T - (ĉᵖ Π θ + ℒˡ₀ qˡ) / cᵖᵐ
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the temperature ``T`` corresponding to thermodynamic equilibrium between the
 specific humidity and liquid mass fractions of the input thermodynamic state `𝒰₀`,
@@ -160,17 +166,17 @@ at the given conditions and affiliated with theromdynamic constants `constants`.
 The saturation equilibrium temperature satisfies the nonlinear relation
 
 ```math
-θ = [1 - ℒˡᵣ qˡ / (cᵖᵐ T)] T / Π ,
+ĉᵖ Π θ = cᵖᵐ T - ℒˡ₀ qˡ ,
 ```
 
-with ``ℒˡᵣ`` the latent heat at the reference temperature ``Tᵣ``, ``cᵖᵐ`` the mixture
-specific heat, ``Π`` the Exner function, ``qˡ = \\max(0, qᵗ - qᵛ⁺)``
-the condensate specific humidity, ``qᵗ`` is the
+with ``ℒˡ₀`` the latent heat of condensation extrapolated to absolute zero, ``cᵖᵐ`` the mixture
+heat capacity, ``ĉᵖ`` the vapor-equivalent heat capacity, ``Π`` the Exner function,
+``qˡ = \\max(0, qᵗ - qᵛ⁺)`` the condensate specific humidity, ``qᵗ`` is the
 total specific humidity, and ``qᵛ⁺`` is the saturation specific humidity.
 
 The saturation equilibrium temperature is thus obtained by solving ``r(T) = 0``, where
 ```math
-r(T) ≡ T - θ Π - ℒˡᵣ qˡ / cᵖᵐ .
+r(T) ≡ T - (ĉᵖ Π θ + ℒˡ₀ qˡ) / cᵖᵐ .
 ```
 
 Solution of ``r(T) = 0`` is found via the [secant method](https://en.wikipedia.org/wiki/Secant_method).
@@ -230,15 +236,9 @@ end
     return with_moisture(𝒰₀, q₁)
 end
 
-@inline function saturation_adjustment_residual(T, 𝒰::LiquidIcePotentialTemperatureState, constants::ThermodynamicConstants)
-    Π = exner_function(𝒰, constants)
-    q = 𝒰.moisture_mass_fractions
-    ℒˡᵣ = constants.liquid.reference_latent_heat
-    cᵖᵐ = mixture_heat_capacity(q, constants)
-    qˡ = q.liquid
-    θ = 𝒰.potential_temperature
-    return T - Π * θ - ℒˡᵣ * qˡ / cᵖᵐ
-end
+# The residual of the state's own inversion, T = (ĉᵖ Π θ + ℒˡ₀ qˡ) / cᵖᵐ
+@inline saturation_adjustment_residual(T, 𝒰::LiquidIcePotentialTemperatureState, constants::ThermodynamicConstants) =
+    T - Thermodynamics.temperature(𝒰, constants)
 
 #####
 ##### Diagnostics

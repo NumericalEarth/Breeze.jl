@@ -462,16 +462,15 @@ derivative *first*, on the cell-centered/face-centered grid where the slope
 lives, then interpolates the product:
 
 ```julia
-@inline function terrain_x_pressure_gradient(i, j, k, grid, d, ::SlopeInsideInterpolation, pᵣ)
-    ∂x_p′ = δxᶠᶜᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) *
-            Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z_p′,
-                       d.terrain_metrics, d.pressure, pᵣ)
-    return ∂x_p′ - correction
+@inline function terrain_x_gradient(i, j, k, grid, ::SlopeInsideInterpolation, args...)
+    ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
+    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z, args...)
+    return ∂x_at_r - correction
 end
 ```
 
-where `slope_x_times_∂z_p′(i, j, k, grid, metrics, p, pᵣ) = slope_x_ccf * ∂zᶜᶜᶠ(p − pᵣ)`.
+where `args...` is the field or kernel function differentiated (the perturbation pressure
+``p - p_r``) and `slope_x_times_∂z(i, j, k, grid, args...) = terrain_slope_x_ccf * ∂zᶜᶜᶠ(args...)`.
 
 The two are mathematically equivalent in the continuum limit but differ at
 ``O(\Delta x^2, \Delta z^2)`` for a non-uniform topographic slope. SlopeOutside
@@ -625,9 +624,10 @@ With the reference state available, the slow horizontal PGF subtracts
 ``p_r`` before taking the generalised derivative:
 
 ```julia
-@inline function terrain_x_pressure_gradient(i, j, k, grid, d, ::SlopeOutsideInterpolation, pᵣ)
-    return ∂xᶠᶜᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ)
-end
+@inline terrain_x_pressure_gradient(i, j, k, grid, d, stencil, pᵣ) =
+    terrain_x_gradient(i, j, k, grid, stencil, perturbation_pressure, d.pressure, pᵣ)
+
+@inline terrain_x_gradient(i, j, k, grid, ::SlopeOutsideInterpolation, args...) = ∂xᶠᶜᶜ(i, j, k, grid, args...)
 
 @inline perturbation_pressure(i, j, k, grid, p, pᵣ) = @inbounds p[i, j, k] - pᵣ[i, j, k]
 ```
@@ -697,8 +697,42 @@ is needed.
 The lid at ``r = z_\text{top}`` is a closed boundary, but for gravity-wave
 problems we want to absorb rather than reflect upgoing energy. Breeze provides
 [`UpperSponge`](@ref) (`damp_opt = 3` in WRF-speak) — an implicit Rayleigh
-sponge folded into the column tridiag of the acoustic substep. See
-[`SplitExplicitTimeDiscretization`](@ref) for the keyword interface.
+sponge on the *total* vertical momentum, split like the damping in WRF: the
+stage-entry part rides in the slow tendency, while the acoustic perturbation
+part ``-\gamma (\rho \tilde{w})'`` is folded into the column tridiag of the
+substep.
+
+The stage-entry half damps the **Cartesian** ``\rho w``: it contributes
+``-\gamma \rho w^L`` to ``\partial_t (\rho w)``, and therefore the same term to
+``G^s_{\rho \tilde{w}}``, since the transformation
+
+```math
+\partial_t (\rho \tilde{w}) = \partial_t (\rho w)
+- \left(\frac{\partial z}{\partial x}\right)_r \partial_t (\rho u)
+- \left(\frac{\partial z}{\partial y}\right)_r \partial_t (\rho v)
+```
+
+picks the sponge up through ``\partial_t (\rho w)`` alone.
+
+Damping ``\rho \tilde{w}^L`` instead would be wrong by the mean flow: a
+horizontally uniform wind over sloping coordinate surfaces has ``\rho w = 0``
+but ``\rho \tilde{w} = -\text{slope}\cdot\rho u \neq 0`` (0.4 m/s of
+``\tilde{w}`` at 10 km in the Schär case), so the sponge would drive the mean
+flow to follow the coordinate surfaces and radiate a spurious terrain-locked
+stationary wave out of the layer. The perturbation half needs no such
+correction, because the mean-flow offset lives entirely in ``\rho \tilde{w}^L``.
+
+See [`SplitExplicitTimeDiscretization`](@ref) for the keyword interface.
+
+### Particle trajectories over terrain
+
+Lagrangian particles store *physical* positions ``(x, y, z)``, so Breeze inverts
+the coordinate map ``z(x, y, r)`` for ``r`` before interpolating velocities to a
+particle, and bounces particles off the local terrain surface
+``z(x, y, r_\text{bottom})`` rather than the flat reference level
+``r_\text{bottom}``. Trajectories are advanced with the Cartesian ``w``, not the
+contravariant ``\tilde{w}``. See [Lagrangian particles](@ref) for the full
+description and its limitations.
 
 ## Time integration
 
@@ -905,7 +939,7 @@ materialize_terrain!(grid, hill)
 td = SplitExplicitTimeDiscretization(acoustic_cfl = 0.5)
 dyn = CompressibleDynamics(td;
     reference_potential_temperature  = θ_profile,
-    surface_pressure                 = p₀,
+    base_pressure                    = p₀,
 )
 model = AtmosphereModel(grid; dynamics = dyn, advection = WENO(order = 9),
                         timestepper = :AcousticRungeKutta3)

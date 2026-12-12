@@ -3,18 +3,21 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans: prognostic_fields, fields
 using Oceananigans.TimeSteppers:
     AbstractTimeStepper,
+    next_time,
     tick_stage!,
     update_state!,
     compute_flux_bc_tendencies!,
     step_lagrangian_particles!,
     implicit_step!
 
-using Breeze.AtmosphereModels: AtmosphereModel, compute_pressure_correction!, make_pressure_correction!,
+using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, compute_pressure_correction!, make_pressure_correction!,
                                 microphysics_model_update!, field_advection_scheme,
+                                compute_closure_tendencies!,
                                 closure_scalar_index, skip_vertical_diffusion,
                                 implicit_advection_density, implicit_advection_velocities,
-                                implicit_step_advection
-using Oceananigans.Utils: launch!, time_difference_seconds
+                                implicit_step_scheme, implicit_sedimentation_step!,
+                                thermodynamic_density_name
+using Oceananigans.Utils: launch!, time_difference_in_seconds
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 
 """
@@ -49,18 +52,24 @@ Fields
 - `U⁰`: Storage for state at beginning of time step
 - `Gⁿ`: Tendency fields at current stage
 - `implicit_solver`: Optional implicit solver for diffusion
+- `rounding`: Round-off treatment of the stage updates, [`RoundToNearest`](@ref) or
+  [`StochasticRounding`](@ref Breeze.RoundingTreatments.StochasticRounding)
 """
-struct SSPRungeKutta3{FT, U0, TG, TI} <: AbstractTimeStepper
+struct SSPRungeKutta3{FT, U0, TG, TI, R} <: AbstractTimeStepper
     α¹ :: FT
     α² :: FT
     α³ :: FT
     U⁰ :: U0
     Gⁿ :: TG
     implicit_solver :: TI
+    rounding :: R
 end
 
+# A Shu-Osher stage u^(m) = (1 - α) u^(0) + α (u^(m-1) + Δt G) sits at cₘ = αₘ (cₘ₋₁ + 1)
+AtmosphereModels.stage_abscissae(ts::SSPRungeKutta3) = (ts.α¹, ts.α² * (ts.α¹ + 1))
+
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct an `SSPRungeKutta3` on `grid` with `prognostic_fields` as described
 by [Shu and Osher (1988)](@cite Shu1988Efficient).
@@ -73,6 +82,22 @@ Keyword Arguments
 - `U⁰`: Storage for the state at the beginning of the step. Default: similar to
   `prognostic_fields`. Accepting it as a keyword lets callers (e.g. the adiabatic-balance
   twin) alias another stepper's tendency storage instead of allocating fresh fields.
+- `rounding`: Round-off treatment of the stage updates. Default: [`RoundToNearest`](@ref).
+  With [`StochasticRounding`](@ref Breeze.RoundingTreatments.StochasticRounding), each stage is evaluated in increment form,
+  ``u^{(m)} = u^{(0)} + α \\left[ (u^{(m-1)} - u^{(0)}) + Δt \\, G \\right]``, and the sum is
+  rounded stochastically, so increments below the resolution of ``u`` are not lost on average.
+  The vertically-implicit solves and the pressure correction stay round-to-nearest.
+
+```jldoctest
+using Oceananigans, Breeze
+
+grid = RectilinearGrid(Float32; size=(4, 4, 4), extent=(1, 1, 1))
+model = AtmosphereModel(grid; timestepper_kwargs = (; rounding = StochasticRounding(seed = 42)))
+model.timestepper.rounding
+
+# output
+StochasticRounding(seed=42, summation=WidenedSum())
+```
 
 References
 ==========
@@ -84,34 +109,44 @@ function SSPRungeKutta3(grid, prognostic_fields;
                         dynamics = nothing,
                         implicit_solver::TI = nothing,
                         cache_advecting_state = false,   # accepted for TimeStepper-call uniformity; unused
+                        moisture_forcing_names = nothing, # accepted for TimeStepper-call uniformity; unused
+                        microphysical_names = (),         # accepted for TimeStepper-call uniformity; unused
                         Gⁿ::TG = map(similar, prognostic_fields),
-                        U⁰::U0 = map(similar, prognostic_fields)) where {TI, TG, U0}
+                        U⁰::U0 = map(similar, prognostic_fields),
+                        rounding = RoundToNearest()) where {TI, TG, U0}
 
     FT = eltype(grid)
+    rounding = materialize_rounding(rounding, grid.architecture)
+    R = typeof(rounding)
 
     # SSP RK3 stage coefficients
     α¹ = FT(1)
     α² = FT(1//4)
     α³ = FT(2//3)
 
-    return SSPRungeKutta3{FT, U0, TG, TI}(α¹, α², α³, U⁰, Gⁿ, implicit_solver)
+    return SSPRungeKutta3{FT, U0, TG, TI, R}(α¹, α², α³, U⁰, Gⁿ, implicit_solver, rounding)
 end
+
+@regional SSPRungeKutta3
 
 #####
 ##### Stage update kernel
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Apply an SSP RK3 substep with coefficient ``α``:
 ```math
 u^{(m)} = (1 - α) u^{(0)} + α \\left[ u^{(m-1)} + Δt \\, G \\right]
 ```
 where ``u^{(0)}`` is stored in the time stepper, ``u^{(m-1)}`` is the current field value,
-and ``G`` is the current tendency.
+and ``G`` is the current tendency. The sum is rounded by the time stepper's round-off treatment
+(see [`StochasticRounding`](@ref Breeze.RoundingTreatments.StochasticRounding)).
 """
-function ssp_rk3_substep!(model, Δt, α)
+ssp_rk3_substep!(model, Δt, α) = @apply_regionally launch_ssp_rk3_substep!(model, Δt, α)
+
+function launch_ssp_rk3_substep!(model, Δt, α)
     grid = model.grid
     arch = grid.architecture
     U⁰ = model.timestepper.U⁰
@@ -120,9 +155,12 @@ function ssp_rk3_substep!(model, Δt, α)
 
     prognostic = prognostic_fields(model)
     names = keys(prognostic)
+    thermodynamic_name = thermodynamic_density_name(model.formulation)
+    rounding = model.timestepper.rounding
 
-    for (name, u, u⁰, G) in zip(names, prognostic, U⁰, Gⁿ)
-        launch!(arch, grid, :xyz, _ssp_rk3_substep!, u, u⁰, G, kernel_Δt, α)
+    for (field_number, (name, u, u⁰, G)) in enumerate(zip(names, prognostic, U⁰, Gⁿ))
+        key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
+        launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, α, key)
 
         # Dynamics-specific prognostics (the compressible dry density, the kinematic driver's
         # density) are advanced explicitly and have no diffusivity to apply; momentum and every
@@ -130,34 +168,65 @@ function ssp_rk3_substep!(model, Δt, α)
         # scalars with their position in the closure's scalar names (see `closure_scalar_index`).
         skip_vertical_diffusion(model, name) && continue
 
-        field_index = closure_scalar_index(model, name)
-        advection = field_advection_scheme(model.advection, name)
+        # The thermodynamic variable's solve waits for the tracers' solves (see below).
+        name === thermodynamic_name && continue
 
-        # The implicit solve must carry the reference density whenever it runs at all: the
-        # diffusion half is mass-flux weighted for the z-Center prognostics, and adaptive implicit
-        # vertical advection adds a density-weighted advection contribution on top.
-        #
-        # The guard is on the *solver*, not on `needs_implicit_solver(advection)`: that predicate
-        # is false for `advection = nothing` and for ordinary WENO, so keying on it would drop the
-        # density — and hence the mass-flux weighting — for every vertically-implicit closure
-        # without adaptive-implicit advection, the single-column configuration included.
-        if !isnothing(model.timestepper.implicit_solver)
-            implicit_step!(u,
-                           model.timestepper.implicit_solver,
-                           model.closure,
-                           model.closure_fields,
-                           field_index,
-                           model.clock,
-                           fields(model),
-                           α * Δt,
-                           implicit_step_advection(advection, name),
-                           implicit_advection_velocities(model.dynamics, model.velocities, name),
-                           implicit_advection_density(model.dynamics, model.formulation, name))
-        end
+        implicit_stage_step!(model, name, u, α * Δt)
     end
+
+    # The tracers' solves have just moved sedimenting condensate implicitly. Move its content
+    # with it, from the state the solves produced, and only then solve the thermodynamic
+    # variable, so the moved content takes the same transport and diffusion as the rest of the
+    # field (see `implicit_sedimentation_step!`).
+    isnothing(model.timestepper.implicit_solver) || implicit_sedimentation_step!(model, α * Δt, model.velocities)
+    implicit_stage_step!(model, thermodynamic_name, prognostic[thermodynamic_name], α * Δt)
 
     return nothing
 end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Apply the vertically-implicit solve of the prognostic `u` named `name` over `Δt`: the
+first-order upwind remainder of adaptive implicit vertical advection and the vertically-implicit
+closure diffusion, in one tridiagonal system. A no-op when the time stepper has no implicit solver.
+"""
+function implicit_stage_step!(model, name, u, Δt)
+    # The implicit solve must carry the reference density whenever it runs at all: the
+    # diffusion half is mass-flux weighted for the z-Center prognostics, and adaptive implicit
+    # vertical advection adds a density-weighted advection contribution on top.
+    #
+    # The guard is on the *solver*, not on `needs_implicit_solver(advection)`: that predicate
+    # is false for `advection = nothing` and for ordinary WENO, so keying on it would drop the
+    # density, and hence the mass-flux weighting, for every vertically-implicit closure
+    # without adaptive-implicit advection, the single-column configuration included.
+    isnothing(model.timestepper.implicit_solver) && return nothing
+
+    field_index = closure_scalar_index(model, name)
+    advection = field_advection_scheme(model.advection, name)
+
+    implicit_step!(u,
+                   model.timestepper.implicit_solver,
+                   model.closure,
+                   model.closure_fields,
+                   field_index,
+                   model.clock,
+                   fields(model),
+                   Δt,
+                   implicit_step_scheme(advection),
+                   implicit_advection_velocities(model.dynamics, model.velocities, name,
+                                                 model.microphysics, model.microphysical_fields),
+                   implicit_advection_density(model.dynamics, model.formulation, name))
+
+    return nothing
+end
+
+# Round-to-nearest keeps the original Shu-Osher kernel, so the default is bitwise unchanged.
+launch_ssp_rk3_substep!(::RoundToNearest, arch, grid, u, u⁰, G, Δt, α, key) =
+    launch!(arch, grid, :xyz, _ssp_rk3_substep!, u, u⁰, G, Δt, α)
+
+launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, Δt, α, key) =
+    launch!(arch, grid, :xyz, _rounded_ssp_rk3_substep!, u, u⁰, G, Δt, α, rounding, key)
 
 @kernel function _ssp_rk3_substep!(u, u⁰, G, Δt, α)
     i, j, k = @index(Global, NTuple)
@@ -167,15 +236,27 @@ end
     end
 end
 
+# The same stage in increment form, u^(m) = u^(0) + δ with δ = α [(u^(m-1) - u^(0)) + Δt G],
+# so the only rounding that matters, that of u^(0) + δ, is done by `rounded_add`. The difference
+# u^(m-1) - u^(0) is exact (Sterbenz) whenever the two are within a factor of two.
+@kernel function _rounded_ssp_rk3_substep!(u, u⁰, G, Δt, α, rounding, key)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        u⁰ᵢ = u⁰[i, j, k]
+        δ = α * ((u[i, j, k] - u⁰ᵢ) + Δt * G[i, j, k])
+        u[i, j, k] = rounded_add(rounding, u⁰ᵢ, δ, i, j, k, key)
+    end
+end
+
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Copy prognostic fields to `U⁰` storage for use in later RK3 stages.
 """
 function store_initial_state!(model)
     U⁰ = model.timestepper.U⁰
     for (u⁰, u) in zip(U⁰, prognostic_fields(model))
-        parent(u⁰) .= parent(u)
+        copy_parent!(u⁰, u)
     end
     return nothing
 end
@@ -185,7 +266,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Step forward `model` one time step ``Δt`` with the SSP RK3 method.
 
@@ -200,6 +281,10 @@ u^{(3)} &= \\frac{1}{3} u^{(0)} + \\frac{2}{3} u^{(2)} + \\frac{2}{3} Δt \\, G(
 ```
 
 where ``G`` above is the right-hand-side, e.g., ``∂u/∂t = G(u)``.
+
+The tendencies are evaluated at the Butcher abscissae ``c = (0, 1, 1/2)``: ``u^{(2)}``
+approximates the solution at the *midpoint* of the step, so the clock steps back by ``Δt/2``
+after the second stage. This keeps third-order accuracy for a time-dependent right-hand side.
 """
 function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any, <:Any, <:SSPRungeKutta3}, Δt; callbacks=[])
 
@@ -211,8 +296,12 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     α² = ts.α²
     α³ = ts.α³
 
-    # Compute the next time step a priori to reduce floating point error accumulation
-    tⁿ⁺¹ = model.clock.time + Δt
+    # u^(1) sits at tⁿ + Δt but u^(2) at tⁿ + Δt/2; evaluating G(u^(2)) at tⁿ + Δt breaks third order
+    c¹, c² = AtmosphereModels.stage_abscissae(ts)  # = 1, 1/2
+
+    # Compute the next time a priori to reduce floating point error accumulation; `next_time`
+    # also serves a calendar clock, whose `time` cannot take a `Δt` in seconds directly.
+    tⁿ⁺¹ = next_time(model.clock, Δt)
 
     # Store u^(0) for use in stages 2 and 3
     store_initial_state!(model)
@@ -222,52 +311,65 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     #
 
     compute_flux_bc_tendencies!(model)
+    compute_closure_tendencies!(model)
     ssp_rk3_substep!(model, Δt, α¹)
 
     compute_pressure_correction!(model, Δt)
     make_pressure_correction!(model, Δt)
 
-    tick_stage!(model.clock, Δt)
+    tick_stage!(model.clock, c¹ * Δt)
     update_state!(model, callbacks; compute_tendencies = true)
-    step_lagrangian_particles!(model, Δt)
 
     #
     # Second stage: u^(2) = 3/4 u^(0) + 1/4 (u^(1) + Δt * G(u^(1)))
     #
 
     compute_flux_bc_tendencies!(model)
+    compute_closure_tendencies!(model)
     ssp_rk3_substep!(model, Δt, α²)
 
     compute_pressure_correction!(model, α² * Δt)
     make_pressure_correction!(model, α² * Δt)
 
-    # Don't tick - still at t + Δt for time-dependent forcing
-    update_state!(model, callbacks; compute_tendencies = true)
-    step_lagrangian_particles!(model, α² * Δt)
+    # Back to tⁿ + Δt/2, the abscissa of u^(2); `corrected_Δt` below restores the Δt/2.
+    tick_stage!(model.clock, (c² - c¹) * Δt)
+    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
 
     #
     # Third stage: u^(3) = 1/3 u^(0) + 2/3 (u^(2) + Δt * G(u^(2)))
     #
 
     compute_flux_bc_tendencies!(model)
+    compute_closure_tendencies!(model)
     ssp_rk3_substep!(model, Δt, α³)
 
     compute_pressure_correction!(model, α³ * Δt)
     make_pressure_correction!(model, α³ * Δt)
 
     # Adjust final time-step to reduce floating point error accumulation
-    corrected_Δt = time_difference_seconds(tⁿ⁺¹, model.clock.time)
+    corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
     tick_stage!(model.clock, corrected_Δt, Δt)
 
     step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
 
-    update_state!(model, callbacks; compute_tendencies = true)
+    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
 
     # Apply the operator-split microphysics update exactly once per step, on the post-RK
     # state just refreshed by `update_state!`. A no-op for tendency-interface schemes.
     microphysics_model_update!(model.microphysics, model)
 
-    step_lagrangian_particles!(model, α³ * Δt)
+    # Advect particles once per step, over the full Δt, with the velocity of the state
+    # just refreshed to tⁿ⁺¹: Xⁿ⁺¹ = Xⁿ + Δt u(Xⁿ, tⁿ⁺¹) — consistent, but first order,
+    # and so lower order than the dycore. A stage-wise update is possible in principle
+    # (X obeys dX/dt = u like any prognostic, so the SSP combination applies to it too),
+    # but would need Xⁿ stored alongside the current position, since every SSP stage
+    # recombines with u⁰. Oceananigans' low-storage RK3 needs no such storage only
+    # because its per-stage increments sum to Δt; the SSP stage coefficients do not
+    # (α¹ + α² + α³ = 23/12), so pushing with them stage by stage would be wrong.
+    step_lagrangian_particles!(model, Δt)
 
     return nothing
 end
+
+Oceananigans.prognostic_state(::SSPRungeKutta3) = nothing
+Oceananigans.restore_prognostic_state!(timestepper::SSPRungeKutta3, ::Nothing) = timestepper
