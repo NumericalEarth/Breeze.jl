@@ -17,113 +17,50 @@ Update the radiative fluxes of `rtm` from the current model state, by a full sol
 due and between solves otherwise; the solve itself is `_update_radiation!(rtm, model)`. Called by
 `update_state!`.
 
-`update_state!` runs several times per time step: after each Runge-Kutta stage, and again after an
-operator-split update such as Kessler microphysics. Full radiation solves run
+The full solve runs at most once per time step; every other `update_state!` applies the cheap
+update between solves (see [`update_radiation_between_solves!`](@ref)), once per Runge-Kutta stage.
+Only an `update_state!` at the start of a step ([`start_of_step`](@ref)) can solve: the one that
+ends the previous step, whose state is the one the next step starts from, and any `update_state!`
+between steps (model construction, `set!`, `run!`). It solves
 
-- at initialization: by every `update_state!` between steps at iteration 0 (`clock.stage == 1`),
-  that is model construction, `set!` and the preparation of the first step, which all see the
-  initial state;
-- during time stepping: once at the end of every step after which `rtm.schedule` actuates, on the
-  end-of-step clock. Breeze's time steppers call [`update_radiation_at_end_of_step!`](@ref) after
-  the last Runge-Kutta stage and after any operator-split microphysics update, and it rebuilds the
-  next step's first-stage tendencies with the new fluxes. Time steppers that do not (Oceananigans'
-  `QuasiAdamsBashforth2` and `RungeKutta3`, see [`solves_radiation_at_end_of_step`](@ref)) solve
-  in the `update_state!` that ends the step, before it builds those tendencies. Either way the
-  fluxes describe the end-of-step state that the next step starts from.
+- at iteration 0, so the initial fluxes describe the initial state whatever the schedule;
+- when `rtm.schedule` actuates;
+- when the radiation cache is invalid, e.g. after a checkpoint restored without it.
 
 With `schedule = IterationInterval(80)` and `Δt = 7.5` s, the fluxes are computed from the initial
-state and then every 600 s, from the states at iterations 80, 160, …, at the end of the steps that
-reach them.
+state and then every 600 s, from the states at iterations 80, 160, ….
 
-Every other `update_state!` updates the fluxes between solves instead (see
-[`update_radiation_between_solves!`](@ref)). A checkpoint restored without the radiation cache
-solves at the next `update_state!`.
-
-Under Reactant the iteration is traced: `BreezeReactantExt` applies the scheduled end-of-step
-update with a traced conditional, which requires a stateless schedule such as
-`IterationInterval`, and computes the initial fluxes in
-`Breeze.TimeSteppers.prepare_first_time_step!` (also called by `first_time_step!`), which a
-traced window calls before its loop of `time_step!`.
+The decision is a single `ReactantCore.traced_if`: an ordinary conditional natively, and a traced
+conditional under Reactant, where the iteration is traced and the schedule must be stateless, such
+as `IterationInterval`. The stage is not traced, so the stages within a step trace no solve.
 """
 function update_radiation!(rtm, model)
     isnothing(rtm) && return nothing
-    due = radiation_update_due(rtm.schedule, model.clock, model) | !radiation_cache_is_valid(rtm)
-    conditionally_update_radiation!(due, rtm, model)
+    clock = model.clock
+    start_of_step(clock) || return update_radiation_between_solves!(rtm, model)
+
+    due = (clock.iteration == 0) | rtm.schedule(model) | !radiation_cache_is_valid(rtm)
+
+    # `traced_if` is what `ReactantCore.@trace if` expands to, called directly because the macro's
+    # expansion boxes its result variable
+    traced_if(due, solve_radiation_branch, update_radiation_branch, (; rtm, model); track_numbers=Union{})
+
     return nothing
 end
+
+solve_radiation_branch(args) = (solve_scheduled_radiation!(args.rtm, args.model), )
+update_radiation_branch(args) = (update_radiation_between_solves!(args.rtm, args.model), )
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Whether `update_state!` solves the radiation at `clock`: at initialization, and, for a time stepper
-that does not call [`update_radiation_at_end_of_step!`](@ref) itself, in the `update_state!` that
-ends a step after which `schedule` actuates.
+Whether `clock` is at the start of a time step. The clock's stage is the next stage to run: a
+multi-stage time stepper counts it up after each intermediate stage, and its last stage adds 1 to
+the iteration and resets the stage to 1. So the `update_state!` after the last stage of a step,
+and any `update_state!` between steps, sees `start_of_step(clock)`, while those after
+intermediate stages do not.
 """
-function radiation_update_due(schedule, clock, model)
-    radiation_initialization_due(clock) && return true
-    solves_radiation_at_end_of_step(model.timestepper) && return false
-    return awaiting_first_stage(clock) && schedule(model)
-end
-
-radiation_initialization_due(clock) = clock.iteration == 0 && clock.stage == 1
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Whether `timestepper` calls [`update_radiation_at_end_of_step!`](@ref) at the end of each step.
-Breeze's time steppers do, after their operator-split microphysics update; extended in
-`TimeSteppers`. For any other time stepper (Oceananigans' `QuasiAdamsBashforth2` and
-`RungeKutta3`) the `update_state!` that ends the step solves scheduled radiation.
-"""
-solves_radiation_at_end_of_step(timestepper) = false
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Update the radiative fluxes of `model.radiation` at the end of a time step, when its schedule
-actuates on the end-of-step clock, and rebuild the tendencies with the new fluxes so that the
-first stage of the next step uses them. Breeze's time steppers call this after the last
-Runge-Kutta stage and after the operator-split microphysics update (`microphysics_model_update!`),
-so the fluxes are computed from the state the next step starts from. See `update_radiation!`.
-"""
-function update_radiation_at_end_of_step!(model, callbacks=[])
-    rtm = model.radiation
-    isnothing(rtm) && return nothing
-    due = rtm.schedule(model)
-    conditionally_update_radiation_and_tendencies!(due, rtm, model, callbacks)
-    return nothing
-end
-
-# `due` is decided by the caller and passed in so that these can dispatch on its type: under
-# Reactant it is a traced `Bool`, which cannot drive a Julia `if`/`&&`, and `BreezeReactantExt`
-# extends both for `due::TracedRNumber{Bool}` with a traced conditional.
-function conditionally_update_radiation!(due::Bool, rtm, model)
-    if due
-        solve_scheduled_radiation!(rtm, model)
-    else
-        update_radiation_between_solves!(rtm, model)
-    end
-    return nothing
-end
-
-function conditionally_update_radiation_and_tendencies!(due::Bool, rtm, model, callbacks)
-    due && update_radiation_and_tendencies!(rtm, model, callbacks)
-    return nothing
-end
-
-# The last `update_state!` of the step built the next step's first-stage tendencies with the
-# previous fluxes; rebuild them with the new ones. The rest of that `update_state!` (halos,
-# auxiliary variables, boundary conditions, advection state) does not depend on the fluxes and
-# is still current, so only the forcings and tendencies are recomputed. As in `update_state!`,
-# the tendencies see the tracers as specific quantities.
-function update_radiation_and_tendencies!(rtm, model, callbacks)
-    solve_scheduled_radiation!(rtm, model)
-    compute_forcings!(model)
-    @apply_regionally tracer_density_to_specific!(model)
-    compute_tendencies!(model, callbacks)
-    @apply_regionally tracer_specific_to_density!(model)
-    return nothing
-end
+start_of_step(clock) = clock.stage == 1
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

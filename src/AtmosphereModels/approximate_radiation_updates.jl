@@ -135,17 +135,14 @@ initialize_radiation_schedule!(schedule, radiation, clock) = nothing
 initialize_radiation_schedule!(schedule::Union{TimeInterval, SpecifiedTimes}, radiation, clock) =
     Oceananigans.initialize!(schedule, (; clock))
 
-# Between steps, after the end-of-step radiation update
-awaiting_first_stage(clock) = clock.stage == 1 && clock.iteration > 0
-
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Length in seconds of the radiation window of a solve at `clock`, from `lead` seconds before `clock`
 to the next scheduled solve, or zero when the next solve is unknown.
 
-Scheduled solves run at the end of the steps after which the schedule actuates, on the end-of-step
-clock. `TimeInterval` and `SpecifiedTimes` therefore solve at the end of the first step that reaches
+Scheduled solves run in the `update_state!` that ends a step after which the schedule actuates, on
+the clock the next step starts from (see `update_radiation!`). `TimeInterval` and `SpecifiedTimes` therefore solve at the end of the first step that reaches
 the next time `t★`, located with the last time step and the stage abscissae of `timestepper` (or at
 `t★` when the step timing is unknown); `IterationInterval` solves at the end of the next step that
 reaches an actuating iteration. A solve at the end of an actuating step waits a whole interval for

@@ -170,6 +170,7 @@ using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
+using ReactantCore: traced_if
 
 using Oceananigans: Oceananigans, Center, Face, CenterField, fields
 using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions, regularize_field_boundary_conditions, fill_halo_regions!

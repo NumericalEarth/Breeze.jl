@@ -479,20 +479,19 @@ shortwave radiation scatters or reflects.
 ### Update schedule
 
 The `schedule` keyword (default `IterationInterval(1)`) sets how often the fluxes are
-recomputed. They are computed from the initial state at iteration 0 (at model
-construction, `set!` and the preparation of the first step) and then once at the end of
-every time step after which `schedule` actuates: after the last Runge-Kutta stage and after
-any operator-split microphysics update such as
-`DCMIP2016KesslerMicrophysics`. Breeze's time steppers make this update themselves; under
-Oceananigans' `QuasiAdamsBashforth2` and `RungeKutta3`, which have no operator-split update, the
-`update_state!` that ends each step makes it.
-The fluxes therefore describe the end-of-step state that the next step starts from, and the
-tendencies of the next step's first stage are rebuilt with them. Between updates the fluxes are
-corrected for the surface temperature and the sun (see below). With `schedule = IterationInterval(80)` and
-`Δt = 7.5` s, the fluxes are recomputed every 600 s, from the states at iterations 80, 160, ….
+recomputed. The full radiative transfer solve runs at most once per time step, in the state
+update that ends a step: the state the next step starts from, after the last Runge-Kutta stage
+and after any operator-split microphysics update such as `DCMIP2016KesslerMicrophysics`. It runs
+there when `schedule` actuates, and at iteration 0 (model construction, `set!` and the
+preparation of the first step) whatever the schedule, so the initial fluxes describe the initial
+state. The tendencies of the next step's first stage are built with the new fluxes. The state
+updates after the other stages of a step never solve; like every state update between solves,
+they correct the fluxes for the surface temperature and the sun (see below). With
+`schedule = IterationInterval(80)` and `Δt = 7.5` s, the fluxes are recomputed every 600 s, from
+the states at iterations 80, 160, ….
 
 Under Reactant the clock is traced, so only a stateless `IterationInterval` schedule is
-accepted on `ReactantState`; the end-of-step update is then a traced conditional.
+accepted on `ReactantState`; the decision to solve is then a traced conditional.
 
 ## Radiation between solves
 

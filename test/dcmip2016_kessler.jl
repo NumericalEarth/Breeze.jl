@@ -445,7 +445,7 @@ end
     set!(model.formulation.potential_temperature_density, reshape(ρ_prof .* θˡⁱ_init, 1, 1, Nz))
     model.clock.last_Δt = Δt
     # Refresh the diagnostic state from the prognostics, then apply the operator-split
-    # Kessler update once, mirroring how the time-steppers call it after `update_state!`.
+    # Kessler update once, which refreshes the diagnostics it reads itself.
     update_state!(model)
     microphysics_model_update!(model.microphysics, model)
 
@@ -544,7 +544,9 @@ end
     end
 
     model.clock.last_Δt = Δt
+    # As in a time step: the operator-split update, then the `update_state!` that ends the step
     microphysics_model_update!(model.microphysics, model)
+    update_state!(model)
 
     rtol = 1e-10
     for i in 1:Nx, j in 1:Nx

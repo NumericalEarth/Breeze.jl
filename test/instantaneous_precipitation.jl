@@ -167,7 +167,9 @@ end
 
         Δt = 1.0
         model.clock.last_Δt = Δt
+        # As in a time step: the operator-split update, then the `update_state!` that ends the step
         microphysics_model_update!(model.microphysics, model)
+        update_state!(model)
 
         ρθ1   = Array(interior(model.formulation.potential_temperature_density))
         ρq1   = Array(interior(model.moisture_density))

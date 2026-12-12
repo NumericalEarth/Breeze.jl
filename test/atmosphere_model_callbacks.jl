@@ -69,10 +69,9 @@ using Test
         @test isapprox(minimum(ρc), c * Δt)
     end
 
-    @testset "A TendencyCallsite callback keeps the tendency pass before DCMIP2016 Kessler" begin
-        # Kessler rebuilds the tendencies after its update, through an `update_state!` that does
-        # not forward the time stepper's callbacks, so the pass before it can be skipped only when
-        # no callback needs it. Without the guard this callback would fire once less per step.
+    @testset "A TendencyCallsite callback runs once per stage with DCMIP2016 Kessler" begin
+        # Kessler's operator-split update runs before the `update_state!` that ends the step, which
+        # builds the next step's first-stage tendencies with the time stepper's callbacks.
         acoustic_grid = RectilinearGrid(default_arch; size=(4, 4, 4),
                                         x=(0, 1000), y=(0, 1000), z=(0, 1000),
                                         topology=(Periodic, Periodic, Bounded))
@@ -92,16 +91,6 @@ using Test
         tendency_calls[] = 0
         time_step!(model, FT(1); callbacks) # one pass after each of the three stages
         @test tendency_calls[] == 3
-
-        skip = Breeze.TimeSteppers.skip_pre_microphysics_tendencies
-        update_state_callback = Callback(count_tendency_call!, IterationInterval(1); callsite=UpdateStateCallsite())
-        @test skip(microphysics, 1, [])
-        @test skip(microphysics, 1, [update_state_callback])
-        @test !skip(microphysics, 1, callbacks)
-        @test !skip(microphysics, 0, [])  # Kessler returns early and does not rebuild the tendencies
-        @test !skip(microphysics, NaN, [])
-        @test !skip(microphysics, Inf, [])
-        @test !skip(nothing, 1, [])       # other schemes keep the pass
     end
 
     @testset "compute_tendencies! still callable without callbacks" begin

@@ -1592,23 +1592,13 @@ Apply the operator-split microphysics update for the given `microphysics` scheme
 
 This is called once per time step by the time-stepper (not from `update_state!`) to
 apply microphysics processes that operate on the full model state by the full `Δt`,
-rather than through the per-stage tendency interface. It runs after the time-stepper's
-`update_state!` has refreshed the diagnostic state it reads. Schemes that mutate
-prognostic fields here are responsible for restoring a consistent model state (halos,
-diagnostics, and tendencies) before returning, by calling `update_state_between_radiation_solves!`.
+rather than through the per-stage tendency interface. It runs after the last stage of a step
+and before the `update_state!` that ends the step, which rebuilds halos, diagnostics,
+radiation and tendencies from the updated prognostics. Schemes that read diagnostics here
+refresh them first with [`refresh_for_microphysics!`](@ref).
 Defaults to a no-op; specific microphysics schemes extend this function.
 """
 microphysics_model_update!(microphysics::Nothing, model) = nothing
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Whether an operator-split microphysics update refreshes halos, diagnostics, and all
-tendencies before returning for a finite positive time step. Such schemes must not
-read the incoming tendencies. The time stepper may omit the preceding tendency pass
-only when no tendency callbacks would be lost. Defaults to `false`.
-"""
-refreshes_state_after_update(microphysics) = false
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
