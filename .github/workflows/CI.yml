@@ -252,6 +252,7 @@ jobs:
         uses: julia-actions/julia-runtest@e89ac6c957d7c4d7e0cb3162f12d8290a008f9d1 # v1.13.0
         with:
           check_bounds: "${{ matrix.check-bounds }}"
+          coverage: false
           optimize: "0"
           test_args: "${{ env.runtest_test_args }}"
         env:
