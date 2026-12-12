@@ -41,7 +41,9 @@ mutable struct BatchedTransformScratch{M, MC, FP, MS}
     derivatives :: M                # npoints × max_columns: the horizontal derivatives of the current state
     fourier_plans :: FP             # `FourierPlans`, of max_columns columns where a pass uses them, or nothing (`planned_fourier_stage`)
     water_fill_scalings :: MS       # 1 × densities of water: the steps whose fill has scaled all the water of each
+    workspaces :: Dict{Symbol, Any} # small device arrays of the end of a step, kept so that a step allocates none
 end
+
 
 struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, GT, S, SG}
     npoints :: Int
@@ -76,6 +78,16 @@ end
 
 Base.summary(::BatchedSpectralTransform) = "BatchedSpectralTransform"
 Adapt.adapt_structure(to, ::BatchedSpectralTransform) = nothing
+
+# The device array `key` of the scratch of `T`, of element type `FT` and size `dims`: allocated (like `like`)
+# the first time, or when its type or size changes, and otherwise the same array. Its contents are not kept
+# between uses that differ in size
+function workspace(T::BatchedSpectralTransform, key::Symbol, like, ::Type{FT}, dims::Vararg{Int}) where FT
+    w = get(T.scratch.workspaces, key, nothing)
+    (w isa AbstractArray && eltype(w) === FT && size(w) == dims) && return w
+    return T.scratch.workspaces[key] = similar(like, FT, dims)
+end
+workspace(T, key, like, ::Type{FT}, dims::Vararg{Int}) where FT = similar(like, FT, dims)
 
 # Widen the scratch of `T` to `ncolumns` columns if it has fewer: the passes of a model with water transform
 # two more fields of every layer per transported density, whose number the operator does not know when it
@@ -207,7 +219,7 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
                                       on_device(zeros(CT, nharmonics, max_columns)),
                                       on_device(zeros(FT, npoints, max_columns)),
                                       on_device(zeros(FT, npoints, max_columns)),
-                                      plans, on_device(zeros(Int32, 1, 0)))
+                                      plans, on_device(zeros(Int32, 1, 0)), Dict{Symbol, Any}())
 
     return BatchedSpectralTransform(npoints, nlat_half, nharmonics, nrows, S.spectrum.lmax, convert(FT, radius),
                                     real_array(polynomials_transposed), real_array(quadrature_polynomials),
