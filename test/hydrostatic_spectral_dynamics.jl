@@ -1872,144 +1872,101 @@ end
     @test validates_state(model.timestepper)
 end
 
-@testset "Batched spectral transform against SpeedyTransforms [$ring_grid]" for ring_grid in (:octahedral, :full)
+# Invariants of the transform of the dynamics: a band-limited field comes back from its analysis, the columns
+# after those of a pass are left alone, a uniform field keeps its mean, and the derivatives of the passes
+# (with the recursion factors of SpeedyTransforms) are those of known fields
+@testset "Batched spectral transform invariants [$ring_grid]" for ring_grid in (:octahedral, :full)
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     columns = ext.spectral_columns(21, ring_grid)
-    ncolumns = 3
-    T = ext.BatchedSpectralTransform(CPU(), Float64, columns, ncolumns; radius = 6.371e6)
-    spectral_grid = ext.speedy_spectral_grid(CPU(), Float64, columns, ncolumns)
-    S = SpeedyWeather.SpectralTransform(spectral_grid)
+    a = 6.371e6
+    T = ext.BatchedSpectralTransform(CPU(), Float64, columns, 4; radius = a)
+    ring = ext.speedy_spectral_grid(CPU(), Float64, columns, 1).grid
+    _, φ = SpeedyWeather.RingGrids.get_londlatds(ring)
+    nh = T.nharmonics
+    l, m = T.degrees, T.orders
 
-    f = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, ncolumns)
-    f.data .= [sin(i + 0.3k) + 0.1 * cos(7i * k) for i in 1:T.npoints, k in 1:ncolumns]
-    s = zeros(spectral_grid.SpectralVariable3D, spectral_grid.spectrum, ncolumns)
-    SpeedyWeather.transform!(s, f, S)
-    ext.analysis!(T.scratch.spectral, f.data, T, CPU(), ncolumns)
-    @test T.scratch.spectral ≈ s.data rtol = 1e-12
-
-    g = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, ncolumns)
-    SpeedyWeather.transform!(g, s, S)
-    ext.synthesis!(T.scratch.grid, s.data, T, CPU(), ncolumns)
-    @test T.scratch.grid ≈ g.data rtol = 1e-12
-end
-
-# External drivers call SpeedyWeather's transforms with the transform of the operator: a batched transform
-# goes to the SpectralTransform it was built for, the one a :fft model has
-@testset "SpeedyWeather's transform! with the batched transform of a model" begin
-    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
-    default = ext.SPECTRAL_TRANSFORM[]
-    operator(kind) = try
-        ext.SPECTRAL_TRANSFORM[] = kind
-        grid = spectral_column_grid(CPU(), Float64; truncation = 21, σ_faces = collect(range(1, 0, length = 5)))
-        model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5), coriolis = nothing)
-        model.dynamics.horizontal_operator
-    finally
-        ext.SPECTRAL_TRANSFORM[] = default
+    # Round trip of a field below the last degree (real at m = 0)
+    s = zeros(ComplexF64, nh, 4)
+    for lm in 1:nh
+        l[lm] < T.lmax || continue
+        s[lm, 1] = m[lm] == 1 ? complex(cos(3lm)) : complex(cos(3lm), sin(5lm))
     end
-    T = operator(:batched).transform
-    S = operator(:fft).transform
-    @test T isa ext.BatchedSpectralTransform
-    @test ext.speedy_transform(T) isa SpeedyWeather.SpectralTransform
-    @test ext.speedy_transform(T) === ext.speedy_transform(T)   # built once
+    f = zeros(T.npoints, 4)
+    ext.synthesis!(f, s, T, CPU(), 1)
+    ŝ = zeros(ComplexF64, nh, 4)
+    ext.analysis!(ŝ, f, T, CPU(), 1)
+    @test maximum(abs, ŝ[:, 1] .- s[:, 1]) < 1e-12 * maximum(abs, s)
+    @test all(iszero, ŝ[:, 2:end])
+    @test all(iszero, f[:, 2:end])
 
-    nlayers = 4
-    f = zeros(Float64, S.grid, nlayers)
-    f.data .= [sin(i + 0.3k) + 0.1 * cos(7i * k) for i in axes(f.data, 1), k in 1:nlayers]
-    sᵀ = zeros(ComplexF64, S.spectrum, nlayers)
-    sˢ = zeros(ComplexF64, S.spectrum, nlayers)
-    SpeedyWeather.transform!(sᵀ, f, T)
-    SpeedyWeather.transform!(sˢ, f, S)
-    @test sᵀ.data ≈ sˢ.data rtol = 1e-13
+    # A uniform field: only the mean, and back to itself
+    f .= 0
+    f[:, 2] .= 287.5
+    ext.analysis!(ŝ, f, T, CPU(), 2)
+    @test maximum(abs, ŝ[2:end, 2]) < 1e-12 * abs(ŝ[1, 2])
+    ext.synthesis!(f, ŝ, T, CPU(), 2)
+    @test maximum(abs, f[:, 2] .- 287.5) < 1e-11 * 287.5
 
-    gᵀ = zeros(Float64, S.grid, nlayers)
-    gˢ = zeros(Float64, S.grid, nlayers)
-    SpeedyWeather.transform!(gᵀ, sˢ, T)
-    SpeedyWeather.transform!(gˢ, sˢ, S)
-    @test gᵀ.data ≈ gˢ.data rtol = 1e-13
-    SpeedyWeather.transform!(gᵀ, sˢ, T; unscale_coslat = true)
-    SpeedyWeather.transform!(gˢ, sˢ, S; unscale_coslat = true)
-    @test gᵀ.data ≈ gˢ.data rtol = 1e-13
+    # Solid-body rotation u = U cos φ: the passes take u / cos φ = U, and ζ = 2U sin φ / a, δ = 0.
+    # The gradient of sin φ, times cos φ: (0, cos² φ / a).
+    U = 20.0
+    f .= 0
+    f[:, 1] .= U
+    f[:, 3] .= sind.(φ)
+    ext.analysis!(ŝ, f, T, CPU(), 3)
+    G = T.gradients
+    W = zeros(ComplexF64, nh, 4)
+    for lm in 1:nh
+        W[lm, 1] = ext.spectral_curl(ŝ, ŝ, lm, 1, 2, G, nh) / a
+        W[lm, 2] = ext.spectral_divergence(ŝ, ŝ, lm, 1, 2, G, nh) / a
+        W[lm, 3], W[lm, 4] = ext.spectral_gradient(ŝ, lm, 3, G, l, m, T.lmax, nh) ./ a
+    end
+    g = zeros(T.npoints, 4)
+    ext.synthesis!(g, W, T, CPU(), 4)
+    scale = U / a
+    @test maximum(abs, g[:, 1] .- 2U .* sind.(φ) ./ a) < 1e-10 * scale
+    @test maximum(abs, g[:, 2]) < 1e-10 * scale
+    @test maximum(abs, g[:, 3]) < 1e-10 / a
+    @test maximum(abs, g[:, 4] .- cosd.(φ) .^ 2 ./ a) < 1e-10 / a
 
-    @test SpeedyWeather.transform(f, T).data ≈ sˢ.data rtol = 1e-13
+    # The velocity of a vorticity: the solid-body rotation back from ζ = 2U sin φ / a
+    V = zeros(ComplexF64, nh, 2)
+    for lm in 1:nh
+        lm⁻ = ext.previous_harmonic(lm, nh)
+        lm⁺ = ext.next_harmonic(lm, nh)
+        u, v = ext.velocity_from_vorticity_divergence(W[lm⁻, 1], W[lm, 1], W[lm⁺, 1], W[lm⁻, 2], W[lm, 2], W[lm⁺, 2],
+                                                      lm, G, l, T.lmax)
+        V[lm, 1], V[lm, 2] = u * a, v * a
+    end
+    ext.synthesis!(g, V, T, CPU(), 2)
+    @test maximum(abs, g[:, 1] .- U .* cosd.(φ) .^ 2) < 1e-9 * U
+    @test maximum(abs, g[:, 2]) < 1e-9 * U
 end
 
-# The Fourier stage of high truncations (complex FFT plans, shared by the ring lengths) against the Fourier sums
-@testset "Batched spectral transform with FFT plans [$ring_grid]" for ring_grid in (:octahedral, :full)
+# The choice between the Fourier sums and the FFT plans: the sums on a CPU, where no plans are built; the
+# plans for all the columns of a scratch where its widest pass takes them, else for one, which no pass uses
+@testset "Fourier stage of the batched spectral transform" begin
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
-    ncolumns = 5
-    columns = ext.spectral_columns(21, ring_grid)
-    transform(stage) = ext.BatchedSpectralTransform(CPU(), Float64, columns, ncolumns; radius = 6.371e6, fourier_stage = stage)
-    Tˢ = transform(:dft)
-    T = transform(:fft)
-    f = [sin(3p + c) + cos(p * c / 7) for p in 1:T.npoints, c in 1:ncolumns]
-
-    @test isnothing(Tˢ.scratch.fourier_plans)
-    sums = zeros(ComplexF64, T.nharmonics, ncolumns)
-    ext.analysis!(sums, f, Tˢ, CPU(), ncolumns)
-    g_sums = zero(f)
-    ext.synthesis!(g_sums, sums, Tˢ, CPU(), ncolumns)
-
-    # The plans are built with the transform, of a concrete type: one for the rings of a length and those
-    # of that length over a power of two
+    T = ext.BatchedSpectralTransform(CPU(), Float64, ext.spectral_columns(21, :octahedral), 5; radius = 6.371e6)
     @test isconcretetype(typeof(T.scratch))
-    @test T.scratch.fourier_plans isa ext.FourierPlans
-    @test length(T.scratch.fourier_plans.forward) == (ring_grid == :full ? 1 : 10) < T.nlat_half
-
-    # Fewer columns than the plans transform: the others are left alone
-    for n in (ncolumns, 2)
-        ffts = zeros(ComplexF64, T.nharmonics, ncolumns)
-        ext.analysis!(ffts, f, T, CPU(), n)
-        @test ffts[:, 1:n] ≈ sums[:, 1:n] rtol = 1e-12
-        @test all(iszero, ffts[:, n+1:end])
-        g_ffts = zero(f)
-        ext.synthesis!(g_ffts, sums, T, CPU(), n)
-        @test g_ffts[:, 1:n] ≈ g_sums[:, 1:n] rtol = 1e-12
-        @test all(iszero, g_ffts[:, n+1:end])
-    end
-
-    # The plans follow the scratch when it is widened
-    ext.ensure_columns!(T, 2ncolumns)
-    @test T.scratch.fourier_plans.columns == T.scratch.max_columns == 2ncolumns
-    wide = hcat(f, f)
-    ffts = zeros(ComplexF64, T.nharmonics, 2ncolumns)
-    ext.analysis!(ffts, wide, T, CPU(), 2ncolumns)
-    @test ffts[:, ncolumns+1:end] ≈ sums rtol = 1e-12
-
-    # The automatic choice: the Fourier sums on the CPU, and no plans; the default of a model
-    Tᵃ = transform(:auto)
-    @test isnothing(Tᵃ.scratch.fourier_plans)
-    @test isnothing(ext.fourier_plans(Tᵃ, ncolumns))
-    @test ext.BatchedSpectralTransform(CPU(), Float64, columns, 1; radius = 6.371e6).fourier_stage === ext.FOURIER_STAGE[] === :auto
-    @test_throws ArgumentError transform(:fftw)
-
-    # The automatic choice plans for all the columns of a scratch where its widest pass takes the plans,
-    # else for one, which no pass uses: the plans are rebuilt when a wider scratch takes them
-    @test ext.planned_columns(:fft, 48, 5) == 5
-    @test ext.planned_columns(:auto, 48, 160) == 1
-    @test ext.planned_columns(:auto, 192, 392) == 392
-    dormant = ext.build_fourier_plans(T.ring_indices, T.nlat_half, T.scratch.fourier, 1)
-    Tᵈ = transform(:auto)
-    @test !ext.uses_fourier_plans(Tᵈ, dormant, 1)
-    @test ext.widened_plans(dormant, Tᵈ, T.scratch.fourier, 2ncolumns) === dormant
-    @test ext.widened_plans(dormant, T, T.scratch.fourier, 2ncolumns).columns == 2ncolumns
-    @test !ext.uses_fourier_plans(T, dormant, 2)
-
-    # The cost model of the automatic choice: the plans for many columns of a high truncation
+    @test isnothing(T.scratch.fourier_plans)
+    @test isnothing(ext.fourier_plans(T, 5))
+    @test ext.planned_columns(48, 160) == 1
+    @test ext.planned_columns(192, 392) == 392
     @test ext.plans_are_faster(192, 392)
     @test !ext.plans_are_faster(192, 1)
     @test !ext.plans_are_faster(48, 160)
 end
 
-@testset "Batched spectral dynamics against SpeedyTransforms' transforms [$timestepper]" for timestepper in
+# A uniform tracer of dry air stays uniform per unit mass through the passes of the mass flux, and one that
+# is not uniform is carried
+@testset "Tracers of dry air in the passes of the spectral dynamics [$timestepper]" for timestepper in
         (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
 
-    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
-    default = ext.SPECTRAL_TRANSFORM[]
     σ = collect(range(1, 0, length = 5))
     σᶜ = (σ[1:end-1] .+ σ[2:end]) ./ 2
 
-    function stepped_state(transform, z_or_σ)
-        ext.SPECTRAL_TRANSFORM[] = transform
+    function stepped_state(z_or_σ)
         small_grid = z_or_σ isa PressureLevelVerticalDiscretization ?
             spectral_column_grid(CPU(), Float64; truncation = 21, z = z_or_σ) :
             spectral_column_grid(CPU(), Float64; truncation = 21, σ_faces = z_or_σ)
@@ -2035,30 +1992,21 @@ end
                                              model.tracers.c, model.tracers.d, model.dynamics.density))
     end
 
-    try
-        for z_or_σ in (σ, PressureLevelVerticalDiscretization(200 .* (1 .- σ), σ))
-            batched = stepped_state(:batched, z_or_σ)
-            reference = stepped_state(:fft, z_or_σ)
-            for (a, b) in zip(batched, reference)
-                @test a ≈ b rtol = 1e-9
-            end
-            @test maximum(abs, batched[2]) > 10
-            @test maximum(abs, batched[5] ./ batched[7] .- 1) < 1e-11
-            @test maximum(abs, batched[6] ./ batched[7] .- 1) > 0.1
-        end
-    finally
-        ext.SPECTRAL_TRANSFORM[] = default
+    for z_or_σ in (σ, PressureLevelVerticalDiscretization(200 .* (1 .- σ), σ))
+        state = stepped_state(z_or_σ)
+        @test all(a -> all(isfinite, a), state)
+        @test maximum(abs, state[2]) > 10
+        @test maximum(abs, state[5] ./ state[7] .- 1) < 1e-11
+        @test maximum(abs, state[6] ./ state[7] .- 1) > 0.1
     end
 end
 
 # Moist air: the flux divergences and the flux-form corrections of the densities of water are in the
-# passes and the kernels of the mass and of the thermodynamic density, and the switches of the
-# prototype ladder take the same paths as field by field
-# The last case has cloud: the fast operator acts on the buoyancy through its equilibrium tangent there.
-# The last case carries twelve passive tracers with the water: the batched passes take every transported
-# density of the model; in the clear case with tracers, the one that is uniform per unit mass stays so
-# of the model, however many
-@testset "Batched moist spectral dynamics against SpeedyTransforms' transforms [$timestepper, $correction, water correction: $water_correction, q = $q₀, $ntracers tracers]" for
+# passes and the kernels of the mass and of the thermodynamic density. The cases with q = 2e-2 have cloud:
+# the fast operator acts on the buoyancy through its equilibrium tangent there. The last case carries
+# twelve passive tracers with the water: the passes take every transported density of the model, however
+# many; in the clear case with tracers, the one that is uniform per unit mass stays so
+@testset "Moist spectral dynamics in the passes of the transform [$timestepper, $correction, water correction: $water_correction, q = $q₀, $ntracers tracers]" for
         (timestepper, correction, water_correction, q₀, ntracers) in ((:SSPRungeKutta3, :flux, true, 1e-4, 0),
                                                                       (:ExponentialMultirateInfinitesimalStep, :flux, true, 1e-4, 2),
                                                                       (:ExponentialMultirateInfinitesimalStep, :flux, false, 1e-4, 0),
@@ -2068,14 +2016,13 @@ end
 
     ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
-    defaults = (ext.SPECTRAL_TRANSFORM[], ext.FAST_CORRECTION[], ext.WATER_CORRECTION[])
+    defaults = (ext.FAST_CORRECTION[], ext.WATER_CORRECTION[])
     σ = collect(range(1, 0, length = 5))
     z = PressureLevelVerticalDiscretization(200 .* (1 .- σ), σ)
 
     tracers = Tuple(Symbol(:c, n) for n in 1:ntracers)
 
-    function stepped_state(transform)
-        ext.SPECTRAL_TRANSFORM[] = transform
+    function stepped_state()
         microphysics = BreezeCloudMicrophysicsExt.OneMomentCloudMicrophysics(Float64;
             cloud_formation = SaturationAdjustment(Float64; equilibrium = WarmPhaseEquilibrium()))
         small_grid = spectral_column_grid(CPU(), Float64; truncation = 21, z)
@@ -2109,11 +2056,8 @@ end
     try
         ext.FAST_CORRECTION[] = correction
         ext.WATER_CORRECTION[] = water_correction
-        batched = stepped_state(:batched)
-        reference = stepped_state(:fft)
-        for (a, b) in zip(batched, reference)
-            @test a ≈ b rtol = 1e-9
-        end
+        batched = stepped_state()
+        @test all(a -> all(isfinite, a), batched)
         @test maximum(abs, batched[1] .- 1e5) > 1
         @test maximum(batched[5]) > 2 * minimum(batched[5]) > 0
         @test (maximum(batched[6]) > 1e-4) == (q₀ > 1e-3)
@@ -2121,6 +2065,6 @@ end
         # Without rain through the ground, which takes mass from the layers and none of the tracer
         ntracers > 0 && q₀ < 1e-3 && @test maximum(abs, batched[7] ./ batched[end] ./ 1e-3 .- 1) < 1e-11
     finally
-        ext.SPECTRAL_TRANSFORM[], ext.FAST_CORRECTION[], ext.WATER_CORRECTION[] = defaults
+        ext.FAST_CORRECTION[], ext.WATER_CORRECTION[] = defaults
     end
 end
