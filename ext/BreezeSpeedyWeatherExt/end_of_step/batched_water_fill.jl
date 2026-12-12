@@ -302,7 +302,7 @@ function fill_negative_water!(model, T::BatchedSpectralTransform)
 
     compute_water_contents!(Λ, model, mode)
     launch!(arch, grid, :xy, _fill_all_columns!, lowest, densities, ρχ, grid, Λ)
-    left = minimum(lowest; dims = 1)
+    left = minimum!(workspace(T, :fill_left, lowest, eltype(lowest), 1, nw), lowest)
 
     for _ in 1:2
         launch!(arch, grid, :xyz, _available_all_water!, available, grid, densities, left)
@@ -313,14 +313,13 @@ function fill_negative_water!(model, T::BatchedSpectralTransform)
 
     # What the fluxes between pairs of cells have left: from all the water of the species, in proportion
     launch!(arch, grid, :xy, _all_water_column_masses!, masses, grid, densities, Λ, left)
-    totals = sum(masses; dims = 1)
+    totals = sum!(workspace(T, :fill_totals, masses, eltype(masses), 1, size(masses, 2)), masses)
     launch!(arch, grid, :xyz, _scale_all_water!, densities, ρχ, Λ, totals)
 
-    scaled = view(totals, 1:1, nw+1:2nw) .< 0
     scratch = T.scratch
     size(scratch.water_fill_scalings, 2) == nw ||
         (scratch.water_fill_scalings = fill!(similar(scratch.water_fill_scalings, 1, nw), 0))
-    scratch.water_fill_scalings .+= scaled
+    scratch.water_fill_scalings .+= view(totals, 1:1, nw+1:2nw) .< 0
 
     isempty(carried) || carry_with_dry_air!(model, carried, densities, carry(1), carry(2), carry(3))
 

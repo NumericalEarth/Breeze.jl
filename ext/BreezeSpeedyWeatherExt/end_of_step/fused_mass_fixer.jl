@@ -123,13 +123,14 @@ end
 end
 
 # The rows of all the columns, reduced to one in two launches
-function reduce_mass_fixer_rows!(arch, P, nq)
+# (into the workspaces `keys` of the transform `T`, when it keeps them)
+function reduce_mass_fixer_rows!(arch, P, nq, T = nothing, keys = (:fixer_blocks, :fixer_sums))
     N, q, D = size(P)
     len = 256
     nb = cld(N, len)
-    Q = similar(P, nb, q, D)
+    Q = workspace(T, keys[1], P, eltype(P), nb, q, D)
     launch_transform_kernel!(arch, _combine_mass_fixer_rows!, (nb, D), Q, P, N, len, nq)
-    S = similar(P, 1, q, D)
+    S = workspace(T, keys[2], P, eltype(P), 1, q, D)
     launch_transform_kernel!(arch, _combine_mass_fixer_rows!, (1, D), S, Q, nb, nb, nq)
     return S
 end
@@ -183,16 +184,22 @@ end
     end
 end
 
+# The transform whose workspaces the device fixer uses (none: it allocates its arrays)
+fixer_transform(dynamics) = operator_transform(dynamics.horizontal_operator)
+operator_transform(op::BatchedOperator) = op.transform
+operator_transform(op) = nothing
+
 # What the device fixer reads of the state before the projection, for `device_restore_global_masses!`
 function device_mass_fixer_before(grid, densities, water, dynamics, g)
     arch = grid.architecture
     N, _, Nz = size(grid)
     D = length(densities)
-    P = similar(parent(first(densities)), eltype(grid), N, 6, D)
+    T = fixer_transform(dynamics)
+    P = workspace(T, :fixer_rows_before, parent(first(densities)), eltype(grid), N, 6, D)
     launch_transform_kernel!(arch, _mass_fixer_columns_before!, N, P, grid, densities, water,
                              dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient,
                              dynamics.surface_pressure, g, Nz)
-    return reduce_mass_fixer_rows!(arch, P, Val(6))
+    return reduce_mass_fixer_rows!(arch, P, Val(6), T, (:fixer_blocks_before, :fixer_sums_before))
 end
 
 function device_restore_global_masses!(grid, densities, S⁰, water, dynamics, g)
@@ -200,10 +207,11 @@ function device_restore_global_masses!(grid, densities, S⁰, water, dynamics, g
     N, _, Nz = size(grid)
     D = length(densities)
     A, B, pˢ = dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure
-    P = similar(S⁰, N, 2, D + 1)
+    T = fixer_transform(dynamics)
+    P = workspace(T, :fixer_rows_after, S⁰, eltype(S⁰), N, 2, D + 1)
     launch_transform_kernel!(arch, _mass_fixer_columns_after!, N, P, grid, densities, water, A, B, pˢ, g, Nz)
-    S = reduce_mass_fixer_rows!(arch, P, Val(2))
-    C = similar(S⁰, 2, D)
+    S = reduce_mass_fixer_rows!(arch, P, Val(2), T, (:fixer_blocks_after, :fixer_sums_after))
+    C = workspace(T, :fixer_corrections, S⁰, eltype(S⁰), 2, D)
     launch_transform_kernel!(arch, _mass_fixer_corrections!, D, C, S⁰, S, D)
 
     parents = map(parent, densities)
@@ -308,9 +316,10 @@ function device_carry_with_dry_air!(model, densities, water, total⁻)
     A, B, pˢ = dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure
     N, _, Nz = size(grid)
     D = length(densities)
-    P = similar(parent(first(densities)), eltype(grid), N, 2, D + 1)
+    T = fixer_transform(dynamics)
+    P = workspace(T, :carry_rows, parent(first(densities)), eltype(grid), N, 2, D + 1)
     launch_transform_kernel!(arch, _dry_air_carry_columns!, N, P, grid, densities, water, total⁻, A, B, pˢ, g, Nz)
-    S = reduce_mass_fixer_rows!(arch, P, Val(2))
+    S = reduce_mass_fixer_rows!(arch, P, Val(2), T, (:carry_blocks, :carry_sums))
     launch!(arch, grid, :xyz, _carry_all_with_dry_air!, densities, grid, water, total⁻, S, A, B, pˢ, g)
     return nothing
 end
