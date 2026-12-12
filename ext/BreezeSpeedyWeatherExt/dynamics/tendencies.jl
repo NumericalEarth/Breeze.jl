@@ -3,48 +3,6 @@
 ##### finite-volume horizontal terms vanish on the column grid, and the spectral ones are added here.
 #####
 
-@kernel function _add_spectral_tendencies!(Gpˢ, Gρθ, Gu, Gv, grid, u, v, θ, ζ, f, D, Fθ, Eˣ, Eʸ, Πˣ, Πʸ, cᵖᵈ, g)
-    i, j = @index(Global, NTuple)
-    Nz = size(grid, 3)
-
-    ΣD = zero(grid)
-    @inbounds for k in 1:Nz
-        ΣD += D[i, k]
-        ζᵃ = ζ[i, k] + f[i, 1]
-        Gρθ[i, j, k] -= Fθ[i, k]
-        Gu[i, j, k] += ζᵃ * v[i, j, k] - Eˣ[i, k] - cᵖᵈ * θ[i, j, k] * Πˣ[i, k]
-        Gv[i, j, k] += - ζᵃ * u[i, j, k] - Eʸ[i, k] - cᵖᵈ * θ[i, j, k] * Πʸ[i, k]
-    end
-
-    @inbounds Gpˢ[i, j, 1] = - g * ΣD
-end
-
-# The spectral tendencies of the surface pressure, of the thermodynamic density and of the velocities,
-# with the transport of the Eulerian scheme: `θᵖ` is the potential temperature of the pressure-gradient
-# force, θ in dry air and θᵨ in moist air
-add_spectral_dynamics_tendencies!(transport::EulerianSpectralTransport, model, θᵖ) =
-    add_spectral_dynamics_tendencies!(transport, model, θᵖ, model.dynamics.discretization.transform)
-
-# Field by field; the batched transform has its own method, which also takes the flux divergences of the
-# transported densities out of their tendencies (`add_spectral_scalar_transport!`)
-function add_spectral_dynamics_tendencies!(::EulerianSpectralTransport, model, θᵖ, transform)
-    grid = model.grid
-    op = model.dynamics.discretization
-    G = op.grid_scratch
-    Gⁿ = model.timestepper.Gⁿ
-    u, v, _ = model.velocities
-    Gρχ = Gⁿ[thermodynamic_density_name(model.formulation)]
-    cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
-    g = model.thermodynamic_constants.gravitational_acceleration
-
-    launch!(grid.architecture, grid, :xy, _add_spectral_tendencies!,
-            Gⁿ.pˢ, Gρχ, Gⁿ.u, Gⁿ.v, grid, u, v, θᵖ,
-            grid_data(G.ζ), op.coriolis_parameter, grid_data(G.D), grid_data(G.Fθ),
-            grid_data(G.Eˣ), grid_data(G.Eʸ), grid_data(G.Πˣ), grid_data(G.Πʸ), cᵖᵈ, g)
-
-    return nothing
-end
-
 function AtmosphereModels.compute_dynamics_tendency!(model::DrySpectralHydrostaticModel)
     transport = spectral_transport(model)
     θ = flux_carried_value(model.formulation)
@@ -64,11 +22,6 @@ end
 # `_add_expansion_work!` of `HydrostaticEquations` with the horizontal advection of the Exner
 # function from its spectral gradient: ρ DΠ/Dt = ρ (∂ₜΠ + 𝐕·∇Π) + [ρw⁺ (Πᶠ⁺ - Π) + ρw⁻ (Π - Πᶠ⁻)] / Δz,
 # with the whole mass flux of continuity: `ρw` and the part `Wⁱ` that the stages leave to the implicit step
-# The gradient of the Exner function at a cell: from the pair of its components on the grid (the batched
-# transform has a method for its own derivatives)
-@inline exner_gradient(i, k, ∇Π::Tuple) = @inbounds (∇Π[1][i, k], ∇Π[2][i, k])
-exner_gradient_fields(op) = (grid_data(op.grid_scratch.Πˣ), grid_data(op.grid_scratch.Πʸ))
-
 @kernel function _add_spectral_expansion_work!(Gρθ, grid, ρ, u, v, ρw, Wⁱ, Π, Πᶠ, pᶠ, B, Gpˢ, θ, T, qᵛ, qˡ, qⁱ,
                                                ∇Π, constants, κ)
     i, j, k = @index(Global, NTuple)

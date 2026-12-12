@@ -23,11 +23,6 @@
 The spherical harmonic transform of the spectral dynamics: SpeedyTransforms' transform factored in its
 Fourier and Legendre parts, each one kernel for all the layers and fields of a pass. It is the
 `transform` of the horizontal operator of a model (`model.dynamics.horizontal_operator.transform`).
-
-It can be passed wherever a SpeedyWeather transform is expected in `SpeedyTransforms.transform!`
-(spectral → grid and grid → spectral, with or without explicit scratch memory) and `transform`: those
-calls go to the plain `SpeedyTransforms.SpectralTransform` it was built for (see
-[`speedy_transform`](@ref)), built the first time it is needed and kept.
 """
 BatchedSpectralTransform
 
@@ -43,7 +38,7 @@ mutable struct BatchedTransformScratch{M, MC, FP, MS}
     water_fill_scalings :: MS       # 1 × densities of water: the steps whose fill has scaled all the water of each
 end
 
-struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, GT, S, SG}
+struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, GT, S}
     npoints :: Int
     nlat_half :: Int
     nharmonics :: Int
@@ -67,11 +62,7 @@ struct BatchedSpectralTransform{FT, V, VC, VI, MI, M, GT, S, SG}
     degrees :: VI                   # 1-based degree of each harmonic
     orders :: VI                    # 1-based order of each harmonic
 
-    fourier_stage :: Symbol         # :dft, :fft or :auto (see `FOURIER_STAGE`), fixed when the transform is built
     scratch :: S
-
-    for_spectral_grid :: SG         # the SpectralGrid of SpeedyWeather the transform is for
-    speedy :: Base.RefValue{Any}    # its `SpectralTransform`, built when first needed (`speedy_transform`)
 end
 
 Base.summary(::BatchedSpectralTransform) = "BatchedSpectralTransform"
@@ -98,13 +89,7 @@ end
 gradient_data(x::Array) = x
 gradient_data(x) = Array(x.data)
 
-# `fourier_stage` is not a public option: the default of the internal switch, read here once, is what a
-# model gets, and the tests and benchmarks of the stage build their transforms with the other values
-function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius, fourier_stage = FOURIER_STAGE[],
-                                  for_spectral_grid = nothing)
-    fourier_stage ∈ (:auto, :dft, :fft) ||
-        throw(ArgumentError("The Fourier stage must be :auto, :dft or :fft, got :$fourier_stage"))
-
+function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_columns; radius)
     spectral_grid = speedy_spectral_grid(CPU(), Float64, columns, 1)
     S = SpeedyTransforms.SpectralTransform(spectral_grid)
 
@@ -201,7 +186,7 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
     CT = Complex{FT}
     device_ring_indices = on_device(ring_indices)
     fourier = on_device(zeros(CT, 2nrows, max_columns))
-    plans = planned_fourier_stage(fourier_stage, arch, device_ring_indices, nlat_half, fourier, max_columns)
+    plans = planned_fourier_stage(arch, device_ring_indices, nlat_half, fourier, max_columns)
     scratch = BatchedTransformScratch(max_columns, fourier,
                                       on_device(zeros(CT, nharmonics, max_columns)),
                                       on_device(zeros(CT, nharmonics, max_columns)),
@@ -216,31 +201,8 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
                                     on_device(quarter_points), folded,
                                     on_device(convert(Vector{CT}, twiddles)), real_array(coslat⁻¹), gradients,
                                     on_device(convert(Vector{Int32}, l_indices)), on_device(convert(Vector{Int32}, m_indices)),
-                                    fourier_stage, scratch,
-                                    something(for_spectral_grid, spectral_grid), Ref{Any}(nothing))
+                                    scratch)
 end
-
-"""
-    speedy_transform(T::BatchedSpectralTransform)
-
-The `SpeedyTransforms.SpectralTransform` of the grid that `T` transforms: the transform that a
-`:fft` model has in its place, which SpeedyWeather's functions take. Built on the first call, and kept.
-"""
-function speedy_transform(T::BatchedSpectralTransform)
-    isnothing(T.speedy[]) && (T.speedy[] = SpectralTransform(T.for_spectral_grid))
-    return T.speedy[]
-end
-
-# SpeedyWeather's transforms, with a batched transform in place of theirs: the same calls on `speedy_transform`
-SpeedyTransforms.transform!(field::RingGrids.AbstractField, coeffs::LowerTriangularArray, T::BatchedSpectralTransform; kwargs...) =
-    transform!(field, coeffs, speedy_transform(T); kwargs...)
-SpeedyTransforms.transform!(coeffs::LowerTriangularArray, field::RingGrids.AbstractField, T::BatchedSpectralTransform) =
-    transform!(coeffs, field, speedy_transform(T))
-SpeedyTransforms.transform!(field::RingGrids.AbstractField, coeffs::LowerTriangularArray, scratch_memory, T::BatchedSpectralTransform; kwargs...) =
-    transform!(field, coeffs, scratch_memory, speedy_transform(T); kwargs...)
-SpeedyTransforms.transform!(coeffs::LowerTriangularArray, field::RingGrids.AbstractField, scratch_memory, T::BatchedSpectralTransform) =
-    transform!(coeffs, field, scratch_memory, speedy_transform(T))
-SpeedyTransforms.transform(x, T::BatchedSpectralTransform; kwargs...) = SpeedyTransforms.transform(x, speedy_transform(T); kwargs...)
 
 #####
 ##### The kernels of the transform
@@ -478,11 +440,6 @@ launch_transform_kernel!(arch, kernel!, ndrange, args...) =
 # when the extension is given one.
 const AbstractFFTs = SpeedyWeather.SpeedyTransforms.AbstractFFTs
 
-# Internal benchmarking switch (not public API): the Fourier stage of the batched transforms built from now
-# on is :dft (the Fourier sums), :fft, or :auto, which takes the faster of the two for the truncation and
-# the number of columns of a pass (`uses_fourier_plans`). A transform keeps the stage it was built with.
-const FOURIER_STAGE = Ref(:auto)
-
 struct FourierPlans{Z, ZB, PF, PB, MB, MS}
     columns :: Int          # the columns of a block: the plans transform them all
     input :: Z              # for each plan a block of length × (rings × columns) sequences, north + i south
@@ -552,30 +509,29 @@ function plan_blocks(blocks)
     end
 end
 
-# The columns of the plans of a scratch of `ncolumns` columns: all of them where a pass can take the plans
-# (the :fft stage, and the :auto stage where they are faster for the widest pass), else one. Plans of one
+# The columns of the plans of a scratch of `ncolumns` columns: all of them where the plans are faster for
+# the widest pass (`plans_are_faster`), else one. Plans of one
 # column are never used (`uses_fourier_plans`): they hold the place, and the concrete type, of the plans
 # that a wider scratch may need, for about the memory of one field of one layer, where plans of all the
 # columns would take that of the Fourier scratch twice over.
-planned_columns(stage, nlat_half, ncolumns) =
-    (stage === :fft || plans_are_faster(nlat_half, ncolumns)) ? ncolumns : 1
+planned_columns(nlat_half, ncolumns) = plans_are_faster(nlat_half, ncolumns) ? ncolumns : 1
 
-# The plans of a transform, built with it, or nothing for one that never uses them: the stage of Fourier
-# sums, and the :auto stage on a CPU, where the sums of the kernels are always taken
-function planned_fourier_stage(stage, arch, ring_indices, nlat_half, fourier, ncolumns)
-    (stage === :dft || (stage === :auto && arch isa CPU)) && return nothing
-    return build_fourier_plans(ring_indices, nlat_half, fourier, planned_columns(stage, nlat_half, ncolumns))
+# The plans of a transform, built with it, or nothing on a CPU, where the Fourier sums of the kernels are
+# always taken
+function planned_fourier_stage(arch, ring_indices, nlat_half, fourier, ncolumns)
+    arch isa CPU && return nothing
+    return build_fourier_plans(ring_indices, nlat_half, fourier, planned_columns(nlat_half, ncolumns))
 end
 
 # The plans of a widened scratch: rebuilt where its passes can take them, else left as they are
 widened_plans(::Nothing, T, fourier, ncolumns) = nothing
 
 function widened_plans(plans::FourierPlans, T, fourier, ncolumns)
-    columns = planned_columns(T.fourier_stage, T.nlat_half, ncolumns)
+    columns = planned_columns(T.nlat_half, ncolumns)
     return columns == plans.columns ? plans : build_fourier_plans(T.ring_indices, T.nlat_half, fourier, columns)
 end
 
-# The cost model of the :auto stage, in seconds on an H100 at T255, which has 192 rings per hemisphere
+# The cost model that chooses between the Fourier sums and the plans, in seconds on an H100 at T255, which has 192 rings per hemisphere
 # (measured at T127 and T255 with 1 to 392 columns): the Fourier sums of a column grow as the cube of the
 # truncation; the plans cost their launches, which do not depend on the columns, and the gather, the
 # transforms and the scatter of a column
@@ -594,7 +550,7 @@ end
 # Whether a pass of `ncolumns` columns takes the plans of the transform
 uses_fourier_plans(T, ::Nothing, ncolumns) = false
 uses_fourier_plans(T, plans::FourierPlans, ncolumns) =
-    ncolumns ≤ plans.columns && (T.fourier_stage === :fft || plans_are_faster(T.nlat_half, ncolumns))
+    ncolumns ≤ plans.columns && plans_are_faster(T.nlat_half, ncolumns)
 
 # The plans of the transform for a pass, or nothing where it takes the Fourier sums
 function fourier_plans(T, ncolumns)

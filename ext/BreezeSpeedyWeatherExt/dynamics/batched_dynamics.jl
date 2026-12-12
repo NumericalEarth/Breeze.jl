@@ -1,19 +1,10 @@
 #####
-##### The spectral horizontal operator with the batched transform: every field and layer of a pass in
-##### one analysis and one synthesis, and the grid-point and spectral work of a pass in one kernel each.
+##### The spectral horizontal operator: every field and layer of a pass in one analysis and one synthesis
+##### (`operator/batched_transform.jl`), and the grid-point and spectral work of a pass in one kernel each.
 #####
 ##### Columns of a pass: field f of layer k is column (f - 1) Nz + k, and a surface field follows the
 ##### layered ones.
 #####
-
-const BatchedOperator = SpectralHorizontalOperator{<:BatchedSpectralTransform}
-
-# The batched transform has its own scratch: the operator builds none of that of the field-by-field path
-field_by_field_scratch(::BatchedSpectralTransform, grid_variable, spectral_variable) = (nothing, nothing)
-
-# The widest pass: the eight fields of the horizontal derivatives and the two components of the flux
-# of every transported density, and a surface field
-batched_transform_columns(Nz, nscalars = 0) = (8 + 2nscalars) * Nz + 1
 
 # The densities that the mass flux carries (`transported_scalar_names`: the water, the other moments of
 # the microphysics, the tracers), in the order of the columns of a pass: the tracers last, since
@@ -35,7 +26,7 @@ const TRANSPORT_GROUP = 8
 first_transport_group(n) = 1:min(TRANSPORT_GROUP, n)
 next_transport_groups(n) = [m:min(m + TRANSPORT_GROUP - 1, n) for m in TRANSPORT_GROUP+1:TRANSPORT_GROUP:n]
 
-mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); view(op.transform.scratch.derivatives, :, Nz+1:2Nz))
+mass_flux_divergence(op::SpectralHorizontalOperator) = (Nz = length(op.layer_thickness); view(op.transform.scratch.derivatives, :, Nz+1:2Nz))
 
 #####
 ##### The spectral horizontal derivatives of the current state
@@ -43,7 +34,8 @@ mass_flux_divergence(op::BatchedOperator) = (Nz = length(op.layer_thickness); vi
 
 # The mass of a layer per unit area that the mass flux carries, the weight of the flux of potential
 # temperature, and the depth that its divergence is per unit of: on the σ grid ρ Δz, ρ and 1, on a
-# pressure-level grid the layer mass Δp / g, twice, and the depth of the cell (see `compute_flux_divergences!`)
+# pressure-level grid the layer mass Δp / g, twice, and the depth of the cell, so that the divergence of the
+# flux of potential temperature is per unit volume of the cell it leaves
 @inline flux_layer_mass(i, j, k, grid, ρ, Δz, A, B, pˢ, g) = @inbounds ρ[i, j, k] * Δz[1, k]
 @inline flux_layer_mass(i, j, k, grid::PressureLevelGrid, ρ, Δz, A, B, pˢ, g) = layer_pressure_thickness(i, j, k, A, B, pˢ) / g
 @inline scalar_flux_weight(i, j, k, grid, ρ, A, B, pˢ, g) = @inbounds ρ[i, j, k]
@@ -108,7 +100,11 @@ end
     end
 end
 
-# The divergence of a flux, kept below the last degree as the scalars are (see `grid_divergence!`)
+# The divergence of a flux is a tendency of a scalar and is kept below the last degree as the scalars are:
+# the mass flux divergence, hence the tendency of the surface pressure and the vertical mass flux, and the
+# flux divergence of every scalar take the same linear truncation, so that the flux of a uniform mass
+# fraction q stays q times the mass flux, and the dynamics leaves the surface pressure on the harmonics
+# that the end-of-step projection keeps
 @inline function truncated_divergence(S, lm, cu, cv, G, degrees, lmax, nharmonics)
     δ = spectral_divergence(S, S, lm, cu, cv, G, nharmonics)
     return @inbounds ifelse(degrees[lm] < lmax, δ, zero(δ))
@@ -133,11 +129,12 @@ end
     W[lm, 6Nz + k] = Πʸ * radius⁻¹
 end
 
-function compute_spectral_derivatives!(transport::EulerianSpectralTransport, model, T::BatchedSpectralTransform)
+function compute_spectral_derivatives!(transport::EulerianSpectralTransport, model)
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
     op = dynamics.discretization
+    T = op.transform
     Nz = size(grid, 3)
     u, v, _ = model.velocities
     g = model.thermodynamic_constants.gravitational_acceleration
@@ -179,8 +176,9 @@ end
     return subtract_water_flux_divergences!(Base.tail(Gρq), i, j, k, D, column + Nz, Nz, Δz)
 end
 
-# `_add_spectral_tendencies!` with the derivatives of the batched transform, and the flux divergences
-# of the transported densities: θ is the potential temperature of the pressure-gradient force
+# The spectral tendencies of the surface pressure, of the thermodynamic density and of the velocities, and
+# the flux divergences of the transported densities: θ is the potential temperature of the pressure-gradient
+# force, θ in dry air and θᵨ in moist air
 @kernel function _add_batched_spectral_tendencies!(Gpˢ, Gρχ, Gu, Gv, Gρq, grid, u, v, θ, D, f, coslat⁻¹, cᵖᵈ, g)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
@@ -208,9 +206,10 @@ end
     subtract_water_flux_divergences!(Gρq, i, j, k, D, first_column + k, Nz, Δzᶜᶜᶜ(i, j, k, grid))
 end
 
-function add_batched_spectral_tendencies!(model, T, θ)
+function add_spectral_dynamics_tendencies!(::EulerianSpectralTransport, model, θ)
     grid = model.grid
     op = model.dynamics.discretization
+    T = op.transform
     Gⁿ = model.timestepper.Gⁿ
     u, v, _ = model.velocities
     Gρχ = Gⁿ[thermodynamic_density_name(model.formulation)]
@@ -232,22 +231,15 @@ function add_batched_spectral_tendencies!(model, T, θ)
     return nothing
 end
 
-add_spectral_dynamics_tendencies!(::EulerianSpectralTransport, model, θᵖ, T::BatchedSpectralTransform) =
-    add_batched_spectral_tendencies!(model, T, θᵖ)
-
-# The flux divergences of the transported densities are taken out of their tendencies with the dynamics
-# tendencies (`_add_batched_spectral_tendencies!`)
-add_spectral_scalar_transport!(::EulerianSpectralTransport, model, names, ::BatchedSpectralTransform) = nothing
-
-# The gradient of the Exner function for `_add_spectral_expansion_work!`, from the derivatives of the batched
-# transform, which are over cos φ
+# The gradient of the Exner function for `_add_spectral_expansion_work!`, from the derivatives of the
+# state, which are over cos φ
 @inline function exner_gradient(i, k, ∇Π::NamedTuple)
     (; derivatives, coslat⁻¹, Nz) = ∇Π
     @inbounds c⁻¹ = coslat⁻¹[i, 1]
     return @inbounds (derivatives[i, 5Nz + k] * c⁻¹, derivatives[i, 6Nz + k] * c⁻¹)
 end
 
-exner_gradient_fields(op::BatchedOperator) =
+exner_gradient_fields(op::SpectralHorizontalOperator) =
     (; derivatives = op.transform.scratch.derivatives, op.transform.coslat⁻¹, Nz = length(op.layer_thickness))
 
 #####
@@ -347,7 +339,7 @@ end
 # The same with the filter of the buoyancy: F holds the damped density potential temperature, and the
 # thermodynamic variable χ takes its increment at fixed water, δχ = δθᵨ / a, and the content of the change
 # of the mass fractions where the projection has changed the mass of a layer at fixed masses of water
-# (see `_multiply_filtered_by_layer_density!`)
+# (`content` is 1 then, 0 when the mass fractions are kept)
 @kernel function _unpack_filtered_fields!(ρχ, u, v, pˢ, pˢ⁻, p̄, grid, F, θᵨ, a, Λq, content, coslat⁻¹, A, B, g)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
@@ -374,10 +366,10 @@ end
     end
 end
 
-# The surface pressure on the harmonics below the last degree, as the method of the operator of SpeedyTransforms:
+# The surface pressure on the harmonics below the last degree (see `SURFACE_PRESSURE_PROJECTION`):
 # with `:truncation` its deviation from the area mean replaced by the synthesis of its coefficients below the
 # last degree, with `:last_degree` its part of the last degree taken out of the grid values
-function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dynamics)
+function HydrostaticEquations.project_surface_pressure!(op::SpectralHorizontalOperator, dynamics)
     T = op.transform
     arch = architecture(dynamics.surface_pressure)
     pˢ = surface(dynamics.surface_pressure)
@@ -400,8 +392,9 @@ function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dyn
     return nothing
 end
 
-function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
+function spectral_projection!(model, Δt)
     op = model.dynamics.discretization
+    T = op.transform
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
@@ -416,7 +409,7 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     update_damping!(op, Δt)
 
     # Moist air: the filter acts on the density potential temperature of the new state at fixed water
-    # (`diagnose_filtered_buoyancy!`). Its tangent a and the content Λq of the water are free scratch
+    # (`filters_buoyancy`). Its tangent a and the content Λq of the water are free scratch
     # until the next derivatives, next to pˢ⁻.
     buoyancy = filters_buoyancy(model)
     N = size(grid, 1)
@@ -439,7 +432,7 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
         θᵨ = model.dynamics.moisture.density_potential_temperature
         compute_density_potential_temperature!(θᵨ, model)
         compute_filter_tangent!(a, Λq, model.formulation, model.microphysics, model)
-        # One tangent per level, so that the filter keeps the enthalpy of the level (`diagnose_filtered_buoyancy!`)
+        # One tangent per level, so that the filter keeps the enthalpy of the level (`filters_buoyancy`)
         replace_by_level_mean!(reshape(a, N, Nz), grid)
         launch!(arch, grid, :xyz, _pack_buoyancy_projection_fields!, T.scratch.grid, grid, θᵨ, u, v, pˢ, p̄, op.coslat)
     else
@@ -465,7 +458,7 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     end
 
     # What the dry air carries follows the dry air of its layer, from the water before it is scaled
-    # (`follow_dry_air!`, as the projection field by field)
+    # (`follow_dry_air!`)
     if isempty(dry_air_densities)
         isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
     else
@@ -479,7 +472,7 @@ end
 
 # The scratch of the implicit vertical advection (`step_implicit_vertical_advection!`): columns of the grid
 # scratch of the transform, free between the corrections of the last stage and the fill
-function implicit_advection_scratch(op::BatchedOperator)
+function implicit_advection_scratch(op::SpectralHorizontalOperator)
     Nz = length(op.layer_thickness)
     G = op.transform.scratch.grid
     return view(G, :, 1:Nz), view(G, :, Nz+1:2Nz)

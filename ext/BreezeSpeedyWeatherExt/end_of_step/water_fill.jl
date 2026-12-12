@@ -360,13 +360,11 @@ has_negative_water!(scratch, ρq) = (scratch .= columns(ρq); minimum(scratch) <
 
 fill_negative_water!(model) = nothing
 
-# The grid variables that the fill takes as scratch: U, V, ζ, D, Eˣ, Eʸ, Fθ, Πˣ and Πʸ
-water_fill_scratch(op) = op.grid_scratch
-
 fill_negative_water!(model::MoistSpectralHydrostaticModel) =
     fill_negative_water!(model, model.dynamics.discretization.transform)
 
-# `transform` selects the fill: this one, species by species, unless a method is more specific
+# The fill species by species, with its diagnostics (`WATER_FILL_DIAGNOSTICS`); the batched transform has
+# the fill of all the species at once (batched_water_fill.jl), which takes this one for the diagnostics
 function fill_negative_water!(model, transform)
     WATER_FILL[] === :none && return nothing
     grid = model.grid

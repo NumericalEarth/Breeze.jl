@@ -56,10 +56,8 @@ using Oceananigans.Operators: Δzᶜᶜᶜ
 using Oceananigans.Utils: launch!
 
 using SpeedyWeather: SpeedyWeather, SpectralGrid, FullGaussianGrid, OctahedralGaussianGrid
-using SpeedyWeather.SpeedyTransforms: SpeedyTransforms, transform!, curl!, divergence!, ∇!, UV_from_vordiv!
+using SpeedyWeather.SpeedyTransforms: SpeedyTransforms
 using SpeedyWeather.RingGrids: RingGrids
-using SpeedyWeather: SpeedyTransforms
-using SpeedyWeather.LowerTriangularArrays: LowerTriangularArray
 
 using Adapt: Adapt
 using KernelAbstractions: @kernel, @index
@@ -95,7 +93,6 @@ include("transport/transport.jl")
 
 # The dynamics core
 include("dynamics/prognostics.jl")
-include("dynamics/spectral_derivatives.jl")
 include("dynamics/diagnostics.jl")
 include("dynamics/tendencies.jl")
 include("dynamics/physics_coupling.jl")

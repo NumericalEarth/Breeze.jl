@@ -6,7 +6,7 @@ function update_damping!(op, Δt)
     FT = eltype(op.damping)
     # Compared and stored in FT, the type of the key, so that a Δt that is not an FT number keeps the damping
     op.damping_time_step[] == convert(FT, Δt) && return nothing
-    l = Array(op.spectral_surface.spectrum.l_indices) .- 1   # degree of each coefficient
+    l = Int.(Array(op.transform.degrees)) .- 1   # degree of each coefficient
     L = op.lmax - 1
     τ = op.hyperdiffusion_time_scale
     p = op.hyperdiffusion_order
@@ -20,16 +20,6 @@ end
 @inline layer_pressure_thickness(i, j, k, A, B, pˢ) = layer_pressure_thickness(i, j, k, A, B, @inbounds pˢ[i, j, 1])
 @inline layer_pressure_thickness(i, j, k, A, B, pˢ::Number) =
     @inbounds (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ
-
-@kernel function _divide_by_layer_density!(θ, grid, ρθ, A, B, pˢ, g)
-    i, j, k = @index(Global, NTuple)
-    @inbounds θ[i, k] = ρθ[i, j, k] * g * Δzᶜᶜᶜ(i, j, k, grid) / layer_pressure_thickness(i, j, k, A, B, pˢ)
-end
-
-@kernel function _multiply_by_layer_density!(ρθ, grid, θ, A, B, pˢ, g)
-    i, j, k = @index(Global, NTuple)
-    @inbounds ρθ[i, j, k] = θ[i, k] * layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δzᶜᶜᶜ(i, j, k, grid))
-end
 
 @kernel function _keep_layer_mass!(ρc, A, B, pˢ, pˢ⁻)
     i, j, k = @index(Global, NTuple)
@@ -160,25 +150,6 @@ function area_mean(pˢ)
     return sum(surface(pˢ) .* area, dims = 1) ./ sum(area, dims = 1)
 end
 
-function HydrostaticEquations.project_surface_pressure!(op::SpectralHorizontalOperator, dynamics)
-    pˢ = dynamics.surface_pressure
-    if SURFACE_PRESSURE_PROJECTION[] === :truncation
-        p̄ = area_mean(pˢ)
-        grid_data(op.grid_surface) .= surface(pˢ) .- p̄
-        to_spectral!(op.spectral_surface, op.grid_surface, op)
-        truncate_last_degree!(op.spectral_surface)
-        to_grid!(op.grid_surface, op.spectral_surface, op)
-        surface(pˢ) .= p̄ .+ grid_data(op.grid_surface)
-    else
-        grid_data(op.grid_surface) .= surface(pˢ)
-        to_spectral!(op.spectral_surface, op.grid_surface, op)
-        keep_last_degree!(op.spectral_surface)
-        to_grid!(op.grid_surface, op.spectral_surface, op)
-        surface(pˢ) .-= grid_data(op.grid_surface)
-    end
-    return nothing
-end
-
 # Internal prototyping switch (not public API). What the projection filters in moist air: `:buoyancy`, the
 # density potential temperature at fixed water; `:thermodynamic`, the specific thermodynamic variable of
 # the formulation, as in dry air (a control: where a jump of the water is compensated in the density by a
@@ -193,7 +164,8 @@ filters_buoyancy(model::MoistSpectralHydrostaticModel) = FILTERED_VARIABLE[] ===
 # temperature θᵨ, which the pressure-gradient force reads, and the thermodynamic variable takes the
 # increment through the tangent at fixed water, δχ = δθᵨ / a. The state that the last stage has left is
 # diagnosed for it: the temperature and the partition of the water (nothing else reads them before the
-# `update_state!` that follows the projection), then θᵨ, a = ∂θᵨ/∂χ, and the content Λq of the water.
+# `update_state!` that follows the projection), then θᵨ, a = ∂θᵨ/∂χ, and the content Λq of the water
+# (`spectral_projection!`).
 #
 # The tangent is that of the level, the mean of a = ∂θᵨ/∂χ over its columns. The filter is a diffusion along
 # the level: it keeps the integral of what it smooths, and the thermodynamic variable must keep its own,
@@ -202,35 +174,11 @@ filters_buoyancy(model::MoistSpectralHydrostaticModel) = FILTERED_VARIABLE[] ===
 # cools, gave twice what the clear cells around them received (2 to 12 W m⁻² lost in the global mean once
 # the boundary layer was cloudy, at T63 and a time step of 1200 s). With one tangent per level the
 # increments of χ sum as those of θᵨ do; the smoothing of θᵨ in a cell is then a / ā of the filter's.
-function diagnose_filtered_buoyancy!(θᵨ, a, Λq, model)
-    AtmosphereModels.compute_column_thermodynamic_state!(model)
-    field = model.dynamics.moisture.density_potential_temperature
-    compute_density_potential_temperature!(field, model)
-    grid_data(θᵨ) .= columns(field)
-    compute_filter_tangent!(grid_columns(a), grid_columns(Λq), model.formulation, model.microphysics, model)
-    replace_by_level_mean!(grid_data(a), model.grid)
-    return nothing
-end
-
 # The mean of `a` (N × Nz) over the columns of every level, weighted by their areas, in every column
 function replace_by_level_mean!(a, grid)
     area = parent(grid.Azᶜᶜᵃ)
     a .= sum(a .* area, dims=1) ./ sum(area)
     return nothing
-end
-
-# ρχ of the filtered state with the layer density of the projected surface pressure pˢ. θᵨ⁺ is the
-# filtered θᵨ. Where the projection has changed the mass of a layer, from Δp⁻ to Δp, at fixed masses of
-# water, the mass fractions have changed by qˣ (Δp⁻ / Δp - 1), and χ takes the content of that change,
-# as for any change of the water alone (§4, rule 3): `content` is 1 then, 0 when the mass fractions are kept.
-@kernel function _multiply_filtered_by_layer_density!(ρχ, grid, χ, θᵨ, θᵨ⁺, a, Λq, content, A, B, pˢ, pˢ⁻, g)
-    i, j, k = @index(Global, NTuple)
-    @inbounds begin
-        Δp = layer_pressure_thickness(i, j, k, A, B, pˢ)
-        Δp⁻ = (A[i, j, k] - A[i, j, k+1]) + (B[i, j, k] - B[i, j, k+1]) * pˢ⁻[i, 1]
-        δχ = (θᵨ⁺[i, k] - θᵨ[i, k]) / a[i, k] - content * Λq[i, k] * (Δp⁻ / Δp - 1)
-        ρχ[i, j, k] = (χ[i, k] + δχ) * Δp / (g * Δzᶜᶜᶜ(i, j, k, grid))
-    end
 end
 
 # The mass of a density carried by the dry air in every cell, and its ratio to the dry air of the cell
@@ -327,95 +275,6 @@ end
 
 # Whether the global mass M of a density (its cell masses in `m`) has one clear sign
 dominant_sign(M, m) = abs(M) ≥ compensated_sum(abs.(m)) / 2
-
-spectral_projection!(model, Δt) = spectral_projection!(model, Δt, model.dynamics.discretization.transform)
-
-# Field by field; the batched transform has its own method
-function spectral_projection!(model, Δt, transform)
-    op = model.dynamics.discretization
-    grid = model.grid
-    arch = grid.architecture
-    dynamics = model.dynamics
-    G = op.grid_scratch
-    S = op.spectral_scratch
-    c = op.coslat
-    g = model.thermodynamic_constants.gravitational_acceleration
-    A = dynamics.pressure_coefficient
-    B = dynamics.surface_pressure_coefficient
-    pˢ = dynamics.surface_pressure
-    ρθ = thermodynamic_density(model.formulation)
-    buoyancy = filters_buoyancy(model)
-
-    update_damping!(op, Δt)
-    d = op.damping
-
-    # Moist air: θᵨ of the new state in Πˣ, its tangent in Πʸ and the content of the water in Eʸ (free
-    # scratch until the next tendencies)
-    buoyancy && diagnose_filtered_buoyancy!(G.Πˣ, G.Πʸ, G.Eʸ, model)
-
-    # θ of the new state, with the layer density of the surface pressure before its projection
-    launch!(arch, grid, :xyz, _divide_by_layer_density!, grid_data(G.work), grid, ρθ, A, B, pˢ, g)
-
-    # Surface pressure. The dynamics leaves its part on the harmonics below the last degree
-    # (`grid_divergence!`) and does not touch the rest: the projection takes out what the column physics
-    # has put outside the truncation (`project_surface_pressure!`), and then the water and the tracers
-    # keep their masses per unit area.
-    mass_densities = projected_mass_densities(model)
-    dry_air_densities = projected_dry_air_densities(model)
-    water = projected_water_densities(model)
-    pˢ⁻ = view(grid_data(G.Fq), :, 1:1)
-    (isempty(mass_densities) && !buoyancy) || (pˢ⁻ .= surface(pˢ))
-    # G.U and G.V are free until the velocities: the cell masses of the global sums
-    m, r = grid_data(G.U), grid_data(G.V)
-    before = isempty(dry_air_densities) ? nothing : global_mass_fixer_before(grid, dry_air_densities, m, r, water, dynamics, g)
-    HydrostaticEquations.project_surface_pressure!(op, dynamics)
-    if isempty(dry_air_densities)
-        isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
-    else
-        # What the dry air carries first: it reads the water before the water is scaled
-        follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
-        keep_layer_masses!(grid, water, dynamics, pˢ⁻)
-        restore_global_masses!(m, r, grid, dry_air_densities, before, water, dynamics, g)
-    end
-
-    if buoyancy
-        # The density potential temperature, damped; the thermodynamic variable follows at fixed water,
-        # then its density with the projected surface pressure
-        to_spectral!(S.a, G.Πˣ, op)
-        S.a.data .*= d
-        truncate_last_degree!(S.a)
-        to_grid!(G.Eˣ, S.a, op)
-        content = convert(eltype(grid), !isempty(mass_densities))
-        launch!(arch, grid, :xyz, _multiply_filtered_by_layer_density!, ρθ, grid, grid_data(G.work),
-                grid_data(G.Πˣ), grid_data(G.Eˣ), grid_data(G.Πʸ), grid_data(G.Eʸ), content, A, B, pˢ, pˢ⁻, g)
-    else
-        # Potential temperature, damped, then its density with the projected surface pressure
-        to_spectral!(S.a, G.work, op)
-        S.a.data .*= d
-        truncate_last_degree!(S.a)
-        to_grid!(G.work, S.a, op)
-        launch!(arch, grid, :xyz, _multiply_by_layer_density!, ρθ, grid, grid_data(G.work), A, B, pˢ, g)
-    end
-
-    # Velocities, through the damped vorticity and divergence
-    u = columns(model.velocities.u)
-    v = columns(model.velocities.v)
-    grid_data(G.U) .= u ./ c
-    grid_data(G.V) .= v ./ c
-    to_spectral!(S.a, G.U, op)
-    to_spectral!(S.b, G.V, op)
-    curl!(S.c, S.a, S.b, op.transform; radius=op.radius)
-    divergence!(S.d, S.a, S.b, op.transform; radius=op.radius)
-    S.c.data .*= d
-    S.d.data .*= d
-    UV_from_vordiv!(S.a, S.b, S.c, S.d, op.transform; radius=op.radius)
-    to_grid!(G.U, S.a, op; unscale_coslat=true)
-    to_grid!(G.V, S.b, op; unscale_coslat=true)
-    u .= grid_data(G.U)
-    v .= grid_data(G.V)
-
-    return nothing
-end
 
 # The end of the step: the water that the stages have left negative is filled, then the projection
 function AtmosphereModels.implicit_dynamics_step!(dynamics::SpectralDynamics, model, Δt)

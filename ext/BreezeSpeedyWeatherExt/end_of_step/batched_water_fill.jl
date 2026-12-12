@@ -255,9 +255,9 @@ function water_fill_global_scalings(model)
     return isempty(counts) ? zeros(Int, length(water_densities(model))) : Int.(vec(Array(counts)))
 end
 
-# The scratch of the measured fill of `water_fill.jl` for the batched operator, which has no grid variables:
-# columns of the scratch of its transform, free between the last stage and the projection as its own are
-function water_fill_scratch(op::BatchedOperator)
+# The scratch of the measured fill of `water_fill.jl`: columns of the scratch of the transform, free between
+# the last stage and the projection
+function water_fill_scratch(op::SpectralHorizontalOperator)
     Nz = length(op.layer_thickness)
     (; grid, derivatives) = op.transform.scratch
     layers(a, n) = (; data = view(a, :, (n-1)*Nz+1:n*Nz))

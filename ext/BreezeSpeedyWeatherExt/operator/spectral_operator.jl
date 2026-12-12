@@ -2,12 +2,9 @@
 ##### The operator
 #####
 
-struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT, WF, IA}
-    transform :: T
-    grid_scratch :: SG          # NamedTuple of N × Nz grid variables, or nothing (`field_by_field_scratch`)
-    spectral_scratch :: SV      # NamedTuple of Nz-layer spectral variables, or nothing
-    spectral_surface :: S2      # one-layer spectral variable, for pˢ
-    grid_surface :: G2          # one-layer grid variable
+struct SpectralHorizontalOperator{T, G2, C, Z, DF, FT, WF, IA}
+    transform :: T              # `BatchedSpectralTransform`
+    grid_surface :: G2          # N × 1 scratch: the correction of the surface pressure of a stage
     coslat :: C                 # cos φ of each column, N × 1
     coriolis_parameter :: C     # f = 2Ω sin φ of each column, N × 1
     layer_thickness :: Z        # Δz of each layer in the grid's coordinate, 1 × Nz
@@ -27,18 +24,9 @@ Base.summary(::SpectralHorizontalOperator) = "SpectralHorizontalOperator"
 
 const ΩEarth = 7.292e-5
 
-# Internal benchmarking switch (not public API): :batched (default; `operator/batched_transform.jl`), or
-# SpeedyTransforms' own transforms, field by field: :fft or :matrix
-const SPECTRAL_TRANSFORM = Ref(:batched)
-
-function spectral_transform(spectral_grid, kind::Symbol, arch, grid)
-    kind === :batched && return BatchedSpectralTransform(arch, eltype(grid), grid.conformal_mapping,
-                                                         batched_transform_columns(size(grid, 3)); radius = grid.radius,
-                                                         for_spectral_grid = spectral_grid)
-    kind === :matrix && return SpeedyWeather.MatrixSpectralTransform(spectral_grid)
-    kind === :fft && return SpeedyTransforms.SpectralTransform(spectral_grid)
-    throw(ArgumentError("SPECTRAL_TRANSFORM must be :batched, :fft or :matrix, got :$kind"))
-end
+# The widest pass of the dynamics: the eight fields of the horizontal derivatives and the two components of
+# the flux of every transported density, and a surface field
+batched_transform_columns(Nz, nscalars = 0) = (8 + 2nscalars) * Nz + 1
 
 # The default of `hyperdiffusion_time_scale` (the docstring is with the function, in `HydrostaticEquations`)
 HydrostaticEquations.default_hyperdiffusion_time_scale(truncation) = 4 * 3600 * (63 / truncation)^1.5
@@ -58,13 +46,7 @@ function HydrostaticEquations.materialize_discretization(discretization::Spectra
     FT = eltype(grid)
     Nz = size(grid, 3)
     N = size(grid, 1)
-    spectral_grid = speedy_spectral_grid(arch, FT, grid.conformal_mapping, Nz)
-    transform = spectral_transform(spectral_grid, SPECTRAL_TRANSFORM[], arch, grid)
-
-    grid_variable(n = Nz) = zeros(spectral_grid.GridVariable3D, spectral_grid.grid, n)
-    spectral_variable(n = Nz) = zeros(spectral_grid.SpectralVariable3D, spectral_grid.spectrum, n)
-
-    grid_scratch, spectral_scratch = field_by_field_scratch(transform, grid_variable, spectral_variable)
+    transform = BatchedSpectralTransform(arch, FT, grid.conformal_mapping, batched_transform_columns(Nz); radius = grid.radius)
 
     cpu_grid = on_architecture(CPU(), grid)
     φ = [cpu_grid.φᶜᶜᵃ[i, 1] for i in 1:N, _ in 1:1]
@@ -72,28 +54,16 @@ function HydrostaticEquations.materialize_discretization(discretization::Spectra
     f = on_architecture(arch, FT.(2ΩEarth .* sind.(φ)))
     Δz = on_architecture(arch, FT[Δzᶜᶜᶜ(1, 1, k, cpu_grid) for _ in 1:1, k in 1:Nz])
 
-    spectral_surface = spectral_variable(1)
-    nlm = size(spectral_surface.data, 1)
-    damping = on_architecture(arch, ones(FT, nlm, 1))
+    damping = on_architecture(arch, ones(FT, transform.nharmonics, 1))
 
-    return SpectralHorizontalOperator(transform, grid_scratch, spectral_scratch, spectral_surface, grid_variable(1),
+    return SpectralHorizontalOperator(transform, on_architecture(arch, zeros(FT, N, 1)),
                                       coslat, f, Δz, damping, convert(FT, grid.radius),
                                       convert(FT, something(discretization.hyperdiffusion_time_scale,
                                                             HydrostaticEquations.default_hyperdiffusion_time_scale(grid.conformal_mapping.truncation))),
                                       discretization.hyperdiffusion_order,
-                                      Ref(zero(FT)), spectral_grid.spectrum.lmax,
+                                      Ref(zero(FT)), transform.lmax,
                                       WaterFill(arch, speedy_spectral_grid(CPU(), Float64, grid.conformal_mapping, Nz).grid),
                                       ImplicitVerticalAdvection(arch, FT, N, Nz))
-end
-
-# The scratch of the dynamics that transforms field by field: N × Nz grid variables and spectral variables of
-# Nz layers. A transform with its own scratch has a method that builds none.
-function field_by_field_scratch(transform, grid_variable, spectral_variable)
-    grid_names = (:U, :V, :ζ, :D, :Fθ, :Fq, :Eˣ, :Eʸ, :Πˣ, :Πʸ, :work)
-    spectral_names = (:a, :b, :c, :d)
-    grid_scratch = NamedTuple{grid_names}(Tuple(grid_variable() for _ in grid_names))
-    spectral_scratch = NamedTuple{spectral_names}(Tuple(spectral_variable() for _ in spectral_names))
-    return grid_scratch, spectral_scratch
 end
 
 # `M` is the moisture of the dynamics: `Nothing` for dry air, `HydrostaticMoisture` with a microphysics scheme

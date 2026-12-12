@@ -255,9 +255,6 @@ end
     column_has_implicit_flux(i, grid, W̄) && implicit_column_steps!(fields, i, j, grid, W̄, γ, d, A, B, pˢ, g, Δt)
 end
 
-# Two N × Nz arrays of scratch for the solve (the batched transform has a method)
-implicit_advection_scratch(op) = (grid_data(op.grid_scratch.U), grid_data(op.grid_scratch.V))
-
 # After the third stage, once the surface pressure and the velocities of the stage are set: the
 # velocities in place, and the increments `ΔY` of the scalars `names`, in the units of the stages
 function step_implicit_vertical_advection!(ΔY, U⁰, fast, op, model, names, Δt)

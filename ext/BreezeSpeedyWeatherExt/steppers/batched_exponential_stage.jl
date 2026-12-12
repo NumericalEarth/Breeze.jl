@@ -1,8 +1,8 @@
 #####
 ##### A stage of MIS3C-exponential with the batched transform
 #####
-##### The arithmetic of `modal_tendencies!`, `modal_stage!`, the recombination of the stage and its
-##### corrections (`add_flux_form_corrections!`, or `add_spectral_corrections!` of the reference), with all
+##### The gravity-wave tendencies of the stage in modal space, the exact modal solve, the recombination of
+##### the stage and its corrections (in flux form, or with the column operators of the reference), with all
 ##### the fields of a pass in one analysis and one synthesis, and the modal solve, the vertical-mode
 ##### products and the recombination each in one kernel. The thermodynamic density and the densities of
 ##### water take their flux-form corrections in the same passes and in the same kernel.
@@ -59,7 +59,7 @@ gravity_wave_fields(fields, ρχ_name) = (; u = fields.u, v = fields.v, ρχ = f
 end
 
 # One thread per harmonic and vertical mode: the modal tendencies ĝδ and ĝP of the stage from the
-# coefficients S of the packed tendencies, and the exact solve of the stage (`modal_stage!`). Writes
+# coefficients S of the packed tendencies, and the exact solve of the stage. Writes
 # the modal state (x, y) of the stage and the modal corrections xᶜ and X̃.
 @kernel inbounds = true function _modal_stage!(xᵢ, yᵢ, gδᵢ, gPᵢ, xᶜ, X̃, S, previous, tables, c_l, λ, E⁻ᵀ, E⁻¹H̃ᵀ, E⁻¹b̃,
                                                G, coefficients, nharmonics, Nz, radius⁻¹)
@@ -142,7 +142,7 @@ end
 end
 
 #####
-##### The corrections in flux form (`add_flux_form_corrections!`)
+##### The corrections in flux form
 #####
 
 @inline frozen_layer_mass(i, k, grid, ρ⁰, Δz) = @inbounds ρ⁰[i, k] * Δz[1, k]
@@ -278,7 +278,7 @@ end
 end
 
 #####
-##### The corrections with the column operators of the reference (`add_spectral_corrections!`)
+##### The corrections with the column operators of the reference
 #####
 
 # The increments of the stage of u, v and ρχ: the multirate recombination on the grid plus the
@@ -346,11 +346,10 @@ function stage_coefficients(tableau, i, Δt, FT)
               d = convert(FT, d[i]), τ = convert(FT, d[i] * Δt), Δt = convert(FT, Δt))
 end
 
-# The batched stage keeps two modal arrays of the scratch of a stage, and has the modal matrices real
-modal_scratch_names(::BatchedSpectralTransform) = (:fG, :X)
-batched_modal_matrices(::BatchedSpectralTransform, matrices) = matrices
-
-function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i, Δt, prognostic, names, scalar_names)
+# Stage i of the step: the gravity-wave tendencies of the stage, the exact modal solve, the multirate
+# recombination and its corrections, and in the last stage the implicit part of the vertical advection
+function exponential_stage!(model, ts, fast, op, i, Δt, prognostic, names, scalar_names)
+    T = op.transform
     grid = model.grid
     arch = grid.architecture
     FT = eltype(grid)
@@ -375,7 +374,7 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
     wave_names = (:u, :v, :pˢ, ρχ_name)
     other_names = filter(name -> name ∉ wave_names && name ∉ flux_names, names)
 
-    # The tendencies of the fields that the transforms of the stage do not take, as in the field-by-field stage
+    # The tendencies of the fields that the transforms of the stage do not take
     plain_names = filter(name -> name ∉ wave_names, names)
     for name in plain_names
         copy_parent!(Gᵢ[name], ts.Gⁿ[name])
@@ -471,7 +470,7 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
         synthesis!(δpˢ, T.scratch.spectral, T, arch, 1)
 
         launch!(arch, grid, :xy, _apply_surface_pressure_correction!, ΔYᵢ.pˢ, prognostic.pˢ, U⁰.pˢ,
-                stage_tendencies(:pˢ), previous_increments(:pˢ), grid_data(op.grid_surface), δpˢ, b, a)
+                stage_tendencies(:pˢ), previous_increments(:pˢ), op.grid_surface, δpˢ, b, a)
     end
 
     # The scalars of a pressure-level grid take their density from their mass per unit area at the
@@ -492,7 +491,8 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
     end
     flux_form || add_water_corrections!(ΔYᵢ, U⁰, fast, op, model, carried_names)
 
-    # The modal pressure of the stage, from the increments it has made (see the field-by-field stage):
+    # The modal pressure of the stage, from the increments it has made: their scalars are those of the frozen
+    # state, not of the reference that the modal solve advanced;
     # in moist air that of the buoyancy, from the increments of every density of water
     if flux_form && FAST_RESYNC[] && i < 3
         resync = view(T.scratch.derivatives, :, 2Nz+1:3Nz+1)
