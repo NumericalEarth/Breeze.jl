@@ -94,6 +94,9 @@ function update_radiation_at_end_of_step!(model, callbacks=[])
     return nothing
 end
 
+# `due` is decided by the caller and passed in so that these can dispatch on its type: under
+# Reactant it is a traced `Bool`, which cannot drive a Julia `if`/`&&`, and `BreezeReactantExt`
+# extends both for `due::TracedRNumber{Bool}` with a traced conditional.
 function conditionally_update_radiation!(due::Bool, rtm, model)
     if due
         solve_scheduled_radiation!(rtm, model)
