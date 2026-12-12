@@ -141,7 +141,7 @@ for arch in arches
             @test Array(interior(ρu′)) == ρu_explicit
             @test Array(interior(ρv′)) == ρv_explicit
 
-            enforce_wall_impenetrability!(substepper, model, grid, arch)
+            enforce_wall_impenetrability!(substepper, model)
             ρu_values = Array(interior(ρu′))
             ρv_values = Array(interior(ρv′))
             @test all(iszero, ρu_values[[1, end], :, :])

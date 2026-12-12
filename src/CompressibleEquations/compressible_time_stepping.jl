@@ -53,9 +53,9 @@ function AtmosphereModels.compute_total_density!(model::CompressibleModel)
     grid = model.grid
     arch = grid.architecture
     ρ = model.dynamics.total_density
-    launch!(arch, grid, :xyz, _compute_total_density!,
-            ρ, grid, model.dynamics.dry_density, model.microphysics,
-            model.moisture_density, model.microphysical_fields)
+    @apply_regionally launch!(arch, grid, :xyz, _compute_total_density!,
+                              ρ, grid, model.dynamics.dry_density, model.microphysics,
+                              model.moisture_density, model.microphysical_fields)
     fill_halo_regions!(ρ)
     return nothing
 end
@@ -84,12 +84,17 @@ end
 # stencil that reaches into the halo (terrain slope corrections) reads the ratio of the same
 # halo densities it would compute in place.
 function compute_dry_mass_fraction!(model)
-    grid = model.grid
-    arch = grid.architecture
     dynamics = model.dynamics
     qᵈ = dynamics.dry_mass_fraction
-    launch!(arch, grid, face_with_halo_kernel_parameters(grid), _compute_dry_mass_fraction!,
-            qᵈ.x, qᵈ.y, qᵈ.z, grid, dynamics.dry_density, dynamics.total_density)
+    # Per region on a multi-region grid, like the other diagnostic kernels of `update_state!`
+    @apply_regionally launch_dry_mass_fraction!(model.grid, qᵈ.x, qᵈ.y, qᵈ.z,
+                                                dynamics.dry_density, dynamics.total_density)
+    return nothing
+end
+
+function launch_dry_mass_fraction!(grid, qᵈˣ, qᵈʸ, qᵈᶻ, ρᵈ, ρ)
+    launch!(grid.architecture, grid, face_with_halo_kernel_parameters(grid), _compute_dry_mass_fraction!,
+            qᵈˣ, qᵈʸ, qᵈᶻ, grid, ρᵈ, ρ)
     return nothing
 end
 
@@ -203,9 +208,9 @@ function reconcile_densities!(::Val{:total_density}, model, specific_moisture_gi
     ρᵈ = model.dynamics.dry_density
     ρ  = model.dynamics.total_density
 
-    launch!(arch, grid, :xyz, _split_total_into_dry!,
-            ρ, ρᵈ, model.microphysics, model.moisture_density,
-            model.microphysical_fields, total_moisture_given)
+    @apply_regionally launch!(arch, grid, :xyz, _split_total_into_dry!,
+                              ρ, ρᵈ, model.microphysics, model.moisture_density,
+                              model.microphysical_fields, total_moisture_given)
 
     fill_halo_regions!(ρ)
     fill_halo_regions!(ρᵈ)
@@ -221,12 +226,12 @@ function reconcile_densities!(::Val{:dry_density}, model, specific_moisture_give
     qᵛᵉ = specific_prognostic_moisture(model)
     fields = density_reconciliation_fields(model, specific_microphysical_names)
 
-    launch!(arch, grid, :xyz, _dry_to_total!,
-            ρ, ρᵈ, qᵛᵉ, model.moisture_density,
-            specific_moisture_given, total_moisture_given,
-            fields.specific_microphysical_fields,
-            fields.specific_condensate_fields,
-            fields.preserved_condensate_density_fields)
+    @apply_regionally launch!(arch, grid, :xyz, _dry_to_total!,
+                              ρ, ρᵈ, qᵛᵉ, model.moisture_density,
+                              specific_moisture_given, total_moisture_given,
+                              fields.specific_microphysical_fields,
+                              fields.specific_condensate_fields,
+                              fields.preserved_condensate_density_fields)
 
     fill_halo_regions!(ρ)
     fill_halo_regions!(ρᵈ)
@@ -253,12 +258,12 @@ function AtmosphereModels.establish_relative_humidity_densities!(model::Compress
 
     fields = density_reconciliation_fields(model, specific_microphysical_names)
 
-    launch!(arch, grid, :xyz, _establish_relative_humidity_densities!,
-            ρ, ρᵈ, qᵛᵉ, model.moisture_density,
-            fields.specific_microphysical_fields,
-            fields.specific_condensate_fields,
-            fields.preserved_condensate_density_fields,
-            total_density_given)
+    @apply_regionally launch!(arch, grid, :xyz, _establish_relative_humidity_densities!,
+                              ρ, ρᵈ, qᵛᵉ, model.moisture_density,
+                              fields.specific_microphysical_fields,
+                              fields.specific_condensate_fields,
+                              fields.preserved_condensate_density_fields,
+                              total_density_given)
 
     fill_halo_regions!(ρ)
     fill_halo_regions!(ρᵈ)
@@ -424,26 +429,26 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::Compressi
     arch = grid.architecture
     dynamics = model.dynamics
 
-    # Ensure halos are filled (may have been async from update_state!)
+    # Ensure halos are filled
     # These fields are needed for pressure computation via equation of state
     fill_halo_regions!(dynamics.dry_density)
     fill_halo_regions!(prognostic_fields(model.formulation))
 
     compute_dry_mass_fraction!(model)
 
-    launch!(arch, grid, :xyz,
-            _compute_temperature_and_pressure!,
-            model.temperature,
-            dynamics.pressure,
-            dynamics.dry_density,
-            dynamics.total_density,
-            model.formulation,
-            dynamics,
-            specific_prognostic_moisture(model),
-            grid,
-            model.microphysics,
-            model.microphysical_fields,
-            model.thermodynamic_constants)
+    @apply_regionally launch!(arch, grid, :xyz,
+                              _compute_temperature_and_pressure!,
+                              model.temperature,
+                              dynamics.pressure,
+                              dynamics.dry_density,
+                              dynamics.total_density,
+                              model.formulation,
+                              dynamics,
+                              specific_prognostic_moisture(model),
+                              grid,
+                              model.microphysics,
+                              model.microphysical_fields,
+                              model.thermodynamic_constants)
 
     fill_halo_regions!(model.temperature)
     fill_halo_regions!(dynamics.pressure)

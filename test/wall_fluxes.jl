@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Adapt: Adapt
-using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux, BulkVaporFlux, FilteredSurfaceVelocities, PolynomialCoefficient,
+using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux, EnergyFluxBoundaryCondition, BulkVaporFlux, FilteredSurfaceVelocities, PolynomialCoefficient,
                                  BulkDragFunction, BulkSensibleHeatFluxFunction, BulkVaporFluxFunction,
                                  near_wall_indices, outward_flux_sign, wall_distance, wall_height,
                                  tangential_speed², bulk_coefficient, neutral_coefficient_10m,
@@ -179,6 +179,22 @@ wall_pressure(model, side, i, j, k, direction=nothing) =
             field = getproperty(model.momentum, name)
             @test qᵈ ≈ 1 - qᵗ
             @test evaluate_bc(model, field, side, probe...) ≈ expected rtol=10 * eps(FT)
+        end
+
+        # The sensible heat flux is a θ flux per unit mixture mass landing on ρθ = ρᵈ θ, so it
+        # carries the same near-wall qᵈ.
+        clock, fields, dynamics_fields = boundary_condition_args(model)
+        for side in sides
+            i, j, k = near_wall_cell(side, probe..., Nx, Ny, Nz)
+            qᵈ = @allowscalar model.dynamics.dry_density[i, j, k] / model.dynamics.total_density[i, j, k]
+            bc = wall_bc(prognostic_fields(model).ρθ, side)
+            pˢ = wall_pressure(model, side, i, j, k)
+            ρˢ = surface_density(pˢ, Tˢ[side], constants)
+            qᵛ = @allowscalar fields.qᵛ[i, j, k]
+            θ₀ = potential_temperature_from_temperature(Tˢ[side], pˢ, bc.condition.standard_pressure, constants, qᵛ)
+            θ = @allowscalar fields.θ[i, j, k]
+            expected = outward_sign(side) * qᵈ * ρˢ * C * tangential_speed[side] * (θ - θ₀)
+            @test evaluate_bc(model, prognostic_fields(model).ρθ, side, probe...) ≈ expected rtol=100 * eps(FT)
         end
     end
 
@@ -494,7 +510,10 @@ end
         Oceananigans.initialize!(model)
         pˢ = wall_pressure(model, :bottom, 1, 1, 1)
         Δϕ = sampled_difference(zero(FT), zero(FT), pˢ)
-        expected = -surface_density(pˢ, T₀, constants) * C * Δϕ
+        # On the compressible core the flux lands on ρᵈ ϕ and carries the near-wall qᵈ = ρᵈ / ρ
+        near_wall_qᵈ() = isnothing(dynamics) ? one(FT) :
+            @allowscalar model.dynamics.dry_density[1, 1, 1] / model.dynamics.total_density[1, 1, 1]
+        expected = -near_wall_qᵈ() * surface_density(pˢ, T₀, constants) * C * Δϕ
         @test evaluate_bc(model, energy_field, :bottom, 1, 1, 1) ≈ expected atol=tolerance
 
         # At fixed pressure the first humidity change leaves the heat flux zero and
@@ -510,7 +529,7 @@ end
             current_difference = sampled_difference(FT(0.005), deficit, pressure)
             fraction = filtered ? FT(2) / FT(12) : one(FT)
             Δϕ = (1 - fraction) * Δϕ + fraction * current_difference
-            expected = -surface_density(pressure, T₀, constants) * C * Δϕ
+            expected = -near_wall_qᵈ() * surface_density(pressure, T₀, constants) * C * Δϕ
             @test evaluate_bc(model, energy_field, :bottom, 1, 1, 1) ≈ expected atol=tolerance
         end
     end
@@ -615,4 +634,47 @@ end
     fraction = Δt / (Δt + τ)
     expected = ρ₀ * C * (wall_humidity(time) - qᵛ) * fraction
     @test evaluate_bc(model, moisture_field, :bottom, 1, 1, 1) ≈ expected rtol=100eps(FT)
+end
+
+# A bulk sensible heat flux and an `EnergyFluxBoundaryCondition` given the same enthalpy flux must
+# put the same flux on ρθ = ρᵈ θ. On moist compressible air both carry qᵈ = ρᵈ / ρ = 1 - qᵗ.
+@testset "Bulk sensible heat matches the equivalent energy flux on moist compressible air [$FT]" for FT in test_float_types()
+    grid = RectilinearGrid(default_arch, FT; size=4, z=(0, 100), topology=(Flat, Flat, Bounded))
+    C, T₀, u, qᵗ = FT(2e-3), FT(295), FT(5), FT(0.02)
+    dynamics = CompressibleDynamics(ExplicitTimeStepping())
+
+    heat = BulkSensibleHeatFlux(coefficient=C, surface_temperature=T₀)
+    bulk_model = AtmosphereModel(grid; dynamics, boundary_conditions=(ρθ=FieldBoundaryConditions(bottom=heat),))
+    set!(bulk_model; θ=FT(290), ρ=FT(1.1), qᵗ, u)
+
+    constants = bulk_model.thermodynamic_constants
+    ρθ = prognostic_fields(bulk_model).ρθ
+    bf = ρθ.boundary_conditions.bottom.condition
+    pˢᵗ = bf.standard_pressure
+    clock, fields, dynamics_fields = boundary_condition_args(bulk_model)
+    pˢ = wall_pressure(bulk_model, :bottom, 1, 1, 1)
+    ρˢ = surface_density(pˢ, T₀, constants)
+    qᵛ = @allowscalar fields.qᵛ[1, 1, 1]
+    θ = @allowscalar fields.θ[1, 1, 1]
+    θ₀ = potential_temperature_from_temperature(T₀, pˢ, pˢᵗ, constants, qᵛ)
+
+    # θ flux per unit mixture mass from the bulk formula, and the enthalpy flux it carries
+    Jᵐ = -ρˢ * C * u * (θ - θ₀)
+    q = MoistureMassFractions(qᵛ)
+    ĉᵖ = vapor_equivalent_heat_capacity(q, constants)
+    p = @allowscalar bulk_model.dynamics.pressure[1, 1, 1]
+    Π = (p / pˢᵗ)^(vapor_equivalent_gas_constant(q, constants) / ĉᵖ)
+    𝒬ᵀ = Jᵐ * ĉᵖ * Π
+
+    energy_model = AtmosphereModel(grid; dynamics,
+                                   boundary_conditions=(ρθ=FieldBoundaryConditions(bottom=EnergyFluxBoundaryCondition(𝒬ᵀ)),))
+    set!(energy_model; θ=FT(290), ρ=FT(1.1), qᵗ, u)
+
+    qᵈ = @allowscalar bulk_model.dynamics.dry_density[1, 1, 1] / bulk_model.dynamics.total_density[1, 1, 1]
+    J_bulk = evaluate_bc(bulk_model, ρθ, :bottom, 1, 1, 1)
+    J_energy = evaluate_bc(energy_model, prognostic_fields(energy_model).ρθ, :bottom, 1, 1, 1)
+
+    @test qᵈ ≈ 1 - qᵗ
+    @test J_bulk ≈ qᵈ * Jᵐ rtol=100 * eps(FT)
+    @test J_bulk ≈ J_energy rtol=100 * eps(FT)
 end
