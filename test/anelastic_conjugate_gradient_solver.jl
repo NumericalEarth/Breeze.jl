@@ -34,7 +34,7 @@ end
 
 # ρU / Δx ≈ 23 kg m⁻³ s⁻¹; the Fourier–tridiagonal solve alone leaves about 0.4 next to the body
 @testset "AnelasticConjugateGradientSolver on an ImmersedBoundaryGrid" begin
-    @test near_body_divergence(nothing) < 1e-5
+    @test near_body_divergence(DefaultPressureSolver()) < 1e-5
     @test near_body_divergence(AnelasticConjugateGradientSolver(reltol=1e-10, abstol=1e-12)) < 1e-6
 end
 
@@ -44,6 +44,9 @@ end
     reference_state = ReferenceState(grid, ThermodynamicConstants(), base_pressure=101325, potential_temperature=300)
     dynamics = AnelasticDynamics(reference_state; pressure_solver=AnelasticConjugateGradientSolver(reltol=1e-10))
     model = AtmosphereModel(grid; dynamics)
+    # The settings are replaced by Oceananigans' conjugate-gradient Poisson solver, held by the dynamics
+    @test model.pressure_solver isa Oceananigans.Solvers.ConjugateGradientPoissonSolver
+    @test model.dynamics.pressure_solver === model.pressure_solver
     set!(model; θ=300, u=(x, y, z) -> 10 + sin(π * x / 8))
     time_step!(model, 0.01)
     div = Field(KernelFunctionOperation{Center, Center, Center}(divᶜᶜᶜ, grid, model.momentum...))

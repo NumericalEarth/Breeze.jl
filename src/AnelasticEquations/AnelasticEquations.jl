@@ -16,6 +16,7 @@ module AnelasticEquations
 export
     AnelasticDynamics,
     AnelasticConjugateGradientSolver,
+    DefaultPressureSolver,
     AnelasticModel,
     solve_for_anelastic_pressure!
 
@@ -35,7 +36,8 @@ using Oceananigans.MultiRegion: MultiRegionGrids
 using Oceananigans.Operators: Δzᵃᵃᶜ, Δzᵃᵃᶠ, divᶜᶜᶜ, Δzᶜᶜᶜ, ℑzᵃᵃᶠ, ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, ∂zᶜᶜᶠ,
                               Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, Vᶜᶜᶜ, V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ
 using Oceananigans.Solvers: Solvers, solve!, FourierTridiagonalPoissonSolver, AbstractHomogeneousNeumannFormulation,
-                            ConjugateGradientSolver, ZeroMeanGaugeCondition, VolumeInverseNorm, poisson_eigenvalues
+                            ConjugateGradientSolver, ConjugateGradientPoissonSolver, ZeroMeanGaugeCondition, VolumeInverseNorm,
+                            poisson_eigenvalues
 using Oceananigans.Utils: prettysummary, launch!
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, dynamics_pressure, fixed_pressure_state_density,

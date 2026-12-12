@@ -16,6 +16,7 @@ export
     surface_density,
     AnelasticDynamics,
     AnelasticConjugateGradientSolver,
+    DefaultPressureSolver,
     AnelasticModel,
     CompressibleDynamics,
     CompressibleModel,
@@ -300,7 +301,7 @@ using .TerrainFollowingDiscretization
 
 # Dynamics modules (included after AtmosphereModels so they can dispatch on AtmosphereModel)
 include("AnelasticEquations/AnelasticEquations.jl")
-using .AnelasticEquations: AnelasticDynamics, AnelasticConjugateGradientSolver, AnelasticModel
+using .AnelasticEquations: AnelasticDynamics, AnelasticConjugateGradientSolver, DefaultPressureSolver, AnelasticModel
 
 include("CompressibleEquations/CompressibleEquations.jl")
 using .CompressibleEquations: CompressibleDynamics, CompressibleModel, AcousticSubstepper,

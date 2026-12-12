@@ -12,40 +12,33 @@
 ##### anelastic solve on the underlying grid. φ = αᵣp′ is the kinematic pressure that
 ##### `make_pressure_correction!` applies as ρu -= Δt ρᵣ ∇φ.
 #####
-##### TODO: Oceananigans' ConjugateGradientPoissonSolver hard-codes the constant-coefficient
-##### Laplacian; a variable-coefficient operator hook there would let Breeze reuse its fused kernels.
+##### The solver is Oceananigans' `ConjugateGradientPoissonSolver` with the anelastic operator as its
+##### linear operation; the operator's type identifies it as the anelastic solver. (Oceananigans' fused
+##### kernels assume the constant-coefficient Laplacian, so it takes the generic iteration.)
 #####
 
-struct AnelasticConjugateGradientSolver{T, I}
+struct AnelasticConjugateGradientSolver{FT, T, I}
     reltol :: T
     abstol :: T
     maxiter :: I
+    AnelasticConjugateGradientSolver{FT}(reltol::T, abstol::T, maxiter::I) where {FT, T, I} = new{FT, T, I}(reltol, abstol, maxiter)
 end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Skeleton for a conjugate-gradient anelastic pressure solve, preconditioned by the
-Fourier–tridiagonal solve. It is the default on an `ImmersedBoundaryGrid` and can be passed on any
-grid as `AnelasticDynamics(reference_state; pressure_solver=...)`.
-`reltol` and `abstol` apply to the volume-normalized residual; `maxiter` caps the iterations per solve.
+Settings for the conjugate-gradient anelastic pressure solve, preconditioned by the
+Fourier–tridiagonal solve, which replace this object when the model is built. It is what
+[`DefaultPressureSolver`](@ref) becomes on an `ImmersedBoundaryGrid`, and can be passed on any
+grid as `AnelasticDynamics(reference_state; pressure_solver=...)`. `reltol` and `abstol` apply to
+the volume-normalized residual; `maxiter` caps the iterations per solve; `float_type` is that of
+the Fourier–tridiagonal preconditioner (see [`DefaultPressureSolver`](@ref)).
 """
-AnelasticConjugateGradientSolver(; reltol=1e-8, abstol=1e-10, maxiter=100) =
-    AnelasticConjugateGradientSolver(promote(reltol, abstol)..., maxiter)
+AnelasticConjugateGradientSolver(; reltol=1e-8, abstol=1e-10, maxiter=100, float_type=Float64) =
+    AnelasticConjugateGradientSolver{float_type}(promote(reltol, abstol)..., maxiter)
 
-Base.summary(s::AnelasticConjugateGradientSolver) =
-    string("AnelasticConjugateGradientSolver(reltol=", s.reltol, ", maxiter=", s.maxiter, ")")
-
-struct ConjugateGradientAnelasticPressureSolver{G, R, S, P, D}
-    grid :: G
-    right_hand_side :: R
-    conjugate_gradient_solver :: S
-    preconditioner :: P
-    reference_density :: D
-end
-
-Architectures.architecture(solver::ConjugateGradientAnelasticPressureSolver) = architecture(solver.grid)
-Base.summary(::ConjugateGradientAnelasticPressureSolver) = "ConjugateGradientAnelasticPressureSolver"
+Base.summary(s::AnelasticConjugateGradientSolver{FT}) where FT =
+    string("AnelasticConjugateGradientSolver(reltol=", s.reltol, ", maxiter=", s.maxiter, ", float_type=", FT, ")")
 
 #####
 ##### Operator: V ∇·(ρᵣ ∇φ)
@@ -72,13 +65,22 @@ Base.summary(::ConjugateGradientAnelasticPressureSolver) = "ConjugateGradientAne
     @inbounds Aφ[i, j, k] = active * anelastic_V_divergence_of_gradient(i, j, k, grid, ρᵣ, φ)
 end
 
-# Signature required by Oceananigans' ConjugateGradientSolver: linear_operation!(Ax, x, args...)
-function anelastic_operator!(Aφ, φ, ρᵣ)
+# The linear operation of Oceananigans' ConjugateGradientSolver, called as linear_operation!(Aφ, φ)
+struct AnelasticOperator{R}
+    reference_density :: R
+end
+
+function (operator::AnelasticOperator)(Aφ, φ)
     grid = φ.grid
     fill_halo_regions!(φ)
-    launch!(architecture(grid), grid, :xyz, _anelastic_operator!, Aφ, grid, ρᵣ, φ)
+    launch!(architecture(grid), grid, :xyz, _anelastic_operator!, Aφ, grid, operator.reference_density, φ)
     return nothing
 end
+
+Base.summary(::AnelasticOperator) = "AnelasticOperator"
+
+const AnelasticConjugateGradientPoissonSolver =
+    ConjugateGradientPoissonSolver{<:Any, <:Any, <:ConjugateGradientSolver{<:Any, <:Any, <:AnelasticOperator}}
 
 #####
 ##### Preconditioner: the Fourier–tridiagonal anelastic solve on the underlying grid
@@ -111,13 +113,13 @@ end
 ##### Construction and solve
 #####
 
-function materialize_pressure_solver(method::AnelasticConjugateGradientSolver, dynamics, grid)
-    ρᵣ = dynamics.reference_state.density
-    fourier_solver = anelastic_pressure_solver(dynamics.pressure_solver_float_type, pressure_solver_grid(grid), ρᵣ)
+function materialize_pressure_solver(method::AnelasticConjugateGradientSolver{FT}, reference_state, grid) where FT
+    ρᵣ = reference_state.density
+    fourier_solver = anelastic_pressure_solver(FT, pressure_solver_grid(grid), ρᵣ)
     preconditioner = AnelasticFourierPreconditioner(fourier_solver)
     rhs = CenterField(grid)
 
-    conjugate_gradient_solver = ConjugateGradientSolver(anelastic_operator!;
+    conjugate_gradient_solver = ConjugateGradientSolver(AnelasticOperator(ρᵣ);
                                                         template_field = rhs,
                                                         reltol = method.reltol,
                                                         abstol = method.abstol,
@@ -126,11 +128,11 @@ function materialize_pressure_solver(method::AnelasticConjugateGradientSolver, d
                                                         enforce_gauge_condition! = ZeroMeanGaugeCondition(grid),
                                                         residual_norm = VolumeInverseNorm(grid))
 
-    return ConjugateGradientAnelasticPressureSolver(grid, rhs, conjugate_gradient_solver, preconditioner, ρᵣ)
+    return ConjugateGradientPoissonSolver(grid, rhs, conjugate_gradient_solver)
 end
 
-AtmosphereModels.update_pressure_solver!(solver::ConjugateGradientAnelasticPressureSolver, dynamics::AnelasticDynamics) =
-    AtmosphereModels.update_pressure_solver!(solver.preconditioner.fourier_solver, dynamics)
+AtmosphereModels.update_pressure_solver!(solver::AnelasticConjugateGradientPoissonSolver, dynamics::AnelasticDynamics) =
+    AtmosphereModels.update_pressure_solver!(solver.conjugate_gradient_solver.preconditioner.fourier_solver, dynamics)
 
 @kernel function _volume_weighted_anelastic_source!(rhs, grid, ρŨ, Δt)
     i, j, k = @index(Global, NTuple)
@@ -139,12 +141,12 @@ AtmosphereModels.update_pressure_solver!(solver::ConjugateGradientAnelasticPress
     @inbounds rhs[i, j, k] = active * Vᶜᶜᶜ(i, j, k, grid) * divᶜᶜᶜ(i, j, k, grid, ρu, ρv, ρw) / Δt
 end
 
-function solve_for_anelastic_pressure!(φ, solver::ConjugateGradientAnelasticPressureSolver, ρŨ, Δt)
+function solve_for_anelastic_pressure!(φ, solver::AnelasticConjugateGradientPoissonSolver, ρŨ, Δt)
     grid = solver.grid
     arch = architecture(grid)
     kernel_Δt = kernel_time_step(arch, grid, Δt)
     launch!(arch, grid, :xyz, _volume_weighted_anelastic_source!, solver.right_hand_side, grid, ρŨ, kernel_Δt)
     # Warm-started from the previous pressure φ
-    solve!(φ, solver.conjugate_gradient_solver, solver.right_hand_side, solver.reference_density)
+    solve!(φ, solver.conjugate_gradient_solver, solver.right_hand_side)
     return φ
 end
