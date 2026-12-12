@@ -65,12 +65,20 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
 
     # Refresh per-scheme advection state — the adaptive-implicit split time step and any
     # bounds-preserving limiter — before the tendencies that consume it.
-    @apply_regionally update_advection!(model.advection, model)
+    update_advection_state!(model, compute_tendencies)
 
     compute_tendencies && compute_tendencies!(model, callbacks)
 
     @apply_regionally tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
 
+    return nothing
+end
+
+# The advection state is refreshed in every `update_state!`, whether or not tendencies follow,
+# because the vertically-implicit solves of the next stage read it too. A model whose advection
+# state only the tendencies read may skip the refresh when none are computed.
+function update_advection_state!(model, compute_tendencies)
+    @apply_regionally update_advection!(model.advection, model)
     return nothing
 end
 
@@ -367,6 +375,35 @@ function compute_extended_closure_fields!(closure_fields::Tuple, closures::Tuple
 end
 
 function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
+    launch_auxiliary_thermodynamic_variables!(model)
+    fill_auxiliary_thermodynamic_halos!(model)
+    return nothing
+end
+
+# The halos of the auxiliary thermodynamic variables. A model that fills the ones its kernels
+# read together with other halos, later in `update_state!`, extends this to do nothing.
+function fill_auxiliary_thermodynamic_halos!(model)
+    fill_halo_regions!(model.temperature)
+    fill_halo_regions!(model.microphysical_fields, boundary_condition_args(model)...)
+    fill_halo_regions!(model.formulation)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Diagnose the total density, temperature and moisture partition of `model` in its own cells, without
+filling halos, computing velocities, closures, forcings or tendencies. For column physics that reads
+nothing beyond its own column between two of its substeps; a full `update_state!` must follow
+before the state is used by anything else.
+"""
+function compute_column_thermodynamic_state!(model::AtmosphereModel)
+    compute_total_density!(model)
+    launch_auxiliary_thermodynamic_variables!(model)
+    return nothing
+end
+
+function launch_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
     grid = model.grid
     arch = grid.architecture
 
@@ -381,10 +418,6 @@ function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
                               model.microphysics,
                               model.microphysical_fields,
                               model.moisture_density)
-
-    fill_halo_regions!(model.temperature)
-    fill_halo_regions!(model.microphysical_fields, boundary_condition_args(model)...)
-    fill_halo_regions!(model.formulation)
 
     return nothing
 end
@@ -407,6 +440,24 @@ end
                                                              microphysical_fields,
                                                              moisture_density)
     i, j, k = @index(Global, NTuple)
+
+    compute_cell_thermodynamic_variables!(i, j, k, grid, temperature, specific_prognostic_moisture,
+                                          formulation, dynamics, constants, microphysics,
+                                          microphysical_fields, moisture_density)
+end
+
+# The auxiliary thermodynamic variables of one cell. A kernel that advances a column through
+# several states (the column physics of moist `HydrostaticDynamics`) diagnoses each of them with
+# this function, so that it reads what `update_state!` would have computed.
+@inline function compute_cell_thermodynamic_variables!(i, j, k, grid,
+                                                       temperature,
+                                                       specific_prognostic_moisture,
+                                                       formulation,
+                                                       dynamics,
+                                                       constants,
+                                                       microphysics,
+                                                       microphysical_fields,
+                                                       moisture_density)
 
     compute_auxiliary_thermodynamic_variables!(formulation, dynamics, i, j, k, grid)
 
@@ -434,6 +485,8 @@ end
 
     T = Thermodynamics.temperature(𝒰₁, constants)
     @inbounds temperature[i, j, k] = T
+
+    return nothing
 end
 
 function compute_tendencies!(model::AtmosphereModel, callbacks=[])
@@ -820,6 +873,55 @@ Return `timestepper` holding the stage storage of the closure (see
 `AtmosphereModel` calls this once both exist. The default returns `timestepper` unchanged.
 """
 materialize_closure_stage_storage(timestepper, closure_fields, closure, grid) = timestepper
+
+#####
+##### The closure of a dynamics that evaluates it in a geometry of its own
+#####
+#
+# A dynamics whose vertical coordinate is not a height (`HydrostaticDynamics`) evaluates the `closure` of the model in
+# the heights of its columns and solves the closure's fluxes in the budgets of its own coordinate. These four
+# functions are where it does so; their defaults are the closure as every other dynamics has it.
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The `closure` of a model with `dynamics`, before its tracers are filled in. The default is `closure`.
+"""
+dynamics_closure(dynamics, closure) = closure
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Build the fields of `closure` for a model with `dynamics`. The default is `build_closure_fields` on `grid`.
+"""
+build_dynamics_closure_fields(dynamics, grid, clock, scalar_names, boundary_conditions, closure, microphysics) =
+    build_closure_fields(nothing, grid, clock, scalar_names, boundary_conditions, closure)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The vertically implicit diffusion solver of the time stepper of a model with `dynamics` and a closure with the time
+discretization `time_discretization`. The default is the tridiagonal solver of `grid` for a vertically implicit closure.
+"""
+dynamics_implicit_diffusion_solver(dynamics, time_discretization, grid) = implicit_diffusion_solver(time_discretization, grid)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Solve the prognostics `names` (a tuple) of `model` vertically implicitly over a stage of length `Δt`, the `solve!` of
+`implicit_solves_with_closure_hooks!`. `TimeSteppers` defines the default, the solve of each with the implicit solver
+of the time stepper; closure fields that solve in their own coordinate extend it.
+"""
+function stage_implicit_solves! end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Give `closure_fields` the weight with which the change that the implicit solves of the coming stage make reaches the
+state at the end of the time step, so that what the closure books over the stage (a ledger) can be booked with that
+weight. The time steppers call it before the solves of every stage. The default does nothing.
+"""
+closure_stage_weight!(closure_fields, weight) = nothing
 
 #####
 ##### The hooks of a tuple of closures: each member's, in the order of the tuple
