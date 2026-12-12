@@ -461,6 +461,16 @@ For compressible dynamics, returns `(ρ=density_field,)`.
 """
 dynamics_prognostic_fields(dynamics) = NamedTuple()
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether the `continuity_density` of `dynamics` is one of its
+`dynamics_prognostic_fields`, so that `update_state!` fills its halos with the other
+prognostic fields. It is not by default, as for anelastic dynamics, whose continuity density
+is a fixed reference profile; dynamics with a prognostic continuity density return `true`.
+"""
+continuity_density_is_prognostic(dynamics) = false
+
 #####
 ##### Pressure gradient interface
 #####

@@ -141,6 +141,9 @@ AtmosphereModels.prognostic_dynamics_field_names(::PrescribedDynamics) = tuple(:
 AtmosphereModels.dynamics_prognostic_fields(::PrescribedDynamics{<:Any, <:PrescribedDensity}) = NamedTuple()
 AtmosphereModels.dynamics_prognostic_fields(d::PrescribedDynamics) = (; ρ=continuity_density(d))
 
+AtmosphereModels.continuity_density_is_prognostic(::PrescribedDynamics{<:Any, <:PrescribedDensity}) = false
+AtmosphereModels.continuity_density_is_prognostic(::PrescribedDynamics) = true
+
 # Pressure accessors
 AtmosphereModels.dynamics_pressure_solver(::PrescribedDynamics, grid) = nothing
 AtmosphereModels.dynamics_pressure(d::PrescribedDynamics) = d.pressure

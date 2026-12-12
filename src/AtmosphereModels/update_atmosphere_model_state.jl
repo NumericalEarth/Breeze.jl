@@ -98,11 +98,6 @@ end
 tracer_density_to_specific!(model) = tracer_density_to_specific!(model.tracers, total_density(model.dynamics))
 tracer_specific_to_density!(model) = tracer_specific_to_density!(model.tracers, total_density(model.dynamics))
 
-# Whether the continuity density is one of the prognostic fields, so that
-# `fill_prognostic_halo_regions!` fills its halos (it is a fixed reference profile otherwise).
-continuity_density_is_prognostic(dynamics) =
-    any(ρ -> ρ === continuity_density(dynamics), values(dynamics_prognostic_fields(dynamics)))
-
 # Diagnose the total air density ρ = ρᵈ + Σρˣ. No-op unless the dynamics carries a distinct
 # total-density field (CompressibleDynamics overrides this); anelastic aliases continuity_density.
 compute_total_density!(model) = nothing
