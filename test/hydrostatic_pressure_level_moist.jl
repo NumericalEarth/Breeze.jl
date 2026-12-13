@@ -32,11 +32,12 @@ function pressure_level_coefficients(Nz; top_pressure = 2.5e4, p₀ = 1e5)
     return A, B
 end
 
-function pressure_level_slice(water_scheme)
-    A, B = pressure_level_coefficients(12)
+# `top_pressure = 0` is a model top at p = 0 (Simmons and Burridge 1981)
+function pressure_level_slice(water_scheme; top_pressure = 2.5e4, surface_geopotential = pressure_level_ridge)
+    A, B = pressure_level_coefficients(12; top_pressure)
     grid = RectilinearGrid(CPU(), Float64; size=(32, 12), x=(0, 1.6e6), halo=(5, 5),
                            z = PressureLevelVerticalDiscretization(A, B), topology=(Periodic, Flat, Bounded))
-    dynamics = HydrostaticDynamics(; surface_geopotential=pressure_level_ridge)
+    dynamics = HydrostaticDynamics(; surface_geopotential)
     scalar_advection = (ρθ = WENO(order=5), ρqᵉ = water_scheme(), ρqʳ = water_scheme(), c = water_scheme())
     return AtmosphereModel(grid; dynamics, microphysics=warm_rain_microphysics(), tracers=(:c,), scalar_advection,
                            formulation = moist_formulation(), momentum_advection = VectorInvariant(),
@@ -119,8 +120,8 @@ end
 # The density is re-diagnosed once for each state (see `hydrostatic_restart.jl`): calls of `update_state!`
 # after the first leave the density, the prognostic densities and every diagnostic bitwise as they are.
 
-@testset "Moist update_state! is idempotent on a PressureLevelGrid" begin
-    model = pressure_level_slice(flux_limited_weno)
+@testset "Moist update_state! is idempotent on a PressureLevelGrid [top at $top Pa]" for top in (2.5e4, 0.0)
+    model = pressure_level_slice(flux_limited_weno; top_pressure = top)
     box(x, lower, upper) = lower < x < upper
     rain(x, z) = box(x, 5e5, 7e5) * box(z, 2000, 5000) * 2e-3
     set!(model; pˢ=1e5, θ = (x, z) -> 288 + 4.5e-3z + 2 * exp(-((x - 4e5) / 2e5)^2), u=20)
@@ -143,4 +144,34 @@ end
         @test snapshots[2][name] == snapshots[1][name] # bitwise
         @test snapshots[3][name] == snapshots[1][name]
     end
+end
+
+#####
+##### Moist air at rest with the model top at p = 0
+#####
+#
+# Expectation: a horizontally uniform, subsaturated moist state at rest, with no topography, stays at
+# rest to the rounding, every field stays finite, nothing flows through the model top, and the water
+# is kept to the bound of the budgets.
+
+@testset "Moist air at rest stays at rest with the model top at p = 0" begin
+    model = pressure_level_slice(flux_limited_weno; top_pressure = 0.0, surface_geopotential = 0)
+    set!(model; pˢ = 1e5, θ = z -> 288 + 4.5e-3z, u = 0)
+    set!(model; qᵗ = z -> 0.008 * exp(-z / 2000))
+    water(model) = total_mass(model, model.moisture_density) + total_mass(model, model.microphysical_fields.ρqʳ)
+    water₀ = water(model)
+    for _ in 1:12
+        time_step!(model, 1200)
+    end
+    dynamics = model.dynamics
+    for field in (model.velocities.u, dynamics.vertical_mass_flux, dynamics.geopotential, dynamics.density,
+                  dynamics.exner_function, dynamics.interface_exner_function, model.moisture_density, model.temperature)
+        @test all(isfinite, interior(field))
+    end
+    water_residual = water(model) / water₀ - 1
+    @info "Moist air at rest, top at p = 0, 12 steps of 1200 s: largest |u| $(maximum(abs, interior(model.velocities.u))), water $water_residual"
+    @test maximum(abs, interior(model.velocities.u)) < 1e-10
+    @test maximum(abs, interior(dynamics.surface_pressure) .- 1e5) < 1e-6
+    @test all(iszero, interior(dynamics.vertical_mass_flux)[:, :, 13])
+    @test abs(water_residual) ≤ budget_bound
 end

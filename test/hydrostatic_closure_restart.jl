@@ -45,9 +45,10 @@ end
 closure_snapshot(model) = Dict(string(name) => Array(parent(field)) for (name, field) in restart_fields(model.closure_fields))
 prognostic_snapshot(model) = Dict(string(name) => Array(interior(field)) for (name, field) in pairs(Oceananigans.prognostic_fields(model)))
 
-@testset "Restart of the closure of moist HydrostaticDynamics" begin
+# The model top at 2e4 Pa, and at p = 0 (Simmons and Burridge 1981)
+@testset "Restart of the closure of moist HydrostaticDynamics [top at $top Pa]" for top in (2e4, 0.0)
     Δt = 600
-    continuous = restart_column()
+    continuous = restart_column(; top_pressure = top)
     @test continuous.closure_fields isa ColumnClosureFields
     foreach(_ -> time_step!(continuous, Δt), 1:6)
     saved = deepcopy(on_architecture(CPU(), Oceananigans.prognostic_state(continuous)))
@@ -58,7 +59,7 @@ prognostic_snapshot(model) = Dict(string(name) => Array(interior(field)) for (na
     @test haskey(saved.closure_fields, :closure_state)
     @test maximum(at_checkpoint["mixing.closure_fields.Kᶜ"]) > 0
 
-    restarted = restart_column()
+    restarted = restart_column(; top_pressure = top)
     Oceananigans.restore_prognostic_state!(restarted, deepcopy(saved))
     restored = closure_snapshot(restarted)
     @test keys(restored) == keys(at_checkpoint)
