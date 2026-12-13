@@ -29,6 +29,21 @@ GPU-compatible: uses `ifelse` instead of branching.
                   one(typeof(available_mass)))
 end
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The factor on a set of transfers whose signed net rate into a reservoir is `net`, so that
+`stock + net × factor × dt_safety` is not negative. One where `net` is a gain or fits within
+`stock`. The net loss can be far smaller than the transfers it nets, so it is guarded
+against division by zero only, not floored at a mass.
+"""
+@inline function net_sink_limiting_factor(net, stock, dt_safety)
+    projected = max(0, -net) * dt_safety
+    return ifelse(projected > stock,
+                  stock / max(projected, floatmin(typeof(stock))),
+                  one(typeof(stock)))
+end
+
 @inline function p3_ice_saturation_specific_humidity(T, ρᵗʰ, constants, freezing_temperature, qᵛ⁺ˡ)
     qᵛ⁺ⁱ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarIceSurface())
     return ifelse(T >= freezing_temperature, qᵛ⁺ˡ, qᵛ⁺ⁱ)

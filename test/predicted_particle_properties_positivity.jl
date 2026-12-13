@@ -1010,3 +1010,69 @@ end
     @test all(minima[name] ≥ -eps(Float64) * maxima[name] for name in names)
     @test minimum(model.moisture_density) > 0
 end
+
+#####
+##### The coupled rain / ice / coating budgets admit their withdrawals
+#####
+##### Rain is credited with the shedding and melting of ice, which the ice and coating budgets
+##### reduce afterwards. The gridless rates, applied over `sink_limiting_timescale`, must still
+##### leave every water species non-negative and conserve total water.
+#####
+
+function gridless_p3_parcel(p3, constants, T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ, nʳ, nⁱ, ρᶠ)
+    FT = typeof(T)
+    q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ + qʷⁱ, qⁱ)
+    𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, FT(1e5), p), T, constants)
+    ρ = density(𝒰, constants)
+    z = zero(FT)
+    ℳ = P3MicrophysicalState(qᶜˡ, FT(p3.cloud.number_concentration) / ρ, qʳ, nʳ, qⁱ, nⁱ,
+                             qᶠ, qᶠ / ρᶠ, qʷⁱ, z, z, z)
+    return ρ, 𝒰, ℳ
+end
+
+# The water species after the gridless rates act for `sink_limiting_timescale`.
+function gridless_water_update(p3, constants, T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ, nʳ, nⁱ, ρᶠ)
+    ρ, 𝒰, ℳ = gridless_p3_parcel(p3, constants, T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ, nʳ, nⁱ, ρᶠ)
+    rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants)
+    parameters = p3.process_rates
+    Δt = parameters.sink_limiting_timescale
+    tendencies = (PPP.tendency_ρqᵛ(rates, ρ), PPP.tendency_ρqᶜˡ(rates, ρ),
+                  PPP.tendency_ρqʳ(rates, ρ, parameters), PPP.tendency_ρqⁱ(rates, ρ),
+                  PPP.tendency_ρqʷⁱ(rates, ρ, parameters))
+    return (qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ) .+ (Δt / ρ) .* tendencies
+end
+
+@testset "Coupled P3 donor budgets do not overdraw rain [$FT]" for FT in (Float32, Float64)
+    constants = ThermodynamicConstants(FT)
+    p3 = PredictedParticlePropertiesMicrophysics(FT)
+    long_interval = PredictedParticlePropertiesMicrophysics(FT;
+        process_rates = PPP.ProcessRate(FT; thermodynamic_constants = constants, sink_limiting_timescale = 100))
+
+    # Melting, rimed ice with a thick liquid coating just below freezing, whose shedding
+    # is credited to rain before the coating budget cuts it.
+    cases = ((p3, FT.((273.1, 80000, 1.2e-4, 0, 1.5e-4, 0.014, 0.0032, 0.0052, 5.6, 17000, 700))),
+             (long_interval, FT.((270, 93000, 4.6e-4, 1e-11, 3.7e-4, 0.0075, 0.0023, 0.0064, 72, 26000, 330))))
+
+    @testset "single interval" for (scheme, state) in cases
+        T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ, nʳ, nⁱ, ρᶠ = state
+        before = (qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ)
+        after = gridless_water_update(scheme, constants, state...)
+        tolerance = 100 * eps(FT) * sum(before)
+        @test all(after .≥ -tolerance)
+        @test abs(sum(after) - sum(before)) ≤ tolerance
+    end
+
+    # Successive intervals of the parcel, each starting from the water the last one left.
+    @testset "successive intervals" begin
+        T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ, nʳ, nⁱ, ρᶠ = last(first(cases))
+        water = (qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ)
+        total = sum(water)
+        tolerance = 100 * eps(FT) * total
+        for _ in 1:3
+            qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ = max.(water, zero(FT))
+            water = gridless_water_update(p3, constants, T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, min(qᶠ, qⁱ), nʳ, nⁱ, ρᶠ)
+            @test all(water .≥ -tolerance)
+            @test abs(sum(water) - total) ≤ tolerance
+        end
+    end
+end
