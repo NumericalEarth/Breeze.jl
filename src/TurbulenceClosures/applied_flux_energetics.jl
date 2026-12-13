@@ -158,8 +158,11 @@ end
 
 @inline latent_conversionᶜᶜᶠ(i, j, k, grid, cl, Kᶜ) = @inbounds Kᶜ[i, j, k] * cl.ΔN²ᴸ[i, j, k]
 
+# The conversions of the fluxes through the bottom boundary, in the bottom cell; zero above it, where the boundary
+# fluxes are not evaluated
 @inline function surface_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, u, v, bottom_bcs, bc_args)
     FT = grid_float_type(grid)
+    k == 1 || return zero(FT), zero(FT)
     Jᶿ = bottom_boundary_flux(bottom_bcs.ρθ, i, j, grid, s.ρθ, bc_args...)
     Jᵛ = bottom_boundary_flux(bottom_bcs.ρqᵛᵉ, i, j, grid, s.ρqᵛᵉ, bc_args...)
     𝒯ˣ = bottom_boundary_flux(bottom_bcs.ρu, i, j, grid, s.ρu, bc_args...)
@@ -171,8 +174,7 @@ end
         Bˢ = h * (cl.b_θ[i, j, 1] * Jᶿ * (s.ρ[i, j, 1] / s.ρᵈ[i, j, 1]) + cl.b_qᵛ[i, j, 1] * Jᵛ) / ρΔz
         Pˢ = -(u[i, j, 1] * 𝒯ˣ + v[i, j, 1] * 𝒯ʸ) / ρΔz
     end
-    bottom = k == 1
-    return ifelse(bottom, Bˢ, zero(FT)), ifelse(bottom, Pˢ, zero(FT))
+    return Bˢ, Pˢ
 end
 
 @kernel function _compute_applied_flux_conversions!(cl, grid, closure, s, Kᶜ, Kᵘ, u, v, e, bottom_bcs, bc_args)
