@@ -343,14 +343,16 @@ end
 # ρ = Δp / (g Δz) with Δz = cᵖᵈ θᵨ ΔΠᶠ / g the depth of the layer from the hydrostatic integral, the
 # depth of the geopotential. The densities are carried with ρ at a fixed specific value.
 # Only when the state `changed` (see `DensityStamp`): a state that is the result of the last diagnosis
-# is not diagnosed again
-@kernel function _rediagnose_layer_density!(ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, changed)
+# is not diagnosed again. The stamps of the new cells (of `stamped`, each with `Nk` levels) are stored
+# in `cells` by the same kernel.
+@kernel function _rediagnose_layer_density!(ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, changed, cells, stamped, Nk)
     i, j, k = @index(Global, NTuple)
     @inbounds if changed[1, 1, 1] != 0
         Δz = physical_layer_depth(i, j, k, θᵨ, Πᶠ, cᵖᵈ, g)
         ρ⁺ = grid_layer_pressure_thickness(i, j, k, grid) / (g * Δz)
         scale_densities!(i, j, k, densities, ρ⁺ / ρ[i, j, k])
         ρ[i, j, k] = ρ⁺
+        cells[i, j, k] = cell_stamp(i, j, k, stamped, Nk, one(UInt64))
     end
 end
 
@@ -385,8 +387,8 @@ any other grid, whose layer mass is diagnosed with the surface pressure.
 
 The density is diagnosed once for each state, so that `update_state!` is idempotent: the specific
 values change by a rounding (`(ρ⁺ / ρ) ρc / ρ⁺` differs from `ρc / ρ` in the last place), so a
-diagnosis repeated on its own result would move the state in a cycle of roundings. A stamp of each
-column (of the densities, the surface pressure and the density) is kept on the device: a state
+diagnosis repeated on its own result would move the state in a cycle of roundings. A stamp of the
+state (of the densities, the surface pressure and the density) is kept on the device: a state
 that is the result of the last diagnosis is not diagnosed again, and nothing is read from the
 device (see `DensityStamp`). The diagnosis reads only the densities, `θᵨ` and the Exner function on
 the z-faces, so it runs before the rest of the column diagnostics, which are computed once, from
@@ -408,15 +410,15 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
     stamped = (densities..., dynamics.surface_pressure, dynamics.density)
     stamp = dynamics.density_stamp
     changed = stamp.changed
+    Nk = map(field -> size(field, 3), stamped)
 
-    mark_changed_state!(stamp, grid, stamped)
+    mark_changed_state!(stamp, grid, stamped, Nk)
 
     # Region by region on a multi-region grid, each with the pressure thickness of its own grid
     arch = grid.architecture
     @apply_regionally launch!(arch, grid, :xyz, _rediagnose_layer_density!,
-                              dynamics.density, grid, densities, θᵨ, dynamics.interface_exner_function, cᵖᵈ, g, changed)
-
-    store_column_stamps!(stamp, grid, stamped)
+                              dynamics.density, grid, densities, θᵨ, dynamics.interface_exner_function, cᵖᵈ, g,
+                              changed, stamp.cells, stamped, Nk)
 
     tracers = Tuple(values(model.tracers))
     isempty(tracers) ||
@@ -430,33 +432,57 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
 end
 
 # The velocities and the auxiliary thermodynamic variables of the state that `rediagnose_layer_density!`
-# has made, computed as `compute_auxiliary_variables!` computes them before the column diagnostics.
+# has made, computed as `compute_auxiliary_variables!` computes them before the column diagnostics, in
+# the cells of a state that changed (`DensityStamp`): those of a state that did not are those it has.
 # Of the state before the diagnosis only what the diagnosis reads is computed.
 function compute_rediagnosed_thermodynamic_state!(model)
     AtmosphereModels.compute_velocities!(model; fill_momentum = false)
-    AtmosphereModels.compute_auxiliary_thermodynamic_variables!(model)
+    grid = model.grid
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _compute_rediagnosed_thermodynamic_variables!,
+                              model.dynamics.density_stamp.changed,
+                              model.temperature,
+                              AtmosphereModels.specific_prognostic_moisture(model),
+                              model.formulation,
+                              model.dynamics,
+                              grid,
+                              model.thermodynamic_constants,
+                              model.microphysics,
+                              model.microphysical_fields,
+                              model.moisture_density)
+    AtmosphereModels.fill_auxiliary_thermodynamic_halos!(model)
     return nothing
+end
+
+@kernel function _compute_rediagnosed_thermodynamic_variables!(changed, temperature, specific_prognostic_moisture,
+                                                               formulation, dynamics, grid, constants,
+                                                               microphysics, microphysical_fields, moisture_density)
+    i, j, k = @index(Global, NTuple)
+    @inbounds if changed[1, 1, 1] != 0
+        AtmosphereModels.compute_cell_thermodynamic_variables!(i, j, k, grid, temperature, specific_prognostic_moisture,
+                                                               formulation, dynamics, constants, microphysics,
+                                                               microphysical_fields, moisture_density)
+    end
 end
 
 # The density of a pressure-level grid is diagnosed with its own stamp; there is none on other grids.
 #
-# The stamp of a column is the wrapping sum, over the values of its fields, of a mix of the bits of
-# each value with the number of its field: a column that changes in any value has (but for a chance
-# of 2⁻⁶⁴, or a permutation of the values of a field) another stamp. The stamps of the columns of the
-# state last diagnosed are kept on the device (`columns`); one kernel marks the columns that changed
-# (`work`), a reduction on the device whether any did (`changed`), and one kernel stores the stamps of
-# the new state. Nothing is read from the device. A restart carries the sum of the stamps of the columns, the stamp of the
-# state, which the first check after it compares as a sum (`restored`), reading one number.
+# The stamp of a state is the wrapping sum, over the interior values of its fields, of a mix of the
+# bits of each value with the number of its field: a state that changes in any value has (but for a
+# chance of 2⁻⁶⁴, or a permutation of the values of a field) another stamp. Its terms are kept on the
+# device cell by cell (`cells`, the terms of the values of a cell, those of a two-dimensional field in
+# the cells of the first level). One kernel computes the terms of the state that is checked, marks
+# whether any differs from those of the state last diagnosed (`changed`, which the kernels that follow
+# read) and stores them; the kernel that diagnoses the density stores those of the cells it changes.
+# Nothing is read from the device. A restart carries the stamp of the state, the sum of `cells`, which
+# the first check after it compares (`restored`), reading one number.
 struct DensityStamp{F, C}
-    columns :: F                           # the stamps of the columns of the state last diagnosed
-    work :: F                              # whether each column changed, or the stamps of the columns
-    changed :: C                           # whether any column changed: the sum of `work`
+    cells :: F                             # the terms of the stamp of the state last diagnosed, by cell
+    changed :: C                           # whether the state that is checked differs from it
     restored :: Base.RefValue{UInt64}      # the stamp of a restored state until the next check, or zero
 end
 
 coordinate_density_stamp(grid) = nothing
-coordinate_density_stamp(grid::PressureLevelGrid) = DensityStamp(Field{Center, Center, Nothing}(grid, UInt64),
-                                                                 Field{Center, Center, Nothing}(grid, UInt64),
+coordinate_density_stamp(grid::PressureLevelGrid) = DensityStamp(CenterField(grid, UInt64),
                                                                  Field{Nothing, Nothing, Nothing}(grid, UInt64),
                                                                  Ref(zero(UInt64)))
 
@@ -467,64 +493,52 @@ coordinate_density_stamp(grid::PressureLevelGrid) = DensityStamp(Field{Center, C
     return h ⊻ (h >> 31)
 end
 
-# The stamp of column (i, j) of `fields`, each with `Nk` levels in the interior, counted from field `n`
-@inline column_stamp(i, j, ::Tuple{}, ::Tuple{}, n) = zero(UInt64)
+# The terms of the stamp in cell (i, j, k) of `fields`, each with `Nk` levels in the interior (one for
+# a two-dimensional field), counted from field `n`
+@inline cell_stamp(i, j, k, ::Tuple{}, ::Tuple{}, n) = zero(UInt64)
 
-@inline function column_stamp(i, j, fields::Tuple, Nk::Tuple, n)
+@inline function cell_stamp(i, j, k, fields::Tuple, Nk::Tuple, n)
     field = first(fields)
-    h = zero(UInt64)
-    for k in 1:first(Nk)
-        @inbounds h += mix_bits(field[i, j, k], n)
+    h = k ≤ first(Nk) ? (@inbounds mix_bits(field[i, j, k], n)) : zero(UInt64)
+    return h + cell_stamp(i, j, k, Base.tail(fields), Base.tail(Nk), n + one(UInt64))
+end
+
+@kernel function _mark_changed_cells!(changed, cells, fields, Nk)
+    i, j, k = @index(Global, NTuple)
+    h = cell_stamp(i, j, k, fields, Nk, one(UInt64))
+    @inbounds begin
+        # Every cell that differs writes the same value
+        h != cells[i, j, k] && (changed[1, 1, 1] = one(UInt64))
+        cells[i, j, k] = h
     end
-    return h + column_stamp(i, j, Base.tail(fields), Base.tail(Nk), n + one(UInt64))
-end
-
-# Into `stamps`, the stamp of each column, or (given the `columns` of the last diagnosis) whether it changed
-@kernel function _stamp_columns!(stamps, fields, Nk, columns)
-    i, j = @index(Global, NTuple)
-    h = column_stamp(i, j, fields, Nk, one(UInt64))
-    @inbounds stamps[i, j, 1] = column_stamp_value(i, j, h, columns)
-end
-
-@inline column_stamp_value(i, j, h, ::Nothing) = h
-@inline column_stamp_value(i, j, h, columns) = @inbounds UInt64(h != columns[i, j, 1])
-
-function launch_column_stamps!(stamps, grid, fields, columns)
-    Nk = map(field -> size(field, 3), fields)
-    @apply_regionally launch!(grid.architecture, grid, :xy, _stamp_columns!, stamps, fields, Nk, columns)
-    return nothing
 end
 
 field_sum(field) = mapreduce(identity, +, interior(field); init = zero(UInt64))
 nonzero_stamp(stamp) = ifelse(stamp == 0, one(UInt64), stamp)
 
-# Whether the state of `fields` differs from the state last diagnosed in any column, on the device
-# (`changed`): the state is diagnosed again everywhere or nowhere
-function mark_changed_state!(stamp::DensityStamp, grid, fields)
-    if iszero(stamp.restored[])
-        launch_column_stamps!(stamp.work, grid, fields, stamp.columns)
-        sum!(stamp.changed, stamp.work)
-    else
-        # The first check after a restart, which carries the stamp of the state alone: the state is
-        # diagnosed again everywhere or nowhere, as the state that was saved would have been
-        launch_column_stamps!(stamp.work, grid, fields, nothing)
-        changed = nonzero_stamp(field_sum(stamp.work)) != stamp.restored[]
-        changed || copyto!(parent(stamp.columns), parent(stamp.work))
+# Whether the state of `fields` differs from the state last diagnosed, on the device (`changed`): the
+# state is diagnosed again everywhere or nowhere
+function mark_changed_state!(stamp::DensityStamp, grid, fields, Nk)
+    fill!(parent(stamp.changed), zero(UInt64))
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _mark_changed_cells!, stamp.changed, stamp.cells, fields, Nk)
+
+    if !iszero(stamp.restored[])
+        # The first check after a restart, which carries the stamp of the state alone
+        changed = nonzero_stamp(field_sum(stamp.cells)) != stamp.restored[]
         fill!(parent(stamp.changed), UInt64(changed))
         stamp.restored[] = zero(UInt64)
     end
+
     return nothing
 end
 
-store_column_stamps!(stamp::DensityStamp, grid, fields) = launch_column_stamps!(stamp.columns, grid, fields, nothing)
-
 # The stamp that a restart carries: never zero, the stamp of a model whose density was never diagnosed
-saved_stamp(stamp::DensityStamp) = iszero(stamp.restored[]) ? nonzero_stamp(field_sum(stamp.columns)) : stamp.restored[]
+saved_stamp(stamp::DensityStamp) = iszero(stamp.restored[]) ? nonzero_stamp(field_sum(stamp.cells)) : stamp.restored[]
 
 function restore_stamp!(stamp::DensityStamp, saved)
     stamp.restored[] = saved
-    # A model whose density was never diagnosed: no state has its columns
-    iszero(saved) && fill!(parent(stamp.columns), zero(UInt64))
+    # A model whose density was never diagnosed: no state has its cells
+    iszero(saved) && fill!(parent(stamp.cells), zero(UInt64))
     return nothing
 end
 
