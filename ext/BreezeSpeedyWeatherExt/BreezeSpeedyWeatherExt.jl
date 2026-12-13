@@ -26,7 +26,8 @@ using Breeze: Breeze
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, SpectralHorizontalDiscretization,
                                    validate_dry_state, _compute_geopotential!, compute_reference_geopotential!,
-                                   rediagnose_layer_density!, fill_scalar_halos!, compute_hydrostatic_heights!,
+                                   rediagnose_layer_density!, compute_rediagnosed_thermodynamic_state!,
+                                   fill_scalar_halos!, compute_hydrostatic_heights!,
                                    step_vertical_diffusion!,
                                    vertical_advection_u, vertical_advection_v,
                                    HydrostaticMoisture, hydrostatic_water_fields, water_mass_fractions,
