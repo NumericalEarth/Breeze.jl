@@ -963,6 +963,66 @@ end
                                       clipping_rime_volume)
     end
 
+    # The re-projections above shrink the cyclic withdrawals geometrically but, after a finite
+    # number of passes, a donor can still be charged against a source that a later budget
+    # reduced (rain against the shedding and melting that the ice budgets cut). Close the cycle
+    # with one common factor on every transfer among rain, dry ice and the coating, and on their
+    # sinks to vapor. The sources from vapor and cloud are already limited by their own donors
+    # and are left as they are, so each of the four budgets ends with
+    # `stock + Δt (external sources) + coupled_limiting_factor Δt (coupled net) ≥ 0`. Every
+    # transfer is scaled on both of its sides, so water is conserved. The factor is exactly one
+    # wherever the passes above already balance the budgets.
+    rain_evaporation_sink = ifelse(implicit_evaporation, zero(FT), rain_evaporation)
+    sublimation_sink = max(0, -deposition)
+
+    dry_ice_stock = max(0, qⁱ) + (max(0, deposition) + cloud_riming + nucleation_mass + cloud_freezing_mass) *
+                                 sink_timescale
+    dry_ice_coupled = rain_riming + refreezing + rain_freezing_mass -
+                      partial_melting - complete_melting - sublimation_sink
+
+    rain_stock = max(0, qʳ) + (autoconversion + accretion + wet_growth_shedding + cloud_warm_to_rain +
+                               rain_condensation * liquid_weight) * sink_timescale
+    rain_coupled = complete_melting + shedding - rain_riming - rain_freezing_mass - rain_warm_collection -
+                   wet_growth_rain - rain_evaporation_sink
+
+    total_ice_stock = max(total_ice_mass(qⁱ, qʷⁱ_budget), FT(0)) +
+                      (max(0, deposition) + cloud_riming + nucleation_mass + cloud_freezing_mass +
+                       cloud_warm_to_ice + wet_growth_cloud + coating_condensation) * sink_timescale
+    total_ice_coupled = rain_riming + rain_freezing_mass + rain_warm_collection + wet_growth_rain -
+                        complete_melting - sublimation_sink - shedding - coating_evaporation
+
+    qʷⁱ_stock = max(0, qʷⁱ_budget) + (cloud_warm_to_ice + wet_growth_cloud + coating_condensation) * sink_timescale
+    qʷⁱ_coupled = partial_melting + rain_warm_collection + wet_growth_rain -
+                  shedding - refreezing - coating_evaporation
+
+    coupled_limiting_factor = min(net_sink_limiting_factor(dry_ice_coupled, dry_ice_stock, sink_timescale),
+                                  net_sink_limiting_factor(rain_coupled, rain_stock, sink_timescale),
+                                  net_sink_limiting_factor(total_ice_coupled, total_ice_stock, sink_timescale),
+                                  net_sink_limiting_factor(qʷⁱ_coupled, qʷⁱ_stock, sink_timescale))
+
+    rain_riming = rain_riming * coupled_limiting_factor
+    rain_riming_number = rain_riming_number * coupled_limiting_factor
+    rain_freezing_mass = rain_freezing_mass * coupled_limiting_factor
+    rain_freezing_number = rain_freezing_number * coupled_limiting_factor
+    rain_warm_collection = rain_warm_collection * coupled_limiting_factor
+    rain_warm_collection_number = rain_warm_collection_number * coupled_limiting_factor
+    wet_growth_rain = wet_growth_rain * coupled_limiting_factor
+    wet_growth_excess_rain = wet_growth_excess_rain * coupled_limiting_factor
+    wet_growth_shedding_number = (wet_growth_shedding + wet_growth_excess_rain) / parameters.shed_drop_mass
+    rain_evaporation = ifelse(implicit_evaporation, rain_evaporation, rain_evaporation * coupled_limiting_factor)
+    partial_melting = partial_melting * coupled_limiting_factor
+    complete_melting = complete_melting * coupled_limiting_factor
+    melting_number = melting_number * coupled_limiting_factor
+    clipping_dry_mass = clipping_dry_mass * coupled_limiting_factor
+    clipping_rime_mass = clipping_rime_mass * coupled_limiting_factor
+    clipping_rime_volume = clipping_rime_volume * coupled_limiting_factor
+    deposition = ifelse(deposition < 0, deposition * coupled_limiting_factor, deposition)
+    sublimation_number = sublimation_number * coupled_limiting_factor
+    shedding = shedding * coupled_limiting_factor
+    shedding_number = shedding_number * coupled_limiting_factor
+    refreezing = refreezing * coupled_limiting_factor
+    coating_evaporation = coating_evaporation * coupled_limiting_factor
+
     qⁱ_total_coat = max(total_ice_mass(qⁱ, qʷⁱ), FT(parameters.floors.mass_scale))
     coating_evaporation_number = coating_evaporation * safe_divide(max(0, nⁱ), qⁱ_total_coat, zero(FT))
 
