@@ -19,12 +19,14 @@ using Breeze: AcousticSubstepper
 using Breeze.CompressibleEquations: SplitExplicitTimeDiscretization,
                                     explicit_horizontal_step!, enforce_wall_impenetrability!,
                                     _build_predictors!, prepare_acoustic_cache!,
-                                    factor_vertical_solver!, acoustic_substep_loop!
+                                    factor_vertical_solver!, acoustic_substep_loop!,
+                                    initialize_stage_perturbations!, finalize_time_averaged_velocity!
 using Breeze.AtmosphereModels: thermodynamic_density
 using Breeze.Microphysics: SaturationAdjustment, WarmPhaseEquilibrium
 using Breeze.Thermodynamics: ExnerReferenceState
 using GPUArraysCore: @allowscalar
 using Oceananigans
+using Oceananigans: prognostic_fields
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Units
 using Oceananigans.Utils: launch!
@@ -581,6 +583,77 @@ for arch in arches
         @test abs(ρ_west - ρ_ref0) < abs(ρ_west - ρ_wall)
         @test abs(ρ_east - ρ_ref0) < abs(ρ_east - ρ_wall)
         Oceananigans.defaults.FloatType = old_FT
+    end
+
+
+    #####
+    ##### The time-averaged velocity of a bounded grid has a face on either side of the domain. The
+    ##### stage start must zero the sums of all of them, and the stage end turn every one into the
+    ##### velocity of the momentum the loop moved mass with: at an open face the prescribed one.
+    #####
+
+    @testset "Stage start and end visit the east, north and top faces [$(arch), $(FT)]" for FT in as_test_float_types(arch)
+        old_FT = Oceananigans.defaults.FloatType
+        Oceananigans.defaults.FloatType = FT
+        try
+            model = open_boundary_momentum_model(arch, FT, NoDivergenceDamping())
+            substepper = model.timestepper.substepper
+            ū = substepper.time_averaged_velocities
+            U = prognostic_fields(model)
+            prepare_acoustic_cache!(substepper, model)
+
+            foreach(u -> fill!(u, -91), ū)
+            initialize_stage_perturbations!(substepper, model, U, 0)
+            @test all(u -> all(iszero, Array(interior(u))), ū)
+
+            finalize_time_averaged_velocity!(substepper, model, 1, U)
+            ρᵈ = Array(interior(model.dynamics.dry_density))
+            @test Array(interior(ū.u))[end, :, :] ≈ 3 ./ ρᵈ[end, :, :]
+            @test Array(interior(ū.v))[:, end, :] ≈ 5 ./ ρᵈ[:, end, :]
+            @test Array(interior(ū.u))[1, :, :] ≈ 2 ./ ρᵈ[1, :, :]
+            @test Array(interior(ū.v))[:, 1, :] ≈ 4 ./ ρᵈ[:, 1, :]
+            @test all(iszero, Array(interior(ū.w))[:, :, end])
+        finally
+            Oceananigans.defaults.FloatType = old_FT
+        end
+    end
+
+    #####
+    ##### A uniform flow of cloudy air through a channel with open ends is mirror-symmetric: reversing the
+    ##### flow mirrors the solution. The east face is no different from the west one, both for the
+    ##### velocity that transports the scalars and for the moisture content that the end of every stage
+    ##### takes off the thermodynamic density with the flux of the loop.
+    #####
+
+    @testset "Open channel flow is mirror-symmetric [$(arch), $(FT)]" for FT in as_test_float_types(arch)
+        old_FT = Oceananigans.defaults.FloatType
+        Oceananigans.defaults.FloatType = FT
+        try
+            function open_channel(U)
+                grid = RectilinearGrid(arch, FT; size=(8, 6), halo=(5, 5), x=(0, 8kilometers), z=(0, 3kilometers),
+                                       topology=(Bounded, Flat, Bounded))
+                ρ₀ = FT(1.1)
+                ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(ρ₀ * U),
+                                             east = NormalFlowBoundaryCondition(ρ₀ * U))
+                dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); standard_pressure=1e5)
+                microphysics = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium())
+                model = AtmosphereModel(grid; dynamics, microphysics, boundary_conditions = (; ρu))
+                set!(model; ρᵈ = ρ₀, ρθ = ρ₀ * 285, ρqᵉ = FT(0.02), u = U)
+                foreach(_ -> time_step!(model, 2), 1:2)
+                return model
+            end
+
+            eastward, westward = open_channel(FT(10)), open_channel(FT(-10))
+            @test @allowscalar eastward.timestepper.substepper.fixed_composition_sensitivity[1, 1, 1] > 1
+
+            mirrored(f) = reverse(Array(interior(f)); dims=1)
+            ū(model) = model.timestepper.substepper.time_averaged_velocities.u
+            ρθ(model) = thermodynamic_density(model.formulation)
+            @test Array(interior(ū(eastward))) ≈ -mirrored(ū(westward)) rtol=sqrt(eps(FT))
+            @test Array(interior(ρθ(eastward))) ≈ mirrored(ρθ(westward)) rtol=sqrt(eps(FT))
+        finally
+            Oceananigans.defaults.FloatType = old_FT
+        end
     end
 
 end
