@@ -529,6 +529,15 @@ end
         @test pⁱ_flatau ≈ pⁱ_cc rtol=FT(0.35)
     end
 
+    # The tail's exponent is computed at construction in Float64. Evaluated in Float32 at Tₘ, where the
+    # polynomial cancels to 10⁻⁵ of its largest term, it was 1.6 % off for ice, which put the
+    # Float32 tail 14 % off at 150 K. What remains is the ~1 % rounding of the polynomial at Tₘ.
+    thermo_flatau64 = ThermodynamicConstants(Float64; saturation_vapor_pressure=FlatauPolynomial(Float64))
+    for surface in (PlanarLiquidSurface(), PlanarIceSurface()), T in FT.((120, 150, 180))
+        @test saturation_vapor_pressure(T, thermo_flatau, surface) ≈
+              saturation_vapor_pressure(Float64(T), thermo_flatau64, surface) rtol=0.015
+    end
+
     # mixed-phase surface: λ-weighted blend of the liquid and ice polynomials. Regression for a
     # missing `saturation_vapor_pressure(..., ::PlanarMixedPhaseSurface)` method — without it,
     # `SaturationAdjustment` (which uses `MixedPhaseEquilibrium`) throws a `MethodError`, which also
