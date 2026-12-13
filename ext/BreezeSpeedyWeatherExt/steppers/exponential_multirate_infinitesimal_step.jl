@@ -723,6 +723,7 @@ function exponential_multirate_step!(model, ts, tableau, op, fast, Δt, callback
 
     tⁿ⁺¹ = model.clock.time + Δt
     store_initial_state!(model)
+    record_energy_reference!(model)
     freeze_linearization!(fast, model)
 
     for i in 1:3
@@ -753,6 +754,8 @@ function exponential_multirate_step!(model, ts, tableau, op, fast, Δt, callback
     finally
         ts.validates_state[] = true
     end
+    # The global energy fixer, once per step before the final update of the state (`apply_energy_fixer!`)
+    apply_energy_fixer!(model, Δt)
     update_state!(model, callbacks; compute_tendencies=true)
 
     # The fall of the condensate over the step, which the end of the microphysics update takes out of the column
