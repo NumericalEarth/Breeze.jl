@@ -5,7 +5,7 @@ using Dates: DateTime, Second
 using GPUArraysCore: @allowscalar
 using Oceananigans
 using Oceananigans.Units
-using Breeze.AtmosphereModels: update_radiation!, _update_radiation!, start_of_step
+using Breeze.AtmosphereModels: update_radiation!, _update_radiation!, start_of_step, refresh_for_microphysics!
 using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
 using Breeze.Thermodynamics: TetensFormula
 using Test
@@ -346,7 +346,10 @@ const OPTICS = (GrayOptics(), EcCKDOptics())
                 @test after != before
                 tendencies = map(G -> Array(interior(G)), model.timestepper.Gⁿ)
 
-                # A fresh computation from the post-Kessler state the next step starts from is identical
+                # A fresh computation from the post-Kessler state the next step starts from is identical.
+                # Re-diagnose that state first, so that a solve from stale (pre-Kessler) diagnostics
+                # does not match by reading the same stale temperature.
+                refresh_for_microphysics!(model)
                 _update_radiation!(radiation, model)
                 @test Array(interior(flux_divergence)) == after
 
