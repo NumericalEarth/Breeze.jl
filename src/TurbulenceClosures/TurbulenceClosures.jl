@@ -28,6 +28,7 @@ export TKEBasedTurbulenceClosure,
        ReturnToIsotropyTimeScale
 
 using Adapt: Adapt, adapt
+using Base.ScopedValues: ScopedValue
 using DocStringExtensions: TYPEDEF
 using KernelAbstractions: @kernel, @index
 

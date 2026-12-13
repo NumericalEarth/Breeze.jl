@@ -14,6 +14,10 @@ using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Oceananigans.Fields: ZeroField
 using Oceananigans.Grids: znodes
 using Test
+using Base.ScopedValues: with
+
+# The models of this file store the terms of the stage energy budget
+budgeted(f) = with(f, Breeze.TurbulenceClosures.stage_energy_budget => true)
 
 budget_column(f) = Array(interior(f))[1, 1, :]
 budget_column(f::ZeroField, Nz) = zeros(Nz)
@@ -41,8 +45,10 @@ function moist_tke_column(; rain = false, surface_fluxes = false, Nz = 40, H = 2
          ρqᵗ = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.17 * 5.2e-5)),
          ρu = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1.17 * 0.08)),
          ρv = FieldBoundaryConditions(bottom = FluxBoundaryCondition(-1.17 * 0.02))) : NamedTuple()
-    model = AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state), thermodynamic_constants=constants, microphysics, closure,
-                            boundary_conditions, timestepper, timestepper_kwargs)
+    model = budgeted() do
+        AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state), thermodynamic_constants=constants, microphysics, closure,
+                        boundary_conditions, timestepper, timestepper_kwargs)
+    end
 
     θ₀(z) = z < 520 ? 298.7 : z < 1480 ? 298.7 + (z - 520) * 3.7 / 960 : 302.4 + (z - 1480) * 5.8 / 520
     qᵗ₀(z) = 1e-3 * (z < 520 ? 17.0 - z * 0.7 / 520 : z < 1480 ? 16.3 - (z - 520) * 5.6 / 960 : max(4.2, 10.7 - (z - 1480) * 6.5 / 520))
@@ -137,6 +143,7 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
     cf = model.closure_fields
     cl = cf.subgrid_cloud.cloud
     pre = cf.subgrid_cloud.presolve
+    budget = cf.subgrid_cloud.budget
     μ = model.microphysical_fields
     zᶜ = znodes(grid, Center()); zᶠ = znodes(grid, Face())
     Δzᶜ = diff(zᶠ); Δzᶠ = diff(zᶜ)
@@ -145,7 +152,7 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
     ΔKE = KE(budget_column(model.momentum.ρu), budget_column(model.momentum.ρv)) -
           KE(budget_column(cl.ρu⁻), budget_column(cl.ρv⁻))
 
-    β = hcat(budget_column(cl.stage_b_θ), budget_column(cl.stage_b_qᵛ), budget_column(cl.stage_b_qˡ), budget_column(cl.stage_b_qⁱ))
+    β = hcat(budget_column(budget.stage_b_θ), budget_column(budget.stage_b_qᵛ), budget_column(budget.stage_b_qˡ), budget_column(budget.stage_b_qⁱ))
     Z = zeros(Nz, 4)
     for s in 1:4
         Z[1, s] = β[1, s] * (zᶜ[1] - zᶠ[1])
@@ -163,16 +170,16 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
     Δhᵈ_rounding = eps(eltype(Z)) * sum(Δzᶜ .* sum(abs.(Z .* after) .+ abs.(Z .* before), dims=2))
 
     Δρe = sum(Δzᶜ .* (ρe .- budget_column(pre.ρe)))
-    given_explicitly = Δt * sum(ρ .* Δzᶜ .* budget_column(cl.given))
-    converted = Δt * sum(ρ .* Δzᶜ .* (budget_column(cl.Pᵖ) .+ budget_column(cl.Bᵖ) .+ budget_column(cl.Bᴸⁱ) .+ budget_column(cl.stage_surface)))
+    given_explicitly = Δt * sum(ρ .* Δzᶜ .* budget_column(budget.given))
+    converted = Δt * sum(ρ .* Δzᶜ .* (budget_column(budget.Pᵖ) .+ budget_column(budget.Bᵖ) .+ budget_column(cl.Bᴸⁱ) .+ budget_column(budget.stage_surface)))
     dissipated = Δt * sum(ρ .* Δzᶜ .* budget_column(cl.ε))
-    shortfall = sum(Δzᶜ .* budget_column(cl.shortfall)) # paid by the internal energy instead of the TKE
+    shortfall = sum(Δzᶜ .* budget_column(budget.shortfall)) # paid by the internal energy instead of the TKE
     combination = sum(Δzᶜ .* budget_column(cl.stage_combination)) # the kinetic energy the stage combination removed
-    solved = Δt * sum(ρ .* Δzᶜ .* (budget_column(cl.Pᵖ) .+ budget_column(cl.Bᵖ) .+ budget_column(cl.Bᴸⁱ)))
-    given_rate = sum(ρ .* Δzᶜ .* budget_column(cl.given))
-    stage_state_rate = sum(ρ .* Δzᶜ .* budget_column(cl.stage_surface))
+    solved = Δt * sum(ρ .* Δzᶜ .* (budget_column(budget.Pᵖ) .+ budget_column(budget.Bᵖ) .+ budget_column(cl.Bᴸⁱ)))
+    given_rate = sum(ρ .* Δzᶜ .* budget_column(budget.given))
+    stage_state_rate = sum(ρ .* Δzᶜ .* budget_column(budget.stage_surface))
     return (; ΔKE, Δhᵈ, Δhᵈ_rounding, Δρe, given_explicitly, converted, dissipated, shortfall, combination, solved, given_rate, stage_state_rate,
-            shear = Δt * sum(ρ .* Δzᶜ .* budget_column(cl.Pᵖ)), buoyancy = Δt * sum(ρ .* Δzᶜ .* budget_column(cl.Bᵖ)))
+            shear = Δt * sum(ρ .* Δzᶜ .* budget_column(budget.Pᵖ)), buoyancy = Δt * sum(ρ .* Δzᶜ .* budget_column(budget.Bᵖ)))
 end
 
 @testset "TKE energy budget across the implicit solves (rain = $rain, surface fluxes = $surface_fluxes, $path)" for
@@ -374,7 +381,7 @@ function compressible_moist_tke_column(; timestepper, path = :shoc_whole_shear, 
                                     reference_potential_temperature = 300)
     microphysics = PredictedParticlePropertiesMicrophysics(FT; negative_moisture_correction = nothing,
                                                            precipitation_boundary_condition = ImpenetrableBoundaryCondition())
-    model = AtmosphereModel(grid; dynamics, microphysics, closure, timestepper)
+    model = budgeted(() -> AtmosphereModel(grid; dynamics, microphysics, closure, timestepper))
     reference = model.dynamics.reference_state
     Rᵈ = Breeze.dry_air_gas_constant(model.thermodynamic_constants)
     parent(model.dynamics.dry_density) .= parent(reference.density)

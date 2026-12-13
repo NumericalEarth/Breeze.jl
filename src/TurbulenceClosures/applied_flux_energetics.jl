@@ -647,7 +647,25 @@ function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::TK
     return nothing
 end
 
-@kernel function _correct_tke_to_solved_conversions!(ρe, cl, grid, closure, s, Kᶜ, Kᵘ, u, v, Lᵉ, Δt, X, injected, solved_first)
+# The terms of the stage energy budget, where the subgrid cloud fields store them (`stage_energy_budget`)
+@inline store_stage_energy_budget!(::Nothing, cl, i, j, k, Pᵖ, Bᵖ, given, stage_state, shortfall) = nothing
+
+@inline function store_stage_energy_budget!(budget, cl, i, j, k, Pᵖ, Bᵖ, given, stage_state, shortfall)
+    @inbounds begin
+        budget.Pᵖ[i, j, k] = Pᵖ
+        budget.Bᵖ[i, j, k] = Bᵖ
+        budget.given[i, j, k] = given
+        budget.stage_b_θ[i, j, k] = cl.b_θ[i, j, k]
+        budget.stage_b_qᵛ[i, j, k] = cl.b_qᵛ[i, j, k]
+        budget.stage_b_qˡ[i, j, k] = cl.b_qˡ[i, j, k]
+        budget.stage_b_qⁱ[i, j, k] = cl.b_qⁱ[i, j, k]
+        budget.stage_surface[i, j, k] = stage_state
+        budget.shortfall[i, j, k] = shortfall
+    end
+    return nothing
+end
+
+@kernel function _correct_tke_to_solved_conversions!(ρe, cl, budget, grid, closure, s, Kᶜ, Kᵘ, u, v, Lᵉ, Δt, X, injected, solved_first)
     i, j, k = @index(Global, NTuple)
     Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
     Wᵗ = distributed_water_transport_work(latent_stratification(getclosure(i, j, closure).static_stability), cl, i, j, k)
@@ -665,15 +683,7 @@ end
         stage_state = stage_state_conversion(cl, i, j, k, injected)
         converted = with_transport_work(Pᵖ + Dᵘ + Bᵖ + Bᴸⁱ + stage_state, Wᵗ)
         ε = (-Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e
-        cl.Pᵖ[i, j, k] = Pᵖ + Dᵘ
-        cl.Bᵖ[i, j, k] = Bᵖ
         ℂᴾ = shear_production_fraction(getclosure(i, j, closure).stability_functions)
-        cl.given[i, j, k] = Pᵉ + Bᵉ + (1 - ℂᴾ) * Pⁱ
-        cl.stage_b_θ[i, j, k] = cl.b_θ[i, j, k]
-        cl.stage_b_qᵛ[i, j, k] = cl.b_qᵛ[i, j, k]
-        cl.stage_b_qˡ[i, j, k] = cl.b_qˡ[i, j, k]
-        cl.stage_b_qⁱ[i, j, k] = cl.b_qⁱ[i, j, k]
-        cl.stage_surface[i, j, k] = stage_state
         cl.Bᴸⁱ[i, j, k] = Bᴸⁱ
         active = !inactive_cell(i, j, k, grid)
         # The negative solved buoyancy conversion B⁻, of which the TKE paid Bⁱ⁻ before its solve: it is not given
@@ -690,7 +700,7 @@ end
         ρe⁺′ = ifelse(ρe⁺ < 0, min(ρe[i, j, k], zero(ρe⁺)), ρe⁺)
         shortfall = ρe⁺′ - ρe⁺ + Δt * ρᵢ * unpaid * active # energy the TKE did not pay
         ρe[i, j, k] = ρe⁺′
-        cl.shortfall[i, j, k] = shortfall
+        store_stage_energy_budget!(budget, cl, i, j, k, Pᵖ + Dᵘ, Bᵖ, Pᵉ + Bᵉ + (1 - ℂᴾ) * Pⁱ, stage_state, shortfall)
         heating = ifelse(injected, Δt * ρᵢ * (ε + (1 - ℂᴾ) * Pⁱ - Bᴸⁱ), zero(e))
         cl.ε[i, j, k] = ifelse(injected, ε, cl.ε[i, j, k])
         # heating and shortfall are energies per volume; the potential temperature density is per ρᵈ
@@ -733,7 +743,8 @@ function AtmosphereModels.closure_after_implicit_solves!(closure_fields::TKEClos
     fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
     u = XFaceVelocity(model.momentum.ρu, s.ρᵈ, grid)
     v = YFaceVelocity(model.momentum.ρv, s.ρᵈ, grid)
-    launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl, grid, closure, s,
+    launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl,
+            closure_fields.subgrid_cloud.budget, grid, closure, s,
             closure_fields.Kᶜ, closure_fields.Kᵘ, u, v, closure_fields.Lᵉ, Δt,
             recombined_stage_exchange(AtmosphereModels.closure_stage_storage(model.timestepper)),
             solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model),

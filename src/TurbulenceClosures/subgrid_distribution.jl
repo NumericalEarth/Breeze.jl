@@ -166,16 +166,32 @@ compute_tke_budget!(fields, distribution, closure_fields, closure, model, tracer
 ##### Fields
 #####
 
-struct SubgridCloudFields{BF, M, C, P}
+struct SubgridCloudFields{BF, M, C, P, B}
     energetics :: BF
     moments :: M
     cloud :: C
-    presolve :: P # every closure scalar just before its implicit solve (the stage energy budget), or `nothing`
+    presolve :: P # every closure scalar just before its implicit solve, with the stage energy budget; else empty
+    budget :: B   # the terms of the stage energy budget (`stage_energy_budget`), or `nothing`
 end
 
 Adapt.adapt_structure(to, f::SubgridCloudFields) =
     SubgridCloudFields(f.energetics, adapt(to, f.moments), adapt(to, f.cloud),
-                       adapt(to, f.presolve))
+                       adapt(to, f.presolve), adapt(to, f.budget))
+
+"""
+Whether the subgrid cloud fields of a [`TKEBasedTurbulenceClosure`](@ref) with a subgrid distribution, built within
+this scope, store the terms of the energy budget of each stage: the closure's scalars just before their implicit
+solves, and the conversions, buoyancy derivatives and shortfall of the stage. They are diagnostics only (the time
+step does not read them), and `false` by default. Set it around the construction of the model:
+
+```julia
+using Base.ScopedValues: with
+model = with(Breeze.TurbulenceClosures.stage_energy_budget => true) do
+    AtmosphereModel(grid; closure, ...)
+end
+```
+"""
+const stage_energy_budget = ScopedValue(false)
 
 build_subgrid_cloud_fields(grid, ::Nothing, static_stability, tracer_names) = nothing
 
@@ -194,12 +210,14 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
              latent_correction_fields(grid, latent_stratification(static_stability))...,
              third_moment_fields(grid, distribution.third_moment)...,
              tke_transport_fields(grid, distribution.tke_transport)...)
-    return SubgridCloudFields(energetics, moments, cloud,
-                              build_presolve_fields(grid, energetics, tracer_names))
+    budgeted = stage_energy_budget[]
+    presolve = budgeted ? build_presolve_fields(grid, energetics, tracer_names) : NamedTuple()
+    budget = budgeted ? stage_energy_budget_fields(grid, energetics) : nothing
+    return SubgridCloudFields(energetics, moments, cloud, presolve, budget)
 end
 
 function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
-    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bᴸⁱ, :Bⁱ, :Bⁱ⁻, :ωᴰ, :P, :Pⁱ, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :b_qᶜ, :ĉᵖΠ, :Bᵖ, :Pᵖ, :ε, :given, :stage_b_θ, :stage_b_qᵛ, :stage_b_qˡ, :stage_b_qⁱ, :stage_surface, :shortfall, :after_solves_ρθ, :stage_combination))
+    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bᴸⁱ, :Bⁱ, :Bⁱ⁻, :ωᴰ, :P, :Pⁱ, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :b_qᶜ, :ĉᵖΠ, :ε, :after_solves_ρθ, :stage_combination))
     faces = (aʷ = ZFaceField(grid), ΔN²ᴸ = ZFaceField(grid), c_q = ZFaceField(grid), c_θ = ZFaceField(grid),
              ηⁱ = ZFaceField(grid), ηʷⁱ = ZFaceField(grid), c_qⁱ = ZFaceField(grid), c_θⁱ = ZFaceField(grid))
     return merge(centers, faces, (ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
@@ -211,6 +229,10 @@ end
 latent_correction_fields(grid, stratification) = (aᴺ = ZFaceField(grid), η = ZFaceField(grid))
 
 build_presolve_fields(grid, ::AppliedFluxEnergetics, tracer_names) = NamedTuple(name => CenterField(grid) for name in tracer_names)
+
+stage_energy_budget_fields(grid, ::AppliedFluxEnergetics) =
+    NamedTuple(name => CenterField(grid) for name in (:Bᵖ, :Pᵖ, :given, :stage_b_θ, :stage_b_qᵛ, :stage_b_qˡ, :stage_b_qⁱ,
+                                                      :stage_surface, :shortfall))
 #####
 ##### Specific values from densities, for the kernels
 #####
