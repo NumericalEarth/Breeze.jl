@@ -85,6 +85,7 @@ one_cell_fields(values) = NamedTuple{p3_density_names}(map(v -> fill(v, 1, 1, 1)
     @testset "Δt = $Δt s" for Δt in (5, 11.25, 45, 200)
         Δt = FT(Δt)
         negative = zeros(Int, length(p3_density_names))
+        rime_above_ice = 0
         water_imbalance = zero(FT)
 
         for _ in 1:2000
@@ -121,6 +122,7 @@ one_cell_fields(values) = NamedTuple{p3_density_names}(map(v -> fill(v, 1, 1, 1)
             c⁺ = c̃ .+ Δt .* Gᵖ
             tolerance = roundoff .* (abs.(c̃) .+ ρ .* abs.(specific) .+ Δt .* abs.(Gᵖ))
             negative .+= c⁺ .< .-tolerance
+            rime_above_ice += c⁺[7] > c⁺[5] + tolerance[7] + tolerance[5]
 
             # Vapor, cloud, rain, ice and the liquid on ice exchange mass among themselves only.
             water_tendencies = (Gᵖ[1], Gᵖ[2], Gᵖ[3], Gᵖ[5], Gᵖ[9])
@@ -129,6 +131,7 @@ one_cell_fields(values) = NamedTuple{p3_density_names}(map(v -> fill(v, 1, 1, 1)
         end
 
         @test all(negative .== 0)
+        @test rime_above_ice == 0
         @test water_imbalance < roundoff
     end
 end
@@ -1074,5 +1077,62 @@ end
             @test all(water .≥ -tolerance)
             @test abs(sum(water) - total) ≤ tolerance
         end
+    end
+end
+
+#####
+##### A multistage update keeps the rime within the dry ice
+#####
+##### Fully rimed ice in air supersaturated with respect to ice, warmed through freezing. The
+##### first stages grow pristine ice by deposition, so the later stages see a rime fraction below
+##### one, while every stage restarts from the fully rimed state at the start of the time step.
+#####
+
+@testset "Multistage P3 update keeps rime within dry ice [$FT]" for FT in (Float32, Float64)
+    p3 = PredictedParticlePropertiesMicrophysics(FT)
+    constants = ThermodynamicConstants(FT)
+    ρ, T₀, qⁱ = FT(1.2), FT(272.5), FT(0.001)
+    qᵛ = FT(1.05) * saturation_specific_humidity(T₀, ρ, constants, PlanarIceSurface())
+    z = zero(FT)
+    start = ρ .* (qᵛ, z, z, z, qⁱ, FT(1e5), qⁱ, qⁱ / 400, z)
+    reference = LiquidIceDensityState(z, MoistureMassFractions(qᵛ, z, qⁱ), FT(1e5), ρ)
+    θ₀ = with_temperature(reference, T₀, constants).potential_temperature
+    initial = one_cell_fields(start)
+    G = one_cell_fields(map(zero, start))
+    Δt = FT(60)
+    current = start
+    θ = θ₀
+
+    # The Wicker-Skamarock stages restart from the state at the start of the time step, and each
+    # sees the state at the end of the stage before it, warmed at 1 K per minute.
+    for (n, β) in enumerate((1//3, 1//2, 1))
+        δ = FT(β * Δt)
+        stage = StageStart(initial, one_cell_fields(current), n > 1, δ)
+        qᵛ, qᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ = current ./ ρ
+        rime = PPP.consistent_rime_state(p3, qⁱ, qᶠ, bᶠ)
+        ℳ = P3MicrophysicalState(qᶜˡ, FT(p3.cloud.number_concentration), qʳ, nʳ, qⁱ, nⁱ,
+                                 rime.qᶠ, rime.bᶠ, qʷⁱ, z, z, z)
+        𝒰 = LiquidIceDensityState(θ, MoistureMassFractions(qᵛ, qᶜˡ + qʳ + qʷⁱ, qⁱ), FT(1e5), ρ)
+        properties = PPP.p3_process_properties(p3, ρ, ℳ)
+        rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants, properties,
+                                         temperature(𝒰, constants), z, z,
+                                         nothing, PPP.GridLiquidRelaxationStage(1, 1, 1, G, stage))
+        φ = PPP.p3_sink_fractions(1, 1, 1, G, stage, p3, ρ, ℳ, properties, rates)
+        rates = PPP.patankar_limited_rates(rates, φ)
+        result = PPP.p3_tendencies(p3, ρ, ℳ, properties, rates)
+        relaxations = PPP.p3_number_relaxations(1, 1, 1, G, stage, p3, ρ, ℳ, properties, rates, result)
+        limits = PPP.p3_rime_limits(1, 1, 1, G, stage, result)
+        Gᵖ = (result.tendency_ρqᵛ, result.tendency_ρqᶜˡ, result.tendency_ρqʳ,
+              result.tendency_ρnʳ + relaxations.rain, result.tendency_ρqⁱ,
+              result.tendency_ρnⁱ + relaxations.ice, result.tendency_ρqᶠ + limits.mass,
+              result.tendency_ρbᶠ + limits.volume, result.tendency_ρqʷⁱ)
+        current = start .+ δ .* Gᵖ
+        θ = θ₀ + δ / 60
+
+        tolerance = 10 * eps(FT) * current[5]
+        @test current[7] ≤ current[5] + tolerance
+        @test current[8] ≥ 0
+        water = sum(current[m] for m in (1, 2, 3, 5, 9))
+        @test water ≈ sum(start[m] for m in (1, 2, 3, 5, 9)) rtol = 100 * eps(FT)
     end
 end
