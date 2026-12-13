@@ -1168,6 +1168,49 @@ end
         @test rates.condensation ≈ expected_rates.condensation
     end
 
+    @testset "dry ice does not grow by deposition above freezing [$FT]" for FT in (Float32, Float64)
+        Thermo = Breeze.Thermodynamics
+        PPP = Breeze.Microphysics.PredictedParticleProperties
+        constants = ThermodynamicConstants(FT)
+        p3 = PredictedParticlePropertiesMicrophysics(FT)
+        T₀ = p3.process_rates.freezing_temperature
+        qⁱ = FT(1e-3)
+        P = FT(1e5)
+
+        function dry_ice_rates(T, qᵛ)
+            q = Thermo.MoistureMassFractions(qᵛ, zero(FT), qⁱ)
+            𝒰 = Thermo.with_temperature(Thermo.LiquidIcePotentialTemperatureState(zero(FT), q, P, P), T, constants)
+            ρ = Thermo.density(𝒰, constants)
+            z = zero(FT)
+            ℳ = P3MicrophysicalState(z, z, z, z, qⁱ, FT(2e4), z, z, z, z, z, z)
+            qᵛ⁺ˡ = Thermo.saturation_specific_humidity(T, ρ, constants, Thermo.PlanarLiquidSurface())
+            rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants)
+            implicit = PPP.implicit_ice_deposition(p3.process_rates, z, one(FT), qᵛ, z, T, P, qᵛ + qⁱ,
+                                                   constants, T₀, one(FT))
+            return rates, implicit, qᵛ⁺ˡ
+        end
+
+        # Supersaturated with respect to liquid at and above freezing: the ice melts, and gains no vapor
+        for T in (FT(273.16), FT(275))
+            rates, implicit, qᵛ⁺ˡ = dry_ice_rates(T, FT(0.006))
+            @test FT(0.006) > qᵛ⁺ˡ
+            @test rates.partial_melting + rates.complete_melting > 0
+            @test rates.deposition == 0
+            @test implicit == 0
+        end
+
+        # Subsaturated above freezing: the ice still sublimates
+        rates, implicit, qᵛ⁺ˡ = dry_ice_rates(FT(275), FT(0.003))
+        @test FT(0.003) < qᵛ⁺ˡ
+        @test rates.deposition < 0
+        @test implicit < 0
+
+        # Supersaturated with respect to ice below freezing: the ice grows
+        rates, implicit, _ = dry_ice_rates(FT(270), FT(0.004))
+        @test rates.deposition > 0
+        @test implicit > 0
+    end
+
     @testset "limit_vapor_rates caps coupled sinks against satadj budget" begin
         FT = Float64
         constants = ThermodynamicConstants(FT)
