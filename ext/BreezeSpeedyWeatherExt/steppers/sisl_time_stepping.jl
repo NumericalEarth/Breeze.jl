@@ -262,7 +262,7 @@ log_surface(pˢ, p̄, pᵗ) = p̄ .* log.((pˢ .- pᵗ) ./ p̄)              # s
 # Courant > 1 over steep terrain that is unstable. Here, with Δp_k = ΔA_k + ΔB_k pˢ, the advective part of ∂ₜs is
 # −v̄·∇s with v̄ = Σ ΔB_k v_k (ΣΔB = 1), and the orographic part is split off: s′ = s + p̄ Φs/(R T̄) is carried along the
 # lowest-level trajectory, N′ = N + v̄·∇s′ (N without the advection of s′; the Eulerian orographic term is in it).
-const SISL_SL_LNPS = Ref(false)
+const SISL_SL_LNPS = Ref(true)    # default since 2026-12-13 (target design; gates in slbench STATUS)
 const SISL_SL_LNPS_TBAR = Ref(288.0)
 const SISL_SL_LNPS_WIND = Ref(:bottom)   # the wind whose advection the residual removes (see _sllnps_residual)
 function _sllnps_cache(model, pᵗ)
@@ -572,7 +572,7 @@ const SISL_TEMPERATURE_FORM = Ref(false)
 const SISL_TFORM_SIZES = Ref(false)
 const SISL_TFORM_TOP_DPI_ZERO = Ref(0)
 const SISL_TFORM_DEPART_EXNER = Ref(false)
-const SISL_PS_FIX_AFTER_PROJECTION = Ref(false)
+const SISL_PS_FIX_AFTER_PROJECTION = Ref(true)    # PLVD: the quantised post-projection pˢ correction (slbench 2026-12-13: dry Md drift 4.7e-6 → 8.6e-9 per 10 d, JW unchanged)
 const SISL_PS_FIX_AFTER_PROJECTION_SIGMA = Ref(true)    # the same quantised correction on σ grids (dry-mass drift ~140× MIS), with the σ scalar rescale   # diagnostic (PLVD dry-mass drift): restore the global mean pˢ after the projection too
 const SISL_PS_PROJ_PRINT = Ref(false)
 # Debug dump (σ0 full-physics smoke): at the step whose clock iteration (after tick_stage!) equals SISL_DUMP_ITERATION,
@@ -627,7 +627,7 @@ const SISL_SI_PS = Ref(1e5)                 # the surface pressure the SISL matr
 #     H̃ = [γ],   b̃ = R T_ref 1 − (1 − κ) T_ref [γ] 1,   𝒜 = [τ] + (1 − κ) T_ref 1 Δσᵀ,   M = H̃ 𝒜 + b̃ Δσᵀ = [γ][τ] + R T_ref 1 Δσᵀ.
 # No θ_ref = T_r/Π enters, so a σ0 top face at p = 0 does not inflate the top rows (max|𝒜| 71–89 vs 243–304; scripts/ifs_si_check.jl).
 # SISL-local: the shared gravity_wave_matrices (MIS) are not touched.
-const SISL_IFS_SI = Ref(false)
+const SISL_IFS_SI = Ref(true)    # default since 2026-12-13 (target design; gates in slbench STATUS)
 const SISL_IFS_PSREF = Ref(8e4)              # IFS p_s^ref = 800 hPa (CY48R1 Part III, text after eq. 2.36); on pure σ it cancels
 function sisl_ifs_matrices(σ, Tr; κ, cᵖᵈ, pref = SISL_IFS_PSREF[])
     σ = collect(Float64, σ); Nz = length(σ) - 1; R = κ * cᵖᵈ; Tr = Float64(Tr)
