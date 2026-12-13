@@ -18,7 +18,7 @@ using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, SlowDynamics, microphysics_model_update!,
                                 compute_closure_tendencies!, refreshes_state_after_update, invalid_time_step,
-                                continuity_density, thermodynamic_density
+                                continuity_density, thermodynamic_density, SingleStateRecombination
 
 using Breeze.CompressibleEquations:
     CompressibleEquations,
@@ -151,8 +151,9 @@ end
 
 # Every Wicker–Skamarock stage starts from Uⁿ: as a multirate infinitesimal step, stage i recombines
 # the state Uⁿ alone and the slow tendency of the stage before it alone, Yᵢ = Uⁿ + βᵢ Δt S(Yᵢ₋₁).
+# Nothing is kept from stage to stage, so the storage is that of a single stage.
 function AtmosphereModels.materialize_closure_stage_storage(ts::AcousticRungeKutta3, closure_fields, closure, grid)
-    storage = build_closure_stage_storage(closure_fields, closure, grid, 3)
+    storage = build_closure_stage_storage(closure_fields, closure, grid, 1)
     return AcousticRungeKutta3(ts.β₁, ts.β₂, ts.β₃, ts.U⁰, ts.Gⁿ, ts.implicit_solver, ts.substepper, ts.rounding,
                                ts.scalar_tendencies, storage)
 end
@@ -162,15 +163,12 @@ AtmosphereModels.closure_stage_storage(ts::AcousticRungeKutta3) = ts.closure_sto
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-The [`StageRecombination`](@ref Breeze.AtmosphereModels.StageRecombination) of the Wicker–Skamarock
+The [`SingleStateRecombination`](@ref Breeze.AtmosphereModels.SingleStateRecombination) of the Wicker–Skamarock
 stage of fraction `β`: the state Uⁿ alone (weight 1) and the slow tendency of the stage before it alone.
 """
 function wicker_skamarock_recombination(ts::AcousticRungeKutta3, β)
     i = β == ts.β₁ ? 1 : β == ts.β₂ ? 2 : 3
-    FT = typeof(ts.β₁)
-    state_weights = ntuple(j -> ifelse(j == 1, one(FT), zero(FT)), i)
-    tendency_weights = ntuple(j -> ifelse(j == i, one(FT), zero(FT)), i)
-    return StageRecombination(i, 3, state_weights, tendency_weights, ts.U⁰, ts.closure_storage)
+    return SingleStateRecombination(i, 3, ts.closure_storage)
 end
 
 # Before the stage's forcing is assembled, with the momentum of the state the stage starts from in the

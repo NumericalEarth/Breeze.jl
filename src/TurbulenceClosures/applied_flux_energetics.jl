@@ -529,6 +529,21 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
     return nothing
 end
 
+# A stage that starts from the state of the step alone (`SingleStateRecombination`) recombines nothing: the
+# recombined exchange is the stage's own, and the kinetic energy of the recombination of states is zero
+function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
+                                                             closure::FlavorOfTKEClosure, model, Δt,
+                                                             recombination::AtmosphereModels.SingleStateRecombination)
+    implicit_stage(closure, model) || return nothing
+    cl = closure_fields.subgrid_cloud.cloud
+    fill!(cl.stage_time_step, Δt)
+    grid = model.grid
+    injected = solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model)
+    launch!(grid.architecture, grid, :xyz, _store_stage_exchange!, recombination.storage.recombined_exchange, cl, injected)
+    fill!(cl.stage_combination, 0)
+    return nothing
+end
+
 @inline net_stage_conversion(::Nothing, i, j, k, converted, given, solved) = converted - given
 @inline net_stage_conversion(X, i, j, k, converted, given, solved) = @inbounds solved + X[i, j, k]
 

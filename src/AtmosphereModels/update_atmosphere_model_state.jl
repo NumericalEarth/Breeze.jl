@@ -797,6 +797,25 @@ struct StageRecombination{W, B, U, S}
 end
 
 """
+$(TYPEDEF)
+
+The [`StageRecombination`](@ref) of a stage that starts from the state ``Uⁿ`` of the step alone, with the slow
+tendency of the stage before it alone (``wᵢ₀ = 1`` and ``bᵢᵢ = 1``, as in Wicker–Skamarock RK3). It recombines
+nothing: the closure's exchange of the stage is its own, and the stage recombines no kinetic energy.
+
+Fields
+======
+
+- `stage`, `stages`: ``i`` and the number of stages ``s``.
+- `storage`: what the closure keeps from stage to stage (see [`closure_stage_storage`](@ref)).
+"""
+struct SingleStateRecombination{S}
+    stage :: Int
+    stages :: Int
+    storage :: S
+end
+
+"""
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 What a closure keeps from stage to stage of `timestepper` (see [`StageRecombination`](@ref)), or
@@ -851,6 +870,8 @@ member_recombination(α, part) = α
 member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple}, part) =
     StageRecombination(r.stage, r.stages, r.state_weights, r.tendency_weights, r.step_start_state, part(r.storage))
 member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple{}}, part) = r
+member_recombination(r::SingleStateRecombination{<:Tuple}, part) = SingleStateRecombination(r.stage, r.stages, part(r.storage))
+member_recombination(r::SingleStateRecombination{<:Tuple{}}, part) = r
 
 solved_after_thermodynamic_variable(closures::Tuple, name) = any(closure -> solved_after_thermodynamic_variable(closure, name), closures)
 solved_before_other_variables(closures::Tuple, name) = any(closure -> solved_before_other_variables(closure, name), closures)
