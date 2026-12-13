@@ -52,7 +52,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, thermodynamic_
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: CPU, GPU, architecture, on_architecture, device
 using Oceananigans.Fields: Field, AbstractField, interior, set!
-using Oceananigans.Grids: OrthogonalSphericalShellGrid, RectilinearGrid, Flat, Bounded, Face
+using Oceananigans.Grids: Grids, OrthogonalSphericalShellGrid, RectilinearGrid, Flat, Bounded, Face, znodes
 using Oceananigans.Operators: Δzᶜᶜᶜ
 using Oceananigans.Utils: launch!
 
@@ -63,7 +63,8 @@ using SpeedyWeather: SpeedyTransforms
 using SpeedyWeather.LowerTriangularArrays: LowerTriangularArray
 
 using Adapt: Adapt
-using KernelAbstractions: @kernel, @index
+using KernelAbstractions: @kernel, @index, get_backend
+import KernelAbstractions
 
 using OffsetArrays: OffsetArray
 using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, PressureLevelGrid, layer_mass_tendency
@@ -82,7 +83,7 @@ using Breeze.HydrostaticEquations: compute_water_density_content!, compute_water
 
 # LinearAlgebra through SpeedyWeather, which imports it: Breeze does not depend on it
 const LinearAlgebra = SpeedyWeather.LinearAlgebra
-using .LinearAlgebra: eigen, cond, mul!
+using .LinearAlgebra: eigen, inv, cond, mul!, transpose
 
 # The grid and the operator
 include("grid/column_grid.jl")
@@ -90,6 +91,7 @@ include("operator/spectral_operator.jl")
 include("operator/transforms.jl")
 include("operator/batched_transform.jl")
 include("operator/gravity_wave_matrices.jl")
+include("operator/modal_passes.jl")
 
 # The transport schemes that the dynamics core dispatches on
 include("transport/transport.jl")
@@ -105,6 +107,7 @@ include("dynamics/batched_dynamics.jl")
 # Transport
 include("transport/eulerian_spectral_transport.jl")
 include("transport/implicit_vertical_advection.jl")
+include("transport/semilagrangian/semi_lagrangian_kernels.jl")
 include("transport/semilagrangian_transport.jl")
 
 # The end of the step
@@ -116,5 +119,6 @@ include("end_of_step/batched_water_fill.jl")
 # The time steppers
 include("steppers/exponential_multirate_infinitesimal_step.jl")
 include("steppers/batched_exponential_stage.jl")
+include("steppers/sisl_time_stepping.jl")
 
 end # module
