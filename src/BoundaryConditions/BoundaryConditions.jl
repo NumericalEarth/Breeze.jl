@@ -318,19 +318,33 @@ const BulkFluxBoundaryCondition = Union{BulkDragBoundaryCondition, BulkSensibleH
                                        BulkVaporFluxBoundaryCondition}
 
 # A bulk flux on an immersed boundary is the same bulk flux on each of the six facets of a fluid cell
-function materialize_immersed_boundary_condition(bc::BulkFluxBoundaryCondition, args...)
-    isnothing(bc.condition.filtered_velocities) ||
-        throw(ArgumentError("Temporally filtered surface state is not supported on immersed boundaries."))
-    facet(side) = immersed_facet_condition(bc, side, args...)
-    return ImmersedBoundaryCondition(west=facet(West()), east=facet(East()), south=facet(South()),
-                                     north=facet(North()), bottom=facet(Bottom()), top=facet(Top()))
+materialize_immersed_boundary_condition(bc::BulkFluxBoundaryCondition, args...) =
+    materialize_immersed_boundary_condition(ImmersedBoundaryCondition(bc, bc, bc, bc, bc, bc), args...)
+
+# Each facet of an immersed boundary condition is materialized as a wall on that side
+function materialize_immersed_boundary_condition(ibc::ImmersedBoundaryCondition, args...)
+    facet(bc, side) = immersed_facet_condition(bc, side, args...)
+    return ImmersedBoundaryCondition(west   = facet(ibc.west,   West()),
+                                     east   = facet(ibc.east,   East()),
+                                     south  = facet(ibc.south,  South()),
+                                     north  = facet(ibc.north,  North()),
+                                     bottom = facet(ibc.bottom, Bottom()),
+                                     top    = facet(ibc.top,    Top()))
 end
 
 immersed_facet_condition(bc, side, args...) = materialize_atmosphere_boundary_condition(bc, side, args...)
 
+immersed_facet_condition(bc::BulkFluxBoundaryCondition, side, args...) = materialize_immersed_bulk_flux(bc, side, args...)
+
 # Drag acts only on the facets tangential to the momentum component
 immersed_facet_condition(bc::BulkDragBoundaryCondition, side, loc, args...) =
-    facet_normal_location(side, loc) isa Face ? nothing : materialize_atmosphere_boundary_condition(bc, side, loc, args...)
+    facet_normal_location(side, loc) isa Face ? nothing : materialize_immersed_bulk_flux(bc, side, loc, args...)
+
+function materialize_immersed_bulk_flux(bc, side, args...)
+    isnothing(bc.condition.filtered_velocities) ||
+        throw(ArgumentError("Temporally filtered surface state is not supported on immersed boundaries."))
+    return materialize_atmosphere_boundary_condition(bc, side, args...)
+end
 
 #####
 ##### Materialize coefficient: fill in VPT/pressure/constants for PolynomialCoefficient
