@@ -107,7 +107,6 @@ const TEST_GROUPS = Dict(
         "distributed/terrain_seams",
         "ecckd_radiative_transfer",
         "latitude_longitude_grid",
-        "moist_air_buoyancy",
         "moist_momentum_coupling",
         "multirate_infinitesimal_step",
         "numerical_radiation_all_sky",

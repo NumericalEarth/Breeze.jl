@@ -26,10 +26,10 @@ once, so every algorithm shares the same loop logic and the same solver vocabula
 The choice between `reltol` and `abstol` follows the *natural scale* of the residual:
 
 * Quantities bounded away from zero with a fixed precision target use an **absolute**
-  tolerance. Every iteration on a temperature (the `θˡⁱ→T` inversion, saturation adjustment,
-  the Boussinesq adjustment temperature) is solved to `abstol = 1e-4` K — far below any
-  physically or numerically meaningful temperature increment, yet reached in a handful of
-  iterations by both Newton (quadratic) and secant (superlinear).
+  tolerance. Every iteration on a temperature (the `θˡⁱ→T` inversion and saturation
+  adjustment) is solved to `abstol = 1e-4` K — far below any physically or numerically
+  meaningful temperature increment, yet reached in a handful of iterations by both Newton
+  (quadratic) and secant (superlinear).
 * Quantities that range over orders of magnitude use a **relative** tolerance against an
   algorithm-supplied `scale`. The dewpoint solve iterates on a saturation-vapor-pressure
   residual (Pa), which spans roughly two decades over the atmospheric temperature range, so
