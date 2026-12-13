@@ -182,14 +182,8 @@ Adapt.adapt_structure(to, f::SubgridCloudFields) =
 Whether the subgrid cloud fields of a [`TKEBasedTurbulenceClosure`](@ref) with a subgrid distribution, built within
 this scope, store the terms of the energy budget of each stage: the closure's scalars just before their implicit
 solves, and the conversions, buoyancy derivatives and shortfall of the stage. They are diagnostics only (the time
-step does not read them), and `false` by default. Set it around the construction of the model:
-
-```julia
-using Base.ScopedValues: with
-model = with(Breeze.TurbulenceClosures.stage_energy_budget => true) do
-    AtmosphereModel(grid; closure, ...)
-end
-```
+step does not read them), and `false` by default. Set it around the construction of the model, with
+`Base.ScopedValues.with(f, Breeze.TurbulenceClosures.stage_energy_budget => true)` and a function `f` that builds it.
 """
 const stage_energy_budget = ScopedValue(false)
 
