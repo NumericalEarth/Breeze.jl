@@ -35,14 +35,24 @@ pᵛ⁺(T) = \\sum_{n=0}^{8} aₙ (T - Tᵣ)^n ,
 
 with `reference_temperature` ``Tᵣ = 273.16`` K and the relative-error-norm coefficient
 sets (their Tables 3 and 4), which are the fits in operational use in WRF-family
-microphysics. The temperature argument is clamped below at
-``Tᵣ -`` `minimum_temperature_offset` (80 K), the fits' stated range of validity.
+microphysics. The fits are valid down to ``Tₘ = Tᵣ -`` `minimum_temperature_offset`
+(80 K below ``Tᵣ``). Below ``Tₘ`` the saturation vapor pressure follows a Clausius–Clapeyron
+tail that matches the fit's value and slope at ``Tₘ``,
+
+```math
+pᵛ⁺(T) = pᵛ⁺(Tₘ) \\exp \\left [ b (1/Tₘ - 1/T) \\right ] , \\qquad b = \\frac{Tₘ^2}{pᵛ⁺(Tₘ)} \\frac{𝖽pᵛ⁺}{𝖽T}(Tₘ) ,
+```
+
+so ``pᵛ⁺`` stays continuous, increasing and continuously differentiable across ``Tₘ`` and
+vanishes as ``T → 0``. Holding ``pᵛ⁺`` fixed below ``Tₘ`` instead would make the saturation
+specific humidity at fixed density, ``pᵛ⁺ / (ρ Rᵛ T)``, decrease with warming below ``Tₘ``,
+which the tropical tropopause (about 190 K) reaches.
 
 Compared to the default integrated Clausius–Clapeyron formulation the polynomial agrees
 to within 0.2 % (liquid, 233–313 K) while replacing a `^` and an `exp` with a
-branch-free Horner chain — approximately 70× cheaper per call on CPU Float64 and free of
-the FP64 transcendental penalty on GPUs. See `ClausiusClapeyron` and `TetensFormula` for
-the alternative formulations.
+Horner chain — approximately 70× cheaper per call on CPU Float64 and, within the fits'
+range, free of the FP64 transcendental penalty on GPUs. See `ClausiusClapeyron` and
+`TetensFormula` for the alternative formulations.
 
 Example
 =======
@@ -84,6 +94,24 @@ for saturation vapor pressure calculations.
 """
 const FlatauPolynomialThermodynamicConstants{FT, C, I, FP<:FlatauPolynomial} = ThermodynamicConstants{FT, C, I, FP}
 
+# The polynomial `coefficients` in x = T - Tᵣ above Tₘ = Tᵣ - δT, and below Tₘ the
+# Clausius–Clapeyron tail pₘ exp[b (1/Tₘ - 1/T)] with b = Tₘ² p′(Tₘ) / pₘ, which matches
+# the value and slope of the polynomial at Tₘ. A branch rather than `ifelse` keeps the `exp`
+# off the polynomial's path; temperature varies smoothly, so a warp rarely straddles Tₘ.
+@inline function flatau_saturation_vapor_pressure(T, fp, coefficients)
+    x = T - fp.reference_temperature
+    xₘ = - fp.minimum_temperature_offset
+    if x >= xₘ
+        return evalpoly(x, coefficients)
+    else
+        Tₘ = fp.reference_temperature + xₘ
+        pₘ = evalpoly(xₘ, coefficients)
+        derivative_coefficients = ntuple(n -> n * coefficients[n+1], length(coefficients) - 1)
+        b = Tₘ^2 * evalpoly(xₘ, derivative_coefficients) / pₘ
+        return pₘ * exp(b * (1 / Tₘ - 1 / T))
+    end
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -92,8 +120,7 @@ Flatau et al. (1992) eighth-order polynomial in ``T - Tᵣ``.
 """
 @inline function saturation_vapor_pressure(T, constants::FlatauPolynomialThermodynamicConstants, ::PlanarLiquidSurface)
     fp = constants.saturation_vapor_pressure
-    x = max(T - fp.reference_temperature, -fp.minimum_temperature_offset)
-    return evalpoly(x, fp.liquid_coefficients)
+    return flatau_saturation_vapor_pressure(T, fp, fp.liquid_coefficients)
 end
 
 """
@@ -104,8 +131,7 @@ Flatau et al. (1992) eighth-order polynomial in ``T - Tᵣ``.
 """
 @inline function saturation_vapor_pressure(T, constants::FlatauPolynomialThermodynamicConstants, ::PlanarIceSurface)
     fp = constants.saturation_vapor_pressure
-    x = max(T - fp.reference_temperature, -fp.minimum_temperature_offset)
-    return evalpoly(x, fp.ice_coefficients)
+    return flatau_saturation_vapor_pressure(T, fp, fp.ice_coefficients)
 end
 
 """
