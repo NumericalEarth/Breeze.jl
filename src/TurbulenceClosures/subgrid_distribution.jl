@@ -435,15 +435,22 @@ end
     return nothing
 end
 
+# The distribution of a column: its moments (`subgrid_distribution_moments_column!`), then the third moment and the
+# assumed PDF (`subgrid_distribution_pdf_column!`)
 @inline function subgrid_distribution_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p, thermodynamics)
-    w = velocities.w
+    subgrid_distribution_moments_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, thermodynamics)
+    subgrid_distribution_pdf_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p, thermodynamics)
+    return nothing
+end
+
+# The time scale, the scalar second moments, the fluxes, the unit variance, w′² and the transport of the scalar
+# variances of a column, from the diffusivities, mixing length, static stability and TKE of the closure fields
+@inline function subgrid_distribution_moments_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities,
+                                                      thermodynamics)
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
     sm = d.second_moments
     eᵐⁱⁿ = closure.minimum_tke
-    ccc = (Center(), Center(), Center())
-    ccf = (Center(), Center(), Face())
-
     g = thermodynamics.constants.gravitational_acceleration
 
     @inbounds begin
@@ -500,7 +507,22 @@ end
         m.θˡⁱ′²[i, j, 1] = m.θˡⁱ′²[i, j, k′]
         m.qᵗ′²[i, j, 1] = m.qᵗ′²[i, j, k′]
         m.θˡⁱ′qᵗ′[i, j, 1] = m.θˡⁱ′qᵗ′[i, j, k′]
+    end
 
+    return nothing
+end
+
+# The third moment and the assumed PDF of a column, from the moments it holds
+@inline function subgrid_distribution_pdf_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p,
+                                                  thermodynamics)
+    w = velocities.w
+    Nz = size(grid, 3)
+    FT = grid_float_type(grid)
+    ccc = (Center(), Center(), Center())
+    ccf = (Center(), Center(), Face())
+    g = thermodynamics.constants.gravitational_acceleration
+
+    @inbounds begin
         third_moment_profile!(m, cl, i, j, grid, d, closure, closure_fields, g, θ, e)
 
         interface_moments(k) = @inbounds (m.θˡⁱ′²[i, j, k], m.w′θˡⁱ′[i, j, k], m.θˡⁱ′qᵗ′[i, j, k], m.w′qᵗ′[i, j, k], m.qᵗ′²[i, j, k])
@@ -534,24 +556,51 @@ end
     return nothing
 end
 
-@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, velocities, s)
+@inline distribution_moments_column!(::Val{false}, args...) = nothing
+@inline distribution_moments_column!(::Val{true}, args...) = subgrid_distribution_moments_column!(args...)
+
+@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, velocities, s, moments)
     i, j = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     d = closure_ij.subgrid_distribution
     fields = closure_fields.subgrid_cloud
     water = distributed_water(s, grid)
-    subgrid_distribution_column!(fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields, water.θ, water.qᵗ, e,
-                                 velocities, s.p, water.thermodynamics)
+    distribution_moments_column!(moments, fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields, water.θ,
+                                 water.qᵗ, e, velocities, water.thermodynamics)
+    subgrid_distribution_pdf_column!(fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields, water.θ, water.qᵗ,
+                                     e, velocities, s.p, water.thermodynamics)
 end
 
-function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model)
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Evaluate the subgrid distribution of every column: its moments, unless `moments = false`, and then its third moment
+and assumed PDF. With `moments = false` the moments are those the fields hold, which a caller may keep only where
+it knows that an earlier evaluation within the same evaluation of the closure fields computed them from the same
+inputs (see [`distribution_moments_current`](@ref)).
+"""
+function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model; moments = true)
     grid = model.grid
     e = SpecificValue(model.tracers[TKE_NAME], nothing) # within `update_state!` the tracer holds its specific value
     launch!(grid.architecture, grid, :xy, _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities,
-            applied_flux_state(model))
+            applied_flux_state(model), Val(moments))
     compute_outside_condensate_moments!(fields, closure_fields, model)
     return nothing
 end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether the moments of the subgrid `distribution` (the time scale, the scalar second moments and fluxes, the unit
+variance, w′² and the transported variances) that the subgrid cloud fields hold when `compute_subgrid_cloud!` runs
+are already those of the current evaluation of the closure fields, so that its evaluation of the distribution
+keeps them and evaluates the third moment and the PDF alone. That holds only where an earlier evaluation of the
+distribution, in the same evaluation of the closure fields (a third-moment pass), computed them from the same
+diffusivities, mixing length, static stability, TKE and column stability, with a variance transport that does not
+read the third moment. `false` by default; a distribution whose third-moment pass meets those conditions may
+return `true`.
+"""
+distribution_moments_current(distribution) = false
 
 compute_outside_condensate_moments!(fields, closure_fields, model) = nothing
 
@@ -625,7 +674,8 @@ compute_subgrid_cloud_budget_fluxes!(fields, distribution, closure_fields, closu
 function compute_subgrid_cloud!(fields::SubgridCloudFields, closure_fields, closure, model, tracers, parameters)
     compute_subgrid_cloud_buoyancy_derivatives!(fields, subgrid_distribution(closure), model)
     compute_subgrid_cloud_budget_fluxes!(fields, subgrid_distribution(closure), closure_fields, closure, model, tracers)
-    compute_subgrid_distribution!(fields, closure_fields, closure, model)
+    compute_subgrid_distribution!(fields, closure_fields, closure, model;
+                                  moments = !distribution_moments_current(subgrid_distribution(closure)))
     solve_static_stability!(closure.static_stability, fields.energetics, fields, closure_fields, closure, model, tracers, parameters)
     distribute_applied_fluxes!(latent_stratification(closure_static_stability(closure)), fields.energetics, fields, closure_fields,
                                closure, model, tracers, parameters)
