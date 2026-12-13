@@ -339,8 +339,11 @@ end
 # The scalars that are densities: every prognostic field but the surface pressure, the velocities
 # and the tracers, which `update_state!` holds as specific values while the density is diagnosed
 # (`tracer_density_to_specific!`) and converts back with the new density
-hydrostatic_scalar_densities(model) =
-    Tuple(field for (name, field) in pairs(prognostic_fields(model)) if name ∉ (:pˢ, :u, :v, keys(model.tracers)...))
+# (by type: the names are those of the types of the fields, so that nothing is built at run time)
+function hydrostatic_scalar_densities(model)
+    others = NamedTuple{(:pˢ, :u, :v, keys(model.tracers)...)}
+    return Tuple(Base.structdiff(prognostic_fields(model), others))
+end
 
 @inline scale_densities!(i, j, k, ::Tuple{}, factor) = nothing
 
