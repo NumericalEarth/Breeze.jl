@@ -53,7 +53,7 @@ end
 function HydrostaticEquations.spectral_column_grid(arch = CPU(), FT = Oceananigans.defaults.FloatType;
                                                    truncation, σ_faces = nothing, z = nothing,
                                                    ring_grid = :octahedral, radius = 6.371e6, halo = 3)
-    # Either σ faces (a σ grid with p_top = 0) or a PressureLevelVerticalDiscretization (p_top = A[end] > 0)
+    # Either σ faces (a σ grid with p_top = 0) or a PressureLevelVerticalDiscretization (p_top = A[end] ≥ 0)
     if z isa PressureLevelVerticalDiscretization
         isnothing(σ_faces) || throw(ArgumentError("give either σ_faces or z, not both"))
         Nz = length(z.pressure_coefficient) - 1

@@ -139,7 +139,7 @@ latitude and area of each column. `ring_grid` is `:octahedral` (octahedral Gauss
 (`σ = 1`) to the model top (`σ = 0`). Alternatively `z` is a
 [`PressureLevelVerticalDiscretization`](@ref Breeze.PressureLevelDiscretization.PressureLevelVerticalDiscretization)
 with hybrid coefficients `A` and `B`: the grid is then a pressure-level grid whose face pressures are
-`A + B pˢ` and whose model top is at the pressure `A[end] > 0`.
+`A + B pˢ` and whose model top is at the pressure `A[end] ≥ 0`.
 
 Requires `using SpeedyWeather`.
 """
