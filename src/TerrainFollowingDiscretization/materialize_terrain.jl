@@ -10,7 +10,7 @@
 #####
 
 using Oceananigans.Grids: new_data
-using Oceananigans.Utils: StaticStridesOffsetArray
+using Oceananigans.Utils: StaticStridesOffsetArray, KernelParameters, @apply_regionally
 using Oceananigans.Operators: δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ
 
 @inline centered_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Center, Center, Nothing), topo, sz, halo)
@@ -104,8 +104,10 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Fill the terrain components of a `TerrainFollowingVerticalDiscretization` grid
 in place from `topography(x, y)`. Must be called after the grid is built (the
-horizontal nodes are needed to evaluate the topography). For `TwoLevelDecay`, the
-terrain is split into large- and small-scale parts by horizontal smoothing.
+horizontal nodes are needed to evaluate the topography). For `TwoLevelDecay`,
+the terrain is split into large- and small-scale parts by horizontal smoothing
+on a single grid. On a `YinYangGrid` the supplied heights form the large-scale
+part alone and the two panels exchange heights before computing slopes.
 
 The topography is evaluated at the horizontal cell-centre nodes. Its arguments
 follow the grid's horizontal coordinates with Flat dimensions dropped, matching
@@ -134,10 +136,9 @@ end
 # a chain-rule vertical correction that accesses neighbouring k-levels — the
 # terrain slope is a purely horizontal quantity, so the simple difference is
 # what we want.
-@kernel function _compute_terrain_slopes!(∂x_h, ∂y_h, grid, h_field)
+@kernel function _compute_terrain_slope!(slope, grid, h, δ, Δ⁻¹)
     i, j = @index(Global, NTuple)
-    @inbounds ∂x_h[i, j, 1] = δxᶠᶜᶜ(i, j, 1, grid, h_field) * Δx⁻¹ᶠᶜᶜ(i, j, 1, grid)
-    @inbounds ∂y_h[i, j, 1] = δyᶜᶠᶜ(i, j, 1, grid, h_field) * Δy⁻¹ᶜᶠᶜ(i, j, 1, grid)
+    @inbounds slope[i, j, 1] = δ(i, j, 1, grid, h) * Δ⁻¹(i, j, 1, grid)
 end
 
 # Compute the surface slopes on the interior, then fill_halo_regions! to wrap
@@ -148,8 +149,8 @@ function fill_terrain_slopes!(∂x_raw, ∂y_raw, h_field, grid)
     arch = architecture(grid)
     ∂x = Field((Face(), Center(), nothing), grid)
     ∂y = Field((Center(), Face(), nothing), grid)
-    launch!(arch, grid, (size(grid, 1), size(grid, 2)),
-            _compute_terrain_slopes!, ∂x, ∂y, grid, h_field)
+    launch!(arch, grid, :xy, _compute_terrain_slope!, ∂x, grid, h_field, δxᶠᶜᶜ, Δx⁻¹ᶠᶜᶜ)
+    launch!(arch, grid, :xy, _compute_terrain_slope!, ∂y, grid, h_field, δyᶜᶠᶜ, Δy⁻¹ᶜᶠᶜ)
     fill_halo_regions!(∂x)
     fill_halo_regions!(∂y)
     parent(∂x_raw) .= parent(∂x)
@@ -159,6 +160,8 @@ end
 
 # At the ground b′ is most negative, so 1 + h b′(0) > 0 bounds every physical level.
 terrain_height_limit(f::LinearDecay) = f.z_top
+# With halo heights the entire terrain goes into the large-scale component.
+terrain_height_limit(f::TwoLevelDecay) = f.large_scale_height * tanh(f.z_top / f.large_scale_height)
 terrain_height_limit(f::SLEVEDecay) = f.flat_fraction * f.z_top * (f.decay_scale * tanh(inv(f.decay_scale)))
 
 function validate_terrain_heights(grid, heights)
@@ -229,15 +232,20 @@ end
 set_basis_component!(dest, rcoord, fn, z_top, s) =
     (vec(parent(dest)) .= fn.(parent(rcoord), z_top, s); nothing)
 
+function fill_large_scale_basis!(basis, grid, z_top, s)
+    rᶜ, rᶠ = grid.z.cᵃᵃᶜ, grid.z.cᵃᵃᶠ
+    set_basis_component!(basis.b₁ᶜ, rᶜ, b_two_level, z_top, s)
+    set_basis_component!(basis.b₁ᶠ, rᶠ, b_two_level, z_top, s)
+    set_basis_component!(basis.∂b₁ᶜ, rᶜ, b′_two_level, z_top, s)
+    set_basis_component!(basis.∂b₁ᶠ, rᶠ, b′_two_level, z_top, s)
+    return nothing
+end
+
 function fill_two_level_basis!(basis, grid, z_top, s₁, s₂)
-    rᶜ = grid.z.cᵃᵃᶜ   # reference centre coordinate (1D in z, with halos)
-    rᶠ = grid.z.cᵃᵃᶠ   # reference face coordinate
-    set_basis_component!(basis.b₁ᶜ, rᶜ, b_two_level, z_top, s₁)
-    set_basis_component!(basis.b₁ᶠ, rᶠ, b_two_level, z_top, s₁)
+    fill_large_scale_basis!(basis, grid, z_top, s₁)
+    rᶜ, rᶠ = grid.z.cᵃᵃᶜ, grid.z.cᵃᵃᶠ
     set_basis_component!(basis.b₂ᶜ, rᶜ, b_two_level, z_top, s₂)
     set_basis_component!(basis.b₂ᶠ, rᶠ, b_two_level, z_top, s₂)
-    set_basis_component!(basis.∂b₁ᶜ, rᶜ, b′_two_level, z_top, s₁)
-    set_basis_component!(basis.∂b₁ᶠ, rᶠ, b′_two_level, z_top, s₁)
     set_basis_component!(basis.∂b₂ᶜ, rᶜ, b′_two_level, z_top, s₂)
     set_basis_component!(basis.∂b₂ᶠ, rᶠ, b′_two_level, z_top, s₂)
     return nothing
@@ -280,81 +288,59 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Fill the terrain of `grid` from `heights`, the terrain height at every cell centre of the grid's horizontal parent
-layout, halos included (size `(Nx + 2Hx, Ny + 2Hy)`). This is for grids whose halos cannot be filled on their own, such
-as one panel of a `YinYangGrid`: the heights of the halo cells come from the same terrain as the other panel's interior,
-so the terrain and its slopes agree across the seam without a halo exchange. The slopes are computed on the interior
-and the halos (except the outermost face of each direction), from the grid's own metrics. For a whole `YinYangGrid`, the
-method for the grid derives the halo heights from the other panel's owned terrain instead.
-
-A `TwoLevelDecay` formulation takes all of the terrain as its large-scale part (`h₂ = 0`), so the large-scale height
-alone sets how fast the terrain decays with height.
+Initialize a single panel from a matrix of heights including its halos
+or a function `topography(λ, φ)` evaluated at those same nodes. For a
+whole Yin-Yang grid use [`materialize_terrain!`](@ref) to exchange heights.
+With `TwoLevelDecay` all the terrain goes into the large-scale component.
 """
-function materialize_terrain_with_halos!(grid, heights::AbstractArray)
-    f = grid.z.formulation
-    Nx, Ny = size(grid, 1), size(grid, 2)
+function materialize_terrain_with_halos!(grid, topography)
+    Nx, Ny = size(grid)[1:2]
     Hx, Hy = halo_size(grid)[1:2]
-    size(heights)[1:2] == (Nx + 2Hx, Ny + 2Hy) ||
-        throw(ArgumentError("heights must have the horizontal parent size $((Nx + 2Hx, Ny + 2Hy)), got $(size(heights))"))
-    materialize_formulation_with_halos!(f, grid, Array{Float64}(heights[:, :, 1]))
+    heights = topography
+    if topography isa Function
+        # The coordinate arrays can have wider halos than the fields.
+        cpu_grid = on_architecture(CPU(), grid)
+        heights = [topography(λnode(i, j, 1, cpu_grid, Center(), Center(), Center()),
+                              φnode(i, j, 1, cpu_grid, Center(), Center(), Center())) for i in 1-Hx:Nx+Hx, j in 1-Hy:Ny+Hy]
+    end
+
+    dims = (Nx + 2Hx, Ny + 2Hy)
+    size(heights) in (dims, (dims..., 1)) ||
+        throw(ArgumentError("heights must have the horizontal parent size $dims, got $(size(heights))"))
+    h = Field{Center, Center, Nothing}(grid)
+    parent(h) .= on_architecture(architecture(grid), heights)
+    validate_terrain_heights(grid, parent(h))
+    install_panel_terrain!(grid, h)
     return grid
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Fill the terrain of `grid` from `topography(λ, φ)`, evaluated at the cell centres of the grid's horizontal layout, halos
-included (offset indices `1-Hx:Nx+Hx`, `1-Hy:Ny+Hy`). Use this rather than indexing the parent of the grid's coordinate
-arrays: those may carry more halo cells than the grid's fields, so their parent is not aligned with the terrain arrays.
-"""
-function materialize_terrain_with_halos!(grid, topography::Function)
-    Nx, Ny = size(grid, 1), size(grid, 2)
-    Hx, Hy = halo_size(grid)[1:2]
-    cpu_grid = on_architecture(CPU(), grid)
-    heights = [topography(λnode(i, j, 1, cpu_grid, Center(), Center(), Center()),
-                          φnode(i, j, 1, cpu_grid, Center(), Center(), Center())) for i in 1-Hx:Nx+Hx, j in 1-Hy:Ny+Hy]
-    return materialize_terrain_with_halos!(grid, heights)
-end
-
-# Slopes at faces from cell-centre heights given on the whole parent layout (offset indices 1-H … N+H)
-function terrain_slopes_with_halos(grid, heights)
-    Nx, Ny = size(grid, 1), size(grid, 2)
-    Hx, Hy = halo_size(grid)[1:2]
-    cpu_grid = on_architecture(CPU(), grid)
-    h(i, j) = heights[i + Hx, j + Hy]
-    ∂x = zeros(Nx + 2Hx, Ny + 2Hy); ∂y = zeros(Nx + 2Hx, Ny + 2Hy)
-    for j in 1-Hy:Ny+Hy, i in 2-Hx:Nx+Hx
-        ∂x[i + Hx, j + Hy] = (h(i, j) - h(i - 1, j)) * Δx⁻¹ᶠᶜᶜ(i, j, 1, cpu_grid)
+# Both sides of a seam need slopes in their own coordinate system. A face
+# needs the two adjacent heights, so omit just the first face in its direction.
+function install_panel_terrain!(grid, heights)
+    f = grid.z.formulation
+    if f isa TwoLevelDecay
+        h, ∂x_h, ∂y_h = f.h₁, f.∂x_h₁, f.∂y_h₁
+        fill!(f.h₂, 0)
+        fill!(f.∂x_h₂, 0)
+        fill!(f.∂y_h₂, 0)
+        # No short-scale terrain on a panel. Its unused basis can overflow
+        # in Float32, and multiplying a NaN by zero would still corrupt z.
+        fill_large_scale_basis!(f.basis, grid, f.z_top, f.large_scale_height)
+        for b in (f.basis.b₂ᶜ, f.basis.b₂ᶠ, f.basis.∂b₂ᶜ, f.basis.∂b₂ᶠ)
+            fill!(b, 0)
+        end
+    else
+        h, ∂x_h, ∂y_h = f.h, f.∂x_h, f.∂y_h
     end
-    for j in 2-Hy:Ny+Hy, i in 1-Hx:Nx+Hx
-        ∂y[i + Hx, j + Hy] = (h(i, j) - h(i, j - 1)) * Δy⁻¹ᶜᶠᶜ(i, j, 1, cpu_grid)
-    end
-    return ∂x, ∂y
-end
 
-# Copy a horizontal (Nx + 2Hx, Ny + 2Hy) host array into the parent of a 2D terrain array of the formulation
-function copy_horizontal_parent!(dest, values, grid)
-    host = Array(parent(dest))
-    host[1:size(values, 1), 1:size(values, 2), 1] .= values
-    copyto!(parent(dest), on_architecture(architecture(grid), host))
-    return nothing
-end
-
-function materialize_formulation_with_halos!(f::Union{LinearDecay, SLEVEDecay}, grid, heights)
-    validate_terrain_heights(grid, eltype(grid).(heights))
-    ∂x, ∂y = terrain_slopes_with_halos(grid, heights)
-    copy_horizontal_parent!(f.h, heights, grid)
-    copy_horizontal_parent!(f.∂x_h, ∂x, grid)
-    copy_horizontal_parent!(f.∂y_h, ∂y, grid)
-    return nothing
-end
-
-function materialize_formulation_with_halos!(f::TwoLevelDecay, grid, heights)
-    ∂x, ∂y = terrain_slopes_with_halos(grid, heights)
-    zero_heights = zero(heights)
-    copy_horizontal_parent!(f.h₁, heights, grid); copy_horizontal_parent!(f.∂x_h₁, ∂x, grid); copy_horizontal_parent!(f.∂y_h₁, ∂y, grid)
-    copy_horizontal_parent!(f.h₂, zero_heights, grid); copy_horizontal_parent!(f.∂x_h₂, zero_heights, grid); copy_horizontal_parent!(f.∂y_h₂, zero_heights, grid)
-    fill_two_level_basis!(f.basis, grid, f.z_top, f.large_scale_height, f.small_scale_height)
+    copyto!(parent(h), parent(heights))
+    Nx, Ny = size(grid)[1:2]
+    Hx, Hy = halo_size(grid)[1:2]
+    xfaces = KernelParameters(2-Hx:Nx+Hx, 1-Hy:Ny+Hy)
+    yfaces = KernelParameters(1-Hx:Nx+Hx, 2-Hy:Ny+Hy)
+    arch = architecture(grid)
+    launch!(arch, grid, xfaces, _compute_terrain_slope!, ∂x_h, grid, h, δxᶠᶜᶜ, Δx⁻¹ᶠᶜᶜ)
+    launch!(arch, grid, yfaces, _compute_terrain_slope!, ∂y_h, grid, h, δyᶜᶠᶜ, Δy⁻¹ᶜᶠᶜ)
     return nothing
 end
 

@@ -9,7 +9,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using Breeze.TerrainFollowingDiscretization: materialize_terrain_with_halos!, SLEVEDecay
 using Oceananigans
-using Oceananigans.Grids: znode, halo_size
+using Oceananigans.Grids: znode, halo_size, with_halo
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.MultiRegion: YinYangGrid, MultiRegion
 using Oceananigans.Units
@@ -44,6 +44,13 @@ end
 
 @testset "Yin-Yang terrain-following coordinates" begin
     grid = terrain_yin_yang_grid()
+
+    @testset "A grid rebuild cannot reuse Yin's terrain for both panels" begin
+        rebuilt = with_halo(halo_size(grid), grid)
+        @test getregion(rebuilt, 2).z.formulation.h₁ == getregion(grid, 2).z.formulation.h₁
+        @test_throws ArgumentError with_halo(halo_size(grid) .+ 1, grid)
+        @test_throws ArgumentError MultiRegion.remapped_field(CenterField(grid))
+    end
 
     @testset "Slopes on the rotated panel match the analytic gradient" begin
         # The magnitude of the slope vector is independent of the panel's basis, so the rotated (Yang)
@@ -118,7 +125,7 @@ end
             panel = getregion(yy, r)
             interior(getregion(reference, r)) .= [mountain(panel.λᶜᶜᵃ[i, j], panel.φᶜᶜᵃ[i, j]) for i in 1:size(panel, 1), j in 1:size(panel, 2)]
         end
-        invoke(fill_halo_regions!, Tuple{MultiRegion.YinYangField}, reference)
+        fill_halo_regions!(reference)
 
         table = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(yy), Center(), Center())
         @test length(table) > 0
@@ -132,6 +139,30 @@ end
             @test all(h[i, j, 1] == href[i, j, 1] for (i, j) in receivers)      # halo heights are the neighbour interpolation
             @test maximum(h[i, j, 1] for (i, j) in receivers) < 1e4             # none of the halo garbage survives
         end
+
+        # A function and a pair of arrays give the same terrain. If the second
+        # panel is invalid, both panels must retain their old heights and slopes.
+        terrain() = [copy(getproperty(getregion(yy, r).z.formulation, name))
+                     for r in 1:2, name in (:h, :∂x_h, :∂y_h)]
+        original = terrain()
+        @test materialize_terrain!(yy, mountain) === yy
+        @test terrain() == original
+        dims = size(getregion(yy, 1))[1:2]
+        yin, yang = fill(100, dims), fill(200, dims)
+        yang[40, 15] = 16000
+        @test_throws ArgumentError materialize_terrain!(yy, (yin, yang))
+        @test terrain() == original
+        @test_throws ArgumentError materialize_terrain_with_halos!(yy, nothing)
+        @test terrain() == original
+        @test_throws ArgumentError materialize_terrain!(yy, (yin,))
+        @test_throws ArgumentError materialize_terrain!(yy, (yin, zeros(2, 2)))
+    end
+
+    @testset "An unused short scale cannot change the panel height" begin
+        # With h₂ = 0 the short scale has no effect, even when sinh(30000 / 30) overflows.
+        formulation = TwoLevelDecay(large_scale_height=10000, small_scale_height=30)
+        yy = terrain_yin_yang_grid(; formulation, height=(λ, φ) -> 1000)
+        @test znode(1, 1, 1, getregion(yy, 2), Center(), Center(), Face()) == 1000
     end
 
     @testset "Reference profiles at common physical heights [$FT]" for FT in test_float_types()
@@ -142,7 +173,7 @@ end
         # centers (400 m of terrain versus 800 m on Yin). Unowned cells sit at sea level.
         w = interior(getregion(MultiRegion.owned_weights(yy), 1))
         h = 400 .* (Array(w) .> 0)
-        materialize_terrain_with_halos!(yy, (2h, h))
+        materialize_terrain!(yy, (2h, h))
 
         # Only Yang contributes at the first height. Above it, the perturbation 20w on
         # Yin contributes Σ(20w²) to the numerator and both panels contribute Σw each.
@@ -184,13 +215,14 @@ end
             r = (k - 1) * Lz / Nz
             @test znode(i, j, k, panel, Center(), Center(), Face()) ≈ sleve_height(r, h)
         end
-        # flat coordinate surfaces above ηₕ z_top, and the layer thickness from σ matches the face difference to second order
+        # Flat surfaces above ηₕ z_top and a first layer that spans its two physical faces.
         @test znode(i, j, Nz, panel, Center(), Center(), Center()) ≈ (Nz - 1/2) * Lz / Nz
         Δz₁ = Oceananigans.Operators.Δzᶜᶜᶜ(i, j, 1, panel)
         exact = znode(i, j, 2, panel, Center(), Center(), Face()) - znode(i, j, 1, panel, Center(), Center(), Face())
         @test isapprox(Δz₁, exact; rtol=1e-3)
 
-        # A compressible model builds and steps on SLEVE panels
+        # Build and step on the terrain exchanged by the assembled grid.
+        materialize_terrain!(sleve_grid, mountain)
         θ̄(z) = 300 * exp(1e-4 * z / 9.81)
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=θ̄)
         model = AtmosphereModel(sleve_grid; dynamics)

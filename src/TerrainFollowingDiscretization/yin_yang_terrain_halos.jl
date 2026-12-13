@@ -22,7 +22,8 @@
 #####
 
 using Oceananigans.MultiRegion: YinYangGrid, YinYangField, MultiRegion
-using Oceananigans.Utils: getregion, KernelParameters
+using Oceananigans.Utils: getregion
+using Oceananigans.Fields: interior
 
 const TerrainYinYangGrid = YinYangGrid{<:Any, <:Any, <:Any, <:Any, <:TerrainFollowingVerticalDiscretization}
 const TerrainYinYangField = Field{<:Any, <:Any, <:Any, <:Any, <:TerrainYinYangGrid}
@@ -119,67 +120,61 @@ function correct_seam_halos!(field)
     return nothing
 end
 
-#####
-##### Halo terrain from the neighbour panel's owned terrain
-#####
-##### The halo cells of a panel image the other panel's interior, and their fields are filled by interpolating the other
-##### panel's owned cells. Their terrain must be the same interpolation of the other panel's owned terrain, or the halo
-##### fields sit on a terrain the other panel does not have. Heights prepared independently at the halo nodes (from a DEM,
-##### say) differ from that interpolation wherever the terrain is rough, the land mask is resolved differently, or the
-##### source holds no data in the outer halo; on a realistic Earth topography at Nφ = 45 that is 13 % of the Yin halo
-##### cells and 24 % of the Yang halo cells by more than 10 m, up to 670 m.
-#####
-
-# The owned (interior) heights of one panel, from heights on the panel's parent layout, on its interior, or a function of (λ, φ)
-function owned_heights(panel, heights::AbstractArray)
-    Nx, Ny = size(panel, 1), size(panel, 2)
-    Hx, Hy = halo_size(panel)[1:2]
-    size(heights)[1:2] == (Nx, Ny) && return Array{Float64}(heights[:, :, 1])
-    size(heights)[1:2] == (Nx + 2Hx, Ny + 2Hy) ||
-        throw(ArgumentError("heights must have the panel's interior size $((Nx, Ny)) or parent size $((Nx + 2Hx, Ny + 2Hy)), got $(size(heights))"))
-    return Array{Float64}(heights[(Hx + 1):(Hx + Nx), (Hy + 1):(Hy + Ny), 1])
+# TODO (Oceananigans): rebuilding from the vertical coordinate of the first
+# panel loses the other panel's terrain. A new mesh needs its own heights
+# and slopes, and geographic output must preserve the vertical sampling.
+function Oceananigans.Grids.with_halo(halo, grid::TerrainYinYangGrid)
+    halo == halo_size(grid) && return grid
+    throw(ArgumentError("Construct the YinYangGrid with halo=$halo before materializing terrain."))
 end
 
-function owned_heights(panel, topography::Function)
-    cpu_panel = on_architecture(CPU(), panel)
-    return [Float64(topography(λnode(i, j, 1, cpu_panel, Center(), Center(), Center()),
-                               φnode(i, j, 1, cpu_panel, Center(), Center(), Center()))) for i in 1:size(panel, 1), j in 1:size(panel, 2)]
+MultiRegion.latitude_longitude_grid(::TerrainYinYangGrid; kwargs...) =
+    throw(ArgumentError("Cannot infer geographic terrain from one Yin-Yang panel. " *
+                        "Pass a destination grid with matching vertical nodes to remapped_field."))
+
+# The same horizontal interpolation must be used for heights and fields.
+# Values outside the interior of a supplied panel can be missing or stale.
+function terrain_height_field(grid::TerrainYinYangGrid, heights::Union{Tuple, AbstractArray})
+    length(heights) == 2 && all(h -> h isa AbstractArray, heights) ||
+        throw(ArgumentError("Provide one height array per panel (Yin, Yang)."))
+    h = Field{Center, Center, Nothing}(grid)
+    for r in 1:2
+        panel = getregion(h, r)
+        Nx, Ny = size(panel)[1:2]
+        Hx, Hy = halo_size(panel.grid)[1:2]
+        values = heights[r]
+        full = (Nx + 2Hx, Ny + 2Hy)
+        if size(values) in (full, (full..., 1))
+            values = view(values, Hx+1:Hx+Nx, Hy+1:Hy+Ny, 1)
+        end
+        size(values) in ((Nx, Ny), (Nx, Ny, 1)) ||
+            throw(ArgumentError("Panel $r needs heights of interior size $((Nx, Ny)) or parent size $full, got $(size(values))"))
+        interior(panel) .= on_architecture(architecture(panel), values)
+    end
+    fill_halo_regions!(h)
+    return h
 end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Fill the terrain of both panels of the terrain-following Yin-Yang `grid` from `heights`, a pair (one entry per panel) of
-heights on the panel's parent layout or interior, or a function of longitude and latitude. Only each panel's owned heights
-are used: the halo heights are the other panel's owned terrain interpolated to the halo nodes by the Yin-Yang
-interpolation that fills the halos of every field, so a halo column carries exactly the terrain its fields are
-interpolated from. Halo values in `heights` are ignored.
+Set both panels from `topography(λ, φ)` or a pair of height arrays `(yin, yang)`.
+Supply each panel's interior or its full horizontal parent array. Input halos
+are ignored. The same interpolation that fills a field's seam halos supplies
+the terrain there. Each panel then computes slopes in its own coordinates.
 """
-function materialize_terrain_with_halos!(grid::TerrainYinYangGrid, heights)
-    h = Field{Center, Center, Nothing}(grid)
+function materialize_terrain!(grid::TerrainYinYangGrid, topography)
+    isnothing(topography) && throw(ArgumentError("Supply a topography function or a pair of panel height arrays."))
+    h = terrain_height_field(grid, topography)
+    # Check both panels, including interpolated heights, before changing either.
     for r in 1:2
-        panel = getregion(grid, r)
-        Nx, Ny = size(panel, 1), size(panel, 2)
-        Hx, Hy = halo_size(panel)[1:2]
-        owned = owned_heights(panel, panel_heights(heights, r))
-        data = parent(getregion(h, r))
-        copyto!(view(data, (Hx + 1):(Hx + Nx), (Hy + 1):(Hy + Ny), 1:1), on_architecture(architecture(data), reshape(owned, Nx, Ny, 1)))
+        validate_terrain_heights(getregion(grid, r), parent(getregion(h, r)))
     end
-    invoke(fill_halo_regions!, Tuple{YinYangField}, h)
-    for r in 1:2
-        materialize_terrain_with_halos!(getregion(grid, r), Array(parent(getregion(h, r)))[:, :, 1])
-    end
+    @apply_regionally install_panel_terrain!(grid, h)
     return grid
 end
 
-materialize_terrain_with_halos!(grid::TerrainYinYangGrid, heights::AbstractArray) =
-    invoke(materialize_terrain_with_halos!, Tuple{TerrainYinYangGrid, Any}, grid, heights)
-
-materialize_terrain_with_halos!(grid::TerrainYinYangGrid, topography::Function) =
-    invoke(materialize_terrain_with_halos!, Tuple{TerrainYinYangGrid, Any}, grid, topography)
-
-panel_heights(heights, r) = heights[r]
-panel_heights(topography::Function, r) = topography
+materialize_terrain_with_halos!(grid::TerrainYinYangGrid, topography) = materialize_terrain!(grid, topography)
 
 function Oceananigans.BoundaryConditions.fill_halo_regions!(field::TerrainYinYangField, args::Vararg{Any, N}; kwargs...) where N
     invoke(fill_halo_regions!, Tuple{YinYangField, Vararg{Any, N}}, field, args...; kwargs...)
