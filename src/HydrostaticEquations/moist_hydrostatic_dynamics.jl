@@ -760,13 +760,17 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistHydr
     @apply_regionally launch!(arch, grid, :xyz, _compute_density_potential_temperature!,
                               θᵨ, grid, θ, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, constants)
 
+    # On a pressure-level grid the density is diagnosed with θᵨ, and θᵨ is computed again from the new state
+    if rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+        compute_rediagnosed_thermodynamic_state!(model)
+        @apply_regionally launch!(arch, grid, :xyz, _compute_density_potential_temperature!,
+                                  θᵨ, grid, θ, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, constants)
+    end
+
     @apply_regionally launch!(arch, grid, :xy, _compute_geopotential!,
                               dynamics.geopotential, grid, dynamics.surface_geopotential,
                               θᵨ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
-
-    rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields)) &&
-        return nothing
 
     @apply_regionally launch!(arch, grid, :xy, _compute_vertical_mass_flux!,
                               dynamics.vertical_mass_flux, w, grid,

@@ -307,12 +307,12 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::Hydrostat
 
     validate_dry_state(model)
 
+    rediagnose_layer_density!(grid, model, θ) && compute_rediagnosed_thermodynamic_state!(model)
+
     @apply_regionally launch!(arch, grid, :xy, _compute_geopotential!,
                               dynamics.geopotential, grid, dynamics.surface_geopotential,
                               θ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
-
-    rediagnose_layer_density!(grid, model, θ) && return nothing
 
     @apply_regionally launch!(arch, grid, :xy, _compute_vertical_mass_flux!,
                               dynamics.vertical_mass_flux, w, grid,
@@ -375,12 +375,15 @@ The density is diagnosed once for each state, so that `update_state!` is idempot
 values change by a rounding (`(ρ⁺ / ρ) ρc / ρ⁺` differs from `ρc / ρ` in the last place), so a
 diagnosis repeated on its own result would move the state in a cycle of roundings. A stamp of the
 state (the densities, the surface pressure and the density) is kept: a state that is the result
-of the last diagnosis is not diagnosed again. When the density is diagnosed, the auxiliary variables
-are computed again from the new state, as for a state that is not diagnosed, so that they do not
-depend on how often `update_state!` is called; the stamp is carried by a restart.
+of the last diagnosis is not diagnosed again; the stamp is carried by a restart. The diagnosis reads
+only the densities, `θᵨ` and the Exner function on the z-faces, so it runs before the rest of the
+column diagnostics, which are computed once, from the new state.
 
-Return `true` when the density was diagnosed and the auxiliary variables computed again, so that the
-caller is done, and `false` otherwise.
+Return `true` when the density was diagnosed, and `false` otherwise. After `true` the caller computes
+the velocities and the thermodynamic variables of the new state
+(`compute_rediagnosed_thermodynamic_state!`), and `θᵨ` from them, as `update_state!`
+computes them for a state that is not diagnosed again, so that the auxiliary variables do not depend
+on how often `update_state!` is called.
 """
 rediagnose_layer_density!(grid, model, θᵨ, extra_densities=()) = false
 
@@ -403,14 +406,21 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
 
     dynamics.density_stamp[] = state_stamp(stamped)
 
-    # The auxiliary variables of the new state, as `update_state!` computes them for a state that is not
-    # diagnosed again: the tracers are specific here, and are made so with the new density
+    # The tracers are specific here, and are made so with the new density
     @apply_regionally AtmosphereModels.tracer_specific_to_density!(model)
     @apply_regionally AtmosphereModels.tracer_density_to_specific!(model)
     AtmosphereModels.fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
-    AtmosphereModels.compute_auxiliary_variables!(model)
 
     return true
+end
+
+# The velocities and the auxiliary thermodynamic variables of the state that `rediagnose_layer_density!`
+# has made, computed as `compute_auxiliary_variables!` computes them before the column diagnostics.
+# Of the state before the diagnosis only what the diagnosis reads is computed.
+function compute_rediagnosed_thermodynamic_state!(model)
+    AtmosphereModels.compute_velocities!(model)
+    AtmosphereModels.compute_auxiliary_thermodynamic_variables!(model)
+    return nothing
 end
 
 # The density of a pressure-level grid is diagnosed with its own stamp; there is none on other grids

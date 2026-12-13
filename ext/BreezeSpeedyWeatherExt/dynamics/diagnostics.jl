@@ -40,12 +40,12 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::DrySpectr
     validate_dry_state(model)
     check_transport(transport, model.timestepper)
 
+    rediagnose_layer_density!(grid, model, θ) && compute_rediagnosed_thermodynamic_state!(model)
+
     launch!(arch, grid, :xy, _compute_geopotential!,
             dynamics.geopotential, grid, dynamics.surface_geopotential,
             θ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
-
-    rediagnose_layer_density!(grid, model, θ) && return nothing
 
     compute_spectral_derivatives!(transport, model)
 
@@ -81,13 +81,16 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
     check_transport(transport, model.timestepper)
     compute_density_potential_temperature!(θᵨ, model)
 
+    # On a pressure-level grid the density is diagnosed with θᵨ, and θᵨ is computed again from the new state
+    if rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+        compute_rediagnosed_thermodynamic_state!(model)
+        compute_density_potential_temperature!(θᵨ, model)
+    end
+
     launch!(arch, grid, :xy, _compute_geopotential!,
             dynamics.geopotential, grid, dynamics.surface_geopotential,
             θᵨ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
-
-    rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields)) &&
-        return nothing
 
     compute_spectral_derivatives!(transport, model)
 
