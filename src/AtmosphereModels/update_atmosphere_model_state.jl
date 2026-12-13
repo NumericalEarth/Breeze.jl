@@ -659,7 +659,7 @@ end
 ##### Immersed boundary fluxes
 #####
 ##### Breeze's closure divergences already zero the fluxes through immersed faces, so here we add
-##### only explicit facet fluxes (e.g. `ImmersedWallDrag`) from an `ImmersedBoundaryCondition`.
+##### only explicit facet fluxes (e.g. a `BulkDrag` on the facets) from an `ImmersedBoundaryCondition`.
 ##### TODO: an Oceananigans entry point for the immersed flux tendency alone would let
 ##### NonhydrostaticModel and AtmosphereModel share this.
 #####
@@ -677,10 +677,26 @@ function compute_immersed_flux_tendency!(G, field, bc::ImmersedBoundaryCondition
     return nothing
 end
 
+# `immersed_flux_divergence` evaluates the flux on all six facets before keeping those on the
+# immersed boundary, and a bulk facet flux is expensive, so cells without an immersed face skip it.
+# The branch depends only on the grid.
 @kernel function _immersed_flux_tendency!(G, grid, bc, loc, c, clock, model_fields)
     i, j, k = @index(Global, NTuple)
-    @inbounds G[i, j, k] -= immersed_flux_divergence(i, j, k, grid, bc, loc, c, nothing, nothing, nothing,
-                                                     clock, model_fields)
+    if has_immersed_face(i, j, k, grid, loc)
+        @inbounds G[i, j, k] -= immersed_flux_divergence(i, j, k, grid, bc, loc, c, nothing, nothing, nothing,
+                                                         clock, model_fields)
+    end
+end
+
+# Whether any face of the cell at `loc` lies on an immersed boundary (the faces at which
+# `immersed_flux_divergence` imposes a facet flux)
+@inline function has_immersed_face(i, j, k, grid, (LX, LY, LZ))
+    return immersed_peripheral_node(index_left(i, LX),  j, k, grid, flip(LX), LY, LZ) |
+           immersed_peripheral_node(index_right(i, LX), j, k, grid, flip(LX), LY, LZ) |
+           immersed_peripheral_node(i, index_left(j, LY),  k, grid, LX, flip(LY), LZ) |
+           immersed_peripheral_node(i, index_right(j, LY), k, grid, LX, flip(LY), LZ) |
+           immersed_peripheral_node(i, j, index_left(k, LZ),  grid, LX, LY, flip(LZ)) |
+           immersed_peripheral_node(i, j, index_right(k, LZ), grid, LX, LY, flip(LZ))
 end
 
 #####
