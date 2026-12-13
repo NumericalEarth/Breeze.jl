@@ -237,7 +237,8 @@ end
 # state the liquid exchange leaves: its vapor `qᵛ` and the temperature its latent heat sets. A zero
 # coefficient (no dry ice, or no stage) keeps the explicit rate `dep`. With a subgrid distribution the explicit
 # rate is that of the parts of the cell (`subgrid_ice_growth`), not a function of the grid-mean excess alone, and
-# the implicit relaxation takes the same factor 1 / (1 + ξⁱ ωⁱ Δt) of it.
+# the implicit relaxation takes the same factor 1 / (1 + ξⁱ ωⁱ Δt) of it. A degenerate distribution (no spread)
+# is the grid mean, and takes the grid-mean implicit rate.
 @inline function implicit_ice_deposition(parameters, distribution, dep, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants,
                                          freezing_temperature, Δt)
     FT = typeof(qᵛ)
@@ -255,7 +256,8 @@ end
 end
 
 @inline relaxed_ice_deposition(::Nothing, dep, ωⁱ, ξⁱ, x, Δt) = ωⁱ * x / (1 + ξⁱ * ωⁱ * Δt)
-@inline relaxed_ice_deposition(distribution, dep, ωⁱ, ξⁱ, x, Δt) = dep / (1 + ξⁱ * ωⁱ * Δt)
+@inline relaxed_ice_deposition(distribution, dep, ωⁱ, ξⁱ, x, Δt) =
+    ifelse(distribution.degenerate, ωⁱ * x, dep) / (1 + ξⁱ * ωⁱ * Δt)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

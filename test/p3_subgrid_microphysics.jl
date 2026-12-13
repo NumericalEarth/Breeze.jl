@@ -24,17 +24,18 @@ const PPP = PredictedParticleProperties
 gaussian(σ) = (; μ = zero(σ), σ, skewness = zero(σ), f⁺ = one(σ) / 2)
 mixture(a, μ₁, μ₂, σ₁, σ₂; ωᵐ = 0.0) = (; a = (a, 1 - a), μ = (μ₁, μ₂), σ = (σ₁, σ₂), f⁺ = a, ωᵐ)
 
-function cell_state(qᵛ, qᶜˡ, qʳ, constants; T = 285.0)
-    q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ, 0.0)
+function cell_state(qᵛ, qᶜˡ, qʳ, constants; T = 285.0, qⁱ = 0.0)
+    q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ, qⁱ)
     return with_temperature(LiquidIcePotentialTemperatureState(0.0, q, 1e5, 9e4), T, constants)
 end
 
 cell_saturation(qᵛ, constants; T = 285.0) =
     saturation_specific_humidity(T, density(cell_state(qᵛ, 0.0, 0.0, constants; T), constants), constants, PlanarLiquidSurface())
 
-function cell_rates(p3, qᵛ, qᶜˡ, constants; T = 285.0, qʳ = 0.0, statistics = nothing, stage = nothing, nᶜˡ = 2e8)
-    𝒰 = cell_state(qᵛ, qᶜˡ, qʳ, constants; T)
-    ℳ = P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, ifelse(qʳ > 0, 1e4, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+function cell_rates(p3, qᵛ, qᶜˡ, constants; T = 285.0, qʳ = 0.0, qⁱ = 0.0, nⁱ = 0.0, statistics = nothing, stage = nothing,
+                    nᶜˡ = 2e8)
+    𝒰 = cell_state(qᵛ, qᶜˡ, qʳ, constants; T, qⁱ)
+    ℳ = P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, ifelse(qʳ > 0, 1e4, 0.0), qⁱ, nⁱ, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     return compute_p3_process_rates(p3, 1.0, ℳ, 𝒰, constants, nothing, T, 0.0, 0.0, statistics, stage)
 end
 
@@ -65,6 +66,22 @@ end
                 @test cell_rates(all_processes, qᵛ, qᶜˡ, constants; T, qʳ, statistics = gaussian(0.0), stage) === reference
             end
         end
+    end
+end
+
+@testset "P3 subgrid microphysics: zero spread recovers the grid-mean implicit ice deposition" begin
+    # Dry ice relaxed implicitly over an active stage: a distribution without spread takes the grid-mean rate
+    constants = ThermodynamicConstants(Float64)
+    T = 250.0
+    qᵛ⁺ = cell_saturation(1e-3, constants; T)
+    for (excess, qᶜˡ) in ((-0.05, 0.0), (-0.02, 1e-4), (0.01, 2e-4)), Δt in (10.0, 60.0, 300.0)
+        qᵛ = qᵛ⁺ * (1 + excess)
+        stage = LiquidRelaxationStage(Δt, qᶜˡ, 2e8, true)
+        reference = cell_rates(only_condensation, qᵛ, qᶜˡ, constants; T, qⁱ = 1e-5, nⁱ = 1e4, statistics = gaussian(0.0), stage)
+        rates = cell_rates(all_processes, qᵛ, qᶜˡ, constants; T, qⁱ = 1e-5, nⁱ = 1e4, statistics = gaussian(0.0), stage)
+        @test reference.deposition > 0
+        @test rates.deposition === reference.deposition
+        @test rates === reference
     end
 end
 
