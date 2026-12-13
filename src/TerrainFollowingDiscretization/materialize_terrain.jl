@@ -10,41 +10,70 @@
 #####
 
 using Oceananigans.Grids: new_data
+using Oceananigans.Utils: StaticStridesOffsetArray
 using Oceananigans.Operators: δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ
 
 @inline centered_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Center, Center, Nothing), topo, sz, halo)
 @inline xface_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Face,   Center, Nothing), topo, sz, halo)
 @inline yface_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Center, Face,   Nothing), topo, sz, halo)
 
-function allocate_formulation(f::LinearDecay, FT, arch, sz, halo, topo, z_top)
-    # If the user-supplied formulation is already materialised (h ≠ nothing —
-    # typically because Oceananigans is reconstructing the grid via
-    # `on_architecture`), preserve the data and just move it to `arch` rather
-    # than allocating fresh zero-filled arrays.
+# A rebuild on another architecture must retain the materialized terrain.
+function terrain_arrays(f, FT, arch, sz, halo, topo)
     if f.h !== nothing
-        return Oceananigans.Architectures.on_architecture(arch,
-            LinearDecay(convert(FT, z_top), f.h, f.∂x_h, f.∂y_h))
+        return on_architecture(arch, (f.h, f.∂x_h, f.∂y_h))
     end
-    h    = centered_data(FT, arch, topo, sz, halo); fill!(h, 0)
-    ∂x_h = xface_data(FT, arch, topo, sz, halo); fill!(∂x_h, 0)
-    ∂y_h = yface_data(FT, arch, topo, sz, halo); fill!(∂y_h, 0)
-    return LinearDecay(convert(FT, z_top), h, ∂x_h, ∂y_h)
+    return (centered_data(FT, arch, topo, sz, halo),
+               xface_data(FT, arch, topo, sz, halo),
+               yface_data(FT, arch, topo, sz, halo))
+end
+
+function allocate_formulation(f::LinearDecay, FT, arch, sz, halo, topo, z_top, rᶜ, rᶠ)
+    return LinearDecay(FT(z_top), terrain_arrays(f, FT, arch, sz, halo, topo)...)
+end
+
+function allocate_formulation(f::SLEVEDecay, FT, arch, sz, halo, topo, z_top, rᶜ, rᶠ)
+    ηₕ, s = FT(f.flat_fraction), FT(f.decay_scale)
+    validate_sleve_parameters(ηₕ, s)
+    basis = sleve_basis(FT, arch, rᶜ, rᶠ, sz[3], halo[3], z_top, ηₕ, s)
+    h, ∂x_h, ∂y_h = terrain_arrays(f, FT, arch, sz, halo, topo)
+    return SLEVEDecay(FT(z_top), ηₕ, s, h, ∂x_h, ∂y_h, basis)
+end
+
+# The derivative jumps where the coordinate becomes flat. Use the difference
+# between bounding faces for a cell and between bounding centers for a face.
+# Compute these small differences once in double precision, then store in FT.
+function sleve_basis(FT, arch, rᶜ, rᶠ, Nz, Hz, z_top, ηₕ, s)
+    centers = Float64.(parent(on_architecture(CPU(), rᶜ)))
+    faces = Float64.(parent(on_architecture(CPU(), rᶠ)))
+    faces[Hz+1] == 0 || throw(ArgumentError("SLEVEDecay requires the first reference face at zero"))
+    all(faces[k] < centers[k] < faces[k+1] for k in eachindex(centers)) ||
+        throw(ArgumentError("SLEVEDecay needs strictly increasing reference levels in $FT"))
+    H = ηₕ * z_top
+    isfinite(H) && H > 0 || throw(ArgumentError("SLEVEDecay requires a finite positive cutoff height, got $H"))
+    decay(r) = b_sleve(r, Float64(H), Float64(s))
+
+    # Continue each boundary half-cell linearly into the halos. This mirrors
+    # the first ghost center about the wall and avoids folding below ground.
+    bottom = centers[Hz+1]
+    top = centers[Hz+Nz]
+    lower = (decay(bottom) - 1) / bottom
+    upper = -decay(top) / (z_top - top)
+    function basis(r)
+        r < 0 && return 1 + lower * r
+        r > z_top && return upper * (r - z_top)
+        return decay(r)
+    end
+
+    bᶜ, bᶠ = basis.(centers), basis.(faces)
+    ∂bᶜ = diff(bᶠ) ./ diff(faces)
+    ∂bᶠ = [lower; diff(bᶜ) ./ diff(centers); upper]
+    profile(values) = StaticStridesOffsetArray(on_architecture(arch, FT.(values)), -Hz)
+    return (bᶜ=profile(bᶜ), bᶠ=profile(bᶠ), ∂bᶜ=profile(∂bᶜ), ∂bᶠ=profile(∂bᶠ))
 end
 
 # 1D-in-z basis component (Center or Face in z, singleton x, y), zero-filled.
 @inline zcenter_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Nothing, Nothing, Center), topo, sz, halo)
 @inline zface_data(FT, arch, topo, sz, halo)   = new_data(FT, arch, (Nothing, Nothing, Face),   topo, sz, halo)
-
-function allocate_formulation(f::SLEVEDecay, FT, arch, sz, halo, topo, z_top)
-    if f.h !== nothing # already materialized: keep the data (see the LinearDecay method)
-        return Oceananigans.Architectures.on_architecture(arch,
-            SLEVEDecay(convert(FT, z_top), convert(FT, f.flat_fraction), convert(FT, f.decay_scale), f.h, f.∂x_h, f.∂y_h))
-    end
-    h    = centered_data(FT, arch, topo, sz, halo); fill!(h, 0)
-    ∂x_h = xface_data(FT, arch, topo, sz, halo); fill!(∂x_h, 0)
-    ∂y_h = yface_data(FT, arch, topo, sz, halo); fill!(∂y_h, 0)
-    return SLEVEDecay(convert(FT, z_top), convert(FT, f.flat_fraction), convert(FT, f.decay_scale), h, ∂x_h, ∂y_h)
-end
 
 function allocate_two_level_basis(FT, arch, sz, halo, topo)
     zc() = (a = zcenter_data(FT, arch, topo, sz, halo); fill!(a, 0); a)
@@ -52,7 +81,7 @@ function allocate_two_level_basis(FT, arch, sz, halo, topo)
     return TwoLevelBasis(zc(), zf(), zc(), zf(), zc(), zf(), zc(), zf())
 end
 
-function allocate_formulation(f::TwoLevelDecay, FT, arch, sz, halo, topo, z_top)
+function allocate_formulation(f::TwoLevelDecay, FT, arch, sz, halo, topo, z_top, rᶜ, rᶠ)
     # Preserve already-materialised data on rebuild (see LinearDecay variant).
     if f.h₁ !== nothing
         return Oceananigans.Architectures.on_architecture(arch,
@@ -128,15 +157,34 @@ function fill_terrain_slopes!(∂x_raw, ∂y_raw, h_field, grid)
     return nothing
 end
 
-function materialize_formulation!(f::LinearDecay, grid, topography)
-    h_field = terrain_height_field(grid, topography)
-    parent(f.h) .= parent(h_field)
-    fill_terrain_slopes!(f.∂x_h, f.∂y_h, h_field, grid)
+# At the ground b′ is most negative, so 1 + h b′(0) > 0 bounds every physical level.
+terrain_height_limit(f::LinearDecay) = f.z_top
+terrain_height_limit(f::SLEVEDecay) = f.flat_fraction * f.z_top * (f.decay_scale * tanh(inv(f.decay_scale)))
+
+function validate_terrain_heights(grid, heights)
+    f = grid.z.formulation
+    limit = terrain_height_limit(f)
+    lowest, highest = extrema(heights)
+    isfinite(lowest) && highest < limit ||
+        throw(ArgumentError("terrain heights must be finite and below $limit m to keep layers ordered, got $lowest to $highest m"))
+
+    # Mapped gaps are affine in h. Check the two extreme columns in storage
+    # precision: a positive Jacobian alone can still give coincident nodes.
+    if f isa SLEVEDecay
+        rᶜ, rᶠ, basis = on_architecture(CPU(), (grid.z.cᵃᵃᶜ, grid.z.cᵃᵃᶠ, f.basis))
+        for h in (lowest, highest)
+            zᶜ = rᶜ .+ h .* basis.bᶜ
+            zᶠ = rᶠ .+ h .* basis.bᶠ
+            all(zᶠ[k] < zᶜ[k] < zᶠ[k+1] for k in axes(zᶜ, 1)) ||
+                throw(ArgumentError("SLEVE levels overlap at $h m in $(eltype(grid)). Increase spacing or precision."))
+        end
+    end
     return nothing
 end
 
-function materialize_formulation!(f::SLEVEDecay, grid, topography)
+function materialize_formulation!(f::Union{LinearDecay, SLEVEDecay}, grid, topography)
     h_field = terrain_height_field(grid, topography)
+    validate_terrain_heights(grid, parent(h_field))
     parent(f.h) .= parent(h_field)
     fill_terrain_slopes!(f.∂x_h, f.∂y_h, h_field, grid)
     return nothing
@@ -280,17 +328,12 @@ function copy_horizontal_parent!(dest, values, grid)
     return nothing
 end
 
-function materialize_formulation_with_halos!(f::LinearDecay, grid, heights)
+function materialize_formulation_with_halos!(f::Union{LinearDecay, SLEVEDecay}, grid, heights)
+    validate_terrain_heights(grid, eltype(grid).(heights))
     ∂x, ∂y = terrain_slopes_with_halos(grid, heights)
-    copy_horizontal_parent!(f.h, heights, grid); copy_horizontal_parent!(f.∂x_h, ∂x, grid); copy_horizontal_parent!(f.∂y_h, ∂y, grid)
-    return nothing
-end
-
-function materialize_formulation_with_halos!(f::SLEVEDecay, grid, heights)
-    maximum(heights) < f.decay_scale * f.z_top ||
-        throw(ArgumentError("SLEVEDecay needs s z_top above the highest terrain, as ClimaCore's SLEVEAdaption"))
-    ∂x, ∂y = terrain_slopes_with_halos(grid, heights)
-    copy_horizontal_parent!(f.h, heights, grid); copy_horizontal_parent!(f.∂x_h, ∂x, grid); copy_horizontal_parent!(f.∂y_h, ∂y, grid)
+    copy_horizontal_parent!(f.h, heights, grid)
+    copy_horizontal_parent!(f.∂x_h, ∂x, grid)
+    copy_horizontal_parent!(f.∂y_h, ∂y, grid)
     return nothing
 end
 
@@ -313,11 +356,8 @@ grid. On such grids the terrain *slope* used by the dynamics comes from the grid
 """
 build_terrain_metrics(grid, stencil) = terrain_metrics_for_formulation(grid.z.formulation, stencil)
 
-terrain_metrics_for_formulation(f::LinearDecay, stencil) =
+terrain_metrics_for_formulation(f::Union{LinearDecay, SLEVEDecay}, stencil) =
     TerrainMetrics(f.h, f.∂x_h, f.∂y_h, f.z_top, stencil)
 
 terrain_metrics_for_formulation(f::TwoLevelDecay, stencil) =
     TerrainMetrics(f.h₁, f.∂x_h₁, f.∂y_h₁, f.z_top, stencil)
-
-terrain_metrics_for_formulation(f::SLEVEDecay, stencil) =
-    TerrainMetrics(f.h, f.∂x_h, f.∂y_h, f.z_top, stencil)

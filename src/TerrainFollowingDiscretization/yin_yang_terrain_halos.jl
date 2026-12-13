@@ -40,7 +40,7 @@ seam_terrain(f::SLEVEDecay) = f.h
 seam_terrain(f::TwoLevelDecay) = f.h₁   # materialize_terrain_with_halos! sets h₂ = 0
 
 @inline seam_decay(r, k, ℓz, f::LinearDecay) = b_linear(r, f.z_top)
-@inline seam_decay(r, k, ℓz, f::SLEVEDecay) = b_sleve(r, f)
+@inline seam_decay(r, k, ℓz, f::SLEVEDecay) = sleve_b(f.basis, k, ℓz)
 @inline seam_decay(r, k, ℓz, f::TwoLevelDecay) = sleve_b₁(f.basis, k, ℓz)
 
 @kernel function _receiver_terrain!(h̃, h, grid, ℓx, ℓy)

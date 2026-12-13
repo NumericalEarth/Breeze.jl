@@ -99,7 +99,7 @@ function Oceananigans.Grids.generate_coordinate(FT, topo, size, halo, coordinate
     # Allocate the formulation's terrain-component arrays (zero-filled; the
     # bottom of the domain is taken as z = 0, so z_top = Lz). Filled later by
     # `materialize_terrain!`.
-    formulation = allocate_formulation(coordinate.formulation, FT, arch, size, halo, topo, Lz)
+    formulation = allocate_formulation(coordinate.formulation, FT, arch, size, halo, topo, Lz, rᵃᵃᶜ, rᵃᵃᶠ)
     # Oceananigans reads the one-dimensional reciprocal reference spacings
     # `Δr⁻¹ᵃᵃᶜ`, `Δr⁻¹ᵃᵃᶠ` from `grid.z.Δ⁻¹ᵃᵃᶜ`, `grid.z.Δ⁻¹ᵃᵃᶠ`; compute them as
     # Oceananigans does for its own vertical discretizations.
