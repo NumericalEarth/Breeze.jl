@@ -169,6 +169,35 @@ end
 
     # θᵇ depends on total moisture, not only on liquid, so it differs from θᵉ without condensate too
     @test θᵇ(T, p, MoistureMassFractions(qᵛ⁺(T, p), 0.0, 0.0)) > θᵉ(T, p, MoistureMassFractions(qᵛ⁺(T, p), 0.0, 0.0))
+
+    # Conservation alone cannot tell θᵉ or θᵇ from any function of them and qᵗ, so also compare
+    # values with the mixing-ratio forms: equation 4.5.11 of Emanuel (1994) for θᵉ, and equations
+    # (16)-(17) of Durran and Klemp (1982) for θᵇ, extended to subsaturated air by the ℋ factor.
+    cᵖᵈ = constants.dry_air.heat_capacity
+    cˡ = constants.liquid.heat_capacity
+    Tᵣ = constants.energy_reference_temperature
+    function mixing_ratio_forms(T, p, q)
+        qᵈ = 1 - q.vapor - q.liquid - q.ice
+        rᵛ = q.vapor / qᵈ
+        rᵗ = (q.vapor + q.liquid + q.ice) / qᵈ
+        pᵛ = p * rᵛ / (Rᵈ / Rᵛ + rᵛ)
+        pᵈ = p - pᵛ
+        ℋ = pᵛ / pᵛ⁺(T)
+        ℒˡ = liquid_latent_heat(T, constants)
+        cᵖ = cᵖᵈ + rᵗ * cˡ
+        θᵉ_emanuel = T * (pˢᵗ / pᵈ)^(Rᵈ / cᵖ) * ℋ^(- rᵛ * Rᵛ / cᵖ) * exp(ℒˡ * rᵛ / (cᵖ * T))
+        θᵉ_dry = T * (pˢᵗ / pᵈ)^(Rᵈ / cᵖᵈ) * ℋ^(- rᵛ * Rᵛ / cᵖᵈ) * exp(ℒˡ * rᵛ / (cᵖᵈ * T))
+        θ_durran_klemp = θᵉ_dry * (T / Tᵣ)^(cˡ * rᵗ / cᵖᵈ)
+        return θᵉ_emanuel, θ_durran_klemp
+    end
+
+    for (T, p, q) in ((T, p, fractions(T, p)),
+                      (300.0, 1e5, MoistureMassFractions(0.01, 0.0, 0.0)),
+                      (250.0, 5e4, MoistureMassFractions(0.002, 0.001, 0.001)))
+        θᵉ_emanuel, θ_durran_klemp = mixing_ratio_forms(T, p, q)
+        @test θᵉ(T, p, q) ≈ θᵉ_emanuel rtol=1e-12
+        @test θᵇ(T, p, q) ≈ θ_durran_klemp rtol=1e-12
+    end
 end
 
 # Regression test for #659 / PR #656: the definition of virtual potential temperature. The buoyancy
