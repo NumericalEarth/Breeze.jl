@@ -343,7 +343,7 @@ end
 @inline projected_surface_pressure(pˢ⁰, F, p̄) = @inbounds p̄[1, 1] + F
 
 # The mean of the surface pressure that the projection keeps, or nothing for `:last_degree`
-projection_surface_mean(pˢ, T = nothing) = SURFACE_PRESSURE_PROJECTION[] === :truncation ? area_mean(pˢ, T, :projection_mean) : nothing
+projection_surface_mean(pˢ, T = nothing) = SURFACE_PRESSURE_PROJECTION[] === :truncation ? area_mean(pˢ, T, :projection_mean, :projection_mean_weighted) : nothing
 keeps_truncation() = SURFACE_PRESSURE_PROJECTION[] === :truncation
 
 @kernel function _pack_projection_fields!(F, grid, ρθ, u, v, pˢ, p̄, coslat, A, B, g)
@@ -463,7 +463,7 @@ function HydrostaticEquations.project_surface_pressure!(op::BatchedOperator, dyn
     F = view(T.scratch.grid, :, 1:1)
     ŝ = view(T.scratch.spectral, :, 1:1)
     if keeps_truncation()
-        p̄ = area_mean(dynamics.surface_pressure, T, :surface_mean)
+        p̄ = area_mean(dynamics.surface_pressure, T, :surface_mean, :surface_mean_weighted)
         F .= pˢ .- p̄
         analysis!(T.scratch.spectral, F, T, arch, 1)
         ŝ .*= (T.degrees .< T.lmax)
