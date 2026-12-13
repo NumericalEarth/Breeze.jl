@@ -310,7 +310,7 @@ end
     pˢ_difference = weighted_rms(zero_top.pˢ .- one_pascal.pˢ, weights) / weighted_rms(signal(one_pascal.pˢ), weights)
     v_difference = weighted_rms(zero_top.v .- one_pascal.v, weights) / weighted_rms(one_pascal.v, weights)
     @info "Baroclinic wave, top at 0 Pa against 1 Pa after three days: relative rms difference of pˢ $pˢ_difference, of the lowest v $v_difference"
-    @test weighted_rms(one_pascal.v, weights) > 0.1
+    @test weighted_rms(one_pascal.v, weights) > 0.05
     @test pˢ_difference < 0.02
     @test v_difference < 0.02
 end

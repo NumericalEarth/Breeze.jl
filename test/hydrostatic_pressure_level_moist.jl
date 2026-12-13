@@ -156,8 +156,8 @@ end
 
 @testset "Moist air at rest stays at rest with the model top at p = 0" begin
     model = pressure_level_slice(flux_limited_weno; top_pressure = 0.0, surface_geopotential = 0)
-    set!(model; pˢ = 1e5, θ = z -> 288 + 4.5e-3z, u = 0)
-    set!(model; qᵗ = z -> 0.008 * exp(-z / 2000))
+    set!(model; pˢ = 1e5, θ = (x, z) -> 288 + 4.5e-3z, u = 0)
+    set!(model; qᵗ = (x, z) -> 0.008 * exp(-z / 2000))
     water(model) = total_mass(model, model.moisture_density) + total_mass(model, model.microphysical_fields.ρqʳ)
     water₀ = water(model)
     for _ in 1:12
