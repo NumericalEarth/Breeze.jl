@@ -87,6 +87,90 @@ using GPUArraysCore: @allowscalar
     @test all(interior(θᵇ_density_field) .> 0)
 end
 
+# Equivalent and stability-equivalent potential temperature are conserved along reversible
+# moist adiabats, both before and after the parcel saturates.
+@testset "Equivalent potential temperature conservation" begin
+    using Breeze.AtmosphereModels.Diagnostics: equivalent_potential_temperature,
+                                               stability_equivalent_potential_temperature
+    using Breeze.Thermodynamics: mixture_heat_capacity, liquid_latent_heat,
+                                 saturation_vapor_pressure, PlanarLiquidSurface
+
+    constants = ThermodynamicConstants(Float64)
+    pˢᵗ = 1e5
+    Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
+    θᵉ(T, p, q) = equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+    θᵇ(T, p, q) = stability_equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+
+    # Unsaturated adiabat: T = θ (p / pˢᵗ)^(Rᵐ / cᵖᵐ) with constant vapor
+    q = MoistureMassFractions(0.005, 0.0, 0.0)
+    κᵐ = mixture_gas_constant(q, constants) / mixture_heat_capacity(q, constants)
+    pressures = range(1e5, 8e4, length=5)
+    temperatures = [300 * (p / pˢᵗ)^κᵐ for p in pressures]
+    @test all(Breeze.Thermodynamics.relative_humidity.(temperatures, pressures, Ref(q), Ref(constants)) .< 1)
+    θᵉs = θᵉ.(temperatures, pressures, Ref(q))
+    θᵇs = θᵇ.(temperatures, pressures, Ref(q))
+    @test all(θᵉs .≈ θᵉs[1])
+    @test all(θᵇs .≈ θᵇs[1])
+
+    # Reversible adiabat through the lifting condensation level. Above it, the first law per unit
+    # mass, cᵖᵐ dT + ℒˡ dqᵛ = Rᵐ T dp / p, is integrated with qᵛ = qᵛ⁺(T, p) at fixed qᵗ.
+    qᵗ = 0.015
+    qᵈ = 1 - qᵗ
+    pᵛ⁺(T) = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    qᵛ⁺(T, p) = qᵈ * Rᵈ / Rᵛ * pᵛ⁺(T) / (p - pᵛ⁺(T))
+    fractions(T, p) = (qᵛ = min(qᵗ, qᵛ⁺(T, p)); MoistureMassFractions(qᵛ, qᵗ - qᵛ, 0.0))
+
+    function dTdp(T, p)
+        q = fractions(T, p)
+        cᵖᵐ = mixture_heat_capacity(q, constants)
+        Rᵐ = mixture_gas_constant(q, constants)
+        ℒˡ = liquid_latent_heat(T, constants)
+        δ = 1e-3
+        ∂qᵛ∂T = (qᵛ⁺(T + δ, p) - qᵛ⁺(T - δ, p)) / 2δ
+        ∂qᵛ∂p = - qᵛ⁺(T, p) / (p - pᵛ⁺(T))
+        return (Rᵐ * T / p - ℒˡ * ∂qᵛ∂p) / (cᵖᵐ + ℒˡ * ∂qᵛ∂T)
+    end
+
+    # Lift dry adiabatically from 1000 hPa to the lifting condensation level, found by bisection
+    T₀, p₀ = 300.0, 1e5
+    q₀ = fractions(T₀, p₀)
+    @test q₀.liquid == 0
+    θᵉ₀ = θᵉ(T₀, p₀, q₀)
+    θᵇ₀ = θᵇ(T₀, p₀, q₀)
+
+    κᵐ = mixture_gas_constant(q₀, constants) / mixture_heat_capacity(q₀, constants)
+    Tᵈ(p) = T₀ * (p / p₀)^κᵐ
+    pᴸ, pᴴ = 5e4, p₀
+    for _ in 1:60
+        pᴹ = (pᴸ + pᴴ) / 2
+        qᵛ⁺(Tᵈ(pᴹ), pᴹ) > qᵗ ? (pᴴ = pᴹ) : (pᴸ = pᴹ)
+    end
+    T, p = Tᵈ(pᴴ), pᴴ
+    @test θᵉ(T, p, fractions(T, p)) ≈ θᵉ₀
+    @test θᵇ(T, p, fractions(T, p)) ≈ θᵇ₀
+
+    # Then integrate the saturated adiabat to 500 hPa with fourth-order Runge-Kutta
+    N = 1000
+    Δp = (5e4 - p) / N
+    for n in 1:N
+        k₁ = dTdp(T, p)
+        k₂ = dTdp(T + Δp/2 * k₁, p + Δp/2)
+        k₃ = dTdp(T + Δp/2 * k₂, p + Δp/2)
+        k₄ = dTdp(T + Δp * k₃, p + Δp)
+        T += Δp * (k₁ + 2k₂ + 2k₃ + k₄) / 6
+        p += Δp
+    end
+
+    q = fractions(T, p)
+    @test q.liquid > 0.005
+    @test θᵉ(T, p, q) ≈ θᵉ₀ rtol=1e-8
+    @test θᵇ(T, p, q) ≈ θᵇ₀ rtol=1e-8
+
+    # θᵇ depends on total moisture, not only on liquid, so it differs from θᵉ without condensate too
+    @test θᵇ(T, p, MoistureMassFractions(qᵛ⁺(T, p), 0.0, 0.0)) > θᵉ(T, p, MoistureMassFractions(qᵛ⁺(T, p), 0.0, 0.0))
+end
+
 # Regression test for #659 / PR #656: the definition of virtual potential temperature. The buoyancy
 # of the turbulence closures differentiates the density potential temperature, which is the virtual
 # potential temperature wherever there is no condensate, as in this subsaturated column.
