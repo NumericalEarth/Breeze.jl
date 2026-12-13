@@ -7,6 +7,8 @@ using Breeze.Thermodynamics: dry_air_gas_constant, compute_hydrostatic_reference
                              surface_pressure_from_cell_center
 using Breeze.AtmosphereModels: dynamics_pressure, standard_pressure, total_density,
                                density_potential_temperature
+using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
+using Breeze.Thermodynamics: TetensFormula
 using Oceananigans.TurbulenceClosures: buoyancy_force
 using Oceananigans
 using Oceananigans.Operators: Δzᶜᶜᶜ
@@ -321,6 +323,58 @@ end
     set!(model.dynamics.pressure_anomaly, FT(1000))
     ph_with_shifted_gauge = Breeze.AtmosphereModels.compute_hydrostatic_pressure!(CenterField(grid), model)
     @test ph_with_shifted_gauge ≈ ph
+end
+
+@testset "Moist hydrostatic pressure computation [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(1, 1, 20), x=(0, 1000), y=(0, 1000), z=(0, 10000))
+    # The Kessler scheme requires the Tetens saturation vapor pressure.
+    constants = ThermodynamicConstants(FT; saturation_vapor_pressure=TetensFormula(FT))
+    g = constants.gravitational_acceleration
+    p₀ = FT(101325)
+    T₀ = FT(300)
+
+    # Condensate carries mass but exerts no partial pressure, so it enters the mixture gas constant
+    # through the dry-air fraction qᵈ = 1 - qᵛ - qˡ. The Kessler case distinguishes Rᵐ from both
+    # the dry Rᵈ and a vapor-only (1 - qᵛ) Rᵈ + qᵛ Rᵛ.
+    cases = (vapor = (microphysics = nothing,
+                      q = MoistureMassFractions(FT(0.02)),
+                      moisture = (; qᵗ = FT(0.02))),
+             condensate = (microphysics = DCMIP2016KesslerMicrophysics(FT),
+                           q = MoistureMassFractions(FT(0.015), FT(0.005)),
+                           moisture = (qᵛ = FT(0.015), qᶜˡ = FT(0.003), qʳ = FT(0.002))))
+
+    for (name, case) in pairs(cases)
+        @testset "$name" begin
+            dynamics = CompressibleDynamics(ExplicitTimeStepping(); base_pressure=p₀)
+            model = AtmosphereModel(grid; dynamics, microphysics=case.microphysics,
+                                    thermodynamic_constants=constants)
+
+            # An isothermal moist column in exact hydrostatic balance, ∂p/∂z = -ρg with
+            # ρ = p / (Rᵐ T₀), decays with the moist scale height Hᵐ = Rᵐ T₀ / g.
+            Rᵐ = mixture_gas_constant(case.q, constants)
+            Hᵐ = Rᵐ * T₀ / g
+            ρ_exact(x, y, z) = p₀ * exp(-z / Hᵐ) / (Rᵐ * T₀)
+            # Temperature is set after the moisture, so that its inversion sees the condensate.
+            set!(model; ρ=ρ_exact, case.moisture..., enforce_mass_conservation=false)
+            set!(model; T=T₀, enforce_mass_conservation=false)
+
+            T_interior = interior(model.temperature)
+            @test @allowscalar maximum(abs.((T_interior .- T₀) ./ T₀)) < FT(1e-5)
+
+            ph = Breeze.AtmosphereModels.compute_hydrostatic_pressure!(CenterField(grid), model)
+
+            # The exact cell mean of p₀ exp(-z / Hᵐ) over each cell.
+            p_expected = CenterField(grid)
+            @allowscalar for k in 1:grid.Nz
+                zᵇ = znode(1, 1, k, grid, Center(), Center(), Face())
+                Δz = Δzᶜᶜᶜ(1, 1, k, grid)
+                p_expected[1, 1, k] = p₀ * exp(-zᵇ / Hᵐ) * (Hᵐ / Δz) * (1 - exp(-Δz / Hᵐ))
+            end
+
+            @test interior(ph) ≈ interior(p_expected) rtol=10sqrt(eps(FT))
+        end
+    end
 end
 
 @testset "Azimuthal-mean diagnostic [$(FT)]" for FT in test_float_types()
