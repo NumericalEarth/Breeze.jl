@@ -31,10 +31,11 @@ The choice between `reltol` and `abstol` follows the *natural scale* of the resi
   physically or numerically meaningful temperature increment, yet reached in a handful of
   iterations by both Newton (quadratic) and secant (superlinear).
 * Quantities that range over orders of magnitude use a **relative** tolerance against an
-  algorithm-supplied `scale`. The dewpoint solve iterates on a saturation-vapor-pressure
-  residual (Pa), which spans roughly two decades over the atmospheric temperature range, so
-  it uses `reltol = 1e-4` against the vapor pressure; an absolute Pa tolerance would be
-  meaningless across that range.
+  algorithm-supplied `scale`. The saturation vapor pressure spans many decades over the
+  atmospheric temperature range, so the dewpoint solve iterates on the logarithm of the ratio
+  of saturation to actual vapor pressure, with `scale = 1` and `reltol = 1e-4`, which bounds
+  the relative error in vapor pressure; an absolute Pa tolerance would be meaningless across
+  that range.
 * No tolerance is taken below the rounding noise of the residual. A residual such as
   `θ(T) - θ₀` is a difference of numbers of size `scale`, so it is computed only to within a
   few units in the last place of `scale`: in `Float32` near 300 K that is ~1e-4 K, the default
