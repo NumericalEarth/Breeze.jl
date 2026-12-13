@@ -1937,8 +1937,8 @@ end
     operator(kind) = try
         ext.SPECTRAL_TRANSFORM[] = kind
         grid = spectral_column_grid(CPU(), Float64; truncation = 21, σ_faces = collect(range(1, 0, length = 5)))
-        model = AtmosphereModel(grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5), coriolis = nothing)
-        model.dynamics.horizontal_operator
+        model = AtmosphereModel(grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), coriolis = nothing)
+        model.dynamics.discretization
     finally
         ext.SPECTRAL_TRANSFORM[] = default
     end
