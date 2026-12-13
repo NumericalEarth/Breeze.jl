@@ -49,9 +49,8 @@ specific humidity at fixed density, ``pᵛ⁺ / (ρ Rᵛ T)``, decrease with war
 which the tropical tropopause (about 190 K) reaches.
 
 Compared to the default integrated Clausius–Clapeyron formulation the polynomial agrees
-to within 0.2 % (liquid, 233–313 K) while replacing a `^` and an `exp` with a
-Horner chain — approximately 70× cheaper per call on CPU Float64 and, within the fits'
-range, free of the FP64 transcendental penalty on GPUs. See `ClausiusClapeyron` and
+to within 0.2 % (liquid, 233–313 K) while replacing the `^` with a Horner chain. The
+low-temperature tail is selected with `ifelse`, so every call also evaluates one `exp`. See `ClausiusClapeyron` and
 `TetensFormula` for the alternative formulations.
 
 Example
@@ -96,20 +95,20 @@ const FlatauPolynomialThermodynamicConstants{FT, C, I, FP<:FlatauPolynomial} = T
 
 # The polynomial `coefficients` in x = T - Tᵣ above Tₘ = Tᵣ - δT, and below Tₘ the
 # Clausius–Clapeyron tail pₘ exp[b (1/Tₘ - 1/T)] with b = Tₘ² p′(Tₘ) / pₘ, which matches
-# the value and slope of the polynomial at Tₘ. A branch rather than `ifelse` keeps the `exp`
-# off the polynomial's path; temperature varies smoothly, so a warp rarely straddles Tₘ.
+# the value and slope of the polynomial at Tₘ. Both are evaluated and `ifelse` selects one, so
+# the function has no branch on the temperature (GPU kernels, Reactant tracing, AD). The tail's
+# argument is clamped at Tₘ above Tₘ, where its value is discarded.
 @inline function flatau_saturation_vapor_pressure(T, fp, coefficients)
     x = T - fp.reference_temperature
     xₘ = - fp.minimum_temperature_offset
-    if x >= xₘ
-        return evalpoly(x, coefficients)
-    else
-        Tₘ = fp.reference_temperature + xₘ
-        pₘ = evalpoly(xₘ, coefficients)
-        derivative_coefficients = ntuple(n -> n * coefficients[n+1], length(coefficients) - 1)
-        b = Tₘ^2 * evalpoly(xₘ, derivative_coefficients) / pₘ
-        return pₘ * exp(b * (1 / Tₘ - 1 / T))
-    end
+    Tₘ = fp.reference_temperature + xₘ
+    pₘ = evalpoly(xₘ, coefficients)
+    derivative_coefficients = ntuple(n -> n * coefficients[n+1], length(coefficients) - 1)
+    b = Tₘ^2 * evalpoly(xₘ, derivative_coefficients) / pₘ
+    Tᵗ = min(T, Tₘ)
+    polynomial = evalpoly(x, coefficients)
+    tail = pₘ * exp(b * (1 / Tₘ - 1 / Tᵗ))
+    return ifelse(x >= xₘ, polynomial, tail)
 end
 
 """

@@ -558,11 +558,9 @@ For performance-sensitive configurations Breeze provides
 polynomial fits of [Flatau1992](@citet) to the liquid and ice saturation curves
 (the relative-error-norm coefficient sets in operational use in WRF-family
 microphysics). The polynomial agrees with the integrated Clausius–Clapeyron
-formulation to within 0.2 % over 233–313 K (liquid) while replacing a `^` and an
-`exp` with a Horner evaluation — roughly 70× cheaper per call on CPU
-`Float64` and free of the FP64 transcendental penalty on GPUs, which matters because
-`SaturationAdjustment` evaluates the saturation curve inside a secant iteration in
-every cell at every stage. Below the fits' range (193.16 K, warmer than the tropical
+formulation to within 0.2 % over 233–313 K (liquid) while replacing the `^` with a
+Horner evaluation. The low-temperature tail below is selected with `ifelse`, so each
+evaluation also computes one `exp`. Below the fits' range (193.16 K, warmer than the tropical
 tropopause) the saturation vapor pressure continues as a Clausius–Clapeyron exponential
 that matches the polynomial's value and slope at 193.16 K:
 
