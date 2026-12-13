@@ -24,15 +24,19 @@ MultiRegion.latitude_longitude_grid(::TerrainYinYangGrid; kwargs...) =
 
 # The same horizontal interpolation must be used for heights and fields.
 # Values outside the interior of a supplied panel can be missing or stale.
-function terrain_height_field(grid::TerrainYinYangGrid, heights::Union{Tuple, AbstractArray})
-    length(heights) == 2 && all(h -> h isa AbstractArray, heights) ||
-        throw(ArgumentError("Provide one height array per panel (Yin, Yang)."))
+function terrain_height_field(grid::TerrainYinYangGrid, heights::Union{Tuple, NamedTuple, AbstractArray})
+    length(heights) == 2 || throw(ArgumentError("Provide one topography per panel (Yin, Yang)."))
     h = Field{Center, Center, Nothing}(grid)
     for r in 1:2
         panel = getregion(h, r)
+        values = heights[r]
+        if values isa Function
+            set!(panel, values)
+            continue
+        end
+        values isa AbstractArray || throw(ArgumentError("Panel $r needs a height array or a function of longitude and latitude."))
         Nx, Ny = size(panel)[1:2]
         Hx, Hy = halo_size(panel.grid)[1:2]
-        values = heights[r]
         full = (Nx + 2Hx, Ny + 2Hy)
         if size(values) in (full, (full..., 1))
             values = view(values, Hx+1:Hx+Nx, Hy+1:Hy+Ny, 1)
@@ -48,13 +52,13 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Set both panels from `topography(λ, φ)` or a pair of height arrays `(yin, yang)`.
-Supply each panel's interior or its full horizontal parent array. Input halos
+Set both panels from `topography(λ, φ)` or a pair `(yin, yang)`. Each entry
+can be a function or an array covering the panel interior or full parent. Input halos
 are ignored. The same interpolation that fills a field's seam halos supplies
 the terrain there. Each panel then computes slopes in its own coordinates.
 """
 function materialize_terrain!(grid::TerrainYinYangGrid, topography)
-    isnothing(topography) && throw(ArgumentError("Supply a topography function or a pair of panel height arrays."))
+    isnothing(topography) && throw(ArgumentError("Supply a topography function or one topography per panel."))
     h = terrain_height_field(grid, topography)
     # Check both panels, including interpolated heights, before changing either.
     for r in 1:2

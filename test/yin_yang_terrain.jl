@@ -156,6 +156,12 @@ end
         @test terrain() == original
         @test_throws ArgumentError materialize_terrain!(yy, (yin,))
         @test_throws ArgumentError materialize_terrain!(yy, (yin, zeros(2, 2)))
+
+        # The original spelling also accepted a separate function on each panel.
+        materialize_terrain_with_halos!(yy, ((λ, φ) -> 100, (λ, φ) -> 200))
+        separate = terrain()
+        materialize_terrain!(yy, (yin, fill(200, dims)))
+        @test terrain() == separate
     end
 
     @testset "An unused short scale cannot change the panel height" begin
