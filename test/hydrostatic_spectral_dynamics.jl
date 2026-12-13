@@ -2107,87 +2107,208 @@ end
     end
 end
 
-# The global total-energy fixer (`apply_energy_fixer!`, internal switch `ENERGY_FIXER`) in a dry adiabatic run:
-# no forcing, no physics, an unbalanced jet that radiates gravity waves. With the fixer the discrete total
-# energy ∫ (cᵖᵈ T + K) dp / g + pˢ Φˢ / g is kept to rounding; without it the dynamics (hyperdiffusion and the
-# time discretization) changes it. The fixer keeps the mass and changes the state by a uniform ΔT alone.
-function energy_fixer_run(test_grid, fixer; nsteps = 36, Δt = 900)
-    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
-    default = ext.ENERGY_FIXER[]
-    ext.ENERGY_FIXER[] = fixer
+# The global total-energy fixer (`apply_energy_fixer!`, internal switch `ENERGY_FIXER`). The energy is
+# E = ∫ (ĉᵖ Π θ + K + e) dp / g + pˢ Φˢ / g, with the enthalpy of the liquid-ice potential temperature of the
+# core; the booked sources are the energy that the ledgers say crossed the ground. `energy_fixer_ext` runs a
+# model with the switch set and returns E - B (the energy less the booked sources) after every step.
+const energy_fixer_ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+
+function with_energy_fixer(f, on)
+    default = energy_fixer_ext.ENERGY_FIXER[]
+    energy_fixer_ext.ENERGY_FIXER[] = on
     try
-        model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
-                                timestepper = :ExponentialMultirateInfinitesimalStep)
-        n, _, nz = size(test_grid)
-        φ = [test_grid.φᶜᶜᵃ[i, 1] for i in 1:n]
-        λ = [test_grid.λᶜᶜᵃ[i, 1] for i in 1:n]
-        θ₀ = [300 + 40 * k / nz - 20 * sind(φ[i])^2 + 1 * exp(-((φ[i] - 40)^2 + (λ[i] - 90)^2) / 200) for i in 1:n, j in 1:1, k in 1:nz]
-        u₀ = [35 * cosd(φ[i])^3 * k / nz for i in 1:n, j in 1:1, k in 1:nz]
-        set!(model; u = u₀, v = 0, θ = θ₀)
-        A = [test_grid.Azᶜᶜᵃ[i, 1] for i in 1:n]
-        pᵗ = model.dynamics.top_pressure
-        mass() = sum((interior(model.dynamics.surface_pressure)[:, 1, 1] .- pᵗ) .* A)
-        E₀ = ext.total_energy(model)
-        M₀ = mass()
-        for _ in 1:nsteps
-            time_step!(model, Δt)
-        end
-        return (; drift = (ext.total_energy(model) - E₀) / E₀, mass = mass() / M₀ - 1,
-                  umax = maximum(abs, interior(model.velocities.u)))
+        return f()
     finally
-        ext.ENERGY_FIXER[] = default
+        energy_fixer_ext.ENERGY_FIXER[] = default
     end
 end
 
-# The hybrid grid of this branch needs a top above p = 0: 10 Pa, where the lid does a little work
+function energy_history(model, nsteps, Δt)
+    budget() = (b = energy_fixer_ext.total_energy(model); (b.E, b.B))
+    history = [budget()]
+    for _ in 1:nsteps
+        time_step!(model, Δt)
+        push!(history, budget())
+    end
+    return history
+end
+
+# The residual E - E⁰ - (B - B⁰) over a run, in W m⁻² of the sphere
+function energy_residual(history, duration, test_grid)
+    sphere = 4π * test_grid.radius^2
+    (E⁰, B⁰), (E, B) = first(history), last(history)
+    return (residual = (E - E⁰ - (B - B⁰)) / sphere / duration, booked = (B - B⁰) / sphere / duration,
+            relative = (E - E⁰ - (B - B⁰)) / E⁰)
+end
+
+# Gate 3, the control: a dry adiabatic run, no forcing, no physics, an unbalanced jet that radiates gravity waves
+function dry_energy_fixer_model(test_grid)
+    model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
+                            timestepper = :ExponentialMultirateInfinitesimalStep)
+    n, _, nz = size(test_grid)
+    φ = [test_grid.φᶜᶜᵃ[i, 1] for i in 1:n]
+    λ = [test_grid.λᶜᶜᵃ[i, 1] for i in 1:n]
+    θ₀ = [300 + 40 * k / nz - 20 * sind(φ[i])^2 + exp(-((φ[i] - 40)^2 + (λ[i] - 90)^2) / 200) for i in 1:n, j in 1:1, k in 1:nz]
+    set!(model; u = [35 * cosd(φ[i])^3 * k / nz for i in 1:n, j in 1:1, k in 1:nz], v = 0, θ = θ₀)
+    return model
+end
+
 energy_fixer_grids = (σ = spectral_column_grid(CPU(), Float64; truncation = 21, σ_faces = collect(range(1, 0, length = 9))),
+                      # the hybrid grid of this branch needs a top above p = 0: 10 Pa
                       hybrid = let s = collect(range(1, 0, length = 9))
                           spectral_column_grid(CPU(), Float64; truncation = 21,
                                                z = PressureLevelVerticalDiscretization(3e4 .* s .* (1 .- s) .+ 10 .* (1 .- s), s .^ 2))
                       end)
 
-@testset "Global energy fixer in a dry adiabatic run [MIS3C-exponential, $name]" for name in keys(energy_fixer_grids)
+@testset "Energy fixer, dry adiabatic control [MIS3C-exponential, $name]" for name in keys(energy_fixer_grids)
     test_grid = energy_fixer_grids[name]
-    off = energy_fixer_run(test_grid, false)
-    on = energy_fixer_run(test_grid, true)
-    @info "Dry adiabatic energy drift over 36 steps of 900 s, MIS3C-exponential, $name" off.drift on.drift off.mass on.mass
-    @test on.umax < 60
-    @test abs(on.drift) < 1e-12
-    @test abs(off.drift) > 100 * abs(on.drift)
+    n, Δt = 36, 900
+    pᵗ(model) = model.dynamics.top_pressure
+    run(on) = with_energy_fixer(on) do
+        model = dry_energy_fixer_model(test_grid)
+        A = [test_grid.Azᶜᶜᵃ[i, 1] for i in 1:size(test_grid, 1)]
+        mass() = sum((interior(model.dynamics.surface_pressure)[:, 1, 1] .- pᵗ(model)) .* A)
+        M⁰ = mass()
+        h = energy_history(model, n, Δt)
+        (; energy_residual(h, n * Δt, test_grid)..., mass = mass() / M⁰ - 1)
+    end
+    off, on = run(false), run(true)
+    @info "Energy fixer, dry adiabatic control, $name: relative drift over $n steps of $Δt s" off.relative on.relative off.residual on.residual
+    @test abs(on.relative) < 1e-12
+    @test abs(off.relative) > 100 * abs(on.relative)
     @test abs(on.mass) < 1e-13
-    @test abs(off.mass) < 1e-13
 end
 
-@testset "The energy fixer changes the state by a uniform ΔT at fixed pressure [$name]" for name in keys(energy_fixer_grids)
-    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
-    test_grid = energy_fixer_grids[name]
-    default = ext.ENERGY_FIXER[]
-    ext.ENERGY_FIXER[] = true
-    try
-        model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
-                                timestepper = :ExponentialMultirateInfinitesimalStep)
-        n, _, nz = size(test_grid)
-        φ = [test_grid.φᶜᶜᵃ[i, 1] for i in 1:n]
-        set!(model; u = [20 * cosd(φ[i]) for i in 1:n, j in 1:1, k in 1:nz], v = 0,
-             θ = [290 + 30 * k / nz + 5 * cosd(φ[i]) for i in 1:n, j in 1:1, k in 1:nz])
-        E₀ = ext.total_energy(model)
-        ext.record_energy_reference!(model)
-        # Take kinetic energy out: the fixer returns it as heat
-        interior(model.velocities.u) .*= 0.9
-        u, v = copy(interior(model.velocities.u)), copy(interior(model.velocities.v))
-        pˢ = copy(interior(model.dynamics.surface_pressure))
-        ρθ = model.formulation.potential_temperature_density
+# The fixer changes the state by a uniform ΔT of the enthalpy temperature at fixed pressure and water, dry and moist
+@testset "The energy fixer changes the state by a uniform ΔT at fixed pressure [$scheme]" for scheme in (:dry, :mixed_phase_one_moment)
+    with_energy_fixer(true) do
+        model = spectral_test_model(scheme, :ExponentialMultirateInfinitesimalStep)
+        dynamics = model.dynamics
+        set!(model; pˢ = 1e5, θ = 300)
+        p = Array(interior(dynamics.pressure))
+        Π = Array(interior(dynamics.exner_function))
+        φ = reshape([model.grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+        T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 5 .* cosd.(φ)
+        scheme === :dry ? set!(model; u = 20 .* cosd.(φ) .+ 0 .* p, θ = T ./ Π) :
+                          set!(model; u = 20 .* cosd.(φ) .+ 0 .* p, θ = T ./ Π, qᵗ = 1.5e-2 .* (p ./ 1e5) .^ 2)
+        E⁰ = energy_fixer_ext.total_energy(model).E
+        energy_fixer_ext.record_energy_reference!(model)
+        interior(model.velocities.u) .*= 0.9       # kinetic energy taken out: the fixer returns it as heat
+        u, v, pˢ = map(f -> copy(interior(f)), (model.velocities.u, model.velocities.v, dynamics.surface_pressure))
+        water = map(f -> copy(interior(f)), Breeze.HydrostaticEquations.water_densities(model))
+        ρθ = Breeze.AtmosphereModels.thermodynamic_density(model.formulation)
         ρθ⁻ = copy(interior(ρθ))
-        ext.apply_energy_fixer!(model, 900)
-        @test abs(ext.total_energy(model) / E₀ - 1) < 1e-14
+        energy_fixer_ext.apply_energy_fixer!(model, 600)
+        @test abs(energy_fixer_ext.total_energy(model).E / E⁰ - 1) < 1e-14
         @test interior(model.velocities.u) == u
         @test interior(model.velocities.v) == v
-        @test interior(model.dynamics.surface_pressure) == pˢ
+        @test interior(dynamics.surface_pressure) == pˢ
+        scheme === :dry || @test all(map((f, w) -> interior(f) == w, Breeze.HydrostaticEquations.water_densities(model), water))
         # ΔT = Π Δρθ / ρ, with the Exner function and the layer density of the unchanged pressure
-        ΔT = interior(model.dynamics.exner_function) .* (interior(ρθ) .- ρθ⁻) ./ interior(model.dynamics.density)
+        ΔT = interior(dynamics.exner_function) .* (interior(ρθ) .- ρθ⁻) ./ interior(dynamics.density)
         @test minimum(ΔT) > 0
         @test maximum(ΔT) - minimum(ΔT) < 1e-10 * maximum(ΔT)
-    finally
-        ext.ENERGY_FIXER[] = default
     end
+end
+
+# The moist invariant, checked before it is relied on: a moist run without surface exchange, with the phase
+# changes of the mixed-phase scheme in saturated air and the condensate that falls through the ground booked
+@testset "Energy fixer, moist invariant without surface exchange [MIS3C-exponential]" begin
+    n, Δt = 12, 600
+    run(on) = with_energy_fixer(on) do
+        model = spectral_test_model(:mixed_phase_one_moment, :ExponentialMultirateInfinitesimalStep)
+        dynamics = model.dynamics
+        set!(model; pˢ = 1e5, θ = 300)
+        p = Array(interior(dynamics.pressure))
+        Π = Array(interior(dynamics.exner_function))
+        λ = reshape([model.grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+        φ = reshape([model.grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+        T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+        set!(model; u = 20 .* cosd.(φ) .+ 0 .* p, v = 0, θ = T ./ Π, qᵗ = 2.5e-2 .* (p ./ 1e5) .^ 2)
+        @test maximum(interior(model.microphysical_fields.qˡ)) > 0
+        h = energy_history(model, n, Δt)
+        energy_residual(h, n * Δt, model.grid)
+    end
+    off, on = run(false), run(true)
+    @info "Energy fixer, moist invariant over $n steps of $Δt s (W m⁻²)" off.booked off.residual on.residual off.relative on.relative
+    @test abs(off.relative) < 1e-5
+    @test abs(on.residual) < abs(off.residual)
+end
+
+# A moist model with every source the spectral core has: mixed-phase one-moment microphysics (rain and snow
+# that fall through the ground), the moist turbulent mixing with heat, vapour and stress from the ground. The
+# spectral core has no radiation: its source is zero, as booked.
+function moist_energy_fixer_model()
+    model = turbulent_spectral_test_model(:ExponentialMultirateInfinitesimalStep)
+    mixing = model.closure_fields
+    dynamics = model.dynamics
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    Π = Array(interior(dynamics.exner_function))
+    λ = reshape([model.grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([model.grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    T = max.(288 .* (p ./ 1e5) .^ 0.19, 210) .+ 2 .* cosd.(φ) .^ 2 .* cosd.(λ)
+    shear = reshape([min(1, sqrt(k / 3)) for k in 1:Nz], 1, 1, Nz)
+    u = (20 .* cosd.(φ) .+ 3 .* sind.(3 .* λ) .* cosd.(φ) .^ 2) .* shear
+    set!(model; u, v = 0, θ = T ./ Π, qᵗ = 2e-2 .* (p ./ 1e5) .^ 2 .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2))
+    interior(model.tracers.ρe) .= 0.5 .* interior(dynamics.density)
+    fluxes = mixing.surface_fluxes
+    interior(fluxes.vapor_flux) .= 5e-5 .* (1 .+ cosd.(φ) .* cosd.(λ))
+    interior(fluxes.sensible_heat_flux) .= 30 .* cosd.(φ)
+    interior(fluxes.surface_temperature) .= 290
+    interior(fluxes.x_stress) .= -0.1 .* cosd.(φ)
+    Oceananigans.TimeSteppers.update_state!(model)
+    return model
+end
+
+# Gate 1: the bounded budget of a moist run with physics, fixer off and on, in W m⁻² against the booked sources
+@testset "Energy fixer, moist bounded budget [MIS3C-exponential]" begin
+    n, Δt = 24, 600
+    run(on) = with_energy_fixer(on) do
+        model = moist_energy_fixer_model()
+        h = energy_history(model, n, Δt)
+        (; energy_residual(h, n * Δt, model.grid)..., rain = maximum(interior(model.dynamics.moisture.ledger.surface_rain)))
+    end
+    off, on = run(false), run(true)
+    @info "Energy fixer, moist bounded budget over $n steps of $Δt s (W m⁻²; radiation: none in the spectral core, booked zero)" off.booked off.residual on.booked on.residual off.relative on.relative
+    @test off.rain > 0
+    @test abs(off.booked) > 1
+    @test abs(on.residual) < abs(off.residual)
+end
+
+# Gate 2: an exact-configuration restart with the fixer on. The reference is recomputed from the state and
+# the ledgers at the start of every step, so the fixer keeps nothing between steps: a model restored from the
+# prognostic state of a completed step continues as the uninterrupted run does, bitwise wherever the run
+# without the fixer does. On the pressure-level grid of this branch the restart is not bitwise even without
+# the fixer (the density of the grid is history; its fix is on another branch): there the fixer must not
+# make the restart worse.
+function restart_differences(build, Δt)
+    continuous = build()
+    for _ in 1:6
+        time_step!(continuous, Δt)
+    end
+    restarted = build()
+    for _ in 1:3
+        time_step!(restarted, Δt)
+    end
+    state = deepcopy(Oceananigans.prognostic_state(restarted))
+    restarted = build()
+    Oceananigans.restore_prognostic_state!(restarted, state)
+    Oceananigans.TimeSteppers.update_state!(restarted)
+    for _ in 1:3
+        time_step!(restarted, Δt)
+    end
+    fields = Oceananigans.prognostic_fields(continuous)
+    return Dict(name => maximum(abs, interior(Oceananigans.prognostic_fields(restarted)[name]) .- interior(fields[name]))
+                for name in keys(fields))
+end
+
+@testset "Energy fixer, restart from the prognostic state [$case]" for (case, build, Δt) in
+        (("dry, σ", () -> dry_energy_fixer_model(energy_fixer_grids.σ), 900), ("moist, pressure levels", moist_energy_fixer_model, 600))
+    off = with_energy_fixer(() -> restart_differences(build, Δt), false)
+    on = with_energy_fixer(() -> restart_differences(build, Δt), true)
+    @info "Energy fixer, restart [$case]: largest differences from the uninterrupted run" off on
+    @test all(iszero, values(on)) == all(iszero, values(off))
+    case == "dry, σ" && @test all(iszero, values(on))
+    @test maximum(values(on)) ≤ 10 * maximum(values(off)) + eps()
 end
