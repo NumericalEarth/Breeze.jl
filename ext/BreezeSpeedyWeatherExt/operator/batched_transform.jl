@@ -32,7 +32,7 @@ calls go to the plain `SpeedyTransforms.SpectralTransform` it was built for (see
 BatchedSpectralTransform
 
 # The scratch of a transform, mutable so that `ensure_columns!` can widen it when a pass has more columns
-mutable struct BatchedTransformScratch{M, MC, FP, MS}
+mutable struct BatchedTransformScratch{M, MC, FP, MS, W}
     max_columns :: Int
     fourier :: MC                   # 2nrows × max_columns (north, then south)
     spectral :: MC                  # nharmonics × max_columns
@@ -41,7 +41,7 @@ mutable struct BatchedTransformScratch{M, MC, FP, MS}
     derivatives :: M                # npoints × max_columns: the horizontal derivatives of the current state
     fourier_plans :: FP             # `FourierPlans`, of max_columns columns where a pass uses them, or nothing (`planned_fourier_stage`)
     water_fill_scalings :: MS       # 1 × densities of water: the steps whose fill has scaled all the water of each
-    workspaces :: Dict{Symbol, Any} # small device arrays of the end of a step, kept so that a step allocates none
+    workspaces :: W                 # `EndOfStepWorkspaces`: small device arrays of the end of a step, kept so that a step allocates none
 end
 
 
@@ -79,13 +79,54 @@ end
 Base.summary(::BatchedSpectralTransform) = "BatchedSpectralTransform"
 Adapt.adapt_structure(to, ::BatchedSpectralTransform) = nothing
 
-# The device array `key` of the scratch of `T`, of element type `FT` and size `dims`: allocated (like `like`)
-# the first time, or when its type or size changes, and otherwise the same array. Its contents are not kept
-# between uses that differ in size
-function workspace(T::BatchedSpectralTransform, key::Symbol, like, ::Type{FT}, dims::Vararg{Int}) where FT
-    w = get(T.scratch.workspaces, key, nothing)
-    (w isa AbstractArray && eltype(w) === FT && size(w) == dims) && return w
-    return T.scratch.workspaces[key] = similar(like, FT, dims)
+# The device arrays of the end of a step (fused mass fixer, dry-air carry, water fill, projection means),
+# one concretely typed field per use. Their sizes depend on the number of levels and of transported
+# densities, which the transform does not know when it is built: each field starts empty and is sized
+# by `workspace` at its first use (then the same array every step), as `ensure_columns!` widens the scratch.
+mutable struct EndOfStepWorkspaces{FT, M2, M3}
+    projection_mean :: M2
+    projection_mean_weighted :: M2
+    surface_mean :: M2
+    surface_mean_weighted :: M2
+    area_mean :: M2
+    area_mean_weighted :: M2
+    area_total :: M2
+    level_mean_weighted :: M2
+    level_mean_sums :: M2
+    area_sum :: FT                  # zero until first computed
+    fixer_rows_before :: M3
+    fixer_blocks_before :: M3
+    fixer_sums_before :: M3
+    fixer_rows_after :: M3
+    fixer_blocks_after :: M3
+    fixer_sums_after :: M3
+    fixer_blocks :: M3
+    fixer_sums :: M3
+    fixer_corrections :: M2
+    carry_rows :: M3
+    carry_blocks :: M3
+    carry_sums :: M3
+    fill_left :: M2
+    fill_totals :: M2
+end
+
+function EndOfStepWorkspaces(like::AbstractMatrix{FT}) where FT
+    m2() = similar(like, FT, 0, 0)
+    m3() = similar(like, FT, 0, 0, 0)
+    return EndOfStepWorkspaces(m2(), m2(), m2(), m2(), m2(), m2(), m2(), m2(), m2(), zero(FT),
+                               m3(), m3(), m3(), m3(), m3(), m3(), m3(), m3(), m2(), m3(), m3(), m3(), m2(), m2())
+end
+
+# The device array `key` of the workspaces of `T`, of element type `FT` and size `dims`: allocated (like
+# `like`) the first time, or when its size changes, and otherwise the same array. Its contents are not
+# kept between uses that differ in size. An array of another type than the field is allocated and not kept.
+function workspace(T::BatchedSpectralTransform, key::Symbol, like, ::Type{FT}, dims::Vararg{Int, N}) where {FT, N}
+    ws = T.scratch.workspaces
+    w = getfield(ws, key)
+    (w isa AbstractArray{FT, N} && size(w) == dims) && return w
+    a = similar(like, FT, dims)
+    a isa fieldtype(typeof(ws), key) && setfield!(ws, key, a)
+    return a
 end
 workspace(T, key, like, ::Type{FT}, dims::Vararg{Int}) where FT = similar(like, FT, dims)
 
@@ -219,7 +260,7 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
                                       on_device(zeros(CT, nharmonics, max_columns)),
                                       on_device(zeros(FT, npoints, max_columns)),
                                       on_device(zeros(FT, npoints, max_columns)),
-                                      plans, on_device(zeros(Int32, 1, 0)), Dict{Symbol, Any}())
+                                      plans, on_device(zeros(Int32, 1, 0)), EndOfStepWorkspaces(on_device(zeros(FT, 0, 0))))
 
     return BatchedSpectralTransform(npoints, nlat_half, nharmonics, nrows, S.spectrum.lmax, convert(FT, radius),
                                     real_array(polynomials_transposed), real_array(quadrature_polynomials),
