@@ -869,6 +869,69 @@ end
     return AtmosphereModels.phase_relaxation_rates(i, j, k, grid, s.microphysics, s.microphysical_fields, 𝒰, s.constants)
 end
 
+#####
+##### The cell thermodynamics that depend on the state alone, stored once per evaluation of the closure fields
+#####
+
+# The saturation linearisations and the phase relaxation rates of a cell read the model state and the distributed
+# water, which do not change within one evaluation of the closure fields. They are stored at the centers at the start
+# of the evaluation, over the columns the evaluation reaches, and every pass of the latent correction and of the
+# moments outside the distribution reads them.
+@kernel function _store_cell_saturation_thermodynamics!(cl, grid, s)
+    i, j, k = @index(Global, NTuple)
+    θʷ, _, thermodynamics = distributed_water(s, grid)
+    θ = @inbounds θʷ[i, j, k]
+    c_q, c_θ = saturated_condensate_coefficients(thermodynamics, i, j, k, grid, s, θ)
+    linⁱ = cell_saturation_linearization(ice_saturation_thermodynamics(thermodynamics), i, j, k, grid, s, θ)
+    ω = cell_phase_relaxation_rates(i, j, k, grid, s)
+    @inbounds begin
+        cl.cell_c_q[i, j, k] = c_q
+        cl.cell_c_θ[i, j, k] = c_θ
+        cl.cell_vⁱ_q[i, j, k] = linⁱ.v_q
+        cl.cell_vⁱ_θ[i, j, k] = linⁱ.v_θ
+        cl.cell_Dⁱ[i, j, k] = linⁱ.D
+        cl.cell_ωˡ[i, j, k] = ω.ωˡ
+        cl.cell_ωᵈⁱ[i, j, k] = ω.ωᵈⁱ
+        cl.cell_ωʷⁱ[i, j, k] = ω.ωʷⁱ
+    end
+end
+
+store_cell_saturation_thermodynamics!(fields, model, parameters) = nothing
+
+function store_cell_saturation_thermodynamics!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, model, parameters)
+    grid = model.grid
+    launch!(grid.architecture, grid, parameters, _store_cell_saturation_thermodynamics!, fields.cloud, grid,
+            applied_flux_state(model))
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The saturated condensate coefficients `(c_q, c_θ)` of cell `(i, j, k)` over the phase of the distributed water, as
+`saturated_condensate_coefficients` gives them at the cell's state, read from the subgrid cloud fields `cl`
+(stored once per evaluation of the closure fields).
+"""
+@inline stored_saturated_condensate_coefficients(cl, i, j, k) = @inbounds (cl.cell_c_q[i, j, k], cl.cell_c_θ[i, j, k])
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The saturated condensate coefficients `(c_qⁱ, c_θⁱ)` of cell `(i, j, k)` over ice, as `saturated_condensate_coefficients`
+of `ice_saturation_thermodynamics` gives them, read from the subgrid cloud fields `cl`.
+"""
+@inline function stored_ice_saturated_condensate_coefficients(cl, i, j, k)
+    @inbounds Dⁱ = cl.cell_Dⁱ[i, j, k]
+    return @inbounds (cl.cell_vⁱ_q[i, j, k] / Dⁱ, cl.cell_vⁱ_θ[i, j, k] / Dⁱ)
+end
+
+# The vapor excess coefficients over ice `(vⁱ_q, vⁱ_θ)` of a cell (`vapor_excess_coefficients`), stored
+@inline stored_ice_vapor_excess_coefficients(cl, i, j, k) = @inbounds (cl.cell_vⁱ_q[i, j, k], cl.cell_vⁱ_θ[i, j, k])
+
+# The phase relaxation rates `(; ωˡ, ωᵈⁱ, ωʷⁱ)` of a cell (`cell_phase_relaxation_rates`), stored
+@inline stored_phase_relaxation_rates(cl, i, j, k) =
+    @inbounds (; ωˡ = cl.cell_ωˡ[i, j, k], ωᵈⁱ = cl.cell_ωᵈⁱ[i, j, k], ωʷⁱ = cl.cell_ωʷⁱ[i, j, k])
+
 @inline function condensing_fraction(x)
     FT = typeof(x)
     small = x < convert(FT, 1e-3)
@@ -878,9 +941,16 @@ end
 
 @inline saturated_response_sharesᶜᶜᶠ(::Val{true}, tₑ, aʷ, i, j, k, grid, s) = (one(tₑ), zero(tₑ), zero(tₑ))
 
-@inline function saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, s)
-    above = cell_phase_relaxation_rates(i, j, k, grid, s)
-    below = cell_phase_relaxation_rates(i, j, k-1, grid, s)
+# The rates of the cells of face k computed from the state, or read from the subgrid cloud fields `cl` that store them
+@inline saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, s) =
+    saturated_response_shares(tₑ, aʷ, cell_phase_relaxation_rates(i, j, k, grid, s), cell_phase_relaxation_rates(i, j, k-1, grid, s))
+
+@inline saturated_response_sharesᶜᶜᶠ(::Val{true}, tₑ, aʷ, i, j, k, grid, s, cl) = (one(tₑ), zero(tₑ), zero(tₑ))
+
+@inline saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, s, cl) =
+    saturated_response_shares(tₑ, aʷ, stored_phase_relaxation_rates(cl, i, j, k), stored_phase_relaxation_rates(cl, i, j, k-1))
+
+@inline function saturated_response_shares(tₑ, aʷ, above, below)
     ωˡ = (above.ωˡ + below.ωˡ) / 2
     ωⁱ = (above.ωᵈⁱ + below.ωᵈⁱ) / 2
     ωʷⁱ = (above.ωʷⁱ + below.ωʷⁱ) / 2
@@ -943,11 +1013,10 @@ end
         qʷ⁺ = qʷ[i, j, k]
         qʷ⁻ = qʷ[i, j, k-1]
         Δz = Δzᶜᶜᶠ(i, j, k, grid)
-        c_q⁺, c_θ⁺ = saturated_condensate_coefficients(thermodynamics, i, j, k, grid, s, θ⁺)
-        c_q⁻, c_θ⁻ = saturated_condensate_coefficients(thermodynamics, i, j, k-1, grid, s, θ⁻)
-        ice = ice_saturation_thermodynamics(thermodynamics)
-        c_qⁱ⁺, c_θⁱ⁺ = saturated_condensate_coefficients(ice, i, j, k, grid, s, θ⁺)
-        c_qⁱ⁻, c_θⁱ⁻ = saturated_condensate_coefficients(ice, i, j, k-1, grid, s, θ⁻)
+        c_q⁺, c_θ⁺ = stored_saturated_condensate_coefficients(cl, i, j, k)
+        c_q⁻, c_θ⁻ = stored_saturated_condensate_coefficients(cl, i, j, k-1)
+        c_qⁱ⁺, c_θⁱ⁺ = stored_ice_saturated_condensate_coefficients(cl, i, j, k)
+        c_qⁱ⁻, c_θⁱ⁻ = stored_ice_saturated_condensate_coefficients(cl, i, j, k-1)
         c_q = (c_q⁺ + c_q⁻) / 2
         c_θ = (c_θ⁺ + c_θ⁻) / 2
         c_qⁱ = (c_qⁱ⁺ + c_qⁱ⁻) / 2
@@ -963,7 +1032,7 @@ end
     end
     tₑ = face_eddy_time(i, j, k, grid, closure_ij, closure_fields, velocities, e)
     instantaneous = Val(AtmosphereModels.instantaneous_phase_relaxation(s.microphysics))
-    η, ηⁱ, ηʷⁱ = saturated_response_sharesᶜᶜᶠ(instantaneous, tₑ, aʷ, i, j, k, grid, s)
+    η, ηⁱ, ηʷⁱ = saturated_response_sharesᶜᶜᶠ(instantaneous, tₑ, aʷ, i, j, k, grid, s, cl)
     ΔN²ᴸ = η * bᶜᵛ * (∂z_qᶜ - aʷ * ∂z_s) - ηⁱ * bⁱᵛ * ∂z_sⁱ - ηʷⁱ * bˡᵛ * ∂z_s
     return (; ΔN²ᴸ, η, ηⁱ, ηʷⁱ, aᴺ = η * aʷ, c_q, c_θ, c_qⁱ, c_θⁱ)
 end

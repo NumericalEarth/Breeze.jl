@@ -693,6 +693,7 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
     arch = grid.architecture
     tracers = Oceananigans.TurbulenceClosures.buoyancy_tracers(model)
 
+    store_cell_saturation_thermodynamics!(closure_fields.subgrid_cloud, model, parameters)
     compute_stability_and_diffusivities!(closure_fields, closure, model, tracers, parameters)
 
     diagnose_third_moment!(closure_fields.subgrid_cloud, subgrid_distribution(closure), closure_fields, closure, model, tracers, parameters)

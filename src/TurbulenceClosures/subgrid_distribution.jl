@@ -211,7 +211,8 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
 end
 
 function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
-    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bᴸⁱ, :Bⁱ, :Bⁱ⁻, :ωᴰ, :P, :Pⁱ, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :b_qᶜ, :ĉᵖΠ, :ε, :after_solves_ρθ, :stage_combination))
+    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bᴸⁱ, :Bⁱ, :Bⁱ⁻, :ωᴰ, :P, :Pⁱ, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :b_qᶜ, :ĉᵖΠ, :ε, :after_solves_ρθ, :stage_combination,
+                                                     cell_saturation_field_names...))
     faces = (aʷ = ZFaceField(grid), ΔN²ᴸ = ZFaceField(grid), c_q = ZFaceField(grid), c_θ = ZFaceField(grid),
              ηⁱ = ZFaceField(grid), ηʷⁱ = ZFaceField(grid), c_qⁱ = ZFaceField(grid), c_θⁱ = ZFaceField(grid))
     return merge(centers, faces, (ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
@@ -221,6 +222,11 @@ end
 # The fields of the latent correction particular to its stratification: the share η of the response of the distributed
 # condensate over an eddy time and the share aᴺ = η aʷ of the flux of the potential liquid that condenses
 latent_correction_fields(grid, stratification) = (aᴺ = ZFaceField(grid), η = ZFaceField(grid))
+
+# The cell thermodynamics that depend on the state alone, stored once per evaluation of the closure fields
+# (`store_cell_saturation_thermodynamics!`): the saturated condensate coefficients of the distributed water, the
+# saturation linearisation over ice, and the phase relaxation rates
+const cell_saturation_field_names = (:cell_c_q, :cell_c_θ, :cell_vⁱ_q, :cell_vⁱ_θ, :cell_Dⁱ, :cell_ωˡ, :cell_ωᵈⁱ, :cell_ωʷⁱ)
 
 build_presolve_fields(grid, ::AppliedFluxEnergetics, tracer_names) = NamedTuple(name => CenterField(grid) for name in tracer_names)
 
@@ -564,7 +570,6 @@ end
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
     θ, qʷ, thermodynamics = distributed_water(s, grid)
-    ice = ice_saturation_thermodynamics(thermodynamics)
     held = thermodynamics.held_condensate
     @inbounds begin
         for k in 2:Nz
@@ -572,15 +577,15 @@ end
             K = Kᶜ[i, j, k]
             resolved = K > 0
             τᵠ = ifelse(resolved, m.unit_variance[i, j, k] / (2 * ifelse(resolved, K, one(FT))), zero(FT))
-            vⁱ_q⁺, vⁱ_θ⁺ = vapor_excess_coefficients(ice, i, j, k, grid, s, θ[i, j, k])
-            vⁱ_q⁻, vⁱ_θ⁻ = vapor_excess_coefficients(ice, i, j, k-1, grid, s, θ[i, j, k-1])
+            vⁱ_q⁺, vⁱ_θ⁺ = stored_ice_vapor_excess_coefficients(cl, i, j, k)
+            vⁱ_q⁻, vⁱ_θ⁻ = stored_ice_vapor_excess_coefficients(cl, i, j, k-1)
             vⁱ_q = (vⁱ_q⁺ + vⁱ_q⁻) / 2
             vⁱ_θ = (vⁱ_θ⁺ + vⁱ_θ⁻) / 2
             sⁱ′² = max(0, vⁱ_q * vⁱ_q * m.qᵗ′²[i, j, k] - 2 * vⁱ_q * vⁱ_θ * m.θˡⁱ′qᵗ′[i, j, k] + vⁱ_θ * vⁱ_θ * m.θˡⁱ′²[i, j, k])
             ∂z_sⁱ = (vⁱ_q * (qʷ[i, j, k] - qʷ[i, j, k-1]) - vⁱ_θ * (θ[i, j, k] - θ[i, j, k-1])) / Δz
             ∂z_qⁱ = (convert(FT, outside_ice(held, i, j, k)) - convert(FT, outside_ice(held, i, j, k-1))) / Δz
-            ω⁺ = cell_phase_relaxation_rates(i, j, k, grid, s)
-            ω⁻ = cell_phase_relaxation_rates(i, j, k-1, grid, s)
+            ω⁺ = stored_phase_relaxation_rates(cl, i, j, k)
+            ω⁻ = stored_phase_relaxation_rates(cl, i, j, k-1)
             ωⁱ = (ω⁺.ωᵈⁱ + ω⁻.ωᵈⁱ) / 2
             ωˡ = (ω⁺.ωˡ + ω⁻.ωˡ) / 2
             covariance = τᵠ * (2 * K * ∂z_qⁱ * ∂z_sⁱ + ωⁱ * sⁱ′²) / (1 + τᵠ * ωⁱ)
