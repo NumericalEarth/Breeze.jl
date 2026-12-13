@@ -330,9 +330,9 @@ dominant_sign(M, m) = abs(M) ≥ compensated_sum(abs.(m)) / 2
 
 spectral_projection!(model, Δt) = spectral_projection!(model, Δt, model.dynamics.discretization.transform)
 
-# Field by field; the batched transform has its own method
-function spectral_projection!(model, Δt, transform)
-    op = model.dynamics.discretization
+# Field by field; the batched transform has its own method. `op` is the operator whose scratch and transform it uses:
+# the dynamics' (default), or the SISL stepper's own field-by-field operator (`sisl_operator`)
+function spectral_projection!(model, Δt, transform, op = model.dynamics.discretization)
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
