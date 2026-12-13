@@ -78,12 +78,33 @@ end
 
 @kernel function _compute_density_potential_temperature_from_temperature!(θᵨ, T, Π, qᵛ, qˡ, qⁱ, constants)
     i, j, k = @index(Global, NTuple)
+    compute_cell_density_potential_temperature_from_temperature!(i, j, k, θᵨ, T, Π, qᵛ, qˡ, qⁱ, constants)
+end
+
+@inline function compute_cell_density_potential_temperature_from_temperature!(i, j, k, θᵨ, T, Π, qᵛ, qˡ, qⁱ, constants)
     @inbounds begin
         q = MoistureMassFractions(qᵛ[i, j, k], qˡ[i, j, k], qⁱ[i, j, k])
         Rᵈ = dry_air_gas_constant(constants)
         Rᵐ = mixture_gas_constant(q, constants)
         θᵨ[i, j, k] = Rᵐ * T[i, j, k] / (Rᵈ * Π[i, j, k])
     end
+    return nothing
+end
+
+# The density potential temperature of one cell, as `compute_density_potential_temperature!(θᵨ, model)`
+# computes it (`CellDensityPotentialTemperature`)
+cell_density_potential_temperature(θᵨ, model) = cell_density_potential_temperature(θᵨ, model.formulation, model)
+
+function cell_density_potential_temperature(θᵨ, formulation, model)
+    water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+    return from_temperature(θᵨ, model.temperature, model.dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ,
+                            model.thermodynamic_constants)
+end
+
+function cell_density_potential_temperature(θᵨ, formulation::LiquidIcePotentialTemperatureFormulation, model)
+    water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+    return from_potential_temperature(θᵨ, formulation.potential_temperature, model.dynamics.exner_function,
+                                      water.qᵛ, water.qˡ, water.qⁱ, model.thermodynamic_constants)
 end
 
 """

@@ -307,7 +307,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::Hydrostat
 
     validate_dry_state(model)
 
-    rediagnose_layer_density!(grid, model, θ) && compute_rediagnosed_thermodynamic_state!(model)
+    rediagnose_layer_density!(grid, model, θ)
 
     @apply_regionally launch!(arch, grid, :xy, _compute_geopotential!,
                               dynamics.geopotential, grid, dynamics.surface_geopotential,
@@ -352,17 +352,24 @@ end
 
 # ρ = Δp / (g Δz) with Δz = cᵖᵈ θᵨ ΔΠᶠ / g the depth of the layer from the hydrostatic integral, the
 # depth of the geopotential. The densities are carried with ρ at a fixed specific value.
-# Only when the state `changed` (see `DensityStamp`): a state that is the result of the last diagnosis
-# is not diagnosed again. The stamps of the new cells (of `stamped`, each with `Nk` levels) are stored
-# in `cells` by the same kernel.
-@kernel function _rediagnose_layer_density!(ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, changed, cells, stamped, Nk)
+# Only when the state changed in the check of this `update_state!` (`changed == generation`, see
+# `DensityStamp`): a state that is the result of the last diagnosis is not diagnosed again. Cell by
+# cell, as the kernels of `update_state!` would do it one after the other, as nothing here reads
+# another cell: the density and the densities, the stamp of the new cell (of `stamped`, each with `Nk`
+# levels), the tracers, the auxiliary thermodynamic variables (`compute_cell_thermodynamic_variables!`,
+# with `thermodynamics`) and the density potential temperature (`θᵨ_cell`).
+@kernel function _rediagnose_layer_density!(ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, changed, generation, cells, stamped, Nk,
+                                            tracers, thermodynamics, θᵨ_cell)
     i, j, k = @index(Global, NTuple)
-    @inbounds if changed[1, 1, 1] != 0
+    @inbounds if changed[1, 1, 1] == generation
         Δz = physical_layer_depth(i, j, k, θᵨ, Πᶠ, cᵖᵈ, g)
         ρ⁺ = grid_layer_pressure_thickness(i, j, k, grid) / (g * Δz)
         scale_densities!(i, j, k, densities, ρ⁺ / ρ[i, j, k])
         ρ[i, j, k] = ρ⁺
         cells[i, j, k] = cell_stamp(i, j, k, stamped, Nk, one(UInt64))
+        round_trip_tracers!(i, j, k, tracers, ρ⁺)
+        AtmosphereModels.compute_cell_thermodynamic_variables!(i, j, k, grid, thermodynamics...)
+        compute_cell_density_potential_temperature!(i, j, k, θᵨ_cell)
     end
 end
 
@@ -381,10 +388,26 @@ end
     return nothing
 end
 
-@kernel function _round_trip_tracers!(tracers, ρ, changed)
-    i, j, k = @index(Global, NTuple)
-    @inbounds changed[1, 1, 1] != 0 && round_trip_tracers!(i, j, k, tracers, ρ[i, j, k])
+# The density potential temperature of a cell, as `compute_density_potential_temperature!` computes it:
+# none (dry air, whose θ is that of the thermodynamic variables), from θ, or from the temperature
+struct CellDensityPotentialTemperature{K, A}
+    args :: A
+    CellDensityPotentialTemperature{K}(args::A) where {K, A} = new{K, A}(args)
 end
+
+Adapt.adapt_structure(to, c::CellDensityPotentialTemperature{K}) where K = CellDensityPotentialTemperature{K}(adapt(to, c.args))
+
+from_potential_temperature(θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants) =
+    CellDensityPotentialTemperature{:θ}((θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants))
+
+from_temperature(θᵨ, T, Π, qᵛ, qˡ, qⁱ, constants) =
+    CellDensityPotentialTemperature{:T}((θᵨ, T, Π, qᵛ, qˡ, qⁱ, constants))
+
+@inline compute_cell_density_potential_temperature!(i, j, k, ::Nothing) = nothing
+@inline compute_cell_density_potential_temperature!(i, j, k, c::CellDensityPotentialTemperature{:θ}) =
+    compute_cell_density_potential_temperature!(i, j, k, c.args...)
+@inline compute_cell_density_potential_temperature!(i, j, k, c::CellDensityPotentialTemperature{:T}) =
+    compute_cell_density_potential_temperature_from_temperature!(i, j, k, c.args...)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -404,14 +427,14 @@ device (see `DensityStamp`). The diagnosis reads only the densities, `θᵨ` and
 the z-faces, so it runs before the rest of the column diagnostics, which are computed once, from
 the new state.
 
-Return `true` on a pressure-level grid, and `false` otherwise. After `true` the caller computes the
-velocities and the thermodynamic variables of the new state (`compute_rediagnosed_thermodynamic_state!`),
-and `θᵨ` from them, as `update_state!` computes them for a state that is not diagnosed again; for a
-state that was not diagnosed again they are those it had.
+The auxiliary thermodynamic variables of the new state, and `θᵨ` from them (`θᵨ_cell`, see
+`CellDensityPotentialTemperature`), are computed by the same kernel, as `update_state!` computes them
+for a state that is not diagnosed again; for a state that was not diagnosed again they are those it
+had. Return `true` on a pressure-level grid, and `false` otherwise.
 """
-rediagnose_layer_density!(grid, model, θᵨ, extra_densities=()) = false
+rediagnose_layer_density!(grid, model, θᵨ, extra_densities=(), θᵨ_cell=nothing) = false
 
-function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_densities=())
+function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_densities=(), θᵨ_cell=nothing)
     dynamics = model.dynamics
     constants = model.thermodynamic_constants
     cᵖᵈ = constants.dry_air.heat_capacity
@@ -422,56 +445,26 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
     changed = stamp.changed
     Nk = map(field -> size(field, 3), stamped)
 
-    mark_changed_state!(stamp, grid, stamped, Nk)
+    generation = mark_changed_state!(stamp, grid, stamped, Nk)
+
+    thermodynamics = (model.temperature, AtmosphereModels.specific_prognostic_moisture(model), model.formulation,
+                      model.dynamics, model.thermodynamic_constants, model.microphysics, model.microphysical_fields,
+                      model.moisture_density)
 
     # Region by region on a multi-region grid, each with the pressure thickness of its own grid
     arch = grid.architecture
     @apply_regionally launch!(arch, grid, :xyz, _rediagnose_layer_density!,
                               dynamics.density, grid, densities, θᵨ, dynamics.interface_exner_function, cᵖᵈ, g,
-                              changed, stamp.cells, stamped, Nk)
+                              changed, generation, stamp.cells, stamped, Nk,
+                              Tuple(values(model.tracers)), thermodynamics, θᵨ_cell)
 
-    tracers = Tuple(values(model.tracers))
-    isempty(tracers) ||
-        @apply_regionally launch!(arch, grid, :xyz, _round_trip_tracers!, tracers, dynamics.density, changed)
-
-    # The prognostic densities and the tracers with the others, and the density and the other densities
-    fill_scalar_halos!(grid, (dynamics.density, extra_densities...))
-    AtmosphereModels.fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+    # The halos of what changed: the density, the densities and the tracers, then the velocities and
+    # the auxiliary thermodynamic variables, as `update_state!` fills them
+    fill_scalar_halos!(grid, (dynamics.density, densities..., values(model.tracers)...), boundary_condition_args(model)...)
+    AtmosphereModels.compute_velocities!(model)
+    AtmosphereModels.fill_auxiliary_thermodynamic_halos!(model)
 
     return true
-end
-
-# The velocities and the auxiliary thermodynamic variables of the state that `rediagnose_layer_density!`
-# has made, computed as `compute_auxiliary_variables!` computes them before the column diagnostics, in
-# the cells of a state that changed (`DensityStamp`): those of a state that did not are those it has.
-# Of the state before the diagnosis only what the diagnosis reads is computed.
-function compute_rediagnosed_thermodynamic_state!(model)
-    AtmosphereModels.compute_velocities!(model)
-    grid = model.grid
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _compute_rediagnosed_thermodynamic_variables!,
-                              model.dynamics.density_stamp.changed,
-                              model.temperature,
-                              AtmosphereModels.specific_prognostic_moisture(model),
-                              model.formulation,
-                              model.dynamics,
-                              grid,
-                              model.thermodynamic_constants,
-                              model.microphysics,
-                              model.microphysical_fields,
-                              model.moisture_density)
-    AtmosphereModels.fill_auxiliary_thermodynamic_halos!(model)
-    return nothing
-end
-
-@kernel function _compute_rediagnosed_thermodynamic_variables!(changed, temperature, specific_prognostic_moisture,
-                                                               formulation, dynamics, grid, constants,
-                                                               microphysics, microphysical_fields, moisture_density)
-    i, j, k = @index(Global, NTuple)
-    @inbounds if changed[1, 1, 1] != 0
-        AtmosphereModels.compute_cell_thermodynamic_variables!(i, j, k, grid, temperature, specific_prognostic_moisture,
-                                                               formulation, dynamics, constants, microphysics,
-                                                               microphysical_fields, moisture_density)
-    end
 end
 
 # The density of a pressure-level grid is diagnosed with its own stamp; there is none on other grids.
@@ -481,20 +474,22 @@ end
 # chance of 2⁻⁶⁴, or a permutation of the values of a field) another stamp. Its terms are kept on the
 # device cell by cell (`cells`, the terms of the values of a cell, those of a two-dimensional field in
 # the cells of the first level). One kernel computes the terms of the state that is checked, marks
-# whether any differs from those of the state last diagnosed (`changed`, which the kernels that follow
-# read) and stores them; the kernel that diagnoses the density stores those of the cells it changes.
+# whether any differs from those of the state last diagnosed (`changed`, set to the number of the check,
+# `generation`, so that it needs no reset; the kernel that follows reads it) and stores them; the kernel
+# that diagnoses the density stores those of the cells it changes.
 # Nothing is read from the device. A restart carries the stamp of the state, the sum of `cells`, which
 # the first check after it compares (`restored`), reading one number.
 struct DensityStamp{F, C}
     cells :: F                             # the terms of the stamp of the state last diagnosed, by cell
-    changed :: C                           # whether the state that is checked differs from it
+    changed :: C                           # the last check in which the state differed from it
+    generation :: Base.RefValue{UInt64}    # the number of the last check
     restored :: Base.RefValue{UInt64}      # the stamp of a restored state until the next check, or zero
 end
 
 coordinate_density_stamp(grid) = nothing
 coordinate_density_stamp(grid::PressureLevelGrid) = DensityStamp(CenterField(grid, UInt64),
                                                                  Field{Nothing, Nothing, Nothing}(grid, UInt64),
-                                                                 Ref(zero(UInt64)))
+                                                                 Ref(zero(UInt64)), Ref(zero(UInt64)))
 
 @inline function mix_bits(x, n)
     h = (reinterpret(Unsigned, x) % UInt64) ⊻ (n * 0x9e3779b97f4a7c15)
@@ -513,12 +508,12 @@ end
     return h + cell_stamp(i, j, k, Base.tail(fields), Base.tail(Nk), n + one(UInt64))
 end
 
-@kernel function _mark_changed_cells!(changed, cells, fields, Nk)
+@kernel function _mark_changed_cells!(changed, generation, cells, fields, Nk)
     i, j, k = @index(Global, NTuple)
     h = cell_stamp(i, j, k, fields, Nk, one(UInt64))
     @inbounds begin
         # Every cell that differs writes the same value
-        h != cells[i, j, k] && (changed[1, 1, 1] = one(UInt64))
+        h != cells[i, j, k] && (changed[1, 1, 1] = generation)
         cells[i, j, k] = h
     end
 end
@@ -526,20 +521,21 @@ end
 field_sum(field) = mapreduce(identity, +, interior(field); init = zero(UInt64))
 nonzero_stamp(stamp) = ifelse(stamp == 0, one(UInt64), stamp)
 
-# Whether the state of `fields` differs from the state last diagnosed, on the device (`changed`): the
-# state is diagnosed again everywhere or nowhere
+# Whether the state of `fields` differs from the state last diagnosed, on the device: `changed` is the
+# number of this check (returned) if it does. The state is diagnosed again everywhere or nowhere.
 function mark_changed_state!(stamp::DensityStamp, grid, fields, Nk)
-    fill!(parent(stamp.changed), zero(UInt64))
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _mark_changed_cells!, stamp.changed, stamp.cells, fields, Nk)
+    generation = stamp.generation[] += one(UInt64)
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _mark_changed_cells!,
+                              stamp.changed, generation, stamp.cells, fields, Nk)
 
     if !iszero(stamp.restored[])
         # The first check after a restart, which carries the stamp of the state alone
         changed = nonzero_stamp(field_sum(stamp.cells)) != stamp.restored[]
-        fill!(parent(stamp.changed), UInt64(changed))
+        fill!(parent(stamp.changed), changed ? generation : zero(UInt64))
         stamp.restored[] = zero(UInt64)
     end
 
-    return nothing
+    return generation
 end
 
 # The stamp that a restart carries: never zero, the stamp of a model whose density was never diagnosed
