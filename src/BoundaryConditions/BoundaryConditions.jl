@@ -40,7 +40,7 @@ using ..Thermodynamics: saturation_specific_humidity, surface_density, PlanarLiq
                         VaporEquivalentExponent,
                         LiquidIcePotentialTemperatureState, StaticEnergyState,
                         potential_temperature_from_temperature, surface_pressure_from_cell_center,
-                        with_temperature
+                        vertical_distance_to_face, with_temperature
 
 # Extended below with a grid-point method: `exner_function(i, j, k, grid, ef, q, dynamics_fields)`.
 import ..Thermodynamics: exner_function
@@ -57,7 +57,7 @@ using Oceananigans.BoundaryConditions: BoundaryConditions as OceananigansBC,
 using Oceananigans.Fields: Field
 using Oceananigans.Grids: Center, Face, XDirection, YDirection, ZDirection, AbstractGrid, node, znode
 using Oceananigans.Operators: ℑxyᶠᶜᵃ, ℑxyᶜᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑyzᵃᶠᶜ, ℑyzᵃᶜᶠ, ℑxzᶠᵃᶜ, ℑxzᶜᵃᶠ,
-                              ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δzᶜᶜᶜ
+                              ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Δxᶜᶜᶜ, Δyᶜᶜᶜ
 using Oceananigans.TurbulenceClosures: closure_required_tracers
 
 using Adapt: Adapt
