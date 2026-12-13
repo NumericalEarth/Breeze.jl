@@ -214,6 +214,24 @@ end
         @test all(prate .> 0)
     end
 
+    # The time steppers call the update right after the last RK stage, whose prognostic fields the
+    # diagnostics do not yet reflect: the update must diagnose them itself
+    @testset "reads the prognostic state, not stale diagnostics" begin
+        function update_after_stage(refresh)
+            model = build_model(0.030)
+            ρθ = model.formulation.potential_temperature_density
+            interior(ρθ) .*= FT(0.99)
+            refresh && update_state!(model)
+            model.clock.last_Δt = 1.0
+            microphysics_model_update!(model.microphysics, model)
+            return Array(interior(ρθ)), Array(interior(model.moisture_density))
+        end
+
+        for (stale, refreshed) in zip(update_after_stage(false), update_after_stage(true))
+            @test stale ≈ refreshed rtol = roundtrip_tolerance
+        end
+    end
+
     @testset "subsaturated ⇒ no-op" begin
         model = build_model(0.001)
         ρθ0 = Array(interior(model.formulation.potential_temperature_density))
