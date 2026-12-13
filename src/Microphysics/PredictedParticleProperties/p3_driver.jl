@@ -24,7 +24,7 @@ AM.microphysics_model_update!(::P3, model) = nothing
 ##### (`maximum_splintering_surface_temperature`); that shutoff is the only part of the
 ##### scheme that needs a column-bottom value rather than a local one, so the bottom-most
 ##### active temperature of each column is gathered into `μ.surface_temperature` with the
-##### temperature in `update_state!`, and again before each stage's tendencies.
+##### temperature in `update_state!`, which precedes every stage's tendencies.
 #####
 
 @kernel function _p3_surface_temperature_kernel!(surface_temperature, temperature_field)
@@ -734,7 +734,7 @@ end
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, PrognosticVaporExcess}) where FT = (; G.ρδqᵛ⁺ˡ)
 
 # The surface temperature is auxiliary state, refreshed by `update_state!` with the temperature,
-# so that diagnostics read after a `set!` see the current column.
+# so that the tendencies and diagnostics read after a `set!` see the current column.
 AM.update_microphysical_column_auxiliaries!(p3::P3, model) =
     compute_p3_surface_temperature!(model.microphysical_fields.surface_temperature, model.temperature, model.grid)
 
@@ -744,8 +744,6 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
     μ = model.microphysical_fields
 
     ρ_field = AM.total_density(model.dynamics)
-
-    compute_p3_surface_temperature!(μ.surface_temperature, model.temperature, grid)
 
     stage = AM.StageStart(model, fields -> p3_tendency_fields(fields, p3))
 
