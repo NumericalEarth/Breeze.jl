@@ -168,15 +168,27 @@ function validate_terrain_heights(grid, heights)
     isfinite(lowest) && highest < limit ||
         throw(ArgumentError("terrain heights must be finite and below $limit m to keep layers ordered, got $lowest to $highest m"))
 
-    # Mapped gaps are affine in h. Check the two extreme columns in storage
-    # precision: a positive Jacobian alone can still give coincident nodes.
     if f isa SLEVEDecay
+        # Each exact half-cell gap is affine in h. Allow for rounding of
+        # both the product and the sum in z = r + h b at *both* nodes.
+        # Otherwise a column between two ordered extremes can still collapse.
         rᶜ, rᶠ, basis = on_architecture(CPU(), (grid.z.cᵃᵃᶜ, grid.z.cᵃᵃᶠ, f.basis))
+        FT = eltype(grid)
         for h in (lowest, highest)
-            zᶜ = rᶜ .+ h .* basis.bᶜ
-            zᶠ = rᶠ .+ h .* basis.bᶠ
-            all(zᶠ[k] < zᶜ[k] < zᶠ[k+1] for k in axes(zᶜ, 1)) ||
-                throw(ArgumentError("SLEVE levels overlap at $h m in $(eltype(grid)). Increase spacing or precision."))
+            for k in axes(rᶜ, 1)
+                zᶜ = rᶜ[k] + h * basis.bᶜ[k]
+                for kᶠ in (k, k+1)
+                    zᶠ = rᶠ[kᶠ] + h * basis.bᶠ[kᶠ]
+                    gap = kᶠ == k ? zᶜ - zᶠ : zᶠ - zᶜ
+                    scale = abs(rᶜ[k]) + abs(h * basis.bᶜ[k]) + abs(rᶠ[kᶠ]) + abs(h * basis.bᶠ[kᶠ])
+                    gap > 2eps(FT) * scale ||
+                        throw(ArgumentError("Cannot resolve SLEVE cell $k at $h m in $FT. Increase spacing or precision."))
+                end
+            end
+            for slopes in (basis.∂bᶜ, basis.∂bᶠ)
+                all(β -> 0 < 1 + h * β < Inf, slopes) ||
+                    throw(ArgumentError("Invalid SLEVE spacing at $h m in $FT. Increase spacing or precision."))
+            end
         end
     end
     return nothing

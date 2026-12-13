@@ -18,9 +18,9 @@ using Test
     @testset "SLEVE layer thickness and pressure gradient [$FT]" for FT in test_float_types()
         # The cutoff is either exactly on a face or inside the layer below it.
         faces = FT[0, 500, 2000, 5000, 6000, 8000, 10000]
-        function sleve_grid(fraction, scale)
+        function sleve_grid(fraction, scale, levels=faces)
             formulation = SLEVEDecay(flat_fraction=fraction, decay_scale=scale)
-            z = TerrainFollowingVerticalDiscretization(faces; formulation)
+            z = TerrainFollowingVerticalDiscretization(levels; formulation)
             return RectilinearGrid(default_arch, FT; size=(6, 6), x=(0, 6000), z,
                                    topology=(Periodic, Flat, Bounded), halo=(2, 2))
         end
@@ -62,6 +62,18 @@ using Test
         # A positive continuous Jacobian can still give indistinguishable levels.
         grid = sleve_grid(1, 1e10)
         @test_throws ArgumentError materialize_terrain!(grid, x -> prevfloat(FT(10000)))
+
+        # At 4982 m, the lowest two 8 m reference layers compress to about
+        # 2.4 mm. Float32 resolves that gap with only five increments.
+        grid = sleve_grid(0.5, 10, FT[0, 8, 16, 5000, 6000, 8000, 10000])
+        if FT == Float32
+            @test_throws ArgumentError materialize_terrain!(grid, x -> 4982)
+        else
+            materialize_terrain!(grid, x -> 4982)
+            height = CenterField(grid)
+            set!(height, (x, z) -> z)
+            @test Breeze.CompressibleEquations.∂zTᶜᶜᶠ(3, 1, 2, grid, height) ≈ 1
+        end
     end
 
     @testset "materialize_terrain! with function topography" begin
