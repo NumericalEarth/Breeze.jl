@@ -553,16 +553,17 @@ end
     mass = nonnegative_tendency_limit(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ), result.tendency_ρqᶠ)
     volume = nonnegative_tendency_limit(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ), result.tendency_ρbᶠ)
 
-    Δt = stage.Δt
-    known = isfinite(Δt) & (Δt > 0)
-    Δt_safe = ifelse(known, Δt, one(Δt))
+    known = AM.stage_interval_is_known(stage)
+    Δt_safe = ifelse(known, stage.Δt, one(stage.Δt))
     ice_left = max(0, AM.stage_remainder(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ)) + Δt_safe * result.tendency_ρqⁱ)
     rime_left = max(0, AM.stage_remainder(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ)) + Δt_safe * (result.tendency_ρqᶠ + mass))
     volume_left = max(0, AM.stage_remainder(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ)) + Δt_safe * (result.tendency_ρbᶠ + volume))
 
     excess = max(0, rime_left - ice_left)
     capped = known & (excess > 0)
-    removed_fraction = excess / ifelse(capped, rime_left, one(rime_left))
+    # `excess ≤ rime_left`, so the fraction is at most one; the floor keeps it and its derivative
+    # finite where nothing is capped, rather than relying on the `ifelse` below.
+    removed_fraction = excess / max(rime_left, sqrt(floatmin(typeof(rime_left))))
     mass_cap = ifelse(capped, -excess / Δt_safe, zero(mass))
     volume_cap = ifelse(capped, -removed_fraction * volume_left / Δt_safe, zero(volume))
 
