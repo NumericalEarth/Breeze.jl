@@ -78,6 +78,7 @@ using Oceananigans.Utils: time_difference_in_seconds
 
 using Oceananigans.Operators: Azᶜᶜᵃ
 using Breeze.HydrostaticEquations: compute_water_density_content!, compute_water_density_buoyancy_content!
+using Breeze.HydrostaticEquations: interface_pressure, layer_exner_function
 
 # LinearAlgebra through SpeedyWeather, which imports it: Breeze does not depend on it
 const LinearAlgebra = SpeedyWeather.LinearAlgebra
@@ -109,6 +110,7 @@ include("transport/semilagrangian_transport.jl")
 # The end of the step
 include("end_of_step/projection.jl")
 include("end_of_step/fused_mass_fixer.jl")
+include("end_of_step/energy_fixer.jl")
 include("end_of_step/water_fill.jl")
 include("end_of_step/batched_water_fill.jl")
 

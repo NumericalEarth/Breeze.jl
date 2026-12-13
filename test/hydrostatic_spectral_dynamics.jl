@@ -2106,3 +2106,88 @@ end
         ext.SPECTRAL_TRANSFORM[], ext.FAST_CORRECTION[], ext.WATER_CORRECTION[] = defaults
     end
 end
+
+# The global total-energy fixer (`apply_energy_fixer!`, internal switch `ENERGY_FIXER`) in a dry adiabatic run:
+# no forcing, no physics, an unbalanced jet that radiates gravity waves. With the fixer the discrete total
+# energy ∫ (cᵖᵈ T + K) dp / g + pˢ Φˢ / g is kept to rounding; without it the dynamics (hyperdiffusion and the
+# time discretization) changes it. The fixer keeps the mass and changes the state by a uniform ΔT alone.
+function energy_fixer_run(test_grid, fixer; nsteps = 36, Δt = 900)
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    default = ext.ENERGY_FIXER[]
+    ext.ENERGY_FIXER[] = fixer
+    try
+        model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
+                                timestepper = :ExponentialMultirateInfinitesimalStep)
+        n, _, nz = size(test_grid)
+        φ = [test_grid.φᶜᶜᵃ[i, 1] for i in 1:n]
+        λ = [test_grid.λᶜᶜᵃ[i, 1] for i in 1:n]
+        θ₀ = [300 + 40 * k / nz - 20 * sind(φ[i])^2 + 1 * exp(-((φ[i] - 40)^2 + (λ[i] - 90)^2) / 200) for i in 1:n, j in 1:1, k in 1:nz]
+        u₀ = [35 * cosd(φ[i])^3 * k / nz for i in 1:n, j in 1:1, k in 1:nz]
+        set!(model; u = u₀, v = 0, θ = θ₀)
+        A = [test_grid.Azᶜᶜᵃ[i, 1] for i in 1:n]
+        pᵗ = model.dynamics.top_pressure
+        mass() = sum((interior(model.dynamics.surface_pressure)[:, 1, 1] .- pᵗ) .* A)
+        E₀ = ext.total_energy(model)
+        M₀ = mass()
+        for _ in 1:nsteps
+            time_step!(model, Δt)
+        end
+        return (; drift = (ext.total_energy(model) - E₀) / E₀, mass = mass() / M₀ - 1,
+                  umax = maximum(abs, interior(model.velocities.u)))
+    finally
+        ext.ENERGY_FIXER[] = default
+    end
+end
+
+# The hybrid grid of this branch needs a top above p = 0: 10 Pa, where the lid does a little work
+energy_fixer_grids = (σ = spectral_column_grid(CPU(), Float64; truncation = 21, σ_faces = collect(range(1, 0, length = 9))),
+                      hybrid = let s = collect(range(1, 0, length = 9))
+                          spectral_column_grid(CPU(), Float64; truncation = 21,
+                                               z = PressureLevelVerticalDiscretization(3e4 .* s .* (1 .- s) .+ 10 .* (1 .- s), s .^ 2))
+                      end)
+
+@testset "Global energy fixer in a dry adiabatic run [MIS3C-exponential, $name]" for name in keys(energy_fixer_grids)
+    test_grid = energy_fixer_grids[name]
+    off = energy_fixer_run(test_grid, false)
+    on = energy_fixer_run(test_grid, true)
+    @info "Dry adiabatic energy drift over 36 steps of 900 s, MIS3C-exponential, $name" off.drift on.drift off.mass on.mass
+    @test on.umax < 60
+    @test abs(on.drift) < 1e-12
+    @test abs(off.drift) > 100 * abs(on.drift)
+    @test abs(on.mass) < 1e-13
+    @test abs(off.mass) < 1e-13
+end
+
+@testset "The energy fixer changes the state by a uniform ΔT at fixed pressure [$name]" for name in keys(energy_fixer_grids)
+    ext = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    test_grid = energy_fixer_grids[name]
+    default = ext.ENERGY_FIXER[]
+    ext.ENERGY_FIXER[] = true
+    try
+        model = AtmosphereModel(test_grid; dynamics = HydrostaticSpectralDynamics(Float64; surface_pressure = 1e5),
+                                timestepper = :ExponentialMultirateInfinitesimalStep)
+        n, _, nz = size(test_grid)
+        φ = [test_grid.φᶜᶜᵃ[i, 1] for i in 1:n]
+        set!(model; u = [20 * cosd(φ[i]) for i in 1:n, j in 1:1, k in 1:nz], v = 0,
+             θ = [290 + 30 * k / nz + 5 * cosd(φ[i]) for i in 1:n, j in 1:1, k in 1:nz])
+        E₀ = ext.total_energy(model)
+        ext.record_energy_reference!(model)
+        # Take kinetic energy out: the fixer returns it as heat
+        interior(model.velocities.u) .*= 0.9
+        u, v = copy(interior(model.velocities.u)), copy(interior(model.velocities.v))
+        pˢ = copy(interior(model.dynamics.surface_pressure))
+        ρθ = model.formulation.potential_temperature_density
+        ρθ⁻ = copy(interior(ρθ))
+        ext.apply_energy_fixer!(model, 900)
+        @test abs(ext.total_energy(model) / E₀ - 1) < 1e-14
+        @test interior(model.velocities.u) == u
+        @test interior(model.velocities.v) == v
+        @test interior(model.dynamics.surface_pressure) == pˢ
+        # ΔT = Π Δρθ / ρ, with the Exner function and the layer density of the unchanged pressure
+        ΔT = interior(model.dynamics.exner_function) .* (interior(ρθ) .- ρθ⁻) ./ interior(model.dynamics.density)
+        @test minimum(ΔT) > 0
+        @test maximum(ΔT) - minimum(ΔT) < 1e-10 * maximum(ΔT)
+    finally
+        ext.ENERGY_FIXER[] = default
+    end
+end
