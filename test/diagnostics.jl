@@ -218,6 +218,60 @@ end
     end
 end
 
+@testset "Dewpoint temperature inversion [$(FT)]" for FT in test_float_types()
+    using Breeze.Thermodynamics: dewpoint_temperature, saturation_vapor_pressure, equilibrated_surface,
+                                 PlanarLiquidSurface, PlanarIceSurface, MixedPhaseEquilibrium
+
+    constants = ThermodynamicConstants(FT)
+    surface_at(surface, T) = surface
+    surface_at(equilibrium::MixedPhaseEquilibrium, T) = equilibrated_surface(equilibrium, T)
+    pᵛ⁺(T, surface) = saturation_vapor_pressure(T, constants, surface_at(surface, T))
+
+    for surface in (PlanarLiquidSurface(), PlanarIceSurface(), MixedPhaseEquilibrium(FT)), T in FT.((300, 280, 250))
+        # Dewpoint of saturated air is the temperature
+        @test dewpoint_temperature(pᵛ⁺(T, surface), T, constants, surface) == T
+
+        # Dewpoint decreases monotonically with relative humidity, and inverts the saturation
+        # vapor pressure on the surface evaluated at the dewpoint, down to very dry air
+        ℋs = FT.((0.99, 0.9, 0.5, 0.1, 1e-2, 1e-4, 1e-6))
+        T⁺s = [dewpoint_temperature(ℋ * pᵛ⁺(T, surface), T, constants, surface) for ℋ in ℋs]
+        @test all(diff(T⁺s) .< 0)
+        @test all(T⁺s .> 100)
+        @test all(isapprox.(pᵛ⁺.(T⁺s, Ref(surface)), ℋs .* pᵛ⁺(T, surface), rtol=FT(2e-4)))
+
+        # Air with no vapor has dewpoint zero, the limit of T⁺ as pᵛ → 0
+        @test dewpoint_temperature(zero(FT), T, constants, surface) == 0
+    end
+
+    # Mixed-phase air whose dewpoint is colder than its temperature and below freezing
+    equilibrium = MixedPhaseEquilibrium(FT)
+    T⁺ = dewpoint_temperature(FT(100), FT(280), constants, equilibrium)
+    @test T⁺ < equilibrium.freezing_temperature
+    @test pᵛ⁺(T⁺, equilibrium) ≈ 100 rtol=FT(2e-4)
+
+    # Very dry air with a dewpoint far below its temperature
+    T⁺ = dewpoint_temperature(pᵛ⁺(FT(151), PlanarIceSurface()), FT(273.16), constants, PlanarIceSurface())
+    @test T⁺ ≈ 151 rtol=FT(1e-4)
+
+    # The diagnostic uses the condensation surface at the dewpoint, and returns zero for dry air
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(1, 1, 4), extent=(1, 1, 1000))
+    microphysics = SaturationAdjustment(FT; equilibrium)
+    model = AtmosphereModel(grid; microphysics)
+    set!(model, θ=280, qᵗ=FT(1e-3))
+    T⁺ = Array(interior(Field(DewpointTemperature(model))))
+    pᵣ = Array(interior(model.dynamics.reference_state.pressure))
+    qᵛ = FT(1e-3)
+    Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
+    pᵛ = @. pᵣ * qᵛ * Rᵛ / ((1 - qᵛ) * Rᵈ + qᵛ * Rᵛ)
+    @test all(T⁺ .< equilibrium.freezing_temperature)
+    @test all(isapprox.(pᵛ⁺.(T⁺, Ref(equilibrium)), pᵛ, rtol=FT(2e-4)))
+
+    set!(model, θ=280, qᵗ=0)
+    @test all(interior(Field(DewpointTemperature(model))) .== 0)
+end
+
 @testset "Supersaturation diagnostics [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch; size=(2, 2, 8), extent=(100, 100, 1000))
