@@ -1529,9 +1529,7 @@ end
 
 # The extent of a launch that visits the interior nodes of all three face fields: along a bounded
 # dimension a face field has a node on either side of the domain, N + 1 in all.
-face_extent(grid) = (size(grid, (Face(), Center(), Center()))[1],
-                     size(grid, (Center(), Face(), Center()))[2],
-                     size(grid, (Center(), Center(), Face()))[3])
+face_extent(grid) = size(grid, (Face(), Face(), Face()))
 
 # Which of the cell centers, x, y and z faces of `grid` the node (i, j, k) of a `face_extent` launch is.
 @inline function interior_nodes(i, j, k, grid)
