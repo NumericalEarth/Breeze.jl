@@ -2281,11 +2281,15 @@ end
 # prognostic state of a completed step continues as the uninterrupted run does, bitwise wherever the run
 # without the fixer does. On the pressure-level grid of this branch the restart is not bitwise even without
 # the fixer (the density of the grid is history; its fix is on another branch): there the fixer must not
-# make the restart worse.
-function restart_differences(build, Δt)
+# make the restart worse, and with the uninterrupted run updated at the restart point both are bitwise.
+# `resync`: the uninterrupted run is updated where the other restarts. MIS3C-exponential ends its step with
+# physics after its last `update_state!`, so a restart, which updates the restored state, starts from fresher
+# diagnostics than the uninterrupted run; updated at the same point, the two are compared exactly.
+function restart_differences(build, Δt; resync = false)
     continuous = build()
-    for _ in 1:6
+    for n in 1:6
         time_step!(continuous, Δt)
+        n == 3 && resync && Oceananigans.TimeSteppers.update_state!(continuous)
     end
     restarted = build()
     for _ in 1:3
@@ -2311,4 +2315,9 @@ end
     @test all(iszero, values(on)) == all(iszero, values(off))
     case == "dry, σ" && @test all(iszero, values(on))
     @test maximum(values(on)) ≤ 10 * maximum(values(off)) + eps()
+    # Measured: dry σ bitwise; moist pressure levels 1e-9 in ρθ with and without the fixer, bitwise with `resync`
+    off = with_energy_fixer(() -> restart_differences(build, Δt; resync = true), false)
+    on = with_energy_fixer(() -> restart_differences(build, Δt; resync = true), true)
+    @test all(iszero, values(off))
+    @test all(iszero, values(on))
 end
