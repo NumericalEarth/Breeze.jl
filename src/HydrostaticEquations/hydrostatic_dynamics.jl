@@ -423,13 +423,13 @@ end
 coordinate_restart_state(dynamics) = coordinate_restart_state(dynamics.density.grid, dynamics)
 coordinate_restart_state(grid, dynamics) = nothing
 coordinate_restart_state(::PressureLevelGrid, dynamics) = (density = Oceananigans.prognostic_state(dynamics.density),
-                                                           density_stamp = dynamics.density_stamp[])
+                                                           density_stamp = saved_stamp(dynamics.density_stamp))
 
 function restore_coordinate_state!(dynamics, from)
     ρ = dynamics.density
     Oceananigans.restore_prognostic_state!(ρ, from.density)
     fill_halo_regions!(ρ)
-    dynamics.density_stamp[] = from.density_stamp
+    restore_stamp!(dynamics.density_stamp, from.density_stamp)
     return nothing
 end
 
