@@ -122,6 +122,7 @@ conserved thermodynamic variable and prescribed precipitation.
 |----------|-----------|-------------|
 | `update_microphysical_auxiliaries!` | `(μ, i, j, k, grid, microphysics, ℳ, ρ, 𝒰, constants)` | **Single interface** for writing all auxiliary fields. |
 | `update_microphysical_fields!` | `(μ, i, j, k, grid, microphysics, ρ, 𝒰, constants)` | **Orchestrating function**. Builds `ℳ` and calls the above. |
+| `update_microphysical_column_auxiliaries!` | `(microphysics, model)` | Auxiliary fields that are not local to a grid point, such as column reductions. Called after the temperature is computed. |
 
 **Why `i, j, k` is needed**: Grid indices cannot be eliminated because:
 1. Fields must be written at specific grid points
