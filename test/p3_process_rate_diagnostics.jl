@@ -162,3 +162,28 @@ end
     wʳ = @allowscalar model.microphysical_fields.wʳ[1, 1, k]
     @test @allowscalar(rain_flux[1, 1, k]) ≈ -ρqʳ * wʳ rtol = 0.05
 end
+
+# Rime splintering shuts off over a warm surface. The splintering diagnostic must see the surface
+# temperature of the state it is evaluated at, including right after `set!`, before any tendency.
+@testset "Splintering diagnostic follows the surface temperature after set! [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch, FT; size = 2, z = (0, 200), topology = (Flat, Flat, Bounded))
+    model = AtmosphereModel(grid; microphysics = P3Microphysics(FT))
+    splintering = Field(MicrophysicalProcessRate(model, :splintering_number))
+
+    # Rimed ice and supercooled liquid aloft, within the Hallett-Mossop temperature range
+    T_aloft = FT(268.15)
+    T_warm_surface(z) = ifelse(z < 100, FT(290), T_aloft)
+    T_cool_surface(z) = ifelse(z < 100, FT(275), T_aloft)
+    condensate = (; qᵛ = 0.0025, qᶜˡ = 1e-4, qʳ = 2e-4, nʳ = 1e5, qⁱ = 5e-4, nⁱ = 1e4,
+                  qᶠ = 4e-4, bᶠ = 4e-4 / 450)
+
+    for (T, active) in ((T_cool_surface, true), (T_warm_surface, false), (T_cool_surface, true))
+        set!(model; T, condensate..., enforce_mass_conservation = false)
+        surface_temperature = @allowscalar model.microphysical_fields.surface_temperature[1, 1, 1]
+        @test surface_temperature == @allowscalar model.temperature[1, 1, 1]
+        compute!(splintering)
+        rate = @allowscalar splintering[1, 1, 2]
+        @test active ? rate > 0 : rate == 0
+    end
+end

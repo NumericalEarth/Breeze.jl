@@ -940,6 +940,17 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
+Update the auxiliary fields of `microphysics` that are not local to a grid point, such as a
+reduction over each column, from the current state of `model`. Called by `update_state!`
+after `model.temperature` and the pointwise auxiliary fields
+([`update_microphysical_auxiliaries!`](@ref)) are computed, and before their halos are filled.
+Does nothing by default.
+"""
+update_microphysical_column_auxiliaries!(microphysics, model) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
 Update all microphysical fields at grid point `(i, j, k)`.
 
 This orchestrating function:

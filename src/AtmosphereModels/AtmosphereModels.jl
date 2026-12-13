@@ -84,6 +84,7 @@ export
     grid_moisture_fractions,
     update_microphysical_fields!,
     update_microphysical_auxiliaries!,
+    update_microphysical_column_auxiliaries!,
     aerosol_field_names,
     initial_aerosol_number,
     initial_aerosol_number_density,
