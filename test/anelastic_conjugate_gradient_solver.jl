@@ -8,7 +8,7 @@ using Test
 
 # Uniform flow past a flat-faced cylinder (issue #1233)
 function near_body_divergence(pressure_solver)
-    underlying = RectilinearGrid(size = (32, 16, 16), x = (-8, 8), y = (-4, 4), z = (-4, 4),
+    underlying = RectilinearGrid(default_arch; size = (32, 16, 16), x = (-8, 8), y = (-4, 4), z = (-4, 4),
                                  topology = (Periodic, Periodic, Bounded))
     body(x, y, z) = (y^2 + z^2 < 0.49) & (-3 < x < 3)
     grid = ImmersedBoundaryGrid(underlying, GridFittedBoundary(body))
@@ -29,7 +29,7 @@ function near_body_divergence(pressure_solver)
     near = [any(body(x + a, y + b, z + c) for a in shifts, b in shifts, c in shifts) for x in x, y in y, z in z]
     inside = [body(x, y, z) for x in x, y in y, z in z]
 
-    return maximum(abs, interior(div)[near .& .!inside])
+    return maximum(abs, Array(interior(div))[near .& .!inside])
 end
 
 # ρU / Δx ≈ 23 kg m⁻³ s⁻¹; the Fourier–tridiagonal solve alone leaves about 0.4 next to the body
@@ -39,7 +39,7 @@ end
 end
 
 @testset "AnelasticConjugateGradientSolver without an immersed boundary" begin
-    grid = RectilinearGrid(size = (16, 8, 8), x = (-8, 8), y = (-4, 4), z = (-4, 4),
+    grid = RectilinearGrid(default_arch; size = (16, 8, 8), x = (-8, 8), y = (-4, 4), z = (-4, 4),
                            topology = (Periodic, Periodic, Bounded))
     reference_state = ReferenceState(grid, ThermodynamicConstants(), base_pressure=101325, potential_temperature=300)
     dynamics = AnelasticDynamics(reference_state; pressure_solver=AnelasticConjugateGradientSolver(reltol=1e-10))
