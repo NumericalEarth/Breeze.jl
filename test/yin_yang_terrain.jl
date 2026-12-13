@@ -134,6 +134,43 @@ end
         end
     end
 
+    @testset "Reference profiles at common physical heights [$FT]" for FT in test_float_types()
+        z = TerrainFollowingVerticalDiscretization(collect(range(0, FT(8000), length=9)))
+        yy = YinYangGrid(default_arch, FT; size=(72, 24, 8), z, halo=(4, 4, 3))
+
+        # The two panels share the same ownership weights. Yang alone sets the lowest
+        # centers (400 m of terrain versus 800 m on Yin). Unowned cells sit at sea level.
+        w = interior(getregion(MultiRegion.owned_weights(yy), 1))
+        h = 400 .* (Array(w) .> 0)
+        materialize_terrain_with_halos!(yy, (2h, h))
+
+        # Only Yang contributes at the first height. Above it, the perturbation 20w on
+        # Yin contributes Σ(20w²) to the numerator and both panels contribute Σw each.
+        θ = CenterField(yy)
+        set!(θ, (λ, φ, z) -> 300 + z / 1000)
+        interior(getregion(θ, 1)) .+= 20 .* w
+        Δθ = 10 * sum(abs2, w) / sum(w)
+        profile = Breeze.CompressibleEquations.horizontal_mean_profile(θ)
+        @test eltype(profile.heights) == eltype(profile.values) == FT
+        @test profile.heights ≈ 875:950:7525
+        @test profile.values[1] ≈ FT(300.875)
+        @test profile.values[2:end] ≈ 300 .+ Δθ .+ profile.heights[2:end] ./ 1000
+
+        # Recover the dry reference θ from p = ρ Rᵈ θ Π at each panel's own heights.
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=290)
+        model = AtmosphereModel(yy; dynamics)
+        set!(model; θ, ρ=1, compute_reference_state=true)
+        ref = model.dynamics.reference_state
+        Rᵈ = dry_air_gas_constant(model.thermodynamic_constants)
+        i, j, _ = Tuple(argmax(h))
+        for (r, surface) in enumerate((800, 400))
+            column(field) = Array(interior(getregion(field, r), i, j, :))
+            heights = surface .+ (500:1000:7500) .* (1 - FT(surface) / 8000)
+            θᵣ = column(ref.pressure) ./ (Rᵈ .* column(ref.density) .* column(ref.exner_function))
+            @test θᵣ ≈ profile.(heights)
+        end
+    end
+
     @testset "SLEVE coordinate matches ClimaCore's SLEVEAdaption formula" begin
         ηₕ, s, Lz, Nz = 0.5, 10.0, 30kilometers, 12
         sleve_grid = terrain_yin_yang_grid(; Nz, Lz, formulation=SLEVEDecay(flat_fraction=ηₕ, decay_scale=s))

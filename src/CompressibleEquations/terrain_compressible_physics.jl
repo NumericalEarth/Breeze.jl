@@ -104,17 +104,17 @@ function horizontal_mean_profile(field)
     arch = architecture(grid)
     Nz = size(grid, 3)
 
-    z̄ = Field{Nothing, Nothing, Center}(grid)
-    minimum!(z̄, KernelFunctionOperation{Center, Center, Center}(physical_heightᶜᶜᶜ, grid))
+    # Reduce over both horizontal dimensions to get one profile across regions.
+    # On a Yin-Yang grid the sums weight each cell by its owned fraction.
+    z = KernelFunctionOperation{Center, Center, Center}(physical_heightᶜᶜᶜ, grid)
+    z̄ = minimum(z; dims=(1, 2))
 
     φ̂ = CenterField(grid)
     contributions = CenterField(grid)
     @apply_regionally launch!(arch, grid, :xy, _interpolate_columns_to_heights!, φ̂, contributions, field, z̄, grid, Nz)
 
-    φ_sum = Field{Nothing, Nothing, Center}(grid)
-    contribution_sum = Field{Nothing, Nothing, Center}(grid)
-    sum!(φ_sum, φ̂)
-    sum!(contribution_sum, contributions)
+    φ_sum = sum(φ̂; dims=(1, 2))
+    contribution_sum = sum(contributions; dims=(1, 2))
 
     heights = vec(Array(interior(z̄)))
     values = vec(Array(interior(φ_sum))) ./ vec(Array(interior(contribution_sum)))
@@ -877,7 +877,7 @@ function compute_column_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, 
     qᵛ = terrain_reference_vapor_field(qᵛᵣ, grid)
     θˢ, qᵛˢ = terrain_surface_reference_fields!(pˢ, grid, p₀, θᵣ, qᵛᵣ, pˢᵗ, constants)
 
-    @apply_regionally launch!(arch, grid, :xy, _compute_terrain_reference_state!,
+    launch!(arch, grid, :xy, _compute_terrain_reference_state!,
             πᵣ, pᵣ, ρᵣ, θ, qᵛ, θˢ, qᵛˢ, pˢ, grid, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g)
 
     return nothing
@@ -907,7 +907,7 @@ function terrain_surface_reference_fields!(pˢ, grid, p₀, θᵣ, qᵛᵣ, pˢ�
     arch = architecture(grid)
 
     zˢ = Field{Center, Center, Nothing}(grid)
-    @apply_regionally launch!(arch, grid, :xy, _compute_terrain_surface_heights!, zˢ, grid)
+    launch!(arch, grid, :xy, _compute_terrain_surface_heights!, zˢ, grid)
 
     heights = Array(interior(zˢ))
     θˢ_host = map(z -> evaluate_profile(θᵣ, z), heights)
