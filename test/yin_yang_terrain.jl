@@ -169,6 +169,9 @@ end
         formulation = TwoLevelDecay(large_scale_height=10000, small_scale_height=30)
         yy = terrain_yin_yang_grid(; formulation, height=(λ, φ) -> 1000)
         @test znode(1, 1, 1, getregion(yy, 2), Center(), Center(), Face()) == 1000
+        # The same overflow in the active scale must fail before installation.
+        formulation = TwoLevelDecay(large_scale_height=30, small_scale_height=10)
+        @test_throws ArgumentError terrain_yin_yang_grid(; formulation, height=(λ, φ) -> 1)
     end
 
     @testset "Reference profiles at common physical heights [$FT]" for FT in test_float_types()

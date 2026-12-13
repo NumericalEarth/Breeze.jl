@@ -17,9 +17,19 @@ using Oceananigans.Operators: δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy
 @inline xface_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Face,   Center, Nothing), topo, sz, halo)
 @inline yface_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Center, Face,   Nothing), topo, sz, halo)
 
-# A rebuild on another architecture must retain the materialized terrain.
+# Rebuilding for a different architecture can reuse the terrain. A different
+# halo width would leave the kernels indexing the old, shorter arrays.
+function check_terrain_layout(h, sz, halo)
+    for d in 1:2
+        axes(h, d) == (1-halo[d]:sz[d]+halo[d]) ||
+            throw(ArgumentError("Construct the grid with halo=$halo before materializing terrain."))
+    end
+    return nothing
+end
+
 function terrain_arrays(f, FT, arch, sz, halo, topo)
     if f.h !== nothing
+        check_terrain_layout(f.h, sz, halo)
         return on_architecture(arch, (f.h, f.∂x_h, f.∂y_h))
     end
     return (centered_data(FT, arch, topo, sz, halo),
@@ -76,27 +86,25 @@ end
 @inline zface_data(FT, arch, topo, sz, halo)   = new_data(FT, arch, (Nothing, Nothing, Face),   topo, sz, halo)
 
 function allocate_two_level_basis(FT, arch, sz, halo, topo)
-    zc() = (a = zcenter_data(FT, arch, topo, sz, halo); fill!(a, 0); a)
-    zf() = (a = zface_data(FT, arch, topo, sz, halo);   fill!(a, 0); a)
+    zc() = zcenter_data(FT, arch, topo, sz, halo)
+    zf() = zface_data(FT, arch, topo, sz, halo)
     return TwoLevelBasis(zc(), zf(), zc(), zf(), zc(), zf(), zc(), zf())
 end
 
 function allocate_formulation(f::TwoLevelDecay, FT, arch, sz, halo, topo, z_top, rᶜ, rᶠ)
-    # Preserve already-materialised data on rebuild (see LinearDecay variant).
+    s₁, s₂ = FT(f.large_scale_height), FT(f.small_scale_height)
     if f.h₁ !== nothing
-        return Oceananigans.Architectures.on_architecture(arch,
-            TwoLevelDecay(convert(FT, z_top),
-                          convert(FT, f.large_scale_height), convert(FT, f.small_scale_height),
-                          f.h₁, f.h₂, f.∂x_h₁, f.∂x_h₂, f.∂y_h₁, f.∂y_h₂, f.basis))
+        check_terrain_layout(f.h₁, sz, halo)
+        axes(f.basis.b₁ᶜ, 3) == axes(rᶜ, 1) ||
+            throw(ArgumentError("Construct the grid with halo=$halo before materializing TwoLevelDecay."))
+        return on_architecture(arch, TwoLevelDecay(FT(z_top), s₁, s₂,
+                                                 f.h₁, f.h₂, f.∂x_h₁, f.∂x_h₂, f.∂y_h₁, f.∂y_h₂, f.basis))
     end
-    h₁ = centered_data(FT, arch, topo, sz, halo); h₂ = centered_data(FT, arch, topo, sz, halo)
-    ∂x_h₁ = xface_data(FT, arch, topo, sz, halo); ∂x_h₂ = xface_data(FT, arch, topo, sz, halo)
-    ∂y_h₁ = yface_data(FT, arch, topo, sz, halo); ∂y_h₂ = yface_data(FT, arch, topo, sz, halo)
-    for a in (h₁, h₂, ∂x_h₁, ∂x_h₂, ∂y_h₁, ∂y_h₂); fill!(a, 0); end
+    h() = centered_data(FT, arch, topo, sz, halo)
+    ∂x_h() = xface_data(FT, arch, topo, sz, halo)
+    ∂y_h() = yface_data(FT, arch, topo, sz, halo)
     basis = allocate_two_level_basis(FT, arch, sz, halo, topo)
-    return TwoLevelDecay(convert(FT, z_top),
-                 convert(FT, f.large_scale_height), convert(FT, f.small_scale_height),
-                 h₁, h₂, ∂x_h₁, ∂x_h₂, ∂y_h₁, ∂y_h₂, basis)
+    return TwoLevelDecay(FT(z_top), s₁, s₂, h(), h(), ∂x_h(), ∂x_h(), ∂y_h(), ∂y_h(), basis)
 end
 
 """
@@ -171,7 +179,14 @@ function validate_terrain_heights(grid, heights)
     isfinite(lowest) && highest < limit ||
         throw(ArgumentError("terrain heights must be finite and below $limit m to keep layers ordered, got $lowest to $highest m"))
 
-    if f isa SLEVEDecay
+    if f isa TwoLevelDecay
+        # On a panel only the large scale is active. The largest hyperbolic
+        # arguments occur at the lowest reference face, including the halos.
+        s = f.large_scale_height
+        r = minimum(parent(grid.z.cᵃᵃᶠ))
+        isfinite(b_two_level(r, f.z_top, s)) && isfinite(b′_two_level(r, f.z_top, s)) ||
+            throw(ArgumentError("TwoLevelDecay overflows at large_scale_height=$s m. Increase this length or the grid precision."))
+    elseif f isa SLEVEDecay
         # Each exact half-cell gap is affine in h. Allow for rounding of
         # both the product and the sum in z = r + h b at *both* nodes.
         # Otherwise a column between two ordered extremes can still collapse.

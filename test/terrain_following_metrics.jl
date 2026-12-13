@@ -8,7 +8,7 @@ using CUDA: @allowscalar
 using Breeze.CompressibleEquations: compute_contravariant_velocity!, sponge_rhs, sponge_term_diag,
                                     sponge_slow_tendency, materialize_sponge
 using Oceananigans
-using Oceananigans.Grids: rnode, xnode, znode
+using Oceananigans.Grids: rnode, xnode, znode, with_halo
 using Oceananigans.Operators: divᶜᶜᶜ, Δzᶜᶜᶜ, Δzᶜᶜᶠ
 using Breeze.TerrainFollowingDiscretization: SLEVEDecay, materialize_terrain_with_halos!
 using Test
@@ -50,6 +50,7 @@ using Test
         @test_throws ArgumentError materialize_terrain!(grid, x -> 3000)
         @test_throws ArgumentError materialize_terrain_with_halos!(grid, fill(3000, 10, 1))
         @test znode(3, 1, 1, grid, Center(), Center(), Face()) == 2300
+        @test_throws ArgumentError with_halo((3, 0, 2), grid)
 
         # sinh(100) overflows in Float32 even though the ratio is finite.
         grid = sleve_grid(0.5, 0.01)
