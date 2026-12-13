@@ -17,22 +17,34 @@ using Breeze.Thermodynamics: isobaric_saturation_adjustment_factor, mixture_heat
 @inline exner_exponent_moisture_derivative(::VaporEquivalentExponent, R̂, ĉᵖ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ) =
     R̂ / ĉᵖ * ((Rᵛ - Rᵈ) / R̂ - (cᵖᵛ - cᵖᵈ) / ĉᵖ)
 
+# θ is the potential temperature density over the continuity density (the dry density on `CompressibleDynamics`);
+# the mass fractions are the moisture densities over the total density.
 @inline function buoyancy_derivativesᶜᶜᶜ(i, j, k, grid, s)
     @inbounds begin
         ρ = s.ρ[i, j, k]
-        θ = s.ρθ[i, j, k] / ρ
+        θ = s.ρθ[i, j, k] / s.ρᵈ[i, j, k]
         qᵛᵉ = s.qᵛᵉ[i, j, k]
         p = s.p[i, j, k]
     end
     q = grid_moisture_fractions(i, j, k, grid, s.microphysics, ρ, qᵛᵉ, s.microphysical_fields)
+    G = buoyancy_specific_volume_derivative(s.dynamics, i, j, k, grid, s, ρ)
+    b_θ, b_qᵛ, b_qˡ, b_qⁱ = buoyancy_derivatives(θ, p, q, G, s.constants, s.exner_exponent, s.standard_pressure)
+    return b_θ, b_qᵛ, b_qˡ, b_qⁱ, θ, q
+end
 
+# The derivative G = ∂b/∂ln α of the buoyancy b with the log of the specific volume α at fixed pressure. Anelastic
+# b = g (1 - ρ/ρᵣ) gives G = g ρ/ρᵣ = g - b. On `CompressibleDynamics` the buoyancy of a parcel displaced through a
+# hydrostatic environment is g (α - αₑ)/αₑ, so G = g: the reference state of its buoyancy force (if any) cancels
+# against the reference pressure gradient and does not enter.
+@inline function buoyancy_specific_volume_derivative(dynamics, i, j, k, grid, s, ρ)
     g = s.constants.gravitational_acceleration
     b = AtmosphereModels.buoyancy_forceᶜᶜᶜ(i, j, k, grid, s.dynamics, s.T, s.qᵛᵉ,
                                           s.microphysics, s.microphysical_fields, s.constants) / ρ
-
-    b_θ, b_qᵛ, b_qˡ, b_qⁱ = buoyancy_derivatives(θ, p, q, g - b, s.constants, s.exner_exponent, s.standard_pressure)
-    return b_θ, b_qᵛ, b_qˡ, b_qⁱ, θ, q
+    return g - b
 end
+
+@inline buoyancy_specific_volume_derivative(::CompressibleDynamics, i, j, k, grid, s, ρ) =
+    convert(typeof(ρ), s.constants.gravitational_acceleration)
 
 @inline function buoyancy_derivatives(θ, p, q, G, constants, exner_exponent_formulation, pˢᵗ)
     Rᵈ = dry_air_gas_constant(constants)
@@ -109,8 +121,8 @@ end
     @inbounds begin
         ρ⁺ = s.ρ[i, j, k]
         ρ⁻ = s.ρ[i, j, k-1]
-        θ⁺ = s.ρθ[i, j, k] / ρ⁺
-        θ⁻ = s.ρθ[i, j, k-1] / ρ⁻
+        θ⁺ = s.ρθ[i, j, k] / s.ρᵈ[i, j, k]
+        θ⁻ = s.ρθ[i, j, k-1] / s.ρᵈ[i, j, k-1]
         q⁺ = current_moisture_fractionsᶜᶜᶜ(i, j, k, grid, s)
         q⁻ = current_moisture_fractionsᶜᶜᶜ(i, j, k-1, grid, s)
         Δb = (cl.b_θ[i, j, k] + cl.b_θ[i, j, k-1]) / 2 * (θ⁺ - θ⁻) +
@@ -155,7 +167,8 @@ end
     h = znode(i, j, 1, grid, Center(), Center(), Center()) - znode(i, j, 1, grid, Center(), Center(), Face())
     @inbounds begin
         ρΔz = s.ρ[i, j, 1] * Δzᶜᶜᶜ(i, j, 1, grid)
-        Bˢ = h * (cl.b_θ[i, j, 1] * Jᶿ + cl.b_qᵛ[i, j, 1] * Jᵛ) / ρΔz
+        # The flux of ρθ is ρᵈ w′θ′, that of the vapor ρ w′qᵛ′
+        Bˢ = h * (cl.b_θ[i, j, 1] * Jᶿ * (s.ρ[i, j, 1] / s.ρᵈ[i, j, 1]) + cl.b_qᵛ[i, j, 1] * Jᵛ) / ρΔz
         Pˢ = -(u[i, j, 1] * 𝒯ˣ + v[i, j, 1] * 𝒯ʸ) / ρΔz
     end
     bottom = k == 1
@@ -186,9 +199,12 @@ end
 # The part of the buoyancy production of a cell that the condensate flux carries, for a stratification that stores it
 @inline store_latent_buoyancy_production!(stratification, cl, i, j, k, grid, s, Kᶜ) = nothing
 
+# `ρ` is the total density, of the mass fractions and of the TKE density; `ρᵈ` the continuity density (the dry
+# density on `CompressibleDynamics`), of the potential temperature density and the momentum.
 function applied_flux_state(model)
     ρ = total_density(model.dynamics)
     return (ρ = ρ,
+            ρᵈ = continuity_density(model.dynamics),
             ρθ = distribution_potential_temperature_density(model),
             ρqᵛᵉ = model.moisture_density,
             qᵛᵉ = AtmosphereModels.specific_prognostic_moisture(model),
@@ -265,7 +281,7 @@ end
 
 @inline function implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, cl, Δt)
     δ² = ℑxᶜᵃᵃ(i, j, k, grid, squared_increment, s.ρu, cl.ρu⁻) + ℑyᵃᶜᵃ(i, j, k, grid, squared_increment, s.ρv, cl.ρv⁻)
-    ρᵢ = @inbounds s.ρ[i, j, k]
+    ρᵢ = @inbounds s.ρᵈ[i, j, k]
     return δ² / (ρᵢ * ρᵢ) / (2 * Δt)
 end
 
@@ -360,8 +376,8 @@ function give_solved_conversions!(closure_fields, closure, model)
     cl = closure_fields.subgrid_cloud.cloud
     s = applied_flux_state(model)
     fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
-    u = XFaceVelocity(model.momentum.ρu, s.ρ, grid)
-    v = YFaceVelocity(model.momentum.ρv, s.ρ, grid)
+    u = XFaceVelocity(model.momentum.ρu, s.ρᵈ, grid)
+    v = YFaceVelocity(model.momentum.ρv, s.ρᵈ, grid)
     launch!(grid.architecture, grid, :xyz, _give_solved_conversions!, model.tracers[TKE_NAME], closure_fields.Lᵉ, cl, grid,
             closure, s, closure_fields.Kᶜ, closure_fields.Kᵘ, u, v)
     return nothing
@@ -417,12 +433,13 @@ implicit_stage(closure::TKEClosureArray, model) = implicit_stage(first(closure),
     return δ * δ
 end
 
-@kernel function _stage_combination_kinetic_energy!(K, grid, ρu, ρv, Gρu, Gρv, ρu⁰, ρv⁰, ρ, Δt, α)
+# The momentum is per continuity density ρᵈ, the kinetic energy per volume ρ u² / 2 of the total density ρ
+@kernel function _stage_combination_kinetic_energy!(K, grid, ρu, ρv, Gρu, Gρv, ρu⁰, ρv⁰, ρ, ρᵈ, Δt, α)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         δ² = ℑxᶜᵃᵃ(i, j, k, grid, squared_combination_increment, ρu, Gρu, ρu⁰, Δt) +
              ℑyᵃᶜᵃ(i, j, k, grid, squared_combination_increment, ρv, Gρv, ρv⁰, Δt)
-        K[i, j, k] = α * (1 - α) * δ² / (2 * ρ[i, j, k]) * !inactive_cell(i, j, k, grid)
+        K[i, j, k] = α * (1 - α) * δ² / (2 * ρᵈ[i, j, k]) * (ρ[i, j, k] / ρᵈ[i, j, k]) * !inactive_cell(i, j, k, grid)
     end
 end
 
@@ -436,7 +453,7 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
     ρu, ρv = model.momentum.ρu, model.momentum.ρv
     fill_halo_regions!((ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv))
     launch!(grid.architecture, grid, :xyz, _stage_combination_kinetic_energy!, closure_fields.subgrid_cloud.cloud.stage_combination,
-            grid, ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv, total_density(model.dynamics), Δt, α)
+            grid, ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv, total_density(model.dynamics), continuity_density(model.dynamics), Δt, α)
     return nothing
 end
 
@@ -474,12 +491,12 @@ end
     w[1] * weighted_squared_differences(i, j, k, U[1], Base.tail(U), Base.tail(w)) +
     pairwise_squared_differences(i, j, k, grid, Base.tail(U), Base.tail(w))
 
-@kernel function _stage_recombination_kinetic_energy!(K, grid, ρu, ρv, w, ρ)
+@kernel function _stage_recombination_kinetic_energy!(K, grid, ρu, ρv, w, ρ, ρᵈ)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         δ² = ℑxᶜᵃᵃ(i, j, k, grid, pairwise_squared_differences, ρu, w) +
              ℑyᵃᶜᵃ(i, j, k, grid, pairwise_squared_differences, ρv, w)
-        K[i, j, k] = δ² / (2 * ρ[i, j, k]) * !inactive_cell(i, j, k, grid)
+        K[i, j, k] = δ² / (2 * ρᵈ[i, j, k]) * (ρ[i, j, k] / ρᵈ[i, j, k]) * !inactive_cell(i, j, k, grid)
     end
 end
 
@@ -508,7 +525,7 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
     ρus = (ρuⁿ, ntuple(j -> storage.momentum[j].ρu, i - 1)...)
     ρvs = (ρvⁿ, ntuple(j -> storage.momentum[j].ρv, i - 1)...)
     launch!(arch, grid, :xyz, _stage_recombination_kinetic_energy!, cl.stage_combination, grid, ρus, ρvs,
-            recombination.state_weights, total_density(model.dynamics))
+            recombination.state_weights, total_density(model.dynamics), continuity_density(model.dynamics))
     return nothing
 end
 
@@ -586,14 +603,15 @@ function AtmosphereModels.closure_after_first_solves!(closure_fields::TKEClosure
     return nothing
 end
 
-@kernel function _heat_by_implicit_dissipation!(ρθ, cl, grid, Lᵉ, ρe, ρ, Δt)
+# The TKE density is per total density ρ, the potential temperature density per continuity density ρᵈ
+@kernel function _heat_by_implicit_dissipation!(ρθ, cl, grid, Lᵉ, ρe, ρ, ρᵈ, Δt)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
         ε = (-Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e
         cl.ε[i, j, k] = ε
-        ρθ[i, j, k] += Δt * ρᵢ * ε / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
+        ρθ[i, j, k] += Δt * ρᵈ[i, j, k] * ε / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
     end
 end
 
@@ -605,7 +623,8 @@ function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::TK
     ρθ = distribution_potential_temperature_density(model)
     solved_conversions_before_tke_solve(fields, closure, model) ||
         launch!(grid.architecture, grid, :xyz, _heat_by_implicit_dissipation!, ρθ,
-                fields.cloud, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME], total_density(model.dynamics), Δt)
+                fields.cloud, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME], total_density(model.dynamics),
+                continuity_density(model.dynamics), Δt)
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     name ∈ keys(fields.presolve) && (parent(fields.presolve[name]) .= parent(ρθ))
     return nothing
@@ -657,7 +676,8 @@ end
         cl.shortfall[i, j, k] = shortfall
         heating = ifelse(injected, Δt * ρᵢ * (ε + (1 - ℂᴾ) * Pⁱ - Bᴸⁱ), zero(e))
         cl.ε[i, j, k] = ifelse(injected, ε, cl.ε[i, j, k])
-        cl.after_solves_ρθ[i, j, k] = (heating - shortfall) / cl.ĉᵖΠ[i, j, k] * active
+        # heating and shortfall are energies per volume; the potential temperature density is per ρᵈ
+        cl.after_solves_ρθ[i, j, k] = (heating - shortfall) * (s.ρᵈ[i, j, k] / ρᵢ) / cl.ĉᵖΠ[i, j, k] * active
     end
 end
 
@@ -694,8 +714,8 @@ function AtmosphereModels.closure_after_implicit_solves!(closure_fields::TKEClos
     s = applied_flux_state(model)
     ρ = s.ρ
     fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
-    u = XFaceVelocity(model.momentum.ρu, ρ, grid)
-    v = YFaceVelocity(model.momentum.ρv, ρ, grid)
+    u = XFaceVelocity(model.momentum.ρu, s.ρᵈ, grid)
+    v = YFaceVelocity(model.momentum.ρv, s.ρᵈ, grid)
     launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl, grid, closure, s,
             closure_fields.Kᶜ, closure_fields.Kᵘ, u, v, closure_fields.Lᵉ, Δt,
             recombined_stage_exchange(AtmosphereModels.closure_stage_storage(model.timestepper)),
@@ -705,14 +725,14 @@ function AtmosphereModels.closure_after_implicit_solves!(closure_fields::TKEClos
     return nothing
 end
 
-@kernel function _add_dissipative_heating!(Gρθ, grid, closure_fields, ρe, ρ)
+@kernel function _add_dissipative_heating!(Gρθ, grid, closure_fields, ρe, ρ, ρᵈ)
     i, j, k = @index(Global, NTuple)
     cl = closure_fields.subgrid_cloud.cloud
     @inbounds begin
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
         ε = (-closure_fields.Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e
-        Gρθ[i, j, k] += ρᵢ * ε / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
+        Gρθ[i, j, k] += ρᵈ[i, j, k] * ε / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
     end
 end
 
@@ -723,7 +743,7 @@ function add_dissipative_heating!(Gⁿ, fields::SubgridCloudFields{<:AppliedFlux
     grid = model.grid
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     launch!(grid.architecture, grid, :xyz, _add_dissipative_heating!, Gⁿ[name], grid, closure_fields,
-            model.tracers[TKE_NAME], total_density(model.dynamics))
+            model.tracers[TKE_NAME], total_density(model.dynamics), continuity_density(model.dynamics))
     return nothing
 end
 
@@ -742,7 +762,7 @@ function add_shear_production_heating!(Gⁿ, ::ColumnStabilityDamping, fields::S
     grid = model.grid
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     launch!(grid.architecture, grid, :xyz, _add_shear_production_heating!, Gⁿ[name], grid, closure, fields.cloud,
-            total_density(model.dynamics), solved_conversions_before_tke_solve(fields, closure, model))
+            continuity_density(model.dynamics), solved_conversions_before_tke_solve(fields, closure, model))
     return nothing
 end
 
@@ -1012,6 +1032,6 @@ function draw_latent_conversion!(Gⁿ, fields::SubgridCloudFields{<:AppliedFluxE
     solved_conversions_before_tke_solve(fields, closure, model) && return nothing
     grid = model.grid
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
-    launch!(grid.architecture, grid, :xyz, _draw_latent_conversion!, Gⁿ[name], grid, fields.cloud, total_density(model.dynamics))
+    launch!(grid.architecture, grid, :xyz, _draw_latent_conversion!, Gⁿ[name], grid, fields.cloud, continuity_density(model.dynamics))
     return nothing
 end

@@ -265,8 +265,9 @@ function distribution_potential_temperature_density(model)
     return Oceananigans.prognostic_fields(model.formulation).ρθ
 end
 
-struct DistributedWaterPotentialTemperature{Θ, R, V, L, P, G, M, F, C, X, S}
+struct DistributedWaterPotentialTemperature{Θ, D, R, V, L, P, G, M, F, C, X, S}
     ρθ :: Θ
+    continuity_density :: D
     density :: R
     moisture_density :: V
     cloud_liquid :: L
@@ -280,7 +281,8 @@ struct DistributedWaterPotentialTemperature{Θ, R, V, L, P, G, M, F, C, X, S}
 end
 
 Adapt.adapt_structure(to, θ::DistributedWaterPotentialTemperature) =
-    DistributedWaterPotentialTemperature(adapt(to, θ.ρθ), adapt(to, θ.density), adapt(to, θ.moisture_density),
+    DistributedWaterPotentialTemperature(adapt(to, θ.ρθ), adapt(to, θ.continuity_density), adapt(to, θ.density),
+                                         adapt(to, θ.moisture_density),
                                          adapt(to, θ.cloud_liquid), adapt(to, θ.pressure), adapt(to, θ.grid),
                                          adapt(to, θ.microphysics), adapt(to, θ.microphysical_fields),
                                          θ.constants, θ.exner_exponent, θ.standard_pressure)
@@ -289,7 +291,7 @@ Adapt.adapt_structure(to, θ::DistributedWaterPotentialTemperature) =
     constants = θ.constants
     @inbounds begin
         ρ = θ.density[i, j, k]
-        θˡⁱ = θ.ρθ[i, j, k] / ρ
+        θˡⁱ = θ.ρθ[i, j, k] / θ.continuity_density[i, j, k]
         qᶜˡ = θ.cloud_liquid[i, j, k] / ρ
         p = θ.pressure[i, j, k]
         qᵛᵉ = θ.moisture_density[i, j, k] / ρ
@@ -336,10 +338,12 @@ end
 @inline level_thermodynamics(::Nothing, thermodynamics, i, j, k) = thermodynamics
 @inline level_thermodynamics(held, thermodynamics, i, j, k) = merge(thermodynamics, (; held = held[i, j, k]))
 
-@inline distributed_water_potential_temperature(s, grid, ::Nothing) = SpecificValue(s.ρθ, s.ρ)
+# The potential temperature density is per continuity density (the dry density on `CompressibleDynamics`), the water
+# densities per total density
+@inline distributed_water_potential_temperature(s, grid, ::Nothing) = SpecificValue(s.ρθ, s.ρᵈ)
 
 @inline distributed_water_potential_temperature(s, grid, ρqᶜˡ) =
-    DistributedWaterPotentialTemperature(s.ρθ, s.ρ, s.ρqᵛᵉ, ρqᶜˡ, s.p, grid, s.microphysics, s.microphysical_fields, s.constants,
+    DistributedWaterPotentialTemperature(s.ρθ, s.ρᵈ, s.ρ, s.ρqᵛᵉ, ρqᶜˡ, s.p, grid, s.microphysics, s.microphysical_fields, s.constants,
                                          s.exner_exponent, s.standard_pressure)
 
 @inline function distributed_water(s, grid)
