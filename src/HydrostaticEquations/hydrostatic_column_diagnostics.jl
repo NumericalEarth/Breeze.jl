@@ -352,14 +352,19 @@ end
 
 # ρ = Δp / (g Δz) with Δz = cᵖᵈ θᵨ ΔΠᶠ / g the depth of the layer from the hydrostatic integral, the
 # depth of the geopotential. The densities are carried with ρ at a fixed specific value.
-@kernel function _rediagnose_layer_density!(ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
-    i, j, k = @index(Global, NTuple)
-    @inbounds begin
-        Δz = physical_layer_depth(i, j, k, θᵨ, Πᶠ, cᵖᵈ, g)
-        ρ⁺ = grid_layer_pressure_thickness(i, j, k, grid) / (g * Δz)
-        scale_densities!(i, j, k, densities, ρ⁺ / ρ[i, j, k])
-        ρ[i, j, k] = ρ⁺
+# Column by column, so that the stamp of the new column (`stamped`, each with `Nk` levels) is stored in
+# `columns` by the same kernel (see `DensityStamp`)
+@kernel function _rediagnose_layer_density!(ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, columns, stamped, Nk)
+    i, j = @index(Global, NTuple)
+    for k in 1:size(grid, 3)
+        @inbounds begin
+            Δz = physical_layer_depth(i, j, k, θᵨ, Πᶠ, cᵖᵈ, g)
+            ρ⁺ = grid_layer_pressure_thickness(i, j, k, grid) / (g * Δz)
+            scale_densities!(i, j, k, densities, ρ⁺ / ρ[i, j, k])
+            ρ[i, j, k] = ρ⁺
+        end
     end
+    @inbounds columns[i, j, 1] = column_stamp(i, j, stamped, Nk, one(UInt64))
 end
 
 """
@@ -399,12 +404,16 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
 
     # Region by region on a multi-region grid, each with the pressure thickness of its own grid
     arch = grid.architecture
-    @apply_regionally launch!(arch, grid, :xyz, _rediagnose_layer_density!,
-                              dynamics.density, grid, densities, θᵨ, dynamics.interface_exner_function, cᵖᵈ, g)
+    # The stamp of the new state is stored by the same kernel
+    stamp = dynamics.density_stamp
+    Nk = map(field -> size(field, 3), stamped)
+    @apply_regionally launch!(arch, grid, :xy, _rediagnose_layer_density!,
+                              dynamics.density, grid, densities, θᵨ, dynamics.interface_exner_function, cᵖᵈ, g,
+                              stamp.columns, stamped, Nk)
+    stamp.restored[] = zero(UInt64)
 
     fill_scalar_halos!(grid, (dynamics.density, densities...))
 
-    store_state_stamp!(dynamics.density_stamp, grid, stamped)
 
     # The tracers are specific here, and are made so with the new density
     @apply_regionally AtmosphereModels.tracer_specific_to_density!(model)
@@ -489,12 +498,6 @@ function state_changed!(stamp::DensityStamp, grid, fields)
         launch_column_stamps!(stamp.work, grid, fields, nothing)
         return nonzero_stamp(field_sum(stamp.work)) != stamp.restored[]
     end
-end
-
-function store_state_stamp!(stamp::DensityStamp, grid, fields)
-    launch_column_stamps!(stamp.columns, grid, fields, nothing)
-    stamp.restored[] = zero(UInt64)
-    return nothing
 end
 
 # The stamp that a restart carries: never zero, the stamp of a model whose density was never diagnosed
