@@ -24,12 +24,19 @@ returned as the Float64 faces the operator was built on, and `Π`, `Πᶠ` are t
 functions of `reference_exner_functions(σ, pˢ, pˢᵗ, κ)` that define it, so that a reference potential
 temperature `Tr ./ Π` is that of the operator exactly.
 """
-function vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ = 1e5)
+# SISL-only options (defaults reproduce the shared operator exactly; MIS passes none of them):
+#   exner_top_floor: the top face's σ is floored at this value for the reference Exner functions only (a σ0 top face at 0
+#     makes the top layer's Π = Πᶠ/(1 + κ) and θ_ref = T_r/Π very large);
+#   strat_scale_top, ntop: scale the stratification entries (A) of the top `ntop` rows (0 = their reference θ advection explicit);
+#   tr_top: the reference temperature of the top `ntop` layers (nothing = the isothermal T_r).
+function vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ = 1e5, exner_top_floor = 0.0, strat_scale_top = 1.0, ntop = 0, tr_top = nothing)
     σ = collect(Float64, σ)
     Nz = length(σ) - 1
     Tr = Tr isa Number ? fill(Float64(Tr), Nz) : collect(Float64, Tr)
+    isnothing(tr_top) || (Tr[Nz-ntop+1:Nz] .= Float64(tr_top))   # SISL-only: a lower reference temperature in the top ntop layers
     Δσ = [σ[k] - σ[k+1] for k in 1:Nz]
-    Π, Πᶠ = reference_exner_functions(σ, pˢ, pˢᵗ, κ)
+    σΠ = copy(σ); σΠ[end] = max(σΠ[end], Float64(exner_top_floor))
+    Π, Πᶠ = reference_exner_functions(σΠ, pˢ, pˢᵗ, κ)
     θ = Tr ./ Π
 
     H = zeros(Nz, Nz)
@@ -59,6 +66,9 @@ function vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ =
         k > 1 && (A[k, k] = (θ[k] - θᶠ[k]) / Δσ[k])
         k < Nz && (A[k, k+1] = (θᶠ[k+1] - θ[k]) / Δσ[k])
     end
+    for k in Nz-ntop+1:Nz
+        A[k, :] .*= strat_scale_top
+    end
 
     H̃ = H * LinearAlgebra.Diagonal(1 ./ Π)
     𝒜 = LinearAlgebra.Diagonal(Π) * A * S + Tr * transpose(Δσ)
@@ -69,9 +79,9 @@ function vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ = 1e5, pˢ =
 end
 
 # The matrices of the grid, from its σ faces z = 1 - σ
-function grid_gravity_wave_matrices(grid, model, Tr; κ, cᵖᵈ, pˢᵗ)
+function grid_gravity_wave_matrices(grid, model, Tr; κ, cᵖᵈ, pˢᵗ, kw...)
     σ = 1 .- collect(Float64, Array(Oceananigans.Grids.znodes(on_architecture(CPU(), grid), Face())))
-    return vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ)
+    return vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ, kw...)
 end
 
 # On a pressure-level grid, whose model top is at pᵗ ≥ 0, the reference is the σ operator of the mass
@@ -84,12 +94,12 @@ end
 # faces are σ = p / pˢᵗ and the operator is that of the σ grid. For other hybrid coefficients σ is taken at the standard
 # pressure, and the operator is a reference only: the stages are consistent with any reference
 # (correction form), and their stability is to be checked.
-function grid_gravity_wave_matrices(grid::PressureLevelGrid, model, Tr; κ, cᵖᵈ, pˢᵗ)
+function grid_gravity_wave_matrices(grid::PressureLevelGrid, model, Tr; κ, cᵖᵈ, pˢᵗ, kw...)
     Nz = size(grid, 3)
     z = on_architecture(CPU(), grid.z)
     p = [Float64(z.pressure_coefficient[k]) + Float64(z.surface_pressure_coefficient[k]) * Float64(pˢᵗ) for k in 1:Nz+1]
     σ = (p .- p[end]) ./ (p[1] - p[end])
     σ[1] = 1
     σ[end] = 0
-    return vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ)
+    return vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ, kw...)
 end

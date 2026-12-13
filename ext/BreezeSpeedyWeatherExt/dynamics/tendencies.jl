@@ -68,6 +68,9 @@ end
 # transform has a method for its own derivatives)
 @inline exner_gradient(i, k, ∇Π::Tuple) = @inbounds (∇Π[1][i, k], ∇Π[2][i, k])
 exner_gradient_fields(op) = (grid_data(op.grid_scratch.Πˣ), grid_data(op.grid_scratch.Πʸ))
+# Where `compute_spectral_derivatives!(transport, model)` left ∇Π: the dynamics' operator, unless the transport keeps its own
+# (SemiLagrangianTransport: the SISL stepper's operator, transport/semilagrangian_transport.jl)
+exner_gradient_fields(transport, model) = exner_gradient_fields(model.dynamics.discretization)
 
 @kernel function _add_spectral_expansion_work!(Gρθ, grid, ρ, u, v, ρw, Wⁱ, Π, Πᶠ, pᶠ, B, Gpˢ, θ, T, qᵛ, qˡ, qⁱ,
                                                ∇Π, constants, κ)
@@ -120,7 +123,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
             Gρχ, grid, dynamics.density, u, v, dynamics.vertical_mass_flux, op.implicit_advection.mass_flux,
             dynamics.exner_function, dynamics.interface_exner_function, dynamics.moisture.interface_pressure,
             dynamics.surface_pressure_coefficient, Gⁿ.pˢ, θ, model.temperature, water.qᵛ, water.qˡ, water.qⁱ,
-            exner_gradient_fields(op), constants, κ)
+            exner_gradient_fields(transport, model), constants, κ)
 
     # As `MoistHydrostaticModel`: a time stepper that transports the scalars itself takes the
     # transport out of their tendencies, then the microphysics of the stages

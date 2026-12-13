@@ -367,11 +367,10 @@ fill_negative_water!(model::MoistSpectralHydrostaticModel) =
     fill_negative_water!(model, model.dynamics.discretization.transform)
 
 # `transform` selects the fill: this one, species by species, unless a method is more specific
-function fill_negative_water!(model, transform)
+function fill_negative_water!(model, transform, op = model.dynamics.discretization)   # op: as in `spectral_projection!`
     WATER_FILL[] === :none && return nothing
     grid = model.grid
     arch = grid.architecture
-    op = model.dynamics.discretization
     G = water_fill_scratch(op)
     fill = op.water_fill
     neighbours = fill.neighbours

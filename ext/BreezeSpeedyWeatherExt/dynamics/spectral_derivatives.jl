@@ -98,6 +98,9 @@ end
 
 # The mass flux divergence of each layer, which continuity reads (the batched transform has its own method)
 mass_flux_divergence(op) = grid_data(op.grid_scratch.D)
+# The divergence where `compute_spectral_derivatives!(transport, model)` left it: the dynamics' operator, unless the
+# transport keeps its own (SemiLagrangianTransport: the SISL stepper's operator, transport/semilagrangian_transport.jl)
+mass_flux_divergence(transport, model) = mass_flux_divergence(model.dynamics.discretization)
 
 # The mass of the layers per unit area, m = ρ Δz, which the fluxes along the coordinate surfaces
 # carry: with the same operations as `compute_flux_divergences!`, so that the flux of a uniform
