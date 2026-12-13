@@ -6,6 +6,7 @@ using Oceananigans
 using Test
 
 include(joinpath(@__DIR__, "hydrostatic_test_utils.jl"))
+include(joinpath(@__DIR__, "hydrostatic_moist_utils.jl"))
 
 #####
 ##### Restart of HydrostaticDynamics from a checkpoint at a completed time step
@@ -132,7 +133,7 @@ end
 # once for each state: `update_state!` is idempotent, and the pickup, which calls it once more than
 # the uninterrupted run, gives the same state. Expected: bitwise, as above.
 
-using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization
+using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, layer_mass
 
 # `top_pressure` replaces the pressure of the model top, A[end], keeping the other faces: 0 is a
 # model top at p = 0 (Simmons and Burridge 1981)
@@ -250,14 +251,18 @@ end
     @test all(>(0), Array(interior(dynamics.exner_function)))
 end
 
-function pressure_level_baroclinic_wave(top_pressure; Nz=10, Δt=300, days=3)
+# The moist wave carries the vapour of DCMIP 2016: q₀ exp(-(φ / φʷ)⁴) exp(-((η - 1) pˢᵗ / pʷ)²) below η = 0.1
+moist_baroclinic_vapour(φ, η) = η > 0.1 ? 0.018 * exp(-(φ / 40)^4) * exp(-((η - 1) * pˢᵗ / 34000)^2) : 1e-12
+
+function pressure_level_baroclinic_wave(top_pressure; Nz=10, Δt=300, days=3, moist=false)
     A, B = hybrid_coefficients(Nz)
     A[end] = top_pressure
     grid = LatitudeLongitudeGrid(default_arch, FT; size=(72, 28, Nz), halo=(3, 3, 3), longitude=(0, 360), latitude=(-70, 70),
                                  z=PressureLevelVerticalDiscretization(A, B; gravitational_acceleration=g), radius=sphere_radius)
     dynamics = HydrostaticDynamics(surface_pressure=pˢᵗ, standard_pressure=pˢᵗ, surface_geopotential=balanced_surface_geopotential)
+    moisture = moist ? (; microphysics=warm_rain_microphysics(), formulation=moist_formulation()) : (;)
     model = hydrostatic_model(grid; dynamics, coriolis=HydrostaticSphericalCoriolis(FT; rotation_rate),
-                              thermodynamic_constants=reference_model_constants())
+                              thermodynamic_constants=reference_model_constants(), moisture...)
 
     p = Array(interior(model.dynamics.pressure))
     η = p[1, 1, :] ./ pˢᵗ
@@ -267,11 +272,28 @@ function pressure_level_baroclinic_wave(top_pressure; Nz=10, Δt=300, days=3)
     θ = [balanced_temperature(φ[j], η[k]) / η[k]^κ for i in 1:Nx, j in 1:Ny, k in 1:Nz]
     u = [jet(φ[j], η[k]) + jet_perturbation(λ[i], φ[j]) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
     set!(model; θ, u)
+    moist && set!(model; qᵗ = [moist_baroclinic_vapour(φ[j], η[k]) for i in 1:Nx, j in 1:Ny, k in 1:Nz])
+
+    # The water of the atmosphere, Σ area (Δp / g) ρq / ρ, and what has rained through the ground
+    area = [Oceananigans.Operators.Azᶜᶜᶜ(i, j, 1, grid) for i in 1:Nx, j in 1:Ny]
+    function water()
+        moist || return 0.0, 0.0
+        ρ = Array(interior(model.dynamics.density))
+        ρq = map(f -> Array(interior(f)), Breeze.HydrostaticEquations.water_densities(model))
+        atmosphere = sum(area[i, j] * layer_mass(i, j, k, grid) * sum(q[i, j, k] for q in ρq) / ρ[i, j, k]
+                         for i in 1:Nx, j in 1:Ny, k in 1:Nz)
+        rained = sum(area .* Array(interior(model.dynamics.moisture.ledger.surface_rain))[:, :, 1])
+        return atmosphere, rained
+    end
+    W₀, R₀ = water()
 
     for _ in 1:round(Int, days * 86400 / Δt)
         time_step!(model, Δt)
     end
-    return (pˢ = Array(interior(model.dynamics.surface_pressure))[:, :, 1],
+    W, R = water()
+    water_drift = moist ? (W + (R - R₀) - W₀) / W₀ : 0.0
+    return (water_drift = water_drift, rained = R - R₀,
+            pˢ = Array(interior(model.dynamics.surface_pressure))[:, :, 1],
             v = Array(interior(model.velocities.v))[:, 1:end-1, 1],
             u = Array(interior(model.velocities.u)),
             weights = area_weights(grid))
@@ -291,4 +313,23 @@ end
     @test weighted_rms(one_pascal.v, weights) > 0.1
     @test pˢ_difference < 0.02
     @test v_difference < 0.02
+end
+
+@testset "A moist baroclinic wave with the model top at p = 0 against p = 1 Pa" begin
+    zero_top = pressure_level_baroclinic_wave(0.0; moist=true)
+    one_pascal = pressure_level_baroclinic_wave(1.0; moist=true)
+    weights = one_pascal.weights
+    for run in (zero_top, one_pascal), name in (:pˢ, :v, :u)
+        @test all(isfinite, run[name])
+    end
+    signal(pˢ) = pˢ .- sum(weights .* pˢ)
+    pˢ_difference = weighted_rms(zero_top.pˢ .- one_pascal.pˢ, weights) / weighted_rms(signal(one_pascal.pˢ), weights)
+    v_difference = weighted_rms(zero_top.v .- one_pascal.v, weights) / weighted_rms(one_pascal.v, weights)
+    @info "Moist baroclinic wave, top at 0 Pa against 1 Pa after three days: relative rms difference of pˢ $pˢ_difference, " *
+          "of the lowest v $v_difference; relative drift of the total water (atmosphere + rain) $(zero_top.water_drift) at 0 Pa, " *
+          "$(one_pascal.water_drift) at 1 Pa; rain $(zero_top.rained), $(one_pascal.rained) kg"
+    @test pˢ_difference < 0.02
+    @test v_difference < 0.02
+    @test abs(zero_top.water_drift) < 1e-8
+    @test abs(one_pascal.water_drift) < 1e-8
 end
