@@ -395,7 +395,7 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
     densities = (hydrostatic_scalar_densities(model)..., extra_densities...)
     stamped = (densities..., dynamics.surface_pressure, dynamics.density)
 
-    state_stamp(stamped) == dynamics.density_stamp[] && return false
+    state_changed!(dynamics.density_stamp, grid, stamped) || return false
 
     # Region by region on a multi-region grid, each with the pressure thickness of its own grid
     arch = grid.architecture
@@ -404,7 +404,7 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
 
     fill_scalar_halos!(grid, (dynamics.density, densities...))
 
-    dynamics.density_stamp[] = state_stamp(stamped)
+    store_state_stamp!(dynamics.density_stamp, grid, stamped)
 
     # The tracers are specific here, and are made so with the new density
     @apply_regionally AtmosphereModels.tracer_specific_to_density!(model)
@@ -423,13 +423,25 @@ function compute_rediagnosed_thermodynamic_state!(model)
     return nothing
 end
 
-# The density of a pressure-level grid is diagnosed with its own stamp; there is none on other grids
-coordinate_density_stamp(grid) = nothing
-coordinate_density_stamp(::PressureLevelGrid) = Ref(zero(UInt64))
+# The density of a pressure-level grid is diagnosed with its own stamp; there is none on other grids.
+#
+# The stamp of a state is the wrapping sum, over the interior values of its fields, of a mix of the
+# bits of each value with the number of its field: a state that changes in any value has (but for a
+# chance of 2⁻⁶⁴, or a permutation of the values of a field) another stamp. It is kept on the device,
+# column by column (`columns`), and computed in one kernel over the columns, so that the check of a
+# state reads one number from the device and the storing of a new one reads nothing. A restart
+# carries the sum of the columns, which is compared as a sum until the next diagnosis (`restored`).
+struct DensityStamp{F}
+    columns :: F                           # the stamps of the columns of the state last diagnosed
+    work :: F                              # the columns of the state that is checked
+    restored :: Base.RefValue{UInt64}      # the stamp of a restored state until the next diagnosis, or zero
+end
 
-# A stamp of the interior values of `fields`: the wrapping sum of a mix of the bits of each value
-# with the number of its field, so that a state that changes in any value has (but for a chance of
-# 2⁻⁶⁴, or a permutation of the values of a field) another stamp. The stamp of a state is never zero, the stamp of a model whose density was never diagnosed.
+coordinate_density_stamp(grid) = nothing
+coordinate_density_stamp(grid::PressureLevelGrid) = DensityStamp(Field{Center, Center, Nothing}(grid, UInt64),
+                                                                 Field{Center, Center, Nothing}(grid, UInt64),
+                                                                 Ref(zero(UInt64)))
+
 @inline function mix_bits(x, n)
     h = (reinterpret(Unsigned, x) % UInt64) ⊻ (n * 0x9e3779b97f4a7c15)
     h = (h ⊻ (h >> 30)) * 0xbf58476d1ce4e5b9
@@ -437,14 +449,62 @@ coordinate_density_stamp(::PressureLevelGrid) = Ref(zero(UInt64))
     return h ⊻ (h >> 31)
 end
 
-field_stamp(field, n) = mapreduce(x -> mix_bits(x, n), +, interior(field); init = zero(UInt64))
+# The stamp of column (i, j) of `fields`, each with `Nk` levels in the interior, counted from field `n`
+@inline column_stamp(i, j, ::Tuple{}, ::Tuple{}, n) = zero(UInt64)
 
-function state_stamp(fields)
-    stamp = zero(UInt64)
-    for (n, field) in enumerate(fields)
-        stamp += field_stamp(field, UInt64(n))
+@inline function column_stamp(i, j, fields::Tuple, Nk::Tuple, n)
+    field = first(fields)
+    h = zero(UInt64)
+    for k in 1:first(Nk)
+        @inbounds h += mix_bits(field[i, j, k], n)
     end
-    return ifelse(stamp == 0, one(UInt64), stamp)
+    return h + column_stamp(i, j, Base.tail(fields), Base.tail(Nk), n + one(UInt64))
+end
+
+# Into `stamps`, the stamp of each column, or (given the `columns` of the last diagnosis) whether it changed
+@kernel function _stamp_columns!(stamps, fields, Nk, columns)
+    i, j = @index(Global, NTuple)
+    h = column_stamp(i, j, fields, Nk, one(UInt64))
+    @inbounds stamps[i, j, 1] = column_stamp_value(i, j, h, columns)
+end
+
+@inline column_stamp_value(i, j, h, ::Nothing) = h
+@inline column_stamp_value(i, j, h, columns) = @inbounds UInt64(h != columns[i, j, 1])
+
+function launch_column_stamps!(stamps, grid, fields, columns)
+    Nk = map(field -> size(field, 3), fields)
+    @apply_regionally launch!(grid.architecture, grid, :xy, _stamp_columns!, stamps, fields, Nk, columns)
+    return nothing
+end
+
+field_sum(field) = mapreduce(identity, +, interior(field); init = zero(UInt64))
+nonzero_stamp(stamp) = ifelse(stamp == 0, one(UInt64), stamp)
+
+# Whether the state of `fields` differs from the one last diagnosed. One number is read from the device.
+function state_changed!(stamp::DensityStamp, grid, fields)
+    if iszero(stamp.restored[])
+        launch_column_stamps!(stamp.work, grid, fields, stamp.columns)
+        return field_sum(stamp.work) != 0
+    else
+        launch_column_stamps!(stamp.work, grid, fields, nothing)
+        return nonzero_stamp(field_sum(stamp.work)) != stamp.restored[]
+    end
+end
+
+function store_state_stamp!(stamp::DensityStamp, grid, fields)
+    launch_column_stamps!(stamp.columns, grid, fields, nothing)
+    stamp.restored[] = zero(UInt64)
+    return nothing
+end
+
+# The stamp that a restart carries: never zero, the stamp of a model whose density was never diagnosed
+saved_stamp(stamp::DensityStamp) = iszero(stamp.restored[]) ? nonzero_stamp(field_sum(stamp.columns)) : stamp.restored[]
+
+function restore_stamp!(stamp::DensityStamp, saved)
+    stamp.restored[] = saved
+    # A model whose density was never diagnosed: no state has its columns
+    iszero(saved) && fill!(parent(stamp.columns), zero(UInt64))
+    return nothing
 end
 
 # The vertical fluxes of a pressure-level grid read the mass flux ρw, also in the halos (the fractions
