@@ -66,7 +66,7 @@ struct SSPRungeKutta3{FT, U0, TG, TI, R} <: AbstractTimeStepper
 end
 
 # A Shu-Osher stage u^(m) = (1 - α) u^(0) + α (u^(m-1) + Δt G) sits at cₘ = αₘ (cₘ₋₁ + 1)
-AtmosphereModels.stage_abscissae(ts::SSPRungeKutta3) = (ts.α¹, ts.α² * (ts.α¹ + 1))
+stage_abscissae(ts::SSPRungeKutta3) = (ts.α¹, ts.α² * (ts.α¹ + 1))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -297,7 +297,7 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     α³ = ts.α³
 
     # u^(1) sits at tⁿ + Δt but u^(2) at tⁿ + Δt/2; evaluating G(u^(2)) at tⁿ + Δt breaks third order
-    c¹, c² = AtmosphereModels.stage_abscissae(ts)  # = 1, 1/2
+    c¹, c² = stage_abscissae(ts)  # = 1, 1/2
 
     # Compute the next time a priori to reduce floating point error accumulation; `next_time`
     # also serves a calendar clock, whose `time` cannot take a `Δt` in seconds directly.

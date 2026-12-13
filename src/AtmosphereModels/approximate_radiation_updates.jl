@@ -85,44 +85,6 @@ end
 ##### The cosine of the solar zenith angle for a solve
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Seconds by which the radiation window of a solve at `clock` starts before `clock`: zero, since
-scheduled solves run at the end of a step, where the window to the next solve starts.
-"""
-radiation_window_lead(clock) = zero(clock.last_stage_Δt)
-
-# The first two stage abscissae of `timestepper`, or `nothing`; extended in `TimeSteppers`
-stage_abscissae(timestepper) = nothing
-
-radiation_step_duration(timestepper, clock) = stage_step_duration(stage_abscissae(timestepper), clock)
-stage_step_duration(::Nothing, clock) = clock.last_Δt
-
-function stage_step_duration((first_stage, second_stage), clock)
-    clock.stage == 1 && return clock.last_Δt
-    fraction = clock.stage == 2 ? first_stage : second_stage - first_stage
-    duration = clock.last_stage_Δt / fraction
-    return isfinite(duration) && duration > 0 ? duration : clock.last_Δt
-end
-
-# Seconds from the start of the current step to `clock`, or `nothing` if the timing is unknown.
-# Between steps (`clock.stage == 1`) the current step starts at `clock`.
-function radiation_step_offset(timestepper, clock)
-    Δt = radiation_step_duration(timestepper, clock)
-    isfinite(Δt) && Δt > 0 || return nothing
-    offset = stage_offset(stage_abscissae(timestepper), clock)
-    (isnothing(offset) || !isfinite(offset)) && return nothing
-    return offset
-end
-
-stage_offset(::Nothing, clock) = clock.stage == 1 ? zero(clock.last_stage_Δt) : nothing
-
-stage_offset((first_stage, second_stage), clock) =
-    ifelse(clock.stage == 1, zero(clock.last_stage_Δt),
-           ifelse(clock.stage == 2, clock.last_stage_Δt,
-                  second_stage * (clock.last_stage_Δt / (second_stage - first_stage))))
-
 # Start the schedule at the model's clock, as `run!` does for callbacks; a schedule belongs to one model
 initialize_radiation_schedule!(radiation, clock) = nothing
 
@@ -138,44 +100,36 @@ initialize_radiation_schedule!(schedule::Union{TimeInterval, SpecifiedTimes}, ra
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Length in seconds of the radiation window of a solve at `clock`, from `lead` seconds before `clock`
-to the next scheduled solve, or zero when the next solve is unknown.
+Length in seconds of the radiation window of a solve at `clock`, to the next scheduled solve, or zero
+when the next solve is unknown.
 
-Scheduled solves run in the `update_state!` that ends a step after which the schedule actuates, on
-the clock the next step starts from (see `update_radiation!`). `TimeInterval` and `SpecifiedTimes` therefore solve at the end of the first step that reaches
-the next time `t★`, located with the last time step and the stage abscissae of `timestepper` (or at
-`t★` when the step timing is unknown); `IterationInterval` solves at the end of the next step that
-reaches an actuating iteration. A solve at the end of an actuating step waits a whole interval for
-the next. Does not advance the schedule.
+Scheduled solves run in the `update_state!` that ends a step, on the clock the next step starts from
+(see `update_radiation!`), so the window spans whole steps of the last time step `clock.last_Δt`.
+`TimeInterval` and `SpecifiedTimes` solve at the end of the first step that reaches the next time
+`t★` (or at `t★` when the time step is unknown); `IterationInterval` solves at the end of the next
+step that reaches an actuating iteration. Does not advance the schedule.
 """
-function radiation_interval(schedule::Union{TimeInterval, SpecifiedTimes}, clock, lead, timestepper=nothing)
+function radiation_interval(schedule::Union{TimeInterval, SpecifiedTimes}, clock)
     t★ = next_actuation_time(schedule)
-    t★ === Inf && return zero(lead)
+    t★ === Inf && return zero(clock.last_Δt)
     remaining = time_difference_in_seconds(t★, clock.time)
-    offset = radiation_step_offset(timestepper, clock)
-    isnothing(offset) && return finite_radiation_interval(remaining + lead)
+    Δt = clock.last_Δt
+    isfinite(Δt) && Δt > 0 || return finite_radiation_interval(remaining)
 
-    # The solving step must end at or after t★; the current step is the earliest that can solve
-    Δt = radiation_step_duration(timestepper, clock)
-    steps = max(1, ceil((remaining + offset) / Δt))
-    return finite_radiation_interval(steps * Δt - offset + lead)
+    # The current step is the earliest that can solve
+    steps = max(1, ceil(remaining / Δt))
+    return finite_radiation_interval(steps * Δt)
 end
 
 # TODO: an Oceananigans function for the iterations until a schedule next actuates would replace this
 # arithmetic (it has only `actuates_next_iteration` and `next_actuation_time(::IterationInterval) = Inf`).
-function radiation_interval(schedule::IterationInterval, clock, lead, timestepper=nothing)
-    # Steps from the start of the current step (iteration `n`) to the end of the first step that
-    # reaches an actuating iteration `m > n`
+function radiation_interval(schedule::IterationInterval, clock)
+    # Steps from iteration `n` to the end of the first step that reaches an actuating iteration `m > n`
     steps = mod(schedule.offset - clock.iteration - 1, schedule.interval) + 1
-    interval = steps * radiation_step_duration(timestepper, clock)
-    offset = radiation_step_offset(timestepper, clock)
-    if !isnothing(offset)
-        interval += lead - offset
-    end
-    return finite_radiation_interval(interval)
+    return finite_radiation_interval(steps * clock.last_Δt)
 end
 
-radiation_interval(schedule, clock, lead, timestepper=nothing) = zero(lead)
+radiation_interval(schedule, clock) = zero(clock.last_Δt)
 
 finite_radiation_interval(interval) = ifelse(isfinite(interval), max(0, interval), zero(interval))
 
@@ -195,12 +149,11 @@ function update_solve_cos_zenith!(μ̄₀, updates::ApproximateRadiationUpdates,
     grid = model.grid
     clock = model.clock
     μ₀ = updates.cos_zenith
-    lead = radiation_window_lead(clock)
-    interval = radiation_interval(rtm.schedule, clock, lead, model.timestepper)
+    interval = radiation_interval(rtm.schedule, clock)
     update_cos_zenith!(μ₀, rtm.solar_position, grid, clock)
     copyto!(μ̄₀, μ₀)
     if interval > 0
-        average_solve_cos_zenith!(μ̄₀, updates.sunlit_duration, rtm.solar_position, grid, clock, interval, lead)
+        average_solve_cos_zenith!(μ̄₀, updates.sunlit_duration, rtm.solar_position, grid, clock, interval)
     end
     copyto!(updates.solved_cos_zenith, μ̄₀)
 

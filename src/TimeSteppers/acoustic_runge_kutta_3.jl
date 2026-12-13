@@ -86,8 +86,6 @@ struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST} <: AcousticTimeStepper
     scalar_tendencies :: ST
 end
 
-AtmosphereModels.stage_abscissae(ts::AcousticRungeKutta3) = (ts.β₁, ts.β₂)
-
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

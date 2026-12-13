@@ -35,7 +35,6 @@ conditional under Reactant, where the iteration is traced and the schedule must 
 as `IterationInterval`. The stage is not traced, so the stages within a step trace no solve.
 """
 function update_radiation!(rtm, model)
-    isnothing(rtm) && return nothing
     clock = model.clock
     start_of_step(clock) || return update_radiation_between_solves!(rtm, model)
 
