@@ -343,7 +343,7 @@ end
         ω = 2π / solar_position.day_length
         Δt = 10
 
-        # Sunset falls 7 s into the solving step: SSP RK3's first stage is after it, the second before
+        # Sunset falls 7 s after the solve that ends the second step, within the third step
         model = radiating_column(grid; dynamics, solar_position, schedule=IterationInterval(2),
                                  clock=Clock(time=FT(6hours - 2Δt - 7)))
         for _ in 1:2
@@ -380,7 +380,6 @@ end
         for _ in 1:12
             time_step!(model, 10minutes; callbacks=[callback])
         end
-        count_solves(model) # the solve at the end of the last step follows its last state update
 
         # The hourly schedule solves at the end of the sixth and twelfth steps. The window of the
         # initial solve already ends at the first of them, so the first step does not solve again,
