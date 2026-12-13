@@ -250,6 +250,8 @@ end
     ℂᵈⁱᶠᶠ = ifelse(x < 0, FT(parameters.calibration_factor_sublimation), FT(parameters.calibration_factor_deposition))
     ωⁱ = ℂᵈⁱᶠᶠ * εⁱ / ξⁱ
     relaxed = ωⁱ * x / (1 + ξⁱ * ωⁱ * Δt)
+    # No deposition onto dry ice above freezing, as in `coupled_saturation_adjustment_rates`
+    relaxed = ifelse(T_after > freezing_temperature, min(relaxed, zero(FT)), relaxed)
     return ifelse(εⁱ > 0, relaxed, dep)
 end
 
