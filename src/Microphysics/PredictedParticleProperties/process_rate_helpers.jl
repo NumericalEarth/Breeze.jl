@@ -19,29 +19,18 @@ Compute proportional rescaling factor for sink rates so that
 `total_sink × dt_safety` does not exceed `available_mass`.
 
 Returns 1 when sinks are within budget, or `available_mass / (total_sink × dt_safety)`
-when they exceed it. All arguments must be positive or zero.
+when they exceed it, however small the demand. A negative `available_mass` counts as none.
+The denominator is never below `available_mass` or `√floatmin`, so neither the factor nor its
+derivative overflows in the branch `ifelse` discards.
 GPU-compatible: uses `ifelse` instead of branching.
 """
 @inline function sink_limiting_factor(total_sink, available_mass, dt_safety)
+    FT = typeof(available_mass)
     projected = total_sink * dt_safety
-    return ifelse(projected > available_mass,
-                  available_mass / max(projected, eps(typeof(available_mass))),
-                  one(typeof(available_mass)))
-end
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The factor on a set of transfers whose signed net rate into a reservoir is `net`, so that
-`stock + net × factor × dt_safety` is not negative. One where `net` is a gain or fits within
-`stock`. The net loss can be far smaller than the transfers it nets, so it is guarded
-against division by zero only, not floored at a mass.
-"""
-@inline function net_sink_limiting_factor(net, stock, dt_safety)
-    projected = max(0, -net) * dt_safety
-    return ifelse(projected > stock,
-                  stock / max(projected, floatmin(typeof(stock))),
-                  one(typeof(stock)))
+    available = max(0, available_mass)
+    return ifelse(projected > available,
+                  available / max(projected, available, sqrt(floatmin(FT))),
+                  one(FT))
 end
 
 @inline function p3_ice_saturation_specific_humidity(T, ρᵗʰ, constants, freezing_temperature, qᵛ⁺ˡ)

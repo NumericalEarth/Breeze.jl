@@ -995,10 +995,10 @@ end
     qʷⁱ_coupled = partial_melting + rain_warm_collection + wet_growth_rain -
                   shedding - refreezing - coating_evaporation
 
-    coupled_limiting_factor = min(net_sink_limiting_factor(dry_ice_coupled, dry_ice_stock, sink_timescale),
-                                  net_sink_limiting_factor(rain_coupled, rain_stock, sink_timescale),
-                                  net_sink_limiting_factor(total_ice_coupled, total_ice_stock, sink_timescale),
-                                  net_sink_limiting_factor(qʷⁱ_coupled, qʷⁱ_stock, sink_timescale))
+    coupled_limiting_factor = min(sink_limiting_factor(max(0, -dry_ice_coupled), dry_ice_stock, sink_timescale),
+                                  sink_limiting_factor(max(0, -rain_coupled), rain_stock, sink_timescale),
+                                  sink_limiting_factor(max(0, -total_ice_coupled), total_ice_stock, sink_timescale),
+                                  sink_limiting_factor(max(0, -qʷⁱ_coupled), qʷⁱ_stock, sink_timescale))
 
     rain_riming = rain_riming * coupled_limiting_factor
     rain_riming_number = rain_riming_number * coupled_limiting_factor

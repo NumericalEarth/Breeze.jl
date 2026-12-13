@@ -2,6 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Test
 import Breeze
+import Enzyme
 using Breeze.Microphysics.PredictedParticleProperties
 using Breeze.AtmosphereModels: microphysical_tendency, microphysical_velocities,
                                prognostic_field_names
@@ -620,6 +621,25 @@ end
         @test configured.coupled_sink_limiting_iterations == 3
         @test_throws ArgumentError ProcessRate(FT;
                                                coupled_sink_limiting_iterations = 0)
+    end
+
+    # The demand is not floored at `eps(FT)`, which in Float32 would limit a sink smaller than about
+    # 1e-7 to a fraction of what is available, and the derivative of the branch `ifelse` discards
+    # stays finite, so reverse-mode differentiation does not pick up `0 × Inf`.
+    @testset "sink_limiting_factor limits small sinks exactly, with finite derivatives [$FT]" for FT in (Float32, Float64)
+        limit = Breeze.Microphysics.PredictedParticleProperties.sink_limiting_factor
+        @test limit(FT(2e-8), FT(1e-8), one(FT)) ≈ FT(0.5)
+        @test limit(FT(1e-8), FT(2e-8), one(FT)) == 1
+        @test limit(one(FT), zero(FT), one(FT)) == 0
+        @test limit(one(FT), FT(-1e-8), one(FT)) == 0
+        @test limit(zero(FT), FT(-1e-8), one(FT)) == 1
+
+        demands = FT.((0, 1e-38, 1e-30, 1e-20, 1e-8, 1, 1e7))
+        stocks = FT.((0, 1e-30, 1e-8, 1e-2, 1e6))
+        derivatives = [Enzyme.autodiff(Enzyme.Reverse, limit, Enzyme.Active, Enzyme.Active(demand),
+                                       Enzyme.Active(stock), Enzyme.Const(one(FT)))[1][1:2]
+                       for demand in demands, stock in stocks]
+        @test all(∂ -> all(isfinite, ∂), derivatives)
     end
 
     @testset "P3 sediments cloud mass and number with Stokes velocities" begin
