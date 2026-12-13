@@ -156,15 +156,20 @@ const SURFACE_PRESSURE_PROJECTION = Ref(:truncation)
 
 # The area mean of the surface pressure, as a 1 × 1 array on the architecture of the grid
 # (in the workspaces `key` of the transform `T` when it keeps them: the same sums, without allocations)
-function area_mean(pˢ, T = nothing, key = :area_mean)
+function area_mean(pˢ, T = nothing, key = :area_mean, weighted_key = :area_mean_weighted)
     area = parent(pˢ.grid.Azᶜᶜᵃ)
     T isa BatchedSpectralTransform || return sum(surface(pˢ) .* area, dims = 1) ./ sum(area, dims = 1)
     s = surface(pˢ)
     FT = eltype(s)
-    weighted = workspace(T, Symbol(key, :_weighted), s, FT, size(s)...)
+    weighted = workspace(T, weighted_key, s, FT, size(s)...)
     weighted .= s .* area
     mean = sum!(workspace(T, key, s, FT, 1, 1), weighted)
-    total = get!(() -> sum(area, dims = 1), T.scratch.workspaces, :area_total)
+    ws = T.scratch.workspaces
+    total = ws.area_total
+    if size(total) != (1, 1)
+        total = sum(area, dims = 1)
+        total isa typeof(ws.area_total) && (ws.area_total = total)
+    end
     mean ./= total
     return mean
 end
@@ -229,7 +234,9 @@ function replace_by_level_mean!(a, grid, T = nothing)
         weighted = workspace(T, :level_mean_weighted, a, FT, size(a)...)
         weighted .= a .* area
         sums = sum!(workspace(T, :level_mean_sums, a, FT, 1, size(a, 2)), weighted)
-        total = get!(() -> sum(area), T.scratch.workspaces, :area_sum)::eltype(area)
+        ws = T.scratch.workspaces
+        total = ws.area_sum isa eltype(area) && !iszero(ws.area_sum) ? ws.area_sum : sum(area)
+        total isa typeof(ws.area_sum) && (ws.area_sum = total)
         a .= sums ./ total
     else
         a .= sum(a .* area, dims=1) ./ sum(area)
