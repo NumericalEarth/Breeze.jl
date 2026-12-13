@@ -135,14 +135,15 @@ wall_normal_direction(::HorizontalWall) = ZDirection()
 @inline near_wall_velocity(i, j, k, grid, ::YDirection, fields) = @inbounds fields.v[i, j, k]
 @inline near_wall_velocity(i, j, k, grid, ::ZDirection, fields) = @inbounds fields.w[i, j, k]
 
-# Squared velocity averaged over the active neighboring faces only: faces on or inside an
-# immersed boundary (or on a domain wall) hold no tangential wind and are left out.
+# Squared velocity averaged over the neighboring faces outside an immersed body: faces on or
+# inside an immersed boundary hold no tangential wind and are left out. Faces on a domain wall
+# stay in the average, so without an immersed boundary this is the plain C-grid average.
 const uᶠᶜᶜ = (Face(), Center(), Center())
 const vᶜᶠᶜ = (Center(), Face(), Center())
 const wᶜᶜᶠ = (Center(), Center(), Face())
 
-@inline active_ϕ²(i, j, k, grid, ϕ, loc) = ifelse(peripheral_node(i, j, k, grid, loc...), zero(grid), ϕ²(i, j, k, grid, ϕ))
-@inline active_face(i, j, k, grid, loc) = !peripheral_node(i, j, k, grid, loc...)
+@inline active_ϕ²(i, j, k, grid, ϕ, loc) = ifelse(immersed_peripheral_node(i, j, k, grid, loc...), zero(grid), ϕ²(i, j, k, grid, ϕ))
+@inline active_face(i, j, k, grid, loc) = !immersed_peripheral_node(i, j, k, grid, loc...)
 
 @inline function active_mean_ϕ²(ℑ, i, j, k, grid, ϕ, loc)
     n = ℑ(i, j, k, grid, active_face, loc)

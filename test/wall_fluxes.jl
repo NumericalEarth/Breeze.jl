@@ -14,7 +14,7 @@ using CloudMicrophysics
 using GPUArraysCore: @allowscalar
 using Oceananigans
 using Oceananigans: prognostic_fields
-using Oceananigans.BoundaryConditions: getbc, West, East, South, North, Bottom, Top
+using Oceananigans.BoundaryConditions: fill_halo_regions!, getbc, West, East, South, North, Bottom, Top
 using Oceananigans.Grids: xnode, ynode, znode, XDirection, YDirection, ZDirection
 using Oceananigans.Models: boundary_condition_args
 using Test
@@ -670,4 +670,29 @@ end
     @test qᵈ ≈ 1 - qᵗ
     @test J_bulk ≈ qᵈ * Jᵐ rtol=100 * eps(FT)
     @test J_bulk ≈ J_energy rtol=100 * eps(FT)
+end
+
+# A near-wall cell in a corner of the box averages the wind over its neighboring faces, the
+# no-penetration face on the second wall included, as without an immersed boundary.
+@testset "Tangential wind in a corner cell of a closed box" begin
+    grid = closed_box_grid(Float64)
+    u = XFaceField(grid)
+    v = YFaceField(grid)
+    w = ZFaceField(grid)
+    set!(u, (x, y, z) -> 1 + x + 2y + 3z)
+    set!(v, (x, y, z) -> 2 - x + y + z)
+    set!(w, (x, y, z) -> 1 + x * y + z)
+    fill_halo_regions!((u, v, w))
+    fields = (; u, v, w)
+    U = Array(interior(u))
+    V = Array(interior(v))
+    W = Array(interior(w))
+
+    # Bottom wall at (1, 1, 1): the u face at x = 0 and the v face at y = 0 lie on walls
+    expected_bottom = (U[1, 1, 1]^2 + U[2, 1, 1]^2) / 2 + (V[1, 1, 1]^2 + V[1, 2, 1]^2) / 2
+    @test @allowscalar(tangential_speed²(1, 1, 1, grid, Bottom(), nothing, fields)) ≈ expected_bottom
+
+    # West wall at (1, 2, 1): the w face at z = 0 is the bottom wall
+    expected_west = (V[1, 2, 1]^2 + V[1, 3, 1]^2) / 2 + (W[1, 2, 1]^2 + W[1, 2, 2]^2) / 2
+    @test @allowscalar(tangential_speed²(1, 2, 1, grid, West(), nothing, fields)) ≈ expected_west
 end
