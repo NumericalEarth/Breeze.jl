@@ -63,11 +63,10 @@ end
     @test abs(mass() / m₀ - 1) < 1e-12
 end
 
-@testset "Spectral HydrostaticDynamics at rest on a pressure-level grid [$timestepper]" for timestepper in
-        (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep)
+@testset "Spectral HydrostaticDynamics at rest on a pressure-level grid [$timestepper, top at $pᵗ Pa]" for timestepper in
+        (:SSPRungeKutta3, :ExponentialMultirateInfinitesimalStep), pᵗ in (200, 0)
 
-    # p = pᵗ + σ (pˢ - pᵗ) with the model top at pᵗ = 200 Pa
-    pᵗ = 200
+    # p = pᵗ + σ (pˢ - pᵗ) with the model top at pᵗ = 200 Pa, or at p = 0 (Simmons and Burridge 1981)
     σ = collect(σ_faces)
     z = PressureLevelVerticalDiscretization(pᵗ .* (1 .- σ), σ)
     pressure_grid = spectral_column_grid(CPU(), FT; truncation = 31, z)
@@ -100,9 +99,11 @@ end
 # The fast corrections of MIS3C-exponential in flux form: the surface pressure and the potential
 # temperature take the divergence of a flux, so that their integrals are kept to rounding in a flow with
 # fast waves, without a fix of the global mean
-@testset "MIS3C-exponential fast correction [$correction, $(nameof(typeof(test_grid.z)))]" for correction in (:flux, :reference),
+@testset "MIS3C-exponential fast correction [$correction, $(nameof(typeof(test_grid.z))), top at $(test_grid.z isa PressureLevelVerticalDiscretization ? test_grid.z.pressure_coefficient[Nz+1] : 0) Pa]" for correction in (:flux, :reference),
         test_grid in (grid, spectral_column_grid(CPU(), FT; truncation = 31,
-                                                 z = PressureLevelVerticalDiscretization(200 .* (1 .- collect(σ_faces)), collect(σ_faces))))
+                                                 z = PressureLevelVerticalDiscretization(200 .* (1 .- collect(σ_faces)), collect(σ_faces))),
+                      spectral_column_grid(CPU(), FT; truncation = 31,
+                                           z = PressureLevelVerticalDiscretization(zeros(length(σ_faces)), collect(σ_faces))))
 
     BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
     default = BreezeSpeedyWeatherExt.FAST_CORRECTION[]
@@ -150,6 +151,41 @@ end
     @test V.Π == Π
     @test V.Πᶠ == Πᶠ
     @test V.Δσ == V.σ[1:Nz] .- V.σ[2:Nz+1]
+end
+
+# A pressure-level grid with the model top at p = 0 and B = σ, A = 0 is the σ grid: its gravity-wave
+# operator is that of the σ grid, and a flow with fast waves follows the σ grid's to the rounding
+# of the different paths of the two grids
+@testset "A pressure-level grid with the model top at p = 0 is the σ grid" begin
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    zero_top_grid = spectral_column_grid(CPU(), FT; truncation = 31,
+                                         z = PressureLevelVerticalDiscretization(zeros(length(σ_faces)), collect(σ_faces)))
+    @test zero_top_grid isa PressureLevelGrid
+    κ, cᵖᵈ, pˢᵗ = 2 / 7, 1004.0, 1e5
+    V = BreezeSpeedyWeatherExt.grid_gravity_wave_matrices(grid, nothing, 250.0; κ, cᵖᵈ, pˢᵗ)
+    V⁰ = BreezeSpeedyWeatherExt.grid_gravity_wave_matrices(zero_top_grid, nothing, 250.0; κ, cᵖᵈ, pˢᵗ)
+    @test V⁰.σ ≈ V.σ rtol = 1e-14
+    @test V⁰.M ≈ V.M rtol = 1e-12
+
+    function short_run(test_grid)
+        model = AtmosphereModel(test_grid; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
+                                coriolis = nothing, timestepper = :SSPRungeKutta3)
+        λ = [test_grid.λᶜᶜᵃ[i, 1] for i in 1:N]
+        φ = [test_grid.φᶜᶜᵃ[i, 1] for i in 1:N]
+        θ₀ = [300 + 20 * k / Nz + 2 * cosd(φ[i])^2 * cosd(λ[i]) for i in 1:N, j in 1:1, k in 1:Nz]
+        u₀ = [20 * cosd(φ[i]) for i in 1:N, j in 1:1, k in 1:Nz]
+        set!(model; u = u₀, v = 0, θ = θ₀)
+        for _ in 1:6
+            time_step!(model, 300)
+        end
+        return Array(interior(model.dynamics.surface_pressure)), Array(interior(model.velocities.u))
+    end
+    pˢ, u = short_run(grid)
+    pˢ⁰, u⁰ = short_run(zero_top_grid)
+    @info "σ grid against the pressure-level grid with the top at p = 0: largest differences of pˢ $(maximum(abs, pˢ⁰ .- pˢ)) Pa, of u $(maximum(abs, u⁰ .- u)) m/s; signal of pˢ $(maximum(abs, pˢ .- 1e5)) Pa"
+    @test all(isfinite, pˢ⁰) && all(isfinite, u⁰)
+    @test maximum(abs, pˢ⁰ .- pˢ) < 1e-6 * maximum(abs, pˢ .- 1e5) + 1e-6
+    @test maximum(abs, u⁰ .- u) < 1e-8
 end
 
 # Rung T1a of the moist path: moist air at rest. The water is carried by the spectral flux form with

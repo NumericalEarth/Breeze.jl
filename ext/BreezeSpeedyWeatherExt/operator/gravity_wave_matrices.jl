@@ -74,13 +74,14 @@ function grid_gravity_wave_matrices(grid, model, Tr; κ, cᵖᵈ, pˢᵗ)
     return vertical_gravity_wave_matrices(σ, Tr; κ, cᵖᵈ, pˢᵗ)
 end
 
-# On a pressure-level grid, whose model top is at pᵗ > 0, the reference is the σ operator of the mass
+# On a pressure-level grid, whose model top is at pᵗ ≥ 0, the reference is the σ operator of the mass
 # above the model top taken out: σ = (p - pᵗ) / (pˢ - pᵗ) on the
 # faces, with μ = pˢ′ / (pˢ - pᵗ) and the layer mass Δp / g in the place of ρ. For p = pᵗ + σ (pˢ - pᵗ),
 # that is A = pᵗ (1 - σ) and B = σ, the continuity and the potential temperature parts of the operator are
 # those of the model at any surface pressure. Its Exner functions are those of the pressure σ pˢ with
 # pˢ = 1e5 Pa (the default of `vertical_gravity_wave_matrices`), that is (σ 1e5 / pˢᵗ)^κ, which differ
-# from the model's by O(pᵗ / p): a reference choice, consistent in correction form. For other hybrid coefficients σ is taken at the standard
+# from the model's by O(pᵗ / p): a reference choice, consistent in correction form. With pᵗ = 0 the
+# faces are σ = p / pˢᵗ and the operator is that of the σ grid. For other hybrid coefficients σ is taken at the standard
 # pressure, and the operator is a reference only: the stages are consistent with any reference
 # (correction form), and their stability is to be checked.
 function grid_gravity_wave_matrices(grid::PressureLevelGrid, model, Tr; κ, cᵖᵈ, pˢᵗ)
