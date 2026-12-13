@@ -141,10 +141,23 @@ so the relaxation keeps its bounds.
 @inline cloud_relaxation_target(distribution, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, state, nᶜˡ) =
     end_of_stage_cloud_equilibrium(distribution, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, state, nᶜˡ).equilibrium
 
-# The equilibrium condensate q★(q) = max(0, s̄ + Γ(q)) / ξˡ of the placement of `d` at the cloud liquid `q`
-@inline function placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ)
-    placement = placement_with_cloud_liquid(d, q, p3, ρ, transport, nᶜˡ)
-    return liquid_equilibrium_condensate(placed_condensation_correlation(placement, Γ), saturation_excess, ξˡ)
+# The equilibrium condensate q★(q) = max(0, s̄ + Γ(q)) / ξˡ of the placement of `d` at the cloud liquid `q`.
+# The `invariants` of `d` (`placement_invariants`) do not depend on `q`.
+@inline function placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ,
+                                               invariants = placement_invariants(d))
+    placement = placement_with_cloud_liquid(d, q, p3, ρ, transport, nᶜˡ, invariants.moments)
+    Γ★ = placed_condensation_correlation(placement, Γ, invariants.saturated_density)
+    return liquid_equilibrium_condensate(Γ★, saturation_excess, ξˡ)
+end
+
+# The quadratures of the placement of `d` that do not depend on the cloud liquid: the saturation excess moments of
+# its distribution and the density of its saturated excess. Computed once per solve, not at every iterate.
+@inline function placement_invariants(d)
+    FT = typeof(d.qᶜˡ)
+    moments = saturation_excess_moments(d.a, d.m, d.σ)
+    placement = (; d.a, d.m, d.σ, d.qᶜˡ, f⁺ = moments.f⁺, positive_excess = moments.s⁺)
+    saturated_density = d.degenerate ? zero(FT) : saturated_excess_density(placement)
+    return (; moments, saturated_density)
 end
 
 # Iterations of the bracketed solve for the cloud the stage ends with (`end_of_stage_cloud_equilibrium`)
@@ -186,10 +199,11 @@ bracket is a point. Also returned is the `bracket` the iterations leave.
                                                 iterations = end_of_stage_cloud_iterations)
     # The bracket [lower, upper], q★ at its ends, the residuals r = q - q₀ - w q★(q) there, and the residuals
     # that choose the regula falsi point (`rˡ`, `rᵘ` with the Illinois correction)
+    invariants = placement_invariants(d)
     lower = q₀
-    q★ˡ = placed_equilibrium_condensate(d, lower, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ)
+    q★ˡ = placed_equilibrium_condensate(d, lower, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
     upper = q₀ + w * q★ˡ
-    q★ᵘ = placed_equilibrium_condensate(d, upper, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ)
+    q★ᵘ = placed_equilibrium_condensate(d, upper, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
     residualˡ = -w * q★ˡ
     residualᵘ = w * (q★ˡ - q★ᵘ)
     rˡ = residualˡ
@@ -207,7 +221,7 @@ bracket is a point. Also returned is the `bracket` the iterations leave.
         spread = (positive_lower > 0) & (upper > 4 * positive_lower)
         midpoint = ifelse(spread, sqrt(max(0, positive_lower * upper)), (lower + upper) / 2)
         q = ifelse(halved & !spread, falsi, midpoint)
-        q★ = placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ)
+        q★ = placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
         r = q - q₀ - w * q★
         below = r < 0
         # Illinois: the end that is kept a second time in a row has its residual halved

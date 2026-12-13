@@ -87,11 +87,14 @@ end
 # with the phase relaxation rate ωˡ of the cell's droplet number `nᶜˡ` at `qᶜˡ`. At the cloud of `d` it is the
 # placement of `d`. The implicit liquid relaxation evaluates it at the cloud the stage ends with
 # (`end_of_stage_cloud_equilibrium`).
-@inline function placement_with_cloud_liquid(d, qᶜˡ, p3, ρ, transport, nᶜˡ)
+# The saturation excess `moments` of the distribution (`saturation_excess_moments`) do not depend on the cloud, so a
+# caller that evaluates many placements of one distribution passes them in.
+@inline function placement_with_cloud_liquid(d, qᶜˡ, p3, ρ, transport, nᶜˡ,
+                                             moments = saturation_excess_moments(d.a, d.m, d.σ))
     q̄ᶜˡ = max(0, qᶜˡ)
     cloud = diagnose_cloud_dsd(p3, q̄ᶜˡ, nᶜˡ, ρ)
     ωˡ = p3_cloud_phase_relaxation_rate(p3, d.ξˡ, q̄ᶜˡ, ρ, transport, cloud)
-    return placed_cloud_liquid(d.placement, d.a, d.m, d.σ, d.mean_excess, d.ξˡ, q̄ᶜˡ, d.qᵛ⁺ˡ, ωˡ, d.ωᵐ)
+    return placed_cloud_liquid(d.placement, d.a, d.m, d.σ, d.mean_excess, d.ξˡ, q̄ᶜˡ, d.qᵛ⁺ˡ, ωˡ, d.ωᵐ, moments)
 end
 
 #####
@@ -310,10 +313,21 @@ end
 ##### The placement of the cloud liquid
 #####
 
-@inline function placed_cloud_liquid(placement, a, m, σ, s̄, ξˡ, q̄ᶜˡ, qᵛ⁺ˡ, ωˡ, ωᵐ)
-    FT = typeof(s̄)
+# The saturated share `f⁺` and positive excess `s⁺`, and the subsaturated share `f⁻` and negative excess `s⁻`, of the
+# mixture of saturation excess (`a`, `m`, `σ`)
+@inline function saturation_excess_moments(a, m, σ)
+    FT = typeof(first(m))
     f⁺, s⁺ = mixture_interval_moments(a, m, σ, zero(FT), zero(FT), false)
     f⁻, s⁻ = mixture_lower_moments(a, m, σ)
+    return (; f⁺, s⁺, f⁻, s⁻)
+end
+
+@inline placed_cloud_liquid(placement, a, m, σ, s̄, ξˡ, q̄ᶜˡ, qᵛ⁺ˡ, ωˡ, ωᵐ) =
+    placed_cloud_liquid(placement, a, m, σ, s̄, ξˡ, q̄ᶜˡ, qᵛ⁺ˡ, ωˡ, ωᵐ, saturation_excess_moments(a, m, σ))
+
+@inline function placed_cloud_liquid(placement, a, m, σ, s̄, ξˡ, q̄ᶜˡ, qᵛ⁺ˡ, ωˡ, ωᵐ, moments)
+    FT = typeof(s̄)
+    (; f⁺, s⁺, f⁻, s⁻) = moments
     ψ = subsaturated_liquid_share(placement, f⁻, s⁺, s⁻, ξˡ, q̄ᶜˡ, ωˡ, ωᵐ)
     χ = 1 - f⁻ * ψ
     λ = safe_ratio(χ * ξˡ * q̄ᶜˡ, s⁺, zero(FT))
@@ -334,13 +348,24 @@ end
 @inline placed_condensation_correlation(::Nothing, Γ) = Γ
 
 @inline function placed_condensation_correlation(d, Γ)
-    FT = typeof(d.qᶜˡ)
     d.degenerate && return Γ
+    return placed_condensation_correlation(d, Γ, saturated_excess_density(d))
+end
+
+# The 4/3 moment of the positive saturation excess of the distribution `d`, over the scale f⁺^(2/3) s⁺^(1/3) of its
+# saturated share `f⁺` and positive excess `s⁺`. It does not depend on the cloud liquid of the placement.
+@inline function saturated_excess_density(d)
+    FT = typeof(d.qᶜˡ)
     s⁺ = d.positive_excess
-    # `safe_ratio` returns zero where the denominator vanishes: the 4/3 moment is skipped there
+    # Where the scale vanishes the 4/3 moment is skipped
     density_scale = positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, convert(FT, 1//3))
-    saturated_density = density_scale > 0 ? mixture_partial_moment(d, convert(FT, 4//3), zero(FT)) / density_scale :
-                                            zero(FT)
+    return density_scale > 0 ? mixture_partial_moment(d, convert(FT, 4//3), zero(FT)) / density_scale : zero(FT)
+end
+
+# The condensation correlation of the placement `d`, given the `saturated_density` of its distribution
+# (`saturated_excess_density`)
+@inline function placed_condensation_correlation(d, Γ, saturated_density)
+    d.degenerate && return Γ
     saturated = d.χ * (1 - d.λ) * saturated_density
     ψ = d.subsaturated_share
     subsaturated = ψ * (d.negative_excess - d.ξˡ * d.f⁻ * ψ * d.qᶜˡ)
