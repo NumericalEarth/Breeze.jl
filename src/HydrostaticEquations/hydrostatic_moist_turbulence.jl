@@ -578,7 +578,7 @@ function launch_closure_fields_in_height!(mixing, model)
     tracers = NamedTuple{(TKE_NAME, :T, :qᵛᵉ)}((e, model.temperature, specific_prognostic_moisture(model)))
 
     launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_static_stability!,
-            closure_fields.N², physical_grid, closure, tracers, buoyancy)
+            closure_fields.N², closure_fields.N²ℓ, physical_grid, closure, tracers, buoyancy, closure_fields)
 
     launch!(arch, grid, :xy, _compute_mixing_length!,
             closure_fields.ℓᵐ, closure_fields.ℓˢ, physical_grid, closure, e, closure_fields.N²)
