@@ -343,28 +343,6 @@ end
         @test state.μ.ρbᶠ / state.ρ ≈ dry_ice / rime_density
     end
 
-    @testset "P3 sedimentation velocities live at z-Faces" begin
-        FT = Float64
-        grid = RectilinearGrid(default_arch, FT; size = (2, 2, 4),
-                               extent = (100, 100, 200))
-        constants = ThermodynamicConstants(FT)
-        reference_state = ReferenceState(grid, constants;
-                                         base_pressure = FT(101325),
-                                         potential_temperature = FT(285))
-        dynamics = AnelasticDynamics(reference_state)
-        model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
-                                microphysics = PredictedParticlePropertiesMicrophysics(FT))
-        μ = model.microphysical_fields
-
-        # `div_ρUc` reads these as advecting velocities via `Az_qᶜᶜᶠ`, so they must be
-        # located at (Center, Center, Face) like the resolved `w`.
-        velocity_names = (:wᶜˡ, :wⁿᶜˡ, :wʳ, :wⁿʳ, :wⁱ, :wⁿⁱ)
-        for name in velocity_names
-            @test location(μ[name]) === (Center, Center, Face)
-            @test location(μ[name]) === location(model.velocities.w)
-        end
-    end
-
     @testset "P3 surface precipitation boundary condition" begin
         FT = Float64
         Nz = 4
@@ -419,6 +397,19 @@ end
 
         @test closed_after ≈ closed_before rtol = 1e-12
         @test open_after < open_before
+
+        # P3 produces rain on its first RK step, and the cloud -> rain conversion conserves
+        # water: this needs the closed domain, where nothing sediments out. Before the first
+        # time step the stage interval is not known, so the first step is taken by a model that
+        # has not been stepped yet (of the same type as `closed_model`, so nothing compiles).
+        cloudy_model = rain_model(ImpenetrableBoundaryCondition())
+        set!(cloudy_model; θ = FT(285), qᵛ = FT(0.01), qᶜˡ = FT(0.003), qʳ = 0, nʳ = 0,
+             enforce_mass_conservation = false)
+        @test all(Array(interior(cloudy_model.microphysical_fields.ρqʳ)) .== 0)
+        cloud_before = total_water(cloudy_model.microphysical_fields, cloudy_model)
+        time_step!(cloudy_model, FT(0.01))
+        @test any(Array(interior(cloudy_model.microphysical_fields.ρqʳ)) .> 0)
+        @test total_water(cloudy_model.microphysical_fields, cloudy_model) ≈ cloud_before rtol = 1e-12
     end
 
     @testset "P3 repairs negative densities left by advection" begin
@@ -709,47 +700,6 @@ end
                                         enforce_mass_conservation = false)
     end
 
-    @testset "P3 produces rain on its first RK step" begin
-        FT = Float64
-        grid = RectilinearGrid(default_arch, FT; size = (2, 2, 2),
-                               extent = (100, 100, 100))
-        constants = ThermodynamicConstants(FT)
-        reference_state = ReferenceState(grid, constants;
-                                         base_pressure = FT(101325),
-                                         potential_temperature = FT(285))
-        dynamics = AnelasticDynamics(reference_state)
-        # The point of the budget check below is that the cloud -> rain conversion conserves
-        # water, so the domain has to be closed: with the default open surface, cloud
-        # droplets and rain sediment out through the bottom face and the interior total is
-        # *supposed* to drop. Periodic sides plus an impenetrable surface plus the zero top
-        # face make the box closed, so the remaining budget is purely microphysical.
-        p3 = PredictedParticlePropertiesMicrophysics(
-            FT; precipitation_boundary_condition = ImpenetrableBoundaryCondition())
-        model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
-                                microphysics = p3)
-
-        set!(model; θ = FT(285), qᵛ = FT(0.01), qᶜˡ = FT(0.003),
-             enforce_mass_conservation = false)
-        @test all(Array(interior(model.microphysical_fields.ρqʳ)) .== 0)
-
-        μ = model.microphysical_fields
-        total_water_before = sum(Array(interior(model.moisture_density))) +
-                             sum(Array(interior(μ.ρqᶜˡ))) +
-                             sum(Array(interior(μ.ρqʳ))) +
-                             sum(Array(interior(μ.ρqⁱ))) +
-                             sum(Array(interior(μ.ρqʷⁱ)))
-
-        time_step!(model, FT(0.01))
-
-        @test any(Array(interior(model.microphysical_fields.ρqʳ)) .> 0)
-        total_water_after = sum(Array(interior(model.moisture_density))) +
-                            sum(Array(interior(μ.ρqᶜˡ))) +
-                            sum(Array(interior(μ.ρqʳ))) +
-                            sum(Array(interior(μ.ρqⁱ))) +
-                            sum(Array(interior(μ.ρqʷⁱ)))
-        @test total_water_after ≈ total_water_before rtol = 1e-12
-    end
-
     @testset "P3 runs under the acoustic RK stepper" begin
         FT = Float64
         grid = RectilinearGrid(
@@ -808,6 +758,13 @@ end
                               (:ρbᶠ, :wⁱ), (:ρqʷⁱ, :wⁱ))
             @test sedimentation_velocity(p3, μ, Val(name)) === getproperty(μ, speed)
             @test microphysical_velocities(p3, μ, Val(name)).w === getproperty(μ, speed)
+        end
+
+        # `div_ρUc` reads the fall speeds as advecting velocities via `Az_qᶜᶜᶠ`, so they must be
+        # located at (Center, Center, Face) like the resolved `w`.
+        for name in (:wᶜˡ, :wⁿᶜˡ, :wʳ, :wⁿʳ, :wⁱ, :wⁿⁱ)
+            @test location(μ[name]) === (Center, Center, Face)
+            @test location(μ[name]) === location(model.velocities.w)
         end
 
         # Non-sedimenting prognostics stay stationary.
@@ -903,24 +860,6 @@ end
         @test !(G ≈ G_as_ice)
     end
 
-    @testset "P3 bottom precipitation flux" begin
-        FT = Float64
-        grid = RectilinearGrid(default_arch, FT; size = (2, 2, 4), extent = (100, 100, 100))
-        constants = ThermodynamicConstants(FT)
-        reference_state = ReferenceState(grid, constants;
-                                         base_pressure = FT(101325),
-                                         potential_temperature = FT(285))
-        dynamics = AnelasticDynamics(reference_state)
-        model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
-                                microphysics = PredictedParticlePropertiesMicrophysics(FT))
-
-        set!(model; θ = FT(285), qᵛ = FT(0.01), qᶜˡ = FT(0.003), qʳ = FT(0.001),
-             enforce_mass_conservation = false)
-
-        flux = bottom_precipitation_flux(model)
-        @test flux isa Field
-        compute!(flux)
-        @test @allowscalar(flux[1, 1]) > 0
-        @test all(isfinite, Array(interior(flux)))
-    end
+    # `bottom_precipitation_flux` of P3 is checked against the sedimentation flux in
+    # p3_condensation.jl ("Precipitation flux profile").
 end
