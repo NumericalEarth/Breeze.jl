@@ -32,7 +32,33 @@ Pkg.test("Breeze")
   `AcousticRungeKutta3`, so test it only where the time stepper is what is being tested
 - Sweeps over configurations that each compile their own model (coefficient sets, terrain
   formulations, topologies) run one representative, and all members where
-  `BREEZE_TEST_EXHAUSTIVE=true`: use `test_sweep` and `exhaustive_tests` from `test/setup.jl`
+  `BREEZE_TEST_EXHAUSTIVE=true`: use `test_sweep` and `exhaustive_tests` from `test/setup.jl`.
+  Put the most demanding member first, since it is the one that runs by default
+
+## Keeping the suite from growing
+
+Compilation is 75–99 % of almost every test file's time, so a test costs roughly the number of
+distinct model types it builds: grid size and topology, dynamics, formulation, microphysics,
+advection, closure, float type, time stepper, and boundary-condition and forcing types.
+
+- Compiled code is shared only within one file. A heavy file exceeds `JULIA_TEST_MAXRSS_MB` and its
+  worker is replaced, so the next file compiles everything again
+- Before adding a test, look for a file that already builds the model type it needs, and add the
+  test there, on that model. Assert several things about one model rather than building one model
+  per assertion; put a boundary condition or forcing on several fields of one model rather than
+  one model per field
+- Use `test_float_types()` (Float64, both under `BREEZE_TEST_FLOAT32=true`). Use
+  `all_float_types()` only when Float32 is the subject (a Float32-only bug, a tolerance in units of
+  `eps(FT)` that must hold in single precision), and say why in a comment. An existing test that
+  runs both is Float32-specific when it has a tolerance of its own for Float32, a tolerance in
+  units of `eps(FT)`, or a check that a result stays of type `FT`, which Float64 cannot fail: keep
+  both float types there
+- No smoke tests: a `time_step!` followed by `@test true`, or only by a finiteness check, adds a
+  compile and tests nothing that a test with real assertions on the same model would not
+- Before deleting or merging a test, find the test that covers its code path and its assertion,
+  and leave a comment naming it. A regression test keeps its assertion: move it, do not drop it
+- `test/distributed/` drivers start fresh MPI processes that compile everything per launch: add a
+  case to an existing launch rather than a new launch
 
 ## Debugging
 
