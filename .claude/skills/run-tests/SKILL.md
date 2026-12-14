@@ -37,7 +37,7 @@ are most likely affected. Use this mapping:
 | `src/single_column_mode.jl` | `single_column_mode` |
 | `src/Breeze.jl` (exports) | `quality_assurance` |
 | Docstrings | `doctests` |
-| Radiation (`ext/`) | `gray_radiative_transfer`, `clear_sky_radiative_transfer`, `all_sky_radiative_transfer`, `ecckd_radiative_transfer`, `radiation_scheduling` |
+| Radiation (`ext/`) | `rrtmgp_radiative_transfer`, `numerical_radiation`, `approximate_radiation_updates` |
 
 Every `test/<name>.jl` is a valid `test_args` name; `ls test/` lists them all.
 
