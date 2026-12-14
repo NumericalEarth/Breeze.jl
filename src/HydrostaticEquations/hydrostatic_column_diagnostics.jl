@@ -515,12 +515,13 @@ struct DensityStamp{F, C}
     changed :: C                           # the last check in which the state differed from it
     generation :: Base.RefValue{UInt64}    # the number of the last check
     restored :: Base.RefValue{UInt64}      # the stamp of a restored state until the next check, or zero
+    diagnosed :: Base.RefValue{Bool}       # whether the diagnostics in the model are those of the stamped state
 end
 
 coordinate_density_stamp(grid) = nothing
 coordinate_density_stamp(grid::PressureLevelGrid) = DensityStamp(CenterField(grid, UInt64),
                                                                  Field{Nothing, Nothing, Nothing}(grid, UInt64),
-                                                                 Ref(zero(UInt64)), Ref(zero(UInt64)))
+                                                                 Ref(zero(UInt64)), Ref(zero(UInt64)), Ref(true))
 
 @inline function mix_bits(x, n)
     h = (reinterpret(Unsigned, x) % UInt64) ⊻ (n * 0x9e3779b97f4a7c15)
@@ -572,8 +573,11 @@ end
 # The stamp that a restart carries: never zero, the stamp of a model whose density was never diagnosed
 saved_stamp(stamp::DensityStamp) = iszero(stamp.restored[]) ? nonzero_stamp(field_sum(stamp.cells)) : stamp.restored[]
 
+# A stamp restored without the diagnostics of its state (`confirm_restored_diagnostics!`) does not
+# vouch for the diagnostics in the model: the next `update_state!` diagnoses them again, whatever the stamp.
 function restore_stamp!(stamp::DensityStamp, saved)
     stamp.restored[] = saved
+    stamp.diagnosed[] = false
     # A model whose density was never diagnosed: no state has its cells
     iszero(saved) && fill!(parent(stamp.cells), zero(UInt64))
     return nothing
@@ -626,3 +630,16 @@ function AtmosphereModels.compute_velocities!(model::HydrostaticModel; fill_mome
     fill_momentum && fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
     return nothing
 end
+
+# The diagnostics of the stamped state were restored with it
+confirm_restored_diagnostics!(::Nothing) = nothing
+confirm_restored_diagnostics!(stamp::DensityStamp) = (stamp.diagnosed[] = true; nothing)
+
+# The check of this `update_state!` for the kernels that keep the diagnostics of an unchanged state, or
+# `nothing` (diagnose everywhere) when the diagnostics in the model are not vouched for by the stamp
+diagnostics_check(grid, stamp) = nothing
+diagnostics_check(::PressureLevelGrid, stamp::DensityStamp) = stamp.diagnosed[] ? stamp.generation[] : nothing
+
+# Once diagnosed, the diagnostics in the model are those of the stamped state
+diagnostics_done!(::Nothing) = nothing
+diagnostics_done!(stamp::DensityStamp) = (stamp.diagnosed[] = true; nothing)
