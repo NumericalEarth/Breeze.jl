@@ -1821,11 +1821,13 @@ end
     @test @inferred(ext.spectral_transport(model)) === eulerian
     @test isnothing(ext.check_transport(eulerian, model.timestepper))
     @test_throws ArgumentError ext.check_transport(semilagrangian, model.timestepper)
-    @test_throws "not yet implemented" ext.compute_spectral_derivatives!(semilagrangian, model)
-    @test_throws "not yet implemented" ext.set_transport_mass_flux!(semilagrangian, model)
-    @test_throws "not yet implemented" ext.add_spectral_dynamics_tendencies!(semilagrangian, model, nothing)
-    @test_throws "not yet implemented" ext.add_spectral_scalar_transport!(semilagrangian, model)
-    @test_throws "not yet implemented" ext.hold_tendency_mass_flux!(semilagrangian, model)
+    # The semi-Lagrangian transport has its own methods (exercised by its time stepper's tests)
+    SL = typeof(semilagrangian)
+    @test hasmethod(ext.compute_spectral_derivatives!, Tuple{SL, Any})
+    @test hasmethod(ext.set_transport_mass_flux!, Tuple{SL, Any})
+    @test hasmethod(ext.add_spectral_dynamics_tendencies!, Tuple{SL, Any, Any})
+    @test hasmethod(ext.add_spectral_scalar_transport!, Tuple{SL, Any})
+    @test hasmethod(ext.hold_tendency_mass_flux!, Tuple{SL, Any})
 end
 
 @testset "set! takes geographic velocities on the column grid" begin
