@@ -5,7 +5,9 @@ using Breeze
 using Breeze.AtmosphereModels: thermodynamic_density, base_pressure, standard_pressure
 using Breeze.BoundaryConditions: EnergyFluxBoundaryCondition, FilteredSurfaceVelocities,
                                  wall_air_pressure, surface_layer_state
-using Breeze.Thermodynamics: potential_temperature_from_temperature,
+using Breeze.CompressibleEquations: TerrainCompressibleModel
+using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
+using Breeze.Thermodynamics: potential_temperature_from_temperature, TetensFormula,
                              LiquidIcePotentialTemperatureState, exner_function
 using CloudMicrophysics: CloudMicrophysics
 using GPUArraysCore: @allowscalar
@@ -13,6 +15,7 @@ using Oceananigans: Oceananigans
 using Oceananigans.BoundaryConditions: BoundaryCondition, Bottom
 using Oceananigans.Fields: location
 using Oceananigans.Grids: XDirection
+using Oceananigans.Operators: ℑxᶠᵃᵃ
 using Oceananigans.TimeSteppers: compute_flux_bc_tendencies!, update_state!
 using Test
 
@@ -513,6 +516,182 @@ end
     @test model.clock.iteration == 1
     @test @allowscalar(model.momentum.ρu[1, 1, 1]) ≈ FT(1.5)
     @test !any(isnan, parent(model.momentum.ρu))
+end
+
+@testset "Time-dependent Value BC on density and ρθ [$FT]" for FT in test_float_types()
+    # Regression test: the auxiliary-variable halo fills inside `update_state!`
+    # (`compute_auxiliary_dynamics_variables!`, `compute_terrain_temperature_and_pressure!`)
+    # refilled the dry density and the formulation prognostics without threading
+    # `model.clock`/`fields(model)`, re-evaluating a time-dependent lateral BC with no
+    # clock and clobbering the correctly-timed halo `compute_velocities!` had just used.
+    # (Those refills were redundant and are gone; this guards against their return.)
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(8, 8, 4),
+                           x=(0, 1000), y=(0, 1000), z=(0, 200),
+                           topology=(Bounded, Bounded, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                    reference_potential_temperature=FT(300),
+                                    base_pressure=FT(1e5))
+
+    ρ₀ = FT(1.2)
+    θ₀ = FT(300)
+    U  = FT(5)
+    parameters = (; ρ₀, θ₀)
+
+    # The prescribed wall density grows linearly in time, so the expected halo value at
+    # any clock time is analytic and no reference run is needed.
+    @inline ρᵈ_west(y, z, t, p) = p.ρ₀ * (1 + t)
+    @inline ρθ_west(y, z, t, p) = p.ρ₀ * (1 + t) * p.θ₀
+
+    boundary_conditions = (ρᵈ = FieldBoundaryConditions(west = ValueBoundaryCondition(ρᵈ_west; parameters)),
+                           ρθ = FieldBoundaryConditions(west = ValueBoundaryCondition(ρθ_west; parameters)),
+                           ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(ρ₀ * U)))
+
+    model = AtmosphereModel(grid; dynamics, boundary_conditions)
+
+    # Write the dry density directly: `set!(model; ρ=...)` refills the ρᵈ halo without a
+    # clock, which a continuous boundary condition cannot be evaluated with.
+    set!(model.dynamics.dry_density, ρ₀)
+    set!(model; θ=θ₀)
+
+    t★ = FT(3)
+    model.clock.time = t★
+    update_state!(model)
+
+    ρᵈ = model.dynamics.dry_density
+    ρθ = thermodynamic_density(model.formulation)
+
+    # A `Value` BC prescribes the boundary-face value, so the west halo satisfies
+    # ℑxᶠᵃᵃ(ρ) = ρ_wall(t) at i = 1 — with t the current clock time, not 0.
+    ρᵈ_boundary = @allowscalar ℑxᶠᵃᵃ(1, 1, 1, grid, ρᵈ)
+    ρθ_boundary = @allowscalar ℑxᶠᵃᵃ(1, 1, 1, grid, ρθ)
+    @test ρᵈ_boundary ≈ ρ₀ * (1 + t★)      # a stale halo would hold ρ₀
+    @test ρθ_boundary ≈ ρ₀ * (1 + t★) * θ₀ # a stale halo would hold ρ₀ θ₀
+
+    # `_compute_velocities!` sets u = ρu / ℑxᶠᵃᵃ(ρᵈ) over 1:Nx+1, so the west boundary
+    # face satisfies ρu = ℑxᶠᵃᵃ(ρᵈ) u unless the density halo is refilled behind it.
+    ρu_boundary = @allowscalar model.momentum.ρu[1, 1, 1]
+    u_boundary = @allowscalar model.velocities.u[1, 1, 1]
+    @test ρu_boundary ≈ u_boundary * ρᵈ_boundary
+end
+
+@testset "Time-dependent Value BC on density and ρθ over terrain [$FT]" for FT in test_float_types()
+    # Regression test for the terrain-following twin of the fill above:
+    # `compute_terrain_temperature_and_pressure!` refilled the dry density and the
+    # formulation prognostics without threading `model.clock`/`fields(model)`.
+    Oceananigans.defaults.FloatType = FT
+    Lx = Ly = FT(1000)
+    Lz = FT(200)
+    Nz = 4
+    z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1));
+                                                     formulation = LinearDecay())
+    grid = RectilinearGrid(default_arch; size=(8, 8, Nz),
+                           x=(0, Lx), y=(0, Ly), z=z_faces,
+                           topology=(Bounded, Bounded, Bounded))
+    materialize_terrain!(grid, (x, y) -> 20 * sin(2π * x / Lx) * sin(2π * y / Ly))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                    reference_potential_temperature=FT(300),
+                                    base_pressure=FT(1e5))
+
+    ρ₀ = FT(1.2)
+    θ₀ = FT(300)
+    U  = FT(5)
+    parameters = (; ρ₀, θ₀)
+
+    @inline ρᵈ_west_terrain(y, z, t, p) = p.ρ₀ * (1 + t)
+    @inline ρθ_west_terrain(y, z, t, p) = p.ρ₀ * (1 + t) * p.θ₀
+
+    boundary_conditions = (ρᵈ = FieldBoundaryConditions(west = ValueBoundaryCondition(ρᵈ_west_terrain; parameters)),
+                           ρθ = FieldBoundaryConditions(west = ValueBoundaryCondition(ρθ_west_terrain; parameters)),
+                           ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(ρ₀ * U)))
+
+    model = AtmosphereModel(grid; dynamics, boundary_conditions)
+
+    # The terrain fill is only reached through `compute_terrain_temperature_and_pressure!`.
+    @test model isa TerrainCompressibleModel
+
+    # Write the dry density directly: `set!(model; ρ=...)` still refills the ρᵈ halo without
+    # a clock inside the density reconciliation (`reconcile_densities!`).
+    set!(model.dynamics.dry_density, ρ₀)
+    set!(model; θ=θ₀)
+
+    t★ = FT(3)
+    model.clock.time = t★
+    update_state!(model)
+
+    ρᵈ = model.dynamics.dry_density
+    ρθ = thermodynamic_density(model.formulation)
+
+    @test @allowscalar(ℑxᶠᵃᵃ(1, 1, 1, grid, ρᵈ)) ≈ ρ₀ * (1 + t★)      # a stale halo would hold ρ₀
+    @test @allowscalar(ℑxᶠᵃᵃ(1, 1, 1, grid, ρθ)) ≈ ρ₀ * (1 + t★) * θ₀ # a stale halo would hold ρ₀ θ₀
+end
+
+@inline clock_and_field_wall_value(i, j, grid, clock, fields) = clock.time + fields.u[i, j, 1]
+
+@testset "Discrete Value BC reading the clock and model fields on $name (terrain=$terrain) [$FT]" for FT in test_float_types(),
+                                                                                                   terrain in (false, true),
+                                                                                                   name in (:ρᵈ, :ρθ)
+    # Regression test: a discrete-form condition is called as f(i, j, grid, clock, fields).
+    # `update_state!` used to refill ρᵈ and ρθ in `compute_auxiliary_dynamics_variables!`
+    # (flat and terrain) without the clock and fields, so such a condition threw a MethodError.
+    # Every halo fill of ρᵈ and ρθ in `update_state!` must thread them.
+    Oceananigans.defaults.FloatType = FT
+    z = terrain ? TerrainFollowingVerticalDiscretization(collect(FT, 0:100:400); formulation=LinearDecay()) : (0, 400)
+    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 400), y=(0, 400), z)
+    terrain && materialize_terrain!(grid, (x, y) -> 0)
+
+    wall = ValueBoundaryCondition(clock_and_field_wall_value; discrete_form=true)
+    boundary_conditions = NamedTuple{(name,)}((FieldBoundaryConditions(bottom=wall),))
+    model = AtmosphereModel(grid; boundary_conditions, advection=Centered(),
+                            dynamics=CompressibleDynamics(; reference_state=nothing))
+
+    model.clock.time = 5
+    fill!(parent(model.velocities.u), 2)
+    fill!(parent(model.dynamics.dry_density), 1)
+    fill!(parent(model.dynamics.total_density), 1)
+    fill!(parent(thermodynamic_density(model.formulation)), 300)
+
+    field = name === :ρᵈ ? model.dynamics.dry_density : thermodynamic_density(model.formulation)
+    @allowscalar field[1, 1, 0] = -900 # sentinel
+    update_state!(model; compute_tendencies=false)
+
+    # A `Value` condition sets the boundary-face value, so the halo is 2 f - interior. The
+    # prognostic halos are filled before the velocities are diagnosed, so `fields.u` is still 2.
+    expected = 2 * (5 + 2) - @allowscalar(field[1, 1, 1])
+    @test @allowscalar(field[1, 1, 0]) ≈ expected
+end
+
+@testset "Time-dependent Value BC on a microphysical prognostic [$FT]" for FT in test_float_types()
+    # Regression test: `compute_auxiliary_thermodynamic_variables!` refilled the
+    # microphysical fields without threading `model.clock`/`fields(model)`, so a
+    # time-dependent BC on a prognostic moment could not be evaluated at all.
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(8, 8, 4),
+                           x=(0, 1000), y=(0, 1000), z=(0, 200),
+                           topology=(Bounded, Bounded, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                    reference_potential_temperature=FT(300),
+                                    base_pressure=FT(1e5))
+
+    # DCMIP2016 Kessler is the scheme whose prognostic moments (ρqᶜˡ, ρqʳ) carry user
+    # boundary conditions; it requires Tetens saturation vapor pressure.
+    constants = ThermodynamicConstants(FT; saturation_vapor_pressure = TetensFormula(FT))
+    microphysics = DCMIP2016KesslerMicrophysics(FT)
+
+    ρqʳ₀ = FT(1e-3)
+    @inline ρqʳ_west(y, z, t, p) = p.ρqʳ₀ * (1 + t)
+    boundary_conditions = (; ρqʳ = FieldBoundaryConditions(west = ValueBoundaryCondition(ρqʳ_west; parameters=(; ρqʳ₀))))
+
+    model = AtmosphereModel(grid; dynamics, microphysics, boundary_conditions,
+                            thermodynamic_constants = constants)
+    set!(model; ρ=FT(1.2), θ=FT(300))
+
+    t★ = FT(3)
+    model.clock.time = t★
+    update_state!(model)
+
+    ρqʳ = model.microphysical_fields.ρqʳ
+    @test @allowscalar(ℑxᶠᵃᵃ(1, 1, 1, grid, ρqʳ)) ≈ ρqʳ₀ * (1 + t★) # a stale halo would hold ρqʳ₀
 end
 
 @testset "Bulk boundary conditions [$FT]" for FT in test_float_types()
