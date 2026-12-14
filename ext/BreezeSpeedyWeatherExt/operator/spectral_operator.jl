@@ -2,7 +2,7 @@
 ##### The operator
 #####
 
-struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT, WF, IA}
+struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT, WF, IA, TA}
     transform :: T
     grid_scratch :: SG          # NamedTuple of N × Nz grid variables, or nothing (`field_by_field_scratch`)
     spectral_scratch :: SV      # NamedTuple of Nz-layer spectral variables, or nothing
@@ -19,6 +19,7 @@ struct SpectralHorizontalOperator{T, SG, SV, S2, G2, C, Z, DF, FT, WF, IA}
     lmax :: Int
     water_fill :: WF            # the neighbours of the columns and the diagnostics of the fill of negative water
     implicit_advection :: IA    # the implicit part of the vertical mass flux (implicit_vertical_advection.jl)
+    total_area :: TA            # the sum of the areas of the columns, for the level means of the projection
 end
 
 Adapt.adapt_structure(to, ::SpectralHorizontalOperator) = nothing
@@ -83,7 +84,7 @@ function HydrostaticEquations.materialize_discretization(discretization::Spectra
                                       discretization.hyperdiffusion_order,
                                       Ref(zero(FT)), spectral_grid.spectrum.lmax,
                                       WaterFill(arch, speedy_spectral_grid(CPU(), Float64, grid.conformal_mapping, Nz).grid),
-                                      ImplicitVerticalAdvection(arch, FT, N, Nz))
+                                      ImplicitVerticalAdvection(arch, FT, N, Nz), sum(parent(grid.Azᶜᶜᵃ)))
 end
 
 # The scratch of the dynamics that transforms field by field: N × Nz grid variables and spectral variables of

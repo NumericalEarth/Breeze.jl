@@ -509,7 +509,7 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
         compute_density_potential_temperature!(θᵨ, model)
         compute_filter_tangent!(a, Λq, model.formulation, model.microphysics, model)
         # One tangent per level, so that the filter keeps the enthalpy of the level (`diagnose_filtered_buoyancy!`)
-        replace_by_level_mean!(reshape(a, N, Nz), grid)
+        replace_by_level_mean!(reshape(a, N, Nz), grid, op.total_area)
         launch!(arch, grid, :xyz, _pack_buoyancy_projection_fields!, T.scratch.grid, grid, θᵨ, u, v, pˢ, p̄, op.coslat)
     else
         launch!(arch, grid, :xyz, _pack_projection_fields!, T.scratch.grid, grid, ρθ, u, v, pˢ, p̄, op.coslat, A, B, g)

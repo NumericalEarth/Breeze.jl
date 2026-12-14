@@ -208,14 +208,16 @@ function diagnose_filtered_buoyancy!(θᵨ, a, Λq, model)
     compute_density_potential_temperature!(field, model)
     grid_data(θᵨ) .= columns(field)
     compute_filter_tangent!(grid_columns(a), grid_columns(Λq), model.formulation, model.microphysics, model)
-    replace_by_level_mean!(grid_data(a), model.grid)
+    replace_by_level_mean!(grid_data(a), model.grid, model.dynamics.discretization.total_area)
     return nothing
 end
 
 # The mean of `a` (N × Nz) over the columns of every level, weighted by their areas, in every column
-function replace_by_level_mean!(a, grid)
+# `total_area` is `sum(parent(grid.Azᶜᶜᵃ))`, summed once when the operator is built: the sum here read
+# one number back from the device at every projection
+function replace_by_level_mean!(a, grid, total_area)
     area = parent(grid.Azᶜᶜᵃ)
-    a .= sum(a .* area, dims=1) ./ sum(area)
+    a .= sum(a .* area, dims=1) ./ total_area
     return nothing
 end
 
