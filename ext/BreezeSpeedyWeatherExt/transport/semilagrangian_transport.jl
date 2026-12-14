@@ -15,6 +15,8 @@
 # transport (Q1, Q5, Q6). `compute_flux_divergences!` also forms Fθ, which the SL tendencies do not read.
 function compute_spectral_derivatives!(::SemiLagrangianTransport, model)
     op = sisl_operator(model)
+    T = sisl_batched_transform(model)
+    isnothing(T) || return sisl_batched_derivatives!(model, op, T)   # steppers/batched_sisl.jl
     G = op.grid_scratch
     u = columns(model.velocities.u)
     v = columns(model.velocities.v)
