@@ -111,6 +111,7 @@ const TEST_GROUPS = Dict(
         "cloud_microphysics_1M",
         "distributed/terrain_seams",
         "ecckd_radiative_transfer",
+        "ecckd_spectral_columns",
         "latitude_longitude_grid",
         "moist_air_buoyancy",
         "multirate_infinitesimal_step",
