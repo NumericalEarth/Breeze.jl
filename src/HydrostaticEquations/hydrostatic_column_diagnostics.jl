@@ -339,8 +339,14 @@ end
 # The scalars that are densities: every prognostic field but the surface pressure, the velocities
 # and the tracers, which `update_state!` holds as specific values while the density is diagnosed
 # (`tracer_density_to_specific!`) and converts back with the new density
+# (selected by name at compile time, so the tuple is inferred and not built on the host every call)
 hydrostatic_scalar_densities(model) =
-    Tuple(field for (name, field) in pairs(prognostic_fields(model)) if name ∉ (:pˢ, :u, :v, keys(model.tracers)...))
+    fields_except(prognostic_fields(model), Val((:pˢ, :u, :v, keys(model.tracers)...)))
+
+@generated function fields_except(fields::NamedTuple{names}, ::Val{excluded}) where {names, excluded}
+    kept = [name for name in names if name ∉ excluded]
+    return :(tuple($((:(getfield(fields, $(QuoteNode(name)))) for name in kept)...)))
+end
 
 @inline scale_densities!(i, j, k, ::Tuple{}, factor) = nothing
 
