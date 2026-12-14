@@ -34,9 +34,11 @@ if filter_tests!(testsuite, args)
             delete!(testsuite, key)
         end
     end
-    # The doctests and the quality assurance checks use no GPU code: they would only repeat on
-    # a GPU what the CPU jobs already check.  They still run when requested by name.
-    if CUDA.functional()
+    # The doctests and the quality assurance checks use no GPU code and do not depend on the
+    # operating system: they would only repeat on a GPU, or on the macOS and Windows jobs of CI,
+    # what the Linux CPU jobs already check.  They still run when requested by name.
+    on_ci_off_linux = get(ENV, "GITHUB_ACTIONS", "false") == "true" && !Sys.islinux()
+    if CUDA.functional() || on_ci_off_linux
         delete!(testsuite, "doctests")
         delete!(testsuite, "quality_assurance")
     end
