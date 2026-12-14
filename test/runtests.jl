@@ -1,4 +1,5 @@
 import Breeze
+import CUDA
 using NumericalRadiation: NumericalRadiation
 using ParallelTestRunner: default_njobs, find_tests, parse_args, filter_tests!, runtests, available_memory
 using Pkg.Artifacts: ensure_artifact_installed
@@ -32,6 +33,12 @@ if filter_tests!(testsuite, args)
         if startswith(key, "reactant/") && !REACTANT_COMPAT
             delete!(testsuite, key)
         end
+    end
+    # The doctests and the quality assurance checks use no GPU code: they would only repeat on
+    # a GPU what the CPU jobs already check.  They still run when requested by name.
+    if CUDA.functional()
+        delete!(testsuite, "doctests")
+        delete!(testsuite, "quality_assurance")
     end
 end
 
