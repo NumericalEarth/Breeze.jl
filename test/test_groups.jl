@@ -15,6 +15,7 @@ const TEST_GROUPS = Dict(
         "bulk_flux_gustiness",
         "cloud_microphysics_2M",
         "diagnostics",
+        "distributed/mpi_cases_xy",
         "dynamics",
         "geostrophic_subsidence_forcings",
         "implicit_vertical_advection",
@@ -46,7 +47,6 @@ const TEST_GROUPS = Dict(
         "terrain_following_latlon",
         "unit_tests",
         "utils",
-        "yin_yang",
     ],
     "2" => [
         "acoustic_substepping_components",
@@ -85,6 +85,7 @@ const TEST_GROUPS = Dict(
         "terrain_following_split_explicit",
         "tke_closure",
         "tke_physics",
+        "yin_yang",
     ],
     "3" => [
         "acoustic_substepping_open_boundaries",
@@ -95,7 +96,7 @@ const TEST_GROUPS = Dict(
         "checkpointing",
         "clear_sky_radiative_transfer",
         "cloud_microphysics_1M",
-        "distributed/mpi_cases",
+        "distributed/mpi_cases_x",
         "ecckd_radiative_transfer",
         "latitude_longitude_grid",
         "moist_air_buoyancy",

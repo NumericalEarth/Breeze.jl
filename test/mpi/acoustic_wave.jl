@@ -1,6 +1,6 @@
 #####
 ##### MPI worker script, one of the cases that `all_cases.jl` runs in one process on several ranks
-##### (launched by `test/distributed/mpi_cases.jl`). It also runs on its own.
+##### (launched by `test/distributed/mpi_cases_x.jl` and `mpi_cases_xy.jl`). It also runs on its own.
 #####
 ##### Runs the acoustic wave setup of `examples/acoustic_wave.jl` (a Gaussian density pulse in a
 ##### log-layer wind shear, with `CompressibleDynamics`, explicit and split-explicit), extended to three

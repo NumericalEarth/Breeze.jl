@@ -1,6 +1,6 @@
 #####
 ##### MPI worker script, one of the cases that `all_cases.jl` runs in one process on several ranks
-##### (launched by `test/distributed/mpi_cases.jl`). It also runs on its own.
+##### (launched by `test/distributed/mpi_cases_x.jl` and `mpi_cases_xy.jl`). It also runs on its own.
 #####
 ##### Transports two passive tracers, one with a uniform mass fraction and one with a bubble of it,
 ##### through a rising thermal with split-explicit `CompressibleDynamics` on a `Distributed` grid,

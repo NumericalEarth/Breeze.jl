@@ -1,5 +1,6 @@
 #####
-##### MPI worker script, launched on several ranks by `test/distributed/mpi_cases.jl`.
+##### MPI worker script, launched on several ranks by `test/distributed/mpi_cases_x.jl` and
+##### `test/distributed/mpi_cases_xy.jl`, one partition each.
 #####
 ##### Runs every distributed case in one process, so that a launch loads the packages and compiles
 ##### what the cases share (the distributed grids, the halo exchanges, the split-explicit acoustic

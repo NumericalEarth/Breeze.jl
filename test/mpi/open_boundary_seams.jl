@@ -1,6 +1,6 @@
 #####
 ##### MPI worker script, one of the cases that `all_cases.jl` runs in one process on several ranks
-##### (launched by `test/distributed/mpi_cases.jl`). It also runs on its own.
+##### (launched by `test/distributed/mpi_cases_x.jl` and `mpi_cases_xy.jl`). It also runs on its own.
 #####
 ##### Runs a cloudy, split-explicit `CompressibleDynamics` case with prescribed normal flow on every
 ##### lateral side on a `Distributed` grid, and compares the reconstructed global solution with the

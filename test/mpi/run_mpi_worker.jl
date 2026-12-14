@@ -40,3 +40,13 @@ function test_mpi_worker(worker, markers; configurations = ((2, "x"), (4, "xy"))
         end
     end
 end
+
+# The markers that `all_cases.jl` prints: one per case when the case reaches its end, and one at the
+# end, only when every case has passed. A new case adds its marker here.
+const distributed_case_markers = ("DISTRIBUTED_TRACER_TRANSPORT_OK", "DISTRIBUTED_TERRAIN_SEAMS_OK",
+                                  "DISTRIBUTED_OPEN_BOUNDARY_SEAMS_OK", "DISTRIBUTED_BOMEX_OK",
+                                  "DISTRIBUTED_ACOUSTIC_WAVE_OK", "DISTRIBUTED_CASES_OK")
+
+# Launch every distributed case, in one process per rank, on the `(nranks, partition)` of `configuration`
+test_distributed_cases(configuration) =
+    test_mpi_worker(joinpath(@__DIR__, "all_cases.jl"), distributed_case_markers; configurations = (configuration,))
