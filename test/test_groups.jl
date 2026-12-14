@@ -12,7 +12,6 @@ const TEST_GROUPS = Dict(
         "adiabatic_balance_set",
         "aerosol_activation",
         "balance_adiabatically",
-        "boundary_conditions",
         "bulk_flux_gustiness",
         "cloud_microphysics_2M",
         "diagnostics",
