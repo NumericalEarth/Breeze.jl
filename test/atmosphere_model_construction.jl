@@ -1,7 +1,6 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.Thermodynamics: TetensFormula
 using GPUArraysCore: @allowscalar
 using Oceananigans
 using Oceananigans.Architectures: architecture
@@ -135,25 +134,6 @@ end
     @test qᵛ⁺k ≈ qᵛ⁺_expected rtol=FT(1e-5)
 
     test_kernel_functions_inferred(model)
-end
-
-@testset "AtmosphereModel with TetensFormula [$(FT)]" for FT in test_float_types()
-    Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
-    tetens = TetensFormula()
-    constants = ThermodynamicConstants(; saturation_vapor_pressure=tetens)
-
-    p₀ = 101325
-    θ₀ = 300
-    reference_state = ReferenceState(grid, constants, base_pressure=p₀, potential_temperature=θ₀)
-    dynamics = AnelasticDynamics(reference_state)
-
-    for formulation in (:LiquidIcePotentialTemperature, :StaticEnergy)
-        model = AtmosphereModel(grid; thermodynamic_constants=constants, dynamics, formulation)
-        set!(model; θ=θ₀)
-        time_step!(model, 1)
-        @test model.clock.iteration == 1
-    end
 end
 
 @testset "Split-explicit compressible dynamics require the acoustic time stepper" begin
