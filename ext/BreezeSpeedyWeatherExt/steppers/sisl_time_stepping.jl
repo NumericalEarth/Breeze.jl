@@ -983,7 +983,7 @@ function linear_tendency!(Lx, e, fast, op, model, ρχ_name, F = 1, m = nothing,
     for f in Lx; fill!(parent(f), 0); end
     T = sisl_batched_transform(model)
     if !isnothing(T) && !isnothing(fast.batched)
-        sisl_batched_pass!(Lx, e, fast, op, model, T, ρχ_name, nothing, _LT_SCALE[])
+        sisl_batched_pass!(Lx, e, fast, op, model, T, ρχ_name, nothing, model.timestepper.cache.lt_scale)
         from_operator_units!(Lx, model, ρχ_name, F, m, θ_ref)
         return Lx
     end
