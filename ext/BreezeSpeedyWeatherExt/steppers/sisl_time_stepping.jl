@@ -782,20 +782,33 @@ const SISL_SCALAR_LIMITER = Ref(true)    # test: the limiter and local fixer of 
 const SISL_SCALAR_FINAL_PS = Ref(false)   # test: scalars × m(pˢ_final)/m(pˢ_predicted) after the correction
 # PLVD: moisture densities rescaled by m(pˢ_final)/m(pˢⁿ) after the correction (constant-mixing-ratio test)
 const SISL_SCALAR_MASS_RESCALE = Ref(false)
-# The total water mass Σ area Σₖ m q of the water species, as a 1 × 1 device array (no host synchronisation in the step).
+# The total water mass Σ area Σₖ m q of the water species, as a 1 × 1 device array (no host synchronisation in the step):
+# one kernel sums every species of a column in Float64 (one thread per column), then one sum over the columns. The column
+# buffer is kept per grid, so the fixer allocates nothing in the step but the 1 × 1 total.
+@kernel function _water_column_sums!(colw, qs, ρ, ps, ΔA, ΔB, area)
+    i = @index(Global, Linear)
+    @inbounds begin
+        p = Float64(ps[i]); w = 0.0
+        for k in axes(ρ, 2)
+            m = Float64(ΔA[1, k]) + Float64(ΔB[1, k]) * p
+            r = 1 / Float64(ρ[i, k])
+            for q in qs
+                w += Float64(q[i, k]) * r * m
+            end
+        end
+        colw[i] = Float64(area[i]) * w
+    end
+end
+const SISL_WATER_COLUMN_SUMS = IdDict{Any, Any}()
 function sisl_water_totals(model)
-    ws = model.timestepper.workspace[]; grid = model.grid; Nz = size(grid, 3)
+    ws = model.timestepper.workspace[]; grid = model.grid
     area = ws.geometry.area; ps = vec(surface(model.dynamics.surface_pressure))
     ΔA, ΔB = sisl_layer_rows(grid, model, :float64)  # cached on the device: no host read of grid.z per step
-    FT = eltype(grid); arch = grid.architecture
-    m = ΔA .+ ΔB .* ps
     ρ = columns(model.dynamics.density)
-    names = [n for n in keys(prognostic_fields(model)) if occursin("q", string(n))]
-    W = zeros(Float64, 1, 1) |> x -> on_architecture(arch, x)
-    for n in names
-        W .+= sum(Float64.(area .* sum(columns(prognostic_fields(model)[n]) ./ ρ .* m, dims = 2)); dims = 1)
-    end
-    return W
+    qs = Tuple(columns(f) for (n, f) in pairs(prognostic_fields(model)) if occursin("q", string(n)))
+    colw = get!(() -> similar(area, Float64, length(area)), SISL_WATER_COLUMN_SUMS, grid)
+    _water_column_sums!(get_backend(colw), 256)(colw, qs, ρ, ps, ΔA, ΔB, area; ndrange = length(colw))
+    return sum(reshape(colw, :, 1); dims = 1)        # 1 × 1, on the device
 end
 function sisl_final_water_fix!(model)
     SISL_FINAL_WATER_FIXER[] || return nothing
@@ -804,9 +817,9 @@ function sisl_final_water_fix!(model)
     # one factor for all water species: the step's sources convert between species and keep the total; a per-species
     # factor reset every species to its old total (rain 0 → 0: nothing rained in the AMIP smoke). On the device: no sync.
     FT = eltype(model.grid)
-    r = reshape(ifelse.(Wn .> 0, Wo ./ Wn, 1.0), 1, 1, 1)
+    r = reshape(FT.(ifelse.(Wn .> 0, Wo ./ Wn, 1.0)), 1, 1, 1)   # the factor in the field type once, not per species
     for n in keys(prognostic_fields(model))
-        occursin("q", string(n)) && (parent(prognostic_fields(model)[n]) .*= FT.(r))
+        occursin("q", string(n)) && (parent(prognostic_fields(model)[n]) .*= r)
     end
     return nothing
 end
