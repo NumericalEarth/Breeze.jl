@@ -587,9 +587,11 @@ validate_new_layer_mass(model::MoistHydrostaticModel) = validate_layer_mass(mode
     return Rᵐ / Rᵈ * (ĉᵖ / cᵖᵐ + ℒq / (cᵖᵐ * safe_Πθ))
 end
 
-@kernel function _compute_density_potential_temperature!(θᵨ, grid, θ, Π, qᵛ, qˡ, qⁱ, constants)
+# Only for a state that changed in the check `generation` (`check_diagnosed_state!`), or that was not checked
+@kernel function _compute_density_potential_temperature!(changed, generation, θᵨ, grid, θ, Π, qᵛ, qˡ, qⁱ, constants)
     i, j, k = @index(Global, NTuple)
-    compute_cell_density_potential_temperature!(i, j, k, θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants)
+    state_changed(changed, generation) &&
+        compute_cell_density_potential_temperature!(i, j, k, θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants)
 end
 
 @inline function compute_cell_density_potential_temperature!(i, j, k, θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants)
@@ -744,6 +746,52 @@ function update_adaptive_time_steps!(advection, model)
     return nothing
 end
 
+# The diagnosis of moist air on a pressure-level grid is implicit: the moisture fractions that saturation
+# adjustment starts from are those of the last diagnosis (`grid_moisture_fractions` reads the cloud
+# condensate it left), and the density is diagnosed from θᵨ of that partition. One `update_state!`
+# makes one pass, so a second pass on the same state would move the diagnostics by a rounding. The
+# state is checked once, here, before anything is diagnosed (`check_diagnosed_state!`): the kernels
+# that read the last diagnosis (the thermodynamic variables, then θᵨ and the density in
+# `compute_auxiliary_dynamics_variables!`) leave the diagnostics of a state that did not change as they
+# are, on the device; everything else is a function of the state and of these, and is computed as before.
+function AtmosphereModels.compute_auxiliary_thermodynamic_variables!(model::MoistHydrostaticModel)
+    grid = model.grid
+    generation = check_diagnosed_state!(grid, model, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+    changed = diagnosis_flag(model.dynamics.density_stamp)
+
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _compute_changed_thermodynamic_variables!,
+                              changed, generation,
+                              model.temperature,
+                              AtmosphereModels.specific_prognostic_moisture(model),
+                              model.formulation,
+                              model.dynamics,
+                              grid,
+                              model.thermodynamic_constants,
+                              model.microphysics,
+                              model.microphysical_fields,
+                              model.moisture_density)
+
+    AtmosphereModels.fill_auxiliary_thermodynamic_halos!(model)
+    return nothing
+end
+
+diagnosis_flag(::Nothing) = nothing
+diagnosis_flag(stamp::DensityStamp) = stamp.changed
+
+# The check of this `update_state!`, made by `compute_auxiliary_thermodynamic_variables!`
+last_diagnosis_check(grid, stamp) = nothing
+last_diagnosis_check(::PressureLevelGrid, stamp::DensityStamp) = stamp.generation[]
+
+@kernel function _compute_changed_thermodynamic_variables!(changed, generation, temperature, specific_prognostic_moisture,
+                                                            formulation, dynamics, grid, constants, microphysics,
+                                                            microphysical_fields, moisture_density)
+    i, j, k = @index(Global, NTuple)
+    state_changed(changed, generation) &&
+        AtmosphereModels.compute_cell_thermodynamic_variables!(i, j, k, grid, temperature, specific_prognostic_moisture,
+                                                               formulation, dynamics, constants, microphysics,
+                                                               microphysical_fields, moisture_density)
+end
+
 function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistHydrostaticModel)
     grid = model.grid
     arch = grid.architecture
@@ -756,13 +804,16 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistHydr
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+    generation = last_diagnosis_check(grid, dynamics.density_stamp)
 
     @apply_regionally launch!(arch, grid, :xyz, _compute_density_potential_temperature!,
+                              diagnosis_flag(dynamics.density_stamp), generation,
                               θᵨ, grid, θ, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, constants)
 
     # On a pressure-level grid the density is diagnosed with θᵨ, and θᵨ is computed again from the new state
     rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields),
-                              from_potential_temperature(θᵨ, θ, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, constants))
+                              from_potential_temperature(θᵨ, θ, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, constants);
+                              generation)
 
     @apply_regionally launch!(arch, grid, :xy, _compute_geopotential!,
                               dynamics.geopotential, grid, dynamics.surface_geopotential,
@@ -2164,6 +2215,31 @@ function restore_moist_restart_state!(::PressureLevelGrid, dynamics, from)
     restore_coordinate_state!(dynamics, from.coordinate)
     return nothing
 end
+
+# On a pressure-level grid the diagnostics of a state that did not change are not computed again
+# (`compute_auxiliary_thermodynamic_variables!`), and a restored state whose stamp is that of the state
+# saved did not change: a restart carries the diagnostics that those kernels would have left, so that
+# the `update_state!` after it leaves the model as the one that was saved.
+AtmosphereModels.diagnostic_restart_state(model::MoistHydrostaticModel) = moist_diagnostic_restart_state(model.grid, model)
+moist_diagnostic_restart_state(grid, model) = nothing
+moist_diagnostic_restart_state(::PressureLevelGrid, model) = Oceananigans.prognostic_state(moist_diagnosed_fields(model))
+
+function AtmosphereModels.restore_diagnostic_restart_state!(model::MoistHydrostaticModel, from::NamedTuple)
+    Oceananigans.restore_prognostic_state!(moist_diagnosed_fields(model), from)
+    return nothing
+end
+
+AtmosphereModels.restore_diagnostic_restart_state!(::MoistHydrostaticModel, ::Nothing) = nothing
+
+# What the kernels that are skipped for an unchanged state write: the thermodynamic variables and the
+# diagnostic fields of the microphysics, and the density potential temperature
+moist_diagnosed_fields(model) = (temperature = model.temperature,
+                                 specific_moisture = AtmosphereModels.specific_prognostic_moisture(model),
+                                 formulation = only_fields(Oceananigans.fields(model.formulation)),
+                                 microphysical_fields = only_fields(model.microphysical_fields),
+                                 density_potential_temperature = model.dynamics.moisture.density_potential_temperature)
+
+only_fields(fields::NamedTuple) = (; (name => field for (name, field) in pairs(fields) if field isa Field)...)
 
 """
     WarmRainColumnPhysics(; substeps=1)

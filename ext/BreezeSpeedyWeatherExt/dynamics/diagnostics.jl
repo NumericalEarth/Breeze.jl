@@ -79,11 +79,17 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
     transport = spectral_transport(model)
 
     check_transport(transport, model.timestepper)
-    compute_density_potential_temperature!(θᵨ, model)
+
+    # θᵨ and the density of a state that did not change since its last diagnosis are left as they are
+    # (the check of this `update_state!`, see `compute_auxiliary_thermodynamic_variables!` of moist
+    # `HydrostaticDynamics`)
+    changed = diagnosis_flag(dynamics.density_stamp)
+    generation = last_diagnosis_check(grid, dynamics.density_stamp)
+    compute_density_potential_temperature!(θᵨ, model; changed, generation)
 
     # On a pressure-level grid the density is diagnosed with θᵨ, and θᵨ is computed again from the new state
     rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields),
-                              cell_density_potential_temperature(θᵨ, model))
+                              cell_density_potential_temperature(θᵨ, model); generation)
 
     launch!(arch, grid, :xy, _compute_geopotential!,
             dynamics.geopotential, grid, dynamics.surface_geopotential,
