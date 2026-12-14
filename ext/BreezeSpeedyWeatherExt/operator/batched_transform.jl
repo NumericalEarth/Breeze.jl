@@ -227,7 +227,7 @@ The `SpeedyTransforms.SpectralTransform` of the grid that `T` transforms: the tr
 `:fft` model has in its place, which SpeedyWeather's functions take. Built on the first call, and kept.
 """
 function speedy_transform(T::BatchedSpectralTransform)
-    isnothing(T.speedy[]) && (T.speedy[] = SpectralTransform(T.for_spectral_grid))
+    isnothing(T.speedy[]) && (T.speedy[] = SpeedyTransforms.SpectralTransform(T.for_spectral_grid))
     return T.speedy[]
 end
 
