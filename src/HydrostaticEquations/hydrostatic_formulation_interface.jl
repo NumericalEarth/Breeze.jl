@@ -54,31 +54,38 @@ The method of a formulation may compute it from its own variable; the fallback r
 and the mass fractions of the phases, which `update_state!` has diagnosed, and needs nothing of the
 formulation.
 """
-compute_density_potential_temperature!(θᵨ, model) =
-    compute_density_potential_temperature!(θᵨ, model.formulation, model)
+compute_density_potential_temperature!(θᵨ, model; changed = nothing, generation = nothing) =
+    compute_density_potential_temperature!(θᵨ, model.formulation, model, changed, generation)
 
-function compute_density_potential_temperature!(θᵨ, formulation, model)
+compute_density_potential_temperature!(θᵨ, formulation, model) =
+    compute_density_potential_temperature!(θᵨ, formulation, model, nothing, nothing)
+
+# With `changed` and `generation`, only for a state that changed in that check (`check_diagnosed_state!`)
+function compute_density_potential_temperature!(θᵨ, formulation, model, changed, generation)
     grid = model.grid
     dynamics = model.dynamics
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
     launch!(grid.architecture, grid, :xyz, _compute_density_potential_temperature_from_temperature!,
+            changed, generation,
             θᵨ, model.temperature, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, model.thermodynamic_constants)
     return nothing
 end
 
 # With θˡⁱ and the exponent of dry air, θᵨ = ϑ θ (`density_potential_temperature_factor`)
-function compute_density_potential_temperature!(θᵨ, formulation::LiquidIcePotentialTemperatureFormulation, model)
+function compute_density_potential_temperature!(θᵨ, formulation::LiquidIcePotentialTemperatureFormulation, model, changed, generation)
     grid = model.grid
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
     launch!(grid.architecture, grid, :xyz, _compute_density_potential_temperature!,
+            changed, generation,
             θᵨ, grid, formulation.potential_temperature, model.dynamics.exner_function,
             water.qᵛ, water.qˡ, water.qⁱ, model.thermodynamic_constants)
     return nothing
 end
 
-@kernel function _compute_density_potential_temperature_from_temperature!(θᵨ, T, Π, qᵛ, qˡ, qⁱ, constants)
+@kernel function _compute_density_potential_temperature_from_temperature!(changed, generation, θᵨ, T, Π, qᵛ, qˡ, qⁱ, constants)
     i, j, k = @index(Global, NTuple)
-    compute_cell_density_potential_temperature_from_temperature!(i, j, k, θᵨ, T, Π, qᵛ, qˡ, qⁱ, constants)
+    state_changed(changed, generation) &&
+        compute_cell_density_potential_temperature_from_temperature!(i, j, k, θᵨ, T, Π, qᵛ, qˡ, qⁱ, constants)
 end
 
 @inline function compute_cell_density_potential_temperature_from_temperature!(i, j, k, θᵨ, T, Π, qᵛ, qˡ, qⁱ, constants)

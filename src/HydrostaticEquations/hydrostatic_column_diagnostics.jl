@@ -432,20 +432,17 @@ The auxiliary thermodynamic variables of the new state, and `θᵨ` from them (`
 for a state that is not diagnosed again; for a state that was not diagnosed again they are those it
 had. Return `true` on a pressure-level grid, and `false` otherwise.
 """
-rediagnose_layer_density!(grid, model, θᵨ, extra_densities=(), θᵨ_cell=nothing) = false
+rediagnose_layer_density!(grid, model, θᵨ, extra_densities=(), θᵨ_cell=nothing; generation=nothing) = false
 
-function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_densities=(), θᵨ_cell=nothing)
+function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_densities=(), θᵨ_cell=nothing;
+                                   generation = check_diagnosed_state!(grid, model, extra_densities))
     dynamics = model.dynamics
     constants = model.thermodynamic_constants
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
-    densities = (hydrostatic_scalar_densities(model)..., extra_densities...)
-    stamped = (densities..., dynamics.surface_pressure, dynamics.density)
+    densities, stamped, Nk = stamped_state(model, extra_densities)
     stamp = dynamics.density_stamp
     changed = stamp.changed
-    Nk = map(field -> size(field, 3), stamped)
-
-    generation = mark_changed_state!(stamp, grid, stamped, Nk)
 
     thermodynamics = (model.temperature, AtmosphereModels.specific_prognostic_moisture(model), model.formulation,
                       model.dynamics, model.thermodynamic_constants, model.microphysics, model.microphysical_fields,
@@ -466,6 +463,40 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
 
     return true
 end
+
+# The densities that the diagnosis of the density carries, and the state that the stamp covers:
+# those densities, the surface pressure and the density
+function stamped_state(model, extra_densities=())
+    dynamics = model.dynamics
+    densities = (hydrostatic_scalar_densities(model)..., extra_densities...)
+    stamped = (densities..., dynamics.surface_pressure, dynamics.density)
+    Nk = map(field -> size(field, 3), stamped)
+    return densities, stamped, Nk
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Check, on the device, whether the state of `model` on a pressure-level `grid` (its scalar densities
+with `extra_densities`, its surface pressure and its density) differs from the state last diagnosed,
+and return the number of the check, `generation`: the state changed if and only if
+`density_stamp.changed[1, 1, 1] == generation` (see `DensityStamp`). Nothing is read from the
+device but after a restart. Return `nothing` on other grids, where nothing is checked.
+
+An `update_state!` checks the state once, before anything is diagnosed: the diagnostics of a state
+that did not change are left as they are (`state_changed`).
+"""
+check_diagnosed_state!(grid, model, extra_densities=()) = nothing
+
+function check_diagnosed_state!(grid::PressureLevelGrid, model, extra_densities=())
+    _, stamped, Nk = stamped_state(model, extra_densities)
+    return mark_changed_state!(model.dynamics.density_stamp, grid, stamped, Nk)
+end
+
+# Whether the state changed in the check `generation` (`check_diagnosed_state!`), in a kernel. A
+# state that was not checked (`nothing`) is diagnosed.
+@inline state_changed(changed, generation) = @inbounds changed[1, 1, 1] == generation
+@inline state_changed(changed, ::Nothing) = true
 
 # The density of a pressure-level grid is diagnosed with its own stamp; there is none on other grids.
 #

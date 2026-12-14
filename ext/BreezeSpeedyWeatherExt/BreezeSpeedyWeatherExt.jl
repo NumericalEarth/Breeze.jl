@@ -27,6 +27,7 @@ using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, SpectralTransform, FiniteVolume,
                                    validate_dry_state, _compute_geopotential!, compute_reference_geopotential!,
                                    rediagnose_layer_density!, cell_density_potential_temperature,
+                                   diagnosis_flag, last_diagnosis_check,
                                    fill_scalar_halos!, compute_hydrostatic_heights!,
                                    step_vertical_diffusion!,
                                    vertical_advection_u, vertical_advection_v,
