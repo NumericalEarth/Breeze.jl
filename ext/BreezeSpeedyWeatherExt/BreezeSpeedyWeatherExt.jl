@@ -103,6 +103,7 @@ include("dynamics/diagnostics.jl")
 include("dynamics/tendencies.jl")
 include("dynamics/physics_coupling.jl")
 include("dynamics/batched_dynamics.jl")
+include("operator/batched_gravity_wave.jl")
 
 # Transport
 include("transport/eulerian_spectral_transport.jl")

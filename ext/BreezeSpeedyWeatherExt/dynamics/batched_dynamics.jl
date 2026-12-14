@@ -250,6 +250,75 @@ end
 exner_gradient_fields(op::BatchedOperator) =
     (; derivatives = op.transform.scratch.derivatives, op.transform.coslat⁻¹, Nz = length(op.layer_thickness))
 
+# ∇Φ, from the columns of ∇(K + Φ): `layer_derivatives!` writes ∇Φ alone there (no kinetic energy under SL transport)
+@inline function geopotential_gradient(i, k, ∇Φ::NamedTuple)
+    (; derivatives, coslat⁻¹, Nz) = ∇Φ
+    @inbounds c⁻¹ = coslat⁻¹[i, 1]
+    return @inbounds (derivatives[i, 3Nz + k] * c⁻¹, derivatives[i, 4Nz + k] * c⁻¹)
+end
+
+geopotential_gradient_fields(op::BatchedOperator) = exner_gradient_fields(op)
+
+#####
+##### The derivatives of the transportless tendencies (semi-Lagrangian transport): D = ∇·(m𝐕) per layer, ∇Φ and ∇Π,
+##### in one pass of 4Nz columns in and 5Nz out, into the columns of the derivatives that `mass_flux_divergence`,
+##### `geopotential_gradient_fields` and `exner_gradient_fields` read (D: Nz+1:2Nz, ∇Φ: 3Nz+1:5Nz, ∇Π: 5Nz+1:7Nz)
+#####
+
+@kernel function _pack_layer_derivative_fields!(F, grid, u, v, ρ, Φ, Π, coslat, Δz, A, B, pˢ, g)
+    i, j, k = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    @inbounds begin
+        c = coslat[i, 1]
+        m = flux_layer_mass(i, j, k, grid, ρ, Δz, A, B, pˢ, g)
+        F[i, k] = m * u[i, j, k] / c
+        F[i, Nz + k] = m * v[i, j, k] / c
+        F[i, 2Nz + k] = Φ[i, k]
+        F[i, 3Nz + k] = Π[i, k]
+    end
+end
+
+# W in the layout of the derivatives from its column Nz + 1 on (D, an unused Nz, ∇Φ, ∇Π): synthesised from there
+@kernel inbounds = true function _layer_derivatives!(W, S, G, degrees, orders, lmax, nharmonics, Nz, radius⁻¹)
+    lm, k = @index(Global, NTuple)
+    W[lm, k] = truncated_divergence(S, lm, k, Nz + k, G, degrees, lmax, nharmonics) * radius⁻¹
+    W[lm, Nz + k] = zero(eltype(W))
+    Φˣ, Φʸ = spectral_gradient(S, lm, 2Nz + k, G, degrees, orders, lmax, nharmonics)
+    W[lm, 2Nz + k] = Φˣ * radius⁻¹
+    W[lm, 3Nz + k] = Φʸ * radius⁻¹
+    Πˣ, Πʸ = spectral_gradient(S, lm, 3Nz + k, G, degrees, orders, lmax, nharmonics)
+    W[lm, 4Nz + k] = Πˣ * radius⁻¹
+    W[lm, 5Nz + k] = Πʸ * radius⁻¹
+end
+
+"""
+    layer_derivatives!(op, model, Φ, Π)
+
+(Φ, Π: points × Nz layer arrays, e.g. `columns(geopotential)`.) The derivatives of the tendencies without transport: the divergence D of the mass flux of every layer (below the last
+degree), ∇Φ and ∇Π, read through `mass_flux_divergence(op)`, `geopotential_gradient_fields(op)` and
+`exner_gradient_fields(op)`. This method: one packed pass of the batched transform.
+"""
+function layer_derivatives!(op::BatchedOperator, model, Φ, Π)
+    BATCHED_PASS_COUNT[] += 1
+    T = op.transform
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    Nz = size(grid, 3)
+    g = model.thermodynamic_constants.gravitational_acceleration
+    ensure_columns!(T, 7Nz)
+    F = T.scratch.grid
+    launch!(arch, grid, :xyz, _pack_layer_derivative_fields!, F, grid, model.velocities.u, model.velocities.v,
+            dynamics.density, Φ, Π, op.coslat, op.layer_thickness, dynamics.pressure_coefficient,
+            dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
+    analysis!(T.scratch.spectral, F, T, arch, 4Nz)
+    launch_transform_kernel!(arch, _layer_derivatives!, (T.nharmonics, Nz), T.scratch.spectral_work, T.scratch.spectral,
+                             T.gradients, T.degrees, T.orders, T.lmax, T.nharmonics, Nz, inv(T.radius))
+    # the 6Nz columns from Nz + 1 on: views of whole columns of the column-major scratch are contiguous
+    synthesis!(view(T.scratch.derivatives, :, Nz+1:7Nz), view(T.scratch.spectral_work, :, 1:6Nz), T, arch, 6Nz)
+    return nothing
+end
+
 #####
 ##### End of step: projection on the spherical harmonics with an implicit hyperdiffusion
 #####
