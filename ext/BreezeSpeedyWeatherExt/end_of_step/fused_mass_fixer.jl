@@ -185,9 +185,7 @@ end
 end
 
 # The transform whose workspaces the device fixer uses (none: it allocates its arrays)
-fixer_transform(dynamics) = operator_transform(dynamics.horizontal_operator)
-operator_transform(op::BatchedOperator) = op.transform
-operator_transform(op) = nothing
+fixer_transform(dynamics) = dynamics.discretization.transform
 
 # What the device fixer reads of the state before the projection, for `device_restore_global_masses!`
 function device_mass_fixer_before(grid, densities, water, dynamics, g)
