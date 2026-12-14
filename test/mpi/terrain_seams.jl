@@ -6,7 +6,8 @@
 ##### global solution with the same simulation on a single (serial) grid. Values read across a seam
 ##### between ranks that are neither computed nor exchanged make the two runs differ there:
 ##### momentum tendencies on the face past the interior (read by the terrain slow vertical-momentum
-##### tendency) and closure fields in the halos (read by the closure fluxes).
+##### tendency), the bottom and top flux boundary conditions on that face, and closure fields in the
+##### halos (read by the closure fluxes).
 #####
 ##### Stand-alone usage:
 #####
@@ -62,9 +63,9 @@ end
 terrain_dynamics() = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
                                           reference_potential_temperature = 300)
 
-function terrain_simulation(arch, closure; stop_iteration=3)
+function terrain_simulation(arch, closure; stop_iteration=3, boundary_conditions=NamedTuple())
     grid = terrain_grid(arch)
-    model = AtmosphereModel(grid; dynamics=terrain_dynamics(), closure, advection=WENO(order=5))
+    model = AtmosphereModel(grid; dynamics=terrain_dynamics(), closure, advection=WENO(order=5), boundary_conditions)
     constants = model.thermodynamic_constants
 
     ρᵢ(x, y, z) = adiabatic_hydrostatic_density(z, 101325, 300, 1e5, constants)
@@ -112,6 +113,32 @@ for closure in closures
                 @info "$(name): max difference $(maximum(abs, distributed_data .- serial_data))"
                 @test distributed_data ≈ serial_data rtol=rtol
             end
+        end
+    end
+end
+
+# Bottom momentum fluxes that vary in x and y, so each seam face carries its own flux. The face past
+# the interior on a seam is computed locally, so its flux boundary conditions must be added there too.
+ρu_flux(x, y, t) = -(1 + sin(2π * x / Lx) * cos(2π * y / Ly) / 2) / 2
+ρv_flux(x, y, t) = -(1 + cos(2π * x / Lx) * sin(2π * y / Ly) / 2) / 4
+momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρu_flux)),
+                         ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
+
+@testset "Terrain seams with bottom momentum fluxes on Distributed($(partition_name)) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
+    arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
+    model = terrain_simulation(arch, nothing; boundary_conditions=momentum_flux_bcs())
+    serial_model = rank == 0 ? terrain_simulation(CPU(), nothing; boundary_conditions=momentum_flux_bcs()) : nothing
+
+    distributed_fields = compared_fields(model)
+    for name in keys(distributed_fields)
+        global_field = reconstruct_global_field(distributed_fields[name])
+
+        if rank == 0
+            distributed_data = Array(interior(global_field))
+            serial_data = Array(interior(compared_fields(serial_model)[name]))
+            @test !any(isnan, distributed_data)
+            @info "$(name) with bottom momentum fluxes: max difference $(maximum(abs, distributed_data .- serial_data))"
+            @test distributed_data ≈ serial_data rtol=rtol
         end
     end
 end

@@ -1,9 +1,9 @@
 using ..Thermodynamics: Thermodynamics, mixture_gas_constant
 
-using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite
+using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
 using Oceananigans.Advection: update_advection!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
-                                       update_boundary_conditions!
+                                       update_boundary_conditions!, _compute_z_bcs!, NotFluxBC
 using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
                           TwoSided, Connected
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
@@ -52,7 +52,10 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
-    compute_auxiliary_variables!(model; fill_momentum = false) # momentum ⊂ prognostic_fields, filled just above
+    # Momentum is a prognostic field, filled just above, and so is the continuity density
+    # unless it is a reference profile (anelastic dynamics).
+    fill_density = !continuity_density_is_prognostic(model.dynamics)
+    compute_auxiliary_variables!(model; fill_momentum = false, fill_density)
     update_boundary_conditions!(prognostic_fields(model), model)
     update_radiation_fluxes!(model.radiation, model)
     compute_forcings!(model)
@@ -158,11 +161,11 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Compute velocities from momentum: `u = ρu / ρ` for each velocity component.
 
 Set `fill_momentum = false` when the caller has just filled the halos of `model.momentum`
-with `boundary_condition_args(model)` and has not written momentum since. Filling again
-would recompute identical halo values (and, on distributed grids, repeat a blocking
-halo exchange for each momentum component).
+with `boundary_condition_args(model)` and has not written momentum since, and likewise
+`fill_density = false` for the continuity density. Filling again would recompute identical
+halo values (and, on distributed grids, repeat a blocking halo exchange per field).
 """
-function compute_velocities!(model::AtmosphereModel; fill_momentum = true)
+function compute_velocities!(model::AtmosphereModel; fill_momentum = true, fill_density = true)
     # Ensure halos are filled before velocity computation (not every caller is `update_state!`).
     # Thread clock and model fields so time-dependent boundary conditions
     # (e.g. continuous-callable or FieldTimeSeries Open BCs) on density/momentum
@@ -171,7 +174,7 @@ function compute_velocities!(model::AtmosphereModel; fill_momentum = true)
     # (recomputed just below), so momentum BCs with velocity `field_dependencies`
     # would see last-stage values.
     density = continuity_density(model.dynamics)
-    fill_halo_regions!(density, boundary_condition_args(model)...)
+    fill_density && fill_halo_regions!(density, boundary_condition_args(model)...)
     fill_momentum && fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
 
     @apply_regionally launch_compute_velocities!(model)
@@ -293,9 +296,9 @@ Compute auxiliary model variables:
     * specific thermodynamic variable (``s = ρs / ρ`` or ``θ = ρθ / ρ``)
     * moisture mass fraction ``qᵗ = ρqᵗ / ρ``
 """
-function compute_auxiliary_variables!(model; fill_momentum = true)
+function compute_auxiliary_variables!(model; fill_momentum = true, fill_density = true)
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
-    compute_velocities!(model; fill_momentum)
+    compute_velocities!(model; fill_momentum, fill_density)
 
     # Dispatch on thermodynamic formulation type
     compute_auxiliary_thermodynamic_variables!(model)
@@ -628,8 +631,27 @@ function launch_compute_flux_bc_tendencies!(model)
     # TODO: should we call tracer_density_to_specific!(model) here?
     map((G, u) -> compute_x_bcs!(G, u, args...), tendencies, fields)
     map((G, u) -> compute_y_bcs!(G, u, args...), tendencies, fields)
-    map((G, u) -> compute_z_bcs!(G, u, args...), tendencies, fields)
+    map((G, u) -> compute_tendency_range_z_bcs!(G, u, model, args...), tendencies, fields)
 
+    return nothing
+end
+
+# `compute_z_bcs!` covers the interior columns 1:N. Dynamics that compute horizontal momentum
+# tendencies at face N + 1 on a rank whose right side is a seam (`horizontal_momentum_tendency_kernel_parameters`)
+# need the bottom and top fluxes of that face too, so the flux boundary conditions cover the same range.
+function compute_tendency_range_z_bcs!(Gc, c, model, arch, args...)
+    bcs = c.boundary_conditions
+    if isnothing(Gc) || (bcs.bottom isa NotFluxBC && bcs.top isa NotFluxBC) ||
+       horizontal_momentum_tendency_kernel_parameters(model) == (:xyz, :xyz)
+        return compute_z_bcs!(Gc, c, arch, args...)
+    end
+
+    grid = model.grid
+    Nx, Ny, _ = size(grid)
+    TX, TY, _ = topology(grid)
+    loc = instantiated_location(Gc)
+    horizontal = KernelParameters(tendency_range(loc[1], TX(), Nx), tendency_range(loc[2], TY(), Ny))
+    launch!(arch, grid, horizontal, _compute_z_bcs!, Gc, loc, grid, c, bcs.bottom, bcs.top, Tuple(args))
     return nothing
 end
 
