@@ -779,6 +779,14 @@ const SISL_FINAL_WATER_FIXER = Ref(true)
 # water and tracers move with the trajectory only (no SETTLS N on ρq; sources in the end-of-step physics), hsd recipe
 const SISL_SCALAR_PURE_TRAJECTORY = Ref(true)
 const SISL_SCALAR_LIMITER = Ref(true)    # test: the limiter and local fixer of the water interpolation
+# AMIP cloud-bias tests (hsdamip): the Bermejo–Conde mass fixer of the water interpolation on its own (false: limiter
+# only, mass not restored here; the final water fixer still scales the total), and the interpolation of the water
+# species (:default = the stepper's scheme, :linear = trilinear: monotone, the most diffusive).
+const SISL_SCALAR_FIXER = Ref(true)
+const SISL_WATER_INTERPOLATION = Ref{Any}(:default)
+sisl_water_interpolation(ts) = SISL_WATER_INTERPOLATION[] === :default ? ts.interpolation :
+                               SISL_WATER_INTERPOLATION[] === :linear ? LinearSemiLagrangian() :
+                               throw(ArgumentError("SISL_WATER_INTERPOLATION: :default or :linear"))
 const SISL_SCALAR_FINAL_PS = Ref(false)   # test: scalars × m(pˢ_final)/m(pˢ_predicted) after the correction
 # PLVD: moisture densities rescaled by m(pˢ_final)/m(pˢⁿ) after the correction (constant-mixing-ratio test)
 const SISL_SCALAR_MASS_RESCALE = Ref(false)
@@ -1248,7 +1256,8 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
         sisl_predict_surface!(prognostic.pˢ, xⁿ.pˢ, Lx.pˢ, N.pˢ, N⁻.pˢ, c₁, h, fast.frozen.pˢ, pᵗ)
     pˢ⁺ = SISL_FIXER_PREDICTED_PS[] ? (surface_step!(false); vec(surface(prognostic.pˢ))) : pˢⁿ
     isempty(scalar_names) || sisl_interpolate_scalars!(Tuple(prognostic[n] for n in scalar_names), buffers, geometry,
-                                                       ts.interpolation, pˢⁿ, pˢ⁺; limiter = SISL_SCALAR_LIMITER[], fixer = SISL_SCALAR_LIMITER[])
+                                                       sisl_water_interpolation(ts), pˢⁿ, pˢ⁺; limiter = SISL_SCALAR_LIMITER[],
+                                                       fixer = SISL_SCALAR_LIMITER[] && SISL_SCALAR_FIXER[])
 
     sisl_debug("scalars", prognostic)
     # pˢ at the arrival point (its tendency −g ΣD is the full one, so there is no departure point), or with SISL_SL_LNPS
