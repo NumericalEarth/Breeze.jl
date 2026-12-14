@@ -3,7 +3,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 ##### ecCKD radiation on the column list of the spectral core
 #####
-##### The grid of `HydrostaticSpectralDynamics` is a list of columns, `(Nx, Ny) = (N, 1)`, which has one
+##### The grid of the spectral `HydrostaticDynamics` is a list of columns, `(Nx, Ny) = (N, 1)`, which has one
 ##### row: the radiation batches it by `column_batch_size` consecutive columns. Tested here, on a
 ##### moist state, a surface pressure that varies and a sun that is up over half of the columns, on
 ##### the pressure-level grid of the spectral core with mixed-phase one-moment microphysics (cloud
@@ -128,7 +128,7 @@ function column_model(grid, dynamics, vertical; with_radiation = true, kw...)
 end
 
 spectral_model(grid, vertical; kw...) =
-    column_model(grid, HydrostaticSpectralDynamics(FT; surface_pressure = 1e5), vertical; kw...)
+    column_model(grid, HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5), vertical; kw...)
 
 # The finite-volume dynamics on the same hybrid levels: those of the pressure-level grid, or pure σ
 panel_dynamics(vertical) = vertical == :pressure_level ? HydrostaticDynamics(; surface_pressure = 1e5) :
