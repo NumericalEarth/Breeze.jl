@@ -238,35 +238,9 @@ for arch in arches
         Oceananigans.defaults.FloatType = old_FT
     end
 
-    @testset "Open-boundary relaxation is a no-op without active open BCs [$(arch), $(FT)]" for FT in as_test_float_types(arch)
-        old_FT = Oceananigans.defaults.FloatType
-        Oceananigans.defaults.FloatType = FT
-
-        # Doubly-periodic: no `Open` BC anywhere; `is_active_open_bc` should
-        # return false on every side and the relaxation should be a no-op.
-        grid_periodic = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5),
-                                        x=(0, 8kilometers), y=(0, 8kilometers), z=(0, 8kilometers),
-                                        topology=(Periodic, Periodic, Bounded))
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
-                                        reference_potential_temperature=300)
-        model = AtmosphereModel(grid_periodic; advection=WENO(), dynamics)
-        set!(model; θ=300, u=0, qᵗ=0, ρ=model.dynamics.reference_state.density)
-        run!(Simulation(model; Δt=1, stop_iteration=1, verbose=false))
-        @test model.clock.iteration == 1
-        @test !any(isnan, parent(model.dynamics.dry_density))
-
-        # Bounded but no OBC supplied: the prognostic-momentum BCs default to
-        # impenetrable walls, which `is_active_open_bc` returns false for.
-        grid_walls = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5),
-                                     x=(0, 8kilometers), y=(0, 8kilometers), z=(0, 8kilometers),
-                                     topology=(Bounded, Bounded, Bounded))
-        model_walls = AtmosphereModel(grid_walls; advection=WENO(), dynamics)
-        set!(model_walls; θ=300, u=0, qᵗ=0, ρ=model_walls.dynamics.reference_state.density)
-        run!(Simulation(model_walls; Δt=1, stop_iteration=1, verbose=false))
-        @test model_walls.clock.iteration == 1
-        @test !any(isnan, parent(model_walls.dynamics.dry_density))
-        Oceananigans.defaults.FloatType = old_FT
-    end
+    # Without an active open boundary condition the relaxation is skipped: see
+    # "NormalFlowBoundaryCondition(nothing) skips relaxation" below. Periodic and walled grids without
+    # open boundaries are stepped throughout the compressible tests.
 
     @testset "Open-boundary relaxation pulls outermost cell toward prescribed ρ, ρθ [$(arch), $(FT)]" for FT in as_test_float_types(arch)
         old_FT = Oceananigans.defaults.FloatType
