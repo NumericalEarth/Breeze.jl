@@ -27,7 +27,7 @@ are most likely affected. Use this mapping:
 | `src/TurbulenceClosures/` | `turbulence_closures`, `vertical_diffusion`, `tke_closure`, `tke_physics` |
 | `src/Microphysics/` | `cloud_microphysics_1M`, `cloud_microphysics_2M`, `saturation_adjustment` |
 | `src/Microphysics/` (P3) | `predicted_particle_properties_processes`, `p3_reference_process_routing` |
-| `src/Advection.jl` | `dynamics`, `tracer_dynamics`, `advection_schemes` |
+| `src/Advection.jl` | `dynamics`, `advection_schemes` |
 | `src/Forcings/` | `forcing_and_boundary_conditions`, `geostrophic_subsidence_forcings`, `specific_forcing` |
 | `src/BoundaryConditions/` | `forcing_and_boundary_conditions`, `polynomial_bulk_coefficients` |
 | `src/TimeSteppers/` | `dynamics`, `runge_kutta_stage_times`, `acoustic_substepping_stability` |

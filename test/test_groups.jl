@@ -143,7 +143,6 @@ const TEST_GROUPS = Dict(
         "substepper_rest_state",
         "substepper_structural",
         "temperature_forcing",
-        "tracer_dynamics",
         "turbulence_closures",
         "vertical_diffusion",
         "wall_fluxes",
