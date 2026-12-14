@@ -86,7 +86,7 @@ Adapt.adapt_structure(to, w::OutflowEnabledVelocity) = OutflowEnabledVelocity(ad
 # advecting vertical velocity; scalars advect with `velocities` plus, for a sedimenting
 # microphysical tracer, its sedimentation velocity — the same sum `scalar_tendency` forms — and
 # that total is wrapped so the solve lets the tracer leave through the bottom boundary.
-function implicit_advection_velocities(dynamics, velocities, name::Symbol, microphysics, microphysical_fields)
+@inline function implicit_advection_velocities(dynamics, velocities, name::Symbol, microphysics, microphysical_fields)
     momentum = name === :ρu || name === :ρv || name === :ρw
     momentum && return (; w = advecting_vertical_velocity(dynamics, velocities))
     sedimentation = microphysical_velocities(microphysics, microphysical_fields, Val(name))
