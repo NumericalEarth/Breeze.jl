@@ -756,8 +756,9 @@ end
 # are, on the device; everything else is a function of the state and of these, and is computed as before.
 function AtmosphereModels.compute_auxiliary_thermodynamic_variables!(model::MoistHydrostaticModel)
     grid = model.grid
-    generation = check_diagnosed_state!(grid, model, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+    check_diagnosed_state!(grid, model, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
     changed = diagnosis_flag(model.dynamics.density_stamp)
+    generation = diagnostics_check(grid, model.dynamics.density_stamp)
 
     @apply_regionally launch!(grid.architecture, grid, :xyz, _compute_changed_thermodynamic_variables!,
                               changed, generation,
@@ -807,8 +808,9 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistHydr
     generation = last_diagnosis_check(grid, dynamics.density_stamp)
 
     @apply_regionally launch!(arch, grid, :xyz, _compute_density_potential_temperature!,
-                              diagnosis_flag(dynamics.density_stamp), generation,
+                              diagnosis_flag(dynamics.density_stamp), diagnostics_check(grid, dynamics.density_stamp),
                               θᵨ, grid, θ, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, constants)
+    diagnostics_done!(dynamics.density_stamp)
 
     # On a pressure-level grid the density is diagnosed with θᵨ, and θᵨ is computed again from the new state
     rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields),
@@ -2231,6 +2233,7 @@ moist_diagnostic_restart_state(::PressureLevelGrid, model) = Oceananigans.progno
 
 function AtmosphereModels.restore_diagnostic_restart_state!(model::MoistHydrostaticModel, from::NamedTuple)
     Oceananigans.restore_prognostic_state!(moist_diagnosed_fields(model), from)
+    confirm_restored_diagnostics!(model.dynamics.density_stamp)
     return nothing
 end
 

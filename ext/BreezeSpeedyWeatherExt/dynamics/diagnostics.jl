@@ -85,7 +85,8 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
     # `HydrostaticDynamics`)
     changed = diagnosis_flag(dynamics.density_stamp)
     generation = last_diagnosis_check(grid, dynamics.density_stamp)
-    compute_density_potential_temperature!(θᵨ, model; changed, generation)
+    compute_density_potential_temperature!(θᵨ, model; changed, generation = diagnostics_check(grid, dynamics.density_stamp))
+    diagnostics_done!(dynamics.density_stamp)
 
     # On a pressure-level grid the density is diagnosed with θᵨ, and θᵨ is computed again from the new state
     rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields),
