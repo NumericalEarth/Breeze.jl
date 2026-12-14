@@ -26,6 +26,7 @@ Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 
 [sources]
 Breeze = {path = ".."}
+Oceananigans = {url = "https://github.com/CliMA/Oceananigans.jl", rev = "dkz/face-fluxes-once"}
 
 [compat]
 AtmosphericProfilesLibrary = "0.1.7"
@@ -44,7 +45,7 @@ KernelAbstractions = "0.9.41"
 Literate = "2"
 NCDatasets = "0.14"
 NumericalRadiation = "0.2"
-Oceananigans = "0.119"
+Oceananigans = "0.120"
 Pkg = "<0.0.1, 1"
 RRTMGP = "0.22, 0.23, 1"
 Random = "<0.0.1, 1"

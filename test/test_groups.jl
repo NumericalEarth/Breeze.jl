@@ -92,6 +92,7 @@ const TEST_GROUPS = Dict(
         "terrain_following_split_explicit",
         "tke_closure",
         "tke_physics",
+        "tracer_mass_fluxes",
         "yin_yang_seam_fluxes",
         "yin_yang_tke_closure",
     ],
