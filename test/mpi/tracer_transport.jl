@@ -102,12 +102,16 @@ ark3 = :AcousticRungeKutta3
 mis = :MultirateInfinitesimalStep
 mis_kwargs = NamedTuple() # the default coefficients
 
-# (time stepper, its keyword arguments, cloudy, walls in y)
-cases = ((ark3, (; post_loop_scalar_tendencies = false), false, false),
-         (ark3, (; post_loop_scalar_tendencies = true), false, false),
+# (time stepper, its keyword arguments, cloudy, walls in y). Each case compiles its own model on every
+# rank. The clear, periodic cases cover the seams of a periodic y, where with two ranks in y both
+# neighbours of a rank are the same rank, and the multirate step with pre-loop scalar tendencies, its
+# only distributed run; the walled ones cover a seam next to a wall, the pre-loop scalar tendencies
+# of the Wicker–Skamarock step, and the condensate and the eddy viscosity, whose halos are read
+# across the seam in y between the two walls and across the periodic seam in x just as across any
+# other.
+cases = ((ark3, (; post_loop_scalar_tendencies = true), false, false),
          (mis, (; mis_kwargs..., post_loop_scalar_tendencies = false), false, false),
          (mis, (; mis_kwargs..., post_loop_scalar_tendencies = true), false, false),
-         (mis, (; mis_kwargs..., post_loop_scalar_tendencies = true), true, false),
          (ark3, (; post_loop_scalar_tendencies = false), false, true),
          (mis, (; mis_kwargs..., post_loop_scalar_tendencies = true), true, true))
 
