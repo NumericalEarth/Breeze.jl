@@ -56,7 +56,8 @@ using Breeze.Thermodynamics: dry_air_gas_constant, absolute_zero_latent_heat
 using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure, TKE_NAME, buoyancy_productionᶜᶜᶠ,
                                  log_dry_potential_temperatureᶜᶜᶜ,
                                  _compute_tke_static_stability!, _compute_mixing_length!,
-                                 _compute_tke_closure_fields!, _compute_tke_implicit_linear_coefficient!
+                                 _compute_tke_closure_fields!, _compute_tke_implicit_linear_coefficient!,
+                                 mixing_length_stratification, closure_mixing_length
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, @regional
 
 using DocStringExtensions: TYPEDEF
@@ -581,7 +582,8 @@ function launch_closure_fields_in_height!(mixing, model)
             closure_fields.N², closure_fields.N²ℓ, physical_grid, closure, tracers, buoyancy, closure_fields)
 
     launch!(arch, grid, :xy, _compute_mixing_length!,
-            closure_fields.ℓᵐ, closure_fields.ℓˢ, physical_grid, closure, e, closure_fields.N²)
+            closure_fields.ℓᵐ, closure_fields.ℓˢ, closure_fields.ℓˢᶜ, physical_grid, closure, e,
+            mixing_length_stratification(closure_mixing_length(closure), closure_fields))
 
     launch!(arch, grid, :xyz, _compute_tke_closure_fields!,
             closure_fields, physical_grid, closure, model.velocities, tracers)
