@@ -135,7 +135,6 @@ const TEST_GROUPS = Dict(
         "reactant/surface_flux_time_series",
         "reactant/unit",
         "reactant/weno5",
-        "reactant/weno5_bounds01",
         "set_atmosphere_model",
         "set_to_mean_precipitating_microphysics",
         "single_column_mode",
@@ -154,7 +153,7 @@ const TEST_GROUPS = Dict(
 )
 
 # The files that are not tests: the setup of other tests, and the MPI scripts launched by `distributed/`.
-const NOT_TEST_FILES = ("setup", "reactant/weno_compilation_setup", "reactant/microphysics_compilation_setup")
+const NOT_TEST_FILES = ("setup", "reactant/advection_compilation_setup", "reactant/microphysics_compilation_setup")
 is_test_file(name) = !(name in NOT_TEST_FILES) && !startswith(name, "mpi/")
 
 # The names of the test files under `dir`, as `ParallelTestRunner.find_tests` names them.

@@ -1,13 +1,16 @@
 include(joinpath(dirname(@__DIR__), "setup.jl"))
 
 #####
-##### Reactant compilation tests — WENO advection
+##### Reactant compilation tests — advection schemes
 #####
 #
 # Phase structure per topology:
 #   (a)   Build model on ReactantState
 #   (b)   Compile + raise backward (Enzyme reverse mode)
 #   (c)   FD validation of AD gradients
+#
+# Each scheme is exercised by its own driver file (`centered_compilation.jl`, `weno5.jl`), which
+# includes this setup and calls `run_advection_tests(label, model_kwargs, topologies)`.
 
 using Breeze
 using Oceananigans
@@ -29,16 +32,6 @@ if default_arch isa GPU
 else
     Reactant.set_default_backend("cpu")
 end
-
-#####
-##### Configurations
-#####
-
-topologies = [
-    ("Periodic, Bounded, Bounded",  (Periodic, Bounded,  Bounded), 3),
-    ("Periodic, Periodic, Bounded",     (Periodic, Periodic, Bounded),   3),
-    ("Bounded, Bounded, Bounded",   (Bounded, Bounded, Bounded), 3),
-]
 
 #####
 ##### Helpers
@@ -90,8 +83,10 @@ end
 ##### Tests
 #####
 
-function run_weno_tests(scheme_label, scheme)
-    @testset "reactant_weno_compilation - $scheme_label" begin
+# `topologies` holds `(label, topology, number of dimensions)`, and `model_kwargs` the keyword
+# arguments of `AtmosphereModel` that select the advection scheme.
+function run_advection_tests(scheme_label, model_kwargs, topologies)
+    @testset "reactant_advection_compilation - $scheme_label" begin
         Δt = 0.02
 
         @testset "$label" for (label, topo, nd) in topologies
@@ -100,9 +95,10 @@ function run_weno_tests(scheme_label, scheme)
 
             grid = make_grid(topo, nd)
 
+            model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), model_kwargs...)
+
             # ── Build ──
             @testset "Build" begin
-                model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), advection=scheme)
                 @test model isa AtmosphereModel
                 @test model.dynamics isa CompressibleDynamics
 
@@ -111,9 +107,6 @@ function run_weno_tests(scheme_label, scheme)
                 @test all(isfinite, T)
                 @test all(T .> 0)
             end
-
-            # Reconstruct for backward + FD phases
-            model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), advection=scheme)
 
             θ_init, dθ_init = make_init_fields(grid)
             Ns = 1
@@ -138,7 +131,7 @@ function run_weno_tests(scheme_label, scheme)
             # convergence is not an artifact of a particular ε.
             @testset "FD validation" begin
                 grid_fd = make_grid(topo, nd; arch=default_arch)
-                make_fd_model() = AtmosphereModel(grid_fd; dynamics=CompressibleDynamics(), advection=scheme)
+                make_fd_model() = AtmosphereModel(grid_fd; dynamics=CompressibleDynamics(), model_kwargs...)
 
                 θ₀_fd = CenterField(grid_fd); set!(θ₀_fd, (args...) -> 300.0)
                 J₀ = loss(make_fd_model(), θ₀_fd, Δt, Ns)
