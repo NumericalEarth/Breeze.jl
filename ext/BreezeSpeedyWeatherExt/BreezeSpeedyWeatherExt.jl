@@ -119,5 +119,6 @@ include("end_of_step/batched_water_fill.jl")
 include("steppers/exponential_multirate_infinitesimal_step.jl")
 include("steppers/batched_exponential_stage.jl")
 include("steppers/sisl_time_stepping.jl")
+include("steppers/batched_sisl.jl")
 
 end # module

@@ -313,14 +313,20 @@ function _sllnps_residual(Nps, u, v, pˢ, model, op, c, p̄, pᵗ, Tbar)
     Gs = op.grid_scratch; R = Breeze.Thermodynamics.dry_air_gas_constant(model.thermodynamic_constants)
     Φs = vec(surface(model.dynamics.surface_geopotential))
     s′ = log_surface(vec(surface(pˢ)), vec(p̄), pᵗ) .+ vec(p̄) .* Φs ./ (R * Tbar)
-    grid_data(Gs.work) .= reshape(s′, :, 1)                       # replicated over the levels; gradient of level 1
-    grid_gradient!(c.gx, c.gy, Gs.work, op)
+    T = sisl_batched_transform(model)
+    if isnothing(T)
+        grid_data(Gs.work) .= reshape(s′, :, 1)                   # replicated over the levels; gradient of level 1
+        grid_gradient!(c.gx, c.gy, Gs.work, op)
+        ∂ₓs, ∂ᵧs = view(grid_data(c.gx), :, 1), view(grid_data(c.gy), :, 1)
+    else
+        ∂ₓs, ∂ᵧs = sisl_batched_surface_gradient(s′, T, model.grid.architecture)   # one column (batched_sisl.jl)
+    end
     # the residual must remove the advection by the SAME wind as the trajectory (the lowest level's departure points):
     # :bottom (default) uses the lowest-level wind; :mean, the original, uses v̄ = ΣΔB v, which leaves (v_bottom − v̄)·∇s′
     # double-counted (advected along v_bottom AND removed as v̄), a bias in the pS equation (JW: 17 hPa too deep at d10)
     ūx, ūy = SISL_SL_LNPS_WIND[] === :mean ? (columns(u) * c.ΔB, columns(v) * c.ΔB) :
                                             (view(columns(u), :, 1), view(columns(v), :, 1))
-    return vec(surface(Nps)) .+ vec(ūx) .* view(grid_data(c.gx), :, 1) .+ vec(ūy) .* view(grid_data(c.gy), :, 1), s′
+    return vec(surface(Nps)) .+ vec(ūx) .* ∂ₓs .+ vec(ūy) .* ∂ᵧs, s′
 end
 function sisl_sl_lnps!(pˢ, xⁿ, x⁻, Lx, N, N⁻, c₁, h, p̄, pᵗ, model, buffers, geometry, interpolation; first = false, commit = true)
     op = sisl_operator(model); c = _sllnps_cache(model, pᵗ); Tbar = SISL_SL_LNPS_TBAR[]
@@ -491,7 +497,7 @@ function sisl_gravity_wave_operator(ts, model, Δt)
                                        modal, frozen, spectral,
                                        NamedTuple{(:x₀, :y₀, :fG, :f, :hG, :h, :Σβx, :Σβy, :X)}(Tuple(modal_array() for _ in 1:9)),
                                        device(zeros(FT, N, Nz + 1)), buoyancy_tangent(model),
-                                       nothing)   # batched: SISL steps field by field (the batched transform is not supported)
+                                       sisl_batched_matrices(model, E, E⁻¹, V, FT, device))   # real modal matrices of the batched passes (batched_sisl.jl)
 end
 
 # Built at the first step, rebuilt when Δt changes (decision 39 amendment: lazy, as MIS's fast operator)
@@ -581,6 +587,12 @@ mapped back to the fields by MIS's `add_spectral_corrections!` (S.c = layer δδ
 function sisl_semi_implicit_correction!(x, y, fast, op, model, Δt, β, ρχ_name)
     S = op.spectral_scratch
     m = fast.modal[1]
+    T = sisl_batched_transform(model)
+    if !isnothing(T) && !isnothing(fast.batched) && !(SISL_DENSE_SI[] || !isempty(SISL_TOP_EPS[]))
+        FT = real(eltype(m.gδ))
+        b = isempty(SISL_EPS_ELL[]) ? convert(FT, β * Δt) : scale_dependent_beta(fast, op, Δt, β, FT)
+        return sisl_batched_pass!(x, y, fast, op, model, T, ρχ_name, b, nothing)
+    end
     modal_tendencies!(fast, op, model, y, 1, ρχ_name)        # m.gδ = δ̂_y, m.gP = P̂_y (increments)
     if SISL_DENSE_SI[] || !isempty(SISL_TOP_EPS[])
         sisl_dense_correction!(fast, op, model, Δt, β)
@@ -955,6 +967,12 @@ function linear_tendency!(Lx, e, fast, op, model, ρχ_name, F = 1, m = nothing,
     S = op.spectral_scratch
     md = fast.modal[1]   # modal scratch (`m` is the layer mass argument)
     for f in Lx; fill!(parent(f), 0); end
+    T = sisl_batched_transform(model)
+    if !isnothing(T) && !isnothing(fast.batched)
+        sisl_batched_pass!(Lx, e, fast, op, model, T, ρχ_name, nothing, _LT_SCALE[])
+        from_operator_units!(Lx, model, ρχ_name, F, m, θ_ref)
+        return Lx
+    end
     modal_tendencies!(fast, op, model, e, 1, ρχ_name)
     md.x .= fast.c_l .* md.gP
     if _LT_SCALE[] !== nothing        # explicit weight (1 − β_ℓ)/(1 − β) per degree (consistent ε(ℓ) off-centring)
