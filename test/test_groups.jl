@@ -46,7 +46,7 @@ const TEST_GROUPS = Dict(
         "terrain_following_latlon",
         "unit_tests",
         "utils",
-        "yin_yang_atmosphere_model",
+        "yin_yang",
     ],
     "2" => [
         "acoustic_substepping_components",
@@ -85,8 +85,6 @@ const TEST_GROUPS = Dict(
         "terrain_following_split_explicit",
         "tke_closure",
         "tke_physics",
-        "yin_yang_seam_fluxes",
-        "yin_yang_tke_closure",
     ],
     "3" => [
         "acoustic_substepping_open_boundaries",
@@ -140,7 +138,6 @@ const TEST_GROUPS = Dict(
         "turbulence_closures",
         "vertical_diffusion",
         "wall_fluxes",
-        "yin_yang_conservation",
     ],
 )
 
