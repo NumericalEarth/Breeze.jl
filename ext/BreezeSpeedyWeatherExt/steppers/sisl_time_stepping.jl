@@ -791,12 +791,18 @@ function sisl_water_totals(model)
     m = ΔA .+ ΔB .* ps
     ρ = columns(model.dynamics.density)
     names = [n for n in keys(prognostic_fields(model)) if occursin("q", string(n))]
-    W = zeros(Float64, 1, 1) |> x -> on_architecture(arch, x)
+    W = nothing
     for n in names
-        W .+= sum(Float64.(area .* sum(columns(prognostic_fields(model)[n]) ./ ρ .* m, dims = 2)); dims = 1)
+        # the map is fused into the 49-long column reduction (one block per column whatever the occupancy: same tree, bitwise)
+        s = sum(lazy_broadcast(*, lazy_broadcast(/, columns(prognostic_fields(model)[n]), ρ), m); dims = 2)
+        Wₙ = sum(Float64.(area .* s); dims = 1)   # long reduction: its launch shape follows the kernel's occupancy, so kept materialised
+        # a sum of non-negative masses is never −0, so starting from the first sum equals 0 + it
+        W === nothing ? (W = Wₙ) : (W .+= Wₙ)
     end
+    W === nothing && (W = zeros(Float64, 1, 1) |> x -> on_architecture(arch, x))
     return W
 end
+lazy_broadcast(f, args...) = Broadcast.instantiate(Broadcast.broadcasted(f, args...))
 function sisl_final_water_fix!(model)
     SISL_FINAL_WATER_FIXER[] || return nothing
     Wo = model.timestepper.workspace[].water[]; isnothing(Wo) && return nothing
@@ -873,7 +879,7 @@ end
 
 # e = x − x_ref (u, v about rest; ρχ about its level means; pˢ about its mean), in `e`'s storage
 function deviation_from_reference!(e, x, fast, ρχ_ref, ρχ_name, F = 1, pᵗ = 0)
-    for (name, f) in pairs(x); parent(e[name]) .= parent(f); end
+    fused_parent_map!(identity, map(name -> parent(e[name]), keys(x)), map(parent, values(x)))   # one launch for all fields
     columns(e[ρχ_name]) .*= F
     columns(e[ρχ_name]) .-= ρχ_ref   # kept as two passes: fused, the intermediate x·F is not rounded to the field type (not bitwise)
     if SISL_LOG_PS[]
@@ -1093,6 +1099,28 @@ function sisl_mark!(model, label)
     return nothing
 end
 
+# dᵢ .= f.(aᵢ, bᵢ, ...) for every array i of the tuples in ONE launch (linear index over the longest array; the per-element
+# arithmetic is that of the per-array broadcasts, so the result is bitwise the same). The arrays of one index i share a size.
+@kernel function _fused_parent_map!(f, dsts, srcs)
+    n = @index(Global, Linear)
+    fused_parent_map_at!(n, f, dsts, srcs)
+end
+@inline fused_parent_map_at!(n, f, ::Tuple{}, srcs) = nothing
+@inline function fused_parent_map_at!(n, f, dsts, srcs)
+    d = first(dsts)
+    @inbounds if n <= length(d)
+        d[n] = f(map(s -> first(s)[n], srcs)...)
+    end
+    return fused_parent_map_at!(n, f, Base.tail(dsts), map(Base.tail, srcs))
+end
+function fused_parent_map!(f, dsts::Tuple, srcs::Tuple...)
+    isempty(dsts) && return nothing
+    for s in srcs, (d, a) in zip(dsts, s); size(d) == size(a) || throw(DimensionMismatch("fused_parent_map!: $(size(d)) vs $(size(a))")); end
+    backend = get_backend(first(dsts))
+    _fused_parent_map!(backend, 256)(f, dsts, srcs; ndrange = maximum(length, dsts))
+    return nothing
+end
+
 function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; callbacks = [])
     _SL_LID_ACTIVE[] = sl_lid_active(SL_LID_EXTRAP[], model.grid)
     sisl_mark!(model, "")
@@ -1142,7 +1170,7 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
     # Nⁿ = Gⁿ − L xⁿ
     deviation_from_reference!(e, xⁿ, fast, ρχ_ref, ρχ_name, F, pᵗ)
     linear_tendency!(Lx, e, fast, op, model, ρχ_name, F, m, θ_ref)
-    for (n, G, L) in zip(N, Gⁿ, Lx); parent(n) .= parent(G) .- parent(L); end
+    fused_parent_map!(-, map(parent, Tuple(N)), map(parent, Tuple(Gⁿ)), map(parent, Tuple(Lx)))   # Nⁿ = Gⁿ − L xⁿ, one launch
     # test (2026-12-10, rain instability): no SETTLS extrapolation of the ρχ remainder (it holds the latent heating of the
     # microphysics, whose water sources are added forward): ½Δt N at departure and at arrival instead of 2Nⁿ − Nⁿ⁻¹
     SISL_THETA_NO_EXTRAP[] && (parent(N⁻[ρχ_name]) .= parent(N[ρχ_name]))
