@@ -324,6 +324,11 @@ function _sllnps_residual(Nps, u, v, pˢ, model, op, c, p̄, pᵗ, Tbar)
                                             (view(columns(u), :, 1), view(columns(v), :, 1))
     return vec(surface(Nps)) .+ vec(ūx) .* ∂ₓs .+ vec(ūy) .* ∂ᵧs, s′
 end
+# Work arrays of the interpolations, kept per buffer set and shape (they were allocated every step). The ones are never
+# written: they are the unit pˢ pair of an interpolation without the fixer.
+const SISL_SCRATCH = IdDict{Any, Any}()
+sisl_scratch(b, key, dims...) = get!(() -> similar(b.u, dims...), SISL_SCRATCH, (b, key, dims))
+sisl_ones(b) = get!(() -> fill!(similar(b.pˢ), 1), SISL_SCRATCH, (b, :ones))
 function sisl_sl_lnps!(pˢ, xⁿ, x⁻, Lx, N, N⁻, c₁, h, p̄, pᵗ, model, buffers, geometry, interpolation; first = false, commit = true)
     op = model.dynamics.discretization; c = _sllnps_cache(model, pᵗ); Tbar = SISL_SL_LNPS_TBAR[]
     R = Breeze.Thermodynamics.dry_air_gas_constant(model.thermodynamic_constants)
@@ -334,10 +339,11 @@ function sisl_sl_lnps!(pˢ, xⁿ, x⁻, Lx, N, N⁻, c₁, h, p̄, pᵗ, model, 
     N⁻′ = (first || Nprev === nothing || length(Nprev) != length(N′)) ? copy(N′) : Nprev
     F = s′ .+ c₁ .* vec(surface(Lx.pˢ)) .+ 2h .* N′ .- h .* N⁻′    # the departure value (as departure_value!)
     np = geometry.npoints; Nz = geometry.Nz
-    X = similar(buffers.u, np, Nz, 1); Xd = similar(X)
+    X = sisl_scratch(buffers, :lnps_X, np, Nz, 1); Xd = sisl_scratch(buffers, :lnps_Xd, np, Nz, 1)
     X .= reshape(F, np, 1, 1)                                     # the 2-D field on every level; the bottom level's departure points
-    ones_ = similar(buffers.pˢ); fill!(ones_, 1)
-    semi_lagrangian_interpolate!(Xd, X, buffers.workspace, geometry, interpolation, ones_, ones_; limiter = false, fixer = false)
+    ones_ = sisl_ones(buffers)
+    # only the lowest level's departure points (kernel level Nz): the stencil reads the levels above, the rest was discarded
+    semi_lagrangian_interpolate!(Xd, X, buffers.workspace, geometry, interpolation, ones_, ones_; limiter = false, fixer = false, levels = Nz:Nz)
     Fd = view(Xd, :, Nz, 1)                                       # kernel layout: top first, so Nz is the lowest level
     Φs = vec(surface(model.dynamics.surface_geopotential))
     s_new = Fd .+ h .* N′ .- vec(p̄) .* Φs ./ (R * Tbar)
@@ -428,7 +434,7 @@ conserves Σ area dσ pˢ q with `pˢ_old` at departure and `pˢ_new` at arrival
 function sisl_interpolate_scalars!(fields, b, geometry, interpolation, pˢ_old, pˢ_new; limiter = true, fixer = true)
     N = geometry.npoints; Nz = geometry.Nz; n = length(fields)
     FT = eltype(b.u)
-    q = similar(b.u, N, Nz, n); qn = similar(q)
+    q = sisl_scratch(b, :scalars_q, N, Nz, n); qn = sisl_scratch(b, :scalars_qn, N, Nz, n)
     for (t, f) in enumerate(fields)
         pack_levels!(view(q, :, :, t), f)
     end
@@ -558,9 +564,9 @@ function sisl_interpolate_velocity!(u, v, b, geometry, interpolation, Ω, Δt)
     be = get_backend(b.u)
     np = geometry.npoints; Nz = geometry.Nz; FT = eltype(b.u)
     pack_levels!(b.u, u); pack_levels!(b.v, v)
-    X = similar(b.u, np, Nz, 3); Xd = similar(X)
+    X = sisl_scratch(b, :velocity_X, np, Nz, 3); Xd = sisl_scratch(b, :velocity_Xd, np, Nz, 3)
     _velocity_to_cartesian!(be, 256)(X, b.u, b.v, geometry.lon, geometry.lat, np, Nz; ndrange = np * Nz)
-    ones_ = similar(b.pˢ); fill!(ones_, 1)
+    ones_ = sisl_ones(b)
     semi_lagrangian_interpolate!(Xd, X, b.workspace, geometry, interpolation, ones_, ones_; limiter = false, fixer = false)
     _velocity_at_arrival!(be, 256)(b.u, b.v, Xd, b.workspace.θd, b.workspace.λd, geometry.lon, geometry.lat, FT(Ω), FT(Δt), np, Nz;
                                     ndrange = np * Nz)

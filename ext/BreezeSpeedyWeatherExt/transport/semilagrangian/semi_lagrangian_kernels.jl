@@ -241,8 +241,8 @@ const WG = 256
 # curved profile (the SISL lid cooling, MIS flat). With SL_VERTICAL_EDGE_LINEAR the vertical is LINEAR wherever the 4-point
 # stencil is not centred, and a departure point beyond the outer full levels takes the outer value (no extrapolation).
 const SL_VERTICAL_EDGE_LINEAR = Ref(true)
-@kernel inbounds = true function _interp!(qout, β, q, θd, λd, sd, g, ntr, scheme, limiter, edge, lid, surf)   # dispatch on the scheme type (review #11), resolved at compile time
-    I = @index(Global, Linear)
+@kernel inbounds = true function _interp!(qout, β, q, θd, λd, sd, g, ntr, scheme, limiter, edge, lid, surf, I₀)   # dispatch on the scheme type (review #11), resolved at compile time
+    I = @index(Global, Linear) + I₀   # I₀: the first point − 1 (a level range of the departure points; 0 for all of them)
     N = g.npoints * g.Nz
     np = g.npoints
     nlat = g.nlat; Nz = g.Nz
@@ -367,14 +367,20 @@ end
 end
 
 
-function semi_lagrangian_interpolate!(qout, q, ws, g, scheme::AbstractSemiLagrangianInterpolation, psold, psnew; limiter = true, fixer = true)
+# `levels` (kernel layout, top first): interpolate only the departure points of these levels (the stencil still reads every
+# level of q). Only without the fixer, whose sums cover the whole column.
+function semi_lagrangian_interpolate!(qout, q, ws, g, scheme::AbstractSemiLagrangianInterpolation, psold, psnew; limiter = true, fixer = true,
+                                      levels = 1:g.Nz)
     be = get_backend(q)
     ntr = size(q, 3)
     # the kernels index the workspace with @inbounds: a workspace sized for fewer tracers would be written out of bounds
     size(ws.β, 3) >= ntr && size(ws.colsums, 2) >= 4ntr ||
         throw(ArgumentError("semi_lagrangian_interpolate!: workspace holds $(size(ws.β, 3)) tracers, interpolating $ntr"))
     N = g.npoints * g.Nz
-    _interp!(be, WG)(qout, ws.β, q, ws.θd, ws.λd, ws.sd, g, ntr, scheme, limiter, SL_VERTICAL_EDGE_LINEAR[], _SL_LID_ACTIVE[], SL_SURF_EXTRAP[]; ndrange = cld(N, WG) * WG)
+    fixer && levels != 1:g.Nz && throw(ArgumentError("semi_lagrangian_interpolate!: a level range needs fixer = false"))
+    I₀ = (first(levels) - 1) * g.npoints; Nᵢ = length(levels) * g.npoints
+    _interp!(be, WG)(qout, ws.β, q, ws.θd, ws.λd, ws.sd, g, ntr, scheme, limiter, SL_VERTICAL_EDGE_LINEAR[], _SL_LID_ACTIVE[], SL_SURF_EXTRAP[], I₀;
+                     ndrange = cld(Nᵢ, WG) * WG)
     if fixer
         _fixer_terms!(be, 256)(ws.colsums, qout, ws.β, q, psold, psnew, g, ntr; ndrange = g.npoints)
         sum!(view(ws.sums, 1:1, 1:4ntr), view(ws.colsums, :, 1:4ntr))   # sums is (1, 4 ntr_max); _fix! reads it linearly
