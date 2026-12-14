@@ -15,13 +15,13 @@ are most likely affected. Use this mapping:
 
 | Changed area | Test files to run first |
 |---|---|
-| `src/AtmosphereModels/` | `atmosphere_model_construction`, `set_atmosphere_model`, `dynamics` |
+| `src/AtmosphereModels/` | `atmosphere_model_construction`, `dynamics` |
 | `src/AtmosphereModels/atmosphere_model.jl` | `atmosphere_model_construction` |
-| `src/AtmosphereModels/update_*.jl` | `dynamics`, `set_atmosphere_model` |
+| `src/AtmosphereModels/update_*.jl` | `dynamics`, `atmosphere_model_construction` |
 | `src/AtmosphereModels/microphysics_interface.jl` | `cloud_microphysics_1M`, `cloud_microphysics_2M`, `saturation_adjustment` |
 | `src/AnelasticEquations/` | `anelastic_pressure_solver_analytic`, `anelastic_pressure_solver_nonhydrostatic`, `dynamics` |
 | `src/CompressibleEquations/` | `acoustic_substepping_components`, `acoustic_substepping_open_boundaries`, `acoustic_substepping_stability`, `dynamics`, `distributed/mpi_cases_x`, `distributed/mpi_cases_xy` |
-| `src/StaticEnergyFormulations/`, `src/PotentialTemperatureFormulations/` | `dynamics`, `set_atmosphere_model`, `moist_state_conversion` |
+| `src/StaticEnergyFormulations/`, `src/PotentialTemperatureFormulations/` | `dynamics`, `atmosphere_model_construction`, `moist_state_conversion` |
 | `src/Thermodynamics/` | `saturation_adjustment`, `unit_tests`, `reference_states` |
 | `src/Solvers.jl` | `solvers`, `saturation_adjustment` |
 | `src/TurbulenceClosures/` | `turbulence_closures`, `vertical_diffusion`, `tke_closure`, `tke_physics` |
