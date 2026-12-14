@@ -8,12 +8,16 @@ using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, recon
                                  compute_flux_bc_tendencies!, step_lagrangian_particles!
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 using Oceananigans.Utils: time_difference_in_seconds
-using Breeze.AtmosphereModels: AtmosphereModels, compute_pressure_correction!, make_pressure_correction!,
+using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, compute_pressure_correction!, make_pressure_correction!,
                                compute_closure_tendencies!, microphysics_model_update!,
                                update_state_between_radiation_solves!
 using Breeze.Microphysics: Microphysics, DCMIP2016KesslerMicrophysics
-using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, CompressibleAcousticModel,
-                           store_initial_state!, ssp_rk3_substep!
+using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, AcousticRungeKutta3, CompressibleAcousticModel,
+                           store_initial_state!, ssp_rk3_substep!, acoustic_rk3_substep!,
+                           cache_transport_velocity!
+using Breeze.CompressibleEquations: CompressibleEquations, CompressibleDynamics, AcousticSubstepper,
+                                    ProportionalSubsteps, freeze_linearization_state!
+using Breeze.RoundingTreatments: RoundToNearest
 
 const ReactantSSPRungeKutta3Model = AtmosphereModel{<:Any, <:Any, <:ReactantState, <:SSPRungeKutta3}
 
@@ -104,12 +108,107 @@ function OceananigansTimeSteppers.time_step!(model::ReactantSSPRungeKutta3Model,
     return nothing
 end
 
+#####
+##### Wicker–Skamarock acoustic RK3 stages as one traced loop
+#####
+
+# Round-to-nearest only: with another treatment the third stage alone takes `ts.rounding`, whose
+# type differs from the first two stages'.
+const ReactantAcousticRungeKutta3Model =
+    AtmosphereModel{<:CompressibleDynamics, <:Any, <:ReactantState,
+                    <:AcousticRungeKutta3{<:Any, <:Any, <:Any, <:Any, <:Any, <:RoundToNearest}}
+
+# The three stages of `time_step!(::CompressibleAcousticModel, Δt)`, traced once as one loop body
+# as for SSP RK3 above. The stage fraction β and so the stage's acoustic substep count are traced.
+#
+# The clock's stage is untraced, so code inside a stage that reads `clock.stage` sees the value it
+# had when the body was traced, for all three stages: the adaptive-implicit split time step
+# (`adaptive_advection_timestep`), `StageStart` (P3 and CloudMicrophysics tendencies), the
+# rounding key and the radiation schedule (handled as for SSP RK3). Configurations that use none
+# of them step as the unrolled method does.
+# TODO: trace the stage (or pass the traced loop index down) before using this for those.
+function OceananigansTimeSteppers.time_step!(model::ReactantAcousticRungeKutta3Model, Δt; callbacks=[])
+    maybe_prepare_first_time_step!(model, Δt, callbacks)
+
+    ts = model.timestepper
+    β₁ = ts.β₁
+    β₂ = ts.β₂
+    β₃ = ts.β₃
+    tⁿ⁺¹ = next_time(model.clock, Δt)
+
+    store_initial_state!(model)
+    freeze_linearization_state!(ts.substepper, model)
+
+    @trace mincut=true checkpointing=false track_numbers=false for stage in 1:3
+        β = ifelse(stage == 1, β₁, ifelse(stage == 2, β₂, β₃))
+        acoustic_rk3_substep!(model, Δt, β, RoundToNearest(), callbacks)
+
+        # Stages 1 and 2 tick to the next stage's abscissa; stage 3 lands on tⁿ⁺¹ exactly.
+        final_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
+        stage_Δt = ifelse(stage == 1, β₁ * Δt, ifelse(stage == 2, (β₂ - β₁) * Δt, final_Δt))
+        tick_stage!(model.clock, stage_Δt)
+
+        update_radiation_fluxes! = (rtm, model) -> update_radiation_after_stage!(rtm, model, stage)
+        AtmosphereModels.update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
+                                                  compute_tendencies = true)
+        cache_transport_velocity!(model)
+    end
+
+    # The bookkeeping of the three-argument `tick_stage!` in `complete_acoustic_time_step!`;
+    # `+ zero(Δt)` as for SSP RK3 above.
+    model.clock.iteration += 1
+    model.clock.stage = 1
+    model.clock.last_Δt = Δt + zero(Δt)
+
+    # The rest of `complete_acoustic_time_step!`, after the last stage's `update_state!` (which
+    # the unrolled step runs after `step_closure_prognostics!`, and skips the tendencies of for
+    # schemes that refresh the state in `microphysics_model_update!`).
+    step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
+    microphysics_model_update!(model.microphysics, model)
+    cache_transport_velocity!(model)
+    step_lagrangian_particles!(model, Δt)
+
+    return nothing
+end
+
+# In the traced stage loop the stage's acoustic substep count Nτ is traced, and reverse mode cannot
+# cache a loop with a traced trip count ("must be statically shaped tensor"). With a fixed number
+# of substeps N and `ProportionalSubsteps` (Nτ = ⌈β N⌉ ≤ N), loop N times and skip substeps past Nτ.
+# The forward work is unchanged; the reverse cache holds N substeps per stage rather than Nτ.
+const FixedProportionalSubstepper = AcousticSubstepper{<:Integer}
+
+function CompressibleEquations.acoustic_substep_loop!(Nτ::TracedRNumber{<:Integer}, model,
+                                                      substepper::FixedProportionalSubstepper,
+                                                      stage, advection)
+    substepper.substep_distribution isa ProportionalSubsteps ||
+        return @invoke CompressibleEquations.acoustic_substep_loop!(Nτ::Any, model, substepper::Any, stage, advection)
+    N = substepper.substeps
+    @trace mincut=true track_numbers=false for n in 1:N
+        @trace track_numbers=false if n <= Nτ
+            CompressibleEquations.acoustic_substep!(model, substepper, stage, advection, n)
+        end
+    end
+    CompressibleEquations.finish_horizontal_momentum_perturbations!(model, substepper, stage)
+    return nothing
+end
+
 # The scheduled radiation solve of the first-stage `update_state!` (see `update_radiation!`),
 # under a traced conditional on the traced stage. The clock's stage is untraced and reads 2 while
 # the loop body is traced, so `radiation_update_due` sees the first-stage clock.
 update_radiation_after_stage!(::Nothing, model, stage) = nothing
 
-function update_radiation_after_stage!(rtm, model, stage)
+# Other radiation (NumericalEarth's `CoupledRadiation`, say) keeps the unrolled step's calls:
+# `update_radiation!` after the first stage and `update_radiation_between_solves!` after the others.
+function update_radiation_after_stage!(radiation, model, stage)
+    @trace track_numbers=false if stage == 1
+        AtmosphereModels.update_radiation!(radiation, model)
+    else
+        AtmosphereModels.update_radiation_between_solves!(radiation, model)
+    end
+    return nothing
+end
+
+function update_radiation_after_stage!(rtm::RadiativeTransferModel, model, stage)
     due = AtmosphereModels.radiation_update_due(rtm.schedule, model.clock, model) |
           !AtmosphereModels.radiation_cache_is_valid(rtm)
     AtmosphereModels.conditionally_update_radiation!((stage == 1) & due, rtm, model)
