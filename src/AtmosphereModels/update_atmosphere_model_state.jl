@@ -570,7 +570,7 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
 
 # Build the moisture, microphysical and tracer tendencies into `Gⁿ` with `kernel`, then add the
 # microphysical sources. The tracers hold their specific values here, as in `update_state!`.
-function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
+function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel::K) where K   # K: specialise on the kernel
     grid = model.grid
     arch = grid.architecture
     common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
@@ -597,21 +597,8 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
 
     # Pass specific (per-mass) fields for scalar advection: div_ρUc computes ∇·(ρ₀uq),
     # so passing density-weighted ρ₀q would double-count ρ₀.
-    scalars = specific_scalar_fields(model)
-    for (i, name) in enumerate(keys(scalars))
-        ρc = scalars[name]
-
-        scalar_args = (
-            ρc,
-            Val(i + 2),
-            Val(name),
-            model.forcing[name],
-            model.advection[name],
-            common_args...)
-
-        Gρc = getproperty(model.timestepper.Gⁿ, name)
-        launch_scalar_tendency!(kernel, arch, grid, name, Gρc, scalar_args)
-    end
+    # Unrolled over the (heterogeneous) scalars, so the argument tuples are inferred and not boxed on the host every call.
+    launch_scalar_tendencies!(kernel, arch, grid, model, common_args, specific_scalar_fields(model), Val(3))
 
     #####
     ##### Fused microphysics tendencies (no-op by default; schemes opt in)
@@ -620,6 +607,27 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
     compute_microphysical_tendencies!(model)
 
     return nothing
+end
+
+# The tendency of each scalar of `scalars` in order, the `i`-th (from 3: 1 and 2 are ρχ and the moisture) first.
+@inline launch_scalar_tendencies!(kernel, arch, grid, model, common_args, ::NamedTuple{()}, ::Val{i}) where i = nothing
+
+@inline function launch_scalar_tendencies!(kernel::K, arch, grid, model, common_args,
+                                           scalars::NamedTuple{names}, ::Val{i}) where {K, names, i}
+    name = first(names)
+    scalar_args = (
+        scalars[name],
+        Val(i),
+        Val(name),
+        model.forcing[name],
+        model.advection[name],
+        common_args...)
+
+    Gρc = getproperty(model.timestepper.Gⁿ, name)
+    launch_scalar_tendency!(kernel, arch, grid, name, Gρc, scalar_args)
+
+    rest = NamedTuple{Base.tail(names)}(scalars)
+    return launch_scalar_tendencies!(kernel, arch, grid, model, common_args, rest, Val(i + 1))
 end
 
 # See dynamics_kernel_functions.jl
