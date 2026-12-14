@@ -92,15 +92,26 @@ compared_fields(model) = Oceananigans.prognostic_fields(model)
     @test_throws ArgumentError AtmosphereModel(terrain_grid(arch); dynamics=terrain_dynamics(), advection=WENO(order=9))
 end
 
+# Bottom momentum fluxes that vary in x and y, so each seam face carries its own flux. The face past
+# the interior on a seam is computed locally, so its flux boundary conditions must be added there too.
+ρu_flux(x, y, t) = -(1 + sin(2π * x / Lx) * cos(2π * y / Ly) / 2) / 2
+ρv_flux(x, y, t) = -(1 + cos(2π * x / Lx) * sin(2π * y / Ly) / 2) / 4
+momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρu_flux)),
+                         ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
+
 closures = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure())
+
+# The case without a closure also carries the bottom momentum fluxes.
+seam_boundary_conditions(closure) = isnothing(closure) ? momentum_flux_bcs() : NamedTuple()
 
 for closure in closures
     @testset "Terrain seams on Distributed($(partition_name)) with $(nameof(typeof(closure))) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
         arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
-        model = terrain_simulation(arch, closure)
+        boundary_conditions = seam_boundary_conditions(closure)
+        model = terrain_simulation(arch, closure; boundary_conditions)
         @test model.clock.iteration == 3
 
-        serial_model = rank == 0 ? terrain_simulation(CPU(), closure) : nothing
+        serial_model = rank == 0 ? terrain_simulation(CPU(), closure; boundary_conditions) : nothing
 
         distributed_fields = compared_fields(model)
         for name in keys(distributed_fields)
@@ -113,32 +124,6 @@ for closure in closures
                 @info "$(name): max difference $(maximum(abs, distributed_data .- serial_data))"
                 @test distributed_data ≈ serial_data rtol=rtol
             end
-        end
-    end
-end
-
-# Bottom momentum fluxes that vary in x and y, so each seam face carries its own flux. The face past
-# the interior on a seam is computed locally, so its flux boundary conditions must be added there too.
-ρu_flux(x, y, t) = -(1 + sin(2π * x / Lx) * cos(2π * y / Ly) / 2) / 2
-ρv_flux(x, y, t) = -(1 + cos(2π * x / Lx) * sin(2π * y / Ly) / 2) / 4
-momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρu_flux)),
-                         ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
-
-@testset "Terrain seams with bottom momentum fluxes on Distributed($(partition_name)) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
-    arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
-    model = terrain_simulation(arch, nothing; boundary_conditions=momentum_flux_bcs())
-    serial_model = rank == 0 ? terrain_simulation(CPU(), nothing; boundary_conditions=momentum_flux_bcs()) : nothing
-
-    distributed_fields = compared_fields(model)
-    for name in keys(distributed_fields)
-        global_field = reconstruct_global_field(distributed_fields[name])
-
-        if rank == 0
-            distributed_data = Array(interior(global_field))
-            serial_data = Array(interior(compared_fields(serial_model)[name]))
-            @test !any(isnan, distributed_data)
-            @info "$(name) with bottom momentum fluxes: max difference $(maximum(abs, distributed_data .- serial_data))"
-            @test distributed_data ≈ serial_data rtol=rtol
         end
     end
 end

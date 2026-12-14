@@ -19,7 +19,9 @@ function run_mpi_worker(worker, nranks, partition)
 end
 
 # Launch `worker` once per `(nranks, partition)` and check that it succeeds and prints `marker`.
-function test_mpi_worker(worker, marker; configurations = ((2, "x"), (2, "y"), (4, "xy")))
+# Every launch compiles the whole model afresh on every rank. The partition in x has a direction
+# that is not partitioned, and the one in x and y has the seams of a partition in y too.
+function test_mpi_worker(worker, marker; configurations = ((2, "x"), (4, "xy")))
     for (nranks, partition) in configurations
         @testset "Partition($(partition)) on $(nranks) ranks" begin
             if CUDA.functional() && length(CUDA.devices()) < nranks

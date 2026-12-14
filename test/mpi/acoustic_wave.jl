@@ -90,7 +90,9 @@ function acoustic_wave_simulation(arch, time_discretization; stop_iteration=10)
     return model
 end
 
-for time_discretization in (ExplicitTimeStepping(), SplitExplicitTimeDiscretization())
+# Explicit time stepping, which no other distributed test steps; the split-explicit core is compared
+# with the serial one in `tracer_transport.jl`, `terrain_seams.jl` and `open_boundary_seams.jl`.
+for time_discretization in (ExplicitTimeStepping(),)
     @testset "Acoustic wave on Distributed($(partition_name)) with $(nameof(typeof(time_discretization))) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
         arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
         model = acoustic_wave_simulation(arch, time_discretization; stop_iteration=10)
