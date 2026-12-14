@@ -57,8 +57,9 @@ advection, closure, float type, time stepper, and boundary-condition and forcing
   compile and tests nothing that a test with real assertions on the same model would not
 - Before deleting or merging a test, find the test that covers its code path and its assertion,
   and leave a comment naming it. A regression test keeps its assertion: move it, do not drop it
-- `test/distributed/` drivers start fresh MPI processes that compile everything per launch: add a
-  case to an existing launch rather than a new launch
+- An MPI launch starts fresh processes that compile everything again, and the MPI tests run
+  serially, with the other test workers idle: add a distributed case to `test/mpi/all_cases.jl`
+  rather than a new driver
 
 ## Debugging
 
@@ -78,9 +79,12 @@ advection, closure, float type, time stepper, and boundary-condition and forcing
 
 Multi-rank tests use a driver/worker split, following Oceananigans.jl's `test/distributed`:
 
-- `test/distributed/<name>.jl` is a normal ParallelTestRunner test (a *driver*), run serially. It
-  launches `mpiexec -n N julia ... test/mpi/<name>.jl <args>` and checks the exit status and a
-  sentinel line.
-- `test/mpi/<name>.jl` is the *worker*, run in lockstep on every rank. `test/mpi/` is excluded from
-  autodiscovery in `test/runtests.jl`. Workers can be run stand-alone:
-  `mpiexec -n 4 julia --project=test test/mpi/acoustic_wave.jl xy`.
+- `test/distributed/mpi_cases.jl` is a normal ParallelTestRunner test (the *driver*), run serially.
+  It launches `mpiexec -n N julia ... test/mpi/all_cases.jl <partition>` once per partition, and
+  checks the exit status and the sentinel line of every case.
+- `test/mpi/<name>.jl` is a *case*, run in lockstep on every rank, in a module of its own so that
+  cases can share a process. `test/mpi/common.jl` sets up the communicator, the architecture and
+  the partition. `test/mpi/all_cases.jl` runs every case in one process, so that a launch compiles
+  what they share once; a new case goes in its list, and its marker in `distributed_case_markers` of
+  `test/mpi/run_mpi_worker.jl`. `test/mpi/` is excluded from autodiscovery in `test/runtests.jl`.
+  Cases can be run stand-alone: `mpiexec -n 4 julia --project=test test/mpi/acoustic_wave.jl xy`.

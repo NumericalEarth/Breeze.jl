@@ -1,5 +1,6 @@
 #####
-##### MPI worker script, launched on several ranks by `test/distributed/tracer_transport.jl`.
+##### MPI worker script, one of the cases that `all_cases.jl` runs in one process on several ranks
+##### (launched by `test/distributed/mpi_cases.jl`). It also runs on its own.
 #####
 ##### Transports two passive tracers, one with a uniform mass fraction and one with a bubble of it,
 ##### through a rising thermal with split-explicit `CompressibleDynamics` on a `Distributed` grid,
@@ -30,28 +31,20 @@
 ##### Uses one GPU per rank when CUDA is functional and there are at least as many devices as ranks.
 #####
 
+isdefined(Main, :DistributedTestSetup) || include(joinpath(@__DIR__, "common.jl"))
+
+module TracerTransport
+
+using ..DistributedTestSetup
 using MPI
-MPI.Init()
 
 using Breeze
 using Breeze.AtmosphereModels: total_density
 using Oceananigans
 using Oceananigans: prognostic_fields
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Oceananigans.DistributedComputations: Distributed, Partition, reconstruct_global_field
-using CUDA: CUDA
+using Oceananigans.DistributedComputations: Distributed, reconstruct_global_field
 using Test
-
-const comm = MPI.COMM_WORLD
-const rank = MPI.Comm_rank(comm)
-const nranks = MPI.Comm_size(comm)
-
-# Use one GPU per rank when there are enough of them; otherwise run on the CPU.
-const use_gpu = CUDA.functional() && length(CUDA.devices()) >= nranks
-if !use_gpu && CUDA.functional()
-    @warn "Not enough GPU devices available, falling back to CPU"
-end
-const child_architecture = use_gpu ? GPU() : CPU()
 
 # No operation of a step is reduced across ranks, so on the CPU the distributed and serial runs are
 # bitwise identical. Rounding differs between CPU and GPU, so GPU runs are compared with the serial
@@ -59,15 +52,6 @@ const child_architecture = use_gpu ? GPU() : CPU()
 const tolerance = use_gpu ? 1e-6 : 0
 
 relative_difference(distributed, serial) = maximum(abs, distributed .- serial) / maximum(abs, serial)
-
-const partition_name = isempty(ARGS) ? "xy" : ARGS[1]
-
-function partition_for(name, nranks)
-    name == "x"  && return Partition(nranks, 1)
-    name == "y"  && return Partition(1, nranks)
-    name == "xy" && return Partition(2, nranks ÷ 2)
-    error("Unknown partition $(repr(name))")
-end
 
 const c₀ = 1e-3 # tracer mass fraction
 
@@ -133,7 +117,7 @@ for (timestepper, timestepper_kwargs, cloudy, walls) in cases
     air = cloudy ? "cloudy, with an eddy viscosity" : "clear"
     sides = walls ? "walls in y" : "periodic in y"
     @testset "Tracer transport on Distributed($(partition_name)) with $(timestepper), $(timing) scalar tendencies, $(air), $(sides) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
-        arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
+        arch = distributed_architecture()
         model = tracer_transport_model(arch; timestepper, timestepper_kwargs, cloudy, walls)
         @test model.clock.iteration == 3
         @test model.grid.architecture isa Distributed
@@ -170,3 +154,5 @@ end
 
 MPI.Barrier(comm)
 rank == 0 && println("DISTRIBUTED_TRACER_TRANSPORT_OK")
+
+end # module
