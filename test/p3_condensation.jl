@@ -44,7 +44,7 @@ function quadrature_correlation(μ, σ; n = 200_001)
     return step(x) * (sum(f) - (first(f) + last(f)) / 2) - μ
 end
 
-@testset "Subgrid vapor excess correlation Γ [$FT]" for FT in (Float32, Float64)
+@testset "Subgrid vapor excess correlation Γ [$FT]" for FT in test_float_types()
     for μ in FT.((-3e-4, -1e-5, 0, 1e-5, 3e-4)), σ in FT.((1e-6, 1e-5, 1e-4, 5e-4))
         Γ = subgrid_vapor_excess_correlation(gaussian(μ, σ), μ)
         @test Γ isa FT
@@ -114,7 +114,7 @@ end
 
 using Breeze.Thermodynamics: temperature
 
-@testset "P3 SubgridCondensation rates [$FT]" for FT in (Float32, Float64)
+@testset "P3 SubgridCondensation rates [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     grid_mean = P3Microphysics(FT)
     p3 = P3Microphysics(FT; condensation = SubgridCondensation(PrescribedStatistics(zero(FT))))
@@ -150,7 +150,7 @@ using Breeze.Thermodynamics: temperature
     @test plume_rates.condensation > reference.condensation
 end
 
-@testset "SubgridCondensation relaxes cloud liquid to the distribution's condensate [$FT]" for FT in (Float32, Float64)
+@testset "SubgridCondensation relaxes cloud liquid to the distribution's condensate [$FT]" for FT in test_float_types()
     # Statistics of the total-water saturation excess s ~ N(s̄, σ²), cloud liquid shaped as λ s⁺ / ξˡ:
     # the exact cell-mean rate is ωˡ (1 - λ) ⟨s⁺⟩, zero at the equilibrium condensate (λ = 1)
     constants = ThermodynamicConstants(FT)
@@ -189,7 +189,7 @@ end
     end
 end
 
-@testset "Phase relaxation rate ωᶜ [$FT]" for FT in (Float32, Float64)
+@testset "Phase relaxation rate ωᶜ [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     @test phase_relaxation_rate(1, 1, 1, RectilinearGrid(CPU(), FT; size = 1, z = (0, 1), topology = (Flat, Flat, Bounded)),
                                 nothing, nothing, nothing, constants) === zero(FT)
@@ -237,7 +237,7 @@ end
     @test ω_ice.ωᶜ == ω_ice.ωˡ + ω_ice.ωⁱ
 end
 
-@testset "P3 SubgridCondensation in a column model [$FT]" for FT in (Float32, Float64)
+@testset "P3 SubgridCondensation in a column model [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch, FT; size = 16, z = (0, 1600), topology = (Flat, Flat, Bounded))
 

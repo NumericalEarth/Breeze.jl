@@ -48,11 +48,11 @@ advection, closure, float type, time stepper, and boundary-condition and forcing
   per assertion; put a boundary condition or forcing on several fields of one model rather than
   one model per field
 - Use `test_float_types()` (Float64, both under `BREEZE_TEST_FLOAT32=true`). Use
-  `all_float_types()` only when Float32 is the subject (a Float32-only bug, a tolerance in units of
-  `eps(FT)` that must hold in single precision), and say why in a comment. An existing test that
-  runs both is Float32-specific when it has a tolerance of its own for Float32, a tolerance in
-  units of `eps(FT)`, or a check that a result stays of type `FT`, which Float64 cannot fail: keep
-  both float types there
+  `all_float_types()` only for a test that catches a bug Float32 has and Float64 does not (an
+  overflow, an increment lost to rounding), and name the bug in a comment. Tolerances in units of
+  `eps(FT)` or of their own for Float32, and checks that a result is of type `FT`, only make a test
+  generic. Before switching an existing test that runs both, look for such a comment, and for such
+  a bug in the commit or issue that added the test
 - No smoke tests: a `time_step!` followed by `@test true`, or only by a finiteness check, adds a
   compile and tests nothing that a test with real assertions on the same model would not
 - Before deleting or merging a test, find the test that covers its code path and its assertion,

@@ -353,7 +353,7 @@ function time_averaged_momentum(model)
     return ū, v̄, ρu, ρv, ρᴸ
 end
 
-@testset "Yin-Yang seam fluxes [$(FT), $(nameof(typeof(time_discretization)))]" for FT in all_float_types(),
+@testset "Yin-Yang seam fluxes [$(FT), $(nameof(typeof(time_discretization)))]" for FT in test_float_types(),
         (time_discretization, Δt) in ((SplitExplicitTimeDiscretization(), 60), (ExplicitTimeStepping(), 1))
 
     previous_float_type = Oceananigans.defaults.FloatType
