@@ -875,7 +875,7 @@ end
 function deviation_from_reference!(e, x, fast, ρχ_ref, ρχ_name, F = 1, pᵗ = 0)
     for (name, f) in pairs(x); parent(e[name]) .= parent(f); end
     columns(e[ρχ_name]) .*= F
-    columns(e[ρχ_name]) .-= ρχ_ref
+    columns(e[ρχ_name]) .-= ρχ_ref   # kept as two passes: fused, the intermediate x·F is not rounded to the field type (not bitwise)
     if SISL_LOG_PS[]
         surface(e.pˢ) .= log_surface(surface(x.pˢ), fast.frozen.pˢ, pᵗ)
     else
@@ -912,11 +912,19 @@ function from_operator_units!(grid, X, model, ρχ_name, F, m, θ_ref)
     end
     return X
 end
+# ΔB_k = B_k − B_{k+1} of the dynamics' surface pressure coefficient, (1, Nz) on the grid's device, built once per field
+const SISL_SURFACE_COEFFICIENT_ROWS = IdDict{Any, Any}()
+function surface_coefficient_row(dynamics, grid)
+    c = dynamics.surface_pressure_coefficient
+    return get!(SISL_SURFACE_COEFFICIENT_ROWS, c) do
+        B = Array(interior(c))
+        on_architecture(grid.architecture, eltype(grid).(reshape(B[1, 1, 1:end-1] .- B[1, 1, 2:end], 1, :)))
+    end
+end
 function from_operator_units!(::PressureLevelGrid, X, model, ρχ_name, F, m, θ_ref)
     dynamics = model.dynamics
     g = model.thermodynamic_constants.gravitational_acceleration
-    B = Array(interior(dynamics.surface_pressure_coefficient))
-    ΔB = on_architecture(model.grid.architecture, eltype(model.grid).(reshape(B[1, 1, 1:end-1] .- B[1, 1, 2:end], 1, :)))
+    ΔB = surface_coefficient_row(dynamics, model.grid)   # cached on the device: no host read per step
     ρ = density_columns(sisl_density(model), model.grid)
     # the operator's mass block is θ_r δm (MIS's Tr Δσᵀ / Π): remove it with the operator's own reference θ_r, so that L stays a
     # constant-coefficient operator; the state's c would leave (θ_r − c) δm/m inside L (linear test: ρθ corr 0.9953, 20 %)
@@ -1185,11 +1193,11 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
     names = (ρχ_name, scalar_names...)
     for name in names
         if SISL_SCALAR_PURE_TRAJECTORY[] && name !== ρχ_name
-            parent(prognostic[name]) .= parent(xⁿ[name])        # water and tracers: q = ρq/ρ carried along the trajectory, no N (hsd)
+            parent(prognostic[name]) .= parent(xⁿ[name]) ./ parent(ρ)   # water and tracers: q = ρq/ρ carried along the trajectory, no N (hsd); per unit mass
         else
             departure_value!(prognostic[name], xⁿ[name], Lx[name], N[name], N⁻[name])
+            parent(prognostic[name]) ./= parent(ρ)                               # per unit mass
         end
-        parent(prognostic[name]) ./= parent(ρ)                                   # per unit mass
     end
     if SISL_TEMPERATURE_FORM[]
         ρc = density_columns(ρ, model.grid); ρc = length(size(ρc)) == 3 ? reshape(ρc, size(ρc, 1), size(ρc, 3)) : ρc; Πc = columns(model.dynamics.exner_function)
