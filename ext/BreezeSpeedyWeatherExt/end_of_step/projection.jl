@@ -215,9 +215,14 @@ end
 # The mean of `a` (N × Nz) over the columns of every level, weighted by their areas, in every column
 function replace_by_level_mean!(a, grid)
     area = parent(grid.Azᶜᶜᵃ)
-    a .= sum(a .* area, dims=1) ./ sum(area)
+    a .= sum(a .* area, dims=1) ./ total_area(grid)
     return nothing
 end
+
+# The sum of the areas of the columns of `grid`, the same reduction as before but once per grid: it read
+# one number back from the device at every projection
+const TOTAL_AREA = IdDict{Any, Any}()
+total_area(grid) = get!(() -> sum(parent(grid.Azᶜᶜᵃ)), TOTAL_AREA, grid)
 
 # ρχ of the filtered state with the layer density of the projected surface pressure pˢ. θᵨ⁺ is the
 # filtered θᵨ. Where the projection has changed the mass of a layer, from Δp⁻ to Δp, at fixed masses of
