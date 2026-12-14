@@ -33,6 +33,7 @@ struct SemiLagrangianSemiImplicitStep{FT, U0, TG, TI, V, S, W, I, C} <: Abstract
     workspace :: W                  # (geometry, buffers) of the SL kernels, built at the first step (grid-dependent)
     helmholtz :: Base.RefValue{Any} # the modal SI operator, built at the first step and when Δt changes
     first_step :: Base.RefValue{Bool}
+    nesc_top_levels :: Int                 # no SETTLS extrapolation in the top k levels, ½ blend at k + 1 (`default_nesc_top_levels`)
     cache :: C                             # SISLCache: SISL's per-model state and caches (no module globals: ensembles,
                                            # several models per process)
 end
@@ -52,7 +53,8 @@ end
 Base.summary(::SemiLagrangianSemiImplicitStep) = "SemiLagrangianSemiImplicitStep(SETTLS)"
 
 function SemiLagrangianSemiImplicitStep(grid, prognostic_fields; off_centring = 0, reference_temperature = nothing,
-                                        departure_iterations = 2, interpolation = SISL_DEFAULT_INTERPOLATION[], kwargs...)
+                                        departure_iterations = 2, interpolation = SISL_DEFAULT_INTERPOLATION[],
+                                        nesc_top_pressure = NESC_TOP_PRESSURE, nesc_top_levels = nothing, kwargs...)
     off_centring = haskey(ENV, "SISL_EPS") ? parse(Float64, ENV["SISL_EPS"]) : off_centring   # test switch (gate-3 lid check)
     # decision 60 (lead 2026-12-12, D29 σ-first): T_r 375 K on σ grids; PLVD keeps 400 K until its restart gap is closed
     # IFS SI (default): IFS's isothermal 300 K (CY48R1 Part III). The θ-based operator needs T_r ≥ 375 (σ) / 400 (PLVD) to stay
@@ -63,10 +65,12 @@ function SemiLagrangianSemiImplicitStep(grid, prognostic_fields; off_centring = 
     FT = eltype(grid)
     previous_state = map(similar, prognostic_fields)
     previous_tendencies = map(similar, prognostic_fields)
+    p₀ = haskey(kwargs, :dynamics) ? Float64(kwargs[:dynamics].standard_pressure) : 1e5
+    nesc_top_levels = something(nesc_top_levels, default_nesc_top_levels(grid, p₀; pressure = nesc_top_pressure))
     return SemiLagrangianSemiImplicitStep(ssp.U⁰, ssp.Gⁿ, ssp.implicit_solver, convert(FT, (1 + off_centring) / 2), convert(FT, reference_temperature),
                                           departure_iterations, interpolation, previous_state,
                                           previous_tendencies, Ref{Any}(nothing), Ref{Any}(nothing), Ref(true),
-                                          sisl_cache(parent(first(previous_state)), FT))
+                                          nesc_top_levels, sisl_cache(parent(first(previous_state)), FT))
 end
 
 OceananigansTimeSteppers.TimeStepper(::Val{:SemiLagrangianSemiImplicitStep}, grid, prognostic_fields; dynamics = nothing, kwargs...) =
@@ -245,7 +249,34 @@ function sisl_split_microphysics!(model, Δt, callbacks = [])
     return nothing
 end
 const SISL_SETTLS_LIMITER = Ref(-1.0)   # IFS §3.2.4 pointwise vertical SETTLS limiter, β/2 ∈ [0, 1]; negative = off
-const SISL_NESC_TOP = Ref(5)   # hsd: NESC (no SETTLS extrapolation) in the top k levels only, ½ blend at k + 1
+"""
+    NESC_TOP_PRESSURE = 11500.0 (Pa)
+
+The pressure (at the reference surface pressure) above which SISL does not extrapolate in time (NESC: no SETTLS extrapolation
+of the trajectory or of the nonlinear remainder), with a ½ blend in the level below. SETTLS's extrapolation drove the lid
+storms of the hybrid AMIP (D83/D88: storm-free in 3 of 3 production windows with the top 12 levels NESC, against 3 of 3 failures
+with 5). 115 hPa gives exactly 12 levels on the L49 hybrid grid (D506b: level centres 100 hPa (12th from the top) and
+128 hPa (13th)). PROVISIONAL on other grids: validated only on L49 D506b.
+"""
+const NESC_TOP_PRESSURE = 11500.0
+
+"""
+    default_nesc_top_levels(grid, p₀; pressure = NESC_TOP_PRESSURE)
+
+The number of levels whose centre lies above `pressure` when the surface pressure is `p₀` (12 on the L49 hybrid grid D506b).
+The threshold is provisional on grids other than L49 D506b.
+"""
+function default_nesc_top_levels(grid, p₀; pressure = NESC_TOP_PRESSURE)
+    σ = sisl_sigma_faces(grid, p₀)          # faces, bottom (1) to top (0)
+    pᶠ = reference_face_pressures(grid, p₀, σ)
+    pᶜ = (pᶠ[1:end-1] .+ pᶠ[2:end]) ./ 2
+    return count(<(pressure), pᶜ)
+end
+reference_face_pressures(grid, p₀, σ) = σ .* p₀
+function reference_face_pressures(grid::PressureLevelGrid, p₀, σ)
+    z = on_architecture(CPU(), grid.z)
+    return [Float64(z.pressure_coefficient[k]) + Float64(z.surface_pressure_coefficient[k]) * p₀ for k in 1:size(grid, 3)+1]
+end
 const SISL_NESC = Ref(false)   # hsd diagnostic: no SETTLS extrapolation (departure V = Vⁿ, N non-extrapolated)
 function sisl_predict_surface!(pˢ, pˢⁿ, Lˢ, Nˢ, N⁻ˢ, c₁, h, p̄, pᵗ)
     if SISL_LOG_PS[]
@@ -355,13 +386,13 @@ Departure points of the step from Breeze fields `u`, `v` (m s⁻¹, centres), th
 faces, an (N, Nz + 1) array) and `pˢ` (Pa, N). Writes them into `buffers.workspace` (θd, λd, sd) and keeps the
 current velocities as time n − 1 for the next step. At the first step Vⁿ⁻¹ = Vⁿ.
 """
-function sisl_departure_points!(b, geometry, u, v, W, pˢ, g, Δt; first = false, iterations = 2, pᵗ = 0)
+function sisl_departure_points!(b, geometry, u, v, W, pˢ, g, Δt; first = false, iterations = 2, pᵗ = 0, nesc_top_levels = 0)
     pack_levels!(b.u, u); pack_levels!(b.v, v)
     sigma_velocity!(b.σ̇, W, pˢ, g, pᵗ)
     if first
         b.u⁻ .= b.u; b.v⁻ .= b.v; b.σ̇⁻ .= b.σ̇
     end
-    k = SISL_NESC_TOP[]
+    k = nesc_top_levels
     if k > 0 && !SISL_NESC[]     # hsd: NESC in the top k levels (V⁻ := Vⁿ, so 1.5Vⁿ − 0.5V⁻ = Vⁿ), ½ blend at level k + 1 (kernel layout: top first)
         for (x, x⁻) in ((b.u, b.u⁻), (b.v, b.v⁻), (b.σ̇, b.σ̇⁻))
             view(x⁻, :, 1:k) .= view(x, :, 1:k)
@@ -1086,8 +1117,8 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
     # microphysics, whose water sources are added forward): ½Δt N at departure and at arrival instead of 2Nⁿ − Nⁿ⁻¹
     SISL_THETA_NO_EXTRAP[] && (parent(N⁻[ρχ_name]) .= parent(N[ρχ_name]))
     SISL_NESC[] && for (a, b) in zip(N⁻, N); parent(a) .= parent(b); end   # NESC test: no extrapolation of N (½Δt N at both ends)
-    if SISL_NESC_TOP[] > 0 && !SISL_NESC[]   # the same split for N: no extrapolation in the top k levels, ½ blend at k + 1 (ground first: Nz − k + 1:Nz)
-        k = SISL_NESC_TOP[]
+    if ts.nesc_top_levels > 0 && !SISL_NESC[]   # the same split for N: no extrapolation in the top k levels, ½ blend at k + 1 (ground first: Nz − k + 1:Nz)
+        k = ts.nesc_top_levels
         for (name, a) in pairs(N⁻)
             name === :pˢ && continue
             ca = columns(a); cb = columns(N[name]); nz = size(ca, 2)
@@ -1111,7 +1142,7 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
     sisl_debug("G", Gⁿ); sisl_debug("e", e); sisl_debug("Lx", Lx); sisl_debug("N", N); sisl_debug("start", prognostic)
     sisl_mark!(model, "1 tendencies G, L x, N")
     sisl_departure_points!(buffers, geometry, prognostic.u, prognostic.v, W, pˢⁿ, g, Δt;
-                           first = ts.first_step[], iterations = ts.departure_iterations, pᵗ)
+                           first = ts.first_step[], iterations = ts.departure_iterations, pᵗ, nesc_top_levels = ts.nesc_top_levels)
 
     # the departure-point part: x + (1 − β)Δt L x + ½Δt (2Nⁿ − Nⁿ⁻¹)
     departure_value!(f, x, L, n, n⁻) = (parent(f) .= parent(x) .+ c₁ .* parent(L) .+ 2h .* parent(n) .- h .* parent(n⁻); f)
