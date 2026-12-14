@@ -242,10 +242,12 @@ previous_float_type = Oceananigans.defaults.FloatType
         @test T_int[1] == T_lay[1]
 
         # Column amounts in the dry convention of the ecCKD tables: the dry-air amount carries
-        # the layer's total mass, `Σ dry_air_moles mᵈ == Σ ρ Δz`, and the vapor is counted on top of it
+        # the layer's total mass, `Σ dry_air_moles mᵈ == Σ ρ Δz`, and the vapor is its mole fraction
+        # relative to dry air, `qᵛ / (1 - qᵛ) mᵈ / mᵛ` (this column has no condensate), times it
         Δz = 3kilometers / Nz
         @test sum(dry_air_moles[Nₑ+1:N]) * mᵈ ≈ sum(ρ .* Δz) rtol = tight
-        @test sum(water_vapor_moles[Nₑ+1:N]) * mᵛ ≈ sum(ρ .* qᵛ .* Δz) rtol = tight
+        χᵛ = qᵛ ./ (1 .- qᵛ) .* (mᵈ / mᵛ)
+        @test water_vapor_moles[N:-1:Nₑ+1] ./ dry_air_moles[N:-1:Nₑ+1] ≈ χᵛ rtol = tight
 
         # Extension layers, bottom-up from the grid top (layer m is column layer Nₑ + 1 - m)
         Δzₑ = Array(extension.Δzᵃᵃᶜ)
