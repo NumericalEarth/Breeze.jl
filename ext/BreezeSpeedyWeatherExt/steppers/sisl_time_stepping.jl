@@ -786,10 +786,9 @@ const SISL_SCALAR_MASS_RESCALE = Ref(false)
 function sisl_water_totals(model)
     ws = model.timestepper.workspace[]; grid = model.grid; Nz = size(grid, 3)
     area = ws.geometry.area; ps = vec(surface(model.dynamics.surface_pressure))
-    AB = sisl_layer_AB(grid)
-    dA, dB = isnothing(AB) ? (zeros(Nz), -diff(Float64.(sisl_sigma_faces(grid, model.dynamics.standard_pressure)))) : (reverse(AB[1]), reverse(AB[2]))
+    ΔA, ΔB = sisl_layer_rows(grid, model, :float64)  # cached on the device: no host read of grid.z per step
     FT = eltype(grid); arch = grid.architecture
-    m = reshape(on_architecture(arch, FT.(dA)), 1, Nz) .+ reshape(on_architecture(arch, FT.(dB)), 1, Nz) .* ps
+    m = ΔA .+ ΔB .* ps
     ρ = columns(model.dynamics.density)
     names = [n for n in keys(prognostic_fields(model)) if occursin("q", string(n))]
     W = zeros(Float64, 1, 1) |> x -> on_architecture(arch, x)
@@ -1450,15 +1449,34 @@ function predicted_exner_ratio(model, pˢⁿ, pˢ⁺)
     return ((Ac .+ Bc .* reshape(vec(pˢ⁺), :, 1)) ./ (Ac .+ Bc .* reshape(vec(pˢⁿ), :, 1))) .^ κ
 end
 
+# The layer coefficient rows ΔA, ΔB (1 × Nz, Breeze order: k = 1 at the ground) on the grid's device, built once per grid.
+# Reading grid.z on the host costs ~6 small device→host copies, and the step needs these rows four times (two mass
+# ratios, two water totals). Two variants keep each caller's arithmetic: :native subtracts in eltype(grid) (the mass
+# ratio), :float64 subtracts in Float64 and then rounds (the water totals; on σ grids ΔA = 0, ΔB = −Δσ).
+const SISL_LAYER_ROWS = IdDict{Any, Any}()
+function sisl_layer_rows(grid, model, variant::Symbol)
+    key = (grid, variant)
+    haskey(SISL_LAYER_ROWS, key) && return SISL_LAYER_ROWS[key]
+    Nz = size(grid, 3); FT = eltype(grid); arch = architecture(grid)
+    if variant === :native
+        z = on_architecture(CPU(), grid.z)
+        Ah = [z.pressure_coefficient[k] for k in 1:Nz+1]; Bh = [z.surface_pressure_coefficient[k] for k in 1:Nz+1]
+        ΔA = FT.(Ah[1:Nz] .- Ah[2:Nz+1]); ΔB = FT.(Bh[1:Nz] .- Bh[2:Nz+1])
+    else
+        AB = sisl_layer_AB(grid)
+        dA, dB = isnothing(AB) ? (zeros(Nz), -diff(Float64.(sisl_sigma_faces(grid, model.dynamics.standard_pressure)))) : (reverse(AB[1]), reverse(AB[2]))
+        ΔA = FT.(dA); ΔB = FT.(dB)
+    end
+    rows = (on_architecture(arch, reshape(ΔA, 1, Nz)), on_architecture(arch, reshape(ΔB, 1, Nz)))
+    SISL_LAYER_ROWS[key] = rows
+    return rows
+end
+
 # m(pˢ*)/m(pˢⁿ) per layer (N × Nz): Δp ratio on PLVD, pˢ ratio on σ
 function predicted_mass_ratio(model, pˢⁿ, pˢ⁺)
     grid = model.grid; Nz = size(grid, 3)
     a = reshape(vec(interior(pˢⁿ)), :, 1); b = reshape(vec(interior(pˢ⁺)), :, 1)
     grid isa PressureLevelGrid || return repeat(b ./ a, 1, Nz)
-    z = on_architecture(CPU(), grid.z)       # GPU: the coefficients are offset device arrays; take the Nz + 1 faces on the host
-    Ah = [z.pressure_coefficient[k] for k in 1:Nz+1]; Bh = [z.surface_pressure_coefficient[k] for k in 1:Nz+1]
-    arch = architecture(grid)
-    ΔA = on_architecture(arch, reshape(eltype(grid).(Ah[1:Nz] .- Ah[2:Nz+1]), 1, Nz))
-    ΔB = on_architecture(arch, reshape(eltype(grid).(Bh[1:Nz] .- Bh[2:Nz+1]), 1, Nz))
+    ΔA, ΔB = sisl_layer_rows(grid, model, :native)   # cached on the device: no host read of grid.z per step
     return (ΔA .+ ΔB .* b) ./ (ΔA .+ ΔB .* a)
 end
