@@ -87,7 +87,7 @@ const SISL_PENDING_RESTORE = IdDict{Any, Any}()
 function Oceananigans.prognostic_state(ts::SemiLagrangianSemiImplicitStep)
     ws = ts.workspace[]
     V⁻ = isnothing(ws) ? nothing : (Array(ws.buffers.u⁻), Array(ws.buffers.v⁻), Array(ws.buffers.σ̇⁻))
-    water = isnothing(ws) ? nothing : ws.water[]
+    water = isnothing(ws) || isnothing(ws.water[]) ? nothing : Array(ws.water[])   # the 1 × 1 water total, to the host
     return (; first_step = ts.first_step[], N⁻ = Tuple(Array(parent(f)) for f in ts.previous_tendencies),
               x⁻ = Tuple(Array(parent(f)) for f in ts.previous_state), V⁻, water,
               sl_lnps_N⁻ = (N⁻ = ts.cache.sllnps_N⁻; isnothing(N⁻) ? nothing : Array(N⁻)))   # SISL_SL_LNPS's N′ⁿ⁻¹
@@ -109,7 +109,9 @@ function apply_pending_restore!(ts, ws)
     if !isnothing(V⁻)
         copyto!(ws.buffers.u⁻, V⁻[1]); copyto!(ws.buffers.v⁻, V⁻[2]); copyto!(ws.buffers.σ̇⁻, V⁻[3])
     end
-    ws.water[] = water
+    # the water total, to the device (older checkpoints hold (names, per-species totals): their sum)
+    W = water isa Tuple ? sum(water[2]) : water
+    ws.water[] = isnothing(W) ? nothing : copyto!(similar(ws.geometry.area, Float64, 1, 1), reshape(Float64[sum(W)], 1, 1))
     return nothing
 end
 
@@ -780,6 +782,7 @@ const SISL_SCALAR_LIMITER = Ref(true)    # test: the limiter and local fixer of 
 const SISL_SCALAR_FINAL_PS = Ref(false)   # test: scalars × m(pˢ_final)/m(pˢ_predicted) after the correction
 # PLVD: moisture densities rescaled by m(pˢ_final)/m(pˢⁿ) after the correction (constant-mixing-ratio test)
 const SISL_SCALAR_MASS_RESCALE = Ref(false)
+# The total water mass Σ area Σₖ m q of the water species, as a 1 × 1 device array (no host synchronisation in the step).
 function sisl_water_totals(model)
     ws = model.timestepper.workspace[]; grid = model.grid; Nz = size(grid, 3)
     area = ws.geometry.area; ps = vec(surface(model.dynamics.surface_pressure))
@@ -789,19 +792,39 @@ function sisl_water_totals(model)
     m = reshape(on_architecture(arch, FT.(dA)), 1, Nz) .+ reshape(on_architecture(arch, FT.(dB)), 1, Nz) .* ps
     ρ = columns(model.dynamics.density)
     names = [n for n in keys(prognostic_fields(model)) if occursin("q", string(n))]
-    return names, [sum(Float64.(area .* sum(columns(prognostic_fields(model)[n]) ./ ρ .* m, dims = 2))) for n in names]
+    W = zeros(Float64, 1, 1) |> x -> on_architecture(arch, x)
+    for n in names
+        W .+= sum(Float64.(area .* sum(columns(prognostic_fields(model)[n]) ./ ρ .* m, dims = 2)); dims = 1)
+    end
+    return W
 end
 function sisl_final_water_fix!(model)
     SISL_FINAL_WATER_FIXER[] || return nothing
-    old = model.timestepper.workspace[].water[]; isnothing(old) && return nothing
-    names, new = sisl_water_totals(model)
+    Wo = model.timestepper.workspace[].water[]; isnothing(Wo) && return nothing
+    Wn = sisl_water_totals(model)
     # one factor for all water species: the step's sources convert between species and keep the total; a per-species
-    # factor reset every species to its old total (rain 0 → 0: nothing rained in the AMIP smoke)
-    Wo, Wn = sum(old[2]), sum(new)
-    Wn > 0 && for n in names; parent(prognostic_fields(model)[n]) .*= convert(eltype(model.grid), Wo / Wn); end
+    # factor reset every species to its old total (rain 0 → 0: nothing rained in the AMIP smoke). On the device: no sync.
+    FT = eltype(model.grid)
+    r = reshape(ifelse.(Wn .> 0, Wo ./ Wn, 1.0), 1, 1, 1)
+    for n in keys(prognostic_fields(model))
+        occursin("q", string(n)) && (parent(prognostic_fields(model)[n]) .*= FT.(r))
+    end
     return nothing
 end
 store_water_totals!(model) = (SISL_FINAL_WATER_FIXER[] && (model.timestepper.workspace[].water[] = sisl_water_totals(model)); nothing)
+
+# The global area-weighted mean shift δ = (Σa psⁿ − Σa ps⁺)/Σa of pˢ, as a 1-element device array (no host synchronisation)
+global_ps_shift(a, psⁿ, ps⁺) =
+    (sum(Float64.(a) .* Float64.(psⁿ); dims = 1) .- sum(Float64.(a) .* Float64.(ps⁺); dims = 1)) ./ sum(Float64.(a); dims = 1)
+
+# Float32: δ (~3e-3 Pa per step) is below half an ulp of pˢ (2^-7 Pa for 32768 ≤ pˢ < 131072), so a uniform add rounds to
+# zero. Add one quantum q = 2^-7 Pa at K = round(|δ| N / q) points that rotate with the iteration (stateless: restart-bitwise),
+# conserving the mean to q/N per step. A non-finite δ adds nothing (the state validation reports it at its source).
+@inline function quantised_ps_correction(i, δ, s0, N)
+    q = 2.0^-7
+    K = min(round(abs(δ) / q * N), Float64(N))
+    return ifelse(isfinite(δ) & (mod(i - s0, N) < K), Float32(sign(δ) * q), 0f0)
+end
 
 function sisl_debug_water(stage, model)
     model.clock.iteration >= SISL_DEBUG_WATER_FROM[] || return nothing
@@ -1263,9 +1286,8 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
         if SISL_LOG_PS[]       # s* + δs → pˢ, the other fields additively
             surface(prognostic.pˢ) .= pᵗ .+ (surface(prognostic.pˢ) .- pᵗ) .* exp.(surface(Lx.pˢ) ./ fast.frozen.pˢ)
             if SISL_PS_GLOBAL_FIX[]    # the exp update does not keep the global mean of pˢ (dry mass +3.9e-6/day): restore it
-                a = geometry.area; ps⁺ = vec(surface(prognostic.pˢ)); psⁿ = vec(surface(xⁿ.pˢ))
-                δ = (sum(Float64.(a) .* Float64.(psⁿ)) - sum(Float64.(a) .* Float64.(ps⁺))) / sum(Float64.(a))
-                surface(prognostic.pˢ) .+= convert(FT, δ)
+                δ = global_ps_shift(geometry.area, vec(surface(xⁿ.pˢ)), vec(surface(prognostic.pˢ)))   # device, 1 element
+                surface(prognostic.pˢ) .+= FT.(reshape(δ, 1, 1))
             end
             for (name, f) in pairs(prognostic); name === :pˢ && continue; parent(f) .+= parent(Lx[name]); end
         else
@@ -1307,26 +1329,14 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
     σfix = SISL_PS_FIX_AFTER_PROJECTION_SIGMA[] && !(model.grid isa PressureLevelGrid)
     pˢ_before_fix = σfix ? copy(interior(prognostic.pˢ)) : nothing
     if (SISL_PS_FIX_AFTER_PROJECTION[] && model.grid isa PressureLevelGrid) || σfix   # the projection's change of the global mean pˢ
-        a = geometry.area; ps⁺ = vec(surface(prognostic.pˢ)); psⁿ = vec(surface(xⁿ.pˢ))
-        δ = (sum(Float64.(a) .* Float64.(psⁿ)) - sum(Float64.(a) .* Float64.(ps⁺))) / sum(Float64.(a))
-        SISL_PS_PROJ_PRINT[] && model.clock.iteration % 36 == 0 && @info "SISL pˢ projection mean shift" δ
-        if !isfinite(δ)
-            # a non-finite pˢ came out of the projection: leave it for the state validation to report at its source,
-            # instead of failing here in round(Int, NaN) (σ0 full-physics smoke, 2026-12-12)
-            @warn "SISL: non-finite global pˢ shift after the projection; quantised correction skipped" δ iteration = model.clock.iteration maxlog = 3
-        elseif eltype(ps⁺) == Float32
-            # δ (~3e-3 Pa per step) is below half an ulp of pˢ in Float32 (2^-7 Pa for 32768 ≤ pˢ < 131072), so a uniform
-            # add rounds to zero. Add exactly one quantum q = 2^-7 Pa at K points instead, K·q·ā ≈ δ·Σa, at points that
-            # rotate with the iteration. This is stateless (restart-bitwise) and conserves the mean to q/N per step.
-            q = 2.0^-7; N = length(ps⁺); ā = sum(Float64.(a)) / N
-            K = round(Int, abs(δ) / q * N * 1)   # ā cancels for the area-mean
-            if K > 0
-                K = min(K, N); s0 = mod(model.clock.iteration * 7919, N)
-                ix = _ps_index_vector(ps⁺)
-                ps⁺ .+= ifelse.(mod.(ix .- s0, N) .< K, Float32(sign(δ) * q), 0f0)
-            end
+        ps⁺ = vec(surface(prognostic.pˢ))
+        δ = global_ps_shift(geometry.area, vec(surface(xⁿ.pˢ)), ps⁺)       # device, 1 element: no host synchronisation
+        SISL_PS_PROJ_PRINT[] && model.clock.iteration % 36 == 0 && @info "SISL pˢ projection mean shift" δ = Array(δ)[1]
+        if eltype(ps⁺) == Float32
+            N = length(ps⁺); s0 = mod(model.clock.iteration * 7919, N)
+            ps⁺ .+= quantised_ps_correction.(_ps_index_vector(ps⁺), δ, s0, N)
         else
-            ps⁺ .+= δ
+            ps⁺ .+= ifelse.(isfinite.(δ), δ, 0.0)
         end
     end
     if σfix && !isempty(scalar_names)   # σ: ρ ∝ pˢ, so the scalars follow the corrected points (constant q)
