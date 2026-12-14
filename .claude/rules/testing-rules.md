@@ -44,9 +44,12 @@ advection, closure, float type, time stepper, and boundary-condition and forcing
 - Compiled code is shared only within one file. A heavy file exceeds `JULIA_TEST_MAXRSS_MB` and its
   worker is replaced, so the next file compiles everything again
 - Before adding a test, look for a file that already builds the model type it needs, and add the
-  test there, on that model. Assert several things about one model rather than building one model
-  per assertion; put a boundary condition or forcing on several fields of one model rather than
-  one model per field
+  test there, on a new model of that type. Once a type is compiled, another model of it costs
+  little; sharing one model between tests makes each depend on the state the others leave (the
+  clock, the fields, whether a step has been taken)
+- Within a test, assert several things about one model rather than building one model per
+  assertion, and put a boundary condition or forcing on several fields of one model rather than
+  one model per field, as long as each assertion can still fail on its own
 - Use `test_float_types()` (Float64, both under `BREEZE_TEST_FLOAT32=true`). Use
   `all_float_types()` only for a test that catches a bug Float32 has and Float64 does not (an
   overflow, an increment lost to rounding), and name the bug in a comment. Tolerances in units of
