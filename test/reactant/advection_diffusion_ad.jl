@@ -116,6 +116,25 @@ function grad_loss(model, T⁰, dT⁰, θ, dθ, xc, yc, Δt, Nₛ, Δx)
     return dθ, J
 end
 
+# The directional derivative J'(θ)⋅δθ and J(θ), by forward mode. `loss` serves as is: its loop
+# is traced without checkpointing, which only the reverse pass would use.
+function jvp_loss(model, T⁰, θ, δθ, xc, yc, Δt, Nₛ, Δx)
+    dmodel = Enzyme.make_zero(model)
+    dT⁰ = Enzyme.make_zero(T⁰)
+    jvp, J = Enzyme.autodiff(
+        Enzyme.set_strong_zero(Enzyme.ForwardWithPrimal),
+        loss, Enzyme.Duplicated,
+        Enzyme.Duplicated(model, dmodel),
+        Enzyme.Duplicated(T⁰,   dT⁰),
+        Enzyme.Duplicated(θ, δθ),
+        Enzyme.Const(xc),
+        Enzyme.Const(yc),
+        Enzyme.Const(Δt),
+        Enzyme.Const(Nₛ),
+        Enzyme.Const(Δx))
+    return jvp, J
+end
+
 #####
 ##### Test
 #####
@@ -147,7 +166,7 @@ end
         rel_σ₀ = abs(grads[2] - exact.∂J_∂σ₀) / abs(exact.∂J_∂σ₀)
         rel_U₀ = abs(grads[3]) / abs(exact.J / _U₀)
 
-        (; N, J_ad, grads, rel_J, rel_A, rel_σ₀, rel_U₀)
+        (; N, Δx, Δt, Nₛ, J_ad, grads, rel_J, rel_A, rel_σ₀, rel_U₀)
     end
 
     # Sanity checks on the finest-grid result
@@ -157,6 +176,31 @@ end
         @test r.J_ad > 0
         @test all(isfinite, r.grads)
         @test maximum(abs, r.grads) > 0
+    end
+
+    # Forward and reverse mode differentiate the same discrete program, so they agree up to the
+    # roundoff of different operation orders, orders of magnitude below sqrt(eps(Float64)) ≈ 1.5e-8,
+    # while a wrong tangent or adjoint is off by O(1). The absolute tolerance scales with
+    # Σ|gᵢ δθᵢ|, the rounding error of the sum if it cancels.
+    @testset "Raise forward (N=$(r.N))" for r in results
+        # A fresh model: the forward program must start from the state the reverse one started from.
+        model, T⁰, _, xc, yc, _ = build_case(r.N, _L, _κ)
+        θ  = Reactant.to_rarray(Float64[_A, _σ₀, _U₀])
+        δθ = Float64[1.0, -0.5, 0.25] # deterministic, nonzero and non-uniform
+        δθ_device = Reactant.to_rarray(δθ)
+
+        compile_options = CompileOptions(; raise_first = true, raise = true, sync = true)
+        compiled_jvp = @with_stack_size Reactant.@compile compile_options=compile_options jvp_loss(
+                model, T⁰, θ, δθ_device, xc, yc, r.Δt, r.Nₛ, r.Δx)
+
+        jvp, J = compiled_jvp(model, T⁰, θ, δθ_device, xc, yc, r.Δt, r.Nₛ, r.Δx)
+        jvp = Float64(jvp)
+        rtol = sqrt(eps(Float64))
+        gδθ = r.grads .* δθ
+
+        @test isfinite(jvp)
+        @test Float64(J) ≈ r.J_ad rtol=rtol
+        @test jvp ≈ sum(gδθ) rtol=rtol atol=rtol * sum(abs, gδθ)
     end
 
     # AD gradients are exact for the discrete system; errors come only from the
