@@ -788,7 +788,9 @@ const SISL_WATER_INTERPOLATION = Ref{Any}(:default)
 sisl_water_interpolation(ts) = SISL_WATER_INTERPOLATION[] === :default ? ts.interpolation :
                                SISL_WATER_INTERPOLATION[] === :linear ? LinearSemiLagrangian() :
                                SISL_WATER_INTERPOLATION[] === :cubic ? CubicSemiLagrangian() :
-                               throw(ArgumentError("SISL_WATER_INTERPOLATION: :default, :linear or :cubic"))
+                               SISL_WATER_INTERPOLATION[] === :linear_vertical ? VerticalLinearSemiLagrangian() :
+                               SISL_WATER_INTERPOLATION[] === :linear_horizontal ? HorizontalLinearSemiLagrangian() :
+                               throw(ArgumentError("SISL_WATER_INTERPOLATION: :default, :linear, :cubic, :linear_vertical or :linear_horizontal"))
 const SISL_SCALAR_FINAL_PS = Ref(false)   # test: scalars × m(pˢ_final)/m(pˢ_predicted) after the correction
 # PLVD: moisture densities rescaled by m(pˢ_final)/m(pˢⁿ) after the correction (constant-mixing-ratio test)
 const SISL_SCALAR_MASS_RESCALE = Ref(false)

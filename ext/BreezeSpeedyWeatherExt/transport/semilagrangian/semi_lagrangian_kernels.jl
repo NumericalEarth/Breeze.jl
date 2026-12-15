@@ -6,6 +6,10 @@ abstract type AbstractSemiLagrangianInterpolation end
 struct LinearSemiLagrangian <: AbstractSemiLagrangianInterpolation end
 struct QuasiCubicSemiLagrangian <: AbstractSemiLagrangianInterpolation end
 struct CubicSemiLagrangian <: AbstractSemiLagrangianInterpolation end
+# Diagnosis (AMIP cloud tests): one direction linear, the other cubic. VerticalLinear: horizontal bicubic on the two
+# bracketing levels, linear between them. HorizontalLinear: bilinear on each level, cubic in the vertical.
+struct VerticalLinearSemiLagrangian <: AbstractSemiLagrangianInterpolation end
+struct HorizontalLinearSemiLagrangian <: AbstractSemiLagrangianInterpolation end
 
 struct SemiLagrangianGeometry{V, VI}
     nlat::Int
@@ -277,29 +281,44 @@ const SL_VERTICAL_EDGE_LINEAR = Ref(true)
         qlin = (1 - γ) * ((1 - βl) * a + βl * bb) + γ * ((1 - βl) * c + βl * d)
         qho = qlin
         if !(scheme isa LinearSemiLagrangian)
-            acc = zero(qlin)
-            for m in 0:3
-                kk = kb + m
-                o = to + (kk - 1) * np
-                inner = (kk == kl) | (kk == kl + 1)
-                if scheme isa CubicSemiLagrangian || inner
-                    h = wy[1] * (scheme isa CubicSemiLagrangian ? horiz_ring_cubic(q, o, b1, n1, i1, f1) : horiz_ring_linear(q, o, b1, n1, i1, f1)) +
-                        wy[2] * horiz_ring_cubic(q, o, b2, n2, i2, f2) +
-                        wy[3] * horiz_ring_cubic(q, o, b3, n3, i3, f3) +
-                        wy[4] * (scheme isa CubicSemiLagrangian ? horiz_ring_cubic(q, o, b4, n4, i4, f4) : horiz_ring_linear(q, o, b4, n4, i4, f4))
-                else  # quasi-cubic outer levels: bilinear
-                    h = (1 - βl) * horiz_ring_linear(q, o, b2, n2, i2, f2) + βl * horiz_ring_linear(q, o, b3, n3, i3, f3)
-                end
-                acc += wz[m + 1] * h
-            end
-            qho = acc
-            if edge && kb != kl - 1                # off-centred stencil at the boundaries: linear in the vertical
-                ql = to + (kl - 1) * np; qu = ql + np
-                hl = wy[1] * horiz_ring_cubic(q, ql, b1, n1, i1, f1) + wy[2] * horiz_ring_cubic(q, ql, b2, n2, i2, f2) +
-                     wy[3] * horiz_ring_cubic(q, ql, b3, n3, i3, f3) + wy[4] * horiz_ring_cubic(q, ql, b4, n4, i4, f4)
-                hu = wy[1] * horiz_ring_cubic(q, qu, b1, n1, i1, f1) + wy[2] * horiz_ring_cubic(q, qu, b2, n2, i2, f2) +
-                     wy[3] * horiz_ring_cubic(q, qu, b3, n3, i3, f3) + wy[4] * horiz_ring_cubic(q, qu, b4, n4, i4, f4)
+            if scheme isa VerticalLinearSemiLagrangian
+                hl = wy[1] * horiz_ring_cubic(q, ol, b1, n1, i1, f1) + wy[2] * horiz_ring_cubic(q, ol, b2, n2, i2, f2) +
+                     wy[3] * horiz_ring_cubic(q, ol, b3, n3, i3, f3) + wy[4] * horiz_ring_cubic(q, ol, b4, n4, i4, f4)
+                hu = wy[1] * horiz_ring_cubic(q, ou, b1, n1, i1, f1) + wy[2] * horiz_ring_cubic(q, ou, b2, n2, i2, f2) +
+                     wy[3] * horiz_ring_cubic(q, ou, b3, n3, i3, f3) + wy[4] * horiz_ring_cubic(q, ou, b4, n4, i4, f4)
                 qho = (1 - γ) * hl + γ * hu
+            elseif scheme isa HorizontalLinearSemiLagrangian
+                acc = zero(qlin)
+                for m in 0:3
+                    o = to + (kb + m - 1) * np
+                    acc += wz[m + 1] * ((1 - βl) * horiz_ring_linear(q, o, b2, n2, i2, f2) + βl * horiz_ring_linear(q, o, b3, n3, i3, f3))
+                end
+                qho = (edge && kb != kl - 1) ? qlin : acc   # off-centred at the boundaries: linear in the vertical, as the others
+            else
+                acc = zero(qlin)
+                for m in 0:3
+                    kk = kb + m
+                    o = to + (kk - 1) * np
+                    inner = (kk == kl) | (kk == kl + 1)
+                    if scheme isa CubicSemiLagrangian || inner
+                        h = wy[1] * (scheme isa CubicSemiLagrangian ? horiz_ring_cubic(q, o, b1, n1, i1, f1) : horiz_ring_linear(q, o, b1, n1, i1, f1)) +
+                            wy[2] * horiz_ring_cubic(q, o, b2, n2, i2, f2) +
+                            wy[3] * horiz_ring_cubic(q, o, b3, n3, i3, f3) +
+                            wy[4] * (scheme isa CubicSemiLagrangian ? horiz_ring_cubic(q, o, b4, n4, i4, f4) : horiz_ring_linear(q, o, b4, n4, i4, f4))
+                    else  # quasi-cubic outer levels: bilinear
+                        h = (1 - βl) * horiz_ring_linear(q, o, b2, n2, i2, f2) + βl * horiz_ring_linear(q, o, b3, n3, i3, f3)
+                    end
+                    acc += wz[m + 1] * h
+                end
+                qho = acc
+                if edge && kb != kl - 1                # off-centred stencil at the boundaries: linear in the vertical
+                    ql = to + (kl - 1) * np; qu = ql + np
+                    hl = wy[1] * horiz_ring_cubic(q, ql, b1, n1, i1, f1) + wy[2] * horiz_ring_cubic(q, ql, b2, n2, i2, f2) +
+                         wy[3] * horiz_ring_cubic(q, ql, b3, n3, i3, f3) + wy[4] * horiz_ring_cubic(q, ql, b4, n4, i4, f4)
+                    hu = wy[1] * horiz_ring_cubic(q, qu, b1, n1, i1, f1) + wy[2] * horiz_ring_cubic(q, qu, b2, n2, i2, f2) +
+                         wy[3] * horiz_ring_cubic(q, qu, b3, n3, i3, f3) + wy[4] * horiz_ring_cubic(q, qu, b4, n4, i4, f4)
+                    qho = (1 - γ) * hl + γ * hu
+                end
             end
             if limiter   # Bermejo–Staniforth: clip to the 8 surrounding values
                 # the 8 neighbours loaded once (review #10)
