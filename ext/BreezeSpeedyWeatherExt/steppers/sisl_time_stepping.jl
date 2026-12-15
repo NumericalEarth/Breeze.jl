@@ -329,6 +329,34 @@ end
 const SISL_SCRATCH = IdDict{Any, Any}()
 sisl_scratch(b, key, dims...) = get!(() -> similar(b.u, dims...), SISL_SCRATCH, (b, key, dims))
 sisl_ones(b) = get!(() -> fill!(similar(b.pˢ), 1), SISL_SCRATCH, (b, :ones))
+# Field-by-field updates of the step in one launch per group of equal-length arrays (the same arithmetic, bitwise):
+# dᵢ = op(dᵢ, sᵢ) for every pair, or dᵢ = sᵢ / ρ. A broadcast per field launched a kernel per field.
+@kernel inbounds = true function _pair_update!(op, ds, ss)
+    i = @index(Global, Linear)
+    foreach((d, s) -> (d[i] = op(d[i], s[i])), ds, ss)
+end
+@kernel inbounds = true function _divide_into!(ds, ss, ρ)
+    i = @index(Global, Linear)
+    r = ρ[i]
+    foreach((d, s) -> (d[i] = s[i] / r), ds, ss)
+end
+_second(a, b) = b
+function sisl_pair_update!(op, ds, ss)
+    isempty(ds) && return nothing
+    for n in unique(length.(ds))
+        k = findall(d -> length(d) == n, collect(ds))
+        dk = Tuple(ds[j] for j in k); sk = Tuple(ss[j] for j in k)
+        _pair_update!(get_backend(first(dk)), 256)(op, dk, sk; ndrange = n)
+    end
+    return nothing
+end
+function sisl_divide_into!(ds, ss, ρ)
+    isempty(ds) && return nothing
+    all(d -> length(d) == length(ρ), ds) || (foreach((d, s) -> (d .= s ./ ρ), ds, ss); return nothing)
+    _divide_into!(get_backend(ρ), 256)(ds, ss, ρ; ndrange = length(ρ))
+    return nothing
+end
+
 function sisl_sl_lnps!(pˢ, xⁿ, x⁻, Lx, N, N⁻, c₁, h, p̄, pᵗ, model, buffers, geometry, interpolation; first = false, commit = true)
     op = model.dynamics.discretization; c = _sllnps_cache(model, pᵗ); Tbar = SISL_SL_LNPS_TBAR[]
     R = Breeze.Thermodynamics.dry_air_gas_constant(model.thermodynamic_constants)
@@ -1210,13 +1238,13 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
         end
     end
     names = (ρχ_name, scalar_names...)
+    pure = SISL_SCALAR_PURE_TRAJECTORY[] ? Tuple(n for n in scalar_names) : ()
+    # water and tracers: q = ρq/ρ carried along the trajectory, no N (hsd); per unit mass. One launch for all of them.
+    sisl_divide_into!(Tuple(parent(prognostic[n]) for n in pure), Tuple(parent(xⁿ[n]) for n in pure), parent(ρ))
     for name in names
-        if SISL_SCALAR_PURE_TRAJECTORY[] && name !== ρχ_name
-            parent(prognostic[name]) .= parent(xⁿ[name]) ./ parent(ρ)   # water and tracers: q = ρq/ρ carried along the trajectory, no N (hsd); per unit mass
-        else
-            departure_value!(prognostic[name], xⁿ[name], Lx[name], N[name], N⁻[name])
-            parent(prognostic[name]) ./= parent(ρ)                               # per unit mass
-        end
+        name in pure && continue
+        departure_value!(prognostic[name], xⁿ[name], Lx[name], N[name], N⁻[name])
+        parent(prognostic[name]) ./= parent(ρ)                               # per unit mass
     end
     if SISL_TEMPERATURE_FORM[]
         ρc = density_columns(ρ, model.grid); ρc = length(size(ρc)) == 3 ? reshape(ρc, size(ρc, 1), size(ρc, 3)) : ρc; Πc = columns(model.dynamics.exner_function)
@@ -1315,9 +1343,10 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
                 δ = global_ps_shift(geometry.area, vec(surface(xⁿ.pˢ)), vec(surface(prognostic.pˢ)))   # device, 1 element
                 surface(prognostic.pˢ) .+= FT.(reshape(δ, 1, 1))
             end
-            for (name, f) in pairs(prognostic); name === :pˢ && continue; parent(f) .+= parent(Lx[name]); end
+            ks = Tuple(k for k in keys(prognostic) if k !== :pˢ)
+            sisl_pair_update!(+, Tuple(parent(prognostic[k]) for k in ks), Tuple(parent(Lx[k]) for k in ks))
         else
-            for (f, d) in zip(prognostic, Lx); parent(f) .+= parent(d); end
+            sisl_pair_update!(+, Tuple(parent(f) for f in prognostic), Tuple(parent(d) for d in Lx))
         end
     end
     sisl_debug("correction", prognostic)
@@ -1339,7 +1368,7 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
     sisl_debug_mass("(i) state set", model, ρχ_name, F)
     sisl_debug_water("(i) after SL + correction", model)
 
-    for (a, b) in zip(N⁻, N); parent(a) .= parent(b); end
+    sisl_pair_update!(_second, Tuple(parent(a) for a in N⁻), Tuple(parent(b) for b in N))   # N⁻ ← N
     ts.first_step[] = false
 
     sisl_mark!(model, "3 scalar interpolation + SI correction + fixers")
