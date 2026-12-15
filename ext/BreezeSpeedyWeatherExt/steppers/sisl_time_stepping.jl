@@ -781,12 +781,14 @@ const SISL_SCALAR_PURE_TRAJECTORY = Ref(true)
 const SISL_SCALAR_LIMITER = Ref(true)    # test: the limiter and local fixer of the water interpolation
 # AMIP cloud-bias tests (hsdamip): the Bermejo–Conde mass fixer of the water interpolation on its own (false: limiter
 # only, mass not restored here; the final water fixer still scales the total), and the interpolation of the water
-# species (:default = the stepper's scheme, :linear = trilinear: monotone, the most diffusive).
+# species (:default = the stepper's scheme, :linear = trilinear: monotone, the most diffusive; :cubic = full tricubic,
+# the least diffusive, still with the limiter).
 const SISL_SCALAR_FIXER = Ref(true)
 const SISL_WATER_INTERPOLATION = Ref{Any}(:default)
 sisl_water_interpolation(ts) = SISL_WATER_INTERPOLATION[] === :default ? ts.interpolation :
                                SISL_WATER_INTERPOLATION[] === :linear ? LinearSemiLagrangian() :
-                               throw(ArgumentError("SISL_WATER_INTERPOLATION: :default or :linear"))
+                               SISL_WATER_INTERPOLATION[] === :cubic ? CubicSemiLagrangian() :
+                               throw(ArgumentError("SISL_WATER_INTERPOLATION: :default, :linear or :cubic"))
 const SISL_SCALAR_FINAL_PS = Ref(false)   # test: scalars × m(pˢ_final)/m(pˢ_predicted) after the correction
 # PLVD: moisture densities rescaled by m(pˢ_final)/m(pˢⁿ) after the correction (constant-mixing-ratio test)
 const SISL_SCALAR_MASS_RESCALE = Ref(false)
