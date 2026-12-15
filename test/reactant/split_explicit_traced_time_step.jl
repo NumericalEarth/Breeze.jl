@@ -5,12 +5,13 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 ##### device number, the acoustic substepper must not convert it to a plain float: with a fixed
 ##### substep count Δt only sets the substep size, and with `substeps = nothing` the substep count
 ##### itself is computed from Δt and becomes a traced integer. Checks that both compile and match
-##### the same step compiled with Δt as a constant.
+##### the same step compiled with Δt as a constant. A last test compares the compiled step, which
+##### traces the three stages as one loop, with the unrolled step on the CPU.
 #####
 
 using Breeze
 using Oceananigans
-using Oceananigans.Architectures: ReactantState
+using Oceananigans.Architectures: CPU, ReactantState
 using Oceananigans.TimeSteppers: time_step!
 using Reactant
 using Test
@@ -26,15 +27,20 @@ else
     Reactant.set_default_backend("cpu")
 end
 
-function split_explicit_model(substeps)
-    grid = RectilinearGrid(ReactantState(); size=(8, 8, 8), halo=(5, 5, 5), extent=(1e3, 1e3, 1e3),
+set_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.density, u=1,
+                                 θ=(x, y, z) -> 300 + 0.1 * sin(2π * x / 1e3))
+
+function split_explicit_model(substeps, arch=ReactantState())
+    grid = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5), extent=(1e3, 1e3, 1e3),
                            topology=(Periodic, Periodic, Bounded))
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; substeps);
                                     reference_potential_temperature=300)
     model = AtmosphereModel(grid; dynamics)
-    set_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.density, u=1,
-                                     θ=(x, y, z) -> 300 + 0.1 * sin(2π * x / 1e3))
-    Reactant.@jit set_initial_state!(model)
+    if arch isa ReactantState
+        Reactant.@jit set_initial_state!(model)
+    else
+        set_initial_state!(model)
+    end
     return model
 end
 
@@ -53,5 +59,23 @@ end
     Ψᵗ = Oceananigans.fields(traced_model)
     for name in keys(Ψᶜ)
         @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψᵗ[name])); rtol=1e-8, atol=sqrt(eps(Float64)))
+    end
+end
+
+# The stages take ⌈N/3⌉, ⌈N/2⌉ and N substeps: 4, 6, 12 for N = 12; 3, 4, 7 for N = 7; and
+# 1, 1, 2 for N = 2, where the first two stages take the same number.
+@testset "Traced acoustic RK3 stages match the CPU step [substeps = $substeps]" for substeps in (12, 7, 2)
+    Δt = 0.5
+
+    cpu_model = split_explicit_model(substeps, CPU())
+    time_step!(cpu_model, Δt)
+
+    reactant_model = split_explicit_model(substeps)
+    Reactant.@jit raise=true time_step!(reactant_model, Δt)
+
+    Ψᶜ = Oceananigans.fields(cpu_model)
+    Ψʳ = Oceananigans.fields(reactant_model)
+    for name in keys(Ψᶜ)
+        @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψʳ[name])); rtol=1e-8, atol=sqrt(eps(Float64)))
     end
 end
