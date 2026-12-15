@@ -361,42 +361,60 @@ sisl_scratch(b, key, dims...) = get!(() -> similar(b.u, dims...), SISL_SCRATCH, 
 sisl_ones(b) = get!(() -> fill!(similar(b.pˢ), 1), SISL_SCRATCH, (b, :ones))
 # Field-by-field updates of the step in one launch per group of equal-length arrays (the same arithmetic, bitwise):
 # dᵢ = op(dᵢ, sᵢ) for every pair, or dᵢ = sᵢ / ρ. A broadcast per field launched a kernel per field.
-@kernel inbounds = true function _pair_update!(op, ds, ss)
-    i = @index(Global, Linear)
-    foreach((d, s) -> (d[i] = op(d[i], s[i])), ds, ss)
+# Recursively unrolled over the fields: foreach over a tuple of same-typed arrays is not unrolled on the device (dynamic tuple
+# indexing: 7-12x slower than separate kernels in the A100 microbenchmark scripts/fuse_bench.jl; this form runs at the
+# bandwidth bound).
+@inline _pairs!(op, i) = nothing
+@inline function _pairs!(op, i, d, s, rest...)
+    @inbounds d[i] = op(d[i], s[i])
+    _pairs!(op, i, rest...)
 end
-@kernel inbounds = true function _divide_into!(ds, ss, ρ)
-    i = @index(Global, Linear)
-    r = ρ[i]
-    foreach((d, s) -> (d[i] = s[i] / r), ds, ss)
+@inline _quots!(i, r) = nothing
+@inline function _quots!(i, r, d, s, rest...)
+    @inbounds d[i] = s[i] / r
+    _quots!(i, r, rest...)
 end
+@inline _diffs!(i) = nothing
+@inline function _diffs!(i, d, a, b, rest...)
+    @inbounds d[i] = a[i] - b[i]
+    _diffs!(i, rest...)
+end
+@kernel function _pair_update!(op, args)
+    i = @index(Global, Linear)
+    _pairs!(op, i, args...)
+end
+@kernel function _divide_into!(ρ, args)
+    i = @index(Global, Linear)
+    _quots!(i, @inbounds(ρ[i]), args...)
+end
+@kernel function _difference_into!(args)
+    i = @index(Global, Linear)
+    _diffs!(i, args...)
+end
+_interleave(a, b) = foldl((acc, (x, y)) -> (acc..., x, y), zip(a, b); init = ())
+_interleave3(a, b, c) = foldl((acc, (x, y, z)) -> (acc..., x, y, z), zip(a, b, c); init = ())
 _second(a, b) = b
-@kernel inbounds = true function _difference_into!(ds, as, bs)
-    i = @index(Global, Linear)
-    foreach((d, a, b) -> (d[i] = a[i] - b[i]), ds, as, bs)
+function sisl_pair_update!(op, ds, ss)
+    isempty(ds) && return nothing
+    for n in unique(length.(ds))
+        k = findall(d -> length(d) == n, collect(ds))
+        _pair_update!(get_backend(ds[first(k)]), 256)(op, _interleave(Tuple(ds[j] for j in k), Tuple(ss[j] for j in k)); ndrange = n)
+    end
+    return nothing
 end
 # dᵢ = aᵢ − bᵢ for every triple, one launch per group of equal-length arrays
 function sisl_difference_into!(ds, as, bs)
     isempty(ds) && return nothing
     for n in unique(length.(ds))
         k = findall(d -> length(d) == n, collect(ds))
-        _difference_into!(get_backend(ds[first(k)]), 256)(Tuple(ds[j] for j in k), Tuple(as[j] for j in k), Tuple(bs[j] for j in k); ndrange = n)
-    end
-    return nothing
-end
-function sisl_pair_update!(op, ds, ss)
-    isempty(ds) && return nothing
-    for n in unique(length.(ds))
-        k = findall(d -> length(d) == n, collect(ds))
-        dk = Tuple(ds[j] for j in k); sk = Tuple(ss[j] for j in k)
-        _pair_update!(get_backend(first(dk)), 256)(op, dk, sk; ndrange = n)
+        _difference_into!(get_backend(ds[first(k)]), 256)(_interleave3(Tuple(ds[j] for j in k), Tuple(as[j] for j in k), Tuple(bs[j] for j in k)); ndrange = n)
     end
     return nothing
 end
 function sisl_divide_into!(ds, ss, ρ)
     isempty(ds) && return nothing
     all(d -> length(d) == length(ρ), ds) || (foreach((d, s) -> (d .= s ./ ρ), ds, ss); return nothing)
-    _divide_into!(get_backend(ρ), 256)(ds, ss, ρ; ndrange = length(ρ))
+    _divide_into!(get_backend(ρ), 256)(ρ, _interleave(ds, ss); ndrange = length(ρ))
     return nothing
 end
 
