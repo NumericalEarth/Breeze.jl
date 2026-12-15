@@ -53,9 +53,8 @@ end
 #####
 
 # The three stages are traced once, as one loop body, rather than unrolled, so the compiled program
-# holds one copy of the stage instead of three. `BreezeReactantExt` sets
-# `Reactant.Compiler.WHILE_UNROLL_THRESHOLD[]` to 2 when it loads, so that Enzyme-JAX does not
-# unroll the three iterations.
+# holds one copy of the stage instead of three. Enzyme-JAX unrolls loops of up to 4 iterations by
+# default: compile with `Reactant.CompileOptions(; unroll_threshold = 2)` to keep this one.
 function OceananigansTimeSteppers.time_step!(model::ReactantSSPRungeKutta3Model, Δt; callbacks=[])
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 

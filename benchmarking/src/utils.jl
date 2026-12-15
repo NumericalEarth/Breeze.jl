@@ -12,9 +12,12 @@ function memory_reclaim(arch)
     end
 end
 
+# `unroll_threshold = 2` keeps the traced loop over the three RK3 stages a loop: by default
+# Enzyme-JAX unrolls loops of up to 4 iterations.
 reactant_compile_options() = Reactant.CompileOptions(raise = true,
                                                      raise_first = true,
-                                                     sync = true)
+                                                     sync = true,
+                                                     unroll_threshold = 2)
 
 """
     benchmark_time_stepping(model;
