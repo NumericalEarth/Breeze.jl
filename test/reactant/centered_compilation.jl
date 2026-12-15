@@ -7,6 +7,7 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 # Phase structure per topology:
 #   (a)   Build model on ReactantState
 #   (b)   Compile + raise backward (Enzyme reverse mode)
+#   (c)   Compile + raise forward (Enzyme forward mode), checked against (b)
 
 using Breeze
 using Oceananigans
@@ -67,6 +68,14 @@ function make_init_fields(grid)
     return θ_init, dθ_init
 end
 
+# A deterministic, nonzero and non-uniform direction for the tangent of θ_init. `set!` with a
+# function writes only the interior, so the halos stay zero and the dot product of the direction
+# with the interior of the reverse gradient is the whole directional derivative.
+function make_tangent_direction(grid)
+    δθ = CenterField(grid); set!(δθ, (args...) -> 1 + sin(sum(args) / 100))
+    return δθ
+end
+
 function initial_density(model)
     FT = eltype(model.grid)
     ref = model.dynamics.reference_state
@@ -92,6 +101,30 @@ function grad_loss(model, θ_init, dθ_init, Δt, Nsteps)
         Enzyme.Const(Δt),
         Enzyme.Const(Nsteps))
     return dθ_init, loss_value
+end
+
+# `loss` with its loop traced without checkpointing, which only the reverse pass uses.
+# `@trace` reads `checkpointing=true` only as a literal (as `Periodic(isqrt(Nsteps))`), so a
+# second function, rather than an argument, keeps `loss` and the reverse program unchanged.
+function loss_forward(model, θ_init, Δt, Nsteps)
+    set!(model; θ=θ_init, ρ=initial_density(model))
+    @trace mincut=true checkpointing=false track_numbers=false for _ in 1:Nsteps
+        time_step!(model, Δt)
+    end
+    return mean(interior(model.temperature) .^ 2)
+end
+
+# The directional derivative J'(θ_init)⋅δθ and J(θ_init), by forward mode
+function jvp_loss(model, θ_init, δθ, Δt, Nsteps)
+    dmodel = Enzyme.make_zero(model)
+    jvp, loss_value = Enzyme.autodiff(
+        Enzyme.set_strong_zero(Enzyme.ForwardWithPrimal),
+        loss_forward, Enzyme.Duplicated,
+        Enzyme.Duplicated(model, dmodel),
+        Enzyme.Duplicated(θ_init, δθ),
+        Enzyme.Const(Δt),
+        Enzyme.Const(Nsteps))
+    return jvp, loss_value
 end
 
 #####
@@ -133,6 +166,28 @@ end
             @test isfinite(loss_val)
             @test maximum(abs, ad_grad) > 0
             @test !any(isnan, ad_grad)
+        end
+
+        # ── Raise forward ──
+        # Forward and reverse mode differentiate the same discrete program, so they agree up to
+        # the roundoff of different operation orders: over one step, orders of magnitude below
+        # sqrt(eps(FT)), 1.5e-8 in Float64, while a wrong tangent or adjoint is off by O(1). The
+        # absolute tolerance scales with Σ|gᵢ δθᵢ|, the rounding error of the sum if it cancels.
+        @testset "Raise forward" begin
+            # A fresh model: the compiled gradient stepped `model`, and the forward program
+            # must start from the same state as the reverse one.
+            model_forward = AtmosphereModel(grid; dynamics=CompressibleDynamics())
+            δθ = make_tangent_direction(grid)
+            compiled_jvp = @with_stack_size Reactant.@compile raise=true raise_first=true sync=true jvp_loss(
+                model_forward, θ_init, δθ, Δt, Ns)
+            jvp, loss_val_forward = compiled_jvp(model_forward, θ_init, δθ, Δt, Ns)
+
+            FT = eltype(grid)
+            rtol = sqrt(eps(FT))
+            gδθ = ad_grad .* @allowscalar Array(interior(δθ))
+            @test isfinite(jvp)
+            @test loss_val_forward ≈ loss_val rtol=rtol
+            @test jvp ≈ sum(gδθ) rtol=rtol atol=rtol * sum(abs, gδθ)
         end
 
         # ── FD validation ──

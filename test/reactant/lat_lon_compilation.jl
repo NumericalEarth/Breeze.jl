@@ -7,7 +7,8 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 # Phase structure per dynamics variant:
 #   (a)   Build model on ReactantState
 #   (b)   Compile + raise backward (Enzyme reverse mode)
-#   (c)   FD validation of AD gradients
+#   (c)   Compile + raise forward (Enzyme forward mode), checked against (b)
+#   (d)   FD validation of AD gradients
 
 using Breeze
 using Oceananigans
@@ -60,6 +61,14 @@ function make_init_fields(grid)
     return θ_init, dθ_init
 end
 
+# A deterministic, nonzero and non-uniform direction for the tangent of θ_init. `set!` with a
+# function writes only the interior, so the halos stay zero and the dot product of the direction
+# with the interior of the reverse gradient is the whole directional derivative.
+function make_tangent_direction(grid)
+    δθ = CenterField(grid); set!(δθ, (args...) -> 1 + sin(sum(args) / 100))
+    return δθ
+end
+
 function initial_density(model)
     FT = eltype(model.grid)
     ref = model.dynamics.reference_state
@@ -83,6 +92,18 @@ function grad_loss(simulation, θ_init, dθ_init)
         Enzyme.Duplicated(simulation, dsimulation),
         Enzyme.Duplicated(θ_init, dθ_init))
     return dθ_init, loss_value
+end
+
+# The directional derivative J'(θ_init)⋅δθ and J(θ_init), by forward mode. `loss` serves as is:
+# `run!` traces its loop with the simulation's `checkpointing`, `false` by default.
+function jvp_loss(simulation, θ_init, δθ)
+    dsimulation = Enzyme.make_zero(simulation)
+    jvp, loss_value = Enzyme.autodiff(
+        Enzyme.set_strong_zero(Enzyme.ForwardWithPrimal),
+        loss, Enzyme.Duplicated,
+        Enzyme.Duplicated(simulation, dsimulation),
+        Enzyme.Duplicated(θ_init, δθ))
+    return jvp, loss_value
 end
 
 #####
@@ -118,6 +139,29 @@ end
             @test isfinite(loss_val)
             @test maximum(abs, ad_grad) > 0
             @test !any(isnan, ad_grad)
+        end
+
+        # ── Raise forward ──
+        # Forward and reverse mode differentiate the same discrete program, so they agree up to
+        # the roundoff of different operation orders: over one step, orders of magnitude below
+        # sqrt(eps(FT)), 1.5e-8 in Float64, while a wrong tangent or adjoint is off by O(1). The
+        # absolute tolerance scales with Σ|gᵢ δθᵢ|, the rounding error of the sum if it cancels.
+        @testset "Raise forward" begin
+            # A fresh simulation: the compiled gradient stepped `simulation`, and the forward
+            # program must start from the same state as the reverse one.
+            model_forward = AtmosphereModel(grid; dynamics=make_dynamics(), coriolis=SphericalCoriolis())
+            simulation_forward = Simulation(model_forward; Δt, stop_iteration=Ns, verbose=false)
+            δθ = make_tangent_direction(grid)
+            compiled_jvp = @with_stack_size Reactant.@compile raise=true raise_first=true sync=true jvp_loss(
+                simulation_forward, θ_init, δθ)
+            jvp, loss_val_forward = @with_stack_size compiled_jvp(simulation_forward, θ_init, δθ)
+
+            FT = eltype(grid)
+            rtol = sqrt(eps(FT))
+            gδθ = ad_grad .* @allowscalar Array(interior(δθ))
+            @test isfinite(jvp)
+            @test loss_val_forward ≈ loss_val rtol=rtol
+            @test jvp ≈ sum(gδθ) rtol=rtol atol=rtol * sum(abs, gδθ)
         end
 
         # ── FD validation ──
