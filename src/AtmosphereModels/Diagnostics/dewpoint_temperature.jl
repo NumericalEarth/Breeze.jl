@@ -38,13 +38,16 @@ pᵛ⁺(T⁺) = pᵛ
 ```
 
 using secant iteration, where ``pᵛ`` is the actual vapor pressure and ``pᵛ⁺``
-is the saturation vapor pressure.
+is the saturation vapor pressure over the condensation surface that the microphysics
+phase equilibrium selects at the dewpoint ``T⁺``.
 
 For saturated air, the dewpoint temperature equals the actual temperature.
+For air with no vapor, the dewpoint temperature is zero.
+See [`Breeze.Thermodynamics.dewpoint_temperature`](@ref) for details.
 
 The `solver` keyword argument (default `SecantSolver(reltol=1e-4, abstol=0, maxiter=10)`)
-controls the secant iteration; its convergence criterion compares the vapor pressure
-residual against the actual vapor pressure ``pᵛ``.
+controls the secant iteration; its residual is ``\\log(pᵛ⁺ / pᵛ)``, so `reltol`
+bounds the relative error in vapor pressure.
 
 # Example
 
@@ -77,7 +80,7 @@ T⁺_field = Field(T⁺)
 ├── operand: KernelFunctionOperation at (Center, Center, Center)
 ├── status: time=0.0
 └── data: 3×3×14 StaticStridesOffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
-    └── max=289.056, min=287.474, mean=288.266
+    └── max=289.055, min=287.473, mean=288.266
 ```
 """
 function DewpointTemperature(model; solver=SecantSolver(eltype(model.grid); reltol=1e-4, abstol=0, maxiter=10))
@@ -106,7 +109,6 @@ function (d::DewpointTemperatureKernelFunction)(i, j, k, grid)
 
     constants = d.thermodynamic_constants
     equilibrium = microphysics_phase_equilibrium(d.microphysics)
-    surface = equilibrated_surface(equilibrium, T)
 
     # Get vapor specific humidity from microphysics partition
     q = grid_moisture_fractions(i, j, k, grid, d.microphysics, ρᵣ, qᵛᵉ, d.microphysical_fields)
@@ -116,8 +118,8 @@ function (d::DewpointTemperatureKernelFunction)(i, j, k, grid)
     ρ = Thermodynamics.density(T, pᵣ, q, constants)
     pᵛ = Thermodynamics.vapor_pressure(T, ρ, qᵛ, constants)
 
-    # Compute dewpoint temperature
-    return Thermodynamics.dewpoint_temperature(pᵛ, T, constants, surface, d.solver)
+    # Compute dewpoint temperature, with the condensation surface evaluated at the dewpoint
+    return Thermodynamics.dewpoint_temperature(pᵛ, T, constants, equilibrium, d.solver)
 end
 
 const DewpointTemperatureField = Field{C, C, C, <:DewpointTemperature}

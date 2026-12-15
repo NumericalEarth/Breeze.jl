@@ -2,16 +2,16 @@
 ##### Compute hydrostatic pressure
 #####
 
-using ..Thermodynamics: dry_air_gas_constant, surface_pressure_from_cell_center
+using ..Thermodynamics: mixture_gas_constant, surface_pressure_from_cell_center
 using Oceananigans.Operators: Δzᶜᶜᶜ
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 
-@kernel function _compute_hydrostatic_pressure!(ph, grid, p, ρ, temperature, constants)
+@kernel function _compute_hydrostatic_pressure!(ph, grid, p, ρ, temperature, specific_prognostic_moisture,
+                                                microphysics, microphysical_fields, constants)
     i, j = @index(Global, NTuple)
 
     Nz = grid.Nz
     g = constants.gravitational_acceleration
-    Rᵈ = dry_air_gas_constant(constants)
 
     @inbounds begin
         # The integration starts at the bottom face of this column, so it must start from the
@@ -25,7 +25,13 @@ using Oceananigans.BoundaryConditions: fill_halo_regions!
         for k in 1:Nz
             T_k = temperature[i, j, k]
             Δz = Δzᶜᶜᶜ(i, j, k, grid)
-            H = Rᵈ * T_k / g
+
+            # The scale height uses the mixture gas constant, with moisture partitioned the same
+            # way as in the equation of state, so that p = ρ Rᵐ T holds along the integration.
+            qᵛᵉ = specific_prognostic_moisture[i, j, k]
+            q = grid_moisture_fractions(i, j, k, grid, microphysics, ρ[i, j, k], qᵛᵉ, microphysical_fields)
+            Rᵐ = mixture_gas_constant(q, constants)
+            H = Rᵐ * T_k / g
 
             # Compute cell-mean pressure analytically for an isothermal grid
             ph[i, j, k] = p_interface_bottom * (H / Δz) * (1 - exp(-Δz / H))
@@ -42,7 +48,8 @@ function compute_hydrostatic_pressure!(ph, model)
 
     launch!(arch, grid, :xy, _compute_hydrostatic_pressure!,
             ph, grid, dynamics_pressure(model.dynamics), total_density(model.dynamics),
-            model.temperature, model.thermodynamic_constants)
+            model.temperature, specific_prognostic_moisture(model),
+            model.microphysics, model.microphysical_fields, model.thermodynamic_constants)
 
     fill_halo_regions!(ph)
 
