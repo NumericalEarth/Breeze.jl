@@ -8,6 +8,7 @@ on:
       - ".github/workflows/Benchmarks.yml"
       - "benchmarking/**"
       - "src/**"
+      - "ext/BreezeReactantExt/**"
       - "Project.toml"
   pull_request:
     paths: *paths
