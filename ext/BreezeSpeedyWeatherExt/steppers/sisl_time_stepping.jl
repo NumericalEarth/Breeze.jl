@@ -952,7 +952,8 @@ end
 
 # e = x − x_ref (u, v about rest; ρχ about its level means; pˢ about its mean), in `e`'s storage
 function deviation_from_reference!(e, x, fast, ρχ_ref, ρχ_name, F = 1, pᵗ = 0)
-    for (name, f) in pairs(x); parent(e[name]) .= parent(f); end
+    ks = Tuple(keys(x))
+    sisl_pair_update!(_second, Tuple(parent(e[k]) for k in ks), Tuple(parent(x[k]) for k in ks))   # e ← x, one launch per shape
     columns(e[ρχ_name]) .*= F
     columns(e[ρχ_name]) .-= ρχ_ref   # kept as two passes: fused, the intermediate x·F is not rounded to the field type (not bitwise)
     if SISL_LOG_PS[]
