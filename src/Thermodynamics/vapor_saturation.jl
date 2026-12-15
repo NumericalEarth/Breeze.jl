@@ -309,11 +309,16 @@ end
 ##### Dewpoint temperature
 #####
 
+# The condensation surface at the trial dewpoint `T⁺`
+@inline dewpoint_surface(surface, T⁺) = surface
+@inline dewpoint_surface(equilibrium::AbstractPhaseEquilibrium, T⁺) = equilibrated_surface(equilibrium, T⁺)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the dewpoint temperature ``T⁺`` given the vapor pressure `pᵛ`,
-actual temperature `T`, thermodynamic `constants`, and condensation `surface`.
+actual temperature `T`, thermodynamic `constants`, and either a condensation `surface`
+or a phase `equilibrium` model.
 
 The dewpoint temperature is defined as the temperature at which the saturation
 vapor pressure equals the actual vapor pressure:
@@ -322,55 +327,58 @@ vapor pressure equals the actual vapor pressure:
 pᵛ⁺(T⁺) = pᵛ
 ```
 
-This implicit equation is solved using secant iteration, which works with any
-saturation vapor pressure formulation.
+For a phase `equilibrium` model, the condensation surface is evaluated at the dewpoint
+``T⁺``, not at the actual temperature ``T``.
+
+This implicit equation is solved by secant iteration on the residual
+``\\log(pᵛ⁺(T⁺) / pᵛ)`` as a function of ``1 / T⁺``, which is nearly linear by the
+Clausius-Clapeyron relation, so the iteration converges for any relative humidity.
+The first guess is ``T``, and the second guess integrates the Clausius-Clapeyron relation
+with a constant latent heat from ``T`` down to the vapor pressure ``pᵛ``.
 
 If the air is saturated or supersaturated (``pᵛ ≥ pᵛ⁺(T)``), the dewpoint
 equals the actual temperature and `T` is returned.
+
+Air with no vapor (``pᵛ ≤ 0``) has no finite dewpoint. In that case zero is returned,
+the limit of ``T⁺`` as ``pᵛ → 0`` when ``pᵛ⁺(T⁺) → 0`` as ``T⁺ → 0``.
 
 # Arguments
 - `pᵛ`: Vapor pressure (Pa)
 - `T`: Actual temperature (K), used as upper bound and first guess
 - `constants`: `ThermodynamicConstants`
-- `surface`: Surface type for saturation vapor pressure calculation
+- `surface`: Surface type for saturation vapor pressure calculation,
+  or an `AbstractPhaseEquilibrium` that determines the surface from temperature
 
-- `solver`: Iterative solver controlling the secant iteration; the convergence criterion
-  compares the vapor pressure residual against `pᵛ`. When omitted, defaults to
+- `solver`: Iterative solver controlling the secant iteration. The residual is the
+  logarithm of the ratio of saturation to actual vapor pressure, so `reltol` bounds
+  the relative error in vapor pressure. When omitted, defaults to
   `SecantSolver(reltol=1e-4, abstol=0, maxiter=10)`.
 """
 @inline function dewpoint_temperature(pᵛ, T, constants, surface, solver)
-    # First guess: current temperature
-    T⁺₁ = T
-    pᵛ⁺₁ = saturation_vapor_pressure(T⁺₁, constants, surface)
-    r₁ = pᵛ⁺₁ - pᵛ
+    pᵛ⁺ = saturation_vapor_pressure(T, constants, dewpoint_surface(surface, T))
 
     # If saturated or supersaturated, dewpoint equals temperature
-    r₁ ≤ 0 && return T
+    pᵛ ≥ pᵛ⁺ && return T
 
-    # Second guess: lower temperature based on relative humidity
-    ℋ = pᵛ / pᵛ⁺₁  # relative humidity
-    T⁺₂ = T - (1 - ℋ) * 20  # heuristic initial step
+    # Without vapor there is no finite dewpoint
+    pᵛ ≤ 0 && return zero(T)
 
-    @inline residual(T⁺) = saturation_vapor_pressure(T⁺, constants, surface) - pᵛ
+    # Second guess from the Clausius-Clapeyron relation with the latent heat at T,
+    # log(pᵛ / pᵛ⁺) = ℒ / Rᵛ (1/T - 1/T⁺), written for the inverse temperature 1/T⁺
+    Rᵛ = vapor_gas_constant(constants)
+    ℒ = liquid_latent_heat(T, constants)
+    T⁻¹ = inv(T)
+    T⁺⁻¹ = T⁻¹ - Rᵛ / ℒ * log(pᵛ / pᵛ⁺)
 
-    return secant_solve(residual, solver, T⁺₁, T⁺₂, pᵛ)
+    @inline function residual(T⁺⁻¹)
+        T⁺ = inv(T⁺⁻¹)
+        return log(saturation_vapor_pressure(T⁺, constants, dewpoint_surface(surface, T⁺)) / pᵛ)
+    end
+
+    return inv(secant_solve(residual, solver, T⁻¹, T⁺⁻¹, one(T)))
 end
 
 @inline default_dewpoint_solver(T) = SecantSolver(typeof(float(T)); reltol=1e-4, abstol=0, maxiter=10)
 
 @inline dewpoint_temperature(pᵛ, T, constants, surface) =
     dewpoint_temperature(pᵛ, T, constants, surface, default_dewpoint_solver(T))
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Compute the dewpoint temperature using a phase `equilibrium` model to determine
-the condensation surface based on temperature `T`.
-"""
-@inline function dewpoint_temperature(pᵛ, T, constants, equilibrium::AbstractPhaseEquilibrium, solver)
-    surface = equilibrated_surface(equilibrium, T)
-    return dewpoint_temperature(pᵛ, T, constants, surface, solver)
-end
-
-@inline dewpoint_temperature(pᵛ, T, constants, equilibrium::AbstractPhaseEquilibrium) =
-    dewpoint_temperature(pᵛ, T, constants, equilibrium, default_dewpoint_solver(T))
