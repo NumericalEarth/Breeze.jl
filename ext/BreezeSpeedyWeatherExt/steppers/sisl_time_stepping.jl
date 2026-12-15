@@ -886,8 +886,14 @@ end
 store_water_totals!(model) = (SISL_FINAL_WATER_FIXER[] && (model.timestepper.workspace[].water[] = sisl_water_totals(model)); nothing)
 
 # The global area-weighted mean shift δ = (Σa psⁿ − Σa ps⁺)/Σa of pˢ, as a 1-element device array (no host synchronisation)
-global_ps_shift(a, psⁿ, ps⁺) =
-    (sum(Float64.(a) .* Float64.(psⁿ); dims = 1) .- sum(Float64.(a) .* Float64.(ps⁺); dims = 1)) ./ sum(Float64.(a); dims = 1)
+# The products go into a buffer kept per area vector (no temporaries), and Σa, fixed by the grid, is computed once.
+const SISL_AREA_SUMS = IdDict{Any, Any}()
+function global_ps_shift(a, psⁿ, ps⁺)
+    Σa, w = get!(() -> (sum(Float64.(a); dims = 1), similar(a, Float64, length(a))), SISL_AREA_SUMS, a)
+    w .= Float64.(a) .* Float64.(psⁿ); sⁿ = sum(w; dims = 1)
+    w .= Float64.(a) .* Float64.(ps⁺); s⁺ = sum(w; dims = 1)
+    return (sⁿ .- s⁺) ./ Σa
+end
 
 # Float32: δ (~3e-3 Pa per step) is below half an ulp of pˢ (2^-7 Pa for 32768 ≤ pˢ < 131072), so a uniform add rounds to
 # zero. Add one quantum q = 2^-7 Pa at K = round(|δ| N / q) points that rotate with the iteration (stateless: restart-bitwise),
