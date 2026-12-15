@@ -1144,7 +1144,15 @@ function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; ca
     xⁿ = ts.U⁰
     store_previous_surface_pressure!(model.grid)      # PLVD: the layer thicknesses of the start of the step (as MIS's stages); no-op on σ
     fast = sisl_fast_operator(ts, model, Δt)
-    (; geometry, buffers, Lx, e, N, ρχ_ref, θ_ref, ASᵀ, dθdσ, F, m) = sisl_kernels(ts, model)
+    # function barrier: the operator and the workspace are held untyped (built lazily), so the step body is compiled for
+    # their concrete types instead of dispatching dynamically on every call that touches them
+    return sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, ρχ_name, scalar_names, ρ, g, FT, h, β, c₁, xⁿ,
+                           fast, sisl_kernels(ts, model))
+end
+
+function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, ρχ_name, scalar_names, ρ, g, ::Type{FT}, h, β, c₁, xⁿ,
+                         fast, workspace) where FT
+    (; geometry, buffers, Lx, e, N, ρχ_ref, θ_ref, ASᵀ, dθdσ, F, m) = workspace
     store_water_totals!(model)     # the water at the START of this step (after the driver's surface fluxes), so the fixer restores
                                    # only what the transport did, not the evaporation or the fallout outside it
     sisl_layer_mass_factor!(F, m, model.grid, model)      # Δz = m/ρ on PLVD, 1 on σ grids
