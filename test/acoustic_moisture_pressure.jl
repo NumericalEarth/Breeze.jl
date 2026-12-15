@@ -342,3 +342,48 @@ using Breeze.TerrainFollowingDiscretization: materialize_terrain!
     @test maximum(abs, Array(interior(ϖ))) < 1e-12 * content
     @test all(G -> isapprox(G, 1; rtol=1e-12), Array(interior(Gρθ)))
 end
+
+#####
+##### The seam budget of the acoustic loop (`acoustic_divergences`) is the flux of the mean momentum
+##### less that of the stage-entry momentum. The loop's flux of the thermodynamic density carries
+##### θᴸ once the stage end has taken the moisture content back off, so with no perturbation the two
+##### budgets cancel, in cloud whose sensitivity Λᴴ varies along the flow as in clear air.
+#####
+
+using Breeze.AtmosphereModels: acoustic_divergences
+using Breeze.CompressibleEquations: freeze_linearization_state!
+
+@testset "Acoustic seam budget vanishes without a perturbation in cloud" begin
+    FT = Float64
+    Oceananigans.defaults.FloatType = FT
+
+    Lx = 16000
+    grid = RectilinearGrid(default_arch, FT; size=(8, 4), halo=(5, 5), x=(0, Lx), z=(0, 2000),
+                           topology=(Periodic, Flat, Bounded))
+
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); standard_pressure=1e5)
+    microphysics = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium())
+    model = AtmosphereModel(grid; dynamics, microphysics)
+
+    # Cloud whose condensate, and so Λᴴ, varies along a uniform wind.
+    ρqᵉ(x, z) = 0.02 + 0.005 * sinpi(2x / Lx)
+    ρθ(x, z) = 1.1 * (285 + cospi(2x / Lx))
+    set!(model; ρᵈ = 1.1, ρθ, ρqᵉ, u = 10)
+
+    substepper = model.timestepper.substepper
+    update_state!(model)
+    freeze_linearization_state!(substepper, model)
+    fill!(parent(substepper.density_perturbation), 0)
+
+    Λᴴ = Array(interior(substepper.fixed_composition_sensitivity))
+    @test minimum(Λᴴ) > 1
+    @test maximum(Λᴴ) - minimum(Λᴴ) > 1
+
+    divergences = acoustic_divergences(model)
+    evaluate(divergence) = Array(interior(Field(divergence)))
+    budget(n) = evaluate(divergences.mean[n]) .- evaluate(divergences.entry[n])
+    scale = maximum(abs, evaluate(divergences.entry[2]))
+    @test scale > 0
+    @test maximum(abs, budget(1)) < 1e-10 * scale
+    @test maximum(abs, budget(2)) < 1e-10 * scale
+end

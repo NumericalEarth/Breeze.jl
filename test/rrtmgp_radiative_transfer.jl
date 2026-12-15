@@ -7,6 +7,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using Breeze.Thermodynamics: dry_air_gas_constant
 using Dates
 using GPUArraysCore: @allowscalar
 using Oceananigans
@@ -407,6 +408,53 @@ using RRTMGP
         φ = repeat(Array(φnodes(grid, Center())), inner=Nx)
         @test Array(radiation.atmospheric_state.lon) ≈ λ
         @test Array(radiation.atmospheric_state.lat) ≈ φ
+    end
+
+    # A dry isothermal column in exact hydrostatic balance, p = p₀ exp(-z / H). The compressible
+    # pressure carries no-flux halos at both ends, so the boundary levels must be extrapolated
+    # rather than interpolated across the halo, which would put them onto the adjacent layer, halve
+    # the boundary layers' pressure thickness and dry-air column, and leave a single-layer column
+    # with none at all.
+    @testset "Boundary level pressures and column dry air [$(FT), Nz = $Nz]" for FT in test_float_types(), Nz in (1, 4)
+        Oceananigans.defaults.FloatType = FT
+        constants = ThermodynamicConstants(FT)
+        g = constants.gravitational_acceleration
+        Rᵈ = dry_air_gas_constant(constants)
+        p₀ = FT(101325)
+        T₀ = FT(250)
+        H = Rᵈ * T₀ / g
+        Lz = 10kilometers
+
+        grid = RectilinearGrid(default_arch; size=Nz, x=0.0, y=45.0, z=(0, Lz),
+                               topology=(Flat, Flat, Bounded))
+
+        dynamics = CompressibleDynamics(ExplicitTimeStepping(); base_pressure=p₀)
+        radiation = RadiativeTransferModel(grid, ClearSkyOptics(), constants;
+                                           surface_temperature = 300,
+                                           surface_emissivity = 0.98,
+                                           surface_albedo = 0.1,
+                                           solar_constant = 1361)
+
+        clock = Clock(time=DateTime(2024, 6, 21, 12, 0, 0))
+        model = AtmosphereModel(grid; clock, dynamics, radiation, thermodynamic_constants=constants)
+        ρ_exact(z) = p₀ * exp(-z / H) / (Rᵈ * T₀)
+        set!(model; ρ=ρ_exact, T=T₀, qᵗ=0, enforce_mass_conservation=false)
+
+        as = radiation.atmospheric_state
+        p_lev = vec(Array(as.p_lev))
+        p_lay = vec(Array(view(as.layerdata, 2, :, 1)))
+        column_dry = vec(Array(view(as.layerdata, 1, :, 1)))
+
+        @test p_lev[1] ≈ p₀ rtol=10sqrt(eps(FT))
+        @test p_lev[Nz+1] ≈ p₀ * exp(-Lz / H) rtol=10sqrt(eps(FT))
+        @test all(p_lev[1:Nz] .> p_lay .> p_lev[2:Nz+1])
+
+        # The dry-air column (molecules / cm²) of the whole domain is the hydrostatic mass p / g
+        # between its bottom and top faces.
+        ℕᴬ = FT(6.02214076e23)
+        mᵈ = constants.dry_air.molar_mass  # kg / mol
+        total_column_dry = (p₀ - p₀ * exp(-Lz / H)) / g / mᵈ * ℕᴬ / FT(1e4)
+        @test sum(column_dry) ≈ total_column_dry rtol=10sqrt(eps(FT))
     end
 
     @testset "Column batch rows" begin
@@ -1175,6 +1223,46 @@ end
         Δz = 10kilometers / Nz  # the grid is uniform in z
         column_heating = Δz * sum(Array(interior(radiation.flux_divergence)))
         @test column_heating ≈ ℐ_net[1] - ℐ_net[end] rtol = sqrt(eps(FT))
+    end
+end
+
+@testset "Gray RRTMGP boundary level pressures [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    constants = ThermodynamicConstants()
+    g = constants.gravitational_acceleration
+    Rᵈ = dry_air_gas_constant(constants)
+    p₀ = FT(101325)
+    T₀ = FT(250)
+    H = Rᵈ * T₀ / g
+    Lz = 10kilometers
+
+    # A dry isothermal column in exact hydrostatic balance: p = p₀ exp(-z / H). The compressible
+    # pressure carries no-flux halos at both ends, so the boundary levels must be extrapolated
+    # rather than interpolated across the halo, which would put them onto the adjacent layer
+    # (and leave a single-layer column with no pressure thickness at all).
+    for Nz in (1, 4)
+        grid = RectilinearGrid(default_arch; size=Nz, x=0.0, y=45.0, z=(0, Lz),
+                               topology=(Flat, Flat, Bounded))
+
+        dynamics = CompressibleDynamics(ExplicitTimeStepping(); base_pressure=p₀)
+        radiation = RadiativeTransferModel(grid, GrayOptics(), constants;
+                                           surface_temperature = 300,
+                                           surface_emissivity = 0.98,
+                                           surface_albedo = 0.1,
+                                           solar_constant = 1361)
+
+        clock = Clock(time=DateTime(2024, 6, 21, 16, 0, 0))
+        model = AtmosphereModel(grid; clock, dynamics, radiation, thermodynamic_constants=constants)
+        ρ_exact(z) = p₀ * exp(-z / H) / (Rᵈ * T₀)
+        set!(model; ρ=ρ_exact, T=T₀, qᵗ=0, enforce_mass_conservation=false)
+
+        p_lev = vec(Array(radiation.atmospheric_state.p_lev))
+        p_lay = vec(Array(radiation.atmospheric_state.p_lay))
+
+        @test length(p_lev) == Nz + 1
+        @test p_lev[1] ≈ p₀ rtol=10sqrt(eps(FT))
+        @test p_lev[Nz+1] ≈ p₀ * exp(-Lz / H) rtol=10sqrt(eps(FT))
+        @test all(p_lev[1:Nz] .> p_lay .> p_lev[2:Nz+1])
     end
 end
 

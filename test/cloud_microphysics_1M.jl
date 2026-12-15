@@ -1634,6 +1634,34 @@ using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMic
     @test @allowscalar isapprox(ρnʳ_field[1, 1, 1], expected, rtol=100eps(FT))
 end
 
+@testset "NumberConcentration: one-moment rain is zero in empty cells [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(1, 1, 3), x=(0, 100), y=(0, 100), z=(0, 300))
+
+    constants = ThermodynamicConstants()
+    reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
+    dynamics = AnelasticDynamics(reference_state)
+
+    microphysics = OneMomentCloudMicrophysics()
+    model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, microphysics)
+
+    # Rainy bottom cell, empty middle cell, and a slightly negative top cell.
+    qʳ_value = FT(1e-3)
+    set!(model; θ=300, qᵗ=FT(0.020), qʳ=(x, y, z) -> z < 100 ? qʳ_value : zero(FT))
+    @allowscalar model.microphysical_fields.ρqʳ[1, 1, 3] = -FT(1e-6)
+
+    ρnʳ = Field(number_concentration(model, :rain))
+    compute!(ρnʳ)
+
+    rain = microphysics.categories.parameters.precip.rain
+    ρ = @allowscalar reference_state.density[1, 1, 1]
+    expected = get_n0(rain.pdf, qʳ_value, ρ) * lambda_inverse(rain.pdf, rain.mass, qʳ_value, ρ)
+
+    @test @allowscalar isapprox(ρnʳ[1, 1, 1], expected, rtol=100eps(FT))
+    @test @allowscalar ρnʳ[1, 1, 2] == 0
+    @test @allowscalar ρnʳ[1, 1, 3] == 0
+end
+
 @testset "NumberConcentration: one-moment snow (mixed phase) [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))

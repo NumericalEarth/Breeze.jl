@@ -407,6 +407,8 @@ using Breeze.Thermodynamics: dry_air_gas_constant, compute_hydrostatic_reference
                              surface_pressure_from_cell_center
 using Breeze.AtmosphereModels: dynamics_pressure, standard_pressure, total_density,
                                density_potential_temperature
+using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
+using Breeze.Thermodynamics: TetensFormula
 using Oceananigans.TurbulenceClosures: buoyancy_force
 using Oceananigans
 using Oceananigans.Operators: Δzᶜᶜᶜ
@@ -483,6 +485,119 @@ using GPUArraysCore: @allowscalar
     θᵇ_density_field = Field(θᵇ_density)
     @test all(isfinite.(interior(θᵇ_density_field)))
     @test all(interior(θᵇ_density_field) .> 0)
+end
+
+# Equivalent and stability-equivalent potential temperature are conserved along reversible
+# moist adiabats, both before and after the parcel saturates.
+@testset "Equivalent potential temperature conservation" begin
+    using Breeze.AtmosphereModels.Diagnostics: equivalent_potential_temperature,
+                                               stability_equivalent_potential_temperature
+    using Breeze.Thermodynamics: mixture_heat_capacity, liquid_latent_heat,
+                                 saturation_vapor_pressure, PlanarLiquidSurface
+
+    constants = ThermodynamicConstants(Float64)
+    pˢᵗ = 1e5
+    Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
+    θᵉ(T, p, q) = equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+    θᵇ(T, p, q) = stability_equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+
+    # Unsaturated adiabat: T = θ (p / pˢᵗ)^(Rᵐ / cᵖᵐ) with constant vapor
+    q = MoistureMassFractions(0.005, 0.0, 0.0)
+    κᵐ = mixture_gas_constant(q, constants) / mixture_heat_capacity(q, constants)
+    pressures = range(1e5, 8e4, length=5)
+    temperatures = [300 * (p / pˢᵗ)^κᵐ for p in pressures]
+    @test all(Breeze.Thermodynamics.relative_humidity.(temperatures, pressures, Ref(q), Ref(constants)) .< 1)
+    θᵉs = θᵉ.(temperatures, pressures, Ref(q))
+    θᵇs = θᵇ.(temperatures, pressures, Ref(q))
+    @test all(θᵉs .≈ θᵉs[1])
+    @test all(θᵇs .≈ θᵇs[1])
+
+    # Reversible adiabat through the lifting condensation level. Above it, the first law per unit
+    # mass, cᵖᵐ dT + ℒˡ dqᵛ = Rᵐ T dp / p, is integrated with qᵛ = qᵛ⁺(T, p) at fixed qᵗ.
+    qᵗ = 0.015
+    qᵈ = 1 - qᵗ
+    pᵛ⁺(T) = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    qᵛ⁺(T, p) = qᵈ * Rᵈ / Rᵛ * pᵛ⁺(T) / (p - pᵛ⁺(T))
+    fractions(T, p) = (qᵛ = min(qᵗ, qᵛ⁺(T, p)); MoistureMassFractions(qᵛ, qᵗ - qᵛ, 0.0))
+
+    function dTdp(T, p)
+        q = fractions(T, p)
+        cᵖᵐ = mixture_heat_capacity(q, constants)
+        Rᵐ = mixture_gas_constant(q, constants)
+        ℒˡ = liquid_latent_heat(T, constants)
+        δ = 1e-3
+        ∂qᵛ∂T = (qᵛ⁺(T + δ, p) - qᵛ⁺(T - δ, p)) / 2δ
+        ∂qᵛ∂p = - qᵛ⁺(T, p) / (p - pᵛ⁺(T))
+        return (Rᵐ * T / p - ℒˡ * ∂qᵛ∂p) / (cᵖᵐ + ℒˡ * ∂qᵛ∂T)
+    end
+
+    # Lift dry adiabatically from 1000 hPa to the lifting condensation level, found by bisection
+    T₀, p₀ = 300.0, 1e5
+    q₀ = fractions(T₀, p₀)
+    @test q₀.liquid == 0
+    θᵉ₀ = θᵉ(T₀, p₀, q₀)
+    θᵇ₀ = θᵇ(T₀, p₀, q₀)
+
+    κᵐ = mixture_gas_constant(q₀, constants) / mixture_heat_capacity(q₀, constants)
+    Tᵈ(p) = T₀ * (p / p₀)^κᵐ
+    pᴸ, pᴴ = 5e4, p₀
+    for _ in 1:60
+        pᴹ = (pᴸ + pᴴ) / 2
+        qᵛ⁺(Tᵈ(pᴹ), pᴹ) > qᵗ ? (pᴴ = pᴹ) : (pᴸ = pᴹ)
+    end
+    T, p = Tᵈ(pᴴ), pᴴ
+    @test θᵉ(T, p, fractions(T, p)) ≈ θᵉ₀
+    @test θᵇ(T, p, fractions(T, p)) ≈ θᵇ₀
+
+    # Then integrate the saturated adiabat to 500 hPa with fourth-order Runge-Kutta
+    N = 1000
+    Δp = (5e4 - p) / N
+    for n in 1:N
+        k₁ = dTdp(T, p)
+        k₂ = dTdp(T + Δp/2 * k₁, p + Δp/2)
+        k₃ = dTdp(T + Δp/2 * k₂, p + Δp/2)
+        k₄ = dTdp(T + Δp * k₃, p + Δp)
+        T += Δp * (k₁ + 2k₂ + 2k₃ + k₄) / 6
+        p += Δp
+    end
+
+    q = fractions(T, p)
+    @test q.liquid > 0.005
+    @test θᵉ(T, p, q) ≈ θᵉ₀ rtol=1e-8
+    @test θᵇ(T, p, q) ≈ θᵇ₀ rtol=1e-8
+
+    # θᵇ depends on total moisture, not only on liquid, so it differs from θᵉ without condensate too
+    @test θᵇ(T, p, MoistureMassFractions(qᵛ⁺(T, p), 0.0, 0.0)) > θᵉ(T, p, MoistureMassFractions(qᵛ⁺(T, p), 0.0, 0.0))
+
+    # Conservation alone cannot tell θᵉ or θᵇ from any function of them and qᵗ, so also compare
+    # values with the mixing-ratio forms: equation 4.5.11 of Emanuel (1994) for θᵉ, and equations
+    # (16)-(17) of Durran and Klemp (1982) for θᵇ, extended to subsaturated air by the ℋ factor.
+    cᵖᵈ = constants.dry_air.heat_capacity
+    cˡ = constants.liquid.heat_capacity
+    Tᵣ = constants.energy_reference_temperature
+    function mixing_ratio_forms(T, p, q)
+        qᵈ = 1 - q.vapor - q.liquid - q.ice
+        rᵛ = q.vapor / qᵈ
+        rᵗ = (q.vapor + q.liquid + q.ice) / qᵈ
+        pᵛ = p * rᵛ / (Rᵈ / Rᵛ + rᵛ)
+        pᵈ = p - pᵛ
+        ℋ = pᵛ / pᵛ⁺(T)
+        ℒˡ = liquid_latent_heat(T, constants)
+        cᵖ = cᵖᵈ + rᵗ * cˡ
+        θᵉ_emanuel = T * (pˢᵗ / pᵈ)^(Rᵈ / cᵖ) * ℋ^(- rᵛ * Rᵛ / cᵖ) * exp(ℒˡ * rᵛ / (cᵖ * T))
+        θᵉ_dry = T * (pˢᵗ / pᵈ)^(Rᵈ / cᵖᵈ) * ℋ^(- rᵛ * Rᵛ / cᵖᵈ) * exp(ℒˡ * rᵛ / (cᵖᵈ * T))
+        θ_durran_klemp = θᵉ_dry * (T / Tᵣ)^(cˡ * rᵗ / cᵖᵈ)
+        return θᵉ_emanuel, θ_durran_klemp
+    end
+
+    for (T, p, q) in ((T, p, fractions(T, p)),
+                      (300.0, 1e5, MoistureMassFractions(0.01, 0.0, 0.0)),
+                      (250.0, 5e4, MoistureMassFractions(0.002, 0.001, 0.001)))
+        θᵉ_emanuel, θ_durran_klemp = mixing_ratio_forms(T, p, q)
+        @test θᵉ(T, p, q) ≈ θᵉ_emanuel rtol=1e-12
+        @test θᵇ(T, p, q) ≈ θ_durran_klemp rtol=1e-12
+    end
 end
 
 # Regression test for #659 / PR #656: the definition of virtual potential temperature. The buoyancy
@@ -618,6 +733,60 @@ end
     end
 end
 
+@testset "Dewpoint temperature inversion [$(FT)]" for FT in test_float_types()
+    using Breeze.Thermodynamics: dewpoint_temperature, saturation_vapor_pressure, equilibrated_surface,
+                                 PlanarLiquidSurface, PlanarIceSurface, MixedPhaseEquilibrium
+
+    constants = ThermodynamicConstants(FT)
+    surface_at(surface, T) = surface
+    surface_at(equilibrium::MixedPhaseEquilibrium, T) = equilibrated_surface(equilibrium, T)
+    pᵛ⁺(T, surface) = saturation_vapor_pressure(T, constants, surface_at(surface, T))
+
+    for surface in (PlanarLiquidSurface(), PlanarIceSurface(), MixedPhaseEquilibrium(FT)), T in FT.((300, 280, 250))
+        # Dewpoint of saturated air is the temperature
+        @test dewpoint_temperature(pᵛ⁺(T, surface), T, constants, surface) == T
+
+        # Dewpoint decreases monotonically with relative humidity, and inverts the saturation
+        # vapor pressure on the surface evaluated at the dewpoint, down to very dry air
+        ℋs = FT.((0.99, 0.9, 0.5, 0.1, 1e-2, 1e-4, 1e-6))
+        T⁺s = [dewpoint_temperature(ℋ * pᵛ⁺(T, surface), T, constants, surface) for ℋ in ℋs]
+        @test all(diff(T⁺s) .< 0)
+        @test all(T⁺s .> 100)
+        @test all(isapprox.(pᵛ⁺.(T⁺s, Ref(surface)), ℋs .* pᵛ⁺(T, surface), rtol=FT(2e-4)))
+
+        # Air with no vapor has dewpoint zero, the limit of T⁺ as pᵛ → 0
+        @test dewpoint_temperature(zero(FT), T, constants, surface) == 0
+    end
+
+    # Mixed-phase air whose dewpoint is colder than its temperature and below freezing
+    equilibrium = MixedPhaseEquilibrium(FT)
+    T⁺ = dewpoint_temperature(FT(100), FT(280), constants, equilibrium)
+    @test T⁺ < equilibrium.freezing_temperature
+    @test pᵛ⁺(T⁺, equilibrium) ≈ 100 rtol=FT(2e-4)
+
+    # Very dry air with a dewpoint far below its temperature
+    T⁺ = dewpoint_temperature(pᵛ⁺(FT(151), PlanarIceSurface()), FT(273.16), constants, PlanarIceSurface())
+    @test T⁺ ≈ 151 rtol=FT(1e-4)
+
+    # The diagnostic uses the condensation surface at the dewpoint, and returns zero for dry air
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(1, 1, 4), extent=(1, 1, 1000))
+    microphysics = SaturationAdjustment(FT; equilibrium)
+    model = AtmosphereModel(grid; microphysics)
+    set!(model, θ=280, qᵗ=FT(1e-3))
+    T⁺ = Array(interior(Field(DewpointTemperature(model))))
+    pᵣ = Array(interior(model.dynamics.reference_state.pressure))
+    qᵛ = FT(1e-3)
+    Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
+    pᵛ = @. pᵣ * qᵛ * Rᵛ / ((1 - qᵛ) * Rᵈ + qᵛ * Rᵛ)
+    @test all(T⁺ .< equilibrium.freezing_temperature)
+    @test all(isapprox.(pᵛ⁺.(T⁺, Ref(equilibrium)), pᵛ, rtol=FT(2e-4)))
+
+    set!(model, θ=280, qᵗ=0)
+    @test all(interior(Field(DewpointTemperature(model))) .== 0)
+end
+
 @testset "Supersaturation diagnostics [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch; size=(2, 2, 8), extent=(100, 100, 1000))
@@ -721,6 +890,58 @@ end
     set!(model.dynamics.pressure_anomaly, FT(1000))
     ph_with_shifted_gauge = Breeze.AtmosphereModels.compute_hydrostatic_pressure!(CenterField(grid), model)
     @test ph_with_shifted_gauge ≈ ph
+end
+
+@testset "Moist hydrostatic pressure computation [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(1, 1, 20), x=(0, 1000), y=(0, 1000), z=(0, 10000))
+    # The Kessler scheme requires the Tetens saturation vapor pressure.
+    constants = ThermodynamicConstants(FT; saturation_vapor_pressure=TetensFormula(FT))
+    g = constants.gravitational_acceleration
+    p₀ = FT(101325)
+    T₀ = FT(300)
+
+    # Condensate carries mass but exerts no partial pressure, so it enters the mixture gas constant
+    # through the dry-air fraction qᵈ = 1 - qᵛ - qˡ. The Kessler case distinguishes Rᵐ from both
+    # the dry Rᵈ and a vapor-only (1 - qᵛ) Rᵈ + qᵛ Rᵛ.
+    cases = (vapor = (microphysics = nothing,
+                      q = MoistureMassFractions(FT(0.02)),
+                      moisture = (; qᵗ = FT(0.02))),
+             condensate = (microphysics = DCMIP2016KesslerMicrophysics(FT),
+                           q = MoistureMassFractions(FT(0.015), FT(0.005)),
+                           moisture = (qᵛ = FT(0.015), qᶜˡ = FT(0.003), qʳ = FT(0.002))))
+
+    for (name, case) in pairs(cases)
+        @testset "$name" begin
+            dynamics = CompressibleDynamics(ExplicitTimeStepping(); base_pressure=p₀)
+            model = AtmosphereModel(grid; dynamics, microphysics=case.microphysics,
+                                    thermodynamic_constants=constants)
+
+            # An isothermal moist column in exact hydrostatic balance, ∂p/∂z = -ρg with
+            # ρ = p / (Rᵐ T₀), decays with the moist scale height Hᵐ = Rᵐ T₀ / g.
+            Rᵐ = mixture_gas_constant(case.q, constants)
+            Hᵐ = Rᵐ * T₀ / g
+            ρ_exact(x, y, z) = p₀ * exp(-z / Hᵐ) / (Rᵐ * T₀)
+            # Temperature is set after the moisture, so that its inversion sees the condensate.
+            set!(model; ρ=ρ_exact, case.moisture..., enforce_mass_conservation=false)
+            set!(model; T=T₀, enforce_mass_conservation=false)
+
+            T_interior = interior(model.temperature)
+            @test @allowscalar maximum(abs.((T_interior .- T₀) ./ T₀)) < FT(1e-5)
+
+            ph = Breeze.AtmosphereModels.compute_hydrostatic_pressure!(CenterField(grid), model)
+
+            # The exact cell mean of p₀ exp(-z / Hᵐ) over each cell.
+            p_expected = CenterField(grid)
+            @allowscalar for k in 1:grid.Nz
+                zᵇ = znode(1, 1, k, grid, Center(), Center(), Face())
+                Δz = Δzᶜᶜᶜ(1, 1, k, grid)
+                p_expected[1, 1, k] = p₀ * exp(-zᵇ / Hᵐ) * (Hᵐ / Δz) * (1 - exp(-Δz / Hᵐ))
+            end
+
+            @test interior(ph) ≈ interior(p_expected) rtol=10sqrt(eps(FT))
+        end
+    end
 end
 
 @testset "Azimuthal-mean diagnostic [$(FT)]" for FT in test_float_types()
