@@ -11,8 +11,8 @@ algorithms dispatch on:
 * [`NewtonSolver`](@ref) and [`SecantSolver`](@ref) iterate until a tolerance-based
   convergence criterion is met (or `maxiter` is reached).
 * [`FixedIterations`](@ref) performs an exact number of iterations with no convergence
-  test at all. Because the trip count is fixed, the loop unrolls to straight-line code,
-  which is required for Reactant tracing and cheap reverse-mode differentiation
+  test that ends the loop. Because the trip count is fixed, the loop unrolls to
+  straight-line code, which is required for Reactant tracing and cheap reverse-mode differentiation
   (a tolerance-based `while` loop traces to an XLA `while` op whose adjoint is
   pathological — see NumericalEarth/Breeze.jl#767).
 * `nothing` means "do not iterate": the algorithm returns its initial guess
@@ -40,7 +40,8 @@ The choice between `reltol` and `abstol` follows the *natural scale* of the resi
   few units in the last place of `scale`: in `Float32` near 300 K that is ~1e-4 K, the default
   `abstol` itself. [`secant_solve`](@ref) therefore stops once `|r| ≤ 30 eps(scale)`
   whatever the solver's tolerances, because a secant slope formed from residuals at the noise
-  level is noise and can throw the iterate arbitrarily far.
+  level is noise and can throw the iterate arbitrarily far. Under `FixedIterations` the loop
+  runs its count, and each step past that point leaves the iterate where it is.
 
 Iteration caps reflect each method's convergence order and role: the quadratically-convergent
 Newton inversion caps at `maxiter = 8`, the superlinear secant temperature solves cap at
@@ -126,6 +127,9 @@ SecantSolver(FT::DataType=Oceananigans.defaults.FloatType; reltol=0, abstol=1e-4
 $(TYPEDEF)
 
 A solver that performs exactly `iterations` iterations with no convergence test.
+
+In [`secant_solve`](@ref), an iteration whose residual is already within its rounding noise
+leaves the iterate unchanged, so a count larger than the solve needs is harmless.
 
 The fixed trip count means the iteration unrolls to straight-line, branch-free code,
 making it the right choice for Reactant tracing and reverse-mode differentiation,
@@ -238,7 +242,8 @@ last term is the residual's rounding noise (see the tolerance conventions in [`S
 The iteration is controlled by `solver`:
 
 * `SecantSolver`: iterate until the residual converges or `maxiter` is reached
-* `FixedIterations`: perform exactly `iterations` secant steps (no convergence test)
+* `FixedIterations`: perform exactly `iterations` secant iterations; one whose residual is
+  already within its rounding noise, `|r| ≤ 30 eps(scale)`, leaves the iterate unchanged
 
 A degenerate step (`r₂ = r₁`, slope undefined) terminates a `SecantSolver` iteration
 at the current iterate and leaves a `FixedIterations` iterate unchanged.
@@ -280,13 +285,14 @@ end
 @inline function secant_solve(residual, solver::FixedIterations, x₁, x₂, scale)
     r₁ = residual(x₁)
     r₂ = residual(x₂)
+    tolerance = rounding_noise(scale)
     for _ in 1:solver.iterations
-        ΔxΔr = (x₂ - x₁) / (r₂ - r₁)
-        valid_step = isfinite(ΔxΔr)
-        ΔxΔr = ifelse(valid_step, ΔxΔr, zero(ΔxΔr))
+        Δr = r₂ - r₁
+        stepping = (abs(r₂) > tolerance) & (Δr != 0)
+        Δx = ifelse(stepping, r₂ * (x₂ - x₁) / ifelse(stepping, Δr, one(Δr)), zero(x₂))
 
         x₁, r₁ = x₂, r₂
-        x₂ -= r₂ * ΔxΔr
+        x₂ -= Δx
         r₂ = residual(x₂)
     end
     return x₂

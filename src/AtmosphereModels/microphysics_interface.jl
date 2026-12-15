@@ -691,13 +691,15 @@ never itself prognostic and therefore works for any of them.
 """
 const total_moisture_density_name = :ρqᵗ
 
+# Foldable, so that a name known at compile time gives one known at compile time, and the field it
+# looks up in a `NamedTuple` is inferred (`specific_prognostic_moisture`, `specific_scalar_fields`).
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Strip the leading `ρ` from a density-weighted field name to obtain
 the specific (per-mass) name. For example, `:ρqᶜˡ` → `:qᶜˡ`.
 """
-specific_field_name(name::Symbol) = (s = string(name); Symbol(s[nextind(s, 1):end]))
+Base.@assume_effects :foldable specific_field_name(name::Symbol) = (s = string(name); Symbol(s[nextind(s, 1):end]))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -1621,6 +1623,14 @@ example a specific saturation vapor pressure formula) extend this method to thro
 failure surfaces as an opaque dynamic `getproperty` / GPU compilation error.
 """
 validate_microphysics(microphysics, thermodynamic_constants) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Validate that `microphysics` supports the model's thermodynamic `formulation` (a `Symbol` or a
+formulation) on `dynamics`, at model construction. Defaults to a no-op.
+"""
+validate_microphysics_formulation(microphysics, formulation, dynamics) = nothing
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

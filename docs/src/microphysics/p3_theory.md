@@ -68,10 +68,11 @@ consequences:
 - **Hard prognostic clamps are replaced by tendency-form relaxations.** The global
   ice-number cap, for example, becomes a relaxation sink toward ``N^i_{\max}/ρ``
   over `sink_limiting_timescale` (default 10 s) rather than an instantaneous cap.
-- **Per-Δt depletion rates use a fixed timescale.** Cooper nucleation and
-  homogeneous freezing relax over `ice_nucleation_timescale` /
-  `homogeneous_freezing_timescale` (both 10 s by default) rather than over
-  ``1/Δt``; CCN activation uses its own `aerosol.activation_timescale`
+- **Per-Δt depletion rates use a fixed timescale.** Homogeneous freezing relaxes
+  over `homogeneous_freezing_timescale` (10 s by default) rather than over
+  ``1/Δt``. Cooper nucleation relaxes over `ice_nucleation_timescale`, advanced by
+  backward Euler over the stage where the stage interval is known (see Ice
+  Nucleation below); CCN activation uses its own `aerosol.activation_timescale`
   (default 1 s). Every per-species sink budget is likewise sized against
   `sink_limiting_timescale`. For a single forward update no longer than that
   interval, the limited P3 sinks cannot remove more than their donor reservoir.
@@ -349,7 +350,8 @@ fraction [kg/kg] and ``ρq^x`` a partial density [kg/m³].
 identifiers, the species label rides in the superscript — ``q^{cl}``, ``n^r``,
 ``ρq^i`` — never in the subscript. The labels are `cl` (cloud liquid), `r` (rain),
 `i` (dry ice), `f` (rime, i.e. frozen accretion), `wi` (liquid coating on ice),
-`v` (vapor), and `a` (aerosol). Subscripts are reserved for process names,
+`v` (vapor), `a` (aerosol), and `inp` (ice-nucleating particles, ``N^{inp}``,
+``n^{inp}``). Subscripts are reserved for process names,
 thresholds, and indices. Where a symbol carries both, the code form puts the
 species superscript immediately after the letter and the subscript last, so the
 rain PSD intercept ``N_0^r`` is `Nʳ₀` — the species stays adjacent to the letter it
@@ -1796,41 +1798,34 @@ Active when ``T < \mathbb{C}_{\mathrm{nucl},1} = 258.15`` K (``-15°``C) and the
 supersaturation ``\mathscr{S}^i \ge \mathbb{C}_{\mathrm{nucl},2}`` (default 5%).
 [Cooper (1986)](@cite Cooper1986):
 
-```math
-n_\text{Cooper} = \mathbb{C}_{\mathrm{nucl},5}
-    \exp\!\left[\mathbb{C}_{\mathrm{nucl},6}(T_0 - T)\right] \rho^{-1},
-```
-
-with ``\mathbb{C}_{\mathrm{nucl},5} = 5`` m⁻³ and
-``\mathbb{C}_{\mathrm{nucl},6} = 0.304`` K⁻¹. The equilibrium
-ice number is capped at the global maximum:
+the number density of ice-nucleating particles is
 
 ```math
-n_\text{eq} = \min\!\left(n_\text{Cooper},\;
-    \mathbb{C}_{\mathrm{nucl},3}/ρ\right),\qquad
-\mathbb{C}_{\mathrm{nucl},3} = 10^5\,\mathrm{m}^{-3}.
+N^{inp} = \min\!\left(\mathbb{C}_{\mathrm{nucl},5}
+    \exp\!\left[\mathbb{C}_{\mathrm{nucl},6}(T_0 - T)\right],\;
+    \mathbb{C}_{\mathrm{nucl},3}\right),
 ```
 
-An instantaneous rate ``(n_\text{eq} - n^i)/Δt`` would require the host Δt, so
-Breeze uses a fixed-timescale relaxation toward ``n_\text{eq}`` instead:
+with ``\mathbb{C}_{\mathrm{nucl},5} = 5`` m⁻³, ``\mathbb{C}_{\mathrm{nucl},6} = 0.304`` K⁻¹,
+and the cap ``\mathbb{C}_{\mathrm{nucl},3} = 10^5`` m⁻³. Per unit mass,
+``n^{inp} = N^{inp}/ρ``. The ice number relaxes toward ``n^{inp}`` over the timescale
+``τ^{nucl} = \mathbb{C}_{\mathrm{nucl},4} = 10`` s. Advanced by backward Euler over a
+stage of length ``Δt``, the relaxation closes the gap by ``(n^{inp} - n^i)\,Δt/(τ^{nucl} + Δt)``
+and never passes ``n^{inp}``, which gives the rate
 
 ```math
 \dot{n}_\text{nucl} = \max\!\left(0,\,
-    \frac{n_\text{eq} - n^i}{\mathbb{C}_{\mathrm{nucl},4}}\right),
-\qquad \mathbb{C}_{\mathrm{nucl},4} = 10\;\mathrm{s}.
+    \frac{n^{inp} - n^i}{τ^{nucl} + Δt}\right).
 ```
+
+Where the stage interval is not known (the gridless rates, and before the first time step),
+``Δt = 0`` and the relaxation is explicit.
 
 The mass rate is
 ``\dot{q}_\text{nucl} = \mathbb{C}_{\mathrm{form},1}
 \dot{n}_\text{nucl}``, where the default
 ``\mathbb{C}_{\mathrm{form},1} = (4π/3) ρ_i (1\,μ\mathrm{m})^3`` uses
 ``ρ_i = 900`` kg/m³.
-
-!!! note "Tendency-only relaxation timescale"
-    A subcycling implementation can use ``1/Δt`` because it knows its own Δt;
-    Breeze's tendency-only P3 does not see the host Δt and falls back to a
-    fixed 10 s relaxation. For ``Δt \ll 10`` s this under-produces and for
-    ``Δt \gg 10`` s it over-produces relative to a Δt-paced rate.
 
 #### Global ice-number cap
 
