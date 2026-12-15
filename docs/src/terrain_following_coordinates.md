@@ -245,8 +245,8 @@ via ``s_2``. By the time you reach the upper atmosphere the small-scale terrain
 has effectively disappeared from the coordinate surfaces, eliminating its
 spurious imprint on the wave field aloft.
 
-In Breeze the `h_1, h_2` split is done automatically: `materialize_terrain!`
-evaluates the total ``h``, then smooths it with a low-pass filter to get
+On a single grid `materialize_terrain!` computes both components.
+It evaluates the total ``h``, then smooths it with a low-pass filter to get
 ``h_1``, taking ``h_2 = h - h_1``. The split, slopes ``\partial_x h_1, \partial_x
 h_2``, and basis functions are stored on the discretisation.
 
@@ -269,12 +269,36 @@ b(r) = \frac{\sinh\!\big((\eta_h - \eta) / (s \, \eta_h)\big)}{\sinh(1/s)} \quad
 so the coordinate surfaces are exactly flat above ``\eta_h z_\text{top}``. For large ``s``
 the decay is nearly linear in ``r`` below ``\eta_h z_\text{top}``, which spreads the
 terrain compression over the column instead of piling it into the lowest layer.
-The derivative of ``b`` jumps at ``\eta_h z_\text{top}``, so the layer thickness over
-terrain changes there by the fraction ``h \coth(1/s) / (s \, \eta_h z_\text{top})``.
 
 ```julia
-formulation = SLEVEDecay(flat_fraction = 0.7, decay_scale = 10)
+using Breeze.TerrainFollowingDiscretization: SLEVEDecay
+
+formulation = SLEVEDecay(flat_fraction=0.7, decay_scale=10)
 ```
+
+Choose ``0 < η_h ≤ 1`` and ``s > 0``. Write ``H = η_h z_\text{top}``.
+The steepest decay is at the ground, where ``b'(0) = -\coth(1/s)/(s H)``.
+For levels to stay ordered, ``1 + h b'(0)`` must be positive, so
+
+```math
+h < s H \tanh(1/s).
+```
+
+With a 10 km lid and ``η_h = s = 0.5``, terrain must stay below 2410.07 m.
+Raise the cutoff or increase the decay scale if a mountain exceeds this limit.
+[`materialize_terrain!`](@ref) checks the interpolated halo heights too.
+Even below that limit a thin layer can collapse when heights are rounded
+to the grid precision. If the distance from a center to either face is
+comparable to roundoff, increase the spacing or use a `Float64` grid.
+
+At ``H`` the derivative jumps from ``-1/(s H \sinh(1/s))`` to zero.
+A layer spanning the cutoff samples both sides. Breeze uses the actual
+spacing ``Δz = Δr + h Δb``, with ``Δb`` taken between the two faces bounding
+a cell or the two centers bounding an interior face. At a wall, the nearest
+ghost center mirrors the interior center in physical height.
+
+For Lagrangian particles use `LinearDecay` or `TwoLevelDecay`. `SLEVEDecay`
+does not yet provide the inverse coordinate map needed to locate a particle.
 
 ### Hybrid / Klemp (2011)
 
@@ -338,15 +362,16 @@ the formula is
 
 ```julia
 @inline function terrain_following_σ(i, j, k, grid, f::LinearDecay, ℓx, ℓy, ℓz)
-    h = _h(i, j, grid, f.h, ℓx, ℓy)
-    return 1 + h * _b′_linear(f.z_top)
+    h = terrain_at_stagger(i, j, grid, f.h, ℓx, ℓy)
+    return 1 + h * b′_linear(f.z_top)
 end
 ```
 
-(`_b′_linear(z_top) = -1/z_top`). For TwoLevelDecay it's the same with two contributions
-``h_1 b_1'(r) + h_2 b_2'(r)``.
+Here `b′_linear(z_top) = -1/z_top`. `TwoLevelDecay` uses the two pointwise
+derivatives ``h_1 b_1'(r) + h_2 b_2'(r)``. `SLEVEDecay` uses the divided
+difference ``Δb/Δr`` at each stagger to account for the jump at the cutoff.
 
-All vertical spacings are derived through the same Jacobian:
+All vertical spacings follow from this Jacobian. For example,
 
 ```julia
 @inline Oceananigans.Operators.Δzᶜᶜᶜ(i, j, k, grid::TerrainFollowingGrid) =
@@ -354,7 +379,7 @@ All vertical spacings are derived through the same Jacobian:
     σⁿ(i, j, k, grid, Center(), Center(), Center())
 ```
 
-— and analogously for every `(ℓx, ℓy, ℓz)` stagger combination.
+The same identity holds at the other staggers.
 
 ### Slope arrays
 
@@ -371,20 +396,10 @@ The formulation stores the precomputed horizontal slopes of ``h`` (or of
 ∂y_h₁ :: SY  ; ∂y_h₂ :: SY
 ```
 
-These are filled by a kernel (in `src/TerrainFollowingDiscretization/materialize_terrain.jl`):
-
-```julia
-@kernel function _compute_terrain_slopes!(∂x_h, ∂y_h, grid, h_field)
-    i, j = @index(Global, NTuple)
-    @inbounds ∂x_h[i, j, 1] = δxᶠᶜᶜ(i, j, 1, grid, h_field) * Δx⁻¹ᶠᶜᶜ(i, j, 1, grid)
-    @inbounds ∂y_h[i, j, 1] = δyᶜᶠᶜ(i, j, 1, grid, h_field) * Δy⁻¹ᶜᶠᶜ(i, j, 1, grid)
-end
-```
-
-i.e. a 2-point centred difference of ``h`` to face position. The source uses
-`δxᶠᶜᶜ` directly instead of the higher-level `∂x` because the terrain slope is a
-purely horizontal surface quantity; it should not include the coordinate
-chain-rule correction used for atmospheric fields.
+The slope kernel differences the neighboring center heights directly.
+For example, the x-face slope uses `δxᶠᶜᶜ` times `Δx⁻¹ᶠᶜᶜ`. The terrain is a
+surface quantity, so the vertical chain rule in the atmospheric `∂x`
+operator would be inappropriate here.
 
 The runtime slope used by the dynamics, ``\partial z / \partial x|_r``, is
 the precomputed surface slope times the basis function:
@@ -392,7 +407,7 @@ the precomputed surface slope times the basis function:
 ```julia
 @inline function terrain_following_∂z∂x(i, j, k, grid, f::LinearDecay, ℓz)
     r = rnode(k, grid, ℓz)
-    @inbounds return f.∂x_h[i, j, 1] * _b_linear(r, f.z_top)
+    @inbounds return f.∂x_h[i, j, 1] * b_linear(r, f.z_top)
 end
 ```
 
@@ -401,9 +416,8 @@ respective bases:
 
 ```julia
 @inline function terrain_following_∂z∂x(i, j, k, grid, f::TwoLevelDecay, ℓz)
-    r = rnode(k, grid, ℓz)
-    @inbounds return f.∂x_h₁[i, j, 1] * _b_sleve(r, f.z_top, f.large_scale_height) +
-                     f.∂x_h₂[i, j, 1] * _b_sleve(r, f.z_top, f.small_scale_height)
+    @inbounds return f.∂x_h₁[i, j, 1] * sleve_b₁(f.basis, k, ℓz) +
+                     f.∂x_h₂[i, j, 1] * sleve_b₂(f.basis, k, ℓz)
 end
 ```
 
@@ -441,32 +455,54 @@ materialize_terrain!(grid, hill)
 
 ### Terrain on a Yin-Yang grid
 
-Each panel of a Yin-Yang grid is a latitude-longitude grid whose halos image the other
-panel's interior, so a panel's halo terrain cannot be filled by a local boundary
-condition. `materialize_terrain_with_halos!` fills the terrain of both panels at once:
+Pass the whole grid to [`materialize_terrain!`](@ref). The two panels exchange
+heights before computing slopes in their own coordinates. This example places
+a 2 km mountain across the seam.
 
 ```julia
+using Oceananigans
 using Oceananigans.MultiRegion: YinYangGrid
+using Breeze
+using Breeze.TerrainFollowingDiscretization: SLEVEDecay
 
-z = TerrainFollowingVerticalDiscretization(collect(range(0, 30e3, length = Nz + 1));
-                                           formulation = SLEVEDecay(flat_fraction = 0.5, decay_scale = 10))
-grid = YinYangGrid(CPU(), Float64; size = (3Nφ, Nφ, Nz), z, halo = (4, 4, 3))
-materialize_terrain_with_halos!(grid, (λ, φ) -> 2000 * exp(-((λ - 135)^2 + (φ - 30)^2) / 15^2))
+Nφ, Nz = 24, 12
+formulation = SLEVEDecay(flat_fraction=0.5, decay_scale=10)
+z = TerrainFollowingVerticalDiscretization(range(0, 30000, length=Nz+1); formulation)
+grid = YinYangGrid(CPU(), Float64; size=(3Nφ, Nφ, Nz), z, halo=(4, 4, 3))
+
+hill(λ, φ) = 2000 * exp(-(rem(λ - 135, 360, RoundNearest)^2 + (φ - 30)^2) / 15^2)
+materialize_terrain!(grid, hill)
 ```
 
-Only each panel's owned (interior) heights are used. The halo heights are the other
-panel's owned terrain interpolated to the halo nodes by the same Yin-Yang interpolation
-that fills the halos of every field, so a halo column carries exactly the terrain its
-fields are interpolated from. The heights may also be given as a pair of arrays, one per
-panel, on the panel's interior or parent layout (halo values are then ignored). The
-slopes of each panel, halos included, come from its own metrics. A `TwoLevelDecay`
-formulation takes the whole terrain as its large-scale part on a Yin-Yang grid.
+For gridded elevations in metres, use `materialize_terrain!(grid, (yin, yang))`.
+Each entry can be a function or a matrix. Supply either the panel
+interior including the overlap or the full parent array. The grid ignores
+supplied halos and fills them by the same interpolation as a centered
+scalar. Both panels are checked before either is updated. On a Yin-Yang
+grid `TwoLevelDecay` puts all the terrain in the large-scale component.
 
-The Yin-Yang halo interpolation works at constant ``r``, so over terrain that differs
-across the seam a halo cell holds the donor field at a height ``\tilde{z} = r + \tilde{h} b(r)``
-rather than at the receiver's ``z = r + h b(r)``. An optional correction,
-`Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = true` (off by default),
-interpolates each halo column vertically from ``\tilde{z}`` to ``z`` after the fill.
+Set the halo widths when constructing the grid. Reusing one panel's terrain
+on the other panel or on a geographic output grid would give incorrect
+heights. Geographic remapping needs an explicit destination with matching
+vertical nodes.
+
+Use [`materialize_terrain_with_halos!`](@ref Breeze.TerrainFollowingDiscretization.materialize_terrain_with_halos!)
+on an individual panel only when you already know its halo heights. The same
+call on the whole grid still works and delegates to `materialize_terrain!`.
+
+With independently specified halos the receiver and interpolated donor can
+sit at different heights. The experimental switch
+`Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = true`
+interpolates full-depth centered scalars in physical height after the
+exchange. This requires at least two levels, vertical halos and flux
+conditions at both walls. It extrapolates from the nearest pair outside
+the donor range and mirrors the corrected end samples into the adjacent
+ghost cells. If interpolation of topography folds a donor column, that
+column keeps the ordinary exchange.
+
+The switch is off by default. Windowed fields, other vertical boundary
+conditions and staggered vectors keep the standard Oceananigans exchange.
+The two components of a rotated vector can come from different donor heights.
 
 The pressure-gradient stencil ([`TerrainMetrics`](@ref)) is built automatically by
 `CompressibleDynamics` from the grid; the default stencil is
@@ -636,9 +672,9 @@ reference field via per-column discrete Exner integration:
     Πˢ = (pˢ[i, j, 1] / pˢᵗ)^κˢ
     ρˢ = pˢ[i, j, 1] / (Rᵐˢ * θˢ[i, j, 1] * Πˢ)
 
-    # Surface → first cell center spans half a cell; close it in discrete balance.
+    # The mapped center need not be midway between the faces.
     Rᵐ¹, cᵖᵐ¹, κ¹ = moist_reference_constants(qᵛ[i, j, 1], Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ)
-    Δz = Δzᶜᶜᶜ(i, j, 1, grid) / 2
+    Δz = vertical_distance_to_face(i, j, 1, 1, grid)
     Π¹ = Πˢ - g * Δz / (cᵖᵐ¹ * (θ[i, j, 1] + θˢ[i, j, 1]) / 2)     # continuous initial guess
     p¹ = newton_hydrostatic_pressure(pˢ[i, j, 1], ρˢ, θ[i, j, 1], Rᵐ¹, κ¹, Δz, pˢᵗ, g,
                                      pˢᵗ * Π¹^(1 / κ¹), FixedIterations(5))
@@ -647,7 +683,7 @@ reference field via per-column discrete Exner integration:
     ρᵣ[i, j, 1] = p¹ / (Rᵐ¹ * θ[i, j, 1] * πᵣ[i, j, 1])
 
     # Interior faces k = 2…Nz: the same Newton recurrence the height-coordinate reference uses.
-    integrate_exner_column!(πᵣ, pᵣ, ρᵣ, θ, qᵛ, i, j, grid, 2, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g)
+    integrate_exner_column!(πᵣ, pᵣ, ρᵣ, θ, qᵛ, i, j, grid, 2, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g, VaporEquivalentExponent())
 end
 ```
 
@@ -655,7 +691,7 @@ Three things to note:
 
 1. Each column is anchored at its own *physical* terrain height — over the terrain, not at sea
    level. The continuous hydrostatic pressure is evaluated there, and every face above it,
-   starting with the surface-to-first-center half cell, is closed by a Newton solve of the
+   starting with the distance from the surface to the first center, is closed by a Newton solve of the
    *discrete* balance ``\delta_z p_r = -g \, \mathcal{I}_z \rho_r``, which therefore holds to
    machine precision per column (the continuous Exner relation
    ``\pi_k = \pi_{k-1} - g \Delta z / (c_p \theta_\text{face})`` supplies only the initial guess).
@@ -1024,7 +1060,7 @@ is carried by ``\rho w``'s bottom boundary condition and applied automatically b
     [`SLEVEDecay`](@ref Breeze.TerrainFollowingDiscretization.SLEVEDecay) — basis formulations
   - [`materialize_terrain!`](@ref) — evaluate ``h``, fill slopes
   - [`materialize_terrain_with_halos!`](@ref Breeze.TerrainFollowingDiscretization.materialize_terrain_with_halos!) —
-    fill the terrain of grids whose halos cannot be filled on their own, such as a Yin-Yang grid
+    supply the heights of a single panel including its halos
   - [`TerrainMetrics`](@ref) — PGF stencil object (built automatically by
     `CompressibleDynamics` on TFVD grids; `build_terrain_metrics` is also
     exported as an advanced/manual entry point)

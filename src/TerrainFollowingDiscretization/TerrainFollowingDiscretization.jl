@@ -20,6 +20,7 @@ Public API:
     argument to `RectilinearGrid` / `LatitudeLongitudeGrid`.
   - [`LinearDecay`](@ref) (Gal-Chen & Somerville 1975).
   - [`TwoLevelDecay`](@ref) (Schär et al. 2002).
+  - [`SLEVEDecay`](@ref) — single-scale decay with a flat upper region.
   - [`materialize_terrain!`](@ref) — fill the formulation's terrain fields
     from a `h(x, y)` function once the grid is built.
   - [`build_terrain_metrics`](@ref) — attach a pressure-gradient stencil.
@@ -38,7 +39,7 @@ using Adapt: Adapt, adapt
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 using DocStringExtensions: TYPEDEF
 using KernelAbstractions: @kernel, @index
-using Oceananigans: Oceananigans, Center, Face, Field, set!, instantiated_location
+using Oceananigans: Oceananigans, Center, Face, Field, set!
 using Oceananigans.Architectures: architecture, on_architecture, CPU
 using Oceananigans.Fields: FractionalIndices, interpolate
 using Oceananigans.Grids: Flat, topology, znode, rnode, ξnode, ηnode, λnode, φnode, halo_size

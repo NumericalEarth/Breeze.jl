@@ -27,7 +27,7 @@ using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Utils: MultiRegionObject
 using Oceananigans.Fields: Field, ZeroField, interior, set!
-using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ, Δzᶜᶜᶜ,
+using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ,
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
 using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, NormalFlowBoundaryCondition,
                                       FieldBoundaryConditions, BoundaryCondition, MultiRegionCommunication
@@ -38,7 +38,7 @@ using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpo
                                               SlopeInsideInterpolation,
                                               TerrainFollowingGrid, ∂z∂x, ∂z∂y,
                                               chain_rule_face_index, chain_rule_∂zᶜᶜᶠ
-using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!,
+using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!, vertical_distance_to_face,
                              newton_hydrostatic_pressure, moist_reference_constants,
                              moist_hydrostatic_pressure, VaporEquivalentExponent
 using Breeze.Solvers: FixedIterations
@@ -104,17 +104,17 @@ function horizontal_mean_profile(field)
     arch = architecture(grid)
     Nz = size(grid, 3)
 
-    z̄ = Field{Nothing, Nothing, Center}(grid)
-    minimum!(z̄, KernelFunctionOperation{Center, Center, Center}(physical_heightᶜᶜᶜ, grid))
+    # Reduce over both horizontal dimensions to get one profile across regions.
+    # On a Yin-Yang grid the sums weight each cell by its owned fraction.
+    z = KernelFunctionOperation{Center, Center, Center}(physical_heightᶜᶜᶜ, grid)
+    z̄ = minimum(z; dims=(1, 2))
 
     φ̂ = CenterField(grid)
     contributions = CenterField(grid)
     @apply_regionally launch!(arch, grid, :xy, _interpolate_columns_to_heights!, φ̂, contributions, field, z̄, grid, Nz)
 
-    φ_sum = Field{Nothing, Nothing, Center}(grid)
-    contribution_sum = Field{Nothing, Nothing, Center}(grid)
-    sum!(φ_sum, φ̂)
-    sum!(contribution_sum, contributions)
+    φ_sum = sum(φ̂; dims=(1, 2))
+    contribution_sum = sum(contributions; dims=(1, 2))
 
     heights = vec(Array(interior(z̄)))
     values = vec(Array(interior(φ_sum))) ./ vec(Array(interior(contribution_sum)))
@@ -877,7 +877,7 @@ function compute_column_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, 
     qᵛ = terrain_reference_vapor_field(qᵛᵣ, grid)
     θˢ, qᵛˢ = terrain_surface_reference_fields!(pˢ, grid, p₀, θᵣ, qᵛᵣ, pˢᵗ, constants)
 
-    @apply_regionally launch!(arch, grid, :xy, _compute_terrain_reference_state!,
+    launch!(arch, grid, :xy, _compute_terrain_reference_state!,
             πᵣ, pᵣ, ρᵣ, θ, qᵛ, θˢ, qᵛˢ, pˢ, grid, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g)
 
     return nothing
@@ -907,7 +907,7 @@ function terrain_surface_reference_fields!(pˢ, grid, p₀, θᵣ, qᵛᵣ, pˢ�
     arch = architecture(grid)
 
     zˢ = Field{Center, Center, Nothing}(grid)
-    @apply_regionally launch!(arch, grid, :xy, _compute_terrain_surface_heights!, zˢ, grid)
+    launch!(arch, grid, :xy, _compute_terrain_surface_heights!, zˢ, grid)
 
     heights = Array(interior(zˢ))
     θˢ_host = map(z -> evaluate_profile(θᵣ, z), heights)
@@ -931,9 +931,8 @@ terrain_surface_field(host_values, grid) =
     copy_to_terrain_surface_field!(Field{Center, Center, Nothing}(grid), host_values)
 
 # Per-column reference integration: anchor at the terrain surface, then integrate upward in discrete
-# hydrostatic balance. The surface sits at the bottom face and the first cell center half a cell
-# above it, so the anchoring balance spans Δzᶜᶜᶜ/2; the interior faces are the same recurrence the
-# height-coordinate reference uses (`integrate_exner_column!`).
+# hydrostatic balance. The anchor spans the mapped bottom face and first center.
+# Interior faces use the same recurrence as the height-coordinate reference.
 @kernel function _compute_terrain_reference_state!(πᵣ, pᵣ, ρᵣ, θ, qᵛ, θˢ, qᵛˢ, pˢ,
                                                    grid, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g)
     i, j = @index(Global, NTuple)
@@ -951,7 +950,7 @@ terrain_surface_field(host_values, grid) =
     ρ_surface = p_surface / (Rᵐ_surface * θ_surface * Π_surface)
 
     Rᵐ¹, cᵖᵐ¹, κ¹ = moist_reference_constants(qᵛ¹, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ)
-    Δz = Δzᶜᶜᶜ(i, j, 1, grid) / 2
+    Δz = vertical_distance_to_face(i, j, 1, 1, grid)
     θ_face = (θ¹ + θ_surface) / 2
     Π¹_init = Π_surface - g * Δz / (cᵖᵐ¹ * θ_face)
     p¹_init = pˢᵗ * Π¹_init^(1 / κ¹)

@@ -1,241 +1,172 @@
 #####
-##### Seam halos at constant physical height on a terrain-following Yin-Yang grid.
-#####
-##### Oceananigans fills each halo cell of a Yin-Yang panel by horizontal interpolation from the other panel at the same
-##### vertical index, that is at constant r. With terrain the donor columns sit at heights r + h_d b(r), so the halo column
-##### holds the donor field at z̃(k) = r_k + h̃ b(r_k), with h̃ the donor terrain interpolated to the halo node by the same
-##### weights, while the receiver needs it at z(k) = r_k + h b(r_k), with h its own terrain there. Over steep terrain at
-##### the seam (h ≠ h̃) the halo then carries a pressure inconsistent with the receiver's levels, and the pressure gradient
-##### across the seam is wrong by about ∂p/∂z (h - h̃) b; this drives a seam-localized instability at rest.
-#####
-##### After the constant-r fill, each halo column is interpolated vertically from z̃ to z. Because b > 0, the shift
-##### z - z̃ = (h - h̃) b has one sign in a column, so the column is updated in place, upward when the targets are higher and
-##### downward when they are lower, each value read before it is overwritten.
-#####
-##### Why after the fill and not donor column by donor column: interpolating each donor column vertically to the
-##### receiver height before the horizontal weights replaces the mixing error ½ p″ Var_w(z_d) by a vertical interpolation
-##### error p″ δ_d (Δz - δ_d) / 2 in every donor column, with δ_d the full terrain difference across the stencil; on the
-##### seam-mountain test grid that is 483 Pa against 3.5 Pa for this correction and 16.6 Pa for the constant-r fill.
-#####
-##### TODO(Oceananigans): this belongs in the Yin-Yang interpolation itself (MultiRegion/yin_yang_halo_reconstruction.jl):
-##### interpolate each donor column to the receiver's physical height before the horizontal weights are applied.
+##### Terrain on a Yin-Yang grid
 #####
 
 using Oceananigans.MultiRegion: YinYangGrid, YinYangField, MultiRegion
-using Oceananigans.Utils: getregion, KernelParameters
+using Oceananigans.Utils: getregion
+using Oceananigans.Fields: interior
+using Oceananigans.BoundaryConditions: FBC
 
 const TerrainYinYangGrid = YinYangGrid{<:Any, <:Any, <:Any, <:Any, <:TerrainFollowingVerticalDiscretization}
-const TerrainYinYangField = Field{<:Any, <:Any, <:Any, <:Any, <:TerrainYinYangGrid}
-const TerrainYinYangXComponent = Field{<:Face, <:Center, <:Any, <:Any, <:TerrainYinYangGrid}
-const TerrainYinYangYComponent = Field{<:Center, <:Face, <:Any, <:Any, <:TerrainYinYangGrid}
+const TerrainYinYangCenterField = Field{Center, Center, Center, <:Any, <:TerrainYinYangGrid}
 
-# The terrain height h̃ of the donor columns, interpolated to the halo nodes at the horizontal location (ℓx, ℓy):
-# the receiver terrain at that stagger, halo-filled by the same Yin-Yang interpolation as any field.
-# Keyed by grid and stagger; host-side bookkeeping only (the kernels receive the fields)
-const seam_terrain_caches = IdDict{Any, Dict{Tuple{DataType, DataType}, Field}}()
-
-# The single terrain component of each formulation, and its decay b(r)
-seam_terrain(f::LinearDecay) = f.h
-seam_terrain(f::SLEVEDecay) = f.h
-seam_terrain(f::TwoLevelDecay) = f.h₁   # materialize_terrain_with_halos! sets h₂ = 0
-
-@inline seam_decay(r, k, ℓz, f::LinearDecay) = b_linear(r, f.z_top)
-@inline seam_decay(r, k, ℓz, f::SLEVEDecay) = b_sleve(r, f)
-@inline seam_decay(r, k, ℓz, f::TwoLevelDecay) = sleve_b₁(f.basis, k, ℓz)
-
-@kernel function _receiver_terrain!(h̃, h, grid, ℓx, ℓy)
-    i, j = @index(Global, NTuple)
-    @inbounds h̃[i, j, 1] = terrain_at_stagger(i, j, grid, h, ℓx, ℓy)
+# TODO (Oceananigans): rebuilding from the vertical coordinate of the first
+# panel loses the other panel's terrain. A new mesh needs its own heights
+# and slopes, and geographic output must preserve the vertical sampling.
+function Oceananigans.Grids.with_halo(halo, grid::TerrainYinYangGrid)
+    halo == halo_size(grid) && return grid
+    throw(ArgumentError("Construct the YinYangGrid with halo=$halo before materializing terrain."))
 end
 
-function donor_terrain(grid, ℓx, ℓy)
-    cache = get!(() -> Dict{Tuple{DataType, DataType}, Field}(), seam_terrain_caches, grid)
-    key = (typeof(ℓx), typeof(ℓy))
-    haskey(cache, key) && return cache[key]
-    h̃ = Field{typeof(ℓx), typeof(ℓy), Nothing}(grid)
+MultiRegion.latitude_longitude_grid(::TerrainYinYangGrid; kwargs...) =
+    throw(ArgumentError("Cannot infer geographic terrain from one Yin-Yang panel. " *
+                        "Pass a destination grid with matching vertical nodes to remapped_field."))
+
+# The same horizontal interpolation must be used for heights and fields.
+# Values outside the interior of a supplied panel can be missing or stale.
+function terrain_height_field(grid::TerrainYinYangGrid, heights::Union{Tuple, NamedTuple, AbstractArray})
+    length(heights) == 2 || throw(ArgumentError("Provide one topography per panel (Yin, Yang)."))
+    h = Field{Center, Center, Nothing}(grid)
     for r in 1:2
-        panel = getregion(grid, r)
-        launch!(architecture(panel), panel, :xy, _receiver_terrain!, getregion(h̃, r), seam_terrain(panel.z.formulation), panel, ℓx, ℓy)
-    end
-    invoke(fill_halo_regions!, Tuple{YinYangField}, h̃)
-    cache[key] = h̃
-    return h̃
-end
-
-@inline seam_source_height(i, j, m, grid, h̃, f, ℓz) = (r = rnode(m, grid, ℓz); @inbounds r + h̃[i, j, 1] * seam_decay(r, m, ℓz, f))
-
-# The outermost halo ring is skipped: the terrain at a face stagger there would read beyond the halo
-@kernel function _seam_halo_physical_height!(c, h̃, grid, f, ℓx, ℓy, ℓz, Nx, Ny, Hx, Hy, kmax)
-    p, q = @index(Global, NTuple)
-    i, j = p - Hx + 1, q - Hy + 1
-    halo = (i < 1) | (i > Nx) | (j < 1) | (j > Ny)
-    @inbounds if halo
-        h = terrain_at_stagger(i, j, grid, seam_terrain(f), ℓx, ℓy)
-        Δh = h - h̃[i, j, 1]
-        if Δh != 0
-            upward = Δh > 0
-            # the end pairs before any overwrite, for the extrapolation beyond the source column
-            c₁, c₂ = c[i, j, 1], c[i, j, 2]
-            cₙ₋₁, cₙ = c[i, j, kmax - 1], c[i, j, kmax]
-            for n in 1:kmax
-                k = ifelse(upward, n, kmax + 1 - n)
-                r = rnode(k, grid, ℓz)
-                z = r + h * seam_decay(r, k, ℓz, f)
-                # the source level m with z̃(m) ≤ z < z̃(m + 1), clamped to 1:kmax-1 (z̃ increases with m)
-                m = 0
-                for m′ in 1:kmax
-                    m += ifelse(seam_source_height(i, j, m′, grid, h̃, f, ℓz) <= z, 1, 0)
-                end
-                m = clamp(m, 1, kmax - 1)
-                z₁ = seam_source_height(i, j, m, grid, h̃, f, ℓz)
-                z₂ = seam_source_height(i, j, m + 1, grid, h̃, f, ℓz)
-                # upward, levels ≥ k are untouched; downward, levels ≤ k; the end pairs come from the saved values
-                lower = ifelse(m == 1, c₁, ifelse(m == kmax - 1, cₙ₋₁, c[i, j, m]))
-                upper = ifelse(m == 1, c₂, ifelse(m == kmax - 1, cₙ, c[i, j, m + 1]))
-                c[i, j, k] = lower + (upper - lower) * (z - z₁) / (z₂ - z₁)
-            end
+        panel = getregion(h, r)
+        values = heights[r]
+        if values isa Function
+            set!(panel, values)
+            continue
         end
+        values isa AbstractArray || throw(ArgumentError("Panel $r needs a height array or a function of longitude and latitude."))
+        Nx, Ny = size(panel)[1:2]
+        Hx, Hy = halo_size(panel.grid)[1:2]
+        full = (Nx + 2Hx, Ny + 2Hy)
+        if size(values) in (full, (full..., 1))
+            values = view(values, Hx+1:Hx+Nx, Hy+1:Hy+Ny, 1)
+        end
+        size(values) in ((Nx, Ny), (Nx, Ny, 1)) ||
+            throw(ArgumentError("Panel $r needs heights of interior size $((Nx, Ny)) or parent size $full, got $(size(values))"))
+        interior(panel) .= on_architecture(architecture(panel), values)
     end
-end
-
-vertical_extent(::Center, grid) = size(grid, 3)
-vertical_extent(::Face, grid) = size(grid, 3) + 1
-
-function correct_seam_halos!(field)
-    MultiRegion.seam_halos(field) || return nothing
-    grid = field.grid
-    ℓx, ℓy, ℓz = instantiated_location(field)
-    ℓz isa Nothing && return nothing
-    h̃ = donor_terrain(grid, ℓx, ℓy)
-    for r in 1:2
-        panel = getregion(grid, r)
-        Nx, Ny, Nz = size(panel)
-        Hx, Hy = halo_size(panel)[1:2]
-        kmax = vertical_extent(ℓz, panel)
-        parameters = KernelParameters((Nx + 2Hx - 2, Ny + 2Hy - 2), (0, 0))
-        launch!(architecture(panel), panel, parameters, _seam_halo_physical_height!, getregion(field.data, r), getregion(h̃.data, r),
-                panel, panel.z.formulation, ℓx, ℓy, ℓz, Nx, Ny, Hx, Hy, kmax)
-    end
-    return nothing
-end
-
-#####
-##### Halo terrain from the neighbour panel's owned terrain
-#####
-##### The halo cells of a panel image the other panel's interior, and their fields are filled by interpolating the other
-##### panel's owned cells. Their terrain must be the same interpolation of the other panel's owned terrain, or the halo
-##### fields sit on a terrain the other panel does not have. Heights prepared independently at the halo nodes (from a DEM,
-##### say) differ from that interpolation wherever the terrain is rough, the land mask is resolved differently, or the
-##### source holds no data in the outer halo; on a realistic Earth topography at Nφ = 45 that is 13 % of the Yin halo
-##### cells and 24 % of the Yang halo cells by more than 10 m, up to 670 m.
-#####
-
-# The owned (interior) heights of one panel, from heights on the panel's parent layout, on its interior, or a function of (λ, φ)
-function owned_heights(panel, heights::AbstractArray)
-    Nx, Ny = size(panel, 1), size(panel, 2)
-    Hx, Hy = halo_size(panel)[1:2]
-    size(heights)[1:2] == (Nx, Ny) && return Array{Float64}(heights[:, :, 1])
-    size(heights)[1:2] == (Nx + 2Hx, Ny + 2Hy) ||
-        throw(ArgumentError("heights must have the panel's interior size $((Nx, Ny)) or parent size $((Nx + 2Hx, Ny + 2Hy)), got $(size(heights))"))
-    return Array{Float64}(heights[(Hx + 1):(Hx + Nx), (Hy + 1):(Hy + Ny), 1])
-end
-
-function owned_heights(panel, topography::Function)
-    cpu_panel = on_architecture(CPU(), panel)
-    return [Float64(topography(λnode(i, j, 1, cpu_panel, Center(), Center(), Center()),
-                               φnode(i, j, 1, cpu_panel, Center(), Center(), Center()))) for i in 1:size(panel, 1), j in 1:size(panel, 2)]
+    fill_halo_regions!(h)
+    return h
 end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Fill the terrain of both panels of the terrain-following Yin-Yang `grid` from `heights`, a pair (one entry per panel) of
-heights on the panel's parent layout or interior, or a function of longitude and latitude. Only each panel's owned heights
-are used: the halo heights are the other panel's owned terrain interpolated to the halo nodes by the Yin-Yang
-interpolation that fills the halos of every field, so a halo column carries exactly the terrain its fields are
-interpolated from. Halo values in `heights` are ignored.
+Set both panels from `topography(λ, φ)` or a pair `(yin, yang)`. Each entry
+can be a function or an array covering the panel interior or full parent. Input halos
+are ignored. The same interpolation that fills a field's seam halos supplies
+the terrain there. Each panel then computes slopes in its own coordinates.
 """
-function materialize_terrain_with_halos!(grid::TerrainYinYangGrid, heights)
-    h = Field{Center, Center, Nothing}(grid)
+function materialize_terrain!(grid::TerrainYinYangGrid, topography)
+    isnothing(topography) && throw(ArgumentError("Supply a topography function or one topography per panel."))
+    h = terrain_height_field(grid, topography)
+    # Check both panels, including interpolated heights, before changing either.
     for r in 1:2
-        panel = getregion(grid, r)
-        Nx, Ny = size(panel, 1), size(panel, 2)
-        Hx, Hy = halo_size(panel)[1:2]
-        owned = owned_heights(panel, panel_heights(heights, r))
-        data = parent(getregion(h, r))
-        copyto!(view(data, (Hx + 1):(Hx + Nx), (Hy + 1):(Hy + Ny), 1:1), on_architecture(architecture(data), reshape(owned, Nx, Ny, 1)))
+        validate_terrain_heights(getregion(grid, r), parent(getregion(h, r)))
     end
-    invoke(fill_halo_regions!, Tuple{YinYangField}, h)
-    for r in 1:2
-        materialize_terrain_with_halos!(getregion(grid, r), Array(parent(getregion(h, r)))[:, :, 1])
-    end
+    @apply_regionally install_panel_terrain!(grid, h)
     return grid
 end
 
-materialize_terrain_with_halos!(grid::TerrainYinYangGrid, heights::AbstractArray) =
-    invoke(materialize_terrain_with_halos!, Tuple{TerrainYinYangGrid, Any}, grid, heights)
+materialize_terrain_with_halos!(grid::TerrainYinYangGrid, topography) = materialize_terrain!(grid, topography)
 
-materialize_terrain_with_halos!(grid::TerrainYinYangGrid, topography::Function) =
-    invoke(materialize_terrain_with_halos!, Tuple{TerrainYinYangGrid, Any}, grid, topography)
+#####
+##### Optional vertical interpolation of centered scalars
+#####
 
-panel_heights(heights, r) = heights[r]
-panel_heights(topography::Function, r) = topography
+# With a shared terrain field the interpolated donor height already matches
+# the receiver. Separately initialized panels can differ at the seam.
+# TODO (Oceananigans): remap staggered components at their own heights before
+# rotating them. Here we leave the paired vector exchange intact.
+const seam_correction_enabled = Ref(false)
 
-function Oceananigans.BoundaryConditions.fill_halo_regions!(field::TerrainYinYangField, args::Vararg{Any, N}; kwargs...) where N
+function Oceananigans.BoundaryConditions.fill_halo_regions!(field::TerrainYinYangCenterField, args::Vararg{Any, N}; kwargs...) where N
     invoke(fill_halo_regions!, Tuple{YinYangField, Vararg{Any, N}}, field, args...; kwargs...)
     seam_correction_enabled[] && correct_seam_halos!(field)
     return nothing
 end
 
-function Oceananigans.BoundaryConditions.fill_halo_regions!(uv::Tuple{TerrainYinYangXComponent, TerrainYinYangYComponent}, args::Vararg{Any, N};
-                                                            kwargs...) where N
-    invoke(fill_halo_regions!, Tuple{Tuple{MultiRegion.YinYangXComponent, MultiRegion.YinYangYComponent}, Vararg{Any, N}}, uv, args...; kwargs...)
-    if seam_correction_enabled[]
-        correct_seam_halos!(uv[1])
-        correct_seam_halos!(uv[2])
+# Panel materialization puts all the terrain in h₁ for TwoLevelDecay.
+@inline seam_terrain(f::Union{LinearDecay, SLEVEDecay}) = f.h
+@inline seam_terrain(f::TwoLevelDecay) = f.h₁
+
+@inline seam_decay(r, k, f::LinearDecay) = b_linear(r, f.z_top)
+@inline seam_decay(r, k, f::SLEVEDecay) = sleve_b(f.basis, k, Center())
+@inline seam_decay(r, k, f::TwoLevelDecay) = sleve_b₁(f.basis, k, Center())
+
+@inline function seam_height(k, grid, h)
+    r = rnode(k, grid, Center())
+    return r + h * seam_decay(r, k, grid.z.formulation)
+end
+
+function correct_seam_halos!(field)
+    grid = field.grid
+    MultiRegion.without_boundary_conditions(field.boundary_conditions) && return nothing
+    getregion(field.indices, 1) isa Tuple{Colon, Colon, Colon} || return nothing
+    size(grid, 3) ≥ 2 && halo_size(grid)[3] ≥ 1 || return nothing
+
+    table = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(grid), Center(), Center())
+    for r in 1:2
+        panel = getregion(grid, r)
+        donor = getregion(grid, 3 - r)
+        # Only the flux condition can be restored without re-evaluating a
+        # user boundary function on the other panel's horizontal halos.
+        bc = getregion(field.boundary_conditions, r)
+        bc.bottom isa FBC && bc.top isa FBC || continue
+        data = getregion(field.data, r)
+        heights = seam_terrain(donor.z.formulation)
+        MultiRegion.launch_yin_yang_interpolation!(panel, 1:1, table, _seam_halo_physical_height!,
+                                                    data, panel, heights, table)
     end
     return nothing
 end
 
-# Off by default: the correction is not yet proven in long runs, and SLEVE grids with a thin lowest layer run without it.
-# A switch for comparisons; set it before the model is built.
-const seam_correction_enabled = Ref(false)
+# With separate panels, signed interpolation weights can put the donor
+# terrain above the lid even if all its source columns are valid. Keep the
+# original halo unless the entire column can be interpolated in order.
+@inline function ordered_donor_column(grid, h)
+    previous = h
+    ordered = isfinite(h)
+    for k in 1:size(grid, 3)
+        z = seam_height(k, grid, h)
+        ordered &= previous < z
+        previous = z
+    end
+    return ordered & (previous < grid.z.formulation.z_top)
+end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
+@kernel function _seam_halo_physical_height!(c, grid, heights, table)
+    n, _ = @index(Global, NTuple)
+    @inbounds begin
+        i, j = table.receivers.i[n], table.receivers.j[n]
+        h = seam_terrain(grid.z.formulation)[i, j, 1]
+        h̃ = MultiRegion.interpolate_donor(heights, table, n, 1)
 
-Host-side census of the seam halo stencils of a terrain-following Yin-Yang `grid` at location `(ℓx, ℓy, ℓz)`: over every
-receiver and interior level, the number of receiver levels that drop donor columns (donor ground above the receiver height),
-the largest dropped fraction of the positive stencil weight, and the number of receiver levels whose donors are all dropped,
-which fall back to extrapolation.
-"""
-function seam_stencil_census(grid, ℓx = Center(), ℓy = Center(), ℓz = Center())
-    cpu_grid = on_architecture(CPU(), grid)
-    table = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(cpu_grid), ℓx, ℓy)
-    S = size(table.weights.x, 2)
-    with_drops = 0; extrapolated = 0; largest_fraction = 0.0; levels = 0
-    for r in 1:2
-        panel = getregion(cpu_grid, r); donor_grid = getregion(cpu_grid, 3 - r)
-        kmax = vertical_extent(ℓz, panel)
-        for n in 1:length(table), k in 1:kmax
-            i, j = table.receivers.i[n], table.receivers.j[n]
-            z = znode(i, j, k, panel, ℓx, ℓy, ℓz)
-            i₀, j₀ = table.donors.i[n], table.donors.j[n]
-            dropped = 0.0; total = 0.0; kept = 0
-            for b in 1:S, a in 1:S
-                w⁺ = max(0, table.weights.x[n, a] * table.weights.y[n, b])
-                total += w⁺
-                if znode(i₀ + a - 1, j₀ + b - 1, 1, donor_grid, ℓx, ℓy, ℓz) > z
-                    dropped += w⁺
-                else
-                    kept += 1
+        if h != h̃ && ordered_donor_column(grid, h̃)
+            # The sign of (h - h̃) b(r) is constant through the column. Walk
+            # toward the shifted targets so that unread samples stay intact.
+            # Keep the last pair for extrapolation past either end.
+            Nz = size(grid, 3)
+            start = ifelse(h > h̃, 1, Nz)
+            stop = ifelse(h > h̃, Nz, 1)
+            step = ifelse(h > h̃, 1, -1)
+            m = start + step
+            z₁, z₂ = seam_height(start, grid, h̃), seam_height(m, grid, h̃)
+            c₁, c₂ = c[i, j, start], c[i, j, m]
+            for l in 0:Nz-1
+                k = start + l * step
+                z = seam_height(k, grid, h)
+                while (m != stop) & (step * (z - z₂) > 0)
+                    m += step
+                    z₁, z₂ = z₂, seam_height(m, grid, h̃)
+                    c₁, c₂ = c₂, c[i, j, m]
                 end
+                c[i, j, k] = c₁ + (c₂ - c₁) * (z - z₁) / (z₂ - z₁)
             end
-            levels += 1
-            dropped > 0 && (with_drops += 1; largest_fraction = max(largest_fraction, dropped / total))
-            kept == 0 && (extrapolated += 1)
+            # Oceananigans mirrored the first and last samples before the
+            # horizontal exchange. Reflect the corrected values as well.
+            c[i, j, 0] = c[i, j, 1]
+            c[i, j, Nz+1] = c[i, j, Nz]
         end
     end
-    return (; receiver_levels = levels, receiver_levels_with_drops = with_drops, largest_dropped_weight_fraction = largest_fraction,
-              extrapolated_receiver_levels = extrapolated)
 end
