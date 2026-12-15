@@ -174,8 +174,38 @@ end
 #####
 
 # Breeze stores (N, 1, Nz) with k = 1 at the ground; the kernels take (N, Nz) with k = 1 at the top.
-pack_levels!(dst, field) = (dst .= reverse(view(interior(field), :, 1, :), dims = 2); dst)
-unpack_levels!(field, src) = (view(interior(field), :, 1, :) .= reverse(src, dims = 2); field)
+# One kernel for any number of fields, and no reversed temporary (the broadcast of reverse(...) allocated one per field).
+@inline _pack_each!(q, i, k, Nz, t) = nothing
+@inline function _pack_each!(q, i, k, Nz, t, f, rest...)
+    @inbounds q[i, k, t] = f[i, 1, Nz + 1 - k]
+    _pack_each!(q, i, k, Nz, t + 1, rest...)
+end
+@inline _unpack_each!(q, i, k, Nz, t) = nothing
+@inline function _unpack_each!(q, i, k, Nz, t, f, rest...)
+    @inbounds f[i, 1, Nz + 1 - k] = q[i, k, t]
+    _unpack_each!(q, i, k, Nz, t + 1, rest...)
+end
+@kernel function _pack_levels!(q, Nz, fs)
+    i, k = @index(Global, NTuple)
+    _pack_each!(q, i, k, Nz, 1, fs...)
+end
+@kernel function _unpack_levels!(q, Nz, fs)
+    i, k = @index(Global, NTuple)
+    _unpack_each!(q, i, k, Nz, 1, fs...)
+end
+as3(a) = ndims(a) == 3 ? a : reshape(a, size(a, 1), size(a, 2), 1)
+function pack_levels!(dst, fields::Tuple)
+    q = as3(dst); N, Nz = size(q, 1), size(q, 2)
+    _pack_levels!(get_backend(q), (16, 16))(q, Nz, map(interior, fields); ndrange = (N, Nz))
+    return dst
+end
+function unpack_levels!(fields::Tuple, src)
+    q = as3(src); N, Nz = size(q, 1), size(q, 2)
+    _unpack_levels!(get_backend(q), (16, 16))(q, Nz, map(interior, fields); ndrange = (N, Nz))
+    return fields
+end
+pack_levels!(dst, field) = pack_levels!(dst, (field,))
+unpack_levels!(field, src) = (unpack_levels!((field,), src); field)
 
 """
     sigma_velocity!(σ̇, W, pˢ, g)
@@ -463,13 +493,9 @@ function sisl_interpolate_scalars!(fields, b, geometry, interpolation, pˢ_old, 
     N = geometry.npoints; Nz = geometry.Nz; n = length(fields)
     FT = eltype(b.u)
     q = sisl_scratch(b, :scalars_q, N, Nz, n); qn = sisl_scratch(b, :scalars_qn, N, Nz, n)
-    for (t, f) in enumerate(fields)
-        pack_levels!(view(q, :, :, t), f)
-    end
+    pack_levels!(q, Tuple(fields))
     semi_lagrangian_interpolate!(qn, q, b.workspace, geometry, interpolation, pˢ_old, pˢ_new; limiter, fixer)
-    for (t, f) in enumerate(fields)
-        unpack_levels!(f, view(qn, :, :, t))
-    end
+    unpack_levels!(Tuple(fields), qn)
     return fields
 end
 
