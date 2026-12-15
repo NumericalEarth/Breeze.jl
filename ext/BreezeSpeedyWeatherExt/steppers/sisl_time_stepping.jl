@@ -371,6 +371,19 @@ end
     foreach((d, s) -> (d[i] = s[i] / r), ds, ss)
 end
 _second(a, b) = b
+@kernel inbounds = true function _difference_into!(ds, as, bs)
+    i = @index(Global, Linear)
+    foreach((d, a, b) -> (d[i] = a[i] - b[i]), ds, as, bs)
+end
+# dᵢ = aᵢ − bᵢ for every triple, one launch per group of equal-length arrays
+function sisl_difference_into!(ds, as, bs)
+    isempty(ds) && return nothing
+    for n in unique(length.(ds))
+        k = findall(d -> length(d) == n, collect(ds))
+        _difference_into!(get_backend(ds[first(k)]), 256)(Tuple(ds[j] for j in k), Tuple(as[j] for j in k), Tuple(bs[j] for j in k); ndrange = n)
+    end
+    return nothing
+end
 function sisl_pair_update!(op, ds, ss)
     isempty(ds) && return nothing
     for n in unique(length.(ds))
@@ -1230,7 +1243,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     # Nⁿ = Gⁿ − L xⁿ
     deviation_from_reference!(e, xⁿ, fast, ρχ_ref, ρχ_name, F, pᵗ)
     linear_tendency!(Lx, e, fast, op, model, ρχ_name, F, m, θ_ref)
-    for (n, G, L) in zip(N, Gⁿ, Lx); parent(n) .= parent(G) .- parent(L); end
+    sisl_difference_into!(Tuple(parent(n) for n in N), Tuple(parent(G) for G in Gⁿ), Tuple(parent(L) for L in Lx))   # N = G − L
     # test (2026-12-10, rain instability): no SETTLS extrapolation of the ρχ remainder (it holds the latent heating of the
     # microphysics, whose water sources are added forward): ½Δt N at departure and at arrival instead of 2Nⁿ − Nⁿ⁻¹
     SISL_THETA_NO_EXTRAP[] && (parent(N⁻[ρχ_name]) .= parent(N[ρχ_name]))
