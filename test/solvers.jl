@@ -52,6 +52,15 @@ using Breeze.Thermodynamics: newton_hydrostatic_pressure
         r★ = 10 * eps(T★)
         noisy(T) = ifelse(T < 0, FT(NaN), ifelse(T > T★, nextfloat(r★), r★))
         @test secant_solve(noisy, SecantSolver(FT; abstol=0), T★, nextfloat(T★), T★) ≈ T★
+
+        # A fixed count meets the same residual whenever it is larger than the solve needs, and
+        # takes no step there: any count returns the root.
+        for iterations in (1, 2, 20)
+            @test secant_solve(noisy, FixedIterations(iterations), T★, nextfloat(T★), T★) ≈ T★
+        end
+
+        # Steps past convergence change nothing
+        @test secant_solve(residual, FixedIterations(1000), x₁, x₂, scale) == secant_solve(residual, FixedIterations(20), x₁, x₂, scale)
     end
 
     @testset "default tolerances" begin

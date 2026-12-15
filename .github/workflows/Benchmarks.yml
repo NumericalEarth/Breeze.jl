@@ -8,6 +8,7 @@ on:
       - ".github/workflows/Benchmarks.yml"
       - "benchmarking/**"
       - "src/**"
+      - "ext/BreezeReactantExt/**"
       - "Project.toml"
   pull_request:
     paths: *paths
@@ -68,6 +69,7 @@ jobs:
             grid: '128x128x32, 256x256x128'
             advection: 'WENO5'
             backend: 'vanilla, reactant'
+            julia_flags: '-O0'
             topology: 'PBB'
             # Two Reactant compiles of the split-explicit step
             timeout: 60
@@ -91,6 +93,7 @@ jobs:
             grid: '128x128x32'
             advection: 'WENO5'
             backend: 'reactant'
+            julia_flags: '-O0'
             topology: 'PBB'
             # The gradient compile needs more than the default 30-minute job
             timeout: 60
@@ -105,6 +108,7 @@ jobs:
             grid: '256x256x128'
             advection: 'WENO5, WENO7, WENO9'
             backend: 'vanilla, reactant'
+            julia_flags: '-O0'
             topology: 'PPB'
             # `mode` distinguishes the two tendency entries in the artifact names
             # (their other matrix fields are identical, so without this they
@@ -120,6 +124,7 @@ jobs:
             grid: '256x256x128'
             advection: 'WENO5, WENO7, WENO9'
             backend: 'reactant'
+            julia_flags: '-O0'
             topology: 'PPB'
             mode: 'scalar_tendency_ad'
             extra_flags: '--mode scalar_tendency_ad --float_type=Float32 --time_steps 320'
@@ -131,6 +136,7 @@ jobs:
             grid: '256x256x128'
             advection: 'WENO5, WENO7, WENO9'
             backend: 'vanilla, reactant'
+            julia_flags: '-O0'
             topology: 'PPB'
             mode: 'model_tendency'
             extra_flags: '--mode model_tendency --float_type=Float32 --time_steps 320'
@@ -172,8 +178,10 @@ jobs:
         timeout-minutes: ${{ matrix.timeout || 45 }}
         env:
           XLA_FLAGS: '--xla_disable_hlo_passes=multi_output_fusion'
+        # `julia_flags` is `-O0` on the entries with the Reactant backend: Reactant times a compiled XLA
+        # program, so the Julia optimization level should only change how long tracing takes
         run: |
-          julia --color=yes --project run_benchmarks.jl --device GPU --dynamics "${{ matrix.dynamics }}" --microphysics "${{ matrix.microphysics }}" --advection "${{ matrix.advection }}" --size "${{ matrix.grid }}" --backend "${{ matrix.backend }}" --topology "${{ matrix.topology }}" --warmup_steps 8 --time_steps 80 ${{ matrix.extra_flags }} ${{ matrix.profile_kernels && '--profile_kernels' || '' }}
+          julia ${{ matrix.julia_flags }} --color=yes --project run_benchmarks.jl --device GPU --dynamics "${{ matrix.dynamics }}" --microphysics "${{ matrix.microphysics }}" --advection "${{ matrix.advection }}" --size "${{ matrix.grid }}" --backend "${{ matrix.backend }}" --topology "${{ matrix.topology }}" --warmup_steps 8 --time_steps 80 ${{ matrix.extra_flags }} ${{ matrix.profile_kernels && '--profile_kernels' || '' }}
       - name: Stop earlyoom
         cancel: earlyoom
       - name: "Upload benchmark results as artifacts"
