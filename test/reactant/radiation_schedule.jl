@@ -95,7 +95,10 @@ column_state(model) = map(f -> Array(interior(f)), (model.temperature, model.mic
         @test_throws ArgumentError scheduled_radiation_column(ReactantState(), TimeInterval(600))
     end
 
-    @testset "Traced window matches eager (Δt = $Δt)" for (Δt, steps) in ((7.5, 12), (30.0, 3))
+    # Every case compiles two traced windows.  The one case has scheduled updates (at iterations 4
+    # and 8) besides the initialization, and a time step long enough for several sedimentation
+    # substeps.
+    @testset "Traced window matches eager (Δt = $Δt)" for (Δt, steps) in ((30.0, 9),)
         schedule = IterationInterval(4)
         eager = scheduled_radiation_column(CPU(), schedule)
         before = radiation_updates(eager)
