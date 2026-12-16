@@ -44,13 +44,14 @@ end
 mutable struct SISLCache{V}
     sllnps_N⁻ :: Union{Nothing, V}
     sllnps :: Any
+    dpdeta :: Any             # (ΔA, ΔB, Δη) rows of a hybrid grid, or nothing (the vertical mass density of the trajectories)
     store :: Dict{Any, Any}   # scratch and constant rows built lazily by the step (device arrays); they live and die with the model, are not state,
                               # and are never read from or written to a checkpoint
     pending :: Any            # (Vⁿ⁻¹, water total) of a restart, until the workspace exists
 end
 function sisl_cache(prognostic_array, FT)   # (not a SISLCache method: two fields, so it would replace the default constructor)
     v = similar(prognostic_array, FT, 0)
-    return SISLCache{typeof(v)}(nothing, nothing, Dict{Any, Any}(), nothing)
+    return SISLCache{typeof(v)}(nothing, nothing, nothing, Dict{Any, Any}(), nothing)
 end
 
 Base.summary(::SemiLagrangianSemiImplicitStep) = "SemiLagrangianSemiImplicitStep(SETTLS)"
@@ -218,13 +219,13 @@ Layer-centre σ̇ (s⁻¹, positive downward as σ) in the kernel layout (N, Nz;
 `W` (kg m⁻² s⁻¹ on the Nz + 1 faces, k = 1 at the ground, positive upward) and the surface pressure `pˢ` (N): on σ levels
 the mass per unit σ is pˢ/g, so σ̇ = −g W / pˢ, averaged from the two faces of each layer.
 """
-function sigma_velocity!(σ̇, W, pˢ, g, pᵗ = 0)
+function sigma_velocity!(σ̇, W, pˢ, g, pᵗ = 0; dpdeta = nothing)
     Nz = size(σ̇, 2)
     Wc = (view(W, :, 1:Nz) .+ view(W, :, 2:Nz+1)) ./ 2           # layer centres, ground first
     SISL_WTOP[] && println("SISL_WTOP max|W| top face=", maximum(abs, view(W, :, Nz+1)), " face below=", maximum(abs, view(W, :, Nz)), " ground face=", maximum(abs, view(W, :, 1)), " mid=", maximum(abs, view(W, :, Nz ÷ 2)))
     SISL_WTOP_ZERO[] && (view(W, :, Nz+1) .= 0)
     SISL_WTOP_ZERO[] && (Wc = (view(W, :, 1:Nz) .+ view(W, :, 2:Nz+1)) ./ 2)
-    σ̇ .= SISL_VERTICAL_SIGN[] .* reverse(-g .* Wc ./ vertical_mass_density(pˢ, pᵗ, eltype(σ̇)), dims = 2)
+    σ̇ .= SISL_VERTICAL_SIGN[] .* reverse(-g .* Wc ./ vertical_mass_density(dpdeta, pˢ, pᵗ, eltype(σ̇)), dims = 2)
     SISL_TOP_SIGDOT_ZERO[] && (view(σ̇, :, 1) .= 0)      # test (hsd suspect 3): no vertical trajectory in the top layer (kernel k = 1)
     return σ̇
 end
@@ -462,21 +463,21 @@ function sisl_sl_lnps!(pˢ, xⁿ, x⁻, Lx, N, N⁻, c₁, h, p̄, pᵗ, model, 
 end
 exp_surface(s, p̄, pᵗ) = pᵗ .+ p̄ .* exp.(s ./ p̄)                   # pˢ from s
 const SISL_HYBRID_ETADOT = Ref(true)
-const SISL_HYBRID_DPDETA = Ref{Any}(nothing)    # (ΔA, ΔB, Δη) ground first, 1 × Nz each, on the device; set when the workspace is built
-function vertical_mass_density(pˢ, pᵗ, FT)
+# the (ΔA, ΔB, Δη) rows of a hybrid grid (ground first, 1 × Nz each, on the device), `nothing` otherwise: kept in the stepper cache of the
+# model (`cache.dpdeta`, set when the workspace is built) and passed down, never read from a global
+function vertical_mass_density(c, pˢ, pᵗ, FT)
     P = reshape(pˢ, :, 1)
-    c = SISL_HYBRID_DPDETA[]
     (SISL_HYBRID_ETADOT[] && !isnothing(c)) || return P .- pᵗ
     ΔA, ΔB, Δη = c
     return (ΔA .+ ΔB .* P) ./ Δη
 end
-function set_hybrid_dpdeta!(grid, σᶠ, AT, FT)
-    SISL_HYBRID_DPDETA[] = nothing
+function set_hybrid_dpdeta!(ts, grid, σᶠ, AT, FT)
+    ts.cache.dpdeta = nothing
     grid isa PressureLevelGrid || return nothing
     z = on_architecture(CPU(), grid.z); Nz = size(grid, 3)
     A = [Float64(z.pressure_coefficient[k]) for k in 1:Nz+1]; B = [Float64(z.surface_pressure_coefficient[k]) for k in 1:Nz+1]
     row(x) = AT(reshape(FT.(x), 1, Nz))
-    SISL_HYBRID_DPDETA[] = (row(A[1:Nz] .- A[2:Nz+1]), row(B[1:Nz] .- B[2:Nz+1]), row(σᶠ[1:Nz] .- σᶠ[2:Nz+1]))
+    ts.cache.dpdeta = (row(A[1:Nz] .- A[2:Nz+1]), row(B[1:Nz] .- B[2:Nz+1]), row(σᶠ[1:Nz] .- σᶠ[2:Nz+1]))
     return nothing
 end
 
@@ -503,9 +504,9 @@ Departure points of the step from Breeze fields `u`, `v` (m s⁻¹, centres), th
 faces, an (N, Nz + 1) array) and `pˢ` (Pa, N). Writes them into `buffers.workspace` (θd, λd, sd) and keeps the
 current velocities as time n − 1 for the next step. At the first step Vⁿ⁻¹ = Vⁿ.
 """
-function sisl_departure_points!(b, geometry, u, v, W, pˢ, g, Δt; first = false, iterations = 2, pᵗ = 0, nesc_top_levels = 0)
+function sisl_departure_points!(b, geometry, u, v, W, pˢ, g, Δt; first = false, iterations = 2, pᵗ = 0, nesc_top_levels = 0, dpdeta = nothing)
     pack_levels!(b.u, u); pack_levels!(b.v, v)
-    sigma_velocity!(b.σ̇, W, pˢ, g, pᵗ)
+    sigma_velocity!(b.σ̇, W, pˢ, g, pᵗ; dpdeta)
     if first
         b.u⁻ .= b.u; b.v⁻ .= b.v; b.σ̇⁻ .= b.σ̇
     end
@@ -1096,7 +1097,7 @@ function trajectory_sigma_velocity(model, W, g, pᵗ)
     W2 = reshape(W, size(W, 1), :)
     pˢ = reshape(vec(surface(model.dynamics.surface_pressure)), :, 1)
     Wc = (view(W2, :, 1:Nz) .+ view(W2, :, 2:Nz+1)) ./ 2
-    return SISL_VERTICAL_SIGN[] .* (-g .* Wc ./ vertical_mass_density(pˢ, pᵗ, eltype(Wc)))
+    return SISL_VERTICAL_SIGN[] .* (-g .* Wc ./ vertical_mass_density(model.timestepper.cache.dpdeta, pˢ, pᵗ, eltype(Wc)))
 end
 
 # −ρ σ̇ ∂θ_ref/∂σ at layer centres with the σ̇ the trajectories use (σ̇ = −g W/(pˢ − pᵗ), W the deferred mass flux on faces, ground first)
@@ -1161,7 +1162,7 @@ function sisl_kernels(ts, model)
         pˢᵗ = model.dynamics.standard_pressure
         Tr = Float64(ts.reference_temperature)
         σᶠ = sisl_sigma_faces(grid, pˢᵗ)                 # ground first; the operator's σ on σ grids and on PLVD (hsd recipe)
-        set_hybrid_dpdeta!(grid, σᶠ, AT, eltype(grid))
+        set_hybrid_dpdeta!(ts, grid, σᶠ, AT, eltype(grid))
         geometry = SemiLagrangianGeometry(grid; ArrayType = AT, σ_faces_ground_first = σᶠ, layer_AB = sisl_layer_AB(grid))
         buffers = SemiLagrangianBuffers(geometry, length(transported_scalar_names(model)) + 1; ArrayType = AT, FT = eltype(grid))
         V = vertical_gravity_wave_matrices(σᶠ, Tr; κ, cᵖᵈ, pˢᵗ, sisl_gw_kwargs()...)
@@ -1311,7 +1312,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     sisl_debug("G", Gⁿ); sisl_debug("e", e); sisl_debug("Lx", Lx); sisl_debug("N", N); sisl_debug("start", prognostic)
     sisl_mark!(model, "1 tendencies G, L x, N")
     sisl_departure_points!(buffers, geometry, prognostic.u, prognostic.v, W, pˢⁿ, g, Δt;
-                           first = ts.first_step[], iterations = ts.departure_iterations, pᵗ, nesc_top_levels = ts.nesc_top_levels)
+                           first = ts.first_step[], iterations = ts.departure_iterations, pᵗ, nesc_top_levels = ts.nesc_top_levels, dpdeta = ts.cache.dpdeta)
 
     # the departure-point part: x + (1 − β)Δt L x + ½Δt (2Nⁿ − Nⁿ⁻¹)
     departure_value!(f, x, L, n, n⁻) = (parent(f) .= parent(x) .+ c₁ .* parent(L) .+ 2h .* parent(n) .- h .* parent(n⁻); f)
