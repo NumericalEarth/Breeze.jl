@@ -608,7 +608,7 @@ end
         @test all(Array(interior(column_autoconversion)) .> 0)
 
         filename = tempname() * ".jld2"
-        simulation = Simulation(model; Δt = 1e-3, stop_iteration = 1)
+        simulation = Simulation(model; Δt = 1e-3, stop_iteration = 1, verbose = false)
         outputs = (; autoconversion = slice, column_autoconversion)
         simulation.output_writers[:rates] = JLD2Writer(model, outputs; filename,
                                                        schedule = IterationInterval(1),
