@@ -44,10 +44,13 @@ end
 mutable struct SISLCache{V}
     sllnps_N⁻ :: Union{Nothing, V}
     sllnps :: Any
+    store :: Dict{Any, Any}   # scratch and constant rows built lazily by the step (device arrays); they live and die with the model, are not state,
+                              # and are never read from or written to a checkpoint
+    pending :: Any            # (Vⁿ⁻¹, water total) of a restart, until the workspace exists
 end
 function sisl_cache(prognostic_array, FT)   # (not a SISLCache method: two fields, so it would replace the default constructor)
     v = similar(prognostic_array, FT, 0)
-    return SISLCache{typeof(v)}(nothing, nothing)
+    return SISLCache{typeof(v)}(nothing, nothing, Dict{Any, Any}(), nothing)
 end
 
 Base.summary(::SemiLagrangianSemiImplicitStep) = "SemiLagrangianSemiImplicitStep(SETTLS)"
@@ -82,8 +85,9 @@ AtmosphereModels.validate_timestepper(::Val{:SemiLagrangianSemiImplicitStep}, ::
 # Restart: what SISL carries from one step to the next. Nⁿ⁻¹ of every prognostic (SETTLS), the first-step flag,
 # Vⁿ⁻¹ of the departure points (u, v, σ̇ in kernel layout) and the water totals of the final fixer. The modal
 # operator and the kernel geometry are rebuilt from the model. The workspace is built lazily at the first step after
-# the restart, so Vⁿ⁻¹ and the water totals wait in SISL_PENDING_RESTORE until then.
-const SISL_PENDING_RESTORE = IdDict{Any, Any}()
+# the restart, so Vⁿ⁻¹ and the water totals wait in the stepper cache (`cache.pending`) until then.
+# the per-model store of the lazily built device arrays (a model of another stepper: nothing is kept)
+sisl_store(model) = model.timestepper isa SemiLagrangianSemiImplicitStep ? model.timestepper.cache.store : Dict{Any, Any}()
 function Oceananigans.prognostic_state(ts::SemiLagrangianSemiImplicitStep)
     ws = ts.workspace[]
     V⁻ = isnothing(ws) ? nothing : (Array(ws.buffers.u⁻), Array(ws.buffers.v⁻), Array(ws.buffers.σ̇⁻))
@@ -99,13 +103,13 @@ function Oceananigans.restore_prognostic_state!(ts::SemiLagrangianSemiImplicitSt
     for (f, a) in zip(ts.previous_state, state.x⁻); copyto!(parent(f), a); end
     N⁻ = hasproperty(state, :sl_lnps_N⁻) ? state.sl_lnps_N⁻ : nothing
     ts.cache.sllnps_N⁻ = isnothing(N⁻) ? nothing : copyto!(similar(parent(first(ts.previous_state)), eltype(N⁻), length(N⁻)), N⁻)   # to the device
-    SISL_PENDING_RESTORE[ts] = (state.V⁻, state.water)
+    ts.cache.pending = (state.V⁻, state.water)
     ws = ts.workspace[]; isnothing(ws) || apply_pending_restore!(ts, ws)
     return ts
 end
 function apply_pending_restore!(ts, ws)
-    haskey(SISL_PENDING_RESTORE, ts) || return nothing
-    V⁻, water = pop!(SISL_PENDING_RESTORE, ts)
+    isnothing(ts.cache.pending) && return nothing
+    V⁻, water = ts.cache.pending; ts.cache.pending = nothing
     if !isnothing(V⁻)
         copyto!(ws.buffers.u⁻, V⁻[1]); copyto!(ws.buffers.v⁻, V⁻[2]); copyto!(ws.buffers.σ̇⁻, V⁻[3])
     end
@@ -264,11 +268,10 @@ struct _AddScaled{T}; c::T; end
 @inline _zero_pair(d, s) = zero(d)                    # fill!(d, 0)
 struct _QuotientBy{T}; n::T; end
 @inline (o::_QuotientBy)(d, s) = s / o.n              # d .= s ./ n
-const SISL_SPLIT_SAVED = IdDict{Any, Any}()           # the saved tendencies of the split physics, one set per model (reused every step)
 function sisl_split_microphysics!(model, Δt, callbacks = [])
     G = model.timestepper.Gⁿ
     Gp = Tuple(parent(f) for f in G)
-    saved = get!(() -> map(similar, Gp), SISL_SPLIT_SAVED, G)
+    saved = get!(() -> map(similar, Gp), sisl_store(model), :split_saved)   # reused every step, freed with the model
     sisl_pair_update!(_second, saved, Gp)                      # saved ← G, one launch per shape
     FT = eltype(model.grid)
     nsub = max(1, ceil(Int, Δt / sisl_physics_dtmax(SISL_PHYSICS_DTMAX[], model.grid))); δt = Δt / nsub
@@ -374,9 +377,8 @@ function _sllnps_residual(Nps, u, v, pˢ, model, op, c, p̄, pᵗ, Tbar)
 end
 # Work arrays of the interpolations, kept per buffer set and shape (they were allocated every step). The ones are never
 # written: they are the unit pˢ pair of an interpolation without the fixer.
-const SISL_SCRATCH = IdDict{Any, Any}()
-sisl_scratch(b, key, dims...) = get!(() -> similar(b.u, dims...), SISL_SCRATCH, (b, key, dims))
-sisl_ones(b) = get!(() -> fill!(similar(b.pˢ), 1), SISL_SCRATCH, (b, :ones))
+sisl_scratch(b, key, dims...) = get!(() -> similar(b.u, dims...), b.scratch, (key, dims))
+sisl_ones(b) = get!(() -> fill!(similar(b.pˢ), 1), b.scratch, :ones)
 # Field-by-field updates of the step in one launch per group of equal-length arrays (the same arithmetic, bitwise):
 # dᵢ = op(dᵢ, sᵢ) for every pair, or dᵢ = sᵢ / ρ. A broadcast per field launched a kernel per field.
 # Recursively unrolled over the fields: foreach over a tuple of same-typed arrays is not unrolled on the device (dynamic tuple
@@ -491,7 +493,7 @@ semi-Lagrangian workspace, and the per-column surface pressure.
 function SemiLagrangianBuffers(geometry, ntracers; ArrayType = Array, FT = Float64)
     z() = ArrayType(zeros(FT, geometry.npoints, geometry.Nz))
     return (; u = z(), v = z(), σ̇ = z(), u⁻ = z(), v⁻ = z(), σ̇⁻ = z(), pˢ = ArrayType(zeros(FT, geometry.npoints)),
-              workspace = SemiLagrangianWorkspace(geometry, max(ntracers, 3); ArrayType))   # ≥ 3: the velocity is interpolated as 3 Cartesian components
+              workspace = SemiLagrangianWorkspace(geometry, max(ntracers, 3); ArrayType), scratch = Dict{Any, Any}())   # ≥ 3: the velocity is interpolated as 3 Cartesian components
 end
 
 """
@@ -911,14 +913,13 @@ const SISL_SCALAR_MASS_RESCALE = Ref(false)
         colw[i] = Float64(area[i]) * w
     end
 end
-const SISL_WATER_COLUMN_SUMS = IdDict{Any, Any}()
 function sisl_water_totals(model)
     ws = model.timestepper.workspace[]; grid = model.grid
     area = ws.geometry.area; ps = vec(surface(model.dynamics.surface_pressure))
     ΔA, ΔB = sisl_layer_rows(grid, model, :float64)  # cached on the device: no host read of grid.z per step
     ρ = columns(model.dynamics.density)
     qs = Tuple(columns(f) for (n, f) in pairs(prognostic_fields(model)) if occursin("q", string(n)))
-    colw = get!(() -> similar(area, Float64, length(area)), SISL_WATER_COLUMN_SUMS, grid)
+    colw = get!(() -> similar(area, Float64, length(area)), sisl_store(model), :water_column_sums)
     _water_column_sums!(get_backend(colw), 256)(colw, qs, ρ, ps, ΔA, ΔB, area; ndrange = length(colw))
     return sum(reshape(colw, :, 1); dims = 1)        # 1 × 1, on the device
 end
@@ -939,9 +940,8 @@ store_water_totals!(model) = (SISL_FINAL_WATER_FIXER[] && (model.timestepper.wor
 
 # The global area-weighted mean shift δ = (Σa psⁿ − Σa ps⁺)/Σa of pˢ, as a 1-element device array (no host synchronisation)
 # The products go into a buffer kept per area vector (no temporaries), and Σa, fixed by the grid, is computed once.
-const SISL_AREA_SUMS = IdDict{Any, Any}()
-function global_ps_shift(a, psⁿ, ps⁺)
-    Σa, w = get!(() -> (sum(Float64.(a); dims = 1), similar(a, Float64, length(a))), SISL_AREA_SUMS, a)
+function global_ps_shift(store, a, psⁿ, ps⁺)
+    Σa, w = get!(() -> (sum(Float64.(a); dims = 1), similar(a, Float64, length(a))), store, :area_sums)
     w .= Float64.(a) .* Float64.(psⁿ); sⁿ = sum(w; dims = 1)
     w .= Float64.(a) .* Float64.(ps⁺); s⁺ = sum(w; dims = 1)
     return (sⁿ .- s⁺) ./ Σa
@@ -1045,10 +1045,9 @@ function from_operator_units!(grid, X, model, ρχ_name, F, m, θ_ref)
     return X
 end
 # ΔB_k = B_k − B_{k+1} of the dynamics' surface pressure coefficient, (1, Nz) on the grid's device, built once per field
-const SISL_SURFACE_COEFFICIENT_ROWS = IdDict{Any, Any}()
-function surface_coefficient_row(dynamics, grid)
-    c = dynamics.surface_pressure_coefficient
-    return get!(SISL_SURFACE_COEFFICIENT_ROWS, c) do
+function surface_coefficient_row(model)
+    c = model.dynamics.surface_pressure_coefficient; grid = model.grid
+    return get!(sisl_store(model), :surface_coefficient_row) do
         B = Array(interior(c))
         on_architecture(grid.architecture, eltype(grid).(reshape(B[1, 1, 1:end-1] .- B[1, 1, 2:end], 1, :)))
     end
@@ -1056,7 +1055,7 @@ end
 function from_operator_units!(::PressureLevelGrid, X, model, ρχ_name, F, m, θ_ref)
     dynamics = model.dynamics
     g = model.thermodynamic_constants.gravitational_acceleration
-    ΔB = surface_coefficient_row(dynamics, model.grid)   # cached on the device: no host read per step
+    ΔB = surface_coefficient_row(model)   # cached on the device: no host read per step
     ρ = density_columns(sisl_density(model), model.grid)
     # the operator's mass block is θ_r δm (MIS's Tr Δσᵀ / Π): remove it with the operator's own reference θ_r, so that L stays a
     # constant-coefficient operator; the state's c would leave (θ_r − c) δm/m inside L (linear test: ρθ corr 0.9953, 20 %)
@@ -1319,7 +1318,8 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     departure_value!(prognostic.u, xⁿ.u, Lx.u, N.u, N⁻.u); departure_value!(prognostic.v, xⁿ.v, Lx.v, N.v, N⁻.v)
     sisl_interpolate_velocity!(prognostic.u, prognostic.v, buffers, geometry, ts.interpolation, ΩEarth, Δt)
     sisl_mark!(model, "2 departure points + velocity interpolation")
-    SISL_TOPTRACE_MODEL[] = model; sisl_debug("start", prognostic)
+    SISL_TOPTRACE[] > 0 && (SISL_TOPTRACE_MODEL[] = model)   # (a diagnostic: otherwise the last model would stay referenced)
+    sisl_debug("start", prognostic)
     sisl_debug("velocity", prognostic)
     parent(prognostic.u) .+= h .* parent(N.u); parent(prognostic.v) .+= h .* parent(N.v)
 
@@ -1433,7 +1433,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
         if SISL_LOG_PS[]       # s* + δs → pˢ, the other fields additively
             surface(prognostic.pˢ) .= pᵗ .+ (surface(prognostic.pˢ) .- pᵗ) .* exp.(surface(Lx.pˢ) ./ fast.frozen.pˢ)
             if SISL_PS_GLOBAL_FIX[]    # the exp update does not keep the global mean of pˢ (dry mass +3.9e-6/day): restore it
-                δ = global_ps_shift(geometry.area, vec(surface(xⁿ.pˢ)), vec(surface(prognostic.pˢ)))   # device, 1 element
+                δ = global_ps_shift(buffers.scratch, geometry.area, vec(surface(xⁿ.pˢ)), vec(surface(prognostic.pˢ)))   # device, 1 element
                 surface(prognostic.pˢ) .+= FT.(reshape(δ, 1, 1))
             end
             ks = Tuple(k for k in keys(prognostic) if k !== :pˢ)
@@ -1478,7 +1478,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     pˢ_before_fix = σfix ? copy(interior(prognostic.pˢ)) : nothing
     if (SISL_PS_FIX_AFTER_PROJECTION[] && model.grid isa PressureLevelGrid) || σfix   # the projection's change of the global mean pˢ
         ps⁺ = vec(surface(prognostic.pˢ))
-        δ = global_ps_shift(geometry.area, vec(surface(xⁿ.pˢ)), ps⁺)       # device, 1 element: no host synchronisation
+        δ = global_ps_shift(buffers.scratch, geometry.area, vec(surface(xⁿ.pˢ)), ps⁺)       # device, 1 element: no host synchronisation
         SISL_PS_PROJ_PRINT[] && model.clock.iteration % 36 == 0 && @info "SISL pˢ projection mean shift" δ = Array(δ)[1]
         if eltype(ps⁺) == Float32
             N = length(ps⁺); s0 = mod(model.clock.iteration * 7919, N)
@@ -1602,10 +1602,9 @@ end
 # Reading grid.z on the host costs ~6 small device→host copies, and the step needs these rows four times (two mass
 # ratios, two water totals). Two variants keep each caller's arithmetic: :native subtracts in eltype(grid) (the mass
 # ratio), :float64 subtracts in Float64 and then rounds (the water totals; on σ grids ΔA = 0, ΔB = −Δσ).
-const SISL_LAYER_ROWS = IdDict{Any, Any}()
 function sisl_layer_rows(grid, model, variant::Symbol)
-    key = (grid, variant)
-    haskey(SISL_LAYER_ROWS, key) && return SISL_LAYER_ROWS[key]
+    store = sisl_store(model); key = (:layer_rows, variant)
+    haskey(store, key) && return store[key]
     Nz = size(grid, 3); FT = eltype(grid); arch = architecture(grid)
     if variant === :native
         z = on_architecture(CPU(), grid.z)
@@ -1617,7 +1616,7 @@ function sisl_layer_rows(grid, model, variant::Symbol)
         ΔA = FT.(dA); ΔB = FT.(dB)
     end
     rows = (on_architecture(arch, reshape(ΔA, 1, Nz)), on_architecture(arch, reshape(ΔB, 1, Nz)))
-    SISL_LAYER_ROWS[key] = rows
+    store[key] = rows
     return rows
 end
 
