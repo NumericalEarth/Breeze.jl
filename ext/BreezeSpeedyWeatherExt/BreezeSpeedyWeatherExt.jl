@@ -73,7 +73,7 @@ using Breeze.PressureLevelDiscretization: PressureLevelVerticalDiscretization, P
 using Breeze.TimeSteppers: multirate_infinitesimal_step_tableau, maybe_prepare_first_time_step!, store_initial_state!,
                            SSPRungeKutta3, layer_mass_scalar_names, convert_tendencies_to_layer_mass!, set_scalar_sum!
 using Breeze.PressureLevelDiscretization: store_previous_surface_pressure!
-using Breeze.AtmosphereModels: copy_parent!, microphysics_model_update!, end_of_microphysics_update!
+using Breeze.AtmosphereModels: copy_parent!, copy_parents!, microphysics_model_update!, end_of_microphysics_update!
 using Oceananigans: prognostic_fields
 using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, AbstractTimeStepper, tick_stage!,
                                  update_state!, compute_flux_bc_tendencies!

@@ -377,9 +377,7 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
 
     # The tendencies of the fields that the transforms of the stage do not take, as in the field-by-field stage
     plain_names = filter(name -> name ∉ wave_names, names)
-    for name in plain_names
-        copy_parent!(Gᵢ[name], ts.Gⁿ[name])
-    end
+    copy_parents!(map(name -> Gᵢ[name], plain_names), map(name -> ts.Gⁿ[name], plain_names))
     store_previous_surface_pressure!(grid)
     convert_tendencies_to_layer_mass!(grid, Gᵢ, filter(name -> name ∈ plain_names, scalar_names))
 

@@ -159,6 +159,9 @@ export
     fill_horizontal_velocity_halos!,
     fill_prognostic_halo_regions!,
     copy_parent!,
+    copy_parents!,
+    zero_parents!,
+    add_scaled_parents!,
 
     # Architecture-dispatched helpers for safely converting Δt to a kernel arg,
     # and for skipping operator-split updates before the first step
@@ -172,7 +175,7 @@ using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, hypotenuse
 
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS
 using Adapt: Adapt, adapt
-using KernelAbstractions: @kernel, @index
+using KernelAbstractions: KernelAbstractions, @kernel, @index
 
 using Oceananigans: Oceananigans, Center, Face, CenterField, fields
 using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions, regularize_field_boundary_conditions, fill_halo_regions!

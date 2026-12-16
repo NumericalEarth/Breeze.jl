@@ -139,9 +139,10 @@ function set_implicit_advection_time_step!(model, Δt)
     return nothing
 end
 
-@kernel function _add_implicit_flux_placeholder!(G, grid, Wⁱ, ρc⁰, ρ⁰)
+# The placeholders of several scalars in one launch
+@kernel function _add_implicit_flux_placeholders!(Gs, grid, Wⁱ, ρc⁰s, ρ⁰)
     i, j, k = @index(Global, NTuple)
-    @inbounds G[i, j, k] -= ρc⁰[i, j, k] / ρ⁰[i, k] * (Wⁱ[i, k+1] - Wⁱ[i, k]) / stage_layer_depth(i, j, k, grid)
+    map((G, ρc⁰) -> (@inbounds G[i, j, k] -= ρc⁰[i, j, k] / ρ⁰[i, k] * (Wⁱ[i, k+1] - Wⁱ[i, k]) / stage_layer_depth(i, j, k, grid); nothing), Gs, ρc⁰s)
 end
 
 # Stage i: the placeholder in the tendencies `G` of the scalars `names`, in the units of the stages,
@@ -154,9 +155,8 @@ function add_implicit_flux_placeholders!(G, U⁰, fast, op, model, names, i, b�
     grid = model.grid
     ia.step_mass_flux .+= convert(eltype(grid), bᵢ) .* ia.tendency_mass_flux
     ia.step_active[] = true
-    for name in names
-        launch!(grid.architecture, grid, :xyz, _add_implicit_flux_placeholder!, G[name], grid, ia.tendency_mass_flux, U⁰[name], fast.frozen.ρ)
-    end
+    isempty(names) || launch!(grid.architecture, grid, :xyz, _add_implicit_flux_placeholders!,
+                              map(name -> G[name], names), grid, ia.tendency_mass_flux, map(name -> U⁰[name], names), fast.frozen.ρ)
     return nothing
 end
 

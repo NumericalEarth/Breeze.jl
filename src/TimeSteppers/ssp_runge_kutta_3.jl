@@ -276,7 +276,7 @@ Copy prognostic fields to `U⁰` storage for use in later RK3 stages.
 function store_initial_state!(model)
     U⁰ = model.timestepper.U⁰
     # Unrolled over the (heterogeneous) fields: iterating their zip boxes them on the host
-    map(copy_parent!, values(U⁰), values(prognostic_fields(model)))
+    copy_parents!(values(U⁰), values(prognostic_fields(model)))
 
     # On a pressure-level grid the stages recombine the masses of the scalars per unit area
     store_initial_layer_masses!(model.grid, U⁰, layer_mass_scalar_names(model))

@@ -1386,22 +1386,15 @@ function sediment_over_time_step!(model, Δt)
     prognostic = prognostic_fields(model)
     names = (:ρθ, keys(model.sedimentation)..., passive_sedimentation_names(model)...)
 
-    for name in names
-        fill!(parent(Gⁿ[name]), 0)
-    end
-
-    for register in (fallout.water_flux, fallout.enthalpy_flux, fallout.potential_temperature_increment,
-                     fallout.frozen_surface_water_flux)
-        fill!(parent(register), 0)
-    end
+    zero_parents!(map(name -> Gⁿ[name], names))
+    zero_parents!((fallout.water_flux, fallout.enthalpy_flux, fallout.potential_temperature_increment,
+                   fallout.frozen_surface_water_flux))
 
     # The whole step is one stage, which adds to the registers of the step with the weight one
     launch_sedimentation!(model, Δt, one(FT), 3, false, false, true)
     add_passive_sedimentation_tendencies!(model, Δt, true)
 
-    for name in names
-        parent(prognostic[name]) .+= Δt .* parent(Gⁿ[name])
-    end
+    add_scaled_parents!(map(name -> prognostic[name], names), Δt, map(name -> Gⁿ[name], names))
 
     return nothing
 end

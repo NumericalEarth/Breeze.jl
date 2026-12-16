@@ -172,6 +172,72 @@ end
 # multi-region fields region by region.
 copy_parent!(dst, src) = @apply_regionally copyto!(parent(dst), parent(src))
 
+# The same for the parents of several arrays at once, and their zeroing and scaled sums: one launch when they are
+# plain arrays (of any sizes: the launch spans the longest), and one per array otherwise. Element by element as
+# `copyto!`, `fill!` and the broadcasts, so the results are the same to the bit.
+function copy_parents!(dsts::Tuple, srcs::Tuple)
+    d = map(parent, dsts)
+    s = map(parent, srcs)
+    if fusable_parents(d, s)
+        launch_parents!(_copy_parents!, d, d, s)
+    else
+        map(copy_parent!, dsts, srcs)
+    end
+    return nothing
+end
+
+function zero_parents!(fields::Tuple)
+    a = map(parent, fields)
+    if fusable_parents(a)
+        launch_parents!(_zero_parents!, a, a)
+    else
+        map(f -> fill!(parent(f), 0), fields)
+    end
+    return nothing
+end
+
+# `parent(dst) .+= c .* parent(src)` for every pair
+function add_scaled_parents!(dsts::Tuple, c, srcs::Tuple)
+    d = map(parent, dsts)
+    s = map(parent, srcs)
+    if fusable_parents(d, s) && all(a -> eltype(a) === eltype(first(d)), d)
+        launch_parents!(_add_scaled_parents!, d, d, convert(eltype(first(d)), c), s)
+    else
+        map((a, b) -> (a .+= c .* b; nothing), d, s)
+    end
+    return nothing
+end
+
+fusable_parents(::Tuple{}, others...) = false
+
+# Plain arrays on one device, paired by length
+function fusable_parents(arrays::Tuple, others::Tuple...)
+    backend = KernelAbstractions.get_backend(first(arrays))
+    plain(b) = b isa DenseArray && KernelAbstractions.get_backend(b) == backend
+    return all(plain, arrays) && all(t -> all(plain, t) && map(length, t) == map(length, arrays), others)
+end
+
+function launch_parents!(kernel!, arrays, args...)
+    backend = KernelAbstractions.get_backend(first(arrays))
+    kernel!(backend, 256)(args...; ndrange = maximum(length, arrays))
+    return nothing
+end
+
+@kernel function _copy_parents!(dsts, srcs)
+    n = @index(Global, Linear)
+    map((d, s) -> (n <= length(d) && (@inbounds d[n] = s[n]); nothing), dsts, srcs)
+end
+
+@kernel function _zero_parents!(arrays)
+    n = @index(Global, Linear)
+    map(a -> (n <= length(a) && (@inbounds a[n] = zero(eltype(a))); nothing), arrays)
+end
+
+@kernel function _add_scaled_parents!(dsts, c, srcs)
+    n = @index(Global, Linear)
+    map((d, s) -> (n <= length(d) && (@inbounds d[n] = d[n] + c * s[n]); nothing), dsts, srcs)
+end
+
 #####
 ##### The conservation of mass on a Yin-Yang grid
 #####
