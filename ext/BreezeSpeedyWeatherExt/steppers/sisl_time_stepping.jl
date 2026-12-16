@@ -236,6 +236,11 @@ const SISL_TOP_SIGDOT_ZERO = Ref(false)        # diagnostic: max |W| at the lid 
 const SISL_WTOP_ZERO = Ref(false)   # test: pin W = 0 at the lid face
 const SISL_LOG_PS = Ref(true)
 # The scalars' G holds only their sources under SL transport (e.g. 1M autoconversion): added at arrival as Δt Gⁿ
+# OPT-IN, off by default: a driver that recomputes the tendencies itself after its last state change of the step (TKE, fixers: the
+# AMIP driver ends every step with update_state!(model; compute_tendencies = true)) does not need the end-of-step tendencies of this
+# stepper: set true to skip them (the diagnosis of the state, which the TKE step needs, is kept). Only valid if nothing reads
+# `Gⁿ` between the end of this step and that call; the next SISL step reads the tendencies that call leaves.
+const SISL_SKIP_END_TENDENCIES = Ref(false)
 const SISL_SCALAR_SOURCES = Ref(false)
 const SISL_SCALAR_CLIP = Ref(true)
 const SISL_THETA_NO_EXTRAP = Ref(false)
@@ -1489,7 +1494,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     end
     sisl_debug_water("(ii) after projection", model)
     mode = STAGE_MICROPHYSICS[]; SISL_SPLIT_PHYSICS[] && (STAGE_MICROPHYSICS[] = :none)   # Gⁿ of the next SL step without the column microphysics (split); the fallout and end-of-step update still see it
-    update_state!(model, callbacks; compute_tendencies = true)
+    update_state!(model, callbacks; compute_tendencies = !SISL_SKIP_END_TENDENCIES[])
     STAGE_MICROPHYSICS[] = mode
     sisl_mark!(model, "5c update_state! (incl. next tendencies)")
     sisl_debug("update_state", prognostic)
