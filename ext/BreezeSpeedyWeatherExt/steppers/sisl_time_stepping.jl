@@ -876,6 +876,11 @@ const SISL_SCALAR_MASS_RESCALE = Ref(false)
 # The total water mass Σ area Σₖ m q of the water species, as a 1 × 1 device array (no host synchronisation in the step):
 # one kernel sums every species of a column in Float64 (one thread per column), then one sum over the columns. The column
 # buffer is kept per grid, so the fixer allocates nothing in the step but the 1 × 1 total.
+# w += Σ_q q[i, k] r m in the order of the tuple, by recursive peeling: a `for q in qs` over a tuple of arrays of one type is
+# not unrolled on the device (dynamic tuple indexing), which made the column loop latency-bound (the same cause as the fused
+# field loops). The expression and the order of the additions are the loop's: the result is bitwise the same.
+@inline _water_acc(w, ::Tuple{}, i, k, r, m) = w
+@inline _water_acc(w, qs::Tuple, i, k, r, m) = _water_acc(w + Float64(first(qs)[i, k]) * r * m, Base.tail(qs), i, k, r, m)
 @kernel function _water_column_sums!(colw, qs, ρ, ps, ΔA, ΔB, area)
     i = @index(Global, Linear)
     @inbounds begin
@@ -883,9 +888,7 @@ const SISL_SCALAR_MASS_RESCALE = Ref(false)
         for k in axes(ρ, 2)
             m = Float64(ΔA[1, k]) + Float64(ΔB[1, k]) * p
             r = 1 / Float64(ρ[i, k])
-            for q in qs
-                w += Float64(q[i, k]) * r * m
-            end
+            w = _water_acc(w, qs, i, k, r, m)
         end
         colw[i] = Float64(area[i]) * w
     end
