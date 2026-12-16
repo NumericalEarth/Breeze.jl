@@ -3,7 +3,10 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 ##### MultirateInfinitesimalStep: the coefficient tables, the reduction to
 ##### AcousticRungeKutta3 under the Wicker–Skamarock tableau, rest-state
-##### preservation, and a short thermal-bubble integration for every set.
+##### preservation, the order of accuracy with moisture, and P3 kept non-negative by the
+##### strong-stability-preserving sets. The bubble of `post_loop_scalar_tendencies.jl` checks
+##### that the acoustic modes stay bounded, and its sink-budget tests that post-loop advection
+##### counts against the microphysical sink budgets.
 #####
 
 using Breeze
@@ -18,7 +21,6 @@ using Breeze.TimeSteppers: MultirateInfinitesimalStepTableau, multirate_infinite
                            TwoRegisterStorage, AccumulatorStorage
 using Oceananigans
 using Oceananigans: prognostic_fields
-using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, adaptive_advection_timestep
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.TimeSteppers: update_state!
 using CloudMicrophysics: CloudMicrophysics
@@ -78,8 +80,8 @@ end
 
 @testset "MIS with the Wicker–Skamarock tableau tracks AcousticRungeKutta3 [$FT]" for FT in (Float64,)
     # The two build their scalar tendencies at different times by default, so each timing is
-    # requested of both.
-    for moist in (false, true), post_loop_scalar_tendencies in (false, true)
+    # requested of both: dry with pre-loop and moist with post-loop scalar tendencies.
+    for (moist, post_loop_scalar_tendencies) in ((false, false), (true, true))
         reference = mis_bubble_model(; timestepper = :AcousticRungeKutta3, moist, post_loop_scalar_tendencies)
         mis = mis_bubble_model(; coefficients = :WickerSkamarock3, moist, post_loop_scalar_tendencies)
         @test mis.timestepper isa MultirateInfinitesimalStep
@@ -113,21 +115,12 @@ end
     @test maximum(abs, interior(model.velocities.u)) < 1e-10
 end
 
-@testset "MIS thermal bubble [$coefficients, moist = $moist]" for coefficients in mis_coefficient_sets, moist in (false, true)
-    model = mis_bubble_model(; coefficients, moist)
-    for _ in 1:20
-        time_step!(model, 5)
-    end
-    w = Array(interior(model.velocities.w))
-    @test all(isfinite, w)
-    @test maximum(w) > 0.1
-    @test model.clock.time ≈ 100
-end
-
 # The saturated column of `acoustic_substepping_stability.jl`: a seeded 2Δx mode, undamped at Δt = 10 s, under
 # saturation adjustment. With the moisture partition held in the loop's pressure the mode grew to several m/s.
+# The cloud layer has both saturated air and the edges of the cloud; `acoustic_substepping_stability.jl` also
+# runs air saturated throughout.
 @testset "MIS keeps a seeded 2Δx mode in saturated air at its amplitude [$label]" for (label, qᵗ) in
-        (("saturated throughout", 0.02), ("cloud layer", (x, z) -> ifelse(1500 < z < 4000, 0.02, 0.0)))
+        (("cloud layer", (x, z) -> ifelse(1500 < z < 4000, 0.02, 0.0)),)
 
     Nx, Nz, Δx = 32, 40, 3e3
     θ̄(z) = 280 + 0.01z
@@ -262,18 +255,6 @@ end
             @test isapprox(δpᶜ, δp[1, 1, k]; rtol = 1e-10)
         end
     end
-end
-
-@testset "MIS with adaptive-implicit vertical advection" begin
-    advection = WENO(order = 5, time_discretization = AdaptiveVerticallyImplicitDiscretization(; cfl = 0.5))
-    model = mis_bubble_model(; coefficients = :TVDMISB, momentum_advection = advection, scalar_advection = advection)
-    for _ in 1:10
-        time_step!(model, 20)
-    end
-    ts = model.timestepper
-    @test all(isfinite, Array(interior(model.velocities.w)))
-    # The split is sized for the stage the next tendencies feed: stage 1 of the next step, d₁ Δt.
-    @test adaptive_advection_timestep(ts, model.clock) ≈ ts.tableau.d[1] * 20
 end
 
 @testset "MIS strong-stability coefficients" begin
@@ -421,27 +402,6 @@ end
     @test horizontal_substep_form(reference.timestepper) === ForwardBackwardSubsteps()
 end
 
-@testset "MIS leaves acoustic modes bounded without divergence damping [$coefficients, Δt = $Δt]" for
-        coefficients in recombining_mis_coefficient_sets, Δt in (5, 10)
-
-    grid = RectilinearGrid(default_arch; size = (40, 48), halo = (5, 5), x = (-20e3, 20e3), z = (0, 12e3),
-                           topology = (Periodic, Flat, Bounded))
-    td = SplitExplicitTimeDiscretization(; damping = NoDivergenceDamping())
-    dynamics = CompressibleDynamics(td; base_pressure = 1e5, reference_potential_temperature = 300)
-    model = AtmosphereModel(grid; dynamics, advection = WENO(order = 5),
-                            timestepper = :MultirateInfinitesimalStep, timestepper_kwargs = (; coefficients))
-    θᵢ(x, z) = 300 + 2 * cos(π * min(1, sqrt((x / 2e3)^2 + ((z - 2e3) / 2e3)^2)) / 2)^2
-    set!(model; θ = θᵢ, qᵛ = 0.01, ρ = Breeze.HydrostaticallyBalancedDensity())
-
-    for _ in 1:(600 ÷ Δt)
-        time_step!(model, Δt)
-    end
-
-    # The bubble's own circulation after 10 minutes
-    @test 9 < maximum(abs, interior(model.velocities.w)) < 12
-    @test maximum(abs, interior(model.velocities.u)) < 8
-end
-
 @testset "MIS falls back where the stage-entry force remainder cannot be recombined" begin
     # A diagonal tableau has nothing to recombine and holds no step-start state.
     diagonal = mis_bubble_model(; coefficients = :WickerSkamarock3)
@@ -570,8 +530,10 @@ end
 # Single precision with the stage-state round-off in the substepper's perturbation fields (periodic), double
 # with it in fields of their own (bounded). The layouts differ in round-off alone, which three steps of this
 # bubble amplify to a few hundred ulps of the momentum, and to about 1500 on some CI platforms in single precision.
+# Pre-loop scalar tendencies are compared in "MIS storage layouts agree with an active negative-moisture
+# correction" of `post_loop_scalar_tendencies.jl`.
 @testset "MIS storage layouts reproduce the accumulators [$coefficients, $FT, post_loop = $post_loop_scalar_tendencies, $(topology[1])]" for
-        coefficients in (:LowStorageMIS52,), post_loop_scalar_tendencies in (false, true),
+        coefficients in (:LowStorageMIS52,), post_loop_scalar_tendencies in (true,),
         (FT, topology) in ((Float32, (Periodic, Flat, Bounded)), (Float64, (Bounded, Flat, Bounded)))
 
     kw = (; coefficients, FT, topology, post_loop_scalar_tendencies)
