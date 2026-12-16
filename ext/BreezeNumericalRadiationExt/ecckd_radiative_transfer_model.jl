@@ -283,7 +283,9 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                   liquid_effective_radius,
                                   ice_effective_radius,
                                   column_batches,
-                                  schedule)
+                                  schedule,
+                                  approximate_radiation_updates(grid, schedule, solar_position, surface_radiation),
+                                  radiation_cache_validity(grid))
 end
 
 number_of_longwave_g_points(rtm::EcCKDRadiativeTransferModel) = length(rtm.longwave_solver.weights)
