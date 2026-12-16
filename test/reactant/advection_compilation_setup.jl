@@ -23,6 +23,8 @@ using Statistics: mean
 using Test
 using CUDA
 
+const OceananigansReactantExt = Base.get_extension(Oceananigans, :OceananigansReactantExt)
+
 if get(ENV, "GITHUB_ACTIONS", "false") == "true"
     Reactant.MLIR.IR.DUMP_MLIR_ALWAYS[] = true
 end
@@ -86,7 +88,7 @@ end
 # `topologies` holds `(label, topology, number of dimensions)`, and `model_kwargs` the keyword
 # arguments of `AtmosphereModel` that select the advection scheme. `excluded_passes` names the
 # rewrites that Reactant leaves out when it optimizes the gradient.
-function run_advection_tests(scheme_label, model_kwargs, topologies; excluded_passes = String[])
+function run_advection_tests(scheme_label, model_kwargs, topologies; excluded_passes = OceananigansReactantExt.disabled_passes)
     @testset "reactant_advection_compilation - $scheme_label" begin
         Δt = 0.02
 
@@ -112,7 +114,7 @@ function run_advection_tests(scheme_label, model_kwargs, topologies; excluded_pa
             θ_init, dθ_init = make_init_fields(grid)
             Ns = 1
 
-            compile_options = Reactant.CompileOptions(; raise=true, raise_first=true, sync=true, excluded_passes)
+            compile_options = OceananigansReactantExt.reactant_compile_options(; excluded_passes)
             compiled_grad = @with_stack_size Reactant.@compile compile_options=compile_options grad_loss(
                 model, θ_init, dθ_init, Δt, Ns)
             dθ, loss_val = compiled_grad(model, θ_init, dθ_init, Δt, Ns)
