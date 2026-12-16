@@ -11,7 +11,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####   - the TKEBasedTurbulenceClosure next to the panel boundaries.
 #####
 ##### Kernels are compiled for the size and halo of a grid, and the Yin-Yang ones are slow to compile, so
-##### every Yin-Yang test here uses the one size and halo of `yin_yang_grid`.
+##### every Yin-Yang test here uses the one size and halo of `yin_yang_grid`. Each model type that is stepped
+##### is slow to compile too, so tests that do not depend on the configuration share one.
 #####
 
 using Breeze
@@ -95,10 +96,10 @@ end
 
 function solid_body_rotation(grid, constants; α = π / 4, rotating = false, U = 40, T₀ = 300, p₀ = 1e5)
     a = getregion(grid, 1).radius
-    Ω = rotating ? Oceananigans.defaults.planet_rotation_rate : 0
+    Ω = rotating ? Oceananigans.defaults.planet_rotation_rate : 0.0
     Rᵈ = dry_air_gas_constant(constants)
     κ = Rᵈ / constants.dry_air.heat_capacity
-    return (; α, ω = U / a, Ω, a, T₀, p₀, g = constants.gravitational_acceleration, Rᵈ, κ)
+    return (; α = float(α), ω = U / a, Ω, a, T₀, p₀, g = constants.gravitational_acceleration, Rᵈ, κ)
 end
 
 function geopotential(s, λ, φ, z)
@@ -112,8 +113,9 @@ velocity(s, λ, φ, z) = (s.ω * s.a * (cosd(φ) * cos(s.α) + sind(φ) * cosd(�
 
 # The balanced state, with the density integrated in discrete hydrostatic balance from the analytic
 # surface pressure, so that the only imbalance is the horizontal discretization error
-function balanced_flow_model(grid, s; coriolis = nothing)
+function balanced_flow_model(grid, s)
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = s.p₀, reference_temperature = s.T₀)
+    coriolis = HydrostaticSphericalCoriolis(rotation_rate = s.Ω) # zero for a flow that is not rotating
     model = AtmosphereModel(grid; dynamics, coriolis, advection = WENO(order=5))
 
     pˢ = Field{Center, Center, Nothing}(grid)
@@ -217,11 +219,20 @@ end
             @test all(x -> x ≈ 1, interior(getregion(model.velocities.u, 2)))
         end
 
-        @testset "Subsidence of the horizontal mean" begin
+        # One model carries a subsidence forcing, an upper sponge and an Oceananigans closure, which the
+        # step takes through different terms, on the default advection scheme
+        @testset "Subsidence, upper sponge, Oceananigans closure, and set! from temperature" begin
+            sponge = UpperSponge(damping_rate = 1/100, depth = 2000)
+            sponged = CompressibleDynamics(SplitExplicitTimeDiscretization(; sponge); base_pressure = 1e5,
+                                           reference_potential_temperature = 300)
             forcing = (; θ = SubsidenceForcing(z -> -FT(0.01)))
-            model = AtmosphereModel(grid; forcing, dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization()))
+            model = AtmosphereModel(grid; dynamics = sponged, forcing, closure = SmagorinskyLilly())
+
+            set!(model; T = 300, ρ = 1)
+            @test all(x -> x ≈ 300, interior(getregion(model.temperature, 2)))
+
             θᵇ(λ, φ, z) = 300 + 3z / 1000
-            set!(model, θ = (λ, φ, z) -> θᵇ(λ, φ, z) + 2cosd(φ), ρ = 1)
+            set!(model; θ = (λ, φ, z) -> θᵇ(λ, φ, z) + 2cosd(φ), ρ = 1, w = 1)
 
             # The mean over the sphere counts every point once: the area mean of cos φ is π / 4
             θ̄ = model.forcing.ρθ.forcing.averaged_field
@@ -230,37 +241,18 @@ end
             @test Array(interior(θ̄, 1, 1, :)) ≈ θᵇ.(0, 0, zᶜ) .+ 2 * π / 4 rtol=1e-3
 
             time_step!(model, 1)
-            @test all(isfinite, interior(getregion(model.velocities.w, 1)))
-        end
-
-        @testset "Upper sponge in the acoustic substepper" begin
-            sponge = UpperSponge(damping_rate = 1/100, depth = 2000)
-            sponged = CompressibleDynamics(SplitExplicitTimeDiscretization(; sponge); base_pressure = 1e5,
-                                           reference_potential_temperature = 300)
-            model = AtmosphereModel(grid; dynamics = sponged, advection = WENO(order=5))
-            set!(model; θ = (λ, φ, z) -> 300 + 3z / 1000, ρ = 1, w = 1)
-            time_step!(model, 1)
             for r in 1:length(grid)
                 @test all(isfinite, interior(getregion(model.velocities.w, r)))
+                @test all(isfinite, interior(getregion(model.closure_fields.νₑ, r)))
             end
         end
 
-        @testset "set! from temperature and an Oceananigans closure" begin
-            model = AtmosphereModel(grid; dynamics, closure = SmagorinskyLilly())
-            set!(model; T = 300, ρ = 1)
-            @test all(x -> x ≈ 300, interior(getregion(model.temperature, 2)))
-
-            time_step!(model, 1)
-            @test all(isfinite, interior(getregion(model.closure_fields.νₑ, 2)))
-        end
-
         # The flows stay balanced to a fraction of a percent after a few hours, on the rotated Yang panel too
-        @testset "Balanced solid-body rotation [$(name)]" for (name, s, coriolis, Nsteps, rtol) in
-                (("tilted axis", solid_body_rotation(grid, constants; α = π / 4), nothing, 18, 1e-3),
-                 ("rotating zonal flow", solid_body_rotation(grid, constants; α = 0, rotating = true),
-                  HydrostaticSphericalCoriolis(), 12, 5e-3))
+        @testset "Balanced solid-body rotation [$(name)]" for (name, s, Nsteps, rtol) in
+                (("tilted axis", solid_body_rotation(grid, constants; α = π / 4), 18, 1e-3),
+                 ("rotating zonal flow", solid_body_rotation(grid, constants; α = 0, rotating = true), 12, 5e-3))
 
-            model = balanced_flow_model(grid, s; coriolis)
+            model = balanced_flow_model(grid, s)
             for _ in 1:Nsteps
                 time_step!(model, 600)
             end
@@ -272,6 +264,17 @@ end
     finally
         Oceananigans.defaults.FloatType = previous_float_type
     end
+end
+
+# The model of the seam-flux and the conservation tests: every term that moves a scalar horizontally, and a
+# scalar of every kind. A uniform mass fraction has no diffusive flux, so the closure leaves it uniform.
+function seam_crossing_model(grid, time_discretization; reference_potential_temperature = nothing)
+    return AtmosphereModel(grid; tracers = :c,
+                           dynamics = CompressibleDynamics(time_discretization; reference_potential_temperature),
+                           coriolis = SphericalCoriolis(),
+                           closure = ScalarDiffusivity(HorizontalFormulation(); ν = 1e5, κ = 1e5),
+                           momentum_advection = WENO(order=5),
+                           scalar_advection = (; ρθ = WENO(order=5), ρqᵛ = WENO(order=5, bounds=(0, 1)), c = WENO(order=5)))
 end
 
 #####
@@ -320,8 +323,7 @@ uniform_fraction_error(ρχ, ρ, χ) =
     maximum(maximum(abs, panel_interior(ρχ, r) ./ panel_interior(ρ, r) .- χ) for r in 1:2) / χ
 
 function seam_flow_model(grid, time_discretization)
-    dynamics = CompressibleDynamics(time_discretization; reference_potential_temperature = θ₀)
-    model = AtmosphereModel(grid; dynamics, tracers = :c, advection = WENO(order=5))
+    model = seam_crossing_model(grid, time_discretization; reference_potential_temperature = θ₀)
 
     # A divergent flow across the panel boundaries, with a density that varies along them
     ρᵢ(λ, φ, z) = (1 + cosd(φ) * sind(λ) / 20) * exp(-z / 8000)
@@ -409,12 +411,7 @@ end
 #####
 
 function crossing_flow_model(grid, time_discretization)
-    model = AtmosphereModel(grid; tracers = :c,
-                            dynamics = CompressibleDynamics(time_discretization),
-                            coriolis = SphericalCoriolis(),
-                            closure = ScalarDiffusivity(HorizontalFormulation(); ν = 1e5, κ = 1e5),
-                            momentum_advection = WENO(order=5),
-                            scalar_advection = (; ρθ = WENO(order=5), ρqᵛ = WENO(order=5, bounds=(0, 1)), c = WENO(order=5)))
+    model = seam_crossing_model(grid, time_discretization)
 
     θᵢ(λ, φ, z) = 300 + 3z / 1000 + 2cosd(φ) * cosd(λ)
     qᵢ(λ, φ, z) = 0.01 * exp(-((λ - 30)^2 + φ^2) / 400 - z / 3000)
@@ -436,13 +433,6 @@ contents(model) = map(content, densities(model))
 time_step_size(::ExplicitTimeStepping) = 2
 time_step_size(::SplitExplicitTimeDiscretization) = 5minutes
 
-function run_steps!(model, Δt, fixer)
-    simulation = Simulation(model; Δt, stop_iteration=5, verbose=false)
-    fixer && add_conservation_fixer!(simulation)
-    run!(simulation)
-    return simulation
-end
-
 conservation_grid = yin_yang_grid(default_arch, Float64)
 
 @testset "Yin-Yang conservation [$(nameof(typeof(td)))]" for td in (SplitExplicitTimeDiscretization(), ExplicitTimeStepping())
@@ -450,13 +440,17 @@ conservation_grid = yin_yang_grid(default_arch, Float64)
 
     model = crossing_flow_model(conservation_grid, td)
     M₀ = contents(model)
-    simulation = run_steps!(model, Δt, true)
+    simulation = Simulation(model; Δt, stop_iteration=5, verbose=false)
+    add_conservation_fixer!(simulation)
+    run!(simulation)
     @test simulation.callbacks[:conservation_fixer].func isa ConservationFixer
     @test all(isapprox.(contents(model), M₀; rtol=1e-13))
 
     # Without the fixer the contents drift by far more than rounding error
     drifting = crossing_flow_model(conservation_grid, td)
-    run_steps!(drifting, Δt, false)
+    for _ in 1:5
+        time_step!(drifting, Δt)
+    end
     @test all(abs.(contents(drifting) .- M₀) .> 1e-10 .* abs.(M₀))
 end
 
