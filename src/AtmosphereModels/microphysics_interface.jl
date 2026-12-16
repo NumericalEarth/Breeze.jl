@@ -736,6 +736,10 @@ specific_prognostic_moisture(model) =
 @generated specific_field(fields::NamedTuple, ::Val{name}) where name =
     :(getfield(fields, $(QuoteNode(specific_field_name(name)))))
 
+# The specific fields of the densities `names`, likewise.
+@generated specific_fields(fields::NamedTuple, ::Val{names}) where names =
+    :(tuple($((:(getfield(fields, $(QuoteNode(specific_field_name(name))))) for name in names)...)))
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

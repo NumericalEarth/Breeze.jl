@@ -94,9 +94,8 @@ For example, [`SubsidenceForcing`](@ref Breeze.Forcings.SubsidenceForcing)
 requires horizontal averages of the fields being advected.
 """
 function compute_forcings!(model)
-    for forcing in model.forcing
-        compute_forcing!(forcing)
-    end
+    # Unrolled over the (heterogeneous) forcings: iterating them boxes each on the host
+    map(compute_forcing!, model.forcing)
     return nothing
 end
 
@@ -135,9 +134,8 @@ end
 @inline function specific_closure_scalar_fields(model)
     θ = NamedTuple{(thermodynamic_density_name(model.formulation),)}((specific_thermodynamic_field(model.formulation),))
     q = NamedTuple{(moisture_prognostic_name(model.microphysics),)}((specific_prognostic_moisture(model),))
-    micro = NamedTuple{prognostic_field_names(model.microphysics)}(
-        map(name -> model.microphysical_fields[specific_field_name(name)],
-            prognostic_field_names(model.microphysics)))
+    names = prognostic_field_names(model.microphysics)
+    micro = NamedTuple{names}(specific_fields(model.microphysical_fields, Val(names)))
     return merge(θ, q, micro, model.tracers)
 end
 
@@ -664,9 +662,7 @@ end
 # the time steppers' post-loop scalar tendency build (`tracer_density_to_specific!`).
 function specific_scalar_fields(model)
     density_names = prognostic_field_names(model.microphysics)
-    specific_names = map(specific_field_name, density_names)
-    specific_fields = map(name -> model.microphysical_fields[name], specific_names)
-    microphysical_scalars = NamedTuple{density_names}(specific_fields)
+    microphysical_scalars = NamedTuple{density_names}(specific_fields(model.microphysical_fields, Val(density_names)))
     return merge(microphysical_scalars, model.tracers)
 end
 
