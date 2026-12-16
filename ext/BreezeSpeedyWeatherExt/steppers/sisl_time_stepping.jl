@@ -257,32 +257,45 @@ sisl_physics_dtmax(flag::Symbol, grid) = flag === :auto ? (grid isa PressureLeve
 const SISL_PROJECTION_RESCALE = Ref(true)    # rescale the σ scalars by the projection's pˢ change
 const SISL_FALLOUT_ACCUMULATE = Ref(true)
 const SISL_SUBSTEP_ONE_UPDATE = Ref(false)   # perf test: the fallout on the state diagnosed before the sub-step's sources
+# Launch-count helpers of the split physics (one kernel per group of equal-length arrays, sisl_pair_update!): the element-wise
+# expressions are those of the broadcasts they replace, so the results are bitwise the same
+struct _AddScaled{T}; c::T; end
+@inline (o::_AddScaled)(d, s) = d + o.c * s           # d .+= c .* s
+@inline _zero_pair(d, s) = zero(d)                    # fill!(d, 0)
+struct _QuotientBy{T}; n::T; end
+@inline (o::_QuotientBy)(d, s) = s / o.n              # d .= s ./ n
+const SISL_SPLIT_SAVED = IdDict{Any, Any}()           # the saved tendencies of the split physics, one set per model (reused every step)
 function sisl_split_microphysics!(model, Δt, callbacks = [])
     G = model.timestepper.Gⁿ
-    saved = map(f -> copy(parent(f)), G)
+    Gp = Tuple(parent(f) for f in G)
+    saved = get!(() -> map(similar, Gp), SISL_SPLIT_SAVED, G)
+    sisl_pair_update!(_second, saved, Gp)                      # saved ← G, one launch per shape
     FT = eltype(model.grid)
     nsub = max(1, ceil(Int, Δt / sisl_physics_dtmax(SISL_PHYSICS_DTMAX[], model.grid))); δt = Δt / nsub
     mode = STAGE_MICROPHYSICS[]; STAGE_MICROPHYSICS[] = :all
     # sediment_over_time_step! zeroes the fallout registers (surface water/enthalpy fluxes, θ increment) on every call:
     # accumulate them over the sub-steps and leave their mean, so the step's ledger (flux × Δt) holds the whole fall
+    # (one sub-step: the mean of one is the register itself, nothing to accumulate)
     fo = model.dynamics.moisture.fallout
     regs = (fo.water_flux, fo.enthalpy_flux, fo.potential_temperature_increment, fo.frozen_surface_water_flux)
-    acc = map(r -> zero(parent(r)), regs)
+    accumulate = SISL_FALLOUT_ACCUMULATE[] && nsub > 1
+    rp = map(parent, regs)
+    acc = accumulate ? map(zero, rp) : ()
+    names = Tuple(name for name in keys(prognostic_fields(model)) if name !== :pˢ)
+    fp = Tuple(parent(prognostic_fields(model)[name]) for name in names)
+    gp = Tuple(parent(G[name]) for name in names)
     for n in 1:nsub
         n > 1 && update_state!(model, callbacks; compute_tendencies = false)
-        for f in G; fill!(parent(f), 0); end
+        sisl_pair_update!(_zero_pair, Gp, Gp)                  # G ← 0
         add_stage_microphysics!(model.microphysics, model)
-        for (name, f) in pairs(prognostic_fields(model))
-            name === :pˢ && continue
-            parent(f) .+= convert(FT, δt) .* parent(G[name])
-        end
+        sisl_pair_update!(_AddScaled(convert(FT, δt)), fp, gp) # f += δt G for every prognostic field but pˢ
         SISL_SUBSTEP_ONE_UPDATE[] || update_state!(model, callbacks; compute_tendencies = false)
         sediment_stage_fallout!(model, δt)
-        SISL_FALLOUT_ACCUMULATE[] && for (a, r) in zip(acc, regs); a .+= parent(r); end
+        accumulate && sisl_pair_update!(+, acc, rp)            # acc += r
     end
-    SISL_FALLOUT_ACCUMULATE[] && for (a, r) in zip(acc, regs); parent(r) .= a ./ nsub; end
+    accumulate && sisl_pair_update!(_QuotientBy(nsub), rp, acc)   # r ← acc / nsub
     STAGE_MICROPHYSICS[] = mode
-    for (f, s) in zip(G, saved); copyto!(parent(f), s); end
+    sisl_pair_update!(_second, Gp, saved)                      # G ← saved
     return nothing
 end
 const SISL_SETTLS_LIMITER = Ref(-1.0)   # IFS §3.2.4 pointwise vertical SETTLS limiter, β/2 ∈ [0, 1]; negative = off
