@@ -11,5 +11,10 @@ topologies = test_sweep([
     ("Periodic, Periodic, Bounded", (Periodic, Periodic, Bounded), 3),
 ])
 
-run_advection_tests("WENO(order=5)", (; advection=WENO(order=5)), topologies)
-run_advection_tests("WENO(order=5, bounds=(0,1))", (; advection=WENO(order=5, bounds=(0, 1))), topologies)
+# This rewrite of Enzyme-JAX is slow on the WENO gradients, and takes most of the compilation of the
+# bounded one.
+# TODO: use the default passes once the rewrite is fast on these gradients.
+excluded_passes = ["transpose_broadcast_in_dim_to_broadcast_in_dim"]
+
+run_advection_tests("WENO(order=5)", (; advection=WENO(order=5)), topologies; excluded_passes)
+run_advection_tests("WENO(order=5, bounds=(0,1))", (; advection=WENO(order=5, bounds=(0, 1))), topologies; excluded_passes)
