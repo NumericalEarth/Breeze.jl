@@ -417,7 +417,7 @@ end
 
 # A small vapor anomaly in a sheared wind over an exactly balanced neutral atmosphere, linear in the anomaly.
 # The acoustic substep is the same for every Δt, undamped and centered, so the loop's own error does not
-# scale with Δt; the forward–backward substeps of the reference are first order, so its substep is 16 times shorter.
+# scale with Δt.
 function vapor_anomaly_density(; timestepper, coefficients = nothing, Δt, stop_time = 8, substep = 1/1024, N = 16)
     L = 200N
     grid = RectilinearGrid(default_arch, Float64; size = (N, N), halo = (5, 5), x = (0, L), z = (0, L),
@@ -448,7 +448,12 @@ function vapor_anomaly_density(; timestepper, coefficients = nothing, Δt, stop_
     return Array(interior(ρ))
 end
 
-const vapor_anomaly_reference = vapor_anomaly_density(; timestepper = :AcousticRungeKutta3, Δt = 1/256, substep = 1/16384)
+# The forward–backward substeps of the reference are first order, so it is extrapolated from two substeps to zero:
+# a single run as close to that limit needs substeps too short to afford. What is left is the error of its Δt, which
+# halving changes by 1.4e-11, against the smallest error measured below, 4.5e-10.
+const vapor_anomaly_reference = let reference(substep) = vapor_anomaly_density(; timestepper = :AcousticRungeKutta3, Δt = 1/128, substep)
+    2 * reference(1/2048) - reference(1/1024)
+end
 
 # The time steps and the order to reach, where they differ from (1/8, 1/16, 1/32) and 1.8
 const order_of_accuracy_cases = Dict(:TVDMISB => ((1/16, 1/32, 1/64), 1.8), :MIS4a => ((1/2, 1/4, 1/8), 2.7))
