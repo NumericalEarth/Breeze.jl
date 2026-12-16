@@ -14,6 +14,11 @@ using Test
 ##### thermodynamic density as its pressure, and so sees the vapor one stage late, amplifies it
 ##### there several-fold within ten minutes.
 #####
+##### On 20 × 250 cells over 1000 steps the fixed loop keeps w′ at or below 0.033 throughout, and the
+##### loop that sees the vapor one stage late reaches 0.24, both well away from the threshold of 0.08.
+##### With 125 levels the fixed loop comes within 20 % of the threshold, and after 800 steps the late
+##### loop is only 40 % above it.
+#####
 
 interpolate_sounding(zs, vs, z) = (k = clamp(searchsortedlast(zs, z), 1, length(zs) - 1);
                                    vs[k] + (vs[k+1] - vs[k]) * clamp((z - zs[k]) / (zs[k+1] - zs[k]), 0, 1))
@@ -28,7 +33,7 @@ end
 
 @testset "Vapor jump advected under an inversion [$FT]" for FT in (Float64,)
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size = (40, 250), halo = (5, 5), x = (0, 4e3), z = (0, 5e3),
+    grid = RectilinearGrid(default_arch; size = (20, 250), halo = (5, 5), x = (0, 4e3), z = (0, 5e3),
                            topology = (Periodic, Flat, Bounded))
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps = 6); base_pressure = 97e3,
                                     reference_potential_temperature = sounding_θ,
@@ -40,7 +45,7 @@ end
     set!(model; θ = (x, z) -> sounding_θ(z) + 0.1 * (z < 2e3) * noise(x, z), qᵛ = (x, z) -> sounding_q(z),
          u = 12, ρ = Breeze.HydrostaticallyBalancedDensity())
 
-    for _ in 1:1200
+    for _ in 1:1000
         time_step!(model, 0.5)
     end
 

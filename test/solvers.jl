@@ -113,4 +113,9 @@ using Breeze.Thermodynamics: newton_hydrostatic_pressure
         @test materialize_solver(FixedIterations(2), FT) === FixedIterations(2)
         @test materialize_solver(nothing, FT) === nothing
     end
+
+    @testset "show" begin
+        @test sprint(show, FixedIterations(2)) == "FixedIterations(2)"
+        @test startswith(sprint(show, materialize_solver(SecantSolver(abstol=1e-3), FT)), "SecantSolver(reltol=")
+    end
 end
