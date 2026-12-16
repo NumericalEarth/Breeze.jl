@@ -728,7 +728,13 @@ This is ``qᵛ`` for non-equilibrium schemes or ``qᵉ`` for saturation adjustme
 To convert total specific moisture instead, pass `microphysics`, `qᵗ`, the density-weighted
 microphysical variables, and the total air density.
 """
-specific_prognostic_moisture(model) = model.microphysical_fields[moisture_specific_name(model.microphysics)]
+specific_prognostic_moisture(model) =
+    specific_field(model.microphysical_fields, Val(moisture_prognostic_name(model.microphysics)))
+
+# The specific field `c` of the density `name = ρc` in `fields`, selected at compile time: indexed by
+# the name of `specific_field_name`, computed at run time, `fields` is copied to the heap.
+@generated specific_field(fields::NamedTuple, ::Val{name}) where name =
+    :(getfield(fields, $(QuoteNode(specific_field_name(name)))))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
