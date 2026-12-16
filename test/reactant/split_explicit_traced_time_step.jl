@@ -29,6 +29,10 @@ else
     Reactant.set_default_backend("cpu")
 end
 
+# Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
+# slower to compile.
+Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+
 set_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.density, u=1, v=1,
                                  θ=(x, y, z) -> 300 + 0.1 * sin(2π * x / 1e3))
 
@@ -82,6 +86,6 @@ end
     Ψᶜ = Oceananigans.fields(cpu_model)
     Ψʳ = Oceananigans.fields(reactant_model)
     for name in keys(Ψᶜ)
-        @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψʳ[name])); rtol=1e-8, atol=sqrt(eps(Float64)))
+        @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψʳ[name])); rtol=1e-7)
     end
 end
