@@ -379,6 +379,22 @@ end
     end
 end
 
+# The arguments of `compute_cell_thermodynamic_variables!` for `model`, held as the model: their tuple
+# holds the model's large immutable parts by value (the dynamics alone is ~36 KiB), which building it
+# on the host copied to the heap at every launch. Adapted for the kernel it becomes that tuple of
+# adapted parts, adapted part by part (as `AtmosphereModels.ScalarTendencyArguments`).
+struct CellThermodynamicsArguments{M}
+    model :: M
+end
+
+cell_thermodynamics_arguments(model, f::F = identity) where F =
+    (f(model.temperature), f(AtmosphereModels.specific_prognostic_moisture(model)), f(model.formulation),
+     f(model.dynamics), f(model.thermodynamic_constants), f(model.microphysics), f(model.microphysical_fields),
+     f(model.moisture_density))
+
+Adapt.adapt_structure(to, a::CellThermodynamicsArguments) =
+    cell_thermodynamics_arguments(a.model, AtmosphereModels.ArgumentAdaptor(to))
+
 # The tracers are specific while the density is diagnosed (`tracer_density_to_specific!`): when the
 # state changed they are made so with the new density, as `tracer_specific_to_density!` and
 # `tracer_density_to_specific!` would
@@ -450,9 +466,7 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
     stamp = dynamics.density_stamp
     changed = stamp.changed
 
-    thermodynamics = (model.temperature, AtmosphereModels.specific_prognostic_moisture(model), model.formulation,
-                      model.dynamics, model.thermodynamic_constants, model.microphysics, model.microphysical_fields,
-                      model.moisture_density)
+    thermodynamics = CellThermodynamicsArguments(model)
 
     # Region by region on a multi-region grid, each with the pressure thickness of its own grid
     arch = grid.architecture
