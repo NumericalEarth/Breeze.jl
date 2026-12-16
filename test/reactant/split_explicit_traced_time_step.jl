@@ -33,7 +33,8 @@ function split_explicit_model(substeps)
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; substeps);
                                     reference_potential_temperature=300)
     model = AtmosphereModel(grid; dynamics)
-    set_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.density, u=1,
+    # Every velocity component is nonzero, so that all can be compared with a relative tolerance
+    set_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.density, u=1, v=1,
                                      θ=(x, y, z) -> 300 + 0.1 * sin(2π * x / 1e3))
     Reactant.@jit set_initial_state!(model)
     return model
@@ -56,7 +57,7 @@ end
 
         Ψᵗ = Oceananigans.fields(traced_model)
         for name in keys(Ψᶜ)
-            @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψᵗ[name])); rtol=1e-8, atol=sqrt(eps(Float64)))
+            @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψᵗ[name])); rtol=1e-8)
         end
     end
 end
