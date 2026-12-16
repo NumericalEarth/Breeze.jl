@@ -986,9 +986,15 @@ end
 # flux, so that compressing every density and ρθ together, at fixed θ and mixing ratios, changes p
 # by Cᴸ (θᴸ + Λᴴ) ρᵈ′. That is less than at a held partition, because the compressed air evaporates
 # condensate.
+# Every temperature solver compiles a model of its own. The converged Newton solver, the default and
+# the only one whose sensitivities are those at the root, and the closed-form inversion (`nothing`)
+# run by default; the sensitivities of every solver are checked pointwise in "Density inversion
+# sensitivity" of `liquid_ice_potential_temperature.jl`.
+linearization_solvers(FT) = test_sweep((NewtonSolver(FT), temperature_solver_variants(FT)[1:end-1]...); representatives = 2)
+
 @testset "Linearized pressure coefficient is the slope of the equation of state [$FT, $(nameof(typeof(κ̂))), $(summary(temperature_solver))]" for FT in test_float_types(),
         κ̂ in (VaporEquivalentExponent(), DryExponent()),
-        temperature_solver in temperature_solver_variants(FT)
+        temperature_solver in linearization_solvers(FT)
     old_FT = Oceananigans.defaults.FloatType
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch, FT; size = (6, 6, 6), halo = (5, 5, 5),

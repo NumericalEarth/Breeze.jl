@@ -32,7 +32,37 @@ Pkg.test("Breeze")
   `AcousticRungeKutta3`, so test it only where the time stepper is what is being tested
 - Sweeps over configurations that each compile their own model (coefficient sets, terrain
   formulations, topologies) run one representative, and all members where
-  `BREEZE_TEST_EXHAUSTIVE=true`: use `test_sweep` and `exhaustive_tests` from `test/setup.jl`
+  `BREEZE_TEST_EXHAUSTIVE=true`: use `test_sweep` and `exhaustive_tests` from `test/setup.jl`.
+  Put the most demanding member first, since it is the one that runs by default
+
+## Keeping the suite from growing
+
+Compilation is 75–99 % of almost every test file's time, so a test costs roughly the number of
+distinct model types it builds: grid size and topology, dynamics, formulation, microphysics,
+advection, closure, float type, time stepper, and boundary-condition and forcing types.
+
+- Compiled code is shared only within one file. A heavy file exceeds `JULIA_TEST_MAXRSS_MB` and its
+  worker is replaced, so the next file compiles everything again
+- Before adding a test, look for a file that already builds the model type it needs, and add the
+  test there, on a new model of that type. Once a type is compiled, another model of it costs
+  little; sharing one model between tests makes each depend on the state the others leave (the
+  clock, the fields, whether a step has been taken)
+- Within a test, assert several things about one model rather than building one model per
+  assertion, and put a boundary condition or forcing on several fields of one model rather than
+  one model per field, as long as each assertion can still fail on its own
+- Use `test_float_types()` (Float64, both under `BREEZE_TEST_FLOAT32=true`). Use
+  `all_float_types()` only for a test that catches a bug Float32 has and Float64 does not (an
+  overflow, an increment lost to rounding), and name the bug in a comment. Tolerances in units of
+  `eps(FT)` or of their own for Float32, and checks that a result is of type `FT`, only make a test
+  generic. Before switching an existing test that runs both, look for such a comment, and for such
+  a bug in the commit or issue that added the test
+- No smoke tests: a `time_step!` followed by `@test true`, or only by a finiteness check, adds a
+  compile and tests nothing that a test with real assertions on the same model would not
+- Before deleting or merging a test, find the test that covers its code path and its assertion,
+  and leave a comment naming it. A regression test keeps its assertion: move it, do not drop it
+- An MPI launch starts fresh processes that compile everything again, and the MPI tests run
+  serially, with the other test workers idle: add a distributed case to `test/mpi/all_cases.jl`
+  rather than a new driver
 
 ## Debugging
 
@@ -52,9 +82,13 @@ Pkg.test("Breeze")
 
 Multi-rank tests use a driver/worker split, following Oceananigans.jl's `test/distributed`:
 
-- `test/distributed/<name>.jl` is a normal ParallelTestRunner test (a *driver*), run serially. It
-  launches `mpiexec -n N julia ... test/mpi/<name>.jl <args>` and checks the exit status and a
-  sentinel line.
-- `test/mpi/<name>.jl` is the *worker*, run in lockstep on every rank. `test/mpi/` is excluded from
-  autodiscovery in `test/runtests.jl`. Workers can be run stand-alone:
-  `mpiexec -n 4 julia --project=test test/mpi/acoustic_wave.jl xy`.
+- `test/distributed/mpi_cases_x.jl` and `mpi_cases_xy.jl` are normal ParallelTestRunner tests (the
+  *drivers*), run serially. Each launches `mpiexec -n N julia ... test/mpi/all_cases.jl <partition>`
+  for its partition, and checks the exit status and the sentinel line of every case. The launches
+  share nothing, so they are separate files that can run in separate CI jobs.
+- `test/mpi/<name>.jl` is a *case*, run in lockstep on every rank, in a module of its own so that
+  cases can share a process. `test/mpi/common.jl` sets up the communicator, the architecture and
+  the partition. `test/mpi/all_cases.jl` runs every case in one process, so that a launch compiles
+  what they share once; a new case goes in its list, and its marker in `distributed_case_markers` of
+  `test/mpi/run_mpi_worker.jl`. `test/mpi/` is excluded from autodiscovery in `test/runtests.jl`.
+  Cases can be run stand-alone: `mpiexec -n 4 julia --project=test test/mpi/acoustic_wave.jl xy`.
