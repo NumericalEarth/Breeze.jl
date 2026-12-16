@@ -154,14 +154,24 @@ end
     return (moisture, map(f -> f * Λ.liquid + (1 - f) * Λ.ice, liquid_fractions)...)
 end
 
-# What the kernels of the contents read of the model
-function water_content_arguments(model)
+# What the kernels of the contents read of the model, held as the model and adapted part by part (as
+# `AtmosphereModels.ScalarTendencyArguments`): their tuple holds the model's large immutable parts by
+# value, which building it on the host copied to the heap at every launch
+struct WaterContentArguments{M}
+    model :: M
+end
+
+water_content_arguments(model) = WaterContentArguments(model)
+
+function water_content_arguments(model, f::F) where F
     microphysics = model.microphysics
     condensate_names = AtmosphereModels.condensate_field_names(microphysics)
     liquid_fractions = map(name -> AtmosphereModels.condensate_liquid_fraction(microphysics, Val(name)), condensate_names)
-    return (model.formulation, model.dynamics, model.thermodynamic_constants, microphysics, model.microphysical_fields,
-            AtmosphereModels.specific_prognostic_moisture(model), model.temperature, liquid_fractions)
+    return (f(model.formulation), f(model.dynamics), f(model.thermodynamic_constants), f(microphysics), f(model.microphysical_fields),
+            f(AtmosphereModels.specific_prognostic_moisture(model)), f(model.temperature), f(liquid_fractions))
 end
+
+Adapt.adapt_structure(to, a::WaterContentArguments) = water_content_arguments(a.model, AtmosphereModels.ArgumentAdaptor(to))
 
 # A state that has not been diagnosed (a temperature of zero) has no content
 @inline finite_or_zero(Λ) = ifelse(isfinite(Λ), Λ, zero(Λ))
@@ -346,7 +356,7 @@ function buoyancy_tangent_state(formulation::LiquidIcePotentialTemperatureFormul
     water = hydrostatic_water_fields(microphysics, model.microphysical_fields)
     condensate_names = AtmosphereModels.condensate_field_names(microphysics)
     liquid_fractions = map(name -> AtmosphereModels.condensate_liquid_fraction(microphysics, Val(name)), condensate_names)
-    condensates = map(name -> model.microphysical_fields[name], condensate_names)
+    condensates = Tuple(NamedTuple{condensate_names}(model.microphysical_fields)) # selected at compile time
 
     return (; χ = formulation.potential_temperature, T = model.temperature,
               Π = dynamics.exner_function, Πᶠ = dynamics.interface_exner_function,
