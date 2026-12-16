@@ -1,7 +1,8 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: dynamics_mass_fractionᶜᶜᶠ, transport_velocities
+using Breeze.AtmosphereModels: dynamics_mass_fractionᶜᶜᶠ, transport_velocities, thermodynamic_density
+using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux
 
 using CUDA: @allowscalar
 
@@ -10,11 +11,13 @@ using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′, dry_mass_wei
                                     terrain_x_linearized_pressure_gradient, terrain_y_linearized_pressure_gradient,
                                     ∂xTᶠᶜᶜ, ∂yTᶜᶠᶜ, ∂zTᶜᶜᶠ, ℑzTᵃᵃᶠ, ℑxTᶜᵃᵃ, ℑyTᵃᶜᵃ
 using Oceananigans
+using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: xnode, znode
 using Oceananigans.Operators: ∂zᶜᶜᶠ, ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ,
                               ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
-using Oceananigans.TimeSteppers: update_state!
+using Oceananigans.TimeSteppers: update_state!, compute_flux_bc_tendencies!
+using Breeze.TimeSteppers: implicit_substep!
 using Breeze.Thermodynamics: dry_air_gas_constant
 using Test
 
@@ -698,6 +701,85 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
             scale = maximum(abs, centered[name])
             @test maximum(abs, across_the_edge[name] .- centered[name]) ≤ 10 * eps(scale)
         end
+    end
+
+    @testset "Split-explicit steep terrain with TKE closure, BulkDrag, and BulkSensibleHeatFlux [$adv_name]" for (adv_name, momentum_advection) in (
+            ("WENO", WENO(order = 3)),
+            ("AdaptiveVerticallyImplicit", WENO(order = 3; time_discretization = AdaptiveVerticallyImplicitDiscretization(cfl = 0.5))),
+        )
+        Nx, Nz = 16, 8
+        Lx = 48e3
+        z_faces = TerrainFollowingVerticalDiscretization([0.0, 8.0, 28.0, 75.0, 200.0, 500.0, 1400.0, 3500.0, 8000.0];
+                                                         formulation = TwoLevelDecay(large_scale_height = 6000.0,
+                                                                                     small_scale_height = 2000.0))
+        grid = RectilinearGrid(default_arch; size = (Nx, Nz), halo = (5, 5), x = (0, Lx), z = z_faces,
+                               topology = (Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 1800 / (1 + ((x - Lx / 2) / 4500)^2))
+
+        θᵣ(z) = 300 * exp(1e-5 * z)
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = θᵣ)
+        closure = TKEBasedTurbulenceClosure()
+        drag = BulkDrag(coefficient = 5e-3, gustiness = 0.5, surface_temperature = 300.0)
+        heat = BulkSensibleHeatFlux(coefficient = 5e-3, gustiness = 0.5, surface_temperature = 310.0)
+        boundary_conditions = (; ρu = FieldBoundaryConditions(bottom = drag),
+                                 ρE = FieldBoundaryConditions(bottom = heat))
+        model = AtmosphereModel(grid; dynamics, closure, momentum_advection, boundary_conditions)
+        set!(model; θ = (x, z) -> θᵣ(z), u = 0, ρ = HydrostaticallyBalancedDensity(), ρe = 0.5)
+
+        Δt = 18.0
+        for _ in 1:20
+            time_step!(model, Δt)
+        end
+        compute_contravariant_velocity!(model)
+
+        w̃ = model.dynamics.contravariant_vertical_velocity
+        @test isfinite(maximum(abs, interior(model.dynamics.dry_density)))
+        @test isfinite(maximum(abs, interior(thermodynamic_density(model.formulation))))
+        @test isfinite(maximum(abs, interior(model.momentum.ρu)))
+        @test isfinite(maximum(abs, interior(model.momentum.ρw)))
+        @test isfinite(maximum(abs, interior(w̃)))
+
+        # Thin bottom cells (Δr₁ = 8 m) over steep heated terrain with BulkDrag + BulkSensibleHeatFlux
+        # spin up slope winds smoothly without driving a spurious downslope jet runaway.
+        u_host = Array(interior(model.velocities.u))
+        w̃_host = Array(interior(w̃))
+        @test 0.1 < maximum(abs, u_host[:, 1, 1]) < 20
+        @test all(x -> isapprox(x, 0; atol = 1e-11), w̃_host[:, 1, 1])
+    end
+
+    @testset "Terrain implicit_substep! refreshes bottom ρw before diffusing vertical momentum" begin
+        Nx, Nz = 16, 6
+        Lx = 32e3
+        z_faces = TerrainFollowingVerticalDiscretization([0.0, 5.0, 15.0, 50.0, 200.0, 1000.0, 6000.0];
+                                                         formulation = LinearDecay())
+        grid = RectilinearGrid(default_arch; size = (Nx, Nz), halo = (5, 5), x = (0, Lx), z = z_faces,
+                               topology = (Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 1200 / (1 + ((x - Lx / 2) / 4000)^2))
+
+        θᵣ(z) = 300 * exp(1e-5 * z)
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = θᵣ)
+        # Strong vertical viscosity (Δt ν / Δz₁² >> 10⁴) and stiff drag (Cᴰ Ũ Δt / Δz₁ ≈ 10)
+        # expose any mismatch between (ρw)₁ during ρw's tridiagonal solve and post-drag (ρu)₁⁺.
+        closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν = 5e3, κ = 5e3)
+        drag = BulkDrag(coefficient = 0.05, gustiness = 1.0, surface_temperature = 300.0)
+        boundary_conditions = (; ρu = FieldBoundaryConditions(bottom = drag))
+        model = AtmosphereModel(grid; dynamics, closure, boundary_conditions)
+
+        grid_cpu = Oceananigans.Architectures.on_architecture(CPU(), grid)
+        U₀ = 10.0
+        w_init = [U₀ * terrain_slope_x_ccf(i, 1, k, grid_cpu) for i in 1:Nx, j in 1:1, k in 1:(Nz + 1)]
+        set!(model; θ = (x, z) -> θᵣ(z), u = U₀, w = w_init, ρ = HydrostaticallyBalancedDensity())
+        update_state!(model)
+        compute_flux_bc_tendencies!(model)
+        implicit_substep!(model, 10.0)
+
+        # Immediately after implicit_substep! (without calling fill_halo_regions!), (ρw)₁ must
+        # already match the post-drag (ρu)₁⁺ and (ρw)₂ must have diffused toward that post-drag
+        # boundary value rather than the pre-drag U₀·slopeₓ.
+        compute_contravariant_velocity!(model)
+        w̃_host = Array(interior(model.dynamics.contravariant_vertical_velocity))
+        @test all(x -> isapprox(x, 0; atol = 1e-11), w̃_host[:, 1, 1])
+        @test maximum(abs, w̃_host[:, 1, 2]) < 0.05
     end
 
 end

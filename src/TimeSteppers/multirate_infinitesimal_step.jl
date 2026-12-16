@@ -126,6 +126,9 @@ the moisture, microphysical and tracer fields in every stage whose increment a l
 The rounding errors of the intermediate sums of the acoustic prognostics are kept and added back
 (see `stage_residual_storage` and the [Round-off](@ref round-off-section) section of the
 documentation).
+`deferred_vertical_flux_names` names prognostic fields whose vertical (`bottom` and `top`) flux
+boundary conditions are evaluated at stage entry into `substepper.vertical_boundary_flux_cache`
+instead of `Gⁿ` and applied in `implicit_substep!` (ignored when `implicit_solver === nothing`).
 """
 function MultirateInfinitesimalStep(grid, prognostic_fields;
                                     dynamics,
@@ -136,6 +139,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                     post_loop_scalar_tendencies = true,
                                     moisture_forcing_names = nothing,
                                     microphysical_names = (),
+                                    deferred_vertical_flux_names = (),
                                     Gⁿ = map(similar, prognostic_fields),
                                     U⁰ = map(similar, prognostic_fields),
                                     rounding = RoundToNearest())
@@ -146,7 +150,10 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     s = number_of_stages(tableau)
     s ≥ 3 || throw(ArgumentError("MultirateInfinitesimalStep needs at least three stages; got $s."))
 
-    substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state)
+    effective_deferred_names = isnothing(implicit_solver) ? () : deferred_vertical_flux_names
+    substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields;
+                                           cache_advecting_state,
+                                           deferred_vertical_flux_names = effective_deferred_names)
 
     storage = stage_storage(tableau)
     fold = fold_stage_increments[]

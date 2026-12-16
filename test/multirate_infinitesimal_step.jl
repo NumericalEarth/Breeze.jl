@@ -7,7 +7,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: stage_time_step, moisture_prognostic_name
+using Breeze.AtmosphereModels: stage_time_step, moisture_prognostic_name, thermodynamic_density,
+                                 deferred_vertical_boundary_fluxes
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticlePropertiesMicrophysics
 using Breeze.CompressibleEquations: freeze_linearization_state!, compute_pressure_remainder!,
                                     StageEntryForceRemainder, linearized_pressure_remainder,
@@ -20,7 +21,7 @@ using Oceananigans
 using Oceananigans: prognostic_fields
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, adaptive_advection_timestep
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Oceananigans.TimeSteppers: update_state!
+using Oceananigans.TimeSteppers: compute_flux_bc_tendencies!, update_state!
 using CloudMicrophysics: CloudMicrophysics
 using LinearAlgebra: isdiag, istril, istriu
 using Test
@@ -583,4 +584,51 @@ end
         scale = maximum(abs, accumulated[name])
         @test maximum(abs, structured[name] .- accumulated[name]) ≤ 4000 * eps(scale)
     end
+end
+
+@testset "MIS telescopic column conservation with deferred vertical fluxes [$coefficients]" for coefficients in mis_coefficient_sets
+    FT = Float64
+    Nz, Lz = 6, 600.0
+    Δz = Lz / Nz
+    grid = RectilinearGrid(default_arch, FT; size = Nz, z = (0, Lz), topology = (Flat, Flat, Bounded))
+
+    Jᵘ = 0.25
+    𝒬 = 250.0
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν = 10.0, κ = 10.0)
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                    base_pressure = 1e5,
+                                    standard_pressure = 1e5,
+                                    reference_potential_temperature = 300.0)
+    boundary_conditions = (; ρu = FieldBoundaryConditions(bottom = FluxBoundaryCondition(Jᵘ)),
+                             ρE = FieldBoundaryConditions(bottom = FluxBoundaryCondition(𝒬)))
+    model = AtmosphereModel(grid; dynamics, closure, boundary_conditions,
+                            timestepper = :MultirateInfinitesimalStep,
+                            timestepper_kwargs = (; coefficients))
+    set!(model; θ = 300.0, ρ = model.dynamics.reference_state.density, u = 2.0)
+    update_state!(model)
+    compute_flux_bc_tendencies!(model)
+
+    @test !isnothing(deferred_vertical_boundary_fluxes(model.timestepper))
+    @test all(iszero, Array(interior(model.timestepper.Gⁿ.ρu)))
+    @test all(iszero, Array(interior(model.timestepper.Gⁿ.ρθ)))
+
+    @test isnothing(deferred_vertical_boundary_fluxes(model.timestepper).ρu.bottom_damping)
+    @test isnothing(deferred_vertical_boundary_fluxes(model.timestepper).ρθ.bottom_damping)
+    Jᶿ₀ = @allowscalar Array(interior(deferred_vertical_boundary_fluxes(model.timestepper).ρθ.bottom_explicit))[1, 1, 1] * Δz
+
+    ρu₀ = sum(Array(interior(model.momentum.ρu))) * Δz
+    ρθ₀ = sum(Array(interior(thermodynamic_density(model.formulation)))) * Δz
+
+    Δt = 5.0
+    Nt = 4
+    for _ in 1:Nt
+        time_step!(model, Δt)
+    end
+    t_total = Nt * Δt
+
+    ρu₁ = sum(Array(interior(model.momentum.ρu))) * Δz
+    ρθ₁ = sum(Array(interior(thermodynamic_density(model.formulation)))) * Δz
+
+    @test ρu₁ - ρu₀ ≈ Jᵘ * t_total rtol = 1e-12
+    @test ρθ₁ - ρθ₀ ≈ Jᶿ₀ * t_total rtol = 1e-5
 end

@@ -59,6 +59,7 @@ using Oceananigans.Grids: Center, Face, XDirection, YDirection, ZDirection, Abst
 using Oceananigans.Operators: ℑxyᶠᶜᵃ, ℑxyᶜᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑyzᵃᶠᶜ, ℑyzᵃᶜᶠ, ℑxzᶠᵃᶜ, ℑxzᶜᵃᶠ,
                               ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δzᶜᶜᶜ
 using Oceananigans.TurbulenceClosures: closure_required_tracers
+using Oceananigans.Utils: ExplicitTimeDiscretization
 
 using Adapt: Adapt
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS

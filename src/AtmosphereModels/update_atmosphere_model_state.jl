@@ -3,17 +3,18 @@ using ..Thermodynamics: Thermodynamics, mixture_gas_constant
 using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
 using Oceananigans.Advection: update_advection!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
-                                       update_boundary_conditions!, _compute_z_bcs!, NotFluxBC
+                                       update_boundary_conditions!, _compute_z_bcs!, NotFluxBC,
+                                       BoundaryCondition, Flux, Bottom, Top, explicit_flux
 using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
-                          TwoSided, Connected
+                          TwoSided, Connected, flip_location
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
 using Oceananigans.TimeSteppers: TimeSteppers, Clock
 using Oceananigans.TurbulenceClosures: compute_closure_fields!
 using Oceananigans.Units: Time
-using Oceananigans.Utils: launch!, KernelParameters
-using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
+using Oceananigans.Utils: launch!, KernelParameters, construct_regionally
+using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Az, V⁻¹
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
 # halo fill and tendency computation see the current time slice. Mirrors
@@ -606,34 +607,214 @@ end
     @inbounds Gρw[i, j, k] = z_momentum_tendency(i, j, k, grid, args...)
 end
 
+#####
+##### Deferred vertical boundary flux tendencies for split-explicit implicit solves
+#####
+
+"""
+$(TYPEDEF)
+
+Container holding a prognostic field's stage-entry `bottom` and `top` vertical flux
+boundary-condition decomposition into explicit source tendencies (`bottom_explicit`,
+`top_explicit`) and implicit specific-variable damping coefficients (`bottom_damping`,
+`top_damping`) for deferred application inside `implicit_substep!`. Each slot is either
+a 2D `Field{LX, LY, Nothing}` when active on that side, or `nothing`.
+"""
+struct VerticalBoundaryFluxTendency{BE, TE, BD, TD}
+    bottom_explicit :: BE
+    top_explicit :: TE
+    bottom_damping :: BD
+    top_damping :: TD
+end
+
+Adapt.adapt_structure(to, f::VerticalBoundaryFluxTendency) =
+    VerticalBoundaryFluxTendency(adapt(to, f.bottom_explicit),
+                                 adapt(to, f.top_explicit),
+                                 adapt(to, f.bottom_damping),
+                                 adapt(to, f.top_damping))
+
+@regional VerticalBoundaryFluxTendency
+
+is_nonempty_flux_bc(bc) = bc isa BoundaryCondition{<:Flux} && !(bc isa BoundaryCondition{<:Flux, Nothing})
+
+has_deferred_explicit_flux(bc) = is_nonempty_flux_bc(bc)
+has_deferred_implicit_damping(bc) = false
+
+# Strict specificity chain (Any -> BoundaryCondition{<:Flux} -> BoundaryCondition{<:Flux, Nothing})
+# avoids ambiguities with Oceananigans' NotFluxBC, which already includes BoundaryCondition{<:Flux, Nothing}.
+# Returns `(J_e, γ)` where `(Az / V_{k_b}) * J = ±(Az / V_{k_b}) * J_e - (Az / V_{k_b}) * γ * (ϕ_{k_b} / ρ_stag)`.
+@inline deferred_boundary_flux_split(bc, side, i, j, k, grid, c, args...) = (zero(grid), zero(grid))
+@inline deferred_boundary_flux_split(bc::BoundaryCondition{<:Flux, Nothing}, side, i, j, k, grid, c, args...) =
+    (zero(grid), zero(grid))
+@inline deferred_boundary_flux_split(bc::BoundaryCondition{<:Flux}, side, i, j, k, grid, c, args...) =
+    (explicit_flux(bc, side, i, j, k, grid, c, args...), zero(grid))
+
+has_side_deferred_explicit(field::Field, side::Symbol) =
+    has_deferred_explicit_flux(getproperty(field.boundary_conditions, side))
+has_side_deferred_explicit(field::MultiRegionField, side::Symbol) =
+    any(construct_regionally(has_side_deferred_explicit, field, side).regional_objects)
+
+has_side_deferred_damping(field::Field, side::Symbol) =
+    has_deferred_implicit_damping(getproperty(field.boundary_conditions, side))
+has_side_deferred_damping(field::MultiRegionField, side::Symbol) =
+    any(construct_regionally(has_side_deferred_damping, field, side).regional_objects)
+
+function field_vertical_boundary_flux_storage(grid, field::Field{LX, LY}) where {LX, LY}
+    bottom_explicit = has_side_deferred_explicit(field, :bottom) ? Field{LX, LY, Nothing}(grid) : nothing
+    top_explicit    = has_side_deferred_explicit(field, :top)    ? Field{LX, LY, Nothing}(grid) : nothing
+    bottom_damping  = has_side_deferred_damping(field, :bottom)  ? Field{LX, LY, Nothing}(grid) : nothing
+    top_damping     = has_side_deferred_damping(field, :top)     ? Field{LX, LY, Nothing}(grid) : nothing
+    return VerticalBoundaryFluxTendency(bottom_explicit, top_explicit, bottom_damping, top_damping)
+end
+
+vertical_boundary_flux_storage(grid, ::Nothing) = nothing
+vertical_boundary_flux_storage(grid, fields::NamedTuple) =
+    isempty(fields) ? nothing : map(field -> field_vertical_boundary_flux_storage(grid, field), fields)
+
+# Extended in `TimeSteppers` for `AcousticTimeStepper`.
+deferred_vertical_boundary_fluxes(timestepper) = nothing
+
+@inline vertical_flux_bc_target(Gⁿ, ::Nothing, ::Val{name}) where name = Gⁿ[name]
+@inline vertical_flux_bc_target(Gⁿ, deferred::NamedTuple, ::Val{name}) where name = get(deferred, name, Gⁿ[name])
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Apply boundary conditions by adding flux divergences to the right-hand-side.
+When the time stepper carries deferred vertical boundary fluxes (for variables whose
+interior vertical diffusion is solved implicitly after the acoustic loop), evaluate their
+stage-entry `bottom` and `top` flux tendencies into the 2D cache instead of `Gⁿ`.
 """
 TimeSteppers.compute_flux_bc_tendencies!(model::AtmosphereModel) =
     @apply_regionally launch_compute_flux_bc_tendencies!(model)
 
 function launch_compute_flux_bc_tendencies!(model)
-    arch  = model.architecture
+    arch = model.architecture
 
     # Compute boundary flux contributions
     prognostic_model_fields = prognostic_fields(model)
     args = (arch, boundary_condition_args(model)...)
     # The tendencies are looked up by position, unrolled with `ntuple` over a `Val` so that each
-    # lookup is inferred; the launches then `map` over the two tuples of fields together, because a
+    # lookup is inferred; the launches then `map` over the tuples of fields together, because a
     # closure that looks up the fields by position is compiled for a run-time position.
     N = Val(length(prognostic_model_fields))
+    names = keys(prognostic_model_fields)
     Gⁿ = model.timestepper.Gⁿ
+    deferred = deferred_vertical_boundary_fluxes(model.timestepper)
     tendencies = ntuple(q -> Gⁿ[q], N)
+    vertical_targets = ntuple(q -> vertical_flux_bc_target(Gⁿ, deferred, Val(names[q])), N)
     fields = values(prognostic_model_fields)
 
     # TODO: should we call tracer_density_to_specific!(model) here?
     map((G, u) -> compute_x_bcs!(G, u, args...), tendencies, fields)
     map((G, u) -> compute_y_bcs!(G, u, args...), tendencies, fields)
-    map((G, u) -> compute_tendency_range_z_bcs!(G, u, model, args...), tendencies, fields)
+    map((target, u) -> compute_vertical_flux_bc!(target, u, model, args...), vertical_targets, fields)
 
     return nothing
+end
+
+compute_vertical_flux_bc!(Gc, c, model, arch, args...) =
+    compute_tendency_range_z_bcs!(Gc, c, model, arch, args...)
+
+function compute_vertical_flux_bc!(deferred::VerticalBoundaryFluxTendency, c, model, arch, args...)
+    grid = model.grid
+    loc = instantiated_location(c)
+    bcs = c.boundary_conditions
+    compute_deferred_side_bc!(deferred.bottom_explicit, deferred.bottom_damping,
+                              bottom_flux_split_tendency, arch, grid, loc, c, bcs.bottom, args...)
+    compute_deferred_side_bc!(deferred.top_explicit, deferred.top_damping,
+                              top_flux_split_tendency, arch, grid, loc, c, bcs.top, args...)
+    return nothing
+end
+
+compute_deferred_side_bc!(::Nothing, ::Nothing, split_tendency, arch, grid, loc, c, bc, args...) = nothing
+
+function compute_deferred_side_bc!(G_explicit, ::Nothing, split_tendency, arch, grid, loc, c, bc, args...)
+    launch!(arch, grid, :xy, _compute_deferred_explicit_bc!, G_explicit, split_tendency, loc, grid, c, bc, Tuple(args))
+    return nothing
+end
+
+function compute_deferred_side_bc!(::Nothing, Γ_damping, split_tendency, arch, grid, loc, c, bc, args...)
+    launch!(arch, grid, :xy, _compute_deferred_damping_bc!, Γ_damping, split_tendency, loc, grid, c, bc, Tuple(args))
+    return nothing
+end
+
+function compute_deferred_side_bc!(G_explicit, Γ_damping, split_tendency, arch, grid, loc, c, bc, args...)
+    launch!(arch, grid, :xy, _compute_deferred_split_bc!, G_explicit, Γ_damping, split_tendency, loc, grid, c, bc, Tuple(args))
+    return nothing
+end
+
+@kernel function _compute_deferred_explicit_bc!(G_explicit, split_tendency, loc, grid, c, bc, args)
+    i, j = @index(Global, NTuple)
+    G_e, _ = split_tendency(i, j, grid, loc, c, bc, args...)
+    @inbounds G_explicit[i, j, 1] = G_e
+end
+
+@kernel function _compute_deferred_damping_bc!(Γ_damping, split_tendency, loc, grid, c, bc, args)
+    i, j = @index(Global, NTuple)
+    _, Γ = split_tendency(i, j, grid, loc, c, bc, args...)
+    @inbounds Γ_damping[i, j, 1] = Γ
+end
+
+@kernel function _compute_deferred_split_bc!(G_explicit, Γ_damping, split_tendency, loc, grid, c, bc, args)
+    i, j = @index(Global, NTuple)
+    G_e, Γ = split_tendency(i, j, grid, loc, c, bc, args...)
+    @inbounds G_explicit[i, j, 1] = G_e
+    @inbounds Γ_damping[i, j, 1] = Γ
+end
+
+@inline function bottom_flux_split_tendency(i, j, grid, loc, c, bottom_bc, args...)
+    LX, LY, LZ = loc
+    J_e, γ = deferred_boundary_flux_split(bottom_bc, Bottom(), i, j, 1, grid, c, args...)
+    metric = Az(i, j, 1, grid, LX, LY, flip_location(LZ)) * V⁻¹(i, j, 1, grid, LX, LY, LZ)
+    return J_e * metric, γ * metric
+end
+
+@inline function top_flux_split_tendency(i, j, grid, loc, c, top_bc, args...)
+    LX, LY, LZ = loc
+    Nz = grid.Nz
+    J_e, γ = deferred_boundary_flux_split(top_bc, Top(), i, j, Nz, grid, c, args...)
+    metric = Az(i, j, Nz + 1, grid, LX, LY, flip_location(LZ)) * V⁻¹(i, j, Nz, grid, LX, LY, LZ)
+    return - J_e * metric, γ * metric
+end
+
+# Called inside `@apply_regionally`-wrapped `implicit_substep!`, so launch directly without nesting `@apply_regionally`.
+apply_deferred_vertical_boundary_fluxes!(::Nothing, prognostic, grid, Δt) = nothing
+
+function apply_deferred_vertical_boundary_fluxes!(deferred::NamedTuple{names}, prognostic, grid, Δt) where names
+    arch = architecture(grid)
+    foreach_name(names) do name_val
+        name = unval(name_val)
+        deferred_field = getproperty(deferred, name)
+        ϕ = getproperty(prognostic, name)
+        apply_bottom_boundary_flux!(deferred_field.bottom_explicit, arch, grid, ϕ, Δt)
+        apply_top_boundary_flux!(deferred_field.top_explicit, arch, grid, ϕ, Δt)
+    end
+    return nothing
+end
+
+apply_bottom_boundary_flux!(::Nothing, arch, grid, ϕ, Δt) = nothing
+
+function apply_bottom_boundary_flux!(G_bottom, arch, grid, ϕ, Δt)
+    launch!(arch, grid, :xy, _apply_bottom_boundary_flux!, ϕ, Δt, G_bottom)
+    return nothing
+end
+
+@kernel function _apply_bottom_boundary_flux!(ϕ, Δt, G_bottom)
+    i, j = @index(Global, NTuple)
+    @inbounds ϕ[i, j, 1] += Δt * G_bottom[i, j, 1]
+end
+
+apply_top_boundary_flux!(::Nothing, arch, grid, ϕ, Δt) = nothing
+
+function apply_top_boundary_flux!(G_top, arch, grid, ϕ, Δt)
+    launch!(arch, grid, :xy, _apply_top_boundary_flux!, ϕ, Δt, G_top, grid.Nz)
+    return nothing
+end
+
+@kernel function _apply_top_boundary_flux!(ϕ, Δt, G_top, Nz)
+    i, j = @index(Global, NTuple)
+    @inbounds ϕ[i, j, Nz] += Δt * G_top[i, j, 1]
 end
 
 # `compute_z_bcs!` covers the interior columns 1:N. Dynamics that compute horizontal momentum

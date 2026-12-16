@@ -3,6 +3,7 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans: prognostic_fields, fields, architecture, TendencyCallsite, CenterField
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection, vertical_scheme,
                               implicit_vertical_velocityᶜᶜᶠ
+using Oceananigans.Models: boundary_condition_args
 using Oceananigans.Operators: Azᶜᶜᶠ, δzᵃᵃᶜ, V⁻¹ᶜᶜᶜ, ℑzᵃᵃᶠ
 using Oceananigans.Utils: launch!, KernelParameters
 
@@ -18,13 +19,16 @@ using Breeze.AtmosphereModels:
     field_advection_scheme,
     closure_scalar_index,
     dynamics_prognostic_fields,
+    fill_horizontal_velocity_halos!,
     implicit_advection_velocities,
     implicit_step_scheme,
     implicit_sedimentation_step!,
     compute_scalar_tendencies!,
     add_scalar_tendency!,
     tracer_density_to_specific!,
-    tracer_specific_to_density!
+    tracer_specific_to_density!,
+    apply_deferred_vertical_boundary_fluxes!,
+    deferred_vertical_boundary_fluxes
 
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
                                      compute_transport_density_tendency!, scalar_state_dry_density
@@ -421,19 +425,109 @@ end
 # The implicit half of the IMEX thermodynamic split is applied inside the acoustic loop
 # (`implicit_advection_substep!`), so post-loop the thermodynamic variable keeps only
 # density-weighted closure diffusion under an adaptive-implicit scheme.
-postloop_thermodynamic_scheme(advection, ρ) = implicit_step_scheme(advection, ρ)
-postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ) = implicit_step_scheme(nothing, ρ)
+postloop_thermodynamic_scheme(advection, ρ, bottom_damping=nothing, top_damping=nothing) =
+    implicit_step_scheme(advection, ρ, bottom_damping, top_damping)
+postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ, bottom_damping=nothing, top_damping=nothing) =
+    implicit_step_scheme(nothing, ρ, bottom_damping, top_damping)
+
+@inline deferred_field_damping(::Nothing, ::Val{name}) where name = (nothing, nothing)
+
+@inline function deferred_field_damping(deferred::NamedTuple{names}, ::Val{name}) where {names, name}
+    name in names || return (nothing, nothing)
+    field_deferred = getfield(deferred, name)
+    return (field_deferred.bottom_damping, field_deferred.top_damping)
+end
 
 # Post-loop vertically-implicit solve of momentum and the thermodynamic variable (continuity takes
-# none: its tendency is the acoustic mass-flux divergence). Each field's solve combines the upwind
+# none: its tendency is the acoustic mass-flux divergence). Deferred stage-entry explicit vertical
+# boundary fluxes are applied to the right-hand side immediately before the tridiagonal solve,
+# while deferred implicit boundary damping `Γ_b` enters the tridiagonal diagonal weighted by the
+# live post-loop continuity density `diffusion_density`, keeping surface fluxes and balancing
+# vertical diffusion coupled in one implicit step. Each field's solve combines the upwind
 # remainder of adaptive implicit vertical advection with implicit closure diffusion in one
 # tridiagonal system, the operator split WRF and CM1 use. The advecting velocity must be the one
 # the field's slow tendency was built with (the stage-entry predictor velocities).
 implicit_substep!(model, Δt_stage) =
     @apply_regionally implicit_substep!(model, model.timestepper.implicit_solver, Δt_stage)
 
+# Over terrain, `ρw`'s bottom boundary face carries the declarative `NormalFlow` Dirichlet BC
+# `ρw|₁ = slopeₓ·ρu + slopeᵧ·ρv` (`w̃|₁ = 0`), while row 2 (`k = 2`) of `ρw`'s z-Face tridiagonal
+# solve couples `(ρw)₂` to `(ρw)₁` through `dl(1) ≠ 0`. Solving `ρw` concurrently with `(ρu, ρv)`
+# would diffuse `(ρw)₂` toward the pre-drag / pre-diffusion `(ρw)₁⁻` before `update_state!` resets
+# `(ρw)₁` to `slope·ρu⁺`, injecting a spurious `w̃₂` shear oscillation over steep slopes. Solve the
+# `Center`-located fields `(ρu, ρv, ρθ)` first (one 3-field batch, matching `column_solve_batch_size`),
+# refresh momentum halos and `(ρw)₁` outside `@apply_regionally` so MPI seam exchanges participate,
+# and then solve `ρw`.
+function implicit_substep!(model::TerrainCompressibleAcousticModel, Δt_stage)
+    implicit_solver = model.timestepper.implicit_solver
+    isnothing(implicit_solver) && return nothing
+    @apply_regionally implicit_center_substep!(model, implicit_solver, Δt_stage)
+    fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
+    @apply_regionally implicit_vertical_momentum_substep!(model, implicit_solver, Δt_stage)
+    return nothing
+end
+
 # No implicit solver ⇒ nothing in the model is vertically implicit.
 implicit_substep!(model, ::Nothing, Δt_stage) = nothing
+
+function implicit_center_requests(model, w, diffusion_density)
+    prognostic = prognostic_fields(model)
+    deferred = deferred_vertical_boundary_fluxes(model.timestepper)
+
+    ρu_scheme = implicit_step_scheme(model.advection.momentum, diffusion_density, deferred_field_damping(deferred, Val(:ρu))...)
+    ρv_scheme = implicit_step_scheme(model.advection.momentum, diffusion_density, deferred_field_damping(deferred, Val(:ρv))...)
+
+    θ_name = thermodynamic_density_name(model.formulation)
+    θ_advection = field_advection_scheme(model.advection, θ_name)
+    θ_scheme = postloop_thermodynamic_scheme(θ_advection, diffusion_density, deferred_field_damping(deferred, Val(θ_name))...)
+    θ_velocities = merge(slow_thermodynamic_velocities(model), (; w))
+
+    # One request per field: (field, closure tracer index, scheme, velocities).
+    return ((prognostic.ρu, nothing, ρu_scheme, (; w)),
+            (prognostic.ρv, nothing, ρv_scheme, (; w)),
+            (prognostic[θ_name], closure_scalar_index(model, θ_name), θ_scheme, θ_velocities))
+end
+
+function implicit_vertical_momentum_request(model, w, diffusion_density)
+    prognostic = prognostic_fields(model)
+    deferred = deferred_vertical_boundary_fluxes(model.timestepper)
+    ρw_scheme = implicit_step_scheme(model.advection.momentum, diffusion_density, deferred_field_damping(deferred, Val(:ρw))...)
+    return (prognostic.ρw, nothing, ρw_scheme, (; w))
+end
+
+function run_implicit_substep_requests!(requests, model, implicit_solver, Δt, ρᵈ)
+    scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
+    implicit_steps_in_place!(requests, implicit_solver, scratch, model.closure, model.closure_fields,
+                             model.clock, fields(model), Δt, ρᵈ)
+    return nothing
+end
+
+function implicit_center_substep!(model, implicit_solver, Δt_stage)
+    # Momentum and the thermodynamic variable are continuity-density-weighted (ρu = ρᵈ u, ρθ = ρᵈ θ).
+    # Frozen stage-entry (w, ρᵈ), so the explicit and implicit halves partition one transport, while
+    # the diffusion half is weighted with the live continuity density.
+    w, ρᵈ = advecting_state(model)
+    diffusion_density = continuity_density(model.dynamics)
+    grid = model.grid
+    Δt = kernel_time_step(architecture(grid), grid, Δt_stage)
+
+    apply_deferred_vertical_boundary_fluxes!(deferred_vertical_boundary_fluxes(model.timestepper),
+                                             prognostic_fields(model), grid, Δt)
+    ρu_req, ρv_req, θ_req = implicit_center_requests(model, w, diffusion_density)
+    run_implicit_substep_requests!([ρu_req, ρv_req, θ_req], model, implicit_solver, Δt, ρᵈ)
+    return nothing
+end
+
+function implicit_vertical_momentum_substep!(model, implicit_solver, Δt_stage)
+    w, ρᵈ = advecting_state(model)
+    diffusion_density = continuity_density(model.dynamics)
+    grid = model.grid
+    Δt = kernel_time_step(architecture(grid), grid, Δt_stage)
+
+    ρw_req = implicit_vertical_momentum_request(model, w, diffusion_density)
+    run_implicit_substep_requests!([ρw_req], model, implicit_solver, Δt, ρᵈ)
+    return nothing
+end
 
 function implicit_substep!(model, implicit_solver, Δt_stage)
     # Momentum and the thermodynamic variable are continuity-density-weighted (ρu = ρᵈ u, ρθ = ρᵈ θ).
@@ -449,23 +543,12 @@ function implicit_substep!(model, implicit_solver, Δt_stage)
     grid = model.grid
     Δt = kernel_time_step(architecture(grid), grid, Δt_stage)
 
-    prognostic = prognostic_fields(model)
-    momentum_scheme = implicit_step_scheme(model.advection.momentum, diffusion_density)
+    apply_deferred_vertical_boundary_fluxes!(deferred_vertical_boundary_fluxes(model.timestepper),
+                                             prognostic_fields(model), grid, Δt)
 
-    θ_name = thermodynamic_density_name(model.formulation)
-    θ_advection = field_advection_scheme(model.advection, θ_name)
-    θ_scheme = postloop_thermodynamic_scheme(θ_advection, diffusion_density)
-    θ_velocities = merge(slow_thermodynamic_velocities(model), (; w))
-
-    # One request per field: (field, closure tracer index, scheme, velocities).
-    requests = [(prognostic.ρu, nothing, momentum_scheme, (; w)),
-                (prognostic.ρv, nothing, momentum_scheme, (; w)),
-                (prognostic.ρw, nothing, momentum_scheme, (; w)),
-                (prognostic[θ_name], closure_scalar_index(model, θ_name), θ_scheme, θ_velocities)]
-
-    scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
-    implicit_steps_in_place!(requests, implicit_solver, scratch, model.closure, model.closure_fields,
-                             model.clock, fields(model), Δt, ρᵈ)
+    ρu_req, ρv_req, θ_req = implicit_center_requests(model, w, diffusion_density)
+    ρw_req = implicit_vertical_momentum_request(model, w, diffusion_density)
+    run_implicit_substep_requests!([ρu_req, ρv_req, ρw_req, θ_req], model, implicit_solver, Δt, ρᵈ)
 
     return nothing
 end

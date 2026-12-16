@@ -124,25 +124,47 @@ end
 ##### filtered field at the appropriate face location when filtering is enabled.
 #####
 
-@inline function OceananigansBC.getbc(df::BulkDragFunction, ℓ::Integer, m::Integer,
-                                      grid::AbstractGrid, clock, model_fields, dynamics_fields)
+@inline function bulk_drag_transfer_velocity(df::BulkDragFunction, ℓ::Integer, m::Integer,
+                                             grid::AbstractGrid, clock, model_fields, dynamics_fields)
     fields = surface_layer_state(model_fields, dynamics_fields)
     side = df.side
     i, j, k = near_wall_indices(ℓ, m, grid, side)
     Tˢ = wall_value(ℓ, m, grid, side, df.surface_temperature, clock)
-    u  = near_wall_velocity(i, j, k, grid, side, df.direction, fields, df.filtered_velocities)
     U² = wall_wind_speed²(i, j, k, grid, side, df.direction, fields, df.filtered_velocities)
     Uᵍ² = gustiness_squared(i, j, k, grid, df.gustiness, fields)
-    Ũ  = sqrt(U² + Uᵍ²)
+    Ũ = sqrt(U² + Uᵍ²)
     constants = df.thermodynamic_constants
     pˢ = wall_air_pressure(i, j, k, grid, side, df.direction, fields, constants)
     ρˢ = surface_density(pˢ, Tˢ, constants)
     Cᴰ = bulk_coefficient(i, j, k, grid, side, df.coefficient, fields, Tˢ, df.filtered_velocities, pˢ, Uᵍ²)
     qᵈ = @inbounds fields.ρᵈ[i, j, k] / fields.ρ[i, j, k]
-    return outward_flux_sign(side) * qᵈ * ρˢ * Cᴰ * Ũ * u
+    γ = qᵈ * ρˢ * Cᴰ * Ũ
+    return γ, fields, i, j, k
+end
+
+@inline function OceananigansBC.getbc(df::BulkDragFunction, ℓ::Integer, m::Integer,
+                                      grid::AbstractGrid, clock, model_fields, dynamics_fields)
+    γ, fields, i, j, k = bulk_drag_transfer_velocity(df, ℓ, m, grid, clock, model_fields, dynamics_fields)
+    u = near_wall_velocity(i, j, k, grid, df.side, df.direction, fields, df.filtered_velocities)
+    return outward_flux_sign(df.side) * γ * u
 end
 
 const BulkDragBoundaryCondition = BoundaryCondition{<:Flux, <:BulkDragFunction}
+
+# When instantaneous velocities are used, deferred split-explicit wall drag is decomposed into
+# zero explicit impulse and implicit linear damping `Γ = (Az / V_{k_b}) * γ` acting on the
+# live post-loop velocity `ϕ⁺ / ρᵈ⁺_stag`, guaranteeing passivity and thin-cell stability.
+const UnfilteredExplicitBulkDragBC =
+    BoundaryCondition{<:Flux{<:ExplicitTimeDiscretization}, <:BulkDragFunction{<:Any, <:Any, <:Any, <:Any, <:Any, Nothing}}
+
+AtmosphereModels.has_deferred_explicit_flux(::UnfilteredExplicitBulkDragBC) = false
+AtmosphereModels.has_deferred_implicit_damping(::UnfilteredExplicitBulkDragBC) = true
+
+@inline function AtmosphereModels.deferred_boundary_flux_split(bc::UnfilteredExplicitBulkDragBC, side, i, j, k,
+                                                               grid, c, clock, model_fields, dynamics_fields)
+    γ = first(bulk_drag_transfer_velocity(bc.condition, i, j, grid, clock, model_fields, dynamics_fields))
+    return zero(γ), γ
+end
 
 #####
 ##### Convenient constructor

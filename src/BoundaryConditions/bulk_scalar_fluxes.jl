@@ -119,17 +119,6 @@ end
     return grid_moisture_fractions(i, j, k, grid, microphysics, ρ, qᵛᵉ, fields)
 end
 
-# No filtered scalar: read from the near-wall cell of the 3D field
-@inline function bulk_sensible_heat_difference(i, j, k, grid, side, flux::PotentialTemperatureFlux, bf, Tˢ, fields, pˢ, ::Nothing)
-    θ = @inbounds fields.θ[i, j, k]
-    return θ - wall_potential_temperature(i, j, k, grid, bf, Tˢ, fields, pˢ, flux.exner_exponent)
-end
-
-# The filtered scalar stores the complete thermodynamic difference.
-@inline function bulk_sensible_heat_difference(i, j, k, grid, side, formulation, bf, Tˢ, fields, pˢ, fs::FilteredSurfaceScalar)
-    return @inbounds fs.field[i, j, 1]
-end
-
 @inline function wall_static_energy(i, j, k, grid, side, bf, Tˢ, fields, pˢ)
     constants = bf.thermodynamic_constants
     q = wall_moisture_fractions(i, j, k, grid, bf.microphysics, fields)
@@ -140,13 +129,29 @@ end
     return 𝒰.static_energy
 end
 
-@inline function bulk_sensible_heat_difference(i, j, k, grid, side, ::StaticEnergyFlux, bf, Tˢ, fields, pˢ, ::Nothing)
-    s = @inbounds fields.s[i, j, k]
-    return s - wall_static_energy(i, j, k, grid, side, bf, Tˢ, fields, pˢ)
+@inline wall_thermodynamic_value(i, j, k, grid, side, flux::PotentialTemperatureFlux, bf, Tˢ, fields, pˢ) =
+    wall_potential_temperature(i, j, k, grid, bf, Tˢ, fields, pˢ, flux.exner_exponent)
+
+@inline wall_thermodynamic_value(i, j, k, grid, side, ::StaticEnergyFlux, bf, Tˢ, fields, pˢ) =
+    wall_static_energy(i, j, k, grid, side, bf, Tˢ, fields, pˢ)
+
+@inline near_wall_thermodynamic_value(i, j, k, fields, ::PotentialTemperatureFlux) = @inbounds fields.θ[i, j, k]
+@inline near_wall_thermodynamic_value(i, j, k, fields, ::StaticEnergyFlux)         = @inbounds fields.s[i, j, k]
+
+# No filtered scalar: read from the near-wall cell of the 3D field
+@inline function bulk_sensible_heat_difference(i, j, k, grid, side, formulation, bf, Tˢ, fields, pˢ, ::Nothing)
+    ψ  = near_wall_thermodynamic_value(i, j, k, fields, formulation)
+    ψˢ = wall_thermodynamic_value(i, j, k, grid, side, formulation, bf, Tˢ, fields, pˢ)
+    return ψ - ψˢ
 end
 
-@inline function OceananigansBC.getbc(bf::BulkSensibleHeatFluxFunction, ℓ::Integer, m::Integer,
-                                      grid::AbstractGrid, clock, model_fields, dynamics_fields)
+# The filtered scalar stores the complete thermodynamic difference.
+@inline function bulk_sensible_heat_difference(i, j, k, grid, side, formulation, bf, Tˢ, fields, pˢ, fs::FilteredSurfaceScalar)
+    return @inbounds fs.field[i, j, 1]
+end
+
+@inline function bulk_sensible_heat_transfer_velocity(bf::BulkSensibleHeatFluxFunction, ℓ::Integer, m::Integer,
+                                                      grid::AbstractGrid, clock, model_fields, dynamics_fields)
     fields = surface_layer_state(model_fields, dynamics_fields)
     side = bf.side
     i, j, k = near_wall_indices(ℓ, m, grid, side)
@@ -162,14 +167,33 @@ end
 
     Cᵀ = bulk_coefficient(i, j, k, grid, side, bf.coefficient, fields, Tˢ, bf.filtered_velocities, pˢ, Uᵍ²)
 
-    Δϕ = bulk_sensible_heat_difference(i, j, k, grid, side, bf.formulation, bf, Tˢ, fields, pˢ, bf.filtered_scalar)
-
     # ϕ is per unit mixture mass and ρᵈ ϕ is the prognostic variable (ρθ = ρᵈ θ, ρs = ρᵈ s)
     qᵈ = @inbounds fields.ρᵈ[i, j, k] / fields.ρ[i, j, k]
-    return outward_flux_sign(side) * qᵈ * ρˢ * Cᵀ * Ũ * Δϕ
+    γ = qᵈ * ρˢ * Cᵀ * Ũ
+    return γ, Tˢ, pˢ, fields, i, j, k
+end
+
+@inline function OceananigansBC.getbc(bf::BulkSensibleHeatFluxFunction, ℓ::Integer, m::Integer,
+                                      grid::AbstractGrid, clock, model_fields, dynamics_fields)
+    γ, Tˢ, pˢ, fields, i, j, k = bulk_sensible_heat_transfer_velocity(bf, ℓ, m, grid, clock, model_fields, dynamics_fields)
+    Δϕ = bulk_sensible_heat_difference(i, j, k, grid, bf.side, bf.formulation, bf, Tˢ, fields, pˢ, bf.filtered_scalar)
+    return outward_flux_sign(bf.side) * γ * Δϕ
 end
 
 const BulkSensibleHeatFluxBoundaryCondition = BoundaryCondition{<:Flux, <:BulkSensibleHeatFluxFunction}
+
+const UnfilteredExplicitBulkSensibleHeatBC =
+    BoundaryCondition{<:Flux{<:ExplicitTimeDiscretization}, <:BulkSensibleHeatFluxFunction{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, Nothing, Nothing}}
+
+AtmosphereModels.has_deferred_implicit_damping(::UnfilteredExplicitBulkSensibleHeatBC) = true
+
+@inline function AtmosphereModels.deferred_boundary_flux_split(bc::UnfilteredExplicitBulkSensibleHeatBC, side, i, j, k,
+                                                               grid, c, clock, model_fields, dynamics_fields)
+    bf = bc.condition
+    γ, Tˢ, pˢ, fields, iw, jw, kw = bulk_sensible_heat_transfer_velocity(bf, i, j, grid, clock, model_fields, dynamics_fields)
+    ψˢ = wall_thermodynamic_value(iw, jw, kw, grid, bf.side, bf.formulation, bf, Tˢ, fields, pˢ)
+    return -outward_flux_sign(bf.side) * γ * ψˢ, γ
+end
 
 #####
 ##### BulkVaporFluxFunction for moisture fluxes

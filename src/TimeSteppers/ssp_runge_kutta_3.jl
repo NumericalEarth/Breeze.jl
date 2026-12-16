@@ -108,9 +108,10 @@ Shu, C.-W., & Osher, S. (1988). Efficient implementation of essentially non-osci
 function SSPRungeKutta3(grid, prognostic_fields;
                         dynamics = nothing,
                         implicit_solver::TI = nothing,
-                        cache_advecting_state = false,   # accepted for TimeStepper-call uniformity; unused
-                        moisture_forcing_names = nothing, # accepted for TimeStepper-call uniformity; unused
-                        microphysical_names = (),         # accepted for TimeStepper-call uniformity; unused
+                        cache_advecting_state = false,     # accepted for TimeStepper-call uniformity; unused
+                        moisture_forcing_names = nothing,  # accepted for TimeStepper-call uniformity; unused
+                        microphysical_names = (),          # accepted for TimeStepper-call uniformity; unused
+                        deferred_vertical_flux_names = (), # accepted for TimeStepper-call uniformity; unused
                         Gⁿ::TG = map(similar, prognostic_fields),
                         U⁰::U0 = map(similar, prognostic_fields),
                         rounding = RoundToNearest()) where {TI, TG, U0}

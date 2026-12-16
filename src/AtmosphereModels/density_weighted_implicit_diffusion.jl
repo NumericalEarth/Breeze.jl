@@ -45,7 +45,7 @@ using Oceananigans.Advection:
     implicit_advection_diagonal
 
 using Oceananigans.Grids: Center, Face, ZDirection
-using Oceananigans.Operators: Az, Azᶜᶜᶠ, volume
+using Oceananigans.Operators: Az, Azᶜᶜᶠ, volume, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ
 using Oceananigans.Utils: SumOfArrays
 using Oceananigans.TurbulenceClosures:
     VerticallyImplicitDiffusionLowerDiagonal,
@@ -67,19 +67,27 @@ using Oceananigans.TurbulenceClosures:
 # diffusion half has no such pairing to keep: it reconstructs the specific variable as `q / ρᵈ`
 # from the field it is solving for, which the acoustic loop has already advanced, so it needs the
 # live `ρᵈ`. `nothing` means "use the density the solve was called with".
-struct DensityWeightedImplicitOperator{A, D}
+struct DensityWeightedImplicitOperator{A, D, B, T}
     scheme :: A
     density :: D
+    bottom_damping :: B
+    top_damping :: T
 end
 
-DensityWeightedImplicitOperator(scheme) = DensityWeightedImplicitOperator(scheme, nothing)
+DensityWeightedImplicitOperator(scheme, density=nothing) =
+    DensityWeightedImplicitOperator(scheme, density, nothing, nothing)
 
 Adapt.adapt_structure(to, a::DensityWeightedImplicitOperator) =
-    DensityWeightedImplicitOperator(adapt(to, a.scheme), adapt(to, a.density))
+    DensityWeightedImplicitOperator(adapt(to, a.scheme),
+                                    adapt(to, a.density),
+                                    adapt(to, a.bottom_damping),
+                                    adapt(to, a.top_damping))
 
 # `implicit_step!` sees the wrapper, not the scheme, when it decides whether to solve at all.
 BoundaryConditions.needs_implicit_solver(a::DensityWeightedImplicitOperator) =
-    BoundaryConditions.needs_implicit_solver(a.scheme)
+    BoundaryConditions.needs_implicit_solver(a.scheme) ||
+    !isnothing(a.bottom_damping) ||
+    !isnothing(a.top_damping)
 
 # Dispatch rather than a branch: `nothing` defers to the density the solve was called with.
 @inline weighting_density(::Nothing, ρ) = ρ
@@ -256,6 +264,31 @@ end
     return dl_diff + dl_adv
 end
 
+# Staggered continuity density matching `_compute_velocities!`, so the implicit boundary damping
+# term `Γ / ρ_stag` reconstructs the same near-wall specific variable `ϕ / ρ_stag` at each stagger.
+@inline staggered_density(i, j, k, grid, ::Center, ::Center, ::Center, ρ) = densityᶜᶜᶜ(i, j, k, grid, ρ)
+@inline staggered_density(i, j, k, grid, ::Face,   ::Center, ::Center, ρ) = ℑxᶠᵃᵃ(i, j, k, grid, densityᶜᶜᶜ, ρ)
+@inline staggered_density(i, j, k, grid, ::Center, ::Face,   ::Center, ρ) = ℑyᵃᶠᵃ(i, j, k, grid, densityᶜᶜᶜ, ρ)
+@inline staggered_density(i, j, k, grid, ::Center, ::Center, ::Face,   ρ) = densityᶜᶜᶠ(i, j, k, grid, ρ)
+
+@inline deferred_side_damping(i, j, k, k_target, grid, ℓx, ℓy, ℓz, Δt, ::Nothing, ρ_diff) = zero(Δt * one(grid))
+
+@inline function deferred_side_damping(i, j, k, k_target, grid, ℓx, ℓy, ℓz, Δt, damping, ρ_diff)
+    k == k_target || return zero(Δt * one(grid))
+    Γ = @inbounds damping[i, j, 1]
+    ρ_stag = staggered_density(i, j, k, grid, ℓx, ℓy, ℓz, ρ_diff)
+    d = Δt * Γ / ρ_stag
+    return ifelse(ρ_stag == 0, zero(d), d)
+end
+
+@inline deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, ::Nothing, ::Nothing, ρ_diff) = zero(Δt * one(grid))
+
+@inline function deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, bottom_damping, top_damping, ρ_diff)
+    d_bottom = deferred_side_damping(i, j, k, 1,       grid, ℓx, ℓy, ℓz, Δt, bottom_damping, ρ_diff)
+    d_top    = deferred_side_damping(i, j, k, grid.Nz, grid, ℓx, ℓy, ℓz, Δt, top_damping,    ρ_diff)
+    return d_bottom + d_top
+end
+
 @inline function Solvers.get_coefficient(i, j, k, grid, ::VerticallyImplicitDiffusionDiagonal, p, ::ZDirection,
                                          clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields,
                                          operator::DensityWeightedImplicitOperator, w, ρ,
@@ -264,7 +297,9 @@ end
     d_diff = density_weighted_ivd_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
     d_adv  = density_weighted_advection_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
     d_bc   = boundary_flux_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, top_bc, bottom_bc, immersed_bc, ϕ)
-    return d_diff + d_adv + d_bc
+    d_def  = deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt,
+                                                operator.bottom_damping, operator.top_damping, ρ_diff)
+    return d_diff + d_adv + d_bc + d_def
 end
 
 #####
