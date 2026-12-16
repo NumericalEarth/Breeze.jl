@@ -13,11 +13,14 @@ function memory_reclaim(arch)
 end
 
 # `unroll_threshold = 2` keeps the traced loop over the three RK3 stages a loop: by default
-# Enzyme-JAX unrolls loops of up to 4 iterations.
+# Enzyme-JAX unrolls loops of up to 4 iterations. Loop-invariant code motion is off because it
+# hoists values that depend on the traced stage, such as the acoustic substep size, out of the
+# substep loop, where they are stored as full 3D arrays that every substep reads back.
 reactant_compile_options() = Reactant.CompileOptions(raise = true,
                                                      raise_first = true,
                                                      sync = true,
-                                                     unroll_threshold = 2)
+                                                     unroll_threshold = 2,
+                                                     disable_licm_optimization_passes = true)
 
 """
     benchmark_time_stepping(model;
