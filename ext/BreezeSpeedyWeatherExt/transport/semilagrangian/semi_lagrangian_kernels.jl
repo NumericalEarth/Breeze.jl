@@ -236,6 +236,7 @@ end
 @inline horiz_ring_linear(q, o, base, n, i0, f) = (1 - f) * q[idx(base, n, i0) + o] + f * q[idx(base, n, i0 + 1) + o]
 
 const WG = 256
+const SL_INTERP_WG = Ref(512)   # work-group size of _interp! (A100, 10 profiled steps: 256 → 683 µs/call, 512 → 469, 1024 → 1320; the result does not depend on it)
 
 # hsd (IFS quasi-cubic): next to the boundaries the vertical stencil is off-centred, and a one-sided cubic over/undershoots a
 # curved profile (the SISL lid cooling, MIS flat). With SL_VERTICAL_EDGE_LINEAR the vertical is LINEAR wherever the 4-point
@@ -379,8 +380,9 @@ function semi_lagrangian_interpolate!(qout, q, ws, g, scheme::AbstractSemiLagran
     N = g.npoints * g.Nz
     fixer && levels != 1:g.Nz && throw(ArgumentError("semi_lagrangian_interpolate!: a level range needs fixer = false"))
     I₀ = (first(levels) - 1) * g.npoints; Nᵢ = length(levels) * g.npoints
-    _interp!(be, WG)(qout, ws.β, q, ws.θd, ws.λd, ws.sd, g, ntr, scheme, limiter, SL_VERTICAL_EDGE_LINEAR[], _SL_LID_ACTIVE[], SL_SURF_EXTRAP[], I₀;
-                     ndrange = cld(Nᵢ, WG) * WG)
+    wg = SL_INTERP_WG[]
+    _interp!(be, wg)(qout, ws.β, q, ws.θd, ws.λd, ws.sd, g, ntr, scheme, limiter, SL_VERTICAL_EDGE_LINEAR[], _SL_LID_ACTIVE[], SL_SURF_EXTRAP[], I₀;
+                     ndrange = cld(Nᵢ, wg) * wg)
     if fixer
         _fixer_terms!(be, 256)(ws.colsums, qout, ws.β, q, psold, psnew, g, ntr; ndrange = g.npoints)
         sum!(view(ws.sums, 1:1, 1:4ntr), view(ws.colsums, :, 1:4ntr))   # sums is (1, 4 ntr_max); _fix! reads it linearly
