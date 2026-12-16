@@ -12,15 +12,21 @@ function memory_reclaim(arch)
     end
 end
 
-# `unroll_threshold = 2` keeps the traced loop over the three RK3 stages a loop: by default
-# Enzyme-JAX unrolls loops of up to 4 iterations. Loop-invariant code motion is off because it
-# hoists values that depend on the traced stage, such as the acoustic substep size, out of the
-# substep loop, where they are stored as full 3D arrays that every substep reads back.
-reactant_compile_options() = Reactant.CompileOptions(raise = true,
-                                                     raise_first = true,
-                                                     sync = true,
-                                                     unroll_threshold = 2,
-                                                     disable_licm_optimization_passes = true)
+# The options Oceananigans compiles its Reactant tests with, which exclude optimization patterns that
+# are slow to compile. Keyword arguments override them.
+function baseline_compile_options(; kwargs...)
+    OceananigansReactantExt = Base.get_extension(Oceananigans, :OceananigansReactantExt)
+    return OceananigansReactantExt.reactant_compile_options(; kwargs...)
+end
+
+# The baseline and two more options for the traced loop over the three RK3 stages:
+#
+# - `unroll_threshold = 2` keeps it a loop: by default Enzyme-JAX unrolls loops of up to 4 iterations.
+# - Loop-invariant code motion is off because it hoists values that depend on the traced stage, such as
+#   the acoustic substep size, out of the substep loop, where they are stored as full 3D arrays that
+#   every substep reads back.
+reactant_compile_options() = baseline_compile_options(unroll_threshold = 2,
+                                                      disable_licm_optimization_passes = true)
 
 """
     benchmark_time_stepping(model;
