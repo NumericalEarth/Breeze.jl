@@ -4,9 +4,9 @@ include(joinpath(@__DIR__, "setup.jl"))
 ##### MultirateInfinitesimalStep: the coefficient tables, the reduction to
 ##### AcousticRungeKutta3 under the Wicker–Skamarock tableau, rest-state
 ##### preservation, the order of accuracy with moisture, and P3 kept non-negative by the
-##### strong-stability-preserving sets. The bubble of `post_loop_scalar_tendencies.jl` checks
-##### that the acoustic modes stay bounded, and its sink-budget tests that post-loop advection
-##### counts against the microphysical sink budgets.
+##### strong-stability-preserving sets, with post-loop advection counted against the microphysical
+##### sink budgets. The bubble of `post_loop_scalar_tendencies.jl` checks that the acoustic modes
+##### stay bounded.
 #####
 
 using Breeze
@@ -24,6 +24,7 @@ using Oceananigans: prognostic_fields
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.TimeSteppers: update_state!
 using CloudMicrophysics: CloudMicrophysics
+using CloudMicrophysics.Parameters: CloudIce, CloudLiquid
 using LinearAlgebra: isdiag, istril, istriu
 using Test
 
@@ -279,26 +280,36 @@ end
     @test shu_osher.strong_stability_coefficient ≈ 1 atol = 1e-6
 end
 
-@testset "P3 stays non-negative under strong-stability-preserving MIS [$coefficients]" for coefficients in (:TVDMISB, :SSPMIS43)
-    # A moist bubble that makes cloud, rain, ice, rime and liquid on ice, with bounded
-    # advection of every scalar and no repair of negative densities. Every stage of these
-    # coefficient sets is a convex combination of forward-Euler steps no longer than Δt / C,
-    # P3 budgets its sinks over that interval, and the bounded scheme is within its Courant
-    # budget, so nothing may go negative.
-    FT = Float64
-    grid = RectilinearGrid(default_arch, FT; size = (32, 24), halo = (5, 5),
-                           x = (-10e3, 10e3), z = (0, 12e3), topology = (Bounded, Flat, Bounded))
+# The moist bubble of the positivity tests (also in bulk_microphysics_positivity.jl), in a uniform wind `u`:
+# bounded advection of every scalar, and microphysics that does not repair negative densities. The tests
+# below share its compiled code where the microphysics and the coefficients are the same.
+function moist_bubble_model(microphysics; coefficients, structured = true, u = 0)
+    grid = RectilinearGrid(default_arch, Float64; size = (32, 24), halo = (5, 5),
+                           x = (-10e3, 10e3), z = (0, 12e3), topology = (Periodic, Flat, Bounded))
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5,
                                     standard_pressure = 1e5, reference_potential_temperature = 300)
-    microphysics = PredictedParticlePropertiesMicrophysics(FT; negative_moisture_correction = nothing)
-    model = AtmosphereModel(grid; dynamics, microphysics, momentum_advection = WENO(order=5),
-                            scalar_advection = WENO(order=5, bounds=(0.0, 1e30)),
-                            timestepper = :MultirateInfinitesimalStep, timestepper_kwargs = (; coefficients))
+    model = with_stage_storage(structured) do
+        AtmosphereModel(grid; dynamics, microphysics, momentum_advection = WENO(order=5),
+                        scalar_advection = WENO(order=5, bounds=(0.0, 1e30)),
+                        timestepper = :MultirateInfinitesimalStep,
+                        timestepper_kwargs = (; coefficients, post_loop_scalar_tendencies = true))
+    end
 
     constants = model.thermodynamic_constants
     θᵢ(x, z) = 300 + 3 * cos(π * min(1, sqrt((x / 2e3)^2 + ((z - 2e3) / 2e3)^2)) / 2)^2
     ρᵢ(x, z) = adiabatic_hydrostatic_density(z, 1e5, 300, 1e5, constants)
-    set!(model; ρ = ρᵢ, θ = θᵢ, qᵗ = 0.012)
+    set!(model; ρ = ρᵢ, θ = θᵢ, qᵗ = 0.012, u)
+
+    return model
+end
+
+@testset "P3 stays non-negative under strong-stability-preserving MIS [$coefficients]" for coefficients in (:TVDMISB, :SSPMIS43)
+    # The bubble makes cloud, rain, ice, rime and liquid on ice. Every stage of these
+    # coefficient sets is a convex combination of forward-Euler steps no longer than Δt / C,
+    # P3 budgets its sinks over that interval, and the bounded scheme is within its Courant
+    # budget, so nothing may go negative.
+    microphysics = PredictedParticlePropertiesMicrophysics(Float64; negative_moisture_correction = nothing)
+    model = moist_bubble_model(microphysics; coefficients)
 
     Δt = 10
     μ = model.microphysical_fields
@@ -326,6 +337,66 @@ end
     # ...and none of them, nor the vapor, is ever negative.
     @test all(minima[name] ≥ 0 for name in names)
     @test minimum_vapor > 0
+end
+
+# Microphysical sinks are budgeted against what the advection of the same stage leaves of a species, which each
+# storage layout keeps in a different place: see "Tendencies held apart from Gⁿ when the microphysical sources are
+# added" in `post_loop_scalar_tendencies.jl`. The moist bubble is carried by a 20 m s⁻¹ wind, with
+# strong-stability-preserving coefficients.
+#
+# The bounded scheme keeps a scalar non-negative over a forward-Euler step whose Courant numbers
+# add up to no more than 5/18, and the longest forward-Euler step of a coefficient set is Δt / C.
+# So the time step is the one whose forward-Euler steps are `forward_euler_step` long: with the
+# wind reaching 25 m s⁻¹ and rain falling through downdrafts at 11 m s⁻¹, 4 s is a Courant number
+# of 0.25. With Δt = 10 s for every set, the forward-Euler steps of `:ConvexLinearMIS4` are 7.7 s
+# long, a Courant number of 0.48, and advection and sedimentation alone leave rain negative in the
+# one-moment scheme, at -1e-4 times its maximum, before any sink is budgeted.
+function advected_cloud_extrema(microphysics; coefficients = :SSPMIS43, structured = true,
+                                forward_euler_step = 4, duration = 1200)
+    model = moist_bubble_model(microphysics; coefficients, structured, u = 20)
+
+    prognostics = prognostic_fields(model)
+    names = filter(name -> startswith(string(name), "ρq") || startswith(string(name), "ρn") ||
+                           name === :ρbᶠ, keys(prognostics))
+    minima = Dict(name => Inf for name in names)
+    maxima = Dict(name => -Inf for name in names)
+
+    Δt = forward_euler_step * model.timestepper.tableau.strong_stability_coefficient
+
+    for _ in 1:ceil(Int, duration / Δt)
+        time_step!(model, Δt)
+        for name in names
+            minima[name] = min(minima[name], minimum(prognostics[name]))
+            maxima[name] = max(maxima[name], maximum(prognostics[name]))
+        end
+    end
+
+    return minima, maxima, model.timestepper.storage
+end
+
+# Each coefficient set compiles both bubbles. By default `:ConvexLinearMIS4`, whose roundoff sets the
+# bound below, and `:SSPMIS43` run, one per storage layout.
+@testset "Post-loop advection counts against the microphysical sink budgets [$label, $coefficients, $layout]" for
+        (label, microphysics) in
+            (("P3", PredictedParticlePropertiesMicrophysics(Float64; negative_moisture_correction = nothing)),
+             ("1M", OneMomentCloudMicrophysics(Float64; negative_moisture_correction = nothing,
+                                               cloud_formation = NonEquilibriumCloudFormation(CloudLiquid(Float64), CloudIce(Float64))))),
+        (coefficients, structured, layout) in test_sweep(sink_budget_layouts[[3, 1, 2, 4]]; representatives = 2)
+
+    minima, maxima, storage = advected_cloud_extrema(microphysics; coefficients, structured)
+    @test storage isa layout
+
+    # Cloud, rain and ice form and are carried through dry air...
+    @test all(maxima[name] > 0 for name in keys(maxima))
+
+    # ...and nothing goes negative, beyond the roundoff of the bounded advection of fields whose
+    # neighbouring cells are many orders of magnitude apart (see bulk_microphysics_positivity.jl):
+    # a few rounding errors of the largest value, which the sums of a stage accumulate (P3 rime
+    # volume reaches -1.25 eps times its maximum with `:ConvexLinearMIS4`). Budgeted without the
+    # advective tendency, P3 leaves cloud liquid at -4e-7 kg m⁻³ and the one-moment scheme rain at
+    # -2e-4 kg m⁻³, 4% of its maximum, with `:SSPMIS43`.
+    @test all(minima[name] ≥ -4 * eps(Float64) * maxima[name] for name in keys(minima))
+    @test minima[:ρqᵛ] > 0
 end
 
 @testset "MIS forward-Euler interval [$coefficients]" for coefficients in mis_coefficient_sets
