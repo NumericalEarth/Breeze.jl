@@ -594,30 +594,35 @@ end
 
     Jᵘ = 0.25
     𝒬 = 250.0
+    Jᵛᵃᵖ = 1.5e-4
     closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν = 10.0, κ = 10.0)
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
                                     base_pressure = 1e5,
                                     standard_pressure = 1e5,
                                     reference_potential_temperature = 300.0)
-    boundary_conditions = (; ρu = FieldBoundaryConditions(bottom = FluxBoundaryCondition(Jᵘ)),
-                             ρE = FieldBoundaryConditions(bottom = FluxBoundaryCondition(𝒬)))
+    boundary_conditions = (; ρu  = FieldBoundaryConditions(bottom = FluxBoundaryCondition(Jᵘ)),
+                             ρE  = FieldBoundaryConditions(bottom = FluxBoundaryCondition(𝒬)),
+                             ρqᵗ = FieldBoundaryConditions(bottom = FluxBoundaryCondition(Jᵛᵃᵖ)))
     model = AtmosphereModel(grid; dynamics, closure, boundary_conditions,
                             timestepper = :MultirateInfinitesimalStep,
                             timestepper_kwargs = (; coefficients))
-    set!(model; θ = 300.0, ρ = model.dynamics.reference_state.density, u = 2.0)
+    set!(model; θ = 300.0, ρ = model.dynamics.reference_state.density, u = 2.0, qᵗ = 0.005)
     update_state!(model)
     compute_flux_bc_tendencies!(model)
 
     @test !isnothing(deferred_vertical_boundary_fluxes(model.timestepper))
     @test all(iszero, Array(interior(model.timestepper.Gⁿ.ρu)))
     @test all(iszero, Array(interior(model.timestepper.Gⁿ.ρθ)))
+    @test all(iszero, Array(interior(model.timestepper.Gⁿ.ρqᵛ)))
 
     @test isnothing(deferred_vertical_boundary_fluxes(model.timestepper).ρu.bottom_damping)
     @test isnothing(deferred_vertical_boundary_fluxes(model.timestepper).ρθ.bottom_damping)
+    @test isnothing(deferred_vertical_boundary_fluxes(model.timestepper).ρqᵛ.bottom_damping)
     Jᶿ₀ = @allowscalar Array(interior(deferred_vertical_boundary_fluxes(model.timestepper).ρθ.bottom_explicit))[1, 1, 1] * Δz
 
     ρu₀ = sum(Array(interior(model.momentum.ρu))) * Δz
     ρθ₀ = sum(Array(interior(thermodynamic_density(model.formulation)))) * Δz
+    ρq₀ = sum(Array(interior(model.moisture_density))) * Δz
 
     Δt = 5.0
     Nt = 4
@@ -628,7 +633,9 @@ end
 
     ρu₁ = sum(Array(interior(model.momentum.ρu))) * Δz
     ρθ₁ = sum(Array(interior(thermodynamic_density(model.formulation)))) * Δz
+    ρq₁ = sum(Array(interior(model.moisture_density))) * Δz
 
     @test ρu₁ - ρu₀ ≈ Jᵘ * t_total rtol = 1e-12
     @test ρθ₁ - ρθ₀ ≈ Jᶿ₀ * t_total rtol = 1e-5
+    @test ρq₁ - ρq₀ ≈ Jᵛᵃᵖ * t_total rtol = 1e-12
 end

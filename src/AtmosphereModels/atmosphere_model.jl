@@ -339,7 +339,7 @@ function AtmosphereModel(grid;
     end
 
     closure_is_vertically_implicit = time_discretization(closure) isa VerticallyImplicitTimeDiscretization
-    deferred_vertical_flux_names = closure_is_vertically_implicit ? (:ρu, :ρv, :ρw, thermodynamic_density_name(formulation)) : ()
+    deferred_vertical_flux_names = closure_is_vertically_implicit ? (:ρu, :ρv, scalar_names...) : ()
 
     # Only pass `dynamics` to time steppers that accept it (Breeze's acoustic and SSP steppers).
     # Oceananigans' built-in time steppers (RungeKutta3, QuasiAdamsBashforth2) do not.

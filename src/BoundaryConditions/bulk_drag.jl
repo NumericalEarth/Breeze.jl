@@ -35,6 +35,11 @@ The drag may be placed on any of the six boundaries of a bounded domain, on eith
 two momentum components tangential to that wall: `ρu` and `ρv` on the bottom and top,
 `ρv` and `ρw` on the west and east, `ρu` and `ρw` on the south and north. The sign above
 is for the bottom; on every wall the drag removes tangential momentum from the domain.
+Under split-explicit dynamics with a vertically-implicit turbulence closure, unfiltered
+vertical bulk drag freezes the transfer velocity `γ⁻ = qᵈ ρˢ Cᴰ |U|` at stage entry and
+damps `u⁺` implicitly in the vertical diffusion solve, so the stage-applied stress is
+`∓γ⁻ u⁺` whereas `getbc` evaluates the stateless instantaneous formula at whatever state
+it receives.
 
 When a [`FilteredSurfaceVelocities`](@ref) is supplied via `filtered_velocities`,
 *every* field entering the formula — the wind speed `|U|`, the velocity `u`, and the

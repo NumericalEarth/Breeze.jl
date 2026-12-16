@@ -22,6 +22,7 @@ using MPI
 MPI.Init()
 
 using Breeze
+using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux, BulkVaporFlux
 using Oceananigans
 using Oceananigans.DistributedComputations: Distributed, Partition, reconstruct_global_field
 using CUDA: CUDA
@@ -138,6 +139,36 @@ momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondit
             serial_data = Array(interior(compared_fields(serial_model)[name]))
             @test !any(isnan, distributed_data)
             @info "$(name) with bottom momentum fluxes: max difference $(maximum(abs, distributed_data .- serial_data))"
+            @test distributed_data ≈ serial_data rtol=rtol
+        end
+    end
+end
+
+# Vertically-implicit closure with spatially varying deferred explicit and bulk vertical boundary fluxes:
+# seam face N + 1 is solved as face 1 on the neighboring rank and exchanged by `fill_horizontal_velocity_halos!`.
+Tˢ_seam(x, y, t) = 302 + 2 * sin(2π * x / Lx) * cos(2π * y / Ly)
+deferred_seam_bcs() = (; ρu  = FieldBoundaryConditions(bottom=BulkDrag(coefficient=5e-3, surface_temperature=Tˢ_seam),
+                                                       top=FluxBoundaryCondition(ρu_flux)),
+                         ρv  = FieldBoundaryConditions(bottom=BulkDrag(coefficient=5e-3, surface_temperature=Tˢ_seam),
+                                                       top=FluxBoundaryCondition(ρv_flux)),
+                         ρE  = FieldBoundaryConditions(bottom=BulkSensibleHeatFlux(coefficient=5e-3, surface_temperature=Tˢ_seam)),
+                         ρqᵗ = FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=5e-3, surface_temperature=Tˢ_seam)))
+
+@testset "Terrain seams with deferred vertical fluxes and TKE closure on Distributed($(partition_name)) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
+    arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
+    closure = TKEBasedTurbulenceClosure()
+    model = terrain_simulation(arch, closure; boundary_conditions=deferred_seam_bcs())
+    serial_model = rank == 0 ? terrain_simulation(CPU(), closure; boundary_conditions=deferred_seam_bcs()) : nothing
+
+    distributed_fields = compared_fields(model)
+    for name in keys(distributed_fields)
+        global_field = reconstruct_global_field(distributed_fields[name])
+
+        if rank == 0
+            distributed_data = Array(interior(global_field))
+            serial_data = Array(interior(compared_fields(serial_model)[name]))
+            @test !any(isnan, distributed_data)
+            @info "$(name) with deferred vertical fluxes: max difference $(maximum(abs, distributed_data .- serial_data))"
             @test distributed_data ≈ serial_data rtol=rtol
         end
     end

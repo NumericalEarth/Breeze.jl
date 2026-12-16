@@ -1,6 +1,8 @@
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans: prognostic_fields, fields
+using Oceananigans.BoundaryConditions: fill_halo_regions!
+using Oceananigans.Models: boundary_condition_args
 using Oceananigans.TimeSteppers:
     AbstractTimeStepper,
     next_time,
@@ -14,6 +16,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, compute_pressu
                                 microphysics_model_update!, field_advection_scheme,
                                 compute_closure_tendencies!,
                                 closure_scalar_index, skip_vertical_diffusion,
+                                continuity_density, continuity_density_is_prognostic,
                                 implicit_advection_density, implicit_advection_velocities,
                                 implicit_step_scheme, implicit_sedimentation_step!,
                                 thermodynamic_density_name
@@ -145,24 +148,42 @@ where ``u^{(0)}`` is stored in the time stepper, ``u^{(m-1)}`` is the current fi
 and ``G`` is the current tendency. The sum is rounded by the time stepper's round-off treatment
 (see [`StochasticRounding`](@ref Breeze.RoundingTreatments.StochasticRounding)).
 """
-ssp_rk3_substep!(model, Δt, α) = @apply_regionally launch_ssp_rk3_substep!(model, Δt, α)
+function ssp_rk3_substep!(model, Δt, α)
+    @apply_regionally launch_explicit_ssp_rk3_substep!(model, Δt, α)
+    isnothing(model.timestepper.implicit_solver) && return nothing
 
-function launch_ssp_rk3_substep!(model, Δt, α)
+    # Horizontal momentum rows reconstruct u and v with `ℑxᶠᵃᵃ(ρ)` and `ℑyᵃᶠᵃ(ρ)`, reading `i - 1`
+    # and `j - 1` halos; refresh a prognostic continuity density outside `@apply_regionally` first.
+    continuity_density_is_prognostic(model.dynamics) &&
+        fill_halo_regions!(continuity_density(model.dynamics), boundary_condition_args(model)...)
+
+    @apply_regionally launch_implicit_ssp_rk3_substep!(model, Δt, α)
+    return nothing
+end
+
+function launch_explicit_ssp_rk3_substep!(model, Δt, α)
     grid = model.grid
     arch = grid.architecture
     U⁰ = model.timestepper.U⁰
     Gⁿ = model.timestepper.Gⁿ
     kernel_Δt = kernel_time_step(arch, grid, Δt)
+    prognostic = prognostic_fields(model)
+    rounding = model.timestepper.rounding
 
+    for (field_number, (u, u⁰, G)) in enumerate(zip(prognostic, U⁰, Gⁿ))
+        key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
+        launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, α, key)
+    end
+
+    return nothing
+end
+
+function launch_implicit_ssp_rk3_substep!(model, Δt, α)
     prognostic = prognostic_fields(model)
     names = keys(prognostic)
     thermodynamic_name = thermodynamic_density_name(model.formulation)
-    rounding = model.timestepper.rounding
 
-    for (field_number, (name, u, u⁰, G)) in enumerate(zip(names, prognostic, U⁰, Gⁿ))
-        key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
-        launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, α, key)
-
+    for (name, u) in zip(names, prognostic)
         # Dynamics-specific prognostics (the compressible dry density, the kinematic driver's
         # density) are advanced explicitly and have no diffusivity to apply; momentum and every
         # scalar take the solve, momentum with `field_index = nothing` (viscosity) and the
@@ -179,7 +200,7 @@ function launch_ssp_rk3_substep!(model, Δt, α)
     # with it, from the state the solves produced, and only then solve the thermodynamic
     # variable, so the moved content takes the same transport and diffusion as the rest of the
     # field (see `implicit_sedimentation_step!`).
-    isnothing(model.timestepper.implicit_solver) || implicit_sedimentation_step!(model, α * Δt, model.velocities)
+    implicit_sedimentation_step!(model, α * Δt, model.velocities)
     implicit_stage_step!(model, thermodynamic_name, prognostic[thermodynamic_name], α * Δt)
 
     return nothing

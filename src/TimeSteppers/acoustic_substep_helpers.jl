@@ -120,6 +120,9 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     # Guarded on the solver rather than on `needs_implicit_solver(advection)`; see the note in
     # ssp_runge_kutta_3.jl for why that predicate would drop the mass-flux weighting.
     if !isnothing(implicit_solver)
+        deferred = deferred_vertical_boundary_fluxes(model.timestepper)
+        apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, names, model.grid, kernel_Δt)
+
         # The explicit tendency advected each species with the full transport velocity —
         # dynamical plus microphysical (terminal) — so the implicit half must split the
         # same combined velocity, or precipitating species lose the withheld fraction of
@@ -129,9 +132,11 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
         implicit_requests = map(map(Val, names)) do name_val
             name = unval(name_val)
             advection = field_advection_scheme(model.advection, name)
+            damping = deferred_field_damping(deferred, name_val)
+            scheme = implicit_step_scheme(advection, nothing, damping...)
             w = implicit_advection_velocities(model.dynamics, velocities, name,
                                               model.microphysics, model.microphysical_fields)
-            return (prognostic[name], closure_scalar_index(model, name), implicit_step_scheme(advection), w)
+            return (prognostic[name], closure_scalar_index(model, name), scheme, w)
         end
 
         @apply_regionally scalar_implicit_steps!(implicit_requests, model.timestepper.substepper, implicit_solver,
@@ -452,12 +457,14 @@ implicit_substep!(model, Δt_stage) =
 
 # Over terrain, `ρw`'s bottom boundary face carries the declarative `NormalFlow` Dirichlet BC
 # `ρw|₁ = slopeₓ·ρu + slopeᵧ·ρv` (`w̃|₁ = 0`), while row 2 (`k = 2`) of `ρw`'s z-Face tridiagonal
-# solve couples `(ρw)₂` to `(ρw)₁` through `dl(1) ≠ 0`. Solving `ρw` concurrently with `(ρu, ρv)`
-# would diffuse `(ρw)₂` toward the pre-drag / pre-diffusion `(ρw)₁⁻` before `update_state!` resets
-# `(ρw)₁` to `slope·ρu⁺`, injecting a spurious `w̃₂` shear oscillation over steep slopes. Solve the
-# `Center`-located fields `(ρu, ρv, ρθ)` first (one 3-field batch, matching `column_solve_batch_size`),
-# refresh momentum halos and `(ρw)₁` outside `@apply_regionally` so MPI seam exchanges participate,
-# and then solve `ρw`.
+# solve couples `(ρw)₂` to `(ρw)₁` through `dl(1) ≠ 0` (row 1 is an identity row, leaving `(ρw)₁`
+# unchanged). Solving `ρw` concurrently with `(ρu, ρv)` would diffuse `(ρw)₂` toward the pre-drag /
+# pre-diffusion `(ρw)₁⁻` before `update_state!` resets `(ρw)₁` to `slope·ρu⁺`, injecting a spurious
+# `w̃₂` shear oscillation over steep slopes. Solve the `Center`-located fields `(ρu, ρv, ρθ)` first
+# (one 3-field batch, matching `column_solve_batch_size`), then call `fill_horizontal_velocity_halos!`
+# outside `@apply_regionally` — which first fills `(ρu, ρv)`'s vertical (`k = 0`) and horizontal
+# (including MPI/panel seam `N + 1`) halos and then fills `ρw`, writing `(ρw)₁` via its bottom
+# `NormalFlow` BC — and finally solve `ρw`.
 function implicit_substep!(model::TerrainCompressibleAcousticModel, Δt_stage)
     implicit_solver = model.timestepper.implicit_solver
     isnothing(implicit_solver) && return nothing
@@ -490,8 +497,7 @@ end
 
 function implicit_vertical_momentum_request(model, w, diffusion_density)
     prognostic = prognostic_fields(model)
-    deferred = deferred_vertical_boundary_fluxes(model.timestepper)
-    ρw_scheme = implicit_step_scheme(model.advection.momentum, diffusion_density, deferred_field_damping(deferred, Val(:ρw))...)
+    ρw_scheme = implicit_step_scheme(model.advection.momentum, diffusion_density)
     return (prognostic.ρw, nothing, ρw_scheme, (; w))
 end
 
@@ -510,9 +516,10 @@ function implicit_center_substep!(model, implicit_solver, Δt_stage)
     diffusion_density = continuity_density(model.dynamics)
     grid = model.grid
     Δt = kernel_time_step(architecture(grid), grid, Δt_stage)
+    θ_name = thermodynamic_density_name(model.formulation)
 
     apply_deferred_vertical_boundary_fluxes!(deferred_vertical_boundary_fluxes(model.timestepper),
-                                             prognostic_fields(model), grid, Δt)
+                                             prognostic_fields(model), (:ρu, :ρv, θ_name), grid, Δt)
     ρu_req, ρv_req, θ_req = implicit_center_requests(model, w, diffusion_density)
     run_implicit_substep_requests!([ρu_req, ρv_req, θ_req], model, implicit_solver, Δt, ρᵈ)
     return nothing
@@ -542,9 +549,10 @@ function implicit_substep!(model, implicit_solver, Δt_stage)
     # The step enters every coefficient of the column sweeps: in the float type of the grid.
     grid = model.grid
     Δt = kernel_time_step(architecture(grid), grid, Δt_stage)
+    θ_name = thermodynamic_density_name(model.formulation)
 
     apply_deferred_vertical_boundary_fluxes!(deferred_vertical_boundary_fluxes(model.timestepper),
-                                             prognostic_fields(model), grid, Δt)
+                                             prognostic_fields(model), (:ρu, :ρv, θ_name), grid, Δt)
 
     ρu_req, ρv_req, θ_req = implicit_center_requests(model, w, diffusion_density)
     ρw_req = implicit_vertical_momentum_request(model, w, diffusion_density)

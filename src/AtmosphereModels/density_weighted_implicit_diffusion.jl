@@ -44,7 +44,7 @@ using Oceananigans.Advection:
     implicit_advection_lower_diagonal,
     implicit_advection_diagonal
 
-using Oceananigans.Grids: Center, Face, ZDirection
+using Oceananigans.Grids: Center, Face, ZDirection, peripheral_node
 using Oceananigans.Operators: Az, Azᶜᶜᶠ, volume, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ
 using Oceananigans.Utils: SumOfArrays
 using Oceananigans.TurbulenceClosures:
@@ -165,24 +165,36 @@ end
     return Δt * V⁻¹ / ρᶜ * (Az⁺ * ρᶠ⁺ * max(wⁱ⁺, 0) - Az⁻ * ρᶠ⁻ * min(wⁱ⁻, 0))
 end
 
-# As with the advection coefficients, `ρ` is interpolated in z only, so these are exact for
-# a horizontally-uniform density (the anelastic reference state) at all three z-Center locations.
-# The batched solver evaluates the off-diagonals only for k = 1 … Nz-1, so the divisions below
-# never reach a halo value of `ρ`; the diagonal's `ρᶠ⁺` at k = Nz+1 does, but it only multiplies
-# a `du` that the peripheral-node mask has already zeroed.
+# Staggered density matching `_compute_velocities!` and the explicit dynamic fluxes (`Jᶜz`, `𝒯_uz`,
+# `𝒯_vz` in src/TurbulenceClosures/TurbulenceClosures.jl), so both the implicit diffusion rows and
+# the implicit boundary damping reconstruct the same specific variable `ϕ / ρ_stag` at each field
+# location. The batched solver evaluates the off-diagonals only for k = 1 … Nz-1, so the divisions
+# below never reach a z-halo value of `ρ`; the diagonal's `ρᶠ⁺` at k = Nz+1 does, but it only
+# multiplies a `du` that the peripheral-node mask has already zeroed. Horizontal interpolations at
+# `i = 1` and `j = 1` read `ρ`'s `i - 1` and `j - 1` halos, which the time steppers fill after
+# advancing a prognostic continuity density (`acoustic_rk3_substep_loop!`, `ssp_rk3_substep!`).
+@inline staggered_density(i, j, k, grid, ::Center, ::Center, ::Center, ρ) = densityᶜᶜᶜ(i, j, k, grid, ρ)
+@inline staggered_density(i, j, k, grid, ::Face,   ::Center, ::Center, ρ) = ℑxᶠᵃᵃ(i, j, k, grid, densityᶜᶜᶜ, ρ)
+@inline staggered_density(i, j, k, grid, ::Center, ::Face,   ::Center, ρ) = ℑyᵃᶠᵃ(i, j, k, grid, densityᶜᶜᶜ, ρ)
+@inline staggered_density(i, j, k, grid, ::Center, ::Center, ::Face,   ρ) = densityᶜᶜᶠ(i, j, k, grid, ρ)
+@inline staggered_density(i, j, k, grid, ::Face,   ::Center, ::Face,   ρ) = ℑxᶠᵃᵃ(i, j, k, grid, densityᶜᶜᶠ, ρ)
+@inline staggered_density(i, j, k, grid, ::Center, ::Face,   ::Face,   ρ) = ℑyᵃᶠᵃ(i, j, k, grid, densityᶜᶜᶠ, ρ)
+
 @inline function density_weighted_ivd_upper_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz::Center, Δt, clk, fields, ρ)
     du = _ivd_upper_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
-    ρᶠ = densityᶜᶜᶠ(i, j, k+1, grid, ρ)   # where κₖ₊₁ weights the flux
-    ρᶜ = densityᶜᶜᶜ(i, j, k+1, grid, ρ)   # where qₖ₊₁ is reconstructed as cₖ₊₁ = qₖ₊₁/ρᶜₖ₊₁
-    return du * ρᶠ / ρᶜ
+    ρᶠ = staggered_density(i, j, k+1, grid, ℓx, ℓy, Face(),   ρ)   # where κₖ₊₁ / νₖ₊₁ weights the flux
+    ρᶜ = staggered_density(i, j, k+1, grid, ℓx, ℓy, Center(), ρ)   # where qₖ₊₁ is reconstructed as cₖ₊₁ = qₖ₊₁/ρᶜₖ₊₁
+    ratio = ifelse(ρᶜ == 0, zero(ρᶠ / one(ρᶜ)), ρᶠ / ρᶜ)
+    return du * ratio
 end
 
 # `k′ = k - 1` (LinearAlgebra.Tridiagonal convention): the coefficient of `q(k′)` in row `k′ + 1`.
 @inline function density_weighted_ivd_lower_diagonal(i, j, k′, grid, clo, K, id, ℓx, ℓy, ℓz::Center, Δt, clk, fields, ρ)
     dl = _ivd_lower_diagonal(i, j, k′, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
-    ρᶠ = densityᶜᶜᶠ(i, j, k′+1, grid, ρ)
-    ρᶜ = densityᶜᶜᶜ(i, j, k′,   grid, ρ)
-    return dl * ρᶠ / ρᶜ
+    ρᶠ = staggered_density(i, j, k′+1, grid, ℓx, ℓy, Face(),   ρ)
+    ρᶜ = staggered_density(i, j, k′,   grid, ℓx, ℓy, Center(), ρ)
+    ratio = ifelse(ρᶜ == 0, zero(ρᶠ / one(ρᶜ)), ρᶠ / ρᶜ)
+    return dl * ratio
 end
 
 @inline function density_weighted_ivd_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz::Center, Δt, clk, fields, ρ)
@@ -190,14 +202,16 @@ end
     dl  = _ivd_lower_diagonal(i, j, k-1, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
     lin = _implicit_linear_coefficient(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
 
-    ρᶜ  = densityᶜᶜᶜ(i, j, k,   grid, ρ)
-    ρᶠ⁺ = densityᶜᶜᶠ(i, j, k+1, grid, ρ)
-    ρᶠ⁻ = densityᶜᶜᶠ(i, j, k,   grid, ρ)
+    ρᶜ  = staggered_density(i, j, k,   grid, ℓx, ℓy, Center(), ρ)
+    ρᶠ⁺ = staggered_density(i, j, k+1, grid, ℓx, ℓy, Face(),   ρ)
+    ρᶠ⁻ = staggered_density(i, j, k,   grid, ℓx, ℓy, Face(),   ρ)
 
     # Both off-diagonal fluxes act on qₖ here, so both divide by ρᶜₖ — not by the neighbors'
     # ρᶜ, which is why this is not `1 - du - dl`. A linear coefficient damps q and c at the
     # same rate, so it is unweighted.
-    return one(grid) - Δt * lin - (du * ρᶠ⁺ + dl * ρᶠ⁻) / ρᶜ
+    num = du * ρᶠ⁺ + dl * ρᶠ⁻
+    off = ifelse(ρᶜ == 0, zero(num / one(ρᶜ)), num / ρᶜ)
+    return one(grid) - Δt * lin - off
 end
 
 #####
@@ -232,8 +246,12 @@ end
     ρᶜ⁺ = densityᶜᶜᶜ(i, j, k,   grid, ρ)
     ρᶜ⁻ = densityᶜᶜᶜ(i, j, k-1, grid, ρ)
 
-    # Both stresses act on qₖ here, so both divide by this row's ρᶠₖ — not by the neighbors'.
-    return one(grid) - Δt * lin - (du * ρᶜ⁺ + dl * ρᶜ⁻) / ρᶠ
+    # Boundary and immersed faces carry Dirichlet / NormalFlow values, so mask them to exact
+    # identity rows (`b = 1`, with `c = 0` from `ivd_upper_diagonal`) and guard `ρᶠ = 0`.
+    active = !peripheral_node(i, j, k, grid, ℓx, ℓy, ℓz)
+    num = du * ρᶜ⁺ + dl * ρᶜ⁻
+    off = ifelse(ρᶠ == 0, zero(num / one(ρᶠ)), num / ρᶠ)
+    return one(grid) - (Δt * lin + off) * active
 end
 
 #####
@@ -264,16 +282,9 @@ end
     return dl_diff + dl_adv
 end
 
-# Staggered continuity density matching `_compute_velocities!`, so the implicit boundary damping
-# term `Γ / ρ_stag` reconstructs the same near-wall specific variable `ϕ / ρ_stag` at each stagger.
-@inline staggered_density(i, j, k, grid, ::Center, ::Center, ::Center, ρ) = densityᶜᶜᶜ(i, j, k, grid, ρ)
-@inline staggered_density(i, j, k, grid, ::Face,   ::Center, ::Center, ρ) = ℑxᶠᵃᵃ(i, j, k, grid, densityᶜᶜᶜ, ρ)
-@inline staggered_density(i, j, k, grid, ::Center, ::Face,   ::Center, ρ) = ℑyᵃᶠᵃ(i, j, k, grid, densityᶜᶜᶜ, ρ)
-@inline staggered_density(i, j, k, grid, ::Center, ::Center, ::Face,   ρ) = densityᶜᶜᶠ(i, j, k, grid, ρ)
+@inline deferred_side_damping(i, j, k, k_target, grid, ℓx, ℓy, ℓz::Center, Δt, ::Nothing, ρ_diff) = zero(Δt * one(grid))
 
-@inline deferred_side_damping(i, j, k, k_target, grid, ℓx, ℓy, ℓz, Δt, ::Nothing, ρ_diff) = zero(Δt * one(grid))
-
-@inline function deferred_side_damping(i, j, k, k_target, grid, ℓx, ℓy, ℓz, Δt, damping, ρ_diff)
+@inline function deferred_side_damping(i, j, k, k_target, grid, ℓx, ℓy, ℓz::Center, Δt, damping, ρ_diff)
     k == k_target || return zero(Δt * one(grid))
     Γ = @inbounds damping[i, j, 1]
     ρ_stag = staggered_density(i, j, k, grid, ℓx, ℓy, ℓz, ρ_diff)
@@ -281,9 +292,10 @@ end
     return ifelse(ρ_stag == 0, zero(d), d)
 end
 
-@inline deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, ::Nothing, ::Nothing, ρ_diff) = zero(Δt * one(grid))
+@inline deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz,         Δt, ::Nothing, ::Nothing, ρ_diff) = zero(Δt * one(grid))
+@inline deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz::Center, Δt, ::Nothing, ::Nothing, ρ_diff) = zero(Δt * one(grid))
 
-@inline function deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, bottom_damping, top_damping, ρ_diff)
+@inline function deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz::Center, Δt, bottom_damping, top_damping, ρ_diff)
     d_bottom = deferred_side_damping(i, j, k, 1,       grid, ℓx, ℓy, ℓz, Δt, bottom_damping, ρ_diff)
     d_top    = deferred_side_damping(i, j, k, grid.Nz, grid, ℓx, ℓy, ℓz, Δt, top_damping,    ρ_diff)
     return d_bottom + d_top

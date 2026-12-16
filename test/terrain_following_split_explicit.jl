@@ -1,8 +1,9 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: dynamics_mass_fractionᶜᶜᶠ, transport_velocities, thermodynamic_density
-using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux
+using Breeze.AtmosphereModels: compute_velocities!, continuity_density, dynamics_mass_fractionᶜᶜᶠ,
+                               fill_horizontal_velocity_halos!, transport_velocities, thermodynamic_density
+using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux, BulkVaporFlux
 
 using CUDA: @allowscalar
 
@@ -16,8 +17,11 @@ using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: xnode, znode
 using Oceananigans.Operators: ∂zᶜᶜᶠ, ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ,
                               ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
+using Oceananigans.Models: boundary_condition_args
 using Oceananigans.TimeSteppers: update_state!, compute_flux_bc_tendencies!
-using Breeze.TimeSteppers: implicit_substep!
+using Breeze.TimeSteppers: implicit_substep!, implicit_center_requests,
+                           implicit_vertical_momentum_request, implicit_vertical_momentum_substep!,
+                           run_implicit_substep_requests!, advecting_state
 using Breeze.Thermodynamics: dry_air_gas_constant
 using Test
 
@@ -721,10 +725,12 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
         closure = TKEBasedTurbulenceClosure()
         drag = BulkDrag(coefficient = 5e-3, gustiness = 0.5, surface_temperature = 300.0)
         heat = BulkSensibleHeatFlux(coefficient = 5e-3, gustiness = 0.5, surface_temperature = 310.0)
-        boundary_conditions = (; ρu = FieldBoundaryConditions(bottom = drag),
-                                 ρE = FieldBoundaryConditions(bottom = heat))
+        vapor = BulkVaporFlux(coefficient = 5e-3, gustiness = 0.5, surface_temperature = 310.0)
+        boundary_conditions = (; ρu  = FieldBoundaryConditions(bottom = drag),
+                                 ρE  = FieldBoundaryConditions(bottom = heat),
+                                 ρqᵗ = FieldBoundaryConditions(bottom = vapor))
         model = AtmosphereModel(grid; dynamics, closure, momentum_advection, boundary_conditions)
-        set!(model; θ = (x, z) -> θᵣ(z), u = 0, ρ = HydrostaticallyBalancedDensity(), ρe = 0.5)
+        set!(model; θ = (x, z) -> θᵣ(z), u = 0, qᵗ = 0.004, ρ = HydrostaticallyBalancedDensity(), ρe = 0.5)
 
         Δt = 18.0
         for _ in 1:20
@@ -747,7 +753,7 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
         @test all(x -> isapprox(x, 0; atol = 1e-11), w̃_host[:, 1, 1])
     end
 
-    @testset "Terrain implicit_substep! refreshes bottom ρw before diffusing vertical momentum" begin
+    @testset "Terrain implicit_substep! staggered density and bottom ρw kinematic ordering" begin
         Nx, Nz = 16, 6
         Lx = 32e3
         z_faces = TerrainFollowingVerticalDiscretization([0.0, 5.0, 15.0, 50.0, 200.0, 1000.0, 6000.0];
@@ -758,28 +764,73 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
 
         θᵣ(z) = 300 * exp(1e-5 * z)
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = θᵣ)
-        # Strong vertical viscosity (Δt ν / Δz₁² >> 10⁴) and stiff drag (Cᴰ Ũ Δt / Δz₁ ≈ 10)
-        # expose any mismatch between (ρw)₁ during ρw's tridiagonal solve and post-drag (ρu)₁⁺.
-        closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν = 5e3, κ = 5e3)
-        drag = BulkDrag(coefficient = 0.05, gustiness = 1.0, surface_temperature = 300.0)
-        boundary_conditions = (; ρu = FieldBoundaryConditions(bottom = drag))
-        model = AtmosphereModel(grid; dynamics, closure, boundary_conditions)
-
         grid_cpu = Oceananigans.Architectures.on_architecture(CPU(), grid)
         U₀ = 10.0
         w_init = [U₀ * terrain_slope_x_ccf(i, 1, k, grid_cpu) for i in 1:Nx, j in 1:1, k in 1:(Nz + 1)]
+
+        # 1. Staggered density consistency across all horizontal columns (including edge column i = 1,
+        #    reading ρᵈ halo i = 0): without surface drag, a uniform wind u ≡ U₀ (ρu = U₀ ℑxᶠᵃᵃ(ρᵈ))
+        #    is an exact eigenstate of implicit vertical viscosity over steep terrain.
+        free_slip_closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν = 200.0, κ = 200.0)
+        free_slip_model = AtmosphereModel(grid; dynamics, closure = free_slip_closure)
+        set!(free_slip_model; θ = (x, z) -> θᵣ(z), u = U₀, w = w_init, ρ = HydrostaticallyBalancedDensity())
+        update_state!(free_slip_model)
+        implicit_substep!(free_slip_model, 20.0)
+        compute_velocities!(free_slip_model)
+        u_free_slip = Array(interior(free_slip_model.velocities.u))
+        @test maximum(abs, u_free_slip .- U₀) < 1e-11
+
+        # 2. Terrain kinematic ordering & row-1 invariance: moderate viscosity (L_diff = √(ν Δt) = 20 m)
+        #    and stiff drag (Cᴰ = 0.2, Δt = 20 s) drop u₁ from 10 m/s to ~2 m/s while strongly coupling
+        #    (ρw)₂ to (ρw)₁ (ν Δt / Δz₁² = 16). Compare terrain-ordered `implicit_substep!` against a
+        #    simultaneous `[ρu, ρv, ρw, ρθ]` solve that diffuses (ρw)₂ toward stale pre-drag (ρw)₁⁻.
+        closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν = 20.0, κ = 20.0)
+        drag = BulkDrag(coefficient = 0.2, gustiness = 1.0, surface_temperature = 300.0)
+        boundary_conditions = (; ρu = FieldBoundaryConditions(bottom = drag))
+
+        model = AtmosphereModel(grid; dynamics, closure, boundary_conditions)
+        unordered = AtmosphereModel(grid; dynamics, closure, boundary_conditions)
+        for m in (model, unordered)
+            set!(m; θ = (x, z) -> θᵣ(z), u = U₀, w = w_init, ρ = HydrostaticallyBalancedDensity())
+            update_state!(m)
+            compute_flux_bc_tendencies!(m)
+        end
+
+        Δt_sub = 20.0
+        implicit_substep!(model, Δt_sub)
+
+        # Immediately after `implicit_substep!` (without calling `update_state!` or `fill_halo_regions!`),
+        # `(ρw)₁` already matches post-drag `ρu⁺`, and solving `ρw` again leaves row 1 bit-for-bit unchanged.
+        ρw₁_after_substep = copy(Array(interior(model.momentum.ρw))[:, 1, 1])
+        Oceananigans.Utils.@apply_regionally implicit_vertical_momentum_substep!(model, model.timestepper.implicit_solver, Δt_sub)
+        @test Array(interior(model.momentum.ρw))[:, 1, 1] == ρw₁_after_substep
+
+        # Reset `model` and run one clean `implicit_substep!` vs the unordered single-batch solve on `unordered`.
         set!(model; θ = (x, z) -> θᵣ(z), u = U₀, w = w_init, ρ = HydrostaticallyBalancedDensity())
         update_state!(model)
         compute_flux_bc_tendencies!(model)
-        implicit_substep!(model, 10.0)
+        implicit_substep!(model, Δt_sub)
 
-        # Immediately after implicit_substep! (without calling fill_halo_regions!), (ρw)₁ must
-        # already match the post-drag (ρu)₁⁺ and (ρw)₂ must have diffused toward that post-drag
-        # boundary value rather than the pre-drag U₀·slopeₓ.
+        w_adv, ρᵈ_adv = advecting_state(unordered)
+        ρᵈ_live = continuity_density(unordered.dynamics)
+        ρu_req, ρv_req, θ_req = implicit_center_requests(unordered, w_adv, ρᵈ_live)
+        ρw_req = implicit_vertical_momentum_request(unordered, w_adv, ρᵈ_live)
+        Oceananigans.Utils.@apply_regionally run_implicit_substep_requests!([ρu_req, ρv_req, ρw_req, θ_req], unordered,
+                                                                            unordered.timestepper.implicit_solver, Δt_sub, ρᵈ_adv)
+        fill_horizontal_velocity_halos!(unordered.momentum, boundary_condition_args(unordered)...)
+
         compute_contravariant_velocity!(model)
-        w̃_host = Array(interior(model.dynamics.contravariant_vertical_velocity))
-        @test all(x -> isapprox(x, 0; atol = 1e-11), w̃_host[:, 1, 1])
-        @test maximum(abs, w̃_host[:, 1, 2]) < 0.05
+        compute_contravariant_velocity!(unordered)
+        compute_velocities!(model)
+        u₁_after = Array(interior(model.velocities.u))[:, 1, 1]
+        @test maximum(u₁_after) < 4.0 # drag strongly decelerated the bottom layer
+
+        w̃_ordered = Array(interior(model.dynamics.contravariant_vertical_velocity))
+        w̃_unordered = Array(interior(unordered.dynamics.contravariant_vertical_velocity))
+        @test all(x -> isapprox(x, 0; atol = 1e-11), w̃_ordered[:, 1, 1])
+        @test maximum(abs, w̃_ordered[:, 1, 2]) < 0.25
+        @test maximum(abs, w̃_unordered[:, 1, 2]) > 0.75
+        @test maximum(abs, w̃_ordered[:, 1, 2]) < 0.35 * maximum(abs, w̃_unordered[:, 1, 2])
     end
 
 end

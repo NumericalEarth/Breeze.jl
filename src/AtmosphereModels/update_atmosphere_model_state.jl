@@ -1,6 +1,6 @@
 using ..Thermodynamics: Thermodynamics, mixture_gas_constant
 
-using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
+using Oceananigans: Center, Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
 using Oceananigans.Advection: update_advection!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
                                        update_boundary_conditions!, _compute_z_bcs!, NotFluxBC,
@@ -659,7 +659,7 @@ has_side_deferred_damping(field::Field, side::Symbol) =
 has_side_deferred_damping(field::MultiRegionField, side::Symbol) =
     any(construct_regionally(has_side_deferred_damping, field, side).regional_objects)
 
-function field_vertical_boundary_flux_storage(grid, field::Field{LX, LY}) where {LX, LY}
+function field_vertical_boundary_flux_storage(grid, field::Field{LX, LY, Center}) where {LX, LY}
     bottom_explicit = has_side_deferred_explicit(field, :bottom) ? Field{LX, LY, Nothing}(grid) : nothing
     top_explicit    = has_side_deferred_explicit(field, :top)    ? Field{LX, LY, Nothing}(grid) : nothing
     bottom_damping  = has_side_deferred_damping(field, :bottom)  ? Field{LX, LY, Nothing}(grid) : nothing
@@ -681,9 +681,13 @@ deferred_vertical_boundary_fluxes(timestepper) = nothing
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Apply boundary conditions by adding flux divergences to the right-hand-side.
-When the time stepper carries deferred vertical boundary fluxes (for variables whose
-interior vertical diffusion is solved implicitly after the acoustic loop), evaluate their
-stage-entry `bottom` and `top` flux tendencies into the 2D cache instead of `Gⁿ`.
+When the time stepper carries deferred vertical boundary fluxes (for `z`-`Center`
+variables whose interior vertical diffusion is solved implicitly after the acoustic loop),
+evaluate their stage-entry `bottom` and `top` flux decomposition into the 2D cache instead
+of `Gⁿ`. Unfiltered bulk fluxes freeze their transfer velocity `γ⁻` and wall value `ψˢ⁻` at
+stage entry and damp the near-wall variable implicitly during the tridiagonal solve, so the
+stage-applied flux is `±γ⁻(ψ⁺ - ψˢ⁻)` while `getbc` remains the stateless instantaneous
+evaluation `±γ(ψ - ψˢ)` at whatever state it is given.
 """
 TimeSteppers.compute_flux_bc_tendencies!(model::AtmosphereModel) =
     @apply_regionally launch_compute_flux_bc_tendencies!(model)
@@ -778,17 +782,26 @@ end
     return - J_e * metric, γ * metric
 end
 
-# Called inside `@apply_regionally`-wrapped `implicit_substep!`, so launch directly without nesting `@apply_regionally`.
+# Called inside `@apply_regionally`-wrapped `scalar_substep!` and `implicit_substep!`, so launch
+# directly without nesting `@apply_regionally`. `target_names` restricts application to the subset
+# of prognostics solved in that substep (scalars vs. acoustic `z`-`Center` prognostics).
 apply_deferred_vertical_boundary_fluxes!(::Nothing, prognostic, grid, Δt) = nothing
+apply_deferred_vertical_boundary_fluxes!(::Nothing, prognostic, target_names::Tuple, grid, Δt) = nothing
 
-function apply_deferred_vertical_boundary_fluxes!(deferred::NamedTuple{names}, prognostic, grid, Δt) where names
+apply_deferred_vertical_boundary_fluxes!(deferred::NamedTuple{names}, prognostic, grid, Δt) where names =
+    apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, names, grid, Δt)
+
+function apply_deferred_vertical_boundary_fluxes!(deferred::NamedTuple{deferred_names}, prognostic,
+                                                  target_names::Tuple, grid, Δt) where deferred_names
     arch = architecture(grid)
-    foreach_name(names) do name_val
+    foreach_name(target_names) do name_val
         name = unval(name_val)
-        deferred_field = getproperty(deferred, name)
-        ϕ = getproperty(prognostic, name)
-        apply_bottom_boundary_flux!(deferred_field.bottom_explicit, arch, grid, ϕ, Δt)
-        apply_top_boundary_flux!(deferred_field.top_explicit, arch, grid, ϕ, Δt)
+        if name in deferred_names
+            deferred_field = getfield(deferred, name)
+            ϕ = getfield(prognostic, name)
+            apply_bottom_boundary_flux!(deferred_field.bottom_explicit, arch, grid, ϕ, Δt)
+            apply_top_boundary_flux!(deferred_field.top_explicit, arch, grid, ϕ, Δt)
+        end
     end
     return nothing
 end

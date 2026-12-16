@@ -57,7 +57,11 @@ is for the bottom; on every wall the flux carries heat *into* the domain when th
 warmer than the adjacent air.
 
 The `formulation` is set automatically during model construction based on the
-thermodynamic formulation.
+thermodynamic formulation. Under split-explicit dynamics with a vertically-implicit
+turbulence closure, unfiltered vertical bulk fluxes freeze the transfer velocity
+`γ⁻ = qᵈ ρˢ Cᵀ |U|` and wall value `ϕˢ⁻` at stage entry and damp `ϕ⁺` implicitly in the
+vertical diffusion solve, so the stage-applied flux is `∓γ⁻ (ϕ⁺ - ϕˢ⁻)` whereas `getbc`
+evaluates the stateless instantaneous formula at whatever state it receives.
 
 # Keyword Arguments
 
@@ -234,7 +238,11 @@ and the near-wall humidity are seen at the same times, as for [`BulkSensibleHeat
 
 The flux may be placed on any of the six boundaries of a bounded domain. The sign above is
 for the bottom; on every wall the flux carries vapor *into* the domain when the wall is
-moister than the adjacent air.
+moister than the adjacent air. Under split-explicit dynamics with a vertically-implicit
+turbulence closure, unfiltered vertical bulk vapor fluxes freeze the transfer velocity
+`γ⁻ = ρˢ Cᵛ |U| β` and wall humidity `qᵛˢ⁻` at stage entry and damp `qᵛ⁺` implicitly in
+the scalar vertical diffusion solve, matching [`BulkSensibleHeatFluxFunction`](@ref),
+whereas `getbc` evaluates the stateless instantaneous formula at whatever state it receives.
 
 # Keyword Arguments
 
@@ -294,9 +302,8 @@ function Base.summary(bf::BulkVaporFluxFunction)
     return summary_str
 end
 
-# getbc for BulkVaporFluxFunction
-@inline function OceananigansBC.getbc(bf::BulkVaporFluxFunction, ℓ::Integer, m::Integer,
-                                      grid::AbstractGrid, clock, model_fields, dynamics_fields)
+@inline function bulk_vapor_transfer_velocity(bf::BulkVaporFluxFunction, ℓ::Integer, m::Integer,
+                                              grid::AbstractGrid, clock, model_fields, dynamics_fields)
     fields = surface_layer_state(model_fields, dynamics_fields)
     side = bf.side
     i, j, k = near_wall_indices(ℓ, m, grid, side)
@@ -306,8 +313,6 @@ end
     ρˢ = surface_density(pˢ, Tˢ, constants)
     qᵛˢ = wall_specific_humidity(ℓ, m, grid, side, bf, Tˢ, clock, pˢ)
 
-    Δq = bulk_vapor_difference(i, j, k, fields, bf.filtered_scalar, qᵛˢ)
-
     U² = wall_wind_speed²(i, j, k, grid, side, nothing, fields, bf.filtered_velocities)
     Uᵍ² = gustiness_squared(i, j, k, grid, bf.gustiness, fields)
     Ũ = sqrt(U² + Uᵍ²)
@@ -315,10 +320,18 @@ end
     Cᵛ = bulk_coefficient(i, j, k, grid, side, bf.coefficient, fields, Tˢ, bf.filtered_velocities, pˢ, Uᵍ²)
 
     # Over the wet fraction β of the wall the air in contact with it holds qᵛˢ = ℋˢ qᵛ⁺(Tˢ), and
-    # over the dry fraction the humidity of the air itself, so that qᵛ - qˢ = β (qᵛ - qᵛˢ)
+    # over the dry fraction the humidity of the air itself, so that qᵛ - qˢ = β (qᵛ - qᵛˢ).
     # The vapor density ρqᵛ is per unit total mass (qᵛ = ρqᵛ / ρ), so no dry-air weighting applies.
-    β = bf.moisture_availability
-    return outward_flux_sign(side) * ρˢ * Cᵛ * Ũ * β * Δq
+    γ = ρˢ * Cᵛ * Ũ * bf.moisture_availability
+    return γ, qᵛˢ, fields, i, j, k
+end
+
+# getbc for BulkVaporFluxFunction
+@inline function OceananigansBC.getbc(bf::BulkVaporFluxFunction, ℓ::Integer, m::Integer,
+                                      grid::AbstractGrid, clock, model_fields, dynamics_fields)
+    γ, qᵛˢ, fields, i, j, k = bulk_vapor_transfer_velocity(bf, ℓ, m, grid, clock, model_fields, dynamics_fields)
+    Δq = bulk_vapor_difference(i, j, k, fields, bf.filtered_scalar, qᵛˢ)
+    return outward_flux_sign(bf.side) * γ * Δq
 end
 
 # Specific humidity of the air in contact with the wet part of the wall, qˢ = ℋˢ qᵛ⁺(Tˢ, ρˢ)
@@ -340,6 +353,24 @@ end
 @inline bulk_vapor_difference(i, j, k, fields, fs::FilteredSurfaceScalar, qᵛˢ) = @inbounds fs.field[i, j, 1]
 
 const BulkVaporFluxBoundaryCondition = BoundaryCondition{<:Flux, <:BulkVaporFluxFunction}
+
+const UnfilteredExplicitBulkVaporBC =
+    BoundaryCondition{<:Flux{<:ExplicitTimeDiscretization}, <:BulkVaporFluxFunction{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, Nothing, Nothing}}
+
+AtmosphereModels.has_deferred_implicit_damping(::UnfilteredExplicitBulkVaporBC) = true
+
+@inline function AtmosphereModels.deferred_boundary_flux_split(bc::UnfilteredExplicitBulkVaporBC, side, i, j, k,
+                                                               grid, c, clock, model_fields, dynamics_fields)
+    bf = bc.condition
+    γ, qᵛˢ, fields, iw, jw, kw = bulk_vapor_transfer_velocity(bf, i, j, grid, clock, model_fields, dynamics_fields)
+    # `c` is the prognostic moisture density solved implicitly (`ρqᵛ`, or `ρqᵉ = ρ (qᵛ + qᶜ)` under
+    # saturation adjustment). Offset `qᵛˢ` by any stage-entry condensate `qᶜ = c/ρ - qᵛ` so that
+    # `c⁺/ρ - qᵉˢ = qᵛ⁺ - qᵛˢ` holds both subsaturated (`qᶜ = 0`) and in surface fog (`qᶜ > 0`).
+    ρ = @inbounds fields.ρ[iw, jw, kw]
+    qᶜ = @inbounds ifelse(ρ == 0, zero(qᵛˢ), c[iw, jw, kw] / ρ - fields.qᵛ[iw, jw, kw])
+    qᵉˢ = qᵛˢ + max(0, qᶜ)
+    return -outward_flux_sign(bf.side) * γ * qᵉˢ, γ
+end
 
 #####
 ##### Convenient constructors
