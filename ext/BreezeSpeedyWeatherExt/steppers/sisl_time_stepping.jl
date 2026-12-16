@@ -415,6 +415,27 @@ end
 _interleave(a, b) = foldl((acc, (x, y)) -> (acc..., x, y), zip(a, b); init = ())
 _interleave3(a, b, c) = foldl((acc, (x, y, z)) -> (acc..., x, y, z), zip(a, b, c); init = ())
 _second(a, b) = b
+# f = ((x + c₁ L) + 2h n) − h n⁻ for every group of five arrays (the departure-point part; the expression and its order are those of
+# `departure_value!`'s broadcast), one launch per group of equal length
+@inline _deps!(i, c₁, h) = nothing
+@inline function _deps!(i, c₁, h, f, x, L, n, n⁻, rest...)
+    @inbounds f[i] = ((x[i] + c₁ * L[i]) + (2h) * n[i]) - h * n⁻[i]
+    _deps!(i, c₁, h, rest...)
+end
+@kernel function _departure_value!(c₁, h, args)
+    i = @index(Global, Linear)
+    _deps!(i, c₁, h, args...)
+end
+_interleave5(a, b, c, d, e) = foldl((acc, t) -> (acc..., t...), zip(a, b, c, d, e); init = ())
+function sisl_departure_value!(fs, xs, Ls, ns, n⁻s, c₁, h)
+    for n in unique(length.(fs))
+        k = findall(f -> length(f) == n, collect(fs))
+        _departure_value!(get_backend(fs[first(k)]), 256)(c₁, h, _interleave5(Tuple(fs[j] for j in k), Tuple(xs[j] for j in k), Tuple(Ls[j] for j in k),
+                                                                          Tuple(ns[j] for j in k), Tuple(n⁻s[j] for j in k)); ndrange = n)
+    end
+    return nothing
+end
+sisl_zero!(fields) = (ps = Tuple(parent(f) for f in fields); sisl_pair_update!(_zero_pair, ps, ps); nothing)   # fill!(·, 0), one launch per shape
 function sisl_pair_update!(op, ds, ss)
     isempty(ds) && return nothing
     for n in unique(length.(ds))
@@ -1026,7 +1047,7 @@ The linear gravity-wave tendency L e of the deviation `e` from the uniform refer
 image in P is −λ δ̂). `Lx` is zeroed first.
 """
 function linear_tendency!(Lx, e, fast, op, model, ρχ_name, F = 1, m = nothing, θ_ref = nothing)
-    for f in Lx; fill!(parent(f), 0); end
+    sisl_zero!(Lx)
     modal_pass!(Lx, e, fast, op, model, ρχ_name)                  # operator/modal_passes.jl
     from_operator_units!(Lx, model, ρχ_name, F, m, θ_ref)
     return Lx
@@ -1316,13 +1337,14 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
 
     # the departure-point part: x + (1 − β)Δt L x + ½Δt (2Nⁿ − Nⁿ⁻¹)
     departure_value!(f, x, L, n, n⁻) = (parent(f) .= parent(x) .+ c₁ .* parent(L) .+ 2h .* parent(n) .- h .* parent(n⁻); f)
-    departure_value!(prognostic.u, xⁿ.u, Lx.u, N.u, N⁻.u); departure_value!(prognostic.v, xⁿ.v, Lx.v, N.v, N⁻.v)
+    sisl_departure_value!((parent(prognostic.u), parent(prognostic.v)), (parent(xⁿ.u), parent(xⁿ.v)), (parent(Lx.u), parent(Lx.v)), (parent(N.u), parent(N.v)),
+                          (parent(N⁻.u), parent(N⁻.v)), c₁, h)   # u and v in one launch
     sisl_interpolate_velocity!(prognostic.u, prognostic.v, buffers, geometry, ts.interpolation, ΩEarth, Δt)
     sisl_mark!(model, "2 departure points + velocity interpolation")
     SISL_TOPTRACE[] > 0 && (SISL_TOPTRACE_MODEL[] = model)   # (a diagnostic: otherwise the last model would stay referenced)
     sisl_debug("start", prognostic)
     sisl_debug("velocity", prognostic)
-    parent(prognostic.u) .+= h .* parent(N.u); parent(prognostic.v) .+= h .* parent(N.v)
+    sisl_pair_update!(_AddScaled(h), (parent(prognostic.u), parent(prognostic.v)), (parent(N.u), parent(N.v)))   # u, v += h N
 
     if model.clock.iteration == SISL_DEBUG_WATER_FROM[]
         for n in scalar_names
@@ -1428,7 +1450,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     deviation_from_reference!(e, prognostic, fast, ρχ_ref, ρχ_name, F, pᵗ)
     isnothing(rpred) || (columns(prognostic[ρχ_name]) ./= rpred)
     if SISL_SEMI_IMPLICIT[]
-        for f in Lx; fill!(parent(f), 0); end
+        sisl_zero!(Lx)
         sisl_semi_implicit_correction!(Lx, e, fast, op, model, Δt, β, ρχ_name)
         from_operator_units!(Lx, model, ρχ_name, F, m, θ_ref)
         if SISL_LOG_PS[]       # s* + δs → pˢ, the other fields additively
