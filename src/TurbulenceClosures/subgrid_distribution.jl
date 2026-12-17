@@ -173,6 +173,9 @@ struct SubgridCloudFields{BF, M, C, P}
     presolve :: P # every closure scalar just before its implicit solve (the stage energy budget), or `nothing`
 end
 
+@regional SubgridCloudFields
+restart_field_container(::SubgridCloudFields) = true
+
 Adapt.adapt_structure(to, f::SubgridCloudFields) =
     SubgridCloudFields(f.energetics, adapt(to, f.moments), adapt(to, f.cloud),
                        adapt(to, f.presolve))
@@ -683,7 +686,8 @@ function with_parameters(closure::TKEBasedTurbulenceClosure{TD}; kw...) where TD
     mixing_length, stability_functions, static_stability, shear, subgrid_distribution = components
 
     return TKEBasedTurbulenceClosure{TD}(mixing_length, stability_functions, static_stability,
-                                         closure.minimum_tke, shear,
+                                         closure.maximum_viscosity, closure.maximum_tracer_diffusivity,
+                                         closure.maximum_tke_diffusivity, closure.minimum_tke, shear,
                                          closure.negative_tke_damping_time_scale, subgrid_distribution)
 end
 
