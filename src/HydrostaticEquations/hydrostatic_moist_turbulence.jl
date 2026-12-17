@@ -1031,7 +1031,7 @@ end
 @inline function released_buoyancy_productionᶜᶜᶠ(i, j, k, grid, Kᶜ, N², Δhᶠ, Δt)
     B = buoyancy_productionᶜᶜᶠ(i, j, k, grid, Kᶜ, N²)
     D = @inbounds Δt * Kᶜ[i, j, k] / Δhᶠ[i, j, k]^2
-    return ifelse(B > 0, B / (1 + 2 * D), B)
+    return B # EXPERIMENT (climate comparison only): the buoyancy flux of the initial state, not bounded by what the step can release
 end
 
 @kernel function _step_turbulent_kinetic_energy!(ρe, e, μ′, γ, heating, ledger, grid, ρᵗ⁺, ρᵗ, Cᵉ, Cᵘ, Lᵉ, Kᶜ, N², Δhᶠ,
