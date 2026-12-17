@@ -66,7 +66,8 @@ jobs:
   test:
     needs: check-files
     if: ${{ needs.check-files.outputs.files == 'true' }}
-    # The CPU jobs each run one group of test files (`test/test_groups.jl`); the GPU jobs run all of them.
+    # The CPU jobs each run one group of test files (`test/test_groups.jl`), the distributed tests in a
+    # job of their own; the GPU jobs run all the files.
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - check-bounds ${{ matrix.check-bounds }} - ${{ github.event_name }}${{ matrix.group != 'all' && format(' - group {0}', matrix.group) || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -98,6 +99,12 @@ jobs:
           - version: "min"
             os: windows-latest
         include:
+          # The distributed tests, on the CPU: `test-distributed-gpu` below runs them on GPUs.
+          - version: "1.13.2"
+            os: ubuntu-latest
+            arch: "default"
+            check-bounds: "yes"
+            group: "distributed"
           # `--check-bounds=auto` is necessary for testing Reactant workloads
           # until https://github.com/EnzymeAD/Reactant.jl/issues/2347 is fixed.
           - version: "1.13.2"
@@ -286,7 +293,7 @@ jobs:
         continue-on-error: true
 
   # The required check keeps the name the Julia min ubuntu job had before the groups: it passes when
-  # every group of that job passed.
+  # every group of that job, and the job of the distributed tests, passed.
   test-groups-required:
     needs: [check-files, test]
     if: ${{ always() && needs.check-files.outputs.files == 'true' }}
@@ -296,16 +303,17 @@ jobs:
     permissions:
       actions: read
     steps:
-      - name: Every group of Julia min on ubuntu-latest passed
+      - name: Every group of Julia min on ubuntu-latest, and the distributed tests, passed
         env:
           GH_TOKEN: ${{ github.token }}
           PREFIX: "Julia min - ubuntu-latest - default - check-bounds yes - ${{ github.event_name }} - group "
+          DISTRIBUTED: "Julia 1.13.2 - ubuntu-latest - default - check-bounds yes - ${{ github.event_name }} - group distributed"
         run: |
           gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?filter=latest&per_page=100" \
-              --jq ".jobs[] | select(.name | startswith(env.PREFIX)) | \"\(.conclusion) \(.name)\"" | tee conclusions.txt
-          groups=$(wc -l < conclusions.txt)
+              --jq ".jobs[] | select((.name | startswith(env.PREFIX)) or .name == env.DISTRIBUTED) | \"\(.conclusion) \(.name)\"" | tee conclusions.txt
+          jobs=$(wc -l < conclusions.txt)
           passed=$(grep -c '^success ' conclusions.txt || true)
-          [[ ${groups} -eq 3 && ${passed} -eq 3 ]] || { echo "${passed} of ${groups} groups passed (3 expected)"; exit 1; }
+          [[ ${jobs} -eq 4 && ${passed} -eq 4 ]] || { echo "${passed} of ${jobs} jobs passed (4 expected)"; exit 1; }
 
   test-distributed-gpu:
     needs: check-files

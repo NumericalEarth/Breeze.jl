@@ -1,10 +1,13 @@
-# The CPU jobs of CI run the test suite in groups, one group per job (`BREEZE_TEST_GROUP=<n>`), so that
-# each job finishes well inside the time limit. Without `BREEZE_TEST_GROUP` (locally, and on the GPU
-# jobs) every file runs.
+# The CPU jobs of CI run the test suite in groups, one group per job (`BREEZE_TEST_GROUP=<group>`), so
+# that each job finishes well inside the time limit. Without `BREEZE_TEST_GROUP` (locally, and on the
+# GPU jobs) every file runs.
+#
+# The numbered groups run on every CPU platform. The `distributed` group runs in one job only: an MPI
+# launch uses all the cores, while the other test workers wait for it.
 #
 # Every test file is in exactly one group: `runtests.jl` refuses to run a group otherwise, and
-# `julia test/test_groups.jl` (a job of CI) checks it. Add a new test file to the group with the
-# least time; the time of each file is in the logs of CI, column "time (s)".
+# `julia test/test_groups.jl` (a job of CI) checks it. Add a new test file to the numbered group with
+# the least time; the time of each file is in the logs of CI, column "time (s)".
 
 const TEST_GROUPS = Dict(
     "1" => [
@@ -14,7 +17,6 @@ const TEST_GROUPS = Dict(
         "balance_adiabatically",
         "bulk_flux_gustiness",
         "checkpointing",
-        "distributed/mpi_cases",
         "dynamics",
         "geostrophic_subsidence_forcings",
         "implicit_vertical_advection",
@@ -121,6 +123,9 @@ const TEST_GROUPS = Dict(
         "turbulence_closures",
         "vertical_diffusion",
         "wall_fluxes",
+    ],
+    "distributed" => [
+        "distributed/mpi_cases",
     ],
 )
 

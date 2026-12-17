@@ -85,7 +85,8 @@ Multi-rank tests use a driver/worker split, following Oceananigans.jl's `test/di
 - `test/distributed/mpi_cases.jl` is a normal ParallelTestRunner test (the *driver*), run serially. It
   launches `mpiexec -n N julia ... test/mpi/all_cases.jl <layouts>` once, for every partition of the
   ranks (*layout*) the machine can run, and checks the exit status and the sentinel line of every case
-  on every layout.
+  on every layout. On CI it runs in two jobs: that of the `distributed` group of
+  `test/test_groups.jl`, on ubuntu, and one on a machine with 4 GPUs. A new driver goes in that group.
 - `test/mpi/<name>.jl` is a *case*, a module with the configurations it runs, their solutions on a
   serial grid, and the comparison of a layout with them. `test/mpi/common.jl` sets up the
   architecture and the layouts. `test/mpi/all_cases.jl` runs every case on every layout in one
