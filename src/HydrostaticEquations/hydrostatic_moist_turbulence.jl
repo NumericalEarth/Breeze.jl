@@ -1327,6 +1327,10 @@ function launch_enthalpy_solve!(mixing, model, Δt, precipitation_mixed=false)
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
     κ = dry_air_gas_constant(constants) / constants.dry_air.heat_capacity
 
+    # The tracers of `_mix_tracer_with_dry_air!` move with the dry air that the vapor of the ground displaces;
+    # `_mix_tracer!` mixes mass fractions of all the air, and its tracers keep their mass in each layer
+    carried_tracers = precipitation_mixed ? () : mixed_tracers(model)
+
     ρ = dynamics.density
     ρqᵗ = scratch.initial_water_density
     A = dynamics.pressure_coefficient
@@ -1346,7 +1350,7 @@ function launch_enthalpy_solve!(mixing, model, Δt, precipitation_mixed=false)
     launch!(arch, grid, :xy, _express_enthalpy_as_potential_temperature!,
             model.formulation.potential_temperature_density, moisture.column_enthalpy, ledger.surface_energy,
             ledger.surface_vapor_kinetic_energy, grid, θ̃, ρqᵗ, column_mass_densities(model), water_densities(model),
-            mixed_tracers(model), scratch.vapor_exchange, scratch.kinetic_energy, u, v, dynamics, constants, κ, g)
+            carried_tracers, scratch.vapor_exchange, scratch.kinetic_energy, u, v, dynamics, constants, κ, g)
 
     return nothing
 end
