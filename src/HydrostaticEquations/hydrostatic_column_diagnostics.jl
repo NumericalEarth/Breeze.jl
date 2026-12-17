@@ -1,0 +1,577 @@
+#####
+##### Diagnostics of the hydrostatic column
+#####
+#
+# Everything here is diagnosed from the prognostic state (pˢ, u, v, ρθ), in the order
+#
+#   1. layer mass ρ and Exner functions Π, Πᶠ   from pˢ
+#   2. geopotential Φ                           from θ = ρθ / ρ, Π and Πᶠ
+#   3. vertical mass flux ρw                    from pˢ, u and v, by continuity
+#
+# The z-face `k` is the lower interface of layer `k`, and the z-face `k + 1` its upper one, so
+# the pressure decreases with `k`.
+#
+# Halos. Every diagnostic is computed in the columns of the interior, region by region on a
+# multi-region grid, and the halos of those that the horizontal stencils read (ρ, p, Π, Φ, ρw
+# and w) are then filled like those of any field. On a `YinYangGrid` the halo columns are
+# therefore interpolated, as scalars, from the diagnostics of the other panel: they are not
+# diagnosed again from the interpolated surface pressure and potential temperature. The two
+# differ, by the interpolation error, wherever a diagnostic is not linear in the prognostic
+# variables. Interpolating the diagnostics is what keeps the resting isentropic atmosphere at
+# rest over terrain that lies across the seam: the pressure-gradient force is the gradient of
+# Φ + cᵖᵈ θ₀ Π, which is uniform, and an interpolation whose weights sum to one returns it
+# unchanged, whereas Π of an interpolated surface pressure is not the interpolated Π. The layer
+# mass is linear in pˢ, so its interpolated halos are those of the interpolated pˢ. The Exner
+# function on the z-faces is read in the interior columns only, and its halos are not filled.
+
+#####
+##### Layer mass and Exner functions
+#####
+
+# Pressure on the z-face `k`: p = A + B pˢ
+@inline interface_pressure(i, j, k, A, B, pˢ) = @inbounds A[i, j, k] + B[i, j, k] * pˢ[i, j, 1]
+
+# Pressure thickness of layer `k`: Δp = ΔA + ΔB pˢ, linear in pˢ
+@inline function layer_pressure_thickness(i, j, k, A, B, pˢ)
+    ΔA = @inbounds A[i, j, k] - A[i, j, k+1]
+    ΔB = @inbounds B[i, j, k] - B[i, j, k+1]
+    return @inbounds ΔA + ΔB * pˢ[i, j, 1]
+end
+
+#####
+##### Pressure on the coordinate surfaces, for radiative transfer
+#####
+
+# The pressures A + B pˢ of the z-faces of every column: the level pressures of a radiative
+# transfer model. Level 1 is the ground, at pˢ, and level Nz + 1 the model top, at the top
+# pressure, so the pressure thicknesses of the layers sum to pˢ - pᵗ: the whole column, where
+# averages of the layer pressures would leave out half of the lowest and of the highest layer.
+struct HybridLevelPressure{A, B, P}
+    pressure_coefficient :: A          # A at z-faces
+    surface_pressure_coefficient :: B  # B at z-faces
+    surface_pressure :: P              # pˢ
+end
+
+Adapt.adapt_structure(to, pressure::HybridLevelPressure) =
+    HybridLevelPressure(adapt(to, pressure.pressure_coefficient),
+                        adapt(to, pressure.surface_pressure_coefficient),
+                        adapt(to, pressure.surface_pressure))
+
+AtmosphereModels.level_pressure_source(dynamics::HydrostaticDynamics) =
+    HybridLevelPressure(dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure)
+
+@inline AtmosphereModels.level_pressure(i, j, k, grid, p, pressure::HybridLevelPressure) =
+    interface_pressure(i, j, k, pressure.pressure_coefficient, pressure.surface_pressure_coefficient,
+                       pressure.surface_pressure)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Diagnose the layer mass `ρ = Δp / (g Δz)` of `HydrostaticDynamics` from the surface pressure,
+with the Exner function on the z-faces, the layer Exner function, and the layer pressure.
+
+The layer mass is the density that converts the prognostic densities to specific quantities, so
+it is computed here, at the start of `update_state!`.
+"""
+function AtmosphereModels.compute_total_density!(model::HydrostaticModel)
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    constants = model.thermodynamic_constants
+    κ = dry_air_gas_constant(constants) / constants.dry_air.heat_capacity
+    g = constants.gravitational_acceleration
+
+    @apply_regionally launch!(arch, grid, :xy, _compute_layer_mass_and_exner_functions!,
+                              dynamics.density,
+                              dynamics.pressure,
+                              dynamics.exner_function,
+                              dynamics.interface_exner_function,
+                              grid,
+                              dynamics.pressure_coefficient,
+                              dynamics.surface_pressure_coefficient,
+                              dynamics.surface_pressure,
+                              dynamics.standard_pressure, κ, g)
+
+    fill_scalar_halos!(grid, (dynamics.density, dynamics.pressure, dynamics.exner_function))
+
+    validate_layer_mass(dynamics)
+
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Throw an error unless every layer of `HydrostaticDynamics` has a positive mass, that is a
+positive pressure thickness `Δp = ΔA + ΔB pˢ`.
+
+The hybrid coefficients are validated at the standard pressure when the model is built, but
+`Δp` depends on the surface pressure of each column: coefficients that are valid at 10⁵ Pa can
+give a layer of negative mass under a lower surface pressure. The layer mass is therefore
+checked every time it is diagnosed, which is at the start of every `update_state!`: when the
+state is set, and after every stage of a time step. A layer whose mass is not positive, or not
+a number, stops the integration, because every later result would be meaningless.
+"""
+function validate_layer_mass(dynamics::HydrostaticDynamics)
+    ρ = minimum(dynamics.density)
+
+    ρ > 0 ||
+        throw(DomainError(ρ, "HydrostaticDynamics has a layer whose mass is not positive: its pressure " *
+                             "thickness Δp = ΔA + ΔB pˢ ≤ 0 (or is not a number) for the surface pressure of " *
+                             "some column. Either the hybrid coefficients do not suit the surface pressure, " *
+                             "or the integration has failed."))
+
+    return nothing
+end
+
+# The layer Exner function is the mass-weighted mean of (p / pˢᵗ)^κ over the layer
+# (Phillips 1974),
+#
+#   Π = [p⁻ Πᶠ⁻ - p⁺ Πᶠ⁺] / [(1 + κ) Δp] ,
+#
+# with ⁻ and ⁺ the lower and upper interfaces, so that Σ Δp Π telescopes to a function of pˢ
+# alone. The layer pressure is the pressure whose Exner function is Π.
+#
+# The numerator is a difference of nearly equal numbers in a thin layer: with δ = Δp / p⁻ its
+# rounding error is that of the face terms divided by δ, which in single precision is several Pa
+# of layer pressure and differs between architectures whose power functions differ in the last
+# bit. Since p Πᶠ = pˢᵗ (p / pˢᵗ)^(1 + κ) and p⁺ = p⁻ (1 - δ), the same mean is
+#
+#   Π = Πᶠ⁻ [1 - (1 - δ)^(1 + κ)] / [(1 + κ) δ]
+#     = Πᶠ⁻ Σₙ (-δ)ⁿ κ (κ - 1) ⋯ (κ - n + 1) / (n + 1)! ,
+#
+# the binomial series, which has no cancellation. It is summed for thin layers, δ ≤ 1/4, with the
+# number of terms that single or double precision needs there; thicker layers, where the
+# difference loses at most two bits, keep the difference of the face terms.
+@inline exner_series_terms(::Type{Float32}) = 12
+@inline exner_series_terms(::Type{Float64}) = 28
+@inline exner_series_terms(::Type{FT}) where FT = 28
+
+@inline function layer_exner_function(p⁻, Πᶠ⁻, p⁺, Πᶠ⁺, Δp, κ)
+    FT = typeof(Πᶠ⁻)
+    δ = Δp / p⁻
+    thin = δ ≤ convert(FT, 1) / 4
+
+    term = one(FT)
+    series = one(FT)
+    for n in 1:exner_series_terms(FT)
+        term *= - δ * (κ + 1 - n) / (n + 1)
+        series += term
+    end
+
+    difference = (p⁻ * Πᶠ⁻ - p⁺ * Πᶠ⁺) / ((1 + κ) * Δp)
+
+    return ifelse(thin, Πᶠ⁻ * series, difference)
+end
+
+@kernel function _compute_layer_mass_and_exner_functions!(ρ, p, Π, Πᶠ, grid, A, B, pˢ, pˢᵗ, κ, g)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    @inbounds begin
+        p⁻ = interface_pressure(i, j, 1, A, B, pˢ)
+        Πᶠ⁻ = (p⁻ / pˢᵗ)^κ
+        Πᶠ[i, j, 1] = Πᶠ⁻
+
+        for k in 1:Nz
+            p⁺ = interface_pressure(i, j, k+1, A, B, pˢ)
+            Πᶠ⁺ = (p⁺ / pˢᵗ)^κ
+            Δp = layer_pressure_thickness(i, j, k, A, B, pˢ)
+            Πᵏ = layer_exner_function(p⁻, Πᶠ⁻, p⁺, Πᶠ⁺, Δp, κ)
+
+            ρ[i, j, k] = coordinate_layer_density(i, j, k, grid, ρ, Δp, g)
+            Π[i, j, k] = Πᵏ
+            p[i, j, k] = pˢᵗ * Πᵏ^(1 / κ)
+            Πᶠ[i, j, k+1] = Πᶠ⁺
+
+            p⁻ = p⁺
+            Πᶠ⁻ = Πᶠ⁺
+        end
+    end
+end
+
+#####
+##### Geopotential
+#####
+
+# Hydrostatic balance ∂Φ/∂Π = -cᵖᵈ θ, integrated exactly for a layer of uniform θ: from the
+# ground up, Φ rises by cᵖᵈ θ (Πᶠ⁻ - Π) to the layer and by cᵖᵈ θ (Πᶠ⁻ - Πᶠ⁺) across it.
+@kernel function _compute_geopotential!(Φ, grid, Φˢ, θ, Π, Πᶠ, cᵖᵈ)
+    i, j = @index(Global, NTuple)
+    compute_column_geopotential!(i, j, grid, Φ, Φˢ, θ, Π, Πᶠ, cᵖᵈ)
+end
+
+@inline function compute_column_geopotential!(i, j, grid, Φ, Φˢ, θ, Π, Πᶠ, cᵖᵈ)
+    Nz = size(grid, 3)
+
+    @inbounds begin
+        Φᶠ = Φˢ[i, j, 1]
+
+        for k in 1:Nz
+            Φ[i, j, k] = Φᶠ + cᵖᵈ * θ[i, j, k] * (Πᶠ[i, j, k] - Π[i, j, k])
+            Φᶠ += cᵖᵈ * θ[i, j, k] * (Πᶠ[i, j, k] - Πᶠ[i, j, k+1])
+        end
+    end
+
+    return nothing
+end
+
+#####
+##### Mass fluxes and continuity
+#####
+
+# Mass fluxes through the x- and y-faces of a cell, in kg s⁻¹. These are the fluxes that
+# `div_ρUc` transports scalars with, so that a uniform scalar stays uniform.
+@inline mass_flux_x(i, j, k, grid, ρ, u) = @inbounds ℑxᶠᵃᵃ(i, j, k, grid, ρ) * Axᶠᶜᶜ(i, j, k, grid) * u[i, j, k]
+@inline mass_flux_y(i, j, k, grid, ρ, v) = @inbounds ℑyᵃᶠᵃ(i, j, k, grid, ρ) * Ayᶜᶠᶜ(i, j, k, grid) * v[i, j, k]
+
+# On a pressure-level grid the mass flux is written in the layer mass Δp / g, so that the
+# telescoping and positivity identities hold exactly in Δp rather than up to the rounding of ρ Δz
+@inline mass_flux_x(i, j, k, grid::PressureLevelGrid, ρ, u) =
+    @inbounds ℑxᶠᵃᵃ(i, j, k, grid, layer_mass) * Δyᶠᶜᶜ(i, j, k, grid) * u[i, j, k]
+@inline mass_flux_y(i, j, k, grid::PressureLevelGrid, ρ, v) =
+    @inbounds ℑyᵃᶠᵃ(i, j, k, grid, layer_mass) * Δxᶜᶠᶜ(i, j, k, grid) * v[i, j, k]
+
+# Horizontal divergence of the mass flux out of layer `k`, per unit area, in kg m⁻² s⁻¹
+@inline horizontal_mass_flux_divergence(i, j, k, grid, ρ, u, v) =
+    Az⁻¹ᶜᶜᶜ(i, j, k, grid) * (δxᶜᵃᵃ(i, j, k, grid, mass_flux_x, ρ, u) +
+                               δyᵃᶜᵃ(i, j, k, grid, mass_flux_y, ρ, v))
+
+# Column sum of the horizontal mass flux divergence: the rate at which the column loses mass
+@inline function column_mass_flux_divergence(i, j, grid, ρ, u, v)
+    ΣD = zero(grid)
+    for k in 1:size(grid, 3)
+        ΣD += horizontal_mass_flux_divergence(i, j, k, grid, ρ, u, v)
+    end
+    return ΣD
+end
+
+# Continuity of layer `k`, whose mass per unit area is (ΔA + ΔB pˢ) / g, reads
+#
+#   ΔB ∂ₜpˢ / g + D + ρw⁺ - ρw⁻ = 0 ,       ∂ₜpˢ / g = - ΣD ,
+#
+# with D the horizontal divergence of the layer and ΣD its column sum. No mass crosses the
+# ground, so ρw is accumulated upward from zero. It also vanishes at the model top, because ΔB
+# sums to one, and is set to zero there exactly so that no rounding error leaks through.
+#
+# `w` is the velocity through the coordinate surfaces that gives the mass flux ρw with the
+# interpolated density of `div_ρUc`.
+@kernel function _compute_vertical_mass_flux!(ρw, w, grid, B, ρ, u, v)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    ΣD = column_mass_flux_divergence(i, j, grid, ρ, u, v)
+
+    @inbounds begin
+        ρw[i, j, 1] = zero(grid)
+        w[i, j, 1] = zero(grid)
+
+        for k in 1:Nz-1
+            ΔB = B[i, j, k] - B[i, j, k+1]
+            D = horizontal_mass_flux_divergence(i, j, k, grid, ρ, u, v)
+            ρw[i, j, k+1] = ρw[i, j, k] - D + ΔB * ΣD
+            w[i, j, k+1] = ρw[i, j, k+1] / ℑzᵃᵃᶠ(i, j, k+1, grid, ρ)
+        end
+
+        ρw[i, j, Nz+1] = zero(grid)
+        w[i, j, Nz+1] = zero(grid)
+    end
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Diagnose the geopotential of `HydrostaticDynamics` from hydrostatic balance, and the mass flux
+and velocity through the coordinate surfaces from continuity.
+
+These diagnostics are those of dry air, so the state is first checked to be dry: this runs in
+every `update_state!`, that is when the state is set and after every stage of a time step.
+"""
+function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::HydrostaticModel)
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    u, v, w = model.velocities
+    θ = model.formulation.potential_temperature
+    cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
+
+    validate_dry_state(model)
+
+    rediagnose_layer_density!(grid, model, θ) && compute_rediagnosed_thermodynamic_state!(model)
+
+    @apply_regionally launch!(arch, grid, :xy, _compute_geopotential!,
+                              dynamics.geopotential, grid, dynamics.surface_geopotential,
+                              θ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
+    compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
+
+    @apply_regionally launch!(arch, grid, :xy, _compute_vertical_mass_flux!,
+                              dynamics.vertical_mass_flux, w, grid,
+                              dynamics.surface_pressure_coefficient, dynamics.density, u, v)
+
+    fill_scalar_halos!(grid, (dynamics.geopotential, dynamics.vertical_mass_flux, w))
+
+    compute_hydrostatic_heights!(dynamics.height_coordinate, grid, dynamics, θ, model.thermodynamic_constants)
+
+    return nothing
+end
+
+#####
+##### The density of a pressure-level grid
+#####
+
+# The layer mass ρ that the coordinate kernels write. On the label grid it is diagnosed from the
+# pressure thickness and the fixed spacing; on a pressure-level grid ρ is the physical density of
+# the grid, which sets its depths and is diagnosed from the geopotential instead
+# (`rediagnose_layer_density!`): it is kept here.
+@inline coordinate_layer_density(i, j, k, grid, ρ, Δp, g) = Δp / (g * Δzᶜᶜᶜ(i, j, k, grid))
+@inline coordinate_layer_density(i, j, k, grid::PressureLevelGrid, ρ, Δp, g) = @inbounds ρ[i, j, k]
+
+# The scalars that are densities: every prognostic field but the surface pressure, the velocities
+# and the tracers, which `update_state!` holds as specific values while the density is diagnosed
+# (`tracer_density_to_specific!`) and converts back with the new density
+hydrostatic_scalar_densities(model) =
+    Tuple(field for (name, field) in pairs(prognostic_fields(model)) if name ∉ (:pˢ, :u, :v, keys(model.tracers)...))
+
+@inline scale_densities!(i, j, k, ::Tuple{}, factor) = nothing
+
+@inline function scale_densities!(i, j, k, fields::Tuple, factor)
+    @inbounds first(fields)[i, j, k] *= factor
+    scale_densities!(i, j, k, Base.tail(fields), factor)
+    return nothing
+end
+
+# ρ = Δp / (g Δz) with Δz = cᵖᵈ θᵨ ΔΠᶠ / g the depth of the layer from the hydrostatic integral, the
+# depth of the geopotential. The densities are carried with ρ at a fixed specific value.
+# Only when the state `changed` (see `DensityStamp`): a state that is the result of the last diagnosis
+# is not diagnosed again
+@kernel function _rediagnose_layer_density!(ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, changed)
+    i, j, k = @index(Global, NTuple)
+    @inbounds if changed[1, 1, 1] != 0
+        Δz = physical_layer_depth(i, j, k, θᵨ, Πᶠ, cᵖᵈ, g)
+        ρ⁺ = grid_layer_pressure_thickness(i, j, k, grid) / (g * Δz)
+        scale_densities!(i, j, k, densities, ρ⁺ / ρ[i, j, k])
+        ρ[i, j, k] = ρ⁺
+    end
+end
+
+# The tracers are specific while the density is diagnosed (`tracer_density_to_specific!`): when the
+# state changed they are made so with the new density, as `tracer_specific_to_density!` and
+# `tracer_density_to_specific!` would
+@inline round_trip_tracers!(i, j, k, ::Tuple{}, ρ) = nothing
+
+@inline function round_trip_tracers!(i, j, k, tracers::Tuple, ρ)
+    c = first(tracers)
+    @inbounds begin
+        ρc = c[i, j, k] * ρ
+        c[i, j, k] = ifelse(ρ == 0, zero(ρ), ρc / ρ)
+    end
+    round_trip_tracers!(i, j, k, Base.tail(tracers), ρ)
+    return nothing
+end
+
+@kernel function _round_trip_tracers!(tracers, ρ, changed)
+    i, j, k = @index(Global, NTuple)
+    @inbounds changed[1, 1, 1] != 0 && round_trip_tracers!(i, j, k, tracers, ρ[i, j, k])
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+On a [`PressureLevelGrid`](@ref Breeze.PressureLevelDiscretization.PressureLevelGrid), diagnose the
+density of the grid, which sets its physical depths, from the hydrostatic integral with the
+density potential temperature `θᵨ`: `ρ = Δp / (g Δz)` with `Δz = cᵖᵈ θᵨ ΔΠᶠ / g`. Every scalar
+density of `model` (and `extra_densities`) is carried with it at a fixed specific value. Nothing on
+any other grid, whose layer mass is diagnosed with the surface pressure.
+
+The density is diagnosed once for each state, so that `update_state!` is idempotent: the specific
+values change by a rounding (`(ρ⁺ / ρ) ρc / ρ⁺` differs from `ρc / ρ` in the last place), so a
+diagnosis repeated on its own result would move the state in a cycle of roundings. A stamp of each
+column (of the densities, the surface pressure and the density) is kept on the device: a state
+that is the result of the last diagnosis is not diagnosed again, and nothing is read from the
+device (see `DensityStamp`). The diagnosis reads only the densities, `θᵨ` and the Exner function on
+the z-faces, so it runs before the rest of the column diagnostics, which are computed once, from
+the new state.
+
+Return `true` on a pressure-level grid, and `false` otherwise. After `true` the caller computes the
+velocities and the thermodynamic variables of the new state (`compute_rediagnosed_thermodynamic_state!`),
+and `θᵨ` from them, as `update_state!` computes them for a state that is not diagnosed again; for a
+state that was not diagnosed again they are those it had.
+"""
+rediagnose_layer_density!(grid, model, θᵨ, extra_densities=()) = false
+
+function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_densities=())
+    dynamics = model.dynamics
+    constants = model.thermodynamic_constants
+    cᵖᵈ = constants.dry_air.heat_capacity
+    g = constants.gravitational_acceleration
+    densities = (hydrostatic_scalar_densities(model)..., extra_densities...)
+    stamped = (densities..., dynamics.surface_pressure, dynamics.density)
+    stamp = dynamics.density_stamp
+    changed = stamp.changed
+
+    mark_changed_state!(stamp, grid, stamped)
+
+    # Region by region on a multi-region grid, each with the pressure thickness of its own grid
+    arch = grid.architecture
+    @apply_regionally launch!(arch, grid, :xyz, _rediagnose_layer_density!,
+                              dynamics.density, grid, densities, θᵨ, dynamics.interface_exner_function, cᵖᵈ, g, changed)
+
+    store_column_stamps!(stamp, grid, stamped)
+
+    tracers = Tuple(values(model.tracers))
+    isempty(tracers) ||
+        @apply_regionally launch!(arch, grid, :xyz, _round_trip_tracers!, tracers, dynamics.density, changed)
+
+    # The prognostic densities and the tracers with the others, and the density and the other densities
+    fill_scalar_halos!(grid, (dynamics.density, extra_densities...))
+    AtmosphereModels.fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+
+    return true
+end
+
+# The velocities and the auxiliary thermodynamic variables of the state that `rediagnose_layer_density!`
+# has made, computed as `compute_auxiliary_variables!` computes them before the column diagnostics.
+# Of the state before the diagnosis only what the diagnosis reads is computed.
+function compute_rediagnosed_thermodynamic_state!(model)
+    AtmosphereModels.compute_velocities!(model)
+    AtmosphereModels.compute_auxiliary_thermodynamic_variables!(model)
+    return nothing
+end
+
+# The density of a pressure-level grid is diagnosed with its own stamp; there is none on other grids.
+#
+# The stamp of a column is the wrapping sum, over the values of its fields, of a mix of the bits of
+# each value with the number of its field: a column that changes in any value has (but for a chance
+# of 2⁻⁶⁴, or a permutation of the values of a field) another stamp. The stamps of the columns of the
+# state last diagnosed are kept on the device (`columns`); one kernel marks the columns that changed
+# (`work`), a reduction on the device whether any did (`changed`), and one kernel stores the stamps of
+# the new state. Nothing is read from the device. A restart carries the sum of the stamps of the columns, the stamp of the
+# state, which the first check after it compares as a sum (`restored`), reading one number.
+struct DensityStamp{F, C}
+    columns :: F                           # the stamps of the columns of the state last diagnosed
+    work :: F                              # whether each column changed, or the stamps of the columns
+    changed :: C                           # whether any column changed: the sum of `work`
+    restored :: Base.RefValue{UInt64}      # the stamp of a restored state until the next check, or zero
+end
+
+coordinate_density_stamp(grid) = nothing
+coordinate_density_stamp(grid::PressureLevelGrid) = DensityStamp(Field{Center, Center, Nothing}(grid, UInt64),
+                                                                 Field{Center, Center, Nothing}(grid, UInt64),
+                                                                 Field{Nothing, Nothing, Nothing}(grid, UInt64),
+                                                                 Ref(zero(UInt64)))
+
+@inline function mix_bits(x, n)
+    h = (reinterpret(Unsigned, x) % UInt64) ⊻ (n * 0x9e3779b97f4a7c15)
+    h = (h ⊻ (h >> 30)) * 0xbf58476d1ce4e5b9
+    h = (h ⊻ (h >> 27)) * 0x94d049bb133111eb
+    return h ⊻ (h >> 31)
+end
+
+# The stamp of column (i, j) of `fields`, each with `Nk` levels in the interior, counted from field `n`
+@inline column_stamp(i, j, ::Tuple{}, ::Tuple{}, n) = zero(UInt64)
+
+@inline function column_stamp(i, j, fields::Tuple, Nk::Tuple, n)
+    field = first(fields)
+    h = zero(UInt64)
+    for k in 1:first(Nk)
+        @inbounds h += mix_bits(field[i, j, k], n)
+    end
+    return h + column_stamp(i, j, Base.tail(fields), Base.tail(Nk), n + one(UInt64))
+end
+
+# Into `stamps`, the stamp of each column, or (given the `columns` of the last diagnosis) whether it changed
+@kernel function _stamp_columns!(stamps, fields, Nk, columns)
+    i, j = @index(Global, NTuple)
+    h = column_stamp(i, j, fields, Nk, one(UInt64))
+    @inbounds stamps[i, j, 1] = column_stamp_value(i, j, h, columns)
+end
+
+@inline column_stamp_value(i, j, h, ::Nothing) = h
+@inline column_stamp_value(i, j, h, columns) = @inbounds UInt64(h != columns[i, j, 1])
+
+function launch_column_stamps!(stamps, grid, fields, columns)
+    Nk = map(field -> size(field, 3), fields)
+    @apply_regionally launch!(grid.architecture, grid, :xy, _stamp_columns!, stamps, fields, Nk, columns)
+    return nothing
+end
+
+field_sum(field) = mapreduce(identity, +, interior(field); init = zero(UInt64))
+nonzero_stamp(stamp) = ifelse(stamp == 0, one(UInt64), stamp)
+
+# Whether the state of `fields` differs from the state last diagnosed in any column, on the device
+# (`changed`): the state is diagnosed again everywhere or nowhere
+function mark_changed_state!(stamp::DensityStamp, grid, fields)
+    if iszero(stamp.restored[])
+        launch_column_stamps!(stamp.work, grid, fields, stamp.columns)
+        sum!(stamp.changed, stamp.work)
+    else
+        # The first check after a restart, which carries the stamp of the state alone: the state is
+        # diagnosed again everywhere or nowhere, as the state that was saved would have been
+        launch_column_stamps!(stamp.work, grid, fields, nothing)
+        changed = nonzero_stamp(field_sum(stamp.work)) != stamp.restored[]
+        changed || copyto!(parent(stamp.columns), parent(stamp.work))
+        fill!(parent(stamp.changed), UInt64(changed))
+        stamp.restored[] = zero(UInt64)
+    end
+    return nothing
+end
+
+store_column_stamps!(stamp::DensityStamp, grid, fields) = launch_column_stamps!(stamp.columns, grid, fields, nothing)
+
+# The stamp that a restart carries: never zero, the stamp of a model whose density was never diagnosed
+saved_stamp(stamp::DensityStamp) = iszero(stamp.restored[]) ? nonzero_stamp(field_sum(stamp.columns)) : stamp.restored[]
+
+function restore_stamp!(stamp::DensityStamp, saved)
+    stamp.restored[] = saved
+    # A model whose density was never diagnosed: no state has its columns
+    iszero(saved) && fill!(parent(stamp.columns), zero(UInt64))
+    return nothing
+end
+
+# The vertical fluxes of a pressure-level grid read the mass flux ρw, also in the halos (the fractions
+# of a flux limiter, the reconstructions): its halos are filled together with those of the velocity
+# `w` through the coordinate surfaces. On other grids the fluxes read `w` alone.
+fill_vertical_transport_halos!(grid, w, ρw) = fill_halo_regions!(w)
+fill_vertical_transport_halos!(grid::PressureLevelGrid, w, ρw) = fill_scalar_halos!(grid, (w, ρw))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The velocities that transport the scalars of `HydrostaticDynamics` on `grid`: `(u, v, w)`, or on a
+[`PressureLevelGrid`](@ref Breeze.PressureLevelDiscretization.PressureLevelGrid) `(u, v, W)` with
+`W` a [`CoordinateMassFlux`](@ref): the velocity `w` through the coordinate surfaces with the mass
+flux `ρw` per unit area that the vertical fluxes of the pressure-level grid carry in place of `ℑz(ρ) w`.
+"""
+coordinate_transport_velocities(grid, u, v, w, ρw) = (; u, v, w)
+coordinate_transport_velocities(grid::PressureLevelGrid, u, v, w, ρw) = (; u, v, w = CoordinateMassFlux(w, ρw))
+
+"""
+$(TYPEDEF)
+
+The vertical transport through the coordinate surfaces of a pressure-level grid: indexed, the
+velocity `w` through them, which Courant numbers and the explicit scale of adaptive implicit
+vertical advection read; its `mass_flux`, ρw per unit area from continuity, is what the vertical
+fluxes of the scalars carry (methods in Breeze.Advection), so that they are the mass flux exactly.
+"""
+struct CoordinateMassFlux{FT, W, M} <: AbstractArray{FT, 3}
+    velocity :: W   # w through the coordinate surfaces, m s⁻¹
+    mass_flux :: M  # ρw through them, per unit area, kg m⁻² s⁻¹
+
+    CoordinateMassFlux(w::W, ρw::M) where {W, M} = new{eltype(w), W, M}(w, ρw)
+end
+
+@regional CoordinateMassFlux
+
+Base.size(W::CoordinateMassFlux) = size(W.velocity)
+Base.@propagate_inbounds Base.getindex(W::CoordinateMassFlux, i, j, k) = W.velocity[i, j, k]
+Adapt.adapt_structure(to, W::CoordinateMassFlux) = CoordinateMassFlux(Adapt.adapt(to, W.velocity), Adapt.adapt(to, W.mass_flux))
+
+AtmosphereModels.transport_velocities(model::HydrostaticModel) =
+    coordinate_transport_velocities(model.grid, model.velocities.u, model.velocities.v, model.velocities.w,
+                                    model.dynamics.vertical_mass_flux)
+
+# The horizontal velocities are prognostic: only their halos need filling
+function AtmosphereModels.compute_velocities!(model::HydrostaticModel)
+    fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
+    return nothing
+end
