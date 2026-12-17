@@ -1,6 +1,5 @@
 #####
-##### MPI worker script, one of the cases that `all_cases.jl` runs in one process on several ranks
-##### (launched by `test/distributed/mpi_cases_x.jl` and `mpi_cases_xy.jl`). It also runs on its own.
+##### One of the cases that the MPI worker script `all_cases.jl` runs on several ranks.
 #####
 ##### Runs a terrain-following, split-explicit `CompressibleDynamics` case with WENO momentum
 ##### advection and a turbulence closure on a `Distributed` grid, and compares the reconstructed
@@ -10,25 +9,14 @@
 ##### tendency), the bottom and top flux boundary conditions on that face, and closure fields in the
 ##### halos (read by the closure fluxes).
 #####
-##### Stand-alone usage:
-#####
-#####     mpiexec -n 4 julia --project=test test/mpi/terrain_seams.jl xy
-#####
-##### where the (optional) argument is the partition: `x`, `y`, or `xy` (default).
-#####
-##### Uses one GPU per rank when CUDA is functional and there are at least as many devices as ranks.
-#####
-
-isdefined(Main, :DistributedTestSetup) || include(joinpath(@__DIR__, "common.jl"))
 
 module TerrainSeams
 
 using ..DistributedTestSetup
-using MPI
 
 using Breeze
 using Oceananigans
-using Oceananigans.DistributedComputations: Distributed, reconstruct_global_field
+using Oceananigans: prognostic_fields
 using Test
 
 # Rounding differs between CPU and GPU, so the comparison with the serial CPU run is looser on GPU.
@@ -72,14 +60,6 @@ function terrain_simulation(arch, closure; stop_iteration=3, boundary_conditions
     return model
 end
 
-compared_fields(model) = Oceananigans.prognostic_fields(model)
-
-# WENO(order=9) fits a halo of 5 in the interior, but not at face N + 1 on a seam between ranks.
-@testset "Terrain halo too small for seams on Distributed($(partition_name))" begin
-    arch = distributed_architecture()
-    @test_throws ArgumentError AtmosphereModel(terrain_grid(arch); dynamics=terrain_dynamics(), advection=WENO(order=9))
-end
-
 # Bottom momentum fluxes that vary in x and y, so each seam face carries its own flux. The face past
 # the interior on a seam is computed locally, so its flux boundary conditions must be added there too.
 ρu_flux(x, y, t) = -(1 + sin(2π * x / Lx) * cos(2π * y / Ly) / 2) / 2
@@ -87,36 +67,39 @@ end
 momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρu_flux)),
                          ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
 
-closures = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure())
+# The closures, and, last, the constructor error, which steps nothing
+const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(), :halo_too_small)
 
 # The case without a closure also carries the bottom momentum fluxes.
 seam_boundary_conditions(closure) = isnothing(closure) ? momentum_flux_bcs() : NamedTuple()
 
-for closure in closures
-    @testset "Terrain seams on Distributed($(partition_name)) with $(nameof(typeof(closure))) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
-        arch = distributed_architecture()
-        boundary_conditions = seam_boundary_conditions(closure)
-        model = terrain_simulation(arch, closure; boundary_conditions)
+terrain_model(arch, closure) = terrain_simulation(arch, closure; boundary_conditions = seam_boundary_conditions(closure))
+
+serial_solution(closure) = host_solution(prognostic_fields(terrain_model(CPU(), closure)))
+serial_solution(::Symbol) = Solution()
+
+function test_configuration(closure, layout, serial)
+    @testset "Terrain seams with $(nameof(typeof(closure))) on $(description(layout))" begin
+        model = terrain_model(distributed_architecture(layout), closure)
         @test model.clock.iteration == 3
 
-        serial_model = rank == 0 ? terrain_simulation(CPU(), closure; boundary_conditions) : nothing
-
-        distributed_fields = compared_fields(model)
-        for name in keys(distributed_fields)
-            global_field = reconstruct_global_field(distributed_fields[name])
-
-            if rank == 0
-                distributed_data = Array(interior(global_field))
-                serial_data = Array(interior(compared_fields(serial_model)[name]))
-                @test !any(isnan, distributed_data)
-                @info "$(name): max difference $(maximum(abs, distributed_data .- serial_data))"
-                @test distributed_data ≈ serial_data rtol=rtol
+        distributed = global_solution(prognostic_fields(model))
+        if is_root(layout)
+            for name in keys(prognostic_fields(model))
+                @test !any(isnan, distributed[name])
+                @info "$(name): max difference $(maximum(abs, distributed[name] .- serial[name]))"
+                @test distributed[name] ≈ serial[name] rtol=rtol
             end
         end
     end
 end
 
-MPI.Barrier(comm)
-rank == 0 && println("DISTRIBUTED_TERRAIN_SEAMS_OK")
+# WENO(order=9) fits a halo of 5 in the interior, but not at face N + 1 on a seam between ranks.
+function test_configuration(::Symbol, layout, serial)
+    @testset "Terrain halo too small for seams on $(description(layout))" begin
+        grid = terrain_grid(distributed_architecture(layout))
+        @test_throws ArgumentError AtmosphereModel(grid; dynamics=terrain_dynamics(), advection=WENO(order=9))
+    end
+end
 
 end # module

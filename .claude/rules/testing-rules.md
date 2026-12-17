@@ -82,13 +82,17 @@ advection, closure, float type, time stepper, and boundary-condition and forcing
 
 Multi-rank tests use a driver/worker split, following Oceananigans.jl's `test/distributed`:
 
-- `test/distributed/mpi_cases_x.jl` and `mpi_cases_xy.jl` are normal ParallelTestRunner tests (the
-  *drivers*), run serially. Each launches `mpiexec -n N julia ... test/mpi/all_cases.jl <partition>`
-  for its partition, and checks the exit status and the sentinel line of every case. The launches
-  share nothing, so they are separate files that can run in separate CI jobs.
-- `test/mpi/<name>.jl` is a *case*, run in lockstep on every rank, in a module of its own so that
-  cases can share a process. `test/mpi/common.jl` sets up the communicator, the architecture and
-  the partition. `test/mpi/all_cases.jl` runs every case in one process, so that a launch compiles
-  what they share once; a new case goes in its list, and its marker in `distributed_case_markers` of
-  `test/mpi/run_mpi_worker.jl`. `test/mpi/` is excluded from autodiscovery in `test/runtests.jl`.
-  Cases can be run stand-alone: `mpiexec -n 4 julia --project=test test/mpi/acoustic_wave.jl xy`.
+- `test/distributed/mpi_cases.jl` is a normal ParallelTestRunner test (the *driver*), run serially. It
+  launches `mpiexec -n N julia ... test/mpi/all_cases.jl <layouts>` once, for every partition of the
+  ranks (*layout*) the machine can run, and checks the exit status and the sentinel line of every case
+  on every layout.
+- `test/mpi/<name>.jl` is a *case*, a module with the configurations it runs, their solutions on a
+  serial grid, and the comparison of a layout with them. `test/mpi/common.jl` sets up the
+  architecture and the layouts. `test/mpi/all_cases.jl` runs every case on every layout in one
+  launch, so that what they share compiles once: the ranks compute the serial solutions at the same
+  time, once for all layouts, and a layout on fewer ranks than were launched runs on several teams
+  of ranks, each with its own communicator and some of the cases. Use the communicator of the layout,
+  never `MPI.COMM_WORLD`, in a case. A new case goes in the list of `all_cases.jl`, and in
+  `distributed_cases` of `test/mpi/run_mpi_worker.jl`. `test/mpi/` is excluded from autodiscovery in
+  `test/runtests.jl`.
+  Cases can be run stand-alone: `mpiexec -n 4 julia --project=test test/mpi/all_cases.jl xy acoustic_wave`.
