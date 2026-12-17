@@ -7,14 +7,14 @@ function Oceananigans.prognostic_state(model::AtmosphereModel)
             closure_fields = prognostic_state(model.closure_fields),
             radiation      = prognostic_state(model.radiation),
             dynamics       = dynamics_restart_state(model.dynamics),
-            diagnostics    = diagnostic_restart_state(model),
+            diagnostics    = checkpointed_diagnostics(model),
             timestepper    = timestepper_prognostic_state(model.timestepper, model))
 end
 
 # Diagnostic fields that the next `update_state!` reads rather than computes again, such as the
 # diagnostics of a state that it does not diagnose again. Nothing by default.
-diagnostic_restart_state(model) = nothing
-restore_diagnostic_restart_state!(model, from) = nothing
+checkpointed_diagnostics(model) = nothing
+restore_checkpointed_diagnostics!(model, from) = nothing
 
 # What a restart needs of the time stepper. A time stepper whose restart state depends on the
 # model it steps extends this.
@@ -35,7 +35,7 @@ function Oceananigans.restore_prognostic_state!(restored::AtmosphereModel, from)
     restore_prognostic_state!(restored.radiation, get(from, :radiation, nothing))
     # Older checkpoints have no `dynamics` entry
     restore_dynamics_restart_state!(restored.dynamics, get(from, :dynamics, nothing))
-    restore_diagnostic_restart_state!(restored, get(from, :diagnostics, nothing))
+    restore_checkpointed_diagnostics!(restored, get(from, :diagnostics, nothing))
     restore_prognostic_state!(restored.timestepper, from.timestepper)
     return restored
 end
@@ -89,4 +89,55 @@ end
 function Oceananigans.restore_prognostic_state!(rtm::RadiativeTransferModel, ::Nothing)
     set_radiation_cache_validity!(rtm.cache_valid, false)
     return rtm
+end
+
+#####
+##### The diagnosed state, for a restart that continues bitwise
+#####
+
+# `update_state!` is not idempotent to the last bit (the density of a `PressureLevelGrid` and the saturation
+# adjustment are re-diagnosed to rounding), so a restart that calls it after `restore_prognostic_state!` departs
+# from the uninterrupted run at the first step. `diagnostic_restart_state` saves every field of the model that
+# is not a prognostic field (the diagnosed thermodynamic and microphysical state, the dynamics, the tendencies
+# of the time stepper), halos included; restored with `restore_diagnostic_restart_state!`, the model is the
+# model at the checkpoint and the next step needs no `update_state!`.
+function diagnostic_restart_fields(model::AtmosphereModel)
+    found = Pair{Symbol, Any}[]
+    seen = IdDict{Any, Nothing}()
+    for field in values(prognostic_fields(model))
+        seen[field] = nothing
+    end
+    for name in (:temperature, :microphysical_fields, :moisture_density, :velocities, :formulation, :dynamics, :timestepper)
+        hasproperty(model, name) && collect_model_fields!(found, seen, getproperty(model, name), string(name), 0)
+    end
+    return found
+end
+
+function collect_model_fields!(found, seen, x, path, depth)
+    depth > 8 && return found
+    if x isa Oceananigans.Fields.Field
+        haskey(seen, x) || (seen[x] = nothing; push!(found, Symbol(path) => x))
+    elseif x isa NamedTuple || x isa Tuple
+        for (name, value) in pairs(x)
+            collect_model_fields!(found, seen, value, string(path, ".", name), depth + 1)
+        end
+    elseif isstructtype(typeof(x)) && !(x isa Oceananigans.Grids.AbstractGrid) && !(x isa Module) &&
+           any(prefix -> startswith(string(parentmodule(typeof(x))), prefix), ("Breeze", "Oceananigans"))
+        for name in fieldnames(typeof(x))
+            isdefined(x, name) && collect_model_fields!(found, seen, getfield(x, name), string(path, ".", name), depth + 1)
+        end
+    end
+    return found
+end
+
+function diagnostic_restart_state(model::AtmosphereModel)
+    found = diagnostic_restart_fields(model)
+    return NamedTuple{Tuple(first.(found))}(Tuple(prognostic_state(last(field)) for field in found))
+end
+
+function restore_diagnostic_restart_state!(model::AtmosphereModel, from)
+    for (name, field) in diagnostic_restart_fields(model)
+        haskey(from, name) && restore_prognostic_state!(field, getproperty(from, name))
+    end
+    return model
 end
