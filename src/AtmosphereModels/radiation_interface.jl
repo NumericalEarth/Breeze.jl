@@ -196,6 +196,42 @@ function _update_radiation!(rtm::RadiativeTransferModel, model)
 end
 
 """
+$(TYPEDEF)
+
+An all-sky radiation model and its clear-sky twin, solved together for the same state (internal;
+a driver builds it for clear-sky diagnostics). `_update_radiation!(pair, model)` solves both: by
+default each with its own `_update_radiation!`, all-sky first. A backend can solve a pair in one
+pass instead, where the two skies share their gas optics; it then decides at construction, with
+`clear_sky_fusion_mismatch`, whether this pair qualifies (`fused`). Values are compared
+only there, once; the fused solve itself reads every input from the all-sky model.
+"""
+struct ClearSkyPair{A, C}
+    all_sky :: A
+    clear_sky :: C
+    fused :: Bool
+
+    ClearSkyPair(all_sky::A, clear_sky::C) where {A, C} =
+        new{A, C}(all_sky, clear_sky, isnothing(clear_sky_fusion_mismatch(all_sky, clear_sky)))
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Why `all_sky` and `clear_sky` cannot be solved in one fused pass, as a string, or `nothing` when
+they can. Without a backend method no pair is fused.
+"""
+clear_sky_fusion_mismatch(all_sky, clear_sky) = "no fused solve for these radiation models"
+
+# Today's behaviour: each sky by its own solve
+function solve_each_sky!(pair::ClearSkyPair, model)
+    _update_radiation!(pair.all_sky, model)
+    _update_radiation!(pair.clear_sky, model)
+    return nothing
+end
+
+_update_radiation!(pair::ClearSkyPair, model) = solve_each_sky!(pair, model)
+
+"""
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The per-column solar cosine that the solver of `rtm` reads. Implemented by each backend.

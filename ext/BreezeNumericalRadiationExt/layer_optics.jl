@@ -201,38 +201,59 @@ struct Shortwave end
                                                                  liquid_bracket, ice_bracket, column)
 end
 
-@inline function (optics::LayerOptics{Longwave})(g, k)
+# Each functor is the layer's gas terms, which do not depend on the clouds (`layer_gas_terms`), with
+# the clouds of both phases added (`add_layer_clouds`). The split lets a clear-sky twin take the gas
+# terms of its all-sky model (`radiative_transfer_kernels.jl`); the expressions and their order are
+# those of a single function, so the split changes no result.
+@inline (optics::LayerOptics)(g, k) = add_layer_clouds(optics, g, k, layer_gas_terms(optics, g, k))
+
+# Longwave: the gas absorption optical depth and the Planck sources at the layer's two interfaces
+@inline function layer_gas_terms(optics::LayerOptics{Longwave}, g, k)
     gas_model = optics.gas_model
     workspace, c = optics.workspace, optics.column
 
     gases = layer_gas_amounts(stored_layer_gases(c, k, workspace), optics.mole_fractions)
     stencil = stored_layer_stencil(c, k, workspace.stencil)
-    liquid_water_path = stored_water_path(c, k, workspace.liquid_water_path)
-    ice_water_path = stored_water_path(c, k, workspace.ice_water_path)
 
-    τ = longwave_optical_depth(gas_model, g, gases, stencil) +
-        cloud_absorption_optical_depth(optics.liquid_cloud, g, optics.liquid_bracket, liquid_water_path) +
-        cloud_absorption_optical_depth(optics.ice_cloud, g, optics.ice_bracket, ice_water_path)
-
+    τ = longwave_optical_depth(gas_model, g, gases, stencil)
     Bₖ = planck_source(gas_model, g, c, k, workspace)
     Bₖ₊₁ = planck_source(gas_model, g, c, k + 1, workspace)
 
     return τ, Bₖ, Bₖ₊₁
 end
 
-@inline function (optics::LayerOptics{Shortwave})(g, k)
+@inline function add_layer_clouds(optics::LayerOptics{Longwave}, g, k, (τ, Bₖ, Bₖ₊₁))
+    workspace, c = optics.workspace, optics.column
+    liquid_water_path = stored_water_path(c, k, workspace.liquid_water_path)
+    ice_water_path = stored_water_path(c, k, workspace.ice_water_path)
+
+    τ = τ +
+        cloud_absorption_optical_depth(optics.liquid_cloud, g, optics.liquid_bracket, liquid_water_path) +
+        cloud_absorption_optical_depth(optics.ice_cloud, g, optics.ice_bracket, ice_water_path)
+
+    return τ, Bₖ, Bₖ₊₁
+end
+
+# Shortwave: the gas absorption optical depth and the Rayleigh scattering optical depth
+@inline function layer_gas_terms(optics::LayerOptics{Shortwave}, g, k)
     gas_model = optics.gas_model
     workspace, c = optics.workspace, optics.column
 
     gases = layer_gas_amounts(stored_layer_gases(c, k, workspace), optics.mole_fractions)
     stencil = stored_layer_stencil(c, k, workspace.stencil)
-    liquid_water_path = stored_water_path(c, k, workspace.liquid_water_path)
-    ice_water_path = stored_water_path(c, k, workspace.ice_water_path)
 
     τₐ = shortwave_optical_depth(gas_model, g, gases, stencil)
     τₛ = rayleigh_optical_depth(gas_model, g, gases.dry_air)
-    𝒢 = zero(τₛ)
 
+    return τₐ, τₛ
+end
+
+@inline function add_layer_clouds(optics::LayerOptics{Shortwave}, g, k, (τₐ, τₛ))
+    workspace, c = optics.workspace, optics.column
+    liquid_water_path = stored_water_path(c, k, workspace.liquid_water_path)
+    ice_water_path = stored_water_path(c, k, workspace.ice_water_path)
+
+    𝒢 = zero(τₛ)
     τₐ, τₛ, 𝒢 = add_cloud_scattering_layer(τₐ, τₛ, 𝒢, optics.liquid_cloud, g, optics.liquid_bracket, liquid_water_path)
     τₐ, τₛ, 𝒢 = add_cloud_scattering_layer(τₐ, τₛ, 𝒢, optics.ice_cloud, g, optics.ice_bracket, ice_water_path)
 

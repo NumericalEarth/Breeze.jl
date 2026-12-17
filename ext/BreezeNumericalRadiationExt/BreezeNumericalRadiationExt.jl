@@ -42,7 +42,7 @@ using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           streaming_longwave_fluxes!, ShortwaveColumnScratch, streaming_shortwave_fluxes!
 
 using Oceananigans.Architectures: GPU, architecture, on_architecture, array_type, device, convert_to_device
-using Oceananigans.Fields: ZFaceField, CenterField, AbstractField
+using Oceananigans.Fields: ZFaceField, CenterField, AbstractField, Field, interior
 using Oceananigans.Grids: AbstractGrid, Center, Face, znode, znodes
 using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ, ∂zᶜᶜᶠ
 using Oceananigans.Utils: launch!, IterationInterval, prettysummary
@@ -59,6 +59,7 @@ include("ecckd_radiative_transfer_model.jl")
 include("column_state.jl")
 include("layer_optics.jl")
 include("radiative_transfer_kernels.jl")
+include("clear_sky_pair.jl")
 include("column_atmosphere.jl")
 
 end # module
