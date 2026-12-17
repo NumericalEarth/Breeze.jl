@@ -2253,17 +2253,17 @@ end
 # (`compute_auxiliary_thermodynamic_variables!`), and a restored state whose stamp is that of the state
 # saved did not change: a restart carries the diagnostics that those kernels would have left, so that
 # the `update_state!` after it leaves the model as the one that was saved.
-AtmosphereModels.diagnostic_restart_state(model::MoistHydrostaticModel) = moist_diagnostic_restart_state(model.grid, model)
-moist_diagnostic_restart_state(grid, model) = nothing
-moist_diagnostic_restart_state(::PressureLevelGrid, model) = Oceananigans.prognostic_state(moist_diagnosed_fields(model))
+AtmosphereModels.checkpointed_diagnostics(model::MoistHydrostaticModel) = moist_checkpointed_diagnostics(model.grid, model)
+moist_checkpointed_diagnostics(grid, model) = nothing
+moist_checkpointed_diagnostics(::PressureLevelGrid, model) = Oceananigans.prognostic_state(moist_diagnosed_fields(model))
 
-function AtmosphereModels.restore_diagnostic_restart_state!(model::MoistHydrostaticModel, from::NamedTuple)
+function AtmosphereModels.restore_checkpointed_diagnostics!(model::MoistHydrostaticModel, from::NamedTuple)
     Oceananigans.restore_prognostic_state!(moist_diagnosed_fields(model), from)
     confirm_restored_diagnostics!(model.dynamics.density_stamp)
     return nothing
 end
 
-AtmosphereModels.restore_diagnostic_restart_state!(::MoistHydrostaticModel, ::Nothing) = nothing
+AtmosphereModels.restore_checkpointed_diagnostics!(::MoistHydrostaticModel, ::Nothing) = nothing
 
 # What the kernels that are skipped for an unchanged state write: the thermodynamic variables and the
 # diagnostic fields of the microphysics, and the density potential temperature

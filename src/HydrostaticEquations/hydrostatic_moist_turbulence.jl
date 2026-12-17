@@ -731,7 +731,7 @@ end
     @inbounds ρᵗ⁺[i, j, 1] = ρ[i, j, 1] * (1 + exchanged[i, j, 1] / layer_mass_per_area(i, j, 1, grid, ρ))
 
     # The mass of a layer is that of the coordinate and the water that falls is not mixed: the water
-    # through a z-face is replaced by as much dry air the other way, C δr upward (`_mix_tracer!`)
+    # through a z-face is replaced by as much dry air the other way, C δr upward (`_mix_tracer_with_dry_air!`)
     @inbounds begin
         Fᵈ[i, j, 1] = zero(grid)
         for k in 2:Nz
@@ -780,7 +780,7 @@ mixed_tracers(tracers::NamedTuple) = Tuple(tracers[name] for name in keys(tracer
 #
 # `ρqᵗ` is the density of all water before the mixing and `ρqˣ` the water after it; `ρᵗ⁺` the density
 # of the mass that the layers then hold (with the vapor of the ground in the lowest).
-@kernel function _mix_tracer!(ρc, χ, γ, grid, ρ, ρᵗ⁺, ρqᵗ, ρqˣ, C, Fᵈ, Δt)
+@kernel function _mix_tracer_with_dry_air!(ρc, χ, γ, grid, ρ, ρᵗ⁺, ρqᵗ, ρqˣ, C, Fᵈ, Δt)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
@@ -836,7 +836,7 @@ function launch_tracer_mixing!(mixing, model, Δt)
     scratch = mixing.scratch
 
     for ρc in mixed_tracers(model)
-        launch!(grid.architecture, grid, :xy, _mix_tracer!,
+        launch!(grid.architecture, grid, :xy, _mix_tracer_with_dry_air!,
                 ρc, scratch.potential_temperature, scratch.eliminated_diagonal, grid, model.dynamics.density,
                 scratch.total_density, scratch.initial_water_density, water_densities(model),
                 scratch.conductances.scalar, scratch.dry_air_flux, Δt)
