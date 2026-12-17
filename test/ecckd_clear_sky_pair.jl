@@ -139,7 +139,7 @@ end
         surface = shared_surface(grid)
         sun = (; solar_position = FixedCosineZenith(FT(0.5)))
         all_sky, clear_sky = ecckd_model(grid, surface; sun...), ecckd_model(grid, surface; clouds = false, sun...)
-        _update_radiation!(all_sky, model) # fills the layer state
+        foreach(sky -> _update_radiation!(sky, model), (all_sky, clear_sky)) # fills the layer state of both
         workspace = all_sky.atmospheric_state
         gas_model = all_sky.longwave_solver.gas_model
         Ext = NumericalRadiationExt
@@ -156,8 +156,7 @@ end
                 recorded = Ext.RecordedGasOptics(clear_optics, g)
                 for k in 1:Ext.number_of_layers(workspace)
                     identical &= recording(g, k) === optics(g, k)
-                    terms = Ext.layer_gas_terms(optics, g, k)
-                    identical &= recorded(g, k) === Ext.add_layer_clouds(clear_optics, g, k, terms)
+                    identical &= recorded(g, k) === clear_optics(g, k)
                 end
             end
             @test identical
