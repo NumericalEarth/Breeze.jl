@@ -271,7 +271,7 @@ struct _QuotientBy{T}; n::T; end
 @inline (o::_QuotientBy)(d, s) = s / o.n              # d .= s ./ n
 function sisl_split_microphysics!(model, Δt, callbacks = [])
     G = model.timestepper.Gⁿ
-    Gp = Tuple(parent(f) for f in G)
+    Gp = map(parent, values(G))
     saved = get!(() -> map(similar, Gp), sisl_store(model), :split_saved)   # reused every step, freed with the model
     sisl_pair_update!(_second, saved, Gp)                      # saved ← G, one launch per shape
     FT = eltype(model.grid)
@@ -285,9 +285,9 @@ function sisl_split_microphysics!(model, Δt, callbacks = [])
     accumulate = SISL_FALLOUT_ACCUMULATE[] && nsub > 1
     rp = map(parent, regs)
     acc = accumulate ? map(zero, rp) : ()
-    names = Tuple(name for name in keys(prognostic_fields(model)) if name !== :pˢ)
-    fp = Tuple(parent(prognostic_fields(model)[name]) for name in names)
-    gp = Tuple(parent(G[name]) for name in names)
+    pf = Base.structdiff(prognostic_fields(model), NamedTuple{(:pˢ,)})     # every prognostic field but pˢ (compile-time key set)
+    fp = map(parent, values(pf))
+    gp = map(parent, values(NamedTuple{keys(pf)}(G)))
     for n in 1:nsub
         n > 1 && update_state!(model, callbacks; compute_tendencies = false)
         sisl_pair_update!(_zero_pair, Gp, Gp)                  # G ← 0
@@ -412,9 +412,35 @@ end
     i = @index(Global, Linear)
     _diffs!(i, args...)
 end
-_interleave(a, b) = foldl((acc, (x, y)) -> (acc..., x, y), zip(a, b); init = ())
-_interleave3(a, b, c) = foldl((acc, (x, y, z)) -> (acc..., x, y, z), zip(a, b, c); init = ())
+# Type-stable interleaving of the argument tuples of the batched kernels (the arguments are concrete tuples of arrays, so the
+# kernel launch below is resolved at compile time: no argument tuple is built at run time, no dynamic dispatch)
+@inline _il2(::Tuple{}, ::Tuple{}) = ()
+@inline _il2(a, b) = (first(a), first(b), _il2(Base.tail(a), Base.tail(b))...)
+@inline _il3(::Tuple{}, ::Tuple{}, ::Tuple{}) = ()
+@inline _il3(a, b, c) = (first(a), first(b), first(c), _il3(Base.tail(a), Base.tail(b), Base.tail(c))...)
+@inline _il5(::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}) = ()
+@inline _il5(a, b, c, d, e) = (first(a), first(b), first(c), first(d), first(e), _il5(Base.tail(a), Base.tail(b), Base.tail(c), Base.tail(d), Base.tail(e))...)
+_interleave(a, b) = _il2(a, b)
+_interleave3(a, b, c) = _il3(a, b, c)
+_interleave5(a, b, c, d, e) = _il5(a, b, c, d, e)
 _second(a, b) = b
+# Group the tuples `ts` (equal lengths, paired by position) by the TYPE of the elements of the first, at compile time, and call
+# `launch!` on the selected sub-tuples of each group. Arrays of one type may still differ in length: `launch!` checks it.
+@generated function _by_type(launch!, ts::Tuple...)
+    T1 = ts[1]
+    groups = Vector{Vector{Int}}(); seen = Any[]
+    for i in 1:fieldcount(T1)
+        t = fieldtype(T1, i); j = findfirst(==(t), seen)
+        if j === nothing; push!(seen, t); push!(groups, [i]) else push!(groups[j], i) end
+    end
+    stmts = Any[]
+    for idx in groups
+        args = [Expr(:tuple, [:(ts[$k][$i]) for i in idx]...) for k in 1:length(ts)]
+        push!(stmts, :(launch!($(args...))))
+    end
+    return Expr(:block, stmts..., :(nothing))
+end
+@inline _same_length(ds) = (n = length(first(ds)); all(d -> length(d) == n, ds))
 # f = ((x + c₁ L) + 2h n) − h n⁻ for every group of five arrays (the departure-point part; the expression and its order are those of
 # `departure_value!`'s broadcast), one launch per group of equal length
 @inline _deps!(i, c₁, h) = nothing
@@ -426,31 +452,52 @@ end
     i = @index(Global, Linear)
     _deps!(i, c₁, h, args...)
 end
-_interleave5(a, b, c, d, e) = foldl((acc, t) -> (acc..., t...), zip(a, b, c, d, e); init = ())
-function sisl_departure_value!(fs, xs, Ls, ns, n⁻s, c₁, h)
-    for n in unique(length.(fs))
-        k = findall(f -> length(f) == n, collect(fs))
-        _departure_value!(get_backend(fs[first(k)]), 256)(c₁, h, _interleave5(Tuple(fs[j] for j in k), Tuple(xs[j] for j in k), Tuple(Ls[j] for j in k),
-                                                                          Tuple(ns[j] for j in k), Tuple(n⁻s[j] for j in k)); ndrange = n)
+function _launch_departure!(c₁, h, fs, xs, Ls, ns, n⁻s)
+    if _same_length(fs)
+        _departure_value!(get_backend(first(fs)), 256)(c₁, h, _il5(fs, xs, Ls, ns, n⁻s); ndrange = length(first(fs)))
+    else   # arrays of one type but different lengths: one launch per length (the rare path)
+        for n in unique(length.(fs))
+            k = findall(f -> length(f) == n, collect(fs))
+            _departure_value!(get_backend(fs[first(k)]), 256)(c₁, h, _interleave5(Tuple(fs[j] for j in k), Tuple(xs[j] for j in k), Tuple(Ls[j] for j in k),
+                                                                                  Tuple(ns[j] for j in k), Tuple(n⁻s[j] for j in k)); ndrange = n)
+        end
     end
     return nothing
 end
-sisl_zero!(fields) = (ps = Tuple(parent(f) for f in fields); sisl_pair_update!(_zero_pair, ps, ps); nothing)   # fill!(·, 0), one launch per shape
+sisl_departure_value!(fs, xs, Ls, ns, n⁻s, c₁, h) =
+    _by_type((a, b, c, d, e) -> _launch_departure!(c₁, h, a, b, c, d, e), fs, xs, Ls, ns, n⁻s)
+sisl_zero!(fields) = (ps = map(parent, values(fields)); sisl_pair_update!(_zero_pair, ps, ps); nothing)   # fill!(·, 0), one launch per shape
+function _launch_pairs!(op, ds, ss)
+    if _same_length(ds)
+        _pair_update!(get_backend(first(ds)), 256)(op, _il2(ds, ss); ndrange = length(first(ds)))
+    else
+        for n in unique(length.(ds))
+            k = findall(d -> length(d) == n, collect(ds))
+            _pair_update!(get_backend(ds[first(k)]), 256)(op, _interleave(Tuple(ds[j] for j in k), Tuple(ss[j] for j in k)); ndrange = n)
+        end
+    end
+    return nothing
+end
 function sisl_pair_update!(op, ds, ss)
     isempty(ds) && return nothing
-    for n in unique(length.(ds))
-        k = findall(d -> length(d) == n, collect(ds))
-        _pair_update!(get_backend(ds[first(k)]), 256)(op, _interleave(Tuple(ds[j] for j in k), Tuple(ss[j] for j in k)); ndrange = n)
-    end
+    _by_type((d, s) -> _launch_pairs!(op, d, s), ds, ss)
     return nothing
 end
 # dᵢ = aᵢ − bᵢ for every triple, one launch per group of equal-length arrays
+function _launch_differences!(ds, as, bs)
+    if _same_length(ds)
+        _difference_into!(get_backend(first(ds)), 256)(_il3(ds, as, bs); ndrange = length(first(ds)))
+    else
+        for n in unique(length.(ds))
+            k = findall(d -> length(d) == n, collect(ds))
+            _difference_into!(get_backend(ds[first(k)]), 256)(_interleave3(Tuple(ds[j] for j in k), Tuple(as[j] for j in k), Tuple(bs[j] for j in k)); ndrange = n)
+        end
+    end
+    return nothing
+end
 function sisl_difference_into!(ds, as, bs)
     isempty(ds) && return nothing
-    for n in unique(length.(ds))
-        k = findall(d -> length(d) == n, collect(ds))
-        _difference_into!(get_backend(ds[first(k)]), 256)(_interleave3(Tuple(ds[j] for j in k), Tuple(as[j] for j in k), Tuple(bs[j] for j in k)); ndrange = n)
-    end
+    _by_type(_launch_differences!, ds, as, bs)
     return nothing
 end
 function sisl_divide_into!(ds, ss, ρ)
@@ -1026,8 +1073,7 @@ end
 
 # e = x − x_ref (u, v about rest; ρχ about its level means; pˢ about its mean), in `e`'s storage
 function deviation_from_reference!(e, x, fast, ρχ_ref, ρχ_name, F = 1, pᵗ = 0)
-    ks = Tuple(keys(x))
-    sisl_pair_update!(_second, Tuple(parent(e[k]) for k in ks), Tuple(parent(x[k]) for k in ks))   # e ← x, one launch per shape
+    sisl_pair_update!(_second, map(parent, values(NamedTuple{keys(x)}(e))), map(parent, values(x)))   # e ← x, one launch per shape
     columns(e[ρχ_name]) .*= F
     columns(e[ρχ_name]) .-= ρχ_ref   # kept as two passes: fused, the intermediate x·F is not rounded to the field type (not bitwise)
     if SISL_LOG_PS[]
@@ -1303,7 +1349,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     # Nⁿ = Gⁿ − L xⁿ
     deviation_from_reference!(e, xⁿ, fast, ρχ_ref, ρχ_name, F, pᵗ)
     linear_tendency!(Lx, e, fast, op, model, ρχ_name, F, m, θ_ref)
-    sisl_difference_into!(Tuple(parent(n) for n in N), Tuple(parent(G) for G in Gⁿ), Tuple(parent(L) for L in Lx))   # N = G − L
+    sisl_difference_into!(map(parent, values(N)), map(parent, values(Gⁿ)), map(parent, values(Lx)))   # N = G − L
     # test (2026-12-10, rain instability): no SETTLS extrapolation of the ρχ remainder (it holds the latent heating of the
     # microphysics, whose water sources are added forward): ½Δt N at departure and at arrival instead of 2Nⁿ − Nⁿ⁻¹
     SISL_THETA_NO_EXTRAP[] && (parent(N⁻[ρχ_name]) .= parent(N[ρχ_name]))
@@ -1459,10 +1505,10 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
                 δ = global_ps_shift(buffers.scratch, geometry.area, vec(surface(xⁿ.pˢ)), vec(surface(prognostic.pˢ)))   # device, 1 element
                 surface(prognostic.pˢ) .+= FT.(reshape(δ, 1, 1))
             end
-            ks = Tuple(k for k in keys(prognostic) if k !== :pˢ)
-            sisl_pair_update!(+, Tuple(parent(prognostic[k]) for k in ks), Tuple(parent(Lx[k]) for k in ks))
+            pf = Base.structdiff(prognostic, NamedTuple{(:pˢ,)})
+            sisl_pair_update!(+, map(parent, values(pf)), map(parent, values(NamedTuple{keys(pf)}(Lx))))
         else
-            sisl_pair_update!(+, Tuple(parent(f) for f in prognostic), Tuple(parent(d) for d in Lx))
+            sisl_pair_update!(+, map(parent, values(prognostic)), map(parent, values(Lx)))
         end
     end
     sisl_debug("correction", prognostic)
@@ -1484,7 +1530,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     sisl_debug_mass("(i) state set", model, ρχ_name, F)
     sisl_debug_water("(i) after SL + correction", model)
 
-    sisl_pair_update!(_second, Tuple(parent(a) for a in N⁻), Tuple(parent(b) for b in N))   # N⁻ ← N
+    sisl_pair_update!(_second, map(parent, values(N⁻)), map(parent, values(N)))   # N⁻ ← N
     ts.first_step[] = false
 
     sisl_mark!(model, "3 scalar interpolation + SI correction + fixers")
