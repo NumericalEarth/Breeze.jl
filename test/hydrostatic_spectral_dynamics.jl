@@ -2198,3 +2198,45 @@ end
         @test snapshots[3][name] == snapshots[1][name]
     end
 end
+
+# Two SISL models in one process: a hybrid model A, then a model B with other hybrid coefficients (other ΔA, ΔB, Δη, the same
+# number of levels). B's construction and first step must not change what A computes. The hybrid rows of the vertical mass density
+# used to be a module-level Ref set when a model's workspace was built (at its first step), so stepping B made A use B's rows.
+@testset "Two SISL models do not share state" begin
+    SISLExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    σ = collect(σ_faces)                       # 9 faces, ground first; both grids have their top at p = 0 and pˢ = 1e5 Pa
+    hybrid_a = PressureLevelVerticalDiscretization(zero(σ), σ)                          # p = 1e5 σ
+    hybrid_b = PressureLevelVerticalDiscretization(4e4 .* σ .* (1 .- σ), σ .^ 2)        # p = 6e4 σ² + 4e4 σ
+    φ = [grid.φᶜᶜᵃ[i, 1] for i in 1:N]
+    u₀ = [20 * cosd(φ[i]) * (0.5 + k / Nz) for i in 1:N, j in 1:1, k in 1:Nz]
+    v₀ = [5 * sind(2φ[i]) for i in 1:N, j in 1:1, k in 1:Nz]
+    θ₀ = [300 + 10 * cosd(2φ[i]) + 2k for i in 1:N, j in 1:1, k in 1:Nz]
+
+    function sisl_model(z)
+        g = spectral_column_grid(CPU(), FT; truncation = 31, z)
+        model = AtmosphereModel(g; dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
+                                coriolis = nothing, advection = SISLExt.SemiLagrangian())
+        @test model.timestepper isa SISLExt.SemiLagrangianSemiImplicitStep
+        set!(model; u = u₀, v = v₀, θ = θ₀)
+        return model
+    end
+
+    function run_a(with_b)
+        A = sisl_model(hybrid_a)
+        time_step!(A, 1200)                    # A's workspace exists before B does
+        if with_b
+            B = sisl_model(hybrid_b)
+            time_step!(B, 1200)                # B's workspace is built at its first step
+        end
+        time_step!(A, 1200); time_step!(A, 1200)
+        return Dict(name => copy(Array(interior(f))) for (name, f) in pairs(Oceananigans.prognostic_fields(A)))
+    end
+
+    alone = run_a(false)
+    shared = run_a(true)
+    @test all(isfinite, alone[:ρθ])
+    @test maximum(abs, alone[:u]) > 1                   # a flow, so that the trajectories matter
+    for name in keys(alone)
+        @test shared[name] == alone[name]
+    end
+end
