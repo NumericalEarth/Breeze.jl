@@ -62,7 +62,7 @@ end
     c = optics.column
     @inbounds begin
         workspace.direct_flux[g, c, k] = τ
-        workspace.stack_albedo[g, c, k] = Bₖ
+        k == 1 && (workspace.stack_albedo[g, c, k] = Bₖ) # the same for all work items: no divergence
         workspace.stack_albedo[g, c, k + 1] = Bₖ₊₁
     end
     return nothing
