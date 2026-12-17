@@ -203,7 +203,10 @@ a driver builds it for clear-sky diagnostics). `_update_radiation!(pair, model)`
 default each with its own `_update_radiation!`, all-sky first. A backend can solve a pair in one
 pass instead, where the two skies share their gas optics; it then decides at construction, with
 `clear_sky_fusion_mismatch`, whether this pair qualifies (`fused`). Values are compared
-only there, once; the fused solve itself reads every input from the all-sky model.
+only there, once; the fused solve itself reads every input from the all-sky model. The mole
+fractions, the ozone and the solar constant are among the values compared at construction and
+assumed constant during a run: if only one model's are changed later, the fused solve uses the
+all-sky model's for both skies.
 """
 struct ClearSkyPair{A, C}
     all_sky :: A
@@ -222,7 +225,7 @@ they can. Without a backend method no pair is fused.
 """
 clear_sky_fusion_mismatch(all_sky, clear_sky) = "no fused solve for these radiation models"
 
-# Today's behaviour: each sky by its own solve
+# The default: each sky by its own solve
 function solve_each_sky!(pair::ClearSkyPair, model)
     _update_radiation!(pair.all_sky, model)
     _update_radiation!(pair.clear_sky, model)

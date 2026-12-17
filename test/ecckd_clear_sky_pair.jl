@@ -100,6 +100,11 @@ end
                  row_batches = (; solar_position = FixedCosineZenith(FT(0.5)), column_batches = 3),
                  no_extension = (; solar_position = FixedCosineZenith(μ₀), overlying_atmosphere = nothing))
 
+        # These comparisons must stay bitwise (`ndiff == 0`), never `≈`. The shortwave gas terms of the
+        # clear sky wait in its `stack_albedo` and `source` scratch, which is right only because
+        # NumericalRadiation's `add_shortwave_gpoint_fluxes!` evaluates the optics of every layer before
+        # its adding passes write those two arrays. A release that interleaves the passes would give
+        # wrong clear-sky fluxes without an error, and this test is the only guard.
         for (name, kw) in pairs(cases), poison in (false, true)
             pair, separate_all, separate_clear = fused_and_separate(grid, model; all_kw = kw, clear_kw = kw, poison)
             @test pair.fused
