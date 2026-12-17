@@ -30,6 +30,10 @@ const NumericalRadiationExt = Base.get_extension(Breeze, :BreezeNumericalRadiati
 using .NumericalRadiationExt: ColumnWorkspace, EcCKDLongwave, EcCKDShortwave,
                               EcCKDRadiativeTransferModel, column_atmosphere, number_of_layers
 
+# The number of levels of every column that does not need another. The grid size is part of the type of the fields,
+# so a test on a grid of another size compiles its whole model again, even where an earlier test has the same model.
+const shared_levels = 16
+
 # A stand-in for an effective radius model the extension does not support yet
 struct VariableRadiusParticles end
 
@@ -193,7 +197,7 @@ previous_float_type = Oceananigans.defaults.FloatType
 
     @testset "Column state and overlying atmosphere [$(FT)]" for FT in test_float_types()
         Oceananigans.defaults.FloatType = FT
-        Nz = 16
+        Nz = shared_levels
         grid = radiation_column_grid(FT, Nz, 3kilometers)
         constants = ThermodynamicConstants()
 
@@ -311,7 +315,7 @@ previous_float_type = Oceananigans.defaults.FloatType
 
     @testset "Identities [$(FT)]" for FT in test_float_types()
         Oceananigans.defaults.FloatType = FT
-        Nz = 16
+        Nz = shared_levels
         grid = radiation_column_grid(FT, Nz, 3kilometers)
         constants = ThermodynamicConstants()
         ε = 0.98
@@ -343,7 +347,7 @@ previous_float_type = Oceananigans.defaults.FloatType
 
     @testset "Several columns [$(FT)]" for FT in test_float_types()
         Oceananigans.defaults.FloatType = FT
-        Nz = 8
+        Nz = shared_levels
         grid = RectilinearGrid(default_arch, FT; size = (2, 1, Nz), x = (0, 2), y = (0, 1), z = (0, 3kilometers),
                                topology = (Periodic, Periodic, Bounded))
         constants = ThermodynamicConstants()
@@ -384,7 +388,7 @@ previous_float_type = Oceananigans.defaults.FloatType
 
     @testset "Per-column solar constants [$(FT)]" for FT in test_float_types()
         Oceananigans.defaults.FloatType = FT
-        Nz = 8
+        Nz = shared_levels
         grid = RectilinearGrid(default_arch, FT; size = (2, 1, Nz), x = (0, 2), y = (0, 1), z = (0, 3kilometers),
                                topology = (Periodic, Periodic, Bounded))
         constants = ThermodynamicConstants()
@@ -424,7 +428,7 @@ previous_float_type = Oceananigans.defaults.FloatType
         # library: every column a place and season, with the TOA flux of its own case), and equals the
         # model with that column's sun as scalars
         Oceananigans.defaults.FloatType = FT
-        grid = RectilinearGrid(default_arch, FT; size = (2, 1, 8), x = (0, 2), y = (0, 1), z = (0, 3kilometers),
+        grid = RectilinearGrid(default_arch, FT; size = (2, 1, shared_levels), x = (0, 2), y = (0, 1), z = (0, 3kilometers),
                                topology = (Periodic, Periodic, Bounded))
         constants = ThermodynamicConstants()
         reference_state = ReferenceState(grid, constants; base_pressure = 101325, potential_temperature = 300)
@@ -450,11 +454,11 @@ previous_float_type = Oceananigans.defaults.FloatType
 
     @testset "Allocation scaling" begin
         # The update allocates only the fixed overhead of its kernel launches, not per column:
-        # 1 and 64 columns allocate the same, within 1 KiB
+        # 2 and 64 columns allocate the same, within 1 KiB
         Oceananigans.defaults.FloatType = Float64
         constants = ThermodynamicConstants()
-        allocations = map((1, 64)) do Nx
-            grid = RectilinearGrid(default_arch; size = (Nx, 1, 8), x = (0, Nx), y = (0, 1), z = (0, 3kilometers),
+        allocations = map((2, 64)) do Nx
+            grid = RectilinearGrid(default_arch; size = (Nx, 1, shared_levels), x = (0, Nx), y = (0, 1), z = (0, 3kilometers),
                                    topology = (Periodic, Periodic, Bounded))
             radiation = RadiativeTransferModel(grid, EcCKDOptics(), constants;
                                                surface_temperature = 300, surface_albedo = 0.1,
@@ -508,7 +512,7 @@ previous_float_type = Oceananigans.defaults.FloatType
 
     @testset "Scheduling" begin
         Oceananigans.defaults.FloatType = Float64
-        grid = radiation_column_grid(Float64, 8, 3kilometers)
+        grid = radiation_column_grid(Float64, shared_levels, 3kilometers)
         constants = ThermodynamicConstants()
         radiation = RadiativeTransferModel(grid, EcCKDOptics(), constants;
                                            surface_temperature = 300, surface_albedo = 0.1,
@@ -534,7 +538,7 @@ previous_float_type = Oceananigans.defaults.FloatType
 
     @testset "Table lookup search" begin
         Oceananigans.defaults.FloatType = Float64
-        grid = radiation_column_grid(Float64, 8, 3kilometers)
+        grid = radiation_column_grid(Float64, shared_levels, 3kilometers)
         constants = ThermodynamicConstants()
         fixed = NumericalRadiation.FixedBinarySearch()
 
@@ -668,7 +672,7 @@ previous_float_type = Oceananigans.defaults.FloatType
 
 @testset "Kernel path versus array path [$(FT)]" for FT in all_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 12
+    Nz = shared_levels
     grid = RectilinearGrid(default_arch, FT; size = (2, 1, Nz), x = (0, 2), y = (0, 1), z = (0, 3kilometers),
                            topology = (Periodic, Periodic, Bounded))
     constants = ThermodynamicConstants()

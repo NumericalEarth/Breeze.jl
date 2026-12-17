@@ -32,6 +32,10 @@ using Oceananigans.Fields: ZeroField, ZFaceField
 using Oceananigans.Operators: ℑzᵃᵃᶠ
 using Oceananigans.Advection: materialize_advection, adapt_advection_order
 
+# The grid size of every model that does not need another. The size is part of the type of the fields, so a
+# test on a grid of another size compiles its whole model again, even where an earlier test has the same model.
+const shared_size = (2, 2, 8)
+
 struct MockSurfaceFluxTransportModel{G, D, V, M, A, S, W}
     grid :: G
     dynamics :: D
@@ -193,7 +197,7 @@ end
 
 @testset "OneMomentCloudMicrophysics non-equilibrium time-stepping [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -219,7 +223,7 @@ end
 
 @testset "OneMomentCloudMicrophysics saturation adjustment time-stepping [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -242,7 +246,7 @@ end
 
 @testset "OneMomentCloudMicrophysics mixed-phase time-stepping [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -266,7 +270,7 @@ end
 
 @testset "OneMomentCloudMicrophysics precipitation rate diagnostic [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -305,7 +309,7 @@ end
 
 @testset "Setting specific microphysical variables [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -331,7 +335,7 @@ end
 
 @testset "Bottom precipitation flux diagnostic [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 4), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature=300)
 
@@ -811,7 +815,7 @@ end
 
 @testset "Bottom precipitation flux uses transport velocities [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 4), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -849,8 +853,7 @@ end
 # Consolidated simulation-based tests (reduced simulation times)
 @testset "Rain accumulation from autoconversion [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 10
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 1), y=(0, 1), z=(0, 1000),
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1), y=(0, 1), z=(0, 1000),
                            topology=(Periodic, Periodic, Bounded))
 
     constants = ThermodynamicConstants()
@@ -878,7 +881,7 @@ end
 
 @testset "ImpenetrableBoundaryCondition prevents rain from exiting domain [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 1), y=(0, 1), z=(0, 1),
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1), y=(0, 1), z=(0, 1000),
                            topology=(Periodic, Periodic, Bounded))
 
     constants = ThermodynamicConstants()
@@ -902,7 +905,7 @@ end
 
 @testset "Mixed-phase non-equilibrium time-stepping [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=260)
@@ -939,7 +942,7 @@ end
 
 @testset "sedimentation_velocity, condensate_liquid_fraction, and microphysical_velocities [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -994,7 +997,7 @@ end
 
 @testset "Diagnosed cloud condensate does not sediment [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), extent=(100, 100, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, extent=(100, 100, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=280)
@@ -1018,8 +1021,8 @@ end
 
 @testset "Sedimentation transports the condensate part of ρθ and ρs [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 8
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 100), y=(0, 100), z=(0, 800))
+    Nz = shared_size[3]
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 800))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -1119,9 +1122,9 @@ end
 
 @testset "Compressible sedimentation lets the mixture take up the departed mass [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 8
+    Nz = shared_size[3]
     Δz = FT(100)
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
 
     constants = ThermodynamicConstants()
     cloud_formation = SaturationAdjustment(FT; equilibrium=WarmPhaseEquilibrium())
@@ -1230,9 +1233,9 @@ end
 
 @testset "Sedimentation delivers the local content plus the converted upwind enthalpy [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 4
+    Nz = shared_size[3]
     Δz = FT(100)
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -1253,7 +1256,7 @@ end
     ρᵣ = model.dynamics.reference_state.density
     ρᵣᶠ(k) = @allowscalar ℑzᵃᵃᶠ(1, 1, k, grid, ρᵣ)
     q̄(k) = @allowscalar ℑzᵃᵃᶠ(1, 1, k, grid, μ.qʳ) # Centered(order=2) face reconstruction
-    Az = FT(100 * 100)
+    Az = FT(50 * 50)
     # The divergence of the content flux the tendency applies is minus the signed tendency.
     divergence(content, wᵗ, k) = -(@allowscalar Breeze.AtmosphereModels.sedimentation_tendency(
         1, 1, k, grid, values(model.sedimentation), wᵗ, content, model.dynamics, constants,
@@ -1311,9 +1314,9 @@ end
 
 @testset "Both formulations agree on the temperature change sedimentation causes [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 8
+    Nz = shared_size[3]
     Δz = FT(100)
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -1440,7 +1443,7 @@ end
 
 @testset "Mixed-phase sedimenting condensates and snow bottom flux [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=250)
@@ -1476,7 +1479,7 @@ end
 
 @testset "Mixed-phase non-equilibrium snow field materialization [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=260)
@@ -1516,8 +1519,7 @@ end
 
 @testset "MPNE1M snow processes time-stepping [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 10
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 1), y=(0, 1), z=(0, 1000),
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1), y=(0, 1), z=(0, 1000),
                            topology=(Periodic, Periodic, Bounded))
 
     constants = ThermodynamicConstants()
@@ -1598,7 +1600,7 @@ using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMic
 
 @testset "NumberConcentration: one-moment rain [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -1636,7 +1638,7 @@ end
 
 @testset "NumberConcentration: one-moment rain is zero in empty cells [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(1, 1, 3), x=(0, 100), y=(0, 100), z=(0, 300))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 800))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -1645,7 +1647,7 @@ end
     microphysics = OneMomentCloudMicrophysics()
     model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, microphysics)
 
-    # Rainy bottom cell, empty middle cell, and a slightly negative top cell.
+    # Rain in the bottom cell, a slightly negative content in the third, and nothing in the others.
     qʳ_value = FT(1e-3)
     set!(model; θ=300, qᵗ=FT(0.020), qʳ=(x, y, z) -> z < 100 ? qʳ_value : zero(FT))
     @allowscalar model.microphysical_fields.ρqʳ[1, 1, 3] = -FT(1e-6)
@@ -1664,7 +1666,7 @@ end
 
 @testset "NumberConcentration: one-moment snow (mixed phase) [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=260)
@@ -1698,7 +1700,7 @@ end
 
 @testset "NumberConcentration: unsupported species returns nothing [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -1716,7 +1718,7 @@ end
 
 @testset "NumberConcentration: two-moment returns prognostic field [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -1734,7 +1736,7 @@ end
 
 @testset "NumberConcentration: SaturationAdjustment errors [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     microphysics = SaturationAdjustment()
     model = AtmosphereModel(grid; microphysics)
@@ -1949,7 +1951,7 @@ end
 
 @testset "Mixed-phase 1M models make snow and keep rain non-negative [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size = (2, 2, 4), x = (0, 1_000), y = (0, 1_000), z = (0, 1_000))
+    grid = RectilinearGrid(default_arch; size = shared_size, x = (0, 1_000), y = (0, 1_000), z = (0, 1_000))
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure = 101325, potential_temperature = 255)
     dynamics = AnelasticDynamics(reference_state)
@@ -2059,7 +2061,7 @@ reference_profile(field) = Array(interior(field))[1, 1, :]
 
 @testset "set_to_mean! with precipitating microphysics [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1000), y=(0, 1000), z=(0, 1000))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1000), y=(0, 1000), z=(0, 1000))
     constants = ThermodynamicConstants(FT)
 
     # Rain varies horizontally so that the reference must hold its horizontal mean
@@ -2361,7 +2363,7 @@ end
 end
 
 function autoconversion_test_model(::Type{FT}, cloud_formation, parameters) where FT
-    grid = RectilinearGrid(default_arch, FT; size=(1, 1, 4), x=(0, 100), y=(0, 100), z=(0, 1000),
+    grid = RectilinearGrid(default_arch, FT; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 1000),
                            topology=(Periodic, Periodic, Bounded))
     constants = ThermodynamicConstants(FT)
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=290)
@@ -2394,7 +2396,7 @@ end
 function rain_tendency_with_vertical_velocity(model, w)
     set_cloudy_state!(model)
     # Prescribe w directly, bypassing the pressure projection in `set!`
-    interior(model.velocities.w, :, :, 2:4) .= w
+    interior(model.velocities.w, :, :, 2:model.grid.Nz) .= w
     return rain_tendency(model)
 end
 
@@ -2460,7 +2462,7 @@ end
     end
 
     @testset "AcousticRungeKutta3 time-averaged velocity" for cloud_formation in cloud_formations
-        grid = RectilinearGrid(default_arch, FT; size=(1, 1, 4), x=(0, 100), y=(0, 100), z=(0, 1000),
+        grid = RectilinearGrid(default_arch, FT; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 1000),
                                topology=(Periodic, Periodic, Bounded))
         model = compressible_autoconversion_model(grid, cloud_formation, convective, SplitExplicitTimeDiscretization())
         @test model.timestepper isa AcousticRungeKutta3
@@ -2473,7 +2475,7 @@ end
         @test rain_tendency(model) == at_rest
 
         # ...but the vertical velocity of the state does
-        interior(model.velocities.w, :, :, 2:4) .= 5w₀
+        interior(model.velocities.w, :, :, 2:model.grid.Nz) .= 5w₀
         moving = rain_tendency(model)
         @test all(moving.tendency .> at_rest.tendency)
         @test all(moving.precipitation .> at_rest.precipitation)
