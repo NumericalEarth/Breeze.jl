@@ -6,7 +6,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: ClearSkyPair, clear_sky_fusion_mismatch, _update_radiation!
+using Breeze.AtmosphereModels: ClearSkyPair, clear_sky_fusion_mismatch, _update_radiation!,
+                               diagnostic_restart_state, restore_diagnostic_restart_state!
 using Oceananigans
 using Oceananigans.Units
 using Oceananigans: prognostic_state, restore_prognostic_state!, prognostic_fields
@@ -221,19 +222,21 @@ end
             return nothing
         end
 
-        # The driver's checkpoint: every array of the model (a driver restores all reachable arrays; a
-        # copy stands for that here), each sky's restart state, and every workspace array of the clear
-        # sky (also its layer state, unused on the fused path)
+        # A checkpoint: the model's prognostic and diagnosed state, each sky's restart state, and every
+        # workspace array of the clear sky (also its layer state, unused on the fused path), which a
+        # checkpoint of every reachable array has
         clear_workspace_arrays(pair) = (w = pair.clear_sky.atmospheric_state;
                                         NamedTuple(n => getfield(w, n) for n in fieldnames(typeof(w)) if getfield(w, n) isa AbstractArray))
-        checkpoint(model, pair) = deepcopy((model = model,
+        checkpoint(model, pair) = deepcopy((model = prognostic_state(model),
+                                            diagnosed = diagnostic_restart_state(model),
                                             all_sky = prognostic_state(pair.all_sky),
                                             clear_sky = prognostic_state(pair.clear_sky),
                                             clear_workspace = map(Array, clear_workspace_arrays(pair))))
 
         function restore(saved)
-            _, pair = driver_setup()
-            model = deepcopy(saved.model)
+            model, pair = driver_setup()
+            restore_prognostic_state!(model, saved.model)
+            restore_diagnostic_restart_state!(model, saved.diagnosed)
             restore_prognostic_state!(pair.all_sky, saved.all_sky)
             restore_prognostic_state!(pair.clear_sky, saved.clear_sky)
             for (name, array) in pairs(clear_workspace_arrays(pair))

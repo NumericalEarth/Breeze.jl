@@ -110,6 +110,7 @@ const TEST_GROUPS = Dict(
         "clear_sky_radiative_transfer",
         "cloud_microphysics_1M",
         "distributed/terrain_seams",
+        "ecckd_clear_sky_pair",
         "ecckd_radiative_transfer",
         "ecckd_spectral_columns",
         "latitude_longitude_grid",

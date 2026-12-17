@@ -327,8 +327,10 @@ nothing of `clear` can diverge from it later; `clear` contributes its clouds (`n
 scratch and g-point rows, and its own cosine of the solar zenith angle, kept current for its readers.
 
 The layer-state arrays of `clear`'s workspace (gas amounts, stencils, interface temperatures and
-brackets, extension pressures) are neither written nor read on this path. They are kept so that
-checkpoints of every reachable array keep their keys (a strict restart rejects a changed key set).
+brackets, extension pressures) are neither written nor read on this path: their contents are stale.
+They are kept because the separate solve needs them, and so that a driver checkpoint of every
+reachable array keeps its keys. That matters only to a checkpoint that includes `atmospheric_state`
+and a restart that rejects a changed key set; `prognostic_state` does not save the workspace.
 """
 function solve_clear_sky_pair!(rtm, clear, model)
     assert_bound_surface_temperature(rtm)
