@@ -1,0 +1,47 @@
+#####
+##### Tendencies for CompressibleDynamics
+#####
+
+using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, ∂zᶜᶜᶠ
+
+##### Pressure gradient
+@inline AtmosphereModels.x_pressure_gradient(i, j, k, grid, d::CompressibleDynamics) = ∂xᶠᶜᶜ(i, j, k, grid, d.pressure)
+@inline AtmosphereModels.y_pressure_gradient(i, j, k, grid, d::CompressibleDynamics) = ∂yᶜᶠᶜ(i, j, k, grid, d.pressure)
+
+@inline function AtmosphereModels.z_pressure_gradient(i, j, k, grid, d::CompressibleDynamics)
+    ∂z_p = ∂zᶜᶜᶠ(i, j, k, grid, d.pressure)
+    ∂z_pᵣ = ∂z_reference_pressureᶜᶜᶠ(i, j, k, grid, d.reference_state)
+    return ∂z_p - ∂z_pᵣ
+end
+
+# For SplitExplicitTimeDiscretization's explicit pressure-gradient interface,
+# zero only the vertical PGF and buoyancy. The horizontal pressure gradient
+# remains available to ordinary explicit-tendency paths. Acoustic RK stages
+# use `SlowDynamics`, which zeros all momentum PGF components and then
+# reinstates the stage-entry horizontal PGF plus linearized perturbation PGF
+# inside the acoustic substep loop.
+@inline AtmosphereModels.explicit_z_pressure_gradient(i, j, k, grid,
+        d::CompressibleDynamics{<:SplitExplicitTimeDiscretization}) = zero(grid)
+@inline AtmosphereModels.explicit_buoyancy_forceᶜᶜᶠ(i, j, k, grid,
+        d::CompressibleDynamics{<:SplitExplicitTimeDiscretization}, args...) = zero(grid)
+
+@inline ∂z_reference_pressureᶜᶜᶠ(i, j, k, grid, ::Nothing) = false
+@inline ∂z_reference_pressureᶜᶜᶠ(i, j, k, grid, ref::ExnerReferenceState) = ∂zᶜᶜᶠ(i, j, k, grid, ref.pressure)
+
+##### Density tendency
+
+# Continuity equation ∂t ρ = -∇⋅(ρu): the negative divergence of the prognostic momentum.
+function AtmosphereModels.compute_dynamics_tendency!(model::CompressibleModel)
+    grid = model.grid
+    arch = grid.architecture
+    Gρ = model.timestepper.Gⁿ.ρᵈ
+    momentum = model.momentum
+    td = model.dynamics.time_discretization
+    launch!(arch, grid, :xyz, _compute_density_tendency!, Gρ, grid, momentum, td)
+    return nothing
+end
+
+@kernel function _compute_density_tendency!(Gρ, grid, momentum, td)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gρ[i, j, k] = - divᶜᶜᶜ(i, j, k, grid, momentum.ρu, momentum.ρv, momentum.ρw)
+end

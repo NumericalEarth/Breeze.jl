@@ -1,0 +1,110 @@
+#####
+##### The column diagnostics of the state, with the vertical mass flux of the spectral mass flux divergence
+#####
+
+# The vertical mass flux of continuity from the spectral mass flux divergence D, as
+# `_compute_vertical_mass_flux!` of HydrostaticDynamics does from the finite-volume one
+@kernel function _compute_spectral_vertical_mass_flux!(ρw, w, grid, B, ρ, D)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    ΣD = zero(grid)
+    for k in 1:Nz
+        @inbounds ΣD += D[i, k]
+    end
+
+    @inbounds begin
+        ρw[i, j, 1] = zero(grid)
+        w[i, j, 1] = zero(grid)
+
+        for k in 1:Nz-1
+            ΔB = B[i, j, k] - B[i, j, k+1]
+            ρw[i, j, k+1] = ρw[i, j, k] - D[i, k] + ΔB * ΣD
+            w[i, j, k+1] = 2 * ρw[i, j, k+1] / (ρ[i, j, k] + ρ[i, j, k+1])
+        end
+
+        ρw[i, j, Nz+1] = zero(grid)
+        w[i, j, Nz+1] = zero(grid)
+    end
+end
+
+function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::DrySpectralHydrostaticModel)
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    u, v, w = model.velocities
+    θ = flux_carried_value(model.formulation)
+    cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
+    transport = spectral_transport(model)
+
+    validate_dry_state(model)
+    check_transport(transport, model.timestepper)
+
+    launch!(arch, grid, :xy, _compute_geopotential!,
+            dynamics.geopotential, grid, dynamics.surface_geopotential,
+            θ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
+    compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
+
+    rediagnose_layer_density!(grid, model, θ)
+
+    compute_spectral_derivatives!(transport, model)
+
+    D = grid_data(dynamics.horizontal_operator.grid_scratch.D)
+    launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
+            dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
+    set_transport_mass_flux!(transport, model)
+
+    fill_scalar_halos!(grid, (dynamics.geopotential, dynamics.vertical_mass_flux, w))
+
+    compute_hydrostatic_heights!(dynamics.height_coordinate, grid, dynamics, θ, model.thermodynamic_constants)
+
+    return nothing
+end
+
+# Moist air: the column diagnostics of `MoistHydrostaticModel` (the density potential temperature θᵨ, the
+# geopotential and the depths integrated with it, the fall speed of rain), with the vertical mass flux
+# of the spectral mass flux divergence. The potential temperature that the spectral flux carries is the
+# liquid-ice one; the geopotential whose gradient is taken is that of θᵨ.
+function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpectralHydrostaticModel)
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    constants = model.thermodynamic_constants
+    u, v, w = model.velocities
+    χ = flux_carried_value(model.formulation)
+    θᵨ = dynamics.moisture.density_potential_temperature
+    cᵖᵈ = constants.dry_air.heat_capacity
+    g = constants.gravitational_acceleration
+    water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+    transport = spectral_transport(model)
+
+    check_transport(transport, model.timestepper)
+    compute_density_potential_temperature!(θᵨ, model)
+
+    launch!(arch, grid, :xy, _compute_geopotential!,
+            dynamics.geopotential, grid, dynamics.surface_geopotential,
+            θᵨ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
+    compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
+
+    rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+
+    compute_spectral_derivatives!(transport, model)
+
+    D = grid_data(dynamics.horizontal_operator.grid_scratch.D)
+    launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
+            dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
+    set_transport_mass_flux!(transport, model)
+
+    isnothing(water.wʳ) ||
+        launch!(arch, grid, :xyz, _compute_rain_sedimentation_velocity!,
+                water.wʳ, grid, model.microphysics, dynamics.density, water.ρqʳ,
+                θᵨ, dynamics.interface_exner_function, dynamics.pressure, model.temperature,
+                water.qᵛ, water.qˡ, water.qⁱ, constants, cᵖᵈ, g)
+
+    fill_scalar_halos!(grid, (χ, θᵨ, dynamics.geopotential, water_mass_fractions(model)...))
+    fill_scalar_halos!(grid, (dynamics.vertical_mass_flux, w))
+
+    compute_hydrostatic_heights!(dynamics.height_coordinate, grid, dynamics, θᵨ, constants)
+
+    return nothing
+end
