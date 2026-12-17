@@ -1,5 +1,6 @@
 #####
-##### MPI worker script, launched on several ranks by `test/distributed/terrain_seams.jl`.
+##### MPI worker script, one of the cases that `all_cases.jl` runs in one process on several ranks
+##### (launched by `test/distributed/mpi_cases_x.jl` and `mpi_cases_xy.jl`). It also runs on its own.
 #####
 ##### Runs a terrain-following, split-explicit `CompressibleDynamics` case with WENO momentum
 ##### advection and a turbulence closure on a `Distributed` grid, and compares the reconstructed
@@ -18,33 +19,20 @@
 ##### Uses one GPU per rank when CUDA is functional and there are at least as many devices as ranks.
 #####
 
+isdefined(Main, :DistributedTestSetup) || include(joinpath(@__DIR__, "common.jl"))
+
+module TerrainSeams
+
+using ..DistributedTestSetup
 using MPI
-MPI.Init()
 
 using Breeze
 using Oceananigans
-using Oceananigans.DistributedComputations: Distributed, Partition, reconstruct_global_field
-using CUDA: CUDA
+using Oceananigans.DistributedComputations: Distributed, reconstruct_global_field
 using Test
-
-const comm = MPI.COMM_WORLD
-const rank = MPI.Comm_rank(comm)
-const nranks = MPI.Comm_size(comm)
-
-const use_gpu = CUDA.functional() && length(CUDA.devices()) >= nranks
-const child_architecture = use_gpu ? GPU() : CPU()
 
 # Rounding differs between CPU and GPU, so the comparison with the serial CPU run is looser on GPU.
 const rtol = use_gpu ? 1e-6 : 1e-8
-
-const partition_name = isempty(ARGS) ? "xy" : ARGS[1]
-
-function partition_for(name, nranks)
-    name == "x"  && return Partition(nranks, 1)
-    name == "y"  && return Partition(1, nranks)
-    name == "xy" && return Partition(2, nranks ÷ 2)
-    error("Unknown partition $(repr(name))")
-end
 
 const Lx, Ly, Lz = 10000, 10000, 5000
 
@@ -88,19 +76,30 @@ compared_fields(model) = Oceananigans.prognostic_fields(model)
 
 # WENO(order=9) fits a halo of 5 in the interior, but not at face N + 1 on a seam between ranks.
 @testset "Terrain halo too small for seams on Distributed($(partition_name))" begin
-    arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
+    arch = distributed_architecture()
     @test_throws ArgumentError AtmosphereModel(terrain_grid(arch); dynamics=terrain_dynamics(), advection=WENO(order=9))
 end
 
+# Bottom momentum fluxes that vary in x and y, so each seam face carries its own flux. The face past
+# the interior on a seam is computed locally, so its flux boundary conditions must be added there too.
+ρu_flux(x, y, t) = -(1 + sin(2π * x / Lx) * cos(2π * y / Ly) / 2) / 2
+ρv_flux(x, y, t) = -(1 + cos(2π * x / Lx) * sin(2π * y / Ly) / 2) / 4
+momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρu_flux)),
+                         ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
+
 closures = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure())
+
+# The case without a closure also carries the bottom momentum fluxes.
+seam_boundary_conditions(closure) = isnothing(closure) ? momentum_flux_bcs() : NamedTuple()
 
 for closure in closures
     @testset "Terrain seams on Distributed($(partition_name)) with $(nameof(typeof(closure))) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
-        arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
-        model = terrain_simulation(arch, closure)
+        arch = distributed_architecture()
+        boundary_conditions = seam_boundary_conditions(closure)
+        model = terrain_simulation(arch, closure; boundary_conditions)
         @test model.clock.iteration == 3
 
-        serial_model = rank == 0 ? terrain_simulation(CPU(), closure) : nothing
+        serial_model = rank == 0 ? terrain_simulation(CPU(), closure; boundary_conditions) : nothing
 
         distributed_fields = compared_fields(model)
         for name in keys(distributed_fields)
@@ -117,31 +116,7 @@ for closure in closures
     end
 end
 
-# Bottom momentum fluxes that vary in x and y, so each seam face carries its own flux. The face past
-# the interior on a seam is computed locally, so its flux boundary conditions must be added there too.
-ρu_flux(x, y, t) = -(1 + sin(2π * x / Lx) * cos(2π * y / Ly) / 2) / 2
-ρv_flux(x, y, t) = -(1 + cos(2π * x / Lx) * sin(2π * y / Ly) / 2) / 4
-momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρu_flux)),
-                         ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
-
-@testset "Terrain seams with bottom momentum fluxes on Distributed($(partition_name)) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
-    arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
-    model = terrain_simulation(arch, nothing; boundary_conditions=momentum_flux_bcs())
-    serial_model = rank == 0 ? terrain_simulation(CPU(), nothing; boundary_conditions=momentum_flux_bcs()) : nothing
-
-    distributed_fields = compared_fields(model)
-    for name in keys(distributed_fields)
-        global_field = reconstruct_global_field(distributed_fields[name])
-
-        if rank == 0
-            distributed_data = Array(interior(global_field))
-            serial_data = Array(interior(compared_fields(serial_model)[name]))
-            @test !any(isnan, distributed_data)
-            @info "$(name) with bottom momentum fluxes: max difference $(maximum(abs, distributed_data .- serial_data))"
-            @test distributed_data ≈ serial_data rtol=rtol
-        end
-    end
-end
-
 MPI.Barrier(comm)
 rank == 0 && println("DISTRIBUTED_TERRAIN_SEAMS_OK")
+
+end # module

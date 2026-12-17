@@ -371,16 +371,24 @@ end
 
 Return a `KernelFunctionOperation` representing equivalent potential temperature ``θᵉ``.
 
-Equivalent potential temperature is conserved during moist adiabatic processes
+Equivalent potential temperature is conserved during reversible moist adiabatic processes
 (including condensation and evaporation) and is useful for identifying air masses
-and tracking convective processes. Following [Emanuel1994](@cite Emanuel1994) equation 4.5.11:
+and tracking convective processes. We use equation 4.5.11 by [Emanuel1994](@cite Emanuel1994),
+written with mass fractions instead of mixing ratios:
 
 ```math
-θᵉ = T \\left(\\frac{p₀}{p}\\right)^{Rᵈ/cᵖᵐ} \\exp\\left(\\frac{ℒˡ qᵛ}{cᵖᵐ T}\\right) ℋ^γ
+θᵉ = T \\left(\\frac{pˢᵗ}{pᵈ}\\right)^{qᵈ Rᵈ / cᵖᵗ} ℋ^{- qᵛ Rᵛ / cᵖᵗ} \\exp\\left(\\frac{ℒˡ qᵛ}{cᵖᵗ T}\\right) ,
+\\qquad cᵖᵗ = qᵈ cᵖᵈ + qᵗ cˡ ,
 ```
 
-where ``ℒˡ`` is the latent heat of vaporization, ``qᵛ`` is the vapor mass fraction,
-``ℋ`` is the relative humidity, and ``γ = -Rᵛ qᵛ / cᵖᵐ``.
+where ``pᵈ = p - pᵛ`` is the partial pressure of dry air, ``qᵈ`` is the dry air mass fraction,
+``qᵛ`` is the vapor mass fraction, ``qᵗ`` is the total moisture mass fraction,
+``ℋ = pᵛ / pᵛ⁺`` is the relative humidity over a planar liquid surface,
+``ℒˡ(T)`` is the latent heat of vaporization at temperature ``T``,
+``cᵖᵈ`` is the heat capacity of dry air and ``cˡ`` is the heat capacity of liquid water.
+Emanuel's mixing ratio form follows on dividing the numerator and denominator of each exponent by ``qᵈ``.
+The heat capacity ``cᵖᵗ`` counts all water as liquid, so that it does not change when water changes phase.
+Ice is not treated separately: any ice counts as liquid in ``cᵖᵗ``.
 
 # Arguments
 
@@ -407,7 +415,7 @@ Field(θᵉ)
 ├── operand: KernelFunctionOperation at (Center, Center, Center)
 ├── status: time=0.0
 └── data: 3×3×14 StaticStridesOffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
-    └── max=326.162, min=325.851, mean=326.006
+    └── max=327.052, min=327.052, mean=327.052
 ```
 
 # References
@@ -451,18 +459,22 @@ by [Durran and Klemp (1982)](@cite DurranKlemp1982), who show that the moist Bru
 frequency ``Nᵐ`` is correctly expressed in terms of the vertical gradient of a
 moist-conservative variable.
 
-The formulation is based on equation (17) by [Durran and Klemp (1982)](@cite DurranKlemp1982):
+Following equation (17) by [Durran and Klemp (1982)](@cite DurranKlemp1982), ``θᵇ`` is the
+temperature whose dry-air entropy ``cᵖᵈ \\log θᵇ`` equals the reversible moist entropy per unit
+mass of dry air:
 
 ```math
-θᵇ = θᵉ \\left( \\frac{T}{Tᵣ} \\right)^{cˡ qˡ / cᵖᵐ}
+θᵇ = Tᵣ \\left( \\frac{θᵉ}{Tᵣ} \\right)^{cᵖᵗ / (qᵈ cᵖᵈ)} ,
+\\qquad cᵖᵗ = qᵈ cᵖᵈ + qᵗ cˡ ,
 ```
 
-where ``θᵉ`` is the equivalent potential temperature, ``T`` is temperature, ``Tᵣ`` is
-the energy reference temperature, ``cˡ`` is the heat capacity of liquid water,
-``qᵗ`` is the total moisture specific humidity, and ``cᵖᵐ`` is the moist air heat capacity.
+where ``θᵉ`` is the [`EquivalentPotentialTemperature`](@ref), ``Tᵣ`` is the energy reference temperature,
+``qᵈ`` is the dry air mass fraction, ``qᵗ`` is the total moisture mass fraction,
+``cᵖᵈ`` is the heat capacity of dry air, and ``cˡ`` is the heat capacity of liquid water.
+This is the same as ``θᵉ_d (T / Tᵣ)^{cˡ qᵗ / (qᵈ cᵖᵈ)}``, the form of Durran and Klemp (1982),
+where ``θᵉ_d`` is ``θᵉ`` with ``cᵖᵗ / qᵈ`` replaced by ``cᵖᵈ`` in its three exponents.
 
-This quantity is conserved along moist adiabats and is appropriate for use in stability
-calculations in saturated atmospheres.
+Since ``θᵉ`` and ``qᵗ`` are both conserved along reversible moist adiabats, so is ``θᵇ``.
 
 # Arguments
 
@@ -489,7 +501,7 @@ Field(θᵇ)
 ├── operand: KernelFunctionOperation at (Center, Center, Center)
 ├── status: time=0.0
 └── data: 3×3×14 StaticStridesOffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
-    └── max=326.162, min=325.851, mean=326.006
+    └── max=329.536, min=329.536, mean=329.536
 ```
 
 # References
@@ -530,6 +542,47 @@ end
 @inline liquid_ice_potential_temperature(flavor::AbstractLiquidIceFlavor, T, p, pˢᵗ, q, constants) =
     Thermodynamics.potential_temperature_from_temperature(T, p, pˢᵗ, constants, q, flavor.exner_exponent)
 
+# Heat capacity of dry air plus total water held as liquid, ``cᵖᵗ = qᵈ cᵖᵈ + qᵗ cˡ``.
+# Unlike ``cᵖᵐ``, it does not change when water changes phase.
+@inline function equivalent_heat_capacity(q, constants)
+    qᵈ = Thermodynamics.dry_air_mass_fraction(q)
+    qᵗ = Thermodynamics.total_specific_moisture(q)
+    cᵖᵈ = constants.dry_air.heat_capacity
+    cˡ = constants.liquid.heat_capacity
+    return qᵈ * cᵖᵈ + qᵗ * cˡ
+end
+
+# Equation 4.5.11 in Emanuel (1994), written with mass fractions instead of mixing ratios.
+@inline function equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+    Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = vapor_gas_constant(constants)
+    qᵈ = Thermodynamics.dry_air_mass_fraction(q)
+    qᵛ = q.vapor
+    cᵖᵗ = equivalent_heat_capacity(q, constants)
+
+    # Partial pressures of vapor and dry air
+    ρ = Thermodynamics.density(T, p, q, constants)
+    pᵛ = Thermodynamics.vapor_pressure(T, ρ, qᵛ, constants)
+    pᵈ = p - pᵛ
+
+    # Relative humidity over liquid and latent heat of vaporization at temperature T
+    ℋ = pᵛ / saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    ℒˡ = liquid_latent_heat(T, constants)
+
+    return T * (pˢᵗ / pᵈ)^(qᵈ * Rᵈ / cᵖᵗ) * ℋ^(- qᵛ * Rᵛ / cᵖᵗ) * exp(ℒˡ * qᵛ / (cᵖᵗ * T))
+end
+
+# θᵇ = Tᵣ (θᵉ / Tᵣ)^(cᵖᵗ / qᵈ cᵖᵈ), which is θᵉ (T / Tᵣ)^(cˡ rᵗ / cᵖᵈ) of Durran and Klemp (1982)
+# when θᵉ is defined with the dry-air heat capacity cᵖᵈ in place of cᵖᵗ / qᵈ.
+@inline function stability_equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+    θᵉ = equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+    Tᵣ = constants.energy_reference_temperature
+    qᵈ = Thermodynamics.dry_air_mass_fraction(q)
+    cᵖᵈ = constants.dry_air.heat_capacity
+    cᵖᵗ = equivalent_heat_capacity(q, constants)
+    return Tᵣ * (θᵉ / Tᵣ)^(cᵖᵗ / (qᵈ * cᵖᵈ))
+end
+
 function (d::MoistPotentialTemperatureKernelFunction)(i, j, k, grid)
     @inbounds begin
         p = d.pressure[i, j, k]
@@ -541,23 +594,11 @@ function (d::MoistPotentialTemperatureKernelFunction)(i, j, k, grid)
 
     constants = d.thermodynamic_constants
     q = grid_moisture_fractions(i, j, k, grid, d.microphysics, ρ, qᵛᵉ, d.microphysical_fields)
-    qᵛ = q.vapor
-    qˡ = q.liquid
-
-    # Extract thermodynamic constants
-    Rᵈ = dry_air_gas_constant(constants)
-    Rᵛ = vapor_gas_constant(constants)
-
-    # Plain properties
-    Rᵐ = mixture_gas_constant(q, constants)
-    cᵖᵐ = mixture_heat_capacity(q, constants)
-    Πᵐ = (p / pˢᵗ)^(Rᵐ / cᵖᵐ)
-
-    # Plain potential temperature (used as a base for several others)
-    θ = T / Πᵐ
 
     θ★ = if d.flavor isa AbstractPlainFlavor
-        θ
+        Rᵐ = mixture_gas_constant(q, constants)
+        cᵖᵐ = mixture_heat_capacity(q, constants)
+        T / (p / pˢᵗ)^(Rᵐ / cᵖᵐ)
 
     elseif d.flavor isa AbstractLiquidIceFlavor
         # Liquid-ice potential temperature, as LiquidIcePotentialTemperatureFormulation defines it
@@ -567,33 +608,11 @@ function (d::MoistPotentialTemperatureKernelFunction)(i, j, k, grid)
         # Virtual potential temperature
         virtual_potential_temperature(T, p, pˢᵗ, q, constants)
 
+    elseif d.flavor isa AbstractStabilityEquivalentFlavor
+        stability_equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+
     elseif d.flavor isa AbstractEquivalentFlavor
-        # Saturation specific humidity over a liquid surface
-        surface = PlanarLiquidSurface()
-        ℋ = relative_humidity(T, p, q, constants, surface)
-        γ = - Rᵛ * qᵛ / cᵖᵐ
-
-        # Latent heat of vaporization at temperature T
-        ℒˡ = liquid_latent_heat(T, constants)
-
-        # Equation 4.5.11 in Emanuel 1994
-        # See also equation 17 in Durran & Klemp 1982
-        # TODO: many things here...
-        # - Equation 4.5.11 (and Emmanuel 1994's whole development) via moist entropy uses mixing ratios.
-        # - I have (mostly) guessed about these expressions, which we must form in terms
-        #   of mass fractions.
-        # - When this is verified, the math should be written in the documentation.
-        # - Could this also be written θᵉ = θ * exp(ℒˡ * qᵛ / (cᵖᵐ * T)) * ℋ^γ ?
-        θᵉ = T * (pˢᵗ / p)^(Rᵈ / cᵖᵐ) * exp(ℒˡ * qᵛ / (cᵖᵐ * T)) * ℋ^γ
-
-        if d.flavor isa AbstractStabilityEquivalentFlavor
-            # Equation 16, Durran & Klemp 1982
-            Tᵣ = constants.energy_reference_temperature
-            cˡ = constants.liquid.heat_capacity
-            θᵉ * (T / Tᵣ)^(cˡ * qˡ / cᵖᵐ)
-        else # d.flavor isa AbstractEquivalentFlavor (but not stability)
-            θᵉ
-        end
+        equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
     end
 
     # Return specific or density-weighted value
