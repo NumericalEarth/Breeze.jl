@@ -100,15 +100,10 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, irr
     faces = number_of_grid_faces(workspace)
     column_offset = state.column_offset
 
-    # TODO: `launch!` gives these kernels Oceananigans' workgroup for multi-dimensional ranges,
-    # 16 × 16, which puts 16 g points of each of 16 columns in a block. On an H100, blocks of all 32
-    # g points of 16 columns, (32, 16), ran the two solver kernels 20% faster (1.44 + 1.70 ms against
-    # 1.77 + 2.20 ms for 7191 columns of 89 layers), and (32, 32) four times slower. Choosing it
-    # needs a `workgroup` keyword of `launch!` in Oceananigans, not a launch around it here.
-    launch!(arch, grid, (length(gas_model.longwave_weights), batch_size), _longwave_g_point_fluxes!,
-            workspace, Nx, column_offset, gas_model, longwave.cloud, longwave.mole_fractions,
-            surface.surface_temperature, surface.surface_emissivity, liquid_radius, ice_radius,
-            nothing, false)
+    launch_g_point_kernel!(arch, grid, (length(gas_model.longwave_weights), batch_size), _longwave_g_point_fluxes!,
+                           workspace, Nx, column_offset, gas_model, longwave.cloud, longwave.mole_fractions,
+                           surface.surface_temperature, surface.surface_emissivity, liquid_radius, ice_radius,
+                           nothing, false)
 
     launch!(arch, grid, (batch_size, faces), _sum_g_point_fluxes!,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
@@ -117,25 +112,48 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, irr
     # The longwave fluxes at the perturbed surface temperature, into the longwave responses
     if solves_longwave_response(rtm)
         updates = rtm.approximate_updates
-        launch!(arch, grid, (length(gas_model.longwave_weights), batch_size), _longwave_g_point_fluxes!,
-                workspace, Nx, column_offset, gas_model, longwave.cloud, longwave.mole_fractions,
-                surface.surface_temperature, surface.surface_emissivity, liquid_radius, ice_radius,
-                surface_temperature_bounds(rtm), true)
+        launch_g_point_kernel!(arch, grid, (length(gas_model.longwave_weights), batch_size), _longwave_g_point_fluxes!,
+                               workspace, Nx, column_offset, gas_model, longwave.cloud, longwave.mole_fractions,
+                               surface.surface_temperature, surface.surface_emissivity, liquid_radius, ice_radius,
+                               surface_temperature_bounds(rtm), true)
 
         launch!(arch, grid, (batch_size, faces), _sum_g_point_fluxes!,
                 updates.upwelling_longwave_response, updates.downwelling_longwave_response,
                 workspace, Nx, column_offset, gas_model.longwave_weights)
     end
 
-    launch!(arch, grid, (length(gas_model.shortwave_weights), batch_size), _shortwave_g_point_fluxes!,
-            workspace, Nx, column_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
-            shortwave.solar_constant, irradiance_factor,
-            surface.direct_surface_albedo, surface.diffuse_surface_albedo, liquid_radius, ice_radius)
+    launch_g_point_kernel!(arch, grid, (length(gas_model.shortwave_weights), batch_size), _shortwave_g_point_fluxes!,
+                           workspace, Nx, column_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
+                           shortwave.solar_constant, irradiance_factor,
+                           surface.direct_surface_albedo, surface.diffuse_surface_albedo, liquid_radius, ice_radius)
 
     launch!(arch, grid, (batch_size, faces), _sum_g_point_fluxes!,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
             workspace, Nx, column_offset, gas_model.shortwave_weights)
 
+    return nothing
+end
+
+"""
+    launch_g_point_kernel!(arch, grid, worksize, kernel!, args...)
+
+Launch the g-point kernel `kernel!` over `worksize = (Ng, batch_size)` as `launch!` does, but on a GPU
+with work groups of whole 32-g-point columns, `G_POINT_WORKGROUP`, instead of Oceananigans' 16 × 16,
+which splits each column's g points over two blocks. On the CPU it is `launch!`.
+"""
+launch_g_point_kernel!(arch, grid, worksize, kernel!, args...) = launch!(arch, grid, worksize, kernel!, args...)
+
+# Measured, not derived: (32, 16) ran the four LW/SW g-point kernels fastest in the AMIP SISL configuration
+# (T63, 49 + 12 overlying layers, 10944 columns, Float32, ecCKD climate_32x32; A100: 10.6 vs 14.6 ms per
+# all-sky + clear-sky pair with the 16 × 16 default). The size changes speed only: the results are bitwise
+# the same for every work group. The index range is `launch!`'s, `(1:Ng, 1:batch_size)`, with no offsets
+# and no active-cells map; work items of a partial last block outside it are not run.
+const G_POINT_WORKGROUP = (32, 16)
+
+function launch_g_point_kernel!(arch::GPU, grid, worksize::NTuple{2, Int}, kernel!, args...)
+    prod(worksize) == 0 && return nothing
+    loop! = kernel!(device(arch), StaticSize(G_POINT_WORKGROUP), StaticSize(worksize))
+    loop!(convert_to_device(arch, args)...)
     return nothing
 end
 

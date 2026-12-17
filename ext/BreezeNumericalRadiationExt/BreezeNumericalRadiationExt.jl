@@ -41,7 +41,7 @@ using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           add_cloud_scattering_layer, cloud_absorption_optical_depth,
                           streaming_longwave_fluxes!, ShortwaveColumnScratch, streaming_shortwave_fluxes!
 
-using Oceananigans.Architectures: architecture, on_architecture, array_type
+using Oceananigans.Architectures: GPU, architecture, on_architecture, array_type, device, convert_to_device
 using Oceananigans.Fields: ZFaceField, CenterField, AbstractField
 using Oceananigans.Grids: AbstractGrid, Center, Face, znode, znodes
 using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ, ∂zᶜᶜᶠ
@@ -49,7 +49,7 @@ using Oceananigans.Utils: launch!, IterationInterval, prettysummary
 
 using Adapt: Adapt, adapt
 using GPUArraysCore: @allowscalar
-using KernelAbstractions: @kernel, @index
+using KernelAbstractions: @kernel, @index, StaticSize
 using DocStringExtensions: TYPEDEF
 
 include("overlying_atmosphere.jl")
