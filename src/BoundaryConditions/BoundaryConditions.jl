@@ -20,6 +20,7 @@ export BulkDragFunction,
        DefaultGustiness,
        TKEGustiness,
        PolynomialCoefficient,
+       SimilarityDragCoefficient,
        FittedStabilityFunction,
        StabilityFunction,
        RichardsonNumberMapping,
@@ -96,6 +97,7 @@ surface_layer_state(model) = surface_layer_state(Oceananigans.fields(model),
 include("filtered_surface_state.jl")
 include("wall_faces.jl")
 include("polynomial_bulk_coefficient.jl")
+include("similarity_drag_coefficient.jl")
 include("gustiness.jl")
 include("bulk_drag.jl")
 include("bulk_scalar_fluxes.jl")
@@ -355,6 +357,12 @@ function resolve_moisture_availability(β::Number, coef::PolynomialCoefficient)
                             "PolynomialCoefficient has moisture_availability = $βᶜ"))
     return β
 end
+
+# A `SimilarityDragCoefficient` is a drag coefficient. It takes the surface buoyancy flux as
+# given, so it has no transfer coefficient for the scalars to offer
+materialize_coefficient(::SimilarityDragCoefficient, grid, dynamics, microphysics, constants, ::Val{:scalar}) =
+    throw(ArgumentError("SimilarityDragCoefficient is a drag coefficient for BulkDrag. Use a number or a " *
+                        "PolynomialCoefficient for the transfer coefficient of a bulk heat or vapor flux."))
 
 #####
 ##### Materialize BulkDrag: convert surface field and materialize coefficient

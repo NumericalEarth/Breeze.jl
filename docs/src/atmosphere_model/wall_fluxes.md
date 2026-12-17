@@ -68,6 +68,48 @@ materialize_gustiness(DefaultGustiness(), TKEBasedTurbulenceClosure())
 TKEGustiness{Float64}(coefficient=0.816497, minimum=0.5)
 ```
 
+## Drag over a surface with a prescribed buoyancy flux
+
+Large-eddy simulations often prescribe the heat flux at the surface rather than its temperature.
+The stability of the surface layer then follows from that flux, and a
+[`SimilarityDragCoefficient`](@ref Breeze.BoundaryConditions.SimilarityDragCoefficient) is the
+drag coefficient of Monin–Obukhov similarity theory for it. With ``Ũ`` the wind speed at the
+height ``h`` of the first cell center, ``ℓʳ`` the roughness length and ``B`` the surface buoyancy
+flux, it solves
+
+```math
+κ Ũ / u★ = \ln(h / ℓʳ) - Ψᴰ(h / L) + Ψᴰ(ℓʳ / L), \qquad L = - u★³ / (κ B),
+```
+
+for the friction velocity ``u★``, and the drag coefficient ``Cᴰ = (u★ / Ũ)²`` gives the stress
+``ρˢ u★²``. Over a surface that heats dry air with the kinematic flux ``w′θ′`` the buoyancy flux
+is ``B = g w′θ′ / θ``:
+
+```jldoctest walls
+coefficient = SimilarityDragCoefficient(roughness_length=0.1, buoyancy_flux=9.81 * 0.12 / 300)
+
+# output
+SimilarityDragCoefficient{Float64}(roughness_length=0.1, buoyancy_flux=0.003924)
+```
+
+Without a buoyancy flux the coefficient is the logarithmic law. Over a given flux, the weaker
+the wind the more unstable the surface layer, and the more the drag exceeds that law:
+
+```jldoctest walls
+neutral = SimilarityDragCoefficient(roughness_length=0.1)
+Ũ = (10, 3, 1) # m/s
+h = 5 # m
+round.(coefficient.(Ũ, h) ./ neutral.(Ũ, h), digits=2)
+
+# output
+(1.02, 1.3, 2.47)
+```
+
+The buoyancy flux has to be upward or zero: under a downward flux the similarity relations have
+no solution in weak wind ([Basu et al. (2008)](@cite Basu2008)), and a stable surface layer is
+described through its temperature, with a
+[`PolynomialCoefficient`](@ref Breeze.BoundaryConditions.PolynomialCoefficient).
+
 ```@docs
 Breeze.BoundaryConditions.BulkDrag
 Breeze.BoundaryConditions.BulkSensibleHeatFlux
