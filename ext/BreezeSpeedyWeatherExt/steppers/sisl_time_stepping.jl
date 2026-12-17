@@ -911,6 +911,16 @@ const SISL_DEBUG_WATER_F = Ref{Any}(nothing)
 const SISL_FINAL_WATER_FIXER = Ref(true)
 # water and tracers move with the trajectory only (no SETTLS N on ρq; sources in the end-of-step physics), hsd recipe
 const SISL_SCALAR_PURE_TRAJECTORY = Ref(true)
+# Opt-in test (hsd 2026-12-17, near-saturation hunt), default off = the unlimited θ interpolation of every earlier version: the Bermejo–Staniforth
+# limiter (clip to the 8 surrounding values, as for the water) on the ρχ (θ) interpolation. LIMITER ONLY, no conservation fixer (fixer = false), so clipping
+# changes ∫ρθ; SISL_THETA_MASS_PRINT prints the relative change of the layer-mass-weighted ∫θ across that interpolation each step (a host read: diagnostic only).
+const SISL_THETA_LIMITER = Ref(false)
+const SISL_THETA_MASS_PRINT = Ref(false)
+function sisl_theta_mass(model, f)
+    g = model.timestepper.workspace[].geometry; ps = reshape(vec(surface(model.dynamics.surface_pressure)), :, 1)
+    m = reshape(g.area, :, 1) .* (reshape(g.dA, 1, :) .+ reshape(g.dB, 1, :) .* ps)        # kernel layout: levels top first
+    return sum(Float64.(reverse(columns(f), dims = 2)) .* Float64.(m))
+end
 const SISL_SCALAR_LIMITER = Ref(true)    # test: the limiter and local fixer of the water interpolation
 const SISL_SCALAR_FINAL_PS = Ref(false)   # test: scalars × m(pˢ_final)/m(pˢ_predicted) after the correction
 # PLVD: moisture densities rescaled by m(pˢ_final)/m(pˢⁿ) after the correction (constant-mixing-ratio test)
@@ -1368,7 +1378,9 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     end
     θᵢ = SISL_TEMPERATURE_FORM[] ? zero(θ_ref) : sisl_interp_reference(θ_ref, geometry)
     SISL_THETA_REFERENCE[] && (interior(prognostic[ρχ_name]) .-= θᵢ)      # χ − θ_ref: the reference stratification is in L, not in the trajectories
-    sisl_interpolate_scalars!((prognostic[ρχ_name],), buffers, geometry, ts.interpolation, pˢⁿ, pˢⁿ; limiter = false, fixer = false)
+    SISL_THETA_MASS_PRINT[] && (Mθ⁻ = sisl_theta_mass(model, prognostic[ρχ_name]))
+    sisl_interpolate_scalars!((prognostic[ρχ_name],), buffers, geometry, ts.interpolation, pˢⁿ, pˢⁿ; limiter = SISL_THETA_LIMITER[], fixer = false)
+    SISL_THETA_MASS_PRINT[] && (Mθ⁺ = sisl_theta_mass(model, prognostic[ρχ_name]); println("SISL_THETA_MASS it=", model.clock.iteration, " limiter=", SISL_THETA_LIMITER[], " Δ∫θ/∫θ=", (Mθ⁺ - Mθ⁻) / Mθ⁻))
     SISL_THETA_REFERENCE[] && (interior(prognostic[ρχ_name]) .+= θᵢ)
     if SISL_THETA_REFERENCE[] && SISL_REMOVE_REMAINDER[]
         θd = e[ρχ_name]                                        # scratch: e is recomputed by linear_tendency! in the correction
