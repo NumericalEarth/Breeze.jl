@@ -97,7 +97,9 @@ end
 #####
 
 # Internal prototyping switch (not public API): which transported scalars the multirate stepper projects:
-# `:all`, `:vapour` (the moisture density alone) or `:none` (the grid scalars of before, bit for bit)
+# `:all`, `:vapour` (the moisture density alone), `:vapour_tracers` (the moisture density and the passive
+# tracers of `model.tracers`, with the condensate and its moments on the grid) or `:none` (the grid scalars
+# of before, bit for bit)
 const MIS_SPECTRAL_SCALARS = Ref(:all)
 
 # Whether the time stepper of the model projects its transported scalars; the multirate stepper has its
@@ -118,8 +120,10 @@ function spectral_scalar_names(model)
         water = model isa MoistSpectralHydrostaticModel ? Tuple(water_mass_names(model)) : ()
         return (filter(name -> name ∈ water, names)..., filter(name -> name ∉ water, names)...)
     end
-    mode === :vapour && return filter(name -> name ∈ moisture_density_names(model), names)
-    throw(ArgumentError("MIS_SPECTRAL_SCALARS must be :all, :vapour or :none, got :$mode"))
+    vapour = filter(name -> name ∈ moisture_density_names(model), names)
+    mode === :vapour && return vapour
+    mode === :vapour_tracers && return (vapour..., filter(name -> name ∈ keys(model.tracers), names)...)
+    throw(ArgumentError("MIS_SPECTRAL_SCALARS must be :all, :vapour, :vapour_tracers or :none, got :$mode"))
 end
 
 # The water that the dry air of a cell is its layer density less of, for each projected density: none for the
