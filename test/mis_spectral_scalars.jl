@@ -100,6 +100,8 @@ specific(model, ρc) = interior(ρc)[:, 1, :] ./ interior(model.dynamics.density
     @test with_switches(() -> EXT.spectral_scalar_names(model); scalars = :all) ==
           (filter(∈(water), names)..., filter(∉(water), names)...)
     @test with_switches(() -> EXT.spectral_scalar_names(model); scalars = :vapour) == EXT.moisture_density_names(model)
+    @test with_switches(() -> EXT.spectral_scalar_names(model); scalars = :vapour_tracers) ==
+          (EXT.moisture_density_names(model)..., :c)
     @test with_switches(() -> EXT.spectral_scalar_names(model); scalars = :none) == ()
     @test_throws ArgumentError with_switches(() -> EXT.spectral_scalar_names(model); scalars = :bogus)
 
@@ -154,7 +156,7 @@ end
 # over 20 MIS steps of a cloudy flow that rains. (c) After it the specific values have no power at the last
 # degree, and the coefficients below it are those before it times the damping.
 @testset "MIS spectral scalars: masses, truncation and damping [$transform, $scalars]" for transform in (:batched, :fft),
-        scalars in (:all, :vapour)
+        scalars in (:all, :vapour, :vapour_tracers)
 
     with_switches(; scalars, transform) do
         model = moist_model()
@@ -248,7 +250,7 @@ end
     @test stepped(:none) == none                                    # deterministic
     # The semi-Lagrangian stepper takes the path of before whatever the switch (its bitwise identity with the
     # code before the switch is checked across processes, since two SISL models of one process differ at rounding)
-    for microphysics in (one_moment(), nothing), scalars in (:all, :vapour)
+    for microphysics in (one_moment(), nothing), scalars in (:all, :vapour, :vapour_tracers)
         with_switches(; scalars) do
             model = moist_model(; advection = EXT.SemiLagrangian(), microphysics)
             @test EXT.spectral_scalar_names(model) == ()
