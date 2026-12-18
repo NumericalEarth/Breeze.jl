@@ -352,25 +352,41 @@ end
     stratification = latent_stratification(closure_ij.static_stability)
     Bᴸⁱ = solved_latent_conversionᶜᶜᶜ(i, j, k, grid, stratification, s, cl, Kᶜ, qʷ, θʷ)
     # With the work of a transport of the distributed water that preceded this solve (`transport_distributed_water!`)
-    Bˢᵒˡ = with_transport_work(Bᵖ + Bᴸⁱ, distributed_water_transport_work(stratification, cl, i, j, k))
+    # The part of the conversion the stratification takes implicitly in the TKE (zero by default): linearised in the
+    # TKE that carries the diffusivity, Bᴵ(e) ≈ Bᴵ + J (e - eⁿ), J = ∂Bᴵ/∂e = Bᴵ / (2 ū²) for Bᴵ ∝ Kᶜ ∝ ū
+    Bᴵ = implicit_latent_conversionᶜᶜᶜ(i, j, k, grid, stratification, s, cl, Kᶜ, qʷ, θʷ)
+    Bˢᵒˡ = with_transport_work(Bᵖ + Bᴸⁱ - Bᴵ, distributed_water_transport_work(stratification, cl, i, j, k))
     Pⁱ = Pᵖ + Dᵘ
     Bⁱ = max(Bˢᵒˡ, zero(Bᵖ))
     x = -Δt * min(Bˢᵒˡ, zero(Bᵖ))
     ℂᴾ = shear_production_fraction(closure_ij.stability_functions)
     active = !inactive_cell(i, j, k, grid)
+    J = implicit_conversion_rate(Bᴵ, i, j, k, grid, closure_ij, ρe, s.ρ)
     @inbounds begin
         ρᵢ = s.ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
         paid = ifelse(e > 0, e * x / (e + x), zero(e))
         ω = cl.ωᴰ[i, j, k] # the dissipation rate of the evaluation of the closure
         cl.Pⁱ[i, j, k] = Pⁱ
-        cl.Bⁱ[i, j, k] = Bⁱ
+        cl.Bⁱ[i, j, k] = Bⁱ + Bᴵ
         cl.Bᴸⁱ[i, j, k] = Bᴸⁱ
         cl.Bⁱ⁻[i, j, k] = -paid / Δt * active
         cl.ωᴮ[i, j, k] = 0
-        Lᵉ[i, j, k] = -ω * active
-        ρe[i, j, k] += ρᵢ * (Δt * (ℂᴾ * Pⁱ + Bⁱ) - paid) * active
+        cl.Jᴵeⁿ[i, j, k] = J * e * active
+        Lᵉ[i, j, k] = (J - ω) * active
+        ρe[i, j, k] += ρᵢ * (Δt * (ℂᴾ * Pⁱ + Bⁱ + (Bᴵ - J * e)) - paid) * active
     end
+end
+
+# The conversion a stratification takes implicitly in the TKE solve (`_give_solved_conversions!`): none by default
+@inline implicit_latent_conversionᶜᶜᶜ(i, j, k, grid, stratification, s, cl, Kᶜ, qʷ, θʷ) = zero(grid_float_type(grid))
+
+# Its rate J = ∂Bᴵ/∂e: Bᴵ is carried by Kᶜ ∝ ū (the turbulent velocity of the faces), so J = Bᴵ / (2 ū²), with ū² the
+# half-cell mean of the faces' u² that the buoyancy sink rate divides by (`applied_flux_buoyancy_sink_tke`)
+@inline function implicit_conversion_rate(Bᴵ, i, j, k, grid, closure, ρe, ρ)
+    ū² = applied_flux_buoyancy_sink_tke(i, j, k, grid, closure, SpecificValue(ρe, ρ))
+    turbulent = ū² > 0
+    return ifelse(turbulent, Bᴵ / (2 * ifelse(turbulent, ū², one(ū²))), zero(Bᴵ))
 end
 
 function give_solved_conversions!(closure_fields, closure, model)
@@ -682,7 +698,9 @@ end
         given = Pᵉ + Pⁱ + Bᵉ + Bⁱ - cl.ωᴮ[i, j, k] * e
         stage_state = stage_state_conversion(cl, i, j, k, injected)
         converted = with_transport_work(Pᵖ + Dᵘ + Bᵖ + Bᴸⁱ + stage_state, Wᵗ)
-        ε = (-Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e
+        # with an implicit conversion (J ≠ 0, `_give_solved_conversions!`) the TKE gained J (e - eⁿ) beyond Bᴵ: the internal
+        # energy pays it, -J e of the dissipation of the solve and +J eⁿ here
+        ε = (-Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e + ifelse(injected, cl.Jᴵeⁿ[i, j, k], zero(e))
         ℂᴾ = shear_production_fraction(getclosure(i, j, closure).stability_functions)
         cl.Bᴸⁱ[i, j, k] = Bᴸⁱ
         active = !inactive_cell(i, j, k, grid)
