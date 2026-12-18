@@ -33,6 +33,10 @@ else
     Reactant.set_default_backend("cpu")
 end
 
+# Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
+# slower to compile.
+Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+
 function compare_interior(name, ψ₁, ψ₂; rtol, atol)
     a₁ = Array(interior(ψ₁))
     a₂ = Array(interior(ψ₂))
@@ -91,10 +95,12 @@ end
     stop_iteration = 3
     atol = sqrt(eps(Float64))
 
-    cases = [
-        ("Periodic, Periodic, Bounded", (Periodic, Periodic, Bounded), 1e-8),
+    # Each topology compiles its own `run!`; bounded y (the WENO near-boundary stencils in two
+    # directions) is the representative run by default.
+    cases = test_sweep([
         ("Periodic, Bounded,  Bounded", (Periodic, Bounded,  Bounded), 1e-8),
-    ]
+        ("Periodic, Periodic, Bounded", (Periodic, Periodic, Bounded), 1e-8),
+    ])
 
     @testset "topology=$label" for (label, topology, rtol) in cases
         vmodel, rmodel = build_model_pair(topology)

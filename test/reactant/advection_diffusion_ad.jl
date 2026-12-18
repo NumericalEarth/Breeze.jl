@@ -23,6 +23,10 @@ else
     Reactant.set_default_backend("cpu")
 end
 
+# Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
+# slower to compile.
+Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+
 #####
 ##### Physical parameters
 #####
@@ -121,7 +125,9 @@ end
 #####
 
 @testset "advection_diffusion_ad" begin
-    N_list = [16, 32, 64]
+    # Each resolution compiles its own gradient, and N = 64 costs the most by far: two resolutions
+    # suffice for the convergence check.
+    N_list = exhaustive_tests() ? [16, 32, 64] : [16, 32]
     exact  = analytical_values(_A, _σ₀, _κ, _t_f)
 
     results = map(N_list) do N

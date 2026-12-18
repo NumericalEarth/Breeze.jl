@@ -752,47 +752,9 @@ using Breeze.TurbulenceClosures: rational_stability, richardson_number, Riᶜᶜ
                                                                            model.velocities,
                                                                            model.closure_fields.N²)))
 
-    @testset "a windless column with stable and unstable layers stays finite" begin
-        # No shear, so Ri = N² / S²ᵐⁱⁿ at every interface, large and finite, and the sign changes
-        # at mid-depth. At the cell center there Ri is formed from the reconstructed N² and S².
-        closure = TKEBasedTurbulenceClosure()
-        sf = closure.stability_functions
-        model = AtmosphereModel(grid; closure, advection = nothing)
-        θᵢ(z) = 300 - 0.005 * min(z, Lz / 2) + 0.01 * max(0, z - Lz / 2)
-        set!(model; θ = θᵢ)
-        set_tke!(model, FT(0.5))
+    # The default stability functions in a windless column and with the moist static stability
+    # are tested at the end of this testset, with the closure's defaults spelled out.
 
-        Ri = column(Field(KernelFunctionOperation{Center, Center, Face}(Riᶜᶜᶠ, grid, model.closure, model.velocities, model.closure_fields.N²)))
-        @test all(isfinite, Ri[interior_faces])
-        @test all(abs.(Ri[interior_faces]) .> 1e4 * max(sf.Ri⁻, sf.Ri⁺))
-        @test any(Ri[interior_faces] .< 0) && any(Ri[interior_faces] .> 0)
-
-        Lᵉ = column(model.closure_fields.Lᵉ)
-        Kᵘ = column(model.closure_fields.Kᵘ)
-        @test all(isfinite, Lᵉ)
-        @test all(Lᵉ .< 0)
-        @test all(isfinite, Kᵘ)
-
-        for _ in 1:10
-            time_step!(model, 10)
-        end
-        ρe = column(model.tracers.ρe)
-        @test all(isfinite, ρe)
-        @test all(ρe .≥ 0)
-    end
-
-    @testset "with the moist static stability" begin
-        closure = TKEBasedTurbulenceClosure(; static_stability = MoistStaticStability())
-        microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium())
-        model = AtmosphereModel(grid; closure, microphysics, advection = nothing)
-        set!(model; θ = 288, qᵗ = z -> ifelse(z < Lz / 2, 4e-3, 13e-3), u = z -> 0.005 * z)
-        set_tke!(model, FT(0.1))
-        for _ in 1:5
-            time_step!(model, 10)
-        end
-        @test all(isfinite, column(model.tracers.ρe))
-        @test all(isfinite, column(model.closure_fields.Kᶜ))
-    end
     @testset "construction, defaults and validation" begin
         sf = Breeze.TurbulenceClosures.convert_eltype(FT, RationalStabilityFunction())
         @test isbits(sf) # a GPU kernel can only carry an isbits closure

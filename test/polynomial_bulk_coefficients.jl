@@ -355,6 +355,8 @@ using GPUArraysCore: @allowscalar
         SST(x, y) = 300.0
         bc = Breeze.BulkDrag(coefficient = coef, gustiness = 0.5, surface_temperature = SST)
         @test bc isa BoundaryCondition
+        # A polynomial coefficient needs the surface temperature for its stability correction
+        @test_throws ArgumentError Breeze.BulkDrag(coefficient = coef)
         # Coefficient should have been materialized with momentum coefficients
         @test bc.condition.coefficient.polynomial == default_neutral_drag_polynomial
         @test bc.condition.gustiness == 0.5

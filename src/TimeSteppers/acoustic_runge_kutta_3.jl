@@ -511,6 +511,8 @@ AtmosphereModels.thermodynamic_transport_velocities(model::CompressibleAcousticM
 # ⟨u⟩ = (ρuᴸ + ⟨(ρu)′⟩) / ℑ(ρᴸ) averages the perturbation over the stage, so the seam budget of the
 # loop's fluxes is that of the flux of the mean momentum ⟨u⟩ ℑ(ρᴸ), with ρᴸ = ρᵈ − ρ′ the density the
 # stage started from, less that of the flux of the momentum ρuᴸ at the entry of the stage.
+# In cloud the loop's flux carries θᴸ + Λᴴ, and the end of the stage takes the content ∇·(Λᴴ M) of
+# its flux back off (`remove_moisture_content!`), so the mean flux carries θᴸ alone, like the entry one.
 function AtmosphereModels.acoustic_divergences(model::CompressibleAcousticModel)
     substepper = model.timestepper.substepper
     ρᵈ = continuity_density(model.dynamics)
@@ -518,8 +520,9 @@ function AtmosphereModels.acoustic_divergences(model::CompressibleAcousticModel)
     ρᴸ = ρᵈ - substepper.density_perturbation
     mean_ρu = substepper.time_averaged_velocities.u * ρᴸ
     mean_ρv = substepper.time_averaged_velocities.v * ρᴸ
+    θᴸ = substepper.linearization_potential_temperature - substepper.fixed_composition_sensitivity
     entry = acoustic_flux_divergences(model.grid, ρθ / ρᵈ, model.momentum.ρu, model.momentum.ρv)
-    mean = acoustic_flux_divergences(model.grid, substepper.linearization_potential_temperature, mean_ρu, mean_ρv)
+    mean = acoustic_flux_divergences(model.grid, θᴸ, mean_ρu, mean_ρv)
     return (; entry, mean)
 end
 

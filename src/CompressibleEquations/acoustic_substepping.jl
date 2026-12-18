@@ -1501,13 +1501,15 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
     # Zero the auxiliary workspaces (predictor/damping scratch) and the
     # time-averaged-velocity accumulator slots in one launch. The velocity slots
     # then accumulate raw `momentum_perturbation` each substep and are normalized
-    # by `finalize_time_averaged_velocity!` at stage end.
-    launch!(arch, grid, :xyz, _zero_stage_workspaces!,
+    # by `finalize_time_averaged_velocity!` at stage end. The launch covers the east,
+    # north and top faces of a bounded grid, whose sums the stage end reads too.
+    launch!(arch, grid, face_extent(grid), _zero_stage_workspaces!,
             substepper.density_predictor,
             substepper.density_potential_temperature_predictor,
             substepper.time_averaged_velocities.u,
             substepper.time_averaged_velocities.v,
-            substepper.time_averaged_velocities.w)
+            substepper.time_averaged_velocities.w,
+            grid)
 
     # Prognostic perturbations: rewind init (`launch_initialize_stage_perturbations!`).
     # The loop integrates the pressure, so the thermodynamic perturbation (and the copy the divergence
@@ -1550,15 +1552,29 @@ function launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, s
     return nothing
 end
 
-# Zero the five stage-start workspace/accumulator fields in one launch.
-@kernel function _zero_stage_workspaces!(b, c, d, e, f)
+# The extent of a launch that visits the interior nodes of all three face fields: along a bounded
+# dimension a face field has a node on either side of the domain, N + 1 in all.
+face_extent(grid) = size(grid, (Face(), Face(), Face()))
+
+# Which of the cell centers, x, y and z faces of `grid` the node (i, j, k) of a `face_extent` launch is.
+@inline function interior_nodes(i, j, k, grid)
+    Nx, Ny, Nz = size(grid)
+    return (i <= Nx) & (j <= Ny) & (k <= Nz), (j <= Ny) & (k <= Nz), (i <= Nx) & (k <= Nz), (i <= Nx) & (j <= Ny)
+end
+
+# Zero the five stage-start workspace/accumulator fields in one launch over `face_extent(grid)`:
+# the two cell-centered workspaces and the x, y and z face accumulators, each over its own nodes.
+@kernel function _zero_stage_workspaces!(b, c, d, e, f, grid)
     i, j, k = @index(Global, NTuple)
+    center, x_face, y_face, z_face = interior_nodes(i, j, k, grid)
     @inbounds begin
-        b[i, j, k] = 0
-        c[i, j, k] = 0
-        d[i, j, k] = 0
-        e[i, j, k] = 0
-        f[i, j, k] = 0
+        if center
+            b[i, j, k] = 0
+            c[i, j, k] = 0
+        end
+        x_face && (d[i, j, k] = 0)
+        y_face && (e[i, j, k] = 0)
+        z_face && (f[i, j, k] = 0)
     end
 end
 
@@ -2484,15 +2500,11 @@ function finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ_outer)
     # `model.dynamics.dry_density` and `model.momentum.*` are still the
     # stage-entry (Uᴸ) values here — the substep loop only touched
     # substepper-owned perturbation fields. They serve as ρᴸ and ρu/v/wᴸ.
-    @apply_regionally launch!(arch, grid, :xyz, _finalize_time_averaged_velocity!,
-                              substepper.time_averaged_velocities.u,
-                              substepper.time_averaged_velocities.v,
-                              substepper.time_averaged_velocities.w,
-                              model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
-                              model.dynamics.dry_density,
-                              substepper.momentum_perturbation.w,
-                              Uᴸ_outer.ρu, Uᴸ_outer.ρv, Uᴸ_outer.ρw,
-                              grid, model.dynamics, inv_Nτ, ωˢ⁻)
+    @apply_regionally launch_finalize_time_averaged_velocity!(substepper.time_averaged_velocities,
+                                                              model.momentum, model.dynamics.dry_density,
+                                                              substepper.momentum_perturbation.w,
+                                                              Uᴸ_outer.ρu, Uᴸ_outer.ρv, Uᴸ_outer.ρw,
+                                                              grid, model.dynamics, inv_Nτ, ωˢ⁻)
 
     fill_horizontal_velocity_halos!(substepper.time_averaged_velocities)
     set_seam_face_velocities!(substepper.time_averaged_velocities, substepper.seam_face_velocities, grid)
@@ -2564,29 +2576,48 @@ end
     @inbounds v[i, j, k] = vˢ[i, 1, k]
 end
 
+# Over `face_extent(grid)`, so that the east and north faces of a bounded grid, through which an open
+# boundary carries the prescribed stage-entry momentum, take its velocity like every other face. The top
+# face, the impermeable lid, keeps the zero the start of the stage gave it.
+function launch_finalize_time_averaged_velocity!(averages, momentum, ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer,
+                                                 grid, dynamics, inv_Nτ, ωˢ⁻)
+    launch!(architecture(grid), grid, face_extent(grid), _finalize_time_averaged_velocity!,
+            averages.u, averages.v, averages.w, momentum.ρu, momentum.ρv, momentum.ρw,
+            ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻)
+    return nothing
+end
+
 @kernel function _finalize_time_averaged_velocity!(u_avg, v_avg, w_avg,
                                                    ρu_stage, ρv_stage, ρw_stage,
                                                    ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer,
                                                    grid, dynamics, inv_Nτ, ωˢ⁻)
     i, j, k = @index(Global, NTuple)
+    _, x_face, y_face, z_face = interior_nodes(i, j, k, grid)
+    z_face &= k <= size(grid, 3)
 
     @inbounds begin
-        ρwᴸ = transport_ρw(i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage)
-        ρw′⁰ = transport_ρw(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer) - ρwᴸ
-        ρu_total = ρu_stage[i, j, k] + u_avg[i, j, k] * inv_Nτ
-        ρv_total = ρv_stage[i, j, k] + v_avg[i, j, k] * inv_Nτ
-        ρw_total = ρwᴸ + (w_avg[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰)) * inv_Nτ
+        if x_face
+            ρu_total = ρu_stage[i, j, k] + u_avg[i, j, k] * inv_Nτ
+            ρᶠᶜᶜ = ℑxᶠᵃᵃ(i, j, k, grid, ρᴸ)
+            ρ̂ᶠᶜᶜ = ifelse(ρᶠᶜᶜ == 0, one(ρᶠᶜᶜ), ρᶠᶜᶜ)
+            u_avg[i, j, k] = ρu_total / ρ̂ᶠᶜᶜ
+        end
 
-        ρᶠᶜᶜ = ℑxᶠᵃᵃ(i, j, k, grid, ρᴸ)
-        ρᶜᶠᶜ = ℑyᵃᶠᵃ(i, j, k, grid, ρᴸ)
-        ρᶜᶜᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρᴸ)
-        ρ̂ᶠᶜᶜ = ifelse(ρᶠᶜᶜ == 0, one(ρᶠᶜᶜ), ρᶠᶜᶜ)
-        ρ̂ᶜᶠᶜ = ifelse(ρᶜᶠᶜ == 0, one(ρᶜᶠᶜ), ρᶜᶠᶜ)
-        ρ̂ᶜᶜᶠ = ifelse(ρᶜᶜᶠ == 0, one(ρᶜᶜᶠ), ρᶜᶜᶠ)
+        if y_face
+            ρv_total = ρv_stage[i, j, k] + v_avg[i, j, k] * inv_Nτ
+            ρᶜᶠᶜ = ℑyᵃᶠᵃ(i, j, k, grid, ρᴸ)
+            ρ̂ᶜᶠᶜ = ifelse(ρᶜᶠᶜ == 0, one(ρᶜᶠᶜ), ρᶜᶠᶜ)
+            v_avg[i, j, k] = ρv_total / ρ̂ᶜᶠᶜ
+        end
 
-        u_avg[i, j, k] = ρu_total / ρ̂ᶠᶜᶜ
-        v_avg[i, j, k] = ρv_total / ρ̂ᶜᶠᶜ
-        w_avg[i, j, k] = ρw_total / ρ̂ᶜᶜᶠ * (k > 1)
+        if z_face
+            ρwᴸ = transport_ρw(i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage)
+            ρw′⁰ = transport_ρw(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer) - ρwᴸ
+            ρw_total = ρwᴸ + (w_avg[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰)) * inv_Nτ
+            ρᶜᶜᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρᴸ)
+            ρ̂ᶜᶜᶠ = ifelse(ρᶜᶜᶠ == 0, one(ρᶜᶜᶠ), ρᶜᶜᶠ)
+            w_avg[i, j, k] = ρw_total / ρ̂ᶜᶜᶠ * (k > 1)
+        end
     end
 end
 

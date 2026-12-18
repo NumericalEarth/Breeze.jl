@@ -32,6 +32,11 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
                               TwoLevelDecay(large_scale_height = 2500.0,
                                             small_scale_height = 1250.0))
 
+# The acoustic CFL number that takes 6 substeps for a step of 0.1 s and a spacing of 1250 m. Whether the number of
+# substeps is fixed or follows from the CFL number is part of the type of the model: the tests that could do either
+# derive it, so that they share the model of the tests of the adaptive substeps.
+const six_substeps_cfl = 0.005
+
 @allowscalar begin
 @testset "TerrainFollowing split-explicit dynamics" begin
     @testset "Terrain acoustic recovery cancels the stage-base horizontal momenta" begin
@@ -183,7 +188,7 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
         h(x) = 100 * exp(-x^2 / 2000^2)
         materialize_terrain!(grid, h)
 
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(acoustic_cfl=six_substeps_cfl);
                                         reference_potential_temperature=300)
         model = AtmosphereModel(grid; dynamics)
         set!(model, θ=300, ρ=model.dynamics.reference_state.density, u=0, w=0)
@@ -510,16 +515,16 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
         # The contravariant vertical-momentum perturbation ρw̃ = ρw − slopeₓ·ρu − slopeᵧ·ρv
         # carries a horizontal slope correction slopeₓ·∂ₓ(Cᴸ(ρθ)′) in its acoustic
         # pressure-gradient force, so that force is qᵈ ∂z(Cᴸ(ρθ)′) minus that correction.
-        Nx, Nz = 16, 8
+        Nx, Nz = 8, 6
         Lx, Lz = 10000.0, 5000.0
 
         z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1)); formulation)
-        grid = RectilinearGrid(default_arch; size=(Nx, Nz),
+        grid = RectilinearGrid(default_arch; size=(Nx, Nz), halo=(5, 5),
                                x=(-Lx/2, Lx/2), z=z_faces,
                                topology=(Periodic, Flat, Bounded))
         materialize_terrain!(grid, x -> 300 * exp(-x^2 / 2000^2))
 
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
                                         slope_stencil = SlopeOutsideInterpolation(),
                                         reference_potential_temperature = 300)
         model = AtmosphereModel(grid; dynamics)
@@ -565,7 +570,7 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
                                topology=(Periodic, Periodic, Bounded))
         materialize_terrain!(grid, (x, y) -> 100 * exp(-(x^2 + y^2) / 2000^2))
 
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(acoustic_cfl=six_substeps_cfl);
                                         reference_potential_temperature = 300)
         model = AtmosphereModel(grid; dynamics)
         ρᵢ(x, y, z) = adiabatic_hydrostatic_density(z, 101325.0, 300.0, 1e5,
