@@ -1475,6 +1475,12 @@ end
     compute!(flux)
     ρ_face = @allowscalar ℑzᵃᵃᶠ(1, 1, 1, grid, total_density(model.dynamics))
     @test @allowscalar flux[1, 1] ≈ -ρ_face * (wʳ * qʳ + wˢⁿ * qˢⁿ)
+
+    # Computing the rain also computes the snow that it leaves out of the whole flux
+    rain = compute!(bottom_precipitation_flux(model; phase=:liquid))
+    snow = compute!(bottom_precipitation_flux(model; phase=:ice))
+    @test @allowscalar rain[1, 1] ≈ -ρ_face * wʳ * qʳ
+    @test @allowscalar snow[1, 1] ≈ -ρ_face * wˢⁿ * qˢⁿ
 end
 
 @testset "Mixed-phase non-equilibrium snow field materialization [$(FT)]" for FT in test_float_types()

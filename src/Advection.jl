@@ -256,34 +256,43 @@ end
 #####
 #
 # Scheme-independent implementation of `AtmosphereModels.bottom_precipitation_flux`: the
-# bottom-face flux of every sedimenting condensate, summed inside one kernel function. It
+# bottom-face flux of every sedimenting condensate, or of its ice part, summed inside one kernel function. It
 # lives here rather than in `AtmosphereModels` because it builds on
 # `bottom_advective_tracer_flux`, and `AtmosphereModels` is loaded before this module.
 # Reusing the `SedimentingCondensate`s the model resolved once means the diagnostic can never
 # disagree with the thermodynamic tendencies about which masses fall, with which humidity field
 # and advection scheme. The tuple recursion keeps the kernel type-stable across condensates that
 # carry different advection schemes.
-@inline bottom_precipitation_flux_kernel(i, j, k, grid, condensates, ρ, wᵗ) =
-    sedimenting_bottom_flux(i, j, grid, condensates, ρ, wᵗ)
+@inline bottom_precipitation_flux_kernel(i, j, k, grid, condensates, ρ, wᵗ, mass_fraction) =
+    sedimenting_bottom_flux(i, j, grid, condensates, ρ, wᵗ, mass_fraction)
 
-@inline sedimenting_bottom_flux(i, j, grid, ::Tuple{}, ρ, wᵗ) = zero(grid)
+@inline sedimenting_bottom_flux(i, j, grid, ::Tuple{}, ρ, wᵗ, mass_fraction) = zero(grid)
 
-@inline function sedimenting_bottom_flux(i, j, grid, condensates, ρ, wᵗ)
+@inline function sedimenting_bottom_flux(i, j, grid, condensates, ρ, wᵗ, mass_fraction)
     condensate = first(condensates)
     w = SumOfArrays{2}(wᵗ, condensate.velocity)
     flux = bottom_advective_tracer_flux(i, j, grid, condensate.advection, ρ, w, condensate.specific_humidity)
-    return flux + sedimenting_bottom_flux(i, j, grid, Base.tail(condensates), ρ, wᵗ)
+    return mass_fraction(condensate) * flux + sedimenting_bottom_flux(i, j, grid, Base.tail(condensates), ρ, wᵗ, mass_fraction)
 end
+
+@inline whole_mass(condensate) = 1
+@inline ice_fraction(condensate) = 1 - condensate.liquid_fraction
 
 # Any scheme that declares its sedimenting condensate through `sedimentation_velocity` and
 # `condensate_liquid_fraction` gets the advection-consistent diagnostic for free; with nothing sedimenting
 # (including `Nothing` microphysics) the sum is empty and the flux is zero. Schemes that move
 # precipitation by internal means (such as `DCMIP2016KM`) override this method instead.
-function AtmosphereModels.bottom_precipitation_flux(model, microphysics)
+AtmosphereModels.bottom_precipitation_flux(model, microphysics) = sedimenting_bottom_flux_field(model, whole_mass)
+
+# The ice part of the sedimenting condensates falls as frozen precipitation, whichever way a scheme moves its rain.
+AtmosphereModels.bottom_precipitation_flux(model, microphysics, ::Val{:ice}) = sedimenting_bottom_flux_field(model, ice_fraction)
+
+function sedimenting_bottom_flux_field(model, mass_fraction)
     operation = KernelFunctionOperation{Center, Center, Nothing}(bottom_precipitation_flux_kernel, model.grid,
                                                                  values(model.sedimentation),
                                                                  total_density(model.dynamics),
-                                                                 transport_velocities(model).w)
+                                                                 transport_velocities(model).w,
+                                                                 mass_fraction)
     return Field(operation)
 end
 
