@@ -516,9 +516,6 @@ end
 ##### Main update function - launches GPU kernel
 #####
 
-# The grid-model update below rebuilds all tendencies after changing the state.
-AtmosphereModels.refreshes_state_after_update(::DCMIP2016KM) = true
-
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -529,8 +526,9 @@ This function launches a kernel that processes each column independently, with r
 The kernel handles conversion between mass fractions and mixing ratios
 internally for efficiency. Water vapor is diagnosed from ``q^v = q^t - q^{cl} - q^r``.
 
-The kernel writes prognostic fields in the interior only, so `update_state!` is called
-afterwards to restore a consistent model state (halos, diagnostics, and tendencies).
+The kernel reads the diagnostic state, refreshed first by `refresh_for_microphysics!`, and
+writes prognostic fields in the interior only; the time stepper's `update_state!` after this
+update restores a consistent model state (halos, diagnostics, and tendencies).
 """
 function AtmosphereModels.microphysics_model_update!(microphysics::DCMIP2016KM, model)
     grid = model.grid
@@ -540,6 +538,9 @@ function AtmosphereModels.microphysics_model_update!(microphysics::DCMIP2016KM, 
     # Skip microphysics update if timestep is zero, infinite, or invalid
     # (e.g., during model construction before any time step has been taken)
     invalid_time_step(Δt) && return nothing
+
+    # The kernel reads temperature, pressure, θˡⁱ and densities diagnosed from the post-RK state
+    AtmosphereModels.refresh_for_microphysics!(model)
 
     # Total density weights water mass fractions and enters the Kessler air-density corrections.
     # The continuity density weights the thermodynamic prognostic ρθˡⁱ and, for compressible
@@ -574,10 +575,6 @@ function AtmosphereModels.microphysics_model_update!(microphysics::DCMIP2016KM, 
     @apply_regionally launch!(arch, grid, :xy, _microphysical_update!,
                               microphysics, grid, Nz, kernel_Δt, substep_limit, model.dynamics, ρ, ρᵈ, dry_air_coupled,
                               p, pˢᵗ, κ̂, constants, θˡⁱ, ρθˡⁱ, ρqᵛ, μ)
-
-    # The kernel mutated prognostic fields in the interior; refill halos and recompute
-    # diagnostics and tendencies so the post-update state is consistent for the next step.
-    AtmosphereModels.update_state_between_radiation_solves!(model)
 
     return nothing
 end

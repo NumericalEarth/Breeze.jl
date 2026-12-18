@@ -476,6 +476,23 @@ tendency, with the vapor-equivalent heat capacity ``\hat{c}ᵖ`` and Exner funct
 (see [Liquid-ice potential temperature](@ref liquid-ice-potential-temperature)). Omitting the upwelling shortwave would bias either tendency wherever
 shortwave radiation scatters or reflects.
 
+### Update schedule
+
+The `schedule` keyword (default `IterationInterval(1)`) sets how often the fluxes are
+recomputed. The full radiative transfer solve runs at most once per time step, in the state
+update that ends a step: the state the next step starts from, after the last Runge-Kutta stage
+and after any operator-split microphysics update such as `DCMIP2016KesslerMicrophysics`. It runs
+there when `schedule` actuates, and at iteration 0 (model construction, `set!` and the
+preparation of the first step) whatever the schedule, so the initial fluxes describe the initial
+state. The tendencies of the next step's first stage are built with the new fluxes. The state
+updates after the other stages of a step never solve; like every state update between solves,
+they correct the fluxes for the surface temperature and the sun (see below). With
+`schedule = IterationInterval(80)` and `Δt = 7.5` s, the fluxes are recomputed every 600 s, from
+the states at iterations 80, 160, ….
+
+Under Reactant the clock is traced, so only a stateless `IterationInterval` schedule is
+accepted on `ReactantState`; the decision to solve is then a traced conditional.
+
 ## Radiation between solves
 
 With a `schedule` other than every iteration, the surface temperature and the sun change between
@@ -492,7 +509,8 @@ solves. Every state update corrects the fluxes for both, following [HoganBozzo20
   the current cosine, keeping the column's transmittance and reflectance while following
   the current sun.
 
-The window runs from the start of the solving step to the start of the next one. When the next
+The window runs from the solve at the end of one step to the solve at the end of the next
+solving step. When the next
 solve time is unknown (an infinite or exhausted schedule, or a custom one), and for custom solar
 positions, the solve uses the current sun instead.
 

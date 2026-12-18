@@ -86,9 +86,12 @@ function set_water!(model; qᵛ = nothing, qᶜˡ = nothing, qʳ = nothing)
     return nothing
 end
 
+# As the time steppers do: the operator-split update, then `update_state!` to refresh the
+# diagnostics (temperature, specific moisture) from the updated prognostics.
 function kessler_step!(model, Δt)
     model.clock.last_Δt = Δt
     microphysics_model_update!(model.microphysics, model)
+    update_state!(model)
     return nothing
 end
 

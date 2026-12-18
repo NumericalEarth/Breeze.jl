@@ -66,7 +66,7 @@ struct SSPRungeKutta3{FT, U0, TG, TI, R} <: AbstractTimeStepper
 end
 
 # A Shu-Osher stage u^(m) = (1 - α) u^(0) + α (u^(m-1) + Δt G) sits at cₘ = αₘ (cₘ₋₁ + 1)
-AtmosphereModels.stage_abscissae(ts::SSPRungeKutta3) = (ts.α¹, ts.α² * (ts.α¹ + 1))
+stage_abscissae(ts::SSPRungeKutta3) = (ts.α¹, ts.α² * (ts.α¹ + 1))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -297,7 +297,7 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     α³ = ts.α³
 
     # u^(1) sits at tⁿ + Δt but u^(2) at tⁿ + Δt/2; evaluating G(u^(2)) at tⁿ + Δt breaks third order
-    c¹, c² = AtmosphereModels.stage_abscissae(ts)  # = 1, 1/2
+    c¹, c² = stage_abscissae(ts)  # = 1, 1/2
 
     # Compute the next time a priori to reduce floating point error accumulation; `next_time`
     # also serves a calendar clock, whose `time` cannot take a `Δt` in seconds directly.
@@ -333,7 +333,7 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
 
     # Back to tⁿ + Δt/2, the abscissa of u^(2); `corrected_Δt` below restores the Δt/2.
     tick_stage!(model.clock, (c² - c¹) * Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
+    update_state!(model, callbacks; compute_tendencies = true)
 
     #
     # Third stage: u^(3) = 1/3 u^(0) + 2/3 (u^(2) + Δt * G(u^(2)))
@@ -352,11 +352,13 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
 
     step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
 
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
-
-    # Apply the operator-split microphysics update exactly once per step, on the post-RK
-    # state just refreshed by `update_state!`. A no-op for tendency-interface schemes.
+    # Apply the operator-split microphysics update exactly once per step, to the post-RK state.
+    # A no-op for tendency-interface schemes.
     microphysics_model_update!(model.microphysics, model)
+
+    # The state the next step starts from: solves scheduled radiation and builds the tendencies
+    # of the next step's first stage.
+    update_state!(model, callbacks; compute_tendencies = true)
 
     # Advect particles once per step, over the full Δt, with the velocity of the state
     # just refreshed to tⁿ⁺¹: Xⁿ⁺¹ = Xⁿ + Δt u(Xⁿ, tⁿ⁺¹) — consistent, but first order,
