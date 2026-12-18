@@ -136,7 +136,7 @@ const TerrainFollowingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Ocean
 # formulation arrays survive the rebuild.
 @inline Oceananigans.Grids.cpu_face_constructor_z(grid::TerrainFollowingGrid) =
     TerrainFollowingVerticalDiscretization(Oceananigans.Grids.cpu_face_constructor_r(grid);
-                                            formulation = Oceananigans.Architectures.on_architecture(Oceananigans.Architectures.CPU(), grid.z.formulation))
+                                            formulation = terrain_constructor(architecture(grid), grid))
 
 @inline Oceananigans.Operators.σⁿ(i, j, k, grid::TerrainFollowingGrid, ℓx, ℓy, ℓz) =
     terrain_following_σ(i, j, k, grid, grid.z.formulation, ℓx, ℓy, ℓz)

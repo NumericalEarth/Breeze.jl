@@ -9,6 +9,7 @@
 ##### materialize pattern. All geometry stays in `grid.z`.
 #####
 
+using Oceananigans.DistributedComputations: Distributed, construct_global_array
 using Oceananigans.Grids: new_data
 using Oceananigans.Utils: StaticStridesOffsetArray, KernelParameters, @apply_regionally
 using Oceananigans.Operators: δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ
@@ -16,6 +17,47 @@ using Oceananigans.Operators: δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy
 @inline centered_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Center, Center, Nothing), topo, sz, halo)
 @inline xface_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Face,   Center, Nothing), topo, sz, halo)
 @inline yface_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Center, Face,   Nothing), topo, sz, halo)
+
+# Reconstructing a distributed field rebuilds its grid from the local coordinate
+# constructors. Defer the collective until we know that the requested size is
+# global. A local architecture change must never require the other ranks.
+struct DistributedTerrain{A, F}
+    architecture :: A
+    local_size :: NTuple{3, Int}
+    formulation :: F
+end
+
+terrain_constructor(arch, grid) = on_architecture(CPU(), grid.z.formulation)
+terrain_constructor(arch::Distributed, grid) = DistributedTerrain(arch, size(grid), on_architecture(CPU(), grid.z.formulation))
+
+# Keep global exterior halos and any bounded end face. At an internal seam
+# discard both halo strips, taking each shared face from the rank that owns it.
+function assemble_terrain_array(a, arch, n)
+    function owned(d)
+        first = arch.local_index[d] == 1 ? firstindex(a, d) : 1
+        last = arch.local_index[d] == arch.ranks[d] ? lastindex(a, d) : n[d]
+        return first:last
+    end
+    piece = a[owned(1), owned(2), :]
+    data = construct_global_array(piece, arch, size(piece))
+    return StaticStridesOffsetArray(data, firstindex(a, 1)-1, firstindex(a, 2)-1, 0)
+end
+
+assemble_terrain(f::LinearDecay, gather) = LinearDecay(f.z_top, gather(f.h), gather(f.∂x_h), gather(f.∂y_h))
+assemble_terrain(f::SLEVEDecay, gather) = SLEVEDecay(f.z_top, f.flat_fraction, f.decay_scale,
+                                                   gather(f.h), gather(f.∂x_h), gather(f.∂y_h), f.basis)
+assemble_terrain(f::TwoLevelDecay, gather) = TwoLevelDecay(f.z_top, f.large_scale_height, f.small_scale_height,
+                                                        gather(f.h₁), gather(f.h₂), gather(f.∂x_h₁), gather(f.∂x_h₂),
+                                                        gather(f.∂y_h₁), gather(f.∂y_h₂), f.basis)
+
+function allocate_formulation(t::DistributedTerrain, FT, arch, sz, halo, topo, z_top, rᶜ, rᶠ)
+    f = t.formulation
+    if sz != t.local_size
+        gather(a) = assemble_terrain_array(a, t.architecture, t.local_size)
+        f = assemble_terrain(f, gather)
+    end
+    return allocate_formulation(f, FT, arch, sz, halo, topo, z_top, rᶜ, rᶠ)
+end
 
 # Rebuilding for a different architecture can reuse the terrain. A different
 # halo width would leave the kernels indexing the old, shorter arrays.

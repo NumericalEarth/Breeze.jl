@@ -17,6 +17,7 @@ using ..DistributedTestSetup
 using Breeze
 using Oceananigans
 using Oceananigans: prognostic_fields
+using Oceananigans.DistributedComputations: reconstruct_global_grid
 using Test
 
 # Rounding differs between CPU and GPU, so the comparison with the serial CPU run is looser on GPU.
@@ -82,6 +83,20 @@ function test_configuration(closure, layout, serial)
     @testset "Terrain seams with $(nameof(typeof(closure))) on $(description(layout))" begin
         model = terrain_model(distributed_architecture(layout), closure)
         @test model.clock.iteration == 3
+
+        # Gathering a field also reconstructs its grid. Check the terrain itself,
+        # including the exterior halos and the slopes at the old rank boundaries.
+        if isnothing(closure)
+            terrain = reconstruct_global_grid(model.grid).z.formulation
+            if is_root(layout)
+                reference = terrain_grid(CPU()).z.formulation
+                for name in (:h, :∂x_h, :∂y_h)
+                    actual, expected = getproperty(terrain, name), getproperty(reference, name)
+                    @test axes(actual) == axes(expected)
+                    @test Array(parent(actual)) ≈ parent(expected) rtol=rtol
+                end
+            end
+        end
 
         distributed = global_solution(prognostic_fields(model))
         if is_root(layout)
