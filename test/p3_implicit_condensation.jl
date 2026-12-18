@@ -55,7 +55,7 @@ function cloud_relaxation_rate(p3, qᶜˡ, constants)
     return PPP.cloud_vapor_relaxation_coefficient(p3, qᶜˡ, one(FT), transport.Dᵛ, cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ)
 end
 
-@testset "Implicit relaxation helpers [$FT]" for FT in (Float32, Float64)
+@testset "Implicit relaxation helpers [$FT]" for FT in test_float_types()
     for ωΔt in FT.((0.1, 1, 10, 1e3)), (c, c_eq) in ((FT(0), FT(1)), (FT(1), FT(0)), (FT(0.3), FT(0.7)))
         c⁺ = implicit_relaxation(c, c_eq, ωΔt)
         @test c⁺ isa FT
@@ -86,7 +86,7 @@ function march(p3, qᵛ, qᶜˡ, constants, Δt, n)
     return history
 end
 
-@testset "One cell at ωΔt ∈ {0.1, 1, 10, 1e3}: non-negative, monotone, no overshoot [$FT]" for FT in (Float32, Float64)
+@testset "One cell at ωΔt ∈ {0.1, 1, 10, 1e3}: non-negative, monotone, no overshoot [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT)
     εˡ = cloud_relaxation_rate(p3, FT(3e-4), constants)
@@ -110,7 +110,7 @@ end
     end
 end
 
-@testset "Implicit relaxation conserves water and energy [$FT]" for FT in (Float32, Float64)
+@testset "Implicit relaxation conserves water and energy [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT)
     for (excess, qᶜˡ) in ((2e-4, 2e-4), (-1e-4, 3e-4), (2e-4, 0.0))
@@ -130,7 +130,7 @@ end
     end
 end
 
-@testset "Implicit and explicit rates agree as ωΔt → 0 [$FT]" for FT in (Float32, Float64)
+@testset "Implicit and explicit rates agree as ωΔt → 0 [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT; process_rates = PPP.ProcessRate(FT; sink_limiting_timescale = FT(1e-3)))
     qᵛ = cell_saturation(FT(3e-4), constants) + FT(1e-5)
@@ -403,4 +403,27 @@ end
         # backward Euler toward a target capped by the reservoir: never more than nᵃ in one stage
         @test 0 ≤ Δt * r.ccn_activation_number ≤ nᵃ * (1 + 1e-12)
     end
+end
+
+@testset "Deposition nucleation never passes nⁱⁿᵖ over a stage [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    p3 = P3Microphysics(FT)
+    T = FT(250)
+    𝒰 = cell_state(FT(1e-3), zero(FT), constants; T)
+    ice_saturation = saturation_specific_humidity(T, density(𝒰, constants), constants, PlanarIceSurface())
+    𝒰 = cell_state(FT(1.1) * ice_saturation, zero(FT), constants; T)
+    ℳ = cell_microphysics(zero(FT), zero(FT))
+    rates(stage) = compute_p3_process_rates(p3, one(FT), ℳ, 𝒰, constants, nothing, T,
+                                            zero(FT), zero(FT), nothing, stage)
+    explicit = rates(nothing).nucleation_number
+    τ = FT(p3.process_rates.ice_nucleation_timescale)
+    # With no ice the gap to the ice-nucleating particle number nⁱⁿᵖ is the explicit rate times τ
+    gap = explicit * τ
+    @test explicit > 0
+    for Δt in FT.((2, 10, 60, 600))
+        implicit = rates(LiquidRelaxationStage(Δt, zero(FT), zero(FT), true)).nucleation_number
+        @test implicit ≈ explicit * τ / (τ + Δt)
+        @test Δt * implicit < gap
+    end
+    @test rates(LiquidRelaxationStage(FT(60), zero(FT), zero(FT), false)).nucleation_number == explicit
 end

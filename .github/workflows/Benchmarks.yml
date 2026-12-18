@@ -8,6 +8,7 @@ on:
       - ".github/workflows/Benchmarks.yml"
       - "benchmarking/**"
       - "src/**"
+      - "ext/BreezeReactantExt/**"
       - "Project.toml"
   pull_request:
     paths: *paths
@@ -46,6 +47,7 @@ jobs:
             grid: '128x128x32'
             advection: 'WENO5'
             backend: 'reactant'
+            julia_flags: '-O0'
             topology: 'PBB'
             mode: 'kernelad'
             # TEMPORARY: dump every MLIR pass pipeline to check the launch shapes of the compiled kernels
@@ -92,7 +94,7 @@ jobs:
         run: |
           df -hT
       - name: Instantiate benchmarking environment
-        shell: julia --color=yes --project {0}
+        shell: julia ${{ matrix.julia_flags }} --color=yes --project {0}
         run: |
           using Pkg
           Pkg.instantiate()
@@ -124,10 +126,10 @@ jobs:
               fi
               dump="$(find "${GITHUB_WORKSPACE}/probe_dumps" -name 'module_*_pre_kernelad_binary_pm.mlir' | head -n1)"
               ls -l "${dump}"
-              julia --color=yes --project kernelad_memprobe.jl "${dump}"
+              julia ${{ matrix.julia_flags }} --color=yes --project kernelad_memprobe.jl "${dump}"
               exit $?
           fi
-          julia --color=yes --project run_benchmarks.jl --device GPU --dynamics "${{ matrix.dynamics }}" --microphysics "${{ matrix.microphysics }}" --advection "${{ matrix.advection }}" --size "${{ matrix.grid }}" --backend "${{ matrix.backend }}" --topology "${{ matrix.topology }}" --warmup_steps 8 --time_steps 80 ${{ matrix.extra_flags }} ${{ matrix.profile_kernels && '--profile_kernels' || '' }}
+          julia ${{ matrix.julia_flags }} --color=yes --project run_benchmarks.jl --device GPU --dynamics "${{ matrix.dynamics }}" --microphysics "${{ matrix.microphysics }}" --advection "${{ matrix.advection }}" --size "${{ matrix.grid }}" --backend "${{ matrix.backend }}" --topology "${{ matrix.topology }}" --warmup_steps 8 --time_steps 80 ${{ matrix.extra_flags }} ${{ matrix.profile_kernels && '--profile_kernels' || '' }}
       - name: Stop earlyoom
         cancel: earlyoom
       - name: "Upload benchmark results as artifacts"

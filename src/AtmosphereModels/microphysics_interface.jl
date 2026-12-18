@@ -691,13 +691,15 @@ never itself prognostic and therefore works for any of them.
 """
 const total_moisture_density_name = :ρqᵗ
 
+# Foldable, so that a name known at compile time gives one known at compile time, and the field it
+# looks up in a `NamedTuple` is inferred (`specific_prognostic_moisture`, `specific_scalar_fields`).
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Strip the leading `ρ` from a density-weighted field name to obtain
 the specific (per-mass) name. For example, `:ρqᶜˡ` → `:qᶜˡ`.
 """
-specific_field_name(name::Symbol) = (s = string(name); Symbol(s[nextind(s, 1):end]))
+Base.@assume_effects :foldable specific_field_name(name::Symbol) = (s = string(name); Symbol(s[nextind(s, 1):end]))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -1473,14 +1475,13 @@ core) turns it into the change of the continuity-density-weighted prognostic.
                                                 constants, microphysics, microphysical_fields, specific_prognostic_moisture,
                                                 temperature)
     # Content of the cells below, at, and above k; each face draws on the two cells flanking it.
-    # The clamps keep the bottom face (nothing enters through an impenetrable bottom) and the
-    # top face (the fall speeds vanish there) from reading unfilled halos.
-    c⁻ = condensate_content(i, j, max(k - 1, 1), grid, formulation, dynamics, constants,
-                            microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
-    c⁰ = condensate_content(i, j, k, grid, formulation, dynamics, constants,
-                            microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
-    c⁺ = condensate_content(i, j, min(k + 1, grid.Nz), grid, formulation, dynamics, constants,
-                            microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
+    # At k = 1 and k = Nz the cell's own content replaces the halo (impenetrable bottom; fall speeds
+    # vanish at the top). `ifelse` instead of a clamped index keeps Reactant from emitting a gather.
+    args = (grid, formulation, dynamics, constants, microphysics, microphysical_fields,
+            specific_prognostic_moisture, temperature)
+    c⁰ = condensate_content(i, j, k, args...)
+    c⁻ = ifelse(k == 1, c⁰, condensate_content(i, j, k - 1, args...))
+    c⁺ = ifelse(k == grid.Nz, c⁰, condensate_content(i, j, k + 1, args...))
     ρᵈ = continuity_density(dynamics)
     Φ⁻, Φ⁺ = condensate_content_fluxes(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
     ρᶠ⁻ = densityᶜᶜᶠ(i, j, k,     grid, ρ)
@@ -1621,6 +1622,14 @@ example a specific saturation vapor pressure formula) extend this method to thro
 failure surfaces as an opaque dynamic `getproperty` / GPU compilation error.
 """
 validate_microphysics(microphysics, thermodynamic_constants) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Validate that `microphysics` supports the model's thermodynamic `formulation` (a `Symbol` or a
+formulation) on `dynamics`, at model construction. Defaults to a no-op.
+"""
+validate_microphysics_formulation(microphysics, formulation, dynamics) = nothing
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

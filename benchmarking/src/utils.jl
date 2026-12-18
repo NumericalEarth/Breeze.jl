@@ -12,11 +12,26 @@ function memory_reclaim(arch)
     end
 end
 
-reactant_compile_options(; raise = true, optimize = true) =
-    Reactant.CompileOptions(raise = raise,
-                            raise_first = raise,
-                            optimization_passes = optimize,
-                            sync = true)
+# The options Oceananigans compiles its Reactant tests with, which exclude optimization patterns that
+# are slow to compile. Keyword arguments override them.
+function baseline_compile_options(; kwargs...)
+    OceananigansReactantExt = Base.get_extension(Oceananigans, :OceananigansReactantExt)
+    return OceananigansReactantExt.reactant_compile_options(; kwargs...)
+end
+
+# The baseline and two more options for the traced loop over the three RK3 stages:
+#
+# - `unroll_threshold = 2` keeps it a loop: by default Enzyme-JAX unrolls loops of up to 4 iterations.
+# - Loop-invariant code motion is off because it hoists values that depend on the traced stage, such as
+#   the acoustic substep size, out of the substep loop, where they are stored as full 3D arrays that
+#   every substep reads back.
+function reactant_compile_options(; raise = true, optimize = true)
+    return baseline_compile_options(raise = raise,
+                                    raise_first = raise,
+                                    optimization_passes = optimize,
+                                    unroll_threshold = 2,
+                                    disable_licm_optimization_passes = true)
+end
 
 """
     benchmark_time_stepping(model;
@@ -122,10 +137,8 @@ function benchmark_time_stepping(model;
         if ad
             θ_init  = CenterField(grid); set!(θ_init,  (args...) -> FT(300.0))
             dθ_init = CenterField(grid); set!(dθ_init, 0)
-            # Kernel AD needs mincut in every traced loop: the time loop here and the
-            # acoustic substep loop inside the time step
+            # The RK3 and acoustic loops already use mincut. Enable it on the outer loop for kernel AD.
             mincut = kernels == "kernelad"
-            Breeze.CompressibleEquations.ACOUSTIC_SUBSTEP_MINCUT[] = mincut
             if verbose
                 @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing), mincut=$mincut) with Reactant (raise=$raise, optimize=$optimize)..."
             end
