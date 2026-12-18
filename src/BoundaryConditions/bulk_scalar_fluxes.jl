@@ -189,14 +189,18 @@ const BulkSensibleHeatFluxBoundaryCondition = BoundaryCondition{<:Flux, <:BulkSe
 const UnfilteredExplicitBulkSensibleHeatBC =
     BoundaryCondition{<:Flux{<:ExplicitTimeDiscretization}, <:BulkSensibleHeatFluxFunction{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, Nothing, Nothing}}
 
-AtmosphereModels.has_deferred_implicit_damping(::UnfilteredExplicitBulkSensibleHeatBC) = true
+AtmosphereModels.has_specific_implicit_flux_coefficient(::UnfilteredExplicitBulkSensibleHeatBC) = true
 
-@inline function AtmosphereModels.deferred_boundary_flux_split(bc::UnfilteredExplicitBulkSensibleHeatBC, side, i, j, k,
-                                                               grid, c, clock, model_fields, dynamics_fields)
+# J = λ (ψ - ψˢ) with λ = ± γ: the wall value is the explicit flux Fₑ = -λ ψˢ, and λ ψ relaxes the
+# near-wall value toward it. A Patankar split of J, λ = J / ψ, would instead relax ψ toward zero,
+# with a coefficient smaller by (ψ - ψˢ) / ψ, and only where the flux cools.
+@inline function AtmosphereModels.specific_flux_split(bc::UnfilteredExplicitBulkSensibleHeatBC, boundary, i, j, k,
+                                                      grid, c, clock, model_fields, dynamics_fields)
     bf = bc.condition
     γ, Tˢ, pˢ, fields, iw, jw, kw = bulk_sensible_heat_transfer_velocity(bf, i, j, grid, clock, model_fields, dynamics_fields)
     ψˢ = wall_thermodynamic_value(iw, jw, kw, grid, bf.side, bf.formulation, bf, Tˢ, fields, pˢ)
-    return -outward_flux_sign(bf.side) * γ * ψˢ, γ
+    λ = outward_flux_sign(bf.side) * γ
+    return - λ * ψˢ, λ
 end
 
 #####
@@ -357,10 +361,11 @@ const BulkVaporFluxBoundaryCondition = BoundaryCondition{<:Flux, <:BulkVaporFlux
 const UnfilteredExplicitBulkVaporBC =
     BoundaryCondition{<:Flux{<:ExplicitTimeDiscretization}, <:BulkVaporFluxFunction{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, Nothing, Nothing}}
 
-AtmosphereModels.has_deferred_implicit_damping(::UnfilteredExplicitBulkVaporBC) = true
+AtmosphereModels.has_specific_implicit_flux_coefficient(::UnfilteredExplicitBulkVaporBC) = true
 
-@inline function AtmosphereModels.deferred_boundary_flux_split(bc::UnfilteredExplicitBulkVaporBC, side, i, j, k,
-                                                               grid, c, clock, model_fields, dynamics_fields)
+# J = λ (qᵉ - qᵉˢ) with λ = ± γ, split as for the sensible heat flux.
+@inline function AtmosphereModels.specific_flux_split(bc::UnfilteredExplicitBulkVaporBC, boundary, i, j, k,
+                                                      grid, c, clock, model_fields, dynamics_fields)
     bf = bc.condition
     γ, qᵛˢ, fields, iw, jw, kw = bulk_vapor_transfer_velocity(bf, i, j, grid, clock, model_fields, dynamics_fields)
     # `c` is the prognostic moisture density solved implicitly (`ρqᵛ`, or `ρqᵉ = ρ (qᵛ + qᶜ)` under
@@ -369,7 +374,8 @@ AtmosphereModels.has_deferred_implicit_damping(::UnfilteredExplicitBulkVaporBC) 
     ρ = @inbounds fields.ρ[iw, jw, kw]
     qᶜ = @inbounds ifelse(ρ == 0, zero(qᵛˢ), c[iw, jw, kw] / ρ - fields.qᵛ[iw, jw, kw])
     qᵉˢ = qᵛˢ + max(0, qᶜ)
-    return -outward_flux_sign(bf.side) * γ * qᵉˢ, γ
+    λ = outward_flux_sign(bf.side) * γ
+    return - λ * qᵉˢ, λ
 end
 
 #####

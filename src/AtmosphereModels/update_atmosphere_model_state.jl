@@ -637,25 +637,49 @@ Adapt.adapt_structure(to, f::VerticalBoundaryFluxTendency) =
 
 is_nonempty_flux_bc(bc) = bc isa BoundaryCondition{<:Flux} && !(bc isa BoundaryCondition{<:Flux, Nothing})
 
-has_deferred_explicit_flux(bc) = is_nonempty_flux_bc(bc)
-has_deferred_implicit_damping(bc) = false
+# The split of a deferred vertical flux follows Oceananigans' implicit-explicit flux interface
+# (`explicit_flux` and `implicit_flux_coefficient` in Oceananigans.BoundaryConditions), with the
+# same names and signs: `J ≈ Fₑ + λ ψᵦ`, where a top flux enters the tendency as `-J/Δz` and a
+# bottom flux as `+J/Δz`, so that `λ ≥ 0` on the top and `λ ≤ 0` on the bottom is dissipative.
+# The one difference is what `λ` multiplies. Oceananigans' `λ` multiplies the boundary-cell
+# value `φᵦ` of the field being solved for, which here is a density `ρ ψ`. A coefficient of
+# `ρ ψ` would freeze the density of the state the split was evaluated at into the implicit flux,
+# and the acoustic loop changes that density before the solve: the flux of `θ` would be off by
+# `λ θ δρ/ρ`, which is not small next to `λ (θ - θˢ)`. So `λ` here is the coefficient of the
+# specific value `ψᵦ = φᵦ / ρ`, and the tridiagonal row divides by the live staggered density,
+# as the diffusion rows of `DensityWeightedImplicitOperator` do.
+#
+# A flux boundary condition with Oceananigans' `IMEXTimeDiscretization` (including its default
+# Patankar split) keeps Oceananigans' meaning: its `explicit_flux` is deferred here and its `λ`
+# enters the diagonal through Oceananigans' `boundary_flux_diagonal`, so it has no specific part.
+has_explicit_flux(bc) = is_nonempty_flux_bc(bc)
+has_specific_implicit_flux_coefficient(bc) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return `(Fₑ, λ)`, the split `J ≈ Fₑ + λ ψᵦ` of the flux of the boundary condition `bc` on the
+`boundary` (`Bottom()` or `Top()`) into an explicit flux `Fₑ` and a part that is linear in the
+specific boundary-cell value `ψᵦ = c / ρ` of the prognostic density `c`. A boundary condition
+that knows its split extends this method together with `has_explicit_flux` and
+`has_specific_implicit_flux_coefficient`; any other flux is explicit.
+"""
+@inline specific_flux_split(bc, boundary, i, j, k, grid, c, args...) = (zero(grid), zero(grid))
 
 # Strict specificity chain (Any -> BoundaryCondition{<:Flux} -> BoundaryCondition{<:Flux, Nothing})
 # avoids ambiguities with Oceananigans' NotFluxBC, which already includes BoundaryCondition{<:Flux, Nothing}.
-# Returns `(J_e, γ)` where `(Az / V_{k_b}) * J = ±(Az / V_{k_b}) * J_e - (Az / V_{k_b}) * γ * (ϕ_{k_b} / ρ_stag)`.
-@inline deferred_boundary_flux_split(bc, side, i, j, k, grid, c, args...) = (zero(grid), zero(grid))
-@inline deferred_boundary_flux_split(bc::BoundaryCondition{<:Flux, Nothing}, side, i, j, k, grid, c, args...) =
+@inline specific_flux_split(bc::BoundaryCondition{<:Flux, Nothing}, boundary, i, j, k, grid, c, args...) =
     (zero(grid), zero(grid))
-@inline deferred_boundary_flux_split(bc::BoundaryCondition{<:Flux}, side, i, j, k, grid, c, args...) =
-    (explicit_flux(bc, side, i, j, k, grid, c, args...), zero(grid))
+@inline specific_flux_split(bc::BoundaryCondition{<:Flux}, boundary, i, j, k, grid, c, args...) =
+    (explicit_flux(bc, boundary, i, j, k, grid, c, args...), zero(grid))
 
 has_side_deferred_explicit(field::Field, side::Symbol) =
-    has_deferred_explicit_flux(getproperty(field.boundary_conditions, side))
+    has_explicit_flux(getproperty(field.boundary_conditions, side))
 has_side_deferred_explicit(field::MultiRegionField, side::Symbol) =
     any(construct_regionally(has_side_deferred_explicit, field, side).regional_objects)
 
 has_side_deferred_damping(field::Field, side::Symbol) =
-    has_deferred_implicit_damping(getproperty(field.boundary_conditions, side))
+    has_specific_implicit_flux_coefficient(getproperty(field.boundary_conditions, side))
 has_side_deferred_damping(field::MultiRegionField, side::Symbol) =
     any(construct_regionally(has_side_deferred_damping, field, side).regional_objects)
 
@@ -769,17 +793,17 @@ end
 
 @inline function bottom_flux_split_tendency(i, j, grid, loc, c, bottom_bc, args...)
     LX, LY, LZ = loc
-    J_e, γ = deferred_boundary_flux_split(bottom_bc, Bottom(), i, j, 1, grid, c, args...)
+    Fₑ, λ = specific_flux_split(bottom_bc, Bottom(), i, j, 1, grid, c, args...)
     metric = Az(i, j, 1, grid, LX, LY, flip_location(LZ)) * V⁻¹(i, j, 1, grid, LX, LY, LZ)
-    return J_e * metric, γ * metric
+    return Fₑ * metric, - λ * metric  # bottom flux: tendency +J/Δz, damping rate -λ/Δz
 end
 
 @inline function top_flux_split_tendency(i, j, grid, loc, c, top_bc, args...)
     LX, LY, LZ = loc
     Nz = grid.Nz
-    J_e, γ = deferred_boundary_flux_split(top_bc, Top(), i, j, Nz, grid, c, args...)
+    Fₑ, λ = specific_flux_split(top_bc, Top(), i, j, Nz, grid, c, args...)
     metric = Az(i, j, Nz + 1, grid, LX, LY, flip_location(LZ)) * V⁻¹(i, j, Nz, grid, LX, LY, LZ)
-    return - J_e * metric, γ * metric
+    return - Fₑ * metric, λ * metric  # top flux: tendency -J/Δz, damping rate +λ/Δz
 end
 
 # Called inside `@apply_regionally`-wrapped `scalar_substep!` and `implicit_substep!`, so launch

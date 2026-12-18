@@ -156,19 +156,22 @@ end
 
 const BulkDragBoundaryCondition = BoundaryCondition{<:Flux, <:BulkDragFunction}
 
-# When instantaneous velocities are used, deferred split-explicit wall drag is decomposed into
-# zero explicit impulse and implicit linear damping `Γ = (Az / V_{k_b}) * γ` acting on the
-# live post-loop velocity `ϕ⁺ / ρᵈ⁺_stag`, guaranteeing passivity and thin-cell stability.
+# With instantaneous velocities the drag is linear in the near-wall velocity, `J = λ u` with
+# `λ = ± γ` (see `AtmosphereModels.specific_flux_split`): no explicit flux, and a deferred
+# split-explicit solve takes all of it implicitly on the live post-loop velocity
+# `ϕ⁺ / ρᵈ⁺_stag`, guaranteeing passivity and thin-cell stability. The speed in `γ` is lagged,
+# as in Oceananigans' `BulkDragFunction`.
 const UnfilteredExplicitBulkDragBC =
     BoundaryCondition{<:Flux{<:ExplicitTimeDiscretization}, <:BulkDragFunction{<:Any, <:Any, <:Any, <:Any, <:Any, Nothing}}
 
-AtmosphereModels.has_deferred_explicit_flux(::UnfilteredExplicitBulkDragBC) = false
-AtmosphereModels.has_deferred_implicit_damping(::UnfilteredExplicitBulkDragBC) = true
+AtmosphereModels.has_explicit_flux(::UnfilteredExplicitBulkDragBC) = false
+AtmosphereModels.has_specific_implicit_flux_coefficient(::UnfilteredExplicitBulkDragBC) = true
 
-@inline function AtmosphereModels.deferred_boundary_flux_split(bc::UnfilteredExplicitBulkDragBC, side, i, j, k,
-                                                               grid, c, clock, model_fields, dynamics_fields)
-    γ = first(bulk_drag_transfer_velocity(bc.condition, i, j, grid, clock, model_fields, dynamics_fields))
-    return zero(γ), γ
+@inline function AtmosphereModels.specific_flux_split(bc::UnfilteredExplicitBulkDragBC, boundary, i, j, k,
+                                                      grid, c, clock, model_fields, dynamics_fields)
+    df = bc.condition
+    γ = first(bulk_drag_transfer_velocity(df, i, j, grid, clock, model_fields, dynamics_fields))
+    return zero(γ), outward_flux_sign(df.side) * γ
 end
 
 #####
