@@ -125,7 +125,10 @@ function AtmosphereModels.compute_dynamics_tendency!(model::MoistSpectralHydrost
     # As `MoistHydrostaticModel`: a time stepper that transports the scalars itself takes the
     # transport out of their tendencies, then the microphysics of the stages
     leave_scalar_transport_to_stages!(model.timestepper, model)
-    add_stage_microphysics!(model.microphysics, model)
+    # The microphysical sources only for a time stepper that reads the scalar tendencies
+    # (`uses_scalar_tendencies`); the fall in the stages, which also changes Gρχ, is kept
+    add_stage_microphysics!(model.microphysics, model;
+                            sources = AtmosphereModels.uses_scalar_tendencies(model.timestepper))
     hold_tendency_mass_flux!(transport, model)
 
     return nothing

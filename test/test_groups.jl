@@ -204,6 +204,7 @@ const TEST_GROUPS = Dict(
         "hydrostatic_yin_yang_solid_body",
         "pressure_level_discretization",
         "sisl_nesc_top_levels",
+        "uses_scalar_tendencies",
     ],
 )
 

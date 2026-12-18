@@ -27,7 +27,8 @@ const STAGE_MICROPHYSICS = Ref(:all)
 # per time step: it lets the condensate fall once per time step instead (`sediment_over_time_step!`).
 sedimentation_in_stages(timestepper) = true
 
-function add_stage_microphysics!(microphysics, model)
+# `sources = false`: the fall only, without the microphysical sources (see `AtmosphereModels.uses_scalar_tendencies`)
+function add_stage_microphysics!(microphysics, model; sources::Bool = true)
     mode = STAGE_MICROPHYSICS[]
     requires_pressure_level_grid(microphysics) || return nothing
     mode === :none && return nothing
@@ -38,7 +39,7 @@ function add_stage_microphysics!(microphysics, model)
         add_passive_sedimentation_tendencies!(model)
     end
 
-    mode === :all && AtmosphereModels.compute_microphysical_tendencies!(microphysics, model)
+    sources && mode === :all && AtmosphereModels.compute_microphysical_tendencies!(microphysics, model)
 
     return nothing
 end

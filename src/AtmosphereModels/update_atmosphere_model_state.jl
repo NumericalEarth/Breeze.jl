@@ -537,7 +537,8 @@ function launch_compute_tendencies!(model)
 
     # A time stepper may rebuild these after its acoustic loop instead (see
     # `scalar_tendencies_in_update_state`), in which case the build here is skipped.
-    scalar_tendencies_in_update_state(model.timestepper) &&
+    # A time stepper that never reads them (`uses_scalar_tendencies`) does not get them at all.
+    scalar_tendencies_in_update_state(model.timestepper) && uses_scalar_tendencies(model.timestepper) &&
         compute_scalar_tendencies!(model, compute_scalar_tendency!)
 
     #####
@@ -552,6 +553,22 @@ end
 # Whether `compute_tendencies!` builds the moisture, microphysical and tracer tendencies. A time
 # stepper that rebuilds them after its acoustic substep loop returns `false`.
 scalar_tendencies_in_update_state(timestepper) = true
+
+"""
+    uses_scalar_tendencies(timestepper)
+
+Whether `timestepper` reads the moisture, microphysical and tracer density tendencies that
+`compute_tendencies!` builds in `update_state!` (the scalar transport and the microphysical sources
+added to their `Gⁿ`). `true` by default: every time stepper that adds them to the state, or keeps
+them for a restart, needs them.
+
+A time stepper that moves the scalars along its trajectories only and adds none of these
+tendencies to the state may return `false` for its type; `update_state!` then skips their kernels
+and leaves those `Gⁿ` fields as they are (stale, not filled). The momentum, thermodynamic and
+dynamics tendencies are built as before. Decided by the type of `timestepper` alone, so the
+branch is resolved at compile time.
+"""
+uses_scalar_tendencies(timestepper) = true
 
 # Arguments common to the thermodynamic, moisture, microphysical and tracer density tendencies,
 # given the advecting velocities (contravariant for terrain-following grids).
