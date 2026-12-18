@@ -99,8 +99,8 @@ jobs:
             timeout: 60
             extra_flags: '--ad --simplified --float_type=Float32 --warmup_steps 1 --time_steps 64 --checkpoints 2,8 --checkpointing_mode binomial'
           # Match the two-checkpoint raised AD case. Kernel AD ran out of GPU memory with eight on the L4.
-          # --dump_mlir keeps every pass pipeline's MLIR, where each kernel and its derivative are
-          # still separate GPU kernels, as the mlir-dumps-*-kernelad artifact.
+          # --dump_mlir keeps the MLIR of every pass pipeline, kernel AD's included, as the
+          # mlir-dumps-*-kernelad artifact.
           - dynamics: 'compressible_splitexplicit'
             microphysics: 'nothing'
             grid: '128x128x32'
