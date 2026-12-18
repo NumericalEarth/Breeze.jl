@@ -451,10 +451,18 @@ end
 
 @testset "Sensible heat holds moisture composition fixed [$FT]" for FT in test_float_types()
     grid = RectilinearGrid(default_arch, FT; size=4, z=(0, 100), topology=(Flat, Flat, Bounded))
-    @testset "$formulation, compressible=$(!isnothing(dynamics)), filtered=$filtered" for
-        formulation in (:LiquidIcePotentialTemperature, :StaticEnergy),
-        dynamics in (formulation === :StaticEnergy ? (nothing,) : (nothing, CompressibleDynamics())),
-        filtered in (false, true)
+    # Each one builds a one-moment model. The three representatives cover every pair of values
+    # of formulation, dynamics and filtering that occurs (static energy runs only anelastic),
+    # except unfiltered sampling under static energy and under compressible dynamics.
+    configurations = test_sweep(((:LiquidIcePotentialTemperature, true, true),
+                                 (:LiquidIcePotentialTemperature, false, false),
+                                 (:StaticEnergy, false, true),
+                                 (:LiquidIcePotentialTemperature, true, false),
+                                 (:LiquidIcePotentialTemperature, false, true),
+                                 (:StaticEnergy, false, false)); representatives = 3)
+    @testset "$formulation, compressible=$compressible, filtered=$filtered" for
+        (formulation, compressible, filtered) in configurations
+        dynamics = compressible ? CompressibleDynamics() : nothing
         fv = filtered ? FilteredSurfaceVelocities(grid; height=FT(75), filter_timescale=FT(10)) : nothing
         C, T₀ = FT(0.002), FT(290)
         heat = BulkSensibleHeatFlux(coefficient=C, gustiness=one(FT), surface_temperature=T₀, filtered_velocities=fv)

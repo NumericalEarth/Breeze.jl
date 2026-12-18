@@ -91,10 +91,12 @@ end
     stop_iteration = 3
     atol = sqrt(eps(Float64))
 
-    cases = [
-        ("Periodic, Periodic, Bounded", (Periodic, Periodic, Bounded), 1e-8),
+    # Each topology compiles its own `run!`; bounded y (the WENO near-boundary stencils in two
+    # directions) is the representative run by default.
+    cases = test_sweep([
         ("Periodic, Bounded,  Bounded", (Periodic, Bounded,  Bounded), 1e-8),
-    ]
+        ("Periodic, Periodic, Bounded", (Periodic, Periodic, Bounded), 1e-8),
+    ])
 
     @testset "topology=$label" for (label, topology, rtol) in cases
         vmodel, rmodel = build_model_pair(topology)

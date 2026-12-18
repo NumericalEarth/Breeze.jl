@@ -5,7 +5,8 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 ##### device number, the acoustic substepper must not convert it to a plain float: with a fixed
 ##### substep count Δt only sets the substep size, and with `substeps = nothing` the substep count
 ##### itself is computed from Δt and becomes a traced integer. Checks that both compile and match
-##### the same step compiled with Δt as a constant.
+##### the step with `substeps = nothing` compiled with Δt as a constant. (A fixed substep count with a
+##### constant Δt is compiled in lat_lon_compilation.jl.)
 #####
 
 using Breeze
@@ -32,26 +33,30 @@ function split_explicit_model(substeps)
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; substeps);
                                     reference_potential_temperature=300)
     model = AtmosphereModel(grid; dynamics)
-    set_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.density, u=1,
+    set_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.density, u=1, v=1,
                                      θ=(x, y, z) -> 300 + 0.1 * sin(2π * x / 1e3))
     Reactant.@jit set_initial_state!(model)
     return model
 end
 
-@testset "Split-explicit time step with a traced Δt [substeps = $substeps]" for substeps in (12, nothing)
-    Δt = 0.5
+@testset "Split-explicit time step with a traced Δt" begin
+    # With this Δt the acoustic CFL condition asks for 4, 6, and 12 substeps in the three stages, the
+    # same as `substeps = 12`, so one reference step serves both substep settings.
+    Δt = 2.1
 
-    constant_model = split_explicit_model(substeps)
+    constant_model = split_explicit_model(nothing)
     Reactant.@jit raise=true time_step!(constant_model, Δt)
-
-    traced_model = split_explicit_model(substeps)
-    Reactant.@jit raise=true time_step!(traced_model, Reactant.ConcreteRNumber(Δt))
-
-    @test Reactant.to_number(traced_model.clock.time) ≈ Δt
-
     Ψᶜ = Oceananigans.fields(constant_model)
-    Ψᵗ = Oceananigans.fields(traced_model)
-    for name in keys(Ψᶜ)
-        @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψᵗ[name])); rtol=1e-8, atol=sqrt(eps(Float64)))
+
+    @testset "substeps = $substeps" for substeps in (12, nothing)
+        traced_model = split_explicit_model(substeps)
+        Reactant.@jit raise=true time_step!(traced_model, Reactant.ConcreteRNumber(Δt))
+
+        @test Reactant.to_number(traced_model.clock.time) ≈ Δt
+
+        Ψᵗ = Oceananigans.fields(traced_model)
+        for name in keys(Ψᶜ)
+            @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψᵗ[name])); rtol=1e-8)
+        end
     end
 end

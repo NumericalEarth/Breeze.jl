@@ -10,8 +10,9 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 #
 # Each scheme is exercised by its own driver file (e.g. `1m_microphysics.jl`,
 # `p3_microphysics.jl`) which includes this setup and calls
-# `run_microphysics_tests(label, microphysics, initial_state)`, where
-# `initial_state` holds the scheme-specific moisture fields passed to `set!`.
+# `run_microphysics_tests(label, microphysics, initial_state; grids)`, where
+# `initial_state` holds the scheme-specific moisture fields passed to `set!` and `grids`
+# the grid configurations to compile on (all of them by default).
 
 using Breeze
 using Oceananigans
@@ -78,24 +79,23 @@ end
 ##### Tests
 #####
 
-function run_microphysics_tests(scheme_label, microphysics, initial_state)
+function run_microphysics_tests(scheme_label, microphysics, initial_state; grids=grid_configs)
     @testset "reactant_microphysics_compilation - $scheme_label" begin
         Δt = 0.02
         Ns = 1
 
-        @testset "$label" for (label, make_grid) in grid_configs
+        @testset "$label" for (label, make_grid) in grids
             GC.gc(true); GC.gc(false); GC.gc(true)
 
             grid = make_grid(ReactantState())
+            model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), microphysics)
 
             @testset "Build" begin
-                model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), microphysics)
                 @test model isa AtmosphereModel
                 @test model.dynamics isa CompressibleDynamics
             end
 
             @testset "Raise backward" begin
-                model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), microphysics)
                 θ_init  = CenterField(grid); set!(θ_init,  (args...) -> 300.0)
                 dθ_init = CenterField(grid); set!(dθ_init, 0)
 
