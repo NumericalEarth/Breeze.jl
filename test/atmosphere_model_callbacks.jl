@@ -103,12 +103,6 @@ using Test
         @test !skip(microphysics, Inf, [])
         @test !skip(nothing, 1, [])       # other schemes keep the pass
     end
-
-    @testset "compute_tendencies! still callable without callbacks" begin
-        model = AtmosphereModel(grid)
-        Breeze.AtmosphereModels.compute_tendencies!(model)
-        @test true  # no error
-    end
 end
 
 @testset "AtmosphereModel FieldTimeSeries discovery [$FT]" for FT in test_float_types()

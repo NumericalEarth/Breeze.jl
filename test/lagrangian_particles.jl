@@ -294,26 +294,8 @@ end
         @test z == 1000
     end
 
-    @testset "Advection by uniform flow (compressible, acoustic RK3)" begin
-        particles = uniform_flow_particles(FT)
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
-                                        reference_potential_temperature=300)
-        model = AtmosphereModel(grid; dynamics, particles)
-        ref = model.dynamics.reference_state
-        set!(model; θ=300, u=10, qᵗ=0, ρ=ref.density)
-
-        Δt = 1
-        for _ in 1:5
-            time_step!(model, Δt)
-        end
-
-        # A uniform wind over flat ground is an exact steady state, so the
-        # trajectory is exact to roundoff rather than merely close.
-        x, y, z = particle_position(particles)
-        @test x ≈ 100 + 10 * Δt * 5
-        @test y == 200
-        @test isapprox(z, 1000, atol=100 * eps(FT(1000)))
-    end
+    # Under compressible dynamics with the acoustic substepper the exact displacement U Δt per step
+    # is checked in "Terrain-following advection inside time_step!".
 
     Oceananigans.defaults.FloatType = old_FT
 end

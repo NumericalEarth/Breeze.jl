@@ -1,13 +1,13 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: transport_velocities
+using Breeze.AtmosphereModels: dynamics_mass_fractionᶜᶜᶠ, transport_velocities
 
 using CUDA: @allowscalar
 
-using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!, compute_acoustic_substeps, compute_contravariant_velocity!, freeze_linearization_state!, δpᴸ, terrain_horizontal_linearized_pressure_gradient_correction, terrain_slope_x_ccf, terrain_slope_y_ccf, ∇ᶻp′
 using Breeze.TerrainFollowingDiscretization: chain_rule_∂zᶜᶜᶠ
-using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′,
+using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!, compute_acoustic_substeps, compute_contravariant_velocity!, freeze_linearization_state!, δpᴸ, terrain_horizontal_linearized_pressure_gradient_correction, terrain_slope_x_ccf, terrain_slope_y_ccf, vertical_pressure_force′
+using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′, dry_mass_weightedᶠᶜᶜ, dry_mass_weightedᶜᶠᶜ,
                                     terrain_x_linearized_pressure_gradient, terrain_y_linearized_pressure_gradient,
                                     ∂xTᶠᶜᶜ, ∂yTᶜᶠᶜ, ∂zTᶜᶜᶠ, ℑzTᵃᵃᶠ, ℑxTᶜᵃᵃ, ℑyTᵃᶜᵃ
 using Oceananigans
@@ -25,6 +25,11 @@ using Test
 const TERRAIN_FORMULATIONS = (LinearDecay(),
                               TwoLevelDecay(large_scale_height = 2500.0,
                                             small_scale_height = 1250.0))
+
+# The acoustic CFL number that takes 6 substeps for a step of 0.1 s and a spacing of 1250 m. Whether the number of
+# substeps is fixed or follows from the CFL number is part of the type of the model: the tests that could do either
+# derive it, so that they share the model of the tests of the adaptive substeps.
+const six_substeps_cfl = 0.005
 
 @allowscalar begin
 @testset "TerrainFollowing split-explicit dynamics" begin
@@ -177,7 +182,7 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
         h(x) = 100 * exp(-x^2 / 2000^2)
         materialize_terrain!(grid, h)
 
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(acoustic_cfl=six_substeps_cfl);
                                         reference_potential_temperature=300)
         model = AtmosphereModel(grid; dynamics)
         set!(model, θ=300, ρ=model.dynamics.reference_state.density, u=0, w=0)
@@ -503,17 +508,17 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
     @testset "Acoustic substep applies terrain ρw̃ slope correction [$(nameof(typeof(formulation)))]" for formulation in TERRAIN_FORMULATIONS
         # The contravariant vertical-momentum perturbation ρw̃ = ρw − slopeₓ·ρu − slopeᵧ·ρv
         # carries a horizontal slope correction slopeₓ·∂ₓ(Cᴸ(ρθ)′) in its acoustic
-        # pressure-gradient force, so `∇ᶻp′` is the vertical ∂z(Cᴸ(ρθ)′) minus that correction.
-        Nx, Nz = 16, 8
+        # pressure-gradient force, so that force is qᵈ ∂z(Cᴸ(ρθ)′) minus that correction.
+        Nx, Nz = 8, 6
         Lx, Lz = 10000.0, 5000.0
 
         z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1)); formulation)
-        grid = RectilinearGrid(default_arch; size=(Nx, Nz),
+        grid = RectilinearGrid(default_arch; size=(Nx, Nz), halo=(5, 5),
                                x=(-Lx/2, Lx/2), z=z_faces,
                                topology=(Periodic, Flat, Bounded))
         materialize_terrain!(grid, x -> 300 * exp(-x^2 / 2000^2))
 
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
                                         slope_stencil = SlopeOutsideInterpolation(),
                                         reference_potential_temperature = 300)
         model = AtmosphereModel(grid; dynamics)
@@ -537,7 +542,9 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
             ∂z_p′      = ∂zᶜᶜᶠ(i, 1, k, grid, δpᴸ, ρθ′, Cᴸ)
             correction = terrain_horizontal_linearized_pressure_gradient_correction(i, 1, k, grid, d, ρθ′, Cᴸ)
 
-            @test ∇ᶻp′(i, 1, k, grid, d, ρθ′, Cᴸ) == ∂z_p′ - correction
+            qᵈ         = dynamics_mass_fractionᶜᶜᶠ(i, 1, k, grid, d)
+
+            @test vertical_pressure_force′(i, 1, k, grid, d, ρθ′, Cᴸ) == qᵈ * ∂z_p′ - correction
 
             correction_seen = correction_seen || (abs(correction) > 1e-10)
         end
@@ -557,7 +564,7 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
                                topology=(Periodic, Periodic, Bounded))
         materialize_terrain!(grid, (x, y) -> 100 * exp(-(x^2 + y^2) / 2000^2))
 
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(acoustic_cfl=six_substeps_cfl);
                                         reference_potential_temperature = 300)
         model = AtmosphereModel(grid; dynamics)
         ρᵢ(x, y, z) = adiabatic_hydrostatic_density(z, 101325.0, 300.0, 1e5,
@@ -684,8 +691,8 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
             @test ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) == ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
             if 1 < k < Nz + 1
                 @test terrain_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, d, ρθ′, Cᴸ) ==
-                      terrain_slope_x_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, ∇ˣp′, d, ρθ′, Cᴸ) +
-                      terrain_slope_y_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, ∇ʸp′, d, ρθ′, Cᴸ)
+                      terrain_slope_x_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, dry_mass_weightedᶠᶜᶜ, d, ∇ˣp′, ρθ′, Cᴸ) +
+                      terrain_slope_y_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, dry_mass_weightedᶜᶠᶜ, d, ∇ʸp′, ρθ′, Cᴸ)
             end
             if k ≤ Nz
                 @test ℑzTᵃᵃᶠ(i, j, k, grid, ℑxTᶜᵃᵃ, ρu′) == ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, ρu′)

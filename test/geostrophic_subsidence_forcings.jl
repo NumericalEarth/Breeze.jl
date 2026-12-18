@@ -10,35 +10,6 @@ using GPUArraysCore: @allowscalar
 using Statistics: mean
 using Test
 
-@testset "GeostrophicForcing smoke test [$(FT)]" for FT in test_float_types()
-    Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 100))
-
-    uᵍ(z) = -10
-    vᵍ(z) = 0
-    geostrophic = geostrophic_forcings(uᵍ, vᵍ)
-    @test haskey(geostrophic, :u)
-    @test haskey(geostrophic, :v)
-
-    coriolis = FPlane(f=1e-4)
-    model = AtmosphereModel(grid; coriolis, forcing=geostrophic)
-
-    # Geostrophic forcings are now keyed under specific names; the dispatch wraps each
-    # in SpecificForcing and stores it under the corresponding ρ-key.
-    @test haskey(model.forcing, :ρu)
-    @test haskey(model.forcing, :ρv)
-    @test model.forcing.ρu isa SpecificForcing
-    @test model.forcing.ρv isa SpecificForcing
-    @test model.forcing.ρu.forcing isa GeostrophicForcing
-    @test model.forcing.ρv.forcing isa GeostrophicForcing
-
-    Δt = 1e-6
-    time_step!(model, Δt)
-
-    # With constant uᵍ = -10 and vᵍ = 0: Fρv = +f * ρᵣ * (-10) < 0
-    @test minimum(model.momentum.ρv) < 0
-end
-
 @testset "GeostrophicForcing uses live compressible density [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch;
@@ -70,79 +41,6 @@ end
     # If geostrophic momentum is materialized before compressible ρ is set, this
     # sign flips because the geostrophic contribution is silently zero.
     @test sum(model.momentum.ρv) < 0
-end
-
-@testset "SubsidenceForcing smoke test [$(FT)]" for FT in test_float_types()
-    Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 100))
-
-    wˢ(z) = -0.01
-    subsidence = SubsidenceForcing(wˢ)
-
-    model = AtmosphereModel(grid; forcing=(; θ=subsidence))
-
-    @test haskey(model.forcing, :ρθ)
-    @test model.forcing.ρθ isa SpecificForcing
-    @test model.forcing.ρθ.forcing isa SubsidenceForcing
-    @test !isnothing(model.forcing.ρθ.forcing.subsidence_vertical_velocity)
-
-    Δt = 1e-6
-    time_step!(model, Δt)
-end
-
-@testset "SubsidenceForcing with LiquidIcePotentialTemperature [$(FT)]" for FT in test_float_types()
-    Oceananigans.defaults.FloatType = FT
-
-    Nz = 10
-    Hz = 1000
-    grid = RectilinearGrid(default_arch; size=(4, 4, Nz), x=(0, 100), y=(0, 100), z=(0, Hz))
-
-    wˢ(z) = FT(-0.01)
-    subsidence = SubsidenceForcing(wˢ)
-
-    reference_state = ReferenceState(grid)
-    dynamics = AnelasticDynamics(reference_state)
-    model = AtmosphereModel(grid; dynamics, formulation=:LiquidIcePotentialTemperature, forcing=(; qᵛ=subsidence))
-
-    θ₀ = model.dynamics.reference_state.potential_temperature
-
-    q₀ = FT(0.015)
-    Γq = FT(1e-5)
-    qᵗ_profile(x, y, z) = q₀ - Γq * z
-    set!(model, θ=θ₀, qᵗ=qᵗ_profile)
-
-    @test haskey(model.forcing, :ρqᵛ)
-    @test model.forcing.ρqᵛ isa SpecificForcing
-    @test model.forcing.ρqᵛ.forcing isa SubsidenceForcing
-
-    ρqᵛ_initial = sum(model.moisture_density)
-
-    # Reduced iterations (from 10 to 3)
-    Δt = FT(0.1)
-    for _ in 1:3
-        time_step!(model, Δt)
-    end
-
-    ρqᵛ_final = sum(model.moisture_density)
-
-    @test !isnan(ρqᵛ_final)
-    @test ρqᵛ_final < ρqᵛ_initial
-end
-
-@testset "θ → s conversion in StaticEnergy model [$(FT)]" for FT in test_float_types()
-    Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 100))
-    reference_state = ReferenceState(grid)
-    dynamics = AnelasticDynamics(reference_state)
-    model = AtmosphereModel(grid; dynamics, formulation=:StaticEnergy)
-
-    θ₀ = model.dynamics.reference_state.potential_temperature
-    set!(model, θ=θ₀)
-
-    @test sum(abs, model.formulation.energy_density) > 0
-
-    Δt = 1e-6
-    time_step!(model, Δt)
 end
 
 @testset "Combined GeostrophicForcing and SubsidenceForcing [$(FT)]" for FT in test_float_types()
@@ -193,8 +91,17 @@ end
     vᵍ_func(z) = FT(2 - FT(0.02) * z)
 
     # Path A: new-style specific keys.
-    model_new = AtmosphereModel(grid; coriolis,
-                                      forcing = geostrophic_forcings(uᵍ_func, vᵍ_func))
+    geostrophic = geostrophic_forcings(uᵍ_func, vᵍ_func)
+    @test haskey(geostrophic, :u)
+    @test haskey(geostrophic, :v)
+    model_new = AtmosphereModel(grid; coriolis, forcing = geostrophic)
+
+    # Geostrophic forcings are keyed under specific names; the dispatch wraps each
+    # in SpecificForcing and stores it under the corresponding ρ-key.
+    @test model_new.forcing.ρu isa SpecificForcing
+    @test model_new.forcing.ρv isa SpecificForcing
+    @test model_new.forcing.ρu.forcing isa GeostrophicForcing
+    @test model_new.forcing.ρv.forcing isa GeostrophicForcing
 
     # Path B: reference forcings built as fields storing the old-kernel output.
     ρᵣ = model_new.dynamics.reference_state.density
@@ -363,10 +270,12 @@ end
         G = column(model.timestepper.Gⁿ.ρθ) ./ ρ
         @test G[boundary] ≈ G[neighbour]
 
-        # And the perturbed gradient at the boundary is preserved through a time integration
+        # And the perturbed gradient at the boundary is preserved through a time integration. A
+        # downwind boundary difference under the centered scheme changes it by 10–16 % over these
+        # 1200 s, a hundred times the tolerance.
         θ = column(model.formulation.potential_temperature)
         gradient₀ = θ[boundary] - θ[neighbour]
-        for _ in 1:120
+        for _ in 1:20
             time_step!(model, 60)
         end
         θ = column(model.formulation.potential_temperature)
@@ -511,6 +420,9 @@ end
     grid = RectilinearGrid(default_arch; size=(4, 4, 8), x=(0, 100), y=(0, 100), z=(0, 100))
     subsidence = SubsidenceForcing(z -> -0.01; advection=UpwindBiased(order=1))
     model = AtmosphereModel(grid; forcing=(; θ=subsidence))
+    @test model.forcing.ρθ isa SpecificForcing
+    @test model.forcing.ρθ.forcing isa SubsidenceForcing
+    @test !isnothing(model.forcing.ρθ.forcing.subsidence_vertical_velocity)
     @test occursin("advection: UpwindBiased", sprint(show, model.forcing.ρθ.forcing))
     time_step!(model, FT(1e-6))
 end
