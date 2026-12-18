@@ -229,6 +229,8 @@ struct PostLoopScalarTendencies{P}
     previous_tendencies :: P
 end
 
+@regional PostLoopScalarTendencies
+
 PostLoopScalarTendencies() = PostLoopScalarTendencies(nothing)
 
 scalar_tendency_timing(post_loop_scalar_tendencies::Bool) =
@@ -265,7 +267,7 @@ function keep_previous_scalar_tendencies!(previous_tendencies, model)
     Gⁿ = model.timestepper.Gⁿ
     foreach_name(moisture_forcing_names(model.microphysics)) do name_val
         name = unval(name_val)
-        copyto!(parent(previous_tendencies[name]), parent(Gⁿ[name]))
+        copy_parent!(previous_tendencies[name], Gⁿ[name])
     end
     return nothing
 end
@@ -280,7 +282,10 @@ prepare_scalar_tendencies!(::PreLoopScalarTendencies, model) = nothing
 
 function prepare_scalar_tendencies!(::PostLoopScalarTendencies, model)
     Gⁿ = model.timestepper.Gⁿ
-    foreach_name(name_val -> fill!(parent(Gⁿ[unval(name_val)]), 0), scalar_prognostic_names(model))
+    foreach_name(scalar_prognostic_names(model)) do name_val
+        tendency = Gⁿ[unval(name_val)]
+        @apply_regionally fill!(parent(tendency), 0)
+    end
     return nothing
 end
 
@@ -310,10 +315,10 @@ end
 compute_post_loop_scalar_tendencies!(::PreLoopScalarTendencies, model, Δt, callbacks) = nothing
 
 function compute_post_loop_scalar_tendencies!(timing::PostLoopScalarTendencies, model, Δt, callbacks)
-    tracer_density_to_specific!(model)
+    @apply_regionally tracer_density_to_specific!(model)
     prepare_post_loop_scalar_tendencies!(model.timestepper, model)
     kernel = post_loop_scalar_tendency_kernel(model.timestepper, model)
-    compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel)
+    @apply_regionally compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel)
 
     for callback in callbacks
         callback.callsite isa TendencyCallsite && callback(model)
@@ -323,7 +328,7 @@ function compute_post_loop_scalar_tendencies!(timing::PostLoopScalarTendencies, 
     cache_post_loop_transport!(model)
     complete_post_loop_scalar_tendencies!(model.timestepper, model, Δt)
     # The assembly may read the prognostic fields (see `StateIncrement`), so the tracers are densities again.
-    tracer_specific_to_density!(model)
+    @apply_regionally tracer_specific_to_density!(model)
     assemble_post_loop_stage_forcing!(model.timestepper, model, Δt)
     return nothing
 end

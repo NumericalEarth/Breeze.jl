@@ -425,3 +425,44 @@ end
         end
     end
 end
+
+# A uniform mass fraction should move with the same mass flux as its carrier, even where
+# the divergent flow crosses the panel boundary. Use the current acoustic loop's flux.
+@testset "Post-loop scalar transport across Yin-Yang terrain" begin
+    grid = terrain_yin_yang_grid(; Lz = 10kilometers, height = (λ, φ) -> 0.4 * mountain(λ, φ),
+                                 formulation = SLEVEDecay(flat_fraction=0.5, decay_scale=10.0))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    build_model() = AtmosphereModel(grid; dynamics, tracers = :c, advection = WENO(order=5),
+                                    timestepper_kwargs = (; post_loop_scalar_tendencies=true))
+    ρᵢ(λ, φ, z) = (1 + cosd(φ) * sind(λ) / 20) * exp(-z / 8000)
+    uᵢ(λ, φ, z) = 10 * cosd(φ) + 2 * sind(2λ)
+    vᵢ(λ, φ, z) = 3 * cosd(λ) * cosd(φ)
+    panel(field, r) = interior(getregion(field, r))
+
+    for q in (0.0, 0.001)
+        model = build_model()
+        set!(model; ρ=ρᵢ, θ=300, qᵛ=q, u=uᵢ, v=vᵢ)
+        set!(model; c=(λ, φ, z) -> 2 * ρᵢ(λ, φ, z))
+        for _ in 1:5
+            time_step!(model, 1)
+        end
+        for r in 1:2
+            ρ = panel(model.dynamics.total_density, r)
+            @test maximum(abs, panel(model.tracers.c, r) ./ ρ .- 2) < 1e-12
+            @test maximum(abs, panel(model.moisture_density, r) ./ ρ .- q) < 1e-12
+        end
+
+        # The following stage needs the preceding moisture tendencies on both panels.
+        restored = build_model()
+        Oceananigans.restore_prognostic_state!(restored, deepcopy(Oceananigans.prognostic_state(model)))
+        # Direct time_step! needs the diagnostics and tendencies normally rebuilt by Simulation.
+        Oceananigans.TimeSteppers.update_state!(restored)
+        time_step!(restored, 1)
+        time_step!(model, 1)
+        for name in keys(Oceananigans.prognostic_fields(model)), r in 1:2
+            actual = panel(Oceananigans.prognostic_fields(restored)[name], r)
+            expected = panel(Oceananigans.prognostic_fields(model)[name], r)
+            @test actual ≈ expected
+        end
+    end
+end
