@@ -111,13 +111,12 @@ const swept_steppers = map(coefficients -> (:MultirateInfinitesimalStep, coeffic
 
     # The control, which shows that the test below is not vacuous, needs one time stepper only:
     # pre-loop scalar tendencies under a multirate infinitesimal step are stepped in
-    # "MIS stage increments with an active negative-moisture correction".
+    # "MIS stage increments with an active negative-moisture correction". One step is enough: the
+    # spurious gradient is 1e-3 of the mass fraction after it.
     if timestepper === :AcousticRungeKutta3
         pre_loop = uniform_scalar_bubble(; timestepper, coefficients, post_loop_scalar_tendencies = false)
         @test pre_loop.timestepper.scalar_tendencies isa PreLoopScalarTendencies
-        for _ in 1:Nt
-            time_step!(pre_loop, Δt)
-        end
+        time_step!(pre_loop, Δt)
         # Advecting the scalars with the preceding loop's mean velocity leaves a spurious gradient.
         @test moisture_uniformity_error(pre_loop) > 1e-6
         @test tracer_uniformity_error(pre_loop) > 1e-6
@@ -168,7 +167,8 @@ end
 #####
 ##### The post-loop advective tendency has to be recombined across the stages like any other slow tendency:
 ##### applied at weight one it is integrated with the tableau (α, diag(d), γ), an anti-diffusive scheme
-##### that amplifies a blob at every Courant number.
+##### that amplifies a blob at every Courant number: by a fifth in 10 steps at a Courant number of one,
+##### and fourfold (bounded WENO) to two hundredfold (WENO) in 50.
 #####
 
 # The model of this test and of the sheared flow below, which share its compiled code
@@ -184,7 +184,7 @@ function scalar_transport_model(; coefficients, scalar_advection)
                            timestepper_kwargs = (; coefficients, post_loop_scalar_tendencies = true))
 end
 
-function advected_blob_growth(; coefficients, scalar_advection, Δt, Nt = 200, U = 20)
+function advected_blob_growth(; coefficients, scalar_advection, Δt, Nt = 50, U = 20)
     model = scalar_transport_model(; coefficients, scalar_advection)
     grid = model.grid
     Δx = minimum_xspacing(grid)
