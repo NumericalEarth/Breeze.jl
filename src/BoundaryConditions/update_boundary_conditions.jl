@@ -74,6 +74,7 @@ initialize_filtered_Δθᵥ!(fv::FilteredSurfaceVelocities, coef, Tˢ, model) = 
 
 function initialize_filtered_Δθᵥ!(fv::FilteredSurfaceVelocities, coef::StabilityCorrectedCoefficient, Tˢ, model)
     initialize_Δθᵥ!(fv, coef, Tˢ, model.grid, model.clock, surface_layer_state(model))
+    fv.last_Δθᵥ_update[] = model.clock.iteration
     return nothing
 end
 
@@ -81,8 +82,12 @@ update_filtered_Δθᵥ!(::Nothing, coef, Tˢ, model) = nothing
 update_filtered_Δθᵥ!(fv::FilteredSurfaceVelocities, coef, Tˢ, model) = nothing
 
 function update_filtered_Δθᵥ!(fv::FilteredSurfaceVelocities, coef::StabilityCorrectedCoefficient, Tˢ, model)
-    claim_filtered_update!(fv.last_Δθᵥ_update, model.clock) || return nothing
-    update_Δθᵥ!(fv, coef, Tˢ, model.grid, model.clock, model.clock.last_Δt, surface_layer_state(model))
+    clock = model.clock
+    if seeding_due(fv.last_Δθᵥ_update, clock)
+        initialize_Δθᵥ!(fv, coef, Tˢ, model.grid, clock, surface_layer_state(model))
+    elseif claim_filtered_update!(fv.last_Δθᵥ_update, clock)
+        update_Δθᵥ!(fv, coef, Tˢ, model.grid, clock, clock.last_Δt, surface_layer_state(model))
+    end
     return nothing
 end
 

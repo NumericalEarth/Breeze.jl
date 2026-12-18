@@ -431,8 +431,8 @@ using GPUArraysCore: @allowscalar
         @test size(fv.u) == (4, 4, 1)
         @test size(fv.v) == (4, 4, 1)
         @test size(fv.Δθᵥ) == (4, 4, 1)
-        @test fv.last_update[] == 0
-        @test fv.last_Δθᵥ_update[] == 0
+        @test fv.last_update[] == -1
+        @test fv.last_Δθᵥ_update[] == -1
 
         # With explicit height and timescale
         fv2 = FilteredSurfaceVelocities(grid; height=10.0, filter_timescale=60.0)
@@ -447,7 +447,7 @@ using GPUArraysCore: @allowscalar
         @test fs.height == 10.0
         @test fs.filter_timescale == 120.0
         @test size(fs.field) == (4, 4, 1)
-        @test fs.last_update[] == 0
+        @test fs.last_update[] == -1
 
         @test_throws UndefKeywordError FilteredSurfaceScalar(grid)
         @test_throws ArgumentError FilteredSurfaceScalar(grid; filter_timescale=-1)
@@ -849,24 +849,24 @@ using GPUArraysCore: @allowscalar
         # Adapt to CPU (identity transform) — verifies Ref is dereferenced
         adapted = Adapt.adapt_structure(Array, fv)
         @test adapted.last_update isa Int
-        @test adapted.last_update == 0
+        @test adapted.last_update == -1
         @test adapted.height == 10.0
         @test adapted.filter_timescale == 60.0
 
         # Double adaptation must be idempotent (GPU halo filling adapts twice)
         adapted2 = Adapt.adapt_structure(Array, adapted)
         @test adapted2.last_update isa Int
-        @test adapted2.last_update == 0
+        @test adapted2.last_update == -1
 
         fs = FilteredSurfaceScalar(grid; height=5.0, filter_timescale=30.0)
         adapted_fs = Adapt.adapt_structure(Array, fs)
         @test adapted_fs.last_update isa Int
-        @test adapted_fs.last_update == 0
+        @test adapted_fs.last_update == -1
 
         # Double adaptation for scalar too
         adapted_fs2 = Adapt.adapt_structure(Array, adapted_fs)
         @test adapted_fs2.last_update isa Int
-        @test adapted_fs2.last_update == 0
+        @test adapted_fs2.last_update == -1
     end
 
     @testset "filtered_kernel_parameters" begin
@@ -901,18 +901,30 @@ using GPUArraysCore: @allowscalar
         clock = Oceananigans.TimeSteppers.Clock(time=zero(FT))
         mock_model = (; clock, velocities=(; u, v), grid)
 
-        # Before first time step, clock.last_Δt is Inf — update should be a no-op
+        # Before the first time step an unseeded filter samples the current state, and stays
+        # unseeded so that a later `set!` seeds it again
         @test isinf(clock.last_Δt)
         update_filtered_surface_state!(fv, mock_model)
-        @test fv.u[1, 1, 1] == 0  # unchanged
+        @test fv.u[1, 1, 1] == 5
+        @test fv.last_update[] == -1
+        set!(u, 7.0)
+        update_filtered_surface_state!(fv, mock_model)
+        @test fv.u[1, 1, 1] == 7
 
-        # Advance clock to simulate a time step having occurred
+        # Not at an intermediate stage of the first step
+        clock.stage = 2
+        set!(u, 9.0)
+        update_filtered_surface_state!(fv, mock_model)
+        @test fv.u[1, 1, 1] == 7
+
+        # End of the first step: advance by ϵ = Δt / τ from the seeded state
         clock.last_Δt = 1.0
         clock.iteration = 1
         clock.stage = 1
         update_filtered_surface_state!(fv, mock_model)
         val_after_first = fv.u[1, 1, 1]
-        @test val_after_first != 0  # should have been updated
+        @test val_after_first ≈ (7 + 9 / 10) / (1 + 1 / 10)
+        @test fv.last_update[] == 1
 
         # Call again at the same iteration — deduplication should prevent update
         set!(u, 100.0)  # change input drastically
@@ -1090,6 +1102,24 @@ using GPUArraysCore: @allowscalar
         @test fv.u[2, 2, 1] < fv_before  # moved toward actual (< 50)
         @test fv.u[2, 2, 1] > 45.0       # but barely (still close to 50)
         @test fv.u[2, 2, 1] ≈ (fv_before + ε * model.velocities.u[2, 2, 1]) / (1 + ε)
+
+        # Without `initialize!(model)` or `run!`, the first step seeds the filters from the
+        # initial state before its first stage, rather than filtering from the constructor's zeros
+        fv = FilteredSurfaceVelocities(grid; filter_timescale=τ_filter)
+        drag = Breeze.BulkDrag(coefficient=Cᴰ, gustiness=gustiness, filtered_velocities=fv)
+        sensible_heat = Breeze.BulkSensibleHeatFlux(surface_temperature=Tˢ, coefficient=Cᴰ,
+                                                    gustiness=gustiness, filtered_velocities=fv)
+        vapor = Breeze.BulkVaporFlux(surface_temperature=Tˢ, coefficient=Cᴰ, gustiness=gustiness,
+                                     filtered_velocities=fv)
+        boundary_conditions = (; ρu=FieldBoundaryConditions(bottom=drag),
+                                 ρv=FieldBoundaryConditions(bottom=drag),
+                                 ρθ=FieldBoundaryConditions(bottom=sensible_heat),
+                                 ρqᵛ=FieldBoundaryConditions(bottom=vapor))
+        model = AtmosphereModel(grid; boundary_conditions)
+        set!(model; θ=θ₀_ref, u=5)
+        u₀ = model.velocities.u[2, 2, 1]
+        time_step!(model, Δt)
+        @test fv.u[2, 2, 1] ≈ (u₀ + ε * model.velocities.u[2, 2, 1]) / (1 + ε)
     end
     end # @allowscalar
 end
