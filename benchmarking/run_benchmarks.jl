@@ -188,6 +188,12 @@ function parse_commandline()
                    "--device GPU, without --ad)."
             action = :store_true
 
+        "--dump_mlir"
+            help = "Dump the input and output of every MLIR pass pipeline of each Reactant " *
+                   "time-stepping compile to mlir_dumps/<benchmark name>/ (benchmark mode). " *
+                   "Writing the dumps adds to the recorded compile time."
+            action = :store_true
+
         "--checkpointing_mode"
             help = "How an integer --checkpoints value is interpreted (--ad only): 'binomial' " *
                    "(revolve schedule with a budget of n checkpoints) or 'periodic' (n evenly spaced checkpoints)."
@@ -595,6 +601,12 @@ function run_benchmarks(args; kernel_cases = [])
                                                       simplified = args["simplified"],
                                                       )
         model = build_model()
+
+        # One directory per case, so cases compiled in one run keep their dumps apart
+        if args["dump_mlir"] && reactant_stepping
+            Reactant.MLIR.IR.DUMP_MLIR_DIR[] = mkpath(joinpath(@__DIR__, "mlir_dumps", name))
+            Reactant.MLIR.IR.DUMP_MLIR_ALWAYS[] = true
+        end
 
         # Run based on mode
         result = if mode == "benchmark"
