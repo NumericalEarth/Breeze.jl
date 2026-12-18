@@ -39,7 +39,7 @@ using Oceananigans.Architectures: ReactantState
 using CUDA: CUDABackend
 using AMDGPU: ROCBackend
 
-# `--profile_kernels`: per-kernel GPU times of the vanilla cases, after every case is timed
+# `--profile_kernels`: per-kernel GPU times of the vanilla and kernel-keeping Reactant cases, after every case is timed
 include(joinpath(@__DIR__, "kernel_profiling", "kernel_profiling.jl"))
 using Metal: MetalBackend
 
@@ -183,9 +183,10 @@ function parse_commandline()
 
         "--profile_kernels"
             help = "After every case is timed and saved, profile the GPU kernels of each vanilla " *
-                   "time-stepping case with CUDA.@profile, in the same process so no kernel is " *
-                   "recompiled; writes kernel_profile.json and kernel_profile.md (benchmark mode, " *
-                   "--device GPU, without --ad)."
+                   "time-stepping case (without --ad) with CUDA.@profile, and of each Reactant case " *
+                   "with --kernels kernelad or noraise with Reactant's profiler, in the same process " *
+                   "so no kernel is recompiled; writes kernel_profile.json and kernel_profile.md " *
+                   "(benchmark mode, --device GPU)."
             action = :store_true
 
         "--dump_mlir"
@@ -608,6 +609,13 @@ function run_benchmarks(args; kernel_cases = [])
             Reactant.MLIR.IR.DUMP_MLIR_ALWAYS[] = true
         end
 
+        # Profiled by `main` once every case is timed and saved; see kernel_profiling/. A Reactant
+        # case is profiled when it keeps its kernels: raised, they are XLA's fusions instead.
+        profile_vanilla = backend_name == "vanilla" && !args["ad"]
+        profile_reactant = reactant_stepping && kernels != "raise"
+        profiled = args["profile_kernels"] && mode == "benchmark" && device == "GPU" && (profile_vanilla || profile_reactant)
+        program = profiled && profile_reactant ? Ref{Any}(nothing) : nothing
+
         # Run based on mode
         result = if mode == "benchmark"
             benchmark_time_stepping(model;
@@ -624,6 +632,7 @@ function run_benchmarks(args; kernel_cases = [])
                                     ad=args["ad"],
                                     kernels,
                                     checkpointing,
+                                    program,
                                     )
         elseif mode == "simulate"
             run_benchmark_simulation(model;
@@ -643,11 +652,17 @@ function run_benchmarks(args; kernel_cases = [])
         end
         push!(results, result)
 
-        # Profiled by `main` once every case is timed and saved; see kernel_profiling/
-        if args["profile_kernels"] && mode == "benchmark" && backend_name == "vanilla" && device == "GPU" && !args["ad"]
-            push!(kernel_cases, (; name, build_model, float_type = FT, Δt, warmup_steps, time_steps,
-                                 advection = adv_name, closure = cls_name, dynamics = dyn_name,
-                                 microphysics = micro_name))
+        if profiled
+            case = (; name, float_type = FT, Δt, warmup_steps, time_steps, grid_size = (Nx, Ny, Nz),
+                    advection = adv_name, closure = cls_name, dynamics = dyn_name, microphysics = micro_name,
+                    backend = backend_label, checkpointing = args["ad"] ? checkpointing_label(checkpointing) : "")
+            case = if profile_reactant
+                # The compiled program, and a directory for its profile
+                (; case..., program, arch, profile_dir = joinpath(@__DIR__, "profiles", name))
+            else
+                (; case..., build_model)
+            end
+            push!(kernel_cases, case)
         end
     end
 
