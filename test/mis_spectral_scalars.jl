@@ -188,19 +188,27 @@ end
         water = EXT.all_water_densities(model)
         ρᵈ() = ρ() .- sum(interior(w)[:, 1, :] for w in water)
         value(name) = interior(fields[name])[:, 1, :] ./ (name ∈ EXT.water_mass_names(model) ? ρ() : ρᵈ())
+        # power at the last degrees, which the projection takes out
+        for name in names
+            interior(fields[name]) .*= 1 .+ 1e-3 .* sind.(21 .* λ) .* cosd.(φ) .^ 21
+        end
         before = Dict(name => value(name) for name in names)
         EXT.spectral_projection!(model, Δt)
         op = model.dynamics.discretization
         for name in names
             ĉ⁻, degrees, lmax = coefficients(model, before[name])
             ĉ, _, _ = coefficients(model, value(name))
-            scale = maximum(abs, ĉ⁻)
             top = degrees .== lmax
-            @test maximum(abs, ĉ[top, :]) < 1e-13 * scale
-            @test maximum(abs, ĉ⁻[top, :]) > 1e-6 * scale   # there was power to take out
             higher = (degrees .> 1) .& .!top
+            scale = maximum(abs, ĉ⁻[higher, :])
+            @test maximum(abs, ĉ⁻[top, :]) > 1e-6 * scale   # there was power to take out
+            @test maximum(abs, ĉ[top, :]) < 1e-12 * scale
+            # below it, the damped coefficients times the factor of the mass fixer
             damped = ĉ⁻[higher, :] .* op.damping[higher, 1]
-            @test maximum(abs, ĉ[higher, :] .- damped) < 1e-10 * scale
+            factor = real(sum(conj(damped) .* ĉ[higher, :]) / sum(abs2, damped))
+            @info "projection of $name [$scalars]" factor - 1 maximum(abs, ĉ[top, :]) / scale maximum(abs, ĉ[higher, :] .- factor .* damped) / scale
+            @test abs(factor - 1) < 1e-4
+            @test maximum(abs, ĉ[higher, :] .- factor .* damped) < 1e-11 * scale
             @test maximum(abs, ĉ[higher, :]) < maximum(abs, ĉ⁻[higher, :])
         end
     end
@@ -238,9 +246,15 @@ end
     projected = stepped(:all)
     @test any(name -> none[name] != projected[name], keys(none))   # the switch changes MIS
     @test stepped(:none) == none                                    # deterministic
-    for microphysics in (one_moment(), nothing)
-        sl = stepped(:all; advection = EXT.SemiLagrangian(), microphysics)
-        @test all(a -> all(isfinite, a), values(sl))
-        @test stepped(:none; advection = EXT.SemiLagrangian(), microphysics) == sl
+    # The semi-Lagrangian stepper takes the path of before whatever the switch (its bitwise identity with the
+    # code before the switch is checked across processes, since two SISL models of one process differ at rounding)
+    for microphysics in (one_moment(), nothing), scalars in (:all, :vapour)
+        with_switches(; scalars) do
+            model = moist_model(; advection = EXT.SemiLagrangian(), microphysics)
+            @test EXT.spectral_scalar_names(model) == ()
+            set_cloudy_flow!(model)
+            time_step!(model, 1200)
+            @test all(f -> all(isfinite, interior(f)), Oceananigans.prognostic_fields(model))
+        end
     end
 end
