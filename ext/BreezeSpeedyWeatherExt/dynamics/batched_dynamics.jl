@@ -508,7 +508,23 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     water = projected_water_densities(model)
     m = view(T.scratch.derivatives, :, 2Nz+2:3Nz+1)
     r = view(T.scratch.derivatives, :, 3Nz+2:4Nz+1)
-    before = isempty(dry_air_densities) ? nothing : global_mass_fixer_before(grid, dry_air_densities, m, r, water, dynamics, g)
+
+    # The transported scalars on the harmonics (MIS, `spectral_scalar_names`): their specific values are
+    # columns of the same pass, after the surface pressure; the densities kept on the grid follow the
+    # surface pressure, and the global masses of the projected densities and of what the dry air carries are
+    # restored (`project_scalars!` field by field)
+    scalar_names = spectral_scalar_names(model)
+    nscalars = length(scalar_names)
+    prognostic = Oceananigans.prognostic_fields(model)
+    projected = map(name -> prognostic[name], scalar_names)
+    kept = kept_scalar_densities(model, scalar_names)
+    all_water = all_water_densities(model)
+    fixed = nscalars == 0 ? dry_air_densities : (projected..., kept.dry_air...)
+    fixer_water = nscalars == 0 ? water : all_water
+    ncolumns = (3 + nscalars) * Nz + 1
+    nscalars == 0 || ensure_columns!(T, ncolumns)
+
+    before = isempty(fixed) ? nothing : global_mass_fixer_before(grid, fixed, m, r, fixer_water, dynamics, g)
 
     # The mean of the surface pressure, which the projection keeps
     p̄ = projection_surface_mean(pˢ, T)
@@ -524,19 +540,22 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
     else
         launch!(arch, grid, :xyz, _pack_projection_fields!, T.scratch.grid, grid, ρθ, u, v, pˢ, p̄, op.coslat, A, B, g)
     end
-    analysis!(T.scratch.spectral, T.scratch.grid, T, arch, 3Nz + 1)
+    scalar_water = projected_scalar_water(model, scalar_names)
+    c̄ = nscalars == 0 ? nothing : pack_projected_scalars!(T, projected, scalar_water, model, 3Nz + 2)
+    analysis!(T.scratch.spectral, T.scratch.grid, T, arch, ncolumns)
     launch_transform_kernel!(arch, _damp_spectral_state!, (T.nharmonics, Nz), T.scratch.spectral_work, T.scratch.spectral, op.damping,
                              T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, inv(T.radius), keeps_truncation())
     launch_transform_kernel!(arch, _velocity_from_damped_vorticity_divergence!, (T.nharmonics, Nz), T.scratch.spectral, T.scratch.spectral_work,
                              T.gradients, T.degrees, T.lmax, T.nharmonics, Nz, T.radius)
-    synthesis!(T.scratch.grid, T.scratch.spectral, T, arch, 3Nz + 1)
+    nscalars == 0 || damp_projected_scalars!(T, op.damping, 3Nz + 2, nscalars * Nz)
+    synthesis!(T.scratch.grid, T.scratch.spectral, T, arch, ncolumns)
 
     # The water and the tracers of moist air keep their masses per unit area where the projection has
     # changed the surface pressure (`keep_layer_masses!`): pˢ⁻ is free until the next derivatives
     pˢ⁻ = view(T.scratch.derivatives, :, 1:1)
     mass_densities = projected_mass_densities(model)
     if buoyancy
-        content = convert(eltype(grid), !isempty(mass_densities))
+        content = convert(eltype(grid), nscalars == 0 ? !isempty(mass_densities) : filtered_water_content(model, scalar_names, kept))
         launch!(arch, grid, :xy, _unpack_filtered_fields!, ρθ, u, v, pˢ, pˢ⁻, p̄, grid, T.scratch.grid,
                 model.dynamics.moisture.density_potential_temperature, a, Λq, content, T.coslat⁻¹, A, B, g)
     else
@@ -545,7 +564,11 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
 
     # What the dry air carries follows the dry air of its layer, from the water before it is scaled
     # (`follow_dry_air!`, as the projection field by field)
-    if isempty(dry_air_densities)
+    if nscalars > 0
+        keep_unprojected_densities!(grid, kept, all_water, dynamics, pˢ⁻, g)
+        unpack_projected_scalars!(projected, scalar_water, model, T, c̄, 3Nz + 2)
+        restore_global_masses!(m, r, grid, fixed, before, all_water, dynamics, g)
+    elseif isempty(dry_air_densities)
         isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
     else
         follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
@@ -553,6 +576,57 @@ function spectral_projection!(model, Δt, T::BatchedSpectralTransform)
         restore_global_masses!(m, r, grid, dry_air_densities, before, water, dynamics, g)
     end
 
+    return nothing
+end
+
+# The specific value of every projected density with the state before the projection (`_specific_scalar!`), less
+# its area mean over each level, in the columns of the pass from `column` on (Nz per density). The means are
+# returned, 1 × (number of densities × Nz), for `unpack_projected_scalars!`.
+function pack_projected_scalars!(T, projected, water, model, column)
+    grid = model.grid
+    arch = grid.architecture
+    dynamics = model.dynamics
+    g = model.thermodynamic_constants.gravitational_acceleration
+    Nz = size(grid, 3)
+    for (n, (ρc, ρqˣ)) in enumerate(zip(projected, water))
+        first = column + (n - 1) * Nz
+        launch!(arch, grid, :xyz, _specific_scalar!, view(T.scratch.grid, :, first:first + Nz - 1), grid, ρc, ρqˣ,
+                dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
+    end
+    c = view(T.scratch.grid, :, column:column + length(projected) * Nz - 1)
+    FT = eltype(c)
+    area = parent(grid.Azᶜᶜᵃ)
+    weighted = workspace(T, :scalar_mean_weighted, c, FT, size(c)...)
+    weighted .= c .* area
+    c̄ = sum!(workspace(T, :scalar_means, c, FT, 1, size(c, 2)), weighted)
+    ws = T.scratch.workspaces
+    total = ws.area_sum isa eltype(area) && !iszero(ws.area_sum) ? ws.area_sum : sum(area)
+    total isa typeof(ws.area_sum) && (ws.area_sum = total)
+    c̄ ./= total
+    c .-= c̄
+    return c̄
+end
+
+# The coefficients of the projected densities damped and truncated below the last degree, as θ in `_damp_spectral_state!`
+function damp_projected_scalars!(T, damping, column, n)
+    Ŝ = view(T.scratch.spectral, :, column:column + n - 1)
+    Ŝ .= ifelse.(T.degrees .< T.lmax, Ŝ .* damping, zero(eltype(Ŝ)))
+    return nothing
+end
+
+# The densities from the synthesis of the pass (`_scalar_density!`) with the projected surface pressure and the
+# projected water: in the order of the densities, the water first
+function unpack_projected_scalars!(projected, water, model, T, c̄, column)
+    grid = model.grid
+    dynamics = model.dynamics
+    g = model.thermodynamic_constants.gravitational_acceleration
+    Nz = size(grid, 3)
+    for (n, (ρc, ρqˣ)) in enumerate(zip(projected, water))
+        offset = (n - 1) * Nz
+        c = view(T.scratch.grid, :, column + offset:column + offset + Nz - 1)
+        launch!(grid.architecture, grid, :xyz, _scalar_density!, ρc, grid, c, view(c̄, :, offset+1:offset+Nz), ρqˣ,
+                dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure, g)
+    end
     return nothing
 end
 

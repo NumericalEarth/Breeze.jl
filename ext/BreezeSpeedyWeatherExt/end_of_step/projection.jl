@@ -71,6 +71,160 @@ function projected_dry_air_densities(model::MoistSpectralHydrostaticModel)
     return map(name -> prognostic[name], names)
 end
 
+#####
+##### The transported scalars on the spherical harmonics (MIS)
+#####
+##### With the multirate stepper every transported density (`transported_scalar_names`: the water, the other
+##### moments of the microphysics, the tracers) is a spectral prognostic as θ is: at the end of every step its
+##### specific value c = ρc / ρ is analysed, damped by the implicit hyperdiffusion of the dynamics, truncated
+##### below the last degree and synthesised, so that the whole increment of the step (transport and physics)
+##### is truncated and diffused, as SpeedyWeather does. No coefficients are stored: the grid field is the
+##### synthesis, and its analysis returns them to rounding, so checkpoints are those of the grid fields.
+#####
+##### The water is projected as its mass fraction c = ρq / ρ, and every other density (the other moments of the
+##### microphysics, the tracers) as its value per unit of dry air c = ρc / ρᵈ, which the column physics and the
+##### projection of the surface pressure keep (`follow_dry_air!`): a tracer uniform per unit of dry air stays so.
+##### c is read with the state before the projection and multiplied by the density of the state after it (the
+##### projected surface pressure and the projected water), as θ is: the projection keeps the mass fractions
+##### of the layer, not its masses of water. The area mean of c over each level is taken out before the
+##### analysis and added to the synthesis, as that of the surface pressure is: the transform's rounding is
+##### then relative to the deviations, and a uniform c is kept bit for bit. The global mass of every projected
+##### density is then restored to rounding by the fixer of the projection (`restore_global_masses!`), measured
+##### before it.
+#####
+##### The semi-Lagrangian stepper keeps its scalars on the grid (it never projects them): see
+##### `projects_transported_scalars`.
+#####
+
+# Internal prototyping switch (not public API): which transported scalars the multirate stepper projects:
+# `:all`, `:vapour` (the moisture density alone) or `:none` (the grid scalars of before, bit for bit)
+const MIS_SPECTRAL_SCALARS = Ref(:all)
+
+# Whether the time stepper of the model projects its transported scalars; the multirate stepper has its
+# own method (`exponential_multirate_infinitesimal_step.jl`)
+projects_transported_scalars(model) = false
+
+moisture_density_names(model) = ()
+moisture_density_names(model::MoistSpectralHydrostaticModel) = (AtmosphereModels.moisture_prognostic_name(model.microphysics),)
+
+# The names of the densities that the end of the step projects: the water first, since the others are read
+# per unit of dry air, with the projected water
+function spectral_scalar_names(model)
+    projects_transported_scalars(model) || return ()
+    mode = MIS_SPECTRAL_SCALARS[]
+    mode === :none && return ()
+    names = Tuple(transported_scalar_names(model))
+    if mode === :all
+        water = model isa MoistSpectralHydrostaticModel ? Tuple(water_mass_names(model)) : ()
+        return (filter(name -> name ∈ water, names)..., filter(name -> name ∉ water, names)...)
+    end
+    mode === :vapour && return filter(name -> name ∈ moisture_density_names(model), names)
+    throw(ArgumentError("MIS_SPECTRAL_SCALARS must be :all, :vapour or :none, got :$mode"))
+end
+
+# The water that the dry air of a cell is its layer density less of, for each projected density: none for the
+# water itself (c = ρq / ρ), all of it for the others (c = ρc / ρᵈ)
+function projected_scalar_water(model, names)
+    water = all_water_densities(model)
+    water_names = model isa MoistSpectralHydrostaticModel ? Tuple(water_mass_names(model)) : ()
+    return map(name -> name ∈ water_names ? () : water, names)
+end
+
+# Every density of water (whether or not projected): the dry air of a cell is its layer density less these
+all_water_densities(model) = ()
+all_water_densities(model::MoistSpectralHydrostaticModel) =
+    map(name -> Oceananigans.prognostic_fields(model)[name], Tuple(water_mass_names(model)))
+
+# The densities that the projection keeps on the grid when it projects those named `projected`: their layer
+# masses (water) or what the dry air of their layer carries (the others) follow the surface pressure as before
+function kept_scalar_densities(model, projected)
+    PROJECTION_KEEPS_WATER_MASS[] || return (; mass = (), water = (), dry_air = ())
+    prognostic = Oceananigans.prognostic_fields(model)
+    names = filter(name -> name ∉ projected, Tuple(transported_scalar_names(model)))
+    field(name) = prognostic[name]
+    mass = map(field, names)
+    model isa MoistSpectralHydrostaticModel || return (; mass, water = (), dry_air = ())
+    water_names = Tuple(water_mass_names(model))
+    water = map(field, filter(name -> name ∈ water_names, names))
+    dry_air = map(field, filter(name -> name ∉ water_names, names))
+    return (; mass, water, dry_air)
+end
+
+# What the projection of the surface pressure does to the densities kept on the grid (as `spectral_projection!`
+# without projected scalars does to all of them), from the water before it is scaled or projected
+function keep_unprojected_densities!(grid, kept, water, dynamics, pˢ⁻, g)
+    if isempty(kept.dry_air)
+        isempty(kept.mass) || keep_layer_masses!(grid, kept.mass, dynamics, pˢ⁻)
+    else
+        follow_dry_air!(grid, kept.dry_air, water, dynamics, pˢ⁻, g)
+        keep_layer_masses!(grid, kept.water, dynamics, pˢ⁻)
+    end
+    return nothing
+end
+
+# The content of the change of the mass fractions that the buoyancy filter gives the thermodynamic variable
+# (`_multiply_filtered_by_layer_density!`): none when the moisture density is projected, since its mass
+# fraction is then what the projection keeps. Where the vapour alone is projected the condensate keeps its
+# layer masses, and its (small) content is neglected with that of the vapour, since Λq is that of all the water.
+filtered_water_content(model, projected, kept) =
+    !isempty(kept.mass) && isempty(filter(name -> name ∈ moisture_density_names(model), projected))
+
+# c = ρc / (ρ - W), with the layer density ρ of the surface pressure and W the water `ρqˣ` (none for the water
+# itself), into c[i, k]
+@kernel function _specific_scalar!(c, grid, ρc, ρqˣ, A, B, pˢ, g)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ρ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δzᶜᶜᶜ(i, j, k, grid))
+        c[i, k] = ρc[i, j, k] / (ρ - water_sum(i, j, k, ρqˣ))
+    end
+end
+
+# ρc = (c + c̄) (ρ - W), with the density of the projected surface pressure and the projected water, and the
+# level means c̄ (1 × Nz) that the analysis did not take
+@kernel function _scalar_density!(ρc, grid, c, c̄, ρqˣ, A, B, pˢ, g)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ρ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δzᶜᶜᶜ(i, j, k, grid))
+        ρc[i, j, k] = (c[i, k] + c̄[1, k]) * (ρ - water_sum(i, j, k, ρqˣ))
+    end
+end
+
+# The area-weighted mean of every column of `c` (N × n): on the levels of a field, its level means
+level_means(c, grid) = sum(c .* parent(grid.Azᶜᶜᵃ), dims=1) ./ sum(parent(grid.Azᶜᶜᵃ))
+
+# The specific values of the densities `projected` (see `projected_scalar_water`) with the state before the
+# projection, less their level means, field by field: new arrays, with their means
+function specific_scalars(projected, water, model, g)
+    grid = model.grid
+    dynamics = model.dynamics
+    A, B, pˢ = dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure
+    N, _, Nz = size(grid)
+    return map(projected, water) do ρc, ρqˣ
+        c = similar(parent(ρc), eltype(grid), N, Nz)
+        launch!(grid.architecture, grid, :xyz, _specific_scalar!, c, grid, ρc, ρqˣ, A, B, pˢ, g)
+        c̄ = level_means(c, grid)
+        c .-= c̄
+        (c, c̄)
+    end
+end
+
+# The projection of the densities `projected` field by field, through the grid variable `C` and the spectral
+# variable `Ŝ`, from their specific values `specific` (`specific_scalars`): the water first
+function project_scalars!(projected, specific, water, model, C, Ŝ, op, g)
+    grid = model.grid
+    dynamics = model.dynamics
+    A, B, pˢ = dynamics.pressure_coefficient, dynamics.surface_pressure_coefficient, dynamics.surface_pressure
+    for (ρc, (c, c̄), ρqˣ) in zip(projected, specific, water)
+        grid_data(C) .= c
+        to_spectral!(Ŝ, C, op)
+        Ŝ.data .*= op.damping
+        truncate_last_degree!(Ŝ)
+        to_grid!(C, Ŝ, op)
+        launch!(grid.architecture, grid, :xyz, _scalar_density!, ρc, grid, grid_data(C), c̄, ρqˣ, A, B, pˢ, g)
+    end
+    return nothing
+end
+
 @inline water_sum(i, j, k, ::Tuple{}) = false
 @inline water_sum(i, j, k, ρqˣ::Tuple) = @inbounds first(ρqˣ)[i, j, k] + water_sum(i, j, k, Base.tail(ρqˣ))
 
@@ -389,18 +543,39 @@ function spectral_projection!(model, Δt, transform)
     dry_air_densities = projected_dry_air_densities(model)
     water = projected_water_densities(model)
     pˢ⁻ = view(grid_data(G.Fq), :, 1:1)
-    (isempty(mass_densities) && !buoyancy) || (pˢ⁻ .= surface(pˢ))
     # G.U and G.V are free until the velocities: the cell masses of the global sums
     m, r = grid_data(G.U), grid_data(G.V)
-    before = isempty(dry_air_densities) ? nothing : global_mass_fixer_before(grid, dry_air_densities, m, r, water, dynamics, g)
-    HydrostaticEquations.project_surface_pressure!(op, dynamics)
-    if isempty(dry_air_densities)
-        isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
+    scalar_names = spectral_scalar_names(model)
+    content = !isempty(mass_densities)
+    if isempty(scalar_names)
+        (isempty(mass_densities) && !buoyancy) || (pˢ⁻ .= surface(pˢ))
+        before = isempty(dry_air_densities) ? nothing : global_mass_fixer_before(grid, dry_air_densities, m, r, water, dynamics, g)
+        HydrostaticEquations.project_surface_pressure!(op, dynamics)
+        if isempty(dry_air_densities)
+            isempty(mass_densities) || keep_layer_masses!(grid, mass_densities, dynamics, pˢ⁻)
+        else
+            # What the dry air carries first: it reads the water before the water is scaled
+            follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
+            keep_layer_masses!(grid, water, dynamics, pˢ⁻)
+            restore_global_masses!(m, r, grid, dry_air_densities, before, water, dynamics, g)
+        end
     else
-        # What the dry air carries first: it reads the water before the water is scaled
-        follow_dry_air!(grid, dry_air_densities, water, dynamics, pˢ⁻, g)
-        keep_layer_masses!(grid, water, dynamics, pˢ⁻)
-        restore_global_masses!(m, r, grid, dry_air_densities, before, water, dynamics, g)
+        # The transported scalars on the harmonics: the densities kept on the grid follow the surface pressure
+        # as above, and every projected density and what the dry air carries keep their global masses
+        prognostic = Oceananigans.prognostic_fields(model)
+        projected = map(name -> prognostic[name], scalar_names)
+        kept = kept_scalar_densities(model, scalar_names)
+        content = filtered_water_content(model, scalar_names, kept)
+        all_water = all_water_densities(model)
+        fixed = (projected..., kept.dry_air...)
+        scalar_water = projected_scalar_water(model, scalar_names)
+        pˢ⁻ .= surface(pˢ)
+        before = global_mass_fixer_before(grid, fixed, m, r, all_water, dynamics, g)
+        specific = specific_scalars(projected, scalar_water, model, g)
+        HydrostaticEquations.project_surface_pressure!(op, dynamics)
+        keep_unprojected_densities!(grid, kept, all_water, dynamics, pˢ⁻, g)
+        project_scalars!(projected, specific, scalar_water, model, G.ζ, S.b, op, g)
+        restore_global_masses!(m, r, grid, fixed, before, all_water, dynamics, g)
     end
 
     if buoyancy
@@ -410,7 +585,7 @@ function spectral_projection!(model, Δt, transform)
         S.a.data .*= d
         truncate_last_degree!(S.a)
         to_grid!(G.Eˣ, S.a, op)
-        content = convert(eltype(grid), !isempty(mass_densities))
+        content = convert(eltype(grid), content)
         launch!(arch, grid, :xyz, _multiply_filtered_by_layer_density!, ρθ, grid, grid_data(G.work),
                 grid_data(G.Πˣ), grid_data(G.Eˣ), grid_data(G.Πʸ), grid_data(G.Eʸ), content, A, B, pˢ, pˢ⁻, g)
     else
@@ -442,10 +617,19 @@ function spectral_projection!(model, Δt, transform)
     return nothing
 end
 
-# The end of the step: the water that the stages have left negative is filled, then the projection
+# The end of the step: the water that the stages have left negative is filled, then the projection. When
+# the projection takes the transported scalars too (MIS, `spectral_scalar_names`), the fill comes after it,
+# since the truncation of the water makes its own undershoots: the fill moves water within the columns and
+# between neighbouring cells and scales what is left globally, so the global masses that the projection has
+# restored are kept to rounding.
 function AtmosphereModels.implicit_dynamics_step!(dynamics::SpectralDynamics, model, Δt)
-    fill_negative_water!(model)
-    spectral_projection!(model, Δt)
+    if isempty(spectral_scalar_names(model))
+        fill_negative_water!(model)
+        spectral_projection!(model, Δt)
+    else
+        spectral_projection!(model, Δt)
+        fill_negative_water!(model)
+    end
     step_vertical_diffusion!(dynamics.vertical_diffusion, model, Δt)
     return nothing
 end
