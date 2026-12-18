@@ -14,7 +14,7 @@ using Breeze.AtmosphereModels: specific_prognostic_moisture, total_density, tran
 using Breeze.TimeSteppers: PreLoopScalarTendencies, PostLoopScalarTendencies, scalar_prognostic_names,
                            fast_tendency_scratch, fold_stage_increments, structured_stage_storage,
                            stage_increment_source, acoustic_prognostic_names, IncrementFromState, StoredIncrement,
-                           TwoRegisterStorage, AccumulatorStorage
+                           TwoRegisterStorage, AccumulatorStorage, multirate_infinitesimal_step_tableau
 using Oceananigans
 using Oceananigans: TendencyCallsite, fields, prognostic_fields
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, adaptive_advection_timestep
@@ -57,10 +57,18 @@ function tracer_uniformity_error(model)
     return maximum(abs, c .- c₀) / c₀
 end
 
-# A warm bubble in a sheared wind, with an updraft whose vertical Courant number over a full step, 0.8,
-# exceeds that of the adaptive implicit split, 0.5, from the first step. Returns the model and the
-# largest vertical Courant number of the run.
-function adaptive_implicit_bubble(timestepper, coefficients; Δt = 10, Nt = 20)
+# The longest stage of a step, as a fraction of the step. The adaptive implicit split is sized for the
+# interval of each stage, the last one under Wicker–Skamarock RK3 and dᵢ Δt under a multirate
+# infinitesimal step.
+longest_stage_fraction(timestepper, coefficients) =
+    timestepper === :MultirateInfinitesimalStep ? maximum(multirate_infinitesimal_step_tableau(coefficients).d) : 1
+
+# A warm bubble in a sheared wind, with an updraft whose vertical Courant number over the longest stage,
+# which lasts 10 s, exceeds that of the adaptive implicit split, 0.5, from the first step. Returns the
+# model, its time step and the largest vertical Courant number over the longest stage of the run.
+function adaptive_implicit_bubble(timestepper, coefficients; Nt = 20)
+    fraction = longest_stage_fraction(timestepper, coefficients)
+    Δt = 10 / fraction
     FT = Float64
     grid = RectilinearGrid(default_arch, FT; size = (16, 40), halo = (5, 5), x = (-4e3, 4e3), z = (0, 4e3),
                            topology = (Periodic, Flat, Bounded))
@@ -84,7 +92,7 @@ function adaptive_implicit_bubble(timestepper, coefficients; Δt = 10, Nt = 20)
         time_step!(model, Δt)
         maximum_w = max(maximum_w, maximum(abs, interior(model.velocities.w)))
     end
-    return model, maximum_w * Δt / (4e3 / 40)
+    return model, Δt, maximum_w * fraction * Δt / (4e3 / 40)
 end
 
 const steppers = ((:AcousticRungeKutta3, nothing), (:MultirateInfinitesimalStep, :TVDMISB))
@@ -134,7 +142,7 @@ const swept_steppers = map(coefficients -> (:MultirateInfinitesimalStep, coeffic
 
     # The implicit remainder of adaptive implicit vertical advection forms the mass fraction it transports
     # with the density the loop leaves in a cell it has compressed (`StageEndDensity`).
-    adaptive, vertical_courant_number = adaptive_implicit_bubble(timestepper, coefficients)
+    adaptive, Δt_adaptive, vertical_courant_number = adaptive_implicit_bubble(timestepper, coefficients)
     @test vertical_courant_number > 0.5 # the implicit remainder is active
     @test moisture_uniformity_error(adaptive) < 1e-12
     @test tracer_uniformity_error(adaptive) < 1e-12
@@ -142,7 +150,7 @@ const swept_steppers = map(coefficients -> (:MultirateInfinitesimalStep, coeffic
     if timestepper === :MultirateInfinitesimalStep
         # The split is sized for the stage the next tendencies feed: stage 1 of the next step, d₁ Δt.
         ts = adaptive.timestepper
-        @test adaptive_advection_timestep(ts, adaptive.clock) ≈ ts.tableau.d[1] * 10
+        @test adaptive_advection_timestep(ts, adaptive.clock) ≈ ts.tableau.d[1] * Δt_adaptive
     else
         # The dilution of the moisture content ramps with the dry air's share of the mass flux the moisture
         # tendencies were built with. After the loop that share is formed from the stage-entry dry density, not
@@ -553,7 +561,7 @@ end
 #####
 
 using Breeze.AtmosphereModels: separate_stage_tendencies
-using Breeze.TimeSteppers: multirate_infinitesimal_step_tableau, post_loop_scalar_tendency_kernel
+using Breeze.TimeSteppers: post_loop_scalar_tendency_kernel
 
 @testset "Tendencies held apart from Gⁿ when the microphysical sources are added [$coefficients, $layout]" for
         (coefficients, structured, layout) in sink_budget_layouts
