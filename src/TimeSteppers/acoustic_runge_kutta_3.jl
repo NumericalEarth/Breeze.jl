@@ -143,10 +143,8 @@ function AcousticRungeKutta3(grid, prognostic_fields;
     β₂ = FT(β[2])
     β₃ = FT(β[3])
 
-    effective_deferred_names = isnothing(implicit_solver) ? () : deferred_vertical_flux_names
     substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields;
-                                           cache_advecting_state,
-                                           deferred_vertical_flux_names = effective_deferred_names)
+                                           implicit_solver, cache_advecting_state, deferred_vertical_flux_names)
     AS = typeof(substepper)
 
     return AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST}(β₁, β₂, β₃, U⁰, Gⁿ,
@@ -157,13 +155,15 @@ end
 @regional AcousticRungeKutta3
 
 # The substepper every `AcousticTimeStepper` drives, built from the model's prognostic fields.
+# Vertical boundary fluxes are deferred to the post-loop implicit solve, so only with a solver.
 function build_acoustic_substepper(grid, dynamics, prognostic_fields;
+                                   implicit_solver = nothing,
                                    cache_advecting_state = false,
                                    deferred_vertical_flux_names = ())
-    deferred_fields = isempty(deferred_vertical_flux_names) ? nothing : prognostic_fields[deferred_vertical_flux_names]
+    deferred_names = isnothing(implicit_solver) ? () : deferred_vertical_flux_names
     return AcousticSubstepper(grid, dynamics.time_discretization;
                               cache_advecting_state,
-                              deferred_vertical_flux_fields = deferred_fields,
+                              deferred_vertical_flux_fields = prognostic_fields[deferred_names],
                               prognostic_momentum = (ρu = prognostic_fields.ρu,
                                                      ρv = prognostic_fields.ρv,
                                                      ρw = prognostic_fields.ρw))

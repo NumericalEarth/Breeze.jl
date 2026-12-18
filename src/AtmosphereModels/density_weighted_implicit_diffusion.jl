@@ -184,8 +184,7 @@ end
     du = _ivd_upper_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
     ρᶠ = staggered_density(i, j, k+1, grid, ℓx, ℓy, Face(),   ρ)   # where κₖ₊₁ / νₖ₊₁ weights the flux
     ρᶜ = staggered_density(i, j, k+1, grid, ℓx, ℓy, Center(), ρ)   # where qₖ₊₁ is reconstructed as cₖ₊₁ = qₖ₊₁/ρᶜₖ₊₁
-    ratio = ifelse(ρᶜ == 0, zero(ρᶠ / one(ρᶜ)), ρᶠ / ρᶜ)
-    return du * ratio
+    return du * safe_divide(ρᶠ, ρᶜ, zero(ρᶠ))
 end
 
 # `k′ = k - 1` (LinearAlgebra.Tridiagonal convention): the coefficient of `q(k′)` in row `k′ + 1`.
@@ -193,8 +192,7 @@ end
     dl = _ivd_lower_diagonal(i, j, k′, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
     ρᶠ = staggered_density(i, j, k′+1, grid, ℓx, ℓy, Face(),   ρ)
     ρᶜ = staggered_density(i, j, k′,   grid, ℓx, ℓy, Center(), ρ)
-    ratio = ifelse(ρᶜ == 0, zero(ρᶠ / one(ρᶜ)), ρᶠ / ρᶜ)
-    return dl * ratio
+    return dl * safe_divide(ρᶠ, ρᶜ, zero(ρᶠ))
 end
 
 @inline function density_weighted_ivd_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz::Center, Δt, clk, fields, ρ)
@@ -209,9 +207,8 @@ end
     # Both off-diagonal fluxes act on qₖ here, so both divide by ρᶜₖ — not by the neighbors'
     # ρᶜ, which is why this is not `1 - du - dl`. A linear coefficient damps q and c at the
     # same rate, so it is unweighted.
-    num = du * ρᶠ⁺ + dl * ρᶠ⁻
-    off = ifelse(ρᶜ == 0, zero(num / one(ρᶜ)), num / ρᶜ)
-    return one(grid) - Δt * lin - off
+    off_diagonals = du * ρᶠ⁺ + dl * ρᶠ⁻
+    return one(grid) - Δt * lin - safe_divide(off_diagonals, ρᶜ, zero(off_diagonals))
 end
 
 #####
@@ -249,9 +246,8 @@ end
     # Boundary and immersed faces carry Dirichlet / NormalFlow values, so mask them to exact
     # identity rows (`b = 1`, with `c = 0` from `ivd_upper_diagonal`) and guard `ρᶠ = 0`.
     active = !peripheral_node(i, j, k, grid, ℓx, ℓy, ℓz)
-    num = du * ρᶜ⁺ + dl * ρᶜ⁻
-    off = ifelse(ρᶠ == 0, zero(num / one(ρᶠ)), num / ρᶠ)
-    return one(grid) - (Δt * lin + off) * active
+    off_diagonals = du * ρᶜ⁺ + dl * ρᶜ⁻
+    return one(grid) - (Δt * lin + safe_divide(off_diagonals, ρᶠ, zero(off_diagonals))) * active
 end
 
 #####
@@ -282,18 +278,25 @@ end
     return dl_diff + dl_adv
 end
 
-@inline deferred_side_damping(i, j, k, k_target, grid, ℓx, ℓy, ℓz::Center, Δt, ::Nothing, ρ_diff) = zero(Δt * one(grid))
+# The deferred damping rate `Γ` of one side (see `flux_split_tendency`) acts on the specific value of
+# its boundary cell `k_boundary`, so it enters that row divided by the live staggered density.
+# TODO: this parallels Oceananigans' `boundary_flux_diagonal`, which multiplies the boundary-cell value
+# of the field being solved for. If `implicit_flux_coefficient` could take a weight on that value
+# (here `1 / ρ_stag`), `λ` would go through the upstream path and these methods and the operator's
+# `bottom_damping` and `top_damping` could be removed.
+@inline deferred_side_damping(i, j, k, k_boundary, grid, ℓx, ℓy, ℓz::Center, Δt, ::Nothing, ρ_diff) = zero(grid)
 
-@inline function deferred_side_damping(i, j, k, k_target, grid, ℓx, ℓy, ℓz::Center, Δt, damping, ρ_diff)
-    k == k_target || return zero(Δt * one(grid))
+@inline function deferred_side_damping(i, j, k, k_boundary, grid, ℓx, ℓy, ℓz::Center, Δt, damping, ρ_diff)
     Γ = @inbounds damping[i, j, 1]
     ρ_stag = staggered_density(i, j, k, grid, ℓx, ℓy, ℓz, ρ_diff)
-    d = Δt * Γ / ρ_stag
-    return ifelse(ρ_stag == 0, zero(d), d)
+    d = safe_divide(Δt * Γ, ρ_stag, zero(grid))
+    return ifelse(k == k_boundary, d, zero(d))
 end
 
-@inline deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz,         Δt, ::Nothing, ::Nothing, ρ_diff) = zero(Δt * one(grid))
-@inline deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz::Center, Δt, ::Nothing, ::Nothing, ρ_diff) = zero(Δt * one(grid))
+# Only z-Center fields defer boundary fluxes; the second method resolves the ambiguity of the
+# first with the general one for a z-Center field that defers none.
+@inline deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz,         Δt, ::Nothing, ::Nothing, ρ_diff) = zero(grid)
+@inline deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz::Center, Δt, ::Nothing, ::Nothing, ρ_diff) = zero(grid)
 
 @inline function deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz::Center, Δt, bottom_damping, top_damping, ρ_diff)
     d_bottom = deferred_side_damping(i, j, k, 1,       grid, ℓx, ℓy, ℓz, Δt, bottom_damping, ρ_diff)

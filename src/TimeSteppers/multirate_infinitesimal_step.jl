@@ -150,10 +150,8 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     s = number_of_stages(tableau)
     s ≥ 3 || throw(ArgumentError("MultirateInfinitesimalStep needs at least three stages; got $s."))
 
-    effective_deferred_names = isnothing(implicit_solver) ? () : deferred_vertical_flux_names
     substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields;
-                                           cache_advecting_state,
-                                           deferred_vertical_flux_names = effective_deferred_names)
+                                           implicit_solver, cache_advecting_state, deferred_vertical_flux_names)
 
     storage = stage_storage(tableau)
     fold = fold_stage_increments[]

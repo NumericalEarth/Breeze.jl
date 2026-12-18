@@ -1703,7 +1703,7 @@ end
         col_volume = FT(250 * 250 * Δz)
         integral_before = sum(Array(interior(prognostic.ρs))) * col_volume
         Δt = FT(4)
-        apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, grid, Δt)
+        apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, keys(deferred), grid, Δt)
         integral_after = sum(Array(interior(prognostic.ρs))) * col_volume
 
         expected_change = FT(1000 * 1000) * (Jˢ_bot - Jˢ_top) * Δt
@@ -1980,7 +1980,7 @@ end
         sˢ = @allowscalar wall_thermodynamic_value(1, 1, 1, grid, Bottom(), s_bf.formulation, s_bf,
                                                     FT(315), surface_layer_state(se_model), pˢ_se)
 
-        apply_deferred_vertical_boundary_fluxes!(se_deferred, se_prognostic, grid, FT(10))
+        apply_deferred_vertical_boundary_fluxes!(se_deferred, se_prognostic, keys(se_deferred), grid, FT(10))
         se_scheme = implicit_step_scheme(nothing, continuity_density(se_model.dynamics),
                                          se_deferred.ρs.bottom_damping, se_deferred.ρs.top_damping)
         se_scratch = implicit_step_scratch(AcousticSubstepper(grid, dynamics.time_discretization;
@@ -2023,7 +2023,7 @@ end
             interior(iso_se_prog.ρs)[:, :, 1] .*= FT(1.10)
         end
         fill_halo_regions!(compressed_ρᵈ)
-        apply_deferred_vertical_boundary_fluxes!(iso_se_def, iso_se_prog, grid, FT(10))
+        apply_deferred_vertical_boundary_fluxes!(iso_se_def, iso_se_prog, keys(iso_se_def), grid, FT(10))
         iso_se_scheme = implicit_step_scheme(nothing, compressed_ρᵈ,
                                              iso_se_def.ρs.bottom_damping, iso_se_def.ρs.top_damping)
         @apply_regionally implicit_steps_in_place!([(iso_se_prog.ρs, closure_scalar_index(iso_se_model, :ρs), iso_se_scheme, (; w=iso_se_model.velocities.w))],

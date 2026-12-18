@@ -430,10 +430,8 @@ end
 # The implicit half of the IMEX thermodynamic split is applied inside the acoustic loop
 # (`implicit_advection_substep!`), so post-loop the thermodynamic variable keeps only
 # density-weighted closure diffusion under an adaptive-implicit scheme.
-postloop_thermodynamic_scheme(advection, ρ, bottom_damping=nothing, top_damping=nothing) =
-    implicit_step_scheme(advection, ρ, bottom_damping, top_damping)
-postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ, bottom_damping=nothing, top_damping=nothing) =
-    implicit_step_scheme(nothing, ρ, bottom_damping, top_damping)
+postloop_thermodynamic_scheme(advection, ρ, damping...) = implicit_step_scheme(advection, ρ, damping...)
+postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ, damping...) = implicit_step_scheme(nothing, ρ, damping...)
 
 @inline deferred_field_damping(::Nothing, ::Val{name}) where name = (nothing, nothing)
 
@@ -452,30 +450,31 @@ end
 # remainder of adaptive implicit vertical advection with implicit closure diffusion in one
 # tridiagonal system, the operator split WRF and CM1 use. The advecting velocity must be the one
 # the field's slow tendency was built with (the stage-entry predictor velocities).
-implicit_substep!(model, Δt_stage) =
-    @apply_regionally implicit_substep!(model, model.timestepper.implicit_solver, Δt_stage)
-
-# Over terrain, `ρw`'s bottom boundary face carries the declarative `NormalFlow` Dirichlet BC
-# `ρw|₁ = slopeₓ·ρu + slopeᵧ·ρv` (`w̃|₁ = 0`), while row 2 (`k = 2`) of `ρw`'s z-Face tridiagonal
-# solve couples `(ρw)₂` to `(ρw)₁` through `dl(1) ≠ 0` (row 1 is an identity row, leaving `(ρw)₁`
-# unchanged). Solving `ρw` concurrently with `(ρu, ρv)` would diffuse `(ρw)₂` toward the pre-drag /
-# pre-diffusion `(ρw)₁⁻` before `update_state!` resets `(ρw)₁` to `slope·ρu⁺`, injecting a spurious
-# `w̃₂` shear oscillation over steep slopes. Solve the `Center`-located fields `(ρu, ρv, ρθ)` first
-# (one 3-field batch, matching `column_solve_batch_size`), then call `fill_horizontal_velocity_halos!`
-# outside `@apply_regionally` — which first fills `(ρu, ρv)`'s vertical (`k = 0`) and horizontal
-# (including MPI/panel seam `N + 1`) halos and then fills `ρw`, writing `(ρw)₁` via its bottom
-# `NormalFlow` BC — and finally solve `ρw`.
-function implicit_substep!(model::TerrainCompressibleAcousticModel, Δt_stage)
+#
+# The `Center`-located fields `(ρu, ρv, ρθ)` are solved first (one batch, see `column_solve_batch_size`)
+# and `ρw` after them, so that a `ρw` boundary value that depends on the horizontal momentum can be
+# refreshed in between (`refresh_bottom_vertical_momentum!`). The solves are otherwise independent.
+function implicit_substep!(model, Δt_stage)
     implicit_solver = model.timestepper.implicit_solver
-    isnothing(implicit_solver) && return nothing
+    isnothing(implicit_solver) && return nothing # nothing in the model is vertically implicit
     @apply_regionally implicit_center_substep!(model, implicit_solver, Δt_stage)
-    fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
+    refresh_bottom_vertical_momentum!(model)
     @apply_regionally implicit_vertical_momentum_substep!(model, implicit_solver, Δt_stage)
     return nothing
 end
 
-# No implicit solver ⇒ nothing in the model is vertically implicit.
-implicit_substep!(model, ::Nothing, Δt_stage) = nothing
+refresh_bottom_vertical_momentum!(model) = nothing
+
+# Over terrain, `ρw`'s bottom boundary face carries the declarative `NormalFlow` Dirichlet BC
+# `ρw|₁ = slopeₓ·ρu + slopeᵧ·ρv` (`w̃|₁ = 0`), while row 2 (`k = 2`) of `ρw`'s z-Face tridiagonal
+# solve couples `(ρw)₂` to `(ρw)₁` through `dl(1) ≠ 0` (row 1 is an identity row, leaving `(ρw)₁`
+# unchanged). Solving `ρw` against the pre-drag / pre-diffusion `(ρw)₁⁻` would diffuse `(ρw)₂` toward
+# it before `update_state!` resets `(ρw)₁` to `slope·ρu⁺`, injecting a spurious `w̃₂` shear oscillation
+# over steep slopes. `fill_horizontal_velocity_halos!`, called outside `@apply_regionally`, first fills
+# `(ρu, ρv)`'s vertical (`k = 0`) and horizontal (including MPI/panel seam `N + 1`) halos and then
+# fills `ρw`, writing `(ρw)₁` via its bottom `NormalFlow` BC.
+refresh_bottom_vertical_momentum!(model::TerrainCompressibleAcousticModel) =
+    fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
 
 function implicit_center_requests(model, w, diffusion_density)
     prognostic = prognostic_fields(model)
@@ -508,55 +507,34 @@ function run_implicit_substep_requests!(requests, model, implicit_solver, Δt, �
     return nothing
 end
 
-function implicit_center_substep!(model, implicit_solver, Δt_stage)
-    # Momentum and the thermodynamic variable are continuity-density-weighted (ρu = ρᵈ u, ρθ = ρᵈ θ).
-    # Frozen stage-entry (w, ρᵈ), so the explicit and implicit halves partition one transport, while
-    # the diffusion half is weighted with the live continuity density.
+# What the post-loop solves share: the frozen stage-entry `(w, ρᵈ)` of the advective split, so that
+# its explicit and implicit halves partition one transport (momentum and the thermodynamic variable
+# are continuity-density-weighted, ρu = ρᵈ u, ρθ = ρᵈ θ); the *live* continuity density that weights
+# the diffusion half, which reconstructs u and θ from the prognostic the acoustic loop has just
+# advanced and has no explicit fraction to pair with the frozen state; and the step in the float
+# type of the grid, since it enters every coefficient of the column sweeps.
+function implicit_substep_state(model, Δt_stage)
     w, ρᵈ = advecting_state(model)
     diffusion_density = continuity_density(model.dynamics)
     grid = model.grid
     Δt = kernel_time_step(architecture(grid), grid, Δt_stage)
+    return w, ρᵈ, diffusion_density, Δt
+end
+
+function implicit_center_substep!(model, implicit_solver, Δt_stage)
+    w, ρᵈ, diffusion_density, Δt = implicit_substep_state(model, Δt_stage)
     θ_name = thermodynamic_density_name(model.formulation)
 
     apply_deferred_vertical_boundary_fluxes!(deferred_vertical_boundary_fluxes(model.timestepper),
-                                             prognostic_fields(model), (:ρu, :ρv, θ_name), grid, Δt)
+                                             prognostic_fields(model), (:ρu, :ρv, θ_name), model.grid, Δt)
     ρu_req, ρv_req, θ_req = implicit_center_requests(model, w, diffusion_density)
     run_implicit_substep_requests!([ρu_req, ρv_req, θ_req], model, implicit_solver, Δt, ρᵈ)
     return nothing
 end
 
 function implicit_vertical_momentum_substep!(model, implicit_solver, Δt_stage)
-    w, ρᵈ = advecting_state(model)
-    diffusion_density = continuity_density(model.dynamics)
-    grid = model.grid
-    Δt = kernel_time_step(architecture(grid), grid, Δt_stage)
-
+    w, ρᵈ, diffusion_density, Δt = implicit_substep_state(model, Δt_stage)
     ρw_req = implicit_vertical_momentum_request(model, w, diffusion_density)
     run_implicit_substep_requests!([ρw_req], model, implicit_solver, Δt, ρᵈ)
-    return nothing
-end
-
-function implicit_substep!(model, implicit_solver, Δt_stage)
-    # Momentum and the thermodynamic variable are continuity-density-weighted (ρu = ρᵈ u, ρθ = ρᵈ θ).
-    # Frozen stage-entry (w, ρᵈ), so the explicit and implicit halves partition one transport.
-    w, ρᵈ = advecting_state(model)
-
-    # The diffusion half of each row is weighted with the *live* continuity density instead: it
-    # reconstructs u and θ from the prognostic the acoustic loop has just advanced, and unlike the
-    # advective split it has no explicit fraction to pair with the frozen state.
-    diffusion_density = continuity_density(model.dynamics)
-
-    # The step enters every coefficient of the column sweeps: in the float type of the grid.
-    grid = model.grid
-    Δt = kernel_time_step(architecture(grid), grid, Δt_stage)
-    θ_name = thermodynamic_density_name(model.formulation)
-
-    apply_deferred_vertical_boundary_fluxes!(deferred_vertical_boundary_fluxes(model.timestepper),
-                                             prognostic_fields(model), (:ρu, :ρv, θ_name), grid, Δt)
-
-    ρu_req, ρv_req, θ_req = implicit_center_requests(model, w, diffusion_density)
-    ρw_req = implicit_vertical_momentum_request(model, w, diffusion_density)
-    run_implicit_substep_requests!([ρu_req, ρv_req, ρw_req, θ_req], model, implicit_solver, Δt, ρᵈ)
-
     return nothing
 end

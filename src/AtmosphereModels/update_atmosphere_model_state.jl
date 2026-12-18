@@ -635,8 +635,6 @@ Adapt.adapt_structure(to, f::VerticalBoundaryFluxTendency) =
 
 @regional VerticalBoundaryFluxTendency
 
-is_nonempty_flux_bc(bc) = bc isa BoundaryCondition{<:Flux} && !(bc isa BoundaryCondition{<:Flux, Nothing})
-
 # The split of a deferred vertical flux follows Oceananigans' implicit-explicit flux interface
 # (`explicit_flux` and `implicit_flux_coefficient` in Oceananigans.BoundaryConditions), with the
 # same names and signs: `J ≈ Fₑ + λ ψᵦ`, where a top flux enters the tendency as `-J/Δz` and a
@@ -652,7 +650,9 @@ is_nonempty_flux_bc(bc) = bc isa BoundaryCondition{<:Flux} && !(bc isa BoundaryC
 # A flux boundary condition with Oceananigans' `IMEXTimeDiscretization` (including its default
 # Patankar split) keeps Oceananigans' meaning: its `explicit_flux` is deferred here and its `λ`
 # enters the diagonal through Oceananigans' `boundary_flux_diagonal`, so it has no specific part.
-has_explicit_flux(bc) = is_nonempty_flux_bc(bc)
+has_explicit_flux(bc) = false
+has_explicit_flux(::BoundaryCondition{<:Flux}) = true
+has_explicit_flux(::BoundaryCondition{<:Flux, Nothing}) = false
 has_specific_implicit_flux_coefficient(bc) = false
 
 """
@@ -673,25 +673,23 @@ that knows its split extends this method together with `has_explicit_flux` and
 @inline specific_flux_split(bc::BoundaryCondition{<:Flux}, boundary, i, j, k, grid, c, args...) =
     (explicit_flux(bc, boundary, i, j, k, grid, c, args...), zero(grid))
 
-has_side_deferred_explicit(field::Field, side::Symbol) =
-    has_explicit_flux(getproperty(field.boundary_conditions, side))
-has_side_deferred_explicit(field::MultiRegionField, side::Symbol) =
-    any(construct_regionally(has_side_deferred_explicit, field, side).regional_objects)
+# Whether the `side` (`:bottom` or `:top`) boundary condition of `field` satisfies `predicate`: on
+# any region, since the regions of a multi-region field share one storage layout.
+side_boundary_condition_satisfies(predicate, field::Field, side::Symbol) =
+    predicate(getproperty(field.boundary_conditions, side))
+side_boundary_condition_satisfies(predicate, field::MultiRegionField, side::Symbol) =
+    any(construct_regionally(side_boundary_condition_satisfies, predicate, field, side).regional_objects)
 
-has_side_deferred_damping(field::Field, side::Symbol) =
-    has_specific_implicit_flux_coefficient(getproperty(field.boundary_conditions, side))
-has_side_deferred_damping(field::MultiRegionField, side::Symbol) =
-    any(construct_regionally(has_side_deferred_damping, field, side).regional_objects)
+side_flux_storage(predicate, grid, field::Field{LX, LY}, side) where {LX, LY} =
+    side_boundary_condition_satisfies(predicate, field, side) ? Field{LX, LY, Nothing}(grid) : nothing
 
-function field_vertical_boundary_flux_storage(grid, field::Field{LX, LY, Center}) where {LX, LY}
-    bottom_explicit = has_side_deferred_explicit(field, :bottom) ? Field{LX, LY, Nothing}(grid) : nothing
-    top_explicit    = has_side_deferred_explicit(field, :top)    ? Field{LX, LY, Nothing}(grid) : nothing
-    bottom_damping  = has_side_deferred_damping(field, :bottom)  ? Field{LX, LY, Nothing}(grid) : nothing
-    top_damping     = has_side_deferred_damping(field, :top)     ? Field{LX, LY, Nothing}(grid) : nothing
-    return VerticalBoundaryFluxTendency(bottom_explicit, top_explicit, bottom_damping, top_damping)
-end
+field_vertical_boundary_flux_storage(grid, field::Field{<:Any, <:Any, Center}) =
+    VerticalBoundaryFluxTendency(side_flux_storage(has_explicit_flux, grid, field, :bottom),
+                                 side_flux_storage(has_explicit_flux, grid, field, :top),
+                                 side_flux_storage(has_specific_implicit_flux_coefficient, grid, field, :bottom),
+                                 side_flux_storage(has_specific_implicit_flux_coefficient, grid, field, :top))
 
-vertical_boundary_flux_storage(grid, ::Nothing) = nothing
+# `nothing` when no field is deferred, so that every consumer dispatches on one "off" value.
 vertical_boundary_flux_storage(grid, fields::NamedTuple) =
     isempty(fields) ? nothing : map(field -> field_vertical_boundary_flux_storage(grid, field), fields)
 
@@ -748,60 +746,42 @@ function compute_vertical_flux_bc!(deferred::VerticalBoundaryFluxTendency, c, mo
     grid = model.grid
     loc = instantiated_location(c)
     bcs = c.boundary_conditions
-    compute_deferred_side_bc!(deferred.bottom_explicit, deferred.bottom_damping,
-                              bottom_flux_split_tendency, arch, grid, loc, c, bcs.bottom, args...)
-    compute_deferred_side_bc!(deferred.top_explicit, deferred.top_damping,
-                              top_flux_split_tendency, arch, grid, loc, c, bcs.top, args...)
+    compute_deferred_flux_split!(deferred.bottom_explicit, deferred.bottom_damping, Bottom(),
+                                 arch, grid, loc, c, bcs.bottom, args...)
+    compute_deferred_flux_split!(deferred.top_explicit, deferred.top_damping, Top(),
+                                 arch, grid, loc, c, bcs.top, args...)
     return nothing
 end
 
-compute_deferred_side_bc!(::Nothing, ::Nothing, split_tendency, arch, grid, loc, c, bc, args...) = nothing
+compute_deferred_flux_split!(::Nothing, ::Nothing, boundary, arch, grid, loc, c, bc, args...) = nothing
 
-function compute_deferred_side_bc!(G_explicit, ::Nothing, split_tendency, arch, grid, loc, c, bc, args...)
-    launch!(arch, grid, :xy, _compute_deferred_explicit_bc!, G_explicit, split_tendency, loc, grid, c, bc, Tuple(args))
+function compute_deferred_flux_split!(G_explicit, Γ_damping, boundary, arch, grid, loc, c, bc, args...)
+    launch!(arch, grid, :xy, _compute_deferred_flux_split!, G_explicit, Γ_damping, boundary, loc, grid, c, bc, Tuple(args))
     return nothing
 end
 
-function compute_deferred_side_bc!(::Nothing, Γ_damping, split_tendency, arch, grid, loc, c, bc, args...)
-    launch!(arch, grid, :xy, _compute_deferred_damping_bc!, Γ_damping, split_tendency, loc, grid, c, bc, Tuple(args))
-    return nothing
-end
+# A side stores only the parts of the split its boundary condition has (`field_vertical_boundary_flux_storage`).
+@inline store_boundary_value!(::Nothing, i, j, value) = nothing
+@inline store_boundary_value!(field, i, j, value) = @inbounds field[i, j, 1] = value
 
-function compute_deferred_side_bc!(G_explicit, Γ_damping, split_tendency, arch, grid, loc, c, bc, args...)
-    launch!(arch, grid, :xy, _compute_deferred_split_bc!, G_explicit, Γ_damping, split_tendency, loc, grid, c, bc, Tuple(args))
-    return nothing
-end
-
-@kernel function _compute_deferred_explicit_bc!(G_explicit, split_tendency, loc, grid, c, bc, args)
+@kernel function _compute_deferred_flux_split!(G_explicit, Γ_damping, boundary, loc, grid, c, bc, args)
     i, j = @index(Global, NTuple)
-    G_e, _ = split_tendency(i, j, grid, loc, c, bc, args...)
-    @inbounds G_explicit[i, j, 1] = G_e
+    G, Γ = flux_split_tendency(boundary, i, j, grid, loc, c, bc, args...)
+    store_boundary_value!(G_explicit, i, j, G)
+    store_boundary_value!(Γ_damping, i, j, Γ)
 end
 
-@kernel function _compute_deferred_damping_bc!(Γ_damping, split_tendency, loc, grid, c, bc, args)
-    i, j = @index(Global, NTuple)
-    _, Γ = split_tendency(i, j, grid, loc, c, bc, args...)
-    @inbounds Γ_damping[i, j, 1] = Γ
-end
-
-@kernel function _compute_deferred_split_bc!(G_explicit, Γ_damping, split_tendency, loc, grid, c, bc, args)
-    i, j = @index(Global, NTuple)
-    G_e, Γ = split_tendency(i, j, grid, loc, c, bc, args...)
-    @inbounds G_explicit[i, j, 1] = G_e
-    @inbounds Γ_damping[i, j, 1] = Γ
-end
-
-@inline function bottom_flux_split_tendency(i, j, grid, loc, c, bottom_bc, args...)
+@inline function flux_split_tendency(boundary::Bottom, i, j, grid, loc, c, bc, args...)
     LX, LY, LZ = loc
-    Fₑ, λ = specific_flux_split(bottom_bc, Bottom(), i, j, 1, grid, c, args...)
+    Fₑ, λ = specific_flux_split(bc, boundary, i, j, 1, grid, c, args...)
     metric = Az(i, j, 1, grid, LX, LY, flip_location(LZ)) * V⁻¹(i, j, 1, grid, LX, LY, LZ)
     return Fₑ * metric, - λ * metric  # bottom flux: tendency +J/Δz, damping rate -λ/Δz
 end
 
-@inline function top_flux_split_tendency(i, j, grid, loc, c, top_bc, args...)
+@inline function flux_split_tendency(boundary::Top, i, j, grid, loc, c, bc, args...)
     LX, LY, LZ = loc
     Nz = grid.Nz
-    Fₑ, λ = specific_flux_split(top_bc, Top(), i, j, Nz, grid, c, args...)
+    Fₑ, λ = specific_flux_split(bc, boundary, i, j, Nz, grid, c, args...)
     metric = Az(i, j, Nz + 1, grid, LX, LY, flip_location(LZ)) * V⁻¹(i, j, Nz, grid, LX, LY, LZ)
     return - Fₑ * metric, λ * metric  # top flux: tendency -J/Δz, damping rate +λ/Δz
 end
@@ -809,49 +789,34 @@ end
 # Called inside `@apply_regionally`-wrapped `scalar_substep!` and `implicit_substep!`, so launch
 # directly without nesting `@apply_regionally`. `target_names` restricts application to the subset
 # of prognostics solved in that substep (scalars vs. acoustic `z`-`Center` prognostics).
-apply_deferred_vertical_boundary_fluxes!(::Nothing, prognostic, grid, Δt) = nothing
 apply_deferred_vertical_boundary_fluxes!(::Nothing, prognostic, target_names::Tuple, grid, Δt) = nothing
 
-apply_deferred_vertical_boundary_fluxes!(deferred::NamedTuple{names}, prognostic, grid, Δt) where names =
-    apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, names, grid, Δt)
-
-function apply_deferred_vertical_boundary_fluxes!(deferred::NamedTuple{deferred_names}, prognostic,
-                                                  target_names::Tuple, grid, Δt) where deferred_names
+# Inlined so that the names reach `foreach_name` as constants of the caller.
+@inline function apply_deferred_vertical_boundary_fluxes!(deferred::NamedTuple{deferred_names}, prognostic,
+                                                          target_names::Tuple, grid, Δt) where deferred_names
     arch = architecture(grid)
     foreach_name(target_names) do name_val
         name = unval(name_val)
         if name in deferred_names
             deferred_field = getfield(deferred, name)
             ϕ = getfield(prognostic, name)
-            apply_bottom_boundary_flux!(deferred_field.bottom_explicit, arch, grid, ϕ, Δt)
-            apply_top_boundary_flux!(deferred_field.top_explicit, arch, grid, ϕ, Δt)
+            apply_boundary_flux!(deferred_field.bottom_explicit, arch, grid, ϕ, Δt, 1)
+            apply_boundary_flux!(deferred_field.top_explicit, arch, grid, ϕ, Δt, grid.Nz)
         end
     end
     return nothing
 end
 
-apply_bottom_boundary_flux!(::Nothing, arch, grid, ϕ, Δt) = nothing
+apply_boundary_flux!(::Nothing, arch, grid, ϕ, Δt, k) = nothing
 
-function apply_bottom_boundary_flux!(G_bottom, arch, grid, ϕ, Δt)
-    launch!(arch, grid, :xy, _apply_bottom_boundary_flux!, ϕ, Δt, G_bottom)
+function apply_boundary_flux!(G, arch, grid, ϕ, Δt, k)
+    launch!(arch, grid, :xy, _apply_boundary_flux!, ϕ, Δt, G, k)
     return nothing
 end
 
-@kernel function _apply_bottom_boundary_flux!(ϕ, Δt, G_bottom)
+@kernel function _apply_boundary_flux!(ϕ, Δt, G, k)
     i, j = @index(Global, NTuple)
-    @inbounds ϕ[i, j, 1] += Δt * G_bottom[i, j, 1]
-end
-
-apply_top_boundary_flux!(::Nothing, arch, grid, ϕ, Δt) = nothing
-
-function apply_top_boundary_flux!(G_top, arch, grid, ϕ, Δt)
-    launch!(arch, grid, :xy, _apply_top_boundary_flux!, ϕ, Δt, G_top, grid.Nz)
-    return nothing
-end
-
-@kernel function _apply_top_boundary_flux!(ϕ, Δt, G_top, Nz)
-    i, j = @index(Global, NTuple)
-    @inbounds ϕ[i, j, Nz] += Δt * G_top[i, j, 1]
+    @inbounds ϕ[i, j, k] += Δt * G[i, j, 1]
 end
 
 # `compute_z_bcs!` covers the interior columns 1:N. Dynamics that compute horizontal momentum

@@ -103,9 +103,10 @@ Fields:
 - `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
   on other grids.
-- `vertical_boundary_flux_cache`: stage-entry vertical boundary flux tendencies for momentum and
-  the thermodynamic variable, withheld from `Gⁿ` so that `implicit_substep!` applies them together
-  with vertically-implicit diffusion; `nothing` when not deferred.
+- `vertical_boundary_flux_cache`: stage-entry vertical boundary flux tendencies of the `z`-`Center`
+  prognostics (horizontal momentum, the thermodynamic variable and the scalars), withheld from `Gⁿ`
+  so that the post-loop implicit solves apply them together with vertically-implicit diffusion;
+  `nothing` when not deferred.
 """
 struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, BFC}
     substeps :: N
@@ -333,7 +334,7 @@ The `prognostic_momentum` kwarg is retained for backwards compatibility but no l
 function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretization;
                             prognostic_momentum = nothing, substep_floattype = eltype(grid),
                             cache_advecting_state = false,
-                            deferred_vertical_flux_fields = nothing)
+                            deferred_vertical_flux_fields = NamedTuple())
     Ns = split_explicit.substeps
     FT = eltype(grid)
     ω = convert(FT, split_explicit.forward_weight)
