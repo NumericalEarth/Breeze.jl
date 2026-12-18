@@ -455,15 +455,16 @@ end
 ##### stages start from and are forced with must be that of the corrected state, with both storage layouts.
 #####
 
-# Sharp-edged rain in a sheared, overturning flow: unbounded WENO undershoots at its edges, so the
-# correction has negative rain to repair after every stage.
+# Sharp-edged rain in a sheared, overturning flow: third-order upwind advection undershoots at its edges,
+# so the correction has negative rain to repair after every stage.
 function raining_bubble(; post_loop_scalar_tendencies, negative_moisture_correction = SpeciesBorrowing(),
                         coefficients = :TVDMISB)
     grid = RectilinearGrid(default_arch; size = (16, 16), halo = (5, 5), x = (-8e3, 8e3), z = (0, 8e3),
                            topology = (Periodic, Flat, Bounded))
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5, standard_pressure = 1e5,
                                     reference_potential_temperature = 300)
-    model = AtmosphereModel(grid; dynamics, advection = WENO(order = 5), tracers = :ρc,
+    model = AtmosphereModel(grid; dynamics, momentum_advection = WENO(order = 5),
+                            scalar_advection = UpwindBiased(order = 3), tracers = :ρc,
                             microphysics = OneMomentCloudMicrophysics(; negative_moisture_correction),
                             timestepper = :MultirateInfinitesimalStep,
                             timestepper_kwargs = (; coefficients, post_loop_scalar_tendencies))
