@@ -189,10 +189,20 @@ end
         cl.P[i, j, k] = P + Pˢ
         cl.Bˢ[i, j, k] = Bˢ
         cl.Pˢ[i, j, k] = Pˢ
-        cl.ωᴮ[i, j, k] = -min(0, B) / applied_flux_buoyancy_sink_tke(i, j, k, grid, closure_ij, e)
     end
-    store_latent_buoyancy_production!(latent_stratification(closure_ij.static_stability), cl, i, j, k, grid, s, Kᶜ)
+    stratification = latent_stratification(closure_ij.static_stability)
+    store_latent_buoyancy_production!(stratification, cl, i, j, k, grid, s, Kᶜ)
+    # The part of B the stratification takes implicitly in the TKE solve (none by default): out of the sink rate
+    Bᴵ = implicit_latent_conversion(stratification, cl, i, j, k)
+    @inbounds begin
+        cl.Bᴵ[i, j, k] = Bᴵ
+        cl.ωᴮ[i, j, k] = -min(0, B - Bᴵ) / applied_flux_buoyancy_sink_tke(i, j, k, grid, closure_ij, e)
+    end
 end
+
+# The part of the buoyancy conversion of the start of the stage that a stratification takes implicitly in the TKE
+# solve, linearised in the TKE (`_take_stable_conversion!`): none by default
+@inline implicit_latent_conversion(stratification, cl, i, j, k) = zero(eltype(cl.B))
 
 # The stratification of the latent correction of a static stability: that of its `CondensateFluxFraction`, or `nothing`
 @inline latent_stratification(static_stability) = nothing
@@ -401,8 +411,10 @@ function give_solved_conversions!(closure_fields, closure, model)
     return nothing
 end
 
+# Not injected: the positive part of B outside its implicit part Bᴵ, and Bᴵ (whose linearisation the solve completes,
+# `_take_stable_conversion!`)
 @inline explicit_buoyancy_conversion(cl, i, j, k, B, injected) =
-    @inbounds ifelse(injected, max(cl.Bˢ[i, j, k], zero(B)), max(B, zero(B)))
+    @inbounds ifelse(injected, max(cl.Bˢ[i, j, k], zero(B)), max(B - cl.Bᴵ[i, j, k], zero(B)) + cl.Bᴵ[i, j, k])
 
 @inline stage_state_conversion(cl, i, j, k, injected) =
     @inbounds cl.Pˢ[i, j, k] + cl.Bˢ[i, j, k] + ifelse(injected, zero(cl.Bᴸ[i, j, k]), cl.Bᴸ[i, j, k])
@@ -597,26 +609,31 @@ end
 # The TKE solved first in a stage takes the buoyancy conversion of the start of the stage: its positive part in the
 # stage tendency, and its negative part B⁻ in backward Euler, as the sink of the solved conversions
 # (`_give_solved_conversions!`): the TKE pays e x / (e + x), x = -Δt B⁻. The solve keeps the dissipation rate alone.
-@kernel function _take_stable_conversion!(ρe, Lᵉ, cl, grid, ρ)
+# With an implicit part Bᴵ of B (`implicit_latent_conversion`), linearised in the TKE that carries the diffusivity,
+# Bᴵ(e) ≈ Bᴵ + J (e - eⁿ), J = Bᴵ / (2 ū²) (Bᴵ ∝ Kᶜ ∝ ū): the tendency gave Bᴵ, the TKE pays J eⁿ here and the solve
+# takes J e (Lᵉ = J - ω); the internal energy pays the TKE's gain J (e - eⁿ) beyond Bᴵ (Jᴵeⁿ, with -J e from Lᵉ)
+@kernel function _take_stable_conversion!(ρe, Lᵉ, cl, grid, ρ, closure)
     i, j, k = @index(Global, NTuple)
     active = !inactive_cell(i, j, k, grid)
+    J = implicit_conversion_rate(@inbounds(cl.Bᴵ[i, j, k]), i, j, k, grid, getclosure(i, j, closure), ρe, ρ)
     @inbounds begin
         Δt = cl.stage_time_step[1, 1, 1]
-        x = -Δt * min(cl.B[i, j, k], zero(Δt))
+        x = -Δt * min(cl.B[i, j, k] - cl.Bᴵ[i, j, k], zero(Δt))
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
         paid = ifelse(e > 0, e * x / (e + x), zero(e))
         cl.Bⁱ⁻[i, j, k] = -paid / Δt * active
         cl.ωᴮ[i, j, k] = 0
-        Lᵉ[i, j, k] = -cl.ωᴰ[i, j, k] * active
-        ρe[i, j, k] -= ρᵢ * paid * active
+        cl.Jᴵeⁿ[i, j, k] = J * e * active
+        Lᵉ[i, j, k] = (J - cl.ωᴰ[i, j, k]) * active
+        ρe[i, j, k] -= ρᵢ * (paid + Δt * J * e) * active
     end
 end
 
 function take_stable_conversion!(closure_fields, closure, model)
     grid = model.grid
     launch!(grid.architecture, grid, :xyz, _take_stable_conversion!, model.tracers[TKE_NAME], closure_fields.Lᵉ,
-            closure_fields.subgrid_cloud.cloud, grid, total_density(model.dynamics))
+            closure_fields.subgrid_cloud.cloud, grid, total_density(model.dynamics), closure)
     return nothing
 end
 
@@ -642,7 +659,7 @@ end
     @inbounds begin
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
-        ε = (-Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e
+        ε = (-Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e + cl.Jᴵeⁿ[i, j, k]
         cl.ε[i, j, k] = ε
         ρθ[i, j, k] += Δt * ρᵈ[i, j, k] * ε / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
     end
