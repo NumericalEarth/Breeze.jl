@@ -12,6 +12,19 @@ function memory_reclaim(arch)
     end
 end
 
+# Reactant 0.2.318 exposes the reset through its generated bindings for each runtime.
+reset_peak_memory!(device::Reactant.XLA.PJRT.Device) = Reactant.MLIR.API.PjRtDeviceClearMemoryStats(device.device)
+reset_peak_memory!(device::Reactant.XLA.IFRT.Device) = Reactant.MLIR.API.ifrt_device_clear_memory_stats(device.device)
+
+function start_gpu_memory_measurement(arch)
+    arch isa ReactantState || return nothing
+    client = Reactant.XLA.default_backend()
+    Reactant.XLA.platform_name(client) in ("cuda", "rocm") || return nothing
+    device = Reactant.XLA.default_device(client)
+    reset_peak_memory!(device)
+    return device
+end
+
 # The options Oceananigans compiles its Reactant tests with, which exclude optimization patterns that
 # are slow to compile. Keyword arguments override them.
 function baseline_compile_options(; kwargs...)
@@ -181,6 +194,8 @@ function benchmark_time_stepping(model;
     # Start the window from a clean heap, so that whether a collection triggered by
     # earlier allocations lands inside it doesn't depend on what ran before
     full_garbage_collection()
+    # Reset after warmup and GC so previous cases cannot set this case's peak.
+    device = start_gpu_memory_measurement(arch)
     stats = @timed begin
         if is_reactant
             invoke!()
@@ -189,6 +204,8 @@ function benchmark_time_stepping(model;
         end
         synchronize_device(arch)
     end
+
+    peak_gpu_memory_bytes = isnothing(device) ? nothing : Reactant.XLA.allocatorstats(device).peak_bytes_in_use
 
     # The compiled Reactant program runs all the time steps in a single call,
     # so the host time of a single step is only measured for eager backends
@@ -224,6 +241,7 @@ function benchmark_time_stepping(model;
         compile_timings.mlir,
         compile_timings.xla,
         gpu_memory_used,
+        peak_gpu_memory_bytes,
         stats.gctime,
         stats.bytes / time_steps,
         Base.gc_alloc_count(stats.gcstats) / time_steps,

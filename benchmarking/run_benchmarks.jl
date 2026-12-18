@@ -766,8 +766,8 @@ function generate_markdown_report(filename, entries)
 
         println(io, "## Results")
         println(io)
-        println(io, "| Benchmark | Float | Backend | Grid | Time/Step (ms) | Host time/step (ms) | Host allocations/step | GC (ms) | Steps/s | Points/s | Compile (s) | Timestamp |")
-        println(io, "|-----------|-------|---------|------|----------------|---------------------|-----------------------|---------|---------|----------|-------------|-----------|")
+        println(io, "| Benchmark | Float | Backend | Grid | Time/Step (ms) | Host time/step (ms) | Host allocations/step | GC (ms) | Steps/s | Points/s | Compile (s) | Peak XLA GPU memory | Timestamp |")
+        println(io, "|-----------|-------|---------|------|----------------|---------------------|-----------------------|---------|---------|----------|-------------|---------------------|-----------|")
 
         for entry in entries
             grid = entry["grid_size"]
@@ -775,6 +775,9 @@ function generate_markdown_report(filename, entries)
             timestamp = entry["metadata"]["timestamp"]
             backend = get(entry, "backend", "")
             compile_time = get(entry, "compile_time_seconds", 0.0)
+
+            peak = get(entry, "peak_gpu_memory_bytes", nothing)
+            peak_str = isnothing(peak) ? "—" : Base.format_bytes(peak)
 
             # Host-side cost of a step: when the host time is close to the time per step,
             # the benchmark measures the host rather than the device. Entries from older
@@ -788,7 +791,7 @@ function generate_markdown_report(filename, entries)
                 ("—", "—")
             end
 
-            @printf(io, "| `%s` | %s | %s | %s | %.2f | %s | %s | %s | %.2f | %.2e | %.3f | %s |\n",
+            @printf(io, "| `%s` | %s | %s | %s | %.2f | %s | %s | %s | %.2f | %.2e | %.3f | %s | %s |\n",
                     entry["name"],
                     entry["float_type"],
                     backend,
@@ -800,6 +803,7 @@ function generate_markdown_report(filename, entries)
                     entry["steps_per_second"],
                     entry["grid_points_per_second"],
                     compile_time,
+                    peak_str,
                     timestamp)
         end
     end
