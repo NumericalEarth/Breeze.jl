@@ -22,6 +22,10 @@ using CUDA
 
 Reactant.set_default_backend(default_arch isa GPU ? "gpu" : "cpu")
 
+# Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
+# slower to compile.
+Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+
 function rainy_column(arch, maximum_sedimentation_substeps)
     grid = RectilinearGrid(arch; size=16, z=(0, 2400), topology=(Flat, Flat, Bounded))
     constants = ThermodynamicConstants(saturation_vapor_pressure=TetensFormula())
