@@ -99,8 +99,9 @@ jobs:
             timeout: 60
             extra_flags: '--ad --simplified --float_type=Float32 --warmup_steps 1 --time_steps 64 --checkpoints 2,8 --checkpointing_mode binomial'
           # Match the two-checkpoint raised AD case. Kernel AD ran out of GPU memory with eight on the L4.
-          # --dump_mlir keeps the MLIR of every pass pipeline, kernel AD's included, as the
-          # mlir-dumps-*-kernelad artifact.
+          # --dump_mlir keeps every pass pipeline's MLIR, where each kernel and its derivative are
+          # still separate GPU kernels, as the mlir-dumps-*-kernelad artifact. --profile_kernels then
+          # times each of them, named after the Breeze kernel it comes from (kernel_profiling/).
           - dynamics: 'compressible_splitexplicit'
             microphysics: 'nothing'
             grid: '128x128x32'
@@ -110,6 +111,7 @@ jobs:
             topology: 'PBB'
             mode: 'kernelad'
             timeout: 120
+            profile_kernels: true
             extra_flags: '--ad --simplified --float_type=Float32 --warmup_steps 1 --time_steps 64 --checkpoints 2 --checkpointing_mode binomial --kernels kernelad --dump_mlir'
           # Scalar-tendency kernel sweep (no model): time the bare WENO
           # advective tendency Gc = -∇·(𝐮 c) on one grid across orders, for both
@@ -199,6 +201,8 @@ jobs:
       - name: Stop earlyoom
         cancel: earlyoom
       - name: "Upload benchmark results as artifacts"
+        # Results are saved before kernels are profiled, so keep them if the profiler fails the job
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: 'benchmarks-dynamics_${{ matrix.dynamics }}-microphysics_${{ matrix.microphysics }}-grid_${{ matrix.grid }}-advection_${{ matrix.advection }}-backend_${{ matrix.backend }}-topology_${{ matrix.topology }}-${{ matrix.mode }}'
@@ -446,6 +450,10 @@ jobs:
                       grid_str = f"{grid[0]}x{grid[1]}x{grid[2]}"
                       gpu = d['metadata']['gpu_name']
                       level_1 = f"Kernel time; {base_name}; Dynamics: {d['dynamics']}; Microphysics: {d['microphysics']} [{d['float_type']}]"
+                      # Reactant cases (kernel AD) get their own figure; vanilla keeps its names
+                      backend = d.get('backend', 'vanilla')
+                      if backend != 'vanilla':
+                          level_1 += f"; {backend} {d.get('checkpointing', '')}".rstrip()
                       level_2 = f'Grid: {grid_str}'
                       level_3 = f'{gpu}'
                       for k in d['top_kernels']:

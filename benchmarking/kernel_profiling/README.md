@@ -33,6 +33,28 @@ A `Benchmarks.yml` matrix entry with `profile_kernels: true` passes `--profile_k
 The tables go to the job summary.
 `kernel_profile.json` is uploaded with the entry's `benchmark_results.json`, and the publish step charts each kernel's GPU time per time step (ms/step) on the "Breeze.jl Kernel Times" page.
 That page has one figure per configuration, one panel per grid and one line per kernel.
-Currently the Reactant vs vanilla entry is the only one with `profile_kernels: true`.
+The Reactant vs vanilla entry and the kernel AD entry have `profile_kernels: true`.
 
-Kernels on the Reactant backend are XLA's fusions rather than Breeze's kernels, so they are not profiled here.
+## Reactant kernel AD
+
+Raised Reactant kernels are XLA's fusions rather than Breeze's kernels, so they are not profiled.
+A Reactant case that keeps its kernels (`--kernels kernelad`, or `noraise` forward) is.
+Its compiled program runs once more, after every case is timed and saved, under Reactant's profiler (xprof, with CUPTI underneath), and xprof's kernel statistics give each GPU kernel's launches and times.
+The xprof trace is kept in `profiles/<benchmark name>/`, which CI uploads.
+
+Reactant may fuse several Breeze or Oceananigans kernels into one GPU kernel.
+Its symbol then mangles the name of each in turn (`…Z37gpu__damped_explicit_horizontal_step_16CompilerMetadata…`), and `embedded_kernels` reads them back.
+Every GPU kernel is labeled with the first kernel it runs and how many more are fused into it (`gpu__damped_explicit_horizontal_step_ + 5 fused`), spelled as in the vanilla profile; the Markdown table lists them all.
+A GPU kernel whose symbol mangles none keeps its symbol, and GPU kernels that run the same kernels, such as a kernel and its derivative, are numbered by GPU time (`gpu__rk3_substep_ #2`).
+
+For each GPU kernel, the run records its launches, the total, mean, minimum and maximum GPU time, and the block and grid shape, registers per thread and occupancy of its launches with the most GPU time.
+The Markdown table lists every GPU kernel; the chart shows the 10 with the most GPU time, in their own figure.
+
+```bash
+# From benchmarking/: CI's kernel AD entry
+julia -O0 --project run_benchmarks.jl --device GPU --backend reactant \
+    --dynamics compressible_splitexplicit --microphysics nothing --advection WENO5 \
+    --size 128x128x32 --topology PBB --simplified --float_type Float32 \
+    --ad --warmup_steps 1 --time_steps 64 --checkpoints 2 --checkpointing_mode binomial \
+    --kernels kernelad --profile_kernels
+```
