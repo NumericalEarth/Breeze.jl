@@ -23,6 +23,10 @@ else
     Reactant.set_default_backend("cpu")
 end
 
+# Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
+# slower to compile.
+Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+
 #####
 ##### Physical parameters
 #####
