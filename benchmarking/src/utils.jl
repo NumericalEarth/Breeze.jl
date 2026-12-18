@@ -137,16 +137,14 @@ function benchmark_time_stepping(model;
         if ad
             θ_init  = CenterField(grid); set!(θ_init,  (args...) -> FT(300.0))
             dθ_init = CenterField(grid); set!(dθ_init, 0)
-            # The RK3 and acoustic loops already use mincut. Enable it on the outer loop for kernel AD.
-            mincut = kernels == "kernelad"
             if verbose
-                @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing), mincut=$mincut) with Reactant (raise=$raise, optimize=$optimize)..."
+                @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
             compiled_grad!, compile_timings = timed_reactant_compile(; profile) do
                 Reactant.@compile compile_options=reactant_compile_options(; raise, optimize) grad_loss!(
-                    model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing, mincut)
+                    model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
             end
-            invoke! = () -> compiled_grad!(model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing, mincut)
+            invoke! = () -> compiled_grad!(model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
         else
             if verbose
                 @info "  Compiling step_loop!(model, Δt, $(time_steps)) with Reactant (raise=$raise, optimize=$optimize)..."
