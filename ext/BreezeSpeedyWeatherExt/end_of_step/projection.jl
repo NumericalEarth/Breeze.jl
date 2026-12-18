@@ -130,6 +130,19 @@ function projected_scalar_water(model, names)
     return map(name -> name ∈ water_names ? () : water, names)
 end
 
+# The indices of the projected water and of the other projected densities, which are read per unit of dry
+# air: the masses of the water are restored before the others are multiplied by the dry air, so that a
+# global factor on the water does not change the dry air under them after their projection
+function projected_parts(model, names)
+    water = model isa MoistSpectralHydrostaticModel ? Tuple(water_mass_names(model)) : ()
+    nw = count(name -> name ∈ water, names)
+    return 1:nw, nw+1:length(names)
+end
+
+# The fixer's measure before the projection, kept apart from the workspaces that a second measure reuses
+detached(before::AbstractArray) = copy(before)
+detached(before) = before
+
 # Every density of water (whether or not projected): the dry air of a cell is its layer density less these
 all_water_densities(model) = ()
 all_water_densities(model::MoistSpectralHydrostaticModel) =
@@ -567,15 +580,19 @@ function spectral_projection!(model, Δt, transform)
         kept = kept_scalar_densities(model, scalar_names)
         content = filtered_water_content(model, scalar_names, kept)
         all_water = all_water_densities(model)
-        fixed = (projected..., kept.dry_air...)
         scalar_water = projected_scalar_water(model, scalar_names)
+        water_part, dry_air_part = projected_parts(model, scalar_names)
         pˢ⁻ .= surface(pˢ)
-        before = global_mass_fixer_before(grid, fixed, m, r, all_water, dynamics, g)
+        fixed = (projected[dry_air_part]..., kept.dry_air...)
+        before_water = isempty(water_part) ? nothing : detached(global_mass_fixer_before(grid, projected[water_part], m, r, all_water, dynamics, g))
+        before = isempty(fixed) ? nothing : global_mass_fixer_before(grid, fixed, m, r, all_water, dynamics, g)
         specific = specific_scalars(projected, scalar_water, model, g)
         HydrostaticEquations.project_surface_pressure!(op, dynamics)
         keep_unprojected_densities!(grid, kept, all_water, dynamics, pˢ⁻, g)
-        project_scalars!(projected, specific, scalar_water, model, G.ζ, S.b, op, g)
-        restore_global_masses!(m, r, grid, fixed, before, all_water, dynamics, g)
+        project_scalars!(projected[water_part], specific[water_part], scalar_water[water_part], model, G.ζ, S.b, op, g)
+        isempty(water_part) || restore_global_masses!(m, r, grid, projected[water_part], before_water, all_water, dynamics, g)
+        project_scalars!(projected[dry_air_part], specific[dry_air_part], scalar_water[dry_air_part], model, G.ζ, S.b, op, g)
+        isempty(fixed) || restore_global_masses!(m, r, grid, fixed, before, all_water, dynamics, g)
     end
 
     if buoyancy
