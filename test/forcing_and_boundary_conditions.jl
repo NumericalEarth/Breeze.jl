@@ -22,6 +22,9 @@ using Test
 BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
 using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMicrophysics
 
+# Most grids below have 4 × 4 × 4 cells, even where fewer would do: the size is part of the type of the fields, so
+# every other size compiles what the models share again.
+
 function setup_forcing_model(grid, forcing)
     model = AtmosphereModel(grid; tracers=:ρc, forcing)
     θ₀ = model.dynamics.reference_state.potential_temperature
@@ -382,10 +385,7 @@ end
 # direction differ from centred ones; it is resolved at compile time through `Val` indices.
 @testset "Model field tuple stays positionally inferable [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch;
-                           size = (8, 8, 8), halo = (5, 5, 5),
-                           x = (0, 1), y = (0, 1), z = (0, 1),
-                           topology = (Periodic, Periodic, Bounded))
+    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1), y=(0, 1), z=(0, 1))
 
     @inline u_dependency(x, y, t, u, p) = u
     ρu_bcs = FieldBoundaryConditions(bottom = FluxBoundaryCondition(u_dependency,
@@ -408,7 +408,7 @@ end
     fill!(parent(model.timestepper.Gⁿ.ρu), 0)
     compute_flux_bc_tendencies!(model)
 
-    Δz = FT(1 / 8)
+    Δz = FT(1 / 4)
     @test all(Array(interior(model.timestepper.Gⁿ.ρu, :, :, 1)) .≈ FT(-8.75) / Δz)
 end
 
@@ -417,7 +417,7 @@ end
 @testset "Compressible pressure and density reach forcings [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch;
-                           size = (6, 6, 6), halo = (5, 5, 5),
+                           size = (8, 8, 8), halo = (5, 5, 5),
                            x = (0, 1), y = (0, 1), z = (0, 1),
                            topology = (Periodic, Periodic, Bounded))
 
@@ -735,16 +735,15 @@ end
     @testset "BulkSensibleHeatFlux uses surface-equivalent θ [$FT]" begin
         using Oceananigans.Models: BoundaryConditionOperation
 
-        grid_1 = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 100), y=(0, 100), z=(0, 100))
         bc = BulkSensibleHeatFlux(surface_temperature=FT(Tˢ), coefficient=FT(Cᴰ), gustiness=FT(gustiness))
         ρθ_bcs = FieldBoundaryConditions(bottom=bc)
-        model = AtmosphereModel(grid_1; boundary_conditions=(; ρθ=ρθ_bcs))
+        model = AtmosphereModel(grid; boundary_conditions=(; ρθ=ρθ_bcs))
 
         constants = model.thermodynamic_constants
         pˢᵗ = standard_pressure(model.dynamics)
         set!(model; θ=model.dynamics.reference_state.potential_temperature, u=FT(5))
         model_fields = surface_layer_state(model)
-        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid_1, Bottom(), nothing, model_fields, constants)
+        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid, Bottom(), nothing, model_fields, constants)
         θ_surface = potential_temperature_from_temperature(FT(Tˢ), pˢ, pˢᵗ, constants)
 
         @test pˢ != pˢᵗ
@@ -763,20 +762,19 @@ end
     @testset "BulkSensibleHeatFlux uses surface-equivalent filtered θ [$FT]" begin
         using Oceananigans.Models: BoundaryConditionOperation
 
-        grid_1 = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 100), y=(0, 100), z=(0, 100))
-        fv = FilteredSurfaceVelocities(grid_1; filter_timescale=FT(3600))
+        fv = FilteredSurfaceVelocities(grid; filter_timescale=FT(3600))
         bc = BulkSensibleHeatFlux(surface_temperature = FT(Tˢ),
                                   coefficient = FT(Cᴰ),
                                   gustiness = FT(gustiness),
                                   filtered_velocities = fv)
         ρθ_bcs = FieldBoundaryConditions(bottom=bc)
-        model = AtmosphereModel(grid_1; boundary_conditions=(; ρθ=ρθ_bcs))
+        model = AtmosphereModel(grid; boundary_conditions=(; ρθ=ρθ_bcs))
 
         constants = model.thermodynamic_constants
         pˢᵗ = standard_pressure(model.dynamics)
         set!(model; θ=model.dynamics.reference_state.potential_temperature, u=FT(5))
         model_fields = surface_layer_state(model)
-        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid_1, Bottom(), nothing, model_fields, constants)
+        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid, Bottom(), nothing, model_fields, constants)
         θ_surface = potential_temperature_from_temperature(FT(Tˢ), pˢ, pˢᵗ, constants)
 
         set!(model; θ=θ_surface)
@@ -797,15 +795,14 @@ end
         using Oceananigans.Models: BoundaryConditionOperation
         using Breeze.Thermodynamics: surface_density
 
-        grid_1 = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 100), y=(0, 100), z=(0, 100))
-        fv = FilteredSurfaceVelocities(grid_1; filter_timescale=FT(3600))
+        fv = FilteredSurfaceVelocities(grid; filter_timescale=FT(3600))
 
         drag = BulkDrag(coefficient = FT(Cᴰ),
                         gustiness = FT(gustiness),
                         surface_temperature = FT(Tˢ),
                         filtered_velocities = fv)
         ρu_bcs = FieldBoundaryConditions(bottom = drag)
-        model = AtmosphereModel(grid_1; boundary_conditions=(; ρu=ρu_bcs))
+        model = AtmosphereModel(grid; boundary_conditions=(; ρu=ρu_bcs))
 
         U = FT(5)
         set!(model; θ=model.dynamics.reference_state.potential_temperature, u=U)
@@ -822,7 +819,7 @@ end
 
         constants = model.thermodynamic_constants
         model_fields = surface_layer_state(model)
-        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid_1, Bottom(), XDirection(), model_fields, constants)
+        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid, Bottom(), XDirection(), model_fields, constants)
         ρˢ = surface_density(pˢ, FT(Tˢ), constants)
         Ũ = sqrt(U^2 + FT(gustiness)^2)
         Jᵘ_expected = - ρˢ * FT(Cᴰ) * Ũ * U
@@ -833,7 +830,7 @@ end
     @testset "Static-energy surface state includes local geopotential [$FT]" begin
         using Oceananigans.Models: BoundaryConditionOperation
 
-        raised_grid = RectilinearGrid(default_arch; size=(1, 1, 4),
+        raised_grid = RectilinearGrid(default_arch; size=(4, 4, 4),
                                       x=(0, 100), y=(0, 100), z=(FT(2000), FT(2400)))
         constants = ThermodynamicConstants(FT)
         reference_state = ReferenceState(raised_grid, constants; potential_temperature=FT(300))
@@ -1020,7 +1017,6 @@ end
     # step through it in "getbc coverage for all boundary faces".
 
     @testset "Energy to θ flux conversion is correct [$FT]" begin
-        grid_1 = RectilinearGrid(default_arch; size=(1, 1, 4), x=(0, 100), y=(0, 100), z=(0, 100))
         𝒬 = FT(1000)
 
         # Two base pressures discriminate the conversions: 𝒬 / cᵖᵐ is identical for both, while
@@ -1028,9 +1024,9 @@ end
         fluxes = FT[]
         for p₀ in (FT(101325), FT(70000))
             constants = ThermodynamicConstants(FT)
-            reference_state = ReferenceState(grid_1, constants; base_pressure=p₀, standard_pressure=FT(1e5))
+            reference_state = ReferenceState(grid, constants; base_pressure=p₀, standard_pressure=FT(1e5))
             ρE_bcs = FieldBoundaryConditions(bottom=FluxBoundaryCondition(𝒬))
-            model = AtmosphereModel(grid_1; dynamics=AnelasticDynamics(reference_state),
+            model = AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state),
                                     boundary_conditions=(; ρE=ρE_bcs))
 
             θ₀_ref = model.dynamics.reference_state.potential_temperature
@@ -1061,12 +1057,11 @@ end
     end
 
     @testset "Error when specifying both ρθ and ρE boundary conditions [$FT]" begin
-        grid_1 = RectilinearGrid(default_arch; size=(1, 1, 4), x=(0, 100), y=(0, 100), z=(0, 100))
 
         ρθ_bcs = FieldBoundaryConditions(bottom=FluxBoundaryCondition(FT(100)))
         ρE_bcs = FieldBoundaryConditions(bottom=FluxBoundaryCondition(FT(200)))
 
-        @test_throws ArgumentError AtmosphereModel(grid_1; boundary_conditions=(ρθ=ρθ_bcs, ρE=ρE_bcs))
+        @test_throws ArgumentError AtmosphereModel(grid; boundary_conditions=(ρθ=ρθ_bcs, ρE=ρE_bcs))
 
         # On different sides they are two halves of one specification: a lateral Dirichlet value of
         # the prognostic variable together with a surface energy flux
@@ -1220,7 +1215,7 @@ end
 @testset "getbc coverage for all boundary faces [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
 
-    grid = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 100), y=(0, 100), z=(0, 100),
+    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 100),
                            topology=(Bounded, Bounded, Bounded))
 
     𝒬 = FT(1000)
@@ -1319,7 +1314,7 @@ end
 
     # An enthalpy flux changes h at -(1/ρ) ∇⋅𝒬ᵀ, so ρθ = ρᵈ θ gains (ρᵈ / ρ) 𝒬ᵀ / (ĉᵖ Π), the same
     # ρᵈ / ρ the interior ρE forcing and radiative heating take. qᵛ = 0.2 makes ρᵈ / ρ = 0.8 visible.
-    grid = RectilinearGrid(default_arch; size=(2, 2, 4), x=(0, 100), y=(0, 100), z=(0, 1000),
+    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 1000),
                            topology=(Periodic, Periodic, Bounded))
 
     𝒬ᵀ = FT(1000)
@@ -1371,7 +1366,7 @@ end
     Oceananigans.defaults.FloatType = FT
     using Oceananigans.Models: BoundaryConditionOperation
 
-    grid = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 100), y=(0, 100), z=(0, 100),
+    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 100),
                            topology=(Bounded, Bounded, Bounded))
 
     Jᶿ = FT(0.5)
