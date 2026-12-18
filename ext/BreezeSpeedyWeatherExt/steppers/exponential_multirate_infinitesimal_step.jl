@@ -631,6 +631,9 @@ end
 
 const ExponentialMultirateModel = AtmosphereModel{<:SpectralDynamics, <:Any, <:Any, <:ExponentialMultirateInfinitesimalStep}
 
+# The multirate stepper carries its transported scalars on the spherical harmonics, as θ (`spectral_scalar_names`)
+projects_transported_scalars(::ExponentialMultirateModel) = true
+
 # Stage i of the step with the transforms of SpeedyTransforms, field by field: the gravity-wave
 # tendencies of the stage, the exact modal solve, the multirate recombination and its corrections, and
 # in the last stage the implicit part of the vertical advection. The batched transform has its own method.

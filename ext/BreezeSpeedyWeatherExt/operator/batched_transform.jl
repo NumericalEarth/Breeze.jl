@@ -93,6 +93,8 @@ mutable struct EndOfStepWorkspaces{FT, M2, M3}
     area_total :: M2
     level_mean_weighted :: M2
     level_mean_sums :: M2
+    scalar_mean_weighted :: M2
+    scalar_means :: M2
     area_sum :: FT                  # zero until first computed
     fixer_rows_before :: M3
     fixer_blocks_before :: M3
@@ -113,7 +115,7 @@ end
 function EndOfStepWorkspaces(like::AbstractMatrix{FT}) where FT
     m2() = similar(like, FT, 0, 0)
     m3() = similar(like, FT, 0, 0, 0)
-    return EndOfStepWorkspaces(m2(), m2(), m2(), m2(), m2(), m2(), m2(), m2(), m2(), zero(FT),
+    return EndOfStepWorkspaces(m2(), m2(), m2(), m2(), m2(), m2(), m2(), m2(), m2(), m2(), m2(), zero(FT),
                                m3(), m3(), m3(), m3(), m3(), m3(), m3(), m3(), m2(), m3(), m3(), m3(), m2(), m2())
 end
 
