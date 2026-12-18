@@ -1,5 +1,6 @@
 #####
-##### MPI worker script, launched on several ranks by `test/distributed/open_boundary_seams.jl`.
+##### MPI worker script, one of the cases that `all_cases.jl` runs in one process on several ranks
+##### (launched by `test/distributed/mpi_cases_x.jl` and `mpi_cases_xy.jl`). It also runs on its own.
 #####
 ##### Runs a cloudy, split-explicit `CompressibleDynamics` case with prescribed normal flow on every
 ##### lateral side on a `Distributed` grid, and compares the reconstructed global solution with the
@@ -18,30 +19,17 @@
 ##### Uses one GPU per rank when CUDA is functional and there are at least as many devices as ranks.
 #####
 
+isdefined(Main, :DistributedTestSetup) || include(joinpath(@__DIR__, "common.jl"))
+
+module OpenBoundarySeams
+
+using ..DistributedTestSetup
 using MPI
-MPI.Init()
 
 using Breeze
 using Oceananigans
-using Oceananigans.DistributedComputations: Distributed, Partition, reconstruct_global_field
-using CUDA: CUDA
+using Oceananigans.DistributedComputations: Distributed, reconstruct_global_field
 using Test
-
-const comm = MPI.COMM_WORLD
-const rank = MPI.Comm_rank(comm)
-const nranks = MPI.Comm_size(comm)
-
-const use_gpu = CUDA.functional() && length(CUDA.devices()) >= nranks
-const child_architecture = use_gpu ? GPU() : CPU()
-
-const partition_name = isempty(ARGS) ? "xy" : ARGS[1]
-
-function partition_for(name, nranks)
-    name == "x"  && return Partition(nranks, 1)
-    name == "y"  && return Partition(1, nranks)
-    name == "xy" && return Partition(2, nranks ÷ 2)
-    error("Unknown partition $(repr(name))")
-end
 
 function open_boundary_simulation(arch; stop_iteration=1)
     Nx, Ny, Nz = 16, 16, 8
@@ -76,7 +64,7 @@ function open_boundary_simulation(arch; stop_iteration=1)
 end
 
 @testset "Open-boundary seams on Distributed($(partition_name)) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
-    arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
+    arch = distributed_architecture()
     model = open_boundary_simulation(arch)
     @test model.clock.iteration == 1
 
@@ -99,3 +87,5 @@ end
 
 MPI.Barrier(comm)
 rank == 0 && println("DISTRIBUTED_OPEN_BOUNDARY_SEAMS_OK")
+
+end # module
