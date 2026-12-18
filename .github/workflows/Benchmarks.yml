@@ -177,7 +177,7 @@ jobs:
         run: |
           df -hT
       - name: Instantiate benchmarking environment
-        shell: julia ${{ matrix.julia_flags }} --color=yes --project {0}
+        shell: julia --color=yes --project {0}
         run: |
           using Pkg
           Pkg.instantiate()
