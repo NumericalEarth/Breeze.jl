@@ -68,4 +68,24 @@ end
 
 serial = collect(filter(startswith("distributed/"), keys(testsuite)))
 
+# On the macOS runners of CI each of these tests reaches a resident memory of about 2.2 GiB or more,
+# so two of them at once exceed the available memory and slow down everything that runs meanwhile.
+# They run one at a time, before the other tests.
+if Sys.isapple() && get(ENV, "GITHUB_ACTIONS", "false") == "true"
+    memory_heavy_tests = [
+        "acoustic_substepping_components",
+        "acoustic_substepping_open_boundaries",
+        "acoustic_substepping_stability",
+        "forcing_and_boundary_conditions",
+        "multi_region_atmosphere_model",
+        "multirate_infinitesimal_step",
+        "numerical_radiation",
+        "post_loop_scalar_tendencies",
+        "terrain_following_latlon",
+        "terrain_following_split_explicit",
+        "yin_yang",
+    ]
+    append!(serial, filter(in(keys(testsuite)), memory_heavy_tests))
+end
+
 runtests(Breeze, args; testsuite, serial)
