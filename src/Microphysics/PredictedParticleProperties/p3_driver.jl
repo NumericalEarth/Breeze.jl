@@ -23,7 +23,8 @@ AM.microphysics_model_update!(::P3, model) = nothing
 ##### Hallett-Mossop rime splintering is switched off over a warm surface
 ##### (`maximum_splintering_surface_temperature`); that shutoff is the only part of the
 ##### scheme that needs a column-bottom value rather than a local one, so the bottom-most
-##### active temperature of each column is gathered once per stage into `μ.surface_temperature`.
+##### active temperature of each column is gathered into `μ.surface_temperature` with the
+##### temperature in `update_state!`, which precedes every stage's tendencies.
 #####
 
 @kernel function _p3_surface_temperature_kernel!(surface_temperature, temperature_field)
@@ -517,8 +518,10 @@ end
 # Rime mass and volume are properties of the ice, not separate reservoirs: they lose in
 # proportion to the ice that melts or sublimates, at the rime fraction and density of the
 # state the rates were evaluated at. The stage-start state can hold less rime than that,
-# so their loss is bounded by what the coming stage leaves of each. No mass is exchanged
-# with another species by this bound.
+# so their loss is bounded by what the coming stage leaves of each. A stage-start state with a
+# larger rime fraction loses too little rime instead, so the rime mass is also bounded by the
+# dry ice the stage leaves.
+# No mass is exchanged with another species by these bounds.
 
 struct P3RimeLimits{FT}
     mass :: FT    # tendency added to the rime mass tendency so it removes no more than there is
@@ -542,9 +545,30 @@ The tendency to add to the process tendency `Gᵖ` so that it removes no more th
     return ifelse(known_interval, limited - Gᵖ, zero(Gᵖ))
 end
 
-@inline p3_rime_limits(i, j, k, G, stage, result) =
-    P3RimeLimits(nonnegative_tendency_limit(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ), result.tendency_ρqᶠ),
-                 nonnegative_tendency_limit(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ), result.tendency_ρbᶠ))
+# Rime is part of the dry ice. Its loss follows the rime fraction of the state the rates were
+# evaluated at, which can be smaller than that of the state the stage starts from, so the stage
+# can leave more rime than dry ice. The excess is removed from the rime mass, and the rime volume
+# loses the same fraction, so the rime density is kept.
+@inline function p3_rime_limits(i, j, k, G, stage, result)
+    mass = nonnegative_tendency_limit(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ), result.tendency_ρqᶠ)
+    volume = nonnegative_tendency_limit(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ), result.tendency_ρbᶠ)
+
+    known = AM.stage_interval_is_known(stage)
+    Δt_safe = ifelse(known, stage.Δt, one(stage.Δt))
+    ice_left = max(0, AM.stage_remainder(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ)) + Δt_safe * result.tendency_ρqⁱ)
+    rime_left = max(0, AM.stage_remainder(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ)) + Δt_safe * (result.tendency_ρqᶠ + mass))
+    volume_left = max(0, AM.stage_remainder(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ)) + Δt_safe * (result.tendency_ρbᶠ + volume))
+
+    excess = max(0, rime_left - ice_left)
+    capped = known & (excess > 0)
+    # `excess ≤ rime_left`, so the fraction is at most one; the floor keeps it and its derivative
+    # finite where nothing is capped, rather than relying on the `ifelse` below.
+    removed_fraction = excess / max(rime_left, sqrt(floatmin(typeof(rime_left))))
+    mass_cap = ifelse(capped, -excess / Δt_safe, zero(mass))
+    volume_cap = ifelse(capped, -removed_fraction * volume_left / Δt_safe, zero(volume))
+
+    return P3RimeLimits(mass + mass_cap, volume + volume_cap)
+end
 
 #####
 ##### Implicit relaxation of the numbers into their size bounds
@@ -709,14 +733,17 @@ end
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, DiagnosticVaporExcess}) where FT = (;)
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, PrognosticVaporExcess}) where FT = (; G.ρδqᵛ⁺ˡ)
 
+# The surface temperature is auxiliary state, refreshed by `update_state!` with the temperature,
+# so that the tendencies and diagnostics read after a `set!` see the current column.
+AM.update_microphysical_column_auxiliaries!(p3::P3, model) =
+    compute_p3_surface_temperature!(model.microphysical_fields.surface_temperature, model.temperature, model.grid)
+
 function AM.compute_microphysical_tendencies!(p3::P3, model)
     grid = model.grid
     arch = grid.architecture
     μ = model.microphysical_fields
 
     ρ_field = AM.total_density(model.dynamics)
-
-    compute_p3_surface_temperature!(μ.surface_temperature, model.temperature, grid)
 
     stage = AM.StageStart(model, fields -> p3_tendency_fields(fields, p3))
 

@@ -246,8 +246,8 @@ The P3 scheme requires the following fields on `grid`:
   allocated alongside its own prognostic
 
 **Surface temperature** (`surface_temperature`): one value per column for
-Hallett–Mossop splintering, refreshed by `compute_p3_surface_temperature!` before
-each stage's microphysical tendencies.
+Hallett–Mossop splintering, refreshed by `compute_p3_surface_temperature!` whenever
+`update_state!` computes the temperature, which precedes each stage's microphysical tendencies.
 
 **Sedimentation velocities** (`wᶜˡ`, `wⁿᶜˡ`, `wʳ`, `wⁿʳ`, `wⁱ`, `wⁿⁱ`):
 z-Face fields, because the scalar flux divergence consumes them as advecting velocities at

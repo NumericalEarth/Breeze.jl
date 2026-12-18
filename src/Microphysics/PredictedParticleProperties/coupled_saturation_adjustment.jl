@@ -338,6 +338,8 @@ cloud/precipitation fraction framework is handled separately.
     raw_ice_growth = growth_share(dry_ice_relaxation, ξⁱ, total_driver, total_relaxation,
                                   vapor_excess, transient_response) +
                      (qᵛ⁺ˡ - qᵛ⁺ⁱ) * dry_ice_relaxation / ξⁱ
+    # Dry ice does not grow by deposition above freezing, where it melts; it can still sublimate.
+    raw_ice_growth = ifelse(T > parameters.freezing_temperature, min(raw_ice_growth, zero(FT)), raw_ice_growth)
     # Liquid-on-ice coating uses `ξˡ` (like cloud) since the surface condenses
     # vapor as liquid; no Bergeron contribution because the surface is already
     # at liquid saturation.
