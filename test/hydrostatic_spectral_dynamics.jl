@@ -2240,3 +2240,28 @@ end
         @test shared[name] == alone[name]
     end
 end
+
+# The two scalar switches of SISL are read once, when the stepper is built, and carried in its type; the shared update_state! skips the scalar
+# tendencies that a pure-trajectory, source-free SISL never reads (AtmosphereModels.uses_scalar_tendencies)
+@testset "SISL scalar mode is part of the stepper type" begin
+    SISLExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    σ = collect(σ_faces)
+    z = PressureLevelVerticalDiscretization(zero(σ), σ)
+    build() = AtmosphereModel(spectral_column_grid(CPU(), FT; truncation = 31, z);
+                              dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5),
+                              coriolis = nothing, advection = SISLExt.SemiLagrangian())
+    ts = build().timestepper
+    @test ts.scalar_mode isa SISLExt.SISLScalarMode{true, false}
+    @test Breeze.AtmosphereModels.uses_scalar_tendencies(ts) === false
+    @test SISLExt.check_scalar_mode(ts) === nothing
+    SISLExt.SISL_SCALAR_SOURCES[] = true
+    try
+        @test_throws ArgumentError SISLExt.check_scalar_mode(ts)          # flipped after construction: loud
+        ts_sources = build().timestepper                                    # flipped before construction: the new default
+        @test ts_sources.scalar_mode isa SISLExt.SISLScalarMode{true, true}
+        @test Breeze.AtmosphereModels.uses_scalar_tendencies(ts_sources) === true
+    finally
+        SISLExt.SISL_SCALAR_SOURCES[] = false
+    end
+    @test SISLExt.check_scalar_mode(ts) === nothing
+end

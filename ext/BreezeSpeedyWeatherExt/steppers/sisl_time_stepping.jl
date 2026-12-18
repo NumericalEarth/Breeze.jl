@@ -20,7 +20,14 @@
 #      implicit_dynamics_step! → update_state! → microphysics_model_update! → end_of_microphysics_update!
 #      (microphysics sequential, no stage microphysics: Q9)
 
-struct SemiLagrangianSemiImplicitStep{FT, U0, TG, TI, V, S, W, I, C} <: AbstractTimeStepper
+# Whether the water and tracers are carried as q = ρq/ρ along the trajectory with no source term (`pure`) and whether the stage
+# sources of the 1M scheme are added to them (`sources`): the two switches SISL_SCALAR_PURE_TRAJECTORY and SISL_SCALAR_SOURCES, read ONCE
+# when the stepper is built and carried in its type, so that the shared code can dispatch on them (`uses_scalar_tendencies`).
+struct SISLScalarMode{Pure, Sources} end
+scalar_pure(::SISLScalarMode{P}) where P = P
+scalar_sources(::SISLScalarMode{P, S}) where {P, S} = S
+
+struct SemiLagrangianSemiImplicitStep{FT, U0, TG, TI, V, S, W, I, C, M <: SISLScalarMode} <: AbstractTimeStepper
     U⁰ :: U0                        # state at time n (as MIS: from an inner SSPRungeKutta3)
     Gⁿ :: TG                        # tendencies without transport (transport/semilagrangian_transport.jl)
     implicit_solver :: TI
@@ -36,6 +43,7 @@ struct SemiLagrangianSemiImplicitStep{FT, U0, TG, TI, V, S, W, I, C} <: Abstract
     nesc_top_levels :: Int                 # no SETTLS extrapolation in the top k levels, ½ blend at k + 1 (`default_nesc_top_levels`)
     cache :: C                             # SISLCache: SISL's per-model state and caches (no module globals: ensembles,
                                            # several models per process)
+    scalar_mode :: M                       # SISLScalarMode{pure, sources}: the values of the two Refs at construction
 end
 
 # SISL's per-model state (hsd: concretely typed, built with the stepper): only SISL-specific state, no transform scratch (D89).
@@ -58,7 +66,8 @@ Base.summary(::SemiLagrangianSemiImplicitStep) = "SemiLagrangianSemiImplicitStep
 
 function SemiLagrangianSemiImplicitStep(grid, prognostic_fields; off_centring = 0, reference_temperature = nothing,
                                         departure_iterations = 2, interpolation = SISL_DEFAULT_INTERPOLATION[],
-                                        nesc_top_pressure = NESC_TOP_PRESSURE, nesc_top_levels = nothing, kwargs...)
+                                        nesc_top_pressure = NESC_TOP_PRESSURE, nesc_top_levels = nothing,
+                                        scalar_mode = SISLScalarMode{SISL_SCALAR_PURE_TRAJECTORY[], SISL_SCALAR_SOURCES[]}(), kwargs...)
     off_centring = haskey(ENV, "SISL_EPS") ? parse(Float64, ENV["SISL_EPS"]) : off_centring   # test switch (gate-3 lid check)
     # decision 60 (lead 2026-12-12, D29 σ-first): T_r 375 K on σ grids; PLVD keeps 400 K until its restart gap is closed
     # IFS SI (default): IFS's isothermal 300 K (CY48R1 Part III). The θ-based operator needs T_r ≥ 375 (σ) / 400 (PLVD) to stay
@@ -74,8 +83,19 @@ function SemiLagrangianSemiImplicitStep(grid, prognostic_fields; off_centring = 
     return SemiLagrangianSemiImplicitStep(ssp.U⁰, ssp.Gⁿ, ssp.implicit_solver, convert(FT, (1 + off_centring) / 2), convert(FT, reference_temperature),
                                           departure_iterations, interpolation, previous_state,
                                           previous_tendencies, Ref{Any}(nothing), Ref{Any}(nothing), Ref(true),
-                                          nesc_top_levels, sisl_cache(parent(first(previous_state)), FT))
+                                          nesc_top_levels, sisl_cache(parent(first(previous_state)), FT), scalar_mode)
 end
+
+# The two Refs are construction-time defaults of `scalar_mode`: flipping one afterwards used to change a running model, and now is an error
+function check_scalar_mode(ts::SemiLagrangianSemiImplicitStep)
+    m = ts.scalar_mode
+    (SISL_SCALAR_PURE_TRAJECTORY[] == scalar_pure(m) && SISL_SCALAR_SOURCES[] == scalar_sources(m)) && return nothing
+    throw(ArgumentError("SISL_SCALAR_PURE_TRAJECTORY / SISL_SCALAR_SOURCES changed after the stepper was built (it carries " *
+                        "$(typeof(m)) in its type): set them before building the model, or pass scalar_mode = SISLScalarMode{pure, sources}()"))
+end
+
+# Under pure trajectories without sources SISL never reads the scalar tendencies of update_state! (ρqᵉ, ρqʳ, ρqˢⁿ, ρe): the shared code skips them
+AtmosphereModels.uses_scalar_tendencies(::SemiLagrangianSemiImplicitStep{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, SISLScalarMode{true, false}}) = false
 
 OceananigansTimeSteppers.TimeStepper(::Val{:SemiLagrangianSemiImplicitStep}, grid, prognostic_fields; dynamics = nothing, kwargs...) =
     SemiLagrangianSemiImplicitStep(grid, prognostic_fields; dynamics, kwargs...)
@@ -1294,6 +1314,7 @@ end
 
 function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; callbacks = [])
     _SL_LID_ACTIVE[] = sl_lid_active(SL_LID_EXTRAP[], model.grid)
+    check_scalar_mode(model.timestepper)
     sisl_mark!(model, "")
     maybe_prepare_first_time_step!(model, Δt, callbacks)
     ts = model.timestepper
@@ -1400,7 +1421,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
         end
     end
     names = (ρχ_name, scalar_names...)
-    pure = SISL_SCALAR_PURE_TRAJECTORY[] ? Tuple(n for n in scalar_names) : ()
+    pure = scalar_pure(ts.scalar_mode) ? Tuple(n for n in scalar_names) : ()
     # water and tracers: q = ρq/ρ carried along the trajectory, no N (hsd); per unit mass. One launch for all of them.
     sisl_divide_into!(Tuple(parent(prognostic[n]) for n in pure), Tuple(parent(xⁿ[n]) for n in pure), parent(ρ))
     for name in names
@@ -1469,9 +1490,9 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     r = SISL_RESCALE_DENSITY[] ? interior(prognostic.pˢ) ./ interior(xⁿ.pˢ) : 1   # density form: the mass term is in G and L (not rescaled)
     for name in names
         SISL_TEMPERATURE_FORM[] && name === ρχ_name && continue
-        if SISL_SCALAR_PURE_TRAJECTORY[] && name !== ρχ_name
+        if scalar_pure(ts.scalar_mode) && name !== ρχ_name
             interior(prognostic[name]) .= interior(prognostic[name]) .* density_interior(ρ, model.grid) .* r
-            if SISL_SCALAR_SOURCES[]
+            if scalar_sources(ts.scalar_mode)
                 interior(prognostic[name]) .+= convert(FT, Δt) .* interior(Gⁿ[name])
                 # forward Δt G of the stiff 1M sources overshoots below 0 at Δt 2400 (gate 3 blew up at rain onset): clip, the
                 # common-factor water fixer then restores the step's total
