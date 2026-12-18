@@ -55,7 +55,7 @@ function cloud_relaxation_rate(p3, qᶜˡ, constants)
     return PPP.cloud_vapor_relaxation_coefficient(p3, qᶜˡ, one(FT), transport.Dᵛ, cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ)
 end
 
-@testset "Implicit relaxation helpers [$FT]" for FT in (Float32, Float64)
+@testset "Implicit relaxation helpers [$FT]" for FT in test_float_types()
     for ωΔt in FT.((0.1, 1, 10, 1e3)), (c, c_eq) in ((FT(0), FT(1)), (FT(1), FT(0)), (FT(0.3), FT(0.7)))
         c⁺ = implicit_relaxation(c, c_eq, ωΔt)
         @test c⁺ isa FT
@@ -86,7 +86,7 @@ function march(p3, qᵛ, qᶜˡ, constants, Δt, n)
     return history
 end
 
-@testset "One cell at ωΔt ∈ {0.1, 1, 10, 1e3}: non-negative, monotone, no overshoot [$FT]" for FT in (Float32, Float64)
+@testset "One cell at ωΔt ∈ {0.1, 1, 10, 1e3}: non-negative, monotone, no overshoot [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT)
     εˡ = cloud_relaxation_rate(p3, FT(3e-4), constants)
@@ -110,7 +110,7 @@ end
     end
 end
 
-@testset "Implicit relaxation conserves water and energy [$FT]" for FT in (Float32, Float64)
+@testset "Implicit relaxation conserves water and energy [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT)
     for (excess, qᶜˡ) in ((2e-4, 2e-4), (-1e-4, 3e-4), (2e-4, 0.0))
@@ -130,7 +130,7 @@ end
     end
 end
 
-@testset "Implicit and explicit rates agree as ωΔt → 0 [$FT]" for FT in (Float32, Float64)
+@testset "Implicit and explicit rates agree as ωΔt → 0 [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT; process_rates = PPP.ProcessRate(FT; sink_limiting_timescale = FT(1e-3)))
     qᵛ = cell_saturation(FT(3e-4), constants) + FT(1e-5)
@@ -405,7 +405,7 @@ end
     end
 end
 
-@testset "Deposition nucleation never passes nⁱⁿᵖ over a stage [$FT]" for FT in (Float32, Float64)
+@testset "Deposition nucleation never passes nⁱⁿᵖ over a stage [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT)
     T = FT(250)

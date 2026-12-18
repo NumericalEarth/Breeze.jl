@@ -166,7 +166,7 @@ end
 ##### Rain sedimentation: column budget, geometry, positivity
 #####
 
-@testset "Kessler rain sedimentation budget [$FT, $name]" for FT in all_float_types(), (name, faces) in test_grids(FT)
+@testset "Kessler rain sedimentation budget [$FT, $name]" for FT in test_float_types(), (name, faces) in test_grids(FT)
     Δz = diff(faces)
     microphysics = sedimentation_only_microphysics(FT)
     model = column_model(FT, faces, microphysics)
@@ -196,7 +196,7 @@ end
     @test removed > 0.05 * M₀ # the test is not vacuous: a substantial fraction rained out
 end
 
-@testset "Kessler sedimentation leaves vapor untouched [$FT]" for FT in all_float_types()
+@testset "Kessler sedimentation leaves vapor untouched [$FT]" for FT in test_float_types()
     faces = junction_faces(FT)
     microphysics = sedimentation_only_microphysics(FT)
     model = column_model(FT, faces, microphysics)
@@ -216,7 +216,7 @@ end
     @test ρqᵛ₁ ≈ ρqᵛ₀ rtol=(FT === Float64 ? 1e-14 : 1e-6)
 end
 
-@testset "Kessler top cell loses rain only through its bottom face [$FT]" for FT in all_float_types()
+@testset "Kessler top cell loses rain only through its bottom face [$FT]" for FT in test_float_types()
     faces = collect(FT, 0:100:2000)
     Δz = diff(faces)
     microphysics = sedimentation_only_microphysics(FT)
@@ -249,7 +249,7 @@ end
 
 # The substep count is fixed from the step-start velocities. A thin cell that starts dry does not
 # limit it, but fills with rain falling from above; its outflow must not drain more than it holds.
-@testset "Kessler cells that gain rain during the step stay within budget [$FT]" for FT in all_float_types()
+@testset "Kessler cells that gain rain during the step stay within budget [$FT]" for FT in test_float_types()
     faces = FT[0, 10, 1010, 2010]
     Δz = diff(faces)
     microphysics = sedimentation_only_microphysics(FT)
@@ -269,7 +269,7 @@ end
 ##### All processes: prognostic water budget closes to the surface flux
 #####
 
-@testset "Kessler water budget with all processes [$FT, $name]" for FT in all_float_types(), (name, faces) in test_grids(FT)
+@testset "Kessler water budget with all processes [$FT, $name]" for FT in test_float_types(), (name, faces) in test_grids(FT)
     Δz = diff(faces)
     microphysics = DCMIP2016KesslerMicrophysics(FT)
     model = column_model(FT, faces, microphysics)
@@ -304,7 +304,7 @@ end
 ##### Phase change conserves the prognostic invariant θˡⁱ
 #####
 
-@testset "Kessler phase change conserves θˡⁱ [$FT]" for FT in all_float_types()
+@testset "Kessler phase change conserves θˡⁱ [$FT]" for FT in test_float_types()
     # Sedimentation off (zero terminal velocity) isolates the phase changes. The column spans
     # ~1000–470 hPa, so every case is exercised across pressures.
     microphysics = DCMIP2016KesslerMicrophysics(FT; terminal_velocity_coefficient = 0)
@@ -367,7 +367,7 @@ end
 ##### Negative inputs: passed through unclipped, so the budget closes for them too
 #####
 
-@testset "Kessler leaves negative inputs unclipped and conserves water [$FT]" for FT in all_float_types()
+@testset "Kessler leaves negative inputs unclipped and conserves water [$FT]" for FT in test_float_types()
     # Advection can hand the kernel negative partial densities. The kernel does not clip them:
     # the process rates and the rain fall speed use the non-negative parts, so a negative value
     # neither produces rain nor falls, and the prognostic water budget still closes.

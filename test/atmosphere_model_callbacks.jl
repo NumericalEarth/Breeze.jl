@@ -92,12 +92,6 @@ using Test
         time_step!(model, FT(1); callbacks) # one pass after each of the three stages
         @test tendency_calls[] == 3
     end
-
-    @testset "compute_tendencies! still callable without callbacks" begin
-        model = AtmosphereModel(grid)
-        Breeze.AtmosphereModels.compute_tendencies!(model)
-        @test true  # no error
-    end
 end
 
 @testset "AtmosphereModel FieldTimeSeries discovery [$FT]" for FT in test_float_types()

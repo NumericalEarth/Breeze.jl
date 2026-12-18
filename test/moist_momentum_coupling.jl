@@ -117,32 +117,6 @@ end
     Oceananigans.defaults.FloatType = old_FT
 end
 
-@testset "Moist split-explicit bubble runs with weighted forces [$FT]" for FT in test_float_types()
-    old_FT = Oceananigans.defaults.FloatType
-    Oceananigans.defaults.FloatType = FT
-
-    # End-to-end: the slow assembly, horizontal step, and tridiagonal matrix/RHS pair must stay
-    # consistent or the vertical solve diverges. Dry runs cannot see this.
-    grid = RectilinearGrid(default_arch; size=(16, 16), halo=(5, 5),
-                           x=(0, 8000), z=(0, 8000),
-                           topology=(Periodic, Flat, Bounded))
-
-    td = SplitExplicitTimeDiscretization(substeps=6)
-    dynamics = CompressibleDynamics(td; reference_potential_temperature=300)
-    model = AtmosphereModel(grid; advection=WENO(), dynamics)
-
-    ref = model.dynamics.reference_state
-    θᵢ(x, z) = 300 + 2 * max(0, 1 - sqrt((x - 4000)^2 + (z - 3000)^2) / 2000)
-    set!(model; θ=θᵢ, qᵗ=0.02, ρ=ref.density)
-
-    for _ in 1:5
-        time_step!(model, 3)
-    end
-
-    w = Array(interior(model.velocities.w))
-    @test !any(isnan, w)
-    @test !any(isnan, parent(model.dynamics.dry_density))
-    @test maximum(abs, w) < 10  # a 2 K bubble cannot produce anything like this in 15 s
-
-    Oceananigans.defaults.FloatType = old_FT
-end
+# A moist bubble under the split-explicit core, which needs the slow assembly, the horizontal step
+# and the tridiagonal pair to be consistent, is run in "Post-loop scalar tendencies keep a uniform
+# mass fraction uniform" of `post_loop_scalar_tendencies.jl`.
