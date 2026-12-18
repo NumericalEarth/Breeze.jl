@@ -972,10 +972,28 @@ end
         μ₂ = cl.μ₂[i, j, k]
         σ₁ = cl.σ₁[i, j, k]
         σ₂ = cl.σ₂[i, j, k]
+        q = component_water_cap(cl.qᵗ₁[i, j, k], cl.qᵗ₂[i, j, k])
     end
-    return (saturated_share_of_segment(μ₁, μ₂, σ₁) + saturated_share_of_segment(μ₁, μ₂, σ₂)) / 2
+    return (saturated_share_of_segment(μ₁, μ₂, σ₁, q) + saturated_share_of_segment(μ₁, μ₂, σ₂, q)) / 2
 end
 
+# The water that caps the excess of the segment between two components: their mean water. The excess of a parcel is
+# at most its water (qᵛ⁺ ≥ 0), so the condensate is the excess clamped to [0, q]: none without water (2026-12-18)
+@inline component_water_cap(qᵗ₁, qᵗ₂) = max((qᵗ₁ + qᵗ₂) / 2, zero(qᵗ₁))
+
+# The mean of the derivative of the capped condensate, Φ(μ / σ) - Φ((μ - q) / σ) ∈ [0, 1], between the two means
+@inline function saturated_share_of_segment(μ₁, μ₂, σ, q)
+    FT = typeof(μ₁)
+    Δμ = μ₁ - μ₂
+    resolved = abs(Δμ) > sqrt(eps(FT)) * (abs(μ₁) + abs(μ₂) + σ)
+    G₁ = component_saturated_excess(μ₁, σ) - component_saturated_excess(μ₁ - q, σ)
+    G₂ = component_saturated_excess(μ₂, σ) - component_saturated_excess(μ₂ - q, σ)
+    secant = (G₁ - G₂) / ifelse(resolved, Δμ, one(FT))
+    μ̄ = (μ₁ + μ₂) / 2
+    return ifelse(resolved, secant, component_saturated_fraction(μ̄, σ) - component_saturated_fraction(μ̄ - q, σ))
+end
+
+# Without a cap (the share of an excess unbounded above)
 @inline function saturated_share_of_segment(μ₁, μ₂, σ)
     FT = typeof(μ₁)
     Δμ = μ₁ - μ₂

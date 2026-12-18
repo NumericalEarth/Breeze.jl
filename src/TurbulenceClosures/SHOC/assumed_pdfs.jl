@@ -107,12 +107,16 @@ end
     resolved = σₛ > sqrt(floatmin(FT)) * 100
     σₛ₊ = ifelse(resolved, σₛ, one(FT))
 
-    wide_fraction = convert(FT, 0.5) * (1 + erf(s / (sqrt2 * σₛ₊)))
-    ŝ = s / σₛ₊
-    wide_condensate = ifelse(wide_fraction != 0, s * wide_fraction + (σₛ₊ / sqrt2pi) * exp(convert(FT, -0.5) * (ŝ * ŝ)), zero(FT))
+    # The potential liquid of a parcel is at most its water, s = qᵗ - qᵛ⁺ ≤ qᵗ (qᵛ⁺ ≥ 0): the condensate of the component
+    # is the mean of s clamped to [0, qᵗ], and its saturated fraction the probability of 0 < s < qᵗ. Both vanish with
+    # the water (a dry component has no saturated part however wide its temperature spread), and the cap is below
+    # round-off wherever qᵗ is many widths above s (2026-12-18, the dry-CBL aᶜ of §24)
+    q₊ = max(qᵗ, zero(FT))
+    wide_fraction = convert(FT, 0.5) * (erf(s / (sqrt2 * σₛ₊)) - erf((s - q₊) / (sqrt2 * σₛ₊)))
+    wide_condensate = ifelse(wide_fraction != 0, capped_gaussian_excess(s, σₛ₊, q₊), zero(FT))
 
-    narrow_fraction = ifelse(s > 0, one(FT), zero(FT))
-    narrow_condensate = ifelse(s > 0, s, zero(FT))
+    narrow_fraction = ifelse((s > 0) & (s < q₊), one(FT), zero(FT))
+    narrow_condensate = clamp(s, zero(FT), q₊)
 
     aᶜ = ifelse(resolved, wide_fraction, narrow_fraction)
     qᶜ = ifelse(resolved, wide_condensate, narrow_condensate)
@@ -122,6 +126,18 @@ end
     qᶜ = ifelse(empty, zero(FT), qᶜ)
 
     return s, σₛ, qᶜ, aᶜ
+end
+
+# The mean of a Gaussian (mean s, width σ) clamped to [0, q]: E[s⁺] - E[(s - q)⁺]
+@inline function capped_gaussian_excess(s, σ, q)
+    FT = typeof(s)
+    sqrt2 = sqrt(convert(FT, 2))
+    sqrt2pi = sqrt(2 * convert(FT, 3.14159265358979323))
+    ŝ = s / σ
+    ŝq = (s - q) / σ
+    E₀ = s * (convert(FT, 0.5) * (1 + erf(ŝ / sqrt2))) + (σ / sqrt2pi) * exp(convert(FT, -0.5) * (ŝ * ŝ))
+    Eq = (s - q) * (convert(FT, 0.5) * (1 + erf(ŝq / sqrt2))) + (σ / sqrt2pi) * exp(convert(FT, -0.5) * (ŝq * ŝq))
+    return max(E₀ - Eq, zero(FT))
 end
 
 @inline function bounded_condensate(qᶜ, qᵗ)
@@ -199,7 +215,7 @@ end
     s₁, σₛ₁, qᶜ₁, aᶜ₁ = component_condensate(qᵗ₁, qᵛ⁺₁, β₁, cᵖᵐℒ⁻¹₁, ∂Tˡ∂θ₁, θˡⁱ′²₁, qᵗ′²₁, σθ₁, σq₁, r)
     s₂, σₛ₂, qᶜ₂, aᶜ₂ = component_condensate(qᵗ₂, qᵛ⁺₂, β₂, cᵖᵐℒ⁻¹₂, ∂Tˡ∂θ₂, θˡⁱ′²₂, qᵗ′²₂, σθ₂, σq₂, r)
 
-    return (; s₁, s₂, σₛ₁, σₛ₂, qᶜ₁, qᶜ₂, aᶜ₁, aᶜ₂)
+    return (; s₁, s₂, σₛ₁, σₛ₂, qᶜ₁, qᶜ₂, aᶜ₁, aᶜ₂, qᵗ₁, qᵗ₂)
 end
 
 @inline function mixture_statistics(thermodynamics, p, θˡⁱ, w, qᵗ, c, e)
@@ -250,7 +266,7 @@ end
                                         moments_below, moments_above)
     c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
     e = component_potential_liquid(thermodynamics, p, c)
-    return (component_vapor_excess(thermodynamics, p, c)..., e.s₁, e.s₂, e.σₛ₁, e.σₛ₂)
+    return (component_vapor_excess(thermodynamics, p, c)..., e.s₁, e.s₂, e.σₛ₁, e.σₛ₂, e.qᵗ₁, e.qᵗ₂)
 end
 
 # The statistics of `assumed_pdf` and the components of `component_vapor_excess`, from one evaluation of the components
@@ -259,7 +275,7 @@ end
     c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
     e = component_potential_liquid(thermodynamics, p, c)
     statistics = mixture_statistics(thermodynamics, p, θˡⁱ, w, qᵗ, c, e)
-    return statistics, (component_vapor_excess(thermodynamics, p, c)..., e.s₁, e.s₂, e.σₛ₁, e.σₛ₂)
+    return statistics, (component_vapor_excess(thermodynamics, p, c)..., e.s₁, e.s₂, e.σₛ₁, e.σₛ₂, e.qᵗ₁, e.qᵗ₂)
 end
 
 @inline function component_excess_correlation(qᵗ′², θˡⁱ′², σθ, σq, r, aˡ, aⁱ, σ, σⁱ)

@@ -770,11 +770,14 @@ distribution_component_fields(grid) = (a₁ = CenterField(grid), μ₁ = CenterF
                                        σⁱ₁ = CenterField(grid), σⁱ₂ = CenterField(grid),
                                        𝕏ⁱ₁ = CenterField(grid), 𝕏ⁱ₂ = CenterField(grid),
                                        s₁ = CenterField(grid), s₂ = CenterField(grid),
-                                       σₛ₁ = CenterField(grid), σₛ₂ = CenterField(grid))
+                                       σₛ₁ = CenterField(grid), σₛ₂ = CenterField(grid),
+                                       qᵗ₁ = CenterField(grid), qᵗ₂ = CenterField(grid))
 
 @inline function store_distribution_components!(components, i, j, k,
-                                                (a, μ₁, μ₂, σ₁, σ₂, μⁱ₁, μⁱ₂, σⁱ₁, σⁱ₂, r₁, r₂, s₁, s₂, σₛ₁, σₛ₂))
+                                                (a, μ₁, μ₂, σ₁, σ₂, μⁱ₁, μⁱ₂, σⁱ₁, σⁱ₂, r₁, r₂, s₁, s₂, σₛ₁, σₛ₂, qᵗ₁, qᵗ₂))
     @inbounds begin
+        components.qᵗ₁[i, j, k] = qᵗ₁
+        components.qᵗ₂[i, j, k] = qᵗ₂
         components.s₁[i, j, k] = s₁
         components.s₂[i, j, k] = s₂
         components.σₛ₁[i, j, k] = σₛ₁
