@@ -58,6 +58,7 @@ export
     phase_relaxation_rate,
     phase_relaxation_rates,
     instantaneous_phase_relaxation,
+    total_water_saturation_excess,
 
     # Microphysics interface
     AbstractMicrophysicalState,

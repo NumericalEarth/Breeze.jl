@@ -1866,3 +1866,19 @@ based on cloud properties.
 """
 @inline cloud_ice_effective_radius(i, j, k, grid, effective_radius_model::ConstantRadiusParticles, args...) =
     effective_radius_model.radius
+
+#####
+##### The saturation excess of the water that exchanges phase quickly
+#####
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the saturation excess over liquid of the cell's water that exchanges phase quickly, in units of vapor:
+``s̄ = qᵛ - qᵛ⁺ + ξ qᶜ``, with ``qᶜ`` the condensate that relaxes toward saturation (P3's cloud liquid, the condensate of a
+saturation adjustment), ``qᵛ⁺`` the saturation specific humidity at the cell's temperature and ``ξ = 1 + (ℒ / cᵖ) ∂qᵛ⁺/∂T``
+the psychrometric factor, so that ``s̄ / ξ`` is the condensate the water holds at equilibrium (negative: its deficit).
+This is the excess about which P3 places its subgrid distribution; a saturation adjustment has ``qᵛ = qᵛ⁺`` in cloud and
+``s̄ = ξ qᶜ``. A microphysics scheme whose condensate departs from saturation in another way extends this method.
+"""
+@inline total_water_saturation_excess(microphysics, qᵛ, qᶜ, qᵛ⁺, ξ) = qᵛ - qᵛ⁺ + ξ * qᶜ

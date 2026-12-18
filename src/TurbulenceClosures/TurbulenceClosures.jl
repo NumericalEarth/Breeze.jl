@@ -278,6 +278,7 @@ include("SHOC/assumed_pdfs.jl")
 include("subgrid_distribution.jl")
 include("tke_transport.jl")
 include("applied_flux_energetics.jl")
+include("condensing_parcel_stratification.jl")
 include("SHOC/simplified_higher_order_closure.jl")
 
 end # module TurbulenceClosures
