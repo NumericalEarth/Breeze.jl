@@ -180,6 +180,7 @@ const TEST_GROUPS = Dict(
         "hydrostatic_moist_convex_stages",
         "hydrostatic_moist_turbulence",
         "hydrostatic_moist_walls_and_poles",
+        "hydrostatic_p3",
         "hydrostatic_pressure_gradient_reference",
         "hydrostatic_pressure_level_aiva",
         "hydrostatic_pressure_level_moist",
