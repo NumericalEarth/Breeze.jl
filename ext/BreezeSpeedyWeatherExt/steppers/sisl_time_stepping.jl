@@ -48,7 +48,7 @@ end
 
 # SISL's per-model state (hsd: concretely typed, built with the stepper): only SISL-specific state, no transform scratch (D89).
 # sllnps_N⁻ is SISL_SL_LNPS's N′ⁿ⁻¹ (checkpointed); sllnps, the lazily built constants of the SL ln pS term, is only touched
-# inside `_sllnps_cache`, which returns it across a function barrier.
+# inside `sllnps_cache`, which returns it across a function barrier.
 mutable struct SISLCache{V}
     sllnps_N⁻ :: Union{Nothing, V}
     sllnps :: Any
@@ -171,23 +171,23 @@ end
 
 # Breeze stores (N, 1, Nz) with k = 1 at the ground; the kernels take (N, Nz) with k = 1 at the top.
 # One kernel for any number of fields, and no reversed temporary (the broadcast of reverse(...) allocated one per field).
-@inline _pack_each!(q, i, k, Nz, t) = nothing
-@inline function _pack_each!(q, i, k, Nz, t, f, rest...)
+@inline pack_each!(q, i, k, Nz, t) = nothing
+@inline function pack_each!(q, i, k, Nz, t, f, rest...)
     @inbounds q[i, k, t] = f[i, 1, Nz + 1 - k]
-    _pack_each!(q, i, k, Nz, t + 1, rest...)
+    pack_each!(q, i, k, Nz, t + 1, rest...)
 end
-@inline _unpack_each!(q, i, k, Nz, t) = nothing
-@inline function _unpack_each!(q, i, k, Nz, t, f, rest...)
+@inline unpack_each!(q, i, k, Nz, t) = nothing
+@inline function unpack_each!(q, i, k, Nz, t, f, rest...)
     @inbounds f[i, 1, Nz + 1 - k] = q[i, k, t]
-    _unpack_each!(q, i, k, Nz, t + 1, rest...)
+    unpack_each!(q, i, k, Nz, t + 1, rest...)
 end
 @kernel function _pack_levels!(q, Nz, fs)
     i, k = @index(Global, NTuple)
-    _pack_each!(q, i, k, Nz, 1, fs...)
+    pack_each!(q, i, k, Nz, 1, fs...)
 end
 @kernel function _unpack_levels!(q, Nz, fs)
     i, k = @index(Global, NTuple)
-    _unpack_each!(q, i, k, Nz, 1, fs...)
+    unpack_each!(q, i, k, Nz, 1, fs...)
 end
 as3(a) = ndims(a) == 3 ? a : reshape(a, size(a, 1), size(a, 2), 1)
 function pack_levels!(dst, fields::Tuple)
@@ -253,16 +253,16 @@ const SISL_FALLOUT_ACCUMULATE = Ref(true)
 const SISL_SUBSTEP_ONE_UPDATE = Ref(false)   # perf test: the fallout on the state diagnosed before the sub-step's sources
 # Launch-count helpers of the split physics (one kernel per group of equal-length arrays, sisl_pair_update!): the element-wise
 # expressions are those of the broadcasts they replace, so the results are bitwise the same
-struct _AddScaled{T}; c::T; end
-@inline (o::_AddScaled)(d, s) = d + o.c * s           # d .+= c .* s
-@inline _zero_pair(d, s) = zero(d)                    # fill!(d, 0)
-struct _QuotientBy{T}; n::T; end
-@inline (o::_QuotientBy)(d, s) = s / o.n              # d .= s ./ n
+struct AddScaled{T}; c::T; end
+@inline (o::AddScaled)(d, s) = d + o.c * s           # d .+= c .* s
+@inline zero_pair(d, s) = zero(d)                    # fill!(d, 0)
+struct QuotientBy{T}; n::T; end
+@inline (o::QuotientBy)(d, s) = s / o.n              # d .= s ./ n
 function sisl_split_microphysics!(model, Δt, callbacks = [])
     G = model.timestepper.Gⁿ
     Gp = map(parent, values(G))
     saved = get!(() -> map(similar, Gp), sisl_store(model), :split_saved)   # reused every step, freed with the model
-    sisl_pair_update!(_second, saved, Gp)                      # saved ← G, one launch per shape
+    sisl_pair_update!(second_argument, saved, Gp)                      # saved ← G, one launch per shape
     FT = eltype(model.grid)
     nsub = max(1, ceil(Int, Δt / sisl_physics_dtmax(SISL_PHYSICS_DTMAX[], model.grid))); δt = Δt / nsub
     mode = STAGE_MICROPHYSICS[]; STAGE_MICROPHYSICS[] = :all
@@ -279,16 +279,16 @@ function sisl_split_microphysics!(model, Δt, callbacks = [])
     gp = map(parent, values(NamedTuple{keys(pf)}(G)))
     for n in 1:nsub
         n > 1 && update_state!(model, callbacks; compute_tendencies = false)
-        sisl_pair_update!(_zero_pair, Gp, Gp)                  # G ← 0
+        sisl_pair_update!(zero_pair, Gp, Gp)                  # G ← 0
         add_stage_microphysics!(model.microphysics, model)
-        sisl_pair_update!(_AddScaled(convert(FT, δt)), fp, gp) # f += δt G for every prognostic field but pˢ
+        sisl_pair_update!(AddScaled(convert(FT, δt)), fp, gp) # f += δt G for every prognostic field but pˢ
         SISL_SUBSTEP_ONE_UPDATE[] || update_state!(model, callbacks; compute_tendencies = false)
         sediment_stage_fallout!(model, δt)
         accumulate && sisl_pair_update!(+, acc, rp)            # acc += r
     end
-    accumulate && sisl_pair_update!(_QuotientBy(nsub), rp, acc)   # r ← acc / nsub
+    accumulate && sisl_pair_update!(QuotientBy(nsub), rp, acc)   # r ← acc / nsub
     STAGE_MICROPHYSICS[] = mode
-    sisl_pair_update!(_second, Gp, saved)                      # G ← saved
+    sisl_pair_update!(second_argument, Gp, saved)                      # G ← saved
     return nothing
 end
 const SISL_SETTLS_LIMITER = Ref(-1.0)   # IFS §3.2.4 pointwise vertical SETTLS limiter, β/2 ∈ [0, 1]; negative = off
@@ -338,8 +338,8 @@ log_surface(pˢ, p̄, pᵗ) = p̄ .* log.((pˢ .- pᵗ) ./ p̄)              # s
 # lowest-level trajectory, N′ = N + v̄·∇s′ (N without the advection of s′; the Eulerian orographic term is in it).
 const SISL_SL_LNPS = Ref(true)    # default since 2026-12-13 (target design; gates in slbench STATUS)
 const SISL_SL_LNPS_TBAR = Ref(288.0)
-const SISL_SL_LNPS_WIND = Ref(:bottom)   # the wind whose advection the residual removes (see _sllnps_residual)
-function _sllnps_cache(model, pᵗ)
+const SISL_SL_LNPS_WIND = Ref(:bottom)   # the wind whose advection the residual removes (see sllnps_residual)
+function sllnps_cache(model, pᵗ)
     c = model.timestepper.cache.sllnps; grid = model.grid
     c !== nothing && c.grid === grid && return c
     Nz = size(grid, 3); FT = eltype(grid); arch = grid.architecture
@@ -353,7 +353,7 @@ function _sllnps_cache(model, pᵗ)
     return c
 end
 # N′ = N + v̄·∇s′ for one time level (u, v fields; pˢ; N's pˢ slot), in s units
-function _sllnps_residual(Nps, u, v, pˢ, model, op, c, p̄, pᵗ, Tbar)
+function sllnps_residual(Nps, u, v, pˢ, model, op, c, p̄, pᵗ, Tbar)
     R = Breeze.Thermodynamics.dry_air_gas_constant(model.thermodynamic_constants)
     Φs = vec(surface(model.dynamics.surface_geopotential))
     s′ = log_surface(vec(surface(pˢ)), vec(p̄), pᵗ) .+ vec(p̄) .* Φs ./ (R * Tbar)
@@ -374,48 +374,45 @@ sisl_ones(b) = get!(() -> fill!(similar(b.pˢ), 1), b.scratch, :ones)
 # Recursively unrolled over the fields: foreach over a tuple of same-typed arrays is not unrolled on the device (dynamic tuple
 # indexing: 7-12x slower than separate kernels in the A100 microbenchmark scripts/fuse_bench.jl; this form runs at the
 # bandwidth bound).
-@inline _pairs!(op, i) = nothing
-@inline function _pairs!(op, i, d, s, rest...)
+@inline pairs_each!(op, i) = nothing
+@inline function pairs_each!(op, i, d, s, rest...)
     @inbounds d[i] = op(d[i], s[i])
-    _pairs!(op, i, rest...)
+    pairs_each!(op, i, rest...)
 end
-@inline _quots!(i, r) = nothing
-@inline function _quots!(i, r, d, s, rest...)
+@inline quotients_each!(i, r) = nothing
+@inline function quotients_each!(i, r, d, s, rest...)
     @inbounds d[i] = s[i] / r
-    _quots!(i, r, rest...)
+    quotients_each!(i, r, rest...)
 end
-@inline _diffs!(i) = nothing
-@inline function _diffs!(i, d, a, b, rest...)
+@inline differences_each!(i) = nothing
+@inline function differences_each!(i, d, a, b, rest...)
     @inbounds d[i] = a[i] - b[i]
-    _diffs!(i, rest...)
+    differences_each!(i, rest...)
 end
 @kernel function _pair_update!(op, args)
     i = @index(Global, Linear)
-    _pairs!(op, i, args...)
+    pairs_each!(op, i, args...)
 end
 @kernel function _divide_into!(ρ, args)
     i = @index(Global, Linear)
-    _quots!(i, @inbounds(ρ[i]), args...)
+    quotients_each!(i, @inbounds(ρ[i]), args...)
 end
 @kernel function _difference_into!(args)
     i = @index(Global, Linear)
-    _diffs!(i, args...)
+    differences_each!(i, args...)
 end
 # Type-stable interleaving of the argument tuples of the batched kernels (the arguments are concrete tuples of arrays, so the
 # kernel launch below is resolved at compile time: no argument tuple is built at run time, no dynamic dispatch)
-@inline _il2(::Tuple{}, ::Tuple{}) = ()
-@inline _il2(a, b) = (first(a), first(b), _il2(Base.tail(a), Base.tail(b))...)
-@inline _il3(::Tuple{}, ::Tuple{}, ::Tuple{}) = ()
-@inline _il3(a, b, c) = (first(a), first(b), first(c), _il3(Base.tail(a), Base.tail(b), Base.tail(c))...)
-@inline _il5(::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}) = ()
-@inline _il5(a, b, c, d, e) = (first(a), first(b), first(c), first(d), first(e), _il5(Base.tail(a), Base.tail(b), Base.tail(c), Base.tail(d), Base.tail(e))...)
-_interleave(a, b) = _il2(a, b)
-_interleave3(a, b, c) = _il3(a, b, c)
-_interleave5(a, b, c, d, e) = _il5(a, b, c, d, e)
-_second(a, b) = b
+@inline interleave2(::Tuple{}, ::Tuple{}) = ()
+@inline interleave2(a, b) = (first(a), first(b), interleave2(Base.tail(a), Base.tail(b))...)
+@inline interleave3(::Tuple{}, ::Tuple{}, ::Tuple{}) = ()
+@inline interleave3(a, b, c) = (first(a), first(b), first(c), interleave3(Base.tail(a), Base.tail(b), Base.tail(c))...)
+@inline interleave5(::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}) = ()
+@inline interleave5(a, b, c, d, e) = (first(a), first(b), first(c), first(d), first(e), interleave5(Base.tail(a), Base.tail(b), Base.tail(c), Base.tail(d), Base.tail(e))...)
+second_argument(a, b) = b
 # Group the tuples `ts` (equal lengths, paired by position) by the TYPE of the elements of the first, at compile time, and call
 # `launch!` on the selected sub-tuples of each group. Arrays of one type may still differ in length: `launch!` checks it.
-@generated function _by_type(launch!, ts::Tuple...)
+@generated function by_type(launch!, ts::Tuple...)
     T1 = ts[1]
     groups = Vector{Vector{Int}}(); seen = Any[]
     for i in 1:fieldcount(T1)
@@ -429,77 +426,77 @@ _second(a, b) = b
     end
     return Expr(:block, stmts..., :(nothing))
 end
-@inline _same_length(ds) = (n = length(first(ds)); all(d -> length(d) == n, ds))
+@inline same_length(ds) = (n = length(first(ds)); all(d -> length(d) == n, ds))
 # f = ((x + c₁ L) + 2h n) − h n⁻ for every group of five arrays (the departure-point part; the expression and its order are those of
 # `departure_value!`'s broadcast), one launch per group of equal length
-@inline _deps!(i, c₁, h) = nothing
-@inline function _deps!(i, c₁, h, f, x, L, n, n⁻, rest...)
+@inline departure_values_each!(i, c₁, h) = nothing
+@inline function departure_values_each!(i, c₁, h, f, x, L, n, n⁻, rest...)
     @inbounds f[i] = ((x[i] + c₁ * L[i]) + (2h) * n[i]) - h * n⁻[i]
-    _deps!(i, c₁, h, rest...)
+    departure_values_each!(i, c₁, h, rest...)
 end
 @kernel function _departure_value!(c₁, h, args)
     i = @index(Global, Linear)
-    _deps!(i, c₁, h, args...)
+    departure_values_each!(i, c₁, h, args...)
 end
-function _launch_departure!(c₁, h, fs, xs, Ls, ns, n⁻s)
-    if _same_length(fs)
-        _departure_value!(get_backend(first(fs)), 256)(c₁, h, _il5(fs, xs, Ls, ns, n⁻s); ndrange = length(first(fs)))
+function launch_departure_values!(c₁, h, fs, xs, Ls, ns, n⁻s)
+    if same_length(fs)
+        _departure_value!(get_backend(first(fs)), 256)(c₁, h, interleave5(fs, xs, Ls, ns, n⁻s); ndrange = length(first(fs)))
     else   # arrays of one type but different lengths: one launch per length (the rare path)
         for n in unique(length.(fs))
             k = findall(f -> length(f) == n, collect(fs))
-            _departure_value!(get_backend(fs[first(k)]), 256)(c₁, h, _interleave5(Tuple(fs[j] for j in k), Tuple(xs[j] for j in k), Tuple(Ls[j] for j in k),
+            _departure_value!(get_backend(fs[first(k)]), 256)(c₁, h, interleave5(Tuple(fs[j] for j in k), Tuple(xs[j] for j in k), Tuple(Ls[j] for j in k),
                                                                                   Tuple(ns[j] for j in k), Tuple(n⁻s[j] for j in k)); ndrange = n)
         end
     end
     return nothing
 end
 sisl_departure_value!(fs, xs, Ls, ns, n⁻s, c₁, h) =
-    _by_type((a, b, c, d, e) -> _launch_departure!(c₁, h, a, b, c, d, e), fs, xs, Ls, ns, n⁻s)
-sisl_zero!(fields) = (ps = map(parent, values(fields)); sisl_pair_update!(_zero_pair, ps, ps); nothing)   # fill!(·, 0), one launch per shape
-function _launch_pairs!(op, ds, ss)
-    if _same_length(ds)
-        _pair_update!(get_backend(first(ds)), 256)(op, _il2(ds, ss); ndrange = length(first(ds)))
+    by_type((a, b, c, d, e) -> launch_departure_values!(c₁, h, a, b, c, d, e), fs, xs, Ls, ns, n⁻s)
+sisl_zero!(fields) = (ps = map(parent, values(fields)); sisl_pair_update!(zero_pair, ps, ps); nothing)   # fill!(·, 0), one launch per shape
+function launch_pair_updates!(op, ds, ss)
+    if same_length(ds)
+        _pair_update!(get_backend(first(ds)), 256)(op, interleave2(ds, ss); ndrange = length(first(ds)))
     else
         for n in unique(length.(ds))
             k = findall(d -> length(d) == n, collect(ds))
-            _pair_update!(get_backend(ds[first(k)]), 256)(op, _interleave(Tuple(ds[j] for j in k), Tuple(ss[j] for j in k)); ndrange = n)
+            _pair_update!(get_backend(ds[first(k)]), 256)(op, interleave2(Tuple(ds[j] for j in k), Tuple(ss[j] for j in k)); ndrange = n)
         end
     end
     return nothing
 end
 function sisl_pair_update!(op, ds, ss)
     isempty(ds) && return nothing
-    _by_type((d, s) -> _launch_pairs!(op, d, s), ds, ss)
+    by_type((d, s) -> launch_pair_updates!(op, d, s), ds, ss)
     return nothing
 end
 # dᵢ = aᵢ − bᵢ for every triple, one launch per group of equal-length arrays
-function _launch_differences!(ds, as, bs)
-    if _same_length(ds)
-        _difference_into!(get_backend(first(ds)), 256)(_il3(ds, as, bs); ndrange = length(first(ds)))
+function launch_differences!(ds, as, bs)
+    if same_length(ds)
+        _difference_into!(get_backend(first(ds)), 256)(interleave3(ds, as, bs); ndrange = length(first(ds)))
     else
         for n in unique(length.(ds))
             k = findall(d -> length(d) == n, collect(ds))
-            _difference_into!(get_backend(ds[first(k)]), 256)(_interleave3(Tuple(ds[j] for j in k), Tuple(as[j] for j in k), Tuple(bs[j] for j in k)); ndrange = n)
+            _difference_into!(get_backend(ds[first(k)]), 256)(interleave3(Tuple(ds[j] for j in k), Tuple(as[j] for j in k), Tuple(bs[j] for j in k)); ndrange = n)
         end
     end
     return nothing
 end
 function sisl_difference_into!(ds, as, bs)
     isempty(ds) && return nothing
-    _by_type(_launch_differences!, ds, as, bs)
+    by_type(launch_differences!, ds, as, bs)
     return nothing
 end
 function sisl_divide_into!(ds, ss, ρ)
     isempty(ds) && return nothing
     all(d -> length(d) == length(ρ), ds) || (foreach((d, s) -> (d .= s ./ ρ), ds, ss); return nothing)
-    _divide_into!(get_backend(ρ), 256)(ρ, _interleave(ds, ss); ndrange = length(ρ))
+    _divide_into!(get_backend(ρ), 256)(ρ, interleave2(ds, ss); ndrange = length(ρ))
     return nothing
 end
 
 function sisl_sl_lnps!(pˢ, xⁿ, x⁻, Lx, N, N⁻, c₁, h, p̄, pᵗ, model, buffers, geometry, interpolation; first = false, commit = true)
-    op = model.dynamics.discretization; c = _sllnps_cache(model, pᵗ); Tbar = SISL_SL_LNPS_TBAR[]
+    op = model.dynamics.discretization; c = sllnps_cache(model, pᵗ); Tbar = SISL_SL_LNPS_TBAR[]
     R = Breeze.Thermodynamics.dry_air_gas_constant(model.thermodynamic_constants)
-    N′, s′ = _sllnps_residual(N.pˢ, xⁿ.u, xⁿ.v, xⁿ.pˢ, model, op, c, p̄, pᵗ, Tbar)
+    N′, s′ = sllnps_residual(N.pˢ, xⁿ.u, xⁿ.v, xⁿ.pˢ, model, op, c, p̄, pᵗ, Tbar)
     # N′ⁿ⁻¹: kept from the previous step (ts.previous_state is not maintained during the step, and V⁻ is overwritten by then);
     # first step: N′ⁿ⁻¹ = N′ⁿ, as SISL does for N. Checkpointed as prognostic_state(ts).sl_lnps_N⁻.
     Nprev = model.timestepper.cache.sllnps_N⁻
@@ -900,8 +897,8 @@ const SISL_SCALAR_MASS_RESCALE = Ref(false)
 # w += Σ_q q[i, k] r m in the order of the tuple, by recursive peeling: a `for q in qs` over a tuple of arrays of one type is
 # not unrolled on the device (dynamic tuple indexing), which made the column loop latency-bound (the same cause as the fused
 # field loops). The expression and the order of the additions are the loop's: the result is bitwise the same.
-@inline _water_acc(w, ::Tuple{}, i, k, r, m) = w
-@inline _water_acc(w, qs::Tuple, i, k, r, m) = _water_acc(w + Float64(first(qs)[i, k]) * r * m, Base.tail(qs), i, k, r, m)
+@inline accumulate_water(w, ::Tuple{}, i, k, r, m) = w
+@inline accumulate_water(w, qs::Tuple, i, k, r, m) = accumulate_water(w + Float64(first(qs)[i, k]) * r * m, Base.tail(qs), i, k, r, m)
 @kernel function _water_column_sums!(colw, qs, ρ, ps, ΔA, ΔB, area)
     i = @index(Global, Linear)
     @inbounds begin
@@ -909,7 +906,7 @@ const SISL_SCALAR_MASS_RESCALE = Ref(false)
         for k in axes(ρ, 2)
             m = Float64(ΔA[1, k]) + Float64(ΔB[1, k]) * p
             r = 1 / Float64(ρ[i, k])
-            w = _water_acc(w, qs, i, k, r, m)
+            w = accumulate_water(w, qs, i, k, r, m)
         end
         colw[i] = Float64(area[i]) * w
     end
@@ -977,7 +974,7 @@ end
 
 # e = x − x_ref (u, v about rest; ρχ about its level means; pˢ about its mean), in `e`'s storage
 function deviation_from_reference!(e, x, fast, ρχ_ref, ρχ_name, F = 1, pᵗ = 0)
-    sisl_pair_update!(_second, map(parent, values(NamedTuple{keys(x)}(e))), map(parent, values(x)))   # e ← x, one launch per shape
+    sisl_pair_update!(second_argument, map(parent, values(NamedTuple{keys(x)}(e))), map(parent, values(x)))   # e ← x, one launch per shape
     columns(e[ρχ_name]) .*= F
     columns(e[ρχ_name]) .-= ρχ_ref   # kept as two passes: fused, the intermediate x·F is not rounded to the field type (not bitwise)
     if SISL_LOG_PS[]
@@ -1196,7 +1193,7 @@ function sisl_mark!(model, label)
 end
 
 function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; callbacks = [])
-    _SL_LID_ACTIVE[] = sl_lid_active(SL_LID_EXTRAP[], model.grid)
+    SL_LID_ACTIVE[] = sl_lid_active(SL_LID_EXTRAP[], model.grid)
     check_scalar_mode(model.timestepper)
     sisl_mark!(model, "")
     maybe_prepare_first_time_step!(model, Δt, callbacks)
@@ -1287,7 +1284,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
                           (parent(N⁻.u), parent(N⁻.v)), c₁, h)   # u and v in one launch
     sisl_interpolate_velocity!(prognostic.u, prognostic.v, buffers, geometry, ts.interpolation, ΩEarth, Δt)
     sisl_mark!(model, "2 departure points + velocity interpolation")
-    sisl_pair_update!(_AddScaled(h), (parent(prognostic.u), parent(prognostic.v)), (parent(N.u), parent(N.v)))   # u, v += h N
+    sisl_pair_update!(AddScaled(h), (parent(prognostic.u), parent(prognostic.v)), (parent(N.u), parent(N.v)))   # u, v += h N
 
     names = (ρχ_name, scalar_names...)
     pure = scalar_pure(ts.scalar_mode) ? Tuple(n for n in scalar_names) : ()
@@ -1415,7 +1412,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
         for name in scalar_names; columns(prognostic[name]) .*= rq; end
     end
 
-    sisl_pair_update!(_second, map(parent, values(N⁻)), map(parent, values(N)))   # N⁻ ← N
+    sisl_pair_update!(second_argument, map(parent, values(N⁻)), map(parent, values(N)))   # N⁻ ← N
     ts.first_step[] = false
 
     sisl_mark!(model, "3 scalar interpolation + SI correction + fixers")

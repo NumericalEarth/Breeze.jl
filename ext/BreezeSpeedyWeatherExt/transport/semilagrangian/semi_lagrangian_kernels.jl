@@ -215,13 +215,13 @@ const SL_TOP_HORIZONTAL = Ref(0)
 # the value is the edge-linear segment of the top two levels extended to it (at most half a level beyond, never a reflection).
 # decision 60 (D29 σ-first): :sigma = on for σ grids, off on PLVD (whose default flip waits for its restart gap); true/false force it
 const SL_LID_EXTRAP = Ref{Any}(:sigma)
-const _SL_LID_ACTIVE = Ref(false)   # not state: a config flag re-resolved per model at the start of every SISL step, before any SL kernel reads it; # resolved per model at each step by the stepper
+const SL_LID_ACTIVE = Ref(false)   # not state: a config flag re-resolved per model at the start of every SISL step, before any SL kernel reads it; # resolved per model at each step by the stepper
 sl_lid_active(flag::Bool, grid) = flag
 sl_lid_active(flag::Symbol, grid) = flag === :sigma ? !(grid isa PressureLevelGrid) : throw(ArgumentError("SL_LID_EXTRAP: true, false or :sigma"))
 const SL_SURF_EXTRAP = Ref(false)   # the bottom counterpart (σ = 1 face, linear through the bottom half-layer); diagnostic
 function departure_points!(ws, g, Δt; niter = 2)
     be = get_backend(ws.θd)
-    _departure!(be, 256)(ws.θd, ws.λd, ws.sd, ws.Vx, ws.Vy, ws.Vz, ws.W, g, eltype(ws.θd)(Δt), niter, SL_TOP_HORIZONTAL[], _SL_LID_ACTIVE[], SL_SURF_EXTRAP[]; ndrange = g.npoints * g.Nz)
+    _departure!(be, 256)(ws.θd, ws.λd, ws.sd, ws.Vx, ws.Vy, ws.Vz, ws.W, g, eltype(ws.θd)(Δt), niter, SL_TOP_HORIZONTAL[], SL_LID_ACTIVE[], SL_SURF_EXTRAP[]; ndrange = g.npoints * g.Nz)
 end
 
 # ---------------------------------------------------------------------------------------------
@@ -381,7 +381,7 @@ function semi_lagrangian_interpolate!(qout, q, ws, g, scheme::AbstractSemiLagran
     fixer && levels != 1:g.Nz && throw(ArgumentError("semi_lagrangian_interpolate!: a level range needs fixer = false"))
     I₀ = (first(levels) - 1) * g.npoints; Nᵢ = length(levels) * g.npoints
     wg = SL_INTERP_WG[]
-    _interp!(be, wg)(qout, ws.β, q, ws.θd, ws.λd, ws.sd, g, ntr, scheme, limiter, SL_VERTICAL_EDGE_LINEAR[], _SL_LID_ACTIVE[], SL_SURF_EXTRAP[], I₀;
+    _interp!(be, wg)(qout, ws.β, q, ws.θd, ws.λd, ws.sd, g, ntr, scheme, limiter, SL_VERTICAL_EDGE_LINEAR[], SL_LID_ACTIVE[], SL_SURF_EXTRAP[], I₀;
                      ndrange = cld(Nᵢ, wg) * wg)
     if fixer
         _fixer_terms!(be, 256)(ws.colsums, qout, ws.β, q, psold, psnew, g, ntr; ndrange = g.npoints)
