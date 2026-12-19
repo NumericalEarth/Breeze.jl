@@ -797,11 +797,11 @@ const SISL_TFORM_TOP_DPI_ZERO = Ref(0)
 const SISL_TFORM_DEPART_EXNER = Ref(false)
 const SISL_PS_FIX_AFTER_PROJECTION = Ref(true)    # PLVD: the quantised post-projection pˢ correction (slbench 2026-12-13: dry Md drift 4.7e-6 → 8.6e-9 per 10 d, JW unchanged)
 const SISL_PS_FIX_AFTER_PROJECTION_SIGMA = Ref(true)    # the same quantised correction on σ grids (dry-mass drift ~140× MIS), with the σ scalar rescale   # diagnostic (PLVD dry-mass drift): restore the global mean pˢ after the projection too
-const _PS_INDEX_CACHE = Ref{Any}(nothing)   # a pure cache: 0:N-1 by length and array type, no model state (safe to share)
-function _ps_index_vector(ps)   # device vector 0:N-1 (cached), for the quantised pˢ correction
-    c = _PS_INDEX_CACHE[]
-    if c === nothing || length(c) != length(ps) || typeof(c) != typeof(similar(ps, Int32))
-        c = similar(ps, Int32); copyto!(c, Int32.(0:length(ps)-1)); _PS_INDEX_CACHE[] = c
+# device vector 0:N-1 for the quantised pˢ correction, kept in the per-model scratch store (a pure cache, no state)
+function ps_index_vector(store, ps)
+    c = get!(() -> similar(ps, Int32, 0), store, (:ps_index, typeof(similar(ps, Int32))))
+    if length(c) != length(ps)
+        c = similar(ps, Int32); copyto!(c, Int32.(0:length(ps)-1)); store[(:ps_index, typeof(c))] = c
     end
     return c
 end
@@ -1181,7 +1181,8 @@ function sisl_kernels(ts, model)
         scratch() = map(similar, prognostic)
         ρχ_ref = on_architecture(arch, zeros(eltype(grid), 1, Nz))
         F = on_architecture(arch, ones(eltype(grid), size(grid, 1), Nz)); m = on_architecture(arch, zeros(eltype(grid), size(grid, 1), Nz))
-        ws = (; geometry, buffers, θ_ref, ASᵀ, dθdσ, Lx = scratch(), e = scratch(), N = scratch(), ρχ_ref, F, m, water = Ref{Any}(nothing))
+        water = Ref{Union{Nothing, typeof(similar(geometry.area, Float64, 1, 1))}}(nothing)   # the 1 × 1 global water total (device)
+        ws = (; geometry, buffers, θ_ref, ASᵀ, dθdσ, Lx = scratch(), e = scratch(), N = scratch(), ρχ_ref, F, m, water)
         ts.workspace[] = ws
         apply_pending_restore!(ts, ws)
     end
@@ -1454,7 +1455,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
         δ = global_ps_shift(buffers.scratch, geometry.area, vec(surface(xⁿ.pˢ)), ps⁺)       # device, 1 element: no host synchronisation
         if eltype(ps⁺) == Float32
             N = length(ps⁺); s0 = mod(model.clock.iteration * 7919, N)
-            ps⁺ .+= quantised_ps_correction.(_ps_index_vector(ps⁺), δ, s0, N)
+            ps⁺ .+= quantised_ps_correction.(ps_index_vector(buffers.scratch, ps⁺), δ, s0, N)
         else
             ps⁺ .+= ifelse.(isfinite.(δ), δ, 0.0)
         end
