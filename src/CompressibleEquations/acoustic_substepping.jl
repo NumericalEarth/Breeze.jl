@@ -103,8 +103,12 @@ Fields:
 - `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
   on other grids.
+- `vertical_boundary_flux_cache`: stage-entry vertical boundary flux tendencies of the `z`-`Center`
+  prognostics (horizontal momentum, the thermodynamic variable and the scalars), withheld from `Gⁿ`
+  so that the post-loop implicit solves apply them together with vertically-implicit diffusion;
+  `nothing` when not deferred.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, BFC}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -150,6 +154,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     time_averaged_vertical_velocity_cache :: TWC  # acoustic-mean w the moisture and tracer tendencies were built with
     implicit_advection_solver :: IS               # factorized solver of the (ρθ)′ implicit-advection system, factored per stage; `nothing` without AIVA
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
+    vertical_boundary_flux_cache :: BFC           # stage-entry vertical boundary flux tendencies; `nothing` when not deferred
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -185,7 +190,8 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.density_cache),
                        adapt(to, a.time_averaged_vertical_velocity_cache),
                        adapt(to, a.implicit_advection_solver),
-                       adapt(to, a.seam_face_velocities))
+                       adapt(to, a.seam_face_velocities),
+                       adapt(to, a.vertical_boundary_flux_cache))
 
 @regional AcousticSubstepper
 
@@ -327,7 +333,8 @@ The `prognostic_momentum` kwarg is retained for backwards compatibility but no l
 """
 function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretization;
                             prognostic_momentum = nothing, substep_floattype = eltype(grid),
-                            cache_advecting_state = false)
+                            cache_advecting_state = false,
+                            deferred_vertical_flux_fields = NamedTuple())
     Ns = split_explicit.substeps
     FT = eltype(grid)
     ω = convert(FT, split_explicit.forward_weight)
@@ -394,6 +401,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     # The coefficients of the model's implicit solver (`implicit_diffusion_solver`), in a factorized solver of its own
     implicit_advection_solver = cache_advecting_state ? construct_regionally(factorized_implicit_solver, grid) : nothing
     seam_face_velocities = seam_face_velocity_storage(grid)
+    vertical_boundary_flux_cache = vertical_boundary_flux_storage(grid, deferred_vertical_flux_fields)
 
     return AcousticSubstepper(Ns, acoustic_cfl, Δx_min, ω, thermodynamic_tendency_factor,
                               vertical_momentum_tendency_factor,
@@ -421,7 +429,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               density_cache,
                               time_averaged_vertical_velocity_cache,
                               implicit_advection_solver,
-                              seam_face_velocities)
+                              seam_face_velocities,
+                              vertical_boundary_flux_cache)
 end
 
 # One layer of faces per panel edge, where the halo fill of the time-averaged velocities is replaced

@@ -2,21 +2,32 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Adapt: adapt
 using Breeze
-using Breeze.AtmosphereModels: thermodynamic_density, base_pressure, standard_pressure
-using Breeze.BoundaryConditions: EnergyFluxBoundaryCondition, FilteredSurfaceVelocities,
-                                 wall_air_pressure, surface_layer_state
-using Breeze.CompressibleEquations: TerrainCompressibleModel
+using Breeze.AtmosphereModels: thermodynamic_density, thermodynamic_density_name, base_pressure, standard_pressure,
+                                 total_density, continuity_density, closure_scalar_index,
+                                 field_vertical_boundary_flux_storage, vertical_boundary_flux_storage,
+                                 deferred_vertical_boundary_fluxes, vertical_flux_bc_target, compute_vertical_flux_bc!,
+                                 apply_deferred_vertical_boundary_fluxes!, implicit_step_scheme,
+                                 deferred_boundary_damping_diagonal, VerticalBoundaryFluxTendency
+using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux, BulkVaporFlux, EnergyFluxBoundaryCondition,
+                                 FilteredSurfaceVelocities, wall_air_pressure, wall_thermodynamic_value,
+                                 wall_specific_humidity, surface_layer_state
+using Breeze.CompressibleEquations: TerrainCompressibleModel, AcousticSubstepper, implicit_steps_in_place!,
+                                    implicit_step_scratch
 using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
-using Breeze.Thermodynamics: potential_temperature_from_temperature, TetensFormula,
-                             LiquidIcePotentialTemperatureState, exner_function
+using Breeze.Thermodynamics: potential_temperature_from_temperature, temperature_from_potential_temperature,
+                             TetensFormula, LiquidIcePotentialTemperatureState, exner_function
+using Breeze.TimeSteppers: AcousticRungeKutta3, acoustic_rk3_substep!, implicit_substep!
 using CloudMicrophysics: CloudMicrophysics
 using GPUArraysCore: @allowscalar
-using Oceananigans: Oceananigans
-using Oceananigans.BoundaryConditions: BoundaryCondition, Bottom
+using Oceananigans: Oceananigans, prognostic_fields, fields
+using Oceananigans.BoundaryConditions: BoundaryCondition, Bottom, Top, Flux, fill_halo_regions!
 using Oceananigans.Fields: location
 using Oceananigans.Grids: XDirection
-using Oceananigans.Operators: ℑxᶠᵃᵃ
-using Oceananigans.TimeSteppers: compute_flux_bc_tendencies!, update_state!
+using Oceananigans.Models: boundary_condition_args
+using Oceananigans.Operators: ℑxᶠᵃᵃ, Δzᶜᶜᶠ
+using Oceananigans.TimeSteppers: compute_flux_bc_tendencies!, maybe_prepare_first_time_step!, update_state!
+using Oceananigans.TurbulenceClosures: VerticalScalarDiffusivity, VerticallyImplicitTimeDiscretization, ExplicitTimeDiscretization
+using Oceananigans.Utils: @apply_regionally
 using Test
 
 BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
@@ -1386,3 +1397,528 @@ end
     # Energy flux = Jᶿ × cᵖᵐ where cᵖᵐ ≈ 1000-1100 J/(kg·K)
     @test all(interior(𝒬_field) .> 250)
 end
+
+#####
+##### Split-explicit deferred vertical flux boundary conditions
+#####
+
+@testset "Split-explicit deferred vertical flux boundary conditions [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+
+    @testset "Stage-entry routing and cache allocation [$FT]" begin
+        grid = RectilinearGrid(default_arch, FT; size=(4, 4, 8),
+                               x=(0, 1000), y=(0, 1000), z=(0, 1000),
+                               topology=(Bounded, Bounded, Bounded))
+        Δx, Δy, Δz = FT(250), FT(250), FT(125)
+        Jᵘ_bot, Jᵘ_top, Jᵘ_lat = FT(0.2), FT(-0.05), FT(0.1)
+        Jᵛ_bot, Jᵛ_lat = FT(-0.1), FT(0.08)
+        Jᶿ_bot, Jᶿ_top, Jᶿ_lat = FT(0.05), FT(-0.02), FT(0.03)
+        Jᵛᵃᵖ_bot, Jᵛᵃᵖ_top = FT(1e-4), FT(-2e-5)
+
+        bcs = (ρu  = FieldBoundaryConditions(bottom=FluxBoundaryCondition(Jᵘ_bot),
+                                             top=FluxBoundaryCondition(Jᵘ_top),
+                                             south=FluxBoundaryCondition(Jᵘ_lat)),
+               ρv  = FieldBoundaryConditions(bottom=FluxBoundaryCondition(Jᵛ_bot),
+                                             west=FluxBoundaryCondition(Jᵛ_lat)),
+               ρθ  = FieldBoundaryConditions(bottom=FluxBoundaryCondition(Jᶿ_bot),
+                                             top=FluxBoundaryCondition(Jᶿ_top),
+                                             east=FluxBoundaryCondition(Jᶿ_lat)),
+               ρqᵛ = FieldBoundaryConditions(bottom=FluxBoundaryCondition(Jᵛᵃᵖ_bot),
+                                             top=FluxBoundaryCondition(Jᵛᵃᵖ_top)))
+
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=4);
+                                        base_pressure=FT(1e5),
+                                        standard_pressure=FT(1e5),
+                                        reference_potential_temperature=FT(300))
+        implicit_closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=FT(10), κ=FT(10))
+        model = AtmosphereModel(grid; dynamics, closure=implicit_closure, boundary_conditions=bcs)
+        set!(model; θ=FT(300), ρ=model.dynamics.reference_state.density, u=FT(1), v=FT(-0.5), qᵗ=FT(0.01))
+        update_state!(model)
+
+        deferred = deferred_vertical_boundary_fluxes(model.timestepper)
+        @test deferred === model.timestepper.substepper.vertical_boundary_flux_cache
+        @test keys(deferred) == (:ρu, :ρv, :ρθ, :ρqᵛ)
+        @test deferred.ρu isa VerticalBoundaryFluxTendency{<:Field{Face, Center, Nothing}, <:Field{Face, Center, Nothing}, Nothing, Nothing}
+        @test deferred.ρv isa VerticalBoundaryFluxTendency{<:Field{Center, Face, Nothing}, Nothing, Nothing, Nothing}
+        @test deferred.ρθ isa VerticalBoundaryFluxTendency{<:Field{Center, Center, Nothing}, <:Field{Center, Center, Nothing}, Nothing, Nothing}
+        @test deferred.ρqᵛ isa VerticalBoundaryFluxTendency{<:Field{Center, Center, Nothing}, <:Field{Center, Center, Nothing}, Nothing, Nothing}
+
+        # z-Face fields (:ρw) cannot enter the z-Center deferred vertical-flux storage or diagonal.
+        @test_throws MethodError field_vertical_boundary_flux_storage(grid, prognostic_fields(model).ρw)
+        @test_throws MethodError deferred_boundary_damping_diagonal(1, 1, 1, grid, Center(), Center(), Face(),
+                                                                    FT(1), deferred.ρθ.bottom_explicit, nothing,
+                                                                    continuity_density(model.dynamics))
+
+        for G in model.timestepper.Gⁿ
+            fill!(parent(G), 0)
+        end
+        compute_flux_bc_tendencies!(model)
+
+        # Deferred z-Center vertical fluxes (ρu, ρv, ρθ, ρqᵛ) are stored in the 2D cache and withheld
+        # from Gⁿ, while lateral BCs still write directly into Gⁿ.
+        Gρu = Array(interior(model.timestepper.Gⁿ.ρu))
+        Gρv = Array(interior(model.timestepper.Gⁿ.ρv))
+        Gρθ = Array(interior(model.timestepper.Gⁿ.ρθ))
+        Gρqᵛ = Array(interior(model.timestepper.Gⁿ.ρqᵛ))
+
+        @test all(iszero, Gρu[1:4, 2:4, 1])
+        @test all(iszero, Gρu[1:4, 2:4, 8])
+        @test all(Gρu[1:4, 1, 2:7] .≈ Jᵘ_lat / Δy)
+
+        @test all(iszero, Gρv[2:4, 1:4, 1])
+        @test all(iszero, Gρv[2:4, 1:4, 8])
+        @test all(Gρv[1, 1:4, :] .≈ Jᵛ_lat / Δx)
+
+        @test all(iszero, Gρθ[1:3, :, 1])
+        @test all(iszero, Gρθ[1:3, :, 8])
+        @test all(Gρθ[4, :, 2:7] .≈ -Jᶿ_lat / Δx)
+
+        @test all(iszero, Gρqᵛ[:, :, 1])
+        @test all(iszero, Gρqᵛ[:, :, 8])
+
+        @test all(Array(interior(deferred.ρu.bottom_explicit))[1:4, :, 1] .≈ Jᵘ_bot / Δz)
+        @test all(Array(interior(deferred.ρu.top_explicit))[1:4, :, 1]    .≈ -Jᵘ_top / Δz)
+        @test all(Array(interior(deferred.ρv.bottom_explicit))[:, 1:4, 1] .≈ Jᵛ_bot / Δz)
+        @test all(Array(interior(deferred.ρθ.bottom_explicit))  .≈ Jᶿ_bot / Δz)
+        @test all(Array(interior(deferred.ρθ.top_explicit))     .≈ -Jᶿ_top / Δz)
+        @test all(Array(interior(deferred.ρqᵛ.bottom_explicit)) .≈ Jᵛᵃᵖ_bot / Δz)
+        @test all(Array(interior(deferred.ρqᵛ.top_explicit))    .≈ -Jᵛᵃᵖ_top / Δz)
+
+        # Verify split allocation for unfiltered vs filtered bulk fluxes:
+        # unfiltered BulkDrag -> damping only; unfiltered BulkSensibleHeatFlux & BulkVaporFlux -> both explicit & damping;
+        # filtered BulkDrag / BulkSensibleHeatFlux / BulkVaporFlux -> explicit only.
+        fv = FilteredSurfaceVelocities(grid; filter_timescale=FT(3600))
+        bulk_bcs = (ρu  = FieldBoundaryConditions(bottom=BulkDrag(coefficient=FT(1e-3), surface_temperature=FT(300))),
+                    ρv  = FieldBoundaryConditions(bottom=BulkDrag(coefficient=FT(1e-3), surface_temperature=FT(300), filtered_velocities=fv)),
+                    ρθ  = FieldBoundaryConditions(bottom=BulkSensibleHeatFlux(coefficient=FT(1e-3), surface_temperature=FT(305))),
+                    ρqᵛ = FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=FT(1e-3), surface_temperature=FT(305))))
+        bulk_model = AtmosphereModel(grid; dynamics, closure=implicit_closure, boundary_conditions=bulk_bcs)
+        bulk_deferred = deferred_vertical_boundary_fluxes(bulk_model.timestepper)
+        @test bulk_deferred.ρu  isa VerticalBoundaryFluxTendency{Nothing, Nothing, <:Field{Face, Center, Nothing}, Nothing}
+        @test bulk_deferred.ρv  isa VerticalBoundaryFluxTendency{<:Field{Center, Face, Nothing}, Nothing, Nothing, Nothing}
+        @test bulk_deferred.ρθ  isa VerticalBoundaryFluxTendency{<:Field{Center, Center, Nothing}, Nothing, <:Field{Center, Center, Nothing}, Nothing}
+        @test bulk_deferred.ρqᵛ isa VerticalBoundaryFluxTendency{<:Field{Center, Center, Nothing}, Nothing, <:Field{Center, Center, Nothing}, Nothing}
+
+        filt_scalar_bcs = (ρθ  = FieldBoundaryConditions(bottom=BulkSensibleHeatFlux(coefficient=FT(1e-3), surface_temperature=FT(305), filtered_velocities=fv)),
+                           ρqᵛ = FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=FT(1e-3), surface_temperature=FT(305), filtered_velocities=fv)))
+        filt_scalar_model = AtmosphereModel(grid; dynamics, closure=implicit_closure, boundary_conditions=filt_scalar_bcs)
+        filt_scalar_deferred = deferred_vertical_boundary_fluxes(filt_scalar_model.timestepper)
+        @test filt_scalar_deferred.ρθ  isa VerticalBoundaryFluxTendency{<:Field{Center, Center, Nothing}, Nothing, Nothing, Nothing}
+        @test filt_scalar_deferred.ρqᵛ isa VerticalBoundaryFluxTendency{<:Field{Center, Center, Nothing}, Nothing, Nothing, Nothing}
+
+        # Explicit closures, no closures, and SSPRungeKutta3 do not defer vertical fluxes.
+        for closure in (nothing, VerticalScalarDiffusivity(ExplicitTimeDiscretization(); ν=FT(10), κ=FT(10)))
+            explicit_model = AtmosphereModel(grid; dynamics, closure, boundary_conditions=bcs)
+            @test isnothing(deferred_vertical_boundary_fluxes(explicit_model.timestepper))
+            @test isnothing(explicit_model.timestepper.substepper.vertical_boundary_flux_cache)
+            for G in explicit_model.timestepper.Gⁿ
+                fill!(parent(G), 0)
+            end
+            compute_flux_bc_tendencies!(explicit_model)
+            @test all(Array(interior(explicit_model.timestepper.Gⁿ.ρu))[1:4, 2:4, 1] .≈ Jᵘ_bot / Δz)
+            @test all(Array(interior(explicit_model.timestepper.Gⁿ.ρθ))[1:3, :, 1] .≈ Jᶿ_bot / Δz)
+        end
+
+        ssp_model = AtmosphereModel(grid;
+                                    dynamics=CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature=FT(300)),
+                                    closure=implicit_closure,
+                                    boundary_conditions=bcs)
+        @test isnothing(deferred_vertical_boundary_fluxes(ssp_model.timestepper))
+    end
+
+    @testset "StaticEnergy (:ρs) vertical flux deferral component tests [$FT]" begin
+        # CompressibleDynamics does not yet support formulation=:StaticEnergy, so exercise
+        # :ρs vertical-flux deferral via AcousticSubstepper, AcousticRungeKutta3, and
+        # compute_vertical_flux_bc! / apply_deferred_vertical_boundary_fluxes! directly.
+        @test thermodynamic_density_name(:StaticEnergy) === :ρs
+
+        grid = RectilinearGrid(default_arch, FT; size=(4, 4, 8),
+                               x=(0, 1000), y=(0, 1000), z=(0, 1000),
+                               topology=(Bounded, Bounded, Bounded))
+        Δz = FT(125)
+        Jˢ_bot, Jˢ_top, Jˢ_lat = FT(120), FT(-40), FT(60)
+        closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=FT(10), κ=FT(10))
+        ρs_bcs = FieldBoundaryConditions(bottom=FluxBoundaryCondition(Jˢ_bot),
+                                         top=FluxBoundaryCondition(Jˢ_top),
+                                         east=FluxBoundaryCondition(Jˢ_lat))
+        ρu_bcs = FieldBoundaryConditions(bottom=FluxBoundaryCondition(FT(0.2)))
+        se_model = AtmosphereModel(grid; formulation=:StaticEnergy, closure,
+                                   boundary_conditions=(; ρu=ρu_bcs, ρs=ρs_bcs))
+        set!(se_model; θ=FT(300), qᵗ=FT(0.01))
+        update_state!(se_model)
+
+        @test thermodynamic_density_name(se_model.formulation) === :ρs
+
+        @test isnothing(deferred_vertical_boundary_fluxes(se_model.timestepper))
+
+        prognostic = prognostic_fields(se_model)
+        comp_td = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=4);
+                                       reference_potential_temperature=FT(300))
+        substepper = AcousticSubstepper(grid, comp_td.time_discretization;
+                                        deferred_vertical_flux_fields=prognostic[(:ρu, :ρv, :ρs, :ρqᵛ)],
+                                        prognostic_momentum=se_model.momentum)
+        @test keys(substepper.vertical_boundary_flux_cache) == (:ρu, :ρv, :ρs, :ρqᵛ)
+        @test substepper.vertical_boundary_flux_cache.ρs isa VerticalBoundaryFluxTendency{<:Field{Center, Center, Nothing}, <:Field{Center, Center, Nothing}, Nothing, Nothing}
+
+        ark3_se = AcousticRungeKutta3(grid, prognostic;
+                                      dynamics=comp_td,
+                                      implicit_solver=se_model.timestepper.implicit_solver,
+                                      deferred_vertical_flux_names=(:ρu, :ρv, thermodynamic_density_name(se_model.formulation), :ρqᵛ))
+        @test keys(deferred_vertical_boundary_fluxes(ark3_se)) == (:ρu, :ρv, :ρs, :ρqᵛ)
+
+        ark3_no_solver = AcousticRungeKutta3(grid, prognostic;
+                                             dynamics=comp_td,
+                                             implicit_solver=nothing,
+                                             deferred_vertical_flux_names=(:ρu, :ρv, :ρs, :ρqᵛ))
+        @test isnothing(deferred_vertical_boundary_fluxes(ark3_no_solver))
+
+        deferred = vertical_boundary_flux_storage(grid, prognostic[(:ρu, :ρv, :ρs, :ρqᵛ)])
+        Gⁿ = se_model.timestepper.Gⁿ
+        for G in Gⁿ
+            fill!(parent(G), 0)
+        end
+
+        target = vertical_flux_bc_target(Gⁿ, deferred, Val(:ρs))
+        @test target === deferred.ρs
+        args = boundary_condition_args(se_model)
+        compute_vertical_flux_bc!(target, prognostic.ρs, se_model, se_model.architecture, args...)
+
+        @test all(iszero, Array(interior(Gⁿ.ρs)))
+        @test all(Array(interior(deferred.ρs.bottom_explicit)) .≈ Jˢ_bot / Δz)
+        @test all(Array(interior(deferred.ρs.top_explicit))    .≈ -Jˢ_top / Δz)
+
+        col_volume = FT(250 * 250 * Δz)
+        integral_before = sum(Array(interior(prognostic.ρs))) * col_volume
+        Δt = FT(4)
+        apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, keys(deferred), grid, Δt)
+        integral_after = sum(Array(interior(prognostic.ρs))) * col_volume
+
+        expected_change = FT(1000 * 1000) * (Jˢ_bot - Jˢ_top) * Δt
+        @test isapprox(integral_after - integral_before, expected_change;
+                       rtol = 100 * eps(FT), atol = 100 * eps(FT) * abs(integral_before))
+    end
+
+    @testset "Column-integrated conservation over multiple steps [$FT]" begin
+        grid = RectilinearGrid(default_arch, FT; size=(4, 4, 8),
+                               x=(0, 4000), y=(0, 4000), z=(0, 4000),
+                               topology=(Periodic, Periodic, Bounded))
+        area = FT(4000 * 4000)
+        cell_volume = FT(1000 * 1000 * 500)
+
+        Jᵘ_bot, Jᵘ_top = FT(0.2), FT(-0.05)
+        Jᵛ_bot, Jᵛ_top = FT(-0.1), FT(0.03)
+        Jᶿ_bot, Jᶿ_top = FT(0.05), FT(-0.02)
+        Jᵛᵃᵖ_bot, Jᵛᵃᵖ_top = FT(1e-4), FT(-2e-5)
+
+        bcs = (ρu  = FieldBoundaryConditions(bottom=FluxBoundaryCondition(Jᵘ_bot),
+                                             top=FluxBoundaryCondition(Jᵘ_top)),
+               ρv  = FieldBoundaryConditions(bottom=FluxBoundaryCondition(Jᵛ_bot),
+                                             top=FluxBoundaryCondition(Jᵛ_top)),
+               ρθ  = FieldBoundaryConditions(bottom=FluxBoundaryCondition(Jᶿ_bot),
+                                             top=FluxBoundaryCondition(Jᶿ_top)),
+               ρqᵛ = FieldBoundaryConditions(bottom=FluxBoundaryCondition(Jᵛᵃᵖ_bot),
+                                             top=FluxBoundaryCondition(Jᵛᵃᵖ_top)))
+
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                        base_pressure=FT(1e5),
+                                        standard_pressure=FT(1e5),
+                                        reference_potential_temperature=FT(300))
+        closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=FT(10), κ=FT(10))
+        model = AtmosphereModel(grid; dynamics, closure, boundary_conditions=bcs)
+        set!(model; θ=FT(300), ρ=model.dynamics.reference_state.density, u=FT(1), v=FT(-0.5), qᵗ=FT(0.01))
+
+        fields = prognostic_fields(model)
+        initial_integrals = (ρu  = sum(Array(interior(fields.ρu)))  * cell_volume,
+                             ρv  = sum(Array(interior(fields.ρv)))  * cell_volume,
+                             ρθ  = sum(Array(interior(fields.ρθ)))  * cell_volume,
+                             ρqᵛ = sum(Array(interior(fields.ρqᵛ))) * cell_volume)
+
+        Δt = FT(5)
+        Nt = 4
+        for _ in 1:Nt
+            time_step!(model, Δt)
+        end
+        t_total = Nt * Δt
+
+        expected_Δ = (ρu  = area * (Jᵘ_bot   - Jᵘ_top)   * t_total,
+                      ρv  = area * (Jᵛ_bot   - Jᵛ_top)   * t_total,
+                      ρθ  = area * (Jᶿ_bot   - Jᶿ_top)   * t_total,
+                      ρqᵛ = area * (Jᵛᵃᵖ_bot - Jᵛᵃᵖ_top) * t_total)
+
+        tol = FT === Float32 ? 1f-3 : 1e-11
+        for name in (:ρu, :ρv, :ρθ, :ρqᵛ)
+            final_integral = sum(Array(interior(fields[name]))) * cell_volume
+            actual_Δ = final_integral - initial_integrals[name]
+            @test isapprox(actual_Δ, expected_Δ[name]; rtol=tol, atol=tol * abs(initial_integrals[name]))
+        end
+    end
+
+    @testset "Bottom-cell hydrostatic balance under surface sensible heat flux [$FT]" begin
+        z_faces = FT[0, 15, 35, 65, 110, 180, 290, 460, 720]
+        grid = RectilinearGrid(default_arch, FT; size=(4, 4, 8),
+                               x=(0, 4000), y=(0, 4000), z=z_faces,
+                               topology=(Periodic, Periodic, Bounded))
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                        base_pressure=FT(1e5),
+                                        standard_pressure=FT(1e5),
+                                        reference_potential_temperature=FT(300))
+        closure = TKEBasedTurbulenceClosure()
+        ρE_bcs = FieldBoundaryConditions(bottom=FluxBoundaryCondition(FT(250)))
+        model = AtmosphereModel(grid; dynamics, closure, boundary_conditions=(; ρE=ρE_bcs))
+        set!(model; θ=(x, y, z) -> FT(300) + FT(0.35) * exp(-z / FT(25)), ρ=HydrostaticallyBalancedDensity(), u=FT(10), ρe=FT(2))
+
+        Δt = FT(18)
+        time_step!(model, Δt)
+
+        p = model.dynamics.pressure
+        ρ = total_density(model.dynamics)
+        g = model.thermodynamic_constants.gravitational_acceleration
+        @allowscalar begin
+            p₁, p₂ = p[1, 1, 1], p[1, 1, 2]
+            ρ₁, ρ₂ = ρ[1, 1, 1], ρ[1, 1, 2]
+            Δz = Δzᶜᶜᶠ(1, 1, 2, grid)
+            @test abs((p₁ - p₂) - FT(0.5) * (ρ₁ + ρ₂) * g * Δz) < FT(5)
+        end
+
+        set!(model; θ=FT(300), ρ=HydrostaticallyBalancedDensity(), u=FT(5), ρe=FT(5))
+        for _ in 1:20
+            time_step!(model, Δt)
+        end
+
+        @allowscalar begin
+            p₁, p₂ = p[1, 1, 1], p[1, 1, 2]
+            ρ₁, ρ₂ = ρ[1, 1, 1], ρ[1, 1, 2]
+            Δz = Δzᶜᶜᶠ(1, 1, 2, grid)
+            @test abs((p₁ - p₂) - FT(0.5) * (ρ₁ + ρ₂) * g * Δz) < FT(5)
+        end
+    end
+
+    @testset "Stiff thin-cell BulkDrag passivity and BulkSensibleHeatFlux maximum principle [$FT]" begin
+        z_faces = FT[0, 2, 10, 30, 70, 150, 300, 600, 1000]
+        grid = RectilinearGrid(default_arch, FT; size=(4, 4, 8),
+                               x=(0, 4000), y=(0, 4000), z=z_faces,
+                               topology=(Periodic, Periodic, Bounded))
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                        base_pressure=FT(1e5),
+                                        standard_pressure=FT(1e5),
+                                        reference_potential_temperature=FT(300))
+        weak_closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=FT(1e-6), κ=FT(1e-6))
+
+        # 1. Stiff BulkDrag (Cᴰ Ũ Δt / Δz₁ ≈ 2.5 > 2): monotonic non-overshooting damping
+        #    and unconditional passivity under acoustic / body-force velocity reversal.
+        drag = BulkDrag(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=FT(300))
+        drag_model = AtmosphereModel(grid; dynamics, closure=weak_closure,
+                                     boundary_conditions=(; ρu=FieldBoundaryConditions(bottom=drag)))
+        set!(drag_model; θ=FT(300), ρ=HydrostaticallyBalancedDensity(), u=FT(10))
+        time_step!(drag_model, FT(10))
+        u₁ = Array(interior(drag_model.velocities.u))[:, :, 1]
+        @test all(0 .<= u₁ .< FT(10))
+
+        # Opposing body forcing reverses u across the stage; implicit drag shrinks |u₁| passively.
+        F_rev = -FT(1.8)
+        reverse_forcing = Forcing((x, y, z, t) -> F_rev)
+        rev_model = AtmosphereModel(grid; dynamics, closure=weak_closure,
+                                    forcing=(; ρu=reverse_forcing),
+                                    boundary_conditions=(; ρu=FieldBoundaryConditions(bottom=drag)))
+        set!(rev_model; θ=FT(300), ρ=HydrostaticallyBalancedDensity(), u=FT(10))
+        time_step!(rev_model, FT(10))
+        u_rev = Array(interior(rev_model.velocities.u))[:, :, 1]
+        u₂_rev = Array(interior(rev_model.velocities.u))[:, :, 2]
+        @test all(FT(-10) .< u_rev .<= 0)
+        @test all(abs.(u_rev) .< abs.(u₂_rev))
+
+        # 2. Stiff BulkSensibleHeatFlux on :ρθ (Cᵀ Ũ Δt / Δz₁ ≈ 2.5 > 1): discrete maximum principle
+        #    and isothermal invariance under acoustic compression.
+        heat = BulkSensibleHeatFlux(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=FT(315))
+        heat_model = AtmosphereModel(grid; dynamics, closure=weak_closure,
+                                     boundary_conditions=(; ρE=FieldBoundaryConditions(bottom=heat)))
+        set!(heat_model; θ=FT(300), ρ=HydrostaticallyBalancedDensity(), u=FT(10))
+        update_state!(heat_model)
+        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid, Bottom(), nothing,
+                                            surface_layer_state(heat_model), heat_model.thermodynamic_constants)
+        θ_bf = heat_model.formulation.potential_temperature_density.boundary_conditions.bottom.condition
+        θˢ = @allowscalar wall_thermodynamic_value(1, 1, 1, grid, Bottom(), θ_bf.formulation, θ_bf,
+                                                    FT(315), surface_layer_state(heat_model), pˢ)
+        time_step!(heat_model, FT(10))
+        θ₁ = Array(interior(heat_model.formulation.potential_temperature))[:, :, 1]
+        @test all(FT(300) .< θ₁ .<= θˢ)
+
+        # Isothermal column θ ≡ θ₀ under 10% bottom-cell dry-density compression stays θ₀ to eps.
+        Tˢ_iso = temperature_from_potential_temperature(FT(300), pˢ, standard_pressure(heat_model.dynamics),
+                                                      heat_model.thermodynamic_constants)
+        iso_heat = BulkSensibleHeatFlux(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=Tˢ_iso)
+        iso_model = AtmosphereModel(grid; dynamics, closure=weak_closure,
+                                    boundary_conditions=(; ρE=FieldBoundaryConditions(bottom=iso_heat)))
+        set!(iso_model; θ=FT(300), ρ=HydrostaticallyBalancedDensity(), u=FT(10))
+        update_state!(iso_model)
+        compute_flux_bc_tendencies!(iso_model)
+        @allowscalar begin
+            interior(iso_model.dynamics.dry_density)[:, :, 1] .*= FT(1.10)
+            interior(iso_model.formulation.potential_temperature_density)[:, :, 1] .*= FT(1.10)
+        end
+        fill_halo_regions!(iso_model.dynamics.dry_density)
+        implicit_substep!(iso_model, FT(10))
+        θ_iso = Array(interior(iso_model.formulation.potential_temperature_density))[:, :, 1] ./
+                Array(interior(continuity_density(iso_model.dynamics)))[:, :, 1]
+        @test isapprox(θ_iso, fill(FT(300), 4, 4); rtol=100 * eps(FT))
+
+        # 3. Stiff BulkVaporFlux on :ρqᵛ and :ρqᵉ (Cᵛ Ũ Δt / Δz₁ ≈ 2.5 > 1): discrete maximum principle,
+        #    strict positivity under dew deposition onto qᵛˢ = 0, Bowen-ratio symmetry with sensible heat,
+        #    and equilibrium invariance in surface fog under SaturationAdjustment.
+        vap = BulkVaporFlux(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=FT(310))
+        vap_model = AtmosphereModel(grid; dynamics, closure=weak_closure,
+                                    boundary_conditions=(; ρqᵗ=FieldBoundaryConditions(bottom=vap)))
+        set!(vap_model; θ=FT(300), ρ=HydrostaticallyBalancedDensity(), u=FT(10), qᵗ=FT(0.005))
+        update_state!(vap_model)
+        pˢ_vap = @allowscalar wall_air_pressure(1, 1, 1, grid, Bottom(), nothing,
+                                                surface_layer_state(vap_model), vap_model.thermodynamic_constants)
+        q_bf = vap_model.moisture_density.boundary_conditions.bottom.condition
+        qᵛˢ = @allowscalar wall_specific_humidity(1, 1, grid, Bottom(), q_bf, FT(310), vap_model.clock, pˢ_vap)
+        time_step!(vap_model, FT(10))
+        q₁ = Array(interior(vap_model.microphysical_fields.qᵛ))[:, :, 1]
+        @test all(FT(0.005) .< q₁ .<= qᵛˢ)
+
+        # Dew deposition onto a completely dry wall (surface_relative_humidity = 0 => qᵛˢ = 0):
+        # explicit BulkVaporFlux would drive q₁ < 0 at Cᵛ Ũ Δt / Δz₁ ≈ 2.5, whereas IMEX keeps 0 < q₁ < q₀.
+        dew = BulkVaporFlux(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=FT(300),
+                            surface_relative_humidity=FT(0))
+        dew_model = AtmosphereModel(grid; dynamics, closure=weak_closure,
+                                    boundary_conditions=(; ρqᵗ=FieldBoundaryConditions(bottom=dew)))
+        set!(dew_model; θ=FT(300), ρ=HydrostaticallyBalancedDensity(), u=FT(10), qᵗ=FT(0.012))
+        time_step!(dew_model, FT(10))
+        q_dew = Array(interior(dew_model.microphysical_fields.qᵛ))[:, :, 1]
+        @test all(0 .< q_dew .< FT(0.012))
+
+        # Bowen-ratio symmetry: with Cᵀ = Cᵛ and κ_θ = κ_q, θ₁ and ρqᵛ₁ / ρ₁⁻ = qᵛ₁ / qᵈ₁ relax
+        # toward their stage-entry frozen wall targets by the exact same tridiagonal IMEX factor on
+        # Stage 1 (from hydrostatically balanced U⁰) and agree to O(Δρᵈ / ρᵈ) across all 3 stages.
+        bowen_C = FT(0.05)
+        bowen_closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=FT(1e-6), κ=FT(5))
+        bowen_bcs = (ρE  = FieldBoundaryConditions(bottom=BulkSensibleHeatFlux(coefficient=bowen_C, gustiness=FT(1.0), surface_temperature=FT(310))),
+                     ρqᵗ = FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=bowen_C, gustiness=FT(1.0), surface_temperature=FT(310))))
+        bowen_model = AtmosphereModel(grid; dynamics, closure=bowen_closure, advection=nothing, boundary_conditions=bowen_bcs)
+        set!(bowen_model; θ=FT(300), ρ=HydrostaticallyBalancedDensity(), u=FT(10), qᵗ=FT(0))
+        maybe_prepare_first_time_step!(bowen_model, FT(10), ())
+        for name in keys(bowen_model.timestepper.U⁰)
+            copyto!(parent(bowen_model.timestepper.U⁰[name]), parent(prognostic_fields(bowen_model)[name]))
+        end
+        bowen_model.clock.stage = 1
+        acoustic_rk3_substep!(bowen_model, FT(10), FT(1 / 3))
+        update_state!(bowen_model)
+        def_b = deferred_vertical_boundary_fluxes(bowen_model.timestepper)
+        θˢ₁ = @allowscalar def_b.ρθ.bottom_explicit[1, 1, 1] / def_b.ρθ.bottom_damping[1, 1, 1]
+        qˢ₁ = @allowscalar def_b.ρqᵛ.bottom_explicit[1, 1, 1] / def_b.ρqᵛ.bottom_damping[1, 1, 1]
+        qᵈ₁ = @allowscalar bowen_model.dynamics.dry_density[1, 1, 1] / bowen_model.dynamics.total_density[1, 1, 1]
+        θ_frac₁ = (@allowscalar(bowen_model.formulation.potential_temperature[1, 1, 1]) - FT(300)) / (θˢ₁ - FT(300))
+        q_frac₁ = (@allowscalar(bowen_model.microphysical_fields.qᵛ[1, 1, 1]) / qᵈ₁) / qˢ₁
+        @test isapprox(θ_frac₁, q_frac₁; rtol = 10 * sqrt(eps(FT)))
+
+        set!(bowen_model; θ=FT(300), ρ=HydrostaticallyBalancedDensity(), u=FT(10), qᵗ=FT(0))
+        time_step!(bowen_model, FT(10))
+        θˢ₃ = @allowscalar def_b.ρθ.bottom_explicit[1, 1, 1] / def_b.ρθ.bottom_damping[1, 1, 1]
+        qˢ₃ = @allowscalar def_b.ρqᵛ.bottom_explicit[1, 1, 1] / def_b.ρqᵛ.bottom_damping[1, 1, 1]
+        qᵈ₃ = @allowscalar bowen_model.dynamics.dry_density[1, 1, 1] / bowen_model.dynamics.total_density[1, 1, 1]
+        θ_frac₃ = (@allowscalar(bowen_model.formulation.potential_temperature[1, 1, 1]) - FT(300)) / (θˢ₃ - FT(300))
+        q_frac₃ = (@allowscalar(bowen_model.microphysical_fields.qᵛ[1, 1, 1]) / qᵈ₃) / qˢ₃
+        @test FT(0.3) < θ_frac₃ < FT(0.95)
+        @test FT(0.3) < q_frac₃ < FT(0.95)
+        @test isapprox(θ_frac₃, q_frac₃; rtol=FT(0.06))
+
+        # Fog equilibrium under SaturationAdjustment: when near-wall T = Tˢ and qᵉ > qᵛ = qᵛˢ (fog),
+        # BulkVaporFlux produces zero net evaporation/deposition. Set dry hydrostatic density before
+        # adding supersaturated moisture, since HydrostaticallyBalancedDensity rejects condensate.
+        fog_micro = SaturationAdjustment(FT; equilibrium=WarmPhaseEquilibrium())
+        fog_model = AtmosphereModel(grid; dynamics, microphysics=fog_micro, closure=weak_closure, advection=nothing,
+                                    boundary_conditions=(; ρqᵗ=FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=FT(295)))))
+        set!(fog_model; θ=FT(290), ρ=HydrostaticallyBalancedDensity(), u=FT(0))
+        set!(fog_model; qᵗ=FT(0.025))
+        update_state!(fog_model)
+        T₁_fog = @allowscalar fog_model.temperature[1, 1, 1]
+        @test @allowscalar(fog_model.microphysical_fields.qˡ[1, 1, 1]) > FT(1e-3)
+        fog_eq_bc = FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=T₁_fog))
+        fog_eq_model = AtmosphereModel(grid; dynamics, microphysics=fog_micro, closure=weak_closure, advection=nothing,
+                                       boundary_conditions=(; ρqᵗ=fog_eq_bc))
+        set!(fog_eq_model; θ=FT(290), ρ=HydrostaticallyBalancedDensity(), u=FT(0))
+        set!(fog_eq_model; qᵗ=FT(0.025))
+        update_state!(fog_eq_model)
+        ρqᵉ₀ = sum(Array(interior(fog_eq_model.moisture_density)))
+        time_step!(fog_eq_model, FT(5))
+        ρqᵉ₁ = sum(Array(interior(fog_eq_model.moisture_density)))
+        @test isapprox(ρqᵉ₁, ρqᵉ₀; rtol=FT(1e-4))
+
+        # 4. Stiff BulkSensibleHeatFlux on :ρs (StaticEnergy component test): maximum principle
+        #    and isothermal compression invariance.
+        se_heat = BulkSensibleHeatFlux(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=FT(315))
+        se_model = AtmosphereModel(grid; formulation=:StaticEnergy, closure=weak_closure,
+                                   boundary_conditions=(; ρE=FieldBoundaryConditions(bottom=se_heat)))
+        set!(se_model; θ=FT(300), u=FT(10))
+        update_state!(se_model)
+        se_prognostic = prognostic_fields(se_model)
+        se_deferred = vertical_boundary_flux_storage(grid, se_prognostic[(:ρu, :ρv, :ρs)])
+        @test se_deferred.ρs isa VerticalBoundaryFluxTendency{<:Field{Center, Center, Nothing}, Nothing,
+                                                              <:Field{Center, Center, Nothing}, Nothing}
+
+        compute_vertical_flux_bc!(se_deferred.ρs, se_prognostic.ρs, se_model, se_model.architecture,
+                                  boundary_condition_args(se_model)...)
+        s₀ = @allowscalar interior(se_model.formulation.specific_energy)[1, 1, 1]
+        pˢ_se = @allowscalar wall_air_pressure(1, 1, 1, grid, Bottom(), nothing,
+                                               surface_layer_state(se_model), se_model.thermodynamic_constants)
+        s_bf = se_prognostic.ρs.boundary_conditions.bottom.condition
+        sˢ = @allowscalar wall_thermodynamic_value(1, 1, 1, grid, Bottom(), s_bf.formulation, s_bf,
+                                                    FT(315), surface_layer_state(se_model), pˢ_se)
+
+        apply_deferred_vertical_boundary_fluxes!(se_deferred, se_prognostic, keys(se_deferred), grid, FT(10))
+        se_scheme = implicit_step_scheme(nothing, continuity_density(se_model.dynamics),
+                                         se_deferred.ρs.bottom_damping, se_deferred.ρs.top_damping)
+        se_scratch = implicit_step_scratch(AcousticSubstepper(grid, dynamics.time_discretization;
+                                                              prognostic_momentum=se_model.momentum),
+                                           se_model.timestepper.implicit_solver)
+        @apply_regionally implicit_steps_in_place!([(se_prognostic.ρs, closure_scalar_index(se_model, :ρs), se_scheme, (; w=se_model.velocities.w))],
+                                                    se_model.timestepper.implicit_solver, se_scratch,
+                                                    se_model.closure, se_model.closure_fields, se_model.clock,
+                                                    fields(se_model), FT(10), continuity_density(se_model.dynamics))
+        ρᵈ₁ = @allowscalar continuity_density(se_model.dynamics)[1, 1, 1]
+        s₁ = Array(interior(se_prognostic.ρs)[:, :, 1]) ./ ρᵈ₁
+        @test all(s₀ .< s₁ .<= sˢ)
+
+        # Isothermal StaticEnergy column under compression preserves s ≡ sˢ.
+        Tˢ_se = FT(300)
+        iso_se_heat = BulkSensibleHeatFlux(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=Tˢ_se)
+        iso_se_model = AtmosphereModel(grid; formulation=:StaticEnergy, closure=weak_closure,
+                                       boundary_conditions=(; ρE=FieldBoundaryConditions(bottom=iso_se_heat)))
+        set!(iso_se_model; θ=FT(300), u=FT(10))
+        update_state!(iso_se_model)
+        iso_se_prog = prognostic_fields(iso_se_model)
+        iso_se_def = vertical_boundary_flux_storage(grid, iso_se_prog[(:ρu, :ρv, :ρs)])
+        s_bf_iso = iso_se_prog.ρs.boundary_conditions.bottom.condition
+        pˢ_iso_se = @allowscalar wall_air_pressure(1, 1, 1, grid, Bottom(), nothing,
+                                                   surface_layer_state(iso_se_model), iso_se_model.thermodynamic_constants)
+        sˢ_iso = @allowscalar wall_thermodynamic_value(1, 1, 1, grid, Bottom(), s_bf_iso.formulation, s_bf_iso,
+                                                       Tˢ_se, surface_layer_state(iso_se_model), pˢ_iso_se)
+        compressed_ρᵈ = CenterField(grid)
+        @allowscalar for k in 1:size(grid, 3)
+            ρk = continuity_density(iso_se_model.dynamics)[1, 1, k]
+            interior(compressed_ρᵈ)[:, :, k] .= ρk
+            interior(iso_se_prog.ρs)[:, :, k] .= sˢ_iso * ρk
+        end
+        fill_halo_regions!(compressed_ρᵈ)
+        fill_halo_regions!(iso_se_prog.ρs)
+        compute_vertical_flux_bc!(iso_se_def.ρs, iso_se_prog.ρs, iso_se_model, iso_se_model.architecture,
+                                  boundary_condition_args(iso_se_model)...)
+        @allowscalar begin
+            interior(compressed_ρᵈ)[:, :, 1] .*= FT(1.10)
+            interior(iso_se_prog.ρs)[:, :, 1] .*= FT(1.10)
+        end
+        fill_halo_regions!(compressed_ρᵈ)
+        apply_deferred_vertical_boundary_fluxes!(iso_se_def, iso_se_prog, keys(iso_se_def), grid, FT(10))
+        iso_se_scheme = implicit_step_scheme(nothing, compressed_ρᵈ,
+                                             iso_se_def.ρs.bottom_damping, iso_se_def.ρs.top_damping)
+        @apply_regionally implicit_steps_in_place!([(iso_se_prog.ρs, closure_scalar_index(iso_se_model, :ρs), iso_se_scheme, (; w=iso_se_model.velocities.w))],
+                                                    iso_se_model.timestepper.implicit_solver, se_scratch,
+                                                    iso_se_model.closure, iso_se_model.closure_fields, iso_se_model.clock,
+                                                    fields(iso_se_model), FT(10), continuity_density(iso_se_model.dynamics))
+        s_iso = Array(interior(iso_se_prog.ρs))[:, :, 1] ./ Array(interior(compressed_ρᵈ))[:, :, 1]
+        @test isapprox(s_iso, fill(sˢ_iso, 4, 4); rtol=100 * eps(FT))
+    end
+end
+Oceananigans.defaults.FloatType = Float64
