@@ -12,7 +12,7 @@
 #####
 
 """
-    modal_pass!(x, δ, fast, op, model, ρχ_name; solve = nothing, scale = nothing)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Add to the state `x` (u, v, ρχ, pˢ) the corrections of the gravity-wave operator `fast` (`SpectralGravityWaveOperator`, stage 1)
 applied in vertical modes to the state `δ`. Per harmonic and mode, with ĝδ, ĝP the modal coefficients of δ:
@@ -42,7 +42,7 @@ function modal_pass!(x, δ, fast, op, model, ρχ_name; solve = nothing, scale =
 end
 
 """
-    layer_derivatives!(op, model, Φ, Π)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The derivatives of the semi-Lagrangian tendencies: the divergence of the mass flux per layer (continuity), ∇Φ and ∇Π of the
 layer fields `Φ`, `Π` (N × Nz). Read them with `mass_flux_divergence(op)`, `geopotential_gradient_fields(op)` /
@@ -66,7 +66,7 @@ geopotential_gradient_fields(op) = (grid_data(op.grid_scratch.Eˣ), grid_data(op
 @inline geopotential_gradient(i, k, ∇Φ::Tuple) = @inbounds (∇Φ[1][i, k], ∇Φ[2][i, k])   # as `exner_gradient`
 
 """
-    surface_gradient(op, s)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 (∂ₓs, ∂ᵧs) of the 2-D field `s` (a vector of the points), below the last degree, as `grid_gradient!`.
 """
@@ -79,7 +79,7 @@ function surface_gradient(op, s)
 end
 
 """
-    layer_velocity_divergence!(out, op, u, v)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The divergence of the layer winds `u`, `v` (N × Nz) into `out` (N × Nz).
 """

@@ -424,7 +424,7 @@ function AtmosphereModel(grid;
 end
 
 """
-    column_physics_closure(dynamics, closure, grid, clock)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `(closure, closure_fields)` for a model with the materialized `dynamics`: the `closure` as it
 is and `nothing`, for which `AtmosphereModel` builds the closure fields and applies the closure in its
@@ -446,8 +446,7 @@ timestepper_uses_dynamics(::Val{:MultirateInfinitesimalStep}) = true
 timestepper_uses_dynamics(s::Symbol) = timestepper_uses_dynamics(Val(s))
 
 """
-    materialize_timestepper(timestepper, dynamics, momentum_advection, grid, prognostic_fields;
-                            implicit_solver, dynamics_stepper_kwargs, timestepper_kwargs...)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the time stepper of an `AtmosphereModel`, built by its constructor from the `timestepper` keyword
 (a name, or `nothing` for the default), the materialized `dynamics` and the materialized

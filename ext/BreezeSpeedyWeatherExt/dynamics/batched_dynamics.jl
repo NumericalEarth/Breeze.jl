@@ -302,7 +302,7 @@ end
 end
 
 """
-    layer_derivatives!(op, model, Φ, Π)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 (Φ, Π: points × Nz layer arrays, e.g. `columns(geopotential)`.) The derivatives of the tendencies without transport: the divergence D of the mass flux of every layer (below the last
 degree), ∇Φ and ∇Π, read through `mass_flux_divergence(op)`, `geopotential_gradient_fields(op)` and

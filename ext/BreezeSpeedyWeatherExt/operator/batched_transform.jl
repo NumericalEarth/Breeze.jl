@@ -274,7 +274,7 @@ function BatchedSpectralTransform(arch, FT, columns::SpectralColumns, max_column
 end
 
 """
-    speedy_transform(T::BatchedSpectralTransform)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The `SpeedyTransforms.SpectralTransform` of the grid that `T` transforms: the transform that a
 `:fft` model has in its place, which SpeedyWeather's functions take. Built on the first call, and kept.

@@ -555,7 +555,7 @@ end
 scalar_tendencies_in_update_state(timestepper) = true
 
 """
-    uses_scalar_tendencies(timestepper)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Whether `timestepper` reads the moisture, microphysical and tracer density tendencies that
 `compute_tendencies!` builds in `update_state!` (the scalar transport and the microphysical sources

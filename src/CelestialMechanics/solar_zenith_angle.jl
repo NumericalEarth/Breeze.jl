@@ -51,7 +51,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the factor ``(r₀ / r)²`` by which the solar irradiance at the top of the atmosphere differs
 from the solar constant on day `day_of_year`, where ``r`` is the Earth–Sun distance and ``r₀`` its mean.
-It is largest near perihelion in early January (about 1.034) and smallest near aphelion in early July (about 0.967).
+It is largest near perihelion in early January (about 1.035) and smallest near aphelion in early July (about 0.967).
 
 Uses the approximation by [Spencer (1971)](@cite spencer1971fourier):
 

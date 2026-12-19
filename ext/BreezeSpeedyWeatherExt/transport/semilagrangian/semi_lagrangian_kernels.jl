@@ -119,7 +119,11 @@ end
 @inline idx(base, n, i) = base + mod(i, n) + 1
 
 # ---------------------------------------------------------------------------------------------
-"""Local (u ê_λ + v ê_φ) → Cartesian (x, y, z) at longitude λ, latitude φ (the one definition; review #10)."""
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the Cartesian components (x, y, z) of the local vector `u ê_λ + v ê_φ` at longitude `λ` and latitude `φ`.
+"""
 @inline function local_to_cartesian(u, v, λ, φ)
     sλ, cλ = sincos(λ); sφ, cφ = sincos(φ)
     return -u * sλ - v * sφ * cλ, u * cλ - v * sφ * sλ, v * cφ
@@ -173,10 +177,8 @@ end
     return θ, λ
 end
 
-"""
-Departure points by midpoint iteration on the unit sphere (3-D Cartesian), shared by all tracers.
-Wind (ws.Vx,Vy,Vz,W) must hold the midpoint-time wind (cartesian_wind!). Writes ws.θd, ws.λd, ws.sd.
-"""
+# Departure points by midpoint iteration on the unit sphere (3-D Cartesian), shared by all tracers.
+# Wind (ws.Vx,Vy,Vz,W) must hold the midpoint-time wind (cartesian_wind!). Writes ws.θd, ws.λd, ws.sd.
 @kernel inbounds = true function _departure!(θd, λd, sd, Vx, Vy, Vz, W, g, Δt, niter, ktop_h, lid, surf)
     I = @index(Global, Linear)
     np = g.npoints
@@ -406,7 +408,7 @@ end
 
 
 """
-    SemiLagrangianGeometry(grid::ColumnGrid; FT = eltype(grid), ArrayType = Array, radius = grid.radius)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Geometry of the semi-Lagrangian kernels for the columns of a spectral column grid. The points are in the order of
 the grid's columns: RingGrids ring order, the same as `spectral_column_grid`. Levels follow the kernel convention,

@@ -153,7 +153,7 @@ modal_formula(solve::Nothing, scale) = GravityWaveTendency(scale)
 modal_formula(solve, scale) = GravityWaveImplicitSolve(solve)
 
 """
-    modal_pass!(x, δ, fast, op, model, ρχ_name; solve = nothing, scale = nothing)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Add to the fields `x` (u, v, ρχ, pˢ) the grid corrections of a modal formula applied to the state or increment `δ`
 (u, v, ρχ, pˢ, and the water of moist air): with `solve = nothing` the linear tendency L δ (`scale`: per-degree
@@ -207,7 +207,7 @@ end
 end
 
 """
-    surface_gradient(op, s)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 (∂ₓs, ∂ᵧs) on the grid of the 2-D field `s` (a vector over the points), kept below the last degree as
 `grid_gradient!` does. The results are views of the scratch of the transform, valid until its next pass.
@@ -248,7 +248,7 @@ end
 end
 
 """
-    layer_velocity_divergence!(out, op, u, v)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The horizontal divergence of the velocity (u, v) of every layer into `out` (points × Nz), as `divergence!` of
 (u/c, v/c) followed by its synthesis (no truncation of the last degree).

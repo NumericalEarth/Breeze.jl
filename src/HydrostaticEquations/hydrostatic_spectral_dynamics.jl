@@ -87,7 +87,7 @@ end
 Base.summary(::SpectralTransform) = "SpectralTransform"
 
 """
-    default_hyperdiffusion_time_scale(truncation)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Damping time, in seconds, of the truncation wavenumber `truncation` by the hyperdiffusion of
 [`SpectralTransform`](@ref) when none is given: 4 hours at T63 and shorter at higher
@@ -118,9 +118,7 @@ materialize_discretization(discretization, grid, dynamics) =
                         "spherical harmonic transforms."))
 
 """
-    spectral_column_grid(architecture = CPU(), FT = Oceananigans.defaults.FloatType;
-                         truncation, σ_faces = nothing, z = nothing,
-                         ring_grid = :octahedral, radius = 6.371e6, halo = 3)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a grid whose cells are the columns of the Gaussian grid of the triangular `truncation`
 (quadratic: alias-free for quadratic terms): an `OrthogonalSphericalShellGrid` with topology

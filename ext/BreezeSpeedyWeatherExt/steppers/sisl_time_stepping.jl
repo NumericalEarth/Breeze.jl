@@ -204,7 +204,7 @@ pack_levels!(dst, field) = pack_levels!(dst, (field,))
 unpack_levels!(field, src) = (unpack_levels!((field,), src); field)
 
 """
-    sigma_velocity!(σ̇, W, pˢ, g)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Layer-centre σ̇ (s⁻¹, positive downward as σ) in the kernel layout (N, Nz; k = 1 at the top), from the vertical mass flux
 `W` (kg m⁻² s⁻¹ on the Nz + 1 faces, k = 1 at the ground, positive upward) and the surface pressure `pˢ` (N): on σ levels
@@ -304,7 +304,7 @@ with 5). 115 hPa gives exactly 12 levels on the L49 hybrid grid (D506b: level ce
 const NESC_TOP_PRESSURE = 11500.0
 
 """
-    default_nesc_top_levels(grid, p₀; pressure = NESC_TOP_PRESSURE)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The number of levels whose centre lies above `pressure` when the surface pressure is `p₀` (12 on the L49 hybrid grid D506b).
 The threshold is provisional on grids other than L49 D506b.
@@ -540,7 +540,7 @@ end
 #####
 
 """
-    SemiLagrangianBuffers(geometry, ntracers; ArrayType, FT)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Kernel-layout (N, Nz) buffers of the SISL step: u, v, σ̇ at time n and n − 1 (for V^{n+½} = 1.5 Vⁿ − 0.5 Vⁿ⁻¹), the
 semi-Lagrangian workspace, and the per-column surface pressure.
@@ -552,7 +552,7 @@ function SemiLagrangianBuffers(geometry, ntracers; ArrayType = Array, FT = Float
 end
 
 """
-    sisl_departure_points!(buffers, geometry, u, v, W, pˢ, g, Δt; first = false, iterations = 2)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Departure points of the step from Breeze fields `u`, `v` (m s⁻¹, centres), the vertical mass flux `W` (kg m⁻² s⁻¹,
 faces, an (N, Nz + 1) array) and `pˢ` (Pa, N). Writes them into `buffers.workspace` (θd, λd, sd) and keeps the
@@ -589,7 +589,7 @@ end
 #####
 
 """
-    sisl_interpolate_scalars!(fields, buffers, geometry, interpolation, pˢ_old, pˢ_new; limiter = true, fixer = true)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Interpolate every field of the tuple `fields` (Breeze centre fields) to the departure points held in
 `buffers.workspace`, in one call of the kernels (all fields as tracers of one array). The Bermejo–Conde fixer
@@ -610,7 +610,7 @@ end
 #####
 
 """
-    sisl_gravity_wave_operator(ts, model, Δt)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 A `SpectralGravityWaveOperator` (steppers/exponential_multirate_infinitesimal_step.jl) built from the shared gravity-wave matrices at
 the isothermal reference `ts.reference_temperature`, with one set of modal arrays and no stage tables. MIS's `modal_tendencies!`,
@@ -714,7 +714,7 @@ end
 end
 
 """
-    sisl_interpolate_velocity!(u, v, buffers, geometry, interpolation, Ω, Δt)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Interpolate the horizontal velocity (Breeze fields, m s⁻¹) to the departure points of `buffers.workspace`. The three Cartesian
 components are interpolated without limiter or fixer, transported to the arrival point by the Rodrigues rotation, projected on the
@@ -739,7 +739,7 @@ end
 #####
 
 """
-    sisl_semi_implicit_correction!(x, y, fast, op, model, Δt, β, ρχ_name)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Solve (I − βΔt L) δx = βΔt L y in vertical modes and add δx to the state `x` (u, v, ρχ, pˢ fields; the explicit SETTLS predictor
 x*). Here `y = x* − 2xⁿ + xⁿ⁻¹` holds increments of the same fields, and L is the linear gravity-wave operator of `fast`
@@ -987,7 +987,7 @@ function deviation_from_reference!(e, x, fast, ρχ_ref, ρχ_name, F = 1, pᵗ 
 end
 
 """
-    linear_tendency!(Lx, e, fast, op, model, ρχ_name)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The linear gravity-wave tendency L e of the deviation `e` from the uniform reference, as fields (u, v, ρχ, pˢ): in modes
 ∂ₜδ = c_ℓ P and ∂ₜP = −λ_m δ, i.e. MIS's back-transform with S.c = c P̂ (the divergence tendency) and S.d = δ̂ (Ĩ, whose
@@ -1167,17 +1167,6 @@ end
 # φ ← φ + a Gⁿ + b Gⁿ⁻¹ on the parents (same layout)
 axpby!(φ, Gⁿ, G⁻, a, b) = (parent(φ) .+= a .* parent(Gⁿ) .+ b .* parent(G⁻); φ)
 
-"""
-    time_step!(model::SemiLagrangianModel, Δt; callbacks = [])
-
-One two-time-level SETTLS semi-implicit semi-Lagrangian step with the classical split (SISL_INTERFACE.md): L is the linear
-gravity-wave operator about a horizontally uniform reference, N = G − L x the rest of the transport-free tendency (physics
-included), and
-    x⁺ − βΔt L x⁺ = [x + (1 − β)Δt L x + ½Δt (2Nⁿ − Nⁿ⁻¹)]_d + ½Δt Nⁿ,
-with the right side R built by interpolation (u, v as a vector with Rodrigues + exact Coriolis; χ and the water mixing ratios per
-unit mass, the latter limited and mass-fixed; pˢ at the arrival point) and the implicit part solved in vertical modes for the
-deviation R − x_ref. The densities are rebuilt with the predicted layer mass; the end of the step is the shared one.
-"""
 # Step breakdown (gate 4): with SISL_TIMING[] on, the device is synchronised at each mark and the time since the
 # previous mark is added to SISL_TIMES[label]. Off by default (no synchronisation).
 const SISL_TIMING = Ref(false)
@@ -1192,6 +1181,17 @@ function sisl_mark!(model, label)
     return nothing
 end
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+One two-time-level SETTLS semi-implicit semi-Lagrangian step with the classical split (SISL_INTERFACE.md): L is the linear
+gravity-wave operator about a horizontally uniform reference, N = G − L x the rest of the transport-free tendency (physics
+included), and
+    x⁺ − βΔt L x⁺ = [x + (1 − β)Δt L x + ½Δt (2Nⁿ − Nⁿ⁻¹)]_d + ½Δt Nⁿ,
+with the right side R built by interpolation (u, v as a vector with Rodrigues + exact Coriolis; χ and the water mixing ratios per
+unit mass, the latter limited and mass-fixed; pˢ at the arrival point) and the implicit part solved in vertical modes for the
+deviation R − x_ref. The densities are rebuilt with the predicted layer mass; the end of the step is the shared one.
+"""
 function OceananigansTimeSteppers.time_step!(model::SemiLagrangianModel, Δt; callbacks = [])
     SL_LID_ACTIVE[] = sl_lid_active(SL_LID_EXTRAP[], model.grid)
     check_scalar_mode(model.timestepper)

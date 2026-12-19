@@ -135,7 +135,7 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size, irr
 end
 
 """
-    launch_g_point_kernel!(arch, grid, worksize, kernel!, args...)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Launch the g-point kernel `kernel!` over `worksize = (Ng, batch_size)` as `launch!` does, but on a GPU
 with work groups of whole 32-g-point columns, `G_POINT_WORKGROUP`, instead of Oceananigans' 16 × 16,
