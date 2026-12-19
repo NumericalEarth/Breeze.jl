@@ -52,11 +52,13 @@ function cloudy_sisl_model(microphysics; timestepper_kwargs = NamedTuple(), time
     return model
 end
 
-# Everything the derivative block writes: w, ρw, W and the derivative scratch (D, ∇Φ, ∇Π), halos included
+# Everything the derivative block writes, halos included: NaN in ρw, W and the derivative scratch (D, ∇Φ, ∇Π), and a wrong finite
+# value in w. Not NaN in w: the Kessler autoconversion evaluates (fast - slow) * blend(w), exactly 0 for finite w when fast == slow,
+# but 0 * NaN = NaN. The claim is that the value of a finite w does not matter.
 function poison!(model)
     op = model.dynamics.discretization
-    for a in (parent(model.velocities.w), parent(model.dynamics.vertical_mass_flux), op.implicit_advection.mass_flux,
-              op.transform.scratch.derivatives)
+    fill!(parent(model.velocities.w), 37)
+    for a in (parent(model.dynamics.vertical_mass_flux), op.implicit_advection.mass_flux, op.transform.scratch.derivatives)
         fill!(a, NaN)
     end
     return nothing
@@ -130,8 +132,8 @@ end
                 @test poisoned[name] == clean[name]
             end
         else
-            # the full path computes w again and its microphysics reads it: the NaN reaches the state
-            @test any(any(isnan, a) for a in values(poisoned))
+            # the full path computes w again and its microphysics reads it: the wrong w changes the state
+            @test any(poisoned[name] != clean[name] for name in keys(clean))
         end
     finally
         EXT.SISL_SKIP_END_TENDENCIES[] = skip_end
