@@ -551,6 +551,110 @@ end
     @test r.drift < 1e-12           # the uniform tracer stays uniform
 end
 
+# The device mass fixer and the device dry-air carry (the defaults, fused_mass_fixer.jl) against the host reductions
+# they replace (`MASS_FIXER[] = :host`, `DRY_AIR_CARRY[] = :host`), on the same state.
+#
+# Mass fixer: both forms read the same cell masses. The host sums them with a Neumaier compensated sum, the device sums
+# each column with the same step and combines the columns in compensated pairs; both are exact to a few eps² of Σ|m|,
+# so after the final rounding the global masses agree unless they lie that close to a midpoint, when they differ by
+# one ulp. The factor M₀ / M or the share (M₀ - M) / Mᵈ then differs by at most a couple of ulps, and each cell by at
+# most one more rounding: a few eps of the largest |ρc|. The bound is 8 eps.
+#
+# Dry-air carry: the cells that lose dry air compute the same expression in both forms. The others receive
+# -mean δ, whose mean is a ratio of two sums of non-negative terms: compensated on the device, pairwise on the host,
+# so it differs by at most ~eps log₂(N Nz) ≈ 15 eps relative. That term is about 1e-3 of ρc here (the water change
+# δ below is 1e-3 of the water), so it moves ρc by far less than eps relative, and the sum with ρc rounds to at most
+# one ulp apart. The bound is 4 eps of the largest |ρc|.
+@testset "Device mass fixer and dry-air carry against their host reference" begin
+    BreezeSpeedyWeatherExt = Base.get_extension(Breeze, :BreezeSpeedyWeatherExt)
+    SW = BreezeSpeedyWeatherExt
+    HE = Breeze.HydrostaticEquations
+    model = spectral_test_model(:mixed_phase_one_moment, :ExponentialMultirateInfinitesimalStep; tracers = (:c, :z))
+    test_grid = model.grid
+    dynamics = model.dynamics
+    g = model.thermodynamic_constants.gravitational_acceleration
+    ρ = dynamics.density
+
+    set!(model; pˢ = 1e5, θ = 300)
+    p = Array(interior(dynamics.pressure))
+    λ = reshape([test_grid.λᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    φ = reshape([test_grid.φᶜᶜᵃ[i, 1] for i in 1:N], N, 1, 1)
+    set!(model; u = 0, v = 0, θ = 300, qᵗ = 1e-2 .* (p ./ 1e5) .^ 2 .* (1 .+ cosd.(φ) .* sind.(2 .* λ) ./ 2))
+    Oceananigans.TimeSteppers.update_state!(model)
+    dry_air() = interior(ρ) .- sum(interior(ρq) for ρq in HE.water_densities(model))
+
+    # c: positive, not uniform per unit of dry air (the factor M₀ / M); z: of no clear sign (the share of the dry air)
+    interior(model.tracers.c) .= 1e-3 .* dry_air() .* (1 .+ cosd.(φ) .* sind.(λ) ./ 10)
+    interior(model.tracers.z) .= dry_air() .* cosd.(φ) .* sind.(λ)
+
+    densities = SW.projected_dry_air_densities(model)
+    water = SW.projected_water_densities(model)
+    @test length(densities) == 2
+    @test !isempty(water)
+    initial = map(f -> copy(parent(f)), densities)
+    initial_interior = map(f -> copy(interior(f)), densities)
+    reset!() = foreach((f, a) -> copyto!(parent(f), a), densities, initial)
+    result() = map(f -> copy(interior(f)), densities)
+    tolerance(host, bound) = bound * eps(FT) * maximum(abs, host)
+
+    # what a projection does to the masses: c gains 1e-3 in places, z gains a positive part
+    function perturb!()
+        interior(model.tracers.c) .*= 1 .+ 1e-3 .* sind.(3 .* λ) .^ 2
+        interior(model.tracers.z) .+= 1e-3 .* dry_air() .* cosd.(φ) .^ 2
+        return nothing
+    end
+    reset!()
+    perturb!()
+    perturbed = result()
+
+    function fixed_with(mode)
+        reset!()
+        default = SW.MASS_FIXER[]
+        SW.MASS_FIXER[] = mode
+        try
+            m = zeros(FT, N, Nz)
+            r = zeros(FT, N, Nz)
+            before = SW.global_mass_fixer_before(test_grid, densities, m, r, water, dynamics, g)
+            perturb!()
+            SW.restore_global_masses!(m, r, test_grid, densities, before, water, dynamics, g)
+        finally
+            SW.MASS_FIXER[] = default
+        end
+        return result()
+    end
+
+    host = fixed_with(:host)
+    device = fixed_with(:device)
+    for (h, d, q) in zip(host, device, perturbed)
+        @test maximum(abs, h .- q) > 0   # the fixer acted
+        @test maximum(abs, d .- h) ≤ tolerance(h, 8)
+    end
+
+    # Dry-air carry: the water before the fill, and a fill that moved 1e-3 of it between the cells (both signs)
+    W = sum(interior(ρq) for ρq in water)
+    total⁻ = reshape(W .* (1 .+ 1e-3 .* sind.(2 .* λ) .* cosd.(φ)), N, Nz)
+
+    function carried_with(mode)
+        reset!()
+        default = SW.DRY_AIR_CARRY[]
+        SW.DRY_AIR_CARRY[] = mode
+        try
+            SW.carry_with_dry_air!(model, densities, water, total⁻, zeros(FT, N, Nz), zeros(FT, N, Nz))
+        finally
+            SW.DRY_AIR_CARRY[] = default
+        end
+        return result()
+    end
+
+    host = carried_with(:host)
+    device = carried_with(:device)
+    for (h, d, a) in zip(host, device, initial_interior)
+        @test maximum(abs, h .- a) > 0   # the carry moved something
+        @test maximum(abs, d .- h) ≤ tolerance(h, 4)
+    end
+    reset!()
+end
+
 @testset "Uniform tracer of dry air under SSPRK3 in a flow that rains [mixed phase]" begin
     r = raining_tracer_run(Breeze.Microphysics.MixedPhaseEquilibrium(FT), :SSPRungeKutta3, 300, 10)
     @test r.rain > 0
