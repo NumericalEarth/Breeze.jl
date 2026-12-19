@@ -161,12 +161,19 @@ struct WaterContentArguments{M}
     model :: M
 end
 
+# The liquid fraction of each condensate. The names are in the type, so each `Val(name)` is a constant: a map
+# of a closure over the names left `condensate_liquid_fraction` to runtime dispatch, and the tuple of the
+# fractions not inferred, nor then the arguments of the kernels that hold it, nor their `launch!`
+@generated function condensate_liquid_fractions(microphysics, ::Val{names}) where names
+    return Expr(:tuple, (:(AtmosphereModels.condensate_liquid_fraction(microphysics, $(Val(name)))) for name in names)...)
+end
+
 water_content_arguments(model) = WaterContentArguments(model)
 
 function water_content_arguments(model, f::F) where F
     microphysics = model.microphysics
     condensate_names = AtmosphereModels.condensate_field_names(microphysics)
-    liquid_fractions = map(name -> AtmosphereModels.condensate_liquid_fraction(microphysics, Val(name)), condensate_names)
+    liquid_fractions = condensate_liquid_fractions(microphysics, Val(condensate_names))
     return (f(model.formulation), f(model.dynamics), f(model.thermodynamic_constants), f(microphysics), f(model.microphysical_fields),
             f(AtmosphereModels.specific_prognostic_moisture(model)), f(model.temperature), f(liquid_fractions))
 end
@@ -355,7 +362,7 @@ function buoyancy_tangent_state(formulation::LiquidIcePotentialTemperatureFormul
     constants = model.thermodynamic_constants
     water = hydrostatic_water_fields(microphysics, model.microphysical_fields)
     condensate_names = AtmosphereModels.condensate_field_names(microphysics)
-    liquid_fractions = map(name -> AtmosphereModels.condensate_liquid_fraction(microphysics, Val(name)), condensate_names)
+    liquid_fractions = condensate_liquid_fractions(microphysics, Val(condensate_names))
     condensates = Tuple(NamedTuple{condensate_names}(model.microphysical_fields)) # selected at compile time
 
     return (; χ = formulation.potential_temperature, T = model.temperature,
