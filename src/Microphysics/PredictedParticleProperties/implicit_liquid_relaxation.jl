@@ -14,8 +14,12 @@
 #     later stage has already been brought toward saturation by an earlier one, and its vapor
 #     excess alone would add almost nothing to the cloud the stage starts from. Cloud also sees
 #     the subgrid condensation correlation Γ;
+#   * the external forcing Aˡ of the vapor excess (`external_vapor_excess_forcing`: adiabatic
+#     cooling and expansion) acts over the stage too. The update is the backward-Euler step of
+#     ∂ₜx = Aˡ - Σε x, so the excess x above includes Aˡ Δt. In steady ascent it then settles at
+#     Aˡ / Σε for any stage interval, and not at Aˡ (1 / Σε + Δt);
 #   * their relaxation coefficients are evaluated at that same state. Cloud can evaporate
-#     at most the stage remainder c̃, so its target is max(0, max(0, c̃) + (qᵛ - qᵛ⁺ˡ + Γ) / ξˡ),
+#     at most the stage remainder c̃, so its target is max(0, max(0, c̃) + (qᵛ - qᵛ⁺ˡ + Aˡ Δt + Γ) / ξˡ),
 #     which is non-negative where transport leaves a negative remainder too.
 #
 # Cloud and rain draw on one vapor excess, so they are relaxed together
@@ -138,7 +142,8 @@ so the relaxation keeps its bounds.
 # `cloud_relaxation` and `rain_relaxation` are the relaxation coefficients that the coupled
 # explicit rates were built with (`coupled_saturation_adjustment_rates`), at the same state.
 @inline function implicit_liquid_vapor_rates(stage, liquid_rates, p3, ρ, ℳ, state, constants,
-                                             cloud_water_adjustment, cloud_relaxation, rain_relaxation, Γ)
+                                             cloud_water_adjustment, cloud_relaxation, rain_relaxation, Γ,
+                                             temperature_tendency, pressure_tendency)
     FT = typeof(ρ)
     parameters = p3.process_rates
     τ = parameters.sink_limiting_timescale
@@ -158,7 +163,10 @@ so the relaxation keeps its bounds.
     # separate the two states. Vapor that transport moved between them is weighted likewise,
     # and deposition by the latent heat of vaporization, for want of the heat the stage starts
     # from; TODO: diagnose the thermodynamic state of the stage start instead.
-    vapor_excess = qᵛ - qᵛ⁺ˡ + ξˡ * stage.Δqᵛ
+    #
+    # The external forcing Aˡ changes the excess over the stage, so it is added over the interval.
+    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, state.P, temperature_tendency, pressure_tendency, constants)
+    vapor_excess = qᵛ - qᵛ⁺ˡ + ξˡ * stage.Δqᵛ + stage.Δt * Aˡ
     # Tiny cloud in subsaturated air evaporates no slower than over `sink_limiting_timescale`
     subsaturated = vapor_excess / max(qᵛ⁺ˡ, FT(parameters.floors.divisor)) <
                    -parameters.subsaturation_evaporation_threshold
