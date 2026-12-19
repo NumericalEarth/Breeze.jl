@@ -366,7 +366,7 @@ function solve_clear_sky_pair!(rtm, clear, model)
                                surface.surface_temperature, surface.surface_emissivity, radii...)
 
         for sky in (rtm, clear)
-            launch!(arch, grid, (batch_size, faces), _sum_g_point_fluxes!,
+            launch_sum_g_point_fluxes!(arch, grid, (batch_size, faces),
                     sky.upwelling_longwave_flux, sky.downwelling_longwave_flux,
                     sky.atmospheric_state, Nx, column_offset, gas_model.longwave_weights)
         end
@@ -378,7 +378,7 @@ function solve_clear_sky_pair!(rtm, clear, model)
                                surface.direct_surface_albedo, surface.diffuse_surface_albedo, radii...)
 
         for sky in (rtm, clear)
-            launch!(arch, grid, (batch_size, faces), _sum_g_point_fluxes!,
+            launch_sum_g_point_fluxes!(arch, grid, (batch_size, faces),
                     sky.upwelling_shortwave_flux, sky.downwelling_shortwave_flux,
                     sky.atmospheric_state, Nx, column_offset, gas_model.shortwave_weights)
         end
