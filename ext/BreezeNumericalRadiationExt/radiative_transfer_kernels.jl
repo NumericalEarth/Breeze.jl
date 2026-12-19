@@ -261,21 +261,24 @@ end
 
 Launch the g-point sums over `worksize = (batch_size, faces)`. On the CPU it is `launch!` of
 `_sum_g_point_fluxes!`. On a GPU it is `_staged_sum_g_point_fluxes!`, which gives the same
-results, bitwise: per `(c, k)` one work item still adds `w * flux` over `g = 1:Ng` in order, but
-its block first copies its columns' contiguous `(Ng, SUM_G_POINT_COLUMNS)` slab of the workspace
-into local memory, consecutive work items reading consecutive addresses. The plain kernel reads
-`workspace[g, c, k]` with stride `Ng` across work items, poorly coalesced.
+results, bitwise: per `(c, k)` one work item still adds `w * flux` over `g = 1:Ng` in order, into
+one accumulator. Its block of `SUM_G_POINT_COLUMNS` columns copies the workspace through local
+memory `SUM_G_POINT_CHUNK` g points at a time, consecutive work items reading consecutive
+addresses (runs of `SUM_G_POINT_CHUNK` values per column). The plain kernel reads `workspace[g, c, k]`
+with stride `Ng` across work items, poorly coalesced.
 """
 launch_sum_g_point_fluxes!(arch, grid, worksize, args...) = launch!(arch, grid, worksize, _sum_g_point_fluxes!, args...)
 
-# Columns per block of the staged sums: two (Ng + 1) × 64 local tiles, 16.5 KiB for Float32 and Ng = 32
-const SUM_G_POINT_COLUMNS = 64
+# Columns per block and g points per staged chunk: two (8 + 1) × 128 local tiles, 9 KiB for Float32,
+# small enough for full occupancy on an A100
+const SUM_G_POINT_COLUMNS = 128
+const SUM_G_POINT_CHUNK = 8
 
 function launch_sum_g_point_fluxes!(arch::GPU, grid, worksize::NTuple{2, Int}, upwelling, downwelling,
                                     workspace, Nx, column_offset, weights)
     prod(worksize) == 0 && return nothing
     Ng = length(weights)
-    # Whole blocks only, so that every work item reaches the barrier; the kernel skips the columns past the batch
+    # Whole blocks only, so that every work item reaches the barriers; the kernel skips the columns past the batch
     Nb, faces = worksize
     padded = (cld(Nb, SUM_G_POINT_COLUMNS) * SUM_G_POINT_COLUMNS, faces)
     loop! = _staged_sum_g_point_fluxes!(device(arch), StaticSize((SUM_G_POINT_COLUMNS, 1)), StaticSize(padded))
@@ -283,52 +286,58 @@ function launch_sum_g_point_fluxes!(arch::GPU, grid, worksize::NTuple{2, Int}, u
     return nothing
 end
 
-# The tile rows are padded to Ng + 1 so that the work items' reads `tile[g, t]` fall in different banks.
+# The tile rows are padded to SUM_G_POINT_CHUNK + 1 (odd) so that the work items' reads `tile[g, t]` fall in
+# different banks. On the CPU, KernelAbstractions splits the kernel at each barrier: the accumulators are
+# private memory and the indices are taken again after each barrier.
 @kernel function _staged_sum_g_point_fluxes!(upwelling, downwelling, workspace, Nx, column_offset, weights,
                                              ::Val{Ng}) where Ng
-    t, _ = @index(Local, NTuple)
-    c, kᶠ = @index(Global, NTuple)
-
-    Nc = SUM_G_POINT_COLUMNS
-    Nb = batch_columns(workspace)
-    k = number_of_grid_faces(workspace) + 1 - kᶠ
-    c₀ = c - t # the block's columns are c₀ + 1:c₀ + Nc
-    tile_up = @localmem eltype(workspace) (Ng + 1, SUM_G_POINT_COLUMNS)
-    tile_dn = @localmem eltype(workspace) (Ng + 1, SUM_G_POINT_COLUMNS)
-
-    # Copy the slab workspace[1:Ng, c₀ + 1:c₀ + Nc, k], contiguous in memory, element m by work item m mod Nc
-    @inbounds for m in t-1:Nc:Ng * Nc - 1
-        g = m % Ng + 1
-        s = m ÷ Ng + 1
-        if c₀ + s <= Nb
-            tile_up[g, s] = workspace.upwelling[g, c₀ + s, k]
-            tile_dn[g, s] = workspace.downwelling[g, c₀ + s, k]
-        end
+    tile_up = @localmem eltype(workspace) (SUM_G_POINT_CHUNK + 1, SUM_G_POINT_COLUMNS)
+    tile_dn = @localmem eltype(workspace) (SUM_G_POINT_CHUNK + 1, SUM_G_POINT_COLUMNS)
+    ℐ = @private eltype(workspace) (2,)
+    @inbounds begin
+        ℐ[1] = zero(eltype(workspace))
+        ℐ[2] = zero(eltype(workspace))
     end
 
-    @synchronize
+    for g₀ in 0:SUM_G_POINT_CHUNK:Ng - 1
+        # Copy workspace[g₀ + 1:g₀ + G, c₀ + 1:c₀ + Nc, k], element m by work item m mod Nc
+        t, _ = @index(Local, NTuple)
+        c, kᶠ = @index(Global, NTuple)
+        Nc = SUM_G_POINT_COLUMNS
+        G = min(SUM_G_POINT_CHUNK, Ng - g₀)
+        Nb = batch_columns(workspace)
+        k = number_of_grid_faces(workspace) + 1 - kᶠ
+        c₀ = c - t
+        @inbounds for m in t-1:Nc:G * Nc - 1
+            g = m % G + 1
+            s = m ÷ G + 1
+            if c₀ + s <= Nb
+                tile_up[g, s] = workspace.upwelling[g₀ + g, c₀ + s, k]
+                tile_dn[g, s] = workspace.downwelling[g₀ + g, c₀ + s, k]
+            end
+        end
 
-    # Indices again after the barrier: on the CPU, KernelAbstractions splits the kernel there
-    t, _ = @index(Local, NTuple)
+        @synchronize
+
+        t, _ = @index(Local, NTuple)
+        FT = eltype(workspace)
+        @inbounds for g in 1:min(SUM_G_POINT_CHUNK, Ng - g₀)
+            w = convert(FT, weights[g₀ + g])
+            ℐ[1] += w * tile_up[g, t]
+            ℐ[2] += w * tile_dn[g, t]
+        end
+
+        @synchronize
+    end
+
     c, kᶠ = @index(Global, NTuple)
-    FT = eltype(workspace)
-
     if c <= batch_columns(workspace)
         ℓ = c + column_offset
         i = column_i(ℓ, Nx)
         j = column_j(ℓ, Nx)
-        ℐ_up = zero(FT)
-        ℐ_dn = zero(FT)
-
-        @inbounds for g in 1:Ng
-            w = convert(FT, weights[g])
-            ℐ_up += w * tile_up[g, t]
-            ℐ_dn += w * tile_dn[g, t]
-        end
-
         @inbounds begin
-            upwelling[i, j, kᶠ] = ℐ_up
-            downwelling[i, j, kᶠ] = -ℐ_dn
+            upwelling[i, j, kᶠ] = ℐ[1]
+            downwelling[i, j, kᶠ] = -ℐ[2]
         end
     end
 end
