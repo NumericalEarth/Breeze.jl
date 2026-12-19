@@ -15,9 +15,10 @@
 ##### `TwoLevelDecay` (Schär et al. 2002) are two formulations of the one type.
 #####
 
-using Oceananigans.Grids: AbstractVerticalCoordinate, AbstractUnderlyingGrid
+using Oceananigans.Grids: AbstractVerticalCoordinate, AbstractUnderlyingGrid, Connected, TwoSided
+using Breeze.Thermodynamics: Thermodynamics
 
-struct TerrainFollowingVerticalDiscretization{C, D, E, F, FM} <: AbstractVerticalCoordinate
+struct TerrainFollowingVerticalDiscretization{C, D, E, F, FM, S} <: AbstractVerticalCoordinate
     "Face-centered reference coordinate r"
     cᵃᵃᶠ :: C
     "Cell-centered reference coordinate r"
@@ -32,6 +33,8 @@ struct TerrainFollowingVerticalDiscretization{C, D, E, F, FM} <: AbstractVertica
     Δ⁻¹ᵃᵃᶜ :: F
     "Terrain-decay formulation (LinearDecay | TwoLevelDecay) — the generator of σ and the slopes"
     formulation :: FM
+    "Host-side storage for interpolated donor heights on a Yin-Yang panel"
+    seam_heights :: S
 end
 
 """
@@ -43,7 +46,7 @@ The terrain components inside `formulation` are filled later by
 [`materialize_terrain!`](@ref) once the horizontal grid exists.
 """
 TerrainFollowingVerticalDiscretization(r_faces; formulation = LinearDecay()) =
-    TerrainFollowingVerticalDiscretization(r_faces, nothing, nothing, nothing, nothing, nothing, formulation)
+    TerrainFollowingVerticalDiscretization(r_faces, nothing, nothing, nothing, nothing, nothing, formulation, nothing)
 
 const TFVD = TerrainFollowingVerticalDiscretization
 const RegularTerrainFollowingVerticalDiscretization = TerrainFollowingVerticalDiscretization{<:Any, <:Any, <:Any, <:Number}
@@ -64,7 +67,7 @@ Oceananigans.Grids.coordinate_summary(::Oceananigans.Grids.Bounded, z::TFVD, nam
 # reference coordinate arrays are built later by `generate_coordinate`.
 function Oceananigans.Grids.validate_dimension_specification(T, ξ::TFVD, dir, N, FT)
     cᶠ = Oceananigans.Grids.validate_dimension_specification(T, ξ.cᵃᵃᶠ, dir, N, FT)
-    return TerrainFollowingVerticalDiscretization(cᶠ, ξ.cᵃᵃᶜ, ξ.Δᵃᵃᶠ, ξ.Δᵃᵃᶜ, ξ.Δ⁻¹ᵃᵃᶠ, ξ.Δ⁻¹ᵃᵃᶜ, ξ.formulation)
+    return TerrainFollowingVerticalDiscretization(cᶠ, ξ.cᵃᵃᶜ, ξ.Δᵃᵃᶠ, ξ.Δᵃᵃᶜ, ξ.Δ⁻¹ᵃᵃᶠ, ξ.Δ⁻¹ᵃᵃᶜ, ξ.formulation, nothing)
 end
 
 Adapt.adapt_structure(to, z::TFVD) =
@@ -74,16 +77,19 @@ Adapt.adapt_structure(to, z::TFVD) =
                                            Adapt.adapt(to, z.Δᵃᵃᶜ),
                                            Adapt.adapt(to, z.Δ⁻¹ᵃᵃᶠ),
                                            Adapt.adapt(to, z.Δ⁻¹ᵃᵃᶜ),
-                                           Adapt.adapt(to, z.formulation))
+                                           Adapt.adapt(to, z.formulation), nothing)
 
-Oceananigans.Architectures.on_architecture(arch, z::TFVD) =
-    TerrainFollowingVerticalDiscretization(Oceananigans.Architectures.on_architecture(arch, z.cᵃᵃᶠ),
-                                           Oceananigans.Architectures.on_architecture(arch, z.cᵃᵃᶜ),
-                                           Oceananigans.Architectures.on_architecture(arch, z.Δᵃᵃᶠ),
-                                           Oceananigans.Architectures.on_architecture(arch, z.Δᵃᵃᶜ),
-                                           Oceananigans.Architectures.on_architecture(arch, z.Δ⁻¹ᵃᵃᶠ),
-                                           Oceananigans.Architectures.on_architecture(arch, z.Δ⁻¹ᵃᵃᶜ),
-                                           Oceananigans.Architectures.on_architecture(arch, z.formulation))
+function Oceananigans.Architectures.on_architecture(arch, z::TFVD)
+    formulation = on_architecture(arch, z.formulation)
+    heights = isnothing(z.seam_heights) ? nothing : empty_seam_heights(formulation)
+    return TerrainFollowingVerticalDiscretization(on_architecture(arch, z.cᵃᵃᶠ),
+                                                  on_architecture(arch, z.cᵃᵃᶜ),
+                                                  on_architecture(arch, z.Δᵃᵃᶠ),
+                                                  on_architecture(arch, z.Δᵃᵃᶜ),
+                                                  on_architecture(arch, z.Δ⁻¹ᵃᵃᶠ),
+                                                  on_architecture(arch, z.Δ⁻¹ᵃᵃᶜ),
+                                                  formulation, heights)
+end
 
 # Build the reference (r) coordinate arrays exactly like a static z grid; the
 # formulation's terrain components start as `nothing` (skeleton) and are filled
@@ -99,7 +105,7 @@ function Oceananigans.Grids.generate_coordinate(FT, topo, size, halo, coordinate
     # Allocate the formulation's terrain-component arrays (zero-filled; the
     # bottom of the domain is taken as z = 0, so z_top = Lz). Filled later by
     # `materialize_terrain!`.
-    formulation = allocate_formulation(coordinate.formulation, FT, arch, size, halo, topo, Lz)
+    formulation = allocate_formulation(coordinate.formulation, FT, arch, size, halo, topo, Lz, rᵃᵃᶜ, rᵃᵃᶠ)
     # Oceananigans reads the one-dimensional reciprocal reference spacings
     # `Δr⁻¹ᵃᵃᶜ`, `Δr⁻¹ᵃᵃᶠ` from `grid.z.Δ⁻¹ᵃᵃᶜ`, `grid.z.Δ⁻¹ᵃᵃᶠ`; compute them as
     # Oceananigans does for its own vertical discretizations.
@@ -107,7 +113,9 @@ function Oceananigans.Grids.generate_coordinate(FT, topo, size, halo, coordinate
         Δ_cpu = Oceananigans.Architectures.on_architecture(Oceananigans.Architectures.CPU(), Δ)
         Oceananigans.Architectures.on_architecture(arch, Oceananigans.Grids.reciprocal_metric(Δ_cpu))
     end
-    z = TerrainFollowingVerticalDiscretization(rᵃᵃᶠ, rᵃᵃᶜ, Δrᵃᵃᶠ, Δrᵃᵃᶜ, Δr⁻¹ᵃᵃᶠ, Δr⁻¹ᵃᵃᶜ, formulation)
+    panel = topo[1] === topo[2] === TwoSided{Connected, Connected}
+    heights = panel ? empty_seam_heights(formulation) : nothing
+    z = TerrainFollowingVerticalDiscretization(rᵃᵃᶠ, rᵃᵃᶜ, Δrᵃᵃᶠ, Δrᵃᵃᶜ, Δr⁻¹ᵃᵃᶠ, Δr⁻¹ᵃᵃᶜ, formulation, heights)
     return Lz, z
 end
 
@@ -135,7 +143,7 @@ const TerrainFollowingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Ocean
 # formulation arrays survive the rebuild.
 @inline Oceananigans.Grids.cpu_face_constructor_z(grid::TerrainFollowingGrid) =
     TerrainFollowingVerticalDiscretization(Oceananigans.Grids.cpu_face_constructor_r(grid);
-                                            formulation = Oceananigans.Architectures.on_architecture(Oceananigans.Architectures.CPU(), grid.z.formulation))
+                                            formulation = terrain_constructor(architecture(grid), grid))
 
 @inline Oceananigans.Operators.σⁿ(i, j, k, grid::TerrainFollowingGrid, ℓx, ℓy, ℓz) =
     terrain_following_σ(i, j, k, grid, grid.z.formulation, ℓx, ℓy, ℓz)
@@ -148,6 +156,12 @@ const TerrainFollowingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Ocean
 @inline Oceananigans.Grids.znode(i, j, k, grid::TerrainFollowingGrid, ℓx, ℓy, ℓz) =
     rnode(i, j, k, grid, ℓx, ℓy, ℓz) +
     terrain_following_Δz_surface(i, j, k, grid, grid.z.formulation, ℓx, ℓy, ℓz)
+
+@inline function Thermodynamics.vertical_distance_to_face(i, j, k, kᶠ, grid::TerrainFollowingGrid)
+    zᶜ = znode(i, j, k, grid, Center(), Center(), Center())
+    zᶠ = znode(i, j, kᶠ, grid, Center(), Center(), Face())
+    return abs(zᶜ - zᶠ)
+end
 
 # `set!(field, f)` evaluates the initialiser at `node(i, j, k, grid, ℓx, ℓy, ℓz)`,
 # which nullifies Flat dimensions and then delegates to `Oceananigans.Grids._node`

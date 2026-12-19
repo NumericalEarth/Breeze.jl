@@ -5,13 +5,14 @@ using Breeze
 using CUDA: @allowscalar
 
 using Oceananigans
-using Oceananigans.BoundaryConditions: Bottom
+using Oceananigans.BoundaryConditions: Bottom, Top
 using Oceananigans.Grids: XDirection, znode
 using Oceananigans.Models: BoundaryConditionOperation
 using Oceananigans.Operators: Δzᶜᶜᶠ, Δzᶜᶜᶜ
 using Breeze.AtmosphereModels: surface_pressure
-using Breeze.BoundaryConditions: wall_air_pressure, surface_layer_state
-using Breeze.Thermodynamics: hydrostatic_pressure, dry_air_gas_constant, vapor_gas_constant,
+using Breeze.TerrainFollowingDiscretization: SLEVEDecay
+using Breeze.BoundaryConditions: evaluation_height, wall_air_pressure, surface_layer_state
+using Breeze.Thermodynamics: extrapolate_hydrostatic_pressure, hydrostatic_pressure, dry_air_gas_constant, vapor_gas_constant,
                               potential_temperature_from_temperature, saturation_specific_humidity,
                               surface_density, ExnerReferenceState
 using Test
@@ -245,6 +246,66 @@ using Test
         # Invalid switches must not silently enable the automatic reference.
         @test_throws ArgumentError CompressibleDynamics(ExplicitTimeStepping(); reference_state=false)
         @test_throws ArgumentError CompressibleDynamics(ExplicitTimeStepping(); reference_state=:typo)
+    end
+
+    @testset "Hydrostatic extrapolation in an isothermal column" begin
+        # For a fixed scale height the exact profile is exponential in altitude.
+        # Test both signs against that profile at independently chosen heights.
+        g, H = 9.81, 8000
+        pressure(z) = 100000 * exp(-z / H)
+        p = pressure(1000)
+        ρ = p / (g * H)
+        @test extrapolate_hydrostatic_pressure(p, ρ, -300, g) ≈ pressure(700)
+        @test extrapolate_hydrostatic_pressure(p, ρ, 0, g) == p
+        @test extrapolate_hydrostatic_pressure(p, ρ, 500, g) ≈ pressure(1500)
+    end
+
+    @testset "SLEVE pressure at the first physical center and walls" begin
+        formulation = SLEVEDecay(flat_fraction=0.5, decay_scale=0.5)
+        z = TerrainFollowingVerticalDiscretization(collect(0:500:10000); formulation)
+        grid = RectilinearGrid(default_arch; size=(12, 20), x=(0, 120000), z, topology=(Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 1000)
+
+        θ = 300
+        dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature=θ)
+        model = AtmosphereModel(grid; dynamics)
+        constants = model.thermodynamic_constants
+        g = constants.gravitational_acceleration
+        R = dry_air_gas_constant(constants)
+        cᵖ = constants.dry_air.heat_capacity
+        ref = model.dynamics.reference_state
+        pˢ = ref.surface_pressure[1, 1, 1]
+        pˢᵗ = model.dynamics.standard_pressure
+        Πˢ = (pˢ / pˢᵗ)^(R / cᵖ)
+
+        # Map r = 250 m independently. Half the physical layer thickness
+        # would put the pressure sample about 4.5 m too high.
+        h = 250 + 1000 * sinh(1.9) / sinh(2) - 1000
+        ρˢ = pˢ / (R * θ * Πˢ)
+        p¹ = ref.pressure[1, 1, 1]
+        ρ¹ = ref.density[1, 1, 1]
+        @test pˢ - p¹ ≈ g * h * (ρˢ + ρ¹) / 2
+
+        # Wall fluxes diagnose pressure using the local hydrostatic scale height.
+        fields = (p=ref.pressure, ρ=ref.density)
+        @test evaluation_height(1, 1, grid, nothing) ≈ h
+        @test wall_air_pressure(1, 1, 1, grid, Bottom(), nothing, fields, constants) ≈ p¹ * exp(g * h * ρ¹ / p¹)
+
+        # The cold start integrates Exner pressure continuously to that same height.
+        set!(model; θ, ρ=HydrostaticallyBalancedDensity())
+        Π¹ = (model.dynamics.pressure[1, 1, 1] / pˢᵗ)^(R / cᵖ)
+        @test Π¹ ≈ Πˢ - g * h / (cᵖ * θ)
+
+        # Put the cutoff at the last center. It lies 250 m below the lid
+        # even though the lower face of that cell has moved upward.
+        formulation = SLEVEDecay(flat_fraction=0.975, decay_scale=1)
+        z = TerrainFollowingVerticalDiscretization(collect(0:500:10000); formulation)
+        grid = RectilinearGrid(default_arch; size=(12, 20), x=(0, 120000), z, topology=(Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 1000)
+        fields = (p=CenterField(grid), ρ=CenterField(grid))
+        set!(fields.p, 30000)
+        set!(fields.ρ, 0.4)
+        @test wall_air_pressure(1, 1, 20, grid, Top(), nothing, fields, constants) ≈ 30000 * exp(-g * 250 * 0.4 / 30000)
     end
 
     @testset "Cold start agrees with its own reference over terrain" begin
