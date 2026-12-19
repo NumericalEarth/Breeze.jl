@@ -19,12 +19,6 @@
 # the host of `restore_global_masses!`, the form it replaces (the reference of its tests)
 const MASS_FIXER = Ref(:device)
 
-@inline function neumaier(total, carry, a)
-    t = total + a
-    carry += ifelse(abs(total) ≥ abs(a), (total - t) + a, (a - t) + total)
-    return t, carry
-end
-
 # Two partial sums with their carries
 @inline function combine_sums(s₁, c₁, s₂, c₂)
     t, c = neumaier(s₁, c₁ + c₂, s₂)
@@ -40,7 +34,7 @@ end
     hi = typemin(FT)
     @inbounds for k in 1:Nz
         Δz = Δzᶜᶜᶜ(i, 1, k, grid)
-        ρᵈ = layer_pressure_thickness(i, 1, k, A, B, pˢ) / (g * Δz) - water_sum(i, 1, k, ρqˣ)
+        ρᵈ = dry_air_density(i, 1, k, grid, A, B, pˢ, g, water_sum(i, 1, k, ρqˣ))
         m = convert(FT, Azᶜᶜᵃ(i, 1, k, grid) * Δz * ρc[i, 1, k])
         r = convert(FT, ρc[i, 1, k] / ρᵈ)
         s, c = neumaier(s, c, m)
@@ -78,7 +72,7 @@ end
     s = c = zero(FT)
     @inbounds for k in 1:Nz
         Δz = Δzᶜᶜᶜ(i, 1, k, grid)
-        ρᵈ = layer_pressure_thickness(i, 1, k, A, B, pˢ) / (g * Δz) - water_sum(i, 1, k, ρqˣ)
+        ρᵈ = dry_air_density(i, 1, k, grid, A, B, pˢ, g, water_sum(i, 1, k, ρqˣ))
         m = convert(FT, Azᶜᶜᵃ(i, 1, k, grid) * Δz * ρᵈ)
         s, c = neumaier(s, c, m)
     end
@@ -175,8 +169,7 @@ end
 @kernel function _add_mass_fixer_dry_air_shares!(densities, grid, C, ρqˣ, A, B, pˢ, g)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        Δz = Δzᶜᶜᶜ(i, j, k, grid)
-        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δz) - water_sum(i, j, k, ρqˣ)
+        ρᵈ = dry_air_density(i, j, k, grid, A, B, pˢ, g, water_sum(i, j, k, ρqˣ))
         ntuple(Val(length(densities))) do d
             C[1, d] == 2 && (densities[d][i, j, k] += C[2, d] * ρᵈ)
             nothing
@@ -252,7 +245,7 @@ const DRY_AIR_CARRY = Ref(:device)
     @inbounds begin
         V = cell_volume(i, j, k, grid)
         δ = water_sum(i, j, k, ρqˣ) - total⁻[i, k]
-        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δzᶜᶜᶜ(i, j, k, grid)) - total⁻[i, k]
+        ρᵈ = dry_air_density(i, j, k, grid, A, B, pˢ, g, total⁻[i, k])
         lost = δ > 0
         return ifelse(lost, V * δ * ρc[i, j, k] / ρᵈ, zero(δ)), ifelse(lost, V * δ, zero(δ)), δ, V
     end

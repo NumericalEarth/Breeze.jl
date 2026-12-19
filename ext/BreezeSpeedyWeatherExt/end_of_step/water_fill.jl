@@ -302,14 +302,9 @@ end
 # surface pressure.
 @kernel function _mass_taken_with_dry_air!(taken, dry, grid, ρc, ρqˣ, total⁻, A, B, pˢ, g)
     i, j, k = @index(Global, NTuple)
-    @inbounds begin
-        V = cell_volume(i, j, k, grid)
-        δ = water_sum(i, j, k, ρqˣ) - total⁻[i, k]
-        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δzᶜᶜᶜ(i, j, k, grid)) - total⁻[i, k]
-        lost = δ > 0
-        taken[i, k] = ifelse(lost, V * δ * ρc[i, j, k] / ρᵈ, zero(δ))
-        dry[i, k] = ifelse(lost, V * δ, zero(δ))
-    end
+    mass, moved, _, _ = taken_with_dry_air(i, j, k, grid, ρc, ρqˣ, total⁻, A, B, pˢ, g)   # fused_mass_fixer.jl
+    @inbounds taken[i, k] = mass
+    @inbounds dry[i, k] = moved
 end
 
 @kernel function _carry_with_dry_air!(ρc, grid, ρqˣ, total⁻, taken, mean)

@@ -258,13 +258,24 @@ end
     end
 end
 
+# The dry-air density of a cell: the layer density of the surface pressure less the water density `ρʷ` of the cell
+@inline dry_air_density(i, j, k, grid, A, B, pˢ, g, ρʷ) =
+    layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δzᶜᶜᶜ(i, j, k, grid)) - ρʷ
+
+# One step of a Neumaier compensated sum: the new total and the accumulated carry
+@inline function neumaier(total, carry, a)
+    t = total + a
+    carry += ifelse(abs(total) ≥ abs(a), (total - t) + a, (a - t) + total)
+    return t, carry
+end
+
 # The mass of a density carried by the dry air in every cell, and its ratio to the dry air of the cell
 # (both with the depths and the surface pressure of the state before the projection)
 @kernel function _cell_masses!(m, r, grid, ρc, ρqˣ, A, B, pˢ, g)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         Δz = Δzᶜᶜᶜ(i, j, k, grid)
-        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δz) - water_sum(i, j, k, ρqˣ)
+        ρᵈ = dry_air_density(i, j, k, grid, A, B, pˢ, g, water_sum(i, j, k, ρqˣ))
         m[i, k] = Azᶜᶜᵃ(i, j, k, grid) * Δz * ρc[i, j, k]
         r[i, k] = ρc[i, j, k] / ρᵈ
     end
@@ -275,8 +286,7 @@ end
 @kernel function _add_dry_air_share!(ρc, grid, δ, ρqˣ, A, B, pˢ, g)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        Δz = Δzᶜᶜᶜ(i, j, k, grid)
-        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δz) - water_sum(i, j, k, ρqˣ)
+        ρᵈ = dry_air_density(i, j, k, grid, A, B, pˢ, g, water_sum(i, j, k, ρqˣ))
         ρc[i, j, k] += δ * ρᵈ
     end
 end
@@ -287,9 +297,7 @@ function compensated_sum(m)
     total = zero(eltype(x))
     carry = zero(eltype(x))
     for a in x
-        t = total + a
-        carry += ifelse(abs(total) ≥ abs(a), (total - t) + a, (a - t) + total)
-        total = t
+        total, carry = neumaier(total, carry, a)
     end
     return total + carry
 end
@@ -339,7 +347,7 @@ end
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         Δz = Δzᶜᶜᶜ(i, j, k, grid)
-        ρᵈ = layer_pressure_thickness(i, j, k, A, B, pˢ) / (g * Δz) - water_sum(i, j, k, ρqˣ)
+        ρᵈ = dry_air_density(i, j, k, grid, A, B, pˢ, g, water_sum(i, j, k, ρqˣ))
         m[i, k] = Azᶜᶜᵃ(i, j, k, grid) * Δz * ρᵈ
     end
 end
