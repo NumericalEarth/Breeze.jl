@@ -46,7 +46,7 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Sp
                                    water_content_arguments, finite_or_zero, water_densities
 using Breeze.HydrostaticMoistTurbulence: MoistTurbulentMixing
 using Breeze.Thermodynamics: MoistureMassFractions, dry_air_gas_constant
-using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure
+using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure, TKE_NAME
 using Oceananigans.Advection: VectorInvariant
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, thermodynamic_density, thermodynamic_density_name
 

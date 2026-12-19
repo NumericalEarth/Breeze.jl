@@ -35,10 +35,11 @@ one_moment() = CMExt.OneMomentCloudMicrophysics(FT;
 sl_grid = spectral_column_grid(CPU(), FT; truncation = 21, z = PressureLevelVerticalDiscretization(zero(collect(σ_faces)), collect(σ_faces)))
 
 function moist_model(; timestepper = :ExponentialMultirateInfinitesimalStep, tracers = (:c,), advection = nothing,
-                       microphysics = one_moment())
+                       microphysics = one_moment(), closure = nothing)
     formulation = LiquidIcePotentialTemperatureFormulation(exner_exponent = DryExponent())
     dynamics = HydrostaticDynamics(discretization = SpectralTransform(), surface_pressure = 1e5)
     isnothing(advection) || return AtmosphereModel(sl_grid; dynamics, coriolis = nothing, microphysics, formulation, tracers, advection)
+    isnothing(closure) || return AtmosphereModel(grid; dynamics, coriolis = nothing, microphysics, formulation, tracers, timestepper, closure)
     return AtmosphereModel(grid; dynamics, coriolis = nothing, microphysics, formulation, tracers, timestepper)
 end
 
@@ -113,6 +114,31 @@ specific(model, ρc) = interior(ρc)[:, 1, :] ./ interior(model.dynamics.density
     @test sl.timestepper isa EXT.SemiLagrangianSemiImplicitStep
     @test !EXT.projects_transported_scalars(sl)
     @test with_switches(() -> EXT.spectral_scalar_names(sl); scalars = :all) == ()
+end
+
+# The turbulent kinetic energy of a TKE closure is a tracer of the model (`ρe`) that the closure steps with its own
+# equation: it is not passive, so `:vapour_tracers` leaves it on the grid, with the water that is not vapour
+@testset "MIS spectral scalars: the TKE of a closure is not a passive tracer" begin
+    model = moist_model(closure = Breeze.TurbulenceClosures.TKEBasedTurbulenceClosure(FT))
+    tke = Breeze.TurbulenceClosures.TKE_NAME
+    @test tke ∈ keys(model.tracers)
+    @test :c ∈ keys(model.tracers)
+    @test EXT.passive_tracer_names(model) == (:c,)
+    @test :c ∈ projected_names(model)
+    @test tke ∈ projected_names(model)    # transported like every density
+    @test with_switches(() -> EXT.spectral_scalar_names(model); scalars = :vapour_tracers) ==
+          (EXT.moisture_density_names(model)..., :c)
+    @test tke ∉ with_switches(() -> EXT.spectral_scalar_names(model); scalars = :vapour_tracers)
+    # the grid-scale structure of the TKE survives a step of :vapour_tracers as it does of :vapour
+    function tke_after(scalars)
+        m = moist_model(closure = Breeze.TurbulenceClosures.TKEBasedTurbulenceClosure(FT))
+        set_cloudy_flow!(m)
+        interior(m.tracers[tke]) .= (1 .+ 0.5 .* sind.(37 .* λ) .* cosd.(φ)) .* interior(m.dynamics.density) .* 0.1
+        update_state!(m)
+        with_switches(() -> time_step!(m, 600); scalars)
+        return Array(interior(m.tracers[tke]))
+    end
+    @test tke_after(:vapour_tracers) == tke_after(:vapour)
 end
 
 # (a) A uniform mass fraction of water, and a tracer uniform per unit of dry air, stay uniform: bit for bit

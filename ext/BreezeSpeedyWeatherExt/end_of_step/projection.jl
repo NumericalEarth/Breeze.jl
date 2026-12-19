@@ -109,6 +109,12 @@ projects_transported_scalars(model) = false
 moisture_density_names(model) = ()
 moisture_density_names(model::MoistSpectralHydrostaticModel) = (AtmosphereModels.moisture_prognostic_name(model.microphysics),)
 
+# The tracers of `model.tracers` that are passive: not the ones that the turbulence closure carries with its own
+# equation (for a TKE closure the density of turbulent kinetic energy, a positive variable with sources and
+# sinks, which the closure steps: smoothing it would be a change of the physics, not of the transport)
+closure_tracer_names(closure) = Tuple(Oceananigans.TurbulenceClosures.closure_required_tracers(closure))
+passive_tracer_names(model) = Tuple(name for name in keys(model.tracers) if name ∉ closure_tracer_names(model.closure) && name !== TKE_NAME)
+
 # The names of the densities that the end of the step projects: the water first, since the others are read
 # per unit of dry air, with the projected water
 function spectral_scalar_names(model)
@@ -122,7 +128,7 @@ function spectral_scalar_names(model)
     end
     vapour = filter(name -> name ∈ moisture_density_names(model), names)
     mode === :vapour && return vapour
-    mode === :vapour_tracers && return (vapour..., filter(name -> name ∈ keys(model.tracers), names)...)
+    mode === :vapour_tracers && return (vapour..., filter(name -> name ∈ passive_tracer_names(model), names)...)
     throw(ArgumentError("MIS_SPECTRAL_SCALARS must be :all, :vapour, :vapour_tracers or :none, got :$mode"))
 end
 
