@@ -166,28 +166,6 @@ function AtmosphereModels.materialize_timestepper(timestepper::Union{Nothing, Sy
 end
 
 #####
-##### Semi-implicit Helmholtz operator (independent of the transport dispatch)
-#####
-
-"""
-    sisl_helmholtz_inverses(V, Δt, β, radius, ℓmax)
-
-Per-degree inverses `(I + (βΔt)² ℓ(ℓ+1)/a² M)⁻¹` of the semi-implicit divergence equation, for ℓ = 0…ℓmax, from
-the gravity-wave operator `V.M` of `vertical_gravity_wave_matrices` (shared with MIS3C-exp; isothermal T_r of the
-stepper). Built on the CPU in Float64; returns an `Nz × Nz × (ℓmax + 1)` array.
-"""
-function sisl_helmholtz_inverses(V, Δt, β, radius, ℓmax)
-    M = Matrix{Float64}(V.M)
-    Nz = size(M, 1)
-    inverses = zeros(Nz, Nz, ℓmax + 1)
-    for ℓ in 0:ℓmax
-        λ = ℓ * (ℓ + 1) / radius^2
-        inverses[:, :, ℓ + 1] = inv(LinearAlgebra.I + (β * Δt)^2 * λ * M)
-    end
-    return inverses
-end
-
-#####
 ##### Fields in the layout of the semi-Lagrangian kernels: (N, Nz), k = 1 at the top
 #####
 
