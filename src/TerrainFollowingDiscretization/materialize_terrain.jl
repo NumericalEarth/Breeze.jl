@@ -44,7 +44,7 @@ function assemble_terrain_array(a, arch, n)
 end
 
 assemble_terrain(f::LinearDecay, gather) = LinearDecay(f.z_top, gather(f.h), gather(f.∂x_h), gather(f.∂y_h))
-assemble_terrain(f::SLEVEDecay, gather) = SLEVEDecay(f.z_top, f.flat_fraction, f.decay_scale,
+assemble_terrain(f::SLEVEDecay, gather) = SLEVEDecay(f.z_top, f.transition_fraction, f.decay_scale,
                                                    gather(f.h), gather(f.∂x_h), gather(f.∂y_h), f.basis)
 assemble_terrain(f::TwoLevelDecay, gather) = TwoLevelDecay(f.z_top, f.large_scale_height, f.small_scale_height,
                                                         gather(f.h₁), gather(f.h₂), gather(f.∂x_h₁), gather(f.∂x_h₂),
@@ -84,7 +84,7 @@ function allocate_formulation(f::LinearDecay, FT, arch, sz, halo, topo, z_top, r
 end
 
 function allocate_formulation(f::SLEVEDecay, FT, arch, sz, halo, topo, z_top, rᶜ, rᶠ)
-    ηₕ, s = FT(f.flat_fraction), FT(f.decay_scale)
+    ηₕ, s = FT(f.transition_fraction), FT(f.decay_scale)
     validate_sleve_parameters(ηₕ, s)
     basis = sleve_basis(FT, arch, rᶜ, rᶠ, sz[3], halo[3], z_top, ηₕ, s)
     h, ∂x_h, ∂y_h = terrain_arrays(f, FT, arch, sz, halo, topo)
@@ -167,6 +167,7 @@ Flat.
 """
 function materialize_terrain!(grid, topography)
     materialize_formulation!(grid.z.formulation, grid, topography)
+    invalidate_seam_heights!(grid)
     return grid
 end
 
@@ -212,7 +213,7 @@ end
 terrain_height_limit(f::LinearDecay) = f.z_top
 # With halo heights the entire terrain goes into the large-scale component.
 terrain_height_limit(f::TwoLevelDecay) = f.large_scale_height * tanh(f.z_top / f.large_scale_height)
-terrain_height_limit(f::SLEVEDecay) = f.flat_fraction * f.z_top * (f.decay_scale * tanh(inv(f.decay_scale)))
+terrain_height_limit(f::SLEVEDecay) = f.transition_fraction * f.z_top * (f.decay_scale * tanh(inv(f.decay_scale)))
 
 function validate_terrain_heights(grid, heights)
     f = grid.z.formulation
@@ -390,6 +391,7 @@ function install_panel_terrain!(grid, heights)
         h, ∂x_h, ∂y_h = f.h, f.∂x_h, f.∂y_h
     end
 
+    invalidate_seam_heights!(grid)
     copyto!(parent(h), parent(heights))
     Nx, Ny = size(grid)[1:2]
     Hx, Hy = halo_size(grid)[1:2]

@@ -44,10 +44,13 @@ const _F = Face
 ##### terrain. The boundary faces take the derivative of the adjacent interior face instead.
 #####
 
-@inline chain_rule_face_index(k, Nz) = min(max(k, 2), Nz)
-
-@inline chain_rule_∂zᶜᶜᶠ(i, j, k, grid, args...) =
-    ∂zᶜᶜᶠ(i, j, chain_rule_face_index(k, size(grid, 3)), grid, args...)
+# Use the ordinary physical ∂z stencil at the nearest interior face.
+# This also keeps the acoustic substeps independent of vertical halos.
+@inline function interior_∂zᶜᶜᶠ(i, j, k, grid, args...)
+    Nz = size(grid, 3)
+    Nz == 1 && return zero(grid)
+    return ∂zᶜᶜᶠ(i, j, clamp(k, 2, Nz), grid, args...)
+end
 
 #####
 ##### Coordinate slopes ∂z/∂x|_r and ∂z/∂y|_r at every stagger
@@ -93,14 +96,14 @@ const _F = Face
 
 @inline function Oceananigans.Operators.∂xᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = ℑxzᶠᵃᶜ(i, j, k, grid, chain_rule_∂zᶜᶜᶠ, ϕ)
+    ∂z_ϕ = ℑxzᶠᵃᶜ(i, j, k, grid, interior_∂zᶜᶜᶠ, ϕ)
     ∂x_z = Oceananigans.Operators.∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂xᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = ℑxzᶠᵃᶜ(i, j, k, grid, chain_rule_∂zᶜᶜᶠ, f, args...)
+    ∂z_ϕ = ℑxzᶠᵃᶜ(i, j, k, grid, interior_∂zᶜᶜᶠ, f, args...)
     ∂x_z = Oceananigans.Operators.∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
@@ -167,14 +170,14 @@ end
 
 @inline function Oceananigans.Operators.∂yᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, ϕ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = ℑyzᵃᶠᶜ(i, j, k, grid, chain_rule_∂zᶜᶜᶠ, ϕ)
+    ∂z_ϕ = ℑyzᵃᶠᶜ(i, j, k, grid, interior_∂zᶜᶜᶠ, ϕ)
     ∂y_z = Oceananigans.Operators.∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂yᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, f, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = ℑyzᵃᶠᶜ(i, j, k, grid, chain_rule_∂zᶜᶜᶠ, f, args...)
+    ∂z_ϕ = ℑyzᵃᶠᶜ(i, j, k, grid, interior_∂zᶜᶜᶠ, f, args...)
     ∂y_z = Oceananigans.Operators.∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end

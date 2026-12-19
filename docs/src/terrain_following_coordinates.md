@@ -258,8 +258,8 @@ scale is the Gaussian envelope.
 ### SLEVEDecay (single-scale SLEVE)
 
 [`SLEVEDecay`](@ref Breeze.TerrainFollowingDiscretization.SLEVEDecay) is the single-scale
-SLEVE coordinate used by ClimaCore's `SLEVEAdaption`. With ``\eta = r / z_\text{top}``,
-a flat fraction ``\eta_h`` and a dimensionless decay scale ``s``,
+Smooth LEvel VErtical (SLEVE) coordinate. With ``\eta = r / z_\text{top}``,
+a relative transition height ``\eta_h`` and a dimensionless decay scale ``s``,
 
 ```math
 b(r) = \frac{\sinh\!\big((\eta_h - \eta) / (s \, \eta_h)\big)}{\sinh(1/s)} \quad (\eta < \eta_h) ,
@@ -498,7 +498,10 @@ exchange. This requires at least two levels, vertical halos and flux
 conditions at both walls. It extrapolates from the nearest pair outside
 the donor range and mirrors the corrected end samples into the adjacent
 ghost cells. If interpolation of topography folds a donor column, that
-column keeps the ordinary exchange.
+column keeps the ordinary exchange. The first correction stores the
+interpolated donor heights and checks column ordering. Subsequent fields
+reuse that geometry until the terrain is materialized again. Both panels
+share one correction kernel launch per field.
 
 The switch is off by default. Windowed fields, other vertical boundary
 conditions and staggered vectors keep the standard Oceananigans exchange.

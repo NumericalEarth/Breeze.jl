@@ -668,35 +668,37 @@ bottom_face_height(grid) = @allowscalar znode(1, 1, 1, grid, Center(), Center(),
 @inline column_surface_pressure(pˢ::Number, i, j) = pˢ
 @inline column_surface_pressure(pˢ, i, j) = @inbounds pˢ[i, j, 1]
 
-# On a height grid the center is halfway between faces. A terrain map can
-# place it elsewhere, even when the reference grid is uniform.
+# Wall fluxes and hydrostatic initialization need the same physical distance.
+# On terrain the mapped center need not be halfway between its mapped faces.
 @inline vertical_distance_to_face(i, j, k, kᶠ, grid) = Δzᶜᶜᶜ(i, j, k, grid) / 2
-@inline pressure_at_vertical_distance(p, ρ, h, g) = p * exp(g * h * ρ / p)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Extrapolate pressure from the first cell center to the bottom face using the local
-hydrostatic scale height ``p / (ρg)``. This provides a live surface pressure from the
-model state without assuming where the reference-pressure datum is located. The scalar form
-assumes the center is halfway across a cell of thickness `Δz`.
+Extrapolate pressure `p` over a signed vertical displacement `Δz` (positive upward).
+Integrating `d(log p)/dz = -1/H` with the local scale height `H = p / (ρg)` held
+constant gives an estimate of the pressure at the destination. This is exact
+for a hydrostatic layer with constant temperature and composition.
 """
-@inline surface_pressure_from_cell_center(p, ρ, Δz, g) = pressure_at_vertical_distance(p, ρ, Δz / 2, g)
+@inline extrapolate_hydrostatic_pressure(p, ρ, Δz, g) = p * exp(-g * Δz * ρ / p)
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The same extrapolation, reading the pressure and density fields at `(i, j, k)`. Every consumer of
-"the live pressure at the bottom face" — the surface fluxes, the diagnostic hydrostatic pressure,
-and `PrescribedDynamics` — goes through this one method, so they cannot drift on which level or
-which distance they use. At the top pass `kᶠ = k + 1` and the opposite sign of `g`.
-"""
-@inline function surface_pressure_from_cell_center(i, j, k, grid, p, ρ, g, kᶠ=k)
-    @inbounds pᵏ = p[i, j, k]
-    @inbounds ρᵏ = ρ[i, j, k]
-    h = vertical_distance_to_face(i, j, k, kᶠ, grid)
-    return pressure_at_vertical_distance(pᵏ, ρᵏ, h, g)
+# Extrapolate from center k to its lower (k) or upper (k + 1) face.
+@inline function extrapolate_hydrostatic_pressure(i, j, k, kᶠ, grid, p, ρ, g)
+    distance = vertical_distance_to_face(i, j, k, kᶠ, grid)
+    Δz = ifelse(kᶠ == k, -distance, distance)
+    @inbounds return extrapolate_hydrostatic_pressure(p[i, j, k], ρ[i, j, k], Δz, g)
 end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Estimate surface pressure by hydrostatic extrapolation from the first cell center.
+The scalar form assumes the center is halfway across a cell of thickness `Δz`.
+The grid form uses the physical distance to the lower face.
+"""
+@inline surface_pressure_from_cell_center(p, ρ, Δz, g) = extrapolate_hydrostatic_pressure(p, ρ, -Δz / 2, g)
+@inline surface_pressure_from_cell_center(i, j, k, grid, p, ρ, g) =
+    extrapolate_hydrostatic_pressure(i, j, k, k, grid, p, ρ, g)
 
 # A "column ensemble" grid holds many independent columns in Flat horizontal dimensions of size > 1
 # (e.g. built with `Oceananigans.Grids.ColumnEnsembleSize`). Reduced `(Nothing, Nothing, Center)`

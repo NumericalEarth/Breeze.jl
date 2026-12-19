@@ -12,7 +12,7 @@ using Oceananigans.Operators: Δzᶜᶜᶠ, Δzᶜᶜᶜ
 using Breeze.AtmosphereModels: surface_pressure
 using Breeze.TerrainFollowingDiscretization: SLEVEDecay
 using Breeze.BoundaryConditions: evaluation_height, wall_air_pressure, surface_layer_state
-using Breeze.Thermodynamics: hydrostatic_pressure, dry_air_gas_constant, vapor_gas_constant,
+using Breeze.Thermodynamics: extrapolate_hydrostatic_pressure, hydrostatic_pressure, dry_air_gas_constant, vapor_gas_constant,
                               potential_temperature_from_temperature, saturation_specific_humidity,
                               surface_density, ExnerReferenceState
 using Test
@@ -246,6 +246,18 @@ using Test
         # Invalid switches must not silently enable the automatic reference.
         @test_throws ArgumentError CompressibleDynamics(ExplicitTimeStepping(); reference_state=false)
         @test_throws ArgumentError CompressibleDynamics(ExplicitTimeStepping(); reference_state=:typo)
+    end
+
+    @testset "Hydrostatic extrapolation in an isothermal column" begin
+        # For a fixed scale height the exact profile is exponential in altitude.
+        # Test both signs against that profile at independently chosen heights.
+        g, H = 9.81, 8000
+        pressure(z) = 100000 * exp(-z / H)
+        p = pressure(1000)
+        ρ = p / (g * H)
+        @test extrapolate_hydrostatic_pressure(p, ρ, -300, g) ≈ pressure(700)
+        @test extrapolate_hydrostatic_pressure(p, ρ, 0, g) == p
+        @test extrapolate_hydrostatic_pressure(p, ρ, 500, g) ≈ pressure(1500)
     end
 
     @testset "SLEVE pressure at the first physical center and walls" begin

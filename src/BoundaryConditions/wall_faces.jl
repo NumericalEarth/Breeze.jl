@@ -77,12 +77,10 @@ wall_normal_direction(::HorizontalWall) = ZDirection()
 #####
 
 @inline wall_air_pressureᶜᶜᶜ(i, j, k, grid, ::Bottom, fields, constants) =
-    surface_pressure_from_cell_center(i, j, k, grid, fields.p, fields.ρ,
-                                      constants.gravitational_acceleration) # extrapolate downward
+    extrapolate_hydrostatic_pressure(i, j, k, k, grid, fields.p, fields.ρ, constants.gravitational_acceleration)
 
 @inline wall_air_pressureᶜᶜᶜ(i, j, k, grid, ::Top, fields, constants) =
-    surface_pressure_from_cell_center(i, j, k, grid, fields.p, fields.ρ,
-                                      -constants.gravitational_acceleration, k + 1) # extrapolate upward
+    extrapolate_hydrostatic_pressure(i, j, k, k + 1, grid, fields.p, fields.ρ, constants.gravitational_acceleration)
 
 @inline wall_air_pressureᶜᶜᶜ(i, j, k, grid, ::VerticalWall, fields, constants) = @inbounds fields.p[i, j, k]
 

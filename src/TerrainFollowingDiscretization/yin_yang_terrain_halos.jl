@@ -99,25 +99,53 @@ end
     return r + h * seam_decay(r, k, grid.z.formulation)
 end
 
+# The stencil and vertical coordinate are shared by both panels. Each donor owns
+# its interpolated heights so replacing either panel invalidates just its own data.
+empty_seam_heights(f) = Ref{Union{Nothing, typeof(parent(seam_terrain(f)))}}(nothing)
+invalidate_seam_heights!(grid) = isnothing(grid.z.seam_heights) || (grid.z.seam_heights[] = nothing)
+
+function interpolated_seam_heights(panel, table)
+    cache = panel.z.seam_heights
+    heights = cache[]
+    if isnothing(heights)
+        h = seam_terrain(panel.z.formulation)
+        heights = similar(parent(h), length(table), 1, 1)
+        MultiRegion.launch_yin_yang_interpolation!(panel, 1:1, table, _interpolate_seam_heights!,
+                                                   heights, panel, h, table)
+        cache[] = heights
+    end
+    return heights
+end
+
+@kernel function _interpolate_seam_heights!(heights, panel, h, table)
+    n, _ = @index(Global, NTuple)
+    h̃ = MultiRegion.interpolate_donor(h, table, n, 1)
+    @inbounds heights[n, 1, 1] = ifelse(ordered_donor_column(panel, h̃), h̃, oftype(h̃, NaN))
+end
+
 function correct_seam_halos!(field)
     grid = field.grid
     MultiRegion.without_boundary_conditions(field.boundary_conditions) && return nothing
     getregion(field.indices, 1) isa Tuple{Colon, Colon, Colon} || return nothing
     size(grid, 3) ≥ 2 && halo_size(grid)[3] ≥ 1 || return nothing
 
-    table = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(grid), Center(), Center())
-    for r in 1:2
-        panel = getregion(grid, r)
-        donor = getregion(grid, 3 - r)
-        # Only the flux condition can be restored without re-evaluating a
-        # user boundary function on the other panel's horizontal halos.
+    # Only a flux condition can be restored without re-evaluating a user
+    # boundary function on the other panel's horizontal halos.
+    enabled = ntuple(2) do r
         bc = getregion(field.boundary_conditions, r)
-        bc.bottom isa FBC && bc.top isa FBC || continue
-        data = getregion(field.data, r)
-        heights = seam_terrain(donor.z.formulation)
-        MultiRegion.launch_yin_yang_interpolation!(panel, 1:1, table, _seam_halo_physical_height!,
-                                                    data, panel, heights, table)
+        bc.bottom isa FBC && bc.top isa FBC
     end
+    any(enabled) || return nothing
+
+    table = MultiRegion.interpolation_table(MultiRegion.yin_yang_interpolation(grid), Center(), Center())
+    panels = ntuple(r -> getregion(grid, r), 2)
+    data = ntuple(r -> getregion(field.data, r), 2)
+    terrain = map(panel -> seam_terrain(panel.z.formulation), panels)
+    heights = map(panel -> interpolated_seam_heights(panel, table), panels)
+    # The second launch dimension selects the receiving panel. Only the
+    # shared vertical coordinate is needed to reconstruct physical heights.
+    MultiRegion.launch_yin_yang_interpolation!(panels[1], 1:2, table, _seam_halo_physical_height!,
+                                               data, panels[1], terrain, heights, enabled, table)
     return nothing
 end
 
@@ -135,14 +163,15 @@ end
     return ordered & (previous < grid.z.formulation.z_top)
 end
 
-@kernel function _seam_halo_physical_height!(c, grid, heights, table)
-    n, _ = @index(Global, NTuple)
+@kernel function _seam_halo_physical_height!(data, grid, terrain, heights, enabled, table)
+    n, r = @index(Global, NTuple)
     @inbounds begin
         i, j = table.receivers.i[n], table.receivers.j[n]
-        h = seam_terrain(grid.z.formulation)[i, j, 1]
-        h̃ = MultiRegion.interpolate_donor(heights, table, n, 1)
+        c = data[r]
+        h = terrain[r][i, j, 1]
+        h̃ = heights[3 - r][n, 1, 1]
 
-        if h != h̃ && ordered_donor_column(grid, h̃)
+        if enabled[r] && isfinite(h̃) && h != h̃
             # The sign of (h - h̃) b(r) is constant through the column. Walk
             # toward the shifted targets so that unread samples stay intact.
             # Keep the last pair for extrapolation past either end.

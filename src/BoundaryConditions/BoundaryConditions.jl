@@ -39,7 +39,7 @@ using ..Thermodynamics: saturation_specific_humidity, surface_density, PlanarLiq
                         vapor_equivalent_heat_capacity, MoistureMassFractions,
                         VaporEquivalentExponent,
                         LiquidIcePotentialTemperatureState, StaticEnergyState,
-                        potential_temperature_from_temperature, surface_pressure_from_cell_center,
+                        potential_temperature_from_temperature, extrapolate_hydrostatic_pressure,
                         vertical_distance_to_face, with_temperature
 
 # Extended below with a grid-point method: `exner_function(i, j, k, grid, ef, q, dynamics_fields)`.

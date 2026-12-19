@@ -211,7 +211,7 @@ end
         end
     end
 
-    @testset "SLEVE coordinate matches ClimaCore's SLEVEAdaption formula" begin
+    @testset "Single-scale SLEVE coordinate matches its analytic profile" begin
         ηₕ, s, Lz, Nz = 0.5, 10.0, 30kilometers, 12
         sleve_grid = terrain_yin_yang_grid(; Nz, Lz, formulation=SLEVEDecay(flat_fraction=ηₕ, decay_scale=s))
         panel = getregion(sleve_grid, 1)
@@ -372,8 +372,22 @@ end
                 fill_halo_regions!(window)
                 @test getregion(window, 1)[0, 15, 3] ≈ 3
 
+                # Repeated fills share the static donor geometry. Replacing one
+                # panel must invalidate just its outgoing interpolation.
+                yin_cache, yang_cache = map(r -> getregion(yy, r).z.seam_heights, (1, 2))
+                old_yin, old_yang = yin_cache[], yang_cache[]
+                @test !isnothing(old_yin) && !isnothing(old_yang)
+                fill_halo_regions!(p)
+                @test yin_cache[] === old_yin && yang_cache[] === old_yang
+                materialize_terrain_with_halos!(getregion(yy, 2), (λ, φ) -> 576)
+                @test yin_cache[] === old_yin && isnothing(yang_cache[])
+                set!(p, (λ, φ, z) -> pressure(z))
+                fill_halo_regions!(p)
+                @test yin[0, 15, (Nz+1)÷2] ≈ pressure(2016)
+
                 # Reusing the grid must use the new donor heights.
                 materialize_terrain!(yy, (λ, φ) -> 576)
+                @test isnothing(yin_cache[]) && isnothing(yang_cache[])
                 set!(p, (λ, φ, z) -> pressure(z))
                 fill_halo_regions!(p)
                 @test yin[0, 15, (Nz+1)÷2] ≈ pressure(2016)
