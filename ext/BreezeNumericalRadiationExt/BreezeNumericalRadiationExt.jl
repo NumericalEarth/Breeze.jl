@@ -16,7 +16,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, Surface
                                ConstantRadiusParticles, AbstractSolarPosition, ApparentSolarPosition,
                                materialize_background_atmosphere, materialize_surface_property,
                                validate_surface_fractions, constant_field_property, resolve_surface_albedos,
-                               maybe_infer_solar_position, initialize_cos_zenith!,
+                               maybe_infer_solar_position, initialize_cos_zenith!, solar_irradiance_factor,
                                column_index, show_radiation_summary,
                                approximate_radiation_updates, solves_longwave_response,
                                perturbed_surface_temperature, surface_temperature_bounds,
@@ -24,7 +24,8 @@ using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, Surface
                                bottom_face_pressure, top_face_pressure,
                                overlying_atmosphere_faces,
                                dynamics_pressure, total_density, specific_prognostic_moisture,
-                               grid_moisture_fractions
+                               level_pressure, level_pressure_source,
+                               radiative_moisture_fractions
 using Breeze.Thermodynamics: ThermodynamicConstants, dry_air_gas_constant
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
@@ -40,15 +41,15 @@ using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           add_cloud_scattering_layer, cloud_absorption_optical_depth,
                           streaming_longwave_fluxes!, ShortwaveColumnScratch, streaming_shortwave_fluxes!
 
-using Oceananigans.Architectures: architecture, on_architecture, array_type
-using Oceananigans.Fields: ZFaceField, CenterField, AbstractField
+using Oceananigans.Architectures: GPU, architecture, on_architecture, array_type, device, convert_to_device
+using Oceananigans.Fields: ZFaceField, CenterField, AbstractField, Field, interior
 using Oceananigans.Grids: AbstractGrid, Center, Face, znode, znodes
 using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ, ∂zᶜᶜᶠ
 using Oceananigans.Utils: launch!, IterationInterval, prettysummary
 
 using Adapt: Adapt, adapt
 using GPUArraysCore: @allowscalar
-using KernelAbstractions: @kernel, @index
+using KernelAbstractions: @kernel, @index, StaticSize
 using DocStringExtensions: TYPEDEF
 
 include("overlying_atmosphere.jl")
@@ -58,6 +59,7 @@ include("ecckd_radiative_transfer_model.jl")
 include("column_state.jl")
 include("layer_optics.jl")
 include("radiative_transfer_kernels.jl")
+include("clear_sky_pair.jl")
 include("column_atmosphere.jl")
 
 end # module

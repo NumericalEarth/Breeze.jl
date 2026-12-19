@@ -31,8 +31,12 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Skeleton constructor of a hybrid sigma-pressure vertical discretization with the hybrid
 coefficients `A` (Pa) and `B` (dimensionless) at the `Nz + 1` z-faces, from the ground (`A[1] = 0`,
-`B[1] = 1`) to the model top (`B[end] = 0`, a surface of constant pressure `A[end]`). The face
+`B[1] = 1`) to the model top (`B[end] = 0`, a surface of constant pressure `A[end] ≥ 0`). The face
 pressures of a column with surface pressure `pˢ` are `A + B pˢ`.
+
+The model top may be at `p = 0` (Simmons and Burridge, 1981): the column is integrated in Exner
+form, and the layer Exner function `(p⁻ Πᶠ⁻ - p⁺ Πᶠ⁺) / ((1 + κ) Δp)` and the layer depth
+`cᵖᵈ θ ΔΠᶠ / g` of the top layer are finite at `p⁺ = Πᶠ⁺ = 0`.
 
 The surface pressure and the cell density are allocated when the grid is built and owned by the
 dynamics afterwards; until the dynamics sets them, the surface pressure is
@@ -49,7 +53,7 @@ function PressureLevelVerticalDiscretization(A, B;
     length(A) ≥ 2 || throw(ArgumentError("A and B need at least two z-faces"))
     (A[1] == 0 && B[1] == 1) || throw(ArgumentError("the lowest z-face must be the ground: A[1] = 0 and B[1] = 1"))
     B[end] == 0 || throw(ArgumentError("the highest z-face must be a surface of constant pressure: B[end] = 0"))
-    A[end] > 0 || throw(ArgumentError("the model top must have a positive pressure A[end]"))
+    A[end] ≥ 0 || throw(ArgumentError("the model top must have a non-negative pressure A[end]"))
 
     pˢ = reference_surface_pressure
     Δp = [(A[k] - A[k+1]) + (B[k] - B[k+1]) * pˢ for k in 1:length(A)-1]

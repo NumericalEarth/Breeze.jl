@@ -318,14 +318,14 @@ end
 
     tracer_density_to_specific!(model)
     velocities = transport_velocities(model)
-    compute_scalar_tendencies!(model, fields(model), velocities, compute_scalar_tendency!)
+    compute_scalar_tendencies!(model, compute_scalar_tendency!)
     full = Dict(name => Array(interior(ts.Gⁿ[name])) for name in names)
 
     for name in names
         fill!(parent(ts.Gⁿ[name]), 0)
     end
     advective_tendencies = NamedTuple{names}(map(name -> CenterField(grid), names))
-    compute_scalar_tendencies!(model, fields(model), velocities, SplitScalarTendencies(advective_tendencies))
+    compute_scalar_tendencies!(model, SplitScalarTendencies(advective_tendencies))
     tracer_specific_to_density!(model)
 
     for name in names
@@ -597,17 +597,17 @@ end
     zero_scalar_tendencies!() = foreach(name -> fill!(parent(ts.Gⁿ[name]), 0), names)
     tracer_density_to_specific!(model)
     velocities = transport_velocities(model)
-    compute_scalar_tendencies!(model, fields(model), velocities, compute_scalar_tendency!)
+    compute_scalar_tendencies!(model, compute_scalar_tendency!)
     full = Dict(name => Array(interior(ts.Gⁿ[name])) for name in names)
 
     # ...its advective part...
     zero_scalar_tendencies!()
-    compute_scalar_tendencies!(model, fields(model), velocities, SplitScalarTendencies(map(similar, ts.Gⁿ[names])))
+    compute_scalar_tendencies!(model, SplitScalarTendencies(map(similar, ts.Gⁿ[names])))
     advective = Dict(name => full[name] .- Array(interior(ts.Gⁿ[name])) for name in names)
 
     # ...and what the stage's own build leaves in `Gⁿ` and apart from it for the microphysics.
     zero_scalar_tendencies!()
-    compute_scalar_tendencies!(model, fields(model), velocities, post_loop_scalar_tendency_kernel(ts, model))
+    compute_scalar_tendencies!(model, post_loop_scalar_tendency_kernel(ts, model))
     tracer_specific_to_density!(model)
     separate = separate_stage_tendencies(ts, model)
 

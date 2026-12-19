@@ -30,14 +30,16 @@ function hybrid_coefficients(Nz; top_pressure = 200.0, p₀ = 1e5)
     return A, B
 end
 
-@testset "PressureLevelVerticalDiscretization [$FT]" for FT in (Float64, Float32)
+# The model top at 200 Pa, and at p = 0 (Simmons and Burridge 1981)
+@testset "PressureLevelVerticalDiscretization [$FT, top at $top_pressure Pa]" for FT in (Float64, Float32), top_pressure in (200.0, 0.0)
     Nz = 8
-    A, B = hybrid_coefficients(Nz)
+    A, B = hybrid_coefficients(Nz; top_pressure)
     z = PressureLevelVerticalDiscretization(A, B)
     grid = RectilinearGrid(CPU(), FT; size = (4, 3, Nz), halo = (3, 3, 3), x = (0, 1e5), y = (0, 1e5), z,
                            topology = (Periodic, Periodic, Bounded))
 
     @test grid isa PressureLevelGrid
+    @test grid.z.pressure_coefficient[Nz + 1] == top_pressure
 
     # A surface pressure that varies in x and y; a density that varies in z
     pˢ = grid.z.surface_pressure
@@ -237,6 +239,8 @@ end
         @test_throws ArgumentError PressureLevelVerticalDiscretization(A, B[1:end-1])
         bad_B = copy(B); bad_B[end] = 0.1
         @test_throws ArgumentError PressureLevelVerticalDiscretization(A, bad_B)
+        negative_top = copy(A); negative_top[end] = -1
+        @test_throws ArgumentError PressureLevelVerticalDiscretization(negative_top, B)
         @test_throws ArgumentError RectilinearGrid(CPU(), FT; size = (4, 3, Nz + 1), x = (0, 1), y = (0, 1), z,
                                                    topology = (Periodic, Periodic, Bounded))
     end

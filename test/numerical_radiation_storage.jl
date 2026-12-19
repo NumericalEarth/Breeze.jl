@@ -33,8 +33,11 @@ Adapt.adapt_storage(::Val{:sizes_in_types}, array::Array) = SizeTypedArray(array
 
     @test eltype(workspace) === FT
     @test all(isconcretetype, fieldtypes(typeof(workspace)))
-    @test size(workspace.reflectance) == (2, 7)
-    @test size(workspace.stack_albedo) == (2, 8)
+    # The solvers' scratch and fluxes are per g point (2 here), the fluxes on the 5 grid faces
+    @test size(workspace.reflectance) == (2, 2, 7)
+    @test size(workspace.stack_albedo) == (2, 2, 8)
+    @test size(workspace.upwelling) == (2, 2, 5)
+    @test size(workspace.source_bracket.index) == (2, 8)
     @test size(workspace.interface_temperatures) == (2, 8)
     @test size(workspace.liquid_water_path) == (2, 7)
     @test size(workspace.stencil.pressure_index) == (2, 7)

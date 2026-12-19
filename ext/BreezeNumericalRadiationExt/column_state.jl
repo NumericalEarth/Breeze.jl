@@ -15,12 +15,13 @@ $(TYPEDEF)
 
 The model fields, constants and overlying atmosphere from which [`layer_state`](@ref) and
 [`interface_temperature`](@ref) compute the state of the extended columns, and the batch of
-columns being solved: the extension pressures are those of the batch whose first row follows
-`row_offset` rows of the grid.
+columns being solved: the extension pressures are those of the batch whose first column follows
+`column_offset` columns of the grid, in the linear order `ℓ = i + (j - 1) Nx`.
 """
-struct ColumnState{G, P, T, D, M, MP, MF, O, X, XP, C}
+struct ColumnState{G, P, L, T, D, M, MP, MF, O, X, XP, C}
     grid :: G
     pressure :: P
+    level_pressures :: L  # `level_pressure_source` of the dynamics: the pressures of the z-faces, or nothing
     temperature :: T
     density :: D
     moisture :: M
@@ -29,13 +30,14 @@ struct ColumnState{G, P, T, D, M, MP, MF, O, X, XP, C}
     ozone :: O
     extension :: X
     extension_pressure :: XP
-    row_offset :: Int
+    column_offset :: Int
     constants :: C
 end
 
 Adapt.adapt_structure(to, state::ColumnState) =
     ColumnState(adapt(to, state.grid),
                 adapt(to, state.pressure),
+                adapt(to, state.level_pressures),
                 adapt(to, state.temperature),
                 adapt(to, state.density),
                 adapt(to, state.moisture),
@@ -44,7 +46,7 @@ Adapt.adapt_structure(to, state::ColumnState) =
                 adapt(to, state.ozone),
                 adapt(to, state.extension),
                 adapt(to, state.extension_pressure),
-                state.row_offset,
+                state.column_offset,
                 adapt(to, state.constants))
 
 """
@@ -52,12 +54,13 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The [`ColumnState`](@ref) of `model` with the ozone of `rtm`'s background atmosphere and the
 extension and extension pressures of `rtm`'s workspace, for the batch of columns that follows
-`row_offset` rows of the grid.
+`column_offset` columns of the grid.
 """
-function ColumnState(rtm, model, row_offset)
+function ColumnState(rtm, model, column_offset)
     workspace = rtm.atmospheric_state
     return ColumnState(model.grid,
                        dynamics_pressure(model.dynamics),
+                       level_pressure_source(model.dynamics),
                        model.temperature,
                        total_density(model.dynamics),
                        specific_prognostic_moisture(model),
@@ -66,7 +69,7 @@ function ColumnState(rtm, model, row_offset)
                        rtm.background_atmosphere.O₃,
                        workspace.extension,
                        workspace.extension_pressure,
-                       row_offset,
+                       column_offset,
                        model.thermodynamic_constants)
 end
 
@@ -98,7 +101,7 @@ downwelling longwave by -0.2 W m⁻².
         p = state.pressure[i, j, k]
         T = state.temperature[i, j, k]
         χ³ = state.ozone[i, j, k]
-        q = grid_moisture_fractions(i, j, k, grid, state.microphysics, ρ, state.moisture[i, j, k], state.microphysical_fields)
+        q = radiative_moisture_fractions(i, j, k, grid, state.microphysics, ρ, state.moisture[i, j, k], state.microphysical_fields)
     end
     dry_air_moles = ρ * Δz / mᵈ
     return (pressure = p,
@@ -121,7 +124,7 @@ amount `Δp / (g mᵈ)`, the water vapor and ozone as their mole fractions times
     g = state.constants.gravitational_acceleration
     mᵈ = state.constants.dry_air.molar_mass
     mᵛ = state.constants.vapor.molar_mass
-    c = batch_column(i, j - state.row_offset, grid.Nx)
+    c = column_index(i, j, grid.Nx) - state.column_offset
     T = extension_layer_temperature(i, j, m, grid, state, extension)
     @inbounds begin
         qᵛ = extension.qᵛ[m]
@@ -233,7 +236,7 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Integrate the extension layers' hydrostatic pressures of the `batch_size = (Nx, rows)` columns of
+Integrate the extension layers' hydrostatic pressures of the `batch_size` columns of
 the batch of `state` upward from the grid's top face, with the virtual temperature of the
 anchored extension profile, into `state.extension_pressure`; nothing to do without an extension.
 """
@@ -243,20 +246,21 @@ compute_extension_pressure!(state, ::Nothing, batch_size) = nothing
 
 function compute_extension_pressure!(state, extension, batch_size)
     grid = state.grid
-    launch!(architecture(grid), grid, batch_size, _compute_extension_pressure!, grid, state, extension)
+    launch!(architecture(grid), grid, (batch_size,), _compute_extension_pressure!, grid, state, extension)
     return nothing
 end
 
 @kernel function _compute_extension_pressure!(grid, state, extension)
-    i, jᵇ = @index(Global, NTuple)
+    c = @index(Global, Linear)
 
-    j = jᵇ + state.row_offset
-    c = batch_column(i, jᵇ, grid.Nx)
+    ℓ = c + state.column_offset
+    i = column_i(ℓ, grid.Nx)
+    j = column_j(ℓ, grid.Nx)
     constants = state.constants
     g = constants.gravitational_acceleration
     Rᵈ = dry_air_gas_constant(constants)
     ϵ = constants.dry_air.molar_mass / constants.vapor.molar_mass
-    p = top_face_pressure(i, j, grid, state.pressure, state.density, g)
+    p = grid_interface_pressure(i, j, size(grid, 3) + 1, grid, state)
     @inbounds state.extension_pressure[c, 1] = p
 
     for m in 1:number_of_extension_layers(extension)
@@ -273,7 +277,16 @@ end
 ##### Interface pressures (for the host column atmosphere only; the column solvers need none)
 #####
 
-@inline function grid_interface_pressure(i, j, kᶠ, grid, state)
+@inline grid_interface_pressure(i, j, kᶠ, grid, state) =
+    grid_interface_pressure(i, j, kᶠ, grid, state, state.level_pressures)
+
+# Dynamics that carry the pressures of their z-faces (the coordinate surfaces of `HydrostaticDynamics`)
+@inline grid_interface_pressure(i, j, kᶠ, grid, state, level_pressures) =
+    level_pressure(i, j, kᶠ, grid, state.pressure, level_pressures)
+
+# Otherwise the interior faces average the layer pressures, and the lowest and the highest are
+# extrapolated hydrostatically from the layers next to them
+@inline function grid_interface_pressure(i, j, kᶠ, grid, state, ::Nothing)
     Nz = size(grid, 3)
     g = state.constants.gravitational_acceleration
     kᶠ == 1 && return bottom_face_pressure(i, j, grid, state.pressure, state.density, g)
@@ -288,6 +301,6 @@ function interface_pressure(i, j, k, grid, state, extension)
     Nz = size(grid, 3)
     Nₑ = number_of_extension_layers(extension)
     k > Nₑ && return grid_interface_pressure(i, j, Nz + Nₑ + 2 - k, grid, state)
-    c = batch_column(i, j - state.row_offset, grid.Nx)
+    c = column_index(i, j, grid.Nx) - state.column_offset
     return @inbounds state.extension_pressure[c, Nₑ + 2 - k]
 end

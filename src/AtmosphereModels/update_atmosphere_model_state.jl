@@ -94,9 +94,8 @@ For example, [`SubsidenceForcing`](@ref Breeze.Forcings.SubsidenceForcing)
 requires horizontal averages of the fields being advected.
 """
 function compute_forcings!(model)
-    for forcing in model.forcing
-        compute_forcing!(forcing)
-    end
+    # Unrolled over the (heterogeneous) forcings: iterating them boxes each on the host
+    map(compute_forcing!, model.forcing)
     return nothing
 end
 
@@ -135,9 +134,8 @@ end
 @inline function specific_closure_scalar_fields(model)
     θ = NamedTuple{(thermodynamic_density_name(model.formulation),)}((specific_thermodynamic_field(model.formulation),))
     q = NamedTuple{(moisture_prognostic_name(model.microphysics),)}((specific_prognostic_moisture(model),))
-    micro = NamedTuple{prognostic_field_names(model.microphysics)}(
-        map(name -> model.microphysical_fields[specific_field_name(name)],
-            prognostic_field_names(model.microphysics)))
+    names = prognostic_field_names(model.microphysics)
+    micro = NamedTuple{names}(specific_fields(model.microphysical_fields, Val(names)))
     return merge(θ, q, micro, model.tracers)
 end
 
@@ -480,8 +478,10 @@ end
     μ = extract_microphysical_prognostics(i, j, k, microphysics, microphysical_fields)
     𝒰₁ = maybe_adjust_thermodynamic_state(𝒰₀, microphysics, qᵛᵉ, constants, μ, ρ)
 
+    # The fall speeds are those of the air (`microphysical_air_density`), the mass fractions those of `ρ`
+    ρᵐ = microphysical_air_density(i, j, k, grid, dynamics, ρ, 𝒰₁, constants)
     update_microphysical_fields!(microphysical_fields, i, j, k, grid,
-                                 microphysics, ρ, 𝒰₁, constants)
+                                 microphysics, ρ, 𝒰₁, constants, ρᵐ)
 
     T = Thermodynamics.temperature(𝒰₁, constants)
     @inbounds temperature[i, j, k] = T
@@ -525,7 +525,9 @@ function launch_compute_tendencies!(model)
 
     # The thermodynamic variable may advect with its own velocities, but its condensate
     # sedimentation term pairs with the moisture and tracer tendencies below, so it reads theirs.
-    compute_thermodynamic_tendency!(model,
+    # Inlined so that a formulation which does not read the common arguments does not build them
+    # (their tuple is copied to the heap when passed to a call that is not inlined).
+    @inline compute_thermodynamic_tendency!(model,
                                     scalar_tendency_arguments(model, model_fields, thermodynamic_transport_velocities(model)),
                                     advecting_velocities.w)
 
@@ -535,8 +537,9 @@ function launch_compute_tendencies!(model)
 
     # A time stepper may rebuild these after its acoustic loop instead (see
     # `scalar_tendencies_in_update_state`), in which case the build here is skipped.
-    scalar_tendencies_in_update_state(model.timestepper) &&
-        compute_scalar_tendencies!(model, model_fields, advecting_velocities, compute_scalar_tendency!)
+    # A time stepper that never reads them (`uses_scalar_tendencies`) does not get them at all.
+    scalar_tendencies_in_update_state(model.timestepper) && uses_scalar_tendencies(model.timestepper) &&
+        compute_scalar_tendencies!(model, compute_scalar_tendency!)
 
     #####
     ##### Dynamics-specific tendencies (e.g., density for compressible dynamics)
@@ -551,40 +554,77 @@ end
 # stepper that rebuilds them after its acoustic substep loop returns `false`.
 scalar_tendencies_in_update_state(timestepper) = true
 
+"""
+    uses_scalar_tendencies(timestepper)
+
+Whether `timestepper` reads the moisture, microphysical and tracer density tendencies that
+`compute_tendencies!` builds in `update_state!` (the scalar transport and the microphysical sources
+added to their `Gⁿ`). `true` by default: every time stepper that adds them to the state, or keeps
+them for a restart, needs them.
+
+A time stepper that moves the scalars along its trajectories only and adds none of these
+tendencies to the state may return `false` for its type; `update_state!` then skips their kernels
+and leaves those `Gⁿ` fields as they are (stale, not filled). The momentum, thermodynamic and
+dynamics tendencies are built as before. Decided by the type of `timestepper` alone, so the
+branch is resolved at compile time.
+"""
+uses_scalar_tendencies(timestepper) = true
+
 # Arguments common to the thermodynamic, moisture, microphysical and tracer density tendencies,
 # given the advecting velocities (contravariant for terrain-following grids).
-scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
-    model.dynamics,
-    model.formulation,
-    model.thermodynamic_constants,
-    specific_prognostic_moisture(model),
-    advecting_velocities,
-    model.microphysics,
-    model.microphysical_fields,
-    model.closure,
-    model.closure_fields,
-    model.clock,
-    model_fields)
+# `f` maps each argument (see `ScalarTendencyArguments`).
+@inline scalar_tendency_arguments(model, model_fields, advecting_velocities, f::F = identity) where F = (
+    f(model.dynamics),
+    f(model.formulation),
+    f(model.thermodynamic_constants),
+    f(specific_prognostic_moisture(model)),
+    f(advecting_velocities),
+    f(model.microphysics),
+    f(model.microphysical_fields),
+    f(model.closure),
+    f(model.closure_fields),
+    f(model.clock),
+    f(model_fields))
+
+# The arguments of the tendency kernel of the scalar `scalar`, the `I`-th with prognostic name `N`, held
+# as the scalar and the model rather than as their tuple: the tuple holds the model's large immutable
+# parts by value (the dynamics alone is ~36 KiB), so building it on the host copied them into new heap
+# objects at every launch. Adapted for the kernel (`convert_to_device` on the CPU, `cudaconvert` on the
+# GPU) it becomes that same tuple of adapted parts, adapted part by part, so the kernel sees the same
+# arguments. The fields and velocities are those of the model, as in `compute_tendencies!`.
+struct ScalarTendencyArguments{I, N, S, M}
+    scalar :: S
+    model :: M
+end
+
+ScalarTendencyArguments{I, N}(scalar::S, model::M) where {I, N, S, M} = ScalarTendencyArguments{I, N, S, M}(scalar, model)
+
+function Adapt.adapt_structure(to, a::ScalarTendencyArguments{I, N}) where {I, N}
+    model = a.model
+    adapt_to = ArgumentAdaptor(to)
+    return (adapt(to, a.scalar), Val(I), Val(N), adapt(to, model.forcing[N]), adapt(to, model.advection[N]),
+            scalar_tendency_arguments(model, fields(model), transport_velocities(model), adapt_to)...)
+end
+
+struct ArgumentAdaptor{T}
+    to :: T
+end
+
+@inline (a::ArgumentAdaptor)(x) = adapt(a.to, x)
 
 # Build the moisture, microphysical and tracer tendencies into `Gⁿ` with `kernel`, then add the
 # microphysical sources. The tracers hold their specific values here, as in `update_state!`.
-function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
+# The arguments are those of `model` (see `ScalarTendencyArguments`).
+function compute_scalar_tendencies!(model, kernel::K) where K   # K: specialise on the kernel
     grid = model.grid
     arch = grid.architecture
-    common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
 
     #####
     ##### Moisture density tendency
     #####
 
     moist_name = moisture_prognostic_name(model.microphysics)
-    ρq_args = (
-        specific_prognostic_moisture(model),
-        Val(2),
-        Val(moist_name),
-        model.forcing[moist_name],
-        model.advection[moist_name],
-        common_args...)
+    ρq_args = ScalarTendencyArguments{2, moist_name}(specific_prognostic_moisture(model), model)
 
     Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
     launch_scalar_tendency!(kernel, arch, grid, moist_name, Gρqᵛᵉ, ρq_args)
@@ -595,21 +635,8 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
 
     # Pass specific (per-mass) fields for scalar advection: div_ρUc computes ∇·(ρ₀uq),
     # so passing density-weighted ρ₀q would double-count ρ₀.
-    scalars = specific_scalar_fields(model)
-    for (i, name) in enumerate(keys(scalars))
-        ρc = scalars[name]
-
-        scalar_args = (
-            ρc,
-            Val(i + 2),
-            Val(name),
-            model.forcing[name],
-            model.advection[name],
-            common_args...)
-
-        Gρc = getproperty(model.timestepper.Gⁿ, name)
-        launch_scalar_tendency!(kernel, arch, grid, name, Gρc, scalar_args)
-    end
+    # Unrolled over the (heterogeneous) scalars, so the argument tuples are inferred and not boxed on the host every call.
+    launch_scalar_tendencies!(kernel, arch, grid, model, specific_scalar_fields(model), Val(3))
 
     #####
     ##### Fused microphysics tendencies (no-op by default; schemes opt in)
@@ -618,6 +645,21 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
     compute_microphysical_tendencies!(model)
 
     return nothing
+end
+
+# The tendency of each scalar of `scalars` in order, the `i`-th (from 3: 1 and 2 are ρχ and the moisture) first.
+@inline launch_scalar_tendencies!(kernel, arch, grid, model, ::NamedTuple{()}, ::Val{i}) where i = nothing
+
+@inline function launch_scalar_tendencies!(kernel::K, arch, grid, model,
+                                           scalars::NamedTuple{names}, ::Val{i}) where {K, names, i}
+    name = first(names)
+    scalar_args = ScalarTendencyArguments{i, name}(scalars[name], model)
+
+    Gρc = getproperty(model.timestepper.Gⁿ, name)
+    launch_scalar_tendency!(kernel, arch, grid, name, Gρc, scalar_args)
+
+    rest = NamedTuple{Base.tail(names)}(scalars)
+    return launch_scalar_tendencies!(kernel, arch, grid, model, rest, Val(i + 1))
 end
 
 # See dynamics_kernel_functions.jl
@@ -637,9 +679,7 @@ end
 # the time steppers' post-loop scalar tendency build (`tracer_density_to_specific!`).
 function specific_scalar_fields(model)
     density_names = prognostic_field_names(model.microphysics)
-    specific_names = map(specific_field_name, density_names)
-    specific_fields = map(name -> model.microphysical_fields[name], specific_names)
-    microphysical_scalars = NamedTuple{density_names}(specific_fields)
+    microphysical_scalars = NamedTuple{density_names}(specific_fields(model.microphysical_fields, Val(density_names)))
     return merge(microphysical_scalars, model.tracers)
 end
 
@@ -710,15 +750,26 @@ function launch_compute_flux_bc_tendencies!(model)
     # Compute boundary flux contributions
     prognostic_model_fields = prognostic_fields(model)
     args = (arch, boundary_condition_args(model)...)
-    field_indices = 1:length(prognostic_model_fields)
     Gⁿ = model.timestepper.Gⁿ
 
     # TODO: should we call tracer_density_to_specific!(model) here?
-    foreach(q -> compute_x_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
-    foreach(q -> compute_y_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
-    foreach(q -> compute_z_bcs!(Gⁿ[q], prognostic_model_fields[q], args...), field_indices)
+    compute_each_flux_bc_tendency!(values(Gⁿ), values(prognostic_model_fields), args)
 
     return nothing
+end
+
+# Field by field with the types of the tendency and of the field known to the compiler: looping over
+# their indices dispatches on every field at run time, which costs more than the fields without flux
+# boundary conditions, for which there is nothing to compute.
+@inline compute_each_flux_bc_tendency!(Gⁿ::Tuple, ::Tuple{}, args) = nothing
+
+@inline function compute_each_flux_bc_tendency!(Gⁿ::Tuple, fields::Tuple, args)
+    G = first(Gⁿ)
+    c = first(fields)
+    compute_x_bcs!(G, c, args...)
+    compute_y_bcs!(G, c, args...)
+    compute_z_bcs!(G, c, args...)
+    return compute_each_flux_bc_tendency!(Base.tail(Gⁿ), Base.tail(fields), args)
 end
 
 #####

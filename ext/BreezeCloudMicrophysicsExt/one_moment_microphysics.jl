@@ -1334,8 +1334,11 @@ end
 # give together against ρqᵉ.
 #####
 
+# `ρ` is the density of the prognostic densities, in which the tendencies and their budgets are
+# written; `ρᵐ` the density of the air at which the rates are evaluated (`AM.microphysical_air_density`),
+# the same but where the vertical coordinate of the dynamics is a label.
 @inline function mp1m_tendencies(bμp::MP1M, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants,
-                                 budget = TimescaleSinkBudget(bμp.categories.τⁿᵘᵐ))
+                                 budget = TimescaleSinkBudget(bμp.categories.τⁿᵘᵐ), ρᵐ = ρ)
     categories = bμp.categories
     qᶜˡ = ℳ.qᶜˡ
     qᶜⁱ = ℳ.qᶜⁱ
@@ -1349,7 +1352,7 @@ end
     ρᵗʰ = density(𝒰, constants)  # thermodynamic state density, for saturation only
 
     (; Sᵉᵛᵃᵖ, Sˢᵘᵇˡ, Sᵐᵉˡᵗ, Sᵃᶜⁿᵛ, Sᵃᶜᶜ, Sᵃᶜⁿᵛⁱˢⁿ, Sᵃᶜᶜˡˢⁿ, Sᵃᶜᶜⁱˢⁿ, Sᵃᶜᶜⁱʳ, Sᵃᶜᶜʳⁱ, Sʳˢⁿ, Sˢⁿʳ) =
-        mixed_phase_precipitation_rates(bμp, ρ, ρᵗʰ, ℳ, q, T, Tᶠ, constants)
+        mixed_phase_precipitation_rates(bμp, ρᵐ, ρᵗʰ, ℳ, q, T, Tᶠ, constants)
 
     α = warm_accretion_melt_factor(T, Tᶠ, constants)
     is_warm = T ≥ Tᶠ
@@ -1429,6 +1432,19 @@ end
 @inline fused_tendencies(bμp::WP1M, ρ, ℳ, 𝒰, constants, budget) = wp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget)
 @inline fused_tendencies(bμp::WPNE1M, ρ, ℳ, 𝒰, constants, budget) = wpne1m_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget)
 @inline fused_tendencies(bμp::MP1M, ρ, ℳ, 𝒰, constants, budget) = mp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget)
+
+# With the density of the air `ρᵐ` of the rates (`AM.microphysical_air_density`): a scheme that does not
+# take it evaluates its rates at `ρ`
+@inline fused_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget, ρᵐ) = fused_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget)
+@inline fused_tendencies(bμp::MP1M, ρ, ℳ, 𝒰, constants, budget, ρᵐ) = mp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget, ρᵐ)
+
+# The fall speeds of MP1M at the density of the air `ρᵐ`, its mass fractions at `ρ`
+@inline function AM.update_microphysical_fields!(μ, i, j, k, grid, bμp::MP1M, ρ, 𝒰, constants, ρᵐ)
+    zero_velocities = (; u = zero(ρ), v = zero(ρ), w = zero(ρ))
+    ℳ = AM.grid_microphysical_state(i, j, k, grid, bμp, μ, ρ, 𝒰, zero_velocities)
+    AM.update_microphysical_auxiliaries!(μ, i, j, k, grid, bμp, ℳ, ρᵐ, 𝒰, constants)
+    return nothing
+end
 @inline fused_tendencies(bμp::MPNE1M, ρ, ℳ, 𝒰, constants, budget) = mpne1m_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget)
 
 # Only the vertical velocity is used (by the rain autoconversion), so the horizontal
