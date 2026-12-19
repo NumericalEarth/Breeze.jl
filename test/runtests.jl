@@ -50,6 +50,8 @@ end
 ensure_artifact_installed("P3_lookup_tables", joinpath(dirname(@__DIR__), "Artifacts.toml"))
 ensure_artifact_installed("ecrad_data", joinpath(pkgdir(NumericalRadiation), "Artifacts.toml"))
 
+serial = collect(filter(startswith("distributed/"), keys(testsuite)))
+
 if Sys.isapple() && get(ENV, "GITHUB_ACTIONS", "false") == "true"
     GC.gc(true); GC.gc(false); GC.gc(true)
     njobs = something(args.jobs, default_njobs())
@@ -60,12 +62,30 @@ if Sys.isapple() && get(ENV, "GITHUB_ACTIONS", "false") == "true"
     # an upper bound of 2800 MiB.
     max_rss_memory = clamp(round(Int, available_memory() / 2 ^ 20 / njobs  * 0.8), 1_700, 2_800)
     ENV["JULIA_TEST_MAXRSS_MB"] = string(max_rss_memory)
+
+    # On the GitHub-hosted M1 runners each of these tests reaches a resident memory of about
+    # 2.2 GiB or more, so two of them at once exceed the available memory and slow down
+    # everything that runs meanwhile.  They run one at a time, before the other tests.
+    if Sys.CPU_NAME == "apple-m1"
+        memory_heavy_tests = [
+            "acoustic_substepping_components",
+            "acoustic_substepping_open_boundaries",
+            "acoustic_substepping_stability",
+            "forcing_and_boundary_conditions",
+            "multi_region_atmosphere_model",
+            "multirate_infinitesimal_step",
+            "numerical_radiation",
+            "post_loop_scalar_tendencies",
+            "terrain_following_latlon",
+            "terrain_following_split_explicit",
+            "yin_yang",
+        ]
+        append!(serial, filter(in(keys(testsuite)), memory_heavy_tests))
+    end
 elseif Sys.islinux() && get(ENV, "GITHUB_ACTIONS", "false") == "true" && available_memory() < 20 * 2^30
     # The small (~13 GiB) ubuntu runners run earlyoom, which SIGTERMs workers nearing the
     # memory cliff; a low cap recycles them gracefully first. Large GPU runners are excluded.
     ENV["JULIA_TEST_MAXRSS_MB"] = "2500"
 end
-
-serial = collect(filter(startswith("distributed/"), keys(testsuite)))
 
 runtests(Breeze, args; testsuite, serial)
