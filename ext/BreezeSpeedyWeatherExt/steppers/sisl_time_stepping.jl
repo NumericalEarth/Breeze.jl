@@ -68,12 +68,10 @@ function SemiLagrangianSemiImplicitStep(grid, prognostic_fields; off_centring = 
                                         departure_iterations = 2, interpolation = SISL_DEFAULT_INTERPOLATION[],
                                         nesc_top_pressure = NESC_TOP_PRESSURE, nesc_top_levels = nothing,
                                         scalar_mode = SISLScalarMode{SISL_SCALAR_PURE_TRAJECTORY[], SISL_SCALAR_SOURCES[]}(), kwargs...)
-    off_centring = haskey(ENV, "SISL_EPS") ? parse(Float64, ENV["SISL_EPS"]) : off_centring   # test switch (gate-3 lid check)
     # decision 60 (lead 2026-12-12, D29 σ-first): T_r 375 K on σ grids; PLVD keeps 400 K until its restart gap is closed
     # IFS SI (default): IFS's isothermal 300 K (CY48R1 Part III). The θ-based operator needs T_r ≥ 375 (σ) / 400 (PLVD) to stay
-    # statically stable: a run that turns SISL_IFS_SI off must do so BEFORE construction (or pass reference_temperature / SISL_TR)
+    # statically stable: a run that turns SISL_IFS_SI off must do so BEFORE construction (or pass reference_temperature)
     isnothing(reference_temperature) && (reference_temperature = SISL_IFS_SI[] ? 300 : grid isa PressureLevelGrid ? 400 : 375)
-    reference_temperature = haskey(ENV, "SISL_TR") ? parse(Float64, ENV["SISL_TR"]) : reference_temperature   # test switch (hsd: IFS 350 K)
     ssp = SSPRungeKutta3(grid, prognostic_fields; kwargs...)   # kwargs include `dynamics`, as for MIS
     FT = eltype(grid)
     previous_state = map(similar, prognostic_fields)
@@ -1007,7 +1005,7 @@ function sisl_water_totals(model)
     area = ws.geometry.area; ps = vec(surface(model.dynamics.surface_pressure))
     ΔA, ΔB = sisl_layer_rows(grid, model, :float64)  # cached on the device: no host read of grid.z per step
     ρ = columns(model.dynamics.density)
-    qs = Tuple(columns(f) for (n, f) in pairs(prognostic_fields(model)) if occursin("q", string(n)))
+    qs = map(name -> columns(prognostic_fields(model)[name]), water_mass_names(model))
     colw = get!(() -> similar(area, Float64, length(area)), sisl_store(model), :water_column_sums)
     _water_column_sums!(get_backend(colw), 256)(colw, qs, ρ, ps, ΔA, ΔB, area; ndrange = length(colw))
     return sum(reshape(colw, :, 1); dims = 1)        # 1 × 1, on the device
@@ -1020,8 +1018,8 @@ function sisl_final_water_fix!(model)
     # factor reset every species to its old total (rain 0 → 0: nothing rained in the AMIP smoke). On the device: no sync.
     FT = eltype(model.grid)
     r = reshape(FT.(ifelse.(Wn .> 0, Wo ./ Wn, 1.0)), 1, 1, 1)   # the factor in the field type once, not per species
-    for n in keys(prognostic_fields(model))
-        occursin("q", string(n)) && (parent(prognostic_fields(model)[n]) .*= r)
+    for name in water_mass_names(model)
+        parent(prognostic_fields(model)[name]) .*= r
     end
     return nothing
 end
@@ -1597,8 +1595,11 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     end
     sisl_debug_water("(ii) after projection", model)
     mode = STAGE_MICROPHYSICS[]; SISL_SPLIT_PHYSICS[] && (STAGE_MICROPHYSICS[] = :none)   # Gⁿ of the next SL step without the column microphysics (split); the fallout and end-of-step update still see it
-    update_state!(model, callbacks; compute_tendencies = !SISL_SKIP_END_TENDENCIES[])
-    STAGE_MICROPHYSICS[] = mode
+    try
+        update_state!(model, callbacks; compute_tendencies = !SISL_SKIP_END_TENDENCIES[])
+    finally
+        STAGE_MICROPHYSICS[] = mode
+    end
     sisl_mark!(model, "5c update_state! (incl. next tendencies)")
     sisl_debug("update_state", prognostic)
     sisl_debug_mass("(iii) after update_state!", model, ρχ_name, F)
