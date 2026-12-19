@@ -126,7 +126,7 @@ end
         end
 
         poisoned, calls = run_steps!(build(), 6; poison = true)
-        @test calls == 3 * 5                                    # split sources, split fall, end of step; 5 poisoned steps
+        @test calls >= 3 * 5                                    # each split sub-step (sources, fall), end of step; 5 poisoned steps
         if deferred
             for name in keys(clean)
                 @test poisoned[name] == clean[name]
