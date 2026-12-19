@@ -293,6 +293,55 @@ using Test
         @test maximum(ph₁) - minimum(ph₁) ≈ reference_range rtol=1e-2
     end
 
+    @testset "Flow along coordinate surfaces does not transport the reference θ across them" begin
+        # The contravariant ρw̃ = ρw − s ℑzℑx(ρu) averages ρu vertically, which removes a ρu that
+        # alternates in sign from level to level. In flux form the s ρu part of the vertical flux
+        # is what cancels the transport of θ(z) along the sloping coordinate surfaces, so that
+        # pattern used to make θ′ = −u s ∂θ/∂z out of flow at constant height, and a stratified
+        # atmosphere at rest over terrain grew a grid-scale mode. The reference profile is now
+        # transported in advective form, with the Cartesian ρw, which that pattern does not reach.
+        Nx, Nz = 12, 20
+        Lx, Lz = 120000.0, 20000.0
+        h₀, a = 2000.0, 10000.0
+        p₀, N² = 101325.0, 1e-4
+        g = ThermodynamicConstants().gravitational_acceleration
+        θ(z) = 288 * exp(N² * z / g)
+
+        z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1));
+                                                        formulation = LinearDecay())
+        grid = RectilinearGrid(default_arch; size=(Nx, Nz), x=(-Lx/2, Lx/2), z=z_faces,
+                               topology=(Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> h₀ * exp(-(x / a)^2))
+
+        dynamics = CompressibleDynamics(ExplicitTimeStepping(); base_pressure=p₀, reference_potential_temperature=θ)
+        model = AtmosphereModel(grid; dynamics)
+
+        u₀ = 1e-3
+        ρᵣ = model.dynamics.reference_state.density
+        set!(model; ρ=ρᵣ, θ=(x, z) -> θ(z), u=0, v=0, w=0, enforce_mass_conservation=false)
+        ρu = model.momentum.ρu
+        for k in 1:Nz, i in 1:Nx
+            ρu[i, 1, k] = (-1)^k * u₀ * ρᵣ[i, 1, k]
+        end
+        Oceananigans.TimeSteppers.update_state!(model)
+        Breeze.AtmosphereModels.compute_tendencies!(model)
+
+        G = model.timestepper.Gⁿ
+        ρᵈ = Array(interior(model.dynamics.dry_density))[:, 1, :]
+        ρθ = Array(interior(model.formulation.potential_temperature_density))[:, 1, :]
+        Gρᵈ = Array(interior(G.ρᵈ))[:, 1, :]
+        Gρθ = Array(interior(G.ρθ))[:, 1, :]
+        Gθ = (Gρθ .- ρθ ./ ρᵈ .* Gρᵈ) ./ ρᵈ   # the advective-form θ tendency
+
+        # What the flux form made of this flow: the full transport along the steepest surface.
+        maximum_slope = h₀ / a * sqrt(2 / ℯ)
+        spurious_tendency = u₀ * maximum_slope * N² / g * θ(0)
+
+        # Above the ground the flow crosses no isentrope. At the ground it follows the terrain
+        # (ρw = s ρu), which does lift air, so the lowest level is left out.
+        @test maximum(abs, Gθ[:, 2:Nz]) < 1e-6 * spurious_tendency
+    end
+
     @testset "Bulk fluxes diagnose live pressure at the terrain surface" begin
         Nx, Nz = 4, 12
         z_plateau = 1921.0
