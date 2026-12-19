@@ -95,8 +95,12 @@ jobs:
           - "1"
           - "2"
         exclude:
+          # Windows and macOS jobs are slower with Julia v1.11, let's save CI time by
+          # running tests on this platforms only on more recent Julia versions.
           - version: "min"
             os: windows-latest
+          - version: "min"
+            os: macOS-latest
         include:
           # The distributed tests, on the CPU: `test-distributed-gpu` below runs them on GPUs.
           - version: "1.13.2"
