@@ -25,7 +25,7 @@ using Oceananigans.Operators: δxᶠᶜᶜ, δxᶜᶜᶜ, δxᶠᶜᶠ, δxᶜ�
                               δyᶜᶠᶜ, δyᶜᶜᶜ, δyᶜᶠᶠ, δyᶠᶜᶜ, δyᶠᶠᶜ, δyᶜᶜᶠ,
                               Δx⁻¹ᶠᶜᶜ, Δx⁻¹ᶜᶜᶜ, Δx⁻¹ᶠᶜᶠ, Δx⁻¹ᶜᶠᶜ, Δx⁻¹ᶠᶠᶜ, Δx⁻¹ᶜᶜᶠ,
                               Δy⁻¹ᶜᶠᶜ, Δy⁻¹ᶜᶜᶜ, Δy⁻¹ᶜᶠᶠ, Δy⁻¹ᶠᶜᶜ, Δy⁻¹ᶠᶠᶜ, Δy⁻¹ᶜᶜᶠ,
-                              ∂zᶜᶜᶠ, ∂zᶠᶜᶠ, ∂zᶜᶠᶠ, ∂zᶠᶠᶠ, ∂zᶜᶜᶜ,
+                              Δrᵃᵃᶠ, ∂zᶜᶜᶠ, ∂zᶠᶜᶠ, ∂zᶜᶠᶠ, ∂zᶠᶠᶠ, ∂zᶜᶜᶜ,
                               ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑxzᶠᵃᶠ, ℑyzᵃᶠᶠ
 
 const _C = Center
@@ -73,10 +73,23 @@ const _F = Face
 # highest cells extrapolate from the two interior faces nearest to them.
 # TODO: propose upstream, since the AMG bodies of Oceananigans read the same halos.
 @inline function interior_ℑzᵃᵃᶜ(i, j, k, grid, f, args...)
-    k⁻ = clamp(k, 2, size(grid, 3) - 1)
+    Nz = size(grid, 3)
+    Nz == 1 && return zero(grid) # No resolved vertical difference.
+    Nz == 2 && return f(i, j, 2, grid, args...) # Only one interior face.
+
+    k⁻ = clamp(k, 2, Nz - 1)
     f⁻ = f(i, j, k⁻, grid, args...)
     f⁺ = f(i, j, k⁻ + 1, grid, args...)
-    return (f⁻ + f⁺) / 2 + (k⁻ - k) * (f⁻ - f⁺)
+
+    # Each difference samples the derivative midway between its two cell centers.
+    # In r the midpoints are (Δr⁻ + Δr⁺) / 2 apart. Extrapolate by Δr⁻ / 2
+    # at the bottom or Δr⁺ / 2 at the top, retaining the interior average.
+    Δr⁻ = Δrᵃᵃᶠ(i, j, k⁻, grid)
+    Δr⁺ = Δrᵃᵃᶠ(i, j, k⁻ + 1, grid)
+    distance = ifelse(k == 1, Δr⁻, Δr⁺)
+    nearest = ifelse(k == 1, f⁻, f⁺)
+    extrapolated = nearest + (k⁻ - k) * (f⁻ - f⁺) * (distance / (Δr⁻ + Δr⁺))
+    return ifelse(k == k⁻, (f⁻ + f⁺) / 2, extrapolated)
 end
 
 #####

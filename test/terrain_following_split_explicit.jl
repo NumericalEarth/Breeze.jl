@@ -599,6 +599,36 @@ const six_substeps_cfl = 0.005
     lateral_topologies = ((Periodic, Flat, Bounded), (Bounded, Flat, Bounded),
                           (Periodic, Periodic, Bounded), (Bounded, Bounded, Bounded))
 
+    @testset "Terrain gradients at stretched and shallow vertical boundaries" begin
+        # LinearDecay maps r to z affinely within each column. For ϕ = z² each
+        # vertical difference is exactly 2z at the midpoint of the two centers.
+        # At fixed height both horizontal derivatives must vanish, including in
+        # the acoustic substeps. Unequal x and y slopes exercise both directions.
+        for FT in all_float_types(), faces in ([0, 1, 3, 7, 15], [0, 1, 3], [0, 1])
+            Nz = length(faces) - 1
+            z = TerrainFollowingVerticalDiscretization(FT.(faces); formulation=LinearDecay())
+            grid = RectilinearGrid(default_arch, FT; size=(8, 8, Nz), halo=(2, 2, min(2, Nz)),
+                                   x=(0, 8), y=(0, 8), z)
+            materialize_terrain!(grid, (x, y) -> (sinpi(x / 4) + 2sinpi(y / 4) + 3) / 8)
+            ϕ = CenterField(grid)
+            fill!(parent(ϕ), FT(NaN)) # A read of a vertical halo must fail the check.
+            if Nz == 1
+                # No vertical difference can be inferred from one sample.
+                set!(ϕ, (x, y, z) -> x + 2y)
+                @test ∂xᶠᶜᶜ(4, 4, 1, grid, ϕ) == 1
+                @test ∂yᶜᶠᶜ(4, 4, 1, grid, ϕ) == 2
+            else
+                # Two levels supply a single secant, exact for ϕ = z.
+                set!(ϕ, (x, y, z) -> Nz == 2 ? z : z^2)
+                for k in (1, Nz), derivative in (∂xᶠᶜᶜ, ∂yᶜᶠᶜ, ∂xTᶠᶜᶜ, ∂yTᶜᶠᶜ)
+                    gradient = derivative(4, 4, k, grid, ϕ)
+                    @test gradient isa FT
+                    @test abs(gradient) ≤ 8eps(FT) * last(faces)^2
+                end
+            end
+        end
+    end
+
     @testset "Topology-aware terrain operators match the halo-reading ones on filled fields [$topology]" for topology in lateral_topologies
         grid = hill_grid(topology)
         Nx, Ny, Nz = size(grid)

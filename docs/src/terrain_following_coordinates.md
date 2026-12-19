@@ -457,7 +457,11 @@ that same face position (the 4-point ``\mathcal{I}_{xz}^{F,C}`` average from
 ``(C, C, F)`` to ``(F, C, C)``), multiply by the grid metric ``\partial_x z`` *at*
 the face, subtract. In the lowest and highest cells `interior_ℑzᵃᵃᶜ` extrapolates
 from the two nearest interior faces, because ``\partial_z \phi`` on the bottom and
-top faces would read the halos of ``\phi``.
+top faces would read the halos of ``\phi``. Each vertical difference samples
+the derivative halfway between adjacent cell centers. On a stretched grid the
+extrapolation weights use the distances between these midpoints in the reference
+coordinate ``r``. Two levels provide a single vertical difference for both cells.
+With one level the slope correction is zero.
 
 **[`SlopeInsideInterpolation`](@ref)** computes the slope-weighted vertical
 derivative *first*, on the cell-centered/face-centered grid where the slope
