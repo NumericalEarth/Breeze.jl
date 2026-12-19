@@ -129,6 +129,7 @@ function benchmark_tendency(tendency!, args, grid;
         compile_timings.mlir,
         compile_timings.xla,
         gpu_memory_used,
+        nothing,     # peak_gpu_memory_bytes is measured only for Reactant time stepping
         gc_time_seconds,
         allocated_bytes_per_step,
         allocations_per_step,
