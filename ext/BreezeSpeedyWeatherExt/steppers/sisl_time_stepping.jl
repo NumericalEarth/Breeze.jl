@@ -460,6 +460,16 @@ _second(a, b) = b
     end
     return Expr(:block, stmts..., :(nothing))
 end
+# The batched kernels take their arrays as one tuple argument that is splatted: past 32 elements inference gives up and the GPU
+# kernel does not compile (a scheme with many prognostic densities, e.g. P3's nine). Launch such groups in chunks.
+function _chunked(f, maxg, ts...)
+    n = length(first(ts))
+    n <= maxg && return f(ts...)
+    h = n ÷ 2
+    _chunked(f, maxg, map(t -> t[1:h], ts)...)
+    _chunked(f, maxg, map(t -> t[h+1:end], ts)...)
+    return nothing
+end
 @inline _same_length(ds) = (n = length(first(ds)); all(d -> length(d) == n, ds))
 # f = ((x + c₁ L) + 2h n) − h n⁻ for every group of five arrays (the departure-point part; the expression and its order are those of
 # `departure_value!`'s broadcast), one launch per group of equal length
@@ -473,6 +483,7 @@ end
     _deps!(i, c₁, h, args...)
 end
 function _launch_departure!(c₁, h, fs, xs, Ls, ns, n⁻s)
+    length(fs) > 6 && return _chunked((a, b, c, d, e) -> _launch_departure!(c₁, h, a, b, c, d, e), 6, fs, xs, Ls, ns, n⁻s)
     if _same_length(fs)
         _departure_value!(get_backend(first(fs)), 256)(c₁, h, _il5(fs, xs, Ls, ns, n⁻s); ndrange = length(first(fs)))
     else   # arrays of one type but different lengths: one launch per length (the rare path)
@@ -488,6 +499,7 @@ sisl_departure_value!(fs, xs, Ls, ns, n⁻s, c₁, h) =
     _by_type((a, b, c, d, e) -> _launch_departure!(c₁, h, a, b, c, d, e), fs, xs, Ls, ns, n⁻s)
 sisl_zero!(fields) = (ps = map(parent, values(fields)); sisl_pair_update!(_zero_pair, ps, ps); nothing)   # fill!(·, 0), one launch per shape
 function _launch_pairs!(op, ds, ss)
+    length(ds) > 12 && return _chunked((d, s) -> _launch_pairs!(op, d, s), 12, ds, ss)
     if _same_length(ds)
         _pair_update!(get_backend(first(ds)), 256)(op, _il2(ds, ss); ndrange = length(first(ds)))
     else
@@ -505,6 +517,7 @@ function sisl_pair_update!(op, ds, ss)
 end
 # dᵢ = aᵢ − bᵢ for every triple, one launch per group of equal-length arrays
 function _launch_differences!(ds, as, bs)
+    length(ds) > 10 && return _chunked(_launch_differences!, 10, ds, as, bs)
     if _same_length(ds)
         _difference_into!(get_backend(first(ds)), 256)(_il3(ds, as, bs); ndrange = length(first(ds)))
     else
@@ -522,6 +535,7 @@ function sisl_difference_into!(ds, as, bs)
 end
 function sisl_divide_into!(ds, ss, ρ)
     isempty(ds) && return nothing
+    length(ds) > 12 && return _chunked((d, s) -> sisl_divide_into!(d, s, ρ), 12, ds, ss)
     all(d -> length(d) == length(ρ), ds) || (foreach((d, s) -> (d .= s ./ ρ), ds, ss); return nothing)
     _divide_into!(get_backend(ρ), 256)(ρ, _interleave(ds, ss); ndrange = length(ρ))
     return nothing
