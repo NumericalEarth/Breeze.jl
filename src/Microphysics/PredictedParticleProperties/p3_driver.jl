@@ -228,7 +228,8 @@ end
     return LiquidRelaxationStage(Δt, ifelse(active, qᶜˡ, zero(qᶜˡ)), ifelse(active, nᶜˡ, zero(nᶜˡ)), active,
                                  ifelse(active, Δqᵛ, zero(Δqᵛ)),
                                  ifelse(active, qʳ, unbounded), ifelse(active, qʷⁱ, unbounded),
-                                 ifelse(active, Gᵛ, zero(Gᵛ)))
+                                 ifelse(active, Gᵛ, zero(Gᵛ)),
+                                 ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt)))
 end
 
 @inline liquid_interval(s::GridLiquidRelaxationStage, fallback) =

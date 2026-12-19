@@ -2973,7 +2973,11 @@ interval that need not match that timescale:
   ``ε^l``, with ``s̄ = q^v - q^{v+l} + ξ^l q^{cl}`` the saturation excess of total water,
   which condensation leaves unchanged. Rain condenses and evaporates on the same vapor
   excess at its rate ``ε^r``, so the two are relaxed together, the excess decaying by
-  ``1 / (1 + Δt (ε^l + ε^r))`` and split between them by ``ε / (ε^l + ε^r)``. Droplet
+  ``1 / (1 + Δt (ε^l + ε^r))`` and split between them by ``ε / (ε^l + ε^r)``. The excess
+  that decays includes what the external forcing ``A^l`` adds over the stage, ``A^l Δt``,
+  so that in steady ascent it settles at ``A^l / (ε^l + ε^r)`` for any ``Δt``. A stage that
+  restarts from the step start adds only the part that the state at which the rates are
+  evaluated does not hold yet. Droplet
   activation relaxes towards the activated number (or seed mass) in the same way.
   Each update is a convex combination of what the stage leaves of the cloud and a
   non-negative target, applied as the tendency ``(c^+ - c̃) / Δt``, so it neither

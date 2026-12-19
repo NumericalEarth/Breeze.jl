@@ -70,6 +70,7 @@ export
     stage_starts_from_initial_state,
     initial_state_fields,
     stage_time_step,
+    stage_elapsed_time,
     separate_stage_tendencies,
     accumulated_tendency,
     stage_interval_is_known,
