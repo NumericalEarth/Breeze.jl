@@ -638,6 +638,11 @@ where ``R^m`` is the mixture gas constant.
 """
 compute_auxiliary_dynamics_variables!(model) = nothing  # default: no-op
 
+# The same, told whether the `update_state!` that calls it goes on to compute tendencies. A dynamics
+# may then leave out diagnostics that only the tendencies (or the next step) read; by default the
+# flag is ignored.
+compute_auxiliary_dynamics_variables!(model, compute_tendencies) = compute_auxiliary_dynamics_variables!(model)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

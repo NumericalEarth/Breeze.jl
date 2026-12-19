@@ -54,7 +54,7 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
     # Synchronous: nothing completes an asynchronous fill here, so on a `Distributed` grid the halos
     # of every prognostic that is not filled again below (the tracers) would never be received.
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
-    compute_auxiliary_variables!(model; fill_momentum = false) # momentum ⊂ prognostic_fields, filled just above
+    compute_auxiliary_variables!(model; fill_momentum = false, compute_tendencies) # momentum ⊂ prognostic_fields, filled just above
     update_boundary_conditions!(prognostic_fields(model), model)
     update_radiation_fluxes!(model.radiation, model)
     compute_forcings!(model)
@@ -301,7 +301,7 @@ Compute auxiliary model variables:
     * specific thermodynamic variable (``s = ρs / ρ`` or ``θ = ρθ / ρ``)
     * moisture mass fraction ``qᵗ = ρqᵗ / ρ``
 """
-function compute_auxiliary_variables!(model; fill_momentum = true)
+function compute_auxiliary_variables!(model; fill_momentum = true, compute_tendencies = true)
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
     compute_velocities!(model; fill_momentum)
 
@@ -309,7 +309,7 @@ function compute_auxiliary_variables!(model; fill_momentum = true)
     compute_auxiliary_thermodynamic_variables!(model)
 
     # Dispatch on dynamics type (computes pressure for compressible dynamics)
-    compute_auxiliary_dynamics_variables!(model)
+    compute_auxiliary_dynamics_variables!(model, compute_tendencies)
 
     # Compute diffusivities. Oceananigans has no `compute_closure_fields!` for a bare array of
     # field-less closures (a per-column ensemble of e.g. `VerticalScalarDiffusivity`, for which
@@ -569,6 +569,17 @@ dynamics tendencies are built as before. Decided by the type of `timestepper` al
 branch is resolved at compile time.
 """
 uses_scalar_tendencies(timestepper) = true
+
+"""
+    reads_vertical_velocity(microphysics)
+
+Whether the time-stepped tendencies or sources of `microphysics` read the vertical velocity
+`model.velocities.w`, decided from the values of its parameters (internal). A time stepper may
+leave `w` (and the derivatives it is built from) stale between the `update_state!`s that compute
+tendencies only when this is `false`. Conservative default: `true`.
+"""
+reads_vertical_velocity(microphysics) = true
+reads_vertical_velocity(::Nothing) = false
 
 # Arguments common to the thermodynamic, moisture, microphysical and tracer density tendencies,
 # given the advecting velocities (contravariant for terrain-following grids).

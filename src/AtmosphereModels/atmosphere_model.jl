@@ -344,7 +344,9 @@ function AtmosphereModel(grid;
                                moisture_forcing_names = moisture_forcing_names(microphysics),
                                microphysical_names = prognostic_field_names(microphysics))
     timestepper = materialize_timestepper(timestepper, dynamics, materialized_advection.momentum, grid, prognostic_model_fields;
-                                          implicit_solver, dynamics_stepper_kwargs, timestepper_kwargs...)
+                                          implicit_solver, dynamics_stepper_kwargs,
+                                          microphysics_reads_vertical_velocity = reads_vertical_velocity(microphysics),
+                                          timestepper_kwargs...)
     pressure_solver = dynamics_pressure_solver(dynamics, grid)
 
     moisture_specific = moisture_specific_name(microphysics)
@@ -459,7 +461,8 @@ also takes `dynamics` and `dynamics_stepper_kwargs`.
 A dynamics extends this function for a momentum advection scheme that needs a time stepper of its own.
 """
 function materialize_timestepper(timestepper, dynamics, momentum_advection, grid, prognostic_fields;
-                                 implicit_solver, dynamics_stepper_kwargs = NamedTuple(), timestepper_kwargs...)
+                                 implicit_solver, dynamics_stepper_kwargs = NamedTuple(),
+                                 microphysics_reads_vertical_velocity = true, timestepper_kwargs...)
 
     # Use default timestepper for the dynamics if not specified
     isnothing(timestepper) && (timestepper = default_timestepper(dynamics))

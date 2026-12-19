@@ -65,7 +65,16 @@ end
 # geopotential and the depths integrated with it, the fall speed of rain), with the vertical mass flux
 # of the spectral mass flux divergence. The potential temperature that the spectral flux carries is the
 # liquid-ice one; the geopotential whose gradient is taken is that of θᵨ.
-function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpectralHydrostaticModel)
+AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpectralHydrostaticModel) =
+    AtmosphereModels.compute_auxiliary_dynamics_variables!(model, true)
+
+# Whether the `update_state!`s without tendencies may leave out the derivative block below (the spectral derivatives,
+# the vertical mass flux and `w`, `set_transport_mass_flux!`, their halos). Decided by the types of the transport and
+# of the stepper alone: `false` unless a stepper says otherwise for its transport (the SISL stepper with the
+# semi-Lagrangian transport and a microphysics that does not read `w`, `steppers/sisl_time_stepping.jl`).
+defers_transport_derivatives(transport, timestepper) = false
+
+function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpectralHydrostaticModel, compute_tendencies)
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
@@ -97,12 +106,19 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
             θᵨ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
 
-    compute_spectral_derivatives!(transport, model)
+    # The derivative block. Under SISL with a microphysics that does not read `w`, nothing reads D, ∇Φ, ∇Π, W, ρw or `w`
+    # between an `update_state!` without tendencies and the next one with them, which computes them again
+    # (STEP_PHYSICS_INVENTORY, "Spectral-derivative readers"). The first step and a restart call it with tendencies.
+    derivatives = compute_tendencies || !defers_transport_derivatives(transport, model.timestepper)
 
-    D = mass_flux_divergence(dynamics.discretization)
-    launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
-            dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
-    set_transport_mass_flux!(transport, model)
+    if derivatives
+        compute_spectral_derivatives!(transport, model)
+
+        D = mass_flux_divergence(dynamics.discretization)
+        launch!(arch, grid, :xy, _compute_spectral_vertical_mass_flux!,
+                dynamics.vertical_mass_flux, w, grid, dynamics.surface_pressure_coefficient, dynamics.density, D)
+        set_transport_mass_flux!(transport, model)
+    end
 
     isnothing(water.wʳ) ||
         launch!(arch, grid, :xyz, _compute_rain_sedimentation_velocity!,
@@ -111,7 +127,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
                 water.qᵛ, water.qˡ, water.qⁱ, constants, cᵖᵈ, g)
 
     fill_scalar_halos!(grid, (χ, θᵨ, dynamics.geopotential, water_mass_fractions(model)...))
-    fill_scalar_halos!(grid, (dynamics.vertical_mass_flux, w))
+    derivatives && fill_scalar_halos!(grid, (dynamics.vertical_mass_flux, w))
 
     compute_hydrostatic_heights!(dynamics.height_coordinate, grid, dynamics, θᵨ, constants)
 
