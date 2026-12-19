@@ -20,7 +20,7 @@ using KernelAbstractions: @index, @kernel
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 """
-    struct InstantaneousPrecipitation{S}
+    struct InstantaneousPrecipitation{S, C}
 
 Instantaneous-precipitation microphysics: an instantaneous,
 *irreversible* condensation with immediate rain-out and no re-evaporation
@@ -38,24 +38,40 @@ On the compressible core, rain-out leaves dry-air density unchanged and reduces
 total density by the removed condensate. The remaining vapor mass fraction and
 potential temperature are recomputed at that density, preserving the temperature
 reached during condensation.
+
+The condensate that radiation sees (`radiative_moisture_fractions`) is that of the last step,
+`ρ max(0, qᵗ - qᵛ⁺)` per cell, by default (`cloud_time_scale = nothing`); its amount then scales
+with the time step. With a `cloud_time_scale` τ it is the condensation rate times τ instead,
+independent of the time step.
 """
-struct InstantaneousPrecipitation{S}
+struct InstantaneousPrecipitation{S, C}
     saturation_adjustment :: S
+    cloud_time_scale :: C   # nothing: radiation sees the condensate of one step; a number τ (s): the condensation rate times τ
 end
+
+InstantaneousPrecipitation(saturation_adjustment) = InstantaneousPrecipitation(saturation_adjustment, nothing)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct an `InstantaneousPrecipitation` scheme. `equilibrium` selects the phase
 equilibrium used by the underlying saturation solve (default warm-phase), and `solver`
-controls its iteration (see [`SaturationAdjustment`](@ref)).
+controls its iteration (see [`SaturationAdjustment`](@ref)). `cloud_time_scale` (s) sets the
+condensate radiation sees to the condensation rate times it; `nothing` (default) keeps the
+condensate of the last step.
 """
 function InstantaneousPrecipitation(FT::DataType=Oceananigans.defaults.FloatType;
                                          equilibrium = WarmPhaseEquilibrium(),
-                                         solver = SecantSolver(FT))
+                                         solver = SecantSolver(FT),
+                                         cloud_time_scale = nothing)
     sa = SaturationAdjustment(FT; solver, equilibrium)
-    return InstantaneousPrecipitation(sa)
+    τ = isnothing(cloud_time_scale) ? nothing : convert(FT, cloud_time_scale)
+    return InstantaneousPrecipitation(sa, τ)
 end
+
+# The factor that turns the condensate of one step of length Δt into the condensate radiation sees
+radiative_condensate_factor(::Nothing, Δt) = one(Δt)
+radiative_condensate_factor(τ, Δt) = convert(typeof(Δt), τ / Δt)
 
 const IP = InstantaneousPrecipitation
 
@@ -72,13 +88,22 @@ AtmosphereModels.ice_mass_fraction(::IP, model) = nothing
 @inline AtmosphereModels.microphysical_tendency(::IP, name, ρ, ℳ, 𝒰, constants) = zero(ρ)
 
 # Diagnostic vapor + a precipitation-rate field (kg m⁻³ s⁻¹ of condensed/removed water).
+# The ice share of the removed water is kept beside the total, so that a dynamics whose mass
+# follows its water can book the enthalpy of each phase (`precipitation_mass_change!`).
+# The liquid and ice mass fractions of the condensate that formed in the last step, before its
+# removal, are kept for radiation (`radiative_moisture_fractions`); nothing else reads them.
 AtmosphereModels.materialize_microphysical_fields(::IP, grid, bcs) =
-    (; qᵛ = CenterField(grid), precipitation_rate = CenterField(grid))
+    (; qᵛ = CenterField(grid), precipitation_rate = CenterField(grid), ice_precipitation_rate = CenterField(grid),
+       radiative_cloud_liquid = CenterField(grid), radiative_cloud_ice = CenterField(grid))
 
 # Prognostic vapor only; no stored condensate (all moisture is vapor between steps).
 @inline function AtmosphereModels.grid_moisture_fractions(i, j, k, grid, ::IP, ρ, qᵛ, μ)
     return MoistureMassFractions(qᵛ)
 end
+
+# Radiation sees the condensate removed in the last step: the state holds none between steps
+@inline AtmosphereModels.radiative_moisture_fractions(i, j, k, grid, ::IP, ρ, qᵛ, μ) =
+    @inbounds MoistureMassFractions(qᵛ, μ.radiative_cloud_liquid[i, j, k], μ.radiative_cloud_ice[i, j, k])
 
 @inline function AtmosphereModels.update_microphysical_fields!(μ, i, j, k, grid, ::IP, ρ, 𝒰, constants)
     @inbounds μ.qᵛ[i, j, k] = 𝒰.moisture_mass_fractions.vapor
@@ -91,8 +116,10 @@ end
 # update_state! re-condense after the kernel and double-count the latent heat.
 @inline AtmosphereModels.maybe_adjust_thermodynamic_state(𝒰, ::IP, qᵛ, constants) = 𝒰
 
-AtmosphereModels.precipitation_rate(model, ::IP, ::Val{:liquid}) = model.microphysical_fields.precipitation_rate
-AtmosphereModels.precipitation_rate(model, ::IP, ::Val{:ice}) = nothing
+# The total removed water is `precipitation_rate`; its liquid and ice shares sum to it
+AtmosphereModels.precipitation_rate(model, ::IP, ::Val{:liquid}) =
+    Field(model.microphysical_fields.precipitation_rate - model.microphysical_fields.ice_precipitation_rate)
+AtmosphereModels.precipitation_rate(model, ::IP, ::Val{:ice}) = model.microphysical_fields.ice_precipitation_rate
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -136,12 +163,24 @@ function AtmosphereModels.microphysics_model_update!(microphysics::IP, model)
 
     kernel_Δt = kernel_time_step(arch, grid, Δt)
 
+    radiative_factor = radiative_condensate_factor(microphysics.cloud_time_scale, kernel_Δt)
+
     @apply_regionally launch!(arch, grid, :xyz, _instantaneous_precipitation_update!,
-                              grid, formulation, model.dynamics, saturation_adjustment, constants, kernel_Δt, ρθˡⁱ, ρqᵛ, μ)
+                              grid, formulation, model.dynamics, saturation_adjustment, constants, kernel_Δt, ρθˡⁱ, ρqᵛ, μ,
+                              radiative_factor)
 
     # The kernel mutated prognostic fields in the interior only; refill halos and recompute
     # diagnostics and tendencies so the post-update state is consistent for the next step.
-    AtmosphereModels.update_state_between_radiation_solves!(model)
+    # A dynamics whose mass follows its water changes the state once more below and diagnoses it
+    # again there: the tendencies of the state in between would be computed and never read.
+    compute_tendencies = !AtmosphereModels.precipitation_mass_change_updates_state(model.dynamics)
+    AtmosphereModels.update_state_between_radiation_solves!(model; compute_tendencies)
+
+    # The water has left the air: a dynamics whose mass follows its water takes its mass, with
+    # the condensate that each cell lost in place (nothing to do for the others)
+    # (the surface rate is then the column sum of the removal, which the dynamics computes)
+    in_place_condensate = (total = μ.precipitation_rate, ice = μ.ice_precipitation_rate)
+    AtmosphereModels.precipitation_mass_change!(model.dynamics, model, kernel_Δt, nothing; in_place_condensate)
 
     return nothing
 end
@@ -167,7 +206,7 @@ end
 # p / (Rᵐ T), not at the total density ρ = ρᵣ that weights the anelastic prognostics. The state takes
 # the formulation's temperature solver and Exner exponent.
 @kernel function _instantaneous_precipitation_update!(grid, formulation, dynamics, saturation_adjustment,
-                                                   constants, Δt, ρθˡⁱ, ρqᵛ, μ)
+                                                   constants, Δt, ρθˡⁱ, ρqᵛ, μ, radiative_factor)
     i, j, k = @index(Global, NTuple)
 
     ρ_field  = total_density(dynamics)       # total ρ: mass fractions and the density weighting them
@@ -200,12 +239,22 @@ end
         # (qᵛ⁺ = qᵗ), avoiding a round-trip ρ·(ρqᵛ₀/ρ) that would leave a spurious tiny precip rate.
         condensed_water_density = ρ * max(0, qᵗ - qᵛ⁺)
         precipitation_rate = condensed_water_density / Δt
+        # The ice share of what condensed, as the adjustment partitioned it
+        condensate = q.liquid + q.ice
+        ice_fraction = ifelse(condensate > 0, q.ice / ifelse(condensate > 0, condensate, one(condensate)), zero(condensate))
 
         ρqᵛ[i, j, k]  = ρqᵛ⁺
         ρθˡⁱ[i, j, k] = ρᵈ * θᶠ    # ρθ = ρᵈθ (dry-coupled)
         μ.qᵛ[i, j, k] = 𝒰ᵥ.moisture_mass_fractions.vapor
-        μ.precipitation_rate[i, j, k] = ifelse(condensed_water_density > 0,
-                                               precipitation_rate,
-                                               μ.precipitation_rate[i, j, k])
+        # The rate of this step, zero where nothing condensed: a cell that has stopped condensing must not
+        # keep reporting the rate of an earlier step (the kernel runs once per time step).
+        # The ice share of what condensed, as the adjustment partitioned it
+        condensate = q.liquid + q.ice
+        ice_fraction = ifelse(condensate > 0, q.ice / ifelse(condensate > 0, condensate, one(condensate)), zero(condensate))
+        μ.precipitation_rate[i, j, k] = precipitation_rate
+        μ.ice_precipitation_rate[i, j, k] = precipitation_rate * ice_fraction
+        condensed_fraction = radiative_factor * condensed_water_density / ρ
+        μ.radiative_cloud_liquid[i, j, k] = condensed_fraction * (1 - ice_fraction)
+        μ.radiative_cloud_ice[i, j, k] = condensed_fraction * ice_fraction
     end
 end

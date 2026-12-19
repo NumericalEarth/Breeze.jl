@@ -1069,6 +1069,19 @@ end
 # Fallback for Nothing microphysics (no fields to index)
 @inline grid_moisture_fractions(i, j, k, grid, microphysics::Nothing, ρ, qᵛ, μ) = MoistureMassFractions(qᵛ)
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the moisture mass fractions of cell `(i, j, k)` that radiation sees: the vapor, and the
+cloud liquid and ice whose optics radiation applies. These are the
+[`grid_moisture_fractions`](@ref) of `microphysics`, except for a scheme that removes its
+condensate within the time step, such as `InstantaneousPrecipitation`: its state holds no
+condensate between steps, so it gives radiation the condensate that formed in the last step
+before it was removed.
+"""
+@inline radiative_moisture_fractions(i, j, k, grid, microphysics, ρ, qᵛ, μ) =
+    grid_moisture_fractions(i, j, k, grid, microphysics, ρ, qᵛ, μ)
+
 #####
 ##### Total condensate and total air density (diagnosed from dry density)
 #####
@@ -1267,6 +1280,25 @@ launch region and is held at zero by the impenetrable top boundary condition.
     w₀ = bottom_sedimentation_velocity(bc, w)
     @inbounds w_field[i, j, k] = ifelse(k == 1, w₀, w)
     return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+One layer of the column-implicit fall of a sedimenting mass: backward Euler in time with the upwind
+(donor-cell) flux. Given the content `W` of the layer, the `inflow` through its upper face over the
+step (both in the same units, a mass or a weight per unit area) and the Courant number
+`λ = V Δt / Δz` of the fall through the layer, return the content `W⁺ = (W + inflow) / (1 + λ)` that
+the step leaves and the outflow `λ W⁺` through its lower face over the step.
+
+Swept from the top of a column down, with each outflow the inflow of the layer below, this solves
+the lower-bidiagonal system `W⁺ₖ = Wₖ + inflowₖ - λₖ W⁺ₖ`. For non-negative `W`, `inflow` and `λ` the
+content stays non-negative at any Courant number, and what leaves a layer enters the next or the
+ground, so the fall is positive and conservative without a limit on the time step.
+"""
+@inline function implicit_upwind_fall(W, inflow, λ)
+    W⁺ = (W + inflow) / (1 + λ)
+    return W⁺, λ * W⁺
 end
 
 #####

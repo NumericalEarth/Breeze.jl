@@ -77,7 +77,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Return the default timestepper symbol for the given dynamics.
 
 For anelastic dynamics or compressible dynamics with explicit timestepping, returns `:SSPRungeKutta3`.
-For compressible dynamics with acoustic substepping, returns `:AcousticRungeKutta3`.
+For compressible dynamics with acoustic substepping, returns `:MultirateInfinitesimalStep`.
 """
 default_timestepper(dynamics) = :SSPRungeKutta3
 
@@ -192,6 +192,32 @@ Thermodynamic relations of the local state, such as the saturation specific humi
 [`thermodynamic_state_density`](@ref) instead.
 """
 total_density(dynamics) = continuity_density(dynamics)
+
+"""
+$(TYPEDEF)
+
+Stands for the dry density in an energy-flux boundary condition of dynamics whose air is dry and
+whose continuity density is diagnosed rather than prognostic: the ratio of the dry density to the
+total density is one.
+"""
+struct DryAirDensity end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return what an energy-flux boundary condition reads the dry density from when the boundary
+conditions are materialized: the [`continuity_density`](@ref) by default, which is `nothing` for
+dynamics that allocate it later and carry it as the prognostic `ρᵈ`.
+"""
+energy_flux_density(dynamics) = continuity_density(dynamics)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Advance what `dynamics` integrates implicitly, after the explicit stages of a time step `Δt` and
+before the final `update_state!`. Nothing by default.
+"""
+implicit_dynamics_step!(dynamics, model, Δt) = nothing
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -611,3 +637,65 @@ p = ρ R^m T
 where ``R^m`` is the mixture gas constant.
 """
 compute_auxiliary_dynamics_variables!(model) = nothing  # default: no-op
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Change the mass of the dynamics of `model` by the water that has left each column through the
+ground over `Δt`, at the rate `surface_precipitation` (a two-dimensional field in kg m⁻² s⁻¹,
+positive out of the air). The microphysics has already taken that water, with its enthalpy, out
+of the densities of the layers. A dynamics whose mass does not follow its water does nothing,
+which is the default. A dynamics whose coordinate is the total mass lowers it by the weight of
+the water, and its ledger books the water and the kinetic energy that the water carries out.
+
+A scheme that removes condensate from the cells where it formed, at fixed density (such as
+instantaneous precipitation), passes the rates of that removal as `in_place_condensate =
+(total = ..., ice = ...)` (three-dimensional, kg m⁻³ s⁻¹, the ice a share of the total) and
+`surface_precipitation = nothing`: the water through the ground is then the column sum of the
+removal. At fixed density the removed mass is replaced by dry air at the same temperature, which
+a total-mass coordinate corrects for here.
+
+A dynamics whose stages move sedimenting condensate at fixed coordinate mass passes what its
+stages accumulated as `stage_fallout` (the water through every z-face, the enthalpy it carried and
+what the stages added to the thermodynamic variable, weighted as the stages are in the state at the
+end of the step), again with `surface_precipitation = nothing`: the water through the ground is
+that through the lowest face.
+"""
+precipitation_mass_change!(dynamics, model, Δt, surface_precipitation; in_place_condensate=nothing, stage_fallout=nothing) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return whether `precipitation_mass_change!` of `dynamics` changes the state of the model over a
+valid time step and ends with an `update_state!` that diagnoses it again, tendencies included.
+A microphysics scheme that calls it right after its own `update_state!` then leaves the tendencies
+to that last one: those of the state in between would never be read. `false` by default, for the
+dynamics whose `precipitation_mass_change!` does nothing.
+"""
+precipitation_mass_change_updates_state(dynamics) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Add to `model` the water vapor `evaporation` that entered each column through the ground over a
+coupling step (a two-dimensional field in kg m⁻², negative for deposition, already limited to the
+vapor of the lowest layer), at the temperature of the lowest layer, into the moisture density of
+the lowest layer.
+
+The mirror of `precipitation_mass_change!` for water that enters through the ground: a
+dynamics whose coordinate is the total mass of the column (moist `HydrostaticDynamics`) changes the
+surface pressure by `g` times the water, expresses every layer at its new pressure and keeps the
+enthalpy of the column plus that of the vapor. Dynamics without a method here do not take surface
+water through this function, and throw.
+"""
+surface_vapor_mass_change!(dynamics, model, evaporation) =
+    throw(ArgumentError("$(summary(dynamics)) does not take surface water through surface_vapor_mass_change!"))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Called by the time steppers once per time step, after the operator-split update of the
+microphysics (`microphysics_model_update!`), whatever the scheme. A dynamics that checks or
+completes its state at the end of a step extends this. Nothing by default.
+"""
+end_of_microphysics_update!(dynamics, model) = nothing
