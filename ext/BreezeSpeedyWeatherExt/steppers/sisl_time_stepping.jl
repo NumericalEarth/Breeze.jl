@@ -144,13 +144,8 @@ sedimentation_in_stages(::SemiLagrangianSemiImplicitStep) = false   # the fall o
 # Gⁿ (and its scalar sources Δt Gⁿ) over the whole next step, so the stage interval is the step itself. The generic
 # fallback (adaptive_advection_timestep) did not know it, which let the 1M sinks overshoot over 2400 s.
 const SISL_STAGE_DT = Ref(true)
-const SISL_STAGE_DT_REPORTED = Ref(false)
 @inline function AtmosphereModels.stage_time_step(ts::SemiLagrangianSemiImplicitStep, clock)
-    generic = Oceananigans.Advection.adaptive_advection_timestep(ts, clock)
-    if !SISL_STAGE_DT_REPORTED[] && clock.iteration > 0
-        SISL_STAGE_DT_REPORTED[] = true; println("SISL stage_time_step: generic = ", generic, " s, last_Δt = ", clock.last_Δt, " s, using ", SISL_STAGE_DT[] ? "last_Δt" : "generic")
-    end
-    return SISL_STAGE_DT[] ? clock.last_Δt : generic
+    return SISL_STAGE_DT[] ? clock.last_Δt : Oceananigans.Advection.adaptive_advection_timestep(ts, clock)
 end
 
 # The end of the SL step: the shared `implicit_dynamics_step!` (water fill, projection, vertical diffusion) on the dynamics'
@@ -240,7 +235,6 @@ the mass per unit σ is pˢ/g, so σ̇ = −g W / pˢ, averaged from the two fac
 function sigma_velocity!(σ̇, W, pˢ, g, pᵗ = 0; dpdeta = nothing)
     Nz = size(σ̇, 2)
     Wc = (view(W, :, 1:Nz) .+ view(W, :, 2:Nz+1)) ./ 2           # layer centres, ground first
-    SISL_WTOP[] && println("SISL_WTOP max|W| top face=", maximum(abs, view(W, :, Nz+1)), " face below=", maximum(abs, view(W, :, Nz)), " ground face=", maximum(abs, view(W, :, 1)), " mid=", maximum(abs, view(W, :, Nz ÷ 2)))
     SISL_WTOP_ZERO[] && (view(W, :, Nz+1) .= 0)
     SISL_WTOP_ZERO[] && (Wc = (view(W, :, 1:Nz) .+ view(W, :, 2:Nz+1)) ./ 2)
     σ̇ .= SISL_VERTICAL_SIGN[] .* reverse(-g .* Wc ./ vertical_mass_density(dpdeta, pˢ, pᵗ, eltype(σ̇)), dims = 2)
@@ -254,8 +248,7 @@ end
 # hsd fix (2), 2026-12-10: the SISL solve in s = p̄ ln((pˢ − pᵗ)/p̄) instead of pˢ − pᵗ (IFS: ln pˢ), so that the explicit
 # remainder of the pressure-gradient coupling over high ground is O(T/T_r), not O(p̄/pˢ). pˢ stays the model's prognostic.
 # Over the CESM 2° orography the pˢ form blows up within a day at any Δt; ln pˢ runs 10 d with full physics.
-const SISL_WTOP = Ref(false)
-const SISL_TOP_SIGDOT_ZERO = Ref(false)        # diagnostic: max |W| at the lid face
+const SISL_TOP_SIGDOT_ZERO = Ref(false)        # test: no vertical trajectory in the top layer
 const SISL_WTOP_ZERO = Ref(false)   # test: pin W = 0 at the lid face
 const SISL_LOG_PS = Ref(true)
 # The scalars' G holds only their sources under SL transport (e.g. 1M autoconversion): added at arrival as Δt Gⁿ
@@ -800,36 +793,10 @@ const SISL_REMOVE_REMAINDER = Ref(true)
 # Option (B), lead 2026-12-09T11:44Z: carry T = θ Π (per mass) in the trajectories, with the source θ DΠ/Dt (κTω/p) in N and its
 # linear part through L (L_T = Π L_θ); the isothermal T_r has no vertical gradient, so there is no reference pair. Test switch.
 const SISL_TEMPERATURE_FORM = Ref(false)
-const SISL_TFORM_SIZES = Ref(false)
 const SISL_TFORM_TOP_DPI_ZERO = Ref(0)
 const SISL_TFORM_DEPART_EXNER = Ref(false)
 const SISL_PS_FIX_AFTER_PROJECTION = Ref(true)    # PLVD: the quantised post-projection pˢ correction (slbench 2026-12-13: dry Md drift 4.7e-6 → 8.6e-9 per 10 d, JW unchanged)
 const SISL_PS_FIX_AFTER_PROJECTION_SIGMA = Ref(true)    # the same quantised correction on σ grids (dry-mass drift ~140× MIS), with the σ scalar rescale   # diagnostic (PLVD dry-mass drift): restore the global mean pˢ after the projection too
-const SISL_PS_PROJ_PRINT = Ref(false)
-# Debug dump (σ0 full-physics smoke): at the step whose clock iteration (after tick_stage!) equals SISL_DUMP_ITERATION,
-# write every prognostic field, every Field of model.dynamics and the timestepper's U⁰ to <SISL_DUMP_PATH>_<stage>.bin, as
-# blocks "name eltype dims\n" followed by the raw column-major bytes of the parent array (halos included).
-const SISL_DUMP_ITERATION = Ref(-1)
-const SISL_DUMP_PATH = Ref("sisl_dump")
-function sisl_dump_state(model, stage)
-    SISL_DUMP_ITERATION[] >= 0 && round(Int, model.clock.iteration) == SISL_DUMP_ITERATION[] || return nothing
-    file = string(SISL_DUMP_PATH[], "_", stage, ".bin")
-    fields = Pair{String, Any}[]
-    for (n, f) in pairs(prognostic_fields(model)); push!(fields, "prognostic." * string(n) => f); end
-    for n in fieldnames(typeof(model.dynamics))
-        f = getfield(model.dynamics, n); f isa AbstractField && push!(fields, "dynamics." * string(n) => f)
-    end
-    for (n, f) in pairs(model.timestepper.U⁰); push!(fields, "U0." * string(n) => f); end
-    open(file, "w") do io
-        for (name, f) in fields
-            a = Array(parent(f))
-            println(io, name, " ", eltype(a), " ", join(size(a), "x"))
-            write(io, a)
-        end
-    end
-    @info "SISL dump written" file stage iteration = model.clock.iteration
-    return nothing
-end
 const _PS_INDEX_CACHE = Ref{Any}(nothing)   # a pure cache: 0:N-1 by length and array type, no model state (safe to share)
 function _ps_index_vector(ps)   # device vector 0:N-1 (cached), for the quantised pˢ correction
     c = _PS_INDEX_CACHE[]
@@ -840,8 +807,6 @@ function _ps_index_vector(ps)   # device vector 0:N-1 (cached), for the quantise
 end
 const SISL_PS_GLOBAL_FIX = Ref(true)   # restore the global mean pˢ after the log-pˢ update (dry-mass leak)
 const SISL_TFORM_PI_FROM_PRESSURE = Ref(false)   # option C with Π_d from the departure pressure (hsd check 2)   # T form option C (see STATUS 2026-12-11)
-const SISL_TFORM_DPI_PRINT = Ref(false)
-const SISL_TFORM_SIZES2 = Ref(false)   # one-time size print of the DΠ/Dt terms (T-form debug)
 # σ grids with the fixed-c treatment of PLVD (hsd/slbench 2026-12-09): no mass term in G, the correction converted per unit mass with θ_r,
 # and the densities rescaled by pˢ_final / pˢⁿ at the end (σ: ρ ∝ pˢ in each column). Test switch.
 const SISL_SIGMA_FIXED_C = Ref(true)
@@ -886,30 +851,6 @@ sisl_gw_kwargs() = (; exner_top_floor = SISL_SI_EXNER_TOP_FLOOR[], strat_scale_t
 const SISL_PREDICTED_MASS = Ref(true)
 # the water fixer with the arrival (predicted) pˢ instead of pˢⁿ for both ends (test switch, gate-3 water budget)
 const SISL_FIXER_PREDICTED_PS = Ref(false)
-# Diagnosis: print which fields are non-finite after each stage of the step
-const SISL_DEBUG_STAGES = Ref(false)
-# Twin diagnosis (hsd): when SISL_SNAPSHOTS[] is a Dict, store a CPU copy of every field at every stage (stage => name => array)
-const SISL_SNAPSHOTS = Ref{Any}(nothing)
-const SISL_TOPTRACE = Ref(0)     # diagnostic: every N steps, the top layer's ρθ (sum over columns) after each stage
-const SISL_TOPTRACE_MODEL = Ref{Any}(nothing)
-function sisl_toptrace(stage, fields)
-    m = SISL_TOPTRACE_MODEL[]; (SISL_TOPTRACE[] > 0 && m !== nothing && haskey(fields, :ρθ)) || return nothing
-    m.clock.iteration % SISL_TOPTRACE[] == 0 || return nothing
-    Nz = size(m.grid, 3); x = Array(interior(fields[:ρθ]))
-    a = view(x, :, :, Nz); b = view(x, :, :, Nz - 1)
-    println("TOPTRACE it=", m.clock.iteration, " ", rpad(stage, 11), " ρθ[k=Nz] sum=", round(sum(a), sigdigits = 8), " min=", round(minimum(a), sigdigits = 6),
-            " | ρθ[k=Nz-1] sum=", round(sum(b), sigdigits = 8))
-end
-function sisl_debug(stage, fields)
-    sisl_toptrace(stage, fields)
-    if SISL_SNAPSHOTS[] isa AbstractDict
-        SISL_SNAPSHOTS[][stage] = Dict(n => copy(Array(interior(f))) for (n, f) in pairs(fields))
-    end
-    SISL_DEBUG_STAGES[] || return nothing
-    bad = [string(n) for (n, f) in pairs(fields) if !all(isfinite, Array(interior(f)))]   # interior: halos may hold NaN by design
-    println("SISLDEBUG ", stage, ": non-finite ", isempty(bad) ? "none" : join(bad, ","))
-    return nothing
-end
 # Freeze the uniform reference of L once instead of every step (test of the first-order Δt dependence)
 const SISL_FIXED_REFERENCE = Ref(false)
 # Rescale the densities by the predicted pˢ (the correction form's rebuild); off in the split, which carries the mass term in G and L
@@ -966,11 +907,6 @@ density_interior(ρ::AbstractArray, grid) = view(ρ, :, :, 1:size(grid, 3))
 density_columns(ρ, grid) = columns(ρ)
 density_columns(ρ::AbstractArray, grid) = view(ρ, :, 1, 1:size(grid, 3))
 
-# Diagnosis (hsd's check): global ρχ mass Σ ρχ Δz (Δz = m/ρ of the start of the step, F) and mean c = ρχ/ρ at a stage
-# Water bookkeeping per sub-step from iteration SISL_DEBUG_WATER_FROM[] on: Σ ρq·F for each moisture density (F the
-# thickness weights of the step), and the column-sum fallout P accumulated by the microphysics if present.
-const SISL_DEBUG_WATER_FROM = Ref(typemax(Int))
-const SISL_DEBUG_WATER_F = Ref{Any}(nothing)
 # Global water fixer at the final layer masses (gate 3): the SL fixer conserves Σ m(pˢⁿ) q before the correction
 # changes pˢ and ρ, so the step's water is restored per moisture field at the final state, proportionally (positivity kept).
 const SISL_FINAL_WATER_FIXER = Ref(true)
@@ -1041,34 +977,6 @@ end
     q = 2.0^-7
     K = min(round(abs(δ) / q * N), Float64(N))
     return ifelse(isfinite(δ) & (mod(i - s0, N) < K), Float32(sign(δ) * q), 0f0)
-end
-
-function sisl_debug_water(stage, model)
-    model.clock.iteration >= SISL_DEBUG_WATER_FROM[] || return nothing
-    ws = model.timestepper.workspace[]; isnothing(ws) && return nothing
-    grid = model.grid; Nz = size(grid, 3)
-    area = Float64.(Array(ws.geometry.area)); ps = Float64.(vec(Array(surface(model.dynamics.surface_pressure))))
-    AB = sisl_layer_AB(grid)
-    dA, dB = isnothing(AB) ? (zeros(Nz), -diff(Float64.(sisl_sigma_faces(grid, model.dynamics.standard_pressure)))) : (reverse(AB[1]), reverse(AB[2]))
-    m = (reshape(dA, 1, Nz) .+ reshape(dB, 1, Nz) .* ps) ./ 9.80616                 # kg m⁻², ground first, at the current pˢ
-    ρ = Float64.(Array(columns(model.dynamics.density)))
-    out = String[]; tot = 0.0
-    for (n, f) in pairs(prognostic_fields(model))
-        occursin("q", string(n)) || continue
-        w = sum(area .* sum(Float64.(Array(columns(f))) ./ ρ .* m, dims = 2)); tot += w; push!(out, string(n, "=", w))
-    end
-    P = try; sum(area .* Float64.(vec(Array(interior(model.dynamics.moisture.ledger.surface_rain))))); catch; NaN; end
-    println("SISLWATER it=", model.clock.iteration, " ", stage, " W=", tot, " P=", P, " W+P=", tot + P, " ", join(out, " "))
-    return nothing
-end
-
-const SISL_DEBUG_MASS = Ref(false)   # host-side PLVD mass diagnostics (scalar indexing; CPU or allowscalar only), separate from SISL_DEBUG_STAGES
-function sisl_debug_mass(stage, model, ρχ_name, F)
-    SISL_DEBUG_MASS[] || return nothing
-    model.grid isa PressureLevelGrid || return nothing   # σ: density accessors index on the host
-    ρχ = Array(columns(prognostic_fields(model)[ρχ_name])); ρ = Array(density_columns(sisl_density(model), model.grid)); pˢ = Array(surface(model.dynamics.surface_pressure))
-    println("SISLMASS ", stage, ": Σρχ·Δz = ", sum(ρχ .* Array(F)), "  mean c = ", sum(ρχ ./ ρ) / length(ρ), "  mean pˢ = ", sum(pˢ) / length(pˢ))
-    return nothing
 end
 
 #####
@@ -1172,7 +1080,6 @@ function exner_lagrangian_rate(model, W, Gpˢ, g, pᵗ, σᶠ)
     ω = Bc .* Gp .+ σ̇ .* Δp ./ Δσ
     Πˣ, Πʸ = exner_gradient_fields(op)
     Πˣ isa AbstractArray || error("SISL_TEMPERATURE_FORM (a test switch) needs a field-by-field transform")
-    SISL_TFORM_SIZES[] && (println("SISLTFORM sizes Π=", size(Π), " p=", size(p), " ω=", size(ω), " u=", size(columns(model.velocities.u)), " Πˣ=", size(Πˣ), " Πʸ=", size(Πʸ)); SISL_TFORM_SIZES[] = false)
     return κ .* Π ./ p .* ω .+ columns(model.velocities.u) .* Πˣ .+ columns(model.velocities.v) .* Πʸ
 end
 
@@ -1260,7 +1167,6 @@ function sisl_kernels(ts, model)
             pf = [Float64(Ad[1, k] + Bd[1, k] * pˢᵗ) for k in 1:Nz+1]
             Πd = [Float64(Breeze.HydrostaticEquations.layer_exner_function(eltype(grid)(pf[k]), eltype(grid)((pf[k] / pˢᵗ)^κ), eltype(grid)(pf[k+1]),
                       eltype(grid)((pf[k+1] / pˢᵗ)^κ), eltype(grid)(pf[k] - pf[k+1]), eltype(grid)(κ))) for k in 1:Nz]
-            println("SISL θ_ref from the dynamics' Π: top 3 Π_dyn = ", Πd[end-2:end], " vs Π_op = ", Π[end-2:end])
             Π_θ = Πd
         else
             Π_θ = Π
@@ -1363,8 +1269,6 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     if DΠ !== nothing && SISL_TFORM_TOP_DPI_ZERO[] > 0     # test: no DΠ/Dt source in the top n layers (ground first: k = Nz−n+1:Nz)
         n = SISL_TFORM_TOP_DPI_ZERO[]; view(DΠ, :, size(DΠ, 2)-n+1:size(DΠ, 2)) .= 0
     end
-    SISL_TFORM_DPI_PRINT[] && DΠ !== nothing && println("SISLTFORM it=", model.clock.iteration, " max|DΠ| per level (top 4, then mid) ",
-        [round(maximum(abs, view(DΠ, :, k)), sigdigits = 3) for k in size(DΠ, 2):-1:size(DΠ, 2)-3], " ", round(maximum(abs, view(DΠ, :, size(DΠ, 2) ÷ 2)), sigdigits = 3))
     # Nⁿ = Gⁿ − L xⁿ
     deviation_from_reference!(e, xⁿ, fast, ρχ_ref, ρχ_name, F, pᵗ)
     linear_tendency!(Lx, e, fast, op, model, ρχ_name, F, m, θ_ref)
@@ -1385,7 +1289,6 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     SISL_LOG_PS[] && (surface(N.pˢ) .= fast.frozen.pˢ .* surface(Gⁿ.pˢ) ./ (surface(xⁿ.pˢ) .- pᵗ) .- surface(Lx.pˢ))   # Gˢ = p̄ Gpˢ/(pˢ − pᵗ)
     if SISL_TEMPERATURE_FORM[]       # N_T = Π G/ρ + θ DΠ/Dt − Π L/ρ (per mass, T units) in the ρχ slot
         ρc = density_columns(ρ, model.grid); ρc = length(size(ρc)) == 3 ? reshape(ρc, size(ρc, 1), size(ρc, 3)) : ρc; Πc = columns(model.dynamics.exner_function)
-        SISL_TFORM_SIZES2[] && (println("SISLTFORM N-line sizes N=", size(columns(N[ρχ_name])), " Π=", size(Πc), " G=", size(columns(Gⁿ[ρχ_name])), " ρ=", size(ρc), " typeof(ρ)=", typeof(ρ).name.name, " x=", size(columns(xⁿ[ρχ_name])), " DΠ=", size(DΠ), " L=", size(columns(Lx[ρχ_name]))); SISL_TFORM_SIZES2[] = false)
         columns(N[ρχ_name]) .= Πc .* columns(Gⁿ[ρχ_name]) ./ ρc .+ columns(xⁿ[ρχ_name]) ./ ρc .* DΠ .- Πc .* columns(Lx[ρχ_name]) ./ ρc
     end
     if ts.first_step[]
@@ -1395,7 +1298,6 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     # departure points from Vⁿ, Vⁿ⁻¹ and the deferred full mass flux of continuity
     W = op.implicit_advection.mass_flux
     pˢⁿ = vec(surface(model.dynamics.surface_pressure))
-    sisl_debug("G", Gⁿ); sisl_debug("e", e); sisl_debug("Lx", Lx); sisl_debug("N", N); sisl_debug("start", prognostic)
     sisl_mark!(model, "1 tendencies G, L x, N")
     sisl_departure_points!(buffers, geometry, prognostic.u, prognostic.v, W, pˢⁿ, g, Δt;
                            first = ts.first_step[], iterations = ts.departure_iterations, pᵗ, nesc_top_levels = ts.nesc_top_levels, dpdeta = ts.cache.dpdeta)
@@ -1406,18 +1308,8 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
                           (parent(N⁻.u), parent(N⁻.v)), c₁, h)   # u and v in one launch
     sisl_interpolate_velocity!(prognostic.u, prognostic.v, buffers, geometry, ts.interpolation, ΩEarth, Δt)
     sisl_mark!(model, "2 departure points + velocity interpolation")
-    SISL_TOPTRACE[] > 0 && (SISL_TOPTRACE_MODEL[] = model)   # (a diagnostic: otherwise the last model would stay referenced)
-    sisl_debug("start", prognostic)
-    sisl_debug("velocity", prognostic)
     sisl_pair_update!(_AddScaled(h), (parent(prognostic.u), parent(prognostic.v)), (parent(N.u), parent(N.v)))   # u, v += h N
 
-    if model.clock.iteration == SISL_DEBUG_WATER_FROM[]
-        for n in scalar_names
-            mx(f) = maximum(abs, Array(parent(f)))
-            println("SISLSCALAR it=", model.clock.iteration, " ", n, " max|x|=", mx(xⁿ[n]), " max|G|=", mx(Gⁿ[n]), " max|N|=", mx(N[n]),
-                    " max|N⁻|=", mx(N⁻[n]), " max|Lx|=", mx(Lx[n]), " Δt·max|N|/max|x|=", Δt * mx(N[n]) / mx(xⁿ[n]))
-        end
-    end
     names = (ρχ_name, scalar_names...)
     pure = scalar_pure(ts.scalar_mode) ? Tuple(n for n in scalar_names) : ()
     # water and tracers: q = ρq/ρ carried along the trajectory, no N (hsd); per unit mass. One launch for all of them.
@@ -1478,7 +1370,6 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     isempty(scalar_names) || sisl_interpolate_scalars!(Tuple(prognostic[n] for n in scalar_names), buffers, geometry,
                                                        ts.interpolation, pˢⁿ, pˢ⁺; limiter = SISL_SCALAR_LIMITER[], fixer = SISL_SCALAR_LIMITER[])
 
-    sisl_debug("scalars", prognostic)
     # pˢ at the arrival point (its tendency −g ΣD is the full one, so there is no departure point), or with SISL_SL_LNPS
     # semi-Lagrangian in s′ = s + p̄ Φs/(R T̄) along the lowest-level trajectory (Ritchie–Tanguay; IFS Part III §3.2 (b))
     surface_step!()
@@ -1506,7 +1397,6 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
         columns(prognostic[ρχ_name]) .= (c = density_columns(ρ, model.grid); length(size(c)) == 3 ? reshape(c, size(c, 1), size(c, 3)) : c) .* (columns(prognostic[ρχ_name]) .+ h .* columns(N[ρχ_name])) ./ Π⁺
     end
 
-    sisl_debug("predictor", prognostic)
     # implicit part: (I − βΔt L) δ = βΔt L (R − x_ref)
     # the correction is computed in the operator's units into Lx (zeroed), its ρχ part converted back (÷ F), then added
     # fixed-c: the operator sees ρχ with the layer mass of the PREDICTED pˢ (m(pˢ*) c), not ρⁿ c (test switch)
@@ -1530,7 +1420,6 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
             sisl_pair_update!(+, map(parent, values(prognostic)), map(parent, values(Lx)))
         end
     end
-    sisl_debug("correction", prognostic)
     if SISL_SIGMA_FIXED_C[] && !(model.grid isa PressureLevelGrid)    # ρ ∝ pˢ: the carried c at the final pˢ
         rfin = interior(prognostic.pˢ) ./ interior(xⁿ.pˢ)
         for name in names; interior(prognostic[name]) .*= rfin; end
@@ -1546,8 +1435,6 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
         rq = predicted_mass_ratio(model, xⁿ.pˢ, prognostic.pˢ)
         for name in scalar_names; columns(prognostic[name]) .*= rq; end
     end
-    sisl_debug_mass("(i) state set", model, ρχ_name, F)
-    sisl_debug_water("(i) after SL + correction", model)
 
     sisl_pair_update!(_second, map(parent, values(N⁻)), map(parent, values(N)))   # N⁻ ← N
     ts.first_step[] = false
@@ -1555,9 +1442,7 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     sisl_mark!(model, "3 scalar interpolation + SI correction + fixers")
     tick_stage!(model.clock, Δt, Δt)
     pˢ_proj = SISL_PROJECTION_RESCALE[] && !(model.grid isa PressureLevelGrid) ? copy(interior(prognostic.pˢ)) : nothing
-    sisl_dump_state(model, "pre_projection")
     sisl_end_of_step!(model, Δt)
-    sisl_dump_state(model, "post_projection")
     if !isnothing(pˢ_proj)     # σ: ρ ∝ pˢ, so a pˢ change in the projection must carry the scalars' mass with it (constant q)
         rproj = interior(prognostic.pˢ) ./ pˢ_proj
         for name in scalar_names; interior(prognostic[name]) .*= rproj; end
@@ -1567,7 +1452,6 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     if (SISL_PS_FIX_AFTER_PROJECTION[] && model.grid isa PressureLevelGrid) || σfix   # the projection's change of the global mean pˢ
         ps⁺ = vec(surface(prognostic.pˢ))
         δ = global_ps_shift(buffers.scratch, geometry.area, vec(surface(xⁿ.pˢ)), ps⁺)       # device, 1 element: no host synchronisation
-        SISL_PS_PROJ_PRINT[] && model.clock.iteration % 36 == 0 && @info "SISL pˢ projection mean shift" δ = Array(δ)[1]
         if eltype(ps⁺) == Float32
             N = length(ps⁺); s0 = mod(model.clock.iteration * 7919, N)
             ps⁺ .+= quantised_ps_correction.(_ps_index_vector(ps⁺), δ, s0, N)
@@ -1580,8 +1464,6 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
         for name in scalar_names; interior(prognostic[name]) .*= rfix; end
     end
     sisl_mark!(model, "4 projection")
-    sisl_debug("projection", prognostic)
-    sisl_debug_mass("(ii) after projection", model, ρχ_name, F)
     sisl_final_water_fix!(model)        # after the projection: on σ it changes ρ (and so ρq/ρ), on PLVD it leaves the water alone
     if SISL_SPLIT_PHYSICS[] && !isnothing(model.dynamics.moisture)   # dry air (#1328: moisture = nothing) has no column microphysics
         # hsd 2026-12-10 (IFS sequential splitting): the column microphysics evaluated on the ADVECTED arrival state, with its
@@ -1593,7 +1475,6 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
         sisl_split_microphysics!(model, Δt, callbacks)
         sisl_mark!(model, "5b split: column microphysics")
     end
-    sisl_debug_water("(ii) after projection", model)
     mode = STAGE_MICROPHYSICS[]; SISL_SPLIT_PHYSICS[] && (STAGE_MICROPHYSICS[] = :none)   # Gⁿ of the next SL step without the column microphysics (split); the fallout and end-of-step update still see it
     try
         update_state!(model, callbacks; compute_tendencies = !SISL_SKIP_END_TENDENCIES[])
@@ -1601,66 +1482,11 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
         STAGE_MICROPHYSICS[] = mode
     end
     sisl_mark!(model, "5c update_state! (incl. next tendencies)")
-    sisl_debug("update_state", prognostic)
-    sisl_debug_mass("(iii) after update_state!", model, ρχ_name, F)
-    sisl_debug_water("(iii) after update_state!", model)
     (SISL_NO_FALLOUT[] || SISL_SPLIT_PHYSICS[]) || sediment_stage_fallout!(model, Δt)   # split: the fallout is in the sub-steps
-    sisl_debug_water("(iv) after fallout", model)
     microphysics_model_update!(model.microphysics, model)
     end_of_microphysics_update!(model.dynamics, model)
     sisl_mark!(model, "6 sedimentation + microphysics")
-    sisl_debug_water("(v) after microphysics", model)
-    SISL_ULOC[] && sisl_uloc(model, prognostic, geometry, buffers)
-    SISL_STEPDUMP[] > 0 && model.clock.iteration >= SISL_STEPDUMP[] && sisl_stepdump(model, prognostic)
     return nothing
-end
-
-const SISL_ULOC = Ref(false)
-const SISL_STEPDUMP = Ref(0.0)
-const SISL_STEPDUMP_WHERE = Ref(false)
-const SISL_STEPDUMP_TMIN = Ref(false)
-function sisl_stepdump(model, prognostic)
-    ρ = Array(columns(model.dynamics.density)); Nz = size(ρ, 2)
-    q(n) = maximum(Array(columns(prognostic[n])) ./ ρ)
-    ns = [n for n in keys(prognostic) if occursin("q", string(n))]
-    T = Array(columns(model.temperature)); sp = hypot.(Array(columns(prognostic.u)), Array(columns(prognostic.v)))
-    println("DUMP ext step=", model.clock.iteration, " ", join([string(n, "=", round(q(n), sigdigits = 4)) for n in ns], " "),
-            " T=", round(minimum(T), digits = 2), "..", round(maximum(T), digits = 2), " |u|max=", round(maximum(sp), digits = 2),
-            " |u|top3=", round(maximum(view(sp, :, Nz-2:Nz)), digits = 2))
-    if SISL_STEPDUMP_WHERE[]
-        qe = Array(columns(prognostic[first(ns)])) ./ ρ; _, I = findmax(qe); i = I[1]
-        _, J = findmax(T); _, Jm = findmin(T)
-        println("WHERE qe_max at col=", i, " k=", I[2], " | T_max at col=", J[1], " k=", J[2], " | T_min ", round(T[Jm], digits = 2), " at col=", Jm[1], " k=", Jm[2])
-        if SISL_STEPDUMP_TMIN[]
-            c = Jm[1]; println("TMINCOL col=", c, " (top 8 levels, k: T qᵉ |u|) ", join([string(k, ": ", round(T[c, k], digits = 1), " ", round(qe[c, k], sigdigits = 3), " ", round(sp[c, k], digits = 1)) for k in Nz:-1:Nz-7], " | "))
-            for n in ns
-                q = Array(columns(prognostic[n])) ./ ρ
-                println("TMINCOL   ", n, ": ", join([string(round(q[c, k], sigdigits = 3)) for k in Nz:-1:Nz-7], " "))
-            end
-        end
-        for k in Nz:-1:1
-            println("  k=", k, " T=", round(T[i, k], digits = 2), " qe=", round(qe[i, k], sigdigits = 4),
-                    " ρ=", round(ρ[i, k], sigdigits = 4), " |u|=", round(sp[i, k], digits = 2))
-        end
-    end
-end
-function sisl_uloc(model, prognostic, geometry, buffers)
-    u = Array(columns(prognostic.u)); v = Array(columns(prognostic.v))
-    sp = hypot.(u, v); I = argmax(sp); i, k = I[1], I[2]
-    lat = Array(geometry.lat); lon = Array(geometry.lon); ps = vec(Array(surface(model.dynamics.surface_pressure)))
-    sd = Array(buffers.workspace.sd)
-    println("SISL_ULOC iter=", model.clock.iteration, " |u|max=", round(sp[I], digits = 2), " at col ", i, " k=", k, "/", size(u, 2),
-            " lat=", round(rad2deg(lat[i]) , digits = 1), " lon=", round(rad2deg(lon[i]), digits = 1), " pˢ=", round(ps[i]), " Pa",
-            "  sd∈[", minimum(sd), ", ", maximum(sd), "]  n|u|>60: ", count(>(60), sp))
-    ρ = Array(columns(model.dynamics.density)); Nz = size(ρ, 2)
-    Gθ = Array(columns(model.timestepper.Gⁿ[thermodynamic_density_name(model.formulation)])); J = argmax(abs.(Gθ))
-    println("SISL_GTH iter=", model.clock.iteration, " max|Gρθ|=", Gθ[J], " at lat=", round(rad2deg(lat[J[1]]), digits = 1), " k=", J[2], "/", Nz)
-    for n in keys(prognostic)
-        occursin("q", string(n)) || continue
-        q = Array(columns(prognostic[n])) ./ ρ
-        println("SISL_QMIN iter=", model.clock.iteration, " ", n, " min ρq=", minimum(Array(columns(prognostic[n]))))
-        println("SISL_QTOP iter=", model.clock.iteration, " ", n, " max q k=", Nz-2, ":", Nz, " = ", [round(maximum(view(q, :, k)), sigdigits = 3) for k in Nz-2:Nz])
-    end
 end
 
 # The SISL step needs the tendencies without transport: an Eulerian transport would count the transport twice
