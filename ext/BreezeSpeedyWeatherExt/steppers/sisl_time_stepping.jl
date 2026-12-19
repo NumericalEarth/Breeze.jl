@@ -1021,7 +1021,11 @@ function sisl_water_totals(model)
     area = ws.geometry.area; ps = vec(surface(model.dynamics.surface_pressure))
     ΔA, ΔB = sisl_layer_rows(grid, model, :float64)  # cached on the device: no host read of grid.z per step
     ρ = columns(model.dynamics.density)
-    qs = Tuple(columns(f) for (n, f) in pairs(prognostic_fields(model)) if occursin("q", string(n)))
+    # the water: the moisture density and the condensate masses that the scheme declares, in the order of the prognostic fields
+    # (not every field with a q in its name: P3's rime mass ρqᶠ is part of its ice ρqⁱ, and counting it twice makes a
+    # conversion by riming change the total that this fixer keeps)
+    water = AtmosphereModels.moisture_forcing_names(model.microphysics)
+    qs = Tuple(columns(f) for (n, f) in pairs(prognostic_fields(model)) if occursin("q", string(n)) && n ∈ water)
     colw = get!(() -> similar(area, Float64, length(area)), sisl_store(model), :water_column_sums)
     _water_column_sums!(get_backend(colw), 256)(colw, qs, ρ, ps, ΔA, ΔB, area; ndrange = length(colw))
     return sum(reshape(colw, :, 1); dims = 1)        # 1 × 1, on the device
