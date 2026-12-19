@@ -577,6 +577,10 @@ Whether the time-stepped tendencies or sources of `microphysics` read the vertic
 `model.velocities.w`, decided from the values of its parameters (internal). A time stepper may
 leave `w` (and the derivatives it is built from) stale between the `update_state!`s that compute
 tendencies only when this is `false`. Conservative default: `true`.
+
+When it returns `false`, the stale `w` that the skipped `update_state!`s leave is the last computed value, finite unless
+the run has already failed, so the result is bitwise the same; a NaN `w` would still propagate through a term
+`0 * f(w)` (as in the Kessler autoconversion, `(fast - slow) * blend(w)` with `fast == slow`).
 """
 reads_vertical_velocity(microphysics) = true
 reads_vertical_velocity(::Nothing) = false
