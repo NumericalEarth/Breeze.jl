@@ -759,7 +759,7 @@ end
 const SISL_SEMI_IMPLICIT = Ref(true)
 # Diagnosis: the interpolation of a newly built stepper (QuasiCubic default; Cubic = full tricubic, less damping)
 const SISL_DEFAULT_INTERPOLATION = Ref{Any}(QuasiCubicSemiLagrangian())
-# Diagnosis: the θ-reference pair (stratification tendency in Gρχ + interpolation of χ − θ_ref), on by default
+# Diagnosis: the θ-reference pair (stratification tendency in Gρχ + interpolation of χ − θ_ref), off by default
 const SISL_THETA_REFERENCE = Ref(false)
 const SISL_THETA_REF_DYN_EXNER = Ref(false)   # test (hsd A): θ_ref from the dynamics' own layer Π
 # Diagnosis (hsd 2026-12-09): the reference advection in Gρχ with the trajectories' own σ̇ (−ρ σ̇ ∂θ_ref/∂σ) instead of the linear −ρ(AS)δ
