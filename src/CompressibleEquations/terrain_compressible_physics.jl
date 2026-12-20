@@ -662,8 +662,13 @@ end
 @inline terrain_x_pressure_gradient(i, j, k, grid, d, stencil, ::Nothing) =
     terrain_x_gradient(i, j, k, grid, stencil, d.pressure)
 
-@inline terrain_x_pressure_gradient(i, j, k, grid, d, stencil, pᵣ) =
-    terrain_x_gradient(i, j, k, grid, stencil, perturbation_pressure, d.pressure, pᵣ)
+@inline function terrain_x_pressure_gradient(i, j, k, grid, d, stencil, pᵣ)
+    ρᵣ = reference_density_field(d.reference_state)
+    ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
+    residual = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑxᶠᵃᵃ, terrain_slope_x_ccf, ∂x_zᶠᶜᶜ, d.pressure, pᵣ, d.total_density, ρᵣ)
+    weight = ∂x_zᶠᶜᶜ(i, j, k, grid) * ℑxᶠᵃᵃ(i, j, k, grid, perturbation_weight, pᵣ, d.total_density, ρᵣ)
+    return ∂x_at_r - residual + weight
+end
 
 ##### Y-direction pressure gradient
 
@@ -675,8 +680,54 @@ end
 @inline terrain_y_pressure_gradient(i, j, k, grid, d, stencil, ::Nothing) =
     terrain_y_gradient(i, j, k, grid, stencil, d.pressure)
 
-@inline terrain_y_pressure_gradient(i, j, k, grid, d, stencil, pᵣ) =
-    terrain_y_gradient(i, j, k, grid, stencil, perturbation_pressure, d.pressure, pᵣ)
+@inline function terrain_y_pressure_gradient(i, j, k, grid, d, stencil, pᵣ)
+    ρᵣ = reference_density_field(d.reference_state)
+    ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
+    residual = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑyᵃᶠᵃ, terrain_slope_y_ccf, ∂y_zᶜᶠᶜ, d.pressure, pᵣ, d.total_density, ρᵣ)
+    weight = ∂y_zᶜᶠᶜ(i, j, k, grid) * ℑyᵃᶠᵃ(i, j, k, grid, perturbation_weight, pᵣ, d.total_density, ρᵣ)
+    return ∂y_at_r - residual + weight
+end
+
+##### ∂p′/∂z in the slope term of the perturbation pressure gradient, split as
+#####
+#####   s ∂p′/∂z = s (∂p′/∂z + g ρ′) − s g ρ′,
+#####
+##### with the hydrostatic residual ∂p′/∂z + g ℑz ρ′ interpolated from z-faces and the weight −g ρ′
+##### taken at cell centres. Along sloping levels, the horizontal flux of a scalar implies w = s u
+##### at every level, including modes that alternate in z, which the face average ℑz removes. With
+##### the weight at cell centres the slope term is the transpose of that implied vertical motion,
+##### so buoyancy restrains it. The two forms differ by O(Δz²) in smooth fields.
+#####
+##### The residual is smooth and nearly zero in hydrostatic balance; at the lowest and highest
+##### cells it is extrapolated from the interior faces instead of read from the halos.
+#####
+##### `g` is recovered from the discrete hydrostatic balance of the reference state,
+##### ∂z pᵣ + g ℑz ρᵣ = 0, so the weight matches the reference exactly.
+
+@inline perturbation_density(i, j, k, grid, ρ, ρᵣ) = @inbounds ρ[i, j, k] - ρᵣ[i, j, k]
+
+@inline function reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
+    k′ = clamp(k, 2, size(grid, 3))
+    return - ∂zᶜᶜᶠ(i, j, k′, grid, pᵣ) / ℑzᵃᵃᶠ(i, j, k′, grid, ρᵣ)
+end
+
+@inline function hydrostatic_residual(i, j, k, grid, p, pᵣ, ρ, ρᵣ)
+    g = reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
+    return ∂zᶜᶜᶠ(i, j, k, grid, perturbation_pressure, p, pᵣ) + g * ℑzᵃᵃᶠ(i, j, k, grid, perturbation_density, ρ, ρᵣ)
+end
+
+@inline function perturbation_weight(i, j, k, grid, pᵣ, ρ, ρᵣ)
+    g = reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
+    return g * perturbation_density(i, j, k, grid, ρ, ρᵣ)
+end
+
+@inline slope_times_hydrostatic_residual(i, j, k, grid, ::SlopeOutsideInterpolation, ℑh, slope, slopeᶠ, args...) =
+    slopeᶠ(i, j, k, grid) * ℑzEᵃᵃᶜ(i, j, k, grid, ℑh, hydrostatic_residual, args...)
+
+@inline slope_times_hydrostatic_residual(i, j, k, grid, ::SlopeInsideInterpolation, ℑh, slope, slopeᶠ, args...) =
+    ℑzEᵃᵃᶜ(i, j, k, grid, ℑh, slope_times, slope, hydrostatic_residual, args...)
+
+@inline slope_times(i, j, k, grid, slope, f, args...) = slope(i, j, k, grid) * f(i, j, k, grid, args...)
 
 #####
 ##### The stage-entry force remainder over terrain
