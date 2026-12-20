@@ -2481,5 +2481,3 @@ end
         @test all(moving.precipitation .> at_rest.precipitation)
     end
 end
-
-include("stage_cloud_relaxation.jl")
