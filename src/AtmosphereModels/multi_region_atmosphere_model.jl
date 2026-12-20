@@ -38,7 +38,7 @@ field_all_zero(field::MultiRegionField) = all(iszero, field)
 # together. `Vararg{Any, N}` makes the compiler specialize on the forwarded boundary-condition arguments.
 function fill_horizontal_velocity_halos!(𝐯::NamedTuple, args::Vararg{Any, N}; kwargs...) where N
     u, v, w = 𝐯
-    fill_halo_regions!((u, v), args...; kwargs...)
+    fill_horizontal_velocity_pair_halos!(u, v, args...; kwargs...)
     fill_halo_regions!(w, args...; kwargs...)
     return nothing
 end
@@ -116,7 +116,7 @@ end
 
 # Dynamics that diagnose the vertical velocity carry the horizontal pair alone
 function fill_horizontal_velocity_halos!(𝐯::NamedTuple{(:u, :v)}, args::Vararg{Any, N}; kwargs...) where N
-    fill_halo_regions!((𝐯.u, 𝐯.v), args...; kwargs...)
+    fill_horizontal_velocity_pair_halos!(𝐯.u, 𝐯.v, args...; kwargs...)
     return nothing
 end
 

@@ -46,14 +46,14 @@ update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=t
 
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; compute_tendencies)
     fix_negative_moisture!(model)  # fix negative moisture from advection
-    compute_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)
+    compute_state_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)
     @apply_regionally tracer_density_to_specific!(model) # convert tracer density to specific tracer distribution
 
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
     # Synchronous: nothing completes an asynchronous fill here, so on a `Distributed` grid the halos
     # of every prognostic that is not filled again below (the tracers) would never be received.
-    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+    fill_state_prognostic_halos!(model)
     compute_auxiliary_variables!(model; fill_momentum = false) # momentum ⊂ prognostic_fields, filled just above
     update_boundary_conditions!(prognostic_fields(model), model)
     update_radiation_fluxes!(model.radiation, model)
@@ -73,6 +73,12 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
 
     return nothing
 end
+
+# The two steps of `update_state!` that fill halos before the auxiliary variables are diagnosed: the
+# diagnosis of the total density, and the halos of the prognostic fields. A model whose diagnosis
+# fills some of those halos again, once it has changed the fields, extends these to leave them to it.
+compute_state_total_density!(model) = compute_total_density!(model)
+fill_state_prognostic_halos!(model) = fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
 
 # The advection state is refreshed in every `update_state!`, whether or not tendencies follow,
 # because the vertically-implicit solves of the next stage read it too. A model whose advection

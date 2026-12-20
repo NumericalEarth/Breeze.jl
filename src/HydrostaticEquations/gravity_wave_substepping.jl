@@ -226,6 +226,9 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
                                  SubstepSchedule(substep_refresh_interval))
 end
 
+using Oceananigans.MultiRegion: YinYangGrid, yin_yang_interpolation, interpolation_table, launch_yin_yang_interpolation!,
+                                interpolate_donor
+
 # Grids on which the horizontal differences of the pressure-gradient force stay on one level. On
 # the others (a moving height coordinate, terrain-following levels) the gradient at constant
 # height adds the vertical difference of its argument, which reads the levels above and below.
@@ -796,7 +799,47 @@ function step_mass_and_potential_temperature!(kernels, substepper::GravityWaveSu
     FT = eltype(grid)
     Δτ = kernel_time_step(grid.architecture, grid, Δτ)
     @apply_regionally launch_configured_mass_and_potential_temperature_step!(kernels, Δτ, convert(FT, βᵈ))
-    fill_halo_regions!(values(substepper.weighted_perturbations))
+    fill_weighted_perturbation_halos!(grid, substepper.weighted_perturbations)
+    return nothing
+end
+
+# The halos of the weighted perturbations (pˢ★, θ★, Φ′), which the pressure-gradient force reads
+fill_weighted_perturbation_halos!(grid, weighted) = fill_halo_regions!(values(weighted))
+
+# On a Yin-Yang grid of single-level panels the three fields have no bottom or top halos to fill
+# (`substep_field`), and their halos across the seam are those of scalars at cell centers, which
+# Oceananigans interpolates with one kernel for the surface pressure and another for the two
+# three-dimensional fields, because their vertical extents differ. One kernel interpolates the
+# three, the surface pressure at its one level, with the same table and the same interpolant.
+# TODO (Oceananigans): `fill_halo_regions!` of a tuple of Yin-Yang fields could group a reduced
+# field with the three-dimensional fields at its horizontal location.
+const SingleLevelYinYangGrid = YinYangGrid{<:Any, <:Any, <:Any, <:Any, <:SingleLevelCoordinate}
+
+@kernel function _fill_weighted_perturbation_seam_halos!(pˢ¹, θ¹, Φ¹, pˢ², θ², Φ², table)
+    n, k = @index(Global, NTuple)
+    @inbounds begin
+        i = table.receivers.i[n]
+        j = table.receivers.j[n]
+        θ¹[i, j, k] = interpolate_donor(θ², table, n, k)
+        θ²[i, j, k] = interpolate_donor(θ¹, table, n, k)
+        Φ¹[i, j, k] = interpolate_donor(Φ², table, n, k)
+        Φ²[i, j, k] = interpolate_donor(Φ¹, table, n, k)
+
+        if k == 1
+            pˢ¹[i, j, 1] = interpolate_donor(pˢ², table, n, 1)
+            pˢ²[i, j, 1] = interpolate_donor(pˢ¹, table, n, 1)
+        end
+    end
+end
+
+function fill_weighted_perturbation_halos!(grid::SingleLevelYinYangGrid, weighted)
+    (; pˢ, θ, Φ) = weighted
+    table = interpolation_table(yin_yang_interpolation(grid), Center(), Center())
+    data(field, r) = getregion(field.data, r)
+
+    launch_yin_yang_interpolation!(getregion(grid, 1), axes(data(θ, 1), 3), table, _fill_weighted_perturbation_seam_halos!,
+                                   data(pˢ, 1), data(θ, 1), data(Φ, 1), data(pˢ, 2), data(θ, 2), data(Φ, 2), table)
+
     return nothing
 end
 

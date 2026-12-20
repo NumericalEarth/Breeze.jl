@@ -476,6 +476,19 @@ end
 end
 
 function AtmosphereModels.compute_total_density!(model::MoistHydrostaticModel)
+    dynamics = model.dynamics
+    compute_moist_layer_mass_and_exner_functions!(model)
+
+    # The halos that a kernel reads: those of the density (mass fluxes, mass fractions) and of the
+    # Exner function (pressure-gradient force, expansion work), filled together. The layer pressure
+    # and the interface pressure are read in their own columns only, and their halos are not filled.
+    fill_scalar_halos!(model.grid, (dynamics.density, dynamics.exner_function))
+
+    return nothing
+end
+
+# The layer mass, the pressures and the Exner functions of the columns of the interior, without their halos
+function compute_moist_layer_mass_and_exner_functions!(model)
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
@@ -495,11 +508,6 @@ function AtmosphereModels.compute_total_density!(model::MoistHydrostaticModel)
                               dynamics.surface_pressure,
                               dynamics.standard_pressure, κ, g)
 
-    # The halos that a kernel reads: those of the density (mass fluxes, mass fractions) and of the
-    # Exner function (pressure-gradient force, expansion work), filled together. The layer pressure
-    # and the interface pressure are read in their own columns only, and their halos are not filled.
-    fill_scalar_halos!(grid, (dynamics.density, dynamics.exner_function))
-
     return nothing
 end
 
@@ -515,6 +523,42 @@ function fill_scalar_halos!(::MultiRegion.MultiRegionGrids, fields::HorizontalVe
     foreach(field -> fill_halo_regions!(field, args...), fields)
     return nothing
 end
+
+#####
+##### The halos of `update_state!` on a pressure-level grid
+#####
+#
+# On a pressure-level grid `update_state!` re-diagnoses the density of the grid from the hydrostatic
+# integral and carries every scalar density with it (`rediagnose_layer_density!`), then fills the
+# halos of the density and of those scalar densities. Until then every kernel of the diagnosis reads
+# them, the Exner function and the tracers in its own column only (the thermodynamic state of a
+# cell, the density potential temperature, the hydrostatic integral), and the kernel of the layer
+# mass leaves the density of a pressure-level grid as it is. So the halos that `update_state!` would
+# fill before the diagnosis are left to it: those of the density and of the scalar densities to
+# `rediagnose_layer_density!`, and those of the Exner function and of the tracers, which are specific
+# here and are not carried, to the fill of the diagnosed fields (`compute_auxiliary_dynamics_variables!`),
+# which gives the boundary conditions the arguments they would have had. The surface pressure, which
+# sets the metrics of the grid in the halo columns, and the velocities, which the mass flux of
+# continuity reads across columns, are filled first as on any grid. On every other grid nothing changes.
+AtmosphereModels.compute_state_total_density!(model::MoistHydrostaticModel) = compute_state_layer_mass!(model.grid, model)
+AtmosphereModels.fill_state_prognostic_halos!(model::MoistHydrostaticModel) = fill_undiagnosed_prognostic_halos!(model.grid, model)
+
+compute_state_layer_mass!(grid, model) = AtmosphereModels.compute_total_density!(model)
+compute_state_layer_mass!(::PressureLevelGrid, model) = compute_moist_layer_mass_and_exner_functions!(model)
+
+fill_undiagnosed_prognostic_halos!(grid, model) =
+    AtmosphereModels.fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+
+function fill_undiagnosed_prognostic_halos!(::PressureLevelGrid, model)
+    args = boundary_condition_args(model)
+    fill_horizontal_velocity_halos!(model.momentum, args...)
+    fill_halo_regions!(model.dynamics.surface_pressure, args...)
+    return nothing
+end
+
+# The fields whose halos `update_state!` leaves to the fill of the diagnosed fields on a pressure-level grid
+deferred_halo_fields(grid, model) = ()
+deferred_halo_fields(::PressureLevelGrid, model) = (model.dynamics.exner_function, values(model.tracers)...)
 
 # The moist diagnosis does not check the layer mass itself (see `validate_moist_hydrostatic_state`)
 validate_new_layer_mass(model::MoistHydrostaticModel) = validate_layer_mass(model.dynamics)
@@ -748,7 +792,8 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistHydr
     # fractions that are transported, then the mass flux and the velocity through the coordinate
     # surfaces. The temperature, the phase partition and the fall speed of rain are read in their
     # own cells only, and their halos are not filled.
-    fill_scalar_halos!(grid, (θ, θᵨ, dynamics.geopotential, water_mass_fractions(model)...))
+    fill_scalar_halos!(grid, (θ, θᵨ, dynamics.geopotential, water_mass_fractions(model)..., deferred_halo_fields(grid, model)...),
+                       boundary_condition_args(model)...)
     fill_scalar_halos!(grid, (dynamics.vertical_mass_flux, w))
 
     compute_hydrostatic_heights!(dynamics.height_coordinate, grid, dynamics, θᵨ, constants)
