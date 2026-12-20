@@ -277,17 +277,20 @@ function sisl_split_microphysics!(model, Δt, callbacks = [])
     pf = Base.structdiff(prognostic_fields(model), NamedTuple{(:pˢ,)})     # every prognostic field but pˢ (compile-time key set)
     fp = map(parent, values(pf))
     gp = map(parent, values(NamedTuple{keys(pf)}(G)))
-    for n in 1:nsub
-        n > 1 && update_state!(model, callbacks; compute_tendencies = false)
-        sisl_pair_update!(zero_pair, Gp, Gp)                  # G ← 0
-        add_stage_microphysics!(model.microphysics, model)
-        sisl_pair_update!(AddScaled(convert(FT, δt)), fp, gp) # f += δt G for every prognostic field but pˢ
-        SISL_SUBSTEP_ONE_UPDATE[] || update_state!(model, callbacks; compute_tendencies = false)
-        sediment_stage_fallout!(model, δt)
-        accumulate && sisl_pair_update!(+, acc, rp)            # acc += r
+    try
+        for n in 1:nsub
+            n > 1 && update_state!(model, callbacks; compute_tendencies = false)
+            sisl_pair_update!(zero_pair, Gp, Gp)                  # G ← 0
+            add_stage_microphysics!(model.microphysics, model)
+            sisl_pair_update!(AddScaled(convert(FT, δt)), fp, gp) # f += δt G for every prognostic field but pˢ
+            SISL_SUBSTEP_ONE_UPDATE[] || update_state!(model, callbacks; compute_tendencies = false)
+            sediment_stage_fallout!(model, δt)
+            accumulate && sisl_pair_update!(+, acc, rp)            # acc += r
+        end
+        accumulate && sisl_pair_update!(QuotientBy(nsub), rp, acc)   # r ← acc / nsub
+    finally
+        STAGE_MICROPHYSICS[] = mode
     end
-    accumulate && sisl_pair_update!(QuotientBy(nsub), rp, acc)   # r ← acc / nsub
-    STAGE_MICROPHYSICS[] = mode
     sisl_pair_update!(second_argument, Gp, saved)                      # G ← saved
     return nothing
 end
