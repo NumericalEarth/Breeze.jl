@@ -684,19 +684,47 @@ end
 function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
                                                          closure::FlavorOfTKEClosure,
                                                          model; parameters = :xyz)
-    @apply_regionally launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
+    # Two regional launches around a halo fill: the subgrid cloud reads the buoyancy derivatives in the halos, and
+    # a halo fill acts on the whole field of a multi-region grid, so it cannot be part of a regional launch.
+    @apply_regionally launch_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model, parameters)
+    fill_buoyancy_derivative_halos!(closure_fields.subgrid_cloud)
+    @apply_regionally launch_tke_closure_fields_from_subgrid_cloud!(closure_fields, closure, model, parameters)
     return nothing
 end
 
-function launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
-    grid = model.grid
-    arch = grid.architecture
+# The same for the whole model, over the extended kernel parameters of each region
+function AtmosphereModels.compute_closure_fields_by_region!(closure_fields::TKEClosureFields, closure::FlavorOfTKEClosure, model)
+    @apply_regionally launch_extended_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model)
+    fill_buoyancy_derivative_halos!(closure_fields.subgrid_cloud)
+    @apply_regionally launch_extended_tke_closure_fields_from_subgrid_cloud!(closure_fields, closure, model)
+    return nothing
+end
+
+launch_extended_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model) =
+    launch_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model,
+                                                    AtmosphereModels.closure_fields_kernel_parameters(model.grid, closure))
+
+launch_extended_tke_closure_fields_from_subgrid_cloud!(closure_fields, closure, model) =
+    launch_tke_closure_fields_from_subgrid_cloud!(closure_fields, closure, model,
+                                                  AtmosphereModels.closure_fields_kernel_parameters(model.grid, closure))
+
+function launch_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model, parameters)
     tracers = Oceananigans.TurbulenceClosures.buoyancy_tracers(model)
 
     store_cell_saturation_thermodynamics!(closure_fields.subgrid_cloud, model, parameters)
     compute_stability_and_diffusivities!(closure_fields, closure, model, tracers, parameters)
 
     diagnose_third_moment!(closure_fields.subgrid_cloud, subgrid_distribution(closure), closure_fields, closure, model, tracers, parameters)
+
+    compute_subgrid_cloud_buoyancy_derivatives!(closure_fields.subgrid_cloud, subgrid_distribution(closure), model)
+
+    return nothing
+end
+
+function launch_tke_closure_fields_from_subgrid_cloud!(closure_fields, closure, model, parameters)
+    grid = model.grid
+    arch = grid.architecture
+    tracers = Oceananigans.TurbulenceClosures.buoyancy_tracers(model)
 
     compute_subgrid_cloud!(closure_fields.subgrid_cloud, closure_fields, closure, model, tracers, parameters)
     compute_tke_transport_velocity!(closure_fields.subgrid_cloud, tke_transport(subgrid_distribution(closure)), closure, model)
