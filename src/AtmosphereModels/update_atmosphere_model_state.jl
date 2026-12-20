@@ -551,6 +551,11 @@ end
 # stepper that rebuilds them after its acoustic substep loop returns `false`.
 scalar_tendencies_in_update_state(timestepper) = true
 
+# The scalars whose tendencies the time stepper overwrites, with the forcing alone, before any
+# kernel reads them (`leave_scalar_transport_to_stages!`): `compute_scalar_tendencies!` does not
+# build those.
+withheld_scalar_names(timestepper, model) = ()
+
 # Arguments common to the thermodynamic, moisture, microphysical and tracer density tendencies,
 # given the advecting velocities (contravariant for terrain-following grids).
 scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
@@ -586,8 +591,11 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
         model.advection[moist_name],
         common_args...)
 
+    # A tendency that the time stepper overwrites before anything reads it is not built
+    withheld = withheld_scalar_names(model.timestepper, model)
+
     Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
-    launch_scalar_tendency!(kernel, arch, grid, moist_name, Gρqᵛᵉ, ρq_args)
+    moist_name in withheld || launch_scalar_tendency!(kernel, arch, grid, moist_name, Gρqᵛᵉ, ρq_args)
 
     #####
     ##### Tracer density tendencies
@@ -597,6 +605,7 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
     # so passing density-weighted ρ₀q would double-count ρ₀.
     scalars = specific_scalar_fields(model)
     for (i, name) in enumerate(keys(scalars))
+        name in withheld && continue
         ρc = scalars[name]
 
         scalar_args = (

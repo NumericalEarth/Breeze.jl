@@ -131,3 +131,20 @@ extended in the `Forcings` module.
 supports_prognostic_velocity(forcing) = false
 supports_prognostic_velocity(::Returns) = true
 supports_prognostic_velocity(::FunctionOfCoordinatesAndTime) = true
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return `false` if the materialized `forcing` is known to read neither the time nor the iteration of
+the clock that a tendency kernel hands it, and `true` otherwise, in particular for a forcing about
+which nothing is known.
+
+A kernel takes the clock by value: the time and the iteration are those of the moment it is
+launched. A sequence of launches that is recorded once and repeated (a graph of the device, see
+`Breeze.TimeSteppers.capture_time_step!`) repeats the clock of the recording, which is harmless for
+the forcings for which this returns `false`, and wrong for the others. Defaults to `true`; `false`
+for no forcing, and extended in the `Forcings` module.
+"""
+reads_clock(forcing) = true
+reads_clock(::Nothing) = false
+reads_clock(::Returns) = false

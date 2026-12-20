@@ -285,6 +285,10 @@ const ConvexGravityWaveMultirateInfinitesimalStep =
 HydrostaticEquations.leave_scalar_transport_to_stages!(timestepper::ConvexGravityWaveMultirateInfinitesimalStep, model) =
     withhold_scalar_transport!(model, keys(timestepper.substepper.specific_scalars))
 
+# ... so the build of those tendencies in `update_state!` is dead work
+AtmosphereModels.withheld_scalar_names(timestepper::ConvexGravityWaveMultirateInfinitesimalStep, model) =
+    keys(timestepper.substepper.specific_scalars)
+
 # The registers of the stages. With `TwoRegisterStorage` (diagonal `β`, `α` and `γ` on the first
 # subdiagonal) stage `i` reads only its own slow tendency and the increment of stage `i - 1`, so one
 # tendency register and two alternating increment registers suffice; the coefficients that this
@@ -856,8 +860,17 @@ substepped gravity waves.
 
 The gravity-wave system is linearized about the state at the start of the step, and the number
 of substeps of each stage follows from the speed of the fastest gravity wave of that state.
+The step starts from the tendencies that the last `update_state!` built and ends with one that
+builds those of the next step.
 """
-function OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, Δt; callbacks=[])
+OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, Δt; callbacks=[]) =
+    gravity_wave_multirate_time_step!(model, Δt, callbacks, true)
+
+# The time step of `time_step!`. With `compute_final_tendencies = false` the `update_state!` that ends it
+# diagnoses the state without the tendencies: for a driver that changes the state between time steps and
+# calls `update_state!` itself before the next one, which would build them a second time. Internal: a
+# driver calls it as `Breeze.TimeSteppers.gravity_wave_multirate_time_step!`.
+function gravity_wave_multirate_time_step!(model::GravityWaveMultirateModel, Δt, callbacks, compute_final_tendencies)
 
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
@@ -898,7 +911,7 @@ function OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, �
 
     implicit_dynamics_step!(model.dynamics, model, Δt)
 
-    update_state!(model, callbacks; compute_tendencies = true)
+    update_state!(model, callbacks; compute_tendencies = compute_final_tendencies)
 
     # The operator-split microphysics update, once per step on the state just refreshed, as
     # `:SSPRungeKutta3` applies it. Nothing without microphysics.

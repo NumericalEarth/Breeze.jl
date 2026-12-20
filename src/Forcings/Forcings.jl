@@ -19,7 +19,7 @@ using Oceananigans.MultiRegion: MultiRegionGrids, YinYangGridOfSomeKind
 
 using ..AtmosphereModels: AtmosphereModels, materialize_atmosphere_model_forcing,
                           compute_forcing!, is_density_tendency_forcing, wrap_specific_forcing,
-                          wrap_density_tendency_forcing, supports_prognostic_velocity
+                          wrap_density_tendency_forcing, supports_prognostic_velocity, reads_clock
 
 include("geostrophic_forcings.jl")
 include("subsidence_forcing.jl")
@@ -85,6 +85,12 @@ end
 # Several supported forcings of a prognostic velocity add
 AtmosphereModels.supports_prognostic_velocity(forcing::MultipleForcings) =
     all(supports_prognostic_velocity, forcing.forcings)
+
+# Several forcings read the clock if one of them does, and a wrapped forcing if the one it wraps does.
+# The sponge and the Held-Suarez forcings are functions of the state and of the coordinates alone.
+AtmosphereModels.reads_clock(forcing::MultipleForcings) = any(reads_clock, forcing.forcings)
+AtmosphereModels.reads_clock(forcing::Union{SpecificForcing, DensityTendencyForcing}) = reads_clock(forcing.forcing)
+AtmosphereModels.reads_clock(::Union{RayleighSpongeForcing, HeldSuarezForcing}) = false
 
 AtmosphereModels.wrap_density_tendency_forcing(::Nothing, velocity_name) = nothing
 AtmosphereModels.wrap_density_tendency_forcing(value, velocity_name) = DensityTendencyForcing(value)

@@ -258,24 +258,60 @@ end
 # interpolated density of `div_ρUc`.
 @kernel function _compute_vertical_mass_flux!(ρw, w, grid, B, ρ, u, v)
     i, j = @index(Global, NTuple)
+    compute_column_vertical_mass_flux!(i, j, grid, ρw, w, B, ρ, u, v)
+end
+
+# The horizontal divergence of every layer is evaluated once, in a loop whose iterations are independent
+# of each other (its loads can all be in flight at once, four layers at a time), and parked in `ρw`, where
+# the scan up the column finds it: the scan itself then only reads one number per layer. The sum ΣD runs
+# in the order of the layers, as before, so the result is bitwise that of the unfused loop.
+@inline function compute_column_vertical_mass_flux!(i, j, grid, ρw, w, B, ρ, u, v)
     Nz = size(grid, 3)
 
-    ΣD = column_mass_flux_divergence(i, j, grid, ρ, u, v)
-
+    ΣD = zero(grid)
+    k = 1
     @inbounds begin
+        while k + 3 ≤ Nz
+            D₁ = horizontal_mass_flux_divergence(i, j, k,     grid, ρ, u, v)
+            D₂ = horizontal_mass_flux_divergence(i, j, k + 1, grid, ρ, u, v)
+            D₃ = horizontal_mass_flux_divergence(i, j, k + 2, grid, ρ, u, v)
+            D₄ = horizontal_mass_flux_divergence(i, j, k + 3, grid, ρ, u, v)
+            ρw[i, j, k + 1] = D₁
+            ρw[i, j, k + 2] = D₂
+            ρw[i, j, k + 3] = D₃
+            ρw[i, j, k + 4] = D₄
+            ΣD += D₁
+            ΣD += D₂
+            ΣD += D₃
+            ΣD += D₄
+            k += 4
+        end
+        while k ≤ Nz
+            D = horizontal_mass_flux_divergence(i, j, k, grid, ρ, u, v)
+            ρw[i, j, k + 1] = D
+            ΣD += D
+            k += 1
+        end
+
         ρw[i, j, 1] = zero(grid)
         w[i, j, 1] = zero(grid)
 
+        ρwᵏ = zero(grid)
+        Bᵏ = B[i, j, 1]
         for k in 1:Nz-1
-            ΔB = B[i, j, k] - B[i, j, k+1]
-            D = horizontal_mass_flux_divergence(i, j, k, grid, ρ, u, v)
-            ρw[i, j, k+1] = ρw[i, j, k] - D + ΔB * ΣD
-            w[i, j, k+1] = ρw[i, j, k+1] / ℑzᵃᵃᶠ(i, j, k+1, grid, ρ)
+            Bᵏ⁺¹ = B[i, j, k+1]
+            D = ρw[i, j, k+1]
+            ρwᵏ = ρwᵏ - D + (Bᵏ - Bᵏ⁺¹) * ΣD
+            ρw[i, j, k+1] = ρwᵏ
+            w[i, j, k+1] = ρwᵏ / ℑzᵃᵃᶠ(i, j, k+1, grid, ρ)
+            Bᵏ = Bᵏ⁺¹
         end
 
         ρw[i, j, Nz+1] = zero(grid)
         w[i, j, Nz+1] = zero(grid)
     end
+
+    return nothing
 end
 
 """
@@ -344,12 +380,17 @@ end
 # depth of the geopotential. The densities are carried with ρ at a fixed specific value.
 @kernel function _rediagnose_layer_density!(ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
     i, j, k = @index(Global, NTuple)
+    rediagnose_cell_layer_density!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
+end
+
+@inline function rediagnose_cell_layer_density!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
     @inbounds begin
         Δz = physical_layer_depth(i, j, k, θᵨ, Πᶠ, cᵖᵈ, g)
         ρ⁺ = grid_layer_pressure_thickness(i, j, k, grid) / (g * Δz)
         scale_densities!(i, j, k, densities, ρ⁺ / ρ[i, j, k])
         ρ[i, j, k] = ρ⁺
     end
+    return nothing
 end
 
 """
@@ -370,7 +411,7 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
     constants = model.thermodynamic_constants
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
-    densities = (hydrostatic_scalar_densities(model)..., extra_densities...)
+    densities = rediagnosed_densities(model, extra_densities)
 
     # Region by region on a multi-region grid, each with the pressure thickness of its own grid
     arch = grid.architecture
@@ -381,6 +422,9 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
 
     return nothing
 end
+
+# The densities that `rediagnose_layer_density!` carries with the density of the grid
+rediagnosed_densities(model, extra_densities=()) = (hydrostatic_scalar_densities(model)..., extra_densities...)
 
 # The vertical fluxes of a pressure-level grid read the mass flux ρw, also in the halos (the fractions
 # of a flux limiter, the reconstructions): its halos are filled together with those of the velocity

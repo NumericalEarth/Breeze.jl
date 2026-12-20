@@ -486,12 +486,17 @@ end
 # Surface pressure perturbation over Δτ, and its forward-weighted value pˢ★ = pˢ′ + βᵈ (pˢ′ - pˢ′⁻)
 @kernel function _step_surface_pressure_perturbation!(pˢ′, pˢ★, grid, ρᴸ, u′, v′, Fpˢ, g, Δτ, βᵈ)
     i, j = @index(Global, NTuple)
+    step_surface_pressure_perturbation_at!(i, j, pˢ′, pˢ★, grid, ρᴸ, u′, v′, Fpˢ, g, Δτ, βᵈ)
+end
 
+@inline function step_surface_pressure_perturbation_at!(i, j, pˢ′, pˢ★, grid, ρᴸ, u′, v′, Fpˢ, g, Δτ, βᵈ)
     @inbounds begin
         Gpˢ = fast_surface_pressure_tendency(i, j, grid, ρᴸ, u′, v′, g) + Fpˢ[i, j, 1]
         pˢ′[i, j, 1] += Δτ * Gpˢ
         pˢ★[i, j, 1] = pˢ′[i, j, 1] + βᵈ * Δτ * Gpˢ
     end
+
+    return nothing
 end
 
 # Potential temperature density perturbation over Δτ, the forward-weighted θ★ that the
@@ -499,7 +504,12 @@ end
 @kernel function _step_potential_temperature_perturbation!(ρθ′, θ★, ∫u′, ∫v′, grid, advection, ρᴸ, 𝐮′, ρw′,
                                                            θᴸ, ϑᴸ, Πᴸ, Πᶠᴸ, pˢ★, B, Fρθ, g, Δτ, βᵈ)
     i, j, k = @index(Global, NTuple)
+    step_potential_temperature_perturbation_at!(i, j, k, ρθ′, θ★, ∫u′, ∫v′, grid, advection, ρᴸ, 𝐮′, ρw′,
+                                                θᴸ, ϑᴸ, Πᴸ, Πᶠᴸ, pˢ★, B, Fρθ, g, Δτ, βᵈ)
+end
 
+@inline function step_potential_temperature_perturbation_at!(i, j, k, ρθ′, θ★, ∫u′, ∫v′, grid, advection, ρᴸ, 𝐮′, ρw′,
+                                                             θᴸ, ϑᴸ, Πᴸ, Πᶠᴸ, pˢ★, B, Fρθ, g, Δτ, βᵈ)
     @inbounds begin
         Gρθ = fast_potential_temperature_tendency(i, j, k, grid, advection, ρᴸ, 𝐮′, ρw′, θᴸ, Πᴸ, Πᶠᴸ) + Fρθ[i, j, k]
         ρθ′[i, j, k] += Δτ * Gρθ
@@ -510,6 +520,28 @@ end
         ∫u′[i, j, k] += Δτ * 𝐮′.u[i, j, k]
         ∫v′[i, j, k] += Δτ * 𝐮′.v[i, j, k]
     end
+
+    return nothing
+end
+
+# The four kernels of the mass and potential temperature step of a column in one, in their order. Each reads
+# what the others write in its own column alone: the potential temperature step reads the vertical mass flux
+# at the two z-faces of its cell and the weighted surface pressure of its column, and the hydrostatic
+# integral the weighted potential temperature of its column. Across columns they read the velocity
+# perturbations and the frozen state, which none of them writes.
+@kernel function _step_mass_and_potential_temperature_perturbations!(ρw′, w′, pˢ′, pˢ★, ρθ′, θ★, Φ★, ∫u′, ∫v′, grid, advection,
+                                                                     ρᴸ, 𝐮′, θᴸ, ϑᴸ, Πᴸ, Πᶠᴸ, B, Fpˢ, Fρθ, g, cᵖᵈ, Δτ, βᵈ)
+    i, j = @index(Global, NTuple)
+
+    compute_column_vertical_mass_flux!(i, j, grid, ρw′, w′, B, ρᴸ, 𝐮′.u, 𝐮′.v)
+    step_surface_pressure_perturbation_at!(i, j, pˢ′, pˢ★, grid, ρᴸ, 𝐮′.u, 𝐮′.v, Fpˢ, g, Δτ, βᵈ)
+
+    for k in 1:size(grid, 3)
+        step_potential_temperature_perturbation_at!(i, j, k, ρθ′, θ★, ∫u′, ∫v′, grid, advection, ρᴸ, 𝐮′, ρw′,
+                                                    θᴸ, ϑᴸ, Πᴸ, Πᶠᴸ, pˢ★, B, Fρθ, g, Δτ, βᵈ)
+    end
+
+    compute_column_geopotential!(i, j, grid, Φ★, ZeroField(eltype(grid)), θ★, Πᴸ, Πᶠᴸ, cᵖᵈ)
 end
 
 @kernel function _step_velocity_perturbations!(u′, v′, grid, pressure_args, Fu, Fv, Δτ)
@@ -558,6 +590,27 @@ end
 # hold in device form belong to `substepper` and `model`, which must outlive them.
 function configure_substep_kernels(substepper, model)
     grid = model.grid
+    (; u, v) = substepper.perturbations
+    F = substepper.forcing
+
+    mass_and_potential_temperature = configure_mass_and_potential_temperature_step(model.tendency_kernels, substepper, model)
+
+    velocities = ConfiguredKernel(grid, :xyz, _step_velocity_perturbations!, u, v, grid,
+                                  pressure_gradient_arguments(substepper, model), F.u, F.v)
+
+    return (; mass_and_potential_temperature, velocities)
+end
+
+# The kernels of the mass and potential temperature step, one after the other
+struct SeparateMassAndPotentialTemperatureStep{W, P, T, G}
+    vertical_mass_flux :: W
+    surface_pressure :: P
+    potential_temperature :: T
+    geopotential :: G
+end
+
+function configure_mass_and_potential_temperature_step(::SeparateTracerKernels, substepper, model)
+    grid = model.grid
     B = model.dynamics.surface_pressure_coefficient
     g = model.thermodynamic_constants.gravitational_acceleration
     cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
@@ -582,19 +635,43 @@ function configure_substep_kernels(substepper, model)
     geopotential = ConfiguredKernel(grid, :xy, _compute_geopotential!,
                                     weighted.Φ, grid, ZeroField(eltype(grid)), weighted.θ, Π, Πᶠ, cᵖᵈ)
 
-    velocities = ConfiguredKernel(grid, :xyz, _step_velocity_perturbations!, u′, v′, grid,
-                                  pressure_gradient_arguments(substepper, model), F.u, F.v)
+    return SeparateMassAndPotentialTemperatureStep(vertical_mass_flux, surface_pressure, potential_temperature, geopotential)
+end
 
-    return (; vertical_mass_flux, surface_pressure, potential_temperature, geopotential, velocities)
+# One kernel over the columns (see `_step_mass_and_potential_temperature_perturbations!`)
+function configure_mass_and_potential_temperature_step(::FusedTracerKernels, substepper, model)
+    grid = model.grid
+    B = model.dynamics.surface_pressure_coefficient
+    g = model.thermodynamic_constants.gravitational_acceleration
+    cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
+
+    (; ρ, θ, Π, Πᶠ) = substepper.linearization
+    pˢ′, u′, v′, ρθ′ = substepper.perturbations
+    F = substepper.forcing
+    weighted = substepper.weighted_perturbations
+    (; ρw, w) = substepper.mass_flux_perturbation
+    ∫𝐮′ = substepper.integrated_velocities
+
+    return ConfiguredKernel(grid, :xy, _step_mass_and_potential_temperature_perturbations!,
+                            ρw, w, pˢ′, weighted.pˢ, ρθ′, weighted.θ, weighted.Φ, ∫𝐮′.u, ∫𝐮′.v, grid, substepper.advection,
+                            ρ, (; u=u′, v=v′), θ, density_factor(substepper.linearization), Π, Πᶠ, B, F.pˢ, F.ρθ, g, cᵖᵈ)
 end
 
 # The geopotential reads θ★ in the columns of the region alone, so that the halos of the three
 # weighted perturbations are filled together once it is diagnosed.
-function launch_configured_mass_and_potential_temperature_step!(kernels, Δτ, βᵈ)
-    kernels.vertical_mass_flux()
-    kernels.surface_pressure(Δτ, βᵈ)
-    kernels.potential_temperature(Δτ, βᵈ)
-    kernels.geopotential()
+launch_configured_mass_and_potential_temperature_step!(kernels, Δτ, βᵈ) =
+    launch_mass_and_potential_temperature_step!(kernels.mass_and_potential_temperature, Δτ, βᵈ)
+
+function launch_mass_and_potential_temperature_step!(step::SeparateMassAndPotentialTemperatureStep, Δτ, βᵈ)
+    step.vertical_mass_flux()
+    step.surface_pressure(Δτ, βᵈ)
+    step.potential_temperature(Δτ, βᵈ)
+    step.geopotential()
+    return nothing
+end
+
+function launch_mass_and_potential_temperature_step!(step::ConfiguredKernel, Δτ, βᵈ)
+    step(Δτ, βᵈ)
     return nothing
 end
 

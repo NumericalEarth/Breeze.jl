@@ -1225,6 +1225,10 @@ With `compute_tendencies = false` that last diagnosis leaves the tendencies of t
 were. A caller that changes the state again and calls `update_state!` before the next time step,
 as a coupler that inserts surface fluxes does, would otherwise compute tendencies that are never
 read.
+
+With `diagnose_state = false` the step does not diagnose the state of `model` before it mixes: for a
+caller that has changed no prognostic field since the last `update_state!`, as after a time step
+whose last operation ends with one.
 """
 # The halos of the diagnosed state that the mixing reads across columns (its closure fields are
 # computed one cell into the horizontal halos, and the bulk exchange and the conductances read
@@ -1240,7 +1244,7 @@ function fill_mixing_halos!(model)
     return nothing
 end
 
-function moist_turbulent_mixing_step!(mixing::MoistTurbulentMixing, model, Δt; compute_tendencies=true)
+function moist_turbulent_mixing_step!(mixing::MoistTurbulentMixing, model, Δt; compute_tendencies=true, diagnose_state=true)
     (isfinite(Δt) && Δt > 0) || return nothing
 
     grid = model.grid
@@ -1250,7 +1254,7 @@ function moist_turbulent_mixing_step!(mixing::MoistTurbulentMixing, model, Δt; 
     u, v, _ = model.velocities
     Δt = convert(eltype(grid), Δt)
 
-    update_state!(model; compute_tendencies=false)
+    diagnose_state && update_state!(model; compute_tendencies=false)
     fill_mixing_halos!(model)
 
     compute_bulk_surface_fluxes!(fluxes, mixing.surface_exchange, model)
