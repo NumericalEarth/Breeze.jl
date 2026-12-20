@@ -97,6 +97,38 @@ function multirate_infinitesimal_step_tableau(::Val{:MIS3C}, FT)
     return MultirateInfinitesimalStepTableau(FT, α, β, γ)
 end
 
+# A recorded time step: the work of the device, and whether its stages marked the surface
+# precipitation flux as that of the new iteration (they do when a removal of water zeroes it)
+struct RecordedTimeStep{W}
+    work :: W
+    marks_surface_precipitation :: Bool
+end
+
+# A recorded substep loop of a stage: the work of the device
+struct RecordedSubstepLoop{W}
+    work :: W
+end
+
+# What `capture_time_step!` has recorded for a model and what it found on the way (see
+# `captured_time_steps.jl`). The recordings belong to a device backend, whose types are not known
+# here, so they are wrapped; the keys are tuples (see `time_step_key`).
+mutable struct CapturedTimeSteps
+    time_steps :: Dict{Tuple, RecordedTimeStep}         # key of a time step => its recording
+    substep_loops :: Dict{Tuple, RecordedSubstepLoop}   # (:substeps, Nτ, Δτ) => recording of the substep loop of a stage
+    probed :: Set{Tuple}                                # keys that took an eager turn without allocating on the device
+    failures :: Dict{Tuple, String}                     # keys that could not be recorded, and why
+    obstacles :: Vector{String}                         # why the model cannot be recorded with the last callbacks
+    obstacle_sets :: Dict{Tuple{Vector{UInt}, Bool, Bool}, Vector{String}} # (callback objectids, allow_stale_clock, allow_callbacks) => obstacles
+    inputs_fingerprint :: UInt                          # objectid of the forcings and boundary conditions of the recordings
+    eager_steps :: Int                                  # time steps taken eagerly through `capture_time_step!`
+    captures :: Int                                     # recordings made
+    replays :: Int                                      # time steps or substep loops that the device repeated
+end
+
+CapturedTimeSteps() = CapturedTimeSteps(Dict{Tuple, RecordedTimeStep}(), Dict{Tuple, RecordedSubstepLoop}(),
+                                        Set{Tuple}(), Dict{Tuple, String}(), String[],
+                                        Dict{Tuple{Vector{UInt}, Bool, Bool}, Vector{String}}(), UInt(0), 0, 0, 0)
+
 """
 $(TYPEDEF)
 
@@ -139,6 +171,8 @@ Fields
   and two increments are stored; otherwise one of each per stage.
 - `scalar_stages`: how the stages advance the other scalars, [`RecombinedScalarStages`](@ref) or
   [`ConvexScalarStages`](@ref).
+- `captured`: the time steps recorded for the device to repeat, by `capture_time_step!`; empty
+  otherwise.
 """
 struct GravityWaveMultirateInfinitesimalStep{TB, U0, TG, SS, DY, TI, GS, SL, SC} <: AbstractTimeStepper
     tableau :: TB
@@ -150,6 +184,7 @@ struct GravityWaveMultirateInfinitesimalStep{TB, U0, TG, SS, DY, TI, GS, SL, SC}
     substepper :: GS
     storage :: SL
     scalar_stages :: SC
+    captured :: CapturedTimeSteps
 end
 
 @regional GravityWaveMultirateInfinitesimalStep
@@ -277,7 +312,8 @@ function GravityWaveMultirateInfinitesimalStep(grid, prognostic_fields;
     scalar_stages = moist && convex_scalar_stages(tableau) ? ConvexScalarStages() : RecombinedScalarStages()
 
     return GravityWaveMultirateInfinitesimalStep(tableau, U⁰, Gⁿ, slow_tendencies, stage_increments,
-                                                 implicit_solver, substepper, storage, scalar_stages)
+                                                 implicit_solver, substepper, storage, scalar_stages,
+                                                 CapturedTimeSteps())
 end
 
 const ConvexGravityWaveMultirateInfinitesimalStep =
