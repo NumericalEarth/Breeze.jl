@@ -114,6 +114,6 @@ end
         regional = getregion(model, r)
         q = Array(interior(regional.moisture_density)) ./ Array(interior(regional.dynamics.density))
         @test all(isfinite, q)
-        @test maximum(abs, q .- 1e-4) < 1e-15   # uniform to rounding
+        @test maximum(abs, q .- 1e-4) < 1e-12   # uniform to rounding; roundoff of the implicit vertical advection
     end
 end

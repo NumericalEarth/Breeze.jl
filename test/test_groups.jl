@@ -99,6 +99,7 @@ const TEST_GROUPS = Dict(
         "tke_physics",
         "yin_yang_seam_fluxes",
         "yin_yang_tke_closure",
+        "yin_yang_velocity_halos",
     ],
     "3" => [
         "acoustic_substepping_open_boundaries",
@@ -161,6 +162,7 @@ const TEST_GROUPS = Dict(
     "4" => [
         "held_suarez_forcing",
         "hydrostatic_baroclinic_wave",
+        "hydrostatic_captured_time_steps",
         "hydrostatic_closure_budgets",
         "hydrostatic_closure_column_equivalence",
         "hydrostatic_closure_restart",
@@ -170,6 +172,7 @@ const TEST_GROUPS = Dict(
         "hydrostatic_fct_cancellation",
         "hydrostatic_float64_ledger",
         "hydrostatic_forcing_time_order",
+        "hydrostatic_fused_tracer_kernels",
         "hydrostatic_height_coordinate",
         "hydrostatic_held_suarez",
         "hydrostatic_hyperdiffusion",
