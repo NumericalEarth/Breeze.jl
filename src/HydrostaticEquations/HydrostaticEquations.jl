@@ -61,7 +61,7 @@ using Oceananigans.DistributedComputations: Distributed
 using Oceananigans.BoundaryConditions: BoundaryCondition, FieldBoundaryConditions, MultiRegionCommunication, PolarValue,
                                        fill_halo_regions!
 using Oceananigans.Coriolis: x_f_cross_U, y_f_cross_U, FPlane, BetaPlane, HydrostaticSphericalCoriolis
-using Oceananigans.Fields: Fields, ZeroField, set!, interior
+using Oceananigans.Fields: Fields, ZeroField, Reduction, set!, interior
 using Oceananigans.Grids: Grids, AbstractGrid, AbstractUnderlyingGrid, AbstractVerticalCoordinate, StaticVerticalDiscretization,
                            Bounded, Flat,
                            RectilinearGrid, LatitudeLongitudeGrid, OrthogonalSphericalShellGrid,
@@ -74,7 +74,7 @@ using Oceananigans.Operators: Operators, Δzᶜᶜᶜ, Δrᶜᶜᶜ, ℑxyᶠᶠ
 using Oceananigans.TimeSteppers: update_state!
 using Oceananigans.TurbulenceClosures: TurbulenceClosures as OceanTurbulenceClosures
 using Oceananigans.Utils: prettysummary, launch!, configure_kernel, possibly_load_active_cells_map,
-                          @apply_regionally, construct_regionally, getregion, regions
+                          KernelParameters, @apply_regionally, construct_regionally, getregion, regions
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel,
                                fixed_pressure_state_density, fill_horizontal_velocity_halos!,

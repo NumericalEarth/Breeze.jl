@@ -2,14 +2,15 @@ using Oceananigans: TendencyCallsite
 using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, GravityWaveSubstepper,
                                    VerletSubsteps, gravity_wave_prognostic_names,
                                    freeze_gravity_wave_linearization!, subtract_fast_tendencies!,
-                                   gravity_wave_substep_loop!, stage_substeps, maximum_gravity_wave_speed,
+                                   gravity_wave_substep_loop!, stage_substep_counts!,
                                    compute_integrated_vertical_velocity!, add_perturbation_transport!,
                                    gravity_wave_seam_budgets, correct_completed_stage!,
                                    convex_stage_seam_budgets, record_stage_seam_budgets!, stage_flux_divergences,
                                    compute_stage_transport_velocities!, advance_scalars_with_stage_transport!,
                                    complete_scalar_stage_transports!,
                                    withhold_scalar_transport!,
-                                   advance_dynamics_with_implicit_vertical_advection!
+                                   advance_dynamics_with_implicit_vertical_advection!,
+                                   remove_time_step_fallout!, validate_time_step_state
 
 #####
 ##### How a stage advances the prognostic scalars that the substeps do not
@@ -386,6 +387,10 @@ HydrostaticEquations.stage_seam_budgets(timestepper::ConvexGravityWaveMultirateI
 HydrostaticEquations.moist_seam_correction(::ConvexGravityWaveMultirateInfinitesimalStep) = true
 
 const GravityWaveMultirateModel = AtmosphereModel{<:HydrostaticDynamics, <:Any, <:Any, <:GravityWaveMultirateInfinitesimalStep}
+
+# The interval between two readings of the wave speed that set the substep counts of the model
+HydrostaticEquations.substep_refresh_interval!(model::GravityWaveMultirateModel, interval::Integer) =
+    HydrostaticEquations.substep_refresh_interval!(model.timestepper.substepper, interval)
 
 Base.summary(::GravityWaveMultirateInfinitesimalStep) = "GravityWaveMultirateInfinitesimalStep"
 
@@ -881,28 +886,84 @@ end
 ##### Time stepping
 #####
 
+# A time step is taken in three parts, so that the part that gives the device its work reads nothing
+# from it and waits for nothing:
+#
+# 1. `prepare_time_step!`, on the host: the preparation of a first time step and the substep
+#    counts of the stages, which read the wave speed from the device when it is due.
+# 2. `time_step_stages!`: all the work of the device, in the order of the stages. The host ticks
+#    the clock between the stages, because the kernels of a stage take the stage and the time of
+#    the clock when they are launched, and sets the flags of the parts it visits; it reads
+#    nothing back. Given the same time step, substep counts and callbacks it gives the device the
+#    same sequence of kernels with the same arguments at every time step, but for the time and the
+#    iteration of the clock: a sequence that can be recorded once and repeated
+#    (`capture_time_step!`).
+# 3. `complete_time_step!`, on the host: the check of the state, at its interval
+#    (`state_validation_interval!`), which copies a number from the device.
+#
+# Work that depends on the host inside `update_state!` (a `FieldTimeSeries` to advance, a radiation
+# schedule, callbacks) runs where `update_state!` calls it, inside the second part: a model that has
+# any is stepped as before, and is refused by `capture_time_step!`.
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Step forward `model` one time step `Δt` with a multirate infinitesimal step method and
-substepped gravity waves.
-
-The gravity-wave system is linearized about the state at the start of the step, and the number
-of substeps of each stage follows from the speed of the fastest gravity wave of that state.
-The step starts from the tendencies that the last `update_state!` built and ends with one that
-builds those of the next step.
+Prepare `model` for a time step `Δt` on the host, and return the number of substeps of each of its
+stages (see `Breeze.HydrostaticEquations.stage_substep_counts!`). The first time step of a model is
+prepared here; the wave speed is read from the device when the substep counts are due.
 """
-OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, Δt; callbacks=[]) =
-    gravity_wave_multirate_time_step!(model, Δt, callbacks, true)
-
-# The time step of `time_step!`. With `compute_final_tendencies = false` the `update_state!` that ends it
-# diagnoses the state without the tendencies: for a driver that changes the state between time steps and
-# calls `update_state!` itself before the next one, which would build them a second time. Internal: a
-# driver calls it as `Breeze.TimeSteppers.gravity_wave_multirate_time_step!`.
-function gravity_wave_multirate_time_step!(model::GravityWaveMultirateModel, Δt, callbacks, compute_final_tendencies)
-
+function prepare_time_step!(model::GravityWaveMultirateModel, Δt, callbacks=[])
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
+    timestepper = model.timestepper
+
+    # The substeps of every stage, from the wave speed of the state at the start of the step when
+    # it is due to be read: the only reading of the device that the stages depend on
+    return stage_substep_counts!(timestepper.substepper, model, timestepper.tableau.d, Δt)
+end
+
+# Tick `clock` at the end of stage `i` of a time step `Δt` that ends at `tⁿ⁺¹`: to the time of the
+# next stage, or to the end of the time step after the last one, which is adjusted to reduce the
+# accumulation of floating point error in the time
+function tick_stage_clock!(clock, tableau, i, Δt, tⁿ⁺¹)
+    if i < number_of_stages(tableau)
+        cⁱ⁻¹ = i == 1 ? zero(eltype(tableau.c)) : tableau.c[i-1]
+        tick_stage!(clock, (tableau.c[i] - cⁱ⁻¹) * Δt)
+    else
+        corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, clock.time)
+        tick_stage!(clock, corrected_Δt, Δt)
+    end
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Tick `clock` through the stages of `tableau` over a time step `Δt`, as
+`time_step_stages!` does, without any of their work: for a time step whose work the device
+repeats from a recording.
+"""
+function tick_time_step_clock!(clock, tableau, Δt)
+    tⁿ⁺¹ = clock.time + Δt
+    for i in 1:number_of_stages(tableau)
+        tick_stage_clock!(clock, tableau, i, Δt, tⁿ⁺¹)
+    end
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Take the stages of a time step `Δt` of `model`, with `substep_counts[i]` substeps in stage `i`, and
+end it as `time_step!` does, but for the check of the state: everything that the time step gives the
+device, and the ticks of the clock in between. Nothing is read from the device.
+
+`substep_loop!(substepper, model, Nτ, Δτ)` integrates the substeps of a stage; by default
+`Breeze.HydrostaticEquations.gravity_wave_substep_loop!`.
+"""
+function time_step_stages!(model::GravityWaveMultirateModel, Δt, substep_counts, callbacks=[];
+                           compute_final_tendencies = true,
+                           substep_loop!::F = gravity_wave_substep_loop!) where F
     timestepper = model.timestepper
     substepper = timestepper.substepper
     tableau = timestepper.tableau
@@ -912,7 +973,6 @@ function gravity_wave_multirate_time_step!(model::GravityWaveMultirateModel, Δt
 
     store_initial_state!(model)
     freeze_gravity_wave_linearization!(substepper, model)
-    wave_speed = maximum_gravity_wave_speed(model)
 
     for i in 1:stages
         # `update_state!` built the full tendencies of the state the stage starts from
@@ -920,33 +980,70 @@ function gravity_wave_multirate_time_step!(model::GravityWaveMultirateModel, Δt
         store_slow_tendencies!(timestepper, model, i)
         initialize_stage!(timestepper, i, Δt, model.tendency_kernels)
 
-        Δt_stage = tableau.d[i] * Δt
-        Nτ, Δτ = stage_substeps(substepper, Δt_stage, tableau.d[i], wave_speed)
-        gravity_wave_substep_loop!(substepper, model, Nτ, Δτ)
+        Nτ = substep_counts[i]
+        Δτ = tableau.d[i] * Δt / Nτ
+        substep_loop!(substepper, model, Nτ, Δτ)
 
         complete_stage!(timestepper, model, i, Δt, callbacks)
         return_stage_seam_budgets!(timestepper, model, i, callbacks)
 
-        if i < stages
-            cⁱ⁻¹ = i == 1 ? zero(eltype(tableau.c)) : tableau.c[i-1]
-            tick_stage!(model.clock, (tableau.c[i] - cⁱ⁻¹) * Δt)
-            update_state!(model, callbacks; compute_tendencies = true)
-        end
+        tick_stage_clock!(model.clock, tableau, i, Δt, tⁿ⁺¹)
+        i < stages && update_state!(model, callbacks; compute_tendencies = true)
     end
-
-    # Adjust the final stage to reduce the accumulation of floating point error in the time
-    corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
-    tick_stage!(model.clock, corrected_Δt, Δt)
 
     implicit_dynamics_step!(model.dynamics, model, Δt)
 
     update_state!(model, callbacks; compute_tendencies = compute_final_tendencies)
 
     # The operator-split microphysics update, once per step on the state just refreshed, as
-    # `:SSPRungeKutta3` applies it. Nothing without microphysics.
+    # `:SSPRungeKutta3` applies it. Nothing without microphysics. The end of the time step that
+    # `end_of_microphysics_update!` makes for the other time steppers is in two parts here: what
+    # the device is given, and the check of the state, in `complete_time_step!`
     microphysics_model_update!(model.microphysics, model)
-    end_of_microphysics_update!(model.dynamics, model)
+    remove_time_step_fallout!(model.dynamics, model)
 
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+End a time step of `model` on the host: check its state when the check is due (see
+`Breeze.HydrostaticEquations.state_validation_interval!`), which reads the device.
+"""
+function complete_time_step!(model::GravityWaveMultirateModel)
+    validate_time_step_state(model.dynamics, model)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Step forward `model` one time step `Δt` with a multirate infinitesimal step method and
+substepped gravity waves.
+
+The gravity-wave system is linearized about the state at the start of the step, and the number
+of substeps of each stage follows from the speed of the fastest gravity wave of that state, or of
+the state a few time steps before it (see `Breeze.HydrostaticEquations.substep_refresh_interval!`).
+
+The step starts from the tendencies that the last `update_state!` built and ends with one that
+builds those of the next step.
+
+The time step reads the device before its stages (`prepare_time_step!`) and after them
+(`complete_time_step!`) only; the stages themselves (`time_step_stages!`) give the device
+its work and read nothing back.
+"""
+OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, Δt; callbacks=[]) =
+    gravity_wave_multirate_time_step!(model, Δt, callbacks, true)
+
+# The time step of `time_step!`. With `compute_final_tendencies = false` the `update_state!` that ends it
+# diagnoses the state without the tendencies: for a driver that changes the state between time steps and
+# calls `update_state!` itself before the next one, which would build them a second time. Internal: a
+# driver calls it as `Breeze.TimeSteppers.gravity_wave_multirate_time_step!`.
+function gravity_wave_multirate_time_step!(model::GravityWaveMultirateModel, Δt, callbacks, compute_final_tendencies)
+    substep_counts = prepare_time_step!(model, Δt, callbacks)
+    time_step_stages!(model, Δt, substep_counts, callbacks; compute_final_tendencies)
+    complete_time_step!(model)
     return nothing
 end
 

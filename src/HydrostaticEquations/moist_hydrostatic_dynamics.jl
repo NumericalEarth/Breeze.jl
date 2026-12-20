@@ -347,9 +347,27 @@ requires_pressure_level_grid(microphysics) = false
 # The end of the time step, whatever the scheme and whoever applies its column physics: the state is
 # checked here, once, and not in each of the `update_state!`s of the step
 function AtmosphereModels.end_of_microphysics_update!(dynamics::MoistHydrostaticDynamics, model)
-    remove_stage_fallout!(dynamics.moisture.fallout, model)
-    validate_time_step_state(model)
+    remove_time_step_fallout!(dynamics, model)
+    validate_time_step_state(dynamics, model)
     return nothing
+end
+
+# The two halves of the end of a time step, for a time stepper that keeps what it gives the device
+# apart from what it reads from it: the removal of the fallout is work of the device alone, and the
+# check of the state copies a number from the device, which waits for it. Nothing for dry dynamics.
+remove_time_step_fallout!(dynamics, model) = nothing
+remove_time_step_fallout!(dynamics::MoistHydrostaticDynamics, model) = remove_stage_fallout!(dynamics.moisture.fallout, model)
+
+validate_time_step_state(dynamics, model) = nothing
+validate_time_step_state(::MoistHydrostaticDynamics, model) = validate_time_step_state(model)
+
+# The iteration that the surface precipitation flux of `model` belongs to, a `Ref` that the first
+# removal of a time step sets (`begin_surface_precipitation!`), or nothing for a model without one
+surface_precipitation_iteration(model) = nothing
+
+function surface_precipitation_iteration(model::MoistHydrostaticModel)
+    flux = model.dynamics.moisture.surface_precipitation
+    return flux isa SurfacePrecipitationFlux ? flux.iteration : nothing
 end
 
 remove_stage_fallout!(::Nothing, model) = nothing
@@ -1316,9 +1334,8 @@ function maximum_gravity_wave_speed(model::MoistHydrostaticModel)
     cᵖᵈ = constants.dry_air.heat_capacity
     γ = cᵖᵈ / (cᵖᵈ - Rᵈ)
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
-    T = maximum(model.temperature)
-    qᵛ = max(0, maximum(water.qᵛ))
-    return sqrt(γ * Rᵈ * T * (1 + (Rᵛ / Rᵈ - 1) * qᵛ))
+    T, qᵛ = maxima(model.temperature, water.qᵛ)
+    return sqrt(γ * Rᵈ * T * (1 + (Rᵛ / Rᵈ - 1) * max(0, qᵛ)))
 end
 
 #####

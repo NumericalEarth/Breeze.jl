@@ -98,6 +98,20 @@ Base.summary(::VerletSubsteps) = "VerletSubsteps()"
 # The prognostic variables that the gravity-wave substeps advance
 const gravity_wave_prognostic_names = (:pˢ, :u, :v, :ρθ)
 
+# The number of substeps of every stage of a time step, kept on the host between time steps. The
+# Courant number rule reads the speed of the fastest gravity wave from the device, which waits for
+# it: the counts are those of the last time the speed was read, `refresh_interval` time steps ago
+# at most (see `stage_substep_counts!`).
+mutable struct SubstepSchedule
+    refresh_interval :: Int      # time steps between two readings of the wave speed
+    steps_since_refresh :: Int   # time steps that took the present counts
+    time_step :: Float64         # the time step the counts were computed for
+    wave_speed :: Float64        # the wave speed they were computed with
+    counts :: Vector{Int}        # substeps of each stage
+end
+
+SubstepSchedule(refresh_interval::Integer=1) = SubstepSchedule(refresh_interval, 0, NaN, NaN, Int[])
+
 struct GravityWaveSubstepper{S, N, FT, A, L, C, P, W, M, I}
     inner_solver :: S                # ForwardBackwardSubsteps or VerletSubsteps
     substeps :: N                    # substeps per time step, or nothing for the Courant number rule
@@ -111,6 +125,7 @@ struct GravityWaveSubstepper{S, N, FT, A, L, C, P, W, M, I}
     weighted_perturbations :: W      # (pˢ, θ, Φ): forward-weighted pˢ′ and θ′, and the geopotential of θ′
     mass_flux_perturbation :: M      # (ρw, w): vertical mass flux of the velocity perturbation
     integrated_velocities :: I       # (u, v, w, ρw): time integral of the velocity perturbation that moved mass
+    schedule :: SubstepSchedule      # substeps of each stage, from the last reading of the wave speed
 end
 
 @regional GravityWaveSubstepper
@@ -137,11 +152,14 @@ Keyword arguments
   temperature `θᵨ` of moist `HydrostaticDynamics`. Default: `false`.
 - `cfl`: the stage Courant number aimed at when `substeps` is `nothing`. Default: 0.7 times the
   stability bound of `inner_solver` (see [`stage_cfl_bound`](@ref)), which may not be exceeded.
+- `substep_refresh_interval`: the number of time steps that take the substep counts of one reading
+  of the wave speed (see [`substep_refresh_interval!`](@ref)). Default: 1, a reading every time step.
 """
 function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
                                substeps = nothing,
                                cfl = nothing,
-                               moist = false)
+                               moist = false,
+                               substep_refresh_interval = 1)
 
     FT = eltype(grid)
     bound = stage_cfl_bound(inner_solver)
@@ -153,6 +171,9 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
 
     (isnothing(substeps) || (substeps isa Integer && substeps ≥ 1)) ||
         throw(ArgumentError("substeps must be a positive integer or nothing, got $substeps."))
+
+    (substep_refresh_interval isa Integer && substep_refresh_interval ≥ 1) ||
+        throw(ArgumentError("substep_refresh_interval must be a positive integer, got $substep_refresh_interval."))
 
     center_field() = CenterField(grid)
     surface_field() = Field{Center, Center, Nothing}(grid)
@@ -173,8 +194,6 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
     scalar_names = filter(name -> name ∉ gravity_wave_prognostic_names, keys(prognostic_fields))
     specific_scalars = NamedTuple{scalar_names}(map(name -> center_field(), scalar_names))
 
-    # `similar` would drop the boundary conditions that hold the velocities at rest on walls
-    like(field) = Field(instantiated_location(field), grid; boundary_conditions=field.boundary_conditions)
     u, v = prognostic_fields.u, prognostic_fields.v
 
     # The fields whose halos every substep fills are the velocity perturbations and the weighted
@@ -188,7 +207,9 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
                               θ = substep_field(grid, perturbations.ρθ),
                               Φ = substep_field(grid, perturbations.ρθ))
     mass_flux_perturbation = (ρw = ZFaceField(grid), w = ZFaceField(grid))
-    integrated_velocities = (u = like(u), v = like(v), w = ZFaceField(grid), ρw = ZFaceField(grid))
+    # The integrated velocities are read by the transport at their own level only, like the perturbations
+    # they integrate (see `substep_field`); their boundary conditions hold the velocities at rest on walls
+    integrated_velocities = (u = substep_field(grid, u), v = substep_field(grid, v), w = ZFaceField(grid), ρw = ZFaceField(grid))
 
     return GravityWaveSubstepper(inner_solver,
                                  substeps,
@@ -201,7 +222,8 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
                                  forcing,
                                  weighted_perturbations,
                                  mass_flux_perturbation,
-                                 integrated_velocities)
+                                 integrated_velocities,
+                                 SubstepSchedule(substep_refresh_interval))
 end
 
 # Grids on which the horizontal differences of the pressure-gradient force stay on one level. On
@@ -239,6 +261,28 @@ end
 #####
 ##### Substep count
 #####
+
+# The maxima of two fields, each by the reduction that `maximum` of the field makes, which are copied to the
+# host together: one transfer, and one wait for the device, where `maximum` of each field makes one.
+@kernel function _store_reduced_pair!(pair, a, b)
+    pair[1] = a[1, 1, 1]
+    pair[2] = b[1, 1, 1]
+end
+
+maxima(a, b) = (maximum(a), maximum(b))
+
+function maxima(a::Field, b::Field)
+    ra = Field(Reduction(maximum!, a; dims=:))
+    rb = Field(Reduction(maximum!, b; dims=:))
+    grid = ra.grid
+    arch = grid.architecture
+    pair = on_architecture(arch, zeros(promote_type(eltype(ra), eltype(rb)), 2))
+
+    launch!(arch, grid, KernelParameters(1:1, 1:1, 1:1), _store_reduced_pair!, pair, ra, rb)
+
+    host_pair = on_architecture(CPU(), pair)
+    return host_pair[1], host_pair[2]
+end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -285,6 +329,77 @@ end
 
 stage_substep_count(::Nothing, stage_cfl, stage_fraction, cfl) = max(1, ceil(Int, stage_cfl / cfl))
 stage_substep_count(substeps::Integer, stage_cfl, stage_fraction, cfl) = max(1, ceil(Int, stage_fraction * substeps - 1e-9))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Read the speed of the fastest gravity wave of the model every `interval` time steps, rather than at
+every one, and let the time steps in between take the substep counts of the last reading. The next
+time step reads it.
+
+The reading is a reduction over the grid whose result is copied from the device, which waits for
+everything the device was given: with `interval = 1`, the default, every time step waits once. The
+wave speed follows the highest temperature of the model, which changes slowly, and the counts aim at
+a Courant number `cfl` below the stability bound of the inner solver (by default 0.7 of it), so a
+speed that is a few time steps old leaves the substeps stable as long as it rose by less than that
+margin in between. The bound itself is checked at every reading only: between two readings a stage
+that exceeds it is not reported. With a prescribed number of `substeps` the counts do not depend on
+the speed, and the interval is that of the check of the bound alone.
+
+A state that is changed between two time steps other than by a time step (`set!`) is not seen
+before the next reading; `substep_refresh_interval!` asks for one.
+"""
+function substep_refresh_interval!(substepper::GravityWaveSubstepper, interval::Integer)
+    interval ≥ 1 || throw(ArgumentError("The substep refresh interval must be a positive integer, got $interval."))
+    schedule = substepper.schedule
+    schedule.refresh_interval = interval
+    empty!(schedule.counts)
+    return nothing
+end
+
+# Whether the next `stage_substep_counts!` for these stages and this time step reads the wave speed
+function substep_refresh_due(substepper::GravityWaveSubstepper, stage_fractions, Δt)
+    schedule = substepper.schedule
+    return length(schedule.counts) != length(stage_fractions) ||
+           schedule.time_step != Δt ||
+           schedule.steps_since_refresh ≥ schedule.refresh_interval
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS_NO_RETURN)
+
+Return the number of substeps of every stage of a time step `Δt` of `model`, a tuple with one count
+for each of `stage_fractions` (the fraction of the time step that each stage covers), and count
+the time step as one that takes them.
+
+The counts are those of [`stage_substeps`](@ref) for the wave speed of the present state when they
+are due (see [`substep_refresh_interval!`](@ref)): at the first time step, when the time step
+changes, and every `refresh_interval` time steps. Only then is the device read, and the stability
+bound of the inner solver checked. Otherwise the counts of the last reading are returned and
+nothing on the device is touched, so the time steps in between give the device a sequence of
+kernels that does not depend on its state.
+"""
+function stage_substep_counts!(substepper::GravityWaveSubstepper, model, stage_fractions, Δt)
+    schedule = substepper.schedule
+
+    if substep_refresh_due(substepper, stage_fractions, Δt)
+        wave_speed = maximum_gravity_wave_speed(model)
+        resize!(schedule.counts, length(stage_fractions))
+
+        for (i, d) in enumerate(stage_fractions)
+            Nτ, _ = stage_substeps(substepper, d * Δt, d, wave_speed)
+            schedule.counts[i] = Nτ
+        end
+
+        schedule.wave_speed = wave_speed
+        schedule.time_step = Δt
+        schedule.steps_since_refresh = 0
+    end
+
+    schedule.steps_since_refresh += 1
+
+    return Tuple(schedule.counts)
+end
 
 #####
 ##### Linearization about the state at the start of the time step
