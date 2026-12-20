@@ -56,6 +56,12 @@ ensure_artifact_installed("ecrad_data", joinpath(pkgdir(NumericalRadiation), "Ar
 const MEMORY_HEAVY_TESTS = ("closure_kernel_arguments", "reactant/tke_closure_gradient")
 serial = collect(filter(name -> startswith(name, "distributed/") || name in MEMORY_HEAVY_TESTS, keys(testsuite)))
 
+# Compiling P3 with per-column SHOC coefficients used 23 GiB of host memory on the
+# Julia 1.11 GPU runner. Worker recycling only takes effect between test files.
+if VERSION < v"1.12" && haskey(testsuite, "per_column_p3_coefficients") && CUDA.functional()
+    push!(serial, "per_column_p3_coefficients")
+end
+
 if Sys.isapple() && get(ENV, "GITHUB_ACTIONS", "false") == "true"
     GC.gc(true); GC.gc(false); GC.gc(true)
     njobs = something(args.jobs, default_njobs())

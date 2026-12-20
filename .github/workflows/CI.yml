@@ -70,7 +70,7 @@ jobs:
     # job of their own; the GPU jobs run all the files.
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - check-bounds ${{ matrix.check-bounds }} - ${{ github.event_name }}${{ matrix.group != 'all' && format(' - group {0}', matrix.group) || '' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.timeout || 120 }}
     container:
       image: ${{ (startsWith(matrix.os, 'aws-linux-nvidia-gpu-') && format('ghcr.io/numericalearth/breeze-docker-images:test-julia_{0}', matrix.version) ) || '' }}
       options: --gpus=all
@@ -117,6 +117,8 @@ jobs:
             group: "all"
           - version: "1.11.9"
             os: aws-linux-nvidia-gpu-l4-4xl
+            # This runner also runs the memory-heavy per-column P3 test serially.
+            timeout: 180
             arch: "default"
             check-bounds: "auto"
             group: "all"
