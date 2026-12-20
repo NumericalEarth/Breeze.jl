@@ -5,7 +5,7 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Gr
                                    gravity_wave_substep_loop!, stage_substeps, maximum_gravity_wave_speed,
                                    compute_integrated_vertical_velocity!, add_perturbation_transport!,
                                    gravity_wave_seam_budgets, correct_completed_stage!,
-                                   convex_stage_seam_budgets, record_stage_seam_budgets!,
+                                   convex_stage_seam_budgets, record_stage_seam_budgets!, stage_flux_divergences,
                                    compute_stage_transport_velocities!, advance_scalars_with_stage_transport!,
                                    complete_scalar_stage_transports!,
                                    withhold_scalar_transport!,
@@ -829,13 +829,20 @@ function complete_scalar_stage!(::ConvexScalarStages, timestepper, model, i, Δt
 
     compute_stage_transport_velocities!(substepper, model, Δtˢ)
 
-    # The seam budgets of the stage, before it changes the scalars
+    # A conservation fixer takes the seam budgets of the stage from the flux divergences that the stage applies
+    divergences = nothing
     for callback in callbacks
-        callback.callsite isa TendencyCallsite && record_stage_seam_budgets!(callback.func, model, Δtˢ)
+        callback.callsite isa TendencyCallsite || continue
+        isnothing(divergences) && (divergences = stage_flux_divergences(callback.func))
     end
 
     advance_scalars_with_stage_transport!(model.tendency_kernels, prognostic, U⁰, scratch, N, model, substepper,
-                                          keys(substepper.specific_scalars), weight, Δtˢ, Δtᵉ)
+                                          keys(substepper.specific_scalars), weight, Δtˢ, Δtᵉ, divergences)
+
+    # The seam budgets of the stage, before the state of the stage is completed
+    for callback in callbacks
+        callback.callsite isa TendencyCallsite && record_stage_seam_budgets!(callback.func, model, Δtˢ)
+    end
 
     return nothing
 end

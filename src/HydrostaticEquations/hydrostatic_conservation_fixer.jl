@@ -311,12 +311,13 @@ end
 #####
 #####     Mⁱ = (1 - w) M⁰ + w M^{i-1} - Δtˢ ∇·F ,
 #####
-##### so what the seam takes from the owned content over the stage is Δtˢ E, with E = ∫ w ∇ʰ·F dV evaluated with
-##### the operators of the stage itself (the layer-mass flux of 𝐮̂, and `div_ρUc` with the advection of the
-##### scalar and its mixing ratio at the start of the stage). These budgets must be taken before the stage
-##### changes the scalars, so they are recorded when the stage velocities are ready (`record_stage_seam_budgets!`)
-##### and returned once the stage is complete. Returning Δtˢ E at every stage restores the owned content to
-##### the convex combination of the owned contents, so that the integrals over the sphere are conserved.
+##### so what the seam takes from the owned content over the stage is Δtˢ E, with E = ∫ w ∇·F dV. The stage kernel
+##### of each scalar leaves the flux divergence that it applies in a field of the budgets (`divergences`), so E is
+##### the owned integral of what the stage did, with its limiters, and the WENO fluxes are not formed a second
+##### time (the vertical fluxes vanish at the ground and at the top, so the owned integral of the divergence is that
+##### of its horizontal part). The budgets and the contents are integrated together, once the stage is complete.
+##### Returning Δtˢ E at every stage restores the owned content to the convex combination of the owned contents,
+##### so that the integrals over the sphere are conserved.
 #####
 ##### On a pressure-level grid the layer density is diagnosed from the surface pressure by `update_state!`,
 ##### which carries every scalar density at fixed mixing ratio: the mass returned through pˢ brings the scalar
@@ -324,10 +325,12 @@ end
 ##### proportion to the part of it with the sign of most of its content. The potential temperature is not a
 ##### convex-stage scalar (the substeps advance it) and is not corrected here.
 
-mutable struct ConvexStageSeamBudgets{N, B, C}
+mutable struct ConvexStageSeamBudgets{N, D, I, B, C}
     names :: N               # the convex-stage scalars, in the order of their integrals
-    budgets :: B             # owned integrals of the stage budgets (kg s⁻¹), taken before the stage changes the scalars
-    contents :: C            # owned integrals of the contents of the state the stage completed
+    divergences :: D         # the flux divergence of every scalar that its stage kernel applied, by name
+    integrals :: I           # the owned integrals of the budgets followed by those of the contents, in one evaluation
+    budgets :: B             # the sums of the budgets (kg s⁻¹): Eᵐ, then Eᶜ of every scalar (a view of `integrals.sums`)
+    contents :: C            # the sums of the contents of the state the stage completed: M, then Iᶜ, C⁺ and C⁻ of every scalar
     stage_time_step :: Float64 # Δtˢ of the stage whose budgets are recorded: it moved Δtˢ Eᵐ and Δtˢ Eᶜ through the seam
 end
 
@@ -338,12 +341,17 @@ end
 @inline scalar_mass_coupled(i, j, k, grid, r, B, pˢ, pᵗ, g) =
     @inbounds r[i, j, k] * (B[i, j, k] - B[i, j, k+1]) * (pˢ[i, j, 1] - pᵗ) / (g * Δzᶜᶜᶜ(i, j, k, grid))
 
+# The flux divergence that a stage kernel left, in the units of the integrals (per unit volume): `layer_mass_flux_divergence`
+# is per unit area on a pressure-level grid
+@inline stage_flux_divergence_density(i, j, k, grid, D) = @inbounds D[i, j, k]
+@inline stage_flux_divergence_density(i, j, k, grid::PressureLevelGrid, D) =
+    @inbounds D[i, j, k] * (Azᶜᶜᶜ(i, j, k, grid) / Vᶜᶜᶜ(i, j, k, grid))
+
 function convex_stage_seam_budgets(timestepper, model)
     grid = model.grid
     substepper = timestepper.substepper
     ρ = model.dynamics.density
     ∫𝐮′ = substepper.integrated_velocities
-    𝐮̂ = coordinate_transport_velocities(grid, ∫𝐮′.u, ∫𝐮′.v, ∫𝐮′.w, ∫𝐮′.ρw)
     B = model.dynamics.surface_pressure_coefficient
     pˢ = model.dynamics.surface_pressure
     pᵗ = model.dynamics.top_pressure
@@ -353,7 +361,8 @@ function convex_stage_seam_budgets(timestepper, model)
     operation(f, args...) = KernelFunctionOperation{Center, Center, Center}(f, grid, args...)
     fractions = map(name -> LayerMassFraction(prognostic[name], ρ), names)
 
-    scalar_budgets = map((name, r) -> operation(AtmosphereModels.div_ρUc, model.advection[name], ρ, 𝐮̂, r), names, fractions)
+    divergences = NamedTuple{names}(map(_ -> CenterField(grid), names))
+    scalar_budgets = map(D -> operation(stage_flux_divergence_density, D), values(divergences))
 
     scalar_contents = map(fractions) do r
         (operation(scalar_mass_coupled, r, B, pˢ, pᵗ, g),
@@ -361,25 +370,41 @@ function convex_stage_seam_budgets(timestepper, model)
          operation(signed_scalar_content, r, -1))
     end
 
-    budgets = OwnedIntegrals(grid, (operation(layer_mass_flux_divergence, ρ, ∫𝐮′.u, ∫𝐮′.v), scalar_budgets...))
-    contents = OwnedIntegrals(grid, (operation(layer_mass_density), reduce((a, b) -> (a..., b...), scalar_contents; init=())...))
+    # One evaluation at the end of the stage serves both: the flux divergences stay in their fields until the next
+    # stage, and the mass flux and the layer masses of the stage are those of the state it started from
+    # (the density is diagnosed by `update_state!`, after the return)
+    budget_operands = (operation(layer_mass_flux_divergence, ρ, ∫𝐮′.u, ∫𝐮′.v), scalar_budgets...)
+    content_operands = (operation(layer_mass_density), reduce((a, b) -> (a..., b...), scalar_contents; init=())...)
+    integrals = OwnedIntegrals(grid, (budget_operands..., content_operands...))
+    nb = length(budget_operands)
+    budgets = view(integrals.sums, :, :, 1:nb, :)
+    contents = view(integrals.sums, :, :, nb+1:size(integrals.sums, 3), :)
 
-    return ConvexStageSeamBudgets(names, budgets, contents, 0.0)
+    return ConvexStageSeamBudgets(names, divergences, integrals, budgets, contents, 0.0)
 end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Record the seam budgets of a convex scalar stage of length `Δtˢ`: called by the time stepper once the stage
-velocities are ready and before the stage changes the scalars. Only a [`HydrostaticConservationFixer`](@ref)
+Record the length `Δtˢ` of a convex scalar stage: called by the time stepper once the stage kernels of the scalars
+have advanced them, leaving their flux divergences in `stage_flux_divergences`. The integrals of the budgets and of
+the contents are evaluated together, once, when the stage is returned. Only a [`HydrostaticConservationFixer`](@ref)
 whose stage budgets are those of the convex scalar stages acts.
 """
 record_stage_seam_budgets!(callback_function, model, Δtˢ) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The fields, by scalar name, in which the stage kernels of the convex scalar stages leave the flux divergence that they
+apply, for the budgets of the fixer `callback_function`; `nothing` for any other callback.
+"""
+stage_flux_divergences(callback_function) = nothing
+stage_flux_divergences(fixer::HydrostaticConservationFixer{<:Any, <:ConvexStageSeamBudgets}) = fixer.stage_budgets.divergences
 record_stage_seam_budgets!(fixer::HydrostaticConservationFixer, model, Δtˢ) =
     record_stage_seam_budgets!(fixer.stage_budgets, model, Δtˢ)
 
 function record_stage_seam_budgets!(budgets::ConvexStageSeamBudgets, model, Δtˢ)
-    compute_owned_integrals!(budgets.budgets, model.grid)
     budgets.stage_time_step = Δtˢ
     return nothing
 end
@@ -396,12 +421,12 @@ function return_convex_stage_seam_budgets!(targets, budgets::ConvexStageSeamBudg
     dynamics = model.dynamics
     pˢ = dynamics.surface_pressure
     pᵗ = dynamics.top_pressure
-    E = budgets.budgets.sums
-    C = budgets.contents.sums
+    E = budgets.budgets
+    C = budgets.contents
     Δtˢ = budgets.stage_time_step
     prognostic = prognostic_fields(model)
 
-    compute_owned_integrals!(budgets.contents, grid)
+    compute_owned_integrals!(budgets.integrals, grid)
 
     launch_convex_stage_returns!(model.tendency_kernels, arch, grid, map(target -> target.pˢ, targets),
                                  map(name -> prognostic[name], budgets.names), pˢ, pᵗ, E, C, Δtˢ)
@@ -424,9 +449,11 @@ function launch_convex_stage_returns!(::SeparateTracerKernels, arch, grid, surfa
 end
 
 function launch_convex_stage_returns!(::FusedTracerKernels, arch, grid, surface_pressures, scalars, pˢ, pᵗ, E, C, Δtˢ)
-    @apply_regionally launch!(arch, grid, :xy, _return_mass_budgets!, surface_pressures, pˢ, pᵗ, E, C, Δtˢ)
-    isempty(scalars) && return nothing
-    @apply_regionally launch!(arch, grid, :xyz, _return_convex_scalar_budgets!, scalars, E, C, Δtˢ)
+    if isempty(scalars)
+        @apply_regionally launch!(arch, grid, :xy, _return_mass_budgets!, surface_pressures, pˢ, pᵗ, E, C, Δtˢ)
+    else
+        @apply_regionally launch!(arch, grid, :xyz, _return_convex_stage_budgets!, surface_pressures, scalars, pˢ, pᵗ, E, C, Δtˢ)
+    end
     return nothing
 end
 
@@ -456,6 +483,18 @@ end
     return return_convex_scalar_budgets_at!(i, j, k, Base.tail(scalars), budgets, contents, Δtˢ, n + 1)
 end
 
+# The return of the mass and of every scalar in one kernel: the thread of the lowest layer of a column returns the mass,
+# and is the only one to read the surface pressure of the column before the targets change
+@kernel function _return_convex_stage_budgets!(targets, scalars, pˢ, pᵗ, budgets, contents, Δtˢ)
+    i, j, k = @index(Global, NTuple)
+    if k == 1
+        r = convert(eltype(pˢ), mass_return_rate(budgets, contents, Δtˢ))
+        δ = @inbounds r * (pˢ[i, j, 1] - pᵗ)
+        add_to_targets_at!(i, j, targets, δ)
+    end
+    return_convex_scalar_budgets_at!(i, j, k, scalars, budgets, contents, Δtˢ, 1)
+end
+
 @kernel function _return_convex_scalar_budgets!(scalars, budgets, contents, Δtˢ)
     i, j, k = @index(Global, NTuple)
     return_convex_scalar_budgets_at!(i, j, k, scalars, budgets, contents, Δtˢ, 1)
@@ -468,8 +507,8 @@ Return what the last convex scalar stage returned, for diagnostics: `mass`, the 
 pressure, and `scalars`, the rate `rᶜ` of every scalar by name. The rates are read from the device.
 """
 function last_stage_correction(budgets::ConvexStageSeamBudgets)
-    E = on_architecture(CPU(), budgets.budgets.sums)
-    C = on_architecture(CPU(), budgets.contents.sums)
+    E = on_architecture(CPU(), budgets.budgets)
+    C = on_architecture(CPU(), budgets.contents)
     Δtˢ = budgets.stage_time_step
     rates = ntuple(n -> first(scalar_return_rate(E, C, Δtˢ, n)), length(budgets.names))
     return (mass = mass_return_rate(E, C, Δtˢ), scalars = NamedTuple{budgets.names}(rates))
