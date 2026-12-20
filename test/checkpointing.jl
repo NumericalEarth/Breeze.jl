@@ -117,7 +117,7 @@ end
         end
 
         @testset "prognostic TKE closure" begin
-            test_bitwise_restart(() -> anelastic_model(FT; closure=TKEBasedTurbulenceClosure()))
+            test_bitwise_restart(() -> anelastic_model(FT; closure=TKEBasedTurbulenceClosure(; subgrid_distribution=nothing)))
         end
 
         @testset "gray radiation" begin
@@ -176,6 +176,10 @@ end
             test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
                                                           microphysics=DCMIP2016KesslerMicrophysics(FT),
                                                           thermodynamic_constants))
+        end
+
+        @testset "prognostic TKE closure" begin
+            test_bitwise_restart(() -> compressible_model(FT; closure=TKEBasedTurbulenceClosure(; subgrid_distribution=nothing)))
         end
 
         # Stochastic rounding keeps no state: its random numbers are a hash of the seed and the

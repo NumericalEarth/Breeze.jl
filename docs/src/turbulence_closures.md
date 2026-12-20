@@ -27,14 +27,14 @@ K^u = ℓ^u \sqrt{e}, \qquad K^c = ℓ^c \sqrt{e}, \qquad K^e = ℓ^e \sqrt{e},
 where each mixing length is a *stability function* times one primary length ``ℓ``,
 
 ```math
-ℓ^u = S^u ℓ, \qquad ℓ^c = S^c ℓ, \qquad ℓ^e = S^e ℓ,
+ℓ^u = \mathbb{S}^u ℓ, \qquad ℓ^c = \mathbb{S}^c ℓ, \qquad ℓ^e = \mathbb{S}^e ℓ,
 ```
 
 and the dissipation of turbulent kinetic energy follows the same pattern with a dissipation length
-``ℓ^D = ℓ / S^D``,
+``ℓ^D = ℓ / \mathbb{S}^D``,
 
 ```math
-ε = \frac{e^{3/2}}{ℓ^D} = S^D \frac{e^{3/2}}{ℓ}.
+ε = \frac{e^{3/2}}{ℓ^D} = \mathbb{S}^D \frac{e^{3/2}}{ℓ}.
 ```
 
 The turbulent kinetic energy obeys
@@ -62,9 +62,13 @@ stratification; they differ elsewhere:
 - [`LocalMinimumMixingLength`](@ref): ``ℓ = \min(ℂˢ z, ℓᵇ)``, after Deardorff (1980). In an elevated
   layer with ``N² ≤ 0``, such as a saturated cloud layer, only the distance to the ground bounds ``ℓ``,
   so the diffusivity can jump by orders of magnitude.
-- [`GradientLimitedMixingLength`](@ref) (default): ``ℓ(z) = \min(ℂˢ z, \min_{z′}[ℓᵇ(z′) + ℂⁱ |z - z′|])``,
-  which also bounds ``ℓ`` by the distance to nearby stratification, growing at slope ``ℂⁱ``.
-  The envelope before capping at the surface length is stored in `closure_fields.ℓˢ`.
+- [`GradientLimitedMixingLength`](@ref) (default): ``ℓ(z) = \min(ℂˢ z, \min_{z′}[ℂˡᵇ ℓᵇ(z′) + ℂⁱ |z - z′|])``,
+  which also bounds ``ℓ`` by the distance to nearby stratification, growing at slope ``ℂⁱ``. In stable
+  air ``ℓ → ℂˡᵇ \sqrt{e} / N``; with ``ℂˡᵇ > 1`` (1 by default) the stability functions carry the
+  stratification limit beyond ``α_N = 1``.
+  The envelope before capping at the surface length is stored in `closure_fields.ℓˢ`, and at the cell
+  centers, where the dissipation reads it, in `closure_fields.ℓˢᶜ`: the upward sweep of the face below
+  with the downward sweep alone of the face above, each carried half a cell, which hold different bounds.
 - [`IntegralMixingLength`](@ref): the parcel length of
   [Bougeault and Lacarrère (1989)](@cite BougeaultLacarrere1989), ``ℓ = ℂˢ \min(ℓ↑, ℓ↓)``, where
   ``ℓ↑`` and ``ℓ↓`` are the distances a parcel with energy ``e / (2 ℂˢ²)`` travels up and down before
@@ -80,7 +84,7 @@ calibrated ``ℂˢ ≈ 0.788`` and ``ℂⁱ ≈ 1.78``.
 ``N²`` enters the stratification length, the buoyancy flux, and ``Ri``. It is diagnosed once per
 stage at cell interfaces and stored in `closure_fields.N²`, according to the closure's
 `static_stability`. [`DryStaticStability`](@ref) uses ``g \, ∂_z \ln θᵨ``, with ``θᵨ`` the density
-potential temperature. [`MoistStaticStability`](@ref), the default, uses the dry value where
+potential temperature. [`MoistStaticStability`](@ref) uses the dry value where
 subsaturated and, where saturated, the saturated buoyancy frequency of
 [Durran and Klemp (1982)](@cite DurranKlemp1982),
 
@@ -95,13 +99,19 @@ using the local moist density and excludes precipitation, while the loading term
 condensate. ``N²_s`` nearly vanishes
 on a saturated adiabat, so mixing is not shut off inside stratocumulus.
 
+With a `subgrid_distribution` ([`DoubleGaussian`](@ref)) the static stability is
+[`SaturationWeightedStaticStability`](@ref)`(`[`CondensateFluxFraction`](@ref)`())`,
+``N² = (1 - aᴺ) N²_d + aᴺ N²_s`` with the saturated fraction ``aᴺ = w′qᶜ′ / w′s′`` of the distribution
+([Cuijpers and Duynkerke 1993](@cite CuijpersDuynkerke1993)), here the stratification of the grid-mean state with
+the distribution's mean liquid as its condensate ([`MeanLiquidStratification`](@ref)).
+
 ### Stability functions
 
 The default is [`RationalStabilityFunction`](@ref),
 ``S(Ri) = C⁰ + (C^± - C⁰) x / (1 + x)`` with ``x = |Ri| / Ri^±``, which is continuous but kinked at
-neutral. The Richardson number is ``Ri = N² / (S² + S²ᵐⁱⁿ)``, with the closure's
-`minimum_shear_squared` ``S²ᵐⁱⁿ = 10⁻¹⁰ \, \mathrm{s⁻²}`` by default. The floor keeps ``Ri`` finite and
-continuous where the shear vanishes, as in uniform or absent wind: there ``N² / S²`` would jump
+neutral. The Richardson number is ``Ri = N² / (S² + S²ᵐⁱⁿ)``, with the squared shear ``S²`` and its floor
+``S²ᵐⁱⁿ = 10⁻¹⁰ \, \mathrm{s⁻²}`` of the closure's `shear`, [`GridMeanShear`](@ref). The floor keeps ``Ri``
+finite and continuous where the shear vanishes, as in uniform or absent wind: there ``N² / S²`` would jump
 between the stable and unstable limits with the sign of a rounding-level ``N²``. With the floor the
 functions pass from neutral to their limits over ``|N²| ∼ Ri^± S²ᵐⁱⁿ``, and where ``S² ≫ S²ᵐⁱⁿ``
 ``Ri`` differs from ``N² / S²`` by the relative amount ``S²ᵐⁱⁿ / S²`` at most.
@@ -114,8 +124,9 @@ Its calibrated coefficients (rounded) are
 | TKE | 312 | 0.0735 | 16.4 |
 | dissipation | 2.59 | 0.0554 | 0.0507 |
 
-with ``Ri⁻ ≈ 6.56`` and ``Ri⁺ ≈ 15.1``. The wall coefficient follows from
-``ℂˢ = 0.4 (ℂᴰ⁰ / ℂᵘ⁰³)^{1/4}``. The coefficients, with ``ℂⁱ``, are calibrated to the
+with ``Ri⁻ ≈ 6.56`` and ``Ri⁺ ≈ 15.1``. The wall coefficient of the default mixing length is
+``ℂˢ = 0.4 (ℂᴰ⁰ / ℂᵘ⁰³)^{1/4} ≈ 0.788``, [`neutral_wall_length_coefficient`](@ref) of these stability functions.
+The coefficients, with ``ℂⁱ``, are calibrated to the
 [Shen et al. (2022)](@cite Shen2022) LES library of low clouds using stochastic gradient descent.
 
 [`ConstantStabilityFunctions`](@ref) give ``Pr = ℂᵘ / ℂᶜ``, a log layer with
@@ -130,7 +141,7 @@ number ``Ri^\dagger = ℂᵘ / (ℂᶜ + ℂᴰ)``. Their defaults, ``ℂᵘ = 0
 The diffusivities are computed at the cell interfaces where the fluxes live, from the stored mixing
 length and ``\sqrt{e}`` reconstructed from the cell centers and floored at `minimum_tke`.
 The numerics of the TKE equation follow CATKE. The sinks — dissipation and the negative part of the buoyancy flux, as the rate
-``-Lᵉ = Sᴰ \sqrt{e} / ℓ + |B⁻| / \max(e, eᵐⁱⁿ)`` with ``eᵐⁱⁿ`` the `minimum_tke` (so that the buoyancy
+``-Lᵉ = 𝕊ᴰ \sqrt{e} / ℓ + |B⁻| / \max(e, eᵐⁱⁿ)`` with ``eᵐⁱⁿ`` the `minimum_tke` (so that the buoyancy
 sink is continuous at ``e = eᵐⁱⁿ`` and falls linearly with ``e`` below it), and the damping of ``e``
 that advection drives negative, at the rate ``1/τ`` — enter the vertically implicit tridiagonal solve of every time-step stage together
 with the vertical diffusion of ``e``, so that ``e`` stays positive for any time step. The sources —
