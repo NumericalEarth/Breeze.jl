@@ -208,6 +208,7 @@ include("formulation_interface.jl")
 ##### AtmosphereModel core
 #####
 
+include("tendency_kernels.jl")
 include("atmosphere_model.jl")
 
 #####
@@ -222,11 +223,13 @@ include("approximate_radiation_updates.jl")
 include("dynamics_kernel_functions.jl")
 include("implicit_vertical_advection.jl")
 include("density_weighted_implicit_diffusion.jl")
+include("yin_yang_velocity_halos.jl")
 include("multi_region_atmosphere_model.jl")
 include("owned_integrals.jl")
 include("cell_advection_timescale.jl")
 include("negative_moisture_correction.jl")
 include("update_atmosphere_model_state.jl")
+include("clock_dependence.jl")
 include("checkpointing.jl")
 include("compute_hydrostatic_pressure.jl")
 

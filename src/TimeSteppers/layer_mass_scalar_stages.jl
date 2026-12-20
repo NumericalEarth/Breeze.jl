@@ -33,27 +33,79 @@ end
     @inbounds G[i, j, k] = layer_mass_tendency(i, j, k, grid, G[i, j, k])
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
+# The same conversions of every field of a tuple, in one kernel
+@inline convert_to_layer_masses_at!(i, j, k, grid, ::Tuple{}) = nothing
 
-On a [`PressureLevelGrid`](@ref Breeze.PressureLevelDiscretization.PressureLevelGrid), store
-the scalars `names` of the initial state `U⁰` of a time step as their masses per unit area,
-`M = (Δp / g) ρc / ρ`, at the surface pressure and density of the start of the step. Nothing on
-any other grid.
-"""
-store_initial_layer_masses!(grid, U⁰, names) = nothing
+@inline function convert_to_layer_masses_at!(i, j, k, grid, ρc::Tuple)
+    c = first(ρc)
+    @inbounds c[i, j, k] = scalar_layer_mass(i, j, k, grid, c)
+    return convert_to_layer_masses_at!(i, j, k, grid, Base.tail(ρc))
+end
 
-function store_initial_layer_masses!(grid::PressureLevelGrid, U⁰, names)
-    store_previous_surface_pressure!(grid)
+@inline convert_tendencies_to_layer_mass_at!(i, j, k, grid, ::Tuple{}) = nothing
+
+@inline function convert_tendencies_to_layer_mass_at!(i, j, k, grid, G::Tuple)
+    Gᶜ = first(G)
+    @inbounds Gᶜ[i, j, k] = layer_mass_tendency(i, j, k, grid, Gᶜ[i, j, k])
+    return convert_tendencies_to_layer_mass_at!(i, j, k, grid, Base.tail(G))
+end
+
+@kernel function _convert_to_layer_masses!(ρc, grid)
+    i, j, k = @index(Global, NTuple)
+    convert_to_layer_masses_at!(i, j, k, grid, ρc)
+end
+
+@kernel function _convert_tendencies_to_layer_mass!(G, grid)
+    i, j, k = @index(Global, NTuple)
+    convert_tendencies_to_layer_mass_at!(i, j, k, grid, G)
+end
+
+# One launch per field, or one for all of them (see `Breeze.AtmosphereModels.FusedTracerKernels`)
+function launch_layer_mass_conversion!(::SeparateTracerKernels, grid, U⁰, names)
     for name in names
         launch!(grid.architecture, grid, :xyz, _convert_to_layer_mass!, U⁰[name], grid)
     end
     return nothing
 end
 
+function launch_layer_mass_conversion!(::FusedTracerKernels, grid, U⁰, names)
+    isempty(names) && return nothing
+    launch!(grid.architecture, grid, :xyz, _convert_to_layer_masses!, map(name -> U⁰[name], names), grid)
+    return nothing
+end
+
+function launch_layer_mass_tendency_conversion!(::SeparateTracerKernels, grid, G, names)
+    for name in names
+        launch!(grid.architecture, grid, :xyz, _convert_tendency_to_layer_mass!, G[name], grid)
+    end
+    return nothing
+end
+
+function launch_layer_mass_tendency_conversion!(::FusedTracerKernels, grid, G, names)
+    isempty(names) && return nothing
+    launch!(grid.architecture, grid, :xyz, _convert_tendencies_to_layer_mass!, map(name -> G[name], names), grid)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+On a [`PressureLevelGrid`](@ref Breeze.PressureLevelDiscretization.PressureLevelGrid), store
+the scalars `names` of the initial state `U⁰` of a time step as their masses per unit area,
+`M = (Δp / g) ρc / ρ`, at the surface pressure and density of the start of the step, with one
+kernel per scalar or one for all of them, as `kernels` chooses. Nothing on any other grid.
+"""
+store_initial_layer_masses!(kernels, grid, U⁰, names) = nothing
+
+function store_initial_layer_masses!(kernels, grid::PressureLevelGrid, U⁰, names)
+    store_previous_surface_pressure!(grid)
+    launch_layer_mass_conversion!(kernels, grid, U⁰, names)
+    return nothing
+end
+
 # On a multi-region grid, region by region: every region has its own surface pressure and density
-function store_initial_layer_masses!(grid::MultiRegionPressureLevelGrid, U⁰, names)
-    @apply_regionally store_initial_layer_masses!(grid, U⁰, names)
+function store_initial_layer_masses!(kernels, grid::MultiRegionPressureLevelGrid, U⁰, names)
+    @apply_regionally store_initial_layer_masses!(kernels, grid, U⁰, names)
     return nothing
 end
 
@@ -62,20 +114,18 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Convert the tendencies per unit volume `G` of the fields `names` to the units of the stages, `Δz⁻ G`
 with the depth of the cell at the start of the stage, on a
-[`PressureLevelGrid`](@ref Breeze.PressureLevelDiscretization.PressureLevelGrid). Nothing on any
-other grid.
+[`PressureLevelGrid`](@ref Breeze.PressureLevelDiscretization.PressureLevelGrid), with one kernel
+per field or one for all of them, as `kernels` chooses. Nothing on any other grid.
 """
-convert_tendencies_to_layer_mass!(grid, G, names) = nothing
+convert_tendencies_to_layer_mass!(kernels, grid, G, names) = nothing
 
-function convert_tendencies_to_layer_mass!(grid::PressureLevelGrid, G, names)
-    for name in names
-        launch!(grid.architecture, grid, :xyz, _convert_tendency_to_layer_mass!, G[name], grid)
-    end
+function convert_tendencies_to_layer_mass!(kernels, grid::PressureLevelGrid, G, names)
+    launch_layer_mass_tendency_conversion!(kernels, grid, G, names)
     return nothing
 end
 
-function convert_tendencies_to_layer_mass!(grid::MultiRegionPressureLevelGrid, G, names)
-    @apply_regionally convert_tendencies_to_layer_mass!(grid, G, names)
+function convert_tendencies_to_layer_mass!(kernels, grid::MultiRegionPressureLevelGrid, G, names)
+    @apply_regionally convert_tendencies_to_layer_mass!(kernels, grid, G, names)
     return nothing
 end
 

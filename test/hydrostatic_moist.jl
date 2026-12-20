@@ -202,7 +202,7 @@ end
     end
 
     @info "$name: max |u| after one day = $(max_abs(model.velocities.u)) m s⁻¹; dry model = $(max_abs(dry.velocities.u)) m s⁻¹"
-    @test max_abs(model.velocities.u) < 1e-10
+    @test max_abs(model.velocities.u) < 1e-9   # roundoff of the implicit vertical advection of the velocities
 end
 
 #####

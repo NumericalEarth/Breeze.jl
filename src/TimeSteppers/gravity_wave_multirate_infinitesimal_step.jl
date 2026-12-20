@@ -2,13 +2,15 @@ using Oceananigans: TendencyCallsite
 using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, GravityWaveSubstepper,
                                    VerletSubsteps, gravity_wave_prognostic_names,
                                    freeze_gravity_wave_linearization!, subtract_fast_tendencies!,
-                                   gravity_wave_substep_loop!, stage_substeps, maximum_gravity_wave_speed,
+                                   gravity_wave_substep_loop!, stage_substep_counts!,
                                    compute_integrated_vertical_velocity!, add_perturbation_transport!,
                                    gravity_wave_seam_budgets, correct_completed_stage!,
-                                   convex_stage_seam_budgets, record_stage_seam_budgets!,
-                                   compute_stage_transport_velocities!, advance_scalar_with_stage_transport!,
-                                   complete_scalar_stage_transport!,
-                                   withhold_scalar_transport!
+                                   convex_stage_seam_budgets, record_stage_seam_budgets!, stage_flux_divergences,
+                                   compute_stage_transport_velocities!, advance_scalars_with_stage_transport!,
+                                   complete_scalar_stage_transports!,
+                                   withhold_scalar_transport!,
+                                   advance_dynamics_with_implicit_vertical_advection!,
+                                   remove_time_step_fallout!, validate_time_step_state
 
 #####
 ##### How a stage advances the prognostic scalars that the substeps do not
@@ -95,6 +97,38 @@ function multirate_infinitesimal_step_tableau(::Val{:MIS3C}, FT)
     return MultirateInfinitesimalStepTableau(FT, α, β, γ)
 end
 
+# A recorded time step: the work of the device, and whether its stages marked the surface
+# precipitation flux as that of the new iteration (they do when a removal of water zeroes it)
+struct RecordedTimeStep{W}
+    work :: W
+    marks_surface_precipitation :: Bool
+end
+
+# A recorded substep loop of a stage: the work of the device
+struct RecordedSubstepLoop{W}
+    work :: W
+end
+
+# What `capture_time_step!` has recorded for a model and what it found on the way (see
+# `captured_time_steps.jl`). The recordings belong to a device backend, whose types are not known
+# here, so they are wrapped; the keys are tuples (see `time_step_key`).
+mutable struct CapturedTimeSteps
+    time_steps :: Dict{Tuple, RecordedTimeStep}         # key of a time step => its recording
+    substep_loops :: Dict{Tuple, RecordedSubstepLoop}   # (:substeps, Nτ, Δτ) => recording of the substep loop of a stage
+    probed :: Set{Tuple}                                # keys that took an eager turn without allocating on the device
+    failures :: Dict{Tuple, String}                     # keys that could not be recorded, and why
+    obstacles :: Vector{String}                         # why the model cannot be recorded with the last callbacks
+    obstacle_sets :: Dict{Tuple{Vector{UInt}, Bool, Bool}, Vector{String}} # (callback objectids, allow_stale_clock, allow_callbacks) => obstacles
+    inputs_fingerprint :: UInt                          # objectid of the forcings and boundary conditions of the recordings
+    eager_steps :: Int                                  # time steps taken eagerly through `capture_time_step!`
+    captures :: Int                                     # recordings made
+    replays :: Int                                      # time steps or substep loops that the device repeated
+end
+
+CapturedTimeSteps() = CapturedTimeSteps(Dict{Tuple, RecordedTimeStep}(), Dict{Tuple, RecordedSubstepLoop}(),
+                                        Set{Tuple}(), Dict{Tuple, String}(), String[],
+                                        Dict{Tuple{Vector{UInt}, Bool, Bool}, Vector{String}}(), UInt(0), 0, 0, 0)
+
 """
 $(TYPEDEF)
 
@@ -137,6 +171,8 @@ Fields
   and two increments are stored; otherwise one of each per stage.
 - `scalar_stages`: how the stages advance the other scalars, [`RecombinedScalarStages`](@ref) or
   [`ConvexScalarStages`](@ref).
+- `captured`: the time steps recorded for the device to repeat, by `capture_time_step!`; empty
+  otherwise.
 """
 struct GravityWaveMultirateInfinitesimalStep{TB, U0, TG, SS, DY, TI, GS, SL, SC} <: AbstractTimeStepper
     tableau :: TB
@@ -148,6 +184,7 @@ struct GravityWaveMultirateInfinitesimalStep{TB, U0, TG, SS, DY, TI, GS, SL, SC}
     substepper :: GS
     storage :: SL
     scalar_stages :: SC
+    captured :: CapturedTimeSteps
 end
 
 @regional GravityWaveMultirateInfinitesimalStep
@@ -275,7 +312,8 @@ function GravityWaveMultirateInfinitesimalStep(grid, prognostic_fields;
     scalar_stages = moist && convex_scalar_stages(tableau) ? ConvexScalarStages() : RecombinedScalarStages()
 
     return GravityWaveMultirateInfinitesimalStep(tableau, U⁰, Gⁿ, slow_tendencies, stage_increments,
-                                                 implicit_solver, substepper, storage, scalar_stages)
+                                                 implicit_solver, substepper, storage, scalar_stages,
+                                                 CapturedTimeSteps())
 end
 
 const ConvexGravityWaveMultirateInfinitesimalStep =
@@ -284,6 +322,10 @@ const ConvexGravityWaveMultirateInfinitesimalStep =
 # The stages transport the scalars: their tendencies keep the forcing alone
 HydrostaticEquations.leave_scalar_transport_to_stages!(timestepper::ConvexGravityWaveMultirateInfinitesimalStep, model) =
     withhold_scalar_transport!(model, keys(timestepper.substepper.specific_scalars))
+
+# ... so the build of those tendencies in `update_state!` is dead work
+AtmosphereModels.withheld_scalar_names(timestepper::ConvexGravityWaveMultirateInfinitesimalStep, model) =
+    keys(timestepper.substepper.specific_scalars)
 
 # The registers of the stages. With `TwoRegisterStorage` (diagonal `β`, `α` and `γ` on the first
 # subdiagonal) stage `i` reads only its own slow tendency and the increment of stage `i - 1`, so one
@@ -382,6 +424,10 @@ HydrostaticEquations.moist_seam_correction(::ConvexGravityWaveMultirateInfinites
 
 const GravityWaveMultirateModel = AtmosphereModel{<:HydrostaticDynamics, <:Any, <:Any, <:GravityWaveMultirateInfinitesimalStep}
 
+# The interval between two readings of the wave speed that set the substep counts of the model
+HydrostaticEquations.substep_refresh_interval!(model::GravityWaveMultirateModel, interval::Integer) =
+    HydrostaticEquations.substep_refresh_interval!(model.timestepper.substepper, interval)
+
 Base.summary(::GravityWaveMultirateInfinitesimalStep) = "GravityWaveMultirateInfinitesimalStep"
 
 function Base.show(io::IO, timestepper::GravityWaveMultirateInfinitesimalStep)
@@ -408,6 +454,27 @@ end
 @kernel function _set_sum!(a, b, c)
     i, j, k = @index(Global, NTuple)
     @inbounds a[i, j, k] = b[i, j, k] + c[i, j, k]
+end
+
+# a₁ += c b₁ and a₂ += c b₂
+@kernel function _add_scaled_pair!(a₁, b₁, a₂, b₂, c)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        a₁[i, j, k] += c * b₁[i, j, k]
+        a₂[i, j, k] += c * b₂[i, j, k]
+    end
+end
+
+# The state of the velocities and of the potential temperature density at the end of a stage, from
+# their increments: `_set_sum!` for the velocities and `_set_from_layer_mass_increment!` for the
+# potential temperature density (`set_substepped_scalar_sum!`; the same sum off a pressure-level grid)
+@kernel function _set_velocity_and_substepped_scalar_sums!(u, v, ρθ, grid, u⁰, v⁰, ρθ⁰, δu, δv, δρθ)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        u[i, j, k] = u⁰[i, j, k] + δu[i, j, k]
+        v[i, j, k] = v⁰[i, j, k] + δv[i, j, k]
+        ρθ[i, j, k] = scalar_density_from_layer_mass(i, j, k, grid, ρθ⁰[i, j, k] + layer_mass_tendency(i, j, k, grid, δρθ[i, j, k]))
+    end
 end
 
 # a = Σₙ cₙ bₙ, summed from zero in the order of the terms
@@ -496,7 +563,7 @@ function store_slow_tendencies!(timestepper::GravityWaveMultirateInfinitesimalSt
     # in the units of the stages, the mass per unit area (see `layer_mass_scalar_stages.jl`), at the
     # depth of the start of this stage: pˢ⁻ ← pˢ first (`initialize_stage!` repeats it)
     store_previous_surface_pressure!(model.grid)
-    convert_tendencies_to_layer_mass!(model.grid, S, keys(timestepper.substepper.specific_scalars))
+    convert_tendencies_to_layer_mass!(model.tendency_kernels, model.grid, S, keys(timestepper.substepper.specific_scalars))
     i > 1 && subtract_fast_scalar_transport!(model.grid, timestepper.scalar_stages, timestepper, model, i)
 
     return nothing
@@ -535,9 +602,10 @@ corrects_integrated_velocity(::PressureLevelGrid, ::RecombinedScalarStages) = fa
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Set the perturbations from which the substeps of stage `i` start, ``Σ_j α_{ij} ΔY_j``, and the
-forcing they hold constant, ``[Σ_j γ_{ij} ΔY_j / Δt + Σ_j β_{ij} S_j] / d_i``.
+forcing they hold constant, ``[Σ_j γ_{ij} ΔY_j / Δt + Σ_j β_{ij} S_j] / d_i``, with one kernel per
+variable or one for the variables that share their extent, as `kernels` chooses.
 """
-function initialize_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, i, Δt)
+function initialize_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, i, Δt, kernels=SeparateTracerKernels())
     (; α, β, γ, d) = timestepper.tableau
     substepper = timestepper.substepper
     storage = timestepper.storage
@@ -551,20 +619,48 @@ function initialize_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, i
     forcing_weights = vcat([γ[i, j] / (d[i] * Δt) for j in increment_stages(storage, i)],
                            [β[i, j] / d[i] for j in tendency_stages(storage, i)])
 
-    # The perturbation and the forcing of each variable in one kernel, term by term in this order
-    for name in gravity_wave_prognostic_names
-        U′ = substepper.perturbations[name]
-        F = substepper.forcing[name]
-        ΔY = [ΔYⱼ[name] for ΔYⱼ in increments]
-        S = [Sⱼ[name] for Sⱼ in tendencies]
-        set_linear_combinations!((U′, F), (increment_weights, forcing_weights), (ΔY, vcat(ΔY, S)))
-    end
+    set_stage_perturbations_and_forcing!(kernels, substepper, increments, tendencies, increment_weights, forcing_weights)
 
     fill_halo_regions!((substepper.perturbations.u, substepper.perturbations.v))
 
     for ∫u′ in substepper.integrated_velocities
         fill!(∫u′, 0)
     end
+
+    return nothing
+end
+
+# The targets, the coefficients and the fields of the linear combinations that set the perturbation
+# and the forcing of the variable `name`, term by term in this order
+function stage_linear_combinations(substepper, name, increments, tendencies, increment_weights, forcing_weights)
+    U′ = substepper.perturbations[name]
+    F = substepper.forcing[name]
+    ΔY = [ΔYⱼ[name] for ΔYⱼ in increments]
+    S = [Sⱼ[name] for Sⱼ in tendencies]
+    return (U′, F), (increment_weights, forcing_weights), (ΔY, vcat(ΔY, S))
+end
+
+# The perturbation and the forcing of each variable in one kernel
+function set_stage_perturbations_and_forcing!(::SeparateTracerKernels, substepper, increments, tendencies,
+                                              increment_weights, forcing_weights)
+    for name in gravity_wave_prognostic_names
+        set_linear_combinations!(stage_linear_combinations(substepper, name, increments, tendencies,
+                                                           increment_weights, forcing_weights)...)
+    end
+    return nothing
+end
+
+# The surface pressure has one level and a kernel of its own; the velocities and the potential
+# temperature density, which are set over the same points, share one
+function set_stage_perturbations_and_forcing!(::FusedTracerKernels, substepper, increments, tendencies,
+                                              increment_weights, forcing_weights)
+    combinations(name) = stage_linear_combinations(substepper, name, increments, tendencies, increment_weights, forcing_weights)
+    set_linear_combinations!(combinations(:pˢ)...)
+
+    volume_names = filter(name -> name !== :pˢ, gravity_wave_prognostic_names)
+    volume_combinations = map(combinations, volume_names)
+    together(n) = Tuple(Iterators.flatten(map(combination -> combination[n], volume_combinations)))
+    set_linear_combinations!(together(1), together(2), together(3))
 
     return nothing
 end
@@ -588,22 +684,26 @@ function complete_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, mod
     U⁰ = timestepper.U⁰
     prognostic = prognostic_fields(model)
 
+    kernels = model.tendency_kernels
+
     ∫𝐮′ = substepper.integrated_velocities
     for j in tendency_stages(storage, i)
         j > 1 && corrects_integrated_velocity(model.grid, timestepper.scalar_stages) || continue
         ΔYⱼ₋₁ = stage_increment(timestepper, j - 1)
-        add_scaled!(∫𝐮′.u, ΔYⱼ₋₁.u, - Δt * β[i, j])
-        add_scaled!(∫𝐮′.v, ΔYⱼ₋₁.v, - Δt * β[i, j])
+        add_scaled_velocities!(kernels, ∫𝐮′, ΔYⱼ₋₁, - Δt * β[i, j])
     end
 
     complete_scalar_stage!(timestepper.scalar_stages, timestepper, model, i, Δt, callbacks)
 
-    # The surface pressure first: on a pressure-level grid the densities of the scalars are those
-    # of their masses at the surface pressure of the end of the stage
+    # The implicit part of the vertical advection of the variables that the substeps advanced, in their
+    # increments, while `model` still holds the state the stage started from
+    complete_implicit_vertical_advection!(timestepper.scalar_stages, timestepper, model, i, Δt)
+
     for name in gravity_wave_prognostic_names
         copy_parent!(ΔYᵢ[name], substepper.perturbations[name])
-        set_gravity_wave_prognostic_sum!(Val(name), prognostic[name], U⁰[name], ΔYᵢ[name])
     end
+
+    set_gravity_wave_prognostic_sums!(kernels, prognostic, U⁰, ΔYᵢ)
 
     set_completed_scalars!(timestepper.scalar_stages, timestepper, model, i)
 
@@ -668,6 +768,42 @@ end
 set_gravity_wave_prognostic_sum!(name, u, U⁰, ΔY) = set_sum!(u, U⁰, ΔY)
 set_gravity_wave_prognostic_sum!(::Val{:ρθ}, ρθ, U⁰, ΔY) = set_substepped_scalar_sum!(ρθ, U⁰, ΔY)
 
+# The variables that the substeps advanced, from their increments `ΔY`. The surface pressure first: on
+# a pressure-level grid the densities of the scalars are those of their masses at the surface
+# pressure of the end of the stage
+function set_gravity_wave_prognostic_sums!(::SeparateTracerKernels, prognostic, U⁰, ΔY)
+    for name in gravity_wave_prognostic_names
+        set_gravity_wave_prognostic_sum!(Val(name), prognostic[name], U⁰[name], ΔY[name])
+    end
+    return nothing
+end
+
+function set_gravity_wave_prognostic_sums!(::FusedTracerKernels, prognostic, U⁰, ΔY)
+    set_sum!(prognostic.pˢ, U⁰.pˢ, ΔY.pˢ)
+
+    grid = prognostic.u.grid
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _set_velocity_and_substepped_scalar_sums!,
+                              prognostic.u, prognostic.v, prognostic.ρθ, grid,
+                              U⁰.u, U⁰.v, U⁰.ρθ, ΔY.u, ΔY.v, ΔY.ρθ)
+
+    return nothing
+end
+
+# a.u += c b.u and a.v += c b.v, skipped for a vanishing coefficient
+function add_scaled_velocities!(::SeparateTracerKernels, a, b, c)
+    add_scaled!(a.u, b.u, c)
+    add_scaled!(a.v, b.v, c)
+    return nothing
+end
+
+function add_scaled_velocities!(::FusedTracerKernels, a, b, c)
+    iszero(c) && return nothing
+    grid = a.u.grid
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _add_scaled_pair!,
+                              a.u, b.u, a.v, b.v, convert(eltype(grid), c))
+    return nothing
+end
+
 # The scalars that `complete_scalar_stage!` advanced, set once the surface pressure of the stage is
 # complete: from the increment of the stage, or from the state the convex stage left in the
 # storage of that increment
@@ -681,10 +817,8 @@ function set_completed_scalars!(::RecombinedScalarStages, timestepper, model, i)
 end
 
 function set_completed_scalars!(::ConvexScalarStages, timestepper, model, i)
-    prognostic = prognostic_fields(model)
-    for name in keys(timestepper.substepper.specific_scalars)
-        complete_scalar_stage_transport!(prognostic[name], stage_increment(timestepper, i)[name])
-    end
+    names = keys(timestepper.substepper.specific_scalars)
+    complete_scalar_stage_transports!(model.tendency_kernels, prognostic_fields(model), stage_increment(timestepper, i), names)
     return nothing
 end
 
@@ -736,15 +870,37 @@ function complete_scalar_stage!(::ConvexScalarStages, timestepper, model, i, Δt
 
     compute_stage_transport_velocities!(substepper, model, Δtˢ)
 
-    # The seam budgets of the stage, before it changes the scalars
+    # A conservation fixer takes the seam budgets of the stage from the flux divergences that the stage applies
+    divergences = nothing
+    for callback in callbacks
+        callback.callsite isa TendencyCallsite || continue
+        isnothing(divergences) && (divergences = stage_flux_divergences(callback.func))
+    end
+
+    advance_scalars_with_stage_transport!(model.tendency_kernels, prognostic, U⁰, scratch, N, model, substepper,
+                                          keys(substepper.specific_scalars), weight, Δtˢ, Δtᵉ, divergences)
+
+    # The seam budgets of the stage, before the state of the stage is completed
     for callback in callbacks
         callback.callsite isa TendencyCallsite && record_stage_seam_budgets!(callback.func, model, Δtˢ)
     end
 
-    for name in keys(substepper.specific_scalars)
-        advance_scalar_with_stage_transport!(prognostic[name], U⁰[name], scratch[name], N[name],
-                                             model, substepper, name, weight, Δtˢ, Δtᵉ)
-    end
+    return nothing
+end
+
+# The stages of the variables that the substeps advance have the convex form of the scalar stages when the
+# tableau has `convex_scalar_stages`: the part of their vertical advection that an adaptive implicit
+# vertical discretization leaves to an implicit solve is applied to the forward Euler step that the stage
+# holds (`implicit_stage_vertical_advection.jl`), with the stage velocities of `complete_scalar_stage!`.
+# The recombined stages have no such step: their vertical advection stays explicit.
+complete_implicit_vertical_advection!(scalar_stages, timestepper, model, i, Δt) = nothing
+
+function complete_implicit_vertical_advection!(::ConvexScalarStages, timestepper, model, i, Δt)
+    (; α, β, γ) = timestepper.tableau
+    weight = i == 1 ? one(eltype(β)) : α[i, i-1] + γ[i, i-1]
+    Δtᵉ = β[i, i] * Δt / weight
+
+    advance_dynamics_with_implicit_vertical_advection!(timestepper.substepper, model, timestepper.U⁰, weight, Δtᵉ)
 
     return nothing
 end
@@ -766,19 +922,84 @@ end
 ##### Time stepping
 #####
 
+# A time step is taken in three parts, so that the part that gives the device its work reads nothing
+# from it and waits for nothing:
+#
+# 1. `prepare_time_step!`, on the host: the preparation of a first time step and the substep
+#    counts of the stages, which read the wave speed from the device when it is due.
+# 2. `time_step_stages!`: all the work of the device, in the order of the stages. The host ticks
+#    the clock between the stages, because the kernels of a stage take the stage and the time of
+#    the clock when they are launched, and sets the flags of the parts it visits; it reads
+#    nothing back. Given the same time step, substep counts and callbacks it gives the device the
+#    same sequence of kernels with the same arguments at every time step, but for the time and the
+#    iteration of the clock: a sequence that can be recorded once and repeated
+#    (`capture_time_step!`).
+# 3. `complete_time_step!`, on the host: the check of the state, at its interval
+#    (`state_validation_interval!`), which copies a number from the device.
+#
+# Work that depends on the host inside `update_state!` (a `FieldTimeSeries` to advance, a radiation
+# schedule, callbacks) runs where `update_state!` calls it, inside the second part: a model that has
+# any is stepped as before, and is refused by `capture_time_step!`.
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Step forward `model` one time step `Δt` with a multirate infinitesimal step method and
-substepped gravity waves.
-
-The gravity-wave system is linearized about the state at the start of the step, and the number
-of substeps of each stage follows from the speed of the fastest gravity wave of that state.
+Prepare `model` for a time step `Δt` on the host, and return the number of substeps of each of its
+stages (see `Breeze.HydrostaticEquations.stage_substep_counts!`). The first time step of a model is
+prepared here; the wave speed is read from the device when the substep counts are due.
 """
-function OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, Δt; callbacks=[])
-
+function prepare_time_step!(model::GravityWaveMultirateModel, Δt, callbacks=[])
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
+    timestepper = model.timestepper
+
+    # The substeps of every stage, from the wave speed of the state at the start of the step when
+    # it is due to be read: the only reading of the device that the stages depend on
+    return stage_substep_counts!(timestepper.substepper, model, timestepper.tableau.d, Δt)
+end
+
+# Tick `clock` at the end of stage `i` of a time step `Δt` that ends at `tⁿ⁺¹`: to the time of the
+# next stage, or to the end of the time step after the last one, which is adjusted to reduce the
+# accumulation of floating point error in the time
+function tick_stage_clock!(clock, tableau, i, Δt, tⁿ⁺¹)
+    if i < number_of_stages(tableau)
+        cⁱ⁻¹ = i == 1 ? zero(eltype(tableau.c)) : tableau.c[i-1]
+        tick_stage!(clock, (tableau.c[i] - cⁱ⁻¹) * Δt)
+    else
+        corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, clock.time)
+        tick_stage!(clock, corrected_Δt, Δt)
+    end
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Tick `clock` through the stages of `tableau` over a time step `Δt`, as
+`time_step_stages!` does, without any of their work: for a time step whose work the device
+repeats from a recording.
+"""
+function tick_time_step_clock!(clock, tableau, Δt)
+    tⁿ⁺¹ = clock.time + Δt
+    for i in 1:number_of_stages(tableau)
+        tick_stage_clock!(clock, tableau, i, Δt, tⁿ⁺¹)
+    end
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Take the stages of a time step `Δt` of `model`, with `substep_counts[i]` substeps in stage `i`, and
+end it as `time_step!` does, but for the check of the state: everything that the time step gives the
+device, and the ticks of the clock in between. Nothing is read from the device.
+
+`substep_loop!(substepper, model, Nτ, Δτ)` integrates the substeps of a stage; by default
+`Breeze.HydrostaticEquations.gravity_wave_substep_loop!`.
+"""
+function time_step_stages!(model::GravityWaveMultirateModel, Δt, substep_counts, callbacks=[];
+                           compute_final_tendencies = true,
+                           substep_loop!::F = gravity_wave_substep_loop!) where F
     timestepper = model.timestepper
     substepper = timestepper.substepper
     tableau = timestepper.tableau
@@ -788,41 +1009,77 @@ function OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, �
 
     store_initial_state!(model)
     freeze_gravity_wave_linearization!(substepper, model)
-    wave_speed = maximum_gravity_wave_speed(model)
 
     for i in 1:stages
         # `update_state!` built the full tendencies of the state the stage starts from
         compute_flux_bc_tendencies!(model)
         store_slow_tendencies!(timestepper, model, i)
-        initialize_stage!(timestepper, i, Δt)
+        initialize_stage!(timestepper, i, Δt, model.tendency_kernels)
 
-        Δt_stage = tableau.d[i] * Δt
-        Nτ, Δτ = stage_substeps(substepper, Δt_stage, tableau.d[i], wave_speed)
-        gravity_wave_substep_loop!(substepper, model, Nτ, Δτ)
+        Nτ = substep_counts[i]
+        Δτ = tableau.d[i] * Δt / Nτ
+        substep_loop!(substepper, model, Nτ, Δτ)
 
         complete_stage!(timestepper, model, i, Δt, callbacks)
         return_stage_seam_budgets!(timestepper, model, i, callbacks)
 
-        if i < stages
-            cⁱ⁻¹ = i == 1 ? zero(eltype(tableau.c)) : tableau.c[i-1]
-            tick_stage!(model.clock, (tableau.c[i] - cⁱ⁻¹) * Δt)
-            update_state!(model, callbacks; compute_tendencies = true)
-        end
+        tick_stage_clock!(model.clock, tableau, i, Δt, tⁿ⁺¹)
+        i < stages && update_state!(model, callbacks; compute_tendencies = true)
     end
-
-    # Adjust the final stage to reduce the accumulation of floating point error in the time
-    corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
-    tick_stage!(model.clock, corrected_Δt, Δt)
 
     implicit_dynamics_step!(model.dynamics, model, Δt)
 
-    update_state!(model, callbacks; compute_tendencies = true)
+    update_state!(model, callbacks; compute_tendencies = compute_final_tendencies)
 
     # The operator-split microphysics update, once per step on the state just refreshed, as
-    # `:SSPRungeKutta3` applies it. Nothing without microphysics.
+    # `:SSPRungeKutta3` applies it. Nothing without microphysics. The end of the time step that
+    # `end_of_microphysics_update!` makes for the other time steppers is in two parts here: what
+    # the device is given, and the check of the state, in `complete_time_step!`
     microphysics_model_update!(model.microphysics, model)
-    end_of_microphysics_update!(model.dynamics, model)
+    remove_time_step_fallout!(model.dynamics, model)
 
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+End a time step of `model` on the host: check its state when the check is due (see
+`Breeze.HydrostaticEquations.state_validation_interval!`), which reads the device.
+"""
+function complete_time_step!(model::GravityWaveMultirateModel)
+    validate_time_step_state(model.dynamics, model)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Step forward `model` one time step `Δt` with a multirate infinitesimal step method and
+substepped gravity waves.
+
+The gravity-wave system is linearized about the state at the start of the step, and the number
+of substeps of each stage follows from the speed of the fastest gravity wave of that state, or of
+the state a few time steps before it (see `Breeze.HydrostaticEquations.substep_refresh_interval!`).
+
+The step starts from the tendencies that the last `update_state!` built and ends with one that
+builds those of the next step.
+
+The time step reads the device before its stages (`prepare_time_step!`) and after them
+(`complete_time_step!`) only; the stages themselves (`time_step_stages!`) give the device
+its work and read nothing back.
+"""
+OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, Δt; callbacks=[]) =
+    gravity_wave_multirate_time_step!(model, Δt, callbacks, true)
+
+# The time step of `time_step!`. With `compute_final_tendencies = false` the `update_state!` that ends it
+# diagnoses the state without the tendencies: for a driver that changes the state between time steps and
+# calls `update_state!` itself before the next one, which would build them a second time. Internal: a
+# driver calls it as `Breeze.TimeSteppers.gravity_wave_multirate_time_step!`.
+function gravity_wave_multirate_time_step!(model::GravityWaveMultirateModel, Δt, callbacks, compute_final_tendencies)
+    substep_counts = prepare_time_step!(model, Δt, callbacks)
+    time_step_stages!(model, Δt, substep_counts, callbacks; compute_final_tendencies)
+    complete_time_step!(model)
     return nothing
 end
 

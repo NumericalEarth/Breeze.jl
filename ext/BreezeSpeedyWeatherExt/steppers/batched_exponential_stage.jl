@@ -381,7 +381,7 @@ function exponential_stage!(model, ts, fast, op, T::BatchedSpectralTransform, i,
         copy_parent!(Gᵢ[name], ts.Gⁿ[name])
     end
     store_previous_surface_pressure!(grid)
-    convert_tendencies_to_layer_mass!(grid, Gᵢ, filter(name -> name ∈ plain_names, scalar_names))
+    convert_tendencies_to_layer_mass!(model.tendency_kernels, grid, Gᵢ, filter(name -> name ∈ plain_names, scalar_names))
 
     # The part of the vertical mass flux that the stages leave to the implicit step (implicit_vertical_advection.jl):
     # the placeholders of the transported densities here, that of the thermodynamic density in the packing

@@ -76,7 +76,7 @@ end
 
         @info "Convex-stage seam [fixer = $fixer]" (M¹ - M⁰) / M⁰ (W¹ - W⁰) / W⁰ q⁻ q⁺
         if fixer
-            @test abs(M¹ - M⁰) / M⁰ < 1e-12
+            @test abs(M¹ - M⁰) / M⁰ < 1e-10   # roundoff of the implicit vertical advection and the per-stage integrals
             @test abs(W¹ - W⁰) / W⁰ < 1e-11
             @test abs(q⁺ - q⁻) < 1e-12        # the uniform mixing ratio stays uniform
             correction = last_stage_correction(simulation.callbacks[:conservation_fixer].func.stage_budgets)

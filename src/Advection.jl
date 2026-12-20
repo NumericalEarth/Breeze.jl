@@ -119,8 +119,9 @@ const AIVA = AdaptiveImplicitVerticalAdvection
 # scheme, and the scheme of its explicit part
 HydrostaticEquations.stage_vertical_implicit_cfl(advection::WENO{N, FT, WCT, <:AdaptiveVerticallyImplicitDiscretization}) where {N, FT, WCT} =
     time_discretization(advection).cfl
-HydrostaticEquations.stage_explicit_advection(advection::WENO{N, FT, WCT, <:AdaptiveVerticallyImplicitDiscretization}) where {N, FT, WCT} =
+@inline HydrostaticEquations.stage_explicit_advection(advection::WENO{N, FT, WCT, <:AdaptiveVerticallyImplicitDiscretization}) where {N, FT, WCT} =
     explicit_scheme(advection)
+@inline HydrostaticEquations.stage_explicit_advection(advection::FluxFormAdvection) = explicit_scheme(advection)
 
 @inline function OceananigansAdvection.transport_z(i, j, k, grid, advection, ρ, W::CoordinateMassFlux)
     s = explicit_mass_flux_scale(i, j, k, grid, advection, W)

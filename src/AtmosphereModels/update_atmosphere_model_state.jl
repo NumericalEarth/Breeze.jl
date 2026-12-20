@@ -46,14 +46,14 @@ update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=t
 
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; compute_tendencies)
     fix_negative_moisture!(model)  # fix negative moisture from advection
-    compute_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)
+    compute_state_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)
     @apply_regionally tracer_density_to_specific!(model) # convert tracer density to specific tracer distribution
 
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
     # Synchronous: nothing completes an asynchronous fill here, so on a `Distributed` grid the halos
     # of every prognostic that is not filled again below (the tracers) would never be received.
-    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+    fill_state_prognostic_halos!(model)
     compute_auxiliary_variables!(model; fill_momentum = false) # momentum ⊂ prognostic_fields, filled just above
     update_boundary_conditions!(prognostic_fields(model), model)
     update_radiation_fluxes!(model.radiation, model)
@@ -73,6 +73,12 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
 
     return nothing
 end
+
+# The two steps of `update_state!` that fill halos before the auxiliary variables are diagnosed: the
+# diagnosis of the total density, and the halos of the prognostic fields. A model whose diagnosis
+# fills some of those halos again, once it has changed the fields, extends these to leave them to it.
+compute_state_total_density!(model) = compute_total_density!(model)
+fill_state_prognostic_halos!(model) = fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
 
 # The advection state is refreshed in every `update_state!`, whether or not tendencies follow,
 # because the vertically-implicit solves of the next stage read it too. A model whose advection
@@ -570,6 +576,11 @@ branch is resolved at compile time.
 """
 uses_scalar_tendencies(timestepper) = true
 
+# The scalars whose tendencies the time stepper overwrites, with the forcing alone, before any
+# kernel reads them (`leave_scalar_transport_to_stages!`): `compute_scalar_tendencies!` does not
+# build those.
+withheld_scalar_names(timestepper, model) = ()
+
 # Arguments common to the thermodynamic, moisture, microphysical and tracer density tendencies,
 # given the advecting velocities (contravariant for terrain-following grids).
 # `f` maps each argument (see `ScalarTendencyArguments`).
@@ -626,8 +637,11 @@ function compute_scalar_tendencies!(model, kernel::K) where K   # K: specialise 
     moist_name = moisture_prognostic_name(model.microphysics)
     ρq_args = ScalarTendencyArguments{2, moist_name}(specific_prognostic_moisture(model), model)
 
+    # A tendency that the time stepper overwrites before anything reads it is not built
+    withheld = withheld_scalar_names(model.timestepper, model)
+
     Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
-    launch_scalar_tendency!(kernel, arch, grid, moist_name, Gρqᵛᵉ, ρq_args)
+    moist_name in withheld || launch_scalar_tendency!(kernel, arch, grid, moist_name, Gρqᵛᵉ, ρq_args)
 
     #####
     ##### Tracer density tendencies
@@ -636,7 +650,7 @@ function compute_scalar_tendencies!(model, kernel::K) where K   # K: specialise 
     # Pass specific (per-mass) fields for scalar advection: div_ρUc computes ∇·(ρ₀uq),
     # so passing density-weighted ρ₀q would double-count ρ₀.
     # Unrolled over the (heterogeneous) scalars, so the argument tuples are inferred and not boxed on the host every call.
-    launch_scalar_tendencies!(kernel, arch, grid, model, specific_scalar_fields(model), Val(3))
+    launch_scalar_tendencies!(kernel, arch, grid, model, specific_scalar_fields(model), Val(3), withheld)
 
     #####
     ##### Fused microphysics tendencies (no-op by default; schemes opt in)
@@ -648,18 +662,21 @@ function compute_scalar_tendencies!(model, kernel::K) where K   # K: specialise 
 end
 
 # The tendency of each scalar of `scalars` in order, the `i`-th (from 3: 1 and 2 are ρχ and the moisture) first.
-@inline launch_scalar_tendencies!(kernel, arch, grid, model, ::NamedTuple{()}, ::Val{i}) where i = nothing
+@inline launch_scalar_tendencies!(kernel, arch, grid, model, ::NamedTuple{()}, ::Val{i}, withheld) where i = nothing
 
 @inline function launch_scalar_tendencies!(kernel::K, arch, grid, model,
-                                           scalars::NamedTuple{names}, ::Val{i}) where {K, names, i}
+                                           scalars::NamedTuple{names}, ::Val{i}, withheld) where {K, names, i}
     name = first(names)
-    scalar_args = ScalarTendencyArguments{i, name}(scalars[name], model)
 
-    Gρc = getproperty(model.timestepper.Gⁿ, name)
-    launch_scalar_tendency!(kernel, arch, grid, name, Gρc, scalar_args)
+    # A tendency that the time stepper overwrites before anything reads it is not built
+    if !(name in withheld)
+        scalar_args = ScalarTendencyArguments{i, name}(scalars[name], model)
+        Gρc = getproperty(model.timestepper.Gⁿ, name)
+        launch_scalar_tendency!(kernel, arch, grid, name, Gρc, scalar_args)
+    end
 
     rest = NamedTuple{Base.tail(names)}(scalars)
-    return launch_scalar_tendencies!(kernel, arch, grid, model, rest, Val(i + 1))
+    return launch_scalar_tendencies!(kernel, arch, grid, model, rest, Val(i + 1), withheld)
 end
 
 # See dynamics_kernel_functions.jl

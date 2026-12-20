@@ -268,24 +268,60 @@ end
 # interpolated density of `div_ρUc`.
 @kernel function _compute_vertical_mass_flux!(ρw, w, grid, B, ρ, u, v)
     i, j = @index(Global, NTuple)
+    compute_column_vertical_mass_flux!(i, j, grid, ρw, w, B, ρ, u, v)
+end
+
+# The horizontal divergence of every layer is evaluated once, in a loop whose iterations are independent
+# of each other (its loads can all be in flight at once, four layers at a time), and parked in `ρw`, where
+# the scan up the column finds it: the scan itself then only reads one number per layer. The sum ΣD runs
+# in the order of the layers, as before, so the result is bitwise that of the unfused loop.
+@inline function compute_column_vertical_mass_flux!(i, j, grid, ρw, w, B, ρ, u, v)
     Nz = size(grid, 3)
 
-    ΣD = column_mass_flux_divergence(i, j, grid, ρ, u, v)
-
+    ΣD = zero(grid)
+    k = 1
     @inbounds begin
+        while k + 3 ≤ Nz
+            D₁ = horizontal_mass_flux_divergence(i, j, k,     grid, ρ, u, v)
+            D₂ = horizontal_mass_flux_divergence(i, j, k + 1, grid, ρ, u, v)
+            D₃ = horizontal_mass_flux_divergence(i, j, k + 2, grid, ρ, u, v)
+            D₄ = horizontal_mass_flux_divergence(i, j, k + 3, grid, ρ, u, v)
+            ρw[i, j, k + 1] = D₁
+            ρw[i, j, k + 2] = D₂
+            ρw[i, j, k + 3] = D₃
+            ρw[i, j, k + 4] = D₄
+            ΣD += D₁
+            ΣD += D₂
+            ΣD += D₃
+            ΣD += D₄
+            k += 4
+        end
+        while k ≤ Nz
+            D = horizontal_mass_flux_divergence(i, j, k, grid, ρ, u, v)
+            ρw[i, j, k + 1] = D
+            ΣD += D
+            k += 1
+        end
+
         ρw[i, j, 1] = zero(grid)
         w[i, j, 1] = zero(grid)
 
+        ρwᵏ = zero(grid)
+        Bᵏ = B[i, j, 1]
         for k in 1:Nz-1
-            ΔB = B[i, j, k] - B[i, j, k+1]
-            D = horizontal_mass_flux_divergence(i, j, k, grid, ρ, u, v)
-            ρw[i, j, k+1] = ρw[i, j, k] - D + ΔB * ΣD
-            w[i, j, k+1] = ρw[i, j, k+1] / ℑzᵃᵃᶠ(i, j, k+1, grid, ρ)
+            Bᵏ⁺¹ = B[i, j, k+1]
+            D = ρw[i, j, k+1]
+            ρwᵏ = ρwᵏ - D + (Bᵏ - Bᵏ⁺¹) * ΣD
+            ρw[i, j, k+1] = ρwᵏ
+            w[i, j, k+1] = ρwᵏ / ℑzᵃᵃᶠ(i, j, k+1, grid, ρ)
+            Bᵏ = Bᵏ⁺¹
         end
 
         ρw[i, j, Nz+1] = zero(grid)
         w[i, j, Nz+1] = zero(grid)
     end
+
+    return nothing
 end
 
 """
@@ -368,15 +404,24 @@ end
                                             tracers, thermodynamics, θᵨ_cell)
     i, j, k = @index(Global, NTuple)
     @inbounds if changed[1, 1, 1] == generation
+        rediagnose_cell_layer_density!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
+        cells[i, j, k] = cell_stamp(i, j, k, stamped, Nk, one(UInt64))
+        round_trip_tracers!(i, j, k, tracers, ρ[i, j, k])
+        AtmosphereModels.compute_cell_thermodynamic_variables!(i, j, k, grid, thermodynamics...)
+        compute_cell_density_potential_temperature!(i, j, k, θᵨ_cell)
+    end
+end
+
+# The density of cell (i, j, k) of a pressure-level grid from its hydrostatic depth, with the densities
+# carried at a fixed specific value
+@inline function rediagnose_cell_layer_density!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
+    @inbounds begin
         Δz = physical_layer_depth(i, j, k, θᵨ, Πᶠ, cᵖᵈ, g)
         ρ⁺ = grid_layer_pressure_thickness(i, j, k, grid) / (g * Δz)
         scale_densities!(i, j, k, densities, ρ⁺ / ρ[i, j, k])
         ρ[i, j, k] = ρ⁺
-        cells[i, j, k] = cell_stamp(i, j, k, stamped, Nk, one(UInt64))
-        round_trip_tracers!(i, j, k, tracers, ρ⁺)
-        AtmosphereModels.compute_cell_thermodynamic_variables!(i, j, k, grid, thermodynamics...)
-        compute_cell_density_potential_temperature!(i, j, k, θᵨ_cell)
     end
+    return nothing
 end
 
 # The arguments of `compute_cell_thermodynamic_variables!` for `model`, held as the model: their tuple
@@ -488,7 +533,7 @@ end
 # those densities, the surface pressure and the density
 function stamped_state(model, extra_densities=())
     dynamics = model.dynamics
-    densities = (hydrostatic_scalar_densities(model)..., extra_densities...)
+    densities = rediagnosed_densities(model, extra_densities)
     stamped = (densities..., dynamics.surface_pressure, dynamics.density)
     Nk = map(field -> size(field, 3), stamped)
     return densities, stamped, Nk
@@ -602,6 +647,9 @@ function restore_stamp!(stamp::DensityStamp, saved)
     iszero(saved) && fill!(parent(stamp.cells), zero(UInt64))
     return nothing
 end
+
+# The densities that `rediagnose_layer_density!` carries with the density of the grid
+rediagnosed_densities(model, extra_densities=()) = (hydrostatic_scalar_densities(model)..., extra_densities...)
 
 # The vertical fluxes of a pressure-level grid read the mass flux ρw, also in the halos (the fractions
 # of a flux limiter, the reconstructions): its halos are filled together with those of the velocity

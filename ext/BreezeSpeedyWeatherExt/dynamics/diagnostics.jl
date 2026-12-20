@@ -113,6 +113,11 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistSpec
     fill_scalar_halos!(grid, (χ, θᵨ, dynamics.geopotential, water_mass_fractions(model)...))
     fill_scalar_halos!(grid, (dynamics.vertical_mass_flux, w))
 
+    # The halos that `update_state!` leaves to the fill of the diagnosed fields on a pressure-level grid
+    # (`HydrostaticEquations.deferred_halo_fields`: the Exner function and the tracers)
+    deferred = HydrostaticEquations.deferred_halo_fields(grid, model)
+    isempty(deferred) || fill_scalar_halos!(grid, deferred, Oceananigans.Models.boundary_condition_args(model)...)
+
     compute_hydrostatic_heights!(dynamics.height_coordinate, grid, dynamics, θᵨ, constants)
 
     return nothing

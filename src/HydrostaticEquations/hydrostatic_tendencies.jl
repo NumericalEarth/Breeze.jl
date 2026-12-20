@@ -173,17 +173,24 @@ end
 # velocity reconstructed on the z-faces of the velocity cell from the side the mass flux comes
 # from, less the velocity times the divergence of that mass flux, so that a velocity that is
 # uniform in the column is not changed. This form dissipates kinetic energy.
+#
+# The whole mass flux is carried explicitly here, whatever the time discretization of the scheme
+# (`stage_explicit_advection`): the flux of an adaptive implicit vertical discretization would be scaled
+# to its explicit fraction, in the units of a velocity, while the divergence of the mass flux that is
+# subtracted is not, and nothing in these tendencies adds the implicit remainder. A convex stage of the
+# gravity-wave substepper takes the implicit fraction out afterwards and applies it implicitly
+# (`implicit_stage_vertical_advection.jl`).
 @inline x_vertical_mass_flux(i, j, k, grid, ρw) = ℑxᶠᵃᵃ(i, j, k, grid, Az_qᶜᶜᶠ, ρw)
 @inline y_vertical_mass_flux(i, j, k, grid, ρw) = ℑyᵃᶠᵃ(i, j, k, grid, Az_qᶜᶜᶠ, ρw)
 
 @inline function vertical_advection_u(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, ρ, ρw, u)
-    δz_ρwu = δzᵃᵃᶜ(i, j, k, grid, _advective_momentum_flux_Wu, scheme, ρw, u)
+    δz_ρwu = δzᵃᵃᶜ(i, j, k, grid, _advective_momentum_flux_Wu, stage_explicit_advection(scheme), ρw, u)
     δz_ρw = δzᵃᵃᶜ(i, j, k, grid, x_vertical_mass_flux, ρw)
     return @inbounds (δz_ρwu - u[i, j, k] * δz_ρw) / x_velocity_cell_mass(i, j, k, grid, ρ)
 end
 
 @inline function vertical_advection_v(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, ρ, ρw, v)
-    δz_ρwv = δzᵃᵃᶜ(i, j, k, grid, _advective_momentum_flux_Wv, scheme, ρw, v)
+    δz_ρwv = δzᵃᵃᶜ(i, j, k, grid, _advective_momentum_flux_Wv, stage_explicit_advection(scheme), ρw, v)
     δz_ρw = δzᵃᵃᶜ(i, j, k, grid, y_vertical_mass_flux, ρw)
     return @inbounds (δz_ρwv - v[i, j, k] * δz_ρw) / y_velocity_cell_mass(i, j, k, grid, ρ)
 end
@@ -244,12 +251,12 @@ Base.@propagate_inbounds Base.getindex(ρv::YMomentumDensity, i, j, k) = (ρv.ρ
 @inline x_momentum_flux_divergence(i, j, k, grid::PressureLevelGrid, advection, momentum, u) =
     ( δxᶠᵃᵃ(i, j, k, grid, _advective_momentum_flux_Uu, advection, momentum[1], u)
       + δyᵃᶜᵃ(i, j, k, grid, _advective_momentum_flux_Vu, advection, momentum[2], u)
-      + δzᵃᵃᶜ(i, j, k, grid, _advective_momentum_flux_Wu, advection, momentum[3], u))
+      + δzᵃᵃᶜ(i, j, k, grid, _advective_momentum_flux_Wu, stage_explicit_advection(advection), momentum[3], u))
 
 @inline y_momentum_flux_divergence(i, j, k, grid::PressureLevelGrid, advection, momentum, v) =
     ( δxᶜᵃᵃ(i, j, k, grid, _advective_momentum_flux_Uv, advection, momentum[1], v)
       + δyᵃᶠᵃ(i, j, k, grid, _advective_momentum_flux_Vv, advection, momentum[2], v)
-      + δzᵃᵃᶜ(i, j, k, grid, _advective_momentum_flux_Wv, advection, momentum[3], v))
+      + δzᵃᵃᶜ(i, j, k, grid, _advective_momentum_flux_Wv, stage_explicit_advection(advection), momentum[3], v))
 
 # Divergence of the mass fluxes through the faces of the cells of u and of v, in kg s⁻¹
 @inline x_mass_flux_divergence(i, j, k, grid, ρu, ρv, ρw) =

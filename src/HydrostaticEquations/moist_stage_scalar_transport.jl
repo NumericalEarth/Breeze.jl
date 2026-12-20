@@ -72,7 +72,10 @@ temperature density, which read the transport of the water, are complete; a time
 transports the scalars with the mass flux of each of its stages asks for it through
 [`leave_scalar_transport_to_stages!`](@ref).
 """
-function withhold_scalar_transport!(model::MoistHydrostaticModel, names)
+withhold_scalar_transport!(model::MoistHydrostaticModel, names) =
+    withhold_scalar_transport!(model.tendency_kernels, model, names)
+
+function withhold_scalar_transport!(::SeparateTracerKernels, model, names)
     grid = model.grid
     model_fields = Oceananigans.fields(model)
 
@@ -80,6 +83,31 @@ function withhold_scalar_transport!(model::MoistHydrostaticModel, names)
         launch!(grid.architecture, grid, :xyz, _compute_scalar_forcing!,
                 model.timestepper.Gⁿ[name], grid, model.forcing[name], model.clock, model_fields)
     end
+
+    return nothing
+end
+
+# The forcing of every scalar of a tuple, in one kernel
+@inline compute_scalar_forcings_at!(i, j, k, grid, ::Tuple{}, ::Tuple{}, clock, model_fields) = nothing
+
+@inline function compute_scalar_forcings_at!(i, j, k, grid, Gρc::Tuple, forcings::Tuple, clock, model_fields)
+    @inbounds first(Gρc)[i, j, k] = first(forcings)(i, j, k, grid, clock, model_fields)
+    return compute_scalar_forcings_at!(i, j, k, grid, Base.tail(Gρc), Base.tail(forcings), clock, model_fields)
+end
+
+@kernel function _compute_scalar_forcings!(Gρc, grid, forcings, clock, model_fields)
+    i, j, k = @index(Global, NTuple)
+    compute_scalar_forcings_at!(i, j, k, grid, Gρc, forcings, clock, model_fields)
+end
+
+function withhold_scalar_transport!(::FusedTracerKernels, model, names)
+    isempty(names) && return nothing
+    grid = model.grid
+    Gρc = map(name -> model.timestepper.Gⁿ[name], names)
+    forcings = map(name -> model.forcing[name], names)
+
+    launch!(grid.architecture, grid, :xyz, _compute_scalar_forcings!,
+            Gρc, grid, forcings, model.clock, Oceananigans.fields(model))
 
     return nothing
 end
@@ -148,11 +176,25 @@ end
 
 # In the units of the stage: per unit volume, or on a pressure-level grid the mass per unit area,
 # with `ρc⁰` and `N` already in those units and `ρc` converted here (identities on other grids)
-@kernel function _advance_scalar_with_stage_transport!(ρc⁺, grid, advection, ρ, 𝐮̂, r, ρc, ρc⁰, N, weight, Δtˢ)
+#
+# With a `divergence` field, the flux divergence that the stage applies is also left there: the conservation
+# fixer integrates it over the owned cells (`ConvexStageSeamBudgets`) instead of forming it a second time. With
+# `nothing` the kernel is the one without the fixer.
+@inline store_flux_divergence!(::Nothing, i, j, k, divergence) = nothing
+@inline store_flux_divergence!(D, i, j, k, divergence) = @inbounds D[i, j, k] = divergence
+
+@inline first_or_nothing(::Nothing) = nothing
+@inline first_or_nothing(t::Tuple) = first(t)
+@inline tail_or_nothing(::Nothing) = nothing
+@inline tail_or_nothing(t::Tuple) = Base.tail(t)
+
+@kernel function _advance_scalar_with_stage_transport!(ρc⁺, grid, advection, ρ, 𝐮̂, r, ρc, ρc⁰, N, weight, Δtˢ, D)
     i, j, k = @index(Global, NTuple)
 
     @inbounds begin
-        G = N[i, j, k] - layer_mass_flux_divergence(i, j, k, grid, advection, ρ, 𝐮̂, r)
+        divergence = layer_mass_flux_divergence(i, j, k, grid, advection, ρ, 𝐮̂, r)
+        store_flux_divergence!(D, i, j, k, divergence)
+        G = N[i, j, k] - divergence
         ρc⁺[i, j, k] = (1 - weight) * ρc⁰[i, j, k] + weight * scalar_layer_mass(i, j, k, grid, ρc) + Δtˢ * G
     end
 end
@@ -160,6 +202,40 @@ end
 @kernel function _copy_interior!(a, b)
     i, j, k = @index(Global, NTuple)
     @inbounds a[i, j, k] = b[i, j, k]
+end
+
+# The stage of every scalar of a tuple, in one kernel: each with its own scheme, mixing ratio and tendency
+@inline advance_scalars_with_stage_transport_at!(i, j, k, grid, ::Tuple{}, ::Tuple{}, ρ, 𝐮̂, ::Tuple{}, ::Tuple{}, ::Tuple{},
+                                                 ::Tuple{}, weight, Δtˢ, D) = nothing
+
+@inline function advance_scalars_with_stage_transport_at!(i, j, k, grid, ρc⁺::Tuple, advection::Tuple, ρ, 𝐮̂, r::Tuple,
+                                                          ρc::Tuple, ρc⁰::Tuple, N::Tuple, weight, Δtˢ, D)
+    @inbounds begin
+        divergence = layer_mass_flux_divergence(i, j, k, grid, first(advection), ρ, 𝐮̂, first(r))
+        store_flux_divergence!(first_or_nothing(D), i, j, k, divergence)
+        G = first(N)[i, j, k] - divergence
+        first(ρc⁺)[i, j, k] = (1 - weight) * first(ρc⁰)[i, j, k] + weight * scalar_layer_mass(i, j, k, grid, first(ρc)) + Δtˢ * G
+    end
+
+    return advance_scalars_with_stage_transport_at!(i, j, k, grid, Base.tail(ρc⁺), Base.tail(advection), ρ, 𝐮̂, Base.tail(r),
+                                                    Base.tail(ρc), Base.tail(ρc⁰), Base.tail(N), weight, Δtˢ, tail_or_nothing(D))
+end
+
+@kernel function _advance_scalars_with_stage_transport!(ρc⁺, grid, advection, ρ, 𝐮̂, r, ρc, ρc⁰, N, weight, Δtˢ, D)
+    i, j, k = @index(Global, NTuple)
+    advance_scalars_with_stage_transport_at!(i, j, k, grid, ρc⁺, advection, ρ, 𝐮̂, r, ρc, ρc⁰, N, weight, Δtˢ, D)
+end
+
+@inline copy_interiors_at!(i, j, k, ::Tuple{}, ::Tuple{}) = nothing
+
+@inline function copy_interiors_at!(i, j, k, a::Tuple, b::Tuple)
+    @inbounds first(a)[i, j, k] = first(b)[i, j, k]
+    return copy_interiors_at!(i, j, k, Base.tail(a), Base.tail(b))
+end
+
+@kernel function _copy_interiors!(a, b)
+    i, j, k = @index(Global, NTuple)
+    copy_interiors_at!(i, j, k, a, b)
 end
 
 #####
@@ -176,12 +252,13 @@ end
 ##### with R the explicit forward Euler result and μᴱ = μⁱ⁻¹ - Δtᵉ (D + δρw̃) the layer mass at its end, from the
 ##### same continuity that gives ρw̃. A uniform r stays uniform, the column content is that of R, and r is a convex
 ##### combination of R / μˣ (μˣ the mass of the explicit step) when μᴱ, μˣ > 0, at any Courant number of the
-##### implicit part. The potential temperature and the momentum are not affected (open items of the derivation).
+##### implicit part. The potential temperature and the velocities, which the substeps advance, take the same
+##### split once the substeps of the stage are over (`implicit_stage_vertical_advection.jl`).
 
 # The cfl of the adaptive implicit vertical transport of a scheme, or nothing (extended in Breeze.Advection)
 stage_vertical_implicit_cfl(advection) = nothing
 # The scheme of the explicit part (extended in Breeze.Advection)
-stage_explicit_advection(advection) = advection
+@inline stage_explicit_advection(advection) = advection
 
 # Scratch of the split, one set per grid (a region on a multi-region grid).
 # TODO: hold these in the GravityWaveSubstepper rather than in a cache keyed by grid.
@@ -240,7 +317,7 @@ end
     end
 end
 
-function launch_scalar_stage_transport!(ρc⁺, ρc, ρc⁰, N, model, substepper, name, weight, Δtˢ, Δtᵉ)
+function launch_scalar_stage_transport!(ρc⁺, ρc, ρc⁰, N, model, substepper, name, weight, Δtˢ, Δtᵉ, divergence=nothing)
     grid = model.grid
     arch = grid.architecture
     FT = eltype(grid)
@@ -255,7 +332,33 @@ function launch_scalar_stage_transport!(ρc⁺, ρc, ρc⁰, N, model, substeppe
     update_flux_limiter!(advection, grid, r, 𝐮̂, convert(FT, Δtᵉ), ρ)
 
     launch!(arch, grid, :xyz, _advance_scalar_with_stage_transport!,
-            ρc⁺, grid, advection, ρ, 𝐮̂, r, ρc, ρc⁰, N, convert(FT, weight), convert(FT, Δtˢ))
+            ρc⁺, grid, advection, ρ, 𝐮̂, r, ρc, ρc⁰, N, convert(FT, weight), convert(FT, Δtˢ), divergence)
+
+    return nothing
+end
+
+# The stages of several scalars with one kernel. The limiters of every scheme are refreshed first,
+# each for the mixing ratio of its own scalar, which the stages do not change: they leave the new
+# states in the scratch fields.
+function launch_scalars_stage_transport!(ρc⁺::Tuple, ρc::Tuple, ρc⁰::Tuple, N::Tuple, model, substepper, names, weight, Δtˢ, Δtᵉ,
+                                          divergences=nothing)
+    grid = model.grid
+    arch = grid.architecture
+    FT = eltype(grid)
+    advection = map(name -> model.advection[name], names)
+    ρ = model.dynamics.density
+    ∫𝐮′ = substepper.integrated_velocities
+    𝐮̂ = coordinate_transport_velocities(grid, ∫𝐮′.u, ∫𝐮′.v, ∫𝐮′.w, ∫𝐮′.ρw)
+    r = map(c -> LayerMassFraction(c, ρ), ρc)
+
+    # The limiters of the schemes, for the forward Euler step of the stage
+    for (scheme, rᶜ) in zip(advection, r)
+        update_bounds_preserving_limiter!(scheme, grid, rᶜ, 𝐮̂, Δtᵉ)
+        update_flux_limiter!(scheme, grid, rᶜ, 𝐮̂, convert(FT, Δtᵉ), ρ)
+    end
+
+    launch!(arch, grid, :xyz, _advance_scalars_with_stage_transport!,
+            ρc⁺, grid, advection, ρ, 𝐮̂, r, ρc, ρc⁰, N, convert(FT, weight), convert(FT, Δtˢ), divergences)
 
     return nothing
 end
@@ -264,7 +367,8 @@ launch_split_stage_mass_flux!(scratch, grid, ∫𝐮′, Δtᵉ, cfl) =
     launch!(grid.architecture, grid, :xy, _split_stage_mass_flux!, scratch.ρw, scratch.w, scratch.s, grid, ∫𝐮′.ρw, ∫𝐮′.w,
             convert(eltype(grid), Δtᵉ), convert(eltype(grid), cfl))
 
-function launch_implicit_scalar_stage_transport!(scratch, ρc⁺, ρc, ρc⁰, N, model, substepper, name, weight, Δtˢ, Δtᵉ)
+function launch_implicit_scalar_stage_transport!(scratch, ρc⁺, ρc, ρc⁰, N, model, substepper, name, weight, Δtˢ, Δtᵉ,
+                                                  divergence=nothing)
     grid = model.grid
     arch = grid.architecture
     FT = eltype(grid)
@@ -280,7 +384,7 @@ function launch_implicit_scalar_stage_transport!(scratch, ρc⁺, ρc, ρc⁰, N
     update_flux_limiter!(advection, grid, r, 𝐮̂ˢ, convert(FT, Δtᵉ), ρ)
 
     launch!(arch, grid, :xyz, _advance_scalar_with_stage_transport!,
-            ρc⁺, grid, advection, ρ, 𝐮̂ˢ, r, ρc, ρc⁰, N, convert(FT, weight), convert(FT, Δtˢ))
+            ρc⁺, grid, advection, ρ, 𝐮̂ˢ, r, ρc, ρc⁰, N, convert(FT, weight), convert(FT, Δtˢ), divergence)
 
     launch!(arch, grid, :xy, _implicit_stage_vertical_transport!, ρc⁺, scratch.γ, grid, ρc⁰, ρ,
             ∫𝐮′.u, ∫𝐮′.v, ∫𝐮′.ρw, scratch.s, convert(FT, weight), convert(FT, Δtᵉ))
@@ -304,30 +408,107 @@ scheme, whose limiters are refreshed for the forward Euler step of length `Δt�
 the stage holds. `model` must hold the state the stage started from. The new state is left in
 `scratch`, from which [`complete_scalar_stage_transport!`](@ref) sets `ρc` once the surface
 pressure of the stage is complete.
+
+With adaptive implicit vertical transport the mass flux of the stage is split first, unless
+`split_cfl` is the cfl of the scheme: the cfl for which an earlier scalar of the same stage left
+the split in the scratch of the grid. The cfl of the scheme is returned, or `nothing` for an
+explicit stage.
 """
 function advance_scalar_with_stage_transport!(ρc, ρc⁰, scratch, N, model::MoistHydrostaticModel,
-                                              substepper::GravityWaveSubstepper, name, weight, Δtˢ, Δtᵉ)
+                                              substepper::GravityWaveSubstepper, name, weight, Δtˢ, Δtᵉ,
+                                              divergence=nothing, split_cfl=nothing)
     cfl = stage_vertical_implicit_cfl(model.advection[name])
     if isnothing(cfl)
-        @apply_regionally launch_scalar_stage_transport!(scratch, ρc, ρc⁰, N, model, substepper, name, weight, Δtˢ, Δtᵉ)
+        @apply_regionally launch_scalar_stage_transport!(scratch, ρc, ρc⁰, N, model, substepper, name, weight, Δtˢ, Δtᵉ, divergence)
     else
         grid = model.grid
         has_pressure_levels(grid) ||
             throw(ArgumentError("The adaptive implicit vertical transport of the convex stages requires a PressureLevelGrid."))
         # The split of the stage mass flux, once per grid and with its halos, then the stage of the scalar
         split = stage_aiva_fields(grid)
-        ∫𝐮′ = substepper.integrated_velocities
-        @apply_regionally launch_split_stage_mass_flux!(split, grid, ∫𝐮′, Δtᵉ, cfl)
-        fill_scalar_halos!(grid, (split.w, split.ρw))
+        if cfl != split_cfl
+            ∫𝐮′ = substepper.integrated_velocities
+            @apply_regionally launch_split_stage_mass_flux!(split, grid, ∫𝐮′, Δtᵉ, cfl)
+            fill_scalar_halos!(grid, (split.w, split.ρw))
+        end
         @apply_regionally launch_implicit_scalar_stage_transport!(split, scratch, ρc, ρc⁰, N, model, substepper, name,
-                                                                  weight, Δtˢ, Δtᵉ)
+                                                                  weight, Δtˢ, Δtᵉ, divergence)
+    end
+    return cfl
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Advance the prognostic scalars `names` of `model` over a stage, each as
+[`advance_scalar_with_stage_transport!`](@ref) advances one: `ρc`, `ρc⁰`, `scratch` and `N` hold
+their fields by name. With `SeparateTracerKernels` the scalars are advanced one after the other;
+with `FusedTracerKernels` one kernel advances them all, once the limiters of their schemes are
+refreshed, when none of the schemes splits the vertical transport (adaptive implicit vertical
+advection) and no two of them share their limiters.
+"""
+function advance_scalars_with_stage_transport!(::SeparateTracerKernels, ρc, ρc⁰, scratch, N, model, substepper, names,
+                                               weight, Δtˢ, Δtᵉ, divergences=nothing)
+    # The split of the mass flux of the stage is the same for every scalar whose scheme has the same cfl:
+    # it is computed, and its halos filled, for the first of them
+    split_cfl = nothing
+    for name in names
+        cfl = advance_scalar_with_stage_transport!(ρc[name], ρc⁰[name], scratch[name], N[name], model, substepper, name,
+                                                   weight, Δtˢ, Δtᵉ, isnothing(divergences) ? nothing : divergences[name], split_cfl)
+        split_cfl = isnothing(cfl) ? split_cfl : cfl
     end
     return nothing
+end
+
+function advance_scalars_with_stage_transport!(::FusedTracerKernels, ρc, ρc⁰, scratch, N, model, substepper, names,
+                                               weight, Δtˢ, Δtᵉ, divergences=nothing)
+    isempty(names) && return nothing
+
+    fusable_stage_transport(map(name -> model.advection[name], names)) ||
+        return advance_scalars_with_stage_transport!(SeparateTracerKernels(), ρc, ρc⁰, scratch, N, model, substepper, names,
+                                                     weight, Δtˢ, Δtᵉ, divergences)
+
+    new_states = map(name -> scratch[name], names)
+    states = map(name -> ρc[name], names)
+    initial_states = map(name -> ρc⁰[name], names)
+    tendencies = map(name -> N[name], names)
+    stored = isnothing(divergences) ? nothing : map(name -> divergences[name], names)
+
+    @apply_regionally launch_scalars_stage_transport!(new_states, states, initial_states, tendencies, model, substepper, names,
+                                                      weight, Δtˢ, Δtᵉ, stored)
+
+    return nothing
+end
+
+# Whether one kernel may advance the scalars of the `schemes`: every stage is the explicit one, and
+# the limiters that a scheme holds are refreshed for one scalar only. A scheme that holds no arrays
+# has no limiters to share.
+fusable_stage_transport(schemes::Tuple) =
+    all(scheme -> isnothing(stage_vertical_implicit_cfl(scheme)), schemes) && holds_separate_limiters(schemes)
+
+holds_separate_limiters(::Tuple{}) = true
+
+function holds_separate_limiters(schemes::Tuple)
+    scheme = first(schemes)
+    others = Base.tail(schemes)
+    return (isbits(scheme) || all(other -> other !== scheme, others)) && holds_separate_limiters(others)
 end
 
 @kernel function _set_from_layer_mass!(ρc, grid, M)
     i, j, k = @index(Global, NTuple)
     @inbounds ρc[i, j, k] = scalar_density_from_layer_mass(i, j, k, grid, M[i, j, k])
+end
+
+@inline set_from_layer_masses_at!(i, j, k, grid, ::Tuple{}, ::Tuple{}) = nothing
+
+@inline function set_from_layer_masses_at!(i, j, k, grid, ρc::Tuple, M::Tuple)
+    @inbounds first(ρc)[i, j, k] = scalar_density_from_layer_mass(i, j, k, grid, first(M)[i, j, k])
+    return set_from_layer_masses_at!(i, j, k, grid, Base.tail(ρc), Base.tail(M))
+end
+
+@kernel function _set_from_layer_masses!(ρc, grid, M)
+    i, j, k = @index(Global, NTuple)
+    set_from_layer_masses_at!(i, j, k, grid, ρc, M)
 end
 
 """
@@ -345,3 +526,32 @@ end
 
 launch_scalar_from_layer_mass!(grid, ρc, scratch) = launch!(grid.architecture, grid, :xyz, _copy_interior!, ρc, scratch)
 launch_scalar_from_layer_mass!(grid::PressureLevelGrid, ρc, M) = launch!(grid.architecture, grid, :xyz, _set_from_layer_mass!, ρc, grid, M)
+
+launch_scalars_from_layer_mass!(grid, ρc::Tuple, scratch::Tuple) =
+    launch!(grid.architecture, grid, :xyz, _copy_interiors!, ρc, scratch)
+
+launch_scalars_from_layer_mass!(grid::PressureLevelGrid, ρc::Tuple, M::Tuple) =
+    launch!(grid.architecture, grid, :xyz, _set_from_layer_masses!, ρc, grid, M)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Set the prognostic scalars `names` of `ρc` from the states that the stage left in `scratch`, each as
+[`complete_scalar_stage_transport!`](@ref) sets one, with one kernel per scalar or one for all of
+them, as the first argument chooses.
+"""
+function complete_scalar_stage_transports!(::SeparateTracerKernels, ρc, scratch, names)
+    for name in names
+        complete_scalar_stage_transport!(ρc[name], scratch[name])
+    end
+    return nothing
+end
+
+function complete_scalar_stage_transports!(::FusedTracerKernels, ρc, scratch, names)
+    isempty(names) && return nothing
+    states = map(name -> ρc[name], names)
+    new_states = map(name -> scratch[name], names)
+    grid = first(states).grid
+    @apply_regionally launch_scalars_from_layer_mass!(grid, states, new_states)
+    return nothing
+end

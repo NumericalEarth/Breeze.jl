@@ -98,6 +98,20 @@ Base.summary(::VerletSubsteps) = "VerletSubsteps()"
 # The prognostic variables that the gravity-wave substeps advance
 const gravity_wave_prognostic_names = (:pˢ, :u, :v, :ρθ)
 
+# The number of substeps of every stage of a time step, kept on the host between time steps. The
+# Courant number rule reads the speed of the fastest gravity wave from the device, which waits for
+# it: the counts are those of the last time the speed was read, `refresh_interval` time steps ago
+# at most (see `stage_substep_counts!`).
+mutable struct SubstepSchedule
+    refresh_interval :: Int      # time steps between two readings of the wave speed
+    steps_since_refresh :: Int   # time steps that took the present counts
+    time_step :: Float64         # the time step the counts were computed for
+    wave_speed :: Float64        # the wave speed they were computed with
+    counts :: Vector{Int}        # substeps of each stage
+end
+
+SubstepSchedule(refresh_interval::Integer=1) = SubstepSchedule(refresh_interval, 0, NaN, NaN, Int[])
+
 struct GravityWaveSubstepper{S, N, FT, A, L, C, P, W, M, I}
     inner_solver :: S                # ForwardBackwardSubsteps or VerletSubsteps
     substeps :: N                    # substeps per time step, or nothing for the Courant number rule
@@ -111,6 +125,7 @@ struct GravityWaveSubstepper{S, N, FT, A, L, C, P, W, M, I}
     weighted_perturbations :: W      # (pˢ, θ, Φ): forward-weighted pˢ′ and θ′, and the geopotential of θ′
     mass_flux_perturbation :: M      # (ρw, w): vertical mass flux of the velocity perturbation
     integrated_velocities :: I       # (u, v, w, ρw): time integral of the velocity perturbation that moved mass
+    schedule :: SubstepSchedule      # substeps of each stage, from the last reading of the wave speed
 end
 
 @regional GravityWaveSubstepper
@@ -137,11 +152,14 @@ Keyword arguments
   temperature `θᵨ` of moist `HydrostaticDynamics`. Default: `false`.
 - `cfl`: the stage Courant number aimed at when `substeps` is `nothing`. Default: 0.7 times the
   stability bound of `inner_solver` (see [`stage_cfl_bound`](@ref)), which may not be exceeded.
+- `substep_refresh_interval`: the number of time steps that take the substep counts of one reading
+  of the wave speed (see [`substep_refresh_interval!`](@ref)). Default: 1, a reading every time step.
 """
 function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
                                substeps = nothing,
                                cfl = nothing,
-                               moist = false)
+                               moist = false,
+                               substep_refresh_interval = 1)
 
     FT = eltype(grid)
     bound = stage_cfl_bound(inner_solver)
@@ -153,6 +171,9 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
 
     (isnothing(substeps) || (substeps isa Integer && substeps ≥ 1)) ||
         throw(ArgumentError("substeps must be a positive integer or nothing, got $substeps."))
+
+    (substep_refresh_interval isa Integer && substep_refresh_interval ≥ 1) ||
+        throw(ArgumentError("substep_refresh_interval must be a positive integer, got $substep_refresh_interval."))
 
     center_field() = CenterField(grid)
     surface_field() = Field{Center, Center, Nothing}(grid)
@@ -173,8 +194,6 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
     scalar_names = filter(name -> name ∉ gravity_wave_prognostic_names, keys(prognostic_fields))
     specific_scalars = NamedTuple{scalar_names}(map(name -> center_field(), scalar_names))
 
-    # `similar` would drop the boundary conditions that hold the velocities at rest on walls
-    like(field) = Field(instantiated_location(field), grid; boundary_conditions=field.boundary_conditions)
     u, v = prognostic_fields.u, prognostic_fields.v
 
     # The fields whose halos every substep fills are the velocity perturbations and the weighted
@@ -188,7 +207,9 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
                               θ = substep_field(grid, perturbations.ρθ),
                               Φ = substep_field(grid, perturbations.ρθ))
     mass_flux_perturbation = (ρw = ZFaceField(grid), w = ZFaceField(grid))
-    integrated_velocities = (u = like(u), v = like(v), w = ZFaceField(grid), ρw = ZFaceField(grid))
+    # The integrated velocities are read by the transport at their own level only, like the perturbations
+    # they integrate (see `substep_field`); their boundary conditions hold the velocities at rest on walls
+    integrated_velocities = (u = substep_field(grid, u), v = substep_field(grid, v), w = ZFaceField(grid), ρw = ZFaceField(grid))
 
     return GravityWaveSubstepper(inner_solver,
                                  substeps,
@@ -201,8 +222,12 @@ function GravityWaveSubstepper(grid, inner_solver, prognostic_fields;
                                  forcing,
                                  weighted_perturbations,
                                  mass_flux_perturbation,
-                                 integrated_velocities)
+                                 integrated_velocities,
+                                 SubstepSchedule(substep_refresh_interval))
 end
+
+using Oceananigans.MultiRegion: YinYangGrid, yin_yang_interpolation, interpolation_table, launch_yin_yang_interpolation!,
+                                interpolate_donor
 
 # Grids on which the horizontal differences of the pressure-gradient force stay on one level. On
 # the others (a moving height coordinate, terrain-following levels) the gradient at constant
@@ -239,6 +264,28 @@ end
 #####
 ##### Substep count
 #####
+
+# The maxima of two fields, each by the reduction that `maximum` of the field makes, which are copied to the
+# host together: one transfer, and one wait for the device, where `maximum` of each field makes one.
+@kernel function _store_reduced_pair!(pair, a, b)
+    pair[1] = a[1, 1, 1]
+    pair[2] = b[1, 1, 1]
+end
+
+maxima(a, b) = (maximum(a), maximum(b))
+
+function maxima(a::Field, b::Field)
+    ra = Field(Reduction(maximum!, a; dims=:))
+    rb = Field(Reduction(maximum!, b; dims=:))
+    grid = ra.grid
+    arch = grid.architecture
+    pair = on_architecture(arch, zeros(promote_type(eltype(ra), eltype(rb)), 2))
+
+    launch!(arch, grid, KernelParameters(1:1, 1:1, 1:1), _store_reduced_pair!, pair, ra, rb)
+
+    host_pair = on_architecture(CPU(), pair)
+    return host_pair[1], host_pair[2]
+end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -286,6 +333,77 @@ end
 stage_substep_count(::Nothing, stage_cfl, stage_fraction, cfl) = max(1, ceil(Int, stage_cfl / cfl))
 stage_substep_count(substeps::Integer, stage_cfl, stage_fraction, cfl) = max(1, ceil(Int, stage_fraction * substeps - 1e-9))
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Read the speed of the fastest gravity wave of the model every `interval` time steps, rather than at
+every one, and let the time steps in between take the substep counts of the last reading. The next
+time step reads it.
+
+The reading is a reduction over the grid whose result is copied from the device, which waits for
+everything the device was given: with `interval = 1`, the default, every time step waits once. The
+wave speed follows the highest temperature of the model, which changes slowly, and the counts aim at
+a Courant number `cfl` below the stability bound of the inner solver (by default 0.7 of it), so a
+speed that is a few time steps old leaves the substeps stable as long as it rose by less than that
+margin in between. The bound itself is checked at every reading only: between two readings a stage
+that exceeds it is not reported. With a prescribed number of `substeps` the counts do not depend on
+the speed, and the interval is that of the check of the bound alone.
+
+A state that is changed between two time steps other than by a time step (`set!`) is not seen
+before the next reading; `substep_refresh_interval!` asks for one.
+"""
+function substep_refresh_interval!(substepper::GravityWaveSubstepper, interval::Integer)
+    interval ≥ 1 || throw(ArgumentError("The substep refresh interval must be a positive integer, got $interval."))
+    schedule = substepper.schedule
+    schedule.refresh_interval = interval
+    empty!(schedule.counts)
+    return nothing
+end
+
+# Whether the next `stage_substep_counts!` for these stages and this time step reads the wave speed
+function substep_refresh_due(substepper::GravityWaveSubstepper, stage_fractions, Δt)
+    schedule = substepper.schedule
+    return length(schedule.counts) != length(stage_fractions) ||
+           schedule.time_step != Δt ||
+           schedule.steps_since_refresh ≥ schedule.refresh_interval
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS_NO_RETURN)
+
+Return the number of substeps of every stage of a time step `Δt` of `model`, a tuple with one count
+for each of `stage_fractions` (the fraction of the time step that each stage covers), and count
+the time step as one that takes them.
+
+The counts are those of [`stage_substeps`](@ref) for the wave speed of the present state when they
+are due (see [`substep_refresh_interval!`](@ref)): at the first time step, when the time step
+changes, and every `refresh_interval` time steps. Only then is the device read, and the stability
+bound of the inner solver checked. Otherwise the counts of the last reading are returned and
+nothing on the device is touched, so the time steps in between give the device a sequence of
+kernels that does not depend on its state.
+"""
+function stage_substep_counts!(substepper::GravityWaveSubstepper, model, stage_fractions, Δt)
+    schedule = substepper.schedule
+
+    if substep_refresh_due(substepper, stage_fractions, Δt)
+        wave_speed = maximum_gravity_wave_speed(model)
+        resize!(schedule.counts, length(stage_fractions))
+
+        for (i, d) in enumerate(stage_fractions)
+            Nτ, _ = stage_substeps(substepper, d * Δt, d, wave_speed)
+            schedule.counts[i] = Nτ
+        end
+
+        schedule.wave_speed = wave_speed
+        schedule.time_step = Δt
+        schedule.steps_since_refresh = 0
+    end
+
+    schedule.steps_since_refresh += 1
+
+    return Tuple(schedule.counts)
+end
+
 #####
 ##### Linearization about the state at the start of the time step
 #####
@@ -322,6 +440,32 @@ end
     @inbounds c[i, j, k] = ρc[i, j, k] / ρ[i, j, k]
 end
 
+@inline compute_specific_scalars_at!(i, j, k, ::Tuple{}, ::Tuple{}, ρ) = nothing
+
+@inline function compute_specific_scalars_at!(i, j, k, c::Tuple, ρc::Tuple, ρ)
+    @inbounds first(c)[i, j, k] = first(ρc)[i, j, k] / ρ[i, j, k]
+    return compute_specific_scalars_at!(i, j, k, Base.tail(c), Base.tail(ρc), ρ)
+end
+
+@kernel function _compute_specific_scalars!(c, ρc, ρ)
+    i, j, k = @index(Global, NTuple)
+    compute_specific_scalars_at!(i, j, k, c, ρc, ρ)
+end
+
+# c = ρc / ρ for every scalar, with one kernel each or one for all (see `Breeze.AtmosphereModels.FusedTracerKernels`)
+function compute_specific_scalars!(::SeparateTracerKernels, grid, c::Tuple, ρc::Tuple, ρ)
+    for (cⁿ, ρcⁿ) in zip(c, ρc)
+        @apply_regionally launch!(grid.architecture, grid, :xyz, _compute_specific_scalar!, cⁿ, ρcⁿ, ρ)
+    end
+    return nothing
+end
+
+function compute_specific_scalars!(::FusedTracerKernels, grid, c::Tuple, ρc::Tuple, ρ)
+    isempty(c) && return nothing
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _compute_specific_scalars!, c, ρc, ρ)
+    return nothing
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -343,9 +487,8 @@ function freeze_gravity_wave_linearization!(substepper::GravityWaveSubstepper, m
 
     @apply_regionally launch_linearization_derivatives!(substepper, model)
 
-    for (c, ρc) in zip(substepper.specific_scalars, substepped_scalars(substepper, model))
-        @apply_regionally launch!(model.grid.architecture, model.grid, :xyz, _compute_specific_scalar!, c, ρc, linearization.ρ)
-    end
+    compute_specific_scalars!(model.tendency_kernels, model.grid, values(substepper.specific_scalars),
+                              values(substepped_scalars(substepper, model)), linearization.ρ)
 
     fill_scalar_halos!(model.grid, (linearization.dΠdpˢ, linearization.dΦdpˢ, values(substepper.specific_scalars)...))
 
@@ -461,12 +604,17 @@ end
 # Surface pressure perturbation over Δτ, and its forward-weighted value pˢ★ = pˢ′ + βᵈ (pˢ′ - pˢ′⁻)
 @kernel function _step_surface_pressure_perturbation!(pˢ′, pˢ★, grid, ρᴸ, u′, v′, Fpˢ, g, Δτ, βᵈ)
     i, j = @index(Global, NTuple)
+    step_surface_pressure_perturbation_at!(i, j, pˢ′, pˢ★, grid, ρᴸ, u′, v′, Fpˢ, g, Δτ, βᵈ)
+end
 
+@inline function step_surface_pressure_perturbation_at!(i, j, pˢ′, pˢ★, grid, ρᴸ, u′, v′, Fpˢ, g, Δτ, βᵈ)
     @inbounds begin
         Gpˢ = fast_surface_pressure_tendency(i, j, grid, ρᴸ, u′, v′, g) + Fpˢ[i, j, 1]
         pˢ′[i, j, 1] += Δτ * Gpˢ
         pˢ★[i, j, 1] = pˢ′[i, j, 1] + βᵈ * Δτ * Gpˢ
     end
+
+    return nothing
 end
 
 # Potential temperature density perturbation over Δτ, the forward-weighted θ★ that the
@@ -474,7 +622,12 @@ end
 @kernel function _step_potential_temperature_perturbation!(ρθ′, θ★, ∫u′, ∫v′, grid, advection, ρᴸ, 𝐮′, ρw′,
                                                            θᴸ, ϑᴸ, Πᴸ, Πᶠᴸ, pˢ★, B, Fρθ, g, Δτ, βᵈ)
     i, j, k = @index(Global, NTuple)
+    step_potential_temperature_perturbation_at!(i, j, k, ρθ′, θ★, ∫u′, ∫v′, grid, advection, ρᴸ, 𝐮′, ρw′,
+                                                θᴸ, ϑᴸ, Πᴸ, Πᶠᴸ, pˢ★, B, Fρθ, g, Δτ, βᵈ)
+end
 
+@inline function step_potential_temperature_perturbation_at!(i, j, k, ρθ′, θ★, ∫u′, ∫v′, grid, advection, ρᴸ, 𝐮′, ρw′,
+                                                             θᴸ, ϑᴸ, Πᴸ, Πᶠᴸ, pˢ★, B, Fρθ, g, Δτ, βᵈ)
     @inbounds begin
         Gρθ = fast_potential_temperature_tendency(i, j, k, grid, advection, ρᴸ, 𝐮′, ρw′, θᴸ, Πᴸ, Πᶠᴸ) + Fρθ[i, j, k]
         ρθ′[i, j, k] += Δτ * Gρθ
@@ -485,6 +638,28 @@ end
         ∫u′[i, j, k] += Δτ * 𝐮′.u[i, j, k]
         ∫v′[i, j, k] += Δτ * 𝐮′.v[i, j, k]
     end
+
+    return nothing
+end
+
+# The four kernels of the mass and potential temperature step of a column in one, in their order. Each reads
+# what the others write in its own column alone: the potential temperature step reads the vertical mass flux
+# at the two z-faces of its cell and the weighted surface pressure of its column, and the hydrostatic
+# integral the weighted potential temperature of its column. Across columns they read the velocity
+# perturbations and the frozen state, which none of them writes.
+@kernel function _step_mass_and_potential_temperature_perturbations!(ρw′, w′, pˢ′, pˢ★, ρθ′, θ★, Φ★, ∫u′, ∫v′, grid, advection,
+                                                                     ρᴸ, 𝐮′, θᴸ, ϑᴸ, Πᴸ, Πᶠᴸ, B, Fpˢ, Fρθ, g, cᵖᵈ, Δτ, βᵈ)
+    i, j = @index(Global, NTuple)
+
+    compute_column_vertical_mass_flux!(i, j, grid, ρw′, w′, B, ρᴸ, 𝐮′.u, 𝐮′.v)
+    step_surface_pressure_perturbation_at!(i, j, pˢ′, pˢ★, grid, ρᴸ, 𝐮′.u, 𝐮′.v, Fpˢ, g, Δτ, βᵈ)
+
+    for k in 1:size(grid, 3)
+        step_potential_temperature_perturbation_at!(i, j, k, ρθ′, θ★, ∫u′, ∫v′, grid, advection, ρᴸ, 𝐮′, ρw′,
+                                                    θᴸ, ϑᴸ, Πᴸ, Πᶠᴸ, pˢ★, B, Fρθ, g, Δτ, βᵈ)
+    end
+
+    compute_column_geopotential!(i, j, grid, Φ★, ZeroField(eltype(grid)), θ★, Πᴸ, Πᶠᴸ, cᵖᵈ)
 end
 
 @kernel function _step_velocity_perturbations!(u′, v′, grid, pressure_args, Fu, Fv, Δτ)
@@ -533,6 +708,27 @@ end
 # hold in device form belong to `substepper` and `model`, which must outlive them.
 function configure_substep_kernels(substepper, model)
     grid = model.grid
+    (; u, v) = substepper.perturbations
+    F = substepper.forcing
+
+    mass_and_potential_temperature = configure_mass_and_potential_temperature_step(model.tendency_kernels, substepper, model)
+
+    velocities = ConfiguredKernel(grid, :xyz, _step_velocity_perturbations!, u, v, grid,
+                                  pressure_gradient_arguments(substepper, model), F.u, F.v)
+
+    return (; mass_and_potential_temperature, velocities)
+end
+
+# The kernels of the mass and potential temperature step, one after the other
+struct SeparateMassAndPotentialTemperatureStep{W, P, T, G}
+    vertical_mass_flux :: W
+    surface_pressure :: P
+    potential_temperature :: T
+    geopotential :: G
+end
+
+function configure_mass_and_potential_temperature_step(::SeparateTracerKernels, substepper, model)
+    grid = model.grid
     B = model.dynamics.surface_pressure_coefficient
     g = model.thermodynamic_constants.gravitational_acceleration
     cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
@@ -557,19 +753,43 @@ function configure_substep_kernels(substepper, model)
     geopotential = ConfiguredKernel(grid, :xy, _compute_geopotential!,
                                     weighted.Φ, grid, ZeroField(eltype(grid)), weighted.θ, Π, Πᶠ, cᵖᵈ)
 
-    velocities = ConfiguredKernel(grid, :xyz, _step_velocity_perturbations!, u′, v′, grid,
-                                  pressure_gradient_arguments(substepper, model), F.u, F.v)
+    return SeparateMassAndPotentialTemperatureStep(vertical_mass_flux, surface_pressure, potential_temperature, geopotential)
+end
 
-    return (; vertical_mass_flux, surface_pressure, potential_temperature, geopotential, velocities)
+# One kernel over the columns (see `_step_mass_and_potential_temperature_perturbations!`)
+function configure_mass_and_potential_temperature_step(::FusedTracerKernels, substepper, model)
+    grid = model.grid
+    B = model.dynamics.surface_pressure_coefficient
+    g = model.thermodynamic_constants.gravitational_acceleration
+    cᵖᵈ = model.thermodynamic_constants.dry_air.heat_capacity
+
+    (; ρ, θ, Π, Πᶠ) = substepper.linearization
+    pˢ′, u′, v′, ρθ′ = substepper.perturbations
+    F = substepper.forcing
+    weighted = substepper.weighted_perturbations
+    (; ρw, w) = substepper.mass_flux_perturbation
+    ∫𝐮′ = substepper.integrated_velocities
+
+    return ConfiguredKernel(grid, :xy, _step_mass_and_potential_temperature_perturbations!,
+                            ρw, w, pˢ′, weighted.pˢ, ρθ′, weighted.θ, weighted.Φ, ∫𝐮′.u, ∫𝐮′.v, grid, substepper.advection,
+                            ρ, (; u=u′, v=v′), θ, density_factor(substepper.linearization), Π, Πᶠ, B, F.pˢ, F.ρθ, g, cᵖᵈ)
 end
 
 # The geopotential reads θ★ in the columns of the region alone, so that the halos of the three
 # weighted perturbations are filled together once it is diagnosed.
-function launch_configured_mass_and_potential_temperature_step!(kernels, Δτ, βᵈ)
-    kernels.vertical_mass_flux()
-    kernels.surface_pressure(Δτ, βᵈ)
-    kernels.potential_temperature(Δτ, βᵈ)
-    kernels.geopotential()
+launch_configured_mass_and_potential_temperature_step!(kernels, Δτ, βᵈ) =
+    launch_mass_and_potential_temperature_step!(kernels.mass_and_potential_temperature, Δτ, βᵈ)
+
+function launch_mass_and_potential_temperature_step!(step::SeparateMassAndPotentialTemperatureStep, Δτ, βᵈ)
+    step.vertical_mass_flux()
+    step.surface_pressure(Δτ, βᵈ)
+    step.potential_temperature(Δτ, βᵈ)
+    step.geopotential()
+    return nothing
+end
+
+function launch_mass_and_potential_temperature_step!(step::ConfiguredKernel, Δτ, βᵈ)
+    step(Δτ, βᵈ)
     return nothing
 end
 
@@ -579,7 +799,47 @@ function step_mass_and_potential_temperature!(kernels, substepper::GravityWaveSu
     FT = eltype(grid)
     Δτ = kernel_time_step(grid.architecture, grid, Δτ)
     @apply_regionally launch_configured_mass_and_potential_temperature_step!(kernels, Δτ, convert(FT, βᵈ))
-    fill_halo_regions!(values(substepper.weighted_perturbations))
+    fill_weighted_perturbation_halos!(grid, substepper.weighted_perturbations)
+    return nothing
+end
+
+# The halos of the weighted perturbations (pˢ★, θ★, Φ′), which the pressure-gradient force reads
+fill_weighted_perturbation_halos!(grid, weighted) = fill_halo_regions!(values(weighted))
+
+# On a Yin-Yang grid of single-level panels the three fields have no bottom or top halos to fill
+# (`substep_field`), and their halos across the seam are those of scalars at cell centers, which
+# Oceananigans interpolates with one kernel for the surface pressure and another for the two
+# three-dimensional fields, because their vertical extents differ. One kernel interpolates the
+# three, the surface pressure at its one level, with the same table and the same interpolant.
+# TODO (Oceananigans): `fill_halo_regions!` of a tuple of Yin-Yang fields could group a reduced
+# field with the three-dimensional fields at its horizontal location.
+const SingleLevelYinYangGrid = YinYangGrid{<:Any, <:Any, <:Any, <:Any, <:SingleLevelCoordinate}
+
+@kernel function _fill_weighted_perturbation_seam_halos!(pˢ¹, θ¹, Φ¹, pˢ², θ², Φ², table)
+    n, k = @index(Global, NTuple)
+    @inbounds begin
+        i = table.receivers.i[n]
+        j = table.receivers.j[n]
+        θ¹[i, j, k] = interpolate_donor(θ², table, n, k)
+        θ²[i, j, k] = interpolate_donor(θ¹, table, n, k)
+        Φ¹[i, j, k] = interpolate_donor(Φ², table, n, k)
+        Φ²[i, j, k] = interpolate_donor(Φ¹, table, n, k)
+
+        if k == 1
+            pˢ¹[i, j, 1] = interpolate_donor(pˢ², table, n, 1)
+            pˢ²[i, j, 1] = interpolate_donor(pˢ¹, table, n, 1)
+        end
+    end
+end
+
+function fill_weighted_perturbation_halos!(grid::SingleLevelYinYangGrid, weighted)
+    (; pˢ, θ, Φ) = weighted
+    table = interpolation_table(yin_yang_interpolation(grid), Center(), Center())
+    data(field, r) = getregion(field.data, r)
+
+    launch_yin_yang_interpolation!(getregion(grid, 1), axes(data(θ, 1), 3), table, _fill_weighted_perturbation_seam_halos!,
+                                   data(pˢ, 1), data(θ, 1), data(Φ, 1), data(pˢ, 2), data(θ, 2), data(Φ, 2), table)
+
     return nothing
 end
 

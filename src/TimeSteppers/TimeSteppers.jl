@@ -29,7 +29,7 @@ using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers,
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Utils: @apply_regionally
 using Breeze.Utils: @regional
-using Breeze.AtmosphereModels: AtmosphereModels, kernel_time_step, copy_parent!
+using Breeze.AtmosphereModels: AtmosphereModels, kernel_time_step, copy_parent!, SeparateTracerKernels, FusedTracerKernels
 using Breeze.RoundingTreatments: RoundToNearest, materialize_rounding, rounded_add, rounding_key
 using Breeze.AtmosphereModels: prognostic_momentum_field_names, prognostic_dynamics_field_names
 using Breeze.PressureLevelDiscretization: PressureLevelGrid, MultiRegionPressureLevelGrid, scalar_layer_mass, layer_mass_tendency,
@@ -73,6 +73,7 @@ include("multirate_infinitesimal_step_coefficients.jl")
 include("multirate_infinitesimal_step.jl")
 include("single_column_multirate_infinitesimal_step.jl")
 include("gravity_wave_multirate_infinitesimal_step.jl")
+include("captured_time_steps.jl")
 
 # Resolve Breeze's time stepper names in a Breeze-owned function, so that no Oceananigans
 # `TimeStepper` method is overwritten (Oceananigans also defines `TimeStepper(::Val{:SSPRungeKutta3})`).

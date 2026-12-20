@@ -651,7 +651,7 @@ function exponential_stage!(model, ts, fast, op, transform, i, Δt, prognostic, 
     # On a pressure-level grid the tendencies of the scalars become those of their masses per
     # unit area, with the depths of the state they were computed on (nothing on the σ grid)
     store_previous_surface_pressure!(grid)
-    convert_tendencies_to_layer_mass!(grid, Gᵢ, scalar_names)
+    convert_tendencies_to_layer_mass!(model.tendency_kernels, grid, Gᵢ, scalar_names)
 
     # The part of the vertical mass flux that the stages leave to the implicit step crosses the layers
     # with the specific values of the start of the step (implicit_vertical_advection.jl)
