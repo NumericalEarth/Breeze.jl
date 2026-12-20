@@ -322,6 +322,32 @@ end
     @inbounds c[i, j, k] = ρc[i, j, k] / ρ[i, j, k]
 end
 
+@inline compute_specific_scalars_at!(i, j, k, ::Tuple{}, ::Tuple{}, ρ) = nothing
+
+@inline function compute_specific_scalars_at!(i, j, k, c::Tuple, ρc::Tuple, ρ)
+    @inbounds first(c)[i, j, k] = first(ρc)[i, j, k] / ρ[i, j, k]
+    return compute_specific_scalars_at!(i, j, k, Base.tail(c), Base.tail(ρc), ρ)
+end
+
+@kernel function _compute_specific_scalars!(c, ρc, ρ)
+    i, j, k = @index(Global, NTuple)
+    compute_specific_scalars_at!(i, j, k, c, ρc, ρ)
+end
+
+# c = ρc / ρ for every scalar, with one kernel each or one for all (see `Breeze.AtmosphereModels.FusedTracerKernels`)
+function compute_specific_scalars!(::SeparateTracerKernels, grid, c::Tuple, ρc::Tuple, ρ)
+    for (cⁿ, ρcⁿ) in zip(c, ρc)
+        @apply_regionally launch!(grid.architecture, grid, :xyz, _compute_specific_scalar!, cⁿ, ρcⁿ, ρ)
+    end
+    return nothing
+end
+
+function compute_specific_scalars!(::FusedTracerKernels, grid, c::Tuple, ρc::Tuple, ρ)
+    isempty(c) && return nothing
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _compute_specific_scalars!, c, ρc, ρ)
+    return nothing
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -343,9 +369,8 @@ function freeze_gravity_wave_linearization!(substepper::GravityWaveSubstepper, m
 
     @apply_regionally launch_linearization_derivatives!(substepper, model)
 
-    for (c, ρc) in zip(substepper.specific_scalars, substepped_scalars(substepper, model))
-        @apply_regionally launch!(model.grid.architecture, model.grid, :xyz, _compute_specific_scalar!, c, ρc, linearization.ρ)
-    end
+    compute_specific_scalars!(model.tendency_kernels, model.grid, values(substepper.specific_scalars),
+                              values(substepped_scalars(substepper, model)), linearization.ρ)
 
     fill_scalar_halos!(model.grid, (linearization.dΠdpˢ, linearization.dΦdpˢ, values(substepper.specific_scalars)...))
 

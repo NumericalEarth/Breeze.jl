@@ -56,7 +56,7 @@ using Oceananigans.Advection: VectorInvariant, VectorInvariantKEGradientEnergyCo
                               _biased_interpolate_zᵃᵃᶠ, bias, update_advection!, update_adaptive_timestep!,
                               update_bounds_preserving_limiter!, update_flux_limiter!,
                               FluxLimitedWENO, flux_limiter_timestep
-using Oceananigans.Architectures: architecture, on_architecture, convert_to_device, CPU
+using Oceananigans.Architectures: architecture, on_architecture, convert_to_device, CPU, GPU
 using Oceananigans.DistributedComputations: Distributed
 using Oceananigans.BoundaryConditions: BoundaryCondition, FieldBoundaryConditions, MultiRegionCommunication, PolarValue,
                                        fill_halo_regions!
@@ -81,7 +81,8 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel,
                                div_xy_ρUc, div_ρUc, supports_prognostic_velocity,
                                copy_parent!, kernel_time_step, specific_closure_scalar_fields, flux_divergence,
                                OwnedIntegrals, compute_owned_integrals!, owned_sum, thermodynamic_density_name,
-                               radiation_flux_divergence, uses_level_pressure
+                               radiation_flux_divergence, uses_level_pressure,
+                               SeparateTracerKernels, FusedTracerKernels
 using Breeze.PressureLevelDiscretization: PressureLevelGrid, MultiRegionPressureLevelGrid, PressureLevelVerticalDiscretization,
                                           layer_mass, previous_layer_mass, scalar_layer_mass, scalar_density_from_layer_mass,
                                           store_previous_surface_pressure!
@@ -101,6 +102,10 @@ include("vertical_diffusion.jl")
 include("pressure_gradient_reference.jl")
 include("horizontal_discretizations.jl")
 include("hydrostatic_dynamics.jl")
+
+# The step of HydrostaticDynamics on a GPU is bound by the number of kernel launches at the resolutions
+# it is run at, so the kernels that treat several tracers alike are fused there unless asked otherwise
+AtmosphereModels.default_tendency_kernels(::GPU, ::HydrostaticDynamics) = FusedTracerKernels()
 
 # Define type aliases after HydrostaticDynamics is defined
 const HydrostaticModel = AtmosphereModel{<:HydrostaticDynamics}

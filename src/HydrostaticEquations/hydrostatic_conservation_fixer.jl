@@ -403,15 +403,62 @@ function return_convex_stage_seam_budgets!(targets, budgets::ConvexStageSeamBudg
 
     compute_owned_integrals!(budgets.contents, grid)
 
-    for target in targets
-        @apply_regionally launch!(arch, grid, :xy, _return_mass_budget!, target.pˢ, pˢ, pᵗ, E, C, Δtˢ)
+    launch_convex_stage_returns!(model.tendency_kernels, arch, grid, map(target -> target.pˢ, targets),
+                                 map(name -> prognostic[name], budgets.names), pˢ, pᵗ, E, C, Δtˢ)
+
+    return nothing
+end
+
+# One launch per surface pressure and per scalar, or one for the surface pressures and one for the scalars
+# (see `Breeze.AtmosphereModels.FusedTracerKernels`)
+function launch_convex_stage_returns!(::SeparateTracerKernels, arch, grid, surface_pressures, scalars, pˢ, pᵗ, E, C, Δtˢ)
+    for target in surface_pressures
+        @apply_regionally launch!(arch, grid, :xy, _return_mass_budget!, target, pˢ, pᵗ, E, C, Δtˢ)
     end
 
-    for (n, name) in enumerate(budgets.names)
-        @apply_regionally launch!(arch, grid, :xyz, _return_convex_scalar_budget!, prognostic[name], E, C, Δtˢ, n)
+    for (n, ρc) in enumerate(scalars)
+        @apply_regionally launch!(arch, grid, :xyz, _return_convex_scalar_budget!, ρc, E, C, Δtˢ, n)
     end
 
     return nothing
+end
+
+function launch_convex_stage_returns!(::FusedTracerKernels, arch, grid, surface_pressures, scalars, pˢ, pᵗ, E, C, Δtˢ)
+    @apply_regionally launch!(arch, grid, :xy, _return_mass_budgets!, surface_pressures, pˢ, pᵗ, E, C, Δtˢ)
+    isempty(scalars) && return nothing
+    @apply_regionally launch!(arch, grid, :xyz, _return_convex_scalar_budgets!, scalars, E, C, Δtˢ)
+    return nothing
+end
+
+# The return of the mass to every target of a tuple. One of them may be the surface pressure `pˢ` itself, which each
+# of the separate kernels reads before that target is changed: so the return is computed first, from `pˢ` unchanged.
+@inline add_to_targets_at!(i, j, ::Tuple{}, δ) = nothing
+
+@inline function add_to_targets_at!(i, j, targets::Tuple, δ)
+    @inbounds first(targets)[i, j, 1] += δ
+    return add_to_targets_at!(i, j, Base.tail(targets), δ)
+end
+
+@kernel function _return_mass_budgets!(targets, pˢ, pᵗ, budgets, contents, Δtˢ)
+    i, j = @index(Global, NTuple)
+    r = convert(eltype(pˢ), mass_return_rate(budgets, contents, Δtˢ))
+    δ = @inbounds r * (pˢ[i, j, 1] - pᵗ)
+    add_to_targets_at!(i, j, targets, δ)
+end
+
+# The return of the budget of every scalar of a tuple, the `n`th budget to its first
+@inline return_convex_scalar_budgets_at!(i, j, k, ::Tuple{}, budgets, contents, Δtˢ, n) = nothing
+
+@inline function return_convex_scalar_budgets_at!(i, j, k, scalars::Tuple, budgets, contents, Δtˢ, n)
+    ρc = first(scalars)
+    rᶜ, s = scalar_return_rate(budgets, contents, Δtˢ, n)
+    @inbounds ρc[i, j, k] += convert(eltype(ρc), rᶜ) * max(0, s * ρc[i, j, k])
+    return return_convex_scalar_budgets_at!(i, j, k, Base.tail(scalars), budgets, contents, Δtˢ, n + 1)
+end
+
+@kernel function _return_convex_scalar_budgets!(scalars, budgets, contents, Δtˢ)
+    i, j, k = @index(Global, NTuple)
+    return_convex_scalar_budgets_at!(i, j, k, scalars, budgets, contents, Δtˢ, 1)
 end
 
 """

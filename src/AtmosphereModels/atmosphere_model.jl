@@ -64,7 +64,7 @@ function validate_tracers(tracers::Tuple)
 end
 
 mutable struct AtmosphereModel{Dyn, Frm, Arc, Tst, Grd, Clk, Thm, Mom, Moi, Buy,
-                               Tmp, Sol, Vel, Trc, Adv, Cor, Frc, Mic, Cnd, Sed, Cls, Cfs, Rad, Prt} <: AbstractModel{Tst, Arc}
+                               Tmp, Sol, Vel, Trc, Adv, Cor, Frc, Mic, Cnd, Sed, Cls, Cfs, Rad, Prt, Tks} <: AbstractModel{Tst, Arc}
     architecture :: Arc
     grid :: Grd
     clock :: Clk
@@ -89,6 +89,7 @@ mutable struct AtmosphereModel{Dyn, Frm, Arc, Tst, Grd, Clk, Thm, Mom, Moi, Buy,
     closure_fields :: Cfs
     radiation :: Rad
     particles :: Prt
+    tendency_kernels :: Tks
 end
 
 # Materialize the model `closure` and `coriolis` in the constructor. Scalars pass through; the
@@ -117,6 +118,12 @@ Arguments
    * Alternatively, specific `momentum_advection` and `scalar_advection`
      schemes may be provided. `scalar_advection` may be a `NamedTuple` with
      a different scheme for each respective scalar, identified by name.
+
+   * `tendency_kernels` chooses how the kernels that treat several tracers alike are launched:
+     `Breeze.AtmosphereModels.SeparateTracerKernels()`, one launch per tracer, or
+     `Breeze.AtmosphereModels.FusedTracerKernels()`, one launch for all of them, which computes
+     every tracer with the same operations in fewer launches. Default: `nothing`, for which the
+     dynamics chooses (separate kernels, except on a GPU for `HydrostaticDynamics`).
 
    * `particles` are Lagrangian particles to be advected with the flow,
      constructed with `Oceananigans.LagrangianParticles`. Particles are advected
@@ -173,7 +180,8 @@ function AtmosphereModel(grid;
                          timestepper = nothing,
                          timestepper_kwargs = NamedTuple(),
                          radiation = nothing,
-                         particles::ParticlesOrNothing = nothing)
+                         particles::ParticlesOrNothing = nothing,
+                         tendency_kernels = nothing)
 
     validate_grid(grid)
 
@@ -381,6 +389,10 @@ function AtmosphereModel(grid;
     # What the closure keeps from stage to stage of a time stepper that recombines its stages.
     timestepper = materialize_closure_stage_storage(timestepper, closure_fields, closure, grid)
 
+    # One kernel launch per tracer, or one for all the tracers that an operation treats alike
+    isnothing(tendency_kernels) && (tendency_kernels = default_tendency_kernels(arch, dynamics))
+    tendency_kernels = validate_tendency_kernels(tendency_kernels)
+
     model = AtmosphereModel(arch,
                             grid,
                             clock,
@@ -404,7 +416,8 @@ function AtmosphereModel(grid;
                             closure,
                             closure_fields,
                             radiation,
-                            particles)
+                            particles,
+                            tendency_kernels)
 
     # Initialize thermodynamics (dynamics-specific)
     initialize_model_thermodynamics!(model)

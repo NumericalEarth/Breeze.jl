@@ -290,7 +290,7 @@ function store_initial_state!(model)
     end
 
     # On a pressure-level grid the stages recombine the masses of the scalars per unit area
-    store_initial_layer_masses!(model.grid, U⁰, layer_mass_scalar_names(model))
+    store_initial_layer_masses!(model.tendency_kernels, model.grid, U⁰, layer_mass_scalar_names(model))
 
     return nothing
 end

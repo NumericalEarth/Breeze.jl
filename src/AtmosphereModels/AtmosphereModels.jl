@@ -208,6 +208,7 @@ include("formulation_interface.jl")
 ##### AtmosphereModel core
 #####
 
+include("tendency_kernels.jl")
 include("atmosphere_model.jl")
 
 #####

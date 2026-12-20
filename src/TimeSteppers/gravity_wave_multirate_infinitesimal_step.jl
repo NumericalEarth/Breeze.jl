@@ -6,8 +6,8 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Gr
                                    compute_integrated_vertical_velocity!, add_perturbation_transport!,
                                    gravity_wave_seam_budgets, correct_completed_stage!,
                                    convex_stage_seam_budgets, record_stage_seam_budgets!,
-                                   compute_stage_transport_velocities!, advance_scalar_with_stage_transport!,
-                                   complete_scalar_stage_transport!,
+                                   compute_stage_transport_velocities!, advance_scalars_with_stage_transport!,
+                                   complete_scalar_stage_transports!,
                                    withhold_scalar_transport!
 
 #####
@@ -410,6 +410,27 @@ end
     @inbounds a[i, j, k] = b[i, j, k] + c[i, j, k]
 end
 
+# a₁ += c b₁ and a₂ += c b₂
+@kernel function _add_scaled_pair!(a₁, b₁, a₂, b₂, c)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        a₁[i, j, k] += c * b₁[i, j, k]
+        a₂[i, j, k] += c * b₂[i, j, k]
+    end
+end
+
+# The state of the velocities and of the potential temperature density at the end of a stage, from
+# their increments: `_set_sum!` for the velocities and `_set_from_layer_mass_increment!` for the
+# potential temperature density (`set_substepped_scalar_sum!`; the same sum off a pressure-level grid)
+@kernel function _set_velocity_and_substepped_scalar_sums!(u, v, ρθ, grid, u⁰, v⁰, ρθ⁰, δu, δv, δρθ)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        u[i, j, k] = u⁰[i, j, k] + δu[i, j, k]
+        v[i, j, k] = v⁰[i, j, k] + δv[i, j, k]
+        ρθ[i, j, k] = scalar_density_from_layer_mass(i, j, k, grid, ρθ⁰[i, j, k] + layer_mass_tendency(i, j, k, grid, δρθ[i, j, k]))
+    end
+end
+
 # a = Σₙ cₙ bₙ, summed from zero in the order of the terms
 @inline linear_combination(i, j, k, a, ::Tuple{}, ::Tuple{}) = a
 
@@ -496,7 +517,7 @@ function store_slow_tendencies!(timestepper::GravityWaveMultirateInfinitesimalSt
     # in the units of the stages, the mass per unit area (see `layer_mass_scalar_stages.jl`), at the
     # depth of the start of this stage: pˢ⁻ ← pˢ first (`initialize_stage!` repeats it)
     store_previous_surface_pressure!(model.grid)
-    convert_tendencies_to_layer_mass!(model.grid, S, keys(timestepper.substepper.specific_scalars))
+    convert_tendencies_to_layer_mass!(model.tendency_kernels, model.grid, S, keys(timestepper.substepper.specific_scalars))
     i > 1 && subtract_fast_scalar_transport!(model.grid, timestepper.scalar_stages, timestepper, model, i)
 
     return nothing
@@ -535,9 +556,10 @@ corrects_integrated_velocity(::PressureLevelGrid, ::RecombinedScalarStages) = fa
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Set the perturbations from which the substeps of stage `i` start, ``Σ_j α_{ij} ΔY_j``, and the
-forcing they hold constant, ``[Σ_j γ_{ij} ΔY_j / Δt + Σ_j β_{ij} S_j] / d_i``.
+forcing they hold constant, ``[Σ_j γ_{ij} ΔY_j / Δt + Σ_j β_{ij} S_j] / d_i``, with one kernel per
+variable or one for the variables that share their extent, as `kernels` chooses.
 """
-function initialize_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, i, Δt)
+function initialize_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, i, Δt, kernels=SeparateTracerKernels())
     (; α, β, γ, d) = timestepper.tableau
     substepper = timestepper.substepper
     storage = timestepper.storage
@@ -551,20 +573,48 @@ function initialize_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, i
     forcing_weights = vcat([γ[i, j] / (d[i] * Δt) for j in increment_stages(storage, i)],
                            [β[i, j] / d[i] for j in tendency_stages(storage, i)])
 
-    # The perturbation and the forcing of each variable in one kernel, term by term in this order
-    for name in gravity_wave_prognostic_names
-        U′ = substepper.perturbations[name]
-        F = substepper.forcing[name]
-        ΔY = [ΔYⱼ[name] for ΔYⱼ in increments]
-        S = [Sⱼ[name] for Sⱼ in tendencies]
-        set_linear_combinations!((U′, F), (increment_weights, forcing_weights), (ΔY, vcat(ΔY, S)))
-    end
+    set_stage_perturbations_and_forcing!(kernels, substepper, increments, tendencies, increment_weights, forcing_weights)
 
     fill_halo_regions!((substepper.perturbations.u, substepper.perturbations.v))
 
     for ∫u′ in substepper.integrated_velocities
         fill!(∫u′, 0)
     end
+
+    return nothing
+end
+
+# The targets, the coefficients and the fields of the linear combinations that set the perturbation
+# and the forcing of the variable `name`, term by term in this order
+function stage_linear_combinations(substepper, name, increments, tendencies, increment_weights, forcing_weights)
+    U′ = substepper.perturbations[name]
+    F = substepper.forcing[name]
+    ΔY = [ΔYⱼ[name] for ΔYⱼ in increments]
+    S = [Sⱼ[name] for Sⱼ in tendencies]
+    return (U′, F), (increment_weights, forcing_weights), (ΔY, vcat(ΔY, S))
+end
+
+# The perturbation and the forcing of each variable in one kernel
+function set_stage_perturbations_and_forcing!(::SeparateTracerKernels, substepper, increments, tendencies,
+                                              increment_weights, forcing_weights)
+    for name in gravity_wave_prognostic_names
+        set_linear_combinations!(stage_linear_combinations(substepper, name, increments, tendencies,
+                                                           increment_weights, forcing_weights)...)
+    end
+    return nothing
+end
+
+# The surface pressure has one level and a kernel of its own; the velocities and the potential
+# temperature density, which are set over the same points, share one
+function set_stage_perturbations_and_forcing!(::FusedTracerKernels, substepper, increments, tendencies,
+                                              increment_weights, forcing_weights)
+    combinations(name) = stage_linear_combinations(substepper, name, increments, tendencies, increment_weights, forcing_weights)
+    set_linear_combinations!(combinations(:pˢ)...)
+
+    volume_names = filter(name -> name !== :pˢ, gravity_wave_prognostic_names)
+    volume_combinations = map(combinations, volume_names)
+    together(n) = Tuple(Iterators.flatten(map(combination -> combination[n], volume_combinations)))
+    set_linear_combinations!(together(1), together(2), together(3))
 
     return nothing
 end
@@ -588,22 +638,22 @@ function complete_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, mod
     U⁰ = timestepper.U⁰
     prognostic = prognostic_fields(model)
 
+    kernels = model.tendency_kernels
+
     ∫𝐮′ = substepper.integrated_velocities
     for j in tendency_stages(storage, i)
         j > 1 && corrects_integrated_velocity(model.grid, timestepper.scalar_stages) || continue
         ΔYⱼ₋₁ = stage_increment(timestepper, j - 1)
-        add_scaled!(∫𝐮′.u, ΔYⱼ₋₁.u, - Δt * β[i, j])
-        add_scaled!(∫𝐮′.v, ΔYⱼ₋₁.v, - Δt * β[i, j])
+        add_scaled_velocities!(kernels, ∫𝐮′, ΔYⱼ₋₁, - Δt * β[i, j])
     end
 
     complete_scalar_stage!(timestepper.scalar_stages, timestepper, model, i, Δt, callbacks)
 
-    # The surface pressure first: on a pressure-level grid the densities of the scalars are those
-    # of their masses at the surface pressure of the end of the stage
     for name in gravity_wave_prognostic_names
         copy_parent!(ΔYᵢ[name], substepper.perturbations[name])
-        set_gravity_wave_prognostic_sum!(Val(name), prognostic[name], U⁰[name], ΔYᵢ[name])
     end
+
+    set_gravity_wave_prognostic_sums!(kernels, prognostic, U⁰, ΔYᵢ)
 
     set_completed_scalars!(timestepper.scalar_stages, timestepper, model, i)
 
@@ -668,6 +718,42 @@ end
 set_gravity_wave_prognostic_sum!(name, u, U⁰, ΔY) = set_sum!(u, U⁰, ΔY)
 set_gravity_wave_prognostic_sum!(::Val{:ρθ}, ρθ, U⁰, ΔY) = set_substepped_scalar_sum!(ρθ, U⁰, ΔY)
 
+# The variables that the substeps advanced, from their increments `ΔY`. The surface pressure first: on
+# a pressure-level grid the densities of the scalars are those of their masses at the surface
+# pressure of the end of the stage
+function set_gravity_wave_prognostic_sums!(::SeparateTracerKernels, prognostic, U⁰, ΔY)
+    for name in gravity_wave_prognostic_names
+        set_gravity_wave_prognostic_sum!(Val(name), prognostic[name], U⁰[name], ΔY[name])
+    end
+    return nothing
+end
+
+function set_gravity_wave_prognostic_sums!(::FusedTracerKernels, prognostic, U⁰, ΔY)
+    set_sum!(prognostic.pˢ, U⁰.pˢ, ΔY.pˢ)
+
+    grid = prognostic.u.grid
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _set_velocity_and_substepped_scalar_sums!,
+                              prognostic.u, prognostic.v, prognostic.ρθ, grid,
+                              U⁰.u, U⁰.v, U⁰.ρθ, ΔY.u, ΔY.v, ΔY.ρθ)
+
+    return nothing
+end
+
+# a.u += c b.u and a.v += c b.v, skipped for a vanishing coefficient
+function add_scaled_velocities!(::SeparateTracerKernels, a, b, c)
+    add_scaled!(a.u, b.u, c)
+    add_scaled!(a.v, b.v, c)
+    return nothing
+end
+
+function add_scaled_velocities!(::FusedTracerKernels, a, b, c)
+    iszero(c) && return nothing
+    grid = a.u.grid
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _add_scaled_pair!,
+                              a.u, b.u, a.v, b.v, convert(eltype(grid), c))
+    return nothing
+end
+
 # The scalars that `complete_scalar_stage!` advanced, set once the surface pressure of the stage is
 # complete: from the increment of the stage, or from the state the convex stage left in the
 # storage of that increment
@@ -681,10 +767,8 @@ function set_completed_scalars!(::RecombinedScalarStages, timestepper, model, i)
 end
 
 function set_completed_scalars!(::ConvexScalarStages, timestepper, model, i)
-    prognostic = prognostic_fields(model)
-    for name in keys(timestepper.substepper.specific_scalars)
-        complete_scalar_stage_transport!(prognostic[name], stage_increment(timestepper, i)[name])
-    end
+    names = keys(timestepper.substepper.specific_scalars)
+    complete_scalar_stage_transports!(model.tendency_kernels, prognostic_fields(model), stage_increment(timestepper, i), names)
     return nothing
 end
 
@@ -741,10 +825,8 @@ function complete_scalar_stage!(::ConvexScalarStages, timestepper, model, i, Δt
         callback.callsite isa TendencyCallsite && record_stage_seam_budgets!(callback.func, model, Δtˢ)
     end
 
-    for name in keys(substepper.specific_scalars)
-        advance_scalar_with_stage_transport!(prognostic[name], U⁰[name], scratch[name], N[name],
-                                             model, substepper, name, weight, Δtˢ, Δtᵉ)
-    end
+    advance_scalars_with_stage_transport!(model.tendency_kernels, prognostic, U⁰, scratch, N, model, substepper,
+                                          keys(substepper.specific_scalars), weight, Δtˢ, Δtᵉ)
 
     return nothing
 end
@@ -794,7 +876,7 @@ function OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, �
         # `update_state!` built the full tendencies of the state the stage starts from
         compute_flux_bc_tendencies!(model)
         store_slow_tendencies!(timestepper, model, i)
-        initialize_stage!(timestepper, i, Δt)
+        initialize_stage!(timestepper, i, Δt, model.tendency_kernels)
 
         Δt_stage = tableau.d[i] * Δt
         Nτ, Δτ = stage_substeps(substepper, Δt_stage, tableau.d[i], wave_speed)

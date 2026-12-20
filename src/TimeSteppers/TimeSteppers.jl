@@ -29,7 +29,7 @@ using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers,
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Utils: @apply_regionally
 using Breeze.Utils: @regional
-using Breeze.AtmosphereModels: AtmosphereModels, kernel_time_step, copy_parent!
+using Breeze.AtmosphereModels: AtmosphereModels, kernel_time_step, copy_parent!, SeparateTracerKernels, FusedTracerKernels
 using Breeze.RoundingTreatments: RoundToNearest, materialize_rounding, rounded_add, rounding_key
 using Breeze.AtmosphereModels: prognostic_momentum_field_names, prognostic_dynamics_field_names
 using Breeze.PressureLevelDiscretization: PressureLevelGrid, MultiRegionPressureLevelGrid, scalar_layer_mass, layer_mass_tendency,
