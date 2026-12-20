@@ -236,12 +236,13 @@ end
 ##### with R the explicit forward Euler result and μᴱ = μⁱ⁻¹ - Δtᵉ (D + δρw̃) the layer mass at its end, from the
 ##### same continuity that gives ρw̃. A uniform r stays uniform, the column content is that of R, and r is a convex
 ##### combination of R / μˣ (μˣ the mass of the explicit step) when μᴱ, μˣ > 0, at any Courant number of the
-##### implicit part. The potential temperature and the momentum are not affected (open items of the derivation).
+##### implicit part. The potential temperature and the velocities, which the substeps advance, take the same
+##### split once the substeps of the stage are over (`implicit_stage_vertical_advection.jl`).
 
 # The cfl of the adaptive implicit vertical transport of a scheme, or nothing (extended in Breeze.Advection)
 stage_vertical_implicit_cfl(advection) = nothing
 # The scheme of the explicit part (extended in Breeze.Advection)
-stage_explicit_advection(advection) = advection
+@inline stage_explicit_advection(advection) = advection
 
 # Scratch of the split, one set per grid (a region on a multi-region grid).
 # TODO: hold these in the GravityWaveSubstepper rather than in a cache keyed by grid.
@@ -389,9 +390,15 @@ scheme, whose limiters are refreshed for the forward Euler step of length `Δt�
 the stage holds. `model` must hold the state the stage started from. The new state is left in
 `scratch`, from which [`complete_scalar_stage_transport!`](@ref) sets `ρc` once the surface
 pressure of the stage is complete.
+
+With adaptive implicit vertical transport the mass flux of the stage is split first, unless
+`split_cfl` is the cfl of the scheme: the cfl for which an earlier scalar of the same stage left
+the split in the scratch of the grid. The cfl of the scheme is returned, or `nothing` for an
+explicit stage.
 """
 function advance_scalar_with_stage_transport!(ρc, ρc⁰, scratch, N, model::MoistHydrostaticModel,
-                                              substepper::GravityWaveSubstepper, name, weight, Δtˢ, Δtᵉ)
+                                              substepper::GravityWaveSubstepper, name, weight, Δtˢ, Δtᵉ,
+                                              split_cfl=nothing)
     cfl = stage_vertical_implicit_cfl(model.advection[name])
     if isnothing(cfl)
         @apply_regionally launch_scalar_stage_transport!(scratch, ρc, ρc⁰, N, model, substepper, name, weight, Δtˢ, Δtᵉ)
@@ -401,13 +408,15 @@ function advance_scalar_with_stage_transport!(ρc, ρc⁰, scratch, N, model::Mo
             throw(ArgumentError("The adaptive implicit vertical transport of the convex stages requires a PressureLevelGrid."))
         # The split of the stage mass flux, once per grid and with its halos, then the stage of the scalar
         split = stage_aiva_fields(grid)
-        ∫𝐮′ = substepper.integrated_velocities
-        @apply_regionally launch_split_stage_mass_flux!(split, grid, ∫𝐮′, Δtᵉ, cfl)
-        fill_scalar_halos!(grid, (split.w, split.ρw))
+        if cfl != split_cfl
+            ∫𝐮′ = substepper.integrated_velocities
+            @apply_regionally launch_split_stage_mass_flux!(split, grid, ∫𝐮′, Δtᵉ, cfl)
+            fill_scalar_halos!(grid, (split.w, split.ρw))
+        end
         @apply_regionally launch_implicit_scalar_stage_transport!(split, scratch, ρc, ρc⁰, N, model, substepper, name,
                                                                   weight, Δtˢ, Δtᵉ)
     end
-    return nothing
+    return cfl
 end
 
 """
@@ -422,9 +431,13 @@ advection) and no two of them share their limiters.
 """
 function advance_scalars_with_stage_transport!(::SeparateTracerKernels, ρc, ρc⁰, scratch, N, model, substepper, names,
                                                weight, Δtˢ, Δtᵉ)
+    # The split of the mass flux of the stage is the same for every scalar whose scheme has the same cfl:
+    # it is computed, and its halos filled, for the first of them
+    split_cfl = nothing
     for name in names
-        advance_scalar_with_stage_transport!(ρc[name], ρc⁰[name], scratch[name], N[name], model, substepper, name,
-                                             weight, Δtˢ, Δtᵉ)
+        cfl = advance_scalar_with_stage_transport!(ρc[name], ρc⁰[name], scratch[name], N[name], model, substepper, name,
+                                                   weight, Δtˢ, Δtᵉ, split_cfl)
+        split_cfl = isnothing(cfl) ? split_cfl : cfl
     end
     return nothing
 end

@@ -8,7 +8,8 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Gr
                                    convex_stage_seam_budgets, record_stage_seam_budgets!,
                                    compute_stage_transport_velocities!, advance_scalars_with_stage_transport!,
                                    complete_scalar_stage_transports!,
-                                   withhold_scalar_transport!
+                                   withhold_scalar_transport!,
+                                   advance_dynamics_with_implicit_vertical_advection!
 
 #####
 ##### How a stage advances the prognostic scalars that the substeps do not
@@ -653,6 +654,10 @@ function complete_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, mod
 
     complete_scalar_stage!(timestepper.scalar_stages, timestepper, model, i, Δt, callbacks)
 
+    # The implicit part of the vertical advection of the variables that the substeps advanced, in their
+    # increments, while `model` still holds the state the stage started from
+    complete_implicit_vertical_advection!(timestepper.scalar_stages, timestepper, model, i, Δt)
+
     for name in gravity_wave_prognostic_names
         copy_parent!(ΔYᵢ[name], substepper.perturbations[name])
     end
@@ -831,6 +836,23 @@ function complete_scalar_stage!(::ConvexScalarStages, timestepper, model, i, Δt
 
     advance_scalars_with_stage_transport!(model.tendency_kernels, prognostic, U⁰, scratch, N, model, substepper,
                                           keys(substepper.specific_scalars), weight, Δtˢ, Δtᵉ)
+
+    return nothing
+end
+
+# The stages of the variables that the substeps advance have the convex form of the scalar stages when the
+# tableau has `convex_scalar_stages`: the part of their vertical advection that an adaptive implicit
+# vertical discretization leaves to an implicit solve is applied to the forward Euler step that the stage
+# holds (`implicit_stage_vertical_advection.jl`), with the stage velocities of `complete_scalar_stage!`.
+# The recombined stages have no such step: their vertical advection stays explicit.
+complete_implicit_vertical_advection!(scalar_stages, timestepper, model, i, Δt) = nothing
+
+function complete_implicit_vertical_advection!(::ConvexScalarStages, timestepper, model, i, Δt)
+    (; α, β, γ) = timestepper.tableau
+    weight = i == 1 ? one(eltype(β)) : α[i, i-1] + γ[i, i-1]
+    Δtᵉ = β[i, i] * Δt / weight
+
+    advance_dynamics_with_implicit_vertical_advection!(timestepper.substepper, model, timestepper.U⁰, weight, Δtᵉ)
 
     return nothing
 end
