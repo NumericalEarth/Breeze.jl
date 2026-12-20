@@ -1309,7 +1309,8 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
     SISL_THETA_REFERENCE[] && (interior(prognostic[ρχ_name]) .-= θᵢ)      # χ − θ_ref: the reference stratification is in L, not in the trajectories
     sisl_interpolate_scalars!((prognostic[ρχ_name],), buffers, geometry, ts.interpolation, pˢⁿ, pˢⁿ; limiter = false, fixer = false)
     SISL_THETA_REFERENCE[] && (interior(prognostic[ρχ_name]) .+= θᵢ)
-    if SISL_THETA_REFERENCE[] && SISL_REMOVE_REMAINDER[]
+    # The remainder below is that of θ_ref (and dθdσ is θ_ref's), so it applies only when the pair used θ_ref itself
+    if SISL_THETA_REFERENCE[] && SISL_REMOVE_REMAINDER[] && !SISL_TEMPERATURE_FORM[] && SISL_INTERP_REFERENCE[] === :profile
         θd = e[ρχ_name]                                        # scratch: e is recomputed by linear_tendency! in the correction
         interior(θd) .= θ_ref
         sisl_interpolate_scalars!((θd,), buffers, geometry, ts.interpolation, pˢⁿ, pˢⁿ; limiter = false, fixer = false)
