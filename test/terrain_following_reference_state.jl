@@ -463,3 +463,19 @@ using Test
 
 end
 end
+
+using Oceananigans.MultiRegion: YinYangGrid
+using Oceananigans.Utils: getregion
+
+@testset "Regional reference profile derivatives" begin
+    grid = YinYangGrid(CPU(), Float64; size=(48, 16, 8), z=(0, 8000), halo=(4, 4, 3))
+    CE = Breeze.CompressibleEquations
+    profile = CE.ReferenceProfile(grid)
+    set!(profile.values, (λ, φ, z) -> 300 + cosd(λ) * cosd(φ) + 0.003z)
+    CE.compute_reference_profile_derivative!(profile)
+    for r in 1:2
+        panel = getregion(profile, r)
+        @test interior(panel.values) == interior(getregion(profile.values, r))
+        @test all(x -> isapprox(x, 0.003), interior(panel.vertical_derivative))
+    end
+end

@@ -1029,6 +1029,8 @@ struct ReferenceProfile{V, D}
     vertical_derivative :: D # ∂cᵣ/∂z at (Center, Center, Face)
 end
 
+@regional ReferenceProfile
+
 ReferenceProfile(grid) = ReferenceProfile(CenterField(grid), ZFaceField(grid))
 
 Adapt.adapt_structure(to, profile::ReferenceProfile) =
@@ -1056,8 +1058,10 @@ end
 function compute_reference_profile_derivative!(profile::ReferenceProfile)
     grid = profile.values.grid
     fill_halo_regions!(profile.values)
-    launch!(architecture(grid), grid, :xy, _compute_reference_profile_derivative!,
-            profile.vertical_derivative, profile.values, grid, size(grid, 3))
+    arch = architecture(grid)
+    Nz = size(grid, 3)
+    @apply_regionally launch!(arch, grid, :xy, _compute_reference_profile_derivative!,
+                              profile.vertical_derivative, profile.values, grid, Nz)
     fill_halo_regions!(profile.vertical_derivative)
     return profile
 end
