@@ -622,6 +622,38 @@ Momentum and scalar tendency kernels use these tuples for advective fluxes, so
 vertical transport automatically uses the contravariant velocity when terrain
 metrics are attached.
 
+### Transport of the reference potential temperature
+
+The flux form ``∇·(ρ𝐔̃ θ)`` cancels the transport of a height-dependent ``θ``
+along the sloping coordinate surfaces only through the ``s ρu`` part of
+``ρw̃``, and ``ρw̃`` averages ``ρu`` vertically onto the z-faces. A ``ρu``
+that alternates in sign from level to level averages to zero there, so for that
+pattern the flux form produces ``θ′ = −u s ∂θ/∂z`` from flow at constant
+height. Through the buoyancy this closes a loop, and a stratified atmosphere at
+rest over terrain grows a grid-scale mode whose growth rate increases with
+resolution.
+
+The ``ρθ`` tendency therefore takes the transport of the reference profile
+``θᵣ(z)``, the `reference_potential_temperature` of
+[`CompressibleDynamics`](@ref), out of the flux form:
+
+```math
+∇·(ρ𝐔̃ θ) → ∇·\big(ρ𝐔̃ (θ - θᵣ)\big) + θᵣ ∇·(ρ𝐔̃) + ρw \frac{∂θᵣ}{∂z} ,
+```
+
+an identity for any ``θᵣ`` that depends on height alone. The last term reads
+the Cartesian ``ρw``, which the alternating ``ρu`` does not reach. The two forms
+differ by truncation error, so ``ρθ`` is conserved to truncation error rather
+than to round-off. The profile is rebuilt from the horizontal mean by
+`set!(model; compute_reference_state=true)`. With the default standard-atmosphere
+reference (a constant ``θᵣ``) the correction vanishes, so supply a
+`reference_potential_temperature` close to the initial stratification.
+
+The moisture gets the same treatment, with the reference vapor mass fraction
+``qᵛᵣ`` (`reference_vapor_mass_fraction`, or the horizontal mean after
+`set!(model; compute_reference_state=true)`). With a dry reference ``qᵛᵣ = 0``
+and the moisture correction vanishes.
+
 ## The reference state and well-balancing
 
 ### Why a reference state at all

@@ -26,8 +26,8 @@ using Oceananigans: architecture
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Utils: MultiRegionObject
-using Oceananigans.Fields: Field, ZeroField, interior, set!
-using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ,
+using Oceananigans.Fields: Field, OneField, ZeroField, interior, set!
+using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ, Δzᶜᶜᶜ,
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
 using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, NormalFlowBoundaryCondition,
                                       FieldBoundaryConditions, BoundaryCondition, MultiRegionCommunication
@@ -1024,5 +1024,128 @@ function AtmosphereModels.reset_reference_state!(model::TerrainCompressibleModel
                                      standard_pressure(dynamics),
                                      model.thermodynamic_constants)
 
+    set_reference_profiles!(dynamics.reference_profiles, ref_spec)
+
     return nothing
+end
+
+#####
+##### Advective-form transport of the reference potential temperature
+#####
+##### The contravariant vertical momentum ρw̃ = ρw − s ℑzℑx(ρu) averages ρu vertically onto the
+##### z-faces, and that average vanishes for a ρu that alternates in sign from level to level. In
+##### the flux form ∇·(ρ𝐔̃ θ), the s ρu part of the vertical flux is what cancels the transport of a
+##### height-dependent θ along the sloping coordinate surfaces; for that 2Δz pattern it cancels
+##### nothing, and the flux form makes θ′ = −u s ∂θ/∂z out of a flow that crosses no isentrope.
+##### The θ′ drives buoyancy, the buoyancy w, and a stratified atmosphere at rest over terrain
+##### grows a grid-scale mode (e-folding ≈ 19 min for N = 0.01 s⁻¹ over slopes of 0.5, faster at
+##### finer resolution).
+#####
+##### The ρθ tendency therefore transports the reference profile θᵣ(z) in advective form,
+#####
+#####   ∇·(ρ𝐔̃ θᵣ) = θᵣ ∇·(ρ𝐔̃) + ρw ∂θᵣ/∂z,
+#####
+##### which holds for any θᵣ that depends on height alone and reads the Cartesian ρw, which the
+##### 2Δz pattern of ρu does not reach. Only θ − θᵣ goes through the flux form. Both divergences
+##### use the model's advection scheme, so the two forms differ by truncation error alone and the
+##### correction keeps whatever explicit fraction an adaptive-implicit vertical scheme transports.
+##### The total ρθ is conserved to that truncation error rather than to round-off.
+#####
+##### The moisture is stratified too and is treated the same way, with the reference vapor mass
+##### fraction qᵛᵣ (zero when the reference is dry). The static-energy formulation would need the
+##### same once `CompressibleDynamics` supports it.
+
+# A reference profile cᵣ(z) of a transported scalar, sampled at the cell centers of a
+# terrain-following grid at each cell's own height, with its vertical derivative on the z-faces.
+struct ReferenceProfile{V, D}
+    values :: V              # cᵣ at (Center, Center, Center)
+    vertical_derivative :: D # ∂cᵣ/∂z at (Center, Center, Face)
+end
+
+@regional ReferenceProfile
+
+ReferenceProfile(grid) = ReferenceProfile(CenterField(grid), ZFaceField(grid))
+
+Adapt.adapt_structure(to, profile::ReferenceProfile) =
+    ReferenceProfile(adapt(to, profile.values), adapt(to, profile.vertical_derivative))
+
+# The reference profiles of θ and of the moisture, keyed by the specific variable that reads them.
+build_reference_profiles(grid, ::TerrainMetrics, ::Nothing, ref_spec) = nothing
+
+function build_reference_profiles(grid, ::TerrainMetrics, reference_state, ref_spec)
+    profiles = (θ = ReferenceProfile(grid), qᵛ = ReferenceProfile(grid))
+    set_reference_profiles!(profiles, ref_spec)
+    return profiles
+end
+
+set_reference_profiles!(::Nothing, ref_spec) = nothing
+
+function set_reference_profiles!(profiles, ref_spec)
+    θᵣ, qᵛᵣ = terrain_reference_profiles(ref_spec)
+    set!(profiles.θ.values, HeightProfile(θᵣ))
+    set!(profiles.qᵛ.values, HeightProfile(qᵛᵣ === nothing ? 0 : qᵛᵣ))
+    foreach(compute_reference_profile_derivative!, profiles)
+    return profiles
+end
+
+function compute_reference_profile_derivative!(profile::ReferenceProfile)
+    grid = profile.values.grid
+    fill_halo_regions!(profile.values)
+    arch = architecture(grid)
+    Nz = size(grid, 3)
+    @apply_regionally launch!(arch, grid, :xy, _compute_reference_profile_derivative!,
+                              profile.vertical_derivative, profile.values, grid, Nz)
+    fill_halo_regions!(profile.vertical_derivative)
+    return profile
+end
+
+# ∂cᵣ/∂z between adjacent centers of each column, in physical height. The ground and lid faces,
+# where the flow crosses the coordinate surface through ρw = s ρu, extrapolate linearly from the two
+# interior faces nearest to them (a column of fewer than three cells copies its one interior face).
+@kernel function _compute_reference_profile_derivative!(∂z_cᵣ, cᵣ, grid, Nz)
+    i, j = @index(Global, NTuple)
+
+    for k in 2:Nz
+        Δz = physical_heightᶜᶜᶜ(i, j, k, grid) - physical_heightᶜᶜᶜ(i, j, k-1, grid)
+        @inbounds ∂z_cᵣ[i, j, k] = (cᵣ[i, j, k] - cᵣ[i, j, k-1]) / Δz
+    end
+
+    @inbounds begin
+        if Nz ≥ 3
+            ∂z_cᵣ[i, j, 1] = 2 * ∂z_cᵣ[i, j, 2] - ∂z_cᵣ[i, j, 3]
+            ∂z_cᵣ[i, j, Nz+1] = 2 * ∂z_cᵣ[i, j, Nz] - ∂z_cᵣ[i, j, Nz-1]
+        elseif Nz == 2
+            ∂z_cᵣ[i, j, 1] = ∂z_cᵣ[i, j, 2]
+            ∂z_cᵣ[i, j, 3] = ∂z_cᵣ[i, j, 2]
+        end
+    end
+end
+
+# `name` is the variable transported: `Val(:θ)`, or the moisture prognostic's name.
+@inline AtmosphereModels.reference_profile_transport_correction(i, j, k, grid, dynamics::TerrainCompressibleDynamics, name,
+                                                                advection, ρ, velocities, model_fields) =
+    profile_transport_correction(i, j, k, grid, reference_profile(dynamics.reference_profiles, name),
+                                 advection, ρ, dynamics.total_density, velocities, model_fields.ρw)
+
+@inline reference_profile(profiles, name) = nothing # no profiles, tracers and microphysical densities
+@inline reference_profile(profiles::NamedTuple, ::Val{:θ}) = profiles.θ
+@inline reference_profile(profiles::NamedTuple, ::Val{:ρqᵛ}) = profiles.qᵛ
+@inline reference_profile(profiles::NamedTuple, ::Val{:ρqᵉ}) = profiles.qᵛ
+
+@inline profile_transport_correction(i, j, k, grid, ::Nothing, advection, ρ, ρᵗ, velocities, ρw) = zero(grid)
+
+# The Cartesian vertical flux of the transporting density ρ (dry or total) is ρw ρ / ρᵗ, with ρw the
+# total momentum and ρᵗ the total density.
+@inline function vertical_flux_times_∂z_profile(i, j, k, grid, ρw, ρ, ρᵗ, ∂z_cᵣ)
+    ρ_ratio = ℑzᵃᵃᶠ(i, j, k, grid, ρ) / ℑzᵃᵃᶠ(i, j, k, grid, ρᵗ)
+    return @inbounds ρw[i, j, k] * ρ_ratio * ∂z_cᵣ[i, j, k]
+end
+
+# ∇·(ρ𝐔̃ cᵣ) − cᵣ ∇·(ρ𝐔̃) − ρw ∂cᵣ/∂z: added to −∇·(ρ𝐔̃ c), it leaves −∇·(ρ𝐔̃ (c − cᵣ)) − cᵣ ∇·(ρ𝐔̃) − ρw ∂cᵣ/∂z.
+@inline function profile_transport_correction(i, j, k, grid, profile::ReferenceProfile, advection, ρ, ρᵗ, velocities, ρw)
+    cᵣ = profile.values
+    flux_form = div_ρUc(i, j, k, grid, advection, ρ, velocities, cᵣ)
+    mass_divergence = div_ρUc(i, j, k, grid, advection, ρ, velocities, OneField(eltype(grid)))
+    vertical = ℑzᵃᵃᶜ(i, j, k, grid, vertical_flux_times_∂z_profile, ρw, ρ, ρᵗ, profile.vertical_derivative)
+    return @inbounds flux_form - cᵣ[i, j, k] * mass_divergence - vertical
 end
