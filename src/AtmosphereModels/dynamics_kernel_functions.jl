@@ -175,6 +175,7 @@ end
     # association order; the terms are spelled out rather than summed from the two parts so the
     # round-off of every path that builds the full tendency at once is unchanged.
     return ( scalar_advective_tendency(i, j, k, grid, c, name, advection, dynamics, velocities, microphysics, microphysical_fields)
+             + reference_profile_transport_correction(i, j, k, grid, dynamics, name, advection, ρ_field, velocities, model_fields)
              + c_div_ρU(i, j, k, grid, dynamics, velocities, c) # for PrescribedDynamics
              - ∇_dot_Jᶜ(i, j, k, grid, ρ_field, closure, closure_fields, id, c, clock, model_fields, closure_buoyancy)
              + c_forcing(i, j, k, grid, clock, model_fields))
@@ -204,7 +205,8 @@ end
     ρ_field = total_density(dynamics)
     closure_buoyancy = AtmosphereModelBuoyancy(dynamics, formulation, constants, microphysics, microphysical_fields)
 
-    return ( c_div_ρU(i, j, k, grid, dynamics, velocities, c)
+    return ( reference_profile_transport_correction(i, j, k, grid, dynamics, name, advection, ρ_field, velocities, model_fields)
+             + c_div_ρU(i, j, k, grid, dynamics, velocities, c)
              - ∇_dot_Jᶜ(i, j, k, grid, ρ_field, closure, closure_fields, id, c, clock, model_fields, closure_buoyancy)
              + c_forcing(i, j, k, grid, clock, model_fields))
 end

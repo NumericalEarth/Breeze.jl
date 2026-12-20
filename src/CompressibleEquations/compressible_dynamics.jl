@@ -58,7 +58,7 @@ struct CompressibleDynamics{TD, D, DT, P, FT, RS, TM, CV, CM, Q, RP}
     contravariant_vertical_velocity :: CV      # w̃ diagnostic field (or Nothing)
     contravariant_vertical_momentum :: CM      # ρw̃ diagnostic field (or Nothing)
     dry_mass_fraction :: Q                     # qᵈ = ρᵈ/ρ cached at the x-, y-, and z-faces (diagnosed once per update)
-    reference_potential_temperature :: RP      # ReferenceProfile of θᵣ(z) transported in advective form on terrain grids (or Nothing)
+    reference_profiles :: RP                   # reference profiles of θ and qᵛ transported in advective form on terrain grids (or Nothing)
 end
 
 # Skeleton-only marker stored in the reference-spec slot for the default `reference_state = :auto`
@@ -200,7 +200,7 @@ Adapt.adapt_structure(to, dynamics::CompressibleDynamics) =
                          adapt(to, dynamics.contravariant_vertical_velocity),
                          adapt(to, dynamics.contravariant_vertical_momentum),
                          adapt(to, dynamics.dry_mass_fraction),
-                         adapt(to, dynamics.reference_potential_temperature))
+                         adapt(to, dynamics.reference_profiles))
 
 @regional CompressibleDynamics
 
@@ -315,10 +315,11 @@ function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, g
     dry_mass_fraction = (x=XFaceField(grid), y=YFaceField(grid), z=ZFaceField(grid))
     foreach(qᵈ -> fill!(qᵈ, 1), dry_mass_fraction) # parent array, halos included; per region on a multi-region grid
 
-    # On terrain-following grids, the reference θ profile whose transport the ρθ tendency takes in
-    # advective form (see `reference_profile_transport_correction` in `terrain_compressible_physics.jl`).
-    reference_potential_temperature = build_reference_potential_temperature(grid, terrain_metrics, reference_state,
-                                                                            auto_reference ? FT(288) : ref_spec)
+    # On terrain-following grids, the reference profiles of θ and of the moisture whose transport
+    # their tendencies take in advective form (see `reference_profile_transport_correction` in
+    # `terrain_compressible_physics.jl`).
+    reference_profiles = build_reference_profiles(grid, terrain_metrics, reference_state,
+                                                  auto_reference ? FT(288) : ref_spec)
 
     return CompressibleDynamics(dynamics.time_discretization, density, total_density, pressure,
                                 standard_pressure, base_pressure, reference_state,
@@ -326,7 +327,7 @@ function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, g
                                 contravariant_vertical_velocity,
                                 contravariant_vertical_momentum,
                                 dry_mass_fraction,
-                                reference_potential_temperature)
+                                reference_profiles)
 end
 
 #####
@@ -352,7 +353,7 @@ build_reference_state(grid, ::Nothing, ref_spec, base_pressure, standard_pressur
 
 # Height-coordinate grids transport every profile in flux form; the terrain-following method is in
 # `terrain_compressible_physics.jl`.
-build_reference_potential_temperature(grid, ::Nothing, reference_state, ref_spec) = nothing
+build_reference_profiles(grid, ::Nothing, reference_state, ref_spec) = nothing
 
 function seed_pressure!(pressure, grid, pressure_reference)
     arch = grid.architecture
@@ -446,7 +447,7 @@ with_time_discretization(dynamics::CompressibleDynamics, time_discretization) =
                          dynamics.contravariant_vertical_velocity,
                          dynamics.contravariant_vertical_momentum,
                          dynamics.dry_mass_fraction,
-                         dynamics.reference_potential_temperature)
+                         dynamics.reference_profiles)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

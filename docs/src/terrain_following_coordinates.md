@@ -560,6 +560,11 @@ than to round-off. The profile is rebuilt from the horizontal mean by
 reference (a constant ``θᵣ``) the correction vanishes, so supply a
 `reference_potential_temperature` close to the initial stratification.
 
+The moisture gets the same treatment, with the reference vapor mass fraction
+``qᵛᵣ`` (`reference_vapor_mass_fraction`, or the horizontal mean after
+`set!(model; compute_reference_state=true)`). With a dry reference ``qᵛᵣ = 0``
+and the moisture correction vanishes.
+
 ## The reference state and well-balancing
 
 ### Why a reference state at all

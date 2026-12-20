@@ -293,19 +293,22 @@ using Test
         @test maximum(ph₁) - minimum(ph₁) ≈ reference_range rtol=1e-2
     end
 
-    @testset "Flow along coordinate surfaces does not transport the reference θ across them" begin
+    @testset "Flow along coordinate surfaces does not transport the reference θ and qᵛ across them" begin
         # The contravariant ρw̃ = ρw − s ℑzℑx(ρu) averages ρu vertically, which removes a ρu that
         # alternates in sign from level to level. In flux form the s ρu part of the vertical flux
         # is what cancels the transport of θ(z) along the sloping coordinate surfaces, so that
         # pattern used to make θ′ = −u s ∂θ/∂z out of flow at constant height, and a stratified
         # atmosphere at rest over terrain grew a grid-scale mode. The reference profile is now
         # transported in advective form, with the Cartesian ρw, which that pattern does not reach.
+        # The moisture is stratified too and gets the same treatment.
         Nx, Nz = 12, 20
         Lx, Lz = 120000.0, 20000.0
         h₀, a = 2000.0, 10000.0
         p₀, N² = 101325.0, 1e-4
         g = ThermodynamicConstants().gravitational_acceleration
         θ(z) = 288 * exp(N² * z / g)
+        qᵛ₀, Hq = 0.01, 2500.0
+        qᵛ(z) = qᵛ₀ * exp(-z / Hq)
 
         z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1));
                                                         formulation = LinearDecay())
@@ -313,12 +316,13 @@ using Test
                                topology=(Periodic, Flat, Bounded))
         materialize_terrain!(grid, x -> h₀ * exp(-(x / a)^2))
 
-        dynamics = CompressibleDynamics(ExplicitTimeStepping(); base_pressure=p₀, reference_potential_temperature=θ)
+        dynamics = CompressibleDynamics(ExplicitTimeStepping(); base_pressure=p₀, reference_potential_temperature=θ,
+                                        reference_vapor_mass_fraction=qᵛ)
         model = AtmosphereModel(grid; dynamics)
 
         u₀ = 1e-3
         ρᵣ = model.dynamics.reference_state.density
-        set!(model; ρ=ρᵣ, θ=(x, z) -> θ(z), u=0, v=0, w=0, enforce_mass_conservation=false)
+        set!(model; ρ=ρᵣ, θ=(x, z) -> θ(z), qᵗ=(x, z) -> qᵛ(z), u=0, v=0, w=0, enforce_mass_conservation=false)
         ρu = model.momentum.ρu
         for k in 1:Nz, i in 1:Nx
             ρu[i, 1, k] = (-1)^k * u₀ * ρᵣ[i, 1, k]
@@ -333,6 +337,11 @@ using Test
         Gρθ = Array(interior(G.ρθ))[:, 1, :]
         Gθ = (Gρθ .- ρθ ./ ρᵈ .* Gρᵈ) ./ ρᵈ   # the advective-form θ tendency
 
+        ρ = Array(interior(model.dynamics.total_density))[:, 1, :]
+        ρqᵛ = Array(interior(model.moisture_density))[:, 1, :]
+        Gρqᵛ = Array(interior(G.ρqᵛ))[:, 1, :]
+        Gqᵛ = (Gρqᵛ .- ρqᵛ ./ ρ .* (Gρᵈ .+ Gρqᵛ)) ./ ρ   # the advective-form qᵛ tendency
+
         # What the flux form made of this flow: the full transport along the steepest surface.
         maximum_slope = h₀ / a * sqrt(2 / ℯ)
         spurious_tendency = u₀ * maximum_slope * N² / g * θ(0)
@@ -340,6 +349,12 @@ using Test
         # Above the ground the flow crosses no isentrope. At the ground it follows the terrain
         # (ρw = s ρu), which does lift air, so the lowest level is left out.
         @test maximum(abs, Gθ[:, 2:Nz]) < 1e-6 * spurious_tendency
+
+        # The moisture is carried by the total density and the dry air by ρᵈ, so the advective-form
+        # qᵛ tendency formed above keeps a residual of order qᵛ² from interpolating the two
+        # densities; the spurious transport it is tested against is of order qᵛ.
+        spurious_moisture_tendency = u₀ * maximum_slope * qᵛ₀ / Hq
+        @test maximum(abs, Gqᵛ[:, 2:Nz]) < 1e-2 * spurious_moisture_tendency
     end
 
     @testset "Bulk fluxes diagnose live pressure at the terrain surface" begin
