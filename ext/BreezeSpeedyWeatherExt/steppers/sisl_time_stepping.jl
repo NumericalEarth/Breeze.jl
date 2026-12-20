@@ -1327,7 +1327,9 @@ function sisl_step_body!(model, Δt, callbacks, ts, op, prognostic, Gⁿ, N⁻, 
             # hsd check 2: Π_d from the departure PRESSURE. On σ, p = σ pˢ, so Π_d = Π_k ((σ̃_k − Δσ)/σ̃_k)^κ (pˢ_d/pˢ)^κ with σ̃_k the
             # σ of the arrival layer Π (Π_k = (σ̃_k pˢ/p₀)^κ), Δσ the trajectory's own displacement, and (pˢ_d)^κ interpolated
             # horizontally (smooth) instead of the curved Π in the vertical
-            κ = convert(FT, 287.0 / 1004.5); p₀ = convert(FT, 1e5)
+            constants = model.thermodynamic_constants
+            κ = convert(FT, dry_air_gas_constant(constants) / constants.dry_air.heat_capacity)
+            p₀ = convert(FT, model.dynamics.standard_pressure)
             Πa = columns(model.dynamics.exner_function); pˢa = reshape(surface(xⁿ.pˢ), :, 1)
             columns(Πd) .= pˢa .^ κ                              # interpolate pˢ^κ (the same value on every level of a column)
             sisl_interpolate_scalars!((Πd,), buffers, geometry, ts.interpolation, pˢⁿ, pˢⁿ; limiter = false, fixer = false)
