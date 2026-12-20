@@ -82,11 +82,15 @@ ncpu = max(1, (tot_threads * 2) ÷ 3)
 ngpu = max(1, tot_threads - ncpu)
 cpu_semaphore = Base.Semaphore(ncpu)
 gpu_semaphore = Base.Semaphore(ngpu)
+# LLVM's store merging and post-RA scheduling take superlinear time on the huge host functions
+# of models on multi-region grids
+llvm_args = "-combiner-store-merging=false -post-RA-scheduler=false"
 @time "literate" @sync for example in examples
     script_file = example.basename * ".jl"
     script_path = joinpath(examples_src_dir, script_file)
     Threads.@spawn :interactive Base.acquire(example.gpu ? gpu_semaphore : cpu_semaphore) do
-        run(`$(Base.julia_cmd()) --color=yes --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "literate.jl")) $(script_path) $(literated_dir)`)
+        cmd = `$(Base.julia_cmd()) --color=yes --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "literate.jl")) $(script_path) $(literated_dir)`
+        run(addenv(cmd, "JULIA_LLVM_ARGS" => llvm_args))
     end
 end
 
