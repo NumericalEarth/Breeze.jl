@@ -51,6 +51,7 @@ const TEST_GROUPS = Dict(
         "terrain_divergence_damping",
         "terrain_following_latlon",
         "tke_closure_configurations",
+        "tke_closure_compressible_stratification",
         "unit_tests",
         "utils",
         "yin_yang_atmosphere_model",
