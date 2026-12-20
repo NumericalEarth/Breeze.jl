@@ -33,7 +33,7 @@ const SubstepperFreeMultirateStep = MultirateInfinitesimalStep{<:Any, <:Any, <:A
 Oceananigans.prognostic_state(::SubstepperFreeMultirateStep) = nothing
 
 function assemble_single_column_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt)
-    for name in keys(prognostic_fields(model))
+    foreach_name(keys(prognostic_fields(model))) do name
         assemble_stage_forcing!(ts, model, Δt, name, SlowTendencySplit())
     end
     return nothing

@@ -167,7 +167,7 @@ The [`SingleStateRecombination`](@ref Breeze.AtmosphereModels.SingleStateRecombi
 stage of fraction `β`: the state Uⁿ alone (weight 1) and the slow tendency of the stage before it alone.
 """
 function wicker_skamarock_recombination(ts::AcousticRungeKutta3, β)
-    i = β == ts.β₁ ? 1 : β == ts.β₂ ? 2 : 3
+    i = ifelse(β == ts.β₁, 1, ifelse(β == ts.β₂, 2, 3))
     return SingleStateRecombination(i, 3, ts.closure_storage)
 end
 

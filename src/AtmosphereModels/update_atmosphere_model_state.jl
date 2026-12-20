@@ -848,8 +848,8 @@ Fields
 - `stage`, `stages`: ``i`` and the number of stages ``s``.
 - `storage`: what the closure keeps from stage to stage (see [`closure_stage_storage`](@ref)).
 """
-struct SingleStateRecombination{S}
-    stage :: Int
+struct SingleStateRecombination{S, I}
+    stage :: I # The acoustic stage index can be traced by Reactant.
     stages :: Int
     storage :: S
 end
