@@ -1079,6 +1079,7 @@ function sisl_interp_reference(θ_ref, geometry)
     SISL_INTERP_REFERENCE[] === :none && return zero(θ_ref)          # hsd: interpolate the full χ (pair = identity), (AS)δ stays in G and L
     h = vec(Array(θ_ref)); Nz = length(h)
     SISL_INTERP_REFERENCE[] === :constant && return similar(θ_ref) .= sum(h) / Nz
+    # :linear is a test fixture: it ignores the grid and θ_ref and is meaningful only on the ext_sisl_step grid
     σc = collect(range(1 - 0.5 / Nz, 0.5 / Nz, length = Nz))       # test only: uniform σ (the ext_sisl_step grid)
     lin = 300 .+ 100 .* (1 .- σc)
     out = similar(θ_ref); copyto!(out, reshape(lin, 1, 1, Nz)); return out
@@ -1152,6 +1153,8 @@ function sisl_kernels(ts, model)
         else
             Π_θ = Π
         end
+        # Note: θ_ref uses the scalar Tr, not Trv (SISL_SI_TR_TOP), and Π_θ may differ from V.Π (SISL_THETA_REF_DYN_EXNER),
+        # so with those options from_operator_units! does not remove exactly the operator's own top-layer mass block
         θ_ref = on_architecture(arch, eltype(grid).(reshape(Tr ./ Π_θ, 1, 1, Nz)))
         ASᵀ = on_architecture(arch, eltype(grid).(transpose(AS)))
         σc = (σᶠ[1:Nz] .+ σᶠ[2:Nz+1]) ./ 2; θc = Tr ./ Π_θ
