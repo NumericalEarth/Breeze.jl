@@ -537,3 +537,19 @@ panel_minimum(field, r) = minimum(Array(parent(getregion(field, r))))
         end
     end
 end
+
+@testset "ConvexLinearMIS6 on both Yin–Yang panels" begin
+    grid = YinYangGrid(CPU(), Float64; size=(48, 16, 8), z=(0, 10000), halo=(4, 4, 3))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    model = AtmosphereModel(grid; dynamics, timestepper=:MultirateInfinitesimalStep,
+                            timestepper_kwargs=(; coefficients=:ConvexLinearMIS6), advection=WENO(order=5))
+    set!(model; θ=(λ, φ, z) -> 300 + 0.1 * sind(λ) * cosd(φ), ρ=HydrostaticallyBalancedDensity())
+    time_step!(model, 1.0)
+    for r in 1:2
+        u = interior(getregion(model.velocities.u, r))
+        @test all(isfinite, u)
+        @test maximum(abs, u) > 0
+    end
+    TS = Breeze.TimeSteppers
+    @test_throws ArgumentError TS.validate_stage_storage(TS.AccumulatorStorage(), grid, :unsupported)
+end

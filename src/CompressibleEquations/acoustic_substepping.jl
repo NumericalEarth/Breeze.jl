@@ -1663,6 +1663,21 @@ vertical_residual(residual) = residual.ρw
 # over terrain includes the halos (`stage_assembly_parameters`).
 fill_residual_halos!(residual, model) = nothing
 
+# On a `MultiRegionGrid` every stage is assembled halos included, and the residuals of the horizontal
+# momentum are exchanged as the pair the momentum itself is.
+fill_residual_halos!(residual::NamedTuple, model) = fill_residual_halos!(residual, model, model.grid)
+fill_residual_halos!(residual::NamedTuple, model, grid) = nothing
+fill_residual_halos!(residual::NamedTuple, model, grid::MultiRegionGrids) = fill_residual_field_halos!(residual, grid)
+
+fill_residual_field_halos!(residual, grid) = foreach(fill_halo_regions!, residual)
+
+function fill_residual_field_halos!(residual, grid::MultiRegionGrids)
+    fill_halo_regions!((residual.ρu, residual.ρv))
+    fill_halo_regions!((residual.ρ, residual.ρᵡ))
+    fill_halo_regions!(residual.ρw)
+    return nothing
+end
+
 # Explicit forward step for horizontal momentum perturbations (ρu)′, (ρv)′.
 # Linearized at Uᴸ, the horizontal pressure gradient splits as
 #
