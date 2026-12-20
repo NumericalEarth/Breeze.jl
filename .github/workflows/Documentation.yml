@@ -59,7 +59,7 @@ jobs:
       volumes:
         # Mount host `/usr/local` so that we can delete some stuff afterwards
         - /usr/local:/host-usr-local
-    timeout-minutes: 120
+    timeout-minutes: 160
     steps:
       - name: df before cleanup
         run: |
@@ -100,7 +100,7 @@ jobs:
         background: true
       - name: Build documentation
         shell: bash
-        timeout-minutes: 110
+        timeout-minutes: 150
         run:
           julia --color=yes --project=docs --threads 1,$(($(nproc)-1)) docs/make.jl
         env:

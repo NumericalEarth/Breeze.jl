@@ -28,30 +28,8 @@ using Test
     # Analytical decay factor after time t with diffusivity κ
     analytical_decay(κ, t) = exp(-κ * k^2 * t)
 
-    @testset "Implicit scalar diffusion matches analytical solution" begin
-        κ = FT(10)
-        Δt = FT(1)
-        Nt = 10
-        t_final = Δt * Nt
-
-        closure = VerticalScalarDiffusivity(vitd; κ)
-        model = AtmosphereModel(grid; closure, advection=nothing, tracers=:ρc)
-
-        set!(model; ρc = (x, y, z) -> cosine(z))
-        ρc₀ = sum(interior(model.tracers.ρc) .^ 2)
-
-        for _ in 1:Nt
-            time_step!(model, Δt)
-        end
-
-        # Compare numerical decay to analytical decay
-        ρc₁ = sum(interior(model.tracers.ρc) .^ 2)
-        numerical_decay = sqrt(ρc₁ / ρc₀)
-        expected_decay = analytical_decay(κ, t_final)
-
-        @test isapprox(numerical_decay, expected_decay, rtol=0.05)
-    end
-
+    # Implicit diffusion of momentum and of a scalar, each against its analytical decay, is checked
+    # in one model in "Implicit diffusion with both ν and κ matches analytical solutions".
     @testset "Implicit and explicit diffusion match analytical solution" begin
         κ = FT(1)
         Δt = FT(0.5)
@@ -88,29 +66,6 @@ using Test
 
         # And they should match each other closely
         @test isapprox(numerical_decay_implicit, numerical_decay_explicit, rtol=0.01)
-    end
-
-    @testset "Implicit viscosity matches analytical solution" begin
-        ν = FT(10)
-        Δt = FT(1)
-        Nt = 10
-        t_final = Δt * Nt
-
-        closure = VerticalScalarDiffusivity(vitd; ν)
-        model = AtmosphereModel(grid; closure, advection=nothing)
-
-        set!(model; ρu = (x, y, z) -> cosine(z))
-        ρu₀ = sum(interior(model.momentum.ρu) .^ 2)
-
-        for _ in 1:Nt
-            time_step!(model, Δt)
-        end
-
-        ρu₁ = sum(interior(model.momentum.ρu) .^ 2)
-        numerical_decay = sqrt(ρu₁ / ρu₀)
-        expected_decay = analytical_decay(ν, t_final)
-
-        @test isapprox(numerical_decay, expected_decay, rtol=0.05)
     end
 
     @testset "Implicit diffusion with both ν and κ matches analytical solutions" begin
@@ -367,7 +322,7 @@ end
             coefficient(marker, k, advection) = @allowscalar Oceananigans.Solvers.get_coefficient(
                 1, 1, k, grid, marker, nothing, ZDirection(),
                 model.closure, model.closure_fields, nothing, Center(), Center(), Face(),
-                Δt, model.clock, Oceananigans.fields(model), advection, nothing, ρ, bcs..., ρw)
+                Δt, model.clock, Oceananigans.fields(model), advection, nothing, ρ, bcs..., ρw, nothing)
 
             du(k, advection=scheme) = coefficient(VerticallyImplicitDiffusionUpperDiagonal(), k, advection)
             dl(k, advection=scheme) = coefficient(VerticallyImplicitDiffusionLowerDiagonal(), k, advection)
@@ -470,10 +425,10 @@ end
     field_bcs(q) = (q.boundary_conditions.top, q.boundary_conditions.bottom, q.boundary_conditions.immersed, q)
 
     # The argument list `implicit_step!` calls the solver with, `(advection, w, density)` and the
-    # field's three boundary conditions, then the field itself, last.
+    # field's three boundary conditions, then the field itself and its forcing.
     coefficient_arguments(marker, ℓz, id, bcs) =
         (1, 1, 8, grid, marker, nothing, ZDirection(),
-         model.closure, model.closure_fields, id, c, c, ℓz, 1.0, clock, mf, scheme, w, ρ, bcs...)
+         model.closure, model.closure_fields, id, c, c, ℓz, 1.0, clock, mf, scheme, w, ρ, bcs..., nothing)
 
     # `ρc` at z-Centers and `ρw` at z-Faces take the same seam and differ only in `ℓz`, which
     # selects the mirrored coefficients.

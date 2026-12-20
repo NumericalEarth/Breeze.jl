@@ -28,7 +28,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel,
     add_sedimentation_tendency!, explicit_condensate_mass_fluxes, radiation_flux_divergence,
     materialize_formulation, specific_prognostic_moisture, moisture_prognostic_name,
     prognostic_field_names, grid_microphysical_state, microphysical_tendencies,
-    condensate_liquid_fraction
+    microphysical_tendencies_are_fused, condensate_liquid_fraction
 using Breeze.AtmosphereModels.Diagnostics: Diagnostics
 using Breeze.Thermodynamics: MoistEntropyState, LiquidIceDensityState,
     moist_entropy, temperature, vapor_entropy, liquid_entropy, ice_entropy,

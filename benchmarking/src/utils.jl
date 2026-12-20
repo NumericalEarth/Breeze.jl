@@ -12,9 +12,21 @@ function memory_reclaim(arch)
     end
 end
 
-reactant_compile_options() = Reactant.CompileOptions(raise = true,
-                                                     raise_first = true,
-                                                     sync = true)
+# The options Oceananigans compiles its Reactant tests with, which exclude optimization patterns that
+# are slow to compile. Keyword arguments override them.
+function baseline_compile_options(; kwargs...)
+    OceananigansReactantExt = Base.get_extension(Oceananigans, :OceananigansReactantExt)
+    return OceananigansReactantExt.reactant_compile_options(; kwargs...)
+end
+
+# The baseline and two more options for the traced loop over the three RK3 stages:
+#
+# - `unroll_threshold = 2` keeps it a loop: by default Enzyme-JAX unrolls loops of up to 4 iterations.
+# - Loop-invariant code motion is off because it hoists values that depend on the traced stage, such as
+#   the acoustic substep size, out of the substep loop, where they are stored as full 3D arrays that
+#   every substep reads back.
+reactant_compile_options() = baseline_compile_options(unroll_threshold = 2,
+                                                      disable_licm_optimization_passes = true)
 
 """
     benchmark_time_stepping(model;
@@ -102,15 +114,14 @@ function benchmark_time_stepping(model;
         if ad
             θ_init  = CenterField(grid); set!(θ_init,  (args...) -> FT(300.0))
             dθ_init = CenterField(grid); set!(dθ_init, 0)
-            dmodel  = Enzyme.make_zero(model)
             if verbose
-                @info "  Compiling grad_loss!(model, dmodel, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=true)..."
+                @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=true)..."
             end
             compiled_grad!, compile_timings = timed_reactant_compile() do
                 Reactant.@compile compile_options=reactant_compile_options() grad_loss!(
-                    model, dmodel, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
+                    model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
             end
-            invoke! = () -> compiled_grad!(model, dmodel, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
+            invoke! = () -> compiled_grad!(model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
         else
             if verbose
                 @info "  Compiling step_loop!(model, Δt, $(time_steps)) with Reactant (raise=true)..."

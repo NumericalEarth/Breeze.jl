@@ -20,6 +20,7 @@ export
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 using Breeze.Solvers: SecantSolver
+using Breeze.Utils: @regional
 
 using Breeze.Thermodynamics:
     Thermodynamics,
@@ -28,7 +29,6 @@ using Breeze.Thermodynamics:
     liquid_latent_heat,
     mixture_gas_constant,
     mixture_heat_capacity,
-    relative_humidity,
     saturation_specific_humidity,
     saturation_vapor_pressure,
     equilibrium_saturation_specific_humidity,

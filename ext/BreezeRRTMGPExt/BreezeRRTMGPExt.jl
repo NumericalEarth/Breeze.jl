@@ -3,7 +3,7 @@ module BreezeRRTMGPExt
 using Breeze
 using Breeze.AtmosphereModels: GrayOptics, ClearSkyOptics, AllSkyOptics, ConstantRadiusParticles, materialize_surface_property,
                                dynamics_pressure, total_density, resolve_column_batch_rows,
-                               column_index,
+                               column_index, column_longitude, column_latitude,
                                validate_surface_fractions, constant_field_property, resolve_surface_albedos,
                                maybe_infer_solar_position, initialize_cos_zenith!, fill_columns!,
                                approximate_radiation_updates, solves_longwave_response, surface_temperature_bounds,

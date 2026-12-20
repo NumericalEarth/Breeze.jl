@@ -3,6 +3,8 @@ struct FlatauPolynomial{FT}
     ice_coefficients :: NTuple{9, FT}
     reference_temperature :: FT
     minimum_temperature_offset :: FT
+    liquid_tail :: NTuple{2, FT}
+    ice_tail :: NTuple{2, FT}
 end
 
 function Base.summary(fp::FlatauPolynomial{FT}) where FT
@@ -18,8 +20,10 @@ function Adapt.adapt_structure(to, fp::FlatauPolynomial)
     ice = adapt(to, fp.ice_coefficients)
     Tᵣ = adapt(to, fp.reference_temperature)
     δT = adapt(to, fp.minimum_temperature_offset)
+    liquid_tail = adapt(to, fp.liquid_tail)
+    ice_tail = adapt(to, fp.ice_tail)
     FT = typeof(Tᵣ)
-    return FlatauPolynomial{FT}(liquid, ice, Tᵣ, δT)
+    return FlatauPolynomial{FT}(liquid, ice, Tᵣ, δT, liquid_tail, ice_tail)
 end
 
 """
@@ -35,14 +39,23 @@ pᵛ⁺(T) = \\sum_{n=0}^{8} aₙ (T - Tᵣ)^n ,
 
 with `reference_temperature` ``Tᵣ = 273.16`` K and the relative-error-norm coefficient
 sets (their Tables 3 and 4), which are the fits in operational use in WRF-family
-microphysics. The temperature argument is clamped below at
-``Tᵣ -`` `minimum_temperature_offset` (80 K), the fits' stated range of validity.
+microphysics. The fits are valid down to ``Tₘ = Tᵣ -`` `minimum_temperature_offset`
+(80 K below ``Tᵣ``). Below ``Tₘ`` the saturation vapor pressure follows a Clausius–Clapeyron
+tail that matches the fit's value and slope at ``Tₘ``,
+
+```math
+pᵛ⁺(T) = pᵛ⁺(Tₘ) \\exp \\left [ b (1/Tₘ - 1/T) \\right ] , \\qquad b = \\frac{Tₘ^2}{pᵛ⁺(Tₘ)} \\frac{𝖽pᵛ⁺}{𝖽T}(Tₘ) ,
+```
+
+so ``pᵛ⁺`` stays continuous, increasing and continuously differentiable across ``Tₘ`` and
+vanishes as ``T → 0``. Holding ``pᵛ⁺`` fixed below ``Tₘ`` instead would make the saturation
+specific humidity at fixed density, ``pᵛ⁺ / (ρ Rᵛ T)``, decrease with warming below ``Tₘ``,
+which the tropical tropopause (about 190 K) reaches.
 
 Compared to the default integrated Clausius–Clapeyron formulation the polynomial agrees
-to within 0.2 % (liquid, 233–313 K) while replacing a `^` and an `exp` with a
-branch-free Horner chain — approximately 70× cheaper per call on CPU Float64 and free of
-the FP64 transcendental penalty on GPUs. See `ClausiusClapeyron` and `TetensFormula` for
-the alternative formulations.
+to within 0.2 % (liquid, 233–313 K) while replacing the `^` with a Horner chain. The
+low-temperature tail is selected with `ifelse`, so every call also evaluates one `exp`. See `ClausiusClapeyron` and
+`TetensFormula` for the alternative formulations.
 
 Example
 =======
@@ -70,10 +83,32 @@ function FlatauPolynomial(FT = Oceananigans.defaults.FloatType;
                           reference_temperature = 273.16,
                           minimum_temperature_offset = 80)
 
-    return FlatauPolynomial{FT}(map(c -> convert(FT, c), Tuple(liquid_coefficients)),
-                                map(c -> convert(FT, c), Tuple(ice_coefficients)),
-                                convert(FT, reference_temperature),
-                                convert(FT, minimum_temperature_offset))
+    liquid_coefficients = Tuple(liquid_coefficients)
+    ice_coefficients = Tuple(ice_coefficients)
+    Tᵣ = convert(FT, reference_temperature)
+    δT = convert(FT, minimum_temperature_offset)
+
+    return FlatauPolynomial{FT}(map(c -> convert(FT, c), liquid_coefficients),
+                                map(c -> convert(FT, c), ice_coefficients),
+                                Tᵣ, δT,
+                                flatau_tail(FT, liquid_coefficients, Tᵣ, δT),
+                                flatau_tail(FT, ice_coefficients, Tᵣ, δT))
+end
+
+# The value pₘ and exponent b = Tₘ² p′(Tₘ) / pₘ of the Clausius–Clapeyron tail pₘ exp[b (1/Tₘ - 1/T)]
+# below Tₘ = Tᵣ - δT, which match the value and slope of the polynomial at Tₘ, computed once at
+# construction. The polynomial cancels to about 10⁻⁵ of its largest term at Tₘ, so in Float32 its
+# value there is in error by about 1 % and its log-derivative by a few percent. pₘ is the polynomial
+# in `FT`, as evaluated above Tₘ, so that pᵛ⁺ stays continuous; b is computed in Float64, so that the
+# tail does not compound the error in the slope as T falls.
+function flatau_tail(FT, coefficients, Tᵣ, δT)
+    xₘ = - δT
+    pₘ = evalpoly(xₘ, map(c -> convert(FT, c), coefficients))
+    a = map(Float64, coefficients)
+    x64 = Float64(xₘ)
+    derivative_coefficients = ntuple(n -> n * a[n+1], length(a) - 1)
+    b = (Float64(Tᵣ) + x64)^2 * evalpoly(x64, derivative_coefficients) / evalpoly(x64, a)
+    return (pₘ, convert(FT, b))
 end
 
 """
@@ -84,6 +119,20 @@ for saturation vapor pressure calculations.
 """
 const FlatauPolynomialThermodynamicConstants{FT, C, I, FP<:FlatauPolynomial} = ThermodynamicConstants{FT, C, I, FP}
 
+# The polynomial `coefficients` in x = T - Tᵣ above Tₘ = Tᵣ - δT, and below Tₘ the
+# Clausius–Clapeyron `tail` pₘ exp[b (1/Tₘ - 1/T)] (see `flatau_tail`). Both are evaluated and
+# `ifelse` selects one, so the function has no branch on the temperature (GPU kernels, Reactant
+# tracing, AD). The tail's argument is clamped at Tₘ above Tₘ, where its value is discarded.
+@inline function flatau_saturation_vapor_pressure(T, fp, coefficients, (pₘ, b))
+    x = T - fp.reference_temperature
+    xₘ = - fp.minimum_temperature_offset
+    Tₘ = fp.reference_temperature + xₘ
+    Tᵗ = min(T, Tₘ)
+    polynomial = evalpoly(x, coefficients)
+    tail = pₘ * exp(b * (1 / Tₘ - 1 / Tᵗ))
+    return ifelse(x >= xₘ, polynomial, tail)
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -92,8 +141,7 @@ Flatau et al. (1992) eighth-order polynomial in ``T - Tᵣ``.
 """
 @inline function saturation_vapor_pressure(T, constants::FlatauPolynomialThermodynamicConstants, ::PlanarLiquidSurface)
     fp = constants.saturation_vapor_pressure
-    x = max(T - fp.reference_temperature, -fp.minimum_temperature_offset)
-    return evalpoly(x, fp.liquid_coefficients)
+    return flatau_saturation_vapor_pressure(T, fp, fp.liquid_coefficients, fp.liquid_tail)
 end
 
 """
@@ -104,8 +152,7 @@ Flatau et al. (1992) eighth-order polynomial in ``T - Tᵣ``.
 """
 @inline function saturation_vapor_pressure(T, constants::FlatauPolynomialThermodynamicConstants, ::PlanarIceSurface)
     fp = constants.saturation_vapor_pressure
-    x = max(T - fp.reference_temperature, -fp.minimum_temperature_offset)
-    return evalpoly(x, fp.ice_coefficients)
+    return flatau_saturation_vapor_pressure(T, fp, fp.ice_coefficients, fp.ice_tail)
 end
 
 """

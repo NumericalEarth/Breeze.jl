@@ -33,7 +33,9 @@ function AtmosphereModels.compute_thermodynamic_tendency!(model::MoistEntropyMod
 
     # The water species the microphysics changes, as a compile-time tuple: the vapor density
     # first, then the prognostic microphysical fields.
-    names = (moisture_prognostic_name(microphysics), prognostic_field_names(microphysics)...)
+    # A fused microphysics kernel adds the entropy of its budgeted transfers itself
+    # (`add_microphysical_thermodynamic_source!`); then this kernel takes no names, and no source.
+    names = entropy_source_names(microphysics)
 
     ρη_args = (
         Val(1),
@@ -129,7 +131,15 @@ end
 # The microphysics reports the latent heating only through the water tendencies (the
 # temperature then follows from the conserved internal energy), so nothing is counted twice.
 
+entropy_source_names(microphysics) =
+    entropy_source_names(microphysics, microphysical_tendencies_are_fused(microphysics))
+
+entropy_source_names(microphysics, fused) =
+    fused ? () : (moisture_prognostic_name(microphysics), prognostic_field_names(microphysics)...)
+
 @inline microphysical_entropy_source(i, j, k, grid, ::Nothing, ::Val, args...) = zero(grid)
+@inline microphysical_entropy_source(i, j, k, grid, microphysics, ::Val{()}, args...) = zero(grid)
+@inline microphysical_entropy_source(i, j, k, grid, ::Nothing, ::Val{()}, args...) = zero(grid)
 
 @inline function microphysical_entropy_source(i, j, k, grid, microphysics, ::Val{names}, formulation,
                                               dynamics, constants, specific_prognostic_moisture,
@@ -142,13 +152,32 @@ end
     ℳ = grid_microphysical_state(i, j, k, grid, microphysics, microphysical_fields, ρ, 𝒰, velocities)
     Ṡ = microphysical_tendencies(microphysics, names, ρ, ℳ, 𝒰, constants)
 
+    return phase_change_entropy_source(microphysics, names, Ṡ, T, ρ * q.vapor, constants)
+end
+
+# σᵐ from the tendencies Ṡ of the water densities `names` (the vapor first), at temperature T and
+# vapor density ρᵛ.
+@inline function phase_change_entropy_source(microphysics, names, Ṡ, T, ρᵛ, constants)
     Ṡᵛ = first(Ṡ)
     Ṡⁱ = ice_phase_tendency(microphysics, Base.tail(names), Base.tail(Ṡ))
 
-    Δ𝒢ᵛ = vapor_liquid_gibbs_difference(T, ρ * q.vapor, constants)
+    Δ𝒢ᵛ = vapor_liquid_gibbs_difference(T, ρᵛ, constants)
     Δ𝒢ⁱ = ice_liquid_gibbs_difference(T, constants)
 
     return - (Δ𝒢ᵛ * Ṡᵛ + Δ𝒢ⁱ * Ṡⁱ) / T
+end
+
+# The same source from the budgeted tendencies `Gᵖ` of a fused microphysics kernel, which applies
+# them to the water (see `AtmosphereModels.microphysical_tendencies_are_fused`).
+AtmosphereModels.fused_thermodynamic_tendency(::MoistEntropyFormulation, Gⁿ) = Gⁿ.ρη
+
+@inline function AtmosphereModels.add_microphysical_thermodynamic_source!(Gρη, i, j, k, ::MoistEntropyFormulation,
+                                                                         microphysics, names, Gᵖ, ρ, 𝒰, constants)
+    T = temperature(𝒰, constants)
+    q = 𝒰.moisture_mass_fractions
+    Ṡ = values(NamedTuple{names}(Gᵖ))
+    @inbounds Gρη[i, j, k] += phase_change_entropy_source(microphysics, names, Ṡ, T, ρ * q.vapor, constants)
+    return nothing
 end
 
 # Σ (1 − fˣ) Ṡˣ over the condensate masses, with fˣ the liquid fraction; fields that are not

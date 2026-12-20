@@ -7,13 +7,14 @@ export div_ρUc,
        tracer_mass_flux_z
 
 using Oceananigans.Advection:
+    Advection as OceananigansAdvection,
     _advective_tracer_flux_x,
     _advective_tracer_flux_y,
     _advective_tracer_flux_z,
     AdaptiveImplicitVerticalAdvection,
-    _biased_interpolate_xᶠᵃᵃ,
-    _biased_interpolate_yᵃᶠᵃ,
-    _biased_interpolate_zᵃᵃᶠ,
+    biased_interpolate_xᶠᶜᶜ,
+    biased_interpolate_yᶜᶠᶜ,
+    biased_interpolate_zᶜᶜᶠ,
     BoundsPreservation,
     BoundsPreservingWENO,
     LeftBias,
@@ -36,6 +37,8 @@ using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δz�
 using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.TimeSteppers: time_discretization
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+
+using Breeze.TimeSteppers: MassConsistentVelocity
 
 using ..AtmosphereModels:
     AtmosphereModels,
@@ -60,22 +63,22 @@ const AIVA = AdaptiveImplicitVerticalAdvection
 # fluxes moves exactly the mass `div_ρUc` moves.
 @inline function tracer_mass_flux_x(i, j, k, grid, ρ, advection::BoundsPreservingWENO, u, c)
     θ = advection.bounds.limiter
-    cᴸ = rescaled_reconstruction(_biased_interpolate_xᶠᵃᵃ(i, j, k, grid, advection, LeftBias,  c), i-1, j, k, grid, θ, c)
-    cᴿ = rescaled_reconstruction(_biased_interpolate_xᶠᵃᵃ(i, j, k, grid, advection, RightBias, c), i,   j, k, grid, θ, c)
+    cᴸ = rescaled_reconstruction(biased_interpolate_xᶠᶜᶜ(i, j, k, grid, advection, LeftBias,  c), i-1, j, k, grid, θ, c)
+    cᴿ = rescaled_reconstruction(biased_interpolate_xᶠᶜᶜ(i, j, k, grid, advection, RightBias, c), i,   j, k, grid, θ, c)
     return ℑxᶠᵃᵃ(i, j, k, grid, ρ) * Axᶠᶜᶜ(i, j, k, grid) * upwind_biased_product(@inbounds(u[i, j, k]), cᴸ, cᴿ)
 end
 
 @inline function tracer_mass_flux_y(i, j, k, grid, ρ, advection::BoundsPreservingWENO, v, c)
     θ = advection.bounds.limiter
-    cᴸ = rescaled_reconstruction(_biased_interpolate_yᵃᶠᵃ(i, j, k, grid, advection, LeftBias,  c), i, j-1, k, grid, θ, c)
-    cᴿ = rescaled_reconstruction(_biased_interpolate_yᵃᶠᵃ(i, j, k, grid, advection, RightBias, c), i, j,   k, grid, θ, c)
+    cᴸ = rescaled_reconstruction(biased_interpolate_yᶜᶠᶜ(i, j, k, grid, advection, LeftBias,  c), i, j-1, k, grid, θ, c)
+    cᴿ = rescaled_reconstruction(biased_interpolate_yᶜᶠᶜ(i, j, k, grid, advection, RightBias, c), i, j,   k, grid, θ, c)
     return ℑyᵃᶠᵃ(i, j, k, grid, ρ) * Ayᶜᶠᶜ(i, j, k, grid) * upwind_biased_product(@inbounds(v[i, j, k]), cᴸ, cᴿ)
 end
 
 @inline function tracer_mass_flux_z(i, j, k, grid, ρ, advection::BoundsPreservingWENO, w, c)
     θ = advection.bounds.limiter
-    cᴸ = rescaled_reconstruction(_biased_interpolate_zᵃᵃᶠ(i, j, k, grid, advection, LeftBias,  c), i, j, k-1, grid, θ, c)
-    cᴿ = rescaled_reconstruction(_biased_interpolate_zᵃᵃᶠ(i, j, k, grid, advection, RightBias, c), i, j, k,   grid, θ, c)
+    cᴸ = rescaled_reconstruction(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, LeftBias,  c), i, j, k-1, grid, θ, c)
+    cᴿ = rescaled_reconstruction(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, RightBias, c), i, j, k,   grid, θ, c)
     return ℑzᵃᵃᶠ(i, j, k, grid, ρ) * Azᶜᶜᶠ(i, j, k, grid) * upwind_biased_product(@inbounds(w[i, j, k]), cᴸ, cᴿ)
 end
 
@@ -99,6 +102,18 @@ end
     return V⁻¹ᶜᶜᶜ(i, j, k, grid) * (div_x + div_y + div_z)
 end
 
+# The horizontal part of `div_ρUc`, from the same face fluxes
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, advection, ρ, U, c) =
+    V⁻¹ᶜᶜᶜ(i, j, k, grid) * (δxᶜᵃᵃ(i, j, k, grid, tracer_mass_flux_x, ρ, advection, U.u, c) +
+                             δyᵃᶜᵃ(i, j, k, grid, tracer_mass_flux_y, ρ, advection, U.v, c))
+
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, ::Nothing, ρ, U, c) = zero(grid)
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, ::BoundsPreservingWENO, ρ, U, ::ZeroField) = zero(grid)
+
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, advection::BoundsPreservingWENO, ρ, U, c) =
+    V⁻¹ᶜᶜᶜ(i, j, k, grid) * (bounded_tracer_flux_divergence_x(i, j, k, grid, advection, ρ, U.u, c) +
+                             bounded_tracer_flux_divergence_y(i, j, k, grid, advection, ρ, U.v, c))
+
 # A bounds-preserving WENO whose vertical time discretization is adaptive-implicit.
 const BoundsPreservingAVIDWENO = WENO{<:Any, <:Any, <:Any, <:AdaptiveVerticallyImplicitDiscretization, <:BoundsPreservation}
 
@@ -118,6 +133,11 @@ Adapt.adapt_structure(to, v::ExplicitVerticalVelocity) =
 @inline Base.getindex(v::ExplicitVerticalVelocity, i, j, k) =
     @inbounds explicit_velocity_scaleᶜᶜᶠ(i, j, k, v.grid, v.advection_scheme, v.time_discretization,
                                          v.vertical_velocity) * v.vertical_velocity[i, j, k]
+
+# A velocity that is the explicitly transported one already is taken as it is: where the explicit
+# fraction is limited, scaling it again would take off what it adds to the limited velocity.
+@inline OceananigansAdvection.explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, scheme, ::AdaptiveVerticallyImplicitDiscretization,
+                                                        ::ExplicitVerticalVelocity{<:Any, <:Any, <:Any, <:MassConsistentVelocity}) = one(grid)
 
 # Disambiguates against the `ZeroField` shortcut above.
 @inline AtmosphereModels.div_ρUc(i, j, k, grid, ::BoundsPreservingAVIDWENO, ρ, U, ::ZeroField) = zero(grid)
@@ -198,10 +218,10 @@ end
 @inline function bounded_face_reconstructions(i, j, k, grid, advection::BoundsPreservingWENO, c)
     θ = advection.bounds.limiter
 
-    c₊ᴸ = _biased_interpolate_zᵃᵃᶠ(i, j, k+1, grid, advection, LeftBias,  c)
-    c₊ᴿ = _biased_interpolate_zᵃᵃᶠ(i, j, k+1, grid, advection, RightBias, c)
-    c₋ᴸ = _biased_interpolate_zᵃᵃᶠ(i, j, k,   grid, advection, LeftBias,  c)
-    c₋ᴿ = _biased_interpolate_zᵃᵃᶠ(i, j, k,   grid, advection, RightBias, c)
+    c₊ᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k+1, grid, advection, LeftBias,  c)
+    c₊ᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k+1, grid, advection, RightBias, c)
+    c₋ᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k,   grid, advection, LeftBias,  c)
+    c₋ᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k,   grid, advection, RightBias, c)
 
     c₊ᴸ = rescaled_reconstruction(c₊ᴸ, i, j, k,   grid, θ, c)
     c₊ᴿ = rescaled_reconstruction(c₊ᴿ, i, j, k+1, grid, θ, c)
