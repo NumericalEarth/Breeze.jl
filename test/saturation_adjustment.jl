@@ -487,3 +487,17 @@ end
     T₃_solve = compute_boussinesq_adjustment_temperature(𝒰₃, constants)
     @test isapprox(T₃_solve, T₃; atol=atol)
 end
+
+using Breeze.Thermodynamics: FlatauPolynomial, PlanarLiquidSurface, PlanarIceSurface, PlanarMixedPhaseSurface,
+                             saturation_vapor_pressure, saturation_vapor_pressure_log_slope
+@testset "Flatau log slope below the polynomial range" for FT in (Float32, Float64)
+    constants = ThermodynamicConstants(FT; saturation_vapor_pressure=FlatauPolynomial(FT))
+    for surface in (PlanarLiquidSurface(), PlanarIceSurface(), PlanarMixedPhaseSurface(FT(0.3))), T in FT.((150, 180, 192))
+        δ = FT === Float32 ? FT(0.25) : FT(0.001)
+        logp(t) = log(Float64(saturation_vapor_pressure(t, constants, surface)))
+        slope = @inferred saturation_vapor_pressure_log_slope(T, constants, surface)
+        @test slope isa FT
+        @test slope > 0
+        @test slope ≈ (logp(T+δ) - logp(T-δ)) / (2δ) rtol=(FT === Float32 ? 2e-4 : 1e-7)
+    end
+end
