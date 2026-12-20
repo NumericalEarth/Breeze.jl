@@ -94,6 +94,7 @@ jobs:
           - "1"
           - "2"
           - "3"
+          - "4"
         exclude:
           - version: "min"
             os: windows-latest
@@ -305,7 +306,7 @@ jobs:
               --jq ".jobs[] | select(.name | startswith(env.PREFIX)) | \"\(.conclusion) \(.name)\"" | tee conclusions.txt
           groups=$(wc -l < conclusions.txt)
           passed=$(grep -c '^success ' conclusions.txt || true)
-          [[ ${groups} -eq 3 && ${passed} -eq 3 ]] || { echo "${passed} of ${groups} groups passed (3 expected)"; exit 1; }
+          [[ ${groups} -eq 4 && ${passed} -eq 4 ]] || { echo "${passed} of ${groups} groups passed (4 expected)"; exit 1; }
 
   test-distributed-gpu:
     needs: check-files

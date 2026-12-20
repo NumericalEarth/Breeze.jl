@@ -84,6 +84,7 @@ export
     shared_excess_relaxation_rates,
     moisture_fractions,
     grid_moisture_fractions,
+    radiative_moisture_fractions,
     update_microphysical_fields!,
     update_microphysical_auxiliaries!,
     aerosol_field_names,
@@ -222,6 +223,7 @@ include("dynamics_kernel_functions.jl")
 include("implicit_vertical_advection.jl")
 include("density_weighted_implicit_diffusion.jl")
 include("multi_region_atmosphere_model.jl")
+include("owned_integrals.jl")
 include("cell_advection_timescale.jl")
 include("negative_moisture_correction.jl")
 include("update_atmosphere_model_state.jl")

@@ -6,10 +6,13 @@ Provides time stepping schemes for AtmosphereModel, including:
 - `MultirateInfinitesimalStep`: multirate infinitesimal step methods with acoustic substepping,
   the default for compressible dynamics with a split-explicit time discretization
 - `AcousticRungeKutta3`: Wicker-Skamarock RK3 with acoustic substepping for compressible dynamics
+- `GravityWaveMultirateInfinitesimalStep`: multirate infinitesimal step methods with gravity-wave
+  substepping for hydrostatic dynamics
 """
 module TimeSteppers
 
 export SSPRungeKutta3, AcousticRungeKutta3, MultirateInfinitesimalStep,
+       GravityWaveMultirateInfinitesimalStep,
        MultirateInfinitesimalStepTableau, multirate_infinitesimal_step_tableau,
        store_initial_state!,
        ssp_rk3_substep!,
@@ -23,10 +26,14 @@ using Oceananigans: Oceananigans
 using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection
 using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers,
                                  update_state!, maybe_prepare_first_time_step!, reconcile_state!
+using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Utils: @apply_regionally
 using Breeze.Utils: @regional
 using Breeze.AtmosphereModels: AtmosphereModels, kernel_time_step, copy_parent!
 using Breeze.RoundingTreatments: RoundToNearest, materialize_rounding, rounded_add, rounding_key
+using Breeze.AtmosphereModels: prognostic_momentum_field_names, prognostic_dynamics_field_names
+using Breeze.PressureLevelDiscretization: PressureLevelGrid, MultiRegionPressureLevelGrid, scalar_layer_mass, layer_mass_tendency,
+                                          scalar_density_from_layer_mass, store_previous_surface_pressure!, layer_mass
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -59,11 +66,13 @@ prepare_first_time_step!(model, Δt) = maybe_prepare_first_time_step!(model, Δt
 
 include("ssp_runge_kutta_3.jl")
 include("closure_implicit_solves.jl")
+include("layer_mass_scalar_stages.jl")
 include("acoustic_substep_helpers.jl")
 include("acoustic_runge_kutta_3.jl")
 include("multirate_infinitesimal_step_coefficients.jl")
 include("multirate_infinitesimal_step.jl")
 include("single_column_multirate_infinitesimal_step.jl")
+include("gravity_wave_multirate_infinitesimal_step.jl")
 
 # Resolve Breeze's time stepper names in a Breeze-owned function, so that no Oceananigans
 # `TimeStepper` method is overwritten (Oceananigans also defines `TimeStepper(::Val{:SSPRungeKutta3})`).
@@ -75,5 +84,8 @@ AtmosphereModels.atmosphere_time_stepper(::Val{:AcousticRungeKutta3}, args...; k
 
 AtmosphereModels.atmosphere_time_stepper(::Val{:MultirateInfinitesimalStep}, args...; kwargs...) =
     MultirateInfinitesimalStep(args...; kwargs...)
+
+AtmosphereModels.atmosphere_time_stepper(::Val{:GravityWaveMultirateInfinitesimalStep}, args...; kwargs...) =
+    GravityWaveMultirateInfinitesimalStep(args...; kwargs...)
 
 end # module
