@@ -292,10 +292,9 @@ Total aerosol number mixing ratio [kg⁻¹] across all modes.
 """
 @inline function sum_aerosol_number(aerosol::AerosolActivation)
     N_total = zero(aerosol.activation_timescale)
-    for mode in aerosol.modes
-        N_total += mode.number_mixing_ratio
-    end
-    return N_total
+    # Splat over the mode tuple instead of looping: the sum unrolls at compile time, so GPU kernels
+    # read each mode at a constant offset (a runtime tuple index blocks Reactant's kernel raising).
+    return +(N_total, map(mode -> mode.number_mixing_ratio, aerosol.modes)...)
 end
 
 """
@@ -305,10 +304,8 @@ Total activated number [kg⁻¹] summed across all aerosol modes,
 capped at the total aerosol number.
 """
 @inline function total_activated_number(aerosol::AerosolActivation, T, S)
-    N_act = zero(T)
-    for mode in aerosol.modes
-        N_act += activated_number(mode, aerosol, T, S)
-    end
+    # Unrolled over the mode tuple, in the same summation order as a loop (see sum_aerosol_number).
+    N_act = +(zero(T), map(mode -> activated_number(mode, aerosol, T, S), aerosol.modes)...)
     return min(N_act, sum_aerosol_number(aerosol))
 end
 

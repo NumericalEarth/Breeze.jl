@@ -2,12 +2,13 @@
 ##### Shared utilities for gray, clear-sky and all-sky RRTMGP radiation
 #####
 
-using Oceananigans.Operators: ℑzᵃᵃᶠ
+using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ
 using Oceananigans.Architectures: architecture
 using Oceananigans.Fields: ConstantField
 using Oceananigans.Utils: launch!
 
 using Breeze.AtmosphereModels: SurfaceRadiation, BackgroundAtmosphere, specific_humidity
+using Breeze.Thermodynamics: surface_pressure_from_cell_center
 
 using RRTMGP: RRTMGPSolver
 using RRTMGP.AtmosphericStates: AtmosphericState
@@ -32,6 +33,25 @@ function initialize_global_mean_vmr(Ngas, Nz, Nc, FT, ArrayType)
 end
 
 #####
+##### Level pressures (shared by gray, clear-sky and all-sky)
+#####
+
+# Pressure on level (face) k of column (i, j). The halo of the pressure field does not carry the
+# pressure of the boundary faces: a no-flux halo mirrors the boundary cell, so interpolating across
+# it puts the boundary level onto the adjacent layer and halves that layer's Δp (and zeroes it when
+# Nz = 1). The bottom and top levels are therefore extrapolated hydrostatically over the half cell
+# with the local scale height p / (ρg), which is exact for an isothermal half cell and keeps the
+# top level positive however thick the top cell is. Interior levels average the adjacent layers.
+@inline function rrtmgp_level_pressure(i, j, k, grid, p, ρ, g)
+    Nz = size(grid, 3)
+    k == 1 && return surface_pressure_from_cell_center(i, j, 1, grid, p, ρ, g)
+    # Extrapolating upward is the same half-cell extrapolation over -Δz.
+    k == Nz + 1 && return @inbounds surface_pressure_from_cell_center(p[i, j, Nz], ρ[i, j, Nz],
+                                                                     -Δzᶜᶜᶜ(i, j, Nz, grid), g)
+    return ℑzᵃᵃᶠ(i, j, k, grid, p)
+end
+
+#####
 ##### Gas state update (shared by clear-sky and all-sky)
 #####
 
@@ -45,6 +65,7 @@ function update_rrtmgp_gas_state!(as::AtmosphericState, model, surface_temperatu
     # pressure in practice, whose hydrostatic part dominates dynamic/acoustic perturbations by
     # orders of magnitude.
     p = dynamics_pressure(model.dynamics)
+    ρ = total_density(model.dynamics)
     T = model.temperature
     qᵛ = specific_humidity(model)
 
@@ -54,7 +75,7 @@ function update_rrtmgp_gas_state!(as::AtmosphericState, model, surface_temperatu
     ℕᴬ = params.avogad
     O₃ = background_atmosphere.O₃  # Can be ConstantField or Field
 
-    launch!(arch, grid, :xyz, _update_rrtmgp_gas_state!, as, grid, p, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
+    launch!(arch, grid, :xyz, _update_rrtmgp_gas_state!, as, grid, p, ρ, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
     return nothing
 end
 
@@ -63,7 +84,7 @@ end
 # TODO: This clamping should ideally be done internally in RRTMGP.jl.
 const rrtmgp_temperature_bounds = (160, 355)
 
-@kernel function _update_rrtmgp_gas_state!(as, grid, p, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
+@kernel function _update_rrtmgp_gas_state!(as, grid, p, ρ, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
     i, j, k = @index(Global, NTuple)
 
     Nz = size(grid, 3)
@@ -83,8 +104,8 @@ const rrtmgp_temperature_bounds = (160, 355)
         qᵛₖ = max(qᵛ[i, j, k], zero(eltype(qᵛ)))
 
         # Face values at k and k+1 (needed for column dry air mass and level temperatures)
-        pᶠₖ = ℑzᵃᵃᶠ(i, j, k, grid, p)
-        pᶠₖ₊₁ = ℑzᵃᵃᶠ(i, j, k+1, grid, p)
+        pᶠₖ = rrtmgp_level_pressure(i, j, k, grid, p, ρ, g)
+        pᶠₖ₊₁ = rrtmgp_level_pressure(i, j, k+1, grid, p, ρ, g)
         Tᶠₖ = ℑzᵃᵃᶠ(i, j, k, grid, T)
         Tᶠₖ₊₁ = ℑzᵃᵃᶠ(i, j, k+1, grid, T)
 
@@ -105,7 +126,7 @@ const rrtmgp_temperature_bounds = (160, 355)
 
         # Topmost level (once)
         if k == 1
-            pᶠ[Nz+1, c] = ℑzᵃᵃᶠ(i, j, Nz+1, grid, p)
+            pᶠ[Nz+1, c] = rrtmgp_level_pressure(i, j, Nz+1, grid, p, ρ, g)
             Tᴺ⁺¹ = ℑzᵃᵃᶠ(i, j, Nz+1, grid, T)
             Tᶠ[Nz+1, c] = clamp(Tᴺ⁺¹, Tmin, Tmax)
             T₀[c] = solved_surface_temperature(surface_temperature[i, j, 1], rrtmgp_temperature_bounds)
