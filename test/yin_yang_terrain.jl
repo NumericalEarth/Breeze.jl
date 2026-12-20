@@ -480,3 +480,23 @@ end
         end
     end
 end
+
+@testset "SHOC and ConvexLinearMIS6 over Yin–Yang terrain" begin
+    grid = terrain_yin_yang_grid(; Nφ=16)
+    θᵣ(z) = 300 + 0.003z
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=θᵣ)
+    closure = Breeze.TurbulenceClosures.SimplifiedHigherOrderClosure(Float64)
+    model = AtmosphereModel(grid; dynamics, closure, advection=WENO(order=5),
+                            timestepper=:MultirateInfinitesimalStep,
+                            timestepper_kwargs=(; coefficients=:ConvexLinearMIS6, post_loop_scalar_tendencies=true))
+    set!(model; θ=(λ, φ, z) -> θᵣ(z) + 0.1 * sind(λ) * cosd(φ), ρ=HydrostaticallyBalancedDensity())
+    time_step!(model, 1.0)
+    for r in 1:2
+        K = interior(getregion(model.closure_fields.Kᶜ, r))
+        u = interior(getregion(model.velocities.u, r))
+        @test all(isfinite, K)
+        @test minimum(K) ≥ 0
+        @test all(isfinite, u)
+        @test maximum(abs, u) > 0
+    end
+end
