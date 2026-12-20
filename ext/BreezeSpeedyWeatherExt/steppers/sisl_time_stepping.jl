@@ -911,12 +911,15 @@ const SISL_SCALAR_MASS_RESCALE = Ref(false)
         colw[i] = Float64(area[i]) * w
     end
 end
+# The prognostic water species of `model`: those the microphysics declares that the model carries (none for a dry model).
+sisl_water_names(model) = filter(name -> name ∈ AtmosphereModels.moisture_forcing_names(model.microphysics), keys(prognostic_fields(model)))
+
 function sisl_water_totals(model)
     ws = model.timestepper.workspace[]; grid = model.grid
     area = ws.geometry.area; ps = vec(surface(model.dynamics.surface_pressure))
     ΔA, ΔB = sisl_layer_rows(grid, model, :float64)  # cached on the device: no host read of grid.z per step
     ρ = columns(model.dynamics.density)
-    qs = map(name -> columns(prognostic_fields(model)[name]), water_mass_names(model))
+    qs = map(name -> columns(prognostic_fields(model)[name]), sisl_water_names(model))
     colw = get!(() -> similar(area, Float64, length(area)), sisl_store(model), :water_column_sums)
     _water_column_sums!(get_backend(colw), 256)(colw, qs, ρ, ps, ΔA, ΔB, area; ndrange = length(colw))
     return sum(reshape(colw, :, 1); dims = 1)        # 1 × 1, on the device
@@ -929,7 +932,7 @@ function sisl_final_water_fix!(model)
     # factor reset every species to its old total (rain 0 → 0: nothing rained in the AMIP smoke). On the device: no sync.
     FT = eltype(model.grid)
     r = reshape(FT.(ifelse.(Wn .> 0, Wo ./ Wn, 1.0)), 1, 1, 1)   # the factor in the field type once, not per species
-    for name in water_mass_names(model)
+    for name in sisl_water_names(model)
         parent(prognostic_fields(model)[name]) .*= r
     end
     return nothing
