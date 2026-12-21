@@ -403,13 +403,21 @@ end
 @kernel function _rediagnose_layer_density!(ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, changed, generation, cells, stamped, Nk,
                                             tracers, thermodynamics, θᵨ_cell)
     i, j, k = @index(Global, NTuple)
-    @inbounds if changed[1, 1, 1] == generation
-        rediagnose_cell_layer_density!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
-        cells[i, j, k] = cell_stamp(i, j, k, stamped, Nk, one(UInt64))
-        round_trip_tracers!(i, j, k, tracers, ρ[i, j, k])
-        AtmosphereModels.compute_cell_thermodynamic_variables!(i, j, k, grid, thermodynamics...)
-        compute_cell_density_potential_temperature!(i, j, k, θᵨ_cell)
-    end
+    @inbounds changed[1, 1, 1] == generation &&
+        rediagnose_changed_cell!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, cells, stamped, Nk,
+                                 tracers, thermodynamics, θᵨ_cell)
+end
+
+# Everything that the diagnosis of the density of a changed state does in cell (i, j, k), in order (also
+# in the column kernel of fused moist diagnostics, `_diagnose_moist_pressure_level_columns!`)
+@inline function rediagnose_changed_cell!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, cells, stamped, Nk,
+                                          tracers, thermodynamics, θᵨ_cell)
+    rediagnose_cell_layer_density!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
+    @inbounds cells[i, j, k] = cell_stamp(i, j, k, stamped, Nk, one(UInt64))
+    @inbounds round_trip_tracers!(i, j, k, tracers, ρ[i, j, k])
+    AtmosphereModels.compute_cell_thermodynamic_variables!(i, j, k, grid, thermodynamics...)
+    compute_cell_density_potential_temperature!(i, j, k, θᵨ_cell)
+    return nothing
 end
 
 # The density of cell (i, j, k) of a pressure-level grid from its hydrostatic depth, with the densities
@@ -520,13 +528,19 @@ function rediagnose_layer_density!(grid::PressureLevelGrid, model, θᵨ, extra_
                               changed, generation, stamp.cells, stamped, Nk,
                               Tuple(values(model.tracers)), thermodynamics, θᵨ_cell)
 
-    # The halos of what changed: the density, the densities and the tracers, then the velocities and
-    # the auxiliary thermodynamic variables, as `update_state!` fills them
-    fill_scalar_halos!(grid, (dynamics.density, densities..., values(model.tracers)...), boundary_condition_args(model)...)
-    AtmosphereModels.compute_velocities!(model)
-    AtmosphereModels.fill_auxiliary_thermodynamic_halos!(model)
+    fill_rediagnosed_halos!(grid, model, densities)
 
     return true
+end
+
+# The halos of what the diagnosis of the density changed: the density, the densities and the tracers,
+# then the velocities and the auxiliary thermodynamic variables, as `update_state!` fills them
+function fill_rediagnosed_halos!(grid, model, densities)
+    fill_scalar_halos!(grid, (model.dynamics.density, densities..., values(model.tracers)...),
+                       boundary_condition_args(model)...)
+    AtmosphereModels.compute_velocities!(model)
+    AtmosphereModels.fill_auxiliary_thermodynamic_halos!(model)
+    return nothing
 end
 
 # The densities that the diagnosis of the density carries, and the state that the stamp covers:

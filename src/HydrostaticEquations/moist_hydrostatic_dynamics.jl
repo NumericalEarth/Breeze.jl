@@ -735,23 +735,28 @@ end
     return nothing
 end
 
-# The diagnosis of a column of a pressure-level grid in one kernel, in the order of the separate kernels: the
-# density potential temperature, the geopotential, the density of the grid with the densities it carries, and
-# the fall speed of rain. Each reads what the others write in its own column alone, and nothing across columns.
+# The diagnosis of a column of a pressure-level grid in one kernel, cell by cell in the order of the separate
+# kernels (`diagnose_moist_columns!`): θᵨ unless the diagnostics of an unchanged state are kept
+# (`state_changed` with the check `checked`), then, for a state that changed in the check `generation`, the
+# density with the densities, the stamp, the tracers, the thermodynamic variables and θᵨ of the new state
+# (`rediagnose_changed_cell!`); then the geopotential from that θᵨ, and the fall speed of rain. Each reads
+# what the others write in its own column alone, and nothing across columns.
 @kernel function _diagnose_moist_pressure_level_columns!(θᵨ, Φ, ρ, wʳ, grid, densities, θ, Π, Πᶠ, Φˢ, qᵛ, qˡ, qⁱ,
-                                                         microphysics, ρqʳ, p, T, constants, cᵖᵈ, g)
+                                                         microphysics, ρqʳ, p, T, constants, cᵖᵈ, g,
+                                                         changed, checked, generation, cells, stamped, Nk,
+                                                         tracers, thermodynamics, θᵨ_cell)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
+    keep = !state_changed(changed, checked)
+    rediagnose = @inbounds changed[1, 1, 1] == generation
 
     for k in 1:Nz
-        compute_cell_density_potential_temperature!(i, j, k, θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants)
+        keep || compute_cell_density_potential_temperature!(i, j, k, θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants)
+        rediagnose && rediagnose_changed_cell!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, cells, stamped, Nk,
+                                               tracers, thermodynamics, θᵨ_cell)
     end
 
     compute_column_geopotential!(i, j, grid, Φ, Φˢ, θᵨ, Π, Πᶠ, cᵖᵈ)
-
-    for k in 1:Nz
-        rediagnose_cell_layer_density!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
-    end
 
     for k in 1:Nz
         compute_cell_rain_sedimentation_velocity!(i, j, k, wʳ, grid, microphysics, ρ, ρqʳ, θᵨ, Πᶠ, p, T, qᵛ, qˡ, qⁱ,
@@ -1001,30 +1006,38 @@ function diagnose_moist_columns!(kernels, grid, model, water, generation)
 end
 
 # On a pressure-level grid with fused kernels, one kernel for the diagnostics of a column
-# (`_diagnose_moist_pressure_level_columns!`). The reference geopotential reads the Exner functions alone.
+# (`_diagnose_moist_pressure_level_columns!`), with the checks, the stamp and the halos of the separate
+# kernels (`rediagnose_layer_density!`), so that both give the same state. The reference geopotential reads
+# the Exner functions alone.
 function diagnose_moist_columns!(::FusedTracerKernels, grid::PressureLevelGrid, model, water, generation)
     arch = grid.architecture
     dynamics = model.dynamics
     constants = model.thermodynamic_constants
     u, v, w = model.velocities
     θ = model.formulation.potential_temperature
+    Π = dynamics.exner_function
     θᵨ = dynamics.moisture.density_potential_temperature
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
-    densities = rediagnosed_densities(model, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+    stamp = dynamics.density_stamp
+    densities, stamped, Nk = stamped_state(model, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+    θᵨ_cell = from_potential_temperature(θᵨ, θ, Π, water.qᵛ, water.qˡ, water.qⁱ, constants)
 
     # A scheme without a fall speed of rain gives the kernel no scheme to evaluate it with, as the separate kernels
     rain_microphysics = isnothing(water.wʳ) ? nothing : model.microphysics
 
     @apply_regionally launch!(arch, grid, :xy, _diagnose_moist_pressure_level_columns!,
                               θᵨ, dynamics.geopotential, dynamics.density, water.wʳ, grid, densities, θ,
-                              dynamics.exner_function, dynamics.interface_exner_function, dynamics.surface_geopotential,
+                              Π, dynamics.interface_exner_function, dynamics.surface_geopotential,
                               water.qᵛ, water.qˡ, water.qⁱ, rain_microphysics, water.ρqʳ, dynamics.pressure,
-                              model.temperature, constants, cᵖᵈ, g)
+                              model.temperature, constants, cᵖᵈ, g,
+                              stamp.changed, diagnostics_check(grid, stamp), generation, stamp.cells, stamped, Nk,
+                              Tuple(values(model.tracers)), CellThermodynamicsArguments(model), θᵨ_cell)
+    diagnostics_done!(stamp)
+
+    fill_rediagnosed_halos!(grid, model, densities)
 
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
-
-    fill_scalar_halos!(grid, (dynamics.density, densities...))
 
     @apply_regionally launch!(arch, grid, :xy, _compute_vertical_mass_flux!,
                               dynamics.vertical_mass_flux, w, grid,

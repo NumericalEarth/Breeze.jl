@@ -101,3 +101,67 @@ const fused_kernels_rtol = 1e-10
         @test difference ≤ fused_kernels_rtol
     end
 end
+
+#####
+##### The fused diagnosis of the columns of a moist pressure-level model (`_diagnose_moist_pressure_level_columns!`)
+##### against the separate kernels: the same checks and stamps of the density (`DensityStamp`), so that both
+##### diagnose the same state to the last bit, and an `update_state!` of a state that did not change diagnoses nothing.
+#####
+
+function fused_diagnosis_state(model)
+    dynamics = model.dynamics
+    fields = merge(Oceananigans.prognostic_fields(model),
+                   (; pˢ = dynamics.surface_pressure, ρ = dynamics.density, Φ = dynamics.geopotential,
+                      θᵨ = dynamics.moisture.density_potential_temperature, ρw = dynamics.vertical_mass_flux,
+                      w = model.velocities.w, T = model.temperature, θ = model.formulation.potential_temperature,
+                      Π = dynamics.exner_function, stamp_cells = dynamics.density_stamp.cells,
+                      stamp_changed = dynamics.density_stamp.changed),
+                   NamedTuple(Symbol(:microphysics_, name) => field
+                              for (name, field) in pairs(model.microphysical_fields) if field isa Field))
+    return Dict(name => Array(interior(field)) for (name, field) in pairs(fields))
+end
+
+function test_identical_diagnoses(separate, fused)
+    reference = fused_diagnosis_state(separate)
+    state = fused_diagnosis_state(fused)
+    @test keys(state) == keys(reference)
+    for key in sort!(collect(keys(reference)); by = string)
+        identical = state[key] == reference[key]
+        identical || @info "Fused moist pressure-level diagnosis: $key differs"
+        @test identical
+    end
+    @test fused.dynamics.density_stamp.generation[] == separate.dynamics.density_stamp.generation[]
+    return nothing
+end
+
+@testset "Fused moist pressure-level diagnosis against SeparateTracerKernels" begin
+    separate = fused_kernels_model(:latitude_longitude, SeparateTracerKernels())
+    fused = fused_kernels_model(:latitude_longitude, FusedTracerKernels())
+    models = (separate, fused)
+
+    # The state as set
+    test_identical_diagnoses(separate, fused)
+
+    # Again with the same state: nothing is diagnosed again, and the stamps stay as they were
+    before = map(fused_diagnosis_state, models)
+    foreach(Oceananigans.TimeSteppers.update_state!, models)
+    test_identical_diagnoses(separate, fused)
+    for (model, state) in zip(models, before)
+        @test fused_diagnosis_state(model) == state
+        @test Array(interior(model.dynamics.density_stamp.changed))[1] != model.dynamics.density_stamp.generation[]
+    end
+
+    # A changed state is diagnosed again by both, to the same bits, and then kept
+    for model in models
+        interior(Oceananigans.prognostic_fields(model).ρθ) .*= 1.001
+        Oceananigans.TimeSteppers.update_state!(model)
+    end
+    test_identical_diagnoses(separate, fused)
+    @test fused_diagnosis_state(fused)[:stamp_cells] != before[2][:stamp_cells]
+
+    changed = map(fused_diagnosis_state, models)
+    foreach(Oceananigans.TimeSteppers.update_state!, models)
+    for (model, state) in zip(models, changed)
+        @test fused_diagnosis_state(model) == state
+    end
+end
