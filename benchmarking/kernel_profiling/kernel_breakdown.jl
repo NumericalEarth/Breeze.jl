@@ -215,6 +215,11 @@ function breakdown_record(name, result, breakdown; evaluations, unit, source)
             evaluations,
             source,
             step_seconds = field(:time_per_step_seconds, nothing),
+            # The benchmark's compile, by stage (zero for vanilla)
+            compile_seconds = (; total = field(:compile_time_seconds, 0.0),
+                               tracing = field(:compile_tracing_time_seconds, 0.0),
+                               mlir = field(:compile_mlir_time_seconds, 0.0),
+                               xla = field(:compile_xla_time_seconds, 0.0)),
             config,
             metadata = field(:metadata, nothing),
             breakdown.totals,

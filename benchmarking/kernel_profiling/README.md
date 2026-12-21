@@ -69,7 +69,7 @@ julia -O0 --project run_benchmarks.jl --device GPU --backend reactant \
 `kernel_breakdown.jl` reads each profile's device activity (the xprof trace, or the `CUDA.@profile` trace for vanilla) and records every kernel, plus one time step or evaluation split into kernels by type, copies outside kernels, and idle time.
 It covers the profiled time-stepping cases and every Reactant tendency case in CI, and writes `kernel_breakdown.json` and `kernel_breakdown.md` (job summary).
 
-On a push to `main`, `publish_kernel_breakdowns.py` adds them to BreezeBenchmarks' gh-pages as `kernels/runs/<commit>/<benchmark>.json`, with `kernels/index.json` listing the newest 30 runs of each benchmark; `kernels.html` shows them.
+On a push to `main`, `publish_kernel_breakdowns.py` adds them to BreezeBenchmarks' gh-pages as `kernels/runs/<commit>/<benchmark>.json`, with `kernels/index.json` listing every run of each benchmark with its totals and compile times; `kernels.html` shows them and their history.
 
 Benchmarks are keyed by name and labeled from their configuration, so the page needs no change when jobs change.
 Bump `KERNEL_BREAKDOWN_SCHEMA` or `INDEX_SCHEMA` only when a field changes meaning or is removed; the page refuses newer versions.
