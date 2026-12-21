@@ -233,8 +233,8 @@ Jᵛ = - ρˢ Cᵛ |U| (qᵛ - qˢ), \\qquad qˢ = β ℋˢ qᵛ⁺(Tˢ) + (1 - 
 where ``Cᵛ`` is the transfer coefficient, ``|U|`` is the wind speed tangential to the wall,
 ``qᵛ`` is the near-wall specific humidity, and ``qˢ`` is the specific humidity of the air in
 contact with the wall. Over the wet fraction ``β`` of the wall (the `moisture_availability`)
-that is the saturation specific humidity ``qᵛ⁺`` at the wall temperature ``Tˢ`` times the
-wall relative humidity ``ℋˢ`` (unity for a wet wall); over the dry fraction it is the
+that is the saturation specific humidity ``qᵛ⁺`` at the wall temperature and pressure times
+the wall relative humidity ``ℋˢ`` (unity for a wet wall); over the dry fraction it is the
 humidity of the air itself, so that ``qᵛ - qˢ = β (qᵛ - ℋˢ qᵛ⁺)`` and the flux is ``β``
 times the flux over a wet wall. When filtering is enabled, the complete difference
 ``qᵛ - ℋˢ qᵛ⁺`` is sampled at the filter height and filtered in time, so the wall humidity
@@ -245,9 +245,10 @@ for the bottom; on every wall the flux carries vapor *into* the domain when the 
 moister than the adjacent air. Under split-explicit dynamics with a vertically-implicit
 turbulence closure, unfiltered vertical bulk vapor fluxes freeze the transfer velocity
 `γ⁻ = ρˢ Cᵛ |U| β` and wall humidity `qᵛˢ⁻` at stage entry and damp `qᵛ⁺` implicitly in
-the scalar vertical diffusion solve. Where saturation adjustment diagnoses cloud, vapor is
-pinned to saturation at fixed temperature. There the flux uses the diagnosed vapor explicitly,
-so a change in condensate alone cannot drive vapor exchange.
+the scalar vertical diffusion solve. Under saturation adjustment the transfer acts on
+`min(qᵉ⁺, ρᵛ_sat⁻ / ρ)`, with saturation vapor density evaluated at the stage-entry
+temperature and the same air density as the diffusion solve.
+The column solve allows cloud to form or evaporate during the stage.
 
 # Keyword Arguments
 
@@ -339,12 +340,13 @@ end
     return outward_flux_sign(bf.side) * γ * Δq
 end
 
-# Specific humidity of the air in contact with the wet part of the wall, qˢ = ℋˢ qᵛ⁺(Tˢ, ρˢ)
+# Use the same pressure-based saturation state as the stability correction.
+# The dry-air density estimate in the transfer velocity omits the displacement
+# of dry air by vapor and would underestimate the wall specific humidity.
 @inline function wall_specific_humidity(ℓ, m, grid, side, bf, Tˢ, clock, pˢ)
     constants = bf.thermodynamic_constants
     ℋˢ = wall_value(ℓ, m, grid, side, bf.surface_relative_humidity, clock)
-    ρˢ = surface_density(pˢ, Tˢ, constants)
-    return ℋˢ * saturation_specific_humidity(Tˢ, ρˢ, constants, bf.surface)
+    return ℋˢ * saturation_total_specific_moisture(Tˢ, pˢ, constants, bf.surface)
 end
 
 # No filtered scalar: difference between the near-wall cell and the wall
@@ -364,18 +366,14 @@ const UnfilteredExplicitBulkVaporBC =
 
 AtmosphereModels.has_specific_implicit_flux_coefficient(::UnfilteredExplicitBulkVaporBC) = true
 
-# Linearize in the *vapor* part of the prognostic moisture. As in
-# `equilibrium_moisture_phase_fractions`, at fixed temperature ∂qᵛ/∂qᵉ is zero in cloud
-# and one in clear air. A prognostic vapor field always has unit response.
+# Return the clear-air coefficients. The equilibrium moisture solve caps vapor
+# at saturation, choosing the branch from the solution of the column.
 @inline function AtmosphereModels.specific_flux_split(bc::UnfilteredExplicitBulkVaporBC, boundary, i, j, k,
                                                       grid, c, clock, model_fields, dynamics_fields)
     bf = bc.condition
-    γ, qᵛˢ, fields, iw, jw, kw = bulk_vapor_transfer_velocity(bf, i, j, grid, clock, model_fields, dynamics_fields)
-    qᵛ = @inbounds fields.qᵛ[iw, jw, kw]
-    qᵉ = @inbounds get(fields, :qᵉ, fields.qᵛ)[iw, jw, kw]
-    cloudy = qᵉ > qᵛ
+    γ, qᵛˢ, _, _, _, _ = bulk_vapor_transfer_velocity(bf, i, j, grid, clock, model_fields, dynamics_fields)
     λ = outward_flux_sign(bf.side) * γ
-    return ifelse(cloudy, λ * (qᵛ - qᵛˢ), -λ * qᵛˢ), ifelse(cloudy, zero(λ), λ)
+    return -λ * qᵛˢ, λ
 end
 
 #####

@@ -10,6 +10,7 @@ using Oceananigans.Utils: launch!, KernelParameters
 using Breeze.AtmosphereModels:
     AtmosphereModel,
     moisture_forcing_names,
+    moisture_prognostic_name,
     advecting_vertical_velocity,
     continuity_density,
     StageEndDensity,
@@ -100,14 +101,9 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     prognostic = prognostic_fields(model)
     names = scalar_prognostic_names(model)
 
-    # Water species and tracers advect as mass fractions of the total density ρ = ρᵈ + Σρˣ
-    # (see `scalar_tendency`), so the implicit solve is weighted with the same density; only
-    # `update_state!` refreshes `total_density`, so it still holds the value the tendencies were
-    # built with, which is the density of the mass flux through the faces. The cells have been
-    # compressed by the acoustic loop since (see `scalar_implicit_density`). The vertical velocity
-    # is frozen for the same reason (`cache_transport_velocity!`): the acoustic loop has already
-    # overwritten the live time-averaged field with this stage's average, while `Gⁿ` was scaled
-    # by the previous one.
+    # The implicit advective flux must use the same face density and velocity
+    # as its explicit fraction, including sedimentation. Diffusion instead uses
+    # the transported masses, frozen before any of the column solves.
     ρ = scalar_implicit_density(model)
     velocities = tendency_transport_velocities(model)
     implicit_solver = model.timestepper.implicit_solver
@@ -121,6 +117,15 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     # ssp_runge_kutta_3.jl for why that predicate would drop the mass-flux weighting.
     if !isnothing(implicit_solver)
         deferred = deferred_vertical_boundary_fluxes(model.timestepper)
+        ρ_diff = scalar_diffusion_density!(model, deferred)
+        q = moisture_prognostic_name(model.microphysics)
+        flux = isnothing(deferred) ? nothing : get(deferred, q, nothing)
+        passes = AtmosphereModels.saturation_passes(flux)
+        backup = model.timestepper.substepper.stage_end_moisture_content
+        if passes > 0
+            copyto!(parent(backup), parent(prognostic[q]))
+            AtmosphereModels.update_vapor_exchange!(model.grid, flux, nothing, ρ_diff)
+        end
         apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, names, model.grid, kernel_Δt,
                                                  rounding, model.clock)
 
@@ -134,7 +139,7 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
             name = unval(name_val)
             advection = field_advection_scheme(model.advection, name)
             damping = deferred_field_damping(deferred, name_val)
-            scheme = implicit_step_scheme(advection, nothing, damping...)
+            scheme = implicit_step_scheme(advection, ρ_diff, damping...)
             w = implicit_advection_velocities(model.dynamics, velocities, name,
                                               model.microphysics, model.microphysical_fields)
             return (prognostic[name], closure_scalar_index(model, name), scheme, w)
@@ -143,6 +148,19 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
         @apply_regionally scalar_implicit_steps!(implicit_requests, model.timestepper.substepper, implicit_solver,
                                                  model.closure, model.closure_fields, model.clock, fields(model),
                                                  kernel_Δt, ρ)
+
+        # Only the equilibrium moisture row can change branch. Re-solve that
+        # column from the same transported RHS, with the same rounding stream.
+        for pass in 1:passes
+            AtmosphereModels.update_vapor_exchange!(model.grid, flux, prognostic[q], ρ_diff)
+            copyto!(parent(prognostic[q]), parent(backup))
+            apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, (q,), model.grid, kernel_Δt,
+                                                     rounding, model.clock)
+            request = implicit_requests[name_position(q, names)]
+            @apply_regionally scalar_implicit_steps!((request,), model.timestepper.substepper, implicit_solver,
+                                                     model.closure, model.closure_fields, model.clock, fields(model),
+                                                     kernel_Δt, ρ)
+        end
     end
 
     # The tracers' solves have just moved sedimenting condensate implicitly; move its latent
@@ -183,11 +201,22 @@ function scalar_implicit_steps!(requests, substepper, implicit_solver, closure, 
     return nothing
 end
 
-# The density that weights the scalars' implicit solves: the stage-entry total density at the
-# faces and, in the cells, that density compressed as the acoustic loop compressed the dry air
-# (`StageEndDensity`), so that the solve sees the mass fraction the explicit update produced.
-# The closure alone also needs this correction: compression at fixed humidity must not
-# drive diffusion or a vapor flux across a wall at that same humidity.
+# Diffuse mass fractions using all the transported masses, including any vapor
+# source and condensate redistribution. The pressure forcing field is free after
+# acoustic recovery. Freezing this density keeps the scalar solves independent.
+scalar_diffusion_density!(model, ::Nothing) = nothing
+
+function scalar_diffusion_density!(model, deferred)
+    grid = model.grid
+    ρ = model.timestepper.substepper.scaled_thermodynamic_tendency
+    launch!(architecture(grid), grid, :xyz, CompressibleEquations._compute_total_density!,
+            ρ, grid, continuity_density(model.dynamics), model.microphysics,
+            model.moisture_density, model.microphysical_fields)
+    return ρ
+end
+
+# Adaptive vertical advection reconstructs the compressed stage-entry density in
+# cells but keeps the stage-entry face mass flux of the explicit transport.
 scalar_implicit_density(model) =
     scalar_implicit_density(model.timestepper.substepper.density_cache, model.dynamics)
 
@@ -358,8 +387,6 @@ cache_advecting_state!(model) =
                                              model.timestepper.substepper.density_cache, model)
 
 cache_advecting_state!(::Nothing, ::Nothing, model) = nothing
-cache_advecting_state!(::Nothing, ρ_cache, model) =
-    copyto!(parent(ρ_cache), parent(continuity_density(model.dynamics)))
 
 # One launch for both copies, sized to the w array; ρ has one fewer z level, so its index
 # is clamped and the top ρ value is redundantly (but harmlessly) rewritten.
@@ -385,7 +412,7 @@ advecting_state(model) =
     advecting_state(model.timestepper.substepper.vertical_velocity_cache,
                     model.timestepper.substepper.density_cache, model)
 
-advecting_state(::Nothing, ρ_cache, model) = (advecting_vertical_velocity(model.dynamics, model.velocities), continuity_density(model.dynamics))
+advecting_state(::Nothing, ::Nothing, model) = (advecting_vertical_velocity(model.dynamics, model.velocities), continuity_density(model.dynamics))
 
 advecting_state(w_cache, ρ_cache, model) = (w_cache, ρ_cache)
 
@@ -415,6 +442,16 @@ add_implicit_advection_tendency!(model) =
         field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation)))
 
 add_implicit_advection_tendency!(model, advection) = nothing
+
+# With no slow advection the acoustic loop still transports the thermodynamic
+# variable by the momentum perturbation. Supply the matching base flux, just as
+# continuity does. Otherwise a stage-entry divergence compresses dry air alone.
+function add_implicit_advection_tendency!(model, ::Nothing)
+    ts = model.timestepper
+    G = ts.Gⁿ[thermodynamic_density_name(model.formulation)]
+    @apply_regionally compute_linearized_thermodynamic_flux_divergence!(G, ts.substepper, model, true)
+    return nothing
+end
 
 function add_implicit_advection_tendency!(model, advection::AdaptiveImplicitVerticalAdvection)
     grid = model.grid

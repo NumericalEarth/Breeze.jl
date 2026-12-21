@@ -278,30 +278,57 @@ end
     return dl_diff + dl_adv
 end
 
-# With L the frozen density-weighted diffusion operator and ϕ the thermodynamic density
-# predicted by the slow tendencies, the diffusion rate D satisfies D = L (ϕ + Δt D).
-# Form Lϕ here and solve (I - Δt L) D = Lϕ with the same column solver. Use differences
-# of the specific variable and omit the change due to compression so uniform θ gives D = 0.
-@inline function predicted_specific_value(i, j, k, ρ, ρ⁰, ρθ⁰, Gρ, Gρθ, Δt)
+# For a vertically implicit rate Lϕ + b, the tendency D of the backward Euler step
+# satisfies (I - Δt L) D = Lϕ + b. Build the right-hand side in differences of the
+# specific variable. This avoids subtracting two nearly equal densities after a solve.
+# ϕ is the stage start plus slow forcing, with compression removed. A uniform specific
+# value advected with its carrier has zero diffusive tendency even when Gρ is nonzero.
+@inline function predicted_specific_value(i, j, k, grid, state)
+    (; loc, ρ, ρᵈ⁰, water, ϕ⁰, Gρᵈ, Gϕ, Δt) = state
+    ρᵈ = staggered_density(i, j, k, grid, loc..., ρᵈ⁰)
+    ρ⁰ = ρᵈ + sum_microphysical_densities(i, j, k, water, keys(water))
+    ρₖ = staggered_density(i, j, k, grid, loc..., ρ)
+    Gρ = staggered_density(i, j, k, grid, loc..., Gρᵈ)
     @inbounds begin
-        θ⁰ = safe_divide(ρθ⁰[i, j, k], ρ⁰[i, j, k], zero(Δt))
-        G = Gρθ[i, j, k] - θ⁰ * Gρ[i, j, k]
-        return θ⁰ + safe_divide(Δt * G, ρ[i, j, k], zero(Δt))
+        ψ = safe_divide(ϕ⁰[i, j, k], ρ⁰, zero(grid))
+        r = safe_divide(ϕ⁰[i, j, k], ρᵈ, zero(grid))
+        G = Gϕ[i, j, k] - r * Gρ
+    end
+    return ψ + safe_divide(Δt * G, ρₖ, zero(grid))
+end
+
+@inline predicted_wall_tendency(i, j, k, k_wall, ψ, source, ::Nothing) = zero(ψ)
+
+@inline function predicted_wall_tendency(i, j, k, k_wall, ψ, source, damping)
+    @inbounds begin
+        b = isnothing(source) ? zero(ψ) : source[i, j, 1]
+        return ifelse(k == k_wall, b - damping[i, j, 1] * ψ, zero(ψ))
     end
 end
 
-@kernel function _predict_diffusion_source!(D, grid, ρ, ρ⁰, ρθ⁰, Gρ, Gρθ, Δt, closure, K, id, clock, fields)
+# Oceananigans IMEX walls act on the density, while the specific Robin coefficients
+# above act on ψ. Use the same diagonal and units as the final column solve.
+@inline density_wall_diagonal(i, j, k, grid, loc, clock, fields, ::Nothing) = zero(grid)
+@inline density_wall_diagonal(i, j, k, grid, loc, clock, fields, bc) =
+    boundary_flux_diagonal(i, j, k, grid, loc..., one(grid), clock, fields,
+                           bc.top, bc.bottom, bc.immersed, bc.field)
+
+@kernel function _column_tendency_source!(D, grid, state, closure, K, id, clock, fields, flux, boundary)
     i, j, k = @index(Global, NTuple)
-    args = (ρ, ρ⁰, ρθ⁰, Gρ, Gρθ, Δt)
-    θ = predicted_specific_value(i, j, k, args...)
-    θ⁺ = predicted_specific_value(i, j, min(k+1, grid.Nz), args...)
-    θ⁻ = predicted_specific_value(i, j, max(k-1, 1), args...)
-    c = Center()
-    du = _ivd_upper_diagonal(i, j, k,   grid, closure, K, id, c, c, c, one(grid), clock, fields)
-    dl = _ivd_lower_diagonal(i, j, k-1, grid, closure, K, id, c, c, c, one(grid), clock, fields)
-    ρ⁺ = densityᶜᶜᶠ(i, j, k+1, grid, ρ)
-    ρ⁻ = densityᶜᶜᶠ(i, j, k,   grid, ρ)
-    @inbounds D[i, j, k] = du * ρ⁺ * (θ - θ⁺) + dl * ρ⁻ * (θ - θ⁻)
+    ψ = predicted_specific_value(i, j, k, grid, state)
+    ψ⁺ = predicted_specific_value(i, j, min(k+1, grid.Nz), grid, state)
+    ψ⁻ = predicted_specific_value(i, j, max(k-1, 1), grid, state)
+    ℓx, ℓy, ℓz = state.loc
+    du = _ivd_upper_diagonal(i, j, k,   grid, closure, K, id, ℓx, ℓy, ℓz, one(grid), clock, fields)
+    dl = _ivd_lower_diagonal(i, j, k-1, grid, closure, K, id, ℓx, ℓy, ℓz, one(grid), clock, fields)
+    ρ⁺ = staggered_density(i, j, k+1, grid, ℓx, ℓy, Face(), state.ρ)
+    ρ⁻ = staggered_density(i, j, k,   grid, ℓx, ℓy, Face(), state.ρ)
+    bottom = predicted_wall_tendency(i, j, k, 1,       ψ, flux.bottom_explicit, flux.bottom_damping)
+    top    = predicted_wall_tendency(i, j, k, grid.Nz, ψ, flux.top_explicit,    flux.top_damping)
+    lin = _implicit_linear_coefficient(i, j, k, grid, closure, K, id, ℓx, ℓy, ℓz, state.Δt, clock, fields)
+    d = density_wall_diagonal(i, j, k, grid, state.loc, clock, fields, boundary)
+    ρ = staggered_density(i, j, k, grid, ℓx, ℓy, ℓz, state.ρ)
+    @inbounds D[i, j, k] = du * ρ⁺ * (ψ - ψ⁺) + dl * ρ⁻ * (ψ - ψ⁻) + (lin - d) * ρ * ψ + bottom + top
 end
 
 # The deferred damping rate `Γ` of one side (see `flux_split_tendency`) acts on the specific value of

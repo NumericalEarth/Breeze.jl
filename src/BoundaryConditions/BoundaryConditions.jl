@@ -35,7 +35,7 @@ using ..AtmosphereModels: AtmosphereModels, grid_moisture_fractions, continuity_
                           total_moisture_density_name, liquid_ice_exner_exponent
 using ..AtmosphereModels.Diagnostics: saturation_total_specific_moisture,
                                       virtual_potential_temperature
-using ..Thermodynamics: saturation_specific_humidity, surface_density, PlanarLiquidSurface,
+using ..Thermodynamics: surface_density, PlanarLiquidSurface,
                         vapor_equivalent_heat_capacity, MoistureMassFractions,
                         VaporEquivalentExponent,
                         LiquidIcePotentialTemperatureState, StaticEnergyState,

@@ -115,8 +115,10 @@ every prognostic that the loop does not advance gets a field.
 
 `deferred_vertical_flux_names` names prognostic fields whose vertical (`bottom` and `top`) flux
 boundary conditions are evaluated at stage entry into `substepper.vertical_boundary_flux_cache`
-when an implicit solver is active. Undamped sources enter the slow forcing before stage
-assembly. The implicit solve applies wall sources together with their damping.
+when an implicit solver is active. Prescribed and filtered fluxes enter the slow forcing
+before stage assembly. The acoustic loop predicts the combined diffusion and bulk exchange
+rates. The final column solve applies both by backward Euler with frozen transfer coefficients.
+This part of the update is first order in time, even with a higher-order outer scheme.
 """
 function AcousticRungeKutta3(grid, prognostic_fields;
                              dynamics,

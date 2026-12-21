@@ -507,9 +507,10 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
     fill_halo_regions!(Gⁿ.ρu; only_local_halos=true)
     fill_halo_regions!(Gⁿ.ρv; only_local_halos=true)
 
+    G = horizontal_forcing(Gⁿ, substepper.horizontal_diffusion)
     launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
             substepper.slow_vertical_momentum_tendency,
-            Gⁿ.ρu, Gⁿ.ρv, Gⁿ.ρw,
+            G.ρu, G.ρv, Gⁿ.ρw,
             dynamics.pressure,
             dynamics.total_density,
             reference_pressure_field(dynamics.reference_state),
@@ -518,6 +519,24 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
             grid, dynamics, g, vertical_pressure_tendency_factor, substepper.sponge, direction)
 
     return nothing
+end
+
+# The loop advances contravariant vertical momentum. Removing the horizontal
+# stress ramp therefore restores its slope projection before Cartesian recovery.
+function restore_vertical_stress!(model::TerrainCompressibleModel, ρw′, D, Δt)
+    grid = model.grid
+    launch!(architecture(grid), grid, :xyz, _restore_vertical_stress!, ρw′, grid, D, Δt)
+    return nothing
+end
+
+@kernel function _restore_vertical_stress!(ρw′, grid, D, Δt)
+    i, j, k = @index(Global, NTuple)
+    if k > 1
+        Du = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, D.ρu)
+        Dv = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, D.ρv)
+        @inbounds ρw′[i, j, k] += Δt * (terrain_slope_x_ccf(i, j, k, grid) * Du +
+                                         terrain_slope_y_ccf(i, j, k, grid) * Dv)
+    end
 end
 
 # `_assemble_terrain_slow_vertical_momentum_tendency!` averages Gρu and Gρv onto cell centers, so

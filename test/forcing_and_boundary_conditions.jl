@@ -15,6 +15,7 @@ using Breeze.CompressibleEquations: TerrainCompressibleModel, AcousticSubstepper
                                     implicit_step_scratch
 using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
 using Breeze.Thermodynamics: potential_temperature_from_temperature, temperature_from_potential_temperature,
+                             dry_air_gas_constant, vapor_gas_constant, saturation_vapor_pressure,
                              TetensFormula, LiquidIcePotentialTemperatureState, exner_function
 using Breeze.TimeSteppers: AcousticRungeKutta3, acoustic_rk3_substep!, implicit_substep!
 using CloudMicrophysics: CloudMicrophysics
@@ -1775,6 +1776,12 @@ end
                                                 surface_layer_state(vap_model), vap_model.thermodynamic_constants)
         q_bf = vap_model.moisture_density.boundary_conditions.bottom.condition
         qᵛˢ = @allowscalar wall_specific_humidity(1, 1, grid, Bottom(), q_bf, FT(310), vap_model.clock, pˢ_vap)
+        # A saturated wall displaces dry air at fixed pressure.
+        constants = vap_model.thermodynamic_constants
+        pᵛˢ = saturation_vapor_pressure(FT(310), constants, q_bf.surface)
+        ρᵛˢ = pᵛˢ / (vapor_gas_constant(constants) * FT(310))
+        ρᵈˢ = (pˢ_vap - pᵛˢ) / (dry_air_gas_constant(constants) * FT(310))
+        @test qᵛˢ ≈ ρᵛˢ / (ρᵛˢ + ρᵈˢ)
         time_step!(vap_model, FT(10))
         q₁ = Array(interior(vap_model.microphysical_fields.qᵛ))[:, :, 1]
         @test all(FT(0.005) .< q₁ .<= qᵛˢ)
@@ -1825,9 +1832,9 @@ end
         @test FT(0.3) < q_frac₃ < FT(0.95)
         @test isapprox(θ_frac₃, q_frac₃; rtol=FT(0.06))
 
-        # Fog equilibrium under SaturationAdjustment: when near-wall T = Tˢ and qᵉ > qᵛ = qᵛˢ (fog),
-        # BulkVaporFlux produces zero net evaporation/deposition. Set dry hydrostatic density before
-        # adding supersaturated moisture, since HydrostaticallyBalancedDensity rejects condensate.
+        # With fog over a wall at the initial air temperature, condensate alone
+        # should not drive deposition. Set the dry hydrostatic density first,
+        # since HydrostaticallyBalancedDensity rejects condensate.
         fog_micro = SaturationAdjustment(FT; equilibrium=WarmPhaseEquilibrium())
         fog_model = AtmosphereModel(grid; dynamics, microphysics=fog_micro, closure=weak_closure, advection=nothing,
                                     boundary_conditions=(; ρqᵗ=FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=FT(295)))))
@@ -1842,10 +1849,21 @@ end
         set!(fog_eq_model; θ=FT(290), ρ=HydrostaticallyBalancedDensity(), u=FT(0))
         set!(fog_eq_model; qᵗ=FT(0.025))
         update_state!(fog_eq_model)
-        ρqᵉ₀ = sum(Array(interior(fog_eq_model.moisture_density)))
-        time_step!(fog_eq_model, FT(5))
-        ρqᵉ₁ = sum(Array(interior(fog_eq_model.moisture_density)))
-        @test isapprox(ρqᵉ₁, ρqᵉ₀; rtol=FT(1e-4))
+        # Integrate over the stretched layers. The horizontal area is constant.
+        layer_thickness = reshape(diff(z_faces), 1, 1, :)
+        column_water(m) = sum(layer_thickness .* Array(interior(m.moisture_density)))
+        water_before = column_water(fog_eq_model)
+        Δt = FT(5)
+        time_step!(fog_eq_model, Δt)
+        water_after = column_water(fog_eq_model)
+        @test isapprox(water_after, water_before; rtol=FT(1e-4))
+
+        # The air can warm slightly as the moist column adjusts. Account for any
+        # deposition using the actual final-stage tendency in the bottom layer.
+        exchange = deferred_vertical_boundary_fluxes(fog_eq_model.timestepper).ρqᵉ
+        @test all(iszero, interior(exchange.bottom_damping))
+        wall_input = Δt * first(layer_thickness) * sum(interior(exchange.bottom_explicit))
+        @test isapprox(water_after, water_before + wall_input; rtol=8eps(FT))
 
         # A change of equilibrium moisture in cloud at fixed temperature changes condensate
         # alone. The flux must retain its diagnosed vapor value when the implicit solve moves it.
@@ -1997,4 +2015,206 @@ end
     acoustic_rk3_substep!(model, 3.0, 1 / 3, model.timestepper.rounding, (callback,))
     expected = 0.0003 - 0.0004 * Breeze.AtmosphereModels.patankar_fraction(0.0003, 1.0, 0.0004)
     @test @allowscalar(model.moisture_density[1, 1, 1]) ≈ expected
+end
+
+@testset "Frozen wall exchange balances opposite interior tendencies" begin
+    grid = RectilinearGrid(default_arch; size=6, z=(0, 600), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ=0)
+    wall = (; coefficient=0.02, gustiness=5, surface_temperature=305)
+    boundary_conditions = (ρE = FieldBoundaryConditions(bottom=BulkSensibleHeatFlux(; wall...)),
+                           ρqᵗ = FieldBoundaryConditions(bottom=BulkVaporFlux(; wall...)),
+                           ρu = FieldBoundaryConditions(bottom=BulkDrag(; wall...)))
+    reference = AtmosphereModel(grid; dynamics, closure, boundary_conditions)
+    set!(reference; θ=300, u=2, ρ=HydrostaticallyBalancedDensity())
+    update_state!(reference)
+    compute_flux_bc_tendencies!(reference)
+    wall_flux = deferred_vertical_boundary_fluxes(reference.timestepper)
+    cooling = @allowscalar 300 * wall_flux.ρθ.bottom_damping[1, 1, 1] - wall_flux.ρθ.bottom_explicit[1, 1, 1]
+    drying = @allowscalar -wall_flux.ρqᵛ.bottom_explicit[1, 1, 1]
+    acceleration = @allowscalar 2 * wall_flux.ρu.bottom_damping[1, 1, 1]
+    bottom_source(F) = Forcing((z, t) -> ifelse(z < 100, F, 0.0))
+    for (name, bc, source) in ((:ρθ, (; ρE=boundary_conditions.ρE), cooling),
+                               (:ρqᵛ, (; ρqᵗ=boundary_conditions.ρqᵗ), drying),
+                               (:ρu, (; ρu=boundary_conditions.ρu), acceleration))
+        forcing = NamedTuple{(name,)}((bottom_source(source),))
+        model = AtmosphereModel(grid; dynamics, closure, boundary_conditions=bc, forcing)
+        set!(model; θ=300, u=2, ρ=HydrostaticallyBalancedDensity())
+        update_state!(model)
+        pressure = copy(interior(model.dynamics.pressure))
+        time_step!(model, 10.0)
+        @test maximum(abs, interior(model.dynamics.pressure) .- pressure) < 1e-8
+        @test maximum(abs, interior(model.velocities.w)) < 1e-10
+        @test maximum(abs, interior(model.velocities.u) .- 2) < 1e-10
+        @test maximum(abs, interior(model.timestepper.substepper.time_averaged_velocities.u) .- 2) < 1e-10
+    end
+end
+
+function predict_scalar_tendencies!(model, Δt)
+    ts = model.timestepper
+    densities = Breeze.CompressibleEquations.moisture_content_densities(ts.substepper, model, ts.U⁰)
+    return Breeze.CompressibleEquations.predict_scalar_diffusion!(ts.substepper, model, ts.U⁰, densities, Δt)
+end
+
+@testset "Acoustic diffusion includes interior mixing and both walls" begin
+    grid = RectilinearGrid(default_arch; size=4, z=(0, 40), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    κ = 10.0
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ)
+    heat = BulkSensibleHeatFlux(coefficient=0.05, gustiness=5, surface_temperature=305)
+    vapor = BulkVaporFlux(coefficient=0.05, gustiness=5, surface_temperature=305)
+    mixed = (ρE = FieldBoundaryConditions(bottom=FluxBoundaryCondition(100.0), top=heat),
+             ρqᵗ = FieldBoundaryConditions(bottom=FluxBoundaryCondition(1e-4), top=vapor))
+
+    for boundary_conditions in ((;), mixed)
+        model = AtmosphereModel(grid; dynamics, closure, boundary_conditions, advection=nothing)
+        set!(model; θ=z -> 300 + 0.01z, ρ=model.dynamics.reference_state.density, qᵗ=z -> 0.005 + 1e-5z)
+        update_state!(model)
+        ts = model.timestepper
+        Breeze.TimeSteppers.store_initial_state!(model)
+        compute_flux_bc_tendencies!(model)
+        Breeze.AtmosphereModels.add_explicit_vertical_fluxes!(model)
+        Δt = 10.0
+        Dθ, predicted = predict_scalar_tendencies!(model, Δt)
+        column(field) = vec(Array(interior(field)))
+        for (name, D, density) in ((:ρθ, Dθ, continuity_density(model.dynamics)),
+                                   (:ρqᵛ, predicted.Gρqᵐ.implicit, total_density(model.dynamics)))
+            # Reconstruct the fluxes independently from the end of the predicted ramp.
+            ρ = column(density)
+            rate = column(D)
+            ψ = (column(ts.U⁰[name]) .+ Δt .* (column(ts.Gⁿ[name]) .+ rate)) ./ ρ
+            J = -κ .* (ρ[1:3] .+ ρ[2:4]) ./ 2 .* diff(ψ) ./ 10
+            wall = deferred_vertical_boundary_fluxes(ts)[name]
+            top = isnothing(wall.top_damping) ? 0.0 :
+                  10 * (only(column(wall.top_damping)) * ψ[end] - only(column(wall.top_explicit)))
+            @test rate ≈ -diff([0.0; J; top]) ./ 10
+            @test !all(iszero, rate)
+        end
+    end
+end
+
+# Isolate the implicit vapor solve with no other moisture tendency. Establish dry
+# hydrostatic balance before adding equilibrium moisture, which can contain cloud.
+function equilibrium_vapor_column(grid, κ, q₀, walls)
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=290)
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ)
+    microphysics = SaturationAdjustment(Float64; equilibrium=WarmPhaseEquilibrium())
+    model = AtmosphereModel(grid; dynamics, microphysics, closure, advection = nothing,
+                             boundary_conditions = (; ρqᵗ=walls))
+    set!(model; θ=290, ρ=HydrostaticallyBalancedDensity())
+    set!(model; qᵗ=q₀)
+    update_state!(model)
+    Breeze.TimeSteppers.store_initial_state!(model)
+    compute_flux_bc_tendencies!(model)
+    ts = model.timestepper
+    fill!(parent(ts.Gⁿ.ρqᵉ), 0)
+    Breeze.AtmosphereModels.add_explicit_vertical_fluxes!(model)
+    return model
+end
+
+@testset "Bulk vapor exchange crosses saturation within a stage" begin
+    grid = RectilinearGrid(default_arch; size=4, z=(0, 8), topology=(Flat, Flat, Bounded))
+    for (q₀, humidity, exchange) in ((0.025, 0.0, 5.0), (0.005, 1.0, 1.0))
+        vapor = BulkVaporFlux(coefficient=0.05, gustiness=10, surface_temperature=310,
+                              surface_relative_humidity=humidity)
+        model = equilibrium_vapor_column(grid, 0, q₀, FieldBoundaryConditions(bottom=vapor))
+        ts = model.timestepper
+        flux = deferred_vertical_boundary_fluxes(ts).ρqᵉ
+        cache = flux.bottom_saturation
+        ρ = @allowscalar total_density(model.dynamics)[1, 1, 1]
+        q_sat = @allowscalar cache.vapor_density[1, 1, 1] / ρ
+        Γ = @allowscalar cache.damping[1, 1, 1]
+        q_wall = @allowscalar cache.source[1, 1, 1] / Γ
+        Δt = exchange * ρ / Γ
+        @test all(iszero, interior(ts.Gⁿ.ρqᵉ))
+        # With no intervening transport, pressure should see exactly the vapor
+        # exchange that the final solve applies, even across the cloud edge.
+        _, predicted = predict_scalar_tendencies!(model, Δt)
+        rate = @allowscalar predicted.Gρqᵐ.implicit[1, 1, 1]
+        Breeze.TimeSteppers.scalar_rk3_substep!(model, Δt, ts.rounding)
+        q = @allowscalar model.moisture_density[1, 1, 1] / ρ
+        @test q ≈ q₀ + Δt * rate / ρ
+        @test q > 0
+        @test (q₀ - q_sat) * (q - q_sat) < 0
+        @test q - q₀ ≈ exchange * (q_wall - min(q, q_sat))
+    end
+end
+
+@testset "Diffusion uses the transported mass of a tracer without wall fluxes" begin
+    grid = RectilinearGrid(default_arch; size=4, z=(0, 40), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ=10)
+    model = AtmosphereModel(grid; dynamics, closure, tracers=:ρc, advection=nothing)
+    set!(model; θ=300, ρ=model.dynamics.reference_state.density, qᵗ=0.005)
+    update_state!(model)
+    ts = model.timestepper
+    # The lower layer gains vapor while the upper layer expands. Transport a
+    # passive tracer with the resulting mass so its specific value stays uniform.
+    Δt = 10.0
+    copyto!(parent(ts.U⁰.ρqᵛ), parent(model.moisture_density))
+    fill!(parent(ts.Gⁿ.ρqᵛ), 0)
+    fill!(parent(ts.Gⁿ.ρc), 0)
+    view(interior(ts.Gⁿ.ρqᵛ), :, :, 1) .= 0.002 / Δt
+    dry = interior(continuity_density(model.dynamics))
+    view(dry, :, :, 4) .*= 0.95
+    vapor = interior(ts.U⁰.ρqᵛ) .+ Δt .* interior(ts.Gⁿ.ρqᵛ)
+    mass = dry .+ vapor
+    interior(ts.U⁰.ρc) .= 0.1 .* mass
+    Breeze.TimeSteppers.scalar_rk3_substep!(model, Δt, ts.rounding)
+    @test Array(interior(prognostic_fields(model).ρc)) ≈ 0.1 .* Array(mass)
+    @test sum(interior(model.moisture_density)) ≈ sum(vapor)
+end
+
+@testset "An IMEX wall damps the prognostic density" begin
+    grid = RectilinearGrid(default_arch; size=4, z=(0, 40), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ=0)
+    reference = AtmosphereModel(grid; dynamics, closure)
+    set!(reference; θ=300, ρ=HydrostaticallyBalancedDensity())
+    target = @allowscalar thermodynamic_density(reference.formulation)[1, 1, 1]
+    flux = Oceananigans.BoundaryConditions.IMEXFluxBoundaryCondition(0.1 * target, -0.1)
+    boundary_conditions = (; ρθ=FieldBoundaryConditions(bottom=flux))
+    model = AtmosphereModel(grid; dynamics, closure, boundary_conditions)
+    set!(model; θ=300, ρ=HydrostaticallyBalancedDensity())
+    update_state!(model)
+    p = copy(interior(model.dynamics.pressure))
+    time_step!(model, 1.0)
+    @test maximum(abs, interior(model.dynamics.pressure) .- p) < 1e-8
+    @test maximum(abs, interior(model.velocities.w)) < 1e-10
+end
+
+@testset "Two vapor walls conserve the water exchanged with a mixed column" begin
+    faces = [0.0, 2.0, 5.0, 9.0, 11.0]
+    grid = RectilinearGrid(default_arch; size=4, z=faces, topology=(Flat, Flat, Bounded))
+    dry = BulkVaporFlux(coefficient=0.05, gustiness=10, surface_temperature=290, surface_relative_humidity=0)
+    wet = BulkVaporFlux(coefficient=0.05, gustiness=10, surface_temperature=310)
+    model = equilibrium_vapor_column(grid, 0.1, 0.025, FieldBoundaryConditions(bottom=dry, top=wet))
+    ts = model.timestepper
+    flux = deferred_vertical_boundary_fluxes(ts).ρqᵉ
+    Δt = 10.0
+    column(f) = vec(Array(interior(f)))
+    ρ = column(total_density(model.dynamics))
+    initial = column(model.moisture_density)
+    Breeze.TimeSteppers.scalar_rk3_substep!(model, Δt, ts.rounding)
+    final = column(model.moisture_density)
+    function exchange(cache, k)
+        vapor = min(final[k], only(column(cache.vapor_density)))
+        return only(column(cache.source)) - only(column(cache.damping)) * vapor / ρ[k]
+    end
+    bottom = exchange(flux.bottom_saturation, 1)
+    top = exchange(flux.top_saturation, 4)
+    @test bottom < 0 < top
+    @test all(>(0), final)
+    @test sum((final .- initial) .* diff(faces)) ≈ Δt * (2 * bottom + 2 * top)
+end
+
+@testset "Acoustic compression alone preserves uniform potential temperature" begin
+    grid = RectilinearGrid(default_arch; size=8, z=(0, 800), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    model = AtmosphereModel(grid; dynamics, advection=nothing)
+    set!(model; θ=300, ρ=HydrostaticallyBalancedDensity(), w=z -> sinpi(z / 800))
+    ρ₀ = copy(interior(continuity_density(model.dynamics)))
+    time_step!(model, 0.1)
+    @test maximum(abs, interior(continuity_density(model.dynamics)) .- ρ₀) > 1e-6
+    @test maximum(abs, interior(model.formulation.potential_temperature) .- 300) < 1e-10
 end
