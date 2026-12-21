@@ -485,19 +485,25 @@ function run_benchmarks(args; kernel_cases = [])
 
             # Reactant additionally compares raise=true vs raise=false (the
             # latter keeps kernels as XLA custom calls instead of raising them to
-            # StableHLO). raise=false needs the CUDA custom-call path, so it is
-            # skipped on TPU, and for AD, since differentiating an unraised kernel
-            # needs kernel AD. Vanilla is eager — raise does not apply.
+            # StableHLO), and, next to raise=false, the optimize=:kernelad
+            # pipeline, which also keeps the kernels as kernel calls. Unraised
+            # kernels need the CUDA custom-call path, so they are skipped on TPU,
+            # and for AD, which this mode only runs on raised kernels. Vanilla is
+            # eager — raise does not apply.
             configs = if backend_name == "reactant"
-                raises = device == "TPU" || mode == "scalar_tendency_ad" ? (true,) : (true, false)
-                [(r ? "reactant raise=true" : "reactant raise=false",
-                  r ? "reactant-raise"      : "reactant-noraise",
-                  r) for r in raises]
+                raised = ("reactant raise=true", "reactant-raise", true, true)
+                if device == "TPU" || mode == "scalar_tendency_ad"
+                    [raised]
+                else
+                    [raised,
+                     ("reactant raise=false", "reactant-noraise", false, true),
+                     ("reactant kernelad", "reactant-kernelad", false, :kernelad)]
+                end
             else
-                [(backend_name, backend_name, true)]
+                [(backend_name, backend_name, true, true)]
             end
 
-            for (backend_label, tag, raise) in configs
+            for (backend_label, tag, raise, optimize) in configs
                 name = "$(label)_$(size_str)_$(ft_str)_$(adv_name)_$(topo_name)_$(tag)"
                 println("\n", "-" ^ 70)
                 println("Running: $name")
@@ -526,6 +532,7 @@ function run_benchmarks(args; kernel_cases = [])
                                                   backend = backend_label,
                                                   mode,
                                                   raise,
+                                                  optimize,
                                                   profile_dir))
             end
             continue
