@@ -1,4 +1,5 @@
 using ..Thermodynamics: Thermodynamics, mixture_gas_constant
+using Breeze.RoundingTreatments: RoundToNearest, rounded_add, rounding_key
 
 using Oceananigans: Center, Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
 using Oceananigans.Advection: update_advection!
@@ -617,7 +618,8 @@ $(TYPEDEF)
 Container holding a prognostic field's stage-entry `bottom` and `top` vertical flux
 boundary-condition decomposition into explicit source tendencies (`bottom_explicit`,
 `top_explicit`) and implicit specific-variable damping coefficients (`bottom_damping`,
-`top_damping`) for deferred application inside `implicit_substep!`. Each slot is either
+`top_damping`). Sources with no damping enter the slow tendencies before stage assembly.
+The wall source of a Robin condition enters the column solve with its damping. Each slot is either
 a 2D `Field{LX, LY, Nothing}` when active on that side, or `nothing`.
 """
 struct VerticalBoundaryFluxTendency{BE, TE, BD, TD}
@@ -648,7 +650,7 @@ Adapt.adapt_structure(to, f::VerticalBoundaryFluxTendency) =
 # as the diffusion rows of `DensityWeightedImplicitOperator` do.
 #
 # A flux boundary condition with Oceananigans' `IMEXTimeDiscretization` (including its default
-# Patankar split) keeps Oceananigans' meaning: its `explicit_flux` is deferred here and its `λ`
+# Patankar split) keeps Oceananigans' meaning: its `explicit_flux` goes into the slow tendency and its `λ`
 # enters the diagonal through Oceananigans' `boundary_flux_diagonal`, so it has no specific part.
 has_explicit_flux(bc) = false
 has_explicit_flux(::BoundaryCondition{<:Flux}) = true
@@ -706,8 +708,8 @@ Apply boundary conditions by adding flux divergences to the right-hand-side.
 When the time stepper carries deferred vertical boundary fluxes (for `z`-`Center`
 variables whose interior vertical diffusion is solved implicitly after the acoustic loop),
 evaluate their stage-entry `bottom` and `top` flux decomposition into the 2D cache instead
-of `Gⁿ`. Unfiltered bulk fluxes freeze their transfer velocity `γ⁻` and wall value `ψˢ⁻` at
-stage entry and damp the near-wall variable implicitly during the tridiagonal solve, so the
+of `Gⁿ`. The stage then adds undamped sources to `Gⁿ` before assembling its forcing.
+Implicit bulk fluxes freeze their transfer velocity `γ⁻` and wall value `ψˢ⁻` at stage entry and damp the near-wall variable implicitly during the tridiagonal solve, so the
 stage-applied flux is `±γ⁻(ψ⁺ - ψˢ⁻)` while `getbc` remains the stateless instantaneous
 evaluation `±γ(ψ - ψˢ)` at whatever state it is given.
 """
@@ -746,17 +748,18 @@ function compute_vertical_flux_bc!(deferred::VerticalBoundaryFluxTendency, c, mo
     grid = model.grid
     loc = instantiated_location(c)
     bcs = c.boundary_conditions
+    parameters = vertical_flux_parameters(model, grid, loc)
     compute_deferred_flux_split!(deferred.bottom_explicit, deferred.bottom_damping, Bottom(),
-                                 arch, grid, loc, c, bcs.bottom, args...)
+                                 arch, grid, parameters, loc, c, bcs.bottom, args...)
     compute_deferred_flux_split!(deferred.top_explicit, deferred.top_damping, Top(),
-                                 arch, grid, loc, c, bcs.top, args...)
+                                 arch, grid, parameters, loc, c, bcs.top, args...)
     return nothing
 end
 
-compute_deferred_flux_split!(::Nothing, ::Nothing, boundary, arch, grid, loc, c, bc, args...) = nothing
+compute_deferred_flux_split!(::Nothing, ::Nothing, args...) = nothing
 
-function compute_deferred_flux_split!(G_explicit, Γ_damping, boundary, arch, grid, loc, c, bc, args...)
-    launch!(arch, grid, :xy, _compute_deferred_flux_split!, G_explicit, Γ_damping, boundary, loc, grid, c, bc, Tuple(args))
+function compute_deferred_flux_split!(G_explicit, Γ_damping, boundary, arch, grid, parameters, loc, c, bc, args...)
+    launch!(arch, grid, parameters, _compute_deferred_flux_split!, G_explicit, Γ_damping, boundary, loc, grid, c, bc, Tuple(args))
     return nothing
 end
 
@@ -786,54 +789,98 @@ end
     return - Fₑ * metric, λ * metric  # top flux: tendency -J/Δz, damping rate +λ/Δz
 end
 
-# Called inside `@apply_regionally`-wrapped `scalar_substep!` and `implicit_substep!`, so launch
-# directly without nesting `@apply_regionally`. `target_names` restricts application to the subset
-# of prognostics solved in that substep (scalars vs. acoustic `z`-`Center` prognostics).
-apply_deferred_vertical_boundary_fluxes!(::Nothing, prognostic, target_names::Tuple, grid, Δt) = nothing
+# Prescribed and filtered fluxes participate in the slow stage combination, the pressure
+# forcing and the moisture budget. A Robin source stays with its damping in the column
+# solve. The choice can differ between cloudy and clear columns of the same field.
+@inline has_damping(::Nothing, i, j) = false
+@inline has_damping(damping, i, j) = @inbounds !iszero(damping[i, j, 1])
 
-# Inlined so that the names reach `foreach_name` as constants of the caller.
+add_explicit_vertical_fluxes!(model) =
+    @apply_regionally add_explicit_vertical_fluxes!(model, deferred_vertical_boundary_fluxes(model.timestepper))
+
+add_explicit_vertical_fluxes!(model, ::Nothing) = nothing
+
+function add_explicit_vertical_fluxes!(model, deferred::NamedTuple)
+    grid = model.grid
+    foreach_name(keys(deferred)) do name_val
+        name = unval(name_val)
+        flux = getfield(deferred, name)
+        G = getfield(model.timestepper.Gⁿ, name)
+        parameters = vertical_flux_parameters(model, grid, instantiated_location(G))
+        add_explicit_flux!(grid, parameters, G, flux.bottom_explicit, flux.bottom_damping, 1)
+        add_explicit_flux!(grid, parameters, G, flux.top_explicit, flux.top_damping, grid.Nz)
+    end
+    return nothing
+end
+
+add_explicit_flux!(grid, parameters, G, ::Nothing, damping, k) = nothing
+
+function add_explicit_flux!(grid, parameters, G, source, damping, k)
+    launch!(architecture(grid), grid, parameters, _add_explicit_flux!, G, source, damping, k)
+    return nothing
+end
+
+@kernel function _add_explicit_flux!(G, source, damping, k)
+    i, j = @index(Global, NTuple)
+    @inbounds G[i, j, k] += ifelse(has_damping(damping, i, j), zero(eltype(G)), source[i, j, 1])
+end
+
+# The scalar and acoustic solves each request only their own fields. Both callers already
+# run regionally. Separate rounding streams distinguish the two walls in a one-cell column
+# and distinguish the wall update from scalar advection and acoustic recovery.
+apply_deferred_vertical_boundary_fluxes!(::Nothing, args...) = nothing
+
 @inline function apply_deferred_vertical_boundary_fluxes!(deferred::NamedTuple{deferred_names}, prognostic,
-                                                          target_names::Tuple, grid, Δt) where deferred_names
-    arch = architecture(grid)
+                                                          target_names::Tuple, grid, Δt,
+                                                          rounding=RoundToNearest(), clock=nothing) where deferred_names
     foreach_name(target_names) do name_val
         name = unval(name_val)
         if name in deferred_names
-            deferred_field = getfield(deferred, name)
+            flux = getfield(deferred, name)
             ϕ = getfield(prognostic, name)
-            apply_boundary_flux!(deferred_field.bottom_explicit, arch, grid, ϕ, Δt, 1)
-            apply_boundary_flux!(deferred_field.top_explicit, arch, grid, ϕ, Δt, grid.Nz)
+            index = 0x4000 + 2 * name_position(name, deferred_names)
+            apply_wall_source!(grid, ϕ, flux.bottom_explicit, flux.bottom_damping, 1, Δt, rounding, clock, index)
+            apply_wall_source!(grid, ϕ, flux.top_explicit, flux.top_damping, grid.Nz, Δt, rounding, clock, index+1)
         end
     end
     return nothing
 end
 
-apply_boundary_flux!(::Nothing, arch, grid, ϕ, Δt, k) = nothing
-
-function apply_boundary_flux!(G, arch, grid, ϕ, Δt, k)
-    launch!(arch, grid, :xy, _apply_boundary_flux!, ϕ, Δt, G, k)
+function apply_wall_source!(grid, ϕ, source, damping, k, Δt, rounding, clock, index)
+    (isnothing(source) || isnothing(damping)) && return nothing
+    key = isnothing(clock) ? UInt32(0) : rounding_key(rounding, clock.iteration, clock.stage, index)
+    launch!(architecture(grid), grid, :xy, _apply_wall_source!, ϕ, source, damping, k, Δt, rounding, key)
     return nothing
 end
 
-@kernel function _apply_boundary_flux!(ϕ, Δt, G, k)
+@kernel function _apply_wall_source!(ϕ, source, damping, k, Δt, rounding, key)
     i, j = @index(Global, NTuple)
-    @inbounds ϕ[i, j, k] += Δt * G[i, j, 1]
+    @inbounds begin
+        δ = ifelse(has_damping(damping, i, j), Δt * source[i, j, 1], zero(Δt))
+        ϕ[i, j, k] = rounded_add(rounding, ϕ[i, j, k], δ, i, j, k, key)
+    end
 end
 
 # `compute_z_bcs!` covers the interior columns 1:N. Dynamics that compute horizontal momentum
 # tendencies at face N + 1 on a rank whose right side is a seam (`horizontal_momentum_tendency_kernel_parameters`)
 # need the bottom and top fluxes of that face too, so the flux boundary conditions cover the same range.
+function vertical_flux_parameters(model, grid, loc)
+    horizontal_momentum_tendency_kernel_parameters(model) == (:xyz, :xyz) && return :xy
+    Nx, Ny, _ = size(grid)
+    TX, TY, _ = topology(grid)
+    return KernelParameters(tendency_range(loc[1], TX(), Nx), tendency_range(loc[2], TY(), Ny))
+end
+
 function compute_tendency_range_z_bcs!(Gc, c, model, arch, args...)
     bcs = c.boundary_conditions
-    if isnothing(Gc) || (bcs.bottom isa NotFluxBC && bcs.top isa NotFluxBC) ||
-       horizontal_momentum_tendency_kernel_parameters(model) == (:xyz, :xyz)
+    if isnothing(Gc) || (bcs.bottom isa NotFluxBC && bcs.top isa NotFluxBC)
         return compute_z_bcs!(Gc, c, arch, args...)
     end
 
     grid = model.grid
-    Nx, Ny, _ = size(grid)
-    TX, TY, _ = topology(grid)
     loc = instantiated_location(Gc)
-    horizontal = KernelParameters(tendency_range(loc[1], TX(), Nx), tendency_range(loc[2], TY(), Ny))
+    horizontal = vertical_flux_parameters(model, grid, loc)
+    horizontal === :xy && return compute_z_bcs!(Gc, c, arch, args...)
     launch!(arch, grid, horizontal, _compute_z_bcs!, Gc, loc, grid, c, bcs.bottom, bcs.top, Tuple(args))
     return nothing
 end

@@ -677,3 +677,23 @@ end
     @test ρθ₁ - ρθ₀ ≈ Jᶿ₀ * t_total rtol = 1e-5
     @test ρq₁ - ρq₀ ≈ Jᵛᵃᵖ * t_total rtol = 1e-12
 end
+
+# A constant flux only checks the row sums of β. A ramp distinguishes the combination
+# of stage samples from using the latest sample over the entire stage interval.
+@testset "MIS integrates time-dependent vertical fluxes [$coefficients]" for coefficients in
+        test_sweep((:SSPMIS43, :MIS4a, :TVDMISB, :ConvexLinearMIS6))
+    grid = RectilinearGrid(default_arch; size=6, z=(0, 600), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ=0)
+    ramp = FluxBoundaryCondition(t -> t)
+    boundary_conditions = (ρu = FieldBoundaryConditions(bottom=ramp),
+                           ρc = FieldBoundaryConditions(top=FluxBoundaryCondition(t -> -t)))
+    model = AtmosphereModel(grid; dynamics, closure, boundary_conditions, tracers=:ρc,
+                            timestepper = :MultirateInfinitesimalStep,
+                            timestepper_kwargs = (; coefficients))
+    set!(model; θ=300, ρ=model.dynamics.reference_state.density)
+    time_step!(model, 1.0)
+    for name in (:ρu, :ρc)
+        @test sum(Array(interior(prognostic_fields(model)[name]))) * 100 ≈ 0.5
+    end
+end

@@ -278,6 +278,32 @@ end
     return dl_diff + dl_adv
 end
 
+# With L the frozen density-weighted diffusion operator and ϕ the thermodynamic density
+# predicted by the slow tendencies, the diffusion rate D satisfies D = L (ϕ + Δt D).
+# Form Lϕ here and solve (I - Δt L) D = Lϕ with the same column solver. Use differences
+# of the specific variable and omit the change due to compression so uniform θ gives D = 0.
+@inline function predicted_specific_value(i, j, k, ρ, ρ⁰, ρθ⁰, Gρ, Gρθ, Δt)
+    @inbounds begin
+        θ⁰ = safe_divide(ρθ⁰[i, j, k], ρ⁰[i, j, k], zero(Δt))
+        G = Gρθ[i, j, k] - θ⁰ * Gρ[i, j, k]
+        return θ⁰ + safe_divide(Δt * G, ρ[i, j, k], zero(Δt))
+    end
+end
+
+@kernel function _predict_diffusion_source!(D, grid, ρ, ρ⁰, ρθ⁰, Gρ, Gρθ, Δt, closure, K, id, clock, fields)
+    i, j, k = @index(Global, NTuple)
+    args = (ρ, ρ⁰, ρθ⁰, Gρ, Gρθ, Δt)
+    θ = predicted_specific_value(i, j, k, args...)
+    θ⁺ = predicted_specific_value(i, j, min(k+1, grid.Nz), args...)
+    θ⁻ = predicted_specific_value(i, j, max(k-1, 1), args...)
+    c = Center()
+    du = _ivd_upper_diagonal(i, j, k,   grid, closure, K, id, c, c, c, one(grid), clock, fields)
+    dl = _ivd_lower_diagonal(i, j, k-1, grid, closure, K, id, c, c, c, one(grid), clock, fields)
+    ρ⁺ = densityᶜᶜᶠ(i, j, k+1, grid, ρ)
+    ρ⁻ = densityᶜᶜᶠ(i, j, k,   grid, ρ)
+    @inbounds D[i, j, k] = du * ρ⁺ * (θ - θ⁺) + dl * ρ⁻ * (θ - θ⁻)
+end
+
 # The deferred damping rate `Γ` of one side (see `flux_split_tendency`) acts on the specific value of
 # its boundary cell `k_boundary`, so it enters that row divided by the live staggered density.
 # TODO: this parallels Oceananigans' `boundary_flux_diagonal`, which multiplies the boundary-cell value

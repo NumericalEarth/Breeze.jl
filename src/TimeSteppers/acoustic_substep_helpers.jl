@@ -121,7 +121,8 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     # ssp_runge_kutta_3.jl for why that predicate would drop the mass-flux weighting.
     if !isnothing(implicit_solver)
         deferred = deferred_vertical_boundary_fluxes(model.timestepper)
-        apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, names, model.grid, kernel_Δt)
+        apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, names, model.grid, kernel_Δt,
+                                                 rounding, model.clock)
 
         # The explicit tendency advected each species with the full transport velocity —
         # dynamical plus microphysical (terminal) — so the implicit half must split the
@@ -185,10 +186,8 @@ end
 # The density that weights the scalars' implicit solves: the stage-entry total density at the
 # faces and, in the cells, that density compressed as the acoustic loop compressed the dry air
 # (`StageEndDensity`), so that the solve sees the mass fraction the explicit update produced.
-# The stage-entry dry density is only kept under adaptive implicit vertical advection
-# (`cache_advecting_state!`); without it the solves are weighted with the stage-entry density.
-# TODO: weight the closure-diffusion-only solves with the stage-end density too, which needs the
-# stage-entry dry density kept whenever the scalars take an implicit solve.
+# The closure alone also needs this correction: compression at fixed humidity must not
+# drive diffusion or a vapor flux across a wall at that same humidity.
 scalar_implicit_density(model) =
     scalar_implicit_density(model.timestepper.substepper.density_cache, model.dynamics)
 
@@ -359,6 +358,8 @@ cache_advecting_state!(model) =
                                              model.timestepper.substepper.density_cache, model)
 
 cache_advecting_state!(::Nothing, ::Nothing, model) = nothing
+cache_advecting_state!(::Nothing, ρ_cache, model) =
+    copyto!(parent(ρ_cache), parent(continuity_density(model.dynamics)))
 
 # One launch for both copies, sized to the w array; ρ has one fewer z level, so its index
 # is clamped and the top ρ value is redundantly (but harmlessly) rewritten.
@@ -384,7 +385,7 @@ advecting_state(model) =
     advecting_state(model.timestepper.substepper.vertical_velocity_cache,
                     model.timestepper.substepper.density_cache, model)
 
-advecting_state(::Nothing, ::Nothing, model) = (advecting_vertical_velocity(model.dynamics, model.velocities), continuity_density(model.dynamics))
+advecting_state(::Nothing, ρ_cache, model) = (advecting_vertical_velocity(model.dynamics, model.velocities), continuity_density(model.dynamics))
 
 advecting_state(w_cache, ρ_cache, model) = (w_cache, ρ_cache)
 
@@ -442,11 +443,10 @@ postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ, damping..
 end
 
 # Post-loop vertically-implicit solve of momentum and the thermodynamic variable (continuity takes
-# none: its tendency is the acoustic mass-flux divergence). Deferred stage-entry explicit vertical
-# boundary fluxes are applied to the right-hand side immediately before the tridiagonal solve,
-# while deferred implicit boundary damping `Γ_b` enters the tridiagonal diagonal weighted by the
-# live post-loop continuity density `diffusion_density`, keeping surface fluxes and balancing
-# vertical diffusion coupled in one implicit step. Each field's solve combines the upwind
+# none because its tendency is the acoustic mass-flux divergence). For a Robin boundary the
+# wall source enters the right-hand side and the damping `Γ_b` enters the diagonal weighted
+# by the live post-loop continuity density `diffusion_density`. This keeps the wall exchange
+# and vertical diffusion coupled in one implicit step. Each field's solve combines the upwind
 # remainder of adaptive implicit vertical advection with implicit closure diffusion in one
 # tridiagonal system, the operator split WRF and CM1 use. The advecting velocity must be the one
 # the field's slow tendency was built with (the stage-entry predictor velocities).
@@ -454,10 +454,10 @@ end
 # The `Center`-located fields `(ρu, ρv, ρθ)` are solved first (one batch, see `column_solve_batch_size`)
 # and `ρw` after them, so that a `ρw` boundary value that depends on the horizontal momentum can be
 # refreshed in between (`refresh_bottom_vertical_momentum!`). The solves are otherwise independent.
-function implicit_substep!(model, Δt_stage)
+function implicit_substep!(model, Δt_stage, rounding=RoundToNearest())
     implicit_solver = model.timestepper.implicit_solver
     isnothing(implicit_solver) && return nothing # nothing in the model is vertically implicit
-    @apply_regionally implicit_center_substep!(model, implicit_solver, Δt_stage)
+    @apply_regionally implicit_center_substep!(model, implicit_solver, Δt_stage, rounding)
     refresh_bottom_vertical_momentum!(model)
     @apply_regionally implicit_vertical_momentum_substep!(model, implicit_solver, Δt_stage)
     return nothing
@@ -521,12 +521,13 @@ function implicit_substep_state(model, Δt_stage)
     return w, ρᵈ, diffusion_density, Δt
 end
 
-function implicit_center_substep!(model, implicit_solver, Δt_stage)
+function implicit_center_substep!(model, implicit_solver, Δt_stage, rounding)
     w, ρᵈ, diffusion_density, Δt = implicit_substep_state(model, Δt_stage)
     θ_name = thermodynamic_density_name(model.formulation)
 
     apply_deferred_vertical_boundary_fluxes!(deferred_vertical_boundary_fluxes(model.timestepper),
-                                             prognostic_fields(model), (:ρu, :ρv, θ_name), model.grid, Δt)
+                                             prognostic_fields(model), (:ρu, :ρv, θ_name), model.grid, Δt,
+                                             rounding, model.clock)
     ρu_req, ρv_req, θ_req = implicit_center_requests(model, w, diffusion_density)
     run_implicit_substep_requests!([ρu_req, ρv_req, θ_req], model, implicit_solver, Δt, ρᵈ)
     return nothing

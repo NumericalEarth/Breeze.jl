@@ -19,7 +19,7 @@ using Breeze.Thermodynamics: potential_temperature_from_temperature, temperature
 using Breeze.TimeSteppers: AcousticRungeKutta3, acoustic_rk3_substep!, implicit_substep!
 using CloudMicrophysics: CloudMicrophysics
 using GPUArraysCore: @allowscalar
-using Oceananigans: Oceananigans, prognostic_fields, fields
+using Oceananigans: Oceananigans, prognostic_fields, fields, TendencyCallsite
 using Oceananigans.BoundaryConditions: BoundaryCondition, Bottom, Top, Flux, fill_halo_regions!
 using Oceananigans.Fields: location
 using Oceananigans.Grids: XDirection
@@ -1590,7 +1590,8 @@ end
         col_volume = FT(250 * 250 * Δz)
         integral_before = sum(Array(interior(prognostic.ρs))) * col_volume
         Δt = FT(4)
-        apply_deferred_vertical_boundary_fluxes!(deferred, prognostic, keys(deferred), grid, Δt)
+        Breeze.AtmosphereModels.add_explicit_vertical_fluxes!(se_model, deferred)
+        interior(prognostic.ρs) .+= Δt .* interior(Gⁿ.ρs)
         integral_after = sum(Array(interior(prognostic.ρs))) * col_volume
 
         expected_change = FT(1000 * 1000) * (Jˢ_bot - Jˢ_top) * Δt
@@ -1846,6 +1847,13 @@ end
         ρqᵉ₁ = sum(Array(interior(fog_eq_model.moisture_density)))
         @test isapprox(ρqᵉ₁, ρqᵉ₀; rtol=FT(1e-4))
 
+        # A change of equilibrium moisture in cloud at fixed temperature changes condensate
+        # alone. The flux must retain its diagnosed vapor value when the implicit solve moves it.
+        compute_flux_bc_tendencies!(fog_model)
+        fog_flux = deferred_vertical_boundary_fluxes(fog_model.timestepper).ρqᵉ
+        @test all(iszero, interior(fog_flux.bottom_damping))
+        @test !iszero(maximum(abs, interior(fog_flux.bottom_explicit)))
+
         # 4. Stiff BulkSensibleHeatFlux on :ρs (StaticEnergy component test): maximum principle
         #    and isothermal compression invariance.
         se_heat = BulkSensibleHeatFlux(coefficient=FT(0.05), gustiness=FT(1.0), surface_temperature=FT(315))
@@ -1922,3 +1930,71 @@ end
     end
 end
 Oceananigans.defaults.FloatType = Float64
+
+@testset "Equal surface heating and interior cooling leave acoustic balance undisturbed" begin
+    grid = RectilinearGrid(default_arch; size=6, z=(0, 600), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ=0)
+    boundary_conditions = (; ρθ=FieldBoundaryConditions(bottom=FluxBoundaryCondition(0.25)))
+    forcing = (; ρθ=Forcing((z, t) -> ifelse(z < 100, -0.25 / 100, 0.0)))
+    model = AtmosphereModel(grid; dynamics, closure, boundary_conditions, forcing)
+    set!(model; θ=300, ρ=HydrostaticallyBalancedDensity())
+    update_state!(model)
+    pressure = copy(interior(model.dynamics.pressure))
+    time_step!(model, 10.0)
+    @test maximum(abs, interior(model.dynamics.pressure) .- pressure) < 1e-8
+    @test maximum(abs, interior(model.velocities.w)) < 1e-10
+end
+
+@testset "Vapor exchange at fixed humidity under compression" begin
+    grid = RectilinearGrid(default_arch; size=6, z=(0, 600), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ=0)
+    vapor = BulkVaporFlux(coefficient=0.05, gustiness=10, surface_temperature=300)
+    boundary_conditions = (; ρqᵗ=FieldBoundaryConditions(bottom=vapor))
+    model = AtmosphereModel(grid; dynamics, closure, boundary_conditions, advection=nothing)
+    set!(model; θ=300, ρ=model.dynamics.reference_state.density, qᵗ=0.005)
+    update_state!(model)
+    Breeze.TimeSteppers.cache_advecting_state!(model)
+    compute_flux_bc_tendencies!(model)
+    ts = model.timestepper
+    flux = deferred_vertical_boundary_fluxes(ts).ρqᵛ
+    # Match the frozen wall target exactly to the air and choose a unit damping number.
+    q = @allowscalar model.microphysical_fields.qᵛ[1, 1, 1]
+    Δt = @allowscalar total_density(model.dynamics)[1, 1, 1] / flux.bottom_damping[1, 1, 1]
+    interior(flux.bottom_explicit) .= q .* interior(flux.bottom_damping)
+
+    # The acoustic loop compressed dry air and the explicit transport compressed vapor equally.
+    initial = copy(interior(model.moisture_density))
+    interior(ts.U⁰.ρqᵛ) .= initial
+    interior(ts.Gⁿ.ρqᵛ) .= (0.1 / Δt) .* initial
+    interior(continuity_density(model.dynamics)) .*= 1.1
+    Breeze.TimeSteppers.scalar_rk3_substep!(model, Δt, ts.rounding)
+    @test Array(interior(model.moisture_density)) ≈ 1.1 .* Array(initial)
+end
+
+@testset "Post-loop moisture sinks share their budget with an outward vapor flux" begin
+    grid = RectilinearGrid(default_arch; size=6, z=(0, 600), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ=0)
+    # In one second the surface takes 70% of the bottom-cell vapor. A sink asking
+    # for another 40% must be limited against the remaining 30%.
+    boundary_conditions = (; ρqᵗ=FieldBoundaryConditions(bottom=FluxBoundaryCondition(-0.07)))
+    model = AtmosphereModel(grid; dynamics, closure, boundary_conditions, advection = nothing,
+                            timestepper_kwargs = (; post_loop_scalar_tendencies=true))
+    set!(model; θ=300, ρᵈ=model.dynamics.reference_state.density, ρqᵛ=0.001)
+    maybe_prepare_first_time_step!(model, 3.0, ())
+    Breeze.TimeSteppers.store_initial_state!(model)
+
+    # Apply the same limiter as a fused microphysics kernel, before the scalar update.
+    function remove_vapor!(m)
+        stage = Breeze.AtmosphereModels.StageStart(m, fields -> (; fields.ρqᵛ))
+        G = m.timestepper.Gⁿ.ρqᵛ
+        φ = @allowscalar Breeze.AtmosphereModels.patankar_sink_fraction(1, 1, 1, G, stage, Val(:ρqᵛ), 0.0004)
+        view(interior(G), :, :, 1) .-= φ * 0.0004
+    end
+    callback = Callback(remove_vapor!, IterationInterval(1); callsite=TendencyCallsite())
+    acoustic_rk3_substep!(model, 3.0, 1 / 3, model.timestepper.rounding, (callback,))
+    expected = 0.0003 - 0.0004 * Breeze.AtmosphereModels.patankar_fraction(0.0003, 1.0, 0.0004)
+    @test @allowscalar(model.moisture_density[1, 1, 1]) ≈ expected
+end

@@ -17,7 +17,7 @@ using Oceananigans.TimeSteppers:
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, SlowDynamics, microphysics_model_update!,
-                                compute_closure_tendencies!, refreshes_state_after_update, invalid_time_step,
+                                compute_closure_tendencies!, add_explicit_vertical_fluxes!, refreshes_state_after_update, invalid_time_step,
                                 continuity_density, thermodynamic_density
 
 using Breeze.CompressibleEquations:
@@ -115,7 +115,8 @@ every prognostic that the loop does not advance gets a field.
 
 `deferred_vertical_flux_names` names prognostic fields whose vertical (`bottom` and `top`) flux
 boundary conditions are evaluated at stage entry into `substepper.vertical_boundary_flux_cache`
-instead of `Gⁿ` and applied in `implicit_substep!` (ignored when `implicit_solver === nothing`).
+when an implicit solver is active. Undamped sources enter the slow forcing before stage
+assembly. The implicit solve applies wall sources together with their damping.
 """
 function AcousticRungeKutta3(grid, prognostic_fields;
                              dynamics,
@@ -155,7 +156,7 @@ end
 @regional AcousticRungeKutta3
 
 # The substepper every `AcousticTimeStepper` drives, built from the model's prognostic fields.
-# Vertical boundary fluxes are deferred to the post-loop implicit solve, so only with a solver.
+# Only the post-loop implicit solve needs a cache to separate wall exchange from slow forcing.
 function build_acoustic_substepper(grid, dynamics, prognostic_fields;
                                    implicit_solver = nothing,
                                    cache_advecting_state = false,
@@ -250,6 +251,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # first, so the boundary flux and closure sources are what the post-loop build adds to.
     @noinline prepare_scalar_tendencies!(ts.scalar_tendencies, model)
     @noinline compute_flux_bc_tendencies!(model)
+    @noinline add_explicit_vertical_fluxes!(model)
     @noinline compute_closure_tendencies!(model)
 
     # Base-state part of the IMEX vertical-advection split's implicit half (a no-op unless
@@ -284,7 +286,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # boundary fluxes, then solve the tridiagonal system combining the implicit remainder of
     # adaptive implicit vertical advection with vertically-implicit closure diffusion. A no-op
     # when the timestepper has no implicit solver.
-    @noinline implicit_substep!(model, β * Δt)
+    @noinline implicit_substep!(model, β * Δt, rounding)
 
     return nothing
 end

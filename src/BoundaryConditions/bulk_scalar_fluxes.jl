@@ -245,8 +245,9 @@ for the bottom; on every wall the flux carries vapor *into* the domain when the 
 moister than the adjacent air. Under split-explicit dynamics with a vertically-implicit
 turbulence closure, unfiltered vertical bulk vapor fluxes freeze the transfer velocity
 `γ⁻ = ρˢ Cᵛ |U| β` and wall humidity `qᵛˢ⁻` at stage entry and damp `qᵛ⁺` implicitly in
-the scalar vertical diffusion solve, matching [`BulkSensibleHeatFluxFunction`](@ref),
-whereas `getbc` evaluates the stateless instantaneous formula at whatever state it receives.
+the scalar vertical diffusion solve. Where saturation adjustment diagnoses cloud, vapor is
+pinned to saturation at fixed temperature. There the flux uses the diagnosed vapor explicitly,
+so a change in condensate alone cannot drive vapor exchange.
 
 # Keyword Arguments
 
@@ -363,19 +364,18 @@ const UnfilteredExplicitBulkVaporBC =
 
 AtmosphereModels.has_specific_implicit_flux_coefficient(::UnfilteredExplicitBulkVaporBC) = true
 
-# J = λ (qᵉ - qᵉˢ) with λ = ± γ, split as for the sensible heat flux.
+# Linearize in the *vapor* part of the prognostic moisture. As in
+# `equilibrium_moisture_phase_fractions`, at fixed temperature ∂qᵛ/∂qᵉ is zero in cloud
+# and one in clear air. A prognostic vapor field always has unit response.
 @inline function AtmosphereModels.specific_flux_split(bc::UnfilteredExplicitBulkVaporBC, boundary, i, j, k,
                                                       grid, c, clock, model_fields, dynamics_fields)
     bf = bc.condition
     γ, qᵛˢ, fields, iw, jw, kw = bulk_vapor_transfer_velocity(bf, i, j, grid, clock, model_fields, dynamics_fields)
-    # `c` is the prognostic moisture density solved implicitly (`ρqᵛ`, or `ρqᵉ = ρ (qᵛ + qᶜ)` under
-    # saturation adjustment). Offset `qᵛˢ` by any stage-entry condensate `qᶜ = c/ρ - qᵛ` so that
-    # `c⁺/ρ - qᵉˢ = qᵛ⁺ - qᵛˢ` holds both subsaturated (`qᶜ = 0`) and in surface fog (`qᶜ > 0`).
-    ρ = @inbounds fields.ρ[iw, jw, kw]
-    qᶜ = @inbounds ifelse(ρ == 0, zero(qᵛˢ), c[iw, jw, kw] / ρ - fields.qᵛ[iw, jw, kw])
-    qᵉˢ = qᵛˢ + max(0, qᶜ)
+    qᵛ = @inbounds fields.qᵛ[iw, jw, kw]
+    qᵉ = @inbounds get(fields, :qᵉ, fields.qᵛ)[iw, jw, kw]
+    cloudy = qᵉ > qᵛ
     λ = outward_flux_sign(bf.side) * γ
-    return - λ * qᵉˢ, λ
+    return ifelse(cloudy, λ * (qᵛ - qᵛˢ), -λ * qᵛˢ), ifelse(cloudy, zero(λ), λ)
 end
 
 #####

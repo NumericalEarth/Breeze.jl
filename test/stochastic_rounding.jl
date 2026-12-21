@@ -6,6 +6,7 @@ using Oceananigans
 using Oceananigans: prognostic_fields
 using Oceananigans.Architectures: GPU
 using Oceananigans.TimeSteppers: time_step!
+using Oceananigans.TurbulenceClosures: VerticalScalarDiffusivity, VerticallyImplicitTimeDiscretization
 using Statistics: mean
 using Test
 
@@ -247,4 +248,26 @@ end
     @test stochastic ≈ exact rtol = rtol
 
     Oceananigans.defaults.FloatType = default_FT
+end
+
+@testset "A sub-ulp surface stress reaches the rounded acoustic update" begin
+    FT = Float32
+    grid = RectilinearGrid(default_arch, FT; size=6, z=(0, 600), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=FT(300))
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ=0)
+    # At ρu = 1 each step adds one quarter ulp. A separate round-to-nearest addition
+    # after recovery would lose the entire impulse, every step.
+    δ = eps(FT) / 4
+    stress = FluxBoundaryCondition(100 * δ)
+    model = AtmosphereModel(grid; dynamics, closure, advection = nothing,
+                            boundary_conditions = (; ρu=FieldBoundaryConditions(bottom=stress)),
+                            timestepper_kwargs = (; rounding=StochasticRounding(seed=5)))
+    set!(model; θ=FT(300), ρ=model.dynamics.reference_state.density)
+    fill!(parent(model.momentum.ρu), one(FT))
+    steps = 128
+    for _ in 1:steps
+        time_step!(model, one(FT))
+    end
+    impulse = Array(interior(model.momentum.ρu))[1, 1, 1] - one(FT)
+    @test impulse ≈ steps * δ rtol = 0.5
 end

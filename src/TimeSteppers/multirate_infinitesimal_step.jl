@@ -128,7 +128,8 @@ The rounding errors of the intermediate sums of the acoustic prognostics are kep
 documentation).
 `deferred_vertical_flux_names` names prognostic fields whose vertical (`bottom` and `top`) flux
 boundary conditions are evaluated at stage entry into `substepper.vertical_boundary_flux_cache`
-instead of `Gⁿ` and applied in `implicit_substep!` (ignored when `implicit_solver === nothing`).
+when an implicit solver is active. Undamped sources enter the slow forcing before stage
+assembly. The implicit solve applies wall sources together with their damping.
 """
 function MultirateInfinitesimalStep(grid, prognostic_fields;
                                     dynamics,
