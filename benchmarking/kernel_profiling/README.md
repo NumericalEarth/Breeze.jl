@@ -66,29 +66,10 @@ julia -O0 --project run_benchmarks.jl --device GPU --backend reactant \
 
 ## Kernel breakdowns and the kernels page
 
-Every profiled run also gets a kernel breakdown: the code is in `kernel_breakdown.jl`.
-It reads the device activity of the profile, which is the xprof trace for a Reactant program or the `CUDA.@profile` trace for a vanilla time step.
-It records every kernel: its launches, GPU time and launch shape, and, for Reactant, its type and the XLA operation that launched it.
-It also splits one time step, or one evaluation for a tendency, into four parts:
-- the kernels of each type: kernels a custom call launched, such as kernel AD's, and kernels XLA generated;
-- the device copies that don't overlap a kernel;
-- the time nothing runs on the GPU;
-- the total traced time.
+`kernel_breakdown.jl` reads each profile's device activity (the xprof trace, or the `CUDA.@profile` trace for vanilla) and records every kernel, plus one time step or evaluation split into kernels by type, copies outside kernels, and idle time.
+It covers the profiled time-stepping cases and every Reactant tendency case in CI, and writes `kernel_breakdown.json` and `kernel_breakdown.md` (job summary).
 
-The profiled cases are the time-stepping cases above, and every Reactant tendency case in CI, whose profile `benchmark_tendency` already takes.
+On a push to `main`, `publish_kernel_breakdowns.py` adds them to BreezeBenchmarks' gh-pages as `kernels/runs/<commit>/<benchmark>.json`, with `kernels/index.json` listing the newest 30 runs of each benchmark; `kernels.html` shows them.
 
-The run writes the breakdowns to `kernel_breakdown.json`, with a Markdown table of the parts, `kernel_breakdown.md`, for the job summary.
-CI uploads both with the entry's results.
-The publish step charts the parts of each profiled time step on the "Breeze.jl Kernel Times" page.
-On a push to `main`, `publish_kernel_breakdowns.py` adds each breakdown to BreezeBenchmarks' gh-pages branch:
-- **One file per run:** `kernels/runs/<commit>/<benchmark name>.json`.
-- **An index:** `kernels/index.json` lists the newest 30 runs of each benchmark; files it no longer lists are deleted.
-
-The kernels page, `kernels.html` on BreezeBenchmarks, reads them.
-Pick a benchmark and one of its runs to see where its GPU time goes and a table of every kernel; compare it with another run or another benchmark.
-
-The format is meant to outlive changes to the benchmarks:
-- **Identity:** a benchmark is identified by its name, as on the benchmarks page. A benchmark that is renamed or added gets its own entry, and the page labels each from its configuration, so neither needs a change to the page.
-- **Units:** every time is in seconds, per time step or evaluation (`unit`), averaged over the `evaluations` the profile covers.
-- **Kernel types:** they come from the data, so a new kind of kernel shows up without a change to the page.
-- **Versions:** `KERNEL_BREAKDOWN_SCHEMA` in `kernel_breakdown.jl` versions a breakdown, and `INDEX_SCHEMA` in `publish_kernel_breakdowns.py` versions the index. Bump one when a field changes meaning or is removed, not when one is added. The page refuses a version newer than it reads, rather than showing it wrong.
+Benchmarks are keyed by name and labeled from their configuration, so the page needs no change when jobs change.
+Bump `KERNEL_BREAKDOWN_SCHEMA` or `INDEX_SCHEMA` only when a field changes meaning or is removed; the page refuses newer versions.
