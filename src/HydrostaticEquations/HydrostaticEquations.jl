@@ -75,7 +75,7 @@ using Oceananigans.Operators: Operators, Δzᶜᶜᶜ, Δrᶜᶜᶜ, ℑxyᶠᶠ
 using Oceananigans.TimeSteppers: update_state!
 using Oceananigans.TurbulenceClosures: TurbulenceClosures as OceanTurbulenceClosures
 using Oceananigans.Utils: prettysummary, launch!, configure_kernel, possibly_load_active_cells_map,
-                          KernelParameters, @apply_regionally, construct_regionally, getregion, regions
+                          KernelParameters, @apply_regionally, construct_regionally, getregion, _getregion, regions
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel,
                                fixed_pressure_state_density, fill_horizontal_velocity_halos!,

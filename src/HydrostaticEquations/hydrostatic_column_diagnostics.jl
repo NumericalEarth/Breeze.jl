@@ -448,6 +448,12 @@ cell_thermodynamics_arguments(model, f::F = identity) where F =
 Adapt.adapt_structure(to, a::CellThermodynamicsArguments) =
     cell_thermodynamics_arguments(a.model, AtmosphereModels.ArgumentAdaptor(to))
 
+# On a multi-region grid, the tuple of the parts of the region (`@apply_regionally` does not see into the model)
+@inline Oceananigans.Utils.getregion(a::CellThermodynamicsArguments, r) =
+    cell_thermodynamics_arguments(a.model, x -> _getregion(x, r))
+@inline Oceananigans.Utils._getregion(a::CellThermodynamicsArguments, r) =
+    cell_thermodynamics_arguments(a.model, x -> getregion(x, r))
+
 # The tracers are specific while the density is diagnosed (`tracer_density_to_specific!`): when the
 # state changed they are made so with the new density, as `tracer_specific_to_density!` and
 # `tracer_density_to_specific!` would
@@ -471,6 +477,10 @@ struct CellDensityPotentialTemperature{K, A}
 end
 
 Adapt.adapt_structure(to, c::CellDensityPotentialTemperature{K}) where K = CellDensityPotentialTemperature{K}(adapt(to, c.args))
+@inline Oceananigans.Utils.getregion(c::CellDensityPotentialTemperature{K}, r) where K =
+    CellDensityPotentialTemperature{K}(_getregion(c.args, r))
+@inline Oceananigans.Utils._getregion(c::CellDensityPotentialTemperature{K}, r) where K =
+    CellDensityPotentialTemperature{K}(getregion(c.args, r))
 
 from_potential_temperature(θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants) =
     CellDensityPotentialTemperature{:θ}((θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants))
