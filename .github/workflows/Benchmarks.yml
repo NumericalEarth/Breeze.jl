@@ -98,6 +98,19 @@ jobs:
             # The gradient compile needs more than the default 30-minute job
             timeout: 60
             extra_flags: '--ad --simplified --float_type=Float32 --warmup_steps 1 --time_steps 64 --checkpoints 2,8 --checkpointing_mode binomial'
+          # Match the two-checkpoint raised AD case. Kernel AD ran out of GPU memory with eight on the L4.
+          # --dump_mlir keeps the MLIR of every pass pipeline, kernel AD's included, as the
+          # mlir-dumps-*-kernelad artifact.
+          - dynamics: 'compressible_splitexplicit'
+            microphysics: 'nothing'
+            grid: '128x128x32'
+            advection: 'WENO5'
+            backend: 'reactant'
+            julia_flags: '-O0'
+            topology: 'PBB'
+            mode: 'kernelad'
+            timeout: 120
+            extra_flags: '--ad --simplified --float_type=Float32 --warmup_steps 1 --time_steps 64 --checkpoints 2 --checkpointing_mode binomial --kernels kernelad --dump_mlir'
           # Scalar-tendency kernel sweep (no model): time the bare WENO
           # advective tendency Gc = -∇·(𝐮 c) on one grid across orders, for both
           # the Reactant-compiled XLA program and the eager vanilla launch.
@@ -151,6 +164,7 @@ jobs:
         # Mount host `/usr/local` so that we can delete some stuff afterwards
         - /usr/local:/host-usr-local
     timeout-minutes: ${{ matrix.timeout || 30 }}
+    continue-on-error: ${{ matrix.mode == 'kernelad' }}
     steps:
       - name: "Check out repository"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -194,8 +208,8 @@ jobs:
           retention-days: 90
           overwrite: false
       - name: "Upload MLIR dumps as artifacts"
-        # Only the tendency / model_tendency matrix entries dump MLIR (Reactant
-        # backend); other entries produce no files and are skipped.
+        # The tendency / model_tendency matrix entries dump MLIR (Reactant backend),
+        # and so do entries passing --dump_mlir; other entries produce no files and are skipped.
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -314,7 +328,9 @@ jobs:
                   level_1 = f'{base_name}; AD; Dynamics: {dynamics}; Microphysics: {microphysics} [{ft}]'
                   level_2 = f'Advection: {advection}'
                   level_3 = f'{gpu}'
-                  level_4 = f'{grid_str} {checkpointing}'.strip()
+                  # Keep kernel AD separate from the raised AD series.
+                  kernels = backend.removeprefix('reactant').strip()
+                  level_4 = f'{grid_str} {checkpointing} {kernels}'.strip()
 
                   name = f"{level_1}/{level_2}/{level_3}/{level_4}"
                   data.append({'name': name, 'unit': 'points/s', 'value': d['grid_points_per_second'], 'extra': extra})
