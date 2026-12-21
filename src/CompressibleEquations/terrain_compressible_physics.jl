@@ -374,11 +374,11 @@ terrain_ρw_boundary_conditions(::TerrainFollowingGrid, ρw_bcs) =
 @inline dry_mass_weightedᶜᶠᶜ(i, j, k, grid, dynamics, gradient, args...) =
     AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics) * gradient(i, j, k, grid, dynamics, args...)
 
-@inline function terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics)
+@inline function terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
     slope_x = terrain_slope_x_ccf(i, j, k, grid)
     slope_y = terrain_slope_y_ccf(i, j, k, grid)
-    ∂x_p_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, dry_mass_weightedᶠᶜᶜ, dynamics, AtmosphereModels.x_pressure_gradient)
-    ∂y_p_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, dry_mass_weightedᶜᶠᶜ, dynamics, AtmosphereModels.y_pressure_gradient)
+    ∂x_p_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, dry_mass_weightedᶠᶜᶜ, dynamics, stage_x_pressure_gradient, ∇pᴸ)
+    ∂y_p_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, dry_mass_weightedᶜᶠᶜ, dynamics, stage_y_pressure_gradient, ∇pᴸ)
     return slope_x * ∂x_p_ccf + slope_y * ∂y_p_ccf
 end
 
@@ -503,6 +503,16 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
     fill_halo_regions!(Gⁿ.ρu; only_local_halos=true)
     fill_halo_regions!(Gⁿ.ρv; only_local_halos=true)
 
+    # The stage-entry pressure gradient, frozen over the stage: computed once here, at the faces
+    # where the momentum tendencies are (including the seams between ranks), and read by this kernel
+    # (at face i + 1, j + 1, with periodic images from a local halo fill) and by every substep.
+    ∇pᴸ = substepper.stage_pressure_gradient
+    x_parameters, y_parameters = AtmosphereModels.horizontal_momentum_tendency_kernel_parameters(model)
+    launch!(arch, grid, x_parameters, _compute_stage_x_pressure_gradient!, ∇pᴸ.x, grid, dynamics)
+    launch!(arch, grid, y_parameters, _compute_stage_y_pressure_gradient!, ∇pᴸ.y, grid, dynamics)
+    fill_halo_regions!(∇pᴸ.x; only_local_halos=true)
+    fill_halo_regions!(∇pᴸ.y; only_local_halos=true)
+
     launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
             substepper.slow_vertical_momentum_tendency,
             Gⁿ.ρu, Gⁿ.ρv, Gⁿ.ρw,
@@ -511,7 +521,7 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
             reference_pressure_field(dynamics.reference_state),
             reference_density_field(dynamics.reference_state),
             model.momentum.ρw,
-            grid, dynamics, g, vertical_pressure_tendency_factor, substepper.sponge, direction)
+            grid, dynamics, g, vertical_pressure_tendency_factor, substepper.sponge, direction, ∇pᴸ)
 
     return nothing
 end
@@ -543,12 +553,24 @@ function AtmosphereModels.validate_dynamics_halo(::TerrainCompressibleDynamics, 
     return nothing
 end
 
+stage_pressure_gradient_storage(grid::TerrainFollowingGrid) = (x = XFaceField(grid), y = YFaceField(grid))
+
+@kernel function _compute_stage_x_pressure_gradient!(∂x_p, grid, dynamics)
+    i, j, k = @index(Global, NTuple)
+    @inbounds ∂x_p[i, j, k] = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
+end
+
+@kernel function _compute_stage_y_pressure_gradient!(∂y_p, grid, dynamics)
+    i, j, k = @index(Global, NTuple)
+    @inbounds ∂y_p[i, j, k] = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
+end
+
 @kernel function _assemble_terrain_slow_vertical_momentum_tendency!(Gˢρw̃,
                                                                     Gⁿρu, Gⁿρv, Gⁿρw,
                                                                     pᴸ, ρᴸ, pᵣ, ρᵣ, ρwᴸ,
                                                                     grid::TerrainFollowingGrid, dynamics, g,
                                                                     vertical_pressure_tendency_factor,
-                                                                    sponge, direction)
+                                                                    sponge, direction, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
 
     slope_x = terrain_slope_x_ccf(i, j, k, grid)
@@ -560,7 +582,7 @@ end
     ∂z_p′ = terrain_vertical_pressure_gradient(i, j, k, grid, pᴸ, pᵣ)
     ρ′ᶜᶜᶠ = terrain_vertical_buoyancy_density(i, j, k, grid, ρᴸ, ρᵣ)
     horizontal_slow_tendency = slope_x * Gⁿρu_ccf + slope_y * Gⁿρv_ccf
-    horizontal_pressure_gradient = terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics)
+    horizontal_pressure_gradient = terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
     # Rayleigh damping of the stage-entry momentum; the acoustic perturbation half is in the column
     # tridiag. The damped variable is the **Cartesian** ρw, even though this tendency drives ρw̃:
     # ∂t(ρw̃) = ∂t(ρw) − slopeₓ ∂t(ρu) − slopeᵧ ∂t(ρv), so asking for ∂t(ρw) ⊃ −γ ρw puts −γ ρwᴸ
