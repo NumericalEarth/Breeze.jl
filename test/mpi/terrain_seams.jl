@@ -15,6 +15,7 @@ module TerrainSeams
 using ..DistributedTestSetup
 
 using Breeze
+using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux, BulkVaporFlux
 using Oceananigans
 using Oceananigans: prognostic_fields
 using Test
@@ -67,19 +68,44 @@ end
 momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρu_flux)),
                          ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
 
+# Spatially varying bulk and explicit vertical boundary fluxes, which a vertically implicit closure
+# defers to the post-loop implicit solve: seam face N + 1 is solved as face 1 on the neighboring rank
+# and exchanged by `fill_horizontal_velocity_halos!`.
+Tˢ_seam(x, y, t) = 302 + 2 * sin(2π * x / Lx) * cos(2π * y / Ly)
+deferred_seam_bcs() = (; ρu  = FieldBoundaryConditions(bottom=BulkDrag(coefficient=5e-3, surface_temperature=Tˢ_seam),
+                                                       top=FluxBoundaryCondition(ρu_flux)),
+                         ρv  = FieldBoundaryConditions(bottom=BulkDrag(coefficient=5e-3, surface_temperature=Tˢ_seam),
+                                                       top=FluxBoundaryCondition(ρv_flux)),
+                         ρE  = FieldBoundaryConditions(bottom=BulkSensibleHeatFlux(coefficient=5e-3, surface_temperature=Tˢ_seam)),
+                         ρqᵗ = FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=5e-3, surface_temperature=Tˢ_seam)))
+
+# A closure run with the deferred vertical boundary fluxes
+struct WithDeferredFluxes{C}
+    closure :: C
+end
+
 # The closures, and, last, the constructor error, which steps nothing
-const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(), :halo_too_small)
+const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(),
+                        WithDeferredFluxes(TKEBasedTurbulenceClosure()), :halo_too_small)
 
 # The case without a closure also carries the bottom momentum fluxes.
 seam_boundary_conditions(closure) = isnothing(closure) ? momentum_flux_bcs() : NamedTuple()
+seam_boundary_conditions(::WithDeferredFluxes) = deferred_seam_bcs()
 
-terrain_model(arch, closure) = terrain_simulation(arch, closure; boundary_conditions = seam_boundary_conditions(closure))
+model_closure(closure) = closure
+model_closure(configuration::WithDeferredFluxes) = configuration.closure
+
+configuration_name(closure) = nameof(typeof(closure))
+configuration_name(configuration::WithDeferredFluxes) = "$(configuration_name(configuration.closure)) and deferred vertical fluxes"
+
+terrain_model(arch, configuration) =
+    terrain_simulation(arch, model_closure(configuration); boundary_conditions = seam_boundary_conditions(configuration))
 
 serial_solution(closure) = host_solution(prognostic_fields(terrain_model(CPU(), closure)))
 serial_solution(::Symbol) = Solution()
 
 function test_configuration(closure, layout, serial)
-    @testset "Terrain seams with $(nameof(typeof(closure))) on $(description(layout))" begin
+    @testset "Terrain seams with $(configuration_name(closure)) on $(description(layout))" begin
         model = terrain_model(distributed_architecture(layout), closure)
         @test model.clock.iteration == 3
 

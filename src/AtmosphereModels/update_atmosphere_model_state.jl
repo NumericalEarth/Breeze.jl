@@ -1,19 +1,21 @@
 using ..Thermodynamics: Thermodynamics, mixture_gas_constant
+using Breeze.RoundingTreatments: RoundToNearest, rounded_add, rounding_key
 
-using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
+using Oceananigans: Center, Face, UpdateStateCallsite, TendencyCallsite, instantiated_location
 using Oceananigans.Advection: update_advection!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
-                                       update_boundary_conditions!, _compute_z_bcs!, NotFluxBC
+                                       update_boundary_conditions!, _compute_z_bcs!, NotFluxBC,
+                                       BoundaryCondition, Flux, Bottom, Top, explicit_flux
 using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
-                          TwoSided, Connected
+                          TwoSided, Connected, flip_location
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
 using Oceananigans.TimeSteppers: TimeSteppers, Clock
 using Oceananigans.TurbulenceClosures: compute_closure_fields!
 using Oceananigans.Units: Time
-using Oceananigans.Utils: launch!, KernelParameters
-using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
+using Oceananigans.Utils: launch!, KernelParameters, construct_regionally
+using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Az, V⁻¹
 
 # Advance any `FieldTimeSeries` embedded in boundary conditions or forcings so that
 # halo fill and tendency computation see the current time slice. Mirrors
@@ -606,51 +608,360 @@ end
     @inbounds Gρw[i, j, k] = z_momentum_tendency(i, j, k, grid, args...)
 end
 
+#####
+##### Deferred vertical boundary flux tendencies for split-explicit implicit solves
+#####
+
+"""
+$(TYPEDEF)
+
+Container holding a prognostic field's stage-entry `bottom` and `top` vertical flux
+boundary-condition decomposition into explicit source tendencies (`bottom_explicit`,
+`top_explicit`) and implicit specific-variable damping coefficients (`bottom_damping`,
+`top_damping`). Prescribed and filtered fluxes enter the slow tendencies before stage assembly.
+The wall source of a Robin condition enters the column solve with its damping. Each slot is either
+a 2D `Field{LX, LY, Nothing}` when active on that side, or `nothing`. For equilibrium
+moisture the saturation slots retain the uncapped exchange coefficients and saturation
+vapor density while the two boundary rows switch between clear and cloudy air.
+"""
+struct VerticalBoundaryFluxTendency{BE, TE, BD, TD, BS, TS}
+    bottom_explicit :: BE
+    top_explicit :: TE
+    bottom_damping :: BD
+    top_damping :: TD
+    bottom_saturation :: BS
+    top_saturation :: TS
+end
+
+Adapt.adapt_structure(to, f::VerticalBoundaryFluxTendency) =
+    VerticalBoundaryFluxTendency(adapt(to, f.bottom_explicit),
+                                 adapt(to, f.top_explicit),
+                                 adapt(to, f.bottom_damping),
+                                 adapt(to, f.top_damping),
+                                 adapt(to, f.bottom_saturation),
+                                 adapt(to, f.top_saturation))
+
+@regional VerticalBoundaryFluxTendency
+
+# The split of a deferred vertical flux follows Oceananigans' implicit-explicit flux interface
+# (`explicit_flux` and `implicit_flux_coefficient` in Oceananigans.BoundaryConditions), with the
+# same names and signs: `J ≈ Fₑ + λ ψᵦ`, where a top flux enters the tendency as `-J/Δz` and a
+# bottom flux as `+J/Δz`, so that `λ ≥ 0` on the top and `λ ≤ 0` on the bottom is dissipative.
+# The one difference is what `λ` multiplies. Oceananigans' `λ` multiplies the boundary-cell
+# value `φᵦ` of the field being solved for, which here is a density `ρ ψ`. A coefficient of
+# `ρ ψ` would freeze the density of the state the split was evaluated at into the implicit flux,
+# and the acoustic loop changes that density before the solve: the flux of `θ` would be off by
+# `λ θ δρ/ρ`, which is not small next to `λ (θ - θˢ)`. So `λ` here is the coefficient of the
+# specific value `ψᵦ = φᵦ / ρ`, and the tridiagonal row divides by the live staggered density,
+# as the diffusion rows of `DensityWeightedImplicitOperator` do.
+#
+# A flux boundary condition with Oceananigans' `IMEXTimeDiscretization` (including its default
+# Patankar split) keeps Oceananigans' meaning: its `explicit_flux` goes into the slow tendency and its `λ`
+# enters the diagonal through Oceananigans' `boundary_flux_diagonal`, so it has no specific part.
+has_explicit_flux(bc) = false
+has_explicit_flux(::BoundaryCondition{<:Flux}) = true
+has_explicit_flux(::BoundaryCondition{<:Flux, Nothing}) = false
+has_specific_implicit_flux_coefficient(bc) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return `(Fₑ, λ)`, the split `J ≈ Fₑ + λ ψᵦ` of the flux of the boundary condition `bc` on the
+`boundary` (`Bottom()` or `Top()`) into an explicit flux `Fₑ` and a part that is linear in the
+specific boundary-cell value `ψᵦ = c / ρ` of the prognostic density `c`. A boundary condition
+that knows its split extends this method together with `has_explicit_flux` and
+`has_specific_implicit_flux_coefficient`; any other flux is explicit.
+"""
+@inline specific_flux_split(bc, boundary, i, j, k, grid, c, args...) = (zero(grid), zero(grid))
+
+# Strict specificity chain (Any -> BoundaryCondition{<:Flux} -> BoundaryCondition{<:Flux, Nothing})
+# avoids ambiguities with Oceananigans' NotFluxBC, which already includes BoundaryCondition{<:Flux, Nothing}.
+@inline specific_flux_split(bc::BoundaryCondition{<:Flux, Nothing}, boundary, i, j, k, grid, c, args...) =
+    (zero(grid), zero(grid))
+@inline specific_flux_split(bc::BoundaryCondition{<:Flux}, boundary, i, j, k, grid, c, args...) =
+    (explicit_flux(bc, boundary, i, j, k, grid, c, args...), zero(grid))
+
+# Whether the `side` (`:bottom` or `:top`) boundary condition of `field` satisfies `predicate`: on
+# any region, since the regions of a multi-region field share one storage layout.
+side_boundary_condition_satisfies(predicate, field::Field, side::Symbol) =
+    predicate(getproperty(field.boundary_conditions, side))
+side_boundary_condition_satisfies(predicate, field::MultiRegionField, side::Symbol) =
+    any(construct_regionally(side_boundary_condition_satisfies, predicate, field, side).regional_objects)
+
+side_flux_storage(predicate, grid, field::Field{LX, LY}, side) where {LX, LY} =
+    side_boundary_condition_satisfies(predicate, field, side) ? Field{LX, LY, Nothing}(grid) : nothing
+
+# Saturation adjustment evolves total equilibrium water. Retain both branches of the
+# vapor exchange law only on walls where that field has a bulk transfer coefficient.
+function saturation_storage(grid, name, damping)
+    (name === :ρqᵉ && !isnothing(damping)) || return nothing
+    wall_field() = Field{Center, Center, Nothing}(grid)
+    return (source=wall_field(), damping=wall_field(), vapor_density=wall_field())
+end
+
+function field_vertical_boundary_flux_storage(grid, field::Field{<:Any, <:Any, Center}, name=nothing)
+    bottom = side_flux_storage(has_specific_implicit_flux_coefficient, grid, field, :bottom)
+    top = side_flux_storage(has_specific_implicit_flux_coefficient, grid, field, :top)
+    return VerticalBoundaryFluxTendency(side_flux_storage(has_explicit_flux, grid, field, :bottom),
+                                        side_flux_storage(has_explicit_flux, grid, field, :top),
+                                        bottom, top, saturation_storage(grid, name, bottom),
+                                        saturation_storage(grid, name, top))
+end
+
+function vertical_boundary_flux_storage(grid, fields::NamedTuple{names}) where names
+    isempty(fields) && return nothing
+    return NamedTuple{names}(map(name -> field_vertical_boundary_flux_storage(grid, fields[name], name), names))
+end
+
+# Extended in `TimeSteppers` for `AcousticTimeStepper`.
+deferred_vertical_boundary_fluxes(timestepper) = nothing
+
+@inline vertical_flux_bc_target(Gⁿ, ::Nothing, ::Val{name}) where name = Gⁿ[name]
+@inline vertical_flux_bc_target(Gⁿ, deferred::NamedTuple, ::Val{name}) where name = get(deferred, name, Gⁿ[name])
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Apply boundary conditions by adding flux divergences to the right-hand-side.
+When the time stepper carries deferred vertical boundary fluxes (for `z`-`Center`
+variables whose interior vertical diffusion is solved implicitly after the acoustic loop),
+evaluate their stage-entry `bottom` and `top` flux decomposition into the 2D cache instead
+of `Gⁿ`. The stage then adds prescribed and filtered fluxes to `Gⁿ` before assembling
+its forcing. Implicit bulk fluxes freeze their transfer velocity `γ⁻` and wall value
+`ψˢ⁻` at stage entry and damp the specific variable in the column solve, giving
+`±γ⁻(ψ⁺ - ψˢ⁻)`. For equilibrium moisture, `ψ⁺` is the vapor part of the solved
+moisture. Oceananigans IMEX coefficients act directly on the prognostic density.
 """
 TimeSteppers.compute_flux_bc_tendencies!(model::AtmosphereModel) =
     @apply_regionally launch_compute_flux_bc_tendencies!(model)
 
 function launch_compute_flux_bc_tendencies!(model)
-    arch  = model.architecture
+    arch = model.architecture
 
     # Compute boundary flux contributions
     prognostic_model_fields = prognostic_fields(model)
     args = (arch, boundary_condition_args(model)...)
     # The tendencies are looked up by position, unrolled with `ntuple` over a `Val` so that each
-    # lookup is inferred; the launches then `map` over the two tuples of fields together, because a
+    # lookup is inferred; the launches then `map` over the tuples of fields together, because a
     # closure that looks up the fields by position is compiled for a run-time position.
     N = Val(length(prognostic_model_fields))
+    names = keys(prognostic_model_fields)
     Gⁿ = model.timestepper.Gⁿ
+    deferred = deferred_vertical_boundary_fluxes(model.timestepper)
     tendencies = ntuple(q -> Gⁿ[q], N)
+    vertical_targets = ntuple(q -> vertical_flux_bc_target(Gⁿ, deferred, Val(names[q])), N)
     fields = values(prognostic_model_fields)
 
     # TODO: should we call tracer_density_to_specific!(model) here?
     map((G, u) -> compute_x_bcs!(G, u, args...), tendencies, fields)
     map((G, u) -> compute_y_bcs!(G, u, args...), tendencies, fields)
-    map((G, u) -> compute_tendency_range_z_bcs!(G, u, model, args...), tendencies, fields)
+    map((target, u) -> compute_vertical_flux_bc!(target, u, model, args...), vertical_targets, fields)
 
     return nothing
+end
+
+compute_vertical_flux_bc!(Gc, c, model, arch, args...) =
+    compute_tendency_range_z_bcs!(Gc, c, model, arch, args...)
+
+function compute_vertical_flux_bc!(deferred::VerticalBoundaryFluxTendency, c, model, arch, args...)
+    grid = model.grid
+    loc = instantiated_location(c)
+    bcs = c.boundary_conditions
+    parameters = vertical_flux_parameters(model, grid, loc)
+    compute_deferred_flux_split!(deferred.bottom_explicit, deferred.bottom_damping, deferred.bottom_saturation,
+                                 Bottom(), model, arch, grid, parameters, loc, c, bcs.bottom, args...)
+    compute_deferred_flux_split!(deferred.top_explicit, deferred.top_damping, deferred.top_saturation,
+                                 Top(), model, arch, grid, parameters, loc, c, bcs.top, args...)
+    return nothing
+end
+
+compute_deferred_flux_split!(::Nothing, ::Nothing, args...) = nothing
+
+function compute_deferred_flux_split!(source, damping, saturation, boundary, model, arch, grid, parameters, loc, c, bc, args...)
+    state = isnothing(saturation) ? nothing :
+        (; equilibrium=saturation_adjusted_equilibrium(model.microphysics), constants=model.thermodynamic_constants,
+           T=model.temperature, ρ=total_density(model.dynamics), q=specific_prognostic_moisture(model))
+    launch!(arch, grid, parameters, _compute_deferred_flux_split!,
+            source, damping, saturation, state, boundary, loc, grid, c, bc, Tuple(args))
+    return nothing
+end
+
+@inline store_boundary_value!(::Nothing, i, j, value) = nothing
+@inline store_boundary_value!(field, i, j, value) = @inbounds field[i, j, 1] = value
+
+# A wall acts on min(qᵉ, q_sat). The row is affine on either side of saturation.
+@inline function vapor_exchange_branch(b, Γ, q_sat, q)
+    cloudy = q > q_sat
+    return ifelse(cloudy, b - Γ * q_sat, b), ifelse(cloudy, zero(Γ), Γ)
+end
+
+@inline cache_saturation!(::Nothing, state, i, j, k, b, Γ) = (b, Γ)
+
+@inline function cache_saturation!(cache, state, i, j, k, b, Γ)
+    @inbounds begin
+        q_sat = Thermodynamics.saturation_specific_humidity(state.T[i, j, k], state.ρ[i, j, k],
+                                                            state.constants, state.equilibrium)
+        cache.source[i, j, 1] = b
+        cache.damping[i, j, 1] = Γ
+        cache.vapor_density[i, j, 1] = state.ρ[i, j, k] * q_sat
+        return vapor_exchange_branch(b, Γ, q_sat, state.q[i, j, k])
+    end
+end
+
+@kernel function _compute_deferred_flux_split!(source, damping, saturation, state, boundary, loc, grid, c, bc, args)
+    i, j = @index(Global, NTuple)
+    b, Γ = flux_split_tendency(boundary, i, j, grid, loc, c, bc, args...)
+    k = boundary isa Bottom ? 1 : grid.Nz
+    b, Γ = cache_saturation!(saturation, state, i, j, k, b, Γ)
+    store_boundary_value!(source, i, j, b)
+    store_boundary_value!(damping, i, j, Γ)
+end
+
+@inline function flux_split_tendency(boundary::Bottom, i, j, grid, loc, c, bc, args...)
+    LX, LY, LZ = loc
+    Fₑ, λ = specific_flux_split(bc, boundary, i, j, 1, grid, c, args...)
+    metric = Az(i, j, 1, grid, LX, LY, flip_location(LZ)) * V⁻¹(i, j, 1, grid, LX, LY, LZ)
+    return Fₑ * metric, - λ * metric  # bottom flux: tendency +J/Δz, damping rate -λ/Δz
+end
+
+@inline function flux_split_tendency(boundary::Top, i, j, grid, loc, c, bc, args...)
+    LX, LY, LZ = loc
+    Nz = grid.Nz
+    Fₑ, λ = specific_flux_split(bc, boundary, i, j, Nz, grid, c, args...)
+    metric = Az(i, j, Nz + 1, grid, LX, LY, flip_location(LZ)) * V⁻¹(i, j, Nz, grid, LX, LY, LZ)
+    return - Fₑ * metric, λ * metric  # top flux: tendency -J/Δz, damping rate +λ/Δz
+end
+
+# Start on the clear-air branch. Replacing Γ q by Γ min(q, q_sat) can only increase
+# the solution of the monotone column system. Each changed row stays saturated, so at
+# most one additional solve per vapor wall is needed, including in one-cell columns.
+saturation_passes(::Nothing) = 0
+saturation_passes(flux) = !isnothing(flux.bottom_saturation) + !isnothing(flux.top_saturation)
+
+function update_vapor_exchange!(grid, flux, ϕ, ρ, prediction=nothing)
+    update_vapor_wall!(grid, 1, flux.bottom_explicit, flux.bottom_damping, flux.bottom_saturation, ϕ, ρ, prediction)
+    update_vapor_wall!(grid, grid.Nz, flux.top_explicit, flux.top_damping, flux.top_saturation, ϕ, ρ, prediction)
+    return nothing
+end
+
+update_vapor_wall!(grid, k, b, Γ, ::Nothing, args...) = nothing
+
+function update_vapor_wall!(grid, k, b, Γ, cache, ϕ, ρ, prediction)
+    launch!(architecture(grid), grid, :xy, _select_vapor_branch!, grid, k, b, Γ, cache, ϕ, ρ, prediction)
+    return nothing
+end
+
+@kernel function _select_vapor_branch!(grid, k, source, damping, cache, ϕ, ρ, prediction)
+    i, j = @index(Global, NTuple)
+    @inbounds begin
+        b = cache.source[i, j, 1]
+        Γ = cache.damping[i, j, 1]
+        if !isnothing(ϕ)
+            # At frozen temperature saturation fixes a vapor density. Both
+            # humidities use the same carrier, including acoustic compression.
+            mass = densityᶜᶜᶜ(i, j, k, grid, ρ)
+            q_sat = safe_divide(cache.vapor_density[i, j, 1], mass, zero(grid))
+            q = safe_divide(ϕ[i, j, k], mass, zero(grid))
+            if !isnothing(prediction)
+                q = predicted_specific_value(i, j, k, grid, prediction) + prediction.Δt * q
+            end
+            b, Γ = vapor_exchange_branch(b, Γ, q_sat, q)
+        end
+        source[i, j, 1] = b
+        damping[i, j, 1] = Γ
+    end
+end
+
+# Prescribed and filtered fluxes participate in the slow stage combination, pressure
+# forcing and moisture budget. A Robin source stays in the column solve even when its
+# local derivative vanishes in cloud. The solve can cross the saturation threshold.
+add_explicit_vertical_fluxes!(model) =
+    @apply_regionally add_explicit_vertical_fluxes!(model, deferred_vertical_boundary_fluxes(model.timestepper))
+
+add_explicit_vertical_fluxes!(model, ::Nothing) = nothing
+
+function add_explicit_vertical_fluxes!(model, deferred::NamedTuple)
+    grid = model.grid
+    foreach_name(keys(deferred)) do name_val
+        name = unval(name_val)
+        flux = getfield(deferred, name)
+        G = getfield(model.timestepper.Gⁿ, name)
+        parameters = vertical_flux_parameters(model, grid, instantiated_location(G))
+        add_explicit_flux!(grid, parameters, G, flux.bottom_explicit, flux.bottom_damping, 1)
+        add_explicit_flux!(grid, parameters, G, flux.top_explicit, flux.top_damping, grid.Nz)
+    end
+    return nothing
+end
+
+add_explicit_flux!(grid, parameters, G, ::Nothing, damping, k) = nothing
+
+function add_explicit_flux!(grid, parameters, G, source, damping, k)
+    isnothing(damping) || return nothing
+    launch!(architecture(grid), grid, parameters, _add_explicit_flux!, G, source, k)
+    return nothing
+end
+
+@kernel function _add_explicit_flux!(G, source, k)
+    i, j = @index(Global, NTuple)
+    @inbounds G[i, j, k] += source[i, j, 1]
+end
+
+# The scalar and acoustic solves each request only their own fields. Both callers already
+# run regionally. Separate rounding streams distinguish the two walls in a one-cell column
+# and distinguish the wall update from scalar advection and acoustic recovery.
+apply_deferred_vertical_boundary_fluxes!(::Nothing, args...) = nothing
+
+@inline function apply_deferred_vertical_boundary_fluxes!(deferred::NamedTuple{deferred_names}, prognostic,
+                                                          target_names::Tuple, grid, Δt,
+                                                          rounding=RoundToNearest(), clock=nothing) where deferred_names
+    foreach_name(target_names) do name_val
+        name = unval(name_val)
+        if name in deferred_names
+            flux = getfield(deferred, name)
+            ϕ = getfield(prognostic, name)
+            index = 0x4000 + 2 * name_position(name, deferred_names)
+            apply_wall_source!(grid, ϕ, flux.bottom_explicit, flux.bottom_damping, 1, Δt, rounding, clock, index)
+            apply_wall_source!(grid, ϕ, flux.top_explicit, flux.top_damping, grid.Nz, Δt, rounding, clock, index+1)
+        end
+    end
+    return nothing
+end
+
+function apply_wall_source!(grid, ϕ, source, damping, k, Δt, rounding, clock, index)
+    (isnothing(source) || isnothing(damping)) && return nothing
+    key = isnothing(clock) ? UInt32(0) : rounding_key(rounding, clock.iteration, clock.stage, index)
+    launch!(architecture(grid), grid, :xy, _apply_wall_source!, ϕ, source, k, Δt, rounding, key)
+    return nothing
+end
+
+@kernel function _apply_wall_source!(ϕ, source, k, Δt, rounding, key)
+    i, j = @index(Global, NTuple)
+    @inbounds begin
+        δ = Δt * source[i, j, 1]
+        ϕ[i, j, k] = rounded_add(rounding, ϕ[i, j, k], δ, i, j, k, key)
+    end
 end
 
 # `compute_z_bcs!` covers the interior columns 1:N. Dynamics that compute horizontal momentum
 # tendencies at face N + 1 on a rank whose right side is a seam (`horizontal_momentum_tendency_kernel_parameters`)
 # need the bottom and top fluxes of that face too, so the flux boundary conditions cover the same range.
+function vertical_flux_parameters(model, grid, loc)
+    horizontal_momentum_tendency_kernel_parameters(model) == (:xyz, :xyz) && return :xy
+    Nx, Ny, _ = size(grid)
+    TX, TY, _ = topology(grid)
+    return KernelParameters(tendency_range(loc[1], TX(), Nx), tendency_range(loc[2], TY(), Ny))
+end
+
 function compute_tendency_range_z_bcs!(Gc, c, model, arch, args...)
     bcs = c.boundary_conditions
-    if isnothing(Gc) || (bcs.bottom isa NotFluxBC && bcs.top isa NotFluxBC) ||
-       horizontal_momentum_tendency_kernel_parameters(model) == (:xyz, :xyz)
+    if isnothing(Gc) || (bcs.bottom isa NotFluxBC && bcs.top isa NotFluxBC)
         return compute_z_bcs!(Gc, c, arch, args...)
     end
 
     grid = model.grid
-    Nx, Ny, _ = size(grid)
-    TX, TY, _ = topology(grid)
     loc = instantiated_location(Gc)
-    horizontal = KernelParameters(tendency_range(loc[1], TX(), Nx), tendency_range(loc[2], TY(), Ny))
+    horizontal = vertical_flux_parameters(model, grid, loc)
+    horizontal === :xy && return compute_z_bcs!(Gc, c, arch, args...)
     launch!(arch, grid, horizontal, _compute_z_bcs!, Gc, loc, grid, c, bcs.bottom, bcs.top, Tuple(args))
     return nothing
 end
