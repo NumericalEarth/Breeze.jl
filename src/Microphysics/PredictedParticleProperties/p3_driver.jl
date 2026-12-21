@@ -524,8 +524,9 @@ end
 # No mass is exchanged with another species by these bounds.
 
 struct P3RimeLimits{FT}
-    mass :: FT    # tendency added to the rime mass tendency so it removes no more than there is
-    volume :: FT
+    mass :: FT    # correction to the rime mass tendency
+    volume :: FT  # correction to the rime volume tendency
+    mass_tendency :: FT  # rounded tendency to store, excluding any separate transport
 end
 
 """
@@ -536,12 +537,12 @@ The tendency to add to the process tendency `Gᵖ` so that it removes no more th
 `Gᵒ` leave. Zero before the first time step, when the stage interval is not known.
 """
 @inline function nonnegative_tendency_limit(i, j, k, G, stage, name, Gᵖ)
-    Δt = stage.Δt
+    known_interval = AM.stage_interval_is_known(stage)
+    Δt = ifelse(known_interval, stage.Δt, one(stage.Δt))
     c⁰ = AM.stage_start_value(i, j, k, stage, name)
     Gᵒ = AM.accumulated_tendency(i, j, k, G, stage, name)
     c̃ = max(0, c⁰ + Δt * Gᵒ)
     limited = max(Gᵖ, -c̃ / Δt)
-    known_interval = isfinite(Δt) & (Δt > 0)
     return ifelse(known_interval, limited - Gᵖ, zero(Gᵖ))
 end
 
@@ -555,19 +556,36 @@ end
 
     known = AM.stage_interval_is_known(stage)
     Δt_safe = ifelse(known, stage.Δt, one(stage.Δt))
-    ice_left = max(0, AM.stage_remainder(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ)) + Δt_safe * result.tendency_ρqⁱ)
-    rime_left = max(0, AM.stage_remainder(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ)) + Δt_safe * (result.tendency_ρqᶠ + mass))
-    volume_left = max(0, AM.stage_remainder(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ)) + Δt_safe * (result.tendency_ρbᶠ + volume))
+    # Form the net tendencies before advancing, as in add_p3_tendencies!. Rounding the
+    # transported state first can hide a one-ulp excess or trim a valid equality.
+    ice₀ = AM.stage_start_value(i, j, k, stage, Val(:ρqⁱ))
+    rime₀ = AM.stage_start_value(i, j, k, stage, Val(:ρqᶠ))
+    volume₀ = AM.stage_start_value(i, j, k, stage, Val(:ρbᶠ))
+    Gⁱ = AM.accumulated_tendency(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ)) + result.tendency_ρqⁱ
+    Gᶠ = AM.accumulated_tendency(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ)) + result.tendency_ρqᶠ
+    Gᵇ = AM.accumulated_tendency(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ)) + result.tendency_ρbᶠ
+    ice = ice₀ + Δt_safe * Gⁱ
+    ice_left = max(0, ice)
+    rime_left = max(0, rime₀ + Δt_safe * (Gᶠ + mass))
+    volume_left = max(0, volume₀ + Δt_safe * (Gᵇ + volume))
 
     excess = max(0, rime_left - ice_left)
     capped = known & (excess > 0)
     # `excess ≤ rime_left`, so the fraction is at most one; the floor keeps it and its derivative
     # finite where nothing is capped, rather than relying on the `ifelse` below.
     removed_fraction = excess / max(rime_left, sqrt(floatmin(typeof(rime_left))))
-    mass_cap = ifelse(capped, -excess / Δt_safe, zero(mass))
+    # With no pristine ice at the opening (including an empty RK restart), the two
+    # tendencies must agree at the bound. Avoid converting their difference to a
+    # stage increment and back, which can round the corrected write above the ice.
+    match_ice = capped & (ice₀ == rime₀) & (ice ≥ 0)
+    mass_cap = ifelse(match_ice, Gⁱ - Gᶠ, mass - ifelse(capped, excess / Δt_safe, zero(mass)))
     volume_cap = ifelse(capped, -removed_fraction * volume_left / Δt_safe, zero(volume))
 
-    return P3RimeLimits(mass + mass_cap, volume + volume_cap)
+    # Adding a rounded correction back to a much larger tendency can lose the target.
+    # Separately held transport enters the budget above but must not be posted twice.
+    posted = @inbounds G.ρqᶠ[i, j, k] + result.tendency_ρqᶠ + mass_cap
+    mass_tendency = ifelse(match_ice & isnothing(stage.separate_tendencies), Gⁱ, posted)
+    return P3RimeLimits(mass_cap, volume + volume_cap, mass_tendency)
 end
 
 #####

@@ -1136,3 +1136,99 @@ end
         @test water ≈ sum(start[m] for m in (1, 2, 3, 5, 9)) rtol = 100 * eps(FT)
     end
 end
+
+# Exercise the tendency write, including its rounding, before advancing the stage.
+function rime_stage_write(stage, transport, ice_rate, rime_rate)
+    FT = typeof(stage.Δt)
+    z = zero(FT)
+    p3 = PredictedParticlePropertiesMicrophysics(FT)
+    G = merge(one_cell_fields(ntuple(_ -> z, 9)), deepcopy(transport))
+    result = PPP.P3TendencyResult(z, z, z, z, ice_rate, z, rime_rate, rime_rate / 512, z, z, -ice_rate, z)
+    limits = PPP.p3_rime_limits(1, 1, 1, G, stage, result)
+    PPP.add_p3_tendencies!(G, 1, 1, 1, nothing, p3, result, (; rain=z, ice=z), limits)
+    @test G.ρqⁱ[1] == transport.ρqⁱ[1] + ice_rate
+    @test G.ρqᵛ[1] == -ice_rate
+    start = stage.from_initial ? stage.initial : stage.current
+    ice = start.ρqⁱ[1] + stage.Δt * G.ρqⁱ[1]
+    rime = start.ρqᶠ[1] + stage.Δt * G.ρqᶠ[1]
+    volume = start.ρbᶠ[1] + stage.Δt * G.ρbᶠ[1]
+    return (; ice, rime, volume, limits)
+end
+
+rime_fields(ice, rime) = (; ρqⁱ = fill(ice, 1, 1, 1), ρqᶠ = fill(rime, 1, 1, 1), ρbᶠ = fill(rime / 512, 1, 1, 1))
+
+@testset "Fully rimed receiver on the first SSPRK3 stage" begin
+    # Bounded WENO5 transport into a fully rimed cell and a common sublimation sink (AEFS-1881).
+    # Each row gives the opening density, ice and rime transport rates, and sublimation rate.
+    cases = (
+        (0.00006300000000000001, 7.686681399770514e-7, 7.686681399770514e-7, 0.000005948602483014261), # eqRise
+        (0.000012, 8.343947581764338e-9, 8.343947581764338e-9, 0.0000010933868889337234), # eqReverse
+        (0.00006300000000000001, 7.765796985701814e-7, 7.686681399770514e-7, 0.000005950806438599448), # near
+        (0.00006300000000000001, 7.88554669320262e-7, 7.686681399770514e-7, 0.000005954139578653821), # far
+        (0.00006300000000000001, 7.072851566315431e-7, 7.686681399770514e-7, 0.0000059314530003948305), # rise
+        (0.000012, 7.089551473230518e-7, 7.501656414429185e-7, 0.0000012), # fall
+        (0.000012, 1.8661327424013246e-9, 8.343947581764338e-9, 0.0000010914640685786895), # reverse
+        (0.00006300000000000001, 0.0000013252331007758437, 0.0000013722146516839222, 8.387677461426255e-7), # sparse
+    )
+
+    for (opening, ice, rime, loss) in cases
+        stage = StageStart(nothing, rime_fields(opening, opening), false, 6.0)
+        G = rime_fields(ice, rime)
+        written = rime_stage_write(stage, G, -loss, -loss)
+        @test written.rime == min(written.ice, opening + stage.Δt * (rime - loss))
+        @test written.volume ≈ written.rime / 512
+        if rime ≤ ice
+            @test iszero(written.limits.mass)
+            @test iszero(written.limits.volume)
+        end
+    end
+end
+
+@testset "Unrimed ice export on the last acoustic RK3 stage [$FT]" for FT in (Float32, Float64)
+    # The stage restarts empty even though the intermediate state contains pristine ice.
+    # Common freezing supplies both moments. Only deposition can cover the export (AEFS-1882).
+    initial = rime_fields(zero(FT), zero(FT))
+    current = rime_fields(FT(4e-8), FT(3e-8))
+    stage = StageStart(initial, current, true, one(FT))
+    G = rime_fields(FT(-1.82e-9), FT(-1.8e-9))
+    freezing = FT(3.6e-8)
+    threshold = G.ρqᶠ[1] - G.ρqⁱ[1]
+    for deposition in (zero(FT), threshold, 2 * threshold)
+        written = rime_stage_write(stage, G, freezing + deposition, freezing)
+        @test 0 < written.rime == min(written.ice, G.ρqᶠ[1] + freezing)
+        @test written.volume ≈ written.rime / 512
+        if written.ice ≥ G.ρqᶠ[1] + freezing
+            @test iszero(written.limits.mass)
+            @test iszero(written.limits.volume)
+        end
+    end
+end
+
+@testset "Rounded rime bound and separate transport [$FT]" for FT in (Float32, Float64)
+    z = zero(FT)
+    empty = rime_fields(z, z)
+    stage = StageStart(nothing, empty, false, one(FT))
+    # Adding a rounded difference back to the larger rate need not recover the smaller one.
+    written = rime_stage_write(stage, rime_fields(FT(1e-10), FT(1e-7)), z, z)
+    @test written.rime == written.ice
+    @test written.volume ≈ written.rime / 512
+
+    # The stepper adds this transport separately. Only the correction belongs in G.
+    separate = rime_fields(FT(1), FT(2))
+    stage = StageStart(nothing, empty, false, one(FT), separate)
+    written = rime_stage_write(stage, empty, FT(3), FT(3))
+    @test written.rime + separate.ρqᶠ[1] == written.ice + separate.ρqⁱ[1] == FT(4)
+    @test written.volume + separate.ρbᶠ[1] ≈ FT(4) / 512
+end
+
+@testset "Rime limits before the stage interval is known" begin
+    empty = rime_fields(0.0, 0.0)
+    for Δt in (0.0, Inf, NaN)
+        stage = StageStart(nothing, empty, false, Δt)
+        result = (; tendency_ρqⁱ = 0.0, tendency_ρqᶠ = -1.0, tendency_ρbᶠ = -1 / 512)
+        limits = PPP.p3_rime_limits(1, 1, 1, empty, stage, result)
+        @test iszero(limits.mass)
+        @test iszero(limits.volume)
+        @test limits.mass_tendency == -1.0
+    end
+end
