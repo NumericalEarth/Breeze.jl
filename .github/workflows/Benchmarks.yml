@@ -209,6 +209,7 @@ jobs:
           path: |
             benchmarking/benchmark_results.*
             benchmarking/kernel_profile.*
+            benchmarking/kernel_breakdown.*
           retention-days: 90
           overwrite: false
       - name: "Upload MLIR dumps as artifacts"
@@ -247,6 +248,7 @@ jobs:
         run: |
           cat "benchmark_results.md" >> "${GITHUB_STEP_SUMMARY}"
           if [ -f "kernel_profile.md" ]; then cat "kernel_profile.md" >> "${GITHUB_STEP_SUMMARY}"; fi
+          if [ -f "kernel_breakdown.md" ]; then cat "kernel_breakdown.md" >> "${GITHUB_STEP_SUMMARY}"; fi
 
   publish-benchmarks:
     name: "Publish benchmarks"
@@ -439,21 +441,22 @@ jobs:
               with open('github-action-benchmark-memory.json', 'w') as f:
                   json.dump(memory_data, f)
 
-          # Per-kernel GPU times from run_benchmarks.jl --profile_kernels: one figure per
-          # configuration, one panel per grid, one line per kernel, in ms per time step
+          # Per-kernel GPU times of the vanilla time step from run_benchmarks.jl --profile_kernels:
+          # one figure per configuration, one panel per grid, one line per kernel, in ms per time
+          # step. A Reactant program's kernels are named after the regions the compiler outlines,
+          # which change whenever the code does, so they are charted by their totals below and
+          # listed one by one on the kernels page instead.
           kernel_data = []
           for path in sorted(glob.glob('benchmarks-*/kernel_profile.json')):
               with open(path) as f:
                   for d in json.load(f):
+                      if d.get('backend', 'vanilla') != 'vanilla':
+                          continue
                       base_name = d['name'].split('_')[0]
                       grid = d['grid_size']
                       grid_str = f"{grid[0]}x{grid[1]}x{grid[2]}"
                       gpu = d['metadata']['gpu_name']
                       level_1 = f"Kernel time; {base_name}; Dynamics: {d['dynamics']}; Microphysics: {d['microphysics']} [{d['float_type']}]"
-                      # Reactant cases (kernel AD) get their own figure; vanilla keeps its names
-                      backend = d.get('backend', 'vanilla')
-                      if backend != 'vanilla':
-                          level_1 += f"; {backend} {d.get('checkpointing', '')}".rstrip()
                       level_2 = f'Grid: {grid_str}'
                       level_3 = f'{gpu}'
                       for k in d['top_kernels']:
@@ -461,6 +464,24 @@ jobs:
                           level_4 = kernel if len(kernel) <= 60 else kernel[:57] + '...'
                           name = f"{level_1}/{level_2}/{level_3}/{level_4}"
                           kernel_data.append({'name': name, 'unit': 'ms/step', 'value': 1e3 * k['total_time_seconds'] / d['time_steps']})
+
+          # Where the GPU time of a profiled time step goes (kernel_breakdown.json): one figure per
+          # benchmark, one line per part (the kernels of each type, copies outside kernels, idle
+          # time), in ms per time step. Tendency breakdowns are on the kernels page only.
+          for path in sorted(glob.glob('benchmarks-*/kernel_breakdown.json')):
+              with open(path) as f:
+                  for r in json.load(f):
+                      if r['unit'] != 'time step':
+                          continue
+                      level_1 = f"GPU time breakdown; {r['benchmark']}"
+                      level_2 = 'Time step'
+                      level_3 = (r.get('metadata') or {}).get('gpu_name') or 'GPU'
+                      t = r['totals']
+                      parts = {f'{kind} kernels': s for kind, s in t['kernel_seconds'].items()}
+                      parts.update({'copies outside kernels': t['copy_seconds'], 'idle': t['idle_seconds']})
+                      for part, seconds in parts.items():
+                          name = f"{level_1}/{level_2}/{level_3}/{part}"
+                          kernel_data.append({'name': name, 'unit': 'ms/step', 'value': 1e3 * seconds})
 
           if kernel_data:
               with open('github-action-benchmark-kernels.json', 'w') as f:
@@ -551,6 +572,36 @@ jobs:
           auto-push: ${{ github.event_name == 'push' }}
           max-items-in-chart: 1000
           comment-on-alert: false
+      - name: "Check out the kernels page publisher"
+        if: ${{ github.event_name == 'push' && hashFiles('benchmarks-*/kernel_breakdown.json') != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: breeze
+          sparse-checkout: benchmarking/kernel_profiling
+      - name: "Publish kernel breakdowns"
+        # Every kernel of each profiled benchmark, for the kernels page (kernels.html) of
+        # BreezeBenchmarks: see benchmarking/kernel_profiling/publish_kernel_breakdowns.py
+        if: ${{ github.event_name == 'push' && hashFiles('benchmarks-*/kernel_breakdown.json') != '' }}
+        env:
+          COMMIT_DATE: ${{ github.event.head_commit.timestamp }}
+        run: |
+          git clone --depth 1 --branch gh-pages https://numterra-bot:${{ steps.generate_token.outputs.token }}@github.com/NumericalEarth/BreezeBenchmarks.git kernel-pages
+          git -C kernel-pages config user.name "numterra-bot[bot]"
+          git -C kernel-pages config user.email "242463128+numterra-bot[bot]@users.noreply.github.com"
+          DATE="${COMMIT_DATE:0:10}"
+          DATE="${DATE:-$(date -u +%Y-%m-%d)}"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # Another run may push to gh-pages first: start again from its latest state
+          for attempt in 1 2 3 4 5; do
+            git -C kernel-pages fetch --depth 1 origin gh-pages
+            git -C kernel-pages reset --hard origin/gh-pages
+            python3 breeze/benchmarking/kernel_profiling/publish_kernel_breakdowns.py kernel-pages "${{ github.sha }}" "$DATE" "$RUN_URL" benchmarks-*/kernel_breakdown.json
+            git -C kernel-pages add -A kernels
+            git -C kernel-pages commit -m "Kernel breakdowns for commit ${{ github.sha }}" || exit 0
+            git -C kernel-pages push origin HEAD:gh-pages && exit 0
+            sleep $((attempt * 10))
+          done
+          exit 1
       - name: "Clean up benchmark data clone before peak memory"
         if: ${{ hashFiles('github-action-benchmark-memory.json') != '' }}
         run: rm -rf benchmark-data-repository

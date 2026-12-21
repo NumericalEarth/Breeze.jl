@@ -185,7 +185,8 @@ function parse_commandline()
             help = "After every case is timed and saved, profile the GPU kernels of each vanilla " *
                    "time-stepping case (without --ad) with CUDA.@profile, and of each Reactant case " *
                    "with --kernels kernelad or noraise with Reactant's profiler, in the same process " *
-                   "so no kernel is recompiled; writes kernel_profile.json and kernel_profile.md " *
+                   "so no kernel is recompiled; writes kernel_profile.json and kernel_profile.md, and " *
+                   "the kernel breakdown of each case to kernel_breakdown.json and kernel_breakdown.md " *
                    "(benchmark mode, --device GPU)."
             action = :store_true
 
@@ -410,7 +411,7 @@ end
 ##### Main benchmarking logic
 #####
 
-function run_benchmarks(args; kernel_cases = [])
+function run_benchmarks(args; kernel_cases = [], breakdowns = [])
     mode = args["mode"]
     device = args["device"]
     configuration = args["configuration"]
@@ -569,6 +570,7 @@ function run_benchmarks(args; kernel_cases = [])
                                                   raise,
                                                   optimize,
                                                   profile_dir))
+                record_breakdown!(breakdowns, name, last(results), profile_dir, time_steps; unit = "evaluation")
             end
             continue
         end
@@ -683,7 +685,8 @@ end
 function main()
     args = parse_commandline()
     kernel_cases = []
-    results = run_benchmarks(args; kernel_cases)
+    breakdowns = []
+    results = run_benchmarks(args; kernel_cases, breakdowns)
 
     #####
     ##### Summary table
@@ -754,12 +757,14 @@ function main()
 
     if !isempty(kernel_cases)
         try
-            write_kernel_profiles(profile_kernels(kernel_cases))
+            write_kernel_profiles(profile_kernels(kernel_cases; results, breakdowns))
         catch err
             # A profiler failure must not fail the run, whose results above are already saved
             @error "Kernel profiling failed" exception = (err, catch_backtrace())
         end
     end
+
+    write_kernel_breakdowns(breakdowns)
 
     println("Benchmarks completed at ", now(UTC), "Z")
 end

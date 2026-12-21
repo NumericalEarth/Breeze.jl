@@ -18,6 +18,8 @@ using Reactant: Reactant
 using Printf: @sprintf
 using Statistics: median
 
+include("kernel_breakdown.jl")
+
 const TOP_KERNELS = 10
 
 """
@@ -49,7 +51,8 @@ end
     vanilla_kernel_times(case)
 
 Rebuild the model of a vanilla time-stepping case, take its warmup steps, and profile its
-`time_steps` steps with `CUDA.@profile`. Returns the kernels and the model's architecture.
+`time_steps` steps with `CUDA.@profile`. Returns the kernels, the model's architecture, and
+the device's activity (see `cuda_activities`).
 """
 function vanilla_kernel_times(case)
     model = case.build_model()
@@ -58,17 +61,19 @@ function vanilla_kernel_times(case)
     CUDA.synchronize()
 
     profile = CUDA.@profile many_time_steps!(model, Δt, case.time_steps)
-    return kernel_times(profile.device), Oceananigans.Architectures.architecture(model.grid)
+    return kernel_times(profile.device), Oceananigans.Architectures.architecture(model.grid),
+           cuda_activities(profile.device)
 end
 
 """
-    profile_kernels(cases)
+    profile_kernels(cases; results = [], breakdowns = [])
 
 Profile each case recorded by `run_benchmarks`: a vanilla time-stepping case with
 `vanilla_kernel_times`, a Reactant one (with a compiled `program`) with `reactant_kernel_times`.
-Returns one entry per case, with every kernel and the `TOP_KERNELS` kernels by GPU time.
+Returns one entry per case, with every kernel and the `TOP_KERNELS` kernels by GPU time, and
+pushes the kernel breakdown of each case, with its timing from `results`, to `breakdowns`.
 """
-function profile_kernels(cases)
+function profile_kernels(cases; results = [], breakdowns = [])
     entries = []
     for case in cases
         println("\n", "-" ^ 70)
@@ -76,9 +81,15 @@ function profile_kernels(cases)
         println("-" ^ 70)
 
         kernels, arch = if hasproperty(case, :program)
-            reactant_kernel_times(case), case.arch
+            kernels = reactant_kernel_times(case)
+            result = find_result(results, case.name)
+            record_breakdown!(breakdowns, case.name, result, case.profile_dir, case.time_steps)
+            kernels, case.arch
         else
-            vanilla_kernel_times(case)
+            kernels, arch, activities = vanilla_kernel_times(case)
+            result = find_result(results, case.name)
+            record_breakdown!(breakdowns, case.name, result, activities, case.time_steps; source = "CUDA")
+            kernels, arch
         end
         total_kernel_time = sum(k -> k.total_time_seconds, kernels; init = 0.0)
 
