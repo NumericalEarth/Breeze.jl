@@ -19,15 +19,18 @@
                        backend::AbstractString = "reactant",
                        mode::AbstractString = "tendency",
                        raise = true,
+                       optimize = true,
                        verbose = true)
 
 Time `tendency!(args...)` on the architecture of `grid`. `args` is the argument
 tuple for `tendency!` — e.g. `(Gc, grid, advection, U, c)` from
 `scalar_tendency_problem`, or `(model,)` from `model_tendency_problem`. On a
 `ReactantState` grid the call is compiled with `Reactant.@compile` using
-`baseline_compile_options(; raise, raise_first = raise)` (compile time recorded
-separately, broken down into tracing / MLIR / XLA stages by
-`timed_reactant_compile`) and profiled via `Reactant.Profiler.@timed`. On a
+`baseline_compile_options(; raise, raise_first = raise, optimization_passes = optimize)`
+(compile time recorded separately, broken down into tracing / MLIR / XLA stages by
+`timed_reactant_compile`) and profiled via `Reactant.Profiler.@timed`.
+`optimize = :kernelad` selects Reactant's kernel AD pipeline, which, with
+`raise = false`, keeps the kernels as kernel calls. On a
 vanilla grid it is run eagerly and timed over `nrepeat` calls with device
 synchronization (no Reactant compile). When `profile_dir` is set, the Reactant
 profiler writes its xprof trace files there.
@@ -43,6 +46,7 @@ function benchmark_tendency(tendency!, args, grid;
                             backend::AbstractString = "reactant",
                             mode::AbstractString = "tendency",
                             raise = true,
+                            optimize = true,
                             profile_dir = nothing,
                             verbose = true)
 
@@ -66,8 +70,8 @@ function benchmark_tendency(tendency!, args, grid;
         # it. Passing the already-compiled thunk makes @timed profile it
         # directly (it special-cases `::Reactant.Compiler.Thunk`). `runtime_ns`
         # is the mean over `nrepeat`.
-        verbose && @info "  Compiling tendency with Reactant (raise=$raise)..."
-        compile_options = baseline_compile_options(; raise, raise_first = raise)
+        verbose && @info "  Compiling tendency with Reactant (raise=$raise, optimize=$optimize)..."
+        compile_options = baseline_compile_options(; raise, raise_first = raise, optimization_passes = optimize)
         compiled!, compile_timings = timed_reactant_compile() do
             Reactant.@compile compile_options=compile_options tendency!(args...)
         end
