@@ -97,6 +97,12 @@ also appended to the benchmark name (`..._reactant_AD_periodic_4`). `Time/Step`
 is the wall time of the combined forward+backward program divided by
 `--time_steps`.
 
+For Reactant GPU time stepping, `peak_gpu_memory_bytes` records the peak live
+bytes in the XLA device allocator during the timed execution. Each case resets
+the counter after warmup and garbage collection. The peak includes live model
+buffers and temporary allocations. It excludes unused pool capacity and memory
+allocated outside XLA. The Markdown report shows a dash when no peak was measured.
+
 ### Kernel profiling
 
 With `--profile_kernels`, once every case is timed and saved, each vanilla
