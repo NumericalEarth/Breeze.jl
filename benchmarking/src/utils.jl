@@ -46,12 +46,16 @@ end
 # - Loop-invariant code motion is off because it hoists values that depend on the traced stage, such as
 #   the acoustic substep size, out of the substep loop, where they are stored as full 3D arrays that
 #   every substep reads back.
-function reactant_compile_options(; raise = true, optimize = true)
+#
+# `strip = :none` keeps the MLIR locations that Reactant otherwise strips before XLA compiles the
+# program. XLA turns them into each operation's metadata, which the profiler reports per kernel.
+function reactant_compile_options(; raise = true, optimize = true, strip = :all)
     return baseline_compile_options(raise = raise,
                                     raise_first = raise,
                                     optimization_passes = optimize,
                                     unroll_threshold = 2,
-                                    disable_licm_optimization_passes = true)
+                                    disable_licm_optimization_passes = true,
+                                    strip = strip)
 end
 
 """
@@ -94,7 +98,9 @@ differentiates the kernel bodies themselves; `"noraise"` is forward only.
 
 On Reactant, a `Ref` passed as `program` receives the compiled program, a function of no
 arguments that runs it once more and waits for it to finish. `run_benchmarks.jl
---profile_kernels` profiles it after every case is timed.
+--profile_kernels` profiles it after every case is timed. Such a program is compiled with its MLIR
+locations kept (`strip = :none`), so the profiler can attribute each kernel to the XLA operation
+that launched it.
 
 Returns a `BenchmarkResult` containing timing information and system metadata.
 """
@@ -161,6 +167,7 @@ function benchmark_time_stepping(model;
         # bodies), so like noraise it does not raise them
         raise = kernels == "raise"
         optimize = kernels == "kernelad" ? :kernelad : true
+        strip = isnothing(program) ? :all : :none
         if ad
             θ_init  = CenterField(grid); set!(θ_init,  (args...) -> FT(300.0))
             dθ_init = CenterField(grid); set!(dθ_init, 0)
@@ -168,7 +175,7 @@ function benchmark_time_stepping(model;
                 @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
             compiled_grad!, compile_timings = timed_reactant_compile(; profile) do
-                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize) grad_loss!(
+                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize, strip) grad_loss!(
                     model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
             end
             invoke! = () -> compiled_grad!(model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
@@ -177,7 +184,7 @@ function benchmark_time_stepping(model;
                 @info "  Compiling step_loop!(model, Δt, $(time_steps)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
             compiled_loop!, compile_timings = timed_reactant_compile(; profile) do
-                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize) step_loop!(model, Δt_FT, time_steps)
+                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize, strip) step_loop!(model, Δt_FT, time_steps)
             end
             invoke! = () -> compiled_loop!(model, Δt_FT, time_steps)
         end

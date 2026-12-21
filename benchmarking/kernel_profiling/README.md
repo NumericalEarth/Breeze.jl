@@ -47,7 +47,11 @@ Its symbol then mangles the name of each in turn (`…Z37gpu__damped_explicit_ho
 Every GPU kernel is labeled with the first kernel it runs and how many more are fused into it (`gpu__damped_explicit_horizontal_step_ + 5 fused`), spelled as in the vanilla profile; the Markdown table lists them all.
 A GPU kernel whose symbol mangles none keeps its symbol, and GPU kernels that run the same kernels, such as a kernel and its derivative, are numbered by GPU time (`gpu__rk3_substep_ #2`).
 
-For each GPU kernel, the run records its launches, the total, mean, minimum and maximum GPU time, and the block and grid shape, registers per thread and occupancy of its launches with the most GPU time.
+xprof also names the XLA operation that launched each kernel (its `op_name`), which XLA takes from the operation's MLIR location.
+Reactant normally strips locations before XLA compiles the program, so the profiled case is compiled with `strip = :none`. Locations are metadata, so this should not change the generated code.
+A GPU kernel launched by several operations gets one row per operation, and its label ends with the operation in brackets.
+
+For each GPU kernel, the run records its launches, the total, mean, minimum and maximum GPU time, and the block and grid shape, registers per thread and occupancy of its launches with the most GPU time, and the XLA operation that launched it.
 The Markdown table lists every GPU kernel; the chart shows the 10 with the most GPU time, in their own figure.
 
 ```bash

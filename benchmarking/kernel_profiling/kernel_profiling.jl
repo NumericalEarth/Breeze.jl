@@ -133,17 +133,18 @@ function write_kernel_profiles(entries; output_file = "kernel_profile.json")
             println(io, "### $(entry.name) on $gpu\n")
             println(io, "$(entry.kernel_count) kernels, $(@sprintf("%.3f", per_step_ms)) ms of GPU time per step over $(entry.time_steps) steps. $shown:\n")
             if reactant
-                println(io, "| Kernel | ms/step | Share | Launches | Mean (ms) | Min (ms) | Max (ms) | Block | Grid | Registers | Occupancy | Runs |")
-                println(io, "|--------|---------|-------|----------|-----------|----------|----------|-------|------|-----------|-----------|------|")
+                println(io, "| Kernel | ms/step | Share | Launches | Mean (ms) | Min (ms) | Max (ms) | Block | Grid | Registers | Occupancy | Runs | XLA operation |")
+                println(io, "|--------|---------|-------|----------|-----------|----------|----------|-------|------|-----------|-----------|------|---------------|")
                 for k in kernels
                     runs = isempty(k.fused) ? "—" : join(("`$name`" for name in k.fused), ", ")
-                    println(io, @sprintf("| `%s` | %.3f | %.1f%% | %d | %.3f | %.3f | %.3f | %s | %s | %d | %.0f%% | %s |",
+                    operation = isempty(k.operation) ? "—" : "`$(first(k.operation, 120))`"
+                    println(io, @sprintf("| `%s` | %.3f | %.1f%% | %d | %.3f | %.3f | %.3f | %s | %s | %d | %.0f%% | %s | %s |",
                                          k.name, 1e3 * k.total_time_seconds / entry.time_steps,
                                          100 * k.total_time_seconds / entry.total_kernel_time_seconds,
                                          k.instances, 1e3 * k.mean_time_seconds,
                                          1e3 * k.min_time_seconds, 1e3 * k.max_time_seconds,
                                          join(k.block_dim, "×"), join(k.grid_dim, "×"),
-                                         k.registers_per_thread, k.occupancy_percent, runs))
+                                         k.registers_per_thread, k.occupancy_percent, runs, operation))
                 end
             else
                 println(io, "| Kernel | ms/step | Share | Launches | Median (ms) | Min (ms) | Max (ms) |")
@@ -173,6 +174,11 @@ end
 ##### `embedded_kernels` reads them back, so every GPU kernel is labeled with the kernels it
 ##### runs, fused or not, spelled as in the vanilla profile.
 #####
+##### xprof also names the XLA operation that launched each kernel (its `op_name`), which XLA
+##### takes from the operation's MLIR location. The profiled program is compiled with its
+##### locations kept (see `benchmark_time_stepping`), and a GPU kernel launched by several
+##### operations gets one entry per operation.
+#####
 
 """
     embedded_kernels(symbol)
@@ -194,23 +200,35 @@ function embedded_kernels(symbol)
 end
 
 """
-    kernel_label(kernels, symbol)
+    xla_operation(op_name)
+
+The XLA operation named by xprof's `op_name` for a kernel, without its `XlaModule:` prefix:
+the operation's metadata, which XLA takes from its MLIR location. Empty when the program's
+locations were stripped.
+"""
+xla_operation(op_name) = String(strip(replace(op_name, r"^XlaModule:" => "")))
+
+"""
+    kernel_label(kernels, symbol, operation = "")
 
 A short name for a GPU kernel: its one embedded kernel, the first of several with how many
-more are fused into it, or its own symbol when it mangles none.
+more are fused into it, or its own symbol when it mangles none. The XLA operation that
+launched it, if known, follows in brackets.
 """
-function kernel_label(kernels, symbol)
-    isempty(kernels) && return first(symbol, 80)
-    length(kernels) == 1 && return kernels[1]
-    return "$(kernels[1]) + $(length(kernels) - 1) fused"
+function kernel_label(kernels, symbol, operation = "")
+    label = isempty(kernels) ? first(symbol, 80) :
+            length(kernels) == 1 ? kernels[1] :
+            "$(kernels[1]) + $(length(kernels) - 1) fused"
+    return isempty(operation) ? label : "$label [$(first(operation, 60))]"
 end
 
 """
     reactant_kernel_times(case)
 
 Run the compiled program of a Reactant case once under Reactant's profiler. Returns one entry
-per GPU kernel, labeled with the kernels it runs (see `embedded_kernels`), sorted by total GPU
-time, longest first.
+per GPU kernel and XLA operation that launched it, labeled with the kernels it runs (see
+`embedded_kernels`) and that operation (see `xla_operation`), sorted by total GPU time,
+longest first.
 """
 function reactant_kernel_times(case)
     profile_dir = mkpath(case.profile_dir)
@@ -218,19 +236,22 @@ function reactant_kernel_times(case)
     Reactant.Profiler.with_profiler(case.program[], profile_dir; trace_host = false)
     reports = Reactant.Profiler.get_kernel_stats(Reactant.Profiler.find_xplane_file(profile_dir)).reports
 
-    # xprof reports a kernel once per launch shape; a GPU kernel is one symbol
-    by_symbol = Dict{String, Vector{eltype(reports)}}()
+    # xprof reports a kernel once per launch shape and XLA operation; group by GPU kernel
+    # (its symbol) and the operation that launched it
+    by_kernel = Dict{Tuple{String, String}, Vector{eltype(reports)}}()
     for report in reports
-        push!(get!(by_symbol, report.name, eltype(reports)[]), report)
+        key = (report.name, xla_operation(report.op_name))
+        push!(get!(by_kernel, key, eltype(reports)[]), report)
     end
 
-    kernels = map(collect(by_symbol)) do (symbol, group)
+    kernels = map(collect(by_kernel)) do ((symbol, operation), group)
         instances = sum(r -> Int(r.occurrences), group)
         total = sum(r -> r.total_duration_ns, group) / 1e9
         slowest = argmax(r -> r.total_duration_ns, group)
         fused = embedded_kernels(symbol)
-        (; name = kernel_label(fused, symbol),
+        (; name = kernel_label(fused, symbol, operation),
          fused,
+         operation,
          symbol_length = ncodeunits(symbol),
          instances,
          total_time_seconds = total,
