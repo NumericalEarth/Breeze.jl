@@ -19,6 +19,8 @@ using Breeze
 using Breeze: AcousticSubstepper
 using Breeze.CompressibleEquations: ExplicitTimeStepping, SplitExplicitTimeDiscretization,
                                     compute_acoustic_substeps, minimum_horizontal_spacing,
+                                    stage_substep_count_and_size, ProportionalSubsteps,
+                                    ConstantSubstepSize, MonolithicFirstStage,
                                     sponge_term_diag, sponge_rhs, sponge_slow_tendency,
                                     materialize_sponge,
                                     assemble_slow_vertical_momentum_tendency!,
@@ -127,34 +129,45 @@ end
 
     direction = ZDirection()
 
-    code_diag(k) = get_coefficient(2, 2, k, grid, AcousticTridiagDiagonal(), nothing, direction,
-                                   θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, nothing)
-    code_upper(k) = get_coefficient(2, 2, k, grid, AcousticTridiagUpper(), nothing, direction,
-                                    θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, nothing)
+    # `nothing` in the dynamics slot takes the default unit mass fraction and checks the bare
+    # coefficient algebra. A uniformly moist compressible state then weights every PGF and
+    # buoyancy entry of a row by that row's face fraction qᵈ = ρᵈ/ρ = 1 − qᵗ, and leaves the
+    # damping entry alone — the matrix side of the weighting `_build_vertical_rhs!` applies.
+    qᵗ = FT(0.02)
+    moist_model = AtmosphereModel(grid; dynamics = CompressibleDynamics(ExplicitTimeStepping()))
+    set!(moist_model; θ=300, ρ=1.1, qᵗ=qᵗ)
+    weightings = ((nothing, one(FT)), (moist_model.dynamics, 1 - qᵗ))
+
+    code_diag(k, dynamics) = get_coefficient(2, 2, k, grid, AcousticTridiagDiagonal(), nothing, direction,
+                                             θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, nothing, dynamics)
+    code_upper(k, dynamics) = get_coefficient(2, 2, k, grid, AcousticTridiagUpper(), nothing, direction,
+                                              θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, nothing, dynamics)
     # Oceananigans' Press-indexed tridiagonal solver asks the lower
     # diagonal for row k as `a[k - 1]`.
-    code_lower_for_row(k) = get_coefficient(2, 2, k - 1, grid, AcousticTridiagLower(), nothing, direction,
-                                            θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, nothing)
+    code_lower_for_row(k, dynamics) = get_coefficient(2, 2, k - 1, grid, AcousticTridiagLower(), nothing, direction,
+                                                      θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, nothing, dynamics)
 
-    expected_lower(k) = - δτᵐ⁺^2 * C(k - 1) * θ_face(k - 1) / Δz^2 +
-                         δτᵐ⁺^2 * g / (2Δz) -
-                         dᵐ⁺ / Δz^2
-    expected_diag(k) = 1 + δτᵐ⁺^2 * θ_face(k) * (C(k) + C(k - 1)) / Δz^2 +
-                           2dᵐ⁺ / Δz^2
-    expected_upper(k) = - δτᵐ⁺^2 * C(k) * θ_face(k + 1) / Δz^2 -
-                         δτᵐ⁺^2 * g / (2Δz) -
-                         dᵐ⁺ / Δz^2
+    expected_lower(k, qᵈ) = qᵈ * (- δτᵐ⁺^2 * C(k - 1) * θ_face(k - 1) / Δz^2 +
+                                   δτᵐ⁺^2 * g / (2Δz)) -
+                            dᵐ⁺ / Δz^2
+    expected_diag(k, qᵈ) = 1 + qᵈ * δτᵐ⁺^2 * θ_face(k) * (C(k) + C(k - 1)) / Δz^2 +
+                               2dᵐ⁺ / Δz^2
+    expected_upper(k, qᵈ) = qᵈ * (- δτᵐ⁺^2 * C(k) * θ_face(k + 1) / Δz^2 -
+                                   δτᵐ⁺^2 * g / (2Δz)) -
+                            dᵐ⁺ / Δz^2
 
-    @test code_diag(1) == 1
-    @test code_upper(1) == 0
+    for (dynamics, qᵈ) in weightings
+        @test code_diag(1, dynamics) == 1
+        @test code_upper(1, dynamics) == 0
 
-    for k in 2:Nz
-        @test code_lower_for_row(k) ≈ expected_lower(k)
-        @test code_diag(k) ≈ expected_diag(k)
-    end
+        for k in 2:Nz
+            @test code_lower_for_row(k, dynamics) ≈ expected_lower(k, qᵈ)
+            @test code_diag(k, dynamics) ≈ expected_diag(k, qᵈ)
+        end
 
-    for k in 2:Nz-1
-        @test code_upper(k) ≈ expected_upper(k)
+        for k in 2:Nz-1
+            @test code_upper(k, dynamics) ≈ expected_upper(k, qᵈ)
+        end
     end
 end
 
@@ -332,6 +345,32 @@ for arch in arches
         Oceananigans.defaults.FloatType = old_FT
     end
 
+    @testset "Long stages take at least two adaptive substeps [$(arch)]" begin
+        constants = ThermodynamicConstants()
+        Δx_min = 5016.0 # the 5 km tropical-cyclone grid where a single 6.3 s substep went unstable
+        Δt = 11.25
+        distribution = ProportionalSubsteps()
+
+        # SSPMIS43's first stage covers 0.56 Δt: the CFL count alone gives one substep.
+        @test compute_acoustic_substeps(Δx_min, 0.56 * Δt, constants, 0.5) == 1
+        Nτ, Δτ = stage_substep_count_and_size(distribution, 0.56, Δt, Δx_min, constants, 0.5, nothing)
+        @test Nτ == 2
+        @test Δτ ≈ 0.56 * Δt / 2
+
+        # Uniform substep sizes cover a stage of irrational length exactly.
+        for distribution in (ConstantSubstepSize(), MonolithicFirstStage()), d in (0.1069817871491099, 0.3484439652915416, 1/3, 1/2, 1)
+            Nτ, Δτ = stage_substep_count_and_size(distribution, d, Δt, Δx_min, constants, 0.5, nothing)
+            @test Nτ * Δτ ≈ d * Δt
+        end
+
+        # Stages covering at most half of Δt keep the CFL count.
+        @test first(stage_substep_count_and_size(distribution, 1/2, Δt, Δx_min, constants, 0.5, nothing)) == 1
+        @test first(stage_substep_count_and_size(distribution, 0.139, Δt, Δx_min, constants, 0.5, nothing)) == 1
+
+        # A fixed substep count is the user's choice and is not raised.
+        @test first(stage_substep_count_and_size(distribution, 0.56, Δt, Δx_min, constants, 0.5, 1)) == 1
+    end
+
     @testset "acoustic_cfl plumbed to AcousticSubstepper [$(arch), $(FT)]" for FT in as_test_float_types(arch)
         old_FT = Oceananigans.defaults.FloatType
         Oceananigans.defaults.FloatType = FT
@@ -453,7 +492,7 @@ for arch in arches
         ω = FT(substepper.forward_weight)
         stage = (; Δτ, δτᵐ⁺ = ω * Δτ, δτˢ⁻ = (1 - ω) * Δτ, Gˢρᵡ = model.timestepper.Gⁿ.ρθ, U⁰ = model.timestepper.U⁰,
                  forcing_interval = 2Δτ)
-        factor_vertical_solver!(substepper, grid, model.thermodynamic_constants, stage.δτᵐ⁺)
+        factor_vertical_solver!(substepper, grid, model.dynamics, model.thermodynamic_constants, stage.δτᵐ⁺)
         acoustic_substep_loop!(2, model, substepper, stage, nothing)
 
         for field in (substepper.density_perturbation,
@@ -947,9 +986,15 @@ end
 # flux, so that compressing every density and ρθ together, at fixed θ and mixing ratios, changes p
 # by Cᴸ (θᴸ + Λᴴ) ρᵈ′. That is less than at a held partition, because the compressed air evaporates
 # condensate.
+# Every temperature solver compiles a model of its own. The converged Newton solver, the default and
+# the only one whose sensitivities are those at the root, and the closed-form inversion (`nothing`)
+# run by default; the sensitivities of every solver are checked pointwise in "Density inversion
+# sensitivity" of `liquid_ice_potential_temperature.jl`.
+linearization_solvers(FT) = test_sweep((NewtonSolver(FT), temperature_solver_variants(FT)[1:end-1]...); representatives = 2)
+
 @testset "Linearized pressure coefficient is the slope of the equation of state [$FT, $(nameof(typeof(κ̂))), $(summary(temperature_solver))]" for FT in test_float_types(),
         κ̂ in (VaporEquivalentExponent(), DryExponent()),
-        temperature_solver in temperature_solver_variants(FT)
+        temperature_solver in linearization_solvers(FT)
     old_FT = Oceananigans.defaults.FloatType
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch, FT; size = (6, 6, 6), halo = (5, 5, 5),

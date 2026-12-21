@@ -10,8 +10,9 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 #
 # Each scheme is exercised by its own driver file (e.g. `1m_microphysics.jl`,
 # `p3_microphysics.jl`) which includes this setup and calls
-# `run_microphysics_tests(label, microphysics, initial_state)`, where
-# `initial_state` holds the scheme-specific moisture fields passed to `set!`.
+# `run_microphysics_tests(label, microphysics, initial_state; grids)`, where
+# `initial_state` holds the scheme-specific moisture fields passed to `set!` and `grids`
+# the grid configurations to compile on (all of them by default).
 
 using Breeze
 using Oceananigans
@@ -33,6 +34,10 @@ if default_arch isa GPU
 else
     Reactant.set_default_backend("cpu")
 end
+
+# Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
+# slower to compile.
+Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
 
 #####
 ##### Grid configurations
@@ -60,8 +65,9 @@ function loss(model, θ_init, initial_state, Δt, Nsteps)
     return mean(interior(model.temperature) .^ 2)
 end
 
-function grad_loss(model, dmodel, θ_init, dθ_init, initial_state, Δt, Nsteps)
+function grad_loss(model, θ_init, dθ_init, initial_state, Δt, Nsteps)
     parent(dθ_init) .= 0
+    dmodel = Enzyme.make_zero(model)
     _, loss_value = Enzyme.autodiff(
         Enzyme.set_strong_zero(Enzyme.ReverseWithPrimal),
         loss, Enzyme.Active,
@@ -77,31 +83,29 @@ end
 ##### Tests
 #####
 
-function run_microphysics_tests(scheme_label, microphysics, initial_state)
+function run_microphysics_tests(scheme_label, microphysics, initial_state; grids=grid_configs)
     @testset "reactant_microphysics_compilation - $scheme_label" begin
         Δt = 0.02
         Ns = 1
 
-        @testset "$label" for (label, make_grid) in grid_configs
+        @testset "$label" for (label, make_grid) in grids
             GC.gc(true); GC.gc(false); GC.gc(true)
 
             grid = make_grid(ReactantState())
+            model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), microphysics)
 
             @testset "Build" begin
-                model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), microphysics)
                 @test model isa AtmosphereModel
                 @test model.dynamics isa CompressibleDynamics
             end
 
             @testset "Raise backward" begin
-                model = AtmosphereModel(grid; dynamics=CompressibleDynamics(), microphysics)
                 θ_init  = CenterField(grid); set!(θ_init,  (args...) -> 300.0)
                 dθ_init = CenterField(grid); set!(dθ_init, 0)
-                dmodel  = Enzyme.make_zero(model)
 
                 compiled_grad = @with_stack_size Reactant.@compile raise=true raise_first=true sync=true grad_loss(
-                    model, dmodel, θ_init, dθ_init, initial_state, Δt, Ns)
-                dθ, loss_val = @with_stack_size compiled_grad(model, dmodel, θ_init, dθ_init, initial_state, Δt, Ns)
+                    model, θ_init, dθ_init, initial_state, Δt, Ns)
+                dθ, loss_val = @with_stack_size compiled_grad(model, θ_init, dθ_init, initial_state, Δt, Ns)
                 ad_grad = @allowscalar Array(interior(dθ))
 
                 @test loss_val > 0

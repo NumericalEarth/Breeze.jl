@@ -48,10 +48,10 @@ function anelastic_model(FT; microphysics=nothing, closure=nothing, optics=nothi
 end
 
 function compressible_model(FT; time_discretization=ExplicitTimeStepping(), microphysics=nothing, closure=nothing,
-                            timestepper_kwargs=NamedTuple(), model_kwargs...)
+                            timestepper=nothing, timestepper_kwargs=NamedTuple(), model_kwargs...)
     grid = test_grid(FT)
     dynamics = CompressibleDynamics(time_discretization; reference_potential_temperature=300)
-    model = AtmosphereModel(grid; dynamics, microphysics, closure, timestepper_kwargs, model_kwargs...)
+    model = AtmosphereModel(grid; dynamics, microphysics, closure, timestepper, timestepper_kwargs, model_kwargs...)
     set!(model; ρ=model.dynamics.reference_state.density, θ=θᵢ, qᵗ=0.015, u=uᵢ)
     return model
 end
@@ -93,6 +93,11 @@ function test_bitwise_restart(build)
     end
 end
 
+# Every case compiles its own model. Beyond the prognostic fields, which every case restores, only
+# the closures, the radiation and the time steppers keep state of their own; the microphysics
+# schemes and the roundings keep none, so each of them runs with one dynamics, and
+# `InstantaneousPrecipitation` with neither: like the Kessler scheme, it reads only the restored
+# clock's `last_Δt`.
 @testset "Checkpoint restart [$FT]" for FT in test_float_types()
     @testset "Anelastic dynamics" begin
         @testset "no microphysics, no closure" begin
@@ -101,14 +106,6 @@ end
 
         @testset "equilibrium microphysics" begin
             test_bitwise_restart(() -> anelastic_model(FT; microphysics=SaturationAdjustment()))
-        end
-
-        @testset "equilibrium microphysics with precipitation" begin
-            test_bitwise_restart(() -> anelastic_model(FT; microphysics=InstantaneousPrecipitation()))
-        end
-
-        @testset "non-equilibrium microphysics, two species" begin
-            test_bitwise_restart(() -> anelastic_model(FT; microphysics=OneMomentCloudMicrophysics()))
         end
 
         @testset "non-equilibrium microphysics, five species" begin
@@ -126,13 +123,6 @@ end
         @testset "gray radiation" begin
             test_bitwise_restart(() -> anelastic_model(FT; optics=GrayOptics()))
         end
-
-        # Stochastic rounding keeps no state: its random numbers are a hash of the seed and the
-        # iteration, which the checkpoint restores.
-        @testset "stochastic rounding" begin
-            rounding = StochasticRounding(seed = 11)
-            test_bitwise_restart(() -> anelastic_model(FT; timestepper_kwargs = (; rounding)))
-        end
     end
 
     @testset "Compressible dynamics" begin
@@ -142,6 +132,37 @@ end
 
         @testset "split-explicit, no microphysics, no closure" begin
             test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization()))
+        end
+
+        @testset "split-explicit, multirate infinitesimal step, pre-loop scalar tendencies" begin
+            test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
+                                                          timestepper=:MultirateInfinitesimalStep,
+                                                          timestepper_kwargs=(; coefficients=:TVDMISB,
+                                                                                post_loop_scalar_tendencies=false)))
+        end
+
+        @testset "split-explicit, multirate infinitesimal step, post-loop scalar tendencies" begin
+            test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
+                                                          timestepper=:MultirateInfinitesimalStep,
+                                                          timestepper_kwargs=(; coefficients=:TVDMISB,
+                                                                                post_loop_scalar_tendencies=true)))
+        end
+
+        # The first stage after the restart gives its loop the moisture tendencies of the last
+        # stage before it, which the time stepper keeps in fields of its own.
+        @testset "split-explicit, Wicker-Skamarock, post-loop scalar tendencies" begin
+            test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
+                                                          timestepper=:AcousticRungeKutta3,
+                                                          timestepper_kwargs=(; post_loop_scalar_tendencies=true)))
+        end
+
+        # The storage of a multirate infinitesimal step follows its coefficients (two registers or
+        # accumulators). None of it outlives a step but the moisture tendencies of the last
+        # stage, which the sets with a diagonal `β` keep in fields of their own.
+        @testset "split-explicit, multirate infinitesimal step [$coefficients]" for coefficients in (:LowStorageMIS52,)
+            test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
+                                                          timestepper=:MultirateInfinitesimalStep,
+                                                          timestepper_kwargs=(; coefficients)))
         end
 
         @testset "non-equilibrium microphysics, two species" begin
@@ -157,10 +178,8 @@ end
                                                           thermodynamic_constants))
         end
 
-        @testset "prognostic TKE closure" begin
-            test_bitwise_restart(() -> compressible_model(FT; closure=TKEBasedTurbulenceClosure()))
-        end
-
+        # Stochastic rounding keeps no state: its random numbers are a hash of the seed and the
+        # iteration, which the checkpoint restores.
         @testset "split-explicit, stochastic rounding" begin
             rounding = StochasticRounding(seed = 11)
             test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),

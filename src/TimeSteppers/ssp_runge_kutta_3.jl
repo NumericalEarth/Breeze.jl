@@ -109,6 +109,8 @@ function SSPRungeKutta3(grid, prognostic_fields;
                         dynamics = nothing,
                         implicit_solver::TI = nothing,
                         cache_advecting_state = false,   # accepted for TimeStepper-call uniformity; unused
+                        moisture_forcing_names = nothing, # accepted for TimeStepper-call uniformity; unused
+                        microphysical_names = (),         # accepted for TimeStepper-call uniformity; unused
                         Gⁿ::TG = map(similar, prognostic_fields),
                         U⁰::U0 = map(similar, prognostic_fields),
                         rounding = RoundToNearest()) where {TI, TG, U0}
@@ -125,6 +127,8 @@ function SSPRungeKutta3(grid, prognostic_fields;
     return SSPRungeKutta3{FT, U0, TG, TI, R}(α¹, α², α³, U⁰, Gⁿ, implicit_solver, rounding)
 end
 
+@regional SSPRungeKutta3
+
 #####
 ##### Stage update kernel
 #####
@@ -140,7 +144,9 @@ where ``u^{(0)}`` is stored in the time stepper, ``u^{(m-1)}`` is the current fi
 and ``G`` is the current tendency. The sum is rounded by the time stepper's round-off treatment
 (see [`StochasticRounding`](@ref Breeze.RoundingTreatments.StochasticRounding)).
 """
-function ssp_rk3_substep!(model, Δt, α)
+ssp_rk3_substep!(model, Δt, α) = @apply_regionally launch_ssp_rk3_substep!(model, Δt, α)
+
+function launch_ssp_rk3_substep!(model, Δt, α)
     grid = model.grid
     arch = grid.architecture
     U⁰ = model.timestepper.U⁰
@@ -250,7 +256,7 @@ Copy prognostic fields to `U⁰` storage for use in later RK3 stages.
 function store_initial_state!(model)
     U⁰ = model.timestepper.U⁰
     for (u⁰, u) in zip(U⁰, prognostic_fields(model))
-        parent(u⁰) .= parent(u)
+        copy_parent!(u⁰, u)
     end
     return nothing
 end

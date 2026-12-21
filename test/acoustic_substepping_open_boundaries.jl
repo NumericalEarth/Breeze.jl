@@ -19,12 +19,14 @@ using Breeze: AcousticSubstepper
 using Breeze.CompressibleEquations: SplitExplicitTimeDiscretization,
                                     explicit_horizontal_step!, enforce_wall_impenetrability!,
                                     _build_predictors!, prepare_acoustic_cache!,
-                                    factor_vertical_solver!, acoustic_substep_loop!
+                                    factor_vertical_solver!, acoustic_substep_loop!,
+                                    initialize_stage_perturbations!, finalize_time_averaged_velocity!
 using Breeze.AtmosphereModels: thermodynamic_density
 using Breeze.Microphysics: SaturationAdjustment, WarmPhaseEquilibrium
 using Breeze.Thermodynamics: ExnerReferenceState
 using GPUArraysCore: @allowscalar
 using Oceananigans
+using Oceananigans: prognostic_fields
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Units
 using Oceananigans.Utils: launch!
@@ -141,7 +143,7 @@ for arch in arches
             @test Array(interior(ρu′)) == ρu_explicit
             @test Array(interior(ρv′)) == ρv_explicit
 
-            enforce_wall_impenetrability!(substepper, model, grid, arch)
+            enforce_wall_impenetrability!(substepper, model)
             ρu_values = Array(interior(ρu′))
             ρv_values = Array(interior(ρv′))
             @test all(iszero, ρu_values[[1, end], :, :])
@@ -183,7 +185,7 @@ for arch in arches
             ω = FT(substepper.forward_weight)
             stage = (; Δτ, δτᵐ⁺ = ω * Δτ, δτˢ⁻ = (1 - ω) * Δτ, Gˢρᵡ = model.timestepper.Gⁿ.ρθ, U⁰ = model.timestepper.U⁰,
                      forcing_interval = 3Δτ)
-            factor_vertical_solver!(substepper, grid, model.thermodynamic_constants, stage.δτᵐ⁺)
+            factor_vertical_solver!(substepper, grid, model.dynamics, model.thermodynamic_constants, stage.δτᵐ⁺)
             acoustic_substep_loop!(3, model, substepper, stage, nothing)
 
             # Check momentum increments and the raw transport sum.
@@ -238,35 +240,9 @@ for arch in arches
         Oceananigans.defaults.FloatType = old_FT
     end
 
-    @testset "Open-boundary relaxation is a no-op without active open BCs [$(arch), $(FT)]" for FT in as_test_float_types(arch)
-        old_FT = Oceananigans.defaults.FloatType
-        Oceananigans.defaults.FloatType = FT
-
-        # Doubly-periodic: no `Open` BC anywhere; `is_active_open_bc` should
-        # return false on every side and the relaxation should be a no-op.
-        grid_periodic = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5),
-                                        x=(0, 8kilometers), y=(0, 8kilometers), z=(0, 8kilometers),
-                                        topology=(Periodic, Periodic, Bounded))
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
-                                        reference_potential_temperature=300)
-        model = AtmosphereModel(grid_periodic; advection=WENO(), dynamics)
-        set!(model; θ=300, u=0, qᵗ=0, ρ=model.dynamics.reference_state.density)
-        run!(Simulation(model; Δt=1, stop_iteration=1, verbose=false))
-        @test model.clock.iteration == 1
-        @test !any(isnan, parent(model.dynamics.dry_density))
-
-        # Bounded but no OBC supplied: the prognostic-momentum BCs default to
-        # impenetrable walls, which `is_active_open_bc` returns false for.
-        grid_walls = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5),
-                                     x=(0, 8kilometers), y=(0, 8kilometers), z=(0, 8kilometers),
-                                     topology=(Bounded, Bounded, Bounded))
-        model_walls = AtmosphereModel(grid_walls; advection=WENO(), dynamics)
-        set!(model_walls; θ=300, u=0, qᵗ=0, ρ=model_walls.dynamics.reference_state.density)
-        run!(Simulation(model_walls; Δt=1, stop_iteration=1, verbose=false))
-        @test model_walls.clock.iteration == 1
-        @test !any(isnan, parent(model_walls.dynamics.dry_density))
-        Oceananigans.defaults.FloatType = old_FT
-    end
+    # Without an active open boundary condition the relaxation is skipped: see
+    # "NormalFlowBoundaryCondition(nothing) skips relaxation" below. Periodic and walled grids without
+    # open boundaries are stepped throughout the compressible tests.
 
     @testset "Open-boundary relaxation pulls outermost cell toward prescribed ρ, ρθ [$(arch), $(FT)]" for FT in as_test_float_types(arch)
         old_FT = Oceananigans.defaults.FloatType
@@ -581,6 +557,77 @@ for arch in arches
         @test abs(ρ_west - ρ_ref0) < abs(ρ_west - ρ_wall)
         @test abs(ρ_east - ρ_ref0) < abs(ρ_east - ρ_wall)
         Oceananigans.defaults.FloatType = old_FT
+    end
+
+
+    #####
+    ##### The time-averaged velocity of a bounded grid has a face on either side of the domain. The
+    ##### stage start must zero the sums of all of them, and the stage end turn every one into the
+    ##### velocity of the momentum the loop moved mass with: at an open face the prescribed one.
+    #####
+
+    @testset "Stage start and end visit the east, north and top faces [$(arch), $(FT)]" for FT in as_test_float_types(arch)
+        old_FT = Oceananigans.defaults.FloatType
+        Oceananigans.defaults.FloatType = FT
+        try
+            model = open_boundary_momentum_model(arch, FT, NoDivergenceDamping())
+            substepper = model.timestepper.substepper
+            ū = substepper.time_averaged_velocities
+            U = prognostic_fields(model)
+            prepare_acoustic_cache!(substepper, model)
+
+            foreach(u -> fill!(u, -91), ū)
+            initialize_stage_perturbations!(substepper, model, U, 0)
+            @test all(u -> all(iszero, Array(interior(u))), ū)
+
+            finalize_time_averaged_velocity!(substepper, model, 1, U)
+            ρᵈ = Array(interior(model.dynamics.dry_density))
+            @test Array(interior(ū.u))[end, :, :] ≈ 3 ./ ρᵈ[end, :, :]
+            @test Array(interior(ū.v))[:, end, :] ≈ 5 ./ ρᵈ[:, end, :]
+            @test Array(interior(ū.u))[1, :, :] ≈ 2 ./ ρᵈ[1, :, :]
+            @test Array(interior(ū.v))[:, 1, :] ≈ 4 ./ ρᵈ[:, 1, :]
+            @test all(iszero, Array(interior(ū.w))[:, :, end])
+        finally
+            Oceananigans.defaults.FloatType = old_FT
+        end
+    end
+
+    #####
+    ##### A uniform flow of cloudy air through a channel with open ends is mirror-symmetric: reversing the
+    ##### flow mirrors the solution. The east face is no different from the west one, both for the
+    ##### velocity that transports the scalars and for the moisture content that the end of every stage
+    ##### takes off the thermodynamic density with the flux of the loop.
+    #####
+
+    @testset "Open channel flow is mirror-symmetric [$(arch), $(FT)]" for FT in as_test_float_types(arch)
+        old_FT = Oceananigans.defaults.FloatType
+        Oceananigans.defaults.FloatType = FT
+        try
+            function open_channel(U)
+                grid = RectilinearGrid(arch, FT; size=(8, 6), halo=(5, 5), x=(0, 8kilometers), z=(0, 3kilometers),
+                                       topology=(Bounded, Flat, Bounded))
+                ρ₀ = FT(1.1)
+                ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(ρ₀ * U),
+                                             east = NormalFlowBoundaryCondition(ρ₀ * U))
+                dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); standard_pressure=1e5)
+                microphysics = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium())
+                model = AtmosphereModel(grid; dynamics, microphysics, boundary_conditions = (; ρu))
+                set!(model; ρᵈ = ρ₀, ρθ = ρ₀ * 285, ρqᵉ = FT(0.02), u = U)
+                foreach(_ -> time_step!(model, 2), 1:2)
+                return model
+            end
+
+            eastward, westward = open_channel(FT(10)), open_channel(FT(-10))
+            @test @allowscalar eastward.timestepper.substepper.fixed_composition_sensitivity[1, 1, 1] > 1
+
+            mirrored(f) = reverse(Array(interior(f)); dims=1)
+            ū(model) = model.timestepper.substepper.time_averaged_velocities.u
+            ρθ(model) = thermodynamic_density(model.formulation)
+            @test Array(interior(ū(eastward))) ≈ -mirrored(ū(westward)) rtol=sqrt(eps(FT))
+            @test Array(interior(ρθ(eastward))) ≈ mirrored(ρθ(westward)) rtol=sqrt(eps(FT))
+        finally
+            Oceananigans.defaults.FloatType = old_FT
+        end
     end
 
 end
