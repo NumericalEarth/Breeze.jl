@@ -50,8 +50,7 @@ using Test
             direct_gradient_y = Field(KernelFunctionOperation{Center, Face, Center}(∂yᶜᶠᶜ, grid, δ))
 
             # z is periodic horizontally, so also check the periodic seams for a = 0.
-            # Exclude the vertical boundary cells, whose halos impose zero normal gradients.
-            indices = (a == 0 ? (1:Nx) : (2:Nx), a == 0 ? (1:Ny) : (2:Ny), 2:Nz-1)
+            indices = (a == 0 ? (1:Nx) : (2:Nx), a == 0 ? (1:Ny) : (2:Ny), 1:Nz)
             set!(ρu′, 0)
             set!(ρv′, 0)
             apply_divergence_damping!(damping, substepper, grid, one(FT), nothing)
