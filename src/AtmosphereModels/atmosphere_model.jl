@@ -10,6 +10,18 @@ using Oceananigans.Diagnostics: Diagnostics as OceananigansDiagnostics, NaNCheck
 using Oceananigans.Fields: TracerFields
 using Oceananigans.Models: Models, validate_model_halo, validate_tracer_advection
 using Oceananigans.TimeSteppers: TimeSteppers, TimeStepper, AbstractLagrangianParticles, step_lagrangian_particles!
+
+"""
+    atmosphere_time_stepper(name, args...; kwargs...)
+
+Build the time stepper `name` (a `Symbol` or an `AbstractTimeStepper`) for an `AtmosphereModel`.
+Breeze's own steppers (`:SSPRungeKutta3`, `:AcousticRungeKutta3`) extend this function in
+`Breeze.TimeSteppers`; every other name falls through to `Oceananigans.TimeSteppers.TimeStepper`.
+Resolving names here, rather than by extending `TimeStepper`, keeps Breeze from overwriting
+methods that Oceananigans defines for the same names.
+"""
+atmosphere_time_stepper(name::Symbol, args...; kwargs...) = atmosphere_time_stepper(Val(name), args...; kwargs...)
+atmosphere_time_stepper(name, args...; kwargs...) = TimeStepper(name, args...; kwargs...)
 using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, build_closure_fields,
                                        closure_required_tracers, VerticallyImplicitTimeDiscretization
 using Oceananigans.TimeSteppers: time_discretization
@@ -322,10 +334,10 @@ function AtmosphereModel(grid;
     # Only pass `dynamics` to time steppers that accept it (Breeze's acoustic and SSP steppers).
     # Oceananigans' built-in time steppers (RungeKutta3, QuasiAdamsBashforth2) do not.
     if timestepper_uses_dynamics(timestepper)
-        timestepper = TimeStepper(timestepper, grid, prognostic_model_fields; dynamics, implicit_solver,
+        timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; dynamics, implicit_solver,
                                   cache_advecting_state = advection_needs_solver, timestepper_kwargs...)
     else
-        timestepper = TimeStepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
+        timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
     end
     pressure_solver = dynamics_pressure_solver(dynamics, grid)
 
