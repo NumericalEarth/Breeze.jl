@@ -340,7 +340,8 @@ jobs:
                   # stage, next to the tendency compile times
                   if d.get('compile_tracing_time_seconds', 0) > 0:
                       level_1 = f'Reactant compile time; AD; Advection: {advection}; Grid: {grid_str}'
-                      level_2 = f'{base_name} {checkpointing}'.strip()
+                      # Kernel AD has its own lines; raised AD keeps its names
+                      level_2 = f'{base_name} {checkpointing} {kernels}'.strip()
                       level_3 = f'{gpu}'
                       for stage in ('tracing', 'mlir', 'xla'):
                           name = f"{level_1}/{level_2}/{level_3}/{stage}"

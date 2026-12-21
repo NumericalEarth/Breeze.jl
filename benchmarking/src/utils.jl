@@ -136,11 +136,11 @@ function benchmark_time_stepping(model;
     # front for Reactant; eager backends compile on first call. For AD we
     # build θ_init / dθ_init on the same grid as `model` and run reverse
     # mode through `loss` — see `grad_loss!` in timestepping.jl.
-    # The compile is broken down into tracing / MLIR / XLA stages by `timed_reactant_compile`,
-    # except for kernel AD: Reactant's profiler segfaults collecting its data after a kernel AD
-    # compile, which also hides any error the compile threw, so that compile is only timed whole
+    # The compile is broken down into tracing / MLIR / XLA stages by `timed_reactant_compile`.
+    # Kernel AD compiles were once timed whole (2d0541b8): an early kernel AD build made
+    # Reactant's profiler segfault collecting its data. Reactant 0.2.318's kernel AD tendency
+    # compiles are profiled without it, so kernel AD gets the breakdown again.
     compile_timings = (total = 0.0, tracing = 0.0, mlir = 0.0, xla = 0.0)
-    profile = kernels != "kernelad"
     invoke! = nothing
     if is_reactant
         # Kernel AD keeps the kernels as kernel calls (and with ad differentiates their
@@ -153,7 +153,7 @@ function benchmark_time_stepping(model;
             if verbose
                 @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
-            compiled_grad!, compile_timings = timed_reactant_compile(; profile) do
+            compiled_grad!, compile_timings = timed_reactant_compile() do
                 Reactant.@compile compile_options=reactant_compile_options(; raise, optimize) grad_loss!(
                     model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
             end
@@ -162,7 +162,7 @@ function benchmark_time_stepping(model;
             if verbose
                 @info "  Compiling step_loop!(model, Δt, $(time_steps)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
-            compiled_loop!, compile_timings = timed_reactant_compile(; profile) do
+            compiled_loop!, compile_timings = timed_reactant_compile() do
                 Reactant.@compile compile_options=reactant_compile_options(; raise, optimize) step_loop!(model, Δt_FT, time_steps)
             end
             invoke! = () -> compiled_loop!(model, Δt_FT, time_steps)
