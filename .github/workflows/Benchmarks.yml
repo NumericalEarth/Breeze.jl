@@ -208,7 +208,6 @@ jobs:
           name: 'benchmarks-dynamics_${{ matrix.dynamics }}-microphysics_${{ matrix.microphysics }}-grid_${{ matrix.grid }}-advection_${{ matrix.advection }}-backend_${{ matrix.backend }}-topology_${{ matrix.topology }}-${{ matrix.mode }}'
           path: |
             benchmarking/benchmark_results.*
-            benchmarking/kernel_profile.*
             benchmarking/kernel_breakdown.*
           retention-days: 90
           overwrite: false
@@ -247,7 +246,6 @@ jobs:
         timeout-minutes: 1
         run: |
           cat "benchmark_results.md" >> "${GITHUB_STEP_SUMMARY}"
-          if [ -f "kernel_profile.md" ]; then cat "kernel_profile.md" >> "${GITHUB_STEP_SUMMARY}"; fi
           if [ -f "kernel_breakdown.md" ]; then cat "kernel_breakdown.md" >> "${GITHUB_STEP_SUMMARY}"; fi
 
   publish-benchmarks:
@@ -441,47 +439,33 @@ jobs:
               with open('github-action-benchmark-memory.json', 'w') as f:
                   json.dump(memory_data, f)
 
-          # Per-kernel GPU times of the vanilla time step from run_benchmarks.jl --profile_kernels:
-          # one figure per configuration, one panel per grid, one line per kernel, in ms per time
-          # step. A Reactant program's kernels are named after the regions the compiler outlines,
-          # which change whenever the code does, so they are charted by their totals below and
-          # listed one by one on the kernels page instead.
+          # Kernel breakdowns of the profiled time steps (kernel_breakdown.json). Each gets a figure of
+          # where its GPU time goes, one line per part, in ms per time step. A vanilla step also gets
+          # its ten longest kernels, one line each, one figure per configuration and one panel per
+          # grid. A Reactant program's kernels are named after the regions the compiler outlines,
+          # which change with the code, so they are listed on the kernels page instead.
           kernel_data = []
-          for path in sorted(glob.glob('benchmarks-*/kernel_profile.json')):
-              with open(path) as f:
-                  for d in json.load(f):
-                      if d.get('backend', 'vanilla') != 'vanilla':
-                          continue
-                      base_name = d['name'].split('_')[0]
-                      grid = d['grid_size']
-                      grid_str = f"{grid[0]}x{grid[1]}x{grid[2]}"
-                      gpu = d['metadata']['gpu_name']
-                      level_1 = f"Kernel time; {base_name}; Dynamics: {d['dynamics']}; Microphysics: {d['microphysics']} [{d['float_type']}]"
-                      level_2 = f'Grid: {grid_str}'
-                      level_3 = f'{gpu}'
-                      for k in d['top_kernels']:
-                          kernel = k['name'].replace('/', '_')
-                          level_4 = kernel if len(kernel) <= 60 else kernel[:57] + '...'
-                          name = f"{level_1}/{level_2}/{level_3}/{level_4}"
-                          kernel_data.append({'name': name, 'unit': 'ms/step', 'value': 1e3 * k['total_time_seconds'] / d['time_steps']})
-
-          # Where the GPU time of a profiled time step goes (kernel_breakdown.json): one figure per
-          # benchmark, one line per part (the kernels of each type, copies outside kernels, idle
-          # time), in ms per time step. Tendency breakdowns are on the kernels page only.
           for path in sorted(glob.glob('benchmarks-*/kernel_breakdown.json')):
               with open(path) as f:
                   for r in json.load(f):
                       if r['unit'] != 'time step':
                           continue
-                      level_1 = f"GPU time breakdown; {r['benchmark']}"
-                      level_2 = 'Time step'
-                      level_3 = (r.get('metadata') or {}).get('gpu_name') or 'GPU'
-                      t = r['totals']
+                      c, t = r['config'], r['totals']
+                      gpu = r['metadata']['gpu_name']
                       parts = {f'{kind} kernels': s for kind, s in t['kernel_seconds'].items()}
                       parts.update({'copies outside kernels': t['copy_seconds'], 'idle': t['idle_seconds']})
                       for part, seconds in parts.items():
-                          name = f"{level_1}/{level_2}/{level_3}/{part}"
+                          name = f"GPU time breakdown; {r['benchmark']}/Time step/{gpu}/{part}"
                           kernel_data.append({'name': name, 'unit': 'ms/step', 'value': 1e3 * seconds})
+
+                      if c['backend'] == 'vanilla':
+                          grid_str = 'x'.join(map(str, c['grid_size']))
+                          level_1 = f"Kernel time; {r['benchmark'].split('_')[0]}; Dynamics: {c['dynamics']}; Microphysics: {c['microphysics']} [{c['float_type']}]"
+                          for k in r['kernels'][:10]:
+                              kernel = k['name'].replace('/', '_')
+                              kernel = kernel if len(kernel) <= 60 else kernel[:57] + '...'
+                              name = f"{level_1}/Grid: {grid_str}/{gpu}/{kernel}"
+                              kernel_data.append({'name': name, 'unit': 'ms/step', 'value': 1e3 * k['seconds']})
 
           if kernel_data:
               with open('github-action-benchmark-kernels.json', 'w') as f:

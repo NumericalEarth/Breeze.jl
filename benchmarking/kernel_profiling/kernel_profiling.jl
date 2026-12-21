@@ -1,287 +1,256 @@
 #####
-##### Per-kernel GPU times of the vanilla time step and of Reactant kernel AD programs
+##### Kernel breakdowns: where the GPU time of a benchmark goes, kernel by kernel
 #####
-##### `run_benchmarks.jl --profile_kernels` profiles each vanilla time-stepping case, and each
-##### Reactant case that keeps its kernels (`--kernels kernelad` or `noraise`), after every
-##### case has been timed and saved, in the same process: its kernels are already compiled,
-##### and the profiler cannot touch any published timing. A vanilla case uses CUDA.jl's
-##### integrated profiler (`CUDA.@profile`, CUPTI underneath; no Nsight install needed), and
-##### each kernel's launches are grouped by its name up to the first `(` or `<`. A Reactant
-##### case uses Reactant's profiler; see `reactant_kernel_times` below. Every kernel, and the
-##### `TOP_KERNELS` kernels with the most GPU time, are written to `kernel_profile.json`, with
-##### a Markdown table in `kernel_profile.md`.
+##### A breakdown is made from the device activity of a profiled run: the xprof trace of a
+##### Reactant program, or the `CUDA.@profile` trace of a vanilla time step. It records every
+##### kernel and splits one time step, or one evaluation for a tendency, into the kernels of
+##### each type, the copies that don't overlap a kernel, and idle time. Breakdowns are written
+##### to `kernel_breakdown.json` and published to BreezeBenchmarks' kernels page.
+#####
+##### `KERNEL_BREAKDOWN_SCHEMA` versions the format: bump it when a field changes meaning or
+##### is removed, not when one is added. Times are in seconds per time step or evaluation.
 #####
 
-using BreezeBenchmarks: many_time_steps!, BenchmarkMetadata
+using BreezeBenchmarks: many_time_steps!
 using CUDA: CUDA
-using Reactant: Reactant
+using JSON: JSON
 using Printf: @sprintf
-using Statistics: median
+using Reactant: Reactant
 
-include("kernel_breakdown.jl")
-
-const TOP_KERNELS = 10
+const KERNEL_BREAKDOWN_SCHEMA = 1
 
 """
-    kernel_times(device)
+    Activity
 
-Group the kernel launches of a `CUDA.@profile` device trace by kernel name, up to the
-first `(` or `<`, skipping memory copies and sets. Returns one `NamedTuple` per kernel,
-sorted by total GPU time, longest first.
+One kernel launch (`kind = :kernel`) or device copy (`:copy`) of a profiled run: its name,
+start and stop in seconds, and for a kernel its type, the XLA operation that launched it
+and its launch shape.
 """
-function kernel_times(device)
-    launches = Dict{String, Vector{Float64}}()
-    for (name, start, stop) in zip(device.name, device.start, device.stop)
-        (ismissing(name) || startswith(name, "[")) && continue  # "[copy …]", "[set …]"
-        short_name = strip(first(split(name, r"[(<]")))
-        push!(get!(launches, short_name, Float64[]), stop - start)
-    end
-
-    kernels = [(name = String(name),
-                instances = length(times),
-                total_time_seconds = sum(times),
-                median_time_seconds = median(times),
-                min_time_seconds = minimum(times),
-                max_time_seconds = maximum(times)) for (name, times) in launches]
-
-    return sort!(kernels; by = k -> k.total_time_seconds, rev = true)
+Base.@kwdef struct Activity
+    name :: String
+    start :: Float64
+    stop :: Float64
+    kind :: Symbol
+    type :: String = ""
+    operation :: String = ""
+    grid :: Vector{Int} = Int[]
+    block :: Vector{Int} = Int[]
+    registers :: Int = 0
 end
 
-"""
-    vanilla_kernel_times(case)
+#####
+##### Device activity, from either profiler
+#####
 
-Rebuild the model of a vanilla time-stepping case, take its warmup steps, and profile its
-`time_steps` steps with `CUDA.@profile`. Returns the kernels, the model's architecture, and
-the device's activity (see `cuda_activities`).
 """
-function vanilla_kernel_times(case)
-    model = case.build_model()
-    Δt = case.float_type(case.Δt)
-    many_time_steps!(model, Δt, case.warmup_steps)
-    CUDA.synchronize()
+    xprof_activities(trace_file)
 
-    profile = CUDA.@profile many_time_steps!(model, Δt, case.time_steps)
-    return kernel_times(profile.device), Oceananigans.Architectures.architecture(model.grid),
-           cuda_activities(profile.device)
+The kernel launches and device copies of the GPU in an xprof trace. XLA names a kernel it
+generates after an HLO instruction (`loop_add_fusion.19` runs `loop_add_fusion_19`); any
+other kernel was launched by a custom call, such as kernel AD's. A kernel's operation is
+the `op_name` XLA takes from its MLIR location, empty when the locations were stripped.
+"""
+function xprof_activities(trace_file)
+    events = JSON.parse(read(pipeline(`gzip -dc $trace_file`), String))["traceEvents"]
+    gpu = Set(e["pid"] for e in events if get(e, "name", "") == "process_name" &&
+                                         occursin("/device:GPU", get(e["args"], "name", "")))
+    device_events = [e for e in events if get(e, "ph", "") == "X" && get(e, "pid", nothing) in gpu]
+    instructions = Set(replace(e["args"]["hlo_op"], '.' => '_') for e in device_events
+                       if haskey(get(e, "args", Dict()), "hlo_op"))
+
+    # kernel_details reads like "regs:48 … grid:32,64,1 block:2,128,1 …"
+    field(details, key) = (m = match(Regex("$key:([\\d,]+)"), details); isnothing(m) ? Int[] : parse.(Int, split(m[1], ',')))
+    activities = Activity[]
+    for e in device_events
+        name, args = String(e["name"]), get(e, "args", Dict())
+        start = e["ts"] / 1e6
+        stop = start + e["dur"] / 1e6
+        if haskey(args, "kernel_details")
+            details = args["kernel_details"]
+            operation = get(args, "name", replace(get(args, "tf_op", ""), r"^XlaModule:" => ""))
+            push!(activities, Activity(; name, start, stop, kind = :kernel,
+                                       type = name in instructions ? "XLA" : "custom call",
+                                       operation = String(strip(operation)),
+                                       grid = field(details, "grid"), block = field(details, "block"),
+                                       registers = sum(field(details, "regs"); init = 0)))
+        elseif startswith(name, "Memcpy") || startswith(name, "Memset")
+            push!(activities, Activity(; name, start, stop, kind = :copy))
+        end
+    end
+    return activities
 end
 
-"""
-    profile_kernels(cases; results = [], breakdowns = [])
-
-Profile each case recorded by `run_benchmarks`: a vanilla time-stepping case with
-`vanilla_kernel_times`, a Reactant one (with a compiled `program`) with `reactant_kernel_times`.
-Returns one entry per case, with every kernel and the `TOP_KERNELS` kernels by GPU time, and
-pushes the kernel breakdown of each case, with its timing from `results`, to `breakdowns`.
-"""
-function profile_kernels(cases; results = [], breakdowns = [])
-    entries = []
-    for case in cases
-        println("\n", "-" ^ 70)
-        println("Profiling kernels: $(case.name)")
-        println("-" ^ 70)
-
-        kernels, arch = if hasproperty(case, :program)
-            kernels = reactant_kernel_times(case)
-            result = find_result(results, case.name)
-            record_breakdown!(breakdowns, case.name, result, case.profile_dir, case.time_steps)
-            kernels, case.arch
-        else
-            kernels, arch, activities = vanilla_kernel_times(case)
-            result = find_result(results, case.name)
-            record_breakdown!(breakdowns, case.name, result, activities, case.time_steps; source = "CUDA")
-            kernels, arch
-        end
-        total_kernel_time = sum(k -> k.total_time_seconds, kernels; init = 0.0)
-
-        push!(entries, (; case.name,
-                        float_type = string(case.float_type),
-                        case.advection,
-                        case.closure,
-                        case.dynamics,
-                        case.microphysics,
-                        case.backend,
-                        case.checkpointing,
-                        case.grid_size,
-                        case.time_steps,
-                        total_kernel_time_seconds = total_kernel_time,
-                        kernel_count = length(kernels),
-                        top_kernels = first(kernels, TOP_KERNELS),
-                        kernels,
-                        metadata = BenchmarkMetadata(arch)))
-
-        @info "  $(length(kernels)) kernels, $(@sprintf("%.3f", 1e3 * total_kernel_time / case.time_steps)) ms of GPU time per step"
-        for k in first(kernels, TOP_KERNELS)
-            @info @sprintf("    %-60s %8.3f ms/step  %5.1f%%  (%d launches, mean %.3f ms)",
-                           first(k.name, 60), 1e3 * k.total_time_seconds / case.time_steps,
-                           100 * k.total_time_seconds / total_kernel_time, k.instances,
-                           1e3 * k.total_time_seconds / k.instances)
-        end
+"The activity of the xprof trace the Reactant profiler wrote under `profile_dir`, or `nothing`."
+function trace_activities(profile_dir)
+    isnothing(profile_dir) && return nothing
+    for (root, _, files) in walkdir(profile_dir), file in files
+        endswith(file, ".trace.json.gz") && return xprof_activities(joinpath(root, file))
     end
-
-    return entries
-end
-
-"""
-    write_kernel_profiles(entries; output_file = "kernel_profile.json")
-
-Write the kernel profiles to `output_file`, and a Markdown table of each to the same
-name with a `.md` extension.
-"""
-function write_kernel_profiles(entries; output_file = "kernel_profile.json")
-    open(output_file, "w") do io
-        JSON.json(io, entries; pretty = true)
-    end
-
-    open(replace(output_file, ".json" => ".md"), "w") do io
-        println(io, "## Kernel profiles\n")
-        for entry in entries
-            gpu = something(entry.metadata.gpu_name, "GPU")
-            per_step_ms = 1e3 * entry.total_kernel_time_seconds / entry.time_steps
-            reactant = entry.backend != "vanilla"
-            # A Reactant program's kernels are few enough to list them all
-            kernels = reactant ? entry.kernels : entry.top_kernels
-            shown = reactant ? "All of them" : "Top $(length(kernels))"
-            println(io, "### $(entry.name) on $gpu\n")
-            println(io, "$(entry.kernel_count) kernels, $(@sprintf("%.3f", per_step_ms)) ms of GPU time per step over $(entry.time_steps) steps. $shown:\n")
-            if reactant
-                println(io, "| Kernel | ms/step | Share | Launches | Mean (ms) | Min (ms) | Max (ms) | Block | Grid | Registers | Occupancy | Runs | XLA operation |")
-                println(io, "|--------|---------|-------|----------|-----------|----------|----------|-------|------|-----------|-----------|------|---------------|")
-                for k in kernels
-                    runs = isempty(k.fused) ? "—" : join(("`$name`" for name in k.fused), ", ")
-                    operation = isempty(k.operation) ? "—" : "`$(first(k.operation, 120))`"
-                    println(io, @sprintf("| `%s` | %.3f | %.1f%% | %d | %.3f | %.3f | %.3f | %s | %s | %d | %.0f%% | %s | %s |",
-                                         k.name, 1e3 * k.total_time_seconds / entry.time_steps,
-                                         100 * k.total_time_seconds / entry.total_kernel_time_seconds,
-                                         k.instances, 1e3 * k.mean_time_seconds,
-                                         1e3 * k.min_time_seconds, 1e3 * k.max_time_seconds,
-                                         join(k.block_dim, "×"), join(k.grid_dim, "×"),
-                                         k.registers_per_thread, k.occupancy_percent, runs, operation))
-                end
-            else
-                println(io, "| Kernel | ms/step | Share | Launches | Median (ms) | Min (ms) | Max (ms) |")
-                println(io, "|--------|---------|-------|----------|-------------|----------|----------|")
-                for k in kernels
-                    println(io, @sprintf("| `%s` | %.3f | %.1f%% | %d | %.3f | %.3f | %.3f |",
-                                         k.name, 1e3 * k.total_time_seconds / entry.time_steps,
-                                         100 * k.total_time_seconds / entry.total_kernel_time_seconds, k.instances,
-                                         1e3 * k.median_time_seconds, 1e3 * k.min_time_seconds, 1e3 * k.max_time_seconds))
-                end
-            end
-            println(io)
-        end
-    end
-
-    println("\nKernel profiles saved to: $output_file")
     return nothing
 end
 
-#####
-##### Per-kernel GPU times of Reactant programs that keep their kernels
-#####
-##### Each case's compiled program runs once more under Reactant's profiler (xprof, CUPTI
-##### underneath), and xprof's kernel statistics give each GPU kernel's launches and times.
-##### Reactant may fuse several Breeze or Oceananigans kernels into one GPU kernel, and the GPU
-##### kernel's symbol then mangles each of their names in turn (`…Z37gpu__damped_explicit_horizontal_step_16CompilerMetadata…`).
-##### `embedded_kernels` reads them back, so every GPU kernel is labeled with the kernels it
-##### runs, fused or not, spelled as in the vanilla profile.
-#####
-##### xprof also names the XLA operation that launched each kernel (its `op_name`), which XLA
-##### takes from the operation's MLIR location. The profiled program is compiled with its
-##### locations kept (see `benchmark_time_stepping`), and a GPU kernel launched by several
-##### operations gets one entry per operation.
-#####
-
 """
-    embedded_kernels(symbol)
+    cuda_activities(device)
 
-The Breeze or Oceananigans kernel names that the GPU kernel `symbol` mangles, in order and
-without repeats. Each is a Julia-mangled name, `Z<length><name>`, of a `gpu_` function.
+The kernel launches and device copies of a `CUDA.@profile` device trace. A kernel is named
+up to the first `(` or `<`, so one launched with several type parameters counts once.
 """
-function embedded_kernels(symbol)
-    bytes = codeunits(symbol)
-    names = String[]
-    for m in eachmatch(r"Z(\d+)gpu_", symbol)
-        first_byte = m.offset + 1 + ncodeunits(m[1])
-        last_byte = first_byte + parse(Int, m[1]) - 1
-        last_byte <= length(bytes) || continue
-        name = String(bytes[first_byte:last_byte])
-        name in names || push!(names, name)
+function cuda_activities(device)
+    activities = Activity[]
+    for (name, start, stop) in zip(device.name, device.start, device.stop)
+        ismissing(name) && continue
+        copy = startswith(name, "[")  # "[copy …]", "[set …]"
+        push!(activities, Activity(; name = copy ? String(name) : String(strip(first(split(name, r"[(<]")))),
+                                   start, stop, kind = copy ? :copy : :kernel, type = copy ? "" : "kernel"))
     end
-    return names
+    return activities
+end
+
+"Run a compiled Reactant `program` under Reactant's profiler, writing its trace to `profile_dir`."
+function reactant_activities(program, profile_dir)
+    # Host tracing is off: only the device's activity is needed
+    Reactant.Profiler.with_profiler(program, mkpath(profile_dir); trace_host = false)
+    return trace_activities(profile_dir)
+end
+
+"Build a vanilla model, take `warmup_steps` steps, and profile `time_steps` more with `CUDA.@profile`."
+function vanilla_activities(build_model, Δt, warmup_steps, time_steps)
+    model = build_model()
+    many_time_steps!(model, Δt, warmup_steps)
+    CUDA.synchronize()
+    return cuda_activities(CUDA.@profile(many_time_steps!(model, Δt, time_steps)).device)
+end
+
+#####
+##### Breakdowns
+#####
+
+# The length of the union of the intervals (start, stop)
+function covered(intervals)
+    total, reach = 0.0, -Inf
+    for (start, stop) in sort(intervals)
+        total += max(0.0, stop - max(start, reach))
+        reach = max(reach, stop)
+    end
+    return total
 end
 
 """
-    xla_operation(op_name)
+    kernel_breakdown(activities, evaluations)
 
-The XLA operation named by xprof's `op_name` for a kernel, without its `XlaModule:` prefix:
-the operation's metadata, which XLA takes from its MLIR location. Empty when the program's
-locations were stripped.
+Every kernel of `activities`, grouped by name, type and XLA operation, and the GPU timeline
+split into the kernels of each type, the copies that don't overlap a kernel, and idle time.
+Times and counts are per evaluation, of the `evaluations` the profile covers.
 """
-xla_operation(op_name) = String(strip(replace(op_name, r"^XlaModule:" => "")))
+function kernel_breakdown(activities, evaluations)
+    kernels = filter(a -> a.kind == :kernel, activities)
+    copies = filter(a -> a.kind == :copy, activities)
+    interval(a) = (a.start, a.stop)
+    duration(a) = a.stop - a.start
 
-"""
-    kernel_label(kernels, symbol, operation = "")
+    groups = Dict{Tuple{String, String, String}, Vector{Activity}}()
+    for a in kernels
+        push!(get!(groups, (a.name, a.type, a.operation), Activity[]), a)
+    end
+    rows = map(collect(groups)) do ((name, type, operation), launches)
+        time = sum(duration, launches)
+        longest = argmax(duration, launches)
+        (; name, type, operation,
+         launches = length(launches) / evaluations,
+         seconds = time / evaluations,
+         mean_seconds = time / length(launches),
+         longest.grid, longest.block, longest.registers)
+    end
+    sort!(rows; by = r -> r.seconds, rev = true)
 
-A short name for a GPU kernel: its one embedded kernel, the first of several with how many
-more are fused into it, or its own symbol when it mangles none. The XLA operation that
-launched it, if known, follows in brackets.
-"""
-function kernel_label(kernels, symbol, operation = "")
-    label = isempty(kernels) ? first(symbol, 80) :
-            length(kernels) == 1 ? kernels[1] :
-            "$(kernels[1]) + $(length(kernels) - 1) fused"
-    return isempty(operation) ? label : "$label [$(first(operation, 60))]"
+    kernel_seconds = Dict{String, Float64}()
+    for r in rows
+        kernel_seconds[r.type] = get(kernel_seconds, r.type, 0.0) + r.seconds
+    end
+    all_intervals = interval.(activities)
+    span = isempty(all_intervals) ? 0.0 : maximum(last, all_intervals) - minimum(first, all_intervals)
+    busy = covered(all_intervals)
+    totals = (; traced_seconds = span / evaluations,
+              kernel_seconds,
+              copy_seconds = (busy - covered(interval.(kernels))) / evaluations,
+              copy_total_seconds = sum(duration, copies; init = 0.0) / evaluations,
+              copies = length(copies) / evaluations,
+              idle_seconds = (span - busy) / evaluations,
+              launches = length(kernels) / evaluations)
+
+    return (; kernels = rows, totals)
 end
 
 """
-    reactant_kernel_times(case)
+    record_breakdown!(activities, breakdowns, result, evaluations; unit = "time step")
 
-Run the compiled program of a Reactant case once under Reactant's profiler. Returns one entry
-per GPU kernel and XLA operation that launched it, labeled with the kernels it runs (see
-`embedded_kernels`) and that operation (see `xla_operation`), sorted by total GPU time,
-longest first.
+Push to `breakdowns` the kernel breakdown of the benchmark whose `BenchmarkResult` is
+`result`, from the device activity `activities()` returns (nothing without a profile). A
+failure is logged rather than failing the run, whose results are already saved.
 """
-function reactant_kernel_times(case)
-    profile_dir = mkpath(case.profile_dir)
-    # Host tracing is off: only the device's kernel activity is needed
-    Reactant.Profiler.with_profiler(case.program[], profile_dir; trace_host = false)
-    reports = Reactant.Profiler.get_kernel_stats(Reactant.Profiler.find_xplane_file(profile_dir)).reports
-
-    # xprof reports a kernel once per launch shape and XLA operation; group by GPU kernel
-    # (its symbol) and the operation that launched it
-    by_kernel = Dict{Tuple{String, String}, Vector{eltype(reports)}}()
-    for report in reports
-        key = (report.name, xla_operation(report.op_name))
-        push!(get!(by_kernel, key, eltype(reports)[]), report)
+function record_breakdown!(activities, breakdowns, result, evaluations; unit = "time step")
+    try
+        profile = activities()
+        isnothing(profile) && return breakdowns
+        breakdown = kernel_breakdown(profile, evaluations)
+        config = Dict(string(key) => getproperty(result, key)
+                      for key in (:float_type, :advection, :closure, :dynamics, :microphysics,
+                                  :backend, :checkpointing, :mode, :grid_size))
+        push!(breakdowns, (; schema = KERNEL_BREAKDOWN_SCHEMA,
+                           benchmark = result.name,
+                           unit,
+                           evaluations,
+                           step_seconds = result.time_per_step_seconds,
+                           compile_seconds = (; total = result.compile_time_seconds,
+                                              tracing = result.compile_tracing_time_seconds,
+                                              mlir = result.compile_mlir_time_seconds,
+                                              xla = result.compile_xla_time_seconds),
+                           config,
+                           result.metadata,
+                           breakdown.totals,
+                           breakdown.kernels))
+        @info @sprintf("Kernel breakdown of %s: %d kernels, %.3f ms of kernels per %s",
+                       result.name, length(breakdown.kernels),
+                       1e3 * sum(values(breakdown.totals.kernel_seconds); init = 0.0), unit)
+    catch err
+        @warn "No kernel breakdown for $(result.name)" exception = (err, catch_backtrace())
     end
+    return breakdowns
+end
 
-    kernels = map(collect(by_kernel)) do ((symbol, operation), group)
-        instances = sum(r -> Int(r.occurrences), group)
-        total = sum(r -> r.total_duration_ns, group) / 1e9
-        slowest = argmax(r -> r.total_duration_ns, group)
-        fused = embedded_kernels(symbol)
-        (; name = kernel_label(fused, symbol, operation),
-         fused,
-         operation,
-         symbol_length = ncodeunits(symbol),
-         instances,
-         total_time_seconds = total,
-         mean_time_seconds = total / instances,
-         min_time_seconds = minimum(r -> r.min_duration_ns, group) / 1e9,
-         max_time_seconds = maximum(r -> r.max_duration_ns, group) / 1e9,
-         # The launch shape with the most GPU time
-         block_dim = Int.(slowest.block_dim),
-         grid_dim = Int.(slowest.grid_dim),
-         registers_per_thread = Int(slowest.registers_per_thread),
-         occupancy_percent = Float64(slowest.occupancy_pct))
-    end
-    sort!(kernels; by = k -> k.total_time_seconds, rev = true)
+"""
+    write_kernel_breakdowns(breakdowns; output_file = "kernel_breakdown.json")
 
-    # Several GPU kernels can run the same kernels (a kernel and its derivative, say), and the
-    # chart needs one name per line: number the repeats by their GPU time
-    seen = Dict{String, Int}()
-    return map(kernels) do k
-        n = seen[k.name] = get(seen, k.name, 0) + 1
-        n == 1 ? k : merge(k, (; name = "$(k.name) #$n"))
+Write `breakdowns` to `output_file`, and to the same name with a `.md` extension a Markdown
+table of their totals with the ten longest kernels of each, for the job summary.
+"""
+function write_kernel_breakdowns(breakdowns; output_file = "kernel_breakdown.json")
+    isempty(breakdowns) && return nothing
+    open(io -> JSON.json(io, breakdowns), output_file, "w")
+
+    ms(seconds) = @sprintf("%.2f", 1e3 * seconds)
+    open(replace(output_file, ".json" => ".md"), "w") do io
+        println(io, "## Kernel breakdowns\n")
+        println(io, "GPU time per time step or evaluation, from the profile. Copies count only where no kernel runs.\n")
+        println(io, "| Benchmark | Per | Measured (ms) | Traced (ms) | Kernels (ms) | Copies (ms) | Idle (ms) | Launches | Distinct kernels |")
+        println(io, "|---|---|---:|---:|---:|---:|---:|---:|---:|")
+        for b in breakdowns
+            t = b.totals
+            println(io, "| `$(b.benchmark)` | $(b.unit) | $(ms(b.step_seconds)) | $(ms(t.traced_seconds)) | ",
+                    "$(ms(sum(values(t.kernel_seconds); init = 0.0))) | $(ms(t.copy_seconds)) | $(ms(t.idle_seconds)) | ",
+                    "$(round(t.launches; digits = 1)) | $(length(b.kernels)) |")
+        end
+        for b in breakdowns
+            println(io, "\n<details><summary><code>$(b.benchmark)</code>: ten longest kernels</summary>\n")
+            println(io, "| Kernel | Type | XLA operation | ms per $(b.unit) | Launches per $(b.unit) |")
+            println(io, "|---|---|---|---:|---:|")
+            for k in first(b.kernels, 10)
+                println(io, "| `$(first(k.name, 100))` | $(k.type) | $(isempty(k.operation) ? "—" : "`$(k.operation)`") | ",
+                        "$(ms(k.seconds)) | $(round(k.launches; digits = 1)) |")
+            end
+            println(io, "\n</details>")
+        end
     end
+    @info "$(length(breakdowns)) kernel breakdowns saved to $output_file"
+    return nothing
 end

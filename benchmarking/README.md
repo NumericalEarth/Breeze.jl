@@ -119,8 +119,8 @@ allocated outside XLA. The Markdown report shows a dash when no peak was measure
 
 With `--profile_kernels`, once every case is timed and saved, each vanilla
 time-stepping case is profiled with `CUDA.@profile` in the same process, and each
-Reactant kernel AD case with Reactant's profiler, each GPU kernel labeled with the
-Breeze kernels it runs. The GPU time of each kernel is written to `kernel_profile.json`; see
+Reactant case that keeps its kernels with Reactant's profiler. Where each one's GPU
+time goes, kernel by kernel, is written to `kernel_breakdown.json`; see
 [`kernel_profiling/README.md`](kernel_profiling/README.md).
 
 ### Simulate Mode

@@ -39,7 +39,7 @@ using Oceananigans.Architectures: ReactantState
 using CUDA: CUDABackend
 using AMDGPU: ROCBackend
 
-# `--profile_kernels`: per-kernel GPU times of the vanilla and kernel-keeping Reactant cases, after every case is timed
+# Kernel breakdowns of the profiled cases (`--profile_kernels`) and Reactant tendencies
 include(joinpath(@__DIR__, "kernel_profiling", "kernel_profiling.jl"))
 using Metal: MetalBackend
 
@@ -185,8 +185,8 @@ function parse_commandline()
             help = "After every case is timed and saved, profile the GPU kernels of each vanilla " *
                    "time-stepping case (without --ad) with CUDA.@profile, and of each Reactant case " *
                    "with --kernels kernelad or noraise with Reactant's profiler, in the same process " *
-                   "so no kernel is recompiled; writes kernel_profile.json and kernel_profile.md, and " *
-                   "the kernel breakdown of each case to kernel_breakdown.json and kernel_breakdown.md " *
+                   "so no kernel is recompiled; writes their kernel breakdowns to kernel_breakdown.json " *
+                   "and kernel_breakdown.md " *
                    "(benchmark mode, --device GPU)."
             action = :store_true
 
@@ -570,7 +570,7 @@ function run_benchmarks(args; kernel_cases = [], breakdowns = [])
                                                   raise,
                                                   optimize,
                                                   profile_dir))
-                record_breakdown!(breakdowns, name, last(results), profile_dir, time_steps; unit = "evaluation")
+                record_breakdown!(() -> trace_activities(profile_dir), breakdowns, last(results), time_steps; unit = "evaluation")
             end
             continue
         end
@@ -662,16 +662,13 @@ function run_benchmarks(args; kernel_cases = [], breakdowns = [])
         push!(results, result)
 
         if profiled
-            case = (; name, float_type = FT, Δt, warmup_steps, time_steps, grid_size = (Nx, Ny, Nz),
-                    advection = adv_name, closure = cls_name, dynamics = dyn_name, microphysics = micro_name,
-                    backend = backend_label, checkpointing = args["ad"] ? checkpointing_label(checkpointing) : "")
-            case = if profile_reactant
-                # The compiled program, and a directory for its profile
-                (; case..., program, arch, profile_dir = joinpath(@__DIR__, "profiles", name))
+            # Profiled once every case is timed: the compiled program, or a rebuilt vanilla model
+            activities = if profile_reactant
+                () -> reactant_activities(program[], joinpath(@__DIR__, "profiles", name))
             else
-                (; case..., build_model)
+                () -> vanilla_activities(build_model, FT(Δt), warmup_steps, time_steps)
             end
-            push!(kernel_cases, case)
+            push!(kernel_cases, (; result, activities))
         end
     end
 
@@ -752,18 +749,12 @@ function main()
     end
 
     #####
-    ##### Kernel profiles, once every case is timed and saved
+    ##### Kernel breakdowns of the profiled cases, once every case is timed and saved
     #####
 
-    if !isempty(kernel_cases)
-        try
-            write_kernel_profiles(profile_kernels(kernel_cases; results, breakdowns))
-        catch err
-            # A profiler failure must not fail the run, whose results above are already saved
-            @error "Kernel profiling failed" exception = (err, catch_backtrace())
-        end
+    for case in kernel_cases
+        record_breakdown!(case.activities, breakdowns, case.result, case.result.time_steps)
     end
-
     write_kernel_breakdowns(breakdowns)
 
     println("Benchmarks completed at ", now(UTC), "Z")

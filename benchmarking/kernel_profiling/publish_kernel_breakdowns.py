@@ -9,7 +9,7 @@ saved to kernels/runs/<commit>/<benchmark>.json, and kernels/index.json lists ev
 of each benchmark, newest first, with its totals and compile times, so the page can
 chart a benchmark's history without loading every run.
 
-The format of a breakdown is versioned by its "schema" (see kernel_breakdown.jl); the
+The format of a breakdown is versioned by its "schema" (see kernel_profiling.jl); the
 index has a schema of its own, INDEX_SCHEMA. Adding a field changes neither.
 """
 
