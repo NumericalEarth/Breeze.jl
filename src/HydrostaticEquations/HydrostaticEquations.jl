@@ -36,7 +36,8 @@ module HydrostaticEquations
 export
     FiniteVolume,
     HydrostaticDynamics,
-    HydrostaticModel
+    HydrostaticModel,
+    SpectralTransform
 
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
@@ -74,7 +75,7 @@ using Oceananigans.Operators: Operators, Δzᶜᶜᶜ, Δrᶜᶜᶜ, ℑxyᶠᶠ
 using Oceananigans.TimeSteppers: update_state!
 using Oceananigans.TurbulenceClosures: TurbulenceClosures as OceanTurbulenceClosures
 using Oceananigans.Utils: prettysummary, launch!, configure_kernel, possibly_load_active_cells_map,
-                          KernelParameters, @apply_regionally, construct_regionally, getregion, regions
+                          KernelParameters, @apply_regionally, construct_regionally, getregion, _getregion, regions
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel,
                                fixed_pressure_state_density, fill_horizontal_velocity_halos!,
@@ -126,5 +127,7 @@ include("moist_bounded_water_advection.jl")
 include("moist_seam_water_halos.jl")
 include("moist_stage_scalar_transport.jl")
 include("implicit_stage_vertical_advection.jl")
+include("hydrostatic_formulation_interface.jl")
+include("hydrostatic_spectral_dynamics.jl")
 
 end # module

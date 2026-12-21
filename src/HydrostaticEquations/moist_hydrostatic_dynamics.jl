@@ -302,7 +302,8 @@ with_moisture(dynamics, microphysics, grid) =
                                             moist_stage_fallout(microphysics, grid)),
                         dynamics.height_coordinate,
                         dynamics.pressure_gradient_reference,
-                        dynamics.discretization)
+                        dynamics.discretization,
+                        dynamics.density_stamp)
 
 # A model with a microphysics scheme carries water, and its dynamics the diagnostics of the
 # moist column
@@ -344,6 +345,61 @@ supports_hydrostatic_dynamics(::Nothing) = true
 # which it is on a `PressureLevelGrid` only (the grid of the label coordinate holds labels)
 requires_pressure_level_grid(microphysics) = false
 
+# Whether such a scheme evaluates its rates and fall speeds at the density of the air
+# (`AtmosphereModels.microphysical_air_density`), and so may also run on the grid of a label coordinate
+# of a dynamics that allows it (`label_grid_microphysics`). Extended where the scheme is defined.
+air_density_microphysics(microphysics) = false
+
+# Whether the dynamics lets such a scheme run on the grid of its label coordinate: its stages hold the
+# sedimentation with the physical depth of `sedimentation_layer_depth`. Extended by the spectral dynamics.
+label_grid_microphysics(dynamics) = false
+
+# Whether `model` runs its microphysics through the generic interface on a grid whose Δz is not a depth,
+# which it may not
+unsupported_label_grid_microphysics(model) =
+    requires_pressure_level_grid(model.microphysics) && !has_pressure_levels(model.grid) &&
+    !(air_density_microphysics(model.microphysics) && label_grid_microphysics(model.dynamics))
+
+#####
+##### The density of the air and the depth of a layer, where the coordinate is a label
+#####
+#
+# On the grid of a label coordinate the total density of the dynamics is the mass of a layer per unit
+# area and unit label, ρ = Δp / (g Δz) with Δz the label depth. The rates and the fall speeds of a
+# scheme are evaluated at the density of the air of the equation of state, ρᵐ = p / (Rᵐ T), and the
+# condensate falls through the physical depth of the layer, Δp / (g ρᵐ) = ρ Δz / ρᵐ. On a
+# PressureLevelGrid both are those of the grid, which already holds them.
+
+@inline AtmosphereModels.microphysical_air_density(i, j, k, grid, ::MoistHydrostaticDynamics, ρ, 𝒰, constants) =
+    Thermodynamics.density(𝒰, constants)
+
+@inline AtmosphereModels.microphysical_air_density(i, j, k, grid::PressureLevelGrid, ::MoistHydrostaticDynamics, ρ, 𝒰, constants) = ρ
+
+# What the depth of a layer is computed from: the pressure, the temperature and the mass fractions of water
+function sedimentation_air_state(model)
+    water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+    return (; p = model.dynamics.pressure, T = model.temperature, qᵛ = water.qᵛ, qˡ = water.qˡ, qⁱ = water.qⁱ,
+              constants = model.thermodynamic_constants)
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the physical depth in m of layer `k` of column `(i, j)` through which condensate falls, the
+depth of the fall rate `V / Δz`: `Δzᶜᶜᶜ` of a grid whose vertical coordinate is a height or of a
+`PressureLevelGrid`, and on the grid of a label coordinate `ρ Δz / ρᵐ`, the mass of the layer per
+unit area over the density of the air at its pressure, temperature and water (`air`, from
+`sedimentation_air_state`).
+"""
+@inline sedimentation_layer_depth(i, j, k, grid, ρ, air) = physical_layer_depth_of_label(i, j, k, grid, ρ, air)
+@inline sedimentation_layer_depth(i, j, k, grid::PressureLevelGrid, ρ, air) = Δzᶜᶜᶜ(i, j, k, grid)
+
+@inline function physical_layer_depth_of_label(i, j, k, grid, ρ, air)
+    ρᵐ = physical_density(i, j, k, air.p, air.T, air.qᵛ, air.qˡ, air.qⁱ, air.constants)
+    safe_ρᵐ = ifelse(ρᵐ > 0, ρᵐ, one(ρᵐ))
+    return @inbounds ρ[i, j, k] * Δzᶜᶜᶜ(i, j, k, grid) / safe_ρᵐ
+end
+
 # The end of the time step, whatever the scheme and whoever applies its column physics: the state is
 # checked here, once, and not in each of the `update_state!`s of the step
 function AtmosphereModels.end_of_microphysics_update!(dynamics::MoistHydrostaticDynamics, model)
@@ -353,13 +409,25 @@ function AtmosphereModels.end_of_microphysics_update!(dynamics::MoistHydrostatic
 end
 
 # The two halves of the end of a time step, for a time stepper that keeps what it gives the device
-# apart from what it reads from it: the removal of the fallout is work of the device alone, and the
-# check of the state copies a number from the device, which waits for it. Nothing for dry dynamics.
+# apart from what it reads from it: the removal of the fallout and the turbulent mixing are work of the
+# device alone, and the check of the state copies a number from the device, which waits for it.
+# Nothing for dry dynamics.
 remove_time_step_fallout!(dynamics, model) = nothing
-remove_time_step_fallout!(dynamics::MoistHydrostaticDynamics, model) = remove_stage_fallout!(dynamics.moisture.fallout, model)
+
+function remove_time_step_fallout!(dynamics::MoistHydrostaticDynamics, model)
+    remove_stage_fallout!(dynamics.moisture.fallout, model)
+    step_turbulent_mixing!(model.closure_fields, model)
+    return nothing
+end
 
 validate_time_step_state(dynamics, model) = nothing
 validate_time_step_state(::MoistHydrostaticDynamics, model) = validate_time_step_state(model)
+
+# The turbulent mixing of a model whose dynamics applies its closure in the column physics
+# (`AtmosphereModels.column_physics_closure`), once per time step and last: on the state that the
+# dynamics, the microphysics and the fall of the condensate have left, after the water that fell has
+# been taken out of the column. `HydrostaticMoistTurbulence` adds the method of `MoistTurbulentMixing`.
+step_turbulent_mixing!(closure_fields, model) = nothing
 
 # The iteration that the surface precipitation flux of `model` belongs to, a `Ref` that the first
 # removal of a time step sets (`begin_surface_precipitation!`), or nothing for a model without one
@@ -424,13 +492,23 @@ function rain_fall_speed end
 # The horizontal velocities, whose kinetic energy the water carries through the ground
 horizontal_velocities(model) = (u = model.velocities.u, v = model.velocities.v)
 
-column_mass_densities(model) = (water_densities(model)..., values(model.tracers)...)
+column_mass_densities(model) = (water_densities(model)..., passive_microphysical_densities(model)..., values(model.tracers)...)
 
-# The prognostic densities of water: the moisture density and the prognostic densities of the
-# microphysics scheme, all of which are water in the supported schemes
+# The prognostic densities of water, which carry mass: the moisture density and the condensate masses
+# that the microphysics scheme declares (`AtmosphereModels.moisture_forcing_names`). They make up the
+# total water of the coordinate, of the buoyancy and of the enthalpy of a layer.
 water_densities(model) = (model.moisture_density,
                           map(name -> model.microphysical_fields[name],
-                              AtmosphereModels.prognostic_field_names(model.microphysics))...)
+                              AtmosphereModels.condensate_field_names(model.microphysics))...)
+
+# The other prognostic densities of the scheme (number, rime and volume moments, aerosol): they carry
+# no mass, and are carried per unit mass as the tracers of the model are
+function passive_microphysical_densities(model)
+    microphysics = model.microphysics
+    masses = AtmosphereModels.condensate_field_names(microphysics)
+    names = filter(name -> name ∉ masses, AtmosphereModels.prognostic_field_names(microphysics))
+    return map(name -> model.microphysical_fields[name], names)
+end
 
 @inline sum_at(i, j, k, ::Tuple{}) = 0
 @inline sum_at(i, j, k, fields::Tuple) = @inbounds first(fields)[i, j, k] + sum_at(i, j, k, Base.tail(fields))
@@ -442,10 +520,36 @@ water_densities(model) = (model.moisture_density,
 # The layer mass and the Exner functions of moist air are those of dry air at the total surface
 # pressure: what the kernels of moist air read in addition is the total pressure of the z-faces.
 @kernel function _compute_moist_layer_mass_and_exner_functions!(ρ, p, Π, Πᶠ, pᶠ, grid, A, B, pˢ, pˢᵗ, κ, g)
-    i, j = @index(Global, NTuple)
-    compute_column_moist_layer_mass_and_exner_functions!(i, j, grid, ρ, p, Π, Πᶠ, pᶠ, A, B, pˢ, pˢᵗ, κ, g)
+    i, j, k = @index(Global, NTuple)
+    compute_moist_layer_mass_and_exner_functions!(i, j, k, grid, ρ, p, Π, Πᶠ, pᶠ, A, B, pˢ, pˢᵗ, κ, g)
 end
 
+# Pointwise, over (column, level): the layer k recomputes the pressure and the Exner function of both its
+# faces, as the scan of a column did, and writes its upper face (the first layer also the lowest face)
+@inline function compute_moist_layer_mass_and_exner_functions!(i, j, k, grid, ρ, p, Π, Πᶠ, pᶠ, A, B, pˢ, pˢᵗ, κ, g)
+    @inbounds begin
+        p⁻ = interface_pressure(i, j, k, A, B, pˢ)
+        Πᶠ⁻ = (p⁻ / pˢᵗ)^κ
+        p⁺ = interface_pressure(i, j, k+1, A, B, pˢ)
+        Πᶠ⁺ = (p⁺ / pˢᵗ)^κ
+        Δp = layer_pressure_thickness(i, j, k, A, B, pˢ)
+        Πᵏ = layer_exner_function(p⁻, Πᶠ⁻, p⁺, Πᶠ⁺, Δp, κ)
+
+        ρ[i, j, k] = coordinate_layer_density(i, j, k, grid, ρ, Δp, g)
+        Π[i, j, k] = Πᵏ
+        p[i, j, k] = pˢᵗ * Πᵏ^(1 / κ)
+        pᶠ[i, j, k+1] = p⁺
+        Πᶠ[i, j, k+1] = Πᶠ⁺
+        if k == 1
+            pᶠ[i, j, 1] = p⁻
+            Πᶠ[i, j, 1] = Πᶠ⁻
+        end
+    end
+
+    return nothing
+end
+
+# The same, as a scan of the column i (for the column kernels)
 @inline function compute_column_moist_layer_mass_and_exner_functions!(i, j, grid, ρ, p, Π, Πᶠ, pᶠ, A, B, pˢ, pˢᵗ, κ, g)
     Nz = size(grid, 3)
 
@@ -496,7 +600,7 @@ function compute_moist_layer_mass_and_exner_functions!(model)
     κ = dry_air_gas_constant(constants) / constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
 
-    @apply_regionally launch!(arch, grid, :xy, _compute_moist_layer_mass_and_exner_functions!,
+    @apply_regionally launch!(arch, grid, :xyz, _compute_moist_layer_mass_and_exner_functions!,
                               dynamics.density,
                               dynamics.pressure,
                               dynamics.exner_function,
@@ -580,9 +684,11 @@ validate_new_layer_mass(model::MoistHydrostaticModel) = validate_layer_mass(mode
     return Rᵐ / Rᵈ * (ĉᵖ / cᵖᵐ + ℒq / (cᵖᵐ * safe_Πθ))
 end
 
-@kernel function _compute_density_potential_temperature!(θᵨ, grid, θ, Π, qᵛ, qˡ, qⁱ, constants)
+# Only for a state that changed in the check `generation` (`check_diagnosed_state!`), or that was not checked
+@kernel function _compute_density_potential_temperature!(changed, generation, θᵨ, grid, θ, Π, qᵛ, qˡ, qⁱ, constants)
     i, j, k = @index(Global, NTuple)
-    compute_cell_density_potential_temperature!(i, j, k, θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants)
+    state_changed(changed, generation) &&
+        compute_cell_density_potential_temperature!(i, j, k, θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants)
 end
 
 @inline function compute_cell_density_potential_temperature!(i, j, k, θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants)
@@ -629,23 +735,15 @@ end
     return nothing
 end
 
-# The diagnosis of a column of a pressure-level grid in one kernel, in the order of the separate kernels: the
-# density potential temperature, the geopotential, the density of the grid with the densities it carries, and
-# the fall speed of rain. Each reads what the others write in its own column alone, and nothing across columns.
-@kernel function _diagnose_moist_pressure_level_columns!(θᵨ, Φ, ρ, wʳ, grid, densities, θ, Π, Πᶠ, Φˢ, qᵛ, qˡ, qⁱ,
+# The geopotential of a column of a pressure-level grid and the fall speed of rain in its cells, in one kernel,
+# from θᵨ and the density that the diagnosis of the density left (`diagnose_moist_density!`), in the order of
+# the separate kernels. Each reads what the others write in its own column alone, and nothing across columns.
+@kernel function _diagnose_moist_pressure_level_columns!(Φ, wʳ, grid, θᵨ, Π, Πᶠ, Φˢ, ρ, qᵛ, qˡ, qⁱ,
                                                          microphysics, ρqʳ, p, T, constants, cᵖᵈ, g)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
-    for k in 1:Nz
-        compute_cell_density_potential_temperature!(i, j, k, θᵨ, θ, Π, qᵛ, qˡ, qⁱ, constants)
-    end
-
     compute_column_geopotential!(i, j, grid, Φ, Φˢ, θᵨ, Π, Πᶠ, cᵖᵈ)
-
-    for k in 1:Nz
-        rediagnose_cell_layer_density!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
-    end
 
     for k in 1:Nz
         compute_cell_rain_sedimentation_velocity!(i, j, k, wʳ, grid, microphysics, ρ, ρqʳ, θᵨ, Πᶠ, p, T, qᵛ, qˡ, qⁱ,
@@ -772,6 +870,53 @@ function update_adaptive_time_steps!(advection, model)
     return nothing
 end
 
+# The diagnosis of moist air on a pressure-level grid is implicit: the moisture fractions that saturation
+# adjustment starts from are those of the last diagnosis (`grid_moisture_fractions` reads the cloud
+# condensate it left), and the density is diagnosed from θᵨ of that partition. One `update_state!`
+# makes one pass, so a second pass on the same state would move the diagnostics by a rounding. The
+# state is checked once, here, before anything is diagnosed (`check_diagnosed_state!`): the kernels
+# that read the last diagnosis (the thermodynamic variables, then θᵨ and the density in
+# `compute_auxiliary_dynamics_variables!`) leave the diagnostics of a state that did not change as they
+# are, on the device; everything else is a function of the state and of these, and is computed as before.
+function AtmosphereModels.compute_auxiliary_thermodynamic_variables!(model::MoistHydrostaticModel)
+    grid = model.grid
+    check_diagnosed_state!(grid, model, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+    changed = diagnosis_flag(model.dynamics.density_stamp)
+    generation = diagnostics_check(grid, model.dynamics.density_stamp)
+
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _compute_changed_thermodynamic_variables!,
+                              changed, generation,
+                              model.temperature,
+                              AtmosphereModels.specific_prognostic_moisture(model),
+                              model.formulation,
+                              model.dynamics,
+                              grid,
+                              model.thermodynamic_constants,
+                              model.microphysics,
+                              model.microphysical_fields,
+                              model.moisture_density)
+
+    AtmosphereModels.fill_auxiliary_thermodynamic_halos!(model)
+    return nothing
+end
+
+diagnosis_flag(::Nothing) = nothing
+diagnosis_flag(stamp::DensityStamp) = stamp.changed
+
+# The check of this `update_state!`, made by `compute_auxiliary_thermodynamic_variables!`
+last_diagnosis_check(grid, stamp) = nothing
+last_diagnosis_check(::PressureLevelGrid, stamp::DensityStamp) = stamp.generation[]
+
+@kernel function _compute_changed_thermodynamic_variables!(changed, generation, temperature, specific_prognostic_moisture,
+                                                            formulation, dynamics, grid, constants, microphysics,
+                                                            microphysical_fields, moisture_density)
+    i, j, k = @index(Global, NTuple)
+    state_changed(changed, generation) &&
+        AtmosphereModels.compute_cell_thermodynamic_variables!(i, j, k, grid, temperature, specific_prognostic_moisture,
+                                                               formulation, dynamics, constants, microphysics,
+                                                               microphysical_fields, moisture_density)
+end
+
 function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistHydrostaticModel)
     grid = model.grid
     arch = grid.architecture
@@ -784,8 +929,9 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::MoistHydr
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
+    generation = last_diagnosis_check(grid, dynamics.density_stamp)
 
-    diagnose_moist_columns!(model.tendency_kernels, grid, model, water)
+    diagnose_moist_columns!(model.tendency_kernels, grid, model, water, generation)
 
     # The halos that the limiter and the tendencies read, filled together where the fields share a
     # location and boundary conditions: the potential temperatures, the geopotential and the mass
@@ -807,7 +953,7 @@ end
 
 # The diagnosis that reads a column at a time, and the vertical mass flux of continuity, which reads the
 # density across columns once its halos are filled: one kernel for each diagnostic
-function diagnose_moist_columns!(kernels, grid, model, water)
+function diagnose_moist_columns!(kernels, grid, model, water, generation)
     arch = grid.architecture
     dynamics = model.dynamics
     constants = model.thermodynamic_constants
@@ -817,15 +963,12 @@ function diagnose_moist_columns!(kernels, grid, model, water)
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
 
-    @apply_regionally launch!(arch, grid, :xyz, _compute_density_potential_temperature!,
-                              θᵨ, grid, θ, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, constants)
+    diagnose_moist_density!(grid, model, water, generation)
 
     @apply_regionally launch!(arch, grid, :xy, _compute_geopotential!,
                               dynamics.geopotential, grid, dynamics.surface_geopotential,
                               θᵨ, dynamics.exner_function, dynamics.interface_exner_function, cᵖᵈ)
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
-
-    rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
 
     @apply_regionally launch!(arch, grid, :xy, _compute_vertical_mass_flux!,
                               dynamics.vertical_mass_flux, w, grid,
@@ -841,31 +984,53 @@ function diagnose_moist_columns!(kernels, grid, model, water)
     return nothing
 end
 
-# On a pressure-level grid with fused kernels, one kernel for the diagnostics of a column
-# (`_diagnose_moist_pressure_level_columns!`). The reference geopotential reads the Exner functions alone.
-function diagnose_moist_columns!(::FusedTracerKernels, grid::PressureLevelGrid, model, water)
+# θᵨ unless the diagnostics of an unchanged state are kept, then, on a pressure-level grid, the density
+# with θᵨ, with θᵨ computed again from the new state (`rediagnose_layer_density!`), and the halos of what it
+# changed. Cell by cell, in kernels over all the cells: the thermodynamics of a changed state is not in a
+# kernel over columns, whose compilation for the GPU it would make long.
+function diagnose_moist_density!(grid, model, water, generation)
+    arch = grid.architecture
+    dynamics = model.dynamics
+    constants = model.thermodynamic_constants
+    θ = model.formulation.potential_temperature
+    θᵨ = dynamics.moisture.density_potential_temperature
+
+    @apply_regionally launch!(arch, grid, :xyz, _compute_density_potential_temperature!,
+                              diagnosis_flag(dynamics.density_stamp), diagnostics_check(grid, dynamics.density_stamp),
+                              θᵨ, grid, θ, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, constants)
+    diagnostics_done!(dynamics.density_stamp)
+
+    rediagnose_layer_density!(grid, model, θᵨ, carried_microphysical_densities(model.microphysics, model.microphysical_fields),
+                              from_potential_temperature(θᵨ, θ, dynamics.exner_function, water.qᵛ, water.qˡ, water.qⁱ, constants);
+                              generation)
+    return nothing
+end
+
+# On a pressure-level grid with fused kernels, the density as with the separate kernels
+# (`diagnose_moist_density!`), then one kernel for the geopotential and the fall speed of rain of a column
+# (`_diagnose_moist_pressure_level_columns!`), so that both give the same state. The reference geopotential
+# reads the Exner functions alone, and the vertical mass flux the density alone.
+function diagnose_moist_columns!(::FusedTracerKernels, grid::PressureLevelGrid, model, water, generation)
     arch = grid.architecture
     dynamics = model.dynamics
     constants = model.thermodynamic_constants
     u, v, w = model.velocities
-    θ = model.formulation.potential_temperature
     θᵨ = dynamics.moisture.density_potential_temperature
     cᵖᵈ = constants.dry_air.heat_capacity
     g = constants.gravitational_acceleration
-    densities = rediagnosed_densities(model, carried_microphysical_densities(model.microphysics, model.microphysical_fields))
+
+    diagnose_moist_density!(grid, model, water, generation)
 
     # A scheme without a fall speed of rain gives the kernel no scheme to evaluate it with, as the separate kernels
     rain_microphysics = isnothing(water.wʳ) ? nothing : model.microphysics
 
     @apply_regionally launch!(arch, grid, :xy, _diagnose_moist_pressure_level_columns!,
-                              θᵨ, dynamics.geopotential, dynamics.density, water.wʳ, grid, densities, θ,
-                              dynamics.exner_function, dynamics.interface_exner_function, dynamics.surface_geopotential,
+                              dynamics.geopotential, water.wʳ, grid, θᵨ, dynamics.exner_function,
+                              dynamics.interface_exner_function, dynamics.surface_geopotential, dynamics.density,
                               water.qᵛ, water.qˡ, water.qⁱ, rain_microphysics, water.ρqʳ, dynamics.pressure,
                               model.temperature, constants, cᵖᵈ, g)
 
     compute_reference_geopotential!(dynamics.pressure_gradient_reference, grid, dynamics, cᵖᵈ)
-
-    fill_scalar_halos!(grid, (dynamics.density, densities...))
 
     @apply_regionally launch!(arch, grid, :xy, _compute_vertical_mass_flux!,
                               dynamics.vertical_mass_flux, w, grid,
@@ -909,13 +1074,17 @@ end
 
 # An energy source Q changes ρθ at Q / (ĉᵖ Π): the enthalpy of a layer is ρ ĉᵖ Π θ per unit of the
 # coordinate, with ĉᵖ = qᵈ cᵖᵈ + qᵗ cᵖᵛ = cᵖᵈ + qᵗ (cᵖᵛ - cᵖᵈ) and qᵗ the mass fraction of all water.
+# The radiative flux divergence of the model's radiation is one, as in dry air
+# (`hydrostatic_potential_temperature_tendency`).
 # The expansion work is added by `compute_dynamics_tendency!`, once the tendency of the surface
 # pressure that it needs is known.
 @inline function moist_hydrostatic_potential_temperature_tendency(i, j, k, grid, advection, ρ, velocities, ρw, θ, Π, Πᶠ,
                                                                   cᵖᵈ, cᵖᵛ, ρqˣ, hyperdiffusion, ρθ_forcing,
-                                                                  ρE_forcing, clock, model_fields)
+                                                                  ρE_forcing, radiation_flux_divergence_field,
+                                                                  clock, model_fields)
 
-    Q = ρE_forcing(i, j, k, grid, clock, model_fields)
+    Q = ρE_forcing(i, j, k, grid, clock, model_fields) +
+        radiation_flux_divergence(i, j, k, grid, radiation_flux_divergence_field)
     qᵗ = @inbounds sum_at(i, j, k, ρqˣ) / ρ[i, j, k]
     ĉᵖ = cᵖᵈ + qᵗ * (cᵖᵛ - cᵖᵈ)
 
@@ -950,6 +1119,7 @@ function AtmosphereModels.compute_thermodynamic_tendency!(model::MoistHydrostati
                dynamics.hyperdiffusion,
                model.forcing.ρθ,
                model.forcing.ρE,
+               radiation_flux_divergence(model.radiation),
                model.clock,
                Oceananigans.fields(model))
 
@@ -1142,12 +1312,20 @@ end
 # takes it. What is negative does not fall. Before the first time step Δtᵉ is not known and is
 # zero, which makes the flux the explicit one, r W.
 #
-# (Historical summary of the one-kernel sweep, now `sediment_cell!` and `sediment_tendencies!`.) It adds the tendencies to `G` and returns the fluxes of the condensates through the lower face (the
-# inflows of the cell below), the sums over the condensates of the fluxes through the lower and
-# upper faces, (F⁻, F⁺), of the enthalpy that those carry at the temperature of the cell they
-# leave, (𝒬⁻, 𝒬⁺), and the largest Courant number.
+# With `inflow_fall_speed` the cell falls at the mean of its own speed and of the speed of what enters
+# it in this sweep (`speeds`, from the cell above), weighted by their masses (`mixed_fall_speed`):
+# otherwise at its own speed, which is zero in a cell that holds nothing, where everything that
+# enters then stops.
 @inline no_inflows(grid, ::Tuple{}) = ()
 @inline no_inflows(grid, condensates::Tuple) = (zero(grid), no_inflows(grid, Base.tail(condensates))...)
+
+# The fall speed of a cell that holds the mass `W`, which falls at `V`, and takes in the mass `M⁺`,
+# which fell at `V⁺` through the cell above: a mean, so that it is a continuous function of the state
+# where the cell holds nothing (its limit is `V⁺`), and mass at the level of rounding decides nothing
+@inline function mixed_fall_speed(W, V, M⁺, V⁺)
+    M = W + M⁺
+    return ifelse(M > 0, (W * V + M⁺ * V⁺) / ifelse(M > 0, M, one(M)), V)
+end
 
 # The sweep is split in two kernels. The fall of each condensate couples the layers of a column through the
 # flux alone, F⁻ = r (W + Δtᵉ F⁺) / (1 + r Δtᵉ): `_sediment_columns!` sweeps it down the column with nothing else in the
@@ -1155,40 +1333,50 @@ end
 # ground), and `_add_sedimentation_tendencies!` does the rest in every cell at once, with the flux through the upper
 # face that of the cell above. Both are `@inline` recursions over the condensates, whose number is in the type.
 
-# The flux of every condensate through the lower face of cell `k`, from the `inflows` through its upper face. Writes
-# it to `fluxes`, and returns the outflows (the inflows of the cell below), the largest Courant number and the ice flux.
-@inline sediment_cell!(i, j, k, ::Tuple{}, ::Tuple{}, ::Tuple{}, Δz, Δtᵉ) = ((), zero(Δz), zero(Δz))
+# The flux of every condensate through the lower face of cell `k`, from the `inflows` through its upper face, which
+# fell at `speeds`. Writes it to `fluxes`, and returns the outflows (the inflows of the cell below), the speeds they
+# fell at, the largest Courant number and the ice flux. `Δz` is the depth of the cell in the grid's coordinate, which
+# W is per unit of, and `Δzᵐ` its physical depth, through which the condensate falls (`sedimentation_layer_depth`).
+@inline sediment_cell!(i, j, k, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, Δz, Δzᵐ, Δtᵉ, inflow_fall_speed) =
+    ((), (), zero(Δz), zero(Δz))
 
-@inline function sediment_cell!(i, j, k, fluxes::Tuple, condensates::Tuple, inflows::Tuple, Δz, Δtᵉ)
+@inline function sediment_cell!(i, j, k, fluxes::Tuple, condensates::Tuple, inflows::Tuple, speeds::Tuple, Δz, Δzᵐ, Δtᵉ,
+                                inflow_fall_speed)
     condensate = first(condensates)
     F⁺ = first(inflows)
 
     @inbounds begin
-        rate = max(0, - condensate.velocity[i, j, k]) / Δz
+        V = max(0, - condensate.velocity[i, j, k])
         W = max(0, condensate.density[i, j, k]) * Δz
     end
 
+    V = ifelse(inflow_fall_speed, mixed_fall_speed(W, V, Δtᵉ * F⁺, first(speeds)), V)
+    rate = V / Δzᵐ
     courant = rate * Δtᵉ
     W⁺, _ = AtmosphereModels.implicit_upwind_fall(W, Δtᵉ * F⁺, courant)
     F⁻ = rate * W⁺
     @inbounds first(fluxes)[i, j, k] = F⁻
 
-    outflows, largest, ice = sediment_cell!(i, j, k, Base.tail(fluxes), Base.tail(condensates), Base.tail(inflows), Δz, Δtᵉ)
-    return ((F⁻, outflows...), max(largest, courant), ice + (1 - condensate.liquid_fraction) * F⁻)
+    outflows, fallen, largest, ice = sediment_cell!(i, j, k, Base.tail(fluxes), Base.tail(condensates), Base.tail(inflows),
+                                                    Base.tail(speeds), Δz, Δzᵐ, Δtᵉ, inflow_fall_speed)
+    return ((F⁻, outflows...), (V, fallen...), max(largest, courant), ice + (1 - condensate.liquid_fraction) * F⁻)
 end
 
-@kernel function _sediment_columns!(fluxes, fallout, ledger, grid, condensates, Δtᵉ, weight, stage)
+@kernel function _sediment_columns!(fluxes, fallout, ledger, grid, condensates, ρ, Δtᵉ, weight, stage, inflow_fall_speed, air)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
     @inbounds begin
         largest = zero(grid)
         inflows = no_inflows(grid, condensates)  # nothing falls through the model top
+        speeds = no_inflows(grid, condensates)
         frozen⁻ = zero(grid)                     # the ice through the lower face, at the end of the ground
 
         for k in Nz:-1:1
             Δz = Δzᶜᶜᶜ(i, j, k, grid)
-            inflows, courant, frozen⁻ = sediment_cell!(i, j, k, fluxes, condensates, inflows, Δz, Δtᵉ)
+            Δzᵐ = sedimentation_layer_depth(i, j, k, grid, ρ, air)
+            inflows, speeds, courant, frozen⁻ = sediment_cell!(i, j, k, fluxes, condensates, inflows, speeds, Δz, Δzᵐ, Δtᵉ,
+                                                               inflow_fall_speed)
             largest = max(largest, courant)
         end
 
@@ -1280,29 +1468,34 @@ Add the sedimentation of the condensate of `model`, an `AtmosphereModel` with mo
 the potential temperature density. Nothing when nothing sediments.
 """
 function add_sedimentation_tendencies!(model)
-    sedimentation = model.sedimentation
-    isempty(sedimentation) && return nothing
-
-    grid = model.grid
-    dynamics = model.dynamics
-    timestepper = model.timestepper
-    Gⁿ = timestepper.Gⁿ
-    G = map(name -> Gⁿ[name], keys(sedimentation))
+    isempty(model.sedimentation) && return nothing
 
     # The stage whose tendencies these are, and its weight in the state at the end of the step
+    timestepper = model.timestepper
     weights = stage_tendency_weights(timestepper)
     stage = model.clock.stage
-    weight = convert(eltype(grid), weights[stage])
+    weight = convert(eltype(model.grid), weights[stage])
     per_volume = substepped_potential_temperature(timestepper)
     to_layer_mass = per_volume && stage == length(weights)
 
+    launch_sedimentation!(model, sedimentation_euler_step(model), weight, stage, per_volume, to_layer_mass, false)
+
+    return nothing
+end
+
+function launch_sedimentation!(model, Δtᵉ, weight, stage, per_volume, to_layer_mass, inflow_fall_speed)
+    grid = model.grid
+    dynamics = model.dynamics
+    sedimentation = model.sedimentation
+    Gⁿ = model.timestepper.Gⁿ
+    G = map(name -> Gⁿ[name], keys(sedimentation))
     fallout = dynamics.moisture.fallout
     condensates = values(sedimentation)
-    Δtᵉ = sedimentation_euler_step(model)
     fluxes = ntuple(n -> fallout.condensate_fluxes[n], length(condensates))
 
     launch!(grid.architecture, grid, :xy, _sediment_columns!,
-            fluxes, fallout, dynamics.moisture.ledger, grid, condensates, Δtᵉ, weight, stage)
+            fluxes, fallout, dynamics.moisture.ledger, grid, condensates, dynamics.density, Δtᵉ, weight, stage,
+            inflow_fall_speed, sedimentation_air_state(model))
 
     launch!(grid.architecture, grid, :xyz, _add_sedimentation_tendencies!,
             Gⁿ.ρθ, G, fluxes, fallout, grid, condensates, dynamics.density,
@@ -1312,11 +1505,111 @@ function add_sedimentation_tendencies!(model)
     return nothing
 end
 
+# The fall of a prognostic density of the scheme that is not a mass of water (a number, rime or volume
+# moment), with the velocity that the scheme declares for it: the implicit donor-cell fall of
+# `sediment_cell!`. It moves no mass of the coordinate and no enthalpy.
+@kernel function _add_passive_sedimentation_tendency!(G, grid, ρc, w, Δtᵉ, inflow_fall_speed, ρ, air)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    @inbounds begin
+        F⁺ = zero(grid)  # nothing falls through the model top
+        V⁺ = zero(grid)
+        for k in Nz:-1:1
+            Δz = Δzᶜᶜᶜ(i, j, k, grid)
+            V = max(0, - w[i, j, k])
+            W = max(0, ρc[i, j, k]) * Δz
+            V = ifelse(inflow_fall_speed, mixed_fall_speed(W, V, Δtᵉ * F⁺, V⁺), V)
+            rate = V / sedimentation_layer_depth(i, j, k, grid, ρ, air)
+            W⁺, _ = AtmosphereModels.implicit_upwind_fall(W, Δtᵉ * F⁺, rate * Δtᵉ)
+            F⁻ = rate * W⁺
+            G[i, j, k] += (F⁺ - F⁻) / Δz
+            F⁺ = F⁻
+            V⁺ = V
+        end
+    end
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Add the sedimentation of the prognostic densities of the microphysics of `model` that are not masses
+of water (number, rime and volume moments) to their tendencies, each with the velocity that the scheme
+declares for it (`AtmosphereModels.sedimentation_velocity`). One density at a time: the kernel takes
+one field whatever the number of moments. Nothing for a scheme without such moments.
+"""
+function add_passive_sedimentation_tendencies!(model, Δtᵉ = sedimentation_euler_step(model), inflow_fall_speed = false)
+    grid = model.grid
+    μ = model.microphysical_fields
+    Gⁿ = model.timestepper.Gⁿ
+
+    for name in passive_sedimentation_names(model)
+        w = AtmosphereModels.sedimentation_velocity(model.microphysics, μ, Val(name))
+        launch!(grid.architecture, grid, :xy, _add_passive_sedimentation_tendency!, Gⁿ[name], grid, μ[name], w, Δtᵉ,
+                inflow_fall_speed, model.dynamics.density, sedimentation_air_state(model))
+    end
+
+    return nothing
+end
+
+# The prognostic densities of the microphysics that fall and are not masses of water
+function passive_sedimentation_names(model)
+    microphysics = model.microphysics
+    μ = model.microphysical_fields
+    masses = AtmosphereModels.condensate_field_names(microphysics)
+    return filter(AtmosphereModels.prognostic_field_names(microphysics)) do name
+        name ∉ masses && !isnothing(AtmosphereModels.sedimentation_velocity(microphysics, μ, Val(name)))
+    end
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Let the condensate of `model` (and the other moments of its microphysics that fall) fall over the
+time step `Δt` in one implicit sweep from the state of the model, which must have been diagnosed, and
+book what fell as the fallout of the time step: `remove_stage_fallout!` then takes its mass out of the
+column and makes the enthalpy of every layer exact. For a time stepper whose stages do not hold
+the fall. Each layer falls at the speed of what it holds and of what enters it
+(`mixed_fall_speed`), so the condensate crosses the layers that hold none. The tendencies of the model
+are used as work space: they must be built again before a stage reads them, which the `update_state!`
+that ends `remove_stage_fallout!` does. Nothing when nothing sediments.
+"""
+function sediment_over_time_step!(model, Δt)
+    isempty(model.sedimentation) && return nothing
+    (isfinite(Δt) && Δt > 0) || return nothing
+
+    FT = eltype(model.grid)
+    Δt = convert(FT, Δt)
+    fallout = model.dynamics.moisture.fallout
+    Gⁿ = model.timestepper.Gⁿ
+    prognostic = prognostic_fields(model)
+    names = (:ρθ, keys(model.sedimentation)..., passive_sedimentation_names(model)...)
+
+    for name in names
+        fill!(parent(Gⁿ[name]), 0)
+    end
+
+    for register in (fallout.water_flux, fallout.enthalpy_flux, fallout.potential_temperature_increment,
+                     fallout.frozen_surface_water_flux)
+        fill!(parent(register), 0)
+    end
+
+    # The whole step is one stage, which adds to the registers of the step with the weight one
+    launch_sedimentation!(model, Δt, one(FT), 3, false, false, true)
+    add_passive_sedimentation_tendencies!(model, Δt, true)
+
+    for name in names
+        parent(prognostic[name]) .+= Δt .* parent(Gⁿ[name])
+    end
+
+    return nothing
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Add the tendencies of `microphysics` to those of the stage of `model` that is being built: the
-sedimentation of its condensate, then its sources (`compute_microphysical_tendencies!`), whose
+sedimentation of its condensate and of its other moments, then its sources (`compute_microphysical_tendencies!`), whose
 sink budgets read every other tendency of the stage, the sedimentation included. Nothing for a
 scheme that does not run through the generic interface (see `requires_pressure_level_grid`),
 which acts in its own column physics once per time step.
@@ -1324,6 +1617,7 @@ which acts in its own column physics once per time step.
 function add_stage_microphysical_tendencies!(microphysics, model)
     requires_pressure_level_grid(microphysics) || return nothing
     add_sedimentation_tendencies!(model)
+    add_passive_sedimentation_tendencies!(model)
     AtmosphereModels.compute_microphysical_tendencies!(microphysics, model)
     return nothing
 end
@@ -2138,7 +2432,7 @@ AtmosphereModels.dynamics_restart_state(dynamics::MoistHydrostaticDynamics) =
 
 moist_restart_state(grid, dynamics) = Oceananigans.prognostic_state(dynamics.moisture.ledger)
 moist_restart_state(::PressureLevelGrid, dynamics) = (ledger = Oceananigans.prognostic_state(dynamics.moisture.ledger),
-                                                      density = coordinate_restart_state(dynamics.density))
+                                                      coordinate = coordinate_restart_state(dynamics))
 
 function AtmosphereModels.restore_dynamics_restart_state!(dynamics::MoistHydrostaticDynamics, from::NamedTuple)
     restore_moist_restart_state!(dynamics.density.grid, dynamics, from)
@@ -2149,9 +2443,35 @@ restore_moist_restart_state!(grid, dynamics, from) = restore_ledger!(dynamics.mo
 
 function restore_moist_restart_state!(::PressureLevelGrid, dynamics, from)
     restore_ledger!(dynamics.moisture.ledger, from.ledger)
-    restore_coordinate_state!(dynamics.density, from.density)
+    restore_coordinate_state!(dynamics, from.coordinate)
     return nothing
 end
+
+# On a pressure-level grid the diagnostics of a state that did not change are not computed again
+# (`compute_auxiliary_thermodynamic_variables!`), and a restored state whose stamp is that of the state
+# saved did not change: a restart carries the diagnostics that those kernels would have left, so that
+# the `update_state!` after it leaves the model as the one that was saved.
+AtmosphereModels.checkpointed_diagnostics(model::MoistHydrostaticModel) = moist_checkpointed_diagnostics(model.grid, model)
+moist_checkpointed_diagnostics(grid, model) = nothing
+moist_checkpointed_diagnostics(::PressureLevelGrid, model) = Oceananigans.prognostic_state(moist_diagnosed_fields(model))
+
+function AtmosphereModels.restore_checkpointed_diagnostics!(model::MoistHydrostaticModel, from::NamedTuple)
+    Oceananigans.restore_prognostic_state!(moist_diagnosed_fields(model), from)
+    confirm_restored_diagnostics!(model.dynamics.density_stamp)
+    return nothing
+end
+
+AtmosphereModels.restore_checkpointed_diagnostics!(::MoistHydrostaticModel, ::Nothing) = nothing
+
+# What the kernels that are skipped for an unchanged state write: the thermodynamic variables and the
+# diagnostic fields of the microphysics, and the density potential temperature
+moist_diagnosed_fields(model) = (temperature = model.temperature,
+                                 specific_moisture = AtmosphereModels.specific_prognostic_moisture(model),
+                                 formulation = only_fields(Oceananigans.fields(model.formulation)),
+                                 microphysical_fields = only_fields(model.microphysical_fields),
+                                 density_potential_temperature = model.dynamics.moisture.density_potential_temperature)
+
+only_fields(fields::NamedTuple) = (; (name => field for (name, field) in pairs(fields) if field isa Field)...)
 
 """
     WarmRainColumnPhysics(; substeps=1)
@@ -2266,6 +2586,7 @@ function Fields.set!(model::MoistHydrostaticModel; pˢ=nothing, kw...)
                             "variables are the velocities u and v."))
 
     isnothing(pˢ) || set!(model.dynamics.surface_pressure, pˢ)
+    isnothing(pˢ) || project_surface_pressure!(model.dynamics.discretization, model.dynamics)
     diagnose_layer_mass_of_new_state!(model)
     invoke(set!, Tuple{AtmosphereModel}, model; kw...)
     validate_moist_hydrostatic_state(model)

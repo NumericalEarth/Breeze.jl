@@ -1007,6 +1007,32 @@ end
     @test MoistTurbulentMixing(model) isa MoistTurbulentMixing
 end
 
+@testset "The dissipation sees the shear of the wind" begin
+    model, column, _ = turbulent_column("dry_subsidence")
+    mixing = diagnose_closure_fields(model)
+    g = model.thermodynamic_constants.gravitational_acceleration
+    Φ = model.dynamics.geopotential
+    u, v, _ = model.velocities
+    S² = mixing.closure_fields.S²
+    Nz = size(model.grid, 3)
+
+    # The shear of the resolved wind across the faces between the layers, in the heights of the column
+    for k in 2:Nz
+        Δh = (Φ[1, 1, k] - Φ[1, 1, k-1]) / g
+        expected = ((u[1, 1, k] - u[1, 1, k-1])^2 + (v[1, 1, k] - v[1, 1, k-1])^2) / Δh^2
+        @test expected > 0
+        @test S²[1, 1, k] ≈ expected rtol=1e-6
+    end
+
+    # The same column at rest has the same stratification and another sink rate
+    sink_rate = column_values(mixing.closure_fields.Lᵉ)
+    foreach(velocity -> fill!(parent(velocity), 0), (u, v))
+    update_state!(model; compute_tendencies=false)
+    at_rest = diagnose_closure_fields(model)
+    @test all(iszero, column_values(at_rest.closure_fields.S²))
+    @test column_values(at_rest.closure_fields.Lᵉ) != sink_rate
+end
+
 @testset "Mass of precipitated water on a Yin-Yang grid: every column, with the kinetic energy" begin
     # The smallest panels whose overlap and halo stay off the poles, as in the Yin-Yang mixing test
     Nx, Ny = 48, 16

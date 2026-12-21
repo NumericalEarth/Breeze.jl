@@ -51,6 +51,7 @@ using Breeze.HydrostaticEquations: HydrostaticEquations, HydrostaticDynamics, Mo
                                    interface_potential_temperature, height_between_layers, physical_layer_depth,
                                    layer_mass_per_area, diffuse_column!, face_conductance, _diffuse_velocity!,
                                    change_column_surface_pressure!, column_mass_densities,
+                                   carry_with_relabelled_dry_air!,
                                    from_x_faces, from_y_faces, specific_kinetic_energy, surface_pressure_kinetic_energy
 using Breeze.Thermodynamics: dry_air_gas_constant, absolute_zero_latent_heat
 using Breeze.TurbulenceClosures: TKEBasedTurbulenceClosure, TKE_NAME, buoyancy_productionᶜᶜᶠ,
@@ -466,6 +467,11 @@ function MoistTurbulentMixing(model::MoistHydrostaticModel;
     return column_mixing(model.grid, model.clock, model.microphysics, closure, surface_exchange)
 end
 
+# The mixing of a model that is being built (`AtmosphereModels.column_physics_closure`), which gives
+# the closure its tracer
+MoistTurbulentMixing(grid::AbstractGrid, clock, closure; surface_exchange = nothing) =
+    column_mixing(grid, clock, nothing, closure, surface_exchange)
+
 # The mixing of the columns of `grid`, for `MoistTurbulentMixing` and for the closure of a model
 # (`ColumnClosureFields`)
 function column_mixing(grid, clock, microphysics, closure, surface_exchange)
@@ -498,6 +504,7 @@ function column_mixing(grid, clock, microphysics, closure, surface_exchange)
                x_velocity = XFaceField(grid),
                y_velocity = YFaceField(grid),
                vapor_exchange = Field{Center, Center, Nothing}(grid),
+               dry_air_flux = ZFaceField(grid),
                conductances = (scalar = ZFaceField(grid), momentum = ZFaceField(grid), energy = ZFaceField(grid)))
 
     return MoistTurbulentMixing(closure, closure_fields, height_fields(grid), surface_flux_fields(grid),
@@ -505,6 +512,24 @@ function column_mixing(grid, clock, microphysics, closure, surface_exchange)
 end
 
 @regional MoistTurbulentMixing
+
+# The mixing as the closure fields of a model (`AtmosphereModels.column_physics_closure`): the model
+# then has no closure of its own, so no kernel of its tendencies reads these, and none receives them
+Adapt.adapt_structure(to, ::MoistTurbulentMixing) = nothing
+
+# Its fields are computed, and their halos filled, in its own step
+Oceananigans.BoundaryConditions.fill_halo_regions!(::MoistTurbulentMixing, args...; kwargs...) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Apply the turbulent mixing that `model` carries as its closure fields over the time step it has just
+taken (see [`moist_turbulent_mixing_step!`](@ref)), and leave the tendencies of the mixed state for
+the next step. Nothing for a model without one. Called at the end of the time step of moist
+`HydrostaticDynamics`, after the water that fell has left the column.
+"""
+HydrostaticEquations.step_turbulent_mixing!(mixing::MoistTurbulentMixing, model) =
+    moist_turbulent_mixing_step!(mixing, model, model.clock.last_Δt)
 
 # TODO: the step ends with `update_state!(model; compute_tendencies=true)`, whose tendency kernels
 # use the advection schemes of the model. A model on a `Float32` grid built without explicit schemes
@@ -679,7 +704,7 @@ end
 # then hold, which differs from that of the coordinate by the vapor of the lowest layer until the
 # surface pressure takes it up (`launch_energy_mixing!`), and `ρqᵗ` the density of all water
 # before the step.
-@kernel function _mix_water!(ρqᵉ, r, γ, ρᵗ⁺, ρqᵗ, exchanged, ledger, grid, ρ, C, Jᵛ, ρqˣ, Δt)
+@kernel function _mix_water!(ρqᵉ, r, γ, ρᵗ⁺, ρqᵗ, exchanged, ledger, Fᵈ, grid, ρ, C, Jᵛ, ρqˣ, Δt)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
@@ -704,14 +729,139 @@ end
     end
 
     @inbounds ρᵗ⁺[i, j, 1] = ρ[i, j, 1] * (1 + exchanged[i, j, 1] / layer_mass_per_area(i, j, 1, grid, ρ))
+
+    # The mass of a layer is that of the coordinate and the water that falls is not mixed: the water
+    # through a z-face is replaced by as much dry air the other way, C δr upward (`_mix_tracer_with_dry_air!`)
+    @inbounds begin
+        Fᵈ[i, j, 1] = zero(grid)
+        for k in 2:Nz
+            Fᵈ[i, j, k] = C[i, j, k] * (r[i, j, k] - r[i, j, k-1])
+        end
+        Fᵈ[i, j, Nz+1] = zero(grid)
+    end
 end
+
+#####
+##### What the dry air holds
+#####
+
+# The tracers of the model other than the turbulent kinetic energy, which has its own equation
+mixed_tracers(model) = mixed_tracers(model.tracers)
+mixed_tracers(tracers::NamedTuple) = Tuple(tracers[name] for name in keys(tracers) if name !== TKE_NAME)
+
+# One backward Euler step of a tracer, a density ρc that the air holds per unit of DRY air,
+# χ = ρc / ρᵈ with ρᵈ = ρ - Σ ρqˣ (the invariant of the transport and of the fall of the water). The
+# turbulence carries it down the gradient of its mass fraction c = χ d, with d the mass fraction of
+# the dry air and the conductance C of the water: the flux through a z-face, upward, is
+#
+#   - C δ(χ d) = Fᵈ χ - C d δχ ,    Fᵈ = - C δd = C δr ,
+#
+# the tracer of the dry air Fᵈ that takes the place of the mixed water (`_mix_water!`), taken from the
+# layer that this dry air leaves, and a diffusion of χ. With mᵈ and mᵈ⁺ = mᵈ + Δt (Fᵈ⁻ - Fᵈ⁺) the dry
+# air of a layer per unit area before and after the water was mixed, row `k` reads
+#
+#   mᵈ⁺ χ⁺[k] = mᵈ χ[k] + Δt { [Fᵈ⁻]⁺ χ⁺[k-1] - [Fᵈ⁻]⁻ χ⁺[k] - [Fᵈ⁺]⁺ χ⁺[k] + [Fᵈ⁺]⁻ χ⁺[k+1]
+#                              + D⁻ (χ⁺[k-1] - χ⁺[k]) + D⁺ (χ⁺[k+1] - χ⁺[k]) } ,    D = C d ,
+#
+# with [F]⁺ = max(F, 0), [F]⁻ = max(-F, 0), and ⁻, ⁺ the lower and upper face of the layer. The
+# off-diagonal entries are not positive and every row sums to mᵈ: χ⁺ is a convex combination of χ,
+# so a tracer that is uniform per unit of dry air stays uniform, and none leaves the bounds of its
+# column, for any time step. The sum of the rows is Σ mᵈ⁺ χ⁺ = Σ mᵈ χ: the mass of the tracer is kept.
+#
+# The system is solved for the change of the ratio: with A its matrix, A δχ = mᵈ χ - A χ, and since the
+# rows of A sum to mᵈ the right-hand side of row `k` is a sum of differences of χ between neighbours,
+#
+#   lower (χ[k] - χ[k-1]) + upper (χ[k] - χ[k+1]) ,
+#
+# which vanishes to the last bit where χ is uniform: a uniform tracer is then returned as it came. Solved
+# for χ⁺ itself, the Thomas algorithm returns a uniform ratio with its rounding amplified by the diffusion
+# number of the faces (1e-13 in a step where Kᶜ is 1e4 m² s⁻¹).
+# Without water, or where the water is uniform, this is the diffusion of the mass fraction.
+#
+# `ρqᵗ` is the density of all water before the mixing and `ρqˣ` the water after it; `ρᵗ⁺` the density
+# of the mass that the layers then hold (with the vapor of the ground in the lowest).
+@kernel function _mix_tracer_with_dry_air!(ρc, χ, γ, grid, ρ, ρᵗ⁺, ρqᵗ, ρqˣ, C, Fᵈ, Δt)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+
+    @inbounds begin
+        for k in 1:Nz
+            χ[i, j, k] = ρc[i, j, k] / (ρ[i, j, k] - ρqᵗ[i, j, k])
+        end
+
+        # The system is solved for the change δχ = χ⁺ - χ, which the tracer density holds until the end
+        δχ = ρc
+
+        F⁺ = Fᵈ[i, j, 2]
+        D⁺ = C[i, j, 2] * (dry_air_fraction(i, j, 1, ρ, ρqᵗ) + dry_air_fraction(i, j, 2, ρ, ρqᵗ)) / 2
+        mᵈ = layer_mass_per_area(i, j, 1, grid, ρ) * dry_air_fraction(i, j, 1, ρ, ρqᵗ)
+
+        β = mᵈ - Δt * F⁺ + Δt * (D⁺ + max(F⁺, 0))
+        upper = - Δt * (D⁺ + max(-F⁺, 0))
+        δχ[i, j, 1] = upper * (χ[i, j, 1] - χ[i, j, 2]) / β
+
+        for k in 2:Nz
+            F⁻ = F⁺
+            D⁻ = D⁺
+            m = min(k + 1, Nz)
+            F⁺ = Fᵈ[i, j, k+1]
+            D⁺ = C[i, j, k+1] * (dry_air_fraction(i, j, k, ρ, ρqᵗ) + dry_air_fraction(i, j, m, ρ, ρqᵗ)) / 2
+            mᵈ = layer_mass_per_area(i, j, k, grid, ρ) * dry_air_fraction(i, j, k, ρ, ρqᵗ)
+
+            lower = - Δt * (D⁻ + max(F⁻, 0))
+            diagonal = mᵈ + Δt * (F⁻ - F⁺) + Δt * (D⁻ + max(-F⁻, 0)) + Δt * (D⁺ + max(F⁺, 0))
+
+            γ[i, j, k] = upper / β
+            β = diagonal - lower * γ[i, j, k]
+            upper = - Δt * (D⁺ + max(-F⁺, 0))
+            residual = lower * (χ[i, j, k] - χ[i, j, k-1]) + upper * (χ[i, j, k] - χ[i, j, m])
+            δχ[i, j, k] = (residual - lower * δχ[i, j, k-1]) / β
+        end
+
+        for k in Nz-1:-1:1
+            δχ[i, j, k] -= γ[i, j, k+1] * δχ[i, j, k+1]
+        end
+
+        for k in 1:Nz
+            ρc[i, j, k] = (χ[i, j, k] + δχ[i, j, k]) * (ρᵗ⁺[i, j, k] - sum_at(i, j, k, ρqˣ))
+        end
+    end
+end
+
+# Mass of the dry air of a layer per unit total mass, from the density `ρqᵗ` of all its water
+@inline dry_air_fraction(i, j, k, ρ, ρqᵗ) = @inbounds 1 - ρqᵗ[i, j, k] / ρ[i, j, k]
+
+function launch_tracer_mixing!(mixing, model, Δt)
+    grid = model.grid
+    scratch = mixing.scratch
+
+    for ρc in mixed_tracers(model)
+        launch!(grid.architecture, grid, :xy, _mix_tracer_with_dry_air!,
+                ρc, scratch.potential_temperature, scratch.eliminated_diagonal, grid, model.dynamics.density,
+                scratch.total_density, scratch.initial_water_density, water_densities(model),
+                scratch.conductances.scalar, scratch.dry_air_flux, Δt)
+    end
+
+    return nothing
+end
+
+# The vapor of the ground as the water through the z-faces of a column, for
+# `carry_with_relabelled_dry_air!`: its weight per unit area through the ground, upward, and nothing
+# through the faces above
+struct GroundVapor{V}
+    exchanged :: V   # kg m⁻², into the air
+end
+
+Base.@propagate_inbounds Base.getindex(vapor::GroundVapor, i, j, k) =
+    ifelse(k == 1, - vapor.exchanged[i, j, 1], zero(eltype(vapor.exchanged)))
 
 function launch_water_mixing!(mixing, model, Δt)
     grid = model.grid
     scratch = mixing.scratch
     launch!(grid.architecture, grid, :xy, _mix_water!,
             model.moisture_density, scratch.mixing_ratio, scratch.eliminated_diagonal, scratch.total_density,
-            scratch.initial_water_density, scratch.vapor_exchange, mixing.ledger, grid, model.dynamics.density, scratch.conductances.scalar,
+            scratch.initial_water_density, scratch.vapor_exchange, mixing.ledger, scratch.dry_air_flux, grid,
+            model.dynamics.density, scratch.conductances.scalar,
             mixing.surface_fluxes.vapor_flux, water_densities(model), Δt)
     return nothing
 end
@@ -1082,7 +1232,7 @@ end
 # by δm 𝒦ⁿ₁ + δm (Σ ΔB 𝒦⁺ - 𝒦⁺₁). Both terms cross the ground with the vapor, and the ledger of
 # the surface energy books them, so that no energy is taken from the enthalpy for them.
 @kernel function _express_enthalpy_as_potential_temperature!(ρθ, column_enthalpy, surface_energy, vapor_kinetic_energy,
-                                                             grid, θ̃, ρqᵗ, scaled, ρqˣ, vapor_exchange, 𝒦ⁿ, u, v,
+                                                             grid, θ̃, ρqᵗ, scaled, ρqˣ, mixed, vapor_exchange, 𝒦ⁿ, u, v,
                                                              dynamics, constants, κ, g)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
@@ -1104,6 +1254,12 @@ end
         surface_energy[i, j, 1] += kinetic
         vapor_kinetic_energy[i, j, 1] += kinetic
     end
+
+    # The surface pressure takes up the vapor of the ground, and every layer its share of it: the dry
+    # air that the lowest layer gives to those above carries the tracers it holds (not the turbulent
+    # kinetic energy, whose budget above keeps it in its layer)
+    carry_with_relabelled_dry_air!(i, j, grid, mixed, ρ, ρqˣ, dynamics.surface_pressure_coefficient,
+                                   GroundVapor(vapor_exchange), g, g)
 
     change_column_surface_pressure!(i, j, grid, δpˢ, ρθ, column_enthalpy, scaled, ρqˣ, dynamics, constants, κ, g)
 end
@@ -1171,6 +1327,10 @@ function launch_enthalpy_solve!(mixing, model, Δt, precipitation_mixed=false)
     water = hydrostatic_water_fields(model.microphysics, model.microphysical_fields)
     κ = dry_air_gas_constant(constants) / constants.dry_air.heat_capacity
 
+    # The tracers of `_mix_tracer_with_dry_air!` move with the dry air that the vapor of the ground displaces;
+    # `_mix_tracer!` mixes mass fractions of all the air, and its tracers keep their mass in each layer
+    carried_tracers = precipitation_mixed ? () : mixed_tracers(model)
+
     ρ = dynamics.density
     ρqᵗ = scratch.initial_water_density
     A = dynamics.pressure_coefficient
@@ -1190,7 +1350,7 @@ function launch_enthalpy_solve!(mixing, model, Δt, precipitation_mixed=false)
     launch!(arch, grid, :xy, _express_enthalpy_as_potential_temperature!,
             model.formulation.potential_temperature_density, moisture.column_enthalpy, ledger.surface_energy,
             ledger.surface_vapor_kinetic_energy, grid, θ̃, ρqᵗ, column_mass_densities(model), water_densities(model),
-            scratch.vapor_exchange, scratch.kinetic_energy, u, v, dynamics, constants, κ, g)
+            carried_tracers, scratch.vapor_exchange, scratch.kinetic_energy, u, v, dynamics, constants, κ, g)
 
     return nothing
 end
@@ -1271,6 +1431,8 @@ function moist_turbulent_mixing_step!(mixing::MoistTurbulentMixing, model, Δt; 
 
     @apply_regionally launch_water_mixing!(mixing, model, Δt)
     fill_halo_regions!(scratch.total_density)
+
+    @apply_regionally launch_tracer_mixing!(mixing, model, Δt)
 
     @apply_regionally launch_surface_stress!(mixing, model, Δt)
     fill_halo_regions!((scratch.x_velocity, scratch.y_velocity))

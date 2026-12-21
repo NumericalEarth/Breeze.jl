@@ -268,7 +268,7 @@ function compute_post_loop_scalar_tendencies!(timing::PostLoopScalarTendencies, 
     tracer_density_to_specific!(model)
     prepare_post_loop_scalar_tendencies!(model.timestepper, model)
     kernel = post_loop_scalar_tendency_kernel(model.timestepper, model)
-    compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel)
+    compute_scalar_tendencies!(model, kernel)
 
     for callback in callbacks
         callback.callsite isa TendencyCallsite && callback(model)

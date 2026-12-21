@@ -111,7 +111,9 @@ const TEST_GROUPS = Dict(
         "clear_sky_radiative_transfer",
         "cloud_microphysics_1M",
         "distributed/terrain_seams",
+        "ecckd_clear_sky_pair",
         "ecckd_radiative_transfer",
+        "ecckd_spectral_columns",
         "latitude_longitude_grid",
         "moist_air_buoyancy",
         "multirate_infinitesimal_step",
@@ -186,6 +188,8 @@ const TEST_GROUPS = Dict(
         "hydrostatic_pressure_level_moist",
         "hydrostatic_rayleigh_sponge",
         "hydrostatic_restart",
+        "hydrostatic_spectral_dynamics",
+        "hydrostatic_spectral_sigma_one_moment",
         "hydrostatic_split_explicit",
         "hydrostatic_split_explicit_stability",
         "hydrostatic_surface_heating_smoke",
@@ -202,6 +206,9 @@ const TEST_GROUPS = Dict(
         "hydrostatic_yin_yang_signed_conservation",
         "hydrostatic_yin_yang_solid_body",
         "pressure_level_discretization",
+        "sisl_derivative_skip",
+        "sisl_nesc_top_levels",
+        "uses_scalar_tendencies",
     ],
 )
 

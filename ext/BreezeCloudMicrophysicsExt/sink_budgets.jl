@@ -208,7 +208,8 @@ end
     ℳ = fused_microphysical_state(i, j, k, grid, microphysics, microphysical_fields, ρ, 𝒰, velocities)
 
     budget = StageSinkBudget(i, j, k, G, stage, microphysics.categories.τⁿᵘᵐ)
-    Gᵖ = fused_tendencies(microphysics, ρ, ℳ, 𝒰, constants, budget)
+    ρᵐ = AM.microphysical_air_density(i, j, k, grid, dynamics, ρ, 𝒰, constants)
+    Gᵖ = fused_tendencies(microphysics, ρ, ℳ, 𝒰, constants, budget, ρᵐ)
 
     add_fused_tendencies!(G, i, j, k, Gᵖ)
 end

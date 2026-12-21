@@ -7,8 +7,14 @@ function Oceananigans.prognostic_state(model::AtmosphereModel)
             closure_fields = prognostic_state(model.closure_fields),
             radiation      = prognostic_state(model.radiation),
             dynamics       = dynamics_restart_state(model.dynamics),
+            diagnostics    = checkpointed_diagnostics(model),
             timestepper    = timestepper_prognostic_state(model.timestepper, model))
 end
+
+# Diagnostic fields that the next `update_state!` reads rather than computes again, such as the
+# diagnostics of a state that it does not diagnose again. Nothing by default.
+checkpointed_diagnostics(model) = nothing
+restore_checkpointed_diagnostics!(model, from) = nothing
 
 # What a restart needs of the time stepper. A time stepper whose restart state depends on the
 # model it steps extends this.
@@ -29,6 +35,7 @@ function Oceananigans.restore_prognostic_state!(restored::AtmosphereModel, from)
     restore_prognostic_state!(restored.radiation, get(from, :radiation, nothing))
     # Older checkpoints have no `dynamics` entry
     restore_dynamics_restart_state!(restored.dynamics, get(from, :dynamics, nothing))
+    restore_checkpointed_diagnostics!(restored, get(from, :diagnostics, nothing))
     restore_prognostic_state!(restored.timestepper, from.timestepper)
     return restored
 end

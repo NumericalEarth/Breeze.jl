@@ -2,7 +2,7 @@
 ##### HydrostaticDynamics definition
 #####
 
-struct HydrostaticDynamics{A, B, PS, GS, D, P, E, EF, G, W, HD, VD, FT, M, HC, R, HO}
+struct HydrostaticDynamics{A, B, PS, GS, D, P, E, EF, G, W, HD, VD, FT, M, HC, R, HO, S}
     pressure_coefficient :: A          # A at z-faces, in Pa: p = A + B pˢ
     surface_pressure_coefficient :: B  # B at z-faces: p = A + B pˢ
     surface_pressure :: PS             # pˢ (prognostic, two-dimensional)
@@ -20,7 +20,8 @@ struct HydrostaticDynamics{A, B, PS, GS, D, P, E, EF, G, W, HD, VD, FT, M, HC, R
     moisture :: M                      # HydrostaticMoisture: the diagnostics of the moist column, or nothing (dry air)
     height_coordinate :: HC            # HydrostaticHeightCoordinate: the grid of physical heights, or nothing
     pressure_gradient_reference :: R   # reference atmosphere subtracted from the pressure-gradient force, or nothing
-    discretization :: HO               # horizontal discretization: FiniteVolume
+    discretization :: HO               # horizontal discretization: FiniteVolume, or a spectral transform operator
+    density_stamp :: S                 # stamp of the state whose density was last diagnosed, on a pressure-level grid
 end
 
 """
@@ -150,8 +151,10 @@ Keyword arguments
   [`physical_height_grid`](@ref Breeze.HydrostaticEquations.physical_height_grid), for kernel
   functions written for a height coordinate. The dynamics does not read it. Default `false`.
 - `discretization`: the horizontal discretization, [`FiniteVolume`](@ref Breeze.HydrostaticEquations.FiniteVolume)`()`
-  (finite volumes on the grid). Default: `nothing`, which takes the discretization of the grid,
-  `FiniteVolume()`.
+  (finite volumes on the grid) or [`SpectralTransform`](@ref Breeze.HydrostaticEquations.SpectralTransform)`()`
+  (spherical harmonic transforms on the columns of a Gaussian grid). Default: `nothing`, which takes the
+  discretization of the grid: `SpectralTransform()` on the grid of `spectral_column_grid` and
+  `FiniteVolume()` on every other grid.
 - `pressure_gradient_reference`: `nothing` (default) or a reference atmosphere such as
   [`StandardAtmosphereReference`](@ref Breeze.HydrostaticEquations.StandardAtmosphereReference)
   whose pressure-gradient force, zero in the continuous equations, is subtracted from the discrete
@@ -193,7 +196,7 @@ function HydrostaticDynamics(; surface_pressure = 101325,
                                nothing, nothing, nothing, nothing, nothing, nothing,
                                hyperdiffusion, vertical_diffusion,
                                top_pressure, standard_pressure, nothing, physical_height_grid,
-                               pressure_gradient_reference, discretization)
+                               pressure_gradient_reference, discretization, nothing)
 end
 
 Adapt.adapt_structure(to, dynamics::HydrostaticDynamics) =
@@ -214,7 +217,8 @@ Adapt.adapt_structure(to, dynamics::HydrostaticDynamics) =
                         adapt(to, dynamics.moisture),
                         adapt(to, dynamics.height_coordinate),
                         adapt(to, dynamics.pressure_gradient_reference),
-                        adapt(to, dynamics.discretization))
+                        adapt(to, dynamics.discretization),
+                        nothing)
 
 @regional HydrostaticDynamics
 
@@ -293,12 +297,15 @@ function validate_hybrid_coefficients(grid, A, B, standard_pressure)
     return nothing
 end
 
+broadcast_column!(column, data) = (interior(column) .= data; nothing)
+
 # A column of z-face values, readable in kernels at any (i, j)
 function z_face_column_field(grid, values)
     column = Field{Nothing, Nothing, Face}(grid)
     FT = eltype(grid)
     data = on_architecture(architecture(grid), reshape(convert(Vector{FT}, values), 1, 1, :))
-    @apply_regionally copyto!(interior(column), data)
+    # Broadcast, not copy: on a grid with Flat horizontal directions the reduced field keeps every column
+    @apply_regionally broadcast_column!(column, data)
     return column
 end
 
@@ -353,7 +360,8 @@ function AtmosphereModels.materialize_dynamics(dynamics::HydrostaticDynamics, gr
                                materialize_height_coordinate(dynamics.height_coordinate, grid, geopotential,
                                                              surface_geopotential, constants),
                                materialize_pressure_gradient_reference(dynamics.pressure_gradient_reference, grid, constants),
-                               materialize_discretization(dynamics.discretization, grid, dynamics))
+                               materialize_discretization(dynamics.discretization, grid, dynamics),
+                               coordinate_density_stamp(grid))
 end
 
 # The horizontal velocities are prognostic; `w` is the diagnosed velocity through the coordinate surfaces.
@@ -419,20 +427,25 @@ end
 # The density of a pressure-level grid converts its prognostic densities to specific values and is
 # re-diagnosed from them (`rediagnose_layer_density!`): it is history, and a restart carries it.
 # On other grids the layer mass follows from the surface pressure and nothing is carried.
-coordinate_restart_state(ρ) = coordinate_restart_state(ρ.grid, ρ)
-coordinate_restart_state(grid, ρ) = nothing
-coordinate_restart_state(::PressureLevelGrid, ρ) = Oceananigans.prognostic_state(ρ)
+# The stamp of the state whose density was diagnosed is carried with it: a restored state is
+# rediagnosed exactly when the state that was saved would have been (`rediagnose_layer_density!`).
+coordinate_restart_state(dynamics) = coordinate_restart_state(dynamics.density.grid, dynamics)
+coordinate_restart_state(grid, dynamics) = nothing
+coordinate_restart_state(::PressureLevelGrid, dynamics) = (density = Oceananigans.prognostic_state(dynamics.density),
+                                                           density_stamp = saved_stamp(dynamics.density_stamp))
 
-function restore_coordinate_state!(ρ, from)
-    Oceananigans.restore_prognostic_state!(ρ, from)
+function restore_coordinate_state!(dynamics, from)
+    ρ = dynamics.density
+    Oceananigans.restore_prognostic_state!(ρ, from.density)
     fill_halo_regions!(ρ)
+    restore_stamp!(dynamics.density_stamp, from.density_stamp)
     return nothing
 end
 
-AtmosphereModels.dynamics_restart_state(dynamics::HydrostaticDynamics) = coordinate_restart_state(dynamics.density)
+AtmosphereModels.dynamics_restart_state(dynamics::HydrostaticDynamics) = coordinate_restart_state(dynamics)
 
 function AtmosphereModels.restore_dynamics_restart_state!(dynamics::HydrostaticDynamics, from)
-    restore_coordinate_state!(dynamics.density, from)
+    restore_coordinate_state!(dynamics, from)
     return dynamics
 end
 
