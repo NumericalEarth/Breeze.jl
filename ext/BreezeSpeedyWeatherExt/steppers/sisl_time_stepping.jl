@@ -27,7 +27,16 @@ struct SISLScalarMode{Pure, Sources} end
 scalar_pure(::SISLScalarMode{P}) where P = P
 scalar_sources(::SISLScalarMode{P, S}) where {P, S} = S
 
-struct SemiLagrangianSemiImplicitStep{FT, U0, TG, TI, V, S, W, I, C, M <: SISLScalarMode} <: AbstractTimeStepper
+# Whether the `update_state!`s without tendencies leave out the spectral-derivative block (`Deferred = true`;
+# `defers_transport_derivatives`, dynamics/diagnostics.jl). Decided ONCE, when the stepper is built, from the values of
+# the microphysics' parameters (`AtmosphereModels.reads_vertical_velocity`) and the split switches; never read from a
+# checkpoint: a restarted model builds it again from its own microphysics.
+struct SISLDerivativeMode{Deferred} end
+deferred_derivatives(::SISLDerivativeMode{D}) where D = D
+sisl_derivative_mode(reads_vertical_velocity::Bool) =
+    SISLDerivativeMode{!reads_vertical_velocity && SISL_SPLIT_PHYSICS[] && !SISL_SUBSTEP_ONE_UPDATE[]}()
+
+struct SemiLagrangianSemiImplicitStep{FT, U0, TG, TI, V, S, W, I, C, M <: SISLScalarMode, DM <: SISLDerivativeMode} <: AbstractTimeStepper
     U⁰ :: U0                        # state at time n (as MIS: from an inner SSPRungeKutta3)
     Gⁿ :: TG                        # tendencies without transport (transport/semilagrangian_transport.jl)
     implicit_solver :: TI
@@ -44,6 +53,7 @@ struct SemiLagrangianSemiImplicitStep{FT, U0, TG, TI, V, S, W, I, C, M <: SISLSc
     cache :: C                             # SISLCache: SISL's per-model state and caches (no module globals: ensembles,
                                            # several models per process)
     scalar_mode :: M                       # SISLScalarMode{pure, sources}: the values of the two Refs at construction
+    derivative_mode :: DM                  # SISLDerivativeMode{deferred}: decided at construction (no runtime branch)
 end
 
 # SISL's per-model state (hsd: concretely typed, built with the stepper): only SISL-specific state, no transform scratch (D89).
@@ -67,7 +77,8 @@ Base.summary(::SemiLagrangianSemiImplicitStep) = "SemiLagrangianSemiImplicitStep
 function SemiLagrangianSemiImplicitStep(grid, prognostic_fields; off_centring = 0, reference_temperature = nothing,
                                         departure_iterations = 2, interpolation = SISL_DEFAULT_INTERPOLATION[],
                                         nesc_top_pressure = NESC_TOP_PRESSURE, nesc_top_levels = nothing,
-                                        scalar_mode = SISLScalarMode{SISL_SCALAR_PURE_TRAJECTORY[], SISL_SCALAR_SOURCES[]}(), kwargs...)
+                                        scalar_mode = SISLScalarMode{SISL_SCALAR_PURE_TRAJECTORY[], SISL_SCALAR_SOURCES[]}(),
+                                        derivative_mode = SISLDerivativeMode{false}(), kwargs...)
     # decision 60 (lead 2026-12-12, D29 σ-first): T_r 375 K on σ grids; PLVD keeps 400 K until its restart gap is closed
     # IFS SI (default): IFS's isothermal 300 K (CY48R1 Part III). The θ-based operator needs T_r ≥ 375 (σ) / 400 (PLVD) to stay
     # statically stable: a run that turns SISL_IFS_SI off must do so BEFORE construction (or pass reference_temperature)
@@ -81,8 +92,11 @@ function SemiLagrangianSemiImplicitStep(grid, prognostic_fields; off_centring = 
     return SemiLagrangianSemiImplicitStep(ssp.U⁰, ssp.Gⁿ, ssp.implicit_solver, convert(FT, (1 + off_centring) / 2), convert(FT, reference_temperature),
                                           departure_iterations, interpolation, previous_state,
                                           previous_tendencies, Ref{Any}(nothing), Ref{Any}(nothing), Ref(true),
-                                          nesc_top_levels, sisl_cache(parent(first(previous_state)), FT), scalar_mode)
+                                          nesc_top_levels, sisl_cache(parent(first(previous_state)), FT), scalar_mode, derivative_mode)
 end
+
+# The semi-Lagrangian transport under this stepper reads D, ∇Φ, ∇Π, W, ρw and `w` only from `update_state!`s with tendencies
+defers_transport_derivatives(::SemiLagrangianTransport, ts::SemiLagrangianSemiImplicitStep) = deferred_derivatives(ts.derivative_mode)
 
 # The two Refs are construction-time defaults of `scalar_mode`: flipping one afterwards used to change a running model, and now is an error
 function check_scalar_mode(ts::SemiLagrangianSemiImplicitStep)
@@ -156,13 +170,16 @@ sisl_end_of_step!(model, Δt) = AtmosphereModels.implicit_dynamics_step!(model.d
 # `timestepper = nothing` (or `:SemiLagrangianSemiImplicitStep`) builds the SISL stepper; any other explicit choice is an error.
 function AtmosphereModels.materialize_timestepper(timestepper::Union{Nothing, Symbol}, dynamics::SpectralDynamics,
                                                   ::SemiLagrangian, grid, prognostic_fields;
-                                                  implicit_solver = nothing, dynamics_stepper_kwargs = NamedTuple(), timestepper_kwargs...)
+                                                  implicit_solver = nothing, dynamics_stepper_kwargs = NamedTuple(),
+                                                  microphysics_reads_vertical_velocity = true, timestepper_kwargs...)
     isnothing(timestepper) && (timestepper = :SemiLagrangianSemiImplicitStep)
     timestepper === :SemiLagrangianSemiImplicitStep ||
         throw(ArgumentError("advection = SemiLagrangian() needs the semi-Lagrangian semi-implicit step: got timestepper = :$timestepper " *
                             "(leave timestepper unset, or use :SemiLagrangianSemiImplicitStep)"))
+    # (an internal `derivative_mode` in `timestepper_kwargs`, as for `scalar_mode`, overrides the choice: tests of the full path)
+    stepper_kwargs = merge((; derivative_mode = sisl_derivative_mode(microphysics_reads_vertical_velocity)), timestepper_kwargs)
     return OceananigansTimeSteppers.TimeStepper(Val(:SemiLagrangianSemiImplicitStep), grid, prognostic_fields; dynamics, implicit_solver,
-                                                dynamics_stepper_kwargs..., timestepper_kwargs...)
+                                                dynamics_stepper_kwargs..., stepper_kwargs...)
 end
 
 #####

@@ -245,6 +245,23 @@ end
     return conv_q_lcl_to_q_rai(option, parameters, nothing, micro, thermo)
 end
 
+# Whether the 1M scheme reads `w`, from the values of its parameters (`AtmosphereModels.reads_vertical_velocity`).
+# The only reader of `w` in its tendencies and sources is the rain autoconversion above. Kessler blends its threshold
+# and timescale as slow + (fast - slow) * blend(w) (CloudMicrophysics 0.48.0, Microphysics1M.jl:429, :464), so it is
+# independent of `w` exactly when slow == fast for both (the default stratiform scales of 1). PrescribedNd and
+# KK2000 do not take `w`. Any other option: conservatively, yes.
+AtmosphereModels.reads_vertical_velocity(μp::OneMomentCloudMicrophysics) =
+    autoconversion_reads_vertical_velocity(μp.categories.parameters.processes.rain_autoconversion, μp.categories.parameters)
+
+autoconversion_reads_vertical_velocity(option, parameters) = true
+autoconversion_reads_vertical_velocity(::Nothing, parameters) = false
+autoconversion_reads_vertical_velocity(::CloudMicrophysics.Parameters.PrescribedNd, parameters) = false
+autoconversion_reads_vertical_velocity(::CloudMicrophysics.Parameters.KK2000Autoconversion, parameters) = false
+function autoconversion_reads_vertical_velocity(option::CloudMicrophysics.Parameters.Kessler1M, parameters)
+    (; τ_slow, τ_fast, q_threshold_slow, q_threshold_fast) = CloudMicrophysics.Parameters.process_params(parameters, option)
+    return !(τ_fast - τ_slow == 0 && q_threshold_fast - q_threshold_slow == 0)
+end
+
 @inline function ice_autoconversion(parameters, q, qᶜⁱ, ρ, ρᵗʰ, T, Tᶠ, constants)
     option = parameters.processes.snow_autoconversion
     return ice_autoconversion(option, parameters, q, qᶜⁱ, ρ, ρᵗʰ, T, Tᶠ, constants)
