@@ -82,7 +82,14 @@ ncpu = max(1, (tot_threads * 2) ÷ 3)
 ngpu = max(1, tot_threads - ncpu)
 cpu_semaphore = Base.Semaphore(ncpu)
 gpu_semaphore = Base.Semaphore(ngpu)
-@time "literate" @sync for example in examples
+
+# Launch the slowest examples first, so that none of them starts late and then runs alone at the
+# end of the build. The others follow in page order, which this does not change.
+slowest_examples = ["single_column_tke_boundary_layer", "held_suarez_yin_yang", "baroclinic_wave",
+                    "rico", "tropical_cyclone_world"]
+launch_rank(example) = something(findfirst(==(example.basename), slowest_examples), length(slowest_examples) + 1)
+
+@time "literate" @sync for example in sort(examples; by=launch_rank)
     script_file = example.basename * ".jl"
     script_path = joinpath(examples_src_dir, script_file)
     Threads.@spawn :interactive Base.acquire(example.gpu ? gpu_semaphore : cpu_semaphore) do

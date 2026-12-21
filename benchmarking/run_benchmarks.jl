@@ -523,17 +523,19 @@ function run_benchmarks(args; kernel_cases = [], breakdowns = [])
             # latter keeps kernels as XLA custom calls instead of raising them to
             # StableHLO), and, next to raise=false, the optimize=:kernelad
             # pipeline, which also keeps the kernels as kernel calls. Unraised
-            # kernels need the CUDA custom-call path, so they are skipped on TPU,
-            # and for AD, which this mode only runs on raised kernels. Vanilla is
-            # eager — raise does not apply.
+            # kernels need the CUDA custom-call path, so they are skipped on TPU.
+            # AD differentiates either the raised kernels or, with kernelad, the
+            # kernel bodies; raise=false alone cannot be differentiated. Vanilla
+            # is eager — raise does not apply.
             configs = if backend_name == "reactant"
                 raised = ("reactant raise=true", "reactant-raise", true, true)
-                if device == "TPU" || mode == "scalar_tendency_ad"
+                kernelad = ("reactant kernelad", "reactant-kernelad", false, :kernelad)
+                if device == "TPU"
                     [raised]
+                elseif mode == "scalar_tendency_ad"
+                    [raised, kernelad]
                 else
-                    [raised,
-                     ("reactant raise=false", "reactant-noraise", false, true),
-                     ("reactant kernelad", "reactant-kernelad", false, :kernelad)]
+                    [raised, ("reactant raise=false", "reactant-noraise", false, true), kernelad]
                 end
             else
                 [(backend_name, backend_name, true, true)]
