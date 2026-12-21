@@ -665,8 +665,9 @@ end
 @inline function terrain_x_pressure_gradient(i, j, k, grid, d, stencil, pᵣ)
     ρᵣ = reference_density_field(d.reference_state)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    residual = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑxᶠᵃᵃ, terrain_slope_x_ccf, ∂x_zᶠᶜᶜ, d.pressure, pᵣ, d.total_density, ρᵣ)
-    weight = ∂x_zᶠᶜᶜ(i, j, k, grid) * ℑxᶠᵃᵃ(i, j, k, grid, perturbation_weight, pᵣ, d.total_density, ρᵣ)
+    g = reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
+    residual = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑxᶠᵃᵃ, terrain_slope_x_ccf, ∂x_zᶠᶜᶜ, g, d.pressure, pᵣ, d.total_density, ρᵣ)
+    weight = ∂x_zᶠᶜᶜ(i, j, k, grid) * ℑxᶠᵃᵃ(i, j, k, grid, perturbation_weight, g, d.total_density, ρᵣ)
     return ∂x_at_r - residual + weight
 end
 
@@ -683,8 +684,9 @@ end
 @inline function terrain_y_pressure_gradient(i, j, k, grid, d, stencil, pᵣ)
     ρᵣ = reference_density_field(d.reference_state)
     ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    residual = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑyᵃᶠᵃ, terrain_slope_y_ccf, ∂y_zᶜᶠᶜ, d.pressure, pᵣ, d.total_density, ρᵣ)
-    weight = ∂y_zᶜᶠᶜ(i, j, k, grid) * ℑyᵃᶠᵃ(i, j, k, grid, perturbation_weight, pᵣ, d.total_density, ρᵣ)
+    g = reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
+    residual = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑyᵃᶠᵃ, terrain_slope_y_ccf, ∂y_zᶜᶠᶜ, g, d.pressure, pᵣ, d.total_density, ρᵣ)
+    weight = ∂y_zᶜᶠᶜ(i, j, k, grid) * ℑyᵃᶠᵃ(i, j, k, grid, perturbation_weight, g, d.total_density, ρᵣ)
     return ∂y_at_r - residual + weight
 end
 
@@ -711,15 +713,10 @@ end
     return - ∂zᶜᶜᶠ(i, j, k′, grid, pᵣ) / ℑzᵃᵃᶠ(i, j, k′, grid, ρᵣ)
 end
 
-@inline function hydrostatic_residual(i, j, k, grid, p, pᵣ, ρ, ρᵣ)
-    g = reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
-    return ∂zᶜᶜᶠ(i, j, k, grid, perturbation_pressure, p, pᵣ) + g * ℑzᵃᵃᶠ(i, j, k, grid, perturbation_density, ρ, ρᵣ)
-end
+@inline hydrostatic_residual(i, j, k, grid, g, p, pᵣ, ρ, ρᵣ) =
+    ∂zᶜᶜᶠ(i, j, k, grid, perturbation_pressure, p, pᵣ) + g * ℑzᵃᵃᶠ(i, j, k, grid, perturbation_density, ρ, ρᵣ)
 
-@inline function perturbation_weight(i, j, k, grid, pᵣ, ρ, ρᵣ)
-    g = reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
-    return g * perturbation_density(i, j, k, grid, ρ, ρᵣ)
-end
+@inline perturbation_weight(i, j, k, grid, g, ρ, ρᵣ) = g * perturbation_density(i, j, k, grid, ρ, ρᵣ)
 
 @inline slope_times_hydrostatic_residual(i, j, k, grid, ::SlopeOutsideInterpolation, ℑh, slope, slopeᶠ, args...) =
     slopeᶠ(i, j, k, grid) * ℑzEᵃᵃᶜ(i, j, k, grid, ℑh, hydrostatic_residual, args...)
