@@ -38,8 +38,8 @@ eager stepping needs no call.
 
 Under Reactant the iteration is traced, so `time_step!` cannot tell that it starts the run and
 skips the preparation. A traced loop of `time_step!` (a calibration window, say) then calls
-`prepare_first_time_step!` before the loop; `BreezeReactantExt` computes the initial radiative
-fluxes explicitly there, and refreshes the tendencies with them. Without it the first step would
+`prepare_first_time_step!` before the loop, whose `update_state!` computes the initial radiative
+fluxes and the tendencies with them. Without it the first step would
 use the diffusivities, tendencies and radiative fluxes the model held before the trace.
 
 ```jldoctest

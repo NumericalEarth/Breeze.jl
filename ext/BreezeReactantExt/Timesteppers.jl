@@ -1,16 +1,14 @@
 using Oceananigans: ReactantState, initialize!
 using Oceananigans.Architectures: on_architecture
-using Oceananigans.TimeSteppers: Clock
 using Oceananigans.Utils: IterationInterval
 using Reactant: TracedRNumber, unwrapped_eltype, @trace
-using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, reconcile_state!,
+using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, reconcile_state!, update_state!,
                                  maybe_prepare_first_time_step!, next_time, tick_stage!,
                                  compute_flux_bc_tendencies!, step_lagrangian_particles!
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 using Oceananigans.Utils: time_difference_in_seconds
-using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, compute_pressure_correction!, make_pressure_correction!,
-                               compute_closure_tendencies!, microphysics_model_update!,
-                               update_state_between_radiation_solves!
+using Breeze.AtmosphereModels: AtmosphereModels, compute_pressure_correction!, make_pressure_correction!,
+                               compute_closure_tendencies!, microphysics_model_update!
 using Breeze.Microphysics: Microphysics, DCMIP2016KesslerMicrophysics
 using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, AcousticRungeKutta3, CompressibleAcousticModel,
                            store_initial_state!, ssp_rk3_substep!, acoustic_rk3_substep!,
@@ -22,22 +20,12 @@ using Breeze.RoundingTreatments: RoundToNearest
 const ReactantSSPRungeKutta3Model = AtmosphereModel{<:Any, <:Any, <:ReactantState, <:SSPRungeKutta3}
 
 # The eager preparation of `maybe_prepare_first_time_step!`, which Reactant skips because its guard
-# branches on the traced iteration. The traced `update_state!` cannot tell that it runs at
-# initialization either (see `radiation_update_due`), so the initial radiative fluxes are computed
-# here explicitly, and the tendencies refreshed with them.
+# branches on the traced iteration. Its `update_state!` solves the initial radiative fluxes, as
+# every `update_state!` at iteration 0 does (see `update_radiation!`).
 function TimeSteppers.prepare_first_time_step!(model::ReactantSSPRungeKutta3Model, Δt)
     model.clock.last_Δt = Δt
     reconcile_state!(model)
-    update_state_between_radiation_solves!(model; compute_tendencies = isnothing(model.radiation))
-    initialize_radiation!(model.radiation, model)
-    return nothing
-end
-
-initialize_radiation!(::Nothing, model) = nothing
-
-function initialize_radiation!(radiation, model)
-    AtmosphereModels.solve_scheduled_radiation!(radiation, model)
-    AtmosphereModels.update_state_between_radiation_solves!(model)
+    update_state!(model)
     return nothing
 end
 
@@ -62,7 +50,7 @@ function OceananigansTimeSteppers.time_step!(model::ReactantSSPRungeKutta3Model,
     α¹ = ts.α¹
     α² = ts.α²
     α³ = ts.α³
-    c¹, c² = AtmosphereModels.stage_abscissae(ts)  # = 1, 1/2
+    c¹, c² = TimeSteppers.stage_abscissae(ts)  # = 1, 1/2
     tⁿ⁺¹ = next_time(model.clock, Δt)
 
     store_initial_state!(model)
@@ -82,9 +70,10 @@ function OceananigansTimeSteppers.time_step!(model::ReactantSSPRungeKutta3Model,
         stage_Δt = ifelse(stage == 1, c¹ * Δt, ifelse(stage == 2, (c² - c¹) * Δt, final_Δt))
         tick_stage!(model.clock, stage_Δt)
 
-        update_radiation_fluxes! = (rtm, model) -> update_radiation_after_stage!(rtm, model, stage)
-        AtmosphereModels.update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
-                                                  compute_tendencies = true)
+        # Solves no radiation: the clock's stage is untraced and reads 2 while the body is traced
+        # (see `update_radiation!`). After the last stage this update is one the unrolled step does
+        # not run; the update below, from the state the next step starts from, supersedes it.
+        update_state!(model, callbacks; compute_tendencies = true)
     end
 
     # The bookkeeping of the three-argument `tick_stage!` that ends the unrolled step.
@@ -98,10 +87,14 @@ function OceananigansTimeSteppers.time_step!(model::ReactantSSPRungeKutta3Model,
     # TODO: report upstream to Reactant and drop the `+ zero(Δt)` once nested loops allow this.
     model.clock.last_Δt = Δt + zero(Δt)
 
-    # After the last stage's `update_state!`, which the unrolled step runs after it: the two
-    # differ only for closures with prognostic fields.
+    # After the last stage's `update_state!`, which the unrolled step does not run before it: the
+    # two differ only for closures with prognostic fields.
     step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
     microphysics_model_update!(model.microphysics, model)
+
+    # The state the next step starts from, at stage 1: solves scheduled radiation under a traced
+    # conditional and builds the tendencies of the next step's first stage.
+    update_state!(model, callbacks; compute_tendencies = true)
     step_lagrangian_particles!(model, Δt)
 
     return nothing
@@ -123,7 +116,7 @@ const ReactantAcousticRungeKutta3Model =
 # The clock's stage is untraced, so code inside a stage that reads `clock.stage` sees the value it
 # had when the body was traced, for all three stages: the adaptive-implicit split time step
 # (`adaptive_advection_timestep`), `StageStart` (P3 and CloudMicrophysics tendencies), the
-# rounding key and the radiation schedule (handled as for SSP RK3). Configurations that use none
+# rounding key. The radiation schedule is handled as for SSP RK3. Configurations that use none
 # of them step as the unrolled method does.
 # TODO: trace the stage (or pass the traced loop index down) before using this for those.
 function OceananigansTimeSteppers.time_step!(model::ReactantAcousticRungeKutta3Model, Δt; callbacks=[])
@@ -147,9 +140,8 @@ function OceananigansTimeSteppers.time_step!(model::ReactantAcousticRungeKutta3M
         stage_Δt = ifelse(stage == 1, β₁ * Δt, ifelse(stage == 2, (β₂ - β₁) * Δt, final_Δt))
         tick_stage!(model.clock, stage_Δt)
 
-        update_radiation_fluxes! = (rtm, model) -> update_radiation_after_stage!(rtm, model, stage)
-        AtmosphereModels.update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
-                                                  compute_tendencies = true)
+        # Solves no radiation, as for SSP RK3 above
+        update_state!(model, callbacks; compute_tendencies = true)
         cache_transport_velocity!(model)
     end
 
@@ -159,11 +151,11 @@ function OceananigansTimeSteppers.time_step!(model::ReactantAcousticRungeKutta3M
     model.clock.stage = 1
     model.clock.last_Δt = Δt + zero(Δt)
 
-    # The rest of `complete_acoustic_time_step!`, after the last stage's `update_state!` (which
-    # the unrolled step runs after `step_closure_prognostics!`, and skips the tendencies of for
-    # schemes that refresh the state in `microphysics_model_update!`).
+    # The rest of `complete_acoustic_time_step!`, after the last stage's `update_state!`, which the
+    # unrolled step does not run. The update at stage 1 solves scheduled radiation, as for SSP RK3.
     step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
     microphysics_model_update!(model.microphysics, model)
+    update_state!(model, callbacks; compute_tendencies = true)
     cache_transport_velocity!(model)
     step_lagrangian_particles!(model, Δt)
 
@@ -214,29 +206,6 @@ function static_acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
     return nothing
 end
 
-# The scheduled radiation solve of the first-stage `update_state!` (see `update_radiation!`),
-# under a traced conditional on the traced stage. The clock's stage is untraced and reads 2 while
-# the loop body is traced, so `radiation_update_due` sees the first-stage clock.
-update_radiation_after_stage!(::Nothing, model, stage) = nothing
-
-# Other radiation (NumericalEarth's `CoupledRadiation`, say) keeps the unrolled step's calls:
-# `update_radiation!` after the first stage and `update_radiation_between_solves!` after the others.
-function update_radiation_after_stage!(radiation, model, stage)
-    @trace track_numbers=false if stage == 1
-        AtmosphereModels.update_radiation!(radiation, model)
-    else
-        AtmosphereModels.update_radiation_between_solves!(radiation, model)
-    end
-    return nothing
-end
-
-function update_radiation_after_stage!(rtm::RadiativeTransferModel, model, stage)
-    due = AtmosphereModels.radiation_update_due(rtm.schedule, model.clock, model) |
-          !AtmosphereModels.radiation_cache_is_valid(rtm)
-    AtmosphereModels.conditionally_update_radiation!((stage == 1) & due, rtm, model)
-    return nothing
-end
-
 @inline AtmosphereModels.kernel_time_step(arch, grid, Δt::TracedRNumber) =
     convert(TracedRNumber{unwrapped_eltype(eltype(grid))}, Δt)
 
@@ -255,23 +224,9 @@ OceananigansTimeSteppers.maybe_prepare_first_time_step!(model::CompressibleAcous
 ##### Radiation schedules (see `update_radiation!`)
 #####
 
-# The clock's time and iteration are traced but its stage is not, so only the first-stage
-# `update_state!` of a step carries a traced conditional. Initialization (iteration 0, between
-# steps) is not traced: `prepare_first_time_step!` computes the initial fluxes explicitly.
-const TracedClock = Clock{<:TracedRNumber}
-
-function AtmosphereModels.radiation_update_due(schedule::IterationInterval, clock::TracedClock, model)
-    clock.stage == 2 || return false
-    return (clock.iteration > 0) & schedule(model)
-end
-
-function AtmosphereModels.conditionally_update_radiation!(due::TracedRNumber{Bool}, rtm, model)
-    @trace track_numbers=false if due
-        AtmosphereModels.solve_scheduled_radiation!(rtm, model)
-    end
-    return nothing
-end
-
+# The clock's time and iteration are traced but its stage is not, so `update_radiation!` decides
+# between steps with a traced conditional on the stateless `IterationInterval`, and the stages
+# within a step trace no solve.
 AtmosphereModels.validate_schedule(schedule::IterationInterval, ::ReactantState) = schedule
 
 # Reactant has no updates between solves; validity is a device array so compiled steps can change it

@@ -1,5 +1,5 @@
 using Breeze.CelestialMechanics: day_of_year, solar_declination, hour_angle
-using Dates: Date, DateTime, Day, Millisecond
+using Dates: Date, DateTime, Day
 
 # The integral of a + b cos(ω) and the angle spent above the horizon, between two hour angles
 @inline function sunlit_segment(cosine_offset, cosine_amplitude, first_angle, last_angle, horizon_angle)
@@ -35,17 +35,17 @@ end
     return integral, duration
 end
 
-# Average over the `interval` seconds starting `lead` seconds before `clock`; other solar positions
+# Average over the `interval` seconds starting at `clock`; other solar positions
 # keep the current angle
-average_solve_cos_zenith!(cos_zenith, sunlit_duration, solar_position, grid, clock, interval, lead=0) = nothing
+average_solve_cos_zenith!(cos_zenith, sunlit_duration, solar_position, grid, clock, interval) = nothing
 
 # The `sunlit_duration` workspace of `average_solve_cos_zenith!`, only where it is accumulated
 sunlit_duration_workspace(solar_position, column_array) = nothing
 sunlit_duration_workspace(::ApparentSolarPosition, column_array) = column_array()
 
-function average_solve_cos_zenith!(cos_zenith, sunlit_duration, solar_position::DiurnalSolarPosition, grid, clock, interval, lead=0)
+function average_solve_cos_zenith!(cos_zenith, sunlit_duration, solar_position::DiurnalSolarPosition, grid, clock, interval)
     angular_speed = 2π / solar_position.day_length
-    first_angle = angular_speed * (clock.time - lead - solar_position.noon_offset)
+    first_angle = angular_speed * (clock.time - solar_position.noon_offset)
     cosine_offset = sind(solar_position.latitude) * sind(solar_position.declination)
     cosine_amplitude = cosd(solar_position.latitude) * cosd(solar_position.declination)
     integral, duration = sunlit_cosine_integral(cosine_offset, cosine_amplitude, first_angle, angular_speed * interval)
@@ -55,8 +55,8 @@ function average_solve_cos_zenith!(cos_zenith, sunlit_duration, solar_position::
     return nothing
 end
 
-function average_solve_cos_zenith!(cos_zenith, sunlit_duration, solar_position::ApparentSolarPosition, grid, clock, interval, lead=0)
-    datetime = compute_datetime(clock.time, solar_position.epoch) - Millisecond(round(Int, 1000lead))
+function average_solve_cos_zenith!(cos_zenith, sunlit_duration, solar_position::ApparentSolarPosition, grid, clock, interval)
+    datetime = compute_datetime(clock.time, solar_position.epoch)
     remaining = interval
     FT = eltype(grid)
     coordinate = convert_solar_coordinate(FT, solar_position.coordinate)

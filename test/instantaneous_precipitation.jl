@@ -167,7 +167,9 @@ end
 
         Δt = 1.0
         model.clock.last_Δt = Δt
+        # As in a time step: the operator-split update, then the `update_state!` that ends the step
         microphysics_model_update!(model.microphysics, model)
+        update_state!(model)
 
         ρθ1   = Array(interior(model.formulation.potential_temperature_density))
         ρq1   = Array(interior(model.moisture_density))
@@ -210,6 +212,24 @@ end
 
         prate = Array(interior(model.microphysical_fields.precipitation_rate))
         @test all(prate .> 0)
+    end
+
+    # The time steppers call the update right after the last RK stage, whose prognostic fields the
+    # diagnostics do not yet reflect: the update must diagnose them itself
+    @testset "reads the prognostic state, not stale diagnostics" begin
+        function update_after_stage(refresh)
+            model = build_model(0.030)
+            ρθ = model.formulation.potential_temperature_density
+            interior(ρθ) .*= FT(0.99)
+            refresh && update_state!(model)
+            model.clock.last_Δt = 1.0
+            microphysics_model_update!(model.microphysics, model)
+            return Array(interior(ρθ)), Array(interior(model.moisture_density))
+        end
+
+        for (stale, refreshed) in zip(update_after_stage(false), update_after_stage(true))
+            @test stale ≈ refreshed rtol = roundtrip_tolerance
+        end
     end
 
     @testset "subsaturated ⇒ no-op" begin
