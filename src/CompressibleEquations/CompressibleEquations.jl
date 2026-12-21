@@ -92,7 +92,7 @@ using Breeze.Thermodynamics: absolute_zero_latent_heat, mixture_heat_capacity, m
                              LiquidIceDensityState
 using Breeze.Utils: @regional, TYPEDSIGNATURES_WITH_DEFAULTS, unval
 
-using ReactantCore: @trace
+using ReactantCore: @trace, Binomial
 
 include("time_discretizations.jl")
 include("compressible_dynamics.jl")
