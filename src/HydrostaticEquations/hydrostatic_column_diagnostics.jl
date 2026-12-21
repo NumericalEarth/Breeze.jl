@@ -408,8 +408,7 @@ end
                                  tracers, thermodynamics, θᵨ_cell)
 end
 
-# Everything that the diagnosis of the density of a changed state does in cell (i, j, k), in order (also
-# in the column kernel of fused moist diagnostics, `_diagnose_moist_pressure_level_columns!`)
+# Everything that the diagnosis of the density of a changed state does in cell (i, j, k), in order
 @inline function rediagnose_changed_cell!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g, cells, stamped, Nk,
                                           tracers, thermodynamics, θᵨ_cell)
     rediagnose_cell_layer_density!(i, j, k, ρ, grid, densities, θᵨ, Πᶠ, cᵖᵈ, g)
