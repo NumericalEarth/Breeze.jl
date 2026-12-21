@@ -15,7 +15,7 @@
 ##### coordinates (the "option 2" PR to Oceananigans), this file mirrors the AMG
 ##### `∂x_z*` / `∂y_z*` / chain-rule `∂x*` / `∂y*` / number-disambiguation methods
 ##### onto `TerrainFollowingGrid`. The implementations copy the AMG bodies in
-##### `Oceananigans/.../mutable_immersed_grid.jl`, except for `interior_ℑzᵃᵃᶜ`: they use δx(znode)·Δx⁻¹ for
+##### `Oceananigans/.../mutable_immersed_grid.jl`, except for `ℑzEᵃᵃᶜ`: they use δx(znode)·Δx⁻¹ for
 ##### the metric slope so that the chain rule cancels discretely for z-only
 ##### fields (using the analytic ∂z∂x from the formulation here instead would
 ##### leave a non-cancelling roundoff).
@@ -69,10 +69,10 @@ const _F = Face
 @inline Oceananigans.Operators.∂yᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, c::Number) = zero(grid)
 @inline Oceananigans.Operators.∂yᶠᶠᶜ(i, j, k, grid::TerrainFollowingGrid, c::Number) = zero(grid)
 
-# `ℑzᵃᵃᶜ` without the bottom and top faces, where ∂ϕ/∂z would read the halos of ϕ: the lowest and
-# highest cells extrapolate from the two interior faces nearest to them.
+# `ℑzEᵃᵃᶜ`, the extrapolating (E) `ℑzᵃᵃᶜ`: it never reads the bottom and top faces, where ∂ϕ/∂z would
+# read the halos of ϕ. The lowest and highest cells extrapolate from the two interior faces nearest to them.
 # TODO: propose upstream, since the AMG bodies of Oceananigans read the same halos.
-@inline function interior_ℑzᵃᵃᶜ(i, j, k, grid, f, args...)
+@inline function ℑzEᵃᵃᶜ(i, j, k, grid, f, args...)
     k⁻ = clamp(k, 2, size(grid, 3) - 1)
     f⁻ = f(i, j, k⁻, grid, args...)
     f⁺ = f(i, j, k⁻ + 1, grid, args...)
@@ -85,28 +85,28 @@ end
 
 @inline function Oceananigans.Operators.∂xᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, ∂zᶜᶜᶠ, ϕ)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, ∂zᶜᶜᶠ, ϕ)
     ∂x_z = Oceananigans.Operators.∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂xᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, ∂zᶜᶜᶠ, f, args...)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, ∂zᶜᶜᶠ, f, args...)
     ∂x_z = Oceananigans.Operators.∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂xᶜᶜᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂x_at_r = δxᶜᶜᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶜᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶜᵃᵃ, ∂zᶠᶜᶠ, ϕ)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶜᵃᵃ, ∂zᶠᶜᶠ, ϕ)
     ∂x_z = Oceananigans.Operators.∂x_zᶜᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂xᶜᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂x_at_r = δxᶜᶜᶜ(i, j, k, grid, f, args...) * Δx⁻¹ᶜᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶜᵃᵃ, ∂zᶠᶜᶠ, f, args...)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶜᵃᵃ, ∂zᶠᶜᶠ, f, args...)
     ∂x_z = Oceananigans.Operators.∂x_zᶜᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
@@ -127,28 +127,28 @@ end
 
 @inline function Oceananigans.Operators.∂xᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂x_at_r = δxᶜᶠᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶜᵃᵃ, ∂zᶠᶠᶠ, ϕ)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶜᵃᵃ, ∂zᶠᶠᶠ, ϕ)
     ∂x_z = Oceananigans.Operators.∂x_zᶜᶠᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂xᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂x_at_r = δxᶜᶠᶜ(i, j, k, grid, f, args...) * Δx⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶜᵃᵃ, ∂zᶠᶠᶠ, f, args...)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶜᵃᵃ, ∂zᶠᶠᶠ, f, args...)
     ∂x_z = Oceananigans.Operators.∂x_zᶜᶠᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂xᶠᶠᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂x_at_r = δxᶠᶠᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶠᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, ∂zᶜᶠᶠ, ϕ)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, ∂zᶜᶠᶠ, ϕ)
     ∂x_z = Oceananigans.Operators.∂x_zᶠᶠᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂xᶠᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂x_at_r = δxᶠᶠᶜ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, ∂zᶜᶠᶠ, f, args...)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, ∂zᶜᶠᶠ, f, args...)
     ∂x_z = Oceananigans.Operators.∂x_zᶠᶠᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
@@ -159,28 +159,28 @@ end
 
 @inline function Oceananigans.Operators.∂yᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, ϕ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, ∂zᶜᶜᶠ, ϕ)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, ∂zᶜᶜᶠ, ϕ)
     ∂y_z = Oceananigans.Operators.∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂yᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, f, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, ∂zᶜᶜᶠ, f, args...)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, ∂zᶜᶜᶠ, f, args...)
     ∂y_z = Oceananigans.Operators.∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂yᶜᶜᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂y_at_r = δyᶜᶜᶜ(i, j, k, grid, ϕ) * Δy⁻¹ᶜᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶜᵃ, ∂zᶜᶠᶠ, ϕ)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶜᵃ, ∂zᶜᶠᶠ, ϕ)
     ∂y_z = Oceananigans.Operators.∂y_zᶜᶜᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂yᶜᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂y_at_r = δyᶜᶜᶜ(i, j, k, grid, f, args...) * Δy⁻¹ᶜᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶜᵃ, ∂zᶜᶠᶠ, f, args...)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶜᵃ, ∂zᶜᶠᶠ, f, args...)
     ∂y_z = Oceananigans.Operators.∂y_zᶜᶜᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
@@ -201,28 +201,28 @@ end
 
 @inline function Oceananigans.Operators.∂yᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂y_at_r = δyᶠᶜᶜ(i, j, k, grid, ϕ) * Δy⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶜᵃ, ∂zᶠᶠᶠ, ϕ)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶜᵃ, ∂zᶠᶠᶠ, ϕ)
     ∂y_z = Oceananigans.Operators.∂y_zᶠᶜᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂yᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂y_at_r = δyᶠᶜᶜ(i, j, k, grid, f, args...) * Δy⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶜᵃ, ∂zᶠᶠᶠ, f, args...)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶜᵃ, ∂zᶠᶠᶠ, f, args...)
     ∂y_z = Oceananigans.Operators.∂y_zᶠᶜᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂yᶠᶠᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂y_at_r = δyᶠᶠᶜ(i, j, k, grid, ϕ) * Δy⁻¹ᶠᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, ∂zᶠᶜᶠ, ϕ)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, ∂zᶠᶜᶠ, ϕ)
     ∂y_z = Oceananigans.Operators.∂y_zᶠᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
 
 @inline function Oceananigans.Operators.∂yᶠᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f::Function, args...)
     ∂y_at_r = δyᶠᶠᶜ(i, j, k, grid, f, args...) * Δy⁻¹ᶠᶠᶜ(i, j, k, grid)
-    ∂z_ϕ = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, ∂zᶠᶜᶠ, f, args...)
+    ∂z_ϕ = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, ∂zᶠᶜᶠ, f, args...)
     ∂y_z = Oceananigans.Operators.∂y_zᶠᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_ϕ
 end
