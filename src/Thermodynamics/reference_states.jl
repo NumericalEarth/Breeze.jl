@@ -236,8 +236,7 @@ field is aliased into a `ValueBoundaryCondition` by [`surface_boundary_value`](@
 column kernels, so a write that skipped it would leave both stale.
 """
 function set_surface_state!(field, value)
-    set!(field, value)
-    fill_halo_regions!(field)
+    set_reference_field!(field, value)
     return field
 end
 
@@ -797,13 +796,11 @@ function materialize_reference_state(grid, constants, base_pressure::Number,
 
     ρ_bcs = FieldBoundaryConditions(grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(ρˢ)))
     ρᵣ = Field{LX, LY, Center}(grid, boundary_conditions=ρ_bcs)
-    set!(ρᵣ, z -> hydrostatic_density(z, p₀, θᵣ, pˢᵗ, constants))
-    fill_halo_regions!(ρᵣ)
+    set_reference_field!(ρᵣ, z -> hydrostatic_density(z, p₀, θᵣ, pˢᵗ, constants))
 
     p_bcs = FieldBoundaryConditions(grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(pˢ)))
     pᵣ = Field{LX, LY, Center}(grid, boundary_conditions=p_bcs)
-    set!(pᵣ, z -> hydrostatic_pressure(z, p₀, θᵣ, pˢᵗ, constants))
-    fill_halo_regions!(pᵣ)
+    set_reference_field!(pᵣ, z -> hydrostatic_pressure(z, p₀, θᵣ, pˢᵗ, constants))
 
     if discrete_hydrostatic_balance
         g = constants.gravitational_acceleration
@@ -811,8 +808,7 @@ function materialize_reference_state(grid, constants, base_pressure::Number,
     end
 
     Tᵣ = Field{LX, LY, Center}(grid)
-    set!(Tᵣ, z -> hydrostatic_temperature(z, p₀, θᵣ, pˢᵗ, constants))
-    fill_halo_regions!(Tᵣ)
+    set_reference_field!(Tᵣ, z -> hydrostatic_temperature(z, p₀, θᵣ, pˢᵗ, constants))
 
     return ReferenceState(p₀, pˢ, ρˢ, Tˢ, θ₀, pˢᵗ, pᵣ, ρᵣ, Tᵣ, qᵛᵣ, qˡᵣ, qⁱᵣ)
 end
@@ -1326,8 +1322,7 @@ function ExnerReferenceState(grid, constants=ThermodynamicConstants(eltype(grid)
                                                    vapor_mass_fraction, pˢᵗ, constants)
 
             θᵣ = CenterField(grid)
-            set!(θᵣ, potential_temperature)
-            fill_halo_regions!(θᵣ)
+            set_reference_field!(θᵣ, potential_temperature)
 
             πᵣ = CenterField(grid)
             pᵣ = CenterField(grid)
@@ -1337,8 +1332,7 @@ function ExnerReferenceState(grid, constants=ThermodynamicConstants(eltype(grid)
 
             qᵛᵣ = vapor_mass_fraction === nothing ? ZeroField(FT) :
                   let qf = CenterField(grid)
-                      set!(qf, vapor_mass_fraction)
-                      fill_halo_regions!(qf)
+                      set_reference_field!(qf, vapor_mass_fraction)
                       qf
                   end
 
@@ -1357,8 +1351,7 @@ function ExnerReferenceState(grid, constants=ThermodynamicConstants(eltype(grid)
 
             loc = (nothing, nothing, Center())
             θᵣ = Field{Nothing, Nothing, Center}(column_grid)
-            set!(θᵣ, potential_temperature)
-            fill_halo_regions!(θᵣ)
+            set_reference_field!(θᵣ, potential_temperature)
 
             πᵣ = Field{Nothing, Nothing, Center}(column_grid)
             # θ at the bottom face, which is where the bottom boundary values below live.
@@ -1491,13 +1484,20 @@ reference_moisture_field(::Nothing, grid) = ZeroField(eltype(grid))
 
 function reference_moisture_field(value, grid)
     field = Field{Nothing, Nothing, Center}(grid)
-    set!(field, value)
-    fill_halo_regions!(field)
+    set_reference_field!(field, value)
     return field
 end
 
-# set! and fill_halo_regions! are no-ops for ZeroField
-set_reference_field!(field, value) = (set!(field, value); fill_halo_regions!(field); nothing)
+# The compiler cannot infer the whole type of a field that a constructor builds, because the size and offsets of the
+# data are part of it. The barriers keep it from inferring `set!` and `fill_halo_regions!` for such a partly known
+# type, which covers methods that never run and takes seconds on a multi-region grid.
+function set_reference_field!(field, value)
+    Base.inferencebarrier(set!)(field, value)
+    Base.inferencebarrier(fill_halo_regions!)(field)
+    return nothing
+end
+
+# Skip both calls for a ZeroField
 set_reference_field!(::ZeroField, value) = nothing
 
 #####
@@ -1519,8 +1519,7 @@ This function is useful for:
 - Runtime: calling from a callback to keep the reference state close to the evolving mean state
 """
 function compute_reference_state!(ref::ReferenceState, T̄, q̄ᵛ, q̄ˡ, q̄ⁱ, constants)
-    set!(ref.temperature, T̄)
-    fill_halo_regions!(ref.temperature)
+    set_reference_field!(ref.temperature, T̄)
     set_reference_field!(ref.vapor_mass_fraction, q̄ᵛ)
     set_reference_field!(ref.liquid_mass_fraction, q̄ˡ)
     set_reference_field!(ref.ice_mass_fraction, q̄ⁱ)
