@@ -1231,6 +1231,59 @@ end
         @test implicit > 0
     end
 
+    @testset "melting dry ice leaves its vapor share to cloud and rain [$FT]" for FT in test_float_types()
+        constants = ThermodynamicConstants(FT)
+        p3 = PredictedParticlePropertiesMicrophysics(FT)
+        ρ = FT(1)
+        P = FT(8e4)
+        T = FT(275)
+        nᶜˡ = FT(2e8)
+        z = zero(FT)
+
+        # Above freezing P3 takes saturation over ice to be saturation over liquid
+        qᵛ⁺ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
+        transport = air_transport_properties(T, P, constants)
+
+        # The same air, forcing, cloud and rain, with dry ice or without it
+        function vapor_rates(qⁱ, nⁱ; qᶜˡ, qʳ, nʳ, vapor_excess, temperature_tendency)
+            qᵛ = qᵛ⁺ + vapor_excess
+            q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ, z)
+            cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+            return PPP.coupled_saturation_adjustment_rates(
+                p3, qᶜˡ, qʳ, nʳ, qⁱ, z, nⁱ, qᵛ, qᵛ⁺, qᵛ⁺, z, FT(400), T, P, ρ,
+                constants, transport, q, cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ, temperature_tendency, z)
+        end
+
+        qⁱ = FT(3e-3)
+        nⁱ = FT(3e5)
+        cloud_and_rain = (qᶜˡ = FT(1e-4), qʳ = FT(2e-4), nʳ = FT(2e4))
+
+        # Supersaturated: the ice does not grow, so cloud and rain condense as in ice-free air
+        for temperature_tendency in (z, FT(-0.01))
+            air = (; cloud_and_rain..., vapor_excess = FT(1e-4), temperature_tendency)
+            rates = vapor_rates(qⁱ, nⁱ; air...)
+            ice_free = vapor_rates(z, z; air...)
+            @test rates.deposition == 0
+            @test ice_free.condensation > 0
+            @test ice_free.rain_condensation > 0
+            @test rates.condensation ≈ ice_free.condensation
+            @test rates.rain_condensation ≈ ice_free.rain_condensation
+        end
+
+        # Subsaturated: the ice sublimates, and keeps its share of the vapor deficit
+        air = (; cloud_and_rain..., vapor_excess = FT(-1e-4), temperature_tendency = z)
+        rates = vapor_rates(qⁱ, nⁱ; air...)
+        ice_free = vapor_rates(z, z; air...)
+        @test rates.deposition < 0
+        @test ice_free.condensation < rates.condensation < 0
+        @test 0 < rates.rain_evaporation < ice_free.rain_evaporation
+
+        # Supersaturated air that warms, without cloud or rain: only the ice relaxes the vapor. Its growth
+        # must be found with its own share in the total, or the warming turns into spurious sublimation.
+        rates = vapor_rates(qⁱ, nⁱ; qᶜˡ = z, qʳ = z, nʳ = z, vapor_excess = FT(1e-4), temperature_tendency = FT(0.005))
+        @test rates.deposition == 0
+    end
+
     @testset "limit_vapor_rates caps coupled sinks against satadj budget" begin
         FT = Float64
         constants = ThermodynamicConstants(FT)
