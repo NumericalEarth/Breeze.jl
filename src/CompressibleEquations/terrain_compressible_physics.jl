@@ -26,8 +26,8 @@ using Oceananigans: architecture
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Utils: MultiRegionObject
-using Oceananigans.Fields: Field, ZeroField, interior, set!
-using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ,
+using Oceananigans.Fields: Field, OneField, ZeroField, interior, set!
+using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ, Δzᶜᶜᶜ,
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
 using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, NormalFlowBoundaryCondition,
                                       FieldBoundaryConditions, BoundaryCondition, MultiRegionCommunication
@@ -37,7 +37,7 @@ using Oceananigans.Grids: halo_size, inflate_halo_size
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
                                               SlopeInsideInterpolation,
                                               TerrainFollowingGrid, ∂z∂x, ∂z∂y,
-                                              chain_rule_face_index, chain_rule_∂zᶜᶜᶠ
+                                              interior_ℑzᵃᵃᶜ, chain_rule_face_index, chain_rule_∂zᶜᶜᶠ
 using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!, vertical_distance_to_face,
                              newton_hydrostatic_pressure, moist_reference_constants,
                              moist_hydrostatic_pressure, VaporEquivalentExponent
@@ -256,14 +256,14 @@ end
 
 @inline function ∂xTᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
     ∂x_at_r = δxTᶠᵃᵃ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_f = ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, chain_rule_∂zTᶜᶜᶠ, f, args...)
+    ∂z_f = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, ∂zTᶜᶜᶠ, f, args...)
     ∂x_z = ∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_f
 end
 
 @inline function ∂yTᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
     ∂y_at_r = δyTᵃᶠᵃ(i, j, k, grid, f, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_f = ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, chain_rule_∂zTᶜᶜᶠ, f, args...)
+    ∂z_f = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, ∂zTᶜᶜᶠ, f, args...)
     ∂y_z = ∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_f
 end
@@ -440,9 +440,7 @@ end
                                                         ρθ′, Cᴸ)
     ∂x_p′ = δxTᶠᵃᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) *
             Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ,
-                       slope_x_times_∂z_linearized_pressure,
-                       ρθ′, Cᴸ)
+    correction = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, slope_x_times_∂z_linearized_pressure, ρθ′, Cᴸ)
     return ∂x_p′ - correction
 end
 
@@ -451,9 +449,7 @@ end
                                                         ρθ′, Cᴸ)
     ∂y_p′ = δyTᵃᶠᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) *
             Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ,
-                       slope_y_times_∂z_linearized_pressure,
-                       ρθ′, Cᴸ)
+    correction = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, slope_y_times_∂z_linearized_pressure, ρθ′, Cᴸ)
     return ∂y_p′ - correction
 end
 
@@ -684,13 +680,13 @@ end
 
 @inline function terrain_x_gradient(i, j, k, grid, ::SlopeInsideInterpolation, args...)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z, args...)
+    correction = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z, args...)
     return ∂x_at_r - correction
 end
 
 @inline function terrain_y_gradient(i, j, k, grid, ::SlopeInsideInterpolation, args...)
     ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_times_∂z, args...)
+    correction = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_times_∂z, args...)
     return ∂y_at_r - correction
 end
 
@@ -1028,5 +1024,107 @@ function AtmosphereModels.reset_reference_state!(model::TerrainCompressibleModel
                                      standard_pressure(dynamics),
                                      model.thermodynamic_constants)
 
+    set_reference_profile!(dynamics.reference_potential_temperature, ref_spec.reference_potential_temperature)
+
     return nothing
+end
+
+#####
+##### Advective-form transport of the reference potential temperature
+#####
+##### The contravariant vertical momentum ρw̃ = ρw − s ℑzℑx(ρu) averages ρu vertically onto the
+##### z-faces, and that average vanishes for a ρu that alternates in sign from level to level. In
+##### the flux form ∇·(ρ𝐔̃ θ), the s ρu part of the vertical flux is what cancels the transport of a
+##### height-dependent θ along the sloping coordinate surfaces; for that 2Δz pattern it cancels
+##### nothing, and the flux form makes θ′ = −u s ∂θ/∂z out of a flow that crosses no isentrope.
+##### The θ′ drives buoyancy, the buoyancy w, and a stratified atmosphere at rest over terrain
+##### grows a grid-scale mode (e-folding ≈ 19 min for N = 0.01 s⁻¹ over slopes of 0.5, faster at
+##### finer resolution).
+#####
+##### The ρθ tendency therefore transports the reference profile θᵣ(z) in advective form,
+#####
+#####   ∇·(ρ𝐔̃ θᵣ) = θᵣ ∇·(ρ𝐔̃) + ρw ∂θᵣ/∂z,
+#####
+##### which holds for any θᵣ that depends on height alone and reads the Cartesian ρw, which the
+##### 2Δz pattern of ρu does not reach. Only θ − θᵣ goes through the flux form. Both divergences
+##### use the model's advection scheme, so the two forms differ by truncation error alone and the
+##### correction keeps whatever explicit fraction an adaptive-implicit vertical scheme transports.
+##### The total ρθ is conserved to that truncation error rather than to round-off.
+#####
+##### TODO: moisture and the static-energy formulation transport stratified profiles too, and need
+##### the same treatment once a reference profile of them is kept.
+
+# A reference profile cᵣ(z) of a transported scalar, sampled at the cell centers of a
+# terrain-following grid at each cell's own height, with its vertical derivative on the z-faces.
+struct ReferenceProfile{V, D}
+    values :: V              # cᵣ at (Center, Center, Center)
+    vertical_derivative :: D # ∂cᵣ/∂z at (Center, Center, Face)
+end
+
+@regional ReferenceProfile
+
+Adapt.adapt_structure(to, profile::ReferenceProfile) =
+    ReferenceProfile(adapt(to, profile.values), adapt(to, profile.vertical_derivative))
+
+build_reference_potential_temperature(grid, ::TerrainMetrics, ::Nothing, ref_spec) = nothing
+
+function build_reference_potential_temperature(grid, ::TerrainMetrics, reference_state, ref_spec)
+    θᵣ, _ = terrain_reference_profiles(ref_spec)
+    profile = ReferenceProfile(CenterField(grid), ZFaceField(grid))
+    set_reference_profile!(profile, θᵣ)
+    return profile
+end
+
+set_reference_profile!(::Nothing, profile_function) = nothing
+
+function set_reference_profile!(profile::ReferenceProfile, profile_function)
+    grid = profile.values.grid
+    set!(profile.values, HeightProfile(profile_function))
+    fill_halo_regions!(profile.values)
+    arch = architecture(grid)
+    Nz = size(grid, 3)
+    @apply_regionally launch!(arch, grid, :xy, _compute_reference_profile_derivative!,
+                              profile.vertical_derivative, profile.values, grid, Nz)
+    fill_halo_regions!(profile.vertical_derivative)
+    return profile
+end
+
+# ∂cᵣ/∂z between adjacent centers of each column, in physical height. The ground and lid faces,
+# where the flow crosses the coordinate surface through ρw = s ρu, extrapolate linearly from the two
+# interior faces nearest to them (a column of fewer than three cells copies its one interior face).
+@kernel function _compute_reference_profile_derivative!(∂z_cᵣ, cᵣ, grid, Nz)
+    i, j = @index(Global, NTuple)
+
+    for k in 2:Nz
+        Δz = physical_heightᶜᶜᶜ(i, j, k, grid) - physical_heightᶜᶜᶜ(i, j, k-1, grid)
+        @inbounds ∂z_cᵣ[i, j, k] = (cᵣ[i, j, k] - cᵣ[i, j, k-1]) / Δz
+    end
+
+    @inbounds begin
+        if Nz ≥ 3
+            ∂z_cᵣ[i, j, 1] = 2 * ∂z_cᵣ[i, j, 2] - ∂z_cᵣ[i, j, 3]
+            ∂z_cᵣ[i, j, Nz+1] = 2 * ∂z_cᵣ[i, j, Nz] - ∂z_cᵣ[i, j, Nz-1]
+        elseif Nz == 2
+            ∂z_cᵣ[i, j, 1] = ∂z_cᵣ[i, j, 2]
+            ∂z_cᵣ[i, j, 3] = ∂z_cᵣ[i, j, 2]
+        end
+    end
+end
+
+@inline AtmosphereModels.reference_profile_transport_correction(i, j, k, grid, dynamics::TerrainCompressibleDynamics,
+                                                                advection, ρ, velocities, model_fields) =
+    profile_transport_correction(i, j, k, grid, dynamics.reference_potential_temperature,
+                                 advection, ρ, velocities, model_fields.ρw)
+
+@inline profile_transport_correction(i, j, k, grid, ::Nothing, advection, ρ, velocities, ρw) = zero(grid)
+
+@inline ρw_times_∂z_profile(i, j, k, grid, ρw, ∂z_cᵣ) = @inbounds ρw[i, j, k] * ∂z_cᵣ[i, j, k]
+
+# ∇·(ρ𝐔̃ cᵣ) − cᵣ ∇·(ρ𝐔̃) − ρw ∂cᵣ/∂z: added to −∇·(ρ𝐔̃ c), it leaves −∇·(ρ𝐔̃ (c − cᵣ)) − cᵣ ∇·(ρ𝐔̃) − ρw ∂cᵣ/∂z.
+@inline function profile_transport_correction(i, j, k, grid, profile::ReferenceProfile, advection, ρ, velocities, ρw)
+    cᵣ = profile.values
+    flux_form = div_ρUc(i, j, k, grid, advection, ρ, velocities, cᵣ)
+    mass_divergence = div_ρUc(i, j, k, grid, advection, ρ, velocities, OneField(eltype(grid)))
+    vertical = ℑzᵃᵃᶜ(i, j, k, grid, ρw_times_∂z_profile, ρw, profile.vertical_derivative)
+    return @inbounds flux_form - cᵣ[i, j, k] * mass_divergence - vertical
 end

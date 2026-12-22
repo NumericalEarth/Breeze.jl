@@ -11,6 +11,11 @@ using Oceananigans.Utils: sum_of_velocities
 @inline div_xy_ρUc(i, j, k, grid, args...) = zero(grid)
 @inline c_div_ρU(i, j, k, grid, args...) = zero(grid)
 
+# Takes the transport of a height-dependent reference profile of the thermodynamic variable out of
+# the flux form, on grids where that form does not cancel it (terrain-following coordinates; see
+# `terrain_compressible_physics.jl`).
+@inline reference_profile_transport_correction(i, j, k, grid, args...) = zero(grid)
+
 # Split-explicit substepping zeros the vertical PGF and buoyancy from the explicit
 # tendency; the fast substep loop re-applies them from the linearized perturbation
 # formulas. Other time discretizations (e.g. ExplicitTimeStepping) fall through to
