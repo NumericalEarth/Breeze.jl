@@ -963,6 +963,90 @@ end
                                       clipping_rime_volume)
     end
 
+    # The re-projections above shrink the cyclic withdrawals geometrically but, after a finite
+    # number of passes, a donor can still be charged against a source that a later budget
+    # reduced (rain against the shedding and melting that the ice budgets cut). Close the cycle
+    # with one common factor φ on every transfer among rain, dry ice and the coating, and on
+    # their sinks to vapor. For each of the four reservoirs x (dry ice `i`, rain `r`, total ice
+    # `ti` and coating `wi`), let q̃ˣ be its content plus what vapor and cloud supply over τ, and
+    # q̇ˣ_net the net rate of its coupled transfers. φ is the largest factor, at most one, with
+    #
+    #     q̃ˣ + φ τ q̇ˣ_net ≥ 0    for every x.
+    #
+    # The supplies from vapor and cloud are already limited by their own donors and are left as
+    # they are. Every transfer is scaled on both of its sides, so water is conserved, and φ is
+    # exactly one wherever the passes above already balance the budgets. The rates are named as
+    # in the P3 notation of the documentation; a pair of species is donor, then recipient.
+    τ = sink_timescale
+
+    # Supplies from vapor and cloud
+    q̇_dep = max(0, deposition)
+    q̇_nucl = nucleation_mass
+    q̇_auto = autoconversion
+    q̇_accr = accretion
+    q̇_wsh = wet_growth_shedding
+    q̇ᶜˡ_rime = cloud_riming
+    q̇ᶜˡ_immf = cloud_freezing_mass
+    q̇ᶜˡ_wet = wet_growth_cloud
+    q̇ᶜˡʷⁱ_col = cloud_warm_to_ice
+    q̇ᶜˡʳ_col = cloud_warm_to_rain
+    q̇ʳ_cond = rain_condensation * liquid_weight
+    q̇ʷⁱ_cond = coating_condensation
+
+    # Coupled transfers, and sinks to vapor
+    q̇ʳ_rime = rain_riming
+    q̇ʳ_immf = rain_freezing_mass
+    q̇ʳ_col = rain_warm_collection
+    q̇ʳ_wet = wet_growth_rain
+    q̇ʳ_evap = ifelse(implicit_evaporation, zero(FT), rain_evaporation)
+    q̇_mltᵖ = partial_melting
+    q̇_mltᶠ = complete_melting
+    q̇_shed = shedding
+    q̇_refr = refreezing
+    q̇_sub = max(0, -deposition)
+    q̇ʷⁱ_evap = coating_evaporation
+
+    q̃ⁱ = max(0, qⁱ) + τ * (q̇_dep + q̇ᶜˡ_rime + q̇_nucl + q̇ᶜˡ_immf)
+    q̃ʳ = max(0, qʳ) + τ * (q̇_auto + q̇_accr + q̇_wsh + q̇ᶜˡʳ_col + q̇ʳ_cond)
+    q̃ᵗⁱ = max(0, total_ice_mass(qⁱ, qʷⁱ_budget)) +
+          τ * (q̇_dep + q̇ᶜˡ_rime + q̇_nucl + q̇ᶜˡ_immf + q̇ᶜˡʷⁱ_col + q̇ᶜˡ_wet + q̇ʷⁱ_cond)
+    q̃ʷⁱ = max(0, qʷⁱ_budget) + τ * (q̇ᶜˡʷⁱ_col + q̇ᶜˡ_wet + q̇ʷⁱ_cond)
+
+    q̇ⁱ_net = q̇ʳ_rime + q̇_refr + q̇ʳ_immf - q̇_mltᵖ - q̇_mltᶠ - q̇_sub
+    q̇ʳ_net = q̇_mltᶠ + q̇_shed - q̇ʳ_rime - q̇ʳ_immf - q̇ʳ_col - q̇ʳ_wet - q̇ʳ_evap
+    q̇ᵗⁱ_net = q̇ʳ_rime + q̇ʳ_immf + q̇ʳ_col + q̇ʳ_wet - q̇_mltᶠ - q̇_sub - q̇_shed - q̇ʷⁱ_evap
+    q̇ʷⁱ_net = q̇_mltᵖ + q̇ʳ_col + q̇ʳ_wet - q̇_shed - q̇_refr - q̇ʷⁱ_evap
+
+    φ = min(sink_limiting_factor(max(0, -q̇ⁱ_net), q̃ⁱ, τ),
+            sink_limiting_factor(max(0, -q̇ʳ_net), q̃ʳ, τ),
+            sink_limiting_factor(max(0, -q̇ᵗⁱ_net), q̃ᵗⁱ, τ),
+            sink_limiting_factor(max(0, -q̇ʷⁱ_net), q̃ʷⁱ, τ))
+
+    rain_riming = φ * q̇ʳ_rime
+    rain_freezing_mass = φ * q̇ʳ_immf
+    rain_warm_collection = φ * q̇ʳ_col
+    wet_growth_rain = φ * q̇ʳ_wet
+    rain_evaporation = ifelse(implicit_evaporation, rain_evaporation, φ * rain_evaporation)
+    partial_melting = φ * q̇_mltᵖ
+    complete_melting = φ * q̇_mltᶠ
+    shedding = φ * q̇_shed
+    refreezing = φ * q̇_refr
+    deposition = ifelse(deposition < 0, φ * deposition, deposition)
+    coating_evaporation = φ * q̇ʷⁱ_evap
+
+    # The number, rime and clipping companions of the scaled transfers
+    rain_riming_number = φ * rain_riming_number
+    rain_freezing_number = φ * rain_freezing_number
+    rain_warm_collection_number = φ * rain_warm_collection_number
+    melting_number = φ * melting_number
+    shedding_number = φ * shedding_number
+    sublimation_number = φ * sublimation_number
+    clipping_dry_mass = φ * clipping_dry_mass
+    clipping_rime_mass = φ * clipping_rime_mass
+    clipping_rime_volume = φ * clipping_rime_volume
+    wet_growth_excess_rain = φ * wet_growth_excess_rain
+    wet_growth_shedding_number = (wet_growth_shedding + wet_growth_excess_rain) / parameters.shed_drop_mass
+
     qⁱ_total_coat = max(total_ice_mass(qⁱ, qʷⁱ), FT(parameters.floors.mass_scale))
     coating_evaporation_number = coating_evaporation * safe_divide(max(0, nⁱ), qⁱ_total_coat, zero(FT))
 

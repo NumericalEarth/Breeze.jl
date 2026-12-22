@@ -28,7 +28,7 @@ using Breeze.Utils: sum_properties
 
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.BoundaryConditions: BoundaryCondition, NormalFlow
-using Oceananigans.Fields: set!, ZeroField, ZFaceField
+using Oceananigans.Fields: Field, set!, ZeroField, ZFaceField
 using Oceananigans.Operators: Azᶜᶜᶠ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ, V⁻¹ᶜᶜᶜ, δzᵃᵃᶜ
 
 #####
@@ -942,6 +942,17 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
+Update the auxiliary fields of `microphysics` that are not local to a grid point, such as a
+reduction over each column, from the current state of `model`. Called by `update_state!`
+after `model.temperature` and the pointwise auxiliary fields
+([`update_microphysical_auxiliaries!`](@ref)) are computed, and before their halos are filled.
+Does nothing by default.
+"""
+update_microphysical_column_auxiliaries!(microphysics, model) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
 Update all microphysical fields at grid point `(i, j, k)`.
 
 This orchestrating function:
@@ -1705,10 +1716,26 @@ Building the returned `Field` assembles a kernel operation, so construct it once
 Arguments:
 - `model`: An [`AtmosphereModel`](@ref) with a microphysics scheme
 
-The generic method is implemented in `Breeze.Advection`, which owns the flux kernel and is
+The generic methods are implemented in `Breeze.Advection`, which owns the flux kernel and is
 loaded after this module.
 """
 bottom_precipitation_flux(model) = bottom_precipitation_flux(model, model.microphysics)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return only the liquid or the frozen part of the bottom precipitation flux, with the same phase
+names as [`precipitation_rate`](@ref). The frozen part is the ice fraction of every sedimenting
+condensate (see [`condensate_liquid_fraction`](@ref)), and the liquid part is the rest of the flux.
+
+Arguments:
+- `model`: An [`AtmosphereModel`](@ref) with a microphysics scheme
+- `phase`: Either `:liquid` or `:ice`
+"""
+bottom_precipitation_flux(model, phase::Symbol) = bottom_precipitation_flux(model, model.microphysics, Val(phase))
+
+bottom_precipitation_flux(model, microphysics, ::Val{:liquid}) =
+    Field(bottom_precipitation_flux(model, microphysics) - bottom_precipitation_flux(model, microphysics, Val(:ice)))
 
 #####
 ##### Precipitation flux profile diagnostic
