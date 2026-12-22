@@ -160,7 +160,6 @@ function launch_ssp_rk3_substep!(model, Δt, α)
 
     field_numbers = ntuple(identity, Val(length(names)))
 
-    # `map` over the tuples is unrolled; a `for` loop over fields of different types boxes each one.
     map(field_numbers, names, values(prognostic), values(U⁰), values(Gⁿ)) do field_number, name, u, u⁰, G
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
         launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, α, key)
@@ -259,7 +258,6 @@ Copy prognostic fields to `U⁰` storage for use in later RK3 stages.
 """
 function store_initial_state!(model)
     U⁰ = model.timestepper.U⁰
-    # `map` over the tuples is unrolled; a `for` loop over fields of different types boxes each one.
     map(copy_parent!, values(U⁰), values(prognostic_fields(model)))
     return nothing
 end
