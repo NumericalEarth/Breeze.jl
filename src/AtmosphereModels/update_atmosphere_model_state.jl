@@ -343,6 +343,8 @@ function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
                               model.microphysical_fields,
                               model.moisture_density)
 
+    @apply_regionally update_microphysical_column_auxiliaries!(model.microphysics, model)
+
     fill_halo_regions!(model.temperature)
     fill_halo_regions!(model.microphysical_fields, boundary_condition_args(model)...)
     fill_halo_regions!(model.formulation)
