@@ -1699,10 +1699,6 @@ flux evaluated at the current state rather than a time-integrated mass-loss diag
 Schemes that move precipitation by internal means (such as `DCMIP2016KM`) extend
 `bottom_precipitation_flux(model, microphysics)` instead.
 
-The keyword argument `phase` selects the frozen (`:ice`) or the liquid (`:liquid`) part of the
-flux. The frozen part is the ice fraction of every sedimenting condensate (see
-[`condensate_liquid_fraction`](@ref)), and the liquid part is the rest of the flux.
-
 Building the returned `Field` assembles a kernel operation, so construct it once and
 `compute!` it repeatedly rather than calling this inside a callback.
 
@@ -1712,10 +1708,20 @@ Arguments:
 The generic methods are implemented in `Breeze.Advection`, which owns the flux kernel and is
 loaded after this module.
 """
-function bottom_precipitation_flux(model; phase = nothing)
-    isnothing(phase) && return bottom_precipitation_flux(model, model.microphysics)
-    return bottom_precipitation_flux(model, model.microphysics, Val(phase))
-end
+bottom_precipitation_flux(model) = bottom_precipitation_flux(model, model.microphysics)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return only the liquid or the frozen part of the bottom precipitation flux, with the same phase
+names as [`precipitation_rate`](@ref). The frozen part is the ice fraction of every sedimenting
+condensate (see [`condensate_liquid_fraction`](@ref)), and the liquid part is the rest of the flux.
+
+Arguments:
+- `model`: An [`AtmosphereModel`](@ref) with a microphysics scheme
+- `phase`: Either `:liquid` or `:ice`
+"""
+bottom_precipitation_flux(model, phase::Symbol) = bottom_precipitation_flux(model, model.microphysics, Val(phase))
 
 bottom_precipitation_flux(model, microphysics, ::Val{:liquid}) =
     Field(bottom_precipitation_flux(model, microphysics) - bottom_precipitation_flux(model, microphysics, Val(:ice)))

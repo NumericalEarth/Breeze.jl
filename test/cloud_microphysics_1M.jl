@@ -1477,8 +1477,8 @@ end
     @test @allowscalar flux[1, 1] ≈ -ρ_face * (wʳ * qʳ + wˢⁿ * qˢⁿ)
 
     # Computing the rain also computes the snow that it leaves out of the whole flux
-    rain = compute!(bottom_precipitation_flux(model; phase=:liquid))
-    snow = compute!(bottom_precipitation_flux(model; phase=:ice))
+    rain = compute!(bottom_precipitation_flux(model, :liquid))
+    snow = compute!(bottom_precipitation_flux(model, :ice))
     @test @allowscalar rain[1, 1] ≈ -ρ_face * wʳ * qʳ
     @test @allowscalar snow[1, 1] ≈ -ρ_face * wˢⁿ * qˢⁿ
 end
