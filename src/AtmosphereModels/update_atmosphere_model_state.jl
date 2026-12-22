@@ -314,7 +314,7 @@ function compute_auxiliary_variables!(model; fill_momentum = true, fill_density 
     # closure arrays (e.g. CATKE) have non-`nothing` closure fields and are handled as usual.
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
         # Oceananigans closures launch on `model.grid`, so a multi-region model computes them region by region
-        @apply_regionally compute_extended_closure_fields!(model.closure_fields, model.closure, model)
+        compute_closure_fields_by_region!(model.closure_fields, model.closure, model)
         # The local fill imposes the boundary conditions of the closure fields and the periodic
         # images within a rank. Nothing is exchanged between ranks: the halo cells the tendencies
         # read have just been computed.
@@ -359,6 +359,18 @@ closure_fields_kernel_parameters(grid, ::LagrangianAveragedDynamicSmagorinsky) =
 compute_extended_closure_fields!(closure_fields, closure, model) =
     compute_closure_fields!(closure_fields, closure, model;
                             parameters = closure_fields_kernel_parameters(model.grid, closure))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Compute the fields of `closure` of the whole `model`, region by region on a multi-region grid. A closure whose
+fields need a halo fill between two of their kernels extends this function, because a halo fill acts on the
+whole field of a multi-region grid and cannot be part of a regional launch.
+"""
+function compute_closure_fields_by_region!(closure_fields, closure, model)
+    @apply_regionally compute_extended_closure_fields!(closure_fields, closure, model)
+    return nothing
+end
 
 # Each closure of a tuple over its own region
 compute_extended_closure_fields!(::Tuple{}, ::Tuple{}, model) = nothing
