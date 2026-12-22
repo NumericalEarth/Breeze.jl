@@ -302,7 +302,7 @@ end
 @inline with_terrain_residual(ρw̃′, i, j, k, grid, residual) =
     ρw̃′ + terrain_vertical_transport_momentum(i, j, k, grid, residual.ρu, residual.ρv, residual.ρw)
 
-fill_residual_halos!(residual::NamedTuple, model::TerrainCompressibleModel) = foreach(fill_halo_regions!, residual)
+fill_residual_halos!(residual::NamedTuple, model::TerrainCompressibleModel) = fill_residual_field_halos!(residual, model.grid)
 
 @inline function ∇ˣp′(i, j, k, grid,
                                                 dynamics::TerrainCompressibleDynamics,

@@ -14,6 +14,7 @@ using Breeze.RoundingTreatments: rounding_error
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
 using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
 using Oceananigans.Grids: topology, Periodic, Flat
+using Oceananigans.MultiRegion: MultiRegionGrids
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
 using Oceananigans.Utils: launch!, KernelParameters, sum_of_velocities, AdaptiveVerticallyImplicitDiscretization
 using Adapt: Adapt, adapt
@@ -157,6 +158,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     post_loop_scalar_tendencies = multirate_post_loop_scalar_tendencies(substepper, post_loop_scalar_tendencies)
 
     storage = stage_storage(tableau)
+    validate_stage_storage(storage, grid, coefficients)
     fold = fold_stage_increments[]
     folded_names = fold ? (keys(dynamics_prognostic_fields(dynamics))..., :ρu, :ρv, :ρw) : ()
     Uⁿ = outer_step_state_storage(storage, prognostic_fields, U⁰)
@@ -231,6 +233,16 @@ function stage_storage(tableau)
     is_diagonal(β) && is_first_subdiagonal(α) && is_first_subdiagonal(γ) && return TwoRegisterStorage()
     return AccumulatorStorage()
 end
+
+# On a `MultiRegionGrid` only the two-register layout is launched region by region. The accumulators
+# of the other coefficient sets, and the mass fluxes of their scalar correction at the faces between
+# regions, are not.
+validate_stage_storage(storage, grid, coefficients) = nothing
+
+validate_stage_storage(::AccumulatorStorage, ::MultiRegionGrids, coefficients) =
+    throw(ArgumentError("MultirateInfinitesimalStep on a MultiRegionGrid needs a coefficient set with a diagonal β " *
+                        "whose stages use the increment of the stage before alone, such as :ConvexLinearMIS6; " *
+                        "got $coefficients."))
 
 # The step-start state Uⁿ. With `TwoRegisterStorage` nothing else is stored, so it takes the storage
 # of `U⁰`, which another time stepper may share.
@@ -807,10 +819,29 @@ end
 
 # The interior, boundary faces included: no kernel reads the halos of the fields assembled. The
 # terrain-following acoustic loop does read them, so the whole array is covered there.
-stage_assembly_parameters(model, field) = KernelParameters(size(field), (0, 0, 0))
+#
+# The panels of a `MultiRegionGrid` read each other through their halos: the acoustic loop reads the
+# start state of the momentum beside the faces between regions, and the start state is formed where
+# it is read from `Uⁿ` and the prognostic field (`StageStartState`). The halos of both are those the
+# last `update_state!` exchanged, and the exchange is linear, so covering the whole array keeps the
+# halos of every combination assembled here equal to the exchange of that combination.
+struct InteriorCoverage end
+struct HaloCoverage end
 
-stage_assembly_parameters(::TerrainCompressibleAcousticModel, field) =
-    KernelParameters(axes(field.data)...)
+stage_assembly_coverage(model) = stage_assembly_coverage(model, model.grid)
+stage_assembly_coverage(model, grid) = InteriorCoverage()
+stage_assembly_coverage(model, ::MultiRegionGrids) = HaloCoverage()
+stage_assembly_coverage(::TerrainCompressibleAcousticModel, grid) = HaloCoverage()
+stage_assembly_coverage(::TerrainCompressibleAcousticModel, ::MultiRegionGrids) = HaloCoverage()
+
+stage_assembly_parameters(::InteriorCoverage, field) = KernelParameters(size(field), (0, 0, 0))
+stage_assembly_parameters(::HaloCoverage, field) = KernelParameters(axes(field.data)...)
+stage_assembly_parameters(model::AtmosphereModel, field) = stage_assembly_parameters(stage_assembly_coverage(model), field)
+
+# Launch a stage kernel over the points of `field` that `coverage` names. This runs region by region
+# (`@apply_regionally`), so the extent is that of the region's own field.
+launch_stage_kernel!(grid, coverage, field, kernel!, args...) =
+    launch!(architecture(grid), grid, stage_assembly_parameters(coverage, field), kernel!, args...)
 
 # The start state U⁰ = Uⁿ + w Z of one field in stages 2 to s, summed where it is read rather than
 # stored: it is read a few times per stage, when the acoustic loop starts and ends and by the
@@ -1015,8 +1046,8 @@ function assemble_transport_density_tendency!(::TwoRegisterStorage, ts, model, �
     terms, weights = transport_density_increment_forcing(ts, model, Δt)
     wβᵢ = β[i, i] / d[i]
     all(is_known_zero, weights) && isone(wβᵢ) && return nothing
-    launch!(architecture(grid), grid, :xyz, _combine_transport_density_tendency!,
-            ts.substepper.transport_density_tendency, terms, weights, wβᵢ)
+    @apply_regionally launch!(architecture(grid), grid, :xyz, _combine_transport_density_tendency!,
+                              ts.substepper.transport_density_tendency, terms, weights, wβᵢ)
     return nothing
 end
 
@@ -1652,8 +1683,8 @@ function assemble_stage_forcing!(::TwoRegisterStorage, ts, model, Δt, ::Val{nam
     # Nothing to do in stage 1, nor in any stage of Wicker–Skamarock RK3
     all(is_known_zero, weights) && return nothing
 
-    launch!(architecture(grid), grid, stage_assembly_parameters(model, G), _assemble_increment_forcing!,
-            G, grid, split, terms, weights)
+    coverage = stage_assembly_coverage(model)
+    @apply_regionally launch_stage_kernel!(grid, coverage, G, _assemble_increment_forcing!, G, grid, split, terms, weights)
 
     return nothing
 end
@@ -1801,12 +1832,28 @@ end
 # One kernel pass over the points the stages read, rather than a broadcast over the parent arrays.
 function store_outer_step_state!(ts::MultirateInfinitesimalStep, model)
     grid = model.grid
-    arch = architecture(grid)
+    coverage = stage_assembly_coverage(model)
     map(ts.Uⁿ, prognostic_fields(model)) do uⁿ, u
-        launch!(arch, grid, stage_assembly_parameters(model, u), _store_outer_step_state!, uⁿ, u)
+        @apply_regionally launch_stage_kernel!(grid, coverage, u, _store_outer_step_state!, uⁿ, u)
     end
     return nothing
 end
+
+#####
+##### Multi-region grids
+#####
+##### The time stepper and everything it forms where it is read reach launches that run region by
+##### region. Only the two-register layout is launched that way (`validate_stage_storage`).
+#####
+
+@regional MultirateInfinitesimalStep
+@regional StageStartState
+@regional StartStateResidual
+@regional StateIncrement
+@regional WeightedSum
+@regional PredictedStageForcing
+@regional IncrementFromState
+@regional FastSlowTendencySplit
 
 #####
 ##### Time stepping
