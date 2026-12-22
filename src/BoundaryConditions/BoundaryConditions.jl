@@ -61,7 +61,7 @@ using Oceananigans.Operators: ℑxyᶠᶜᵃ, ℑxyᶜᶠᵃ, ℑxᶜᵃᵃ, ℑ
 using Oceananigans.TurbulenceClosures: closure_required_tracers
 
 using Adapt: Adapt
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+using Breeze.Utils: @regional, TYPEDSIGNATURES_WITH_DEFAULTS
 
 #####
 ##### The surface-layer field tuple
