@@ -1178,6 +1178,24 @@ end
 #   ρqˢⁿ: +Sᵃᶜⁿᵛⁱˢⁿ + Sᵃᶜᶜⁱˢⁿ + Sᵃᶜᶜⁱʳ + Sᵃᶜᶜʳⁱ + Sˢᵘᵇˡ − Sᵐᵉˡᵗ + T-routed(Sᵃᶜᶜˡˢⁿ, Sʳˢⁿ, Sˢⁿʳ, α)
 #####
 
+# The liquid and ice channels relax the same vapor reservoir. Integrate
+# their joint, frozen linear relaxation over the upcoming stage, keeping
+# their relative rates. This is exact for a single linear relaxation with
+# fixed coefficients, and an approximation when both phases are active.
+# Apply before the donor budgets so every transfer still enters both sides.
+@inline stage_cloud_rates(::TimescaleSinkBudget, liquid, ice, τˡ, τⁱ) = (liquid, ice)
+
+@inline function stage_cloud_rates(budget::StageSinkBudget, liquid, ice, τˡ, τⁱ)
+    stage = budget.stage
+    Δt = ifelse(AM.stage_interval_is_known(stage), oftype(liquid, stage.Δt), zero(liquid))
+    λˡ = ifelse(iszero(liquid), zero(liquid), inv(τˡ))
+    λⁱ = ifelse(iszero(ice), zero(ice), inv(τⁱ))
+    x = Δt * (λˡ + λⁱ)
+    denominator = ifelse(iszero(x), one(x), x)
+    factor = ifelse(iszero(x), one(x), -expm1(-x) / denominator)
+    return factor * liquid, factor * ice
+end
+
 @inline function mpne1m_tendencies(bμp::MPNE1M, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants,
                                    budget = TimescaleSinkBudget(bμp.categories.τⁿᵘᵐ))
     categories = bμp.categories
@@ -1209,6 +1227,7 @@ end
     Sᵈᵉᵖ = deposition_rate(qᵛ, qᵛ⁺ⁱ, qᶜⁱ, T, 𝒰, τᶜⁱ, constants)
     Sᵈᵉᵖ = ifelse(isnan(Sᵈᵉᵖ), zero(Sᵈᵉᵖ), Sᵈᵉᵖ)
     Sᵈᵉᵖ = ifelse((T > Tᶠ) & (Sᵈᵉᵖ > 0), zero(Sᵈᵉᵖ), Sᵈᵉᵖ)
+    Sᶜᵒⁿᵈ, Sᵈᵉᵖ = stage_cloud_rates(budget, Sᶜᵒⁿᵈ, Sᵈᵉᵖ, τᶜˡ, τᶜⁱ)
 
     (; Sᵉᵛᵃᵖ, Sˢᵘᵇˡ, Sᵐᵉˡᵗ, Sᵃᶜⁿᵛ, Sᵃᶜᶜ, Sᵃᶜⁿᵛⁱˢⁿ, Sᵃᶜᶜˡˢⁿ, Sᵃᶜᶜⁱˢⁿ, Sᵃᶜᶜⁱʳ, Sᵃᶜᶜʳⁱ, Sʳˢⁿ, Sˢⁿʳ) =
         mixed_phase_precipitation_rates(bμp, ρ, ρᵗʰ, ℳ, q, T, Tᶠ, constants)
