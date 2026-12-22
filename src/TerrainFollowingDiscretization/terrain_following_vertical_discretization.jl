@@ -16,6 +16,7 @@
 #####
 
 using Oceananigans.Grids: AbstractVerticalCoordinate, AbstractUnderlyingGrid
+using Breeze.Thermodynamics: Thermodynamics
 
 struct TerrainFollowingVerticalDiscretization{C, D, E, F, FM} <: AbstractVerticalCoordinate
     "Face-centered reference coordinate r"
@@ -99,7 +100,7 @@ function Oceananigans.Grids.generate_coordinate(FT, topo, size, halo, coordinate
     # Allocate the formulation's terrain-component arrays (zero-filled; the
     # bottom of the domain is taken as z = 0, so z_top = Lz). Filled later by
     # `materialize_terrain!`.
-    formulation = allocate_formulation(coordinate.formulation, FT, arch, size, halo, topo, Lz)
+    formulation = allocate_formulation(coordinate.formulation, FT, arch, size, halo, topo, Lz, rᵃᵃᶜ, rᵃᵃᶠ)
     # Oceananigans reads the one-dimensional reciprocal reference spacings
     # `Δr⁻¹ᵃᵃᶜ`, `Δr⁻¹ᵃᵃᶠ` from `grid.z.Δ⁻¹ᵃᵃᶜ`, `grid.z.Δ⁻¹ᵃᵃᶠ`; compute them as
     # Oceananigans does for its own vertical discretizations.
@@ -135,7 +136,7 @@ const TerrainFollowingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Ocean
 # formulation arrays survive the rebuild.
 @inline Oceananigans.Grids.cpu_face_constructor_z(grid::TerrainFollowingGrid) =
     TerrainFollowingVerticalDiscretization(Oceananigans.Grids.cpu_face_constructor_r(grid);
-                                            formulation = Oceananigans.Architectures.on_architecture(Oceananigans.Architectures.CPU(), grid.z.formulation))
+                                            formulation = terrain_constructor(architecture(grid), grid))
 
 @inline Oceananigans.Operators.σⁿ(i, j, k, grid::TerrainFollowingGrid, ℓx, ℓy, ℓz) =
     terrain_following_σ(i, j, k, grid, grid.z.formulation, ℓx, ℓy, ℓz)
@@ -148,6 +149,12 @@ const TerrainFollowingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Ocean
 @inline Oceananigans.Grids.znode(i, j, k, grid::TerrainFollowingGrid, ℓx, ℓy, ℓz) =
     rnode(i, j, k, grid, ℓx, ℓy, ℓz) +
     terrain_following_Δz_surface(i, j, k, grid, grid.z.formulation, ℓx, ℓy, ℓz)
+
+@inline function Thermodynamics.vertical_distance_to_face(i, j, k, kᶠ, grid::TerrainFollowingGrid)
+    zᶜ = znode(i, j, k, grid, Center(), Center(), Center())
+    zᶠ = znode(i, j, kᶠ, grid, Center(), Center(), Face())
+    return abs(zᶜ - zᶠ)
+end
 
 # `set!(field, f)` evaluates the initialiser at `node(i, j, k, grid, ℓx, ℓy, ℓz)`,
 # which nullifies Flat dimensions and then delegates to `Oceananigans.Grids._node`

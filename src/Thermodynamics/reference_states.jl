@@ -668,14 +668,20 @@ bottom_face_height(grid) = @allowscalar znode(1, 1, 1, grid, Center(), Center(),
 @inline column_surface_pressure(pˢ::Number, i, j) = pˢ
 @inline column_surface_pressure(pˢ, i, j) = @inbounds pˢ[i, j, 1]
 
+# On a height grid the center is halfway between faces. A terrain map can
+# place it elsewhere, even when the reference grid is uniform.
+@inline vertical_distance_to_face(i, j, k, kᶠ, grid) = Δzᶜᶜᶜ(i, j, k, grid) / 2
+@inline pressure_at_vertical_distance(p, ρ, h, g) = p * exp(g * h * ρ / p)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Extrapolate pressure from the first cell center to the bottom face using the local
 hydrostatic scale height ``p / (ρg)``. This provides a live surface pressure from the
-model state without assuming where the reference-pressure datum is located.
+model state without assuming where the reference-pressure datum is located. The scalar form
+assumes the center is halfway across a cell of thickness `Δz`.
 """
-@inline surface_pressure_from_cell_center(p, ρ, Δz, g) = p * exp(g * Δz * ρ / (2 * p))
+@inline surface_pressure_from_cell_center(p, ρ, Δz, g) = pressure_at_vertical_distance(p, ρ, Δz / 2, g)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -683,12 +689,13 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 The same extrapolation, reading the pressure and density fields at `(i, j, k)`. Every consumer of
 "the live pressure at the bottom face" — the surface fluxes, the diagnostic hydrostatic pressure,
 and `PrescribedDynamics` — goes through this one method, so they cannot drift on which level or
-which half-cell factor they use.
+which distance they use. At the top pass `kᶠ = k + 1` and the opposite sign of `g`.
 """
-@inline function surface_pressure_from_cell_center(i, j, k, grid, p, ρ, g)
+@inline function surface_pressure_from_cell_center(i, j, k, grid, p, ρ, g, kᶠ=k)
     @inbounds pᵏ = p[i, j, k]
     @inbounds ρᵏ = ρ[i, j, k]
-    return surface_pressure_from_cell_center(pᵏ, ρᵏ, Δzᶜᶜᶜ(i, j, k, grid), g)
+    h = vertical_distance_to_face(i, j, k, kᶠ, grid)
+    return pressure_at_vertical_distance(pᵏ, ρᵏ, h, g)
 end
 
 # A "column ensemble" grid holds many independent columns in Flat horizontal dimensions of size > 1
@@ -1146,9 +1153,9 @@ end
         κ¹, ĉᵖ¹ = column_exner_exponent(κ̂, Rᵐ¹, cᵖᵐ¹, κᵐ¹, Rᵈ, cᵖᵈ)
         π₀_surface = (column_surface_pressure(pˢ, i, j) / pˢᵗ)^κ¹
 
-        Δzᶜ₁ = Δzᶜᶜᶜ(i, j, 1, grid)
+        h = vertical_distance_to_face(i, j, 1, 1, grid)
         θ¹ = θ₀[i, j, 1]
-        Π¹ = π₀_surface - g * Δzᶜ₁ / (2 * ĉᵖ¹ * θ¹)
+        Π¹ = π₀_surface - g * h / (ĉᵖ¹ * θ¹)
         p¹ = pˢᵗ * Π¹^(1/κ¹)
         ρ¹ = p¹ / (Rᵐ¹ * θ¹ * Π¹)
 

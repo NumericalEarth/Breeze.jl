@@ -216,3 +216,75 @@ end
     @inbounds return f.∂y_h₁[i, j, 1] * sleve_b₁(f.basis, k, ℓz) +
                      f.∂y_h₂[i, j, 1] * sleve_b₂(f.basis, k, ℓz)
 end
+
+#####
+##### SLEVEDecay — single-scale SLEVE as in ClimaCore's `SLEVEAdaption` (src/Hypsography/Hypsography.jl):
+#####   b(r) = sinh((ηₕ − η) / (s ηₕ)) / sinh(1 / s)  for η = r / z_top ≤ ηₕ,  b(r) = 0 above,
+##### so the coordinate surfaces are flat above ηₕ z_top. For large s the decay is nearly linear in r up to
+##### ηₕ z_top, which spreads the terrain compression over the column instead of piling it into the lowest layer.
+#####
+
+"""
+$(TYPEDEF)
+
+Single-scale SLEVE terrain-following formulation, as ClimaCore's `SLEVEAdaption`: the terrain decays as
+``b(r) = \\sinh[(η_h - η)/(s η_h)] / \\sinh(1/s)`` with ``η = r / z_{top}`` and vanishes above
+``η_h z_{top}``, where the coordinate surfaces are flat. `flat_fraction` is ``η_h`` and `decay_scale` is ``s``
+(both dimensionless). Choose ``0 < η_h ≤ 1`` and ``s > 0``. The terrain must lie below
+``s η_h z_{top} \\tanh(1/s)`` for the mapping to increase at the ground. Spacings use differences
+of the mapped levels, including across the change in slope at ``η_h z_{top}``.
+"""
+struct SLEVEDecay{FT, P, H, SX, SY, B} <: AbstractTerrainFormulation
+    z_top         :: FT
+    flat_fraction :: P   # ηₕ: the coordinate surfaces are flat above ηₕ z_top
+    decay_scale   :: P   # s (dimensionless)
+    h             :: H   # terrain height (Center, Center)
+    ∂x_h          :: SX  # ∂h/∂x (Face, Center)
+    ∂y_h          :: SY  # ∂h/∂y (Center, Face)
+    basis         :: B
+end
+
+function validate_sleve_parameters(flat_fraction, decay_scale)
+    0 < flat_fraction ≤ 1 || throw(ArgumentError("flat_fraction must be in (0, 1], got $flat_fraction"))
+    isfinite(decay_scale) && decay_scale > 0 ||
+        throw(ArgumentError("decay_scale must be finite and positive, got $decay_scale"))
+    return nothing
+end
+
+function SLEVEDecay(; flat_fraction, decay_scale)
+    validate_sleve_parameters(flat_fraction, decay_scale)
+    ηₕ, s = promote(flat_fraction, decay_scale)
+    return SLEVEDecay(nothing, ηₕ, s, nothing, nothing, nothing, nothing)
+end
+
+Adapt.adapt_structure(to, f::SLEVEDecay) =
+    SLEVEDecay(f.z_top, f.flat_fraction, f.decay_scale, adapt(to, f.h),
+               adapt(to, f.∂x_h), adapt(to, f.∂y_h), adapt(to, f.basis))
+
+Oceananigans.Architectures.on_architecture(arch, f::SLEVEDecay) =
+    SLEVEDecay(f.z_top, f.flat_fraction, f.decay_scale, on_architecture(arch, f.h),
+               on_architecture(arch, f.∂x_h), on_architecture(arch, f.∂y_h), on_architecture(arch, f.basis))
+
+# Scale both hyperbolic sines by exp(-1/s) to avoid Inf / Inf at short decay lengths.
+@inline function b_sleve(r, H, s)
+    η = min(r / H, one(r))
+    return exp(-η / s) * (expm1(-2 * (1 - η) / s) / expm1(-2 / s))
+end
+
+@inline sleve_b(basis, k, ::Center)  = @inbounds basis.bᶜ[k]
+@inline sleve_b(basis, k, ::Face)    = @inbounds basis.bᶠ[k]
+@inline sleve_∂b(basis, k, ::Center) = @inbounds basis.∂bᶜ[k]
+@inline sleve_∂b(basis, k, ::Face)   = @inbounds basis.∂bᶠ[k]
+
+@inline function terrain_following_σ(i, j, k, grid, f::SLEVEDecay, ℓx, ℓy, ℓz)
+    h = terrain_at_stagger(i, j, grid, f.h, ℓx, ℓy)
+    return 1 + h * sleve_∂b(f.basis, k, ℓz)
+end
+
+@inline function terrain_following_Δz_surface(i, j, k, grid, f::SLEVEDecay, ℓx, ℓy, ℓz)
+    h = terrain_at_stagger(i, j, grid, f.h, ℓx, ℓy)
+    return h * sleve_b(f.basis, k, ℓz)
+end
+
+@inline terrain_following_∂z∂x(i, j, k, grid, f::SLEVEDecay, ℓz) = @inbounds f.∂x_h[i, j, 1] * sleve_b(f.basis, k, ℓz)
+@inline terrain_following_∂z∂y(i, j, k, grid, f::SLEVEDecay, ℓz) = @inbounds f.∂y_h[i, j, 1] * sleve_b(f.basis, k, ℓz)
