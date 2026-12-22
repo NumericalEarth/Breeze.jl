@@ -41,7 +41,7 @@ end
     g = p3_gravitational_acceleration(constants, FT)
     stokes_prefactor = cloud_stokes_prefactor(g, p3.process_rates.liquid_water_density, η,
                                               p3.process_rates.floors)
-    active = qᶜˡ >= p3.minimum_mass_mixing_ratio
+    active = (qᶜˡ >= p3.minimum_mass_mixing_ratio) & p3.cloud.sedimentation
     mass_weighted = cloud_mass_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ)
     number_weighted = cloud_number_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ)
     return CloudTerminalVelocities{FT}(ifelse(active, mass_weighted, zero(FT)),

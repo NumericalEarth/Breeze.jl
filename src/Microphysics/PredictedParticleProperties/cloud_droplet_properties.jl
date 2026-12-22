@@ -113,6 +113,9 @@ struct CloudDroplets{FT}
     # PSD correction for cloud immersion freezing at `shape_parameter`:
     # C(μᶜˡ) = Γ(μᶜˡ+7)Γ(μᶜˡ+1)/Γ(μᶜˡ+4)²
     freezing_psd_correction :: FT
+    # Whether cloud mass and number sediment at their Stokes velocities. `false` sets the
+    # cloud terminal velocities to zero (as in LES configured without cloud sedimentation).
+    sedimentation :: Bool
 end
 
 """
@@ -233,6 +236,8 @@ Cloud droplets are converted to rain via collision-coalescence following
 - `shape_parameter`: μᶜˡ for cloud gamma PSD [-], default `nothing` (diagnosed
   from Nᶜˡ via Liu-Daum relation). Pass an explicit value to override the
   construction-time diagnosis only.
+- `sedimentation`: whether cloud mass and number sediment at their DSD-integrated Stokes
+  velocities, default `true`. With `false`, [`cloud_terminal_velocities`](@ref) returns zero.
 
 # References
 
@@ -255,14 +260,16 @@ function CloudDroplets(FT = Oceananigans.defaults.FloatType;
                number_concentration = 200e6,
                condensation_timescale = 1,
                shape = CloudShape(FT),
-               shape_parameter = nothing)
+               shape_parameter = nothing,
+               sedimentation = true)
     shape = convert(CloudShape{FT}, shape)
     # Convert before diagnosing so the relation is evaluated entirely in `FT`; otherwise a
     # `Float64` keyword would promote the whole calculation in a `Float32` scheme.
     Nᶜˡ = FT(number_concentration)
     μᶜˡ = isnothing(shape_parameter) ? liu_daum_shape_parameter(Nᶜˡ, shape) : FT(shape_parameter)
     freezing_psd_correction = psd_correction_spherical_volume(μᶜˡ)
-    return CloudDroplets(Nᶜˡ, FT(condensation_timescale), shape, μᶜˡ, FT(freezing_psd_correction))
+    return CloudDroplets(Nᶜˡ, FT(condensation_timescale), shape, μᶜˡ, FT(freezing_psd_correction),
+                         Bool(sedimentation))
 end
 
 """

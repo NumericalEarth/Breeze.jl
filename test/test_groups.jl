@@ -34,6 +34,7 @@ const TEST_GROUPS = Dict(
         "number_concentration",
         "numerical_radiation_column_round_trip",
         "open_boundary_momentum",
+        "p3_cloud_sedimentation_switch",
         "p3_condensation",
         "p3_implicit_condensation",
         "p3_lookup_table_reader",
