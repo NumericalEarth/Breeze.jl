@@ -686,11 +686,11 @@ end
 
 @inline function terrain_x_pressure_gradient(i, j, k, grid, d, stencil, pᵣ)
     ρᵣ = reference_density_field(d.reference_state)
-    ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
+    ∂xʳp′ = δxᶠᶜᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
     g = reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
-    residual = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑxᶠᵃᵃ, terrain_slope_x_ccf, ∂x_zᶠᶜᶜ, g, d.pressure, pᵣ, d.total_density, ρᵣ)
-    weight = ∂x_zᶠᶜᶜ(i, j, k, grid) * ℑxᶠᵃᵃ(i, j, k, grid, perturbation_weight, g, d.total_density, ρᵣ)
-    return ∂x_at_r - residual + weight
+    sR = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑxᶠᵃᵃ, terrain_slope_x_ccf, ∂x_zᶠᶜᶜ, g, d.pressure, pᵣ, d.total_density, ρᵣ)
+    sgρ′ = ∂x_zᶠᶜᶜ(i, j, k, grid) * ℑxᶠᵃᵃ(i, j, k, grid, perturbation_weight, g, d.total_density, ρᵣ)
+    return ∂xʳp′ - sR + sgρ′
 end
 
 ##### Y-direction pressure gradient
@@ -705,18 +705,18 @@ end
 
 @inline function terrain_y_pressure_gradient(i, j, k, grid, d, stencil, pᵣ)
     ρᵣ = reference_density_field(d.reference_state)
-    ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
+    ∂yʳp′ = δyᶜᶠᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
     g = reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
-    residual = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑyᵃᶠᵃ, terrain_slope_y_ccf, ∂y_zᶜᶠᶜ, g, d.pressure, pᵣ, d.total_density, ρᵣ)
-    weight = ∂y_zᶜᶠᶜ(i, j, k, grid) * ℑyᵃᶠᵃ(i, j, k, grid, perturbation_weight, g, d.total_density, ρᵣ)
-    return ∂y_at_r - residual + weight
+    sR = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑyᵃᶠᵃ, terrain_slope_y_ccf, ∂y_zᶜᶠᶜ, g, d.pressure, pᵣ, d.total_density, ρᵣ)
+    sgρ′ = ∂y_zᶜᶠᶜ(i, j, k, grid) * ℑyᵃᶠᵃ(i, j, k, grid, perturbation_weight, g, d.total_density, ρᵣ)
+    return ∂yʳp′ - sR + sgρ′
 end
 
 ##### ∂p′/∂z in the slope term of the perturbation pressure gradient, split as
 #####
-#####   s ∂p′/∂z = s (∂p′/∂z + g ρ′) − s g ρ′,
+#####   s ∂p′/∂z = s R − s g ρ′,   R = ∂p′/∂z + g ρ′,
 #####
-##### with the hydrostatic residual ∂p′/∂z + g ℑz ρ′ interpolated from z-faces and the weight −g ρ′
+##### with R interpolated from z-faces (as ∂p′/∂z + g ℑz ρ′) and the weight −g ρ′
 ##### taken at cell centres. Along sloping levels, the horizontal flux of a scalar implies w = s u
 ##### at every level, including modes that alternate in z, which the face average ℑz removes. With
 ##### the weight at cell centres the slope term is the transpose of that implied vertical motion,
