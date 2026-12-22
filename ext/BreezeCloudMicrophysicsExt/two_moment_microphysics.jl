@@ -577,11 +577,10 @@ end
     dNʳ_evap = evap.evap_rate_0
 
     # Collection: cloud liquid ↔ rain
-    au = CM2.autoconversion(sb.acnv, sb.pdf_c, max(0, qᶜˡ), max(0, qʳ), ρ, Nᶜˡ)
+    # Autoconversion and cloud self-collection (number only)
+    (; au, sc) = CM2.autoconversion_and_cloud_liquid_self_collection(sb, max(0, qᶜˡ), max(0, qʳ), ρ, Nᶜˡ)
+    dNᶜˡ_sc = sc
     ac = CM2.accretion(sb, max(0, qᶜˡ), max(0, qʳ), ρ, Nᶜˡ)
-
-    # Cloud self-collection (number only)
-    dNᶜˡ_sc = CM2.cloud_liquid_self_collection(sb.acnv, sb.pdf_c, max(0, qᶜˡ), ρ, au.dN_lcl_dt)
 
     # Rain self-collection and breakup (number only)
     dNʳ_sc = CM2.rain_self_collection(sb.pdf_r, sb.self, max(0, qʳ), ρ, Nʳ)
