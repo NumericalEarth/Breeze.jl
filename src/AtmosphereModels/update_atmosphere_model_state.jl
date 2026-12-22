@@ -87,9 +87,7 @@ For example, [`SubsidenceForcing`](@ref Breeze.Forcings.SubsidenceForcing)
 requires horizontal averages of the fields being advected.
 """
 function compute_forcings!(model)
-    for forcing in model.forcing
-        compute_forcing!(forcing)
-    end
+    map(compute_forcing!, values(model.forcing))
     return nothing
 end
 
