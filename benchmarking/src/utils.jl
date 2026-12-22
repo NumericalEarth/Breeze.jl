@@ -83,6 +83,11 @@ for the reverse pass (`true`, `false`, `Reactant.Periodic(n)`, or
 is `"raise"`, which differentiates the raised kernels, or `"kernelad"`, which
 differentiates the kernel bodies themselves; `"noraise"` is forward only.
 
+With `profile_dir` set (Reactant only), the compiled program runs once more after
+the timed run, under Reactant's xprof profiler, which writes its trace to
+`profile_dir` (with `ad`, to a subdirectory named after the checkpointing
+strategy, since the benchmark name doesn't include it). The timed run is not profiled.
+
 Returns a `BenchmarkResult` containing timing information and system metadata.
 """
 function benchmark_time_stepping(model;
@@ -99,6 +104,7 @@ function benchmark_time_stepping(model;
                                  ad::Bool = false,
                                  kernels::AbstractString = "raise",
                                  checkpointing = true,
+                                 profile_dir = nothing,
                                  )
 
     grid = model.grid
@@ -206,6 +212,15 @@ function benchmark_time_stepping(model;
     end
 
     peak_gpu_memory_bytes = isnothing(device) ? nothing : Reactant.XLA.allocatorstats(device).peak_bytes_in_use
+
+    if is_reactant && !isnothing(profile_dir)
+        trace_dir = ad ? mkpath(joinpath(profile_dir, checkpointing_str)) : profile_dir
+        verbose && @info "  Profiling one more run into $trace_dir..."
+        Reactant.Profiler.with_profiler(trace_dir) do
+            invoke!()
+            synchronize_device(arch)
+        end
+    end
 
     # The compiled Reactant program runs all the time steps in a single call,
     # so the host time of a single step is only measured for eager backends
