@@ -84,8 +84,15 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return `a / b`, or `default` where `b` is exactly zero. Branch-free, so it is
-safe inside GPU kernels.
+Return `a / b`, or `default` where `b` is zero or smaller in magnitude than
+`sqrt(floatmin)` (about 1.5e-154 in Float64). Branch-free, so it is safe inside
+GPU kernels.
+
+The threshold keeps the derivatives finite as well as the value. For a nonzero
+subnormal `b`, `1 / b` overflows to `Inf` and `b²` underflows to zero, so the
+reverse-mode derivatives of `a / b` are `Inf` or `0 / 0 = NaN` even where the
+value is finite. Above the threshold `b²` is a normal number. The unselected
+branch divides by one, so it contributes no non-finite derivative either.
 
 ```jldoctest
 using Breeze.Utils: safe_divide
@@ -95,7 +102,13 @@ safe_divide(1.0, 0.0, -1.0)
 -1.0
 ```
 """
-@inline safe_divide(a, b, default) = ifelse(iszero(b), default, a / b)
+@inline function safe_divide(a, b, default)
+    negligible = iszero(b) | (abs(b) < safe_divide_threshold(b))
+    return ifelse(negligible, default, a / ifelse(negligible, one(b), b))
+end
+
+@inline safe_divide_threshold(b::AbstractFloat) = sqrt(floatmin(typeof(b)))
+@inline safe_divide_threshold(b) = zero(b)
 
 #####
 ##### Chebyshev–Gauss quadrature
