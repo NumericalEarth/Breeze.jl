@@ -35,10 +35,6 @@ else
     Reactant.set_default_backend("cpu")
 end
 
-# Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
-# slower to compile.
-Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
-
 #####
 ##### Helpers
 #####
@@ -118,7 +114,9 @@ function run_advection_tests(scheme_label, model_kwargs, topologies; excluded_pa
             θ_init, dθ_init = make_init_fields(grid)
             Ns = 1
 
-            compile_options = OceananigansReactantExt.reactant_compile_options(; excluded_passes)
+            # Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
+            # slower to compile.
+            compile_options = OceananigansReactantExt.reactant_compile_options(; excluded_passes, unroll_threshold=2)
             compiled_grad = @with_stack_size Reactant.@compile compile_options=compile_options grad_loss(
                 model, θ_init, dθ_init, Δt, Ns)
             dθ, loss_val = compiled_grad(model, θ_init, dθ_init, Δt, Ns)
