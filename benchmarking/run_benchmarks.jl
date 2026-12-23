@@ -188,6 +188,12 @@ function parse_commandline()
                    "--device GPU, without --ad)."
             action = :store_true
 
+        "--profile"
+            help = "After each Reactant time-stepping case is timed, run its compiled program once " *
+                   "more under Reactant's xprof profiler, writing the trace to " *
+                   "profiles/<benchmark name>/ (benchmark mode). The timed run is not profiled."
+            action = :store_true
+
         "--dump_mlir"
             help = "Dump the input and output of every MLIR pass pipeline of each Reactant " *
                    "time-stepping compile to mlir_dumps/<benchmark name>/ (benchmark mode). " *
@@ -617,6 +623,8 @@ function run_benchmarks(args; kernel_cases = [])
             Reactant.MLIR.IR.DUMP_MLIR_ALWAYS[] = true
         end
 
+        profile_dir = args["profile"] && reactant_stepping ? mkpath(joinpath(@__DIR__, "profiles", name)) : nothing
+
         # Run based on mode
         result = if mode == "benchmark"
             benchmark_time_stepping(model;
@@ -633,6 +641,7 @@ function run_benchmarks(args; kernel_cases = [])
                                     ad=args["ad"],
                                     kernels,
                                     checkpointing,
+                                    profile_dir,
                                     )
         elseif mode == "simulate"
             run_benchmark_simulation(model;
