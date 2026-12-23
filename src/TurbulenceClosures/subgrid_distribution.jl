@@ -38,7 +38,7 @@ the model, on the phase of the condensate of the water it distributes (`condensa
 liquid and ice for mixed-phase saturation adjustment. With P3 the distributed water is the vapor and the cloud
 liquid, which condenses over liquid; P3's ice enters through its relaxation rate and the saturation excess over ice.
 """
-struct DoubleGaussian{TS, SM, TM, SB, SK, PDF, VT, VS, TT, FT}
+struct DoubleGaussian{TS, SM, TM, SB, SK, PDF, VT, VS, TT, FT, DC}
     time_scale :: TS
     second_moments :: SM
     third_moment :: TM
@@ -49,6 +49,7 @@ struct DoubleGaussian{TS, SM, TM, SB, SK, PDF, VT, VS, TT, FT}
     variance_stability_functions :: VS
     tke_transport :: TT
     ℂᵐ :: FT
+    distributed_condensate :: DC
 end
 
 Adapt.@adapt_structure DoubleGaussian
@@ -57,6 +58,8 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a [`DoubleGaussian`](@ref). The defaults are the components of E3SM `shoc.F90`, those of
 [`SimplifiedHigherOrderClosure`](@ref), whose time scale needs the stability functions [`ColumnStabilityDamping`](@ref).
+`distributed_condensate` chooses the condensate of the distributed water: [`SchemeCondensate`](@ref) or
+[`CloudLiquidCondensate`](@ref).
 """
 function DoubleGaussian(FT::DataType = Oceananigans.defaults.FloatType;
                              time_scale = ReturnToIsotropyTimeScale(),
@@ -68,20 +71,23 @@ function DoubleGaussian(FT::DataType = Oceananigans.defaults.FloatType;
                              variance_transport = nothing,
                              variance_stability_functions = nothing,
                              tke_transport = nothing,
-                             ℂᵐ = 1)
+                             ℂᵐ = 1,
+                             distributed_condensate = SchemeCondensate())
     variance_transport = convert_component(FT, variance_transport)
     variance_stability_functions = convert_component(FT, variance_stability_functions)
     tke_transport = convert_component(FT, tke_transport)
     return DoubleGaussian(time_scale, second_moments, third_moment, stratification_number_bound,
                                skewness, assumed_pdf, variance_transport,
-                               variance_stability_functions, tke_transport, convert(FT, ℂᵐ))
+                               variance_stability_functions, tke_transport, convert(FT, ℂᵐ), distributed_condensate)
 end
 
 convert_eltype(::Type{FT}, d::DoubleGaussian) where FT =
     DoubleGaussian(convert_eltype(FT, d.time_scale), map(c -> convert_component(FT, c),
                         (d.second_moments, d.third_moment, d.stratification_number_bound, d.skewness,
                          d.assumed_pdf, d.variance_transport,
-                         d.variance_stability_functions, d.tke_transport, d.ℂᵐ))...)
+                         d.variance_stability_functions, d.tke_transport, d.ℂᵐ, d.distributed_condensate))...)
+
+distributed_condensate_choice(distribution::DoubleGaussian) = distribution.distributed_condensate
 
 convert_component(FT, ::Nothing) = nothing
 convert_component(FT, c) = convert_eltype(FT, c)
@@ -277,8 +283,9 @@ Adapt.adapt_structure(to, q::SpecificTotalWater) =
 @inline Base.getindex(q::SpecificTotalWater{<:Any, Nothing}, i, j, k) =
     @inbounds q.vapor[i, j, k] / q.density[i, j, k]
 
-@inline cloud_liquid_density(microphysical_fields) =
-    hasproperty(microphysical_fields, :ρqᶜˡ) ? microphysical_fields.ρqᶜˡ : nothing
+# The equilibrium moisture is the vapor, the cloud liquid and the cloud ice
+@inline Base.getindex(q::SpecificTotalWater{<:Any, <:DiagnosedCloud}, i, j, k) =
+    @inbounds q.vapor[i, j, k] / q.density[i, j, k] - specific_cloud_ice(q.cloud_liquid.ice, i, j, k)
 
 function distribution_potential_temperature_density(model)
     AtmosphereModels.thermodynamic_density_name(model.formulation) === :ρθ ||
@@ -314,7 +321,7 @@ Adapt.adapt_structure(to, θ::DistributedWaterPotentialTemperature) =
     @inbounds begin
         ρ = θ.density[i, j, k]
         θˡⁱ = θ.ρθ[i, j, k] / θ.continuity_density[i, j, k]
-        qᶜˡ = θ.cloud_liquid[i, j, k] / ρ
+        qᶜˡ = specific_cloud_liquid(θ.cloud_liquid, i, j, k, ρ)
         p = θ.pressure[i, j, k]
         qᵛᵉ = θ.moisture_density[i, j, k] / ρ
     end
@@ -342,7 +349,7 @@ Adapt.adapt_structure(to, h::HeldCondensate) =
 @inline function Base.getindex(h::HeldCondensate, i, j, k)
     @inbounds begin
         ρ = h.density[i, j, k]
-        qᶜˡ = h.cloud_liquid[i, j, k] / ρ
+        qᶜˡ = specific_cloud_liquid(h.cloud_liquid, i, j, k, ρ)
         qᵛᵉ = h.moisture_density[i, j, k] / ρ
     end
     q = grid_moisture_fractions(i, j, k, h.grid, h.microphysics, ρ, qᵛᵉ, h.microphysical_fields)
@@ -369,7 +376,7 @@ end
                                          s.exner_exponent, s.standard_pressure)
 
 @inline function distributed_water(s, grid)
-    ρqᶜˡ = cloud_liquid_density(s.microphysical_fields)
+    ρqᶜˡ = s.distributed_cloud_liquid
     θ = distributed_water_potential_temperature(s, grid, ρqᶜˡ)
     qᵗ = SpecificTotalWater(s.ρqᵛᵉ, ρqᶜˡ, s.ρ)
     thermodynamics = (constants = s.constants, standard_pressure = s.standard_pressure, exner_exponent = s.exner_exponent,

@@ -83,7 +83,7 @@ end
     κ = exner_exponent(s.exner_exponent, q, constants)
     Π = (@inbounds(s.p[i, j, k]) / s.standard_pressure)^κ
     ĉᵖ = vapor_equivalent_heat_capacity(q, constants)
-    λ, _ = condensate_liquid_fraction(s.phase_equilibrium, @inbounds(s.T[i, j, k]))
+    λ = distributed_liquid_fraction(s.distributed_cloud_liquid, s.phase_equilibrium, @inbounds(s.T[i, j, k]))
     @inbounds begin
         cl.b_θ[i, j, k] = b_θ
         cl.b_qᵛ[i, j, k] = b_qᵛ
@@ -205,6 +205,7 @@ end
 # density on `CompressibleDynamics`), of the potential temperature density and the momentum.
 function applied_flux_state(model)
     ρ = total_density(model.dynamics)
+    condensate = distributed_condensate_choice(model.closure)
     return (ρ = ρ,
             ρᵈ = continuity_density(model.dynamics),
             ρθ = distribution_potential_temperature_density(model),
@@ -221,6 +222,8 @@ function applied_flux_state(model)
             microphysics = model.microphysics,
             microphysical_fields = model.microphysical_fields,
             constants = model.thermodynamic_constants,
+            cloud_liquid = scheme_cloud_liquid(model.microphysical_fields),
+            distributed_cloud_liquid = distributed_cloud_liquid(condensate, model.microphysical_fields),
             phase_equilibrium = condensate_phase_equilibrium(model.microphysics))
 end
 
@@ -800,11 +803,11 @@ end
         qᵛᵉ = s.ρqᵛᵉ[i, j, k] / ρ
     end
     q = grid_moisture_fractions(i, j, k, grid, s.microphysics, ρ, qᵛᵉ, s.microphysical_fields)
-    return distributed_condensate(cloud_liquid_density(s.microphysical_fields), i, j, k, ρ, q)
+    return distributed_condensate(s.distributed_cloud_liquid, i, j, k, ρ, q)
 end
 
 @inline distributed_condensate(::Nothing, i, j, k, ρ, q) = q.liquid + q.ice
-@inline distributed_condensate(ρqᶜˡ, i, j, k, ρ, q) = @inbounds ρqᶜˡ[i, j, k] / ρ
+@inline distributed_condensate(cloud_liquid, i, j, k, ρ, q) = specific_cloud_liquid(cloud_liquid, i, j, k, ρ)
 
 @inline function cell_saturation_linearization(thermodynamics, i, j, k, grid, s, θʷ)
     @inbounds begin

@@ -380,6 +380,8 @@ end
 
 subgrid_distribution(closure::TKEBasedTurbulenceClosure) = closure.subgrid_distribution
 subgrid_distribution(closure::TKEClosureArray) = first(closure).subgrid_distribution
+
+distributed_condensate_choice(closure::FlavorOfTKEClosure) = distributed_condensate_choice(subgrid_distribution(closure))
 closure_static_stability(closure::TKEBasedTurbulenceClosure) = closure.static_stability
 closure_static_stability(closure::TKEClosureArray) = first(closure).static_stability
 
