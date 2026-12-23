@@ -643,6 +643,10 @@ Adapt.adapt_structure(to, f::VerticalBoundaryFluxTendency) =
 
 @regional VerticalBoundaryFluxTendency
 
+# The deferred fluxes of the field `name`: none for a field whose fluxes are not deferred.
+deferred_field_fluxes(deferred, name) =
+    get(deferred, name, VerticalBoundaryFluxTendency(nothing, nothing, nothing, nothing, nothing, nothing))
+
 # The split of a deferred vertical flux follows Oceananigans' implicit-explicit flux interface
 # (`explicit_flux` and `implicit_flux_coefficient` in Oceananigans.BoundaryConditions), with the
 # same names and signs: `J ≈ Fₑ + λ ψᵦ`, where a top flux enters the tendency as `-J/Δz` and a

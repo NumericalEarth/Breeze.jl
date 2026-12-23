@@ -1609,7 +1609,7 @@ end
 
         Jᵘ_bot, Jᵘ_top = FT(0.2), FT(-0.05)
         Jᵛ_bot, Jᵛ_top = FT(-0.1), FT(0.03)
-        Jᶿ_bot, Jᶿ_top = FT(0.05), FT(-0.02)
+        Jᶿ_bot, Jᶿ_top = FT(0.5), FT(-0.2)
         Jᵛᵃᵖ_bot, Jᵛᵃᵖ_top = FT(1e-4), FT(-2e-5)
 
         bcs = (ρu  = FieldBoundaryConditions(bottom=FluxBoundaryCondition(Jᵘ_bot),
@@ -1630,10 +1630,9 @@ end
         set!(model; θ=FT(300), ρ=model.dynamics.reference_state.density, u=FT(1), v=FT(-0.5), qᵗ=FT(0.01))
 
         fields = prognostic_fields(model)
-        initial_integrals = (ρu  = sum(Array(interior(fields.ρu)))  * cell_volume,
-                             ρv  = sum(Array(interior(fields.ρv)))  * cell_volume,
-                             ρθ  = sum(Array(interior(fields.ρθ)))  * cell_volume,
-                             ρqᵛ = sum(Array(interior(fields.ρqᵛ))) * cell_volume)
+        # Summed in Float64, so that the tolerance is for the round-off of the model alone.
+        integral(field) = sum(Float64, Array(interior(field))) * cell_volume
+        initial_integrals = map(integral, (; fields.ρu, fields.ρv, fields.ρθ, fields.ρqᵛ))
 
         Δt = FT(5)
         Nt = 4
@@ -1647,11 +1646,12 @@ end
                       ρθ  = area * (Jᶿ_bot   - Jᶿ_top)   * t_total,
                       ρqᵛ = area * (Jᵛᵃᵖ_bot - Jᵛᵃᵖ_top) * t_total)
 
-        tol = FT === Float32 ? 1f-3 : 1e-11
+        # The round-off of a few steps, against which every flux makes a change that stands out.
         for name in (:ρu, :ρv, :ρθ, :ρqᵛ)
-            final_integral = sum(Array(interior(fields[name]))) * cell_volume
-            actual_Δ = final_integral - initial_integrals[name]
-            @test isapprox(actual_Δ, expected_Δ[name]; rtol=tol, atol=tol * abs(initial_integrals[name]))
+            actual_Δ = integral(fields[name]) - initial_integrals[name]
+            round_off = 20 * eps(FT) * abs(initial_integrals[name])
+            @test abs(expected_Δ[name]) > 5 * round_off
+            @test abs(actual_Δ - expected_Δ[name]) < round_off
         end
     end
 
@@ -2217,4 +2217,80 @@ end
     time_step!(model, 0.1)
     @test maximum(abs, interior(continuity_density(model.dynamics)) .- ρ₀) > 1e-6
     @test maximum(abs, interior(model.formulation.potential_temperature) .- 300) < 1e-10
+end
+
+@testset "Without advection a potential temperature wave stays in place" begin
+    grid = RectilinearGrid(default_arch; size=(16, 4), halo=(5, 5), x=(0, 16000), z=(0, 2000),
+                           topology=(Periodic, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    model = AtmosphereModel(grid; dynamics, advection=nothing)
+    set!(model; θ=(x, z) -> 300 + 0.5 * sinpi(x / 8000), u=20, ρ=HydrostaticallyBalancedDensity())
+    θ = model.formulation.potential_temperature
+    initial = copy(interior(θ))
+    foreach(_ -> time_step!(model, 5.0), 1:4)
+    # The wind would carry the wave by 400 m, which changes θ by up to 0.08 K.
+    @test maximum(abs, interior(θ) .- initial) < 1e-3
+end
+
+# A layer of cloud in air of uniform θ, whose liquid-ice θ is lower by the latent heat of the liquid.
+# The microphysics leaves the liquid alone within a step.
+function cloud_layer_model(discretization)
+    grid = RectilinearGrid(default_arch; size=20, z=(0, 1000), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    closure = VerticalScalarDiffusivity(discretization; ν=0, κ=20)
+    constants = ThermodynamicConstants(Float64; saturation_vapor_pressure=TetensFormula(Float64))
+    model = AtmosphereModel(grid; dynamics, closure, microphysics=DCMIP2016KesslerMicrophysics(),
+                            thermodynamic_constants=constants)
+    set!(model; θ=300, ρ=HydrostaticallyBalancedDensity(), qᵛ=0)
+    ρᵈ = Array(interior(continuity_density(model.dynamics)))
+    Π = Array(interior(model.temperature)) ./ 300
+    z = reshape(collect(znodes(grid, Center())), 1, 1, :)
+    qˡ = @. 1e-3 * exp(-((z - 525) / 60)^2)
+    ℒ, cᵖ = constants.liquid.reference_latent_heat, constants.dry_air.heat_capacity
+    set!(model; ρqᶜˡ = ρᵈ .* qˡ, ρθ = ρᵈ .* (300 .- ℒ ./ (cᵖ .* Π) .* qˡ))
+    return model
+end
+
+@testset "Acoustic loop feels the diffusion of condensate with that of heat" begin
+    # Mixing the layer moves liquid and liquid-ice θ in opposite senses, whose pressures nearly
+    # cancel. Predicting only the second makes a sound wave of 10⁻³ m/s.
+    vertical_velocity(discretization) = (model = cloud_layer_model(discretization); time_step!(model, 2.0);
+                                         Array(interior(model.velocities.w)))
+    explicit = vertical_velocity(ExplicitTimeDiscretization())
+    implicit = vertical_velocity(VerticallyImplicitTimeDiscretization())
+    @test maximum(abs, implicit .- explicit) < 5e-5
+end
+
+@testset "Predicted drag balances the pressure gradient of a steady flow" begin
+    grid = RectilinearGrid(default_arch; size=(8, 4), halo=(5, 5), x=(0, 8000), z=(0, 40),
+                           topology=(Periodic, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ=0)
+    drag = BulkDrag(coefficient=0.05, gustiness=10, surface_temperature=300)
+    model = AtmosphereModel(grid; dynamics, closure, boundary_conditions=(; ρu=FieldBoundaryConditions(bottom=drag)))
+    ρᵣ = Array(interior(model.dynamics.reference_state.density))
+    wave = reshape([1 + 1e-6 * cospi(i / 4) for i in 1:8], 8, 1, 1)
+    set!(model; θ=300, ρ=ρᵣ .* wave)
+    update_state!(model)
+    compute_flux_bc_tendencies!(model)
+    ts = model.timestepper
+    damping = deferred_vertical_boundary_fluxes(ts).ρu.bottom_damping
+
+    # The bottom layer moves at the speed whose drag balances the pressure gradient.
+    ∂x_p = Field(KernelFunctionOperation{Face, Center, Center}(Breeze.AtmosphereModels.x_pressure_gradient, grid, model.dynamics))
+    compute!(∂x_p)
+    force = -Array(interior(∂x_p))[:, 1, 1]
+    γ = Array(interior(damping))[:, 1, 1] ./ Array(interior(total_density(model.dynamics)))[:, 1, 1]
+    ρu = zeros(8, 1, 4)
+    ρu[:, 1, 1] .= force ./ γ
+    set!(model; ρu)
+
+    # Over five damping times the drag stays what it is, rather than decaying with the flow.
+    Δt = 5 / maximum(γ)
+    maybe_prepare_first_time_step!(model, Δt, ())
+    Breeze.TimeSteppers.store_initial_state!(model)
+    compute_flux_bc_tendencies!(model)
+    D = ts.substepper.predicted_stress
+    Breeze.CompressibleEquations.predict_stress!(D, ts.substepper, model, ts.U⁰, Δt)
+    @test Array(interior(D.ρu))[:, 1, 1] ≈ -force rtol=1e-3
 end

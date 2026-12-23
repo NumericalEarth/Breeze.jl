@@ -284,7 +284,7 @@ end
 # ϕ is the stage start plus slow forcing, with compression removed. A uniform specific
 # value advected with its carrier has zero diffusive tendency even when Gρ is nonzero.
 @inline function predicted_specific_value(i, j, k, grid, state)
-    (; loc, ρ, ρᵈ⁰, water, ϕ⁰, Gρᵈ, Gϕ, Δt) = state
+    (; loc, ρ, ρᵈ⁰, water, ϕ⁰, Gρᵈ, Gϕ, Δt, withheld) = state
     ρᵈ = staggered_density(i, j, k, grid, loc..., ρᵈ⁰)
     ρ⁰ = ρᵈ + sum_microphysical_densities(i, j, k, water, keys(water))
     ρₖ = staggered_density(i, j, k, grid, loc..., ρ)
@@ -294,8 +294,49 @@ end
         r = safe_divide(ϕ⁰[i, j, k], ρᵈ, zero(grid))
         G = Gϕ[i, j, k] - r * Gρ
     end
-    return ψ + safe_divide(Δt * G, ρₖ, zero(grid))
+    δϕ = withheld_advection_increment(i, j, k, grid, loc..., Δt, withheld)
+    return ψ + safe_divide(Δt * G + δϕ, ρₖ, zero(grid))
 end
+
+# Adaptive-implicit vertical advection leaves the flux of wⁱ = (1 - s) w to the column solve, so Gϕ
+# lacks it while Gρ is the divergence of the whole mass flux. The predicted value needs both parts,
+# or a uniform specific value is predicted to change and diffuse. The increment over Δt is formed
+# from the coefficients of that solve, at the state ϕ the explicit fraction was evaluated at.
+# `nothing` where the advection withholds nothing.
+withheld_vertical_advection(scheme, w, ρ, ϕ) = nothing
+withheld_vertical_advection(scheme::AIVA, w, ρ, ϕ) = (; scheme, w, ρ, ϕ)
+
+@inline withheld_advection_increment(i, j, k, grid, ℓx, ℓy, ℓz, Δt, ::Nothing) = zero(grid)
+
+# The change of ϕ = ρψ is ψ times that of the carrier mass, plus the advection of ψ by the inflow. The
+# second is bounded by the inflow neighbors where the inflow replaces more than the cell's mass over Δt.
+@inline function withheld_advection_increment(i, j, k, grid, ℓx, ℓy, ℓz, Δt, withheld)
+    (; scheme, w, ρ, ϕ) = withheld
+    k⁺ = min(k + 1, last_level(grid, ℓz))
+    k⁻ = max(k - 1, 1)
+
+    d  = density_weighted_advection_diagonal(i, j, k, grid, scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
+    du = density_weighted_advection_upper_diagonal(i, j, k,  grid, scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
+    dl = density_weighted_advection_lower_diagonal(i, j, k⁻, grid, scheme, w, Δt, ℓx, ℓy, ℓz, ρ) * (k > 1)
+
+    ρₖ = staggered_density(i, j, k,  grid, ℓx, ℓy, ℓz, ρ)
+    ρ⁺ = staggered_density(i, j, k⁺, grid, ℓx, ℓy, ℓz, ρ)
+    ρ⁻ = staggered_density(i, j, k⁻, grid, ℓx, ℓy, ℓz, ρ)
+    @inbounds begin
+        ψ  = safe_divide(ϕ[i, j, k],  ρₖ, zero(grid))
+        ψ⁺ = safe_divide(ϕ[i, j, k⁺], ρ⁺, zero(grid))
+        ψ⁻ = safe_divide(ϕ[i, j, k⁻], ρ⁻, zero(grid))
+    end
+
+    inflow = - du * ρ⁺ - dl * ρ⁻ # du, dl ≤ 0
+    δρ = inflow - d * ρₖ
+    advection = du * ρ⁺ * (ψ - ψ⁺) + dl * ρ⁻ * (ψ - ψ⁻)
+    return ψ * δρ + advection / max(1, safe_divide(inflow, ρₖ, zero(grid)))
+end
+
+# The last level of a column that holds a value: a field on z-faces has one at the lid.
+@inline last_level(grid, ::Center) = grid.Nz
+@inline last_level(grid, ::Face) = grid.Nz + 1
 
 @inline predicted_wall_tendency(i, j, k, k_wall, ψ, source, ::Nothing) = zero(ψ)
 
@@ -313,22 +354,42 @@ end
     boundary_flux_diagonal(i, j, k, grid, loc..., one(grid), clock, fields,
                            bc.top, bc.bottom, bc.immersed, bc.field)
 
-@kernel function _column_tendency_source!(D, grid, state, closure, K, id, clock, fields, flux, boundary)
-    i, j, k = @index(Global, NTuple)
-    ψ = predicted_specific_value(i, j, k, grid, state)
+# The densities where the fluxes above and below ϕ live: faces for a field on z-centers, centers for
+# one on z-faces.
+@inline flux_densities(i, j, k, grid, ℓx, ℓy, ::Center, ρ) =
+    staggered_density(i, j, k+1, grid, ℓx, ℓy, Face(), ρ), staggered_density(i, j, k, grid, ℓx, ℓy, Face(), ρ)
+@inline flux_densities(i, j, k, grid, ℓx, ℓy, ::Face, ρ) =
+    staggered_density(i, j, k, grid, ℓx, ℓy, Center(), ρ), staggered_density(i, j, k-1, grid, ℓx, ℓy, Center(), ρ)
+
+# The predicted value above. The vertical momentum vanishes at the lid.
+@inline value_above(i, j, k, grid, state, ::Center) = predicted_specific_value(i, j, min(k+1, grid.Nz), grid, state)
+@inline function value_above(i, j, k, grid, state, ::Face)
     ψ⁺ = predicted_specific_value(i, j, min(k+1, grid.Nz), grid, state)
-    ψ⁻ = predicted_specific_value(i, j, max(k-1, 1), grid, state)
+    return ifelse(k == grid.Nz, zero(ψ⁺), ψ⁺)
+end
+
+# The rate Lϕ of the vertically implicit closures at the predicted state, and the predicted value.
+@inline function predicted_closure_tendency(i, j, k, grid, state, closure, K, id, clock, fields)
     ℓx, ℓy, ℓz = state.loc
+    ψ = predicted_specific_value(i, j, k, grid, state)
+    ψ⁺ = value_above(i, j, k, grid, state, ℓz)
+    ψ⁻ = predicted_specific_value(i, j, max(k-1, 1), grid, state)
     du = _ivd_upper_diagonal(i, j, k,   grid, closure, K, id, ℓx, ℓy, ℓz, one(grid), clock, fields)
     dl = _ivd_lower_diagonal(i, j, k-1, grid, closure, K, id, ℓx, ℓy, ℓz, one(grid), clock, fields)
-    ρ⁺ = staggered_density(i, j, k+1, grid, ℓx, ℓy, Face(), state.ρ)
-    ρ⁻ = staggered_density(i, j, k,   grid, ℓx, ℓy, Face(), state.ρ)
+    lin = _implicit_linear_coefficient(i, j, k, grid, closure, K, id, ℓx, ℓy, ℓz, state.Δt, clock, fields)
+    ρ⁺, ρ⁻ = flux_densities(i, j, k, grid, ℓx, ℓy, ℓz, state.ρ)
+    ρ = staggered_density(i, j, k, grid, ℓx, ℓy, ℓz, state.ρ)
+    return du * ρ⁺ * (ψ - ψ⁺) + dl * ρ⁻ * (ψ - ψ⁻) + lin * ρ * ψ, ψ
+end
+
+@kernel function _column_tendency_source!(D, grid, state, closure, K, id, clock, fields, flux, boundary)
+    i, j, k = @index(Global, NTuple)
+    Lϕ, ψ = predicted_closure_tendency(i, j, k, grid, state, closure, K, id, clock, fields)
     bottom = predicted_wall_tendency(i, j, k, 1,       ψ, flux.bottom_explicit, flux.bottom_damping)
     top    = predicted_wall_tendency(i, j, k, grid.Nz, ψ, flux.top_explicit,    flux.top_damping)
-    lin = _implicit_linear_coefficient(i, j, k, grid, closure, K, id, ℓx, ℓy, ℓz, state.Δt, clock, fields)
     d = density_wall_diagonal(i, j, k, grid, state.loc, clock, fields, boundary)
-    ρ = staggered_density(i, j, k, grid, ℓx, ℓy, ℓz, state.ρ)
-    @inbounds D[i, j, k] = du * ρ⁺ * (ψ - ψ⁺) + dl * ρ⁻ * (ψ - ψ⁻) + (lin - d) * ρ * ψ + bottom + top
+    ρ = staggered_density(i, j, k, grid, state.loc..., state.ρ)
+    @inbounds D[i, j, k] = Lϕ - d * ρ * ψ + bottom + top
 end
 
 # The deferred damping rate `Γ` of one side (see `flux_split_tendency`) acts on the specific value of

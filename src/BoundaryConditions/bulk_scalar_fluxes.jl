@@ -422,8 +422,10 @@ end
 
 Create a `FluxBoundaryCondition` for wall moisture flux, on any of the six boundaries.
 
-The specific humidity of the air in contact with the wall is computed from
-`surface_temperature` and `surface_relative_humidity` (unity by default, a wet wall);
+The specific humidity of the air in contact with the wall is `surface_relative_humidity`
+(unity by default, a wet wall) times the saturation value at `surface_temperature` and the
+pressure of the air at the wall, `qᵛ⁺ = ϵ pᵛ⁺ / (p - (1 - ϵ) pᵛ⁺)` with `ϵ = Rᵈ / Rᵛ`, so that
+saturated air at the temperature of a wet wall exchanges no vapor with it;
 `moisture_availability` is the fraction of the wall that is wet, 1 by default.
 
 See [`BulkVaporFluxFunction`](@ref) for details.

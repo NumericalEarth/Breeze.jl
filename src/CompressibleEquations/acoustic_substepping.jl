@@ -103,10 +103,11 @@ Fields:
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
   on other grids.
 - `vertical_boundary_flux_cache`: frozen vertical fluxes and wall transfer coefficients.
-- `horizontal_diffusion`: predicted horizontal stress tendencies, removed before recovery.
+- `predicted_stress`: predicted stress tendencies of the momentum, removed before recovery (over terrain,
+  `ρw` is that of the contravariant momentum).
   Both are `nothing` without vertically implicit closure diffusion.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, BFC, HD}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, BFC, PS}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -153,7 +154,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     implicit_advection_solver :: IS               # factorized solver of the (ρθ)′ implicit-advection system, factored per stage; `nothing` without AIVA
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
     vertical_boundary_flux_cache :: BFC           # frozen surface coefficients
-    horizontal_diffusion :: HD                    # predicted stress tendencies used by the acoustic loop
+    predicted_stress :: PS                        # predicted stress tendencies used by the acoustic loop
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -191,7 +192,7 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.implicit_advection_solver),
                        adapt(to, a.seam_face_velocities),
                        adapt(to, a.vertical_boundary_flux_cache),
-                       adapt(to, a.horizontal_diffusion))
+                       adapt(to, a.predicted_stress))
 
 @regional AcousticSubstepper
 
@@ -334,7 +335,8 @@ The `prognostic_momentum` kwarg is retained for backwards compatibility but no l
 function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretization;
                             prognostic_momentum = nothing, substep_floattype = eltype(grid),
                             cache_advecting_state = false,
-                            deferred_vertical_flux_fields = NamedTuple())
+                            deferred_vertical_flux_fields = NamedTuple(),
+                            predicts_vertical_stress = false)
     Ns = split_explicit.substeps
     FT = eltype(grid)
     ω = convert(FT, split_explicit.forward_weight)
@@ -402,8 +404,9 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     implicit_advection_solver = cache_advecting_state ? construct_regionally(factorized_implicit_solver, grid) : nothing
     seam_face_velocities = seam_face_velocity_storage(grid)
     vertical_boundary_flux_cache = vertical_boundary_flux_storage(grid, deferred_vertical_flux_fields)
-    horizontal_diffusion = isnothing(vertical_boundary_flux_cache) ? nothing :
-                           (ρu = XFaceField(grid), ρv = YFaceField(grid))
+    predicted_stress = isnothing(vertical_boundary_flux_cache) ? nothing :
+                       predicts_vertical_stress ? (ρu = XFaceField(grid), ρv = YFaceField(grid), ρw = ZFaceField(grid)) :
+                       (ρu = XFaceField(grid), ρv = YFaceField(grid))
 
     return AcousticSubstepper(Ns, acoustic_cfl, Δx_min, ω, thermodynamic_tendency_factor,
                               vertical_momentum_tendency_factor,
@@ -433,7 +436,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               implicit_advection_solver,
                               seam_face_velocities,
                               vertical_boundary_flux_cache,
-                              horizontal_diffusion)
+                              predicted_stress)
 end
 
 # One layer of faces per panel edge, where the halo fill of the time-averaged velocities is replaced
@@ -816,6 +819,11 @@ end
            condensate_sensitivity_sum(i, j, k, λˡ, λⁱ, Base.tail(liquid_fractions), Base.tail(fields))
 end
 
+# The same for the sums of the liquid and ice parts of the condensates' predicted diffusion.
+@inline phase_sensitivity_sum(i, j, k, λˡ, λⁱ, ::Nothing) = zero(λˡ)
+@inline phase_sensitivity_sum(i, j, k, λˡ, λⁱ, diffusion) =
+    @inbounds λˡ * diffusion.liquid[i, j, k] + λⁱ * diffusion.ice[i, j, k]
+
 # Everything the content of a stage is evaluated from: the stage-entry state the sensitivities are
 # evaluated at (`moisture_content_state`), and the start state and the slow tendencies
 # (`moisture_content_densities`).
@@ -846,7 +854,8 @@ function moisture_content_densities(substepper, model, U⁰)
               Gρqᵐ = moisture_forcing(timestepper, model, moisture_name),
               ρqᶜ⁰ = values(U⁰[condensate_names]),
               ρqᶜ = values(model.microphysical_fields[condensate_names]),
-              Gρqᶜ = map(name -> moisture_forcing(timestepper, model, unval(name)), condensate_vals))
+              Gρqᶜ = map(name -> moisture_forcing(timestepper, model, unval(name)), condensate_vals),
+              condensate_diffusion = nothing)
 end
 
 # The slow tendency of the moisture or condensate density `name` that the content ramps with over
@@ -912,7 +921,8 @@ end
 
     @inbounds begin
         Gᵂ = - λᵐ * d.Gρqᵐ[i, j, k] - condensate_sensitivity_sum(i, j, k, λˡ, λⁱ, s.liquid_fractions, d.Gρqᶜ) +
-               Σλr * d.Gᵗρᵈ[i, j, k] + λᴴᴱ * d.Gˢρᵈ[i, j, k]
+               Σλr * d.Gᵗρᵈ[i, j, k] + λᴴᴱ * d.Gˢρᵈ[i, j, k] -
+               phase_sensitivity_sum(i, j, k, λˡ, λⁱ, d.condensate_diffusion)
     end
 
     return W⁰, Gᵂ, ς
@@ -1501,19 +1511,6 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
     grid = model.grid
     arch = architecture(grid)
 
-    # Zero the auxiliary workspaces (predictor/damping scratch) and the
-    # time-averaged-velocity accumulator slots in one launch. The velocity slots
-    # then accumulate raw `momentum_perturbation` each substep and are normalized
-    # by `finalize_time_averaged_velocity!` at stage end. The launch covers the east,
-    # north and top faces of a bounded grid, whose sums the stage end reads too.
-    launch!(arch, grid, face_extent(grid), _zero_stage_workspaces!,
-            substepper.density_predictor,
-            substepper.density_potential_temperature_predictor,
-            substepper.time_averaged_velocities.u,
-            substepper.time_averaged_velocities.v,
-            substepper.time_averaged_velocities.w,
-            grid)
-
     # Prognostic perturbations: rewind init (`launch_initialize_stage_perturbations!`).
     # The loop integrates the pressure, so the thermodynamic perturbation (and the copy the divergence
     # damping differences) also gains the moisture content of the start state, and the slow forcing the
@@ -1524,6 +1521,20 @@ function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_inte
     launch_initialize_stage_perturbations!(substepper, model, Uᴸ_outer, state, densities, forcing_interval, residual)
     # ρw is dispatched: terrain models initialize the contravariant ρw̃ instead.
     initialize_vertical_momentum_perturbation!(substepper, model, Uᴸ_outer, residual)
+
+    # Zero the auxiliary workspaces (predictor/damping scratch) and the
+    # time-averaged-velocity accumulator slots in one launch, after the initialization, which reads
+    # the predicted condensate diffusion from the first two (`predict_condensate_diffusion!`). The
+    # velocity slots then accumulate raw `momentum_perturbation` each substep and are normalized
+    # by `finalize_time_averaged_velocity!` at stage end. The launch covers the east,
+    # north and top faces of a bounded grid, whose sums the stage end reads too.
+    launch!(arch, grid, face_extent(grid), _zero_stage_workspaces!,
+            substepper.density_predictor,
+            substepper.density_potential_temperature_predictor,
+            substepper.time_averaged_velocities.u,
+            substepper.time_averaged_velocities.v,
+            substepper.time_averaged_velocities.w,
+            grid)
 
     return nothing
 end
@@ -1542,11 +1553,12 @@ Adapt.adapt_structure(to, G::PredictedTendency) =
 
 @inline Base.getindex(G::PredictedTendency, i, j, k) = @inbounds G.slow[i, j, k] + G.implicit[i, j, k]
 
-function predict_column_tendency!(D, model, name, id, U⁰, Gϕ, Gρᵈ, ρ, water, Δt)
+# `withheld` is the vertical advection that Gϕ leaves to the column solve (`withheld_vertical_advection`).
+function predict_column_tendency!(D, model, name, id, U⁰, Gϕ, Gρᵈ, ρ, water, Δt, withheld=nothing)
     grid = model.grid
     cache = model.timestepper.substepper.vertical_boundary_flux_cache
-    flux = cache[name]
-    state = (; loc=instantiated_location(D), ρ, ρᵈ⁰=U⁰.ρᵈ, water, ϕ⁰=U⁰[name], Gρᵈ, Gϕ, Δt)
+    flux = AtmosphereModels.deferred_field_fluxes(cache, name)
+    state = (; loc=instantiated_location(D), ρ, ρᵈ⁰=U⁰.ρᵈ, water, ϕ⁰=U⁰[name], Gρᵈ, Gϕ, Δt, withheld)
     model_fields = fields(model)
     scheme = AtmosphereModels.implicit_step_scheme(nothing, ρ, flux.bottom_damping, flux.top_damping)
     field = Oceananigans.prognostic_fields(model)[name]
@@ -1568,44 +1580,147 @@ function predict_column_tendency!(D, model, name, id, U⁰, Gϕ, Gρᵈ, ρ, wat
     return D
 end
 
-# These two fields are overwritten by the initialization kernel after it reads the
-# predicted rates at the same cell. Moisture enters through the existing pressure
-# sensitivity, so its contribution is also removed by remove_moisture_content!.
+# The initialization kernel overwrites these fields after it reads the predicted rates at the same
+# cell. The water enters through the existing pressure sensitivities, so its contribution is also
+# removed by remove_moisture_content!.
 function predict_scalar_diffusion!(substepper, model, U⁰, densities, Δt)
     isnothing(substepper.vertical_boundary_flux_cache) && return nothing, densities
     θ = thermodynamic_density_name(model.formulation)
     q = moisture_prognostic_name(model.microphysics)
     G = model.timestepper.Gⁿ
     water = U⁰[(q, condensate_field_names(model.microphysics)...)]
+    # The solves of the condensates borrow the field that then takes the moisture's.
+    condensate_diffusion = predict_condensate_diffusion!(substepper, model, U⁰, densities, water, Δt)
+    Dq = predict_water_tendency!(substepper.scaled_thermodynamic_tendency, model, q, U⁰, densities.Gρqᵐ,
+                                 densities, water, Δt)
     Dθ = predict_column_tendency!(substepper.stage_end_moisture_content, model, θ,
                                   AtmosphereModels.closure_scalar_index(model, θ), U⁰, G[θ], G.ρᵈ,
                                   model.dynamics.dry_density, NamedTuple(), Δt)
-    Dq = predict_column_tendency!(substepper.scaled_thermodynamic_tendency, model, q,
-                                  AtmosphereModels.closure_scalar_index(model, q), U⁰, densities.Gρqᵐ,
-                                  densities.Gᵗρᵈ, model.dynamics.total_density, water, Δt)
-    return Dθ, merge(densities, (; Gρqᵐ=PredictedTendency(densities.Gρqᵐ, Dq)))
+    return Dθ, merge(densities, (; Gρqᵐ=PredictedTendency(densities.Gρqᵐ, Dq), condensate_diffusion))
+end
+
+# Water moves with the total density and the transport velocity its tendency was built with.
+function predict_water_tendency!(D, model, name, U⁰, G, densities, water, Δt)
+    ρ = model.dynamics.total_density
+    w = model.timestepper.substepper.time_averaged_vertical_velocity_cache
+    velocities = merge(AtmosphereModels.transport_velocities(model), (; w))
+    velocities = AtmosphereModels.implicit_advection_velocities(model.dynamics, velocities, name, model.microphysics,
+                                                                model.microphysical_fields)
+    scheme = AtmosphereModels.field_advection_scheme(model.advection, name)
+    ϕ = Oceananigans.prognostic_fields(model)[name]
+    withheld = AtmosphereModels.withheld_vertical_advection(scheme, velocities.w, ρ, ϕ)
+    return predict_column_tendency!(D, model, name, AtmosphereModels.closure_scalar_index(model, name),
+                                    U⁰, G, densities.Gᵗρᵈ, ρ, water, Δt, withheld)
+end
+
+# Each condensate mass is diffused by a solve of its own. The pressure needs only the sums of their
+# liquid and ice parts, which are gathered in the two predictor workspaces.
+function predict_condensate_diffusion!(substepper, model, U⁰, densities, water, Δt)
+    names = condensate_field_names(model.microphysics)
+    isempty(names) && return nothing
+    grid = model.grid
+    liquid = substepper.density_predictor
+    ice = substepper.density_potential_temperature_predictor
+    fill!(parent(liquid), 0)
+    fill!(parent(ice), 0)
+    liquid_fractions = condensate_liquid_fractions(model.microphysics, map(Val, names))
+    for (name, G, liquid_fraction) in zip(names, densities.Gρqᶜ, liquid_fractions)
+        D = predict_water_tendency!(substepper.scaled_thermodynamic_tendency, model, name, U⁰, G, densities, water, Δt)
+        launch!(architecture(grid), grid, :xyz, _add_phase_diffusion!, liquid, ice, D, liquid_fraction)
+    end
+    return (; liquid, ice)
+end
+
+@kernel function _add_phase_diffusion!(liquid, ice, D, liquid_fraction)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        liquid[i, j, k] += liquid_fraction * D[i, j, k]
+        ice[i, j, k] += (1 - liquid_fraction) * D[i, j, k]
+    end
 end
 
 # The staggered stresses read the adjacent center on each side of a face.
 # A multirate start state can be a lazy stage combination with no halo values.
 # Materialize just its dry density and the dry tendency in the two pressure
-# workspaces before the scalar predictions reuse them.
-@kernel function _store_predictor_densities!(ρ⁰, Gρ, start, tendency)
+# workspaces before the scalar predictions reuse them, and the horizontal forces
+# in the accumulators of the time-averaged velocities, which the loop has not started to use.
+@kernel function _store_predictor_inputs!(ρ⁰, Gρ, Fᵘ, Fᵛ, grid, start, tendency, Gρu, Gρv, dynamics, Δt,
+                                          withheld_u, withheld_v)
     i, j, k = @index(Global, NTuple)
+    center, x_face, y_face, _ = interior_nodes(i, j, k, grid)
     @inbounds begin
-        ρ⁰[i, j, k] = start[i, j, k]
-        Gρ[i, j, k] = tendency[i, j, k]
+        if center
+            ρ⁰[i, j, k] = start[i, j, k]
+            Gρ[i, j, k] = tendency[i, j, k]
+        end
+        x_face && (Fᵘ[i, j, k] = x_predictor_force(i, j, k, grid, Gρu, dynamics, Δt, withheld_u))
+        y_face && (Fᵛ[i, j, k] = y_predictor_force(i, j, k, grid, Gρv, dynamics, Δt, withheld_v))
     end
 end
 
-function predict_horizontal_diffusion!(D, model, U⁰, ρ⁰, Gρ, Δt)
-    G = model.timestepper.Gⁿ
-    ρ = model.dynamics.dry_density
-    start = (; ρᵈ=ρ⁰, U⁰.ρu, U⁰.ρv)
-    predict_column_tendency!(D.ρu, model, :ρu, nothing, start, G.ρu, Gρ, ρ, NamedTuple(), Δt)
-    predict_column_tendency!(D.ρv, model, :ρv, nothing, start, G.ρv, Gρ, ρ, NamedTuple(), Δt)
+# The horizontal force that a stress works against over the stage: the slow tendency, the vertical
+# advection it withholds, and the frozen pressure gradient of the stage entry, which the loop applies
+# too. Without the last, a drag that balances the pressure gradient would be predicted to spin the
+# flow down. A face on a wall or an open boundary holds its momentum.
+@inline function x_predictor_force(i, j, k, grid, Gρu, dynamics, Δt, withheld)
+    qᵈ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
+    ∂x_p = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
+    δρu = AtmosphereModels.withheld_advection_increment(i, j, k, grid, Face(), Center(), Center(), Δt, withheld)
+    F = @inbounds Gρu[i, j, k] - qᵈ * ∂x_p + δρu / Δt
+    return ifelse(peripheral_node(i, j, k, grid, Face(), Center(), Center()), zero(F), F)
+end
+
+@inline function y_predictor_force(i, j, k, grid, Gρv, dynamics, Δt, withheld)
+    qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
+    ∂y_p = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
+    δρv = AtmosphereModels.withheld_advection_increment(i, j, k, grid, Center(), Face(), Center(), Δt, withheld)
+    F = @inbounds Gρv[i, j, k] - qᵈ * ∂y_p + δρv / Δt
+    return ifelse(peripheral_node(i, j, k, grid, Center(), Face(), Center()), zero(F), F)
+end
+
+# The part of a momentum component's vertical advection that its tendency withholds, with the
+# stage-entry velocity and density the tendency was split by.
+function withheld_momentum_advection(model, ϕ)
+    (; vertical_velocity_cache, density_cache) = model.timestepper.substepper
+    return AtmosphereModels.withheld_vertical_advection(model.advection.momentum, vertical_velocity_cache, density_cache, ϕ)
+end
+
+function store_predictor_inputs!(ρ⁰, Gρ, F, model, U⁰, Δt)
+    grid = model.grid
+    Gⁿ = model.timestepper.Gⁿ
+    (; ρu, ρv) = model.momentum
+    launch!(architecture(grid), grid, face_extent(grid), _store_predictor_inputs!,
+            ρ⁰, Gρ, F.u, F.v, grid, U⁰.ρᵈ, Gⁿ.ρᵈ, Gⁿ.ρu, Gⁿ.ρv, model.dynamics, Δt,
+            withheld_momentum_advection(model, ρu), withheld_momentum_advection(model, ρv))
     return nothing
 end
+
+function predict_horizontal_diffusion!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
+    ρ = model.dynamics.dry_density
+    start = (; ρᵈ=ρ⁰, U⁰.ρu, U⁰.ρv)
+    predict_column_tendency!(D.ρu, model, :ρu, nothing, start, F.u, Gρ, ρ, NamedTuple(), Δt)
+    predict_column_tendency!(D.ρv, model, :ρv, nothing, start, F.v, Gρ, ρ, NamedTuple(), Δt)
+    return nothing
+end
+
+# Predict the stress on the momentum over the stage interval Δt.
+function predict_stress!(D, substepper, model, U⁰, Δt)
+    ρ⁰ = substepper.stage_end_moisture_content
+    Gρ = substepper.scaled_thermodynamic_tendency
+    F = substepper.time_averaged_velocities
+    @apply_regionally store_predictor_inputs!(ρ⁰, Gρ, F, model, U⁰, Δt)
+    fill_halo_regions!((ρ⁰, Gρ))
+    @apply_regionally predict_horizontal_diffusion!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
+    fill_halo_regions!((D.ρu, D.ρv))
+    predict_vertical_diffusion!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
+    return nothing
+end
+
+predict_stress!(::Nothing, substepper, model, U⁰, Δt) = nothing
+
+# The loop feels the stress on ρw only over terrain, where it advances the contravariant ρw̃ and the
+# stress on ρw offsets much of the slope projection of the horizontal ones.
+predict_vertical_diffusion!(D, model, U⁰, ρ⁰, Gρ, F, Δt) = nothing
 
 horizontal_forcing(G, ::Nothing) = G
 horizontal_forcing(G, D) = (ρu=PredictedTendency(G.ρu, D.ρu), ρv=PredictedTendency(G.ρv, D.ρv))
@@ -1618,13 +1733,14 @@ horizontal_forcing(G, D) = (ρu=PredictedTendency(G.ρu, D.ρu), ρv=PredictedTe
     end
 end
 
-restore_vertical_stress!(model, ρw′, D, Δt) = nothing
+remove_predicted_vertical_stress!(model, ρw′, D, Δt) = nothing
 
 function remove_predicted_stress!(model, substepper, Δt)
     grid = model.grid
     m = substepper.momentum_perturbation
-    D = substepper.horizontal_diffusion
-    restore_vertical_stress!(model, m.w, D, Δt)
+    D = substepper.predicted_stress
+    # The loop scales the slow forcing of the vertical momentum by this factor.
+    remove_predicted_vertical_stress!(model, m.w, D, Δt * substepper.vertical_momentum_tendency_factor)
     launch!(architecture(grid), grid, :xyz, _remove_predicted_stress!, m.u, m.v, D, Δt)
     return nothing
 end
@@ -1853,7 +1969,7 @@ end
 # (`fused_divergence_damping`). The momentum is advanced over Δτᵐ, the damping is that of a substep Δτ.
 function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
-    Gⁿ = horizontal_forcing(model.timestepper.Gⁿ, substepper.horizontal_diffusion)
+    Gⁿ = horizontal_forcing(model.timestepper.Gⁿ, substepper.predicted_stress)
     launch!(architecture(grid), grid, :xyz, _explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
             substepper.momentum_perturbation.v,
@@ -1866,7 +1982,7 @@ end
 
 function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
-    Gⁿ = horizontal_forcing(model.timestepper.Gⁿ, substepper.horizontal_diffusion)
+    Gⁿ = horizontal_forcing(model.timestepper.Gⁿ, substepper.predicted_stress)
     x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid)
     launch!(architecture(grid), grid, :xyz, _damped_explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
@@ -2950,28 +3066,52 @@ end
 # (I + Δτ Lⁱ) ρθ′★ⁿᵉʷ = ρθ′★, solved on the θ predictor between Step B and Step C so the pressure
 # solve and recovery act on a transport-consistent predictor. Coefficients read the frozen
 # stage-entry state; the base-state part rides Gˢρθ (see `add_implicit_advection_tendency!`).
-implicit_advection_substep!(model, substepper, advection, Δτ) = nothing
+implicit_advection_substep!(model, substepper, advection, stage, n) = nothing
 
-function implicit_advection_substep!(model, substepper, advection::AdaptiveImplicitVerticalAdvection, Δτ)
+function implicit_advection_substep!(model, substepper, advection::AdaptiveImplicitVerticalAdvection, stage, n)
     ρθ′ = substepper.density_potential_temperature_predictor
-    ρ′ = substepper.density_predictor
-    θᴸ = substepper.linearization_potential_temperature
     grid = model.grid
     arch = architecture(grid)
+    (; Δτ, Gˢρᵡ, U⁰, forcing_interval) = stage
+    Gⁿ = model.timestepper.Gⁿ
+    Gρᵡ = Gⁿ[thermodynamic_density_name(model.formulation)]
+    remaining_interval = forcing_interval - n * Δτ * substepper.thermodynamic_tendency_factor
 
-    # The withheld transport acts on the potential-temperature part of (ρθ)′ only. Its mass part
-    # θᴸ ρ′ is already carried by the acoustic mass flux, and ρ′ takes no implicit transport, so
-    # solving for the whole (ρθ)′ would move θᴸ ρ′ a second time and spoil θ = ρθ / ρᵈ even in a
-    # uniform-θ atmosphere, by an amount that grows with the implicit Courant number.
-    launch!(arch, grid, :xyz, _add_scaled_density!, ρθ′, θᴸ, ρ′, -1)
+    # The withheld transport acts on the potential-temperature part of the loop's (ρθ)′ only
+    # (`untransported_part`), which is taken off for the solve.
+    arguments = (substepper.linearization_potential_temperature, substepper.density_predictor,
+                 substepper.fixed_composition_sensitivity, substepper.stage_end_moisture_content,
+                 Gˢρᵡ, Gρᵡ, remaining_interval, U⁰.ρᵈ, model.dynamics.dry_density, Gⁿ.ρᵈ, n * Δτ)
+    launch!(arch, grid, :xyz, _add_untransported_part!, ρθ′, arguments, -1)
     solve!(ρθ′, substepper.implicit_advection_solver, ρθ′)
-    launch!(arch, grid, :xyz, _add_scaled_density!, ρθ′, θᴸ, ρ′, +1)
+    launch!(arch, grid, :xyz, _add_untransported_part!, ρθ′, arguments, +1)
     return nothing
 end
 
-@kernel function _add_scaled_density!(ρθ′, θᴸ, ρ′, sign)
+# What the predictor of the loop's pressure variable holds besides ρᵈ θ′, after `n` substeps' slow
+# forcing over the interval `τ`:
+#
+#   - its mass part θᴸ ρ′, which the acoustic mass flux already carries. ρ′ takes no implicit
+#     transport, so solving for it too would move θᴸ ρ′ a second time and spoil θ = ρθ / ρᵈ even
+#     in a uniform-θ atmosphere, by an amount that grows with the implicit Courant number;
+#   - the content of the moisture and of the predicted diffusion, which the end of the stage takes
+#     off at the cell that holds it (see `substep_content`). Transporting it would leave the
+#     difference in θ.
+#
+# The content the loop's own mass flux builds is Λᴴ times the density change by that flux, up to
+# the gradient of Λᴴ. It needs no divergence here: the cached θᴸ holds θᴸ + Λᴴ, so θᴸ ρ′ includes
+# it along with Λᴴ times the rewind and the slow change of ρᵈ, which come off again.
+@inline function untransported_part(i, j, k, θᴸ, ρ′, Λᴴ, content, Gˢρᵡ, Gρᵡ, remaining_interval, ρ⁰, ρᴸ, Gˢρ, τ)
+    @inbounds begin
+        slow_content = content[i, j, k] - remaining_interval * (Gˢρᵡ[i, j, k] - Gρᵡ[i, j, k])
+        slow_ρ′ = ρ⁰[i, j, k] - ρᴸ[i, j, k] + τ * Gˢρ[i, j, k]
+        return θᴸ[i, j, k] * ρ′[i, j, k] + slow_content - Λᴴ[i, j, k] * slow_ρ′
+    end
+end
+
+@kernel function _add_untransported_part!(ρθ′, arguments, sign)
     i, j, k = @index(Global, NTuple)
-    @inbounds ρθ′[i, j, k] += sign * θᴸ[i, j, k] * ρ′[i, j, k]
+    @inbounds ρθ′[i, j, k] += sign * untransported_part(i, j, k, arguments...)
 end
 
 # The (ρθ)′ implicit-advection system is the same on every substep of a stage — its coefficients depend only on
@@ -3132,7 +3272,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
 
     # Step B: the predictors ρ′★, ρθ′★, with the implicit half of the thermodynamic perturbation's
     # vertical advection applied to ρθ′★.
-    @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection)
+    @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection, n)
     fill_halo_regions!(substepper.density_potential_temperature_predictor)
 
     # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′.
@@ -3167,7 +3307,7 @@ regional_substep_view(model) =
 # Step B on one region: the column predictors, then the implicit half of the IMEX vertical-advection
 # split for the thermodynamic perturbation, applied to the predictor before Step C so the pressure
 # solve and recovery substitution see a transport-consistent ρθ′★ (issue #897).
-function launch_acoustic_predictors!(substepper, model, stage, advection)
+function launch_acoustic_predictors!(substepper, model, stage, advection, n)
     grid = model.grid
     arch = architecture(grid)
     Gⁿ = model.timestepper.Gⁿ
@@ -3186,7 +3326,7 @@ function launch_acoustic_predictors!(substepper, model, stage, advection)
             Gⁿ.ρᵈ, Gˢρᵡ, substepper.thermodynamic_tendency_factor,
             substepper.linearization_potential_temperature)
 
-    implicit_advection_substep!(model, substepper, advection, Δτ)
+    implicit_advection_substep!(model, substepper, advection, stage, n)
 
     return nothing
 end
@@ -3279,15 +3419,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     δτᵐ⁺ = ω * Δτ
     δτˢ⁻ = (1 - ω) * Δτ
 
-    D = substepper.horizontal_diffusion
-    if !isnothing(D)
-        ρ⁰ = substepper.stage_end_moisture_content
-        Gρ = substepper.scaled_thermodynamic_tendency
-        @apply_regionally launch!(arch, grid, :xyz, _store_predictor_densities!, ρ⁰, Gρ, Uᴸ.ρᵈ, model.timestepper.Gⁿ.ρᵈ)
-        fill_halo_regions!((ρ⁰, Gρ))
-        @apply_regionally predict_horizontal_diffusion!(D, model, Uᴸ, ρ⁰, Gρ, Nτ * Δτ)
-        fill_halo_regions!((D.ρu, D.ρv))
-    end
+    D = substepper.predicted_stress
+    predict_stress!(D, substepper, model, Uᴸ, Nτ * Δτ)
 
     # Build the slow vertical-momentum tendency Gˢρw at z-faces:
     #   Gˢρw = Gⁿρw − ∂z(pᴸ − pᵣ) − g (ρᴸ − ρᵣ)        (with reference state)
@@ -3356,26 +3489,27 @@ end
 
 # C = -∇·(θᴸ (ρu)ᴸ), the part of the thermodynamic tendency that the acoustic loop integrates as fast.
 # `prepare_acoustic_cache!` must have run for this stage.
-function compute_linearized_thermodynamic_flux_divergence!(C, substepper::AcousticSubstepper, model, add=false)
+function compute_linearized_thermodynamic_flux_divergence!(C, substepper::AcousticSubstepper, model)
     grid = model.grid
-    launch!(architecture(grid), grid, :xyz, _thermodynamic_mass_flux_divergence!,
-            C, add, grid, model.dynamics, substepper.linearization_potential_temperature,
+    # Over terrain the vertical flux is the contravariant one, which the loop's divergence takes.
+    momentum = AtmosphereModels.advecting_momentum(model)
+    launch!(architecture(grid), grid, :xyz, _linearized_thermodynamic_flux_divergence!,
+            C, grid, model.dynamics, substepper.linearization_potential_temperature,
             substepper.fixed_composition_sensitivity,
-            model.momentum.ρu, model.momentum.ρv, model.momentum.ρw)
+            momentum.ρu, momentum.ρv, momentum.ρw)
     return nothing
 end
 
 # The cached θᴸ field holds θᴸ + Λᴴ (Section 3b); the thermodynamic density's own flux carries θᴸ,
 # so the flux of Λᴴ, which is exactly zero without condensate, is taken off.
-@kernel function _thermodynamic_mass_flux_divergence!(C, add, grid, dynamics, θᴸ, Λᴴ, ρu, ρv, ρw)
+@kernel function _linearized_thermodynamic_flux_divergence!(C, grid, dynamics, θᴸ, Λᴴ, ρu, ρv, ρw)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         V⁻¹ = V⁻¹ᶜᶜᶜ(i, j, k, grid)
         ∇ʰ_θM = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, θFˣ, θᴸ, ρu) + δyTᵃᶜᵃ(i, j, k, grid, θFʸ, θᴸ, ρv))
         ∇ʰ_ΛM = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, θFˣ, Λᴴ, ρu) + δyTᵃᶜᵃ(i, j, k, grid, θFʸ, Λᴴ, ρv))
         ∇_ΛM = ∇ʰ_ΛM + ∂zᶜᶜᶜ(i, j, k, grid, θFᶻ, Λᴴ, dynamics, ρu, ρv, ρw)
-        G = - ∇ʰ_θM - ∂zᶜᶜᶜ(i, j, k, grid, θFᶻ, θᴸ, dynamics, ρu, ρv, ρw) + ∇_ΛM
-        C[i, j, k] = add ? C[i, j, k] + G : G
+        C[i, j, k] = - ∇ʰ_θM - ∂zᶜᶜᶜ(i, j, k, grid, θFᶻ, θᴸ, dynamics, ρu, ρv, ρw) + ∇_ΛM
     end
 end
 

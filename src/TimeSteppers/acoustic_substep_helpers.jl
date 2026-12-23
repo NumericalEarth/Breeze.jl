@@ -29,7 +29,9 @@ using Breeze.AtmosphereModels:
     tracer_density_to_specific!,
     tracer_specific_to_density!,
     apply_deferred_vertical_boundary_fluxes!,
-    deferred_vertical_boundary_fluxes
+    deferred_vertical_boundary_fluxes,
+    withheld_vertical_advection,
+    withheld_advection_increment
 
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
                                      compute_transport_density_tendency!, scalar_state_dry_density
@@ -107,6 +109,10 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     ρ = scalar_implicit_density(model)
     velocities = tendency_transport_velocities(model)
     implicit_solver = model.timestepper.implicit_solver
+    deferred = isnothing(implicit_solver) ? nothing : deferred_vertical_boundary_fluxes(model.timestepper)
+
+    # Read from the state at stage entry, before the explicit update overwrites it.
+    withheld_water = withheld_water_increment!(deferred, model, velocities, kernel_Δt)
 
     explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
 
@@ -116,8 +122,7 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     # Guarded on the solver rather than on `needs_implicit_solver(advection)`; see the note in
     # ssp_runge_kutta_3.jl for why that predicate would drop the mass-flux weighting.
     if !isnothing(implicit_solver)
-        deferred = deferred_vertical_boundary_fluxes(model.timestepper)
-        ρ_diff = scalar_diffusion_density!(model, deferred)
+        ρ_diff = scalar_diffusion_density!(model, deferred, withheld_water)
         q = moisture_prognostic_name(model.microphysics)
         flux = isnothing(deferred) ? nothing : get(deferred, q, nothing)
         passes = AtmosphereModels.saturation_passes(flux)
@@ -204,15 +209,57 @@ end
 # Diffuse mass fractions using all the transported masses, including any vapor
 # source and condensate redistribution. The pressure forcing field is free after
 # acoustic recovery. Freezing this density keeps the scalar solves independent.
-scalar_diffusion_density!(model, ::Nothing) = nothing
+#
+# The vapor that a wall exchanges within the solve is not in this density. Where an explicit sink
+# opposes it, the sink is, so a humidity that the two hold uniform is diffused as if it differed by
+# the exchange over a stage times q. The error is at most a fraction q of the water exchanged.
+scalar_diffusion_density!(model, ::Nothing, withheld_water) = nothing
 
-function scalar_diffusion_density!(model, deferred)
+function scalar_diffusion_density!(model, deferred, withheld_water)
     grid = model.grid
     ρ = model.timestepper.substepper.scaled_thermodynamic_tendency
-    launch!(architecture(grid), grid, :xyz, CompressibleEquations._compute_total_density!,
+    launch!(architecture(grid), grid, :xyz, _compute_diffusion_density!,
             ρ, grid, continuity_density(model.dynamics), model.microphysics,
-            model.moisture_density, model.microphysical_fields)
+            model.moisture_density, model.microphysical_fields, withheld_water)
     return ρ
+end
+
+@kernel function _compute_diffusion_density!(ρ, grid, ρᵈ, microphysics, ρqᵐ, microphysical_fields, withheld_water)
+    i, j, k = @index(Global, NTuple)
+    δρ = increment_value(i, j, k, grid, withheld_water)
+    ρᵗ = total_density(i, j, k, ρᵈ, microphysics, ρqᵐ, microphysical_fields)
+    @inbounds ρ[i, j, k] = ρᵗ + δρ
+end
+
+@inline increment_value(i, j, k, grid, ::Nothing) = zero(grid)
+@inline increment_value(i, j, k, grid, δ) = @inbounds δ[i, j, k]
+
+# Adaptive-implicit vertical advection leaves part of the water's transport to the column solves, so the
+# explicit update has moved too little water to weight their diffusion with: a uniform humidity
+# would diffuse. The rest is evaluated at stage entry, which is exact for a uniform humidity, in
+# the field that then takes the density. `nothing` where no water withholds advection.
+withheld_water_increment!(::Nothing, model, velocities, Δt) = nothing
+
+function withheld_water_increment!(deferred, model, velocities, Δt)
+    names = moisture_forcing_names(model.microphysics)
+    schemes = map(name -> field_advection_scheme(model.advection, name), names)
+    any(scheme -> scheme isa AdaptiveImplicitVerticalAdvection, schemes) || return nothing
+    grid = model.grid
+    δρ = model.timestepper.substepper.scaled_thermodynamic_tendency
+    prognostic = prognostic_fields(model)
+    ρ = total_density(model.dynamics)
+    fill!(parent(δρ), 0)
+    for (name, scheme) in zip(names, schemes)
+        w = implicit_advection_velocities(model.dynamics, velocities, name, model.microphysics, model.microphysical_fields).w
+        withheld = withheld_vertical_advection(scheme, w, ρ, prognostic[name])
+        launch!(architecture(grid), grid, :xyz, _add_withheld_increment!, δρ, grid, Δt, withheld)
+    end
+    return δρ
+end
+
+@kernel function _add_withheld_increment!(δρ, grid, Δt, withheld)
+    i, j, k = @index(Global, NTuple)
+    @inbounds δρ[i, j, k] += withheld_advection_increment(i, j, k, grid, Center(), Center(), Center(), Δt, withheld)
 end
 
 # Adaptive vertical advection reconstructs the compressed stage-entry density in
@@ -443,13 +490,22 @@ add_implicit_advection_tendency!(model) =
 
 add_implicit_advection_tendency!(model, advection) = nothing
 
-# With no slow advection the acoustic loop still transports the thermodynamic
-# variable by the momentum perturbation. Supply the matching base flux, just as
-# continuity does. Otherwise a stage-entry divergence compresses dry air alone.
+# Without advection the thermodynamic variable is not transported, but a stage-entry mass flux
+# divergence still changes ρᵈ through `Gⁿ.ρᵈ`. Compress ρᵡ with it, at the specific value of each
+# cell, or the loop changes the dry air alone and ρᵡ/ρᵈ drifts. The gradient part of the flux
+# divergence, M·∇(ρᵡ/ρᵈ), is advection and stays out.
+@kernel function _add_compression_tendency!(Gρᵡ, ρᵡ, ρᵈ, Gρᵈ)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gρᵡ[i, j, k] += safe_divide(ρᵡ[i, j, k], ρᵈ[i, j, k], zero(ρᵡ[i, j, k])) * Gρᵈ[i, j, k]
+end
+
 function add_implicit_advection_tendency!(model, ::Nothing)
-    ts = model.timestepper
-    G = ts.Gⁿ[thermodynamic_density_name(model.formulation)]
-    @apply_regionally compute_linearized_thermodynamic_flux_divergence!(G, ts.substepper, model, true)
+    grid = model.grid
+    Gⁿ = model.timestepper.Gⁿ
+    θ_name = thermodynamic_density_name(model.formulation)
+    ρθ = prognostic_fields(model)[θ_name]
+    @apply_regionally launch!(architecture(grid), grid, :xyz, _add_compression_tendency!,
+                              Gⁿ[θ_name], ρθ, continuity_density(model.dynamics), Gⁿ.ρᵈ)
     return nothing
 end
 

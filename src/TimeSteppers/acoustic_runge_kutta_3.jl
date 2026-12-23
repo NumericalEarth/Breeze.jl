@@ -167,6 +167,7 @@ function build_acoustic_substepper(grid, dynamics, prognostic_fields;
     return AcousticSubstepper(grid, dynamics.time_discretization;
                               cache_advecting_state,
                               deferred_vertical_flux_fields = prognostic_fields[deferred_names],
+                              predicts_vertical_stress = dynamics isa TerrainCompressibleDynamics,
                               prognostic_momentum = (ρu = prognostic_fields.ρu,
                                                      ρv = prognostic_fields.ρv,
                                                      ρw = prognostic_fields.ρw))

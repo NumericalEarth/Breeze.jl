@@ -8,6 +8,7 @@ using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux, BulkVaporFlux
 using CUDA: @allowscalar
 
 using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!, compute_acoustic_substeps, compute_contravariant_velocity!, freeze_linearization_state!, δpᴸ, terrain_horizontal_linearized_pressure_gradient_correction, terrain_slope_x_ccf, terrain_slope_y_ccf, vertical_pressure_force′
+using Breeze.CompressibleEquations: predict_stress!, prepare_acoustic_cache!, remove_predicted_stress!
 using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′, dry_mass_weightedᶠᶜᶜ, dry_mass_weightedᶜᶠᶜ,
                                     terrain_x_linearized_pressure_gradient, terrain_y_linearized_pressure_gradient,
                                     ∂xTᶠᶜᶜ, ∂yTᶜᶠᶜ, ∂zTᶜᶜᶠ, ℑzTᵃᵃᶠ, ℑxTᶜᵃᵃ, ℑyTᵃᶜᵃ
@@ -18,10 +19,10 @@ using Oceananigans.Grids: xnode, znode
 using Oceananigans.Operators: ∂zᶜᶜᶠ, ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ,
                               ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
 using Oceananigans.Models: boundary_condition_args
-using Oceananigans.TimeSteppers: update_state!, compute_flux_bc_tendencies!
+using Oceananigans.TimeSteppers: update_state!, compute_flux_bc_tendencies!, maybe_prepare_first_time_step!
 using Breeze.TimeSteppers: implicit_substep!, implicit_center_requests,
                            implicit_vertical_momentum_request, implicit_vertical_momentum_substep!,
-                           run_implicit_substep_requests!, advecting_state
+                           run_implicit_substep_requests!, advecting_state, cache_advecting_state!, store_initial_state!
 using Breeze.Thermodynamics: dry_air_gas_constant
 using Test
 
@@ -712,6 +713,66 @@ const six_substeps_cfl = 0.005
         end
     end
 
+    # θ is ρθ / ρᵈ, and both move with ρw̃ over terrain: with the Cartesian ρw, or with a flux of ρθ that
+    # the advection does not have, a uniform θ drifts where the terrain slopes.
+    @testset "Uniform θ stays uniform over a hill [$label]" for (label, advection, timestepper, timestepper_kwargs) in
+            (("no advection",   nothing,       :AcousticRungeKutta3,        (;)),
+             ("MIS force remainder", WENO(order=5), :MultirateInfinitesimalStep, (; coefficients=:MIS4a)))
+        z = TerrainFollowingVerticalDiscretization(collect(range(0, 8000, length=9)); formulation=LinearDecay())
+        grid = RectilinearGrid(default_arch; size=(16, 8), halo=(5, 5), x=(-32000, 32000), z, topology=(Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 500 / (1 + (x / 8000)^2))
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+        model = AtmosphereModel(grid; dynamics, advection, timestepper, timestepper_kwargs)
+        set!(model; θ=300, u=10, ρ=HydrostaticallyBalancedDensity())
+        time_step!(model, 5)
+        @test maximum(abs, interior(model.velocities.w)) > 0.1 # the hill forces a response
+        @test maximum(abs, interior(model.formulation.potential_temperature) .- 300) < 1e-10
+    end
+
+    # A sheared flow along the terrain has w̃ = 0, and most of its stress on ρw offsets the slope projection
+    # of the stress on ρu. The acoustic loop has to feel what is left.
+    @testset "Predicted stress on ρw̃ is that of an explicit closure" begin
+        z = TerrainFollowingVerticalDiscretization(collect(range(0, 1600, length=17)); formulation=LinearDecay())
+        grid = RectilinearGrid(default_arch; size=(16, 16), halo=(5, 5), x=(-16000, 16000), z, topology=(Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 400 / (1 + (x / 4000)^2))
+        factor = 0.5
+        Δt = 1.0
+
+        # The slow tendency of ρw̃ at the first stage of a step
+        function first_stage(discretization, ν)
+            time_discretization = SplitExplicitTimeDiscretization(vertical_momentum_tendency_factor=factor)
+            dynamics = CompressibleDynamics(time_discretization; reference_potential_temperature=300)
+            model = AtmosphereModel(grid; dynamics, advection=nothing, closure=VerticalScalarDiffusivity(discretization; ν, κ=0))
+            shear(r) = 10 * (1 - exp(-r / 200))
+            along(i, k) = shear(100 * (k - 1)) * terrain_slope_x_ccf(i, 1, k, grid)
+            set!(model; θ=300, u = [shear(100 * (k - 0.5)) for i in 1:16, j in 1:1, k in 1:16],
+                 w = [along(i, k) for i in 1:16, j in 1:1, k in 1:17], ρ=HydrostaticallyBalancedDensity())
+            maybe_prepare_first_time_step!(model, Δt, ())
+            store_initial_state!(model)
+            ts = model.timestepper
+            prepare_acoustic_cache!(ts.substepper, model)
+            cache_advecting_state!(model)
+            compute_flux_bc_tendencies!(model)
+            predict_stress!(ts.substepper.predicted_stress, ts.substepper, model, ts.U⁰, Δt)
+            assemble_slow_vertical_momentum_tendency!(ts.substepper, model, 1, Δt)
+            return model, Array(interior(ts.substepper.slow_vertical_momentum_tendency))
+        end
+
+        _, unstressed = first_stage(ExplicitTimeDiscretization(), 0)
+        _, explicit = first_stage(ExplicitTimeDiscretization(), 50)
+        model, implicit = first_stage(VerticallyImplicitTimeDiscretization(), 50)
+        stress = explicit .- unstressed
+        @test maximum(abs, stress) > 1e-5
+        @test implicit .- unstressed ≈ stress rtol=0.05
+
+        # The loop scales the tendency of ρw̃ by a factor: it takes back what it applied.
+        substepper = model.timestepper.substepper
+        ρw′ = substepper.momentum_perturbation.w
+        fill!(parent(ρw′), 0)
+        remove_predicted_stress!(model, substepper, Δt)
+        @test Array(interior(ρw′))[:, :, 2:16] ≈ -factor * Δt .* (implicit .- unstressed)[:, :, 2:16] rtol=1e-6
+    end
+
     @testset "Split-explicit steep terrain with TKE closure, BulkDrag, and BulkSensibleHeatFlux [$adv_name]" for (adv_name, momentum_advection) in (
             ("WENO", WENO(order = 3)),
             ("AdaptiveVerticallyImplicit", WENO(order = 3; time_discretization = AdaptiveVerticallyImplicitDiscretization(cfl = 0.5))),
@@ -751,10 +812,11 @@ const six_substeps_cfl = 0.005
         @test isfinite(maximum(abs, interior(w̃)))
 
         # Thin bottom cells (Δr₁ = 8 m) over steep heated terrain with BulkDrag + BulkSensibleHeatFlux
-        # spin up slope winds smoothly without driving a spurious downslope jet runaway.
+        # spin up slope winds smoothly without driving a spurious downslope jet runaway. The wind at the
+        # ground converges to 0.31 m/s as Δt → 0; a jet of 4 m/s is what a loop that misjudges the stress makes.
         u_host = Array(interior(model.velocities.u))
         w̃_host = Array(interior(w̃))
-        @test 0.1 < maximum(abs, u_host[:, 1, 1]) < 20
+        @test 0.05 < maximum(abs, u_host[:, 1, 1]) < 1
         @test all(x -> isapprox(x, 0; atol = 1e-11), w̃_host[:, 1, 1])
     end
 

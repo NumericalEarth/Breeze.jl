@@ -11,12 +11,17 @@ using Oceananigans.Grids: Center, Face, znode
 using Oceananigans.Operators: volume
 using Oceananigans.Solvers: BatchedTridiagonalSolver
 using Oceananigans.Simulations: TimeStepWizard
-using Oceananigans.TimeSteppers: implicit_step!, time_discretization
+using Oceananigans.TimeSteppers: compute_flux_bc_tendencies!, implicit_step!, maybe_prepare_first_time_step!,
+                                 time_discretization, update_state!
 using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, VerticallyImplicitTimeDiscretization,
                                        HorizontalFormulation, ThreeDimensionalFormulation
 using Oceananigans.Units: kilometers
 using Oceananigans.Utils: IterationInterval, NormalDivision
-using Breeze.CompressibleEquations: CompressibleDynamics, SplitExplicitTimeDiscretization
+using Breeze.AtmosphereModels: total_density
+using Breeze.CompressibleEquations: CompressibleDynamics, SplitExplicitTimeDiscretization, prepare_acoustic_cache!,
+                                    moisture_content_densities, predict_scalar_diffusion!, predict_stress!
+using Breeze.TimeSteppers: add_implicit_advection_tendency!, cache_advecting_state!, scalar_rk3_substep!,
+                           store_initial_state!, tendency_transport_velocities
 using Test
 
 import Breeze.AtmosphereModels as AM
@@ -720,6 +725,89 @@ import Breeze.AtmosphereModels as AM
         ρᵈ = Array(interior(uniform_model.dynamics.dry_density))
         ρθ = Array(interior(uniform_model.formulation.potential_temperature_density))
         @test maximum(abs, ρθ ./ ρᵈ .- 300) < 1000 * eps(FT) * 300
+    end
+
+    #####
+    ##### Vertically implicit diffusion under an engaged split. What the split withholds from the explicit
+    ##### tendencies still moves with the flow, so none of it may be mistaken for a gradient to diffuse, or
+    ##### for a part of (ρθ)′ that the loop transports.
+    #####
+    @testset "Engaged split leaves uniform fields nothing to diffuse" begin
+        mixed_grid = RectilinearGrid(default_arch; size=(8, 16), halo=(5, 5), x=(0, 16kilometers), z=(0, 4kilometers),
+                                     topology=(Periodic, Flat, Bounded))
+        function mixed_model(qᵗ)
+            closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=100, κ=100)
+            engaged = WENO(FT; time_discretization=AdaptiveVerticallyImplicitDiscretization(FT; cfl=FT(1//10)))
+            model = AtmosphereModel(mixed_grid; closure, advection = engaged,
+                                    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                                                    reference_potential_temperature=300))
+            set!(model; θ=300, u=10, qᵗ, ρ=HydrostaticallyBalancedDensity(),
+                 w = (x, z) -> 10 * exp(-(x - 8000)^2 / 2000^2) * sinpi(z / 4000)^2)
+            return model
+        end
+
+        # The stress and the diffusion of θ and moisture predicted for the first stage
+        model = mixed_model(0.01)
+        Δt = 30
+        maybe_prepare_first_time_step!(model, Δt, ())
+        store_initial_state!(model)
+        ts = model.timestepper
+        prepare_acoustic_cache!(ts.substepper, model)
+        cache_advecting_state!(model)
+        compute_flux_bc_tendencies!(model)
+        AM.add_explicit_vertical_fluxes!(model)
+        add_implicit_advection_tendency!(model)
+        Dᵐ = ts.substepper.predicted_stress
+        predict_stress!(Dᵐ, ts.substepper, model, ts.U⁰, Δt / 3)
+        densities = moisture_content_densities(ts.substepper, model, ts.U⁰)
+        Dᶿ, predicted = predict_scalar_diffusion!(ts.substepper, model, ts.U⁰, densities, Δt / 3)
+        # Round-off against the rate at which the updraft replaces a cell's momentum, heat, and moisture
+        round_off = 1000 * eps(FT) * 10 / 250
+        @test maximum(abs, interior(Dᵐ.ρu)) < 10 * round_off
+        @test maximum(abs, interior(Dᶿ)) < 300 * round_off
+        @test maximum(abs, interior(predicted.Gρqᵐ.implicit)) < 0.01 * round_off
+
+        # Uniform θ stays uniform over a step in which the moisture, and with it the pressure of the
+        # moisture that (ρθ)′ carries through the loop, varies and mixes.
+        model = mixed_model((x, z) -> 0.01 * exp(-z / 1000))
+        foreach(_ -> time_step!(model, Δt), 1:3)
+        @test maximum(abs, interior(model.formulation.potential_temperature) .- 300) < 20 * eps(FT) * 300
+    end
+
+    @testset "Diffusion weighs the water that the split withholds" begin
+        column = RectilinearGrid(default_arch; size=16, z=(0, 1600), topology=(Flat, Flat, Bounded))
+        closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=0, κ=100)
+        # With a vanishing CFL number the split withholds the whole transport.
+        withholding = WENO(FT; time_discretization=AdaptiveVerticallyImplicitDiscretization(FT; cfl=FT(1e-14)))
+        model = AtmosphereModel(column; closure, advection = withholding, tracers = :ρc,
+                                dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                                                reference_potential_temperature=300))
+        q = 0.02
+        set!(model; θ=300, qᵗ=q, ρ=HydrostaticallyBalancedDensity())
+        ρ = total_density(model.dynamics)
+        set!(model; ρqᵛ = q .* interior(ρ), ρc = interior(ρ))
+        update_state!(model)
+        store_initial_state!(model)
+        cache_advecting_state!(model)
+
+        # Move the dry air by one step of the mass flux; the water and the tracer are left to the solve.
+        ts = model.timestepper
+        Δt = 10
+        w = tendency_transport_velocities(model).w
+        set!(w, z -> 2 * sinpi(z / 1600))
+        fill_halo_regions!(w)
+        dry_flux = compute!(Field((1 - q) * @at((Center, Center, Face), ρ) * w))
+        convergence = compute!(Field(-∂z(dry_flux)))
+        interior(AM.continuity_density(model.dynamics)) .+= Δt .* interior(convergence)
+        fill!(parent(ts.Gⁿ.ρqᵛ), 0)
+        fill!(parent(ts.Gⁿ.ρc), 0)
+        scalar_rk3_substep!(model, Δt, ts.rounding)
+
+        ρqᵛ = interior(model.moisture_density)
+        mass = ρqᵛ .+ interior(AM.continuity_density(model.dynamics))
+        @test maximum(abs, interior(convergence)) * Δt > 0.01
+        @test maximum(abs, ρqᵛ ./ mass .- q) < 10 * eps(FT) * q
+        @test maximum(abs, interior(Oceananigans.prognostic_fields(model).ρc) ./ mass .- 1) < 10 * eps(FT)
     end
 
     #####
