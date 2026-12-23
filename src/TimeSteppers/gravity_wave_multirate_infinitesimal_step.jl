@@ -137,8 +137,10 @@ Fields
   and two increments are stored; otherwise one of each per stage.
 - `scalar_stages`: how the stages advance the other scalars, [`RecombinedScalarStages`](@ref) or
   [`ConvexScalarStages`](@ref).
+- `closure_evaluation`: where the closure of the model is solved, `PerStageClosure` or
+  `PerStepClosure`.
 """
-struct GravityWaveMultirateInfinitesimalStep{TB, U0, TG, SS, DY, TI, GS, SL, SC} <: AbstractTimeStepper
+struct GravityWaveMultirateInfinitesimalStep{TB, U0, TG, SS, DY, TI, GS, SL, SC, CE} <: AbstractTimeStepper
     tableau :: TB
     U⁰ :: U0
     Gⁿ :: TG
@@ -148,6 +150,38 @@ struct GravityWaveMultirateInfinitesimalStep{TB, U0, TG, SS, DY, TI, GS, SL, SC}
     substepper :: GS
     storage :: SL
     scalar_stages :: SC
+    closure_evaluation :: CE
+end
+
+"""
+    PerStageClosure()
+
+The closure of the model is solved in every stage of the step, over the length of the stage, on the state the
+stage completed (`closure_solves_of_stage!`). The change of every stage reaches the end of the step with the
+weight of that stage, and so does the ledger of the closure (`closure_stage_weight!`).
+"""
+struct PerStageClosure end
+
+"""
+    PerStepClosure()
+
+The closure of the model is solved once per step, over the whole step, on the state at the end of the stages
+(before the `update_state!` of the end of the step), with the hooks and in the order of every stage
+(`implicit_solves_with_closure_hooks!`): the turbulent kinetic energy, the diffusivities and conductances, the
+trial momentum solve, the tracers, the momentum and the enthalpy, and the ledger, with weight one. The stages
+hold no closure. Each solve conserves what it mixes and the surface fluxes enter once, over `Δt`, so the step
+exchanges exactly what the ledger books. The mixing is split from the dynamics (first order in time), as the
+once-per-step `moist_turbulent_mixing_step!` applies it.
+"""
+struct PerStepClosure end
+
+closure_evaluation_option(::PerStageClosure) = :per_stage
+closure_evaluation_option(::PerStepClosure) = :per_step
+
+function closure_evaluation_option(name::Symbol)
+    name === :per_stage && return PerStageClosure()
+    name === :per_step && return PerStepClosure()
+    throw(ArgumentError("closure_evaluation must be :per_stage or :per_step, got :$name."))
 end
 
 @regional GravityWaveMultirateInfinitesimalStep
@@ -190,6 +224,9 @@ Keyword arguments
   pressure). Required (`true`) for a model with microphysics, which is rejected otherwise: the
   split scheme integrates the equations of `:SSPRungeKutta3`, but its stability in cloud, where
   the slow tendency carries the latent heating of the waves, is measured and not derived.
+- `closure_evaluation`: `:per_stage` (default), the closure of the model solved in every stage over the
+  length of the stage (`PerStageClosure`), or `:per_step`, solved once per step over the whole step
+  on the state at the end of the stages (`PerStepClosure`). Nothing without a closure.
   Default: `false`. Without water it changes nothing.
 - `cfl`: the stage Courant number ``ω Δτ`` aimed at, with ``ω`` an upper bound of the largest
   gravity-wave frequency. Default: 0.7 times the stability bound of the inner solver, which is
@@ -222,6 +259,7 @@ function GravityWaveMultirateInfinitesimalStep(grid, prognostic_fields;
                                                substeps = nothing,
                                                cfl = nothing,
                                                moist_gravity_wave_operator = false,
+                                               closure_evaluation = :per_stage,
                                                implicit_solver::TI = nothing,
                                                cache_advecting_state = false, # accepted for TimeStepper-call uniformity; unused
                                                moisture_forcing_names = nothing, # accepted for TimeStepper-call uniformity; unused
@@ -274,8 +312,11 @@ function GravityWaveMultirateInfinitesimalStep(grid, prognostic_fields;
     # The convex stages transport the mixing ratio per unit dry mass of moist dynamics
     scalar_stages = moist && convex_scalar_stages(tableau) ? ConvexScalarStages() : RecombinedScalarStages()
 
+    closure_evaluation = closure_evaluation_option(closure_evaluation)
+
     return GravityWaveMultirateInfinitesimalStep(tableau, U⁰, Gⁿ, slow_tendencies, stage_increments,
-                                                 implicit_solver, substepper, storage, scalar_stages)
+                                                 implicit_solver, substepper, storage, scalar_stages,
+                                                 closure_evaluation)
 end
 
 const ConvexGravityWaveMultirateInfinitesimalStep =
@@ -394,6 +435,8 @@ function Base.show(io::IO, timestepper::GravityWaveMultirateInfinitesimalStep)
     timestepper.scalar_stages isa ConvexScalarStages &&
         print(io, '\n', "    scalars: convex stages, forward Euler steps up to ",
               round(largest_euler_step_fraction(timestepper.tableau), digits=3), " Δt")
+    timestepper.closure_evaluation isa PerStepClosure &&
+        print(io, '\n', "    closure: once per step (closure_evaluation = :per_step)")
 end
 
 #####
@@ -616,7 +659,12 @@ end
 # completed, in the order of every time stepper (`implicit_solves_with_closure_hooks!`). The later stages read the
 # increment ΔYᵢ of this stage rather than its state, so the change the solves make is added to ΔYᵢ, in the units of
 # the stages (`stage_unit_value`). Nothing without a closure.
-function closure_solves_of_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, model, i, Δt)
+closure_solves_of_stage!(timestepper::GravityWaveMultirateInfinitesimalStep, model, i, Δt) =
+    closure_solves_of_stage!(timestepper.closure_evaluation, timestepper, model, i, Δt)
+
+closure_solves_of_stage!(::PerStepClosure, timestepper, model, i, Δt) = nothing
+
+function closure_solves_of_stage!(::PerStageClosure, timestepper, model, i, Δt)
     isnothing(model.closure) && return nothing
 
     Δtᵢ = timestepper.tableau.d[i] * Δt
@@ -631,6 +679,20 @@ function closure_solves_of_stage!(timestepper::GravityWaveMultirateInfinitesimal
 
     add_stage_values!(ΔYᵢ, model, +1)
 
+    return nothing
+end
+
+# The vertically implicit solves of the closure once per step (`PerStepClosure`), over the whole step `Δt`, on the
+# state at the end of the stages, in the order of every time stepper; the ledger books them with weight one. The
+# prognostics are those of the end of the step, not increments of a stage, so the solves change them as they are.
+closure_solves_of_step!(::PerStageClosure, model, Δt) = nothing
+
+function closure_solves_of_step!(::PerStepClosure, model, Δt)
+    isnothing(model.closure) && return nothing
+    AtmosphereModels.closure_stage_weight!(model.closure_fields, 1)
+    solve!(names) = stage_implicit_solves!(model.closure_fields, model, names, Δt)
+    solved(name) = !skip_vertical_diffusion(model, name)
+    implicit_solves_with_closure_hooks!(solve!, solved, () -> nothing, model, Δt)
     return nothing
 end
 
@@ -813,6 +875,8 @@ function OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, �
     # Adjust the final stage to reduce the accumulation of floating point error in the time
     corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
     tick_stage!(model.clock, corrected_Δt, Δt)
+
+    closure_solves_of_step!(timestepper.closure_evaluation, model, Δt)
 
     implicit_dynamics_step!(model.dynamics, model, Δt)
 

@@ -164,6 +164,7 @@ const TEST_GROUPS = Dict(
         "hydrostatic_closure_budgets",
         "hydrostatic_closure_column_equivalence",
         "hydrostatic_closure_restart",
+        "hydrostatic_closure_per_step",
         "hydrostatic_dynamics",
         "hydrostatic_energy_flux",
         "hydrostatic_energy_ledger",
