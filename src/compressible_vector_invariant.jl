@@ -35,16 +35,25 @@ using Oceananigans.Advection:
     u_smoothness,
     v_smoothness,
     weno_order,
-    _biased_interpolate_xᶠᵃᵃ,
-    _biased_interpolate_xᶜᵃᵃ,
-    _biased_interpolate_yᵃᶠᵃ,
-    _biased_interpolate_yᵃᶜᵃ,
-    _biased_interpolate_zᵃᵃᶠ,
-    _symmetric_interpolate_xᶠᵃᵃ,
-    _symmetric_interpolate_xᶜᵃᵃ,
-    _symmetric_interpolate_yᵃᶠᵃ,
-    _symmetric_interpolate_yᵃᶜᵃ,
-    _symmetric_interpolate_zᵃᵃᶠ
+    biased_interpolate_xᶠᶜᶜ,
+    biased_interpolate_xᶜᶠᶜ,
+    biased_interpolate_xᶜᶜᶜ,
+    biased_interpolate_yᶜᶠᶜ,
+    biased_interpolate_yᶠᶜᶜ,
+    biased_interpolate_yᶜᶜᶜ,
+    biased_interpolate_zᶜᶜᶠ,
+    biased_interpolate_zᶠᶜᶠ,
+    biased_interpolate_zᶜᶠᶠ,
+    biased_interpolate_xᶠᶜᶠ,
+    biased_interpolate_yᶜᶠᶠ,
+    symmetric_interpolate_xᶠᶠᶜ,
+    symmetric_interpolate_xᶜᶠᶜ,
+    symmetric_interpolate_yᶠᶠᶜ,
+    symmetric_interpolate_yᶠᶜᶜ,
+    symmetric_interpolate_zᶠᶜᶠ,
+    symmetric_interpolate_zᶜᶠᶠ,
+    symmetric_interpolate_xᶠᶜᶠ,
+    symmetric_interpolate_yᶜᶠᶠ
 
 using Oceananigans.Architectures: Architectures, on_architecture
 using Oceananigans.Grids: Grids, AbstractGrid, AbstractHorizontallyCurvilinearGrid, required_halo_size_x
@@ -486,10 +495,10 @@ end
 
 # The centered interpolation P of the core (`Centered(order=core_order)`) and its transpose: ᶠᵃᵃ from
 # ᶜᵃᵃ and back with the same symmetric coefficients, so that Σ a P(b) = Σ b Pᵀ(a) exactly away from walls.
-@inline Pxᶠᵃᵃ(i, j, k, grid, scheme, f, args...) = _symmetric_interpolate_xᶠᵃᵃ(i, j, k, grid, scheme.core_scheme, f, args...)
-@inline Pxᶜᵃᵃ(i, j, k, grid, scheme, f, args...) = _symmetric_interpolate_xᶜᵃᵃ(i, j, k, grid, scheme.core_scheme, f, args...)
-@inline Pyᵃᶠᵃ(i, j, k, grid, scheme, f, args...) = _symmetric_interpolate_yᵃᶠᵃ(i, j, k, grid, scheme.core_scheme, f, args...)
-@inline Pyᵃᶜᵃ(i, j, k, grid, scheme, f, args...) = _symmetric_interpolate_yᵃᶜᵃ(i, j, k, grid, scheme.core_scheme, f, args...)
+@inline Pxᶠᵃᵃ(i, j, k, grid, scheme, f, args...) = symmetric_interpolate_xᶠᶠᶜ(i, j, k, grid, scheme.core_scheme, f, args...)
+@inline Pxᶜᵃᵃ(i, j, k, grid, scheme, f, args...) = symmetric_interpolate_xᶜᶠᶜ(i, j, k, grid, scheme.core_scheme, f, args...)
+@inline Pyᵃᶠᵃ(i, j, k, grid, scheme, f, args...) = symmetric_interpolate_yᶠᶠᶜ(i, j, k, grid, scheme.core_scheme, f, args...)
+@inline Pyᵃᶜᵃ(i, j, k, grid, scheme, f, args...) = symmetric_interpolate_yᶠᶜᶜ(i, j, k, grid, scheme.core_scheme, f, args...)
 
 # Kinetic energy of the cell: the volume-weighted average of the kinetic energies of its faces, the
 # weighting under which the face-density-weighted kinetic energy Σ V ℑρ u²/2 responds to the
@@ -582,12 +591,12 @@ end
 
 @inline function reconstructed_vorticityᶠᶜᶜ(i, j, k, grid, scheme, u, v)
     v̂ = ℑxy_Δx_vᶠᶜᶜ(i, j, k, grid, v)
-    return _biased_interpolate_yᵃᶜᵃ(i, j, k, grid, scheme.vorticity_scheme, bias(v̂), ζ₃ᶠᶠᶜ, scheme.vorticity_stencil, u, v)
+    return biased_interpolate_yᶠᶜᶜ(i, j, k, grid, scheme.vorticity_scheme, bias(v̂), ζ₃ᶠᶠᶜ, scheme.vorticity_stencil, u, v)
 end
 
 @inline function reconstructed_vorticityᶜᶠᶜ(i, j, k, grid, scheme, u, v)
     û = ℑxy_Δy_uᶜᶠᶜ(i, j, k, grid, u)
-    return _biased_interpolate_xᶜᵃᵃ(i, j, k, grid, scheme.vorticity_scheme, bias(û), ζ₃ᶠᶠᶜ, scheme.vorticity_stencil, u, v)
+    return biased_interpolate_xᶜᶠᶜ(i, j, k, grid, scheme.vorticity_scheme, bias(û), ζ₃ᶠᶠᶜ, scheme.vorticity_stencil, u, v)
 end
 
 @inline ρ_ℑx_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, ρ, v) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_qᶜᶠᶜ, v)
@@ -616,11 +625,11 @@ end
 
 @inline y_vorticity_deviationᶠᶜᶜ(i, j, k, grid, scheme, u, v) =
     reconstructed_vorticityᶠᶜᶜ(i, j, k, grid, scheme, u, v) -
-    _symmetric_interpolate_yᵃᶜᵃ(i, j, k, grid, scheme.centered_vorticity_scheme, ζ₃ᶠᶠᶜ, u, v)
+    symmetric_interpolate_yᶠᶜᶜ(i, j, k, grid, scheme.centered_vorticity_scheme, ζ₃ᶠᶠᶜ, u, v)
 
 @inline x_vorticity_deviationᶜᶠᶜ(i, j, k, grid, scheme, u, v) =
     reconstructed_vorticityᶜᶠᶜ(i, j, k, grid, scheme, u, v) -
-    _symmetric_interpolate_xᶜᵃᵃ(i, j, k, grid, scheme.centered_vorticity_scheme, ζ₃ᶠᶠᶜ, u, v)
+    symmetric_interpolate_xᶜᶠᶜ(i, j, k, grid, scheme.centered_vorticity_scheme, ζ₃ᶠᶠᶜ, u, v)
 
 @inline corner_correctionᶠᶠᶜ(i, j, k, grid, scheme::CornerPairedVorticity, u, v) =
     - y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑyᵃᶠᵃ(i, j, k, grid, y_vorticity_deviationᶠᶜᶜ, scheme, u, v) -
@@ -697,16 +706,16 @@ end
 
 @inline function x_kinetic_energy_gradient(i, j, k, grid, scheme::ReconstructedKineticEnergy, vf, ρ, u, v, w)
     @inbounds û = u[i, j, k]
-    δKᵘ = _biased_interpolate_xᶠᵃᵃ(i, j, k, grid, scheme.kinetic_energy_gradient_scheme, bias(û),
-                                   δx_u_kinetic_energyᶜᶜᶜ, FunctionStencil(u_smoothness), u, v)
+    δKᵘ = biased_interpolate_xᶠᶜᶜ(i, j, k, grid, scheme.kinetic_energy_gradient_scheme, bias(û),
+                                  δx_u_kinetic_energyᶜᶜᶜ, FunctionStencil(u_smoothness), u, v)
     δKᵛ = δxᶠᵃᵃ(i, j, k, grid, v_kinetic_energyᶜᶜᶜ, scheme, u, v)
     return ℑxᶠᵃᵃ(i, j, k, grid, ρ) * Axᶠᶜᶜ(i, j, k, grid) * V⁻¹ᶠᶜᶜ(i, j, k, grid) * (δKᵘ + δKᵛ)
 end
 
 @inline function y_kinetic_energy_gradient(i, j, k, grid, scheme::ReconstructedKineticEnergy, vf, ρ, u, v, w)
     @inbounds v̂ = v[i, j, k]
-    δKᵛ = _biased_interpolate_yᵃᶠᵃ(i, j, k, grid, scheme.kinetic_energy_gradient_scheme, bias(v̂),
-                                   δy_v_kinetic_energyᶜᶜᶜ, FunctionStencil(v_smoothness), u, v)
+    δKᵛ = biased_interpolate_yᶜᶠᶜ(i, j, k, grid, scheme.kinetic_energy_gradient_scheme, bias(v̂),
+                                  δy_v_kinetic_energyᶜᶜᶜ, FunctionStencil(v_smoothness), u, v)
     δKᵘ = δyᵃᶠᵃ(i, j, k, grid, u_kinetic_energyᶜᶜᶜ, scheme, u, v)
     return ℑyᵃᶠᵃ(i, j, k, grid, ρ) * Ayᶜᶠᶜ(i, j, k, grid) * V⁻¹ᶜᶠᶜ(i, j, k, grid) * (δKᵛ + δKᵘ)
 end
@@ -717,8 +726,8 @@ end
     g = scheme.kinetic_energy_gradient_scheme.scheme
     û = ℑxᶜᵃᵃ(i, j, k, grid, u)
     v̂ = ℑyᵃᶜᵃ(i, j, k, grid, v)
-    Kᵘ = _biased_interpolate_xᶜᵃᵃ(i, j, k, grid, g, bias(û), Vu²ᶠᶜᶜ, DefaultStencil(), u)
-    Kᵛ = _biased_interpolate_yᵃᶜᵃ(i, j, k, grid, g, bias(v̂), Vv²ᶜᶠᶜ, DefaultStencil(), v)
+    Kᵘ = biased_interpolate_xᶜᶜᶜ(i, j, k, grid, g, bias(û), Vu²ᶠᶜᶜ, DefaultStencil(), u)
+    Kᵛ = biased_interpolate_yᶜᶜᶜ(i, j, k, grid, g, bias(v̂), Vv²ᶜᶠᶜ, DefaultStencil(), v)
     return (Kᵘ + Kᵛ) / (2 * Vᶜᶜᶜ(i, j, k, grid)) + vertical_kinetic_energyᶜᶜᶜ(i, j, k, grid, vf, w)
 end
 
@@ -752,16 +761,16 @@ end
 # (reconstruction is only supported with the split form, whose cross part is the other horizontal divergence)
 @inline function x_divergence_term(i, j, k, grid, scheme::ReconstructedDivergence, vf, u, ρu, ρv, ρw)
     @inbounds û = u[i, j, k]
-    δU = _biased_interpolate_xᶠᵃᵃ(i, j, k, grid, scheme.divergence_scheme, bias(û),
-                                  x_mass_flux_divergenceᶜᶜᶜ, FunctionStencil(mass_flux_divergence_smoothness), ρu, ρv, ρw)
+    δU = biased_interpolate_xᶠᶜᶜ(i, j, k, grid, scheme.divergence_scheme, bias(û),
+                                 x_mass_flux_divergenceᶜᶜᶜ, FunctionStencil(mass_flux_divergence_smoothness), ρu, ρv, ρw)
     δV = ℑxᶠᵃᵃ(i, j, k, grid, x_cross_divergenceᶜᶜᶜ, vf, ρu, ρv, ρw)
     return û * (δU + δV)
 end
 
 @inline function y_divergence_term(i, j, k, grid, scheme::ReconstructedDivergence, vf, v, ρu, ρv, ρw)
     @inbounds v̂ = v[i, j, k]
-    δV = _biased_interpolate_yᵃᶠᵃ(i, j, k, grid, scheme.divergence_scheme, bias(v̂),
-                                  y_mass_flux_divergenceᶜᶜᶜ, FunctionStencil(mass_flux_divergence_smoothness), ρu, ρv, ρw)
+    δV = biased_interpolate_yᶜᶠᶜ(i, j, k, grid, scheme.divergence_scheme, bias(v̂),
+                                 y_mass_flux_divergenceᶜᶜᶜ, FunctionStencil(mass_flux_divergence_smoothness), ρu, ρv, ρw)
     δU = ℑyᵃᶠᵃ(i, j, k, grid, y_cross_divergenceᶜᶜᶜ, vf, ρu, ρv, ρw)
     return v̂ * (δV + δU)
 end
@@ -769,8 +778,8 @@ end
 # In the split form the vertical momentum carries only the vertical divergence, δz W / V
 @inline function z_divergence_term(i, j, k, grid, scheme::ReconstructedDivergence, vf, w, ρu, ρv, ρw)
     @inbounds ŵ = w[i, j, k]
-    δW = _biased_interpolate_zᵃᵃᶠ(i, j, k, grid, scheme.divergence_scheme, bias(ŵ),
-                                  z_mass_flux_divergenceᶜᶜᶜ, DefaultStencil(), ρu, ρv, ρw)
+    δW = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, scheme.divergence_scheme, bias(ŵ),
+                                 z_mass_flux_divergenceᶜᶜᶜ, DefaultStencil(), ρu, ρv, ρw)
     return ŵ * δW
 end
 
@@ -786,26 +795,29 @@ end
 
 # Reconstruction of the advected velocity at the flux face: centered for `EnergyConserving`, with
 # the given scheme otherwise (upwind-biased by the sign of the transporting mass flux)
-@inline reconstruct_zᵃᵃᶠ(i, j, k, grid, ::EnergyConserving, W, c) = ℑzᵃᵃᶠ(i, j, k, grid, c)
-@inline reconstruct_zᵃᵃᶠ(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, W, c) = _symmetric_interpolate_zᵃᵃᶠ(i, j, k, grid, scheme, c)
-@inline reconstruct_zᵃᵃᶠ(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, W, c) = _biased_interpolate_zᵃᵃᶠ(i, j, k, grid, scheme, bias(W), c)
+@inline reconstruct_zᶠᶜᶠ(i, j, k, grid, ::EnergyConserving, W, c) = ℑzᵃᵃᶠ(i, j, k, grid, c)
+@inline reconstruct_zᶜᶠᶠ(i, j, k, grid, ::EnergyConserving, W, c) = ℑzᵃᵃᶠ(i, j, k, grid, c)
+@inline reconstruct_zᶠᶜᶠ(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, W, c) = symmetric_interpolate_zᶠᶜᶠ(i, j, k, grid, scheme, c)
+@inline reconstruct_zᶠᶜᶠ(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, W, c) = biased_interpolate_zᶠᶜᶠ(i, j, k, grid, scheme, bias(W), c)
+@inline reconstruct_zᶜᶠᶠ(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, W, c) = symmetric_interpolate_zᶜᶠᶠ(i, j, k, grid, scheme, c)
+@inline reconstruct_zᶜᶠᶠ(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, W, c) = biased_interpolate_zᶜᶠᶠ(i, j, k, grid, scheme, bias(W), c)
 
-@inline reconstruct_xᶠᵃᵃ(i, j, k, grid, ::EnergyConserving, U, c) = ℑxᶠᵃᵃ(i, j, k, grid, c)
-@inline reconstruct_xᶠᵃᵃ(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, U, c) = _symmetric_interpolate_xᶠᵃᵃ(i, j, k, grid, scheme, c)
-@inline reconstruct_xᶠᵃᵃ(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, U, c) = _biased_interpolate_xᶠᵃᵃ(i, j, k, grid, scheme, bias(U), c)
+@inline reconstruct_xᶠᶜᶠ(i, j, k, grid, ::EnergyConserving, U, c) = ℑxᶠᵃᵃ(i, j, k, grid, c)
+@inline reconstruct_xᶠᶜᶠ(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, U, c) = symmetric_interpolate_xᶠᶜᶠ(i, j, k, grid, scheme, c)
+@inline reconstruct_xᶠᶜᶠ(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, U, c) = biased_interpolate_xᶠᶜᶠ(i, j, k, grid, scheme, bias(U), c)
 
-@inline reconstruct_yᵃᶠᵃ(i, j, k, grid, ::EnergyConserving, V, c) = ℑyᵃᶠᵃ(i, j, k, grid, c)
-@inline reconstruct_yᵃᶠᵃ(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, V, c) = _symmetric_interpolate_yᵃᶠᵃ(i, j, k, grid, scheme, c)
-@inline reconstruct_yᵃᶠᵃ(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, V, c) = _biased_interpolate_yᵃᶠᵃ(i, j, k, grid, scheme, bias(V), c)
+@inline reconstruct_yᶜᶠᶠ(i, j, k, grid, ::EnergyConserving, V, c) = ℑyᵃᶠᵃ(i, j, k, grid, c)
+@inline reconstruct_yᶜᶠᶠ(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, V, c) = symmetric_interpolate_yᶜᶠᶠ(i, j, k, grid, scheme, c)
+@inline reconstruct_yᶜᶠᶠ(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, V, c) = biased_interpolate_yᶜᶠᶠ(i, j, k, grid, scheme, bias(V), c)
 
 @inline function vertical_momentum_flux_Wu(i, j, k, grid, scheme, ρw, u)
     Wᵘ = Az_ℑx_ρwᶠᶜᶠ(i, j, k, grid, scheme, ρw)
-    return Wᵘ * reconstruct_zᵃᵃᶠ(i, j, k, grid, scheme.vertical_advection_scheme, Wᵘ, u)
+    return Wᵘ * reconstruct_zᶠᶜᶠ(i, j, k, grid, scheme.vertical_advection_scheme, Wᵘ, u)
 end
 
 @inline function vertical_momentum_flux_Wv(i, j, k, grid, scheme, ρw, v)
     Wᵛ = Az_ℑy_ρwᶜᶠᶠ(i, j, k, grid, scheme, ρw)
-    return Wᵛ * reconstruct_zᵃᵃᶠ(i, j, k, grid, scheme.vertical_advection_scheme, Wᵛ, v)
+    return Wᵛ * reconstruct_zᶜᶠᶠ(i, j, k, grid, scheme.vertical_advection_scheme, Wᵛ, v)
 end
 
 @inline x_vertical_advection(i, j, k, grid, scheme::SplitCVI, ρw, u) =
@@ -829,12 +841,12 @@ end
 
 @inline function horizontal_momentum_flux_Uw(i, j, k, grid, scheme, ρu, w)
     Uʷ = Ax_ℑz_ρuᶠᶜᶠ(i, j, k, grid, ρu)
-    return Uʷ * reconstruct_xᶠᵃᵃ(i, j, k, grid, scheme, Uʷ, w)
+    return Uʷ * reconstruct_xᶠᶜᶠ(i, j, k, grid, scheme, Uʷ, w)
 end
 
 @inline function horizontal_momentum_flux_Vw(i, j, k, grid, scheme, ρv, w)
     Vʷ = Ay_ℑz_ρvᶜᶠᶠ(i, j, k, grid, ρv)
-    return Vʷ * reconstruct_yᵃᶠᵃ(i, j, k, grid, scheme, Vʷ, w)
+    return Vʷ * reconstruct_yᶜᶠᶠ(i, j, k, grid, scheme, Vʷ, w)
 end
 
 @inline z_horizontal_advection(i, j, k, grid, scheme::SplitCVI, ρu, ρv, w) =
@@ -856,8 +868,8 @@ end
 
 @inline function z_kinetic_energy_gradient(i, j, k, grid, scheme::ReconstructedKineticEnergy, vf, ρ, u, v, w)
     @inbounds ŵ = w[i, j, k]
-    δKʷ = _biased_interpolate_zᵃᵃᶠ(i, j, k, grid, scheme.kinetic_energy_gradient_scheme, bias(ŵ),
-                                   δz_w_kinetic_energyᶜᶜᶜ, FunctionStencil(w_smoothness), w)
+    δKʷ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, scheme.kinetic_energy_gradient_scheme, bias(ŵ),
+                                  δz_w_kinetic_energyᶜᶜᶜ, FunctionStencil(w_smoothness), w)
     return ℑzᵃᵃᶠ(i, j, k, grid, ρ) * Azᶜᶜᶠ(i, j, k, grid) * V⁻¹ᶜᶜᶠ(i, j, k, grid) * δKʷ
 end
 

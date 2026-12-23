@@ -172,11 +172,13 @@ function launch_ssp_rk3_substep!(model, Δt, α)
     store_previous_surface_pressure!(grid)
     names = keys(prognostic)
     scalar_names = layer_mass_scalar_names(model)
+    field_numbers = ntuple(identity, Val(length(names)))
 
-    for (field_number, (name, u, u⁰, G)) in enumerate(zip(names, prognostic, U⁰, Gⁿ))
+    map(field_numbers, names, values(prognostic), values(U⁰), values(Gⁿ)) do field_number, name, u, u⁰, G
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
         scalar = Val(name ∈ scalar_names)
         launch_scalar_ssp_rk3_substep!(grid, scalar, rounding, arch, u, u⁰, G, kernel_Δt, α, key)
+        return nothing
     end
 
     # The closure's prognostics that ask for it first, then momentum and every scalar, the thermodynamic variable last

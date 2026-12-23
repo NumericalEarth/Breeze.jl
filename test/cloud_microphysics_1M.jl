@@ -1,5 +1,11 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
+#####
+##### OneMomentCloudMicrophysics: construction, processes, sedimentation, positivity, the number
+##### concentration diagnostic, and the reference state of precipitating microphysics. The tests share
+##### their one-moment models, so they are in one file, where those compile once.
+#####
+
 using Breeze
 using Breeze.AtmosphereModels: microphysical_velocities, sedimentation_velocity, condensate_liquid_fraction,
                                total_density, continuity_density, standard_pressure,
@@ -25,6 +31,10 @@ using Oceananigans: fields
 using Oceananigans.Fields: ZeroField, ZFaceField
 using Oceananigans.Operators: ℑzᵃᵃᶠ
 using Oceananigans.Advection: materialize_advection, adapt_advection_order
+
+# The grid size of every model that does not need another. The size is part of the type of the fields, so a
+# test on a grid of another size compiles its whole model again, even where an earlier test has the same model.
+const shared_size = (2, 2, 8)
 
 struct MockSurfaceFluxTransportModel{G, D, V, M, A, S, W}
     grid :: G
@@ -187,7 +197,7 @@ end
 
 @testset "OneMomentCloudMicrophysics non-equilibrium time-stepping [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -213,7 +223,7 @@ end
 
 @testset "OneMomentCloudMicrophysics saturation adjustment time-stepping [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -236,7 +246,7 @@ end
 
 @testset "OneMomentCloudMicrophysics mixed-phase time-stepping [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -260,7 +270,7 @@ end
 
 @testset "OneMomentCloudMicrophysics precipitation rate diagnostic [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1_000), y=(0, 1_000), z=(0, 1_000))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -299,7 +309,7 @@ end
 
 @testset "Setting specific microphysical variables [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -325,7 +335,7 @@ end
 
 @testset "Bottom precipitation flux diagnostic [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 4), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature=300)
 
@@ -806,7 +816,7 @@ end
 
 @testset "Bottom precipitation flux uses transport velocities [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 4), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -844,8 +854,7 @@ end
 # Consolidated simulation-based tests (reduced simulation times)
 @testset "Rain accumulation from autoconversion [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 10
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 1), y=(0, 1), z=(0, 1000),
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1), y=(0, 1), z=(0, 1000),
                            topology=(Periodic, Periodic, Bounded))
 
     constants = ThermodynamicConstants()
@@ -873,7 +882,7 @@ end
 
 @testset "ImpenetrableBoundaryCondition prevents rain from exiting domain [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 1), y=(0, 1), z=(0, 1),
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1), y=(0, 1), z=(0, 1000),
                            topology=(Periodic, Periodic, Bounded))
 
     constants = ThermodynamicConstants()
@@ -897,7 +906,7 @@ end
 
 @testset "Mixed-phase non-equilibrium time-stepping [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=260)
@@ -934,7 +943,7 @@ end
 
 @testset "sedimentation_velocity, condensate_liquid_fraction, and microphysical_velocities [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -989,7 +998,7 @@ end
 
 @testset "Diagnosed cloud condensate does not sediment [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), extent=(100, 100, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, extent=(100, 100, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=280)
@@ -1013,8 +1022,8 @@ end
 
 @testset "Sedimentation transports the condensate part of ρθ and ρs [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 8
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 100), y=(0, 100), z=(0, 800))
+    Nz = shared_size[3]
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 800))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -1114,9 +1123,9 @@ end
 
 @testset "Compressible sedimentation lets the mixture take up the departed mass [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 8
+    Nz = shared_size[3]
     Δz = FT(100)
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
 
     constants = ThermodynamicConstants()
     cloud_formation = SaturationAdjustment(FT; equilibrium=WarmPhaseEquilibrium())
@@ -1225,9 +1234,9 @@ end
 
 @testset "Sedimentation delivers the local content plus the converted upwind enthalpy [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 4
+    Nz = shared_size[3]
     Δz = FT(100)
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -1248,7 +1257,7 @@ end
     ρᵣ = model.dynamics.reference_state.density
     ρᵣᶠ(k) = @allowscalar ℑzᵃᵃᶠ(1, 1, k, grid, ρᵣ)
     q̄(k) = @allowscalar ℑzᵃᵃᶠ(1, 1, k, grid, μ.qʳ) # Centered(order=2) face reconstruction
-    Az = FT(100 * 100)
+    Az = FT(50 * 50)
     # The divergence of the content flux the tendency applies is minus the signed tendency.
     divergence(content, wᵗ, k) = -(@allowscalar Breeze.AtmosphereModels.sedimentation_tendency(
         1, 1, k, grid, values(model.sedimentation), wᵗ, content, model.dynamics, constants,
@@ -1306,9 +1315,9 @@ end
 
 @testset "Both formulations agree on the temperature change sedimentation causes [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 8
+    Nz = shared_size[3]
     Δz = FT(100)
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, Nz * Δz))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
@@ -1436,7 +1445,7 @@ end
 
 @testset "Mixed-phase sedimenting condensates and snow bottom flux [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=250)
@@ -1472,7 +1481,7 @@ end
 
 @testset "Mixed-phase non-equilibrium snow field materialization [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(2, 2, 2), x=(0, 100), y=(0, 100), z=(0, 100))
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=260)
@@ -1512,8 +1521,7 @@ end
 
 @testset "MPNE1M snow processes time-stepping [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Nz = 10
-    grid = RectilinearGrid(default_arch; size=(1, 1, Nz), x=(0, 1), y=(0, 1), z=(0, 1000),
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1), y=(0, 1), z=(0, 1000),
                            topology=(Periodic, Periodic, Bounded))
 
     constants = ThermodynamicConstants()
@@ -1571,5 +1579,899 @@ end
 
         @test S.ρqʳ != 0
         @test sum(S) ≈ 0 atol=sqrt(eps(FT)) * abs(S.ρqʳ)
+    end
+end
+
+#####
+##### Formerly `number_concentration.jl`
+#####
+
+using Test
+using Breeze
+using CloudMicrophysics
+using CloudMicrophysics.Microphysics1M: get_n0, lambda_inverse
+using CloudMicrophysics.Parameters: CloudLiquid, CloudIce
+using GPUArraysCore: @allowscalar
+using Oceananigans
+
+using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMicrophysics
+
+#####
+##### Number concentration diagnostic
+#####
+
+@testset "NumberConcentration: one-moment rain [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
+
+    constants = ThermodynamicConstants()
+    reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
+    dynamics = AnelasticDynamics(reference_state)
+
+    microphysics = OneMomentCloudMicrophysics()
+    model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, microphysics)
+
+    qʳ_value = FT(1e-3)
+    set!(model; θ=300, qᵗ=FT(0.020), qᶜˡ=FT(0), qʳ=qʳ_value)
+
+    op = number_concentration(model, :rain)
+    @test op isa Oceananigans.AbstractOperations.KernelFunctionOperation
+
+    ρnʳ = Field(op)
+    compute!(ρnʳ)
+    @test all(isfinite.(interior(ρnʳ)))
+
+    # Compare with n0 · λ⁻¹ computed directly from the scheme's DSD.
+    rain = microphysics.categories.parameters.precip.rain
+    ρ = @allowscalar reference_state.density[1, 1, 1]
+    q = qʳ_value
+    n0 = get_n0(rain.pdf, q, ρ)
+    λ⁻¹ = lambda_inverse(rain.pdf, rain.mass, q, ρ)
+    expected = n0 * λ⁻¹
+
+    @test @allowscalar isapprox(ρnʳ[1, 1, 1], expected, rtol=100eps(FT))
+
+    # number_concentration_field convenience wrapper.
+    ρnʳ_field = number_concentration_field(model, :rain)
+    @test ρnʳ_field isa Field
+    compute!(ρnʳ_field)
+    @test @allowscalar isapprox(ρnʳ_field[1, 1, 1], expected, rtol=100eps(FT))
+end
+
+@testset "NumberConcentration: one-moment rain is zero in empty cells [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 800))
+
+    constants = ThermodynamicConstants()
+    reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
+    dynamics = AnelasticDynamics(reference_state)
+
+    microphysics = OneMomentCloudMicrophysics()
+    model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, microphysics)
+
+    # Rain in the bottom cell, a slightly negative content in the third, and nothing in the others.
+    qʳ_value = FT(1e-3)
+    set!(model; θ=300, qᵗ=FT(0.020), qʳ=(x, y, z) -> z < 100 ? qʳ_value : zero(FT))
+    @allowscalar model.microphysical_fields.ρqʳ[1, 1, 3] = -FT(1e-6)
+
+    ρnʳ = Field(number_concentration(model, :rain))
+    compute!(ρnʳ)
+
+    rain = microphysics.categories.parameters.precip.rain
+    ρ = @allowscalar reference_state.density[1, 1, 1]
+    expected = get_n0(rain.pdf, qʳ_value, ρ) * lambda_inverse(rain.pdf, rain.mass, qʳ_value, ρ)
+
+    @test @allowscalar isapprox(ρnʳ[1, 1, 1], expected, rtol=100eps(FT))
+    @test @allowscalar ρnʳ[1, 1, 2] == 0
+    @test @allowscalar ρnʳ[1, 1, 3] == 0
+end
+
+@testset "NumberConcentration: one-moment snow (mixed phase) [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
+
+    constants = ThermodynamicConstants()
+    reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=260)
+    dynamics = AnelasticDynamics(reference_state)
+
+    cloud_formation = NonEquilibriumCloudFormation(CloudLiquid(FT), CloudIce(FT))
+    microphysics = OneMomentCloudMicrophysics(FT; cloud_formation)
+    model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, microphysics)
+
+    qˢⁿ_value = FT(5e-4)
+    set!(model; θ=260, qᵗ=FT(0.005), qˢⁿ=qˢⁿ_value)
+
+    op = number_concentration(model, :snow)
+    @test op isa Oceananigans.AbstractOperations.KernelFunctionOperation
+
+    ρnˢⁿ = Field(op)
+    compute!(ρnˢⁿ)
+    @test all(isfinite.(interior(ρnˢⁿ)))
+
+    # Snow's n₀ depends on (q, ρ), so the closed-form rain expression cannot
+    # substitute. Compare against CloudMicrophysics directly.
+    snow = microphysics.categories.parameters.precip.snow
+    ρ = @allowscalar reference_state.density[1, 1, 1]
+    q = qˢⁿ_value
+    n0 = get_n0(snow.pdf, q, ρ)
+    λ⁻¹ = lambda_inverse(snow.pdf, snow.mass, q, ρ)
+    expected = n0 * λ⁻¹
+
+    @test @allowscalar isapprox(ρnˢⁿ[1, 1, 1], expected, rtol=100eps(FT))
+end
+
+@testset "NumberConcentration: unsupported species returns nothing [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
+
+    constants = ThermodynamicConstants()
+    reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
+    dynamics = AnelasticDynamics(reference_state)
+
+    # Warm-phase 1-mom carries rain but not snow, hail, or graupel.
+    microphysics = OneMomentCloudMicrophysics()
+    model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, microphysics)
+
+    @test number_concentration(model, :hail) === nothing
+    @test number_concentration(model, :graupel) === nothing
+    @test number_concentration(model, :snow) === nothing
+    @test number_concentration_field(model, :hail) === nothing
+end
+
+@testset "NumberConcentration: two-moment returns prognostic field [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
+
+    constants = ThermodynamicConstants()
+    reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=300)
+    dynamics = AnelasticDynamics(reference_state)
+
+    microphysics = TwoMomentCloudMicrophysics()
+    model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, microphysics)
+
+    set!(model; θ=300, qᵗ=FT(0.015))
+
+    @test number_concentration(model, :rain) === model.microphysical_fields.ρnʳ
+    @test number_concentration(model, :cloud_liquid) === model.microphysical_fields.ρnᶜˡ
+    @test number_concentration(model, :snow) === nothing
+end
+
+@testset "NumberConcentration: SaturationAdjustment errors [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
+
+    microphysics = SaturationAdjustment()
+    model = AtmosphereModel(grid; microphysics)
+
+    @test_throws ErrorException number_concentration(model, :rain)
+    @test_throws ErrorException number_concentration_field(model, :rain)
+end
+
+#####
+##### Formerly `cloud_microphysics_1M_mixed_phase_positivity.jl`
+#####
+
+using Breeze
+using CloudMicrophysics
+using CloudMicrophysics.Parameters: CloudIce, CloudLiquid, Microphysics1MParams
+import ClimaParams
+using Oceananigans
+using Test
+
+using Breeze.Thermodynamics:
+    MoistureMassFractions,
+    LiquidIcePotentialTemperatureState,
+    density,
+    with_temperature
+
+using Breeze.AtmosphereModels: microphysical_tendency
+using Breeze.Thermodynamics: temperature
+
+using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, MixedPhaseOneMomentState,
+                                   mp1m_tendencies, mpne1m_tendencies, mixed_phase_precipitation_rates,
+                                   donor_limiter, one_moment_cloud_microphysics_categories
+
+# Default numerical limiter timescale of the one-moment categories
+const τⁿᵘᵐ = 10
+
+function mixed_phase_state(FT, constants; T, qᵛ, qᶜˡ, qᶜⁱ, qʳ, qˢⁿ, p = 90000)
+    q = MoistureMassFractions(FT(qᵛ), FT(qᶜˡ + qʳ), FT(qᶜⁱ + qˢⁿ))
+    𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, FT(1e5), FT(p)), FT(T), constants)
+    ρ = density(𝒰, constants)
+    ℳ = MixedPhaseOneMomentState(FT(qᶜˡ), FT(qᶜⁱ), FT(qʳ), FT(qˢⁿ), zero(FT))
+    return ρ, ℳ, 𝒰
+end
+
+saturation_adjustment_1M(FT) =
+    OneMomentCloudMicrophysics(FT; cloud_formation = SaturationAdjustment(FT; equilibrium = MixedPhaseEquilibrium(FT)))
+
+non_equilibrium_1M(FT) =
+    OneMomentCloudMicrophysics(FT; cloud_formation = NonEquilibriumCloudFormation(CloudLiquid(FT), CloudIce(FT)))
+
+@testset "Saturation-adjustment mixed-phase 1M makes snow [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    microphysics = saturation_adjustment_1M(FT)
+    ρ, ℳ, 𝒰 = mixed_phase_state(FT, constants; T = 258, qᵛ = 1.5e-3, qᶜˡ = 0, qᶜⁱ = 1e-3, qʳ = 0, qˢⁿ = 1e-4)
+
+    G = mp1m_tendencies(microphysics, ρ, ℳ, 𝒰, constants)
+    @test G.ρqˢⁿ > 0
+    @test microphysical_tendency(microphysics, Val(:ρqˢⁿ), ρ, ℳ, 𝒰, constants) == G.ρqˢⁿ
+    @test microphysical_tendency(microphysics, Val(:ρqʳ), ρ, ℳ, 𝒰, constants) == G.ρqʳ
+    @test microphysical_tendency(microphysics, Val(:ρqᵉ), ρ, ℳ, 𝒰, constants) == G.ρqᵉ
+
+    # Above freezing, snow melts into rain
+    ρ, ℳ, 𝒰 = mixed_phase_state(FT, constants; T = 280, qᵛ = 6e-3, qᶜˡ = 0, qᶜⁱ = 0, qʳ = 1e-5, qˢⁿ = 1e-3)
+    G = mp1m_tendencies(microphysics, ρ, ℳ, 𝒰, constants)
+    @test G.ρqˢⁿ < 0
+    @test G.ρqʳ > 0
+end
+
+@testset "Mixed-phase 1M conserves water and stays non-negative over Δt = τⁿᵘᵐ [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    sa = saturation_adjustment_1M(FT)
+    ne = non_equilibrium_1M(FT)
+    Δt = FT(τⁿᵘᵐ)
+
+    for T in 250:4:286, qᶜˡ in (0, 1e-3), qᶜⁱ in (0, 1e-3), qʳ in (0, 1e-6, 1e-4, 1e-3), qˢⁿ in (0, 1e-4, 8e-3), qᵛ in (2e-3, 6e-3)
+        ρ, ℳ, 𝒰 = mixed_phase_state(FT, constants; T, qᵛ, qᶜˡ, qᶜⁱ, qʳ, qˢⁿ)
+
+        G = mp1m_tendencies(sa, ρ, ℳ, 𝒰, constants)
+        scale = max(abs(G.ρqᵉ), abs(G.ρqʳ), abs(G.ρqˢⁿ), floatmin(FT))
+        @test abs(G.ρqᵉ + G.ρqʳ + G.ρqˢⁿ) ≤ 10eps(FT) * scale
+        @test ρ * FT(qʳ)  + Δt * G.ρqʳ  ≥ -10eps(FT) * ρ * FT(qʳ + qˢⁿ + qᶜˡ + qᶜⁱ + qᵛ)
+        @test ρ * FT(qˢⁿ) + Δt * G.ρqˢⁿ ≥ -10eps(FT) * ρ * FT(qʳ + qˢⁿ + qᶜˡ + qᶜⁱ + qᵛ)
+
+        G = mpne1m_tendencies(ne, ρ, ℳ, 𝒰, constants)
+        Σ = G.ρqᵛ + G.ρqᶜˡ + G.ρqᶜⁱ + G.ρqʳ + G.ρqˢⁿ
+        scale = max(maximum(abs, values(G)), floatmin(FT))
+        @test abs(Σ) ≤ 10eps(FT) * scale
+        total = ρ * FT(qʳ + qˢⁿ + qᶜˡ + qᶜⁱ + qᵛ)
+        for (name, content) in ((:ρqᶜˡ, qᶜˡ), (:ρqᶜⁱ, qᶜⁱ), (:ρqʳ, qʳ), (:ρqˢⁿ, qˢⁿ))
+            @test ρ * FT(content) + Δt * G[name] ≥ -10eps(FT) * total
+        end
+    end
+end
+
+@testset "Donor limiter caps rain–snow collection [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    Δt = FT(τⁿᵘᵐ)
+
+    # Abundant snow just below freezing: rain is collected on a sub-second timescale.
+    ρ, ℳ, 𝒰 = mixed_phase_state(FT, constants; T = 270, qᵛ = 3.5e-3, qᶜˡ = 0, qᶜⁱ = 0, qʳ = 1e-4, qˢⁿ = 8e-3)
+    for microphysics in (saturation_adjustment_1M(FT), non_equilibrium_1M(FT))
+        rates = mixed_phase_precipitation_rates(microphysics, ρ, ρ, ℳ, 𝒰.moisture_mass_fractions,
+                                                temperature(𝒰, constants),
+                                                microphysics.categories.freezing_temperature, constants)
+        @test Δt * rates.Sʳˢⁿ > ℳ.qʳ   # the unlimited rate would overdraw rain within one step
+        G = microphysics isa BreezeCloudMicrophysicsExt.MP1M ? mp1m_tendencies(microphysics, ρ, ℳ, 𝒰, constants) :
+                                                               mpne1m_tendencies(microphysics, ρ, ℳ, 𝒰, constants)
+        @test ρ * ℳ.qʳ + Δt * G.ρqʳ ≥ -10eps(FT) * ρ * ℳ.qˢⁿ
+        @test G.ρqˢⁿ > 0
+    end
+
+    @test donor_limiter(FT(1e-3), FT(1e-6), FT(τⁿᵘᵐ)) == 1                       # demand fits: untouched
+    @test donor_limiter(FT(1e-4), FT(1e-4), FT(τⁿᵘᵐ)) ≈ FT(1e-4) / (τⁿᵘᵐ * FT(1e-4))
+    @test donor_limiter(FT(-1e-6), FT(1e-4), FT(τⁿᵘᵐ)) == 0                      # empty donor gives nothing
+    @test donor_limiter(zero(FT), zero(FT), FT(τⁿᵘᵐ)) == 1
+end
+
+@testset "Donor limiter preserves trace process rates [$FT]" for FT in all_float_types()
+    τ = FT(τⁿᵘᵐ)
+    for (q, ΣS) in ((1e-3, 2e-4), (1e-9, 2e-10), (1e-20, 2e-21))
+        @test @inferred(donor_limiter(FT(q), FT(ΣS), τ)) ≈ FT(0.5)
+        @test @inferred(donor_limiter(FT(q), FT(ΣS / 4), τ)) === one(FT)
+        @test @inferred(donor_limiter(zero(FT), FT(ΣS), τ)) === zero(FT)
+    end
+
+    for q in (zero(FT), FT(1e-9), FT(-1e-9))
+        @test @inferred(donor_limiter(q, zero(FT), τ)) === one(FT)
+    end
+end
+
+@testset "Trace rain is collected at the donor-limited rate [$FT]" for FT in all_float_types()
+    constants = ThermodynamicConstants(FT)
+    # Isolate rain-to-snow collection with empty clouds and no vapor exchanges.
+    parameters = Microphysics1MParams(FT; rain_condensation_evaporation=nothing, snow_deposition_sublimation=nothing)
+    categories = BreezeCloudMicrophysicsExt.one_moment_cloud_microphysics_categories(FT; parameters)
+    no_formation = ConstantRateCondensateFormation(zero(FT))
+    cloud_formations = (saturation_adjustment_1M(FT).cloud_formation,
+                        NonEquilibriumCloudFormation(no_formation, no_formation))
+    ρ, ℳ, 𝒰 = mixed_phase_state(FT, constants; T = 270, qᵛ = 3.5e-3, qᶜˡ = 0, qᶜⁱ = 0, qʳ = 1e-9, qˢⁿ = 8e-3)
+
+    for (tendencies, cloud_formation) in zip((mp1m_tendencies, mpne1m_tendencies), cloud_formations)
+        microphysics = OneMomentCloudMicrophysics(FT; categories, cloud_formation)
+        rates = mixed_phase_precipitation_rates(microphysics, ρ, ρ, ℳ, 𝒰.moisture_mass_fractions,
+                                                temperature(𝒰, constants), categories.freezing_temperature, constants)
+        @test τⁿᵘᵐ * rates.Sʳˢⁿ > ℳ.qʳ
+        G = @inferred tendencies(microphysics, ρ, ℳ, 𝒰, constants)
+        collected = ρ * ℳ.qʳ / τⁿᵘᵐ
+        @test -G.ρqʳ ≈ collected
+        @test G.ρqˢⁿ ≈ collected
+        @test abs(sum(values(G))) ≤ 10eps(FT) * collected
+    end
+end
+
+@testset "Mixed-phase 1M with disabled vapor exchanges [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    parameters = Microphysics1MParams(FT; rain_condensation_evaporation=nothing, snow_deposition_sublimation=nothing)
+    categories = BreezeCloudMicrophysicsExt.one_moment_cloud_microphysics_categories(FT; parameters)
+    ρ, ℳ, 𝒰 = mixed_phase_state(FT, constants; T = 270, qᵛ = 3.5e-3, qᶜˡ = 0, qᶜⁱ = 0, qʳ = 1e-4, qˢⁿ = 8e-3)
+
+    for q in (zero(FT), FT(1e-3), FT(-1e-6))
+        @test @inferred(donor_limiter(q, 0, categories.τⁿᵘᵐ)) === one(FT)
+    end
+
+    for (tendencies, cloud_formation) in ((mp1m_tendencies, saturation_adjustment_1M(FT).cloud_formation),
+                                        (mpne1m_tendencies, non_equilibrium_1M(FT).cloud_formation))
+        microphysics = OneMomentCloudMicrophysics(FT; categories, cloud_formation)
+        G = @inferred tendencies(microphysics, ρ, ℳ, 𝒰, constants)
+        @test all(value -> value isa FT && isfinite(value), values(G))
+        @test G.ρqʳ < 0
+        @test G.ρqˢⁿ > 0
+        @test abs(sum(values(G))) ≤ 10eps(FT) * maximum(abs, values(G))
+    end
+end
+
+@testset "Warm snow collection respects heat and donor budgets [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    # Isolate cloud-liquid collection by snow and its associated melting.
+    override_file = Dict("cloud_liquid_snow_collision_efficiency" => Dict("value" => FT(1)))
+    parameters = Microphysics1MParams(ClimaParams.create_toml_dict(FT; override_file);
+                                      rain_autoconversion = nothing, rain_condensation_evaporation = nothing,
+                                      snow_deposition_sublimation = nothing, snow_melt = nothing)
+    categories = BreezeCloudMicrophysicsExt.one_moment_cloud_microphysics_categories(FT; parameters)
+    no_formation = ConstantRateCondensateFormation(zero(FT))
+    cloud_formations = (saturation_adjustment_1M(FT).cloud_formation,
+                        NonEquilibriumCloudFormation(no_formation, no_formation))
+
+    for (tendencies, cloud_formation) in zip((mp1m_tendencies, mpne1m_tendencies), cloud_formations)
+        microphysics = OneMomentCloudMicrophysics(FT; categories, cloud_formation)
+        # Exercise each donor limit, including cloud limitation that frees the snow budget.
+        for (T, qᶜˡ, qˢⁿ) in ((280, 1e-3, 3e-2), (300, 1e-1, 1e-5), (300, 1e-1, 3e-2), (300, 2e-1, 3e-2))
+            ρ, ℳ, 𝒰 = mixed_phase_state(FT, constants; T, qᵛ = 6e-3, qᶜˡ, qᶜⁱ = 0, qʳ = 0, qˢⁿ)
+            T = temperature(𝒰, constants)
+            Tᶠ = categories.freezing_temperature
+            rates = mixed_phase_precipitation_rates(microphysics, ρ, ρ, ℳ, 𝒰.moisture_mass_fractions, T, Tᶠ, constants)
+            G = @inferred tendencies(microphysics, ρ, ℳ, 𝒰, constants)
+            collected = ρ * min(rates.Sᵃᶜᶜˡˢⁿ, ℳ.qᶜˡ / τⁿᵘᵐ)
+            ℒf = Breeze.Thermodynamics.ice_latent_heat(T, constants) - Breeze.Thermodynamics.liquid_latent_heat(T, constants)
+            # Sensible heat from the collected liquid can melt at most α times its mass.
+            α = constants.liquid.heat_capacity * (T - Tᶠ) / ℒf
+            melted = min(α * collected, ρ * ℳ.qˢⁿ / τⁿᵘᵐ)
+            @test -G.ρqˢⁿ ≈ melted
+            @test G.ρqʳ ≈ collected + melted
+            @test abs(sum(values(G))) ≤ 10eps(FT) * maximum(abs, values(G))
+            if cloud_formation isa SaturationAdjustment
+                @test -G.ρqᵉ ≈ collected
+            else
+                @test -G.ρqᶜˡ ≈ collected
+                @test iszero(G.ρqᵛ)
+            end
+        end
+    end
+end
+
+@testset "Mixed-phase 1M models make snow and keep rain non-negative [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size = shared_size, x = (0, 1_000), y = (0, 1_000), z = (0, 1_000))
+    constants = ThermodynamicConstants()
+    reference_state = ReferenceState(grid, constants, base_pressure = 101325, potential_temperature = 255)
+    dynamics = AnelasticDynamics(reference_state)
+
+    for microphysics in (saturation_adjustment_1M(FT), non_equilibrium_1M(FT))
+        model = AtmosphereModel(grid; dynamics, microphysics)
+        set!(model; θ = 255, qᵗ = 0.004)
+        for _ in 1:30
+            time_step!(model, 10)
+        end
+        ρqˢⁿ = Array(interior(model.microphysical_fields.ρqˢⁿ))
+        ρqʳ = Array(interior(model.microphysical_fields.ρqʳ))
+        @test all(isfinite, ρqˢⁿ)
+        @test maximum(ρqˢⁿ) > 0
+        @test minimum(ρqʳ) ≥ -sqrt(eps(FT))
+    end
+end
+
+@testset "One-moment limiter timescale τⁿᵘᵐ [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+
+    # The default is 10 s, stored in the float type of the categories
+    @test one_moment_cloud_microphysics_categories(FT).τⁿᵘᵐ === FT(10)
+    @test saturation_adjustment_1M(FT).categories.τⁿᵘᵐ === FT(10)
+    @test one_moment_cloud_microphysics_categories(FT; τⁿᵘᵐ = 120).τⁿᵘᵐ === FT(120)
+
+    # Isolate rain-to-snow collection, which is donor-limited at qʳ / τⁿᵘᵐ
+    parameters = Microphysics1MParams(FT; rain_condensation_evaporation=nothing, snow_deposition_sublimation=nothing)
+    no_formation = ConstantRateCondensateFormation(zero(FT))
+    cloud_formations = (saturation_adjustment_1M(FT).cloud_formation,
+                        NonEquilibriumCloudFormation(no_formation, no_formation))
+    ρ, ℳ, 𝒰 = mixed_phase_state(FT, constants; T = 270, qᵛ = 3.5e-3, qᶜˡ = 0, qᶜⁱ = 0, qʳ = 1e-9, qˢⁿ = 8e-3)
+
+    for (tendencies, cloud_formation) in zip((mp1m_tendencies, mpne1m_tendencies), cloud_formations)
+        default = OneMomentCloudMicrophysics(FT; cloud_formation,
+                                             categories = one_moment_cloud_microphysics_categories(FT; parameters))
+        explicit = OneMomentCloudMicrophysics(FT; cloud_formation,
+                                              categories = one_moment_cloud_microphysics_categories(FT; parameters, τⁿᵘᵐ = 10))
+        @test tendencies(default, ρ, ℳ, 𝒰, constants) === tendencies(explicit, ρ, ℳ, 𝒰, constants)
+
+        for τ in (60, 600)
+            slow = OneMomentCloudMicrophysics(FT; cloud_formation,
+                                              categories = one_moment_cloud_microphysics_categories(FT; parameters, τⁿᵘᵐ = τ))
+            G = @inferred tendencies(slow, ρ, ℳ, 𝒰, constants)
+            collected = ρ * ℳ.qʳ / τ
+            @test -G.ρqʳ ≈ collected
+            @test G.ρqˢⁿ ≈ collected
+            # A step as long as τⁿᵘᵐ drains rain exactly to zero, never below
+            @test ρ * ℳ.qʳ + FT(τ) * G.ρqʳ ≥ -10eps(FT) * ρ * ℳ.qʳ
+        end
+    end
+
+    # Negative rain relaxes back toward zero over τⁿᵘᵐ
+    ρ, ℳ, 𝒰 = mixed_phase_state(FT, constants; T = 270, qᵛ = 3.5e-3, qᶜˡ = 0, qᶜⁱ = 0, qʳ = -1e-6, qˢⁿ = 0)
+    for τ in (10, 120)
+        microphysics = OneMomentCloudMicrophysics(FT; cloud_formation = cloud_formations[1],
+                                                  categories = one_moment_cloud_microphysics_categories(FT; τⁿᵘᵐ = τ))
+        @test mp1m_tendencies(microphysics, ρ, ℳ, 𝒰, constants).ρqʳ ≈ -ρ * ℳ.qʳ / τ
+    end
+
+    # Large time steps keep rain non-negative when τⁿᵘᵐ ≥ Δt. Coarse layers keep the rain
+    # sedimentation CFL (≈ 4 m/s × Δt / Δz) below one, so negative rain cannot come from transport.
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size = (2, 2, 2), x = (0, 1_000), y = (0, 1_000), z = (0, 2_000))
+    reference_state = ReferenceState(grid, ThermodynamicConstants(), base_pressure = 101325, potential_temperature = 255)
+    dynamics = AnelasticDynamics(reference_state)
+    Δt = 120
+    categories = one_moment_cloud_microphysics_categories(FT; τⁿᵘᵐ = Δt)
+    microphysics = OneMomentCloudMicrophysics(FT; categories,
+                                              cloud_formation = SaturationAdjustment(FT; equilibrium = MixedPhaseEquilibrium(FT)))
+    model = AtmosphereModel(grid; dynamics, microphysics)
+    set!(model; θ = 255, qᵗ = 0.004)
+    for _ in 1:10
+        time_step!(model, Δt)
+    end
+    ρqˢⁿ = Array(interior(model.microphysical_fields.ρqˢⁿ))
+    ρqʳ = Array(interior(model.microphysical_fields.ρqʳ))
+    @test all(isfinite, ρqˢⁿ)
+    @test maximum(ρqˢⁿ) > 0
+    @test minimum(ρqʳ) ≥ -sqrt(eps(FT))
+end
+
+#####
+##### Formerly `set_to_mean_precipitating_microphysics.jl`
+#####
+
+using Breeze
+using Breeze.AtmosphereModels: set_to_mean!, liquid_mass_fraction, ice_mass_fraction
+using Breeze.Microphysics: NonEquilibriumCloudFormation
+using CloudMicrophysics
+using CloudMicrophysics.Parameters: CloudLiquid, CloudIce
+using Oceananigans
+using Test
+
+using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMicrophysics
+
+# set_to_mean! averages the liquid and ice mass fractions of the model into the reference state,
+# so every microphysics scheme must provide them, including the precipitating ones.
+
+function horizontal_mean_profile(mass_fraction)
+    field = Field(mass_fraction)
+    compute!(field)
+    return dropdims(sum(Array(interior(field)), dims=(1, 2)), dims=(1, 2)) ./ (size(field, 1) * size(field, 2))
+end
+
+reference_profile(field) = Array(interior(field))[1, 1, :]
+
+@testset "set_to_mean! with precipitating microphysics [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 1000), y=(0, 1000), z=(0, 1000))
+    constants = ThermodynamicConstants(FT)
+
+    # Rain varies horizontally so that the reference must hold its horizontal mean
+    qʳ(x, y, z) = 1e-3 * x / 1000
+
+    cases = (
+        ("one-moment, warm phase, non-equilibrium", OneMomentCloudMicrophysics(FT),
+         (; qᶜˡ=1e-3, qʳ)),
+        ("one-moment, warm phase, saturation adjustment",
+         OneMomentCloudMicrophysics(FT; cloud_formation=SaturationAdjustment(FT; equilibrium=WarmPhaseEquilibrium())),
+         (; qʳ)),
+        ("one-moment, mixed phase, non-equilibrium",
+         OneMomentCloudMicrophysics(FT; cloud_formation=NonEquilibriumCloudFormation(CloudLiquid(FT), CloudIce(FT))),
+         (; qᶜˡ=1e-3, qʳ, qᶜⁱ=2e-4, qˢⁿ=3e-4)),
+        ("one-moment, mixed phase, saturation adjustment",
+         OneMomentCloudMicrophysics(FT; cloud_formation=SaturationAdjustment(FT; equilibrium=MixedPhaseEquilibrium(FT))),
+         (; qʳ, qˢⁿ=3e-4)),
+        ("two-moment", TwoMomentCloudMicrophysics(FT),
+         (; qᶜˡ=1e-3, nᶜˡ=1e8, qʳ, nʳ=1e5)),
+        ("P3", PredictedParticlePropertiesMicrophysics(FT),
+         (; qᶜˡ=1e-3, qʳ, qⁱ=2e-4, qʷⁱ=5e-5)),
+    )
+
+    for (name, microphysics, condensate) in cases
+        @testset "$name" begin
+            reference_state = ReferenceState(grid, constants; base_pressure=101325, potential_temperature=300,
+                                             liquid_mass_fraction=0, ice_mass_fraction=0)
+            model = AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state), microphysics,
+                                    thermodynamic_constants=constants)
+            set!(model; θ=300, qᵗ=0.015, condensate...)
+
+            # Without rescaling, set_to_mean! changes ρᵣ under fixed ρq, so the means are taken before
+            q̄ˡ = horizontal_mean_profile(liquid_mass_fraction(model))
+            qⁱ = ice_mass_fraction(model)
+            q̄ⁱ = isnothing(qⁱ) ? zero(q̄ˡ) : horizontal_mean_profile(qⁱ)
+
+            set_to_mean!(reference_state, model)
+
+            @test all(q̄ˡ .> 0)
+            @test reference_profile(reference_state.liquid_mass_fraction) ≈ q̄ˡ
+            @test isnothing(qⁱ) || all(q̄ⁱ .> 0)
+            @test reference_profile(reference_state.ice_mass_fraction) ≈ q̄ⁱ
+        end
+    end
+end
+
+#####
+##### Formerly `cloud_microphysics_1M_warm_ice_deposition.jl`
+#####
+
+using Breeze
+using CloudMicrophysics
+using CloudMicrophysics.Parameters: CloudIce, CloudLiquid
+import CloudMicrophysics.MicrophysicsNonEq as CMNonEq
+import CloudMicrophysics.Parameters as CMP
+import CloudMicrophysics.ThermodynamicsInterface as TDI
+import ClimaParams
+using Oceananigans
+using Test
+
+using Breeze.Thermodynamics:
+    MoistureMassFractions,
+    LiquidIcePotentialTemperatureState,
+    PlanarIceSurface,
+    density,
+    saturation_specific_humidity,
+    with_temperature
+
+using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics
+
+# 1M parameters with the ClimaParams parameters named in `overrides` set to the given values
+function microphysics_1m_parameters(FT, overrides; options...)
+    override_file = Dict(string(name) => Dict("value" => value) for (name, value) in pairs(overrides))
+    return CMP.Microphysics1MParams(ClimaParams.create_toml_dict(FT; override_file); options...)
+end
+
+@testset "MPNE1M suppresses warm cloud-ice growth [$(FT)]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    microphysics = OneMomentCloudMicrophysics(FT;
+                                              cloud_formation = NonEquilibriumCloudFormation(CloudLiquid(FT), CloudIce(FT)))
+
+    T = FT(276)
+    qᵛ = FT(0.007)
+    qᶜˡ = FT(0)
+    qᶜⁱ = FT(0)
+    qʳ = FT(0)
+    qˢⁿ = FT(0)
+
+    q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ, qᶜⁱ + qˢⁿ)
+    𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, FT(1e5), FT(101325)), T, constants)
+    ρ = density(𝒰, constants)
+
+    qᵛ⁺ⁱ = saturation_specific_humidity(T, ρ, constants, PlanarIceSurface())
+    @test qᵛ > qᵛ⁺ⁱ
+
+    ℳ = BreezeCloudMicrophysicsExt.MixedPhaseOneMomentState(qᶜˡ, qᶜⁱ, qʳ, qˢⁿ, zero(FT))
+    G = BreezeCloudMicrophysicsExt.mpne1m_tendencies(microphysics, ρ, ℳ, 𝒰, constants)
+
+    tps = TDI.TD.Parameters.ThermodynamicsParameters(FT)
+    mp = CMP.Microphysics1MParams(FT)
+    microphysical_state = (; q_tot=qᵛ + qᶜˡ + qᶜⁱ + qʳ + qˢⁿ, q_lcl=qᶜˡ, q_icl=qᶜⁱ, q_rai=qʳ, q_sno=qˢⁿ)
+    thermodynamic_state = (; ρ, T)
+
+    # With no condensate, vapor deposition is the only source of cloud ice
+    reference = CMNonEq.conv_q_vap_to_q_icl(mp.processes.cloud_ice_formation, mp, tps,
+                                            microphysical_state, thermodynamic_state)
+
+    @test reference == zero(FT)
+    @test G.ρqᶜⁱ / ρ == zero(FT)
+end
+
+@testset "CloudMicrophysics 1M process options [$(FT)]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    disabled_options = (;
+        cloud_liquid_formation = nothing,
+        cloud_ice_formation = nothing,
+        cloud_ice_melt = nothing,
+        rain_autoconversion = nothing,
+        snow_autoconversion = nothing,
+        rain_condensation_evaporation = nothing,
+        snow_deposition_sublimation = nothing,
+        snow_melt = nothing,
+        cloud_liquid_rain_accretion = nothing,
+        cloud_liquid_snow_accretion = nothing,
+        cloud_ice_rain_accretion = nothing,
+        cloud_ice_snow_accretion = nothing,
+        rain_snow_accretion = nothing,
+    )
+
+    evaluate_tendencies = function (parameters, T, qᵛ, qᶜˡ, qᶜⁱ, qʳ, qˢⁿ;
+                                    freezing_temperature = FT(273.15))
+        categories = BreezeCloudMicrophysicsExt.one_moment_cloud_microphysics_categories(
+            FT;
+            parameters,
+            freezing_temperature,
+        )
+        cloud_formation = NonEquilibriumCloudFormation(nothing, CloudIce(FT))
+        microphysics = OneMomentCloudMicrophysics(FT; categories, cloud_formation)
+        q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ, qᶜⁱ + qˢⁿ)
+        𝒰 = with_temperature(
+            LiquidIcePotentialTemperatureState(zero(FT), q, FT(1e5), FT(101325)),
+            T,
+            constants,
+        )
+        ρ = density(𝒰, constants)
+        ℳ = BreezeCloudMicrophysicsExt.MixedPhaseOneMomentState(qᶜˡ, qᶜⁱ, qʳ, qˢⁿ, zero(FT))
+        tendencies = @inferred BreezeCloudMicrophysicsExt.mpne1m_tendencies(
+            microphysics,
+            ρ,
+            ℳ,
+            𝒰,
+            constants,
+        )
+        return tendencies, microphysics
+    end
+
+    disabled_microphysics = CMP.Microphysics1MParams(FT; disabled_options...)
+
+    # Supersaturation-dependent ice autoconversion transfers cloud ice to snow.
+    options = merge(disabled_options, (; snow_autoconversion = CMP.WithSupersaturation()))
+    parameters = microphysics_1m_parameters(FT, (; ice_snow_threshold_radius = FT(25e-6)); options...)
+    tendencies, = evaluate_tendencies(parameters, FT(250), FT(0.01), FT(0), FT(1e-4), FT(0), FT(0))
+    @test tendencies.ρqᶜⁱ < 0
+    @test tendencies.ρqˢⁿ > 0
+    @test tendencies.ρqᶜⁱ ≈ -tendencies.ρqˢⁿ
+
+    # SublimationOnly suppresses supersaturated snow deposition.
+    options = merge(disabled_options, (; snow_deposition_sublimation = CMP.SublimationOnly()))
+    parameters = CMP.Microphysics1MParams(FT; options...)
+    tendencies, = evaluate_tendencies(parameters, FT(250), FT(0.01), FT(0), FT(0), FT(0), FT(1e-4))
+    @test all(iszero, tendencies)
+
+    options = merge(disabled_options, (; snow_deposition_sublimation = CMP.DepositionAndSublimation()))
+    parameters = CMP.Microphysics1MParams(FT; options...)
+    tendencies, = evaluate_tendencies(parameters, FT(250), FT(0.01), FT(0), FT(0), FT(0), FT(1e-4))
+    @test tendencies.ρqᵛ < 0
+    @test tendencies.ρqˢⁿ > 0
+
+    # Numerical repair remains active when physical cloud formation is disabled.
+    tendencies, = evaluate_tendencies(
+        disabled_microphysics,
+        FT(250),
+        FT(0.001),
+        FT(-1e-4),
+        FT(0),
+        FT(1e-4),
+        FT(0),
+    )
+    @test tendencies.ρqᶜˡ > 0
+    @test tendencies.ρqʳ < 0
+    @test sum(tendencies) ≈ zero(FT) atol=eps(FT)
+
+    tendencies, = evaluate_tendencies(
+        disabled_microphysics,
+        FT(250),
+        FT(0.001),
+        FT(0),
+        FT(-1e-4),
+        FT(0),
+        FT(1e-4),
+    )
+    @test tendencies.ρqᵛ < 0
+    @test tendencies.ρqᶜⁱ > 0
+    @test sum(tendencies) ≈ zero(FT) atol=eps(FT)
+
+    tendencies, = evaluate_tendencies(
+        disabled_microphysics,
+        FT(250),
+        FT(0.001),
+        FT(0),
+        FT(1e-4),
+        FT(0),
+        FT(-1e-4),
+    )
+    @test tendencies.ρqᵛ < 0
+    @test tendencies.ρqˢⁿ > 0
+    @test sum(tendencies) ≈ zero(FT) atol=eps(FT)
+
+    # TemperatureDependent formation uses the Frostenberg deposition timescale.
+    options = merge(disabled_options, (; cloud_ice_formation = CMP.TemperatureDependent()))
+    overrides = (; sublimation_deposition_timescale = FT(10),
+                 Frostenberg2023_standard_deviation = FT(1),
+                 Frostenberg2023_b_coefficient = FT(1))
+    parameters = microphysics_1m_parameters(FT, overrides; options...)
+    tendencies, microphysics = evaluate_tendencies(
+        parameters,
+        FT(250),
+        FT(0.01),
+        FT(0),
+        FT(1e-4),
+        FT(0),
+        FT(0),
+    )
+    @test microphysics.cloud_formation.ice isa BreezeCloudMicrophysicsExt.TemperatureDependentIceFormation
+    @test tendencies.ρqᵛ < 0
+    @test tendencies.ρqᶜⁱ > 0
+
+    # CloudIceMelt transfers cloud ice to liquid and honors the category freezing temperature.
+    options = merge(disabled_options, (; cloud_ice_melt = CMP.CloudIceMelt()))
+    parameters = CMP.Microphysics1MParams(FT; options...)
+    tendencies, = evaluate_tendencies(parameters, FT(280), FT(0.001), FT(0), FT(1e-4), FT(0), FT(0))
+    @test tendencies.ρqᶜˡ > 0
+    @test tendencies.ρqᶜⁱ < 0
+    @test tendencies.ρqᶜˡ ≈ -tendencies.ρqᶜⁱ
+
+    tendencies, = evaluate_tendencies(
+        parameters,
+        FT(280),
+        FT(0.001),
+        FT(0),
+        FT(1e-4),
+        FT(0),
+        FT(0);
+        freezing_temperature = FT(285),
+    )
+    @test all(iszero, tendencies)
+end
+
+# Kessler rain autoconversion parameters whose timescale and threshold depend on the vertical velocity:
+# a 10× faster conversion and a halved threshold in convective conditions.
+# ClimaParams sets the convective values and the ratios of the quiescent to the convective values.
+function convective_rain_autoconversion(FT)
+    acnv = CMP.Microphysics1MParams(FT).process_params.rain_autoconversion
+    overrides = (; rain_autoconversion_timescale = acnv.τ_slow / 10,
+                 rain_autoconversion_timescale_stratiform_scale = FT(10),
+                 cloud_liquid_water_specific_humidity_autoconversion_threshold = acnv.q_threshold_slow / 2,
+                 cloud_liquid_water_specific_humidity_autoconversion_threshold_stratiform_scale = FT(2))
+    return microphysics_1m_parameters(FT, overrides)
+end
+
+@testset "Rain autoconversion depends on the vertical velocity [$(FT)]" for FT in test_float_types()
+    default = CMP.Microphysics1MParams(FT)
+    @test default.process_params.rain_autoconversion isa CMP.KesslerAcnv
+    convective = convective_rain_autoconversion(FT)
+    w₀ = convective.process_params.rain_autoconversion.w_0
+    qᶜˡ = FT(1e-3)
+
+    autoconversion(parameters, w) = BreezeCloudMicrophysicsExt.liquid_autoconversion(parameters, qᶜˡ, FT(w))
+
+    # Default parameters: slow and fast values are equal, so the rate does not depend on w
+    @test autoconversion(default, 0) > 0
+    @test autoconversion(default, 10) == autoconversion(default, 0)
+    @test autoconversion(default, -10) == autoconversion(default, 0)
+
+    # Velocity-dependent parameters: quiescent rate at rest and in downdrafts, faster in updrafts
+    # (CloudMicrophysics blends with w₊ = max(w, 0))
+    @test autoconversion(convective, 0) == autoconversion(default, 0)
+    @test autoconversion(convective, w₀) > autoconversion(convective, 0)
+    @test autoconversion(convective, 10w₀) > autoconversion(convective, w₀)
+    @test autoconversion(convective, -w₀) == autoconversion(convective, 0)
+end
+
+function autoconversion_test_model(::Type{FT}, cloud_formation, parameters) where FT
+    grid = RectilinearGrid(default_arch, FT; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 1000),
+                           topology=(Periodic, Periodic, Bounded))
+    constants = ThermodynamicConstants(FT)
+    reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=290)
+    categories = BreezeCloudMicrophysicsExt.one_moment_cloud_microphysics_categories(FT; parameters)
+    microphysics = OneMomentCloudMicrophysics(FT; cloud_formation, categories)
+    return AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state), microphysics)
+end
+
+# Uniform cloud liquid and no rain. Without rain there is no rain advection, sedimentation,
+# accretion, or evaporation, so the rain tendency is the autoconversion alone.
+function set_cloudy_state!(model; kw...)
+    if haskey(model.microphysical_fields, :ρqᶜˡ)
+        # Set qᶜˡ together with qᵗ so that qᵗ is the total water whatever the prior state
+        set!(model; θ=290, qᵗ=0.012, qᶜˡ=1e-3, kw...)
+    else # saturation adjustment: supersaturate to make cloud liquid
+        set!(model; θ=290, qᵗ=0.02, kw...)
+    end
+    return model
+end
+
+# Rain tendency and precipitation rate in the cells whose bounding w-faces are both interior.
+function rain_tendency(model)
+    Breeze.AtmosphereModels.compute_tendencies!(model)
+    precipitation = compute!(precipitation_rate(model, :liquid))
+    ks = 2:model.grid.Nz-1
+    return (tendency = Array(interior(model.timestepper.Gⁿ.ρqʳ))[:, :, ks],
+            precipitation = Array(interior(precipitation))[:, :, ks])
+end
+
+function rain_tendency_with_vertical_velocity(model, w)
+    set_cloudy_state!(model)
+    # Prescribe w directly, bypassing the pressure projection in `set!`
+    interior(model.velocities.w, :, :, 2:model.grid.Nz) .= w
+    return rain_tendency(model)
+end
+
+@testset "Rain autoconversion in AtmosphereModel follows the vertical velocity [$(FT)]" for FT in test_float_types()
+    default = CMP.Microphysics1MParams(FT)
+    convective = convective_rain_autoconversion(FT)
+    w = 5 * convective.process_params.rain_autoconversion.w_0
+
+    for (name, cloud_formation) in (("warm non-equilibrium", NonEquilibriumCloudFormation(CloudLiquid(FT), nothing)),
+                                    ("mixed-phase non-equilibrium", NonEquilibriumCloudFormation(CloudLiquid(FT), CloudIce(FT))),
+                                    ("warm saturation adjustment", SaturationAdjustment(FT; equilibrium=WarmPhaseEquilibrium())))
+        @testset "$name" begin
+            model = autoconversion_test_model(FT, cloud_formation, convective)
+            at_rest = rain_tendency_with_vertical_velocity(model, 0)
+            moving = rain_tendency_with_vertical_velocity(model, w)
+            @test all(at_rest.tendency .> 0)
+            @test all(moving.tendency .> at_rest.tendency)
+            @test all(moving.precipitation .> at_rest.precipitation)
+
+            # Default parameters: no dependence on w
+            model = autoconversion_test_model(FT, cloud_formation, default)
+            @test rain_tendency_with_vertical_velocity(model, w) == rain_tendency_with_vertical_velocity(model, 0)
+        end
+    end
+end
+
+function compressible_autoconversion_model(grid, cloud_formation, parameters, time_discretization)
+    FT = eltype(grid)
+    categories = BreezeCloudMicrophysicsExt.one_moment_cloud_microphysics_categories(FT; parameters)
+    microphysics = OneMomentCloudMicrophysics(FT; cloud_formation, categories)
+    dynamics = CompressibleDynamics(time_discretization; reference_potential_temperature=290)
+    return AtmosphereModel(grid; dynamics, microphysics)
+end
+
+# The transport velocity differs from the physical velocity on terrain-following grids, where it
+# is the contravariant w̃ = w - (∂z/∂x) u, and under `AcousticRungeKutta3`, where it is the
+# acoustic time average. Autoconversion must follow the physical vertical velocity of the state.
+@testset "Rain autoconversion follows the physical vertical velocity [$(FT)]" for FT in test_float_types()
+    convective = convective_rain_autoconversion(FT)
+    w₀ = convective.process_params.rain_autoconversion.w_0
+
+    # The warm scheme uses the default microphysics kernel, the mixed-phase scheme the fused MPNE1M kernel
+    cloud_formations = (NonEquilibriumCloudFormation(CloudLiquid(FT), nothing),
+                        NonEquilibriumCloudFormation(CloudLiquid(FT), CloudIce(FT)))
+
+    @testset "Level flow over terrain" for cloud_formation in cloud_formations
+        Nz = 4
+        z = TerrainFollowingVerticalDiscretization(collect(range(0, 2000, length=Nz+1)))
+        grid = RectilinearGrid(default_arch, FT; size=(8, Nz), halo=(5, 5), x=(-5000, 5000), z,
+                               topology=(Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 500 * exp(-x^2 / 1500^2))
+
+        model = compressible_autoconversion_model(grid, cloud_formation, convective, ExplicitTimeStepping())
+        ρ = model.dynamics.reference_state.density
+        set_cloudy_state!(model; ρ, u=0, w=0)
+        at_rest = rain_tendency(model)
+
+        # Above the ground, level flow has no vertical velocity but a nonzero w̃ = -(∂z/∂x) u
+        set_cloudy_state!(model; ρ, u=20, w=0)
+        w̃ = Array(interior(model.dynamics.contravariant_vertical_velocity))
+        @test maximum(abs, w̃[:, :, 2:Nz]) > w₀
+        @test rain_tendency(model) == at_rest
+    end
+
+    @testset "AcousticRungeKutta3 time-averaged velocity" for cloud_formation in cloud_formations
+        grid = RectilinearGrid(default_arch, FT; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 1000),
+                               topology=(Periodic, Periodic, Bounded))
+        model = compressible_autoconversion_model(grid, cloud_formation, convective, SplitExplicitTimeDiscretization())
+        @test model.timestepper isa AcousticRungeKutta3
+
+        set_cloudy_state!(model; ρ=model.dynamics.reference_state.density)
+        at_rest = rain_tendency(model)
+
+        # An acoustic-mean vertical velocity that disagrees with the state does not change autoconversion...
+        fill!(model.timestepper.substepper.time_averaged_velocities.w, 5w₀)
+        @test rain_tendency(model) == at_rest
+
+        # ...but the vertical velocity of the state does
+        interior(model.velocities.w, :, :, 2:model.grid.Nz) .= 5w₀
+        moving = rain_tendency(model)
+        @test all(moving.tendency .> at_rest.tendency)
+        @test all(moving.precipitation .> at_rest.precipitation)
     end
 end

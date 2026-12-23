@@ -92,17 +92,28 @@ tendency_transport_velocities(model) =
 # tracers). Their implicit solves follow, with those of momentum and the thermodynamic variable, in
 # `acoustic_stage_implicit_solves!`. `kernel_Δt` is `Δt_stage` as the kernels take it (`kernel_time_step`).
 function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
+    U⁰ = stage_start_state(model.timestepper, model)
+    names = scalar_prognostic_names(model)
+
+    explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
+
+    return nothing
+end
+
+# The explicit updates u = u⁰ + Δt G of `scalar_substep!`. A function barrier: the start state `U⁰`
+# is of a different type at the first stage of a multirate step than at the others
+# (`stage_start_state`), so the caller can only split on it, and the loop is compiled for each.
+# A field's number is its position among all the prognostics (`rounding_key`).
+function explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
     grid = model.grid
     arch = grid.architecture
-    U⁰ = stage_start_state(model.timestepper, model)
     Gⁿ = model.timestepper.Gⁿ
     prognostic = prognostic_fields(model)
-    acoustic_names = acoustic_prognostic_names(model)
 
-    for (field_number, (name, u, u⁰, G)) in enumerate(zip(keys(prognostic), prognostic, U⁰, Gⁿ))
-        name ∈ acoustic_names && continue
-        key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
-        launch_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, key)
+    foreach_name(names) do name_val
+        name = unval(name_val)
+        key = rounding_key(rounding, model.clock.iteration, model.clock.stage, name_position(name, keys(prognostic)))
+        launch_rk3_substep!(rounding, arch, grid, prognostic[name], U⁰[name], Gⁿ[name], kernel_Δt, key)
     end
 
     return nothing
@@ -148,7 +159,7 @@ acoustic_prognostic_names(model) = tuple(keys(dynamics_prognostic_fields(model.d
                                          thermodynamic_density_name(model.formulation))
 
 # The prognostics `scalar_substep!` advances: every one the acoustic substep loop does not.
-scalar_prognostic_names(model) = filter(name -> name ∉ acoustic_prognostic_names(model), keys(prognostic_fields(model)))
+scalar_prognostic_names(model) = select_names(name -> name ∉ acoustic_prognostic_names(model), keys(prognostic_fields(model)))
 
 #####
 ##### When the moisture and tracer tendencies are built: before or after the stage's acoustic loop
@@ -217,7 +228,8 @@ keep_previous_scalar_tendencies!(::Nothing, model) = nothing
 
 function keep_previous_scalar_tendencies!(previous_tendencies, model)
     Gⁿ = model.timestepper.Gⁿ
-    for name in moisture_forcing_names(model.microphysics)
+    foreach_name(moisture_forcing_names(model.microphysics)) do name_val
+        name = unval(name_val)
         copyto!(parent(previous_tendencies[name]), parent(Gⁿ[name]))
     end
     return nothing
@@ -233,9 +245,7 @@ prepare_scalar_tendencies!(::PreLoopScalarTendencies, model) = nothing
 
 function prepare_scalar_tendencies!(::PostLoopScalarTendencies, model)
     Gⁿ = model.timestepper.Gⁿ
-    for name in scalar_prognostic_names(model)
-        fill!(parent(Gⁿ[name]), 0)
-    end
+    foreach_name(name_val -> fill!(parent(Gⁿ[unval(name_val)]), 0), scalar_prognostic_names(model))
     return nothing
 end
 

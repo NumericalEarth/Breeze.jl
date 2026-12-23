@@ -54,7 +54,7 @@ using Oceananigans.Advection: VectorInvariant, VectorInvariantKEGradientEnergyCo
                               div_𝐯u, div_𝐯v, U_dot_∇u_hydrostatic_metric, U_dot_∇v_hydrostatic_metric,
                               _advective_momentum_flux_Uu, _advective_momentum_flux_Vu, _advective_momentum_flux_Wu,
                               _advective_momentum_flux_Uv, _advective_momentum_flux_Vv, _advective_momentum_flux_Wv,
-                              _biased_interpolate_zᵃᵃᶠ, bias, update_advection!, update_adaptive_timestep!,
+                              biased_interpolate_zᶜᶜᶠ, bias, update_advection!, update_adaptive_timestep!,
                               update_bounds_preserving_limiter!, update_flux_limiter!,
                               FluxLimitedWENO, FluxFormAdvection, flux_limiter_timestep
 using Oceananigans.Architectures: architecture, on_architecture, convert_to_device, CPU, GPU

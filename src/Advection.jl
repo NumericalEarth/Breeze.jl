@@ -10,11 +10,11 @@ using Oceananigans.Advection:
     _advective_tracer_flux_z,
     AdaptiveImplicitVerticalAdvection,
     AbstractUpwindBiasedAdvectionScheme,
-    _biased_interpolate_xᶠᵃᵃ,
-    _biased_interpolate_yᵃᶠᵃ,
-    _biased_interpolate_zᵃᵃᶠ,
-    _symmetric_interpolate_xᶠᵃᵃ,
-    _symmetric_interpolate_yᵃᶠᵃ,
+    biased_interpolate_xᶠᶜᶜ,
+    biased_interpolate_yᶜᶠᶜ,
+    biased_interpolate_zᶜᶜᶠ,
+    symmetric_interpolate_xᶠᶜᶜ,
+    symmetric_interpolate_yᶜᶠᶜ,
     AbstractCenteredAdvectionScheme,
     FluxFormAdvection,
     bias,
@@ -80,11 +80,11 @@ const AIVA = AdaptiveImplicitVerticalAdvection
 # Ax = Δy ℑx(Δp / (g ρ)), differs from that mass flux at second order. (Oceananigans' upwind fluxes
 # multiply by Axᶠᶜᶜ directly, so the face value is reconstructed here rather than through a transport.)
 @inline x_face_value(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, u, c) =
-    @inbounds _biased_interpolate_xᶠᵃᵃ(i, j, k, grid, scheme, bias(u[i, j, k]), c)
+    @inbounds biased_interpolate_xᶠᶜᶜ(i, j, k, grid, scheme, bias(u[i, j, k]), c)
 @inline y_face_value(i, j, k, grid, scheme::AbstractUpwindBiasedAdvectionScheme, v, c) =
-    @inbounds _biased_interpolate_yᵃᶠᵃ(i, j, k, grid, scheme, bias(v[i, j, k]), c)
-@inline x_face_value(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, u, c) = _symmetric_interpolate_xᶠᵃᵃ(i, j, k, grid, scheme, c)
-@inline y_face_value(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, v, c) = _symmetric_interpolate_yᵃᶠᵃ(i, j, k, grid, scheme, c)
+    @inbounds biased_interpolate_yᶜᶠᶜ(i, j, k, grid, scheme, bias(v[i, j, k]), c)
+@inline x_face_value(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, u, c) = symmetric_interpolate_xᶠᶜᶜ(i, j, k, grid, scheme, c)
+@inline y_face_value(i, j, k, grid, scheme::AbstractCenteredAdvectionScheme, v, c) = symmetric_interpolate_yᶜᶠᶜ(i, j, k, grid, scheme, c)
 @inline x_face_value(i, j, k, grid, scheme::FluxFormAdvection, u, c) = x_face_value(i, j, k, grid, scheme.x, u, c)
 @inline y_face_value(i, j, k, grid, scheme::FluxFormAdvection, v, c) = y_face_value(i, j, k, grid, scheme.y, v, c)
 

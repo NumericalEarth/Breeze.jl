@@ -5,7 +5,9 @@ using Breeze
 using Breeze.AtmosphereModels: thermodynamic_density, base_pressure, standard_pressure
 using Breeze.BoundaryConditions: EnergyFluxBoundaryCondition, FilteredSurfaceVelocities,
                                  wall_air_pressure, surface_layer_state
-using Breeze.Thermodynamics: potential_temperature_from_temperature,
+using Breeze.CompressibleEquations: TerrainCompressibleModel
+using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
+using Breeze.Thermodynamics: potential_temperature_from_temperature, TetensFormula,
                              LiquidIcePotentialTemperatureState, exner_function
 using CloudMicrophysics: CloudMicrophysics
 using GPUArraysCore: @allowscalar
@@ -13,11 +15,15 @@ using Oceananigans: Oceananigans
 using Oceananigans.BoundaryConditions: BoundaryCondition, Bottom
 using Oceananigans.Fields: location
 using Oceananigans.Grids: XDirection
+using Oceananigans.Operators: ℑxᶠᵃᵃ
 using Oceananigans.TimeSteppers: compute_flux_bc_tendencies!, update_state!
 using Test
 
 BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
 using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMicrophysics
+
+# Most grids below have 4 × 4 × 4 cells, even where fewer would do: the size is part of the type of the fields, so
+# every other size compiles what the models share again.
 
 function setup_forcing_model(grid, forcing)
     model = AtmosphereModel(grid; tracers=:ρc, forcing)
@@ -42,21 +48,14 @@ increment_tolerance(::Type{Float64}) = 1e-10
     Δt = convert(FT, 1e-6)
 
     @testset "Forcing increments prognostic fields ($FT, $(typeof(forcing)))" for forcing in forcings
-        # Test all field types with a single model construction where possible
-        u_forcing = (; ρu=forcing)
-        model = setup_forcing_model(grid, u_forcing)
-        time_step!(model, Δt)
-        @test maximum(model.momentum.ρu) ≈ Δt
-
-        v_forcing = (; ρv=forcing)
-        model = setup_forcing_model(grid, v_forcing)
-        time_step!(model, Δt)
-        @test maximum(model.momentum.ρv) ≈ Δt
-
-        E_forcing = (; ρE=forcing)
-        model = setup_forcing_model(grid, E_forcing)
+        # One model forces all three: uniform momentum forcing is divergence-free on this
+        # horizontally periodic grid, and static energy does not include kinetic energy, so the
+        # forcings do not interfere.
+        model = setup_forcing_model(grid, (; ρu=forcing, ρv=forcing, ρE=forcing))
         ρs_before = deepcopy(static_energy_density(model))
         time_step!(model, Δt)
+        @test maximum(model.momentum.ρu) ≈ Δt
+        @test maximum(model.momentum.ρv) ≈ Δt
         @test maximum(static_energy_density(model)) ≈ maximum(ρs_before) + Δt
     end
 
@@ -346,29 +345,34 @@ end
     @inline first_dependency(x, y, t, a, b, p) = a
     @inline second_dependency(x, y, t, a, b, p) = b
 
-    function bottom_flux_tendency(dependencies, dependency_index)
-        condition = dependency_index == 1 ? first_dependency : second_dependency
-        ρv_bcs = FieldBoundaryConditions(bottom = FluxBoundaryCondition(condition,
-                                                                        field_dependencies = dependencies,
-                                                                        parameters = (;)))
-        model = AtmosphereModel(grid; dynamics,
-                                      boundary_conditions = (; ρv = ρv_bcs))
+    # One model reads the second dependency in the bottom flux of ρu and the first in that of ρv:
+    # each reads the other field, so a lookup that returned the condition's own field, or a
+    # misaligned one, shows in either tendency.
+    function bottom_flux_tendencies(dependencies)
+        flux(condition) = FieldBoundaryConditions(bottom = FluxBoundaryCondition(condition,
+                                                                                 field_dependencies = dependencies,
+                                                                                 parameters = (;)))
+        boundary_conditions = (; ρu = flux(second_dependency), ρv = flux(first_dependency))
+        model = AtmosphereModel(grid; dynamics, boundary_conditions)
 
         set!(model, ρ = (x, y, z) -> FT(1),
                     θ = (x, y, z) -> FT(300),
                     u = (x, y, z) -> FT(-8.75),
                     v = (x, y, z) -> FT(0))
         update_state!(model; compute_tendencies = false)
+        fill!(parent(model.timestepper.Gⁿ.ρu), 0)
         fill!(parent(model.timestepper.Gⁿ.ρv), 0)
         compute_flux_bc_tendencies!(model)
-        return Array(interior(model.timestepper.Gⁿ.ρv, :, :, 1))
+        return (Array(interior(model.timestepper.Gⁿ.ρu, :, :, 1)),
+                Array(interior(model.timestepper.Gⁿ.ρv, :, :, 1)))
     end
 
     Δz = FT(1 / 8)
-    @test all(bottom_flux_tendency((:u, :v), 1) .≈ FT(-8.75) / Δz)
-    @test all(bottom_flux_tendency((:u, :v), 2) .== 0)
-    @test all(bottom_flux_tendency((:ρu, :ρv), 1) .≈ FT(-8.75) / Δz)
-    @test all(bottom_flux_tendency((:ρu, :ρv), 2) .== 0)
+    for dependencies in ((:u, :v), (:ρu, :ρv))
+        Gρu, Gρv = bottom_flux_tendencies(dependencies)
+        @test all(Gρu .== 0)
+        @test all(Gρv .≈ FT(-8.75) / Δz)
+    end
 end
 
 # The same positional lookup, under `AnelasticDynamics`, whose pressure and density are
@@ -381,10 +385,7 @@ end
 # direction differ from centred ones; it is resolved at compile time through `Val` indices.
 @testset "Model field tuple stays positionally inferable [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch;
-                           size = (8, 8, 8), halo = (5, 5, 5),
-                           x = (0, 1), y = (0, 1), z = (0, 1),
-                           topology = (Periodic, Periodic, Bounded))
+    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 1), y=(0, 1), z=(0, 1))
 
     @inline u_dependency(x, y, t, u, p) = u
     ρu_bcs = FieldBoundaryConditions(bottom = FluxBoundaryCondition(u_dependency,
@@ -407,7 +408,7 @@ end
     fill!(parent(model.timestepper.Gⁿ.ρu), 0)
     compute_flux_bc_tendencies!(model)
 
-    Δz = FT(1 / 8)
+    Δz = FT(1 / 4)
     @test all(Array(interior(model.timestepper.Gⁿ.ρu, :, :, 1)) .≈ FT(-8.75) / Δz)
 end
 
@@ -416,7 +417,7 @@ end
 @testset "Compressible pressure and density reach forcings [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch;
-                           size = (6, 6, 6), halo = (5, 5, 5),
+                           size = (8, 8, 8), halo = (5, 5, 5),
                            x = (0, 1), y = (0, 1), z = (0, 1),
                            topology = (Periodic, Periodic, Bounded))
 
@@ -515,6 +516,187 @@ end
     @test !any(isnan, parent(model.momentum.ρu))
 end
 
+@testset "Time-dependent Value BC on density and ρθ [$FT]" for FT in test_float_types()
+    # Regression test: the auxiliary-variable halo fills inside `update_state!`
+    # (`compute_auxiliary_dynamics_variables!`, `compute_terrain_temperature_and_pressure!`)
+    # refilled the dry density and the formulation prognostics without threading
+    # `model.clock`/`fields(model)`, re-evaluating a time-dependent lateral BC with no
+    # clock and clobbering the correctly-timed halo `compute_velocities!` had just used.
+    # (Those refills were redundant and are gone; this guards against their return.)
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(8, 8, 4),
+                           x=(0, 1000), y=(0, 1000), z=(0, 200),
+                           topology=(Bounded, Bounded, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                    reference_potential_temperature=FT(300),
+                                    base_pressure=FT(1e5))
+
+    ρ₀ = FT(1.2)
+    θ₀ = FT(300)
+    U  = FT(5)
+    parameters = (; ρ₀, θ₀)
+
+    # The prescribed wall density grows linearly in time, so the expected halo value at
+    # any clock time is analytic and no reference run is needed.
+    @inline ρᵈ_west(y, z, t, p) = p.ρ₀ * (1 + t)
+    @inline ρθ_west(y, z, t, p) = p.ρ₀ * (1 + t) * p.θ₀
+
+    boundary_conditions = (ρᵈ = FieldBoundaryConditions(west = ValueBoundaryCondition(ρᵈ_west; parameters)),
+                           ρθ = FieldBoundaryConditions(west = ValueBoundaryCondition(ρθ_west; parameters)),
+                           ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(ρ₀ * U)))
+
+    model = AtmosphereModel(grid; dynamics, boundary_conditions)
+
+    # Write the dry density directly: `set!(model; ρ=...)` refills the ρᵈ halo without a
+    # clock, which a continuous boundary condition cannot be evaluated with.
+    set!(model.dynamics.dry_density, ρ₀)
+    set!(model; θ=θ₀)
+
+    t★ = FT(3)
+    model.clock.time = t★
+    update_state!(model)
+
+    ρᵈ = model.dynamics.dry_density
+    ρθ = thermodynamic_density(model.formulation)
+
+    # A `Value` BC prescribes the boundary-face value, so the west halo satisfies
+    # ℑxᶠᵃᵃ(ρ) = ρ_wall(t) at i = 1 — with t the current clock time, not 0.
+    ρᵈ_boundary = @allowscalar ℑxᶠᵃᵃ(1, 1, 1, grid, ρᵈ)
+    ρθ_boundary = @allowscalar ℑxᶠᵃᵃ(1, 1, 1, grid, ρθ)
+    @test ρᵈ_boundary ≈ ρ₀ * (1 + t★)      # a stale halo would hold ρ₀
+    @test ρθ_boundary ≈ ρ₀ * (1 + t★) * θ₀ # a stale halo would hold ρ₀ θ₀
+
+    # `_compute_velocities!` sets u = ρu / ℑxᶠᵃᵃ(ρᵈ) over 1:Nx+1, so the west boundary
+    # face satisfies ρu = ℑxᶠᵃᵃ(ρᵈ) u unless the density halo is refilled behind it.
+    ρu_boundary = @allowscalar model.momentum.ρu[1, 1, 1]
+    u_boundary = @allowscalar model.velocities.u[1, 1, 1]
+    @test ρu_boundary ≈ u_boundary * ρᵈ_boundary
+end
+
+@testset "Time-dependent Value BC on density and ρθ over terrain [$FT]" for FT in test_float_types()
+    # Regression test for the terrain-following twin of the fill above:
+    # `compute_terrain_temperature_and_pressure!` refilled the dry density and the
+    # formulation prognostics without threading `model.clock`/`fields(model)`.
+    Oceananigans.defaults.FloatType = FT
+    Lx = Ly = FT(1000)
+    Lz = FT(200)
+    Nz = 4
+    z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1));
+                                                     formulation = LinearDecay())
+    grid = RectilinearGrid(default_arch; size=(8, 8, Nz),
+                           x=(0, Lx), y=(0, Ly), z=z_faces,
+                           topology=(Bounded, Bounded, Bounded))
+    materialize_terrain!(grid, (x, y) -> 20 * sin(2π * x / Lx) * sin(2π * y / Ly))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                    reference_potential_temperature=FT(300),
+                                    base_pressure=FT(1e5))
+
+    ρ₀ = FT(1.2)
+    θ₀ = FT(300)
+    U  = FT(5)
+    parameters = (; ρ₀, θ₀)
+
+    @inline ρᵈ_west_terrain(y, z, t, p) = p.ρ₀ * (1 + t)
+    @inline ρθ_west_terrain(y, z, t, p) = p.ρ₀ * (1 + t) * p.θ₀
+
+    boundary_conditions = (ρᵈ = FieldBoundaryConditions(west = ValueBoundaryCondition(ρᵈ_west_terrain; parameters)),
+                           ρθ = FieldBoundaryConditions(west = ValueBoundaryCondition(ρθ_west_terrain; parameters)),
+                           ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(ρ₀ * U)))
+
+    model = AtmosphereModel(grid; dynamics, boundary_conditions)
+
+    # The terrain fill is only reached through `compute_terrain_temperature_and_pressure!`.
+    @test model isa TerrainCompressibleModel
+
+    # Write the dry density directly: `set!(model; ρ=...)` still refills the ρᵈ halo without
+    # a clock inside the density reconciliation (`reconcile_densities!`).
+    set!(model.dynamics.dry_density, ρ₀)
+    set!(model; θ=θ₀)
+
+    t★ = FT(3)
+    model.clock.time = t★
+    update_state!(model)
+
+    ρᵈ = model.dynamics.dry_density
+    ρθ = thermodynamic_density(model.formulation)
+
+    @test @allowscalar(ℑxᶠᵃᵃ(1, 1, 1, grid, ρᵈ)) ≈ ρ₀ * (1 + t★)      # a stale halo would hold ρ₀
+    @test @allowscalar(ℑxᶠᵃᵃ(1, 1, 1, grid, ρθ)) ≈ ρ₀ * (1 + t★) * θ₀ # a stale halo would hold ρ₀ θ₀
+end
+
+@inline clock_and_field_wall_value(i, j, grid, clock, fields) = clock.time + fields.u[i, j, 1]
+
+@testset "Discrete Value BC reading the clock and model fields on ρᵈ and ρθ (terrain=$terrain) [$FT]" for FT in test_float_types(),
+                                                                                                        terrain in (false, true)
+    # Regression test: a discrete-form condition is called as f(i, j, grid, clock, fields).
+    # `update_state!` used to refill ρᵈ and ρθ in `compute_auxiliary_dynamics_variables!`
+    # (flat and terrain) without the clock and fields, so such a condition threw a MethodError.
+    # Every halo fill of ρᵈ and ρθ in `update_state!` must thread them.
+    Oceananigans.defaults.FloatType = FT
+    z = terrain ? TerrainFollowingVerticalDiscretization(collect(FT, 0:100:400); formulation=LinearDecay()) : (0, 400)
+    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 400), y=(0, 400), z)
+    terrain && materialize_terrain!(grid, (x, y) -> 0)
+
+    # Both fields carry the condition in one model; each halo is checked on its own below
+    wall = ValueBoundaryCondition(clock_and_field_wall_value; discrete_form=true)
+    boundary_conditions = (ρᵈ = FieldBoundaryConditions(bottom=wall),
+                           ρθ = FieldBoundaryConditions(bottom=wall))
+    model = AtmosphereModel(grid; boundary_conditions, advection=Centered(),
+                            dynamics=CompressibleDynamics(; reference_state=nothing))
+
+    model.clock.time = 5
+    fill!(parent(model.velocities.u), 2)
+    fill!(parent(model.dynamics.dry_density), 1)
+    fill!(parent(model.dynamics.total_density), 1)
+    fill!(parent(thermodynamic_density(model.formulation)), 300)
+
+    checked_fields = (ρᵈ = model.dynamics.dry_density, ρθ = thermodynamic_density(model.formulation))
+    for field in checked_fields
+        @allowscalar field[1, 1, 0] = -900 # sentinel
+    end
+    update_state!(model; compute_tendencies=false)
+
+    # A `Value` condition sets the boundary-face value, so the halo is 2 f - interior. The
+    # prognostic halos are filled before the velocities are diagnosed, so `fields.u` is still 2.
+    @testset "$name" for (name, field) in pairs(checked_fields)
+        expected = 2 * (5 + 2) - @allowscalar(field[1, 1, 1])
+        @test @allowscalar(field[1, 1, 0]) ≈ expected
+    end
+end
+
+@testset "Time-dependent Value BC on a microphysical prognostic [$FT]" for FT in test_float_types()
+    # Regression test: `compute_auxiliary_thermodynamic_variables!` refilled the
+    # microphysical fields without threading `model.clock`/`fields(model)`, so a
+    # time-dependent BC on a prognostic moment could not be evaluated at all.
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(8, 8, 4),
+                           x=(0, 1000), y=(0, 1000), z=(0, 200),
+                           topology=(Bounded, Bounded, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                    reference_potential_temperature=FT(300),
+                                    base_pressure=FT(1e5))
+
+    # DCMIP2016 Kessler is the scheme whose prognostic moments (ρqᶜˡ, ρqʳ) carry user
+    # boundary conditions; it requires Tetens saturation vapor pressure.
+    constants = ThermodynamicConstants(FT; saturation_vapor_pressure = TetensFormula(FT))
+    microphysics = DCMIP2016KesslerMicrophysics(FT)
+
+    ρqʳ₀ = FT(1e-3)
+    @inline ρqʳ_west(y, z, t, p) = p.ρqʳ₀ * (1 + t)
+    boundary_conditions = (; ρqʳ = FieldBoundaryConditions(west = ValueBoundaryCondition(ρqʳ_west; parameters=(; ρqʳ₀))))
+
+    model = AtmosphereModel(grid; dynamics, microphysics, boundary_conditions,
+                            thermodynamic_constants = constants)
+    set!(model; ρ=FT(1.2), θ=FT(300))
+
+    t★ = FT(3)
+    model.clock.time = t★
+    update_state!(model)
+
+    ρqʳ = model.microphysical_fields.ρqʳ
+    @test @allowscalar(ℑxᶠᵃᵃ(1, 1, 1, grid, ρqʳ)) ≈ ρqʳ₀ * (1 + t★) # a stale halo would hold ρqʳ₀
+end
+
 @testset "Bulk boundary conditions [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 100))
@@ -522,22 +704,13 @@ end
     gustiness = 0.1
     Tˢ = 290
 
-    @testset "BulkDrag construction and application [$FT]" begin
+    # The bulk conditions are applied in a model in "Combined bulk boundary conditions" below.
+    @testset "BulkDrag construction [$FT]" begin
         drag = BulkDrag()
         @test drag isa BoundaryCondition
 
         drag = BulkDrag(coefficient=2e-3, gustiness=0.5)
         @test drag isa BoundaryCondition
-
-        ρu_bcs = FieldBoundaryConditions(bottom=BulkDrag(coefficient=Cᴰ, gustiness=gustiness))
-        ρv_bcs = FieldBoundaryConditions(bottom=BulkDrag(coefficient=Cᴰ, gustiness=gustiness))
-        boundary_conditions = (; ρu=ρu_bcs, ρv=ρv_bcs)
-        model = AtmosphereModel(grid; boundary_conditions)
-
-        θ₀ = model.dynamics.reference_state.potential_temperature
-        set!(model; θ=θ₀)
-        time_step!(model, 1e-6)
-        @test true
 
         # Test that BulkDrag on a scalar field throws an error
         ρθ_bcs = FieldBoundaryConditions(bottom=BulkDrag(coefficient=Cᴰ))
@@ -554,32 +727,23 @@ end
                                                          boundary_conditions=(; ρu=ρu_bcs_no_Tˢ))
     end
 
-    @testset "BulkSensibleHeatFlux construction and application [$FT]" begin
+    @testset "BulkSensibleHeatFlux construction [$FT]" begin
         bc = BulkSensibleHeatFlux(surface_temperature=Tˢ, coefficient=Cᴰ, gustiness=gustiness)
         @test bc isa BoundaryCondition
-
-        # Test with ρθ (potential temperature formulation)
-        ρθ_bcs = FieldBoundaryConditions(bottom=bc)
-        model = AtmosphereModel(grid; boundary_conditions=(; ρθ=ρθ_bcs))
-        θ₀ = model.dynamics.reference_state.potential_temperature
-        set!(model; θ=θ₀)
-        time_step!(model, 1e-6)
-        @test true
     end
 
     @testset "BulkSensibleHeatFlux uses surface-equivalent θ [$FT]" begin
         using Oceananigans.Models: BoundaryConditionOperation
 
-        grid_1 = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 100), y=(0, 100), z=(0, 100))
         bc = BulkSensibleHeatFlux(surface_temperature=FT(Tˢ), coefficient=FT(Cᴰ), gustiness=FT(gustiness))
         ρθ_bcs = FieldBoundaryConditions(bottom=bc)
-        model = AtmosphereModel(grid_1; boundary_conditions=(; ρθ=ρθ_bcs))
+        model = AtmosphereModel(grid; boundary_conditions=(; ρθ=ρθ_bcs))
 
         constants = model.thermodynamic_constants
         pˢᵗ = standard_pressure(model.dynamics)
         set!(model; θ=model.dynamics.reference_state.potential_temperature, u=FT(5))
         model_fields = surface_layer_state(model)
-        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid_1, Bottom(), nothing, model_fields, constants)
+        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid, Bottom(), nothing, model_fields, constants)
         θ_surface = potential_temperature_from_temperature(FT(Tˢ), pˢ, pˢᵗ, constants)
 
         @test pˢ != pˢᵗ
@@ -598,20 +762,19 @@ end
     @testset "BulkSensibleHeatFlux uses surface-equivalent filtered θ [$FT]" begin
         using Oceananigans.Models: BoundaryConditionOperation
 
-        grid_1 = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 100), y=(0, 100), z=(0, 100))
-        fv = FilteredSurfaceVelocities(grid_1; filter_timescale=FT(3600))
+        fv = FilteredSurfaceVelocities(grid; filter_timescale=FT(3600))
         bc = BulkSensibleHeatFlux(surface_temperature = FT(Tˢ),
                                   coefficient = FT(Cᴰ),
                                   gustiness = FT(gustiness),
                                   filtered_velocities = fv)
         ρθ_bcs = FieldBoundaryConditions(bottom=bc)
-        model = AtmosphereModel(grid_1; boundary_conditions=(; ρθ=ρθ_bcs))
+        model = AtmosphereModel(grid; boundary_conditions=(; ρθ=ρθ_bcs))
 
         constants = model.thermodynamic_constants
         pˢᵗ = standard_pressure(model.dynamics)
         set!(model; θ=model.dynamics.reference_state.potential_temperature, u=FT(5))
         model_fields = surface_layer_state(model)
-        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid_1, Bottom(), nothing, model_fields, constants)
+        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid, Bottom(), nothing, model_fields, constants)
         θ_surface = potential_temperature_from_temperature(FT(Tˢ), pˢ, pˢᵗ, constants)
 
         set!(model; θ=θ_surface)
@@ -632,15 +795,14 @@ end
         using Oceananigans.Models: BoundaryConditionOperation
         using Breeze.Thermodynamics: surface_density
 
-        grid_1 = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 100), y=(0, 100), z=(0, 100))
-        fv = FilteredSurfaceVelocities(grid_1; filter_timescale=FT(3600))
+        fv = FilteredSurfaceVelocities(grid; filter_timescale=FT(3600))
 
         drag = BulkDrag(coefficient = FT(Cᴰ),
                         gustiness = FT(gustiness),
                         surface_temperature = FT(Tˢ),
                         filtered_velocities = fv)
         ρu_bcs = FieldBoundaryConditions(bottom = drag)
-        model = AtmosphereModel(grid_1; boundary_conditions=(; ρu=ρu_bcs))
+        model = AtmosphereModel(grid; boundary_conditions=(; ρu=ρu_bcs))
 
         U = FT(5)
         set!(model; θ=model.dynamics.reference_state.potential_temperature, u=U)
@@ -657,7 +819,7 @@ end
 
         constants = model.thermodynamic_constants
         model_fields = surface_layer_state(model)
-        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid_1, Bottom(), XDirection(), model_fields, constants)
+        pˢ = @allowscalar wall_air_pressure(1, 1, 1, grid, Bottom(), XDirection(), model_fields, constants)
         ρˢ = surface_density(pˢ, FT(Tˢ), constants)
         Ũ = sqrt(U^2 + FT(gustiness)^2)
         Jᵘ_expected = - ρˢ * FT(Cᴰ) * Ũ * U
@@ -665,23 +827,10 @@ end
         @test all(abs.(Array(interior(Jᵘ_field)) .- Jᵘ_expected) .<= increment_tolerance(FT))
     end
 
-    @testset "BulkSensibleHeatFlux with StaticEnergyFormulation [$FT]" begin
-        bc = BulkSensibleHeatFlux(surface_temperature=Tˢ, coefficient=Cᴰ, gustiness=gustiness)
-
-        # Test with ρs on static energy formulation
-        ρs_bcs = FieldBoundaryConditions(bottom=bc)
-        model = AtmosphereModel(grid; formulation=:StaticEnergy,
-                                boundary_conditions=(; ρs=ρs_bcs))
-        θ₀ = model.dynamics.reference_state.potential_temperature
-        set!(model; θ=θ₀, qᵗ=FT(0.01))
-        time_step!(model, 1e-6)
-        @test true
-    end
-
     @testset "Static-energy surface state includes local geopotential [$FT]" begin
         using Oceananigans.Models: BoundaryConditionOperation
 
-        raised_grid = RectilinearGrid(default_arch; size=(1, 1, 4),
+        raised_grid = RectilinearGrid(default_arch; size=(4, 4, 4),
                                       x=(0, 100), y=(0, 100), z=(FT(2000), FT(2400)))
         constants = ThermodynamicConstants(FT)
         reference_state = ReferenceState(raised_grid, constants; potential_temperature=FT(300))
@@ -702,28 +851,9 @@ end
         @test all(abs.(Array(interior(Jˢ))) .< FT(0.05))
     end
 
-    @testset "BulkSensibleHeatFlux with ρE auto-converts for θ formulation [$FT]" begin
-        bc = BulkSensibleHeatFlux(surface_temperature=Tˢ, coefficient=Cᴰ, gustiness=gustiness)
-
-        # ρE BCs with θ formulation: should route onto ρθ
-        ρE_bcs = FieldBoundaryConditions(bottom=bc)
-        model = AtmosphereModel(grid; boundary_conditions=(; ρE=ρE_bcs))
-        θ₀ = model.dynamics.reference_state.potential_temperature
-        set!(model; θ=θ₀)
-        time_step!(model, 1e-6)
-        @test true
-    end
-
-    @testset "BulkVaporFlux construction and application [$FT]" begin
+    @testset "BulkVaporFlux construction [$FT]" begin
         bc = BulkVaporFlux(surface_temperature=Tˢ, coefficient=Cᴰ, gustiness=gustiness)
         @test bc isa BoundaryCondition
-
-        ρqᵛ_bcs = FieldBoundaryConditions(bottom=bc)
-        model = AtmosphereModel(grid; boundary_conditions=(; ρqᵛ=ρqᵛ_bcs))
-        θ₀ = model.dynamics.reference_state.potential_temperature
-        set!(model; θ=θ₀)
-        time_step!(model, 1e-6)
-        @test true
     end
 
     @testset "BulkVaporFlux moisture_availability [$FT]" begin
@@ -790,12 +920,13 @@ end
     @testset "Combined bulk boundary conditions [$FT]" begin
         ρu_bcs = FieldBoundaryConditions(bottom=BulkDrag(coefficient=Cᴰ, gustiness=gustiness))
         ρv_bcs = FieldBoundaryConditions(bottom=BulkDrag(coefficient=Cᴰ, gustiness=gustiness))
-        ρθ_bcs = FieldBoundaryConditions(bottom=BulkSensibleHeatFlux(surface_temperature=Tˢ,
+        ρE_bcs = FieldBoundaryConditions(bottom=BulkSensibleHeatFlux(surface_temperature=Tˢ,
                                                                      coefficient=Cᴰ, gustiness=gustiness))
         ρqᵛ_bcs = FieldBoundaryConditions(bottom=BulkVaporFlux(surface_temperature=Tˢ,
                                                                coefficient=Cᴰ, gustiness=gustiness))
 
-        boundary_conditions = (; ρu=ρu_bcs, ρv=ρv_bcs, ρθ=ρθ_bcs, ρqᵛ=ρqᵛ_bcs)
+        # The sensible heat flux is keyed by ρE, which the potential-temperature formulation routes onto ρθ
+        boundary_conditions = (; ρu=ρu_bcs, ρv=ρv_bcs, ρE=ρE_bcs, ρqᵛ=ρqᵛ_bcs)
         model = AtmosphereModel(grid; boundary_conditions)
 
         θ₀ = model.dynamics.reference_state.potential_temperature
@@ -823,11 +954,13 @@ end
 
     @testset "PolynomialCoefficient full model build + time step [$FT]" begin
         coef = PolynomialCoefficient()
+        # The vapor flux takes the coefficient without a stability correction.
+        neutral_coef = PolynomialCoefficient(stability_function=nothing)
 
         ρu_bcs  = FieldBoundaryConditions(bottom=BulkDrag(coefficient=coef, gustiness=gustiness, surface_temperature=Tˢ))
         ρv_bcs  = FieldBoundaryConditions(bottom=BulkDrag(coefficient=coef, gustiness=gustiness, surface_temperature=Tˢ))
         ρθ_bcs  = FieldBoundaryConditions(bottom=BulkSensibleHeatFlux(coefficient=coef, gustiness=gustiness, surface_temperature=Tˢ))
-        ρqᵛ_bcs = FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=coef, gustiness=gustiness, surface_temperature=Tˢ))
+        ρqᵛ_bcs = FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=neutral_coef, gustiness=gustiness, surface_temperature=Tˢ))
 
         boundary_conditions = (; ρu=ρu_bcs, ρv=ρv_bcs, ρθ=ρθ_bcs, ρqᵛ=ρqᵛ_bcs)
         model = AtmosphereModel(grid; boundary_conditions)
@@ -864,23 +997,6 @@ end
         @test θᵥ_1000hPa ≈ FT(300)
         @test θᵥ_800hPa ≈ FT(300) * FT(0.8)^(-κᵈ)
     end
-
-    @testset "PolynomialCoefficient with no stability correction [$FT]" begin
-        coef = PolynomialCoefficient(stability_function=nothing)
-
-        ρu_bcs  = FieldBoundaryConditions(bottom=BulkDrag(coefficient=coef, gustiness=gustiness, surface_temperature=Tˢ))
-        ρv_bcs  = FieldBoundaryConditions(bottom=BulkDrag(coefficient=coef, gustiness=gustiness, surface_temperature=Tˢ))
-        ρθ_bcs  = FieldBoundaryConditions(bottom=BulkSensibleHeatFlux(coefficient=coef, gustiness=gustiness, surface_temperature=Tˢ))
-        ρqᵛ_bcs = FieldBoundaryConditions(bottom=BulkVaporFlux(coefficient=coef, gustiness=gustiness, surface_temperature=Tˢ))
-
-        boundary_conditions = (; ρu=ρu_bcs, ρv=ρv_bcs, ρθ=ρθ_bcs, ρqᵛ=ρqᵛ_bcs)
-        model = AtmosphereModel(grid; boundary_conditions)
-
-        θ₀_ref = model.dynamics.reference_state.potential_temperature
-        set!(model; θ=θ₀_ref, u=FT(5), qᵗ=FT(0.01))
-        time_step!(model, 1e-6)
-        @test true
-    end
 end
 
 #####
@@ -896,39 +1012,11 @@ end
     θ₀ = FT(290)
     qᵗ₀ = FT(0.01)
 
-    @testset "Automatic ρE → ρθ conversion [$FT]" begin
-        𝒬 = FT(100)  # W/m²
-
-        # Test bottom, top, and both together
-        for bcs_config in [
-            FieldBoundaryConditions(bottom=FluxBoundaryCondition(𝒬)),
-            FieldBoundaryConditions(top=FluxBoundaryCondition(-𝒬)),
-            FieldBoundaryConditions(bottom=FluxBoundaryCondition(𝒬), top=FluxBoundaryCondition(-𝒬))
-        ]
-            model = AtmosphereModel(grid; boundary_conditions=(ρE=bcs_config,))
-            set!(model; θ=θ₀, qᵗ=qᵗ₀)
-        time_step!(model, FT(1e-6))
-        @test true
-    end
-    end
-
-    @testset "Manual EnergyFluxBoundaryCondition on ρθ [$FT]" begin
-        𝒬 = FT(100)
-
-        # Test bottom and top
-        for bc_config in [
-            FieldBoundaryConditions(bottom=EnergyFluxBoundaryCondition(𝒬)),
-            FieldBoundaryConditions(top=EnergyFluxBoundaryCondition(-𝒬))
-        ]
-            model = AtmosphereModel(grid; boundary_conditions=(; ρθ=bc_config))
-            set!(model; θ=θ₀, qᵗ=qᵗ₀)
-        time_step!(model, FT(1e-6))
-        @test true
-        end
-    end
+    # ρE fluxes become the same `EnergyFluxBoundaryCondition` a caller can put on ρθ directly; each
+    # face's conversion is checked in "Energy flux converts at each face's own cell", and a time
+    # step through it in "getbc coverage for all boundary faces".
 
     @testset "Energy to θ flux conversion is correct [$FT]" begin
-        grid_1 = RectilinearGrid(default_arch; size=(1, 1, 4), x=(0, 100), y=(0, 100), z=(0, 100))
         𝒬 = FT(1000)
 
         # Two base pressures discriminate the conversions: 𝒬 / cᵖᵐ is identical for both, while
@@ -936,9 +1024,9 @@ end
         fluxes = FT[]
         for p₀ in (FT(101325), FT(70000))
             constants = ThermodynamicConstants(FT)
-            reference_state = ReferenceState(grid_1, constants; base_pressure=p₀, standard_pressure=FT(1e5))
+            reference_state = ReferenceState(grid, constants; base_pressure=p₀, standard_pressure=FT(1e5))
             ρE_bcs = FieldBoundaryConditions(bottom=FluxBoundaryCondition(𝒬))
-            model = AtmosphereModel(grid_1; dynamics=AnelasticDynamics(reference_state),
+            model = AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state),
                                     boundary_conditions=(; ρE=ρE_bcs))
 
             θ₀_ref = model.dynamics.reference_state.potential_temperature
@@ -969,12 +1057,11 @@ end
     end
 
     @testset "Error when specifying both ρθ and ρE boundary conditions [$FT]" begin
-        grid_1 = RectilinearGrid(default_arch; size=(1, 1, 4), x=(0, 100), y=(0, 100), z=(0, 100))
 
         ρθ_bcs = FieldBoundaryConditions(bottom=FluxBoundaryCondition(FT(100)))
         ρE_bcs = FieldBoundaryConditions(bottom=FluxBoundaryCondition(FT(200)))
 
-        @test_throws ArgumentError AtmosphereModel(grid_1; boundary_conditions=(ρθ=ρθ_bcs, ρE=ρE_bcs))
+        @test_throws ArgumentError AtmosphereModel(grid; boundary_conditions=(ρθ=ρθ_bcs, ρE=ρE_bcs))
 
         # On different sides they are two halves of one specification: a lateral Dirichlet value of
         # the prognostic variable together with a surface energy flux
@@ -1027,27 +1114,6 @@ end
     𝒬 = FT(100)
         θ₀ = FT(290)
         qᵗ₀ = FT(0.01)
-
-    # Test all lateral boundaries at once (more efficient than individual tests)
-    @testset "Multiple lateral boundaries [$FT]" begin
-        ρE_bcs = FieldBoundaryConditions(west=FluxBoundaryCondition(𝒬),
-                                         east=FluxBoundaryCondition(-𝒬),
-                                         south=FluxBoundaryCondition(𝒬/2),
-                                         north=FluxBoundaryCondition(-𝒬/2))
-        model = AtmosphereModel(grid; boundary_conditions=(ρE=ρE_bcs,))
-        set!(model; θ=θ₀, qᵗ=qᵗ₀)
-        time_step!(model, FT(1e-6))
-        @test true
-    end
-
-    @testset "Manual EnergyFluxBoundaryCondition on lateral boundaries [$FT]" begin
-        # Test one representative lateral boundary
-        ρθ_bcs = FieldBoundaryConditions(west=EnergyFluxBoundaryCondition(FT(200)))
-        model = AtmosphereModel(grid; boundary_conditions=(ρθ=ρθ_bcs,))
-        set!(model; θ=θ₀, qᵗ=qᵗ₀)
-        time_step!(model, FT(1e-6))
-        @test true
-    end
 
     @testset "static_energy_density works for lateral EnergyFluxBC [$FT]" begin
         𝒬_west = 200
@@ -1149,7 +1215,7 @@ end
 @testset "getbc coverage for all boundary faces [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
 
-    grid = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 100), y=(0, 100), z=(0, 100),
+    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 100),
                            topology=(Bounded, Bounded, Bounded))
 
     𝒬 = FT(1000)
@@ -1248,7 +1314,7 @@ end
 
     # An enthalpy flux changes h at -(1/ρ) ∇⋅𝒬ᵀ, so ρθ = ρᵈ θ gains (ρᵈ / ρ) 𝒬ᵀ / (ĉᵖ Π), the same
     # ρᵈ / ρ the interior ρE forcing and radiative heating take. qᵛ = 0.2 makes ρᵈ / ρ = 0.8 visible.
-    grid = RectilinearGrid(default_arch; size=(2, 2, 4), x=(0, 100), y=(0, 100), z=(0, 1000),
+    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 1000),
                            topology=(Periodic, Periodic, Bounded))
 
     𝒬ᵀ = FT(1000)
@@ -1300,7 +1366,7 @@ end
     Oceananigans.defaults.FloatType = FT
     using Oceananigans.Models: BoundaryConditionOperation
 
-    grid = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 100), y=(0, 100), z=(0, 100),
+    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 100),
                            topology=(Bounded, Bounded, Bounded))
 
     Jᶿ = FT(0.5)

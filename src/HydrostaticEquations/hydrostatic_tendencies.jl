@@ -73,7 +73,7 @@ end
 @inline function vertical_potential_temperature_flux(i, j, k, grid, advection::AbstractUpwindBiasedAdvectionScheme,
                                                      ρw, θ, Π, Πᶠ)
     Azρw = Az_qᶜᶜᶠ(i, j, k, grid, ρw)
-    θᶠ = _biased_interpolate_zᵃᵃᶠ(i, j, k, grid, advection, bias(Azρw), θ)
+    θᶠ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, bias(Azρw), θ)
     return Azρw * θᶠ
 end
 

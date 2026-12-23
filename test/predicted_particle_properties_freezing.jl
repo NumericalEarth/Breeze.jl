@@ -341,7 +341,7 @@ using Oceananigans.Fields: interior
         @test N32r isa Float32
     end
 
-    @testset "Homogeneous freezing respects the ice number cap [$FT]" for FT in (Float32, Float64)
+    @testset "Homogeneous freezing respects the ice number cap [$FT]" for FT in test_float_types()
         # Cold, ice-free air slightly supersaturated over liquid: cloud activates and
         # freezes homogeneously in the same evaluation, carrying the prescribed droplet
         # number, which is far above `maximum_ice_number_density`. Ice must receive no
@@ -394,7 +394,7 @@ using Oceananigans.Fields: interior
         end
     end
 
-    @testset "Rain immersion freezing cannot freeze more drops than exist [$FT]" for FT in (Float32, Float64)
+    @testset "Rain immersion freezing cannot freeze more drops than exist [$FT]" for FT in test_float_types()
         # Cold, wet ice sheds rain mass onto a sparse rain population. The shed mass keeps
         # the rain mass budget open, and the per-drop immersion-freezing rate is uncapped,
         # so without a number limit the frozen number exceeds the drops present and the
