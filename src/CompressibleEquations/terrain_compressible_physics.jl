@@ -33,7 +33,7 @@ using Oceananigans.Grids: halo_size, inflate_halo_size
 
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
                                               SlopeInsideInterpolation,
-                                              TerrainFollowingGrid, ∂z∂x, ∂z∂y
+                                              TerrainFollowingGrid, ∂z∂x, ∂z∂y, ℑzEᵃᵃᶜ
 using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!,
                              newton_hydrostatic_pressure, moist_reference_constants,
                              moist_hydrostatic_pressure, VaporEquivalentExponent
@@ -248,14 +248,14 @@ end
 # TODO: move to Oceananigans with the topology-aware operators of `acoustic_substepping.jl`.
 @inline function ∂xTᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
     ∂x_at_r = δxTᶠᵃᵃ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_f = ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, ∂zTᶜᶜᶠ, f, args...)
+    ∂z_f = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, ∂zTᶜᶜᶠ, f, args...)
     ∂x_z = ∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_f
 end
 
 @inline function ∂yTᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
     ∂y_at_r = δyTᵃᶠᵃ(i, j, k, grid, f, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_f = ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, ∂zTᶜᶜᶠ, f, args...)
+    ∂z_f = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, ∂zTᶜᶜᶠ, f, args...)
     ∂y_z = ∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_f
 end
@@ -425,9 +425,7 @@ end
                                                         ρθ′, Cᴸ)
     ∂x_p′ = δxTᶠᵃᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) *
             Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ,
-                       slope_x_times_∂z_linearized_pressure,
-                       ρθ′, Cᴸ)
+    correction = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, slope_x_times_∂z_linearized_pressure, ρθ′, Cᴸ)
     return ∂x_p′ - correction
 end
 
@@ -436,9 +434,7 @@ end
                                                         ρθ′, Cᴸ)
     ∂y_p′ = δyTᵃᶠᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) *
             Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ,
-                       slope_y_times_∂z_linearized_pressure,
-                       ρθ′, Cᴸ)
+    correction = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, slope_y_times_∂z_linearized_pressure, ρθ′, Cᴸ)
     return ∂y_p′ - correction
 end
 
@@ -724,13 +720,13 @@ end
 
 @inline function terrain_x_gradient(i, j, k, grid, ::SlopeInsideInterpolation, args...)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z, args...)
+    correction = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z, args...)
     return ∂x_at_r - correction
 end
 
 @inline function terrain_y_gradient(i, j, k, grid, ::SlopeInsideInterpolation, args...)
     ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_times_∂z, args...)
+    correction = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_times_∂z, args...)
     return ∂y_at_r - correction
 end
 

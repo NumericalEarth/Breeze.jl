@@ -12,12 +12,13 @@ using Breeze.CompressibleEquations: predict_stress!, prepare_acoustic_cache!, re
 using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′, dry_mass_weightedᶠᶜᶜ, dry_mass_weightedᶜᶠᶜ,
                                     terrain_x_linearized_pressure_gradient, terrain_y_linearized_pressure_gradient,
                                     ∂xTᶠᶜᶜ, ∂yTᶜᶠᶜ, ∂zTᶜᶜᶠ, ℑzTᵃᵃᶠ, ℑxTᶜᵃᵃ, ℑyTᵃᶜᵃ
+using Breeze.TerrainFollowingDiscretization: ℑzEᵃᵃᶜ
 using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: xnode, znode
 using Oceananigans.Operators: ∂zᶜᶜᶠ, ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ,
-                              ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
+                              ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶠ
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.TimeSteppers: update_state!, compute_flux_bc_tendencies!, maybe_prepare_first_time_step!
 using Breeze.TimeSteppers: implicit_substep!, implicit_center_requests,
@@ -634,8 +635,8 @@ const six_substeps_cfl = 0.005
         # The old slope-inside correction, written with the halo-reading operators.
         slope_x_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_x_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
         slope_y_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_y_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
-        inside_x(i, j, k) = δxᶠᶜᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) - ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_∂z, ρθ′, Cᴸ)
-        inside_y(i, j, k) = δyᶜᶠᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid) - ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_∂z, ρθ′, Cᴸ)
+        inside_x(i, j, k) = δxᶠᶜᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) - ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_∂z, ρθ′, Cᴸ)
+        inside_y(i, j, k) = δyᶜᶠᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid) - ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_∂z, ρθ′, Cᴸ)
 
         # Both pressure-gradient stencils, and the divergence-damping gradients, at every x-face
         # of the domain including the walls, and every level.

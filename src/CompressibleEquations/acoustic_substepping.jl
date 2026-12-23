@@ -40,7 +40,7 @@ using Oceananigans.TurbulenceClosures: vertically_implicit_closures, VerticallyI
 using Oceananigans.Operators: Operators
 using Oceananigans.Operators:
     ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, ∂zᶜᶜᶠ,
-    ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, ℑzᵃᵃᶜ,
+    ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
     δxᶠᵃᵃ, δyᵃᶠᵃ, δzᵃᵃᶠ, δxᶜᵃᵃ, δyᵃᶜᵃ,
     Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ,
     Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ,
@@ -2296,9 +2296,13 @@ end
 
 # The substeps run under `ReactantCore.@trace`: a plain loop on ordinary arrays, a single traced
 # `while` loop under Reactant, so the compiled program holds one copy of the substep body rather
-# than `Nτ`. Reverse-mode differentiation of that loop caches a minimal cut of its values (`mincut`).
+# than `Nτ`. Reverse-mode differentiation of that loop stores its state at two binomial checkpoints
+# and recomputes the substeps between them, caching a minimal cut of their values (`mincut`).
+# Checkpointing also lets `Nτ` be traced, as it is in Reactant's traced loop over the RK3 stages:
+# without it, reverse mode caches every substep, which needs a static trip count ("must be
+# statically shaped tensor").
 function acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
-    @trace mincut=true track_numbers=false for n in 1:Nτ
+    @trace mincut=true checkpointing=Binomial(2) track_numbers=false for n in 1:Nτ
         acoustic_substep!(model, substepper, stage, advection, n)
     end
     finish_horizontal_momentum_perturbations!(model, substepper, stage)

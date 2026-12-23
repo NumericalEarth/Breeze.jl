@@ -395,6 +395,13 @@ water and ``\dot{q}^{r}_\text{rime}`` the riming of rain. The microphysical sour
 term assembled from those rates for a prognostic field ``ρX`` is ``G_{ρX}``,
 matching the appendix use of ``G`` for a tendency.
 
+In code the species superscript follows the letter and an underscore introduces the
+process, so ``\dot{q}^{r}_\text{rime}`` is `q̇ʳ_rime` and ``\dot{q}_\text{shed}`` is
+`q̇_shed`. The two melting rates ``\dot{q}_{\text{mlt},p}`` and ``\dot{q}_{\text{mlt},f}``
+are `q̇_mltᵖ` and `q̇_mltᶠ`. In the sink budgets, ``\tilde{q}^x`` (`q̃ˣ`) is what is
+available of species ``x`` over ``τ_\text{sink}``, ``\dot{q}^x_\text{net}`` (`q̇ˣ_net`)
+is the net rate of its transfers, and ``φ`` is the factor that limits them.
+
 ### Prognostic State
 
 The default configuration carries eight densities; the optional groups bring the
