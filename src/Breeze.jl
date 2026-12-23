@@ -262,7 +262,7 @@ export
     closure_parameters, with_parameters,
     per_column_closure, set_per_column_coefficients!, PerColumnCoefficient,
     DoubleGaussian, CondensateFluxFraction, MeanLiquidStratification, ReturnToIsotropyTimeScale,
-    SchemeCondensate, CloudLiquidCondensate,
+    SchemeCondensate, CloudCondensate,
     LagrangianParticles, ParticleBoundaryConditions, ReflectingBoundary, AbsorbingBoundary,
     conjure_time_step_wizard!,
     time_step!, Simulation, run!, Callback, add_callback!, iteration,

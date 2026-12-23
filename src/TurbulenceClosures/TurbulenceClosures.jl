@@ -25,7 +25,7 @@ export TKEBasedTurbulenceClosure,
        closure_parameters, with_parameters,
        per_column_closure, set_per_column_coefficients!, PerColumnCoefficient,
        DoubleGaussian, CondensateFluxFraction, MeanLiquidStratification,
-       SchemeCondensate, CloudLiquidCondensate,
+       SchemeCondensate, CloudCondensate,
        ReturnToIsotropyTimeScale
 
 using Adapt: Adapt, adapt

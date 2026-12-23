@@ -14,17 +14,16 @@ struct SchemeCondensate end
 """
 $(TYPEDEF)
 
-The condensate of the water the subgrid distribution distributes is the cloud liquid of every microphysics scheme,
-prognostic or diagnosed by saturation adjustment, so that a scheme's choice of prognostic variables does not change
-the closure. The distributed water is vapor and cloud liquid; rain, cloud ice and snow are held. The water condenses
-over the saturation surface of the scheme, on which saturation adjustment puts the state: between the freezing and the
-homogeneous nucleation temperature that of mixed-phase adjustment is not the surface over liquid. It is the same as [`SchemeCondensate`](@ref) for a scheme with a prognostic cloud liquid.
+The condensate of the water the subgrid distribution distributes is the cloud that condenses and evaporates with the
+vapor: the prognostic cloud liquid where there is one, as with [`SchemeCondensate`](@ref), and otherwise the cloud liquid
+and cloud ice that saturation adjustment keeps in equilibrium with the vapor. The distributed water is then the
+equilibrium moisture. Rain and snow, which do not take part in the adjustment, are held.
 """
-struct CloudLiquidCondensate end
+struct CloudCondensate end
 
 Base.summary(::SchemeCondensate) = "SchemeCondensate()"
-Base.summary(::CloudLiquidCondensate) = "CloudLiquidCondensate()"
-convert_eltype(::Type, condensate::Union{SchemeCondensate, CloudLiquidCondensate}) = condensate
+Base.summary(::CloudCondensate) = "CloudCondensate()"
+convert_eltype(::Type, condensate::Union{SchemeCondensate, CloudCondensate}) = condensate
 
 # The cloud liquid and cloud ice that saturation adjustment diagnoses from the equilibrium moisture, as mass fractions.
 # The moisture density of such a scheme contains both.
@@ -39,9 +38,9 @@ Adapt.adapt_structure(to, c::DiagnosedCloud) = DiagnosedCloud(adapt(to, c.liquid
 @inline cloud_liquid_density(microphysical_fields) =
     hasproperty(microphysical_fields, :ρqᶜˡ) ? microphysical_fields.ρqᶜˡ : nothing
 
-# The cloud liquid of a scheme: its prognostic density, the diagnosed cloud, or `nothing` without condensate. A
-# scheme that names no cloud liquid apart from its liquid has no rain.
-function scheme_cloud_liquid(microphysical_fields)
+# The cloud of a scheme: its prognostic cloud liquid density, the diagnosed cloud, or `nothing` without condensate. A
+# scheme that names no cloud liquid apart from its liquid has no precipitation.
+function scheme_cloud_condensate(microphysical_fields)
     ρqᶜˡ = cloud_liquid_density(microphysical_fields)
     isnothing(ρqᶜˡ) || return ρqᶜˡ
     property(name) = hasproperty(microphysical_fields, name) ? getproperty(microphysical_fields, name) : nothing
@@ -50,13 +49,8 @@ function scheme_cloud_liquid(microphysical_fields)
     return nothing
 end
 
-distributed_cloud_liquid(::SchemeCondensate, microphysical_fields) = cloud_liquid_density(microphysical_fields)
-distributed_cloud_liquid(::CloudLiquidCondensate, microphysical_fields) = scheme_cloud_liquid(microphysical_fields)
-
-# The liquid fraction of the distributed condensate, which weighs its buoyancy derivative: the diagnosed cloud liquid is
-# liquid also where the scheme adjusts to a mixed-phase surface
-@inline distributed_liquid_fraction(cloud_liquid, equilibrium, T) = first(condensate_liquid_fraction(equilibrium, T))
-@inline distributed_liquid_fraction(::DiagnosedCloud, equilibrium, T) = one(T)
+distributed_condensate_density(::SchemeCondensate, microphysical_fields) = cloud_liquid_density(microphysical_fields)
+distributed_condensate_density(::CloudCondensate, microphysical_fields) = scheme_cloud_condensate(microphysical_fields)
 
 # The choice of the closure with a subgrid distribution, among the closures of a model
 distributed_condensate_choice(closure) = SchemeCondensate()
@@ -67,16 +61,20 @@ function distributed_condensate_choice(closure, others...)
     return choice isa SchemeCondensate ? distributed_condensate_choice(others...) : choice
 end
 
+# The liquid and the ice of a cloud condensate, as mass fractions. A prognostic density is that of cloud liquid.
 @inline specific_cloud_liquid(ρqᶜˡ, i, j, k, ρ) = @inbounds ρqᶜˡ[i, j, k] / ρ
 @inline specific_cloud_liquid(cloud::DiagnosedCloud, i, j, k, ρ) = @inbounds cloud.liquid[i, j, k]
 @inline specific_cloud_liquid(::Nothing, i, j, k, ρ) = zero(ρ)
 
-@inline specific_cloud_ice(::Nothing, i, j, k) = 0
-@inline specific_cloud_ice(qᶜⁱ, i, j, k) = @inbounds qᶜⁱ[i, j, k]
+@inline specific_cloud_ice(ρqᶜˡ, i, j, k, ρ) = zero(ρ)
+@inline specific_cloud_ice(cloud::DiagnosedCloud, i, j, k, ρ) = @inbounds cloud.ice[i, j, k]
+@inline specific_cloud_ice(cloud::DiagnosedCloud{<:Any, Nothing}, i, j, k, ρ) = zero(ρ)
 
-# The increase of the cloud liquid mass fraction across face k, whatever the distribution distributes
-@inline function cloud_liquid_incrementᶜᶜᶠ(i, j, k, grid, s)
+@inline specific_cloud_condensate(cloud, i, j, k, ρ) = specific_cloud_liquid(cloud, i, j, k, ρ) + specific_cloud_ice(cloud, i, j, k, ρ)
+
+# The increase of the cloud condensate mass fraction across face k, whatever the distribution distributes
+@inline function cloud_condensate_incrementᶜᶜᶠ(i, j, k, grid, s)
     ρ⁺ = @inbounds s.ρ[i, j, k]
     ρ⁻ = @inbounds s.ρ[i, j, k-1]
-    return specific_cloud_liquid(s.cloud_liquid, i, j, k, ρ⁺) - specific_cloud_liquid(s.cloud_liquid, i, j, k-1, ρ⁻)
+    return specific_cloud_condensate(s.cloud_condensate, i, j, k, ρ⁺) - specific_cloud_condensate(s.cloud_condensate, i, j, k-1, ρ⁻)
 end
