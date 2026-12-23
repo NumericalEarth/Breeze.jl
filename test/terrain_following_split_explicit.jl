@@ -706,5 +706,42 @@ const six_substeps_cfl = 0.005
         end
     end
 
+    # A resting, stratified atmosphere over a steep ridge with a pressure reference that carries only
+    # half of the stratification, so p′ and ρ′ are nonzero. Before the slope term of the pressure
+    # gradient took the weight of ρ′ at cell centres (and extrapolated the hydrostatic residual at the
+    # lowest and highest cells), spurious winds reached about 1 m/s within 30 minutes.
+    @testset "Resting stratified atmosphere over a ridge with a mismatched reference" begin
+        g = 9.80665
+        θ₀, N² = 300, 1e-4
+        θ_initial(z) = θ₀ * exp(N² * z / g)
+        θ_mismatched(z) = θ₀ * exp(N² * z / 2g)
+        Nx, Nz = 50, 20
+        L, H = 50e3, 20e3
+
+        z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, H, length=Nz+1));
+                                                         formulation = TwoLevelDecay(large_scale_height = H / 2,
+                                                                                     small_scale_height = H / 8))
+        grid = RectilinearGrid(default_arch; size = (Nx, Nz), halo = (5, 5),
+                               x = (-L/2, L/2), z = z_faces,
+                               topology = (Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 1500 * exp(-(x / 2500)^2))
+
+        function ridge_dynamics(θ_reference)
+            time_discretization = SplitExplicitTimeDiscretization(acoustic_cfl = 0.5,
+                                                                  sponge = UpperSponge(damping_rate = 0.1, depth = H / 4))
+            return CompressibleDynamics(time_discretization; base_pressure = 1e5,
+                                        reference_potential_temperature = θ_reference)
+        end
+
+        balanced = AtmosphereModel(grid; dynamics = ridge_dynamics(θ_initial), advection = WENO(order=5))
+        model = AtmosphereModel(grid; dynamics = ridge_dynamics(θ_mismatched), advection = WENO(order=5))
+        set!(model; ρ = balanced.dynamics.reference_state.density, θ = (x, z) -> θ_initial(z),
+             enforce_mass_conservation = false)
+
+        simulation = Simulation(model; Δt = 10, stop_time = 1800, verbose = false)
+        run!(simulation)
+
+        @test maximum(abs, interior(model.velocities.u)) < 0.1
+    end
 end
 end
