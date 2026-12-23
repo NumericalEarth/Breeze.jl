@@ -35,7 +35,7 @@ end
 
 # Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
 # slower to compile.
-Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+const compile_options = Reactant.CompileOptions(; raise=true, sync=true, unroll_threshold=2)
 
 function compare_interior(name, ψ₁, ψ₂; rtol, atol)
     a₁ = Array(interior(ψ₁))
@@ -111,7 +111,7 @@ end
         run!(vsimulation)
 
         rsimulation = Simulation(rmodel; Δt, stop_iteration, verbose=false)
-        r_run! = Reactant.@compile raise=true sync=true run!(rsimulation)
+        r_run! = Reactant.@compile compile_options=compile_options run!(rsimulation)
         r_run!(rsimulation)
 
         @test iteration(rsimulation) == stop_iteration
