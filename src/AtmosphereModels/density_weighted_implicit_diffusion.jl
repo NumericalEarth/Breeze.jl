@@ -484,21 +484,34 @@ end
 
 # The rate Lϕ of the vertically implicit closures at the predicted state, and the predicted value.
 @inline function predicted_closure_tendency(i, j, k, grid, state, closure, K, id, clock, fields)
-    ℓx, ℓy, ℓz = state.loc
     ψ = predicted_specific_value(i, j, k, grid, state)
-    ψ⁺ = value_above(i, j, k, grid, state, ℓz)
+    ψ⁺ = value_above(i, j, k, grid, state, state.loc[3])
     ψ⁻ = predicted_specific_value(i, j, max(k-1, 1), grid, state)
+    return closure_tendency(i, j, k, grid, ψ⁻, ψ, ψ⁺, state, closure, K, id, clock, fields), ψ
+end
+
+# The rate Lϕ of the vertically implicit closures at the values ψ⁻, ψ, ψ⁺ of levels k - 1, k, k + 1.
+@inline function closure_tendency(i, j, k, grid, ψ⁻, ψ, ψ⁺, state, closure, K, id, clock, fields)
+    ℓx, ℓy, ℓz = state.loc
     du = _ivd_upper_diagonal(i, j, k,   grid, closure, K, id, ℓx, ℓy, ℓz, one(grid), clock, fields)
     dl = _ivd_lower_diagonal(i, j, k-1, grid, closure, K, id, ℓx, ℓy, ℓz, one(grid), clock, fields)
     lin = _implicit_linear_coefficient(i, j, k, grid, closure, K, id, ℓx, ℓy, ℓz, state.Δt, clock, fields)
     ρ⁺, ρ⁻ = flux_densities(i, j, k, grid, ℓx, ℓy, ℓz, state.ρ)
     ρ = staggered_density(i, j, k, grid, ℓx, ℓy, ℓz, state.ρ)
-    return du * ρ⁺ * (ψ - ψ⁺) + dl * ρ⁻ * (ψ - ψ⁻) + lin * ρ * ψ, ψ
+    return du * ρ⁺ * (ψ - ψ⁺) + dl * ρ⁻ * (ψ - ψ⁻) + lin * ρ * ψ
 end
 
-@kernel function _column_tendency_source!(D, grid, state, closure, K, id, clock, fields, flux, boundary)
+# Three levels need each predicted value, and its withheld advection is the costly part of the source, so
+# the values are stored once, in `ψ★`, before `_column_tendency_source!` reads them. For fields on z-centers.
+@kernel function _store_predicted_values!(ψ★, grid, state)
     i, j, k = @index(Global, NTuple)
-    Lϕ, ψ = predicted_closure_tendency(i, j, k, grid, state, closure, K, id, clock, fields)
+    @inbounds ψ★[i, j, k] = predicted_specific_value(i, j, k, grid, state)
+end
+
+@kernel function _column_tendency_source!(D, ψ★, grid, state, closure, K, id, clock, fields, flux, boundary)
+    i, j, k = @index(Global, NTuple)
+    @inbounds ψ⁻, ψ, ψ⁺ = ψ★[i, j, max(k-1, 1)], ψ★[i, j, k], ψ★[i, j, min(k+1, grid.Nz)]
+    Lϕ = closure_tendency(i, j, k, grid, ψ⁻, ψ, ψ⁺, state, closure, K, id, clock, fields)
     bottom = predicted_wall_tendency(i, j, k, 1,       ψ, flux.bottom_explicit, flux.bottom_damping)
     top    = predicted_wall_tendency(i, j, k, grid.Nz, ψ, flux.top_explicit,    flux.top_damping)
     d = density_wall_diagonal(i, j, k, grid, state.loc, clock, fields, boundary)

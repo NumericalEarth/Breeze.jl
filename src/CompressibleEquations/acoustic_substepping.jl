@@ -1570,12 +1570,14 @@ function predict_column_tendency!(D, model, name, id, U⁰, Gϕ, Gρᵈ, ρ, wat
                                           model.clock, model_fields, Δt, scheme, nothing, ρ)
     closure, K = args[1], args[2]
     passes = AtmosphereModels.saturation_passes(flux)
+    ψ★ = model.timestepper.implicit_solver.t # scratch of the solve, free until it starts
     for pass in 0:passes
         if passes > 0
             AtmosphereModels.update_vapor_exchange!(grid, flux, pass == 0 ? nothing : D, ρ, state)
         end
+        launch!(architecture(grid), grid, :xyz, AtmosphereModels._store_predicted_values!, ψ★, grid, state)
         launch!(architecture(grid), grid, :xyz, AtmosphereModels._column_tendency_source!,
-                D, grid, state, closure, K, id, model.clock, model_fields, flux, boundary)
+                D, ψ★, grid, state, closure, K, id, model.clock, model_fields, flux, boundary)
         solve!(D, model.timestepper.implicit_solver, D, args...)
     end
     return D
