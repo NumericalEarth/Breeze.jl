@@ -169,7 +169,7 @@ function benchmark_time_stepping(model;
             if verbose
                 @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
-            xla_debug_options = kernels == "kernelad" ? while_command_buffer_options() : (;)
+            xla_debug_options = while_command_buffer_options()
             compiled_grad!, compile_timings = timed_reactant_compile() do
                 Reactant.@compile compile_options=reactant_compile_options(; raise, optimize, xla_debug_options) grad_loss!(
                     model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)

@@ -76,8 +76,8 @@ CI's kernel AD job uses the libReactantExtra of that PR's latest "Build
 Reactant_jll" run, set as Reactant_jll's `libReactantExtra_path` preference;
 locally, point that preference at a build of your own. It is CUDA only. A kernel AD result's name ends in `_kernelad`
 (`..._reactant_AD_binomial_4_kernelad`); `--kernels "raise, kernelad"`
-compiles and times both. With `--ad`, `kernelad` also lets XLA record while loops
-into command buffers (CUDA graphs), on top of its default command types.
+compiles and times both. With `--ad`, every `--kernels` mode lets XLA record while
+loops into command buffers (CUDA graphs), on top of its default command types.
 
 Use `--simplified` (the geostrophic forcing and surface drag BCs do not
 materialize on `ReactantState`) and `compressible_explicit` dynamics (the
