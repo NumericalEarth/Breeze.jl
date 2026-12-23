@@ -46,10 +46,11 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Solve the longwave and shortwave fluxes of the `batch_size = (Nx, rows)` columns of the batch of
-`state`, whose layer state the layer pass has stored in `rtm`'s workspace: per column, stream the g points of the no-scattering longwave solver and of the two-stream
-shortwave solver through the column's layer optics, accumulating the fluxes into the four flux
-fields of `rtm`. At night the shortwave irradiance `S₀ max(μ₀, 0)` is zero and the shortwave
-fluxes vanish without a branch.
+`state`, whose layer state the layer pass has stored in `rtm`'s workspace: per column, stream the
+g points of the no-scattering longwave solver and of the two-stream shortwave solver through the
+column's layer optics, accumulating the fluxes into the four flux fields of `rtm` and the direct
+beam at the surface into its own. At night the shortwave irradiance `S₀ max(μ₀, 0)` is zero and the
+shortwave fluxes vanish without a branch.
 """
 function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
     grid = state.grid
@@ -60,6 +61,7 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
     launch!(architecture(grid), grid, batch_size, _column_radiative_fluxes!,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
+            rtm.surface_direct_downwelling_shortwave_flux,
             rtm.atmospheric_state, state, longwave.gas_model, longwave.cloud, shortwave.cloud,
             longwave.mole_fractions, shortwave.solar_constant,
             surface.surface_temperature, surface.surface_emissivity,
@@ -102,7 +104,7 @@ end
 end
 
 @kernel function _column_radiative_fluxes!(upwelling_longwave, downwelling_longwave,
-                                           upwelling_shortwave, downwelling_shortwave,
+                                           upwelling_shortwave, downwelling_shortwave, surface_direct_shortwave,
                                            workspace, state, gas_model, longwave_cloud, shortwave_cloud,
                                            mole_fractions, solar_constant,
                                            surface_temperature, surface_emissivity,
@@ -134,10 +136,24 @@ end
     ℐ_sw_dn = FaceFluxColumn(downwelling_shortwave, i, j, Nₑ, N, -one(FT))
     shortwave = LayerOptics(Shortwave(), gas_model, workspace, mole_fractions, shortwave_cloud, liquid_radius, ice_radius, c)
 
-    streaming_shortwave_fluxes!(ℐ_sw_up, ℐ_sw_dn,
-                                shortwave, μ₀, solar_constant_at(solar_constant, i, j) * max(μ₀, 0), α_direct, α_diffuse,
-                                gas_model.shortwave_weights, length(gas_model.shortwave_weights), N,
-                                shortwave_scratch(c, workspace))
+    ℐ₀ = solar_constant_at(solar_constant, i, j) * max(μ₀, 0)
+    weights = gas_model.shortwave_weights
+    scratch = shortwave_scratch(c, workspace)
+
+    for k in 1:N+1
+        ℐ_sw_up[k] = zero(FT)
+        ℐ_sw_dn[k] = zero(FT)
+    end
+
+    # `scratch` holds the direct beam of one g point at a time, at normal incidence
+    direct_beam = zero(FT)
+    @inbounds for g in 1:length(weights)
+        add_shortwave_gpoint_fluxes!(ℐ_sw_up, ℐ_sw_dn, shortwave, g, weights[g], μ₀, ℐ₀, α_direct, α_diffuse, N, scratch)
+        direct_beam += weights[g] * scratch.direct_flux[N]
+    end
+
+    # The solver's lower bound on `μ₀`
+    @inbounds surface_direct_shortwave[i, j, 1] = - max(μ₀, sqrt(eps(FT))) * direct_beam
 end
 
 @kernel function _column_perturbed_surface_longwave_fluxes!(upwelling_longwave, downwelling_longwave,

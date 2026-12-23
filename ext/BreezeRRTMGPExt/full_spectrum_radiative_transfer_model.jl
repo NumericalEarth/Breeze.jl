@@ -7,7 +7,7 @@
 # output fields and the radiation update) is built here once.
 
 using Oceananigans.Utils: launch!
-using Oceananigans.Grids: AbstractGrid, Flat
+using Oceananigans.Grids: AbstractGrid, Center, Flat
 
 using Breeze.AtmosphereModels: AtmosphereModels,
                                BackgroundAtmosphere, materialize_background_atmosphere,
@@ -143,6 +143,7 @@ function full_spectrum_radiative_transfer_model(grid, radiation_method, constant
     downwelling_longwave_flux = ZFaceField(grid)
     upwelling_shortwave_flux = ZFaceField(grid)
     downwelling_shortwave_flux = ZFaceField(grid)
+    surface_direct_downwelling_shortwave_flux = Field{Center, Center, Nothing}(grid)
     flux_divergence = CenterField(grid)
 
     update_rrtmgp_surface_boundary_conditions!(solver, surface_radiation, grid)
@@ -158,6 +159,7 @@ function full_spectrum_radiative_transfer_model(grid, radiation_method, constant
                                   downwelling_longwave_flux,
                                   upwelling_shortwave_flux,
                                   downwelling_shortwave_flux,
+                                  surface_direct_downwelling_shortwave_flux,
                                   flux_divergence,
                                   liquid_effective_radius,
                                   ice_effective_radius,

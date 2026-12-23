@@ -42,6 +42,8 @@ struct ApproximateRadiationUpdates{F, C, D}
     solved_upwelling_shortwave_flux :: F
     "Downwelling shortwave flux of the last solve, at `μ̄₀`"
     solved_downwelling_shortwave_flux :: F
+    "Per-column direct downwelling shortwave flux at the surface of the last solve, at `μ̄₀`"
+    solved_surface_direct_downwelling_shortwave_flux :: C
     "Per-column solar cosine `μ̄₀` of the last solve"
     solved_cos_zenith :: C
     "Per-column current solar cosine `μ₀`"
@@ -77,7 +79,7 @@ function approximate_radiation_updates(arch, grid, schedule, solar_position)
     duration = sunlit_duration_workspace(solar_position, column_array)
     return ApproximateRadiationUpdates(ZFaceField(grid), ZFaceField(grid),
                                        ZFaceField(grid), ZFaceField(grid),
-                                       ZFaceField(grid), ZFaceField(grid),
+                                       ZFaceField(grid), ZFaceField(grid), column_array(),
                                        column_array(), cos_zenith, duration, column_array())
 end
 
@@ -271,9 +273,10 @@ function complete_radiation_solve!(updates::ApproximateRadiationUpdates, rtm, mo
             updates.upwelling_longwave_response, updates.downwelling_longwave_response,
             updates.solved_upwelling_longwave_flux, updates.solved_downwelling_longwave_flux,
             updates.solved_upwelling_shortwave_flux, updates.solved_downwelling_shortwave_flux,
-            updates.surface_temperature,
+            updates.solved_surface_direct_downwelling_shortwave_flux, updates.surface_temperature,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
+            rtm.surface_direct_downwelling_shortwave_flux,
             T₀, surface_temperature_bounds(rtm), solves_longwave_response(rtm), grid)
 
     apply_radiation_updates!(rtm, model)
@@ -282,8 +285,9 @@ function complete_radiation_solve!(updates::ApproximateRadiationUpdates, rtm, mo
 end
 
 @kernel function _record_radiation_solve!(R_lw_up, R_lw_dn, ℐ_lw_up_solved, ℐ_lw_dn_solved,
-                                          ℐ_sw_up_solved, ℐ_sw_dn_solved, T₀_solved,
-                                          ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn, T₀, T₀_bounds, solves_response, grid)
+                                          ℐ_sw_up_solved, ℐ_sw_dn_solved, ℐ_direct_solved, T₀_solved,
+                                          ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn, ℐ_direct,
+                                          T₀, T₀_bounds, solves_response, grid)
     i, j = @index(Global, NTuple)
     c = column_index(i, j, grid.Nx)
     Nz = size(grid, 3)
@@ -291,6 +295,7 @@ end
     @inbounds begin
         T = solved_surface_temperature(T₀[i, j, 1], T₀_bounds)
         T₀_solved[c] = T
+        ℐ_direct_solved[c] = ℐ_direct[i, j, 1]
         ΔT⁴ = perturbed_surface_temperature(T, T₀_bounds)^4 - T^4
 
         for k in 1:Nz+1
@@ -346,9 +351,11 @@ function apply_radiation_updates!(rtm, model)
     launch!(architecture(grid), grid, :xy, _update_radiation_between_solves!,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
+            rtm.surface_direct_downwelling_shortwave_flux,
             updates.upwelling_longwave_response, updates.downwelling_longwave_response,
             updates.solved_upwelling_longwave_flux, updates.solved_downwelling_longwave_flux,
             updates.solved_upwelling_shortwave_flux, updates.solved_downwelling_shortwave_flux,
+            updates.solved_surface_direct_downwelling_shortwave_flux,
             updates.solved_cos_zenith, updates.cos_zenith, updates.surface_temperature,
             rtm.surface_radiation.surface_temperature, surface_temperature_bounds(rtm), grid)
 
@@ -357,9 +364,9 @@ function apply_radiation_updates!(rtm, model)
     return nothing
 end
 
-@kernel function _update_radiation_between_solves!(ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn,
+@kernel function _update_radiation_between_solves!(ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn, ℐ_direct,
                                                    R_lw_up, R_lw_dn, ℐ_lw_up_solved, ℐ_lw_dn_solved,
-                                                   ℐ_sw_up_solved, ℐ_sw_dn_solved,
+                                                   ℐ_sw_up_solved, ℐ_sw_dn_solved, ℐ_direct_solved,
                                                    μ̄₀, μ₀, T₀_solved, T₀, T₀_bounds, grid)
     i, j = @index(Global, NTuple)
     c = column_index(i, j, grid.Nx)
@@ -372,6 +379,7 @@ end
 
         # No shortwave after a night-time solve; sunrise triggers a new solve
         μ₀_ratio = ifelse(μ̄₀[c] > 0, μ₀[c] / μ̄₀[c], zero(μ₀[c]))
+        ℐ_direct[i, j, 1] = μ₀_ratio * ℐ_direct_solved[c]
 
         for k in 1:Nz+1
             ℐ_lw_up[i, j, k] = ℐ_lw_up_solved[i, j, k] + R_lw_up[i, j, k] * ΔT⁴

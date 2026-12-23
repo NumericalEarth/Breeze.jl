@@ -201,6 +201,7 @@ end
         # The morning sun climbs between solves without a new solve
         @test solved_cosine(model) == solved_window_mean
         @test top_downwelling_shortwave(radiation) < solved
+        @test only(column(radiation.surface_direct_downwelling_shortwave_flux)) == first(column(radiation.downwelling_shortwave_flux))
         ℐ_net = column(radiation.upwelling_longwave_flux) .+ column(radiation.downwelling_longwave_flux) .+
                 column(radiation.upwelling_shortwave_flux) .+ column(radiation.downwelling_shortwave_flux)
         Δz = 10kilometers / 16
@@ -468,6 +469,8 @@ end
 
         @test longwave_columns(restored.radiation) == longwave_columns(continuous.radiation)
         @test column(restored.radiation.downwelling_shortwave_flux) == column(continuous.radiation.downwelling_shortwave_flux)
+        @test column(restored.radiation.surface_direct_downwelling_shortwave_flux) ==
+              column(continuous.radiation.surface_direct_downwelling_shortwave_flux)
         for (original_field, restored_field) in zip(Oceananigans.prognostic_fields(continuous), Oceananigans.prognostic_fields(restored))
             @test column(original_field) == column(restored_field)
         end
