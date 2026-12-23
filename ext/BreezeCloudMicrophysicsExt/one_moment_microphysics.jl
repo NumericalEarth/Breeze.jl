@@ -1092,6 +1092,12 @@ end
     return wpne1m_tendencies(bμp, ρ, ℳ, 𝒰, constants).ρqʳ
 end
 
+# Evaluate the bundle once for a request for several names (the moist entropy source, parcel models).
+@inline function AM.microphysical_tendencies(bμp::WPNE1M, names::Tuple, ρ, ℳ::WarmPhaseOneMomentState, 𝒰, constants)
+    G = wpne1m_tendencies(bμp, ρ, ℳ, 𝒰, constants)
+    return map(name -> getproperty(G, name), names)
+end
+
 #####
 ##### Precipitation process rates shared by the mixed-phase 1M schemes
 #####
@@ -1316,6 +1322,12 @@ end
     return mpne1m_tendencies(bμp, ρ, ℳ, 𝒰, constants).ρqˢⁿ
 end
 
+# Evaluate the bundle once for a request for several names (the moist entropy source, parcel models).
+@inline function AM.microphysical_tendencies(bμp::MPNE1M, names::Tuple, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants)
+    G = mpne1m_tendencies(bμp, ρ, ℳ, 𝒰, constants)
+    return map(name -> getproperty(G, name), names)
+end
+
 #####
 ##### Microphysical tendencies for mixed-phase saturation-adjustment 1M (MP1M)
 #####
@@ -1441,3 +1453,4 @@ end
 
 AM.compute_microphysical_tendencies!(microphysics::OneMomentLiquidRain, model) =
     compute_fused_bulk_tendencies!(microphysics, model)
+AM.microphysical_tendencies_are_fused(::OneMomentLiquidRain) = true

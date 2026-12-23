@@ -916,3 +916,4 @@ end
 
 AtmosphereModels.compute_microphysical_tendencies!(microphysics::WPNE2M, model) =
     compute_fused_bulk_tendencies!(microphysics, model)
+AtmosphereModels.microphysical_tendencies_are_fused(::WPNE2M) = true

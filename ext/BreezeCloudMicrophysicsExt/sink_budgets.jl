@@ -193,7 +193,7 @@ end
     return NamedTuple{names}(map(name -> getproperty(fields, name), names))
 end
 
-@kernel function _compute_fused_bulk_tendencies!(G, stage, grid, microphysics, dynamics, formulation,
+@kernel function _compute_fused_bulk_tendencies!(G, Gᵡ, stage, grid, microphysics, dynamics, formulation,
                                                  constants, specific_prognostic_moisture,
                                                  microphysical_fields, velocities)
     i, j, k = @index(Global, NTuple)
@@ -211,6 +211,9 @@ end
     Gᵖ = fused_tendencies(microphysics, ρ, ℳ, 𝒰, constants, budget)
 
     add_fused_tendencies!(G, i, j, k, Gᵖ)
+
+    # The source the formulation's thermodynamic variable takes from these budgeted transfers
+    AM.add_microphysical_thermodynamic_source!(Gᵡ, i, j, k, formulation, microphysics, keys(G), Gᵖ, ρ, 𝒰, constants)
 end
 
 # Recursive iteration over the names: statically unrolled, as the names are in the type.
@@ -236,8 +239,10 @@ function compute_fused_bulk_tendencies!(microphysics, model)
 
     # Microphysics responds to the physical velocity of the current state, so we pass
     # `model.velocities` rather than `transport_velocities(model)`.
+    Gᵡ = AM.fused_thermodynamic_tendency(model.formulation, model.timestepper.Gⁿ)
+
     launch!(grid.architecture, grid, :xyz, _compute_fused_bulk_tendencies!,
-            G, stage, grid, microphysics, model.dynamics, model.formulation,
+            G, Gᵡ, stage, grid, microphysics, model.dynamics, model.formulation,
             model.thermodynamic_constants, AM.specific_prognostic_moisture(model),
             model.microphysical_fields, model.velocities)
 

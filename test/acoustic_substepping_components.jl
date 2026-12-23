@@ -139,13 +139,13 @@ end
     weightings = ((nothing, one(FT)), (moist_model.dynamics, 1 - qᵗ))
 
     code_diag(k, dynamics) = get_coefficient(2, 2, k, grid, AcousticTridiagDiagonal(), nothing, direction,
-                                             θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, nothing, dynamics)
+                                             θᴸ, Cᴸ, nothing, g, δτᵐ⁺, dᵐ⁺, nothing, dynamics)
     code_upper(k, dynamics) = get_coefficient(2, 2, k, grid, AcousticTridiagUpper(), nothing, direction,
-                                              θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, nothing, dynamics)
+                                              θᴸ, Cᴸ, nothing, g, δτᵐ⁺, dᵐ⁺, nothing, dynamics)
     # Oceananigans' Press-indexed tridiagonal solver asks the lower
     # diagonal for row k as `a[k - 1]`.
     code_lower_for_row(k, dynamics) = get_coefficient(2, 2, k - 1, grid, AcousticTridiagLower(), nothing, direction,
-                                                      θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, nothing, dynamics)
+                                                      θᴸ, Cᴸ, nothing, g, δτᵐ⁺, dᵐ⁺, nothing, dynamics)
 
     expected_lower(k, qᵈ) = qᵈ * (- δτᵐ⁺^2 * C(k - 1) * θ_face(k - 1) / Δz^2 +
                                    δτᵐ⁺^2 * g / (2Δz)) -
@@ -581,6 +581,7 @@ for arch in arches
                 substepper.momentum_perturbation.w,
                 grid, model.dynamics, Δτ, ω * Δτ, (1 - ω) * Δτ,
                 substepper.linearization_pressure_coefficient,
+                substepper.linearization_density_weight,
                 FT(model.thermodynamic_constants.gravitational_acceleration), dˢ⁻,
                 substepper.vertical_momentum_tendency_factor,
                 substepper.slow_vertical_momentum_tendency,

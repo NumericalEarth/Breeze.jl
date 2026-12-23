@@ -149,9 +149,11 @@ end
 @regional AcousticRungeKutta3
 
 # The substepper every `AcousticTimeStepper` drives, built from the model's prognostic fields.
+# ρθ closes the pressure alone; any other thermodynamic density needs the density weight Eᴸ.
 build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state = false) =
     AcousticSubstepper(grid, dynamics.time_discretization;
                        cache_advecting_state,
+                       density_weight = !haskey(prognostic_fields, :ρθ),
                        prognostic_momentum = (ρu = prognostic_fields.ρu,
                                               ρv = prognostic_fields.ρv,
                                               ρw = prognostic_fields.ρw))

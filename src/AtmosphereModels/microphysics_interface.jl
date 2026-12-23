@@ -300,6 +300,43 @@ compute_microphysical_tendencies!(model) =
     compute_microphysical_tendencies!(model.microphysics, model)
 
 #####
+##### Thermodynamic sources of the fused microphysical tendencies
+#####
+#
+# A formulation whose thermodynamic variable has a source from the microphysical transfers
+# themselves (the entropy of phase changes for ρη) must evaluate it from the tendencies that are
+# applied to the water. A fused kernel budgets those against the tendencies accumulated before it
+# (`StageSinkBudget` in `BreezeCloudMicrophysicsExt`), which the thermodynamic tendency kernel,
+# launched earlier, cannot see; so the fused kernel adds that source itself.
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether `microphysics` adds its tendencies with a fused kernel that also adds the thermodynamic
+source of its transfers (see [`add_microphysical_thermodynamic_source!`](@ref)), so that the
+thermodynamic tendency kernel leaves that source out.
+"""
+microphysical_tendencies_are_fused(microphysics) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The tendency field to which a fused microphysics kernel adds the thermodynamic source of its
+transfers under `formulation`, or `nothing` where the formulation has none.
+"""
+fused_thermodynamic_tendency(formulation, Gⁿ) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Add to `Gᵡ` at `(i, j, k)` the source of the thermodynamic variable of `formulation` due to the
+microphysical tendencies `Gᵖ` of the water densities `names` (the prognostic moisture first),
+at density `ρ` and thermodynamic state `𝒰`. A no-op unless `formulation` has such a source.
+"""
+@inline add_microphysical_thermodynamic_source!(Gᵡ, i, j, k, formulation, microphysics, names, Gᵖ, ρ, 𝒰, constants) =
+    nothing
+
+#####
 ##### The stage that the tendencies being built will be applied over
 #####
 #
