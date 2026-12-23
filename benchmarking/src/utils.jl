@@ -16,6 +16,14 @@ end
 reset_peak_memory!(device::Reactant.XLA.PJRT.Device) = Reactant.MLIR.API.PjRtDeviceClearMemoryStats(device.device)
 reset_peak_memory!(device::Reactant.XLA.IFRT.Device) = Reactant.MLIR.API.ifrt_device_clear_memory_stats(device.device)
 
+# A compiled Reactant program returns before the device has finished it. Its outputs, the
+# program's result and the model's fields, are ready once it has.
+function wait_for_reactant_program(result, model)
+    Reactant.synchronize(result)
+    foreach(field -> Reactant.synchronize(parent(field.data)), Oceananigans.prognostic_fields(model))
+    return nothing
+end
+
 function start_gpu_memory_measurement(arch)
     arch isa ReactantState || return nothing
     client = Reactant.XLA.default_backend()
@@ -38,12 +46,16 @@ end
 # - Loop-invariant code motion is off because it hoists values that depend on the traced stage, such as
 #   the acoustic substep size, out of the substep loop, where they are stored as full 3D arrays that
 #   every substep reads back.
-function reactant_compile_options(; raise = true, optimize = true)
+#
+# `strip = :none` keeps the MLIR locations that Reactant otherwise strips before XLA compiles the
+# program. XLA turns them into each operation's metadata, which the profiler reports per kernel.
+function reactant_compile_options(; raise = true, optimize = true, strip = :all)
     return baseline_compile_options(raise = raise,
                                     raise_first = raise,
                                     optimization_passes = optimize,
                                     unroll_threshold = 2,
-                                    disable_licm_optimization_passes = true)
+                                    disable_licm_optimization_passes = true,
+                                    strip = strip)
 end
 
 """
@@ -61,6 +73,7 @@ end
                             ad::Bool = false,
                             kernels::AbstractString = "raise",
                             checkpointing = true,
+                            program = nothing,
                             )
 
 Run a benchmark by executing `time_steps` time steps of the given model.
@@ -83,6 +96,12 @@ for the reverse pass (`true`, `false`, `Reactant.Periodic(n)`, or
 is `"raise"`, which differentiates the raised kernels, or `"kernelad"`, which
 differentiates the kernel bodies themselves; `"noraise"` is forward only.
 
+On Reactant, a `Ref` passed as `program` receives the compiled program, a function of no
+arguments that runs it once more and waits for it to finish. `run_benchmarks.jl
+--profile_kernels` profiles it after every case is timed. Such a program is compiled with its MLIR
+locations kept (`strip = :none`), so the profiler can attribute each kernel to the XLA operation
+that launched it.
+
 Returns a `BenchmarkResult` containing timing information and system metadata.
 """
 function benchmark_time_stepping(model;
@@ -99,6 +118,7 @@ function benchmark_time_stepping(model;
                                  ad::Bool = false,
                                  kernels::AbstractString = "raise",
                                  checkpointing = true,
+                                 program = nothing,
                                  )
 
     grid = model.grid
@@ -147,6 +167,7 @@ function benchmark_time_stepping(model;
         # bodies), so like noraise it does not raise them
         raise = kernels == "raise"
         optimize = kernels == "kernelad" ? :kernelad : true
+        strip = isnothing(program) ? :all : :none
         if ad
             θ_init  = CenterField(grid); set!(θ_init,  (args...) -> FT(300.0))
             dθ_init = CenterField(grid); set!(dθ_init, 0)
@@ -154,7 +175,7 @@ function benchmark_time_stepping(model;
                 @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
             compiled_grad!, compile_timings = timed_reactant_compile() do
-                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize) grad_loss!(
+                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize, strip) grad_loss!(
                     model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
             end
             invoke! = () -> compiled_grad!(model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
@@ -163,7 +184,7 @@ function benchmark_time_stepping(model;
                 @info "  Compiling step_loop!(model, Δt, $(time_steps)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
             compiled_loop!, compile_timings = timed_reactant_compile() do
-                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize) step_loop!(model, Δt_FT, time_steps)
+                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize, strip) step_loop!(model, Δt_FT, time_steps)
             end
             invoke! = () -> compiled_loop!(model, Δt_FT, time_steps)
         end
@@ -206,6 +227,10 @@ function benchmark_time_stepping(model;
     end
 
     peak_gpu_memory_bytes = isnothing(device) ? nothing : Reactant.XLA.allocatorstats(device).peak_bytes_in_use
+
+    if is_reactant && !isnothing(program)
+        program[] = () -> wait_for_reactant_program(invoke!(), model)
+    end
 
     # The compiled Reactant program runs all the time steps in a single call,
     # so the host time of a single step is only measured for eager backends

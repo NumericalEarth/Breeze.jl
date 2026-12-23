@@ -118,8 +118,9 @@ allocated outside XLA. The Markdown report shows a dash when no peak was measure
 ### Kernel profiling
 
 With `--profile_kernels`, once every case is timed and saved, each vanilla
-time-stepping case is profiled with `CUDA.@profile` in the same process, and the
-GPU time of each kernel is written to `kernel_profile.json`; see
+time-stepping case is profiled with `CUDA.@profile` in the same process, and each
+Reactant case that keeps its kernels with Reactant's profiler. Where each one's GPU
+time goes, kernel by kernel, is written to `kernel_breakdown.json`; see
 [`kernel_profiling/README.md`](kernel_profiling/README.md).
 
 ### Simulate Mode
@@ -170,7 +171,7 @@ julia --project run_benchmarks.jl --mode=simulate --size=256^3 --stop_time=2.0 -
 | `--ad` | `false` | Benchmark the forward+backward (Enzyme reverse-mode) pass through the stepping loop instead of forward only. Requires `--backend reactant`. |
 | `--checkpoints` | `auto` | AD loop checkpointing (`--ad` only): integer count, `auto`, or `none`. Comma-separated for multiple; see "AD benchmark". |
 | `--kernels` | `raise` | How the Reactant backend compiles the model's kernels: `raise` (to StableHLO), `noraise` (forward only: kept as kernel calls; the name ends in `_noraise`) or `kernelad` (`--ad` only; see "AD benchmark"). Comma-separated for multiple. |
-| `--profile_kernels` | `false` | Once every case is timed and saved, profile the GPU kernels of each vanilla time-stepping case (`--device GPU`, without `--ad`); see "Kernel profiling". |
+| `--profile_kernels` | `false` | Once every case is timed and saved, profile the GPU kernels of each vanilla time-stepping case (`--device GPU`, without `--ad`) and of each Reactant case with `--kernels kernelad` or `noraise`; see "Kernel profiling". |
 | `--dump_mlir` | `false` | Dump the input and output of every MLIR pass pipeline of each Reactant time-stepping compile to `mlir_dumps/<benchmark name>/`. CI's kernel AD job passes it and uploads the dumps as an artifact. Writing them adds to the recorded compile time. |
 | `--checkpointing_mode` | `binomial` | Interpretation of an integer `--checkpoints` value: `binomial` (revolve) or `periodic`. |
 
