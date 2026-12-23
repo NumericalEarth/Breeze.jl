@@ -1,7 +1,7 @@
 # # GATE Phase III deep convection at km scale with SHOC
 #
 # A 200 km × 200 km doubly periodic box over the tropical Atlantic, run at 4, 2 or 1 km horizontal spacing with Breeze's
-# default `SimplifiedHigherOrderClosure` (SHOC) and one-moment mixed-phase microphysics, forced like the GATE Phase III
+# default `SimplifiedHigherOrderClosure` (SHOC) and P3 microphysics, forced like the GATE Phase III
 # case of the GCSS cloud-resolving-model intercomparison. The sounding, wind, large-scale advective tendencies and
 # radiative cooling are the profiles of [Khairoutdinov2009](@citet) as shipped in
 # [AtmosphericProfilesLibrary.jl](https://github.com/CliMA/AtmosphericProfilesLibrary.jl) (`GATE_III_*`).
@@ -17,7 +17,7 @@
 #
 # Run (one GPU):
 #
-#     RESOLUTION=4000 STOP_HOURS=72 julia --project=<env with Breeze, CloudMicrophysics, AtmosphericProfilesLibrary, CUDA> gate_shoc.jl
+#     RESOLUTION=4000 STOP_HOURS=72 julia --project=<env with Breeze, AtmosphericProfilesLibrary, CUDA> gate_shoc.jl
 #
 # `RESOLUTION` (m, default 4000), `STOP_HOURS` (default 72) and `OUTPUT_DIR` (default `.`) are read from the environment.
 
@@ -25,7 +25,6 @@ using Breeze
 using Oceananigans: Oceananigans
 using Oceananigans.Units
 using AtmosphericProfilesLibrary
-using CloudMicrophysics
 using CUDA
 using Printf
 using Random
@@ -86,13 +85,11 @@ constants = ThermodynamicConstants()
 reference_state = ReferenceState(grid, constants; base_pressure = p₀, potential_temperature = θ_profile(0))
 dynamics = AnelasticDynamics(reference_state)
 
-# ## Microphysics: one-moment, mixed-phase saturation adjustment
+# ## Microphysics: P3 (predicted particle properties)
 
-BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
-using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics
-microphysics = OneMomentCloudMicrophysics(; cloud_formation = SaturationAdjustment(equilibrium = MixedPhaseEquilibrium()))
-moisture = Breeze.AtmosphereModels.moisture_prognostic_name(microphysics)          # e.g. :ρqᵉ
-specific_moisture = Symbol(chop(string(moisture), head = 1, tail = 0))              # e.g. :qᵉ
+microphysics = P3Microphysics()
+moisture = Breeze.AtmosphereModels.moisture_prognostic_name(microphysics)          # :ρqᵛ
+specific_moisture = Symbol(chop(string(moisture), head = 1, tail = 0))              # :qᵛ
 
 # ## Surface: bulk fluxes over a fixed sea surface temperature (my choice, not from the library)
 
@@ -119,13 +116,19 @@ sponge = Relaxation(rate = 1 / 300, mask = (x, y, z) -> clamp((z - 20_000) / 300
 
 forcing = NamedTuple{(:θ, specific_moisture, :u, :w)}((Forcing(∂t_θ), Forcing(∂t_q), u_relaxation, sponge))
 
+# P3 does not repair negative densities, so every non-negative scalar uses bounded WENO.
+
+weno = WENO(order = 5)
+bounded_weno = WENO(order = 5, bounds = (0.0, 1e30))
+scalar_advection = NamedTuple(name => (name == :ρe ? weno : bounded_weno) for name in (:ρe, :ρqᵛ, Breeze.AtmosphereModels.prognostic_field_names(microphysics)...))
+
 # ## Model: default SHOC, WENO advection
 
 model = AtmosphereModel(grid; dynamics, microphysics, boundary_conditions, forcing,
                         thermodynamic_constants = constants,
                         closure = SimplifiedHigherOrderClosure(FT),
                         momentum_advection = WENO(order = 9),
-                        scalar_advection = WENO(order = 5))
+                        scalar_advection = scalar_advection)
 
 # A random potential temperature perturbation (±0.5 K) in the lowest 1.5 km triggers convection. With ±0.05 K nothing
 # ignited in 12 h at 4 km (not run longer); with ±0.5 K, deep convection starts after about 12–15 h.
