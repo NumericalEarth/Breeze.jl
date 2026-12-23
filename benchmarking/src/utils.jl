@@ -38,12 +38,22 @@ end
 # - Loop-invariant code motion is off because it hoists values that depend on the traced stage, such as
 #   the acoustic substep size, out of the substep loop, where they are stored as full 3D arrays that
 #   every substep reads back.
-function reactant_compile_options(; raise = true, optimize = true)
+function reactant_compile_options(; raise = true, optimize = true, xla_debug_options = (;))
     return baseline_compile_options(raise = raise,
                                     raise_first = raise,
                                     optimization_passes = optimize,
                                     unroll_threshold = 2,
-                                    disable_licm_optimization_passes = true)
+                                    disable_licm_optimization_passes = true,
+                                    xla_debug_options = xla_debug_options)
+end
+
+# Record while loops into command buffers (CUDA graphs) too, so that XLA can launch the kernels of the
+# loop over the acoustic substeps without returning to the host. The option replaces XLA's list of
+# command types, so `WHILE` is added to the default one.
+function while_command_buffer_options()
+    CommandType = Reactant.Proto.xla.var"DebugOptions.CommandBufferCmdType"
+    default_types = Reactant.XLA.get_default_debug_options().xla_gpu_enable_command_buffer
+    return (; xla_gpu_enable_command_buffer = union(default_types, [CommandType.WHILE]))
 end
 
 """
@@ -83,6 +93,11 @@ for the reverse pass (`true`, `false`, `Reactant.Periodic(n)`, or
 is `"raise"`, which differentiates the raised kernels, or `"kernelad"`, which
 differentiates the kernel bodies themselves; `"noraise"` is forward only.
 
+With `profile_dir` set (Reactant only), the compiled program runs once more after
+the timed run, under Reactant's xprof profiler, which writes its trace to
+`profile_dir` (with `ad`, to a subdirectory named after the checkpointing
+strategy, since the benchmark name doesn't include it). The timed run is not profiled.
+
 Returns a `BenchmarkResult` containing timing information and system metadata.
 """
 function benchmark_time_stepping(model;
@@ -99,6 +114,7 @@ function benchmark_time_stepping(model;
                                  ad::Bool = false,
                                  kernels::AbstractString = "raise",
                                  checkpointing = true,
+                                 profile_dir = nothing,
                                  )
 
     grid = model.grid
@@ -153,8 +169,9 @@ function benchmark_time_stepping(model;
             if verbose
                 @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
+            xla_debug_options = while_command_buffer_options()
             compiled_grad!, compile_timings = timed_reactant_compile() do
-                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize) grad_loss!(
+                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize, xla_debug_options) grad_loss!(
                     model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
             end
             invoke! = () -> compiled_grad!(model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
@@ -206,6 +223,15 @@ function benchmark_time_stepping(model;
     end
 
     peak_gpu_memory_bytes = isnothing(device) ? nothing : Reactant.XLA.allocatorstats(device).peak_bytes_in_use
+
+    if is_reactant && !isnothing(profile_dir)
+        trace_dir = ad ? mkpath(joinpath(profile_dir, checkpointing_str)) : profile_dir
+        verbose && @info "  Profiling one more run into $trace_dir..."
+        Reactant.Profiler.with_profiler(trace_dir) do
+            invoke!()
+            synchronize_device(arch)
+        end
+    end
 
     # The compiled Reactant program runs all the time steps in a single call,
     # so the host time of a single step is only measured for eager backends

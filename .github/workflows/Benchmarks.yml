@@ -101,6 +101,8 @@ jobs:
           # Match the two-checkpoint raised AD case. Kernel AD ran out of GPU memory with eight on the L4.
           # --dump_mlir keeps the MLIR of every pass pipeline, kernel AD's included, as the
           # mlir-dumps-*-kernelad artifact.
+          # Neither AD case passes --profile: XLA runs without command buffers while profiling, so the
+          # trace would not show the program that is timed.
           - dynamics: 'compressible_splitexplicit'
             microphysics: 'nothing'
             grid: '128x128x32'
@@ -220,8 +222,8 @@ jobs:
           retention-days: 90
           overwrite: false
       - name: "Upload profiles as artifacts"
-        # Only the tendency / model_tendency matrix entries write xprof profiles
-        # (Reactant backend); other entries produce no files and are skipped.
+        # The tendency / model_tendency matrix entries write xprof profiles (Reactant backend),
+        # and so do entries passing --profile; other entries produce no files and are skipped.
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

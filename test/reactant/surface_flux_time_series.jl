@@ -25,7 +25,7 @@ Reactant.set_default_backend(default_arch isa GPU ? "gpu" : "cpu")
 
 # Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
 # slower to compile.
-Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+const compile_options = Reactant.CompileOptions(; unroll_threshold=2)
 
 const series_times = 0:600:3600
 
@@ -83,7 +83,7 @@ compiles_flux_series_window() &&
 
     model = flux_series_columns(ReactantState())
     @test model.moisture_density.boundary_conditions.bottom.condition.times isa AbstractRange
-    Reactant.@jit flux_series_window!(model, Δt, steps)
+    Reactant.@jit compile_options=compile_options flux_series_window!(model, Δt, steps)
 
     for (traced, expected) in zip(column_state(model), column_state(eager))
         @test traced ≈ expected rtol=1e-9
