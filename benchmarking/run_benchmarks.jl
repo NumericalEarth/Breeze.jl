@@ -173,11 +173,25 @@ function parse_commandline()
             arg_type = String
             default = "auto"
 
+        "--kernels"
+            help = "How the Reactant backend compiles the model's kernels: 'raise' (raise them to StableHLO, " *
+                   "the default), 'noraise' (forward only: keep them as kernel calls) or 'kernelad' (keep them as " *
+                   "kernel calls through Reactant's optimize=:kernelad pipeline, from EnzymeAD/Reactant.jl#3472; " *
+                   "with --ad it differentiates the kernel bodies themselves). Comma-separated for multiple; each is a separate compile."
+            arg_type = String
+            default = "raise"
+
         "--profile_kernels"
             help = "After every case is timed and saved, profile the GPU kernels of each vanilla " *
                    "time-stepping case with CUDA.@profile, in the same process so no kernel is " *
                    "recompiled; writes kernel_profile.json and kernel_profile.md (benchmark mode, " *
                    "--device GPU, without --ad)."
+            action = :store_true
+
+        "--dump_mlir"
+            help = "Dump the input and output of every MLIR pass pipeline of each Reactant " *
+                   "time-stepping compile to mlir_dumps/<benchmark name>/ (benchmark mode). " *
+                   "Writing the dumps adds to the recorded compile time."
             action = :store_true
 
         "--checkpointing_mode"
@@ -427,6 +441,15 @@ function run_benchmarks(args; kernel_cases = [])
         [true]
     end
 
+    # Kernel modes only apply to the Reactant time-stepping benchmark; Enzyme differentiates
+    # unraised kernels only through kernelad, so noraise is forward only. kernelad runs in both.
+    kernel_modes = parse_list(args["kernels"])
+    for kernels in kernel_modes
+        kernels in ("raise", "noraise", "kernelad") ||
+            error("Unknown --kernels value: $kernels. Use 'raise', 'noraise' or 'kernelad'.")
+        args["ad"] && kernels == "noraise" && error("--kernels noraise is forward only; use kernelad with --ad")
+    end
+
     results = []
 
     println("=" ^ 95)
@@ -446,6 +469,7 @@ function run_benchmarks(args; kernel_cases = [])
     if mode == "benchmark"
         println("Time steps: ", time_steps, " (warmup: ", warmup_steps, ")")
         args["ad"] && println("AD checkpointing: ", args["checkpoints"], " (", args["checkpointing_mode"], ")")
+        println("Kernels (Reactant): ", kernel_modes)
     else
         println("Stop time: ", args["stop_time"], " hours")
         println("Output interval: ", args["output_interval"], " minutes")
@@ -455,8 +479,13 @@ function run_benchmarks(args; kernel_cases = [])
     println()
 
     # Loop over all combinations using Iterators.product
-    for (backend_name, topo_name, (Nx, Ny, Nz), FT, dyn_name, adv_name, cls_name, micro_name, checkpointing) in
-            Iterators.product(backends, topologies, sizes, float_types, dynamics_names, advections, closures, microphysics_schemes, checkpointings)
+    for (backend_name, topo_name, (Nx, Ny, Nz), FT, dyn_name, adv_name, cls_name, micro_name, checkpointing, kernels) in
+            Iterators.product(backends, topologies, sizes, float_types, dynamics_names, advections, closures, microphysics_schemes, checkpointings, kernel_modes)
+
+        # Vanilla, the simulation and the tendency modes (which sweep raise themselves) run once,
+        # not per kernel mode
+        reactant_stepping = backend_name == "reactant" && mode == "benchmark"
+        !reactant_stepping && kernels != first(kernel_modes) && continue
 
         # Set floating point precision so constructors pick up the right default
         Oceananigans.defaults.FloatType = FT
@@ -465,6 +494,11 @@ function run_benchmarks(args; kernel_cases = [])
         size_str = "$(Nx)x$(Ny)x$(Nz)"
         ft_str = FT == Float32 ? "F32" : FT == Float64 ? "F64" : "BF16"
         mode_suffix = args["ad"] ? "_AD_$(checkpointing_label(checkpointing))" : ""
+        # Only non-raising kernel modes show in the name and the backend label, so the existing
+        # raising names stay as they are
+        raising = !reactant_stepping || kernels == "raise"
+        kernels_suffix = raising ? "" : "_$(kernels)"
+        backend_label = raising ? backend_name : kernels == "noraise" ? "reactant raise=false" : "reactant $kernels"
 
         # Tendency modes time a tendency evaluation with no Simulation.
         # "scalar_tendency" uses the bare scalar WENO kernel (no model);
@@ -485,19 +519,25 @@ function run_benchmarks(args; kernel_cases = [])
 
             # Reactant additionally compares raise=true vs raise=false (the
             # latter keeps kernels as XLA custom calls instead of raising them to
-            # StableHLO). raise=false needs the CUDA custom-call path, so it is
-            # skipped on TPU, and for AD, since differentiating an unraised kernel
-            # needs kernel AD. Vanilla is eager — raise does not apply.
+            # StableHLO), and, next to raise=false, the optimize=:kernelad
+            # pipeline, which also keeps the kernels as kernel calls. Unraised
+            # kernels need the CUDA custom-call path, so they are skipped on TPU,
+            # and for AD, which this mode only runs on raised kernels. Vanilla is
+            # eager — raise does not apply.
             configs = if backend_name == "reactant"
-                raises = device == "TPU" || mode == "scalar_tendency_ad" ? (true,) : (true, false)
-                [(r ? "reactant raise=true" : "reactant raise=false",
-                  r ? "reactant-raise"      : "reactant-noraise",
-                  r) for r in raises]
+                raised = ("reactant raise=true", "reactant-raise", true, true)
+                if device == "TPU" || mode == "scalar_tendency_ad"
+                    [raised]
+                else
+                    [raised,
+                     ("reactant raise=false", "reactant-noraise", false, true),
+                     ("reactant kernelad", "reactant-kernelad", false, :kernelad)]
+                end
             else
-                [(backend_name, backend_name, true)]
+                [(backend_name, backend_name, true, true)]
             end
 
-            for (backend_label, tag, raise) in configs
+            for (backend_label, tag, raise, optimize) in configs
                 name = "$(label)_$(size_str)_$(ft_str)_$(adv_name)_$(topo_name)_$(tag)"
                 println("\n", "-" ^ 70)
                 println("Running: $name")
@@ -526,6 +566,7 @@ function run_benchmarks(args; kernel_cases = [])
                                                   backend = backend_label,
                                                   mode,
                                                   raise,
+                                                  optimize,
                                                   profile_dir))
             end
             continue
@@ -537,7 +578,7 @@ function run_benchmarks(args; kernel_cases = [])
         substeps_suffix = split_explicit && args["substeps"] != 12 ? "_N$(args["substeps"])" : ""
         timestepper = split_explicit ? Symbol(args["timestepper"]) : nothing
         timestepper_suffix = split_explicit && timestepper !== :AcousticRungeKutta3 ? "_$(timestepper)" : ""
-        name = "CBL_$(size_str)_$(ft_str)_$(dyn_name)$(substeps_suffix)$(timestepper_suffix)_$(adv_name)_$(cls_name)_$(micro_name)_$(topo_name)$(grid_suffix)_$(backend_name)$(mode_suffix)"
+        name = "CBL_$(size_str)_$(ft_str)_$(dyn_name)$(substeps_suffix)$(timestepper_suffix)_$(adv_name)_$(cls_name)_$(micro_name)_$(topo_name)$(grid_suffix)_$(backend_name)$(mode_suffix)$(kernels_suffix)"
 
         println("\n", "-" ^ 70)
         println("Running: $name")
@@ -568,6 +609,12 @@ function run_benchmarks(args; kernel_cases = [])
                                                       )
         model = build_model()
 
+        # One directory per case, so cases compiled in one run keep their dumps apart
+        if args["dump_mlir"] && reactant_stepping
+            Reactant.MLIR.IR.DUMP_MLIR_DIR[] = mkpath(joinpath(@__DIR__, "mlir_dumps", name))
+            Reactant.MLIR.IR.DUMP_MLIR_ALWAYS[] = true
+        end
+
         # Run based on mode
         result = if mode == "benchmark"
             benchmark_time_stepping(model;
@@ -580,8 +627,9 @@ function run_benchmarks(args; kernel_cases = [])
                                     closure=cls_name,
                                     dynamics=dyn_name,
                                     microphysics=micro_name,
-                                    backend=backend_name,
+                                    backend=backend_label,
                                     ad=args["ad"],
+                                    kernels,
                                     checkpointing,
                                     )
         elseif mode == "simulate"
@@ -737,8 +785,8 @@ function generate_markdown_report(filename, entries)
 
         println(io, "## Results")
         println(io)
-        println(io, "| Benchmark | Float | Backend | Grid | Time/Step (ms) | Host time/step (ms) | Host allocations/step | GC (ms) | Steps/s | Points/s | Compile (s) | Timestamp |")
-        println(io, "|-----------|-------|---------|------|----------------|---------------------|-----------------------|---------|---------|----------|-------------|-----------|")
+        println(io, "| Benchmark | Float | Backend | Grid | Time/Step (ms) | Host time/step (ms) | Host allocations/step | GC (ms) | Steps/s | Points/s | Compile (s) | Peak XLA GPU memory | Timestamp |")
+        println(io, "|-----------|-------|---------|------|----------------|---------------------|-----------------------|---------|---------|----------|-------------|---------------------|-----------|")
 
         for entry in entries
             grid = entry["grid_size"]
@@ -746,6 +794,9 @@ function generate_markdown_report(filename, entries)
             timestamp = entry["metadata"]["timestamp"]
             backend = get(entry, "backend", "")
             compile_time = get(entry, "compile_time_seconds", 0.0)
+
+            peak = get(entry, "peak_gpu_memory_bytes", nothing)
+            peak_str = isnothing(peak) ? "—" : Base.format_bytes(peak)
 
             # Host-side cost of a step: when the host time is close to the time per step,
             # the benchmark measures the host rather than the device. Entries from older
@@ -759,7 +810,7 @@ function generate_markdown_report(filename, entries)
                 ("—", "—")
             end
 
-            @printf(io, "| `%s` | %s | %s | %s | %.2f | %s | %s | %s | %.2f | %.2e | %.3f | %s |\n",
+            @printf(io, "| `%s` | %s | %s | %s | %.2f | %s | %s | %s | %.2f | %.2e | %.3f | %s | %s |\n",
                     entry["name"],
                     entry["float_type"],
                     backend,
@@ -771,6 +822,7 @@ function generate_markdown_report(filename, entries)
                     entry["steps_per_second"],
                     entry["grid_points_per_second"],
                     compile_time,
+                    peak_str,
                     timestamp)
         end
     end

@@ -17,7 +17,7 @@ using Oceananigans.TimeSteppers:
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, SlowDynamics, microphysics_model_update!,
-                                compute_closure_tendencies!, refreshes_state_after_update, invalid_time_step,
+                                compute_closure_tendencies!, add_explicit_vertical_fluxes!, refreshes_state_after_update, invalid_time_step,
                                 continuity_density, thermodynamic_density, SingleStateRecombination
 
 using Breeze.CompressibleEquations:
@@ -113,8 +113,15 @@ round-to-nearest.
 stage's own acoustic loop, with that loop's time-averaged transport velocity, instead of
 between stages with the preceding loop's (see `PostLoopScalarTendencies`). The loop's pressure
 then takes the moisture tendencies of the stage before, which are kept in a field for each
-moisture and condensate density. `moisture_forcing_names` names those densities; `AtmosphereModel`
-provides them. With `nothing` every prognostic that the loop does not advance gets a field.
+moisture and condensate density. `moisture_forcing_names` names those densities; `AtmosphereModel` provides them. With `nothing`
+every prognostic that the loop does not advance gets a field.
+
+`deferred_vertical_flux_names` names prognostic fields whose vertical (`bottom` and `top`) flux
+boundary conditions are evaluated at stage entry into `substepper.vertical_boundary_flux_cache`
+when an implicit solver is active. Prescribed and filtered fluxes enter the slow forcing
+before stage assembly. The acoustic loop predicts the combined diffusion and bulk exchange
+rates. The final column solve applies both by backward Euler with frozen transfer coefficients.
+This part of the update is first order in time, even with a higher-order outer scheme.
 """
 function AcousticRungeKutta3(grid, prognostic_fields;
                              dynamics,
@@ -125,7 +132,8 @@ function AcousticRungeKutta3(grid, prognostic_fields;
                              rounding = RoundToNearest(),
                              post_loop_scalar_tendencies = false,
                              moisture_forcing_names = nothing,
-                             microphysical_names = ()) where {TI, TG, U0}
+                             microphysical_names = (),
+                             deferred_vertical_flux_names = ()) where {TI, TG, U0}
 
     FT = eltype(grid)
     rounding = materialize_rounding(rounding, grid.architecture)
@@ -141,7 +149,8 @@ function AcousticRungeKutta3(grid, prognostic_fields;
     β₂ = FT(β[2])
     β₃ = FT(β[3])
 
-    substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state)
+    substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields;
+                                           implicit_solver, cache_advecting_state, deferred_vertical_flux_names)
     AS = typeof(substepper)
 
     return AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, Nothing}(β₁, β₂, β₃, U⁰, Gⁿ,
@@ -184,12 +193,23 @@ AtmosphereModels.closure_prognostics_solved_first(::AtmosphereModel{<:Compressib
 @regional AcousticRungeKutta3
 
 # The substepper every `AcousticTimeStepper` drives, built from the model's prognostic fields.
-build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state = false) =
-    AcousticSubstepper(grid, dynamics.time_discretization;
-                       cache_advecting_state,
-                       prognostic_momentum = (ρu = prognostic_fields.ρu,
-                                              ρv = prognostic_fields.ρv,
-                                              ρw = prognostic_fields.ρw))
+# Only the post-loop implicit solve needs a cache to separate wall exchange from slow forcing.
+function build_acoustic_substepper(grid, dynamics, prognostic_fields;
+                                   implicit_solver = nothing,
+                                   cache_advecting_state = false,
+                                   deferred_vertical_flux_names = ())
+    deferred_names = isnothing(implicit_solver) ? () : deferred_vertical_flux_names
+    return AcousticSubstepper(grid, dynamics.time_discretization;
+                              cache_advecting_state,
+                              deferred_vertical_flux_fields = prognostic_fields[deferred_names],
+                              predicts_vertical_stress = dynamics isa TerrainCompressibleDynamics,
+                              prognostic_momentum = (ρu = prognostic_fields.ρu,
+                                                     ρv = prognostic_fields.ρv,
+                                                     ρw = prognostic_fields.ρw))
+end
+
+AtmosphereModels.deferred_vertical_boundary_fluxes(ts::AcousticTimeStepper) =
+    ts.substepper.vertical_boundary_flux_cache
 
 #####
 ##### Adaptive-implicit vertical advection split time step
@@ -269,6 +289,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # first, so the boundary flux and closure sources are what the post-loop build adds to.
     @noinline prepare_scalar_tendencies!(ts.scalar_tendencies, model)
     @noinline compute_flux_bc_tendencies!(model)
+    @noinline add_explicit_vertical_fluxes!(model)
     @noinline compute_closure_tendencies!(model)
     @noinline closure_before_acoustic_stage!(ts, model, kernel_time_step(model.grid.architecture, model.grid, β * Δt), β)
 
@@ -295,11 +316,11 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # The explicit update of the remaining scalars (tracers), which the acoustic loop does not advance
     @noinline scalar_rk3_substep!(model, β * Δt, rounding)
 
-    # The vertically implicit solves of the stage over β Δt, the closure's prognostics first and the
+    # The deferred stage-entry vertical boundary fluxes and the vertically implicit solves of the stage over β Δt, the closure's prognostics first and the
     # thermodynamic variable last, with the closure's hooks around them: the implicit remainder of
     # adaptive implicit vertical advection combined with vertically-implicit closure diffusion. A no-op
     # when the timestepper has no implicit solver.
-    @noinline acoustic_stage_implicit_solves!(model, β * Δt)
+    @noinline acoustic_stage_implicit_solves!(model, β * Δt, rounding)
 
     return nothing
 end

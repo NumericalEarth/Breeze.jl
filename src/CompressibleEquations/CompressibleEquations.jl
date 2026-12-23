@@ -77,7 +77,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_
                                moisture_prognostic_name, condensate_field_names, condensate_liquid_fraction,
                                prognostic_moisture_phase_fractions, saturation_adjusted_equilibrium,
                                total_condensate_density, kernel_time_step, fill_horizontal_velocity_halos!,
-                               copy_parent!, div_ρUc
+                               copy_parent!, div_ρUc, vertical_boundary_flux_storage
 using Breeze.PotentialTemperatureFormulations: PotentialTemperatureFormulations, LiquidIcePotentialTemperatureFormulation
 using Breeze.Solvers: NewtonSolver
 using Breeze.Utils: safe_divide

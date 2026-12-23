@@ -44,8 +44,8 @@ using Oceananigans.Advection:
     implicit_advection_lower_diagonal,
     implicit_advection_diagonal
 
-using Oceananigans.Grids: Center, Face, ZDirection
-using Oceananigans.Operators: Az, Azᶜᶜᶠ, volume
+using Oceananigans.Grids: Center, Face, ZDirection, peripheral_node
+using Oceananigans.Operators: Az, Azᶜᶜᶠ, volume, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ
 using Oceananigans.Utils: SumOfArrays
 using Oceananigans.TurbulenceClosures:
     VerticallyImplicitDiffusionLowerDiagonal,
@@ -67,19 +67,27 @@ using Oceananigans.TurbulenceClosures:
 # diffusion half has no such pairing to keep: it reconstructs the specific variable as `q / ρᵈ`
 # from the field it is solving for, which the acoustic loop has already advanced, so it needs the
 # live `ρᵈ`. `nothing` means "use the density the solve was called with".
-struct DensityWeightedImplicitOperator{A, D}
+struct DensityWeightedImplicitOperator{A, D, B, T}
     scheme :: A
     density :: D
+    bottom_damping :: B
+    top_damping :: T
 end
 
-DensityWeightedImplicitOperator(scheme) = DensityWeightedImplicitOperator(scheme, nothing)
+DensityWeightedImplicitOperator(scheme, density=nothing) =
+    DensityWeightedImplicitOperator(scheme, density, nothing, nothing)
 
 Adapt.adapt_structure(to, a::DensityWeightedImplicitOperator) =
-    DensityWeightedImplicitOperator(adapt(to, a.scheme), adapt(to, a.density))
+    DensityWeightedImplicitOperator(adapt(to, a.scheme),
+                                    adapt(to, a.density),
+                                    adapt(to, a.bottom_damping),
+                                    adapt(to, a.top_damping))
 
 # `implicit_step!` sees the wrapper, not the scheme, when it decides whether to solve at all.
 BoundaryConditions.needs_implicit_solver(a::DensityWeightedImplicitOperator) =
-    BoundaryConditions.needs_implicit_solver(a.scheme)
+    BoundaryConditions.needs_implicit_solver(a.scheme) ||
+    !isnothing(a.bottom_damping) ||
+    !isnothing(a.top_damping)
 
 # Dispatch rather than a branch: `nothing` defers to the density the solve was called with.
 @inline weighting_density(::Nothing, ρ) = ρ
@@ -157,24 +165,34 @@ end
     return Δt * V⁻¹ / ρᶜ * (Az⁺ * ρᶠ⁺ * max(wⁱ⁺, 0) - Az⁻ * ρᶠ⁻ * min(wⁱ⁻, 0))
 end
 
-# As with the advection coefficients, `ρ` is interpolated in z only, so these are exact for
-# a horizontally-uniform density (the anelastic reference state) at all three z-Center locations.
-# The batched solver evaluates the off-diagonals only for k = 1 … Nz-1, so the divisions below
-# never reach a halo value of `ρ`; the diagonal's `ρᶠ⁺` at k = Nz+1 does, but it only multiplies
-# a `du` that the peripheral-node mask has already zeroed.
+# Staggered density matching `_compute_velocities!` and the explicit dynamic fluxes (`Jᶜz`, `𝒯_uz`,
+# `𝒯_vz` in src/TurbulenceClosures/TurbulenceClosures.jl), so both the implicit diffusion rows and
+# the implicit boundary damping reconstruct the same specific variable `ϕ / ρ_stag` at each field
+# location. The batched solver evaluates the off-diagonals only for k = 1 … Nz-1, so the divisions
+# below never reach a z-halo value of `ρ`; the diagonal's `ρᶠ⁺` at k = Nz+1 does, but it only
+# multiplies a `du` that the peripheral-node mask has already zeroed. Horizontal interpolations at
+# `i = 1` and `j = 1` read `ρ`'s `i - 1` and `j - 1` halos, which the time steppers fill after
+# advancing a prognostic continuity density (`acoustic_rk3_substep_loop!`, `ssp_rk3_substep!`).
+@inline staggered_density(i, j, k, grid, ::Center, ::Center, ::Center, ρ) = densityᶜᶜᶜ(i, j, k, grid, ρ)
+@inline staggered_density(i, j, k, grid, ::Face,   ::Center, ::Center, ρ) = ℑxᶠᵃᵃ(i, j, k, grid, densityᶜᶜᶜ, ρ)
+@inline staggered_density(i, j, k, grid, ::Center, ::Face,   ::Center, ρ) = ℑyᵃᶠᵃ(i, j, k, grid, densityᶜᶜᶜ, ρ)
+@inline staggered_density(i, j, k, grid, ::Center, ::Center, ::Face,   ρ) = densityᶜᶜᶠ(i, j, k, grid, ρ)
+@inline staggered_density(i, j, k, grid, ::Face,   ::Center, ::Face,   ρ) = ℑxᶠᵃᵃ(i, j, k, grid, densityᶜᶜᶠ, ρ)
+@inline staggered_density(i, j, k, grid, ::Center, ::Face,   ::Face,   ρ) = ℑyᵃᶠᵃ(i, j, k, grid, densityᶜᶜᶠ, ρ)
+
 @inline function density_weighted_ivd_upper_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz::Center, Δt, clk, fields, ρ)
     du = _ivd_upper_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
-    ρᶠ = densityᶜᶜᶠ(i, j, k+1, grid, ρ)   # where κₖ₊₁ weights the flux
-    ρᶜ = densityᶜᶜᶜ(i, j, k+1, grid, ρ)   # where qₖ₊₁ is reconstructed as cₖ₊₁ = qₖ₊₁/ρᶜₖ₊₁
-    return du * ρᶠ / ρᶜ
+    ρᶠ = staggered_density(i, j, k+1, grid, ℓx, ℓy, Face(),   ρ)   # where κₖ₊₁ / νₖ₊₁ weights the flux
+    ρᶜ = staggered_density(i, j, k+1, grid, ℓx, ℓy, Center(), ρ)   # where qₖ₊₁ is reconstructed as cₖ₊₁ = qₖ₊₁/ρᶜₖ₊₁
+    return du * safe_divide(ρᶠ, ρᶜ, zero(ρᶠ))
 end
 
 # `k′ = k - 1` (LinearAlgebra.Tridiagonal convention): the coefficient of `q(k′)` in row `k′ + 1`.
 @inline function density_weighted_ivd_lower_diagonal(i, j, k′, grid, clo, K, id, ℓx, ℓy, ℓz::Center, Δt, clk, fields, ρ)
     dl = _ivd_lower_diagonal(i, j, k′, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
-    ρᶠ = densityᶜᶜᶠ(i, j, k′+1, grid, ρ)
-    ρᶜ = densityᶜᶜᶜ(i, j, k′,   grid, ρ)
-    return dl * ρᶠ / ρᶜ
+    ρᶠ = staggered_density(i, j, k′+1, grid, ℓx, ℓy, Face(),   ρ)
+    ρᶜ = staggered_density(i, j, k′,   grid, ℓx, ℓy, Center(), ρ)
+    return dl * safe_divide(ρᶠ, ρᶜ, zero(ρᶠ))
 end
 
 @inline function density_weighted_ivd_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz::Center, Δt, clk, fields, ρ)
@@ -182,14 +200,15 @@ end
     dl  = _ivd_lower_diagonal(i, j, k-1, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
     lin = _implicit_linear_coefficient(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields)
 
-    ρᶜ  = densityᶜᶜᶜ(i, j, k,   grid, ρ)
-    ρᶠ⁺ = densityᶜᶜᶠ(i, j, k+1, grid, ρ)
-    ρᶠ⁻ = densityᶜᶜᶠ(i, j, k,   grid, ρ)
+    ρᶜ  = staggered_density(i, j, k,   grid, ℓx, ℓy, Center(), ρ)
+    ρᶠ⁺ = staggered_density(i, j, k+1, grid, ℓx, ℓy, Face(),   ρ)
+    ρᶠ⁻ = staggered_density(i, j, k,   grid, ℓx, ℓy, Face(),   ρ)
 
     # Both off-diagonal fluxes act on qₖ here, so both divide by ρᶜₖ — not by the neighbors'
     # ρᶜ, which is why this is not `1 - du - dl`. A linear coefficient damps q and c at the
     # same rate, so it is unweighted.
-    return one(grid) - Δt * lin - (du * ρᶠ⁺ + dl * ρᶠ⁻) / ρᶜ
+    off_diagonals = du * ρᶠ⁺ + dl * ρᶠ⁻
+    return one(grid) - Δt * lin - safe_divide(off_diagonals, ρᶜ, zero(off_diagonals))
 end
 
 #####
@@ -224,8 +243,11 @@ end
     ρᶜ⁺ = densityᶜᶜᶜ(i, j, k,   grid, ρ)
     ρᶜ⁻ = densityᶜᶜᶜ(i, j, k-1, grid, ρ)
 
-    # Both stresses act on qₖ here, so both divide by this row's ρᶠₖ — not by the neighbors'.
-    return one(grid) - Δt * lin - (du * ρᶜ⁺ + dl * ρᶜ⁻) / ρᶠ
+    # Boundary and immersed faces carry Dirichlet / NormalFlow values, so mask them to exact
+    # identity rows (`b = 1`, with `c = 0` from `ivd_upper_diagonal`) and guard `ρᶠ = 0`.
+    active = !peripheral_node(i, j, k, grid, ℓx, ℓy, ℓz)
+    off_diagonals = du * ρᶜ⁺ + dl * ρᶜ⁻
+    return one(grid) - (Δt * lin + safe_divide(off_diagonals, ρᶠ, zero(off_diagonals))) * active
 end
 
 #####
@@ -370,6 +392,146 @@ end
     return dl_diff + dl_adv + dl_clo
 end
 
+# For a vertically implicit rate Lϕ + b, the tendency D of the backward Euler step
+# satisfies (I - Δt L) D = Lϕ + b. Build the right-hand side in differences of the
+# specific variable. This avoids subtracting two nearly equal densities after a solve.
+# ϕ is the stage start plus slow forcing, with compression removed. A uniform specific
+# value advected with its carrier has zero diffusive tendency even when Gρ is nonzero.
+@inline function predicted_specific_value(i, j, k, grid, state)
+    (; loc, ρ, ρᵈ⁰, water, ϕ⁰, Gρᵈ, Gϕ, Δt, withheld) = state
+    ρᵈ = staggered_density(i, j, k, grid, loc..., ρᵈ⁰)
+    ρ⁰ = ρᵈ + sum_microphysical_densities(i, j, k, water, keys(water))
+    ρₖ = staggered_density(i, j, k, grid, loc..., ρ)
+    Gρ = staggered_density(i, j, k, grid, loc..., Gρᵈ)
+    @inbounds begin
+        ψ = safe_divide(ϕ⁰[i, j, k], ρ⁰, zero(grid))
+        r = safe_divide(ϕ⁰[i, j, k], ρᵈ, zero(grid))
+        G = Gϕ[i, j, k] - r * Gρ
+    end
+    δϕ = withheld_advection_increment(i, j, k, grid, loc..., Δt, withheld)
+    return ψ + safe_divide(Δt * G + δϕ, ρₖ, zero(grid))
+end
+
+# Adaptive-implicit vertical advection leaves the flux of wⁱ = (1 - s) w to the column solve, so Gϕ
+# lacks it while Gρ is the divergence of the whole mass flux. The predicted value needs both parts,
+# or a uniform specific value is predicted to change and diffuse. The increment over Δt is formed
+# from the coefficients of that solve, at the state ϕ the explicit fraction was evaluated at.
+# `nothing` where the advection withholds nothing.
+withheld_vertical_advection(scheme, w, ρ, ϕ) = nothing
+withheld_vertical_advection(scheme::AIVA, w, ρ, ϕ) = (; scheme, w, ρ, ϕ)
+
+@inline withheld_advection_increment(i, j, k, grid, ℓx, ℓy, ℓz, Δt, ::Nothing) = zero(grid)
+
+# The change of ϕ = ρψ is ψ times that of the carrier mass, plus the advection of ψ by the inflow. The
+# second is bounded by the inflow neighbors where the inflow replaces more than the cell's mass over Δt.
+@inline function withheld_advection_increment(i, j, k, grid, ℓx, ℓy, ℓz, Δt, withheld)
+    (; scheme, w, ρ, ϕ) = withheld
+    k⁺ = min(k + 1, last_level(grid, ℓz))
+    k⁻ = max(k - 1, 1)
+
+    d  = density_weighted_advection_diagonal(i, j, k, grid, scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
+    du = density_weighted_advection_upper_diagonal(i, j, k,  grid, scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
+    dl = density_weighted_advection_lower_diagonal(i, j, k⁻, grid, scheme, w, Δt, ℓx, ℓy, ℓz, ρ) * (k > 1)
+
+    ρₖ = staggered_density(i, j, k,  grid, ℓx, ℓy, ℓz, ρ)
+    ρ⁺ = staggered_density(i, j, k⁺, grid, ℓx, ℓy, ℓz, ρ)
+    ρ⁻ = staggered_density(i, j, k⁻, grid, ℓx, ℓy, ℓz, ρ)
+    @inbounds begin
+        ψ  = safe_divide(ϕ[i, j, k],  ρₖ, zero(grid))
+        ψ⁺ = safe_divide(ϕ[i, j, k⁺], ρ⁺, zero(grid))
+        ψ⁻ = safe_divide(ϕ[i, j, k⁻], ρ⁻, zero(grid))
+    end
+
+    inflow = - du * ρ⁺ - dl * ρ⁻ # du, dl ≤ 0
+    δρ = inflow - d * ρₖ
+    advection = du * ρ⁺ * (ψ - ψ⁺) + dl * ρ⁻ * (ψ - ψ⁻)
+    return ψ * δρ + advection / max(1, safe_divide(inflow, ρₖ, zero(grid)))
+end
+
+# The last level of a column that holds a value: a field on z-faces has one at the lid.
+@inline last_level(grid, ::Center) = grid.Nz
+@inline last_level(grid, ::Face) = grid.Nz + 1
+
+@inline predicted_wall_tendency(i, j, k, k_wall, ψ, source, ::Nothing) = zero(ψ)
+
+@inline function predicted_wall_tendency(i, j, k, k_wall, ψ, source, damping)
+    @inbounds begin
+        b = isnothing(source) ? zero(ψ) : source[i, j, 1]
+        return ifelse(k == k_wall, b - damping[i, j, 1] * ψ, zero(ψ))
+    end
+end
+
+# Oceananigans IMEX walls act on the density, while the specific Robin coefficients
+# above act on ψ. Use the same diagonal and units as the final column solve.
+@inline density_wall_diagonal(i, j, k, grid, loc, clock, fields, ::Nothing) = zero(grid)
+@inline density_wall_diagonal(i, j, k, grid, loc, clock, fields, bc) =
+    boundary_flux_diagonal(i, j, k, grid, loc..., one(grid), clock, fields,
+                           bc.top, bc.bottom, bc.immersed, bc.field)
+
+# The densities where the fluxes above and below ϕ live: faces for a field on z-centers, centers for
+# one on z-faces.
+@inline flux_densities(i, j, k, grid, ℓx, ℓy, ::Center, ρ) =
+    staggered_density(i, j, k+1, grid, ℓx, ℓy, Face(), ρ), staggered_density(i, j, k, grid, ℓx, ℓy, Face(), ρ)
+@inline flux_densities(i, j, k, grid, ℓx, ℓy, ::Face, ρ) =
+    staggered_density(i, j, k, grid, ℓx, ℓy, Center(), ρ), staggered_density(i, j, k-1, grid, ℓx, ℓy, Center(), ρ)
+
+# The predicted value above. The vertical momentum vanishes at the lid.
+@inline value_above(i, j, k, grid, state, ::Center) = predicted_specific_value(i, j, min(k+1, grid.Nz), grid, state)
+@inline function value_above(i, j, k, grid, state, ::Face)
+    ψ⁺ = predicted_specific_value(i, j, min(k+1, grid.Nz), grid, state)
+    return ifelse(k == grid.Nz, zero(ψ⁺), ψ⁺)
+end
+
+# The rate Lϕ of the vertically implicit closures at the predicted state, and the predicted value.
+@inline function predicted_closure_tendency(i, j, k, grid, state, closure, K, id, clock, fields)
+    ℓx, ℓy, ℓz = state.loc
+    ψ = predicted_specific_value(i, j, k, grid, state)
+    ψ⁺ = value_above(i, j, k, grid, state, ℓz)
+    ψ⁻ = predicted_specific_value(i, j, max(k-1, 1), grid, state)
+    du = _ivd_upper_diagonal(i, j, k,   grid, closure, K, id, ℓx, ℓy, ℓz, one(grid), clock, fields)
+    dl = _ivd_lower_diagonal(i, j, k-1, grid, closure, K, id, ℓx, ℓy, ℓz, one(grid), clock, fields)
+    lin = _implicit_linear_coefficient(i, j, k, grid, closure, K, id, ℓx, ℓy, ℓz, state.Δt, clock, fields)
+    ρ⁺, ρ⁻ = flux_densities(i, j, k, grid, ℓx, ℓy, ℓz, state.ρ)
+    ρ = staggered_density(i, j, k, grid, ℓx, ℓy, ℓz, state.ρ)
+    return du * ρ⁺ * (ψ - ψ⁺) + dl * ρ⁻ * (ψ - ψ⁻) + lin * ρ * ψ, ψ
+end
+
+@kernel function _column_tendency_source!(D, grid, state, closure, K, id, clock, fields, flux, boundary)
+    i, j, k = @index(Global, NTuple)
+    Lϕ, ψ = predicted_closure_tendency(i, j, k, grid, state, closure, K, id, clock, fields)
+    bottom = predicted_wall_tendency(i, j, k, 1,       ψ, flux.bottom_explicit, flux.bottom_damping)
+    top    = predicted_wall_tendency(i, j, k, grid.Nz, ψ, flux.top_explicit,    flux.top_damping)
+    d = density_wall_diagonal(i, j, k, grid, state.loc, clock, fields, boundary)
+    ρ = staggered_density(i, j, k, grid, state.loc..., state.ρ)
+    @inbounds D[i, j, k] = Lϕ - d * ρ * ψ + bottom + top
+end
+
+# The deferred damping rate `Γ` of one side (see `flux_split_tendency`) acts on the specific value of
+# its boundary cell `k_boundary`, so it enters that row divided by the live staggered density.
+# TODO: this parallels Oceananigans' `boundary_flux_diagonal`, which multiplies the boundary-cell value
+# of the field being solved for. If `implicit_flux_coefficient` could take a weight on that value
+# (here `1 / ρ_stag`), `λ` would go through the upstream path and these methods and the operator's
+# `bottom_damping` and `top_damping` could be removed.
+@inline deferred_side_damping(i, j, k, k_boundary, grid, ℓx, ℓy, ℓz::Center, Δt, ::Nothing, ρ_diff) = zero(grid)
+
+@inline function deferred_side_damping(i, j, k, k_boundary, grid, ℓx, ℓy, ℓz::Center, Δt, damping, ρ_diff)
+    Γ = @inbounds damping[i, j, 1]
+    ρ_stag = staggered_density(i, j, k, grid, ℓx, ℓy, ℓz, ρ_diff)
+    d = safe_divide(Δt * Γ, ρ_stag, zero(grid))
+    return ifelse(k == k_boundary, d, zero(d))
+end
+
+# Only z-Center fields defer boundary fluxes; the second method resolves the ambiguity of the
+# first with the general one for a z-Center field that defers none.
+@inline deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz,         Δt, ::Nothing, ::Nothing, ρ_diff) = zero(grid)
+@inline deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz::Center, Δt, ::Nothing, ::Nothing, ρ_diff) = zero(grid)
+
+@inline function deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz::Center, Δt, bottom_damping, top_damping, ρ_diff)
+    d_bottom = deferred_side_damping(i, j, k, 1,       grid, ℓx, ℓy, ℓz, Δt, bottom_damping, ρ_diff)
+    d_top    = deferred_side_damping(i, j, k, grid.Nz, grid, ℓx, ℓy, ℓz, Δt, top_damping,    ρ_diff)
+    return d_bottom + d_top
+end
+
 @inline function Solvers.get_coefficient(i, j, k, grid, ::VerticallyImplicitDiffusionDiagonal, p, ::ZDirection,
                                          clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields,
                                          operator::DensityWeightedImplicitOperator, w, ρ,
@@ -379,7 +541,9 @@ end
     d_adv  = density_weighted_advection_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
     d_bc   = boundary_flux_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, top_bc, bottom_bc, immersed_bc, ϕ)
     d_clo  = closure_implicit_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
-    return d_diff + d_adv + d_bc + d_clo
+    d_def  = deferred_boundary_damping_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt,
+                                                operator.bottom_damping, operator.top_damping, ρ_diff)
+    return d_diff + d_adv + d_bc + d_clo + d_def
 end
 
 #####

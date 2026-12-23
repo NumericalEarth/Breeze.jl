@@ -46,6 +46,24 @@ which buoyancy acts tangentially. The temporally filtered surface state of
 [`FilteredSurfaceVelocities`](@ref Breeze.BoundaryConditions.FilteredSurfaceVelocities) is
 supported on the bottom boundary only.
 
+## Wall humidity
+
+The vapor flux relaxes the humidity of the air toward that of air in contact with the wall,
+
+```math
+qᵛˢ = ℋˢ \frac{ϵᵈᵛ pᵛ⁺(Tˢ)}{pˢ - (1 - ϵᵈᵛ) pᵛ⁺(Tˢ)} ,
+```
+
+with the relative humidity ``ℋˢ`` at the wall, the wall temperature ``Tˢ``, the air pressure ``pˢ``
+at the wall, and ``ϵᵈᵛ = Rᵈ / Rᵛ``
+([`saturation_total_specific_moisture`](@ref Breeze.AtmosphereModels.Diagnostics.saturation_total_specific_moisture)).
+The denominator accounts for the dry air that the vapor displaces. Saturated air at the
+temperature of a wet wall then exchanges no vapor with it, and the flux and the stability
+correction of a `PolynomialCoefficient` see the same wall. Without the displacement,
+``ϵᵈᵛ pᵛ⁺ / pˢ`` is smaller by the fraction ``(1 - ϵᵈᵛ) pᵛ⁺ / pˢ``, 1.3% at 300 K and 1000 hPa.
+This applies to every model with a [`BulkVaporFlux`](@ref Breeze.BoundaryConditions.BulkVaporFlux),
+whatever its dynamics.
+
 ## Gustiness
 
 In light wind the resolved wind no longer carries the turbulent exchange at the wall: the

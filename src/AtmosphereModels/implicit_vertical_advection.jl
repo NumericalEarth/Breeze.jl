@@ -51,7 +51,8 @@ end
 #
 # `density` weights the diffusion half when it must differ from the density the solve is
 # called with, which happens only under the acoustic substepper (see `DensityWeightedImplicitOperator`).
-implicit_step_scheme(advection, density=nothing) = DensityWeightedImplicitOperator(advection, density)
+implicit_step_scheme(advection, density=nothing, bottom_damping=nothing, top_damping=nothing) =
+    DensityWeightedImplicitOperator(advection, density, bottom_damping, top_damping)
 
 # Density weighting the advective flux of each prognostic. Momentum and the thermodynamic
 # variable are carried by the continuity density (`ρu = ρᵈ u`, `ρθ = ρᵈ θ`; see `continuity_density`),

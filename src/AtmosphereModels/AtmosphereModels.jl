@@ -167,7 +167,7 @@ export
     # Radiation schedules that the architecture can evaluate
     validate_schedule
 
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, foreach_name, hypotenuse, name_position, unval
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, foreach_name, hypotenuse, name_position, safe_divide, unval
 
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS
 using Adapt: Adapt, adapt

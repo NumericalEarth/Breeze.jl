@@ -35,7 +35,7 @@ using ..AtmosphereModels: AtmosphereModels, grid_moisture_fractions, continuity_
                           total_moisture_density_name, liquid_ice_exner_exponent
 using ..AtmosphereModels.Diagnostics: saturation_total_specific_moisture,
                                       virtual_potential_temperature
-using ..Thermodynamics: saturation_specific_humidity, surface_density, PlanarLiquidSurface,
+using ..Thermodynamics: surface_density, PlanarLiquidSurface,
                         vapor_equivalent_heat_capacity, MoistureMassFractions,
                         VaporEquivalentExponent,
                         LiquidIcePotentialTemperatureState, StaticEnergyState,
@@ -59,6 +59,7 @@ using Oceananigans.Grids: Center, Face, XDirection, YDirection, ZDirection, Abst
 using Oceananigans.Operators: ℑxyᶠᶜᵃ, ℑxyᶜᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑyzᵃᶠᶜ, ℑyzᵃᶜᶠ, ℑxzᶠᵃᶜ, ℑxzᶜᵃᶠ,
                               ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Δxᶜᶜᶜ, Δyᶜᶜᶜ
 using Oceananigans.TurbulenceClosures: closure_required_tracers
+using Oceananigans.Utils: ExplicitTimeDiscretization
 
 using Adapt: Adapt
 using Breeze.Utils: @regional, TYPEDSIGNATURES_WITH_DEFAULTS

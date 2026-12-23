@@ -520,7 +520,7 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
 
     @apply_regionally launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
             substepper.slow_vertical_momentum_tendency,
-            Gⁿ.ρu, Gⁿ.ρv, Gⁿ.ρw,
+            Gⁿ.ρu, Gⁿ.ρv, Gⁿ.ρw, predicted_vertical_stress(substepper.predicted_stress),
             dynamics.pressure,
             dynamics.total_density,
             reference_pressure_field(dynamics.reference_state),
@@ -546,6 +546,76 @@ const PanelBoundaryConditions = FieldBoundaryConditions{<:SeamBoundaryCondition,
 
 fill_local_tendency_halos!(G, boundary_conditions::PanelBoundaryConditions) =
     fill_bottom_and_top_halo!(G.data, boundary_conditions, G.indices, instantiated_location(G), G.grid)
+
+#####
+##### The predicted stress on the contravariant vertical momentum
+#####
+##### The loop advances ρw̃ = ρw − slopeₓ ρu − slopeᵧ ρv, so the stress it feels is
+#####
+#####   D̃ʷ = Dʷ − slopeₓ Dᵘ − slopeᵧ Dᵛ .
+#####
+##### For a flow along the terrain Dʷ offsets most of the slope projections, so predicting only the
+##### horizontal stresses would force ρw̃ with their whole projection. Dʷ is predicted like the
+##### horizontal ones, with the force that leaves ρw̃ steady but for the stress: the slope projection of
+##### the horizontal forces. The vertical force at stage entry would be a poor estimate, since the
+##### vertical pressure gradient and buoyancy adjust acoustically, well within a stage. The bottom value
+##### of Dʷ follows Dᵘ and Dᵛ, as `refresh_bottom_vertical_momentum!` makes ρw|₁ follow ρu and ρv in
+##### the post-loop solves, so that D̃ʷ|₁ = 0.
+#####
+
+predicted_vertical_stress(::Nothing) = nothing
+predicted_vertical_stress(D) = D.ρw
+
+@inline slope_projection(i, j, k, grid, Fᵘ, Fᵛ) =
+    terrain_slope_x_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, Fᵘ) +
+    terrain_slope_y_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, Fᵛ)
+
+function predict_vertical_diffusion!(D, model::TerrainCompressibleModel, U⁰, ρ⁰, Gρ, F, Δt)
+    fill_halo_regions!((F.u, F.v)) # which the projection reads at face i + 1, j + 1 and below the bottom cell
+    @apply_regionally launch_vertical_diffusion_prediction!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
+    return nothing
+end
+
+function launch_vertical_diffusion_prediction!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
+    grid = model.grid
+    arch = architecture(grid)
+    ρ = model.dynamics.dry_density
+    ρw = model.momentum.ρw
+    Gϕ = KernelFunctionOperation{Center, Center, Face}(slope_projection, grid, F.u, F.v)
+    state = (; loc=(Center(), Center(), Face()), ρ, ρᵈ⁰=ρ⁰, water=NamedTuple(), ϕ⁰=U⁰.ρw, Gρᵈ=Gρ, Gϕ, Δt,
+               withheld=nothing)
+    model_fields = Oceananigans.fields(model)
+    scheme = AtmosphereModels.implicit_step_scheme(nothing, ρ)
+    args = implicit_step_solver_arguments(ρw, model.closure, model.closure_fields, nothing,
+                                          model.clock, model_fields, Δt, scheme, nothing, ρ)
+    launch!(arch, grid, :xyz, _vertical_stress_source!, D.ρw, grid, state, args[1], args[2],
+            model.clock, model_fields, D.ρu, D.ρv)
+    solve!(D.ρw, model.timestepper.implicit_solver, D.ρw, args...)
+    launch!(arch, grid, :xyz, _project_vertical_stress!, D.ρw, grid, D.ρu, D.ρv)
+    return nothing
+end
+
+@kernel function _vertical_stress_source!(Dʷ, grid, state, closure, K, clock, fields, Dᵘ, Dᵛ)
+    i, j, k = @index(Global, NTuple)
+    Lρw, _ = AtmosphereModels.predicted_closure_tendency(i, j, k, grid, state, closure, K, nothing, clock, fields)
+    @inbounds Dʷ[i, j, k] = ifelse(k == 1, slope_projection(i, j, 1, grid, Dᵘ, Dᵛ), Lρw)
+end
+
+@kernel function _project_vertical_stress!(Dʷ, grid, Dᵘ, Dᵛ)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Dʷ[i, j, k] = (Dʷ[i, j, k] - slope_projection(i, j, k, grid, Dᵘ, Dᵛ)) * (k > 1)
+end
+
+function remove_predicted_vertical_stress!(model::TerrainCompressibleModel, ρw′, D, Δt)
+    grid = model.grid
+    launch!(architecture(grid), grid, :xyz, _remove_predicted_vertical_stress!, ρw′, D.ρw, Δt)
+    return nothing
+end
+
+@kernel function _remove_predicted_vertical_stress!(ρw′, D̃ʷ, Δt)
+    i, j, k = @index(Global, NTuple)
+    @inbounds ρw′[i, j, k] -= Δt * D̃ʷ[i, j, k]
+end
 
 # `_assemble_terrain_slow_vertical_momentum_tendency!` averages Gρu and Gρv onto cell centers, so
 # it reads them at face i + 1 and j + 1. Where that face is a seam between ranks, no interior launch
@@ -575,7 +645,7 @@ function AtmosphereModels.validate_dynamics_halo(::TerrainCompressibleDynamics, 
 end
 
 @kernel function _assemble_terrain_slow_vertical_momentum_tendency!(Gˢρw̃,
-                                                                    Gⁿρu, Gⁿρv, Gⁿρw,
+                                                                    Gⁿρu, Gⁿρv, Gⁿρw, D̃ʷ,
                                                                     pᴸ, ρᴸ, pᵣ, ρᵣ, ρwᴸ,
                                                                     grid::TerrainFollowingGrid, dynamics, g,
                                                                     vertical_pressure_tendency_factor,
@@ -606,7 +676,8 @@ end
                                 horizontal_slow_tendency -
                                 qᵈ * (vertical_pressure_tendency_factor * ∂z_p′ + g * ρ′ᶜᶜᶠ) +
                                 horizontal_pressure_gradient +
-                                sponge_tendency) * (k > 1)
+                                sponge_tendency +
+                                predicted_diffusion(i, j, k, grid, D̃ʷ)) * (k > 1)
 end
 
 @inline terrain_vertical_pressure_gradient(i, j, k, grid, p, ::Nothing) =

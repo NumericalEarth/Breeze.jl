@@ -32,6 +32,9 @@ const SubstepperFreeMultirateStep = MultirateInfinitesimalStep{<:Any, <:Any, <:A
 
 Oceananigans.prognostic_state(::SubstepperFreeMultirateStep) = nothing
 
+# Without an acoustic loop no wall exchange is deferred past it
+AtmosphereModels.deferred_vertical_boundary_fluxes(::SubstepperFreeMultirateStep) = nothing
+
 function assemble_single_column_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt)
     # The assembly takes each name as a `Val` (`foreach_name`), as in `assemble_stage_forcing!(ts, model, Δt)`
     foreach_name(keys(prognostic_fields(model))) do name

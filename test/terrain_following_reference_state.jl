@@ -10,9 +10,10 @@ using Oceananigans.Grids: XDirection, znode
 using Oceananigans.Models: BoundaryConditionOperation
 using Oceananigans.Operators: Δzᶜᶜᶠ, Δzᶜᶜᶜ
 using Breeze.AtmosphereModels: surface_pressure
+using Breeze.AtmosphereModels.Diagnostics: saturation_total_specific_moisture
 using Breeze.BoundaryConditions: wall_air_pressure, surface_layer_state
 using Breeze.Thermodynamics: hydrostatic_pressure, dry_air_gas_constant, vapor_gas_constant,
-                              potential_temperature_from_temperature, saturation_specific_humidity,
+                              potential_temperature_from_temperature, PlanarLiquidSurface,
                               surface_density, ExnerReferenceState
 using Test
 
@@ -355,7 +356,7 @@ using Test
 
         Jᵛ = Field(BoundaryConditionOperation(model.moisture_density, :bottom, model))
         compute!(Jᵛ)
-        qᵛˢ = saturation_specific_humidity(Tˢ, ρˢ, constants, PlanarLiquidSurface())
+        qᵛˢ = saturation_total_specific_moisture(Tˢ, pˢ_center, constants, PlanarLiquidSurface())
         Jᵛ_expected = ρˢ * Cᴰ * U * qᵛˢ
         @test all(isapprox.(Array(interior(Jᵛ)), Jᵛ_expected; rtol=1e-6))
 
