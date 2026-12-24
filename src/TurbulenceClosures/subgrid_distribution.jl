@@ -176,8 +176,17 @@ end
 @regional SubgridCloudFields
 restart_field_container(::SubgridCloudFields) = true
 
+# `adapt` of a NamedTuple splats it into a Tuple, which allocates and is resolved at run time beyond a few tens of fields: with
+# the ~100 fields of `cloud` that is most of the host time of launching a kernel that takes the closure fields. This method
+# names every field, so the compiler resolves the whole conversion.
+# TODO: belongs in Adapt.jl's `adapt_structure(to, ::NamedTuple)`; remove it once that method is free of the splat.
+@generated function adapt_named_fields(to, fields::NamedTuple{names}) where names
+    adapted = [:(adapt(to, getfield(fields, $n))) for n in 1:length(names)]
+    return :(NamedTuple{names}(($(adapted...),)))
+end
+
 Adapt.adapt_structure(to, f::SubgridCloudFields) =
-    SubgridCloudFields(f.energetics, adapt(to, f.moments), adapt(to, f.cloud),
+    SubgridCloudFields(f.energetics, adapt_named_fields(to, f.moments), adapt_named_fields(to, f.cloud),
                        adapt(to, f.presolve))
 
 build_subgrid_cloud_fields(grid, ::Nothing, static_stability, tracer_names) = nothing
