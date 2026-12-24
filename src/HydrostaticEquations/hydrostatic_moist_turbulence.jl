@@ -1300,11 +1300,12 @@ cloud and the coupling of the cloud to radiation and microphysics are not solved
 
 The surface fluxes are those of `mixing.surface_fluxes`, zero unless set.
 """
-struct ColumnClosureFields{M, L, W, T}
+struct ColumnClosureFields{M, L, W, T, F}
     mixing :: M
     ledger_start :: L  # the ledger of the mixing at the start of the solves of a stage
     ledger_weight :: W # the weight of the solves of the stage in the step (`closure_stage_weight!`)
     trial_velocities :: T # the velocities of the trial momentum solve that gives the shear production
+    velocity_halos_filled :: F # whether the last solves filled the halos of u, v after mixing them (`closure_filled_velocity_halos`)
 end
 
 @regional ColumnClosureFields
@@ -1359,7 +1360,13 @@ function ColumnClosureFields(mixing::MoistTurbulentMixing, grid)
     trial_velocities = (x_velocity = XFaceField(grid), x_velocity★ = XFaceField(grid),
                         y_velocity = YFaceField(grid), y_velocity★ = YFaceField(grid))
     return ColumnClosureFields(mixing, turbulence_ledger(grid), Ref(one(eltype(grid))),
-                               trial_velocities)
+                               trial_velocities, Ref(false))
+end
+
+function AtmosphereModels.closure_filled_velocity_halos(fields::ColumnClosureFields)
+    filled = fields.velocity_halos_filled[]
+    fields.velocity_halos_filled[] = false
+    return filled
 end
 
 # The time stepper solves the closure in every stage, and the change of a stage reaches the end of the step with a
@@ -1529,6 +1536,7 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
         end
         @apply_regionally launch_velocity_mixing!(mixing, model, Δt)
         fill_halo_regions!((u, v))
+        fields.velocity_halos_filled[] = true
     end
 
     thermodynamic_density_name(model.formulation) ∈ names &&

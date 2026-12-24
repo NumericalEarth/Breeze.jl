@@ -123,9 +123,9 @@ end
 # Dynamics without prognostic momentum carry an empty momentum tuple
 fill_horizontal_velocity_halos!(::NamedTuple{()}, args...; kwargs...) = nothing
 
-function fill_prognostic_halo_regions!(model::AtmosphereModel, args::Vararg{Any, N}; kwargs...) where N
+function fill_prognostic_halo_regions!(model::AtmosphereModel, args::Vararg{Any, N}; velocities_filled=false, kwargs...) where N
     momentum = model.momentum
-    fill_horizontal_velocity_halos!(momentum, args...; kwargs...)
+    velocities_filled || fill_horizontal_velocity_halos!(momentum, args...; kwargs...)
     scalars = Base.structdiff(prognostic_fields(model), momentum)
     fill_halo_regions!(scalars, args...; kwargs...)
     return nothing
