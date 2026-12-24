@@ -95,13 +95,13 @@ end
     end
 end
 
-compute_buoyancy_derivatives!(fields, model) = nothing
+compute_buoyancy_derivatives!(fields, model, parameters = :xyz) = nothing
 
-function compute_buoyancy_derivatives!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, model)
+# Over the columns of `parameters`, those on which the evaluation of the closure fields reads the derivatives: they depend
+# on the state of their own cell, whose halos are filled
+function compute_buoyancy_derivatives!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, model, parameters = :xyz)
     grid = model.grid
-    cl = fields.cloud
-    launch!(grid.architecture, grid, :xyz, _compute_buoyancy_derivatives!, cl, grid, applied_flux_state(model))
-    fill_halo_regions!((cl.b_θ, cl.b_qᵛ, cl.b_qˡ, cl.b_qⁱ, cl.b_qᶜ))
+    launch!(grid.architecture, grid, parameters, _compute_buoyancy_derivatives!, fields.cloud, grid, applied_flux_state(model))
     return nothing
 end
 

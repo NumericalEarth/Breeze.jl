@@ -697,13 +697,13 @@ end
 ##### Coupling to the closure
 #####
 
-compute_subgrid_cloud_buoyancy_derivatives!(fields, distribution, model) = compute_buoyancy_derivatives!(fields, model)
+compute_subgrid_cloud_buoyancy_derivatives!(fields, distribution, model, parameters) = compute_buoyancy_derivatives!(fields, model, parameters)
 
 compute_subgrid_cloud_budget_fluxes!(fields, distribution, closure_fields, closure, model, tracers) = nothing
 
 function compute_subgrid_cloud!(fields::SubgridCloudFields, closure_fields, closure, model, tracers, parameters)
     stratification = latent_stratification(closure_static_stability(closure))
-    compute_subgrid_cloud_buoyancy_derivatives!(fields, subgrid_distribution(closure), model)
+    compute_subgrid_cloud_buoyancy_derivatives!(fields, subgrid_distribution(closure), model, parameters)
     compute_subgrid_cloud_budget_fluxes!(fields, subgrid_distribution(closure), closure_fields, closure, model, tracers)
     compute_subgrid_distribution!(fields, closure_fields, closure, model;
                                   moments = !distribution_moments_current(subgrid_distribution(closure)),
