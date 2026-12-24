@@ -272,9 +272,9 @@ end
 #
 #   ρcᵢ ← ρᵢ Σⱼ Vⱼ ρcⱼ / Σⱼ Vⱼ ρⱼ,
 #
-# which keeps the content of the cluster, the sign of ρc and a uniform c. A cluster spans at least half the zonal
-# spacing at the filter's latitude: the time step of the sound waves there, 2.4 a cos(φ₀) Δλ / c, leaves
-# that a Courant number of one for a wind of about 70 m/s.
+# which keeps the content of the cluster, the sign of ρc and a uniform c (see below for potential temperature).
+# A cluster spans at least half the zonal spacing at the filter's latitude: the time step of the sound waves
+# there, 2.4 a cos(φ₀) Δλ / c, leaves that a Courant number of one for a wind of about 70 m/s.
 const cluster_spacing_fraction = 1/2
 
 # The smallest divisor of Nx cells that span the distance, for each packed row
@@ -288,45 +288,30 @@ average_polar_scalars!(::Nothing, model) = nothing
 
 function average_polar_scalars!(filter::MaterializedPolarFilter, model)
     grid = model.grid
+    arch = architecture(grid)
     fields = Oceananigans.prognostic_fields(model)
     unfiltered = (AtmosphereModels.prognostic_dynamics_field_names(model.dynamics)..., :ρu, :ρv, :ρw)
+    θ_name = thermodynamic_density_name(model.formulation)
+    ρ = model.dynamics.dry_density
+    parameters = packed_parameters(filter)
 
     for name in keys(fields)
         name in unfiltered && continue
-        launch!(architecture(grid), grid, packed_parameters(filter), _average_zonal_clusters!, fields[name], grid,
-                filter.cluster_widths, filter.rows, model.dynamics.dry_density,
-                background_potential_temperature(Val(name), model))
+        if name === θ_name
+            launch!(arch, grid, parameters, _pack_specific_value!, filter.buffer, filter.rows, grid.Ny, fields[name], ρ)
+            launch!(arch, grid, parameters, _average_stratified_clusters!, fields[name], grid,
+                    filter.cluster_widths, filter.rows, ρ, filter.buffer)
+        else
+            launch!(arch, grid, parameters, _average_zonal_clusters!, fields[name], grid,
+                    filter.cluster_widths, filter.rows, ρ)
+        end
     end
 
     return nothing
 end
 
-# The potential temperature of the reference state, a function of height alone. Over terrain its variation along
-# the coordinate surfaces is not averaged: that would make a force in an atmosphere at rest.
-struct ReferencePotentialTemperature{R, FT}
-    reference_state :: R
-    gas_constant :: FT
-end
-
-Adapt.adapt_structure(to, θᵣ::ReferencePotentialTemperature) =
-    ReferencePotentialTemperature(adapt(to, θᵣ.reference_state), θᵣ.gas_constant)
-
-background_potential_temperature(name, model) = nothing
-background_potential_temperature(::Val{:ρθ}, model) =
-    reference_potential_temperature(model.dynamics.reference_state, dry_air_gas_constant(model.thermodynamic_constants))
-
-reference_potential_temperature(::Nothing, Rᵈ) = nothing
-reference_potential_temperature(reference_state::ExnerReferenceState, Rᵈ) = ReferencePotentialTemperature(reference_state, Rᵈ)
-
-@inline background_value(i, j, k, grid, ::Nothing) = zero(grid)
-
-@inline function background_value(i, j, k, grid, θᵣ::ReferencePotentialTemperature)
-    ref = θᵣ.reference_state
-    return @inbounds ref.pressure[i, j, k] / (θᵣ.gas_constant * ref.density[i, j, k] * ref.exner_function[i, j, k])
-end
-
 # The first cell of a cluster does the work for all of it
-@kernel function _average_zonal_clusters!(ρc, grid, widths, rows, ρ, background)
+@kernel function _average_zonal_clusters!(ρc, grid, widths, rows, ρ)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, grid.Ny, Center())
     w = @inbounds widths[n]
@@ -335,12 +320,51 @@ end
         mass = zero(grid)
         @inbounds for i′ in i:i+w-1
             V = Vᶜᶜᶜ(i′, j, k, grid)
-            content += V * (ρc[i′, j, k] - ρ[i′, j, k] * background_value(i′, j, k, grid, background))
+            content += V * ρc[i′, j, k]
             mass += V * ρ[i′, j, k]
         end
-        c = content / mass
         @inbounds for i′ in i:i+w-1
-            ρc[i′, j, k] = ρ[i′, j, k] * (c + background_value(i′, j, k, grid, background))
+            ρc[i′, j, k] = ρ[i′, j, k] * content / mass
+        end
+    end
+end
+
+@kernel function _pack_specific_value!(buffer, rows, Ny, ρθ, ρ)
+    i, n, k = @index(Global, NTuple)
+    j = packed_row(n, rows, Ny, Center())
+    @inbounds buffer[i, n, k] = ρθ[i, j, k] / ρ[i, j, k]
+end
+
+# Over terrain the cells of a cluster lie at different heights z. What is averaged is θ - S (z - z̄), with S the mean
+# vertical gradient of the cluster and z̄ its mean height, so that the average leaves a stratified atmosphere at rest.
+# On a flat level this is the average above.
+@kernel function _average_stratified_clusters!(ρθ, grid, widths, rows, ρ, θ)
+    i, n, k = @index(Global, NTuple)
+    j = packed_row(n, rows, grid.Ny, Center())
+    w = @inbounds widths[n]
+    if w > 1 && (i - 1) % w == 0
+        k⁻ = max(k - 1, 1)
+        k⁺ = min(k + 1, grid.Nz)
+        content = zero(grid)
+        moment = zero(grid)
+        mass = zero(grid)
+        δθ = zero(grid)
+        δz = zero(grid)
+        z₁ = znode(i, j, k, grid, Center(), Center(), Center())
+        @inbounds for i′ in i:i+w-1
+            m = Vᶜᶜᶜ(i′, j, k, grid) * ρ[i′, j, k]
+            content += m * θ[i′, n, k]
+            moment += m * (znode(i′, j, k, grid, Center(), Center(), Center()) - z₁)
+            mass += m
+            δθ += θ[i′, n, k⁺] - θ[i′, n, k⁻]
+            δz += znode(i′, j, k⁺, grid, Center(), Center(), Center()) - znode(i′, j, k⁻, grid, Center(), Center(), Center())
+        end
+        θ̄ = content / mass
+        δz̄ = moment / mass
+        ∂z_θ = δθ / δz
+        @inbounds for i′ in i:i+w-1
+            δzᵢ = znode(i′, j, k, grid, Center(), Center(), Center()) - z₁ - δz̄
+            ρθ[i′, j, k] = ρ[i′, j, k] * (θ̄ + ∂z_θ * δzᵢ)
         end
     end
 end
