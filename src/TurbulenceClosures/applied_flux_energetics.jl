@@ -471,17 +471,8 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
     fill_halo_regions!((ρu, ρv))
     fill_halo_regions!((Gⁿ.ρu, Gⁿ.ρv))
     fill_halo_regions!((U⁰.ρu, U⁰.ρv))
-    @apply_regionally launch_applied_flux_kernel!(_stage_combination_kinetic_energy!, grid,
-                                                  closure_fields.subgrid_cloud.cloud.stage_combination,
-                                                  grid, ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv, total_density(model.dynamics),
-                                                  continuity_density(model.dynamics), Δt, α)
-    return nothing
-end
-
-# A kernel of the stage hooks over the interior of one region. The hooks run on the whole model, so on a
-# multi-region grid each of their kernels is launched region by region, between the halo fills of the whole fields.
-function launch_applied_flux_kernel!(kernel!, grid, args...)
-    launch!(grid.architecture, grid, :xyz, kernel!, args...)
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _stage_combination_kinetic_energy!, closure_fields.subgrid_cloud.cloud.stage_combination,
+                              grid, ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv, total_density(model.dynamics), continuity_density(model.dynamics), Δt, α)
     return nothing
 end
 
@@ -542,9 +533,9 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
     i = recombination.stage
 
     injected = solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model)
-    @apply_regionally launch_applied_flux_kernel!(_store_stage_exchange!, grid, storage.exchange[i], cl, injected)
-    @apply_regionally launch_applied_flux_kernel!(_recombine_stage_exchange!, grid, storage.recombined_exchange,
-                                                  storage.exchange[1:i], recombination.tendency_weights)
+    @apply_regionally launch!(arch, grid, :xyz, _store_stage_exchange!, storage.exchange[i], cl, injected)
+    @apply_regionally launch!(arch, grid, :xyz, _recombine_stage_exchange!, storage.recombined_exchange,
+                              storage.exchange[1:i], recombination.tendency_weights)
 
     ρu, ρv = model.momentum.ρu, model.momentum.ρv
     ρuⁿ, ρvⁿ = recombination.step_start_state.ρu, recombination.step_start_state.ρv
@@ -556,9 +547,8 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
     end
     ρus = (ρuⁿ, ntuple(j -> storage.momentum[j].ρu, i - 1)...)
     ρvs = (ρvⁿ, ntuple(j -> storage.momentum[j].ρv, i - 1)...)
-    @apply_regionally launch_applied_flux_kernel!(_stage_recombination_kinetic_energy!, grid, cl.stage_combination, grid, ρus, ρvs,
-                                                  recombination.state_weights, total_density(model.dynamics),
-                                                  continuity_density(model.dynamics))
+    @apply_regionally launch!(arch, grid, :xyz, _stage_recombination_kinetic_energy!, cl.stage_combination, grid, ρus, ρvs,
+                              recombination.state_weights, total_density(model.dynamics), continuity_density(model.dynamics))
     return nothing
 end
 
@@ -572,7 +562,7 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
     fill!(cl.stage_time_step, Δt)
     grid = model.grid
     injected = solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model)
-    @apply_regionally launch_applied_flux_kernel!(_store_stage_exchange!, grid, recombination.storage.recombined_exchange, cl, injected)
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _store_stage_exchange!, recombination.storage.recombined_exchange, cl, injected)
     fill!(cl.stage_combination, 0)
     return nothing
 end
@@ -637,8 +627,8 @@ end
 
 function take_stable_conversion!(closure_fields, closure, model)
     grid = model.grid
-    @apply_regionally launch_applied_flux_kernel!(_take_stable_conversion!, grid, model.tracers[TKE_NAME], closure_fields.Lᵉ,
-                                                  closure_fields.subgrid_cloud.cloud, grid, total_density(model.dynamics))
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _take_stable_conversion!, model.tracers[TKE_NAME], closure_fields.Lᵉ,
+                              closure_fields.subgrid_cloud.cloud, grid, total_density(model.dynamics))
     return nothing
 end
 
@@ -681,11 +671,10 @@ function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::TK
     fields = closure_fields.subgrid_cloud
     grid = model.grid
     ρθ = distribution_potential_temperature_density(model)
-    if !solved_conversions_before_tke_solve(fields, closure, model)
-        @apply_regionally launch_applied_flux_kernel!(_heat_by_implicit_dissipation!, grid, ρθ,
-                                                      fields.cloud, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME],
-                                                      total_density(model.dynamics), continuity_density(model.dynamics), Δt)
-    end
+    solved_conversions_before_tke_solve(fields, closure, model) ||
+        @apply_regionally launch!(grid.architecture, grid, :xyz, _heat_by_implicit_dissipation!, ρθ,
+                                  fields.cloud, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME], total_density(model.dynamics),
+                                  continuity_density(model.dynamics), Δt)
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     name ∈ keys(fields.presolve) && AtmosphereModels.copy_parent!(fields.presolve[name], ρθ)
     return nothing
