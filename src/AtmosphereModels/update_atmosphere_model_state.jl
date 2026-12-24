@@ -487,17 +487,19 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
     ##### Moisture density tendency
     #####
 
-    moist_name = moisture_prognostic_name(model.microphysics)
-    ρq_args = (
-        specific_prognostic_moisture(model),
-        Val(2),
-        Val(moist_name),
-        model.forcing[moist_name],
-        model.advection[moist_name],
-        common_args...)
+    if !(model.moisture_density isa ZeroField) # a dry model has no moisture tendency
+        moist_name = moisture_prognostic_name(model.microphysics)
+        ρq_args = (
+            specific_prognostic_moisture(model),
+            Val(2),
+            Val(moist_name),
+            model.forcing[moist_name],
+            model.advection[moist_name],
+            common_args...)
 
-    Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
-    launch_scalar_tendency!(kernel, arch, grid, Val(moist_name), Gρqᵛᵉ, ρq_args)
+        Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
+        launch_scalar_tendency!(kernel, arch, grid, Val(moist_name), Gρqᵛᵉ, ρq_args)
+    end
 
     #####
     ##### Tracer density tendencies

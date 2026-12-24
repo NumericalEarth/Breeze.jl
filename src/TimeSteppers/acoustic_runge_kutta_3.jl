@@ -548,7 +548,7 @@ AtmosphereModels.timestepper_prognostic_state(timestepper::AcousticTimeStepper, 
 previous_tendency_state(::PreLoopScalarTendencies, timestepper, model) = NamedTuple()
 
 function previous_tendency_state(::PostLoopScalarTendencies, timestepper, model)
-    names = moisture_forcing_names(model.microphysics)
+    names = moisture_forcing_names(model)
     previous_tendencies = NamedTuple{names}(map(name -> previous_scalar_tendency(timestepper, name), names))
     return (; previous_scalar_tendencies = Oceananigans.prognostic_state(previous_tendencies))
 end
@@ -564,6 +564,7 @@ function Oceananigans.restore_prognostic_state!(restored::AcousticTimeStepper, f
 end
 
 restore_previous_tendencies!(::PreLoopScalarTendencies, restored, from) = nothing
+restore_previous_tendencies!(::PostLoopScalarTendencies, restored, ::Nothing) = nothing # dry model
 
 function restore_previous_tendencies!(::PostLoopScalarTendencies, restored, from)
     for name in keys(from)

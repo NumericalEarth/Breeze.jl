@@ -263,7 +263,7 @@ keep_previous_scalar_tendencies!(::Nothing, model) = nothing
 
 function keep_previous_scalar_tendencies!(previous_tendencies, model)
     Gⁿ = model.timestepper.Gⁿ
-    foreach_name(moisture_forcing_names(model.microphysics)) do name_val
+    foreach_name(moisture_forcing_names(model)) do name_val
         name = unval(name_val)
         copyto!(parent(previous_tendencies[name]), parent(Gⁿ[name]))
     end

@@ -124,6 +124,9 @@ Arguments
      full `Δt`. Default: `nothing`. See the "Lagrangian particles" section of the
      documentation for details, including the treatment on terrain-following grids.
 
+   * `moisture_density = ZeroField()` (from `Oceananigans.Fields`) builds a dry model, in which
+     moisture is not prognostic. It requires `microphysics = nothing`.
+
 Example
 =======
 
@@ -191,6 +194,9 @@ function AtmosphereModel(grid;
     validate_microphysics(microphysics, thermodynamic_constants)
     validate_microphysics_formulation(microphysics, formulation, dynamics)
     validate_microphysics_architecture(microphysics, grid.architecture)
+
+    moisture_density isa ZeroField && !isnothing(microphysics) &&
+        throw(ArgumentError("A dry model (moisture_density = ZeroField()) requires microphysics = nothing"))
 
     # Validate that the radiation's solar position can read the clock, and that its schedule
     # can be evaluated on this architecture (before anything is traced)
@@ -262,7 +268,7 @@ function AtmosphereModel(grid;
     regularized_boundary_conditions = regularize_field_boundary_conditions(boundary_conditions, grid, all_names)
 
     # Materialize dynamics and formulation
-    dynamics = materialize_dynamics(dynamics, grid, regularized_boundary_conditions, thermodynamic_constants, microphysics, formulation)
+    dynamics = materialize_dynamics(dynamics, grid, regularized_boundary_conditions, thermodynamic_constants, microphysics, formulation, moisture_density)
     validate_dynamics_halo(dynamics, grid, momentum_advection, closure)
     formulation = materialize_formulation(formulation, dynamics, grid, regularized_boundary_conditions)
 
@@ -516,6 +522,10 @@ end
 
 closure_scalar_names(model::AtmosphereModel) =
     closure_scalar_names(model.formulation, model.microphysics, keys(model.tracers))
+
+# A dry model (`ZeroField` moisture density) has no moisture or condensate densities
+moisture_forcing_names(model::AtmosphereModel) =
+    model.moisture_density isa ZeroField ? () : moisture_forcing_names(model.microphysics)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -877,7 +887,7 @@ function Oceananigans.prognostic_fields(model::AtmosphereModel)
     dynamics_fields = dynamics_prognostic_fields(model.dynamics)
     prognostic_formulation_fields = prognostic_fields(model.formulation)
     moist_name = moisture_prognostic_name(model.microphysics)
-    thermodynamic_fields = merge(prognostic_formulation_fields, NamedTuple{(moist_name,)}((model.moisture_density,)))
+    thermodynamic_fields = merge(prognostic_formulation_fields, moisture_prognostic_fields(moist_name, model.moisture_density))
     μ_names = prognostic_field_names(model.microphysics)
     μ_fields = model.microphysical_fields[μ_names]
     return merge(dynamics_fields, model.momentum, thermodynamic_fields, μ_fields, model.tracers)
