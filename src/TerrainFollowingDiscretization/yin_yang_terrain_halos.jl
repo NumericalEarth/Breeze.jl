@@ -2,7 +2,7 @@
 ##### Terrain on a Yin-Yang grid
 #####
 
-using Oceananigans.MultiRegion: YinYangGrid, YinYangField, MultiRegion
+using Oceananigans.MultiRegion: YinYangGrid, MultiRegion
 using Oceananigans.Utils: getregion
 using Oceananigans.Fields: interior
 
