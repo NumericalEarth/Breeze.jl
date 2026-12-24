@@ -49,6 +49,21 @@ end
         end
     end
 
+    @testset "First stage saves the initial tracer on every step" begin
+        forcing = (; c = (x, y, z, t) -> one(FT))
+        model = AtmosphereModel(grid; tracers=(:c,), forcing)
+        ρ = Array(interior(continuity_density(model.dynamics)))
+        ρc = model.tracers.c
+        initial = model.timestepper.U⁰.c
+        for step in 1:2
+            before = Array(interior(ρc))
+            fill!(parent(initial), FT(NaN))
+            time_step!(model, Δt)
+            @test Array(interior(initial)) == before
+            @test Array(interior(ρc)) ≈ before .+ Δt .* ρ rtol=rtol
+        end
+    end
+
     # Each `update_state!` builds the tendency its stage consumes, so the clock it sees is
     # that stage's abscissa. The trace also pins `clock.stage`, the key per-stage work such
     # as the filtered surface state deduplicates on: it must reach 3.
