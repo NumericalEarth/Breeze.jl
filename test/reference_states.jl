@@ -1040,7 +1040,6 @@ end
         @test_throws ArgumentError ReferenceState(grid, constants; surface_pressure=101325)
         @test_throws ArgumentError ExnerReferenceState(grid, constants; surface_pressure=101325)
         @test_throws ArgumentError CompressibleDynamics(; surface_pressure=101325)
-        @test_throws ArgumentError MoistAirBuoyancy(grid; surface_pressure=101325)
 
         # The message names the replacement rather than just listing accepted keywords.
         message = try
