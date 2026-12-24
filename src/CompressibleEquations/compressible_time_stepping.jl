@@ -399,6 +399,24 @@ end
 ##### Auxiliary dynamics variables (temperature and pressure for compressible)
 #####
 
+# The halos of the temperature and pressure that `compute_auxiliary_dynamics_variables!` diagnoses
+function fill_temperature_and_pressure_halos!(model, grid)
+    fill_halo_regions!(model.temperature)
+    fill_halo_regions!(model.dynamics.pressure)
+    return nothing
+end
+
+# On a multi-region grid the halos of the thermodynamic variables are exchanged with those of the temperature and
+# pressure. The kernel in between reads none of them.
+AtmosphereModels.fill_auxiliary_thermodynamic_halos!(model, ::CompressibleDynamics, ::MultiRegionGrids) = nothing
+
+function fill_temperature_and_pressure_halos!(model, ::MultiRegionGrids)
+    fields = (model.temperature, model.dynamics.pressure, specific_thermodynamic_field(model.formulation),
+              diagnosed_microphysical_fields(model)...)
+    fill_halos_together!(fields, boundary_condition_args(model)...)
+    return nothing
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -449,8 +467,7 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::Compressi
                               model.microphysical_fields,
                               model.thermodynamic_constants)
 
-    fill_halo_regions!(model.temperature)
-    fill_halo_regions!(dynamics.pressure)
+    fill_temperature_and_pressure_halos!(model, grid)
 
     return nothing
 end

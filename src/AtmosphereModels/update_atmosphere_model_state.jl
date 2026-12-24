@@ -397,10 +397,15 @@ function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
                               model.microphysical_fields,
                               model.moisture_density)
 
+    fill_auxiliary_thermodynamic_halos!(model, model.dynamics, grid)
+
+    return nothing
+end
+
+function fill_auxiliary_thermodynamic_halos!(model, dynamics, grid)
     fill_halo_regions!(model.temperature)
     fill_halo_regions!(model.microphysical_fields, boundary_condition_args(model)...)
     fill_halo_regions!(model.formulation)
-
     return nothing
 end
 
