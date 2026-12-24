@@ -10,16 +10,15 @@
 ##### largest one at φ₀, 2 / (a cos(φ₀) Δλ). The zonal mean (m = 0) and every mode the grid at φ₀ resolves
 ##### equally well are untouched. It acts in two places:
 #####
-#####   1. In every acoustic substep the horizontal pressure force is that of 𝒮 p, 𝒮 = s², instead of p:
+#####   1. In every acoustic substep the horizontal pressure force F = -qᵈ ∇ₕ p is replaced by 𝒮 F, 𝒮 = s²:
 #####
-#####          (ρ𝐮)′ += Δτ (Gˢ - qᵈ ∇ₕ 𝒮 [pᴸ - pᵣ + Cᴸ (ρθ)′]).
+#####          (ρ𝐮)′ += Δτ (Gˢ + 𝒮 F).
 #####
-#####      The force stays a gradient, the continuity equation is untouched, and the zonal part of
-#####      ∇ₕ·∇ₕ 𝒮 is bounded by its value at φ₀. It is applied as the correction -Δτ qᵈ ∇ₕ (𝒮 - 1) p
-#####      on the filtered rows alone.
+#####      ∇ₕ·𝒮∇ₕ is symmetric and negative, and its zonal part is bounded by its value at φ₀. The continuity
+#####      equation is untouched. It is applied as the correction Δτ (𝒮 - 1) F on the filtered rows alone.
 #####
-#####   2. Once per stage the slow tendencies are multiplied by 𝒮. For the thermodynamic density this leaves out
-#####      the part that the acoustic loop carries.
+#####   2. Once per stage the slow tendencies of the momentum are multiplied by 𝒮, as the pressure force is, so that a
+#####      balance between them survives. The thermodynamic density is not filtered (see `filter_slow_tendencies!`).
 #####
 
 using Oceananigans.Solvers: FFTW
@@ -46,7 +45,7 @@ struct MaterializedPolarFilter{L, FT, C, S, B, P, F, I}
     latitude :: L
     minimum_zonal_spacing :: FT
     rows :: Int
-    pressure_correction_factors :: C # (sₘ² - 1) / Nx at cell centers
+    force_correction_factors :: C    # (sₘ² - 1) / Nx at cell centers and at y faces
     slow_tendency_factors :: S       # sₘ² / Nx at cell centers and at y faces
     buffer :: B
     spectrum :: P
@@ -90,7 +89,8 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
 
     modes = 0:Nx÷2
     device(a) = on_architecture(arch, convert(Array{FT, 3}, reshape(a, length(modes), 2rows, 1)))
-    pressure_correction_factors = device([(transfer(m, φ)^2 - 1) / Nx for m in modes, φ in center_latitudes])
+    force_correction_factors = (center = device([(transfer(m, φ)^2 - 1) / Nx for m in modes, φ in center_latitudes]),
+                                face   = device([(transfer(m, φ)^2 - 1) / Nx for m in modes, φ in face_latitudes]))
     slow_tendency_factors = (center = device([transfer(m, φ)^2 / Nx for m in modes, φ in center_latitudes]),
                              face   = device([transfer(m, φ)^2 / Nx for m in modes, φ in face_latitudes]))
 
@@ -101,7 +101,7 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
 
     minimum_zonal_spacing = convert(FT, grid.radius * cosd(φ₀) * 2π / Nx)
 
-    return MaterializedPolarFilter(φ₀, minimum_zonal_spacing, rows, pressure_correction_factors, slow_tendency_factors,
+    return MaterializedPolarFilter(φ₀, minimum_zonal_spacing, rows, force_correction_factors, slow_tendency_factors,
                                    buffer, spectrum, forward_transform, backward_transform)
 end
 
@@ -124,136 +124,135 @@ end
 
 packed_parameters(filter) = KernelParameters(size(filter.buffer), (0, 0, 0))
 
-# The packed rows seen as a field on the whole grid that vanishes on the rows between them
-struct PolarRows{FT, A} <: AbstractArray{FT, 3}
+# The packed rows of a field at `y_location` seen on the whole grid, periodic in x and zero on every other row.
+struct PolarRows{L, FT, A} <: AbstractArray{FT, 3}
     data :: A
     rows :: Int
     Ny :: Int
+    y_location :: L
 end
 
-PolarRows(data, rows, Ny) = PolarRows{eltype(data), typeof(data)}(data, rows, Ny)
-Adapt.adapt_structure(to, p::PolarRows) = PolarRows(adapt(to, p.data), p.rows, p.Ny)
+PolarRows(data, rows, Ny, ℓy) = PolarRows{typeof(ℓy), eltype(data), typeof(data)}(data, rows, Ny, ℓy)
+Adapt.adapt_structure(to, p::PolarRows) = PolarRows(adapt(to, p.data), p.rows, p.Ny, p.y_location)
 Base.size(p::PolarRows) = (size(p.data, 1), p.Ny, size(p.data, 3))
 
-Base.@propagate_inbounds function Base.getindex(p::PolarRows{FT}, i, j, k) where FT
-    south = j ≤ p.rows
-    north = j > p.Ny - p.rows
-    n = ifelse(south, max(j, 1), min(max(j - p.Ny + 2p.rows, 1), 2p.rows))
-    return ifelse(south | north, p.data[i, n, k], zero(FT))
-end
+@inline first_packed_row(::Center) = 1
+@inline first_packed_row(::Face) = 2
 
-struct UnitCoefficient{FT} <: AbstractArray{FT, 3} end
-Base.size(::UnitCoefficient) = (1, 1, 1)
-Base.@propagate_inbounds Base.getindex(::UnitCoefficient{FT}, i, j, k) where FT = one(FT)
+Base.@propagate_inbounds function Base.getindex(p::PolarRows{L, FT}, i, j, k) where {L, FT}
+    Nx = size(p.data, 1)
+    i′ = ifelse(i > Nx, i - Nx, ifelse(i < 1, i + Nx, i))
+    j₁ = first_packed_row(p.y_location)
+    south = (j ≥ j₁) & (j < j₁ + p.rows)
+    north = (j > p.Ny - p.rows) & (j ≤ p.Ny)
+    n = ifelse(south, j - j₁ + 1, ifelse(north, j - p.Ny + 2p.rows, 1))
+    return ifelse(south | north, p.data[i′, n, k], zero(FT))
+end
 
 #####
 ##### Pressure force of the acoustic substeps
 #####
 
-correct_polar_pressure_force!(::Nothing, substepper, model, Δτ) = nothing
+correct_polar_pressure_force!(::Nothing, substepper, model, Δτᵐ, Δτʷ) = nothing
 
-# Replace the horizontal force of p by that of 𝒮 p on the filtered rows, after `explicit_horizontal_step!` has
-# applied that of p over Δτ with the same (ρθ)′.
-function correct_polar_pressure_force!(filter::MaterializedPolarFilter, substepper, model, Δτ)
+# Replace the horizontal pressure force F by 𝒮 F on the filtered rows, after `explicit_horizontal_step!` has
+# applied F over Δτᵐ with the same (ρθ)′. The force at constant height is filtered, not the pressure on the
+# coordinate surfaces: over terrain the pressure of an atmosphere at rest varies along them, and a filter
+# would turn that into a force. Over terrain the change of the force also acts, over Δτʷ, on the contravariant
+# vertical momentum that the column solve advances.
+function correct_polar_pressure_force!(filter::MaterializedPolarFilter, substepper, model, Δτᵐ, Δτʷ)
+    ρu′, ρv′, ρw′ = substepper.momentum_perturbation
+    correct_polar_pressure_force!(ρu′, ρw′, XDirection(), Center(), filter, substepper, model, Δτᵐ, Δτʷ)
+    correct_polar_pressure_force!(ρv′, ρw′, YDirection(), Face(), filter, substepper, model, Δτᵐ, Δτʷ)
+    return nothing
+end
+
+function correct_polar_pressure_force!(ρuₕ′, ρw′, direction, ℓy, filter, substepper, model, Δτᵐ, Δτʷ)
     grid = model.grid
     arch = architecture(grid)
-    Ny = size(grid, 2)
     parameters = packed_parameters(filter)
 
-    launch!(arch, grid, parameters, _pack_pressure_deviation!, filter.buffer, filter.rows, Ny,
-            model.dynamics.pressure, reference_pressure_field(model.dynamics.reference_state),
-            substepper.density_potential_temperature_perturbation,
+    launch!(arch, grid, parameters, _pack_pressure_force!, filter.buffer, filter.rows, direction, ℓy, grid,
+            model.dynamics, substepper.density_potential_temperature_perturbation,
             substepper.linearization_pressure_coefficient)
 
-    apply_zonal_factors!(filter, filter.pressure_correction_factors)
+    apply_zonal_factors!(filter, ℓy isa Face ? filter.force_correction_factors.face : filter.force_correction_factors.center)
 
-    correction = PolarRows(filter.buffer, filter.rows, Ny)
-    launch!(arch, grid, parameters, _correct_polar_momentum!,
-            substepper.momentum_perturbation.u, substepper.momentum_perturbation.v,
-            grid, model.dynamics, filter.rows, Δτ, correction)
+    launch!(arch, grid, parameters, _add_polar_force!, ρuₕ′, filter.rows, grid.Ny, ℓy, Δτᵐ, filter.buffer)
+    δF = PolarRows(filter.buffer, filter.rows, grid.Ny, ℓy)
+    project_polar_force_onto_slopes!(ρw′, grid, model.dynamics, direction, filter, δF, Δτʷ)
 
     return nothing
 end
 
-@inline reference_value(::Nothing, i, j, k) = false
-Base.@propagate_inbounds reference_value(pᵣ, i, j, k) = pᵣ[i, j, k]
+# Terrain-following dynamics extend this
+project_polar_force_onto_slopes!(ρw′, grid, dynamics, direction, filter, δF, Δτʷ) = nothing
 
-@kernel function _pack_pressure_deviation!(buffer, rows, Ny, pᴸ, pᵣ, ρθ′, Cᴸ)
+@inline horizontal_pressure_force(i, j, k, grid, ::XDirection, dynamics, ρθ′, Cᴸ) =
+    - AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics) *
+        (AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics) + ∇ˣp′(i, j, k, grid, dynamics, ρθ′, Cᴸ))
+
+@inline horizontal_pressure_force(i, j, k, grid, ::YDirection, dynamics, ρθ′, Cᴸ) =
+    - AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics) *
+        (AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics) + ∇ʸp′(i, j, k, grid, dynamics, ρθ′, Cᴸ))
+
+
+@kernel function _pack_pressure_force!(buffer, rows, direction, ℓy, grid, dynamics, ρθ′, Cᴸ)
     i, n, k = @index(Global, NTuple)
-    j = packed_row(n, rows, Ny, Center())
-    @inbounds buffer[i, n, k] = pᴸ[i, j, k] - reference_value(pᵣ, i, j, k) + Cᴸ[i, j, k] * ρθ′[i, j, k]
+    j = packed_row(n, rows, grid.Ny, ℓy)
+    @inbounds buffer[i, n, k] = horizontal_pressure_force(i, j, k, grid, direction, dynamics, ρθ′, Cᴸ)
 end
 
-@kernel function _correct_polar_momentum!(ρu′, ρv′, grid, dynamics, rows, Δτ, δp)
+@kernel function _add_polar_force!(ρuₕ′, rows, Ny, ℓy, Δτ, δF)
     i, n, k = @index(Global, NTuple)
-    unit = UnitCoefficient{eltype(grid)}()
-    jᶜ = packed_row(n, rows, grid.Ny, Center())
-    jᶠ = packed_row(n, rows, grid.Ny, Face())
-    qᵈˣ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, jᶜ, k, grid, dynamics)
-    qᵈʸ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, jᶠ, k, grid, dynamics)
-    @inbounds begin
-        ρu′[i, jᶜ, k] -= Δτ * qᵈˣ * ∇ˣp′(i, jᶜ, k, grid, dynamics, δp, unit)
-        ρv′[i, jᶠ, k] -= Δτ * qᵈʸ * ∇ʸp′(i, jᶠ, k, grid, dynamics, δp, unit)
-    end
+    j = packed_row(n, rows, Ny, ℓy)
+    @inbounds ρuₕ′[i, j, k] += Δτ * δF[i, n, k]
 end
 
 #####
 ##### Slow tendencies
 #####
-
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Multiply the zonal modes of the tendency `G` poleward of the latitude of `filter` by sₘ². With `fast`, the part of `G`
-that the acoustic loop carries, only `G - fast` is filtered. `y_location` is `Face()` for the meridional momentum.
+Multiply the zonal modes of the tendency `G` poleward of the latitude of `filter` by sₘ². `y_location` is `Face()`
+for the meridional momentum.
 """
-filter_slow_tendency!(::Nothing, grid, G, fast = nothing, y_location = Center()) = nothing
+filter_slow_tendency!(::Nothing, grid, G, y_location = Center()) = nothing
 
-function filter_slow_tendency!(filter::MaterializedPolarFilter, grid, G, fast = nothing, y_location = Center())
+function filter_slow_tendency!(filter::MaterializedPolarFilter, grid, G, y_location = Center())
     arch = architecture(grid)
     Ny = size(grid, 2)
     parameters = packed_parameters(filter)
     factors = y_location isa Face ? filter.slow_tendency_factors.face : filter.slow_tendency_factors.center
-    launch!(arch, grid, parameters, _pack_slow_tendency!, filter.buffer, filter.rows, Ny, y_location, G, fast)
+    launch!(arch, grid, parameters, _pack_polar_rows!, filter.buffer, filter.rows, Ny, y_location, G)
     apply_zonal_factors!(filter, factors)
-    launch!(arch, grid, parameters, _unpack_slow_tendency!, G, filter.rows, Ny, y_location, filter.buffer, fast)
+    launch!(arch, grid, parameters, _unpack_polar_rows!, G, filter.rows, Ny, y_location, filter.buffer)
     return nothing
 end
 
-@kernel function _pack_slow_tendency!(buffer, rows, Ny, y_location, G, fast)
+@kernel function _pack_polar_rows!(buffer, rows, Ny, y_location, G)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, Ny, y_location)
-    @inbounds buffer[i, n, k] = G[i, j, k] - reference_value(fast, i, j, k)
+    @inbounds buffer[i, n, k] = G[i, j, k]
 end
 
-@kernel function _unpack_slow_tendency!(G, rows, Ny, y_location, buffer, fast)
+@kernel function _unpack_polar_rows!(G, rows, Ny, y_location, buffer)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, Ny, y_location)
-    @inbounds G[i, j, k] = buffer[i, n, k] + reference_value(fast, i, j, k)
+    @inbounds G[i, j, k] = buffer[i, n, k]
 end
 
-filter_slow_tendencies!(::Nothing, model, fast) = nothing
+filter_slow_tendencies!(::Nothing, model) = nothing
 
-# Filter the slow tendencies of the momentum and of the thermodynamic density, before a stage's forcing is
-# assembled. The acoustic loop carries -∇·(θᴸ ρ𝐮), evaluated here into `fast` or, where the time stepper does
-# not hold it, into scratch that is free between two loops.
-function filter_slow_tendencies!(filter::MaterializedPolarFilter, model, fast)
+# Filter the slow tendencies of the momentum, before a stage's forcing is assembled. The thermodynamic density is
+# left alone: filtering its slow tendency along terrain-following surfaces drives a growing motion in an atmosphere
+# at rest over steep terrain, and separates its sources from those of the water species, which are not filtered.
+function filter_slow_tendencies!(filter::MaterializedPolarFilter, model)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
-    substepper = model.timestepper.substepper
-    Gρᵡ = Gⁿ[thermodynamic_density_name(model.formulation)]
-    fast = thermodynamic_fast_part(fast, substepper, model)
-    filter_slow_tendency!(filter, grid, Gρᵡ, fast)
     filter_slow_tendency!(filter, grid, Gⁿ.ρu)
-    filter_slow_tendency!(filter, grid, Gⁿ.ρv, nothing, Face())
+    filter_slow_tendency!(filter, grid, Gⁿ.ρv, Face())
     filter_slow_tendency!(filter, grid, Gⁿ.ρw)
     return nothing
-end
-
-thermodynamic_fast_part(fast, substepper, model) = fast
-
-function thermodynamic_fast_part(::Nothing, substepper, model)
-    fast = substepper.stage_end_moisture_content
-    compute_linearized_thermodynamic_flux_divergence!(fast, substepper, model)
-    return fast
 end

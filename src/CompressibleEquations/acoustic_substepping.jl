@@ -2107,7 +2107,7 @@ close_horizontal_momentum_substeps!(::ForwardBackwardSubsteps, substepper, model
 function close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ)
     @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper,
                                                 regional_substep_view(model), Δτ, Δτ / 2)
-    correct_polar_pressure_force!(substepper.polar_filter, substepper, model, Δτ / 2)
+    correct_polar_pressure_force!(substepper.polar_filter, substepper, model, Δτ / 2, zero(Δτ))
     return nothing
 end
 
@@ -3024,7 +3024,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # substep before when that is fused into this step.
     @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper, model,
                                                 stage.Δτ, Δτᵐ)
-    correct_polar_pressure_force!(substepper.polar_filter, substepper, model, Δτᵐ)
+    correct_polar_pressure_force!(substepper.polar_filter, substepper, model, Δτᵐ, stage.Δτ)
 
     # Distributed and multi-region exchanges only (`fill_substep_halos!`), here and below: the kernels
     # read no other halos.

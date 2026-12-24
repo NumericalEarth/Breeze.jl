@@ -1020,7 +1020,7 @@ function assemble_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt)
     θ_name = thermodynamic_density_name(model.formulation)
     C = fast_tendency_scratch(ts, θ_name)
     compute_fast_thermodynamic_tendency!(ts.storage, C, ts.substepper, model)
-    filter_slow_tendencies!(ts.substepper.polar_filter, model, C)
+    filter_slow_tendencies!(ts.substepper.polar_filter, model)
     compute_pressure_remainder!(ts.step_start, ts.substepper, model, ts.Uⁿ)
     assemble_transport_density_tendency!(ts, model, Δt)
     foreach_name(pre_loop_assembly_names(ts.scalar_tendencies, model)) do name
