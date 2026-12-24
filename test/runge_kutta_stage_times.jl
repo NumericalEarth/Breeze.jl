@@ -50,7 +50,7 @@ end
     end
 
     @testset "First stage saves the initial tracer on every step" begin
-        forcing = (; c = (x, y, z, t) -> one(FT))
+        forcing = (; c = (x, y, z, t) -> one(x))
         model = AtmosphereModel(grid; tracers=(:c,), forcing)
         ρ = Array(interior(continuity_density(model.dynamics)))
         ρc = model.tracers.c
