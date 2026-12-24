@@ -1331,12 +1331,13 @@ as the subgrid cloud of the model's closure.
 
 The surface fluxes are those of `mixing.surface_fluxes`, zero unless set.
 """
-struct ColumnClosureFields{M, SG, L, W, T}
+struct ColumnClosureFields{M, SG, L, W, T, F}
     mixing :: M
     subgrid_cloud :: SG
     ledger_start :: L  # the ledger of the mixing at the start of the solves of a stage
     ledger_weight :: W # the weight of the solves of the stage in the step (`closure_stage_weight!`)
     trial_velocities :: T # the velocities of the trial momentum solve that gives the shear production
+    velocity_halos_filled :: F # whether the last solves filled the halos of u, v after mixing them (`closure_filled_velocity_halos`)
 end
 
 @regional ColumnClosureFields
@@ -1389,7 +1390,13 @@ function ColumnClosureFields(mixing::MoistTurbulentMixing, grid)
     trial_velocities = (x_velocity = XFaceField(grid), x_velocity★ = XFaceField(grid),
                         y_velocity = YFaceField(grid), y_velocity★ = YFaceField(grid))
     return ColumnClosureFields(mixing, mixing.closure_fields.subgrid_cloud, turbulence_ledger(grid), Ref(one(eltype(grid))),
-                               trial_velocities)
+                               trial_velocities, Ref(false))
+end
+
+function AtmosphereModels.closure_filled_velocity_halos(fields::ColumnClosureFields)
+    filled = fields.velocity_halos_filled[]
+    fields.velocity_halos_filled[] = false
+    return filled
 end
 
 # The time stepper solves the closure in every stage, and the change of a stage reaches the end of the step with a
@@ -1485,8 +1492,8 @@ function prepare_column_closure!(mixing, model)
 
     compute_physical_heights!(mixing.heights, model)
 
+    # The kernels of the closure read e = ρe/ρ in its own column only: its halos are not filled
     @apply_regionally launch_specific_energies!(mixing, model)
-    fill_halo_regions!(mixing.scratch.specific_turbulent_kinetic_energy)
 
     # No subgrid cloud here: `closure_after_first_solves!`, which always follows in the stage, diagnoses it
     # again, and nothing reads it in between (the kernels of the closure see `without_subgrid_cloud`)
@@ -1500,7 +1507,6 @@ end
 function AtmosphereModels.closure_after_first_solves!(fields::ColumnClosureFields, closure, model, Δt)
     mixing = fields.mixing
     C = mixing.scratch.conductances
-    fill_halo_regions!(mixing.scratch.specific_turbulent_kinetic_energy)
     @apply_regionally launch_diffusivities_in_height!(mixing, model, false)
     fill_halo_regions!(C.momentum)
     clip_negative_halo_diffusivities!(tuple(C.momentum), model.grid)
@@ -1563,6 +1569,7 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
         end
         @apply_regionally launch_velocity_mixing!(mixing, model, Δt)
         fill_halo_regions!((u, v))
+        fields.velocity_halos_filled[] = true
     end
 
     thermodynamic_density_name(model.formulation) ∈ names &&

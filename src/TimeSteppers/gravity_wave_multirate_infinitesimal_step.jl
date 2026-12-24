@@ -850,6 +850,8 @@ function OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, �
     freeze_gravity_wave_linearization!(substepper, model)
     wave_speed = maximum_gravity_wave_speed(model)
 
+    AtmosphereModels.closure_filled_velocity_halos(model.closure_fields) # forget a fill of an earlier step
+
     for i in 1:stages
         # `update_state!` built the full tendencies of the state the stage starts from
         compute_flux_bc_tendencies!(model)
@@ -866,7 +868,10 @@ function OceananigansTimeSteppers.time_step!(model::GravityWaveMultirateModel, �
         if i < stages
             cⁱ⁻¹ = i == 1 ? zero(eltype(tableau.c)) : tableau.c[i-1]
             tick_stage!(model.clock, (tableau.c[i] - cⁱ⁻¹) * Δt)
-            update_state!(model, callbacks; compute_tendencies = true)
+            # The closure solves of the stage end with the halo fill of the velocities they mixed, and nothing changes
+            # the velocities after them: `update_state!` fills the other prognostics only
+            velocities_filled = AtmosphereModels.closure_filled_velocity_halos(model.closure_fields)
+            update_state!(model, callbacks; compute_tendencies = true, velocities_filled)
         end
     end
 

@@ -37,23 +37,25 @@ end
 # prognostic fields by a full `Δt` and so must run exactly once per step — the
 # time-steppers invoke it directly. (The tendency-interface microphysics still runs
 # every RK stage as part of `compute_tendencies!`.)
-TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendencies=true) =
-    update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
+TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendencies=true, velocities_filled=false) =
+    update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies, velocities_filled)
 
 # `update_state!` after a step's first stage, which has already checked the radiation schedule
 update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true) =
     update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies)
 
-function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; compute_tendencies)
+function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; compute_tendencies, velocities_filled=false)
     fix_negative_moisture!(model)  # fix negative moisture from advection
     compute_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)
     @apply_regionally tracer_density_to_specific!(model) # convert tracer density to specific tracer distribution
 
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
+    # `velocities_filled`: the halos of the horizontal velocities are those of their last change already
+    # (`closure_filled_velocity_halos`), and only the other prognostics are filled.
     # Synchronous: nothing completes an asynchronous fill here, so on a `Distributed` grid the halos
     # of every prognostic that is not filled again below (the tracers) would never be received.
-    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...; velocities_filled)
     compute_auxiliary_variables!(model; fill_momentum = false) # momentum ⊂ prognostic_fields, filled just above
     update_boundary_conditions!(prognostic_fields(model), model)
     update_radiation_fluxes!(model.radiation, model)
@@ -921,6 +923,15 @@ state at the end of the time step, so that what the closure books over the stage
 weight. The time steppers call it before the solves of every stage. The default does nothing.
 """
 closure_stage_weight!(closure_fields, weight) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether the implicit solves of the closure filled the halos of the horizontal velocities after their last change
+(and forget it: a second call returns `false`). A time stepper whose next `update_state!` follows the solves with
+nothing that changes the velocities in between may then skip their halo fill. The default is `false`.
+"""
+closure_filled_velocity_halos(closure_fields) = false
 
 #####
 ##### The hooks of a tuple of closures: each member's, in the order of the tuple
