@@ -104,7 +104,7 @@ Fields:
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
   on other grids.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PF}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -150,6 +150,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     time_averaged_vertical_velocity_cache :: TWC  # acoustic-mean w the moisture and tracer tendencies were built with
     implicit_advection_solver :: IS               # factorized solver of the (ρθ)′ implicit-advection system, factored per stage; `nothing` without AIVA
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
+    polar_filter :: PF                            # zonal filter of the rows next to the poles (see polar_filter.jl); `nothing` without one
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -185,7 +186,8 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.density_cache),
                        adapt(to, a.time_averaged_vertical_velocity_cache),
                        adapt(to, a.implicit_advection_solver),
-                       adapt(to, a.seam_face_velocities))
+                       adapt(to, a.seam_face_velocities),
+                       adapt(to, a.polar_filter))
 
 @regional AcousticSubstepper
 
@@ -333,7 +335,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     ω = convert(FT, split_explicit.forward_weight)
 
     acoustic_cfl = convert(FT, split_explicit.acoustic_cfl)
-    Δx_min = convert(FT, minimum_horizontal_spacing(grid))
+    polar_filter = materialize_polar_filter(grid, split_explicit.polar_filter)
+    Δx_min = convert(FT, minimum_horizontal_spacing(grid, polar_filter))
     thermodynamic_tendency_factor = convert(FT, split_explicit.thermodynamic_tendency_factor)
     vertical_momentum_tendency_factor = convert(FT, split_explicit.vertical_momentum_tendency_factor)
     vertical_pressure_tendency_factor = convert(FT, split_explicit.vertical_pressure_tendency_factor)
@@ -421,7 +424,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               density_cache,
                               time_averaged_vertical_velocity_cache,
                               implicit_advection_solver,
-                              seam_face_velocities)
+                              seam_face_velocities,
+                              polar_filter)
 end
 
 # One layer of faces per panel edge, where the halo fill of the time-averaged velocities is replaced
@@ -2100,9 +2104,12 @@ close_horizontal_momentum_substeps!(::ForwardBackwardSubsteps, substepper, model
     apply_divergence_damping!(fused_divergence_damping(substepper.damping), substepper, model.grid, Δτ,
                               model.thermodynamic_constants)
 
-close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ) =
+function close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ)
     @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper,
                                                 regional_substep_view(model), Δτ, Δτ / 2)
+    correct_polar_pressure_force!(substepper.polar_filter, substepper, model, Δτ / 2)
+    return nothing
+end
 
 # Build per-column predictors `ρ′★`, `ρθ′★` (cell centers) AND
 # the explicit RHS for the tridiagonal `(ρw)′ᵐ⁺` solve at z-faces.
@@ -3015,6 +3022,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # substep before when that is fused into this step.
     @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper, model,
                                                 stage.Δτ, Δτᵐ)
+    correct_polar_pressure_force!(substepper.polar_filter, substepper, model, Δτᵐ)
 
     # Distributed and multi-region exchanges only (`fill_substep_halos!`), here and below: the kernels
     # read no other halos.

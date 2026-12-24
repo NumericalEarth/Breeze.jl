@@ -4,6 +4,7 @@ using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_f
                                scalar_advective_tendency, specific_scalar_fields,
                                StageRecombination, build_closure_stage_storage
 using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_divergence!,
+                                    filter_slow_tendencies!,
                                     StageEntryForceRemainder, stage_entry_force_remainder,
                                     step_start_force_state, store_step_start_force_state!,
                                     compute_pressure_remainder!,
@@ -1019,6 +1020,7 @@ function assemble_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt)
     θ_name = thermodynamic_density_name(model.formulation)
     C = fast_tendency_scratch(ts, θ_name)
     compute_fast_thermodynamic_tendency!(ts.storage, C, ts.substepper, model)
+    filter_slow_tendencies!(ts.substepper.polar_filter, model, C)
     compute_pressure_remainder!(ts.step_start, ts.substepper, model, ts.Uⁿ)
     assemble_transport_density_tendency!(ts, model, Δt)
     foreach_name(pre_loop_assembly_names(ts.scalar_tendencies, model)) do name
