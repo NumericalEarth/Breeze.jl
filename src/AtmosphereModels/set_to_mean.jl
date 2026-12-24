@@ -39,7 +39,7 @@ function rescale_density_weighted_fields!(model, ρ⁻)
         parent(field) .*= parent(ρ) ./ parent(ρ⁻)
     end
 
-    parent(model.moisture_density) .*= parent(ρ) ./ parent(ρ⁻)
+    model.moisture_density isa ZeroField || (parent(model.moisture_density) .*= parent(ρ) ./ parent(ρ⁻))
 
     μ_names = prognostic_field_names(model.microphysics)
     for name in μ_names
@@ -70,7 +70,7 @@ function rescale_dry_density_weighted_fields!(model, ρᵈ⁻)
 end
 
 function scale_total_density_weighted_fields!(model, ρ, ρ⁻)
-    parent(model.moisture_density) .*= parent(ρ) ./ parent(ρ⁻)
+    model.moisture_density isa ZeroField || (parent(model.moisture_density) .*= parent(ρ) ./ parent(ρ⁻))
 
     μ_names = prognostic_field_names(model.microphysics)
     for name in μ_names

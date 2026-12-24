@@ -685,6 +685,10 @@ The physical meaning of the prognostic moisture field depends on the scheme:
 """
 moisture_prognostic_name(::Nothing) = :ρqᵛ
 
+# The prognostic moisture density, keyed by `name`: none in a dry model (`ZeroField` moisture density)
+moisture_prognostic_fields(name, moisture_density) = NamedTuple{(name,)}((moisture_density,))
+moisture_prognostic_fields(name, ::ZeroField) = NamedTuple()
+
 """
     total_moisture_density_name
 

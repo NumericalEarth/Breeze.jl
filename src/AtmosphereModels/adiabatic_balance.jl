@@ -226,6 +226,8 @@ adiabatic_field(twin_field) =
                        adiabatic_scalar_bcs(twin_field.boundary_conditions),
                        twin_field.indices, twin_field.operand, twin_field.status)
 
+adiabatic_field(moisture_density::ZeroField) = moisture_density # dry model
+
 function assemble_adiabatic_twin(model::AtmosphereModel, twin_dynamics)
     grid        = model.grid
     arch        = model.architecture

@@ -59,6 +59,9 @@ buoyancy-flux source of the static energy equation below. In the code the weight
 `dynamics_mass_fractionᶠᶜᶜ` and its ``ᶜᶠᶜ``/``ᶜᶜᶠ`` counterparts, a ratio of face-interpolated
 densities so the discrete gravitational force is exactly ``-g \, ℑ^z(ρ^d)``.
 
+A model built with `moisture_density = ZeroField()` is dry: moisture is not prognostic and
+``q^d = 1``, so neither is stored.
+
 Pressure is closed by the moist ideal gas law
 
 ```math

@@ -114,7 +114,8 @@ end
 @inline function wall_moisture_fractions(i, j, k, grid, microphysics, fields)
     @inbounds begin
         ρ = fields.ρ[i, j, k]
-        qᵛᵉ = fields[moisture_prognostic_name(microphysics)][i, j, k] / ρ
+        ρqᵛᵉ = get(fields, moisture_prognostic_name(microphysics), ZeroField()) # absent in a dry model
+        qᵛᵉ = ρqᵛᵉ[i, j, k] / ρ
     end
     return grid_moisture_fractions(i, j, k, grid, microphysics, ρ, qᵛᵉ, fields)
 end

@@ -843,9 +843,11 @@ function moisture_content_densities(substepper, model, U⁰)
     condensate_names = condensate_field_names(microphysics)
     condensate_vals = map(Val, condensate_names)
     timestepper = model.timestepper
+    # In a dry model (`ZeroField` moisture density) moisture is not prognostic
+    ρqᵐ = model.moisture_density
+    Gρqᵐ = ρqᵐ isa ZeroField ? ρqᵐ : moisture_forcing(timestepper, model, moisture_name)
     return (; ρᵈ⁰ = U⁰.ρᵈ, Gᵗρᵈ = substepper.transport_density_tendency, Gˢρᵈ = Gⁿ.ρᵈ,
-              ρqᵐ⁰ = U⁰[moisture_name], ρqᵐ = model.moisture_density,
-              Gρqᵐ = moisture_forcing(timestepper, model, moisture_name),
+              ρqᵐ⁰ = get(U⁰, moisture_name, ρqᵐ), ρqᵐ, Gρqᵐ,
               ρqᶜ⁰ = values(U⁰[condensate_names]),
               ρqᶜ = values(model.microphysical_fields[condensate_names]),
               Gρqᶜ = map(name -> moisture_forcing(timestepper, model, unval(name)), condensate_vals))
@@ -1893,7 +1895,7 @@ function compute_pressure_remainder!(step_start, substepper, model, Uⁿ)
             step_start.pressure_remainder, grid, state, substepper.linearization_pressure_coefficient,
             model.dynamics.pressure, step_start.pressure, step_start.condensate_mass_fraction,
             Uⁿ[ρᵡ_name], thermodynamic_density(model.formulation),
-            Uⁿ.ρᵈ, Uⁿ[moisture_name], values(Uⁿ[condensate_names]),
+            Uⁿ.ρᵈ, get(Uⁿ, moisture_name, model.moisture_density), values(Uⁿ[condensate_names]),
             model.moisture_density, values(model.microphysical_fields[condensate_names]))
     fill_halo_regions!(step_start.pressure_remainder)
     return nothing

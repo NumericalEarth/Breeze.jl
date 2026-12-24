@@ -66,6 +66,7 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceField, ZFaceField,
                     KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!
+using Oceananigans.Fields: OneField, ZeroField
 using Oceananigans.Grids: rnode, znode, halo_size
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
                               ∂zᶜᶜᶜ, ∂zᶜᶜᶠ, divᶜᶜᶜ

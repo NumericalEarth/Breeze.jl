@@ -5,6 +5,8 @@ using Oceananigans
 using Test
 using GPUArraysCore: @allowscalar
 
+using Oceananigans: prognostic_fields
+using Oceananigans.Fields: OneField, ZeroField
 using Oceananigans.TimeSteppers: update_state!
 using Breeze.AtmosphereModels: dynamics_mass_fractionᶠᶜᶜ, dynamics_mass_fractionᶜᶜᶠ
 using Breeze.CompressibleEquations: assemble_slow_vertical_momentum_tendency!
@@ -111,6 +113,39 @@ end
             ∂x_p = (p[i, 1, k] - p[i - 1, 1, k]) / Δx
             # du/dt = Gρu / ℑˣ(ρᵈ) is the mixture acceleration -∂x p / ℑˣ(ρ).
             @test Gρu[i, 1, k] / ρᵈᶠᶜᶜ ≈ -∂x_p / ρᶠᶜᶜ rtol=100eps(FT)
+        end
+    end
+
+    Oceananigans.defaults.FloatType = old_FT
+end
+
+# A `ZeroField` moisture density builds a dry model: moisture is not prognostic and qᵈ = 1 is not stored.
+@testset "Dry model [$FT]" for FT in test_float_types()
+    old_FT = Oceananigans.defaults.FloatType
+    Oceananigans.defaults.FloatType = FT
+    grid = column_grid()
+    θᵢ(x, z) = 300 + sinpi(2x / L) * sinpi(z / L)
+
+    # A bulk surface flux reads the moisture density at the wall
+    heat_flux = BulkSensibleHeatFlux(coefficient=2e-3, surface_temperature=310)
+    boundary_conditions = (; ρθ=FieldBoundaryConditions(bottom=heat_flux))
+
+    for time_discretization in (ExplicitTimeStepping(), SplitExplicitTimeDiscretization(substeps=4))
+        dynamics = CompressibleDynamics(time_discretization; reference_state=nothing)
+        default_model = AtmosphereModel(grid; dynamics, boundary_conditions)
+        dry_model = AtmosphereModel(grid; dynamics, boundary_conditions, moisture_density=ZeroField())
+
+        for model in (default_model, dry_model)
+            set!(model; θ=θᵢ, ρ=1.1)
+            time_step!(model, 0.1)
+        end
+
+        @test all(qᵈ -> qᵈ isa OneField, dry_model.dynamics.dry_mass_fraction)
+        @test keys(dry_model.timestepper.Gⁿ) == (:ρᵈ, :ρu, :ρv, :ρw, :ρθ)
+
+        # The step is that of the default model without moisture, bit for bit
+        for (name, field) in pairs(prognostic_fields(dry_model))
+            @test Array(interior(field)) == Array(interior(prognostic_fields(default_model)[name]))
         end
     end
 
