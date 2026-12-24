@@ -475,9 +475,9 @@ end
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
         paid = ifelse(e > 0, e * x / (e + x), zero(e))
-        cl.Bⁱ⁻[i, j, k] = -paid / Δt * active
         cl.ωᴮ[i, j, k] = 0
         Lᵉ[i, j, k] = -cl.ωᴰ[i, j, k] * active
+        cl.ωᴰ[i, j, k] = -paid / Δt * active # Bⁱ⁻, from here to the end of the stage
         ρe[i, j, k] -= ρᵢ * paid * active
     end
 end
@@ -573,8 +573,8 @@ end
         active = !inactive_cell(i, j, k, grid)
         net = net_stage_conversion(X, i, j, k, converted, given, with_transport_work(Pᵖ + Dᵘ + Bᵖ + cl.ωᴮ[i, j, k] * e, Wᵗ))
         # Solved first, the TKE keeps what it took of the conversions of the start of the stage; the internal energy
-        # takes their difference from the conversions of the solves, net - Bⁱ⁻
-        unpaid = ifelse(solved_first, cl.Bⁱ⁻[i, j, k] - net, zero(net))
+        # takes their difference from the conversions of the solves, net - Bⁱ⁻ (which has replaced ωᴰ)
+        unpaid = ifelse(solved_first, cl.ωᴰ[i, j, k] - net, zero(net))
         net = ifelse(solved_first, zero(net), net)
         ρe⁺ = ρe[i, j, k] + (Δt * ρᵢ * net + cl.stage_combination[i, j, k]) * active
         ρe⁺′ = ifelse(ρe⁺ < 0, min(ρe[i, j, k], zero(ρe⁺)), ρe⁺)
