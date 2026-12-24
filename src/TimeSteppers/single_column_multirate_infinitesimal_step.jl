@@ -34,7 +34,7 @@ Oceananigans.prognostic_state(::SubstepperFreeMultirateStep) = nothing
 
 function assemble_single_column_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt)
     for name in keys(prognostic_fields(model))
-        assemble_stage_forcing!(ts, model, Δt, name, SlowTendencySplit())
+        assemble_stage_forcing!(ts, model, Δt, Val(name), SlowTendencySplit())
     end
     return nothing
 end
