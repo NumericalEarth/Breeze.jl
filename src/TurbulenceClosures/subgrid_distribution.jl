@@ -249,7 +249,7 @@ outside_condensate_moment_fields(grid, ::Val{true}) =
 end
 
 function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
-    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bⁱ⁻, :ωᴰ, :P, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :b_qᶜ, :ĉᵖΠ, :ε, :after_solves_ρθ, :stage_combination,
+    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bⁱ⁻, :ωᴰ, :P, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :ĉᵖΠ, :ε, :after_solves_ρθ, :stage_combination,
                                                      cell_saturation_field_names...))
     return merge(centers, (ΔN²ᴸ = ZFaceField(grid), ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
                            stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
@@ -467,14 +467,6 @@ end
             m.w′³[i, j, k] = face_third_moment(i, j, k, grid, d, closure, closure_fields, m, cl, g, θ, e)
         end
     end
-    return nothing
-end
-
-# The distribution of a column: its moments (`subgrid_distribution_moments_column!`), then the third moment and the
-# assumed PDF (`subgrid_distribution_pdf_column!`)
-@inline function subgrid_distribution_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p, thermodynamics)
-    subgrid_distribution_moments_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, thermodynamics)
-    subgrid_distribution_pdf_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p, thermodynamics)
     return nothing
 end
 
@@ -768,36 +760,6 @@ distribute_applied_fluxes!(stratification, energetics, fields, closure_fields, c
 
 solve_static_stability!(static_stability, energetics, args...) = nothing
 solve_static_stability!(::CondensateFluxFractionStability, energetics, args...) = applied_flux_stability!(energetics, args...)
-
-@inline function condensate_flux_stabilityᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
-    km = max(k - 1, 1)
-    g = potential_liquid_gradientᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
-    @inbounds begin
-        b_qᵛᶠ = (cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, km]) / 2
-        bˡᵛaʷ⁺ = (cl.b_qᶜ[i, j, k] - cl.b_qᵛ[i, j, k]) * center_condensate_flux_fraction(i, j, k, cl)
-        bˡᵛaʷ⁻ = (cl.b_qᶜ[i, j, km] - cl.b_qᵛ[i, j, km]) * center_condensate_flux_fraction(i, j, km, cl)
-    end
-    N²ᶜ = g.b_θᶠ * g.∂zθ + b_qᵛᶠ * g.∂zq
-    N²ᵇ = N²ᶜ + (bˡᵛaʷ⁺ + bˡᵛaʷ⁻) / 2 * g.∂zs
-    return N²ᶜ, N²ᵇ, g.∂zs, g.bᶜᵛ
-end
-
-@inline function potential_liquid_gradientᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
-    km = max(k - 1, 1)
-    @inbounds begin
-        Δz = Δzᶜᶜᶠ(i, j, k, grid)
-        Δθ = θ[i, j, k] - θ[i, j, km]
-        Δq = qᵗ[i, j, k] - qᵗ[i, j, km]
-        b_θᶠ = (cl.b_θ[i, j, k] + cl.b_θ[i, j, km]) / 2
-        bᶜᵛ = (cl.b_qᶜ[i, j, k] + cl.b_qᶜ[i, j, km] - cl.b_qᵛ[i, j, k] - cl.b_qᵛ[i, j, km]) / 2
-        c_q⁺, c_θ⁺ = saturated_condensate_coefficients(thermodynamics, i, j, k, grid, s, θ[i, j, k])
-        c_q⁻, c_θ⁻ = saturated_condensate_coefficients(thermodynamics, i, j, km, grid, s, θ[i, j, km])
-    end
-    ∂zθ = Δθ / Δz
-    ∂zq = Δq / Δz
-    ∂zs = (c_q⁺ + c_q⁻) / 2 * ∂zq - (c_θ⁺ + c_θ⁻) / 2 * ∂zθ
-    return (; Δz, Δθ, Δq, ∂zθ, ∂zq, b_θᶠ, ∂zs, bᶜᵛ)
-end
 
 applied_flux_stability!(::AppliedFluxEnergetics, fields, closure_fields, closure, model, tracers, parameters) =
     applied_flux_stability_pass!(fields, closure_fields, closure, model, tracers, parameters)

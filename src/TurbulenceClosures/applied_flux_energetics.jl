@@ -84,13 +84,12 @@ end
     κ = exner_exponent(s.exner_exponent, q, constants)
     Π = (@inbounds(s.p[i, j, k]) / s.standard_pressure)^κ
     ĉᵖ = vapor_equivalent_heat_capacity(q, constants)
-    λ, _ = condensate_liquid_fraction(s.phase_equilibrium, @inbounds(s.T[i, j, k]))
     @inbounds begin
         cl.b_θ[i, j, k] = b_θ
         cl.b_qᵛ[i, j, k] = b_qᵛ
         cl.b_qˡ[i, j, k] = b_qˡ
         cl.b_qⁱ[i, j, k] = b_qⁱ
-        cl.b_qᶜ[i, j, k] = λ * b_qˡ + (1 - λ) * b_qⁱ
+        store!(cl, Val(:b_qᶜ), condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k, cl, s), i, j, k)
         cl.ĉᵖΠ[i, j, k] = ĉᵖ * Π
     end
 end
@@ -908,7 +907,7 @@ end
         Δqᶜ = distributed_condensateᶜᶜᶜ(i, j, k, grid, s) - distributed_condensateᶜᶜᶜ(i, j, k-1, grid, s)
         ∂z_qᶜ = Δqᶜ / Δz
         bᵛ = cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, k-1]
-        bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cl)
+        bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cl, s)
         bⁱᵛ = (cl.b_qⁱ[i, j, k] + cl.b_qⁱ[i, j, k-1] - bᵛ) / 2
         bˡᵛ = (cl.b_qˡ[i, j, k] + cl.b_qˡ[i, j, k-1] - bᵛ) / 2
     end
@@ -943,11 +942,15 @@ end
     store_latent_correction!(stratification, cl, i, j, k, k > 1, aʷ, L)
 end
 
-@inline function condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cl)
-    @inbounds begin
-        bᵛ = cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, k-1]
-        return (cl.b_qᶜ[i, j, k] + cl.b_qᶜ[i, j, k-1] - bᵛ) / 2
-    end
+# The buoyancy derivative of the distributed condensate of a cell, liquid and ice at the temperature of the cell
+@inline function condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k, cl, s)
+    λ, _ = condensate_liquid_fraction(s.phase_equilibrium, @inbounds(s.T[i, j, k]))
+    return @inbounds λ * cl.b_qˡ[i, j, k] + (1 - λ) * cl.b_qⁱ[i, j, k]
+end
+
+@inline function condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cl, s)
+    bᵛ = @inbounds cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, k-1]
+    return (condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k, cl, s) + condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k-1, cl, s) - bᵛ) / 2
 end
 
 # The static stability of the mixing length from that of the applied fluxes, N², for the stratification of the latent
@@ -963,7 +966,7 @@ end
         N²ᵇ = applied_stratificationᶜᶜᶠ(i, j, kₛ, grid, s, cl)
         N²ᵉ = N²ᵇ - cl.ΔN²ᴸ[i, j, kₛ]
         N²⁰ = N²[i, j, k]
-        bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, kₛ, cl)
+        bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, kₛ, cl, s)
         Δqᶜ = distributed_condensateᶜᶜᶜ(i, j, kₛ, grid, s) - distributed_condensateᶜᶜᶜ(i, j, kₛ-1, grid, s)
         stratification = closure_ij.static_stability.fraction.stratification
         N²⁺ = condensate_flux_stratification(stratification, N²ᵉ, N²ᵇ, bᶜᵛ,
