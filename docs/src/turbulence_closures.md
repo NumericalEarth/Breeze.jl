@@ -103,7 +103,7 @@ With a `subgrid_distribution` ([`DoubleGaussian`](@ref)) the static stability is
 [`SaturationWeightedStaticStability`](@ref)`(`[`CondensateFluxFraction`](@ref)`())`,
 ``N² = (1 - aᴺ) N²_d + aᴺ N²_s`` with the saturated fraction ``aᴺ = w′qᶜ′ / w′s′`` of the distribution
 ([Cuijpers and Duynkerke 1993](@cite CuijpersDuynkerke1993)), here the stratification of the grid-mean state with
-the distribution's mean liquid as its condensate ([`MeanLiquidStratification`](@ref)).
+the distribution's mean liquid as its condensate ([`MeanLiquidStratification`](@ref Breeze.TurbulenceClosures.MeanLiquidStratification)).
 
 ### Stability functions
 
@@ -125,7 +125,7 @@ Its calibrated coefficients (rounded) are
 | dissipation | 2.59 | 0.0554 | 0.0507 |
 
 with ``Ri⁻ ≈ 6.56`` and ``Ri⁺ ≈ 15.1``. The wall coefficient of the default mixing length is
-``ℂˢ = 0.4 (ℂᴰ⁰ / ℂᵘ⁰³)^{1/4} ≈ 0.788``, [`neutral_wall_length_coefficient`](@ref) of these stability functions.
+``ℂˢ = 0.4 (ℂᴰ⁰ / ℂᵘ⁰³)^{1/4} ≈ 0.788``, [`neutral_wall_length_coefficient`](@ref Breeze.TurbulenceClosures.neutral_wall_length_coefficient) of these stability functions.
 The coefficients, with ``ℂⁱ``, are calibrated to the
 [Shen et al. (2022)](@cite Shen2022) LES library of low clouds using stochastic gradient descent.
 

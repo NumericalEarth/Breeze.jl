@@ -7,6 +7,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
+using Breeze.TurbulenceClosures: MeanLiquidStratification, ReturnToIsotropyTimeScale
 using Oceananigans
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Test

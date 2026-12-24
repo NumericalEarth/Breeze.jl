@@ -57,6 +57,7 @@ In a neutral surface layer, where shear production balances dissipation, the mix
 
 ```jldoctest
 using Breeze
+using Breeze.TurbulenceClosures: neutral_wall_length_coefficient
 
 neutral_wall_length_coefficient(RationalStabilityFunction())
 
