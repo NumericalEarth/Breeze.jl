@@ -24,7 +24,7 @@
 #####      temperature (see `average_polar_scalars!`).
 #####
 
-using Oceananigans.Solvers: FFTW
+using FFTW: FFTW
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Utils: KernelParameters
 using Oceananigans.Solvers.LinearAlgebra: mul!
