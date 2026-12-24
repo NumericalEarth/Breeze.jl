@@ -343,7 +343,8 @@ end
 #####
 
 # Apply `f` to each of the seven `FieldBoundaryConditions` sides, threading any extra `args`
-# through, and reconstruct a `FieldBoundaryConditions` from the results.
+# through, and reconstruct a `FieldBoundaryConditions` from the results. On an immersed boundary
+# condition `f` is applied to each of its six facets.
 map_field_boundary_conditions(f, fbcs::FieldBoundaryConditions, args...) =
     FieldBoundaryConditions(; west     = f(fbcs.west, args...),
                               east     = f(fbcs.east, args...),
@@ -351,7 +352,18 @@ map_field_boundary_conditions(f, fbcs::FieldBoundaryConditions, args...) =
                               north    = f(fbcs.north, args...),
                               bottom   = f(fbcs.bottom, args...),
                               top      = f(fbcs.top, args...),
-                              immersed = f(fbcs.immersed, args...))
+                              immersed = map_immersed_facets(f, fbcs.immersed, args...))
+
+map_immersed_facets(f, bc, args...) = f(bc, args...)
+
+# A facet without flux is `nothing`, and an immersed boundary without any flux is no-flux.
+function map_immersed_facets(f, ibc::ImmersedBoundaryCondition, args...)
+    facets = map(bc -> immersed_facet(f(bc, args...)), (ibc.west, ibc.east, ibc.south, ibc.north, ibc.bottom, ibc.top))
+    return all(isnothing, facets) ? OceananigansBC.NoFluxBoundaryCondition() : ImmersedBoundaryCondition(facets...)
+end
+
+immersed_facet(bc) = bc
+immersed_facet(::BoundaryCondition{<:Flux, Nothing}) = nothing
 
 #####
 ##### Conversion functions: energy ↔ theta boundary conditions
