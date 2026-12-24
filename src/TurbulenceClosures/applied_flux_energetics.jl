@@ -508,14 +508,17 @@ function AtmosphereModels.closure_after_first_solves!(closure_fields::TKEClosure
     return nothing
 end
 
+@inline store_dissipation!(::Nothing, i, j, k, ε) = nothing
+@inline store_dissipation!(budget, i, j, k, ε) = @inbounds budget.ε[i, j, k] = ε
+
 # The TKE density is per total density ρ, the potential temperature density per continuity density ρᵈ
-@kernel function _heat_by_implicit_dissipation!(ρθ, cl, grid, Lᵉ, ρe, ρ, ρᵈ, Δt)
+@kernel function _heat_by_implicit_dissipation!(ρθ, cl, budget, grid, Lᵉ, ρe, ρ, ρᵈ, Δt)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
         ε = (-Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e
-        cl.ε[i, j, k] = ε
+        store_dissipation!(budget, i, j, k, ε)
         ρθ[i, j, k] += Δt * ρᵈ[i, j, k] * ε / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
     end
 end
@@ -527,7 +530,7 @@ function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::TK
     grid = model.grid
     ρθ = distribution_potential_temperature_density(model)
     launch!(grid.architecture, grid, :xyz, _heat_by_implicit_dissipation!, ρθ,
-            fields.cloud, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME], total_density(model.dynamics),
+            fields.cloud, fields.budget, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME], total_density(model.dynamics),
             continuity_density(model.dynamics), Δt)
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     name ∈ keys(fields.presolve) && (parent(fields.presolve[name]) .= parent(ρθ))
