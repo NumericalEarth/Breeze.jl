@@ -69,6 +69,14 @@ previous_float_type = Oceananigans.defaults.FloatType
         grid = radiation_column_grid(Float64, 4, 10kilometers)
         constants = ThermodynamicConstants()
 
+        # Groups of g points: a positive size, and stored layer coefficients only with groups
+        @test_throws ArgumentError RadiativeTransferModel(grid, EcCKDOptics(), constants;
+                                                          surface_temperature = 300, surface_albedo = 0.1,
+                                                          g_point_batch = 0)
+        @test_throws ArgumentError RadiativeTransferModel(grid, EcCKDOptics(), constants;
+                                                          surface_temperature = 300, surface_albedo = 0.1,
+                                                          store_layer_coefficients = true)
+
         # Albedo keyword combinations, as for the RRTMGP optics
         @test_throws ArgumentError RadiativeTransferModel(grid, EcCKDOptics(), constants;
                                                           surface_temperature = 300,
@@ -481,10 +489,15 @@ previous_float_type = Oceananigans.defaults.FloatType
         constants = ThermodynamicConstants()
         grid = RectilinearGrid(default_arch; size = (3, 5, 8), x = (0, 3), y = (0, 5), z = (0, 3kilometers),
                                topology = (Periodic, Periodic, Bounded))
-        fluxes = map((3, nothing)) do column_batches
+        # The g points in groups (a kernel dimension), with the optics inside the layer sweeps or with the
+        # layer coefficients stored before them, sum the same fluxes in another order
+        options = ((; column_batches = 3), (;), (; g_point_batch = 8),
+                   (; g_point_batch = 8, store_layer_coefficients = true),
+                   (; g_point_batch = 5, store_layer_coefficients = true, column_batches = 3))
+        fluxes = map(options) do solver
             radiation = RadiativeTransferModel(grid, EcCKDOptics(clouds = CloudScatteringTables()), constants;
                                                surface_temperature = 300, surface_albedo = 0.1,
-                                               solar_position = FixedCosineZenith(0.5), column_batches)
+                                               solar_position = FixedCosineZenith(0.5), solver...)
             reference_state = ReferenceState(grid, constants; base_pressure = 101325, potential_temperature = 300)
             model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state),
                                     formulation = :LiquidIcePotentialTemperature, radiation,
@@ -500,7 +513,7 @@ previous_float_type = Oceananigans.defaults.FloatType
                     sw_up = Array(interior(radiation.upwelling_shortwave_flux)),
                     sw_dn = Array(interior(radiation.downwelling_shortwave_flux)))
         end
-        batched, whole = fluxes
+        batched, whole, grouped, stored, stored_in_batches = fluxes
         @test batched.rows == 2 && batched.columns == 6
         @test whole.rows == 5 && whole.columns == 15
         @test batched.lw_up == whole.lw_up
@@ -508,6 +521,13 @@ previous_float_type = Oceananigans.defaults.FloatType
         @test batched.sw_up == whole.sw_up
         @test batched.sw_dn == whole.sw_dn
         @test length(unique(batched.lw_up[:, :, end])) == 15
+        for solved in (grouped, stored, stored_in_batches)
+            @test solved.lw_up ≈ whole.lw_up rtol = 1e-12
+            @test solved.lw_dn ≈ whole.lw_dn rtol = 1e-12
+            @test solved.sw_up ≈ whole.sw_up rtol = 1e-12
+            @test solved.sw_dn ≈ whole.sw_dn rtol = 1e-12
+        end
+        @test stored_in_batches.rows == 2
     end
 
     @testset "Scheduling" begin
