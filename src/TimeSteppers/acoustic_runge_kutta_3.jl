@@ -160,22 +160,12 @@ end
 
 AtmosphereModels.closure_stage_storage(ts::AcousticRungeKutta3) = ts.closure_storage
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The [`SingleStateRecombination`](@ref Breeze.AtmosphereModels.SingleStateRecombination) of the Wicker–Skamarock
-stage of fraction `β`: the state Uⁿ alone (weight 1) and the slow tendency of the stage before it alone.
-"""
-function wicker_skamarock_recombination(ts::AcousticRungeKutta3, β)
-    i = β == ts.β₁ ? 1 : β == ts.β₂ ? 2 : 3
-    return SingleStateRecombination(i, 3, ts.closure_storage)
-end
-
 # Before the stage's forcing is assembled, with the momentum of the state the stage starts from in the
 # prognostic fields and the closure's conversions those of that state (see `closure_before_stage_combination!`).
-closure_before_acoustic_stage!(ts::AcousticRungeKutta3, model, Δt_stage, β) =
+# Every stage starts from Uⁿ alone, so the recombination does not depend on the stage, which Reactant traces.
+closure_before_acoustic_stage!(ts::AcousticRungeKutta3, model, Δt_stage) =
     closure_before_stage_combination!(model.closure_fields, model.closure, model, Δt_stage,
-                                      wicker_skamarock_recombination(ts, β))
+                                      SingleStateRecombination(ts.closure_storage))
 
 # The stage solves the closure's prognostics first, then momentum and the scalars, the thermodynamic variable
 # last (`acoustic_stage_implicit_solves!`), as every time stepper does
@@ -277,7 +267,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     @noinline prepare_scalar_tendencies!(ts.scalar_tendencies, model)
     @noinline compute_flux_bc_tendencies!(model)
     @noinline compute_closure_tendencies!(model)
-    @noinline closure_before_acoustic_stage!(ts, model, kernel_time_step(model.grid.architecture, model.grid, β * Δt), β)
+    @noinline closure_before_acoustic_stage!(ts, model, kernel_time_step(model.grid.architecture, model.grid, β * Δt))
 
     # Base-state part of the IMEX vertical-advection split's implicit half (a no-op unless
     # the thermodynamic scheme is adaptive-implicit); the perturbation part is solved per
