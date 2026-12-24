@@ -135,6 +135,37 @@ function ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, cloud, extension,
 end
 
 """
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+A [`ColumnWorkspace`](@ref) that shares the per-layer arrays and the solver scratch of `shared`, the workspace of
+another radiation model, and holds its own `cos_zenith` and `extension`. Nothing else in a workspace outlives a
+solve, so radiation models that are solved one after another, such as those of the regions of a grid, need the
+storage of one batch of columns only once. The other arguments are those of the allocating method, and must
+describe the storage that `shared` holds.
+"""
+function ColumnWorkspace(shared::ColumnWorkspace, arch, FT, Nx, rows, Ny, N, gas_model, cloud, extension, g_point_batch = nothing)
+    same = eltype(shared) == FT &&
+           size(shared.dry_air) == (Nx, rows, N) &&
+           shared.g_point_batch == g_point_batch &&
+           isnothing(shared.stencil) == isnothing(layer_stencil_storage(gas_model)) &&
+           isnothing(shared.liquid_water_path) == isnothing(cloud) &&
+           number_of_extension_layers(shared.extension) == number_of_extension_layers(extension)
+    same || throw(ArgumentError("A shared workspace must come from a radiation model with the same float type, " *
+                                "horizontal size, column batches, levels, optics, overlying atmosphere and g-point groups."))
+    return ColumnWorkspace{FT}(shared.stencil, shared.dry_air, shared.water_vapor, shared.ozone,
+                               shared.liquid_water_path, shared.ice_water_path, shared.interface_temperatures,
+                               shared.reflectance, shared.transmittance, shared.direct_reflectance,
+                               shared.direct_diffuse_transmittance, shared.direct_flux,
+                               shared.stack_albedo, shared.source,
+                               shared.extension_pressure, zeros(arch, FT, Nx, Ny), extension, rows,
+                               shared.g_point_fluxes, g_point_batch)
+end
+
+# Whether a gas optics model stores stencils: `nothing` for a model without interpolation tables
+layer_stencil_storage(::EcCKDTabulatedGasOpticsModel) = LayerStencils
+layer_stencil_storage(::EcCKDGasOpticsModel) = nothing
+
+"""
 $(TYPEDEF)
 
 Groups of `size` g points whose layer coefficients are stored for all layers before the column sweeps
@@ -158,7 +189,7 @@ function layer_stencils(arch, FT, Nb, N, ::EcCKDTabulatedGasOpticsModel)
     return LayerStencils(indices(), weights(), indices(), weights(), indices(), weights())
 end
 
-layer_stencils(arch, FT, Nx, rows, N, ::EcCKDGasOpticsModel) = nothing
+layer_stencils(arch, FT, Nb, N, ::EcCKDGasOpticsModel) = nothing
 
 water_path_array(arch, FT, Nb, N, ::Nothing) = nothing
 water_path_array(arch, FT, Nb, N, cloud) = zeros(arch, FT, Nb..., N)

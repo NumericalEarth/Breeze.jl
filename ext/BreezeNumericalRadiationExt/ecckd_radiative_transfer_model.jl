@@ -181,6 +181,9 @@ table) is carried by the gas optics model.
   columns, g points and layers in one launch, and sweep the columns afterwards (default: `false`, the optics are
   evaluated inside the sweeps). The sweeps then carry only the recurrences over the layers, and the longwave response
   reuses the stored coefficients.
+- `workspace`: The `atmospheric_state` of another ecCKD radiation model, whose per-column storage and solver scratch
+  this model then shares instead of allocating its own (default: `nothing`). For models that are solved one after
+  another and agree in size, batches, optics and overlying atmosphere, such as those of the regions of a grid.
 """
 function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  optics::EcCKDOptics,
@@ -199,7 +202,8 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  overlying_atmosphere = OverlyingAtmosphereColumn(eltype(grid)),
                                                  column_batches = nothing,
                                                  g_point_batch = nothing,
-                                                 store_layer_coefficients = false)
+                                                 store_layer_coefficients = false,
+                                                 workspace = nothing)
 
     FT = eltype(grid)
     arch = architecture(grid)
@@ -242,7 +246,8 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
     store_layer_coefficients && isnothing(g_point_batch) &&
         throw(ArgumentError("store_layer_coefficients needs g_point_batch, the number of g points whose coefficients are stored."))
     groups = store_layer_coefficients ? StoredLayerCoefficients(g_point_batch) : g_point_batch
-    workspace = ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, longwave_cloud, extension, groups)
+    storage = isnothing(workspace) ? () : (workspace,)
+    workspace = ColumnWorkspace(storage..., arch, FT, Nx, rows, Ny, N, gas_model, longwave_cloud, extension, groups)
     initialize_cos_zenith!(workspace.cos_zenith, solar_position)
 
     surface_emissivity = constant_field_property(surface_emissivity, FT)

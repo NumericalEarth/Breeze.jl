@@ -494,7 +494,7 @@ previous_float_type = Oceananigans.defaults.FloatType
         options = ((; column_batches = 3), (;), (; g_point_batch = 8),
                    (; g_point_batch = 8, store_layer_coefficients = true),
                    (; g_point_batch = 5, store_layer_coefficients = true, column_batches = 3))
-        fluxes = map(options) do solver
+        function solve(solver)
             radiation = RadiativeTransferModel(grid, EcCKDOptics(clouds = CloudScatteringTables()), constants;
                                                surface_temperature = 300, surface_albedo = 0.1,
                                                solar_position = FixedCosineZenith(0.5), solver...)
@@ -507,13 +507,13 @@ previous_float_type = Oceananigans.defaults.FloatType
             qᵗ(x, y, z) = (1 + 0.1 * x + 0.3 * y) * 0.012 * exp(-z / 2500)
             set!(model; θ, qᵗ)
             workspace = radiation.atmospheric_state
-            return (rows = workspace.rows, columns = NumericalRadiationExt.batch_columns(workspace),
+            return (radiation = radiation, rows = workspace.rows, columns = NumericalRadiationExt.batch_columns(workspace),
                     lw_up = Array(interior(radiation.upwelling_longwave_flux)),
                     lw_dn = Array(interior(radiation.downwelling_longwave_flux)),
                     sw_up = Array(interior(radiation.upwelling_shortwave_flux)),
                     sw_dn = Array(interior(radiation.downwelling_shortwave_flux)))
         end
-        batched, whole, grouped, stored, stored_in_batches = fluxes
+        batched, whole, grouped, stored, stored_in_batches = map(solve, options)
         @test batched.rows == 2 && batched.columns == 6
         @test whole.rows == 5 && whole.columns == 15
         @test batched.lw_up == whole.lw_up
@@ -528,6 +528,19 @@ previous_float_type = Oceananigans.defaults.FloatType
             @test solved.sw_dn ≈ whole.sw_dn rtol = 1e-12
         end
         @test stored_in_batches.rows == 2
+
+        # A model on the workspace of another solves the same fluxes with its own zenith cosines only
+        shared = whole.radiation.atmospheric_state   # not `workspace`, which `solve` assigns
+        sharing = solve((; workspace = shared))
+        @test sharing.radiation.atmospheric_state.dry_air === shared.dry_air
+        @test sharing.radiation.atmospheric_state.source === shared.source
+        @test sharing.radiation.atmospheric_state.cos_zenith !== shared.cos_zenith
+        @test sharing.lw_up == whole.lw_up
+        @test sharing.lw_dn == whole.lw_dn
+        @test sharing.sw_up == whole.sw_up
+        @test sharing.sw_dn == whole.sw_dn
+        @test_throws ArgumentError solve((; workspace = shared, column_batches = 3))
+        @test_throws ArgumentError solve((; workspace = shared, g_point_batch = 8))
     end
 
     @testset "Scheduling" begin
