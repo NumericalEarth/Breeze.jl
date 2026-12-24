@@ -18,7 +18,7 @@
 #####      ∇ₕ·∇ₕ 𝒮 is bounded by its value at φ₀. It is applied as the correction -Δτ qᵈ ∇ₕ (𝒮 - 1) p
 #####      on the filtered rows alone.
 #####
-#####   2. Once per stage the slow tendencies are multiplied by s. For the thermodynamic density this leaves out
+#####   2. Once per stage the slow tendencies are multiplied by 𝒮. For the thermodynamic density this leaves out
 #####      the part that the acoustic loop carries.
 #####
 
@@ -47,7 +47,7 @@ struct MaterializedPolarFilter{L, FT, C, S, B, P, F, I}
     minimum_zonal_spacing :: FT
     rows :: Int
     pressure_correction_factors :: C # (sₘ² - 1) / Nx at cell centers
-    slow_tendency_factors :: S       # sₘ / Nx at cell centers and at y faces
+    slow_tendency_factors :: S       # sₘ² / Nx at cell centers and at y faces
     buffer :: B
     spectrum :: P
     forward_transform :: F
@@ -91,8 +91,8 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
     modes = 0:Nx÷2
     device(a) = on_architecture(arch, convert(Array{FT, 3}, reshape(a, length(modes), 2rows, 1)))
     pressure_correction_factors = device([(transfer(m, φ)^2 - 1) / Nx for m in modes, φ in center_latitudes])
-    slow_tendency_factors = (center = device([transfer(m, φ) / Nx for m in modes, φ in center_latitudes]),
-                             face   = device([transfer(m, φ) / Nx for m in modes, φ in face_latitudes]))
+    slow_tendency_factors = (center = device([transfer(m, φ)^2 / Nx for m in modes, φ in center_latitudes]),
+                             face   = device([transfer(m, φ)^2 / Nx for m in modes, φ in face_latitudes]))
 
     buffer = on_architecture(arch, zeros(FT, Nx, 2rows, Nz))
     spectrum = on_architecture(arch, zeros(Complex{FT}, length(modes), 2rows, Nz))
@@ -204,7 +204,7 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Multiply the zonal modes of the tendency `G` poleward of the latitude of `filter` by sₘ. With `fast`, the part of `G`
+Multiply the zonal modes of the tendency `G` poleward of the latitude of `filter` by sₘ². With `fast`, the part of `G`
 that the acoustic loop carries, only `G - fast` is filtered. `y_location` is `Face()` for the meridional momentum.
 """
 filter_slow_tendency!(::Nothing, grid, G, fast = nothing, y_location = Center()) = nothing
