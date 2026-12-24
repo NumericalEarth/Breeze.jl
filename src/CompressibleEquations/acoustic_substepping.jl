@@ -50,7 +50,7 @@ using Oceananigans.Operators:
     Axᶠᶜᶜ, Ayᶜᶠᶜ, V⁻¹ᶜᶜᶜ
 
 using Oceananigans.Utils: launch!
-using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
+using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, PolarValue, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU
 using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_node,
@@ -2736,6 +2736,8 @@ end
 # all skip it) — zero cost when no open lateral BC is present.
 
 @inline is_active_open_bc(bc) = (bc isa BoundaryCondition{<:NormalFlow}) && !(bc.condition isa Nothing)
+# The flow at a pole of a latitude-longitude grid is not prescribed: no area bounds the domain there
+@inline is_active_open_bc(::BoundaryCondition{<:NormalFlow, <:PolarValue}) = false
 
 # Relax ρ′ and (ρθ)′ at the outermost open-boundary cell toward the prescribed
 # wall value in a single kernel: target = v − cᴸ[iᴮ] = (cᴸ[iᴴ] − cᴸ[iᴮ]) / 2, plus
