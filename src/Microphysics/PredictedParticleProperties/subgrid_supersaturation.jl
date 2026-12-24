@@ -17,7 +17,7 @@ struct SubgridCondensation{S, P}
     processes :: P
 end
 
-SubgridCondensation(statistics; processes = CloudCondensationOnly()) =
+SubgridCondensation(statistics; processes=CloudCondensationOnly()) =
     SubgridCondensation(statistics, validate_subgrid_processes(processes))
 
 Adapt.adapt_structure(to, condensation::SubgridCondensation) =

@@ -399,8 +399,8 @@ closure_mixing_length(closure::TKEClosureArray) = first(closure).mixing_length
 
 column_stability_field(grid, stability_functions) = nothing
 
-compute_column_stability!(::Nothing, grid, closure, N², model; parameters = :xyz) = nothing
-compute_column_stability!(λ, grid, closure, N², model; parameters = :xyz) =
+compute_column_stability!(::Nothing, grid, closure, N², model; parameters=:xyz) = nothing
+compute_column_stability!(λ, grid, closure, N², model; parameters=:xyz) =
     compute_column_stability!(closure_stability_functions(closure), λ, grid, closure, N², model; parameters)
 
 function return_to_isotropy_time_scaleᶜᶜᶠ end
@@ -556,7 +556,7 @@ end
     fill_mixing_length!(ℓ, ℓˢ, ℓˢᶜ, i, j, grid, closure_ij.mixing_length, closure_ij, e, N²)
 end
 
-compute_mixing_length!(ℓ, ℓˢ, ℓˢᶜ, grid, closure, e, N²; parameters = :xyz) =
+compute_mixing_length!(ℓ, ℓˢ, ℓˢᶜ, grid, closure, e, N²; parameters=:xyz) =
     launch!(grid.architecture, grid, column_kernel_parameters(parameters),
             _compute_mixing_length!, ℓ, ℓˢ, ℓˢᶜ, grid, closure, e, N²)
 
@@ -683,7 +683,7 @@ end
 
 function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
                                                          closure::FlavorOfTKEClosure,
-                                                         model; parameters = :xyz)
+                                                         model; parameters=:xyz)
     @apply_regionally launch_compute_tke_closure_fields!(closure_fields, closure, model, parameters)
     return nothing
 end

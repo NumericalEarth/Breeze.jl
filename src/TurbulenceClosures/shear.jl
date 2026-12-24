@@ -13,7 +13,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct a [`GridMeanShear`](@ref) with the floor `minimum_shear_squared`.
 """
-GridMeanShear(; minimum_shear_squared = 1e-10) = GridMeanShear(minimum_shear_squared)
+GridMeanShear(; minimum_shear_squared=1e-10) = GridMeanShear(minimum_shear_squared)
 
 Adapt.@adapt_structure GridMeanShear
 

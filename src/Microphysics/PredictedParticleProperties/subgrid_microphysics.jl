@@ -23,7 +23,7 @@ struct AllProcesses{P}
     liquid_placement :: P
 end
 
-AllProcesses(; liquid_placement = MixingEvaporationBalance()) = AllProcesses(liquid_placement)
+AllProcesses(; liquid_placement=MixingEvaporationBalance()) = AllProcesses(liquid_placement)
 
 validate_subgrid_processes(processes::CloudCondensationOnly) = processes
 validate_subgrid_processes(processes::AllProcesses) = processes
