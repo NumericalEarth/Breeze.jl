@@ -200,7 +200,7 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
                w′θˡⁱ′ = ZFaceField(grid), w′qᵗ′ = ZFaceField(grid),
                outside_condensate_moment_fields(grid, Val(read_statistics))...,
                scalar_variance_transport_fields(grid, distribution.variance_transport)...)
-    cloud = (w′² = CenterField(grid), w′³ = CenterField(grid), aᶜ = CenterField(grid), qˡ = CenterField(grid), qˡ′² = CenterField(grid),
+    cloud = (aᶜ = CenterField(grid), qˡ = CenterField(grid), qˡ′² = CenterField(grid),
              vapor_excess_component_fields(grid, Val(read_components))...,
              qᵗ₁ = CenterField(grid), qᵗ₂ = CenterField(grid),
              saturation_excess_fields(grid, stratification)...,
@@ -423,6 +423,11 @@ end
 @inline third_moment_diagnosis(tm, i, j, k, d, cl, g, algebraic_arguments) =
     subgrid_third_moment(tm, d, g, algebraic_arguments...)
 
+# The variance of the vertical velocity of a cell depends on its TKE alone. It is stored, like the limited third moment of
+# the cell, only for a stratification with those fields (`latent_correction_fields`)
+@inline cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e) =
+    vertical_velocity_variance(d.second_moments, max(@inbounds(e[i, j, k]), closure.minimum_tke))
+
 @inline function face_third_moment(i, j, k, grid, d, closure, closure_fields, m, cl, g, θ, e)
     FT = grid_float_type(grid)
     eᵐⁱⁿ = closure.minimum_tke
@@ -436,13 +441,15 @@ end
         u = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)
         τ³ = third_moment_time_scale(d.time_scale, m.τ[i, j, k], ℓ, u, N²)
         τ³ = ifelse(isfinite(τ³), τ³, zero(FT))
-        w′² = linearly_interpolate(zᵘ, zˡ, cl.w′²[i, j, k], cl.w′²[i, j, k-1], zᶠ)
+        w′²⁺ = cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e)
+        w′²⁻ = cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k-1, d, closure, e)
+        w′² = linearly_interpolate(zᵘ, zˡ, w′²⁺, w′²⁻, zᶠ)
         θᶠ = linearly_interpolate(zᵘ, zˡ, θ[i, j, k], θ[i, j, k-1], zᶠ)
         algebraic_arguments = (τ³, N², w′², θᶠ,
                                1 / (zᵘ - zˡ), 1 / (Δzᶜᶜᶜ(i, j, k, grid) + Δzᶜᶜᶜ(i, j, k-1, grid)),
                                m.θˡⁱ′²[i, j, k+1] - m.θˡⁱ′²[i, j, k-1],
                                m.w′θˡⁱ′[i, j, k+1] - m.w′θˡⁱ′[i, j, k-1],
-                               cl.w′²[i, j, k] - cl.w′²[i, j, k-1],
+                               w′²⁺ - w′²⁻,
                                max(e[i, j, k], eᵐⁱⁿ) - max(e[i, j, k-1], eᵐⁱⁿ),
                                m.w′θˡⁱ′[i, j, k])
         w′³ = third_moment_diagnosis(d.third_moment, i, j, k, d, cl, g, algebraic_arguments)
@@ -453,20 +460,11 @@ end
 @inline function third_moment_profile!(m, cl, i, j, grid, d, closure, closure_fields, g, θ, e)
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
-    ccc = (Center(), Center(), Center())
-    ccf = (Center(), Center(), Face())
     @inbounds begin
         m.w′³[i, j, 1] = zero(FT)
         m.w′³[i, j, Nz+1] = zero(FT)
         for k in 2:Nz
             m.w′³[i, j, k] = face_third_moment(i, j, k, grid, d, closure, closure_fields, m, cl, g, θ, e)
-        end
-        for k in 1:Nz
-            zᶜ = znode(i, j, k, grid, ccc...)
-            zˡ = znode(i, j, k, grid, ccf...)
-            zᵘ = znode(i, j, k+1, grid, ccf...)
-            w′³ = linearly_interpolate(zᵘ, zˡ, m.w′³[i, j, k+1], m.w′³[i, j, k], zᶜ)
-            cl.w′³[i, j, k] = limit_third_moment(d.skewness, cl.w′²[i, j, k], w′³)
         end
     end
     return nothing
@@ -487,7 +485,6 @@ end
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
     sm = d.second_moments
-    eᵐⁱⁿ = closure.minimum_tke
     g = thermodynamics.constants.gravitational_acceleration
 
     @inbounds begin
@@ -536,7 +533,7 @@ end
         m.w′qᵗ′[i, j, Nz+1] = 0
 
         for k in 1:Nz
-            cl.w′²[i, j, k] = vertical_velocity_variance(sm, max(e[i, j, k], eᵐⁱⁿ))
+            store!(cl, Val(:w′²), cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e), i, j, k)
         end
 
         transport_scalar_variances!(d.variance_transport, m, cl, i, j, grid, d, closure, closure_fields, g, θ, e)
@@ -569,11 +566,13 @@ end
             zᵘ = znode(i, j, k+1, grid, ccf...)
             wᶜ = (w[i, j, k] + w[i, j, k+1]) / 2
             θᵏ = θ[i, j, k]
-            w′²ᶜ = cl.w′²[i, j, k]
+            w′²ᶜ = cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e)
+            w′³ᶜ = limit_third_moment(d.skewness, w′²ᶜ, linearly_interpolate(zᵘ, zˡ, m.w′³[i, j, k+1], m.w′³[i, j, k], zᶜ))
+            store!(cl, Val(:w′³), w′³ᶜ, i, j, k)
             mˡ = interface_moments(k)
             mᵘ = interface_moments(k+1)
             mᶜ = map((yᵘ, yˡ) -> linearly_interpolate(zᵘ, zˡ, yᵘ, yˡ, zᶜ), mᵘ, mˡ)
-            mᶜ = (cl.w′³[i, j, k], mᶜ...)
+            mᶜ = (w′³ᶜ, mᶜ...)
             thermodynamicsᵏ = level_thermodynamics(thermodynamics, i, j, k)
             store_assumed_pdf!(statistics, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
                                p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ)
