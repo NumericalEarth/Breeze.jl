@@ -12,7 +12,8 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 # `prepare_first_time_step!` or from `first_time_step!`: both compute the initial fluxes.
 
 using Breeze
-using Breeze.AtmosphereModels: validate_schedule
+using Breeze.AtmosphereModels: validate_schedule, update_radiation!,
+                               radiation_cache_validity, radiation_cache_is_valid, set_radiation_cache_validity!
 using Breeze.TimeSteppers: prepare_first_time_step!
 using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
 using Breeze.Thermodynamics: TetensFormula
@@ -28,16 +29,24 @@ using CUDA
 
 Reactant.set_default_backend(default_arch isa GPU ? "gpu" : "cpu")
 
-struct CountingRadiation{S, F, C}
+# Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
+# slower to compile.
+const compile_options = Reactant.CompileOptions(; unroll_threshold=2)
+
+struct CountingRadiation{S, F, C, V}
     schedule :: S
     flux_divergence :: F
     updates :: C
+    cache_valid :: V
 end
+
+Breeze.AtmosphereModels.radiation_cache_is_valid(radiation::CountingRadiation) = radiation_cache_is_valid(radiation.cache_valid)
 
 function Breeze.AtmosphereModels._update_radiation!(radiation::CountingRadiation, model)
     launch!(architecture(model.grid), model.grid, :xyz, _temperature_heating!,
             radiation.flux_divergence, model.temperature)
     radiation.updates .+= 1
+    set_radiation_cache_validity!(radiation.cache_valid, true)
     return nothing
 end
 
@@ -50,7 +59,7 @@ function scheduled_radiation_column(arch, schedule)
     grid = RectilinearGrid(arch; size=16, z=(0, 2400), topology=(Flat, Flat, Bounded))
     constants = ThermodynamicConstants(saturation_vapor_pressure=TetensFormula())
     reference_state = ReferenceState(grid, constants; base_pressure=101500, potential_temperature=299)
-    radiation = CountingRadiation(schedule, CenterField(grid), on_architecture(arch, zeros(1)))
+    radiation = CountingRadiation(schedule, CenterField(grid), on_architecture(arch, zeros(1)), radiation_cache_validity(grid))
     model = AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state), thermodynamic_constants=constants,
                             microphysics=DCMIP2016KesslerMicrophysics(maximum_sedimentation_substeps=4),
                             advection=nothing, radiation)
@@ -90,7 +99,10 @@ column_state(model) = map(f -> Array(interior(f)), (model.temperature, model.mic
         @test_throws ArgumentError scheduled_radiation_column(ReactantState(), TimeInterval(600))
     end
 
-    @testset "Traced window matches eager (Δt = $Δt)" for (Δt, steps) in ((7.5, 12), (30.0, 3))
+    # Every case compiles two traced windows.  The one case has scheduled updates (at iterations 4
+    # and 8) besides the initialization, and a time step long enough for several sedimentation
+    # substeps.
+    @testset "Traced window matches eager (Δt = $Δt)" for (Δt, steps) in ((30.0, 9),)
         schedule = IterationInterval(4)
         eager = scheduled_radiation_column(CPU(), schedule)
         before = radiation_updates(eager)
@@ -103,11 +115,32 @@ column_state(model) = map(f -> Array(interior(f)), (model.temperature, model.mic
         for window! in (prepared_window!, first_step_window!)
             model = scheduled_radiation_column(ReactantState(), schedule)
             before = radiation_updates(model)
-            Reactant.@jit window!(model, Δt, steps)
+            Reactant.@jit compile_options=compile_options window!(model, Δt, steps)
             @test radiation_updates(model) - before == eager_updates
             for (traced, expected) in zip(column_state(model), column_state(eager))
                 @test traced ≈ expected rtol=1e-9
             end
         end
+    end
+
+    @testset "Missing cache is refreshed at an unscheduled stage" begin
+        model = scheduled_radiation_column(ReactantState(), IterationInterval(1))
+        model.clock.iteration = 10
+        model.clock.stage = 1
+        before = radiation_updates(model)
+        update! = Reactant.@compile compile_options=compile_options update_radiation!(model.radiation, model)
+
+        set_radiation_cache_validity!(model.radiation.cache_valid, false)
+        update!(model.radiation, model)
+        @test radiation_updates(model) == before + 1
+        @test radiation_cache_is_valid(model.radiation)
+
+        update!(model.radiation, model)
+        @test radiation_updates(model) == before + 1
+
+        # The same compiled update must see later invalidations as well.
+        set_radiation_cache_validity!(model.radiation.cache_valid, false)
+        update!(model.radiation, model)
+        @test radiation_updates(model) == before + 2
     end
 end

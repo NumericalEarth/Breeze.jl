@@ -66,6 +66,19 @@ the memory/recompute trade-off:
 | `auto` (default) | Reactant's default for a static loop, `Periodic(isqrt(time_steps))`, regardless of `--checkpointing_mode`. |
 | `none` | No checkpointing; the whole forward tape is kept. |
 
+`--kernels` chooses how the reverse pass differentiates the model's kernels.
+`raise` (the default) raises them to StableHLO and differentiates that.
+`kernelad` keeps them as kernel calls and differentiates the kernel bodies
+themselves (`raise=false`, `optimize=:kernelad`). Kernel AD needs
+EnzymeAD/Reactant.jl#3472 (CI's kernel AD job adds it at a fixed commit), and a `Reactant_jll`
+with EnzymeAD/Enzyme-JAX#3533's passes, which no registered version has yet.
+CI's kernel AD job uses the libReactantExtra of that PR's latest "Build
+Reactant_jll" run, set as Reactant_jll's `libReactantExtra_path` preference;
+locally, point that preference at a build of your own. It is CUDA only. A kernel AD result's name ends in `_kernelad`
+(`..._reactant_AD_binomial_4_kernelad`); `--kernels "raise, kernelad"`
+compiles and times both. With `--ad`, every `--kernels` mode lets XLA record while
+loops into command buffers (CUDA graphs), on top of its default command types.
+
 Use `--simplified` (the geostrophic forcing and surface drag BCs do not
 materialize on `ReactantState`) and `compressible_explicit` dynamics (the
 anelastic pressure solver is not traced). Microphysics is not yet exercised
@@ -96,6 +109,12 @@ Each result is recorded with `mode = "ad"` and a `checkpointing` label
 also appended to the benchmark name (`..._reactant_AD_periodic_4`). `Time/Step`
 is the wall time of the combined forward+backward program divided by
 `--time_steps`.
+
+For Reactant GPU time stepping, `peak_gpu_memory_bytes` records the peak live
+bytes in the XLA device allocator during the timed execution. Each case resets
+the counter after warmup and garbage collection. The peak includes live model
+buffers and temporary allocations. It excludes unused pool capacity and memory
+allocated outside XLA. The Markdown report shows a dash when no peak was measured.
 
 ### Kernel profiling
 
@@ -138,6 +157,7 @@ julia --project run_benchmarks.jl --mode=simulate --size=256^3 --stop_time=2.0 -
 | `--advection` | `WENO5` | Advection scheme: `nothing`, `Centered2`, `WENO5`, `WENO9`, `bounded_WENO5`. Comma-separated for multiple. |
 | `--closure` | `nothing` | Turbulence closure: `nothing`, `SmagorinskyLilly`, `DynamicSmagorinsky`. Comma-separated for multiple. |
 | `--microphysics` | `nothing` | Microphysics scheme (see below). Comma-separated for multiple. |
+| `--timestepper` | `AcousticRungeKutta3` | Outer time stepper for `compressible_splitexplicit` dynamics: `AcousticRungeKutta3` or `MultirateInfinitesimalStep`. A non-default one shows in the case name. |
 | `--dt` | `0.5` | Time step size in seconds |
 | `--output` | `benchmark_results.json` | Output JSON filename for results |
 | `--clear` | `false` | Clear existing results file before writing |
@@ -150,7 +170,9 @@ julia --project run_benchmarks.jl --mode=simulate --size=256^3 --stop_time=2.0 -
 | `--warmup_steps` | `10` | Number of warmup steps (for JIT compilation). Ignored on the `reactant` backend, which warms up with one full execution of the compiled program. |
 | `--ad` | `false` | Benchmark the forward+backward (Enzyme reverse-mode) pass through the stepping loop instead of forward only. Requires `--backend reactant`. |
 | `--checkpoints` | `auto` | AD loop checkpointing (`--ad` only): integer count, `auto`, or `none`. Comma-separated for multiple; see "AD benchmark". |
+| `--kernels` | `raise` | How the Reactant backend compiles the model's kernels: `raise` (to StableHLO), `noraise` (forward only: kept as kernel calls; the name ends in `_noraise`) or `kernelad` (`--ad` only; see "AD benchmark"). Comma-separated for multiple. |
 | `--profile_kernels` | `false` | Once every case is timed and saved, profile the GPU kernels of each vanilla time-stepping case (`--device GPU`, without `--ad`); see "Kernel profiling". |
+| `--dump_mlir` | `false` | Dump the input and output of every MLIR pass pipeline of each Reactant time-stepping compile to `mlir_dumps/<benchmark name>/`. CI's kernel AD job passes it and uploads the dumps as an artifact. Writing them adds to the recorded compile time. |
 | `--checkpointing_mode` | `binomial` | Interpretation of an integer `--checkpoints` value: `binomial` (revolve) or `periodic`. |
 
 ### Simulate Mode Arguments

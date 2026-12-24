@@ -7,7 +7,6 @@ module Breeze
 
 export
     # AtmosphereModel
-    MoistAirBuoyancy,
     ThermodynamicConstants,
     ReferenceState,
     ExnerReferenceState,
@@ -62,7 +61,6 @@ export
     DiurnalSolarPosition,
     FixedCosineZenith,
     ConstantRadiusParticles,
-    TemperatureField,
     IdealGas,
     CondensedPhase,
     mixture_gas_constant,
@@ -182,6 +180,7 @@ export
     # TimeSteppers
     SSPRungeKutta3,
     AcousticRungeKutta3,
+    MultirateInfinitesimalStep,
     AcousticSubstepper,
     RoundToNearest,
     StochasticRounding,
@@ -270,9 +269,6 @@ using .RoundingTreatments
 
 include("Thermodynamics/Thermodynamics.jl")
 using .Thermodynamics
-
-include("MoistAirBuoyancies.jl")
-using .MoistAirBuoyancies
 
 # Solar geometry, needed by the radiation interface in AtmosphereModels
 include("CelestialMechanics/CelestialMechanics.jl")

@@ -1,0 +1,91 @@
+include(joinpath(dirname(@__DIR__), "setup.jl"))
+
+#####
+##### Split-explicit time step with a traced Δt. When Δt is passed to a compiled `time_step!` as a
+##### device number, the acoustic substepper must not convert it to a plain float: with a fixed
+##### substep count Δt only sets the substep size, and with `substeps = nothing` the substep count
+##### itself is computed from Δt and becomes a traced integer. Checks that both compile and match
+##### the step with `substeps = nothing` compiled with Δt as a constant. (A fixed substep count with a
+##### constant Δt is compiled in lat_lon_compilation.jl.)
+##### A last test compares the compiled step, which traces the three stages as one loop, with the
+##### unrolled step on the CPU.
+#####
+
+using Breeze
+using Oceananigans
+using Oceananigans.Architectures: CPU, ReactantState
+using Oceananigans.TimeSteppers: time_step!
+using Reactant
+using Test
+using CUDA
+
+if get(ENV, "GITHUB_ACTIONS", "false") == "true"
+    Reactant.MLIR.IR.DUMP_MLIR_ALWAYS[] = true
+end
+
+if default_arch isa GPU
+    Reactant.set_default_backend("gpu")
+else
+    Reactant.set_default_backend("cpu")
+end
+
+# Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
+# slower to compile.
+const compile_options = Reactant.CompileOptions(; raise=true, unroll_threshold=2)
+
+set_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.density, u=1, v=1,
+                                 θ=(x, y, z) -> 300 + 0.1 * sin(2π * x / 1e3))
+
+function split_explicit_model(substeps, arch=ReactantState())
+    grid = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5), extent=(1e3, 1e3, 1e3),
+                           topology=(Periodic, Periodic, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; substeps);
+                                    reference_potential_temperature=300)
+    model = AtmosphereModel(grid; dynamics)
+    if arch isa ReactantState
+        Reactant.@jit set_initial_state!(model)
+    else
+        set_initial_state!(model)
+    end
+    return model
+end
+
+@testset "Split-explicit time step with a traced Δt" begin
+    # With this Δt the acoustic CFL condition asks for 4, 6, and 12 substeps in the three stages, the
+    # same as `substeps = 12`, so one reference step serves both substep settings.
+    Δt = 2.1
+
+    constant_model = split_explicit_model(nothing)
+    Reactant.@jit compile_options=compile_options time_step!(constant_model, Δt)
+    Ψᶜ = Oceananigans.fields(constant_model)
+
+    @testset "substeps = $substeps" for substeps in (12, nothing)
+        traced_model = split_explicit_model(substeps)
+        Reactant.@jit compile_options=compile_options time_step!(traced_model, Reactant.ConcreteRNumber(Δt))
+
+        @test Reactant.to_number(traced_model.clock.time) ≈ Δt
+
+        Ψᵗ = Oceananigans.fields(traced_model)
+        for name in keys(Ψᶜ)
+            @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψᵗ[name])); rtol=1e-8)
+        end
+    end
+end
+
+# The stages take ⌈N/3⌉, ⌈N/2⌉ and N substeps: 4, 6, 12 for N = 12; 3, 4, 7 for N = 7; and
+# 1, 1, 2 for N = 2, where the first two stages take the same number.
+@testset "Traced acoustic RK3 stages match the CPU step [substeps = $substeps]" for substeps in (12, 7, 2)
+    Δt = 0.5
+
+    cpu_model = split_explicit_model(substeps, CPU())
+    time_step!(cpu_model, Δt)
+
+    reactant_model = split_explicit_model(substeps)
+    Reactant.@jit compile_options=compile_options time_step!(reactant_model, Δt)
+
+    Ψᶜ = Oceananigans.fields(cpu_model)
+    Ψʳ = Oceananigans.fields(reactant_model)
+    for name in keys(Ψᶜ)
+        @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψʳ[name])); rtol=1e-7)
+    end
+end

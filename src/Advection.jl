@@ -4,11 +4,12 @@ export div_ρUc,
        bottom_advective_tracer_flux
 
 using Oceananigans.Advection:
+    Advection as OceananigansAdvection,
     _advective_tracer_flux_x,
     _advective_tracer_flux_y,
     _advective_tracer_flux_z,
     AdaptiveImplicitVerticalAdvection,
-    _biased_interpolate_zᵃᵃᶠ,
+    biased_interpolate_zᶜᶜᶠ,
     BoundsPreservation,
     BoundsPreservingWENO,
     LeftBias,
@@ -31,6 +32,8 @@ using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δz�
 using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.TimeSteppers: time_discretization
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+
+using Breeze.TimeSteppers: MassConsistentVelocity
 
 using ..AtmosphereModels:
     AtmosphereModels,
@@ -70,6 +73,18 @@ end
     return V⁻¹ᶜᶜᶜ(i, j, k, grid) * (div_x + div_y + div_z)
 end
 
+# The horizontal part of `div_ρUc`, from the same face fluxes
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, advection, ρ, U, c) =
+    V⁻¹ᶜᶜᶜ(i, j, k, grid) * (δxᶜᵃᵃ(i, j, k, grid, tracer_mass_flux_x, ρ, advection, U.u, c) +
+                             δyᵃᶜᵃ(i, j, k, grid, tracer_mass_flux_y, ρ, advection, U.v, c))
+
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, ::Nothing, ρ, U, c) = zero(grid)
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, ::BoundsPreservingWENO, ρ, U, ::ZeroField) = zero(grid)
+
+@inline AtmosphereModels.div_xy_ρUc(i, j, k, grid, advection::BoundsPreservingWENO, ρ, U, c) =
+    V⁻¹ᶜᶜᶜ(i, j, k, grid) * (bounded_tracer_flux_divergence_x(i, j, k, grid, advection, ρ, U.u, c) +
+                             bounded_tracer_flux_divergence_y(i, j, k, grid, advection, ρ, U.v, c))
+
 # A bounds-preserving WENO whose vertical time discretization is adaptive-implicit.
 const BoundsPreservingAVIDWENO = WENO{<:Any, <:Any, <:Any, <:AdaptiveVerticallyImplicitDiscretization, <:BoundsPreservation}
 
@@ -89,6 +104,11 @@ Adapt.adapt_structure(to, v::ExplicitVerticalVelocity) =
 @inline Base.getindex(v::ExplicitVerticalVelocity, i, j, k) =
     @inbounds explicit_velocity_scaleᶜᶜᶠ(i, j, k, v.grid, v.advection_scheme, v.time_discretization,
                                          v.vertical_velocity) * v.vertical_velocity[i, j, k]
+
+# A velocity that is the explicitly transported one already is taken as it is: where the explicit
+# fraction is limited, scaling it again would take off what it adds to the limited velocity.
+@inline OceananigansAdvection.explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, scheme, ::AdaptiveVerticallyImplicitDiscretization,
+                                                        ::ExplicitVerticalVelocity{<:Any, <:Any, <:Any, <:MassConsistentVelocity}) = one(grid)
 
 # Disambiguates against the `ZeroField` shortcut above.
 @inline AtmosphereModels.div_ρUc(i, j, k, grid, ::BoundsPreservingAVIDWENO, ρ, U, ::ZeroField) = zero(grid)
@@ -169,10 +189,10 @@ end
 @inline function bounded_face_reconstructions(i, j, k, grid, advection::BoundsPreservingWENO, c)
     θ = advection.bounds.limiter
 
-    c₊ᴸ = _biased_interpolate_zᵃᵃᶠ(i, j, k+1, grid, advection, LeftBias,  c)
-    c₊ᴿ = _biased_interpolate_zᵃᵃᶠ(i, j, k+1, grid, advection, RightBias, c)
-    c₋ᴸ = _biased_interpolate_zᵃᵃᶠ(i, j, k,   grid, advection, LeftBias,  c)
-    c₋ᴿ = _biased_interpolate_zᵃᵃᶠ(i, j, k,   grid, advection, RightBias, c)
+    c₊ᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k+1, grid, advection, LeftBias,  c)
+    c₊ᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k+1, grid, advection, RightBias, c)
+    c₋ᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k,   grid, advection, LeftBias,  c)
+    c₋ᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k,   grid, advection, RightBias, c)
 
     c₊ᴸ = rescaled_reconstruction(c₊ᴸ, i, j, k,   grid, θ, c)
     c₊ᴿ = rescaled_reconstruction(c₊ᴿ, i, j, k+1, grid, θ, c)
@@ -236,34 +256,47 @@ end
 #####
 #
 # Scheme-independent implementation of `AtmosphereModels.bottom_precipitation_flux`: the
-# bottom-face flux of every sedimenting condensate, summed inside one kernel function. It
-# lives here rather than in `AtmosphereModels` because it builds on
-# `bottom_advective_tracer_flux`, and `AtmosphereModels` is loaded before this module.
+# bottom-face flux of every sedimenting condensate, each weighted by `mass_fraction` (all of it,
+# or its ice part), summed inside one kernel function. It lives here rather than in
+# `AtmosphereModels` because it builds on `bottom_advective_tracer_flux`, and
+# `AtmosphereModels` is loaded before this module.
 # Reusing the `SedimentingCondensate`s the model resolved once means the diagnostic can never
 # disagree with the thermodynamic tendencies about which masses fall, with which humidity field
 # and advection scheme. The tuple recursion keeps the kernel type-stable across condensates that
 # carry different advection schemes.
-@inline bottom_precipitation_flux_kernel(i, j, k, grid, condensates, ρ, wᵗ) =
-    sedimenting_bottom_flux(i, j, grid, condensates, ρ, wᵗ)
+@inline bottom_precipitation_flux_kernel(i, j, k, grid, condensates, ρ, wᵗ, mass_fraction) =
+    sedimenting_bottom_flux(i, j, grid, condensates, ρ, wᵗ, mass_fraction)
 
-@inline sedimenting_bottom_flux(i, j, grid, ::Tuple{}, ρ, wᵗ) = zero(grid)
+@inline sedimenting_bottom_flux(i, j, grid, ::Tuple{}, ρ, wᵗ, mass_fraction) = zero(grid)
 
-@inline function sedimenting_bottom_flux(i, j, grid, condensates, ρ, wᵗ)
+@inline function sedimenting_bottom_flux(i, j, grid, condensates, ρ, wᵗ, mass_fraction)
     condensate = first(condensates)
     w = SumOfArrays{2}(wᵗ, condensate.velocity)
     flux = bottom_advective_tracer_flux(i, j, grid, condensate.advection, ρ, w, condensate.specific_humidity)
-    return flux + sedimenting_bottom_flux(i, j, grid, Base.tail(condensates), ρ, wᵗ)
+    rest = sedimenting_bottom_flux(i, j, grid, Base.tail(condensates), ρ, wᵗ, mass_fraction)
+    return mass_fraction(condensate) * flux + rest
 end
 
+@inline whole_mass(condensate) = 1
+@inline ice_fraction(condensate) = 1 - condensate.liquid_fraction
+
 # Any scheme that declares its sedimenting condensate through `sedimentation_velocity` and
-# `condensate_liquid_fraction` gets the advection-consistent diagnostic for free; with nothing sedimenting
-# (including `Nothing` microphysics) the sum is empty and the flux is zero. Schemes that move
-# precipitation by internal means (such as `DCMIP2016KM`) override this method instead.
-function AtmosphereModels.bottom_precipitation_flux(model, microphysics)
+# `condensate_liquid_fraction` gets the advection-consistent diagnostic for free; with nothing
+# sedimenting (including `Nothing` microphysics) the sum is empty and the flux is zero. Schemes
+# that move precipitation by internal means (such as `DCMIP2016KM`) override this method instead.
+AtmosphereModels.bottom_precipitation_flux(model, microphysics) = sedimenting_bottom_flux_field(model, whole_mass)
+
+# The ice part of the sedimenting condensates falls as frozen precipitation, whichever way a
+# scheme moves its rain.
+AtmosphereModels.bottom_precipitation_flux(model, microphysics, ::Val{:ice}) =
+    sedimenting_bottom_flux_field(model, ice_fraction)
+
+function sedimenting_bottom_flux_field(model, mass_fraction)
     operation = KernelFunctionOperation{Center, Center, Nothing}(bottom_precipitation_flux_kernel, model.grid,
                                                                  values(model.sedimentation),
                                                                  total_density(model.dynamics),
-                                                                 transport_velocities(model).w)
+                                                                 transport_velocities(model).w,
+                                                                 mass_fraction)
     return Field(operation)
 end
 

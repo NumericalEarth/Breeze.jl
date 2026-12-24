@@ -22,6 +22,10 @@ using CUDA
 
 Reactant.set_default_backend(default_arch isa GPU ? "gpu" : "cpu")
 
+# Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
+# slower to compile.
+const compile_options = Reactant.CompileOptions(; unroll_threshold=2)
+
 function rainy_column(arch, maximum_sedimentation_substeps)
     grid = RectilinearGrid(arch; size=16, z=(0, 2400), topology=(Flat, Flat, Bounded))
     constants = ThermodynamicConstants(saturation_vapor_pressure=TetensFormula())
@@ -65,7 +69,7 @@ end
 
     @testset "bound $(bound) for $N needed substeps" for bound in (N + 1, N, N - 1)
         model = rainy_column(ReactantState(), bound)
-        Reactant.@jit prepared_step!(model, Δt)
+        Reactant.@jit compile_options=compile_options prepared_step!(model, Δt)
         @test needed_substeps(model) == N # recorded, whatever the bound
         traced = column_budgets(model)
         if bound ≥ N

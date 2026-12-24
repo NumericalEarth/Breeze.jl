@@ -12,9 +12,49 @@ function memory_reclaim(arch)
     end
 end
 
-reactant_compile_options() = Reactant.CompileOptions(raise = true,
-                                                     raise_first = true,
-                                                     sync = true)
+# Reactant 0.2.318 exposes the reset through its generated bindings for each runtime.
+reset_peak_memory!(device::Reactant.XLA.PJRT.Device) = Reactant.MLIR.API.PjRtDeviceClearMemoryStats(device.device)
+reset_peak_memory!(device::Reactant.XLA.IFRT.Device) = Reactant.MLIR.API.ifrt_device_clear_memory_stats(device.device)
+
+function start_gpu_memory_measurement(arch)
+    arch isa ReactantState || return nothing
+    client = Reactant.XLA.default_backend()
+    Reactant.XLA.platform_name(client) in ("cuda", "rocm") || return nothing
+    device = Reactant.XLA.default_device(client)
+    reset_peak_memory!(device)
+    return device
+end
+
+# The options Oceananigans compiles its Reactant tests with, which exclude optimization patterns that
+# are slow to compile. Keyword arguments override them.
+function baseline_compile_options(; kwargs...)
+    OceananigansReactantExt = Base.get_extension(Oceananigans, :OceananigansReactantExt)
+    return OceananigansReactantExt.reactant_compile_options(; kwargs...)
+end
+
+# The baseline and two more options for the traced loop over the three RK3 stages:
+#
+# - `unroll_threshold = 2` keeps it a loop: by default Enzyme-JAX unrolls loops of up to 4 iterations.
+# - Loop-invariant code motion is off because it hoists values that depend on the traced stage, such as
+#   the acoustic substep size, out of the substep loop, where they are stored as full 3D arrays that
+#   every substep reads back.
+function reactant_compile_options(; raise = true, optimize = true, xla_debug_options = (;))
+    return baseline_compile_options(raise = raise,
+                                    raise_first = raise,
+                                    optimization_passes = optimize,
+                                    unroll_threshold = 2,
+                                    disable_licm_optimization_passes = true,
+                                    xla_debug_options = xla_debug_options)
+end
+
+# Record while loops into command buffers (CUDA graphs) too, so that XLA can launch the kernels of the
+# loop over the acoustic substeps without returning to the host. The option replaces XLA's list of
+# command types, so `WHILE` is added to the default one.
+function while_command_buffer_options()
+    CommandType = Reactant.Proto.xla.var"DebugOptions.CommandBufferCmdType"
+    default_types = Reactant.XLA.get_default_debug_options().xla_gpu_enable_command_buffer
+    return (; xla_gpu_enable_command_buffer = union(default_types, [CommandType.WHILE]))
+end
 
 """
     benchmark_time_stepping(model;
@@ -29,6 +69,7 @@ reactant_compile_options() = Reactant.CompileOptions(raise = true,
                             microphysics::AbstractString = "",
                             backend::AbstractString = "vanilla",
                             ad::Bool = false,
+                            kernels::AbstractString = "raise",
                             checkpointing = true,
                             )
 
@@ -36,15 +77,26 @@ Run a benchmark by executing `time_steps` time steps of the given model.
 
 If the model lives on a `ReactantState` architecture, the whole stepping loop
 is traced with `Reactant.@trace` (see `step_loop!`) and compiled as a single
-program with `Reactant.@compile` using `reactant_compile_options()` (raising,
-with while-loop batch fission and while elementwise-reduction-to-reduce disabled) — compile time is recorded separately.
-The compiled program is then executed once for warmup and once timed. The vanilla path drives `many_time_steps!`
+program with `Reactant.@compile` using `reactant_compile_options()`; compile
+time is recorded separately. `kernels` chooses how the model's kernels
+are compiled: `"raise"` raises them to StableHLO (`raise=true`), `"noraise"`
+keeps them as kernel calls (`raise=false`), and `"kernelad"` keeps them as kernel
+calls through Reactant's kernel AD pipeline (`raise=false`, `optimize=:kernelad`,
+which needs EnzymeAD/Reactant.jl#3472). The compiled program is then executed
+once for warmup and once timed. The vanilla path drives `many_time_steps!`
 directly through eager `time_step!`.
 
 With `ad=true` (Reactant only) the forward+backward pass `grad_loss!` is
 benchmarked instead, using `checkpointing` as the loop checkpointing strategy
 for the reverse pass (`true`, `false`, `Reactant.Periodic(n)`, or
-`Reactant.Binomial(budget)`; see `loss` in timestepping.jl).
+`Reactant.Binomial(budget)`; see `loss` in timestepping.jl). There `kernels`
+is `"raise"`, which differentiates the raised kernels, or `"kernelad"`, which
+differentiates the kernel bodies themselves; `"noraise"` is forward only.
+
+With `profile_dir` set (Reactant only), the compiled program runs once more after
+the timed run, under Reactant's xprof profiler, which writes its trace to
+`profile_dir` (with `ad`, to a subdirectory named after the checkpointing
+strategy, since the benchmark name doesn't include it). The timed run is not profiled.
 
 Returns a `BenchmarkResult` containing timing information and system metadata.
 """
@@ -60,7 +112,9 @@ function benchmark_time_stepping(model;
                                  microphysics::AbstractString = "",
                                  backend::AbstractString = "vanilla",
                                  ad::Bool = false,
+                                 kernels::AbstractString = "raise",
                                  checkpointing = true,
+                                 profile_dir = nothing,
                                  )
 
     grid = model.grid
@@ -77,6 +131,8 @@ function benchmark_time_stepping(model;
     checkpointing_str = ad ? checkpointing_label(checkpointing) : ""
 
     ad && !is_reactant && error("AD benchmark requires a Reactant backend (got $backend)")
+    kernels in (ad ? ("raise", "kernelad") : ("raise", "noraise", "kernelad")) ||
+        error("Unknown kernels for $(mode) mode: $kernels. Use $(ad ? "'raise' or 'kernelad'" : "'raise', 'noraise' or 'kernelad'").")
 
     if verbose
         @info "Benchmark: $name"
@@ -84,6 +140,7 @@ function benchmark_time_stepping(model;
         @info "  Backend: $backend"
         @info "  Mode: $mode"
         ad && @info "  Checkpointing: $checkpointing_str"
+        is_reactant && @info "  Kernels: $kernels"
         @info "  Float type: $FT"
         @info "  Grid size: $Nx × $Ny × $Nz ($total_points points)"
         @info "  Time step: $(Δt_FT) s"
@@ -95,28 +152,35 @@ function benchmark_time_stepping(model;
     # front for Reactant; eager backends compile on first call. For AD we
     # build θ_init / dθ_init on the same grid as `model` and run reverse
     # mode through `loss` — see `grad_loss!` in timestepping.jl.
-    # The compile is broken down into tracing / MLIR / XLA stages by `timed_reactant_compile`
+    # The compile is broken down into tracing / MLIR / XLA stages by `timed_reactant_compile`.
+    # Kernel AD compiles were once timed whole (2d0541b8): an early kernel AD build made
+    # Reactant's profiler segfault collecting its data. Reactant 0.2.318's kernel AD tendency
+    # compiles are profiled without it, so kernel AD gets the breakdown again.
     compile_timings = (total = 0.0, tracing = 0.0, mlir = 0.0, xla = 0.0)
     invoke! = nothing
     if is_reactant
+        # Kernel AD keeps the kernels as kernel calls (and with ad differentiates their
+        # bodies), so like noraise it does not raise them
+        raise = kernels == "raise"
+        optimize = kernels == "kernelad" ? :kernelad : true
         if ad
             θ_init  = CenterField(grid); set!(θ_init,  (args...) -> FT(300.0))
             dθ_init = CenterField(grid); set!(dθ_init, 0)
-            dmodel  = Enzyme.make_zero(model)
             if verbose
-                @info "  Compiling grad_loss!(model, dmodel, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=true)..."
+                @info "  Compiling grad_loss!(model, θ_init, dθ_init, Δt, $(time_steps), $(checkpointing)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
+            xla_debug_options = while_command_buffer_options()
             compiled_grad!, compile_timings = timed_reactant_compile() do
-                Reactant.@compile compile_options=reactant_compile_options() grad_loss!(
-                    model, dmodel, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
+                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize, xla_debug_options) grad_loss!(
+                    model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
             end
-            invoke! = () -> compiled_grad!(model, dmodel, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
+            invoke! = () -> compiled_grad!(model, θ_init, dθ_init, Δt_FT, time_steps, checkpointing)
         else
             if verbose
-                @info "  Compiling step_loop!(model, Δt, $(time_steps)) with Reactant (raise=true)..."
+                @info "  Compiling step_loop!(model, Δt, $(time_steps)) with Reactant (raise=$raise, optimize=$optimize)..."
             end
             compiled_loop!, compile_timings = timed_reactant_compile() do
-                Reactant.@compile compile_options=reactant_compile_options() step_loop!(model, Δt_FT, time_steps)
+                Reactant.@compile compile_options=reactant_compile_options(; raise, optimize) step_loop!(model, Δt_FT, time_steps)
             end
             invoke! = () -> compiled_loop!(model, Δt_FT, time_steps)
         end
@@ -144,16 +208,36 @@ function benchmark_time_stepping(model;
     if verbose
         @info "  Running benchmark..."
     end
-    start_time = time_ns()
-    if is_reactant
-        invoke!()
-    else
-        many_time_steps!(model, Δt_FT, time_steps)
+    # Start the window from a clean heap, so that whether a collection triggered by
+    # earlier allocations lands inside it doesn't depend on what ran before
+    full_garbage_collection()
+    # Reset after warmup and GC so previous cases cannot set this case's peak.
+    device = start_gpu_memory_measurement(arch)
+    stats = @timed begin
+        if is_reactant
+            invoke!()
+        else
+            many_time_steps!(model, Δt_FT, time_steps)
+        end
+        synchronize_device(arch)
     end
-    synchronize_device(arch)
-    end_time = time_ns()
 
-    total_time_seconds = (end_time - start_time) / 1e9
+    peak_gpu_memory_bytes = isnothing(device) ? nothing : Reactant.XLA.allocatorstats(device).peak_bytes_in_use
+
+    if is_reactant && !isnothing(profile_dir)
+        trace_dir = ad ? mkpath(joinpath(profile_dir, checkpointing_str)) : profile_dir
+        verbose && @info "  Profiling one more run into $trace_dir..."
+        Reactant.Profiler.with_profiler(trace_dir) do
+            invoke!()
+            synchronize_device(arch)
+        end
+    end
+
+    # The compiled Reactant program runs all the time steps in a single call,
+    # so the host time of a single step is only measured for eager backends
+    host_time_per_step_seconds = is_reactant ? 0.0 : host_time_per_step(model, Δt_FT)
+
+    total_time_seconds = stats.time
     time_per_step_seconds = total_time_seconds / time_steps
     steps_per_second = time_steps / total_time_seconds
     grid_points_per_second = total_points / time_per_step_seconds
@@ -183,6 +267,11 @@ function benchmark_time_stepping(model;
         compile_timings.mlir,
         compile_timings.xla,
         gpu_memory_used,
+        peak_gpu_memory_bytes,
+        stats.gctime,
+        stats.bytes / time_steps,
+        Base.gc_alloc_count(stats.gcstats) / time_steps,
+        host_time_per_step_seconds,
         metadata,
     )
 
@@ -191,6 +280,41 @@ function benchmark_time_stepping(model;
     memory_reclaim(arch)
 
     return result
+end
+
+"""
+    full_garbage_collection()
+
+Run full and incremental garbage collections so that a timing window starts from
+the same heap state regardless of what was allocated before it.
+"""
+function full_garbage_collection()
+    GC.gc(true)
+    GC.gc(false)
+    GC.gc(true)
+    return nothing
+end
+
+const host_time_steps = 10
+
+"""
+    host_time_per_step(model, Δt)
+
+Median over `host_time_steps` time steps of the time the host takes to return from `time_step!`,
+with the device synchronized before each step. On a GPU this is the time to enqueue one step:
+when it is close to the time per step, the benchmark measures the host rather than the device.
+"""
+function host_time_per_step(model, Δt)
+    arch = Oceananigans.Architectures.architecture(model.grid)
+    host_seconds = zeros(host_time_steps)
+    for n in 1:host_time_steps
+        synchronize_device(arch)
+        start_time = time_ns()
+        time_step!(model, Δt)
+        host_seconds[n] = (time_ns() - start_time) / 1e9
+    end
+    synchronize_device(arch)
+    return median(host_seconds)
 end
 
 #####
@@ -409,13 +533,18 @@ function synchronize_device(::Oceananigans.Architectures.GPU{MetalBackend})
 end
 
 """
-    timed_reactant_compile(compile)
+    timed_reactant_compile(compile; profile = true)
 
 Call `compile()`, a thunk wrapping `Reactant.@compile`, and return
 `(compiled, timings)` where `timings` is a `NamedTuple` `(; total, tracing, mlir, xla)`
-of times in seconds.
+of times in seconds. With `profile = false` the compile runs without Reactant's profiler
+and only `total` is measured; the stages are zero.
 """
-function timed_reactant_compile(compile)
+function timed_reactant_compile(compile; profile = true)
+    if !profile
+        total = @elapsed compiled = compile()
+        return compiled, (; total, tracing = 0.0, mlir = 0.0, xla = 0.0)
+    end
     compiled, timings = Reactant.Profiler.profile_compile_timings(compile)
     return compiled, (total   = timings.total_compile_time_μs / 1e6,
                       tracing = timings.tracing_time_μs / 1e6,

@@ -24,6 +24,26 @@ end
 # Returns both Float32 and Float64 for tests that need both precision levels
 all_float_types() = (Float32, Float64)
 
+# Sweeps over configurations that each compile their own model (time-stepper coefficient sets,
+# terrain formulations, lateral topologies) run one representative by default.
+# Set BREEZE_TEST_EXHAUSTIVE=true to run every member.
+exhaustive_tests() = get(ENV, "BREEZE_TEST_EXHAUSTIVE", "false") == "true"
+
+# The members of `sweep` to test: all of them where exhaustive tests are requested, and otherwise
+# the first `representatives`.
+test_sweep(sweep; representatives=1) = exhaustive_tests() ? sweep : sweep[1:representatives]
+
+# Set the dry density and the thermodynamic density of a compressible `model` to its discrete
+# reference state, exactly: a continuous-formula θ balances only to truncation error.
+function set_discrete_reference_state!(model)
+    reference = model.dynamics.reference_state
+    Rᵈ = Breeze.dry_air_gas_constant(model.thermodynamic_constants)
+    parent(model.dynamics.dry_density) .= parent(reference.density)
+    ρθ = Breeze.AtmosphereModels.thermodynamic_density(model.formulation)
+    parent(ρθ) .= parent(reference.pressure) ./ (Rᵈ .* parent(reference.exner_function))
+    return nothing
+end
+
 # Temperature inversions of the density-based state: non-iterated, fixed-count, stopped and converged
 temperature_solver_variants(FT) = (nothing, Breeze.FixedIterations(0), Breeze.FixedIterations(1),
                                    Breeze.FixedIterations(2), Breeze.NewtonSolver(FT; maxiter=0),
@@ -177,4 +197,22 @@ function test_kernel_functions_inferred(model; i=2, j=2, k=2)
     end
 
     return nothing
+end
+
+# One set of multirate infinitesimal step coefficients and more for each storage layout, all strong-stability
+# preserving: the coefficients, the argument of `with_stage_storage`, and the layout. The last is a set whose
+# structure takes `TwoRegisterStorage`, made to accumulate.
+const sink_budget_layouts = ((:SSPMIS43, true, Breeze.TimeSteppers.AccumulatorStorage),
+                             (:LowStorageMIS52, true, Breeze.TimeSteppers.TwoRegisterStorage),
+                             (:ConvexLinearMIS4, true, Breeze.TimeSteppers.TwoRegisterStorage),
+                             (:LowStorageMIS52, false, Breeze.TimeSteppers.AccumulatorStorage))
+
+# `build()` with the storage layout that the structure of the coefficients allows, or with accumulators
+function with_stage_storage(build, structured)
+    Breeze.TimeSteppers.structured_stage_storage[] = structured
+    try
+        return build()
+    finally
+        Breeze.TimeSteppers.structured_stage_storage[] = true
+    end
 end

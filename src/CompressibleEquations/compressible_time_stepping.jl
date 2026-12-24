@@ -53,9 +53,9 @@ function AtmosphereModels.compute_total_density!(model::CompressibleModel)
     grid = model.grid
     arch = grid.architecture
     ρ = model.dynamics.total_density
-    launch!(arch, grid, :xyz, _compute_total_density!,
-            ρ, grid, model.dynamics.dry_density, model.microphysics,
-            model.moisture_density, model.microphysical_fields)
+    @apply_regionally launch!(arch, grid, :xyz, _compute_total_density!,
+                              ρ, grid, model.dynamics.dry_density, model.microphysics,
+                              model.moisture_density, model.microphysical_fields)
     fill_halo_regions!(ρ)
     return nothing
 end
@@ -66,6 +66,57 @@ end
     @inbounds ρ[i, j, k] =
         AtmosphereModels.total_density(i, j, k, dry_density, microphysics,
                                        moisture_density, microphysical_fields)
+end
+
+#####
+##### Dry-air mass fraction at the momentum locations (qᵈ = ρᵈ/ρ)
+#####
+
+# Diagnose qᵈ = ρᵈ/ρ at the x-, y-, and z-faces into `dynamics.dry_mass_fraction`, where
+# `dynamics_mass_fraction*` reads it. Each value is the ratio of the face-interpolated densities,
+# not an interpolated cell-centered ratio, so that qᵈ ⋅ (-g ℑ(ρ)) is exactly -g ℑ(ρᵈ) — the same
+# face density `_compute_velocities!` divides by. `safe_divide` covers ρ = 0 (masked or unset
+# cells) with an unweighted force.
+#
+# Run this once per `update_state!`, after the halos of both ρᵈ and ρ are filled: the faces on
+# and next to a boundary interpolate into the halo. The kernel covers every face whose two
+# neighboring cells exist, halo included, so no halo fill of the face fields is needed and a
+# stencil that reaches into the halo (terrain slope corrections) reads the ratio of the same
+# halo densities it would compute in place.
+function compute_dry_mass_fraction!(model)
+    dynamics = model.dynamics
+    qᵈ = dynamics.dry_mass_fraction
+    # Per region on a multi-region grid, like the other diagnostic kernels of `update_state!`
+    @apply_regionally launch_dry_mass_fraction!(model.grid, qᵈ.x, qᵈ.y, qᵈ.z,
+                                                dynamics.dry_density, dynamics.total_density)
+    return nothing
+end
+
+function launch_dry_mass_fraction!(grid, qᵈˣ, qᵈʸ, qᵈᶻ, ρᵈ, ρ)
+    launch!(grid.architecture, grid, face_with_halo_kernel_parameters(grid), _compute_dry_mass_fraction!,
+            qᵈˣ, qᵈʸ, qᵈᶻ, grid, ρᵈ, ρ)
+    return nothing
+end
+
+# Indices of the faces whose two neighboring cell centers `i - 1` and `i` both lie within the
+# array, halo included. A `Flat` direction has no halo and a single index.
+face_with_halo_range(N, H) = H == 0 ? (1:N) : ((2 - H):(N + H))
+
+function face_with_halo_kernel_parameters(grid)
+    Nx, Ny, Nz = size(grid)
+    Hx, Hy, Hz = halo_size(grid)
+    return KernelParameters(face_with_halo_range(Nx, Hx),
+                            face_with_halo_range(Ny, Hy),
+                            face_with_halo_range(Nz, Hz))
+end
+
+@kernel function _compute_dry_mass_fraction!(qᵈᶠᶜᶜ, qᵈᶜᶠᶜ, qᵈᶜᶜᶠ, grid, ρᵈ, ρ)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        qᵈᶠᶜᶜ[i, j, k] = safe_divide(ℑxᶠᵃᵃ(i, j, k, grid, ρᵈ), ℑxᶠᵃᵃ(i, j, k, grid, ρ), one(grid))
+        qᵈᶜᶠᶜ[i, j, k] = safe_divide(ℑyᵃᶠᵃ(i, j, k, grid, ρᵈ), ℑyᵃᶠᵃ(i, j, k, grid, ρ), one(grid))
+        qᵈᶜᶜᶠ[i, j, k] = safe_divide(ℑzᵃᵃᶠ(i, j, k, grid, ρᵈ), ℑzᵃᵃᶠ(i, j, k, grid, ρ), one(grid))
+    end
 end
 
 #####
@@ -157,9 +208,9 @@ function reconcile_densities!(::Val{:total_density}, model, specific_moisture_gi
     ρᵈ = model.dynamics.dry_density
     ρ  = model.dynamics.total_density
 
-    launch!(arch, grid, :xyz, _split_total_into_dry!,
-            ρ, ρᵈ, model.microphysics, model.moisture_density,
-            model.microphysical_fields, total_moisture_given)
+    @apply_regionally launch!(arch, grid, :xyz, _split_total_into_dry!,
+                              ρ, ρᵈ, model.microphysics, model.moisture_density,
+                              model.microphysical_fields, total_moisture_given)
 
     fill_halo_regions!(ρ)
     fill_halo_regions!(ρᵈ)
@@ -175,12 +226,12 @@ function reconcile_densities!(::Val{:dry_density}, model, specific_moisture_give
     qᵛᵉ = specific_prognostic_moisture(model)
     fields = density_reconciliation_fields(model, specific_microphysical_names)
 
-    launch!(arch, grid, :xyz, _dry_to_total!,
-            ρ, ρᵈ, qᵛᵉ, model.moisture_density,
-            specific_moisture_given, total_moisture_given,
-            fields.specific_microphysical_fields,
-            fields.specific_condensate_fields,
-            fields.preserved_condensate_density_fields)
+    @apply_regionally launch!(arch, grid, :xyz, _dry_to_total!,
+                              ρ, ρᵈ, qᵛᵉ, model.moisture_density,
+                              specific_moisture_given, total_moisture_given,
+                              fields.specific_microphysical_fields,
+                              fields.specific_condensate_fields,
+                              fields.preserved_condensate_density_fields)
 
     fill_halo_regions!(ρ)
     fill_halo_regions!(ρᵈ)
@@ -207,12 +258,12 @@ function AtmosphereModels.establish_relative_humidity_densities!(model::Compress
 
     fields = density_reconciliation_fields(model, specific_microphysical_names)
 
-    launch!(arch, grid, :xyz, _establish_relative_humidity_densities!,
-            ρ, ρᵈ, qᵛᵉ, model.moisture_density,
-            fields.specific_microphysical_fields,
-            fields.specific_condensate_fields,
-            fields.preserved_condensate_density_fields,
-            total_density_given)
+    @apply_regionally launch!(arch, grid, :xyz, _establish_relative_humidity_densities!,
+                              ρ, ρᵈ, qᵛᵉ, model.moisture_density,
+                              fields.specific_microphysical_fields,
+                              fields.specific_condensate_fields,
+                              fields.preserved_condensate_density_fields,
+                              total_density_given)
 
     fill_halo_regions!(ρ)
     fill_halo_regions!(ρᵈ)
@@ -378,24 +429,25 @@ function AtmosphereModels.compute_auxiliary_dynamics_variables!(model::Compressi
     arch = grid.architecture
     dynamics = model.dynamics
 
-    # Ensure halos are filled (may have been async from update_state!)
-    # These fields are needed for pressure computation via equation of state
-    fill_halo_regions!(dynamics.dry_density)
-    fill_halo_regions!(prognostic_fields(model.formulation))
+    # The halos of the dry density and the thermodynamic prognostic are already filled:
+    # `update_state!` fills every prognostic field, with `boundary_condition_args(model)`,
+    # before computing the auxiliary variables, and nothing writes them in between.
 
-    launch!(arch, grid, :xyz,
-            _compute_temperature_and_pressure!,
-            model.temperature,
-            dynamics.pressure,
-            dynamics.dry_density,
-            dynamics.total_density,
-            model.formulation,
-            dynamics,
-            specific_prognostic_moisture(model),
-            grid,
-            model.microphysics,
-            model.microphysical_fields,
-            model.thermodynamic_constants)
+    compute_dry_mass_fraction!(model)
+
+    @apply_regionally launch!(arch, grid, :xyz,
+                              _compute_temperature_and_pressure!,
+                              model.temperature,
+                              dynamics.pressure,
+                              dynamics.dry_density,
+                              dynamics.total_density,
+                              model.formulation,
+                              dynamics,
+                              specific_prognostic_moisture(model),
+                              grid,
+                              model.microphysics,
+                              model.microphysical_fields,
+                              model.thermodynamic_constants)
 
     fill_halo_regions!(model.temperature)
     fill_halo_regions!(dynamics.pressure)

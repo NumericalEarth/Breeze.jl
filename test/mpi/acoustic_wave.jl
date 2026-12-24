@@ -1,53 +1,25 @@
 #####
-##### MPI worker script, launched on several ranks by `test/distributed/acoustic_wave.jl`.
+##### One of the cases that the MPI worker script `all_cases.jl` runs on several ranks.
 #####
 ##### Runs the acoustic wave setup of `examples/acoustic_wave.jl` (a Gaussian density pulse in a
-##### log-layer wind shear, with `CompressibleDynamics`), extended to three dimensions so it can be
-##### partitioned in both x and y, on a `Distributed` grid. The reconstructed global solution is
+##### log-layer wind shear, with `CompressibleDynamics`, explicit and split-explicit), extended to three
+##### dimensions so it can be partitioned in both x and y, on a `Distributed` grid. The reconstructed global solution is
 ##### compared against the same simulation run on a single (serial) grid.
 #####
-##### Stand-alone usage:
-#####
-#####     mpiexec -n 4 julia --project=test test/mpi/acoustic_wave.jl xy
-#####
-##### where the (optional) argument is the partition: `x`, `y`, or `xy` (default).
-#####
-##### Uses one GPU per rank when CUDA is functional and there are at least as many devices as ranks.
-#####
 
-using MPI
-MPI.Init()
+module AcousticWave
+
+using ..DistributedTestSetup
 
 using Breeze
 using Oceananigans
-using Oceananigans.DistributedComputations: Distributed, Partition, reconstruct_global_field
-using CUDA: CUDA
+using Oceananigans.DistributedComputations: Distributed
 using Test
-
-const comm = MPI.COMM_WORLD
-const rank = MPI.Comm_rank(comm)
-const nranks = MPI.Comm_size(comm)
-
-# Use one GPU per rank when there are enough of them; otherwise run on the CPU.
-const use_gpu = CUDA.functional() && length(CUDA.devices()) >= nranks
-if !use_gpu && CUDA.functional()
-    @warn "Not enough GPU devices available, falling back to CPU"
-end
-const child_architecture = use_gpu ? GPU() : CPU()
 
 # Rounding differs between CPU and GPU, so the comparison with the serial CPU run is looser on GPU.
 const rtol = use_gpu ? 1e-6 : 1e-8
 
-const partition_name = isempty(ARGS) ? "xy" : ARGS[1]
-
-function partition_for(name, nranks)
-    name == "x"  && return Partition(nranks, 1)
-    name == "y"  && return Partition(1, nranks)
-    name == "xy" && return Partition(2, nranks ÷ 2)
-    error("Unknown partition $(repr(name))")
-end
-
-function acoustic_wave_simulation(arch; stop_iteration=10)
+function acoustic_wave_simulation(arch, time_discretization; stop_iteration=10)
     Nx, Ny, Nz = 32, 32, 16
     Lx, Ly, Lz = 500, 500, 200  # (m)
 
@@ -55,7 +27,7 @@ function acoustic_wave_simulation(arch; stop_iteration=10)
                            x = (-Lx/2, Lx/2), y = (-Ly/2, Ly/2), z = (0, Lz),
                            topology = (Periodic, Periodic, Bounded))
 
-    model = AtmosphereModel(grid; dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_state = nothing))
+    model = AtmosphereModel(grid; dynamics = CompressibleDynamics(time_discretization; reference_state = nothing))
     constants = model.thermodynamic_constants
 
     θ₀ = 300      # Reference potential temperature (K)
@@ -90,32 +62,28 @@ function acoustic_wave_simulation(arch; stop_iteration=10)
     return model
 end
 
-@testset "Acoustic wave on Distributed($(partition_name)) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
-    arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
-    model = acoustic_wave_simulation(arch; stop_iteration=10)
-    @test model.clock.iteration == 10
-    @test model.grid.architecture isa Distributed
+# Explicit time stepping, which no other distributed test steps; the split-explicit core is compared
+# with the serial one in `tracer_transport.jl`, `terrain_seams.jl` and `open_boundary_seams.jl`.
+const configurations = (ExplicitTimeStepping(),)
 
-    if rank == 0
-        serial_model = acoustic_wave_simulation(CPU())
-    end
+compared_fields(model) = (; model.momentum..., ρᵈ = model.dynamics.dry_density)
 
-    for name in (:ρu, :ρv, :ρw)
-        local_field = getproperty(model.momentum, name)
-        global_field = reconstruct_global_field(local_field)
+serial_solution(time_discretization) = host_solution(compared_fields(acoustic_wave_simulation(CPU(), time_discretization)))
 
-        if rank == 0
-            @test !any(isnan, parent(global_field))
-            serial_field = getproperty(serial_model.momentum, name)
-            @test global_field ≈ serial_field rtol=rtol
+function test_configuration(time_discretization, layout, serial)
+    @testset "Acoustic wave with $(nameof(typeof(time_discretization))) on $(description(layout))" begin
+        model = acoustic_wave_simulation(distributed_architecture(layout), time_discretization)
+        @test model.clock.iteration == 10
+        @test model.grid.architecture isa Distributed
+
+        distributed = global_solution(compared_fields(model))
+        if is_root(layout)
+            for name in (:ρu, :ρv, :ρw, :ρᵈ)
+                @test !any(isnan, distributed[name])
+                @test distributed[name] ≈ serial[name] rtol=rtol
+            end
         end
-    end
-
-    global_ρᵈ = reconstruct_global_field(model.dynamics.dry_density)
-    if rank == 0
-        @test global_ρᵈ ≈ serial_model.dynamics.dry_density rtol=rtol
     end
 end
 
-MPI.Barrier(comm)
-rank == 0 && println("DISTRIBUTED_ACOUSTIC_WAVE_OK")
+end # module

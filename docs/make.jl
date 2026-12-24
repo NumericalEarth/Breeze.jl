@@ -42,6 +42,7 @@ examples = [
     Example("Cloudy thermal bubble", "cloudy_thermal_bubble"; build_always=true, gpu=false),
     Example("Cloudy Kelvin-Helmholtz instability", "cloudy_kelvin_helmholtz"; build_always=true, gpu=false),
     Example("Baroclinic wave on the sphere", "baroclinic_wave"; build_always=true, gpu=true),
+    Example("Held-Suarez on the Yin-Yang grid", "held_suarez_yin_yang"; build_always=false, gpu=true),
     Example("Diurnal cycle of radiative convection", "radiative_convection"; build_always=false, gpu=true),
     Example("Shallow cumulus convection (BOMEX)", "bomex"; build_always=true, gpu=true),
     Example("Precipitating shallow cumulus (RICO)", "rico"; build_always=false, gpu=true),
@@ -81,7 +82,14 @@ ncpu = max(1, (tot_threads * 2) ÷ 3)
 ngpu = max(1, tot_threads - ncpu)
 cpu_semaphore = Base.Semaphore(ncpu)
 gpu_semaphore = Base.Semaphore(ngpu)
-@time "literate" @sync for example in examples
+
+# Launch the slowest examples first, so that none of them starts late and then runs alone at the
+# end of the build. The others follow in page order, which this does not change.
+slowest_examples = ["single_column_tke_boundary_layer", "held_suarez_yin_yang", "baroclinic_wave",
+                    "rico", "tropical_cyclone_world"]
+launch_rank(example) = something(findfirst(==(example.basename), slowest_examples), length(slowest_examples) + 1)
+
+@time "literate" @sync for example in sort(examples; by=launch_rank)
     script_file = example.basename * ".jl"
     script_path = joinpath(examples_src_dir, script_file)
     Threads.@spawn :interactive Base.acquire(example.gpu ? gpu_semaphore : cpu_semaphore) do
@@ -242,6 +250,8 @@ makedocs(
         "Contributors guide" => "contributing.md",
     ],
     linkcheck = true,
+    # The CM1 test pages time out from CI runners
+    linkcheck_ignore = [r"www2\.mmm\.ucar\.edu/people/bryan/cm1"],
     draft = false,
     doctest = true,
 )

@@ -2,6 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Test
 import Breeze
+import Enzyme
 using Breeze.Microphysics.PredictedParticleProperties
 using Breeze.AtmosphereModels: microphysical_tendency, microphysical_velocities,
                                prognostic_field_names
@@ -96,6 +97,32 @@ function p3_process_rates_with(FT; kwargs...)
         FT(get(kwargs, field, zero(FT)))
     end, fieldcount(P3ProcessRates))
     return P3ProcessRates(values...)
+end
+
+@testset "Stage number budgets follow the applied donor transfers" begin
+    p3 = P3Microphysics(Float64; aerosol = PPP.AerosolActivation(PPP.AerosolMode(Float64)))
+    ρ, Δt = 1.0, 2.0
+    ℳ = P3MicrophysicalState(1e-3, 1e8, 1e-3, 1e5, 1e-4, 2e4, 0.0, 0.0, 2e-4, 0.0, 0.0, 0.0)
+    properties = PPP.p3_process_properties(p3, ρ, ℳ)
+    reservoirs = (; ρqᵛ=0.01, ρqᶜˡ=0.0, ρnᶜˡ=10.0, ρqʳ=1e-3, ρnʳ=1e7,
+                    ρqⁱ=0.0, ρnⁱ=2e4, ρqʷⁱ=2e-4)
+    fields = map(x -> fill(x, 1, 1, 1), reservoirs)
+    G = map(x -> zero(x), fields)
+    stage = Breeze.AtmosphereModels.StageStart(fields, fields, false, Δt)
+    rates = p3_process_rates_with(Float64; cloud_self_collection=1e8, cloud_homogeneous_number=1e7,
+                                  rain_homogeneous_number=1e7, homogeneous_number_excess=1e7,
+                                  cloud_riming=1e-4, rain_riming=2e-4, splintering_number=60.0,
+                                  coating_evaporation=1e-6, coating_evaporation_number=20.0,
+                                  sublimation_number=30.0, deposition=-1e-6)
+    φ = PPP.p3_sink_fractions(1, 1, 1, G, stage, p3, ρ, ℳ, properties, rates)
+    limited = PPP.patankar_limited_rates(rates, φ)
+    # The blended Patankar weight: one, since the sublimation takes less than half the ice number
+    @test φ.ice_number ≈ Breeze.AtmosphereModels.patankar_fraction(reservoirs.ρnⁱ, Δt, rates.sublimation_number)
+    @test reservoirs.ρnᶜˡ + Δt * tendency_ρnᶜˡ(limited, ρ, properties.Nᶜˡ, ℳ.qᶜˡ, p3) ≥ 0
+    @test 0 < limited.cloud_self_collection < rates.cloud_self_collection
+    @test limited.splintering_number ≈ 60 * limited.rain_riming / (rates.cloud_riming + rates.rain_riming)
+    @test limited.sublimation_number ≈ rates.coating_evaporation_number * min(φ.coating, φ.ice_number)
+    @test reservoirs.ρnⁱ + Δt * tendency_ρnⁱ(limited, ρ) ≈ p3.process_rates.maximum_ice_number_density
 end
 
 # Build a real p3 with a specific `process_rates`/`warm_rain_scheme`. Used in
@@ -503,6 +530,7 @@ end
             FT(0),      # post_process_clipping
             # Sublimation number loss
             FT(0.0),    # sublimation_number
+            FT(0.0),    # coating_evaporation_number
             # Phase 2: Aggregation (positive magnitude)
             FT(500.0),  # aggregation
             FT(0.0),    # ni_limit (global Nⁱ cap; zero in warm-environment test)
@@ -531,6 +559,7 @@ end
             FT(0.0),    # cloud_homogeneous_number
             FT(0.0),    # rain_homogeneous_mass
             FT(0.0),    # rain_homogeneous_number
+            FT(0.0),    # homogeneous_number_excess
             FT(0.0),    # cloud_warm_collection (warm environment test)
             FT(0.0),    # cloud_warm_collection_number
             FT(0.0),    # rain_warm_collection
@@ -592,6 +621,25 @@ end
         @test configured.coupled_sink_limiting_iterations == 3
         @test_throws ArgumentError ProcessRate(FT;
                                                coupled_sink_limiting_iterations = 0)
+    end
+
+    # The demand is not floored at `eps(FT)`, which in Float32 would limit a sink smaller than about
+    # 1e-7 to a fraction of what is available, and the derivative of the branch `ifelse` discards
+    # stays finite, so reverse-mode differentiation does not pick up `0 × Inf`.
+    @testset "sink_limiting_factor limits small sinks exactly, with finite derivatives [$FT]" for FT in (Float32, Float64)
+        limit = Breeze.Microphysics.PredictedParticleProperties.sink_limiting_factor
+        @test limit(FT(2e-8), FT(1e-8), one(FT)) ≈ FT(0.5)
+        @test limit(FT(1e-8), FT(2e-8), one(FT)) == 1
+        @test limit(one(FT), zero(FT), one(FT)) == 0
+        @test limit(one(FT), FT(-1e-8), one(FT)) == 0
+        @test limit(zero(FT), FT(-1e-8), one(FT)) == 1
+
+        demands = FT.((0, 1e-38, 1e-30, 1e-20, 1e-8, 1, 1e7))
+        stocks = FT.((0, 1e-30, 1e-8, 1e-2, 1e6))
+        derivatives = [Enzyme.autodiff(Enzyme.Reverse, limit, Enzyme.Active, Enzyme.Active(demand),
+                                       Enzyme.Active(stock), Enzyme.Const(one(FT)))[1][1:2]
+                       for demand in demands, stock in stocks]
+        @test all(∂ -> all(isfinite, ∂), derivatives)
     end
 
     @testset "P3 sediments cloud mass and number with Stokes velocities" begin
@@ -1140,6 +1188,102 @@ end
         @test rates.condensation ≈ expected_rates.condensation
     end
 
+    @testset "dry ice does not grow by deposition above freezing [$FT]" for FT in (Float32, Float64)
+        Thermo = Breeze.Thermodynamics
+        PPP = Breeze.Microphysics.PredictedParticleProperties
+        constants = ThermodynamicConstants(FT)
+        p3 = PredictedParticlePropertiesMicrophysics(FT)
+        T₀ = p3.process_rates.freezing_temperature
+        qⁱ = FT(1e-3)
+        P = FT(1e5)
+
+        function dry_ice_rates(T, qᵛ)
+            q = Thermo.MoistureMassFractions(qᵛ, zero(FT), qⁱ)
+            𝒰 = Thermo.with_temperature(Thermo.LiquidIcePotentialTemperatureState(zero(FT), q, P, P), T, constants)
+            ρ = Thermo.density(𝒰, constants)
+            z = zero(FT)
+            ℳ = P3MicrophysicalState(z, z, z, z, qⁱ, FT(2e4), z, z, z, z, z, z)
+            qᵛ⁺ˡ = Thermo.saturation_specific_humidity(T, ρ, constants, Thermo.PlanarLiquidSurface())
+            rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants)
+            implicit = PPP.implicit_ice_deposition(p3.process_rates, z, one(FT), qᵛ, z, T, P, qᵛ + qⁱ,
+                                                   constants, T₀, one(FT))
+            return rates, implicit, qᵛ⁺ˡ
+        end
+
+        # Supersaturated with respect to liquid at and above freezing: the ice melts, and gains no vapor
+        for T in (FT(273.16), FT(275))
+            rates, implicit, qᵛ⁺ˡ = dry_ice_rates(T, FT(0.006))
+            @test FT(0.006) > qᵛ⁺ˡ
+            @test rates.partial_melting + rates.complete_melting > 0
+            @test rates.deposition == 0
+            @test implicit == 0
+        end
+
+        # Subsaturated above freezing: the ice still sublimates
+        rates, implicit, qᵛ⁺ˡ = dry_ice_rates(FT(275), FT(0.003))
+        @test FT(0.003) < qᵛ⁺ˡ
+        @test rates.deposition < 0
+        @test implicit < 0
+
+        # Supersaturated with respect to ice below freezing: the ice grows
+        rates, implicit, _ = dry_ice_rates(FT(270), FT(0.004))
+        @test rates.deposition > 0
+        @test implicit > 0
+    end
+
+    @testset "melting dry ice leaves its vapor share to cloud and rain [$FT]" for FT in test_float_types()
+        constants = ThermodynamicConstants(FT)
+        p3 = PredictedParticlePropertiesMicrophysics(FT)
+        ρ = FT(1)
+        P = FT(8e4)
+        T = FT(275)
+        nᶜˡ = FT(2e8)
+        z = zero(FT)
+
+        # Above freezing P3 takes saturation over ice to be saturation over liquid
+        qᵛ⁺ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
+        transport = air_transport_properties(T, P, constants)
+
+        # The same air, forcing, cloud and rain, with dry ice or without it
+        function vapor_rates(qⁱ, nⁱ; qᶜˡ, qʳ, nʳ, vapor_excess, temperature_tendency)
+            qᵛ = qᵛ⁺ + vapor_excess
+            q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ, z)
+            cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+            return PPP.coupled_saturation_adjustment_rates(
+                p3, qᶜˡ, qʳ, nʳ, qⁱ, z, nⁱ, qᵛ, qᵛ⁺, qᵛ⁺, z, FT(400), T, P, ρ,
+                constants, transport, q, cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ, temperature_tendency, z)
+        end
+
+        qⁱ = FT(3e-3)
+        nⁱ = FT(3e5)
+        cloud_and_rain = (qᶜˡ = FT(1e-4), qʳ = FT(2e-4), nʳ = FT(2e4))
+
+        # Supersaturated: the ice does not grow, so cloud and rain condense as in ice-free air
+        for temperature_tendency in (z, FT(-0.01))
+            air = (; cloud_and_rain..., vapor_excess = FT(1e-4), temperature_tendency)
+            rates = vapor_rates(qⁱ, nⁱ; air...)
+            ice_free = vapor_rates(z, z; air...)
+            @test rates.deposition == 0
+            @test ice_free.condensation > 0
+            @test ice_free.rain_condensation > 0
+            @test rates.condensation ≈ ice_free.condensation
+            @test rates.rain_condensation ≈ ice_free.rain_condensation
+        end
+
+        # Subsaturated: the ice sublimates, and keeps its share of the vapor deficit
+        air = (; cloud_and_rain..., vapor_excess = FT(-1e-4), temperature_tendency = z)
+        rates = vapor_rates(qⁱ, nⁱ; air...)
+        ice_free = vapor_rates(z, z; air...)
+        @test rates.deposition < 0
+        @test ice_free.condensation < rates.condensation < 0
+        @test 0 < rates.rain_evaporation < ice_free.rain_evaporation
+
+        # Supersaturated air that warms, without cloud or rain: only the ice relaxes the vapor. Its growth
+        # must be found with its own share in the total, or the warming turns into spurious sublimation.
+        rates = vapor_rates(qⁱ, nⁱ; qᶜˡ = z, qʳ = z, nʳ = z, vapor_excess = FT(1e-4), temperature_tendency = FT(0.005))
+        @test rates.deposition == 0
+    end
+
     @testset "limit_vapor_rates caps coupled sinks against satadj budget" begin
         FT = Float64
         constants = ThermodynamicConstants(FT)
@@ -1171,9 +1315,10 @@ end
         @test limited.ccn_activation_number < ccn_activation_number
         @test limited.rain_cond < rain_cond
         @test limited.coat_cond < coat_cond
-        @test limited.dep < dep
-        @test limited.nuc_q < nuc_q
-        @test limited.nuc_n < nuc_n
+        # Deposition and nucleation are limited by the vapor, of which there is plenty, not by its excess over ice
+        @test limited.dep == dep
+        @test limited.nuc_q == nuc_q
+        @test limited.nuc_n == nuc_n
 
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
         ℒˡ = Breeze.Thermodynamics.liquid_latent_heat(T, constants)
@@ -1185,19 +1330,20 @@ end
                           limited.rain_cond + limited.coat_cond
         @test cond_sink_total * dt_safety <= qcon_cap + FT(10) * eps(FT)
 
-        # Ice satadj cap: dep + nuc_q ≤ qdep_cap/dt_safety, evaluated against
-        # the post-liquid thermodynamic state.
+        # Deposition and nucleation remove no more than the vapor the liquid sinks leave over `dt_safety`
         net_liquid = max(zero(FT), limited.cond) + limited.ccn_activation_mass +
                      limited.rain_cond + limited.coat_cond -
                      rain_evap - coat_evap - max(zero(FT), -limited.cond)
         qᵛ_after = qᵛ - net_liquid * dt_safety
-        T_after = T + net_liquid * ℒˡ * dt_safety / constants.dry_air.heat_capacity
-        qᵛ⁺ⁱ_after = adjustment_saturation_specific_humidity(T_after, P, qᵗ, constants, PlanarIceSurface())
-        ℒⁱ_after = Breeze.Thermodynamics.ice_latent_heat(T_after, constants)
-        ξⁱ_after = PPP.ice_psychrometric_correction(constants, ℒⁱ_after, qᵛ⁺ⁱ_after, Rᵛ, T_after)
-        qdep_cap = max(zero(FT), qᵛ_after - qᵛ⁺ⁱ_after) / ξⁱ_after
         dep_sink_total = max(zero(FT), limited.dep) + limited.nuc_q
-        @test dep_sink_total * dt_safety <= qdep_cap + FT(10) * eps(FT)
+        @test dep_sink_total * dt_safety <= qᵛ_after + FT(10) * eps(FT)
+
+        # With little vapor they are scaled to it, and the vapor stays non-negative
+        scarce = PPP.limit_vapor_rates(zero(FT), zero(FT), zero(FT), zero(FT), zero(FT),
+                                       FT(1e-3), zero(FT), zero(FT), FT(1e-3), FT(5e2),
+                                       FT(1e-4), qᵛ⁺ˡ, T, P, qᵗ, constants, dt_safety, FT(273.15))
+        @test (scarce.dep + scarce.nuc_q) * dt_safety ≈ FT(1e-4)
+        @test scarce.nuc_n / scarce.nuc_q ≈ FT(5e2) / FT(1e-3)
     end
 
     @testset "Prescribed droplet activation and the vapor caps share one psychrometric convention" begin
@@ -1276,7 +1422,7 @@ end
         @test limited.rain_evap < rain_evap
         @test limited.coat_evap < coat_evap
         @test limited.cond > cond  # less negative → smaller magnitude
-        @test limited.dep > dep    # sublimation reduced
+        @test limited.dep == dep   # sublimation is limited by the ice mass in the per-species budgets, not here
 
         # Verify the liquid evaporation cap: |cond_neg| + rain_evap + coat_evap ≤ qevp_cap/dt_safety
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)

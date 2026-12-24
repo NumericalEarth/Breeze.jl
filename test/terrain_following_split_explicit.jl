@@ -1,15 +1,20 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: transport_velocities
+using Breeze.AtmosphereModels: dynamics_mass_fractionᶜᶜᶠ, transport_velocities
 
 using CUDA: @allowscalar
 
-using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!, compute_acoustic_substeps, compute_contravariant_velocity!, freeze_linearization_state!, δpᴸ, terrain_horizontal_linearized_pressure_gradient_correction, terrain_slope_x_ccf, terrain_slope_y_ccf, ∇ᶻp′
+using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!, compute_acoustic_substeps, compute_contravariant_velocity!, freeze_linearization_state!, δpᴸ, terrain_horizontal_linearized_pressure_gradient_correction, terrain_slope_x_ccf, terrain_slope_y_ccf, vertical_pressure_force′
+using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′, dry_mass_weightedᶠᶜᶜ, dry_mass_weightedᶜᶠᶜ,
+                                    terrain_x_linearized_pressure_gradient, terrain_y_linearized_pressure_gradient,
+                                    ∂xTᶠᶜᶜ, ∂yTᶜᶠᶜ, ∂zTᶜᶜᶠ, ℑzTᵃᵃᶠ, ℑxTᶜᵃᵃ, ℑyTᵃᶜᵃ
+using Breeze.TerrainFollowingDiscretization: ℑzEᵃᵃᶜ
 using Oceananigans
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: xnode, znode
-using Oceananigans.Operators: ∂zᶜᶜᶠ
+using Oceananigans.Operators: ∂zᶜᶜᶠ, ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ,
+                              ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶠ
 using Oceananigans.TimeSteppers: update_state!
 using Breeze.Thermodynamics: dry_air_gas_constant
 using Test
@@ -20,6 +25,11 @@ using Test
 const TERRAIN_FORMULATIONS = (LinearDecay(),
                               TwoLevelDecay(large_scale_height = 2500.0,
                                             small_scale_height = 1250.0))
+
+# The acoustic CFL number that takes 6 substeps for a step of 0.1 s and a spacing of 1250 m. Whether the number of
+# substeps is fixed or follows from the CFL number is part of the type of the model: the tests that could do either
+# derive it, so that they share the model of the tests of the adaptive substeps.
+const six_substeps_cfl = 0.005
 
 @allowscalar begin
 @testset "TerrainFollowing split-explicit dynamics" begin
@@ -172,7 +182,7 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
         h(x) = 100 * exp(-x^2 / 2000^2)
         materialize_terrain!(grid, h)
 
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(acoustic_cfl=six_substeps_cfl);
                                         reference_potential_temperature=300)
         model = AtmosphereModel(grid; dynamics)
         set!(model, θ=300, ρ=model.dynamics.reference_state.density, u=0, w=0)
@@ -498,17 +508,17 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
     @testset "Acoustic substep applies terrain ρw̃ slope correction [$(nameof(typeof(formulation)))]" for formulation in TERRAIN_FORMULATIONS
         # The contravariant vertical-momentum perturbation ρw̃ = ρw − slopeₓ·ρu − slopeᵧ·ρv
         # carries a horizontal slope correction slopeₓ·∂ₓ(Cᴸ(ρθ)′) in its acoustic
-        # pressure-gradient force, so `∇ᶻp′` is the vertical ∂z(Cᴸ(ρθ)′) minus that correction.
-        Nx, Nz = 16, 8
+        # pressure-gradient force, so that force is qᵈ ∂z(Cᴸ(ρθ)′) minus that correction.
+        Nx, Nz = 8, 6
         Lx, Lz = 10000.0, 5000.0
 
         z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1)); formulation)
-        grid = RectilinearGrid(default_arch; size=(Nx, Nz),
+        grid = RectilinearGrid(default_arch; size=(Nx, Nz), halo=(5, 5),
                                x=(-Lx/2, Lx/2), z=z_faces,
                                topology=(Periodic, Flat, Bounded))
         materialize_terrain!(grid, x -> 300 * exp(-x^2 / 2000^2))
 
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
                                         slope_stencil = SlopeOutsideInterpolation(),
                                         reference_potential_temperature = 300)
         model = AtmosphereModel(grid; dynamics)
@@ -532,7 +542,9 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
             ∂z_p′      = ∂zᶜᶜᶠ(i, 1, k, grid, δpᴸ, ρθ′, Cᴸ)
             correction = terrain_horizontal_linearized_pressure_gradient_correction(i, 1, k, grid, d, ρθ′, Cᴸ)
 
-            @test ∇ᶻp′(i, 1, k, grid, d, ρθ′, Cᴸ) == ∂z_p′ - correction
+            qᵈ         = dynamics_mass_fractionᶜᶜᶠ(i, 1, k, grid, d)
+
+            @test vertical_pressure_force′(i, 1, k, grid, d, ρθ′, Cᴸ) == qᵈ * ∂z_p′ - correction
 
             correction_seen = correction_seen || (abs(correction) > 1e-10)
         end
@@ -552,7 +564,7 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
                                topology=(Periodic, Periodic, Bounded))
         materialize_terrain!(grid, (x, y) -> 100 * exp(-(x^2 + y^2) / 2000^2))
 
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(acoustic_cfl=six_substeps_cfl);
                                         reference_potential_temperature = 300)
         model = AtmosphereModel(grid; dynamics)
         ρᵢ(x, y, z) = adiabatic_hydrostatic_density(z, 101325.0, 300.0, 1e5,
@@ -568,5 +580,168 @@ const TERRAIN_FORMULATIONS = (LinearDecay(),
         @test isfinite(maximum(abs, model.velocities.v))
     end
 
+    # Terrain grids of every lateral topology the substep loop supports, with a hill in the middle
+    # (the Bounded ones are 2D in a Flat direction, or 3D).
+    function hill_grid(topology; Nx = 8, Ny = 8, Nz = 6, formulation = LinearDecay())
+        Lx, Ly, Lz = 10000.0, 10000.0, 5000.0
+        z = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1)); formulation)
+        if topology[2] === Flat
+            grid = RectilinearGrid(default_arch; size=(Nx, Nz), halo=(5, 5), x=(-Lx/2, Lx/2), z, topology)
+            materialize_terrain!(grid, x -> 400 * exp(-x^2 / 2000^2))
+        else
+            grid = RectilinearGrid(default_arch; size=(Nx, Ny, Nz), halo=(5, 5, 5),
+                                   x=(-Lx/2, Lx/2), y=(-Ly/2, Ly/2), z, topology)
+            materialize_terrain!(grid, (x, y) -> 400 * exp(-(x^2 + y^2) / 2000^2))
+        end
+        return grid
+    end
+
+    lateral_topologies = ((Periodic, Flat, Bounded), (Bounded, Flat, Bounded),
+                          (Periodic, Periodic, Bounded), (Bounded, Bounded, Bounded))
+
+    @testset "Topology-aware terrain operators match the halo-reading ones on filled fields [$topology]" for topology in lateral_topologies
+        grid = hill_grid(topology)
+        Nx, Ny, Nz = size(grid)
+        TX, TY, _ = topology
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300)
+        model = AtmosphereModel(grid; dynamics)
+        d = model.dynamics
+
+        # Non-separable fields, with halos filled by the default conditions of the substep fields
+        # (zero gradient on bounded sides): what the halo-reading operators see in the loop.
+        ρθ′, Cᴸ, δ = CenterField(grid), CenterField(grid), CenterField(grid)
+        ρu′, ρv′ = XFaceField(grid), YFaceField(grid)
+        set!(ρθ′, (x...) -> sinpi(x[1] / 3000) * cospi(x[end] / 2000) + x[end] / 5000)
+        set!(Cᴸ, (x...) -> 400 + 10 * cospi(x[1] / 4000) * (1 + x[end] / 5000))
+        set!(δ, (x...) -> cospi(x[1] / 2500) + 0.3 * sinpi(x[end] / 1500))
+        set!(ρu′, (x...) -> 1 + 0.2 * cospi(x[1] / 3000) * sinpi(x[end] / 2000))
+        set!(ρv′, (x...) -> 0.5 + 0.1 * sinpi(x[1] / 2000) * cospi(x[end] / 2500))
+        fill_halo_regions!((ρθ′, Cᴸ, δ))
+        fill_halo_regions!(ρu′)
+        fill_halo_regions!(ρv′)
+
+        xfaces = TX === Periodic ? (1:Nx) : (1:Nx+1)
+        yfaces = TY === Flat ? (1:1) : TY === Periodic ? (1:Ny) : (1:Ny+1)
+        js = TY === Flat ? (1:1) : (1:Ny)
+
+        # The old slope-inside correction, written with the halo-reading operators.
+        slope_x_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_x_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+        slope_y_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_y_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+        inside_x(i, j, k) = δxᶠᶜᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) - ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_∂z, ρθ′, Cᴸ)
+        inside_y(i, j, k) = δyᶜᶠᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid) - ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_∂z, ρθ′, Cᴸ)
+
+        # Both pressure-gradient stencils, and the divergence-damping gradients, at every x-face
+        # of the domain including the walls, and every level.
+        for k in 1:Nz, j in js, i in xfaces
+            @test ∂xTᶠᶜᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) == ∂xᶠᶜᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+            @test ∂xTᶠᶜᶜ(i, j, k, grid, δ) == ∂xᶠᶜᶜ(i, j, k, grid, δ)
+            @test ∂xTᶠᶜᶜ(i, j, k, grid, dρθ′, ρθ′, δ) == ∂xᶠᶜᶜ(i, j, k, grid, dρθ′, ρθ′, δ)
+            @test ∇ˣp′(i, j, k, grid, d, ρθ′, Cᴸ) == ∂xᶠᶜᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+            # The slope-inside stencil reads the slope's own halo at a wall face, which the terrain
+            # never fills, so only the faces off the walls are reproduced.
+            if TX === Periodic || 1 < i < Nx + 1
+                @test terrain_x_linearized_pressure_gradient(i, j, k, grid, d, SlopeInsideInterpolation(), ρθ′, Cᴸ) == inside_x(i, j, k)
+            end
+        end
+
+        for k in 1:Nz, j in yfaces, i in 1:Nx
+            @test ∂yTᶜᶠᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) == ∂yᶜᶠᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+            @test ∂yTᶜᶠᶜ(i, j, k, grid, δ) == ∂yᶜᶠᶜ(i, j, k, grid, δ)
+            @test ∇ʸp′(i, j, k, grid, d, ρθ′, Cᴸ) == ∂yᶜᶠᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+            if TY !== Bounded || 1 < j < Ny + 1
+                @test terrain_y_linearized_pressure_gradient(i, j, k, grid, d, SlopeInsideInterpolation(), ρθ′, Cᴸ) == inside_y(i, j, k)
+            end
+        end
+
+        # The vertical solve's gradient (its boundary rows k = 1, Nz + 1 are discarded) and the
+        # post-solve recovery, at every cell.
+        for k in 1:Nz+1, j in js, i in 1:Nx
+            @test ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) == ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+            if 1 < k < Nz + 1
+                @test terrain_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, d, ρθ′, Cᴸ) ==
+                      terrain_slope_x_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, dry_mass_weightedᶠᶜᶜ, d, ∇ˣp′, ρθ′, Cᴸ) +
+                      terrain_slope_y_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, dry_mass_weightedᶜᶠᶜ, d, ∇ʸp′, ρθ′, Cᴸ)
+            end
+            if k ≤ Nz
+                @test ℑzTᵃᵃᶠ(i, j, k, grid, ℑxTᶜᵃᵃ, ρu′) == ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, ρu′)
+                @test ℑzTᵃᵃᶠ(i, j, k, grid, ℑyTᵃᶜᵃ, ρv′) == ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, ρv′)
+            end
+        end
+    end
+
+    # A periodic channel has no preferred column, so the flow over a hill must not depend on where
+    # the hill sits relative to the edge of the grid. The slow tendency of the contravariant
+    # vertical momentum interpolates the horizontal momentum tendencies across the periodic edge,
+    # where it read their halos, which nothing fills: with the hill across the edge, the last
+    # column lost the tendency (Wicker–Skamarock, 10⁻⁵ of ρw in ten steps) or took the stage
+    # combination of a multirate infinitesimal step without it (0.7 of ρw).
+    @testset "Flow over a hill in a periodic channel is translation invariant [$timestepper]" for
+            timestepper in (:AcousticRungeKutta3, :MultirateInfinitesimalStep)
+
+        function translated_hill_state(shift)
+            Nx, Nz, Lx, Lz = 16, 8, 32e3, 12e3
+            Δx = Lx / Nx
+            z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length = Nz + 1)); formulation = LinearDecay())
+            grid = RectilinearGrid(default_arch; size = (Nx, Nz), halo = (5, 5), x = (0, Lx), z = z_faces,
+                                   topology = (Periodic, Flat, Bounded))
+            distance(x) = (d = mod(x - (Lx / 2 + shift * Δx), Lx); min(d, Lx - d))
+            materialize_terrain!(grid, x -> 400 / (1 + (distance(x) / 3e3)^2))
+            θᵣ(z) = 300 * exp(1e-5 * z)
+            dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = θᵣ)
+            model = AtmosphereModel(grid; dynamics, timestepper)
+            set!(model; θ = (x, z) -> θᵣ(z), u = 10, ρ = Breeze.HydrostaticallyBalancedDensity())
+            for _ in 1:10
+                time_step!(model, 2)
+            end
+            return map(field -> circshift(Array(interior(field)), (-shift, 0, 0)), Oceananigans.prognostic_fields(model))
+        end
+
+        centered = translated_hill_state(0)
+        across_the_edge = translated_hill_state(8)
+        @test maximum(abs, centered.ρw) > 0.1 # the hill forces a response
+
+        for name in keys(centered)
+            scale = maximum(abs, centered[name])
+            @test maximum(abs, across_the_edge[name] .- centered[name]) ≤ 10 * eps(scale)
+        end
+    end
+
+    # A resting, stratified atmosphere over a steep ridge with a pressure reference that carries only
+    # half of the stratification, so p′ and ρ′ are nonzero. Before the slope term of the pressure
+    # gradient took the weight of ρ′ at cell centres (and extrapolated the hydrostatic residual at the
+    # lowest and highest cells), spurious winds reached about 1 m/s within 30 minutes.
+    @testset "Resting stratified atmosphere over a ridge with a mismatched reference" begin
+        g = 9.80665
+        θ₀, N² = 300, 1e-4
+        θ_initial(z) = θ₀ * exp(N² * z / g)
+        θ_mismatched(z) = θ₀ * exp(N² * z / 2g)
+        Nx, Nz = 50, 20
+        L, H = 50e3, 20e3
+
+        z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, H, length=Nz+1));
+                                                         formulation = TwoLevelDecay(large_scale_height = H / 2,
+                                                                                     small_scale_height = H / 8))
+        grid = RectilinearGrid(default_arch; size = (Nx, Nz), halo = (5, 5),
+                               x = (-L/2, L/2), z = z_faces,
+                               topology = (Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 1500 * exp(-(x / 2500)^2))
+
+        function ridge_dynamics(θ_reference)
+            time_discretization = SplitExplicitTimeDiscretization(acoustic_cfl = 0.5,
+                                                                  sponge = UpperSponge(damping_rate = 0.1, depth = H / 4))
+            return CompressibleDynamics(time_discretization; base_pressure = 1e5,
+                                        reference_potential_temperature = θ_reference)
+        end
+
+        balanced = AtmosphereModel(grid; dynamics = ridge_dynamics(θ_initial), advection = WENO(order=5))
+        model = AtmosphereModel(grid; dynamics = ridge_dynamics(θ_mismatched), advection = WENO(order=5))
+        set!(model; ρ = balanced.dynamics.reference_state.density, θ = (x, z) -> θ_initial(z),
+             enforce_mass_conservation = false)
+
+        simulation = Simulation(model; Δt = 10, stop_time = 1800, verbose = false)
+        run!(simulation)
+
+        @test maximum(abs, interior(model.velocities.u)) < 0.1
+    end
 end
 end

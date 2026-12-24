@@ -64,6 +64,8 @@ Adapt.adapt_structure(to, forcing::TemperatureForcing) =
                        Adapt.adapt(to, forcing.density),
                        Adapt.adapt(to, forcing.thermodynamic_constants))
 
+@regional TemperatureForcing
+
 Base.summary(forcing::TemperatureForcing) =
     string("TemperatureForcing with temperature_tendency: ", prettysummary(forcing.temperature_tendency))
 

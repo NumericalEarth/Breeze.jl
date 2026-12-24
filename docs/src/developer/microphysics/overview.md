@@ -122,6 +122,7 @@ conserved thermodynamic variable and prescribed precipitation.
 |----------|-----------|-------------|
 | `update_microphysical_auxiliaries!` | `(μ, i, j, k, grid, microphysics, ℳ, ρ, 𝒰, constants)` | **Single interface** for writing all auxiliary fields. |
 | `update_microphysical_fields!` | `(μ, i, j, k, grid, microphysics, ρ, 𝒰, constants)` | **Orchestrating function**. Builds `ℳ` and calls the above. |
+| `update_microphysical_column_auxiliaries!` | `(microphysics, model)` | Auxiliary fields that are not local to a grid point, such as column reductions. Called after the temperature is computed. |
 
 **Why `i, j, k` is needed**: Grid indices cannot be eliminated because:
 1. Fields must be written at specific grid points
@@ -267,6 +268,9 @@ bottom-face flux of every sedimenting condensate, evaluating each with the advec
 that transports that tracer, so the diagnostic agrees with the boundary flux the tendency
 operator applies. Schemes that move precipitation by their own internal means (such as
 `DCMIP2016KM`) override `bottom_precipitation_flux` directly instead.
+`bottom_precipitation_flux(model, phase)` returns the frozen (`:ice`) or the liquid
+(`:liquid`) part of that flux: the frozen part weights each sedimenting condensate by the
+ice fraction its `condensate_liquid_fraction` leaves, and the liquid part is the rest of the flux.
 
 `precipitation_flux(model; condensates)` is the same flux at every ``z``-face, returned as a
 lazy `KernelFunctionOperation` at `(Center, Center, Face)`, so it can be sliced, averaged, and

@@ -141,6 +141,9 @@ AtmosphereModels.prognostic_dynamics_field_names(::PrescribedDynamics) = tuple(:
 AtmosphereModels.dynamics_prognostic_fields(::PrescribedDynamics{<:Any, <:PrescribedDensity}) = NamedTuple()
 AtmosphereModels.dynamics_prognostic_fields(d::PrescribedDynamics) = (; ρ=continuity_density(d))
 
+AtmosphereModels.continuity_density_is_prognostic(::PrescribedDynamics{<:Any, <:PrescribedDensity}) = false
+AtmosphereModels.continuity_density_is_prognostic(::PrescribedDynamics) = true
+
 # Pressure accessors
 AtmosphereModels.dynamics_pressure_solver(::PrescribedDynamics, grid) = nothing
 AtmosphereModels.dynamics_pressure(d::PrescribedDynamics) = d.pressure
@@ -170,6 +173,9 @@ function AtmosphereModels.materialize_dynamics(d::PrescribedDynamics{Div}, grid,
                                                        density, p₀, g, grid)
     return PrescribedDynamics{Div}(density, pressure, surface_pressure, p₀, pˢᵗ)
 end
+
+AtmosphereModels.materialize_dynamics(::PrescribedDynamics, ::MultiRegionGrids, bcs, constants) =
+    throw(ArgumentError("PrescribedDynamics is not supported on a MultiRegionGrid."))
 
 materialize_density(density::AbstractField, grid, bcs) = density
 

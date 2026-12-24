@@ -7,8 +7,8 @@
 
 using Oceananigans.Utils: launch!
 using Oceananigans.Operators: ℑzᵃᵃᶠ
-using Oceananigans.Grids: ynode, znodes
-using Oceananigans.Grids: AbstractGrid, Center, Face, Flat
+using Oceananigans.Grids: znodes
+using Oceananigans.Grids: AbstractGrid, Face, Flat
 using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel,
                                AbstractSolarPosition, ApparentSolarPosition,
                                DiurnalSolarPosition, FixedCosineZenith
@@ -121,20 +121,18 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                    sfc_alb_diffuse = rrtmgp_αw₀,
                                    inc_flux_diffuse = nothing)
 
-    # The non-scattering shortwave solver only ever writes the direct beam
-    # (`flux_dn_dir`), leaving `flux_up` and `flux_dn` as allocated-but-unwritten
-    # memory. Zero them once so that every shortwave array in the solver agrees
-    # with the physics: no diffuse and no upwelling shortwave.
+    # The non-scattering solver writes only `flux_dn_dir`, and the optical depth only for sunlit
+    # columns. Zero the rest once, so unwritten memory never reaches the fluxes.
     shortwave_flux = shortwave_solver.flux
-    for flux_array in (shortwave_flux.flux_up, shortwave_flux.flux_dn,
-                       shortwave_flux.flux_net, shortwave_flux.flux_dn_dir)
-        fill!(flux_array, 0)
+    for array in (shortwave_flux.flux_up, shortwave_flux.flux_dn,
+                  shortwave_flux.flux_net, shortwave_flux.flux_dn_dir, shortwave_solver.op.τ)
+        fill!(array, 0)
     end
 
     # Create Oceananigans fields to store fluxes for output/plotting
     upwelling_longwave_flux = ZFaceField(grid)
     downwelling_longwave_flux = ZFaceField(grid)
-    upwelling_shortwave_flux = ZFaceField(grid)    # Zero for non-scattering gray optics
+    upwelling_shortwave_flux = ZFaceField(grid)    # Direct beam reflected by the surface
     downwelling_shortwave_flux = ZFaceField(grid)  # Direct beam only
     flux_divergence = CenterField(grid)
 
@@ -158,7 +156,9 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                   nothing,  # liquid_effective_radius = nothing for gray
                                   nothing,  # ice_effective_radius = nothing for gray
                                   nothing,  # column_batches = nothing: gray is never batched
-                                  schedule)
+                                  schedule,
+                                  approximate_radiation_updates(grid, schedule, solar_position, surface_radiation),
+                                  radiation_cache_validity(grid))
 end
 
 #####
@@ -200,7 +200,7 @@ _set_latitude_from_grid!(rrtmgp_latitude, ::AbstractGrid{<:Any, <:Any, <:Flat}) 
 
 @kernel function _set_latitude_from_grid_kernel!(rrtmgp_latitude, grid)
     i, j = @index(Global, NTuple)
-    φ = ynode(i, j, 1, grid, Center(), Center(), Center())
+    φ = column_latitude(i, j, grid)
     c = column_index(i, j, grid.Nx)
     @inbounds rrtmgp_latitude[c] = φ
 end
@@ -227,23 +227,22 @@ materialize_solar_constant(solar_constant::AbstractArray, FT) = solar_constant
 #     - RadiativeTransferModel: wrapper containing RRTMGP solvers and Oceananigans flux fields
 #
 
+AtmosphereModels.solver_cos_zenith(rtm::GrayRadiativeTransferModel) = rtm.shortwave_solver.bcs.cos_zenith
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Update the radiative fluxes from the current model state.
+Solve the gray radiative fluxes for the current model state:
 
-This function:
 1. Updates the RRTMGP atmospheric state from model fields (T, p)
-2. Computes the solar zenith angle from the model clock and grid location
+2. Solves the longwave at the perturbed surface temperature, if needed
 3. Solves the longwave and shortwave RTE
 4. Copies the fluxes to Oceananigans fields for output
 
 Sign convention: positive flux = upward, negative flux = downward.
 """
-function AtmosphereModels._update_radiation!(rtm::GrayRadiativeTransferModel, model)
-    assert_bound_surface_temperature(rtm)
+function AtmosphereModels.solve_radiative_transfer!(rtm::GrayRadiativeTransferModel, model)
     grid = model.grid
-    clock = model.clock
 
     rrtmgp_state = rtm.atmospheric_state
     surface_temperature = rtm.surface_radiation.surface_temperature
@@ -257,8 +256,7 @@ function AtmosphereModels._update_radiation!(rtm::GrayRadiativeTransferModel, mo
                                                rtm.shortwave_solver.bcs.sfc_alb_diffuse,
                                                rtm.surface_radiation, grid)
 
-    # Update solar zenith angle from the solar_position specification
-    update_cos_zenith!(rtm.shortwave_solver.bcs.cos_zenith, rtm.solar_position, grid, clock)
+    solves_longwave_response(rtm) && solve_perturbed_surface_longwave!(rtm, grid)
 
     # Solve longwave RTE (RRTMGP external call)
     solve_lw!(rtm.longwave_solver, rrtmgp_state)
@@ -271,8 +269,24 @@ function AtmosphereModels._update_radiation!(rtm::GrayRadiativeTransferModel, mo
     # Copy RRTMGP flux arrays to Oceananigans fields with sign convention
     copy_fluxes_to_fields!(rtm, grid)
 
-    # Compute radiation flux divergence
-    compute_radiation_flux_divergence!(rtm, grid)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Solve the longwave fluxes at the perturbed surface temperature into the longwave responses.
+"""
+function solve_perturbed_surface_longwave!(rtm::GrayRadiativeTransferModel, grid)
+    rrtmgp_state = rtm.atmospheric_state
+    updates = rtm.approximate_updates
+    Ny = size(grid, 2)
+
+    set_batch_surface_temperature!(rrtmgp_state.t_sfc, rtm, grid, Ny, 0, perturbed_surface_temperature)
+    solve_lw!(rtm.longwave_solver, rrtmgp_state)
+    set_batch_surface_temperature!(rrtmgp_state.t_sfc, rtm, grid, Ny, 0, solved_surface_temperature)
+
+    copy_longwave_fluxes!(updates.upwelling_longwave_response, updates.downwelling_longwave_response, rtm, grid)
 
     return nothing
 end
@@ -293,7 +307,7 @@ This matches the finite-volume staggering used in Oceananigans:
 
 ```
                         ┌─────────────────────────────────────────────────┐
-    z_lev[Nz+1] ━━━━━━━ │  level Nz+1 (TOA):  p_lev, t_lev, z_lev         │ ← from halo
+    z_lev[Nz+1] ━━━━━━━ │  level Nz+1 (TOA):  p_lev, t_lev, z_lev         │ ← extrapolated
                         └─────────────────────────────────────────────────┘
                         ┌─────────────────────────────────────────────────┐
                         │  layer Nz:  T[Nz], p_lay[Nz] = p[Nz]            │ ← from model
@@ -310,7 +324,7 @@ This matches the finite-volume staggering used in Oceananigans:
                         ┌─────────────────────────────────────────────────┐
                         │  layer 1:   T[1], p_lay[1] = p[1]               │ ← from model
                         └─────────────────────────────────────────────────┘
-    z_lev[1]    ━━━━━━━   level 1 (surface, bottom face):  p_lev, t_lev   │ ← from halo
+    z_lev[1]    ━━━━━━━   level 1 (surface, bottom face):  p_lev, t_lev   │ ← extrapolated
                         ══════════════════════════════════════════════════
                                         GROUND (t_sfc)
 ```
@@ -321,23 +335,12 @@ RRTMGP is a general-purpose radiative transfer solver that operates on columns o
 atmospheric data. It does not interpolate from layers to levels internally because:
 
 1. **Boundary conditions**: The surface (level 1) and TOA (level Nz+1) require boundary values
-   that only the atmospheric model knows. Breeze applies the same interior average there, so each
-   boundary level takes whatever that field's halo carries. A `Value` bottom boundary condition
-   (carried by the anelastic and 1D-column Exner reference pressures) reproduces the prescribed
-   surface pressure exactly; a default `NoFlux` halo mirrors the interior (`p[0] = p[1]`), which
-   collapses the level value onto the adjacent layer value.
-
-   That prescribed value is `surface_pressure`, the pressure at the column's bottom face, and not
-   the `base_pressure` datum at z = 0. The two coincide only on a domain whose bottom is the
-   ground; on a raised or terrain-following domain they differ by the hydrostatic reduction from
-   the datum to that face, which is the level 1 pressure radiation must see.
-
-   TODO: extrapolate to the boundary faces explicitly rather than inheriting the halo. Wherever
-   the halo mirrors, `p_lev` equals `p_lay` at that end, so the layer spans only half a cell in
-   pressure while `_compute_radiation_flux_divergence!` still divides its flux difference by the
-   full `Δzᶜᶜᶜ`, roughly halving that cell's heating rate. This affects the top cell always, and
-   the bottom cell whenever `dynamics_pressure` carries no `Value` bottom boundary condition
-   (compressible dynamics, and every terrain reference state).
+   that only the atmospheric model knows. The pressure field's halo does not carry them (a
+   `NoFlux` halo mirrors the boundary cell, which would collapse the level onto the adjacent
+   layer and halve that layer's `Δp`), so the boundary level pressures are extrapolated
+   hydrostatically over the half cell from the adjacent layer with the local scale height
+   `p / (ρ g)` (see `surface_pressure_from_cell_center`). The boundary level
+   temperatures still take whatever the temperature halo carries.
 
 2. **Interpolation to levels**: Interior levels use `ℑzᵃᵃᶠ`, the arithmetic average of the two
    adjacent cell centers, for both pressure and temperature. That is second-order on a uniform
@@ -366,15 +369,17 @@ function update_rrtmgp_state!(rrtmgp_state::GrayAtmosphericState, model, surface
     arch = architecture(grid)
 
     p = dynamics_pressure(model.dynamics)
+    ρ = total_density(model.dynamics)
+    g = model.thermodynamic_constants.gravitational_acceleration
     T = model.temperature
     T₀ = surface_temperature
 
-    launch!(arch, grid, :xyz, _update_rrtmgp_state!, rrtmgp_state, grid, p, T, T₀)
+    launch!(arch, grid, :xyz, _update_rrtmgp_state!, rrtmgp_state, grid, p, ρ, g, T, T₀)
 
     return nothing
 end
 
-@kernel function _update_rrtmgp_state!(rrtmgp_state, grid, p, T, surface_temperature)
+@kernel function _update_rrtmgp_state!(rrtmgp_state, grid, p, ρ, g, T, surface_temperature)
     i, j, k = @index(Global, NTuple)
 
     Nz = size(grid, 3)
@@ -393,7 +398,7 @@ end
 
     @inbounds begin
         # Face values at k and k+1
-        pᶠ[k, c] = ℑzᵃᵃᶠ(i, j, k, grid, p)
+        pᶠ[k, c] = rrtmgp_level_pressure(i, j, k, grid, p, ρ, g)
         Tᶠ[k, c] = ℑzᵃᵃᶠ(i, j, k, grid, T)
 
         # Layer values: use face-averaged temperature for consistency with level sources,
@@ -405,7 +410,7 @@ end
         # Because kernel spans (Nx, Ny, Nz)
         if k == 1
             T₀[c] = surface_temperature[i, j, 1]
-            pᶠ[Nz+1, c] = ℑzᵃᵃᶠ(i, j, Nz+1, grid, p)
+            pᶠ[Nz+1, c] = rrtmgp_level_pressure(i, j, Nz+1, grid, p, ρ, g)
             Tᶠ[Nz+1, c] = ℑzᵃᵃᶠ(i, j, Nz+1, grid, T)
         end
     end
@@ -424,43 +429,69 @@ Applies sign convention:
 * positive = upward
 * negative = downward.
 
-For the non-scattering shortwave solver, only the direct beam flux is computed.
+The shortwave solver computes only the direct beam. The surface reflects a fraction `α` (the direct
+albedo) of it, which climbs the column attenuated by `exp(-D τ)` per layer, with
+`D = reflected_beam_diffusivity`.
 """
 function copy_fluxes_to_fields!(rtm::GrayRadiativeTransferModel, grid)
-    arch = architecture(grid)
+    copy_longwave_fluxes!(rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux, rtm, grid)
 
-    # Unpack flux arrays from RRTMGP solvers
-    lw_flux_up = rtm.longwave_solver.flux.flux_up
-    lw_flux_dn = rtm.longwave_solver.flux.flux_dn
-    sw_flux_dn_dir = rtm.shortwave_solver.flux.flux_dn_dir
-
-    # Unpack Oceananigans output fields
-    ℐ_lw_up = rtm.upwelling_longwave_flux
-    ℐ_lw_dn = rtm.downwelling_longwave_flux
-    ℐ_sw_up = rtm.upwelling_shortwave_flux
-    ℐ_sw_dn = rtm.downwelling_shortwave_flux
-
-    Nx, Ny, Nz = size(grid)
-    launch!(arch, grid, (Nx, Ny, Nz+1), _copy_gray_fluxes!,
-            ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn,
-            lw_flux_up, lw_flux_dn, sw_flux_dn_dir, grid)
+    shortwave_solver = rtm.shortwave_solver
+    launch!(architecture(grid), grid, :xy, _copy_gray_shortwave_fluxes!,
+            rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
+            shortwave_solver.flux.flux_dn_dir,
+            shortwave_solver.bcs.sfc_alb_direct,
+            shortwave_solver.op.τ,
+            convert(eltype(grid), reflected_beam_diffusivity), grid)
 
     return nothing
 end
 
-@kernel function _copy_gray_fluxes!(ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn,
-                                    lw_flux_up, lw_flux_dn, sw_flux_dn_dir, grid)
-    i, j, k = @index(Global, NTuple)
+# The longwave fluxes of the last longwave solve, into `ℐ_lw_up` and `ℐ_lw_dn`
+function copy_longwave_fluxes!(ℐ_lw_up, ℐ_lw_dn, rtm::GrayRadiativeTransferModel, grid)
+    flux = rtm.longwave_solver.flux
+    Nx, Ny, Nz = size(grid)
+    launch!(architecture(grid), grid, (Nx, Ny, Nz+1), _copy_gray_longwave_fluxes!,
+            ℐ_lw_up, ℐ_lw_dn, flux.flux_up, flux.flux_dn, grid)
+    return nothing
+end
 
-    # RRTMGP compute buffers are indexed (Nc, Nz+1), we use (i, j, k) for ZFaceField
-    # Sign convention: upwelling positive, downwelling negative
+"""
+Diffusivity `D ≈ 1.64` of the surface-reflected beam in a gray atmosphere: the secant of the
+one-angle Gauss–Jacobi-5 quadrature of RRTMGP's gray longwave solver.
+"""
+const reflected_beam_diffusivity = 1 / 0.6096748751
+
+# RRTMGP compute buffers are indexed (Nc, Nz+1), we use (i, j, k) for ZFaceField
+# Sign convention: upwelling positive, downwelling negative
+@kernel function _copy_gray_longwave_fluxes!(ℐ_lw_up, ℐ_lw_dn, lw_flux_up, lw_flux_dn, grid)
+    i, j, k = @index(Global, NTuple)
     c = column_index(i, j, grid.Nx)
 
     @inbounds begin
         ℐ_lw_up[i, j, k] = lw_flux_up[c, k]
         ℐ_lw_dn[i, j, k] = -lw_flux_dn[c, k]  # Negate for downward
-        ℐ_sw_up[i, j, k] = 0                   # Non-scattering gray optics has no upward SW
-        ℐ_sw_dn[i, j, k] = -sw_flux_dn_dir[c, k]  # Negate for downward
+    end
+end
+
+# The direct beam, and its reflection by the surface climbing the column
+@kernel function _copy_gray_shortwave_fluxes!(ℐ_sw_up, ℐ_sw_dn, sw_flux_dn_dir, α, τ, D, grid)
+    i, j = @index(Global, NTuple)
+    c = column_index(i, j, grid.Nx)
+    Nz = size(grid, 3)
+
+    @inbounds begin
+        for k in 1:Nz+1
+            ℐ_sw_dn[i, j, k] = -sw_flux_dn_dir[c, k]  # Negate for downward
+        end
+
+        ℐ = - α[1, c] * ℐ_sw_dn[i, j, 1]
+        ℐ_sw_up[i, j, 1] = ℐ
+
+        for k in 1:Nz
+            ℐ = ℐ * exp(- D * τ[c, k])
+            ℐ_sw_up[i, j, k+1] = ℐ
+        end
     end
 end
 

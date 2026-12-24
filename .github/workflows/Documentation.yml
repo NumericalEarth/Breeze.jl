@@ -59,7 +59,7 @@ jobs:
       volumes:
         # Mount host `/usr/local` so that we can delete some stuff afterwards
         - /usr/local:/host-usr-local
-    timeout-minutes: 120
+    timeout-minutes: 160
     steps:
       - name: df before cleanup
         run: |
@@ -100,12 +100,15 @@ jobs:
         background: true
       - name: Build documentation
         shell: bash
-        timeout-minutes: 110
+        timeout-minutes: 150
         run:
           julia --color=yes --project=docs --threads 1,$(($(nproc)-1)) docs/make.jl
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           JULIA_NUM_GC_THREADS: "4,1"
+          # LLVM's store merging and post-RA scheduling take superlinear time on the huge host
+          # functions of models on multi-region grids
+          JULIA_LLVM_ARGS: "-combiner-store-merging=false -post-RA-scheduler=false"
       - name: Stop earlyoom
         cancel: earlyoom
       - name: "Upload Manifest"

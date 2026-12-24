@@ -2,12 +2,13 @@
 ##### Shared utilities for gray, clear-sky and all-sky RRTMGP radiation
 #####
 
-using Oceananigans.Operators: ℑzᵃᵃᶠ
+using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ
 using Oceananigans.Architectures: architecture
 using Oceananigans.Fields: ConstantField
 using Oceananigans.Utils: launch!
 
 using Breeze.AtmosphereModels: SurfaceRadiation, BackgroundAtmosphere, specific_humidity
+using Breeze.Thermodynamics: surface_pressure_from_cell_center
 
 using RRTMGP: RRTMGPSolver
 using RRTMGP.AtmosphericStates: AtmosphericState
@@ -32,6 +33,25 @@ function initialize_global_mean_vmr(Ngas, Nz, Nc, FT, ArrayType)
 end
 
 #####
+##### Level pressures (shared by gray, clear-sky and all-sky)
+#####
+
+# Pressure on level (face) k of column (i, j). The halo of the pressure field does not carry the
+# pressure of the boundary faces: a no-flux halo mirrors the boundary cell, so interpolating across
+# it puts the boundary level onto the adjacent layer and halves that layer's Δp (and zeroes it when
+# Nz = 1). The bottom and top levels are therefore extrapolated hydrostatically over the half cell
+# with the local scale height p / (ρg), which is exact for an isothermal half cell and keeps the
+# top level positive however thick the top cell is. Interior levels average the adjacent layers.
+@inline function rrtmgp_level_pressure(i, j, k, grid, p, ρ, g)
+    Nz = size(grid, 3)
+    k == 1 && return surface_pressure_from_cell_center(i, j, 1, grid, p, ρ, g)
+    # Extrapolating upward is the same half-cell extrapolation over -Δz.
+    k == Nz + 1 && return @inbounds surface_pressure_from_cell_center(p[i, j, Nz], ρ[i, j, Nz],
+                                                                     -Δzᶜᶜᶜ(i, j, Nz, grid), g)
+    return ℑzᵃᵃᶠ(i, j, k, grid, p)
+end
+
+#####
 ##### Gas state update (shared by clear-sky and all-sky)
 #####
 
@@ -45,6 +65,7 @@ function update_rrtmgp_gas_state!(as::AtmosphericState, model, surface_temperatu
     # pressure in practice, whose hydrostatic part dominates dynamic/acoustic perturbations by
     # orders of magnitude.
     p = dynamics_pressure(model.dynamics)
+    ρ = total_density(model.dynamics)
     T = model.temperature
     qᵛ = specific_humidity(model)
 
@@ -54,11 +75,16 @@ function update_rrtmgp_gas_state!(as::AtmosphericState, model, surface_temperatu
     ℕᴬ = params.avogad
     O₃ = background_atmosphere.O₃  # Can be ConstantField or Field
 
-    launch!(arch, grid, :xyz, _update_rrtmgp_gas_state!, as, grid, p, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
+    launch!(arch, grid, :xyz, _update_rrtmgp_gas_state!, as, grid, p, ρ, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
     return nothing
 end
 
-@kernel function _update_rrtmgp_gas_state!(as, grid, p, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
+# Range of RRTMGP's Planck tables, into which temperatures are clamped: extrapolation can give
+# negative sources and DomainErrors.
+# TODO: This clamping should ideally be done internally in RRTMGP.jl.
+const rrtmgp_temperature_bounds = (160, 355)
+
+@kernel function _update_rrtmgp_gas_state!(as, grid, p, ρ, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
     i, j, k = @index(Global, NTuple)
 
     Nz = size(grid, 3)
@@ -78,8 +104,8 @@ end
         qᵛₖ = max(qᵛ[i, j, k], zero(eltype(qᵛ)))
 
         # Face values at k and k+1 (needed for column dry air mass and level temperatures)
-        pᶠₖ = ℑzᵃᵃᶠ(i, j, k, grid, p)
-        pᶠₖ₊₁ = ℑzᵃᵃᶠ(i, j, k+1, grid, p)
+        pᶠₖ = rrtmgp_level_pressure(i, j, k, grid, p, ρ, g)
+        pᶠₖ₊₁ = rrtmgp_level_pressure(i, j, k+1, grid, p, ρ, g)
         Tᶠₖ = ℑzᵃᵃᶠ(i, j, k, grid, T)
         Tᶠₖ₊₁ = ℑzᵃᵃᶠ(i, j, k+1, grid, T)
 
@@ -90,12 +116,7 @@ end
         # mismatches at the grid Nyquist frequency.
         Tᶜ = (Tᶠₖ + Tᶠₖ₊₁) / 2
 
-        # RRTMGP Planck/source lookup tables are defined over a finite temperature range.
-        # Clamp temperatures to avoid extrapolation that can yield tiny negative source values
-        # and trigger DomainErrors in geometric means.
-        # TODO: This clamping should ideally be done internally in RRTMGP.jl.
-        Tmin = 160
-        Tmax = 355
+        Tmin, Tmax = rrtmgp_temperature_bounds
         Tᶜ = clamp(Tᶜ, Tmin, Tmax)
         Tᶠₖ = clamp(Tᶠₖ, Tmin, Tmax)
 
@@ -105,10 +126,10 @@ end
 
         # Topmost level (once)
         if k == 1
-            pᶠ[Nz+1, c] = ℑzᵃᵃᶠ(i, j, Nz+1, grid, p)
+            pᶠ[Nz+1, c] = rrtmgp_level_pressure(i, j, Nz+1, grid, p, ρ, g)
             Tᴺ⁺¹ = ℑzᵃᵃᶠ(i, j, Nz+1, grid, T)
             Tᶠ[Nz+1, c] = clamp(Tᴺ⁺¹, Tmin, Tmax)
-            T₀[c] = clamp(surface_temperature[i, j, 1], Tmin, Tmax)
+            T₀[c] = solved_surface_temperature(surface_temperature[i, j, 1], rrtmgp_temperature_bounds)
         end
 
         # Column dry air mass: molecules / cm² of dry air
@@ -235,40 +256,39 @@ end
 #####
 
 # `batch_rows` and `j_offset` name the slab of latitude rows just solved. The presentation
-# buffers are batch-width, so the kernel reads them batch-locally and writes the global row.
+# buffers, (Nz+1, Nc) views refreshed by update_lw_fluxes!/update_sw_fluxes!, are batch-width,
+# so the kernel reads them batch-locally and writes the global row.
 function copy_rrtmgp_fluxes_to_fields!(rtm, solver, grid, batch_rows, j_offset)
-    arch = architecture(grid)
+    copy_rrtmgp_longwave_fluxes!(rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
+                                 solver, grid, batch_rows, j_offset)
 
-    # (Nz+1, Nc) presentation views, refreshed by update_lw_fluxes!/update_sw_fluxes!
-    lw_flux_up = RRTMGP.lw_flux_up(solver)
-    lw_flux_dn = RRTMGP.lw_flux_dn(solver)
-    sw_flux_up = RRTMGP.sw_flux_up(solver)
-    sw_flux_dn = RRTMGP.sw_flux_dn(solver)  # Total SW (direct + diffuse)
-
-    ℐ_lw_up = rtm.upwelling_longwave_flux
-    ℐ_lw_dn = rtm.downwelling_longwave_flux
-    ℐ_sw_up = rtm.upwelling_shortwave_flux
-    ℐ_sw_dn = rtm.downwelling_shortwave_flux
-
-    Nx, _, Nz = size(grid)
-    launch!(arch, grid, (Nx, batch_rows, Nz+1), _copy_rrtmgp_fluxes!,
-            ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn,
-            lw_flux_up, lw_flux_dn, sw_flux_up, sw_flux_dn, grid, j_offset)
+    # Total SW (direct + diffuse)
+    copy_rrtmgp_flux_pair!(rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
+                           RRTMGP.sw_flux_up(solver), RRTMGP.sw_flux_dn(solver), grid, batch_rows, j_offset)
 
     return nothing
 end
 
-@kernel function _copy_rrtmgp_fluxes!(ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn,
-                                      lw_flux_up, lw_flux_dn, sw_flux_up, sw_flux_dn, grid, j_offset)
+# The longwave fluxes of the last longwave solve, into `ℐ_lw_up` and `ℐ_lw_dn`
+copy_rrtmgp_longwave_fluxes!(ℐ_lw_up, ℐ_lw_dn, solver, grid, batch_rows, j_offset) =
+    copy_rrtmgp_flux_pair!(ℐ_lw_up, ℐ_lw_dn, RRTMGP.lw_flux_up(solver), RRTMGP.lw_flux_dn(solver),
+                           grid, batch_rows, j_offset)
+
+function copy_rrtmgp_flux_pair!(ℐ_up, ℐ_dn, flux_up, flux_dn, grid, batch_rows, j_offset)
+    Nx, _, Nz = size(grid)
+    launch!(architecture(grid), grid, (Nx, batch_rows, Nz+1), _copy_rrtmgp_flux_pair!,
+            ℐ_up, ℐ_dn, flux_up, flux_dn, grid, j_offset)
+    return nothing
+end
+
+@kernel function _copy_rrtmgp_flux_pair!(ℐ_up, ℐ_dn, flux_up, flux_dn, grid, j_offset)
     i, j, k = @index(Global, NTuple)
 
     c = column_index(i, j, grid.Nx)  # batch-local column
     jᵍ = j + j_offset                # global latitude row
 
     @inbounds begin
-        ℐ_lw_up[i, jᵍ, k] = lw_flux_up[k, c]
-        ℐ_lw_dn[i, jᵍ, k] = -lw_flux_dn[k, c]
-        ℐ_sw_up[i, jᵍ, k] = sw_flux_up[k, c]
-        ℐ_sw_dn[i, jᵍ, k] = -sw_flux_dn[k, c]
+        ℐ_up[i, jᵍ, k] = flux_up[k, c]
+        ℐ_dn[i, jᵍ, k] = -flux_dn[k, c]
     end
 end

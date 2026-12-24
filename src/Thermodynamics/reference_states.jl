@@ -2,10 +2,11 @@ using Oceananigans: Oceananigans, Center, Field, set!, fill_halo_regions!
 using Oceananigans.Architectures: architecture, on_architecture
 using Oceananigans.BoundaryConditions: FieldBoundaryConditions, ValueBoundaryCondition
 using Oceananigans.Fields: AbstractField, CenterField, ZeroField
-using Oceananigans.Grids: znode, Face, topology, Flat
+using Oceananigans.Grids: znode, Face, topology, Flat, Bounded, RectilinearGrid, cpu_face_constructor_z, halo_size
+using Oceananigans.MultiRegion: MultiRegionGrids
 using Oceananigans.Operators: Δzᶜᶜᶜ, Δzᶜᶜᶠ
 using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶠ
-using Oceananigans.Utils: launch!
+using Oceananigans.Utils: launch!, @apply_regionally
 
 using Adapt: Adapt, adapt
 using GPUArraysCore: @allowscalar
@@ -235,8 +236,7 @@ field is aliased into a `ValueBoundaryCondition` by [`surface_boundary_value`](@
 column kernels, so a write that skipped it would leave both stale.
 """
 function set_surface_state!(field, value)
-    set!(field, value)
-    fill_halo_regions!(field)
+    set_reference_field!(field, value)
     return field
 end
 
@@ -581,7 +581,8 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Continuous hydrostatic pressure at physical height `z`, reduced from the datum `p₀` at
 ``z = 0`` along the reference profiles `θᵣ` and `qᵛᵣ`. A dry reference (`qᵛᵣ = nothing`)
-falls through to [`hydrostatic_pressure`](@ref), which has a closed form for constant `θᵣ`.
+falls through to [`hydrostatic_pressure`](@ref), which has a closed form for constant `θᵣ`; a constant
+moist reference (`θᵣ` and `qᵛᵣ` both numbers) has one too, and uses it.
 
 This is the one place the ``z = 0`` datum is converted into a pressure at some other height.
 Both reference-state families use it to obtain the anchor at the bottom face of a column: the
@@ -592,6 +593,14 @@ to `VaporEquivalentExponent()`; pass the model's exponent so the anchor lies on 
 """
 moist_hydrostatic_pressure(z, p₀, θᵣ, ::Nothing, pˢᵗ, constants, κ̂=VaporEquivalentExponent()) =
     hydrostatic_pressure(z, p₀, θᵣ, pˢᵗ, constants)
+
+# Exact, and free of the integrator's convergence branches, so it also traces when the
+# profile values are traced numbers (a reference reset inside a compiled function).
+moist_hydrostatic_pressure(z, p₀, θᵣ::Number, qᵛᵣ::Number, pˢᵗ, constants, κ̂=VaporEquivalentExponent()) =
+    constant_moist_hydrostatic_pressure(z, p₀, θᵣ, qᵛᵣ, pˢᵗ,
+                                        dry_air_gas_constant(constants), vapor_gas_constant(constants),
+                                        constants.dry_air.heat_capacity, constants.vapor.heat_capacity,
+                                        constants.gravitational_acceleration, κ̂)
 
 function moist_hydrostatic_pressure(z, p₀, θᵣ, qᵛᵣ, pˢᵗ, constants, κ̂=VaporEquivalentExponent())
     Rᵈ = dry_air_gas_constant(constants)
@@ -787,13 +796,11 @@ function materialize_reference_state(grid, constants, base_pressure::Number,
 
     ρ_bcs = FieldBoundaryConditions(grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(ρˢ)))
     ρᵣ = Field{LX, LY, Center}(grid, boundary_conditions=ρ_bcs)
-    set!(ρᵣ, z -> hydrostatic_density(z, p₀, θᵣ, pˢᵗ, constants))
-    fill_halo_regions!(ρᵣ)
+    set_reference_field!(ρᵣ, z -> hydrostatic_density(z, p₀, θᵣ, pˢᵗ, constants))
 
     p_bcs = FieldBoundaryConditions(grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(pˢ)))
     pᵣ = Field{LX, LY, Center}(grid, boundary_conditions=p_bcs)
-    set!(pᵣ, z -> hydrostatic_pressure(z, p₀, θᵣ, pˢᵗ, constants))
-    fill_halo_regions!(pᵣ)
+    set_reference_field!(pᵣ, z -> hydrostatic_pressure(z, p₀, θᵣ, pˢᵗ, constants))
 
     if discrete_hydrostatic_balance
         g = constants.gravitational_acceleration
@@ -801,8 +808,7 @@ function materialize_reference_state(grid, constants, base_pressure::Number,
     end
 
     Tᵣ = Field{LX, LY, Center}(grid)
-    set!(Tᵣ, z -> hydrostatic_temperature(z, p₀, θᵣ, pˢᵗ, constants))
-    fill_halo_regions!(Tᵣ)
+    set_reference_field!(Tᵣ, z -> hydrostatic_temperature(z, p₀, θᵣ, pˢᵗ, constants))
 
     return ReferenceState(p₀, pˢ, ρˢ, Tˢ, θ₀, pˢᵗ, pᵣ, ρᵣ, Tᵣ, qᵛᵣ, qˡᵣ, qⁱᵣ)
 end
@@ -981,6 +987,8 @@ Adapt.adapt_structure(to, ref::ExnerReferenceState) =
                         adapt(to, ref.pressure),
                         adapt(to, ref.density),
                         adapt(to, ref.exner_function))
+
+@regional ExnerReferenceState
 
 Base.eltype(::ExnerReferenceState{FT}) where FT = FT
 
@@ -1250,7 +1258,6 @@ function ExnerReferenceState(grid, constants=ThermodynamicConstants(eltype(grid)
     reject_renamed_surface_pressure(surface_pressure)
 
     FT = eltype(grid)
-    arch = architecture(grid)
     p₀ = convert(FT, base_pressure)
     pˢᵗ = convert(FT, standard_pressure)
     Rᵈ = dry_air_gas_constant(constants)
@@ -1259,13 +1266,17 @@ function ExnerReferenceState(grid, constants=ThermodynamicConstants(eltype(grid)
     cᵖᵛ = constants.vapor.heat_capacity
     κ = Rᵈ / cᵖᵈ
     g = constants.gravitational_acceleration
-    Nz = size(grid, 3)
+
+    # A single reference column is built on the column grid and read by every region.
+    column_grid = reference_column_grid(grid)
+    arch = architecture(column_grid)
+    Nz = size(column_grid, 3)
 
     # Height of the domain's bottom face. `base_pressure` is the datum at z = 0, so anything
     # anchored at the bottom face — the column integration, the bottom boundary values, and every
     # downstream consumer of "pressure at the surface" — needs the datum reduced to this height
     # first. Zero, and so a no-op, for the usual domain that starts at the ground.
-    zˢ = bottom_face_height(grid)
+    zˢ = bottom_face_height(column_grid)
 
     if reference_temperature !== nothing
         vapor_mass_fraction === nothing ||
@@ -1280,18 +1291,18 @@ function ExnerReferenceState(grid, constants=ThermodynamicConstants(eltype(grid)
         # The isothermal kernel anchors from the z = 0 datum through `znode`, so it already
         # respects the datum; only the bottom-face values need the analytic reduction.
         pˢ_value = convert(FT, p₀ * exp(-g * zˢ / (Rᵈ * T₀)))
-        pˢ = surface_state_field(grid, pˢ_value)
-        ρˢ = surface_state_field(grid, convert(FT, pˢ_value / (Rᵈ * T₀)))
+        pˢ = surface_state_field(column_grid, pˢ_value)
+        ρˢ = surface_state_field(column_grid, convert(FT, pˢ_value / (Rᵈ * T₀)))
 
-        θᵣ = Field{Nothing, Nothing, Center}(grid)
-        πᵣ = Field{Nothing, Nothing, Center}(grid)
-        p_bcs = FieldBoundaryConditions(grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(pˢ)))
-        pᵣ = Field{Nothing, Nothing, Center}(grid, boundary_conditions=p_bcs)
-        ρ_bcs = FieldBoundaryConditions(grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(ρˢ)))
-        ρᵣ = Field{Nothing, Nothing, Center}(grid, boundary_conditions=ρ_bcs)
+        θᵣ = Field{Nothing, Nothing, Center}(column_grid)
+        πᵣ = Field{Nothing, Nothing, Center}(column_grid)
+        p_bcs = FieldBoundaryConditions(column_grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(pˢ)))
+        pᵣ = Field{Nothing, Nothing, Center}(column_grid, boundary_conditions=p_bcs)
+        ρ_bcs = FieldBoundaryConditions(column_grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(ρˢ)))
+        ρᵣ = Field{Nothing, Nothing, Center}(column_grid, boundary_conditions=ρ_bcs)
 
-        launch!(arch, grid, tuple(1), _compute_isothermal_reference!,
-                πᵣ, pᵣ, ρᵣ, θᵣ, grid, Nz, p₀, pˢᵗ, κ, Rᵈ, g, T₀)
+        launch!(arch, column_grid, tuple(1), _compute_isothermal_reference!,
+                πᵣ, pᵣ, ρᵣ, θᵣ, column_grid, Nz, p₀, pˢᵗ, κ, Rᵈ, g, T₀)
     else
         # ── Isentropic base state (constant or z-dependent θ₀) ──
         # Either thermodynamic profile can make the reference horizontally varying.
@@ -1311,8 +1322,7 @@ function ExnerReferenceState(grid, constants=ThermodynamicConstants(eltype(grid)
                                                    vapor_mass_fraction, pˢᵗ, constants)
 
             θᵣ = CenterField(grid)
-            set!(θᵣ, potential_temperature)
-            fill_halo_regions!(θᵣ)
+            set_reference_field!(θᵣ, potential_temperature)
 
             πᵣ = CenterField(grid)
             pᵣ = CenterField(grid)
@@ -1322,13 +1332,12 @@ function ExnerReferenceState(grid, constants=ThermodynamicConstants(eltype(grid)
 
             qᵛᵣ = vapor_mass_fraction === nothing ? ZeroField(FT) :
                   let qf = CenterField(grid)
-                      set!(qf, vapor_mass_fraction)
-                      fill_halo_regions!(qf)
+                      set_reference_field!(qf, vapor_mass_fraction)
                       qf
                   end
 
-            launch!(arch, grid, :xy, _compute_exner_reference_3d!,
-                    πᵣ, pᵣ, ρᵣ, θᵣ, qᵛᵣ, grid, Nz, pˢ, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g, VaporEquivalentExponent())
+            @apply_regionally launch_exner_reference_columns!(πᵣ, pᵣ, ρᵣ, θᵣ, qᵛᵣ, grid,
+                                                              pˢ, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g, VaporEquivalentExponent())
         else
             # 1D reference: single column, broadcast to all (i,j). The unified
             # kernel handles both dry (qᵛ = ZeroField) and moist cases via the
@@ -1338,33 +1347,32 @@ function ExnerReferenceState(grid, constants=ThermodynamicConstants(eltype(grid)
             # The bottom face is a single level, so one reduction of the datum serves every column.
             pˢ_value = convert(FT, moist_hydrostatic_pressure(zˢ, p₀, potential_temperature,
                                                               vapor_mass_fraction, pˢᵗ, constants))
-            pˢ = surface_state_field(grid, pˢ_value)
+            pˢ = surface_state_field(column_grid, pˢ_value)
 
             loc = (nothing, nothing, Center())
-            θᵣ = Field{Nothing, Nothing, Center}(grid)
-            set!(θᵣ, potential_temperature)
-            fill_halo_regions!(θᵣ)
+            θᵣ = Field{Nothing, Nothing, Center}(column_grid)
+            set_reference_field!(θᵣ, potential_temperature)
 
-            πᵣ = Field{Nothing, Nothing, Center}(grid)
+            πᵣ = Field{Nothing, Nothing, Center}(column_grid)
             # θ at the bottom face, which is where the bottom boundary values below live.
             θˢ = convert(FT, evaluate_profile(potential_temperature, zˢ))
 
-            qᵛᵣ = reference_moisture_field(vapor_mass_fraction, grid)
+            qᵛᵣ = reference_moisture_field(vapor_mass_fraction, column_grid)
             qᵛ_surface = if isnothing(vapor_mass_fraction)
                 zero(FT)
             else
                 convert(FT, evaluate_profile(vapor_mass_fraction, zˢ))
             end
-            ρˢ = surface_state_field(grid, surface_reference_density(pˢ_value, θˢ, qᵛ_surface, pˢᵗ,
-                                                                    Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, VaporEquivalentExponent()))
+            ρˢ = surface_state_field(column_grid, surface_reference_density(pˢ_value, θˢ, qᵛ_surface, pˢᵗ,
+                                                                           Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, VaporEquivalentExponent()))
 
-            p_bcs = FieldBoundaryConditions(grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(pˢ)))
-            pᵣ = Field{Nothing, Nothing, Center}(grid, boundary_conditions=p_bcs)
-            ρ_bcs = FieldBoundaryConditions(grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(ρˢ)))
-            ρᵣ = Field{Nothing, Nothing, Center}(grid, boundary_conditions=ρ_bcs)
+            p_bcs = FieldBoundaryConditions(column_grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(pˢ)))
+            pᵣ = Field{Nothing, Nothing, Center}(column_grid, boundary_conditions=p_bcs)
+            ρ_bcs = FieldBoundaryConditions(column_grid, loc, bottom=ValueBoundaryCondition(surface_boundary_value(ρˢ)))
+            ρᵣ = Field{Nothing, Nothing, Center}(column_grid, boundary_conditions=ρ_bcs)
 
-            launch!(arch, grid, tuple(1), _compute_exner_reference!,
-                    πᵣ, pᵣ, ρᵣ, θᵣ, qᵛᵣ, grid, Nz, pˢ, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g, VaporEquivalentExponent())
+            launch!(arch, column_grid, tuple(1), _compute_exner_reference!,
+                    πᵣ, pᵣ, ρᵣ, θᵣ, qᵛᵣ, column_grid, Nz, pˢ, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g, VaporEquivalentExponent())
         end
     end
 
@@ -1403,6 +1411,27 @@ _nargs(f) = maximum(m.nargs for m in methods(f)) - 1  # subtract 1 for the funct
 @kernel function _compute_exner_reference_3d!(π₀, pᵣ, ρᵣ, θ₀, qᵛ, grid, Nz, pˢ, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g, κ̂)
     i, j = @index(Global, NTuple)
     _compute_exner_column!(π₀, pᵣ, ρᵣ, θ₀, qᵛ, i, j, grid, Nz, pˢ, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g, κ̂)
+end
+
+# Integrate the Exner column of every (i, j) of `grid`, which is one region of a multi-region grid
+function launch_exner_reference_columns!(π₀, pᵣ, ρᵣ, θ₀, qᵛ, grid, pˢ, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g, κ̂)
+    Nz = size(grid, 3)
+    launch!(architecture(grid), grid, :xy, _compute_exner_reference_3d!,
+            π₀, pᵣ, ρᵣ, θ₀, qᵛ, grid, Nz, pˢ, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g, κ̂)
+    return nothing
+end
+
+# The grid of a single reference column: `grid` itself, or a single-column grid with the vertical coordinate
+# of a multi-region grid, whose regions all read the one column. (A column on a region's own grid would get
+# region-connection boundary conditions.)
+# TODO: Oceananigans should provide this column grid, as `cpu_face_constructor_z` is not public.
+reference_column_grid(grid) = grid
+
+function reference_column_grid(grid::MultiRegionGrids)
+    z = cpu_face_constructor_z(first(grid))
+    Nz = size(grid, 3)
+    Hz = halo_size(grid)[3]
+    return RectilinearGrid(architecture(grid), eltype(grid); size=Nz, z, halo=Hz, topology=(Flat, Flat, Bounded))
 end
 
 # ExnerReferenceState has the same surface_density interface as ReferenceState
@@ -1455,13 +1484,20 @@ reference_moisture_field(::Nothing, grid) = ZeroField(eltype(grid))
 
 function reference_moisture_field(value, grid)
     field = Field{Nothing, Nothing, Center}(grid)
-    set!(field, value)
-    fill_halo_regions!(field)
+    set_reference_field!(field, value)
     return field
 end
 
-# set! and fill_halo_regions! are no-ops for ZeroField
-set_reference_field!(field, value) = (set!(field, value); fill_halo_regions!(field); nothing)
+# The compiler cannot infer the whole type of a field that a constructor builds, because the size and offsets of the
+# data are part of it. The barriers keep it from inferring `set!` and `fill_halo_regions!` for such a partly known
+# type, which covers methods that never run and takes seconds on a multi-region grid.
+function set_reference_field!(field, value)
+    Base.inferencebarrier(set!)(field, value)
+    Base.inferencebarrier(fill_halo_regions!)(field)
+    return nothing
+end
+
+# Skip both calls for a ZeroField
 set_reference_field!(::ZeroField, value) = nothing
 
 #####
@@ -1483,8 +1519,7 @@ This function is useful for:
 - Runtime: calling from a callback to keep the reference state close to the evolving mean state
 """
 function compute_reference_state!(ref::ReferenceState, T̄, q̄ᵛ, q̄ˡ, q̄ⁱ, constants)
-    set!(ref.temperature, T̄)
-    fill_halo_regions!(ref.temperature)
+    set_reference_field!(ref.temperature, T̄)
     set_reference_field!(ref.vapor_mass_fraction, q̄ᵛ)
     set_reference_field!(ref.liquid_mass_fraction, q̄ˡ)
     set_reference_field!(ref.ice_mass_fraction, q̄ⁱ)

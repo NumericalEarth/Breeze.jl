@@ -417,8 +417,7 @@ end
     @testset "Mass fraction accessors (SaturationAdjustment)" begin
         microphysics = SaturationAdjustment(equilibrium=WarmPhaseEquilibrium())
         model = AtmosphereModel(grid; microphysics)
-        set!(model, θ=FT(300), qᵗ=FT(0.01))
-        time_step!(model, 1)  # triggers state update which populates microphysical fields
+        set!(model, θ=FT(300), qᵗ=FT(0.01))  # ends in `update_state!`, which populates the fields
 
         qᵛ = specific_humidity(model)
         qˡ = liquid_mass_fraction(model)
@@ -438,9 +437,7 @@ end
         model = AtmosphereModel(grid)
         ref = model.dynamics.reference_state
 
-        # Set a non-uniform temperature field
         set!(model, θ=FT(300))
-        time_step!(model, 1)
 
         ρ_before = @allowscalar ref.density[1, 1, 1]
 
@@ -463,7 +460,6 @@ end
         model = AtmosphereModel(grid; dynamics)
 
         set!(model, θ=FT(300), qᵗ=FT(0.01))
-        time_step!(model, 1)
 
         set_to_mean!(reference_state, model)
 
@@ -503,7 +499,6 @@ end
         # compute_reference_state! takes f(z); set!(model, ...) takes f(x, y, z)
         compute_reference_state!(model, T_prof, q_prof)
         set!(model, T=(x, y, z) -> T_prof(z), qᵗ=(x, y, z) -> q_prof(z), u=FT(5), w=FT(0))
-        time_step!(model, 1)  # populates diagnostic fields
 
         # Record density-weighted prognostic fields before set_to_mean!
         ρs_before  = Array(interior(model.formulation.energy_density))
@@ -1045,7 +1040,6 @@ end
         @test_throws ArgumentError ReferenceState(grid, constants; surface_pressure=101325)
         @test_throws ArgumentError ExnerReferenceState(grid, constants; surface_pressure=101325)
         @test_throws ArgumentError CompressibleDynamics(; surface_pressure=101325)
-        @test_throws ArgumentError MoistAirBuoyancy(grid; surface_pressure=101325)
 
         # The message names the replacement rather than just listing accepted keywords.
         message = try
@@ -1105,5 +1099,16 @@ end
         # the kernels the owning dynamics is passed to.
         @test !ismutabletype(typeof(ref))
         @test adapt(nothing, ref) isa Breeze.Thermodynamics.ReferenceState
+    end
+end
+
+@testset "moist_hydrostatic_pressure of a constant profile is the closed form [$(FT)]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    p₀, pˢᵗ, θ = FT(101325), FT(1e5), FT(300)
+
+    for z in FT.((0, 750, 4000)), qᵛ in FT.((0, 0.012)), κ̂ in (VaporEquivalentExponent(), DryExponent())
+        closed_form = moist_hydrostatic_pressure(z, p₀, θ, qᵛ, pˢᵗ, constants, κ̂)
+        integrated = moist_hydrostatic_pressure(z, p₀, height -> θ, height -> qᵛ, pˢᵗ, constants, κ̂)
+        @test closed_form ≈ integrated rtol = 10 * sqrt(eps(FT))
     end
 end
