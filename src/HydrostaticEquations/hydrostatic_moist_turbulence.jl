@@ -1492,8 +1492,10 @@ function prepare_column_closure!(mixing, model)
 
     compute_physical_heights!(mixing.heights, model)
 
-    # The kernels of the closure read e = ρe/ρ in its own column only: its halos are not filled
+    # On this line the halos of e = ρe/ρ are read (the mixing length in the halos, from which the subgrid
+    # distribution's ωᵐ takes neighbours): the fill stays, unlike cf371c87 on the port
     @apply_regionally launch_specific_energies!(mixing, model)
+    fill_halo_regions!(mixing.scratch.specific_turbulent_kinetic_energy)
 
     # No subgrid cloud here: `closure_after_first_solves!`, which always follows in the stage, diagnoses it
     # again, and nothing reads it in between (the kernels of the closure see `without_subgrid_cloud`)
@@ -1507,6 +1509,7 @@ end
 function AtmosphereModels.closure_after_first_solves!(fields::ColumnClosureFields, closure, model, Δt)
     mixing = fields.mixing
     C = mixing.scratch.conductances
+    fill_halo_regions!(mixing.scratch.specific_turbulent_kinetic_energy)
     @apply_regionally launch_diffusivities_in_height!(mixing, model, false)
     fill_halo_regions!(C.momentum)
     clip_negative_halo_diffusivities!(tuple(C.momentum), model.grid)
