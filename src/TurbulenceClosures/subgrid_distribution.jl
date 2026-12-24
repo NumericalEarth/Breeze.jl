@@ -598,14 +598,16 @@ it knows that an earlier evaluation within the same evaluation of the closure fi
 inputs (see [`distribution_moments_current`](@ref)). With `statistics = false` it stores only the cloud fraction, the
 condensate and the potential liquid of the components, not the vapor excess of the components and the moments of the
 condensate outside the distribution: for an evaluation that a later one replaces before anything reads those (see
-[`distribution_evaluated_again`](@ref)).
+[`distribution_evaluated_again`](@ref)). The columns are those of `parameters`, the kernel parameters of the evaluation of
+the closure fields: the diffusivities of a column read its distribution, so that both cover the same columns.
 """
-function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model; moments=true, statistics=true)
+function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model;
+                                       moments = true, statistics = true, parameters = :xyz)
     grid = model.grid
     e = SpecificValue(model.tracers[TKE_NAME], nothing) # within `update_state!` the tracer holds its specific value
-    launch!(grid.architecture, grid, :xy, _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities,
+    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities,
             applied_flux_state(model), Val(moments), Val(statistics))
-    statistics && compute_outside_condensate_moments!(fields, closure_fields, model)
+    statistics && compute_outside_condensate_moments!(fields, closure_fields, model, parameters)
     return nothing
 end
 
@@ -632,12 +634,12 @@ other statistics (`statistics = false` of [`compute_subgrid_distribution!`](@ref
 """
 distribution_evaluated_again(stratification, energetics) = false
 
-compute_outside_condensate_moments!(fields, closure_fields, model) = nothing
+compute_outside_condensate_moments!(fields, closure_fields, model, parameters) = nothing
 
-function compute_outside_condensate_moments!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, model)
+function compute_outside_condensate_moments!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, model, parameters)
     grid = model.grid
-    launch!(grid.architecture, grid, :xy, _compute_outside_condensate_moments!, fields.moments, fields.cloud, grid,
-            closure_fields.Kᶜ, applied_flux_state(model))
+    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_outside_condensate_moments!, fields.moments,
+            fields.cloud, grid, closure_fields.Kᶜ, applied_flux_state(model))
     return nothing
 end
 
@@ -705,7 +707,7 @@ function compute_subgrid_cloud!(fields::SubgridCloudFields, closure_fields, clos
     stratification = latent_stratification(closure_static_stability(closure))
     compute_subgrid_cloud_buoyancy_derivatives!(fields, subgrid_distribution(closure), model, parameters)
     compute_subgrid_cloud_budget_fluxes!(fields, subgrid_distribution(closure), closure_fields, closure, model, tracers)
-    compute_subgrid_distribution!(fields, closure_fields, closure, model;
+    compute_subgrid_distribution!(fields, closure_fields, closure, model; parameters,
                                   moments = !distribution_moments_current(subgrid_distribution(closure)),
                                   statistics = !distribution_evaluated_again(stratification, fields.energetics))
     solve_static_stability!(closure.static_stability, fields.energetics, fields, closure_fields, closure, model, tracers, parameters)

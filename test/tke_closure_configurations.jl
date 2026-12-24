@@ -188,3 +188,36 @@ end
         @test column_values(Oceananigans.prognostic_fields(paired)[name]) == column_values(Oceananigans.prognostic_fields(alone)[name])
     end
 end
+
+# The closure fields are computed one cell into the horizontal halos, where a rank or a panel next to another reads them:
+# there they equal their periodic images before the fill that would hide a difference
+@testset "The diffusivities computed in the halos are the periodic images of the interior" begin
+    grid = RectilinearGrid(default_arch, Float64; size = (4, 3, 24), halo = (3, 3, 3), x = (0, 8000), y = (0, 6000), z = (0, 2400),
+                           topology = (Periodic, Periodic, Bounded))
+    reference_state = ReferenceState(grid, ThermodynamicConstants(Float64); base_pressure = 101500, potential_temperature = 299)
+    flux(J) = FieldBoundaryConditions(bottom = FluxBoundaryCondition(J))
+    model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), closure = SimplifiedHigherOrderClosure(Float64),
+                            microphysics = SaturationAdjustment(Float64; equilibrium = WarmPhaseEquilibrium()),
+                            boundary_conditions = (ρθ = flux(1e-2), ρqᵗ = flux(6e-5)))
+    δ(x, y) = sinpi(x / 4000 + 0.3) * sinpi(y / 3000 + 0.2)
+    set!(model; θ = (x, y, z) -> 298.7 + 3.6e-3 * max(z - 520, 0) + 0.2 * δ(x, y),
+                qᵗ = (x, y, z) -> 1.7e-2 * exp(-z / 6000) * (1 + 0.05 * δ(x, y)), u = (x, y, z) -> -8 + 2e-3 * z,
+                ρe = (x, y, z) -> 0.6 * exp(-z / 500))
+    foreach(_ -> time_step!(model, 5), 1:3)
+    Breeze.AtmosphereModels.compute_extended_closure_fields!(model.closure_fields, model.closure, model)
+
+    Nx, Ny, Nz = size(grid)
+    (; Kᵘ, Kᶜ, Kᵉ, N², ℓᵐ, subgrid_cloud) = model.closure_fields
+    @test maximum(interior(subgrid_cloud.cloud.aᶜ)) > 0
+    @test maximum(interior(Kᶜ)) > 0
+    host(field) = Array(parent(field))
+    @testset "$name" for (name, field) in pairs((; Kᵘ, Kᶜ, Kᵉ, N², ℓᵐ))
+        f = host(field)
+        x(i) = view(f, i + 3, 4:Ny+3, 4:Nz+3)
+        y(j) = view(f, 4:Nx+3, j + 3, 4:Nz+3)
+        @test x(0) ≈ x(Nx)
+        @test x(Nx + 1) ≈ x(1)
+        @test y(0) ≈ y(Ny)
+        @test y(Ny + 1) ≈ y(1)
+    end
+end

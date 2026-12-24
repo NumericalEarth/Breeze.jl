@@ -233,15 +233,18 @@ function applied_flux_bottom_bcs(model)
             ρv = model.momentum.ρv.boundary_conditions.bottom)
 end
 
-compute_applied_flux_conversions!(fields, closure_fields, closure, model, tracers) = nothing
+compute_applied_flux_conversions!(fields, closure_fields, closure, model, tracers, parameters = :xyz) = nothing
 
-function compute_applied_flux_conversions!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, closure, model, tracers)
+# Over the columns of `parameters`: the interior, or those of the evaluation of the closure fields where its diffusivities
+# read the conversions (a third moment diagnosed from them)
+function compute_applied_flux_conversions!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, closure, model, tracers,
+                                           parameters = :xyz)
     grid = model.grid
     arch = grid.architecture
     cl = fields.cloud
     s = applied_flux_state(model)
     u, v = model.velocities.u, model.velocities.v
-    launch!(arch, grid, :xyz, _compute_applied_flux_conversions!, cl, grid, closure, s, closure_fields.Kᶜ,
+    launch!(arch, grid, parameters, _compute_applied_flux_conversions!, cl, grid, closure, s, closure_fields.Kᶜ,
             closure_fields.Kᵘ, u, v, tracers[TKE_NAME], applied_flux_bottom_bcs(model), boundary_condition_args(model))
     return nothing
 end
