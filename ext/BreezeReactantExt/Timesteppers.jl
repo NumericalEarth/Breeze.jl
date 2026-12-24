@@ -16,8 +16,7 @@ using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, AcousticRungeKutta3, Co
                            MultirateInfinitesimalStep,
                            store_initial_state!, ssp_rk3_substep!, acoustic_rk3_substep!,
                            cache_transport_velocity!
-using Breeze.CompressibleEquations: CompressibleEquations, CompressibleDynamics, AcousticSubstepper,
-                                    ProportionalSubsteps, freeze_linearization_state!
+using Breeze.CompressibleEquations: CompressibleDynamics, freeze_linearization_state!
 using Breeze.RoundingTreatments: RoundToNearest
 
 const ReactantSSPRungeKutta3Model = AtmosphereModel{<:Any, <:Any, <:ReactantState, <:SSPRungeKutta3}
@@ -187,50 +186,6 @@ function OceananigansTimeSteppers.time_step!(model::ReactantAcousticRungeKutta3M
     cache_transport_velocity!(model)
     step_lagrangian_particles!(model, Δt)
 
-    return nothing
-end
-
-# In the traced stage loop the stage's acoustic substep count Nτ is traced, and reverse mode cannot
-# cache a loop with a traced trip count ("must be statically shaped tensor"). With a fixed number
-# of substeps N and `ProportionalSubsteps`, Nτ = ⌈β N⌉ takes one of three values known at compile
-# time, so branch on the stage outside the loop, to a loop with a static trip count.
-#
-# A single loop over 1:N that skips the substeps past Nτ with a conditional in its body compiles to
-# less code but runs slower: the conditional keeps `mincut` from reducing the reverse cache (67
-# arrays per substep instead of 6), and the skipped substeps still read and write that cache.
-const FixedProportionalSubstepper = AcousticSubstepper{<:Integer}
-
-function CompressibleEquations.acoustic_substep_loop!(Nτ::TracedRNumber{<:Integer},
-                                                      model::ReactantAcousticRungeKutta3Model,
-                                                      substepper::FixedProportionalSubstepper,
-                                                      stage, advection)
-    substepper.substep_distribution isa ProportionalSubsteps ||
-        return @invoke CompressibleEquations.acoustic_substep_loop!(Nτ::Any, model::Any, substepper::Any, stage, advection)
-
-    ts = model.timestepper
-    N₁, N₂, N₃ = map((ts.β₁, ts.β₂, ts.β₃)) do β
-        CompressibleEquations._stage_substeps(substepper.substeps, β, nothing, nothing, nothing, nothing)
-    end
-
-    @trace track_numbers=false if Nτ == N₁
-        static_acoustic_substep_loop!(N₁, model, substepper, stage, advection)
-    else
-        @trace track_numbers=false if Nτ == N₂
-            static_acoustic_substep_loop!(N₂, model, substepper, stage, advection)
-        else
-            static_acoustic_substep_loop!(N₃, model, substepper, stage, advection)
-        end
-    end
-
-    CompressibleEquations.finish_horizontal_momentum_perturbations!(model, substepper, stage)
-
-    return nothing
-end
-
-function static_acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
-    @trace mincut=true track_numbers=false for n in 1:Nτ
-        CompressibleEquations.acoustic_substep!(model, substepper, stage, advection, n)
-    end
     return nothing
 end
 

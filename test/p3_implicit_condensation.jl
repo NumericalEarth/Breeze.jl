@@ -7,13 +7,14 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: StageStart, implicit_relaxation, implicit_relaxation_rate,
-                               shared_excess_relaxation_rates
+                               shared_excess_relaxation_rates, stage_elapsed_time
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties, P3MicrophysicalState,
                                                        LiquidRelaxationStage, GridLiquidRelaxationStage,
                                                        compute_p3_process_rates, liquid_equilibrium_condensate
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, with_moisture, saturation_specific_humidity,
                              PlanarLiquidSurface, PlanarIceSurface, density, temperature, air_pressure
+using Oceananigans: CPU, RectilinearGrid, Flat, Bounded
 using Enzyme: Enzyme, autodiff, Forward, Duplicated, Const
 using Breeze.AtmosphereModels: PrescribedStatistics
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
@@ -284,6 +285,56 @@ end
         @test abs(increments[3]) < 1.1 * abs(increments[1])
         final = PPP.vapor_excess_after_moisture_update(start, rate_vapor, rate_cloud, 0.0, constants)
         @test 0 ≤ final / excess < 0.05
+    end
+end
+
+# A cloudy cell cooled at the rate Ṫ, stepped by stages of the given fractions of Δt that each
+# start from the step start, over `total` seconds. Returns the vapor excess at the end.
+function steady_ascent_excess(p3, constants, Δt, fractions; Ṫ = -0.02, total = 240.0)
+    T, qᵛ, qᶜˡ = 285.0, cell_saturation(3e-4, constants), 3e-4
+    ℒˡ_cᵖ = PPP.vaporization_latent_heat(constants, T) / PPP.p3_dry_air_heat_capacity(constants, Float64)
+    for _ in 1:round(Int, total / Δt)
+        rate_T, rate_vapor, rate_cloud, elapsed = T, qᵛ, qᶜˡ, 0.0
+        for fraction in fractions
+            h = fraction * Δt
+            stage = LiquidRelaxationStage(h, qᶜˡ, 1e8, true, qᵛ - rate_vapor, Inf, Inf, 0.0, h - elapsed)
+            r = compute_p3_process_rates(p3, 1.0, cell_microphysics(rate_cloud, 1e8),
+                                         cell_state(rate_vapor, rate_cloud, constants; T = rate_T), constants,
+                                         nothing, rate_T, Ṫ, 0.0, nothing, stage)
+            increment = h * (r.condensation + r.ccn_activation_mass)
+            rate_T = T + h * Ṫ + ℒˡ_cᵖ * increment
+            rate_vapor, rate_cloud, elapsed = qᵛ - increment, qᶜˡ + increment, h
+        end
+        T, qᵛ, qᶜˡ = rate_T, rate_vapor, rate_cloud
+    end
+    saturation = saturation_specific_humidity(T, density(cell_state(qᵛ, qᶜˡ, constants; T), constants),
+                                              constants, PlanarLiquidSurface())
+    return qᵛ - saturation
+end
+
+@testset "The vapor excess in steady ascent does not depend on the stage interval" begin
+    constants = ThermodynamicConstants(Float64)
+    p3 = P3Microphysics(Float64)
+    reference = steady_ascent_excess(p3, constants, 0.1, (1.0,))
+    @test reference > 0
+    # Forward stages, and the stages of `AcousticRungeKutta3`, which restart from the step start
+    for fractions in ((1.0,), (1/3, 1/2, 1.0)), Δt in (2.0, 10.0, 30.0)
+        @test steady_ascent_excess(p3, constants, Δt, fractions) ≈ reference rtol=0.15
+    end
+end
+
+@testset "Time elapsed since the stage start" begin
+    grid = RectilinearGrid(CPU(); size=4, z=(0, 400), topology=(Flat, Flat, Bounded))
+    Δt = 6.0
+    for (timestepper, elapsed) in ((:AcousticRungeKutta3, (0, Δt / 3, Δt / 2)), (:MultirateInfinitesimalStep, (0, 0, 0)))
+        model = AtmosphereModel(grid; dynamics=CompressibleDynamics(SplitExplicitTimeDiscretization()), timestepper)
+        for stage in 1:3
+            clock = model.clock
+            clock.stage = stage
+            clock.last_Δt = Δt
+            clock.last_stage_Δt = Inf
+            @test stage_elapsed_time(model.timestepper, clock) ≈ elapsed[stage]
+        end
     end
 end
 

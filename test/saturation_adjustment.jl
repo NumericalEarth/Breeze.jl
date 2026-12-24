@@ -7,18 +7,14 @@ using Test
 
 using Breeze.Thermodynamics:
     MoistureMassFractions,
-    LiquidIcePotentialTemperatureState,
     LiquidIceDensityState,
     StaticEnergyState,
-    exner_function,
     density,
-    with_moisture,
     with_temperature,
     saturation_specific_humidity,
     mixture_heat_capacity,
     PlanarMixedPhaseSurface
 
-using Breeze.MoistAirBuoyancies: compute_boussinesq_adjustment_temperature
 using Breeze.Microphysics: compute_temperature, adjust_thermodynamic_state
 
 using Breeze: adjustment_saturation_specific_humidity
@@ -417,75 +413,6 @@ end
     @test isfinite(T★)
     @test 𝒰₁.moisture_mass_fractions.liquid > 0   # condensate formed
     @test isfinite(𝒰₁.moisture_mass_fractions.liquid)
-end
-
-@testset "Saturation adjustment (MoistAirBuoyancies)" for FT in test_float_types()
-    Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 1), y=(0, 1), z=(0, 1))
-    constants = ThermodynamicConstants(FT)
-    reference_state = ReferenceState(grid, constants; base_pressure=101325, potential_temperature=288)
-    atol = test_tol(FT)
-
-    pᵣ = @allowscalar reference_state.pressure[1, 1, 1]
-    p₀ = reference_state.base_pressure
-    z = FT(0.5)
-
-    # Case 0: Absolute zero potential temperature
-    θ₀ = zero(FT)
-    q₀ = MoistureMassFractions{FT} |> zero
-    𝒰₀ = LiquidIcePotentialTemperatureState(θ₀, q₀, p₀, pᵣ)
-    T₀ = compute_boussinesq_adjustment_temperature(𝒰₀, constants)
-    @test T₀ == 0
-
-    # Case 1: Unsaturated, dry
-    θ₁ = FT(300)
-    qᵗ₁ = zero(FT)
-    q₁ = MoistureMassFractions(qᵗ₁)
-    𝒰₁ = LiquidIcePotentialTemperatureState(θ₁, q₁, p₀, pᵣ)
-    Π₁ = exner_function(𝒰₁, constants)
-    T_dry₁ = Π₁ * θ₁
-
-    T₁ = compute_boussinesq_adjustment_temperature(𝒰₁, constants)
-    @test isapprox(T₁, T_dry₁; atol=atol)
-
-    # Case 2: Unsaturated, humid
-    θ₂ = FT(300)
-    q₂ = MoistureMassFractions{FT} |> zero
-    𝒰₂ = LiquidIcePotentialTemperatureState(θ₂, q₂, p₀, pᵣ)
-    Π₂ = exner_function(𝒰₂, constants)
-    T_dry₂ = Π₂ * θ₂
-
-    ρ₂ = density(T_dry₂, pᵣ, q₂, constants)
-    qᵛ⁺₂ = saturation_specific_humidity(T_dry₂, ρ₂, constants, constants.liquid)
-    qᵗ₂ = qᵛ⁺₂ / 2
-    q₂ = MoistureMassFractions(qᵗ₂)
-    𝒰₂ = with_moisture(𝒰₂, q₂)
-
-    T₂ = compute_boussinesq_adjustment_temperature(𝒰₂, constants)
-    Π₂ = exner_function(𝒰₂, constants)
-    T_dry₂ = Π₂ * θ₂
-    @test isapprox(T₂, T_dry₂; atol=atol)
-
-    # Case 3: Saturated
-    T₃ = θ̃ = FT(300)
-    qᵗ = FT(0.025)
-    q̃ = MoistureMassFractions(qᵗ)
-    𝒰 = LiquidIcePotentialTemperatureState(θ̃, q̃, p₀, pᵣ)
-    qᵛ⁺ = equilibrium_saturation_specific_humidity(T₃, pᵣ, qᵗ, constants, constants.liquid)
-    @test qᵗ > qᵛ⁺
-
-    qˡ = qᵗ - qᵛ⁺
-    q₃ = MoistureMassFractions(qᵛ⁺, qˡ)
-    𝒰₃ = with_moisture(𝒰, q₃)
-    Π₃ = exner_function(𝒰₃, constants)
-    cᵖᵐ = mixture_heat_capacity(q₃, constants)
-    ĉᵖ = Breeze.Thermodynamics.vapor_equivalent_heat_capacity(q₃, constants)
-    ℒˡ₀ = Breeze.Thermodynamics.absolute_zero_latent_heat(constants, constants.liquid)
-    θ₃ = (cᵖᵐ * T₃ - ℒˡ₀ * qˡ) / (ĉᵖ * Π₃)
-    𝒰₃ = LiquidIcePotentialTemperatureState(θ₃, q₃, p₀, pᵣ)
-
-    T₃_solve = compute_boussinesq_adjustment_temperature(𝒰₃, constants)
-    @test isapprox(T₃_solve, T₃; atol=atol)
 end
 
 using Breeze.Thermodynamics: FlatauPolynomial, PlanarLiquidSurface, PlanarIceSurface, PlanarMixedPhaseSurface,

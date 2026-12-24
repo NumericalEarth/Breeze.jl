@@ -25,7 +25,7 @@
 using Oceananigans: architecture
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: on_architecture
-using Oceananigans.Utils: MultiRegionObject
+using Oceananigans.Utils: MultiRegionObject, getregion
 using Oceananigans.Fields: Field, OneField, ZeroField, interior, set!
 using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ,
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
@@ -36,8 +36,7 @@ using Oceananigans.Grids: halo_size, inflate_halo_size
 
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
                                               SlopeInsideInterpolation,
-                                              TerrainFollowingGrid, ∂z∂x, ∂z∂y,
-                                              interior_∂zᶜᶜᶠ
+                                              TerrainFollowingGrid, ∂z∂x, ∂z∂y, ℑzEᵃᵃᶜ
 using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!, vertical_distance_to_face,
                              newton_hydrostatic_pressure, moist_reference_constants,
                              moist_hydrostatic_pressure, VaporEquivalentExponent
@@ -252,14 +251,14 @@ end
 # TODO: move to Oceananigans with the topology-aware operators of `acoustic_substepping.jl`.
 @inline function ∂xTᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
     ∂x_at_r = δxTᶠᵃᵃ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_f = ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, interior_∂zᶜᶜᶠ, f, args...)
+    ∂z_f = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, ∂zTᶜᶜᶠ, f, args...)
     ∂x_z = ∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_f
 end
 
 @inline function ∂yTᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
     ∂y_at_r = δyTᵃᶠᵃ(i, j, k, grid, f, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_f = ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, interior_∂zᶜᶜᶠ, f, args...)
+    ∂z_f = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, ∂zTᶜᶜᶠ, f, args...)
     ∂y_z = ∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_f
 end
@@ -385,11 +384,11 @@ kinematic_bottom_ρw_boundary_conditions(ρw_bcs::MultiRegionObject) =
 @inline dry_mass_weightedᶜᶠᶜ(i, j, k, grid, dynamics, gradient, args...) =
     AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics) * gradient(i, j, k, grid, dynamics, args...)
 
-@inline function terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics)
+@inline function terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
     slope_x = terrain_slope_x_ccf(i, j, k, grid)
     slope_y = terrain_slope_y_ccf(i, j, k, grid)
-    ∂x_p_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, dry_mass_weightedᶠᶜᶜ, dynamics, AtmosphereModels.x_pressure_gradient)
-    ∂y_p_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, dry_mass_weightedᶜᶠᶜ, dynamics, AtmosphereModels.y_pressure_gradient)
+    ∂x_p_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, dry_mass_weightedᶠᶜᶜ, dynamics, stage_x_pressure_gradient, ∇pᴸ)
+    ∂y_p_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, dry_mass_weightedᶜᶠᶜ, dynamics, stage_y_pressure_gradient, ∇pᴸ)
     return slope_x * ∂x_p_ccf + slope_y * ∂y_p_ccf
 end
 
@@ -423,12 +422,12 @@ end
 
 @inline function slope_x_times_∂z_linearized_pressure(i, j, k, grid::TerrainFollowingGrid, ρθ′, Cᴸ)
     slope = terrain_slope_x_ccf(i, j, k, grid)
-    return slope * interior_∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+    return slope * ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
 end
 
 @inline function slope_y_times_∂z_linearized_pressure(i, j, k, grid::TerrainFollowingGrid, ρθ′, Cᴸ)
     slope = terrain_slope_y_ccf(i, j, k, grid)
-    return slope * interior_∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
+    return slope * ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
 end
 
 @inline function terrain_x_linearized_pressure_gradient(i, j, k, grid, dynamics,
@@ -436,9 +435,7 @@ end
                                                         ρθ′, Cᴸ)
     ∂x_p′ = δxTᶠᵃᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) *
             Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ,
-                       slope_x_times_∂z_linearized_pressure,
-                       ρθ′, Cᴸ)
+    correction = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, slope_x_times_∂z_linearized_pressure, ρθ′, Cᴸ)
     return ∂x_p′ - correction
 end
 
@@ -447,9 +444,7 @@ end
                                                         ρθ′, Cᴸ)
     ∂y_p′ = δyTᵃᶠᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) *
             Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ,
-                       slope_y_times_∂z_linearized_pressure,
-                       ρθ′, Cᴸ)
+    correction = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, slope_y_times_∂z_linearized_pressure, ρθ′, Cᴸ)
     return ∂y_p′ - correction
 end
 
@@ -518,6 +513,16 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
     fill_local_tendency_halos!(Gⁿ.ρu)
     fill_local_tendency_halos!(Gⁿ.ρv)
 
+    # The stage-entry pressure gradient, frozen over the stage: computed once here, at the faces
+    # where the momentum tendencies are (including the seams between ranks), and read by this kernel
+    # (at face i + 1, j + 1, with periodic images from a local halo fill) and by every substep.
+    ∇pᴸ = substepper.stage_pressure_gradient
+    x_parameters, y_parameters = AtmosphereModels.horizontal_momentum_tendency_kernel_parameters(model)
+    @apply_regionally launch!(arch, grid, x_parameters, _compute_stage_x_pressure_gradient!, ∇pᴸ.x, grid, dynamics)
+    @apply_regionally launch!(arch, grid, y_parameters, _compute_stage_y_pressure_gradient!, ∇pᴸ.y, grid, dynamics)
+    fill_local_tendency_halos!(∇pᴸ.x)
+    fill_local_tendency_halos!(∇pᴸ.y)
+
     @apply_regionally launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
             substepper.slow_vertical_momentum_tendency,
             Gⁿ.ρu, Gⁿ.ρv, Gⁿ.ρw,
@@ -526,7 +531,7 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
             reference_pressure_field(dynamics.reference_state),
             reference_density_field(dynamics.reference_state),
             model.momentum.ρw,
-            grid, dynamics, g, vertical_pressure_tendency_factor, substepper.sponge, direction)
+            grid, dynamics, g, vertical_pressure_tendency_factor, substepper.sponge, direction, ∇pᴸ)
 
     return nothing
 end
@@ -574,12 +579,32 @@ function AtmosphereModels.validate_dynamics_halo(::TerrainCompressibleDynamics, 
     return nothing
 end
 
+stage_pressure_gradient_storage(grid::TerrainFollowingGrid) = (x = XFaceField(grid), y = YFaceField(grid))
+
+# On a multi-region grid with terrain (Yin-Yang panels), one multi-region field per direction; the
+# regional substepper and its regional kernels see each panel's own field.
+stage_pressure_gradient_storage(grid::MultiRegionGrids) =
+    stage_pressure_gradient_storage(getregion(grid, 1), grid)
+
+stage_pressure_gradient_storage(region_grid, grid::MultiRegionGrids) = nothing
+stage_pressure_gradient_storage(::TerrainFollowingGrid, grid::MultiRegionGrids) = (x = XFaceField(grid), y = YFaceField(grid))
+
+@kernel function _compute_stage_x_pressure_gradient!(∂x_p, grid, dynamics)
+    i, j, k = @index(Global, NTuple)
+    @inbounds ∂x_p[i, j, k] = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
+end
+
+@kernel function _compute_stage_y_pressure_gradient!(∂y_p, grid, dynamics)
+    i, j, k = @index(Global, NTuple)
+    @inbounds ∂y_p[i, j, k] = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
+end
+
 @kernel function _assemble_terrain_slow_vertical_momentum_tendency!(Gˢρw̃,
                                                                     Gⁿρu, Gⁿρv, Gⁿρw,
                                                                     pᴸ, ρᴸ, pᵣ, ρᵣ, ρwᴸ,
                                                                     grid::TerrainFollowingGrid, dynamics, g,
                                                                     vertical_pressure_tendency_factor,
-                                                                    sponge, direction)
+                                                                    sponge, direction, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
 
     slope_x = terrain_slope_x_ccf(i, j, k, grid)
@@ -591,7 +616,7 @@ end
     ∂z_p′ = terrain_vertical_pressure_gradient(i, j, k, grid, pᴸ, pᵣ)
     ρ′ᶜᶜᶠ = terrain_vertical_buoyancy_density(i, j, k, grid, ρᴸ, ρᵣ)
     horizontal_slow_tendency = slope_x * Gⁿρu_ccf + slope_y * Gⁿρv_ccf
-    horizontal_pressure_gradient = terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics)
+    horizontal_pressure_gradient = terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
     # Rayleigh damping of the stage-entry momentum; the acoustic perturbation half is in the column
     # tridiag. The damped variable is the **Cartesian** ρw, even though this tendency drives ρw̃:
     # ∂t(ρw̃) = ∂t(ρw) − slopeₓ ∂t(ρu) − slopeᵧ ∂t(ρv), so asking for ∂t(ρw) ⊃ −γ ρw puts −γ ρwᴸ
@@ -673,28 +698,34 @@ end
 @inline terrain_y_gradient(i, j, k, grid, ::SlopeOutsideInterpolation, args...) = ∂yᶜᶠᶜ(i, j, k, grid, args...)
 
 @inline slope_x_times_∂z(i, j, k, grid::TerrainFollowingGrid, args...) =
-    terrain_slope_x_ccf(i, j, k, grid) * interior_∂zᶜᶜᶠ(i, j, k, grid, args...)
+    terrain_slope_x_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, args...)
 
 @inline slope_y_times_∂z(i, j, k, grid::TerrainFollowingGrid, args...) =
-    terrain_slope_y_ccf(i, j, k, grid) * interior_∂zᶜᶜᶠ(i, j, k, grid, args...)
+    terrain_slope_y_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, args...)
 
 @inline function terrain_x_gradient(i, j, k, grid, ::SlopeInsideInterpolation, args...)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z, args...)
+    correction = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z, args...)
     return ∂x_at_r - correction
 end
 
 @inline function terrain_y_gradient(i, j, k, grid, ::SlopeInsideInterpolation, args...)
     ∂y_at_r = δyᶜᶠᶜ(i, j, k, grid, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_times_∂z, args...)
+    correction = ℑzEᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_times_∂z, args...)
     return ∂y_at_r - correction
 end
 
 @inline terrain_x_pressure_gradient(i, j, k, grid, d, stencil, ::Nothing) =
     terrain_x_gradient(i, j, k, grid, stencil, d.pressure)
 
-@inline terrain_x_pressure_gradient(i, j, k, grid, d, stencil, pᵣ) =
-    terrain_x_gradient(i, j, k, grid, stencil, perturbation_pressure, d.pressure, pᵣ)
+@inline function terrain_x_pressure_gradient(i, j, k, grid, d, stencil, pᵣ)
+    ρᵣ = reference_density_field(d.reference_state)
+    ∂xʳp′ = δxᶠᶜᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
+    g = reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
+    sR = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑxᶠᵃᵃ, terrain_slope_x_ccf, ∂x_zᶠᶜᶜ, g, d.pressure, pᵣ, d.total_density, ρᵣ)
+    sgρ′ = ∂x_zᶠᶜᶜ(i, j, k, grid) * ℑxᶠᵃᵃ(i, j, k, grid, perturbation_weight, g, d.total_density, ρᵣ)
+    return ∂xʳp′ - sR + sgρ′
+end
 
 ##### Y-direction pressure gradient
 
@@ -706,8 +737,50 @@ end
 @inline terrain_y_pressure_gradient(i, j, k, grid, d, stencil, ::Nothing) =
     terrain_y_gradient(i, j, k, grid, stencil, d.pressure)
 
-@inline terrain_y_pressure_gradient(i, j, k, grid, d, stencil, pᵣ) =
-    terrain_y_gradient(i, j, k, grid, stencil, perturbation_pressure, d.pressure, pᵣ)
+@inline function terrain_y_pressure_gradient(i, j, k, grid, d, stencil, pᵣ)
+    ρᵣ = reference_density_field(d.reference_state)
+    ∂yʳp′ = δyᶜᶠᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
+    g = reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
+    sR = slope_times_hydrostatic_residual(i, j, k, grid, stencil, ℑyᵃᶠᵃ, terrain_slope_y_ccf, ∂y_zᶜᶠᶜ, g, d.pressure, pᵣ, d.total_density, ρᵣ)
+    sgρ′ = ∂y_zᶜᶠᶜ(i, j, k, grid) * ℑyᵃᶠᵃ(i, j, k, grid, perturbation_weight, g, d.total_density, ρᵣ)
+    return ∂yʳp′ - sR + sgρ′
+end
+
+##### ∂p′/∂z in the slope term of the perturbation pressure gradient, split as
+#####
+#####   s ∂p′/∂z = s R − s g ρ′,   R = ∂p′/∂z + g ρ′,
+#####
+##### with R interpolated from z-faces (as ∂p′/∂z + g ℑz ρ′) and the weight −g ρ′
+##### taken at cell centres. Along sloping levels, the horizontal flux of a scalar implies w = s u
+##### at every level, including modes that alternate in z, which the face average ℑz removes. With
+##### the weight at cell centres the slope term is the transpose of that implied vertical motion,
+##### so buoyancy restrains it. The two forms differ by O(Δz²) in smooth fields.
+#####
+##### The residual is smooth and nearly zero in hydrostatic balance; at the lowest and highest
+##### cells it is extrapolated from the interior faces instead of read from the halos.
+#####
+##### `g` is recovered from the discrete hydrostatic balance of the reference state,
+##### ∂z pᵣ + g ℑz ρᵣ = 0, so the weight matches the reference exactly.
+
+@inline perturbation_density(i, j, k, grid, ρ, ρᵣ) = @inbounds ρ[i, j, k] - ρᵣ[i, j, k]
+
+@inline function reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
+    k′ = clamp(k, 2, size(grid, 3))
+    return - ∂zᶜᶜᶠ(i, j, k′, grid, pᵣ) / ℑzᵃᵃᶠ(i, j, k′, grid, ρᵣ)
+end
+
+@inline hydrostatic_residual(i, j, k, grid, g, p, pᵣ, ρ, ρᵣ) =
+    ∂zᶜᶜᶠ(i, j, k, grid, perturbation_pressure, p, pᵣ) + g * ℑzᵃᵃᶠ(i, j, k, grid, perturbation_density, ρ, ρᵣ)
+
+@inline perturbation_weight(i, j, k, grid, g, ρ, ρᵣ) = g * perturbation_density(i, j, k, grid, ρ, ρᵣ)
+
+@inline slope_times_hydrostatic_residual(i, j, k, grid, ::SlopeOutsideInterpolation, ℑh, slope, slopeᶠ, args...) =
+    slopeᶠ(i, j, k, grid) * ℑzEᵃᵃᶜ(i, j, k, grid, ℑh, hydrostatic_residual, args...)
+
+@inline slope_times_hydrostatic_residual(i, j, k, grid, ::SlopeInsideInterpolation, ℑh, slope, slopeᶠ, args...) =
+    ℑzEᵃᵃᶜ(i, j, k, grid, ℑh, slope_times, slope, hydrostatic_residual, args...)
+
+@inline slope_times(i, j, k, grid, slope, f, args...) = slope(i, j, k, grid) * f(i, j, k, grid, args...)
 
 #####
 ##### The stage-entry force remainder over terrain

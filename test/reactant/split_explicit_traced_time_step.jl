@@ -31,7 +31,7 @@ end
 
 # Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
 # slower to compile.
-Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+const compile_options = Reactant.CompileOptions(; raise=true, unroll_threshold=2)
 
 set_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.density, u=1, v=1,
                                  θ=(x, y, z) -> 300 + 0.1 * sin(2π * x / 1e3))
@@ -56,12 +56,12 @@ end
     Δt = 2.1
 
     constant_model = split_explicit_model(nothing)
-    Reactant.@jit raise=true time_step!(constant_model, Δt)
+    Reactant.@jit compile_options=compile_options time_step!(constant_model, Δt)
     Ψᶜ = Oceananigans.fields(constant_model)
 
     @testset "substeps = $substeps" for substeps in (12, nothing)
         traced_model = split_explicit_model(substeps)
-        Reactant.@jit raise=true time_step!(traced_model, Reactant.ConcreteRNumber(Δt))
+        Reactant.@jit compile_options=compile_options time_step!(traced_model, Reactant.ConcreteRNumber(Δt))
 
         @test Reactant.to_number(traced_model.clock.time) ≈ Δt
 
@@ -81,7 +81,7 @@ end
     time_step!(cpu_model, Δt)
 
     reactant_model = split_explicit_model(substeps)
-    Reactant.@jit raise=true time_step!(reactant_model, Δt)
+    Reactant.@jit compile_options=compile_options time_step!(reactant_model, Δt)
 
     Ψᶜ = Oceananigans.fields(cpu_model)
     Ψʳ = Oceananigans.fields(reactant_model)

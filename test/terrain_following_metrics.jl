@@ -8,6 +8,7 @@ using CUDA: @allowscalar
 using Breeze.CompressibleEquations: compute_contravariant_velocity!, sponge_rhs, sponge_term_diag,
                                     sponge_slow_tendency, materialize_sponge
 using Oceananigans
+using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: rnode, xnode, znode, with_halo
 using Oceananigans.Operators: divᶜᶜᶜ, Δzᶜᶜᶜ, Δzᶜᶜᶠ
 using Breeze.TerrainFollowingDiscretization: SLEVEDecay, materialize_terrain_with_halos!
@@ -390,8 +391,9 @@ using Test
                 model.dynamics.pressure[i, 1, k] = pressure_function(x, z)
             end
 
+            # Every level: the lowest and highest ones must not read the vertical halos (#1382)
             maximum_error = 0.0
-            for i in 2:Nx-1, k in 2:Nz-1
+            for i in 2:Nx-1, k in 1:Nz
                 pressure_gradient = x_pressure_gradient(i, 1, k, grid, model.dynamics)
                 maximum_error = max(maximum_error, abs(pressure_gradient - expected_gradient))
             end
@@ -429,7 +431,7 @@ using Test
             end
 
             maximum_error = 0.0
-            for i in 3:Nx-2, k in 3:Nz-2
+            for i in 3:Nx-2, k in 1:Nz
                 pressure_gradient = x_pressure_gradient(i, 1, k, grid, model.dynamics)
                 maximum_error = max(maximum_error, abs(pressure_gradient))
             end
@@ -695,6 +697,7 @@ using Test
 
         # --- Field-arg chain-rule overloads: build a Field at each operand
         # stagger, fill with physical z via set!, assert ≈ 0. ---
+        value(i, j, k, grid, ϕ) = ϕ[i, j, k]
         field_cases = (
             (Oceananigans.Operators.∂xᶠᶜᶜ, Center, Center, Center),
             (Oceananigans.Operators.∂xᶜᶜᶜ, Face,   Center, Center),
@@ -714,6 +717,15 @@ using Test
             set!(ϕ, (x, y, z) -> z)
             v = op(i, j, k, grid, ϕ)
             @test abs(v) < tol
+
+            # The lowest and highest cells, where ∂z would read the zero-gradient halos (#1382)
+            if LZ == Center
+                fill_halo_regions!(ϕ)
+                for k in (1, Nz)
+                    @test abs(op(i, j, k, grid, ϕ)) < tol
+                    @test abs(op(i, j, k, grid, value, ϕ)) < tol
+                end
+            end
         end
     end
 

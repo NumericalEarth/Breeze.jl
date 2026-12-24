@@ -535,7 +535,7 @@ operator:
 ```julia
 @inline function Oceananigans.Operators.∂xᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_ϕ    = ℑxzᶠᵃᶜ(i, j, k, grid, ∂zᶜᶜᶠ, ϕ)
+    ∂z_ϕ    = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, ∂zᶜᶜᶠ, ϕ)
     ∂x_z    = Oceananigans.Operators.∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
@@ -544,7 +544,9 @@ end
 Read: take ``\delta_x \phi`` at the face, interpolate ``\partial_z \phi`` to
 that same face position (the 4-point ``\mathcal{I}_{xz}^{F,C}`` average from
 ``(C, C, F)`` to ``(F, C, C)``), multiply by the grid metric ``\partial_x z`` *at*
-the face, subtract.
+the face, subtract. In the lowest and highest cells `ℑzEᵃᵃᶜ` extrapolates
+from the two nearest interior faces, because ``\partial_z \phi`` on the bottom and
+top faces would read the halos of ``\phi``.
 
 **[`SlopeInsideInterpolation`](@ref)** computes the slope-weighted vertical
 derivative *first*, on the cell-centered/face-centered grid where the slope
@@ -553,7 +555,7 @@ lives, then interpolates the product:
 ```julia
 @inline function terrain_x_gradient(i, j, k, grid, ::SlopeInsideInterpolation, args...)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z, args...)
+    correction = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z, args...)
     return ∂x_at_r - correction
 end
 ```

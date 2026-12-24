@@ -350,12 +350,6 @@ cloud/precipitation fraction framework is handled separately.
                                                     pressure_tendency, constants)
     total_driver = external_driver + bergeron_driver
 
-    # Cloud liquid sees the subgrid supersaturation correlation Γ, when a subgrid model supplies it
-    cloud_excess = cloud_vapor_excess(Γ, vapor_excess)
-    raw_cloud_growth = growth_share(cloud_relaxation, ξˡ, total_driver, total_relaxation,
-                                    cloud_excess, transient_response)
-    raw_rain_growth = growth_share(rain_relaxation, ξˡ, total_driver, total_relaxation,
-                                   vapor_excess, transient_response)
     raw_ice_growth = growth_share(dry_ice_relaxation, ξⁱ, total_driver, total_relaxation,
                                   vapor_excess, transient_response) +
                      (qᵛ⁺ˡ - qᵛ⁺ⁱ) * dry_ice_relaxation / ξⁱ
@@ -363,6 +357,22 @@ cloud/precipitation fraction framework is handled separately.
     # local vapor excesses and against the cloud liquid of that part
     raw_ice_growth = subgrid_ice_growth(distribution, raw_ice_growth, coefficients, external_driver,
                                         rain_relaxation + coating_relaxation, τ)
+    # Dry ice does not grow by deposition above freezing, where it melts; it can still sublimate.
+    # Ice that does not grow takes no vapor, so its share goes to the liquid growths below. Its own
+    # growth is not recomputed with the smaller total, which could turn it into spurious sublimation.
+    # The Bergeron driver is zero here, because qᵛ⁺ⁱ = qᵛ⁺ˡ above freezing.
+    no_deposition = (T > parameters.freezing_temperature) & (raw_ice_growth > 0)
+    raw_ice_growth = ifelse(no_deposition, zero(FT), raw_ice_growth)
+    liquid_relaxation = max(cloud_relaxation + rain_relaxation + coating_relaxation, FT(floors.rate_scale))
+    total_relaxation = ifelse(no_deposition, liquid_relaxation, total_relaxation)
+    transient_response = (1 - exp(-total_relaxation * τ)) / τ
+
+    # Cloud liquid sees the subgrid supersaturation correlation Γ, when a subgrid model supplies it
+    cloud_excess = cloud_vapor_excess(Γ, vapor_excess)
+    raw_cloud_growth = growth_share(cloud_relaxation, ξˡ, total_driver, total_relaxation,
+                                    cloud_excess, transient_response)
+    raw_rain_growth = growth_share(rain_relaxation, ξˡ, total_driver, total_relaxation,
+                                   vapor_excess, transient_response)
     # Liquid-on-ice coating uses `ξˡ` (like cloud) since the surface condenses
     # vapor as liquid; no Bergeron contribution because the surface is already
     # at liquid saturation.

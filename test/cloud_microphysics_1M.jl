@@ -1476,6 +1476,12 @@ end
     compute!(flux)
     ρ_face = @allowscalar ℑzᵃᵃᶠ(1, 1, 1, grid, total_density(model.dynamics))
     @test @allowscalar flux[1, 1] ≈ -ρ_face * (wʳ * qʳ + wˢⁿ * qˢⁿ)
+
+    # Computing the rain also computes the snow that it leaves out of the whole flux
+    rain = compute!(bottom_precipitation_flux(model, :liquid))
+    snow = compute!(bottom_precipitation_flux(model, :ice))
+    @test @allowscalar rain[1, 1] ≈ -ρ_face * wʳ * qʳ
+    @test @allowscalar snow[1, 1] ≈ -ρ_face * wˢⁿ * qˢⁿ
 end
 
 @testset "Mixed-phase non-equilibrium snow field materialization [$(FT)]" for FT in test_float_types()
@@ -2116,7 +2122,7 @@ end
 using Breeze
 using CloudMicrophysics
 using CloudMicrophysics.Parameters: CloudIce, CloudLiquid
-import CloudMicrophysics.BulkMicrophysicsTendencies as BMT
+import CloudMicrophysics.MicrophysicsNonEq as CMNonEq
 import CloudMicrophysics.Parameters as CMP
 import CloudMicrophysics.ThermodynamicsInterface as TDI
 import ClimaParams
@@ -2163,22 +2169,14 @@ end
 
     tps = TDI.TD.Parameters.ThermodynamicsParameters(FT)
     mp = CMP.Microphysics1MParams(FT)
-    reference = BMT.bulk_microphysics_tendencies(
-        BMT.Instantaneous(),
-        BMT.Microphysics1Moment(),
-        mp,
-        tps,
-        ρ,
-        T,
-        zero(FT), # vertical velocity
-        qᵛ + qᶜˡ + qᶜⁱ + qʳ + qˢⁿ,
-        qᶜˡ,
-        qᶜⁱ,
-        qʳ,
-        qˢⁿ,
-    )
+    microphysical_state = (; q_tot=qᵛ + qᶜˡ + qᶜⁱ + qʳ + qˢⁿ, q_lcl=qᶜˡ, q_icl=qᶜⁱ, q_rai=qʳ, q_sno=qˢⁿ)
+    thermodynamic_state = (; ρ, T)
 
-    @test reference.dq_icl_dt == zero(FT)
+    # With no condensate, vapor deposition is the only source of cloud ice
+    reference = CMNonEq.conv_q_vap_to_q_icl(mp.processes.cloud_ice_formation, mp, tps,
+                                            microphysical_state, thermodynamic_state)
+
+    @test reference == zero(FT)
     @test G.ρqᶜⁱ / ρ == zero(FT)
 end
 
