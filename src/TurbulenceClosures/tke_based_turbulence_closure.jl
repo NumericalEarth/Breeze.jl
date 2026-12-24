@@ -57,6 +57,7 @@ In a neutral surface layer, where shear production balances dissipation, the mix
 
 ```jldoctest
 using Breeze
+using Breeze.TurbulenceClosures: neutral_wall_length_coefficient
 
 neutral_wall_length_coefficient(RationalStabilityFunction())
 
@@ -399,8 +400,8 @@ closure_mixing_length(closure::TKEClosureArray) = first(closure).mixing_length
 
 column_stability_field(grid, stability_functions) = nothing
 
-compute_column_stability!(::Nothing, grid, closure, N², model; parameters = :xyz) = nothing
-compute_column_stability!(λ, grid, closure, N², model; parameters = :xyz) =
+compute_column_stability!(::Nothing, grid, closure, N², model; parameters=:xyz) = nothing
+compute_column_stability!(λ, grid, closure, N², model; parameters=:xyz) =
     compute_column_stability!(closure_stability_functions(closure), λ, grid, closure, N², model; parameters)
 
 function return_to_isotropy_time_scaleᶜᶜᶠ end
@@ -556,7 +557,7 @@ end
     fill_mixing_length!(ℓ, ℓˢ, ℓˢᶜ, i, j, grid, closure_ij.mixing_length, closure_ij, e, N²)
 end
 
-compute_mixing_length!(ℓ, ℓˢ, ℓˢᶜ, grid, closure, e, N²; parameters = :xyz) =
+compute_mixing_length!(ℓ, ℓˢ, ℓˢᶜ, grid, closure, e, N²; parameters=:xyz) =
     launch!(grid.architecture, grid, column_kernel_parameters(parameters),
             _compute_mixing_length!, ℓ, ℓˢ, ℓˢᶜ, grid, closure, e, N²)
 
@@ -683,7 +684,7 @@ end
 
 function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
                                                          closure::FlavorOfTKEClosure,
-                                                         model; parameters = :xyz)
+                                                         model; parameters=:xyz)
     # Two regional launches around a halo fill: the subgrid cloud reads the buoyancy derivatives in the halos, and
     # a halo fill acts on the whole field of a multi-region grid, so it cannot be part of a regional launch.
     @apply_regionally launch_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model, parameters)

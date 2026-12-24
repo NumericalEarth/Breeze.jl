@@ -845,12 +845,9 @@ nothing: the closure's exchange of the stage is its own, and the stage recombine
 Fields
 ======
 
-- `stage`, `stages`: ``i`` and the number of stages ``s``.
 - `storage`: what the closure keeps from stage to stage (see [`closure_stage_storage`](@ref)).
 """
-struct SingleStateRecombination{S, I}
-    stage :: I # The acoustic stage index can be traced by Reactant.
-    stages :: Int
+struct SingleStateRecombination{S}
     storage :: S
 end
 
@@ -909,7 +906,7 @@ member_recombination(α, part) = α
 member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple}, part) =
     StageRecombination(r.stage, r.stages, r.state_weights, r.tendency_weights, r.step_start_state, part(r.storage))
 member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple{}}, part) = r
-member_recombination(r::SingleStateRecombination{<:Tuple}, part) = SingleStateRecombination(r.stage, r.stages, part(r.storage))
+member_recombination(r::SingleStateRecombination{<:Tuple}, part) = SingleStateRecombination(part(r.storage))
 member_recombination(r::SingleStateRecombination{<:Tuple{}}, part) = r
 
 solved_after_thermodynamic_variable(closures::Tuple, name) = any(closure -> solved_after_thermodynamic_variable(closure, name), closures)

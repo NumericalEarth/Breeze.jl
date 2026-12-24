@@ -2,7 +2,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.TurbulenceClosures: TKE_NAME, TKEClosureFields, absorb_stratification_coefficient, dissipationᶜᶜᶜ,
-                                 tke_sink_rate, momentum_stability_function, tracer_stability_function, dissipation_stability_function
+                                 tke_sink_rate, momentum_stability_function, tracer_stability_function, dissipation_stability_function,
+                                 neutral_wall_length_coefficient
 using Oceananigans
 using Oceananigans.TimeSteppers: update_state!, time_discretization
 using Oceananigans.TurbulenceClosures: VerticallyImplicitTimeDiscretization, ExplicitTimeDiscretization,

@@ -17,7 +17,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `SmoothClipping{FT}` with the smoothing `width`.
 """
-SmoothClipping(FT::DataType = Oceananigans.defaults.FloatType; width = 1e-2) = SmoothClipping(convert(FT, width))
+SmoothClipping(FT::DataType=Oceananigans.defaults.FloatType; width=1e-2) = SmoothClipping(convert(FT, width))
 
 Adapt.adapt_structure(to, policy::SmoothClipping) = (width = adapt(to, policy.width); SmoothClipping{typeof(width)}(width))
 

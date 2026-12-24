@@ -32,7 +32,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Return a `DoubleGaussianPDF` with the values of E3SM `shoc.F90`, its bounds imposed by `clipping`. Every field is a
 keyword argument.
 """
-DoubleGaussianPDF(FT::DataType = Oceananigans.defaults.FloatType; clipping = SmoothClipping(FT), kw...) =
+DoubleGaussianPDF(FT::DataType=Oceananigans.defaults.FloatType; clipping=SmoothClipping(FT), kw...) =
     component_from_keywords(DoubleGaussianPDF, FT,
                             (ℂᵍ₁ = 0.4, ℂᵍ₂ = 1.2, ℂᵍ₃ = 0.2, ℂᵍ₄ = 0.4,
                              potential_temperature_tolerance = 1e-2, total_water_tolerance = 1e-4,

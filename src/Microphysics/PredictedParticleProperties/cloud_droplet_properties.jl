@@ -430,7 +430,7 @@ julia> using Breeze
 
 julia> using Breeze.Microphysics.PredictedParticleProperties: CondensationTimescaleRelaxation, CloudDroplets
 
-julia> p3 = PredictedParticlePropertiesMicrophysics(; cloud = CloudDroplets(; condensation_timescale = 5),
+julia> p3 = PredictedParticlePropertiesMicrophysics(; cloud=CloudDroplets(; condensation_timescale=5),
                                                       cloud_relaxation = CondensationTimescaleRelaxation());
 
 julia> p3.cloud_relaxation
