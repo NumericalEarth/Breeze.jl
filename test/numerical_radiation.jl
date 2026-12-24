@@ -62,6 +62,27 @@ end
 
 previous_float_type = Oceananigans.defaults.FloatType
 
+@testset "Per-g-point vector views of the ecCKD kernels" begin
+    # Fluxes of 3 g points on 2 columns, with interfaces stored below the 2 extension layers
+    # above the grid top: a column of N = 5 layers has 6 interfaces, of which 4 are stored
+    data = zeros(3, 2, 4)
+    flux = NumericalRadiationExt.GPointFluxColumn(data, 2, 1, 5)
+    @test size(flux) == (6,)
+    @test length(flux) == 6
+    @test all(iszero, flux)
+    for k in 1:6
+        flux[k] = 10k
+    end
+    # Interfaces above the grid top are not stored; interface k > 2 is entry k - 2
+    @test data[2, 1, :] == [30, 40, 50, 60]
+    @test iszero(data[1, :, :]) && iszero(data[3, :, :]) && iszero(data[2, 2, :])
+
+    values = [1.5, 2.5, 3.5]
+    entry = NumericalRadiationExt.GPointEntry(values, 2)
+    @test size(entry) == (1,)
+    @test collect(entry) == [2.5]
+end
+
 @testset "ecCKD RadiativeTransferModel" begin
 
     @testset "Constructor argument errors" begin
