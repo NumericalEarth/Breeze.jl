@@ -504,7 +504,7 @@ end
 
 # The third moment and the assumed PDF of a column, from the moments it holds
 @inline function subgrid_distribution_pdf_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p,
-                                                  thermodynamics)
+                                                  thermodynamics, statistics = Val(true))
     w = velocities.w
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
@@ -528,28 +528,56 @@ end
             mᶜ = map((yᵘ, yˡ) -> linearly_interpolate(zᵘ, zˡ, yᵘ, yˡ, zᶜ), mᵘ, mˡ)
             mᶜ = (cl.w′³[i, j, k], mᶜ...)
             thermodynamicsᵏ = level_thermodynamics(thermodynamics, i, j, k)
-            (C, qˡ, qˡ′², w′qˡ′, w′θᵛ′), components =
-                assumed_pdf_and_components(d.assumed_pdf, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
-                                           p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ, mᶜ)
-            store_distribution_components!(cl, i, j, k, components)
-            cl.aᶜ[i, j, k] = C
-            ℓᶜ = (closure_fields.ℓᵐ[i, j, k] + closure_fields.ℓᵐ[i, j, k+1]) / 2
-            uᶜ = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
-            cl.ωᵐ[i, j, k] = ifelse(ℓᶜ > 0, uᶜ / (d.ℂᵐ * ifelse(ℓᶜ > 0, ℓᶜ, one(FT))), zero(FT))
-            cl.qˡ[i, j, k] = qˡ
-            cl.qˡ′²[i, j, k] = qˡ′²
-            cl.w′qˡ′[i, j, k] = w′qˡ′
-            cl.w′θᵛ′[i, j, k] = w′θᵛ′
+            store_assumed_pdf!(statistics, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
+                               p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ)
         end
     end
 
     return nothing
 end
 
+# The assumed PDF of a cell with every statistic of its components
+@inline function store_assumed_pdf!(::Val{true}, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamics, zᵘ, zˡ, zᶜ,
+                                    p, θ, w, qᵗ, w′², moments)
+    FT = grid_float_type(grid)
+    (aᶜ, qˡ, qˡ′², w′qˡ′, w′θᵛ′), components =
+        assumed_pdf_and_components(d.assumed_pdf, thermodynamics, zᵘ, zˡ, zᶜ, p, θ, w, qᵗ, w′², moments, moments)
+    store_distribution_components!(cl, i, j, k, components)
+    @inbounds begin
+        cl.aᶜ[i, j, k] = aᶜ
+        ℓᶜ = (closure_fields.ℓᵐ[i, j, k] + closure_fields.ℓᵐ[i, j, k+1]) / 2
+        uᶜ = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
+        cl.ωᵐ[i, j, k] = ifelse(ℓᶜ > 0, uᶜ / (d.ℂᵐ * ifelse(ℓᶜ > 0, ℓᶜ, one(FT))), zero(FT))
+        cl.qˡ[i, j, k] = qˡ
+        cl.qˡ′²[i, j, k] = qˡ′²
+        cl.w′qˡ′[i, j, k] = w′qˡ′
+        cl.w′θᵛ′[i, j, k] = w′θᵛ′
+    end
+    return nothing
+end
+
+# The cloud and the potential liquid of the components alone, for an evaluation that a later one of the same evaluation
+# of the closure fields replaces (`distribution_evaluated_again`)
+@inline function store_assumed_pdf!(::Val{false}, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamics, zᵘ, zˡ, zᶜ,
+                                    p, θ, w, qᵗ, w′², moments)
+    aᶜ, qˡ, c = assumed_pdf_potential_liquid(d.assumed_pdf, thermodynamics, zᵘ, zˡ, zᶜ, p, θ, w, qᵗ, w′², moments, moments)
+    @inbounds begin
+        cl.aᶜ[i, j, k] = aᶜ
+        cl.qˡ[i, j, k] = qˡ
+        cl.s₁[i, j, k] = c.s₁
+        cl.s₂[i, j, k] = c.s₂
+        cl.σₛ₁[i, j, k] = c.σₛ₁
+        cl.σₛ₂[i, j, k] = c.σₛ₂
+        cl.qᵗ₁[i, j, k] = c.qᵗ₁
+        cl.qᵗ₂[i, j, k] = c.qᵗ₂
+    end
+    return nothing
+end
+
 @inline distribution_moments_column!(::Val{false}, args...) = nothing
 @inline distribution_moments_column!(::Val{true}, args...) = subgrid_distribution_moments_column!(args...)
 
-@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, velocities, s, moments)
+@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, velocities, s, moments, statistics)
     i, j = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     d = closure_ij.subgrid_distribution
@@ -558,7 +586,7 @@ end
     distribution_moments_column!(moments, fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields, water.θ,
                                  water.qᵗ, e, velocities, water.thermodynamics)
     subgrid_distribution_pdf_column!(fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields, water.θ, water.qᵗ,
-                                     e, velocities, s.p, water.thermodynamics)
+                                     e, velocities, s.p, water.thermodynamics, statistics)
 end
 
 """
@@ -567,14 +595,17 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Evaluate the subgrid distribution of every column: its moments, unless `moments = false`, and then its third moment
 and assumed PDF. With `moments = false` the moments are those the fields hold, which a caller may keep only where
 it knows that an earlier evaluation within the same evaluation of the closure fields computed them from the same
-inputs (see [`distribution_moments_current`](@ref)).
+inputs (see [`distribution_moments_current`](@ref)). With `statistics = false` it stores only the cloud fraction, the
+condensate and the potential liquid of the components, not the vapor excess of the components and the moments of the
+condensate outside the distribution: for an evaluation that a later one replaces before anything reads those (see
+[`distribution_evaluated_again`](@ref)).
 """
-function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model; moments=true)
+function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model; moments=true, statistics=true)
     grid = model.grid
     e = SpecificValue(model.tracers[TKE_NAME], nothing) # within `update_state!` the tracer holds its specific value
     launch!(grid.architecture, grid, :xy, _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities,
-            applied_flux_state(model), Val(moments))
-    compute_outside_condensate_moments!(fields, closure_fields, model)
+            applied_flux_state(model), Val(moments), Val(statistics))
+    statistics && compute_outside_condensate_moments!(fields, closure_fields, model)
     return nothing
 end
 
@@ -591,6 +622,15 @@ read the third moment. `false` by default; a distribution whose third-moment pas
 return `true`.
 """
 distribution_moments_current(distribution) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether `distribute_applied_fluxes!` of the `stratification` of the latent correction and the `energetics` evaluates the distribution again,
+after the static stability, from the potential liquid of the components alone: the evaluations before it then skip the
+other statistics (`statistics = false` of [`compute_subgrid_distribution!`](@ref)). `false` by default.
+"""
+distribution_evaluated_again(stratification, energetics) = false
 
 compute_outside_condensate_moments!(fields, closure_fields, model) = nothing
 
@@ -662,13 +702,14 @@ compute_subgrid_cloud_buoyancy_derivatives!(fields, distribution, model) = compu
 compute_subgrid_cloud_budget_fluxes!(fields, distribution, closure_fields, closure, model, tracers) = nothing
 
 function compute_subgrid_cloud!(fields::SubgridCloudFields, closure_fields, closure, model, tracers, parameters)
+    stratification = latent_stratification(closure_static_stability(closure))
     compute_subgrid_cloud_buoyancy_derivatives!(fields, subgrid_distribution(closure), model)
     compute_subgrid_cloud_budget_fluxes!(fields, subgrid_distribution(closure), closure_fields, closure, model, tracers)
     compute_subgrid_distribution!(fields, closure_fields, closure, model;
-                                  moments = !distribution_moments_current(subgrid_distribution(closure)))
+                                  moments = !distribution_moments_current(subgrid_distribution(closure)),
+                                  statistics = !distribution_evaluated_again(stratification, fields.energetics))
     solve_static_stability!(closure.static_stability, fields.energetics, fields, closure_fields, closure, model, tracers, parameters)
-    distribute_applied_fluxes!(latent_stratification(closure_static_stability(closure)), fields.energetics, fields, closure_fields,
-                               closure, model, tracers, parameters)
+    distribute_applied_fluxes!(stratification, fields.energetics, fields, closure_fields, closure, model, tracers, parameters)
     return nothing
 end
 

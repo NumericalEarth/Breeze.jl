@@ -278,6 +278,17 @@ end
     return statistics, (component_vapor_excess(thermodynamics, p, c)..., e.s₁, e.s₂, e.σₛ₁, e.σₛ₂, e.qᵗ₁, e.qᵗ₂)
 end
 
+# The cloud fraction and condensate of `assumed_pdf` and the potential liquid of its components
+@inline function assumed_pdf_potential_liquid(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
+                                              moments_below, moments_above)
+    c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
+    e = component_potential_liquid(thermodynamics, p, c)
+    qˡ₁ = bounded_condensate(e.qᶜ₁, e.qᵗ₁)
+    qˡ₂ = bounded_condensate(e.qᶜ₂, e.qᵗ₂)
+    aᶜ, qˡ, _ = mixture_cloud(c.a, e.aᶜ₁, e.aᶜ₂, qˡ₁, qˡ₂, e.s₁, e.s₂, e.σₛ₁, e.σₛ₂)
+    return aᶜ, qˡ, e
+end
+
 @inline function component_excess_correlation(qᵗ′², θˡⁱ′², σθ, σq, r, aˡ, aⁱ, σ, σⁱ)
     covariance = qᵗ′² - (aˡ + aⁱ) * r * σθ * σq + aˡ * aⁱ * θˡⁱ′²
     spread = σ * σⁱ
