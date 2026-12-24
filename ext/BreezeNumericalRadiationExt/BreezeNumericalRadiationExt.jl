@@ -30,7 +30,7 @@ using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           read_reference_ecckd_gas_optics, read_ecckd_tabulated_gas_optics,
-                          reference_ecckd_definition_paths, ecrad_data_file,
+                          reference_ecckd_definition_paths, ecrad_data_file, merge_well_mixed_gases,
                           read_cloud_scattering_table, read_ecckd_spectral_mapping,
                           ColumnAtmosphere, PhysicalConstants,
                           GasOpticsStencil, gas_optics_stencil, source_table_bracket, hydrostatic_air_moles,

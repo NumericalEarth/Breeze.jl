@@ -494,8 +494,8 @@ previous_float_type = Oceananigans.defaults.FloatType
         options = ((; column_batches = 3), (;), (; g_point_batch = 8),
                    (; g_point_batch = 8, store_layer_coefficients = true),
                    (; g_point_batch = 5, store_layer_coefficients = true, column_batches = 3))
-        function solve(solver)
-            radiation = RadiativeTransferModel(grid, EcCKDOptics(clouds = CloudScatteringTables()), constants;
+        function solve(solver; optics...)
+            radiation = RadiativeTransferModel(grid, EcCKDOptics(; clouds = CloudScatteringTables(), optics...), constants;
                                                surface_temperature = 300, surface_albedo = 0.1,
                                                solar_position = FixedCosineZenith(0.5), solver...)
             reference_state = ReferenceState(grid, constants; base_pressure = 101325, potential_temperature = 300)
@@ -528,6 +528,14 @@ previous_float_type = Oceananigans.defaults.FloatType
             @test solved.sw_dn ≈ whole.sw_dn rtol = 1e-12
         end
         @test stored_in_batches.rows == 2
+
+        # Merging the tables of the well-mixed gases leaves fewer tables and the same optical depths
+        merged = solve((;); merge_well_mixed_gases = true)
+        @test NumericalRadiation.gas_names(merged.radiation.longwave_solver.gas_model) == (:dry_air, :O₃)
+        @test merged.lw_up ≈ whole.lw_up rtol = 1e-10
+        @test merged.lw_dn ≈ whole.lw_dn rtol = 1e-10
+        @test merged.sw_up ≈ whole.sw_up rtol = 1e-10
+        @test merged.sw_dn ≈ whole.sw_dn rtol = 1e-10
 
         # A model on the workspace of another solves the same fluxes with its own zenith cosines only
         shared = whole.radiation.atmospheric_state   # not `workspace`, which `solve` assigns

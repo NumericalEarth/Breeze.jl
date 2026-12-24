@@ -50,6 +50,14 @@ const ECCKD_GAS_NAMES = (:dry_air, :H₂O, :O₃, :CO₂, :CH₄, :N₂O, :CFC�
 # value is better than silently ignoring it.
 const UNSUPPORTED_BACKGROUND_GASES = (:CO, :NO₂, :CFC₂₂, :CCl₄, :CF₄, :HFC₁₂₅, :HFC₁₃₄ₐ, :HFC₁₄₃ₐ, :HFC₂₃, :HFC₃₂)
 
+# Mole fractions of the well-mixed gases relative to dry air
+well_mixed_mole_fractions(FT, background::BackgroundAtmosphere) =
+    (CO₂ = convert(FT, background.CO₂),
+     CH₄ = convert(FT, background.CH₄),
+     N₂O = convert(FT, background.N₂O),
+     CFC₁₁ = convert(FT, background.CFC₁₁),
+     CFC₁₂ = convert(FT, background.CFC₁₂))
+
 function validate_background_gases(background::BackgroundAtmosphere)
     for name in UNSUPPORTED_BACKGROUND_GASES
         value = getproperty(background, name)
@@ -227,6 +235,8 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
     # Gas optics tables, then the extension sampled on the host (it needs the background's O₃
     # as a profile, before materialization turns it into a field on the grid)
     host_gas_model = load_gas_optics_model(FT, optics.gas_model, optics.lookup_search)
+    mole_fractions = well_mixed_mole_fractions(FT, background_atmosphere)
+    optics.merge_well_mixed_gases && (host_gas_model = merge_well_mixed_gases(host_gas_model, mole_fractions))
     extension = materialize_overlying_atmosphere(overlying_atmosphere, grid, background_atmosphere)
     warn_source_table_range(host_gas_model, extension)
     gas_model = adapt(array_type(arch){FT}, host_gas_model)
@@ -257,12 +267,6 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
 
     surface_radiation = SurfaceRadiation(surface_temperature, surface_emissivity,
                                          direct_surface_albedo, diffuse_surface_albedo)
-
-    mole_fractions = (CO₂ = convert(FT, background_atmosphere.CO₂),
-                      CH₄ = convert(FT, background_atmosphere.CH₄),
-                      N₂O = convert(FT, background_atmosphere.N₂O),
-                      CFC₁₁ = convert(FT, background_atmosphere.CFC₁₁),
-                      CFC₁₂ = convert(FT, background_atmosphere.CFC₁₂))
 
     longwave = EcCKDLongwave(gas_model, longwave_cloud, gas_model.longwave_weights, mole_fractions)
     shortwave = EcCKDShortwave(gas_model, shortwave_cloud, gas_model.shortwave_weights, solar_constant)

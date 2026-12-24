@@ -290,6 +290,9 @@ Fields:
   Planck-source tables of a gas model read from files, or `nothing` for NumericalRadiation's default.
   `NumericalRadiation.FixedBinarySearch()` has no data-dependent loop exit, which Reactant's
   while-loop raising needs to differentiate through the gas optics
+- `merge_well_mixed_gases`: whether the tables of the well-mixed gases (CO₂, CH₄, N₂O, CFC₁₁, CFC₁₂) are added
+  once, at the background mole fractions, into the table of the dry air. Each layer then reads fewer tables per
+  g point; the optical depths agree to rounding
 
 ```jldoctest
 julia> using Breeze
@@ -309,6 +312,7 @@ struct EcCKDOptics{M, C, S} <: AbstractOptics
     gas_model :: M
     clouds :: C
     lookup_search :: S
+    merge_well_mixed_gases :: Bool
 end
 
 """
@@ -317,10 +321,10 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Construct [`EcCKDOptics`](@ref) with the reference `gas_model` (default `:climate_32x32`) and,
 for all-sky radiation, [`CloudScatteringTables`](@ref) as `clouds` (default `nothing`: clear sky).
 `lookup_search` (default `nothing`: NumericalRadiation's default) selects how the gas optics tables
-are bracketed.
+are bracketed. `merge_well_mixed_gases` (default `false`) adds the tables of the well-mixed gases into one.
 """
-EcCKDOptics(gas_model = :climate_32x32; clouds = nothing, lookup_search = nothing) =
-    EcCKDOptics(gas_model, clouds, lookup_search)
+EcCKDOptics(gas_model = :climate_32x32; clouds = nothing, lookup_search = nothing, merge_well_mixed_gases = false) =
+    EcCKDOptics(gas_model, clouds, lookup_search, merge_well_mixed_gases)
 
 # Selectors and paths are shown as literals; a preloaded gas optics model by its summary
 optics_selector_string(x::Union{Symbol, AbstractString, NamedTuple}) = repr(x)
@@ -329,6 +333,7 @@ optics_selector_string(x) = summary(x)
 function Base.show(io::IO, optics::EcCKDOptics)
     print(io, "EcCKDOptics", "\n",
           "├── gas_model: ", optics_selector_string(optics.gas_model), "\n")
+    optics.merge_well_mixed_gases && print(io, "├── merge_well_mixed_gases: true\n")
     if isnothing(optics.lookup_search)
         print(io, "└── clouds: ", optics.clouds)
     else
