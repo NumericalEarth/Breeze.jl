@@ -551,6 +551,7 @@ end
         budget.stage_b_qⁱ[i, j, k] = cl.b_qⁱ[i, j, k]
         budget.stage_surface[i, j, k] = stage_state
         budget.shortfall[i, j, k] = shortfall
+        budget.combination[i, j, k] = cl.stage_combination[i, j, k]
     end
     return nothing
 end
@@ -581,13 +582,14 @@ end
         ρe[i, j, k] = ρe⁺′
         store_stage_energy_budget!(budget, cl, i, j, k, Pᵖ + Dᵘ, Bᵖ, cl.P[i, j, k] + max(B, zero(B)), stage_state, shortfall)
         # The shortfall is an energy per volume; the potential temperature density is per ρᵈ
-        cl.after_solves_ρθ[i, j, k] = - shortfall * (s.ρᵈ[i, j, k] / ρᵢ) / cl.ĉᵖΠ[i, j, k] * active
+        # It waits in `stage_combination`, which is used up here: ρθ is read above and below by this kernel
+        cl.stage_combination[i, j, k] = - shortfall * (s.ρᵈ[i, j, k] / ρᵢ) / cl.ĉᵖΠ[i, j, k] * active
     end
 end
 
 @kernel function _apply_after_solves_heating!(ρθ, cl)
     i, j, k = @index(Global, NTuple)
-    @inbounds ρθ[i, j, k] += cl.after_solves_ρθ[i, j, k]
+    @inbounds ρθ[i, j, k] += cl.stage_combination[i, j, k]
 end
 
 # The vertical transport of the distributed water qʷ = qᵛ + qᶜˡ by a stratification that transports it itself, in

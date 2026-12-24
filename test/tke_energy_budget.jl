@@ -164,7 +164,7 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
                       budget_column(fields.ρqᶜˡ) .+ budget_column(fields.ρqʳ) .+ budget_column(fields.ρqʷⁱ),
                       budget_column(fields.ρqⁱ))
     after = ρφ(merge(Oceananigans.prognostic_fields(model), (; ρθ = model.formulation.potential_temperature_density)))
-    after[:, 1] .-= budget_column(cl.after_solves_ρθ) # the solves' change, without what θˡⁱ receives after them
+    after[:, 1] .-= budget_column(cl.stage_combination) # the solves' change, without what θˡⁱ receives after them
     before = ρφ(pre)
     Δhᵈ = -sum(Δzᶜ .* sum(Z .* (after .- before), dims=2))
     Δhᵈ_rounding = eps(eltype(Z)) * sum(Δzᶜ .* sum(abs.(Z .* after) .+ abs.(Z .* before), dims=2))
@@ -174,7 +174,7 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
     converted = Δt * sum(ρ .* Δzᶜ .* (budget_column(budget.Pᵖ) .+ budget_column(budget.Bᵖ) .+ budget_column(budget.stage_surface)))
     dissipated = Δt * sum(ρ .* Δzᶜ .* budget_column(budget.ε))
     shortfall = sum(Δzᶜ .* budget_column(budget.shortfall)) # paid by the internal energy instead of the TKE
-    combination = sum(Δzᶜ .* budget_column(cl.stage_combination)) # the kinetic energy the stage combination removed
+    combination = sum(Δzᶜ .* budget_column(budget.combination)) # the kinetic energy the stage combination removed
     solved = Δt * sum(ρ .* Δzᶜ .* (budget_column(budget.Pᵖ) .+ budget_column(budget.Bᵖ)))
     given_rate = sum(ρ .* Δzᶜ .* budget_column(budget.given))
     stage_state_rate = sum(ρ .* Δzᶜ .* budget_column(budget.stage_surface))
