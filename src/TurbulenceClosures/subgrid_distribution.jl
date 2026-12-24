@@ -246,6 +246,7 @@ Adapt.adapt_structure(to, s::SpecificValue) = SpecificValue(adapt(to, s.field), 
 @inline Base.getindex(s::SpecificValue, i, j, k) = @inbounds s.field[i, j, k] / s.density[i, j, k]
 @inline Base.getindex(s::SpecificValue{<:Any, Nothing}, i, j, k) = @inbounds s.field[i, j, k]
 
+# The kernels here form the structs below themselves, from the densities that they hold already
 struct XFaceVelocity{F, R, G}
     momentum :: F
     density :: R
@@ -258,8 +259,6 @@ struct YFaceVelocity{F, R, G}
     grid :: G
 end
 
-Adapt.adapt_structure(to, u::XFaceVelocity) = XFaceVelocity(adapt(to, u.momentum), adapt(to, u.density), adapt(to, u.grid))
-Adapt.adapt_structure(to, v::YFaceVelocity) = YFaceVelocity(adapt(to, v.momentum), adapt(to, v.density), adapt(to, v.grid))
 @inline Base.getindex(u::XFaceVelocity, i, j, k) = @inbounds u.momentum[i, j, k] / ℑxᶠᵃᵃ(i, j, k, u.grid, u.density)
 @inline Base.getindex(v::YFaceVelocity, i, j, k) = @inbounds v.momentum[i, j, k] / ℑyᵃᶠᵃ(i, j, k, v.grid, v.density)
 
@@ -268,9 +267,6 @@ struct SpecificTotalWater{V, L, R}
     cloud_liquid :: L
     density :: R
 end
-
-Adapt.adapt_structure(to, q::SpecificTotalWater) =
-    SpecificTotalWater(adapt(to, q.vapor), adapt(to, q.cloud_liquid), adapt(to, q.density))
 
 @inline Base.getindex(q::SpecificTotalWater, i, j, k) =
     @inbounds (q.vapor[i, j, k] + q.cloud_liquid[i, j, k]) / q.density[i, j, k]
@@ -302,6 +298,7 @@ struct DistributedWaterPotentialTemperature{Θ, D, R, V, L, P, G, M, F, C, X, S}
     standard_pressure :: S
 end
 
+# Closures that launch over the distributed water themselves pass this one to their kernels
 Adapt.adapt_structure(to, θ::DistributedWaterPotentialTemperature) =
     DistributedWaterPotentialTemperature(adapt(to, θ.ρθ), adapt(to, θ.continuity_density), adapt(to, θ.density),
                                          adapt(to, θ.moisture_density),
@@ -334,10 +331,6 @@ struct HeldCondensate{R, V, L, G, M, F}
     microphysics :: M
     microphysical_fields :: F
 end
-
-Adapt.adapt_structure(to, h::HeldCondensate) =
-    HeldCondensate(adapt(to, h.density), adapt(to, h.moisture_density), adapt(to, h.cloud_liquid), adapt(to, h.grid),
-                   adapt(to, h.microphysics), adapt(to, h.microphysical_fields))
 
 @inline function Base.getindex(h::HeldCondensate, i, j, k)
     @inbounds begin

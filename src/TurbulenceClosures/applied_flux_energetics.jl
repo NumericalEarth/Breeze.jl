@@ -343,8 +343,10 @@ end
 # so that the energy closes. The sink is the solved conversion's, so the solve itself keeps only the dissipation rate.
 # A stratification that transports the distributed water itself has done so before (`closure_before_implicit_solve!`),
 # so the buoyancy conversion is that of the fluxes it applied: their work enters with the solved conversions.
-@kernel function _give_solved_conversions!(ρe, Lᵉ, cl, grid, closure, s, Kᶜ, Kᵘ, u, v)
+@kernel function _give_solved_conversions!(ρe, Lᵉ, cl, grid, closure, s, Kᶜ, Kᵘ, ρu, ρv)
     i, j, k = @index(Global, NTuple)
+    u = XFaceVelocity(ρu, s.ρᵈ, grid)
+    v = YFaceVelocity(ρv, s.ρᵈ, grid)
     closure_ij = getclosure(i, j, closure)
     θʷ, qʷ, _ = distributed_water(s, grid)
     Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
@@ -379,10 +381,8 @@ function give_solved_conversions!(closure_fields, closure, model)
     cl = closure_fields.subgrid_cloud.cloud
     s = applied_flux_state(model)
     fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
-    u = XFaceVelocity(model.momentum.ρu, s.ρᵈ, grid)
-    v = YFaceVelocity(model.momentum.ρv, s.ρᵈ, grid)
     launch!(grid.architecture, grid, :xyz, _give_solved_conversions!, model.tracers[TKE_NAME], closure_fields.Lᵉ, cl, grid,
-            closure, s, closure_fields.Kᶜ, closure_fields.Kᵘ, u, v)
+            closure, s, closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv)
     return nothing
 end
 
@@ -662,8 +662,10 @@ end
     return nothing
 end
 
-@kernel function _correct_tke_to_solved_conversions!(ρe, cl, budget, grid, closure, s, Kᶜ, Kᵘ, u, v, Lᵉ, Δt, X, injected, solved_first)
+@kernel function _correct_tke_to_solved_conversions!(ρe, cl, budget, grid, closure, s, Kᶜ, Kᵘ, ρu, ρv, Lᵉ, Δt, X, injected, solved_first)
     i, j, k = @index(Global, NTuple)
+    u = XFaceVelocity(ρu, s.ρᵈ, grid)
+    v = YFaceVelocity(ρv, s.ρᵈ, grid)
     Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
     Wᵗ = distributed_water_transport_work(latent_stratification(getclosure(i, j, closure).static_stability), cl, i, j, k)
     @inbounds begin
@@ -738,11 +740,9 @@ function AtmosphereModels.closure_after_implicit_solves!(closure_fields::TKEClos
     s = applied_flux_state(model)
     ρ = s.ρ
     fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
-    u = XFaceVelocity(model.momentum.ρu, s.ρᵈ, grid)
-    v = YFaceVelocity(model.momentum.ρv, s.ρᵈ, grid)
     launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl,
             closure_fields.subgrid_cloud.budget, grid, closure, s,
-            closure_fields.Kᶜ, closure_fields.Kᵘ, u, v, closure_fields.Lᵉ, Δt,
+            closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv, closure_fields.Lᵉ, Δt,
             recombined_stage_exchange(AtmosphereModels.closure_stage_storage(model.timestepper)),
             solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model),
             tke_solved_first(closure_fields.subgrid_cloud, closure, model))
