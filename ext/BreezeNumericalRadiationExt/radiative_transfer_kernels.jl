@@ -17,10 +17,9 @@ column interface `k` is grid face `N + 2 - k`, `sign` converts between Numerical
 convention and Breeze's positive-upward one, and the `Nₑ` interfaces above the grid top (whose
 fluxes only the solvers' sweeps need, and which they never read back) are not stored.
 """
-struct FaceFluxColumn{FT, D} <: AbstractVector{FT}
+struct FaceFluxColumn{FT, D, C} <: AbstractVector{FT}
     data :: D
-    i :: Int
-    j :: Int
+    column :: C
     extension_layers :: Int
     layers :: Int
     sign :: FT
@@ -30,14 +29,14 @@ Base.size(flux::FaceFluxColumn) = (flux.layers + 1,)
 
 @inline grid_face(flux::FaceFluxColumn, k) = clamp(flux.layers + 2 - k, 1, flux.layers + 1 - flux.extension_layers)
 
-@inline Base.getindex(flux::FaceFluxColumn, k::Int) = @inbounds flux.sign * flux.data[flux.i, flux.j, grid_face(flux, k)]
+@inline Base.getindex(flux::FaceFluxColumn, k::Int) = @inbounds flux.sign * flux.data[flux.column, grid_face(flux, k)]
 
 # Above the grid top the write leaves the grid's top face as it is
 @inline function Base.setindex!(flux::FaceFluxColumn, value, k::Int)
     kᶠ = grid_face(flux, k)
     @inbounds begin
-        stored = flux.data[flux.i, flux.j, kᶠ]
-        flux.data[flux.i, flux.j, kᶠ] = ifelse(k > flux.extension_layers, flux.sign * value, stored)
+        stored = flux.data[flux.column, kᶠ]
+        flux.data[flux.column, kᶠ] = ifelse(k > flux.extension_layers, flux.sign * value, stored)
     end
     return value
 end
@@ -56,6 +55,8 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
     longwave = rtm.longwave_solver
     shortwave = rtm.shortwave_solver
     surface = rtm.surface_radiation
+
+    isnothing(rtm.atmospheric_state.g_point_batch) || return solve_g_point_batches!(rtm, state, batch_size)
 
     launch!(architecture(grid), grid, batch_size, _column_radiative_fluxes!,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
@@ -88,8 +89,8 @@ end
                                          workspace, gas_model, longwave_cloud, mole_fractions,
                                          liquid_radius, ice_radius, T₀, ε)
     FT = eltype(workspace)
-    ℐ_lw_up = FaceFluxColumn(upwelling_longwave, i, j, Nₑ, N, one(FT))
-    ℐ_lw_dn = FaceFluxColumn(downwelling_longwave, i, j, Nₑ, N, -one(FT))
+    ℐ_lw_up = FaceFluxColumn(upwelling_longwave, CartesianIndex(i, j), Nₑ, N, one(FT))
+    ℐ_lw_dn = FaceFluxColumn(downwelling_longwave, CartesianIndex(i, j), Nₑ, N, -one(FT))
     longwave = LayerOptics(Longwave(), gas_model, workspace, mole_fractions, longwave_cloud, liquid_radius, ice_radius, c)
     surface_emission = TabulatedSurfaceEmission(gas_model, T₀; emissivity = ε)
     transmittance, source_up = longwave_scratch(c, workspace)
@@ -129,8 +130,8 @@ end
                             liquid_radius, ice_radius, T₀, ε)
 
     # Shortwave: the horizontal irradiance at the top of the atmosphere is `S₀ μ₀`, zero at night
-    ℐ_sw_up = FaceFluxColumn(upwelling_shortwave, i, j, Nₑ, N, one(FT))
-    ℐ_sw_dn = FaceFluxColumn(downwelling_shortwave, i, j, Nₑ, N, -one(FT))
+    ℐ_sw_up = FaceFluxColumn(upwelling_shortwave, CartesianIndex(i, j), Nₑ, N, one(FT))
+    ℐ_sw_dn = FaceFluxColumn(downwelling_shortwave, CartesianIndex(i, j), Nₑ, N, -one(FT))
     shortwave = LayerOptics(Shortwave(), gas_model, workspace, mole_fractions, shortwave_cloud, liquid_radius, ice_radius, c)
 
     streaming_shortwave_fluxes!(ℐ_sw_up, ℐ_sw_dn,

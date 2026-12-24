@@ -38,7 +38,9 @@ using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           longwave_source, TabulatedSurfaceEmission,
                           SpectralCloudOptics, effective_radius_bracket,
                           add_cloud_scattering_layer, cloud_absorption_optical_depth,
-                          streaming_longwave_fluxes!, ShortwaveColumnScratch, streaming_shortwave_fluxes!
+                          streaming_longwave_fluxes!, ShortwaveColumnScratch, streaming_shortwave_fluxes!,
+                          no_scattering_longwave_sources, no_scattering_longwave_sweeps!,
+                          shortwave_zenith_cosine, shortwave_layer_coefficients, shortwave_adding_sweeps!
 
 using Oceananigans.Architectures: architecture, on_architecture, array_type
 using Oceananigans.Fields: ZFaceField, CenterField, AbstractField
@@ -58,6 +60,8 @@ include("ecckd_radiative_transfer_model.jl")
 include("column_state.jl")
 include("layer_optics.jl")
 include("radiative_transfer_kernels.jl")
+include("g_point_batches.jl")
+include("layer_coefficients.jl")
 include("column_atmosphere.jl")
 
 end # module

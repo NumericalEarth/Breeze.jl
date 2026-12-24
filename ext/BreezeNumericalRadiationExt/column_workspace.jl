@@ -36,11 +36,14 @@ Fields:
 - `cos_zenith`: Cosine of the solar zenith angle of every column of the grid, `(Nx, Ny)`
 - `extension`: The materialized [`OverlyingAtmosphereColumn`](@ref) above the grid top, or `nothing`
 - `rows`: The number of grid rows in a batch
+- `g_point_fluxes`: Upward and downward fluxes of every g point of a group on the grid's faces, `(Nx, rows, G, Nz + 1)`
+  each, or `nothing` if every column streams its g points one after another
+- `g_point_batch`: The number `G` of g points solved together, or `nothing`. The solver scratch then has a dimension of `G` g points before its layers
 
 Layer and interface arrays carry separate types: Reactant's kernel arrays encode their
 dimensions in the type, and interfaces have one more vertical entry.
 """
-struct ColumnWorkspace{FT, AF, FF, S, W, P, V, X}
+struct ColumnWorkspace{FT, AF, FF, AS, FS, S, W, P, V, X, G, B}
     stencil :: S
     dry_air :: AF
     water_vapor :: AF
@@ -48,17 +51,19 @@ struct ColumnWorkspace{FT, AF, FF, S, W, P, V, X}
     liquid_water_path :: W
     ice_water_path :: W
     interface_temperatures :: FF
-    reflectance :: AF
-    transmittance :: AF
-    direct_reflectance :: AF
-    direct_diffuse_transmittance :: AF
-    direct_flux :: AF
-    stack_albedo :: FF
-    source :: FF
+    reflectance :: AS
+    transmittance :: AS
+    direct_reflectance :: AS
+    direct_diffuse_transmittance :: AS
+    direct_flux :: AS
+    stack_albedo :: FS
+    source :: FS
     extension_pressure :: P
     cos_zenith :: V
     extension :: X
     rows :: Int
+    g_point_fluxes :: G
+    g_point_batch :: B
 end
 
 """
@@ -87,12 +92,16 @@ function ColumnWorkspace{FT}(args...) where FT
     fields = NamedTuple{fieldnames(ColumnWorkspace)}(args)
     AF = typeof(fields.dry_air)
     FF = typeof(fields.interface_temperatures)
+    AS = typeof(fields.reflectance)
+    FS = typeof(fields.stack_albedo)
     S = typeof(fields.stencil)
     W = typeof(fields.liquid_water_path)
     P = typeof(fields.extension_pressure)
     V = typeof(fields.cos_zenith)
     X = typeof(fields.extension)
-    return ColumnWorkspace{FT, AF, FF, S, W, P, V, X}(args...)
+    G = typeof(fields.g_point_fluxes)
+    B = typeof(fields.g_point_batch)
+    return ColumnWorkspace{FT, AF, FF, AS, FS, S, W, P, V, X, G, B}(args...)
 end
 
 """
@@ -102,37 +111,65 @@ Allocate a zeroed [`ColumnWorkspace`](@ref) of float type `FT` on architecture `
 of `rows` rows of `Nx` columns of `N` layers, and the cosine of the solar zenith angle of all `Nx × Ny`
 columns of the grid. `gas_model` decides whether there are stencils to store, `cloud` whether
 there are water paths, and `extension` (a materialized [`OverlyingAtmosphereColumn`](@ref) or `nothing`)
-whether there are extension pressures.
+whether there are extension pressures. `g_point_batch` is the number of g points solved together, or `nothing`.
 """
-function ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, cloud, extension)
-    layers() = zeros(arch, FT, Nx, rows, N)
-    interfaces() = zeros(arch, FT, Nx, rows, N + 1)
-    stencil = layer_stencils(arch, FT, Nx, rows, N, gas_model)
-    liquid_water_path = water_path_array(arch, FT, Nx, rows, N, cloud)
-    ice_water_path = water_path_array(arch, FT, Nx, rows, N, cloud)
-    extension_pressure = extension_pressure_array(arch, FT, Nx, rows, extension)
+function ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, cloud, extension, g_point_batch = nothing)
+    Nb = (Nx, rows)
+    Nz = N - number_of_extension_layers(extension)
+    Ns = scratch_size(Nb, group_size(g_point_batch))
+    scratch_layers() = zeros(arch, FT, Ns..., N)
+    scratch_interfaces() = zeros(arch, FT, Ns..., N + 1)
+    layers() = zeros(arch, FT, Nb..., N)
+    interfaces() = zeros(arch, FT, Nb..., N + 1)
+    stencil = layer_stencils(arch, FT, Nb, N, gas_model)
+    liquid_water_path = water_path_array(arch, FT, Nb, N, cloud)
+    ice_water_path = water_path_array(arch, FT, Nb, N, cloud)
+    extension_pressure = extension_pressure_array(arch, FT, Nb, extension)
     cos_zenith = zeros(arch, FT, Nx, Ny)
     return ColumnWorkspace{FT}(stencil, layers(), layers(), layers(),
                                liquid_water_path, ice_water_path, interfaces(),
-                               layers(), layers(), layers(), layers(), layers(),
-                               interfaces(), interfaces(),
-                               extension_pressure, cos_zenith, extension, rows)
+                               scratch_layers(), scratch_layers(), scratch_layers(), scratch_layers(), scratch_layers(),
+                               scratch_interfaces(), scratch_interfaces(),
+                               extension_pressure, cos_zenith, extension, rows,
+                               g_point_flux_arrays(arch, FT, Nb, Nz, group_size(g_point_batch)), g_point_batch)
 end
 
-function layer_stencils(arch, FT, Nx, rows, N, ::EcCKDTabulatedGasOpticsModel)
-    indices() = zeros(arch, Int32, Nx, rows, N)
-    weights() = zeros(arch, FT, Nx, rows, N)
+"""
+$(TYPEDEF)
+
+Groups of `size` g points whose layer coefficients are stored for all layers before the column sweeps
+(`layer_coefficients.jl`).
+"""
+struct StoredLayerCoefficients
+    size :: Int
+end
+
+group_size(::Nothing) = nothing
+group_size(G::Int) = G
+group_size(stored::StoredLayerCoefficients) = stored.size
+
+# The leading dimensions of the solver scratch: the columns of a batch, and the g points of a group if there are groups
+scratch_size(Nb, ::Nothing) = Nb
+scratch_size(Nb, G::Int) = (Nb..., G)
+
+function layer_stencils(arch, FT, Nb, N, ::EcCKDTabulatedGasOpticsModel)
+    indices() = zeros(arch, Int32, Nb..., N)
+    weights() = zeros(arch, FT, Nb..., N)
     return LayerStencils(indices(), weights(), indices(), weights(), indices(), weights())
 end
 
 layer_stencils(arch, FT, Nx, rows, N, ::EcCKDGasOpticsModel) = nothing
 
-water_path_array(arch, FT, Nx, rows, N, ::Nothing) = nothing
-water_path_array(arch, FT, Nx, rows, N, cloud) = zeros(arch, FT, Nx, rows, N)
+water_path_array(arch, FT, Nb, N, ::Nothing) = nothing
+water_path_array(arch, FT, Nb, N, cloud) = zeros(arch, FT, Nb..., N)
 
-extension_pressure_array(arch, FT, Nx, rows, ::Nothing) = nothing
-extension_pressure_array(arch, FT, Nx, rows, extension) =
-    zeros(arch, FT, Nx, rows, number_of_extension_layers(extension) + 1)
+g_point_flux_arrays(arch, FT, Nb, Nz, ::Nothing) = nothing
+g_point_flux_arrays(arch, FT, Nb, Nz, G) = (up = zeros(arch, FT, Nb..., G, Nz + 1),
+                                            down = zeros(arch, FT, Nb..., G, Nz + 1))
+
+extension_pressure_array(arch, FT, Nb, ::Nothing) = nothing
+extension_pressure_array(arch, FT, Nb, extension) =
+    zeros(arch, FT, Nb..., number_of_extension_layers(extension) + 1)
 
 Adapt.adapt_structure(to, workspace::ColumnWorkspace{FT}) where FT =
     ColumnWorkspace{FT}(adapt(to, workspace.stencil),
@@ -152,7 +189,9 @@ Adapt.adapt_structure(to, workspace::ColumnWorkspace{FT}) where FT =
                         adapt(to, workspace.extension_pressure),
                         adapt(to, workspace.cos_zenith),
                         adapt(to, workspace.extension),
-                        workspace.rows)
+                        workspace.rows,
+                        adapt(to, workspace.g_point_fluxes),
+                        workspace.g_point_batch)
 
 Base.eltype(::ColumnWorkspace{FT}) where FT = FT
 Base.eltype(::Type{<:ColumnWorkspace{FT}}) where FT = FT

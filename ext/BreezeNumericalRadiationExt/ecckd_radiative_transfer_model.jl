@@ -174,6 +174,13 @@ table) is carried by the gas optics model.
   RRTMGP optics; when the rows do not divide `Ny`, the final batch overlaps the one before it. Each
   batch is a separate kernel launch of a register-limited kernel, so on a GPU smaller batches cost
   time: keep batches to several times the number of columns the GPU solves at once.
+- `g_point_batch`: Number of g points solved together, one work item per column and g point (default: `nothing`, one
+  work item per column, which streams its g points one after another). The solver scratch grows with it. Use it under
+  Reactant, which runs the loop over g points as a loop over kernels.
+- `store_layer_coefficients`: With `g_point_batch`, compute the optics and the layer coefficients of a group for all
+  columns, g points and layers in one launch, and sweep the columns afterwards (default: `false`, the optics are
+  evaluated inside the sweeps). The sweeps then carry only the recurrences over the layers, and the longwave response
+  reuses the stored coefficients.
 """
 function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  optics::EcCKDOptics,
@@ -190,7 +197,9 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  liquid_effective_radius = ConstantRadiusParticles(10e-6),
                                                  ice_effective_radius = ConstantRadiusParticles(30e-6),
                                                  overlying_atmosphere = OverlyingAtmosphereColumn(eltype(grid)),
-                                                 column_batches = nothing)
+                                                 column_batches = nothing,
+                                                 g_point_batch = nothing,
+                                                 store_layer_coefficients = false)
 
     FT = eltype(grid)
     arch = architecture(grid)
@@ -228,7 +237,12 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
     Nx, Ny, Nz = size(grid)
     N = Nz + number_of_extension_layers(extension)
     rows = resolve_column_batch_rows(column_batches, Ny)
-    workspace = ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, longwave_cloud, extension)
+    isnothing(g_point_batch) || g_point_batch ≥ 1 ||
+        throw(ArgumentError("g_point_batch must be positive; got $g_point_batch."))
+    store_layer_coefficients && isnothing(g_point_batch) &&
+        throw(ArgumentError("store_layer_coefficients needs g_point_batch, the number of g points whose coefficients are stored."))
+    groups = store_layer_coefficients ? StoredLayerCoefficients(g_point_batch) : g_point_batch
+    workspace = ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, longwave_cloud, extension, groups)
     initialize_cos_zenith!(workspace.cos_zenith, solar_position)
 
     surface_emissivity = constant_field_property(surface_emissivity, FT)

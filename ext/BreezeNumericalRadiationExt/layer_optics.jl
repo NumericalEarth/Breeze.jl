@@ -152,7 +152,7 @@ Fields:
 - `liquid_bracket`, `ice_bracket`: Effective radius brackets of the cloud optics
 - `column`: The batch column, `(i, jᵇ)`
 """
-struct LayerOptics{S, M, W, L, I, BL, BI, FT}
+struct LayerOptics{S, M, W, L, I, BL, BI, FT, C}
     gas_model :: M
     workspace :: W
     mole_fractions :: NamedTuple{(:CO₂, :CH₄, :N₂O, :CFC₁₁, :CFC₁₂), NTuple{5, FT}}
@@ -160,7 +160,7 @@ struct LayerOptics{S, M, W, L, I, BL, BI, FT}
     ice_cloud :: I
     liquid_bracket :: BL
     ice_bracket :: BI
-    column :: CartesianIndex{2}
+    column :: C
 end
 
 struct Longwave end
@@ -172,8 +172,9 @@ struct Shortwave end
     ice_bracket = effective_radius_bracket(ice, ice_radius)
     M, W, L, I = typeof(gas_model), typeof(workspace), typeof(liquid), typeof(ice)
     BL, BI, FT = typeof(liquid_bracket), typeof(ice_bracket), eltype(mole_fractions)
-    return LayerOptics{typeof(spectrum), M, W, L, I, BL, BI, FT}(gas_model, workspace, mole_fractions, liquid, ice,
-                                                                 liquid_bracket, ice_bracket, column)
+    return LayerOptics{typeof(spectrum), M, W, L, I, BL, BI, FT, typeof(column)}(gas_model, workspace, mole_fractions,
+                                                                                 liquid, ice, liquid_bracket,
+                                                                                 ice_bracket, column)
 end
 
 @inline function (optics::LayerOptics{Longwave})(g, k)
