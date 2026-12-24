@@ -337,34 +337,55 @@ end
 
 # Over terrain the cells of a cluster lie at different heights z. What is averaged is θ - S (z - z̄), with S the mean
 # vertical gradient of the cluster and z̄ its mean height, so that the average leaves a stratified atmosphere at rest.
+# S spans at least the heights of the cluster: the gradient of thin layers next to the ground does not extend that far.
 # On a flat level this is the average above.
 @kernel function _average_stratified_clusters!(ρθ, grid, widths, rows, ρ, θ)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, grid.Ny, Center())
     w = @inbounds widths[n]
     if w > 1 && (i - 1) % w == 0
-        k⁻ = max(k - 1, 1)
-        k⁺ = min(k + 1, grid.Nz)
         content = zero(grid)
         moment = zero(grid)
         mass = zero(grid)
-        δθ = zero(grid)
-        δz = zero(grid)
         z₁ = znode(i, j, k, grid, Center(), Center(), Center())
+        z⁻ = z₁
+        z⁺ = z₁
         @inbounds for i′ in i:i+w-1
+            z = znode(i′, j, k, grid, Center(), Center(), Center())
             m = Vᶜᶜᶜ(i′, j, k, grid) * ρ[i′, j, k]
             content += m * θ[i′, n, k]
-            moment += m * (znode(i′, j, k, grid, Center(), Center(), Center()) - z₁)
+            moment += m * (z - z₁)
             mass += m
-            δθ += θ[i′, n, k⁺] - θ[i′, n, k⁻]
-            δz += znode(i′, j, k⁺, grid, Center(), Center(), Center()) - znode(i′, j, k⁻, grid, Center(), Center(), Center())
+            z⁻ = min(z⁻, z)
+            z⁺ = max(z⁺, z)
         end
         θ̄ = content / mass
         δz̄ = moment / mass
-        ∂z_θ = δθ / δz
+
+        k⁻ = max(k - 1, 1)
+        k⁺ = min(k + 1, grid.Nz)
+        while w * (z⁺ - z⁻) > summed_thickness(i, j, k⁻, k⁺, w, grid) && (k⁻ > 1 || k⁺ < grid.Nz)
+            k⁻ = max(k⁻ - 1, 1)
+            k⁺ = min(k⁺ + 1, grid.Nz)
+        end
+        δθ = zero(grid)
+        @inbounds for i′ in i:i+w-1
+            δθ += θ[i′, n, k⁺] - θ[i′, n, k⁻]
+        end
+        ∂z_θ = δθ / summed_thickness(i, j, k⁻, k⁺, w, grid)
+
         @inbounds for i′ in i:i+w-1
             δzᵢ = znode(i′, j, k, grid, Center(), Center(), Center()) - z₁ - δz̄
             ρθ[i′, j, k] = ρ[i′, j, k] * (θ̄ + ∂z_θ * δzᵢ)
         end
     end
+end
+
+# The height between levels k⁻ and k⁺, summed over the w cells of a cluster
+@inline function summed_thickness(i, j, k⁻, k⁺, w, grid)
+    δz = zero(grid)
+    for i′ in i:i+w-1
+        δz += znode(i′, j, k⁺, grid, Center(), Center(), Center()) - znode(i′, j, k⁻, grid, Center(), Center(), Center())
+    end
+    return δz
 end
