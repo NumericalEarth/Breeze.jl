@@ -1,6 +1,7 @@
 using Oceananigans.Grids: znode
 using Oceananigans.Operators: Δzᶜᶜᶠ
 using Oceananigans.Models: boundary_condition_args
+using Breeze.TimeSteppers: weighted_sum
 using SpecialFunctions: erfc
 
 using Oceananigans.BoundaryConditions: BoundaryCondition, Flux, Bottom, total_boundary_flux
@@ -473,10 +474,6 @@ end
                            explicit_buoyancy_conversion(cl, i, j, k, cl.B[i, j, k], injected)
 end
 
-@inline weighted_sum(i, j, k, x::Tuple{Any}, b::Tuple{Any}) = @inbounds b[1] * x[1][i, j, k]
-@inline weighted_sum(i, j, k, x::Tuple, b::Tuple) =
-    @inbounds b[1] * x[1][i, j, k] + weighted_sum(i, j, k, Base.tail(x), Base.tail(b))
-
 @kernel function _recombine_stage_exchange!(X, x, b)
     i, j, k = @index(Global, NTuple)
     @inbounds X[i, j, k] = weighted_sum(i, j, k, x, b)
@@ -488,7 +485,7 @@ end
     return w[1] * δ * δ + weighted_squared_differences(i, j, k, u, Base.tail(U), Base.tail(w))
 end
 
-@inline pairwise_squared_differences(i, j, k, grid, U::Tuple{Any}, w::Tuple{Any}) = zero(grid)
+@inline pairwise_squared_differences(i, j, k, grid, ::Tuple{}, ::Tuple{}) = zero(grid)
 @inline pairwise_squared_differences(i, j, k, grid, U::Tuple, w::Tuple) =
     w[1] * weighted_squared_differences(i, j, k, U[1], Base.tail(U), Base.tail(w)) +
     pairwise_squared_differences(i, j, k, grid, Base.tail(U), Base.tail(w))
