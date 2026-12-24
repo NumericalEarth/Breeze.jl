@@ -583,7 +583,7 @@ end
 # The kernels of the closure, launched as they are with the heights of the column for a grid.
 # The static stability is computed on the faces between two layers; it stays zero on the ground
 # and on the model top, where the closure masks its diffusivities. The conductances follow.
-function launch_closure_fields_in_height!(mixing, model)
+function launch_closure_fields_in_height!(mixing, model, subgrid_cloud=true)
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
@@ -610,7 +610,7 @@ function launch_closure_fields_in_height!(mixing, model)
     launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 2:Nz), _compute_tke_static_stability!,
             closure_fields.N², closure_fields.N²ℓ, physical_grid, closure, tracers, buoyancy, column_fields)
 
-    launch_diffusivities_in_height!(mixing, model)
+    launch_diffusivities_in_height!(mixing, model, true, subgrid_cloud)
 
     return nothing
 end
@@ -620,7 +620,7 @@ end
 # `launch_closure_fields_in_height!` computed and the turbulent kinetic energy of the scratch. With
 # `initial = false` (the diffusivities again, at a solved turbulent kinetic energy) the stability of
 # the column and the sink rate are those already computed.
-function launch_diffusivities_in_height!(mixing, model, initial=true)
+function launch_diffusivities_in_height!(mixing, model, initial=true, subgrid_cloud=true)
     grid = model.grid
     arch = grid.architecture
     dynamics = model.dynamics
@@ -642,7 +642,7 @@ function launch_diffusivities_in_height!(mixing, model, initial=true)
     launch!(arch, grid, :xyz, _compute_tke_closure_fields!,
             column_fields, physical_grid, closure, model.velocities, tracers)
 
-    compute_column_subgrid_cloud!(closure_fields.subgrid_cloud, closure_fields, physical_grid, closure, e, model)
+    subgrid_cloud && compute_column_subgrid_cloud!(closure_fields.subgrid_cloud, closure_fields, physical_grid, closure, e, model)
 
     initial && launch!(arch, grid, :xyz, _compute_tke_implicit_linear_coefficient!,
                      closure_fields.Lᵉ, physical_grid, closure, column_fields, model.velocities, tracers)
@@ -1402,21 +1402,37 @@ end
 
 function AtmosphereModels.closure_after_implicit_solves!(fields::ColumnClosureFields, closure, model, Δt)
     w = convert(eltype(model.grid), fields.ledger_weight[])
-    for name in keys(fields.ledger_start)
-        @apply_regionally weigh_ledger_increment!(getproperty(fields.mixing.ledger, name), getproperty(fields.ledger_start, name), w)
+    @apply_regionally launch_weigh_ledger_increments!(fields.mixing.ledger, fields.ledger_start, model.grid, w)
+    return nothing
+end
+
+# All the entries of the ledger in one launch each, in place of one broadcast per entry (the same arithmetic)
+@kernel function _weigh_ledger_increments!(ledger, start, w)
+    i, j = @index(Global, NTuple)
+    @inbounds for n in 1:length(ledger)
+        L₀ = start[n][i, j, 1]
+        ledger[n][i, j, 1] = L₀ + w * (ledger[n][i, j, 1] - L₀)
     end
+end
+
+@kernel function _copy_ledger!(start, ledger)
+    i, j = @index(Global, NTuple)
+    @inbounds for n in 1:length(ledger)
+        start[n][i, j, 1] = ledger[n][i, j, 1]
+    end
+end
+
+ledger_tuple(ledger, names) = Tuple(getproperty(ledger, name) for name in names)
+
+function launch_weigh_ledger_increments!(ledger, start, grid, w)
+    names = keys(start)
+    launch!(grid.architecture, grid, :xy, _weigh_ledger_increments!, ledger_tuple(ledger, names), Tuple(start), w)
     return nothing
 end
 
-function weigh_ledger_increment!(ledger, start, w)
-    L = interior(ledger)
-    L₀ = interior(start)
-    L .= L₀ .+ w .* (L .- L₀)
-    return nothing
-end
-
-function copy_ledger!(start, ledger)
-    interior(start) .= interior(ledger)
+function launch_copy_ledger!(start, ledger, grid)
+    names = keys(start)
+    launch!(grid.architecture, grid, :xy, _copy_ledger!, Tuple(start), ledger_tuple(ledger, names))
     return nothing
 end
 
@@ -1445,9 +1461,7 @@ HydrostaticEquations.validate_hydrostatic_closure(::ImplicitTKEClosure, ::Column
 # what the turbulent kinetic energy gains by shear production, plus heat.
 function AtmosphereModels.closure_before_implicit_solve!(fields::ColumnClosureFields, closure, model, name)
     if name === TKE_NAME
-        for ledger_name in keys(fields.ledger_start)
-            @apply_regionally copy_ledger!(getproperty(fields.ledger_start, ledger_name), getproperty(fields.mixing.ledger, ledger_name))
-        end
+        @apply_regionally launch_copy_ledger!(fields.ledger_start, fields.mixing.ledger, model.grid)
         prepare_column_closure!(fields.mixing, model)
     end
     return nothing
@@ -1474,7 +1488,9 @@ function prepare_column_closure!(mixing, model)
     @apply_regionally launch_specific_energies!(mixing, model)
     fill_halo_regions!(mixing.scratch.specific_turbulent_kinetic_energy)
 
-    @apply_regionally launch_closure_fields_in_height!(mixing, model)
+    # No subgrid cloud here: `closure_after_first_solves!`, which always follows in the stage, diagnoses it
+    # again, and nothing reads it in between (the kernels of the closure see `without_subgrid_cloud`)
+    @apply_regionally launch_closure_fields_in_height!(mixing, model, false)
     fill_halo_regions!(C.momentum)
     clip_negative_halo_diffusivities!(tuple(C.momentum), grid)
 
@@ -1509,16 +1525,16 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
         trial = fields.trial_velocities
         if zero_surface_stress(mixing.surface_fluxes)
             # The trial starts from the velocities themselves, whose halos are filled (`prepare_column_closure!`)
-            @apply_regionally copy_parent!(trial.x_velocity★, u)
-            @apply_regionally copy_parent!(trial.y_velocity★, v)
+            # and which nothing changes before the solve of the turbulent kinetic energy reads them: u★ = u, no copy
             @apply_regionally launch_trial_velocity_mixing!(trial, mixing, model, Δt, false)
             fill_halo_regions!((trial.x_velocity, trial.y_velocity))
+            @apply_regionally launch_turbulent_kinetic_energy_first!(mixing, trial, model, Δt, u, v)
         else
             @apply_regionally launch_trial_velocity_mixing!(trial, mixing, model, Δt)
             fill_halo_regions!((trial.x_velocity, trial.y_velocity))
             fill_halo_regions!((trial.x_velocity★, trial.y_velocity★))
+            @apply_regionally launch_turbulent_kinetic_energy_first!(mixing, trial, model, Δt, trial.x_velocity★, trial.y_velocity★)
         end
-        @apply_regionally launch_turbulent_kinetic_energy_first!(mixing, trial, model, Δt)
     end
 
     if any(name -> prognostic[name] === model.moisture_density, names)
@@ -1647,7 +1663,7 @@ end
     end
 end
 
-function launch_turbulent_kinetic_energy_first!(mixing, trial, model, Δt)
+function launch_turbulent_kinetic_energy_first!(mixing, trial, model, Δt, u★, v★)
     grid = model.grid
     scratch = mixing.scratch
     closure_fields = mixing.closure_fields
@@ -1661,7 +1677,7 @@ function launch_turbulent_kinetic_energy_first!(mixing, trial, model, Δt)
             model.tracers[TKE_NAME], scratch.specific_turbulent_kinetic_energy, scratch.implicit_mass,
             scratch.eliminated_diagonal, scratch.heating, conversions, grid, model.dynamics.density,
             scratch.conductances.energy, scratch.conductances.momentum, closure_fields.Lᵉ, closure_fields.Kᶜ, closure_fields.N²,
-            trial.x_velocity, trial.x_velocity★, trial.y_velocity, trial.y_velocity★, Δt)
+            trial.x_velocity, u★, trial.y_velocity, v★, Δt)
 
     return nothing
 end
