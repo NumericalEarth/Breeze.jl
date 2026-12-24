@@ -51,6 +51,7 @@ using Oceananigans.Utils: launch!, IterationInterval, prettysummary
 using Adapt: Adapt, adapt
 using GPUArraysCore: @allowscalar
 using KernelAbstractions: @kernel, @index
+using ReactantCore: @trace
 using DocStringExtensions: TYPEDEF
 
 include("overlying_atmosphere.jl")

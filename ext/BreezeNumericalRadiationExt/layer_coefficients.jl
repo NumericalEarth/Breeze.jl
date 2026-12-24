@@ -134,6 +134,78 @@ end
 ##### The groups
 #####
 
+function solve_group!(::Longwave, rtm, state, batch_size, g₀, group)
+    grid = state.grid
+    arch = architecture(grid)
+    workspace = rtm.atmospheric_state
+    fluxes = workspace.g_point_fluxes
+    longwave = rtm.longwave_solver
+    gas_model = longwave.gas_model
+    surface = rtm.surface_radiation
+    T₀ = surface.surface_temperature
+    N = number_of_layers(workspace)
+
+    launch!(arch, grid, (batch_size..., group, N), _longwave_layer_coefficients!, workspace, g₀, gas_model, longwave.cloud,
+            longwave.mole_fractions, rtm.liquid_effective_radius.radius, rtm.ice_effective_radius.radius)
+
+    launch!(arch, grid, (batch_size..., group), _longwave_sweeps!, fluxes, g₀, workspace, state, gas_model,
+            T₀, surface.surface_emissivity)
+    sum_group!(rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux, fluxes, g₀, group, state, batch_size)
+
+    # The same layers over the perturbed surface, into the longwave responses
+    if solves_longwave_response(rtm)
+        updates = rtm.approximate_updates
+        launch!(arch, grid, (batch_size..., group), _longwave_sweeps!, fluxes, g₀, workspace, state, gas_model,
+                PerturbedSurfaceTemperature(T₀, surface_temperature_bounds(rtm)), surface.surface_emissivity)
+        sum_group!(updates.upwelling_longwave_response, updates.downwelling_longwave_response, fluxes, g₀, group,
+                   state, batch_size)
+    end
+
+    return nothing
+end
+
+function solve_group!(::Shortwave, rtm, state, batch_size, g₀, group)
+    grid = state.grid
+    arch = architecture(grid)
+    workspace = rtm.atmospheric_state
+    fluxes = workspace.g_point_fluxes
+    longwave = rtm.longwave_solver
+    shortwave = rtm.shortwave_solver
+    gas_model = longwave.gas_model # the gas optics of both bands
+    surface = rtm.surface_radiation
+    N = number_of_layers(workspace)
+
+    launch!(arch, grid, (batch_size..., group, N), _shortwave_layer_coefficients!, workspace, g₀, state.row_offset,
+            gas_model, shortwave.cloud, longwave.mole_fractions,
+            rtm.liquid_effective_radius.radius, rtm.ice_effective_radius.radius)
+
+    launch!(arch, grid, (batch_size..., group), _shortwave_sweeps!, fluxes, g₀, workspace, state, gas_model,
+            shortwave.solar_constant, surface.direct_surface_albedo, surface.diffuse_surface_albedo)
+    sum_group!(rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux, fluxes, g₀, group, state, batch_size)
+
+    return nothing
+end
+
+# Solve the `Ng` g points of a band in groups of `G`. The whole groups run under `ReactantCore.@trace`: a plain loop on ordinary
+# arrays, a single traced loop under Reactant, so that the compiled program holds the solve of a group once however
+# many groups there are. A last, smaller group is launched over another size and follows the loop.
+function solve_groups!(band, rtm, state, batch_size, Ng, G)
+    whole = Ng ÷ G
+
+    if whole == 1
+        solve_group!(band, rtm, state, batch_size, 0, G)
+    else
+        @trace mincut=true track_numbers=false for n in 1:whole
+            solve_group!(band, rtm, state, batch_size, (n - 1) * G, G)
+        end
+    end
+
+    rest = Ng - whole * G
+    rest > 0 && solve_group!(band, rtm, state, batch_size, whole * G, rest)
+
+    return nothing
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -142,49 +214,8 @@ points whose layer coefficients are stored before the sweeps. The last group is 
 divide the number of g points.
 """
 function solve_stored_coefficients!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
-    grid = state.grid
-    arch = architecture(grid)
-    workspace = rtm.atmospheric_state
-    fluxes = workspace.g_point_fluxes
-    G = workspace.g_point_batch.size
-    longwave = rtm.longwave_solver
-    shortwave = rtm.shortwave_solver
-    gas_model = longwave.gas_model # the gas optics of both bands
-    surface = rtm.surface_radiation
-    radii = (rtm.liquid_effective_radius.radius, rtm.ice_effective_radius.radius)
-    N = number_of_layers(workspace)
-    T₀ = surface.surface_temperature
-
-    Ng = length(longwave.weights)
-    for g₀ in 0:G:Ng-1
-        group = min(G, Ng - g₀)
-        launch!(arch, grid, (batch_size..., group, N), _longwave_layer_coefficients!, workspace, g₀, gas_model, longwave.cloud,
-                longwave.mole_fractions, radii...)
-
-        launch!(arch, grid, (batch_size..., group), _longwave_sweeps!, fluxes, g₀, workspace, state, gas_model,
-                T₀, surface.surface_emissivity)
-        sum_group!(rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux, fluxes, g₀, group, state, batch_size)
-
-        # The same layers over the perturbed surface, into the longwave responses
-        if solves_longwave_response(rtm)
-            updates = rtm.approximate_updates
-            launch!(arch, grid, (batch_size..., group), _longwave_sweeps!, fluxes, g₀, workspace, state, gas_model,
-                    PerturbedSurfaceTemperature(T₀, surface_temperature_bounds(rtm)), surface.surface_emissivity)
-            sum_group!(updates.upwelling_longwave_response, updates.downwelling_longwave_response, fluxes, g₀, group,
-                       state, batch_size)
-        end
-    end
-
-    Ng = length(shortwave.weights)
-    for g₀ in 0:G:Ng-1
-        group = min(G, Ng - g₀)
-        launch!(arch, grid, (batch_size..., group, N), _shortwave_layer_coefficients!, workspace, g₀, state.row_offset,
-                gas_model, shortwave.cloud, longwave.mole_fractions, radii...)
-
-        launch!(arch, grid, (batch_size..., group), _shortwave_sweeps!, fluxes, g₀, workspace, state, gas_model,
-                shortwave.solar_constant, surface.direct_surface_albedo, surface.diffuse_surface_albedo)
-        sum_group!(rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux, fluxes, g₀, group, state, batch_size)
-    end
-
+    G = rtm.atmospheric_state.g_point_batch.size
+    solve_groups!(Longwave(), rtm, state, batch_size, length(rtm.longwave_solver.weights), G)
+    solve_groups!(Shortwave(), rtm, state, batch_size, length(rtm.shortwave_solver.weights), G)
     return nothing
 end
