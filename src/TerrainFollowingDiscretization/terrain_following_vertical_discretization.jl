@@ -18,7 +18,15 @@
 using Oceananigans.Grids: AbstractVerticalCoordinate, AbstractUnderlyingGrid
 using Breeze.Thermodynamics: Thermodynamics
 
-struct TerrainFollowingVerticalDiscretization{C, D, E, F, FM} <: AbstractVerticalCoordinate
+"""
+The levels a kernel over the grid covers, for vertical indices that the boundary levels clamp (see [`clamp_level`](@ref)).
+`ClampedLevels`, the default: any level, so such an index is clamped. `InteriorLevels`: only levels where every such index
+is in range, so it is used as it is; [`interior_levels`](@ref) marks a grid so for one launch.
+"""
+struct ClampedLevels end
+struct InteriorLevels end
+
+struct TerrainFollowingVerticalDiscretization{C, D, E, F, FM, L} <: AbstractVerticalCoordinate
     "Face-centered reference coordinate r"
     cᵃᵃᶠ :: C
     "Cell-centered reference coordinate r"
@@ -33,7 +41,12 @@ struct TerrainFollowingVerticalDiscretization{C, D, E, F, FM} <: AbstractVertica
     Δ⁻¹ᵃᵃᶜ :: F
     "Terrain-decay formulation (LinearDecay | TwoLevelDecay) — the generator of σ and the slopes"
     formulation :: FM
+    "Whether kernels clamp vertical indices at the boundary levels (ClampedLevels | InteriorLevels)"
+    levels :: L
 end
+
+TerrainFollowingVerticalDiscretization(cᵃᵃᶠ, cᵃᵃᶜ, Δᵃᵃᶠ, Δᵃᵃᶜ, Δ⁻¹ᵃᵃᶠ, Δ⁻¹ᵃᵃᶜ, formulation) =
+    TerrainFollowingVerticalDiscretization(cᵃᵃᶠ, cᵃᵃᶜ, Δᵃᵃᶠ, Δᵃᵃᶜ, Δ⁻¹ᵃᵃᶠ, Δ⁻¹ᵃᵃᶜ, formulation, ClampedLevels())
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -65,7 +78,7 @@ Oceananigans.Grids.coordinate_summary(::Oceananigans.Grids.Bounded, z::TFVD, nam
 # reference coordinate arrays are built later by `generate_coordinate`.
 function Oceananigans.Grids.validate_dimension_specification(T, ξ::TFVD, dir, N, FT)
     cᶠ = Oceananigans.Grids.validate_dimension_specification(T, ξ.cᵃᵃᶠ, dir, N, FT)
-    return TerrainFollowingVerticalDiscretization(cᶠ, ξ.cᵃᵃᶜ, ξ.Δᵃᵃᶠ, ξ.Δᵃᵃᶜ, ξ.Δ⁻¹ᵃᵃᶠ, ξ.Δ⁻¹ᵃᵃᶜ, ξ.formulation)
+    return TerrainFollowingVerticalDiscretization(cᶠ, ξ.cᵃᵃᶜ, ξ.Δᵃᵃᶠ, ξ.Δᵃᵃᶜ, ξ.Δ⁻¹ᵃᵃᶠ, ξ.Δ⁻¹ᵃᵃᶜ, ξ.formulation, ξ.levels)
 end
 
 Adapt.adapt_structure(to, z::TFVD) =
@@ -75,7 +88,8 @@ Adapt.adapt_structure(to, z::TFVD) =
                                            Adapt.adapt(to, z.Δᵃᵃᶜ),
                                            Adapt.adapt(to, z.Δ⁻¹ᵃᵃᶠ),
                                            Adapt.adapt(to, z.Δ⁻¹ᵃᵃᶜ),
-                                           Adapt.adapt(to, z.formulation))
+                                           Adapt.adapt(to, z.formulation),
+                                           z.levels)
 
 Oceananigans.Architectures.on_architecture(arch, z::TFVD) =
     TerrainFollowingVerticalDiscretization(Oceananigans.Architectures.on_architecture(arch, z.cᵃᵃᶠ),
@@ -84,7 +98,8 @@ Oceananigans.Architectures.on_architecture(arch, z::TFVD) =
                                            Oceananigans.Architectures.on_architecture(arch, z.Δᵃᵃᶜ),
                                            Oceananigans.Architectures.on_architecture(arch, z.Δ⁻¹ᵃᵃᶠ),
                                            Oceananigans.Architectures.on_architecture(arch, z.Δ⁻¹ᵃᵃᶜ),
-                                           Oceananigans.Architectures.on_architecture(arch, z.formulation))
+                                           Oceananigans.Architectures.on_architecture(arch, z.formulation),
+                                           z.levels)
 
 # Build the reference (r) coordinate arrays exactly like a static z grid; the
 # formulation's terrain components start as `nothing` (skeleton) and are filled
@@ -126,6 +141,54 @@ end
 # both `RectilinearGrid` and `LatitudeLongitudeGrid`. `z` must be `Bounded`. This
 # mirrors Oceananigans' own `AbstractMutableGrid` alias for `MutableVerticalDiscretization`.
 const TerrainFollowingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Oceananigans.Grids.Bounded, <:TFVD}
+
+#####
+##### Vertical indices clamped at the boundary levels
+#####
+##### Several operators read level `clamp(k, lo, hi)`: the lowest and highest cells take a neighbour's value instead of
+##### reading a halo. A clamped index is not the loop index plus a constant, and an array compiler (Reactant) then reads
+##### through an index array as large as the field instead of a slice. A compiled launch is therefore split
+##### (`BreezeReactantExt`): each level near the boundaries is launched alone, where the index is a constant and the clamp
+##### folds, and the levels between are launched over a grid marked with `InteriorLevels`, on which `clamp_level` is the
+##### identity. Eager launches are not split and always clamp.
+#####
+
+const ClampedLevelsGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Oceananigans.Grids.Bounded,
+                                                 <:TFVD{<:Any, <:Any, <:Any, <:Any, <:Any, ClampedLevels}}
+const InteriorLevelsGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Oceananigans.Grids.Bounded,
+                                                  <:TFVD{<:Any, <:Any, <:Any, <:Any, <:Any, InteriorLevels}}
+
+"""
+    clamp_level(k, lo, hi, grid)
+
+Return `clamp(k, lo, hi)`, or `k` itself on a grid marked by [`interior_levels`](@ref), whose launches cover only
+levels for which `lo ≤ k ≤ hi` holds at every call.
+"""
+@inline clamp_level(k, lo, hi, grid) = clamp(k, lo, hi)
+@inline clamp_level(k, lo, hi, ::InteriorLevelsGrid) = k
+
+"""
+    interior_levels(grid)
+
+Return `grid` marked with `InteriorLevels`, sharing all its arrays, for a launch over levels that are at least
+`interior_level_margin` levels away from the first and last interior level.
+"""
+function interior_levels(grid::TerrainFollowingGrid)
+    z = grid.z
+    marked = TerrainFollowingVerticalDiscretization(z.cᵃᵃᶠ, z.cᵃᵃᶜ, z.Δᵃᵃᶠ, z.Δᵃᵃᶜ, z.Δ⁻¹ᵃᵃᶠ, z.Δ⁻¹ᵃᵃᶜ, z.formulation, InteriorLevels())
+    return with_vertical_coordinate(grid, marked)
+end
+
+"Levels 1 + margin … Nz - margin may be launched over a grid marked by `interior_levels`: no clamped index is more than one level from its kernel's level, and none is clamped to a level beyond 2 … Nz - 1."
+const interior_level_margin = 2
+
+# `grid` with the vertical coordinate `z` and every other field as it is, whatever the grid type and its constructors
+@generated function with_vertical_coordinate(grid::G, z::Z) where {G, Z}
+    old = fieldtype(G, :z)
+    parameters = map(p -> p === old ? Z : p, G.parameters)
+    fields = map(name -> name === :z ? :z : :(getfield(grid, $(QuoteNode(name)))), fieldnames(G))
+    return Expr(:new, G.name.wrapper{parameters...}, fields...)
+end
 
 # Preserve the materialised terrain components when Oceananigans reconstructs
 # the grid (e.g. `on_architecture(CPU(), gpu_grid)` inside `set_to_function!`).

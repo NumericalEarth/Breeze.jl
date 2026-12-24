@@ -37,7 +37,7 @@ using Oceananigans.Grids: halo_size, inflate_halo_size
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
                                               SlopeInsideInterpolation,
                                               TerrainFollowingGrid, ∂z∂x, ∂z∂y,
-                                              interior_ℑzᵃᵃᶜ, chain_rule_face_index, chain_rule_∂zᶜᶜᶠ
+                                              interior_ℑzᵃᵃᶜ, chain_rule_face_index, chain_rule_∂zᶜᶜᶠ, clamp_level
 using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!, vertical_distance_to_face,
                              newton_hydrostatic_pressure, moist_reference_constants,
                              moist_hydrostatic_pressure, VaporEquivalentExponent
@@ -252,7 +252,7 @@ end
 # TODO: move to Oceananigans with the topology-aware operators of `acoustic_substepping.jl`.
 # The boundary faces take the derivative of the adjacent interior face, as `chain_rule_∂zᶜᶜᶠ`.
 @inline chain_rule_∂zTᶜᶜᶠ(i, j, k, grid, args...) =
-    ∂zTᶜᶜᶠ(i, j, chain_rule_face_index(k, size(grid, 3)), grid, args...)
+    ∂zTᶜᶜᶠ(i, j, chain_rule_face_index(k, grid), grid, args...)
 
 @inline function ∂xTᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
     ∂x_at_r = δxTᶠᵃᵃ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
@@ -835,7 +835,7 @@ end
 @inline perturbation_density(i, j, k, grid, ρ, ρᵣ) = @inbounds ρ[i, j, k] - ρᵣ[i, j, k]
 
 @inline function reference_gravitational_acceleration(i, j, k, grid, pᵣ, ρᵣ)
-    k′ = clamp(k, 2, size(grid, 3))
+    k′ = clamp_level(k, 2, size(grid, 3), grid)
     return - ∂zᶜᶜᶠ(i, j, k′, grid, pᵣ) / ℑzᵃᵃᶠ(i, j, k′, grid, ρᵣ)
 end
 

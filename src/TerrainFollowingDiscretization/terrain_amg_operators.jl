@@ -43,10 +43,10 @@ const _F = Face
 ##### terrain. The boundary faces take the derivative of the adjacent interior face instead.
 #####
 
-@inline chain_rule_face_index(k, Nz) = min(max(k, 2), Nz)
+@inline chain_rule_face_index(k, grid) = clamp_level(k, 2, size(grid, 3), grid)
 
 @inline chain_rule_∂zᶜᶜᶠ(i, j, k, grid, args...) =
-    ∂zᶜᶜᶠ(i, j, chain_rule_face_index(k, size(grid, 3)), grid, args...)
+    ∂zᶜᶜᶠ(i, j, chain_rule_face_index(k, grid), grid, args...)
 
 #####
 ##### Coordinate slopes ∂z/∂x|_r and ∂z/∂y|_r at every stagger
@@ -94,7 +94,7 @@ const _F = Face
     Nz == 1 && return zero(grid) # No resolved vertical difference.
     Nz == 2 && return f(i, j, 2, grid, args...) # Only one interior face.
 
-    k⁻ = clamp(k, 2, Nz - 1)
+    k⁻ = clamp_level(k, 2, Nz - 1, grid)
     f⁻ = f(i, j, k⁻, grid, args...)
     f⁺ = f(i, j, k⁻ + 1, grid, args...)
 
