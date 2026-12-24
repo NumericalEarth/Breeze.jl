@@ -544,6 +544,10 @@ closure_before_acoustic_stage!(ts::MultirateInfinitesimalStep, model, Δt_stage,
 diffuses_heat_before_loop(::MultirateInfinitesimalStep, implicit_solver::BatchedTridiagonalSolver, closure_fields) =
     !hasproperty(closure_fields, :subgrid_cloud) || isnothing(closure_fields.subgrid_cloud)
 
+# In a field that is free until the kernel that reads it at a point overwrites it there
+CompressibleEquations.moisture_diffusion_tendency(ts::MultirateInfinitesimalStep, model) =
+    diffuses_heat_before_loop(model) ? ts.substepper.stage_end_moisture_content : nothing
+
 @inline function final_stage_increment(ts::MultirateInfinitesimalStep)
     c = ts.tableau.c
     s = length(c)

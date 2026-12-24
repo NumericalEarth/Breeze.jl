@@ -28,7 +28,8 @@ using Breeze.AtmosphereModels:
 
 using Oceananigans.Solvers: BatchedTridiagonalSolver
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
-                                     compute_transport_density_tendency!, scalar_state_dry_density
+                                     compute_transport_density_tendency!, scalar_state_dry_density,
+                                     moisture_diffusion_tendency, moisture_forcing
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics
 
 const TerrainCompressibleAcousticModel =
@@ -393,7 +394,7 @@ postloop_thermodynamic_scheme(advection, ρ) = implicit_step_scheme(advection, �
 postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ) = implicit_step_scheme(nothing, ρ)
 
 #####
-##### Vertical diffusion of heat ahead of the acoustic loop
+##### Vertical diffusion of heat and moisture ahead of the acoustic loop
 #####
 ##### A solve after the loop changes ρθ at constant density, which leaves the pressure of a thin layer next to a heated
 ##### surface hundreds of pascals out of hydrostatic balance, a false horizontal force over slopes. Here the same
@@ -408,33 +409,56 @@ diffuses_heat_before_loop(timestepper, implicit_solver, closure_fields) = false
 
 function add_implicit_diffusion_tendency!(model, U⁰, Δt_stage)
     diffuses_heat_before_loop(model) || return nothing
-    name = thermodynamic_density_name(model.formulation)
-    substepper = model.timestepper.substepper
-    @apply_regionally launch_implicit_diffusion_tendency!(model, model.timestepper.Gⁿ[name],
-                                                          substepper.density_potential_temperature_predictor,
-                                                          substepper.density_predictor, U⁰[name], U⁰.ρᵈ,
-                                                          closure_scalar_index(model, name), Δt_stage)
+    @apply_regionally launch_implicit_diffusion_tendencies!(model, U⁰, Δt_stage)
     return nothing
 end
 
-function launch_implicit_diffusion_tendency!(model, G, ρθ, ρᵈ, ρθ⁰, ρᵈ⁰, scalar_index, Δt_stage)
+# The moisture is solved again after the loop, with the rest of its tendency. What is formed here is only the
+# diffusion that the pressure of the loop ramps with (`moisture_diffusion_tendency`).
+function launch_implicit_diffusion_tendencies!(model, U⁰, Δt_stage)
+    ts = model.timestepper
+    substepper = ts.substepper
     grid = model.grid
     arch = architecture(grid)
     Δt = kernel_time_step(arch, grid, Δt_stage)
-    launch!(arch, grid, :xyz, _rk3_substep!, ρθ, ρθ⁰, G, Δt)
-    launch!(arch, grid, :xyz, _rk3_substep!, ρᵈ, ρᵈ⁰, model.timestepper.Gⁿ.ρᵈ, Δt)
-    requests = [(ρθ, scalar_index, implicit_step_scheme(nothing, ρᵈ), nothing)]
-    implicit_solver = model.timestepper.implicit_solver
-    scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
-    implicit_steps_in_place!(requests, implicit_solver, scratch, model.closure, model.closure_fields,
-                             model.clock, fields(model), Δt, ρᵈ)
-    launch!(arch, grid, :xyz, _add_diffusion_tendency!, G, ρθ, ρθ⁰, Δt)
+    ρc = substepper.density_potential_temperature_predictor
+    ρᵈ = substepper.density_predictor
+    ρᵈ⁰ = U⁰.ρᵈ
+
+    θ_name = thermodynamic_density_name(model.formulation)
+    G = ts.Gⁿ[θ_name]
+    solve_implicit_diffusion!(ρc, ρᵈ, model, θ_name, U⁰[θ_name], G, ρᵈ⁰, ts.Gⁿ.ρᵈ, Δt)
+    launch!(arch, grid, :xyz, _add_diffusion_tendency!, G, ρc, U⁰[θ_name], Δt)
+
+    q_name = moisture_prognostic_name(model.microphysics)
+    Gq = moisture_forcing(ts, model, q_name)
+    solve_implicit_diffusion!(ρc, ρᵈ, model, q_name, U⁰[q_name], Gq, ρᵈ⁰, substepper.transport_density_tendency, Δt)
+    launch!(arch, grid, :xyz, _store_diffusion_tendency!, moisture_diffusion_tendency(ts, model), ρc, U⁰[q_name], Gq, Δt)
     return nothing
 end
 
-@kernel function _add_diffusion_tendency!(G, ρθ, ρθ⁰, Δt)
+# The backward Euler solve for ρc = ρc⁰ + Δt G, which is mixed with the density ρ = ρ⁰ + Δt Gρ
+function solve_implicit_diffusion!(ρc, ρ, model, name, ρc⁰, G, ρ⁰, Gρ, Δt)
+    grid = model.grid
+    arch = architecture(grid)
+    launch!(arch, grid, :xyz, _rk3_substep!, ρc, ρc⁰, G, Δt)
+    launch!(arch, grid, :xyz, _rk3_substep!, ρ, ρ⁰, Gρ, Δt)
+    requests = [(ρc, closure_scalar_index(model, name), implicit_step_scheme(nothing, ρ), nothing)]
+    implicit_solver = model.timestepper.implicit_solver
+    scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
+    implicit_steps_in_place!(requests, implicit_solver, scratch, model.closure, model.closure_fields,
+                             model.clock, fields(model), Δt, ρ)
+    return nothing
+end
+
+@kernel function _add_diffusion_tendency!(G, ρc, ρc⁰, Δt)
     i, j, k = @index(Global, NTuple)
-    @inbounds G[i, j, k] += (ρθ[i, j, k] - (ρθ⁰[i, j, k] + Δt * G[i, j, k])) / Δt
+    @inbounds G[i, j, k] += (ρc[i, j, k] - (ρc⁰[i, j, k] + Δt * G[i, j, k])) / Δt
+end
+
+@kernel function _store_diffusion_tendency!(D, ρc, ρc⁰, G, Δt)
+    i, j, k = @index(Global, NTuple)
+    @inbounds D[i, j, k] = (ρc[i, j, k] - (ρc⁰[i, j, k] + Δt * G[i, j, k])) / Δt
 end
 
 # The vertically implicit solves of a stage, after its acoustic loop and the explicit update of the

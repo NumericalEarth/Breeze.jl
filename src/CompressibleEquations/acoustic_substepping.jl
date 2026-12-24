@@ -49,7 +49,7 @@ using Oceananigans.Operators:
     Δyᶜᶠᶜ,
     Axᶠᶜᶜ, Ayᶜᶠᶜ, V⁻¹ᶜᶜᶜ
 
-using Oceananigans.Utils: launch!
+using Oceananigans.Utils: launch!, SumOfArrays
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, PolarValue, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU
@@ -835,7 +835,7 @@ function moisture_content_densities(substepper, model, U⁰)
     timestepper = model.timestepper
     return (; ρᵈ⁰ = U⁰.ρᵈ, Gᵗρᵈ = substepper.transport_density_tendency, Gˢρᵈ = Gⁿ.ρᵈ,
               ρqᵐ⁰ = U⁰[moisture_name], ρqᵐ = model.moisture_density,
-              Gρqᵐ = moisture_forcing(timestepper, model, moisture_name),
+              Gρqᵐ = with_diffusion(moisture_forcing(timestepper, model, moisture_name), moisture_diffusion_tendency(timestepper, model)),
               ρqᶜ⁰ = values(U⁰[condensate_names]),
               ρqᶜ = values(model.microphysical_fields[condensate_names]),
               Gρqᶜ = map(name -> moisture_forcing(timestepper, model, unval(name)), condensate_vals))
@@ -845,6 +845,12 @@ end
 # a stage: the stage's forcing of that density, which the tendency storage holds when the loop
 # starts unless the time stepper builds the scalar tendencies after the loop, and then predicts it.
 moisture_forcing(timestepper, model, name) = timestepper.Gⁿ[name]
+
+# The vertical diffusion of the moisture density that a time stepper solves ahead of the loop, or `nothing`
+moisture_diffusion_tendency(timestepper, model) = nothing
+
+with_diffusion(G, ::Nothing) = G
+with_diffusion(G, D) = SumOfArrays{2}(G, D)
 
 # The sensitivities at the stage-entry state: λᵐ of the prognostic moisture density, λˡ and λⁱ of the
 # condensate phases, the dilution Σₐ λₐ rₐ, what the dry density holds beyond the dilution (the
