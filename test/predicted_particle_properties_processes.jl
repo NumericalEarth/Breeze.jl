@@ -1205,7 +1205,7 @@ end
             ℳ = P3MicrophysicalState(z, z, z, z, qⁱ, FT(2e4), z, z, z, z, z, z)
             qᵛ⁺ˡ = Thermo.saturation_specific_humidity(T, ρ, constants, Thermo.PlanarLiquidSurface())
             rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants)
-            implicit = PPP.implicit_ice_deposition(p3.process_rates, z, one(FT), qᵛ, z, T, P, qᵛ + qⁱ,
+            implicit = PPP.implicit_ice_deposition(p3.process_rates, nothing, z, one(FT), qᵛ, z, T, P, qᵛ + qⁱ,
                                                    constants, T₀, one(FT))
             return rates, implicit, qᵛ⁺ˡ
         end
