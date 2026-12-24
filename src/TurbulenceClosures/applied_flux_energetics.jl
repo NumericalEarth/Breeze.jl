@@ -252,23 +252,6 @@ end
 @inline tke_shear_productionᶜᶜᶜ(i, j, k, grid, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, u, v) =
     @inbounds fields.cloud.P[i, j, k]
 
-@inline explicit_tke_shear_productionᶜᶜᶜ(i, j, k, grid, fields, closure_fields, u, v, injected) =
-    tke_shear_productionᶜᶜᶜ(i, j, k, grid, fields, closure_fields, u, v)
-
-@inline explicit_tke_shear_productionᶜᶜᶜ(i, j, k, grid, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, u, v, injected) =
-    explicit_shear_conversion(fields.cloud, i, j, k, injected)
-
-@inline explicit_shear_conversion(cl, i, j, k, injected) = @inbounds ifelse(injected, cl.Pˢ[i, j, k], cl.P[i, j, k])
-
-@inline explicit_tke_buoyancy_production(fields, i, j, k, B, injected) = max(zero(B), B)
-@inline explicit_tke_buoyancy_production(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, i, j, k, B, injected) =
-    explicit_buoyancy_conversion(fields.cloud, i, j, k, B, injected)
-
-solved_conversions_before_tke_solve(fields, closure, model) = false
-solved_conversions_before_tke_solve(::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, model) =
-    implicit_stage(closure, model) && AtmosphereModels.closure_prognostics_solved_last(model)
-
-AtmosphereModels.solved_after_thermodynamic_variable(::FlavorOfTKEClosure, name) = name === TKE_NAME
 AtmosphereModels.solved_before_other_variables(::FlavorOfTKEClosure, name) = name === TKE_NAME
 
 # Whether the stage solves the TKE first, with the conversions of the state of the start of the stage, and then
@@ -288,109 +271,8 @@ end
     return δ² / (ρᵢ * ρᵢ) / (2 * Δt)
 end
 
-@inline function latent_buoyancy_derivativesᶜᶜᶠ(i, j, k, cl)
-    @inbounds begin
-        bᶜᵛ = (cl.b_qᶜ[i, j, k] + cl.b_qᶜ[i, j, k-1] - cl.b_qᵛ[i, j, k] - cl.b_qᵛ[i, j, k-1]) / 2
-        bⁱᵛ = (cl.b_qⁱ[i, j, k] + cl.b_qⁱ[i, j, k-1] - cl.b_qᵛ[i, j, k] - cl.b_qᵛ[i, j, k-1]) / 2
-        bˡᵛ = (cl.b_qˡ[i, j, k] + cl.b_qˡ[i, j, k-1] - cl.b_qᵛ[i, j, k] - cl.b_qᵛ[i, j, k-1]) / 2
-    end
-    return bᶜᵛ, bⁱᵛ, bˡᵛ
-end
-
-@inline function solved_latent_conversionᶜᶜᶠ(i, j, k, grid, stratification, s, cl, Kᶜ, qʷ, θʷ)
-    @inbounds begin
-        θ⁺ = θʷ[i, j, k]
-        θ⁻ = θʷ[i, j, k-1]
-        qʷ⁺ = qʷ[i, j, k]
-        qʷ⁻ = qʷ[i, j, k-1]
-        qᶜ⁺ = distributed_condensateᶜᶜᶜ(i, j, k, grid, s)
-        qᶜ⁻ = distributed_condensateᶜᶜᶜ(i, j, k-1, grid, s)
-        Δz = Δzᶜᶜᶠ(i, j, k, grid)
-        ∂z_s = (cl.c_q[i, j, k] * (qʷ⁺ - qʷ⁻) - cl.c_θ[i, j, k] * (θ⁺ - θ⁻)) / Δz
-        ∂z_sⁱ = (cl.c_qⁱ[i, j, k] * (qʷ⁺ - qʷ⁻) - cl.c_θⁱ[i, j, k] * (θ⁺ - θ⁻)) / Δz
-        ∂z_qᶜ = (qᶜ⁺ - qᶜ⁻) / Δz
-        bᶜᵛ, bⁱᵛ, bˡᵛ = latent_buoyancy_derivativesᶜᶜᶠ(i, j, k, cl)
-        condensate = bᶜᵛ * solved_condensate_stratification(stratification, cl, i, j, k, ∂z_qᶜ, ∂z_s)
-        outside = - bⁱᵛ * cl.ηⁱ[i, j, k] * ∂z_sⁱ - bˡᵛ * cl.ηʷⁱ[i, j, k] * ∂z_s
-        return Kᶜ[i, j, k] * (condensate + outside)
-    end
-end
-
-# The condensate part of the solved latent conversion of a face, over b_qᶜ - b_qᵛ: the share η of the response of the
-# distributed condensate over an eddy time times the departure of its gradient from that of the condensate flux
-@inline solved_condensate_stratification(stratification, cl, i, j, k, ∂z_qᶜ, ∂z_s) =
-    @inbounds cl.η[i, j, k] * ∂z_qᶜ - cl.aᴺ[i, j, k] * ∂z_s
-
-@inline function solved_latent_conversionᶜᶜᶜ(i, j, k, grid, stratification, s, cl, Kᶜ, qʷ, θʷ)
-    Nz = size(grid, 3)
-    FT = grid_float_type(grid)
-    Lˡᵒʷ = ifelse(k > 1, solved_latent_conversionᶜᶜᶠ(i, j, max(k, 2), grid, stratification, s, cl, Kᶜ, qʷ, θʷ), zero(FT))
-    Lᵘᵖ = ifelse(k < Nz, solved_latent_conversionᶜᶜᶠ(i, j, min(k + 1, Nz), grid, stratification, s, cl, Kᶜ, qʷ, θʷ), zero(FT))
-    wˡᵒʷ, wᵘᵖ, ρΔz = half_cell_weights(i, j, k, grid, s.ρ)
-    return (wˡᵒʷ * Lˡᵒʷ + wᵘᵖ * Lᵘᵖ) / ρΔz
-end
-
-# The conversions of the solved fluxes, from the state the solves of momentum and of the scalars produced, given to
-# the TKE before its solve. The positive part B⁺ of the buoyancy conversion is a source. The negative part B⁻, the
-# work of the diffusivities against a stable stratification, is a sink of the TKE that the diffusivities make
-# proportional to e, with the rate -B⁻ / e; it is taken in backward Euler, e ← e / (1 - Δt B⁻ / e), so the TKE pays
-#
-#     e - e / (1 - Δt B⁻ / e) = e x / (e + x),   x = -Δt B⁻ ≥ 0,
-#
-# which is -Δt B⁻ as Δt → 0 and never more than e, however large -Δt B⁻ / e is. Taken explicitly, the sink would
-# overshoot e wherever -Δt B⁻ / e > 1 / (1 + Δt ω) (ω the dissipation rate), and the TKE of a stable layer would flip
-# from step to step. What the TKE does not pay of -Δt B⁻ the internal energy pays (`_correct_tke_to_solved_conversions!`),
-# so that the energy closes. The sink is the solved conversion's, so the solve itself keeps only the dissipation rate.
-# A stratification that transports the distributed water itself has done so before (`closure_before_implicit_solve!`),
-# so the buoyancy conversion is that of the fluxes it applied: their work enters with the solved conversions.
-@kernel function _give_solved_conversions!(ρe, Lᵉ, cl, grid, closure, s, Kᶜ, Kᵘ, ρu, ρv)
-    i, j, k = @index(Global, NTuple)
-    u = XFaceVelocity(ρu, s.ρᵈ, grid)
-    v = YFaceVelocity(ρv, s.ρᵈ, grid)
-    closure_ij = getclosure(i, j, closure)
-    θʷ, qʷ, _ = distributed_water(s, grid)
-    Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
-    Δt = @inbounds cl.stage_time_step[1, 1, 1]
-    Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, cl, Δt)
-    stratification = latent_stratification(closure_ij.static_stability)
-    Bᴸⁱ = solved_latent_conversionᶜᶜᶜ(i, j, k, grid, stratification, s, cl, Kᶜ, qʷ, θʷ)
-    # With the work of a transport of the distributed water that preceded this solve (`transport_distributed_water!`)
-    Bˢᵒˡ = with_transport_work(Bᵖ + Bᴸⁱ, distributed_water_transport_work(stratification, cl, i, j, k))
-    Pⁱ = Pᵖ + Dᵘ
-    Bⁱ = max(Bˢᵒˡ, zero(Bᵖ))
-    x = -Δt * min(Bˢᵒˡ, zero(Bᵖ))
-    ℂᴾ = shear_production_fraction(closure_ij.stability_functions)
-    active = !inactive_cell(i, j, k, grid)
-    @inbounds begin
-        ρᵢ = s.ρ[i, j, k]
-        e = ρe[i, j, k] / ρᵢ
-        paid = ifelse(e > 0, e * x / (e + x), zero(e))
-        ω = cl.ωᴰ[i, j, k] # the dissipation rate of the evaluation of the closure
-        cl.Pⁱ[i, j, k] = Pⁱ
-        cl.Bⁱ[i, j, k] = Bⁱ
-        cl.Bᴸⁱ[i, j, k] = Bᴸⁱ
-        cl.Bⁱ⁻[i, j, k] = -paid / Δt * active
-        cl.ωᴮ[i, j, k] = 0
-        Lᵉ[i, j, k] = -ω * active
-        ρe[i, j, k] += ρᵢ * (Δt * (ℂᴾ * Pⁱ + Bⁱ) - paid) * active
-    end
-end
-
-function give_solved_conversions!(closure_fields, closure, model)
-    grid = model.grid
-    cl = closure_fields.subgrid_cloud.cloud
-    s = applied_flux_state(model)
-    fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
-    launch!(grid.architecture, grid, :xyz, _give_solved_conversions!, model.tracers[TKE_NAME], closure_fields.Lᵉ, cl, grid,
-            closure, s, closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv)
-    return nothing
-end
-
-@inline explicit_buoyancy_conversion(cl, i, j, k, B, injected) =
-    @inbounds ifelse(injected, max(cl.Bˢ[i, j, k], zero(B)), max(B, zero(B)))
-
-@inline stage_state_conversion(cl, i, j, k, injected) =
-    @inbounds cl.Pˢ[i, j, k] + cl.Bˢ[i, j, k] + ifelse(injected, zero(cl.Bᴸ[i, j, k]), cl.Bᴸ[i, j, k])
+# The conversions of the state of the start of the stage
+@inline stage_state_conversion(cl, i, j, k) = @inbounds cl.Pˢ[i, j, k] + cl.Bˢ[i, j, k] + cl.Bᴸ[i, j, k]
 
 #####
 ##### The TKE of the buoyancy sink rate
@@ -407,7 +289,7 @@ end
 # Kᶜ = 𝕊ᶜ ℓ u carry the TKE through the turbulent velocity u of the faces. The sink rate ωᴮ = -B⁻ / ū² of the
 # evaluation of the closure divides by the same half-cell sum of u², so that ωᴮ = 𝕊ᶜ ℓ N² / u for one face: of the
 # order of N wherever the mixing length is the buoyancy length u / N, however small e is. (The vertically implicit
-# stages take the solved conversion in backward Euler instead, `_give_solved_conversions!`.)
+# stages take the solved conversion in backward Euler instead, `_take_stable_conversion!`.)
 @inline function applied_flux_buoyancy_sink_tke(i, j, k, grid, closure, e)
     FT = grid_float_type(grid)
     Nz = size(grid, 3)
@@ -467,11 +349,12 @@ function AtmosphereModels.build_closure_stage_storage(::TKEClosureFields{<:Any, 
     return (; exchange, recombined_exchange = CenterField(grid), momentum)
 end
 
-@kernel function _store_stage_exchange!(x, cl, injected)
+@kernel function _store_stage_exchange!(x, cl)
     i, j, k = @index(Global, NTuple)
-    @inbounds x[i, j, k] = stage_state_conversion(cl, i, j, k, injected) -
-                           explicit_shear_conversion(cl, i, j, k, injected) -
-                           explicit_buoyancy_conversion(cl, i, j, k, cl.B[i, j, k], injected)
+    @inbounds begin
+        B = cl.B[i, j, k]
+        x[i, j, k] = stage_state_conversion(cl, i, j, k) - cl.P[i, j, k] - max(B, zero(B))
+    end
 end
 
 @kernel function _recombine_stage_exchange!(X, x, b)
@@ -510,7 +393,7 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
     storage = recombination.storage
     i = recombination.stage
 
-    launch!(arch, grid, :xyz, _store_stage_exchange!, storage.exchange[i], cl, solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model))
+    launch!(arch, grid, :xyz, _store_stage_exchange!, storage.exchange[i], cl)
     launch!(arch, grid, :xyz, _recombine_stage_exchange!, storage.recombined_exchange,
             storage.exchange[1:i], recombination.tendency_weights)
 
@@ -537,8 +420,7 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEC
     cl = closure_fields.subgrid_cloud.cloud
     fill!(cl.stage_time_step, Δt)
     grid = model.grid
-    injected = solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model)
-    launch!(grid.architecture, grid, :xyz, _store_stage_exchange!, recombination.storage.recombined_exchange, cl, injected)
+    launch!(grid.architecture, grid, :xyz, _store_stage_exchange!, recombination.storage.recombined_exchange, cl)
     fill!(cl.stage_combination, 0)
     return nothing
 end
@@ -563,21 +445,20 @@ function AtmosphereModels.closure_before_implicit_solve!(closure_fields::TKEClos
     name === :ρv && (interior(cl.ρv⁻) .= interior(model.momentum.ρv); fill_halo_regions!(cl.ρv⁻))
     pre = closure_fields.subgrid_cloud.presolve
     name ∈ keys(pre) && (parent(pre[name]) .= parent(Oceananigans.prognostic_fields(model)[name]))
-    if name === TKE_NAME && solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model)
-        # The TKE is solved last: the distributed water is transported from the state the solves of the scalars and of
-        # the thermodynamic variable produced, before the TKE takes the conversions of that state
-        transport_distributed_water!(latent_stratification(closure_static_stability(closure)), closure_fields, closure, model,
-                                     cl.stage_time_step)
-        give_solved_conversions!(closure_fields, closure, model)
-    end
     name === TKE_NAME && tke_solved_first(closure_fields.subgrid_cloud, closure, model) &&
         take_stable_conversion!(closure_fields, closure, model)
     return nothing
 end
 
 # The TKE solved first in a stage takes the buoyancy conversion of the start of the stage: its positive part in the
-# stage tendency, and its negative part B⁻ in backward Euler, as the sink of the solved conversions
-# (`_give_solved_conversions!`): the TKE pays e x / (e + x), x = -Δt B⁻. The solve keeps the dissipation rate alone.
+# stage tendency, and its negative part B⁻ in backward Euler. B⁻, the work of the diffusivities against a stable
+# stratification, is a sink that the diffusivities make proportional to e, with the rate -B⁻ / e, so the TKE pays
+#
+#     e - e / (1 - Δt B⁻ / e) = e x / (e + x),   x = -Δt B⁻ ≥ 0,
+#
+# which is -Δt B⁻ as Δt → 0 and never more than e, however large -Δt B⁻ / e is. Taken explicitly, the sink would
+# overshoot e wherever -Δt B⁻ / e > 1 / (1 + Δt ω) (ω the dissipation rate), and the TKE of a stable layer would flip
+# from step to step. The solve keeps the dissipation rate alone.
 @kernel function _take_stable_conversion!(ρe, Lᵉ, cl, grid, ρ)
     i, j, k = @index(Global, NTuple)
     active = !inactive_cell(i, j, k, grid)
@@ -635,10 +516,9 @@ function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::TK
     fields = closure_fields.subgrid_cloud
     grid = model.grid
     ρθ = distribution_potential_temperature_density(model)
-    solved_conversions_before_tke_solve(fields, closure, model) ||
-        launch!(grid.architecture, grid, :xyz, _heat_by_implicit_dissipation!, ρθ,
-                fields.cloud, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME], total_density(model.dynamics),
-                continuity_density(model.dynamics), Δt)
+    launch!(grid.architecture, grid, :xyz, _heat_by_implicit_dissipation!, ρθ,
+            fields.cloud, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME], total_density(model.dynamics),
+            continuity_density(model.dynamics), Δt)
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     name ∈ keys(fields.presolve) && (parent(fields.presolve[name]) .= parent(ρθ))
     return nothing
@@ -662,7 +542,7 @@ end
     return nothing
 end
 
-@kernel function _correct_tke_to_solved_conversions!(ρe, cl, budget, grid, closure, s, Kᶜ, Kᵘ, ρu, ρv, Lᵉ, Δt, X, injected, solved_first)
+@kernel function _correct_tke_to_solved_conversions!(ρe, cl, budget, grid, closure, s, Kᶜ, Kᵘ, ρu, ρv, Δt, X, solved_first)
     i, j, k = @index(Global, NTuple)
     u = XFaceVelocity(ρu, s.ρᵈ, grid)
     v = YFaceVelocity(ρv, s.ρᵈ, grid)
@@ -673,37 +553,22 @@ end
         e = ρe[i, j, k] / ρᵢ
         Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, cl, Δt)
         B = cl.B[i, j, k]
-        Pⁱ = ifelse(injected, cl.Pⁱ[i, j, k], zero(e))
-        Bⁱ = ifelse(injected, cl.Bⁱ[i, j, k], zero(e))
-        Bᴸⁱ = ifelse(injected, cl.Bᴸⁱ[i, j, k], zero(e))
-        Pᵉ = explicit_shear_conversion(cl, i, j, k, injected)
-        Bᵉ = explicit_buoyancy_conversion(cl, i, j, k, B, injected)
-        given = Pᵉ + Pⁱ + Bᵉ + Bⁱ - cl.ωᴮ[i, j, k] * e
-        stage_state = stage_state_conversion(cl, i, j, k, injected)
-        converted = with_transport_work(Pᵖ + Dᵘ + Bᵖ + Bᴸⁱ + stage_state, Wᵗ)
-        ε = (-Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e
-        ℂᴾ = shear_production_fraction(getclosure(i, j, closure).stability_functions)
-        cl.Bᴸⁱ[i, j, k] = Bᴸⁱ
+        given = cl.P[i, j, k] + max(B, zero(B)) - cl.ωᴮ[i, j, k] * e
+        stage_state = stage_state_conversion(cl, i, j, k)
+        converted = with_transport_work(Pᵖ + Dᵘ + Bᵖ + stage_state, Wᵗ)
         active = !inactive_cell(i, j, k, grid)
-        # The negative solved buoyancy conversion B⁻, of which the TKE paid Bⁱ⁻ before its solve: it is not given
-        # again, and the internal energy pays what the TKE did not, Bⁱ⁻ - B⁻ ≥ 0
-        B⁻ = ifelse(injected, with_transport_work(Bᵖ + Bᴸⁱ, Wᵗ) - Bⁱ, zero(e))
-        unpaid = ifelse(injected, cl.Bⁱ⁻[i, j, k] - B⁻, zero(e))
-        net = net_stage_conversion(X, i, j, k, converted, given,
-                                   with_transport_work(Pᵖ + Dᵘ - Pⁱ + Bᵖ + Bᴸⁱ - Bⁱ + cl.ωᴮ[i, j, k] * e, Wᵗ)) - B⁻
+        net = net_stage_conversion(X, i, j, k, converted, given, with_transport_work(Pᵖ + Dᵘ + Bᵖ + cl.ωᴮ[i, j, k] * e, Wᵗ))
         # Solved first, the TKE keeps what it took of the conversions of the start of the stage; the internal energy
         # takes their difference from the conversions of the solves, net - Bⁱ⁻
-        unpaid = ifelse(solved_first, cl.Bⁱ⁻[i, j, k] - net, unpaid)
+        unpaid = ifelse(solved_first, cl.Bⁱ⁻[i, j, k] - net, zero(net))
         net = ifelse(solved_first, zero(net), net)
         ρe⁺ = ρe[i, j, k] + (Δt * ρᵢ * net + cl.stage_combination[i, j, k]) * active
         ρe⁺′ = ifelse(ρe⁺ < 0, min(ρe[i, j, k], zero(ρe⁺)), ρe⁺)
         shortfall = ρe⁺′ - ρe⁺ + Δt * ρᵢ * unpaid * active # energy the TKE did not pay
         ρe[i, j, k] = ρe⁺′
-        store_stage_energy_budget!(budget, cl, i, j, k, Pᵖ + Dᵘ, Bᵖ, Pᵉ + Bᵉ + (1 - ℂᴾ) * Pⁱ, stage_state, shortfall)
-        heating = ifelse(injected, Δt * ρᵢ * (ε + (1 - ℂᴾ) * Pⁱ - Bᴸⁱ), zero(e))
-        cl.ε[i, j, k] = ifelse(injected, ε, cl.ε[i, j, k])
-        # heating and shortfall are energies per volume; the potential temperature density is per ρᵈ
-        cl.after_solves_ρθ[i, j, k] = (heating - shortfall) * (s.ρᵈ[i, j, k] / ρᵢ) / cl.ĉᵖΠ[i, j, k] * active
+        store_stage_energy_budget!(budget, cl, i, j, k, Pᵖ + Dᵘ, Bᵖ, cl.P[i, j, k] + max(B, zero(B)), stage_state, shortfall)
+        # The shortfall is an energy per volume; the potential temperature density is per ρᵈ
+        cl.after_solves_ρθ[i, j, k] = - shortfall * (s.ρᵈ[i, j, k] / ρᵢ) / cl.ĉᵖΠ[i, j, k] * active
     end
 end
 
@@ -715,9 +580,8 @@ end
 # The vertical transport of the distributed water qʷ = qᵛ + qᶜˡ by a stratification that transports it itself, in
 # place of the downgradient fluxes of vapor and cloud liquid of the solves (see `tracer_diffusivity_field`), from the
 # state the solves produced; `nothing` for a stratification that does not. It follows the solves of the scalars and of
-# the thermodynamic variable: after every solve of a stage that solves the TKE first, and just before the solve of the
-# TKE of a stage that solves it last, whose solved conversions then hold the work of the transport. `Δt` is the time
-# step of the stage, a number or the stored `stage_time_step` (see `time_step_value`).
+# the thermodynamic variable. `Δt` is the time step of the stage, a number or the stored `stage_time_step` (see
+# `time_step_value`).
 transport_distributed_water!(stratification, closure_fields, closure, model, Δt) = nothing
 
 # The time step of a stage inside a kernel, from a number or from the field that stores it
@@ -732,8 +596,7 @@ transport_distributed_water!(stratification, closure_fields, closure, model, Δt
 
 function AtmosphereModels.closure_after_implicit_solves!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
                                                           closure::FlavorOfTKEClosure, model, Δt)
-    solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model) ||
-        transport_distributed_water!(latent_stratification(closure_static_stability(closure)), closure_fields, closure, model, Δt)
+    transport_distributed_water!(latent_stratification(closure_static_stability(closure)), closure_fields, closure, model, Δt)
     implicit_stage(closure, model) || return nothing
     grid = model.grid
     cl = closure_fields.subgrid_cloud.cloud
@@ -742,9 +605,8 @@ function AtmosphereModels.closure_after_implicit_solves!(closure_fields::TKEClos
     fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
     launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl,
             closure_fields.subgrid_cloud.budget, grid, closure, s,
-            closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv, closure_fields.Lᵉ, Δt,
+            closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv, Δt,
             recombined_stage_exchange(AtmosphereModels.closure_stage_storage(model.timestepper)),
-            solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model),
             tke_solved_first(closure_fields.subgrid_cloud, closure, model))
     launch!(grid.architecture, grid, :xyz, _apply_after_solves_heating!, s.ρθ, cl)
     return nothing
@@ -774,12 +636,11 @@ end
 
 add_shear_production_heating!(Gⁿ, stability_functions, fields, closure_fields, closure, model) = nothing
 
-@kernel function _add_shear_production_heating!(Gρθ, grid, closure, cl, ρ, injected)
+@kernel function _add_shear_production_heating!(Gρθ, grid, closure, cl, ρ)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     ℂᴾ = shear_production_fraction(closure_ij.stability_functions)
-    P = explicit_shear_conversion(cl, i, j, k, injected)
-    @inbounds Gρθ[i, j, k] += ρ[i, j, k] * (1 - ℂᴾ) * P / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
+    @inbounds Gρθ[i, j, k] += ρ[i, j, k] * (1 - ℂᴾ) * cl.P[i, j, k] / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
 end
 
 function add_shear_production_heating!(Gⁿ, ::ColumnStabilityDamping, fields::SubgridCloudFields{<:AppliedFluxEnergetics},
@@ -787,7 +648,7 @@ function add_shear_production_heating!(Gⁿ, ::ColumnStabilityDamping, fields::S
     grid = model.grid
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     launch!(grid.architecture, grid, :xyz, _add_shear_production_heating!, Gⁿ[name], grid, closure, fields.cloud,
-            continuity_density(model.dynamics), solved_conversions_before_tke_solve(fields, closure, model))
+            continuity_density(model.dynamics))
     return nothing
 end
 
@@ -1049,21 +910,13 @@ end
     instantaneous = Val(AtmosphereModels.instantaneous_phase_relaxation(s.microphysics))
     η, ηⁱ, ηʷⁱ = saturated_response_sharesᶜᶜᶠ(instantaneous, tₑ, aʷ, i, j, k, grid, s, cl)
     ΔN²ᴸ = η * bᶜᵛ * (∂z_qᶜ - aʷ * ∂z_s) - ηⁱ * bⁱᵛ * ∂z_sⁱ - ηʷⁱ * bˡᵛ * ∂z_s
-    return (; ΔN²ᴸ, η, ηⁱ, ηʷⁱ, aᴺ = η * aʷ, c_q, c_θ, c_qⁱ, c_θⁱ)
+    return (; ΔN²ᴸ)
 end
 
 @inline function store_latent_correction!(stratification, cl, i, j, k, interior, aʷ, L)
     FT = typeof(L.ΔN²ᴸ)
     @inbounds begin
         cl.aʷ[i, j, k] = ifelse(interior, aʷ, zero(FT))
-        cl.aᴺ[i, j, k] = ifelse(interior, L.aᴺ, zero(FT))
-        cl.c_θ[i, j, k] = ifelse(interior, L.c_θ, zero(FT))
-        cl.c_q[i, j, k] = ifelse(interior, L.c_q, zero(FT))
-        cl.c_θⁱ[i, j, k] = ifelse(interior, L.c_θⁱ, zero(FT))
-        cl.c_qⁱ[i, j, k] = ifelse(interior, L.c_qⁱ, zero(FT))
-        cl.η[i, j, k] = ifelse(interior, L.η, zero(FT))
-        cl.ηⁱ[i, j, k] = ifelse(interior, L.ηⁱ, zero(FT))
-        cl.ηʷⁱ[i, j, k] = ifelse(interior, L.ηʷⁱ, zero(FT))
         cl.ΔN²ᴸ[i, j, k] = ifelse(interior, L.ΔN²ᴸ, zero(FT))
     end
     return nothing
@@ -1141,7 +994,6 @@ end
 draw_latent_conversion!(Gⁿ, fields, closure, model) = nothing
 
 function draw_latent_conversion!(Gⁿ, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, model)
-    solved_conversions_before_tke_solve(fields, closure, model) && return nothing
     grid = model.grid
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     launch!(grid.architecture, grid, :xyz, _draw_latent_conversion!, Gⁿ[name], grid, fields.cloud, continuity_density(model.dynamics))

@@ -171,11 +171,11 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
 
     Δρe = sum(Δzᶜ .* (ρe .- budget_column(pre.ρe)))
     given_explicitly = Δt * sum(ρ .* Δzᶜ .* budget_column(budget.given))
-    converted = Δt * sum(ρ .* Δzᶜ .* (budget_column(budget.Pᵖ) .+ budget_column(budget.Bᵖ) .+ budget_column(cl.Bᴸⁱ) .+ budget_column(budget.stage_surface)))
+    converted = Δt * sum(ρ .* Δzᶜ .* (budget_column(budget.Pᵖ) .+ budget_column(budget.Bᵖ) .+ budget_column(budget.stage_surface)))
     dissipated = Δt * sum(ρ .* Δzᶜ .* budget_column(cl.ε))
     shortfall = sum(Δzᶜ .* budget_column(budget.shortfall)) # paid by the internal energy instead of the TKE
     combination = sum(Δzᶜ .* budget_column(cl.stage_combination)) # the kinetic energy the stage combination removed
-    solved = Δt * sum(ρ .* Δzᶜ .* (budget_column(budget.Pᵖ) .+ budget_column(budget.Bᵖ) .+ budget_column(cl.Bᴸⁱ)))
+    solved = Δt * sum(ρ .* Δzᶜ .* (budget_column(budget.Pᵖ) .+ budget_column(budget.Bᵖ)))
     given_rate = sum(ρ .* Δzᶜ .* budget_column(budget.given))
     stage_state_rate = sum(ρ .* Δzᶜ .* budget_column(budget.stage_surface))
     return (; ΔKE, Δhᵈ, Δhᵈ_rounding, Δρe, given_explicitly, converted, dissipated, shortfall, combination, solved, given_rate, stage_state_rate,
@@ -358,13 +358,9 @@ end
     @test maximum(abs, P) > 0
     scale = maximum(abs, ρ .* P)
     # SSPRungeKutta3 solves the TKE first, so the stage tendency carries the whole shear production
-    injected = Breeze.TurbulenceClosures.solved_conversions_before_tke_solve(shoc.closure_fields.subgrid_cloud, shoc.closure, shoc)
-    @test !injected
     @test Breeze.TurbulenceClosures.tke_solved_first(shoc.closure_fields.subgrid_cloud, shoc.closure, shoc)
-    Pᵉ = injected ? budget_column(cl.Pˢ) : P
-    scale = maximum(abs, ρ .* Pᵉ)
-    @test Gᵉ(whole) .- Gᵉ(shoc) ≈ 0.9 .* ρ .* Pᵉ rtol=1e-10 atol=1e-12 * scale
-    @test ĉᵖΠ .* (Gᶿ(shoc) .- Gᶿ(whole)) ≈ 0.9 .* ρ .* Pᵉ rtol=1e-10 atol=1e-12 * scale
+    @test Gᵉ(whole) .- Gᵉ(shoc) ≈ 0.9 .* ρ .* P rtol=1e-10 atol=1e-12 * scale
+    @test ĉᵖΠ .* (Gᶿ(shoc) .- Gᶿ(whole)) ≈ 0.9 .* ρ .* P rtol=1e-10 atol=1e-12 * scale
 end
 
 #####

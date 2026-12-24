@@ -755,24 +755,6 @@ closure_before_implicit_solve!(closure_fields, closure, model, name) = nothing
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Whether the closure asks for the vertically implicit solve of its prognostic `name` to follow the solve of the
-thermodynamic variable, so that it can form, before that solve, what the solves of momentum, the tracers and the
-thermodynamic variable converted. Time steppers for which [`closure_prognostics_solved_last`](@ref) holds honor it.
-"""
-solved_after_thermodynamic_variable(closure, name) = false
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Whether a stage of the time stepper of `model` solves momentum, then the tracers, then the thermodynamic variable,
-and last the closure's prognostics for which [`solved_after_thermodynamic_variable`](@ref) holds, calling
-`closure_before_implicit_solve!` just before each of these. `false` unless a time stepper says so.
-"""
-closure_prognostics_solved_last(model) = false
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
 Whether the closure asks for the vertically implicit solve of its prognostic `name` to come first in a stage, before
 the solves of momentum and the tracers, so that their diffusivities can be those of the prognostic it solved. Time
 steppers for which [`closure_prognostics_solved_first`](@ref) holds honor it.
@@ -897,7 +879,6 @@ member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple{}}, part
 member_recombination(r::SingleStateRecombination{<:Tuple}, part) = SingleStateRecombination(part(r.storage))
 member_recombination(r::SingleStateRecombination{<:Tuple{}}, part) = r
 
-solved_after_thermodynamic_variable(closures::Tuple, name) = any(closure -> solved_after_thermodynamic_variable(closure, name), closures)
 solved_before_other_variables(closures::Tuple, name) = any(closure -> solved_before_other_variables(closure, name), closures)
 
 build_closure_stage_storage(closure_fields::Tuple, closures::Tuple, grid, stages) =

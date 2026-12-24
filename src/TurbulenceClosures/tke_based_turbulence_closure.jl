@@ -659,7 +659,7 @@ end
     return ω + ωᴮ
 end
 
-# The dissipation rate alone, for the solves that replace the buoyancy sink rate (`_give_solved_conversions!`)
+# The dissipation rate alone, for the solves that replace the buoyancy sink rate (`_take_stable_conversion!`)
 @inline store_dissipation_rate!(fields, i, j, k, ω) = nothing
 
 @inline tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields) =
@@ -746,16 +746,16 @@ compute_subgrid_cloud!(::Nothing, closure_fields, closure, model, tracers, param
 @inline explicit_tke_sinks(i, j, k, grid, ::TKEBasedTurbulenceClosure{<:ExplicitTimeDiscretization},
                            closure_fields, e) = @inbounds closure_fields.Lᵉ[i, j, k] * e
 
-@kernel function _add_tke_tendencies!(Gρe, grid, closure, closure_fields, velocities, ρe, ρ, injected)
+@kernel function _add_tke_tendencies!(Gρe, grid, closure, closure_fields, velocities, ρe, ρ)
     i, j, k = @index(Global, NTuple)
 
     closure_ij = getclosure(i, j, closure)
 
     u, v = velocities.u, velocities.v
     P = shear_production_fraction(closure_ij.stability_functions) *
-        explicit_tke_shear_productionᶜᶜᶜ(i, j, k, grid, closure_fields.subgrid_cloud, closure_fields, u, v, injected)
+        tke_shear_productionᶜᶜᶜ(i, j, k, grid, closure_fields.subgrid_cloud, closure_fields, u, v)
     B = tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields)
-    B⁺ = explicit_tke_buoyancy_production(closure_fields.subgrid_cloud, i, j, k, B, injected)
+    B⁺ = max(B, zero(B))
 
     ρᵢ = @inbounds ρ[i, j, k]
     e = @inbounds ρe[i, j, k] / ρᵢ
@@ -779,7 +779,7 @@ function launch_add_tke_tendencies!(Gⁿ, closure_fields, closure, model)
 
     launch!(arch, grid, :xyz, _add_tke_tendencies!,
             Gⁿ[TKE_NAME], grid, closure, closure_fields,
-            model.velocities, model.tracers[TKE_NAME], ρ, solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model))
+            model.velocities, model.tracers[TKE_NAME], ρ)
 
     add_dissipative_heating!(Gⁿ, closure_fields.subgrid_cloud, closure_fields, closure, model)
     add_shear_production_heating!(Gⁿ, closure_stability_functions(closure), closure_fields.subgrid_cloud, closure_fields, closure, model)

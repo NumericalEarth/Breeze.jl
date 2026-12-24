@@ -211,17 +211,14 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
 end
 
 function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
-    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bᴸⁱ, :Bⁱ, :Bⁱ⁻, :ωᴰ, :P, :Pⁱ, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :b_qᶜ, :ĉᵖΠ, :ε, :after_solves_ρθ, :stage_combination,
+    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bⁱ⁻, :ωᴰ, :P, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :b_qᶜ, :ĉᵖΠ, :ε, :after_solves_ρθ, :stage_combination,
                                                      cell_saturation_field_names...))
-    faces = (aʷ = ZFaceField(grid), ΔN²ᴸ = ZFaceField(grid), c_q = ZFaceField(grid), c_θ = ZFaceField(grid),
-             ηⁱ = ZFaceField(grid), ηʷⁱ = ZFaceField(grid), c_qⁱ = ZFaceField(grid), c_θⁱ = ZFaceField(grid))
-    return merge(centers, faces, (ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
-                                  stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
+    return merge(centers, (aʷ = ZFaceField(grid), ΔN²ᴸ = ZFaceField(grid), ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
+                           stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
 end
 
-# The fields of the latent correction particular to its stratification: the share η of the response of the distributed
-# condensate over an eddy time and the share aᴺ = η aʷ of the flux of the potential liquid that condenses
-latent_correction_fields(grid, stratification) = (aᴺ = ZFaceField(grid), η = ZFaceField(grid))
+# The fields of the latent correction particular to its stratification
+latent_correction_fields(grid, stratification) = NamedTuple()
 
 # The cell thermodynamics that depend on the state alone, stored once per evaluation of the closure fields
 # (`store_cell_saturation_thermodynamics!`): the saturated condensate coefficients of the distributed water, the
