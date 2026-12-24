@@ -75,7 +75,7 @@ function average_solve_cos_zenith!(cos_zenith, sunlit_duration, solar_position::
         datetime = midnight
     end
 
-    cos_zenith ./= ifelse.(sunlit_duration .> 0, sunlit_duration, 1)
+    vec(cos_zenith) ./= ifelse.(vec(sunlit_duration) .> 0, vec(sunlit_duration), 1)   # either may be a vector or a matrix
     return nothing
 end
 
@@ -90,9 +90,10 @@ convert_solar_coordinate(FT, coordinate::Tuple) = FT.(coordinate)
     angular_speed = 2oftype(first_angle, π) / 86400
     integral, sunlit_angle = sunlit_cosine_integral(cosine_offset, cosine_amplitude,
                                                   first_angle + deg2rad(longitude), angular_speed * duration)
-    c = column_index(i, j, grid.Nx)
+    c = column_index(cos_zenith, i, j, grid.Nx)
+    d = column_index(sunlit_duration, i, j, grid.Nx)
     @inbounds begin
         cos_zenith[c] += integral / angular_speed
-        sunlit_duration[c] += sunlit_angle / angular_speed
+        sunlit_duration[d] += sunlit_angle / angular_speed
     end
 end

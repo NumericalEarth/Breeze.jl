@@ -50,7 +50,7 @@ using Oceananigans.Operators:
     Axᶠᶜᶜ, Ayᶜᶠᶜ, V⁻¹ᶜᶜᶜ
 
 using Oceananigans.Utils: launch!
-using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
+using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU
 using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_node,
@@ -218,6 +218,23 @@ fill_architecture_halos!(fields, arch) = fill_halo_regions!(fields)
 # like those of distributed ranks. Horizontal momentum is filled as a pair, `(ρu′, ρv′)`, since a
 # Yin-Yang grid rotates it across panels.
 fill_substep_halos!(fields, grid::MultiRegionGrids) = fill_halo_regions!(fields)
+
+# The halos of the predictor (ρθ)′★, of which the vertical momentum solve reads the bottom and top. Over terrain
+# it also reads the neighboring columns, for the slope correction of the pressure gradient. The regions of a
+# multi-region grid need no exchange otherwise.
+fill_predictor_halos!(ρθ′★, dynamics) = fill_predictor_halos!(ρθ′★, dynamics, ρθ′★.grid)
+fill_predictor_halos!(ρθ′★, dynamics, grid) = fill_halo_regions!(ρθ′★)
+
+function fill_predictor_halos!(ρθ′★, dynamics, grid::MultiRegionGrids)
+    @apply_regionally fill_bottom_and_top_halo!(ρθ′★.data, ρθ′★.boundary_conditions, ρθ′★.indices,
+                                                instantiated_location(ρθ′★), grid)
+    return nothing
+end
+
+# The halos of (ρθ)′ˢ⁻, which `_build_predictors!` copies from the interior of (ρθ)′. The regions of a multi-region
+# grid exchanged those of (ρθ)′ when it was computed, so they are copied too.
+stash_previous_halos!(ρθ′ˢ⁻, ρθ′, grid) = nothing
+stash_previous_halos!(ρθ′ˢ⁻, ρθ′, grid::MultiRegionGrids) = copy_parent!(ρθ′ˢ⁻, ρθ′)
 
 # TODO: delete this block once Oceananigans' topology-aware operators dispatch on every `AbstractGrid`
 # and include the interpolations (CliMA/Oceananigans.jl#6520), and import `δxTᶠᵃᵃ`, `δyTᵃᶠᵃ`,
@@ -952,7 +969,7 @@ end
 # `finalize_time_averaged_velocity!` normalizes it (see Section 10).
 function remove_moisture_content!(substepper::AcousticSubstepper, model, U⁰, Δτ)
     grid = model.grid
-    fill_integrated_momentum_halos!(substepper, model)
+    fill_stage_end_integrated_momentum_halos!(substepper, model, grid)
     @apply_regionally launch!(architecture(grid), grid, :xyz, _remove_moisture_content!,
                               substepper.density_potential_temperature_perturbation,
                               substepper.stage_end_moisture_content,
@@ -967,6 +984,10 @@ function fill_integrated_momentum_halos!(substepper, model)
     fill_substep_halos!((M.u, M.v), model)
     return nothing
 end
+
+# A multi-region grid has exchanged them with the last momentum perturbation (`fill_final_momentum_halos!`)
+fill_stage_end_integrated_momentum_halos!(substepper, model, grid) = fill_integrated_momentum_halos!(substepper, model)
+fill_stage_end_integrated_momentum_halos!(substepper, model, ::MultiRegionGrids) = nothing
 
 # The arguments of `fast_content_divergence` after the indices, up to the substep size.
 function fast_content_arguments(substepper, model, U⁰)
@@ -1514,13 +1535,22 @@ function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_
     # The only fill of the ρ′ halos in the stage: no substep kernel reads ρ′ off its own column, and the
     # k = 0, Nz+1 values that `_build_vertical_rhs!` reads only feed its discarded boundary rows. Filled
     # here, with (ρθ)′ and its stash in one launch per side, so those discarded reads stay finite.
-    fill_halo_regions!((substepper.density_perturbation,
-                        substepper.density_potential_temperature_perturbation,
-                        substepper.previous_density_potential_temperature_perturbation))
-    fill_horizontal_velocity_halos!(substepper.momentum_perturbation)
+    fill_perturbation_halos!((substepper.density_perturbation,
+                              substepper.density_potential_temperature_perturbation,
+                              substepper.previous_density_potential_temperature_perturbation),
+                             substepper.momentum_perturbation, model.grid)
 
     return nothing
 end
+
+function fill_perturbation_halos!(scalars, momentum, grid)
+    fill_halo_regions!(scalars)
+    fill_horizontal_velocity_halos!(momentum)
+    return nothing
+end
+
+fill_perturbation_halos!(scalars, momentum, grid::MultiRegionGrids) =
+    fill_halos_together!((scalars..., horizontal_and_vertical(momentum)...))
 
 function launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual)
     grid = model.grid
@@ -1923,9 +1953,7 @@ fill_residual_halos!(residual::NamedTuple, model, grid::MultiRegionGrids) = fill
 fill_residual_field_halos!(residual, grid) = foreach(fill_halo_regions!, residual)
 
 function fill_residual_field_halos!(residual, grid::MultiRegionGrids)
-    fill_halo_regions!((residual.ρu, residual.ρv))
-    fill_halo_regions!((residual.ρ, residual.ρᵡ))
-    fill_halo_regions!(residual.ρw)
+    fill_halos_together!(((residual.ρu, residual.ρv), residual.ρ, residual.ρᵡ, residual.ρw))
     return nothing
 end
 
@@ -2344,8 +2372,18 @@ end
 # multi-region grids, and enforce impenetrability, as the loop does after its explicit horizontal step.
 function finish_horizontal_momentum_perturbations!(model, substepper, stage)
     close_horizontal_momentum_substeps!(horizontal_substep_form(model.timestepper), substepper, model, stage.Δτ)
-    fill_substep_halos!((substepper.momentum_perturbation.u, substepper.momentum_perturbation.v), model)
+    fill_final_momentum_halos!(substepper, model, model.grid)
     @apply_regionally enforce_wall_impenetrability!(substepper, regional_substep_view(model))
+    return nothing
+end
+
+fill_final_momentum_halos!(substepper, model, grid) =
+    fill_substep_halos!((substepper.momentum_perturbation.u, substepper.momentum_perturbation.v), model)
+
+# With the momentum summed over the substeps, which the end of the stage reads
+function fill_final_momentum_halos!(substepper, model, ::MultiRegionGrids)
+    ρ𝐮′, M = substepper.momentum_perturbation, substepper.time_averaged_velocities
+    fill_halos_together!(((ρ𝐮′.u, ρ𝐮′.v), (M.u, M.v)))
     return nothing
 end
 
@@ -2480,13 +2518,16 @@ separate_divergence_damping(::ThermalDivergenceDamping) = NoDivergenceDamping()
 # The fields whose halos are exchanged after `_post_solve_recovery!` on a distributed grid, in one
 # launch per side: (ρθ)′, whose horizontal and vertical neighbors the next substep reads, and what
 # the damping reads next to it. Nothing else read off-column is written in a substep except (ρu)′, (ρv)′.
-post_recovery_halo_fields(damping, substepper) = (substepper.density_potential_temperature_perturbation,)
+post_recovery_halo_fields(damping, substepper, grid) = (substepper.density_potential_temperature_perturbation,)
 
 # `ThermalDivergenceDamping` differentiates (ρθ)′ − (ρθ)′ˢ⁻ horizontally, and reads no halo of
 # (ρθ)′ˢ⁻ before this fill.
-post_recovery_halo_fields(::ThermalDivergenceDamping, substepper) =
+post_recovery_halo_fields(::ThermalDivergenceDamping, substepper, grid) =
     (substepper.density_potential_temperature_perturbation,
      substepper.previous_density_potential_temperature_perturbation)
+
+post_recovery_halo_fields(::ThermalDivergenceDamping, substepper, grid::MultiRegionGrids) =
+    (substepper.density_potential_temperature_perturbation,)   # see `stash_previous_halos!`
 
 # Implicit-vertical-damping prefactors threaded into the column tridiag and
 # its RHS. Returns `(dᵐ⁺, dˢ⁻) = (ω, 1−ω) · α · Δz²` for
@@ -2781,8 +2822,7 @@ end
 compute_time_averaged_seam_face_velocities!(::Nothing, substepper, model, inv_Nτ) = nothing
 
 function compute_time_averaged_seam_face_velocities!(seam_face_velocities, substepper, model, inv_Nτ)
-    Σρu′, Σρv′, _ = substepper.time_averaged_velocities
-    fill_halo_regions!((Σρu′, Σρv′))
+    Σρu′, Σρv′, _ = substepper.time_averaged_velocities # with the halos that the end of the substep loop filled
 
     @apply_regionally launch_time_averaged_seam_face_velocities!(seam_face_velocities.u, seam_face_velocities.v, Σρu′, Σρv′,
                                                    model.momentum.ρu, model.momentum.ρv,
@@ -3302,12 +3342,15 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     @apply_regionally enforce_wall_impenetrability!(substepper, model)
 
     # (old (ρθ)′ is stashed into ρθ′ˢ⁻ inside `_build_predictors!`; its halos are filled with
-    # those of the new (ρθ)′ after Step D, before the damping that reads them.)
+    # those of the new (ρθ)′ after Step D, before the damping that reads them, or stashed here
+    # on a multi-region grid.)
+    stash_previous_halos!(substepper.previous_density_potential_temperature_perturbation,
+                          substepper.density_potential_temperature_perturbation, grid)
 
     # Step B: the predictors ρ′★, ρθ′★, with the implicit half of the thermodynamic perturbation's
     # vertical advection applied to ρθ′★.
     @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection, n)
-    fill_halo_regions!(substepper.density_potential_temperature_predictor)
+    fill_predictor_halos!(substepper.density_potential_temperature_predictor, model.dynamics)
 
     # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′.
     @apply_regionally launch_acoustic_column_solve!(substepper, model, stage)
@@ -3318,7 +3361,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     apply_open_boundary_relaxation!(substepper, model, stage, n)
 
     # ρ′ takes no fill: nothing in the loop reads its halos (see `initialize_stage_perturbations!`).
-    fill_substep_halos!(post_recovery_halo_fields(substepper.damping, substepper), model)
+    fill_substep_halos!(post_recovery_halo_fields(substepper.damping, substepper, grid), model)
 
     # Step E: optional Klemp 2018 post-substep damping (no-op for
     # `NoDivergenceDamping`). It writes (ρu)′, (ρv)′, including the south/west wall face, after
@@ -3514,12 +3557,20 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
 
     # Thread clock + model fields so time-dependent Open BCs on the recovered
     # prognostic state dispatch correctly in `getbc` (see #717).
-    fill_halo_regions!((model.dynamics.dry_density, ρᵡ), boundary_condition_args(model)...)
-    fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
+    fill_recovered_state_halos!((model.dynamics.dry_density, ρᵡ), model.momentum, grid, boundary_condition_args(model)...)
     AtmosphereModels.compute_velocities!(model; fill_momentum = false, fill_density = false) # filled just above
 
     return nothing
 end
+
+function fill_recovered_state_halos!(scalars, momentum, grid, args...)
+    fill_halo_regions!(scalars, args...)
+    fill_horizontal_velocity_halos!(momentum, args...)
+    return nothing
+end
+
+fill_recovered_state_halos!(scalars, momentum, grid::MultiRegionGrids, args...) =
+    fill_halos_together!((scalars..., horizontal_and_vertical(momentum)...), args...)
 
 # C = -∇·(θᴸ (ρu)ᴸ), the part of the thermodynamic tendency that the acoustic loop integrates as fast.
 # `prepare_acoustic_cache!` must have run for this stage.

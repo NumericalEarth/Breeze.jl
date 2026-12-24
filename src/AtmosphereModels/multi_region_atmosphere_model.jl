@@ -34,12 +34,21 @@ field_all_zero(field::MultiRegionField) = all(iszero, field)
 @regional OutflowEnabledVelocity
 @regional DensityWeightedImplicitOperator
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Fill the halos of `entries`, a tuple of fields and of horizontal pairs `(u, v)`, whose values are all ready.
+A grid whose panels are split over devices can exchange them in one message, so callers pass together what
+is ready together.
+"""
+fill_halos_together!(entries::Tuple, args::Vararg{Any, N}; kwargs...) where N =
+    foreach(entry -> fill_halo_regions!(entry, args...; kwargs...), entries)
+
 # A connected multi-region grid rotates the horizontal pair `(u, v)` across regions, so the pair is filled
 # together. `Vararg{Any, N}` makes the compiler specialize on the forwarded boundary-condition arguments.
 function fill_horizontal_velocity_halos!(𝐯::NamedTuple, args::Vararg{Any, N}; kwargs...) where N
     u, v, w = 𝐯
-    fill_halo_regions!((u, v), args...; kwargs...)
-    fill_halo_regions!(w, args...; kwargs...)
+    fill_halos_together!(((u, v), w), args...; kwargs...)
     return nothing
 end
 
@@ -117,13 +126,30 @@ end
 # Dynamics without prognostic momentum carry an empty momentum tuple
 fill_horizontal_velocity_halos!(::NamedTuple{()}, args...; kwargs...) = nothing
 
-function fill_prognostic_halo_regions!(model::AtmosphereModel, args::Vararg{Any, N}; kwargs...) where N
+fill_prognostic_halo_regions!(model::AtmosphereModel, args...; kwargs...) =
+    fill_prognostic_halos_on!(model.grid, model, args...; kwargs...)
+
+function fill_prognostic_halos_on!(grid, model, args::Vararg{Any, N}; kwargs...) where N
     momentum = model.momentum
     fill_horizontal_velocity_halos!(momentum, args...; kwargs...)
     scalars = Base.structdiff(prognostic_fields(model), momentum)
     fill_halo_regions!(scalars, args...; kwargs...)
     return nothing
 end
+
+function fill_prognostic_halos_on!(grid::MultiRegionGrids, model, args::Vararg{Any, N}; kwargs...) where N
+    momentum = model.momentum
+    scalars = Base.structdiff(prognostic_fields(model), momentum)
+    fill_halos_together!((horizontal_and_vertical(momentum)..., values(scalars)...), args...; kwargs...)
+    return nothing
+end
+
+# The entries of `fill_halos_together!` for a velocity or momentum
+horizontal_and_vertical(::NamedTuple{()}) = ()
+horizontal_and_vertical((u, v, w)::NamedTuple) = ((u, v), w)
+
+# The microphysical fields that are not prognostic: `fill_prognostic_halo_regions!` has filled the others
+diagnosed_microphysical_fields(model) = values(Base.structdiff(model.microphysical_fields, prognostic_fields(model)))
 
 #####
 ##### The velocities at the faces between the panels of a Yin-Yang grid

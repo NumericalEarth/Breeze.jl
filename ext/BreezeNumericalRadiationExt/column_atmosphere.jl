@@ -45,7 +45,6 @@ function column_atmosphere(rtm::EcCKDRadiativeTransferModel, model, i, j)
     compute_extension_pressure!(state, (size(model.grid, 1), rows))
     grid = model.grid
     N = number_of_layers(state)
-    c = column_index(i, j, grid.Nx)
 
     layers, interface_temperatures, interface_pressures, surface, cos_zenith = @allowscalar begin
         ([layer_state(i, j, k, grid, state) for k in 1:N],
@@ -53,7 +52,7 @@ function column_atmosphere(rtm::EcCKDRadiativeTransferModel, model, i, j)
          [interface_pressure(i, j, k, grid, state) for k in 1:N+1],
          (temperature = rtm.surface_radiation.surface_temperature[i, j, 1],
           emissivity = rtm.surface_radiation.surface_emissivity[i, j, 1]),
-         workspace.cos_zenith[c])
+         workspace.cos_zenith[i, j])
     end
 
     # The gas amounts of the column kernel, keyed by the gas names of the ecCKD tables

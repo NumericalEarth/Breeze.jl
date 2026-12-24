@@ -121,7 +121,7 @@ amount `Δp / (g mᵈ)`, the water vapor and ozone as their mole fractions times
     g = state.constants.gravitational_acceleration
     mᵈ = state.constants.dry_air.molar_mass
     mᵛ = state.constants.vapor.molar_mass
-    c = batch_column(i, j - state.row_offset, grid.Nx)
+    c = batch_column(i, j - state.row_offset)
     T = extension_layer_temperature(i, j, m, grid, state, extension)
     @inbounds begin
         qᵛ = extension.qᵛ[m]
@@ -251,7 +251,7 @@ end
     i, jᵇ = @index(Global, NTuple)
 
     j = jᵇ + state.row_offset
-    c = batch_column(i, jᵇ, grid.Nx)
+    c = batch_column(i, jᵇ)
     constants = state.constants
     g = constants.gravitational_acceleration
     Rᵈ = dry_air_gas_constant(constants)
@@ -288,6 +288,6 @@ function interface_pressure(i, j, k, grid, state, extension)
     Nz = size(grid, 3)
     Nₑ = number_of_extension_layers(extension)
     k > Nₑ && return grid_interface_pressure(i, j, Nz + Nₑ + 2 - k, grid, state)
-    c = batch_column(i, j - state.row_offset, grid.Nx)
+    c = batch_column(i, j - state.row_offset)
     return @inbounds state.extension_pressure[c, Nₑ + 2 - k]
 end

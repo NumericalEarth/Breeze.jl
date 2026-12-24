@@ -408,6 +408,8 @@ end
     return slope_x * ∂x_p′_ccf + slope_y * ∂y_p′_ccf
 end
 
+fill_predictor_halos!(ρθ′★, ::TerrainCompressibleDynamics, ::MultiRegionGrids) = fill_halo_regions!(ρθ′★)
+
 # The vertical gradient of the perturbation pressure, read without halos like the rest of the
 # substep loop; `vertical_pressure_force′` weights it by qᵈ and subtracts the slope correction.
 @inline ∇ᶻp′(i, j, k, grid, dynamics::TerrainCompressibleDynamics, ρθ′, Cᴸ) =
@@ -927,8 +929,7 @@ function compute_terrain_temperature_and_pressure!(model::TerrainCompressibleMod
             model.microphysical_fields,
             model.thermodynamic_constants)
 
-    fill_halo_regions!(model.temperature)
-    fill_halo_regions!(dynamics.pressure)
+    fill_temperature_and_pressure_halos!(model, grid)
 
     return nothing
 end

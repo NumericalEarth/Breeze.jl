@@ -67,6 +67,8 @@ using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceFi
                     KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: rnode, znode, halo_size
+using Oceananigans.Models: boundary_condition_args
+using Oceananigans.MultiRegion: MultiRegionGrids
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ,
                               ∂zᶜᶜᶜ, ∂zᶜᶜᶠ, divᶜᶜᶜ
 using Oceananigans.Utils: prettysummary, launch!, KernelParameters, @apply_regionally, construct_regionally
@@ -77,6 +79,8 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_
                                moisture_prognostic_name, condensate_field_names, condensate_liquid_fraction,
                                prognostic_moisture_phase_fractions, saturation_adjusted_equilibrium,
                                total_condensate_density, kernel_time_step, fill_horizontal_velocity_halos!,
+                               fill_halos_together!, horizontal_and_vertical, diagnosed_microphysical_fields,
+                               specific_thermodynamic_field,
                                copy_parent!, div_ρUc, vertical_boundary_flux_storage
 using Breeze.PotentialTemperatureFormulations: PotentialTemperatureFormulations, LiquidIcePotentialTemperatureFormulation
 using Breeze.Solvers: NewtonSolver

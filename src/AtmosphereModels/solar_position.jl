@@ -219,8 +219,8 @@ end
 #####
 ##### cos(θ_z) evaluation: fill a per-column array from a solar-position specification
 #####
-##### Every radiation backend stores cos(θ_z) as one value per column, indexed by
-##### `column_index(i, j, Nx)`, and refreshes it before each shortwave solve. The
+##### Every radiation backend stores cos(θ_z) as one value per column, in a vector indexed by
+##### `column_index(i, j, Nx)` or in an `(Nx, Ny)` matrix, and refreshes it before each shortwave solve. The
 ##### functions below own that evaluation, so a backend only needs to hand over
 ##### its column array.
 #####
@@ -253,7 +253,7 @@ function initialize_cos_zenith!(cos_zenith, sp::FixedCosineZenith)
     return nothing
 end
 
-# A per-column array (length Nc, column index i + (j - 1) Nx) from a scalar or an (Nx, Ny) array
+# A per-column array (a vector with column index i + (j - 1) Nx, or an (Nx, Ny) matrix) from a scalar or an (Nx, Ny) array
 fill_columns!(column_array, value::Number) = (column_array .= convert(eltype(column_array), value); nothing)
 
 function fill_columns!(column_array, values::AbstractArray)
@@ -353,6 +353,6 @@ end
     i, j = @index(Global, NTuple)
     λ, φ = solar_coordinate(i, j, grid, nothing)
     cos_θz = cos_solar_zenith_angle(datetime, λ, φ)
-    c = column_index(i, j, grid.Nx)
+    c = column_index(cos_zenith, i, j, grid.Nx)
     @inbounds cos_zenith[c] = max(cos_θz, 0)  # Clamp to positive (sun above horizon)
 end

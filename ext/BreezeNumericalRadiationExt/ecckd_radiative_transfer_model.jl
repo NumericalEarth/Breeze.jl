@@ -228,7 +228,7 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
     Nx, Ny, Nz = size(grid)
     N = Nz + number_of_extension_layers(extension)
     rows = resolve_column_batch_rows(column_batches, Ny)
-    workspace = ColumnWorkspace(arch, FT, Nx, rows, Nx * Ny, N, gas_model, longwave_cloud, extension)
+    workspace = ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, longwave_cloud, extension)
     initialize_cos_zenith!(workspace.cos_zenith, solar_position)
 
     surface_emissivity = constant_field_property(surface_emissivity, FT)
