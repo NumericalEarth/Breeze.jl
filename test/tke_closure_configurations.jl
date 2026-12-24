@@ -5,6 +5,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 ##### condensing from the closure's distribution
 #####
 
+using Adapt: Adapt
 using Breeze
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
 using Oceananigans
@@ -186,4 +187,33 @@ end
     for name in (:ρe, :ρθ)
         @test column_values(Oceananigans.prognostic_fields(paired)[name]) == column_values(Oceananigans.prognostic_fields(alone)[name])
     end
+end
+
+# An array stand-in with the layout of a device array: a pointer and a size, without a reference to track
+struct ArrayHandle{P, T, N} <: AbstractArray{T, N}
+    pointer :: P
+    size :: NTuple{N, Int}
+end
+
+struct ArrayHandleAdaptor end
+Adapt.adapt_storage(::ArrayHandleAdaptor, a::DenseArray{T, N}) where {T, N} =
+    ArrayHandle{typeof(pointer(a)), T, N}(pointer(a), size(a))
+Base.size(a::ArrayHandle) = a.size
+
+@testset "The conversion of the subgrid cloud fields does not allocate" begin
+    grid = RectilinearGrid(default_arch, Float64; size = 4, z = (0, 400), topology = (Flat, Flat, Bounded))
+    closure = SimplifiedHigherOrderClosure(Float64)
+    (; subgrid_cloud) = AtmosphereModel(grid; closure).closure_fields
+    adaptor = ArrayHandleAdaptor()
+    converted = Adapt.adapt(adaptor, subgrid_cloud)
+    @test isbits(converted)
+    for name in (:moments, :cloud)
+        fields = getproperty(subgrid_cloud, name)
+        @test length(fields) > 0
+        @test getproperty(converted, name) === Adapt.adapt(adaptor, fields) # Adapt's own conversion of a NamedTuple
+    end
+
+    convert_fields(adaptor, fields) = (Base.donotdelete(Adapt.adapt(adaptor, fields)); nothing)
+    convert_fields(adaptor, subgrid_cloud)
+    @test (@allocated convert_fields(adaptor, subgrid_cloud)) == 0
 end
