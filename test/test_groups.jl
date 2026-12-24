@@ -21,6 +21,7 @@ const TEST_GROUPS = Dict(
         "bulk_flux_gustiness",
         "bulk_microphysics_positivity",
         "cloud_microphysics_1M",
+        "stage_cloud_relaxation",
         "cloud_microphysics_1M_anelastic_saturation",
         "cloud_microphysics_2M",
         "dcmip2016_kessler",
