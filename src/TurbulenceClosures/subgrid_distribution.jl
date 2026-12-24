@@ -249,9 +249,10 @@ outside_condensate_moment_fields(grid, ::Val{true}) =
 end
 
 function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
-    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bⁱ⁻, :ωᴰ, :P, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :ĉᵖΠ, :ε, :after_solves_ρθ, :stage_combination,
+    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bⁱ⁻, :ωᴰ, :P, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :ĉᵖΠ, :ε, :after_solves_ρθ, :stage_combination,
                                                      cell_saturation_field_names...))
-    return merge(centers, (ΔN²ᴸ = ZFaceField(grid), ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
+    surface = NamedTuple(name => Oceananigans.Fields.Field{Center, Center, Nothing}(grid) for name in (:Bˢ, :Pˢ))
+    return merge(centers, surface, (ΔN²ᴸ = ZFaceField(grid), ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
                            stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
 end
 

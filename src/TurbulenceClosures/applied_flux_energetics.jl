@@ -187,8 +187,10 @@ end
         cl.B[i, j, k] = B
         cl.Bᴸ[i, j, k] = Bᴸ
         cl.P[i, j, k] = P + Pˢ
-        cl.Bˢ[i, j, k] = Bˢ
-        cl.Pˢ[i, j, k] = Pˢ
+        if k == 1
+            cl.Bˢ[i, j, 1] = Bˢ
+            cl.Pˢ[i, j, 1] = Pˢ
+        end
         cl.ωᴮ[i, j, k] = -min(0, B) / applied_flux_buoyancy_sink_tke(i, j, k, grid, closure_ij, e)
     end
     store_latent_buoyancy_production!(latent_stratification(closure_ij.static_stability), cl, i, j, k, grid, s, Kᶜ)
@@ -273,8 +275,11 @@ end
     return δ² / (ρᵢ * ρᵢ) / (2 * Δt)
 end
 
-# The conversions of the state of the start of the stage
-@inline stage_state_conversion(cl, i, j, k) = @inbounds cl.Pˢ[i, j, k] + cl.Bˢ[i, j, k] + cl.Bᴸ[i, j, k]
+# The conversions of the state of the start of the stage: those of the surface fluxes are in the bottom cell
+@inline function stage_state_conversion(cl, i, j, k)
+    surface = @inbounds cl.Pˢ[i, j, 1] + cl.Bˢ[i, j, 1]
+    return ifelse(k == 1, surface, zero(surface)) + @inbounds cl.Bᴸ[i, j, k]
+end
 
 #####
 ##### The TKE of the buoyancy sink rate
