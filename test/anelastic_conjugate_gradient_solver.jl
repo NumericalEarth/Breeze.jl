@@ -53,3 +53,40 @@ end
     compute!(div)
     @test maximum(abs, interior(div)) < 1e-6
 end
+
+@testset "AnelasticConjugateGradientSolver summaries and reference-state updates" begin
+    grid = RectilinearGrid(default_arch; size = (16, 8, 8), x = (-8, 8), y = (-4, 4), z = (0, 2000),
+                           topology = (Periodic, Periodic, Bounded))
+    reference_state = ReferenceState(grid, ThermodynamicConstants(), base_pressure=101325, potential_temperature=300)
+
+    settings = AnelasticConjugateGradientSolver(reltol=1e-10, maxiter=50)
+    dynamics = AnelasticDynamics(reference_state; pressure_solver=settings)
+    @test summary(dynamics.pressure_solver) == "AnelasticConjugateGradientSolver(reltol=1.0e-10, maxiter=50)"
+    @test occursin("pressure_solver: AnelasticConjugateGradientSolver(reltol=1.0e-10, maxiter=50)", sprint(show, dynamics))
+
+    default_dynamics = AnelasticDynamics(reference_state)
+    @test summary(default_dynamics.pressure_solver) == "DefaultPressureSolver(Float64)"
+    @test occursin("pressure_solver: DefaultPressureSolver(Float64)", sprint(show, default_dynamics))
+
+    model = AtmosphereModel(grid; dynamics)
+    cg = model.pressure_solver.conjugate_gradient_solver
+    @test summary(cg.linear_operation!) == "AnelasticOperator"
+    @test summary(cg.preconditioner) == "AnelasticFourierPreconditioner"
+
+    # A built solver is passed through unchanged when the dynamics is re-specified
+    rebuilt = AnelasticDynamics(reference_state; pressure_solver=model.pressure_solver)
+    @test rebuilt.pressure_solver === model.pressure_solver
+
+    # Changing the reference state updates the preconditioner's tridiagonal coefficients
+    fourier_solver = cg.preconditioner.fourier_solver
+    diagonal_before = Array(fourier_solver.batched_tridiagonal_solver.b)
+    compute_reference_state!(model, 260, 0)
+    diagonal_after = Array(fourier_solver.batched_tridiagonal_solver.b)
+    @test !(diagonal_after ≈ diagonal_before)
+
+    set!(model; θ=300, u=(x, y, z) -> 10 + sin(π * x / 8))
+    time_step!(model, 0.01)
+    div = Field(KernelFunctionOperation{Center, Center, Center}(divᶜᶜᶜ, grid, model.momentum...))
+    compute!(div)
+    @test maximum(abs, interior(div)) < 1e-6
+end
