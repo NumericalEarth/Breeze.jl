@@ -25,7 +25,7 @@ end
 
 # Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
 # slower to compile.
-Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+const compile_options = Reactant.CompileOptions(; raise=true, raise_first=true, sync=true, unroll_threshold=2)
 
 #####
 ##### Physical parameters
@@ -140,7 +140,6 @@ end
         θ  = Reactant.to_rarray(Float64[_A, _σ₀, _U₀])
         dθ = Reactant.to_rarray(zeros(3))
 
-        compile_options = CompileOptions(; raise_first = true, raise = true, sync = true)
         compiled = @with_stack_size Reactant.@compile compile_options=compile_options grad_loss(
                 model, T⁰, dT⁰, θ, dθ, xc, yc, Δt, Nₛ, Δx)
 

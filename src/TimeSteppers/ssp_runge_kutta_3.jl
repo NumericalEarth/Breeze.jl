@@ -166,9 +166,12 @@ function launch_ssp_rk3_substep!(model, Δt, α)
 
     closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, α)
 
-    for (field_number, (u, u⁰, G)) in enumerate(zip(prognostic, U⁰, Gⁿ))
+    field_numbers = ntuple(identity, Val(length(prognostic)))
+
+    map(field_numbers, values(prognostic), values(U⁰), values(Gⁿ)) do field_number, u, u⁰, G
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
         launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, α, key)
+        return nothing
     end
 
     # The closure's prognostics that ask for it first, then momentum and every scalar, the thermodynamic variable last
@@ -258,9 +261,7 @@ Copy prognostic fields to `U⁰` storage for use in later RK3 stages.
 """
 function store_initial_state!(model)
     U⁰ = model.timestepper.U⁰
-    for (u⁰, u) in zip(U⁰, prognostic_fields(model))
-        copy_parent!(u⁰, u)
-    end
+    map(copy_parent!, values(U⁰), values(prognostic_fields(model)))
     return nothing
 end
 

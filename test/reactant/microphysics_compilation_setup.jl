@@ -37,7 +37,7 @@ end
 
 # Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
 # slower to compile.
-Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+const compile_options = Reactant.CompileOptions(; raise=true, raise_first=true, sync=true, unroll_threshold=2)
 
 #####
 ##### Grid configurations
@@ -103,7 +103,7 @@ function run_microphysics_tests(scheme_label, microphysics, initial_state; grids
                 θ_init  = CenterField(grid); set!(θ_init,  (args...) -> 300.0)
                 dθ_init = CenterField(grid); set!(dθ_init, 0)
 
-                compiled_grad = @with_stack_size Reactant.@compile raise=true raise_first=true sync=true grad_loss(
+                compiled_grad = @with_stack_size Reactant.@compile compile_options=compile_options grad_loss(
                     model, θ_init, dθ_init, initial_state, Δt, Ns)
                 dθ, loss_val = @with_stack_size compiled_grad(model, θ_init, dθ_init, initial_state, Δt, Ns)
                 ad_grad = @allowscalar Array(interior(dθ))

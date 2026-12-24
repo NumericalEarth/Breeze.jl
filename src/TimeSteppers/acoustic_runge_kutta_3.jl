@@ -228,6 +228,13 @@ end
 @inline AtmosphereModels.stage_starts_from_initial_state(::AcousticRungeKutta3, clock) = clock.stage > 1
 @inline AtmosphereModels.initial_state_fields(timestepper::AcousticRungeKutta3, model) = timestepper.U⁰
 
+# The current state is at the end of the preceding stage, which started from U⁰ too.
+@inline function AtmosphereModels.stage_elapsed_time(timestepper::AcousticRungeKutta3, clock)
+    Δt_stage = AtmosphereModels.stage_time_step(timestepper, clock)
+    ratio = ifelse(clock.stage == 2, timestepper.β₁ / timestepper.β₂, timestepper.β₂ / timestepper.β₃)
+    return ifelse(clock.stage > 1, ratio * Δt_stage, zero(Δt_stage))
+end
+
 #####
 ##### One stage of the outer scheme
 #####

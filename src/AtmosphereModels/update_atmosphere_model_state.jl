@@ -89,9 +89,7 @@ For example, [`SubsidenceForcing`](@ref Breeze.Forcings.SubsidenceForcing)
 requires horizontal averages of the fields being advected.
 """
 function compute_forcings!(model)
-    for forcing in model.forcing
-        compute_forcing!(forcing)
-    end
+    map(compute_forcing!, values(model.forcing))
     return nothing
 end
 
@@ -384,6 +382,8 @@ function compute_auxiliary_thermodynamic_variables!(model::AtmosphereModel)
                               model.microphysics,
                               model.microphysical_fields,
                               model.moisture_density)
+
+    @apply_regionally update_microphysical_column_auxiliaries!(model.microphysics, model)
 
     fill_halo_regions!(model.temperature)
     fill_halo_regions!(model.microphysical_fields, boundary_condition_args(model)...)
