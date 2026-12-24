@@ -62,6 +62,27 @@ end
 
 previous_float_type = Oceananigans.defaults.FloatType
 
+@testset "Per-g-point vector views of the ecCKD kernels" begin
+    # Fluxes of 3 g points on 2 columns, with interfaces stored below the 2 extension layers
+    # above the grid top: a column of N = 5 layers has 6 interfaces, of which 4 are stored
+    data = zeros(3, 2, 4)
+    flux = NumericalRadiationExt.GPointFluxColumn(data, 2, 1, 5)
+    @test size(flux) == (6,)
+    @test length(flux) == 6
+    @test all(iszero, flux)
+    for k in 1:6
+        flux[k] = 10k
+    end
+    # Interfaces above the grid top are not stored; interface k > 2 is entry k - 2
+    @test data[2, 1, :] == [30, 40, 50, 60]
+    @test iszero(data[1, :, :]) && iszero(data[3, :, :]) && iszero(data[2, 2, :])
+
+    values = [1.5, 2.5, 3.5]
+    entry = NumericalRadiationExt.GPointEntry(values, 2)
+    @test size(entry) == (1,)
+    @test collect(entry) == [2.5]
+end
+
 @testset "ecCKD RadiativeTransferModel" begin
 
     @testset "Constructor argument errors" begin
@@ -251,10 +272,12 @@ previous_float_type = Oceananigans.defaults.FloatType
         @test T_int[1] == T_lay[1]
 
         # Column amounts in the dry convention of the ecCKD tables: the dry-air amount carries
-        # the layer's total mass, `Σ dry_air_moles mᵈ == Σ ρ Δz`, and the vapor is counted on top of it
+        # the layer's total mass, `Σ dry_air_moles mᵈ == Σ ρ Δz`, and the vapor is its mole fraction
+        # relative to dry air, `qᵛ / (1 - qᵛ) mᵈ / mᵛ` (this column has no condensate), times it
         Δz = 3kilometers / Nz
         @test sum(dry_air_moles[Nₑ+1:N]) * mᵈ ≈ sum(ρ .* Δz) rtol = tight
-        @test sum(water_vapor_moles[Nₑ+1:N]) * mᵛ ≈ sum(ρ .* qᵛ .* Δz) rtol = tight
+        χᵛ = qᵛ ./ (1 .- qᵛ) .* (mᵈ / mᵛ)
+        @test water_vapor_moles[N:-1:Nₑ+1] ./ dry_air_moles[N:-1:Nₑ+1] ≈ χᵛ rtol = tight
 
         # Extension layers, bottom-up from the grid top (layer m is column layer Nₑ + 1 - m)
         Δzₑ = Array(extension.Δzᵃᵃᶜ)
@@ -454,10 +477,11 @@ previous_float_type = Oceananigans.defaults.FloatType
 
     @testset "Allocation scaling" begin
         # The update allocates only the fixed overhead of its kernel launches, not per column:
-        # 2 and 64 columns allocate the same, within 1 KiB
+        # 16 and 64 columns allocate the same, within 1 KiB. (A single column is one block of
+        # work items of the solvers, which a multithreaded CPU runs without spawning tasks.)
         Oceananigans.defaults.FloatType = Float64
         constants = ThermodynamicConstants()
-        allocations = map((2, 64)) do Nx
+        allocations = map((16, 64)) do Nx
             grid = RectilinearGrid(default_arch; size = (Nx, 1, shared_levels), x = (0, Nx), y = (0, 1), z = (0, 3kilometers),
                                    topology = (Periodic, Periodic, Bounded))
             radiation = RadiativeTransferModel(grid, EcCKDOptics(), constants;
@@ -947,8 +971,11 @@ Adapt.adapt_storage(::Val{:sizes_in_types}, array::Array) = SizeTypedArray(array
 
     @test eltype(workspace) === FT
     @test all(isconcretetype, fieldtypes(typeof(workspace)))
-    @test size(workspace.reflectance) == (2, 7)
-    @test size(workspace.stack_albedo) == (2, 8)
+    # The solvers' scratch and fluxes are per g point (2 here), the fluxes on the 5 grid faces
+    @test size(workspace.reflectance) == (2, 2, 7)
+    @test size(workspace.stack_albedo) == (2, 2, 8)
+    @test size(workspace.upwelling) == (2, 2, 5)
+    @test isnothing(workspace.source_bracket)   # this gas model has no Planck source table
     @test size(workspace.interface_temperatures) == (2, 8)
     @test size(workspace.liquid_water_path) == (2, 7)
     @test size(workspace.stencil.pressure_index) == (2, 7)
@@ -978,7 +1005,7 @@ end
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: _update_radiation!, total_density
+using Breeze.AtmosphereModels: _update_radiation!, total_density, specific_humidity
 using CloudMicrophysics
 using Dates: DateTime
 using GPUArraysCore: @allowscalar
@@ -1211,6 +1238,59 @@ previous_float_type = Oceananigans.defaults.FloatType
         @test -cloudy.ℐ_sw_dn[ALL_SKY_NZ+1] ≈ -clear.ℐ_sw_dn[ALL_SKY_NZ+1] rtol = 1e-2
     end
 
+    @testset "Water vapor amount relative to dry air with liquid and ice [$(FT)]" for FT in test_float_types()
+        Oceananigans.defaults.FloatType = FT
+        grid = all_sky_column_grid(FT)
+        all_sky = all_sky_radiation(grid)
+
+        # Held cloud liquid and cloud ice (zero formation rates), so `set!` prescribes both exactly
+        held = ConstantRateCondensateFormation(zero(FT))
+        microphysics = OneMomentCloudMicrophysics(FT; cloud_formation = NonEquilibriumCloudFormation(held, held))
+        reference_state = ReferenceState(grid, ThermodynamicConstants(); base_pressure = 101325, potential_temperature = 300)
+        model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), microphysics,
+                                formulation = :LiquidIcePotentialTemperature, radiation = all_sky,
+                                clock = Clock(time = DateTime(2024, 6, 21, 12, 0, 0)))
+        in_cloud(z) = CLOUD_BOTTOM < z < CLOUD_TOP
+        set!(model; θ = z -> 300 + 5e-3 * z, qᵗ = z -> 0.010 * exp(-z / 2500),
+             qᶜˡ = z -> ifelse(in_cloud(z), CLOUD_LIQUID, 0), qᶜⁱ = z -> ifelse(in_cloud(z), CLOUD_LIQUID / 2, 0))
+
+        qᵛ = Array(interior(specific_humidity(model)))[1, 1, :]
+        qᶜˡ = Array(interior(model.microphysical_fields.qᶜˡ))[1, 1, :]
+        qᶜⁱ = Array(interior(model.microphysical_fields.qᶜⁱ))[1, 1, :]
+        @test qᶜˡ[CLOUD_CELL] ≈ CLOUD_LIQUID rtol = (FT == Float64 ? 1e-12 : 1e-5)
+        @test qᶜⁱ[CLOUD_CELL] ≈ CLOUD_LIQUID / 2 rtol = (FT == Float64 ? 1e-12 : 1e-5)
+        @test count(>(0), qᶜˡ) == count(>(0), qᶜⁱ) == 1
+
+        state = NumericalRadiationExt.ColumnState(all_sky, model, 0)
+        N = NumericalRadiationExt.number_of_layers(state)
+        Nₑ = N - ALL_SKY_NZ
+        @test Nₑ > 0
+        mᵈ = state.constants.dry_air.molar_mass
+        mᵛ = state.constants.vapor.molar_mass
+        layers = @allowscalar [NumericalRadiationExt.layer_state(1, 1, k, grid, state) for k in 1:N]
+        ratio = [layer.water_vapor / layer.dry_air for layer in layers]
+
+        # Grid layers (top-down in the column): the mole fraction relative to dry air divides by
+        # 1 - qᵗ with the condensate, and the cloudy layer carries both paths
+        qᵗ = qᵛ .+ qᶜˡ .+ qᶜⁱ
+        χᵛ = qᵛ ./ (1 .- qᵗ) .* (mᵈ / mᵛ)
+        tight = FT == Float64 ? 1e-12 : 1e-5
+        @test ratio[N:-1:Nₑ+1] ≈ χᵛ rtol = tight
+        cloudy = layers[N + 1 - CLOUD_CELL]
+        @test cloudy.liquid_water_path > 0 && cloudy.ice_water_path > 0
+
+        # The condensate matters: a vapor-only denominator misses the cloudy layer by ~qᶜˡ + qᶜⁱ
+        vapor_only = qᵛ[CLOUD_CELL] / (1 - qᵛ[CLOUD_CELL]) * (mᵈ / mᵛ)
+        @test abs(ratio[N + 1 - CLOUD_CELL] / vapor_only - 1) > (qᶜˡ[CLOUD_CELL] + qᶜⁱ[CLOUD_CELL]) / 2
+
+        # Extension layers (bottom-up from the grid top, layer m is column layer Nₑ + 1 - m) are
+        # clear and follow the same convention with qᵗ = qᵛ
+        extension = all_sky.atmospheric_state.extension
+        qₑ = Array(extension.qᵛ)
+        @test ratio[Nₑ:-1:1] ≈ qₑ ./ (1 .- qₑ) .* (mᵈ / mᵛ) rtol = tight
+        @test all(layer -> iszero(layer.liquid_water_path) && iszero(layer.ice_water_path), layers[1:Nₑ])
+    end
+
     @testset "Effective radius [$(FT)]" for FT in test_float_types()
         Oceananigans.defaults.FloatType = FT
         grid = all_sky_column_grid(FT)
@@ -1244,7 +1324,7 @@ previous_float_type = Oceananigans.defaults.FloatType
         # launches, not per column
         Oceananigans.defaults.FloatType = Float64
         constants = ThermodynamicConstants()
-        allocations = map((1, 64)) do Nx
+        allocations = map((16, 64)) do Nx
             grid = RectilinearGrid(default_arch; size = (Nx, 1, ALL_SKY_NZ), x = (0, Nx), y = (0, 1), z = (0, ALL_SKY_TOP),
                                    topology = (Periodic, Periodic, Bounded))
             all_sky = all_sky_radiation(grid)
