@@ -77,7 +77,8 @@ end
         @test partials(psd_melting_rain_fraction, small, -small) == (z, z)
         @test partials(melt_to_rain, small, -small) == (z, z)
     end
-    @test partials(psd_melting_rain_fraction, u, FT(3)) == (FT(3/16), FT(-1/16))
+    # Nondegenerate quotient derivatives can differ by an ulp across LLVM backends.
+    @test all(partials(psd_melting_rain_fraction, u, FT(3)) .≈ (FT(3/16), FT(-1/16)))
     @test evaporation_number(z, u, nextfloat(z)) == z
     @test partials(evaporation_number, z, u, nextfloat(z)) == (z, z, z)
     @test partials(evaporation_number, FT(3), FT(2), FT(4)) == (FT(0.5), FT(0.75), FT(-3/8))
