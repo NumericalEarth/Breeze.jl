@@ -58,4 +58,9 @@ include("terrain_amg_operators.jl")
 include("materialize_terrain.jl")
 include("lagrangian_particles.jl")
 
+function __init__()
+    Oceananigans.OutputWriters.serialized_output_values[:TerrainFollowingVerticalDiscretization] = TerrainFollowingVerticalDiscretization
+    return nothing
+end
+
 end # module
