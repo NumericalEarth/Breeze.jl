@@ -282,6 +282,7 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # only the latest tendency). With `PostLoopScalarTendencies` the scalars are assembled after
     # the loop, from their post-loop tendencies.
     @noinline assemble_stage_forcing!(ts, model, Δt)
+    @noinline add_implicit_diffusion_tendency!(model, U⁰, β * Δt)
 
     # Linearized acoustic substep loop: Nτ substeps of size Δτ = Δt/N.
     θ_advection = field_advection_scheme(model.advection, thermodynamic_density_name(model.formulation))

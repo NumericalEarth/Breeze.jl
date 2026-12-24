@@ -26,6 +26,7 @@ using Breeze.AtmosphereModels:
     tracer_density_to_specific!,
     tracer_specific_to_density!
 
+using Oceananigans.Solvers: BatchedTridiagonalSolver
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
                                      compute_transport_density_tendency!, scalar_state_dry_density
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics
@@ -391,6 +392,51 @@ end
 postloop_thermodynamic_scheme(advection, ρ) = implicit_step_scheme(advection, ρ)
 postloop_thermodynamic_scheme(::AdaptiveImplicitVerticalAdvection, ρ) = implicit_step_scheme(nothing, ρ)
 
+#####
+##### Vertical diffusion of heat ahead of the acoustic loop
+#####
+##### A solve after the loop changes ρθ at constant density, which leaves the pressure of a thin layer next to a heated
+##### surface hundreds of pascals out of hydrostatic balance, a false horizontal force over slopes. Here the same
+##### backward Euler solve takes the state the stage would reach without its acoustic part, U⁰ + Δt G for both ρθ and
+##### the dry density (whose G holds the mass gained in earlier stages, as that of ρθ does), and its increment
+##### joins the slow forcing G, so that the loop adjusts the pressure as the heat is mixed.
+#####
+
+# A closure whose hooks around the thermodynamic solve read the state after the loop keeps the solve there
+diffuses_heat_before_loop(model) = diffuses_heat_before_loop(model.timestepper, model.timestepper.implicit_solver, model.closure_fields)
+diffuses_heat_before_loop(timestepper, implicit_solver, closure_fields) = false
+
+function add_implicit_diffusion_tendency!(model, U⁰, Δt_stage)
+    diffuses_heat_before_loop(model) || return nothing
+    name = thermodynamic_density_name(model.formulation)
+    substepper = model.timestepper.substepper
+    @apply_regionally launch_implicit_diffusion_tendency!(model, model.timestepper.Gⁿ[name],
+                                                          substepper.density_potential_temperature_predictor,
+                                                          substepper.density_predictor, U⁰[name], U⁰.ρᵈ,
+                                                          closure_scalar_index(model, name), Δt_stage)
+    return nothing
+end
+
+function launch_implicit_diffusion_tendency!(model, G, ρθ, ρᵈ, ρθ⁰, ρᵈ⁰, scalar_index, Δt_stage)
+    grid = model.grid
+    arch = architecture(grid)
+    Δt = kernel_time_step(arch, grid, Δt_stage)
+    launch!(arch, grid, :xyz, _rk3_substep!, ρθ, ρθ⁰, G, Δt)
+    launch!(arch, grid, :xyz, _rk3_substep!, ρᵈ, ρᵈ⁰, model.timestepper.Gⁿ.ρᵈ, Δt)
+    requests = [(ρθ, scalar_index, implicit_step_scheme(nothing, ρᵈ), nothing)]
+    implicit_solver = model.timestepper.implicit_solver
+    scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
+    implicit_steps_in_place!(requests, implicit_solver, scratch, model.closure, model.closure_fields,
+                             model.clock, fields(model), Δt, ρᵈ)
+    launch!(arch, grid, :xyz, _add_diffusion_tendency!, G, ρθ, ρθ⁰, Δt)
+    return nothing
+end
+
+@kernel function _add_diffusion_tendency!(G, ρθ, ρθ⁰, Δt)
+    i, j, k = @index(Global, NTuple)
+    @inbounds G[i, j, k] += (ρθ[i, j, k] - (ρθ⁰[i, j, k] + Δt * G[i, j, k])) / Δt
+end
+
 # The vertically implicit solves of a stage, after its acoustic loop and the explicit update of the
 # scalars, in the order of every time stepper (`implicit_solves_with_closure_hooks!`): the closure's
 # prognostics that ask for it (the TKE) first, then momentum and the other scalars, the content of the
@@ -449,7 +495,8 @@ function dynamical_implicit_steps!(model, implicit_solver, names, Δt_stage)
     # One request per field: (field, closure tracer index, scheme, velocities).
     request(name) = name === θ_name ? (prognostic[θ_name], closure_scalar_index(model, θ_name), θ_scheme, θ_velocities) :
                                       (prognostic[name], nothing, momentum_scheme, (; w))
-    requests = [request(name) for name in names]
+    solved_before_loop(name) = name === θ_name && diffuses_heat_before_loop(model)
+    requests = [request(name) for name in names if !solved_before_loop(name)]
 
     scratch = implicit_step_scratch(model.timestepper.substepper, implicit_solver)
     implicit_steps_in_place!(requests, implicit_solver, scratch, model.closure, model.closure_fields,

@@ -541,6 +541,9 @@ AtmosphereModels.closure_stage_storage(ts::MultirateInfinitesimalStep) = ts.clos
 closure_before_acoustic_stage!(ts::MultirateInfinitesimalStep, model, Δt_stage, β) =
     closure_before_stage_recombination!(ts, model, Δt_stage)
 
+diffuses_heat_before_loop(::MultirateInfinitesimalStep, implicit_solver::BatchedTridiagonalSolver, closure_fields) =
+    !hasproperty(closure_fields, :subgrid_cloud) || isnothing(closure_fields.subgrid_cloud)
+
 @inline function final_stage_increment(ts::MultirateInfinitesimalStep)
     c = ts.tableau.c
     s = length(c)
