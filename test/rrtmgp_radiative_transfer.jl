@@ -245,7 +245,7 @@ using RRTMGP
 
             for name in (:upwelling_longwave_flux, :downwelling_longwave_flux,
                          :upwelling_shortwave_flux, :downwelling_shortwave_flux,
-                         :flux_divergence)
+                         :surface_direct_downwelling_shortwave_flux, :flux_divergence)
 
                 ℐ = Array(interior(getproperty(unbatched, name)))
                 ℐᵇ = Array(interior(getproperty(batched, name)))
@@ -524,7 +524,7 @@ using RRTMGP
 
             for name in (:upwelling_longwave_flux, :downwelling_longwave_flux,
                          :upwelling_shortwave_flux, :downwelling_shortwave_flux,
-                         :flux_divergence)
+                         :surface_direct_downwelling_shortwave_flux, :flux_divergence)
 
                 ℐ = Array(interior(getproperty(unbatched, name)))
                 ℐᵇ = Array(interior(getproperty(batched, name)))
@@ -694,6 +694,23 @@ end
         @test all(ε₀ .≈ FT(0.98))
         @test αᵈ₀ ≈ expected_surface_array(αᵈ, grid, size(αᵈ₀, 1))
         @test αˢ₀ ≈ expected_surface_array(αˢ, grid, size(αˢ₀, 1))
+
+        # The surface reflects the direct beam with one albedo and the rest of the sunlight with the other
+        model = AtmosphereModel(grid; dynamics, radiation,
+                                clock = Clock(time = DateTime(2024, 6, 21, 12)),
+                                microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()),
+                                formulation = :LiquidIcePotentialTemperature)
+
+        set!(model; θ = (x, y, z) -> 300 + 0.005 * z / 1000,
+                    qᵗ = (x, y, z) -> 0.010 * exp(-z / 3000))
+
+        direct = Array(interior(radiation.surface_direct_downwelling_shortwave_flux, :, :, 1))
+        total = Array(interior(radiation.downwelling_shortwave_flux, :, :, 1))
+        reflected = Array(interior(radiation.upwelling_shortwave_flux, :, :, 1))
+        direct_albedo = Array(interior(αᵈ, :, :, 1))
+        diffuse_albedo = Array(interior(αˢ, :, :, 1))
+        @test all(total .< direct .< 0)
+        @test reflected ≈ - direct_albedo .* direct .- diffuse_albedo .* (total .- direct) rtol = sqrt(eps(FT))
     end
 
     # Emissivity and albedo are fractions. A scalar outside [0, 1] is a user error — an albedo in
@@ -1211,6 +1228,7 @@ end
         μ₀ = @allowscalar radiation.shortwave_solver.bcs.cos_zenith[1]
         D = Base.get_extension(Breeze, :BreezeRRTMGPExt).reflected_beam_diffusivity
         @test ℐ_sw_up_column[1] ≈ -0.1 * ℐ_sw_dn_column[1]
+        @test only(Array(interior(radiation.surface_direct_downwelling_shortwave_flux))) == ℐ_sw_dn_column[1]
         @test ℐ_sw_up_column[end] / ℐ_sw_up_column[1] ≈ (ℐ_sw_dn_column[1] / ℐ_sw_dn_column[end])^(D * μ₀) rtol = sqrt(eps(FT))
 
         # Integrating -∂ℐ_net/∂z over the column must recover the boundary-flux

@@ -8,7 +8,7 @@
 using Oceananigans.Utils: launch!
 using Oceananigans.Operators: ℑzᵃᵃᶠ
 using Oceananigans.Grids: znodes
-using Oceananigans.Grids: AbstractGrid, Face, Flat
+using Oceananigans.Grids: AbstractGrid, Center, Face, Flat
 using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel,
                                AbstractSolarPosition, ApparentSolarPosition,
                                DiurnalSolarPosition, FixedCosineZenith
@@ -134,6 +134,7 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
     downwelling_longwave_flux = ZFaceField(grid)
     upwelling_shortwave_flux = ZFaceField(grid)    # Direct beam reflected by the surface
     downwelling_shortwave_flux = ZFaceField(grid)  # Direct beam only
+    surface_direct_downwelling_shortwave_flux = Field{Center, Center, Nothing}(grid)
     flux_divergence = CenterField(grid)
 
     update_rrtmgp_surface_boundary_conditions!(longwave_solver.bcs.sfc_emis,
@@ -152,6 +153,7 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                   downwelling_longwave_flux,
                                   upwelling_shortwave_flux,
                                   downwelling_shortwave_flux,
+                                  surface_direct_downwelling_shortwave_flux,
                                   flux_divergence,
                                   nothing,  # liquid_effective_radius = nothing for gray
                                   nothing,  # ice_effective_radius = nothing for gray
@@ -439,6 +441,7 @@ function copy_fluxes_to_fields!(rtm::GrayRadiativeTransferModel, grid)
     shortwave_solver = rtm.shortwave_solver
     launch!(architecture(grid), grid, :xy, _copy_gray_shortwave_fluxes!,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
+            rtm.surface_direct_downwelling_shortwave_flux,
             shortwave_solver.flux.flux_dn_dir,
             shortwave_solver.bcs.sfc_alb_direct,
             shortwave_solver.op.τ,
@@ -475,7 +478,7 @@ const reflected_beam_diffusivity = 1 / 0.6096748751
 end
 
 # The direct beam, and its reflection by the surface climbing the column
-@kernel function _copy_gray_shortwave_fluxes!(ℐ_sw_up, ℐ_sw_dn, sw_flux_dn_dir, α, τ, D, grid)
+@kernel function _copy_gray_shortwave_fluxes!(ℐ_sw_up, ℐ_sw_dn, ℐ_direct, sw_flux_dn_dir, α, τ, D, grid)
     i, j = @index(Global, NTuple)
     c = column_index(i, j, grid.Nx)
     Nz = size(grid, 3)
@@ -484,6 +487,8 @@ end
         for k in 1:Nz+1
             ℐ_sw_dn[i, j, k] = -sw_flux_dn_dir[c, k]  # Negate for downward
         end
+
+        ℐ_direct[i, j, 1] = ℐ_sw_dn[i, j, 1]
 
         ℐ = - α[1, c] * ℐ_sw_dn[i, j, 1]
         ℐ_sw_up[i, j, 1] = ℐ

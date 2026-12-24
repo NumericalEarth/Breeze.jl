@@ -30,6 +30,7 @@ Oceananigans.restore_prognostic_state!(::AtmosphereModel, ::Nothing) = nothing
 radiation_restart_state(rtm) = (; rtm.schedule,
                                   rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
                                   rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
+                                  rtm.surface_direct_downwelling_shortwave_flux,
                                   rtm.flux_divergence, rtm.cache_valid,
                                   approximate_updates = approximate_updates_restart_state(rtm.approximate_updates))
 
@@ -39,6 +40,7 @@ approximate_updates_restart_state(::Nothing) = nothing
 approximate_updates_restart_state(updates) = (; updates.upwelling_longwave_response, updates.downwelling_longwave_response,
                                                 updates.solved_upwelling_longwave_flux, updates.solved_downwelling_longwave_flux,
                                                 updates.solved_upwelling_shortwave_flux, updates.solved_downwelling_shortwave_flux,
+                                                updates.solved_surface_direct_downwelling_shortwave_flux,
                                                 updates.solved_cos_zenith, updates.surface_temperature)
 
 Oceananigans.prognostic_state(rtm::RadiativeTransferModel) = prognostic_state(radiation_restart_state(rtm))

@@ -84,7 +84,7 @@ radiation_flux_divergence(radiation) = radiation.flux_divergence
 @inline radiation_flux_divergence(i, j, k, grid, ::Nothing) = zero(eltype(grid))
 @inline radiation_flux_divergence(i, j, k, grid, flux_divergence) = @inbounds flux_divergence[i, j, k]
 
-struct RadiativeTransferModel{SC<:Union{Number, AbstractArray}, SOP, SP, BA, AS, LW, SW, F, H, LER, IER, CB, S, U, V}
+struct RadiativeTransferModel{SC<:Union{Number, AbstractArray}, SOP, SP, BA, AS, LW, SW, F, D, H, LER, IER, CB, S, U, V}
     solar_constant :: SC # a scalar or an (Nx, Ny) array of per-column values
     solar_position :: SOP # AbstractSolarPosition: how to obtain cos(θ_z) on each update
     surface_radiation :: SP
@@ -96,6 +96,7 @@ struct RadiativeTransferModel{SC<:Union{Number, AbstractArray}, SOP, SP, BA, AS,
     downwelling_longwave_flux :: F
     upwelling_shortwave_flux :: F
     downwelling_shortwave_flux :: F
+    surface_direct_downwelling_shortwave_flux :: D # 2D: the direct beam's part of the downwelling shortwave at the surface
     flux_divergence :: H # Center field: -dF_net/dz in W/m³
     liquid_effective_radius :: LER # Model for cloud liquid effective radius (Nothing for gray/clear-sky)
     ice_effective_radius :: IER    # Model for cloud ice effective radius (Nothing for gray/clear-sky)
@@ -105,13 +106,13 @@ struct RadiativeTransferModel{SC<:Union{Number, AbstractArray}, SOP, SP, BA, AS,
     cache_valid :: V # false until the fluxes are solved, e.g. after a restart without them
 end
 
-# The constructor without the last two fields, for backends without updates between solves
+# The constructor for backends without a direct beam at the surface or updates between solves
 function RadiativeTransferModel(solar_constant::Union{Number, AbstractArray}, solar_position, surface_radiation, background_atmosphere,
                                 atmospheric_state, longwave_solver, shortwave_solver, up_lw, down_lw,
                                 up_sw, down_sw, divergence, liquid_radius, ice_radius, batches, schedule)
     return RadiativeTransferModel(solar_constant, solar_position, surface_radiation, background_atmosphere,
                                  atmospheric_state, longwave_solver, shortwave_solver, up_lw, down_lw,
-                                 up_sw, down_sw, divergence, liquid_radius, ice_radius, batches, schedule,
+                                 up_sw, down_sw, nothing, divergence, liquid_radius, ice_radius, batches, schedule,
                                  nothing, radiation_cache_validity(divergence.grid))
 end
 

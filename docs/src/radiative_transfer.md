@@ -104,6 +104,11 @@ the part reflected by the surface.
     attenuated by ``\exp(-D τ_{sw})`` per layer with ``D ≈ 1.64``. The
     `diffuse_surface_albedo` has no effect.
 
+The direct beam's part of the downwelling shortwave at the surface is the two-dimensional field
+`surface_direct_downwelling_shortwave_flux` (≤ 0), and the rest is diffuse. The surface reflects
+the first with `direct_surface_albedo` and the second with `diffuse_surface_albedo`. Sunlight that
+clouds scatter into a narrow forward peak counts as direct (delta scaling).
+
 ## Solar zenith angle
 
 The cosine of the solar zenith angle ``\cos(θ_z)`` controls the magnitude of the

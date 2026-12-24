@@ -38,10 +38,10 @@ using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           longwave_source, TabulatedSurfaceEmission,
                           SpectralCloudOptics, effective_radius_bracket,
                           add_cloud_scattering_layer, cloud_absorption_optical_depth,
-                          streaming_longwave_fluxes!, ShortwaveColumnScratch, streaming_shortwave_fluxes!
+                          streaming_longwave_fluxes!, ShortwaveColumnScratch, add_shortwave_gpoint_fluxes!
 
 using Oceananigans.Architectures: architecture, on_architecture, array_type
-using Oceananigans.Fields: ZFaceField, CenterField, AbstractField
+using Oceananigans.Fields: Field, ZFaceField, CenterField, AbstractField
 using Oceananigans.Grids: AbstractGrid, Center, Face, znode, znodes
 using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ, ∂zᶜᶜᶠ
 using Oceananigans.Utils: launch!, IterationInterval, prettysummary

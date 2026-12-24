@@ -252,6 +252,7 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
     downwelling_longwave_flux = ZFaceField(grid)
     upwelling_shortwave_flux = ZFaceField(grid)
     downwelling_shortwave_flux = ZFaceField(grid)
+    surface_direct_downwelling_shortwave_flux = Field{Center, Center, Nothing}(grid)
     flux_divergence = CenterField(grid)
 
     return RadiativeTransferModel(solar_constant,
@@ -265,6 +266,7 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                   downwelling_longwave_flux,
                                   upwelling_shortwave_flux,
                                   downwelling_shortwave_flux,
+                                  surface_direct_downwelling_shortwave_flux,
                                   flux_divergence,
                                   liquid_effective_radius,
                                   ice_effective_radius,

@@ -266,6 +266,9 @@ function copy_rrtmgp_fluxes_to_fields!(rtm, solver, grid, batch_rows, j_offset)
     copy_rrtmgp_flux_pair!(rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
                            RRTMGP.sw_flux_up(solver), RRTMGP.sw_flux_dn(solver), grid, batch_rows, j_offset)
 
+    launch!(architecture(grid), grid, (size(grid, 1), batch_rows), _copy_rrtmgp_surface_direct_flux!,
+            rtm.surface_direct_downwelling_shortwave_flux, RRTMGP.sw_direct_flux_dn(solver), grid, j_offset)
+
     return nothing
 end
 
@@ -291,4 +294,10 @@ end
         ℐ_up[i, jᵍ, k] = flux_up[k, c]
         ℐ_dn[i, jᵍ, k] = -flux_dn[k, c]
     end
+end
+
+@kernel function _copy_rrtmgp_surface_direct_flux!(ℐ_direct, direct_flux_dn, grid, j_offset)
+    i, j = @index(Global, NTuple)
+    c = column_index(i, j, grid.Nx)  # batch-local column
+    @inbounds ℐ_direct[i, j + j_offset, 1] = -direct_flux_dn[1, c]
 end

@@ -14,7 +14,7 @@ using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 using Oceananigans.Architectures: architecture, CPU, GPU, ReactantState
 using Oceananigans.DistributedComputations: Distributed, child_architecture
-using Oceananigans.Fields: ZFaceField, CenterField
+using Oceananigans.Fields: Field, ZFaceField, CenterField
 
 # RRTMGP imports (external types - cannot modify)
 #   GrayAtmosphericState: atmospheric state arrays (t_lay, p_lay, t_lev, p_lev, z_lev, t_sfc)

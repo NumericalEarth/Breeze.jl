@@ -386,6 +386,22 @@ previous_float_type = Oceananigans.defaults.FloatType
         end
     end
 
+    @testset "Direct beam at the surface [$(FT)]" for FT in test_float_types()
+        Oceananigans.defaults.FloatType = FT
+        grid = radiation_column_grid(FT, shared_levels, 3kilometers)
+        radiation = RadiativeTransferModel(grid, EcCKDOptics(), ThermodynamicConstants();
+                                           surface_temperature = 300,
+                                           direct_surface_albedo = 0.2, diffuse_surface_albedo = 0.6,
+                                           solar_position = FixedCosineZenith(0.5))
+        column_model(grid, radiation)
+
+        # The surface reflects the direct beam with one albedo and the rest of the sunlight with the other
+        _, _, ℐ_sw_up, ℐ_sw_dn, _ = column_fluxes(radiation)
+        direct = only(Array(interior(radiation.surface_direct_downwelling_shortwave_flux)))
+        @test ℐ_sw_dn[1] < direct < 0
+        @test ℐ_sw_up[1] ≈ - 0.2 * direct - 0.6 * (ℐ_sw_dn[1] - direct) rtol = sqrt(eps(FT))
+    end
+
     @testset "Per-column solar constants [$(FT)]" for FT in test_float_types()
         Oceananigans.defaults.FloatType = FT
         Nz = shared_levels
