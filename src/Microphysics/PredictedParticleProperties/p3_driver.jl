@@ -315,8 +315,19 @@ sinks together, to which it reduces where `n_min` is zero. One where the stage i
 not `known`.
 """
 @inline function floored_sink_fraction(φ, ñ, n_min, Δt, number_only_loss, known)
-    φᶠ = min(φ, patankar_fraction(ñ - n_min, Δt, number_only_loss))
+    duration = ifelse(known, Δt, zero(Δt))
+    φᶠ = min(φ, patankar_fraction(ñ - n_min, duration, number_only_loss))
     return ifelse(known, φᶠ, one(φ))
+end
+
+# If the product ρ Δt underflows, positive capacity accepts the entire rate.
+# With no capacity every frozen drop is in excess, even in that limit.
+@inline function freezing_number_excess(frozen_number, capacity, mass_interval)
+    vanishing = iszero(mass_interval)
+    limit = ifelse(capacity > 0, frozen_number, zero(frozen_number))
+    numerator = ifelse(vanishing, limit, capacity)
+    denominator = ifelse(vanishing, one(mass_interval), mass_interval)
+    return max(0, frozen_number - numerator / denominator)
 end
 
 @inline function p3_sink_fractions(i, j, k, G, stage, p3::P3, ρ, ℳ, properties, rates::P3ProcessRates)
@@ -369,7 +380,7 @@ end
     # and the mass sinks leave. A loss `L` that is weighted by `φ` leaves `c̃ - φ Δt L` of the
     # `c̃` it is drawn from. The sinks that are scaled by the smaller of two fractions are
     # counted as `patankar_limited_rates` scales them.
-    Δt = stage.Δt
+    Δt = AM.stage_duration(stage)
     known = AM.stage_interval_is_known(stage)
 
     ρqʳ_left = max(0, max(0, AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ))) -
@@ -405,7 +416,8 @@ end
     ordinary_number = ρnⁱ_left + Δt * ρ * (ordinary_gain - φᵃᵍᵍ * rates.aggregation)
     capacity = max(0, p3.process_rates.maximum_ice_number_density - ordinary_number)
     frozen_number = cn * rates.cloud_homogeneous_number + rn * rates.rain_homogeneous_number
-    excess = ifelse(known, max(0, frozen_number - capacity / (ρ * Δt)), rates.homogeneous_number_excess)
+    excess = freezing_number_excess(frozen_number, capacity, ρ * Δt)
+    excess = ifelse(known, excess, rates.homogeneous_number_excess)
 
     return P3SinkFractions(
         φᵛ, φᶜˡ, φʳ, φⁿᶜˡ, φˢᵖˡ, excess, φⁿʳ, φⁱ, φⁿⁱ, φʷⁱ,
@@ -661,14 +673,16 @@ are zero, and the number decays to `c̃ τ / (τ + Δt)` over the stage. Zero (s
 relaxation stands) before the first time step, when the stage interval is not known.
 """
 @inline function bounded_number_relaxation(c̃, lower, upper, explicit, τ, stage)
-    implicit = (clamp(c̃, lower, upper) - c̃) / (τ + stage.Δt)
-    return ifelse(AM.stage_interval_is_known(stage), implicit - explicit, zero(explicit))
+    known = AM.stage_interval_is_known(stage)
+    change = ifelse(known, clamp(c̃, lower, upper) - c̃, zero(c̃))
+    duration = ifelse(known, τ + stage.Δt, one(τ))
+    return change / duration - ifelse(known, explicit, zero(explicit))
 end
 
 # What the stage start and every tendency leave of the field `name`, given the P3 process
 # tendency `Gᵖ` of it, which is not in `G` yet.
 @inline stage_remainder_with(i, j, k, G, stage, name, Gᵖ) =
-    AM.stage_remainder(i, j, k, G, stage, name) + stage.Δt * Gᵖ
+    AM.stage_remainder(i, j, k, G, stage, name) + AM.stage_duration(stage) * Gᵖ
 
 @inline function p3_number_relaxations(i, j, k, G, stage, p3::P3, ρ, ℳ, properties, rates, result)
     FT = typeof(ρ)
@@ -704,8 +718,12 @@ end
 
 # The most ice particles that the mass density `ρqⁱ` can be carried by. Without the tables
 # there is no size bound (`nⁱ_maximum_per_mass` is infinite), and only the cap applies.
-@inline maximum_ice_number(nⁱ_maximum_per_mass, ρqⁱ) =
-    ifelse(isfinite(nⁱ_maximum_per_mass), nⁱ_maximum_per_mass * ρqⁱ, oftype(ρqⁱ, Inf))
+@inline function maximum_ice_number(nⁱ_maximum_per_mass, ρqⁱ)
+    bounded = isfinite(nⁱ_maximum_per_mass)
+    number_per_mass = ifelse(bounded, nⁱ_maximum_per_mass, zero(nⁱ_maximum_per_mass))
+    unbounded = ifelse(bounded, zero(ρqⁱ), oftype(ρqⁱ, Inf))
+    return number_per_mass * ρqⁱ + unbounded
+end
 
 # The prescribed-Nᶜˡ path has no cloud number prognostic.
 @inline p3_cloud_number_relaxation(i, j, k, G, stage, p3, ::Nothing, ρ, ℳ, properties, rates, result, τ) = zero(ρ)
