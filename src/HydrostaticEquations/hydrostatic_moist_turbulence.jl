@@ -875,6 +875,20 @@ end
 # of the parent arrays (halos included) gives the same velocities and the same halos without the kernels and the
 # halo fill. A reduction per call, on the device.
 zero_surface_stress(fluxes) = all_zero_parent(parent(fluxes.x_stress)) && all_zero_parent(parent(fluxes.y_stress))
+
+# Whether the surface stress is zero, as `zero_surface_stress`, whose reductions each wait for the device: evaluated once
+# per time step (the fluxes are set before the step), and again in every stage when the mixing fills them itself
+# (`refresh`, a `BulkSurfaceExchange` evaluated in `prepare_column_closure!`)
+stage_zero_surface_stress(::Nothing, mixing, model; refresh = true) = zero_surface_stress(mixing.surface_fluxes)
+
+function stage_zero_surface_stress(fields, mixing, model; refresh = false)
+    iteration, zero = fields.zero_stress[]
+    if refresh || iteration != model.clock.iteration
+        zero = zero_surface_stress(mixing.surface_fluxes)
+        fields.zero_stress[] = (model.clock.iteration, zero)
+    end
+    return zero
+end
 all_zero_parent(a::AbstractArray) = !any(!iszero, a)
 all_zero_parent(a::Oceananigans.Utils.MultiRegionObject) = all(all_zero_parent, a.regional_objects)
 
@@ -1331,13 +1345,14 @@ as the subgrid cloud of the model's closure.
 
 The surface fluxes are those of `mixing.surface_fluxes`, zero unless set.
 """
-struct ColumnClosureFields{M, SG, L, W, T, F}
+struct ColumnClosureFields{M, SG, L, W, T, F, Z}
     mixing :: M
     subgrid_cloud :: SG
     ledger_start :: L  # the ledger of the mixing at the start of the solves of a stage
     ledger_weight :: W # the weight of the solves of the stage in the step (`closure_stage_weight!`)
     trial_velocities :: T # the velocities of the trial momentum solve that gives the shear production
     velocity_halos_filled :: F # whether the last solves filled the halos of u, v after mixing them (`closure_filled_velocity_halos`)
+    zero_stress :: Z # (iteration, whether the surface stress is zero), evaluated once per step (`stage_zero_surface_stress`)
 end
 
 @regional ColumnClosureFields
@@ -1390,7 +1405,7 @@ function ColumnClosureFields(mixing::MoistTurbulentMixing, grid)
     trial_velocities = (x_velocity = XFaceField(grid), x_velocity★ = XFaceField(grid),
                         y_velocity = YFaceField(grid), y_velocity★ = YFaceField(grid))
     return ColumnClosureFields(mixing, mixing.closure_fields.subgrid_cloud, turbulence_ledger(grid), Ref(one(eltype(grid))),
-                               trial_velocities, Ref(false))
+                               trial_velocities, Ref(false), Ref((-1, false)))
 end
 
 function AtmosphereModels.closure_filled_velocity_halos(fields::ColumnClosureFields)
@@ -1469,12 +1484,12 @@ HydrostaticEquations.validate_hydrostatic_closure(::ImplicitTKEClosure, ::Column
 function AtmosphereModels.closure_before_implicit_solve!(fields::ColumnClosureFields, closure, model, name)
     if name === TKE_NAME
         @apply_regionally launch_copy_ledger!(fields.ledger_start, fields.mixing.ledger, model.grid)
-        prepare_column_closure!(fields.mixing, model)
+        prepare_column_closure!(fields.mixing, model, fields)
     end
     return nothing
 end
 
-function prepare_column_closure!(mixing, model)
+function prepare_column_closure!(mixing, model, fields=nothing)
     grid = model.grid
     fluxes = mixing.surface_fluxes
     C = mixing.scratch.conductances
@@ -1488,7 +1503,8 @@ function prepare_column_closure!(mixing, model)
 
     compute_bulk_surface_fluxes!(fluxes, mixing.surface_exchange, model)
     # A stress that is zero, halos included, keeps zero halos
-    zero_surface_stress(fluxes) || fill_halo_regions!((fluxes.x_stress, fluxes.y_stress))
+    stage_zero_surface_stress(fields, mixing, model; refresh = !isnothing(mixing.surface_exchange)) ||
+        fill_halo_regions!((fluxes.x_stress, fluxes.y_stress))
 
     compute_physical_heights!(mixing.heights, model)
 
@@ -1532,7 +1548,7 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
 
     if TKE_NAME ∈ names
         trial = fields.trial_velocities
-        if zero_surface_stress(mixing.surface_fluxes)
+        if stage_zero_surface_stress(fields, mixing, model)
             # The trial starts from the velocities themselves, whose halos are filled (`prepare_column_closure!`)
             # and which nothing changes before the solve of the turbulent kinetic energy reads them: u★ = u, no copy
             @apply_regionally launch_trial_velocity_mixing!(trial, mixing, model, Δt, false)
@@ -1562,7 +1578,7 @@ function AtmosphereModels.stage_implicit_solves!(fields::ColumnClosureFields, mo
     end
 
     if :u ∈ names
-        if zero_surface_stress(mixing.surface_fluxes)
+        if stage_zero_surface_stress(fields, mixing, model)
             # No stress: the columns the diffusion starts from are the velocities, halos included
             @apply_regionally copy_parent!(mixing.scratch.x_velocity, u)
             @apply_regionally copy_parent!(mixing.scratch.y_velocity, v)
