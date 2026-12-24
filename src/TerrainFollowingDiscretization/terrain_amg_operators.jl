@@ -40,13 +40,9 @@ const _F = Face
 ##### ∂ϕ/∂z vanish there (likewise on the top face). A perturbation pressure in hydrostatic balance
 ##### has ∂p′/∂z ≈ −g ρ′ at the ground, so the lowest cell kept only half of its slope correction:
 ##### a horizontal force of about slope · g ρ′ / 2, which feeds a growing near-surface mode over steep
-##### terrain. The boundary faces take the derivative of the adjacent interior face instead.
+##### terrain. The boundary faces take the derivative of the adjacent interior face instead: `interior_ℑzᵃᵃᶜ`
+##### evaluates its operand at the faces 2 … Nz only, so the operand is the plain `∂zᶜᶜᶠ`.
 #####
-
-@inline chain_rule_face_index(k, grid) = clamp_level(k, 2, size(grid, 3), grid)
-
-@inline chain_rule_∂zᶜᶜᶠ(i, j, k, grid, args...) =
-    ∂zᶜᶜᶠ(i, j, chain_rule_face_index(k, grid), grid, args...)
 
 #####
 ##### Coordinate slopes ∂z/∂x|_r and ∂z/∂y|_r at every stagger
