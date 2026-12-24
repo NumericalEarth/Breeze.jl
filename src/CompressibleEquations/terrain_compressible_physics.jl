@@ -22,7 +22,7 @@
 ##### the interpolation stencil.
 #####
 
-using Oceananigans: architecture
+using Oceananigans: architecture, instantiated_location
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Utils: MultiRegionObject, getregion
@@ -31,7 +31,6 @@ using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜ
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
 using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, NormalFlowBoundaryCondition,
                                       FieldBoundaryConditions, BoundaryCondition, MultiRegionCommunication
-using Oceananigans: instantiated_location
 using Oceananigans.Grids: halo_size, inflate_halo_size
 
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
