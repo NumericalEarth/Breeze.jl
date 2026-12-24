@@ -572,7 +572,7 @@ and assumed PDF. With `moments = false` the moments are those the fields hold, w
 it knows that an earlier evaluation within the same evaluation of the closure fields computed them from the same
 inputs (see [`distribution_moments_current`](@ref)).
 """
-function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model; moments = true)
+function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model; moments=true)
     grid = model.grid
     e = SpecificValue(model.tracers[TKE_NAME], nothing) # within `update_state!` the tracer holds its specific value
     launch!(grid.architecture, grid, :xy, _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities,
