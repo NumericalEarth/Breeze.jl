@@ -8,7 +8,7 @@
 #####
 ##### the factor that brings the finite-difference wavenumber 2 sin(π m / Nx) / (a cos(φ) Δλ) down to the
 ##### largest one at φ₀, 2 / (a cos(φ₀) Δλ). The zonal mean (m = 0) and every mode the grid at φ₀ resolves
-##### equally well are untouched. It acts in two places:
+##### equally well are untouched. It acts in two places, and a third step treats the scalars:
 #####
 #####   1. In every acoustic substep the horizontal pressure force F = -qᵈ ∇ₕ p is replaced by 𝒮 F, 𝒮 = s²:
 #####
@@ -19,6 +19,9 @@
 #####
 #####   2. Once per stage the slow tendencies of the momentum are multiplied by 𝒮, as the pressure force is, so that a
 #####      balance between them survives. The thermodynamic density is not filtered (see `filter_slow_tendencies!`).
+#####
+#####   3. After every stage, clusters of cells next to the poles take their common mixing ratio and potential
+#####      temperature (see `average_polar_scalars!`).
 #####
 
 using Oceananigans.Solvers: FFTW
@@ -41,12 +44,13 @@ PolarFilter(; latitude = 60) = PolarFilter(latitude)
 
 # A `PolarFilter` on a grid. The `rows` rows of cells next to each pole are packed, south then north, into
 # `buffer`, of size (Nx, 2rows, Nz). `y` faces take the faces on the equatorward side of the same cells.
-struct MaterializedPolarFilter{L, FT, C, S, B, P, F, I}
+struct MaterializedPolarFilter{L, FT, C, S, W, B, P, F, I}
     latitude :: L
     minimum_zonal_spacing :: FT
     rows :: Int
     force_correction_factors :: C    # (sₘ² - 1) / Nx at cell centers and at y faces
     slow_tendency_factors :: S       # sₘ² / Nx at cell centers and at y faces
+    cluster_widths :: W              # cells per cluster of the scalar averages
     buffer :: B
     spectrum :: P
     forward_transform :: F
@@ -94,6 +98,8 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
     slow_tendency_factors = (center = device([transfer(m, φ)^2 / Nx for m in modes, φ in center_latitudes]),
                              face   = device([transfer(m, φ)^2 / Nx for m in modes, φ in face_latitudes]))
 
+    cluster_widths = on_architecture(arch, zonal_cluster_widths(Nx, center_latitudes, φ₀))
+
     buffer = on_architecture(arch, zeros(FT, Nx, 2rows, Nz))
     spectrum = on_architecture(arch, zeros(Complex{FT}, length(modes), 2rows, Nz))
     forward_transform = FFTW.plan_rfft(buffer, 1)
@@ -101,7 +107,7 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
 
     minimum_zonal_spacing = convert(FT, grid.radius * cosd(φ₀) * 2π / Nx)
 
-    return MaterializedPolarFilter(φ₀, minimum_zonal_spacing, rows, force_correction_factors, slow_tendency_factors,
+    return MaterializedPolarFilter(φ₀, minimum_zonal_spacing, rows, force_correction_factors, slow_tendency_factors, cluster_widths,
                                    buffer, spectrum, forward_transform, backward_transform)
 end
 
@@ -255,4 +261,86 @@ function filter_slow_tendencies!(filter::MaterializedPolarFilter, model)
     filter_slow_tendency!(filter, grid, Gⁿ.ρv, Face())
     filter_slow_tendency!(filter, grid, Gⁿ.ρw)
     return nothing
+end
+
+#####
+##### Scalars
+#####
+
+# The advection of a scalar by a wind u over the pole is stable only for u Δt below about one zonal spacing.
+# After every stage, clusters of cells next to the poles take their common mixing ratio (or potential temperature),
+#
+#   ρcᵢ ← ρᵢ Σⱼ Vⱼ ρcⱼ / Σⱼ Vⱼ ρⱼ,
+#
+# which keeps the content of the cluster, the sign of ρc and a uniform c. A cluster spans at least half the zonal
+# spacing at the filter's latitude: the time step of the sound waves there, 2.4 a cos(φ₀) Δλ / c, leaves
+# that a Courant number of one for a wind of about 70 m/s.
+const cluster_spacing_fraction = 1/2
+
+# The smallest divisor of Nx cells that span the distance, for each packed row
+function zonal_cluster_widths(Nx, latitudes, φ₀)
+    divisors = filter(w -> Nx % w == 0, 1:Nx)
+    needed(φ) = min(Nx, cluster_spacing_fraction * cosd(φ₀) / cosd(φ))
+    return [divisors[findfirst(≥(needed(Float64(φ))), divisors)] for φ in latitudes]
+end
+
+average_polar_scalars!(::Nothing, model) = nothing
+
+function average_polar_scalars!(filter::MaterializedPolarFilter, model)
+    grid = model.grid
+    fields = Oceananigans.prognostic_fields(model)
+    unfiltered = (AtmosphereModels.prognostic_dynamics_field_names(model.dynamics)..., :ρu, :ρv, :ρw)
+
+    for name in keys(fields)
+        name in unfiltered && continue
+        launch!(architecture(grid), grid, packed_parameters(filter), _average_zonal_clusters!, fields[name], grid,
+                filter.cluster_widths, filter.rows, model.dynamics.dry_density,
+                background_potential_temperature(Val(name), model))
+    end
+
+    return nothing
+end
+
+# The potential temperature of the reference state, a function of height alone. Over terrain its variation along
+# the coordinate surfaces is not averaged: that would make a force in an atmosphere at rest.
+struct ReferencePotentialTemperature{R, FT}
+    reference_state :: R
+    gas_constant :: FT
+end
+
+Adapt.adapt_structure(to, θᵣ::ReferencePotentialTemperature) =
+    ReferencePotentialTemperature(adapt(to, θᵣ.reference_state), θᵣ.gas_constant)
+
+background_potential_temperature(name, model) = nothing
+background_potential_temperature(::Val{:ρθ}, model) =
+    reference_potential_temperature(model.dynamics.reference_state, dry_air_gas_constant(model.thermodynamic_constants))
+
+reference_potential_temperature(::Nothing, Rᵈ) = nothing
+reference_potential_temperature(reference_state::ExnerReferenceState, Rᵈ) = ReferencePotentialTemperature(reference_state, Rᵈ)
+
+@inline background_value(i, j, k, grid, ::Nothing) = zero(grid)
+
+@inline function background_value(i, j, k, grid, θᵣ::ReferencePotentialTemperature)
+    ref = θᵣ.reference_state
+    return @inbounds ref.pressure[i, j, k] / (θᵣ.gas_constant * ref.density[i, j, k] * ref.exner_function[i, j, k])
+end
+
+# The first cell of a cluster does the work for all of it
+@kernel function _average_zonal_clusters!(ρc, grid, widths, rows, ρ, background)
+    i, n, k = @index(Global, NTuple)
+    j = packed_row(n, rows, grid.Ny, Center())
+    w = @inbounds widths[n]
+    if w > 1 && (i - 1) % w == 0
+        content = zero(grid)
+        mass = zero(grid)
+        @inbounds for i′ in i:i+w-1
+            V = Vᶜᶜᶜ(i′, j, k, grid)
+            content += V * (ρc[i′, j, k] - ρ[i′, j, k] * background_value(i′, j, k, grid, background))
+            mass += V * ρ[i′, j, k]
+        end
+        c = content / mass
+        @inbounds for i′ in i:i+w-1
+            ρc[i′, j, k] = ρ[i′, j, k] * (c + background_value(i′, j, k, grid, background))
+        end
+    end
 end

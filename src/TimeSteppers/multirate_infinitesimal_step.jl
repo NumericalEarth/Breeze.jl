@@ -4,7 +4,7 @@ using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_f
                                scalar_advective_tendency, specific_scalar_fields,
                                StageRecombination, build_closure_stage_storage
 using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_divergence!,
-                                    filter_slow_tendencies!,
+                                    filter_slow_tendencies!, average_polar_scalars!,
                                     StageEntryForceRemainder, stage_entry_force_remainder,
                                     step_start_force_state, store_step_start_force_state!,
                                     compute_pressure_remainder!,
@@ -1879,6 +1879,7 @@ function OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt;
     for i in 1:s
         ts.stage[] = i
         acoustic_rk3_substep!(model, Δt, d[i], stage_rounding(ts, i), callbacks)
+        average_polar_scalars!(ts.substepper.polar_filter, model)
 
         if i < s
             ts.next_stage[] = i + 1
