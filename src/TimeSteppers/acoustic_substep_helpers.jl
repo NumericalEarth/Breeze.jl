@@ -26,7 +26,6 @@ using Breeze.AtmosphereModels:
     tracer_density_to_specific!,
     tracer_specific_to_density!
 
-using Oceananigans.Solvers: BatchedTridiagonalSolver
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
                                      compute_transport_density_tendency!, scalar_state_dry_density,
                                      moisture_diffusion_tendency, moisture_forcing

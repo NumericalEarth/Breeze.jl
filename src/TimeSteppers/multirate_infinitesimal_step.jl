@@ -541,8 +541,11 @@ AtmosphereModels.closure_stage_storage(ts::MultirateInfinitesimalStep) = ts.clos
 closure_before_acoustic_stage!(ts::MultirateInfinitesimalStep, model, Δt_stage, β) =
     closure_before_stage_recombination!(ts, model, Δt_stage)
 
-diffuses_heat_before_loop(::MultirateInfinitesimalStep, implicit_solver::BatchedTridiagonalSolver, closure_fields) =
-    !hasproperty(closure_fields, :subgrid_cloud) || isnothing(closure_fields.subgrid_cloud)
+diffuses_heat_before_loop(::MultirateInfinitesimalStep, ::Nothing, closure_fields) = false
+diffuses_heat_before_loop(::MultirateInfinitesimalStep, implicit_solver, closure_fields) = !has_subgrid_cloud(closure_fields)
+
+has_subgrid_cloud(closure_fields) = hasproperty(closure_fields, :subgrid_cloud) && !isnothing(closure_fields.subgrid_cloud)
+has_subgrid_cloud(closure_fields::Tuple) = any(has_subgrid_cloud, closure_fields)
 
 # In a field that is free until the kernel that reads it at a point overwrites it there
 CompressibleEquations.moisture_diffusion_tendency(ts::MultirateInfinitesimalStep, model) =
