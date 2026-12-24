@@ -111,9 +111,8 @@ end
     i, jᵇ = @index(Global, NTuple)
 
     FT = eltype(workspace)
-    Nx = state.grid.Nx
     j = jᵇ + state.row_offset
-    c = batch_column(i, jᵇ, Nx)
+    c = batch_column(i, jᵇ)
     N = number_of_layers(state)
     Nₑ = number_of_extension_layers(state.extension)
 
@@ -122,7 +121,7 @@ end
         ε = surface_emissivity[i, j, 1]
         α_direct = direct_surface_albedo[i, j, 1]
         α_diffuse = diffuse_surface_albedo[i, j, 1]
-        μ₀ = workspace.cos_zenith[column_index(i, j, Nx)]
+        μ₀ = workspace.cos_zenith[i, j]
     end
 
     column_longwave_fluxes!(upwelling_longwave, downwelling_longwave, i, j, c, Nₑ, N,
@@ -147,7 +146,7 @@ end
     i, jᵇ = @index(Global, NTuple)
 
     j = jᵇ + state.row_offset
-    c = batch_column(i, jᵇ, state.grid.Nx)
+    c = batch_column(i, jᵇ)
     N = number_of_layers(state)
     Nₑ = number_of_extension_layers(state.extension)
 

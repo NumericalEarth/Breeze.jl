@@ -947,14 +947,14 @@ Adapt.adapt_storage(::Val{:sizes_in_types}, array::Array) = SizeTypedArray(array
 
     @test eltype(workspace) === FT
     @test all(isconcretetype, fieldtypes(typeof(workspace)))
-    @test size(workspace.reflectance) == (2, 7)
-    @test size(workspace.stack_albedo) == (2, 8)
-    @test size(workspace.interface_temperatures) == (2, 8)
-    @test size(workspace.liquid_water_path) == (2, 7)
-    @test size(workspace.stencil.pressure_index) == (2, 7)
+    @test size(workspace.reflectance) == (1, 2, 7)
+    @test size(workspace.stack_albedo) == (1, 2, 8)
+    @test size(workspace.interface_temperatures) == (1, 2, 8)
+    @test size(workspace.liquid_water_path) == (1, 2, 7)
+    @test size(workspace.stencil.pressure_index) == (1, 2, 7)
     @test eltype(workspace.stencil.pressure_index) === Int32
-    @test size(workspace.extension_pressure) == (2, 4)
-    @test size(workspace.cos_zenith) == (4,)
+    @test size(workspace.extension_pressure) == (1, 2, 4)
+    @test size(workspace.cos_zenith) == (1, 4)
     @test typeof(workspace.reflectance) !== typeof(workspace.stack_albedo)
 
     extension = workspace.extension

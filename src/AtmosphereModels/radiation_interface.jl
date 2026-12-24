@@ -740,6 +740,10 @@ backend stores its per-column arrays in this order.
 """
 @inline column_index(i, j, Nx) = i + (j - 1) * Nx
 
+# The index of cell `(i, j)` in a per-column array: a vector in the order above, or an `(Nx, Ny)` matrix
+@inline column_index(::AbstractVector, i, j, Nx) = column_index(i, j, Nx)
+@inline column_index(::AbstractMatrix, i, j, Nx) = CartesianIndex(i, j)
+
 const RectilinearUnderlyingGrid = Union{RectilinearGrid,
                                         ImmersedBoundaryGrid{<:Any, <:Any, <:Any, <:Any, <:RectilinearGrid}}
 

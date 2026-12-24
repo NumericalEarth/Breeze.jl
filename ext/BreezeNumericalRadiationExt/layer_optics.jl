@@ -63,7 +63,7 @@ end
 
 @kernel function _compute_layer_state!(workspace, grid, state, gas_model)
     i, jᵇ, k = @index(Global, NTuple)
-    c = batch_column(i, jᵇ, grid.Nx)
+    c = batch_column(i, jᵇ)
     layer = layer_state(i, jᵇ + state.row_offset, k, grid, state)
     @inbounds begin
         workspace.dry_air[c, k] = layer.dry_air
@@ -77,7 +77,7 @@ end
 
 @kernel function _compute_interface_temperature!(workspace, grid, state)
     i, jᵇ, k = @index(Global, NTuple)
-    c = batch_column(i, jᵇ, grid.Nx)
+    c = batch_column(i, jᵇ)
     @inbounds workspace.interface_temperatures[c, k] = interface_temperature(i, jᵇ + state.row_offset, k, grid, state)
 end
 
@@ -150,7 +150,7 @@ Fields:
 - `mole_fractions`: Mole fractions of the well-mixed gases relative to dry air
 - `liquid_cloud`, `ice_cloud`: Cloud optics of each phase, or `nothing`
 - `liquid_bracket`, `ice_bracket`: Effective radius brackets of the cloud optics
-- `column`: The batch column
+- `column`: The batch column, `(i, jᵇ)`
 """
 struct LayerOptics{S, M, W, L, I, BL, BI, FT}
     gas_model :: M
@@ -160,7 +160,7 @@ struct LayerOptics{S, M, W, L, I, BL, BI, FT}
     ice_cloud :: I
     liquid_bracket :: BL
     ice_bracket :: BI
-    column :: Int
+    column :: CartesianIndex{2}
 end
 
 struct Longwave end

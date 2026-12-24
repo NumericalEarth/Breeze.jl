@@ -2,10 +2,12 @@
 ##### Column workspace: the per-column storage of the ecCKD radiation, for one batch of columns
 #####
 ##### The columns are solved in batches of whole rows of the grid, `rows` rows of `Nx` columns at a
-##### time (`column_batches` of the radiation model), and the workspace holds one batch. Within a batch, column `c = i + (jᵇ - 1) Nx` is the `jᵇ`-th row of the
-##### batch, and with `N = Nz + Nₑ` layers (`Nₑ` extension layers) the arrays are laid out top-down
-##### in NumericalRadiation's convention. The fluxes are not stored here: the column kernel
-##### accumulates them directly into the flux fields of the radiation model.
+##### time (`column_batches` of the radiation model), and the workspace holds one batch. Within a batch,
+##### column `c = (i, jᵇ)` is column `i` of the `jᵇ`-th row, and with `N = Nz + Nₑ` layers (`Nₑ` extension
+##### layers) the arrays are laid out top-down in NumericalRadiation's convention. The first two dimensions
+##### are the grid's horizontal ones, so a sharded architecture splits the workspace like the grid.
+##### The fluxes are not stored here: the column kernel accumulates them directly into the flux fields
+##### of the radiation model.
 #####
 ##### The workspace holds what is expensive to recompute for every g point: the per-layer gas
 ##### optics stencil, gas amounts and water paths and the interface temperatures, which a layer
@@ -15,23 +17,23 @@
 """
 $(TYPEDEF)
 
-Per-layer state and solver scratch of the ecCKD radiation of one batch of `Nb = Nx × rows`
+Per-layer state and solver scratch of the ecCKD radiation of one batch of `Nx × rows`
 columns of `N` layers.
 
 Fields:
 - `stencil`: The gas optics stencil of every layer, a [`LayerStencils`](@ref), or `nothing` for a
   gas optics model without interpolation tables
-- `dry_air`, `water_vapor`, `ozone`: Layer gas amounts [mol m⁻²], `(Nb, N)`
-- `liquid_water_path`, `ice_water_path`: Layer cloud water paths [kg m⁻²], `(Nb, N)`, or `nothing`
+- `dry_air`, `water_vapor`, `ozone`: Layer gas amounts [mol m⁻²], `(Nx, rows, N)`
+- `liquid_water_path`, `ice_water_path`: Layer cloud water paths [kg m⁻²], `(Nx, rows, N)`, or `nothing`
   for a clear sky
-- `interface_temperatures`: Interface temperatures [K], `(Nb, N + 1)`
+- `interface_temperatures`: Interface temperatures [K], `(Nx, rows, N + 1)`
 - `reflectance`, `transmittance`, `direct_reflectance`, `direct_diffuse_transmittance`,
-  `direct_flux`: Shortwave adding-method layer scratch, `(Nb, N)`. The longwave solution
+  `direct_flux`: Shortwave adding-method layer scratch, `(Nx, rows, N)`. The longwave solution
   reuses `transmittance` and `reflectance` for its layer transmittance and upward source.
-- `stack_albedo`, `source`: Shortwave adding-method interface scratch, `(Nb, N + 1)`
+- `stack_albedo`, `source`: Shortwave adding-method interface scratch, `(Nx, rows, N + 1)`
 - `extension_pressure`: Hydrostatic pressure on the extension faces, bottom-up from the grid
-  top, `(Nb, Nₑ + 1)`, or `nothing` without an overlying atmosphere
-- `cos_zenith`: Cosine of the solar zenith angle of every column of the grid, `(Nx Ny,)`
+  top, `(Nx, rows, Nₑ + 1)`, or `nothing` without an overlying atmosphere
+- `cos_zenith`: Cosine of the solar zenith angle of every column of the grid, `(Nx, Ny)`
 - `extension`: The materialized [`OverlyingAtmosphereColumn`](@ref) above the grid top, or `nothing`
 - `rows`: The number of grid rows in a batch
 
@@ -63,7 +65,7 @@ end
 $(TYPEDEF)
 
 The gas optics stencil of every layer of a batch: the lower index and weight of the pressure,
-temperature and water vapor brackets, `(Nb, N)` each. The upper index of every bracket is the
+temperature and water vapor brackets, `(Nx, rows, N)` each. The upper index of every bracket is the
 lower index plus one.
 """
 struct LayerStencils{AI, AF}
@@ -97,20 +99,19 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Allocate a zeroed [`ColumnWorkspace`](@ref) of float type `FT` on architecture `arch` for batches
-of `rows` rows of `Nx` columns of `N` layers, and the cosine of the solar zenith angle of all `Nc`
+of `rows` rows of `Nx` columns of `N` layers, and the cosine of the solar zenith angle of all `Nx × Ny`
 columns of the grid. `gas_model` decides whether there are stencils to store, `cloud` whether
 there are water paths, and `extension` (a materialized [`OverlyingAtmosphereColumn`](@ref) or `nothing`)
 whether there are extension pressures.
 """
-function ColumnWorkspace(arch, FT, Nx, rows, Nc, N, gas_model, cloud, extension)
-    Nb = Nx * rows
-    layers() = on_architecture(arch, zeros(FT, Nb, N))
-    interfaces() = on_architecture(arch, zeros(FT, Nb, N + 1))
-    stencil = layer_stencils(arch, FT, Nb, N, gas_model)
-    liquid_water_path = water_path_array(arch, FT, Nb, N, cloud)
-    ice_water_path = water_path_array(arch, FT, Nb, N, cloud)
-    extension_pressure = extension_pressure_array(arch, FT, Nb, extension)
-    cos_zenith = on_architecture(arch, zeros(FT, Nc))
+function ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, cloud, extension)
+    layers() = zeros(arch, FT, Nx, rows, N)
+    interfaces() = zeros(arch, FT, Nx, rows, N + 1)
+    stencil = layer_stencils(arch, FT, Nx, rows, N, gas_model)
+    liquid_water_path = water_path_array(arch, FT, Nx, rows, N, cloud)
+    ice_water_path = water_path_array(arch, FT, Nx, rows, N, cloud)
+    extension_pressure = extension_pressure_array(arch, FT, Nx, rows, extension)
+    cos_zenith = zeros(arch, FT, Nx, Ny)
     return ColumnWorkspace{FT}(stencil, layers(), layers(), layers(),
                                liquid_water_path, ice_water_path, interfaces(),
                                layers(), layers(), layers(), layers(), layers(),
@@ -118,20 +119,20 @@ function ColumnWorkspace(arch, FT, Nx, rows, Nc, N, gas_model, cloud, extension)
                                extension_pressure, cos_zenith, extension, rows)
 end
 
-function layer_stencils(arch, FT, Nb, N, ::EcCKDTabulatedGasOpticsModel)
-    indices() = on_architecture(arch, zeros(Int32, Nb, N))
-    weights() = on_architecture(arch, zeros(FT, Nb, N))
+function layer_stencils(arch, FT, Nx, rows, N, ::EcCKDTabulatedGasOpticsModel)
+    indices() = zeros(arch, Int32, Nx, rows, N)
+    weights() = zeros(arch, FT, Nx, rows, N)
     return LayerStencils(indices(), weights(), indices(), weights(), indices(), weights())
 end
 
-layer_stencils(arch, FT, Nb, N, ::EcCKDGasOpticsModel) = nothing
+layer_stencils(arch, FT, Nx, rows, N, ::EcCKDGasOpticsModel) = nothing
 
-water_path_array(arch, FT, Nb, N, ::Nothing) = nothing
-water_path_array(arch, FT, Nb, N, cloud) = on_architecture(arch, zeros(FT, Nb, N))
+water_path_array(arch, FT, Nx, rows, N, ::Nothing) = nothing
+water_path_array(arch, FT, Nx, rows, N, cloud) = zeros(arch, FT, Nx, rows, N)
 
-extension_pressure_array(arch, FT, Nb, ::Nothing) = nothing
-extension_pressure_array(arch, FT, Nb, extension) =
-    on_architecture(arch, zeros(FT, Nb, number_of_extension_layers(extension) + 1))
+extension_pressure_array(arch, FT, Nx, rows, ::Nothing) = nothing
+extension_pressure_array(arch, FT, Nx, rows, extension) =
+    zeros(arch, FT, Nx, rows, number_of_extension_layers(extension) + 1)
 
 Adapt.adapt_structure(to, workspace::ColumnWorkspace{FT}) where FT =
     ColumnWorkspace{FT}(adapt(to, workspace.stencil),
@@ -161,14 +162,14 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The number of layers of the extended columns, `N = Nz + Nₑ`.
 """
-@inline number_of_layers(workspace::ColumnWorkspace) = size(workspace.dry_air, 2)
+@inline number_of_layers(workspace::ColumnWorkspace) = size(workspace.dry_air, 3)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-The number of columns of a batch, `Nb = Nx × rows`.
+The number of columns of a batch, `Nx × rows`.
 """
-@inline batch_columns(workspace::ColumnWorkspace) = size(workspace.dry_air, 1)
+@inline batch_columns(workspace::ColumnWorkspace) = size(workspace.dry_air, 1) * size(workspace.dry_air, 2)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -185,8 +186,8 @@ function column_batches(workspace::ColumnWorkspace, grid)
     return ((min(j₀, Ny - rows), (Nx, rows)) for j₀ in 0:rows:Ny-1)
 end
 
-# Column `c` of the batch, row `jᵇ` of it
-@inline batch_column(i, jᵇ, Nx) = i + (jᵇ - 1) * Nx
+# Column `i` of row `jᵇ` of the batch: an index into the horizontal dimensions of the workspace
+@inline batch_column(i, jᵇ) = CartesianIndex(i, jᵇ)
 
 # The scratch of batch column `c`: the shortwave adding method's, and the longwave solution's
 # transmittance and upward source in two of the same rows
