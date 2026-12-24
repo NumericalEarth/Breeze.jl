@@ -167,7 +167,6 @@ Flat.
 """
 function materialize_terrain!(grid, topography)
     materialize_formulation!(grid.z.formulation, grid, topography)
-    invalidate_seam_heights!(grid)
     return grid
 end
 
@@ -391,7 +390,6 @@ function install_panel_terrain!(grid, heights)
         h, ∂x_h, ∂y_h = f.h, f.∂x_h, f.∂y_h
     end
 
-    invalidate_seam_heights!(grid)
     copyto!(parent(h), parent(heights))
     Nx, Ny = size(grid)[1:2]
     Hx, Hy = halo_size(grid)[1:2]

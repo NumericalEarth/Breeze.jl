@@ -490,23 +490,6 @@ Use [`materialize_terrain_with_halos!`](@ref Breeze.TerrainFollowingDiscretizati
 on an individual panel only when you already know its halo heights. The same
 call on the whole grid still works and delegates to `materialize_terrain!`.
 
-With independently specified halos the receiver and interpolated donor can
-sit at different heights. The experimental switch
-`Breeze.TerrainFollowingDiscretization.seam_correction_enabled[] = true`
-interpolates full-depth centered scalars in physical height after the
-exchange. This requires at least two levels, vertical halos and flux
-conditions at both walls. It extrapolates from the nearest pair outside
-the donor range and mirrors the corrected end samples into the adjacent
-ghost cells. If interpolation of topography folds a donor column, that
-column keeps the ordinary exchange. The first correction stores the
-interpolated donor heights and checks column ordering. Subsequent fields
-reuse that geometry until the terrain is materialized again. Both panels
-share one correction kernel launch per field.
-
-The switch is off by default. Windowed fields, other vertical boundary
-conditions and staggered vectors keep the standard Oceananigans exchange.
-The two components of a rotated vector can come from different donor heights.
-
 The pressure-gradient stencil ([`TerrainMetrics`](@ref)) is built automatically by
 `CompressibleDynamics` from the grid; the default stencil is
 [`SlopeOutsideInterpolation`](@ref). Override with
