@@ -111,7 +111,7 @@ end
         run!(vsimulation)
 
         rsimulation = Simulation(rmodel; Δt, stop_iteration, verbose=false)
-        r_run! = Reactant.@compile compile_options=compile_options run!(rsimulation)
+        r_run! = @with_stack_size Reactant.@compile compile_options=compile_options run!(rsimulation)
         r_run!(rsimulation)
 
         @test iteration(rsimulation) == stop_iteration
