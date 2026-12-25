@@ -20,6 +20,8 @@
 #####   2. Once per stage the slow tendencies of the momentum are multiplied by 𝒮, as the pressure force is, so that a
 #####      balance between them survives. The thermodynamic density is not filtered (see `filter_slow_tendencies!`).
 #####
+#####      So is what the column solves of a stage change in the momentum (see `filter_polar_momentum_increments!`).
+#####
 #####   3. After every stage, clusters of cells next to the poles keep only the mean and the zonal slope of each mixing
 #####      ratio and of potential temperature (see `average_polar_scalars!`).
 #####
@@ -272,6 +274,46 @@ function filter_slow_tendencies!(filter::MaterializedPolarFilter, model)
     filter_slow_tendency!(filter, grid, Gⁿ.ρv, Face())
     filter_slow_tendency!(filter, grid, Gⁿ.ρw)
     return nothing
+end
+
+#####
+##### Column solves of the momentum
+#####
+
+store_polar_momentum!(::Nothing, model) = nothing
+filter_polar_momentum_increments!(::Nothing, model) = nothing
+
+# Keep ρu and ρv as the acoustic loop leaves them, in arrays that are free until `average_polar_scalars!`
+function store_polar_momentum!(filter::MaterializedPolarFilter, model)
+    grid = model.grid
+    arch = architecture(grid)
+    Ny = size(grid, 2)
+    parameters = packed_parameters(filter)
+    launch!(arch, grid, parameters, _pack_polar_rows!, filter.clusters.mean, filter.rows, Ny, Center(), model.momentum.ρu)
+    launch!(arch, grid, parameters, _pack_polar_rows!, filter.clusters.height, filter.rows, Ny, Face(), model.momentum.ρv)
+    return nothing
+end
+
+# The columns are solved one by one, so neighbors 60 m apart get different stresses: filter what the solves changed
+function filter_polar_momentum_increments!(filter::MaterializedPolarFilter, model)
+    filter_polar_momentum_increment!(model.momentum.ρu, filter.clusters.mean, filter.force_correction_factors.center, Center(), filter, model.grid)
+    filter_polar_momentum_increment!(model.momentum.ρv, filter.clusters.height, filter.force_correction_factors.face, Face(), filter, model.grid)
+    return nothing
+end
+
+function filter_polar_momentum_increment!(ρuₕ, ρuₕ⁻, factors, ℓy, filter, grid)
+    arch = architecture(grid)
+    parameters = packed_parameters(filter)
+    launch!(arch, grid, parameters, _pack_polar_increment!, filter.buffer, filter.rows, size(grid, 2), ℓy, ρuₕ, ρuₕ⁻)
+    apply_zonal_factors!(filter, factors)
+    launch!(arch, grid, parameters, _add_polar_force!, ρuₕ, filter.rows, size(grid, 2), ℓy, one(grid), filter.buffer)
+    return nothing
+end
+
+@kernel function _pack_polar_increment!(buffer, rows, Ny, ℓy, ρuₕ, ρuₕ⁻)
+    i, n, k = @index(Global, NTuple)
+    j = packed_row(n, rows, Ny, ℓy)
+    @inbounds buffer[i, n, k] = ρuₕ[i, j, k] - ρuₕ⁻[i, n, k]
 end
 
 #####
