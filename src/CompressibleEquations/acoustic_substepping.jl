@@ -1732,6 +1732,7 @@ function predict_stress!(D, substepper, model, U⁰, Δt)
     @apply_regionally store_predictor_inputs!(ρ⁰, Gρ, F, model, U⁰, Δt)
     fill_halo_regions!((ρ⁰, Gρ))
     @apply_regionally predict_horizontal_diffusion!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
+    filter_predicted_stress!(substepper.polar_filter, model.grid, D)
     fill_halo_regions!((D.ρu, D.ρv))
     predict_vertical_diffusion!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
     return nothing

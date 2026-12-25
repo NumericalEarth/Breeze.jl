@@ -249,6 +249,15 @@ end
     @inbounds G[i, j, k] = buffer[i, n, k]
 end
 
+filter_predicted_stress!(::Nothing, grid, D) = nothing
+
+# The predicted stress forces the acoustic loop as the slow tendencies do, so it is filtered as they are
+function filter_predicted_stress!(filter::MaterializedPolarFilter, grid, D)
+    filter_slow_tendency!(filter, grid, D.ρu)
+    filter_slow_tendency!(filter, grid, D.ρv, Face())
+    return nothing
+end
+
 filter_slow_tendencies!(::Nothing, model) = nothing
 
 # Filter the slow tendencies of the momentum, before a stage's forcing is assembled. The thermodynamic density is
