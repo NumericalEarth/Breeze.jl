@@ -4,9 +4,9 @@ using Adapt: Adapt
 using KernelAbstractions: @index, @kernel
 
 using Breeze.Advection: explicit_vertical_velocity, tracer_mass_flux_x, tracer_mass_flux_y, tracer_mass_flux_z
-using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, add_scalar_tendency!, compute_scalar_tendency!, microphysical_velocities, total_density,
+using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, add_scalar_tendency!, compute_scalar_tendency!, scalar_tendency, sedimentation_velocity, total_density,
                                scaled_momentum_flux_Wu, scaled_momentum_flux_Wv, scaled_momentum_flux_Ww,
-                               advecting_vertical_velocity, tendency_range
+                               advecting_vertical_velocity, tendency_range, with_prepared_advection
 using Breeze.CompressibleEquations: CompressibleEquations, TerrainCompressibleDynamics
 using Oceananigans.Advection: BoundsPreservingWENO, LeftBias, RightBias, WENO,
                               U_dot_∇u_metric, U_dot_∇v_metric, U_dot_∇w_metric,
@@ -19,7 +19,7 @@ using Oceananigans.Fields: OneField
 using Oceananigans.Grids: AbstractGrid, Face, Flat, topology
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, V⁻¹ᶠᶜᶜ, V⁻¹ᶜᶠᶜ, V⁻¹ᶜᶜᶠ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
                               δxᶜᵃᵃ, δxᶠᵃᵃ, δyᵃᶜᵃ, δyᵃᶠᵃ, δzᵃᵃᶜ, δzᵃᵃᶠ
-using Oceananigans.Utils: AdaptiveVerticallyImplicitDiscretization, KernelParameters, StaticStridesOffsetArray, launch!
+using Oceananigans.Utils: AdaptiveVerticallyImplicitDiscretization, KernelParameters, StaticStridesOffsetArray, SumOfArrays, launch!
 
 #####
 ##### Advection from stored fluxes
@@ -113,9 +113,9 @@ Base.size(s::StackedScalar) = size(s.data)[1:3]
 Base.axes(s::StackedScalar) = axes(s.data)[1:3]
 Base.@propagate_inbounds Base.getindex(s::StackedScalar, i::Int, j::Int, k::Int) = s.data[i, j, k, s.n]
 
-function stack(fields)
-    offsets = map(indices -> first(indices) - 1, axes(first(fields).data))
-    return StaticStridesOffsetArray(cat(map(parent, fields)...; dims=4), offsets..., 0)
+function stack(arrays)
+    offsets = map(indices -> first(indices) - 1, axes(first(arrays)))
+    return StaticStridesOffsetArray(cat(map(parent, arrays)...; dims=4), offsets..., 0)
 end
 
 @kernel function _store_stacked_flux!(F, grid, flux, ρ, scheme, u, c, θ)
@@ -123,12 +123,29 @@ end
     @inbounds F[i, j, k, n] = flux(i, j, k, grid, ρ, scheme, u, StackedScalar(c, n), StackedScalar(θ, n))
 end
 
+# The explicit part of the vertical velocity `w` plus the fall velocity of the scalar `n`
+@inline transporting_velocity(w, ::Nothing, scheme, grid, n) = explicit_vertical_velocity(scheme, grid, w)
+@inline transporting_velocity(w, fall, scheme, grid, n) = explicit_vertical_velocity(scheme, grid, SumOfArrays{2}(w, StackedScalar(fall, n)))
+
+@kernel function _store_stacked_vertical_flux!(F, grid, ρ, scheme, w, c, θ, fall)
+    i, j, k, n = @index(Global, NTuple)
+    wₙ = transporting_velocity(w, fall, scheme, grid, n)
+    @inbounds F[i, j, k, n] = bounded_tracer_mass_flux_z(i, j, k, grid, ρ, scheme, wₙ, StackedScalar(c, n), StackedScalar(θ, n))
+end
+
 stored_stack(::Type{Flat}, args...) = nothing
 
-function stored_stack(dimension, flux, worksize, grid, ρ, scheme, u, c, θ)
+function stored_stack(dimension, kernel, worksize, grid, args, c)
     F = zero(c)
-    launch!(architecture(grid), grid, KernelParameters((worksize..., size(c, 4)), (0, 0, 0, 0)), _store_stacked_flux!, F, grid, flux, ρ, scheme, u, c, θ)
+    launch!(architecture(grid), grid, KernelParameters((worksize..., size(c, 4)), (0, 0, 0, 0)), kernel, F, grid, args...)
     return F
+end
+
+stacked_fall_velocities(::Tuple{Vararg{Nothing}}) = nothing
+
+function stacked_fall_velocities(fields)
+    still = zero(first(filter(!isnothing, fields)).data)
+    return stack(map(w -> isnothing(w) ? still : w.data, fields))
 end
 
 flux_of_scalar(::Nothing, n) = nothing
@@ -139,23 +156,46 @@ const WholeScalarTendency = Union{typeof(compute_scalar_tendency!), typeof(add_s
 
 function AtmosphereModels.prepare_scalar_advections(::WholeScalarTendency, model::CompiledAtmosphere, velocities, scalars)
     advection, grid = model.advection, model.grid
-    sinks(name) = !isnothing(microphysical_velocities(model.microphysics, model.microphysical_fields, Val(name)))
-    names = filter(name -> advection[name] isa BoundsPreservingWENO && !sinks(name), keys(scalars))
+    names = filter(name -> advection[name] isa BoundsPreservingWENO, keys(scalars))
     schemes = map(name -> advection[name], names)
     length(names) > 1 && allequal(typeof, schemes) && allequal(s -> s.bounds.maximum_courant_number, schemes) || return advection
 
     scheme = first(schemes)
-    c = stack(map(name -> scalars[name], names))
-    θ = stack(map(s -> s.bounds.limiter, schemes))
+    c = stack(map(name -> scalars[name].data, names))
+    θ = stack(map(s -> s.bounds.limiter.data, schemes))
+    fall = stacked_fall_velocities(map(name -> sedimentation_velocity(model.microphysics, model.microphysical_fields, Val(name)), names))
     ρ = total_density(model.dynamics)
-    w = explicit_vertical_velocity(scheme, grid, velocities.w)
+    (; u, v, w) = velocities
     Nx, Ny, Nz = size(grid)
     TX, TY, TZ = topology(grid)
-    x = stored_stack(TX, bounded_tracer_mass_flux_x, (Nx+1, Ny, Nz), grid, ρ, scheme, velocities.u, c, θ)
-    y = stored_stack(TY, bounded_tracer_mass_flux_y, (Nx, Ny+1, Nz), grid, ρ, scheme, velocities.v, c, θ)
-    z = stored_stack(TZ, bounded_tracer_mass_flux_z, (Nx, Ny, Nz+1), grid, ρ, scheme, w, c, θ)
+    x = stored_stack(TX, _store_stacked_flux!, (Nx+1, Ny, Nz), grid, (bounded_tracer_mass_flux_x, ρ, scheme, u, c, θ), c)
+    y = stored_stack(TY, _store_stacked_flux!, (Nx, Ny+1, Nz), grid, (bounded_tracer_mass_flux_y, ρ, scheme, v, c, θ), c)
+    z = stored_stack(TZ, _store_stacked_vertical_flux!, (Nx, Ny, Nz+1), grid, (ρ, scheme, w, c, θ, fall), c)
     fluxes = ntuple(n -> StoredFluxes(flux_of_scalar(x, n), flux_of_scalar(y, n), flux_of_scalar(z, n), schemes[n]), length(names))
     return merge(advection, NamedTuple{names}(fluxes))
+end
+
+# One kernel for the tendencies of all scalars
+@inline accumulated(::typeof(compute_scalar_tendency!), G, tendency) = tendency
+@inline accumulated(::typeof(add_scalar_tendency!), G, tendency) = G + tendency
+
+@inline store_scalar_tendencies!(i, j, k, grid, ::Tuple{}, ::Tuple{}, common_args, kernel) = nothing
+
+@inline function store_scalar_tendencies!(i, j, k, grid, G, scalar_args, common_args, kernel)
+    Gc = first(G)
+    @inbounds Gc[i, j, k] = accumulated(kernel, Gc[i, j, k], scalar_tendency(i, j, k, grid, first(scalar_args)..., common_args...))
+    return store_scalar_tendencies!(i, j, k, grid, Base.tail(G), Base.tail(scalar_args), common_args, kernel)
+end
+
+@kernel function _store_scalar_tendencies!(G, grid, scalar_args, common_args, kernel)
+    i, j, k = @index(Global, NTuple)
+    store_scalar_tendencies!(i, j, k, grid, G, scalar_args, common_args, kernel)
+end
+
+function AtmosphereModels.launch_scalar_tendencies!(kernel::WholeScalarTendency, arch::ReactantState, grid, G, scalar_args, common_args)
+    prepared = map(args -> with_prepared_advection(grid, (args..., common_args...))[1:5], scalar_args)
+    launch!(arch, grid, :xyz, _store_scalar_tendencies!, G, grid, prepared, common_args, kernel)
+    return nothing
 end
 
 #####

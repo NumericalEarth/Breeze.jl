@@ -557,48 +557,20 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
 # microphysical sources. The tracers hold their specific values here, as in `update_state!`.
 function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
     grid = model.grid
-    arch = grid.architecture
     moist_name = moisture_prognostic_name(model.microphysics)
-    scalars = specific_scalar_fields(model)
     moisture = NamedTuple{(moist_name,)}((specific_prognostic_moisture(model),))
-    advection = prepare_scalar_advections(kernel, model, advecting_velocities, merge(moisture, scalars))
-    common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
-
-    #####
-    ##### Moisture density tendency
-    #####
-
-    ρq_args = (
-        specific_prognostic_moisture(model),
-        Val(2),
-        Val(moist_name),
-        model.forcing[moist_name],
-        advection[moist_name],
-        common_args...)
-
-    Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
-    launch_scalar_tendency!(kernel, arch, grid, Val(moist_name), Gρqᵛᵉ, ρq_args)
-
-    #####
-    ##### Tracer density tendencies
-    #####
-
     # Pass specific (per-mass) fields for scalar advection: div_ρUc computes ∇·(ρ₀uq),
     # so passing density-weighted ρ₀q would double-count ρ₀.
-    foreach_name(keys(scalars)) do name_val
-        name = unval(name_val)
+    scalars = merge(moisture, specific_scalar_fields(model))
+    advection = prepare_scalar_advections(kernel, model, advecting_velocities, scalars)
+    common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
 
-        scalar_args = (
-            scalars[name],
-            Val(name_position(name, keys(scalars)) + 2),
-            name_val,
-            model.forcing[name],
-            advection[name],
-            common_args...)
-
-        Gρc = getproperty(model.timestepper.Gⁿ, name)
-        launch_scalar_tendency!(kernel, arch, grid, name_val, Gρc, scalar_args)
+    # The arguments of `scalar_tendency` that differ between the scalars. The thermodynamic density has the first index.
+    scalar_args = map(keys(scalars)) do name
+        (scalars[name], Val(name_position(name, keys(scalars)) + 1), Val(name), model.forcing[name], advection[name])
     end
+
+    launch_scalar_tendencies!(kernel, grid.architecture, grid, map(name -> model.timestepper.Gⁿ[name], keys(scalars)), scalar_args, common_args)
 
     #####
     ##### Fused microphysics tendencies (no-op by default; schemes opt in)
@@ -636,6 +608,12 @@ end
 # `SplitScalarTendencies` (below). `name` is the scalar's name as a `Val`.
 launch_scalar_tendency!(kernel, arch, grid, name, Gc, args) =
     launch!(arch, grid, :xyz, kernel, Gc, grid, with_prepared_advection(grid, args))
+
+# Build the tendencies `G` of all scalars, whose `scalar_args` precede `common_args` in the arguments of `scalar_tendency`.
+function launch_scalar_tendencies!(kernel, arch, grid, G, scalar_args, common_args)
+    foreach((Gc, args) -> launch_scalar_tendency!(kernel, arch, grid, args[3], Gc, (args..., common_args...)), G, scalar_args)
+    return nothing
+end
 
 # Adds the non-advective part of each scalar's tendency to `Gⁿ` and assigns the advective part to
 # `advective_tendencies[name]`, each evaluated once. A scalar with no entry there gets the
