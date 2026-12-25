@@ -351,7 +351,15 @@ function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...
     return nothing
 end
 
-function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure)
+# Without a microphysics to say which statistics it reads, every one is stored
+struct UnknownMicrophysics end
+AtmosphereModels.reads_supersaturation_statistics(::UnknownMicrophysics) = true
+AtmosphereModels.moisture_prognostic_name(::UnknownMicrophysics) = :ρqᵛ
+
+Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure) =
+    AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_names, bcs, closure, UnknownMicrophysics())
+
+function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure, microphysics)
     face_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Face()))
     default_bcs = (Kᵘ = face_bcs, Kᶜ = face_bcs, Kᵉ = face_bcs)
     bcs = merge(default_bcs, bcs)
@@ -371,7 +379,8 @@ function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, trace
     tracer_diffusivities = NamedTuple(name => name === TKE_NAME ? Kᵉ : tracer_diffusivity_field(stratification, closure, name, Kᶜ)
                                       for name in tracer_names)
     implicit_linear_coefficients = NamedTuple(name => name === TKE_NAME ? Lᵉ : ZeroField() for name in tracer_names)
-    subgrid_cloud = build_subgrid_cloud_fields(grid, subgrid_distribution(closure), closure_static_stability(closure), tracer_names)
+    subgrid_cloud = build_subgrid_cloud_fields(grid, subgrid_distribution(closure), closure_static_stability(closure), tracer_names,
+                                               microphysics)
 
     column_stability = column_stability_field(grid, closure_stability_functions(closure))
 
@@ -701,7 +710,7 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
 
     compute_subgrid_cloud!(closure_fields.subgrid_cloud, closure_fields, closure, model, tracers, parameters)
     compute_tke_transport_velocity!(closure_fields.subgrid_cloud, tke_transport(subgrid_distribution(closure)), closure, model)
-    compute_applied_flux_conversions!(closure_fields.subgrid_cloud, closure_fields, closure, model, tracers)
+    compute_applied_flux_conversions!(closure_fields.subgrid_cloud, closure_fields, closure, model, tracers, :xyz)
     compute_tke_budget!(closure_fields.subgrid_cloud, subgrid_distribution(closure), closure_fields, closure, model, tracers)
 
     launch!(arch, grid, parameters, _compute_tke_implicit_linear_coefficient!,

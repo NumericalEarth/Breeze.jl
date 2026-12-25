@@ -233,12 +233,12 @@ function applied_flux_bottom_bcs(model)
             ρv = model.momentum.ρv.boundary_conditions.bottom)
 end
 
-compute_applied_flux_conversions!(fields, closure_fields, closure, model, tracers, parameters = :xyz) = nothing
+compute_applied_flux_conversions!(fields, closure_fields, closure, model, tracers, parameters) = nothing
 
 # Over the columns of `parameters`: the interior, or those of the evaluation of the closure fields where its diffusivities
 # read the conversions (a third moment diagnosed from them)
 function compute_applied_flux_conversions!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, closure, model, tracers,
-                                           parameters = :xyz)
+                                           parameters)
     grid = model.grid
     arch = grid.architecture
     cl = fields.cloud
@@ -496,8 +496,11 @@ function AtmosphereModels.closure_after_first_solves!(closure_fields::TKEClosure
     ρe = model.tracers[TKE_NAME]
     fill_halo_regions!(ρe)
     tracers = NamedTuple{(TKE_NAME,)}((SpecificValue(ρe, total_density(model.dynamics)),))
-    compute_mixing_length_and_diffusivities!(closure_fields, closure, model, tracers, :xyz)
-    fill_halo_regions!(closure_fields)
+    # Over the columns of the evaluation of the closure fields: the diffusivities next to the interior, which the solves of
+    # momentum interpolate, are computed from the filled TKE. An array of closures has no halo columns.
+    parameters = AtmosphereModels.closure_fields_kernel_parameters(model.grid, closure)
+    compute_mixing_length_and_diffusivities!(closure_fields, closure, model, tracers, parameters)
+    parameters === :xyz && fill_halo_regions!(closure_fields)
     return nothing
 end
 
@@ -751,9 +754,9 @@ end
         cl.cell_vⁱ_q[i, j, k] = linⁱ.v_q
         cl.cell_vⁱ_θ[i, j, k] = linⁱ.v_θ
         cl.cell_Dⁱ[i, j, k] = linⁱ.D
-        cl.cell_ωˡ[i, j, k] = ω.ωˡ
-        cl.cell_ωᵈⁱ[i, j, k] = ω.ωᵈⁱ
-        cl.cell_ωʷⁱ[i, j, k] = ω.ωʷⁱ
+        store!(cl, Val(:cell_ωˡ), ω.ωˡ, i, j, k)
+        store!(cl, Val(:cell_ωᵈⁱ), ω.ωᵈⁱ, i, j, k)
+        store!(cl, Val(:cell_ωʷⁱ), ω.ωʷⁱ, i, j, k)
     end
 end
 
@@ -919,7 +922,7 @@ end
 @inline function store_latent_correction!(stratification, cl, i, j, k, interior, aʷ, L)
     FT = typeof(L.ΔN²ᴸ)
     @inbounds begin
-        cl.aʷ[i, j, k] = ifelse(interior, aʷ, zero(FT))
+        store!(cl, Val(:aʷ), ifelse(interior, aʷ, zero(FT)), i, j, k)
         cl.ΔN²ᴸ[i, j, k] = ifelse(interior, L.ΔN²ᴸ, zero(FT))
     end
     return nothing

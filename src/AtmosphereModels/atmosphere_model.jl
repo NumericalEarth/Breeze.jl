@@ -22,8 +22,7 @@ methods that Oceananigans defines for the same names.
 """
 atmosphere_time_stepper(name::Symbol, args...; kwargs...) = atmosphere_time_stepper(Val(name), args...; kwargs...)
 atmosphere_time_stepper(name, args...; kwargs...) = TimeStepper(name, args...; kwargs...)
-using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, build_closure_fields,
-                                       closure_required_tracers, VerticallyImplicitTimeDiscretization
+using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, closure_required_tracers, VerticallyImplicitTimeDiscretization
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.Utils: launch!, prettytime, prettykeys, with_tracers
 
@@ -376,7 +375,7 @@ function AtmosphereModel(grid;
     # `materialize_closure` (extended in `SingleColumnMode`) maps over the array and moves it to the
     # grid architecture; a scalar closure just gets `with_tracers`.
     closure = materialize_closure(closure, scalar_names, arch)
-    closure_fields = build_closure_fields(nothing, grid, clock, scalar_names, regularized_boundary_conditions, closure)
+    closure_fields = build_atmosphere_closure_fields(grid, clock, scalar_names, regularized_boundary_conditions, closure, microphysics)
 
     # What the closure keeps from stage to stage of a time stepper that recombines its stages.
     timestepper = materialize_closure_stage_storage(timestepper, closure_fields, closure, grid)

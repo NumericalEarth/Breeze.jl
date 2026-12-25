@@ -9,7 +9,7 @@ using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
 using Oceananigans.TimeSteppers: TimeSteppers, Clock
-using Oceananigans.TurbulenceClosures: compute_closure_fields!
+using Oceananigans.TurbulenceClosures: build_closure_fields, compute_closure_fields!
 using Oceananigans.TurbulenceClosures.Smagorinskys: LagrangianAveragedDynamicSmagorinsky
 using Oceananigans.Units: Time
 using Oceananigans.Utils: launch!, KernelParameters
@@ -845,6 +845,18 @@ Return `timestepper` holding the stage storage of the closure (see
 `AtmosphereModel` calls this once both exist. The default returns `timestepper` unchanged.
 """
 materialize_closure_stage_storage(timestepper, closure_fields, closure, grid) = timestepper
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Build the closure fields of an `AtmosphereModel`. A closure that stores fields for some `microphysics` only extends this
+function; the default is `Oceananigans.TurbulenceClosures.build_closure_fields`, which does not see the microphysics.
+"""
+build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics) =
+    build_closure_fields(grid, clock, scalar_names, boundary_conditions, closure)
+
+build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closures::Tuple, microphysics) =
+    map(closure -> build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics), closures)
 
 #####
 ##### The hooks of a tuple of closures: each member's, in the order of the tuple

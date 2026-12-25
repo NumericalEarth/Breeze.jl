@@ -7,28 +7,33 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
-using Breeze.TurbulenceClosures: MeanLiquidStratification, ReturnToIsotropyTimeScale
+using Breeze.TurbulenceClosures: CondensateFluxFraction, MeanLiquidStratification, ReturnToIsotropyTimeScale, SaturationWeightedStaticStability
 using Oceananigans
+using Oceananigans.Architectures: on_architecture
+using Oceananigans.Grids: topology
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Test
 
 column_values(f) = Array(interior(f))[1, 1, :]
 
 # A trade-cumulus column: a mixed layer, a conditionally unstable cloud layer and an inversion, with surface fluxes
-function trade_cumulus_column(closure; FT = Float64, processes = AllProcesses(), timestepper = :SSPRungeKutta3)
-    grid = RectilinearGrid(default_arch, FT; size = 32, z = (0, 2400), topology = (Flat, Flat, Bounded))
+function trade_cumulus_column(closure; FT = Float64, processes = AllProcesses(), timestepper = :SSPRungeKutta3, microphysics = nothing,
+                              grid = RectilinearGrid(default_arch, FT; size = 32, z = (0, 2400), topology = (Flat, Flat, Bounded)))
     constants = ThermodynamicConstants(FT)
     reference_state = ReferenceState(grid, constants; base_pressure = 101500, potential_temperature = 299)
     condensation = SubgridCondensation(TurbulenceClosureStatistics(); processes)
-    microphysics = PredictedParticlePropertiesMicrophysics(FT; thermodynamic_constants = constants, condensation,
-                                                           precipitation_boundary_condition = ImpenetrableBoundaryCondition())
+    P3 = PredictedParticlePropertiesMicrophysics(FT; thermodynamic_constants = constants, condensation,
+                                                 precipitation_boundary_condition = ImpenetrableBoundaryCondition())
+    microphysics = something(microphysics, P3)
     flux(J) = FieldBoundaryConditions(bottom = FluxBoundaryCondition(FT(J)))
     boundary_conditions = (ρθ = flux(1.17 * 8e-3), ρqᵗ = flux(1.17 * 5.2e-5), ρu = flux(1.17 * 0.08), ρv = flux(0))
     model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
                             microphysics, closure, boundary_conditions, timestepper)
     θ₀(z) = z < 520 ? 298.7 : z < 1480 ? 298.7 + (z - 520) * 3.7 / 960 : 302.4 + (z - 1480) * 5.8 / 520
     qᵗ₀(z) = 1e-3 * (z < 520 ? 17.0 - z * 0.7 / 520 : z < 1480 ? 16.3 - (z - 520) * 5.6 / 960 : max(4.2, 10.7 - (z - 1480) * 6.5 / 520))
-    set!(model; θ = θ₀, qᵗ = qᵗ₀, u = z -> -8.75 + 1.8e-3 * max(z - 700, 0), ρe = z -> 1.17 * 0.6 * exp(-z / 500))
+    of_height(f) = topology(model.grid, 1) === Flat ? f : (x, y, z) -> f(z)
+    set!(model; θ = of_height(θ₀), qᵗ = of_height(qᵗ₀), u = of_height(z -> -8.75 + 1.8e-3 * max(z - 700, 0)),
+                ρe = of_height(z -> 1.17 * 0.6 * exp(-z / 500)))
     return model
 end
 
@@ -187,6 +192,67 @@ end
     for name in (:ρe, :ρθ)
         @test column_values(Oceananigans.prognostic_fields(paired)[name]) == column_values(Oceananigans.prognostic_fields(alone)[name])
     end
+end
+
+# The closure fields are computed one cell into the horizontal halos, from inputs that must be evaluated there too. On a
+# periodic grid the solution of a shifted state is the shifted solution, whichever columns are next to the boundaries
+# (to roundoff, which P3 amplifies where a trace of cloud evaporates: one step for P3)
+@testset "A shifted state has the shifted solution [$name]" for (name, steps) in ((:one_moment, 5), (:P3, 1))
+    function solution(shift)
+        grid = RectilinearGrid(default_arch, Float64; size = (6, 6, 32), x = (0, 12000), y = (0, 12000), z = (0, 2400),
+                               topology = (Periodic, Periodic, Bounded))
+        microphysics = name === :P3 ? nothing : SaturationAdjustment(Float64; equilibrium = WarmPhaseEquilibrium())
+        model = trade_cumulus_column(SimplifiedHigherOrderClosure(); grid, microphysics)
+        δ = [sin(2.3i + 1.7j^2 + 0.9k) * (k < 20) for i in 1:6, j in 1:6, k in 1:32]
+        perturbation(amplitude) = on_architecture(default_arch, 1 .+ amplitude .* circshift(δ, shift))
+        interior(model.formulation.potential_temperature_density) .*= perturbation(3e-4)
+        interior(model.moisture_density) .*= perturbation(2e-2)
+        Oceananigans.TimeSteppers.update_state!(model)
+        foreach(_ -> time_step!(model, 10), 1:steps)
+        (; Kᵘ, Kᶜ, subgrid_cloud) = model.closure_fields
+        fields = merge(Oceananigans.prognostic_fields(model), (; Kᵘ, Kᶜ, qˡ = subgrid_cloud.cloud.qˡ))
+        return map(field -> Array(interior(field)), fields)
+    end
+    reference = solution((0, 0, 0))
+    shifted = solution((3, 3, 0))
+    @test maximum(reference.qˡ) > 0
+    @test maximum(abs, reference.ρw) > 0
+    @testset "$field" for field in keys(reference)
+        @test shifted[field] ≈ circshift(reference[field], (3, 3, 0)) rtol=1e-8
+    end
+end
+
+# The closure stores a statistic of its distribution only where something reads it. The cloud fraction, the condensate and
+# its variance have a reader outside the closure, a radiation with subgrid clouds, and are stored with any microphysics
+@testset "Stored statistics of the distribution [$name]" for name in (:one_moment, :P3)
+    model = if name === :P3
+        trade_cumulus_column(SimplifiedHigherOrderClosure())
+    else
+        microphysics = SaturationAdjustment(Float64; equilibrium = WarmPhaseEquilibrium())
+        trade_cumulus_column(SimplifiedHigherOrderClosure(); microphysics)
+    end
+    foreach(_ -> time_step!(model, 30), 1:10)
+    (; cloud, moments) = model.closure_fields.subgrid_cloud
+    for statistic in (:aᶜ, :qˡ, :qˡ′²)
+        @test maximum(column_values(cloud[statistic])) > 0
+    end
+    read_by_P3 = (:a₁, :ωᵐ, :μⁱ₁, :σⁱ₁, :𝕏ⁱ₁, :qⁱ′sⁱ′, :qᵈ′², :cell_ωˡ)
+    @test all(statistic -> haskey(cloud, statistic) == (name === :P3), read_by_P3)
+    @test all(statistic -> haskey(moments, statistic) == (name === :P3), (:unit_variance, :qⁱ′², :qⁱ′sⁱ′, :qᵈ′²))
+    @test !any(statistic -> haskey(cloud, statistic), (:s₁, :σₛ₁, :aʷ, :w′qˡ′, :w′θᵛ′))
+end
+
+# A stratification written before the closure fields were computed in the halos has `latent_correction_fields` of two
+# arguments only. It would give wrong diffusivities next to the periodic edges, so the model must not be built with it
+struct EarlierStratification end
+Breeze.TurbulenceClosures.latent_correction_fields(grid, ::EarlierStratification) = NamedTuple()
+
+@testset "A stratification of the earlier interface is an error at construction [$name]" for name in (:one_moment, :P3)
+    static_stability = SaturationWeightedStaticStability(CondensateFluxFraction(stratification = EarlierStratification()))
+    (; mixing_length, stability_functions, subgrid_distribution) = SimplifiedHigherOrderClosure()
+    closure = TKEBasedTurbulenceClosure(; mixing_length, stability_functions, static_stability, subgrid_distribution)
+    microphysics = name === :P3 ? nothing : SaturationAdjustment(Float64; equilibrium = WarmPhaseEquilibrium())
+    @test_throws "EarlierStratification has no method latent_correction_fields" trade_cumulus_column(closure; microphysics)
 end
 
 # The closure fields are computed one cell into the horizontal halos, where a rank or a panel next to another reads them:
