@@ -242,6 +242,26 @@ end
     @test !any(statistic -> haskey(cloud, statistic), (:s₁, :σₛ₁, :aʷ, :w′qˡ′, :w′θᵛ′))
 end
 
+# A component says which of the closure's own fields its closure does not read; a closure that does not say keeps them all
+@testset "Stored fields of the closure" begin
+    microphysics = SaturationAdjustment(Float64; equilibrium = WarmPhaseEquilibrium())
+    fields = trade_cumulus_column(SimplifiedHigherOrderClosure(); microphysics).closure_fields
+    @test fields.S² === nothing && fields.ℓˢᶜ === nothing
+    @test fields.N²ℓ === fields.N² && fields.Kᵉ === fields.Kᶜ
+    @test size(fields.ℓˢ, 3) == 1
+
+    every = trade_cumulus_column(TKEBasedTurbulenceClosure(); microphysics).closure_fields
+    @test every.S² isa Field && every.ℓˢᶜ isa Field && size(every.ℓˢ) == size(every.ℓᵐ)
+    @test every.N²ℓ !== every.N² && every.Kᵉ !== every.Kᶜ
+
+    # A boundary condition of its own keeps the diffusivity of the TKE apart
+    grid = RectilinearGrid(default_arch; size = (4, 4), x = (0, 1), z = (0, 1), topology = (Bounded, Flat, Bounded))
+    west(value) = FieldBoundaryConditions(grid, (Center(), Center(), Face()); west = ValueBoundaryCondition(value))
+    bcs = (Kᵘ = west(1), Kᶜ = west(1), Kᵉ = west(2))
+    own = Oceananigans.TurbulenceClosures.build_closure_fields(grid, nothing, (:ρθ, :ρqᵛ, :ρe), bcs, SimplifiedHigherOrderClosure())
+    @test own.Kᵉ !== own.Kᶜ
+end
+
 # A stratification written before the closure fields were computed in the halos has `latent_correction_fields` of two
 # arguments only. It would give wrong diffusivities next to the periodic edges, so the model must not be built with it
 struct EarlierStratification end

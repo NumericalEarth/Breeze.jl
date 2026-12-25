@@ -256,6 +256,9 @@ function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
                            stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
 end
 
+# The stability of the mixing length is N² itself with these, which do not give it its own
+length_stability_field(grid, ::BlendedMixingLength, ::Union{Nothing, MeanLiquidStratification}, N²) = N²
+
 # The fields of the latent correction particular to its stratification and the microphysics
 latent_correction_fields(grid, ::Union{Nothing, MeanLiquidStratification}, microphysics) = NamedTuple()
 latent_correction_fields(grid, stratification, microphysics) =

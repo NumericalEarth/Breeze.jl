@@ -66,21 +66,24 @@ end
     return ml.ℂˡ₄ * numerator / denominator
 end
 
+# The envelope holds only the asymptotic length ℓ∞ of the column
+length_envelope_fields(grid, ::BlendedMixingLength) = (Field{Center, Center, Nothing}(grid), nothing)
+
 @inline function fill_mixing_length!(ℓ, ℓˢ, i, j, grid, ml::BlendedMixingLength, closure, e, N²)
     ℓ∞ = asymptotic_length(i, j, grid, ml, closure, e)
     for k in 1:size(grid, 3)+1
         u = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)
         z = height_above_bottomᶜᶜᶠ(i, j, k, grid)
         @inbounds ℓ[i, j, k] = blended_length(ml, z, u, ℓ∞, N²[i, j, k], horizontal_spacing_squaredᶜᶜᵃ(i, j, k, grid))
-        @inbounds ℓˢ[i, j, k] = ℓ∞
     end
+    @inbounds ℓˢ[i, j, 1] = ℓ∞
     return nothing
 end
 
 @inline function mixing_lengthᶜᶜᶜ(i, j, k, grid, ml::BlendedMixingLength, closure, e, closure_fields)
     u = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
     N² = ℑbzᵃᵃᶜ(i, j, k, grid, face_valueᶜᶜᶠ, closure_fields.N²)
-    ℓ∞ = @inbounds closure_fields.ℓˢ[i, j, k]
+    ℓ∞ = @inbounds closure_fields.ℓˢ[i, j, 1]
     z = height_above_bottomᶜᶜᶜ(i, j, k, grid)
     return blended_length(ml, z, u, ℓ∞, N², horizontal_spacing_squaredᶜᶜᵃ(i, j, k, grid))
 end

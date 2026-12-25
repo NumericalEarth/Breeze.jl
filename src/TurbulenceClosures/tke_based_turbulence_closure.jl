@@ -305,16 +305,16 @@ end
 ##### Closure fields
 #####
 
-struct TKEClosureFields{K, N, L, KC, LC, SG, CS, C}
+struct TKEClosureFields{K, N, L, KC, LC, SG, CS, C, S, E}
     Kᵘ :: K # eddy diffusivity for momentum, at (Center, Center, Face)
     Kᶜ :: K # eddy diffusivity for scalars, at (Center, Center, Face)
     Kᵉ :: K # eddy diffusivity for turbulent kinetic energy, at (Center, Center, Face)
     N² :: N # static stability, at (Center, Center, Face)
     N²ℓ :: N # static stability that limits the mixing length, at (Center, Center, Face)
-    S² :: N # effective squared shear of the stability functions, at (Center, Center, Face), without its floor
+    S² :: S # effective squared shear of the stability functions, at (Center, Center, Face), without its floor, or `nothing`
     ℓᵐ :: N # the primary mixing length, at (Center, Center, Face)
-    ℓˢ :: N # stratification-only envelope, before capping at the surface length
-    ℓˢᶜ :: C
+    ℓˢ :: E # stratification-only envelope, before capping at the surface length
+    ℓˢᶜ :: C # the envelope at the centers, or `nothing`
     Lᵉ :: L
     tupled_tracer_diffusivities :: KC         # per-tracer diffusivity lookup, by closure-scalar position
     tupled_implicit_linear_coefficients :: LC # `Lᵉ` for the TKE tracer, zero for every other
@@ -347,7 +347,8 @@ Adapt.adapt_structure(to, fields::TKEClosureFields) =
 # oscillation in u and negative TKE until the model blows up. The bounded fill keeps the halos within the
 # range of their nonnegative donors.
 function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...; kw...)
-    fill_bounded_halo_regions!((fields.Kᵘ, fields.Kᶜ, fields.Kᵉ), args...; kw...)
+    diffusivities = fields.Kᵉ === fields.Kᶜ ? (fields.Kᵘ, fields.Kᶜ) : (fields.Kᵘ, fields.Kᶜ, fields.Kᵉ)
+    fill_bounded_halo_regions!(diffusivities, args...; kw...)
     return nothing
 end
 
@@ -366,16 +367,15 @@ function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_na
 
     Kᵘ = ZFaceField(grid, boundary_conditions=bcs.Kᵘ)
     Kᶜ = ZFaceField(grid, boundary_conditions=bcs.Kᶜ)
-    Kᵉ = ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
+    Kᵉ = tke_diffusivity_field(grid, closure_stability_functions(closure), Kᶜ, bcs)
+    stratification = latent_stratification(closure_static_stability(closure))
     N² = ZFaceField(grid)
-    N²ℓ = ZFaceField(grid)
-    S² = ZFaceField(grid)
+    N²ℓ = length_stability_field(grid, closure_mixing_length(closure), stratification, N²)
+    S² = shear_squared_field(grid, closure_stability_functions(closure))
     ℓ = ZFaceField(grid)
-    ℓˢ = ZFaceField(grid)
-    ℓˢᶜ = CenterField(grid)
+    ℓˢ, ℓˢᶜ = length_envelope_fields(grid, closure_mixing_length(closure))
     Lᵉ = CenterField(grid)
 
-    stratification = latent_stratification(closure_static_stability(closure))
     tracer_diffusivities = NamedTuple(name => name === TKE_NAME ? Kᵉ : tracer_diffusivity_field(stratification, closure, name, Kᶜ)
                                       for name in tracer_names)
     implicit_linear_coefficients = NamedTuple(name => name === TKE_NAME ? Lᵉ : ZeroField() for name in tracer_names)
@@ -387,6 +387,13 @@ function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_na
     return TKEClosureFields(Kᵘ, Kᶜ, Kᵉ, N², N²ℓ, S², ℓ, ℓˢ, ℓˢᶜ, Lᵉ, tracer_diffusivities, implicit_linear_coefficients, subgrid_cloud,
                             column_stability)
 end
+
+# Every closure stores these, unless a component whose closure does not read one says so with a method: the diffusivity
+# of the TKE and the stability of the mixing length then share the field that equals them, and the others are not stored
+tke_diffusivity_field(grid, stability_functions, Kᶜ, bcs) = ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
+length_stability_field(grid, mixing_length, stratification, N²) = ZFaceField(grid)
+shear_squared_field(grid, stability_functions) = ZFaceField(grid)
+length_envelope_fields(grid, mixing_length) = (ZFaceField(grid), CenterField(grid))
 
 subgrid_distribution(closure::TKEBasedTurbulenceClosure) = closure.subgrid_distribution
 subgrid_distribution(closure::TKEClosureArray) = first(closure).subgrid_distribution
@@ -605,6 +612,10 @@ end
     @inbounds S²[i, j, k] = effective_shear_squaredᶜᶜᶠ(i, j, k, grid, closure_ij, velocities, e, closure_fields.ℓᵐ)
 end
 
+compute_shear_squared!(::Nothing, args...) = nothing
+compute_shear_squared!(S², grid, closure, velocities, e, closure_fields, parameters) =
+    launch!(grid.architecture, grid, parameters, _compute_tke_shear_squared!, S², grid, closure, velocities, e, closure_fields)
+
 # The static stability, and that of the mixing length, which is the same until a subgrid distribution gives its own
 @kernel function _compute_tke_static_stability!(N², N²ℓ, grid, closure, tracers, buoyancy, closure_fields)
     i, j, k = @index(Global, NTuple)
@@ -724,8 +735,7 @@ function compute_stability_and_diffusivities!(closure_fields, closure, model, tr
     arch = grid.architecture
     buoyancy = Oceananigans.TurbulenceClosures.buoyancy_force(model)
 
-    launch!(arch, grid, parameters, _compute_tke_shear_squared!,
-            closure_fields.S², grid, closure, model.velocities, tracers[TKE_NAME], closure_fields)
+    compute_shear_squared!(closure_fields.S², grid, closure, model.velocities, tracers[TKE_NAME], closure_fields, parameters)
     launch!(arch, grid, parameters, _compute_tke_static_stability!,
             closure_fields.N², closure_fields.N²ℓ, grid, closure, tracers, buoyancy, closure_fields)
 
