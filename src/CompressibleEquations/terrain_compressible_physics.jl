@@ -516,13 +516,8 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
     fill_local_tendency_halos!(Gⁿ.ρu)
     fill_local_tendency_halos!(Gⁿ.ρv)
 
-    # The stage-entry pressure gradient, frozen over the stage: computed once here, at the faces
-    # where the momentum tendencies are (including the seams between ranks), and read by this kernel
-    # (at face i + 1, j + 1, with periodic images from a local halo fill) and by every substep.
+    # The kernel reads the pressure gradient there too.
     ∇pᴸ = substepper.stage_pressure_gradient
-    x_parameters, y_parameters = AtmosphereModels.horizontal_momentum_tendency_kernel_parameters(model)
-    launch!(arch, grid, x_parameters, _compute_stage_x_pressure_gradient!, ∇pᴸ.x, grid, dynamics)
-    launch!(arch, grid, y_parameters, _compute_stage_y_pressure_gradient!, ∇pᴸ.y, grid, dynamics)
     fill_local_tendency_halos!(∇pᴸ.x)
     fill_local_tendency_halos!(∇pᴸ.y)
 
@@ -653,6 +648,16 @@ function AtmosphereModels.validate_dynamics_halo(::TerrainCompressibleDynamics, 
 end
 
 stage_pressure_gradient_storage(grid::TerrainFollowingGrid) = (x = XFaceField(grid), y = YFaceField(grid))
+
+# At the faces where the momentum tendencies are, including the seams between ranks
+function compute_stage_pressure_gradient!(∇pᴸ, model::TerrainCompressibleModel)
+    grid = model.grid
+    arch = architecture(grid)
+    x_parameters, y_parameters = AtmosphereModels.horizontal_momentum_tendency_kernel_parameters(model)
+    launch!(arch, grid, x_parameters, _compute_stage_x_pressure_gradient!, ∇pᴸ.x, grid, model.dynamics)
+    launch!(arch, grid, y_parameters, _compute_stage_y_pressure_gradient!, ∇pᴸ.y, grid, model.dynamics)
+    return nothing
+end
 
 @kernel function _compute_stage_x_pressure_gradient!(∂x_p, grid, dynamics)
     i, j, k = @index(Global, NTuple)

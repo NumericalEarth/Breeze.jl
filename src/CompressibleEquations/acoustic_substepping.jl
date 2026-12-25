@@ -462,9 +462,10 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
 end
 
 # The stage-entry horizontal pressure gradient is frozen over a stage. On terrain grids, where it is
-# expensive, it is computed once per stage (`assemble_slow_vertical_momentum_tendency!`) and read by
-# the substeps; elsewhere the substeps evaluate it directly.
+# expensive, it is computed once, at the start of the loop, and read by the stress predictor, the slow
+# vertical tendency and the substeps; elsewhere they evaluate it directly.
 stage_pressure_gradient_storage(grid) = nothing
+compute_stage_pressure_gradient!(::Nothing, model) = nothing
 
 @inline stage_x_pressure_gradient(i, j, k, grid, dynamics, ::Nothing) = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
 @inline stage_y_pressure_gradient(i, j, k, grid, dynamics, ::Nothing) = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
@@ -1691,7 +1692,7 @@ end
 # Materialize just its dry density and the dry tendency in the two pressure
 # workspaces before the scalar predictions reuse them, and the horizontal forces
 # in the accumulators of the time-averaged velocities, which the loop has not started to use.
-@kernel function _store_predictor_inputs!(ρ⁰, Gρ, Fᵘ, Fᵛ, grid, start, tendency, Gρu, Gρv, dynamics, Δt,
+@kernel function _store_predictor_inputs!(ρ⁰, Gρ, Fᵘ, Fᵛ, grid, start, tendency, Gρu, Gρv, dynamics, ∇pᴸ, Δt,
                                           withheld_u, withheld_v)
     i, j, k = @index(Global, NTuple)
     center, x_face, y_face, _ = interior_nodes(i, j, k, grid)
@@ -1700,8 +1701,8 @@ end
             ρ⁰[i, j, k] = start[i, j, k]
             Gρ[i, j, k] = tendency[i, j, k]
         end
-        x_face && (Fᵘ[i, j, k] = x_predictor_force(i, j, k, grid, Gρu, dynamics, Δt, withheld_u))
-        y_face && (Fᵛ[i, j, k] = y_predictor_force(i, j, k, grid, Gρv, dynamics, Δt, withheld_v))
+        x_face && (Fᵘ[i, j, k] = x_predictor_force(i, j, k, grid, Gρu, dynamics, ∇pᴸ, Δt, withheld_u))
+        y_face && (Fᵛ[i, j, k] = y_predictor_force(i, j, k, grid, Gρv, dynamics, ∇pᴸ, Δt, withheld_v))
     end
 end
 
@@ -1709,17 +1710,17 @@ end
 # advection it withholds, and the frozen pressure gradient of the stage entry, which the loop applies
 # too. Without the last, a drag that balances the pressure gradient would be predicted to spin the
 # flow down. A face on a wall or an open boundary holds its momentum.
-@inline function x_predictor_force(i, j, k, grid, Gρu, dynamics, Δt, withheld)
+@inline function x_predictor_force(i, j, k, grid, Gρu, dynamics, ∇pᴸ, Δt, withheld)
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
-    ∂x_p = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
+    ∂x_p = stage_x_pressure_gradient(i, j, k, grid, dynamics, ∇pᴸ)
     δρu = AtmosphereModels.withheld_advection_increment(i, j, k, grid, Face(), Center(), Center(), Δt, withheld)
     F = @inbounds Gρu[i, j, k] - qᵈ * ∂x_p + δρu / Δt
     return ifelse(peripheral_node(i, j, k, grid, Face(), Center(), Center()), zero(F), F)
 end
 
-@inline function y_predictor_force(i, j, k, grid, Gρv, dynamics, Δt, withheld)
+@inline function y_predictor_force(i, j, k, grid, Gρv, dynamics, ∇pᴸ, Δt, withheld)
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
-    ∂y_p = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
+    ∂y_p = stage_y_pressure_gradient(i, j, k, grid, dynamics, ∇pᴸ)
     δρv = AtmosphereModels.withheld_advection_increment(i, j, k, grid, Center(), Face(), Center(), Δt, withheld)
     F = @inbounds Gρv[i, j, k] - qᵈ * ∂y_p + δρv / Δt
     return ifelse(peripheral_node(i, j, k, grid, Center(), Face(), Center()), zero(F), F)
@@ -1732,12 +1733,12 @@ function withheld_momentum_advection(model, ϕ)
     return AtmosphereModels.withheld_vertical_advection(model.advection.momentum, vertical_velocity_cache, density_cache, ϕ)
 end
 
-function store_predictor_inputs!(ρ⁰, Gρ, F, model, U⁰, Δt)
+function store_predictor_inputs!(ρ⁰, Gρ, F, model, ∇pᴸ, U⁰, Δt)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
     (; ρu, ρv) = model.momentum
     launch!(architecture(grid), grid, face_extent(grid), _store_predictor_inputs!,
-            ρ⁰, Gρ, F.u, F.v, grid, U⁰.ρᵈ, Gⁿ.ρᵈ, Gⁿ.ρu, Gⁿ.ρv, model.dynamics, Δt,
+            ρ⁰, Gρ, F.u, F.v, grid, U⁰.ρᵈ, Gⁿ.ρᵈ, Gⁿ.ρu, Gⁿ.ρv, model.dynamics, ∇pᴸ, Δt,
             withheld_momentum_advection(model, ρu), withheld_momentum_advection(model, ρv))
     return nothing
 end
@@ -1755,7 +1756,7 @@ function predict_stress!(D, substepper, model, U⁰, Δt)
     ρ⁰ = substepper.stage_end_moisture_content
     Gρ = substepper.scaled_thermodynamic_tendency
     F = substepper.time_averaged_velocities
-    @apply_regionally store_predictor_inputs!(ρ⁰, Gρ, F, model, U⁰, Δt)
+    @apply_regionally store_predictor_inputs!(ρ⁰, Gρ, F, model, substepper.stage_pressure_gradient, U⁰, Δt)
     fill_halo_regions!((ρ⁰, Gρ))
     @apply_regionally predict_horizontal_diffusion!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
     fill_halo_regions!((D.ρu, D.ρv))
@@ -3498,6 +3499,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     ω = FT(substepper.forward_weight) # CN weight on the new side
     δτᵐ⁺ = ω * Δτ
     δτˢ⁻ = (1 - ω) * Δτ
+
+    @apply_regionally compute_stage_pressure_gradient!(substepper.stage_pressure_gradient, model)
 
     D = substepper.predicted_stress
     predict_stress!(D, substepper, model, Uᴸ, Nτ * Δτ)
