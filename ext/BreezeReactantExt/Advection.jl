@@ -15,7 +15,7 @@ using Oceananigans.Advection: BoundsPreservingWENO, LeftBias, RightBias, WENO,
                               explicit_velocity_scaleᶜᶜᶠ, rescaled_reconstruction, upwind_biased_product
 using Oceananigans.Architectures: ReactantState, architecture
 using Oceananigans.Fields: OneField
-using Oceananigans.Grids: AbstractGrid, Face, topology
+using Oceananigans.Grids: AbstractGrid, Face, Flat, topology
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, V⁻¹ᶠᶜᶜ, V⁻¹ᶜᶠᶜ, V⁻¹ᶜᶜᶠ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
                               δxᶜᵃᵃ, δxᶠᵃᵃ, δyᵃᶜᵃ, δyᵃᶠᵃ, δzᵃᵃᶜ, δzᵃᵃᶠ
 using Oceananigans.Utils: AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!
@@ -43,8 +43,11 @@ Adapt.@adapt_structure StoredFluxes
     @inbounds F[i, j, k] = flux(i, j, k, grid, args...)
 end
 
-# The values of `flux(i, j, k, grid, args...)` in `ranges`, in an array like that of `field`
-function stored(flux, ranges, field, grid, args...)
+# The values of `flux(i, j, k, grid, args...)` in `ranges`, in an array like that of `field`. Nothing is stored
+# in a `Flat` dimension, whose differences are zero.
+stored(::Type{Flat}, args...) = nothing
+
+function stored(dimension, flux, ranges, field, grid, args...)
     F = zero(field.data)
     launch!(architecture(grid), grid, KernelParameters(ranges...), _store_flux!, F, grid, flux, args)
     return F
@@ -82,9 +85,10 @@ end
 
 function stored_scalar_fluxes((flux_x, flux_y, flux_z), scheme, grid, ρ, U, c, storage)
     Nx, Ny, Nz = size(grid)
-    return StoredFluxes(stored(flux_x, (1:Nx+1, 1:Ny, 1:Nz), storage, grid, ρ, scheme, U.u, c),
-                        stored(flux_y, (1:Nx, 1:Ny+1, 1:Nz), storage, grid, ρ, scheme, U.v, c),
-                        stored(flux_z, (1:Nx, 1:Ny, 1:Nz+1), storage, grid, ρ, scheme, U.w, c), scheme)
+    TX, TY, TZ = topology(grid)
+    return StoredFluxes(stored(TX, flux_x, (1:Nx+1, 1:Ny, 1:Nz), storage, grid, ρ, scheme, U.u, c),
+                        stored(TY, flux_y, (1:Nx, 1:Ny+1, 1:Nz), storage, grid, ρ, scheme, U.v, c),
+                        stored(TZ, flux_z, (1:Nx, 1:Ny, 1:Nz+1), storage, grid, ρ, scheme, U.w, c), scheme)
 end
 
 AtmosphereModels.prepare_scalar_advection(scheme::WENO, grid::ReactantGrid, ρ, U, c) =
@@ -140,7 +144,7 @@ const AdaptiveImplicitWENO = WENO{<:Any, <:Any, <:Any, <:AdaptiveVerticallyImpli
 
 function AtmosphereModels.prepare_momentum_advection(scheme::AdaptiveImplicitWENO, grid::ReactantGrid, model, momentum, dynamics)
     Nx, Ny, Nz = size(grid)
-    TX, TY, _ = topology(grid)
+    TX, TY, TZ = topology(grid)
     Iᵘ = tendency_range(Face(), TX(), Nx)
     Jᵛ = tendency_range(Face(), TY(), Ny)
 
@@ -149,15 +153,15 @@ function AtmosphereModels.prepare_momentum_advection(scheme::AdaptiveImplicitWEN
     (; u, v, w) = velocities
     wᵃ = advecting_vertical_velocity(dynamics, velocities)
 
-    return (u = StoredFluxes(stored(_advective_momentum_flux_Uu, (0:last(Iᵘ), 1:Ny, 1:Nz), u, grid, scheme, ρu, u),
-                             stored(_advective_momentum_flux_Vu, (Iᵘ, 1:Ny+1, 1:Nz), u, grid, scheme, ρv, u),
-                             stored(scaled_momentum_flux_Wu, (Iᵘ, 1:Ny, 1:Nz+1), u, grid, scheme, ρw, u, wᵃ), scheme),
-            v = StoredFluxes(stored(_advective_momentum_flux_Uv, (1:Nx+1, Jᵛ, 1:Nz), v, grid, scheme, ρu, v),
-                             stored(_advective_momentum_flux_Vv, (1:Nx, 0:last(Jᵛ), 1:Nz), v, grid, scheme, ρv, v),
-                             stored(scaled_momentum_flux_Wv, (1:Nx, Jᵛ, 1:Nz+1), v, grid, scheme, ρw, v, wᵃ), scheme),
-            w = StoredFluxes(stored(_advective_momentum_flux_Uw, (1:Nx+1, 1:Ny, 1:Nz), w, grid, scheme, ρu, w),
-                             stored(_advective_momentum_flux_Vw, (1:Nx, 1:Ny+1, 1:Nz), w, grid, scheme, ρv, w),
-                             stored(scaled_momentum_flux_Ww, (1:Nx, 1:Ny, 0:Nz), w, grid, scheme, ρw, w), scheme))
+    return (u = StoredFluxes(stored(TX, _advective_momentum_flux_Uu, (0:last(Iᵘ), 1:Ny, 1:Nz), u, grid, scheme, ρu, u),
+                             stored(TY, _advective_momentum_flux_Vu, (Iᵘ, 1:Ny+1, 1:Nz), u, grid, scheme, ρv, u),
+                             stored(TZ, scaled_momentum_flux_Wu, (Iᵘ, 1:Ny, 1:Nz+1), u, grid, scheme, ρw, u, wᵃ), scheme),
+            v = StoredFluxes(stored(TX, _advective_momentum_flux_Uv, (1:Nx+1, Jᵛ, 1:Nz), v, grid, scheme, ρu, v),
+                             stored(TY, _advective_momentum_flux_Vv, (1:Nx, 0:last(Jᵛ), 1:Nz), v, grid, scheme, ρv, v),
+                             stored(TZ, scaled_momentum_flux_Wv, (1:Nx, Jᵛ, 1:Nz+1), v, grid, scheme, ρw, v, wᵃ), scheme),
+            w = StoredFluxes(stored(TX, _advective_momentum_flux_Uw, (1:Nx+1, 1:Ny, 1:Nz), w, grid, scheme, ρu, w),
+                             stored(TY, _advective_momentum_flux_Vw, (1:Nx, 1:Ny+1, 1:Nz), w, grid, scheme, ρv, w),
+                             stored(TZ, scaled_momentum_flux_Ww, (1:Nx, 1:Ny, 0:Nz), w, grid, scheme, ρw, w), scheme))
 end
 
 end # module

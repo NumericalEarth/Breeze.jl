@@ -11,11 +11,11 @@ using Test
 Reactant.set_default_backend(default_arch isa GPU ? "gpu" : "cpu")
 
 # Compiled models compute the tendencies of WENO advection from stored fluxes, other models face by face in the kernels
-function terrain_model(arch)
+function terrain_model(arch, (Nλ, longitude, TX))
     z = TerrainFollowingVerticalDiscretization(collect(range(0, 10000, length=9)); formulation=LinearDecay())
-    grid = LatitudeLongitudeGrid(arch; size=(12, 10, 8), halo=(5, 5, 5), longitude=(0, 60), latitude=(-30, 30), z,
-                                 topology=(Bounded, Bounded, Bounded))
-    materialize_terrain!(grid, (λ, φ) -> 200 * cosd(3φ)^2 * cosd(3λ)^2)
+    grid = LatitudeLongitudeGrid(arch; size=(Nλ..., 10, 8), halo=(5, 5, 5)[end-length(Nλ)-1:end], longitude, latitude=(-30, 30), z,
+                                 topology=(TX, Bounded, Bounded))
+    materialize_terrain!(grid, (x...) -> 200 * cosd(3first(x))^2 * cosd(3last(x))^2)
 
     time_discretization = AdaptiveVerticallyImplicitDiscretization(cfl=0.5)
     weno = WENO(; order=5, time_discretization)
@@ -23,16 +23,18 @@ function terrain_model(arch)
     model = AtmosphereModel(grid; dynamics, coriolis=SphericalCoriolis(), momentum_advection=weno, tracers=:c,
                             scalar_advection=(; ρθ=weno, ρqᵉ=WENO(; order=5, bounds=(0, 1), time_discretization), c=weno),
                             microphysics=SaturationAdjustment(equilibrium=WarmPhaseEquilibrium()))
-    set!(model; θ = (λ, φ, z) -> 300 + 3e-3 * z + 0.5 * cosd(6λ) * sind(6φ) * exp(-z / 2000),
-                qᵗ = (λ, φ, z) -> 0.01 * exp(-z / 3000) * (λ > 30),
-                u = (λ, φ, z) -> 10 * cosd(φ) + sind(6λ), v = (λ, φ, z) -> 3 * sind(6λ) * cosd(6φ),
-                c = (λ, φ, z) -> sind(6λ) * cosd(6φ), ρ = model.dynamics.reference_state.density)
+
+    # x is (longitude, latitude, height), or (latitude, height) without longitude
+    set!(model; θ = (x...) -> 300 + 3e-3 * x[end] + 0.5 * cosd(6x[1]) * sind(6x[end-1]) * exp(-x[end] / 2000),
+                qᵗ = (x...) -> 0.01 * exp(-x[end] / 3000) * (x[1] > 0),
+                u = (x...) -> 10 * cosd(x[end-1]) + sind(6x[1]), v = (x...) -> 3 * sind(6x[1]) * cosd(6x[end-1]),
+                c = (x...) -> sind(6x[1]) * cosd(6x[end-1]), ρ = model.dynamics.reference_state.density)
     return model
 end
 
-@testset "Tendencies from stored fluxes over terrain" begin
-    model = terrain_model(default_arch)
-    compiled_model = terrain_model(ReactantState())
+@testset "Tendencies from stored fluxes over terrain, $(last(dimension)) longitude" for dimension in ((12, (-30, 30), Bounded), ((), 0, Flat))
+    model = terrain_model(default_arch, dimension)
+    compiled_model = terrain_model(ReactantState(), dimension)
     update_state!(model)
     @jit raise=true update_state!(compiled_model)
 
