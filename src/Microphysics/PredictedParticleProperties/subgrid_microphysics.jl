@@ -126,11 +126,14 @@ end
     return ifelse(resolved, x / (scaleₛ * sqrt(sqrt(û^4 + v̂^4))), zero(FT))
 end
 
+# The functions mapped over the components and the quadrature nodes, here and in `subgrid_ice_growth`, do not capture
+# a type `FT` of the enclosing function: the field of the closure is a `DataType`, so `zero(FT)` infers to `Any` where
+# the compiler does not propagate its value. Inlined over the nodes, on Julia 1.11 that took 18 GiB and 5 minutes
+# to infer the GPU kernel of the P3 tendencies.
 @inline function ice_excess_part_sums(d)
-    FT = typeof(d.qᶜˡ)
     sums = map(d.a, d.m, d.σ, d.mⁱ, d.βⁱ) do aᵢ, mᵢ, σᵢ, mⁱᵢ, βⁱᵢ
         bᵢ = mⁱᵢ - βⁱᵢ * mᵢ
-        P⁺, M⁺ = gaussian_interval_moments(mᵢ, σᵢ, zero(FT), zero(FT), false)
+        P⁺, M⁺ = gaussian_interval_moments(mᵢ, σᵢ, zero(mᵢ), zero(mᵢ), false)
         P⁻, M⁻ = gaussian_lower_moments(mᵢ, σᵢ)
         (aᵢ * (bᵢ * P⁺ + βⁱᵢ * M⁺), aᵢ * (bᵢ * P⁻ + βⁱᵢ * M⁻))
     end
@@ -172,9 +175,9 @@ end
 # The result is the one the selection would return. These forms are those of a subgrid distribution, which the
 # Reactant-traced forward of the tests does not use (without a distribution the rates are the grid-mean ones).
 @inline function departed_liquid_moment(::Val{true}, d, β, threshold, γ)
-    FT = typeof(threshold)
     d.ν > 0 || return placed_cloud_liquid_moment(d, β, threshold, γ)
     terms = map(gauss_hermite_nodes, gauss_hermite_weights) do ζ, w
+        FT = typeof(threshold)
         f⁺ = 1 + d.ν * convert(FT, ζ)
         f⁻ = 1 - d.ν * convert(FT, ζ)
         convert(FT, w) * (scaled_placed_moment(d, β, threshold, γ, f⁺) + scaled_placed_moment(d, β, threshold, γ, f⁻))
@@ -208,7 +211,7 @@ end
     𝕏ⁱ = excess_correlation(statistics, FT)
     mixture_mean = sum(map(*, d.a, μⁱ))
     mⁱ = map(μⁱᵢ -> s̄ⁱ + μⁱᵢ - mixture_mean, μⁱ)
-    βⁱ = map((𝕏ⁱᵢ, σⁱᵢ, σᵢ) -> safe_ratio(𝕏ⁱᵢ * σⁱᵢ, σᵢ, one(FT)), 𝕏ⁱ, σⁱ, d.σ)
+    βⁱ = map((𝕏ⁱᵢ, σⁱᵢ, σᵢ) -> safe_ratio(𝕏ⁱᵢ * σⁱᵢ, σᵢ, one(σᵢ)), 𝕏ⁱ, σⁱ, d.σ)
     σʳ = map((𝕏ⁱᵢ, σⁱᵢ, σᵢ) -> ifelse(σᵢ > 0, σⁱᵢ * sqrt(max(0, 1 - 𝕏ⁱᵢ * 𝕏ⁱᵢ)), σⁱᵢ), 𝕏ⁱ, σⁱ, d.σ)
     return mⁱ, βⁱ, σʳ
 end
@@ -295,7 +298,7 @@ end
     FT = typeof(d.qᶜˡ)
     R = convert(FT, 8)
     components = map(d.a, d.m, d.σ, ntuple(identity, length(d.a))) do aᵢ, mᵢ, σᵢ, i
-        z⁰ = standard_score(zero(FT), mᵢ, σᵢ)
+        z⁰ = standard_score(zero(mᵢ), mᵢ, σᵢ)
         mean, = gaussian_window_mean(s -> (f(s, i),), clamp(z⁰, -R, R), R, mᵢ, σᵢ)
         aᵢ * gaussian_upper_tail(z⁰) * mean
     end
@@ -502,7 +505,7 @@ end
             φ = gaussian_density(z)
             return (Φ, μ * Φ + σʳᵢ * φ)
         end
-        z⁰ = standard_score(zero(FT), mᵢ, σᵢ)
+        z⁰ = standard_score(zero(mᵢ), mᵢ, σᵢ)
         z⁰ᶜ = clamp(z⁰, -R, R)
         lower = gaussian_window_mean(conditional, -R, z⁰ᶜ, mᵢ, σᵢ)
         upper = gaussian_window_mean(conditional, z⁰ᶜ, R, mᵢ, σᵢ)
@@ -517,10 +520,10 @@ end
 end
 
 @inline function gaussian_window_mean(f, zˡ, zᵘ, m, σ)
-    FT = typeof(m)
     h = (zᵘ - zˡ) / 2
     c = (zᵘ + zˡ) / 2
     terms = map(gauss_legendre_nodes, gauss_legendre_weights) do x, w
+        FT = typeof(m)
         z⁺ = c + h * convert(FT, x)
         z⁻ = c - h * convert(FT, x)
         n⁺ = convert(FT, w) * exp(-z⁺^2 / 2)
