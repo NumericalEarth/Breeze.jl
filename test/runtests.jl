@@ -56,10 +56,12 @@ ensure_artifact_installed("ecrad_data", joinpath(pkgdir(NumericalRadiation), "Ar
 const MEMORY_HEAVY_TESTS = ("closure_kernel_arguments", "reactant/tke_closure_gradient")
 serial = collect(filter(name -> startswith(name, "distributed/") || name in MEMORY_HEAVY_TESTS, keys(testsuite)))
 
-# Compiling P3 with per-column SHOC coefficients used 23 GiB of host memory on the
-# Julia 1.11 GPU runner. Worker recycling only takes effect between test files.
-if VERSION < v"1.12" && haskey(testsuite, "per_column_p3_coefficients") && CUDA.functional()
-    push!(serial, "per_column_p3_coefficients")
+# Compiling P3 used 23 GiB of host memory with per-column SHOC coefficients on the Julia 1.11
+# GPU runner, and earlyoom ended `p3_condensation` and `reactant/p3_microphysics` among the
+# other workers there. Worker recycling only takes effect between test files.
+if VERSION < v"1.12" && CUDA.functional()
+    p3_tests = ("per_column_p3_coefficients", "p3_condensation", "reactant/p3_microphysics")
+    append!(serial, filter(in(keys(testsuite)), p3_tests))
 end
 
 if Sys.isapple() && get(ENV, "GITHUB_ACTIONS", "false") == "true"
