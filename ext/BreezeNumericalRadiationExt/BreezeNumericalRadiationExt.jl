@@ -28,7 +28,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, Surface
 using Breeze.Thermodynamics: ThermodynamicConstants, dry_air_gas_constant
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
-using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
+using NumericalRadiation: NumericalRadiation, EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           read_reference_ecckd_gas_optics, read_ecckd_tabulated_gas_optics,
                           reference_ecckd_definition_paths, ecrad_data_file, merge_well_mixed_gases,
                           read_cloud_scattering_table, read_ecckd_spectral_mapping,
@@ -40,7 +40,8 @@ using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           add_cloud_scattering_layer, cloud_absorption_optical_depth,
                           streaming_longwave_fluxes!, ShortwaveColumnScratch, streaming_shortwave_fluxes!,
                           no_scattering_longwave_sources, no_scattering_longwave_sweeps!,
-                          shortwave_zenith_cosine, shortwave_layer_coefficients, shortwave_adding_sweeps!
+                          shortwave_zenith_cosine, shortwave_layer_coefficients, shortwave_adding_sweeps!,
+                          unstored_interfaces, set_flux!, add_flux!
 
 using Oceananigans.Architectures: architecture, on_architecture, array_type
 using Oceananigans.Fields: ZFaceField, CenterField, AbstractField

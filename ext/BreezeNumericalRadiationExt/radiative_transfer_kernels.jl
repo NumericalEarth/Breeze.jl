@@ -41,6 +41,18 @@ Base.size(flux::FaceFluxColumn) = (flux.layers + 1,)
     return value
 end
 
+# The solvers set and add the fluxes of the stored interfaces only, so the grid face needs no bounds. A clamped face made
+# Reactant gather and scatter the whole flux field for every layer and g point.
+@inline stored_face(flux::FaceFluxColumn, k) = flux.layers + 2 - k
+
+@inline NumericalRadiation.unstored_interfaces(flux::FaceFluxColumn) = flux.extension_layers
+
+@inline NumericalRadiation.set_flux!(flux::FaceFluxColumn, k, value) =
+    @inbounds flux.data[flux.column, stored_face(flux, k)] = flux.sign * value
+
+@inline NumericalRadiation.add_flux!(flux::FaceFluxColumn, k, value) =
+    @inbounds flux.data[flux.column, stored_face(flux, k)] += flux.sign * value
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 

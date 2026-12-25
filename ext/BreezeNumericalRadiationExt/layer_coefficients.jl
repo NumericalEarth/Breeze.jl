@@ -24,9 +24,9 @@
 # Zero the fluxes of one column at one g point: the sweeps add to them
 @inline function zero_fluxes!(up, down, N)
     FT = eltype(up)
-    @inbounds for k in 1:N+1
-        up[k] = zero(FT)
-        down[k] = zero(FT)
+    for k in unstored_interfaces(up)+1:N+1
+        set_flux!(up, k, zero(FT))
+        set_flux!(down, k, zero(FT))
     end
     return nothing
 end
