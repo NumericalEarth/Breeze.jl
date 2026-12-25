@@ -20,8 +20,6 @@
 #####   2. Once per stage the slow tendencies of the momentum are multiplied by 𝒮, as the pressure force is, so that a
 #####      balance between them survives. The thermodynamic density is not filtered (see `filter_slow_tendencies!`).
 #####
-#####      So is what the column solves of a stage change in the momentum (see `filter_polar_momentum_increments!`).
-#####
 #####   3. After every stage, clusters of cells next to the poles keep only the mean and the zonal slope of each mixing
 #####      ratio and of potential temperature (see `average_polar_scalars!`).
 #####
@@ -46,7 +44,7 @@ PolarFilter(; latitude = 60) = PolarFilter(latitude)
 
 # A `PolarFilter` on a grid. The `rows` rows of cells next to each pole are packed, south then north, into
 # `buffer`, of size (Nx, 2rows, Nz). `y` faces take the faces on the equatorward side of the same cells.
-struct MaterializedPolarFilter{L, FT, C, S, W, B, M, P, F, I}
+struct MaterializedPolarFilter{L, FT, C, S, W, B, P, F, I}
     latitude :: L
     minimum_zonal_spacing :: FT
     rows :: Int
@@ -54,7 +52,6 @@ struct MaterializedPolarFilter{L, FT, C, S, W, B, M, P, F, I}
     slow_tendency_factors :: S       # sₘ² / Nx at cell centers and at y faces
     cluster_widths :: W              # cells per cluster of the scalar averages
     buffer :: B
-    momentum :: M                    # ρu and ρv of the packed rows before the column solves
     spectrum :: P
     forward_transform :: F
     backward_transform :: I
@@ -104,7 +101,6 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
     cluster_widths = on_architecture(arch, zonal_cluster_widths(Nx, center_latitudes, φ₀))
 
     buffer = on_architecture(arch, zeros(FT, Nx, 2rows, Nz))
-    momentum = (ρu = similar(buffer), ρv = similar(buffer))
     spectrum = on_architecture(arch, zeros(Complex{FT}, length(modes), 2rows, Nz))
     forward_transform = FFTW.plan_rfft(buffer, 1)
     backward_transform = FFTW.plan_brfft(spectrum, Nx, 1)
@@ -112,7 +108,7 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
     minimum_zonal_spacing = convert(FT, grid.radius * cosd(φ₀) * 2π / Nx)
 
     return MaterializedPolarFilter(φ₀, minimum_zonal_spacing, rows, force_correction_factors, slow_tendency_factors, cluster_widths,
-                                   buffer, momentum, spectrum, forward_transform, backward_transform)
+                                   buffer, spectrum, forward_transform, backward_transform)
 end
 
 # The horizontal spacing that limits the acoustic substep
@@ -274,46 +270,6 @@ function filter_slow_tendencies!(filter::MaterializedPolarFilter, model)
     filter_slow_tendency!(filter, grid, Gⁿ.ρv, Face())
     filter_slow_tendency!(filter, grid, Gⁿ.ρw)
     return nothing
-end
-
-#####
-##### Column solves of the momentum
-#####
-
-store_polar_momentum!(::Nothing, model) = nothing
-filter_polar_momentum_increments!(::Nothing, model) = nothing
-
-# Keep ρu and ρv as the acoustic loop leaves them
-function store_polar_momentum!(filter::MaterializedPolarFilter, model)
-    grid = model.grid
-    arch = architecture(grid)
-    Ny = size(grid, 2)
-    parameters = packed_parameters(filter)
-    launch!(arch, grid, parameters, _pack_polar_rows!, filter.momentum.ρu, filter.rows, Ny, Center(), model.momentum.ρu)
-    launch!(arch, grid, parameters, _pack_polar_rows!, filter.momentum.ρv, filter.rows, Ny, Face(), model.momentum.ρv)
-    return nothing
-end
-
-# The columns are solved one by one, so neighbors 60 m apart get different stresses: filter what the solves changed
-function filter_polar_momentum_increments!(filter::MaterializedPolarFilter, model)
-    filter_polar_momentum_increment!(model.momentum.ρu, filter.momentum.ρu, filter.force_correction_factors.center, Center(), filter, model.grid)
-    filter_polar_momentum_increment!(model.momentum.ρv, filter.momentum.ρv, filter.force_correction_factors.face, Face(), filter, model.grid)
-    return nothing
-end
-
-function filter_polar_momentum_increment!(ρuₕ, ρuₕ⁻, factors, ℓy, filter, grid)
-    arch = architecture(grid)
-    parameters = packed_parameters(filter)
-    launch!(arch, grid, parameters, _pack_polar_increment!, filter.buffer, filter.rows, size(grid, 2), ℓy, ρuₕ, ρuₕ⁻)
-    apply_zonal_factors!(filter, factors)
-    launch!(arch, grid, parameters, _add_polar_force!, ρuₕ, filter.rows, size(grid, 2), ℓy, one(grid), filter.buffer)
-    return nothing
-end
-
-@kernel function _pack_polar_increment!(buffer, rows, Ny, ℓy, ρuₕ, ρuₕ⁻)
-    i, n, k = @index(Global, NTuple)
-    j = packed_row(n, rows, Ny, ℓy)
-    @inbounds buffer[i, n, k] = ρuₕ[i, j, k] - ρuₕ⁻[i, n, k]
 end
 
 #####
