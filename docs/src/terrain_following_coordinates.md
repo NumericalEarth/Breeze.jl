@@ -16,7 +16,7 @@ terrain well-balanced.
 
 The user-facing implementation is [`TerrainFollowingVerticalDiscretization`](@ref)
 (TFVD). TFVD stores the reference vertical coordinate and a formulation
-(`LinearDecay` or `TwoLevelDecay`) that evaluates the physical height, vertical
+(`LinearDecay`, `TwoLevelDecay`, or `SLEVEDecay`) that evaluates the physical height, vertical
 Jacobian, and terrain slopes used by the dynamics.
 
 ## Continuous formulation
@@ -245,8 +245,8 @@ via ``s_2``. By the time you reach the upper atmosphere the small-scale terrain
 has effectively disappeared from the coordinate surfaces, eliminating its
 spurious imprint on the wave field aloft.
 
-In Breeze the `h_1, h_2` split is done automatically: `materialize_terrain!`
-evaluates the total ``h``, then smooths it with a low-pass filter to get
+On a single grid `materialize_terrain!` computes both components.
+It evaluates the total ``h``, then smooths it with a low-pass filter to get
 ``h_1``, taking ``h_2 = h - h_1``. The split, slopes ``\partial_x h_1, \partial_x
 h_2``, and basis functions are stored on the discretisation.
 
@@ -254,6 +254,51 @@ Choice of decay scales is problem-dependent. For Schär mountain waves a typical
 choice is ``s_1 = z_\text{top}/2`` (large-scale slow decay) and ``s_2 = 2.5 \text{ km}``
 (small-scale fast decay) — the small scale is the cos² modulation, the large
 scale is the Gaussian envelope.
+
+### SLEVEDecay (single-scale SLEVE)
+
+[`SLEVEDecay`](@ref Breeze.TerrainFollowingDiscretization.SLEVEDecay) is the single-scale
+Smooth LEvel VErtical (SLEVE) coordinate. With ``\eta = r / z_\text{top}``,
+a relative transition height ``\eta_h`` and a dimensionless decay scale ``s``,
+
+```math
+b(r) = \frac{\sinh\!\big((\eta_h - \eta) / (s \, \eta_h)\big)}{\sinh(1/s)} \quad (\eta < \eta_h) ,
+\qquad b(r) = 0 \quad (\eta \ge \eta_h) ,
+```
+
+so the coordinate surfaces are exactly flat above ``\eta_h z_\text{top}``. For large ``s``
+the decay is nearly linear in ``r`` below ``\eta_h z_\text{top}``, which spreads the
+terrain compression over the column instead of piling it into the lowest layer.
+
+```julia
+using Breeze.TerrainFollowingDiscretization: SLEVEDecay
+
+formulation = SLEVEDecay(flat_fraction=0.7, decay_scale=10)
+```
+
+Choose ``0 < η_h ≤ 1`` and ``s > 0``. Write ``H = η_h z_\text{top}``.
+The steepest decay is at the ground, where ``b'(0) = -\coth(1/s)/(s H)``.
+For levels to stay ordered, ``1 + h b'(0)`` must be positive, so
+
+```math
+h < s H \tanh(1/s).
+```
+
+With a 10 km lid and ``η_h = s = 0.5``, terrain must stay below 2410.07 m.
+Raise the cutoff or increase the decay scale if a mountain exceeds this limit.
+[`materialize_terrain!`](@ref) checks the interpolated halo heights too.
+Even below that limit a thin layer can collapse when heights are rounded
+to the grid precision. If the distance from a center to either face is
+comparable to roundoff, increase the spacing or use a `Float64` grid.
+
+At ``H`` the derivative jumps from ``-1/(s H \sinh(1/s))`` to zero.
+A layer spanning the cutoff samples both sides. Breeze uses the actual
+spacing ``Δz = Δr + h Δb``, with ``Δb`` taken between the two faces bounding
+a cell or the two centers bounding an interior face. At a wall, the nearest
+ghost center mirrors the interior center in physical height.
+
+For Lagrangian particles use `LinearDecay` or `TwoLevelDecay`. `SLEVEDecay`
+does not yet provide the inverse coordinate map needed to locate a particle.
 
 ### Hybrid / Klemp (2011)
 
@@ -317,15 +362,16 @@ the formula is
 
 ```julia
 @inline function terrain_following_σ(i, j, k, grid, f::LinearDecay, ℓx, ℓy, ℓz)
-    h = _h(i, j, grid, f.h, ℓx, ℓy)
-    return 1 + h * _b′_linear(f.z_top)
+    h = terrain_at_stagger(i, j, grid, f.h, ℓx, ℓy)
+    return 1 + h * b′_linear(f.z_top)
 end
 ```
 
-(`_b′_linear(z_top) = -1/z_top`). For TwoLevelDecay it's the same with two contributions
-``h_1 b_1'(r) + h_2 b_2'(r)``.
+Here `b′_linear(z_top) = -1/z_top`. `TwoLevelDecay` uses the two pointwise
+derivatives ``h_1 b_1'(r) + h_2 b_2'(r)``. `SLEVEDecay` uses the divided
+difference ``Δb/Δr`` at each stagger to account for the jump at the cutoff.
 
-All vertical spacings are derived through the same Jacobian:
+All vertical spacings follow from this Jacobian. For example,
 
 ```julia
 @inline Oceananigans.Operators.Δzᶜᶜᶜ(i, j, k, grid::TerrainFollowingGrid) =
@@ -333,7 +379,7 @@ All vertical spacings are derived through the same Jacobian:
     σⁿ(i, j, k, grid, Center(), Center(), Center())
 ```
 
-— and analogously for every `(ℓx, ℓy, ℓz)` stagger combination.
+The same identity holds at the other staggers.
 
 ### Slope arrays
 
@@ -350,20 +396,10 @@ The formulation stores the precomputed horizontal slopes of ``h`` (or of
 ∂y_h₁ :: SY  ; ∂y_h₂ :: SY
 ```
 
-These are filled by a kernel (in `src/TerrainFollowingDiscretization/materialize_terrain.jl`):
-
-```julia
-@kernel function _compute_terrain_slopes!(∂x_h, ∂y_h, grid, h_field)
-    i, j = @index(Global, NTuple)
-    @inbounds ∂x_h[i, j, 1] = δxᶠᶜᶜ(i, j, 1, grid, h_field) * Δx⁻¹ᶠᶜᶜ(i, j, 1, grid)
-    @inbounds ∂y_h[i, j, 1] = δyᶜᶠᶜ(i, j, 1, grid, h_field) * Δy⁻¹ᶜᶠᶜ(i, j, 1, grid)
-end
-```
-
-i.e. a 2-point centred difference of ``h`` to face position. The source uses
-`δxᶠᶜᶜ` directly instead of the higher-level `∂x` because the terrain slope is a
-purely horizontal surface quantity; it should not include the coordinate
-chain-rule correction used for atmospheric fields.
+The slope kernel differences the neighboring center heights directly.
+For example, the x-face slope uses `δxᶠᶜᶜ` times `Δx⁻¹ᶠᶜᶜ`. The terrain is a
+surface quantity, so the vertical chain rule in the atmospheric `∂x`
+operator would be inappropriate here.
 
 The runtime slope used by the dynamics, ``\partial z / \partial x|_r``, is
 the precomputed surface slope times the basis function:
@@ -371,7 +407,7 @@ the precomputed surface slope times the basis function:
 ```julia
 @inline function terrain_following_∂z∂x(i, j, k, grid, f::LinearDecay, ℓz)
     r = rnode(k, grid, ℓz)
-    @inbounds return f.∂x_h[i, j, 1] * _b_linear(r, f.z_top)
+    @inbounds return f.∂x_h[i, j, 1] * b_linear(r, f.z_top)
 end
 ```
 
@@ -380,9 +416,8 @@ respective bases:
 
 ```julia
 @inline function terrain_following_∂z∂x(i, j, k, grid, f::TwoLevelDecay, ℓz)
-    r = rnode(k, grid, ℓz)
-    @inbounds return f.∂x_h₁[i, j, 1] * _b_sleve(r, f.z_top, f.large_scale_height) +
-                     f.∂x_h₂[i, j, 1] * _b_sleve(r, f.z_top, f.small_scale_height)
+    @inbounds return f.∂x_h₁[i, j, 1] * sleve_b₁(f.basis, k, ℓz) +
+                     f.∂x_h₂[i, j, 1] * sleve_b₂(f.basis, k, ℓz)
 end
 ```
 
@@ -417,6 +452,43 @@ grid = RectilinearGrid(
 hill(x, y) = 250 * exp(-(x / 5e3)^2) * cos(π * x / 4e3)^2
 materialize_terrain!(grid, hill)
 ```
+
+### Terrain on a Yin-Yang grid
+
+Pass the whole grid to [`materialize_terrain!`](@ref). The two panels exchange
+heights before computing slopes in their own coordinates. This example places
+a 2 km mountain across the seam.
+
+```julia
+using Oceananigans
+using Oceananigans.MultiRegion: YinYangGrid
+using Breeze
+using Breeze.TerrainFollowingDiscretization: SLEVEDecay
+
+Nφ, Nz = 24, 12
+formulation = SLEVEDecay(flat_fraction=0.5, decay_scale=10)
+z = TerrainFollowingVerticalDiscretization(range(0, 30000, length=Nz+1); formulation)
+grid = YinYangGrid(CPU(), Float64; size=(3Nφ, Nφ, Nz), z, halo=(4, 4, 3))
+
+hill(λ, φ) = 2000 * exp(-(rem(λ - 135, 360, RoundNearest)^2 + (φ - 30)^2) / 15^2)
+materialize_terrain!(grid, hill)
+```
+
+For gridded elevations in metres, use `materialize_terrain!(grid, (yin, yang))`.
+Each entry can be a function or a matrix. Supply either the panel
+interior including the overlap or the full parent array. The grid ignores
+supplied halos and fills them by the same interpolation as a centered
+scalar. Both panels are checked before either is updated. On a Yin-Yang
+grid `TwoLevelDecay` puts all the terrain in the large-scale component.
+
+Set the halo widths when constructing the grid. Reusing one panel's terrain
+on the other panel or on a geographic output grid would give incorrect
+heights. Geographic remapping needs an explicit destination with matching
+vertical nodes.
+
+Use [`materialize_terrain_with_halos!`](@ref Breeze.TerrainFollowingDiscretization.materialize_terrain_with_halos!)
+on an individual panel only when you already know its halo heights. The same
+call on the whole grid still works and delegates to `materialize_terrain!`.
 
 The pressure-gradient stencil ([`TerrainMetrics`](@ref)) is built automatically by
 `CompressibleDynamics` from the grid; the default stencil is
@@ -535,6 +607,38 @@ Momentum and scalar tendency kernels use these tuples for advective fluxes, so
 vertical transport automatically uses the contravariant velocity when terrain
 metrics are attached.
 
+### Transport of the reference potential temperature
+
+The flux form ``∇·(ρ𝐔̃ θ)`` cancels the transport of a height-dependent ``θ``
+along the sloping coordinate surfaces only through the ``s ρu`` part of
+``ρw̃``, and ``ρw̃`` averages ``ρu`` vertically onto the z-faces. A ``ρu``
+that alternates in sign from level to level averages to zero there, so for that
+pattern the flux form produces ``θ′ = −u s ∂θ/∂z`` from flow at constant
+height. Through the buoyancy this closes a loop, and a stratified atmosphere at
+rest over terrain grows a grid-scale mode whose growth rate increases with
+resolution.
+
+The ``ρθ`` tendency therefore takes the transport of the reference profile
+``θᵣ(z)``, the `reference_potential_temperature` of
+[`CompressibleDynamics`](@ref), out of the flux form:
+
+```math
+∇·(ρ𝐔̃ θ) → ∇·\big(ρ𝐔̃ (θ - θᵣ)\big) + θᵣ ∇·(ρ𝐔̃) + ρw \frac{∂θᵣ}{∂z} ,
+```
+
+an identity for any ``θᵣ`` that depends on height alone. The last term reads
+the Cartesian ``ρw``, which the alternating ``ρu`` does not reach. The two forms
+differ by truncation error, so ``ρθ`` is conserved to truncation error rather
+than to round-off. The profile is rebuilt from the horizontal mean by
+`set!(model; compute_reference_state=true)`. With the default standard-atmosphere
+reference (a constant ``θᵣ``) the correction vanishes, so supply a
+`reference_potential_temperature` close to the initial stratification.
+
+The moisture gets the same treatment, with the reference vapor mass fraction
+``qᵛᵣ`` (`reference_vapor_mass_fraction`, or the horizontal mean after
+`set!(model; compute_reference_state=true)`). With a dry reference ``qᵛᵣ = 0``
+and the moisture correction vanishes.
+
 ## The reference state and well-balancing
 
 ### Why a reference state at all
@@ -588,9 +692,9 @@ reference field via per-column discrete Exner integration:
     Πˢ = (pˢ[i, j, 1] / pˢᵗ)^κˢ
     ρˢ = pˢ[i, j, 1] / (Rᵐˢ * θˢ[i, j, 1] * Πˢ)
 
-    # Surface → first cell center spans half a cell; close it in discrete balance.
+    # The mapped center need not be midway between the faces.
     Rᵐ¹, cᵖᵐ¹, κ¹ = moist_reference_constants(qᵛ[i, j, 1], Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ)
-    Δz = Δzᶜᶜᶜ(i, j, 1, grid) / 2
+    Δz = vertical_distance_to_face(i, j, 1, 1, grid)
     Π¹ = Πˢ - g * Δz / (cᵖᵐ¹ * (θ[i, j, 1] + θˢ[i, j, 1]) / 2)     # continuous initial guess
     p¹ = newton_hydrostatic_pressure(pˢ[i, j, 1], ρˢ, θ[i, j, 1], Rᵐ¹, κ¹, Δz, pˢᵗ, g,
                                      pˢᵗ * Π¹^(1 / κ¹), FixedIterations(5))
@@ -599,7 +703,7 @@ reference field via per-column discrete Exner integration:
     ρᵣ[i, j, 1] = p¹ / (Rᵐ¹ * θ[i, j, 1] * πᵣ[i, j, 1])
 
     # Interior faces k = 2…Nz: the same Newton recurrence the height-coordinate reference uses.
-    integrate_exner_column!(πᵣ, pᵣ, ρᵣ, θ, qᵛ, i, j, grid, 2, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g)
+    integrate_exner_column!(πᵣ, pᵣ, ρᵣ, θ, qᵛ, i, j, grid, 2, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g, VaporEquivalentExponent())
 end
 ```
 
@@ -607,7 +711,7 @@ Three things to note:
 
 1. Each column is anchored at its own *physical* terrain height — over the terrain, not at sea
    level. The continuous hydrostatic pressure is evaluated there, and every face above it,
-   starting with the surface-to-first-center half cell, is closed by a Newton solve of the
+   starting with the distance from the surface to the first center, is closed by a Newton solve of the
    *discrete* balance ``\delta_z p_r = -g \, \mathcal{I}_z \rho_r``, which therefore holds to
    machine precision per column (the continuous Exner relation
    ``\pi_k = \pi_{k-1} - g \Delta z / (c_p \theta_\text{face})`` supplies only the initial guess).
@@ -972,8 +1076,11 @@ is carried by ``\rho w``'s bottom boundary condition and applied automatically b
 ## API reference
 
   - [`TerrainFollowingVerticalDiscretization`](@ref) — terrain-following vertical coordinate
-  - [`LinearDecay`](@ref), [`TwoLevelDecay`](@ref) — basis formulations
+  - [`LinearDecay`](@ref), [`TwoLevelDecay`](@ref),
+    [`SLEVEDecay`](@ref Breeze.TerrainFollowingDiscretization.SLEVEDecay) — basis formulations
   - [`materialize_terrain!`](@ref) — evaluate ``h``, fill slopes
+  - [`materialize_terrain_with_halos!`](@ref Breeze.TerrainFollowingDiscretization.materialize_terrain_with_halos!) —
+    supply the heights of a single panel including its halos
   - [`TerrainMetrics`](@ref) — PGF stencil object (built automatically by
     `CompressibleDynamics` on TFVD grids; `build_terrain_metrics` is also
     exported as an advanced/manual entry point)

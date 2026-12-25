@@ -9,12 +9,75 @@ using Breeze.CompressibleEquations: compute_contravariant_velocity!, sponge_rhs,
                                     sponge_slow_tendency, materialize_sponge
 using Oceananigans
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Oceananigans.Grids: rnode, xnode, znode
-using Oceananigans.Operators: divᶜᶜᶜ
+using Oceananigans.Grids: rnode, xnode, znode, with_halo
+using Oceananigans.Operators: divᶜᶜᶜ, Δzᶜᶜᶜ, Δzᶜᶜᶠ
+using Breeze.TerrainFollowingDiscretization: SLEVEDecay, materialize_terrain_with_halos!
 using Test
 
 @allowscalar begin
 @testset "TerrainFollowing metrics and explicit dynamics" begin
+    @testset "SLEVE layer thickness and pressure gradient [$FT]" for FT in test_float_types()
+        # The cutoff is either exactly on a face or inside the layer below it.
+        faces = FT[0, 500, 2000, 5000, 6000, 8000, 10000]
+        function sleve_grid(fraction, scale, levels=faces)
+            formulation = SLEVEDecay(flat_fraction=fraction, decay_scale=scale)
+            z = TerrainFollowingVerticalDiscretization(levels; formulation)
+            return RectilinearGrid(default_arch, FT; size=(6, 6), x=(0, 6000), z,
+                                   topology=(Periodic, Flat, Bounded), halo=(2, 2))
+        end
+
+        for fraction in (0.5, 0.4)
+            grid = sleve_grid(fraction, 10)
+            materialize_terrain!(grid, x -> 1000)
+            p = CenterField(grid)
+            set!(p, (x, z) -> 100000 - 2.5z)
+
+            # A pressure linear in physical height must have the same gradient
+            # across the kink as in the flat part of the column.
+            z(k, ℓz) = znode(3, 1, k, grid, Center(), Center(), ℓz)
+            Nz = size(grid, 3)
+            thickness = [Δzᶜᶜᶜ(3, 1, k, grid) for k in 1:Nz]
+            @test thickness ≈ diff([z(k, Face()) for k in 1:Nz+1])
+            @test sum(thickness) ≈ FT(9000)
+            @test [Δzᶜᶜᶠ(3, 1, k, grid) for k in 1:Nz+1] ≈ diff([z(k, Center()) for k in 0:Nz+1])
+            for k in 2:Nz
+                @test Breeze.CompressibleEquations.∂zTᶜᶜᶠ(3, 1, k, grid, p) ≈ FT(-2.5)
+            end
+        end
+
+        # At s = 1/2 the ground Jacobian vanishes at about 2410 m.
+        grid = sleve_grid(0.5, 0.5)
+        materialize_terrain!(grid, x -> 2300)
+        @test_throws ArgumentError materialize_terrain!(grid, x -> 3000)
+        @test_throws ArgumentError materialize_terrain_with_halos!(grid, fill(3000, 10, 1))
+        @test znode(3, 1, 1, grid, Center(), Center(), Face()) == 2300
+        @test_throws ArgumentError with_halo((3, 0, 2), grid)
+
+        # sinh(100) overflows in Float32 even though the ratio is finite.
+        grid = sleve_grid(0.5, 0.01)
+        materialize_terrain!(grid, x -> 10)
+        @test znode(3, 1, 1, grid, Center(), Center(), Face()) == 10
+        @test_throws ArgumentError sleve_grid(0, 1)
+        @test_throws ArgumentError sleve_grid(1, Inf)
+        @test_throws ArgumentError materialize_terrain!(grid, x -> NaN)
+
+        # A positive continuous Jacobian can still give indistinguishable levels.
+        grid = sleve_grid(1, 1e10)
+        @test_throws ArgumentError materialize_terrain!(grid, x -> prevfloat(FT(10000)))
+
+        # At 4982 m, the lowest two 8 m reference layers compress to about
+        # 2.4 mm. Float32 resolves that gap with only five increments.
+        grid = sleve_grid(0.5, 10, FT[0, 8, 16, 5000, 6000, 8000, 10000])
+        if FT == Float32
+            @test_throws ArgumentError materialize_terrain!(grid, x -> 4982)
+        else
+            materialize_terrain!(grid, x -> 4982)
+            height = CenterField(grid)
+            set!(height, (x, z) -> z)
+            @test Breeze.CompressibleEquations.∂zTᶜᶜᶠ(3, 1, 2, grid, height) ≈ 1
+        end
+    end
+
     @testset "materialize_terrain! with function topography" begin
         Nx, Nz = 32, 10
         Lx, Lz = 100000.0, 5000.0

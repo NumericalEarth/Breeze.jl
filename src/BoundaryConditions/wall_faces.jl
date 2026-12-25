@@ -51,7 +51,8 @@ wall_normal_direction(::HorizontalWall) = ZDirection()
 @inline wall_value(ℓ, m, grid, ::YNormalWall,    f::Function, clock) = f(node(ℓ, 1, m, grid, Center(), nothing, Center())..., clock.time)
 
 # Wall-normal distance from the wall to the near-wall cell center
-@inline wall_distance(i, j, k, grid, ::HorizontalWall) = Δzᶜᶜᶜ(i, j, k, grid) / 2
+@inline wall_distance(i, j, k, grid, ::Bottom)         = vertical_distance_to_face(i, j, k, k, grid)
+@inline wall_distance(i, j, k, grid, ::Top)            = vertical_distance_to_face(i, j, k, k + 1, grid)
 @inline wall_distance(i, j, k, grid, ::XNormalWall)    = Δxᶜᶜᶜ(i, j, k, grid) / 2
 @inline wall_distance(i, j, k, grid, ::YNormalWall)    = Δyᶜᶜᶜ(i, j, k, grid) / 2
 
@@ -70,18 +71,16 @@ wall_normal_direction(::HorizontalWall) = ZDirection()
 #####
 ##### The wall pressure is diagnosed from the live thermodynamic pressure and density in the
 ##### near-wall cell rather than stored, so that it follows both terrain and the evolving state.
-##### On a horizontal wall it is extrapolated half a cell along the local hydrostatic scale
+##### On a horizontal wall it is extrapolated to the face along the local hydrostatic scale
 ##### height; on a vertical wall the wall and the cell center sit at the same height, so the
 ##### cell-center pressure is used as it is.
 #####
 
 @inline wall_air_pressureᶜᶜᶜ(i, j, k, grid, ::Bottom, fields, constants) =
-    surface_pressure_from_cell_center(i, j, k, grid, fields.p, fields.ρ,
-                                      constants.gravitational_acceleration) # extrapolate downward
+    extrapolate_hydrostatic_pressure(i, j, k, k, grid, fields.p, fields.ρ, constants.gravitational_acceleration)
 
 @inline wall_air_pressureᶜᶜᶜ(i, j, k, grid, ::Top, fields, constants) =
-    surface_pressure_from_cell_center(i, j, k, grid, fields.p, fields.ρ,
-                                      -constants.gravitational_acceleration) # extrapolate upward
+    extrapolate_hydrostatic_pressure(i, j, k, k + 1, grid, fields.p, fields.ρ, constants.gravitational_acceleration)
 
 @inline wall_air_pressureᶜᶜᶜ(i, j, k, grid, ::VerticalWall, fields, constants) = @inbounds fields.p[i, j, k]
 

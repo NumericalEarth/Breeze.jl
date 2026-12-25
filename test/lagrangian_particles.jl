@@ -2,6 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: adiabatic_balance_twin
+using Breeze.TerrainFollowingDiscretization: SLEVEDecay
 using GPUArraysCore: @allowscalar
 using Oceananigans
 using Oceananigans.Architectures: on_architecture
@@ -253,6 +254,14 @@ end
         @test -Lx/2 ≤ x ≤ Lx/2
         @test hill(x) < z < Lz
         @test x > -Lx/4   # advected downstream
+    end
+
+    @testset "SLEVEDecay requires a particle inverse" begin
+        formulation = SLEVEDecay(flat_fraction=0.5, decay_scale=10)
+        tf_grid = terrain_grid(FT, formulation; grid_size=(8, 6), x_extent=(-2000, 2000),
+                               z_top=2000, topography=x -> 100)
+        particles = particles_at(FT, 0, 0, 1000)
+        @test_throws ArgumentError AtmosphereModel(tf_grid; dynamics=terrain_dynamics(FT), particles)
     end
 
     @testset "Particles are rejected on an immersed terrain-following grid" begin

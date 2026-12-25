@@ -5,13 +5,14 @@ using Breeze
 using CUDA: @allowscalar
 
 using Oceananigans
-using Oceananigans.BoundaryConditions: Bottom
+using Oceananigans.BoundaryConditions: Bottom, Top
 using Oceananigans.Grids: XDirection, znode
 using Oceananigans.Models: BoundaryConditionOperation
 using Oceananigans.Operators: Δzᶜᶜᶠ, Δzᶜᶜᶜ
 using Breeze.AtmosphereModels: surface_pressure
-using Breeze.BoundaryConditions: wall_air_pressure, surface_layer_state
-using Breeze.Thermodynamics: hydrostatic_pressure, dry_air_gas_constant, vapor_gas_constant,
+using Breeze.TerrainFollowingDiscretization: SLEVEDecay
+using Breeze.BoundaryConditions: evaluation_height, wall_air_pressure, surface_layer_state
+using Breeze.Thermodynamics: extrapolate_hydrostatic_pressure, hydrostatic_pressure, dry_air_gas_constant, vapor_gas_constant,
                               potential_temperature_from_temperature, saturation_specific_humidity,
                               surface_density, ExnerReferenceState
 using Test
@@ -247,6 +248,66 @@ using Test
         @test_throws ArgumentError CompressibleDynamics(ExplicitTimeStepping(); reference_state=:typo)
     end
 
+    @testset "Hydrostatic extrapolation in an isothermal column" begin
+        # For a fixed scale height the exact profile is exponential in altitude.
+        # Test both signs against that profile at independently chosen heights.
+        g, H = 9.81, 8000
+        pressure(z) = 100000 * exp(-z / H)
+        p = pressure(1000)
+        ρ = p / (g * H)
+        @test extrapolate_hydrostatic_pressure(p, ρ, -300, g) ≈ pressure(700)
+        @test extrapolate_hydrostatic_pressure(p, ρ, 0, g) == p
+        @test extrapolate_hydrostatic_pressure(p, ρ, 500, g) ≈ pressure(1500)
+    end
+
+    @testset "SLEVE pressure at the first physical center and walls" begin
+        formulation = SLEVEDecay(flat_fraction=0.5, decay_scale=0.5)
+        z = TerrainFollowingVerticalDiscretization(collect(0:500:10000); formulation)
+        grid = RectilinearGrid(default_arch; size=(12, 20), x=(0, 120000), z, topology=(Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 1000)
+
+        θ = 300
+        dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature=θ)
+        model = AtmosphereModel(grid; dynamics)
+        constants = model.thermodynamic_constants
+        g = constants.gravitational_acceleration
+        R = dry_air_gas_constant(constants)
+        cᵖ = constants.dry_air.heat_capacity
+        ref = model.dynamics.reference_state
+        pˢ = ref.surface_pressure[1, 1, 1]
+        pˢᵗ = model.dynamics.standard_pressure
+        Πˢ = (pˢ / pˢᵗ)^(R / cᵖ)
+
+        # Map r = 250 m independently. Half the physical layer thickness
+        # would put the pressure sample about 4.5 m too high.
+        h = 250 + 1000 * sinh(1.9) / sinh(2) - 1000
+        ρˢ = pˢ / (R * θ * Πˢ)
+        p¹ = ref.pressure[1, 1, 1]
+        ρ¹ = ref.density[1, 1, 1]
+        @test pˢ - p¹ ≈ g * h * (ρˢ + ρ¹) / 2
+
+        # Wall fluxes diagnose pressure using the local hydrostatic scale height.
+        fields = (p=ref.pressure, ρ=ref.density)
+        @test evaluation_height(1, 1, grid, nothing) ≈ h
+        @test wall_air_pressure(1, 1, 1, grid, Bottom(), nothing, fields, constants) ≈ p¹ * exp(g * h * ρ¹ / p¹)
+
+        # The cold start integrates Exner pressure continuously to that same height.
+        set!(model; θ, ρ=HydrostaticallyBalancedDensity())
+        Π¹ = (model.dynamics.pressure[1, 1, 1] / pˢᵗ)^(R / cᵖ)
+        @test Π¹ ≈ Πˢ - g * h / (cᵖ * θ)
+
+        # Put the cutoff at the last center. It lies 250 m below the lid
+        # even though the lower face of that cell has moved upward.
+        formulation = SLEVEDecay(flat_fraction=0.975, decay_scale=1)
+        z = TerrainFollowingVerticalDiscretization(collect(0:500:10000); formulation)
+        grid = RectilinearGrid(default_arch; size=(12, 20), x=(0, 120000), z, topology=(Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> 1000)
+        fields = (p=CenterField(grid), ρ=CenterField(grid))
+        set!(fields.p, 30000)
+        set!(fields.ρ, 0.4)
+        @test wall_air_pressure(1, 1, 20, grid, Top(), nothing, fields, constants) ≈ 30000 * exp(-g * 250 * 0.4 / 30000)
+    end
+
     @testset "Cold start agrees with its own reference over terrain" begin
         # `HydrostaticallyBalancedDensity` integrates each column upward from the pressure at that
         # column's bottom face. On terrain that face is the terrain surface, so anchoring every
@@ -291,6 +352,70 @@ using Test
         compute_hydrostatic_pressure!(ph, model)
         ph₁ = Array(interior(ph))[:, 1, 1]
         @test maximum(ph₁) - minimum(ph₁) ≈ reference_range rtol=1e-2
+    end
+
+    @testset "Flow along coordinate surfaces does not transport the reference θ and qᵛ across them" begin
+        # The contravariant ρw̃ = ρw − s ℑzℑx(ρu) averages ρu vertically, which removes a ρu that
+        # alternates in sign from level to level. In flux form the s ρu part of the vertical flux
+        # is what cancels the transport of θ(z) along the sloping coordinate surfaces, so that
+        # pattern used to make θ′ = −u s ∂θ/∂z out of flow at constant height, and a stratified
+        # atmosphere at rest over terrain grew a grid-scale mode. The reference profile is now
+        # transported in advective form, with the Cartesian ρw, which that pattern does not reach.
+        # The moisture is stratified too and gets the same treatment.
+        Nx, Nz = 12, 20
+        Lx, Lz = 120000.0, 20000.0
+        h₀, a = 2000.0, 10000.0
+        p₀, N² = 101325.0, 1e-4
+        g = ThermodynamicConstants().gravitational_acceleration
+        θ(z) = 288 * exp(N² * z / g)
+        qᵛ₀, Hq = 0.01, 2500.0
+        qᵛ(z) = qᵛ₀ * exp(-z / Hq)
+
+        z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1));
+                                                        formulation = LinearDecay())
+        grid = RectilinearGrid(default_arch; size=(Nx, Nz), x=(-Lx/2, Lx/2), z=z_faces,
+                               topology=(Periodic, Flat, Bounded))
+        materialize_terrain!(grid, x -> h₀ * exp(-(x / a)^2))
+
+        dynamics = CompressibleDynamics(ExplicitTimeStepping(); base_pressure=p₀, reference_potential_temperature=θ,
+                                        reference_vapor_mass_fraction=qᵛ)
+        model = AtmosphereModel(grid; dynamics)
+
+        u₀ = 1e-3
+        ρᵣ = model.dynamics.reference_state.density
+        set!(model; ρ=ρᵣ, θ=(x, z) -> θ(z), qᵗ=(x, z) -> qᵛ(z), u=0, v=0, w=0, enforce_mass_conservation=false)
+        ρu = model.momentum.ρu
+        for k in 1:Nz, i in 1:Nx
+            ρu[i, 1, k] = (-1)^k * u₀ * ρᵣ[i, 1, k]
+        end
+        Oceananigans.TimeSteppers.update_state!(model)
+        Breeze.AtmosphereModels.compute_tendencies!(model)
+
+        G = model.timestepper.Gⁿ
+        ρᵈ = Array(interior(model.dynamics.dry_density))[:, 1, :]
+        ρθ = Array(interior(model.formulation.potential_temperature_density))[:, 1, :]
+        Gρᵈ = Array(interior(G.ρᵈ))[:, 1, :]
+        Gρθ = Array(interior(G.ρθ))[:, 1, :]
+        Gθ = (Gρθ .- ρθ ./ ρᵈ .* Gρᵈ) ./ ρᵈ   # the advective-form θ tendency
+
+        ρ = Array(interior(model.dynamics.total_density))[:, 1, :]
+        ρqᵛ = Array(interior(model.moisture_density))[:, 1, :]
+        Gρqᵛ = Array(interior(G.ρqᵛ))[:, 1, :]
+        Gqᵛ = (Gρqᵛ .- ρqᵛ ./ ρ .* (Gρᵈ .+ Gρqᵛ)) ./ ρ   # the advective-form qᵛ tendency
+
+        # What the flux form made of this flow: the full transport along the steepest surface.
+        maximum_slope = h₀ / a * sqrt(2 / ℯ)
+        spurious_tendency = u₀ * maximum_slope * N² / g * θ(0)
+
+        # Above the ground the flow crosses no isentrope. At the ground it follows the terrain
+        # (ρw = s ρu), which does lift air, so the lowest level is left out.
+        @test maximum(abs, Gθ[:, 2:Nz]) < 1e-6 * spurious_tendency
+
+        # The moisture is carried by the total density and the dry air by ρᵈ, so the advective-form
+        # qᵛ tendency formed above keeps a residual of order qᵛ² from interpolating the two
+        # densities; the spurious transport it is tested against is of order qᵛ.
+        spurious_moisture_tendency = u₀ * maximum_slope * qᵛ₀ / Hq
+        @test maximum(abs, Gqᵛ[:, 2:Nz]) < 1e-2 * spurious_moisture_tendency
     end
 
     @testset "Bulk fluxes diagnose live pressure at the terrain surface" begin
@@ -398,4 +523,20 @@ using Test
     end
 
 end
+end
+
+using Oceananigans.MultiRegion: YinYangGrid
+using Oceananigans.Utils: getregion
+
+@testset "Regional reference profile derivatives" begin
+    grid = YinYangGrid(CPU(), Float64; size=(48, 16, 8), z=(0, 8000), halo=(4, 4, 3))
+    CE = Breeze.CompressibleEquations
+    profile = CE.ReferenceProfile(grid)
+    set!(profile.values, (λ, φ, z) -> 300 + cosd(λ) * cosd(φ) + 0.003z)
+    CE.compute_reference_profile_derivative!(profile)
+    for r in 1:2
+        panel = getregion(profile, r)
+        @test interior(panel.values) == interior(getregion(profile.values, r))
+        @test all(x -> isapprox(x, 0.003), interior(panel.vertical_derivative))
+    end
 end

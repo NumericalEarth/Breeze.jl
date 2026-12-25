@@ -22,19 +22,21 @@
 ##### the interpolation stencil.
 #####
 
-using Oceananigans: architecture
+using Oceananigans: architecture, instantiated_location
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: on_architecture
-using Oceananigans.Fields: Field, ZeroField, interior, set!
-using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ, Δzᶜᶜᶜ,
+using Oceananigans.Utils: MultiRegionObject, getregion
+using Oceananigans.Fields: Field, OneField, ZeroField, interior, set!
+using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ,
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
-using Oceananigans.BoundaryConditions: fill_halo_regions!, NormalFlowBoundaryCondition, FieldBoundaryConditions
+using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, NormalFlowBoundaryCondition,
+                                      FieldBoundaryConditions, BoundaryCondition, MultiRegionCommunication
 using Oceananigans.Grids: halo_size, inflate_halo_size
 
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
                                               SlopeInsideInterpolation,
                                               TerrainFollowingGrid, ∂z∂x, ∂z∂y, ℑzEᵃᵃᶜ
-using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!,
+using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!, vertical_distance_to_face,
                              newton_hydrostatic_pressure, moist_reference_constants,
                              moist_hydrostatic_pressure, VaporEquivalentExponent
 using Breeze.Solvers: FixedIterations
@@ -100,17 +102,17 @@ function horizontal_mean_profile(field)
     arch = architecture(grid)
     Nz = size(grid, 3)
 
-    z̄ = Field{Nothing, Nothing, Center}(grid)
-    minimum!(z̄, KernelFunctionOperation{Center, Center, Center}(physical_heightᶜᶜᶜ, grid))
+    # Reduce over both horizontal dimensions to get one profile across regions.
+    # On a Yin-Yang grid the sums weight each cell by its owned fraction.
+    z = KernelFunctionOperation{Center, Center, Center}(physical_heightᶜᶜᶜ, grid)
+    z̄ = minimum(z; dims=(1, 2))
 
     φ̂ = CenterField(grid)
     contributions = CenterField(grid)
-    launch!(arch, grid, :xy, _interpolate_columns_to_heights!, φ̂, contributions, field, z̄, grid, Nz)
+    @apply_regionally launch!(arch, grid, :xy, _interpolate_columns_to_heights!, φ̂, contributions, field, z̄, grid, Nz)
 
-    φ_sum = Field{Nothing, Nothing, Center}(grid)
-    contribution_sum = Field{Nothing, Nothing, Center}(grid)
-    sum!(φ_sum, φ̂)
-    sum!(contribution_sum, contributions)
+    φ_sum = sum(φ̂; dims=(1, 2))
+    contribution_sum = sum(contributions; dims=(1, 2))
 
     heights = vec(Array(interior(z̄)))
     values = vec(Array(interior(φ_sum))) ./ vec(Array(interior(contribution_sum)))
@@ -167,7 +169,7 @@ function compute_contravariant_velocity!(model::TerrainCompressibleModel)
     w̃ = dynamics.contravariant_vertical_velocity
     ρw̃ = dynamics.contravariant_vertical_momentum
 
-    launch!(arch, grid, :xyz,
+    @apply_regionally launch!(arch, grid, :xyz,
             _compute_contravariant_velocity!,
             w̃, ρw̃,
             grid, model.momentum, dynamics.dry_density)
@@ -268,7 +270,7 @@ function initialize_vertical_momentum_perturbation!(substepper, model::TerrainCo
                                                     residual = nothing)
     grid = model.grid
     arch = architecture(grid)
-    launch!(arch, grid, :xyz, _initialize_terrain_vertical_momentum_perturbation!,
+    @apply_regionally launch!(arch, grid, :xyz, _initialize_terrain_vertical_momentum_perturbation!,
             substepper.momentum_perturbation.w,
             Uᴸ_outer.ρu, Uᴸ_outer.ρv, Uᴸ_outer.ρw,
             model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
@@ -294,7 +296,7 @@ end
 @inline with_terrain_residual(ρw̃′, i, j, k, grid, residual) =
     ρw̃′ + terrain_vertical_transport_momentum(i, j, k, grid, residual.ρu, residual.ρv, residual.ρw)
 
-fill_residual_halos!(residual::NamedTuple, model::TerrainCompressibleModel) = foreach(fill_halo_regions!, residual)
+fill_residual_halos!(residual::NamedTuple, model::TerrainCompressibleModel) = fill_residual_field_halos!(residual, model.grid)
 
 @inline function ∇ˣp′(i, j, k, grid,
                                                 dynamics::TerrainCompressibleDynamics,
@@ -358,11 +360,18 @@ end
 # (impenetrable bottom by default). The terrain BC sets only the bottom; the top
 # (impenetrable lid) and horizontal sides take their usual regularised defaults.
 terrain_ρw_boundary_conditions(grid, ρw_bcs) = ρw_bcs
-terrain_ρw_boundary_conditions(::TerrainFollowingGrid, ρw_bcs) =
+terrain_ρw_boundary_conditions(::TerrainFollowingGrid, ρw_bcs) = kinematic_bottom_ρw_boundary_conditions(ρw_bcs)
+
+kinematic_bottom_ρw_boundary_conditions(ρw_bcs) =
     FieldBoundaryConditions(; west = ρw_bcs.west, east = ρw_bcs.east,
                               south = ρw_bcs.south, north = ρw_bcs.north,
                               bottom = NormalFlowBoundaryCondition(terrain_kinematic_bottom_ρw; discrete_form = true),
                               top = ρw_bcs.top, immersed = ρw_bcs.immersed)
+
+# On a `MultiRegionGrid` (e.g. Yin-Yang panels with terrain) the boundary conditions are held per
+# panel, so the kinematic bottom is installed panel by panel and the panel-seam conditions are kept.
+kinematic_bottom_ρw_boundary_conditions(ρw_bcs::MultiRegionObject) =
+    construct_regionally(kinematic_bottom_ρw_boundary_conditions, ρw_bcs)
 
 # ρw̃ = ρw - slopeₓ·ρu - slopeᵧ·ρv, so the force on ρw̃ collects the horizontal pressure forces *as
 # they act on ρu and ρv*: each gradient is weighted by qᵈ at its own x/y face, then interpolated.
@@ -497,23 +506,23 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
         substepper.vertical_pressure_tendency_factor
 
     # The kernel reads Gⁿρu and Gⁿρv at face i + 1 and j + 1. On periodic dimensions that face is the
-    # image of face 1, so a local halo fill provides it; seams between ranks are computed instead (see
-    # `horizontal_momentum_tendency_kernel_parameters`), so no halos are communicated here. The fill
+    # image of face 1, so a local halo fill provides it; seams between ranks or Yin-Yang panels are computed
+    # instead (see `horizontal_momentum_tendency_kernel_parameters`), so no halos are communicated here. The fill
     # comes after the boundary-flux and closure tendencies are added, so the image includes them.
-    fill_halo_regions!(Gⁿ.ρu; only_local_halos=true)
-    fill_halo_regions!(Gⁿ.ρv; only_local_halos=true)
+    fill_local_tendency_halos!(Gⁿ.ρu)
+    fill_local_tendency_halos!(Gⁿ.ρv)
 
     # The stage-entry pressure gradient, frozen over the stage: computed once here, at the faces
     # where the momentum tendencies are (including the seams between ranks), and read by this kernel
     # (at face i + 1, j + 1, with periodic images from a local halo fill) and by every substep.
     ∇pᴸ = substepper.stage_pressure_gradient
     x_parameters, y_parameters = AtmosphereModels.horizontal_momentum_tendency_kernel_parameters(model)
-    launch!(arch, grid, x_parameters, _compute_stage_x_pressure_gradient!, ∇pᴸ.x, grid, dynamics)
-    launch!(arch, grid, y_parameters, _compute_stage_y_pressure_gradient!, ∇pᴸ.y, grid, dynamics)
-    fill_halo_regions!(∇pᴸ.x; only_local_halos=true)
-    fill_halo_regions!(∇pᴸ.y; only_local_halos=true)
+    @apply_regionally launch!(arch, grid, x_parameters, _compute_stage_x_pressure_gradient!, ∇pᴸ.x, grid, dynamics)
+    @apply_regionally launch!(arch, grid, y_parameters, _compute_stage_y_pressure_gradient!, ∇pᴸ.y, grid, dynamics)
+    fill_local_tendency_halos!(∇pᴸ.x)
+    fill_local_tendency_halos!(∇pᴸ.y)
 
-    launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
+    @apply_regionally launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
             substepper.slow_vertical_momentum_tendency,
             Gⁿ.ρu, Gⁿ.ρv, Gⁿ.ρw,
             dynamics.pressure,
@@ -525,6 +534,22 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
 
     return nothing
 end
+
+# The local halos of a horizontal momentum tendency, before `_assemble_terrain_slow_vertical_momentum_tendency!` reads it.
+fill_local_tendency_halos!(G) = fill_local_tendency_halos!(G, G.boundary_conditions)
+fill_local_tendency_halos!(G, boundary_conditions) = fill_halo_regions!(G; only_local_halos=true)
+
+# One panel of a connected multi-region grid, such as a Yin-Yang panel: all four horizontal sides are seams with the
+# other panels, held as `MultiRegionCommunication` conditions that only the multi-region fill of the whole field can serve
+# (filled on the panel alone, they index buffers the panel does not have). This function runs panel by panel, and its
+# kernel needs no horizontal halo there: face N + 1 of a seam is computed by the tendency kernels (see
+# `extended_tendency_faces`). So, as the Yin-Yang fill of Oceananigans does for each panel, only the bottom and top are filled.
+const SeamBoundaryCondition = BoundaryCondition{<:MultiRegionCommunication}
+const PanelBoundaryConditions = FieldBoundaryConditions{<:SeamBoundaryCondition, <:SeamBoundaryCondition,
+                                                        <:SeamBoundaryCondition, <:SeamBoundaryCondition}
+
+fill_local_tendency_halos!(G, boundary_conditions::PanelBoundaryConditions) =
+    fill_bottom_and_top_halo!(G.data, boundary_conditions, G.indices, instantiated_location(G), G.grid)
 
 # `_assemble_terrain_slow_vertical_momentum_tendency!` averages Gρu and Gρv onto cell centers, so
 # it reads them at face i + 1 and j + 1. Where that face is a seam between ranks, no interior launch
@@ -554,6 +579,14 @@ function AtmosphereModels.validate_dynamics_halo(::TerrainCompressibleDynamics, 
 end
 
 stage_pressure_gradient_storage(grid::TerrainFollowingGrid) = (x = XFaceField(grid), y = YFaceField(grid))
+
+# On a multi-region grid with terrain (Yin-Yang panels), one multi-region field per direction; the
+# regional substepper and its regional kernels see each panel's own field.
+stage_pressure_gradient_storage(grid::MultiRegionGrids) =
+    stage_pressure_gradient_storage(getregion(grid, 1), grid)
+
+stage_pressure_gradient_storage(region_grid, grid::MultiRegionGrids) = nothing
+stage_pressure_gradient_storage(::TerrainFollowingGrid, grid::MultiRegionGrids) = (x = XFaceField(grid), y = YFaceField(grid))
 
 @kernel function _compute_stage_x_pressure_gradient!(∂x_p, grid, dynamics)
     i, j, k = @index(Global, NTuple)
@@ -784,7 +817,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::TerrainCompressibleM
     Gρ = model.timestepper.Gⁿ.ρᵈ
     ρw̃ = model.dynamics.contravariant_vertical_momentum
 
-    launch!(arch, grid, :xyz, _compute_terrain_density_tendency!, Gρ, grid, model.momentum, ρw̃)
+    @apply_regionally launch!(arch, grid, :xyz, _compute_terrain_density_tendency!, Gρ, grid, model.momentum, ρw̃)
 
     return nothing
 end
@@ -811,7 +844,7 @@ function compute_terrain_temperature_and_pressure!(model::TerrainCompressibleMod
     compute_dry_mass_fraction!(model)
 
     # Compute temperature and pressure (same as non-terrain CompressibleModel)
-    launch!(arch, grid, :xyz,
+    @apply_regionally launch!(arch, grid, :xyz,
             _compute_temperature_and_pressure!,
             model.temperature,
             dynamics.pressure,
@@ -881,7 +914,20 @@ end
 # discrete balance (pᵣ[k] - pᵣ[k-1]) / Δz + g (ρᵣ[k] + ρᵣ[k-1]) / 2 = 0 (the Exner integration is
 # only the initial guess), with level-local moist constants Rᵐ, cᵖᵐ. The discrete balance keeps the
 # vertical momentum truncation error (-∂p/∂z - gρ) from being dominated by near-cancellation.
+# On a `MultiRegionGrid` (e.g. Yin-Yang panels) the column integration runs panel by panel; the
+# halos of the assembled fields are filled once afterwards, through the multi-region exchange.
 function compute_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, p₀, ref_spec, pˢᵗ, constants)
+    @apply_regionally compute_column_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, p₀, ref_spec,
+                                                              pˢᵗ, constants)
+    fill_halo_regions!(pᵣ)
+    fill_halo_regions!(ρᵣ)
+    fill_halo_regions!(πᵣ)
+    return nothing
+end
+
+# The reference kernel reads only the interior of θ and qᵛ (columns over `:xy`, levels 1:Nz), so
+# their halos are not filled; this keeps the per-panel call free of halo exchanges.
+function compute_column_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, p₀, ref_spec, pˢᵗ, constants)
     arch = architecture(grid)
     Nz = size(grid, 3)
 
@@ -901,17 +947,12 @@ function compute_terrain_reference_state!(pᵣ, ρᵣ, πᵣ, pˢ, grid, p₀, r
     # is sampled at its own heights.
     θ = CenterField(grid)
     set!(θ, HeightProfile(θᵣ))
-    fill_halo_regions!(θ)
 
     qᵛ = terrain_reference_vapor_field(qᵛᵣ, grid)
     θˢ, qᵛˢ = terrain_surface_reference_fields!(pˢ, grid, p₀, θᵣ, qᵛᵣ, pˢᵗ, constants)
 
     launch!(arch, grid, :xy, _compute_terrain_reference_state!,
             πᵣ, pᵣ, ρᵣ, θ, qᵛ, θˢ, qᵛˢ, pˢ, grid, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g)
-
-    fill_halo_regions!(pᵣ)
-    fill_halo_regions!(ρᵣ)
-    fill_halo_regions!(πᵣ)
 
     return nothing
 end
@@ -924,7 +965,6 @@ terrain_reference_vapor_field(::Nothing, grid) = ZeroField(eltype(grid))
 function terrain_reference_vapor_field(qᵛᵣ, grid)
     qᵛ = CenterField(grid)
     set!(qᵛ, HeightProfile(qᵛᵣ))
-    fill_halo_regions!(qᵛ)
     return qᵛ
 end
 
@@ -965,9 +1005,8 @@ terrain_surface_field(host_values, grid) =
     copy_to_terrain_surface_field!(Field{Center, Center, Nothing}(grid), host_values)
 
 # Per-column reference integration: anchor at the terrain surface, then integrate upward in discrete
-# hydrostatic balance. The surface sits at the bottom face and the first cell center half a cell
-# above it, so the anchoring balance spans Δzᶜᶜᶜ/2; the interior faces are the same recurrence the
-# height-coordinate reference uses (`integrate_exner_column!`).
+# hydrostatic balance. The anchor spans the mapped bottom face and first center.
+# Interior faces use the same recurrence as the height-coordinate reference.
 @kernel function _compute_terrain_reference_state!(πᵣ, pᵣ, ρᵣ, θ, qᵛ, θˢ, qᵛˢ, pˢ,
                                                    grid, Nz, pˢᵗ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ, g)
     i, j = @index(Global, NTuple)
@@ -985,7 +1024,7 @@ terrain_surface_field(host_values, grid) =
     ρ_surface = p_surface / (Rᵐ_surface * θ_surface * Π_surface)
 
     Rᵐ¹, cᵖᵐ¹, κ¹ = moist_reference_constants(qᵛ¹, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ)
-    Δz = Δzᶜᶜᶜ(i, j, 1, grid) / 2
+    Δz = vertical_distance_to_face(i, j, 1, 1, grid)
     θ_face = (θ¹ + θ_surface) / 2
     Π¹_init = Π_surface - g * Δz / (cᵖᵐ¹ * θ_face)
     p¹_init = pˢᵗ * Π¹_init^(1 / κ¹)
@@ -1057,5 +1096,128 @@ function AtmosphereModels.reset_reference_state!(model::TerrainCompressibleModel
                                      standard_pressure(dynamics),
                                      model.thermodynamic_constants)
 
+    set_reference_profiles!(dynamics.reference_profiles, ref_spec)
+
     return nothing
+end
+
+#####
+##### Advective-form transport of the reference potential temperature
+#####
+##### The contravariant vertical momentum ρw̃ = ρw − s ℑzℑx(ρu) averages ρu vertically onto the
+##### z-faces, and that average vanishes for a ρu that alternates in sign from level to level. In
+##### the flux form ∇·(ρ𝐔̃ θ), the s ρu part of the vertical flux is what cancels the transport of a
+##### height-dependent θ along the sloping coordinate surfaces; for that 2Δz pattern it cancels
+##### nothing, and the flux form makes θ′ = −u s ∂θ/∂z out of a flow that crosses no isentrope.
+##### The θ′ drives buoyancy, the buoyancy w, and a stratified atmosphere at rest over terrain
+##### grows a grid-scale mode (e-folding ≈ 19 min for N = 0.01 s⁻¹ over slopes of 0.5, faster at
+##### finer resolution).
+#####
+##### The ρθ tendency therefore transports the reference profile θᵣ(z) in advective form,
+#####
+#####   ∇·(ρ𝐔̃ θᵣ) = θᵣ ∇·(ρ𝐔̃) + ρw ∂θᵣ/∂z,
+#####
+##### which holds for any θᵣ that depends on height alone and reads the Cartesian ρw, which the
+##### 2Δz pattern of ρu does not reach. Only θ − θᵣ goes through the flux form. Both divergences
+##### use the model's advection scheme, so the two forms differ by truncation error alone and the
+##### correction keeps whatever explicit fraction an adaptive-implicit vertical scheme transports.
+##### The total ρθ is conserved to that truncation error rather than to round-off.
+#####
+##### The moisture is stratified too and is treated the same way, with the reference vapor mass
+##### fraction qᵛᵣ (zero when the reference is dry). The static-energy formulation would need the
+##### same once `CompressibleDynamics` supports it.
+
+# A reference profile cᵣ(z) of a transported scalar, sampled at the cell centers of a
+# terrain-following grid at each cell's own height, with its vertical derivative on the z-faces.
+struct ReferenceProfile{V, D}
+    values :: V              # cᵣ at (Center, Center, Center)
+    vertical_derivative :: D # ∂cᵣ/∂z at (Center, Center, Face)
+end
+
+@regional ReferenceProfile
+
+ReferenceProfile(grid) = ReferenceProfile(CenterField(grid), ZFaceField(grid))
+
+Adapt.adapt_structure(to, profile::ReferenceProfile) =
+    ReferenceProfile(adapt(to, profile.values), adapt(to, profile.vertical_derivative))
+
+# The reference profiles of θ and of the moisture, keyed by the specific variable that reads them.
+build_reference_profiles(grid, ::TerrainMetrics, ::Nothing, ref_spec) = nothing
+
+function build_reference_profiles(grid, ::TerrainMetrics, reference_state, ref_spec)
+    profiles = (θ = ReferenceProfile(grid), qᵛ = ReferenceProfile(grid))
+    set_reference_profiles!(profiles, ref_spec)
+    return profiles
+end
+
+set_reference_profiles!(::Nothing, ref_spec) = nothing
+
+function set_reference_profiles!(profiles, ref_spec)
+    θᵣ, qᵛᵣ = terrain_reference_profiles(ref_spec)
+    set!(profiles.θ.values, HeightProfile(θᵣ))
+    set!(profiles.qᵛ.values, HeightProfile(qᵛᵣ === nothing ? 0 : qᵛᵣ))
+    foreach(compute_reference_profile_derivative!, profiles)
+    return profiles
+end
+
+function compute_reference_profile_derivative!(profile::ReferenceProfile)
+    grid = profile.values.grid
+    fill_halo_regions!(profile.values)
+    arch = architecture(grid)
+    Nz = size(grid, 3)
+    @apply_regionally launch!(arch, grid, :xy, _compute_reference_profile_derivative!,
+                              profile.vertical_derivative, profile.values, grid, Nz)
+    fill_halo_regions!(profile.vertical_derivative)
+    return profile
+end
+
+# ∂cᵣ/∂z between adjacent centers of each column, in physical height. The ground and lid faces,
+# where the flow crosses the coordinate surface through ρw = s ρu, extrapolate linearly from the two
+# interior faces nearest to them (a column of fewer than three cells copies its one interior face).
+@kernel function _compute_reference_profile_derivative!(∂z_cᵣ, cᵣ, grid, Nz)
+    i, j = @index(Global, NTuple)
+
+    for k in 2:Nz
+        Δz = physical_heightᶜᶜᶜ(i, j, k, grid) - physical_heightᶜᶜᶜ(i, j, k-1, grid)
+        @inbounds ∂z_cᵣ[i, j, k] = (cᵣ[i, j, k] - cᵣ[i, j, k-1]) / Δz
+    end
+
+    @inbounds begin
+        if Nz ≥ 3
+            ∂z_cᵣ[i, j, 1] = 2 * ∂z_cᵣ[i, j, 2] - ∂z_cᵣ[i, j, 3]
+            ∂z_cᵣ[i, j, Nz+1] = 2 * ∂z_cᵣ[i, j, Nz] - ∂z_cᵣ[i, j, Nz-1]
+        elseif Nz == 2
+            ∂z_cᵣ[i, j, 1] = ∂z_cᵣ[i, j, 2]
+            ∂z_cᵣ[i, j, 3] = ∂z_cᵣ[i, j, 2]
+        end
+    end
+end
+
+# `name` is the variable transported: `Val(:θ)`, or the moisture prognostic's name.
+@inline AtmosphereModels.reference_profile_transport_correction(i, j, k, grid, dynamics::TerrainCompressibleDynamics, name,
+                                                                advection, ρ, velocities, model_fields) =
+    profile_transport_correction(i, j, k, grid, reference_profile(dynamics.reference_profiles, name),
+                                 advection, ρ, dynamics.total_density, velocities, model_fields.ρw)
+
+@inline reference_profile(profiles, name) = nothing # no profiles, tracers and microphysical densities
+@inline reference_profile(profiles::NamedTuple, ::Val{:θ}) = profiles.θ
+@inline reference_profile(profiles::NamedTuple, ::Val{:ρqᵛ}) = profiles.qᵛ
+@inline reference_profile(profiles::NamedTuple, ::Val{:ρqᵉ}) = profiles.qᵛ
+
+@inline profile_transport_correction(i, j, k, grid, ::Nothing, advection, ρ, ρᵗ, velocities, ρw) = zero(grid)
+
+# The Cartesian vertical flux of the transporting density ρ (dry or total) is ρw ρ / ρᵗ, with ρw the
+# total momentum and ρᵗ the total density.
+@inline function vertical_flux_times_∂z_profile(i, j, k, grid, ρw, ρ, ρᵗ, ∂z_cᵣ)
+    ρ_ratio = ℑzᵃᵃᶠ(i, j, k, grid, ρ) / ℑzᵃᵃᶠ(i, j, k, grid, ρᵗ)
+    return @inbounds ρw[i, j, k] * ρ_ratio * ∂z_cᵣ[i, j, k]
+end
+
+# ∇·(ρ𝐔̃ cᵣ) − cᵣ ∇·(ρ𝐔̃) − ρw ∂cᵣ/∂z: added to −∇·(ρ𝐔̃ c), it leaves −∇·(ρ𝐔̃ (c − cᵣ)) − cᵣ ∇·(ρ𝐔̃) − ρw ∂cᵣ/∂z.
+@inline function profile_transport_correction(i, j, k, grid, profile::ReferenceProfile, advection, ρ, ρᵗ, velocities, ρw)
+    cᵣ = profile.values
+    flux_form = div_ρUc(i, j, k, grid, advection, ρ, velocities, cᵣ)
+    mass_divergence = div_ρUc(i, j, k, grid, advection, ρ, velocities, OneField(eltype(grid)))
+    vertical = ℑzᵃᵃᶜ(i, j, k, grid, vertical_flux_times_∂z_profile, ρw, ρ, ρᵗ, profile.vertical_derivative)
+    return @inbounds flux_form - cᵣ[i, j, k] * mass_divergence - vertical
 end
