@@ -2,6 +2,7 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: has_condensate
+using Breeze.CompressibleEquations: ConstantSubstepSize, ProportionalSubsteps, stage_substep_count_and_size
 using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
 using Breeze.Thermodynamics: TetensFormula
 using Oceananigans
@@ -51,4 +52,19 @@ end
     set!(model; θ = 300, qᵗ = FT(0.01), qʳ = FT(0.001))
     @test has_condensate(model)
     @test_throws ArgumentError set!(model; ρ = HydrostaticallyBalancedDensity())
+end
+
+# With a traced Δt the acoustic substep count is a traced integer. β = 1/3, 1/2 and 1 divide the constant substep size
+# exactly, the others (stages of a multirate infinitesimal step) do not.
+@testset "Acoustic substeps of a stage with a traced Δt [$(nameof(typeof(distribution))), $FT]" for
+    distribution in (ProportionalSubsteps(), ConstantSubstepSize()), FT in all_float_types()
+
+    constants = ThermodynamicConstants(FT)
+    for substeps in (nothing, 12), β in (0.1069817871491099, 0.3484439652915416, 1/3, 1/2, 1.0)
+        substeps_of(Δt) = stage_substep_count_and_size(distribution, β, Δt, FT(5016), constants, FT(0.5), substeps)
+        count, size = substeps_of(FT(60))
+        traced_count, traced_size = Reactant.@jit substeps_of(Reactant.ConcreteRNumber(FT(60)))
+        @test Reactant.to_number(traced_count) == count
+        @test Reactant.to_number(traced_size) ≈ size
+    end
 end

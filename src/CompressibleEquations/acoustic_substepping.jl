@@ -1159,7 +1159,7 @@ end
 
 @inline function uniform_stage_substeps(β_stage, Δt, N)
     Nτ = max(1, round(Int, β_stage * N))
-    Δτ = Nτ == β_stage * N ? Δt / N : β_stage * Δt / Nτ
+    Δτ = ifelse(Nτ == β_stage * N, Δt / N, β_stage * Δt / Nτ)   # both counts are traced in a compiled step
     return Nτ, Δτ
 end
 
