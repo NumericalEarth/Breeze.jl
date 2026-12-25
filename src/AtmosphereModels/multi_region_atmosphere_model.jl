@@ -7,7 +7,7 @@ using Oceananigans: prognostic_fields
 using Oceananigans.AbstractOperations: Integral
 using Oceananigans.Fields: compute!
 using Oceananigans.MultiRegion: MultiRegion, ImmersedMultiRegionGrid, MultiRegionField, MultiRegionGrids, YinYangGridOfSomeKind,
-                                YinYangField, bound_seam_halos!
+                                YinYangField, fill_seams!
 using Oceananigans.Operators: div_xyᶜᶜᶜ
 using Oceananigans.Utils: Utils, @apply_regionally, regions
 using GPUArraysCore: @allowscalar
@@ -40,6 +40,12 @@ is ready together.
 fill_halos_together!(entries::Tuple, args::Vararg{Any, N}; kwargs...) where N =
     foreach(entry -> fill_halo_regions!(entry, args...; kwargs...), entries)
 
+# An entry of `fill_seams!`, which exchanges all of its entries in one message if the panels are split over devices.
+# Like every halo fill of a Yin-Yang grid, it takes no notice of the keyword arguments.
+const SeamEntry = Union{YinYangField, Tuple{YinYangField, YinYangField}}
+fill_halos_together!(entries::Tuple{SeamEntry, Vararg{SeamEntry}}, args::Vararg{Any, N}; kwargs...) where N =
+    fill_seams!(entries, args...)
+
 # A connected multi-region grid rotates the horizontal pair `(u, v)` across regions, so the pair is filled
 # together. `Vararg{Any, N}` makes the compiler specialize on the forwarded boundary-condition arguments.
 function fill_horizontal_velocity_halos!(𝐯::NamedTuple, args::Vararg{Any, N}; kwargs...) where N
@@ -65,11 +71,10 @@ fill_bounded_halo_regions!(field, args...; kwargs...) = fill_halo_regions!(field
 fill_bounded_halo_regions!(fields::Tuple, args...; kwargs...) =
     foreach(field -> fill_bounded_halo_regions!(field, args...; kwargs...), fields)
 
-function fill_bounded_halo_regions!(field::YinYangField, args...; kwargs...)
-    fill_halo_regions!(field, args...; kwargs...)
-    bound_seam_halos!(field)
-    return nothing
-end
+fill_bounded_halo_regions!(fields::Tuple{YinYangField, Vararg{YinYangField}}, args...; kwargs...) =
+    fill_seams!(fields, args...; bounded = fields)
+
+fill_bounded_halo_regions!(field::YinYangField, args...; kwargs...) = fill_bounded_halo_regions!((field,), args...)
 
 # Dynamics without prognostic momentum carry an empty momentum tuple
 fill_horizontal_velocity_halos!(::NamedTuple{()}, args...; kwargs...) = nothing
