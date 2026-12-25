@@ -2,7 +2,7 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 
 using Breeze
 using Oceananigans
-using Oceananigans.Architectures: ReactantState
+using Oceananigans.Architectures: ReactantState, on_architecture
 using Oceananigans.TimeSteppers: update_state!
 using Oceananigans.Utils: AdaptiveVerticallyImplicitDiscretization
 using Reactant
@@ -13,9 +13,10 @@ Reactant.set_default_backend(default_arch isa GPU ? "gpu" : "cpu")
 # Compiled models compute the tendencies of WENO advection from stored fluxes, other models face by face in the kernels
 function terrain_model(arch, (Nλ, longitude, TX))
     z = TerrainFollowingVerticalDiscretization(collect(range(0, 10000, length=9)); formulation=LinearDecay())
-    grid = LatitudeLongitudeGrid(arch; size=(Nλ..., 10, 8), halo=(5, 5, 5)[end-length(Nλ)-1:end], longitude, latitude=(-30, 30), z,
+    grid = LatitudeLongitudeGrid(CPU(); size=(Nλ..., 10, 8), halo=(5, 5, 5)[end-length(Nλ)-1:end], longitude, latitude=(-30, 30), z,
                                  topology=(TX, Bounded, Bounded))
     materialize_terrain!(grid, (x...) -> 200 * cosd(3first(x))^2 * cosd(3last(x))^2)
+    grid = on_architecture(arch, grid)
 
     time_discretization = AdaptiveVerticallyImplicitDiscretization(cfl=0.5)
     weno = WENO(; order=5, time_discretization)
