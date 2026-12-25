@@ -202,7 +202,7 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
                scalar_variance_transport_fields(grid, distribution.variance_transport)...)
     cloud = (aᶜ = CenterField(grid), qˡ = CenterField(grid), qˡ′² = CenterField(grid),
              vapor_excess_component_fields(grid, Val(read_components))...,
-             qᵗ₁ = CenterField(grid), qᵗ₂ = CenterField(grid),
+             condensate_flux_fraction_fields(grid, stratification)...,
              saturation_excess_fields(grid, stratification)...,
              vapor_excess_statistics_fields(grid, Val(read_statistics))...,
              applied_flux_conversion_fields(grid, energetics)...,
@@ -225,9 +225,18 @@ saturation_excess_fields(grid, stratification) =
     merge(NamedTuple(name => CenterField(grid) for name in (:s₁, :s₂, :σₛ₁, :σₛ₂)), (; aʷ = ZFaceField(grid)))
 saturation_excess_fields(grid, ::Union{Nothing, MeanLiquidStratification}) = NamedTuple()
 
-# The vapor excess over liquid of the components (μ, σ), which `supersaturation_statistics` reads, and the latent
-# correction unless its stratification says otherwise
+# The vapor excess over liquid of the components (μ, σ), which `supersaturation_statistics` reads, and a stratification
+# of the latent correction unless it says otherwise. The distribution forms the condensate flux fraction of the cells
+# from them as it evaluates the assumed PDF, so that `MeanLiquidStratification` reads that alone
 reads_vapor_excess_components(stratification) = true
+reads_vapor_excess_components(::Union{Nothing, MeanLiquidStratification}) = false
+
+# The condensate flux fraction of the cells, aʷᶜ, for `face_condensate_flux_fraction`, and the water of the components,
+# from which a stratification may form its own
+condensate_flux_fraction_fields(grid, ::Nothing) = NamedTuple()
+condensate_flux_fraction_fields(grid, ::MeanLiquidStratification) = (; aʷᶜ = CenterField(grid))
+condensate_flux_fraction_fields(grid, stratification) =
+    NamedTuple(name => CenterField(grid) for name in (reads_vapor_excess_components(stratification) ? (:aʷᶜ, :qᵗ₁, :qᵗ₂) : (:qᵗ₁, :qᵗ₂)))
 
 vapor_excess_component_fields(grid, ::Val{false}) = NamedTuple()
 vapor_excess_component_fields(grid, ::Val{true}) = NamedTuple(name => CenterField(grid) for name in (:μ₁, :μ₂, :σ₁, :σ₂))
@@ -602,8 +611,8 @@ end
         store!(cl, Val(:s₂), c.s₂, i, j, k)
         store!(cl, Val(:σₛ₁), c.σₛ₁, i, j, k)
         store!(cl, Val(:σₛ₂), c.σₛ₂, i, j, k)
-        cl.qᵗ₁[i, j, k] = c.qᵗ₁
-        cl.qᵗ₂[i, j, k] = c.qᵗ₂
+        store!(cl, Val(:qᵗ₁), c.qᵗ₁, i, j, k)
+        store!(cl, Val(:qᵗ₂), c.qᵗ₂, i, j, k)
     end
     return nothing
 end
@@ -819,9 +828,11 @@ end
 
 @inline function store_distribution_components!(components, i, j, k,
                                                 (a, μ₁, μ₂, σ₁, σ₂, μⁱ₁, μⁱ₂, σⁱ₁, σⁱ₂, r₁, r₂, s₁, s₂, σₛ₁, σₛ₂, qᵗ₁, qᵗ₂))
+    haskey(components, :aʷᶜ) &&
+        store!(components, Val(:aʷᶜ), component_condensate_flux_fraction(μ₁, μ₂, σ₁, σ₂, qᵗ₁, qᵗ₂), i, j, k)
     @inbounds begin
-        components.qᵗ₁[i, j, k] = qᵗ₁
-        components.qᵗ₂[i, j, k] = qᵗ₂
+        store!(components, Val(:qᵗ₁), qᵗ₁, i, j, k)
+        store!(components, Val(:qᵗ₂), qᵗ₂, i, j, k)
         store!(components, Val(:s₁), s₁, i, j, k)
         store!(components, Val(:s₂), s₂, i, j, k)
         store!(components, Val(:σₛ₁), σₛ₁, i, j, k)

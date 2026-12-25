@@ -850,14 +850,9 @@ end
     return η, ηⁱ, ηʷⁱ
 end
 
-@inline function center_condensate_flux_fraction(i, j, k, cl)
-    @inbounds begin
-        μ₁ = cl.μ₁[i, j, k]
-        μ₂ = cl.μ₂[i, j, k]
-        σ₁ = cl.σ₁[i, j, k]
-        σ₂ = cl.σ₂[i, j, k]
-        q = component_water_cap(cl.qᵗ₁[i, j, k], cl.qᵗ₂[i, j, k])
-    end
+# The condensate flux fraction of a cell, from the vapor excess (μ, σ) and the water of its components
+@inline function component_condensate_flux_fraction(μ₁, μ₂, σ₁, σ₂, qᵗ₁, qᵗ₂)
+    q = component_water_cap(qᵗ₁, qᵗ₂)
     return (saturated_share_of_segment(μ₁, μ₂, σ₁, q) + saturated_share_of_segment(μ₁, μ₂, σ₂, q)) / 2
 end
 
@@ -896,9 +891,9 @@ end
 
 @inline component_saturated_fraction(μ, σ) = erfc(-standard_score(μ, zero(μ), σ) / sqrt(2 * one(μ))) / 2
 
-# The condensate flux fraction aʷ of face k, the mean of those of the components of its two cells
+# The condensate flux fraction aʷ of face k, the mean of those of its two cells, which the distribution stores
 @inline face_condensate_flux_fraction(stratification, i, j, k, cl) =
-    (center_condensate_flux_fraction(i, j, k, cl) + center_condensate_flux_fraction(i, j, k-1, cl)) / 2
+    @inbounds (cl.aʷᶜ[i, j, k] + cl.aʷᶜ[i, j, k-1]) / 2
 
 @inline function face_eddy_time(i, j, k, grid, closure_ij, closure_fields, velocities, e)
     ℓ = @inbounds closure_fields.ℓᵐ[i, j, k]

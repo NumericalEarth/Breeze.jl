@@ -239,7 +239,11 @@ end
     read_by_P3 = (:a₁, :ωᵐ, :μⁱ₁, :σⁱ₁, :𝕏ⁱ₁, :qⁱ′sⁱ′, :qᵈ′², :cell_ωˡ, :cell_Dⁱ)
     @test all(statistic -> haskey(cloud, statistic) == (name === :P3), read_by_P3)
     @test all(statistic -> haskey(moments, statistic) == (name === :P3), (:unit_variance, :qⁱ′², :qⁱ′sⁱ′, :qᵈ′²))
-    @test !any(statistic -> haskey(cloud, statistic), (:s₁, :σₛ₁, :aʷ, :w′qˡ′, :w′θᵛ′))
+    @test !any(statistic -> haskey(cloud, statistic), (:s₁, :σₛ₁, :aʷ, :w′qˡ′, :w′θᵛ′, :qᵗ₁, :qᵗ₂))
+    # The latent correction reads the condensate flux fraction of the cells, which the distribution forms from its components
+    @test all(statistic -> haskey(cloud, statistic) == (name === :P3), (:μ₁, :μ₂, :σ₁, :σ₂))
+    aʷᶜ = column_values(cloud.aʷᶜ)
+    @test all(a -> 0 ≤ a ≤ 1, aʷᶜ) && maximum(aʷᶜ) > 0
 end
 
 # A component says which of the closure's own fields its closure does not read; a closure that does not say keeps them all

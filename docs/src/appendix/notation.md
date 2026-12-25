@@ -242,7 +242,7 @@ The following table also uses a few conventions that suffuse the source code and
 | ``a^{\uparrow}, a^{\downarrow}`` | `a↑`, `a↓` | | Weights of the updraft and downdraft components of the `DoubleGaussian` subgrid distribution, ``a↓ = 1 - a↑`` |
 | ``aᶜ`` | `aᶜ` | | Cloud fraction (cloudy volume fraction) of the subgrid distribution |
 | ``a⁺`` | `a⁺` | | Supersaturated fraction of the subgrid distribution |
-| ``aʷ`` | `aʷ` | | Flux-weighted saturated fraction: the share of the flux of the saturation excess carried by saturated air |
+| ``aʷ`` | `aʷ`, `aʷᶜ` | | Flux-weighted saturated fraction: the share of the flux of the saturation excess carried by saturated air, at faces and at cell centers |
 | ``N²ᵇ, N²ᶜ`` | `N²ᵇ`, `N²ᶜ` | | Stratification of a displacement without phase change: ``N²ᵇ = Σ b_χ ∂_z χ`` of the model's state, with the condensate ``qᶜ`` of the microphysics, and ``N²ᶜ = b_θ ∂_z θʷ + b_qᵛ ∂_z qʷ`` of the distributed water held all vapor, so that ``N²ᵇ - N²ᶜ = (b_qᶜ - b_qᵛ) ∂_z qᶜ`` |
 | ``q̄ˡ`` | `q̄ˡ` | | Mean liquid of the subgrid distribution; `MeanLiquidStratification` reads ``N² = N²ᵇ + (b_qˡ - b_qᵛ) ∂_z (q̄ˡ - qᶜ)`` |
 | ``Aᵗ, Aᶜ`` | `Aᵗ`, `Aᶜ` | `buoyancy_flux_coefficients` | Coefficients of the buoyancy flux of the assumed PDF, ``w′θᵛ′ = w′θˡⁱ′ + Aᵗ w′qᵗ′ + Aᶜ w′qᶜ′``, from the model's buoyancy (`A_q`, `A_c` in E3SM's `shoc.F90`) |
