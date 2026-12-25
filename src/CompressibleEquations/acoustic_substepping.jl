@@ -1706,6 +1706,8 @@ end
     end
 end
 
+BreezeUtils.clamps_levels(::typeof(_store_predictor_inputs!)) = true
+
 # The horizontal force that a stress works against over the stage: the slow tendency, the vertical
 # advection it withholds, and the frozen pressure gradient of the stage entry, which the loop applies
 # too. Without the last, a drag that balances the pressure gradient would be predicted to spin the
@@ -1992,6 +1994,8 @@ end
     end
 end
 
+BreezeUtils.clamps_levels(::typeof(_explicit_horizontal_step!)) = true
+
 # The same step preceded by the `ThermalDivergenceDamping` correction of the substep before,
 #
 #   (ρu)′^{τ+Δτ} = [(ρu)′^τ − γˣ ∂x D / θᴸ] + Δτ (Gⁿρu − qᵈ [∂x pᴸ + ∂x(Cᴸ (ρθ)′)]),   D = (ρθ)′ − (ρθ)′ˢ⁻,
@@ -2025,6 +2029,8 @@ end
         ρv′[i, j, k] = ρv′ᵈ + Δτᵐ * (Gⁿρv[i, j, k] - qᵈʸ * ∂y_p)
     end
 end
+
+BreezeUtils.clamps_levels(::typeof(_damped_explicit_horizontal_step!)) = true
 
 # Step A of a substep, with the damping of the substep before fused in
 # (`fused_divergence_damping`). The momentum is advanced over Δτᵐ, the damping is that of a substep Δτ.
@@ -2460,6 +2466,8 @@ end
     end
 end
 
+BreezeUtils.clamps_levels(::typeof(_build_vertical_rhs!)) = true
+
 # θᴸ · (ρu)′ at an x-face. Used in the area-weighted horizontal
 # divergence of the perturbation θ-flux.
 @inline θFˣ(i, j, k, grid, θᴸ, ρu′) = @inbounds Axᶠᶜᶜ(i, j, k, grid) * ℑxᶠᵃᵃ(i, j, k, grid, θᴸ) * ρu′[i, j, k]
@@ -2705,6 +2713,8 @@ end
     end
 end
 
+BreezeUtils.clamps_levels(::typeof(_thermal_divergence_damping!)) = true
+
 # The corrections γˣ ∂x D / θᴸ and γʸ ∂y D / θᴸ that the damping subtracts from (ρu)′ and (ρv)′.
 @inline function x_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, x_damping_scale)
     ∂x_div = x_damping_gradient(i, j, k, grid, dρθ′, ρθ′, ρθ′ˢ⁻)
@@ -2761,6 +2771,8 @@ end
         ρv′[i, j, k] += α * Δyᶜᶠᶜ(i, j, k, grid)^2 * y_damping_gradient(i, j, k, grid, δ) / ℑyᵃᶠᵃ(i, j, k, grid, θᴸ)
     end
 end
+
+BreezeUtils.clamps_levels(::typeof(_apply_direct_divergence_damping!)) = true
 
 #####
 ##### Section 10 — Time-averaged velocity for non-acoustic scalar transport

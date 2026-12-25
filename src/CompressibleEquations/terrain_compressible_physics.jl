@@ -37,7 +37,7 @@ using Oceananigans.Grids: halo_size, inflate_halo_size
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
                                               SlopeInsideInterpolation,
                                               TerrainFollowingGrid, ∂z∂x, ∂z∂y,
-                                              interior_ℑzᵃᵃᶜ, clamp_level
+                                              interior_ℑzᵃᵃᶜ
 using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!, vertical_distance_to_face,
                              newton_hydrostatic_pressure, moist_reference_constants,
                              moist_hydrostatic_pressure, VaporEquivalentExponent
@@ -604,6 +604,8 @@ end
     @inbounds Dʷ[i, j, k] = ifelse(k == 1, slope_projection(i, j, 1, grid, Dᵘ, Dᵛ), Lρw)
 end
 
+BreezeUtils.clamps_levels(::typeof(_vertical_stress_source!)) = true
+
 @kernel function _project_vertical_stress!(Dʷ, grid, Dᵘ, Dᵛ)
     i, j, k = @index(Global, NTuple)
     @inbounds Dʷ[i, j, k] = (Dʷ[i, j, k] - slope_projection(i, j, k, grid, Dᵘ, Dᵛ)) * (k > 1)
@@ -668,6 +670,9 @@ end
     i, j, k = @index(Global, NTuple)
     @inbounds ∂y_p[i, j, k] = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
 end
+
+BreezeUtils.clamps_levels(::typeof(_compute_stage_x_pressure_gradient!)) = true
+BreezeUtils.clamps_levels(::typeof(_compute_stage_y_pressure_gradient!)) = true
 
 @kernel function _assemble_terrain_slow_vertical_momentum_tendency!(Gˢρw̃,
                                                                     Gⁿρu, Gⁿρv, Gⁿρw, D̃ʷ,

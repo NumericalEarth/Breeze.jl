@@ -426,8 +426,8 @@ withheld_vertical_advection(scheme::AIVA, w, ρ, ϕ) = (; scheme, w, ρ, ϕ)
 # second is bounded by the inflow neighbors where the inflow replaces more than the cell's mass over Δt.
 @inline function withheld_advection_increment(i, j, k, grid, ℓx, ℓy, ℓz, Δt, withheld)
     (; scheme, w, ρ, ϕ) = withheld
-    k⁺ = min(k + 1, last_level(grid, ℓz))
-    k⁻ = max(k - 1, 1)
+    k⁺ = clamp_level(k + 1, 1, last_level(grid, ℓz), grid)
+    k⁻ = clamp_level(k - 1, 1, last_level(grid, ℓz), grid)
 
     d  = density_weighted_advection_diagonal(i, j, k, grid, scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
     du = density_weighted_advection_upper_diagonal(i, j, k,  grid, scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
@@ -476,9 +476,9 @@ end
     staggered_density(i, j, k, grid, ℓx, ℓy, Center(), ρ), staggered_density(i, j, k-1, grid, ℓx, ℓy, Center(), ρ)
 
 # The predicted value above. The vertical momentum vanishes at the lid.
-@inline value_above(i, j, k, grid, state, ::Center) = predicted_specific_value(i, j, min(k+1, grid.Nz), grid, state)
+@inline value_above(i, j, k, grid, state, ::Center) = predicted_specific_value(i, j, clamp_level(k+1, 1, grid.Nz, grid), grid, state)
 @inline function value_above(i, j, k, grid, state, ::Face)
-    ψ⁺ = predicted_specific_value(i, j, min(k+1, grid.Nz), grid, state)
+    ψ⁺ = predicted_specific_value(i, j, clamp_level(k+1, 1, grid.Nz, grid), grid, state)
     return ifelse(k == grid.Nz, zero(ψ⁺), ψ⁺)
 end
 
@@ -486,7 +486,7 @@ end
 @inline function predicted_closure_tendency(i, j, k, grid, state, closure, K, id, clock, fields)
     ψ = predicted_specific_value(i, j, k, grid, state)
     ψ⁺ = value_above(i, j, k, grid, state, state.loc[3])
-    ψ⁻ = predicted_specific_value(i, j, max(k-1, 1), grid, state)
+    ψ⁻ = predicted_specific_value(i, j, clamp_level(k-1, 1, grid.Nz, grid), grid, state)
     return closure_tendency(i, j, k, grid, ψ⁻, ψ, ψ⁺, state, closure, K, id, clock, fields), ψ
 end
 
@@ -508,9 +508,11 @@ end
     @inbounds ψ★[i, j, k] = predicted_specific_value(i, j, k, grid, state)
 end
 
+BreezeUtils.clamps_levels(::typeof(_store_predicted_values!)) = true
+
 @kernel function _column_tendency_source!(D, ψ★, grid, state, closure, K, id, clock, fields, flux, boundary)
     i, j, k = @index(Global, NTuple)
-    @inbounds ψ⁻, ψ, ψ⁺ = ψ★[i, j, max(k-1, 1)], ψ★[i, j, k], ψ★[i, j, min(k+1, grid.Nz)]
+    @inbounds ψ⁻, ψ, ψ⁺ = ψ★[i, j, clamp_level(k-1, 1, grid.Nz, grid)], ψ★[i, j, k], ψ★[i, j, clamp_level(k+1, 1, grid.Nz, grid)]
     Lϕ = closure_tendency(i, j, k, grid, ψ⁻, ψ, ψ⁺, state, closure, K, id, clock, fields)
     bottom = predicted_wall_tendency(i, j, k, 1,       ψ, flux.bottom_explicit, flux.bottom_damping)
     top    = predicted_wall_tendency(i, j, k, grid.Nz, ψ, flux.top_explicit,    flux.top_damping)
@@ -518,6 +520,8 @@ end
     ρ = staggered_density(i, j, k, grid, state.loc..., state.ρ)
     @inbounds D[i, j, k] = Lϕ - d * ρ * ψ + bottom + top
 end
+
+BreezeUtils.clamps_levels(::typeof(_column_tendency_source!)) = true
 
 # The deferred damping rate `Γ` of one side (see `flux_split_tendency`) acts on the specific value of
 # its boundary cell `k_boundary`, so it enters that row divided by the live staggered density.
@@ -606,8 +610,8 @@ end
     scheme = vertical_scheme(advection)
     td = time_discretization(scheme)
     wⁱ = implicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, scheme, td, w)
-    k⁻ = max(k - 1, 1)
-    k⁺ = min(k, grid.Nz)
+    k⁻ = clamp_level(k - 1, 1, grid.Nz, grid)
+    k⁺ = clamp_level(k, 1, grid.Nz, grid)
     @inbounds q⁻ = ρq[i, j, k⁻] / densityᶜᶜᶜ(i, j, k⁻, grid, ρ)
     @inbounds q⁺ = ρq[i, j, k⁺] / densityᶜᶜᶜ(i, j, k⁺, grid, ρ)
     upward   = max(wⁱ, 0) * q⁻ * (k > 1)
@@ -701,3 +705,5 @@ content_temperature(formulation, temperature_field) = temperature_field
                                               specific_prognostic_moisture, temperature)
     @inbounds φ[i, j, k] += Δt * tendency
 end
+
+BreezeUtils.clamps_levels(::typeof(_implicit_sedimentation_step!)) = true

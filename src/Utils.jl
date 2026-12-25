@@ -9,6 +9,8 @@ module Utils
 export sum_properties,
        safe_divide,
        hypotenuse,
+       clamp_level,
+       clamps_levels,
        chebyshev_gauss_nodes_weights,
        transform_to_diameter,
        jacobian_diameter_transform,
@@ -297,5 +299,25 @@ macro regional(T)
         @inline Oceananigans.Utils._getregion(x::$T, r) = $T($(inner_args...))
     end
 end
+
+#####
+##### Vertical indices clamped at the boundary levels
+#####
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the vertical index `clamp(k, lo, hi)`. Kernels that use it are declared with [`clamps_levels`](@ref): a compiled
+launch then covers the levels between the boundaries apart from the others, over a grid for which this returns `k` itself.
+"""
+@inline clamp_level(k, lo, hi, grid) = clamp(k, lo, hi)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return whether `kernel!` reads vertical indices from [`clamp_level`](@ref), so that its compiled launches are split by
+level (see `BreezeReactantExt`). A kernel that does and is not declared is correct, but slow when compiled.
+"""
+clamps_levels(kernel!) = false
 
 end # module Utils

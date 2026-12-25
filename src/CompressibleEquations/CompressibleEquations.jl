@@ -84,7 +84,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_
                                copy_parent!, div_ρUc, vertical_boundary_flux_storage
 using Breeze.PotentialTemperatureFormulations: PotentialTemperatureFormulations, LiquidIcePotentialTemperatureFormulation
 using Breeze.Solvers: NewtonSolver
-using Breeze.Utils: safe_divide
+using Breeze.Utils: Utils as BreezeUtils, clamp_level, safe_divide
 using Breeze.RoundingTreatments: RoundToNearest, offset_rounding_key, rounded_add, rounding_key, rounding_error
 using Breeze.Thermodynamics: absolute_zero_latent_heat, mixture_heat_capacity, mixture_gas_constant, dry_air_gas_constant, MoistureMassFractions,
                              vapor_equivalent_heat_capacity, condensate_latent_energy, exner_exponent,

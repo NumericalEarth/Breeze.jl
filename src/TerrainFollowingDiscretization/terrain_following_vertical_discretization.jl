@@ -19,7 +19,7 @@ using Oceananigans.Grids: AbstractVerticalCoordinate, AbstractUnderlyingGrid
 using Breeze.Thermodynamics: Thermodynamics
 
 """
-The levels a kernel over the grid covers, for vertical indices that the boundary levels clamp (see [`clamp_level`](@ref)).
+The levels a kernel over the grid covers, for vertical indices that the boundary levels clamp (see [`clamp_level`](@ref Breeze.Utils.clamp_level)).
 `ClampedLevels`, the default: any level, so such an index is clamped. `InteriorLevels`: only levels where every such index
 is in range, so it is used as it is; [`interior_levels`](@ref) marks a grid so for one launch.
 """
@@ -147,10 +147,10 @@ const TerrainFollowingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Ocean
 #####
 ##### Several operators read level `clamp(k, lo, hi)`: the lowest and highest cells take a neighbour's value instead of
 ##### reading a halo. A clamped index is not the loop index plus a constant, and an array compiler (Reactant) then reads
-##### through an index array as large as the field instead of a slice. A compiled launch is therefore split
-##### (`BreezeReactantExt`): each level near the boundaries is launched alone, where the index is a constant and the clamp
-##### folds, and the levels between are launched over a grid marked with `InteriorLevels`, on which `clamp_level` is the
-##### identity. Eager launches are not split and always clamp.
+##### through an index array as large as the field instead of a slice. A compiled launch of a kernel declared with
+##### `clamps_levels` is therefore split (`BreezeReactantExt`): each level near the boundaries is launched alone, where the
+##### index is a constant and the clamp folds, and the levels between are launched over a grid marked with
+##### `InteriorLevels`, on which `clamp_level` is the identity. Eager launches are not split and always clamp.
 #####
 
 const ClampedLevelsGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Oceananigans.Grids.Bounded,
@@ -158,17 +158,11 @@ const ClampedLevelsGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Oceanani
 const InteriorLevelsGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Oceananigans.Grids.Bounded,
                                                   <:TFVD{<:Any, <:Any, <:Any, <:Any, <:Any, InteriorLevels}}
 
-"""
-    clamp_level(k, lo, hi, grid)
-
-Return `clamp(k, lo, hi)`, or `k` itself on a grid marked by [`interior_levels`](@ref), whose launches cover only
-levels for which `lo ≤ k ≤ hi` holds at every call.
-"""
-@inline clamp_level(k, lo, hi, grid) = clamp(k, lo, hi)
-@inline clamp_level(k, lo, hi, ::InteriorLevelsGrid) = k
+# Holds where `lo ≤ k ≤ hi`, which `interior_levels` promises of every call
+@inline BreezeUtils.clamp_level(k, lo, hi, ::InteriorLevelsGrid) = k
 
 """
-    interior_levels(grid)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `grid` marked with `InteriorLevels`, sharing all its arrays, for a launch over levels that are at least
 `interior_level_margin` levels away from the first and last interior level.

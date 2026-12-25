@@ -36,7 +36,7 @@ export TerrainMetrics,
        materialize_terrain!, materialize_terrain_with_halos!, build_terrain_metrics, ∂z∂x, ∂z∂y, TerrainFollowingGrid
 
 using Adapt: Adapt, adapt
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+using Breeze.Utils: Utils as BreezeUtils, TYPEDSIGNATURES_WITH_DEFAULTS, clamp_level
 using DocStringExtensions: TYPEDEF
 using KernelAbstractions: @kernel, @index
 using Oceananigans: Oceananigans, Center, Face, Field, set!
