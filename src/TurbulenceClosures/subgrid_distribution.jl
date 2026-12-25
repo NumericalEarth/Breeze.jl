@@ -542,37 +542,30 @@ end
     return nothing
 end
 
-# The third moment and the assumed PDF of a column, from the moments it holds
-@inline function subgrid_distribution_pdf_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p,
-                                                  thermodynamics, statistics = Val(true))
+# The assumed PDF of a cell, from the moments and the third moment of its faces
+@inline function subgrid_distribution_pdf_cell!(m, cl, i, j, k, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p,
+                                                thermodynamics, statistics)
     w = velocities.w
-    Nz = size(grid, 3)
-    FT = grid_float_type(grid)
     ccc = (Center(), Center(), Center())
     ccf = (Center(), Center(), Face())
-    g = thermodynamics.constants.gravitational_acceleration
 
     @inbounds begin
-        third_moment_profile!(m, cl, i, j, grid, d, closure, closure_fields, g, θ, e)
-
         interface_moments(k) = @inbounds (m.θˡⁱ′²[i, j, k], m.w′θˡⁱ′[i, j, k], m.θˡⁱ′qᵗ′[i, j, k], m.w′qᵗ′[i, j, k], m.qᵗ′²[i, j, k])
-        for k in 1:Nz
-            zᶜ = znode(i, j, k, grid, ccc...)
-            zˡ = znode(i, j, k, grid, ccf...)
-            zᵘ = znode(i, j, k+1, grid, ccf...)
-            wᶜ = (w[i, j, k] + w[i, j, k+1]) / 2
-            θᵏ = θ[i, j, k]
-            w′²ᶜ = cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e)
-            w′³ᶜ = limit_third_moment(d.skewness, w′²ᶜ, linearly_interpolate(zᵘ, zˡ, m.w′³[i, j, k+1], m.w′³[i, j, k], zᶜ))
-            store!(cl, Val(:w′³), w′³ᶜ, i, j, k)
-            mˡ = interface_moments(k)
-            mᵘ = interface_moments(k+1)
-            mᶜ = map((yᵘ, yˡ) -> linearly_interpolate(zᵘ, zˡ, yᵘ, yˡ, zᶜ), mᵘ, mˡ)
-            mᶜ = (w′³ᶜ, mᶜ...)
-            thermodynamicsᵏ = level_thermodynamics(thermodynamics, i, j, k)
-            store_assumed_pdf!(statistics, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
-                               p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ)
-        end
+        zᶜ = znode(i, j, k, grid, ccc...)
+        zˡ = znode(i, j, k, grid, ccf...)
+        zᵘ = znode(i, j, k+1, grid, ccf...)
+        wᶜ = (w[i, j, k] + w[i, j, k+1]) / 2
+        θᵏ = θ[i, j, k]
+        w′²ᶜ = cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e)
+        w′³ᶜ = limit_third_moment(d.skewness, w′²ᶜ, linearly_interpolate(zᵘ, zˡ, m.w′³[i, j, k+1], m.w′³[i, j, k], zᶜ))
+        store!(cl, Val(:w′³), w′³ᶜ, i, j, k)
+        mˡ = interface_moments(k)
+        mᵘ = interface_moments(k+1)
+        mᶜ = map((yᵘ, yˡ) -> linearly_interpolate(zᵘ, zˡ, yᵘ, yˡ, zᶜ), mᵘ, mˡ)
+        mᶜ = (w′³ᶜ, mᶜ...)
+        thermodynamicsᵏ = level_thermodynamics(thermodynamics, i, j, k)
+        store_assumed_pdf!(statistics, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
+                           p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ)
     end
 
     return nothing
@@ -618,7 +611,9 @@ end
 @inline distribution_moments_column!(::Val{false}, args...) = nothing
 @inline distribution_moments_column!(::Val{true}, args...) = subgrid_distribution_moments_column!(args...)
 
-@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, velocities, s, moments, statistics)
+# The moments of a column and its third moment, whose hooks sweep the column (`transport_scalar_variances!`,
+# `third_moment_profile!`)
+@kernel function _compute_subgrid_moments!(closure_fields, grid, closure, e, velocities, s, moments)
     i, j = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     d = closure_ij.subgrid_distribution
@@ -626,8 +621,18 @@ end
     water = distributed_water(s, grid)
     distribution_moments_column!(moments, fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields, water.θ,
                                  water.qᵗ, e, velocities, water.thermodynamics)
-    subgrid_distribution_pdf_column!(fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields, water.θ, water.qᵗ,
-                                     e, velocities, s.p, water.thermodynamics, statistics)
+    third_moment_profile!(fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields,
+                          water.thermodynamics.constants.gravitational_acceleration, water.θ, e)
+end
+
+# The assumed PDF is local, and most of the work: a kernel over the cells spreads the levels of a column over threads
+@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, velocities, s, statistics)
+    i, j, k = @index(Global, NTuple)
+    closure_ij = getclosure(i, j, closure)
+    fields = closure_fields.subgrid_cloud
+    water = distributed_water(s, grid)
+    subgrid_distribution_pdf_cell!(fields.moments, fields.cloud, i, j, k, grid, closure_ij.subgrid_distribution, closure_ij,
+                                   closure_fields, water.θ, water.qᵗ, e, velocities, s.p, water.thermodynamics, statistics)
 end
 
 """
@@ -647,8 +652,11 @@ function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_field
                                        parameters, moments = true, statistics = true)
     grid = model.grid
     e = SpecificValue(model.tracers[TKE_NAME], nothing) # within `update_state!` the tracer holds its specific value
-    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities,
-            applied_flux_state(model), Val(moments), Val(statistics))
+    s = applied_flux_state(model)
+    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_subgrid_moments!, closure_fields, grid, closure, e,
+            model.velocities, s, Val(moments))
+    launch!(grid.architecture, grid, parameters, _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities, s,
+            Val(statistics))
     statistics && compute_outside_condensate_moments!(fields, closure_fields, model, parameters)
     return nothing
 end
