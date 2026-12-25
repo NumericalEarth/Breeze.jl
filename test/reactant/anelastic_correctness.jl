@@ -2,9 +2,9 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 
 #####
 ##### Reactant correctness — anelastic AtmosphereModel parity over a compiled
-##### `run!`. Construction solves for the anelastic pressure eagerly
-##### (`enforce_mass_conservation!`), which exercises Reactant's FFT plans on
-##### concrete arrays; the compiled `set!` and `run!` exercise them on traced arrays.
+##### `run!`. Construction builds Reactant FFT plans on concrete arrays; the
+##### compiled `set!` (which projects onto the anelastic constraint with
+##### `enforce_mass_conservation!`) and `run!` exercise them on traced arrays.
 #####
 
 using Breeze

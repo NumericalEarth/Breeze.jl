@@ -1059,6 +1059,8 @@ end
     set!(stepped_model; θ=θᵢ, u=uᵢ, v=0, w=0)
     @test stepped_model.clock.iteration == 3
 
+    # The two clocks differ (time = 3Δt vs 0), so bitwise equality below relies on
+    # the model having no time-dependent forcing or boundary conditions.
     fresh_model = AtmosphereModel(grid)
     set!(fresh_model; θ=θᵢ, u=uᵢ, v=0, w=0)
 
