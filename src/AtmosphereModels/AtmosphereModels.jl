@@ -51,10 +51,12 @@ export
     # Subgrid supersaturation statistics and the phase relaxation rate
     AbstractSupersaturationStatistics,
     PrescribedStatistics,
-    PrescribedPlumeStatistics,
+    PrescribedMixtureStatistics,
     supersaturation_statistics,
     supersaturation_statistics_model_fields,
+    standard_score,
     phase_relaxation_rate,
+    phase_relaxation_rates,
     instantaneous_phase_relaxation,
 
     # Microphysics interface
@@ -167,7 +169,7 @@ export
     # Radiation schedules that the architecture can evaluate
     validate_schedule
 
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, foreach_name, name_position, unval
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, hypotenuse, foreach_name, name_position, unval
 
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS
 using Adapt: Adapt, adapt

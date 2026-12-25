@@ -13,7 +13,7 @@
 #    [Shen et al. (2022)](@cite Shen2022), a stratocumulus deck off California and a trade-cumulus
 #    column over the open Pacific, driven in single-column mode by the forcing the LES saw and
 #    compared with the LES in detail.
-# 3. The whole CNRM-CM6-1 slice of that library — 21 sites along the Pacific transect, four months —
+# 3. The July members of the CNRM-CM6-1 slice of that library — 21 sites along the Pacific transect —
 #    as an ensemble of single columns, summarized by the error of each member against its LES.
 #
 # The example demonstrates
@@ -590,69 +590,63 @@ fig
 
 # ## The ensemble
 #
-# Every member of the `amip` climate — 21 sites and four months, 83 columns — is run with the four
-# configurations, and each is scored by the root-mean-square error of its time-mean ``θˡ`` and
-# ``qᵗ`` below 3 km against its LES. The sites are laid out as in Shen et al. (2022): 2–4 lie off
-# Peru, 11–15 in the deep tropics near the ITCZ, 17–18 under the California stratocumulus, and
-# 19–23 across the northeast Pacific trades. Site 16 is not in the library and site 15 has no
-# January member.
+# Every site of the `amip` climate in July — 21 columns — is run with the four configurations, and
+# each is scored by the root-mean-square error of its time-mean ``θˡ`` and ``qᵗ`` below 3 km against
+# its LES. (The library has four months; one keeps the documentation build short.) The sites are laid
+# out as in Shen et al. (2022): 2–4 lie off Peru, 11–15 in the deep tropics near the ITCZ, 17–18 under
+# the California stratocumulus, and 19–23 across the northeast Pacific trades. Site 16 is not in the
+# library.
 
 sites = [2:15; 17:23]
-months = ["01", "04", "07", "10"]
+month = "07"
+configuration_names = keys(configurations)
 
-errors = Dict(name => (θˡ = fill(NaN, length(sites), length(months)),
-                       qᵗ = fill(NaN, length(sites), length(months))) for name in keys(configurations))
+errors = (θˡ = fill(NaN, length(sites), length(configuration_names)), qᵗ = fill(NaN, length(sites), length(configuration_names)))
 
-for (i, site) in enumerate(sites), (j, month) in enumerate(months)
+for (i, site) in enumerate(sites)
     path = member(site, month)
     isfile(path) || continue
     les = les_means(path)
-    for (name, closure) in pairs(configurations)
+    for (j, closure) in enumerate(configurations)
         simulation, averages = les_driven_column(path; closure)
         run!(simulation)
         means = time_means(averages)
         z = znodes(simulation.model.grid, Center())
-        errors[name].θˡ[i, j] = rmse(means.θˡ, les.θˡ, z)
-        errors[name].qᵗ[i, j] = 1e3 * rmse(means.qᵗ, les.qᵗ, z)
+        errors.θˡ[i, j] = rmse(means.θˡ, les.θˡ, z)
+        errors.qᵗ[i, j] = 1e3 * rmse(means.qᵗ, les.qᵗ, z)
     end
 end
 
-# The heatmaps put the sites along the transect on the horizontal axis and the months on the
-# vertical, one panel per configuration, with a common color scale for each variable so that the
-# panels can be read against each other.
+# The heatmaps put the sites along the transect on the horizontal axis and the configurations on the
+# vertical, with one color scale for each variable so that the configurations can be read against
+# each other.
 
-function error_heatmaps(variable, label)
-    fig = Figure(size = (1300, 620))
-    layout = (NN09 = (1, 1), Rational = (1, 2), NN09_moist = (2, 1), Rational_moist = (2, 2))
-    colorrange = (0, maximum(filter(isfinite, vcat((vec(errors[name][variable]) for name in keys(configurations))...))))
-    month_names = ["January", "April", "July", "October"]
-    for (name, (row, col)) in pairs(layout)
-        ax = Axis(fig[row, col]; title = configuration_labels[name],
-                  xticks = (1:length(sites), string.(sites)), yticks = (1:length(months), month_names),
-                  xlabel = row == 2 ? "cfSite" : "")
-        heatmap!(ax, 1:length(sites), 1:length(months), errors[name][variable]; colormap = :viridis, colorrange)
-        row == 2 || hidexdecorations!(ax, grid = false)
-        col == 1 || hideydecorations!(ax, grid = false)
-    end
-    Colorbar(fig[:, 3]; colormap = :viridis, colorrange, label)
+function error_heatmap(variable, label)
+    fig = Figure(size = (1300, 360))
+    colorrange = (0, maximum(filter(isfinite, errors[variable])))
+    ax = Axis(fig[1, 1]; xlabel = "cfSite", title = "July",
+              xticks = (1:length(sites), string.(sites)),
+              yticks = (1:length(configuration_names), [configuration_labels[name] for name in configuration_names]))
+    heatmap!(ax, 1:length(sites), 1:length(configuration_names), errors[variable]; colormap = :viridis, colorrange)
+    Colorbar(fig[1, 2]; colormap = :viridis, colorrange, label)
     return fig
 end
 
-fig = error_heatmaps(:θˡ, "RMSE of θˡ below 3 km (K)")
+fig = error_heatmap(:θˡ, "RMSE of θˡ below 3 km (K)")
 save("single_column_tke_ensemble_theta.png", fig) #src
 fig
 
 # And the same for total water:
 
-fig = error_heatmaps(:qᵗ, "RMSE of qᵗ below 3 km (g kg⁻¹)")
+fig = error_heatmap(:qᵗ, "RMSE of qᵗ below 3 km (g kg⁻¹)")
 save("single_column_tke_ensemble_moisture.png", fig) #src
 fig
 
 # The ensemble plots compare how static stability and stability functions affect each regime.
 # The median errors summarize the four configurations:
 
-for (name, closure) in pairs(configurations)
-    θ_error = median(filter(isfinite, errors[name].θˡ))
-    q_error = median(filter(isfinite, errors[name].qᵗ))
+for (j, name) in enumerate(configuration_names)
+    θ_error = median(filter(isfinite, errors.θˡ[:, j]))
+    q_error = median(filter(isfinite, errors.qᵗ[:, j]))
     println(rpad(configuration_labels[name], 28), " median RMSE: θˡ ", round(θ_error, digits = 2), " K,  qᵗ ", round(q_error, digits = 2), " g kg⁻¹")
 end

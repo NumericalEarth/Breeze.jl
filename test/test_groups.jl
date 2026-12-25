@@ -20,6 +20,8 @@ const TEST_GROUPS = Dict(
         "balance_adiabatically",
         "bulk_flux_gustiness",
         "bulk_microphysics_positivity",
+        "closure_implicit_coefficients",
+        "closure_kernel_arguments",
         "cloud_microphysics_1M",
         "cloud_microphysics_1M_anelastic_saturation",
         "cloud_microphysics_2M",
@@ -53,6 +55,8 @@ const TEST_GROUPS = Dict(
         "terrain_following_latlon",
         "terrain_following_reference_state",
         "terrain_following_split_explicit",
+        "tke_closure_compressible_stratification",
+        "tke_closure_configurations",
         "turbulence_closures",
         "utils",
         "vertical_diffusion",
@@ -82,7 +86,10 @@ const TEST_GROUPS = Dict(
         "p3_lookup_table_reader",
         "p3_number_relaxation_conditioning",
         "p3_reference_trace_regressions",
+        "p3_subgrid_microphysics",
         "parcel_dynamics",
+        "per_column_coefficients",
+        "per_column_p3_coefficients",
         "polynomial_bulk_coefficients",
         "post_loop_scalar_tendencies",
         "predicted_particle_properties_empirical_parameters",
@@ -96,6 +103,7 @@ const TEST_GROUPS = Dict(
         "reactant/advection_diffusion_ad",
         "reactant/centered_compilation",
         "reactant/correctness",
+        "reactant/kernel_math_functions",
         "reactant/kessler_sedimentation_substeps",
         "reactant/lat_lon_compilation",
         "reactant/moisture_initialization",
@@ -103,6 +111,7 @@ const TEST_GROUPS = Dict(
         "reactant/radiation_schedule",
         "reactant/split_explicit_traced_time_step",
         "reactant/surface_flux_time_series",
+        "reactant/tke_closure_gradient",
         "reactant/unit",
         "reactant/weno5",
         "rrtmgp_radiative_transfer",
@@ -119,6 +128,7 @@ const TEST_GROUPS = Dict(
         "tke_closure",
         "tke_physics",
         "unit_tests",
+        "tke_energy_budget",
         "wall_fluxes",
     ],
     "distributed" => [
@@ -127,7 +137,7 @@ const TEST_GROUPS = Dict(
 )
 
 # The files that are not tests: the setup of other tests, and the MPI scripts launched by `distributed/`.
-const NOT_TEST_FILES = ("setup", "reactant/advection_compilation_setup", "reactant/microphysics_compilation_setup")
+const NOT_TEST_FILES = ("setup", "per_column_setup", "reactant/advection_compilation_setup", "reactant/microphysics_compilation_setup")
 is_test_file(name) = !(name in NOT_TEST_FILES) && !startswith(name, "mpi/")
 
 # The names of the test files under `dir`, as `ParallelTestRunner.find_tests` names them.

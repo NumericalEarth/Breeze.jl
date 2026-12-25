@@ -68,7 +68,7 @@ momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondit
                          ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
 
 # The closures, and, last, the constructor error, which steps nothing
-const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(), :halo_too_small)
+const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(; subgrid_distribution=nothing), :halo_too_small)
 
 # The case without a closure also carries the bottom momentum fluxes.
 seam_boundary_conditions(closure) = isnothing(closure) ? momentum_flux_bcs() : NamedTuple()
