@@ -188,7 +188,7 @@ table) is carried by the gas optics model.
 - `store_layer_coefficients`: With `g_point_batch`, compute the optics and the layer coefficients of a group for all
   columns, g points and layers in one launch, and sweep the columns afterwards (default: `false`, the optics are
   evaluated inside the sweeps). The sweeps then carry only the recurrences over the layers, and the longwave response
-  reuses the stored coefficients.
+  reuses the stored coefficients. Forward only: derivatives through the stored coefficients are not verified yet.
 - `workspace`: The `atmospheric_state` of another ecCKD radiation model, whose per-column storage and solver scratch
   this model then shares instead of allocating its own (default: `nothing`). For models that are solved one after
   another and agree in size, batches, optics and overlying atmosphere, such as those of the regions of a grid.
