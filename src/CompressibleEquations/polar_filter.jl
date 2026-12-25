@@ -44,7 +44,7 @@ PolarFilter(; latitude = 60) = PolarFilter(latitude)
 
 # A `PolarFilter` on a grid. The `rows` rows of cells next to each pole are packed, south then north, into
 # `buffer`, of size (Nx, 2rows, Nz). `y` faces take the faces on the equatorward side of the same cells.
-struct MaterializedPolarFilter{L, FT, C, S, W, B, P, F, I}
+struct MaterializedPolarFilter{L, FT, C, S, W, B, K, P, F, I}
     latitude :: L
     minimum_zonal_spacing :: FT
     rows :: Int
@@ -52,6 +52,7 @@ struct MaterializedPolarFilter{L, FT, C, S, W, B, P, F, I}
     slow_tendency_factors :: S       # sₘ² / Nx at cell centers and at y faces
     cluster_widths :: W              # cells per cluster of the scalar averages
     buffer :: B
+    clusters :: K                    # means over the cluster that starts at each cell
     spectrum :: P
     forward_transform :: F
     backward_transform :: I
@@ -101,6 +102,7 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
     cluster_widths = on_architecture(arch, zonal_cluster_widths(Nx, center_latitudes, φ₀))
 
     buffer = on_architecture(arch, zeros(FT, Nx, 2rows, Nz))
+    clusters = (mean = similar(buffer), height = similar(buffer), center = similar(buffer), gradient = similar(buffer))
     spectrum = on_architecture(arch, zeros(Complex{FT}, length(modes), 2rows, Nz))
     forward_transform = FFTW.plan_rfft(buffer, 1)
     backward_transform = FFTW.plan_brfft(spectrum, Nx, 1)
@@ -108,7 +110,7 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
     minimum_zonal_spacing = convert(FT, grid.radius * cosd(φ₀) * 2π / Nx)
 
     return MaterializedPolarFilter(φ₀, minimum_zonal_spacing, rows, force_correction_factors, slow_tendency_factors, cluster_widths,
-                                   buffer, spectrum, forward_transform, backward_transform)
+                                   buffer, clusters, spectrum, forward_transform, backward_transform)
 end
 
 # The horizontal spacing that limits the acoustic substep
@@ -282,6 +284,7 @@ end
 #   cᵢ ← c̄ + s (i - ī),   c̄ = Σⱼ Vⱼ ρcⱼ / Σⱼ Vⱼ ρⱼ,
 #
 # with ī the center of mass and s a limited slope between clusters, which keeps the content of the cluster and a uniform c.
+# This is averaged over the clusters that start at every cell, which has no fixed cluster edges.
 # A cluster spans at least half the zonal spacing at the filter's latitude: the time step of the sound waves
 # there, 2.4 a cos(φ₀) Δλ / c, leaves that a Courant number of one for a wind of about 70 m/s.
 const cluster_spacing_fraction = 1/2
@@ -307,8 +310,10 @@ function average_polar_scalars!(filter::MaterializedPolarFilter, model)
     for name in keys(fields)
         name in unfiltered && continue
         launch!(arch, grid, parameters, _pack_specific_value!, filter.buffer, filter.rows, grid.Ny, fields[name], ρ)
-        launch!(arch, grid, parameters, _average_zonal_clusters!, fields[name], grid,
+        launch!(arch, grid, parameters, _compute_cluster_means!, filter.clusters, grid,
                 filter.cluster_widths, filter.rows, ρ, filter.buffer, name === θ_name)
+        launch!(arch, grid, parameters, _average_zonal_clusters!, fields[name], grid,
+                filter.cluster_widths, filter.rows, ρ, filter.clusters)
     end
 
     return nothing
@@ -320,55 +325,74 @@ end
     @inbounds buffer[i, n, k] = ρc[i, j, k] / ρ[i, j, k]
 end
 
-# The mass-weighted means of c, of height and of the cell number over the w cells that start at i
-@inline function cluster_means(i, j, k, n, grid, w, ρ, c)
-    content = zero(grid)
-    height = zero(grid)
-    center = zero(grid)
-    mass = zero(grid)
-    z₁ = znode(i, j, k, grid, Center(), Center(), Center())
-    @inbounds for l in 0:w-1
-        m = Vᶜᶜᶜ(i + l, j, k, grid) * ρ[i+l, j, k]
-        content += m * c[i+l, n, k]
-        height += m * (znode(i + l, j, k, grid, Center(), Center(), Center()) - z₁)
-        center += m * l
-        mass += m
+@inline center_height(i, j, k, grid) = znode(i, j, k, grid, Center(), Center(), Center())
+
+# The mass-weighted means of c, of height and of the cell number over the w cells that start at i, and for a
+# `stratified` c its mean vertical gradient
+@kernel function _compute_cluster_means!(clusters, grid, widths, rows, ρ, c, stratified)
+    i, n, k = @index(Global, NTuple)
+    j = packed_row(n, rows, grid.Ny, Center())
+    w = @inbounds widths[n]
+    if w > 1
+        content = zero(grid)
+        height = zero(grid)
+        center = zero(grid)
+        mass = zero(grid)
+        z₁ = center_height(i, j, k, grid)
+        @inbounds for l in 0:w-1
+            i′ = mod1(i + l, grid.Nx)
+            m = Vᶜᶜᶜ(i′, j, k, grid) * ρ[i′, j, k]
+            content += m * c[i′, n, k]
+            height += m * (center_height(i′, j, k, grid) - z₁)
+            center += m * l
+            mass += m
+        end
+        @inbounds begin
+            clusters.mean[i, n, k] = content / mass
+            clusters.height[i, n, k] = z₁ + height / mass
+            clusters.center[i, n, k] = center / mass
+            clusters.gradient[i, n, k] = stratified ? vertical_cluster_gradient(i, j, k, n, grid, w, c) : zero(grid)
+        end
     end
-    return content / mass, z₁ + height / mass, center / mass
 end
 
 @inline limited_slope(δ⁻, δ⁺) = ifelse(δ⁻ * δ⁺ > 0, sign(δ⁺) * min(2abs(δ⁻), 2abs(δ⁺), abs(δ⁻ + δ⁺) / 2), zero(δ⁺))
 
-# The first cell of a cluster does the work for all of it. Within a cluster c is linear in longitude, with the monotonized
-# central slope of the means of the clusters on either side, so that the advection scheme does not see a staircase.
+# Within a cluster c is linear in longitude, with the monotonized central slope of the means of the clusters on
+# either side. A cell takes the mean of this over the w clusters that contain it: one fixed set of clusters
+# would leave a jump of c, and so of the pressure, at the same meridians after every stage.
 #
 # Over terrain the cells of a cluster lie at different heights z. For a `stratified` c what is averaged is
 # c - S (z - z̄), with S the mean vertical gradient of the cluster and z̄ its mean height, and the clusters on either side are
 # compared at z̄, so that the average leaves a stratified atmosphere at rest. S spans at least the heights of the
 # cluster: the gradient of thin layers next to the ground does not extend that far.
-@kernel function _average_zonal_clusters!(ρc, grid, widths, rows, ρ, c, stratified)
+@kernel function _average_zonal_clusters!(ρc, grid, widths, rows, ρ, clusters)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, grid.Ny, Center())
     w = @inbounds widths[n]
-    if w > 1 && (i - 1) % w == 0
-        c̄, z̄, l̄ = cluster_means(i, j, k, n, grid, w, ρ, c)
-        c⁻, z⁻, _ = cluster_means(mod1(i - w, grid.Nx), j, k, n, grid, w, ρ, c)
-        c⁺, z⁺, _ = cluster_means(mod1(i + w, grid.Nx), j, k, n, grid, w, ρ, c)
-        S = stratified ? vertical_cluster_gradient(i, j, k, n, grid, w, c) : zero(grid)
-        ∂l_c = limited_slope(c̄ - c⁻ - S * (z̄ - z⁻), c⁺ - c̄ - S * (z⁺ - z̄)) / w
-
+    if w > 1
+        z = center_height(i, j, k, grid)
+        c = zero(grid)
         @inbounds for l in 0:w-1
-            z = znode(i + l, j, k, grid, Center(), Center(), Center())
-            ρc[i+l, j, k] = ρ[i+l, j, k] * (c̄ + ∂l_c * (l - l̄) + S * (z - z̄))
+            i⁰ = mod1(i - l, grid.Nx)
+            i⁻ = mod1(i - l - w, grid.Nx)
+            i⁺ = mod1(i - l + w, grid.Nx)
+            c̄ = clusters.mean[i⁰, n, k]
+            z̄ = clusters.height[i⁰, n, k]
+            S = clusters.gradient[i⁰, n, k]
+            δ⁻ = c̄ - clusters.mean[i⁻, n, k] - S * (z̄ - clusters.height[i⁻, n, k])
+            δ⁺ = clusters.mean[i⁺, n, k] - c̄ - S * (clusters.height[i⁺, n, k] - z̄)
+            c += c̄ + limited_slope(δ⁻, δ⁺) / w * (l - clusters.center[i⁰, n, k]) + S * (z - z̄)
         end
+        @inbounds ρc[i, j, k] = ρ[i, j, k] * c / w
     end
 end
 
 @inline function vertical_cluster_gradient(i, j, k, n, grid, w, c)
-    lowest = znode(i, j, k, grid, Center(), Center(), Center())
+    lowest = center_height(i, j, k, grid)
     highest = lowest
-    for i′ in i:i+w-1
-        z = znode(i′, j, k, grid, Center(), Center(), Center())
+    for l in 0:w-1
+        z = center_height(mod1(i + l, grid.Nx), j, k, grid)
         lowest = min(lowest, z)
         highest = max(highest, z)
     end
@@ -381,7 +405,8 @@ end
     end
 
     δc = zero(grid)
-    @inbounds for i′ in i:i+w-1
+    @inbounds for l in 0:w-1
+        i′ = mod1(i + l, grid.Nx)
         δc += c[i′, n, k⁺] - c[i′, n, k⁻]
     end
     return δc / summed_thickness(i, j, k⁻, k⁺, w, grid)
@@ -390,8 +415,9 @@ end
 # The height between levels k⁻ and k⁺, summed over the w cells of a cluster
 @inline function summed_thickness(i, j, k⁻, k⁺, w, grid)
     δz = zero(grid)
-    for i′ in i:i+w-1
-        δz += znode(i′, j, k⁺, grid, Center(), Center(), Center()) - znode(i′, j, k⁻, grid, Center(), Center(), Center())
+    for l in 0:w-1
+        i′ = mod1(i + l, grid.Nx)
+        δz += center_height(i′, j, k⁺, grid) - center_height(i′, j, k⁻, grid)
     end
     return δz
 end
