@@ -8,12 +8,16 @@
 ##### those of the single launch.
 #####
 
+using Oceananigans.DistributedComputations: Distributed
 using Oceananigans.Utils: Utils, KernelParameters
 using Breeze.TerrainFollowingDiscretization: ClampedLevelsGrid, interior_levels, interior_level_margin
 using Breeze.Utils: clamps_levels
 
 "Whether compiled three-dimensional launches of kernels that clamp vertical indices are split by level."
 const split_launches_by_level = Ref(true)
+
+# One device, or a sharded architecture, whose launches cover the whole grid
+const AnyReactantState = Union{ReactantState, Distributed{<:ReactantState}}
 
 # The ranges of a three-dimensional launch, or `nothing` for any other
 launch_ranges(grid, workspec) = nothing
@@ -22,7 +26,7 @@ launch_ranges(grid, workspec::NTuple{3, Int}) = map(N -> 1:N, workspec)
 launch_ranges(grid, ::KernelParameters{S, O}) where {S, O} = length(S) == 3 ? ntuple(d -> O[d]+1:O[d]+S[d], 3) : nothing
 
 for Workspec in (:Symbol, :(NTuple{3, Int}), :KernelParameters)
-    @eval function Utils.launch!(arch::ReactantState, grid::ClampedLevelsGrid, workspec::$Workspec, kernel!,
+    @eval function Utils.launch!(arch::AnyReactantState, grid::ClampedLevelsGrid, workspec::$Workspec, kernel!,
                                  kernel_args::Vararg{Any, N}; kw...) where N
         ranges = launch_ranges(grid, workspec)
         if split_launches_by_level[] && clamps_levels(kernel!) && !isnothing(ranges) && isempty(kw)
