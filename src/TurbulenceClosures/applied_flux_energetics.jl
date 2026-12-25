@@ -158,11 +158,8 @@ end
 
 @inline latent_conversionᶜᶜᶠ(i, j, k, grid, cl, Kᶜ) = @inbounds Kᶜ[i, j, k] * cl.ΔN²ᴸ[i, j, k]
 
-# The conversions of the fluxes through the bottom boundary, in the bottom cell; zero above it, where the boundary
-# fluxes are not evaluated
-@inline function surface_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, u, v, bottom_bcs, bc_args)
-    FT = grid_float_type(grid)
-    k == 1 || return zero(FT), zero(FT)
+# The conversions of the fluxes through the bottom boundary, in the bottom cell
+@inline function surface_conversions(i, j, grid, s, cl, u, v, bottom_bcs, bc_args)
     Jᶿ = bottom_boundary_flux(bottom_bcs.ρθ, i, j, grid, s.ρθ, bc_args...)
     Jᵛ = bottom_boundary_flux(bottom_bcs.ρqᵛᵉ, i, j, grid, s.ρqᵛᵉ, bc_args...)
     𝒯ˣ = bottom_boundary_flux(bottom_bcs.ρu, i, j, grid, s.ρu, bc_args...)
@@ -177,20 +174,28 @@ end
     return Bˢ, Pˢ
 end
 
-@kernel function _compute_applied_flux_conversions!(cl, grid, closure, s, Kᶜ, Kᵘ, u, v, e, bottom_bcs, bc_args)
+# One store per column: a kernel over the cells would store from the bottom cell alone, a conditional store that
+# Reactant raises to a reduction it cannot differentiate
+@kernel function _compute_surface_conversions!(cl, grid, s, u, v, bottom_bcs, bc_args)
+    i, j = @index(Global, NTuple)
+    Bˢ, Pˢ = surface_conversions(i, j, grid, s, cl, u, v, bottom_bcs, bc_args)
+    @inbounds begin
+        cl.Bˢ[i, j, 1] = Bˢ
+        cl.Pˢ[i, j, 1] = Pˢ
+    end
+end
+
+@kernel function _compute_applied_flux_conversions!(cl, grid, closure, s, Kᶜ, Kᵘ, u, v, e)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     B, P, Bᴸ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
-    Bˢ, Pˢ = surface_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, u, v, bottom_bcs, bc_args)
+    Bˢ = ifelse(k == 1, @inbounds(cl.Bˢ[i, j, 1]), zero(B))
+    Pˢ = ifelse(k == 1, @inbounds(cl.Pˢ[i, j, 1]), zero(P))
     B = B + Bˢ + Bᴸ
     @inbounds begin
         cl.B[i, j, k] = B
         cl.Bᴸ[i, j, k] = Bᴸ
         cl.P[i, j, k] = P + Pˢ
-        if k == 1
-            cl.Bˢ[i, j, 1] = Bˢ
-            cl.Pˢ[i, j, 1] = Pˢ
-        end
         cl.ωᴮ[i, j, k] = -min(0, B) / applied_flux_buoyancy_sink_tke(i, j, k, grid, closure_ij, e)
     end
     store_latent_buoyancy_production!(latent_stratification(closure_ij.static_stability), cl, i, j, k, grid, s, Kᶜ)
@@ -245,8 +250,10 @@ function compute_applied_flux_conversions!(fields::SubgridCloudFields{<:AppliedF
     cl = fields.cloud
     s = applied_flux_state(model)
     u, v = model.velocities.u, model.velocities.v
+    launch!(arch, grid, column_kernel_parameters(parameters), _compute_surface_conversions!, cl, grid, s, u, v,
+            applied_flux_bottom_bcs(model), boundary_condition_args(model))
     launch!(arch, grid, parameters, _compute_applied_flux_conversions!, cl, grid, closure, s, closure_fields.Kᶜ,
-            closure_fields.Kᵘ, u, v, tracers[TKE_NAME], applied_flux_bottom_bcs(model), boundary_condition_args(model))
+            closure_fields.Kᵘ, u, v, tracers[TKE_NAME])
     return nothing
 end
 
