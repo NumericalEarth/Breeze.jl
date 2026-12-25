@@ -3238,6 +3238,9 @@ end
 # with a formal-parameter-space overflow.
 const column_solve_batch_size = 3
 
+# How many fields one kernel solves on an architecture
+fields_per_column_sweep(arch) = column_solve_batch_size
+
 # `Oceananigans.TimeSteppers.implicit_step!` for several fields per column thread, same coefficients
 # and arithmetic; a request is `(field, tracer_index, advection, velocities)`. Invariants: no field's
 # coefficients may depend on another field of `requests`, and `Δt` must be in the grid's float type
@@ -3251,7 +3254,7 @@ function implicit_steps_in_place!(requests, implicit_solver::BatchedTridiagonalS
     needed = filter(request -> needs_implicit_step(implicit_closure, request...), requests)
     isempty(needed) && return nothing
 
-    batch_size = min(column_solve_batch_size, length(scratch))
+    batch_size = min(fields_per_column_sweep(architecture(implicit_solver.grid)), length(scratch))
     one_by_one = batch_size == 1 || size(implicit_solver.grid, 3) < 2
 
     for batch in Iterators.partition(needed, one_by_one ? 1 : batch_size)

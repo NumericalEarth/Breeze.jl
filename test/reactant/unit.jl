@@ -2,7 +2,7 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: has_condensate
-using Breeze.CompressibleEquations: ConstantSubstepSize, ProportionalSubsteps, stage_substep_count_and_size
+using Breeze.CompressibleEquations: ConstantSubstepSize, ProportionalSubsteps, fields_per_column_sweep, stage_substep_count_and_size
 using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
 using Breeze.Thermodynamics: TetensFormula
 using Oceananigans
@@ -67,4 +67,9 @@ end
         @test Reactant.to_number(traced_count) == count
         @test Reactant.to_number(traced_size) ≈ size
     end
+end
+
+@testset "Fields that one kernel solves in the vertically implicit steps" begin
+    @test fields_per_column_sweep(CPU()) == fields_per_column_sweep(ReactantState()) > 1
+    @test fields_per_column_sweep(Distributed(ReactantState(); partition = Partition(1, 1))) == 1
 end
