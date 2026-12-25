@@ -1553,31 +1553,64 @@ Adapt.adapt_structure(to, G::PredictedTendency) =
 
 @inline Base.getindex(G::PredictedTendency, i, j, k) = @inbounds G.slow[i, j, k] + G.implicit[i, j, k]
 
+# The prediction of the tendency of the field `name`, for `predict_column_tendencies!` to evaluate in `D`.
 # `withheld` is the vertical advection that Gϕ leaves to the column solve (`withheld_vertical_advection`).
-function predict_column_tendency!(D, model, name, id, U⁰, Gϕ, Gρᵈ, ρ, water, Δt, withheld=nothing)
-    grid = model.grid
+function column_prediction(D, model, name, id, U⁰, Gϕ, Gρᵈ, ρ, water, Δt, withheld=nothing)
     cache = model.timestepper.substepper.vertical_boundary_flux_cache
     flux = AtmosphereModels.deferred_field_fluxes(cache, name)
-    state = (; loc=instantiated_location(D), ρ, ρᵈ⁰=U⁰.ρᵈ, water, ϕ⁰=U⁰[name], Gρᵈ, Gϕ, Δt, withheld)
-    model_fields = fields(model)
-    scheme = AtmosphereModels.implicit_step_scheme(nothing, ρ, flux.bottom_damping, flux.top_damping)
+    # Take the boundary conditions from the prognostic, not from D (a scratch field).
     field = Oceananigans.prognostic_fields(model)[name]
     bcs = field.boundary_conditions
     boundary = needs_implicit_solver(bcs) ? (; bcs.top, bcs.bottom, bcs.immersed, field) : nothing
-    # Take the boundary conditions from the prognostic, not from D (a scratch field).
-    args = implicit_step_solver_arguments(field, model.closure, model.closure_fields, id,
-                                          model.clock, model_fields, Δt, scheme, nothing, ρ)
-    closure, K = args[1], args[2]
-    passes = AtmosphereModels.saturation_passes(flux)
-    for pass in 0:passes
-        if passes > 0
-            AtmosphereModels.update_vapor_exchange!(grid, flux, pass == 0 ? nothing : D, ρ, state)
+    scheme = AtmosphereModels.implicit_step_scheme(nothing, ρ, flux.bottom_damping, flux.top_damping)
+    loc = instantiated_location(D)
+    state = (; loc, ρ, ρᵈ⁰=U⁰.ρᵈ, water, ϕ⁰=U⁰[name], Gρᵈ, Gϕ, Δt, withheld)
+    column = merge(implicit_step_column(field, id, scheme, nothing), (; state=(; loc, ρ, Δt), flux, boundary, field))
+    return (; D, state, column)
+end
+
+@inline predicted_tendency_arguments(shared, column, D) = implicit_step_arguments(shared, column, column.field)
+
+@inline predicted_tendency_source(i, j, k, grid, ψ, shared, column) =
+    AtmosphereModels.column_tendency_source(i, j, k, grid, ψ, column.state, shared.closure, shared.closure_fields,
+                                            column.tracer_index, shared.clock, shared.model_fields, column.flux, column.boundary)
+
+# Evaluate the tendencies of a tuple of predictions with one launch for the predicted values and one
+# column sweep, which forms the right-hand sides from them and solves for the tendencies in their place.
+function predict_column_tendencies!(predictions::Tuple, model, Δt)
+    # A wall that switches between clear and cloudy air takes further solves of its own field
+    branching = filter(p -> AtmosphereModels.saturation_passes(p.column.flux) > 0, predictions)
+    single = filter(p -> AtmosphereModels.saturation_passes(p.column.flux) == 0, predictions)
+
+    for prediction in branching
+        (; D, state, column) = prediction
+        (; flux) = column
+        for pass in 0:AtmosphereModels.saturation_passes(flux)
+            AtmosphereModels.update_vapor_exchange!(model.grid, flux, pass == 0 ? nothing : D, state.ρ, state)
+            store_predicted_values!((prediction,), model)
+            solve_predicted_tendencies!((D,), model, (column,), Δt)
         end
-        launch!(architecture(grid), grid, :xyz, AtmosphereModels._column_tendency_source!,
-                D, grid, state, closure, K, id, model.clock, model_fields, flux, boundary)
-        solve!(D, model.timestepper.implicit_solver, D, args...)
     end
-    return D
+
+    isempty(single) && return nothing
+    store_predicted_values!(single, model)
+    solve_predicted_tendencies!(map(p -> p.D, single), model, map(p -> p.column, single), Δt)
+    return nothing
+end
+
+store_predicted_values!(predictions, model) =
+    launch!(architecture(model.grid), model.grid, :xyz, AtmosphereModels._store_predicted_values!,
+            map(p -> p.D, predictions), model.grid, map(p -> p.state, predictions))
+
+function solve_predicted_tendencies!(D::Tuple, model, columns::Tuple, Δt)
+    closure, closure_fields = implicit_step_closures(model.closure, model.closure_fields)
+    shared = (; closure, closure_fields, Δt, clock=model.clock, model_fields=fields(model), density=nothing)
+    solver = model.timestepper.implicit_solver
+    # The factorization of the vertical solver, which this scratch overwrites, follows the predictions
+    scratch = implicit_step_scratch(model.timestepper.substepper, solver)
+    solve_tridiagonal_columns_in_place!(D, solver, scratch, predicted_tendency_arguments, shared, columns,
+                                        predicted_tendency_source)
+    return nothing
 end
 
 # The initialization kernel overwrites these fields after it reads the predicted rates at the same
@@ -1591,16 +1624,17 @@ function predict_scalar_diffusion!(substepper, model, U⁰, densities, Δt)
     water = U⁰[(q, condensate_field_names(model.microphysics)...)]
     # The solves of the condensates borrow the field that then takes the moisture's.
     condensate_diffusion = predict_condensate_diffusion!(substepper, model, U⁰, densities, water, Δt)
-    Dq = predict_water_tendency!(substepper.scaled_thermodynamic_tendency, model, q, U⁰, densities.Gρqᵐ,
-                                 densities, water, Δt)
-    Dθ = predict_column_tendency!(substepper.stage_end_moisture_content, model, θ,
-                                  AtmosphereModels.closure_scalar_index(model, θ), U⁰, G[θ], G.ρᵈ,
-                                  model.dynamics.dry_density, NamedTuple(), Δt)
+    Dq = substepper.scaled_thermodynamic_tendency
+    Dθ = substepper.stage_end_moisture_content
+    moisture = water_prediction(Dq, model, q, U⁰, densities.Gρqᵐ, densities, water, Δt)
+    heat = column_prediction(Dθ, model, θ, AtmosphereModels.closure_scalar_index(model, θ), U⁰, G[θ], G.ρᵈ,
+                             model.dynamics.dry_density, NamedTuple(), Δt)
+    predict_column_tendencies!((moisture, heat), model, Δt)
     return Dθ, merge(densities, (; Gρqᵐ=PredictedTendency(densities.Gρqᵐ, Dq), condensate_diffusion))
 end
 
 # Water moves with the total density and the transport velocity its tendency was built with.
-function predict_water_tendency!(D, model, name, U⁰, G, densities, water, Δt)
+function water_prediction(D, model, name, U⁰, G, densities, water, Δt)
     ρ = model.dynamics.total_density
     w = model.timestepper.substepper.time_averaged_vertical_velocity_cache
     velocities = merge(AtmosphereModels.transport_velocities(model), (; w))
@@ -1609,27 +1643,51 @@ function predict_water_tendency!(D, model, name, U⁰, G, densities, water, Δt)
     scheme = AtmosphereModels.field_advection_scheme(model.advection, name)
     ϕ = Oceananigans.prognostic_fields(model)[name]
     withheld = AtmosphereModels.withheld_vertical_advection(scheme, velocities.w, ρ, ϕ)
-    return predict_column_tendency!(D, model, name, AtmosphereModels.closure_scalar_index(model, name),
-                                    U⁰, G, densities.Gᵗρᵈ, ρ, water, Δt, withheld)
+    return column_prediction(D, model, name, AtmosphereModels.closure_scalar_index(model, name),
+                             U⁰, G, densities.Gᵗρᵈ, ρ, water, Δt, withheld)
 end
 
-# Each condensate mass is diffused by a solve of its own. The pressure needs only the sums of their
-# liquid and ice parts, which are gathered in the two predictor workspaces.
+# The pressure needs only the sums of the liquid and ice parts of the condensates' diffusion, which are
+# gathered in the two predictor workspaces. The solves leave advection and sedimentation out, so where the
+# closure diffuses all condensates alike and none has a flux in its solve, they share one linear system, and
+# the sums are solved for in place of each condensate.
 function predict_condensate_diffusion!(substepper, model, U⁰, densities, water, Δt)
     names = condensate_field_names(model.microphysics)
     isempty(names) && return nothing
-    grid = model.grid
     liquid = substepper.density_predictor
     ice = substepper.density_potential_temperature_predictor
-    fill!(parent(liquid), 0)
-    fill!(parent(ice), 0)
+    D = substepper.scaled_thermodynamic_tendency
     liquid_fractions = condensate_liquid_fractions(model.microphysics, map(Val, names))
-    for (name, G, liquid_fraction) in zip(names, densities.Gρqᶜ, liquid_fractions)
-        D = predict_water_tendency!(substepper.scaled_thermodynamic_tendency, model, name, U⁰, G, densities, water, Δt)
-        launch!(architecture(grid), grid, :xyz, _add_phase_diffusion!, liquid, ice, D, liquid_fraction)
-    end
+    predictions = map((name, G) -> water_prediction(D, model, name, U⁰, G, densities, water, Δt), names, densities.Gρqᶜ)
+
+    predict! = condensates_share_system(model, predictions) ? predict_phase_sums! : predict_each_condensate!
+    predict!(liquid, ice, predictions, liquid_fractions, model, Δt)
     return (; liquid, ice)
 end
+
+function predict_phase_sums!(liquid, ice, predictions, liquid_fractions, model, Δt)
+    launch!(architecture(model.grid), model.grid, :xyz, AtmosphereModels._store_predicted_phase_values!,
+            liquid, ice, model.grid, map(p -> p.state, predictions), liquid_fractions)
+    column = first(predictions).column
+    solve_predicted_tendencies!((liquid, ice), model, (column, column), Δt)
+    return nothing
+end
+
+function predict_each_condensate!(liquid, ice, predictions, liquid_fractions, model, Δt)
+    fill!(parent(liquid), 0)
+    fill!(parent(ice), 0)
+    for (prediction, liquid_fraction) in zip(predictions, liquid_fractions)
+        predict_column_tendencies!((prediction,), model, Δt)
+        launch!(architecture(model.grid), model.grid, :xyz, _add_phase_diffusion!, liquid, ice, prediction.D, liquid_fraction)
+    end
+    return nothing
+end
+
+condensates_share_system(model, predictions) =
+    AtmosphereModels.diffuses_condensates_alike(model.closure) &&
+    all(p -> isnothing(p.column.boundary) && has_no_wall_exchange(p.column.flux), predictions)
+
+has_no_wall_exchange(flux) = isnothing(flux.bottom_damping) && isnothing(flux.top_damping)
 
 @kernel function _add_phase_diffusion!(liquid, ice, D, liquid_fraction)
     i, j, k = @index(Global, NTuple)
@@ -1698,8 +1756,9 @@ end
 function predict_horizontal_diffusion!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
     ρ = model.dynamics.dry_density
     start = (; ρᵈ=ρ⁰, U⁰.ρu, U⁰.ρv)
-    predict_column_tendency!(D.ρu, model, :ρu, nothing, start, F.u, Gρ, ρ, NamedTuple(), Δt)
-    predict_column_tendency!(D.ρv, model, :ρv, nothing, start, F.v, Gρ, ρ, NamedTuple(), Δt)
+    u = column_prediction(D.ρu, model, :ρu, nothing, start, F.u, Gρ, ρ, NamedTuple(), Δt)
+    v = column_prediction(D.ρv, model, :ρv, nothing, start, F.v, Gρ, ρ, NamedTuple(), Δt)
+    predict_column_tendencies!((u, v), model, Δt)
     return nothing
 end
 

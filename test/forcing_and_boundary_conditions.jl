@@ -2093,6 +2093,43 @@ end
     end
 end
 
+# The pressure takes the condensates' diffusion only through its liquid and ice sums. A closure that diffuses
+# every condensate alike solves for the sums; the sums of a solve for each condensate are the reference.
+@testset "Diffusion of condensate sums matches the sum over condensates" begin
+    grid = RectilinearGrid(default_arch; size=4, z=(0, 400), topology=(Flat, Flat, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=290)
+    closure = Breeze.TurbulenceClosures.TKEBasedTurbulenceClosure()
+    cloud = BreezeCloudMicrophysicsExt.one_moment_cloud_microphysics_categories(Float64).parameters.cloud
+    cloud_formation = NonEquilibriumCloudFormation(cloud.liquid, cloud.ice)
+    microphysics = OneMomentCloudMicrophysics(; cloud_formation)
+    model = AtmosphereModel(grid; dynamics, closure, microphysics)
+    set!(model; θ=z -> 290 - 0.01z, u=z -> 0.1z, ρ=model.dynamics.reference_state.density, ρe=1, qᵗ=0.01,
+         qᶜˡ=z -> 1e-3 * exp(-z / 100), qᶜⁱ=z -> 1e-6z, qʳ=z -> 2e-6z, qˢⁿ=z -> 1e-3 * exp(-z / 200))
+    update_state!(model)
+    Breeze.TimeSteppers.store_initial_state!(model)
+    compute_flux_bc_tendencies!(model)
+    Breeze.AtmosphereModels.add_explicit_vertical_fluxes!(model)
+
+    CE = Breeze.CompressibleEquations
+    ts = model.timestepper
+    densities = CE.moisture_content_densities(ts.substepper, model, ts.U⁰)
+    names = CE.condensate_field_names(model.microphysics)
+    water = ts.U⁰[(CE.moisture_prognostic_name(model.microphysics), names...)]
+    D = ts.substepper.scaled_thermodynamic_tendency
+    predictions = map((name, G) -> CE.water_prediction(D, model, name, ts.U⁰, G, densities, water, 60.0), names, densities.Gρqᶜ)
+    fractions = CE.condensate_liquid_fractions(model.microphysics, map(Val, names))
+    @test CE.condensates_share_system(model, predictions)
+
+    sums, reference = ntuple(_ -> (CenterField(grid), CenterField(grid)), 2)
+    CE.predict_phase_sums!(sums..., predictions, fractions, model, 60.0)
+    CE.predict_each_condensate!(reference..., predictions, fractions, model, 60.0)
+    for (D, Dʳ) in zip(sums, reference)
+        scale = maximum(abs, interior(Dʳ))
+        @test scale > 1e-8
+        @test maximum(abs, interior(D) .- interior(Dʳ)) < 1e-10 * scale
+    end
+end
+
 # Isolate the implicit vapor solve with no other moisture tendency. Establish dry
 # hydrostatic balance before adding equilibrium moisture, which can contain cloud.
 function equilibrium_vapor_column(grid, κ, q₀, walls)

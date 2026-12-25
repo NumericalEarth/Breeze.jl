@@ -507,6 +507,9 @@ end
 @inline Oceananigans.TurbulenceClosures.diffusivity(::FlavorOfTKEClosure, fields, ::Val{id}) where id =
     fields.tupled_tracer_diffusivities[id]
 
+# Every scalar but the TKE is diffused with Kᶜ, and only the TKE has a linear coefficient
+AtmosphereModels.diffuses_condensates_alike(::FlavorOfTKEClosure) = true
+
 # The vertically implicit tridiagonal solve of the host model carries a linear term, so that
 # `(1 - Δt Lᵉ - Δt ∂z Kᵉ ∂z) eⁿ⁺¹ = e⋆` — the sinks of the TKE equation are solved together with
 # its vertical diffusion, every stage. Momentum (`id = nothing`) and the other scalars fall back

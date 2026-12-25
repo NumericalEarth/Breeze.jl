@@ -248,18 +248,24 @@ function withheld_water_increment!(deferred, model, velocities, Δt)
     δρ = model.timestepper.substepper.scaled_thermodynamic_tendency
     prognostic = prognostic_fields(model)
     ρ = total_density(model.dynamics)
-    fill!(parent(δρ), 0)
-    for (name, scheme) in zip(names, schemes)
+    withheld = map(names, schemes) do name, scheme
         w = implicit_advection_velocities(model.dynamics, velocities, name, model.microphysics, model.microphysical_fields).w
-        withheld = withheld_vertical_advection(scheme, w, ρ, prognostic[name])
-        launch!(architecture(grid), grid, :xyz, _add_withheld_increment!, δρ, grid, Δt, withheld)
+        withheld_vertical_advection(scheme, w, ρ, prognostic[name])
     end
+    launch!(architecture(grid), grid, :xyz, _sum_withheld_increments!, δρ, grid, Δt, withheld)
     return δρ
 end
 
-@kernel function _add_withheld_increment!(δρ, grid, Δt, withheld)
+@kernel function _sum_withheld_increments!(δρ, grid, Δt, withheld)
     i, j, k = @index(Global, NTuple)
-    @inbounds δρ[i, j, k] += withheld_advection_increment(i, j, k, grid, Center(), Center(), Center(), Δt, withheld)
+    @inbounds δρ[i, j, k] = sum_withheld_increments(i, j, k, grid, Δt, zero(grid), withheld)
+end
+
+@inline sum_withheld_increments(i, j, k, grid, Δt, δρ, ::Tuple{}) = δρ
+
+@inline function sum_withheld_increments(i, j, k, grid, Δt, δρ, withheld::Tuple)
+    δρ += withheld_advection_increment(i, j, k, grid, Center(), Center(), Center(), Δt, first(withheld))
+    return sum_withheld_increments(i, j, k, grid, Δt, δρ, Base.tail(withheld))
 end
 
 # Adaptive vertical advection reconstructs the compressed stage-entry density in

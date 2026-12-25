@@ -370,26 +370,75 @@ end
 
 # The rate Lϕ of the vertically implicit closures at the predicted state, and the predicted value.
 @inline function predicted_closure_tendency(i, j, k, grid, state, closure, K, id, clock, fields)
-    ℓx, ℓy, ℓz = state.loc
     ψ = predicted_specific_value(i, j, k, grid, state)
-    ψ⁺ = value_above(i, j, k, grid, state, ℓz)
+    ψ⁺ = value_above(i, j, k, grid, state, state.loc[3])
     ψ⁻ = predicted_specific_value(i, j, max(k-1, 1), grid, state)
+    return closure_tendency(i, j, k, grid, ψ⁻, ψ, ψ⁺, state, closure, K, id, clock, fields), ψ
+end
+
+# The rate Lϕ of the vertically implicit closures for the specific values ψ⁻, ψ, ψ⁺ of levels k - 1, k, k + 1.
+@inline function closure_tendency(i, j, k, grid, ψ⁻, ψ, ψ⁺, state, closure, K, id, clock, fields)
+    ℓx, ℓy, ℓz = state.loc
     du = _ivd_upper_diagonal(i, j, k,   grid, closure, K, id, ℓx, ℓy, ℓz, one(grid), clock, fields)
     dl = _ivd_lower_diagonal(i, j, k-1, grid, closure, K, id, ℓx, ℓy, ℓz, one(grid), clock, fields)
     lin = _implicit_linear_coefficient(i, j, k, grid, closure, K, id, ℓx, ℓy, ℓz, state.Δt, clock, fields)
     ρ⁺, ρ⁻ = flux_densities(i, j, k, grid, ℓx, ℓy, ℓz, state.ρ)
     ρ = staggered_density(i, j, k, grid, ℓx, ℓy, ℓz, state.ρ)
-    return du * ρ⁺ * (ψ - ψ⁺) + dl * ρ⁻ * (ψ - ψ⁻) + lin * ρ * ψ, ψ
+    return du * ρ⁺ * (ψ - ψ⁺) + dl * ρ⁻ * (ψ - ψ⁻) + lin * ρ * ψ
 end
 
-@kernel function _column_tendency_source!(D, grid, state, closure, K, id, clock, fields, flux, boundary)
+# Three levels need each predicted value, and its withheld advection is the costly part, so the values are
+# stored once, in the fields `D` that then take the tendencies.
+@kernel function _store_predicted_values!(D, grid, states)
     i, j, k = @index(Global, NTuple)
-    Lϕ, ψ = predicted_closure_tendency(i, j, k, grid, state, closure, K, id, clock, fields)
-    bottom = predicted_wall_tendency(i, j, k, 1,       ψ, flux.bottom_explicit, flux.bottom_damping)
-    top    = predicted_wall_tendency(i, j, k, grid.Nz, ψ, flux.top_explicit,    flux.top_damping)
+    store_predicted_values!(i, j, k, grid, D, states)
+end
+
+@inline store_predicted_values!(i, j, k, grid, ::Tuple{}, ::Tuple{}) = nothing
+
+@inline function store_predicted_values!(i, j, k, grid, D::Tuple, states::Tuple)
+    @inbounds first(D)[i, j, k] = predicted_specific_value(i, j, k, grid, first(states))
+    return store_predicted_values!(i, j, k, grid, Base.tail(D), Base.tail(states))
+end
+
+# The liquid and ice sums of the condensates' predicted values. A linear operator that is the same for
+# every condensate takes them to the sums of the tendencies.
+@kernel function _store_predicted_phase_values!(liquid, ice, grid, states, liquid_fractions)
+    i, j, k = @index(Global, NTuple)
+    ψˡ, ψⁱ = predicted_phase_values(i, j, k, grid, states, liquid_fractions)
+    @inbounds begin
+        liquid[i, j, k] = ψˡ
+        ice[i, j, k] = ψⁱ
+    end
+end
+
+@inline predicted_phase_values(i, j, k, grid, ::Tuple{}, ::Tuple{}) = (zero(grid), zero(grid))
+
+@inline function predicted_phase_values(i, j, k, grid, states::Tuple, liquid_fractions::Tuple)
+    ψ = predicted_specific_value(i, j, k, grid, first(states))
+    f = first(liquid_fractions)
+    ψˡ, ψⁱ = predicted_phase_values(i, j, k, grid, Base.tail(states), Base.tail(liquid_fractions))
+    return ψˡ + f * ψ, ψⁱ + (1 - f) * ψ
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether `closure` diffuses every condensate mass with the same diffusivity and no linear source, so that
+sums of condensates can be diffused in place of each of them. `false` unless a closure declares it.
+"""
+diffuses_condensates_alike(closure) = false
+diffuses_condensates_alike(closures::Tuple) = all(diffuses_condensates_alike, closures)
+
+# The right-hand side of the solve for the tendency of one field, whose predicted values are in `ψ`.
+@inline function column_tendency_source(i, j, k, grid, ψ, state, closure, K, id, clock, fields, flux, boundary)
+    @inbounds ψ⁻, ψᵏ, ψ⁺ = ψ[i, j, max(k-1, 1)], ψ[i, j, k], ψ[i, j, min(k+1, grid.Nz)]
+    Lϕ = closure_tendency(i, j, k, grid, ψ⁻, ψᵏ, ψ⁺, state, closure, K, id, clock, fields)
+    bottom = predicted_wall_tendency(i, j, k, 1,       ψᵏ, flux.bottom_explicit, flux.bottom_damping)
+    top    = predicted_wall_tendency(i, j, k, grid.Nz, ψᵏ, flux.top_explicit,    flux.top_damping)
     d = density_wall_diagonal(i, j, k, grid, state.loc, clock, fields, boundary)
     ρ = staggered_density(i, j, k, grid, state.loc..., state.ρ)
-    @inbounds D[i, j, k] = Lϕ - d * ρ * ψ + bottom + top
+    return Lϕ - d * ρ * ψᵏ + bottom + top
 end
 
 # The deferred damping rate `Γ` of one side (see `flux_split_tendency`) acts on the specific value of
