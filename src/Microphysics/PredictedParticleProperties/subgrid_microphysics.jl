@@ -73,13 +73,15 @@ end
     a, m, σ = shifted_mixture(statistics, s̄)
     ωᵐ = mixing_rate(statistics, FT)
     d = placed_cloud_liquid(processes.liquid_placement, a, m, σ, s̄, ξˡ, q̄ᶜˡ, qᵛ⁺ˡ, ωˡ, ωᵐ)
+    # The 4/3 moment does not depend on the cloud liquid: every placement of this distribution reads it
+    saturated_density = d.degenerate ? zero(FT) : saturated_excess_density(d)
     ξⁱˡ = p3_ice_liquid_psychrometric_correction(qᵛ⁺ⁱ, q, T, constants)
     s̄ⁱ = qᵛ - qᵛ⁺ⁱ + ξⁱˡ * q̄ᶜˡ
     mⁱ, βⁱ, σʳ = ice_excess_mixture(statistics, d, s̄ⁱ)
     dⁱ = merge(d, (; mⁱ, βⁱ, σʳ, ξⁱˡ))
     γⁱ = ice_placement_contrast(statistics, dⁱ, max(0, qⁱ))
     ν = liquid_departure_scale(statistics, dⁱ)
-    return merge(dⁱ, (; γⁱ, ν, ωᵐ, placement = processes.liquid_placement))
+    return merge(dⁱ, (; γⁱ, ν, ωᵐ, saturated_density, placement = processes.liquid_placement))
 end
 
 # The placement of the distribution `d` with the cloud liquid `qᶜˡ` in place of its own: the same distribution of
@@ -285,8 +287,10 @@ const gauss_legendre_weights = (0.12793819534675185, 0.12583745634682753, 0.1216
     FT = typeof(m)
     R = convert(FT, 8)
     zˡ = standard_score(l, m, σ)
+    tail = gaussian_upper_tail(zˡ)
+    tail > 0 || return zero(FT)   # nothing above l: the mean over it is skipped
     mean, = gaussian_window_mean(s -> (positive_power(s, β),), clamp(zˡ, -R, R), R, m, σ)
-    return gaussian_upper_tail(zˡ) * mean
+    return tail * mean
 end
 
 @inline function positive_power(s, β)
@@ -299,8 +303,9 @@ end
     R = convert(FT, 8)
     components = map(d.a, d.m, d.σ, ntuple(identity, length(d.a))) do aᵢ, mᵢ, σᵢ, i
         z⁰ = standard_score(zero(mᵢ), mᵢ, σᵢ)
-        mean, = gaussian_window_mean(s -> (f(s, i),), clamp(z⁰, -R, R), R, mᵢ, σᵢ)
-        aᵢ * gaussian_upper_tail(z⁰) * mean
+        tail = gaussian_upper_tail(z⁰)
+        # Nothing of a component with an empty tail is saturated: the mean over it is skipped
+        tail > 0 ? aᵢ * tail * first(gaussian_window_mean(s -> (f(s, i),), clamp(z⁰, -R, R), R, mᵢ, σᵢ)) : zero(mᵢ)
     end
     return sum(components)
 end
@@ -352,7 +357,7 @@ end
 
 @inline function placed_condensation_correlation(d, Γ)
     d.degenerate && return Γ
-    return placed_condensation_correlation(d, Γ, saturated_excess_density(d))
+    return placed_condensation_correlation(d, Γ, d.saturated_density)
 end
 
 # The 4/3 moment of the positive saturation excess of the distribution `d`, over the scale f⁺^(2/3) s⁺^(1/3) of its
@@ -389,7 +394,9 @@ end
     f⁺ₛ = ifelse(saturated_present, d.f⁺, one(FT))
     q̄ₛ = ifelse(q̄ > 0, q̄, one(FT))
     g = saturated_liquidₛ / s⁺ₛ
-    liquid_moment = mixture_partial_moment(d.a, map(mᵢ -> g * mᵢ, d.m), map(σᵢ -> g * σᵢ, d.σ), β, max(0, threshold))
+    # Without a saturated part its quadrature is skipped
+    liquid_moment = saturated_present ? mixture_partial_moment(d.a, map(mᵢ -> g * mᵢ, d.m), map(σᵢ -> g * σᵢ, d.σ),
+                                                               β, max(0, threshold)) : zero(FT)
     saturated = (saturated_liquidₛ / (f⁺ₛ * q̄ₛ))^γ * liquid_moment
     saturated = ifelse(saturated_present, saturated, zero(FT))
 
