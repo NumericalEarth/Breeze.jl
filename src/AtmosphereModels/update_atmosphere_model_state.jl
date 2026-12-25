@@ -259,6 +259,9 @@ prepare_momentum_advection(scheme, grid, model, momentum, dynamics) = (u=scheme,
 prepare_scalar_advection(scheme, grid, ρ, U, c) = scheme
 prepare_thermodynamic_advection(scheme, grid, dynamics, ρ, U, c) = prepare_scalar_advection(scheme, grid, ρ, U, c)
 
+# The advection schemes that the kernels of the moisture, microphysical and tracer tendencies receive, by name.
+prepare_scalar_advections(kernel, model, velocities, scalars) = model.advection
+
 # The arguments of `scalar_tendency` with the scheme prepared for its transport.
 function with_prepared_advection(grid, args)
     c, _, name, _, advection, dynamics, _, _, _, velocities, microphysics, microphysical_fields = args
@@ -555,19 +558,22 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
 function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
     grid = model.grid
     arch = grid.architecture
+    moist_name = moisture_prognostic_name(model.microphysics)
+    scalars = specific_scalar_fields(model)
+    moisture = NamedTuple{(moist_name,)}((specific_prognostic_moisture(model),))
+    advection = prepare_scalar_advections(kernel, model, advecting_velocities, merge(moisture, scalars))
     common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
 
     #####
     ##### Moisture density tendency
     #####
 
-    moist_name = moisture_prognostic_name(model.microphysics)
     ρq_args = (
         specific_prognostic_moisture(model),
         Val(2),
         Val(moist_name),
         model.forcing[moist_name],
-        model.advection[moist_name],
+        advection[moist_name],
         common_args...)
 
     Gρqᵛᵉ = getproperty(model.timestepper.Gⁿ, moist_name)
@@ -579,7 +585,6 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
 
     # Pass specific (per-mass) fields for scalar advection: div_ρUc computes ∇·(ρ₀uq),
     # so passing density-weighted ρ₀q would double-count ρ₀.
-    scalars = specific_scalar_fields(model)
     foreach_name(keys(scalars)) do name_val
         name = unval(name_val)
 
@@ -588,7 +593,7 @@ function compute_scalar_tendencies!(model, model_fields, advecting_velocities, k
             Val(name_position(name, keys(scalars)) + 2),
             name_val,
             model.forcing[name],
-            model.advection[name],
+            advection[name],
             common_args...)
 
         Gρc = getproperty(model.timestepper.Gⁿ, name)

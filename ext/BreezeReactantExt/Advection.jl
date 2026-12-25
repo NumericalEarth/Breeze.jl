@@ -4,7 +4,8 @@ using Adapt: Adapt
 using KernelAbstractions: @index, @kernel
 
 using Breeze.Advection: explicit_vertical_velocity, tracer_mass_flux_x, tracer_mass_flux_y, tracer_mass_flux_z
-using Breeze.AtmosphereModels: AtmosphereModels, scaled_momentum_flux_Wu, scaled_momentum_flux_Wv, scaled_momentum_flux_Ww,
+using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, add_scalar_tendency!, compute_scalar_tendency!, microphysical_velocities, total_density,
+                               scaled_momentum_flux_Wu, scaled_momentum_flux_Wv, scaled_momentum_flux_Ww,
                                advecting_vertical_velocity, tendency_range
 using Breeze.CompressibleEquations: CompressibleEquations, TerrainCompressibleDynamics
 using Oceananigans.Advection: BoundsPreservingWENO, LeftBias, RightBias, WENO,
@@ -18,7 +19,7 @@ using Oceananigans.Fields: OneField
 using Oceananigans.Grids: AbstractGrid, Face, Flat, topology
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ, V⁻¹ᶜᶜᶜ, V⁻¹ᶠᶜᶜ, V⁻¹ᶜᶠᶜ, V⁻¹ᶜᶜᶠ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
                               δxᶜᵃᵃ, δxᶠᵃᵃ, δyᵃᶜᵃ, δyᵃᶠᵃ, δzᵃᵃᶜ, δzᵃᵃᶠ
-using Oceananigans.Utils: AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!
+using Oceananigans.Utils: AdaptiveVerticallyImplicitDiscretization, KernelParameters, StaticStridesOffsetArray, launch!
 
 #####
 ##### Advection from stored fluxes
@@ -61,22 +62,19 @@ end
     V⁻¹ᶜᶜᶜ(i, j, k, grid) * (δxᶜᵃᵃ(i, j, k, grid, F.x) + δyᵃᶜᵃ(i, j, k, grid, F.y) + δzᵃᵃᶜ(i, j, k, grid, F.z))
 
 # The fluxes whose differences are `bounded_tracer_flux_divergence_x`, `_y` and `_z`
-@inline function bounded_tracer_mass_flux_x(i, j, k, grid, ρ, advection, u, c)
-    θ = advection.bounds.limiter
+@inline function bounded_tracer_mass_flux_x(i, j, k, grid, ρ, advection, u, c, θ=advection.bounds.limiter)
     cᴸ = rescaled_reconstruction(biased_interpolate_xᶠᶜᶜ(i, j, k, grid, advection, LeftBias,  c), i-1, j, k, grid, θ, c)
     cᴿ = rescaled_reconstruction(biased_interpolate_xᶠᶜᶜ(i, j, k, grid, advection, RightBias, c), i,   j, k, grid, θ, c)
     return @inbounds ℑxᶠᵃᵃ(i, j, k, grid, ρ) * Axᶠᶜᶜ(i, j, k, grid) * upwind_biased_product(u[i, j, k], cᴸ, cᴿ)
 end
 
-@inline function bounded_tracer_mass_flux_y(i, j, k, grid, ρ, advection, v, c)
-    θ = advection.bounds.limiter
+@inline function bounded_tracer_mass_flux_y(i, j, k, grid, ρ, advection, v, c, θ=advection.bounds.limiter)
     cᴸ = rescaled_reconstruction(biased_interpolate_yᶜᶠᶜ(i, j, k, grid, advection, LeftBias,  c), i, j-1, k, grid, θ, c)
     cᴿ = rescaled_reconstruction(biased_interpolate_yᶜᶠᶜ(i, j, k, grid, advection, RightBias, c), i, j,   k, grid, θ, c)
     return @inbounds ℑyᵃᶠᵃ(i, j, k, grid, ρ) * Ayᶜᶠᶜ(i, j, k, grid) * upwind_biased_product(v[i, j, k], cᴸ, cᴿ)
 end
 
-@inline function bounded_tracer_mass_flux_z(i, j, k, grid, ρ, advection, w, c)
-    θ = advection.bounds.limiter
+@inline function bounded_tracer_mass_flux_z(i, j, k, grid, ρ, advection, w, c, θ=advection.bounds.limiter)
     cᴸ = rescaled_reconstruction(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, LeftBias,  c), i, j, k-1, grid, θ, c)
     cᴿ = rescaled_reconstruction(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, RightBias, c), i, j, k,   grid, θ, c)
     wᵉ = @inbounds explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, advection, advection.time_discretization, w) * w[i, j, k]
@@ -97,6 +95,67 @@ AtmosphereModels.prepare_scalar_advection(scheme::WENO, grid::ReactantGrid, ρ, 
 function AtmosphereModels.prepare_scalar_advection(scheme::BoundsPreservingWENO, grid::ReactantGrid, ρ, U, c)
     Uᵉ = merge(U, (; w = explicit_vertical_velocity(scheme, grid, U.w)))
     return stored_scalar_fluxes((bounded_tracer_mass_flux_x, bounded_tracer_mass_flux_y, bounded_tracer_mass_flux_z), scheme, grid, ρ, Uᵉ, c, c)
+end
+
+#####
+##### Bounded scalars that share a scheme, stacked along a fourth dimension: one kernel per direction for all of them
+#####
+
+"""The scalar `n` of an array with the scalars along its fourth dimension, indexed like a field."""
+struct StackedScalar{T, A} <: AbstractArray{T, 3}
+    data :: A
+    n :: Int
+end
+
+StackedScalar(data, n) = StackedScalar{eltype(data), typeof(data)}(data, n)
+Adapt.adapt_structure(to, s::StackedScalar) = StackedScalar(Adapt.adapt(to, s.data), s.n)
+Base.size(s::StackedScalar) = size(s.data)[1:3]
+Base.axes(s::StackedScalar) = axes(s.data)[1:3]
+Base.@propagate_inbounds Base.getindex(s::StackedScalar, i::Int, j::Int, k::Int) = s.data[i, j, k, s.n]
+
+function stack(fields)
+    offsets = map(indices -> first(indices) - 1, axes(first(fields).data))
+    return StaticStridesOffsetArray(cat(map(parent, fields)...; dims=4), offsets..., 0)
+end
+
+@kernel function _store_stacked_flux!(F, grid, flux, ρ, scheme, u, c, θ)
+    i, j, k, n = @index(Global, NTuple)
+    @inbounds F[i, j, k, n] = flux(i, j, k, grid, ρ, scheme, u, StackedScalar(c, n), StackedScalar(θ, n))
+end
+
+stored_stack(::Type{Flat}, args...) = nothing
+
+function stored_stack(dimension, flux, worksize, grid, ρ, scheme, u, c, θ)
+    F = zero(c)
+    launch!(architecture(grid), grid, KernelParameters((worksize..., size(c, 4)), (0, 0, 0, 0)), _store_stacked_flux!, F, grid, flux, ρ, scheme, u, c, θ)
+    return F
+end
+
+flux_of_scalar(::Nothing, n) = nothing
+flux_of_scalar(F, n) = StackedScalar(F, n)
+
+const CompiledAtmosphere = AtmosphereModel{<:Any, <:Any, <:ReactantState}
+const WholeScalarTendency = Union{typeof(compute_scalar_tendency!), typeof(add_scalar_tendency!)}
+
+function AtmosphereModels.prepare_scalar_advections(::WholeScalarTendency, model::CompiledAtmosphere, velocities, scalars)
+    advection, grid = model.advection, model.grid
+    sinks(name) = !isnothing(microphysical_velocities(model.microphysics, model.microphysical_fields, Val(name)))
+    names = filter(name -> advection[name] isa BoundsPreservingWENO && !sinks(name), keys(scalars))
+    schemes = map(name -> advection[name], names)
+    length(names) > 1 && allequal(typeof, schemes) && allequal(s -> s.bounds.maximum_courant_number, schemes) || return advection
+
+    scheme = first(schemes)
+    c = stack(map(name -> scalars[name], names))
+    θ = stack(map(s -> s.bounds.limiter, schemes))
+    ρ = total_density(model.dynamics)
+    w = explicit_vertical_velocity(scheme, grid, velocities.w)
+    Nx, Ny, Nz = size(grid)
+    TX, TY, TZ = topology(grid)
+    x = stored_stack(TX, bounded_tracer_mass_flux_x, (Nx+1, Ny, Nz), grid, ρ, scheme, velocities.u, c, θ)
+    y = stored_stack(TY, bounded_tracer_mass_flux_y, (Nx, Ny+1, Nz), grid, ρ, scheme, velocities.v, c, θ)
+    z = stored_stack(TZ, bounded_tracer_mass_flux_z, (Nx, Ny, Nz+1), grid, ρ, scheme, w, c, θ)
+    fluxes = ntuple(n -> StoredFluxes(flux_of_scalar(x, n), flux_of_scalar(y, n), flux_of_scalar(z, n), schemes[n]), length(names))
+    return merge(advection, NamedTuple{names}(fluxes))
 end
 
 #####
