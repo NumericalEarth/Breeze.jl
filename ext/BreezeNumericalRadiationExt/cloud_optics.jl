@@ -33,11 +33,19 @@ spectral_mapping_paths(gas_model) =
                         "carry; pass `gas_model` as a reference selector (`:climate_32x32`) or as " *
                         "`(longwave = path, shortwave = path)` when `clouds` are given."))
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The lookup tables of `optics`, in the float type `FT` and on the architecture `arch`. An architecture whose compiler reads
+the entries of small tables better from the host may add a method.
+"""
+tables_on_architecture(arch, FT, optics) = adapt(array_type(arch){FT}, optics)
+
 # One phase on one spectral region: the table mapped onto the g points at the model's constant
 # effective radius, in the grid's float type and on its architecture
 function spectral_cloud_optics(FT, table, mapping, effective_radius, arch)
     cloud = SpectralCloudOptics(FT, table, mapping; effective_radius)
-    return adapt(array_type(arch){FT}, cloud)
+    return tables_on_architecture(arch, FT, cloud)
 end
 
 """

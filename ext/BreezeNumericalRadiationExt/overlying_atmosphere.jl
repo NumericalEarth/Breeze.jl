@@ -46,7 +46,8 @@ function materialize_overlying_atmosphere(extension::OverlyingAtmosphereColumn, 
     Δzᵃᵃᶜ = diff(faces)
     zᵃᵃᶜ = (faces[1:end-1] .+ faces[2:end]) ./ 2
     O₃ = extension_ozone(extension.ozone_mole_fraction, background.O₃)
-    sample(profile) = on_architecture(architecture(grid), FT[profile_value(profile, z) for z in zᵃᵃᶜ])
+    arch = architecture(grid)
+    sample(profile) = tables_on_architecture(arch, FT, FT[profile_value(profile, z) for z in zᵃᵃᶜ])
 
     return OverlyingAtmosphereColumn(convert(FT, extension.top),
                            extension.layers,
@@ -56,8 +57,8 @@ function materialize_overlying_atmosphere(extension::OverlyingAtmosphereColumn, 
                            extension.ozone_mole_fraction,
                            z_top,
                            FT(profile_value(extension.temperature, z_top)),
-                           on_architecture(architecture(grid), Δzᵃᵃᶜ),
-                           on_architecture(architecture(grid), zᵃᵃᶜ),
+                           tables_on_architecture(arch, FT, Δzᵃᵃᶜ),
+                           tables_on_architecture(arch, FT, zᵃᵃᶜ),
                            sample(extension.temperature),
                            sample(extension.specific_humidity),
                            sample(O₃))

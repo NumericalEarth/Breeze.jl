@@ -239,7 +239,7 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
     optics.merge_well_mixed_gases && (host_gas_model = merge_well_mixed_gases(host_gas_model, mole_fractions))
     extension = materialize_overlying_atmosphere(overlying_atmosphere, grid, background_atmosphere)
     warn_source_table_range(host_gas_model, extension)
-    gas_model = adapt(array_type(arch){FT}, host_gas_model)
+    gas_model = tables_on_architecture(arch, FT, host_gas_model)
 
     longwave_cloud, shortwave_cloud = load_cloud_optics(FT, optics.clouds, optics.gas_model,
                                                         liquid_effective_radius.radius, ice_effective_radius.radius, arch)
