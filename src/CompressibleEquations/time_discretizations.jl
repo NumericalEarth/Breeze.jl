@@ -621,7 +621,7 @@ docstring for the A-stability argument, sign-handling of the adaptive
 substep count, and the irreversibility caveat for the optional
 [`UpperSponge`](@ref).
 """
-struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution}
+struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution, PF}
     substeps :: N
     acoustic_cfl :: FT
     forward_weight :: FT
@@ -633,6 +633,7 @@ struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistri
     sponge :: US
     substep_distribution :: AD
     open_boundary_relaxation :: FT
+    polar_filter :: PF
 end
 
 function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
@@ -646,7 +647,8 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
                                          damping = ThermalDivergenceDamping(; coefficient = FT(0.1)),
                                          sponge = nothing,
                                          substep_distribution = ProportionalSubsteps(),
-                                         open_boundary_relaxation = FT(0.5))
+                                         open_boundary_relaxation = FT(0.5),
+                                         polar_filter = nothing)
 
     damping isa AcousticDampingStrategy ||
         throw(ArgumentError("`damping` must be an `AcousticDampingStrategy`"))
@@ -672,6 +674,7 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
         convert_acoustic_parameter(FT, sponge),
         substep_distribution,
         convert(FT, open_boundary_relaxation),
+        polar_filter,
     )
 end
 

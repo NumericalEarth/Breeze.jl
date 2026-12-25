@@ -47,6 +47,7 @@ export
     ThermalDivergenceDamping,
     DirectDivergenceDamping,
     UpperSponge,
+    PolarFilter,
     AbstractRamp,
     LinearRamp,
     CubicRamp,
@@ -66,9 +67,9 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceField, ZFaceField,
                     KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Oceananigans.Grids: rnode, znode, halo_size
+using Oceananigans.Grids: rnode, znode, halo_size, φnodes, minimum_yspacing, LatitudeLongitudeGrid, Periodic, XDirection, YDirection
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ,
-                              ∂zᶜᶜᶜ, ∂zᶜᶜᶠ, divᶜᶜᶜ
+                              ∂zᶜᶜᶜ, ∂zᶜᶜᶠ, divᶜᶜᶜ, Vᶜᶜᶜ
 using Oceananigans.Utils: prettysummary, launch!, KernelParameters, @apply_regionally, construct_regionally
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_fractions,
@@ -105,6 +106,7 @@ include("compressible_density_tendency.jl")
 include("compressible_time_stepping.jl")
 include("tridiagonal_column_batches.jl")
 include("acoustic_substepping.jl")
+include("polar_filter.jl")
 include("terrain_compressible_physics.jl")
 
 end # module

@@ -413,6 +413,30 @@ end
 @inline ∇ᶻp′(i, j, k, grid, dynamics::TerrainCompressibleDynamics, ρθ′, Cᴸ) =
     ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
 
+# The part of the filtered horizontal pressure force that acts on ρw̃ = ρw - slopeₓ·ρu - slopeᵧ·ρv. The column solve
+# carries the slope projection of the unfiltered force, so this adds that of the difference δF. The vertical
+# momentum ρw itself feels no filter. One more row than δF holds reads it through the interpolation in y.
+function project_polar_force_onto_slopes!(ρw̃′, grid, dynamics::TerrainCompressibleDynamics, direction, filter, δF, Δτʷ)
+    iszero(Δτʷ) && return nothing
+    Nx, Ny, Nz = size(grid)
+    rows = min(filter.rows + 1, Ny ÷ 2)
+    parameters = KernelParameters((Nx, 2rows, Nz - 1), (0, 0, 1))
+    launch!(architecture(grid), grid, parameters, _project_polar_force_onto_slopes!, ρw̃′, grid, direction, rows, δF, Δτʷ)
+    return nothing
+end
+
+@inline slope_projection(i, j, k, grid, ::XDirection, F) =
+    terrain_slope_x_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, F)
+
+@inline slope_projection(i, j, k, grid, ::YDirection, F) =
+    terrain_slope_y_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, F)
+
+@kernel function _project_polar_force_onto_slopes!(ρw̃′, grid, direction, rows, δF, Δτ)
+    i, n, k = @index(Global, NTuple)
+    j = packed_row(n, rows, grid.Ny, Center())
+    @inbounds ρw̃′[i, j, k] -= Δτ * slope_projection(i, j, k, grid, direction, δF)
+end
+
 @inline function terrain_x_linearized_pressure_gradient(i, j, k, grid, dynamics,
                                                         ::SlopeOutsideInterpolation,
                                                         ρθ′, Cᴸ)
