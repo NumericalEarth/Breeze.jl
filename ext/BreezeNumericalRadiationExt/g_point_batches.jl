@@ -89,6 +89,9 @@ end
                                 (weight,), 1, N, shortwave_scratch(s, workspace))
 end
 
+@inline store_downwelling!(downwelling, i, j, k, value) = @inbounds downwelling[i, j, k] = value
+@inline store_downwelling!(::ZeroField, i, j, k, value) = nothing
+
 # Add the fluxes of a group of `G` g points to the broadband fluxes, which the first group sets
 @kernel function _sum_g_points!(upwelling, downwelling, fluxes, first_group, row_offset, G)
     i, jᵇ, k = @index(Global, NTuple)
@@ -102,7 +105,7 @@ end
             down += fluxes.down[c, m, k]
         end
         upwelling[i, j, k] = up
-        downwelling[i, j, k] = down
+        store_downwelling!(downwelling, i, j, k, down)
     end
 end
 

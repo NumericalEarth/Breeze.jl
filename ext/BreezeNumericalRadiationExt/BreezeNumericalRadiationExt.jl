@@ -20,7 +20,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, Surface
                                show_radiation_summary,
                                approximate_radiation_updates, solves_longwave_response,
                                perturbed_surface_temperature, surface_temperature_bounds,
-                               radiation_cache_validity,
+                               radiation_cache_validity, TemporaryWorkspace, temporary_zeros,
                                bottom_face_pressure, top_face_pressure,
                                overlying_atmosphere_faces,
                                dynamics_pressure, total_density, specific_prognostic_moisture,
@@ -44,7 +44,7 @@ using NumericalRadiation: NumericalRadiation, EcCKDTabulatedGasOpticsModel, EcCK
                           unstored_interfaces, set_flux!, add_flux!
 
 using Oceananigans.Architectures: architecture, on_architecture, array_type
-using Oceananigans.Fields: ZFaceField, CenterField, AbstractField
+using Oceananigans.Fields: ZFaceField, CenterField, AbstractField, ZeroField
 using Oceananigans.Grids: AbstractGrid, Center, Face, znode, znodes
 using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ, ∂zᶜᶜᶠ
 using Oceananigans.Utils: launch!, IterationInterval, prettysummary

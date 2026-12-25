@@ -39,7 +39,8 @@ struct EcCKDShortwave{M, C, W, S}
 end
 
 # Dispatch on `atmospheric_state::ColumnWorkspace`, disjoint from RRTMGP's `AtmosphericState`.
-const EcCKDRadiativeTransferModel = RadiativeTransferModel{<:Any, <:Any, <:Any, <:BackgroundAtmosphere, <:ColumnWorkspace}
+const EcCKDRadiativeTransferModel = RadiativeTransferModel{<:Any, <:Any, <:Any, <:BackgroundAtmosphere,
+                                                         <:Union{ColumnWorkspace, TemporaryColumnWorkspace}}
 
 # The gases of the column optics, in the order of the ecCKD tables: dry air (N₂, O₂ and the trace
 # gases the tables fold into it), the two spatially varying gases, and the well-mixed gases of
@@ -192,6 +193,12 @@ table) is carried by the gas optics model.
 - `workspace`: The `atmospheric_state` of another ecCKD radiation model, whose per-column storage and solver scratch
   this model then shares instead of allocating its own (default: `nothing`). For models that are solved one after
   another and agree in size, batches, optics and overlying atmosphere, such as those of the regions of a grid.
+  Or a [`TemporaryWorkspace`](@ref Breeze.AtmosphereModels.TemporaryWorkspace), which holds the storage only during a solve.
+- `store_current_fluxes`: Whether the four flux fields hold the current fluxes (default: `true`). With `false`, a
+  model whose fluxes follow the surface temperature and the sun between solves keeps only the fluxes of its last solve,
+  in those four fields, and evaluates the current ones where they are needed
+  ([`current_radiative_fluxes`](@ref Breeze.AtmosphereModels.current_radiative_fluxes)): four three-dimensional
+  fields less. The flux divergence is the same either way.
 """
 function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  optics::EcCKDOptics,
@@ -211,7 +218,8 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  column_batches = nothing,
                                                  g_point_batch = nothing,
                                                  store_layer_coefficients = false,
-                                                 workspace = nothing)
+                                                 workspace = nothing,
+                                                 store_current_fluxes = true)
 
     FT = eltype(grid)
     arch = architecture(grid)
@@ -277,6 +285,11 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
     downwelling_shortwave_flux = ZFaceField(grid)
     flux_divergence = CenterField(grid)
 
+    solved_fluxes = store_current_fluxes ? nothing : (upwelling_longwave_flux, downwelling_longwave_flux,
+                                                      upwelling_shortwave_flux, downwelling_shortwave_flux)
+    approximate_updates = approximate_radiation_updates(grid, schedule, solar_position, surface_radiation; solved_fluxes,
+                                                        downwelling_longwave_response = ZeroField(FT))
+
     return RadiativeTransferModel(solar_constant,
                                   solar_position,
                                   surface_radiation,
@@ -293,7 +306,7 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                   ice_effective_radius,
                                   column_batches,
                                   schedule,
-                                  approximate_radiation_updates(grid, schedule, solar_position, surface_radiation),
+                                  approximate_updates,
                                   radiation_cache_validity(grid))
 end
 

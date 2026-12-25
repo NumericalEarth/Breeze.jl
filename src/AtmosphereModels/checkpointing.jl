@@ -36,10 +36,15 @@ radiation_restart_state(rtm) = (; rtm.schedule,
 approximate_updates_restart_state(::Nothing) = nothing
 
 # The current solar cosine and the workspace are rewritten before they are read
-approximate_updates_restart_state(updates) = (; updates.upwelling_longwave_response, updates.downwelling_longwave_response,
+# and a zero response is not stored
+approximate_updates_restart_state(updates) = (; updates.upwelling_longwave_response,
+                                                downwelling_response_restart_state(updates.downwelling_longwave_response)...,
                                                 updates.solved_upwelling_longwave_flux, updates.solved_downwelling_longwave_flux,
                                                 updates.solved_upwelling_shortwave_flux, updates.solved_downwelling_shortwave_flux,
                                                 updates.solved_cos_zenith, updates.surface_temperature)
+
+downwelling_response_restart_state(response) = (; downwelling_longwave_response = response)
+downwelling_response_restart_state(::ZeroField) = (;)
 
 Oceananigans.prognostic_state(rtm::RadiativeTransferModel) = prognostic_state(radiation_restart_state(rtm))
 

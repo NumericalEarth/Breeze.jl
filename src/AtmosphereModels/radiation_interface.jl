@@ -123,6 +123,22 @@ function solve_scheduled_radiation!(rtm::RadiativeTransferModel, model)
     return nothing
 end
 
+"""
+$(TYPEDEF)
+
+A column workspace that exists only while the radiation is solved. In a compiled program the solver's storage is
+then a temporary of the program, which other programs can use, instead of device memory that the model holds.
+Without compilation it is allocated anew in every solve.
+"""
+struct TemporaryWorkspace end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+A zeroed array on `arch` for use within one solve; `BreezeReactantExt` makes it part of the program being compiled.
+"""
+temporary_zeros(arch, FT, dims...) = zeros(arch, FT, dims...)
+
 # A host `Ref`; `BreezeReactantExt` uses a device array that compiled updates can change
 radiation_cache_validity(grid::AbstractGrid) = radiation_cache_validity(architecture(grid))
 radiation_cache_validity(arch) = Ref(false)
@@ -915,30 +931,26 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Compute `rtm.flux_divergence = -∂F_net/∂z` (W m⁻³) from the four `ZFaceField` fluxes of `rtm`,
+Compute `rtm.flux_divergence = -∂F_net/∂z` (W m⁻³) from the current fluxes of `rtm`,
 with `F_net` the sum of the up- and downwelling longwave and shortwave fluxes, all signed
 positive upward (downwelling fluxes are stored negative).
 """
 function compute_radiation_flux_divergence!(rtm, grid)
-    arch = architecture(grid)
-    ℐ_lw_up = rtm.upwelling_longwave_flux
-    ℐ_lw_dn = rtm.downwelling_longwave_flux
-    ℐ_sw_up = rtm.upwelling_shortwave_flux
-    ℐ_sw_dn = rtm.downwelling_shortwave_flux
-    flux_div = rtm.flux_divergence
-    launch!(arch, grid, :xyz, _compute_radiation_flux_divergence!,
-            flux_div, ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn, grid)
+    launch!(architecture(grid), grid, :xyz, _compute_radiation_flux_divergence!,
+            rtm.flux_divergence, current_radiative_fluxes(rtm), grid)
     return nothing
 end
 
 # The net flux (positive upward) on face `k`: the downwelling fluxes are stored negative
-@inline net_radiative_flux(i, j, k, grid, ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn) =
-    @inbounds ℐ_lw_up[i, j, k] + ℐ_lw_dn[i, j, k] + ℐ_sw_up[i, j, k] + ℐ_sw_dn[i, j, k]
+@inline function net_radiative_flux(i, j, k, grid, fluxes)
+    ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn = radiative_fluxes(i, j, k, grid, fluxes)
+    return ℐ_lw_up + ℐ_lw_dn + ℐ_sw_up + ℐ_sw_dn
+end
 
-@kernel function _compute_radiation_flux_divergence!(flux_div, ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn, grid)
+@kernel function _compute_radiation_flux_divergence!(flux_div, fluxes, grid)
     i, j, k = @index(Global, NTuple)
     # Positive when flux convergence warms
-    @inbounds flux_div[i, j, k] = - ∂zᶜᶜᶜ(i, j, k, grid, net_radiative_flux, ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn)
+    @inbounds flux_div[i, j, k] = - ∂zᶜᶜᶜ(i, j, k, grid, net_radiative_flux, fluxes)
 end
 
 #####

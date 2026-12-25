@@ -113,7 +113,8 @@ columns of the grid. `gas_model` decides whether there are stencils to store, `c
 there are water paths, and `extension` (a materialized [`OverlyingAtmosphereColumn`](@ref) or `nothing`)
 whether there are extension pressures. `g_point_batch` is the number of g points solved together, or `nothing`.
 """
-function ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, cloud, extension, g_point_batch = nothing)
+function ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, cloud, extension, g_point_batch = nothing;
+                         cos_zenith = zeros(arch, FT, Nx, Ny))
     Nb = (Nx, rows)
     Nz = N - number_of_extension_layers(extension)
     Ns = scratch_size(Nb, group_size(g_point_batch))
@@ -125,7 +126,6 @@ function ColumnWorkspace(arch, FT, Nx, rows, Ny, N, gas_model, cloud, extension,
     liquid_water_path = water_path_array(arch, FT, Nb, N, cloud)
     ice_water_path = water_path_array(arch, FT, Nb, N, cloud)
     extension_pressure = extension_pressure_array(arch, FT, Nb, extension)
-    cos_zenith = zeros(arch, FT, Nx, Ny)
     return ColumnWorkspace{FT}(stencil, layers(), layers(), layers(),
                                liquid_water_path, ice_water_path, interfaces(),
                                scratch_layers(), scratch_layers(), scratch_layers(), scratch_layers(), scratch_layers(),
@@ -160,6 +160,38 @@ function ColumnWorkspace(shared::ColumnWorkspace, arch, FT, Nx, rows, Ny, N, gas
                                shared.extension_pressure, zeros(arch, FT, Nx, Ny), extension, rows,
                                shared.g_point_fluxes, g_point_batch)
 end
+
+"""
+$(TYPEDEF)
+
+What outlives a solve of a [`ColumnWorkspace`](@ref) that is made anew for every solve: the cosine of the solar zenith
+angle, the extension, and the `rows` and `layers` of a batch.
+"""
+struct TemporaryColumnWorkspace{V, X, B}
+    cos_zenith :: V
+    extension :: X
+    rows :: Int
+    layers :: Int
+    g_point_batch :: B
+end
+
+ColumnWorkspace(::TemporaryWorkspace, arch, FT, Nx, rows, Ny, N, gas_model, cloud, extension, g_point_batch = nothing) =
+    TemporaryColumnWorkspace(zeros(arch, FT, Nx, Ny), extension, rows, N, g_point_batch)
+
+# The architecture `arch`, on which `zeros` makes arrays for one solve
+struct TemporaryArrays{A}
+    architecture :: A
+end
+
+Base.zeros(arrays::TemporaryArrays, FT, dims...) = temporary_zeros(arrays.architecture, FT, dims...)
+
+# The workspace of a solve
+solve_workspace(workspace::ColumnWorkspace, rtm, grid) = workspace
+
+solve_workspace(workspace::TemporaryColumnWorkspace, rtm, grid) =
+    ColumnWorkspace(TemporaryArrays(architecture(grid)), eltype(grid), size(grid, 1), workspace.rows, size(grid, 2),
+                    workspace.layers, rtm.longwave_solver.gas_model, rtm.longwave_solver.cloud, workspace.extension,
+                    workspace.g_point_batch; workspace.cos_zenith)
 
 # Whether a gas optics model stores stencils: `nothing` for a model without interpolation tables
 layer_stencil_storage(::EcCKDTabulatedGasOpticsModel) = LayerStencils
@@ -240,6 +272,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 The number of columns of a batch, `Nx × rows`.
 """
 @inline batch_columns(workspace::ColumnWorkspace) = size(workspace.dry_air, 1) * size(workspace.dry_air, 2)
+@inline batch_columns(workspace::TemporaryColumnWorkspace) = size(workspace.cos_zenith, 1) * workspace.rows
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

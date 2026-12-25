@@ -5,6 +5,7 @@
 ##### Solves use the solar cosine averaged over the sunlit part of the window (Hogan and Hirahara, 2015).
 #####
 
+using Oceananigans.Fields: ZeroField
 using Oceananigans.Utils: IterationInterval, TimeInterval, SpecifiedTimes, next_actuation_time, time_difference_in_seconds
 
 """
@@ -26,14 +27,18 @@ If a step boundary finds `μ₀ > 4 μ̄₀` in any column, sunlight the solve d
 whole grid solves again. With no known interval on a grid crossed by the terminator, that happens
 about every step.
 
+The solved fluxes may be the flux fields of the radiation model themselves. Then the current fluxes are not
+stored: [`current_radiative_fluxes`](@ref) evaluates them from the solved ones.
+
 # Fields
 $(TYPEDFIELDS)
 """
-struct ApproximateRadiationUpdates{F, C, D}
+struct ApproximateRadiationUpdates{F, R, C, D}
     "Response of the upwelling longwave flux to `T₀⁴` (W m⁻² K⁻⁴)"
     upwelling_longwave_response :: F
-    "Response of the downwelling longwave flux to `T₀⁴` (W m⁻² K⁻⁴, signed like the flux)"
-    downwelling_longwave_response :: F
+    "Response of the downwelling longwave flux to `T₀⁴` (W m⁻² K⁻⁴, signed like the flux); a `ZeroField`
+    for a solver without longwave scattering"
+    downwelling_longwave_response :: R
     "Upwelling longwave flux of the last solve"
     solved_upwelling_longwave_flux :: F
     "Downwelling longwave flux of the last solve"
@@ -57,16 +62,20 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The [`ApproximateRadiationUpdates`](@ref) for radiation on `grid` solved on `schedule`, or `nothing`
 when nothing changes between solves: solving every iteration, a fixed sun with a constant surface
-temperature, or `ReactantState`.
+temperature, or `ReactantState`. `solved_fluxes` are the four fields that hold the fluxes of the last solve
+(upwelling and downwelling longwave, upwelling and downwelling shortwave), by default new ones.
+`downwelling_longwave_response` is a `ZeroField` if the solver's downwelling longwave flux does not depend on
+the surface temperature, and by default a new field.
 """
-function approximate_radiation_updates(grid::AbstractGrid, schedule, solar_position, surface_radiation)
+function approximate_radiation_updates(grid::AbstractGrid, schedule, solar_position, surface_radiation; fields...)
     if solar_position isa FixedCosineZenith && surface_radiation.surface_temperature isa ConstantField
         return nothing
     end
-    return approximate_radiation_updates(architecture(grid), grid, schedule, solar_position)
+    return approximate_radiation_updates(architecture(grid), grid, schedule, solar_position; fields...)
 end
 
-function approximate_radiation_updates(arch, grid, schedule, solar_position)
+function approximate_radiation_updates(arch, grid, schedule, solar_position;
+                                       solved_fluxes = nothing, downwelling_longwave_response = nothing)
     schedule isa IterationInterval && schedule.interval == 1 && return nothing
 
     Nx, Ny, _ = size(grid)
@@ -75,9 +84,9 @@ function approximate_radiation_updates(arch, grid, schedule, solar_position)
     initialize_cos_zenith!(cos_zenith, solar_position)
 
     duration = sunlit_duration_workspace(solar_position, column_array)
-    return ApproximateRadiationUpdates(ZFaceField(grid), ZFaceField(grid),
-                                       ZFaceField(grid), ZFaceField(grid),
-                                       ZFaceField(grid), ZFaceField(grid),
+    isnothing(solved_fluxes) && (solved_fluxes = ntuple(_ -> ZFaceField(grid), 4))
+    isnothing(downwelling_longwave_response) && (downwelling_longwave_response = ZFaceField(grid))
+    return ApproximateRadiationUpdates(ZFaceField(grid), downwelling_longwave_response, solved_fluxes...,
                                        column_array(), cos_zenith, duration, column_array())
 end
 
@@ -267,11 +276,12 @@ complete_radiation_solve!(::Nothing, rtm, model) = compute_radiation_flux_diverg
 function complete_radiation_solve!(updates::ApproximateRadiationUpdates, rtm, model)
     grid = model.grid
     T₀ = rtm.surface_radiation.surface_temperature
+    solved_fluxes = (updates.solved_upwelling_longwave_flux, updates.solved_downwelling_longwave_flux,
+                     updates.solved_upwelling_shortwave_flux, updates.solved_downwelling_shortwave_flux)
+    stores_current_fluxes(rtm) || (solved_fluxes = map(_ -> nothing, solved_fluxes)) # solved in place
     launch!(architecture(grid), grid, :xy, _record_radiation_solve!,
             updates.upwelling_longwave_response, updates.downwelling_longwave_response,
-            updates.solved_upwelling_longwave_flux, updates.solved_downwelling_longwave_flux,
-            updates.solved_upwelling_shortwave_flux, updates.solved_downwelling_shortwave_flux,
-            updates.surface_temperature,
+            solved_fluxes..., updates.surface_temperature,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
             T₀, surface_temperature_bounds(rtm), solves_longwave_response(rtm), grid)
@@ -280,6 +290,10 @@ function complete_radiation_solve!(updates::ApproximateRadiationUpdates, rtm, mo
 
     return nothing
 end
+
+# Fields that hold nothing of their own: a `ZeroField` response, and the solved fluxes of a solve in place
+@inline record_flux!(field, i, j, k, value) = @inbounds field[i, j, k] = value
+@inline record_flux!(::Union{Nothing, ZeroField}, i, j, k, value) = nothing
 
 @kernel function _record_radiation_solve!(R_lw_up, R_lw_dn, ℐ_lw_up_solved, ℐ_lw_dn_solved,
                                           ℐ_sw_up_solved, ℐ_sw_dn_solved, T₀_solved,
@@ -295,11 +309,12 @@ end
 
         for k in 1:Nz+1
             R_lw_up[i, j, k] = ifelse(solves_response, (R_lw_up[i, j, k] - ℐ_lw_up[i, j, k]) / ΔT⁴, R_lw_up[i, j, k])
-            R_lw_dn[i, j, k] = ifelse(solves_response, (R_lw_dn[i, j, k] - ℐ_lw_dn[i, j, k]) / ΔT⁴, R_lw_dn[i, j, k])
-            ℐ_lw_up_solved[i, j, k] = ℐ_lw_up[i, j, k]
-            ℐ_lw_dn_solved[i, j, k] = ℐ_lw_dn[i, j, k]
-            ℐ_sw_up_solved[i, j, k] = ℐ_sw_up[i, j, k]
-            ℐ_sw_dn_solved[i, j, k] = ℐ_sw_dn[i, j, k]
+            record_flux!(R_lw_dn, i, j, k,
+                         ifelse(solves_response, (R_lw_dn[i, j, k] - ℐ_lw_dn[i, j, k]) / ΔT⁴, R_lw_dn[i, j, k]))
+            record_flux!(ℐ_lw_up_solved, i, j, k, ℐ_lw_up[i, j, k])
+            record_flux!(ℐ_lw_dn_solved, i, j, k, ℐ_lw_dn[i, j, k])
+            record_flux!(ℐ_sw_up_solved, i, j, k, ℐ_sw_up[i, j, k])
+            record_flux!(ℐ_sw_dn_solved, i, j, k, ℐ_sw_dn[i, j, k])
         end
     end
 end
@@ -343,6 +358,12 @@ end
 function apply_radiation_updates!(rtm, model)
     grid = model.grid
     updates = rtm.approximate_updates
+
+    if !stores_current_fluxes(rtm)
+        compute_radiation_flux_divergence!(rtm, grid)
+        return nothing
+    end
+
     launch!(architecture(grid), grid, :xy, _update_radiation_between_solves!,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
@@ -379,5 +400,105 @@ end
             ℐ_sw_up[i, j, k] = μ₀_ratio * ℐ_sw_up_solved[i, j, k]
             ℐ_sw_dn[i, j, k] = μ₀_ratio * ℐ_sw_dn_solved[i, j, k]
         end
+    end
+end
+
+#####
+##### Current fluxes that are not stored
+#####
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether the four flux fields of `rtm` hold its current fluxes. If not, they hold the fluxes of its last solve,
+and [`current_radiative_fluxes`](@ref) gives the current ones.
+"""
+stores_current_fluxes(rtm) = true
+stores_current_fluxes(rtm::RadiativeTransferModel) = stores_current_fluxes(rtm.approximate_updates, rtm)
+stores_current_fluxes(::Nothing, rtm) = true
+stores_current_fluxes(updates::ApproximateRadiationUpdates, rtm) =
+    updates.solved_upwelling_longwave_flux !== rtm.upwelling_longwave_flux
+
+"""
+$(TYPEDEF)
+
+Four radiative flux fields, evaluated at a grid point by [`radiative_fluxes`](@ref).
+"""
+struct StoredRadiativeFluxes{LU, LD, SU, SD}
+    upwelling_longwave :: LU
+    downwelling_longwave :: LD
+    upwelling_shortwave :: SU
+    downwelling_shortwave :: SD
+end
+
+Adapt.adapt_structure(to, fluxes::StoredRadiativeFluxes) =
+    StoredRadiativeFluxes(adapt(to, fluxes.upwelling_longwave), adapt(to, fluxes.downwelling_longwave),
+                          adapt(to, fluxes.upwelling_shortwave), adapt(to, fluxes.downwelling_shortwave))
+
+"""
+$(TYPEDEF)
+
+The fluxes of the last solve, updated for the current surface temperature and sun wherever they are evaluated
+(see [`ApproximateRadiationUpdates`](@ref) and [`radiative_fluxes`](@ref)).
+"""
+struct UpdatedRadiativeFluxes{F, RU, RD, C, T, B}
+    solved :: F
+    upwelling_longwave_response :: RU
+    downwelling_longwave_response :: RD
+    solved_cos_zenith :: C
+    cos_zenith :: C
+    solved_surface_temperature :: C
+    surface_temperature :: T
+    surface_temperature_bounds :: B
+end
+
+Adapt.adapt_structure(to, fluxes::UpdatedRadiativeFluxes) =
+    UpdatedRadiativeFluxes(adapt(to, fluxes.solved),
+                           adapt(to, fluxes.upwelling_longwave_response), adapt(to, fluxes.downwelling_longwave_response),
+                           adapt(to, fluxes.solved_cos_zenith), adapt(to, fluxes.cos_zenith),
+                           adapt(to, fluxes.solved_surface_temperature), adapt(to, fluxes.surface_temperature),
+                           fluxes.surface_temperature_bounds)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The current fluxes of `rtm`, to be evaluated in a kernel by [`radiative_fluxes`](@ref), whether or not `rtm`
+stores them.
+"""
+function current_radiative_fluxes(rtm)
+    fluxes = StoredRadiativeFluxes(rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
+                                   rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux)
+    stores_current_fluxes(rtm) && return fluxes
+    updates = rtm.approximate_updates
+    return UpdatedRadiativeFluxes(fluxes, updates.upwelling_longwave_response, updates.downwelling_longwave_response,
+                                  updates.solved_cos_zenith, updates.cos_zenith, updates.surface_temperature,
+                                  rtm.surface_radiation.surface_temperature, surface_temperature_bounds(rtm))
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The upwelling and downwelling longwave and the upwelling and downwelling shortwave flux of `fluxes` on face `k` of
+column `(i, j)`, all positive upward.
+"""
+@inline radiative_fluxes(i, j, k, grid, fluxes::StoredRadiativeFluxes) =
+    @inbounds (fluxes.upwelling_longwave[i, j, k], fluxes.downwelling_longwave[i, j, k],
+               fluxes.upwelling_shortwave[i, j, k], fluxes.downwelling_shortwave[i, j, k])
+
+@inline function radiative_fluxes(i, j, k, grid, fluxes::UpdatedRadiativeFluxes)
+    c = column_index(i, j, grid.Nx)
+    ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn = radiative_fluxes(i, j, k, grid, fluxes.solved)
+
+    @inbounds begin
+        T = solved_surface_temperature(fluxes.surface_temperature[i, j, 1], fluxes.surface_temperature_bounds)
+        ΔT⁴ = T^4 - fluxes.solved_surface_temperature[c]^4
+        μ₀ = fluxes.cos_zenith[c]
+        μ̄₀ = fluxes.solved_cos_zenith[c]
+        μ₀_ratio = ifelse(μ̄₀ > 0, μ₀ / μ̄₀, zero(μ₀))
+
+        return (ℐ_lw_up + fluxes.upwelling_longwave_response[i, j, k] * ΔT⁴,
+                ℐ_lw_dn + fluxes.downwelling_longwave_response[i, j, k] * ΔT⁴,
+                μ₀_ratio * ℐ_sw_up,
+                μ₀_ratio * ℐ_sw_dn)
     end
 end

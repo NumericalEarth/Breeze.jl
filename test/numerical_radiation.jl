@@ -549,6 +549,54 @@ previous_float_type = Oceananigans.defaults.FloatType
         @test sharing.sw_dn == whole.sw_dn
         @test_throws ArgumentError solve((; workspace = shared, column_batches = 3))
         @test_throws ArgumentError solve((; workspace = shared, g_point_batch = 8))
+
+        # A workspace that is made anew for every solve
+        temporary = solve((; workspace = Breeze.AtmosphereModels.TemporaryWorkspace()))
+        @test temporary.lw_up == whole.lw_up
+        @test temporary.lw_dn == whole.lw_dn
+        @test temporary.sw_up == whole.sw_up
+        @test temporary.sw_dn == whole.sw_dn
+    end
+
+    @testset "Current fluxes that are not stored [$(solver)]" for solver in ((;), (; g_point_batch = 8, store_layer_coefficients = true))
+        # Between solves the fluxes follow the surface temperature and the sun. A model that keeps only the fluxes
+        # of its last solve gives the same current fluxes and flux divergence, bit for bit
+        Oceananigans.defaults.FloatType = Float64
+        constants = ThermodynamicConstants()
+        grid = RectilinearGrid(default_arch; size = (3, 2, 8), x = (0, 3), y = (0, 2), z = (0, 3kilometers),
+                               topology = (Periodic, Periodic, Bounded))
+        solar_position = ApparentSolarPosition(; coordinate = (0, 45), epoch = DateTime(2020, 6, 21, 8))
+
+        function current_state(store_current_fluxes)
+            surface_temperature = Field{Center, Center, Nothing}(grid)
+            set!(surface_temperature, (x, y) -> 290 + x + 3y)
+            radiation = RadiativeTransferModel(grid, EcCKDOptics(; clouds = CloudScatteringTables()), constants;
+                                               surface_temperature, surface_albedo = 0.1, solar_position,
+                                               schedule = TimeInterval(3600), store_current_fluxes, solver...)
+            reference_state = ReferenceState(grid, constants; base_pressure = 101325, potential_temperature = 300)
+            model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), radiation,
+                                    microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()))
+            set!(model; θ = (x, y, z) -> 300 + 0.01 * z / 1000 + 0.1 * x, qᵗ = (x, y, z) -> (1 + 0.3 * y) * 0.012 * exp(-z / 2500))
+
+            solved = Array(interior(radiation.upwelling_longwave_flux))
+            surface_temperature .+= 2
+            model.clock.time = 20minutes
+            model.clock.iteration = 1
+            Oceananigans.TimeSteppers.update_state!(model; compute_tendencies = false)
+
+            fluxes = Breeze.AtmosphereModels.current_radiative_fluxes(radiation)
+            current = @allowscalar [Breeze.AtmosphereModels.radiative_fluxes(i, j, k, grid, fluxes) for i in 1:3, j in 1:2, k in 1:9]
+            return (; radiation, solved, current, flux_divergence = Array(interior(radiation.flux_divergence)))
+        end
+
+        stored, evaluated = current_state(true), current_state(false)
+        updates = evaluated.radiation.approximate_updates
+        @test updates.solved_upwelling_longwave_flux === evaluated.radiation.upwelling_longwave_flux
+        @test updates.downwelling_longwave_response isa Oceananigans.Fields.ZeroField
+        @test evaluated.current == stored.current
+        @test evaluated.flux_divergence == stored.flux_divergence
+        @test evaluated.solved == stored.solved == Array(interior(evaluated.radiation.upwelling_longwave_flux))
+        @test all(map(first, stored.current) .> stored.solved) # the surface has warmed
     end
 
     @testset "Scheduling" begin

@@ -1,8 +1,9 @@
 using Oceananigans: ReactantState, initialize!
 using Oceananigans.Architectures: on_architecture
+using Oceananigans.DistributedComputations: Distributed
 using Oceananigans.TimeSteppers: Clock
 using Oceananigans.Utils: IterationInterval
-using Reactant: TracedRNumber, unwrapped_eltype, @trace
+using Reactant: Ops, TracedRNumber, unwrapped_eltype, within_compile, @trace
 using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, reconcile_state!,
                                  maybe_prepare_first_time_step!, next_time, tick_stage!,
                                  compute_flux_bc_tendencies!, step_lagrangian_particles!
@@ -292,10 +293,15 @@ function AtmosphereModels.conditionally_update_radiation!(due::TracedRNumber{Boo
     return nothing
 end
 
+function AtmosphereModels.temporary_zeros(arch::Union{ReactantState, Distributed{<:ReactantState}}, FT, dims...)
+    within_compile() || return zeros(arch, FT, dims...)
+    return Ops.fill(zero(FT), collect(Int, dims))
+end
+
 AtmosphereModels.validate_schedule(schedule::IterationInterval, ::ReactantState) = schedule
 
 # Reactant has no updates between solves; validity is a device array so compiled steps can change it
-AtmosphereModels.approximate_radiation_updates(::ReactantState, grid, schedule, solar_position) = nothing
+AtmosphereModels.approximate_radiation_updates(::ReactantState, grid, schedule, solar_position; fields...) = nothing
 AtmosphereModels.radiation_cache_validity(arch::ReactantState) = on_architecture(arch, [false])
 
 AtmosphereModels.validate_schedule(schedule, ::ReactantState) =

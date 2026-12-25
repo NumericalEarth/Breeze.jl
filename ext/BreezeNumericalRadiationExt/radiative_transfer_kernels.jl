@@ -41,6 +41,10 @@ Base.size(flux::FaceFluxColumn) = (flux.layers + 1,)
     return value
 end
 
+# The downwelling longwave flux of a perturbed surface is that of the first solve, so its response is a `ZeroField`:
+# these solvers do not scatter longwave radiation, and none of it returns downward from below
+@inline Base.setindex!(::FaceFluxColumn{<:Any, <:ZeroField}, value, ::Int) = value
+
 # The solvers set and add the fluxes of the stored interfaces only, so the grid face needs no bounds. A clamped face made
 # Reactant gather and scatter the whole flux field for every layer and g point.
 @inline stored_face(flux::FaceFluxColumn, k) = flux.layers + 2 - k
@@ -52,6 +56,9 @@ end
 
 @inline NumericalRadiation.add_flux!(flux::FaceFluxColumn, k, value) =
     @inbounds flux.data[flux.column, stored_face(flux, k)] += flux.sign * value
+
+@inline NumericalRadiation.set_flux!(::FaceFluxColumn{<:Any, <:ZeroField}, k, value) = nothing
+@inline NumericalRadiation.add_flux!(::FaceFluxColumn{<:Any, <:ZeroField}, k, value) = nothing
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -173,6 +180,11 @@ end
                             liquid_radius, ice_radius, T₀, ε)
 end
 
+# `rtm` with the arrays of `workspace`
+with_workspace(rtm, workspace) =
+    workspace === rtm.atmospheric_state ? rtm :
+    RadiativeTransferModel((name === :atmospheric_state ? workspace : getfield(rtm, name) for name in fieldnames(RadiativeTransferModel))...)
+
 AtmosphereModels.solver_cos_zenith(rtm::EcCKDRadiativeTransferModel) = rtm.atmospheric_state.cos_zenith
 
 """
@@ -183,7 +195,8 @@ extension pressures, store the per-layer state, and solve the columns into the f
 """
 function AtmosphereModels.solve_radiative_transfer!(rtm::EcCKDRadiativeTransferModel, model)
     grid = model.grid
-    workspace = rtm.atmospheric_state
+    workspace = solve_workspace(rtm.atmospheric_state, rtm, grid)
+    rtm = with_workspace(rtm, workspace)
     gas_model = rtm.longwave_solver.gas_model
 
     for (row_offset, batch_size) in column_batches(workspace, grid)
