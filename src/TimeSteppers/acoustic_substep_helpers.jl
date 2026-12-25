@@ -34,7 +34,8 @@ using Breeze.AtmosphereModels:
     withheld_advection_increment
 
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
-                                     compute_transport_density_tendency!, scalar_state_dry_density
+                                     compute_transport_density_tendency!, scalar_state_dry_density,
+                                     store_polar_momentum!, filter_polar_momentum_increments!
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics
 
 const TerrainCompressibleAcousticModel =
@@ -527,7 +528,10 @@ function acoustic_stage_implicit_solves!(model, implicit_solver, Δt_stage, roun
     function solve!(names)
         centers = filter(name -> name === :ρu || name === :ρv || name === θ, names)
         scalars = filter(name -> name ∉ acoustic, names)
+        polar_filter = :ρu ∈ names ? model.timestepper.substepper.polar_filter : nothing
+        store_polar_momentum!(polar_filter, model)
         isempty(centers) || @apply_regionally implicit_center_substep!(model, implicit_solver, centers, Δt_stage, rounding)
+        filter_polar_momentum_increments!(polar_filter, model)
         if :ρw ∈ names
             refresh_bottom_vertical_momentum!(model)
             @apply_regionally implicit_vertical_momentum_substep!(model, implicit_solver, Δt_stage)
