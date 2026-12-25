@@ -502,8 +502,9 @@ nothing is left to give. `β = 0` is the Patankar weight `c̃ / (c̃ + Δt L)`.
     available = max(0, c̃)
     demand = Δt * max(0, L)
     excess = max(0, demand - β * available)
-    φ = available / (available + excess)
-    return ifelse(available + excess > 0, φ, one(φ))
+    # The floor keeps 0 / 0 out of a compiled kernel, which may round `available` differently here and in the test below.
+    φ = available / max(available + excess, floatmin(typeof(excess)))
+    return ifelse(excess > 0, φ, one(φ))
 end
 
 """
