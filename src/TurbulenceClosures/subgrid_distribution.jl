@@ -267,14 +267,14 @@ latent_correction_fields(grid, stratification, microphysics) =
                         "parameters of the closure fields, which include horizontal halos."))
 
 # The cell thermodynamics that depend on the state alone, stored once per evaluation of the closure fields
-# (`store_cell_saturation_thermodynamics!`): the saturated condensate coefficients of the distributed water, the
-# saturation linearisation over ice
-const cell_saturation_field_names = (:cell_c_q, :cell_c_θ, :cell_vⁱ_q, :cell_vⁱ_θ, :cell_Dⁱ)
+# (`store_cell_saturation_thermodynamics!`): the saturated condensate coefficients of the distributed water
+const cell_saturation_field_names = (:cell_c_q, :cell_c_θ)
 
-# The phase relaxation rates, which the moments of the outside condensate read, and the latent correction unless the
-# phase relaxation is instantaneous
+# The saturation linearisation over ice and the phase relaxation rates, which the moments of the outside condensate
+# read, and the latent correction unless the phase relaxation is instantaneous
 phase_relaxation_rate_fields(grid, ::Val{false}) = NamedTuple()
-phase_relaxation_rate_fields(grid, ::Val{true}) = NamedTuple(name => CenterField(grid) for name in (:cell_ωˡ, :cell_ωᵈⁱ, :cell_ωʷⁱ))
+phase_relaxation_rate_fields(grid, ::Val{true}) =
+    NamedTuple(name => CenterField(grid) for name in (:cell_vⁱ_q, :cell_vⁱ_θ, :cell_Dⁱ, :cell_ωˡ, :cell_ωᵈⁱ, :cell_ωʷⁱ))
 
 build_presolve_fields(grid, ::AppliedFluxEnergetics, tracer_names) = NamedTuple(name => CenterField(grid) for name in tracer_names)
 

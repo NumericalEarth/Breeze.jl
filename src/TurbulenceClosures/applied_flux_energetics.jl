@@ -755,17 +755,19 @@ end
     θʷ, _, thermodynamics = distributed_water(s, grid)
     θ = @inbounds θʷ[i, j, k]
     c_q, c_θ = saturated_condensate_coefficients(thermodynamics, i, j, k, grid, s, θ)
-    linⁱ = cell_saturation_linearization(ice_saturation_thermodynamics(thermodynamics), i, j, k, grid, s, θ)
-    ω = cell_phase_relaxation_rates(i, j, k, grid, s)
     @inbounds begin
         cl.cell_c_q[i, j, k] = c_q
         cl.cell_c_θ[i, j, k] = c_θ
-        cl.cell_vⁱ_q[i, j, k] = linⁱ.v_q
-        cl.cell_vⁱ_θ[i, j, k] = linⁱ.v_θ
-        cl.cell_Dⁱ[i, j, k] = linⁱ.D
-        store!(cl, Val(:cell_ωˡ), ω.ωˡ, i, j, k)
-        store!(cl, Val(:cell_ωᵈⁱ), ω.ωᵈⁱ, i, j, k)
-        store!(cl, Val(:cell_ωʷⁱ), ω.ωʷⁱ, i, j, k)
+        if haskey(cl, :cell_Dⁱ)
+            linⁱ = cell_saturation_linearization(ice_saturation_thermodynamics(thermodynamics), i, j, k, grid, s, θ)
+            ω = cell_phase_relaxation_rates(i, j, k, grid, s)
+            cl.cell_vⁱ_q[i, j, k] = linⁱ.v_q
+            cl.cell_vⁱ_θ[i, j, k] = linⁱ.v_θ
+            cl.cell_Dⁱ[i, j, k] = linⁱ.D
+            cl.cell_ωˡ[i, j, k] = ω.ωˡ
+            cl.cell_ωᵈⁱ[i, j, k] = ω.ωᵈⁱ
+            cl.cell_ωʷⁱ[i, j, k] = ω.ωʷⁱ
+        end
     end
 end
 
@@ -791,9 +793,11 @@ The saturated condensate coefficients `(c_q, c_θ)` of cell `(i, j, k)` over the
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The saturated condensate coefficients `(c_qⁱ, c_θⁱ)` of cell `(i, j, k)` over ice, as `saturated_condensate_coefficients`
-of `ice_saturation_thermodynamics` gives them, read from the subgrid cloud fields `cl`.
+of `ice_saturation_thermodynamics` gives them, read from the subgrid cloud fields `cl`; zero if those do not store them
+(instantaneous phase relaxation, whose latent correction gives the ice no share).
 """
 @inline function stored_ice_saturated_condensate_coefficients(cl, i, j, k)
+    haskey(cl, :cell_Dⁱ) || return (zero(eltype(cl.cell_c_q)), zero(eltype(cl.cell_c_q)))
     @inbounds Dⁱ = cl.cell_Dⁱ[i, j, k]
     return @inbounds (cl.cell_vⁱ_q[i, j, k] / Dⁱ, cl.cell_vⁱ_θ[i, j, k] / Dⁱ)
 end

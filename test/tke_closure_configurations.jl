@@ -236,7 +236,7 @@ end
     for statistic in (:aᶜ, :qˡ, :qˡ′²)
         @test maximum(column_values(cloud[statistic])) > 0
     end
-    read_by_P3 = (:a₁, :ωᵐ, :μⁱ₁, :σⁱ₁, :𝕏ⁱ₁, :qⁱ′sⁱ′, :qᵈ′², :cell_ωˡ)
+    read_by_P3 = (:a₁, :ωᵐ, :μⁱ₁, :σⁱ₁, :𝕏ⁱ₁, :qⁱ′sⁱ′, :qᵈ′², :cell_ωˡ, :cell_Dⁱ)
     @test all(statistic -> haskey(cloud, statistic) == (name === :P3), read_by_P3)
     @test all(statistic -> haskey(moments, statistic) == (name === :P3), (:unit_variance, :qⁱ′², :qⁱ′sⁱ′, :qᵈ′²))
     @test !any(statistic -> haskey(cloud, statistic), (:s₁, :σₛ₁, :aʷ, :w′qˡ′, :w′θᵛ′))
