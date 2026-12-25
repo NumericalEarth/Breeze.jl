@@ -1262,11 +1262,15 @@ end
 
 @inline ρw_times_∂z_profile(i, j, k, grid, ρw, ∂z_cᵣ) = @inbounds ρw[i, j, k] * ∂z_cᵣ[i, j, k]
 
+# The parts of a prepared scheme that transport the profile and the mass.
+@inline profile_advection(advection) = advection
+@inline mass_advection(advection) = advection
+
 # ∇·(ρ𝐔̃ cᵣ) − cᵣ ∇·(ρ𝐔̃) − ρw ∂cᵣ/∂z: added to −∇·(ρ𝐔̃ c), it leaves −∇·(ρ𝐔̃ (c − cᵣ)) − cᵣ ∇·(ρ𝐔̃) − ρw ∂cᵣ/∂z.
 @inline function profile_transport_correction(i, j, k, grid, profile::ReferenceProfile, advection, ρ, velocities, ρw)
     cᵣ = profile.values
-    flux_form = div_ρUc(i, j, k, grid, advection, ρ, velocities, cᵣ)
-    mass_divergence = div_ρUc(i, j, k, grid, advection, ρ, velocities, OneField(eltype(grid)))
+    flux_form = div_ρUc(i, j, k, grid, profile_advection(advection), ρ, velocities, cᵣ)
+    mass_divergence = div_ρUc(i, j, k, grid, mass_advection(advection), ρ, velocities, OneField(eltype(grid)))
     vertical = ℑzᵃᵃᶜ(i, j, k, grid, ρw_times_∂z_profile, ρw, profile.vertical_derivative)
     return @inbounds flux_form - cᵣ[i, j, k] * mass_divergence - vertical
 end

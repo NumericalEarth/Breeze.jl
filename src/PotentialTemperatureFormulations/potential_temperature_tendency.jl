@@ -51,12 +51,14 @@ end
 function AtmosphereModels.compute_thermodynamic_tendency!(model::PotentialTemperatureModel, common_args, tracer_transport_velocity)
     grid = model.grid
     arch = grid.architecture
+    advection = prepare_thermodynamic_advection(model.advection.ρθ, grid, model.dynamics, continuity_density(model.dynamics),
+                                                thermodynamic_transport_velocities(model), model.formulation.potential_temperature)
 
     ρθ_args = (
         Val(1),
         model.forcing.ρθ,
         model.forcing.ρE,
-        model.advection.ρθ,
+        advection,
         radiation_flux_divergence(model.radiation),
         common_args...,
         model.temperature)

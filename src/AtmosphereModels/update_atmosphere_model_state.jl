@@ -218,23 +218,25 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
     Gρv = model.timestepper.Gⁿ.ρv
     Gρw = model.timestepper.Gⁿ.ρw
 
+    momentum = advecting_momentum(model)
+    dynamics = slow_dynamics(model.timestepper, model.dynamics)
+    advection = prepare_momentum_advection(model.advection.momentum, grid, model, momentum, dynamics)
+    ρ = continuity_density(model.dynamics)
+
     momentum_args = (
-        continuity_density(model.dynamics),
-        model.advection.momentum,
         model.velocities,
         model.closure,
         model.closure_fields,
-        advecting_momentum(model),
+        momentum,
         model.coriolis,
         model.clock,
         model_fields)
 
-    dynamics = slow_dynamics(model.timestepper, model.dynamics)
-    u_args = tuple(momentum_args..., model.forcing.ρu, dynamics)
-    v_args = tuple(momentum_args..., model.forcing.ρv, dynamics)
+    u_args = tuple(ρ, advection.u, momentum_args..., model.forcing.ρu, dynamics)
+    v_args = tuple(ρ, advection.v, momentum_args..., model.forcing.ρv, dynamics)
 
     # Extra arguments for vertical velocity are required to compute buoyancy
-    w_args = tuple(momentum_args..., model.forcing.ρw,
+    w_args = tuple(ρ, advection.w, momentum_args..., model.forcing.ρw,
                    dynamics,
                    model.formulation,
                    model.temperature,
@@ -249,6 +251,19 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
     compute_vertical_momentum_tendency!(model, Gρw, w_args)
 
     return nothing
+end
+
+# The advection schemes that the tendency kernels receive: of the components of momentum, of a scalar with specific
+# values `c`, density `ρ` and velocities `U`, and of the thermodynamic density.
+prepare_momentum_advection(scheme, grid, model, momentum, dynamics) = (u=scheme, v=scheme, w=scheme)
+prepare_scalar_advection(scheme, grid, ρ, U, c) = scheme
+prepare_thermodynamic_advection(scheme, grid, dynamics, ρ, U, c) = prepare_scalar_advection(scheme, grid, ρ, U, c)
+
+# The arguments of `scalar_tendency` with the scheme prepared for its transport.
+function with_prepared_advection(grid, args)
+    c, _, name, _, advection, dynamics, _, _, _, velocities, microphysics, microphysical_fields = args
+    U = sum_of_velocities(velocities, microphysical_velocities(microphysics, microphysical_fields, name))
+    return Base.setindex(args, prepare_scalar_advection(advection, grid, total_density(dynamics), U, c), 5)
 end
 
 # Kernel parameters for the `Gρu` and `Gρv` launches. Dynamics whose kernels read `Gρu` and `Gρv`
@@ -614,7 +629,8 @@ end
 
 # Build one scalar's tendency `Gc` with `kernel`, a kernel function writing `Gc` alone or a
 # `SplitScalarTendencies` (below). `name` is the scalar's name as a `Val`.
-launch_scalar_tendency!(kernel, arch, grid, name, Gc, args) = launch!(arch, grid, :xyz, kernel, Gc, grid, args)
+launch_scalar_tendency!(kernel, arch, grid, name, Gc, args) =
+    launch!(arch, grid, :xyz, kernel, Gc, grid, with_prepared_advection(grid, args))
 
 # Adds the non-advective part of each scalar's tendency to `Gⁿ` and assigns the advective part to
 # `advective_tendencies[name]`, each evaluated once. A scalar with no entry there gets the
@@ -629,7 +645,7 @@ launch_scalar_tendency!(split::SplitScalarTendencies, arch, grid, name, Gc, args
     launch_split_scalar_tendency!(advective_tendency_storage(split, name), arch, grid, Gc, args)
 
 launch_split_scalar_tendency!(C, arch, grid, Gc, args) =
-    launch!(arch, grid, :xyz, add_split_scalar_tendency!, Gc, C, grid, args)
+    launch!(arch, grid, :xyz, add_split_scalar_tendency!, Gc, C, grid, with_prepared_advection(grid, args))
 
 launch_split_scalar_tendency!(::Nothing, arch, grid, Gc, args) =
     launch!(arch, grid, :xyz, add_nonadvective_scalar_tendency!, Gc, grid, args)

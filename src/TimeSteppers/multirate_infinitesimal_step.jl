@@ -1,7 +1,7 @@
 using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_fields, SplitScalarTendencies,
                                moisture_prognostic_name, microphysical_velocities, nonadvective_scalar_tendency,
                                div_ρUc, advective_tendency_storage, launch_split_scalar_tendency!,
-                               scalar_advective_tendency, specific_scalar_fields,
+                               prepare_scalar_advection, specific_scalar_fields,
                                StageRecombination, build_closure_stage_storage
 using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_divergence!,
                                     StageEntryForceRemainder, stage_entry_force_remainder,
@@ -1244,32 +1244,34 @@ function complete_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, m
 
     foreach_name(names) do name_val
         name = unval(name_val)
-        launch!(architecture(grid), grid, :xyz, _compute_scalar_advective_tendency!, C, grid, R,
-                scalars[name], name_val, model.advection[name], model.dynamics, transport_velocities(model),
-                model.microphysics, model.microphysical_fields)
+        U = stage_scalar_velocities(grid, R, name_val, model.advection[name], model.dynamics, transport_velocities(model),
+                                    model.microphysics, model.microphysical_fields)
+        advection = prepare_scalar_advection(model.advection[name], grid, total_density(model.dynamics), U, scalars[name])
+        launch!(architecture(grid), grid, :xyz, _compute_scalar_advective_tendency!, C, grid, scalars[name], advection,
+                total_density(model.dynamics), U)
         assemble_stage_forcing!(ts, model, Δt, name_val, TransientPartitionedTendencySplit(C))
     end
 
     return nothing
 end
 
-@kernel function _compute_scalar_advective_tendency!(C, grid, R, c, name, advection, dynamics, velocities,
-                                                     microphysics, microphysical_fields)
+@kernel function _compute_scalar_advective_tendency!(C, grid, c, advection, ρ, U)
     i, j, k = @index(Global, NTuple)
-    @inbounds C[i, j, k] = stage_advective_tendency(i, j, k, grid, R, c, name, advection, dynamics, velocities,
-                                                    microphysics, microphysical_fields)
+    @inbounds C[i, j, k] = - div_ρUc(i, j, k, grid, advection, ρ, U, c)
 end
 
-# The advective tendency of a post-loop scalar in a stage whose correction has the mass flux `R`
+# The velocities that transport the scalar `name` in a stage whose correction has the mass flux `R`
 # (see "Mass consistency of the recombined scalar fluxes" below), or none.
-@inline stage_advective_tendency(i, j, k, grid, ::Nothing, c, name, advection, dynamics, velocities,
-                                 microphysics, microphysical_fields) =
-    scalar_advective_tendency(i, j, k, grid, c, name, advection, dynamics, velocities, microphysics, microphysical_fields)
+@inline stage_scalar_velocities(grid, ::Nothing, name, advection, dynamics, velocities, microphysics, microphysical_fields) =
+    sum_of_velocities(velocities, microphysical_velocities(microphysics, microphysical_fields, name))
 
-@inline stage_advective_tendency(i, j, k, grid, R, c, name, advection, dynamics, velocities,
-                                 microphysics, microphysical_fields) =
-    mass_consistent_advective_tendency(i, j, k, grid, R, c, name, advection, dynamics, velocities,
-                                       microphysics, microphysical_fields)
+@inline function stage_scalar_velocities(grid, R, name, advection, dynamics, velocities, microphysics, microphysical_fields)
+    Uᵗ = sum_of_velocities(velocities, microphysical_velocities(microphysics, microphysical_fields, name))
+    ρ = total_density(dynamics)
+    return (u = MassConsistentVelocity(Val(:x), Uᵗ.u, R.u, ρ, grid, nothing),
+            v = MassConsistentVelocity(Val(:y), Uᵗ.v, R.v, ρ, grid, nothing),
+            w = MassConsistentVelocity(Val(:z), Uᵗ.w, R.w, ρ, grid, advection))
+end
 
 #####
 ##### The moisture's part of the loop's pressure with post-loop scalar tendencies
@@ -1567,40 +1569,25 @@ end
 AtmosphereModels.launch_scalar_tendency!(kernel::MassConsistentScalarTendencies, arch, grid, name, Gc, args) =
     launch_mass_consistent_scalar_tendency!(advective_tendency_storage(kernel.split, name), kernel, arch, grid, Gc, args)
 
-launch_mass_consistent_scalar_tendency!(C, kernel, arch, grid, Gc, args) =
-    launch!(arch, grid, :xyz, _add_mass_consistent_scalar_tendency!, Gc, C, grid, kernel.mass_flux, args)
+function launch_mass_consistent_scalar_tendency!(C, kernel, arch, grid, Gc, args)
+    c, _, name, _, scheme, dynamics, _, _, _, velocities, microphysics, microphysical_fields = args
+    U = stage_scalar_velocities(grid, kernel.mass_flux, name, scheme, dynamics, velocities, microphysics, microphysical_fields)
+    advection = prepare_scalar_advection(scheme, grid, total_density(dynamics), U, c)
+    launch!(arch, grid, :xyz, _add_mass_consistent_scalar_tendency!, Gc, C, grid, c, advection, total_density(dynamics), U, args)
+    return nothing
+end
 
 # A scalar with no storage for its advective part gets the non-advective part alone, as the split does.
 launch_mass_consistent_scalar_tendency!(::Nothing, kernel, arch, grid, Gc, args) =
     launch_split_scalar_tendency!(nothing, arch, grid, Gc, args)
 
-@kernel function _add_mass_consistent_scalar_tendency!(Gc, C, grid, R, args)
+@kernel function _add_mass_consistent_scalar_tendency!(Gc, C, grid, c, advection, ρ, U, args)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        C[i, j, k] = mass_consistent_advective_tendency(i, j, k, grid, R, args...)
+        C[i, j, k] = - div_ρUc(i, j, k, grid, advection, ρ, U, c)
         Gc[i, j, k] += nonadvective_scalar_tendency(i, j, k, grid, args...)
     end
 end
-
-# `AtmosphereModels.scalar_advective_tendency` with the mass flux `R` added to the one the
-# velocities carry.
-@inline function mass_consistent_advective_tendency(i, j, k, grid, R, c, name, advection, dynamics, velocities,
-                                                    microphysics, microphysical_fields)
-    Uᵖ = microphysical_velocities(microphysics, microphysical_fields, name)
-    Uᵗ = sum_of_velocities(velocities, Uᵖ)
-    ρ = total_density(dynamics)
-    U = (u = MassConsistentVelocity(Val(:x), Uᵗ.u, R.u, ρ, grid, nothing),
-         v = MassConsistentVelocity(Val(:y), Uᵗ.v, R.v, ρ, grid, nothing),
-         w = MassConsistentVelocity(Val(:z), Uᵗ.w, R.w, ρ, grid, advection))
-    return - div_ρUc(i, j, k, grid, advection, ρ, U, c)
-end
-
-# The same, taking the argument list of `AtmosphereModels.scalar_tendency` after `R`.
-@inline mass_consistent_advective_tendency(i, j, k, grid, R, c, id, name, c_forcing, advection, dynamics, formulation,
-                                           constants, specific_prognostic_moisture, velocities, microphysics,
-                                           microphysical_fields, args...) =
-    mass_consistent_advective_tendency(i, j, k, grid, R, c, name, advection, dynamics, velocities,
-                                       microphysics, microphysical_fields)
 
 # One component of the velocity whose mass flux is that of `velocity` plus the area-weighted mass
 # flux `mass_flux` of a stage's correction, formed where the advection operator reads it, so the
