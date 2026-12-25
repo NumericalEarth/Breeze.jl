@@ -165,26 +165,36 @@ const gauss_hermite_weights = (0.37301225767907614, 0.11723990766175905, 0.00963
 
 @inline departed_liquid_moment(::Val{false}, d, β, threshold, γ) = placed_cloud_liquid_moment(d, β, threshold, γ)
 
-@inline function scaled_placed_moment(d, β, threshold, γ, f)
-    present = f > 0
-    fₛ = ifelse(present, f, one(f))
-    return ifelse(present, fₛ^β * placed_cloud_liquid_moment(d, β, threshold / fₛ, γ), zero(f))
-end
-
 # The rates of the placement select between forms of a cell with `ifelse` elsewhere, but the quadratures of a form
 # the cell does not take are skipped with an early return: they are of the order of 10³ powers, exponentials and
 # error functions per cell, and the cells of a column without cloud, rain or ice (most of them) take the cheap form.
 # The result is the one the selection would return. These forms are those of a subgrid distribution, which the
 # Reactant-traced forward of the tests does not use (without a distribution the rates are the grid-mean ones).
 @inline function departed_liquid_moment(::Val{true}, d, β, threshold, γ)
-    d.ν > 0 || return placed_cloud_liquid_moment(d, β, threshold, γ)
+    # The local cloud liquid is that of the placement times a factor f that varies around one, so its β moment is f^β
+    # times that of the placement above the threshold / f. The moment of the saturated part is a quadrature, taken once
+    # above the threshold itself. This assumes a `threshold` far below the cloud liquid that carries the moment, as the
+    # defaults are (10⁻⁸ for autoconversion, the minimum mass mixing ratio 10⁻¹⁴ for accretion). In Float32 the
+    # difference from a quadrature per factor is round-off for autoconversion up to a threshold of 3 × 10⁻⁶ and for
+    # accretion up to 10⁻⁸. Above that it reaches tens of percent in single cells with little cloud above the threshold,
+    # and stays below 10⁻⁶ (autoconversion) and 3 × 10⁻⁶ (accretion) of the sum over cells up to a threshold of 10⁻³.
+    saturated, subsaturated = placed_cloud_liquid_moment_parts(d, β, threshold, γ)
+    d.ν > 0 || return scaled_moment(d, β, threshold, saturated, subsaturated, one(d.ν))
     terms = map(gauss_hermite_nodes, gauss_hermite_weights) do ζ, w
         FT = typeof(threshold)
         f⁺ = 1 + d.ν * convert(FT, ζ)
         f⁻ = 1 - d.ν * convert(FT, ζ)
-        convert(FT, w) * (scaled_placed_moment(d, β, threshold, γ, f⁺) + scaled_placed_moment(d, β, threshold, γ, f⁻))
+        convert(FT, w) * (scaled_moment(d, β, threshold, saturated, subsaturated, f⁺) +
+                          scaled_moment(d, β, threshold, saturated, subsaturated, f⁻))
     end
     return sum(terms)
+end
+
+@inline function scaled_moment(d, β, threshold, saturated, subsaturated, f)
+    present = f > 0
+    fₛ = ifelse(present, f, one(f))
+    moment = saturated + ifelse(fₛ * d.subsaturated_liquid >= threshold, subsaturated, zero(subsaturated))
+    return ifelse(present, fₛ^β * moment, zero(f))
 end
 
 @inline function p3_ice_liquid_psychrometric_correction(qᵛ⁺ⁱ, q, T, constants)
@@ -382,10 +392,16 @@ end
 end
 
 @inline function placed_cloud_liquid_moment(d, β, threshold, γ = zero(β))
+    saturated, subsaturated = placed_cloud_liquid_moment_parts(d, β, threshold, γ)
+    return saturated + ifelse(d.subsaturated_liquid >= threshold, subsaturated, zero(subsaturated))
+end
+
+# The moment of the saturated part above the `threshold`, and that of the uniform subsaturated part without it
+@inline function placed_cloud_liquid_moment_parts(d, β, threshold, γ)
     FT = typeof(threshold)
     q̄ = d.qᶜˡ
     resolved = (q̄ > 0) & !d.degenerate
-    resolved || return ifelse(q̄ >= threshold, positive_power(q̄, β), zero(FT))
+    resolved || return (ifelse(q̄ >= threshold, positive_power(q̄, β), zero(FT)), zero(FT))
     s⁺ = d.positive_excess
     saturated_liquid = d.χ * q̄
     saturated_present = (saturated_liquid > 0) & (s⁺ > 0) & (d.f⁺ > 0)
@@ -404,9 +420,9 @@ end
     subsaturated_liquidₛ = ifelse(subsaturated_present, d.subsaturated_liquid, one(FT))
     ψₛ = ifelse(subsaturated_present, d.subsaturated_share, one(FT))
     subsaturated = d.f⁻ * ψₛ^γ * subsaturated_liquidₛ^β
-    subsaturated = ifelse(subsaturated_present & (d.subsaturated_liquid >= threshold), subsaturated, zero(FT))
+    subsaturated = ifelse(subsaturated_present, subsaturated, zero(FT))
 
-    return saturated + subsaturated
+    return saturated, subsaturated
 end
 
 #####
