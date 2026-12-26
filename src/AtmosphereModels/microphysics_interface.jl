@@ -548,7 +548,8 @@ interval is not known.
     c̃ = max(0, stage_remainder(i, j, k, G, stage, name))
     demand = Δt * max(0, first_loss)
     exhausted = demand > c̃
-    κ = ifelse(exhausted, c̃ / demand, one(c̃))
+    # The floor keeps 0 / 0 out of a compiled kernel, as in `patankar_fraction`.
+    κ = ifelse(exhausted, c̃ / max(demand, floatmin(typeof(demand))), one(c̃))
     rest = ifelse(exhausted, zero(c̃), c̃ - demand)
     φ = patankar_fraction(rest, Δt, other_loss)
     known = stage_interval_is_known(stage)

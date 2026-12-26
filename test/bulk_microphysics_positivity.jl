@@ -153,8 +153,7 @@ Base.promote_rule(::Type{NeverNaN{FT}}, ::Type{<:Real}) where FT = NeverNaN{FT}
     # Nothing is asked for, so all of it is granted
     @test patankar_fraction(o, Δt, o) == 1
     @test patankar_fraction(o, Δt, o, 0) == 1
-    # The first of the two fractions still divides content by demand without a floor
-    @test_broken sequential_sink_fractions(1, 1, 1, empty.ρq, budget.stage, Val(:ρq), o, o) == (1, 1)
+    @test sequential_sink_fractions(1, 1, 1, empty.ρq, budget.stage, Val(:ρq), o, o) == (1, 1)
 
     for b in (budget, gridless)
         @test sink_fraction(b, Val(:ρq), N(1), o, o) == 1
