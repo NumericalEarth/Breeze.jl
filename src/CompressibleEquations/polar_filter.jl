@@ -180,7 +180,7 @@ correct_polar_pressure_force!(::Nothing, substepper, model, Δτᵐ, Δτʷ) = n
 # applied F over Δτᵐ with the same (ρθ)′. The force at constant height is filtered, not the pressure on the
 # coordinate surfaces: over terrain the pressure of an atmosphere at rest varies along them, and a filter
 # would turn that into a force. Over terrain the change of the force also acts, over Δτʷ, on the contravariant
-# vertical momentum that the column solve advances.
+# vertical momentum that the column solve advances. `Δτʷ` is `nothing` where no column solve follows.
 function correct_polar_pressure_force!(filter::MaterializedPolarFilter, substepper, model, Δτᵐ, Δτʷ)
     ρu′, ρv′, ρw′ = substepper.momentum_perturbation
     correct_polar_pressure_force!(ρu′, ρw′, XDirection(), Center(), filter, substepper, model, Δτᵐ, Δτʷ)

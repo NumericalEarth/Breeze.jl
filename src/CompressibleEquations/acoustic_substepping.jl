@@ -2409,7 +2409,7 @@ close_horizontal_momentum_substeps!(::ForwardBackwardSubsteps, substepper, model
 function close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ)
     @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper,
                                                 regional_substep_view(model), Δτ, Δτ / 2)
-    correct_polar_pressure_force!(substepper.polar_filter, substepper, model, Δτ / 2, zero(Δτ))
+    correct_polar_pressure_force!(substepper.polar_filter, substepper, model, Δτ / 2, nothing)
     return nothing
 end
 

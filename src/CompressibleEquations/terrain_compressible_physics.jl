@@ -415,7 +415,7 @@ fill_predictor_halos!(ρθ′★, ::TerrainCompressibleDynamics, ::MultiRegionGr
 # carries the slope projection of the unfiltered force, so this adds that of the difference δF. The vertical
 # momentum ρw itself feels no filter. One more row than δF holds reads it through the interpolation in y.
 function project_polar_force_onto_slopes!(ρw̃′, grid, dynamics::TerrainCompressibleDynamics, direction, filter, δF, Δτʷ)
-    iszero(Δτʷ) && return nothing
+    isnothing(Δτʷ) && return nothing
     Nx, Ny, Nz = size(grid)
     rows = min(filter.rows + 1, Ny ÷ 2)
     parameters = KernelParameters((Nx, 2rows, Nz - 1), (0, 0, 1))
