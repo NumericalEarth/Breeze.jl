@@ -27,7 +27,7 @@
 #####
 
 using FFTW: FFTW
-using Oceananigans.Architectures: on_architecture
+using Oceananigans.Architectures: CPU, ReactantState, on_architecture
 using Oceananigans.Utils: KernelParameters
 using Oceananigans.Solvers.LinearAlgebra: mul!
 
@@ -46,13 +46,15 @@ PolarFilter(; latitude = 60) = PolarFilter(latitude)
 
 # A `PolarFilter` on a grid. The `rows` rows of cells next to each pole are packed, south then north, into
 # `buffer`, of size (Nx, 2rows, Nz). `y` faces take the faces on the equatorward side of the same cells.
-struct MaterializedPolarFilter{L, FT, C, S, W, B, K, P, F, I}
+struct MaterializedPolarFilter{L, FT, C, S, W, G, B, K, P, F, I}
     latitude :: L
     minimum_zonal_spacing :: FT
     rows :: Int
     force_correction_factors :: C    # (sₘ² - 1) / Nx at cell centers and at y faces
     slow_tendency_factors :: S       # sₘ² / Nx at cell centers and at y faces
     cluster_widths :: W              # cells per cluster of the scalar averages
+    largest_cluster :: Int
+    gradient_reach :: G              # levels on either side that the mean vertical gradient of a cluster spans
     buffer :: B
     clusters :: K                    # means over the cluster that starts at each cell
     spectrum :: P
@@ -72,6 +74,10 @@ materialize_polar_filter(grid, ::PolarFilter) =
     throw(ArgumentError("PolarFilter requires a LatitudeLongitudeGrid that is periodic in longitude, got $(summary(grid))"))
 
 const ZonallyPeriodicLatitudeLongitudeGrid = LatitudeLongitudeGrid{<:Any, Periodic, <:Any, <:Any}
+
+# Reactant translates the plans of host arrays when it traces a transform
+planning_array(arch, a) = a
+planning_array(::ReactantState, a) = Array(a)
 
 function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, filter::PolarFilter)
     arch = architecture(grid)
@@ -101,18 +107,23 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
     slow_tendency_factors = (center = device([transfer(m, φ)^2 / Nx for m in modes, φ in center_latitudes]),
                              face   = device([transfer(m, φ)^2 / Nx for m in modes, φ in face_latitudes]))
 
-    cluster_widths = on_architecture(arch, zonal_cluster_widths(Nx, center_latitudes, φ₀))
+    widths = zonal_cluster_widths(Nx, center_latitudes, φ₀)
+    cluster_widths = on_architecture(arch, widths)
+    gradient_reach = zeros(Int32, Nx, 2rows, Nz)
+    host_grid = on_architecture(CPU(), grid)
+    launch!(CPU(), host_grid, KernelParameters(size(gradient_reach), (0, 0, 0)), _compute_gradient_reach!,
+            gradient_reach, host_grid, widths, rows)
 
     buffer = on_architecture(arch, zeros(FT, Nx, 2rows, Nz))
     clusters = (mean = similar(buffer), height = similar(buffer), center = similar(buffer), gradient = similar(buffer))
     spectrum = on_architecture(arch, zeros(Complex{FT}, length(modes), 2rows, Nz))
-    forward_transform = FFTW.plan_rfft(buffer, 1)
-    backward_transform = FFTW.plan_brfft(spectrum, Nx, 1)
+    forward_transform = FFTW.plan_rfft(planning_array(arch, buffer), 1)
+    backward_transform = FFTW.plan_brfft(planning_array(arch, spectrum), Nx, 1)
 
     minimum_zonal_spacing = convert(FT, grid.radius * cosd(φ₀) * 2π / Nx)
 
-    return MaterializedPolarFilter(φ₀, minimum_zonal_spacing, rows, force_correction_factors, slow_tendency_factors, cluster_widths,
-                                   buffer, clusters, spectrum, forward_transform, backward_transform)
+    return MaterializedPolarFilter(φ₀, minimum_zonal_spacing, rows, force_correction_factors, slow_tendency_factors, cluster_widths, maximum(widths),
+                                   on_architecture(arch, gradient_reach), buffer, clusters, spectrum, forward_transform, backward_transform)
 end
 
 # The horizontal spacing that limits the acoustic substep
@@ -353,7 +364,7 @@ function average_polar_scalars!(filter::MaterializedPolarFilter, model)
         name in unfiltered && continue
         launch!(arch, grid, parameters, _pack_specific_value!, filter.buffer, filter.rows, grid.Ny, fields[name], ρ)
         launch!(arch, grid, parameters, _compute_cluster_means!, filter.clusters, grid,
-                filter.cluster_widths, filter.rows, ρ, filter.buffer, name === θ_name)
+                filter.cluster_widths, filter.gradient_reach, filter.rows, ρ, filter.buffer, name === θ_name)
         launch!(arch, grid, parameters, _average_zonal_clusters!, fields[name], grid,
                 filter.cluster_widths, filter.rows, ρ, filter.clusters)
     end
@@ -371,7 +382,7 @@ end
 
 # The mass-weighted means of c, of height and of the cell number over the w cells that start at i, and for a
 # `stratified` c its mean vertical gradient
-@kernel function _compute_cluster_means!(clusters, grid, widths, rows, ρ, c, stratified)
+@kernel function _compute_cluster_means!(clusters, grid, widths, reach, rows, ρ, c, stratified)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, grid.Ny, Center())
     w = @inbounds widths[n]
@@ -393,7 +404,7 @@ end
             clusters.mean[i, n, k] = content / mass
             clusters.height[i, n, k] = z₁ + height / mass
             clusters.center[i, n, k] = center / mass
-            clusters.gradient[i, n, k] = stratified ? vertical_cluster_gradient(i, j, k, n, grid, w, c) : zero(grid)
+            clusters.gradient[i, n, k] = stratified ? vertical_cluster_gradient(i, j, k, n, grid, w, reach[i, n, k], c) : zero(grid)
         end
     end
 end
@@ -430,7 +441,8 @@ end
     end
 end
 
-@inline function vertical_cluster_gradient(i, j, k, n, grid, w, c)
+# The number of levels above and below k that span the heights of the cluster
+@inline function cluster_gradient_reach(i, j, k, grid, w)
     lowest = center_height(i, j, k, grid)
     highest = lowest
     for l in 0:w-1
@@ -439,12 +451,22 @@ end
         highest = max(highest, z)
     end
 
-    k⁻ = max(k - 1, 1)
-    k⁺ = min(k + 1, grid.Nz)
-    while w * (highest - lowest) > summed_thickness(i, j, k⁻, k⁺, w, grid) && (k⁻ > 1 || k⁺ < grid.Nz)
-        k⁻ = max(k⁻ - 1, 1)
-        k⁺ = min(k⁺ + 1, grid.Nz)
+    reach = 1
+    while w * (highest - lowest) > summed_thickness(i, j, max(k - reach, 1), min(k + reach, grid.Nz), w, grid) && (k - reach > 1 || k + reach < grid.Nz)
+        reach += 1
     end
+    return reach
+end
+
+@kernel function _compute_gradient_reach!(reach, grid, widths, rows)
+    i, n, k = @index(Global, NTuple)
+    j = packed_row(n, rows, grid.Ny, Center())
+    @inbounds reach[i, n, k] = cluster_gradient_reach(i, j, k, grid, widths[n])
+end
+
+@inline function vertical_cluster_gradient(i, j, k, n, grid, w, reach, c)
+    k⁻ = max(k - reach, 1)
+    k⁺ = min(k + reach, grid.Nz)
 
     δc = zero(grid)
     @inbounds for l in 0:w-1
