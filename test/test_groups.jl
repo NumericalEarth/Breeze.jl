@@ -43,6 +43,7 @@ const TEST_GROUPS = Dict(
         "p3_reference_process_routing",
         "parcel_microphysics_coupling",
         "piecewise_linear_stretching",
+        "polar_filter",
         "predicted_particle_properties_negligible_cloud",
         "quality_assurance",
         "reference_states",
