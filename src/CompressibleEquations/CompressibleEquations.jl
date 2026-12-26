@@ -67,7 +67,7 @@ using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceFi
                     KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: rnode, znode, halo_size
-using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ,
+using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
                               ∂zᶜᶜᶜ, ∂zᶜᶜᶠ, divᶜᶜᶜ
 using Oceananigans.Utils: prettysummary, launch!, KernelParameters, @apply_regionally, construct_regionally
 
@@ -92,7 +92,7 @@ using Breeze.Thermodynamics: absolute_zero_latent_heat, mixture_heat_capacity, m
                              LiquidIceDensityState
 using Breeze.Utils: @regional, TYPEDSIGNATURES_WITH_DEFAULTS, unval
 
-using ReactantCore: @trace
+using ReactantCore: @trace, Binomial
 
 include("time_discretizations.jl")
 include("compressible_dynamics.jl")

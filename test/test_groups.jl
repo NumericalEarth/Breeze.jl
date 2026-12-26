@@ -34,7 +34,6 @@ const TEST_GROUPS = Dict(
         "liquid_ice_potential_temperature",
         "mean_solar_zenith_angle",
         "microphysics_relaxation",
-        "moist_air_buoyancy",
         "moist_momentum_coupling",
         "numerical_radiation",
         "overlying_atmosphere_column",

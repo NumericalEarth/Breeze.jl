@@ -412,6 +412,17 @@ AtmosphereModels.ice_mass_fraction(::WPNE2M, model) = nothing
     return nothing
 end
 
+# Number of the cloud droplet distribution that `CM2.pdf_cloud_parameters_mass` describes.
+# CloudMicrophysics 0.53 bounds the mean droplet mass of that distribution to
+# `[xc_min, xc_max]`, so that it holds the cloud mass with a number that differs from the
+# state number `N` where `ρ q / N` is out of bounds. Earlier versions do not bound the mean
+# mass, and the distribution has the state number.
+@static if isdefined(CM2, :bounded_number)
+    @inline cloud_distribution_number(pdf_c, q, ρ, N) = CM2.bounded_number(pdf_c, q, ρ, N)
+else
+    @inline cloud_distribution_number(pdf_c, q, ρ, N) = N
+end
+
 @inline function cloud_terminal_velocity(
     pdf_c, (; ρw, grav, ν_air), q_liq, ρₐ, N_liq,
 )
@@ -424,13 +435,14 @@ end
 
     (; νc, μc) = pdf_c
     (; Bc) = CM2.pdf_cloud_parameters_mass(pdf_c, q_liq, ρₐ, N_liq)
+    N̄_liq = cloud_distribution_number(pdf_c, q_liq, ρₐ, N_liq)
 
     prefactor = FT(1 / 18) * (6 / ρw / π)^FT(2 / 3) * (ρw / ρₐ - 1) * grav / ν_air
 
     vt0 = ifelse(N_liq < ϵ, FT(0),
-        prefactor * CloudMicrophysics.DistributionTools.generalized_gamma_Mⁿ(νc, μc, Bc, N_liq, FT(2 / 3)) / N_liq)
+        prefactor * CloudMicrophysics.DistributionTools.generalized_gamma_Mⁿ(νc, μc, Bc, N̄_liq, FT(2 / 3)) / N̄_liq)
     vt1 = ifelse(q_liq < ϵ, FT(0),
-        prefactor * CloudMicrophysics.DistributionTools.generalized_gamma_Mⁿ(νc, μc, Bc, N_liq, FT(5 / 3)) / ρₐ / q_liq)
+        prefactor * CloudMicrophysics.DistributionTools.generalized_gamma_Mⁿ(νc, μc, Bc, N̄_liq, FT(5 / 3)) / ρₐ / q_liq)
 
     return (vt0, vt1)
 end
@@ -577,11 +589,10 @@ end
     dNʳ_evap = evap.evap_rate_0
 
     # Collection: cloud liquid ↔ rain
-    au = CM2.autoconversion(sb.acnv, sb.pdf_c, max(0, qᶜˡ), max(0, qʳ), ρ, Nᶜˡ)
+    # Autoconversion and cloud self-collection (number only)
+    (; au, sc) = CM2.autoconversion_and_cloud_liquid_self_collection(sb, max(0, qᶜˡ), max(0, qʳ), ρ, Nᶜˡ)
+    dNᶜˡ_sc = sc
     ac = CM2.accretion(sb, max(0, qᶜˡ), max(0, qʳ), ρ, Nᶜˡ)
-
-    # Cloud self-collection (number only)
-    dNᶜˡ_sc = CM2.cloud_liquid_self_collection(sb.acnv, sb.pdf_c, max(0, qᶜˡ), ρ, au.dN_lcl_dt)
 
     # Rain self-collection and breakup (number only)
     dNʳ_sc = CM2.rain_self_collection(sb.pdf_r, sb.self, max(0, qʳ), ρ, Nʳ)

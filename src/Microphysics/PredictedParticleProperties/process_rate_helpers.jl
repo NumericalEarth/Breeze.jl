@@ -19,14 +19,18 @@ Compute proportional rescaling factor for sink rates so that
 `total_sink × dt_safety` does not exceed `available_mass`.
 
 Returns 1 when sinks are within budget, or `available_mass / (total_sink × dt_safety)`
-when they exceed it. All arguments must be positive or zero.
+when they exceed it, however small the demand. A negative `available_mass` counts as none.
+The denominator is never below `available_mass` or `√floatmin`, so neither the factor nor its
+derivative overflows in the branch `ifelse` discards.
 GPU-compatible: uses `ifelse` instead of branching.
 """
 @inline function sink_limiting_factor(total_sink, available_mass, dt_safety)
+    FT = typeof(available_mass)
     projected = total_sink * dt_safety
-    return ifelse(projected > available_mass,
-                  available_mass / max(projected, eps(typeof(available_mass))),
-                  one(typeof(available_mass)))
+    available = max(0, available_mass)
+    return ifelse(projected > available,
+                  available / max(projected, available, sqrt(floatmin(FT))),
+                  one(FT))
 end
 
 @inline function p3_ice_saturation_specific_humidity(T, ρᵗʰ, constants, freezing_temperature, qᵛ⁺ˡ)
@@ -250,6 +254,8 @@ end
     ℂᵈⁱᶠᶠ = ifelse(x < 0, FT(parameters.calibration_factor_sublimation), FT(parameters.calibration_factor_deposition))
     ωⁱ = ℂᵈⁱᶠᶠ * εⁱ / ξⁱ
     relaxed = ωⁱ * x / (1 + ξⁱ * ωⁱ * Δt)
+    # No deposition onto dry ice above freezing, as in `coupled_saturation_adjustment_rates`
+    relaxed = ifelse(T_after > freezing_temperature, min(relaxed, zero(FT)), relaxed)
     return ifelse(εⁱ > 0, relaxed, dep)
 end
 

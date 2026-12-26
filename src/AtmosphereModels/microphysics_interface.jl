@@ -28,7 +28,7 @@ using Breeze.Utils: sum_properties
 
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.BoundaryConditions: BoundaryCondition, NormalFlow
-using Oceananigans.Fields: set!, ZeroField, ZFaceField
+using Oceananigans.Fields: Field, set!, ZeroField, ZFaceField
 using Oceananigans.Operators: Azᶜᶜᶠ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ, V⁻¹ᶜᶜᶜ, δzᵃᵃᶜ
 
 #####
@@ -338,6 +338,14 @@ finite before the first time step.
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
+The time by which the current state is ahead of the state that the coming stage starts from:
+zero where the stage starts from the current state.
+"""
+@inline stage_elapsed_time(timestepper, clock) = zero(stage_time_step(timestepper, clock))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
 The tendencies that the coming stage applies along with `Gⁿ` but that `timestepper` holds
 apart from it while the microphysical tendencies are built, keyed by prognostic name, or
 `nothing` (the default) where `Gⁿ` holds every other tendency by then.
@@ -347,25 +355,28 @@ apart from it while the microphysical tendencies are built, keyed by prognostic 
 """
 $(TYPEDEF)
 
-The state that the coming stage starts from, the interval `Δt` it advances over, and the
-tendencies it applies that are held apart from `Gⁿ`, for kernels that build tendencies. See
-[`stage_start_value`](@ref) and [`accumulated_tendency`](@ref).
+The state that the coming stage starts from, the interval `Δt` it advances over, the
+tendencies it applies that are held apart from `Gⁿ`, and the `elapsed` time from the state it
+starts from to the current one, for kernels that build tendencies. See
+[`stage_start_value`](@ref), [`accumulated_tendency`](@ref) and [`stage_elapsed_time`](@ref).
 """
-struct StageStart{I, C, B, T, S}
+struct StageStart{I, C, B, T, S, E}
     initial :: I       # fields at the start of the time step, or `nothing` if no stage starts from them
     current :: C       # fields now
     from_initial :: B  # whether the coming stage starts from `initial`
     Δt :: T            # interval of the coming stage
     separate_tendencies :: S  # tendencies the coming stage applies that `Gⁿ` does not hold, or `nothing`
+    elapsed :: E       # time from the state the stage starts from to the current one
 end
 
-StageStart(initial, current, from_initial, Δt) = StageStart(initial, current, from_initial, Δt, nothing)
+StageStart(initial, current, from_initial, Δt, separate_tendencies=nothing) =
+    StageStart(initial, current, from_initial, Δt, separate_tendencies, zero(Δt))
 
-# `from_initial` and `Δt` are adapted too: under Reactant both are traced numbers
+# `from_initial`, `Δt` and `elapsed` are adapted too: under Reactant they are traced numbers
 # that the kernel adaptor must convert.
 Adapt.adapt_structure(to, s::StageStart) =
     StageStart(adapt(to, s.initial), adapt(to, s.current), adapt(to, s.from_initial), adapt(to, s.Δt),
-               adapt(to, s.separate_tendencies))
+               adapt(to, s.separate_tendencies), adapt(to, s.elapsed))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -377,11 +388,13 @@ function StageStart(model, select)
     timestepper = model.timestepper
     grid = model.grid
     Δt = kernel_time_step(grid.architecture, grid, stage_time_step(timestepper, model.clock))
+    elapsed = kernel_time_step(grid.architecture, grid, stage_elapsed_time(timestepper, model.clock))
     return StageStart(select_fields(select, initial_state_fields(timestepper, model)),
                       select(prognostic_fields(model)),
                       stage_starts_from_initial_state(timestepper, model.clock),
                       Δt,
-                      select_fields(select, separate_stage_tendencies(timestepper, model)))
+                      select_fields(select, separate_stage_tendencies(timestepper, model)),
+                      elapsed)
 end
 
 select_fields(select, ::Nothing) = nothing
@@ -938,6 +951,17 @@ end
 @inline function update_microphysical_auxiliaries!(μ, i, j, k, grid, microphysics, ℳ::NothingMicrophysicalState, ρ, 𝒰, constants)
     return nothing
 end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Update the auxiliary fields of `microphysics` that are not local to a grid point, such as a
+reduction over each column, from the current state of `model`. Called by `update_state!`
+after `model.temperature` and the pointwise auxiliary fields
+([`update_microphysical_auxiliaries!`](@ref)) are computed, and before their halos are filled.
+Does nothing by default.
+"""
+update_microphysical_column_auxiliaries!(microphysics, model) = nothing
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -1705,10 +1729,26 @@ Building the returned `Field` assembles a kernel operation, so construct it once
 Arguments:
 - `model`: An [`AtmosphereModel`](@ref) with a microphysics scheme
 
-The generic method is implemented in `Breeze.Advection`, which owns the flux kernel and is
+The generic methods are implemented in `Breeze.Advection`, which owns the flux kernel and is
 loaded after this module.
 """
 bottom_precipitation_flux(model) = bottom_precipitation_flux(model, model.microphysics)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return only the liquid or the frozen part of the bottom precipitation flux, with the same phase
+names as [`precipitation_rate`](@ref). The frozen part is the ice fraction of every sedimenting
+condensate (see [`condensate_liquid_fraction`](@ref)), and the liquid part is the rest of the flux.
+
+Arguments:
+- `model`: An [`AtmosphereModel`](@ref) with a microphysics scheme
+- `phase`: Either `:liquid` or `:ice`
+"""
+bottom_precipitation_flux(model, phase::Symbol) = bottom_precipitation_flux(model, model.microphysics, Val(phase))
+
+bottom_precipitation_flux(model, microphysics, ::Val{:liquid}) =
+    Field(bottom_precipitation_flux(model, microphysics) - bottom_precipitation_flux(model, microphysics, Val(:ice)))
 
 #####
 ##### Precipitation flux profile diagnostic

@@ -85,6 +85,7 @@ one_cell_fields(values) = NamedTuple{p3_density_names}(map(v -> fill(v, 1, 1, 1)
     @testset "Δt = $Δt s" for Δt in (5, 11.25, 45, 200)
         Δt = FT(Δt)
         negative = zeros(Int, length(p3_density_names))
+        rime_above_ice = 0
         water_imbalance = zero(FT)
 
         for _ in 1:2000
@@ -121,6 +122,7 @@ one_cell_fields(values) = NamedTuple{p3_density_names}(map(v -> fill(v, 1, 1, 1)
             c⁺ = c̃ .+ Δt .* Gᵖ
             tolerance = roundoff .* (abs.(c̃) .+ ρ .* abs.(specific) .+ Δt .* abs.(Gᵖ))
             negative .+= c⁺ .< .-tolerance
+            rime_above_ice += c⁺[7] > c⁺[5] + tolerance[7] + tolerance[5]
 
             # Vapor, cloud, rain, ice and the liquid on ice exchange mass among themselves only.
             water_tendencies = (Gᵖ[1], Gᵖ[2], Gᵖ[3], Gᵖ[5], Gᵖ[9])
@@ -129,6 +131,7 @@ one_cell_fields(values) = NamedTuple{p3_density_names}(map(v -> fill(v, 1, 1, 1)
         end
 
         @test all(negative .== 0)
+        @test rime_above_ice == 0
         @test water_imbalance < roundoff
     end
 end
@@ -1009,4 +1012,223 @@ end
     # cloud droplet number reaches -6e-21 m⁻³ where its sinks remove all of it
     @test all(minima[name] ≥ -eps(Float64) * maxima[name] for name in names)
     @test minimum(model.moisture_density) > 0
+end
+
+#####
+##### The coupled rain / ice / coating budgets admit their withdrawals
+#####
+##### Rain is credited with the shedding and melting of ice, which the ice and coating budgets
+##### reduce afterwards. The gridless rates, applied over `sink_limiting_timescale`, must still
+##### leave every water species non-negative and conserve total water.
+#####
+
+function gridless_p3_parcel(p3, constants, T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ, nʳ, nⁱ, ρᶠ)
+    FT = typeof(T)
+    q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ + qʷⁱ, qⁱ)
+    𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, FT(1e5), p), T, constants)
+    ρ = density(𝒰, constants)
+    z = zero(FT)
+    ℳ = P3MicrophysicalState(qᶜˡ, FT(p3.cloud.number_concentration) / ρ, qʳ, nʳ, qⁱ, nⁱ,
+                             qᶠ, qᶠ / ρᶠ, qʷⁱ, z, z, z)
+    return ρ, 𝒰, ℳ
+end
+
+# The water species after the gridless rates act for `sink_limiting_timescale`.
+function gridless_water_update(p3, constants, T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ, nʳ, nⁱ, ρᶠ)
+    ρ, 𝒰, ℳ = gridless_p3_parcel(p3, constants, T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ, nʳ, nⁱ, ρᶠ)
+    rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants)
+    parameters = p3.process_rates
+    Δt = parameters.sink_limiting_timescale
+    tendencies = (PPP.tendency_ρqᵛ(rates, ρ), PPP.tendency_ρqᶜˡ(rates, ρ),
+                  PPP.tendency_ρqʳ(rates, ρ, parameters), PPP.tendency_ρqⁱ(rates, ρ),
+                  PPP.tendency_ρqʷⁱ(rates, ρ, parameters))
+    return (qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ) .+ (Δt / ρ) .* tendencies
+end
+
+@testset "Coupled P3 donor budgets do not overdraw rain [$FT]" for FT in (Float32, Float64)
+    constants = ThermodynamicConstants(FT)
+    p3 = PredictedParticlePropertiesMicrophysics(FT)
+    long_interval = PredictedParticlePropertiesMicrophysics(FT;
+        process_rates = PPP.ProcessRate(FT; thermodynamic_constants = constants, sink_limiting_timescale = 100))
+
+    # Melting, rimed ice with a thick liquid coating just below freezing, whose shedding
+    # is credited to rain before the coating budget cuts it.
+    cases = ((p3, FT.((273.1, 80000, 1.2e-4, 0, 1.5e-4, 0.014, 0.0032, 0.0052, 5.6, 17000, 700))),
+             (long_interval, FT.((270, 93000, 4.6e-4, 1e-11, 3.7e-4, 0.0075, 0.0023, 0.0064, 72, 26000, 330))))
+
+    @testset "single interval" for (scheme, state) in cases
+        T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ, nʳ, nⁱ, ρᶠ = state
+        before = (qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ)
+        after = gridless_water_update(scheme, constants, state...)
+        tolerance = 100 * eps(FT) * sum(before)
+        @test all(after .≥ -tolerance)
+        @test abs(sum(after) - sum(before)) ≤ tolerance
+    end
+
+    # Successive intervals of the parcel, each starting from the water the last one left.
+    @testset "successive intervals" begin
+        T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, qᶠ, nʳ, nⁱ, ρᶠ = last(first(cases))
+        water = (qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ)
+        total = sum(water)
+        tolerance = 100 * eps(FT) * total
+        for _ in 1:3
+            qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ = max.(water, zero(FT))
+            water = gridless_water_update(p3, constants, T, p, qᵛ, qᶜˡ, qʳ, qⁱ, qʷⁱ, min(qᶠ, qⁱ), nʳ, nⁱ, ρᶠ)
+            @test all(water .≥ -tolerance)
+            @test abs(sum(water) - total) ≤ tolerance
+        end
+    end
+end
+
+#####
+##### A multistage update keeps the rime within the dry ice
+#####
+##### Fully rimed ice in air supersaturated with respect to ice, warmed through freezing. The
+##### first stages grow pristine ice by deposition, so the later stages see a rime fraction below
+##### one, while every stage restarts from the fully rimed state at the start of the time step.
+#####
+
+@testset "Multistage P3 update keeps rime within dry ice [$FT]" for FT in (Float32, Float64)
+    p3 = PredictedParticlePropertiesMicrophysics(FT)
+    constants = ThermodynamicConstants(FT)
+    ρ, T₀, qⁱ = FT(1.2), FT(272.5), FT(0.001)
+    qᵛ = FT(1.05) * saturation_specific_humidity(T₀, ρ, constants, PlanarIceSurface())
+    z = zero(FT)
+    start = ρ .* (qᵛ, z, z, z, qⁱ, FT(1e5), qⁱ, qⁱ / 400, z)
+    reference = LiquidIceDensityState(z, MoistureMassFractions(qᵛ, z, qⁱ), FT(1e5), ρ)
+    θ₀ = with_temperature(reference, T₀, constants).potential_temperature
+    initial = one_cell_fields(start)
+    G = one_cell_fields(map(zero, start))
+    Δt = FT(60)
+    current = start
+    θ = θ₀
+
+    # The Wicker-Skamarock stages restart from the state at the start of the time step, and each
+    # sees the state at the end of the stage before it, warmed at 1 K per minute.
+    for (n, β) in enumerate((1//3, 1//2, 1))
+        δ = FT(β * Δt)
+        stage = StageStart(initial, one_cell_fields(current), n > 1, δ)
+        qᵛ, qᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ = current ./ ρ
+        rime = PPP.consistent_rime_state(p3, qⁱ, qᶠ, bᶠ)
+        ℳ = P3MicrophysicalState(qᶜˡ, FT(p3.cloud.number_concentration), qʳ, nʳ, qⁱ, nⁱ,
+                                 rime.qᶠ, rime.bᶠ, qʷⁱ, z, z, z)
+        𝒰 = LiquidIceDensityState(θ, MoistureMassFractions(qᵛ, qᶜˡ + qʳ + qʷⁱ, qⁱ), FT(1e5), ρ)
+        properties = PPP.p3_process_properties(p3, ρ, ℳ)
+        rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants, properties,
+                                         temperature(𝒰, constants), z, z,
+                                         nothing, PPP.GridLiquidRelaxationStage(1, 1, 1, G, stage))
+        φ = PPP.p3_sink_fractions(1, 1, 1, G, stage, p3, ρ, ℳ, properties, rates)
+        rates = PPP.patankar_limited_rates(rates, φ)
+        result = PPP.p3_tendencies(p3, ρ, ℳ, properties, rates)
+        relaxations = PPP.p3_number_relaxations(1, 1, 1, G, stage, p3, ρ, ℳ, properties, rates, result)
+        limits = PPP.p3_rime_limits(1, 1, 1, G, stage, result)
+        Gᵖ = (result.tendency_ρqᵛ, result.tendency_ρqᶜˡ, result.tendency_ρqʳ,
+              result.tendency_ρnʳ + relaxations.rain, result.tendency_ρqⁱ,
+              result.tendency_ρnⁱ + relaxations.ice, result.tendency_ρqᶠ + limits.mass,
+              result.tendency_ρbᶠ + limits.volume, result.tendency_ρqʷⁱ)
+        current = start .+ δ .* Gᵖ
+        θ = θ₀ + δ / 60
+
+        tolerance = 10 * eps(FT) * current[5]
+        @test current[7] ≤ current[5] + tolerance
+        @test current[8] ≥ 0
+        water = sum(current[m] for m in (1, 2, 3, 5, 9))
+        @test water ≈ sum(start[m] for m in (1, 2, 3, 5, 9)) rtol = 100 * eps(FT)
+    end
+end
+
+# Exercise the tendency write, including its rounding, before advancing the stage.
+function rime_stage_write(stage, transport, ice_rate, rime_rate)
+    FT = typeof(stage.Δt)
+    z = zero(FT)
+    p3 = PredictedParticlePropertiesMicrophysics(FT)
+    G = merge(one_cell_fields(ntuple(_ -> z, 9)), deepcopy(transport))
+    result = PPP.P3TendencyResult(z, z, z, z, ice_rate, z, rime_rate, rime_rate / 512, z, z, -ice_rate, z)
+    limits = PPP.p3_rime_limits(1, 1, 1, G, stage, result)
+    PPP.add_p3_tendencies!(G, 1, 1, 1, nothing, p3, result, (; rain=z, ice=z), limits)
+    @test G.ρqⁱ[1] == transport.ρqⁱ[1] + ice_rate
+    @test G.ρqᵛ[1] == -ice_rate
+    start = stage.from_initial ? stage.initial : stage.current
+    ice = start.ρqⁱ[1] + stage.Δt * G.ρqⁱ[1]
+    rime = start.ρqᶠ[1] + stage.Δt * G.ρqᶠ[1]
+    volume = start.ρbᶠ[1] + stage.Δt * G.ρbᶠ[1]
+    return (; ice, rime, volume, limits)
+end
+
+rime_fields(ice, rime) = (; ρqⁱ = fill(ice, 1, 1, 1), ρqᶠ = fill(rime, 1, 1, 1), ρbᶠ = fill(rime / 512, 1, 1, 1))
+
+@testset "Fully rimed receiver on the first SSPRK3 stage" begin
+    # Bounded WENO5 transport into a fully rimed cell and a common sublimation sink (AEFS-1881).
+    # Each row gives the opening density, ice and rime transport rates, and sublimation rate.
+    cases = (
+        (0.00006300000000000001, 7.686681399770514e-7, 7.686681399770514e-7, 0.000005948602483014261), # eqRise
+        (0.000012, 8.343947581764338e-9, 8.343947581764338e-9, 0.0000010933868889337234), # eqReverse
+        (0.00006300000000000001, 7.765796985701814e-7, 7.686681399770514e-7, 0.000005950806438599448), # near
+        (0.00006300000000000001, 7.88554669320262e-7, 7.686681399770514e-7, 0.000005954139578653821), # far
+        (0.00006300000000000001, 7.072851566315431e-7, 7.686681399770514e-7, 0.0000059314530003948305), # rise
+        (0.000012, 7.089551473230518e-7, 7.501656414429185e-7, 0.0000012), # fall
+        (0.000012, 1.8661327424013246e-9, 8.343947581764338e-9, 0.0000010914640685786895), # reverse
+        (0.00006300000000000001, 0.0000013252331007758437, 0.0000013722146516839222, 8.387677461426255e-7), # sparse
+    )
+
+    for (opening, ice, rime, loss) in cases
+        stage = StageStart(nothing, rime_fields(opening, opening), false, 6.0)
+        G = rime_fields(ice, rime)
+        written = rime_stage_write(stage, G, -loss, -loss)
+        @test written.rime == min(written.ice, opening + stage.Δt * (rime - loss))
+        @test written.volume ≈ written.rime / 512
+        if rime ≤ ice
+            @test iszero(written.limits.mass)
+            @test iszero(written.limits.volume)
+        end
+    end
+end
+
+@testset "Unrimed ice export on the last acoustic RK3 stage [$FT]" for FT in (Float32, Float64)
+    # The stage restarts empty even though the intermediate state contains pristine ice.
+    # Common freezing supplies both moments. Only deposition can cover the export (AEFS-1882).
+    initial = rime_fields(zero(FT), zero(FT))
+    current = rime_fields(FT(4e-8), FT(3e-8))
+    stage = StageStart(initial, current, true, one(FT))
+    G = rime_fields(FT(-1.82e-9), FT(-1.8e-9))
+    freezing = FT(3.6e-8)
+    threshold = G.ρqᶠ[1] - G.ρqⁱ[1]
+    for deposition in (zero(FT), threshold, 2 * threshold)
+        written = rime_stage_write(stage, G, freezing + deposition, freezing)
+        @test 0 < written.rime == min(written.ice, G.ρqᶠ[1] + freezing)
+        @test written.volume ≈ written.rime / 512
+        if written.ice ≥ G.ρqᶠ[1] + freezing
+            @test iszero(written.limits.mass)
+            @test iszero(written.limits.volume)
+        end
+    end
+end
+
+@testset "Rounded rime bound and separate transport [$FT]" for FT in (Float32, Float64)
+    z = zero(FT)
+    empty = rime_fields(z, z)
+    stage = StageStart(nothing, empty, false, one(FT))
+    # Adding a rounded difference back to the larger rate need not recover the smaller one.
+    written = rime_stage_write(stage, rime_fields(FT(1e-10), FT(1e-7)), z, z)
+    @test written.rime == written.ice
+    @test written.volume ≈ written.rime / 512
+
+    # The stepper adds this transport separately. Only the correction belongs in G.
+    separate = rime_fields(FT(1), FT(2))
+    stage = StageStart(nothing, empty, false, one(FT), separate)
+    written = rime_stage_write(stage, empty, FT(3), FT(3))
+    @test written.rime + separate.ρqᶠ[1] == written.ice + separate.ρqⁱ[1] == FT(4)
+    @test written.volume + separate.ρbᶠ[1] ≈ FT(4) / 512
+end
+
+@testset "Rime limits before the stage interval is known" begin
+    empty = rime_fields(0.0, 0.0)
+    for Δt in (0.0, Inf, NaN)
+        stage = StageStart(nothing, empty, false, Δt)
+        result = (; tendency_ρqⁱ = 0.0, tendency_ρqᶠ = -1.0, tendency_ρbᶠ = -1 / 512)
+        limits = PPP.p3_rime_limits(1, 1, 1, empty, stage, result)
+        @test iszero(limits.mass)
+        @test iszero(limits.volume)
+        @test limits.mass_tendency == -1.0
+    end
 end

@@ -188,6 +188,12 @@ function parse_commandline()
                    "--device GPU, without --ad)."
             action = :store_true
 
+        "--profile"
+            help = "After each Reactant time-stepping case is timed, run its compiled program once " *
+                   "more under Reactant's xprof profiler, writing the trace to " *
+                   "profiles/<benchmark name>/ (benchmark mode). The timed run is not profiled."
+            action = :store_true
+
         "--dump_mlir"
             help = "Dump the input and output of every MLIR pass pipeline of each Reactant " *
                    "time-stepping compile to mlir_dumps/<benchmark name>/ (benchmark mode). " *
@@ -521,17 +527,19 @@ function run_benchmarks(args; kernel_cases = [])
             # latter keeps kernels as XLA custom calls instead of raising them to
             # StableHLO), and, next to raise=false, the optimize=:kernelad
             # pipeline, which also keeps the kernels as kernel calls. Unraised
-            # kernels need the CUDA custom-call path, so they are skipped on TPU,
-            # and for AD, which this mode only runs on raised kernels. Vanilla is
-            # eager — raise does not apply.
+            # kernels need the CUDA custom-call path, so they are skipped on TPU.
+            # AD differentiates either the raised kernels or, with kernelad, the
+            # kernel bodies; raise=false alone cannot be differentiated. Vanilla
+            # is eager — raise does not apply.
             configs = if backend_name == "reactant"
                 raised = ("reactant raise=true", "reactant-raise", true, true)
-                if device == "TPU" || mode == "scalar_tendency_ad"
+                kernelad = ("reactant kernelad", "reactant-kernelad", false, :kernelad)
+                if device == "TPU"
                     [raised]
+                elseif mode == "scalar_tendency_ad"
+                    [raised, kernelad]
                 else
-                    [raised,
-                     ("reactant raise=false", "reactant-noraise", false, true),
-                     ("reactant kernelad", "reactant-kernelad", false, :kernelad)]
+                    [raised, ("reactant raise=false", "reactant-noraise", false, true), kernelad]
                 end
             else
                 [(backend_name, backend_name, true, true)]
@@ -615,6 +623,8 @@ function run_benchmarks(args; kernel_cases = [])
             Reactant.MLIR.IR.DUMP_MLIR_ALWAYS[] = true
         end
 
+        profile_dir = args["profile"] && reactant_stepping ? mkpath(joinpath(@__DIR__, "profiles", name)) : nothing
+
         # Run based on mode
         result = if mode == "benchmark"
             benchmark_time_stepping(model;
@@ -631,6 +641,7 @@ function run_benchmarks(args; kernel_cases = [])
                                     ad=args["ad"],
                                     kernels,
                                     checkpointing,
+                                    profile_dir,
                                     )
         elseif mode == "simulate"
             run_benchmark_simulation(model;

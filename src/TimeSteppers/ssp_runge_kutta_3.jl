@@ -158,7 +158,9 @@ function launch_ssp_rk3_substep!(model, Δt, α)
     thermodynamic_name = thermodynamic_density_name(model.formulation)
     rounding = model.timestepper.rounding
 
-    for (field_number, (name, u, u⁰, G)) in enumerate(zip(names, prognostic, U⁰, Gⁿ))
+    field_numbers = ntuple(identity, Val(length(names)))
+
+    map(field_numbers, names, values(prognostic), values(U⁰), values(Gⁿ)) do field_number, name, u, u⁰, G
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
         launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, α, key)
 
@@ -166,12 +168,13 @@ function launch_ssp_rk3_substep!(model, Δt, α)
         # density) are advanced explicitly and have no diffusivity to apply; momentum and every
         # scalar take the solve, momentum with `field_index = nothing` (viscosity) and the
         # scalars with their position in the closure's scalar names (see `closure_scalar_index`).
-        skip_vertical_diffusion(model, name) && continue
+        skip_vertical_diffusion(model, name) && return nothing
 
         # The thermodynamic variable's solve waits for the tracers' solves (see below).
-        name === thermodynamic_name && continue
+        name === thermodynamic_name && return nothing
 
         implicit_stage_step!(model, name, u, α * Δt)
+        return nothing
     end
 
     # The tracers' solves have just moved sedimenting condensate implicitly. Move its content
@@ -255,9 +258,7 @@ Copy prognostic fields to `U⁰` storage for use in later RK3 stages.
 """
 function store_initial_state!(model)
     U⁰ = model.timestepper.U⁰
-    for (u⁰, u) in zip(U⁰, prognostic_fields(model))
-        copy_parent!(u⁰, u)
-    end
+    map(copy_parent!, values(U⁰), values(prognostic_fields(model)))
     return nothing
 end
 

@@ -246,8 +246,8 @@ The P3 scheme requires the following fields on `grid`:
   allocated alongside its own prognostic
 
 **Surface temperature** (`surface_temperature`): one value per column for
-Hallett–Mossop splintering, refreshed by `compute_p3_surface_temperature!` before
-each stage's microphysical tendencies.
+Hallett–Mossop splintering, refreshed by `compute_p3_surface_temperature!` whenever
+`update_state!` computes the temperature, which precedes each stage's microphysical tendencies.
 
 **Sedimentation velocities** (`wᶜˡ`, `wⁿᶜˡ`, `wʳ`, `wⁿʳ`, `wⁱ`, `wⁿⁱ`):
 z-Face fields, because the scalar flux divergence consumes them as advecting velocities at
@@ -762,8 +762,8 @@ end
 
 # `G` is the reduced tuple from `p3_tendency_fields`. The sums land on top of the
 # advection, diffusion and forcing the scalar kernels have already written. `relaxations`
-# and `rime` are the number relaxations and rime limits (see `p3_driver.jl`), added after
-# the process tendency of the field they correct.
+# and `rime` supply the number and rime corrections (see `p3_driver.jl`). The rime mass
+# tendency is already summed so it can match the dry ice tendency exactly.
 #
 # Every sum is formed before any is stored. The compiler cannot tell that the tendency
 # fields do not alias, so a load that follows a store is issued again; loading first lets
@@ -775,7 +775,7 @@ end
         Gρnʳ  = G.ρnʳ[i, j, k]  + result.tendency_ρnʳ + relaxations.rain
         Gρqⁱ  = G.ρqⁱ[i, j, k]  + result.tendency_ρqⁱ
         Gρnⁱ  = G.ρnⁱ[i, j, k]  + result.tendency_ρnⁱ + relaxations.ice
-        Gρqᶠ  = G.ρqᶠ[i, j, k]  + result.tendency_ρqᶠ + rime.mass
+        Gρqᶠ  = rime.mass_tendency
         Gρbᶠ  = G.ρbᶠ[i, j, k]  + result.tendency_ρbᶠ + rime.volume
         Gρqʷⁱ = G.ρqʷⁱ[i, j, k] + result.tendency_ρqʷⁱ
         Gρqᵛ  = G.ρqᵛ[i, j, k]  + result.tendency_ρqᵛ

@@ -31,7 +31,7 @@ Reactant.set_default_backend(default_arch isa GPU ? "gpu" : "cpu")
 
 # Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
 # slower to compile.
-Reactant.Compiler.WHILE_UNROLL_THRESHOLD[] = 2
+const compile_options = Reactant.CompileOptions(; unroll_threshold=2)
 
 struct CountingRadiation{S, F, C, V}
     schedule :: S
@@ -115,7 +115,7 @@ column_state(model) = map(f -> Array(interior(f)), (model.temperature, model.mic
         for window! in (prepared_window!, first_step_window!)
             model = scheduled_radiation_column(ReactantState(), schedule)
             before = radiation_updates(model)
-            Reactant.@jit window!(model, Δt, steps)
+            Reactant.@jit compile_options=compile_options window!(model, Δt, steps)
             @test radiation_updates(model) - before == eager_updates
             for (traced, expected) in zip(column_state(model), column_state(eager))
                 @test traced ≈ expected rtol=1e-9
@@ -128,7 +128,7 @@ column_state(model) = map(f -> Array(interior(f)), (model.temperature, model.mic
         model.clock.iteration = 10
         model.clock.stage = 1
         before = radiation_updates(model)
-        update! = Reactant.@compile update_radiation!(model.radiation, model)
+        update! = Reactant.@compile compile_options=compile_options update_radiation!(model.radiation, model)
 
         set_radiation_cache_validity!(model.radiation.cache_valid, false)
         update!(model.radiation, model)

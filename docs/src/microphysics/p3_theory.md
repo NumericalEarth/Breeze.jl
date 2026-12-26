@@ -395,6 +395,13 @@ water and ``\dot{q}^{r}_\text{rime}`` the riming of rain. The microphysical sour
 term assembled from those rates for a prognostic field ``ρX`` is ``G_{ρX}``,
 matching the appendix use of ``G`` for a tendency.
 
+In code the species superscript follows the letter and an underscore introduces the
+process, so ``\dot{q}^{r}_\text{rime}`` is `q̇ʳ_rime` and ``\dot{q}_\text{shed}`` is
+`q̇_shed`. The two melting rates ``\dot{q}_{\text{mlt},p}`` and ``\dot{q}_{\text{mlt},f}``
+are `q̇_mltᵖ` and `q̇_mltᶠ`. In the sink budgets, ``\tilde{q}^x`` (`q̃ˣ`) is what is
+available of species ``x`` over ``τ_\text{sink}``, ``\dot{q}^x_\text{net}`` (`q̇ˣ_net`)
+is the net rate of its transfers, and ``φ`` is the factor that limits them.
+
 ### Prognostic State
 
 The default configuration carries eight densities; the optional groups bring the
@@ -2973,7 +2980,11 @@ interval that need not match that timescale:
   ``ε^l``, with ``s̄ = q^v - q^{v+l} + ξ^l q^{cl}`` the saturation excess of total water,
   which condensation leaves unchanged. Rain condenses and evaporates on the same vapor
   excess at its rate ``ε^r``, so the two are relaxed together, the excess decaying by
-  ``1 / (1 + Δt (ε^l + ε^r))`` and split between them by ``ε / (ε^l + ε^r)``. Droplet
+  ``1 / (1 + Δt (ε^l + ε^r))`` and split between them by ``ε / (ε^l + ε^r)``. The excess
+  that decays includes what the external forcing ``A^l`` adds over the stage, ``A^l Δt``,
+  so that in steady ascent it settles at ``A^l / (ε^l + ε^r)`` for any ``Δt``. A stage that
+  restarts from the step start adds only the part that the state at which the rates are
+  evaluated does not hold yet. Droplet
   activation relaxes towards the activated number (or seed mass) in the same way.
   Each update is a convex combination of what the stage leaves of the cloud and a
   non-negative target, applied as the tendency ``(c^+ - c̃) / Δt``, so it neither
