@@ -21,7 +21,7 @@ using Breeze.AtmosphereModels: total_density
 using Breeze.CompressibleEquations: CompressibleDynamics, SplitExplicitTimeDiscretization, prepare_acoustic_cache!,
                                     moisture_content_densities, predict_scalar_diffusion!, predict_stress!
 using Breeze.TimeSteppers: add_implicit_advection_tendency!, cache_advecting_state!, scalar_rk3_substep!,
-                           store_initial_state!, tendency_transport_velocities
+                           acoustic_stage_implicit_solves!, store_initial_state!, tendency_transport_velocities
 using Test
 
 import Breeze.AtmosphereModels as AM
@@ -189,7 +189,7 @@ import Breeze.AtmosphereModels as AM
 
         # Momentum and thermodynamic-variable AIVA with the acoustic substepper: the implicit
         # remainder is applied once per RK stage after the substep loop
-        # (`implicit_substep!`). Below the CFL threshold the flux scale is 1 and the
+        # (`acoustic_stage_implicit_solves!`). Below the CFL threshold the flux scale is 1 and the
         # implicit velocity is 0, so the adaptive scheme must reproduce the explicit one.
         θᵢ(x, y, z) = 300 + 2 * exp(-((x-4kilometers)^2 + (y-4kilometers)^2 + (z-4kilometers)^2) / (2*(1kilometers)^2))
 
@@ -802,6 +802,7 @@ import Breeze.AtmosphereModels as AM
         fill!(parent(ts.Gⁿ.ρqᵛ), 0)
         fill!(parent(ts.Gⁿ.ρc), 0)
         scalar_rk3_substep!(model, Δt, ts.rounding)
+        acoustic_stage_implicit_solves!(model, Δt, ts.rounding)
 
         ρqᵛ = interior(model.moisture_density)
         mass = ρqᵛ .+ interior(AM.continuity_density(model.dynamics))

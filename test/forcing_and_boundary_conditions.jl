@@ -17,7 +17,7 @@ using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
 using Breeze.Thermodynamics: potential_temperature_from_temperature, temperature_from_potential_temperature,
                              dry_air_gas_constant, vapor_gas_constant, saturation_vapor_pressure,
                              TetensFormula, LiquidIcePotentialTemperatureState, exner_function
-using Breeze.TimeSteppers: AcousticRungeKutta3, acoustic_rk3_substep!, implicit_substep!
+using Breeze.TimeSteppers: AcousticRungeKutta3, acoustic_rk3_substep!, acoustic_stage_implicit_solves!
 using CloudMicrophysics: CloudMicrophysics
 using GPUArraysCore: @allowscalar
 using Oceananigans: Oceananigans, prognostic_fields, fields, TendencyCallsite
@@ -1759,7 +1759,7 @@ end
             interior(iso_model.formulation.potential_temperature_density)[:, :, 1] .*= FT(1.10)
         end
         fill_halo_regions!(iso_model.dynamics.dry_density)
-        implicit_substep!(iso_model, FT(10))
+        acoustic_stage_implicit_solves!(iso_model, FT(10))
         θ_iso = Array(interior(iso_model.formulation.potential_temperature_density))[:, :, 1] ./
                 Array(interior(continuity_density(iso_model.dynamics)))[:, :, 1]
         @test isapprox(θ_iso, fill(FT(300), 4, 4); rtol=100 * eps(FT))
@@ -1988,6 +1988,7 @@ end
     interior(ts.Gⁿ.ρqᵛ) .= (0.1 / Δt) .* initial
     interior(continuity_density(model.dynamics)) .*= 1.1
     Breeze.TimeSteppers.scalar_rk3_substep!(model, Δt, ts.rounding)
+    acoustic_stage_implicit_solves!(model, Δt, ts.rounding)
     @test Array(interior(model.moisture_density)) ≈ 1.1 .* Array(initial)
 end
 
@@ -2132,6 +2133,7 @@ end
         _, predicted = predict_scalar_tendencies!(model, Δt)
         rate = @allowscalar predicted.Gρqᵐ.implicit[1, 1, 1]
         Breeze.TimeSteppers.scalar_rk3_substep!(model, Δt, ts.rounding)
+        acoustic_stage_implicit_solves!(model, Δt, ts.rounding)
         q = @allowscalar model.moisture_density[1, 1, 1] / ρ
         @test q ≈ q₀ + Δt * rate / ρ
         @test q > 0
@@ -2161,6 +2163,7 @@ end
     mass = dry .+ vapor
     interior(ts.U⁰.ρc) .= 0.1 .* mass
     Breeze.TimeSteppers.scalar_rk3_substep!(model, Δt, ts.rounding)
+    acoustic_stage_implicit_solves!(model, Δt, ts.rounding)
     @test Array(interior(prognostic_fields(model).ρc)) ≈ 0.1 .* Array(mass)
     @test sum(interior(model.moisture_density)) ≈ sum(vapor)
 end
@@ -2196,6 +2199,7 @@ end
     ρ = column(total_density(model.dynamics))
     initial = column(model.moisture_density)
     Breeze.TimeSteppers.scalar_rk3_substep!(model, Δt, ts.rounding)
+    acoustic_stage_implicit_solves!(model, Δt, ts.rounding)
     final = column(model.moisture_density)
     function exchange(cache, k)
         vapor = min(final[k], only(column(cache.vapor_density)))
