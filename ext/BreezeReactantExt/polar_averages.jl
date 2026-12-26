@@ -10,25 +10,38 @@ using Oceananigans.Architectures: architecture
 using Oceananigans.Operators: Vᶜᶜᶜ
 using Oceananigans.Utils: launch!
 
-# aᵢ₊ₛ for a shift s of either sign, periodic in i
-function shifted(a, s)
-    s = mod(s, size(a, 1))
-    return s == 0 ? a : vcat(a[s+1:end, :, :], a[1:s, :, :])
+# The powers of two up to `largest` add up to this: the longitudes that the doublings below reach past a row
+total_shift(largest) = 2^ndigits(largest; base = 2) - 1
+
+# `a` continued periodically by n cells after its end, or before its start if `direction` is -1
+function continued(a, n, direction)
+    whole, part = divrem(n, size(a, 1))
+    copies = ntuple(_ -> a, whole + 1)
+    return direction == 1 ? vcat(copies..., a[1:part, :, :]) : vcat(a[end-part+1:end, :, :], copies...)
 end
 
-# Σₗ aᵢ₊ₗ and Σₗ l aᵢ₊ₗ over 0 ≤ l < w, or with aᵢ₋ₗ if `direction` is -1
+# The first n cells of `a`, or the last if `direction` is -1
+leading(a, n, direction) = direction == 1 ? a[1:n, :, :] : a[end-n+1:end, :, :]
+
+# The n cells of `a` that lie s cells further than these
+shifted(a, n, s, direction) = direction == 1 ? a[s+1:s+n, :, :] : a[end-s-n+1:end-s, :, :]
+
+# Σₗ aᵢ₊ₗ and Σₗ l aᵢ₊ₗ over 0 ≤ l < w, or with aᵢ₋ₗ if `direction` is -1. The rows are continued once and get shorter by
+# each shift: a periodic shift per doubling would end the compiler's fusion every time.
 function window_sums(a, widths, largest, direction)
-    block, block_moment = a, zero(a)
-    total, moment = zero(a), zero(a)
+    n = size(a, 1) + total_shift(largest)
+    block = continued(a, total_shift(largest), direction)
+    block_moment, total, moment = zero(block), zero(block), zero(block)
     L = 1
     while L ≤ largest
+        n -= L
         takes_block = (widths .÷ L) .% 2 .== 1
-        next_total, next_moment = shifted(total, direction * L), shifted(moment, direction * L)
-        moment = ifelse.(takes_block, block_moment .+ next_moment .+ L .* next_total, moment)
-        total = ifelse.(takes_block, block .+ next_total, total)
-        next_block, next_block_moment = shifted(block, direction * L), shifted(block_moment, direction * L)
-        block_moment = block_moment .+ next_block_moment .+ L .* next_block
-        block = block .+ next_block
+        near(b) = leading(b, n, direction)
+        next(b) = shifted(b, n, L, direction)
+        moment = ifelse.(takes_block, near(block_moment) .+ next(moment) .+ L .* next(total), near(moment))
+        total = ifelse.(takes_block, near(block) .+ next(total), near(total))
+        block_moment = near(block_moment) .+ next(block_moment) .+ L .* next(block)
+        block = near(block) .+ next(block)
         L *= 2
     end
     return total, moment
@@ -36,9 +49,12 @@ end
 
 # `a` at i + w for the width w of each row, or at i - w if `direction` is -1
 function shifted_by_width(a, widths, largest, direction)
+    n = size(a, 1) + total_shift(largest)
+    a = continued(a, total_shift(largest), direction)
     L = 1
     while L ≤ largest
-        a = ifelse.((widths .÷ L) .% 2 .== 1, shifted(a, direction * L), a)
+        n -= L
+        a = ifelse.((widths .÷ L) .% 2 .== 1, shifted(a, n, L, direction), leading(a, n, direction))
         L *= 2
     end
     return a
