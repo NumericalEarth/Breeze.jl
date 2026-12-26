@@ -74,13 +74,13 @@ end
     ωᵐ = mixing_rate(statistics, FT)
     d = placed_cloud_liquid(processes.liquid_placement, a, m, σ, s̄, ξˡ, q̄ᶜˡ, qᵛ⁺ˡ, ωˡ, ωᵐ)
     # The 4/3 moment does not depend on the cloud liquid: every placement of this distribution reads it
-    saturated_density = d.degenerate ? zero(FT) : saturated_excess_density(d)
+    saturated_density, saturated_liquid_square = saturated_part_moments(d)
     ξⁱˡ = p3_ice_liquid_psychrometric_correction(qᵛ⁺ⁱ, q, T, constants)
     s̄ⁱ = qᵛ - qᵛ⁺ⁱ + ξⁱˡ * q̄ᶜˡ
     mⁱ, βⁱ, σʳ = ice_excess_mixture(statistics, d, s̄ⁱ)
     dⁱ = merge(d, (; mⁱ, βⁱ, σʳ, ξⁱˡ))
     γⁱ = ice_placement_contrast(statistics, dⁱ, max(0, qⁱ))
-    ν = liquid_departure_scale(statistics, dⁱ)
+    ν = liquid_departure_scale(statistics, dⁱ, saturated_liquid_square)
     return merge(dⁱ, (; γⁱ, ν, ωᵐ, saturated_density, placement = processes.liquid_placement))
 end
 
@@ -146,13 +146,14 @@ end
 @inline ice_part_scales(::Val{false}, d) = (one(d.qᶜˡ), one(d.qᶜˡ))
 @inline ice_part_scales(::Val{true}, d) = (1 + d.γⁱ * d.f⁻, 1 - d.γⁱ * d.f⁺)
 
-@inline liquid_departure_scale(statistics::NamedTuple{names}, d) where names =
-    liquid_departure_scale(Val(:departure_variance ∈ names), statistics, d)
-@inline liquid_departure_scale(::Val{false}, statistics, d) = zero(d.qᶜˡ)
+@inline liquid_departure_scale(statistics::NamedTuple{names}, d, saturated_liquid_square) where names =
+    liquid_departure_scale(Val(:departure_variance ∈ names), statistics, d, saturated_liquid_square)
+@inline liquid_departure_scale(::Val{false}, statistics, d, saturated_liquid_square) = zero(d.qᶜˡ)
 
-@inline function liquid_departure_scale(::Val{true}, statistics, d)
+@inline function liquid_departure_scale(::Val{true}, statistics, d, saturated_liquid_square)
     FT = typeof(d.qᶜˡ)
-    second_moment = placed_cloud_liquid_moment(d, convert(FT, 2), zero(FT))
+    # The mean square of the placed cloud liquid
+    second_moment = ifelse(d.degenerate, d.qᶜˡ^2, saturated_liquid_square + d.f⁻ * d.subsaturated_liquid^2)
     return bounded_ratio(sqrt(max(0, convert(FT, statistics.departure_variance))), sqrt(max(0, second_moment)),
                          convert(FT, last(gauss_hermite_nodes)))
 end
@@ -308,16 +309,17 @@ end
     return ifelse(positive, ifelse(positive, s, one(s))^β, zero(s))
 end
 
+# The means over the distribution of the entries of the tuple `f(s, i)`, i the component, over the saturated part s > 0
 @inline function positive_part_quadrature(f, d)
-    FT = typeof(d.qᶜˡ)
-    R = convert(FT, 8)
+    R = convert(typeof(d.qᶜˡ), 8)
     components = map(d.a, d.m, d.σ, ntuple(identity, length(d.a))) do aᵢ, mᵢ, σᵢ, i
         z⁰ = standard_score(zero(mᵢ), mᵢ, σᵢ)
         tail = gaussian_upper_tail(z⁰)
         # Nothing of a component with an empty tail is saturated: the mean over it is skipped
-        tail > 0 ? aᵢ * tail * first(gaussian_window_mean(s -> (f(s, i),), clamp(z⁰, -R, R), R, mᵢ, σᵢ)) : zero(mᵢ)
+        tail > 0 || return map(zero, f(mᵢ, i))
+        return map(x -> aᵢ * tail * x, gaussian_window_mean(s -> f(s, i), clamp(z⁰, -R, R), R, mᵢ, σᵢ))
     end
-    return sum(components)
+    return reduce((x, y) -> x .+ y, components)
 end
 
 @inline mixture_partial_moment(a, m, σ, β, l) =
@@ -370,18 +372,23 @@ end
     return placed_condensation_correlation(d, Γ, d.saturated_density)
 end
 
-# The 4/3 moment of the positive saturation excess of the distribution `d`, over the scale f⁺^(2/3) s⁺^(1/3) of its
-# saturated share `f⁺` and positive excess `s⁺`. It does not depend on the cloud liquid of the placement.
-@inline function saturated_excess_density(d)
+# Of the distribution `d`, in one quadrature over its saturated part: the 4/3 moment of the saturation excess, over the scale
+# f⁺^(2/3) s⁺^(1/3) of the saturated share `f⁺` and positive excess `s⁺`, which does not depend on the cloud liquid of the
+# placement, and the second moment of the cloud liquid placed there, χ q̄ᶜˡ s / s⁺
+@inline function saturated_part_moments(d)
     FT = typeof(d.qᶜˡ)
     s⁺ = d.positive_excess
-    # Where the scale vanishes the 4/3 moment is skipped
+    # Where the scale vanishes the quadrature is skipped
     density_scale = positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, convert(FT, 1//3))
-    return density_scale > 0 ? mixture_partial_moment(d, convert(FT, 4//3), zero(FT)) / density_scale : zero(FT)
+    (density_scale > 0) & !d.degenerate || return zero(FT), zero(FT)
+    g = max(0, d.χ * d.qᶜˡ) / s⁺
+    β = convert(FT, 4//3)
+    density, square = positive_part_quadrature((s, i) -> (positive_power(s, β), (g * max(0, s))^2), d)
+    return density / density_scale, square
 end
 
 # The condensation correlation of the placement `d`, given the `saturated_density` of its distribution
-# (`saturated_excess_density`)
+# (`saturated_part_moments`)
 @inline function placed_condensation_correlation(d, Γ, saturated_density)
     d.degenerate && return Γ
     saturated = d.χ * (1 - d.λ) * saturated_density

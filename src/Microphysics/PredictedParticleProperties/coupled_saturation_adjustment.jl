@@ -482,13 +482,13 @@ end
                                     positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, one_third),
                                     zero(FT))
     λⁱ = d.ξⁱˡ * d.λ / d.ξˡ
-    saturated = positive_part_quadrature(d) do s, i
+    saturated, = positive_part_quadrature(d) do s, i
         @inbounds βⁱᵢ = d.βⁱ[i]
         @inbounds bᵢ = d.mⁱ[i] - βⁱᵢ * d.m[i]
         ε = uniform_relaxation + εⁱ⁺ * c + droplet_relaxation * positive_power(s, one_third)
         δ = (1 - d.λ) * s
         δⁱ = bᵢ + (βⁱᵢ - λⁱ) * s
-        local_ice_growth(εⁱ⁺, c, ξⁱ, ε, τ, external_driver, δ, δⁱ - δ)
+        (local_ice_growth(εⁱ⁺, c, ξⁱ, ε, τ, external_driver, δ, δⁱ - δ),)
     end
 
     # The subsaturated part, at its moments
