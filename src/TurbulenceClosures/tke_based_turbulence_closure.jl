@@ -347,7 +347,8 @@ Adapt.adapt_structure(to, fields::TKEClosureFields) =
 # oscillation in u and negative TKE until the model blows up. The bounded fill keeps the halos within the
 # range of their nonnegative donors.
 function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...; kw...)
-    diffusivities = fields.Kᵉ === fields.Kᶜ ? (fields.Kᵘ, fields.Kᶜ) : (fields.Kᵘ, fields.Kᶜ, fields.Kᵉ)
+    others = filter(K -> K !== fields.Kᶜ, (fields.Kᵘ, fields.Kᵉ))
+    diffusivities = (fields.Kᶜ, others...)
     fill_bounded_halo_regions!(diffusivities, args...; kw...)
     return nothing
 end
@@ -365,8 +366,8 @@ function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_na
     default_bcs = (Kᵘ = face_bcs, Kᶜ = face_bcs, Kᵉ = face_bcs)
     bcs = merge(default_bcs, bcs)
 
-    Kᵘ = ZFaceField(grid, boundary_conditions=bcs.Kᵘ)
     Kᶜ = ZFaceField(grid, boundary_conditions=bcs.Kᶜ)
+    Kᵘ = momentum_diffusivity_field(grid, closure, Kᶜ, bcs)
     Kᵉ = tke_diffusivity_field(grid, closure_stability_functions(closure), Kᶜ, bcs)
     stratification = latent_stratification(closure_static_stability(closure))
     N² = ZFaceField(grid)
@@ -389,7 +390,9 @@ function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_na
 end
 
 # Every closure stores these, unless a component whose closure does not read one says so with a method: the diffusivity
-# of the TKE and the stability of the mixing length then share the field that equals them, and the others are not stored
+# of the TKE or of momentum and the stability of the mixing length then share the field that equals them, and the others are
+# not stored
+momentum_diffusivity_field(grid, closure, Kᶜ, bcs) = ZFaceField(grid, boundary_conditions=bcs.Kᵘ)
 tke_diffusivity_field(grid, stability_functions, Kᶜ, bcs) = ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
 length_stability_field(grid, mixing_length, stratification, N²) = ZFaceField(grid)
 shear_squared_field(grid, stability_functions) = ZFaceField(grid)

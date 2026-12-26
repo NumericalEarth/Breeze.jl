@@ -98,6 +98,11 @@ shear_squared_field(grid, ::ColumnStabilityDamping) = nothing
 tke_diffusivity_field(grid, ::ColumnStabilityDamping, Kᶜ, bcs) =
     bcs.Kᵉ === bcs.Kᶜ ? Kᶜ : ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
 
+# With equal coefficients the diffusivity of momentum is that of the scalars, for a single closure whose Kᵘ takes no
+# boundary conditions of its own
+momentum_diffusivity_field(grid, closure::ColumnStabilityDampingClosure, Kᶜ, bcs) =
+    closure.stability_functions.ℂᵘ == closure.stability_functions.ℂᶜ && bcs.Kᵘ === bcs.Kᶜ ? Kᶜ : ZFaceField(grid, boundary_conditions=bcs.Kᵘ)
+
 #####
 ##### The stability damping of the column
 #####
