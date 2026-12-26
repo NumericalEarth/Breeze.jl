@@ -2995,6 +2995,8 @@ end
     end
 end
 
+BreezeUtils.clamps_levels(::typeof(_recover_full_state!)) = true
+
 @inline acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′) =
     @inbounds ρwᴸ_ccf + ρw′[i, j, k]
 
