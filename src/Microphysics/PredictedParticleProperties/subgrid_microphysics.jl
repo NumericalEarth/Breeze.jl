@@ -509,37 +509,37 @@ end
 end
 
 @inline function nucleating_fraction(::Val{true}, d, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation)
-    P, _ = ice_excess_exceedance(d, ℂⁿᵘᶜˡ₂ * qᵛ⁺ⁱ)
-    return ifelse(d.degenerate, nucleating_fraction(nothing, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation), P)
+    d.degenerate && return nucleating_fraction(nothing, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation)
+    return ice_excess_exceedance(d, ℂⁿᵘᶜˡ₂ * qᵛ⁺ⁱ)
 end
 
-@inline function ice_excess_exceedance(d, threshold)
-    FT = typeof(threshold)
-    c = threshold
+# The probability that the vapor excess over ice exceeds the threshold `c`. At a given saturation excess s of a component
+# it is a Gaussian of spread σʳ about a mean linear in s, with one line in the subsaturated part and one in the saturated part
+@inline function ice_excess_exceedance(d, c)
+    R = convert(typeof(c), 8)
     qᶜˡ⁻ = d.subsaturated_liquid  # the cloud liquid of the subsaturated part, q⊖
     λⁱ = d.ξⁱˡ * d.λ / d.ξˡ
-    R = convert(FT, 8)
-    terms = map(d.a, d.m, d.σ, d.mⁱ, d.βⁱ, d.σʳ) do aᵢ, mᵢ, σᵢ, mⁱᵢ, βⁱᵢ, σʳᵢ
+    probabilities = map(d.a, d.m, d.σ, d.mⁱ, d.βⁱ, d.σʳ) do aᵢ, mᵢ, σᵢ, mⁱᵢ, βⁱᵢ, σʳᵢ
         bᵢ = mⁱᵢ - βⁱᵢ * mᵢ
-        function conditional(s)
-            μ = bᵢ + ifelse(s > 0, (βⁱᵢ - λⁱ) * s, βⁱᵢ * s - d.ξⁱˡ * qᶜˡ⁻)
-            z = standard_score(μ, c, σʳᵢ)
-            Φ = gaussian_upper_tail(-z)
-            φ = gaussian_density(z)
-            return (Φ, μ * Φ + σʳᵢ * φ)
-        end
+        σʳᵢ > 0 || return aᵢ * ice_excess_exceedance_without_residual(d, c, mᵢ, σᵢ, bᵢ, βⁱᵢ, qᶜˡ⁻, λⁱ)
         z⁰ = standard_score(zero(mᵢ), mᵢ, σᵢ)
         z⁰ᶜ = clamp(z⁰, -R, R)
-        lower = gaussian_window_mean(conditional, -R, z⁰ᶜ, mᵢ, σᵢ)
-        upper = gaussian_window_mean(conditional, z⁰ᶜ, R, mᵢ, σᵢ)
-        P⁻ = gaussian_upper_tail(-z⁰)
-        P⁺ = gaussian_upper_tail(z⁰)
-        quadrature = (P⁻ * lower[1] + P⁺ * upper[1], P⁻ * lower[2] + P⁺ * upper[2])
-        exact = ice_excess_exceedance_without_residual(d, c, mᵢ, σᵢ, bᵢ, βⁱᵢ, qᶜˡ⁻, λⁱ)
-        resolved = σʳᵢ > 0
-        (aᵢ * ifelse(resolved, quadrature[1], exact[1]), aᵢ * ifelse(resolved, quadrature[2], exact[2]))
+        P⁻ = window_exceedance(-R, z⁰ᶜ, gaussian_upper_tail(-z⁰), mᵢ, σᵢ, bᵢ - d.ξⁱˡ * qᶜˡ⁻, βⁱᵢ, σʳᵢ, c)
+        P⁺ = window_exceedance(z⁰ᶜ, R, gaussian_upper_tail(z⁰), mᵢ, σᵢ, bᵢ, βⁱᵢ - λⁱ, σʳᵢ, c)
+        return aᵢ * (P⁻ + P⁺)
     end
-    return sum(map(first, terms)), sum(map(last, terms))
+    return sum(probabilities)
+end
+
+# The part of the exceedance from the window [zˡ, zᵘ] of standard scores, which holds the probability `P`: the mean over it
+# of the probability that a Gaussian about b + β s of spread σʳ exceeds `c`. Its quadrature is skipped for an empty window
+# (P < 10⁻¹⁵, beyond the 8 standard deviations that the quadratures cover), and where the probability vanishes at both ends,
+# between which it is monotonic
+@inline function window_exceedance(zˡ, zᵘ, P, m, σ, b, β, σʳ, c)
+    exceedance(s) = gaussian_upper_tail(-standard_score(b + β * s, c, σʳ))
+    zᵘ > zˡ || return zero(P)
+    max(exceedance(m + σ * zˡ), exceedance(m + σ * zᵘ)) > 0 || return zero(P)
+    return P * first(gaussian_window_mean(s -> (exceedance(s),), zˡ, zᵘ, m, σ))
 end
 
 @inline function gaussian_window_mean(f, zˡ, zᵘ, m, σ)
@@ -562,14 +562,10 @@ end
     FT = typeof(c)
     Aᵢ = c + d.ξⁱˡ * qᶜˡ⁻ - bᵢ
     βⁱₛ = ifelse(βⁱᵢ > 0, βⁱᵢ, one(FT))
-    P_sloped, M_sloped = gaussian_interval_moments(mᵢ, σᵢ, min(Aᵢ / βⁱₛ, zero(FT)), zero(FT), true)
-    P_level, M_level = gaussian_lower_moments(mᵢ, σᵢ)
-    reached = Aᵢ <= 0
-    P⁻ = ifelse(βⁱᵢ > 0, P_sloped, ifelse(reached, P_level, zero(FT)))
-    M⁻ = ifelse(βⁱᵢ > 0, M_sloped, ifelse(reached, M_level, zero(FT)))
-    rᵢ = βⁱᵢ - λⁱ
-    P⁺, M⁺ = positive_linear_exceedance(mᵢ, σᵢ, rᵢ, c - bᵢ)
-    return (P⁻ + P⁺, (bᵢ - d.ξⁱˡ * qᶜˡ⁻) * P⁻ + βⁱᵢ * M⁻ + bᵢ * P⁺ + rᵢ * M⁺)
+    P_sloped, _ = gaussian_interval_moments(mᵢ, σᵢ, min(Aᵢ / βⁱₛ, zero(FT)), zero(FT), true)
+    P_level, _ = gaussian_lower_moments(mᵢ, σᵢ)
+    P⁻ = ifelse(βⁱᵢ > 0, P_sloped, ifelse(Aᵢ <= 0, P_level, zero(FT)))
+    return P⁻ + positive_linear_exceedance(mᵢ, σᵢ, βⁱᵢ - λⁱ, c - bᵢ)
 end
 
 @inline function positive_linear_exceedance(m, σ, r, c)
@@ -579,7 +575,7 @@ end
     lower = ifelse(r > 0, max(c, zero(FT)) / r₊, zero(FT))
     upper = ifelse(r > 0, zero(FT), ifelse(c < 0, c / r₋, zero(FT)))
     bounded = (r < 0) | ((r == 0) & (c >= 0))
-    return gaussian_interval_moments(m, σ, lower, upper, bounded)
+    return first(gaussian_interval_moments(m, σ, lower, upper, bounded))
 end
 
 @inline function ice_exchange_parts(d)
