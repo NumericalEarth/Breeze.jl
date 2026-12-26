@@ -12,15 +12,16 @@ using Breeze.CompressibleEquations: predict_stress!, prepare_acoustic_cache!, re
 using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′, dry_mass_weightedᶠᶜᶜ, dry_mass_weightedᶜᶠᶜ,
                                     terrain_x_linearized_pressure_gradient, terrain_y_linearized_pressure_gradient,
                                     ∂xTᶠᶜᶜ, ∂yTᶜᶠᶜ, ∂zTᶜᶜᶠ, ℑzTᵃᵃᶠ, ℑxTᶜᵃᵃ, ℑyTᵃᶜᵃ
+using Breeze.TerrainFollowingDiscretization: interior_ℑzᵃᵃᶜ
 using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: xnode, znode
 using Oceananigans.Operators: ∂zᶜᶜᶠ, ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ,
-                              ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
+                              ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶠ
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.TimeSteppers: update_state!, compute_flux_bc_tendencies!, maybe_prepare_first_time_step!
-using Breeze.TimeSteppers: implicit_substep!, implicit_center_requests,
+using Breeze.TimeSteppers: acoustic_stage_implicit_solves!, implicit_center_requests,
                            implicit_vertical_momentum_request, implicit_vertical_momentum_substep!,
                            run_implicit_substep_requests!, advecting_state, cache_advecting_state!, store_initial_state!
 using Breeze.Thermodynamics: dry_air_gas_constant
@@ -631,11 +632,11 @@ const six_substeps_cfl = 0.005
         yfaces = TY === Flat ? (1:1) : TY === Periodic ? (1:Ny) : (1:Ny+1)
         js = TY === Flat ? (1:1) : (1:Ny)
 
-        # The old slope-inside correction, written with the halo-reading operators.
+        # The slope-inside correction, with the boundary levels extrapolated from the interior faces.
         slope_x_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_x_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
         slope_y_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_y_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
-        inside_x(i, j, k) = δxᶠᶜᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) - ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_∂z, ρθ′, Cᴸ)
-        inside_y(i, j, k) = δyᶜᶠᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid) - ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_∂z, ρθ′, Cᴸ)
+        inside_x(i, j, k) = δxᶠᶜᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) - interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_∂z, ρθ′, Cᴸ)
+        inside_y(i, j, k) = δyᶜᶠᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid) - interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyᵃᶠᵃ, slope_y_∂z, ρθ′, Cᴸ)
 
         # Both pressure-gradient stencils, and the divergence-damping gradients, at every x-face
         # of the domain including the walls, and every level.
@@ -820,7 +821,7 @@ const six_substeps_cfl = 0.005
         @test all(x -> isapprox(x, 0; atol = 1e-11), w̃_host[:, 1, 1])
     end
 
-    @testset "Terrain implicit_substep! staggered density and bottom ρw kinematic ordering" begin
+    @testset "Terrain acoustic_stage_implicit_solves! staggered density and bottom ρw kinematic ordering" begin
         Nx, Nz = 16, 6
         Lx = 32e3
         z_faces = TerrainFollowingVerticalDiscretization([0.0, 5.0, 15.0, 50.0, 200.0, 1000.0, 6000.0];
@@ -842,14 +843,14 @@ const six_substeps_cfl = 0.005
         free_slip_model = AtmosphereModel(grid; dynamics, closure = free_slip_closure)
         set!(free_slip_model; θ = (x, z) -> θᵣ(z), u = U₀, w = w_init, ρ = HydrostaticallyBalancedDensity())
         update_state!(free_slip_model)
-        implicit_substep!(free_slip_model, 20.0)
+        acoustic_stage_implicit_solves!(free_slip_model, 20.0)
         compute_velocities!(free_slip_model)
         u_free_slip = Array(interior(free_slip_model.velocities.u))
         @test maximum(abs, u_free_slip .- U₀) < 1e-11
 
         # 2. Terrain kinematic ordering & row-1 invariance: moderate viscosity (L_diff = √(ν Δt) = 20 m)
         #    and stiff drag (Cᴰ = 0.2, Δt = 20 s) drop u₁ from 10 m/s to ~2 m/s while strongly coupling
-        #    (ρw)₂ to (ρw)₁ (ν Δt / Δz₁² = 16). Compare terrain-ordered `implicit_substep!` against a
+        #    (ρw)₂ to (ρw)₁ (ν Δt / Δz₁² = 16). Compare terrain-ordered `acoustic_stage_implicit_solves!` against a
         #    simultaneous `[ρu, ρv, ρw, ρθ]` solve that diffuses (ρw)₂ toward stale pre-drag (ρw)₁⁻.
         closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν = 20.0, κ = 20.0)
         drag = BulkDrag(coefficient = 0.2, gustiness = 1.0, surface_temperature = 300.0)
@@ -864,23 +865,23 @@ const six_substeps_cfl = 0.005
         end
 
         Δt_sub = 20.0
-        implicit_substep!(model, Δt_sub)
+        acoustic_stage_implicit_solves!(model, Δt_sub)
 
-        # Immediately after `implicit_substep!` (without calling `update_state!` or `fill_halo_regions!`),
+        # Immediately after `acoustic_stage_implicit_solves!` (without calling `update_state!` or `fill_halo_regions!`),
         # `(ρw)₁` already matches post-drag `ρu⁺`, and solving `ρw` again leaves row 1 bit-for-bit unchanged.
         ρw₁_after_substep = copy(Array(interior(model.momentum.ρw))[:, 1, 1])
         Oceananigans.Utils.@apply_regionally implicit_vertical_momentum_substep!(model, model.timestepper.implicit_solver, Δt_sub)
         @test Array(interior(model.momentum.ρw))[:, 1, 1] == ρw₁_after_substep
 
-        # Reset `model` and run one clean `implicit_substep!` vs the unordered single-batch solve on `unordered`.
+        # Reset `model` and run one clean `acoustic_stage_implicit_solves!` vs the unordered single-batch solve on `unordered`.
         set!(model; θ = (x, z) -> θᵣ(z), u = U₀, w = w_init, ρ = HydrostaticallyBalancedDensity())
         update_state!(model)
         compute_flux_bc_tendencies!(model)
-        implicit_substep!(model, Δt_sub)
+        acoustic_stage_implicit_solves!(model, Δt_sub)
 
         w_adv, ρᵈ_adv = advecting_state(unordered)
         ρᵈ_live = continuity_density(unordered.dynamics)
-        ρu_req, ρv_req, θ_req = implicit_center_requests(unordered, w_adv, ρᵈ_live)
+        ρu_req, ρv_req, θ_req = implicit_center_requests(unordered, (:ρu, :ρv, :ρθ), w_adv, ρᵈ_live)
         ρw_req = implicit_vertical_momentum_request(unordered, w_adv, ρᵈ_live)
         Oceananigans.Utils.@apply_regionally run_implicit_substep_requests!([ρu_req, ρv_req, ρw_req, θ_req], unordered,
                                                                             unordered.timestepper.implicit_solver, Δt_sub, ρᵈ_adv)

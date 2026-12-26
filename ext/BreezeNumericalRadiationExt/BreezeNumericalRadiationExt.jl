@@ -41,7 +41,7 @@ using NumericalRadiation: NumericalRadiation, EcCKDTabulatedGasOpticsModel, EcCK
                           streaming_longwave_fluxes!, ShortwaveColumnScratch, streaming_shortwave_fluxes!,
                           no_scattering_longwave_sources, no_scattering_longwave_sweeps!,
                           shortwave_zenith_cosine, shortwave_layer_coefficients, shortwave_adding_sweeps!,
-                          unstored_interfaces, set_flux!, add_flux!
+                          unstored_interfaces, set_flux!
 
 using Oceananigans.Architectures: architecture, on_architecture, array_type
 using Oceananigans.Fields: ZFaceField, CenterField, AbstractField, ZeroField
