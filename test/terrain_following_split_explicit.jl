@@ -773,6 +773,29 @@ const six_substeps_cfl = 0.005
         @test Array(interior(ρw′))[:, :, 2:16] ≈ -factor * Δt .* (implicit .- unstressed)[:, :, 2:16] rtol=1e-6
     end
 
+    # The loop holds ρv on the pole faces at its value of the stage entry, so no stress acts there. The cross-pole fill does
+    # give the predicted stress a value on these faces. Taking it back at the end of the loop must leave them alone: the rows
+    # next to the poles recover ρw from them.
+    @testset "Pole faces keep their momentum through the predicted stress" begin
+        z = TerrainFollowingVerticalDiscretization(collect(range(0, 4000, length=5)); formulation=LinearDecay())
+        grid = LatitudeLongitudeGrid(default_arch; size=(12, 8, 4), halo=(5, 5, 5), longitude=(0, 360), latitude=(-90, 90), z,
+                                     topology=(Periodic, Bounded, Bounded))
+        materialize_terrain!(grid, (λ, φ) -> 500 * (1 + cosd(3λ) * cosd(2φ)))
+
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6); reference_potential_temperature=300)
+        closure = VerticalScalarDiffusivity(VerticallyImplicitTimeDiscretization(); ν=50, κ=50)
+        model = AtmosphereModel(grid; dynamics, closure)
+        wind(λ, φ, z) = 10 * (1 - exp(-z / 500)) * (1 + sind(λ) * sind(φ))
+        set!(model; θ=300, u=wind, v=wind, ρ=HydrostaticallyBalancedDensity())
+        time_step!(model, 1)
+
+        D = Array(interior(model.timestepper.substepper.predicted_stress.ρv))
+        ρv′ = Array(interior(model.timestepper.substepper.momentum_perturbation.v))
+        @test maximum(abs, D[:, [1, 9], :]) > 0
+        @test maximum(abs, ρv′) > 0
+        @test all(iszero, ρv′[:, [1, 9], :])
+    end
+
     @testset "Split-explicit steep terrain with TKE closure, BulkDrag, and BulkSensibleHeatFlux [$adv_name]" for (adv_name, momentum_advection) in (
             ("WENO", WENO(order = 3)),
             ("AdaptiveVerticallyImplicit", WENO(order = 3; time_discretization = AdaptiveVerticallyImplicitDiscretization(cfl = 0.5))),
