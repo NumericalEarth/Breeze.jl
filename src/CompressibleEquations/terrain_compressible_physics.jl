@@ -250,16 +250,41 @@ end
 # no halo fills: same arithmetic in the interior, and on the boundaries the images the fills made.
 # The slope ∂x_z reads the grid's own (static, filled) halos.
 # TODO: move to Oceananigans with the topology-aware operators of `acoustic_substepping.jl`.
+@inline δxWᶠᵃᵃ(i, j, k, grid, f, args...) = δxWᶠᵃᵃ(i, j, k, grid, grid.z.walls.x, f, args...)
+@inline δyWᵃᶠᵃ(i, j, k, grid, f, args...) = δyWᵃᶠᵃ(i, j, k, grid, grid.z.walls.y, f, args...)
+@inline ℑxWᶠᵃᵃ(i, j, k, grid, f, args...) = ℑxWᶠᵃᵃ(i, j, k, grid, grid.z.walls.x, f, args...)
+@inline ℑyWᵃᶠᵃ(i, j, k, grid, f, args...) = ℑyWᵃᶠᵃ(i, j, k, grid, grid.z.walls.y, f, args...)
+
+# `δxTᶠᵃᵃ`, `δyTᵃᶠᵃ`, `ℑxTᶠᵃᵃ`, `ℑyTᵃᶠᵃ` with the closed walls found in the grid's stored masks (`wall_masks`): the same
+# values. The value beyond a wall is read but never used, so it may be anything.
+@inline δxWᶠᵃᵃ(i, j, k, grid, ::Nothing, f, args...) = δxTᶠᵃᵃ(i, j, k, grid, f, args...)
+@inline δyWᵃᶠᵃ(i, j, k, grid, ::Nothing, f, args...) = δyTᵃᶠᵃ(i, j, k, grid, f, args...)
+@inline ℑxWᶠᵃᵃ(i, j, k, grid, ::Nothing, f, args...) = ℑxTᶠᵃᵃ(i, j, k, grid, f, args...)
+@inline ℑyWᵃᶠᵃ(i, j, k, grid, ::Nothing, f, args...) = ℑyTᵃᶠᵃ(i, j, k, grid, f, args...)
+
+@inline δxWᶠᵃᵃ(i, j, k, grid, walls::AbstractArray, f, args...) =
+    @inbounds ifelse(walls[i, j, 1] == 0, δxᶠᵃᵃ(i, j, k, grid, f, args...), zero(grid))
+@inline δyWᵃᶠᵃ(i, j, k, grid, walls::AbstractArray, f, args...) =
+    @inbounds ifelse(walls[i, j, 1] == 0, δyᵃᶠᵃ(i, j, k, grid, f, args...), zero(grid))
+
+@inline ℑxWᶠᵃᵃ(i, j, k, grid, walls::AbstractArray, f, args...) =
+    @inbounds average_beside_wall(walls[i, j, 1], f(i - 1, j, k, grid, args...), f(i, j, k, grid, args...), grid)
+@inline ℑyWᵃᶠᵃ(i, j, k, grid, walls::AbstractArray, f, args...) =
+    @inbounds average_beside_wall(walls[i, j, 1], f(i, j - 1, k, grid, args...), f(i, j, k, grid, args...), grid)
+
+@inline average_beside_wall(wall, left, right, grid) =
+    convert(eltype(grid), 0.5) * (ifelse(wall == 1, right, left) + ifelse(wall == -1, left, right))
+
 @inline function ∂xTᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
-    ∂x_at_r = δxTᶠᵃᵃ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_f = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, ∂zTᶜᶜᶠ, f, args...)
+    ∂x_at_r = δxWᶠᵃᵃ(i, j, k, grid, f, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
+    ∂z_f = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxWᶠᵃᵃ, ∂zTᶜᶜᶠ, f, args...)
     ∂x_z = ∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_f
 end
 
 @inline function ∂yTᶜᶠᶜ(i, j, k, grid::TerrainFollowingGrid, f, args...)
-    ∂y_at_r = δyTᵃᶠᵃ(i, j, k, grid, f, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    ∂z_f = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, ∂zTᶜᶜᶠ, f, args...)
+    ∂y_at_r = δyWᵃᶠᵃ(i, j, k, grid, f, args...) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
+    ∂z_f = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyWᵃᶠᵃ, ∂zTᶜᶜᶠ, f, args...)
     ∂y_z = ∂y_zᶜᶠᶜ(i, j, k, grid)
     return ∂y_at_r - ∂y_z * ∂z_f
 end
@@ -436,18 +461,18 @@ end
 @inline function terrain_x_linearized_pressure_gradient(i, j, k, grid, dynamics,
                                                         ::SlopeInsideInterpolation,
                                                         ρθ′, Cᴸ)
-    ∂x_p′ = δxTᶠᵃᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) *
+    ∂x_p′ = δxWᶠᵃᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) *
             Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    correction = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxTᶠᵃᵃ, slope_x_times_∂z_linearized_pressure, ρθ′, Cᴸ)
+    correction = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑxWᶠᵃᵃ, slope_x_times_∂z_linearized_pressure, ρθ′, Cᴸ)
     return ∂x_p′ - correction
 end
 
 @inline function terrain_y_linearized_pressure_gradient(i, j, k, grid, dynamics,
                                                         ::SlopeInsideInterpolation,
                                                         ρθ′, Cᴸ)
-    ∂y_p′ = δyTᵃᶠᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) *
+    ∂y_p′ = δyWᵃᶠᵃ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) *
             Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-    correction = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyTᵃᶠᵃ, slope_y_times_∂z_linearized_pressure, ρθ′, Cᴸ)
+    correction = interior_ℑzᵃᵃᶜ(i, j, k, grid, ℑyWᵃᶠᵃ, slope_y_times_∂z_linearized_pressure, ρθ′, Cᴸ)
     return ∂y_p′ - correction
 end
 
