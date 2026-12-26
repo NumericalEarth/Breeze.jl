@@ -27,7 +27,7 @@ using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Utils: MultiRegionObject
 using Oceananigans.Fields: Field, OneField, ZeroField, interior, set!
-using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ, Δzᶜᶜᶜ,
+using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ,
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
 using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, NormalFlowBoundaryCondition,
                                       FieldBoundaryConditions, BoundaryCondition, MultiRegionCommunication
@@ -652,7 +652,7 @@ end
 stage_pressure_gradient_storage(grid::TerrainFollowingGrid) = (x = XFaceField(grid), y = YFaceField(grid))
 
 # At the faces where the momentum tendencies are, including the seams between ranks
-function compute_stage_pressure_gradient!(∇pᴸ, model::TerrainCompressibleModel)
+function compute_stage_pressure_gradient!(∇pᴸ::NamedTuple, model::TerrainCompressibleModel)
     grid = model.grid
     arch = architecture(grid)
     x_parameters, y_parameters = AtmosphereModels.horizontal_momentum_tendency_kernel_parameters(model)

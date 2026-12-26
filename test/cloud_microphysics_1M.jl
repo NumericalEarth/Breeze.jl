@@ -638,7 +638,9 @@ end
         ρθ = model.formulation.potential_temperature_density
         ρqʳ⁰ = column(μ.ρqʳ)
         ρθ⁰ = column(ρθ)
+        # The explicit update, then the vertically implicit solves, which move the rain, as the stage issues them
         Breeze.TimeSteppers.scalar_substep!(model, Δt, Δt, Breeze.RoundToNearest())
+        Breeze.TimeSteppers.acoustic_stage_implicit_solves!(model, Δt)
         Δρqʳ = column(μ.ρqʳ) .- ρqʳ⁰
         Δρθ = column(ρθ) .- ρθ⁰
         @test maximum(abs.(Δρqʳ)) > 0
