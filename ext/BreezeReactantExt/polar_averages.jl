@@ -9,15 +9,22 @@ using Oceananigans: Center, prognostic_fields
 using Oceananigans.Architectures: architecture
 using Oceananigans.Operators: Vᶜᶜᶜ
 using Oceananigans.Utils: launch!
+using Reactant: Ops
 
 # The powers of two up to `largest` add up to this: the longitudes that the doublings below reach past a row
 total_shift(largest) = 2^ndigits(largest; base = 2) - 1
 
-# `a` continued periodically by n cells after its end, or before its start if `direction` is -1
-function continued(a, n, direction)
+# The compiler moves no operation across the barrier. On grids split between devices the barrier would add messages.
+separated_rows(::ReactantState, a) = only(Ops.optimization_barrier(a))
+separated_rows(::Distributed, a) = a
+
+# `a` continued periodically by n cells after its end, or before its start if `direction` is -1. On one
+# device a barrier follows, because the compiler otherwise turns slices of the joined array into joined slices.
+function continued(arch, a, n, direction)
     whole, part = divrem(n, size(a, 1))
     copies = ntuple(_ -> a, whole + 1)
-    return direction == 1 ? vcat(copies..., a[1:part, :, :]) : vcat(a[end-part+1:end, :, :], copies...)
+    joined = direction == 1 ? vcat(copies..., a[1:part, :, :]) : vcat(a[end-part+1:end, :, :], copies...)
+    return separated_rows(arch, joined)
 end
 
 # The first n cells of `a`, or the last if `direction` is -1
@@ -28,9 +35,9 @@ shifted(a, n, s, direction) = direction == 1 ? a[s+1:s+n, :, :] : a[end-s-n+1:en
 
 # Σₗ aᵢ₊ₗ and Σₗ l aᵢ₊ₗ over 0 ≤ l < w, or with aᵢ₋ₗ if `direction` is -1. The rows are continued once and get shorter by
 # each shift: a periodic shift per doubling would end the compiler's fusion every time.
-function window_sums(a, widths, largest, direction)
+function window_sums(arch, a, widths, largest, direction)
     n = size(a, 1) + total_shift(largest)
-    block = continued(a, total_shift(largest), direction)
+    block = continued(arch, a, total_shift(largest), direction)
     block_moment, total, moment = zero(block), zero(block), zero(block)
     L = 1
     while L ≤ largest
@@ -48,9 +55,9 @@ function window_sums(a, widths, largest, direction)
 end
 
 # `a` at i + w for the width w of each row, or at i - w if `direction` is -1
-function shifted_by_width(a, widths, largest, direction)
+function shifted_by_width(arch, a, widths, largest, direction)
     n = size(a, 1) + total_shift(largest)
-    a = continued(a, total_shift(largest), direction)
+    a = continued(arch, a, total_shift(largest), direction)
     L = 1
     while L ≤ largest
         n -= L
@@ -104,32 +111,32 @@ function CompressibleEquations.average_polar_scalars!(filter::MaterializedPolarF
     launch!(arch, grid, parameters, _pack_mass_and_height!, filter.clusters.mean, filter.clusters.height, grid, filter.rows, ρ)
     m = copy(filter.clusters.mean)
     z = copy(filter.clusters.height)
-    mass, moment = window_sums(m, w, largest, 1)
+    mass, moment = window_sums(arch, m, w, largest, 1)
     mass = nonzero(mass)
     center = moment ./ mass
-    thickness = nonzero(vertical_difference(first(window_sums(z, w, largest, 1)), filter.gradient_reach, filter.largest_reach))
+    thickness = nonzero(vertical_difference(first(window_sums(arch, z, w, largest, 1)), filter.gradient_reach, filter.largest_reach))
 
     # Heights enter products with the vertical gradient relative to one cell of the row, for the sake of rounding
     z = z .- z[1:1, :, :]
-    z̄ = first(window_sums(m .* z, w, largest, 1)) ./ mass
-    z̄⁻ = shifted_by_width(z̄, w, largest, -1)
-    z̄⁺ = shifted_by_width(z̄, w, largest, 1)
+    z̄ = first(window_sums(arch, m .* z, w, largest, 1)) ./ mass
+    z̄⁻ = shifted_by_width(arch, z̄, w, largest, -1)
+    z̄⁺ = shifted_by_width(arch, z̄, w, largest, 1)
 
     for name in keys(fields)
         name in unfiltered && continue
         launch!(arch, grid, parameters, _pack_specific_value!, filter.buffer, filter.rows, grid.Ny, fields[name], ρ)
         c = copy(filter.buffer)
-        c̄ = first(window_sums(m .* c, w, largest, 1)) ./ mass
-        S = name === θ_name ? vertical_difference(first(window_sums(c, w, largest, 1)), filter.gradient_reach, filter.largest_reach) ./ thickness : zero(c)
+        c̄ = first(window_sums(arch, m .* c, w, largest, 1)) ./ mass
+        S = name === θ_name ? vertical_difference(first(window_sums(arch, c, w, largest, 1)), filter.gradient_reach, filter.largest_reach) ./ thickness : zero(c)
 
-        δ⁻ = c̄ .- shifted_by_width(c̄, w, largest, -1) .- S .* (z̄ .- z̄⁻)
-        δ⁺ = shifted_by_width(c̄, w, largest, 1) .- c̄ .- S .* (z̄⁺ .- z̄)
+        δ⁻ = c̄ .- shifted_by_width(arch, c̄, w, largest, -1) .- S .* (z̄ .- z̄⁻)
+        δ⁺ = shifted_by_width(arch, c̄, w, largest, 1) .- c̄ .- S .* (z̄⁺ .- z̄)
         s = limited_slope.(δ⁻, δ⁺) ./ w
 
         # What the w clusters that contain a cell give it, summed over the clusters
-        constant = first(window_sums(c̄ .- s .* center .- S .* z̄, w, largest, -1))
-        slope = last(window_sums(s, w, largest, -1))
-        height = name === θ_name ? z .* first(window_sums(S, w, largest, -1)) : zero(c)
+        constant = first(window_sums(arch, c̄ .- s .* center .- S .* z̄, w, largest, -1))
+        slope = last(window_sums(arch, s, w, largest, -1))
+        height = name === θ_name ? z .* first(window_sums(arch, S, w, largest, -1)) : zero(c)
         copyto!(filter.buffer, (constant .+ slope .+ height) ./ w)
         launch!(arch, grid, parameters, _unpack_averages!, fields[name], filter.rows, grid.Ny, filter.cluster_widths, ρ, filter.buffer)
     end
