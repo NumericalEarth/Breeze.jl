@@ -81,7 +81,9 @@ end
     dⁱ = merge(d, (; mⁱ, βⁱ, σʳ, ξⁱˡ))
     γⁱ = ice_placement_contrast(statistics, dⁱ, max(0, qⁱ))
     ν = liquid_departure_scale(statistics, dⁱ, saturated_liquid_square)
-    return merge(dⁱ, (; γⁱ, ν, ωᵐ, saturated_density, placement = processes.liquid_placement))
+    # Activation reads the part of the cell above its threshold twice, for the explicit and the implicit rates
+    activating = activating_part(d, activation_relative_threshold(p3.aerosol, p3) * qᵛ⁺ˡ)
+    return merge(dⁱ, (; γⁱ, ν, ωᵐ, saturated_density, activating, placement = processes.liquid_placement))
 end
 
 # The placement of the distribution `d` with the cloud liquid `qᶜˡ` in place of its own: the same distribution of
@@ -476,13 +478,14 @@ end
     c = threshold
     shift = d.ξˡ * d.subsaturated_liquid
     r = 1 - d.λ
-    P⁻, M⁻ = mixture_interval_moments(d, min(c + shift, zero(FT)), zero(FT), true)
+    # An empty interval, or one of the saturated part of a cell that has none, holds nothing
+    P⁻, M⁻ = c + shift < 0 ? mixture_interval_moments(d, c + shift, zero(FT), true) : (zero(FT), zero(FT))
     r₊ = ifelse(r > 0, r, one(FT))
     r₋ = ifelse(r < 0, r, -one(FT))
     lower = ifelse(r > 0, max(c, zero(FT)) / r₊, zero(FT))
     upper = ifelse(r > 0, zero(FT), ifelse(c < 0, c / r₋, zero(FT)))
     bounded = (r < 0) | ((r == 0) & (c >= 0))
-    P⁺, M⁺ = mixture_interval_moments(d, lower, upper, bounded)
+    P⁺, M⁺ = d.f⁺ > 0 ? mixture_interval_moments(d, lower, upper, bounded) : (zero(FT), zero(FT))
     return P⁻ + P⁺, M⁻ - shift * P⁻ + r * M⁺
 end
 
@@ -491,13 +494,18 @@ end
 
 @inline activation_vapor(::Nothing, qᵛ, qᵛ⁺ˡ, relative_threshold) = (; qᵛ, fraction = one(qᵛ))
 
+# The fraction of the cell whose vapor excess over liquid exceeds the `threshold` of activation, and its mean excess
+@inline function activating_part(d, threshold)
+    FT = typeof(threshold)
+    d.degenerate && return (; fraction = one(FT), excess = zero(FT))
+    P, M = vapor_excess_exceedance(d, threshold)
+    return (; fraction = P, excess = M / ifelse(P > 0, P, one(FT)))
+end
+
 @inline function activation_vapor(d, qᵛ, qᵛ⁺ˡ, relative_threshold)
-    FT = typeof(qᵛ)
-    P, M = vapor_excess_exceedance(d, relative_threshold * qᵛ⁺ˡ)
-    active = (P > 0) & !d.degenerate
-    tail_excess = M / ifelse(active, P, one(FT))
-    return (; qᵛ = ifelse(active, qᵛ⁺ˡ + tail_excess, qᵛ),
-              fraction = ifelse(d.degenerate, one(FT), P))
+    (; fraction, excess) = d.activating
+    active = (fraction > 0) & !d.degenerate
+    return (; qᵛ = ifelse(active, qᵛ⁺ˡ + excess, qᵛ), fraction)
 end
 
 @inline function nucleating_fraction(::Nothing, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation)
