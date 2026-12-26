@@ -28,6 +28,7 @@
 
 using FFTW: FFTW
 using Oceananigans.Architectures: CPU, ReactantState, on_architecture
+using Oceananigans.DistributedComputations: Distributed
 using Oceananigans.Utils: KernelParameters
 using Oceananigans.Solvers.LinearAlgebra: mul!
 
@@ -46,15 +47,17 @@ PolarFilter(; latitude = 60) = PolarFilter(latitude)
 
 # A `PolarFilter` on a grid. The `rows` rows of cells next to each pole are packed, south then north, into
 # `buffer`, of size (Nx, 2rows, Nz). `y` faces take the faces on the equatorward side of the same cells.
-struct MaterializedPolarFilter{L, FT, C, S, W, G, B, K, P, F, I}
+# On a grid split between devices the work arrays have the rows of the fields instead, see `StoredRows`.
+struct MaterializedPolarFilter{L, FT, R, C, S, W, G, B, K, P, F, I}
     latitude :: L
     minimum_zonal_spacing :: FT
-    rows :: Int
+    rows :: R
     force_correction_factors :: C    # (sₘ² - 1) / Nx at cell centers and at y faces
     slow_tendency_factors :: S       # sₘ² / Nx at cell centers and at y faces
     cluster_widths :: W              # cells per cluster of the scalar averages
     largest_cluster :: Int
     gradient_reach :: G              # levels on either side that the mean vertical gradient of a cluster spans
+    largest_reach :: Int
     buffer :: B
     clusters :: K                    # means over the cluster that starts at each cell
     spectrum :: P
@@ -62,7 +65,7 @@ struct MaterializedPolarFilter{L, FT, C, S, W, G, B, K, P, F, I}
     backward_transform :: I
 end
 
-Base.summary(f::MaterializedPolarFilter) = string("PolarFilter(latitude=", f.latitude, ") on ", 2f.rows, " rows")
+Base.summary(f::MaterializedPolarFilter) = string("PolarFilter(latitude=", f.latitude, ") on ", count_rows(f.rows), " rows")
 Base.show(io::IO, f::MaterializedPolarFilter) = print(io, summary(f))
 
 # Host-side object: the kernels take its arrays
@@ -73,11 +76,37 @@ materialize_polar_filter(grid, ::Nothing) = nothing
 materialize_polar_filter(grid, ::PolarFilter) =
     throw(ArgumentError("PolarFilter requires a LatitudeLongitudeGrid that is periodic in longitude, got $(summary(grid))"))
 
+# The layout of work arrays with one row for each stored row of a field, its `halo` rows on either side included, of which
+# `polar` next to each pole are filtered. Each row then lies on the device that holds the same row of the fields.
+struct StoredRows
+    polar :: Int
+    halo :: Int
+end
+
+count_rows(rows::Int) = 2rows
+count_rows(rows::StoredRows) = 2rows.polar
+
+work_array_rows(arch, rows, grid) = rows
+
+function work_array_rows(arch::Distributed{<:ReactantState}, rows, grid)
+    arch.ranks[1] == 1 || throw(ArgumentError("PolarFilter requires each circle of latitude on one device, got the partition $(arch.ranks)"))
+    return StoredRows(rows, grid.Hy)
+end
+
+# `a` holds the packed rows, and rows that are not filtered take the value `neutral`
+arrange_rows(a, rows::Int, Ny, ℓy, neutral) = a
+
+function arrange_rows(a, rows::StoredRows, Ny, ℓy, neutral)
+    arranged = fill(convert(eltype(a), neutral), size(a, 1), Ny + 2rows.halo, size(a, 3))
+    arranged[:, packed_row.(axes(a, 2), rows.polar, Ny, Ref(ℓy)) .+ rows.halo, :] = a
+    return arranged
+end
+
 const ZonallyPeriodicLatitudeLongitudeGrid = LatitudeLongitudeGrid{<:Any, Periodic, <:Any, <:Any}
 
 # Reactant translates the plans of host arrays when it traces a transform
 planning_array(arch, a) = a
-planning_array(::ReactantState, a) = Array(a)
+planning_array(::Union{ReactantState, Distributed{<:ReactantState}}, a) = Array(a)
 
 function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, filter::PolarFilter)
     arch = architecture(grid)
@@ -101,29 +130,39 @@ function materialize_polar_filter(grid::ZonallyPeriodicLatitudeLongitudeGrid, fi
     end
 
     modes = 0:Nx÷2
-    device(a) = on_architecture(arch, convert(Array{FT, 3}, reshape(a, length(modes), 2rows, 1)))
-    force_correction_factors = (center = device([(transfer(m, φ)^2 - 1) / Nx for m in modes, φ in center_latitudes]),
-                                face   = device([(transfer(m, φ)^2 - 1) / Nx for m in modes, φ in face_latitudes]))
-    slow_tendency_factors = (center = device([transfer(m, φ)^2 / Nx for m in modes, φ in center_latitudes]),
-                             face   = device([transfer(m, φ)^2 / Nx for m in modes, φ in face_latitudes]))
+    layout = work_array_rows(arch, rows, grid)
 
-    widths = zonal_cluster_widths(Nx, center_latitudes, φ₀)
-    cluster_widths = on_architecture(arch, widths)
+    # Allocated by `zeros`, which splits an array between devices as it does the fields
+    function device(a, ℓy, neutral)
+        host_array = arrange_rows(a, layout, Ny, ℓy, neutral)
+        return copyto!(zeros(arch, eltype(host_array), size(host_array)...), host_array)
+    end
+
+    factors(f, latitudes) = convert(Array{FT, 3}, reshape([f(transfer(m, φ)) for m in modes, φ in latitudes], length(modes), 2rows, 1))
+    correction(s) = (s^2 - 1) / Nx
+    multiplier(s) = s^2 / Nx
+    force_correction_factors = (center = device(factors(correction, center_latitudes), Center(), 0),
+                                face   = device(factors(correction, face_latitudes), Face(), 0))
+    slow_tendency_factors = (center = device(factors(multiplier, center_latitudes), Center(), 1 / Nx),
+                             face   = device(factors(multiplier, face_latitudes), Face(), 1 / Nx))
+
+    widths = reshape(zonal_cluster_widths(Nx, center_latitudes, φ₀), 1, 2rows, 1)
     gradient_reach = zeros(Int32, Nx, 2rows, Nz)
     host_grid = on_architecture(CPU(), grid)
     launch!(CPU(), host_grid, KernelParameters(size(gradient_reach), (0, 0, 0)), _compute_gradient_reach!,
             gradient_reach, host_grid, widths, rows)
 
-    buffer = on_architecture(arch, zeros(FT, Nx, 2rows, Nz))
-    clusters = (mean = similar(buffer), height = similar(buffer), center = similar(buffer), gradient = similar(buffer))
-    spectrum = on_architecture(arch, zeros(Complex{FT}, length(modes), 2rows, Nz))
+    buffer = device(zeros(FT, Nx, 2rows, Nz), Center(), 0)
+    clusters = (mean = zero(buffer), height = zero(buffer), center = zero(buffer), gradient = zero(buffer))
+    spectrum = device(zeros(Complex{FT}, length(modes), 2rows, Nz), Center(), 0)
     forward_transform = FFTW.plan_rfft(planning_array(arch, buffer), 1)
     backward_transform = FFTW.plan_brfft(planning_array(arch, spectrum), Nx, 1)
 
     minimum_zonal_spacing = convert(FT, grid.radius * cosd(φ₀) * 2π / Nx)
 
-    return MaterializedPolarFilter(φ₀, minimum_zonal_spacing, rows, force_correction_factors, slow_tendency_factors, cluster_widths, maximum(widths),
-                                   on_architecture(arch, gradient_reach), buffer, clusters, spectrum, forward_transform, backward_transform)
+    return MaterializedPolarFilter(φ₀, minimum_zonal_spacing, layout, force_correction_factors, slow_tendency_factors,
+                                   device(widths, Center(), 1), maximum(widths), device(gradient_reach, Center(), 1),
+                                   Int(maximum(gradient_reach)), buffer, clusters, spectrum, forward_transform, backward_transform)
 end
 
 # The horizontal spacing that limits the acoustic substep
@@ -140,27 +179,39 @@ function apply_zonal_factors!(filter::MaterializedPolarFilter, factors)
 end
 
 # Grid row of the packed row n: cells 1:rows and Ny-rows+1:Ny, or the y faces 2:rows+1 and Ny-rows+1:Ny
-@inline packed_row(n, rows, Ny, ::Center) = ifelse(n ≤ rows, n, n + Ny - 2rows)
-@inline packed_row(n, rows, Ny, ::Face)   = ifelse(n ≤ rows, n + 1, n + Ny - 2rows)
+@inline packed_row(n, rows::Int, Ny, ::Center) = ifelse(n ≤ rows, n, n + Ny - 2rows)
+@inline packed_row(n, rows::Int, Ny, ::Face)   = ifelse(n ≤ rows, n + 1, n + Ny - 2rows)
 
-packed_parameters(filter) = KernelParameters(size(filter.buffer), (0, 0, 0))
+@inline packed_row(n, rows::StoredRows, Ny, ℓy) = n - rows.halo
+
+# The rows of the work arrays that kernels go over
+packed_rows(rows::Int, Ny) = 1:2rows
+packed_rows(rows::StoredRows, Ny) = rows.halo+1:rows.halo+Ny
+
+packed_parameters(filter, grid) = KernelParameters(1:size(grid, 1), packed_rows(filter.rows, size(grid, 2)), 1:size(grid, 3))
 
 # The packed rows of a field at `y_location` seen on the whole grid, periodic in x and zero on every other row.
-struct PolarRows{L, FT, A} <: AbstractArray{FT, 3}
+struct PolarRows{L, FT, R, A} <: AbstractArray{FT, 3}
     data :: A
-    rows :: Int
+    rows :: R
     Ny :: Int
     y_location :: L
 end
 
-PolarRows(data, rows, Ny, ℓy) = PolarRows{typeof(ℓy), eltype(data), typeof(data)}(data, rows, Ny, ℓy)
+PolarRows(data, rows, Ny, ℓy) = PolarRows{typeof(ℓy), eltype(data), typeof(rows), typeof(data)}(data, rows, Ny, ℓy)
 Adapt.adapt_structure(to, p::PolarRows) = PolarRows(adapt(to, p.data), p.rows, p.Ny, p.y_location)
 Base.size(p::PolarRows) = (size(p.data, 1), p.Ny, size(p.data, 3))
+
+# Stored rows repeat the first longitude after the last: a wrapped index would gather the array from all devices
+with_periodic_column(a, rows::Int) = a
+with_periodic_column(a, rows::StoredRows) = vcat(a, a[1:1, :, :])
 
 @inline first_packed_row(::Center) = 1
 @inline first_packed_row(::Face) = 2
 
-Base.@propagate_inbounds function Base.getindex(p::PolarRows{L, FT}, i, j, k) where {L, FT}
+Base.@propagate_inbounds Base.getindex(p::PolarRows{<:Any, <:Any, StoredRows}, i, j, k) = p.data[i, j + p.rows.halo, k]
+
+Base.@propagate_inbounds function Base.getindex(p::PolarRows{L, FT, Int}, i, j, k) where {L, FT}
     Nx = size(p.data, 1)
     i′ = ifelse(i > Nx, i - Nx, ifelse(i < 1, i + Nx, i))
     j₁ = first_packed_row(p.y_location)
@@ -191,7 +242,7 @@ end
 function correct_polar_pressure_force!(ρuₕ′, ρw′, direction, ℓy, filter, substepper, model, Δτᵐ, Δτʷ)
     grid = model.grid
     arch = architecture(grid)
-    parameters = packed_parameters(filter)
+    parameters = packed_parameters(filter, grid)
 
     launch!(arch, grid, parameters, _pack_pressure_force!, filter.buffer, filter.rows, direction, ℓy, grid,
             model.dynamics, substepper.density_potential_temperature_perturbation,
@@ -200,7 +251,7 @@ function correct_polar_pressure_force!(ρuₕ′, ρw′, direction, ℓy, filte
     apply_zonal_factors!(filter, ℓy isa Face ? filter.force_correction_factors.face : filter.force_correction_factors.center)
 
     launch!(arch, grid, parameters, _add_polar_force!, ρuₕ′, filter.rows, grid.Ny, ℓy, Δτᵐ, filter.buffer)
-    δF = PolarRows(filter.buffer, filter.rows, grid.Ny, ℓy)
+    δF = PolarRows(with_periodic_column(filter.buffer, filter.rows), filter.rows, grid.Ny, ℓy)
     project_polar_force_onto_slopes!(ρw′, grid, model.dynamics, direction, filter, δF, Δτʷ)
 
     return nothing
@@ -224,6 +275,8 @@ project_polar_force_onto_slopes!(ρw′, grid, dynamics, direction, filter, δF,
     @inbounds buffer[i, n, k] = horizontal_pressure_force(i, j, k, grid, direction, dynamics, ρθ′, Cᴸ)
 end
 
+BreezeUtils.clamps_levels(::typeof(_pack_pressure_force!)) = true
+
 @kernel function _add_polar_force!(ρuₕ′, rows, Ny, ℓy, Δτ, δF)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, Ny, ℓy)
@@ -244,7 +297,7 @@ filter_slow_tendency!(::Nothing, grid, G, y_location = Center()) = nothing
 function filter_slow_tendency!(filter::MaterializedPolarFilter, grid, G, y_location = Center())
     arch = architecture(grid)
     Ny = size(grid, 2)
-    parameters = packed_parameters(filter)
+    parameters = packed_parameters(filter, grid)
     factors = y_location isa Face ? filter.slow_tendency_factors.face : filter.slow_tendency_factors.center
     launch!(arch, grid, parameters, _pack_polar_rows!, filter.buffer, filter.rows, Ny, y_location, G)
     apply_zonal_factors!(filter, factors)
@@ -299,7 +352,7 @@ function store_polar_momentum!(filter::MaterializedPolarFilter, model)
     grid = model.grid
     arch = architecture(grid)
     Ny = size(grid, 2)
-    parameters = packed_parameters(filter)
+    parameters = packed_parameters(filter, grid)
     launch!(arch, grid, parameters, _pack_polar_rows!, filter.clusters.mean, filter.rows, Ny, Center(), model.momentum.ρu)
     launch!(arch, grid, parameters, _pack_polar_rows!, filter.clusters.height, filter.rows, Ny, Face(), model.momentum.ρv)
     return nothing
@@ -314,7 +367,7 @@ end
 
 function filter_polar_momentum_increment!(ρuₕ, ρuₕ⁻, factors, ℓy, filter, grid)
     arch = architecture(grid)
-    parameters = packed_parameters(filter)
+    parameters = packed_parameters(filter, grid)
     launch!(arch, grid, parameters, _pack_polar_increment!, filter.buffer, filter.rows, size(grid, 2), ℓy, ρuₕ, ρuₕ⁻)
     apply_zonal_factors!(filter, factors)
     launch!(arch, grid, parameters, _add_polar_force!, ρuₕ, filter.rows, size(grid, 2), ℓy, one(grid), filter.buffer)
@@ -358,7 +411,7 @@ function average_polar_scalars!(filter::MaterializedPolarFilter, model)
     unfiltered = (AtmosphereModels.prognostic_dynamics_field_names(model.dynamics)..., :ρu, :ρv, :ρw)
     θ_name = thermodynamic_density_name(model.formulation)
     ρ = model.dynamics.dry_density
-    parameters = packed_parameters(filter)
+    parameters = packed_parameters(filter, grid)
 
     for name in keys(fields)
         name in unfiltered && continue
@@ -385,7 +438,7 @@ end
 @kernel function _compute_cluster_means!(clusters, grid, widths, reach, rows, ρ, c, stratified)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, grid.Ny, Center())
-    w = @inbounds widths[n]
+    w = @inbounds widths[1, n, 1]
     if w > 1
         content = zero(grid)
         height = zero(grid)
@@ -422,7 +475,7 @@ end
 @kernel function _average_zonal_clusters!(ρc, grid, widths, rows, ρ, clusters)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, grid.Ny, Center())
-    w = @inbounds widths[n]
+    w = @inbounds widths[1, n, 1]
     if w > 1
         z = center_height(i, j, k, grid)
         c = zero(grid)
@@ -461,7 +514,7 @@ end
 @kernel function _compute_gradient_reach!(reach, grid, widths, rows)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, grid.Ny, Center())
-    @inbounds reach[i, n, k] = cluster_gradient_reach(i, j, k, grid, widths[n])
+    @inbounds reach[i, n, k] = cluster_gradient_reach(i, j, k, grid, widths[1, n, 1])
 end
 
 @inline function vertical_cluster_gradient(i, j, k, n, grid, w, reach, c)

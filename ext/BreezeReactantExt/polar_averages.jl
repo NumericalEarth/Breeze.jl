@@ -44,15 +44,21 @@ function shifted_by_width(a, widths, largest, direction)
     return a
 end
 
-# The difference of `a` between the levels `reach` above and below, within the column
-function vertical_difference(a, reach)
-    Nx, Ny, Nz = size(a)
-    levels = reshape(1:Nz, 1, 1, Nz)
-    surface = reshape(1:Nx*Ny, Nx, Ny, 1)
-    above = surface .+ Nx * Ny .* (min.(levels .+ reach, Nz) .- 1)
-    below = surface .+ Nx * Ny .* (max.(levels .- reach, 1) .- 1)
-    return a[above] .- a[below]
+# The difference of `a` between the levels `reach` above and below, within the column. A level at a time rather than by
+# index, which would gather the array from all devices.
+function vertical_difference(a, reach, largest)
+    Nz = size(a, 3)
+    difference = zero(a)
+    for r in 1:min(largest, Nz - 1)
+        above = cat(a[:, :, r+1:Nz], repeat(a[:, :, Nz:Nz], 1, 1, r); dims = 3)
+        below = cat(repeat(a[:, :, 1:1], 1, 1, r), a[:, :, 1:Nz-r]; dims = 3)
+        difference = ifelse.(reach .== r, above .- below, difference)
+    end
+    return difference
 end
+
+# The work arrays are zero in the halo rows
+nonzero(a) = ifelse.(a .== 0, one(eltype(a)), a)
 
 @kernel function _pack_mass_and_height!(mass, height, grid, rows, ρ)
     i, n, k = @index(Global, NTuple)
@@ -64,27 +70,28 @@ end
 @kernel function _unpack_averages!(ρc, rows, Ny, widths, ρ, c)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, Ny, Center())
-    @inbounds ρc[i, j, k] = ifelse(widths[n] > 1, ρ[i, j, k] * c[i, n, k], ρc[i, j, k])
+    @inbounds ρc[i, j, k] = ifelse(widths[1, n, 1] > 1, ρ[i, j, k] * c[i, n, k], ρc[i, j, k])
 end
 
 function CompressibleEquations.average_polar_scalars!(filter::MaterializedPolarFilter,
-                                                      model::AtmosphereModel{<:Any, <:Any, <:ReactantState})
+                                                      model::AtmosphereModel{<:Any, <:Any, <:AnyReactantState})
     grid = model.grid
     arch = architecture(grid)
     fields = prognostic_fields(model)
     unfiltered = (AtmosphereModels.prognostic_dynamics_field_names(model.dynamics)..., :ρu, :ρv, :ρw)
     θ_name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     ρ = model.dynamics.dry_density
-    parameters = packed_parameters(filter)
+    parameters = packed_parameters(filter, grid)
     largest = filter.largest_cluster
-    w = reshape(filter.cluster_widths, 1, :, 1)
+    w = filter.cluster_widths
 
     launch!(arch, grid, parameters, _pack_mass_and_height!, filter.clusters.mean, filter.clusters.height, grid, filter.rows, ρ)
     m = copy(filter.clusters.mean)
     z = copy(filter.clusters.height)
     mass, moment = window_sums(m, w, largest, 1)
+    mass = nonzero(mass)
     center = moment ./ mass
-    thickness = vertical_difference(first(window_sums(z, w, largest, 1)), filter.gradient_reach)
+    thickness = nonzero(vertical_difference(first(window_sums(z, w, largest, 1)), filter.gradient_reach, filter.largest_reach))
 
     # Heights enter products with the vertical gradient relative to one cell of the row, for the sake of rounding
     z = z .- z[1:1, :, :]
@@ -97,7 +104,7 @@ function CompressibleEquations.average_polar_scalars!(filter::MaterializedPolarF
         launch!(arch, grid, parameters, _pack_specific_value!, filter.buffer, filter.rows, grid.Ny, fields[name], ρ)
         c = copy(filter.buffer)
         c̄ = first(window_sums(m .* c, w, largest, 1)) ./ mass
-        S = name === θ_name ? vertical_difference(first(window_sums(c, w, largest, 1)), filter.gradient_reach) ./ thickness : zero(c)
+        S = name === θ_name ? vertical_difference(first(window_sums(c, w, largest, 1)), filter.gradient_reach, filter.largest_reach) ./ thickness : zero(c)
 
         δ⁻ = c̄ .- shifted_by_width(c̄, w, largest, -1) .- S .* (z̄ .- z̄⁻)
         δ⁺ = shifted_by_width(c̄, w, largest, 1) .- c̄ .- S .* (z̄⁺ .- z̄)
