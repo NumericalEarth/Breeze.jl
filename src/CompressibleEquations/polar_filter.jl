@@ -245,7 +245,7 @@ function correct_polar_pressure_force!(ρuₕ′, ρw′, direction, ℓy, filte
     parameters = packed_parameters(filter, grid)
 
     launch!(arch, grid, parameters, _pack_pressure_force!, filter.buffer, filter.rows, direction, ℓy, grid,
-            model.dynamics, substepper.density_potential_temperature_perturbation,
+            model.dynamics, substepper.stage_pressure_gradient, substepper.density_potential_temperature_perturbation,
             substepper.linearization_pressure_coefficient)
 
     apply_zonal_factors!(filter, ℓy isa Face ? filter.force_correction_factors.face : filter.force_correction_factors.center)
@@ -260,19 +260,19 @@ end
 # Terrain-following dynamics extend this
 project_polar_force_onto_slopes!(ρw′, grid, dynamics, direction, filter, δF, Δτʷ) = nothing
 
-@inline horizontal_pressure_force(i, j, k, grid, ::XDirection, dynamics, ρθ′, Cᴸ) =
+@inline horizontal_pressure_force(i, j, k, grid, ::XDirection, dynamics, ∇pᴸ, ρθ′, Cᴸ) =
     - AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics) *
-        (AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics) + ∇ˣp′(i, j, k, grid, dynamics, ρθ′, Cᴸ))
+        (stage_x_pressure_gradient(i, j, k, grid, dynamics, ∇pᴸ) + ∇ˣp′(i, j, k, grid, dynamics, ρθ′, Cᴸ))
 
-@inline horizontal_pressure_force(i, j, k, grid, ::YDirection, dynamics, ρθ′, Cᴸ) =
+@inline horizontal_pressure_force(i, j, k, grid, ::YDirection, dynamics, ∇pᴸ, ρθ′, Cᴸ) =
     - AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics) *
-        (AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics) + ∇ʸp′(i, j, k, grid, dynamics, ρθ′, Cᴸ))
+        (stage_y_pressure_gradient(i, j, k, grid, dynamics, ∇pᴸ) + ∇ʸp′(i, j, k, grid, dynamics, ρθ′, Cᴸ))
 
 
-@kernel function _pack_pressure_force!(buffer, rows, direction, ℓy, grid, dynamics, ρθ′, Cᴸ)
+@kernel function _pack_pressure_force!(buffer, rows, direction, ℓy, grid, dynamics, ∇pᴸ, ρθ′, Cᴸ)
     i, n, k = @index(Global, NTuple)
     j = packed_row(n, rows, grid.Ny, ℓy)
-    @inbounds buffer[i, n, k] = horizontal_pressure_force(i, j, k, grid, direction, dynamics, ρθ′, Cᴸ)
+    @inbounds buffer[i, n, k] = horizontal_pressure_force(i, j, k, grid, direction, dynamics, ∇pᴸ, ρθ′, Cᴸ)
 end
 
 BreezeUtils.clamps_levels(::typeof(_pack_pressure_force!)) = true
