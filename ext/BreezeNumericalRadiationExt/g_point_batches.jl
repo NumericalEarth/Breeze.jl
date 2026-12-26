@@ -55,10 +55,9 @@ Adapt.adapt_structure(to, perturbed::PerturbedSurfaceTemperature) =
     down = g_point_flux_column(fluxes.down, c, m, Nₑ, N, -one(FT))
     optics = LayerOptics(Longwave(), gas_model, workspace, mole_fractions, cloud, liquid_radius, ice_radius, c)
     emission = TabulatedSurfaceEmission(gas_model, T₀; emissivity = ε)
-    transmittance, source_up = longwave_scratch(s, workspace)
 
     streaming_longwave_fluxes!(up, down, SingleGPointOptics(optics, g), (emission[g],), 1 - ε, zero(FT),
-                               (weight,), 1, N, transmittance, source_up)
+                               (weight,), 1, N, longwave_scratch(s, workspace)...)
 end
 
 @kernel function _g_point_shortwave_fluxes!(fluxes, g₀, workspace, state, gas_model, cloud, mole_fractions, solar_constant,

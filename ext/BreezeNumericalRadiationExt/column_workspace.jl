@@ -29,7 +29,8 @@ Fields:
 - `interface_temperatures`: Interface temperatures [K], `(Nx, rows, N + 1)`
 - `reflectance`, `transmittance`, `direct_reflectance`, `direct_diffuse_transmittance`,
   `direct_flux`: Shortwave adding-method layer scratch, `(Nx, rows, N)`. The longwave solution
-  reuses `transmittance` and `reflectance` for its layer transmittance and upward source.
+  reuses `transmittance`, `reflectance` and `direct_reflectance` for its layer transmittance, upward source and
+  the downward flux that enters the layer.
 - `stack_albedo`, `source`: Shortwave adding-method interface scratch, `(Nx, rows, N + 1)`
 - `extension_pressure`: Hydrostatic pressure on the extension faces, bottom-up from the grid
   top, `(Nx, rows, Nₑ + 1)`, or `nothing` without an overlying atmosphere
@@ -292,8 +293,8 @@ end
 # Column `i` of row `jᵇ` of the batch: an index into the horizontal dimensions of the workspace
 @inline batch_column(i, jᵇ) = CartesianIndex(i, jᵇ)
 
-# The scratch of batch column `c`: the shortwave adding method's, and the longwave solution's
-# transmittance and upward source in two of the same rows
+# The scratch of batch column `c`: the shortwave adding method's, and the longwave solution's transmittance, upward
+# source and entering downward flux in three of the same rows
 @inline shortwave_scratch(c, workspace) = ShortwaveColumnScratch(view(workspace.reflectance, c, :),
                                                                  view(workspace.transmittance, c, :),
                                                                  view(workspace.direct_reflectance, c, :),
@@ -302,4 +303,6 @@ end
                                                                  view(workspace.stack_albedo, c, :),
                                                                  view(workspace.source, c, :))
 
-@inline longwave_scratch(c, workspace) = (view(workspace.transmittance, c, :), view(workspace.reflectance, c, :))
+@inline longwave_scratch(c, workspace) = (view(workspace.transmittance, c, :),
+                                          view(workspace.reflectance, c, :),
+                                          view(workspace.direct_reflectance, c, :))
