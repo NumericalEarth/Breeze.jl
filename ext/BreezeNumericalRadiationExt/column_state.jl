@@ -84,10 +84,13 @@ ice water paths (kg m⁻²) of grid cell `k` of column `(i, j)`.
 
 The gas amounts follow the "dry" convention of the ecCKD tables: the dry-air amount
 is the layer's total mass over the dry molar mass, `ρ Δz / mᵈ` (`Δp / (g mᵈ)` for a hydrostatic
-layer), and the water vapor `ρ qᵛ Δz / mᵛ` is counted on top of it, so the ratio of the two is
-the mole fraction the tables are indexed by. NumericalRadiation's CKDMIP and RFMIP validation
-passes only with this convention; the moist form `ρ (1 - qᵗ) Δz / mᵈ` biases the surface
-downwelling longwave by -0.2 W m⁻².
+layer), and the water vapor is its mole fraction relative to dry air,
+`χᵛ = qᵛ / (1 - qᵗ) × mᵈ / mᵛ`, times that amount, as in [`extension_layer_state`](@ref).
+The ratio of the two is then the mole fraction the tables are indexed by. NumericalRadiation's
+CKDMIP and RFMIP validation passes only with this convention; the moist form `ρ (1 - qᵗ) Δz / mᵈ`
+biases the surface downwelling longwave by -0.2 W m⁻², and a vapor amount `ρ qᵛ Δz / mᵛ`, whose
+ratio to the dry air is `qᵛ mᵈ / mᵛ`, understates the mole fraction by the factor `1 - qᵗ`
+(-0.47 W m⁻² surface downwelling longwave on RFMIP).
 """
 @inline function grid_layer_state(i, j, k, grid, state)
     mᵈ = state.constants.dry_air.molar_mass
@@ -101,10 +104,13 @@ downwelling longwave by -0.2 W m⁻².
         q = grid_moisture_fractions(i, j, k, grid, state.microphysics, ρ, state.moisture[i, j, k], state.microphysical_fields)
     end
     dry_air_moles = ρ * Δz / mᵈ
+    qᵛ = max(0, q.vapor)
+    qᵗ = qᵛ + max(0, q.liquid) + max(0, q.ice)
+    χᵛ = qᵛ / (1 - qᵗ) * mᵈ / mᵛ   # mole fraction relative to dry air
     return (pressure = p,
             temperature = T,
             dry_air = dry_air_moles,
-            water_vapor = ρ * max(0, q.vapor) * Δz / mᵛ,
+            water_vapor = χᵛ * dry_air_moles,
             ozone = χ³ * dry_air_moles,
             liquid_water_path = ρ * max(0, q.liquid) * Δz,
             ice_water_path = ρ * max(0, q.ice) * Δz)
