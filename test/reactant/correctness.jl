@@ -111,7 +111,10 @@ end
         run!(vsimulation)
 
         rsimulation = Simulation(rmodel; Δt, stop_iteration, verbose=false)
-        r_run! = Reactant.@compile compile_options=compile_options run!(rsimulation)
+        # Tracing the whole `run!` recurses through type inference deeper than the 4 MiB default
+        # task stack of Julia 1.11 (8 MiB from Julia 1.12), so compile with a larger stack, like the
+        # other Reactant tests.
+        r_run! = @with_stack_size Reactant.@compile compile_options=compile_options run!(rsimulation)
         r_run!(rsimulation)
 
         @test iteration(rsimulation) == stop_iteration
