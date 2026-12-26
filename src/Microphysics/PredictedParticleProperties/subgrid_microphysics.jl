@@ -384,8 +384,10 @@ end
     density_scale = positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, convert(FT, 1//3))
     (density_scale > 0) & !d.degenerate || return zero(FT), zero(FT)
     g = max(0, d.χ * d.qᶜˡ) / s⁺
-    β = convert(FT, 4//3)
-    density, square = positive_part_quadrature((s, i) -> (positive_power(s, β), (g * max(0, s))^2), d)
+    density, square = positive_part_quadrature(d) do s, i
+        s₊ = max(0, s)
+        (s₊ * cbrt(s₊), (g * s₊)^2)
+    end
     return density / density_scale, square
 end
 
