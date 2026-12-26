@@ -13,6 +13,7 @@ using CloudMicrophysics.Parameters: CloudIce, CloudLiquid
 using Oceananigans
 using Oceananigans: prognostic_fields
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
+using Breeze.AtmosphereModels: sequential_sink_fractions
 using Test
 
 BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
@@ -117,6 +118,62 @@ is_water(name) = startswith(string(name), "ρq")
     @test coupled_sink_fractions(unknown, FT(0.5), FT(0.25)) == (FT(0.25), FT(0.25), FT(0.25))
 end
 
+# A number that refuses to become NaN. The branch of an `ifelse` that is not taken is still evaluated, so its
+# NaN never shows in the result here, but a compiler that rounds the test and the quotient differently can let it through.
+struct NeverNaN{FT} <: Real
+    value :: FT
+    NeverNaN{FT}(x::Real) where FT = isnan(x) ? throw(DomainError(x, "not a number")) : new{FT}(x)
+end
+
+NeverNaN{FT}(x::NeverNaN) where FT = NeverNaN{FT}(x.value)
+
+for op in (:+, :-, :*, :/)
+    @eval Base.$op(a::N, b::N) where N <: NeverNaN = N($op(a.value, b.value))
+end
+
+for op in (:<, :≤, :(==), :isless)
+    @eval Base.$op(a::N, b::N) where N <: NeverNaN = $op(a.value, b.value)
+end
+
+Base.:-(a::N) where N <: NeverNaN = N(-a.value)
+Base.isfinite(a::NeverNaN) = isfinite(a.value)
+Base.floatmin(::Type{NeverNaN{FT}}) where FT = NeverNaN{FT}(floatmin(FT))
+Base.promote_rule(::Type{NeverNaN{FT}}, ::Type{<:Real}) where FT = NeverNaN{FT}
+
+@testset "Fractions of an empty reservoir without demand are never 0 / 0 [$FT]" for FT in (Float32, Float64)
+    N = NeverNaN{FT}
+    @test_throws DomainError N(0) / N(0)
+
+    o = N(0)
+    Δt = N(60)
+    empty = (; ρq = fill(o, 1, 1, 1))
+    budget = StageSinkBudget(1, 1, 1, empty, StageStart(empty, empty, false, Δt), N(10))
+    gridless = TimescaleSinkBudget(N(10))
+
+    # Nothing is asked for, so all of it is granted
+    @test patankar_fraction(o, Δt, o) == 1
+    @test patankar_fraction(o, Δt, o, 0) == 1
+    # The first of the two fractions still divides content by demand without a floor
+    @test_broken sequential_sink_fractions(1, 1, 1, empty.ρq, budget.stage, Val(:ρq), o, o) == (1, 1)
+
+    for b in (budget, gridless)
+        @test sink_fraction(b, Val(:ρq), N(1), o, o) == 1
+        @test diagnostic_sink_fraction(b, N(1), o, o) == 1
+        @test relaxation_donor_fraction(b, Val(:ρq), o, o) == 1
+        @test negative_value_relaxation(b, Val(:ρq), N(1), o, o) == 0
+    end
+
+    # An empty reservoir gives nothing to a demand
+    @test patankar_fraction(o, Δt, N(1)) == 0
+    @test sink_fraction(budget, Val(:ρq), N(1), o, N(1)) == 0
+    @test relaxation_donor_fraction(budget, Val(:ρq), o, N(1)) == 0
+
+    # The smallest content that the floor leaves alone: the fractions of two sinks add up to what is there
+    c̃ = floatmin(N)
+    L = c̃ / Δt
+    @test Δt * patankar_fraction(c̃, Δt, L + L) * (L + L) ≤ c̃
+end
+
 # A single cell with no transport: a closed column one cell deep, whose precipitation
 # cannot leave through the bottom. Only microphysics changes it, so its water is conserved.
 function single_cell_model(FT, microphysics)
@@ -146,6 +203,24 @@ function minima_and_water_drift!(model, Δt, steps)
     end
 
     return minima, drift
+end
+
+@testset "A stage conserves water where species are absent [$FT]" for FT in (Float32, Float64)
+    # Cold and warm cells, of dry air and of subsaturated vapor alone: every condensate has zero content and zero sink
+    for θ in (262, 285), qᵗ in (0, 1e-4)
+        microphysics = mixed_phase_non_equilibrium_1M(FT; precipitation_boundary_condition = ImpenetrableBoundaryCondition())
+        model = single_cell_model(FT, microphysics)
+        set!(model; θ, qᵗ)
+        fields = prognostic_fields(model)
+        content(name) = @allowscalar first(interior(fields[name]))
+        vapor = content(:ρqᵛ)
+        for _ in 1:3
+            time_step!(model, 60)
+            @test content(:ρqᵛ) ≈ vapor rtol=4eps(FT)   # the stages are weighted sums, exact to rounding
+            @test all(content(name) == 0 for name in (:ρqᶜˡ, :ρqᶜⁱ, :ρqʳ, :ρqˢⁿ))
+        end
+        @test all(isfinite, Array(interior(fields.ρθ)))
+    end
 end
 
 @testset "A cell of rain and snow stays non-negative at Δt = 60 s ≫ τⁿᵘᵐ [$FT]" for FT in test_float_types()
