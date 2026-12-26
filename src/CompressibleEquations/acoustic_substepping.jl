@@ -50,7 +50,7 @@ using Oceananigans.Operators:
     Axᶠᶜᶜ, Ayᶜᶠᶜ, V⁻¹ᶜᶜᶜ
 
 using Oceananigans.Utils: launch!
-using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, BoundaryCondition, NormalFlow, needs_implicit_solver
+using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, BoundaryCondition, NormalFlow, PolarValue, needs_implicit_solver
 
 using Oceananigans.Architectures: CPU, GPU
 using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_node,
@@ -108,7 +108,7 @@ Fields:
   `ρw` is that of the contravariant momentum).
   Both are `nothing` without vertically implicit closure diffusion.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, BFC, PS, PG}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, BFC, PS, PG, PF}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -157,6 +157,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     vertical_boundary_flux_cache :: BFC           # frozen surface coefficients
     predicted_stress :: PS                        # predicted stress tendencies used by the acoustic loop
     stage_pressure_gradient :: PG                 # stage-entry ∂p/∂x, ∂p/∂y, computed once per stage on terrain grids; `nothing` on other grids
+    polar_filter :: PF                            # zonal filter of the rows next to the poles (see polar_filter.jl); `nothing` without one
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -195,7 +196,8 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.seam_face_velocities),
                        adapt(to, a.vertical_boundary_flux_cache),
                        adapt(to, a.predicted_stress),
-                       adapt(to, a.stage_pressure_gradient))
+                       adapt(to, a.stage_pressure_gradient),
+                       adapt(to, a.polar_filter))
 
 @regional AcousticSubstepper
 
@@ -362,7 +364,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     ω = convert(FT, split_explicit.forward_weight)
 
     acoustic_cfl = convert(FT, split_explicit.acoustic_cfl)
-    Δx_min = convert(FT, minimum_horizontal_spacing(grid))
+    polar_filter = materialize_polar_filter(grid, split_explicit.polar_filter)
+    Δx_min = convert(FT, minimum_horizontal_spacing(grid, polar_filter))
     thermodynamic_tendency_factor = convert(FT, split_explicit.thermodynamic_tendency_factor)
     vertical_momentum_tendency_factor = convert(FT, split_explicit.vertical_momentum_tendency_factor)
     vertical_pressure_tendency_factor = convert(FT, split_explicit.vertical_pressure_tendency_factor)
@@ -458,7 +461,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               seam_face_velocities,
                               vertical_boundary_flux_cache,
                               predicted_stress,
-                              stage_pressure_gradient)
+                              stage_pressure_gradient,
+                              polar_filter)
 end
 
 # The stage-entry horizontal pressure gradient is frozen over a stage. On terrain grids, where it is
@@ -1764,6 +1768,7 @@ function predict_stress!(D, substepper, model, U⁰, Δt)
     @apply_regionally store_predictor_inputs!(ρ⁰, Gρ, F, model, substepper.stage_pressure_gradient, U⁰, Δt)
     fill_halo_regions!((ρ⁰, Gρ))
     @apply_regionally predict_horizontal_diffusion!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
+    filter_predicted_stress!(substepper.polar_filter, model.grid, D)
     fill_halo_regions!((D.ρu, D.ρv))
     predict_vertical_diffusion!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
     return nothing
@@ -2401,9 +2406,12 @@ close_horizontal_momentum_substeps!(::ForwardBackwardSubsteps, substepper, model
     apply_divergence_damping!(fused_divergence_damping(substepper.damping), substepper, model.grid, Δτ,
                               model.thermodynamic_constants)
 
-close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ) =
+function close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ)
     @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper,
                                                 regional_substep_view(model), Δτ, Δτ / 2)
+    correct_polar_pressure_force!(substepper.polar_filter, substepper, model, Δτ / 2, zero(Δτ))
+    return nothing
+end
 
 # Build per-column predictors `ρ′★`, `ρθ′★` (cell centers) AND
 # the explicit RHS for the tridiagonal `(ρw)′ᵐ⁺` solve at z-faces.
@@ -3039,6 +3047,8 @@ end
 # all skip it) — zero cost when no open lateral BC is present.
 
 @inline is_active_open_bc(bc) = (bc isa BoundaryCondition{<:NormalFlow}) && !(bc.condition isa Nothing)
+# The flow at a pole of a latitude-longitude grid is not prescribed: no area bounds the domain there
+@inline is_active_open_bc(::BoundaryCondition{<:NormalFlow, <:PolarValue}) = false
 
 # Relax ρ′ and (ρθ)′ at the outermost open-boundary cell toward the prescribed
 # wall value in a single kernel: target = v − cᴸ[iᴮ] = (cᴸ[iᴴ] − cᴸ[iᴮ]) / 2, plus
@@ -3352,6 +3362,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # substep before when that is fused into this step.
     @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper, model,
                                                 stage.Δτ, Δτᵐ)
+    correct_polar_pressure_force!(substepper.polar_filter, substepper, model, Δτᵐ, stage.Δτ)
 
     # Distributed and multi-region exchanges only (`fill_substep_halos!`), here and below: the kernels
     # read no other halos.
