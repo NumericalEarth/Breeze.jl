@@ -184,11 +184,30 @@ end
 
 @inline packed_row(n, rows::StoredRows, Ny, ℓy) = n - rows.halo
 
+# The packed rows next to one pole. Compiled launches go over each band apart: the grid row is then the loop index plus a
+# constant, which compiles to slices, where the row of all packed rows compiles to gathers and scatters.
+struct SouthRows
+    rows :: Int
+end
+
+struct NorthRows
+    rows :: Int
+end
+
+row_bands(arch, rows) = (rows,)
+row_bands(::ReactantState, rows::Int) = (SouthRows(rows), NorthRows(rows))
+
+@inline packed_row(n, band::SouthRows, Ny, ::Center) = n
+@inline packed_row(n, band::SouthRows, Ny, ::Face) = n + 1
+@inline packed_row(n, band::NorthRows, Ny, ℓy) = n + Ny - 2band.rows
+
 # The rows of the work arrays that kernels go over
 packed_rows(rows::Int, Ny) = 1:2rows
 packed_rows(rows::StoredRows, Ny) = rows.halo+1:rows.halo+Ny
+packed_rows(band::SouthRows, Ny) = 1:band.rows
+packed_rows(band::NorthRows, Ny) = band.rows+1:2band.rows
 
-packed_parameters(filter, grid) = KernelParameters(1:size(grid, 1), packed_rows(filter.rows, size(grid, 2)), 1:size(grid, 3))
+packed_parameters(rows, grid) = KernelParameters(1:size(grid, 1), packed_rows(rows, size(grid, 2)), 1:size(grid, 3))
 
 # The packed rows of a field at `y_location` seen on the whole grid, periodic in x and zero on every other row.
 struct PolarRows{L, FT, R, A} <: AbstractArray{FT, 3}
@@ -202,14 +221,23 @@ PolarRows(data, rows, Ny, ℓy) = PolarRows{typeof(ℓy), eltype(data), typeof(r
 Adapt.adapt_structure(to, p::PolarRows) = PolarRows(adapt(to, p.data), p.rows, p.Ny, p.y_location)
 Base.size(p::PolarRows) = (size(p.data, 1), p.Ny, size(p.data, 3))
 
-# Stored rows repeat the first longitude after the last: a wrapped index would gather the array from all devices
-with_periodic_column(a, rows::Int) = a
-with_periodic_column(a, rows::StoredRows) = vcat(a, a[1:1, :, :])
+# The rows that `PolarRows` reads. Stored rows and bands repeat the first longitude after the last, and bands have rows of
+# zeros around them, two beyond the last for the faces of the neighboring row: a wrapped or clamped index would compile to a gather.
+readable_rows(a, rows::Int) = a
+readable_rows(a, rows::StoredRows) = vcat(a, a[1:1, :, :])
+
+function readable_rows(a, band::Union{SouthRows, NorthRows})
+    none = zero(a[:, 1:1, :])
+    padded = hcat(none, a[:, packed_rows(band, nothing), :], none, none)
+    return vcat(padded, padded[1:1, :, :])
+end
 
 @inline first_packed_row(::Center) = 1
 @inline first_packed_row(::Face) = 2
 
 Base.@propagate_inbounds Base.getindex(p::PolarRows{<:Any, <:Any, StoredRows}, i, j, k) = p.data[i, j + p.rows.halo, k]
+Base.@propagate_inbounds Base.getindex(p::PolarRows{<:Any, <:Any, SouthRows}, i, j, k) = p.data[i, j - first_packed_row(p.y_location) + 2, k]
+Base.@propagate_inbounds Base.getindex(p::PolarRows{<:Any, <:Any, NorthRows}, i, j, k) = p.data[i, j - p.Ny + p.rows.rows + 1, k]
 
 Base.@propagate_inbounds function Base.getindex(p::PolarRows{L, FT, Int}, i, j, k) where {L, FT}
     Nx = size(p.data, 1)
@@ -242,23 +270,27 @@ end
 function correct_polar_pressure_force!(ρuₕ′, ρw′, direction, ℓy, filter, substepper, model, Δτᵐ, Δτʷ)
     grid = model.grid
     arch = architecture(grid)
-    parameters = packed_parameters(filter, grid)
+    bands = row_bands(arch, filter.rows)
 
-    launch!(arch, grid, parameters, _pack_pressure_force!, filter.buffer, filter.rows, direction, ℓy, grid,
-            model.dynamics, substepper.stage_pressure_gradient, substepper.density_potential_temperature_perturbation,
-            substepper.linearization_pressure_coefficient)
+    for rows in bands
+        launch!(arch, grid, packed_parameters(rows, grid), _pack_pressure_force!, filter.buffer, rows, direction, ℓy, grid,
+                model.dynamics, substepper.stage_pressure_gradient, substepper.density_potential_temperature_perturbation,
+                substepper.linearization_pressure_coefficient)
+    end
 
     apply_zonal_factors!(filter, ℓy isa Face ? filter.force_correction_factors.face : filter.force_correction_factors.center)
 
-    launch!(arch, grid, parameters, _add_polar_force!, ρuₕ′, filter.rows, grid.Ny, ℓy, Δτᵐ, filter.buffer)
-    δF = PolarRows(with_periodic_column(filter.buffer, filter.rows), filter.rows, grid.Ny, ℓy)
-    project_polar_force_onto_slopes!(ρw′, grid, model.dynamics, direction, filter, δF, Δτʷ)
+    for rows in bands
+        launch!(arch, grid, packed_parameters(rows, grid), _add_polar_force!, ρuₕ′, rows, grid.Ny, ℓy, Δτᵐ, filter.buffer)
+        δF = PolarRows(readable_rows(filter.buffer, rows), rows, grid.Ny, ℓy)
+        project_polar_force_onto_slopes!(ρw′, grid, model.dynamics, direction, rows, δF, Δτʷ)
+    end
 
     return nothing
 end
 
 # Terrain-following dynamics extend this
-project_polar_force_onto_slopes!(ρw′, grid, dynamics, direction, filter, δF, Δτʷ) = nothing
+project_polar_force_onto_slopes!(ρw′, grid, dynamics, direction, rows, δF, Δτʷ) = nothing
 
 @inline horizontal_pressure_force(i, j, k, grid, ::XDirection, dynamics, ∇pᴸ, ρθ′, Cᴸ) =
     - AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics) *
@@ -297,11 +329,15 @@ filter_slow_tendency!(::Nothing, grid, G, y_location = Center()) = nothing
 function filter_slow_tendency!(filter::MaterializedPolarFilter, grid, G, y_location = Center())
     arch = architecture(grid)
     Ny = size(grid, 2)
-    parameters = packed_parameters(filter, grid)
+    bands = row_bands(arch, filter.rows)
     factors = y_location isa Face ? filter.slow_tendency_factors.face : filter.slow_tendency_factors.center
-    launch!(arch, grid, parameters, _pack_polar_rows!, filter.buffer, filter.rows, Ny, y_location, G)
+    for rows in bands
+        launch!(arch, grid, packed_parameters(rows, grid), _pack_polar_rows!, filter.buffer, rows, Ny, y_location, G)
+    end
     apply_zonal_factors!(filter, factors)
-    launch!(arch, grid, parameters, _unpack_polar_rows!, G, filter.rows, Ny, y_location, filter.buffer)
+    for rows in bands
+        launch!(arch, grid, packed_parameters(rows, grid), _unpack_polar_rows!, G, rows, Ny, y_location, filter.buffer)
+    end
     return nothing
 end
 
@@ -352,9 +388,11 @@ function store_polar_momentum!(filter::MaterializedPolarFilter, model)
     grid = model.grid
     arch = architecture(grid)
     Ny = size(grid, 2)
-    parameters = packed_parameters(filter, grid)
-    launch!(arch, grid, parameters, _pack_polar_rows!, filter.clusters.mean, filter.rows, Ny, Center(), model.momentum.ρu)
-    launch!(arch, grid, parameters, _pack_polar_rows!, filter.clusters.height, filter.rows, Ny, Face(), model.momentum.ρv)
+    for rows in row_bands(arch, filter.rows)
+        parameters = packed_parameters(rows, grid)
+        launch!(arch, grid, parameters, _pack_polar_rows!, filter.clusters.mean, rows, Ny, Center(), model.momentum.ρu)
+        launch!(arch, grid, parameters, _pack_polar_rows!, filter.clusters.height, rows, Ny, Face(), model.momentum.ρv)
+    end
     return nothing
 end
 
@@ -367,10 +405,14 @@ end
 
 function filter_polar_momentum_increment!(ρuₕ, ρuₕ⁻, factors, ℓy, filter, grid)
     arch = architecture(grid)
-    parameters = packed_parameters(filter, grid)
-    launch!(arch, grid, parameters, _pack_polar_increment!, filter.buffer, filter.rows, size(grid, 2), ℓy, ρuₕ, ρuₕ⁻)
+    bands = row_bands(arch, filter.rows)
+    for rows in bands
+        launch!(arch, grid, packed_parameters(rows, grid), _pack_polar_increment!, filter.buffer, rows, size(grid, 2), ℓy, ρuₕ, ρuₕ⁻)
+    end
     apply_zonal_factors!(filter, factors)
-    launch!(arch, grid, parameters, _add_polar_force!, ρuₕ, filter.rows, size(grid, 2), ℓy, one(grid), filter.buffer)
+    for rows in bands
+        launch!(arch, grid, packed_parameters(rows, grid), _add_polar_force!, ρuₕ, rows, size(grid, 2), ℓy, one(grid), filter.buffer)
+    end
     return nothing
 end
 
@@ -411,7 +453,7 @@ function average_polar_scalars!(filter::MaterializedPolarFilter, model)
     unfiltered = (AtmosphereModels.prognostic_dynamics_field_names(model.dynamics)..., :ρu, :ρv, :ρw)
     θ_name = thermodynamic_density_name(model.formulation)
     ρ = model.dynamics.dry_density
-    parameters = packed_parameters(filter, grid)
+    parameters = packed_parameters(filter.rows, grid)
 
     for name in keys(fields)
         name in unfiltered && continue

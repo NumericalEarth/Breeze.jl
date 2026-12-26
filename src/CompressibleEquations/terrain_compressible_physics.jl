@@ -413,14 +413,15 @@ fill_predictor_halos!(ρθ′★, ::TerrainCompressibleDynamics, ::MultiRegionGr
 
 with_neighboring_row(rows::Int, Ny) = min(rows + 1, Ny ÷ 2)
 with_neighboring_row(rows::StoredRows, Ny) = rows
+with_neighboring_row(band::Union{SouthRows, NorthRows}, Ny) = typeof(band)(with_neighboring_row(band.rows, Ny))
 
 # The part of the filtered horizontal pressure force that acts on ρw̃ = ρw - slopeₓ·ρu - slopeᵧ·ρv. The column solve
 # carries the slope projection of the unfiltered force, so this adds that of the difference δF. The vertical
 # momentum ρw itself feels no filter. One more row than δF holds reads it through the interpolation in y.
-function project_polar_force_onto_slopes!(ρw̃′, grid, dynamics::TerrainCompressibleDynamics, direction, filter, δF, Δτʷ)
+function project_polar_force_onto_slopes!(ρw̃′, grid, dynamics::TerrainCompressibleDynamics, direction, rows, δF, Δτʷ)
     isnothing(Δτʷ) && return nothing
     Nx, Ny, Nz = size(grid)
-    rows = with_neighboring_row(filter.rows, Ny)
+    rows = with_neighboring_row(rows, Ny)
     parameters = KernelParameters(1:Nx, packed_rows(rows, Ny), 2:Nz)
     launch!(architecture(grid), grid, parameters, _project_polar_force_onto_slopes!, ρw̃′, grid, direction, rows, δF, Δτʷ)
     return nothing

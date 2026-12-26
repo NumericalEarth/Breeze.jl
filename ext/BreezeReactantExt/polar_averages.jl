@@ -2,7 +2,7 @@
 # from row to row are built by doubling, from shifts that are the same in every row.
 
 using Breeze.AtmosphereModels: AtmosphereModel
-using Breeze.CompressibleEquations: CompressibleEquations, MaterializedPolarFilter, packed_parameters, packed_row,
+using Breeze.CompressibleEquations: CompressibleEquations, MaterializedPolarFilter, packed_parameters, packed_row, row_bands,
                                     limited_slope, center_height, _pack_specific_value!
 using KernelAbstractions: @kernel, @index
 using Oceananigans: Center, prognostic_fields
@@ -81,11 +81,13 @@ function CompressibleEquations.average_polar_scalars!(filter::MaterializedPolarF
     unfiltered = (AtmosphereModels.prognostic_dynamics_field_names(model.dynamics)..., :ρu, :ρv, :ρw)
     θ_name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     ρ = model.dynamics.dry_density
-    parameters = packed_parameters(filter, grid)
+    bands = row_bands(arch, filter.rows)
     largest = filter.largest_cluster
     w = filter.cluster_widths
 
-    launch!(arch, grid, parameters, _pack_mass_and_height!, filter.clusters.mean, filter.clusters.height, grid, filter.rows, ρ)
+    for rows in bands
+        launch!(arch, grid, packed_parameters(rows, grid), _pack_mass_and_height!, filter.clusters.mean, filter.clusters.height, grid, rows, ρ)
+    end
     m = copy(filter.clusters.mean)
     z = copy(filter.clusters.height)
     mass, moment = window_sums(m, w, largest, 1)
@@ -101,7 +103,9 @@ function CompressibleEquations.average_polar_scalars!(filter::MaterializedPolarF
 
     for name in keys(fields)
         name in unfiltered && continue
-        launch!(arch, grid, parameters, _pack_specific_value!, filter.buffer, filter.rows, grid.Ny, fields[name], ρ)
+        for rows in bands
+            launch!(arch, grid, packed_parameters(rows, grid), _pack_specific_value!, filter.buffer, rows, grid.Ny, fields[name], ρ)
+        end
         c = copy(filter.buffer)
         c̄ = first(window_sums(m .* c, w, largest, 1)) ./ mass
         S = name === θ_name ? vertical_difference(first(window_sums(c, w, largest, 1)), filter.gradient_reach, filter.largest_reach) ./ thickness : zero(c)
@@ -115,7 +119,9 @@ function CompressibleEquations.average_polar_scalars!(filter::MaterializedPolarF
         slope = last(window_sums(s, w, largest, -1))
         height = name === θ_name ? z .* first(window_sums(S, w, largest, -1)) : zero(c)
         copyto!(filter.buffer, (constant .+ slope .+ height) ./ w)
-        launch!(arch, grid, parameters, _unpack_averages!, fields[name], filter.rows, grid.Ny, filter.cluster_widths, ρ, filter.buffer)
+        for rows in bands
+            launch!(arch, grid, packed_parameters(rows, grid), _unpack_averages!, fields[name], rows, grid.Ny, filter.cluster_widths, ρ, filter.buffer)
+        end
     end
 
     return nothing
