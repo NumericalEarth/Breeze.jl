@@ -92,12 +92,11 @@ end
     ℐ_lw_dn = FaceFluxColumn(downwelling_longwave, i, j, Nₑ, N, -one(FT))
     longwave = LayerOptics(Longwave(), gas_model, workspace, mole_fractions, longwave_cloud, liquid_radius, ice_radius, c)
     surface_emission = TabulatedSurfaceEmission(gas_model, T₀; emissivity = ε)
-    transmittance, source_up = longwave_scratch(c, workspace)
 
     streaming_longwave_fluxes!(ℐ_lw_up, ℐ_lw_dn,
                                longwave, surface_emission, 1 - ε, zero(FT),
                                gas_model.longwave_weights, length(gas_model.longwave_weights), N,
-                               transmittance, source_up)
+                               longwave_scratch(c, workspace)...)
     return nothing
 end
 
