@@ -168,10 +168,29 @@ Base.promote_rule(::Type{NeverNaN{FT}}, ::Type{<:Real}) where FT = NeverNaN{FT}
     @test sink_fraction(budget, Val(:ρq), N(1), o, N(1)) == 0
     @test relaxation_donor_fraction(budget, Val(:ρq), o, N(1)) == 0
 
-    # The smallest content that the floor leaves alone: the fractions of two sinks add up to what is there
+    # Two sinks take no more than the smallest normal number that is there
     c̃ = floatmin(N)
     L = c̃ / Δt
     @test Δt * patankar_fraction(c̃, Δt, L + L) * (L + L) ≤ c̃
+end
+
+@testset "What a sink takes has a bounded derivative at any content [$FT]" for FT in (Float32, Float64)
+    Δt = FT(60)
+    # φ depends on content and demand only through their ratio, so its own slope grows as 1 / content. What the sink
+    # takes, φ Δt L, changes by no more than the content or the demand does, down to nothing.
+    taken(c̃, demand) = patankar_fraction(c̃, Δt, demand / Δt) * demand
+    slope(f, x, h) = (f(x + h) - f(x - h)) / 2h
+    rounding = 10 * cbrt(eps(FT))
+
+    for content in FT[0, 1e-30, 1e-25, 1e-20, 1e-15, 1e-12, 1e-9, 1e-6, 1e-3], ratio in FT[0.01, 0.2, 2, 100]
+        demand = ratio * ifelse(content > 0, content, FT(1e-15))
+        h = cbrt(eps(FT)) * demand
+        by_content = slope(c̃ -> taken(c̃, demand), content, min(h, cbrt(eps(FT)) * ifelse(content > 0, content, h)))
+        by_demand = slope(d -> taken(content, d), demand, h)
+        @test -rounding ≤ by_content ≤ 1 + rounding
+        @test -rounding ≤ by_demand ≤ 1 + rounding
+        @test isfinite(patankar_fraction(content, Δt, demand / Δt))
+    end
 end
 
 # A single cell with no transport: a closed column one cell deep, whose precipitation
