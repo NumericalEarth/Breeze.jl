@@ -75,14 +75,14 @@ set_initial_state!(model, u, v, θ) = set!(model; u, v, θ)
     # The ReactantState model compiles it, which is cheaper than evaluating `set!` eagerly.
     set!(vmodel; u=u_init, v=v_init, θ=θ_init)
     u_r, v_r, θ_r = map(Reactant.to_rarray, (u_init, v_init, θ_init))
-    Reactant.@jit set_initial_state!(rmodel, u_r, v_r, θ_r)
+    @with_stack_size Reactant.@jit set_initial_state!(rmodel, u_r, v_r, θ_r)
     @test compare_models(vmodel, rmodel; rtol, atol)
 
     vsimulation = Simulation(vmodel; Δt, stop_iteration, verbose=false)
     run!(vsimulation)
 
     rsimulation = Simulation(rmodel; Δt, stop_iteration, verbose=false)
-    r_run! = Reactant.@compile raise=true sync=true run!(rsimulation)
+    r_run! = @with_stack_size Reactant.@compile raise=true sync=true run!(rsimulation)
     r_run!(rsimulation)
 
     @test iteration(rsimulation) == stop_iteration
