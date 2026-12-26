@@ -191,21 +191,27 @@ step does not read them), and `false` by default. Set it around the construction
 """
 const stage_energy_budget = ScopedValue(false)
 
-build_subgrid_cloud_fields(grid, ::Nothing, static_stability, tracer_names) = nothing
+build_subgrid_cloud_fields(grid, ::Nothing, static_stability, tracer_names, microphysics) = nothing
 
-function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer_names)
+function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer_names, microphysics)
     energetics = AppliedFluxEnergetics()
+    stratification = latent_stratification(static_stability)
+    read_statistics = AtmosphereModels.reads_supersaturation_statistics(microphysics)
+    read_components = read_statistics || reads_vapor_excess_components(stratification)
+    read_rates = read_statistics || !AtmosphereModels.instantaneous_phase_relaxation(microphysics)
     moments = (τ = ZFaceField(grid), w′³ = ZFaceField(grid),
                θˡⁱ′² = ZFaceField(grid), qᵗ′² = ZFaceField(grid), θˡⁱ′qᵗ′ = ZFaceField(grid),
                w′θˡⁱ′ = ZFaceField(grid), w′qᵗ′ = ZFaceField(grid),
-               unit_variance = ZFaceField(grid), qⁱ′² = ZFaceField(grid), qⁱ′sⁱ′ = ZFaceField(grid), qᵈ′² = ZFaceField(grid),
+               outside_condensate_moment_fields(grid, Val(read_statistics))...,
                scalar_variance_transport_fields(grid, distribution.variance_transport)...)
-    cloud = (w′² = CenterField(grid), w′³ = CenterField(grid), aᶜ = CenterField(grid), qˡ = CenterField(grid), qˡ′² = CenterField(grid),
-             w′qˡ′ = CenterField(grid), w′θᵛ′ = CenterField(grid),
-             distribution_component_fields(grid)...,
-             qⁱ′sⁱ′ = CenterField(grid), qᵈ′² = CenterField(grid),
+    cloud = (aᶜ = CenterField(grid), qˡ = CenterField(grid), qˡ′² = CenterField(grid),
+             vapor_excess_component_fields(grid, Val(read_components))...,
+             condensate_flux_fraction_fields(grid, stratification)...,
+             saturation_excess_fields(grid, stratification)...,
+             vapor_excess_statistics_fields(grid, Val(read_statistics))...,
              applied_flux_conversion_fields(grid, energetics)...,
-             latent_correction_fields(grid, latent_stratification(static_stability))...,
+             phase_relaxation_rate_fields(grid, Val(read_rates))...,
+             latent_correction_fields(grid, stratification, microphysics)...,
              third_moment_fields(grid, distribution.third_moment)...,
              tke_transport_fields(grid, distribution.tke_transport)...)
     budgeted = stage_energy_budget[]
@@ -214,29 +220,80 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
     return SubgridCloudFields(energetics, moments, cloud, presolve, budget)
 end
 
-function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
-    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :Bᴸⁱ, :Bⁱ, :Bⁱ⁻, :ωᴰ, :P, :Pⁱ, :Bˢ, :Pˢ, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :b_qᶜ, :ĉᵖΠ, :ε, :after_solves_ρθ, :stage_combination,
-                                                     cell_saturation_field_names...))
-    faces = (aʷ = ZFaceField(grid), ΔN²ᴸ = ZFaceField(grid), c_q = ZFaceField(grid), c_θ = ZFaceField(grid),
-             ηⁱ = ZFaceField(grid), ηʷⁱ = ZFaceField(grid), c_qⁱ = ZFaceField(grid), c_θⁱ = ZFaceField(grid))
-    return merge(centers, faces, (ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
-                                  stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
+# Only the readers of a field decide whether it exists: reading one that does not is an error that names it, and
+# `store!` skips it
+
+# The saturation excess of the components and its width (s, σₛ), and the condensate flux fraction aʷ, which a
+# stratification of the latent correction may read. `MeanLiquidStratification` and no stratification do not
+saturation_excess_fields(grid, stratification) =
+    merge(NamedTuple(name => CenterField(grid) for name in (:s₁, :s₂, :σₛ₁, :σₛ₂)), (; aʷ = ZFaceField(grid)))
+saturation_excess_fields(grid, ::Union{Nothing, MeanLiquidStratification}) = NamedTuple()
+
+# The vapor excess over liquid of the components (μ, σ), which `supersaturation_statistics` reads, and a stratification
+# of the latent correction unless it says otherwise. The distribution forms the condensate flux fraction of the cells
+# from them as it evaluates the assumed PDF, so that `MeanLiquidStratification` reads that alone
+reads_vapor_excess_components(stratification) = true
+reads_vapor_excess_components(::Union{Nothing, MeanLiquidStratification}) = false
+
+# The condensate flux fraction of the cells, aʷᶜ, for `face_condensate_flux_fraction`, and the water of the components,
+# from which a stratification may form its own
+condensate_flux_fraction_fields(grid, ::Nothing) = NamedTuple()
+condensate_flux_fraction_fields(grid, ::MeanLiquidStratification) = (; aʷᶜ = CenterField(grid))
+condensate_flux_fraction_fields(grid, stratification) =
+    NamedTuple(name => CenterField(grid) for name in (reads_vapor_excess_components(stratification) ? (:aʷᶜ, :qᵗ₁, :qᵗ₂) : (:qᵗ₁, :qᵗ₂)))
+
+vapor_excess_component_fields(grid, ::Val{false}) = NamedTuple()
+vapor_excess_component_fields(grid, ::Val{true}) = NamedTuple(name => CenterField(grid) for name in (:μ₁, :μ₂, :σ₁, :σ₂))
+
+# What only `supersaturation_statistics` reads: the weight and the exchange rate of the components, the statistics of
+# their vapor excess over ice (μⁱ, σⁱ, 𝕏ⁱ), and the moments of the condensate outside the distribution
+vapor_excess_statistics_fields(grid, ::Val{false}) = NamedTuple()
+vapor_excess_statistics_fields(grid, ::Val{true}) =
+    NamedTuple(name => CenterField(grid) for name in (:a₁, :ωᵐ, :μⁱ₁, :μⁱ₂, :σⁱ₁, :σⁱ₂, :𝕏ⁱ₁, :𝕏ⁱ₂, :qⁱ′sⁱ′, :qᵈ′²))
+
+outside_condensate_moment_fields(grid, ::Val{false}) = NamedTuple()
+outside_condensate_moment_fields(grid, ::Val{true}) =
+    NamedTuple(name => ZFaceField(grid) for name in (:unit_variance, :qⁱ′², :qⁱ′sⁱ′, :qᵈ′²))
+
+# Store `value` in the field `name` of `fields`, if they have it
+@inline function store!(fields::NamedTuple{names}, ::Val{name}, value, i, j, k) where {names, name}
+    name in names && @inbounds fields[name][i, j, k] = value
+    return nothing
 end
 
-# The fields of the latent correction particular to its stratification: the share η of the response of the distributed
-# condensate over an eddy time and the share aᴺ = η aʷ of the flux of the potential liquid that condenses
-latent_correction_fields(grid, stratification) = (aᴺ = ZFaceField(grid), η = ZFaceField(grid))
+function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
+    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :ωᴰ, :P, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :ĉᵖΠ, :stage_combination,
+                                                     cell_saturation_field_names...))
+    surface = NamedTuple(name => Oceananigans.Fields.Field{Center, Center, Nothing}(grid) for name in (:Bˢ, :Pˢ))
+    return merge(centers, surface, (ΔN²ᴸ = ZFaceField(grid), ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
+                           stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
+end
+
+# The stability of the mixing length is N² itself with these, which do not give it its own
+length_stability_field(grid, ::BlendedMixingLength, ::Union{Nothing, MeanLiquidStratification}, N²) = N²
+
+# The fields of the latent correction particular to its stratification and the microphysics
+latent_correction_fields(grid, ::Union{Nothing, MeanLiquidStratification}, microphysics) = NamedTuple()
+latent_correction_fields(grid, stratification, microphysics) =
+    throw(ArgumentError("$(nameof(typeof(stratification))) has no method latent_correction_fields(grid, stratification, microphysics). " *
+                        "It was written for an earlier interface: a stratification has to evaluate its inputs over the kernel " *
+                        "parameters of the closure fields, which include horizontal halos."))
 
 # The cell thermodynamics that depend on the state alone, stored once per evaluation of the closure fields
-# (`store_cell_saturation_thermodynamics!`): the saturated condensate coefficients of the distributed water, the
-# saturation linearisation over ice, and the phase relaxation rates
-const cell_saturation_field_names = (:cell_c_q, :cell_c_θ, :cell_vⁱ_q, :cell_vⁱ_θ, :cell_Dⁱ, :cell_ωˡ, :cell_ωᵈⁱ, :cell_ωʷⁱ)
+# (`store_cell_saturation_thermodynamics!`): the saturated condensate coefficients of the distributed water
+const cell_saturation_field_names = (:cell_c_q, :cell_c_θ)
+
+# The saturation linearisation over ice and the phase relaxation rates, which the moments of the outside condensate
+# read, and the latent correction unless the phase relaxation is instantaneous
+phase_relaxation_rate_fields(grid, ::Val{false}) = NamedTuple()
+phase_relaxation_rate_fields(grid, ::Val{true}) =
+    NamedTuple(name => CenterField(grid) for name in (:cell_vⁱ_q, :cell_vⁱ_θ, :cell_Dⁱ, :cell_ωˡ, :cell_ωᵈⁱ, :cell_ωʷⁱ))
 
 build_presolve_fields(grid, ::AppliedFluxEnergetics, tracer_names) = NamedTuple(name => CenterField(grid) for name in tracer_names)
 
 stage_energy_budget_fields(grid, ::AppliedFluxEnergetics) =
     NamedTuple(name => CenterField(grid) for name in (:Bᵖ, :Pᵖ, :given, :stage_b_θ, :stage_b_qᵛ, :stage_b_qˡ, :stage_b_qⁱ,
-                                                      :stage_surface, :shortfall))
+                                                      :stage_surface, :shortfall, :combination, :ε))
 #####
 ##### Specific values from densities, for the kernels
 #####
@@ -250,6 +307,7 @@ Adapt.adapt_structure(to, s::SpecificValue) = SpecificValue(adapt(to, s.field), 
 @inline Base.getindex(s::SpecificValue, i, j, k) = @inbounds s.field[i, j, k] / s.density[i, j, k]
 @inline Base.getindex(s::SpecificValue{<:Any, Nothing}, i, j, k) = @inbounds s.field[i, j, k]
 
+# The kernels here form the structs below themselves, from the densities that they hold already
 struct XFaceVelocity{F, R, G}
     momentum :: F
     density :: R
@@ -262,8 +320,6 @@ struct YFaceVelocity{F, R, G}
     grid :: G
 end
 
-Adapt.adapt_structure(to, u::XFaceVelocity) = XFaceVelocity(adapt(to, u.momentum), adapt(to, u.density), adapt(to, u.grid))
-Adapt.adapt_structure(to, v::YFaceVelocity) = YFaceVelocity(adapt(to, v.momentum), adapt(to, v.density), adapt(to, v.grid))
 @inline Base.getindex(u::XFaceVelocity, i, j, k) = @inbounds u.momentum[i, j, k] / ℑxᶠᵃᵃ(i, j, k, u.grid, u.density)
 @inline Base.getindex(v::YFaceVelocity, i, j, k) = @inbounds v.momentum[i, j, k] / ℑyᵃᶠᵃ(i, j, k, v.grid, v.density)
 
@@ -272,9 +328,6 @@ struct SpecificTotalWater{V, L, R}
     cloud_liquid :: L
     density :: R
 end
-
-Adapt.adapt_structure(to, q::SpecificTotalWater) =
-    SpecificTotalWater(adapt(to, q.vapor), adapt(to, q.cloud_liquid), adapt(to, q.density))
 
 @inline Base.getindex(q::SpecificTotalWater, i, j, k) =
     @inbounds (q.vapor[i, j, k] + q.cloud_liquid[i, j, k]) / q.density[i, j, k]
@@ -306,6 +359,7 @@ struct DistributedWaterPotentialTemperature{Θ, D, R, V, L, P, G, M, F, C, X, S}
     standard_pressure :: S
 end
 
+# Closures that launch over the distributed water themselves pass this one to their kernels
 Adapt.adapt_structure(to, θ::DistributedWaterPotentialTemperature) =
     DistributedWaterPotentialTemperature(adapt(to, θ.ρθ), adapt(to, θ.continuity_density), adapt(to, θ.density),
                                          adapt(to, θ.moisture_density),
@@ -338,10 +392,6 @@ struct HeldCondensate{R, V, L, G, M, F}
     microphysics :: M
     microphysical_fields :: F
 end
-
-Adapt.adapt_structure(to, h::HeldCondensate) =
-    HeldCondensate(adapt(to, h.density), adapt(to, h.moisture_density), adapt(to, h.cloud_liquid), adapt(to, h.grid),
-                   adapt(to, h.microphysics), adapt(to, h.microphysical_fields))
 
 @inline function Base.getindex(h::HeldCondensate, i, j, k)
     @inbounds begin
@@ -390,6 +440,11 @@ end
 @inline third_moment_diagnosis(tm, i, j, k, d, cl, g, algebraic_arguments) =
     subgrid_third_moment(tm, d, g, algebraic_arguments...)
 
+# The variance of the vertical velocity of a cell depends on its TKE alone. It is stored, like the limited third moment of
+# the cell, only for a stratification with those fields (`latent_correction_fields`)
+@inline cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e) =
+    vertical_velocity_variance(d.second_moments, max(@inbounds(e[i, j, k]), closure.minimum_tke))
+
 @inline function face_third_moment(i, j, k, grid, d, closure, closure_fields, m, cl, g, θ, e)
     FT = grid_float_type(grid)
     eᵐⁱⁿ = closure.minimum_tke
@@ -403,13 +458,15 @@ end
         u = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)
         τ³ = third_moment_time_scale(d.time_scale, m.τ[i, j, k], ℓ, u, N²)
         τ³ = ifelse(isfinite(τ³), τ³, zero(FT))
-        w′² = linearly_interpolate(zᵘ, zˡ, cl.w′²[i, j, k], cl.w′²[i, j, k-1], zᶠ)
+        w′²⁺ = cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e)
+        w′²⁻ = cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k-1, d, closure, e)
+        w′² = linearly_interpolate(zᵘ, zˡ, w′²⁺, w′²⁻, zᶠ)
         θᶠ = linearly_interpolate(zᵘ, zˡ, θ[i, j, k], θ[i, j, k-1], zᶠ)
         algebraic_arguments = (τ³, N², w′², θᶠ,
                                1 / (zᵘ - zˡ), 1 / (Δzᶜᶜᶜ(i, j, k, grid) + Δzᶜᶜᶜ(i, j, k-1, grid)),
                                m.θˡⁱ′²[i, j, k+1] - m.θˡⁱ′²[i, j, k-1],
                                m.w′θˡⁱ′[i, j, k+1] - m.w′θˡⁱ′[i, j, k-1],
-                               cl.w′²[i, j, k] - cl.w′²[i, j, k-1],
+                               w′²⁺ - w′²⁻,
                                max(e[i, j, k], eᵐⁱⁿ) - max(e[i, j, k-1], eᵐⁱⁿ),
                                m.w′θˡⁱ′[i, j, k])
         w′³ = third_moment_diagnosis(d.third_moment, i, j, k, d, cl, g, algebraic_arguments)
@@ -420,30 +477,13 @@ end
 @inline function third_moment_profile!(m, cl, i, j, grid, d, closure, closure_fields, g, θ, e)
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
-    ccc = (Center(), Center(), Center())
-    ccf = (Center(), Center(), Face())
     @inbounds begin
         m.w′³[i, j, 1] = zero(FT)
         m.w′³[i, j, Nz+1] = zero(FT)
         for k in 2:Nz
             m.w′³[i, j, k] = face_third_moment(i, j, k, grid, d, closure, closure_fields, m, cl, g, θ, e)
         end
-        for k in 1:Nz
-            zᶜ = znode(i, j, k, grid, ccc...)
-            zˡ = znode(i, j, k, grid, ccf...)
-            zᵘ = znode(i, j, k+1, grid, ccf...)
-            w′³ = linearly_interpolate(zᵘ, zˡ, m.w′³[i, j, k+1], m.w′³[i, j, k], zᶜ)
-            cl.w′³[i, j, k] = limit_third_moment(d.skewness, cl.w′²[i, j, k], w′³)
-        end
     end
-    return nothing
-end
-
-# The distribution of a column: its moments (`subgrid_distribution_moments_column!`), then the third moment and the
-# assumed PDF (`subgrid_distribution_pdf_column!`)
-@inline function subgrid_distribution_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p, thermodynamics)
-    subgrid_distribution_moments_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, thermodynamics)
-    subgrid_distribution_pdf_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p, thermodynamics)
     return nothing
 end
 
@@ -454,7 +494,6 @@ end
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
     sm = d.second_moments
-    eᵐⁱⁿ = closure.minimum_tke
     g = thermodynamics.constants.gravitational_acceleration
 
     @inbounds begin
@@ -478,7 +517,7 @@ end
             _, unit_variance, _ = interface_second_moments(sm, τ, Kᶜ, Kᵘ, 1 / Δz, zero(FT), Δz, zero(FT), zero(FT), zero(FT))
             _, unit_variance, _ = local_scalar_second_moments(d.variance_stability_functions, i, j, k, grid, closure, velocities,
                                                               closure_fields, e, zero(FT), Δz, Δz, zero(FT), unit_variance, zero(FT))
-            m.unit_variance[i, j, k] = unit_variance
+            store!(m, Val(:unit_variance), unit_variance, i, j, k)
 
             m.τ[i, j, k] = τ
             m.θˡⁱ′²[i, j, k] = θˡⁱ′²
@@ -503,7 +542,7 @@ end
         m.w′qᵗ′[i, j, Nz+1] = 0
 
         for k in 1:Nz
-            cl.w′²[i, j, k] = vertical_velocity_variance(sm, max(e[i, j, k], eᵐⁱⁿ))
+            store!(cl, Val(:w′²), cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e), i, j, k)
         end
 
         transport_scalar_variances!(d.variance_transport, m, cl, i, j, grid, d, closure, closure_fields, g, θ, e)
@@ -516,54 +555,78 @@ end
     return nothing
 end
 
-# The third moment and the assumed PDF of a column, from the moments it holds
-@inline function subgrid_distribution_pdf_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p,
-                                                  thermodynamics)
+# The assumed PDF of a cell, from the moments and the third moment of its faces
+@inline function subgrid_distribution_pdf_cell!(m, cl, i, j, k, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p,
+                                                thermodynamics, statistics)
     w = velocities.w
-    Nz = size(grid, 3)
-    FT = grid_float_type(grid)
     ccc = (Center(), Center(), Center())
     ccf = (Center(), Center(), Face())
-    g = thermodynamics.constants.gravitational_acceleration
 
     @inbounds begin
-        third_moment_profile!(m, cl, i, j, grid, d, closure, closure_fields, g, θ, e)
-
         interface_moments(k) = @inbounds (m.θˡⁱ′²[i, j, k], m.w′θˡⁱ′[i, j, k], m.θˡⁱ′qᵗ′[i, j, k], m.w′qᵗ′[i, j, k], m.qᵗ′²[i, j, k])
-        for k in 1:Nz
-            zᶜ = znode(i, j, k, grid, ccc...)
-            zˡ = znode(i, j, k, grid, ccf...)
-            zᵘ = znode(i, j, k+1, grid, ccf...)
-            wᶜ = (w[i, j, k] + w[i, j, k+1]) / 2
-            θᵏ = θ[i, j, k]
-            w′²ᶜ = cl.w′²[i, j, k]
-            mˡ = interface_moments(k)
-            mᵘ = interface_moments(k+1)
-            mᶜ = map((yᵘ, yˡ) -> linearly_interpolate(zᵘ, zˡ, yᵘ, yˡ, zᶜ), mᵘ, mˡ)
-            mᶜ = (cl.w′³[i, j, k], mᶜ...)
-            thermodynamicsᵏ = level_thermodynamics(thermodynamics, i, j, k)
-            (C, qˡ, qˡ′², w′qˡ′, w′θᵛ′), components =
-                assumed_pdf_and_components(d.assumed_pdf, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
-                                           p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ, mᶜ)
-            store_distribution_components!(cl, i, j, k, components)
-            cl.aᶜ[i, j, k] = C
-            ℓᶜ = (closure_fields.ℓᵐ[i, j, k] + closure_fields.ℓᵐ[i, j, k+1]) / 2
-            uᶜ = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
-            cl.ωᵐ[i, j, k] = ifelse(ℓᶜ > 0, uᶜ / (d.ℂᵐ * ifelse(ℓᶜ > 0, ℓᶜ, one(FT))), zero(FT))
-            cl.qˡ[i, j, k] = qˡ
-            cl.qˡ′²[i, j, k] = qˡ′²
-            cl.w′qˡ′[i, j, k] = w′qˡ′
-            cl.w′θᵛ′[i, j, k] = w′θᵛ′
-        end
+        zᶜ = znode(i, j, k, grid, ccc...)
+        zˡ = znode(i, j, k, grid, ccf...)
+        zᵘ = znode(i, j, k+1, grid, ccf...)
+        wᶜ = (w[i, j, k] + w[i, j, k+1]) / 2
+        θᵏ = θ[i, j, k]
+        w′²ᶜ = cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e)
+        w′³ᶜ = limit_third_moment(d.skewness, w′²ᶜ, linearly_interpolate(zᵘ, zˡ, m.w′³[i, j, k+1], m.w′³[i, j, k], zᶜ))
+        store!(cl, Val(:w′³), w′³ᶜ, i, j, k)
+        mˡ = interface_moments(k)
+        mᵘ = interface_moments(k+1)
+        mᶜ = map((yᵘ, yˡ) -> linearly_interpolate(zᵘ, zˡ, yᵘ, yˡ, zᶜ), mᵘ, mˡ)
+        mᶜ = (w′³ᶜ, mᶜ...)
+        thermodynamicsᵏ = level_thermodynamics(thermodynamics, i, j, k)
+        store_assumed_pdf!(statistics, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
+                           p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ)
     end
 
+    return nothing
+end
+
+# The assumed PDF of a cell with every statistic of its components
+@inline function store_assumed_pdf!(::Val{true}, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamics, zᵘ, zˡ, zᶜ,
+                                    p, θ, w, qᵗ, w′², moments)
+    FT = grid_float_type(grid)
+    (aᶜ, qˡ, qˡ′²), components =
+        assumed_pdf_and_components(d.assumed_pdf, thermodynamics, zᵘ, zˡ, zᶜ, p, θ, w, qᵗ, w′², moments, moments)
+    store_distribution_components!(cl, i, j, k, components)
+    @inbounds begin
+        cl.aᶜ[i, j, k] = aᶜ
+        ℓᶜ = (closure_fields.ℓᵐ[i, j, k] + closure_fields.ℓᵐ[i, j, k+1]) / 2
+        uᶜ = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
+        ωᵐ = ifelse(ℓᶜ > 0, uᶜ / (d.ℂᵐ * ifelse(ℓᶜ > 0, ℓᶜ, one(FT))), zero(FT))
+        store!(cl, Val(:ωᵐ), ωᵐ, i, j, k)
+        cl.qˡ[i, j, k] = qˡ
+        cl.qˡ′²[i, j, k] = qˡ′²
+    end
+    return nothing
+end
+
+# The cloud and the potential liquid of the components alone, for an evaluation that a later one of the same evaluation
+# of the closure fields replaces (`distribution_evaluated_again`)
+@inline function store_assumed_pdf!(::Val{false}, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamics, zᵘ, zˡ, zᶜ,
+                                    p, θ, w, qᵗ, w′², moments)
+    aᶜ, qˡ, c = assumed_pdf_potential_liquid(d.assumed_pdf, thermodynamics, zᵘ, zˡ, zᶜ, p, θ, w, qᵗ, w′², moments, moments)
+    @inbounds begin
+        cl.aᶜ[i, j, k] = aᶜ
+        cl.qˡ[i, j, k] = qˡ
+        store!(cl, Val(:s₁), c.s₁, i, j, k)
+        store!(cl, Val(:s₂), c.s₂, i, j, k)
+        store!(cl, Val(:σₛ₁), c.σₛ₁, i, j, k)
+        store!(cl, Val(:σₛ₂), c.σₛ₂, i, j, k)
+        store!(cl, Val(:qᵗ₁), c.qᵗ₁, i, j, k)
+        store!(cl, Val(:qᵗ₂), c.qᵗ₂, i, j, k)
+    end
     return nothing
 end
 
 @inline distribution_moments_column!(::Val{false}, args...) = nothing
 @inline distribution_moments_column!(::Val{true}, args...) = subgrid_distribution_moments_column!(args...)
 
-@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, velocities, s, moments)
+# The moments of a column and its third moment, whose hooks sweep the column (`transport_scalar_variances!`,
+# `third_moment_profile!`)
+@kernel function _compute_subgrid_moments!(closure_fields, grid, closure, e, velocities, s, moments)
     i, j = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     d = closure_ij.subgrid_distribution
@@ -571,8 +634,18 @@ end
     water = distributed_water(s, grid)
     distribution_moments_column!(moments, fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields, water.θ,
                                  water.qᵗ, e, velocities, water.thermodynamics)
-    subgrid_distribution_pdf_column!(fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields, water.θ, water.qᵗ,
-                                     e, velocities, s.p, water.thermodynamics)
+    third_moment_profile!(fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields,
+                          water.thermodynamics.constants.gravitational_acceleration, water.θ, e)
+end
+
+# The assumed PDF is local, and most of the work: a kernel over the cells spreads the levels of a column over threads
+@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, velocities, s, statistics)
+    i, j, k = @index(Global, NTuple)
+    closure_ij = getclosure(i, j, closure)
+    fields = closure_fields.subgrid_cloud
+    water = distributed_water(s, grid)
+    subgrid_distribution_pdf_cell!(fields.moments, fields.cloud, i, j, k, grid, closure_ij.subgrid_distribution, closure_ij,
+                                   closure_fields, water.θ, water.qᵗ, e, velocities, s.p, water.thermodynamics, statistics)
 end
 
 """
@@ -581,14 +654,23 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Evaluate the subgrid distribution of every column: its moments, unless `moments = false`, and then its third moment
 and assumed PDF. With `moments = false` the moments are those the fields hold, which a caller may keep only where
 it knows that an earlier evaluation within the same evaluation of the closure fields computed them from the same
-inputs (see [`distribution_moments_current`](@ref)).
+inputs (see [`distribution_moments_current`](@ref)). With `statistics = false` it stores only the cloud fraction, the
+condensate and the potential liquid of the components, not the vapor excess of the components and the moments of the
+condensate outside the distribution: for an evaluation that a later one replaces before anything reads those (see
+[`distribution_evaluated_again`](@ref)). The columns are those of `parameters`, the kernel parameters of the evaluation of
+the closure fields: the diffusivities of a column read its distribution, so that both cover the same columns. They have no
+default: a caller that evaluated other columns would leave the halo columns of the diffusivities without inputs.
 """
-function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model; moments = true)
+function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model;
+                                       parameters, moments = true, statistics = true)
     grid = model.grid
     e = SpecificValue(model.tracers[TKE_NAME], nothing) # within `update_state!` the tracer holds its specific value
-    launch!(grid.architecture, grid, :xy, _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities,
-            applied_flux_state(model), Val(moments))
-    compute_outside_condensate_moments!(fields, closure_fields, model)
+    s = applied_flux_state(model)
+    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_subgrid_moments!, closure_fields, grid, closure, e,
+            model.velocities, s, Val(moments))
+    launch!(grid.architecture, grid, parameters, _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities, s,
+            Val(statistics))
+    statistics && compute_outside_condensate_moments!(fields, closure_fields, model, parameters)
     return nothing
 end
 
@@ -606,12 +688,23 @@ return `true`.
 """
 distribution_moments_current(distribution) = false
 
-compute_outside_condensate_moments!(fields, closure_fields, model) = nothing
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-function compute_outside_condensate_moments!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, model)
+Whether `distribute_applied_fluxes!` of the `stratification` of the latent correction and the `energetics` evaluates the distribution again,
+after the static stability, from the potential liquid of the components alone: the evaluations before it then skip the
+other statistics (`statistics = false` of [`compute_subgrid_distribution!`](@ref)). `false` by default.
+"""
+distribution_evaluated_again(stratification, energetics) = false
+
+compute_outside_condensate_moments!(fields, closure_fields, model, parameters) = nothing
+
+# The moments of the condensate outside the distributed water enter only the statistics of the vapor excess
+function compute_outside_condensate_moments!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, model, parameters)
+    AtmosphereModels.reads_supersaturation_statistics(model.microphysics) || return nothing
     grid = model.grid
-    launch!(grid.architecture, grid, :xy, _compute_outside_condensate_moments!, fields.moments, fields.cloud, grid,
-            closure_fields.Kᶜ, applied_flux_state(model))
+    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_outside_condensate_moments!, fields.moments,
+            fields.cloud, grid, closure_fields.Kᶜ, applied_flux_state(model))
     return nothing
 end
 
@@ -671,19 +764,20 @@ end
 ##### Coupling to the closure
 #####
 
-compute_subgrid_cloud_buoyancy_derivatives!(fields, distribution, model) = compute_buoyancy_derivatives!(fields, model)
+compute_subgrid_cloud_buoyancy_derivatives!(fields, distribution, model, parameters) = compute_buoyancy_derivatives!(fields, model, parameters)
 
 compute_subgrid_cloud_budget_fluxes!(fields, distribution, closure_fields, closure, model, tracers) = nothing
 
-# The buoyancy derivatives it reads are computed, and their halos filled, just before it
+# The buoyancy derivatives it reads are computed just before it, halos included
 # (`compute_closure_fields!` of the TKE-based closure).
 function compute_subgrid_cloud!(fields::SubgridCloudFields, closure_fields, closure, model, tracers, parameters)
+    stratification = latent_stratification(closure_static_stability(closure))
     compute_subgrid_cloud_budget_fluxes!(fields, subgrid_distribution(closure), closure_fields, closure, model, tracers)
-    compute_subgrid_distribution!(fields, closure_fields, closure, model;
-                                  moments = !distribution_moments_current(subgrid_distribution(closure)))
+    compute_subgrid_distribution!(fields, closure_fields, closure, model; parameters,
+                                  moments = !distribution_moments_current(subgrid_distribution(closure)),
+                                  statistics = !distribution_evaluated_again(stratification, fields.energetics))
     solve_static_stability!(closure.static_stability, fields.energetics, fields, closure_fields, closure, model, tracers, parameters)
-    distribute_applied_fluxes!(latent_stratification(closure_static_stability(closure)), fields.energetics, fields, closure_fields,
-                               closure, model, tracers, parameters)
+    distribute_applied_fluxes!(stratification, fields.energetics, fields, closure_fields, closure, model, tracers, parameters)
     return nothing
 end
 
@@ -692,36 +786,6 @@ distribute_applied_fluxes!(stratification, energetics, fields, closure_fields, c
 
 solve_static_stability!(static_stability, energetics, args...) = nothing
 solve_static_stability!(::CondensateFluxFractionStability, energetics, args...) = applied_flux_stability!(energetics, args...)
-
-@inline function condensate_flux_stabilityᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
-    km = max(k - 1, 1)
-    g = potential_liquid_gradientᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
-    @inbounds begin
-        b_qᵛᶠ = (cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, km]) / 2
-        bˡᵛaʷ⁺ = (cl.b_qᶜ[i, j, k] - cl.b_qᵛ[i, j, k]) * center_condensate_flux_fraction(i, j, k, cl)
-        bˡᵛaʷ⁻ = (cl.b_qᶜ[i, j, km] - cl.b_qᵛ[i, j, km]) * center_condensate_flux_fraction(i, j, km, cl)
-    end
-    N²ᶜ = g.b_θᶠ * g.∂zθ + b_qᵛᶠ * g.∂zq
-    N²ᵇ = N²ᶜ + (bˡᵛaʷ⁺ + bˡᵛaʷ⁻) / 2 * g.∂zs
-    return N²ᶜ, N²ᵇ, g.∂zs, g.bᶜᵛ
-end
-
-@inline function potential_liquid_gradientᶜᶜᶠ(i, j, k, grid, cl, s, θ, qᵗ, thermodynamics)
-    km = max(k - 1, 1)
-    @inbounds begin
-        Δz = Δzᶜᶜᶠ(i, j, k, grid)
-        Δθ = θ[i, j, k] - θ[i, j, km]
-        Δq = qᵗ[i, j, k] - qᵗ[i, j, km]
-        b_θᶠ = (cl.b_θ[i, j, k] + cl.b_θ[i, j, km]) / 2
-        bᶜᵛ = (cl.b_qᶜ[i, j, k] + cl.b_qᶜ[i, j, km] - cl.b_qᵛ[i, j, k] - cl.b_qᵛ[i, j, km]) / 2
-        c_q⁺, c_θ⁺ = saturated_condensate_coefficients(thermodynamics, i, j, k, grid, s, θ[i, j, k])
-        c_q⁻, c_θ⁻ = saturated_condensate_coefficients(thermodynamics, i, j, km, grid, s, θ[i, j, km])
-    end
-    ∂zθ = Δθ / Δz
-    ∂zq = Δq / Δz
-    ∂zs = (c_q⁺ + c_q⁻) / 2 * ∂zq - (c_θ⁺ + c_θ⁻) / 2 * ∂zθ
-    return (; Δz, Δθ, Δq, ∂zθ, ∂zq, b_θᶠ, ∂zs, bᶜᵛ)
-end
 
 applied_flux_stability!(::AppliedFluxEnergetics, fields, closure_fields, closure, model, tracers, parameters) =
     applied_flux_stability_pass!(fields, closure_fields, closure, model, tracers, parameters)
@@ -767,37 +831,28 @@ function with_parameters(closure::TKEBasedTurbulenceClosure{TD}; kw...) where TD
                                          closure.negative_tke_damping_time_scale, subgrid_distribution)
 end
 
-# The components of the distribution: their weights, the statistics of their vapor excess over liquid (μ, σ) and
-# over ice (μⁱ, σⁱ, 𝕏ⁱ), and their saturation excess and its width (s, σₛ)
-distribution_component_fields(grid) = (a₁ = CenterField(grid), μ₁ = CenterField(grid), μ₂ = CenterField(grid),
-                                       σ₁ = CenterField(grid), σ₂ = CenterField(grid), ωᵐ = CenterField(grid),
-                                       μⁱ₁ = CenterField(grid), μⁱ₂ = CenterField(grid),
-                                       σⁱ₁ = CenterField(grid), σⁱ₂ = CenterField(grid),
-                                       𝕏ⁱ₁ = CenterField(grid), 𝕏ⁱ₂ = CenterField(grid),
-                                       s₁ = CenterField(grid), s₂ = CenterField(grid),
-                                       σₛ₁ = CenterField(grid), σₛ₂ = CenterField(grid),
-                                       qᵗ₁ = CenterField(grid), qᵗ₂ = CenterField(grid))
-
 @inline function store_distribution_components!(components, i, j, k,
                                                 (a, μ₁, μ₂, σ₁, σ₂, μⁱ₁, μⁱ₂, σⁱ₁, σⁱ₂, r₁, r₂, s₁, s₂, σₛ₁, σₛ₂, qᵗ₁, qᵗ₂))
+    haskey(components, :aʷᶜ) &&
+        store!(components, Val(:aʷᶜ), component_condensate_flux_fraction(μ₁, μ₂, σ₁, σ₂, qᵗ₁, qᵗ₂), i, j, k)
     @inbounds begin
-        components.qᵗ₁[i, j, k] = qᵗ₁
-        components.qᵗ₂[i, j, k] = qᵗ₂
-        components.s₁[i, j, k] = s₁
-        components.s₂[i, j, k] = s₂
-        components.σₛ₁[i, j, k] = σₛ₁
-        components.σₛ₂[i, j, k] = σₛ₂
-        components.a₁[i, j, k] = a
-        components.μ₁[i, j, k] = μ₁
-        components.μ₂[i, j, k] = μ₂
-        components.σ₁[i, j, k] = σ₁
-        components.σ₂[i, j, k] = σ₂
-        components.μⁱ₁[i, j, k] = μⁱ₁
-        components.μⁱ₂[i, j, k] = μⁱ₂
-        components.σⁱ₁[i, j, k] = σⁱ₁
-        components.σⁱ₂[i, j, k] = σⁱ₂
-        components.𝕏ⁱ₁[i, j, k] = r₁
-        components.𝕏ⁱ₂[i, j, k] = r₂
+        store!(components, Val(:qᵗ₁), qᵗ₁, i, j, k)
+        store!(components, Val(:qᵗ₂), qᵗ₂, i, j, k)
+        store!(components, Val(:s₁), s₁, i, j, k)
+        store!(components, Val(:s₂), s₂, i, j, k)
+        store!(components, Val(:σₛ₁), σₛ₁, i, j, k)
+        store!(components, Val(:σₛ₂), σₛ₂, i, j, k)
+        store!(components, Val(:a₁), a, i, j, k)
+        store!(components, Val(:μ₁), μ₁, i, j, k)
+        store!(components, Val(:μ₂), μ₂, i, j, k)
+        store!(components, Val(:σ₁), σ₁, i, j, k)
+        store!(components, Val(:σ₂), σ₂, i, j, k)
+        store!(components, Val(:μⁱ₁), μⁱ₁, i, j, k)
+        store!(components, Val(:μⁱ₂), μⁱ₂, i, j, k)
+        store!(components, Val(:σⁱ₁), σⁱ₁, i, j, k)
+        store!(components, Val(:σⁱ₂), σⁱ₂, i, j, k)
+        store!(components, Val(:𝕏ⁱ₁), r₁, i, j, k)
+        store!(components, Val(:𝕏ⁱ₂), r₂, i, j, k)
     end
     return nothing
 end

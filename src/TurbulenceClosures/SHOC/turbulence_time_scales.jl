@@ -93,6 +93,11 @@ end
 @inline return_to_isotropy_time_scaleᶜᶜᶠ(i, j, k, grid, ::ColumnStabilityDamping, closure, closure_fields, ℓ, u) =
     isotropy_ratioᶜᶜᶠ(i, j, k, grid, closure, closure_fields, ℓ, u) * ℓ / u
 
+# The dissipation coefficient does not depend on the shear, and the TKE diffuses with the diffusivity of the scalars
+shear_squared_field(grid, ::ColumnStabilityDamping) = nothing
+tke_diffusivity_field(grid, ::ColumnStabilityDamping, Kᶜ, bcs) =
+    bcs.Kᵉ === bcs.Kᶜ ? Kᶜ : ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
+
 #####
 ##### The stability damping of the column
 #####

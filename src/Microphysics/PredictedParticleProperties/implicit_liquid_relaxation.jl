@@ -161,13 +161,10 @@ so the relaxation keeps its bounds.
 end
 
 # The quadratures of the placement of `d` that do not depend on the cloud liquid: the saturation excess moments of
-# its distribution and the density of its saturated excess. Computed once per solve, not at every iterate.
+# its distribution and the density of its saturated excess. The distribution carries both.
 @inline function placement_invariants(d)
-    FT = typeof(d.qᶜˡ)
-    moments = saturation_excess_moments(d.a, d.m, d.σ)
-    placement = (; d.a, d.m, d.σ, d.qᶜˡ, f⁺ = moments.f⁺, positive_excess = moments.s⁺)
-    saturated_density = d.degenerate ? zero(FT) : saturated_excess_density(placement)
-    return (; moments, saturated_density)
+    moments = (; d.f⁺, s⁺ = d.positive_excess, d.f⁻, s⁻ = d.negative_excess)
+    return (; moments, d.saturated_density)
 end
 
 # Iterations of the bracketed solve for the cloud the stage ends with (`end_of_stage_cloud_equilibrium`)
@@ -198,7 +195,7 @@ q★ it returns are interpolated linearly across the final bracket at the root o
 mass, where the droplets' relaxation rate vanishes), the cloud the stage ends with sits on the jump and q★
 lies between its sides.
 
-The `iterations` are fixed. On a sweep of mixtures, vapor excesses, clouds and stage shares (3456 states),
+The solve takes at most `iterations` and stops where the bracket cannot shrink any further. On a sweep of mixtures, vapor excesses, clouds and stage shares (3456 states),
 `end_of_stage_cloud_iterations` brings every cloud above 2 × 10⁻¹² kg/kg to round-off, a residual
 |q - q₀ - w q★(q)| of 4 eps of the cloud or a bracket of 2 eps of it (where q★ is steep), at Float64 and Float32;
 85 % of them take 16 iterations or fewer (`test/p3_subgrid_microphysics.jl` checks a subset). Where q★ increases with the cloud
@@ -221,6 +218,8 @@ bracket is a point. Also returned is the `bracket` the iterations leave.
     kept = 0
     halved = true
     for _ in 1:iterations
+        # The bracket is a point or two neighboring numbers: no iterate changes it any more
+        nextfloat(lower) < upper || break
         width = upper - lower
         bracketed = rᵘ > rˡ
         falsi = (lower * rᵘ - upper * rˡ) / ifelse(bracketed, rᵘ - rˡ, one(rᵘ))

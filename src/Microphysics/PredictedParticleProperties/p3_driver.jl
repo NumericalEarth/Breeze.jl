@@ -780,6 +780,8 @@ end
 ##### Phase relaxation rate (see `AtmosphereModels.phase_relaxation_rate`)
 #####
 
+AM.reads_supersaturation_statistics(p3::P3) = p3.condensation isa SubgridCondensation
+
 @inline function AM.phase_relaxation_rate(i, j, k, grid, p3::P3, μ, 𝒰, constants)
     ρ = density(𝒰, constants)
     ℳ = p3_relaxation_microphysical_state(i, j, k, p3, μ, ρ)

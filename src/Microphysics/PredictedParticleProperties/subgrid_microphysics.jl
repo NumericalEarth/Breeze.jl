@@ -73,13 +73,15 @@ end
     a, m, σ = shifted_mixture(statistics, s̄)
     ωᵐ = mixing_rate(statistics, FT)
     d = placed_cloud_liquid(processes.liquid_placement, a, m, σ, s̄, ξˡ, q̄ᶜˡ, qᵛ⁺ˡ, ωˡ, ωᵐ)
+    # The 4/3 moment does not depend on the cloud liquid: every placement of this distribution reads it
+    saturated_density = d.degenerate ? zero(FT) : saturated_excess_density(d)
     ξⁱˡ = p3_ice_liquid_psychrometric_correction(qᵛ⁺ⁱ, q, T, constants)
     s̄ⁱ = qᵛ - qᵛ⁺ⁱ + ξⁱˡ * q̄ᶜˡ
     mⁱ, βⁱ, σʳ = ice_excess_mixture(statistics, d, s̄ⁱ)
     dⁱ = merge(d, (; mⁱ, βⁱ, σʳ, ξⁱˡ))
     γⁱ = ice_placement_contrast(statistics, dⁱ, max(0, qⁱ))
     ν = liquid_departure_scale(statistics, dⁱ)
-    return merge(dⁱ, (; γⁱ, ν, ωᵐ, placement = processes.liquid_placement))
+    return merge(dⁱ, (; γⁱ, ν, ωᵐ, saturated_density, placement = processes.liquid_placement))
 end
 
 # The placement of the distribution `d` with the cloud liquid `qᶜˡ` in place of its own: the same distribution of
@@ -126,11 +128,14 @@ end
     return ifelse(resolved, x / (scaleₛ * sqrt(sqrt(û^4 + v̂^4))), zero(FT))
 end
 
+# The functions mapped over the components and the quadrature nodes, here and in `subgrid_ice_growth`, do not capture
+# a type `FT` of the enclosing function: the field of the closure is a `DataType`, so `zero(FT)` infers to `Any` where
+# the compiler does not propagate its value. Inlined over the nodes, on Julia 1.11 that took 18 GiB and 5 minutes
+# to infer the GPU kernel of the P3 tendencies.
 @inline function ice_excess_part_sums(d)
-    FT = typeof(d.qᶜˡ)
     sums = map(d.a, d.m, d.σ, d.mⁱ, d.βⁱ) do aᵢ, mᵢ, σᵢ, mⁱᵢ, βⁱᵢ
         bᵢ = mⁱᵢ - βⁱᵢ * mᵢ
-        P⁺, M⁺ = gaussian_interval_moments(mᵢ, σᵢ, zero(FT), zero(FT), false)
+        P⁺, M⁺ = gaussian_interval_moments(mᵢ, σᵢ, zero(mᵢ), zero(mᵢ), false)
         P⁻, M⁻ = gaussian_lower_moments(mᵢ, σᵢ)
         (aᵢ * (bᵢ * P⁺ + βⁱᵢ * M⁺), aᵢ * (bᵢ * P⁻ + βⁱᵢ * M⁻))
     end
@@ -160,26 +165,36 @@ const gauss_hermite_weights = (0.37301225767907614, 0.11723990766175905, 0.00963
 
 @inline departed_liquid_moment(::Val{false}, d, β, threshold, γ) = placed_cloud_liquid_moment(d, β, threshold, γ)
 
-@inline function scaled_placed_moment(d, β, threshold, γ, f)
-    present = f > 0
-    fₛ = ifelse(present, f, one(f))
-    return ifelse(present, fₛ^β * placed_cloud_liquid_moment(d, β, threshold / fₛ, γ), zero(f))
-end
-
 # The rates of the placement select between forms of a cell with `ifelse` elsewhere, but the quadratures of a form
 # the cell does not take are skipped with an early return: they are of the order of 10³ powers, exponentials and
 # error functions per cell, and the cells of a column without cloud, rain or ice (most of them) take the cheap form.
 # The result is the one the selection would return. These forms are those of a subgrid distribution, which the
 # Reactant-traced forward of the tests does not use (without a distribution the rates are the grid-mean ones).
 @inline function departed_liquid_moment(::Val{true}, d, β, threshold, γ)
-    FT = typeof(threshold)
-    d.ν > 0 || return placed_cloud_liquid_moment(d, β, threshold, γ)
+    # The local cloud liquid is that of the placement times a factor f that varies around one, so its β moment is f^β
+    # times that of the placement above the threshold / f. The moment of the saturated part is a quadrature, taken once
+    # above the threshold itself. This assumes a `threshold` far below the cloud liquid that carries the moment, as the
+    # defaults are (10⁻⁸ for autoconversion, the minimum mass mixing ratio 10⁻¹⁴ for accretion). In Float32 the
+    # difference from a quadrature per factor is round-off for autoconversion up to a threshold of 3 × 10⁻⁶ and for
+    # accretion up to 10⁻⁸. Above that it reaches tens of percent in single cells with little cloud above the threshold,
+    # and stays below 10⁻⁶ (autoconversion) and 3 × 10⁻⁶ (accretion) of the sum over cells up to a threshold of 10⁻³.
+    saturated, subsaturated = placed_cloud_liquid_moment_parts(d, β, threshold, γ)
+    d.ν > 0 || return scaled_moment(d, β, threshold, saturated, subsaturated, one(d.ν))
     terms = map(gauss_hermite_nodes, gauss_hermite_weights) do ζ, w
+        FT = typeof(threshold)
         f⁺ = 1 + d.ν * convert(FT, ζ)
         f⁻ = 1 - d.ν * convert(FT, ζ)
-        convert(FT, w) * (scaled_placed_moment(d, β, threshold, γ, f⁺) + scaled_placed_moment(d, β, threshold, γ, f⁻))
+        convert(FT, w) * (scaled_moment(d, β, threshold, saturated, subsaturated, f⁺) +
+                          scaled_moment(d, β, threshold, saturated, subsaturated, f⁻))
     end
     return sum(terms)
+end
+
+@inline function scaled_moment(d, β, threshold, saturated, subsaturated, f)
+    present = f > 0
+    fₛ = ifelse(present, f, one(f))
+    moment = saturated + ifelse(fₛ * d.subsaturated_liquid >= threshold, subsaturated, zero(subsaturated))
+    return ifelse(present, fₛ^β * moment, zero(f))
 end
 
 @inline function p3_ice_liquid_psychrometric_correction(qᵛ⁺ⁱ, q, T, constants)
@@ -208,7 +223,7 @@ end
     𝕏ⁱ = excess_correlation(statistics, FT)
     mixture_mean = sum(map(*, d.a, μⁱ))
     mⁱ = map(μⁱᵢ -> s̄ⁱ + μⁱᵢ - mixture_mean, μⁱ)
-    βⁱ = map((𝕏ⁱᵢ, σⁱᵢ, σᵢ) -> safe_ratio(𝕏ⁱᵢ * σⁱᵢ, σᵢ, one(FT)), 𝕏ⁱ, σⁱ, d.σ)
+    βⁱ = map((𝕏ⁱᵢ, σⁱᵢ, σᵢ) -> safe_ratio(𝕏ⁱᵢ * σⁱᵢ, σᵢ, one(σᵢ)), 𝕏ⁱ, σⁱ, d.σ)
     σʳ = map((𝕏ⁱᵢ, σⁱᵢ, σᵢ) -> ifelse(σᵢ > 0, σⁱᵢ * sqrt(max(0, 1 - 𝕏ⁱᵢ * 𝕏ⁱᵢ)), σⁱᵢ), 𝕏ⁱ, σⁱ, d.σ)
     return mⁱ, βⁱ, σʳ
 end
@@ -282,8 +297,10 @@ const gauss_legendre_weights = (0.12793819534675185, 0.12583745634682753, 0.1216
     FT = typeof(m)
     R = convert(FT, 8)
     zˡ = standard_score(l, m, σ)
+    tail = gaussian_upper_tail(zˡ)
+    tail > 0 || return zero(FT)   # nothing above l: the mean over it is skipped
     mean, = gaussian_window_mean(s -> (positive_power(s, β),), clamp(zˡ, -R, R), R, m, σ)
-    return gaussian_upper_tail(zˡ) * mean
+    return tail * mean
 end
 
 @inline function positive_power(s, β)
@@ -295,9 +312,10 @@ end
     FT = typeof(d.qᶜˡ)
     R = convert(FT, 8)
     components = map(d.a, d.m, d.σ, ntuple(identity, length(d.a))) do aᵢ, mᵢ, σᵢ, i
-        z⁰ = standard_score(zero(FT), mᵢ, σᵢ)
-        mean, = gaussian_window_mean(s -> (f(s, i),), clamp(z⁰, -R, R), R, mᵢ, σᵢ)
-        aᵢ * gaussian_upper_tail(z⁰) * mean
+        z⁰ = standard_score(zero(mᵢ), mᵢ, σᵢ)
+        tail = gaussian_upper_tail(z⁰)
+        # Nothing of a component with an empty tail is saturated: the mean over it is skipped
+        tail > 0 ? aᵢ * tail * first(gaussian_window_mean(s -> (f(s, i),), clamp(z⁰, -R, R), R, mᵢ, σᵢ)) : zero(mᵢ)
     end
     return sum(components)
 end
@@ -349,7 +367,7 @@ end
 
 @inline function placed_condensation_correlation(d, Γ)
     d.degenerate && return Γ
-    return placed_condensation_correlation(d, Γ, saturated_excess_density(d))
+    return placed_condensation_correlation(d, Γ, d.saturated_density)
 end
 
 # The 4/3 moment of the positive saturation excess of the distribution `d`, over the scale f⁺^(2/3) s⁺^(1/3) of its
@@ -374,10 +392,16 @@ end
 end
 
 @inline function placed_cloud_liquid_moment(d, β, threshold, γ = zero(β))
+    saturated, subsaturated = placed_cloud_liquid_moment_parts(d, β, threshold, γ)
+    return saturated + ifelse(d.subsaturated_liquid >= threshold, subsaturated, zero(subsaturated))
+end
+
+# The moment of the saturated part above the `threshold`, and that of the uniform subsaturated part without it
+@inline function placed_cloud_liquid_moment_parts(d, β, threshold, γ)
     FT = typeof(threshold)
     q̄ = d.qᶜˡ
     resolved = (q̄ > 0) & !d.degenerate
-    resolved || return ifelse(q̄ >= threshold, positive_power(q̄, β), zero(FT))
+    resolved || return (ifelse(q̄ >= threshold, positive_power(q̄, β), zero(FT)), zero(FT))
     s⁺ = d.positive_excess
     saturated_liquid = d.χ * q̄
     saturated_present = (saturated_liquid > 0) & (s⁺ > 0) & (d.f⁺ > 0)
@@ -386,7 +410,9 @@ end
     f⁺ₛ = ifelse(saturated_present, d.f⁺, one(FT))
     q̄ₛ = ifelse(q̄ > 0, q̄, one(FT))
     g = saturated_liquidₛ / s⁺ₛ
-    liquid_moment = mixture_partial_moment(d.a, map(mᵢ -> g * mᵢ, d.m), map(σᵢ -> g * σᵢ, d.σ), β, max(0, threshold))
+    # Without a saturated part its quadrature is skipped
+    liquid_moment = saturated_present ? mixture_partial_moment(d.a, map(mᵢ -> g * mᵢ, d.m), map(σᵢ -> g * σᵢ, d.σ),
+                                                               β, max(0, threshold)) : zero(FT)
     saturated = (saturated_liquidₛ / (f⁺ₛ * q̄ₛ))^γ * liquid_moment
     saturated = ifelse(saturated_present, saturated, zero(FT))
 
@@ -394,9 +420,9 @@ end
     subsaturated_liquidₛ = ifelse(subsaturated_present, d.subsaturated_liquid, one(FT))
     ψₛ = ifelse(subsaturated_present, d.subsaturated_share, one(FT))
     subsaturated = d.f⁻ * ψₛ^γ * subsaturated_liquidₛ^β
-    subsaturated = ifelse(subsaturated_present & (d.subsaturated_liquid >= threshold), subsaturated, zero(FT))
+    subsaturated = ifelse(subsaturated_present, subsaturated, zero(FT))
 
-    return saturated + subsaturated
+    return saturated, subsaturated
 end
 
 #####
@@ -502,7 +528,7 @@ end
             φ = gaussian_density(z)
             return (Φ, μ * Φ + σʳᵢ * φ)
         end
-        z⁰ = standard_score(zero(FT), mᵢ, σᵢ)
+        z⁰ = standard_score(zero(mᵢ), mᵢ, σᵢ)
         z⁰ᶜ = clamp(z⁰, -R, R)
         lower = gaussian_window_mean(conditional, -R, z⁰ᶜ, mᵢ, σᵢ)
         upper = gaussian_window_mean(conditional, z⁰ᶜ, R, mᵢ, σᵢ)
@@ -517,10 +543,10 @@ end
 end
 
 @inline function gaussian_window_mean(f, zˡ, zᵘ, m, σ)
-    FT = typeof(m)
     h = (zᵘ - zˡ) / 2
     c = (zᵘ + zˡ) / 2
     terms = map(gauss_legendre_nodes, gauss_legendre_weights) do x, w
+        FT = typeof(m)
         z⁺ = c + h * convert(FT, x)
         z⁻ = c - h * convert(FT, x)
         n⁺ = convert(FT, w) * exp(-z⁺^2 / 2)

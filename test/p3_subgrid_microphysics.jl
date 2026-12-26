@@ -11,6 +11,8 @@ using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperti
                                                        SubgridCondensation, CloudCondensationOnly, AllProcesses,
                                                        MixingEvaporationBalance, P3MicrophysicalState, LiquidRelaxationStage,
                                                        compute_p3_process_rates, subgrid_process_distribution
+using Breeze.TurbulenceClosures: SpecificValue, compute_stability_and_diffusivities!, face_condensate_flux_fraction,
+                                 face_eddy_time, latent_stratification, saturated_response_sharesᶜᶜᶠ
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, saturation_specific_humidity, PlanarLiquidSurface, density
 using Oceananigans
@@ -190,16 +192,29 @@ total_water(model) = (μ = model.microphysical_fields; ρ = column_values(model.
     sum((column_values(model.moisture_density) .+ column_values(μ.ρqᶜˡ) .+ column_values(μ.ρqʳ) .+
          column_values(μ.ρqⁱ) .+ column_values(μ.ρqʷⁱ)) .* Δz))
 
+# The share of the ice in the saturated response of each face, over the eddy time of the latent correction: that of the
+# mixing length and the static stability before the correction, which `compute_stability_and_diffusivities!` restores
+function ice_response_share(model)
+    (; grid, closure, closure_fields, velocities) = model
+    cl = closure_fields.subgrid_cloud.cloud
+    # The evaluation of the closure fields reads the specific TKE
+    ρe = SpecificValue(model.tracers.ρe, Breeze.AtmosphereModels.total_density(model.dynamics))
+    tracers = merge(Oceananigans.TurbulenceClosures.buoyancy_tracers(model), (; ρe))
+    compute_stability_and_diffusivities!(closure_fields, closure, model, tracers, :xyz)
+    return map(2:size(grid, 3)) do k
+        aʷ = face_condensate_flux_fraction(latent_stratification(closure.static_stability), 1, 1, k, cl)
+        tₑ = face_eddy_time(1, 1, k, grid, closure, closure_fields, velocities, tracers.ρe)
+        saturated_response_sharesᶜᶜᶠ(Val(false), tₑ, aʷ, 1, 1, k, grid, nothing, cl)[2]
+    end
+end
+
 @testset "P3 subgrid ice: a mixed-phase column with the closure's distribution" begin
     model = cold_column()
     W₀ = total_water(model)
     simulation = Simulation(model; Δt = 10, stop_iteration = 30)
     run!(simulation)
     cl = model.closure_fields.subgrid_cloud.cloud
-    ηⁱ = column_values(cl.ηⁱ)
-    @test maximum(ηⁱ) > 0
     @test all(isfinite, column_values(cl.ΔN²ᴸ))
-    @test all(0 .<= ηⁱ .<= 1)
     # The statistics carry the excess over ice, below the excess over liquid in the cold cloud
     stats = Breeze.AtmosphereModels.supersaturation_statistics(TurbulenceClosureStatistics(), 1, 1, 30, model.grid,
                                                               model.closure, model.closure_fields, nothing)
@@ -223,6 +238,10 @@ total_water(model) = (μ = model.microphysical_fields; ρ = column_values(model.
     faces = sum(ρᶠ .* diff(zᶜ) .* Kᶜ[2:Nz] .* column_values(cl.ΔN²ᴸ)[2:Nz])
     centers = sum(ρ .* diff(zᶠ) .* column_values(cl.Bᴸ))
     @test centers ≈ faces rtol = 1e-10
+    # Last, because it replaces closure fields
+    ηⁱ = ice_response_share(model)
+    @test maximum(ηⁱ) > 0
+    @test all(0 .<= ηⁱ .<= 1)
 end
 
 @testset "P3 subgrid microphysics: the equilibrium condensate at the cloud the stage ends with [$FT]" for FT in (Float64, Float32)

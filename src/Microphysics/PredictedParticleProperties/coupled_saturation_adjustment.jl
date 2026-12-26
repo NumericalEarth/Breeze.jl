@@ -477,14 +477,15 @@ end
     # before the division: in a strongly subsaturated cell f⁺ and s⁺ are subnormal, and χ / s⁺ alone overflows,
     # so that a cell without cloud liquid (εᶜˡ = 0) multiplied zero by infinity. A rate that overflows still has its
     # limit in `local_ice_growth`.
+    one_third = convert(FT, 1//3)
     droplet_relaxation = safe_ratio(εᶜˡ * max(0, d.χ),
-                                    positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, convert(FT, 1//3)),
+                                    positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, one_third),
                                     zero(FT))
     λⁱ = d.ξⁱˡ * d.λ / d.ξˡ
     saturated = positive_part_quadrature(d) do s, i
         @inbounds βⁱᵢ = d.βⁱ[i]
         @inbounds bᵢ = d.mⁱ[i] - βⁱᵢ * d.m[i]
-        ε = uniform_relaxation + εⁱ⁺ * c + droplet_relaxation * positive_power(s, convert(FT, 1//3))
+        ε = uniform_relaxation + εⁱ⁺ * c + droplet_relaxation * positive_power(s, one_third)
         δ = (1 - d.λ) * s
         δⁱ = bᵢ + (βⁱᵢ - λⁱ) * s
         local_ice_growth(εⁱ⁺, c, ξⁱ, ε, τ, external_driver, δ, δⁱ - δ)

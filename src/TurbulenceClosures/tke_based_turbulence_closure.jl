@@ -305,16 +305,16 @@ end
 ##### Closure fields
 #####
 
-struct TKEClosureFields{K, N, L, KC, LC, SG, CS, C}
+struct TKEClosureFields{K, N, L, KC, LC, SG, CS, C, S, E}
     Kᵘ :: K # eddy diffusivity for momentum, at (Center, Center, Face)
     Kᶜ :: K # eddy diffusivity for scalars, at (Center, Center, Face)
     Kᵉ :: K # eddy diffusivity for turbulent kinetic energy, at (Center, Center, Face)
     N² :: N # static stability, at (Center, Center, Face)
     N²ℓ :: N # static stability that limits the mixing length, at (Center, Center, Face)
-    S² :: N # effective squared shear of the stability functions, at (Center, Center, Face), without its floor
+    S² :: S # effective squared shear of the stability functions, at (Center, Center, Face), without its floor, or `nothing`
     ℓᵐ :: N # the primary mixing length, at (Center, Center, Face)
-    ℓˢ :: N # stratification-only envelope, before capping at the surface length
-    ℓˢᶜ :: C
+    ℓˢ :: E # stratification-only envelope, before capping at the surface length
+    ℓˢᶜ :: C # the envelope at the centers, or `nothing`
     Lᵉ :: L
     tupled_tracer_diffusivities :: KC         # per-tracer diffusivity lookup, by closure-scalar position
     tupled_implicit_linear_coefficients :: LC # `Lᵉ` for the TKE tracer, zero for every other
@@ -347,37 +347,53 @@ Adapt.adapt_structure(to, fields::TKEClosureFields) =
 # oscillation in u and negative TKE until the model blows up. The bounded fill keeps the halos within the
 # range of their nonnegative donors.
 function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...; kw...)
-    fill_bounded_halo_regions!((fields.Kᵘ, fields.Kᶜ, fields.Kᵉ), args...; kw...)
+    diffusivities = fields.Kᵉ === fields.Kᶜ ? (fields.Kᵘ, fields.Kᶜ) : (fields.Kᵘ, fields.Kᶜ, fields.Kᵉ)
+    fill_bounded_halo_regions!(diffusivities, args...; kw...)
     return nothing
 end
 
-function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure)
+# Without a microphysics to say which statistics it reads, every one is stored
+struct UnknownMicrophysics end
+AtmosphereModels.reads_supersaturation_statistics(::UnknownMicrophysics) = true
+AtmosphereModels.moisture_prognostic_name(::UnknownMicrophysics) = :ρqᵛ
+
+Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure) =
+    AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_names, bcs, closure, UnknownMicrophysics())
+
+function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure, microphysics)
     face_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Face()))
     default_bcs = (Kᵘ = face_bcs, Kᶜ = face_bcs, Kᵉ = face_bcs)
     bcs = merge(default_bcs, bcs)
 
     Kᵘ = ZFaceField(grid, boundary_conditions=bcs.Kᵘ)
     Kᶜ = ZFaceField(grid, boundary_conditions=bcs.Kᶜ)
-    Kᵉ = ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
+    Kᵉ = tke_diffusivity_field(grid, closure_stability_functions(closure), Kᶜ, bcs)
+    stratification = latent_stratification(closure_static_stability(closure))
     N² = ZFaceField(grid)
-    N²ℓ = ZFaceField(grid)
-    S² = ZFaceField(grid)
+    N²ℓ = length_stability_field(grid, closure_mixing_length(closure), stratification, N²)
+    S² = shear_squared_field(grid, closure_stability_functions(closure))
     ℓ = ZFaceField(grid)
-    ℓˢ = ZFaceField(grid)
-    ℓˢᶜ = CenterField(grid)
+    ℓˢ, ℓˢᶜ = length_envelope_fields(grid, closure_mixing_length(closure))
     Lᵉ = CenterField(grid)
 
-    stratification = latent_stratification(closure_static_stability(closure))
     tracer_diffusivities = NamedTuple(name => name === TKE_NAME ? Kᵉ : tracer_diffusivity_field(stratification, closure, name, Kᶜ)
                                       for name in tracer_names)
     implicit_linear_coefficients = NamedTuple(name => name === TKE_NAME ? Lᵉ : ZeroField() for name in tracer_names)
-    subgrid_cloud = build_subgrid_cloud_fields(grid, subgrid_distribution(closure), closure_static_stability(closure), tracer_names)
+    subgrid_cloud = build_subgrid_cloud_fields(grid, subgrid_distribution(closure), closure_static_stability(closure), tracer_names,
+                                               microphysics)
 
     column_stability = column_stability_field(grid, closure_stability_functions(closure))
 
     return TKEClosureFields(Kᵘ, Kᶜ, Kᵉ, N², N²ℓ, S², ℓ, ℓˢ, ℓˢᶜ, Lᵉ, tracer_diffusivities, implicit_linear_coefficients, subgrid_cloud,
                             column_stability)
 end
+
+# Every closure stores these, unless a component whose closure does not read one says so with a method: the diffusivity
+# of the TKE and the stability of the mixing length then share the field that equals them, and the others are not stored
+tke_diffusivity_field(grid, stability_functions, Kᶜ, bcs) = ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
+length_stability_field(grid, mixing_length, stratification, N²) = ZFaceField(grid)
+shear_squared_field(grid, stability_functions) = ZFaceField(grid)
+length_envelope_fields(grid, mixing_length) = (ZFaceField(grid), CenterField(grid))
 
 subgrid_distribution(closure::TKEBasedTurbulenceClosure) = closure.subgrid_distribution
 subgrid_distribution(closure::TKEClosureArray) = first(closure).subgrid_distribution
@@ -596,6 +612,10 @@ end
     @inbounds S²[i, j, k] = effective_shear_squaredᶜᶜᶠ(i, j, k, grid, closure_ij, velocities, e, closure_fields.ℓᵐ)
 end
 
+compute_shear_squared!(::Nothing, args...) = nothing
+compute_shear_squared!(S², grid, closure, velocities, e, closure_fields, parameters) =
+    launch!(grid.architecture, grid, parameters, _compute_tke_shear_squared!, S², grid, closure, velocities, e, closure_fields)
+
 # The static stability, and that of the mixing length, which is the same until a subgrid distribution gives its own
 @kernel function _compute_tke_static_stability!(N², N²ℓ, grid, closure, tracers, buoyancy, closure_fields)
     i, j, k = @index(Global, NTuple)
@@ -659,7 +679,7 @@ end
     return ω + ωᴮ
 end
 
-# The dissipation rate alone, for the solves that replace the buoyancy sink rate (`_give_solved_conversions!`)
+# The dissipation rate alone, for the solves that replace the buoyancy sink rate (`_take_stable_conversion!`)
 @inline store_dissipation_rate!(fields, i, j, k, ω) = nothing
 
 @inline tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields) =
@@ -685,31 +705,22 @@ end
 function Oceananigans.TurbulenceClosures.compute_closure_fields!(closure_fields,
                                                          closure::FlavorOfTKEClosure,
                                                          model; parameters=:xyz)
-    # Two regional launches around a halo fill: the subgrid cloud reads the buoyancy derivatives in the halos, and
-    # a halo fill acts on the whole field of a multi-region grid, so it cannot be part of a regional launch.
-    @apply_regionally launch_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model, parameters)
-    fill_buoyancy_derivative_halos!(closure_fields.subgrid_cloud)
-    @apply_regionally launch_tke_closure_fields_from_subgrid_cloud!(closure_fields, closure, model, parameters)
+    @apply_regionally launch_tke_closure_fields!(closure_fields, closure, model, parameters)
     return nothing
 end
 
 # The same for the whole model, over the extended kernel parameters of each region
 function AtmosphereModels.compute_closure_fields_by_region!(closure_fields::TKEClosureFields, closure::FlavorOfTKEClosure, model)
-    @apply_regionally launch_extended_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model)
-    fill_buoyancy_derivative_halos!(closure_fields.subgrid_cloud)
-    @apply_regionally launch_extended_tke_closure_fields_from_subgrid_cloud!(closure_fields, closure, model)
+    @apply_regionally launch_extended_tke_closure_fields!(closure_fields, closure, model)
     return nothing
 end
 
-launch_extended_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model) =
-    launch_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model,
-                                                    AtmosphereModels.closure_fields_kernel_parameters(model.grid, closure))
+launch_extended_tke_closure_fields!(closure_fields, closure, model) =
+    launch_tke_closure_fields!(closure_fields, closure, model, AtmosphereModels.closure_fields_kernel_parameters(model.grid, closure))
 
-launch_extended_tke_closure_fields_from_subgrid_cloud!(closure_fields, closure, model) =
-    launch_tke_closure_fields_from_subgrid_cloud!(closure_fields, closure, model,
-                                                  AtmosphereModels.closure_fields_kernel_parameters(model.grid, closure))
-
-function launch_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure, model, parameters)
+function launch_tke_closure_fields!(closure_fields, closure, model, parameters)
+    grid = model.grid
+    arch = grid.architecture
     tracers = Oceananigans.TurbulenceClosures.buoyancy_tracers(model)
 
     store_cell_saturation_thermodynamics!(closure_fields.subgrid_cloud, model, parameters)
@@ -717,19 +728,11 @@ function launch_tke_closure_fields_before_subgrid_cloud!(closure_fields, closure
 
     diagnose_third_moment!(closure_fields.subgrid_cloud, subgrid_distribution(closure), closure_fields, closure, model, tracers, parameters)
 
-    compute_subgrid_cloud_buoyancy_derivatives!(closure_fields.subgrid_cloud, subgrid_distribution(closure), model)
-
-    return nothing
-end
-
-function launch_tke_closure_fields_from_subgrid_cloud!(closure_fields, closure, model, parameters)
-    grid = model.grid
-    arch = grid.architecture
-    tracers = Oceananigans.TurbulenceClosures.buoyancy_tracers(model)
+    compute_subgrid_cloud_buoyancy_derivatives!(closure_fields.subgrid_cloud, subgrid_distribution(closure), model, parameters)
 
     compute_subgrid_cloud!(closure_fields.subgrid_cloud, closure_fields, closure, model, tracers, parameters)
     compute_tke_transport_velocity!(closure_fields.subgrid_cloud, tke_transport(subgrid_distribution(closure)), closure, model)
-    compute_applied_flux_conversions!(closure_fields.subgrid_cloud, closure_fields, closure, model, tracers)
+    compute_applied_flux_conversions!(closure_fields.subgrid_cloud, closure_fields, closure, model, tracers, :xyz)
     compute_tke_budget!(closure_fields.subgrid_cloud, subgrid_distribution(closure), closure_fields, closure, model, tracers)
 
     launch!(arch, grid, parameters, _compute_tke_implicit_linear_coefficient!,
@@ -743,8 +746,7 @@ function compute_stability_and_diffusivities!(closure_fields, closure, model, tr
     arch = grid.architecture
     buoyancy = Oceananigans.TurbulenceClosures.buoyancy_force(model)
 
-    launch!(arch, grid, parameters, _compute_tke_shear_squared!,
-            closure_fields.S², grid, closure, model.velocities, tracers[TKE_NAME], closure_fields)
+    compute_shear_squared!(closure_fields.S², grid, closure, model.velocities, tracers[TKE_NAME], closure_fields, parameters)
     launch!(arch, grid, parameters, _compute_tke_static_stability!,
             closure_fields.N², closure_fields.N²ℓ, grid, closure, tracers, buoyancy, closure_fields)
 
@@ -774,16 +776,16 @@ compute_subgrid_cloud!(::Nothing, closure_fields, closure, model, tracers, param
 @inline explicit_tke_sinks(i, j, k, grid, ::TKEBasedTurbulenceClosure{<:ExplicitTimeDiscretization},
                            closure_fields, e) = @inbounds closure_fields.Lᵉ[i, j, k] * e
 
-@kernel function _add_tke_tendencies!(Gρe, grid, closure, closure_fields, velocities, ρe, ρ, injected)
+@kernel function _add_tke_tendencies!(Gρe, grid, closure, closure_fields, velocities, ρe, ρ)
     i, j, k = @index(Global, NTuple)
 
     closure_ij = getclosure(i, j, closure)
 
     u, v = velocities.u, velocities.v
     P = shear_production_fraction(closure_ij.stability_functions) *
-        explicit_tke_shear_productionᶜᶜᶜ(i, j, k, grid, closure_fields.subgrid_cloud, closure_fields, u, v, injected)
+        tke_shear_productionᶜᶜᶜ(i, j, k, grid, closure_fields.subgrid_cloud, closure_fields, u, v)
     B = tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields)
-    B⁺ = explicit_tke_buoyancy_production(closure_fields.subgrid_cloud, i, j, k, B, injected)
+    B⁺ = max(B, zero(B))
 
     ρᵢ = @inbounds ρ[i, j, k]
     e = @inbounds ρe[i, j, k] / ρᵢ
@@ -807,7 +809,7 @@ function launch_add_tke_tendencies!(Gⁿ, closure_fields, closure, model)
 
     launch!(arch, grid, :xyz, _add_tke_tendencies!,
             Gⁿ[TKE_NAME], grid, closure, closure_fields,
-            model.velocities, model.tracers[TKE_NAME], ρ, solved_conversions_before_tke_solve(closure_fields.subgrid_cloud, closure, model))
+            model.velocities, model.tracers[TKE_NAME], ρ)
 
     add_dissipative_heating!(Gⁿ, closure_fields.subgrid_cloud, closure_fields, closure, model)
     add_shear_production_heating!(Gⁿ, closure_stability_functions(closure), closure_fields.subgrid_cloud, closure_fields, closure, model)

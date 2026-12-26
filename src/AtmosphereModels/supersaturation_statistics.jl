@@ -127,6 +127,15 @@ supersaturation_statistics_model_fields(model) =
        microphysical_fields = model.microphysical_fields,
        moisture_density = model.moisture_density)
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether `microphysics` reads the subgrid distribution of the vapor excess ([`supersaturation_statistics`](@ref)). `false`
+by default: a turbulence closure then need not compute the statistics that no other reader has. A microphysics that calls
+`supersaturation_statistics` must return `true`, as P3 with `SubgridCondensation` does.
+"""
+reads_supersaturation_statistics(microphysics) = false
+
 #####
 ##### Phase relaxation rate
 #####
