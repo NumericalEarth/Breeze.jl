@@ -15,7 +15,7 @@
 ##### `TwoLevelDecay` (Schär et al. 2002) are two formulations of the one type.
 #####
 
-using Oceananigans.Grids: AbstractVerticalCoordinate, AbstractUnderlyingGrid
+using Oceananigans.Grids: AbstractVerticalCoordinate, AbstractUnderlyingGrid, Closed, TwoSided
 using Breeze.Thermodynamics: Thermodynamics
 
 """
@@ -26,7 +26,7 @@ is in range, so it is used as it is; [`interior_levels`](@ref) marks a grid so f
 struct ClampedLevels end
 struct InteriorLevels end
 
-struct TerrainFollowingVerticalDiscretization{C, D, E, F, FM, L} <: AbstractVerticalCoordinate
+struct TerrainFollowingVerticalDiscretization{C, D, E, F, FM, L, W} <: AbstractVerticalCoordinate
     "Face-centered reference coordinate r"
     cᵃᵃᶠ :: C
     "Cell-centered reference coordinate r"
@@ -43,10 +43,12 @@ struct TerrainFollowingVerticalDiscretization{C, D, E, F, FM, L} <: AbstractVert
     formulation :: FM
     "Whether kernels clamp vertical indices at the boundary levels (ClampedLevels | InteriorLevels)"
     levels :: L
+    "Where the closed lateral walls are (see `wall_masks`): `(; x, y)`, each `nothing` without such a wall"
+    walls :: W
 end
 
 TerrainFollowingVerticalDiscretization(cᵃᵃᶠ, cᵃᵃᶜ, Δᵃᵃᶠ, Δᵃᵃᶜ, Δ⁻¹ᵃᵃᶠ, Δ⁻¹ᵃᵃᶜ, formulation) =
-    TerrainFollowingVerticalDiscretization(cᵃᵃᶠ, cᵃᵃᶜ, Δᵃᵃᶠ, Δᵃᵃᶜ, Δ⁻¹ᵃᵃᶠ, Δ⁻¹ᵃᵃᶜ, formulation, ClampedLevels())
+    TerrainFollowingVerticalDiscretization(cᵃᵃᶠ, cᵃᵃᶜ, Δᵃᵃᶠ, Δᵃᵃᶜ, Δ⁻¹ᵃᵃᶠ, Δ⁻¹ᵃᵃᶜ, formulation, ClampedLevels(), (x = nothing, y = nothing))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -78,7 +80,7 @@ Oceananigans.Grids.coordinate_summary(::Oceananigans.Grids.Bounded, z::TFVD, nam
 # reference coordinate arrays are built later by `generate_coordinate`.
 function Oceananigans.Grids.validate_dimension_specification(T, ξ::TFVD, dir, N, FT)
     cᶠ = Oceananigans.Grids.validate_dimension_specification(T, ξ.cᵃᵃᶠ, dir, N, FT)
-    return TerrainFollowingVerticalDiscretization(cᶠ, ξ.cᵃᵃᶜ, ξ.Δᵃᵃᶠ, ξ.Δᵃᵃᶜ, ξ.Δ⁻¹ᵃᵃᶠ, ξ.Δ⁻¹ᵃᵃᶜ, ξ.formulation, ξ.levels)
+    return TerrainFollowingVerticalDiscretization(cᶠ, ξ.cᵃᵃᶜ, ξ.Δᵃᵃᶠ, ξ.Δᵃᵃᶜ, ξ.Δ⁻¹ᵃᵃᶠ, ξ.Δ⁻¹ᵃᵃᶜ, ξ.formulation, ξ.levels, ξ.walls)
 end
 
 Adapt.adapt_structure(to, z::TFVD) =
@@ -89,7 +91,8 @@ Adapt.adapt_structure(to, z::TFVD) =
                                            Adapt.adapt(to, z.Δ⁻¹ᵃᵃᶠ),
                                            Adapt.adapt(to, z.Δ⁻¹ᵃᵃᶜ),
                                            Adapt.adapt(to, z.formulation),
-                                           z.levels)
+                                           z.levels,
+                                           Adapt.adapt(to, z.walls))
 
 Oceananigans.Architectures.on_architecture(arch, z::TFVD) =
     TerrainFollowingVerticalDiscretization(Oceananigans.Architectures.on_architecture(arch, z.cᵃᵃᶠ),
@@ -99,7 +102,8 @@ Oceananigans.Architectures.on_architecture(arch, z::TFVD) =
                                            Oceananigans.Architectures.on_architecture(arch, z.Δ⁻¹ᵃᵃᶠ),
                                            Oceananigans.Architectures.on_architecture(arch, z.Δ⁻¹ᵃᵃᶜ),
                                            Oceananigans.Architectures.on_architecture(arch, z.formulation),
-                                           z.levels)
+                                           z.levels,
+                                           map(w -> Oceananigans.Architectures.on_architecture(arch, w), z.walls))
 
 # Build the reference (r) coordinate arrays exactly like a static z grid; the
 # formulation's terrain components start as `nothing` (skeleton) and are filled
@@ -123,8 +127,40 @@ function Oceananigans.Grids.generate_coordinate(FT, topo, size, halo, coordinate
         Δ_cpu = Oceananigans.Architectures.on_architecture(Oceananigans.Architectures.CPU(), Δ)
         Oceananigans.Architectures.on_architecture(arch, Oceananigans.Grids.reciprocal_metric(Δ_cpu))
     end
-    z = TerrainFollowingVerticalDiscretization(rᵃᵃᶠ, rᵃᵃᶜ, Δrᵃᵃᶠ, Δrᵃᵃᶜ, Δr⁻¹ᵃᵃᶠ, Δr⁻¹ᵃᵃᶜ, formulation)
+    z = TerrainFollowingVerticalDiscretization(rᵃᵃᶠ, rᵃᵃᶜ, Δrᵃᵃᶠ, Δrᵃᵃᶜ, Δr⁻¹ᵃᵃᶠ, Δr⁻¹ᵃᵃᶜ, formulation, ClampedLevels(),
+                                               wall_masks(FT, arch, topo, size, halo))
     return Lz, z
+end
+
+#####
+##### Closed lateral walls, stored
+#####
+##### The terrain correction averages a vertical derivative onto the faces, and on a closed wall the cell beyond it takes the
+##### value of the wall cell. Whether a face lies on a wall is read from an array instead of compared with the loop index: an
+##### array compiler (Reactant) splits a comparison with the index into pieces of the domain, and joining them again on a
+##### sharded grid takes all-gathers and all-reduces.
+#####
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return `(; x, y)`: for each horizontal direction with a `Closed` side, a 2D array over its faces that is 1 on the closed
+left wall, -1 on the closed right wall and 0 elsewhere; `nothing` for a direction without one.
+"""
+wall_masks(FT, arch, topo, sz, halo) =
+    (x = wall_mask(xface_data, 1, topo[1], FT, arch, topo, sz, halo),
+     y = wall_mask(yface_data, 2, topo[2], FT, arch, topo, sz, halo))
+
+wall_mask(allocate, dim, topology, args...) = nothing
+
+function wall_mask(allocate, dim, ::Type{<:TwoSided{L, R}}, FT, arch, topo, sz, halo) where {L, R}
+    L === Closed || R === Closed || return nothing
+    host = allocate(FT, CPU(), topo, sz, halo)
+    L === Closed && fill!(selectdim(parent(host), dim, halo[dim] + 1), 1)
+    R === Closed && fill!(selectdim(parent(host), dim, halo[dim] + sz[dim] + 1), -1)
+    mask = allocate(FT, arch, topo, sz, halo)
+    copyto!(parent(mask), parent(host))
+    return mask
 end
 
 #####
@@ -169,7 +205,7 @@ Return `grid` marked with `InteriorLevels`, sharing all its arrays, for a launch
 """
 function interior_levels(grid::TerrainFollowingGrid)
     z = grid.z
-    marked = TerrainFollowingVerticalDiscretization(z.cᵃᵃᶠ, z.cᵃᵃᶜ, z.Δᵃᵃᶠ, z.Δᵃᵃᶜ, z.Δ⁻¹ᵃᵃᶠ, z.Δ⁻¹ᵃᵃᶜ, z.formulation, InteriorLevels())
+    marked = TerrainFollowingVerticalDiscretization(z.cᵃᵃᶠ, z.cᵃᵃᶜ, z.Δᵃᵃᶠ, z.Δᵃᵃᶜ, z.Δ⁻¹ᵃᵃᶠ, z.Δ⁻¹ᵃᵃᶜ, z.formulation, InteriorLevels(), z.walls)
     return with_vertical_coordinate(grid, marked)
 end
 
