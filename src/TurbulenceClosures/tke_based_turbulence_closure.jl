@@ -682,9 +682,6 @@ end
     return ω + ωᴮ
 end
 
-# The dissipation rate alone, for the solves that replace the buoyancy sink rate (`_take_stable_conversion!`)
-@inline store_dissipation_rate!(fields, i, j, k, ω) = nothing
-
 @inline tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields) =
     tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields.subgrid_cloud, closure_fields)
 
@@ -700,7 +697,6 @@ end
     B = tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields)
     ω = tke_sink_rate(i, j, k, grid, closure_ij, e, B, velocities, closure_fields)
     active = !inactive_cell(i, j, k, grid)
-    store_dissipation_rate!(closure_fields.subgrid_cloud, i, j, k, tke_dissipation_rate(i, j, k, grid, closure_ij, e, closure_fields))
 
     @inbounds Lᵉ[i, j, k] = - ω * active
 end
