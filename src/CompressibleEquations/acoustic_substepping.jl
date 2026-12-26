@@ -477,6 +477,9 @@ seam_face_velocity_storage(grid) = nothing
 seam_face_velocity_storage(grid::YinYangGridOfSomeKind) = (u = Field{Nothing, Center, Center}(grid),
                                                            v = Field{Center, Nothing, Center}(grid))
 
+# Where the end of a stage keeps those velocities during that halo fill
+stage_end_seam_face_velocities(substepper, grid) = substepper.seam_face_velocities
+
 # The factorized tridiagonal Schur solver for (ρw)′ on `grid` (a single region).
 acoustic_vertical_solver(grid) =
     BatchedTridiagonalSolver(grid;
@@ -2808,7 +2811,8 @@ function finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ_outer)
     ωˢ⁻ = 1 - substepper.forward_weight
 
     # The velocities at the faces between the panels of a Yin-Yang grid, from the accumulated momentum
-    compute_time_averaged_seam_face_velocities!(substepper.seam_face_velocities, substepper, model, inv_Nτ)
+    seam_face_velocities = stage_end_seam_face_velocities(substepper, grid)
+    compute_time_averaged_seam_face_velocities!(seam_face_velocities, substepper, model, inv_Nτ)
 
     # `model.dynamics.dry_density` and `model.momentum.*` are still the
     # stage-entry (Uᴸ) values here — the substep loop only touched
@@ -2820,7 +2824,7 @@ function finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ_outer)
                                                               grid, model.dynamics, inv_Nτ, ωˢ⁻)
 
     fill_horizontal_velocity_halos!(substepper.time_averaged_velocities)
-    set_seam_face_velocities!(substepper.time_averaged_velocities, substepper.seam_face_velocities, grid)
+    set_seam_face_velocities!(substepper.time_averaged_velocities, seam_face_velocities, grid)
 
     return nothing
 end
