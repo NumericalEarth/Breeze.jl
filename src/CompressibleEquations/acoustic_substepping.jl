@@ -3564,6 +3564,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     if !isnothing(D)
         @apply_regionally remove_predicted_stress!(model, substepper, Nτ * Δτ)
         fill_substep_halos!((substepper.momentum_perturbation.u, substepper.momentum_perturbation.v), model)
+        # The loop held ρv′ at zero on the pole faces, where the halo fills put a stress and the mean of the neighbors
+        @apply_regionally enforce_wall_impenetrability!(substepper, regional_substep_view(model))
     end
 
     # Stage-end: recover the full prognostic state in-place. `model.dynamics.dry_density`,
