@@ -494,6 +494,9 @@ end
     return MoistureMassFractions(qᵛ, qˡ)
 end
 
+@inline AtmosphereModels.radiative_cloud_properties(i, j, k, grid, ::WPNE2M, ρ, μ, q, ice_radius) =
+    @inbounds (liquid = μ.qᶜˡ[i, j, k], ice = zero(ρ), ice_radius = ice_radius)
+
 # Gridless version for parcel models.
 # Input qᵛᵉ is scheme-dependent specific moisture (vapor for non-equilibrium).
 @inline function AtmosphereModels.moisture_fractions(bμp::WPNE2M, ℳ::WarmPhaseTwoMomentState, qᵛᵉ)
