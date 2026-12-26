@@ -16,7 +16,7 @@ export SSPRungeKutta3, AcousticRungeKutta3, MultirateInfinitesimalStep,
        maybe_prepare_first_time_step!,
        prepare_first_time_step!
 
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, foreach_name, name_position, safe_divide, select_names, unval, with_index
+using Breeze.Utils: Utils as BreezeUtils, TYPEDSIGNATURES_WITH_DEFAULTS, foreach_name, name_position, safe_divide, select_names, unval, with_index
 
 using DocStringExtensions: TYPEDEF
 using Oceananigans: Oceananigans

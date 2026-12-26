@@ -220,6 +220,8 @@ end
     @inbounds δρ[i, j, k] += withheld_advection_increment(i, j, k, grid, Center(), Center(), Center(), Δt, withheld)
 end
 
+BreezeUtils.clamps_levels(::typeof(_add_withheld_increment!)) = true
+
 # Adaptive vertical advection reconstructs the compressed stage-entry density in
 # cells but keeps the stage-entry face mass flux of the explicit transport.
 scalar_implicit_density(model) =
