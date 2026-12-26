@@ -33,7 +33,8 @@ end
 
 #####
 ##### Longwave: the transmittance and the upward and downward sources of every layer, in the scratch that the
-##### shortwave uses for its transmittance, reflectance and direct reflectance
+##### shortwave uses for its transmittance, reflectance and direct reflectance. The sweeps keep the flux that enters
+##### each layer from above in that of the direct diffuse transmittance
 #####
 
 @kernel function _longwave_layer_coefficients!(workspace, g₀, gas_model, cloud, mole_fractions, liquid_radius, ice_radius)
@@ -76,7 +77,8 @@ end
     no_scattering_longwave_sweeps!(up, down, weight, zero(FT), emission[g], 1 - ε, N,
                                    stored_coefficients(workspace.transmittance, c, m),
                                    stored_coefficients(workspace.reflectance, c, m),
-                                   stored_coefficients(workspace.direct_reflectance, c, m))
+                                   stored_coefficients(workspace.direct_reflectance, c, m),
+                                   stored_coefficients(workspace.direct_diffuse_transmittance, c, m))
 end
 
 #####
