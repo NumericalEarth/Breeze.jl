@@ -169,6 +169,7 @@ density `ρᵗʰ`.
     FT = typeof(T)
     parameters = p3.process_rates
     T₀ = parameters.freezing_temperature
+    T < T₀ || return zero(FT), zero(FT)
 
     # Ventilation integral (same as deposition/melting)
     ventilated_capacitance = ventilation_from_terms(lookups.ventilation, lookups.enhanced_ventilation,
@@ -194,9 +195,7 @@ density `ρᵗʰ`.
     ℒᶠʳ = fusion_latent_heat(constants, T)
     refreezing = (conduction + ℒⁱ * vapor_flux) / ℒᶠʳ
 
-    below_freezing = T < T₀
-    return ifelse(below_freezing, max(0, wet_growth), zero(wet_growth)),
-           ifelse(below_freezing, max(0, refreezing), zero(refreezing))
+    return max(0, wet_growth), max(0, refreezing)
 end
 
 """

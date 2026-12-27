@@ -62,6 +62,7 @@ the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`
     active = temperature_active &
              (qᶜˡ₊ >= p3.minimum_mass_mixing_ratio) &
              (qⁱ_total >= p3.minimum_mass_mixing_ratio)
+    active || return zero(FT) # skips the table read
 
     # Number-normalized cloud-water collection kernel ⟨A×𝕎⟩ from the lookup table,
     # ∫ 𝕎(D) A(D) N'(D) dD / ∫ N'(D) dD, with E=1.
@@ -70,7 +71,7 @@ the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`
     # Collection rate = E × qc × ni × ρ × rhofaci × ⟨A×𝕎⟩
     rate = ℂʳⁱᵐᵉ₁ * qᶜˡ₊ * nⁱ₊ * ρ * lookups.ρ_correction * collection_kernel
 
-    return ifelse(active, rate, zero(FT))
+    return rate
 end
 
 """
@@ -210,6 +211,7 @@ PSD-integrated number-weighted kernel.
     active = temperature_active &
              (qʳ₊ >= p3.minimum_mass_mixing_ratio) &
              (qⁱ_total >= p3.minimum_mass_mixing_ratio)
+    active || return zero(FT), zero(FT) # skips the two reads of a table of five dimensions
 
     m_mean = lookups.m_mean
     density_correction = lookups.ρ_correction
@@ -227,8 +229,7 @@ PSD-integrated number-weighted kernel.
     Nʳ₀ = nʳ_bounded * λʳ
     prefactor = ℂʳⁱᵐᵉ₂ * Nʳ₀ * nⁱ₊ * ρ * density_correction
 
-    return (ifelse(active, prefactor * mass_kernel, zero(FT)),
-            ifelse(active, prefactor * number_kernel, zero(FT)))
+    return prefactor * mass_kernel, prefactor * number_kernel
 end
 
 @inline rain_collection_mass_rate(p3, qʳ, nʳ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ, temperature_active,

@@ -208,13 +208,11 @@ end
     parameters = p3.process_rates
     nʳ₊ = max(nʳ, FT(p3.minimum_number_mixing_ratio))
     active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    active || return zero(FT)
 
     integrals = rain_ventilation_integral(p3.rain.evaporation, p3.rain.ventilation, qʳ₊, nʳ₊,
                                           transport.ν, transport.Dᵛ, parameters)
-    relaxation_coefficient = 2 * FT(π) * integrals.Nʳ₀ * ρ * transport.Dᵛ *
-                             integrals.integral
-
-    return ifelse(active, relaxation_coefficient, zero(FT))
+    return 2 * FT(π) * integrals.Nʳ₀ * ρ * transport.Dᵛ * integrals.integral
 end
 
 @inline ice_vapor_relaxation_coefficient(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, T, P, ρ, constants, transport, q) =
@@ -288,8 +286,8 @@ end
     # so evaluate the coefficient — which carries a `density()` and a
     # ventilation-table lookup — once.
     ice_relaxation_active = qⁱ_total >= p3.minimum_mass_mixing_ratio
-    ice_relaxation = ice_vapor_relaxation_coefficient(p3, nⁱ, T, P, ρ, constants, transport, q,
-                                                      lookups)
+    ice_relaxation = ice_relaxation_active ?
+        ice_vapor_relaxation_coefficient(p3, nⁱ, T, P, ρ, constants, transport, q, lookups) : zero(FT)
     dry_ice_relaxation = ifelse(
         ice_relaxation_active & (Fˡ < p3.process_rates.liquid_fraction_clipping_threshold),
         ice_relaxation, zero(FT))

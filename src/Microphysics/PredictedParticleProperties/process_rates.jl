@@ -664,7 +664,7 @@ end
                                       qᶠ, bᶠ, qʷⁱ, qᵛ - qᵛ⁺ˡ, ℳ.nᵃ, ℳ.w)
 
     # One Table-1 bracket for the bounded population, shared by every ice-side read below.
-    lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ, ρ)
+    lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ, ρ, T < T₀)
 
     # Build derived state struct (explicit type parameters keep the constructor
     # concrete for GPU compilation). The rate functions that need a heat capacity all use

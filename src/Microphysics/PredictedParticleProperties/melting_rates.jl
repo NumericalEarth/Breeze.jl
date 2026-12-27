@@ -94,6 +94,8 @@ end
     # Only melt above freezing
     ΔT = T - T₀
     is_melting = ΔT > 0
+    # Without a melt rate its split between small and large ice is not read
+    is_melting || return zero(FT), zero(FT), zero(FT)
 
     # Thermodynamic constants: ℒᶠʳ and ℒˡ are T-dependent.
     ℒᶠʳ = fusion_latent_heat(constants, T)
@@ -145,7 +147,7 @@ end
     max_melt = qⁱ₊ / p3.process_rates.sink_limiting_timescale
     melt_rate = min(melt_rate, max_melt)
 
-    return (ifelse(is_melting, melt_rate, zero(FT)), small, large)
+    return melt_rate, small, large
 end
 
 """
