@@ -306,8 +306,29 @@ const gauss_legendre_weights = (0.12793819534675185, 0.12583745634682753, 0.1216
     zˡ = standard_score(l, m, σ)
     tail = gaussian_upper_tail(zˡ)
     tail > 0 || return zero(FT)   # nothing above l: the mean over it is skipped
-    mean, = gaussian_window_mean(s -> (positive_power(s, β),), clamp(zˡ, -R, R), R, m, σ)
-    return tail * mean
+    return tail * gaussian_window_power_mean(β, clamp(zˡ, -R, R), R, m, σ)
+end
+
+# The mean of `positive_power(s, β)` that `gaussian_window_mean` takes, with the power and the Gaussian weight of a node
+# in one exponential: s^β exp(-z² / 2) = exp(β log(s) - z² / 2)
+@inline function gaussian_window_power_mean(β, zˡ, zᵘ, m, σ)
+    h = (zᵘ - zˡ) / 2
+    c = (zᵘ + zˡ) / 2
+    terms = map(gauss_legendre_nodes, gauss_legendre_weights) do x, w
+        FT = typeof(m)
+        n⁺, y⁺ = weight_and_weighted_power(c + h * convert(FT, x), β, m, σ)
+        n⁻, y⁻ = weight_and_weighted_power(c - h * convert(FT, x), β, m, σ)
+        (convert(FT, w) * (n⁺ + n⁻), convert(FT, w) * (y⁺ + y⁻))
+    end
+    return sum(map(last, terms)) / sum(map(first, terms))
+end
+
+@inline function weight_and_weighted_power(z, β, m, σ)
+    s = m + σ * z
+    positive = s > 0
+    log_weight = -z^2 / 2
+    weighted_power = exp(β * log(ifelse(positive, s, one(s))) + log_weight)
+    return exp(log_weight), ifelse(positive, weighted_power, zero(s))
 end
 
 @inline function positive_power(s, β)
