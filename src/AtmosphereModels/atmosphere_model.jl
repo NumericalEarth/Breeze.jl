@@ -64,7 +64,7 @@ function validate_tracers(tracers::Tuple)
 end
 
 mutable struct AtmosphereModel{Dyn, Frm, Arc, Tst, Grd, Clk, Thm, Mom, Moi, Buy,
-                               Tmp, Sol, Vel, Trc, Adv, Cor, Frc, Mic, Cnd, Sed, Cls, Cfs, Rad, Prt} <: AbstractModel{Tst, Arc}
+                               Tmp, Sol, Vel, Trc, Adv, Cor, Frc, Mic, Cnd, Sed, Cls, Cfs, Rad, Prt, Kpt} <: AbstractModel{Tst, Arc}
     architecture :: Arc
     grid :: Grd
     clock :: Clk
@@ -89,6 +89,7 @@ mutable struct AtmosphereModel{Dyn, Frm, Arc, Tst, Grd, Clk, Thm, Mom, Moi, Buy,
     closure_fields :: Cfs
     radiation :: Rad
     particles :: Prt
+    kept_tracer_densities :: Kpt # ρc of each tracer while it holds its specific value
 end
 
 # Materialize the model `closure` and `coriolis` in the constructor. Scalars pass through; the
@@ -315,6 +316,7 @@ function AtmosphereModel(grid;
     sedimentation = materialize_sedimentation(dynamics, microphysics, microphysical_fields, materialized_advection)
 
     tracers = NamedTuple(name => CenterField(grid, boundary_conditions=regularized_boundary_conditions[name]) for name in tracer_names)
+    kept_tracer_densities = map(c -> CenterField(grid), tracers)
 
     if moisture_density isa DefaultValue
         moisture_density = CenterField(grid, boundary_conditions=regularized_boundary_conditions[moisture_name])
@@ -408,7 +410,8 @@ function AtmosphereModel(grid;
                             closure,
                             closure_fields,
                             radiation,
-                            particles)
+                            particles,
+                            kept_tracer_densities)
 
     # Initialize thermodynamics (dynamics-specific)
     initialize_model_thermodynamics!(model)

@@ -99,8 +99,10 @@ end
 
 # Tracer↔specific conversion uses the TOTAL air density (mass fractions qˣ = ρˣ/ρ), keeping the
 # thermodynamics in mass fractions. For anelastic, `total_density === continuity_density`.
-tracer_density_to_specific!(model) = tracer_density_to_specific!(model.tracers, total_density(model.dynamics))
-tracer_specific_to_density!(model) = tracer_specific_to_density!(model.tracers, total_density(model.dynamics))
+tracer_density_to_specific!(model) =
+    tracer_density_to_specific!(model.tracers, model.kept_tracer_densities, total_density(model.dynamics))
+tracer_specific_to_density!(model) =
+    tracer_specific_to_density!(model.tracers, model.kept_tracer_densities, total_density(model.dynamics))
 
 # Diagnose the total air density ρ = ρᵈ + Σρˣ. No-op unless the dynamics carries a distinct
 # total-density field (CompressibleDynamics overrides this); anelastic aliases continuity_density.
@@ -138,19 +140,29 @@ end
     return merge(θ, q, micro, model.tracers)
 end
 
-function tracer_density_to_specific!(tracers, density)
+@inline tracer_mass_fraction(ρc, ρ) = ifelse(ρ == 0, zero(ρ), ρc / ρ)
+
+function tracer_density_to_specific!(tracers, kept_densities, density)
     # TODO: do all tracers a single kernel
     ρ = parent(density)
-    for ρc in tracers
-        parent(ρc) .= ifelse.(ρ .== 0, zero(eltype(ρ)), parent(ρc) ./ ρ)
+    for (ρc, kept) in zip(tracers, kept_densities)
+        parent(kept) .= parent(ρc)
+        parent(ρc) .= tracer_mass_fraction.(parent(ρc), ρ)
     end
     return nothing
 end
 
-function tracer_specific_to_density!(tracers, density)
+# (ρc / ρ) ρ need not round back to ρc, so an unchanged tracer gets the kept ρc back.
+# Where ρ = 0 (unfilled halos) the kept value is dropped: it may be anything.
+@inline restored_tracer_density(c, ρc, ρ) =
+    ifelse((ρ != 0) & (c == tracer_mass_fraction(ρc, ρ)), ρc, c * ρ)
+
+function tracer_specific_to_density!(tracers, kept_densities, density)
     # TODO: do all tracers a single kernel
-    for c in tracers
-        parent(c) .*= parent(density)
+    ρ = parent(density)
+    for (c, kept) in zip(tracers, kept_densities)
+        ρc = parent(kept)
+        parent(c) .= restored_tracer_density.(parent(c), ρc, ρ)
     end
     return nothing
 end
