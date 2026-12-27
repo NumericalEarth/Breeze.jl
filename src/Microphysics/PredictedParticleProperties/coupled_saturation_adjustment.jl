@@ -323,6 +323,7 @@ cloud/precipitation fraction framework is handled separately.
     parameters = p3.process_rates
     floors = parameters.floors
     τ = max(parameters.sink_limiting_timescale, eps(FT))
+    τ⁻¹ = 1 / τ
     coefficients = p3_vapor_relaxation_coefficients(p3, qᶜˡ, qʳ, nʳ, qⁱ, qʷⁱ, nⁱ, qᵛ⁺ˡ, qᵛ⁺ⁱ,
                                                     T, P, ρ, constants, transport, q,
                                                     μᶜˡ, λᶜˡ, nᶜˡ_bounded, lookups)
@@ -340,7 +341,7 @@ cloud/precipitation fraction framework is handled separately.
     total_relaxation = max(cloud_relaxation + rain_relaxation +
                            dry_ice_relaxation * ice_liquid_coupling + coating_relaxation,
                            FT(floors.rate_scale))
-    transient_response = (1 - exp(-total_relaxation * τ)) / τ
+    transient_response = (1 - exp(-total_relaxation * τ)) * τ⁻¹
     # `qᵛ`, `qᵛ⁺ˡ`, `qᵛ⁺ⁱ` arrive already adjusted by the G&M step in
     # `compute_p3_process_rates`, so the local diagnostic vapor excess here is
     # the post-G&M value, not the host-advected `δqᵛ⁺ˡ`.
@@ -365,7 +366,7 @@ cloud/precipitation fraction framework is handled separately.
     raw_ice_growth = ifelse(no_deposition, zero(FT), raw_ice_growth)
     liquid_relaxation = max(cloud_relaxation + rain_relaxation + coating_relaxation, FT(floors.rate_scale))
     total_relaxation = ifelse(no_deposition, liquid_relaxation, total_relaxation)
-    transient_response = (1 - exp(-total_relaxation * τ)) / τ
+    transient_response = (1 - exp(-total_relaxation * τ)) * τ⁻¹
 
     # Cloud liquid sees the subgrid supersaturation correlation Γ, when a subgrid model supplies it
     cloud_excess = cloud_vapor_excess(Γ, vapor_excess)
@@ -388,9 +389,9 @@ cloud/precipitation fraction framework is handled separately.
     subsaturated = -parameters.subsaturation_evaporation_threshold
     𝒮ˡᶜ = cloud_excess / max(qᵛ⁺ˡ, FT(floors.divisor))
     raw_cloud_growth = ifelse((𝒮ˡᶜ < subsaturated) & (qᶜˡ < tiny_mass),
-                              -qᶜˡ / τ, raw_cloud_growth)
+                              -qᶜˡ * τ⁻¹, raw_cloud_growth)
     raw_rain_growth = ifelse((𝒮ˡ < subsaturated) & (qʳ < tiny_mass),
-                             -qʳ / τ, raw_rain_growth)
+                             -qʳ * τ⁻¹, raw_rain_growth)
     # Match the cloud/rain branches above: do NOT clamp the prognostic
     # before the sign flip. When advection leaves qⁱ or qʷⁱ slightly negative,
     # the override should produce a positive deposition/coating-condensation
@@ -398,15 +399,15 @@ cloud/precipitation fraction framework is handled separately.
     # from vapor and restore the field. The qᵛ/τ caps still bound the magnitude.
     raw_ice_growth = ifelse((𝒮ⁱ < subsaturated) & (qⁱ_total < tiny_mass) &
                             (Fˡ < parameters.liquid_fraction_clipping_threshold),
-                            -qⁱ / τ, raw_ice_growth)
+                            -qⁱ * τ⁻¹, raw_ice_growth)
     # Wet-ice tiny-mass instant evaporation of the liquid coating.
     raw_coating_growth = ifelse((𝒮ⁱ < subsaturated) & (qⁱ_total < tiny_mass) &
                                 (Fˡ >= parameters.liquid_fraction_clipping_threshold),
-                                -qʷⁱ / τ, raw_coating_growth)
+                                -qʷⁱ * τ⁻¹, raw_coating_growth)
 
-    condensation = clamp(raw_cloud_growth, -max(0, qᶜˡ) / τ, max(0, qᵛ) / τ)
-    rain_condensation = min(max(0, raw_rain_growth), max(0, qᵛ) / τ)
-    rain_evaporation = min(max(0, -raw_rain_growth), max(0, qʳ) / τ)
+    condensation = clamp(raw_cloud_growth, -max(0, qᶜˡ) * τ⁻¹, max(0, qᵛ) * τ⁻¹)
+    rain_condensation = min(max(0, raw_rain_growth), max(0, qᵛ) * τ⁻¹)
+    rain_evaporation = min(max(0, -raw_rain_growth), max(0, qʳ) * τ⁻¹)
 
     is_sublimation = raw_ice_growth < 0
     ℂᵈⁱᶠᶠ₁ = p3.process_rates.calibration_factor_deposition
@@ -414,10 +415,10 @@ cloud/precipitation fraction framework is handled separately.
     calibration = ifelse(is_sublimation, ℂᵈⁱᶠᶠ₂, ℂᵈⁱᶠᶠ₁)
     deposition_raw = raw_ice_growth * calibration
     # Sublimation is limited to the dry ice mass per unit time, `qⁱ / τ`.
-    deposition = clamp(deposition_raw, -max(0, qⁱ) / τ, max(0, qᵛ) / τ)
+    deposition = clamp(deposition_raw, -max(0, qⁱ) * τ⁻¹, max(0, qᵛ) * τ⁻¹)
 
-    coating_condensation = min(max(0, raw_coating_growth), max(0, qᵛ) / τ)
-    coating_evaporation = min(max(0, -raw_coating_growth), max(0, qʷⁱ) / τ)
+    coating_condensation = min(max(0, raw_coating_growth), max(0, qᵛ) * τ⁻¹)
+    coating_evaporation = min(max(0, -raw_coating_growth), max(0, qʷⁱ) * τ⁻¹)
 
     return P3CoupledVaporRates{FT}(condensation, rain_evaporation, rain_condensation,
                                    deposition, coating_condensation, coating_evaporation,

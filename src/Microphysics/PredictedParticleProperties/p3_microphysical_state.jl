@@ -414,16 +414,17 @@ end
 
 @inline function AM.grid_microphysical_state(i, j, k, grid, p3::P3, μ, ρ, 𝒰, velocities)
     nᶜˡ = grid_cloud_droplet_number(p3, p3.aerosol, μ, i, j, k, ρ)
+    ρ⁻¹ = 1 / ρ
     @inbounds begin
-        qᶜˡ = μ.ρqᶜˡ[i, j, k] / ρ
-        qʳ  = μ.ρqʳ[i, j, k] / ρ
-        nʳ  = μ.ρnʳ[i, j, k] / ρ
-        qⁱ  = μ.ρqⁱ[i, j, k] / ρ
-        nⁱ  = μ.ρnⁱ[i, j, k] / ρ
-        qʷⁱ = μ.ρqʷⁱ[i, j, k] / ρ
+        qᶜˡ = μ.ρqᶜˡ[i, j, k] * ρ⁻¹
+        qʳ  = μ.ρqʳ[i, j, k] * ρ⁻¹
+        nʳ  = μ.ρnʳ[i, j, k] * ρ⁻¹
+        qⁱ  = μ.ρqⁱ[i, j, k] * ρ⁻¹
+        nⁱ  = μ.ρnⁱ[i, j, k] * ρ⁻¹
+        qʷⁱ = μ.ρqʷⁱ[i, j, k] * ρ⁻¹
     end
     FT = typeof(ρ)
-    rime_state = consistent_rime_state(p3, qⁱ, @inbounds(μ.ρqᶠ[i, j, k]) / ρ, @inbounds(μ.ρbᶠ[i, j, k]) / ρ)
+    rime_state = consistent_rime_state(p3, qⁱ, @inbounds(μ.ρqᶠ[i, j, k]) * ρ⁻¹, @inbounds(μ.ρbᶠ[i, j, k]) * ρ⁻¹)
     qᶠ  = rime_state.qᶠ
     bᶠ  = rime_state.bᶠ
     δqᵛ⁺ˡ = grid_vapor_excess(p3.process_rates, μ, i, j, k, ρ)

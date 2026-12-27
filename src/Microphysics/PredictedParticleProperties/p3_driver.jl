@@ -218,13 +218,14 @@ end
     stage = grid_stage.stage
     active = AM.stage_interval_is_known(stage)
     Δt = ifelse(active, stage.Δt, zero(stage.Δt))
-    qᶜˡ = AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ)) / ρ
-    nᶜˡ = p3_cloud_number_remainder(i, j, k, G, stage, aerosol) / ρ
-    qʳ = AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ)) / ρ
-    qʷⁱ = AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)) / ρ
+    ρ⁻¹ = 1 / ρ
+    qᶜˡ = AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ)) * ρ⁻¹
+    nᶜˡ = p3_cloud_number_remainder(i, j, k, G, stage, aerosol) * ρ⁻¹
+    qʳ = AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ)) * ρ⁻¹
+    qʷⁱ = AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)) * ρ⁻¹
     @inbounds ρqᵛ = stage.current.ρqᵛ[i, j, k]
-    Δqᵛ = (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
-    Gᵛ = AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)) / ρ
+    Δqᵛ = (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) * ρ⁻¹
+    Gᵛ = AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)) * ρ⁻¹
     unbounded = convert(typeof(Δt), Inf)
     return LiquidRelaxationStage(Δt, ifelse(active, qᶜˡ, zero(qᶜˡ)), ifelse(active, nᶜˡ, zero(nᶜˡ)), active,
                                  ifelse(active, Δqᵛ, zero(Δqᵛ)),
