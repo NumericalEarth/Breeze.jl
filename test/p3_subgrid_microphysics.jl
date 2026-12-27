@@ -276,6 +276,15 @@ end
         solution = PPP.end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, d.ξˡ, q₀, FT(w), p3, ρ, transport, nᶜˡ)
         q⁺ = solution.cloud_liquid
         @test q₀ ≤ q⁺ ≤ q₀ + FT(w) * q★(q₀)
+        # A clear stage start (q₀ = 0) can end without cloud or with this one, of 8 × 10⁻⁵ or 9 × 10⁻⁵ kg/kg: q★ jumps at
+        # P3's smallest cloud mass. The solve comes from above and must find the cloud
+        stats.ωᵐ == FT(1e-3) && excess == -2e-4 && qᶜˡ == 1e-5 && w ≥ 0.5 && c̃ == 0 && @test q⁺ > FT(7e-5)
+        # From slightly negative cloud, q★ is that of no cloud up to zero: a target above zero is not left below it
+        q₀⁻ = -FT(5e-8)
+        if q₀⁻ + FT(w) * q★(q₀⁻) > 0
+            q⁻ = PPP.end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, d.ξˡ, q₀⁻, FT(w), p3, ρ, transport, nᶜˡ).cloud_liquid
+            @test q⁻ ≥ 4 * eps(FT) * q₀⁻
+        end
         # The relaxation ends at the cloud whose equilibrium condensate it relaxes toward
         @test abs(q⁺ - q₀ - FT(w) * solution.equilibrium) ≤ 4 * eps(FT) * max(q₀, q⁺, FT(w) * q★(q₀))
         # and that is the equilibrium condensate at q⁺, to round-off, where q★ is continuous (above P3's smallest
