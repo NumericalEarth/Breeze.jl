@@ -374,3 +374,41 @@ end
     @test Array(interior(compute!(Field(Gs)))) ≈ Array(interior(compute!(Field(Gr)))) rtol = 8 * eps(FT)
     @test Array(interior(compute!(Field(Hs)))) ≈ Array(interior(compute!(Field(Hr)))) rtol = 8 * eps(FT)
 end
+
+#####
+##### The transport share that weights the vorticity deviations has no guarded division
+#####
+
+@testset "Transport share of the vorticity deviations [$FT]" for FT in (Float32, Float64)
+    share = Breeze.Advection.transport_share
+    half = FT(1//2)
+
+    # At rest the share is one half, finite, and of the working precision
+    @test share(zero(FT), zero(FT)) === half
+
+    # Away from rest it is the floored ratio, evaluated here in high precision, which is within
+    # δ / 2(s + δ) of u²/s with s = u² + v²; the two shares of a corner sum to one
+    δ = FT(Breeze.Advection.deviation_weight_floor)
+    for (u, v) in ((10, 0), (0, 10), (3, 4), (-7, 2), (1e-3, 2e-3))
+        û², v̂² = FT(u)^2, FT(v)^2
+        s = û² + v̂²
+        reference = (big(û²) + big(δ) / 2) / (big(û²) + big(v̂²) + big(δ))
+        @test share(û², v̂²) isa FT
+        @test abs(share(û², v̂²) - reference) ≤ 4 * eps(FT)
+        @test abs(share(û², v̂²) - û² / s) ≤ δ / (2 * (s + δ)) + 4 * eps(FT)
+        @test abs(share(û², v̂²) + share(v̂², û²) - 1) ≤ 4 * eps(FT)
+    end
+
+    # Smooth through rest: nearby states have nearby shares
+    @test abs(share(FT(1e-10), zero(FT)) - half) < FT(1e-3)
+
+    # The tendency of a resting state with the upwind pairing is finite
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size = (8, 8, 8), halo = (4, 4, 4), extent = (1e3, 1e3, 1e3),
+                           topology = (Periodic, Periodic, Bounded))
+    model = compressible_model(grid, CompressibleWENOVectorInvariant(order = 5))
+    set!(model; ρ = 1, θ = 300)
+    time_step!(model, 0.1)
+    @test all(isfinite, Array(interior(model.momentum.ρu)))
+    @test all(isfinite, Array(interior(model.momentum.ρv)))
+end
