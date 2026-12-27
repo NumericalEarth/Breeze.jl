@@ -7,7 +7,7 @@ using Oceananigans: UpdateStateCallsite, TendencyCallsite, TimeStepCallsite
 using Oceananigans.BoundaryConditions: FieldBoundaryConditions, NormalFlowBoundaryCondition
 using Oceananigans.Models: update_model_field_time_series!
 using Oceananigans.OutputReaders: extract_field_time_series, InMemory
-using Oceananigans.TimeSteppers: Clock
+using Oceananigans.TimeSteppers: Clock, update_state!
 using Test
 
 @testset "AtmosphereModel callbacks [$FT]" for FT in test_float_types()
@@ -37,6 +37,26 @@ using Test
         # UpdateStateCallsite and TendencyCallsite fire from the same per-stage
         # update_state!/compute_tendencies! call, so their counts must match.
         @test fired_update[] == fired_tend[]
+    end
+
+    @testset "`update_state!` returns the tracer densities it was given" begin
+        acoustic_grid = RectilinearGrid(default_arch; size=(4, 4, 4),
+                                        x=(0, 1000), y=(0, 1000), z=(0, 1000),
+                                        topology=(Periodic, Periodic, Bounded))
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+        model = AtmosphereModel(acoustic_grid; dynamics, timestepper=:AcousticRungeKutta3, tracers=:ρc)
+        set!(model; ρ=model.dynamics.reference_state.density, θ=300)
+        set!(model.tracers.ρc, (x, y, z) -> 1 + sin(x + 2y + 3z) / 3)
+
+        # Bit for bit: (ρc / ρ) ρ differs from ρc by round-off in some cells, and that creeps over steps
+        ρc = Array(interior(model.tracers.ρc))
+        update_state!(model)
+        @test Array(interior(model.tracers.ρc)) == ρc
+
+        # A callback sees the specific tracer, and what it changes there is kept
+        double_tracer!(m) = (parent(m.tracers.ρc) .*= 2; nothing)
+        update_state!(model, [Callback(double_tracer!, IterationInterval(1); callsite=UpdateStateCallsite())])
+        @test Array(interior(model.tracers.ρc)) ≈ 2 .* ρc
     end
 
     @testset "TendencyCallsite modifies the tendencies AcousticRungeKutta3 applies" begin
