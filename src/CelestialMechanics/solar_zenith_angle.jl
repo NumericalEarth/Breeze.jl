@@ -85,7 +85,8 @@ The hour angle ``ω`` is zero at solar noon and increases by 15° per hour
 """
 function hour_angle(datetime::AbstractDateTime, longitude)
     # Get UTC hour as a decimal
-    hour_utc = Dates.hour(datetime) + Dates.minute(datetime) / 60 + Dates.second(datetime) / 3600
+    hour_utc = Dates.hour(datetime) + Dates.minute(datetime) / 60 +
+               Dates.second(datetime) / 3600 + Dates.millisecond(datetime) / 3_600_000
 
     # Day of year for equation of time
     doy = day_of_year(datetime)

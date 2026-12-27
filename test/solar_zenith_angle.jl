@@ -21,6 +21,7 @@ Dates.days(dt::WrappedDateTime) = Dates.days(_as_datetime(dt))
 Dates.hour(dt::WrappedDateTime) = Dates.hour(_as_datetime(dt))
 Dates.minute(dt::WrappedDateTime) = Dates.minute(_as_datetime(dt))
 Dates.second(dt::WrappedDateTime) = Dates.second(_as_datetime(dt))
+Dates.millisecond(dt::WrappedDateTime) = Dates.millisecond(_as_datetime(dt))
 
 @testset "Solar zenith angle" begin
 
@@ -39,6 +40,13 @@ Dates.second(dt::WrappedDateTime) = Dates.second(_as_datetime(dt))
         # The hour angle is zero at solar noon, up to the equation of time.
         @test abs(hour_angle(solstice, 0)) < 0.03                            # ≲ 1.7°
         @test abs(equation_of_time(day_of_year(solstice))) < 5               # minutes
+    end
+
+    @testset "Fractional seconds" begin
+        # The hour angle turns by 2π per day, also within a second
+        whole_second = DateTime(2024, 6, 21, 12, 15, 22)
+        Δω = hour_angle(whole_second + Millisecond(182), 0) - hour_angle(whole_second, 0)
+        @test Δω ≈ 2π * 0.182 / 86400 rtol=1e-6
     end
 
     @testset "Poles and horizon" begin
