@@ -208,9 +208,14 @@ bracket is a point. Also returned is the `bracket` the iterations leave.
     # that choose the regula falsi point (`rˡ`, `rᵘ` with the Illinois correction)
     invariants = placement_invariants(d)
     lower = q₀
-    q★ˡ = placed_equilibrium_condensate(d, lower, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
+    # Where neither the distribution nor the stage start holds cloud, the placement at the stage start is that of `d`,
+    # whose correlation is Γ
+    cloud_free = (d.qᶜˡ == 0) & (q₀ <= 0)
+    q★ˡ = cloud_free ? liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ) :
+        placed_equilibrium_condensate(d, lower, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
     upper = q₀ + w * q★ˡ
-    q★ᵘ = placed_equilibrium_condensate(d, upper, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
+    q★ᵘ = upper == lower ? q★ˡ :
+        placed_equilibrium_condensate(d, upper, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
     residualˡ = -w * q★ˡ
     residualᵘ = w * (q★ˡ - q★ᵘ)
     rˡ = residualˡ
