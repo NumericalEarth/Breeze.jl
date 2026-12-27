@@ -686,8 +686,11 @@ end
 
     # The placement of cloud liquid that every process reads, at the cloud's phase relaxation rate;
     # `nothing` unless `processes = AllProcesses()`. It sets the condensation correlation Γ too.
+    # Ice relaxes the vapor from the smallest mass that `p3_vapor_relaxation_coefficients` counts.
+    relaxing_ice = total_ice_mass(qⁱ, qʷⁱ) >= p3.minimum_mass_mixing_ratio
     distribution = subgrid_process_distribution(p3.condensation, subgrid_statistics, qᵛ, qᵛ⁺ˡ,
-                                                ℳ_adjusted.qᶜˡ, q, T, constants, p3, ρ, transport, cloud, qᵛ⁺ⁱ, ℳ_adjusted.qⁱ)
+                                                ℳ_adjusted.qᶜˡ, q, T, constants, p3, ρ, transport, cloud, qᵛ⁺ⁱ, qⁱ,
+                                                relaxing_ice)
     Γ = placed_condensation_correlation(distribution, Γ)
 
     # Melting and freezing read the same exchange at the surface of the ice

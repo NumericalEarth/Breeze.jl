@@ -64,7 +64,8 @@ end
 @inline subgrid_process_distribution(::CloudCondensationOnly, args...) = nothing
 
 @inline function subgrid_process_distribution(processes::AllProcesses, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ, q, T, constants,
-                                              p3, ρ, transport, cloud, qᵛ⁺ⁱ = qᵛ⁺ˡ, qⁱ = zero(qᵛ))
+                                              p3, ρ, transport, cloud, qᵛ⁺ⁱ = qᵛ⁺ˡ, qⁱ = zero(qᵛ),
+                                              relaxing_ice = qⁱ > 0)
     FT = typeof(qᵛ)
     ξˡ = p3_liquid_psychrometric_correction(qᵛ⁺ˡ, q, T, constants)
     ωˡ = p3_cloud_phase_relaxation_rate(p3, ξˡ, qᶜˡ, ρ, transport, cloud)
@@ -79,6 +80,10 @@ end
     s̄ⁱ = qᵛ - qᵛ⁺ⁱ + ξⁱˡ * q̄ᶜˡ
     mⁱ, βⁱ, σʳ = ice_excess_mixture(statistics, d, s̄ⁱ)
     dⁱ = merge(d, (; mⁱ, βⁱ, σʳ, ξⁱˡ))
+    # The excess over ice of the two parts, read by the placement of the ice and by its growth: without ice
+    # that relaxes the vapor neither reaches a rate, and the error functions are skipped
+    positive_ice_excess, negative_ice_excess = relaxing_ice ? ice_excess_part_sums(dⁱ) : (zero(FT), zero(FT))
+    dⁱ = merge(dⁱ, (; positive_ice_excess, negative_ice_excess))
     γⁱ = ice_placement_contrast(statistics, dⁱ, max(0, qⁱ))
     ν = liquid_departure_scale(statistics, dⁱ, saturated_liquid_square)
     # Activation reads the part of the cell above its threshold twice, for the explicit and the implicit rates
@@ -112,8 +117,7 @@ end
 @inline function ice_placement_contrast(::Val{true}, statistics, d, qⁱ)
     FT = typeof(qⁱ)
     C = convert(FT, statistics.ice_covariance)
-    S⁺, S⁻ = ice_excess_part_sums(d)
-    contrast = d.f⁻ * S⁺ - d.f⁺ * S⁻
+    contrast = d.f⁻ * d.positive_ice_excess - d.f⁺ * d.negative_ice_excess
     γ = bounded_ratio(C, ifelse(contrast > 0, qⁱ * contrast, zero(FT)), max(d.f⁺, d.f⁻))
     return ifelse(contrast > 0, γ, zero(FT))
 end
@@ -595,18 +599,9 @@ end
     return first(gaussian_interval_moments(m, σ, lower, upper, bounded))
 end
 
-@inline function ice_exchange_parts(d)
-    FT = typeof(d.qᶜˡ)
-    q̄ = d.qᶜˡ
-    ψ = d.subsaturated_share
+# The moments of the subsaturated part that the exchange of its ice with the vapor reads: its fraction, and its vapor
+# excess over liquid and over ice
+@inline function subsaturated_ice_exchange(d)
     qᶜˡ⁻ = d.subsaturated_liquid  # the cloud liquid of the subsaturated part, q⊖
-    sⁱ⁺, sⁱ⁻ = ice_excess_part_sums(d)
-    s⁺ = d.positive_excess
-    saturated_rate = safe_ratio(positive_power(d.χ, convert(FT, 2//3)) *
-                                positive_power(safe_ratio(d.χ, s⁺, zero(FT)), convert(FT, 1//3)) *
-                                mixture_partial_moment(d, convert(FT, 1//3), zero(FT)),
-                                positive_power(d.f⁺, convert(FT, 2//3)), zero(FT))
-    saturated = (; P = d.f⁺, Pδ = (1 - d.λ) * s⁺, Pδⁱ = sⁱ⁺ - d.ξⁱˡ * d.χ * q̄, Pr = saturated_rate)
-    subsaturated = (; P = d.f⁻, Pδ = d.negative_excess - d.ξˡ * d.f⁻ * qᶜˡ⁻, Pδⁱ = sⁱ⁻ - d.ξⁱˡ * d.f⁻ * qᶜˡ⁻, Pr = d.f⁻ * ψ)
-    return saturated, subsaturated
+    return (; P = d.f⁻, Pδ = d.negative_excess - d.ξˡ * d.f⁻ * qᶜˡ⁻, Pδⁱ = d.negative_ice_excess - d.ξⁱˡ * d.f⁻ * qᶜˡ⁻)
 end

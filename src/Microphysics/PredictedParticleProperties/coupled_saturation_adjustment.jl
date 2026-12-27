@@ -435,7 +435,7 @@ end
 # δⁱ = bᵢ + (βⁱᵢ - ξⁱˡ λ / ξˡ) s and r(s) = (χ / f⁺)^{2/3} (χ s / ⟨s⁺⟩)^{1/3} (ε ∝ Nᶜˡ^{2/3} qᶜˡ^{1/3} at a fixed droplet
 # shape): G is integrated over s with the Gauss-Legendre rule of the placement. G is linear in δⁱ at given ε, so the
 # residual of the excess over ice, independent of s, averages out exactly. In the subsaturated part the cloud liquid
-# is uniform, r = ψ, so G is evaluated at the part's moments (`ice_exchange_parts`), weighted by its fraction. With
+# is uniform, r = ψ, so G is evaluated at the part's moments (`subsaturated_ice_exchange`), weighted by its fraction. With
 # the same relaxation everywhere (no cloud liquid) the sum is the grid-mean rate; it differs where the cloud liquid
 # of the saturated part takes the vapor excess there faster than the ice does, while the ice of the subsaturated
 # part takes its own excess alone. The ice of each part relaxes at its own εⁱ±, εⁱ times its relative ice
@@ -491,7 +491,7 @@ end
     end
 
     # The subsaturated part, at its moments
-    _, part = ice_exchange_parts(d)
+    part = subsaturated_ice_exchange(d)
     ε⁻ = uniform_relaxation + εⁱ⁻ * c + εᶜˡ * d.subsaturated_share
     subsaturated = local_ice_growth(εⁱ⁻, c, ξⁱ, ε⁻, τ, part.P * external_driver, part.Pδ, part.Pδⁱ - part.Pδ)
 
