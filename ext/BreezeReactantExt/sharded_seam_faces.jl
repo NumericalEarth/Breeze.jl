@@ -32,8 +32,11 @@ function seam_velocity(mask, momentum, density, dim)
     ρ = parent(density)
     M = size(ρ, dim)
     along(range) = ntuple(d -> d == dim ? range : Colon(), 3)
-    previous = cat(ρ[along(1:1)...], ρ[along(1:M-1)...]; dims = dim)
     FT = eltype(density)
+    # The first face is never at the seam. A constant there, not a copy of the first layer: the reverse of that copy
+    # sums two layers along a split dimension, which XLA turns into an all-reduce.
+    low = [Int(d == dim) for d in 1:3]
+    previous = Ops.pad(ρ[along(1:M-1)...], Ops.constant(one(FT)); low, high = [0, 0, 0])
     face_density = ifelse.(mask, FT(0.5) .* (previous .+ ρ), one(FT))
     return ifelse.(mask, momentum, zero(FT)) ./ face_density
 end
