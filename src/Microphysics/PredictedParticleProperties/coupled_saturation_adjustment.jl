@@ -130,7 +130,7 @@ end
     # alignment rate is applied.
     𝒰ᵃ = with_moisture(𝒰, adjusted_moisture)
     adjusted_temperature = temperature(𝒰ᵃ, constants)
-    adjusted_density = density(𝒰ᵃ, constants)
+    adjusted_density = density(𝒰ᵃ, constants, adjusted_temperature)
     adjusted_pressure = adjusted_density * mixture_gas_constant(adjusted_moisture, constants) * adjusted_temperature
     adjusted_saturation = saturation_specific_humidity(
         adjusted_temperature, adjusted_density, constants, PlanarLiquidSurface())
@@ -533,7 +533,7 @@ Return the phase relaxation rates `(; ωˡ, ωⁱ, ωᶜ, ωʷⁱ, ωᵈⁱ)` [s
 """
 @inline function p3_phase_relaxation_rates(p3, ρ, ℳ, 𝒰, constants)
     T = temperature(𝒰, constants)
-    ρᵗʰ = density(𝒰, constants)
+    ρᵗʰ = density(𝒰, constants, T)
     q = 𝒰.moisture_mass_fractions
     P = air_pressure(𝒰, constants)
     qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())

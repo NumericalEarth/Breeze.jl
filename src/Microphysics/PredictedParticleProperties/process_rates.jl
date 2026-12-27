@@ -53,7 +53,7 @@ end
     q = MoistureMassFractions(qᵛ, qˡ, qⁱ)
     𝒰₁ = with_moisture(𝒰, q)
     T = temperature(𝒰₁, constants)
-    ρᵗʰ = density(𝒰₁, constants)
+    ρᵗʰ = density(𝒰₁, constants, T)
     qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
     return qᵛ - qᵛ⁺ˡ
 end
@@ -272,7 +272,8 @@ end
 
 @inline function p3_phase1_rates(p3, ρ, ℳ, constants, state::P3DerivedState,
                                  temperature_tendency, pressure_tendency, Γ = nothing,
-                                 distribution = nothing)
+                                 distribution = nothing,
+                                 exchange = ice_surface_exchange(p3, state.ρᵗʰ, constants))
     FT = typeof(ρ)
 
     # Unpack derived state (field access on concrete struct — GPU-safe)
@@ -338,7 +339,8 @@ end
     coating_evaporation = ifelse(wet_ice_exchange_active,
                                  vapor_rates.coating_evaporation, zero(FT))
 
-    melt_rates = ice_melting_rates(p3, ℳ.qⁱ, nⁱ, T, qᵛ, ρ, state.ρᵗʰ, constants, transport, state.lookups)
+    melt_rates = ice_melting_rates(p3, ℳ.qⁱ, nⁱ, T, qᵛ, ρ, state.ρᵗʰ, constants, transport, state.lookups,
+                                   exchange)
     partial_melting = melt_rates.partial_melting
     complete_melting = melt_rates.complete_melting
     complete_melting = ifelse(tracks_liquid_on_ice(p3.process_rates),
@@ -357,7 +359,8 @@ end
 end
 
 @inline function p3_phase2_rates(p3, ρ, ℳ, constants, state::P3DerivedState,
-                                 phase1::P3Phase1Rates, distribution = nothing)
+                                 phase1::P3Phase1Rates, distribution = nothing,
+                                 exchange = ice_surface_exchange(p3, state.ρᵗʰ, constants))
     FT = typeof(ρ)
     parameters = p3.process_rates
     T₀ = parameters.freezing_temperature
@@ -416,7 +419,7 @@ end
                        parameters.wet_growth_hydrometeor_threshold
     # Wet growth and refreezing share one surface heat balance.
     raw_wet_growth_capacity, raw_freezing_capacity = freezing_capacities(p3, nⁱ, T, qᵛ, ρ, state.ρᵗʰ, constants,
-                                                                         transport, lookups)
+                                                                         transport, lookups, exchange)
     wet_growth_capacity = ifelse(has_hydrometeors, raw_wet_growth_capacity, zero(FT))
 
     total_collection = cloud_riming + rain_riming
@@ -639,7 +642,7 @@ end
 
     # Saturation uses the thermodynamic state density; the total density ρ weights the
     # tendencies (ρᵣ on the anelastic core). The alignment below updates ρᵗʰ and P.
-    ρᵗʰ = density(𝒰, constants)
+    ρᵗʰ = density(𝒰, constants, T)
     qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
 
     vapor_excess_adjustment = prognostic_vapor_excess_adjustment(
@@ -687,9 +690,11 @@ end
                                                 ℳ_adjusted.qᶜˡ, q, T, constants, p3, ρ, transport, cloud, qᵛ⁺ⁱ, ℳ_adjusted.qⁱ)
     Γ = placed_condensation_correlation(distribution, Γ)
 
+    # Melting and freezing read the same exchange at the surface of the ice
+    exchange = ice_surface_exchange(p3, ρᵗʰ, constants)
     phase1 = p3_phase1_rates(p3, ρ, ℳ_adjusted, constants, state,
-                             temperature_tendency, pressure_tendency, Γ, distribution)
-    phase2 = p3_phase2_rates(p3, ρ, ℳ_adjusted, constants, state, phase1, distribution)
+                             temperature_tendency, pressure_tendency, Γ, distribution, exchange)
+    phase2 = p3_phase2_rates(p3, ρ, ℳ_adjusted, constants, state, phase1, distribution, exchange)
 
     # === EXTRACT RATES INTO LOCAL VARIABLES FOR SINK LIMITING ===
     # Phase 1

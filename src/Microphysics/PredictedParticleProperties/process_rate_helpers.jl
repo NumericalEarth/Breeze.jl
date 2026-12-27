@@ -602,3 +602,8 @@ end
     Rᵛ = typeof(ρ)(vapor_gas_constant(constants))
     return saturation_vapor_pressure_at_freezing(constants, T₀) / (Rᵛ * T₀ * ρ)
 end
+
+# What the heat balance of melting and that of freezing share: the saturation vapor mass fraction `qᵛ⁺₀` at the
+# freezing point, over the surface of the ice
+@inline ice_surface_exchange(p3, ρᵗʰ, constants) =
+    (; qᵛ⁺₀ = freezing_point_saturation_mass_fraction(constants, p3.process_rates.freezing_temperature, ρᵗʰ))

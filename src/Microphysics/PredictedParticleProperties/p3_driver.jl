@@ -185,7 +185,7 @@ end
 
     𝒰ᵃ = with_moisture(𝒰, MoistureMassFractions(qᵛ, qˡ, q.ice))
     T = temperature(𝒰ᵃ, constants)
-    qᵛ⁺ˡ = saturation_specific_humidity(T, density(𝒰ᵃ, constants), constants, PlanarLiquidSurface())
+    qᵛ⁺ˡ = saturation_specific_humidity(T, density(𝒰ᵃ, constants, T), constants, PlanarLiquidSurface())
     initial = qᵛ - qᵛ⁺ˡ
     forcing = external_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T,
                                             air_pressure(𝒰ᵃ, constants), inputs.temperature_tendency,

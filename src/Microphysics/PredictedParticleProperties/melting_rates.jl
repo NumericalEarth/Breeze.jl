@@ -81,7 +81,8 @@ end
 # The total density `ρ` weights the vapor-diffusion heat flux; the freezing-point saturation
 # fraction is evaluated at the thermodynamic state density `ρᵗʰ`.
 @inline function ice_melting_at_bracket(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
-                                        ρ_correction, prep)
+                                        ρ_correction, prep,
+                                        exchange = ice_surface_exchange(p3, ρᵗʰ, constants))
     FT = typeof(qⁱ)
     parameters = p3.process_rates
 
@@ -102,8 +103,6 @@ end
     Dᵛ = transport.Dᵛ       # Diffusivity of water vapor [m²/s]
     ν  = transport.ν        # Kinematic viscosity [m²/s]
 
-    q_sat0 = freezing_point_saturation_mass_fraction(constants, T₀, ρᵗʰ)
-
     # Use the dry-ice PSD ventilation tables (small + large) for melting. The total
     # Ventilation/VentilationEnhanced tables use the wet-ice PSD and are not
     # appropriate for melting (they are not flagged as melting integrals during
@@ -121,9 +120,9 @@ end
     # Sensible heat: Kᵃ × (T - T₀)
     𝒬ᵀ = Kᵃ * ΔT
 
-    # Latent heat: ℒˡ × Dᵛ × ρ × (qᵛ - q_sat0)
+    # Latent heat: ℒˡ × Dᵛ × ρ × (qᵛ - qᵛ⁺₀)
     # When subsaturated, this is negative and opposes melting
-    𝒬ᵛ = ℒˡ * Dᵛ * ρ * (qᵛ - q_sat0)
+    𝒬ᵛ = ℒˡ * Dᵛ * ρ * (qᵛ - exchange.qᵛ⁺₀)
 
     # Total heat flux
     𝒬ᵗ = 𝒬ᵀ + 𝒬ᵛ
@@ -192,10 +191,11 @@ end
 
 # Shared-lookup variant used by `p3_phase1_rates`.
 @inline function ice_melting_rates(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
-                                   lookups::P3IceLookups)
+                                   lookups::P3IceLookups,
+                                   exchange = ice_surface_exchange(p3, ρᵗʰ, constants))
     total_melt, small, large =
         ice_melting_at_bracket(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
-                               lookups.ρ_correction, lookups.prep)
+                               lookups.ρ_correction, lookups.prep, exchange)
     return partition_melting(total_melt, small, large)
 end
 
