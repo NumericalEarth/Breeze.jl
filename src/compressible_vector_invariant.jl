@@ -707,8 +707,18 @@ end
 @inline ρ_ℑx_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, ρ, v) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_qᶜᶠᶜ, v)
 @inline ρ_ℑy_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, ρ, u) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * Pyᵃᶠᵃ(i, j, k, grid, scheme, Δy_qᶠᶜᶜ, u)
 
-@inline Δx_v_ζᶜᶠᶜ(i, j, k, grid, scheme, u, v) = Δx_qᶜᶠᶜ(i, j, k, grid, v) * reconstructed_vorticityᶜᶠᶜ(i, j, k, grid, scheme, u, v)
-@inline Δy_u_ζᶠᶜᶜ(i, j, k, grid, scheme, u, v) = Δy_qᶠᶜᶜ(i, j, k, grid, u) * reconstructed_vorticityᶠᶜᶜ(i, j, k, grid, scheme, u, v)
+# The reconstructed vorticity is read at the nearest interior point beyond a wall (see `interior_cell`)
+@inline function Δx_v_ζᶜᶠᶜ(i, j, k, grid, scheme, u, v)
+    i′ = interior_cell(i, size(grid, 1), topology(grid, 1))
+    j′ = interior_face(j, size(grid, 2), topology(grid, 2))
+    return Δx_qᶜᶠᶜ(i, j, k, grid, v) * reconstructed_vorticityᶜᶠᶜ(i′, j′, k, grid, scheme, u, v)
+end
+
+@inline function Δy_u_ζᶠᶜᶜ(i, j, k, grid, scheme, u, v)
+    i′ = interior_face(i, size(grid, 1), topology(grid, 1))
+    j′ = interior_cell(j, size(grid, 2), topology(grid, 2))
+    return Δy_qᶠᶜᶜ(i, j, k, grid, u) * reconstructed_vorticityᶠᶜᶜ(i′, j′, k, grid, scheme, u, v)
+end
 
 @inline ρ_ℑx_Δx_v_ζᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_v_ζᶜᶠᶜ, scheme, u, v)
 @inline ρ_ℑy_Δy_u_ζᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * Pyᵃᶠᵃ(i, j, k, grid, scheme, Δy_u_ζᶠᶜᶜ, scheme, u, v)
