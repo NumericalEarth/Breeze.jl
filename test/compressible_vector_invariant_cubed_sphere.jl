@@ -342,3 +342,20 @@ end
         end
     end
 end
+
+# The stored vorticity needs no momentum: a velocity-form scheme takes the full vorticity from the same fields
+@testset "Full corner vorticity from the velocities" begin
+    N = 8
+    grid, ρ, u, v = cubed_sphere_state(N)
+    ζ = A.corner_vorticity_fields(grid)
+    A.update_corner_vorticity!(ζ, grid, u, v)
+
+    for region in 1:6
+        panel = getregion(grid, region)
+        up, vp, ζp = getregion(u, region), getregion(v, region), getregion(ζ.ζ, region)
+        inline = [ζ₃ᶠᶠᶜ(i, j, 1, panel, up, vp) for i in 1:N+1, j in 1:N+1]
+        stored = [ζp[i, j, 1] for i in 1:N+1, j in 1:N+1]
+        @test maximum(abs, inline .- stored) ≤ 1e-12 * maximum(abs, inline)
+    end
+end
+

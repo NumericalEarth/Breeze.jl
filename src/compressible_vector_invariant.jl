@@ -86,6 +86,8 @@ using DocStringExtensions: TYPEDEF, TYPEDSIGNATURES
 using ..AtmosphereModels: continuity_density
 using ..TerrainFollowingDiscretization: TerrainFollowingGrid
 
+include("corner_vorticity.jl")
+
 #####
 ##### Vertical formulations
 #####
@@ -257,19 +259,6 @@ Marks a [`CompressibleVectorInvariant`](@ref) built with `store_vorticity = fals
 vorticity fields and every kernel recomputes the corner vorticity from the velocities.
 """
 struct InlineVorticity end
-
-# A stored corner field standing for the function of (u, v) that the reconstructions act on. `P` names that
-# function and `S` is -1 where it is the negative of the stored field.
-struct StoredCornerVorticity{P, S, A} <: Function
-    data :: A
-end
-
-StoredCornerVorticity{P, S}(data::A) where {P, S, A} = StoredCornerVorticity{P, S, A}(data)
-
-@inline (ψ::StoredCornerVorticity{P, 1})(i, j, k, grid, args...) where P = @inbounds ψ.data[i, j, k]
-@inline (ψ::StoredCornerVorticity{P, -1})(i, j, k, grid, args...) where P = @inbounds -ψ.data[i, j, k]
-
-Adapt.adapt_structure(to, ψ::StoredCornerVorticity{P, S}) where {P, S} = StoredCornerVorticity{P, S}(Adapt.adapt(to, ψ.data))
 
 # How far beyond its own stencil a reconstructed vorticity is read by the pairing: the upwind pairing
 # averages the partners' deviations with two-point interpolations (one point), the corner and averaged
@@ -1325,12 +1314,12 @@ const HCG = AbstractHorizontallyCurvilinearGrid
 
 AtmosphereModels.validate_momentum_advection(scheme::CVI, grid) = scheme
 
-# The corner vorticity: its two parts, and the full one where that is what is reconstructed
+# The scheme's stored corner vorticity (see corner_vorticity.jl): the two parts the core reads, and the full
+# vorticity where that is what is reconstructed
 function new_vorticity_fields(scheme, grid)
     scheme.vorticity_fields isa InlineVorticity && return scheme.vorticity_fields
-    parts = (ζᵛ = Field{Face, Face, Center}(grid), ζᵘ = Field{Face, Face, Center}(grid))
-    scheme isa UpwindPairedVorticity && !(scheme isa SelfPartVorticity) && return merge(parts, (; ζ = Field{Face, Face, Center}(grid)))
-    return parts
+    full = scheme isa UpwindPairedVorticity && !(scheme isa SelfPartVorticity)
+    return corner_vorticity_fields(grid; parts = true, full)
 end
 
 AtmosphereModels.validate_momentum_advection(scheme::CenteredVorticity, grid) =
@@ -1352,58 +1341,8 @@ regional_fields(fields, i) = fields
 Utils.getregion(s::CVI, i) = with_stored_fields(s, regional_fields(s.vorticity_deviations, i), regional_fields(s.vorticity_fields, i))
 Utils._getregion(s::CVI, i) = Utils.getregion(s, i)
 
-#####
-##### Stored corner vorticity
-#####
-##### It is computed from each panel's own velocities and their filled halos, over every corner the kernels
-##### read, halo corners included: the values are those the kernels would recompute, and storing it needs no
-##### halo exchange of its own.
-#####
-
-# The corners a reconstruction and its partners reach: from the second halo point below to the last one above
-@inline corner_range(::Type{Flat}, N, H) = 1:N
-@inline corner_range(topology, N, H) = 2-H:N+H
-
-@kernel function _compute_corner_vorticity!(ζ, grid, u, v)
-    i, j, k = @index(Global, NTuple)
-    @inbounds ζ.ζᵛ[i, j, k] = ζᵛᶠᶠᶜ(i, j, k, grid, u, v)
-    @inbounds ζ.ζᵘ[i, j, k] = ζᵘᶠᶠᶜ(i, j, k, grid, u, v)
-    store_full_vorticity!(i, j, k, grid, ζ, u, v)
-end
-
-@inline store_full_vorticity!(i, j, k, grid, ::NamedTuple{(:ζᵛ, :ζᵘ)}, u, v) = nothing
-@inline store_full_vorticity!(i, j, k, grid, ζ, u, v) = @inbounds ζ.ζ[i, j, k] = ζ₃ᶠᶠᶜ(i, j, k, grid, u, v)
-
-compute_corner_vorticity!(scheme, grid, u, v) = nothing
-
-function compute_corner_vorticity!(scheme::StoredVorticityCVI, grid, u, v)
-    Nx, Ny, Nz = size(grid)
-    Hx, Hy, _ = halo_size(grid)
-    TX, TY, _ = topology(grid)
-    parameters = KernelParameters(corner_range(TX, Nx, Hx), corner_range(TY, Ny, Hy), 1:Nz)
-    launch!(grid.architecture, grid, parameters, _compute_corner_vorticity!, scheme.vorticity_fields, grid, u, v)
-    return nothing
-end
-
-# At the four cube vertices of a panel the core takes the full circulation in ∂x v and nothing in ∂y u. The
-# reconstructions read the split parts there, so this runs after them, on those four corners only.
-@kernel function _set_vertex_vorticity!(ζ, grid, u, v)
-    a, b, k = @index(Global, NTuple)
-    i = 1 + (a - 1) * grid.Nx
-    j = 1 + (b - 1) * grid.Ny
-    @inbounds ζ.ζᵛ[i, j, k] = ζ₃ᶠᶠᶜ(i, j, k, grid, u, v)
-    @inbounds ζ.ζᵘ[i, j, k] = zero(grid)
-end
-
-set_vertex_vorticity!(scheme, grid, u, v) = nothing
-
-set_vertex_vorticity!(scheme::StoredVorticityCVI, grid::ConformalCubedSpherePanelGridOfSomeKind, u, v) =
-    launch!(grid.architecture, grid, KernelParameters(1:2, 1:2, 1:size(grid, 3)), _set_vertex_vorticity!,
-            scheme.vorticity_fields, grid, u, v)
-
 function AtmosphereModels.update_advection_auxiliaries!(scheme::CenteredVorticity, grid, velocities, momentum)
-    @apply_regionally compute_corner_vorticity!(scheme, grid, velocities.u, velocities.v)
-    @apply_regionally set_vertex_vorticity!(scheme, grid, velocities.u, velocities.v)
+    update_corner_vorticity!(scheme.vorticity_fields, grid, velocities.u, velocities.v)
     return nothing
 end
 
@@ -1423,13 +1362,13 @@ function AtmosphereModels.update_advection_auxiliaries!(scheme::UpwindPairedVort
 end
 
 function launch_vorticity_deviations!(deviations, grid, scheme, u, v, ρu, ρv)
-    compute_corner_vorticity!(scheme, grid, u, v)
+    compute_corner_vorticity!(scheme.vorticity_fields, grid, u, v)
     Nx, Ny, Nz = size(grid)
     # One point past the interior each way: the deviations of the neighboring velocity points of a pair
     parameters = KernelParameters(0:Nx+1, 0:Ny+1, 1:Nz)
     launch!(grid.architecture, grid, parameters, _store_vorticity_deviations!,
             deviations, grid, scheme, u, v, (; ρu, ρv))
-    set_vertex_vorticity!(scheme, grid, u, v)
+    set_vertex_vorticity!(scheme.vorticity_fields, grid, u, v)
     return nothing
 end
 
