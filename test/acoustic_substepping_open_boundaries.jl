@@ -16,6 +16,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze: AcousticSubstepper
+using Breeze.TimeSteppers: rescale_boundary_scalars!, scalar_prognostic_names
 using Breeze.CompressibleEquations: SplitExplicitTimeDiscretization,
                                     explicit_horizontal_step!, enforce_wall_impenetrability!,
                                     _build_predictors!, prepare_acoustic_cache!,
@@ -203,6 +204,43 @@ for arch in arches
             @test all(==(FT(3)), Array(interior(model.momentum.ρu))[end, :, :])
             @test all(==(FT(4)), Array(interior(model.momentum.ρv))[:, 1, :])
             @test all(==(FT(5)), Array(interior(model.momentum.ρv))[:, end, :])
+        finally
+            Oceananigans.defaults.FloatType = old_FT
+        end
+    end
+
+    # The wall adds dry mass without a face flux. In a uniform mixture, the post-loop
+    # transport in MIS must leave vapor and a passive tracer uniform even at corners.
+    @testset "Open walls preserve scalar mixing ratios [$arch, $FT]" for FT in as_test_float_types(arch)
+        old_FT = Oceananigans.defaults.FloatType
+        Oceananigans.defaults.FloatType = FT
+        try
+            grid = RectilinearGrid(arch, FT; size=(8, 6, 4), halo=(5, 5, 5),
+                                   x=(0, 4000), y=(0, 3000), z=(0, 200),
+                                   topology=(Bounded, Bounded, Bounded))
+            flow = NormalFlowBoundaryCondition(FT(0))
+            dense = ValueBoundaryCondition(FT(1.01))
+            light = ValueBoundaryCondition(FT(0.96))
+            boundary_conditions = (ρu = FieldBoundaryConditions(west=flow, east=flow),
+                                   ρv = FieldBoundaryConditions(south=flow, north=flow),
+                                   ρᵈ = FieldBoundaryConditions(west=dense, east=light, south=light, north=dense))
+            dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=12))
+            model = AtmosphereModel(grid; dynamics, boundary_conditions, tracers=(:c,),
+                                    timestepper=:MultirateInfinitesimalStep)
+            set!(model; θ=300, ρ=FT(1), qᵗ=FT(0.01), c=FT(-2))
+            dry = interior(model.dynamics.dry_density)
+            vapor = interior(model.moisture_density)
+            tracer = interior(model.tracers.c)
+            rᵛ = vapor ./ dry
+            rᶜ = tracer ./ dry
+
+            for _ in 1:2
+                time_step!(model, FT(0.1))
+                @test minimum(dry) < FT(0.97)
+                @test maximum(dry) > FT(1)
+                @test maximum(abs, (vapor ./ dry) ./ rᵛ .- 1) < 50eps(FT)
+                @test maximum(abs, (tracer ./ dry) ./ rᶜ .- 1) < 50eps(FT)
+            end
         finally
             Oceananigans.defaults.FloatType = old_FT
         end
@@ -576,6 +614,7 @@ for arch in arches
 
         model = AtmosphereModel(grid; advection=WENO(), dynamics,
                                 boundary_conditions)
+        @test isnothing(model.timestepper.substepper.boundary_density_increments)
         set!(model; θ=300, u=0, qᵗ=0, ρ=ρ_ref0)
         run!(Simulation(model; Δt=1, stop_iteration=3, verbose=false))
 
@@ -663,4 +702,36 @@ for arch in arches
         end
     end
 
+end
+
+# Prescribe the accumulated mass changes directly to isolate the scalar update from
+# P3 sources and sinks. Two open sides meet at one corner and the other two are closed.
+@testset "Open walls carry all P3 moments" begin
+    FT = Oceananigans.defaults.FloatType
+    grid = RectilinearGrid(default_arch, FT; size=(8, 6, 4), halo=(5, 5, 5),
+                           x=(0, 4000), y=(0, 3000), z=(0, 200),
+                           topology=(Bounded, Bounded, Bounded))
+    flow = NormalFlowBoundaryCondition(FT(0))
+    boundary_conditions = (ρu = FieldBoundaryConditions(west=flow),
+                           ρv = FieldBoundaryConditions(north=flow))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization())
+    microphysics = PredictedParticlePropertiesMicrophysics(FT)
+    model = AtmosphereModel(grid; dynamics, boundary_conditions, microphysics)
+    δρ = model.timestepper.substepper.boundary_density_increments
+    interior(δρ.west) .= FT(1//4)
+    interior(δρ.north) .= FT(-1//8)
+    dry = ones(FT, size(grid))
+    dry[1, :, :] .+= FT(1//4)
+    dry[:, end, :] .-= FT(1//8)
+    set!(model.dynamics.dry_density, dry)
+
+    prognostic = prognostic_fields(model)
+    moments = (:ρqᶜˡ, :ρqʳ, :ρnʳ, :ρqⁱ, :ρnⁱ, :ρqᶠ, :ρbᶠ, :ρqʷⁱ)
+    for (n, name) in enumerate(moments)
+        interior(prognostic[name]) .= FT(n)
+    end
+    rescale_boundary_scalars!(δρ, model, prognostic, scalar_prognostic_names(model))
+    for (n, name) in enumerate(moments)
+        @test Array(interior(prognostic[name])) == n .* dry
+    end
 end
