@@ -250,6 +250,15 @@ using RRTMGP
             scaling = solver.deep_atmosphere_inverse_scaling
             lookups = ext.longwave_lookups(solver.lookups, solver.radiation_method)
             @test ext.can_share_optics(as, lws, sws, lookups)
+
+            # One sunlit column needs the full shortwave solve. A missing solar
+            # angle must not silently replace the radiation fields with zeros.
+            for μ in (FT(0.6), FT(NaN))
+                fill!(sws.bcs.cos_zenith, zero(FT))
+                fill!(view(sws.bcs.cos_zenith, 1:1), μ)
+                @test !ext.dark_batch(as, sws)
+            end
+
             for μ in (FT(0), FT(0.6))
                 fill!(sws.bcs.cos_zenith, μ)
                 @test ext.dark_batch(as, sws) == iszero(μ)

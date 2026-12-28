@@ -650,6 +650,25 @@ const six_substeps_cfl = 0.005
         yfaces = TY === Flat ? (1:1) : TY === Periodic ? (1:Ny) : (1:Ny+1)
         js = TY === Flat ? (1:1) : (1:Ny)
 
+        # A bounded grid needs the far east and north faces too. Poison the cache
+        # so a missed write cannot pass just because the boundary gradient is zero.
+        if default_arch isa CPU
+            P = model.timestepper.substepper.perturbation_pressure_gradient
+            for stored in (P.predictor, P.old), field in stored
+                fill!(parent(field), NaN)
+            end
+            states = (; density_potential_temperature_predictor = ρθ′,
+                        density_potential_temperature_perturbation = δ,
+                        linearization_pressure_coefficient = Cᴸ)
+            store_perturbation_pressure_gradients!(P, states, model)
+            for (stored, state) in ((P.predictor, ρθ′), (P.old, δ))
+                @test all(stored.x[i, j, k] == dry_mass_weightedᶠᶜᶜ(i, j, k, grid, d, ∇ˣp′, state, Cᴸ)
+                          for k in 1:Nz, j in js, i in xfaces)
+                @test all(stored.y[i, j, k] == dry_mass_weightedᶜᶠᶜ(i, j, k, grid, d, ∇ʸp′, state, Cᴸ)
+                          for k in 1:Nz, j in yfaces, i in 1:Nx)
+            end
+        end
+
         # The old slope-inside correction, written with the halo-reading operators.
         slope_x_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_x_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
         slope_y_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_y_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
