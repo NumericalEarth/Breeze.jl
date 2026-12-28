@@ -400,21 +400,25 @@ cache_advecting_state!(model) =
 
 cache_advecting_state!(::Nothing, ::Nothing, model) = nothing
 
-# One launch for both copies, sized to the w array; ρ has one fewer z level, so its index
-# is clamped and the top ρ value is redundantly (but harmlessly) rewritten.
-@kernel function _cache_advecting_state!(w_cache, ρ_cache, w, ρ)
+# Copy one parent array, halos included, writing each element once. Reverse mode adds the adjoint
+# of an element once for every work item that writes it, so each array gets a launch of its own
+# size: ρ has one fewer z level than w.
+@kernel function _cache_advecting_array!(cache, array)
     i, j, k = @index(Global, NTuple)
-    @inbounds w_cache[i, j, k] = w[i, j, k]
-    k′ = min(k, size(ρ_cache, 3))
-    @inbounds ρ_cache[i, j, k′] = ρ[i, j, k′]
+    @inbounds cache[i, j, k] = array[i, j, k]
+end
+
+function cache_advecting_array!(grid, cache, field)
+    params = KernelParameters(size(parent(cache)), (0, 0, 0))
+    launch!(architecture(grid), grid, params, _cache_advecting_array!, parent(cache), parent(field))
+    return nothing
 end
 
 function cache_advecting_state!(w_cache, ρ_cache, model)
     w = advecting_vertical_velocity(model.dynamics, model.velocities)
     ρ = continuity_density(model.dynamics)
-    params = KernelParameters(size(parent(w_cache)), (0, 0, 0))
-    launch!(architecture(model.grid), model.grid, params, _cache_advecting_state!,
-            parent(w_cache), parent(ρ_cache), parent(w), parent(ρ))
+    cache_advecting_array!(model.grid, w_cache, w)
+    cache_advecting_array!(model.grid, ρ_cache, ρ)
     return nothing
 end
 
