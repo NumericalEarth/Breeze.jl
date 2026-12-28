@@ -15,15 +15,37 @@ AtmosphereModels.default_dynamics(::MultiRegionGrids, constants) =
 AtmosphereModels.materialize_dynamics(::AnelasticDynamics, ::MultiRegionGrids, boundary_conditions, thermodynamic_constants) =
     throw(ArgumentError("AnelasticDynamics is not supported on a MultiRegionGrid."))
 
+# Placeholder for the anelastic pressure solver, carrying the float type of the solve.
+# Materializing the dynamics replaces it by the solve that suits the grid: the Fourier–tridiagonal
+# solve, which is exact without an immersed boundary, or the conjugate-gradient solve on an
+# ImmersedBoundaryGrid.
+struct DefaultPressureSolver{FT}
+    DefaultPressureSolver(FT::DataType=Float64) = new{FT}()
+end
+
+# `AnelasticDynamics(reference_state; pressure_solver_float_type, pressure_solver)` records the
+# float type in the pressure solver it is given or the placeholder it forms.
+# (The method for `AnelasticConjugateGradientSolver` is with that type.)
+pressure_solver_specification(::Nothing, FT) = DefaultPressureSolver(FT)
+pressure_solver_specification(solver, FT) = solver
+
+Base.summary(::DefaultPressureSolver{FT}) where FT = string("DefaultPressureSolver(", FT, ")")
+
+# Materializing the dynamics replaces a placeholder by the solver it describes; a built solver
+# (for example that of an already-materialized dynamics) is kept as is.
 AtmosphereModels.dynamics_pressure_solver(dynamics::AnelasticDynamics, grid) =
-    anelastic_pressure_solver(dynamics.pressure_solver_float_type, pressure_solver_grid(grid),
-                              dynamics.reference_state.density)
+    materialize_pressure_solver(dynamics.pressure_solver, dynamics.reference_state, grid)
 
-# The solver is exact on a grid without an immersed boundary.
+materialize_pressure_solver(solver, reference_state, grid) = solver
+
+materialize_pressure_solver(::DefaultPressureSolver{FT}, reference_state, grid) where FT =
+    anelastic_pressure_solver(FT, grid, reference_state.density)
+
+materialize_pressure_solver(::DefaultPressureSolver{FT}, reference_state, grid::ImmersedBoundaryGrid) where FT =
+    materialize_pressure_solver(pressure_solver_specification(AnelasticConjugateGradientSolver(), FT), reference_state, grid)
+
+# The Fourier–tridiagonal solve (alone or as a preconditioner) ignores immersed boundaries.
 pressure_solver_grid(grid) = grid
-
-# With an immersed boundary we use an approximate solver on the underlying grid,
-# which produces a divergent velocity field near terrain.
 pressure_solver_grid(grid::ImmersedBoundaryGrid) = grid.underlying_grid
 
 # The grid is already in the solver's float type

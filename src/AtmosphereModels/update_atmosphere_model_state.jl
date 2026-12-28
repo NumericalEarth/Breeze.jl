@@ -633,6 +633,10 @@ function launch_compute_flux_bc_tendencies!(model)
     map((G, u) -> compute_y_bcs!(G, u, args...), tendencies, fields)
     map((G, u) -> compute_tendency_range_z_bcs!(G, u, model, args...), tendencies, fields)
 
+    # Fluxes across the facets of an immersed boundary
+    state = merge(Oceananigans.fields(model), dynamics_thermodynamic_fields(model.dynamics))
+    map((G, u) -> compute_immersed_flux_tendency!(G, u, model.grid, model.clock, state), tendencies, fields)
+
     return nothing
 end
 
@@ -653,6 +657,50 @@ function compute_tendency_range_z_bcs!(Gc, c, model, arch, args...)
     horizontal = KernelParameters(tendency_range(loc[1], TX(), Nx), tendency_range(loc[2], TY(), Ny))
     launch!(arch, grid, horizontal, _compute_z_bcs!, Gc, loc, grid, c, bcs.bottom, bcs.top, Tuple(args))
     return nothing
+end
+
+#####
+##### Immersed boundary fluxes
+#####
+##### Breeze's closure divergences already zero the fluxes through immersed faces, so here we add
+##### only explicit facet fluxes (e.g. a `BulkDrag` on the facets) from an `ImmersedBoundaryCondition`.
+##### TODO: an Oceananigans entry point for the immersed flux tendency alone would let
+##### NonhydrostaticModel and AtmosphereModel share this.
+#####
+
+compute_immersed_flux_tendency!(G, field, grid, clock, model_fields) = nothing
+
+compute_immersed_flux_tendency!(G, field, grid::ImmersedBoundaryGrid, clock, model_fields) =
+    compute_immersed_flux_tendency!(G, field, field.boundary_conditions.immersed, grid, clock, model_fields)
+
+compute_immersed_flux_tendency!(G, field, bc, grid, clock, model_fields) = nothing
+
+function compute_immersed_flux_tendency!(G, field, bc::ImmersedBoundaryCondition, grid, clock, model_fields)
+    loc = instantiated_location(field)
+    launch!(grid.architecture, grid, :xyz, _immersed_flux_tendency!, G, grid, bc, loc, field, clock, model_fields)
+    return nothing
+end
+
+# `immersed_flux_divergence` evaluates the flux on all six facets before keeping those on the
+# immersed boundary, and a bulk facet flux is expensive, so cells without an immersed face skip it.
+# The branch depends only on the grid.
+@kernel function _immersed_flux_tendency!(G, grid, bc, loc, c, clock, model_fields)
+    i, j, k = @index(Global, NTuple)
+    if has_immersed_face(i, j, k, grid, loc)
+        @inbounds G[i, j, k] -= immersed_flux_divergence(i, j, k, grid, bc, loc, c, nothing, nothing, nothing,
+                                                         clock, model_fields)
+    end
+end
+
+# Whether any face of the cell at `loc` lies on an immersed boundary (the faces at which
+# `immersed_flux_divergence` imposes a facet flux)
+@inline function has_immersed_face(i, j, k, grid, (LX, LY, LZ))
+    return immersed_peripheral_node(index_left(i, LX),  j, k, grid, flip(LX), LY, LZ) |
+           immersed_peripheral_node(index_right(i, LX), j, k, grid, flip(LX), LY, LZ) |
+           immersed_peripheral_node(i, index_left(j, LY),  k, grid, LX, flip(LY), LZ) |
+           immersed_peripheral_node(i, index_right(j, LY), k, grid, LX, flip(LY), LZ) |
+           immersed_peripheral_node(i, j, index_left(k, LZ),  grid, LX, LY, flip(LZ)) |
+           immersed_peripheral_node(i, j, index_right(k, LZ), grid, LX, LY, flip(LZ))
 end
 
 #####
