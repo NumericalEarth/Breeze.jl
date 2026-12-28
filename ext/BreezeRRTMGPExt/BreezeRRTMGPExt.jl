@@ -78,6 +78,16 @@ using Oceananigans.Utils: IterationInterval
 include("gray_radiative_transfer_model.jl")
 include("rrtmgp_shared_utilities.jl")
 include("rrtmgp_column_batching.jl")
+
+# The column primitives and scratch layout belong to this specific RRTMGP release.
+# Keep the public solver path for other supported versions.
+@static if Base.pkgversion(RRTMGP) == v"1.4.0"
+    include("paired_longwave.jl")
+else
+    can_share_optics(as, lws, sws, lookups) = false
+    dark_batch(as, sws) = false
+end
+
 include("full_spectrum_radiative_transfer_model.jl")
 include("clear_sky_radiative_transfer_model.jl")
 include("all_sky_radiative_transfer_model.jl")

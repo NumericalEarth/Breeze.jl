@@ -178,13 +178,23 @@ with_batching(::Integer) = true
 function solve_radiation_batch!(rtm, solver, grid, as, lws, sws, scaling, batch_rows, j_offset)
     method = solver.radiation_method
 
-    solves_longwave_response(rtm) &&
-        solve_perturbed_surface_longwave!(rtm, solver, grid, as, lws, scaling, batch_rows, j_offset)
+    lookups = longwave_lookups(solver.lookups, method)
+    if solves_longwave_response(rtm) && can_share_optics(as, lws, sws, lookups)
+        solve_longwave_with_response!(rtm, solver, grid, as, lws, sws, scaling, batch_rows, j_offset)
+    else
+        solves_longwave_response(rtm) &&
+            solve_perturbed_surface_longwave!(rtm, solver, grid, as, lws, scaling, batch_rows, j_offset)
+        solve_lw!(lws, as, lookups..., scaling)
+    end
 
-    solve_lw!(lws, as, longwave_lookups(solver.lookups, method)..., scaling)
     update_presentation!(solver.presented_flux_lw, solver.lws.flux)
 
-    solve_sw!(sws, as, shortwave_lookups(solver.lookups, method)..., scaling)
+    if dark_batch(as, sws)
+        zero_shortwave_fluxes!(sws.flux)
+    else
+        solve_sw!(sws, as, shortwave_lookups(solver.lookups, method)..., scaling)
+    end
+
     update_presentation!(solver.presented_flux_sw, solver.sws.flux)
 
     copy_rrtmgp_fluxes_to_fields!(rtm, solver, grid, batch_rows, j_offset)
