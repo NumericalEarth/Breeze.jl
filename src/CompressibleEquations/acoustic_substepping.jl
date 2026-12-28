@@ -52,7 +52,7 @@ using Oceananigans.Operators:
 using Oceananigans.Utils: launch!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
-using Oceananigans.Architectures: CPU, GPU
+using Oceananigans.Architectures: AbstractSerialArchitecture
 using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_node,
                           topology,
                           minimum_xspacing, minimum_yspacing, minimum_zspacing
@@ -107,7 +107,7 @@ Fields:
   `ρw` is that of the contravariant momentum).
   Both are `nothing` without vertically implicit closure diffusion.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, BFC, PS}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BFC, PS}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -153,6 +153,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     time_averaged_vertical_velocity_cache :: TWC  # acoustic-mean w the moisture and tracer tendencies were built with
     implicit_advection_solver :: IS               # factorized solver of the (ρθ)′ implicit-advection system, factored per stage; `nothing` without AIVA
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
+    stage_pressure_gradient :: PG                 # stage-entry ∂p/∂x, ∂p/∂y, computed once per stage on terrain grids; `nothing` on other grids
     vertical_boundary_flux_cache :: BFC           # frozen surface coefficients
     predicted_stress :: PS                        # predicted stress tendencies used by the acoustic loop
 end
@@ -191,6 +192,7 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.time_averaged_vertical_velocity_cache),
                        adapt(to, a.implicit_advection_solver),
                        adapt(to, a.seam_face_velocities),
+                       adapt(to, a.stage_pressure_gradient),
                        adapt(to, a.vertical_boundary_flux_cache),
                        adapt(to, a.predicted_stress))
 
@@ -208,7 +210,7 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
 
 fill_substep_halos!(fields, model) = fill_substep_halos!(fields, model.grid)
 fill_substep_halos!(fields, grid::AbstractGrid) = fill_architecture_halos!(fields, architecture(grid))
-fill_architecture_halos!(fields, ::Union{CPU, GPU}) = nothing
+fill_architecture_halos!(fields, ::AbstractSerialArchitecture) = nothing
 fill_architecture_halos!(fields, arch) = fill_halo_regions!(fields)
 
 # The regions of a multi-region grid are connected through their halos, which the kernels read
@@ -403,6 +405,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     # The coefficients of the model's implicit solver (`implicit_diffusion_solver`), in a factorized solver of its own
     implicit_advection_solver = cache_advecting_state ? construct_regionally(factorized_implicit_solver, grid) : nothing
     seam_face_velocities = seam_face_velocity_storage(grid)
+    stage_pressure_gradient = stage_pressure_gradient_storage(grid)
     vertical_boundary_flux_cache = vertical_boundary_flux_storage(grid, deferred_vertical_flux_fields)
     predicted_stress = isnothing(vertical_boundary_flux_cache) ? nothing :
                        predicts_vertical_stress ? (ρu = XFaceField(grid), ρv = YFaceField(grid), ρw = ZFaceField(grid)) :
@@ -435,9 +438,20 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               time_averaged_vertical_velocity_cache,
                               implicit_advection_solver,
                               seam_face_velocities,
+                              stage_pressure_gradient,
                               vertical_boundary_flux_cache,
                               predicted_stress)
 end
+
+# The stage-entry horizontal pressure gradient is frozen over a stage. On terrain grids, where it is
+# expensive, it is computed once per stage (`assemble_slow_vertical_momentum_tendency!`) and read by
+# the substeps; elsewhere the substeps evaluate it directly.
+stage_pressure_gradient_storage(grid) = nothing
+
+@inline stage_x_pressure_gradient(i, j, k, grid, dynamics, ::Nothing) = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
+@inline stage_y_pressure_gradient(i, j, k, grid, dynamics, ::Nothing) = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
+@inline stage_x_pressure_gradient(i, j, k, grid, dynamics, ∇p) = @inbounds ∇p.x[i, j, k]
+@inline stage_y_pressure_gradient(i, j, k, grid, dynamics, ∇p) = @inbounds ∇p.y[i, j, k]
 
 # One layer of faces per panel edge, where the halo fill of the time-averaged velocities is replaced
 seam_face_velocity_storage(grid) = nothing
@@ -1970,16 +1984,16 @@ fill_residual_halos!(residual, model) = nothing
 #
 # `Gⁿρu` (SlowDynamics) carries non-pressure slow terms with PGF zeroed;
 # we reinstate the frozen large-step PGF here (MPAS keeps it in `tend_u_euler`).
-@kernel function _explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv)
+@kernel function _explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
 
     qᵈˣ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
     qᵈʸ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
 
     @inbounds begin
-        ∂x_pᴸ  = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
+        ∂x_pᴸ  = stage_x_pressure_gradient(i, j, k, grid, dynamics, ∇pᴸ)
         ∂x_p′  = ∇ˣp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
-        ∂y_pᴸ  = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
+        ∂y_pᴸ  = stage_y_pressure_gradient(i, j, k, grid, dynamics, ∇pᴸ)
         ∂y_p′  = ∇ʸp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
 
         ∂x_p = ∂x_pᴸ + ∂x_p′
@@ -2001,16 +2015,16 @@ end
 # the last is applied by `finish_horizontal_momentum_perturbations!`. The damping is that of a
 # substep Δτ, whatever interval Δτᵐ the momentum is advanced over (`momentum_substep`).
 @kernel function _damped_explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτ, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv,
-                                                   ρθ′ˢ⁻, θᴸ, x_damping_scale, y_damping_scale)
+                                                   ρθ′ˢ⁻, θᴸ, x_damping_scale, y_damping_scale, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
 
     qᵈˣ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
     qᵈʸ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
 
     @inbounds begin
-        ∂x_pᴸ  = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
+        ∂x_pᴸ  = stage_x_pressure_gradient(i, j, k, grid, dynamics, ∇pᴸ)
         ∂x_p′  = ∇ˣp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
-        ∂y_pᴸ  = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
+        ∂y_pᴸ  = stage_y_pressure_gradient(i, j, k, grid, dynamics, ∇pᴸ)
         ∂y_p′  = ∇ʸp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
 
         ∂x_p = ∂x_pᴸ + ∂x_p′
@@ -2035,7 +2049,8 @@ function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δ�
             grid, model.dynamics, Δτᵐ,
             substepper.density_potential_temperature_perturbation,
             substepper.linearization_pressure_coefficient,
-            Gⁿ.ρu, Gⁿ.ρv)
+            Gⁿ.ρu, Gⁿ.ρv,
+            substepper.stage_pressure_gradient)
     return nothing
 end
 
@@ -2052,7 +2067,8 @@ function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper
             Gⁿ.ρu, Gⁿ.ρv,
             substepper.previous_density_potential_temperature_perturbation,
             substepper.linearization_potential_temperature,
-            x_damping_scale, y_damping_scale)
+            x_damping_scale, y_damping_scale,
+            substepper.stage_pressure_gradient)
     return nothing
 end
 

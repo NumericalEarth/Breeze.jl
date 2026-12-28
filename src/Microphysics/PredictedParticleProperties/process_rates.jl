@@ -801,7 +801,8 @@ end
     relaxation_stage = liquid_relaxation_stage(liquid_stage, p3.aerosol, ρ)
     liquid_rates = implicit_liquid_vapor_rates(relaxation_stage, liquid_rates, p3, ρ, ℳ_adjusted, state, constants,
                                                vapor_excess_adjustment.cloud_water_adjustment,
-                                               phase1.cloud_relaxation, phase1.rain_relaxation, Γ)
+                                               phase1.cloud_relaxation, phase1.rain_relaxation, Γ,
+                                               temperature_tendency, pressure_tendency)
     # The ice-phase caps follow whichever liquid rates were chosen, so they are evaluated once.
     vapor_rates = limit_ice_vapor_rates(liquid_rates, deposition, nucleation_mass, nucleation_number, qᵛ, T, P, qᵗ,
                                         constants,
