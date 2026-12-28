@@ -106,8 +106,12 @@ Fields:
 - `predicted_stress`: predicted stress tendencies of the momentum, removed before recovery (over terrain,
   `ρw` is that of the contravariant momentum).
   Both are `nothing` without vertically implicit closure diffusion.
+- `perturbation_pressure_gradient`: on terrain-following grids, the dry-mass-weighted ∂x p′, ∂y p′ of the
+  predictor (ρθ)′★ (`.predictor.x/.y`) and of the substep's old (ρθ)′ (`.old.x/.y`), evaluated once per
+  face per substep and interpolated by `_build_vertical_rhs!` (see `store_perturbation_pressure_gradients!`);
+  `nothing` on other grids.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BFC, PS}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, PPG, BFC, PS}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -154,6 +158,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     implicit_advection_solver :: IS               # factorized solver of the (ρθ)′ implicit-advection system, factored per stage; `nothing` without AIVA
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
     stage_pressure_gradient :: PG                 # stage-entry ∂p/∂x, ∂p/∂y, computed once per stage on terrain grids; `nothing` on other grids
+    perturbation_pressure_gradient :: PPG         # qᵈ ∂x p′, qᵈ ∂y p′ of (ρθ)′★ and of the old (ρθ)′, stored once per substep on terrain grids; `nothing` on other grids
     vertical_boundary_flux_cache :: BFC           # frozen surface coefficients
     predicted_stress :: PS                        # predicted stress tendencies used by the acoustic loop
 end
@@ -193,6 +198,7 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.implicit_advection_solver),
                        adapt(to, a.seam_face_velocities),
                        adapt(to, a.stage_pressure_gradient),
+                       adapt(to, a.perturbation_pressure_gradient),
                        adapt(to, a.vertical_boundary_flux_cache),
                        adapt(to, a.predicted_stress))
 
@@ -406,6 +412,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     implicit_advection_solver = cache_advecting_state ? construct_regionally(factorized_implicit_solver, grid) : nothing
     seam_face_velocities = seam_face_velocity_storage(grid)
     stage_pressure_gradient = stage_pressure_gradient_storage(grid)
+    perturbation_pressure_gradient = perturbation_pressure_gradient_storage(grid)
     vertical_boundary_flux_cache = vertical_boundary_flux_storage(grid, deferred_vertical_flux_fields)
     predicted_stress = isnothing(vertical_boundary_flux_cache) ? nothing :
                        predicts_vertical_stress ? (ρu = XFaceField(grid), ρv = YFaceField(grid), ρw = ZFaceField(grid)) :
@@ -439,6 +446,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               implicit_advection_solver,
                               seam_face_velocities,
                               stage_pressure_gradient,
+                              perturbation_pressure_gradient,
                               vertical_boundary_flux_cache,
                               predicted_stress)
 end
@@ -452,6 +460,24 @@ stage_pressure_gradient_storage(grid) = nothing
 @inline stage_y_pressure_gradient(i, j, k, grid, dynamics, ::Nothing) = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
 @inline stage_x_pressure_gradient(i, j, k, grid, dynamics, ∇p) = @inbounds ∇p.x[i, j, k]
 @inline stage_y_pressure_gradient(i, j, k, grid, dynamics, ∇p) = @inbounds ∇p.y[i, j, k]
+
+# On terrain grids `_build_vertical_rhs!` projects the horizontal perturbation pressure force onto
+# ρw̃ at every z-face: slopeₓ ℑz(ℑx(qᵈ ∂x p′)) + slopeᵧ ℑz(ℑy(qᵈ ∂y p′)), for the predictor (ρθ)′★ and
+# for the old (ρθ)′. Evaluated in place, each face evaluates the chain-rule gradient at four x-faces
+# and four y-faces per pressure, and every x- and y-face gradient is evaluated by four z-faces.
+# With this storage each face gradient is evaluated once per substep
+# (`store_perturbation_pressure_gradients!`, terrain_compressible_physics.jl) and the rhs interpolates
+# the stored values: the same expressions on the same operands, stored in the grid's float type.
+perturbation_pressure_gradient_storage(grid) = nothing
+
+@inline predictor_pressure_gradient(::Nothing) = nothing
+@inline predictor_pressure_gradient(P) = P.predictor
+@inline old_pressure_gradient(::Nothing) = nothing
+@inline old_pressure_gradient(P) = P.old
+
+# Nothing to store off terrain grids. The terrain method is in
+# terrain_compressible_physics.jl.
+store_perturbation_pressure_gradients!(::Nothing, substepper, model) = nothing
 
 # One layer of faces per panel edge, where the halo fill of the time-averaged velocities is replaced
 seam_face_velocity_storage(grid) = nothing
@@ -2113,6 +2139,15 @@ horizontal_substep_form(timestepper) = ForwardBackwardSubsteps()
 
 @inline terrain_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, dynamics, ρθ′, Cᴸ) = zero(grid)
 
+# The same force with the slope projection interpolated from stored face gradients `P` (`.x`, `.y`:
+# qᵈ ∂x p′, qᵈ ∂y p′ of this `ρθ′`, see `perturbation_pressure_gradient_storage`); `nothing` evaluates in place.
+@inline vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′, Cᴸ, ::Nothing) =
+    vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
+
+@inline vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′, Cᴸ, P) =
+    AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics) * ∇ᶻp′(i, j, k, grid, dynamics, ρθ′, Cᴸ) -
+    stored_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, P)
+
 
 #####
 ##### The part of the stage-entry momentum force that the loop's linear operator does not carry
@@ -2437,13 +2472,15 @@ end
 # top face Nz+1 lives outside the solver (impenetrability w(top) = 0).
 @kernel function _build_vertical_rhs!(ρw′_rhs, ρ′★, ρθ′★, ρ′, ρθ′, ρw′,
                                       grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, g, dˢ⁻,
-                                      fw, Gˢρw, sponge)
+                                      fw, Gˢρw, sponge, P★, Pˢ⁻)
     i, j, k = @index(Global, NTuple)
     Nz = size(grid, 3)
 
     @inbounds begin
-        ∂r_p′★  = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′★, Cᴸ)
-        ∂r_p′ˢ⁻ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′,  Cᴸ)
+        # `P★`, `Pˢ⁻`: the stored face gradients of (ρθ)′★ and of the old (ρθ)′ on terrain grids
+        # (`store_perturbation_pressure_gradients!`), or `nothing` to evaluate them in place.
+        ∂r_p′★  = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′★, Cᴸ, P★)
+        ∂r_p′ˢ⁻ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′,  Cᴸ, Pˢ⁻)
         Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★ # pressure gradient
 
         qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
@@ -3429,6 +3466,12 @@ function launch_acoustic_column_solve!(substepper, model, stage)
     # `damp_vertical=false`.
     _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
 
+    # On terrain grids: qᵈ ∂x p′, qᵈ ∂y p′ of the predictor (after its implicit advection and halo
+    # fill) and of the old (ρθ)′, once per face, for the slope projection of the rhs below. The
+    # stores read exactly what the rhs would read in place, at the same point of the substep.
+    P = substepper.perturbation_pressure_gradient
+    store_perturbation_pressure_gradients!(P, substepper, model)
+
     launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),
             _build_vertical_rhs!,
             substepper.vertical_solver_source_term,
@@ -3441,7 +3484,8 @@ function launch_acoustic_column_solve!(substepper, model, stage)
             substepper.linearization_pressure_coefficient,
             g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
             substepper.slow_vertical_momentum_tendency,
-            substepper.sponge)
+            substepper.sponge,
+            predictor_pressure_gradient(P), old_pressure_gradient(P))
 
     # Step C: implicit tridiag solve for (ρw)′ with implicit-half δτᵐ⁺
     # and (when active) implicit vertical damping prefactor `dᵐ⁺`.
