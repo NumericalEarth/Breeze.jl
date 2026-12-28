@@ -11,13 +11,16 @@
 ##### `Σ ρ V u²/2`, whatever `q` is reconstructed at the faces. With `vortex_weights` the Coriolis force is inside `q`.
 
 using Oceananigans.Coriolis: fᶠᶠᵃ, HydrostaticSphericalCoriolis, FPlane
-using Oceananigans.Fields: CenterField
-using Oceananigans.MultiRegion: MultiRegion, MultiRegionGrids, MultiRegionObject, CubedSpherePairing,
+using KernelAbstractions: @kernel, @index
+using Oceananigans.Architectures: architecture
+using Oceananigans.Fields: CenterField, Field
+using Oceananigans.Grids: Face, Center
+using Oceananigans.MultiRegion: MultiRegion, MultiRegionGrids, MultiRegionObject, SharedVertexQ,
                                 CubedSphereKineticMesh, CubedSphereVortexOperator, CubedSphereKineticEnergy,
                                 compute_kinetic_energy!, compute_face_vorticity!,
                                 vortex_force_uᶠᶜᶜ, vortex_force_vᶜᶠᶜ
 using Oceananigans.Operators: ζ₃ᶠᶠᶜ, Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ, ℑxyᶠᶠᵃ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, Δzᶠᶜᶜ, Δzᶜᶠᶜ
-using Oceananigans.Utils: Utils, getregion, @apply_regionally
+using Oceananigans.Utils: Utils, getregion, @apply_regionally, launch!, KernelParameters
 
 struct PairedHorizontalTerms{S, R, WV, WK, P, E, K}
     stock :: S             # Oceananigans `VectorInvariant`, for the terms without weights
@@ -36,8 +39,9 @@ const PairedVVI = VelocityVectorInvariant{<:Any, <:Any, <:PairedHorizontalTerms}
 
 Velocity-form vector-invariant momentum advection on a `ConformalCubedSphereGrid` with one region per panel. With the
 default weights it is `VelocityWENOVectorInvariant(FT; order)` (`VelocityVectorInvariant(FT)` for `order = nothing`),
-that is, the stock operators. `vortex_weights` (for example `CellPairing()`) replaces the vorticity flux by a
-`CubedSphereVortexOperator`, and `kinetic_weights` (for example `LinearExactFit()` or `FaceMeanSquare()`) replaces
+that is, the stock operators. `vortex_weights` (for example `StockPairing()`) replaces the vorticity flux by a
+`CubedSphereVortexOperator`; `StockPairing` and `CornerLocal` take `q` at the shared vertex and are centred, so
+`order` then applies only to the other terms, and `kinetic_weights` (for example `FaceMeanSquare()`) replaces
 the kinetic energy gradient by that of a `CubedSphereKineticEnergy`, both from `Oceananigans.MultiRegion`.
 """
 function CubedSphereVelocityVectorInvariant(FT::DataType = Oceananigans.defaults.FloatType; order = 5,
@@ -61,8 +65,12 @@ Base.summary(s::VelocityVectorInvariant{<:Any, <:Any, <:PairedHorizontalTerms, N
     string("CubedSphereVelocityVectorInvariant(", summary(s.horizontal), ")")
 
 materialize_pairing(::Nothing, grid, mesh, scheme) = nothing
-materialize_pairing(weights, grid, mesh, scheme) =
-    CubedSphereVortexOperator(grid; mesh, weights, scheme, stencil = Oceananigans.Advection.DefaultStencil())
+function materialize_pairing(weights, grid, mesh, scheme)
+    stencil = Oceananigans.Advection.DefaultStencil()
+    MultiRegion.default_q_location(weights) isa SharedVertexQ || return CubedSphereVortexOperator(grid; mesh, weights, scheme, stencil)
+    q_location = SharedVertexQ(Field{Face, Face, Center}(grid))
+    return CubedSphereVortexOperator(grid; mesh, weights, q_location, scheme = nothing, stencil)
+end
 
 materialize_kinetic_energy(::Nothing, grid, mesh) = nothing
 materialize_kinetic_energy(weights, grid, mesh) = CubedSphereKineticEnergy(grid; mesh, weights)
@@ -130,6 +138,31 @@ end
 @inline x_mass_transport(i, j, k, grid, u, v, ρ, args...) = ℑxᶠᵃᵃ(i, j, k, grid, ρ) * Ax_qᶠᶜᶜ(i, j, k, grid, u)
 @inline y_mass_transport(i, j, k, grid, u, v, ρ, args...) = ℑyᵃᶠᵃ(i, j, k, grid, ρ) * Ay_qᶜᶠᶜ(i, j, k, grid, v)
 
+# With q at the shared vertex the tendency kernel reads a field. It is computed here on every vertex that is read,
+# rather than halo-exchanged, because the exchange misses one cube vertex of each panel.
+@kernel function _compute_vertex_potential_vorticity!(q, grid, u, v, ρ, coriolis)
+    i, j, k = @index(Global, NTuple)
+    @inbounds q[i, j, k] = paired_potential_vorticity(i, j, k, grid, u, v, ρ, coriolis)
+end
+
+function compute_vertex_potential_vorticity!(q, u, v, ρ, coriolis)
+    grid = q.grid
+    parameters = KernelParameters(0:size(grid, 1)+1, 0:size(grid, 2)+1, 1:size(grid, 3))
+    launch!(architecture(grid), grid, parameters, _compute_vertex_potential_vorticity!, q, grid, u, v, ρ, coriolis)
+    return nothing
+end
+
+function update_potential_vorticity!(pairing, u, v, ρ, coriolis)
+    if pairing.q_location isa SharedVertexQ
+        q = pairing.q_location.q
+        @apply_regionally compute_vertex_potential_vorticity!(q, u, v, ρ, coriolis)
+    else
+        compute_face_vorticity!(pairing, u, v, ρ, coriolis;
+                                q = paired_potential_vorticity, Φᵘ = x_mass_transport, Φᵛ = y_mass_transport)
+    end
+    return nothing
+end
+
 #####
 ##### The velocity tendency terms (returned with the sign of u·∇u)
 #####
@@ -188,8 +221,6 @@ function AtmosphereModels.update_momentum_auxiliaries!(s::PairedVVI, model)
     terms = s.horizontal
     isnothing(terms.kinetic_energy) ||
         compute_kinetic_energy!(terms.kinetic_energy, terms.kinetic_energy_scheme, u, v)
-    isnothing(terms.pairing) ||
-        compute_face_vorticity!(terms.pairing, u, v, ρ, coriolis;
-                                q = paired_potential_vorticity, Φᵘ = x_mass_transport, Φᵛ = y_mass_transport)
+    isnothing(terms.pairing) || update_potential_vorticity!(terms.pairing, u, v, ρ, coriolis)
     return nothing
 end
