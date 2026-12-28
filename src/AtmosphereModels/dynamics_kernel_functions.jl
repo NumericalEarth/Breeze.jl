@@ -1,6 +1,7 @@
 using Oceananigans.Advection: div_𝐯u, div_𝐯v, div_𝐯w,
                               U_dot_∇u_metric, U_dot_∇v_metric, U_dot_∇w_metric
 using Oceananigans.Coriolis: x_f_cross_U, y_f_cross_U, z_f_cross_U
+using Oceananigans.OrthogonalSphericalShellGrids: ConformalCubedSpherePanelGridOfSomeKind
 using Oceananigans.Utils: sum_of_velocities
 
 # Fallback kernel functions
@@ -88,6 +89,14 @@ validate_velocity_stepping(dynamics, timestepper) = nothing
 ##### already carry ρᵈ u, and the stress is modeled with ρᵈ (see docs/src/compressible_dynamics.md).
 #####
 
+# On cube panels `z_f_cross_U` is the transpose of the w -> (u, v) Coriolis map, which acts on `ρw`: give it the
+# velocities and weight by the continuity density at the w face, so that the pair does no work.
+@inline z_coriolis_termᶜᶜᶠ(i, j, k, grid, coriolis, momentum, velocities, dynamics) =
+    z_f_cross_U(i, j, k, grid, coriolis, momentum)
+
+@inline z_coriolis_termᶜᶜᶠ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, coriolis, momentum, velocities, dynamics) =
+    ℑzᵃᵃᶠ(i, j, k, grid, continuity_density(dynamics)) * z_f_cross_U(i, j, k, grid, coriolis, velocities)
+
 @inline function x_momentum_tendency(i, j, k, grid,
                                      reference_density,
                                      advection,
@@ -157,7 +166,7 @@ end
              - qᵈ * explicit_z_pressure_gradient(i, j, k, grid, dynamics)
              + qᵈ * explicit_buoyancy_forceᶜᶜᶠ(i, j, k, grid, dynamics, temperature,
                                                 specific_prognostic_moisture, microphysics, microphysical_fields, constants)
-             - z_f_cross_U(i, j, k, grid, coriolis, momentum)
+             - z_coriolis_termᶜᶜᶠ(i, j, k, grid, coriolis, momentum, velocities, dynamics)
              - ∂ⱼ_𝒯₃ⱼ(i, j, k, grid, density, closure, closure_fields, clock, model_fields, nothing)
              + ρw_forcing(i, j, k, grid, clock, model_fields))
 end
