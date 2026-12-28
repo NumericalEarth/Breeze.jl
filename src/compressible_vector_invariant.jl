@@ -63,7 +63,9 @@ using Oceananigans.Architectures: Architectures, on_architecture
 using Oceananigans.Fields: Field
 using Oceananigans.Grids: Center, Face, Bounded, topology
 using Oceananigans.OrthogonalSphericalShellGrids: ConformalCubedSpherePanelGridOfSomeKind
-using Oceananigans.Utils: Utils, KernelParameters, launch!
+using Oceananigans.Utils: Utils, KernelParameters, launch!, @apply_regionally
+using Oceananigans.BoundaryConditions: fill_halo_regions!
+using Oceananigans.MultiRegion: ConformalCubedSphereGridOfSomeKind
 using Oceananigans.Grids: Grids, AbstractGrid, AbstractHorizontallyCurvilinearGrid, required_halo_size_x
 using Oceananigans.TimeSteppers: TimeSteppers, ExplicitTimeDiscretization
 
@@ -1269,14 +1271,31 @@ Utils._getregion(s::CVI, i) = Utils.getregion(s, i)
 end
 
 function AtmosphereModels.update_advection_auxiliaries!(scheme::UpwindPairedVorticity, grid, velocities, momentum)
-    isnothing(scheme.vorticity_deviations) && return nothing
+    deviations = scheme.vorticity_deviations
+    isnothing(deviations) && return nothing
+    @apply_regionally launch_vorticity_deviations!(deviations, grid, scheme, velocities.u, velocities.v,
+                                                   momentum.ρu, momentum.ρv)
+    fill_vorticity_deviation_halos!(deviations, grid)
+    return nothing
+end
+
+function launch_vorticity_deviations!(deviations, grid, scheme, u, v, ρu, ρv)
     Nx, Ny, Nz = size(grid)
     # One point past the interior each way: the deviations of the neighboring velocity points of a pair
     parameters = KernelParameters(0:Nx+1, 0:Ny+1, 1:Nz)
     launch!(grid.architecture, grid, parameters, _store_vorticity_deviations!,
-            scheme.vorticity_deviations, grid, scheme, velocities.u, velocities.v, (; ρu = momentum.ρu, ρv = momentum.ρv))
+            deviations, grid, scheme, u, v, (; ρu, ρv))
     return nothing
 end
+
+# On the cubed sphere every panel takes the deviations past its edges from the panel that owns the point.
+# A reconstruction next to a cube vertex reads the corner halos, so two panels computing the deviation of one
+# point would get different values, and the pairing would then do work across the seam. The y deviation lives
+# at u points and the x deviation at v points; vorticities do not change sign across panels.
+fill_vorticity_deviation_halos!(deviations, grid) = nothing
+
+fill_vorticity_deviation_halos!(deviations, grid::ConformalCubedSphereGridOfSomeKind) =
+    fill_halo_regions!((deviations.y, deviations.x); signed = false)
 
 @inline function AtmosphereModels.x_momentum_flux_divergence(i, j, k, grid, scheme::CVI, momentum, velocities, dynamics)
     ρ = continuity_density(dynamics)

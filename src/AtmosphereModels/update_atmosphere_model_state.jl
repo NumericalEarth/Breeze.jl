@@ -246,8 +246,6 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
                    model.microphysical_fields,
                    model.thermodynamic_constants)
 
-    update_advection_auxiliaries!(model.advection.momentum, grid, model.velocities, model.momentum)
-
     u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
     launch!(arch, grid, u_parameters, compute_x_momentum_tendency!, Gρu, grid, u_args)
     launch!(arch, grid, v_parameters, compute_y_momentum_tendency!, Gρv, grid, v_args)
@@ -459,6 +457,8 @@ end
 end
 
 function compute_tendencies!(model::AtmosphereModel, callbacks=[])
+    # Outside the regional launch: the stored fields are exchanged between the regions of a multi-region grid
+    update_advection_auxiliaries!(model.advection.momentum, model.grid, model.velocities, model.momentum)
     @apply_regionally launch_compute_tendencies!(model)
 
     for callback in callbacks
