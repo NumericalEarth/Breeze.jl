@@ -154,8 +154,12 @@ end
 
 # (ρc / ρ) ρ need not round back to ρc, so an unchanged tracer gets the kept ρc back.
 # Where ρ = 0 (unfilled halos) the kept value is dropped: it may be anything.
-@inline restored_tracer_density(c, ρc, ρ) =
-    ifelse((ρ != 0) & (c == tracer_mass_fraction(ρc, ρ)), ρc, c * ρ)
+# The difference of the products is zero where the tracer is unchanged. It is there for derivatives: a callback can leave
+# the value unchanged and still have a derivative, which returning ρc alone would drop.
+@inline function restored_tracer_density(c, ρc, ρ)
+    kept = tracer_mass_fraction(ρc, ρ)
+    return ifelse((ρ != 0) & (c == kept), ρc - (kept * ρ - c * ρ), c * ρ)
+end
 
 function tracer_specific_to_density!(tracers, kept_densities, density)
     # TODO: do all tracers a single kernel

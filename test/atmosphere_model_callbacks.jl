@@ -8,6 +8,7 @@ using Oceananigans.BoundaryConditions: FieldBoundaryConditions, NormalFlowBounda
 using Oceananigans.Models: update_model_field_time_series!
 using Oceananigans.OutputReaders: extract_field_time_series, InMemory
 using Oceananigans.TimeSteppers: Clock, update_state!
+using Enzyme: Enzyme
 using Test
 
 @testset "AtmosphereModel callbacks [$FT]" for FT in test_float_types()
@@ -182,4 +183,28 @@ end
         @test fts.backend.start > start_before          # update_model_field_time_series! fired
         @test !any(isnan, parent(model.momentum.ρu))
     end
+end
+
+@testset "Restored tracer density [$FT]" for FT in test_float_types()
+    restored = Breeze.AtmosphereModels.restored_tracer_density
+    mass_fraction = Breeze.AtmosphereModels.tracer_mass_fraction
+
+    # An unchanged tracer gets ρc back bit for bit, also a negative zero
+    ρc = [rand(FT, 10000) .* FT(1e-2); -zero(FT); zero(FT)]
+    ρ = rand(FT, length(ρc)) .+ FT(0.1)
+    @test all(restored.(mass_fraction.(ρc, ρ), ρc, ρ) .=== ρc)
+
+    # Its derivatives are those of c ρ, so what a callback contributes to c is not lost
+    ρc₀, ρ₀ = FT(0.7), FT(1.2)
+    c₀ = ρc₀ / ρ₀
+    ∂c, ∂ρc, ∂ρ = Enzyme.autodiff(Enzyme.Reverse, restored, Enzyme.Active, Enzyme.Active(c₀), Enzyme.Active(ρc₀), Enzyme.Active(ρ₀))[1]
+    @test ∂c ≈ ρ₀
+    @test ∂ρc ≈ 0 atol=10eps(FT)
+    @test ∂ρ ≈ c₀
+
+    # Through the conversion both ways without a callback, the derivative in ρc is one
+    there_and_back(ρc, ρ) = restored(mass_fraction(ρc, ρ), ρc, ρ)
+    ∂ρc, ∂ρ = Enzyme.autodiff(Enzyme.Reverse, there_and_back, Enzyme.Active, Enzyme.Active(ρc₀), Enzyme.Active(ρ₀))[1]
+    @test ∂ρc ≈ 1
+    @test ∂ρ ≈ 0 atol=10eps(FT)
 end
