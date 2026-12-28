@@ -57,6 +57,12 @@ Used for the buoyancy flux term in the energy equation.
     return @inbounds ρ_b * w[i, j, k]
 end
 
+# Whether a momentum advection scheme makes the velocity, not the momentum, the variable the time stepper advances
+steps_velocity(advection) = false
+
+# Time steppers that can advance the velocity extend this
+validate_velocity_stepping(dynamics, timestepper) = nothing
+
 # Default: flux-form `∇·(ρ𝐯⊗u)` plus the explicit curvilinear metric correction.
 @inline x_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics) =
     div_𝐯u(i, j, k, grid, advection, momentum, velocities.u) +

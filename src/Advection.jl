@@ -1,7 +1,9 @@
 module Advection
 
 export div_ρUc,
-       bottom_advective_tracer_flux
+       bottom_advective_tracer_flux,
+       VelocityVectorInvariant,
+       VelocityWENOVectorInvariant
 
 using Oceananigans.Advection:
     Advection as OceananigansAdvection,
@@ -286,5 +288,7 @@ function AtmosphereModels.bottom_precipitation_flux(model, microphysics)
                                                                  transport_velocities(model).w)
     return Field(operation)
 end
+
+include("velocity_form_vector_invariant.jl")
 
 end # module
