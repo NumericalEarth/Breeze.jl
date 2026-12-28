@@ -337,6 +337,55 @@ small-step implementation: for example, MPAS-Atmosphere stores stage-state incre
 with different bookkeeping rather than literally initializing these Breeze perturbation
 fields to ``U^n - U^L``.
 
+### Vertically implicit diffusion and wall exchange
+
+The column solves of a vertically implicit closure, and of the bulk wall fluxes that relax the
+near-wall air, follow the acoustic loop of a stage. If the loop knew nothing of them, the pressure
+would meet their heating, moistening, and stress only in the next stage, as an imbalance that
+radiates sound, and a surface heat flux that balances an interior cooling would not leave the
+column at rest. Each stage of length ``Δt_s = N_τ Δτ`` therefore proceeds in four steps:
+
+1. **Explicit fluxes.** Prescribed and filtered boundary fluxes join the slow tendency ``G``
+   before the forcing of the stage is assembled. A bulk flux ``J = F_e + λ ψ`` stays out of ``G``, and its
+   transfer velocity and wall value are frozen at the stage entry.
+2. **Prediction.** One column solve per variable estimates the tendency ``D`` that the solves after
+   the loop will produce, from the value that the slow forcing alone would reach,
+
+   ```math
+   ψ^⋆ = \frac{ϕ^0 + Δt_s G}{ρ} , \qquad \left(1 - Δt_s \mathcal{L} ρ^{-1}\right) D = \mathcal{L} ψ^⋆ ,
+   ```
+
+   where ``\mathcal{L}`` holds the diffusion and the wall exchange. It covers the thermodynamic density,
+   the moisture density, every condensate, ``ρu``, and ``ρv``. The change of the carrier density is taken
+   out of ``ψ^⋆``, and what an adaptive implicit vertical advection withholds from ``G`` is put
+   back, so a uniform value has ``D = 0`` in any flow. For the momentum ``G`` includes the frozen
+   pressure gradient, so a drag that balances it is predicted to stay.
+3. **Acoustic loop.** ``D`` forces the loop along with ``G``. The water enters through the
+   pressure sensitivities ``Λ^x`` above; diffusing a cloud moves liquid and ``θ^{li}`` in
+   opposite senses, and their pressures nearly cancel.
+4. **Removal and solve.** At the end of the loop ``Δt_s D`` is taken off again, and the column solves run
+   on the transported state. The prediction thus shapes the acoustic response and leaves the
+   diffusion itself, and its conservation, to the solves.
+
+Over terrain the loop advances the contravariant ``ρ\tilde{w} = ρw - s_x ρu - s_y ρv``, with ``s_x`` and
+``s_y`` the slopes of the coordinate surface, and so feels
+``\tilde{D}^w = D^w - s_x D^u - s_y D^v``. For a flow along the terrain ``D^w`` offsets most of the
+other two terms, so the stress on ``ρw`` is predicted there as well.
+
+Equilibrium moisture ``q^e`` is vapor up to saturation, and a wall exchanges vapor alone. Its flux
+is ``F_e + λ \min(q^e, q^{v+})``, which is affine on either side of saturation. Both the prediction and
+the final solve start on the clear side and repeat the column where the solution turns out cloudy, at most
+once per wall.
+
+The solves weigh mass fractions with the density that includes every explicit change of the water
+over the stage, but not the vapor that the walls exchange within the solve itself. Where an explicit
+sink opposes the wall flux, a humidity that the two hold uniform diffuses slightly, by at most a
+fraction ``q`` of the water exchanged.
+
+With `advection = nothing` nothing transports the thermodynamic variable, but the mass flux of the
+stage entry still compresses the dry air. The slow tendency then holds that compression alone,
+``G_{ρθ} = θ G_{ρᵈ}``, which leaves ``θ`` in place.
+
 ### Outer schemes
 
 The default outer scheme for [`SplitExplicitTimeDiscretization`](@ref) is Wicker–Skamarock RK3,

@@ -7,7 +7,8 @@ using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux, EnergyFluxBound
                                  near_wall_indices, outward_flux_sign, wall_distance, wall_height,
                                  tangential_speed², bulk_coefficient, neutral_coefficient_10m,
                                  surface_layer_state, wall_air_pressure
-using Breeze.Thermodynamics: surface_density, saturation_specific_humidity, PlanarLiquidSurface,
+using Breeze.AtmosphereModels.Diagnostics: saturation_total_specific_moisture
+using Breeze.Thermodynamics: surface_density, PlanarLiquidSurface,
                              potential_temperature_from_temperature, MoistureMassFractions,
                              absolute_zero_latent_heat, vapor_equivalent_heat_capacity, vapor_equivalent_gas_constant
 using CloudMicrophysics
@@ -153,7 +154,7 @@ wall_pressure(model, side, i, j, k, direction=nothing) =
             # Vapor: into the domain when the wall is moister than the air
             bc = wall_bc(prognostic_fields(model).ρqᵛ, side)
             ρˢ = surface_density(pˢ, Tˢ[side], constants)
-            qᵛˢ = ℋˢ[side] * saturation_specific_humidity(Tˢ[side], ρˢ, constants, PlanarLiquidSurface())
+            qᵛˢ = ℋˢ[side] * saturation_total_specific_moisture(Tˢ[side], pˢ, constants, PlanarLiquidSurface())
             qᵛ = @allowscalar fields.qᵛ[i, j, k]
             expected = sign * ρˢ * C * Ũ * (qᵛ - qᵛˢ)
             @test evaluate_bc(model, prognostic_fields(model).ρqᵛ, side, probe...) ≈ expected rtol=100 * eps(FT)
@@ -620,8 +621,7 @@ end
     bf = moisture_field.boundary_conditions.bottom.condition
     constants = model.thermodynamic_constants
     p₀ = wall_pressure(model, :bottom, 1, 1, 1)
-    wall_humidity(t) = saturation_specific_humidity(T_wall(t), surface_density(p₀, T_wall(t), constants),
-                                                    constants, PlanarLiquidSurface())
+    wall_humidity(t) = saturation_total_specific_moisture(T_wall(t), p₀, constants, PlanarLiquidSurface())
 
     # Air in equilibrium with the initial wall: no vapor flux.
     qᵛ = wall_humidity(zero(FT))

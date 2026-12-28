@@ -22,28 +22,37 @@ using Oceananigans.Grids: ZDirection
 # return, bitwise as `solve!(ϕ[n], solver, ϕ[n], args...)` would leave it. The coefficient
 # arguments of system `n` are `arguments(shared, specific[n], ϕ[n])`: `shared` is passed to the
 # kernel once so its argument size does not grow with every field (GPU kernels cap it).
+#
+# The right-hand side of level k is `right_hand_side(i, j, k, grid, ϕ[n], shared, specific[n])`, by
+# default the value `ϕ[n]` holds. It may read levels k - 1 to k + 1 of `ϕ[n]`: the sweep evaluates it
+# before it writes any of them.
 function solve_tridiagonal_columns_in_place!(ϕ::Tuple, solver::BatchedTridiagonalSolver, scratch::Tuple,
-                                             arguments, shared, specific::Tuple)
+                                             arguments, shared, specific::Tuple,
+                                             right_hand_side = stored_right_hand_side)
     grid = solver.grid
     t = ntuple(n -> scratch[n], length(ϕ))
     launch!(architecture_of(grid), grid, :xy, _solve_tridiagonal_columns_in_place_z!, ϕ, t,
             solver.a, solver.b, solver.c, grid, solver.parameters, arguments, shared, specific,
-            ZDirection())
+            right_hand_side, ZDirection())
     return nothing
 end
 
-@kernel function _solve_tridiagonal_columns_in_place_z!(ϕ, t, sa, sb, sc, grid, p, arguments, shared, specific, direction)
+@inline stored_right_hand_side(i, j, k, grid, ϕ, shared, specific) = @inbounds ϕ[i, j, k]
+
+@kernel function _solve_tridiagonal_columns_in_place_z!(ϕ, t, sa, sb, sc, grid, p, arguments, shared, specific,
+                                                        right_hand_side, direction)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
 
     # (βᵏ, ϕ⁻) of each field: the pivot and the solution of the level just solved
-    pivots = first_rows!(i, j, ϕ, sb, grid, p, arguments, shared, specific, direction)
+    pivots = first_rows(i, j, ϕ, sb, grid, p, arguments, shared, specific, right_hand_side, direction)
     # The rows of level k are loaded during level k - 1, before that level's stores.
-    ahead = load_rows(i, j, min(2, Nz), ϕ, sa, sb, sc, grid, p, arguments, shared, specific, direction)
+    ahead = load_rows(i, j, min(2, Nz), ϕ, sa, sb, sc, grid, p, arguments, shared, specific, right_hand_side, direction)
+    store_first_rows!(i, j, ϕ, pivots)
 
     for k = 2:Nz
         rows = ahead
-        ahead = load_rows(i, j, min(k + 1, Nz), ϕ, sa, sb, sc, grid, p, arguments, shared, specific, direction)
+        ahead = load_rows(i, j, min(k + 1, Nz), ϕ, sa, sb, sc, grid, p, arguments, shared, specific, right_hand_side, direction)
         pivots = eliminate_rows!(i, j, k, ϕ, t, pivots, rows)
     end
 
@@ -53,30 +62,40 @@ end
     end
 end
 
-# Row 1 of each system; the diagonal is evaluated before `ϕ[i, j, 1]` is overwritten.
-@inline first_rows!(i, j, ::Tuple{}, sb, grid, p, arguments, shared, ::Tuple{}, direction) = ()
+# Row 1 of each system, stored once row 2 is loaded.
+@inline first_rows(i, j, ::Tuple{}, sb, grid, p, arguments, shared, ::Tuple{}, right_hand_side, direction) = ()
 
-@inline function first_rows!(i, j, ϕ::Tuple, sb, grid, p, arguments, shared, specific::Tuple, direction)
+@inline function first_rows(i, j, ϕ::Tuple, sb, grid, p, arguments, shared, specific::Tuple, right_hand_side, direction)
     ϕ₁ = first(ϕ)
     args = arguments(shared, first(specific), ϕ₁)
     β¹ = get_coefficient(i, j, 1, grid, sb, p, direction, args...)
-    ϕ⁻ = @inbounds convert(eltype(ϕ₁), ϕ₁[i, j, 1] / β¹)
-    @inbounds ϕ₁[i, j, 1] = ϕ⁻
-    return ((β¹, ϕ⁻), first_rows!(i, j, Base.tail(ϕ), sb, grid, p, arguments, shared, Base.tail(specific), direction)...)
+    f¹ = right_hand_side(i, j, 1, grid, ϕ₁, shared, first(specific))
+    ϕ⁻ = convert(eltype(ϕ₁), f¹ / β¹)
+    return ((β¹, ϕ⁻), first_rows(i, j, Base.tail(ϕ), sb, grid, p, arguments, shared, Base.tail(specific),
+                                 right_hand_side, direction)...)
+end
+
+@inline store_first_rows!(i, j, ::Tuple{}, ::Tuple{}) = nothing
+
+@inline function store_first_rows!(i, j, ϕ::Tuple, pivots::Tuple)
+    @inbounds first(ϕ)[i, j, 1] = last(first(pivots))
+    return store_first_rows!(i, j, Base.tail(ϕ), Base.tail(pivots))
 end
 
 # (cᵏ⁻¹, bᵏ, aᵏ⁻¹, fᵏ) of row k of each system: every load of the level, before any of its stores.
-@inline load_rows(i, j, k, ::Tuple{}, sa, sb, sc, grid, p, arguments, shared, ::Tuple{}, direction) = ()
+@inline load_rows(i, j, k, ::Tuple{}, sa, sb, sc, grid, p, arguments, shared, ::Tuple{}, right_hand_side, direction) = ()
 
-@inline function load_rows(i, j, k, ϕ::Tuple, sa, sb, sc, grid, p, arguments, shared, specific::Tuple, direction)
+@inline function load_rows(i, j, k, ϕ::Tuple, sa, sb, sc, grid, p, arguments, shared, specific::Tuple,
+                           right_hand_side, direction)
     ϕ₁ = first(ϕ)
     args = arguments(shared, first(specific), ϕ₁)
     cᵏ⁻¹ = get_coefficient(i, j, k-1, grid, sc, p, direction, args...)
     bᵏ   = get_coefficient(i, j, k,   grid, sb, p, direction, args...)
     aᵏ⁻¹ = get_coefficient(i, j, k-1, grid, sa, p, direction, args...)
-    fᵏ   = @inbounds ϕ₁[i, j, k]
+    fᵏ   = right_hand_side(i, j, k, grid, ϕ₁, shared, first(specific))
     return ((cᵏ⁻¹, bᵏ, aᵏ⁻¹, fᵏ),
-            load_rows(i, j, k, Base.tail(ϕ), sa, sb, sc, grid, p, arguments, shared, Base.tail(specific), direction)...)
+            load_rows(i, j, k, Base.tail(ϕ), sa, sb, sc, grid, p, arguments, shared, Base.tail(specific),
+                      right_hand_side, direction)...)
 end
 
 # Forward elimination of row k of each system, as in `_solve_tridiagonal_in_place_z!`.

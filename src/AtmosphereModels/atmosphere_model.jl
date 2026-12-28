@@ -338,6 +338,9 @@ function AtmosphereModel(grid;
         implicit_solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
     end
 
+    closure_is_vertically_implicit = time_discretization(closure) isa VerticallyImplicitTimeDiscretization
+    deferred_vertical_flux_names = closure_is_vertically_implicit ? (:ρu, :ρv, scalar_names...) : ()
+
     # Only pass `dynamics` to time steppers that accept it (Breeze's acoustic and SSP steppers).
     # Oceananigans' built-in time steppers (RungeKutta3, QuasiAdamsBashforth2) do not.
     if timestepper_uses_dynamics(timestepper)
@@ -345,6 +348,7 @@ function AtmosphereModel(grid;
                                               cache_advecting_state = advection_needs_solver,
                                               moisture_forcing_names = moisture_forcing_names(microphysics),
                                               microphysical_names = prognostic_field_names(microphysics),
+                                              deferred_vertical_flux_names,
                                               timestepper_kwargs...)
     else
         timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)

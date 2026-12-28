@@ -35,6 +35,11 @@ The drag may be placed on any of the six boundaries of a bounded domain, on eith
 two momentum components tangential to that wall: `ρu` and `ρv` on the bottom and top,
 `ρv` and `ρw` on the west and east, `ρu` and `ρw` on the south and north. The sign above
 is for the bottom; on every wall the drag removes tangential momentum from the domain.
+Under split-explicit dynamics with a vertically-implicit turbulence closure, unfiltered
+vertical bulk drag freezes the transfer velocity `γ⁻ = qᵈ ρˢ Cᴰ |U|` at stage entry and
+damps `u⁺` implicitly in the vertical diffusion solve, so the stage-applied stress is
+`∓γ⁻ u⁺` whereas `getbc` evaluates the stateless instantaneous formula at whatever state
+it receives.
 
 When a [`FilteredSurfaceVelocities`](@ref) is supplied via `filtered_velocities`,
 *every* field entering the formula — the wind speed `|U|`, the velocity `u`, and the
@@ -124,25 +129,50 @@ end
 ##### filtered field at the appropriate face location when filtering is enabled.
 #####
 
-@inline function OceananigansBC.getbc(df::BulkDragFunction, ℓ::Integer, m::Integer,
-                                      grid::AbstractGrid, clock, model_fields, dynamics_fields)
+@inline function bulk_drag_transfer_velocity(df::BulkDragFunction, ℓ::Integer, m::Integer,
+                                             grid::AbstractGrid, clock, model_fields, dynamics_fields)
     fields = surface_layer_state(model_fields, dynamics_fields)
     side = df.side
     i, j, k = near_wall_indices(ℓ, m, grid, side)
     Tˢ = wall_value(ℓ, m, grid, side, df.surface_temperature, clock)
-    u  = near_wall_velocity(i, j, k, grid, side, df.direction, fields, df.filtered_velocities)
     U² = wall_wind_speed²(i, j, k, grid, side, df.direction, fields, df.filtered_velocities)
     Uᵍ² = gustiness_squared(i, j, k, grid, df.gustiness, fields)
-    Ũ  = sqrt(U² + Uᵍ²)
+    Ũ = sqrt(U² + Uᵍ²)
     constants = df.thermodynamic_constants
     pˢ = wall_air_pressure(i, j, k, grid, side, df.direction, fields, constants)
     ρˢ = surface_density(pˢ, Tˢ, constants)
     Cᴰ = bulk_coefficient(i, j, k, grid, side, df.coefficient, fields, Tˢ, df.filtered_velocities, pˢ, Uᵍ²)
     qᵈ = @inbounds fields.ρᵈ[i, j, k] / fields.ρ[i, j, k]
-    return outward_flux_sign(side) * qᵈ * ρˢ * Cᴰ * Ũ * u
+    γ = qᵈ * ρˢ * Cᴰ * Ũ
+    return γ, fields, i, j, k
+end
+
+@inline function OceananigansBC.getbc(df::BulkDragFunction, ℓ::Integer, m::Integer,
+                                      grid::AbstractGrid, clock, model_fields, dynamics_fields)
+    γ, fields, i, j, k = bulk_drag_transfer_velocity(df, ℓ, m, grid, clock, model_fields, dynamics_fields)
+    u = near_wall_velocity(i, j, k, grid, df.side, df.direction, fields, df.filtered_velocities)
+    return outward_flux_sign(df.side) * γ * u
 end
 
 const BulkDragBoundaryCondition = BoundaryCondition{<:Flux, <:BulkDragFunction}
+
+# With instantaneous velocities the drag is linear in the near-wall velocity, `J = λ u` with
+# `λ = ± γ` (see `AtmosphereModels.specific_flux_split`): no explicit flux, and a deferred
+# split-explicit solve takes all of it implicitly on the live post-loop velocity
+# `ϕ⁺ / ρᵈ⁺_stag`, guaranteeing passivity and thin-cell stability. The speed in `γ` is lagged,
+# as in Oceananigans' `BulkDragFunction`.
+const UnfilteredExplicitBulkDragBC =
+    BoundaryCondition{<:Flux{<:ExplicitTimeDiscretization}, <:BulkDragFunction{<:Any, <:Any, <:Any, <:Any, <:Any, Nothing}}
+
+AtmosphereModels.has_explicit_flux(::UnfilteredExplicitBulkDragBC) = false
+AtmosphereModels.has_specific_implicit_flux_coefficient(::UnfilteredExplicitBulkDragBC) = true
+
+@inline function AtmosphereModels.specific_flux_split(bc::UnfilteredExplicitBulkDragBC, boundary, i, j, k,
+                                                      grid, c, clock, model_fields, dynamics_fields)
+    df = bc.condition
+    γ = first(bulk_drag_transfer_velocity(df, i, j, grid, clock, model_fields, dynamics_fields))
+    return zero(γ), outward_flux_sign(df.side) * γ
+end
 
 #####
 ##### Convenient constructor
