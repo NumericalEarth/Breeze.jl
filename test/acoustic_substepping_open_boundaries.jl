@@ -208,6 +208,33 @@ for arch in arches
         end
     end
 
+    # A shortened step must reduce the pressure impulse, even when the imposed
+    # thermodynamic boundary jump is independent of the step length (#1296).
+    @testset "Short steps at open boundaries [$arch, $FT, $timestepper]" for FT in as_test_float_types(arch),
+                                                                             timestepper in (:AcousticRungeKutta3, :MultirateInfinitesimalStep)
+        grid = RectilinearGrid(arch, FT; size=(8, 8, 4), halo=(5, 5, 5),
+                               x=(0, 4000), y=(0, 4000), z=(0, 200),
+                               topology=(Bounded, Bounded, Bounded))
+        flow = NormalFlowBoundaryCondition(FT(0))
+        wall = ValueBoundaryCondition(FT(302))
+        boundary_conditions = (ρu = FieldBoundaryConditions(west=flow, east=flow),
+                               ρv = FieldBoundaryConditions(south=flow, north=flow),
+                               ρθ = FieldBoundaryConditions(west=wall, east=wall, south=wall, north=wall))
+
+        function wind_after_step(Δt)
+            dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization())
+            model = AtmosphereModel(grid; dynamics, timestepper, boundary_conditions)
+            set!(model; θ=300, ρ=FT(1), qᵗ=0)
+            time_step!(model, FT(Δt))
+            return maximum(abs, interior(model.velocities.u)), maximum(abs, interior(model.velocities.v))
+        end
+
+        u, v = wind_after_step(0.04)
+        u′, v′ = wind_after_step(0.004)
+        @test 0 < u′ < u / 5
+        @test 0 < v′ < v / 5
+    end
+
     #####
     ##### Per-substep open-boundary enforcement (issue #738). Three tests:
     ##### (1) `open_boundary_relaxation` kwarg propagates and is validated;

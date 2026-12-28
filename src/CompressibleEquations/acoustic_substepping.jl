@@ -2739,22 +2739,29 @@ end
 # wall value in a single kernel: target = v − cᴸ[iᴮ] = (cᴸ[iᴴ] − cᴸ[iᴮ]) / 2, plus
 # the content of the loop's (ρθ)′ there (`content_arguments` are those of `substep_content`).
 # `iᴮ` is the outermost interior cell index, `iᴴ` the adjacent halo cell index.
-@kernel function _relax_open_boundary_x!(ρ′, ρθ′, ρᴸ, ρθᴸ, iᴮ, iᴴ, α, content_arguments)
-    j, k = @index(Global, NTuple)
-    content = substep_content(iᴮ, j, k, content_arguments...)
+# Only the acoustic change in (ρθ)′ measures divergence here. The imposed wall
+# increment is independent of Δτ and later MIS stages also carry it in their
+# forcing. Subtract both from the change used by thermal divergence damping.
+@inline function relax_open_boundary_cell!(i, j, k, iᴴ, jᴴ, interval, ρ′, ρθ′, ρθ′ˢ⁻, ρᴸ, ρθᴸ, α, Gˢρᵡ, content_arguments)
+    content = substep_content(i, j, k, content_arguments...)
     @inbounds begin
-        ρ′[iᴮ, j, k]  += α * ((ρᴸ[iᴴ, j, k]  - ρᴸ[iᴮ, j, k])  / 2 - ρ′[iᴮ, j, k])
-        ρθ′[iᴮ, j, k] += α * (((ρθᴸ[iᴴ, j, k] - ρθᴸ[iᴮ, j, k]) / 2 + content) - ρθ′[iᴮ, j, k])
+        ρ′[i, j, k] += α * ((ρᴸ[iᴴ, jᴴ, k] - ρᴸ[i, j, k]) / 2 - ρ′[i, j, k])
+        increment = α * ((ρθᴸ[iᴴ, jᴴ, k] - ρθᴸ[i, j, k]) / 2 + content - ρθ′[i, j, k])
+        ρθ′[i, j, k] += increment
+        ρθ′ˢ⁻[i, j, k] += increment + interval * Gˢρᵡ[i, j, k]
     end
 end
 
-@kernel function _relax_open_boundary_y!(ρ′, ρθ′, ρᴸ, ρθᴸ, jᴮ, jᴴ, α, content_arguments)
+@kernel function _relax_open_boundary_x!(iᴮ, iᴴ, interval, args)
+    j, k = @index(Global, NTuple)
+    relax_open_boundary_cell!(iᴮ, j, k, iᴴ, j, interval, args...)
+end
+
+@kernel function _relax_open_boundary_y!(jᴮ, jᴴ, interval, west, east, Nx, args)
     i, k = @index(Global, NTuple)
-    content = substep_content(i, jᴮ, k, content_arguments...)
-    @inbounds begin
-        ρ′[i, jᴮ, k]  += α * ((ρᴸ[i, jᴴ, k]  - ρᴸ[i, jᴮ, k])  / 2 - ρ′[i, jᴮ, k])
-        ρθ′[i, jᴮ, k] += α * (((ρθᴸ[i, jᴴ, k] - ρθᴸ[i, jᴮ, k]) / 2 + content) - ρθ′[i, jᴮ, k])
-    end
+    # Count the forcing once at a corner, even though both walls relax it.
+    corner = (west & (i == 1)) | (east & (i == Nx))
+    relax_open_boundary_cell!(i, jᴮ, k, i, jᴴ, ifelse(corner, zero(interval), interval), args...)
 end
 
 # What the loop's pressure variable holds beyond the perturbation of the thermodynamic density with
@@ -2794,6 +2801,7 @@ function launch_open_boundary_relaxation!(substepper, model, stage, n)
     ρθ′ = substepper.density_potential_temperature_perturbation
     ρᴸ  = model.dynamics.dry_density
     ρθᴸ = thermodynamic_density(model.formulation)
+    ρθ′ˢ⁻ = substepper.previous_density_potential_temperature_perturbation
 
     # The forcing interval this substep has reached falls short of the stage's by this much.
     (; Δτ, Gˢρᵡ, U⁰, forcing_interval) = stage
@@ -2802,10 +2810,12 @@ function launch_open_boundary_relaxation!(substepper, model, stage, n)
     content_arguments = (substepper.stage_end_moisture_content, Gˢρᵡ, Gρᵡ, remaining_interval,
                          fast_content_arguments(substepper, model, U⁰)..., Δτ, 1 - substepper.forward_weight)
 
-    west  && launch!(arch, grid, :yz, _relax_open_boundary_x!, ρ′, ρθ′, ρᴸ, ρθᴸ, 1, 0, α, content_arguments)
-    east  && launch!(arch, grid, :yz, _relax_open_boundary_x!, ρ′, ρθ′, ρᴸ, ρθᴸ, Nx, Nx + 1, α, content_arguments)
-    south && launch!(arch, grid, :xz, _relax_open_boundary_y!, ρ′, ρθ′, ρᴸ, ρθᴸ, 1, 0, α, content_arguments)
-    north && launch!(arch, grid, :xz, _relax_open_boundary_y!, ρ′, ρθ′, ρᴸ, ρθᴸ, Ny, Ny + 1, α, content_arguments)
+    interval = Δτ * substepper.thermodynamic_tendency_factor
+    args = (ρ′, ρθ′, ρθ′ˢ⁻, ρᴸ, ρθᴸ, α, Gˢρᵡ, content_arguments)
+    west  && launch!(arch, grid, :yz, _relax_open_boundary_x!, 1, 0, interval, args)
+    east  && launch!(arch, grid, :yz, _relax_open_boundary_x!, Nx, Nx + 1, interval, args)
+    south && launch!(arch, grid, :xz, _relax_open_boundary_y!, 1, 0, interval, west, east, Nx, args)
+    north && launch!(arch, grid, :xz, _relax_open_boundary_y!, Ny, Ny + 1, interval, west, east, Nx, args)
     return nothing
 end
 
