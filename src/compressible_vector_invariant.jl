@@ -62,6 +62,7 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans.Architectures: Architectures, on_architecture
 using Oceananigans.Fields: Field
 using Oceananigans.Grids: Center, Face, Bounded, topology
+using Oceananigans.OrthogonalSphericalShellGrids: ConformalCubedSpherePanelGridOfSomeKind
 using Oceananigans.Utils: Utils, KernelParameters, launch!
 using Oceananigans.Grids: Grids, AbstractGrid, AbstractHorizontallyCurvilinearGrid, required_halo_size_x
 using Oceananigans.TimeSteppers: TimeSteppers, ExplicitTimeDiscretization
@@ -570,7 +571,7 @@ end
 @inline ℑxy_Δy_uᶜᶠᶜ(i, j, k, grid, u) = ℑyᵃᶠᵃ(i, j, k, grid, ℑxᶜᵃᵃ, Δy_qᶠᶜᶜ, u)
 
 # The density of a vorticity pairing: the density at the corner the paired u and v points share
-@inline ρζᶠᶠᶜ(i, j, k, grid, ρ, u, v) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * ζ₃ᶠᶠᶜ(i, j, k, grid, u, v)
+@inline ρζᶠᶠᶜ(i, j, k, grid, ρ, u, v) = vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * ζ₃ᶠᶠᶜ(i, j, k, grid, u, v)
 
 #####
 ##### Horizontal Lamb term, V ζ in the u equation and −U ζ in the v equation
@@ -594,19 +595,70 @@ end
 # corrections sit at the velocity points)
 @inline corner_correctionᶠᶠᶜ(i, j, k, grid, scheme, u, v) = zero(grid)
 
+#####
+##### Cube vertices of the conformal cubed sphere
+#####
+##### Three cells meet at a cube vertex. Both Lamb partners of all three edges must take the same density,
+##### vorticity and absence of deviation there, or their work does not cancel. The nested two-point
+##### interpolation of the density gives each panel a different value, so the mean of the three cells is
+##### used; the vorticity is the full three-edge circulation, which does not split into ∂x v and ∂y u; and
+##### the transverse transport is the two-point centered one. Ordinary vertices are unchanged.
+##### The outer interpolation must be two-point too, so only `core_order = 2` conserves energy on the cube.
+#####
+
+@inline at_cube_vertex(i, j, grid) = false
+@inline at_cube_vertex(i, j, grid::ConformalCubedSpherePanelGridOfSomeKind) =
+    ((i == 1) | (i == grid.Nx+1)) & ((j == 1) | (j == grid.Ny+1))
+
+@inline vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ)
+
+@inline function vertex_densityᶠᶠᶜ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, ρ)
+    # the owned cell next to the vertex and its neighbors across the two panel edges
+    i₀ = ifelse(i == 1, 1, grid.Nx)
+    j₀ = ifelse(j == 1, 1, grid.Ny)
+    iˣ = ifelse(i == 1, 0, grid.Nx+1)
+    jʸ = ifelse(j == 1, 0, grid.Ny+1)
+    ρᵛ = @inbounds (ρ[i₀, j₀, k] + ρ[iˣ, j₀, k] + ρ[i₀, jʸ, k]) / 3
+    return ifelse(at_cube_vertex(i, j, grid), ρᵛ, ℑxyᶠᶠᵃ(i, j, k, grid, ρ))
+end
+
+# The two parts ∂x v and ∂y u of the centered corner vorticity, ζ = ζᵛ - ζᵘ. At a cube vertex the
+# first holds the whole circulation and the second is zero.
+@inline core_ζᵛᶠᶠᶜ(i, j, k, grid, scheme, u, v) =
+    ifelse(at_cube_vertex(i, j, grid), ζ₃ᶠᶠᶜ(i, j, k, grid, u, v), ζᵛᶠᶠᶜ(i, j, k, grid, u, v))
+
+@inline core_ζᵘᶠᶠᶜ(i, j, k, grid, scheme, u, v) =
+    ifelse(at_cube_vertex(i, j, grid), zero(grid),
+           ζᵘᶠᶠᶜ(i, j, k, grid, u, v) - corner_correctionᶠᶠᶜ(i, j, k, grid, scheme, u, v))
+
+# Transverse transports. At a cube vertex they are the plain two-point means of the panel's own values and
+# its halo: the panel interpolation operators apply a halo-corner rule at the eastern vertices
+# (i = Nx+1, j = 1 or Ny+1) that takes another face, and the pairs then do work there.
+@inline vertex_ℑxᶠᵃᵃ(i, j, k, grid, f, args...) =
+    ifelse(at_cube_vertex(i, j, grid), (f(i-1, j, k, grid, args...) + f(i, j, k, grid, args...)) / 2,
+           ℑxᶠᵃᵃ(i, j, k, grid, f, args...))
+
+@inline vertex_ℑyᵃᶠᵃ(i, j, k, grid, f, args...) =
+    ifelse(at_cube_vertex(i, j, grid), (f(i, j-1, k, grid, args...) + f(i, j, k, grid, args...)) / 2,
+           ℑyᵃᶠᵃ(i, j, k, grid, f, args...))
+
+@inline core_Px_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, v) =
+    ifelse(at_cube_vertex(i, j, grid), vertex_ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v), Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_qᶜᶠᶜ, v))
+
+@inline core_Py_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, u) =
+    ifelse(at_cube_vertex(i, j, grid), vertex_ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u), Pyᵃᶠᵃ(i, j, k, grid, scheme, Δy_qᶠᶜᶜ, u))
+
 @inline ρζᵛ_Px_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * ζᵛᶠᶠᶜ(i, j, k, grid, u, v) * Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_qᶜᶠᶜ, v)
+    vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * core_ζᵛᶠᶠᶜ(i, j, k, grid, scheme, u, v) * core_Px_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, v)
 
 @inline ρζᵘ_ℑx_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * (ζᵘᶠᶠᶜ(i, j, k, grid, u, v) - corner_correctionᶠᶠᶜ(i, j, k, grid, scheme, u, v)) *
-    ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v)
+    vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * core_ζᵘᶠᶠᶜ(i, j, k, grid, scheme, u, v) * vertex_ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v)
 
 @inline ρζᵘ_Py_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * (ζᵘᶠᶠᶜ(i, j, k, grid, u, v) - corner_correctionᶠᶠᶜ(i, j, k, grid, scheme, u, v)) *
-    Pyᵃᶠᵃ(i, j, k, grid, scheme, Δy_qᶠᶜᶜ, u)
+    vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * core_ζᵘᶠᶠᶜ(i, j, k, grid, scheme, u, v) * core_Py_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, u)
 
 @inline ρζᵛ_ℑy_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * ζᵛᶠᶠᶜ(i, j, k, grid, u, v) * ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u)
+    vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * core_ζᵛᶠᶠᶜ(i, j, k, grid, scheme, u, v) * vertex_ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u)
 
 @inline x_lamb_term(i, j, k, grid, scheme::CVI, ρ, u, v) =
     + Axᶠᶜᶜ(i, j, k, grid) * V⁻¹ᶠᶜᶜ(i, j, k, grid) * (ℑyᵃᶜᵃ(i, j, k, grid, ρζᵛ_Px_Δx_vᶠᶠᶜ, scheme, ρ, u, v) -
@@ -704,8 +756,8 @@ end
     return biased_interpolate_xᶜᶠᶜ(i, j, k, grid, scheme.vorticity_scheme, bias(û), ψ, smoothness_stencil(scheme.vorticity_stencil, ψ), u, v)
 end
 
-@inline ρ_ℑx_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, ρ, v) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_qᶜᶠᶜ, v)
-@inline ρ_ℑy_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, ρ, u) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * Pyᵃᶠᵃ(i, j, k, grid, scheme, Δy_qᶠᶜᶜ, u)
+@inline ρ_ℑx_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, ρ, v) = vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_qᶜᶠᶜ, v)
+@inline ρ_ℑy_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, ρ, u) = vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * Pyᵃᶠᵃ(i, j, k, grid, scheme, Δy_qᶠᶜᶜ, u)
 
 # The reconstructed vorticity is read at the nearest interior point beyond a wall (see `interior_cell`)
 @inline function Δx_v_ζᶜᶠᶜ(i, j, k, grid, scheme, u, v)
@@ -720,8 +772,8 @@ end
     return Δy_qᶠᶜᶜ(i, j, k, grid, u) * reconstructed_vorticityᶠᶜᶜ(i′, j′, k, grid, scheme, u, v)
 end
 
-@inline ρ_ℑx_Δx_v_ζᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_v_ζᶜᶠᶜ, scheme, u, v)
-@inline ρ_ℑy_Δy_u_ζᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) = ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * Pyᵃᶠᵃ(i, j, k, grid, scheme, Δy_u_ζᶠᶜᶜ, scheme, u, v)
+@inline ρ_ℑx_Δx_v_ζᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) = vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_v_ζᶜᶠᶜ, scheme, u, v)
+@inline ρ_ℑy_Δy_u_ζᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) = vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * Pyᵃᶠᵃ(i, j, k, grid, scheme, Δy_u_ζᶠᶜᶜ, scheme, u, v)
 
 # Corner pairing: the corner vorticity plus the deviations of the reconstructions at the velocity points
 # from their centered counterparts, averaged back to the corner. The deviations carry the odd
@@ -797,10 +849,10 @@ end
 # (The deviation terms are dissipative corrections: they keep the two-point interpolations, which cost a
 # quarter of the reconstructions of the core interpolation and are their own transposes.)
 @inline ρwʸ_ℑx_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v)
+    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v)
 
 @inline ρwˣ_ℑy_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * x_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u)
+    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * x_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u)
 
 # Each deviation is read five times per tendency point, and each read is a WENO reconstruction, unless the
 # model stored them first (see `update_vorticity_deviations!`).
@@ -815,10 +867,10 @@ end
     Δy_qᶠᶜᶜ(i, j, k, grid, u) * stored_y_deviationᶠᶜᶜ(i, j, k, grid, scheme.vorticity_deviations, scheme, u, v)
 
 @inline ρwˣ_ℑx_Δx_v_devᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * x_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑxᶠᵃᵃ(i, j, k, grid, Δx_v_devᶜᶠᶜ, scheme, u, v)
+    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * x_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑxᶠᵃᵃ(i, j, k, grid, Δx_v_devᶜᶠᶜ, scheme, u, v)
 
 @inline ρwʸ_ℑy_Δy_u_devᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    ℑxyᶠᶠᵃ(i, j, k, grid, ρ) * y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑyᵃᶠᵃ(i, j, k, grid, Δy_u_devᶠᶜᶜ, scheme, u, v)
+    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑyᵃᶠᵃ(i, j, k, grid, Δy_u_devᶠᶜᶜ, scheme, u, v)
 
 @inline function x_lamb_term(i, j, k, grid, scheme::UpwindPairedVorticity, ρ, u, v)
     corner = ℑyᵃᶜᵃ(i, j, k, grid, ρζᵛ_Px_Δx_vᶠᶠᶜ, scheme, ρ, u, v) - Pyᵃᶜᵃ(i, j, k, grid, scheme, ρζᵘ_ℑx_Δx_vᶠᶠᶜ, scheme, ρ, u, v)
