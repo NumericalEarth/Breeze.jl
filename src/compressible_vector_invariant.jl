@@ -71,7 +71,7 @@ using Oceananigans.Operators:
     Axᶠᶜᶜ, Axᶠᶜᶠ, Ayᶜᶠᶜ, Ayᶜᶠᶠ, Azᶜᶜᶠ, Azᶠᶜᶠ, Azᶜᶠᶠ,
     Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ, Vᶜᶜᶜ,
     V⁻¹ᶠᶜᶜ, V⁻¹ᶜᶠᶜ, V⁻¹ᶜᶜᶠ, Az⁻¹ᶠᶠᶜ,
-    Δxᶜᶜᶠ, Δyᶜᶜᶠ,
+    Δxᶜᶜᶠ, Δyᶜᶜᶠ, Δxᶠᶜᶜ, Δyᶜᶠᶜ,
     Δx_qᶠᶜᶜ, Δx_qᶜᶠᶜ, Δx_qᶜᶜᶠ, Δy_qᶠᶜᶜ, Δy_qᶜᶠᶜ, Δy_qᶜᶜᶠ, Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ, Az_qᶜᶜᶠ,
     δxᶜᶜᶜ, δyᶜᶜᶜ, δzᶜᶜᶜ, δxᶠᶠᶜ, δyᶠᶠᶜ, δxᶠᵃᵃ, δyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, δzᵃᵃᶠ,
     ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ, ℑxyᶠᶠᵃ, ℑxzᶠᵃᶠ, ℑyzᵃᶠᶠ,
@@ -723,6 +723,61 @@ Base.summary(::MomentumStencil) = "MomentumStencil"
 @inline with_momentum_args(::typeof(ζᵛᶠᶠᶜ)) = ζᵛ_momentum_argsᶠᶠᶜ
 @inline with_momentum_args(::typeof(negative_ζᵘᶠᶠᶜ)) = negative_ζᵘ_momentum_argsᶠᶠᶜ
 
+#####
+##### The transport that biases a reconstruction, and the upwind pairing where it changes sign
+#####
+##### In the upwind pairing the deviation at a u point multiplies the transports `ℑx(Δx v)` of the two corners
+##### it pairs through, weighted by `wʸ`, and none at a cube vertex. The bias takes the sign of the same weighted
+##### mean, not of the four-point mean: the two differ where the weights differ, and next to a cube vertex,
+##### where only one corner counts.
+#####
+##### A consistent sign is not enough for a continuous tendency: the pairing hands the deviation of a point to
+##### the equations of its partners with the point's *own* velocity, which need not vanish with the transport.
+##### The deviation itself is therefore multiplied by `m² / (m² + (u₀ Δ)²)`, which vanishes (with its slope)
+##### where the transport `m` does, so that the side taken there does not matter. Any factor that both partners
+##### share leaves the work of the pairing unchanged.
+#####
+
+# u₀ (m s⁻¹): transports slower than this are barely upwinded
+const deviation_velocity_scale = 0.1
+
+@inline y_bias_transportᶠᶜᶜ(i, j, k, grid, scheme, u, v) = ℑxy_Δx_vᶠᶜᶜ(i, j, k, grid, v)
+@inline x_bias_transportᶜᶠᶜ(i, j, k, grid, scheme, u, v) = ℑxy_Δy_uᶜᶠᶜ(i, j, k, grid, u)
+
+@inline function y_bias_transportᶠᶜᶜ(i, j, k, grid, scheme::UpwindPairedVorticity, u, v)
+    w⁻ = !at_cube_vertex(i, j,   grid) * y_deviation_weightᶠᶠᶜ(i, j,   k, grid, u, v)
+    w⁺ = !at_cube_vertex(i, j+1, grid) * y_deviation_weightᶠᶠᶜ(i, j+1, k, grid, u, v)
+    m⁻ = ℑxᶠᵃᵃ(i, j,   k, grid, Δx_qᶜᶠᶜ, v)
+    m⁺ = ℑxᶠᵃᵃ(i, j+1, k, grid, Δx_qᶜᶠᶜ, v)
+    return (w⁻ * m⁻ + w⁺ * m⁺) / (w⁻ + w⁺)
+end
+
+@inline function x_bias_transportᶜᶠᶜ(i, j, k, grid, scheme::UpwindPairedVorticity, u, v)
+    w⁻ = !at_cube_vertex(i,   j, grid) * x_deviation_weightᶠᶠᶜ(i,   j, k, grid, u, v)
+    w⁺ = !at_cube_vertex(i+1, j, grid) * x_deviation_weightᶠᶠᶜ(i+1, j, k, grid, u, v)
+    m⁻ = ℑyᵃᶠᵃ(i,   j, k, grid, Δy_qᶠᶜᶜ, u)
+    m⁺ = ℑyᵃᶠᵃ(i+1, j, k, grid, Δy_qᶠᶜᶜ, u)
+    return (w⁻ * m⁻ + w⁺ * m⁺) / (w⁻ + w⁺)
+end
+
+@inline function transport_taper(m, m₀)
+    m² = m^2
+    return m² / (m² + m₀^2)
+end
+
+@inline y_deviation_taperᶠᶜᶜ(i, j, k, grid, scheme, u, v) = one(grid)
+@inline x_deviation_taperᶜᶠᶜ(i, j, k, grid, scheme, u, v) = one(grid)
+
+@inline function y_deviation_taperᶠᶜᶜ(i, j, k, grid, scheme::UpwindPairedVorticity, u, v)
+    m = y_bias_transportᶠᶜᶜ(i, j, k, grid, scheme, u, v)
+    return transport_taper(m, convert(eltype(grid), deviation_velocity_scale) * Δxᶠᶜᶜ(i, j, k, grid))
+end
+
+@inline function x_deviation_taperᶜᶠᶜ(i, j, k, grid, scheme::UpwindPairedVorticity, u, v)
+    m = x_bias_transportᶜᶠᶜ(i, j, k, grid, scheme, u, v)
+    return transport_taper(m, convert(eltype(grid), deviation_velocity_scale) * Δyᶜᶠᶜ(i, j, k, grid))
+end
+
 @inline reconstructed_vorticityᶠᶜᶜ(i, j, k, grid, scheme, u, v, momentum) =
     stencil_reconstructed_vorticityᶠᶜᶜ(i, j, k, grid, scheme, scheme.vorticity_stencil, u, v, momentum)
 
@@ -733,25 +788,25 @@ Base.summary(::MomentumStencil) = "MomentumStencil"
 @inline stencil_reconstructed_vorticityᶜᶠᶜ(i, j, k, grid, scheme, stencil, u, v, momentum) = reconstructed_vorticityᶜᶠᶜ(i, j, k, grid, scheme, u, v)
 
 @inline function stencil_reconstructed_vorticityᶠᶜᶜ(i, j, k, grid, scheme, ::MomentumStencil, u, v, momentum)
-    v̂ = ℑxy_Δx_vᶠᶜᶜ(i, j, k, grid, v)
+    v̂ = y_bias_transportᶠᶜᶜ(i, j, k, grid, scheme, u, v)
     ψ = with_momentum_args(y_reconstructed_vorticity(scheme))
     return biased_interpolate_yᶠᶜᶜ(i, j, k, grid, scheme.vorticity_scheme, bias(v̂), ψ, VelocityStencil(), momentum.ρu, momentum.ρv, u, v)
 end
 
 @inline function stencil_reconstructed_vorticityᶜᶠᶜ(i, j, k, grid, scheme, ::MomentumStencil, u, v, momentum)
-    û = ℑxy_Δy_uᶜᶠᶜ(i, j, k, grid, u)
+    û = x_bias_transportᶜᶠᶜ(i, j, k, grid, scheme, u, v)
     ψ = with_momentum_args(x_reconstructed_vorticity(scheme))
     return biased_interpolate_xᶜᶠᶜ(i, j, k, grid, scheme.vorticity_scheme, bias(û), ψ, VelocityStencil(), momentum.ρu, momentum.ρv, u, v)
 end
 
 @inline function reconstructed_vorticityᶠᶜᶜ(i, j, k, grid, scheme, u, v)
-    v̂ = ℑxy_Δx_vᶠᶜᶜ(i, j, k, grid, v)
+    v̂ = y_bias_transportᶠᶜᶜ(i, j, k, grid, scheme, u, v)
     ψ = y_reconstructed_vorticity(scheme)
     return biased_interpolate_yᶠᶜᶜ(i, j, k, grid, scheme.vorticity_scheme, bias(v̂), ψ, smoothness_stencil(scheme.vorticity_stencil, ψ), u, v)
 end
 
 @inline function reconstructed_vorticityᶜᶠᶜ(i, j, k, grid, scheme, u, v)
-    û = ℑxy_Δy_uᶜᶠᶜ(i, j, k, grid, u)
+    û = x_bias_transportᶜᶠᶜ(i, j, k, grid, scheme, u, v)
     ψ = x_reconstructed_vorticity(scheme)
     return biased_interpolate_xᶜᶠᶜ(i, j, k, grid, scheme.vorticity_scheme, bias(û), ψ, smoothness_stencil(scheme.vorticity_stencil, ψ), u, v)
 end
@@ -784,7 +839,7 @@ end
 #
 # The divisor is floored rather than guarded by `ifelse`: both sides of an `ifelse` are evaluated, so a
 # guarded `u²/(u² + v²)` still divides by zero at rest and poisons the reverse pass. `(u² + δ/2)/(u² + v² + δ)`
-# is smooth, keeps wˣ + wʸ = 1 (with wʸ = 1 − wˣ), and tends to ½ at rest, where the deviations it weights vanish.
+# is smooth, keeps wˣ + wʸ = 1 to round-off, and tends to ½ at rest, where the deviations it weights vanish.
 # δ is the square of a velocity, in (m s⁻¹)², far below resolved flow and far above underflow in Float32.
 const deviation_weight_floor = 1e-6
 
@@ -799,7 +854,13 @@ end
     return transport_share(û², v̂²)
 end
 
-@inline y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) = 1 - x_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v)
+# The share of `v` is computed from the same formula, not as `1 - wˣ`: that difference rounds to zero in
+# Float32 when `v ≪ u`, and the y bias transport is normalized by the sum of two of these shares.
+@inline function y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v)
+    û² = ℑyᵃᶠᵃ(i, j, k, grid, u)^2
+    v̂² = ℑxᶠᵃᵃ(i, j, k, grid, v)^2
+    return transport_share(v̂², û²)
+end
 
 # The pairings also read deviations one point beyond a wall, at velocity points outside the domain, where
 # the reconstruction has no data and returns NaN. Those reads only reach the tendency of the wall-normal
@@ -813,29 +874,33 @@ end
 @inline function y_vorticity_deviationᶠᶜᶜ(i, j, k, grid, scheme, u, v)
     i′ = interior_face(i, size(grid, 1), topology(grid, 1))
     j′ = interior_cell(j, size(grid, 2), topology(grid, 2))
-    return reconstructed_vorticityᶠᶜᶜ(i′, j′, k, grid, scheme, u, v) -
-           symmetric_interpolate_yᶠᶜᶜ(i′, j′, k, grid, scheme.centered_vorticity_scheme, y_reconstructed_vorticity(scheme), u, v)
+    δζ = reconstructed_vorticityᶠᶜᶜ(i′, j′, k, grid, scheme, u, v) -
+         symmetric_interpolate_yᶠᶜᶜ(i′, j′, k, grid, scheme.centered_vorticity_scheme, y_reconstructed_vorticity(scheme), u, v)
+    return y_deviation_taperᶠᶜᶜ(i′, j′, k, grid, scheme, u, v) * δζ
 end
 
 @inline function x_vorticity_deviationᶜᶠᶜ(i, j, k, grid, scheme, u, v)
     i′ = interior_cell(i, size(grid, 1), topology(grid, 1))
     j′ = interior_face(j, size(grid, 2), topology(grid, 2))
-    return reconstructed_vorticityᶜᶠᶜ(i′, j′, k, grid, scheme, u, v) -
-           symmetric_interpolate_xᶜᶠᶜ(i′, j′, k, grid, scheme.centered_vorticity_scheme, x_reconstructed_vorticity(scheme), u, v)
+    δζ = reconstructed_vorticityᶜᶠᶜ(i′, j′, k, grid, scheme, u, v) -
+         symmetric_interpolate_xᶜᶠᶜ(i′, j′, k, grid, scheme.centered_vorticity_scheme, x_reconstructed_vorticity(scheme), u, v)
+    return x_deviation_taperᶜᶠᶜ(i′, j′, k, grid, scheme, u, v) * δζ
 end
 
 @inline function y_vorticity_deviationᶠᶜᶜ(i, j, k, grid, scheme, u, v, momentum)
     i′ = interior_face(i, size(grid, 1), topology(grid, 1))
     j′ = interior_cell(j, size(grid, 2), topology(grid, 2))
-    return reconstructed_vorticityᶠᶜᶜ(i′, j′, k, grid, scheme, u, v, momentum) -
-           symmetric_interpolate_yᶠᶜᶜ(i′, j′, k, grid, scheme.centered_vorticity_scheme, y_reconstructed_vorticity(scheme), u, v)
+    δζ = reconstructed_vorticityᶠᶜᶜ(i′, j′, k, grid, scheme, u, v, momentum) -
+         symmetric_interpolate_yᶠᶜᶜ(i′, j′, k, grid, scheme.centered_vorticity_scheme, y_reconstructed_vorticity(scheme), u, v)
+    return y_deviation_taperᶠᶜᶜ(i′, j′, k, grid, scheme, u, v) * δζ
 end
 
 @inline function x_vorticity_deviationᶜᶠᶜ(i, j, k, grid, scheme, u, v, momentum)
     i′ = interior_cell(i, size(grid, 1), topology(grid, 1))
     j′ = interior_face(j, size(grid, 2), topology(grid, 2))
-    return reconstructed_vorticityᶜᶠᶜ(i′, j′, k, grid, scheme, u, v, momentum) -
-           symmetric_interpolate_xᶜᶠᶜ(i′, j′, k, grid, scheme.centered_vorticity_scheme, x_reconstructed_vorticity(scheme), u, v)
+    δζ = reconstructed_vorticityᶜᶠᶜ(i′, j′, k, grid, scheme, u, v, momentum) -
+         symmetric_interpolate_xᶜᶠᶜ(i′, j′, k, grid, scheme.centered_vorticity_scheme, x_reconstructed_vorticity(scheme), u, v)
+    return x_deviation_taperᶜᶠᶜ(i′, j′, k, grid, scheme, u, v) * δζ
 end
 
 @inline corner_correctionᶠᶠᶜ(i, j, k, grid, scheme::CornerPairedVorticity, u, v) =

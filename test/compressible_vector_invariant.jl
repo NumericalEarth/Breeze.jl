@@ -8,6 +8,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using Enzyme
 using Breeze.Advection: x_divergence_term, mass_flux_divergenceᶜᶜᶜ
 using Breeze.AtmosphereModels: x_momentum_flux_divergence, y_momentum_flux_divergence, z_momentum_flux_divergence
 using Oceananigans
@@ -398,6 +399,14 @@ end
         @test abs(share(û², v̂²) - û² / s) ≤ δ / (2 * (s + δ)) + 4 * eps(FT)
         @test abs(share(û², v̂²) + share(v̂², û²) - 1) ≤ 4 * eps(FT)
     end
+
+    # At equal component speeds the derivative of the y share with respect to (u, v) is (-1, +1) / (2 + δ).
+    # A share selected between `b` and `1 - b` by the smaller speed gives the opposite sign there under Enzyme.
+    grid = RectilinearGrid(default_arch, FT; size = (4, 4, 4), extent = (1, 1, 1))
+    y_share(u, v, grid) = Breeze.Advection.y_deviation_weightᶠᶠᶜ(1, 1, 1, grid, u, v)
+    (du, dv, _), = Enzyme.autodiff(Enzyme.Reverse, y_share, Enzyme.Active, Enzyme.Active(one(FT)), Enzyme.Active(one(FT)), Enzyme.Const(grid))
+    @test du ≈ -1 / (2 + δ) rtol = 8 * eps(FT)
+    @test dv ≈ +1 / (2 + δ) rtol = 8 * eps(FT)
 
     # Smooth through rest: nearby states have nearby shares
     @test abs(share(FT(1e-10), zero(FT)) - half) < FT(1e-3)
