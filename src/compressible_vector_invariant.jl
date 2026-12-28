@@ -164,6 +164,21 @@ flow (Hollingsworth et al. 1983); kept for reference and analysis.
 """
 struct AveragedVorticityPairing end
 
+"""
+$(TYPEDEF)
+
+Unpaired upwinding of the reconstructed vorticity: each velocity point takes the centered corner form
+plus the deviation of its own reconstruction from the centered counterpart, times its own transverse
+transport. Unlike the symmetric pairings the deviation does work, so it removes kinetic energy of
+grid-scale shear as flux-form upwinding does (energy is no longer conserved). `self_part` as in
+[`UpwindVorticityPairing`](@ref).
+"""
+struct UnpairedVorticityUpwinding{S} end
+
+UnpairedVorticityUpwinding(; self_part = true) = UnpairedVorticityUpwinding{self_part}()
+
+Base.summary(::UnpairedVorticityUpwinding{S}) where S = string("UnpairedVorticityUpwinding(self_part=", S, ")")
+
 #####
 ##### Gradient-form upwinding of the kinetic energy gradient
 #####
@@ -240,12 +255,14 @@ const SplitCVI = CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:SplitVer
 const UnsplitCVI = CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:UnsplitVerticalAdvection}
 const CornerPairedVorticity = CVI{<:Any, <:Any, <:AbstractAdvectionScheme, <:Any, <:Any, <:Any, <:Any, <:Any, <:CornerVorticityPairing}
 const UpwindPairedVorticity = CVI{<:Any, <:Any, <:AbstractAdvectionScheme, <:Any, <:Any, <:Any, <:Any, <:Any, <:UpwindVorticityPairing}
+const UnpairedVorticity = CVI{<:Any, <:Any, <:AbstractAdvectionScheme, <:Any, <:Any, <:Any, <:Any, <:Any, <:UnpairedVorticityUpwinding}
 const AveragedPairedVorticity = CVI{<:Any, <:Any, <:AbstractAdvectionScheme, <:Any, <:Any, <:Any, <:Any, <:Any, <:AveragedVorticityPairing}
 
 # How far beyond its own stencil a reconstructed vorticity is read by the pairing: the upwind pairing
 # averages the partners' deviations with two-point interpolations (one point), the corner and averaged
 # pairings interpolate them with the core scheme (its buffer).
 pairing_reach(::UpwindVorticityPairing, core_scheme) = 1  # (both self_part choices)
+pairing_reach(::UnpairedVorticityUpwinding, core_scheme) = 1
 pairing_reach(pairing, core_scheme) = reconstruction_buffer(core_scheme)
 pairing_reach(::Nothing, core_scheme) = 1
 
@@ -529,6 +546,59 @@ end
 @inline Pyᵃᶠᵃ(i, j, k, grid, scheme, f, args...) = symmetric_interpolate_yᶠᶠᶜ(i, j, k, grid, scheme.core_scheme, f, args...)
 @inline Pyᵃᶜᵃ(i, j, k, grid, scheme, f, args...) = symmetric_interpolate_yᶠᶜᶜ(i, j, k, grid, scheme.core_scheme, f, args...)
 
+# On the cubed sphere the wide centered interpolation reads across panel corners next to a vertex, where the
+# pairing then does work. `P` is written as the two-point mean `M` plus antisymmetric differences of first
+# differences, (P b)ₚ = M bₚ + Σₖ eₖ (αₚ₊ₖ dₚ₊ₖ - αₚ₋ₖ dₚ₋ₖ), whose weight α is defined at the velocity
+# points. `Pᵀ` is its exact transpose for any α, so the pairing stays symmetric, and both preserve constants.
+# With α = 1 they are the centered interpolation of order 2n. α is 0 within n-1 cells of a vertex (where the
+# stencils would read a corner) and 1 elsewhere. At that switch the error eₖ Δα d is first order, in a few cells
+# around each vertex; everywhere else the interpolation has order 2n. (Ramps of α were tried: over four cells the
+# vertex error is still larger than that of the two-point mean, and over a fixed fraction of the panel the high
+# order is lost in all of it.)
+const WideCore = Union{Centered{2}, Centered{3}, Centered{4}}
+const CubeGrid = ConformalCubedSpherePanelGridOfSomeKind
+
+@inline core_weights(::Centered{2}, FT) = (FT(-1/16),)
+@inline core_weights(::Centered{3}, FT) = (FT(-22/256), FT(3/256))
+@inline core_weights(::Centered{4}, FT) = (FT(-201/2048), FT(44/2048), FT(-5/2048))
+
+# Twice the position of a velocity point in cell units from the southwest corner of its panel
+@inline α_vpoint(i, j, grid, n) = vertex_taper(2i - 1, 2j - 2, grid, n)
+@inline α_upoint(i, j, grid, n) = vertex_taper(2i - 2, 2j - 1, grid, n)
+
+# `X`, `Y`: twice the position; `d`: twice the Chebyshev distance to the nearest vertex
+@inline vertex_taper(X, Y, grid, n) = max(min(X, 2 * grid.Nx - X), min(Y, 2 * grid.Ny - Y)) > 2n
+
+# corners (Face) → velocity points (Center) along the direction, α at the targets
+for (name, weight, di, dj) in ((:Pxᶜᵃᵃ, :α_vpoint, 1, 0), (:Pyᵃᶜᵃ, :α_upoint, 0, 1))
+    @eval @inline function $name(i, j, k, grid::CubeGrid, scheme::CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:WideCore}, f, args...)
+        e = core_weights(scheme.core_scheme, eltype(grid))
+        P = (f(i, j, k, grid, args...) + f(i+$di, j+$dj, k, grid, args...)) / 2
+        for m in 1:length(e)
+            ip, jp, im, jm = i + m * $di, j + m * $dj, i - m * $di, j - m * $dj
+            d⁺ = f(ip+$di, jp+$dj, k, grid, args...) - f(ip, jp, k, grid, args...)
+            d⁻ = f(im+$di, jm+$dj, k, grid, args...) - f(im, jm, k, grid, args...)
+            P += e[m] * ($weight(ip, jp, grid, length(e)) * d⁺ - $weight(im, jm, grid, length(e)) * d⁻)
+        end
+        return P
+    end
+end
+
+# velocity points (Center) → corners (Face) along the direction, α at the sources
+for (name, weight, di, dj) in ((:Pxᶠᵃᵃ, :α_vpoint, 1, 0), (:Pyᵃᶠᵃ, :α_upoint, 0, 1))
+    @eval @inline function $name(i, j, k, grid::CubeGrid, scheme::CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:WideCore}, f, args...)
+        e = core_weights(scheme.core_scheme, eltype(grid))
+        i⁻, j⁻ = i - $di, j - $dj
+        P = (f(i⁻, j⁻, k, grid, args...) + f(i, j, k, grid, args...)) / 2
+        for m in 1:length(e)
+            δ⁻ = f(i⁻ - m * $di, j⁻ - m * $dj, k, grid, args...) - f(i⁻ + m * $di, j⁻ + m * $dj, k, grid, args...)
+            δ⁺ = f(i - m * $di, j - m * $dj, k, grid, args...) - f(i + m * $di, j + m * $dj, k, grid, args...)
+            P += e[m] * ($weight(i⁻, j⁻, grid, length(e)) * δ⁻ - $weight(i, j, grid, length(e)) * δ⁺)
+        end
+        return P
+    end
+end
+
 # Kinetic energy of the cell: the volume-weighted average of the kinetic energies of its faces, the
 # weighting under which the face-density-weighted kinetic energy Σ V ℑρ u²/2 responds to the
 # continuity equation as Σ V ρₜ K. On a uniform grid this is ½(ℑˣu² + ℑʸv² + ℑᶻw²).
@@ -675,8 +745,9 @@ end
 
 x_reconstructed_vorticity(scheme) = ζ₃ᶠᶠᶜ
 y_reconstructed_vorticity(scheme) = ζ₃ᶠᶠᶜ
-x_reconstructed_vorticity(::CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, UpwindVorticityPairing{true}}) = ζᵛᶠᶠᶜ
-y_reconstructed_vorticity(::CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, UpwindVorticityPairing{true}}) = negative_ζᵘᶠᶠᶜ
+const SelfPartVorticity = CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Union{UpwindVorticityPairing{true}, UnpairedVorticityUpwinding{true}}}
+x_reconstructed_vorticity(::SelfPartVorticity) = ζᵛᶠᶠᶜ
+y_reconstructed_vorticity(::SelfPartVorticity) = negative_ζᵘᶠᶠᶜ
 
 """
 $(TYPEDEF)
@@ -884,6 +955,21 @@ end
     own = stored_x_deviationᶜᶠᶜ(i, j, k, grid, scheme.vorticity_deviations, scheme, u, v) * ℑxᶜᵃᵃ(i, j, k, grid, ρwˣ_ℑy_Δy_uᶠᶠᶜ, scheme, ρ, u, v)
     partners = ℑxᶜᵃᵃ(i, j, k, grid, ρwʸ_ℑy_Δy_u_devᶠᶠᶜ, scheme, ρ, u, v)
     return - Ayᶜᶠᶜ(i, j, k, grid) * V⁻¹ᶜᶠᶜ(i, j, k, grid) * (corner + own + partners)
+end
+
+# Unpaired upwinding: the centered core plus each point's own deviation times its own transverse mass flux
+@inline function x_lamb_term(i, j, k, grid, scheme::UnpairedVorticity, ρ, u, v)
+    corner = ℑyᵃᶜᵃ(i, j, k, grid, ρζᵛ_Px_Δx_vᶠᶠᶜ, scheme, ρ, u, v) - Pyᵃᶜᵃ(i, j, k, grid, scheme, ρζᵘ_ℑx_Δx_vᶠᶠᶜ, scheme, ρ, u, v)
+    own = stored_y_deviationᶠᶜᶜ(i, j, k, grid, scheme.vorticity_deviations, scheme, u, v) *
+          ℑxᶠᵃᵃ(i, j, k, grid, ρ) * ℑxᶠᵃᵃ(i, j, k, grid, ℑyᵃᶜᵃ, Δx_qᶜᶠᶜ, v)
+    return Axᶠᶜᶜ(i, j, k, grid) * V⁻¹ᶠᶜᶜ(i, j, k, grid) * (corner + own)
+end
+
+@inline function y_lamb_term(i, j, k, grid, scheme::UnpairedVorticity, ρ, u, v)
+    corner = Pxᶜᵃᵃ(i, j, k, grid, scheme, ρζᵛ_ℑy_Δy_uᶠᶠᶜ, scheme, ρ, u, v) - ℑxᶜᵃᵃ(i, j, k, grid, ρζᵘ_Py_Δy_uᶠᶠᶜ, scheme, ρ, u, v)
+    own = stored_x_deviationᶜᶠᶜ(i, j, k, grid, scheme.vorticity_deviations, scheme, u, v) *
+          ℑyᵃᶠᵃ(i, j, k, grid, ρ) * ℑyᵃᶠᵃ(i, j, k, grid, ℑxᶜᵃᵃ, Δy_qᶠᶜᶜ, u)
+    return - Ayᶜᶠᶜ(i, j, k, grid) * V⁻¹ᶜᶠᶜ(i, j, k, grid) * (corner + own)
 end
 
 # Averaged pairing: each pair takes ½(ζᵘ + ζᵛ) of the reconstructions at its two points
@@ -1186,7 +1272,9 @@ const HCG = AbstractHorizontallyCurvilinearGrid
 
 AtmosphereModels.validate_momentum_advection(scheme::CVI, grid) = scheme
 
-AtmosphereModels.validate_momentum_advection(scheme::UpwindPairedVorticity, grid) =
+const StoredDeviationVorticity = Union{UpwindPairedVorticity, UnpairedVorticity}
+
+AtmosphereModels.validate_momentum_advection(scheme::StoredDeviationVorticity, grid) =
     with_vorticity_deviations(scheme, (x = Field{Center, Face, Center}(grid), y = Field{Face, Center, Center}(grid)))
 
 with_vorticity_deviations(s::CVI{N, FT}, deviations) where {N, FT} =
@@ -1203,7 +1291,7 @@ Utils._getregion(s::CVI, i) = Utils.getregion(s, i)
     @inbounds d.y[i, j, k] = y_vorticity_deviationᶠᶜᶜ(i, j, k, grid, scheme, u, v, momentum)
 end
 
-function AtmosphereModels.update_advection_auxiliaries!(scheme::UpwindPairedVorticity, grid, velocities, momentum)
+function AtmosphereModels.update_advection_auxiliaries!(scheme::StoredDeviationVorticity, grid, velocities, momentum)
     isnothing(scheme.vorticity_deviations) && return nothing
     Nx, Ny, Nz = size(grid)
     # One point past the interior each way: the deviations of the neighboring velocity points of a pair
