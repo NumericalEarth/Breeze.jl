@@ -14,6 +14,7 @@ Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 RRTMGP = "a01a1ee8-cea4-48fc-987c-fc7878d79da1"
 
 [sources]
+Oceananigans = {url = "https://github.com/CliMA/Oceananigans.jl", rev = "ncc/simplify-source"}
 Breeze = {path = ".."}
 
 [compat]
