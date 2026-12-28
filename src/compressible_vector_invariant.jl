@@ -633,34 +633,40 @@ end
     ifelse(at_cube_vertex(i, j, grid), zero(grid),
            ζᵘᶠᶠᶜ(i, j, k, grid, u, v) - corner_correctionᶠᶠᶜ(i, j, k, grid, scheme, u, v))
 
-# Transverse transports. At a cube vertex they are the plain two-point means of the panel's own values and
-# its halo: the panel interpolation operators apply a halo-corner rule at the eastern vertices
-# (i = Nx+1, j = 1 or Ny+1) that takes another face, and the pairs then do work there.
-@inline vertex_ℑxᶠᵃᵃ(i, j, k, grid, f, args...) =
-    ifelse(at_cube_vertex(i, j, grid), (f(i-1, j, k, grid, args...) + f(i, j, k, grid, args...)) / 2,
-           ℑxᶠᵃᵃ(i, j, k, grid, f, args...))
+# Two-point means to a corner of the pairing. On a cube panel they take the panel's own values and its filled
+# halo, everywhere: the panel interpolation operators apply a halo-corner rule that reads rows and columns with
+# swapped indices, which is the wrong value at the eastern vertices (i = Nx+1, j = 1 or Ny+1), where the pairs
+# would do work, and which makes every point of a distributed array read across the panel, since both sides of
+# the rule's `ifelse` are evaluated. At all other corners the two are the same expression.
+@inline corner_ℑxᶠᵃᵃ(i, j, k, grid, f, args...) = ℑxᶠᵃᵃ(i, j, k, grid, f, args...)
+@inline corner_ℑyᵃᶠᵃ(i, j, k, grid, f, args...) = ℑyᵃᶠᵃ(i, j, k, grid, f, args...)
 
-@inline vertex_ℑyᵃᶠᵃ(i, j, k, grid, f, args...) =
-    ifelse(at_cube_vertex(i, j, grid), (f(i, j-1, k, grid, args...) + f(i, j, k, grid, args...)) / 2,
-           ℑyᵃᶠᵃ(i, j, k, grid, f, args...))
+@inline corner_ℑxᶠᵃᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, f::F, args...) where {F<:Function} =
+    (f(i-1, j, k, grid, args...) + f(i, j, k, grid, args...)) / 2
+
+@inline corner_ℑyᵃᶠᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, f::F, args...) where {F<:Function} =
+    (f(i, j-1, k, grid, args...) + f(i, j, k, grid, args...)) / 2
+
+@inline value_at(i, j, k, grid, c) = @inbounds c[i, j, k]
+@inline value_at(i, j, k, grid, c::Number) = c
 
 @inline core_Px_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, v) =
-    ifelse(at_cube_vertex(i, j, grid), vertex_ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v), Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_qᶜᶠᶜ, v))
+    ifelse(at_cube_vertex(i, j, grid), corner_ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v), Pxᶠᵃᵃ(i, j, k, grid, scheme, Δx_qᶜᶠᶜ, v))
 
 @inline core_Py_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, u) =
-    ifelse(at_cube_vertex(i, j, grid), vertex_ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u), Pyᵃᶠᵃ(i, j, k, grid, scheme, Δy_qᶠᶜᶜ, u))
+    ifelse(at_cube_vertex(i, j, grid), corner_ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u), Pyᵃᶠᵃ(i, j, k, grid, scheme, Δy_qᶠᶜᶜ, u))
 
 @inline ρζᵛ_Px_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
     vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * core_ζᵛᶠᶠᶜ(i, j, k, grid, scheme, u, v) * core_Px_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, v)
 
 @inline ρζᵘ_ℑx_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * core_ζᵘᶠᶠᶜ(i, j, k, grid, scheme, u, v) * vertex_ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v)
+    vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * core_ζᵘᶠᶠᶜ(i, j, k, grid, scheme, u, v) * corner_ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v)
 
 @inline ρζᵘ_Py_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
     vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * core_ζᵘᶠᶠᶜ(i, j, k, grid, scheme, u, v) * core_Py_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, u)
 
 @inline ρζᵛ_ℑy_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * core_ζᵛᶠᶠᶜ(i, j, k, grid, scheme, u, v) * vertex_ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u)
+    vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * core_ζᵛᶠᶠᶜ(i, j, k, grid, scheme, u, v) * corner_ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u)
 
 @inline x_lamb_term(i, j, k, grid, scheme::CVI, ρ, u, v) =
     + Axᶠᶜᶜ(i, j, k, grid) * V⁻¹ᶠᶜᶜ(i, j, k, grid) * (ℑyᵃᶜᵃ(i, j, k, grid, ρζᵛ_Px_Δx_vᶠᶠᶜ, scheme, ρ, u, v) -
@@ -749,16 +755,16 @@ const deviation_velocity_scale = 0.1
 @inline function y_bias_transportᶠᶜᶜ(i, j, k, grid, scheme::UpwindPairedVorticity, u, v)
     w⁻ = !at_cube_vertex(i, j,   grid) * y_deviation_weightᶠᶠᶜ(i, j,   k, grid, u, v)
     w⁺ = !at_cube_vertex(i, j+1, grid) * y_deviation_weightᶠᶠᶜ(i, j+1, k, grid, u, v)
-    m⁻ = ℑxᶠᵃᵃ(i, j,   k, grid, Δx_qᶜᶠᶜ, v)
-    m⁺ = ℑxᶠᵃᵃ(i, j+1, k, grid, Δx_qᶜᶠᶜ, v)
+    m⁻ = corner_ℑxᶠᵃᵃ(i, j,   k, grid, Δx_qᶜᶠᶜ, v)
+    m⁺ = corner_ℑxᶠᵃᵃ(i, j+1, k, grid, Δx_qᶜᶠᶜ, v)
     return (w⁻ * m⁻ + w⁺ * m⁺) / (w⁻ + w⁺)
 end
 
 @inline function x_bias_transportᶜᶠᶜ(i, j, k, grid, scheme::UpwindPairedVorticity, u, v)
     w⁻ = !at_cube_vertex(i,   j, grid) * x_deviation_weightᶠᶠᶜ(i,   j, k, grid, u, v)
     w⁺ = !at_cube_vertex(i+1, j, grid) * x_deviation_weightᶠᶠᶜ(i+1, j, k, grid, u, v)
-    m⁻ = ℑyᵃᶠᵃ(i,   j, k, grid, Δy_qᶠᶜᶜ, u)
-    m⁺ = ℑyᵃᶠᵃ(i+1, j, k, grid, Δy_qᶠᶜᶜ, u)
+    m⁻ = corner_ℑyᵃᶠᵃ(i,   j, k, grid, Δy_qᶠᶜᶜ, u)
+    m⁺ = corner_ℑyᵃᶠᵃ(i+1, j, k, grid, Δy_qᶠᶜᶜ, u)
     return (w⁻ * m⁻ + w⁺ * m⁺) / (w⁻ + w⁺)
 end
 
@@ -851,16 +857,16 @@ const deviation_weight_floor = 1e-6
 end
 
 @inline function x_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v)
-    û² = ℑyᵃᶠᵃ(i, j, k, grid, u)^2
-    v̂² = ℑxᶠᵃᵃ(i, j, k, grid, v)^2
+    û² = corner_ℑyᵃᶠᵃ(i, j, k, grid, value_at, u)^2
+    v̂² = corner_ℑxᶠᵃᵃ(i, j, k, grid, value_at, v)^2
     return transport_share(û², v̂²)
 end
 
 # The share of `v` is computed from the same formula, not as `1 - wˣ`: that difference rounds to zero in
 # Float32 when `v ≪ u`, and the y bias transport is normalized by the sum of two of these shares.
 @inline function y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v)
-    û² = ℑyᵃᶠᵃ(i, j, k, grid, u)^2
-    v̂² = ℑxᶠᵃᵃ(i, j, k, grid, v)^2
+    û² = corner_ℑyᵃᶠᵃ(i, j, k, grid, value_at, u)^2
+    v̂² = corner_ℑxᶠᵃᵃ(i, j, k, grid, value_at, v)^2
     return transport_share(v̂², û²)
 end
 
@@ -916,10 +922,10 @@ end
 # (The deviation terms are dissipative corrections: they keep the two-point interpolations, which cost a
 # quarter of the reconstructions of the core interpolation and are their own transposes.)
 @inline ρwʸ_ℑx_Δx_vᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v)
+    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * corner_ℑxᶠᵃᵃ(i, j, k, grid, Δx_qᶜᶠᶜ, v)
 
 @inline ρwˣ_ℑy_Δy_uᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * x_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u)
+    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * x_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * corner_ℑyᵃᶠᵃ(i, j, k, grid, Δy_qᶠᶜᶜ, u)
 
 # Each deviation is read five times per tendency point, and each read is a WENO reconstruction, unless the
 # model stored them first (see `update_vorticity_deviations!`).
@@ -934,10 +940,10 @@ end
     Δy_qᶠᶜᶜ(i, j, k, grid, u) * stored_y_deviationᶠᶜᶜ(i, j, k, grid, scheme.vorticity_deviations, scheme, u, v)
 
 @inline ρwˣ_ℑx_Δx_v_devᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * x_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑxᶠᵃᵃ(i, j, k, grid, Δx_v_devᶜᶠᶜ, scheme, u, v)
+    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * x_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * corner_ℑxᶠᵃᵃ(i, j, k, grid, Δx_v_devᶜᶠᶜ, scheme, u, v)
 
 @inline ρwʸ_ℑy_Δy_u_devᶠᶠᶜ(i, j, k, grid, scheme, ρ, u, v) =
-    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * ℑyᵃᶠᵃ(i, j, k, grid, Δy_u_devᶠᶜᶜ, scheme, u, v)
+    !at_cube_vertex(i, j, grid) * vertex_densityᶠᶠᶜ(i, j, k, grid, ρ) * y_deviation_weightᶠᶠᶜ(i, j, k, grid, u, v) * corner_ℑyᵃᶠᵃ(i, j, k, grid, Δy_u_devᶠᶜᶜ, scheme, u, v)
 
 @inline function x_lamb_term(i, j, k, grid, scheme::UpwindPairedVorticity, ρ, u, v)
     corner = ℑyᵃᶜᵃ(i, j, k, grid, ρζᵛ_Px_Δx_vᶠᶠᶜ, scheme, ρ, u, v) - Pyᵃᶜᵃ(i, j, k, grid, scheme, ρζᵘ_ℑx_Δx_vᶠᶠᶜ, scheme, ρ, u, v)
