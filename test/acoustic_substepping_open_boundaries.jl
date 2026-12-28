@@ -209,9 +209,15 @@ for arch in arches
         end
     end
 
-    # The wall adds dry mass without a face flux. In a uniform mixture, the post-loop
-    # transport in MIS must leave vapor and a passive tracer uniform even at corners.
-    @testset "Open walls preserve scalar mixing ratios [$arch, $FT]" for FT in as_test_float_types(arch)
+    # The wall adds dry mass without a face flux. In a uniform mixture, the transport must leave
+    # vapor and a passive tracer uniform per unit dry mass, also in boundary cells and corners.
+    # MIS6 builds its scalar forcing from the stage-end state and preserves the ratios to round-off.
+    # Acoustic RK3 transports scalars with the preceding stage's velocity, so every cell in
+    # motion carries an O(Δt²) error that is independent of the walls (4e-4 here). Without the
+    # boundary rescale the wall cells err by about 3.5e-2, two orders of magnitude more. With it,
+    # they err at most twice as much as the interior, which they must not exceed by more than 4×.
+    @testset "Open walls preserve scalar mixing ratios [$arch, $FT, $timestepper]" for FT in as_test_float_types(arch),
+                                                                                       timestepper in (:MultirateInfinitesimalStep, :AcousticRungeKutta3)
         old_FT = Oceananigans.defaults.FloatType
         Oceananigans.defaults.FloatType = FT
         try
@@ -225,21 +231,26 @@ for arch in arches
                                    ρv = FieldBoundaryConditions(south=flow, north=flow),
                                    ρᵈ = FieldBoundaryConditions(west=dense, east=light, south=light, north=dense))
             dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=12))
-            model = AtmosphereModel(grid; dynamics, boundary_conditions, tracers=(:c,),
-                                    timestepper=:MultirateInfinitesimalStep)
+            model = AtmosphereModel(grid; dynamics, boundary_conditions, tracers=(:c,), timestepper)
             set!(model; θ=300, ρ=FT(1), qᵗ=FT(0.01), c=FT(-2))
             dry = interior(model.dynamics.dry_density)
             vapor = interior(model.moisture_density)
             tracer = interior(model.tracers.c)
-            rᵛ = vapor ./ dry
-            rᶜ = tracer ./ dry
+            rᵛ = Array(vapor ./ dry)
+            rᶜ = Array(tracer ./ dry)
+
+            relative_error(scalar, r) = abs.(Array(scalar ./ dry) ./ r .- 1)
+            interior_error(e) = maximum(e[2:end-1, 2:end-1, :])
+            tolerance(e) = timestepper == :MultirateInfinitesimalStep ? 50eps(FT) : 4 * interior_error(e) + 50eps(FT)
 
             for _ in 1:2
                 time_step!(model, FT(0.1))
                 @test minimum(dry) < FT(0.97)
                 @test maximum(dry) > FT(1)
-                @test maximum(abs, (vapor ./ dry) ./ rᵛ .- 1) < 50eps(FT)
-                @test maximum(abs, (tracer ./ dry) ./ rᶜ .- 1) < 50eps(FT)
+                eᵛ = relative_error(vapor, rᵛ)
+                eᶜ = relative_error(tracer, rᶜ)
+                @test maximum(eᵛ) < tolerance(eᵛ)
+                @test maximum(eᶜ) < tolerance(eᶜ)
             end
         finally
             Oceananigans.defaults.FloatType = old_FT

@@ -683,6 +683,12 @@ After transport and implicit solves, the model multiplies each scalar density by
 ``ρᵈ / (ρᵈ - Δρᵈ)``, where ``ρᵈ`` is the final dry density. This preserves the transported amount
 per unit dry mass for water species, number densities and passive tracers. The correction applies
 only when both dry densities are positive.
+The same factor preserves the amount per unit total mass: with the scalar sum ``S`` transported
+alongside ``ρᵈ - Δρᵈ``, scaling it by ``f`` keeps ``f S / (ρᵈ + f S) = S / (ρᵈ - Δρᵈ + S)`` exactly
+when ``f = ρᵈ / (ρᵈ - Δρᵈ)``. Both time steppers apply it at the end of each stage. With MIS the
+mixing ratios are then preserved to round-off. Acoustic RK3 advects scalars with the preceding
+stage's transport velocity, so its boundary cells keep the second-order time-discretization error
+the interior also has.
 
 ### Recovery
 
