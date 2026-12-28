@@ -238,7 +238,7 @@ end
     end
     read_by_P3 = (:a₁, :ωᵐ, :μⁱ₁, :σⁱ₁, :𝕏ⁱ₁, :qⁱ′sⁱ′, :qᵈ′², :cell_ωˡ, :cell_Dⁱ)
     @test all(statistic -> haskey(cloud, statistic) == (name === :P3), read_by_P3)
-    @test all(statistic -> haskey(moments, statistic) == (name === :P3), (:unit_variance, :qⁱ′², :qⁱ′sⁱ′, :qᵈ′²))
+    @test haskey(moments, :unit_variance) == (name === :P3)
     @test !any(statistic -> haskey(cloud, statistic), (:s₁, :σₛ₁, :aʷ, :w′qˡ′, :w′θᵛ′, :qᵗ₁, :qᵗ₂))
     # The latent correction reads the condensate flux fraction of the cells, which the distribution forms from its components
     @test all(statistic -> haskey(cloud, statistic) == (name === :P3), (:μ₁, :μ₂, :σ₁, :σ₂))
@@ -251,7 +251,7 @@ end
     microphysics = SaturationAdjustment(Float64; equilibrium = WarmPhaseEquilibrium())
     fields = trade_cumulus_column(SimplifiedHigherOrderClosure(); microphysics).closure_fields
     @test fields.S² === nothing && fields.ℓˢᶜ === nothing
-    @test fields.N²ℓ === fields.N² && fields.Kᵉ === fields.Kᶜ
+    @test fields.N²ℓ === fields.N² && fields.Kᵉ === fields.Kᶜ && fields.Kᵘ === fields.Kᶜ
     @test size(fields.ℓˢ, 3) == 1
 
     every = trade_cumulus_column(TKEBasedTurbulenceClosure(); microphysics).closure_fields

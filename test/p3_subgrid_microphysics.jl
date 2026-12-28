@@ -221,10 +221,8 @@ end
     @test all(stats.μⁱ .> stats.μ)
     @test all(abs.(stats.𝕏ⁱ) .≤ 1 + 1e-12)
     # The second moments of the ice and of the departure of the cloud liquid: realizable and finite
-    m = model.closure_fields.subgrid_cloud.moments
-    qⁱ′² = column_values(m.qⁱ′²)
-    qⁱ′sⁱ′ = column_values(m.qⁱ′sⁱ′)
-    @test all(isfinite, qⁱ′sⁱ′) && all(qⁱ′² .≥ 0) && all(column_values(m.qᵈ′²) .≥ 0)
+    qⁱ′sⁱ′ = column_values(cl.qⁱ′sⁱ′)
+    @test all(isfinite, qⁱ′sⁱ′) && all(column_values(cl.qᵈ′²) .≥ 0)
     @test maximum(abs, qⁱ′sⁱ′) > 0
     # The water of the closed column is conserved
     @test total_water(model) ≈ W₀ rtol = 1e-10

@@ -320,8 +320,6 @@ end
 
 const ImplicitAppliedFluxFields = SubgridCloudFields{<:AppliedFluxEnergetics}
 
-@inline store_dissipation_rate!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, i, j, k, ω) = @inbounds fields.cloud.ωᴰ[i, j, k] = ω
-
 implicit_stage(closure, model) =
     time_discretization(closure) isa VerticallyImplicitTimeDiscretization && !isnothing(model.timestepper.implicit_solver)
 
@@ -494,9 +492,8 @@ end
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
         paid = ifelse(e > 0, e * x / (e + x), zero(e))
-        cl.ωᴮ[i, j, k] = 0
-        Lᵉ[i, j, k] = -cl.ωᴰ[i, j, k] * active
-        cl.ωᴰ[i, j, k] = -paid / Δt * active # Bⁱ⁻, from here to the end of the stage
+        Lᵉ[i, j, k] += cl.ωᴮ[i, j, k] * active # the dissipation rate alone
+        cl.ωᴮ[i, j, k] = -paid / Δt * active   # Bⁱ⁻, from here to the end of the stage (`buoyancy_sink_rate`)
         ρe[i, j, k] -= ρᵢ * paid * active
     end
 end
@@ -536,16 +533,19 @@ function launch_solved_tke_diffusivities!(closure_fields, closure, model)
     return nothing
 end
 
+# The rate of the buoyancy sink that the solve of the TKE took: none when it is solved first, having paid the sink before
+@inline buoyancy_sink_rate(i, j, k, cl, solved_first) = @inbounds ifelse(solved_first, zero(eltype(cl.ωᴮ)), cl.ωᴮ[i, j, k])
+
 @inline store_dissipation!(::Nothing, i, j, k, ε) = nothing
 @inline store_dissipation!(budget, i, j, k, ε) = @inbounds budget.ε[i, j, k] = ε
 
 # The TKE density is per total density ρ, the potential temperature density per continuity density ρᵈ
-@kernel function _heat_by_implicit_dissipation!(ρθ, cl, budget, grid, Lᵉ, ρe, ρ, ρᵈ, Δt)
+@kernel function _heat_by_implicit_dissipation!(ρθ, cl, budget, grid, Lᵉ, ρe, ρ, ρᵈ, Δt, solved_first)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
-        ε = (-Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e
+        ε = (-Lᵉ[i, j, k] - buoyancy_sink_rate(i, j, k, cl, solved_first)) * e
         store_dissipation!(budget, i, j, k, ε)
         ρθ[i, j, k] += Δt * ρᵈ[i, j, k] * ε / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
     end
@@ -557,9 +557,10 @@ function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::TK
     fields = closure_fields.subgrid_cloud
     grid = model.grid
     ρθ = distribution_potential_temperature_density(model)
+    solved_first = tke_solved_first(fields, closure, model)
     @apply_regionally launch!(grid.architecture, grid, :xyz, _heat_by_implicit_dissipation!, ρθ,
                               fields.cloud, fields.budget, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME],
-                              total_density(model.dynamics), continuity_density(model.dynamics), Δt)
+                              total_density(model.dynamics), continuity_density(model.dynamics), Δt, solved_first)
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     name ∈ keys(fields.presolve) && AtmosphereModels.copy_parent!(fields.presolve[name], ρθ)
     return nothing
@@ -595,14 +596,15 @@ end
         e = ρe[i, j, k] / ρᵢ
         Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, cl, Δt)
         B = cl.B[i, j, k]
-        given = cl.P[i, j, k] + max(B, zero(B)) - cl.ωᴮ[i, j, k] * e
+        ωᴮ = buoyancy_sink_rate(i, j, k, cl, solved_first)
+        given = cl.P[i, j, k] + max(B, zero(B)) - ωᴮ * e
         stage_state = stage_state_conversion(cl, i, j, k)
         converted = with_transport_work(Pᵖ + Dᵘ + Bᵖ + stage_state, Wᵗ)
         active = !inactive_cell(i, j, k, grid)
-        net = net_stage_conversion(X, i, j, k, converted, given, with_transport_work(Pᵖ + Dᵘ + Bᵖ + cl.ωᴮ[i, j, k] * e, Wᵗ))
+        net = net_stage_conversion(X, i, j, k, converted, given, with_transport_work(Pᵖ + Dᵘ + Bᵖ + ωᴮ * e, Wᵗ))
         # Solved first, the TKE keeps what it took of the conversions of the start of the stage; the internal energy
-        # takes their difference from the conversions of the solves, net - Bⁱ⁻ (which has replaced ωᴰ)
-        unpaid = ifelse(solved_first, cl.ωᴰ[i, j, k] - net, zero(net))
+        # takes their difference from the conversions of the solves, net - Bⁱ⁻ (which has replaced ωᴮ)
+        unpaid = ifelse(solved_first, cl.ωᴮ[i, j, k] - net, zero(net))
         net = ifelse(solved_first, zero(net), net)
         ρe⁺ = ρe[i, j, k] + (Δt * ρᵢ * net + cl.stage_combination[i, j, k]) * active
         ρe⁺′ = ifelse(ρe⁺ < 0, min(ρe[i, j, k], zero(ρe⁺)), ρe⁺)

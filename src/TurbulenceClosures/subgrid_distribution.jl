@@ -252,8 +252,7 @@ vapor_excess_statistics_fields(grid, ::Val{true}) =
     NamedTuple(name => CenterField(grid) for name in (:a₁, :ωᵐ, :μⁱ₁, :μⁱ₂, :σⁱ₁, :σⁱ₂, :𝕏ⁱ₁, :𝕏ⁱ₂, :qⁱ′sⁱ′, :qᵈ′²))
 
 outside_condensate_moment_fields(grid, ::Val{false}) = NamedTuple()
-outside_condensate_moment_fields(grid, ::Val{true}) =
-    NamedTuple(name => ZFaceField(grid) for name in (:unit_variance, :qⁱ′², :qⁱ′sⁱ′, :qᵈ′²))
+outside_condensate_moment_fields(grid, ::Val{true}) = (; unit_variance = ZFaceField(grid))
 
 # Store `value` in the field `name` of `fields`, if they have it
 @inline function store!(fields::NamedTuple{names}, ::Val{name}, value, i, j, k) where {names, name}
@@ -262,7 +261,7 @@ outside_condensate_moment_fields(grid, ::Val{true}) =
 end
 
 function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
-    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :ωᴰ, :P, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :ĉᵖΠ, :stage_combination,
+    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :P, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :ĉᵖΠ, :stage_combination,
                                                      cell_saturation_field_names...))
     surface = NamedTuple(name => Oceananigans.Fields.Field{Center, Center, Nothing}(grid) for name in (:Bˢ, :Pˢ))
     return merge(centers, surface, (ΔN²ᴸ = ZFaceField(grid), ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
@@ -703,20 +702,21 @@ compute_outside_condensate_moments!(fields, closure_fields, model, parameters) =
 function compute_outside_condensate_moments!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, model, parameters)
     AtmosphereModels.reads_supersaturation_statistics(model.microphysics) || return nothing
     grid = model.grid
-    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_outside_condensate_moments!, fields.moments,
-            fields.cloud, grid, closure_fields.Kᶜ, applied_flux_state(model))
+    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_outside_condensate_moments!, fields.cloud,
+            fields.moments, grid, closure_fields.Kᶜ, applied_flux_state(model))
     return nothing
 end
 
 @inline outside_ice(::Nothing, i, j, k) = 0
 @inline outside_ice(held, i, j, k) = held[i, j, k].ice
 
-@kernel function _compute_outside_condensate_moments!(m, cl, grid, Kᶜ, s)
+@kernel function _compute_outside_condensate_moments!(cl, m, grid, Kᶜ, s)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
     θ, qʷ, thermodynamics = distributed_water(s, grid)
     held = thermodynamics.held_condensate
+    qⁱ′sⁱ′⁻ = qᵈ′²⁻ = zero(FT) # of the face below
     @inbounds begin
         for k in 2:Nz
             Δz = Δzᶜᶜᶠ(i, j, k, grid)
@@ -740,23 +740,19 @@ end
             scale = max(bound, abs(covariance))
             resolved = scale > 0
             scaleₛ = ifelse(resolved, scale, one(FT))
-            m.qⁱ′²[i, j, k] = max(0, variance)
-            m.qⁱ′sⁱ′[i, j, k] = ifelse(resolved, covariance * bound / (scaleₛ * sqrt(sqrt((bound / scaleₛ)^4 + (covariance / scaleₛ)^4))), zero(FT))
+            qⁱ′sⁱ′ = ifelse(resolved, covariance * bound / (scaleₛ * sqrt(sqrt((bound / scaleₛ)^4 + (covariance / scaleₛ)^4))), zero(FT))
             d⁺ = distributed_condensateᶜᶜᶜ(i, j, k, grid, s) - cl.qˡ[i, j, k]
             d⁻ = distributed_condensateᶜᶜᶜ(i, j, k-1, grid, s) - cl.qˡ[i, j, k-1]
             ∂z_d = (d⁺ - d⁻) / Δz
-            m.qᵈ′²[i, j, k] = 2 * K * τᵠ * ∂z_d * ∂z_d / (1 + 2 * τᵠ * ωˡ)
+            qᵈ′² = 2 * K * τᵠ * ∂z_d * ∂z_d / (1 + 2 * τᵠ * ωˡ)
+            # The lowest face takes the moments of the face above, and those of the highest vanish
+            cl.qⁱ′sⁱ′[i, j, k-1] = (ifelse(k == 2, qⁱ′sⁱ′, qⁱ′sⁱ′⁻) + qⁱ′sⁱ′) / 2
+            cl.qᵈ′²[i, j, k-1] = (ifelse(k == 2, qᵈ′², qᵈ′²⁻) + qᵈ′²) / 2
+            qⁱ′sⁱ′⁻ = qⁱ′sⁱ′
+            qᵈ′²⁻ = qᵈ′²
         end
-        m.qⁱ′²[i, j, 1] = m.qⁱ′²[i, j, min(2, Nz)]
-        m.qⁱ′sⁱ′[i, j, 1] = m.qⁱ′sⁱ′[i, j, min(2, Nz)]
-        m.qᵈ′²[i, j, 1] = m.qᵈ′²[i, j, min(2, Nz)]
-        m.qⁱ′²[i, j, Nz+1] = 0
-        m.qⁱ′sⁱ′[i, j, Nz+1] = 0
-        m.qᵈ′²[i, j, Nz+1] = 0
-        for k in 1:Nz
-            cl.qⁱ′sⁱ′[i, j, k] = (m.qⁱ′sⁱ′[i, j, k] + m.qⁱ′sⁱ′[i, j, k+1]) / 2
-            cl.qᵈ′²[i, j, k] = (m.qᵈ′²[i, j, k] + m.qᵈ′²[i, j, k+1]) / 2
-        end
+        cl.qⁱ′sⁱ′[i, j, Nz] = qⁱ′sⁱ′⁻ / 2
+        cl.qᵈ′²[i, j, Nz] = qᵈ′²⁻ / 2
     end
 end
 
