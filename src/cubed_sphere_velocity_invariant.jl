@@ -1,75 +1,95 @@
 #####
 ##### Velocity-form vector-invariant momentum advection on the circumcentric cubed sphere
 #####
-##### The horizontal terms of the velocity tendency are those of the operator interface of
-##### `Oceananigans.MultiRegion`, so that other weights can be swapped in without touching this file:
+##### By default the horizontal terms are Oceananigans' stock `VectorInvariant` ones. Either may be replaced by an
+##### operator of the interface of `Oceananigans.MultiRegion`, chosen by its weights provider:
 #####
-#####     ∂t u = (Σ W q̃ Φ′) / (Δx Δz) − δx K / Δx,     q = (ζ + f) / ρ,     Φ = ρ Ax u,
+#####     vortex_weights:   ∂t u = (Σ W q̃ Φ′) / (Δx Δz) + …,   q = (ζ + f) / ρ,   Φ = ρ Ax u,
+#####     kinetic_weights:  ∂t u = … − δx K / Δx,
 #####
-##### with the pairing weights `W` of `CubedSpherePairing` (`compute_face_vorticity!`, `vortex_force_uᶠᶜᶜ`) and
-##### `K` from `LinearExactKineticEnergy` (`compute_kinetic_energy!`), velocities being dual-arc means. `Φ` is the mass
-##### flux, so that `W = -Wᵀ` makes the vortex force do no work on `Σ ρ V u²/2`, whatever `q` is reconstructed at the
-##### faces. The Coriolis force is inside `q`.
+##### velocities being dual-arc means. `Φ` is the mass flux, so that `W = -Wᵀ` makes the vortex force do no work on
+##### `Σ ρ V u²/2`, whatever `q` is reconstructed at the faces. With `vortex_weights` the Coriolis force is inside `q`.
 
 using Oceananigans.Coriolis: fᶠᶠᵃ, HydrostaticSphericalCoriolis, FPlane
 using Oceananigans.Fields: CenterField
 using Oceananigans.MultiRegion: MultiRegion, MultiRegionGrids, MultiRegionObject, CubedSpherePairing,
-                                CubedSphereKineticMesh, LinearExactKineticEnergy, DualArcMean,
+                                CubedSphereKineticMesh, CubedSphereVortexOperator, CubedSphereKineticEnergy,
                                 compute_kinetic_energy!, compute_face_vorticity!,
                                 vortex_force_uᶠᶜᶜ, vortex_force_vᶜᶠᶜ
 using Oceananigans.Operators: ζ₃ᶠᶠᶜ, Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ, ℑxyᶠᶠᵃ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, Δzᶠᶜᶜ, Δzᶜᶠᶜ
 using Oceananigans.Utils: Utils, getregion, @apply_regionally
 
-struct PairedHorizontalTerms{R, P, E, K}
+struct PairedHorizontalTerms{S, R, WV, WK, P, E, K}
+    stock :: S             # Oceananigans `VectorInvariant`, for the terms without weights
     reconstruction :: R    # upwind-biased reconstruction of q, or `nothing` for second-order centred
-    pairing :: P           # `nothing` until materialized on a grid
+    vortex_weights :: WV   # provider, or `nothing` for the stock vorticity flux
+    kinetic_weights :: WK  # provider, or `nothing` for the stock kinetic energy gradient
+    pairing :: P           # `nothing` until materialized on a grid, or when stock
     kinetic_energy_scheme :: E
     kinetic_energy :: K
 end
 
-PairedHorizontalTerms(reconstruction) = PairedHorizontalTerms(reconstruction, nothing, nothing, nothing)
-
 const PairedVVI = VelocityVectorInvariant{<:Any, <:Any, <:PairedHorizontalTerms}
 
 """
-    CubedSphereVelocityVectorInvariant(FT; order = 5)
+    CubedSphereVelocityVectorInvariant(FT; order = 5, vortex_weights = nothing, kinetic_weights = nothing)
 
-Velocity-form vector-invariant momentum advection on a `ConformalCubedSphereGrid` with one region per panel, using
-the antisymmetric cell pairing and linear-exact kinetic energy of `Oceananigans.MultiRegion`. `order` is the order of
-the WENO reconstruction of `(ζ + f) / ρ` and of the vertical and `w` advection; `order = nothing` is second-order
-centred throughout.
+Velocity-form vector-invariant momentum advection on a `ConformalCubedSphereGrid` with one region per panel. With the
+default weights it is `VelocityWENOVectorInvariant(FT; order)` (`VelocityVectorInvariant(FT)` for `order = nothing`),
+that is, the stock operators. `vortex_weights` (for example `CellPairing()`) replaces the vorticity flux by a
+`CubedSphereVortexOperator`, and `kinetic_weights` (for example `LinearExactFit()` or `FaceMeanSquare()`) replaces
+the kinetic energy gradient by that of a `CubedSphereKineticEnergy`, both from `Oceananigans.MultiRegion`.
 """
-function CubedSphereVelocityVectorInvariant(FT::DataType = Oceananigans.defaults.FloatType; order = 5)
-    scheme = isnothing(order) ? nothing : WENO(FT; order)
-    horizontal = PairedHorizontalTerms(scheme)
-    N = isnothing(order) ? 2 : max(2, required_halo_size_x(scheme))
-    return VelocityVectorInvariant{N, FT}(horizontal, scheme)
+function CubedSphereVelocityVectorInvariant(FT::DataType = Oceananigans.defaults.FloatType; order = 5,
+                                            vortex_weights = nothing, kinetic_weights = nothing)
+    stock = isnothing(order) ? VelocityVectorInvariant(FT) : VelocityWENOVectorInvariant(FT; order)
+    isnothing(vortex_weights) && isnothing(kinetic_weights) && return stock
+    horizontal = PairedHorizontalTerms(stock.horizontal, stock.scheme, vortex_weights, kinetic_weights,
+                                       nothing, nothing, nothing)
+    N = max(2, required_halo_size_x(stock))
+    return VelocityVectorInvariant{N, FT}(horizontal, stock.scheme)
 end
 
-Base.summary(t::PairedHorizontalTerms) = string("PairedHorizontalTerms(", isnothing(t.reconstruction) ? "centred" : summary(t.reconstruction), ")")
+weights_name(::Nothing) = "stock"
+weights_name(weights) = string(nameof(typeof(weights)))
+
+Base.summary(t::PairedHorizontalTerms) =
+    string("PairedHorizontalTerms(vortex = ", weights_name(t.vortex_weights),
+           ", kinetic = ", weights_name(t.kinetic_weights), ")")
 Base.summary(s::PairedVVI) = string("CubedSphereVelocityVectorInvariant(", summary(s.horizontal), ")")
 Base.summary(s::VelocityVectorInvariant{<:Any, <:Any, <:PairedHorizontalTerms, Nothing}) =
     string("CubedSphereVelocityVectorInvariant(", summary(s.horizontal), ")")
 
+materialize_pairing(::Nothing, grid, mesh, scheme) = nothing
+materialize_pairing(weights, grid, mesh, scheme) =
+    CubedSphereVortexOperator(grid; mesh, weights, scheme, stencil = Oceananigans.Advection.DefaultStencil())
+
+materialize_kinetic_energy(::Nothing, grid, mesh) = nothing
+materialize_kinetic_energy(weights, grid, mesh) = CubedSphereKineticEnergy(grid; mesh, weights)
+
 function Oceananigans.Advection.materialize_advection(t::PairedHorizontalTerms, grid::MultiRegionGrids)
-    isnothing(t.pairing) || return t
+    isnothing(t.pairing) && isnothing(t.kinetic_energy) || return t
     mesh = CubedSphereKineticMesh(grid)
-    pairing = CubedSpherePairing(grid; mesh, scheme = t.reconstruction, stencil = Oceananigans.Advection.DefaultStencil())
-    kinetic_energy_scheme = LinearExactKineticEnergy(grid; mesh, velocity_meaning = DualArcMean())
-    return PairedHorizontalTerms(t.reconstruction, pairing, kinetic_energy_scheme, CenterField(grid))
+    pairing = materialize_pairing(t.vortex_weights, grid, mesh, t.reconstruction)
+    kinetic_energy_scheme = materialize_kinetic_energy(t.kinetic_weights, grid, mesh)
+    kinetic_energy = isnothing(kinetic_energy_scheme) ? nothing : CenterField(grid)
+    return PairedHorizontalTerms(materialize_advection(t.stock, grid), t.reconstruction, t.vortex_weights,
+                                 t.kinetic_weights, pairing, kinetic_energy_scheme, kinetic_energy)
 end
 
 Oceananigans.Advection.materialize_advection(t::PairedHorizontalTerms, grid) =
-    throw(ArgumentError("CubedSphereVelocityVectorInvariant needs a ConformalCubedSphereGrid with one region per panel"))
+    throw(ArgumentError("CubedSphereVelocityVectorInvariant with weights needs a ConformalCubedSphereGrid with one region per panel"))
 
 Oceananigans.Advection.materialize_advection(s::MultiRegionObject{<:Tuple{Vararg{PairedVVI}}}, grid::MultiRegionGrids) =
     materialize_advection(first(s.regional_objects), grid)
 
 # The kernels of one region see that region's weights and fields
-function regional_terms(t::PairedHorizontalTerms, r)
-    isnothing(t.pairing) && return t
-    return PairedHorizontalTerms(nothing, getregion(t.pairing, r), nothing, getregion(t.kinetic_energy, r))
-end
+regional_part(::Nothing, r) = nothing
+regional_part(part, r) = getregion(part, r)
+
+regional_terms(t::PairedHorizontalTerms, r) =
+    PairedHorizontalTerms(t.stock, nothing, nothing, nothing,
+                          regional_part(t.pairing, r), nothing, regional_part(t.kinetic_energy, r))
 
 function regional_scheme(s::VelocityVectorInvariant{N, FT}, r) where {N, FT}
     horizontal = regional_terms(s.horizontal, r)
@@ -81,7 +101,8 @@ Utils.getregion(s::PairedVVI, r) = regional_scheme(s, r)
 Utils._getregion(s::PairedVVI, r) = regional_scheme(s, r)
 
 Adapt.adapt_structure(to, t::PairedHorizontalTerms) =
-    PairedHorizontalTerms(nothing, Adapt.adapt(to, t.pairing), nothing, Adapt.adapt(to, t.kinetic_energy))
+    PairedHorizontalTerms(Adapt.adapt(to, t.stock), nothing, nothing, nothing,
+                          Adapt.adapt(to, t.pairing), nothing, Adapt.adapt(to, t.kinetic_energy))
 
 Architectures.on_architecture(to, t::PairedHorizontalTerms) = t
 
@@ -113,16 +134,39 @@ end
 ##### The velocity tendency terms (returned with the sign of u·∇u)
 #####
 
+@inline x_vorticity_term(i, j, k, grid, t, ::Nothing, velocities, ρ) =
+    horizontal_advection_U(i, j, k, grid, t.stock, velocities.u, velocities.v) +
+    U_dot_∇u_metric(i, j, k, grid, t.stock, velocities, velocities)
+
+@inline y_vorticity_term(i, j, k, grid, t, ::Nothing, velocities, ρ) =
+    horizontal_advection_V(i, j, k, grid, t.stock, velocities.u, velocities.v) +
+    U_dot_∇v_metric(i, j, k, grid, t.stock, velocities, velocities)
+
+@inline x_vorticity_term(i, j, k, grid, t, pairing, velocities, ρ) =
+    - vortex_force_uᶠᶜᶜ(i, j, k, grid, pairing, x_mass_transport, y_mass_transport,
+                        velocities.u, velocities.v, ρ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) / Δzᶠᶜᶜ(i, j, k, grid)
+
+@inline y_vorticity_term(i, j, k, grid, t, pairing, velocities, ρ) =
+    - vortex_force_vᶜᶠᶜ(i, j, k, grid, pairing, x_mass_transport, y_mass_transport,
+                        velocities.u, velocities.v, ρ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid) / Δzᶜᶠᶜ(i, j, k, grid)
+
+@inline x_kinetic_term(i, j, k, grid, t, ::Nothing, velocities) =
+    bernoulli_head_U(i, j, k, grid, t.stock, velocities.u, velocities.v)
+
+@inline y_kinetic_term(i, j, k, grid, t, ::Nothing, velocities) =
+    bernoulli_head_V(i, j, k, grid, t.stock, velocities.u, velocities.v)
+
+@inline x_kinetic_term(i, j, k, grid, t, K, velocities) = δxᶠᶜᶜ(i, j, k, grid, K) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
+@inline y_kinetic_term(i, j, k, grid, t, K, velocities) = δyᶜᶠᶜ(i, j, k, grid, K) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
+
 @inline x_velocity_advection(i, j, k, grid, s::PairedVVI, velocities, ρ, ρw) =
-    - vortex_force_uᶠᶜᶜ(i, j, k, grid, s.horizontal.pairing, x_mass_transport, y_mass_transport,
-                        velocities.u, velocities.v, ρ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) / Δzᶠᶜᶜ(i, j, k, grid) +
-    δxᶠᶜᶜ(i, j, k, grid, s.horizontal.kinetic_energy) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) +
+    x_vorticity_term(i, j, k, grid, s.horizontal, s.horizontal.pairing, velocities, ρ) +
+    x_kinetic_term(i, j, k, grid, s.horizontal, s.horizontal.kinetic_energy, velocities) +
     x_vertical(i, j, k, grid, s, ρ, ρw, velocities.u)
 
 @inline y_velocity_advection(i, j, k, grid, s::PairedVVI, velocities, ρ, ρw) =
-    - vortex_force_vᶜᶠᶜ(i, j, k, grid, s.horizontal.pairing, x_mass_transport, y_mass_transport,
-                        velocities.u, velocities.v, ρ) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid) / Δzᶜᶠᶜ(i, j, k, grid) +
-    δyᶜᶠᶜ(i, j, k, grid, s.horizontal.kinetic_energy) * Δy⁻¹ᶜᶠᶜ(i, j, k, grid) +
+    y_vorticity_term(i, j, k, grid, s.horizontal, s.horizontal.pairing, velocities, ρ) +
+    y_kinetic_term(i, j, k, grid, s.horizontal, s.horizontal.kinetic_energy, velocities) +
     y_vertical(i, j, k, grid, s, ρ, ρw, velocities.v)
 
 # Shallow atmosphere: no curvature terms
@@ -130,20 +174,22 @@ end
     z_advection(i, j, k, grid, s, velocities.u, velocities.v, velocities.w)
 
 #####
-##### Coriolis is inside q, and the fields the kernels read
+##### With pairing weights Coriolis is inside q; the fields the kernels read
 #####
 
-AtmosphereModels.momentum_coriolis(::PairedVVI, coriolis) = nothing
+AtmosphereModels.momentum_coriolis(s::PairedVVI, coriolis) = isnothing(s.horizontal.vortex_weights) ? coriolis : nothing
 
 function AtmosphereModels.update_momentum_auxiliaries!(s::PairedVVI, model)
     coriolis = model.coriolis
-    coriolis isa Union{Nothing, FPlane, HydrostaticSphericalCoriolis} ||
-        throw(ArgumentError("CubedSphereVelocityVectorInvariant supports traditional Coriolis only"))
+    isnothing(s.horizontal.vortex_weights) || coriolis isa Union{Nothing, FPlane, HydrostaticSphericalCoriolis} ||
+        throw(ArgumentError("CubedSphereVelocityVectorInvariant with vortex_weights supports traditional Coriolis only"))
     u, v = model.velocities.u, model.velocities.v
     ρ = continuity_density(model.dynamics)
     terms = s.horizontal
-    compute_kinetic_energy!(terms.kinetic_energy, terms.kinetic_energy_scheme, u, v)
-    compute_face_vorticity!(terms.pairing, u, v, ρ, coriolis;
-                            q = paired_potential_vorticity, Φᵘ = x_mass_transport, Φᵛ = y_mass_transport)
+    isnothing(terms.kinetic_energy) ||
+        compute_kinetic_energy!(terms.kinetic_energy, terms.kinetic_energy_scheme, u, v)
+    isnothing(terms.pairing) ||
+        compute_face_vorticity!(terms.pairing, u, v, ρ, coriolis;
+                                q = paired_potential_vorticity, Φᵘ = x_mass_transport, Φᵛ = y_mass_transport)
     return nothing
 end
