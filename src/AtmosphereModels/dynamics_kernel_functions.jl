@@ -60,6 +60,12 @@ end
 # Whether a momentum advection scheme makes the velocity, not the momentum, the variable the time stepper advances
 steps_velocity(advection) = false
 
+# The Coriolis term the momentum tendencies add: none where the advection scheme contains it
+momentum_coriolis(advection, coriolis) = coriolis
+
+# Fields a momentum advection scheme computes, with halos, before the tendencies of each evaluation
+update_momentum_auxiliaries!(advection, model) = nothing
+
 # Time steppers that can advance the velocity extend this
 validate_velocity_stepping(dynamics, timestepper) = nothing
 

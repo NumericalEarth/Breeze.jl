@@ -225,7 +225,7 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
         model.closure,
         model.closure_fields,
         advecting_momentum(model),
-        model.coriolis,
+        momentum_coriolis(model.advection.momentum, model.coriolis),
         model.clock,
         model_fields)
 
@@ -454,6 +454,8 @@ end
 end
 
 function compute_tendencies!(model::AtmosphereModel, callbacks=[])
+    # Exchanges halos between regions, so it runs outside `@apply_regionally`
+    update_momentum_auxiliaries!(model.advection.momentum, model)
     @apply_regionally launch_compute_tendencies!(model)
 
     for callback in callbacks
