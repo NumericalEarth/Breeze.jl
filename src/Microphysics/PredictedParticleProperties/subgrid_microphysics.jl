@@ -352,8 +352,6 @@ end
 @inline mixture_partial_moment(a, m, σ, β, l) =
     sum(map((aᵢ, mᵢ, σᵢ) -> aᵢ * gaussian_partial_moment(β, mᵢ, σᵢ, l), a, m, σ))
 
-@inline mixture_partial_moment(d::NamedTuple, β, l) = mixture_partial_moment(d.a, d.m, d.σ, β, l)
-
 @inline safe_ratio(a, b, fallback) = ifelse(b > 0, a / ifelse(b > 0, b, one(b)), fallback)
 
 #####

@@ -46,15 +46,6 @@ const ComponentDoubleGaussianPDF = AbstractDoubleGaussianPDF
 
 @inline within_component_share(pdf::DoubleGaussianPDF, Sk) = pdf.ℂᵍ₁
 
-@inline representable_skewness(pdf::ComponentDoubleGaussianPDF) =
-    representable_skewness(pdf.minimum_updraft_fraction, pdf.maximum_updraft_fraction,
-                           within_component_share(pdf, zero(pdf.vertical_velocity_tolerance)))
-
-@inline function representable_skewness(aᵐⁱⁿ, aᵐᵃˣ, c)
-    a = max(aᵐⁱⁿ, 1 - aᵐᵃˣ)
-    return (1 - 2a) * (1 - c) * sqrt((1 - c) / (a * (1 - a)))
-end
-
 @inline function component_variance(clipping, first_component, x̂₁, x̂₂, a, skewness, variance, maximum_ratio)
     unexplained = 1 - a * (x̂₁ * x̂₁) - (1 - a) * (x̂₂ * x̂₂)
     third = skewness - a * (x̂₁ * x̂₁ * x̂₁) - (1 - a) * (x̂₂ * x̂₂ * x̂₂)
@@ -96,7 +87,6 @@ end
 @inline function component_condensate(qᵗ, qᵛ⁺, β, cᵖᵐℒ⁻¹, ∂Tˡ∂θ, θˡⁱ′², qᵗ′², σθ, σq, r)
     FT = typeof(qᵗ)
     sqrt2 = sqrt(convert(FT, 2))
-    sqrt2pi = sqrt(2 * convert(FT, 3.14159265358979323))
 
     s = qᵗ - qᵛ⁺ * ((1 + β * qᵗ) / (1 + β * qᵛ⁺))
     denominator = 1 + β * qᵛ⁺
@@ -254,22 +244,9 @@ end
     return a, μ₁, μ₂, σ₁, σ₂, μⁱ₁, μⁱ₂, σⁱ₁, σⁱ₂, r₁, r₂
 end
 
-@inline function assumed_pdf(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
-                             moments_below, moments_above)
-    c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
-    return mixture_statistics(thermodynamics, p, θˡⁱ, w, qᵗ, c, component_potential_liquid(thermodynamics, p, c))
-end
-
-# The statistics of the vapor excess of each component, over liquid and over ice, followed by the potential liquid
-# and its width of each component, (s₁, s₂, σₛ₁, σₛ₂)
-@inline function component_vapor_excess(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
-                                        moments_below, moments_above)
-    c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
-    e = component_potential_liquid(thermodynamics, p, c)
-    return (component_vapor_excess(thermodynamics, p, c)..., e.s₁, e.s₂, e.σₛ₁, e.σₛ₂, e.qᵗ₁, e.qᵗ₂)
-end
-
-# The statistics of `assumed_pdf` and the components of `component_vapor_excess`, from one evaluation of the components
+# The mixture statistics of the PDF and the components of the vapor excess, from one evaluation of the components: the
+# statistics of the excess over liquid and over ice of each component, followed by its potential liquid, the width of
+# that and its water, (s₁, s₂, σₛ₁, σₛ₂, qᵗ₁, qᵗ₂)
 @inline function assumed_pdf_and_components(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
                                             moments_below, moments_above)
     c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
@@ -278,7 +255,7 @@ end
     return statistics, (component_vapor_excess(thermodynamics, p, c)..., e.s₁, e.s₂, e.σₛ₁, e.σₛ₂, e.qᵗ₁, e.qᵗ₂)
 end
 
-# The cloud fraction and condensate of `assumed_pdf` and the potential liquid of its components
+# The cloud fraction and condensate of the PDF and the potential liquid of its components
 @inline function assumed_pdf_potential_liquid(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
                                               moments_below, moments_above)
     c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)

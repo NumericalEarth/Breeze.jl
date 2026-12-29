@@ -41,11 +41,6 @@ end
     return component_constructor(T)(fields...), n
 end
 
-@inline map_scalars(f, choice::Val) = choice
-@inline component_scalars(::Val) = ()
-component_scalar_names(::Val, name) = ()
-@inline rebuild_component(choice::Val, scalars, n) = choice, n
-
 convert_eltype(::Type{FT}, component::AbstractSubgridDistributionComponent) where FT =
     map_scalars(scalar -> convert(FT, scalar), component)
 

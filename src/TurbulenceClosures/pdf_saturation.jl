@@ -1,10 +1,3 @@
-function distribution_thermodynamics(model)
-    return (constants = model.thermodynamic_constants,
-            standard_pressure = AtmosphereModels.standard_pressure(model.dynamics),
-            exner_exponent = AtmosphereModels.liquid_ice_exner_exponent(model.formulation),
-            phase_equilibrium = condensate_phase_equilibrium(model.microphysics))
-end
-
 #####
 ##### The thermodynamics of the model
 #####

@@ -738,17 +738,6 @@ end
     return lin.v_q / lin.D, lin.v_θ / lin.D
 end
 
-@inline function vapor_excess_coefficients(thermodynamics, i, j, k, grid, s, θʷ)
-    lin = cell_saturation_linearization(thermodynamics, i, j, k, grid, s, θʷ)
-    return lin.v_q, lin.v_θ
-end
-
-@inline function mean_potential_liquid(thermodynamics, i, j, k, grid, s, θʷ, qʷ)
-    lin = cell_saturation_linearization(thermodynamics, i, j, k, grid, s, θʷ)
-    qᶜ = distributed_condensateᶜᶜᶜ(i, j, k, grid, s)
-    return qᶜ + (qʷ - qᶜ - lin.qᵛ⁺) / lin.D
-end
-
 @inline function cell_phase_relaxation_rates(i, j, k, grid, s)
     @inbounds begin
         ρ = s.ρ[i, j, k]
@@ -819,7 +808,7 @@ of `ice_saturation_thermodynamics` gives them, read from the subgrid cloud field
     return @inbounds (cl.cell_vⁱ_q[i, j, k] / Dⁱ, cl.cell_vⁱ_θ[i, j, k] / Dⁱ)
 end
 
-# The vapor excess coefficients over ice `(vⁱ_q, vⁱ_θ)` of a cell (`vapor_excess_coefficients`), stored
+# The vapor excess coefficients over ice `(vⁱ_q, vⁱ_θ)` of a cell (`cell_saturation_linearization`), stored
 @inline stored_ice_vapor_excess_coefficients(cl, i, j, k) = @inbounds (cl.cell_vⁱ_q[i, j, k], cl.cell_vⁱ_θ[i, j, k])
 
 # The phase relaxation rates `(; ωˡ, ωᵈⁱ, ωʷⁱ)` of a cell (`cell_phase_relaxation_rates`), stored
@@ -880,15 +869,6 @@ end
     secant = (G₁ - G₂) / ifelse(resolved, Δμ, one(FT))
     μ̄ = (μ₁ + μ₂) / 2
     return ifelse(resolved, secant, component_saturated_fraction(μ̄, σ) - component_saturated_fraction(μ̄ - q, σ))
-end
-
-# Without a cap (the share of an excess unbounded above)
-@inline function saturated_share_of_segment(μ₁, μ₂, σ)
-    FT = typeof(μ₁)
-    Δμ = μ₁ - μ₂
-    resolved = abs(Δμ) > sqrt(eps(FT)) * (abs(μ₁) + abs(μ₂) + σ)
-    secant = (component_saturated_excess(μ₁, σ) - component_saturated_excess(μ₂, σ)) / ifelse(resolved, Δμ, one(FT))
-    return ifelse(resolved, secant, component_saturated_fraction((μ₁ + μ₂) / 2, σ))
 end
 
 @inline function component_saturated_excess(μ, σ)

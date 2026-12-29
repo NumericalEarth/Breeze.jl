@@ -12,6 +12,7 @@ using Oceananigans
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Grids: topology
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition, NormalFlowBoundaryCondition
+using Oceananigans.TurbulenceClosures: ExplicitTimeDiscretization
 using Test
 
 column_values(f) = Array(interior(f))[1, 1, :]
@@ -322,4 +323,79 @@ end
         @test Array(interior(model.timestepper.U⁰.ρu)) == initial
         @test all(isfinite, Array(interior(model.tracers.ρe)))
     end
+end
+
+#####
+##### The explicit discretization: the dissipation is a tendency of θˡⁱ, and the TKE transport one of ρe
+#####
+
+@testset "Explicit dissipative heating and TKE transport" begin
+    w₀ = 0.5
+    function tendencies(w)
+        closure = SimplifiedHigherOrderClosure(ExplicitTimeDiscretization();
+                      stability_functions = ColumnStabilityDamping(; ℂᴾ = 1),
+                      subgrid_distribution = Breeze.TurbulenceClosures.shoc_distribution(Float64; tke_transport = UniformTKETransport(w)))
+        grid = RectilinearGrid(default_arch; size = 16, z = (0, 1600), topology = (Flat, Flat, Bounded))
+        model = AtmosphereModel(grid; closure, advection = nothing)
+        # Uniform θ and water: no stratification, so the TKE has no buoyancy conversion
+        set!(model; θ = 300, qᵗ = 1e-3, u = z -> 2e-3 * z, ρe = z -> 0.5 * exp(-((z - 400) / 300)^2))
+        map(G -> fill!(parent(G), 0), model.timestepper.Gⁿ)
+        Breeze.AtmosphereModels.compute_closure_tendencies!(model.timestepper.Gⁿ, model.closure_fields, model.closure, model)
+        return model
+    end
+    still, carried = tendencies(0.0), tendencies(w₀)
+    ρ = column_values(still.dynamics.reference_state.density)
+    cl = still.closure_fields.subgrid_cloud.cloud
+    P = column_values(cl.P)
+    Gᵉ = column_values(still.timestepper.Gⁿ.ρe)
+    Gᶿ = column_values(still.timestepper.Gⁿ.ρθ)
+
+    # What the shear gives and the TKE does not keep is its dissipation, which heats the air
+    heating = column_values(cl.ĉᵖΠ) .* Gᶿ
+    @test all(>(0), heating)
+    @test heating ≈ ρ .* P .- Gᵉ rtol=1e-12
+
+    # The transport is the divergence of the upwind flux ρᶠ w e of the cell below
+    e = column_values(still.tracers.ρe) ./ ρ
+    Nz = length(e)
+    F = zeros(Nz + 1)
+    for k in 2:Nz
+        F[k] = (ρ[k-1] + ρ[k]) / 2 * w₀ * e[k-1]
+    end
+    Δz = 1600 / Nz
+    @test column_values(carried.timestepper.Gⁿ.ρe) .- Gᵉ ≈ -(F[2:end] .- F[1:end-1]) ./ Δz rtol=1e-10
+end
+
+#####
+##### Printing, and the methods for the cases without a distribution, a time scale or a moisture dependence
+#####
+
+@testset "Closure printing" begin
+    shoc = sprint(show, SimplifiedHigherOrderClosure(Float64))
+    for line in ("SimplifiedHigherOrderClosure{VerticallyImplicitTimeDiscretization}", "BlendedMixingLength{Float64}",
+                 "ℂˡ₅ = 400", "ColumnStabilityDamping{Float64}", "ℂᴾ: 0.1", "SaturationWeightedStaticStability(CondensateFluxFraction(",
+                 "MeanLiquidStratification()", "ReturnToIsotropyTimeScale()", "DoubleGaussianPDF", "minimum_tke: 1.0e-6")
+        @test occursin(line, shoc)
+    end
+    @test summary(DoubleGaussian()) == "DoubleGaussian(DoubleGaussianPDF, third moment: AlgebraicThirdMoment)"
+    @test sprint(show, ReturnToIsotropyTimeScale()) == "ReturnToIsotropyTimeScale()"
+    clipping = sprint(show, Breeze.TurbulenceClosures.SmoothClipping(Float64))
+    @test occursin("SmoothClipping{Float64}:", clipping) && occursin("width = 0.01", clipping)
+    @test sprint(show, Breeze.TurbulenceClosures.PerColumnCoefficient(zeros(2, 3))) ==
+          "PerColumnCoefficient of 2×3 Matrix{Float64}"
+end
+
+@testset "Closure methods without a distribution or a moisture dependence" begin
+    TC = Breeze.TurbulenceClosures
+    @test_throws ArgumentError SimplifiedHigherOrderClosure(stability_functions = ConstantStabilityFunctions())
+    sf = ConstantStabilityFunctions()
+    @test TC.neutral_wall_length_coefficient(sf) ≈ 0.4 * (sf.ℂᴰ / sf.ℂᵘ^3)^(1/4)
+
+    grid = RectilinearGrid(default_arch; size = 4, z = (0, 1), topology = (Flat, Flat, Bounded))
+    statistics = Breeze.AtmosphereModels.supersaturation_statistics(TurbulenceClosureStatistics(), 1, 1, 1, grid,
+                                                                    nothing, nothing, nothing)
+    @test statistics == (; μ = 0, σ = 0, skewness = 0, f⁺ = 0)
+    @test Breeze.AtmosphereModels.closure_fields_kernel_parameters(grid, [TKEBasedTurbulenceClosure()]) === :xyz
+    @test TC.exner_exponent_moisture_derivative(Breeze.Thermodynamics.DryExponent(), 290.0, 1005.0, 287.0, 461.0, 1005.0, 1850.0) === 0.0
+    @test TC.bottom_boundary_flux(ValueBoundaryCondition(1), 1, 1, grid, nothing) === 0.0
 end
