@@ -239,6 +239,7 @@ export
     Distributed, Partition,
     Centered, UpwindBiased, WENO, FluxFormAdvection,
     VelocityVectorInvariant, VelocityWENOVectorInvariant, CubedSphereVelocityVectorInvariant,
+    MomentumCoupledVelocityVectorInvariant, MomentumCoupledVelocityWENOVectorInvariant,
     CompressibleVectorInvariant, CompressibleWENOVectorInvariant, SplitVerticalAdvection, UnsplitVerticalAdvection,
     CornerVorticityPairing, UpwindVorticityPairing,
     UnpairedVorticityUpwinding, AveragedVorticityPairing, GradientFormUpwinding,
