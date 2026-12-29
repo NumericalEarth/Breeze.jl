@@ -317,3 +317,45 @@ end
         @test finite
     end
 end
+
+# The corner vorticity stored in fields and the inline one give the same Lamb terms, cube vertices included
+@testset "Stored corner vorticity on cube panels" begin
+    N = 8
+    grid, ρ, u, v = cubed_sphere_state(N)
+
+    schemes = (CompressibleVectorInvariant(core_order = 2), CompressibleVectorInvariant(),
+               CompressibleWENOVectorInvariant(order = 5),
+               CompressibleWENOVectorInvariant(order = 5, vorticity_pairing = A.UpwindVorticityPairing(self_part = false)))
+
+    for region in 1:6, description in schemes
+        panel = getregion(grid, region)
+        ρp, up, vp = getregion(ρ, region), getregion(u, region), getregion(v, region)
+        inline = materialize_advection(description, panel)
+        stored = AM.validate_momentum_advection(inline, panel)
+        @test stored.vorticity_fields isa NamedTuple
+        AM.update_advection_auxiliaries!(stored, panel, (; u = up, v = vp), (; ρu = up, ρv = vp))
+        # the deviations too are stored by `stored` only
+        for lamb in (A.x_lamb_term, A.y_lamb_term)
+            a = [lamb(i, j, 1, panel, inline, ρp, up, vp) for i in 1:N, j in 1:N]
+            b = [lamb(i, j, 1, panel, stored, ρp, up, vp) for i in 1:N, j in 1:N]
+            @test maximum(abs, a .- b) ≤ 1e-12 * maximum(abs, a)
+        end
+    end
+end
+
+# The stored vorticity needs no momentum: a velocity-form scheme takes the full vorticity from the same fields
+@testset "Full corner vorticity from the velocities" begin
+    N = 8
+    grid, ρ, u, v = cubed_sphere_state(N)
+    ζ = A.corner_vorticity_fields(grid)
+    A.update_corner_vorticity!(ζ, grid, u, v)
+
+    for region in 1:6
+        panel = getregion(grid, region)
+        up, vp, ζp = getregion(u, region), getregion(v, region), getregion(ζ.ζ, region)
+        inline = [ζ₃ᶠᶠᶜ(i, j, 1, panel, up, vp) for i in 1:N+1, j in 1:N+1]
+        stored = [ζp[i, j, 1] for i in 1:N+1, j in 1:N+1]
+        @test maximum(abs, inline .- stored) ≤ 1e-12 * maximum(abs, inline)
+    end
+end
+

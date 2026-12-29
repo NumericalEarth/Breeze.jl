@@ -61,7 +61,7 @@ using KernelAbstractions: @kernel, @index
 
 using Oceananigans.Architectures: Architectures, on_architecture
 using Oceananigans.Fields: Field
-using Oceananigans.Grids: Center, Face, Bounded, topology
+using Oceananigans.Grids: Center, Face, Bounded, Flat, topology, halo_size
 using Oceananigans.OrthogonalSphericalShellGrids: ConformalCubedSpherePanelGridOfSomeKind
 using Oceananigans.Utils: Utils, KernelParameters, launch!, @apply_regionally
 using Oceananigans.BoundaryConditions: fill_halo_regions!
@@ -85,6 +85,8 @@ using DocStringExtensions: TYPEDEF, TYPEDSIGNATURES
 
 using ..AtmosphereModels: continuity_density
 using ..TerrainFollowingDiscretization: TerrainFollowingGrid
+
+include("corner_vorticity.jl")
 
 #####
 ##### Vertical formulations
@@ -192,7 +194,7 @@ Oceananigans.Advection.materialize_advection(g::GradientFormUpwinding, grid) = G
 ##### The scheme
 #####
 
-struct CompressibleVectorInvariant{N, FT, Z, ZS, V, K, D, VF, P, C, CS, VD} <: AbstractAdvectionScheme{N, FT, ExplicitTimeDiscretization}
+struct CompressibleVectorInvariant{N, FT, Z, ZS, V, K, D, VF, P, C, CS, VD, ZF} <: AbstractAdvectionScheme{N, FT, ExplicitTimeDiscretization}
     vorticity_scheme               :: Z
     vorticity_stencil              :: ZS
     vertical_advection_scheme      :: V
@@ -203,6 +205,7 @@ struct CompressibleVectorInvariant{N, FT, Z, ZS, V, K, D, VF, P, C, CS, VD} <: A
     centered_vorticity_scheme      :: C  # the centered counterpart of `vorticity_scheme` the pairings subtract
     core_scheme                    :: CS # the centered interpolation P of the non-dissipative core (and its transpose)
     vorticity_deviations           :: VD # stored upwind-pairing deviations, or `nothing` to recompute them at every read
+    vorticity_fields               :: ZF # stored corner vorticity, `nothing` (a model allocates it) or `InlineVorticity()`
 
     function CompressibleVectorInvariant{N, FT}(vorticity_scheme::Z,
                                                 vorticity_stencil::ZS,
@@ -213,9 +216,10 @@ struct CompressibleVectorInvariant{N, FT, Z, ZS, V, K, D, VF, P, C, CS, VD} <: A
                                                 vorticity_pairing::P,
                                                 centered_vorticity_scheme::C,
                                                 core_scheme::CS,
-                                                vorticity_deviations::VD = nothing) where {N, FT, Z, ZS, V, K, D, VF, P, C, CS, VD}
+                                                vorticity_deviations::VD = nothing,
+                                                vorticity_fields::ZF = nothing) where {N, FT, Z, ZS, V, K, D, VF, P, C, CS, VD, ZF}
 
-        return new{N, FT, Z, ZS, V, K, D, VF, P, C, CS, VD}(vorticity_scheme,
+        return new{N, FT, Z, ZS, V, K, D, VF, P, C, CS, VD, ZF}(vorticity_scheme,
                                                         vorticity_stencil,
                                                         vertical_advection_scheme,
                                                         kinetic_energy_gradient_scheme,
@@ -224,7 +228,8 @@ struct CompressibleVectorInvariant{N, FT, Z, ZS, V, K, D, VF, P, C, CS, VD} <: A
                                                         vorticity_pairing,
                                                         centered_vorticity_scheme,
                                                         core_scheme,
-                                                        vorticity_deviations)
+                                                        vorticity_deviations,
+                                                        vorticity_fields)
     end
 end
 
@@ -243,6 +248,17 @@ const UnsplitCVI = CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Unspli
 const CornerPairedVorticity = CVI{<:Any, <:Any, <:AbstractAdvectionScheme, <:Any, <:Any, <:Any, <:Any, <:Any, <:CornerVorticityPairing}
 const UpwindPairedVorticity = CVI{<:Any, <:Any, <:AbstractAdvectionScheme, <:Any, <:Any, <:Any, <:Any, <:Any, <:UpwindVorticityPairing}
 const AveragedPairedVorticity = CVI{<:Any, <:Any, <:AbstractAdvectionScheme, <:Any, <:Any, <:Any, <:Any, <:Any, <:AveragedVorticityPairing}
+
+# Schemes whose corner vorticity is held in fields: a `NamedTuple` (ζᵛ, ζᵘ), and ζ for the full-vorticity reconstruction
+const StoredVorticityCVI = CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:NamedTuple}
+
+"""
+$(TYPEDEF)
+
+Marks a [`CompressibleVectorInvariant`](@ref) built with `store_vorticity = false`: a model allocates no
+vorticity fields and every kernel recomputes the corner vorticity from the velocities.
+"""
+struct InlineVorticity end
 
 # How far beyond its own stencil a reconstructed vorticity is read by the pairing: the upwind pairing
 # averages the partners' deviations with two-point interpolations (one point), the corner and averaged
@@ -307,6 +323,10 @@ Keyword arguments
   interpolation that the gradient has, so the pairing stays symmetric (energy-exact) and the
   linearization about a sheared flow unchanged (no Hollingsworth instability). Default: 4.
 
+- `store_vorticity`: Whether a model computes the corner vorticity once per tendency evaluation and stores it
+  (default `true`) or the kernels recompute it from the velocities at every read. The tendencies are the same.
+  `CornerVorticityPairing` and `AveragedVorticityPairing` recompute it in either case.
+
 - `vorticity_pairing`: How a reconstructed vorticity is shared between the `u` and `v` equations:
   `UpwindVorticityPairing()` (default), which is free of the Hollingsworth instability and dissipates
   grid-scale vorticity; `CornerVorticityPairing()`, also Hollingsworth-free but with no dissipation of
@@ -336,7 +356,8 @@ function CompressibleVectorInvariant(FT::DataType = Oceananigans.defaults.FloatT
                                      divergence_scheme = EnergyConserving(FT),
                                      vertical_formulation = SplitVerticalAdvection(),
                                      vorticity_pairing = UpwindVorticityPairing(),
-                                     core_order = 4)
+                                     core_order = 4,
+                                     store_vorticity = true)
 
     core_scheme = Centered(FT; order = core_order)
 
@@ -364,7 +385,9 @@ function CompressibleVectorInvariant(FT::DataType = Oceananigans.defaults.FloatT
                                               vertical_formulation,
                                               vorticity_pairing,
                                               centered_counterpart(vorticity_scheme, FT),
-                                              core_scheme)
+                                              core_scheme,
+                                              nothing,
+                                              store_vorticity ? nothing : InlineVorticity())
 end
 
 nothing_to_default(user_value; default) = isnothing(user_value) ? default : user_value
@@ -413,6 +436,7 @@ function CompressibleWENOVectorInvariant(FT::DataType = Oceananigans.defaults.Fl
                                          vorticity_stencil = VelocityStencil(),
                                          vorticity_pairing = UpwindVorticityPairing(),
                                          core_order = 4,
+                                         store_vorticity = true,
                                          weno_kw...)
 
     default_vorticity_order = isnothing(order) ? 9 : order
@@ -429,7 +453,8 @@ function CompressibleWENOVectorInvariant(FT::DataType = Oceananigans.defaults.Fl
                                      WENO(FT; order=kinetic_energy_gradient_order, weno_kw...)
 
     return CompressibleVectorInvariant(FT; vorticity_scheme, vorticity_stencil, vertical_advection_scheme,
-                                       kinetic_energy_gradient_scheme, divergence_scheme, vorticity_pairing, core_order)
+                                       kinetic_energy_gradient_scheme, divergence_scheme, vorticity_pairing, core_order,
+                                       store_vorticity)
 end
 
 const CompressibleWENOVectorInvariantScheme{N} = CVI{<:Any, <:Any, <:WENO{N}} where N
@@ -456,7 +481,8 @@ Adapt.adapt_structure(to, scheme::CVI{N, FT}) where {N, FT} =
                                        scheme.vorticity_pairing,
                                        scheme.centered_vorticity_scheme,
                                        scheme.core_scheme,
-                                       Adapt.adapt(to, scheme.vorticity_deviations))
+                                       Adapt.adapt(to, scheme.vorticity_deviations),
+                                       Adapt.adapt(to, scheme.vorticity_fields))
 
 Architectures.on_architecture(to, scheme::CVI{N, FT}) where {N, FT} =
     CompressibleVectorInvariant{N, FT}(on_architecture(to, scheme.vorticity_scheme),
@@ -468,7 +494,8 @@ Architectures.on_architecture(to, scheme::CVI{N, FT}) where {N, FT} =
                                        scheme.vorticity_pairing,
                                        scheme.centered_vorticity_scheme,
                                        scheme.core_scheme,
-                                       on_architecture(to, scheme.vorticity_deviations))
+                                       on_architecture(to, scheme.vorticity_deviations),
+                                       on_architecture(to, scheme.vorticity_fields))
 
 # The sub-schemes may defer settings (such as WENO weight computation) until the grid is known.
 Oceananigans.Advection.materialize_advection(scheme::CVI{N, FT}, grid) where {N, FT} =
@@ -481,7 +508,8 @@ Oceananigans.Advection.materialize_advection(scheme::CVI{N, FT}, grid) where {N,
                                        scheme.vorticity_pairing,
                                        scheme.centered_vorticity_scheme,
                                        scheme.core_scheme,
-                                       scheme.vorticity_deviations)
+                                       scheme.vorticity_deviations,
+                                       scheme.vorticity_fields)
 
 # The scheme has no per-direction order to adapt to a small grid.
 Oceananigans.Advection.adapt_advection_order(scheme::CVI, grid::AbstractGrid) = scheme
@@ -626,6 +654,11 @@ end
 
 # The two parts ∂x v and ∂y u of the centered corner vorticity, ζ = ζᵛ - ζᵘ. At a cube vertex the
 # first holds the whole circulation and the second is zero.
+# With the corner vorticity stored the two parts are read from their fields. The cube-vertex values are written
+# into them once per tendency evaluation (see `set_vertex_vorticity!`), so the reads need no branch.
+@inline core_ζᵛᶠᶠᶜ(i, j, k, grid, scheme::StoredVorticityCVI, u, v) = @inbounds scheme.vorticity_fields.ζᵛ[i, j, k]
+@inline core_ζᵘᶠᶠᶜ(i, j, k, grid, scheme::StoredVorticityCVI, u, v) = @inbounds scheme.vorticity_fields.ζᵘ[i, j, k]
+
 @inline core_ζᵛᶠᶠᶜ(i, j, k, grid, scheme, u, v) =
     ifelse(at_cube_vertex(i, j, grid), ζ₃ᶠᶠᶜ(i, j, k, grid, u, v), ζᵛᶠᶠᶜ(i, j, k, grid, u, v))
 
@@ -683,8 +716,16 @@ end
 
 x_reconstructed_vorticity(scheme) = ζ₃ᶠᶠᶜ
 y_reconstructed_vorticity(scheme) = ζ₃ᶠᶠᶜ
-x_reconstructed_vorticity(::CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, UpwindVorticityPairing{true}}) = ζᵛᶠᶠᶜ
-y_reconstructed_vorticity(::CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, UpwindVorticityPairing{true}}) = negative_ζᵘᶠᶠᶜ
+const SelfPartVorticity = CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, UpwindVorticityPairing{true}}
+x_reconstructed_vorticity(::SelfPartVorticity) = ζᵛᶠᶠᶜ
+y_reconstructed_vorticity(::SelfPartVorticity) = negative_ζᵘᶠᶠᶜ
+
+# The same quantities read from the stored fields
+const StoredSelfPartVorticity = CVI{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, UpwindVorticityPairing{true}, <:Any, <:Any, <:Any, <:NamedTuple}
+x_reconstructed_vorticity(s::StoredVorticityCVI) = StoredCornerVorticity{:ζ, 1}(s.vorticity_fields.ζ)
+y_reconstructed_vorticity(s::StoredVorticityCVI) = StoredCornerVorticity{:ζ, 1}(s.vorticity_fields.ζ)
+x_reconstructed_vorticity(s::StoredSelfPartVorticity) = StoredCornerVorticity{:ζᵛ, 1}(s.vorticity_fields.ζᵛ)
+y_reconstructed_vorticity(s::StoredSelfPartVorticity) = StoredCornerVorticity{:ζᵘ, -1}(s.vorticity_fields.ζᵘ)
 
 """
 $(TYPEDEF)
@@ -706,6 +747,13 @@ Base.summary(::ScaledSelfStencil) = "ScaledSelfStencil"
 @inline smoothness_stencil(::ScaledSelfStencil, ::typeof(ζ₃ᶠᶠᶜ)) = FunctionStencil(scaled_ζ₃ᶠᶠᶜ)
 @inline smoothness_stencil(::ScaledSelfStencil, ::typeof(ζᵛᶠᶠᶜ)) = FunctionStencil(scaled_ζᵛᶠᶠᶜ)
 @inline smoothness_stencil(::ScaledSelfStencil, ::typeof(negative_ζᵘᶠᶠᶜ)) = FunctionStencil(scaled_negative_ζᵘᶠᶠᶜ)
+
+struct ScaledCornerVorticity{F} <: Function
+    ψ :: F
+end
+@inline (s::ScaledCornerVorticity)(i, j, k, grid, args...) = s.ψ(i, j, k, grid, args...) * sqrt(1 / Az⁻¹ᶠᶠᶜ(i, j, k, grid))
+Adapt.adapt_structure(to, s::ScaledCornerVorticity) = ScaledCornerVorticity(Adapt.adapt(to, s.ψ))
+@inline smoothness_stencil(::ScaledSelfStencil, ψ::StoredCornerVorticity) = FunctionStencil(ScaledCornerVorticity(ψ))
 
 """
 $(TYPEDEF)
@@ -785,6 +833,13 @@ end
     m = x_bias_transportᶜᶠᶜ(i, j, k, grid, scheme, u, v)
     return transport_taper(m, convert(eltype(grid), deviation_velocity_scale) * Δyᶜᶠᶜ(i, j, k, grid))
 end
+
+struct MomentumArgsVorticity{F} <: Function
+    ψ :: F
+end
+@inline (s::MomentumArgsVorticity)(i, j, k, grid, ρu, ρv, u, v) = s.ψ(i, j, k, grid, u, v)
+Adapt.adapt_structure(to, s::MomentumArgsVorticity) = MomentumArgsVorticity(Adapt.adapt(to, s.ψ))
+@inline with_momentum_args(ψ::StoredCornerVorticity) = MomentumArgsVorticity(ψ)
 
 @inline reconstructed_vorticityᶠᶜᶜ(i, j, k, grid, scheme, u, v, momentum) =
     stencil_reconstructed_vorticityᶠᶜᶜ(i, j, k, grid, scheme, scheme.vorticity_stencil, u, v, momentum)
@@ -1259,16 +1314,37 @@ const HCG = AbstractHorizontallyCurvilinearGrid
 
 AtmosphereModels.validate_momentum_advection(scheme::CVI, grid) = scheme
 
-AtmosphereModels.validate_momentum_advection(scheme::UpwindPairedVorticity, grid) =
-    with_vorticity_deviations(scheme, (x = Field{Center, Face, Center}(grid), y = Field{Face, Center, Center}(grid)))
+# The scheme's stored corner vorticity (see corner_vorticity.jl): the two parts the core reads, and the full
+# vorticity where that is what is reconstructed
+function new_vorticity_fields(scheme, grid)
+    scheme.vorticity_fields isa InlineVorticity && return scheme.vorticity_fields
+    full = scheme isa UpwindPairedVorticity && !(scheme isa SelfPartVorticity)
+    return corner_vorticity_fields(grid; parts = true, full)
+end
 
-with_vorticity_deviations(s::CVI{N, FT}, deviations) where {N, FT} =
+AtmosphereModels.validate_momentum_advection(scheme::CenteredVorticity, grid) =
+    with_stored_fields(scheme, nothing, new_vorticity_fields(scheme, grid))
+
+AtmosphereModels.validate_momentum_advection(scheme::UpwindPairedVorticity, grid) =
+    with_stored_fields(scheme, (x = Field{Center, Face, Center}(grid), y = Field{Face, Center, Center}(grid)),
+                       new_vorticity_fields(scheme, grid))
+
+with_stored_fields(s::CVI{N, FT}, deviations, vorticity) where {N, FT} =
     CompressibleVectorInvariant{N, FT}(s.vorticity_scheme, s.vorticity_stencil, s.vertical_advection_scheme,
                                        s.kinetic_energy_gradient_scheme, s.divergence_scheme, s.vertical_formulation,
-                                       s.vorticity_pairing, s.centered_vorticity_scheme, s.core_scheme, deviations)
+                                       s.vorticity_pairing, s.centered_vorticity_scheme, s.core_scheme,
+                                       deviations, vorticity)
 
-Utils.getregion(s::CVI, i) = with_vorticity_deviations(s, Utils.getregion(s.vorticity_deviations, i))
+regional_fields(fields::NamedTuple, i) = Utils.getregion(fields, i)
+regional_fields(fields, i) = fields
+
+Utils.getregion(s::CVI, i) = with_stored_fields(s, regional_fields(s.vorticity_deviations, i), regional_fields(s.vorticity_fields, i))
 Utils._getregion(s::CVI, i) = Utils.getregion(s, i)
+
+function AtmosphereModels.update_advection_auxiliaries!(scheme::CenteredVorticity, grid, velocities, momentum)
+    update_corner_vorticity!(scheme.vorticity_fields, grid, velocities.u, velocities.v)
+    return nothing
+end
 
 @kernel function _store_vorticity_deviations!(d, grid, scheme, u, v, momentum)
     i, j, k = @index(Global, NTuple)
@@ -1286,11 +1362,13 @@ function AtmosphereModels.update_advection_auxiliaries!(scheme::UpwindPairedVort
 end
 
 function launch_vorticity_deviations!(deviations, grid, scheme, u, v, ρu, ρv)
+    compute_corner_vorticity!(scheme.vorticity_fields, grid, u, v)
     Nx, Ny, Nz = size(grid)
     # One point past the interior each way: the deviations of the neighboring velocity points of a pair
     parameters = KernelParameters(0:Nx+1, 0:Ny+1, 1:Nz)
     launch!(grid.architecture, grid, parameters, _store_vorticity_deviations!,
             deviations, grid, scheme, u, v, (; ρu, ρv))
+    set_vertex_vorticity!(scheme.vorticity_fields, grid, u, v)
     return nothing
 end
 

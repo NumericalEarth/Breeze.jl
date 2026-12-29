@@ -377,6 +377,37 @@ end
 end
 
 #####
+##### The stored corner vorticity reproduces the inline one
+#####
+
+@testset "Stored corner vorticity [$FT, $name]" for FT in (Float32, Float64),
+    (name, make) in (("upwind", kw -> CompressibleWENOVectorInvariant(; order = 5, kw...)),
+                     ("full vorticity", kw -> CompressibleWENOVectorInvariant(; order = 5, vorticity_pairing = UpwindVorticityPairing(self_part = false), kw...)),
+                     ("centered", kw -> CompressibleVectorInvariant(; kw...)))
+
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size = (16, 16, 8), halo = (6, 6, 6), extent = (1e3, 1e3, 1e3),
+                           topology = (Periodic, Bounded, Bounded))
+    stored = compressible_model(grid, make((;)))
+    inline = compressible_model(grid, make((; store_vorticity = false)))
+    @test stored.advection.momentum.vorticity_fields isa NamedTuple
+    @test !(inline.advection.momentum.vorticity_fields isa NamedTuple)
+
+    for model in (stored, inline)
+        Random.seed!(11)
+        set!(model; ρ = 1, θ = 300, u = (x, y, z) -> sin(2π * x / 1e3) * cos(π * y / 1e3) + 1e-1 * rand(),
+                                    v = (x, y, z) -> cos(2π * x / 1e3) * sin(π * y / 1e3) + 1e-1 * rand())
+        Oceananigans.TimeSteppers.update_state!(model)
+    end
+
+    for name in (:ρu, :ρv)
+        Gs = Array(interior(stored.timestepper.Gⁿ[name]))
+        Gi = Array(interior(inline.timestepper.Gⁿ[name]))
+        @test maximum(abs, Gs .- Gi) ≤ 100 * eps(FT) * maximum(abs, Gi)
+    end
+end
+
+#####
 ##### The transport share that weights the vorticity deviations has no guarded division
 #####
 
