@@ -1,8 +1,8 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 #####
-##### The energy budget of TKEBasedTurbulenceClosure: per stage of SSPRungeKutta3 and of MultirateInfinitesimalStep, the
-##### TKE receives the energy the closure's fluxes take from the mean state and its dissipation heats the air
+##### The energy budget of TKEBasedTurbulenceClosure with a subgrid distribution: per stage of SSPRungeKutta3 and of
+##### MultirateInfinitesimalStep, the TKE receives the energy the closure's fluxes take from the mean state
 #####
 
 using Breeze

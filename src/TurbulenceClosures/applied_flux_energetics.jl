@@ -241,8 +241,7 @@ end
 
 compute_applied_flux_conversions!(fields, closure_fields, closure, model, tracers, parameters) = nothing
 
-# Over the columns of `parameters`: the interior, or those of the evaluation of the closure fields where its diffusivities
-# read the conversions (a third moment diagnosed from them)
+# Over the columns of `parameters`
 function compute_applied_flux_conversions!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, closure, model, tracers,
                                            parameters)
     grid = model.grid

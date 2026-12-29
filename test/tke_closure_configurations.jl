@@ -89,20 +89,8 @@ end
     @test startswith(sprint(show, closure), "TKEBasedTurbulenceClosure{VerticallyImplicitTimeDiscretization}")
 end
 
-# One short column of each configuration: finite, realizable, and the same as when it was calibrated
-# Σ e (m² s⁻²), the largest cloud fraction and Σ ρqᶜˡ (kg m⁻³) after 20 minutes, with the P3 vapor limited by the
-# vapor and activation a channel of the implicit liquid relaxation (#1243); at the calibrated commit they were
-# (2.825995495882156, 0.0041570081060038, 1.5924532691005748e-7), (0.9032918412584622, 9.494176956646707e-9,
-# 5.3137606541913e-8) and (2.6726511998460794, 2.198283854539088e-6, 5.3802022565686416e-8). With the stable buoyancy
-# conversion of a stage at the TKE of its backward Euler step (the diffusivity of stable faces and the sink of the
-# TKE), instead of explicitly after the solves, they changed from (2.825963802259923, 0.004182943511429558,
-# 1.432466647025727e-7), (0.9032893275518391, 9.502628905822751e-9, 5.302631977382515e-8) and (2.672646925418039,
-# 2.1946753945856037e-6, 5.36897298882235e-8): at Δt = 3 s both discretizations give Σ e = 2.8225 ± 0.0002. With the
-# TKE solved first in a stage, the other prognostics at the diffusivities of the solved TKE, and without the heating
-# budget flux, they changed from (2.82774150186081, 0.002288595750406443, 7.904267317341452e-8), (0.9254162810579071,
-# 1.452924043674938e-8, 5.50401985614727e-8) and (2.724469853476356, 5.856246115740249e-6, 5.6039271275999777e-8); at
-# Δt = 3 s they are (2.8209807258378303, 0.004201932958974916, 1.0908744678021714e-7), (0.8918802419719336,
-# 4.759229398053393e-9, 4.8270203103358266e-8) and (2.661983793147742, 1.821442052351371e-6, 4.8788687198535176e-8)
+# One short column of each configuration: finite, realizable, and equal to the stored regression values,
+# Σ e (m² s⁻²), the largest cloud fraction and Σ ρqᶜˡ (kg m⁻³) after 20 minutes
 const REGRESSION = Dict("SimplifiedHigherOrderClosure" => (0.9140898212065207, 1.0350123369493408e-8, 5.3853678163244395e-8),
                         "SimplifiedHigherOrderClosure with ℂᴾ = 1" => (2.6969522241754125, 3.0708513342878036e-6, 5.4701786625262e-8))
 

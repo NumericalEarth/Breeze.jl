@@ -114,8 +114,7 @@ excess drives that rate.
   own ``Γ`` by extending
   `PredictedParticleProperties.vapor_excess_correlation(statistics, distribution, cell)` for its
   type; the condensation rate and the target of the implicit relaxation, ``\max(0, s̄ + Γ) / ξˡ``,
-  both use it. `AtmosphereModels.saturated_fraction` returns the saturated fraction ``f⁺`` of the
-  statistics, which `SaturationWeightedStaticStability()` of the TKE closure uses as its weight.
+  both use it.
 
 The rate coefficient is the phase relaxation rate of the cloud droplets,
 
