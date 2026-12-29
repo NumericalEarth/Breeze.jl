@@ -149,7 +149,7 @@ $(TYPEDSIGNATURES)
 With `self_part = true` (the default) the deviation at each velocity point is that of the self part of the
 vorticity only — `∂x v` reconstructed along `x` at the `v` point, `−∂y u` along `y` at the `u` point — so
 that, linearized about a sheared flow, the pairing couples `u` and `v` exactly as the corner vorticity
-does (no residual of the Hollingsworth kind at any wavenumber: §7 of the derivation note). With
+does (no residual of the Hollingsworth kind at any wavenumber). With
 `self_part = false` the deviation is that of the full vorticity, which leaves the odd part of the
 reconstruction as a wavenumber-dependent modification of the Coriolis coupling in the `v` equation.
 """
