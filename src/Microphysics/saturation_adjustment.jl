@@ -75,7 +75,8 @@ end
 # No condensate sediments under saturation adjustment; the generic fallback stands.
 
 # SaturationAdjustment operates through the thermodynamic state adjustment pathway,
-# so no explicit model update is needed.
+# so neither an explicit update nor a kernel adding zero to the moisture tendency is needed.
+AtmosphereModels.compute_microphysical_tendencies!(::SaturationAdjustment, model) = nothing
 AtmosphereModels.microphysics_model_update!(::SaturationAdjustment, model) = nothing
 
 #####

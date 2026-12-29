@@ -49,7 +49,7 @@ Fields
 ======
 
 - `α¹, α², α³`: Stage coefficients (1, 1/4, 2/3)
-- `U⁰`: Storage for state at beginning of time step
+- `U⁰`: Scratch storage for the initial values at indices updated by the stage kernels
 - `Gⁿ`: Tendency fields at current stage
 - `implicit_solver`: Optional implicit solver for diffusion
 - `rounding`: Round-off treatment of the stage updates, [`RoundToNearest`](@ref) or
@@ -144,9 +144,10 @@ where ``u^{(0)}`` is stored in the time stepper, ``u^{(m-1)}`` is the current fi
 and ``G`` is the current tendency. The sum is rounded by the time stepper's round-off treatment
 (see [`StochasticRounding`](@ref Breeze.RoundingTreatments.StochasticRounding)).
 """
-ssp_rk3_substep!(model, Δt, α) = @apply_regionally launch_ssp_rk3_substep!(model, Δt, α)
+ssp_rk3_substep!(model, Δt, α, save_initial=Val(false)) =
+    @apply_regionally launch_ssp_rk3_substep!(model, Δt, α, save_initial)
 
-function launch_ssp_rk3_substep!(model, Δt, α)
+function launch_ssp_rk3_substep!(model, Δt, α, save_initial)
     grid = model.grid
     arch = grid.architecture
     U⁰ = model.timestepper.U⁰
@@ -162,7 +163,7 @@ function launch_ssp_rk3_substep!(model, Δt, α)
 
     map(field_numbers, names, values(prognostic), values(U⁰), values(Gⁿ)) do field_number, name, u, u⁰, G
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
-        launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, α, key)
+        launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, α, key, save_initial)
 
         # Dynamics-specific prognostics (the compressible dry density, the kinematic driver's
         # density) are advanced explicitly and have no diffusivity to apply; momentum and every
@@ -225,28 +226,42 @@ function implicit_stage_step!(model, name, u, Δt)
 end
 
 # Round-to-nearest keeps the original Shu-Osher kernel, so the default is bitwise unchanged.
-launch_ssp_rk3_substep!(::RoundToNearest, arch, grid, u, u⁰, G, Δt, α, key) =
-    launch!(arch, grid, :xyz, _ssp_rk3_substep!, u, u⁰, G, Δt, α)
+launch_ssp_rk3_substep!(::RoundToNearest, arch, grid, u, u⁰, G, Δt, α, key, save_initial) =
+    launch!(arch, grid, :xyz, _ssp_rk3_substep!, u, u⁰, G, Δt, α, save_initial)
 
-launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, Δt, α, key) =
-    launch!(arch, grid, :xyz, _rounded_ssp_rk3_substep!, u, u⁰, G, Δt, α, rounding, key)
+launch_ssp_rk3_substep!(rounding, arch, grid, u, u⁰, G, Δt, α, key, save_initial) =
+    launch!(arch, grid, :xyz, _rounded_ssp_rk3_substep!, u, u⁰, G, Δt, α, rounding, key, save_initial)
 
-@kernel function _ssp_rk3_substep!(u, u⁰, G, Δt, α)
+# The first stage already reads each prognostic value. Save it there instead of
+# copying every field (including halos) before the step. Later stages only read
+# these same :xyz indices. Specialize on the stage, even for a traced coefficient.
+@inline function initial_stage_value(::Val{true}, u⁰, value, i, j, k)
+    initial = convert(eltype(u⁰), value)
+    @inbounds u⁰[i, j, k] = initial
+    return initial
+end
+
+@inline initial_stage_value(::Val{false}, u⁰, value, i, j, k) = @inbounds u⁰[i, j, k]
+
+@kernel function _ssp_rk3_substep!(u, u⁰, G, Δt, α, save_initial)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
+        uᵢ = u[i, j, k]
+        u⁰ᵢ = initial_stage_value(save_initial, u⁰, uᵢ, i, j, k)
         # u^(m) = (1 - α) * u^(0) + α * (u^(m-1) + Δt * G)
-        u[i, j, k] = (1 - α) * u⁰[i, j, k] + α * (u[i, j, k] + Δt * G[i, j, k])
+        u[i, j, k] = (1 - α) * u⁰ᵢ + α * (uᵢ + Δt * G[i, j, k])
     end
 end
 
 # The same stage in increment form, u^(m) = u^(0) + δ with δ = α [(u^(m-1) - u^(0)) + Δt G],
 # so the only rounding that matters, that of u^(0) + δ, is done by `rounded_add`. The difference
 # u^(m-1) - u^(0) is exact (Sterbenz) whenever the two are within a factor of two.
-@kernel function _rounded_ssp_rk3_substep!(u, u⁰, G, Δt, α, rounding, key)
+@kernel function _rounded_ssp_rk3_substep!(u, u⁰, G, Δt, α, rounding, key, save_initial)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        u⁰ᵢ = u⁰[i, j, k]
-        δ = α * ((u[i, j, k] - u⁰ᵢ) + Δt * G[i, j, k])
+        uᵢ = u[i, j, k]
+        u⁰ᵢ = initial_stage_value(save_initial, u⁰, uᵢ, i, j, k)
+        δ = α * ((uᵢ - u⁰ᵢ) + Δt * G[i, j, k])
         u[i, j, k] = rounded_add(rounding, u⁰ᵢ, δ, i, j, k, key)
     end
 end
@@ -304,16 +319,13 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     # also serves a calendar clock, whose `time` cannot take a `Δt` in seconds directly.
     tⁿ⁺¹ = next_time(model.clock, Δt)
 
-    # Store u^(0) for use in stages 2 and 3
-    store_initial_state!(model)
-
     #
     # First stage: u^(1) = u^(0) + Δt * G(u^(0))
     #
 
     compute_flux_bc_tendencies!(model)
     compute_closure_tendencies!(model)
-    ssp_rk3_substep!(model, Δt, α¹)
+    ssp_rk3_substep!(model, Δt, α¹, Val(true))
 
     compute_pressure_correction!(model, Δt)
     make_pressure_correction!(model, Δt)
