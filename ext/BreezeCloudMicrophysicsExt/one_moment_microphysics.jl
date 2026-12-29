@@ -768,6 +768,13 @@ end
     return MoistureMassFractions(qᵛ, qˡ, qⁱ)
 end
 
+# Both cloud-formation schemes diagnose the cloud fields separately from rain and snow.
+@inline AM.radiative_cloud_properties(i, j, k, grid, ::WarmPhase1M, ρ, μ, q, ice_radius) =
+    @inbounds (liquid = μ.qᶜˡ[i, j, k], ice = zero(ρ), ice_radius = ice_radius)
+
+@inline AM.radiative_cloud_properties(i, j, k, grid, ::MixedPhase1M, ρ, μ, q, ice_radius) =
+    @inbounds (liquid = μ.qᶜˡ[i, j, k], ice = μ.qᶜⁱ[i, j, k], ice_radius = ice_radius)
+
 #####
 ##### grid_moisture_fractions for saturation adjustment schemes
 #####

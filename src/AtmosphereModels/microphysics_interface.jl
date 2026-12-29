@@ -1105,6 +1105,17 @@ end
 # Fallback for Nothing microphysics (no fields to index)
 @inline grid_moisture_fractions(i, j, k, grid, microphysics::Nothing, ρ, qᵛ, μ) = MoistureMassFractions(qᵛ)
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the liquid and ice mass fractions for cloud optics and the effective ice radius (m).
+The default uses the thermodynamic condensate in `q` and the radiation model's ice radius.
+Schemes with precipitation or a diagnosed ice size specialize this function. Gas optics still
+use the full [`grid_moisture_fractions`](@ref), including precipitation, to count dry air.
+"""
+@inline radiative_cloud_properties(i, j, k, grid, microphysics, ρ, μ, q, ice_radius) =
+    (liquid = q.liquid, ice = q.ice, ice_radius = ice_radius)
+
 #####
 ##### Total condensate and total air density (diagnosed from dry density)
 #####
