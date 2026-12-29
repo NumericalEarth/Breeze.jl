@@ -11,7 +11,7 @@ using Breeze.TurbulenceClosures: CondensateFluxFraction, MeanLiquidStratificatio
 using Oceananigans
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Grids: topology
-using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
+using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition, NormalFlowBoundaryCondition
 using Test
 
 column_values(f) = Array(interior(f))[1, 1, :]
@@ -309,5 +309,29 @@ end
         @test x(Nx + 1) ≈ x(1)
         @test y(0) ≈ y(Ny)
         @test y(Ny + 1) ≈ y(1)
+    end
+end
+
+@testset "The initial momentum on boundary faces with a normal flow" begin
+    FT = Float64
+    grid = RectilinearGrid(default_arch, FT; size = (4, 4, 8), x = (0, 400), y = (0, 400), z = (0, 1600),
+                           topology = (Bounded, Periodic, Bounded))
+    ρu_bcs = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(FT(5)), east = NormalFlowBoundaryCondition(FT(5)))
+    constants = ThermodynamicConstants(FT)
+    reference_state = ReferenceState(grid, constants; base_pressure = 101500, potential_temperature = 299)
+    condensation = SubgridCondensation(TurbulenceClosureStatistics())
+    microphysics = PredictedParticlePropertiesMicrophysics(FT; thermodynamic_constants = constants, condensation,
+                                                           precipitation_boundary_condition = ImpenetrableBoundaryCondition())
+    model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
+                            microphysics, closure = SimplifiedHigherOrderClosure(), boundary_conditions = (; ρu = ρu_bcs),
+                            timestepper = :SSPRungeKutta3)
+    set!(model; θ = 299, qᵗ = 0.012, u = 5, ρe = 0.1)
+
+    for step in 1:2
+        initial = Array(interior(model.momentum.ρu))
+        fill!(parent(model.timestepper.U⁰.ρu), FT(NaN))
+        time_step!(model, 2)
+        @test Array(interior(model.timestepper.U⁰.ρu)) == initial
+        @test all(isfinite, Array(interior(model.tracers.ρe)))
     end
 end

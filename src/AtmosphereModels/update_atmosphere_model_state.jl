@@ -735,6 +735,8 @@ Hooks a closure may extend to act on the state around the vertically implicit so
 Runge–Kutta stage of length `Δt` (the stage's `α Δt`), so that what it adds is formed from the
 state the solves produce:
 
+* `closure_store_initial_state!(closure_fields, closure, model, U⁰)` — at the start of an SSP RK3 step, whose first
+  stage stores `U⁰` only at the points that it updates;
 * `closure_before_stage_combination!(closure_fields, closure, model, Δt, α)` — before the explicit
   update ``u = (1 - α) u⁰ + α (u + Δt G)`` of the stage, with the step's `Δt` and the stage's `α`.
   A multirate infinitesimal step passes the stage's `Δt` (its ``dᵢ Δt``) and a
@@ -751,6 +753,7 @@ closure_before_stage_combination!(closure_fields, closure, model, Δt, α) = not
 closure_after_implicit_solves!(closure_fields, closure, model, Δt) = nothing
 closure_before_thermodynamic_solve!(closure_fields, closure, model, Δt) = nothing
 closure_before_implicit_solve!(closure_fields, closure, model, name) = nothing
+closure_store_initial_state!(closure_fields, closure, model, U⁰) = nothing
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -863,7 +866,7 @@ build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, 
 #####
 
 for hook in (:closure_after_implicit_solves!, :closure_before_thermodynamic_solve!, :closure_before_implicit_solve!,
-             :closure_after_first_solves!)
+             :closure_after_first_solves!, :closure_store_initial_state!)
     @eval begin
         $hook(::Tuple{}, ::Tuple{}, model, argument) = nothing
 

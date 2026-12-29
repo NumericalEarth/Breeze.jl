@@ -19,7 +19,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, compute_pressu
                                 thermodynamic_density_name,
                                 closure_before_stage_combination!, closure_before_implicit_solve!,
                                 closure_before_thermodynamic_solve!, closure_after_implicit_solves!,
-                                closure_after_first_solves!
+                                closure_after_first_solves!, closure_store_initial_state!
 
 using Oceananigans.Utils: launch!, time_difference_in_seconds
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
@@ -325,6 +325,9 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     #
     # First stage: u^(1) = u^(0) + Δt * G(u^(0))
     #
+
+    # The first stage's kernels store U⁰; a closure that reads more of it than they update stores that here
+    closure_store_initial_state!(model.closure_fields, model.closure, model, ts.U⁰)
 
     compute_flux_bc_tendencies!(model)
     compute_closure_tendencies!(model)

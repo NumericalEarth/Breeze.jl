@@ -340,6 +340,16 @@ end
     end
 end
 
+# The stage combination below compares the momentum with U⁰ at every face that it interpolates from, including the
+# faces on a `Bounded` boundary, which the `:xyz` stage kernels do not store and which carry the boundary's normal flow
+function AtmosphereModels.closure_store_initial_state!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
+                                                       closure::FlavorOfTKEClosure, model, U⁰)
+    implicit_stage(closure, model) || return nothing
+    copy_parent!(U⁰.ρu, model.momentum.ρu)
+    copy_parent!(U⁰.ρv, model.momentum.ρv)
+    return nothing
+end
+
 function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
                                                              closure::FlavorOfTKEClosure, model, Δt, α)
     implicit_stage(closure, model) || return nothing
