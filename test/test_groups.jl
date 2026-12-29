@@ -95,6 +95,7 @@ const TEST_GROUPS = Dict(
         "radiation_windows",
         "reactant/1m_microphysics",
         "reactant/advection_diffusion_ad",
+        "reactant/anelastic_correctness",
         "reactant/centered_compilation",
         "reactant/correctness",
         "reactant/kessler_sedimentation_substeps",
