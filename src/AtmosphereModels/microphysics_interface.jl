@@ -486,18 +486,21 @@ Whether the interval of the coming stage is known. It is not before the first ti
 """
 @inline stage_interval_is_known(stage::StageStart) = isfinite(stage.Δt) & (stage.Δt > 0)
 
+# Before the first step the clock can report Inf. No tendency has acted yet.
+@inline stage_duration(stage::StageStart) = ifelse(stage_interval_is_known(stage), stage.Δt, zero(stage.Δt))
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 What the state the coming stage starts from and the tendencies accumulated so far (`G` and
 any held apart from it, see [`accumulated_tendency`](@ref)) leave of the field `name` at
 `(i, j, k)`: `c̃ = c⁰ + Δt Gᵒ`. Not clamped, so it is negative where transport has left a
-negative value.
+negative value. Before the first step, return the starting value.
 """
 @inline function stage_remainder(i, j, k, G, stage::StageStart, name)
     c⁰ = stage_start_value(i, j, k, stage, name)
     Gᵒ = accumulated_tendency(i, j, k, G, stage, name)
-    return c⁰ + stage.Δt * Gᵒ
+    return c⁰ + stage_duration(stage) * Gᵒ
 end
 
 # The share of what is left of a species that its sinks can take without being weighted.
@@ -515,8 +518,13 @@ nothing is left to give. `β = 0` is the Patankar weight `c̃ / (c̃ + Δt L)`.
     available = max(0, c̃)
     demand = Δt * max(0, L)
     excess = max(0, demand - β * available)
-    φ = available / (available + excess)
-    return ifelse(available + excess > 0, φ, one(φ))
+    # The weight is exactly one without excess demand, including an empty
+    # reservoir with no sink. Avoid differentiating a quotient of two zeros.
+    weighted = excess > 0
+    total = available + excess
+    numerator = ifelse(weighted, available, one(available))
+    denominator = ifelse(weighted, total, one(total))
+    return numerator / denominator
 end
 
 """
@@ -531,7 +539,7 @@ interval is not known.
 """
 @inline function patankar_sink_fraction(i, j, k, G, stage::StageStart, name, L)
     c̃ = stage_remainder(i, j, k, G, stage, name)
-    φ = patankar_fraction(c̃, stage.Δt, L)
+    φ = patankar_fraction(c̃, stage_duration(stage), L)
     return ifelse(stage_interval_is_known(stage), φ, one(φ))
 end
 
@@ -556,11 +564,13 @@ for any `Δt`. Both are one before the first time step, when the stage
 interval is not known.
 """
 @inline function sequential_sink_fractions(i, j, k, G, stage::StageStart, name, first_loss, other_loss)
-    Δt = stage.Δt
+    Δt = stage_duration(stage)
     c̃ = max(0, stage_remainder(i, j, k, G, stage, name))
     demand = Δt * max(0, first_loss)
     exhausted = demand > c̃
-    κ = ifelse(exhausted, c̃ / demand, one(c̃))
+    numerator = ifelse(exhausted, c̃, one(c̃))
+    denominator = ifelse(exhausted, demand, one(demand))
+    κ = numerator / denominator
     rest = ifelse(exhausted, zero(c̃), c̃ - demand)
     φ = patankar_fraction(rest, Δt, other_loss)
     known = stage_interval_is_known(stage)
