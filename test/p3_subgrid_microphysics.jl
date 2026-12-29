@@ -242,6 +242,17 @@ end
     @test all(0 .<= ηⁱ .<= 1)
 end
 
+@testset "P3 subgrid ice: the growth under weak relaxation [$FT]" for FT in (Float64, Float32)
+    # Over ε τ ≪ 1 the driver D builds up linearly, so that the mean excess is V + τ D / 2; with ε τ below `eps`
+    # the difference 1 - (1 - exp(-ε τ)) / (ε τ) would round to zero and lose the driver
+    τ = FT(10)
+    εⁱ = eps(FT) / 1000
+    for ε in (εⁱ, FT(1e-4) * eps(FT))
+        ice = min(εⁱ, ε)
+        @test PPP.local_ice_growth(ice, one(FT), one(FT), ε, τ, one(FT), zero(FT), zero(FT)) ≈ ice * τ / 2
+    end
+end
+
 @testset "P3 subgrid microphysics: the equilibrium condensate at the cloud the stage ends with [$FT]" for FT in (Float64, Float32)
     # The cloud the stage ends with, q = q₀ + w q★(q), with q★ the equilibrium condensate of the placement at q
     constants = ThermodynamicConstants(FT)

@@ -139,6 +139,8 @@ column(field) = Array(interior(field, 1, 1, :))
     @test closure.mixing_length.ℂˢ === FT(0.7877315198717979)
     @test closure.mixing_length.ℂⁱ === FT(1.777871783491512)
     # The wall coefficient of the defaults is the neutral one of their stability functions
+    @test closure.mixing_length.ℂˢ * (sf.ℂᵘ⁰^3 / sf.ℂᴰ⁰)^(1/4) ≈ 0.4 rtol=1e-6
+    @test sf.ℂᵘ⁰ / sf.ℂᶜ⁰ ≈ 0.7999974525668859
     @test neutral_wall_length_coefficient(RationalStabilityFunction()) === 0.7877315198717979
     changed = RationalStabilityFunction(; ℂᵘ⁰ = 0.12, ℂᴰ⁰ = 0.3)
     @test neutral_wall_length_coefficient(changed) ≈ 0.4 * (0.3 / 0.12^3)^(1/4)

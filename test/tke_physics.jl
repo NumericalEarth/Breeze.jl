@@ -34,6 +34,15 @@ using Test
             fill!(model.timestepper.Gⁿ.ρe, 0)
             Breeze.AtmosphereModels.compute_closure_tendencies!(model)
             production = Array(interior(model.timestepper.Gⁿ.ρe)) ./ density
+
+            # Absolute: a cell takes the mean of Kᵘ S² over its interior faces (one at the bottom and at the top)
+            Kᵘ = Array(interior(model.closure_fields.Kᵘ))
+            Nz = size(grid, 3)
+            cell_Kᵘ = (Kᵘ[:, :, 1:Nz] .+ Kᵘ[:, :, 2:Nz+1]) ./ 2
+            cell_Kᵘ[:, :, 1] .= Kᵘ[:, :, 2]
+            cell_Kᵘ[:, :, Nz] .= Kᵘ[:, :, Nz]
+            @test production ≈ 5 * shear^2 .* cell_Kᵘ rtol=1e-5
+
             production ./ (5 * shear^2)
         end
         @test all(>(0), viscosity[1])

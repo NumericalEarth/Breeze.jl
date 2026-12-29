@@ -61,7 +61,11 @@ function moist_tke_column(; rain = false, surface_fluxes = false, Nz = 40, H = 2
     return model
 end
 
-function closure_energy_conversions(model)
+# The densities of vapor, liquid and ice of the P3 columns
+p3_water_densities(model, μ = model.microphysical_fields) =
+    (model.moisture_density, budget_column(μ.ρqᶜˡ) .+ budget_column(μ.ρqʳ) .+ budget_column(μ.ρqʷⁱ), μ.ρqⁱ)
+
+function closure_energy_conversions(model; water_densities = p3_water_densities(model))
     grid = model.grid
     Nz = size(grid, 3)
     constants = model.thermodynamic_constants
@@ -84,11 +88,8 @@ function closure_energy_conversions(model)
 
     cf = model.closure_fields
     cl = cf.subgrid_cloud.cloud
-    μ = model.microphysical_fields
     θ = budget_column(model.formulation.potential_temperature_density) ./ ρ
-    qᵛ = budget_column(model.moisture_density) ./ ρ
-    qˡ = (budget_column(μ.ρqᶜˡ) .+ budget_column(μ.ρqʳ) .+ budget_column(μ.ρqʷⁱ)) ./ ρ
-    qⁱ = budget_column(μ.ρqⁱ) ./ ρ
+    qᵛ, qˡ, qⁱ = map(ρq -> (ρq isa AbstractVector ? ρq : budget_column(ρq)) ./ ρ, water_densities)
     u = budget_column(model.velocities.u); v = budget_column(model.velocities.v)
     Kᶜ = budget_column(cf.Kᶜ); Kᵘ = budget_column(cf.Kᵘ)
     e = budget_column(model.tracers.ρe) ./ ρ
@@ -438,4 +439,93 @@ step_tableau(ts::AcousticRungeKutta3) = (; d = [ts.β₁, ts.β₂, ts.β₃], �
             @test b.exchange ≈ recombined rtol=1e-8 atol=1e-13 * sscale
         end
     end
+end
+
+#####
+##### The dissipation heats the air on the vertically implicit path
+#####
+
+# A dry-enough column without surface fluxes stays unsaturated: its diffusive fluxes conserve ∫ρθ, so the only
+# changes of ∫ρθ in a stage are the dissipative heating Δt ρ ε / ĉᵖΠ of the stage and the energy the TKE did
+# not pay. A stage starts from the states of the earlier stages with the weights of its recombination.
+stage_state_weights(ts::MultirateInfinitesimalStep, i) = multirate_state_weights(ts.tableau, i)
+stage_state_weights(ts, i) = (α = (ts.α¹, ts.α², ts.α³)[i]; i == 1 ? [1.0] : vcat(1 - α, zeros(i - 2), α))
+stage_interval(ts::MultirateInfinitesimalStep, i) = ts.tableau.d[i]
+stage_interval(ts, i) = (ts.α¹, ts.α², ts.α³)[i]
+
+@testset "TKE dissipation heats the air ($timestepper)" for timestepper in (:SSPRungeKutta3, :MultirateInfinitesimalStep)
+    model = moist_tke_column(; path = :shoc_whole_shear, timestepper)
+    set!(model; qᵗ = 1e-3)
+    Δt = 10
+    ρ = budget_column(model.dynamics.reference_state.density)
+    Δzᶜ = diff(znodes(model.grid, Face()))
+    ρθ_integral() = sum(Δzᶜ .* budget_column(model.formulation.potential_temperature_density))
+    time_step!(model, Δt) # the first step's preparation runs `update_state!` once more
+    for n in 1:3
+        integrals = [ρθ_integral()]
+        heatings = Float64[]
+        recorder = StageRecorder(model -> begin
+            i = length(heatings) + 1
+            cl = model.closure_fields.subgrid_cloud.cloud
+            ε = budget_column(model.closure_fields.subgrid_cloud.budget.ε)
+            dissipative = stage_interval(model.timestepper, i) * Δt * sum(ρ .* Δzᶜ .* ε ./ budget_column(cl.ĉᵖΠ))
+            push!(heatings, dissipative + sum(Δzᶜ .* budget_column(cl.stage_combination)))
+            push!(integrals, ρθ_integral())
+        end)
+        time_step!(model, Δt; callbacks = [recorder])
+        @test all(==(0), budget_column(model.microphysical_fields.ρqᶜˡ))
+        for i in eachindex(heatings)
+            w = stage_state_weights(model.timestepper, i)
+            @test heatings[i] > 1e-10 * integrals[1] # far above the tolerance below
+            @test integrals[i+1] - sum(w .* integrals[1:i]) ≈ heatings[i] atol=1e-12 * integrals[1]
+        end
+    end
+end
+
+#####
+##### A mixed-phase column: cloud liquid and ice of the saturation adjustment under SHOC's distribution
+#####
+
+@testset "SHOC with mixed-phase saturation adjustment" begin
+    FT = Float64
+    grid = RectilinearGrid(CPU(), FT; size = 32, z = (0, 1600), topology = (Flat, Flat, Bounded))
+    constants = ThermodynamicConstants(FT)
+    reference_state = ReferenceState(grid, constants; base_pressure = 70000, potential_temperature = 277)
+    equilibrium = MixedPhaseEquilibrium(FT)
+    closure = TKEBasedTurbulenceClosure(FT; minimum_tke = 4e-4, closure_paths.shoc...)
+    model = budgeted() do
+        AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
+                        microphysics = SaturationAdjustment(FT; equilibrium), closure)
+    end
+    set!(model; θ = z -> 277 + 1e-3 * z, qᵗ = z -> 400 < z < 1000 ? 1.5e-3 : 3e-4,
+                u = z -> 2e-3 * z, ρe = z -> 0.6 * exp(-z / 500))
+
+    Δzᶜ = diff(znodes(grid, Face()))
+    total_water() = sum(Δzᶜ .* budget_column(model.moisture_density))
+    μ = model.microphysical_fields
+    ρ = budget_column(reference_state.density)
+    W₀ = total_water()
+
+    for n in 1:5
+        time_step!(model, 10)
+        Oceananigans.TimeSteppers.update_state!(model)
+        qˡ = budget_column(μ.qˡ); qⁱ = budget_column(μ.qⁱ)
+        T = budget_column(model.temperature)
+        cloudy = findall(qˡ .+ qⁱ .> 1e-6)
+        @test !isempty(cloudy)
+        λ = [Breeze.Thermodynamics.equilibrated_surface(equilibrium, T[k]).liquid_fraction for k in cloudy]
+        @test all(0 .< λ .< 1)
+        @test qˡ[cloudy] ./ (qˡ[cloudy] .+ qⁱ[cloudy]) ≈ λ rtol=1e-3
+        @test maximum(budget_column(model.closure_fields.subgrid_cloud.cloud.aᶜ)) > 0
+
+        # The TKE receives what the closure's fluxes of this mixed-phase state take from the mean state
+        c = closure_energy_conversions(model; water_densities = (ρ .* budget_column(μ.qᵛ), ρ .* qˡ, ρ .* qⁱ))
+        scale = c.mean_kinetic_energy_loss + abs(c.buoyancy_conversion) + c.dissipation
+        @test c.shear_production ≈ c.mean_kinetic_energy_loss rtol=1e-12
+        @test c.buoyancy_production ≈ c.buoyancy_conversion rtol=1e-6 atol=1e-7 * scale
+        @test c.stored_β ≈ c.β rtol=1e-6
+        @test abs(c.latent_conversion) > 0
+        @test c.latent_production ≈ c.latent_conversion rtol=1e-12 atol=1e-14 * scale
+    end
+    @test total_water() ≈ W₀ rtol=1e-12
 end

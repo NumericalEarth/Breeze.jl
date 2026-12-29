@@ -4,6 +4,9 @@ $(TYPEDEF)
 The mixing length of [Bogenschutz and Krueger (2013)](@cite Bogenschutz2013) as E3SM `shoc.F90` computes it
 (`compute_shoc_mix_shoc_length`): the distance to the surface `κ z`, an asymptotic length `ℓ∞` and, in stable air,
 the buoyancy length `√e / N`, blended by the sum of their inverse squares.
+
+The length is bounded by `maximum_length` and by the horizontal grid spacing `√(Δx Δy)`. A grid with any `Flat`
+horizontal direction has no grid-spacing bound, so only `maximum_length` applies on a two-dimensional slice too.
 """
 struct BlendedMixingLength{FT} <: AbstractMixingLength
     ℂˡ₁ :: FT

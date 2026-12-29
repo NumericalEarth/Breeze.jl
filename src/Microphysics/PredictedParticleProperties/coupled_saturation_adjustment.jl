@@ -453,16 +453,13 @@ end
 # `uniform_relaxation` is the relaxation of the rain and the liquid coating, which fill the cell.
 @inline subgrid_ice_growth(::Nothing, grid_mean, args...) = grid_mean
 
-# G at one point. Its limit without relaxation, ε → 0, is taken exactly and no rate is a divisor there: the ice is
-# part of the total (εⁱ c ≤ ε), so its share εⁱ / ε is then zero, and ϖ / ε → 1 (ϖ is formed with `expm1`, so that
-# 1 - ϖ / ε vanishes with ε τ instead of rounding to 1).
+# G at one point: the grid mean's `growth_share` at the local relaxation and excesses. Its `growth_weights` do not
+# divide by a weak relaxation rate, so the driver's contribution and its derivative survive ε τ below `eps`.
 @inline function local_ice_growth(ice_relaxation, ice_liquid_coupling, ξⁱ, total_relaxation, τ, external_driver,
                                   vapor_excess, excess_difference)
-    transient_response = -expm1(-total_relaxation * τ) / τ
-    share = safe_ratio(ice_relaxation, total_relaxation, zero(total_relaxation))
-    relative_transient_response = safe_ratio(transient_response, total_relaxation, one(total_relaxation))
     driver = external_driver - excess_difference * ice_liquid_coupling * ice_relaxation
-    return share * (driver * (1 - relative_transient_response) + vapor_excess * transient_response) / ξⁱ +
+    weights = growth_weights(total_relaxation, τ)
+    return growth_share(ice_relaxation, ξⁱ, driver, vapor_excess, weights) +
            excess_difference * ice_relaxation / ξⁱ
 end
 
