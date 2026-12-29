@@ -132,6 +132,7 @@ const TEST_GROUPS = Dict(
         "unit_tests",
         "tke_energy_budget",
         "wall_fluxes",
+        "yin_yang_terrain",
     ],
     "distributed" => [
         "distributed/mpi_cases",

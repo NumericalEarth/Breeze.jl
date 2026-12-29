@@ -88,6 +88,11 @@ Adapt.adapt_structure(to, sf::StaticEnergyFluxBoundaryConditionFunction) =
                                               Adapt.adapt(to, sf.side),
                                               Adapt.adapt(to, sf.density))
 
+# On a MultiRegionGrid the wrapped condition (a discrete function whose parameters are fields) is
+# multi-region: each panel's boundary condition needs the panel's own condition.
+@regional EnergyFluxBoundaryConditionFunction
+@regional StaticEnergyFluxBoundaryConditionFunction
+
 function Base.summary(sf::StaticEnergyFluxBoundaryConditionFunction)
     cond = sf.condition
     cond_str = cond isa Number ? string(cond) : summary(cond)

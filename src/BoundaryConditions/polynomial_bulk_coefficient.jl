@@ -449,8 +449,8 @@ will be automatically selected based on the boundary condition type:
   so that ``β = 0`` describes a dry surface whose virtual potential temperature carries no moisture
   contribution of its own. See [`wall_virtual_potential_temperature`](@ref).
 
-The measurement height is automatically determined from the grid as half the first-cell
-thickness, the height of its center above the local surface.
+The measurement height is the height of the first cell center above the local surface.
+On a nonlinear terrain grid this can differ from half the first cell thickness.
 
 # Examples
 
@@ -665,8 +665,7 @@ being evaluated, so it follows both terrain and the evolving state.
 - `U`: Wind speed (m/s): the effective wind ``Ũ = \\sqrt{u² + v² + Uᵍ²}`` of the flux the
   coefficient multiplies, gustiness ``Uᵍ`` included
 - `Tˢ`: Surface temperature (K) at location `(i, j)`
-- `h`: Measurement height (m) above the local surface; the short form uses half the first-cell
-  thickness
+- `h`: Measurement height (m) above the local surface. The short form uses the first cell center.
 - `Δθᵥ_source`: Field of the filtered surface-layer virtual potential temperature difference, or
   `nothing` to form it from the instantaneous state
 - `fields`: The surface-layer field tuple the instantaneous diagnostic reads. Required, because a
@@ -787,7 +786,7 @@ end
 ##### Evaluation height helper
 #####
 
-@inline evaluation_height(i, j, grid, ::Nothing) = Δzᶜᶜᶜ(i, j, 1, grid) / 2
+@inline evaluation_height(i, j, grid, ::Nothing) = wall_distance(i, j, 1, grid, Bottom())
 @inline evaluation_height(i, j, grid, h) = h
 
 #####

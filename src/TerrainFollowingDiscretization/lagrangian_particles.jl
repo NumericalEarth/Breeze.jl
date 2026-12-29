@@ -45,6 +45,13 @@ AtmosphereModels.validate_particles(::AbstractLagrangianParticles, ::ImmersedTer
                         "reconciled with the terrain coordinate map. Use the terrain-following " *
                         "grid directly (its lower boundary already follows the terrain)."))
 
+# Particle interpolation needs a continuous inverse z → r for all staggers.
+function AtmosphereModels.validate_particles(particles::AbstractLagrangianParticles, grid::TerrainFollowingGrid)
+    getregion(grid, 1).z.formulation isa SLEVEDecay &&
+        throw(ArgumentError("Lagrangian particles require LinearDecay or TwoLevelDecay. SLEVEDecay has no particle coordinate inverse."))
+    return particles
+end
+
 #####
 ##### The coordinate map z(x, y, r) and its inverse, at a particle position
 #####

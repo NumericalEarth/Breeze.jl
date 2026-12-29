@@ -178,6 +178,10 @@ Adapt.adapt_structure(to, f::SubgridCloudFields) =
     SubgridCloudFields(f.energetics, adapt(to, f.moments), adapt(to, f.cloud),
                        adapt(to, f.presolve), adapt(to, f.budget))
 
+# The closure fields of a multi-region model are split into regions before the kernels are launched
+# (`@regional TKEClosureFields`); the subgrid cloud fields they hold must split with them.
+@regional SubgridCloudFields
+
 """
 Whether the subgrid cloud fields of a [`TKEBasedTurbulenceClosure`](@ref) with a subgrid distribution, built within
 this scope, store the terms of the energy budget of each stage: the closure's scalars just before their implicit
@@ -760,9 +764,10 @@ compute_subgrid_cloud_buoyancy_derivatives!(fields, distribution, model, paramet
 
 compute_subgrid_cloud_budget_fluxes!(fields, distribution, closure_fields, closure, model, tracers) = nothing
 
+# The buoyancy derivatives it reads are computed just before it, halos included
+# (`compute_closure_fields!` of the TKE-based closure).
 function compute_subgrid_cloud!(fields::SubgridCloudFields, closure_fields, closure, model, tracers, parameters)
     stratification = latent_stratification(closure_static_stability(closure))
-    compute_subgrid_cloud_buoyancy_derivatives!(fields, subgrid_distribution(closure), model, parameters)
     compute_subgrid_cloud_budget_fluxes!(fields, subgrid_distribution(closure), closure_fields, closure, model, tracers)
     compute_subgrid_distribution!(fields, closure_fields, closure, model; parameters,
                                   moments = !distribution_moments_current(subgrid_distribution(closure)),
