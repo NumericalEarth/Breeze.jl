@@ -358,4 +358,3 @@ end
         @test maximum(abs, inline .- stored) ≤ 1e-12 * maximum(abs, inline)
     end
 end
-

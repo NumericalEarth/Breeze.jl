@@ -27,7 +27,7 @@ using Oceananigans.Advection: VectorInvariant, WENOVectorInvariant, EnstrophyCon
                               biased_interpolate_xᶠᶜᶠ, biased_interpolate_yᶜᶠᶠ, biased_interpolate_zᶠᶜᶠ,
                               biased_interpolate_zᶜᶠᶠ, biased_interpolate_zᶜᶜᶜ, bias
 using Oceananigans.Grids: required_halo_size_z, Flat
-using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ∂xᶠᶜᶠ, ∂yᶜᶠᶠ, 
+using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ∂xᶠᶜᶠ, ∂yᶜᶠᶠ,
                               δxᶜᵃᵃ, δyᵃᶜᵃ, Δx⁻¹ᶜᶜᶠ, Δy⁻¹ᶜᶜᶠ, Δz⁻¹ᶜᶜᶠ, Δz⁻¹ᶠᶜᶜ, Δz⁻¹ᶜᶠᶜ
 
 """
