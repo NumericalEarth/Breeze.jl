@@ -6,6 +6,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using CloudMicrophysics
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
 using Breeze.TurbulenceClosures: CondensateFluxFraction, MeanLiquidStratification, ReturnToIsotropyTimeScale, SaturationWeightedStaticStability
 using Oceananigans
@@ -398,4 +399,23 @@ end
     @test Breeze.AtmosphereModels.closure_fields_kernel_parameters(grid, [TKEBasedTurbulenceClosure()]) === :xyz
     @test TC.exner_exponent_moisture_derivative(Breeze.Thermodynamics.DryExponent(), 290.0, 1005.0, 287.0, 461.0, 1005.0, 1850.0) === 0.0
     @test TC.bottom_boundary_flux(ValueBoundaryCondition(1), 1, 1, grid, nothing) === 0.0
+end
+
+@testset "The rain of one-moment microphysics is outside the distributed water" begin
+    one_moment = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt).OneMomentCloudMicrophysics
+    grid = RectilinearGrid(default_arch; size = 4, z = (0, 400), topology = (Flat, Flat, Bounded))
+    for cloud_formation in (SaturationAdjustment(equilibrium = WarmPhaseEquilibrium()),
+                            SaturationAdjustment(equilibrium = MixedPhaseEquilibrium()), NonEquilibriumCloudFormation(nothing, nothing))
+        model = AtmosphereModel(grid; closure = SimplifiedHigherOrderClosure(), microphysics = one_moment(; cloud_formation))
+        set!(model; θ = 300, qᵗ = 0.03, ρqʳ = 1e-3)
+        Oceananigans.TimeSteppers.update_state!(model)
+        state = Breeze.TurbulenceClosures.applied_flux_state(model)
+        μ = model.microphysical_fields
+        water = Breeze.TurbulenceClosures.distributed_water(state, grid)
+        outside = water.thermodynamics.held_condensate[1, 1, 2]
+        @test μ.qʳ[1, 1, 2] > 0
+        @test outside.liquid ≈ μ.qʳ[1, 1, 2]
+        @test outside.ice == 0
+        @test Breeze.TurbulenceClosures.distributed_condensateᶜᶜᶜ(1, 1, 2, grid, state) ≈ μ.qᶜˡ[1, 1, 2]
+    end
 end

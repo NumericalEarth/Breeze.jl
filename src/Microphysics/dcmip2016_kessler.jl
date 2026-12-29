@@ -366,6 +366,8 @@ The Kessler scheme performs its own saturation adjustment internally via the ker
 
 AtmosphereModels.moisture_prognostic_name(::DCMIP2016KM) = :ρqᵛ
 
+@inline AtmosphereModels.distributed_condensate(::DCMIP2016KM, μ) = AtmosphereModels.PrognosticCloudLiquid(μ.ρqᶜˡ)
+
 AtmosphereModels.liquid_mass_fraction(::DCMIP2016KM, model) = model.microphysical_fields.qᶜˡ + model.microphysical_fields.qʳ
 
 # Grid model: prognostic stores true vapor; construct fractions directly from fields.

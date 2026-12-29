@@ -797,6 +797,10 @@ end
 @inline AM.prognostic_moisture_phase_fractions(i, j, k, grid, bμp::MP1M, μ, q) =
     @inbounds equilibrium_moisture_phase_fractions(μ.qᶜˡ[i, j, k], μ.qᶜⁱ[i, j, k])
 
+@inline AM.distributed_condensate(::WP1M, μ) = AM.DiagnosedCloud(μ.qᶜˡ, nothing)
+@inline AM.distributed_condensate(::MP1M, μ) = AM.DiagnosedCloud(μ.qᶜˡ, μ.qᶜⁱ)
+@inline AM.distributed_condensate(::NonEquilibrium1M, μ) = AM.PrognosticCloudLiquid(μ.ρqᶜˡ)
+
 # Warm-phase non-equilibrium: prognostic stores true vapor; construct fractions directly.
 @inline function AM.grid_moisture_fractions(i, j, k, grid, bμp::WPNE1M, ρ, qᵛ, μ)
     qᶜˡ = @inbounds μ.ρqᶜˡ[i, j, k] / ρ

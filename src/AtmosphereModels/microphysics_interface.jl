@@ -1936,3 +1936,41 @@ based on cloud properties.
 """
 @inline cloud_ice_effective_radius(i, j, k, grid, effective_radius_model::ConstantRadiusParticles, args...) =
     effective_radius_model.radius
+
+#####
+##### The condensate of the subgrid distribution of a turbulence closure
+#####
+
+# All condensate, which the moisture density of the scheme includes
+struct AllCondensate end
+
+# The cloud liquid and ice that the scheme diagnoses from its moisture density, without the precipitation
+struct DiagnosedCloud{L, I}
+    qᶜˡ :: L # kg kg⁻¹
+    qᶜⁱ :: I # kg kg⁻¹, or `nothing`
+end
+
+# The cloud liquid, a prognostic density beside the moisture density
+struct PrognosticCloudLiquid{L}
+    ρqᶜˡ :: L # kg m⁻³
+end
+
+Adapt.adapt_structure(to, c::DiagnosedCloud) = DiagnosedCloud(adapt(to, c.qᶜˡ), adapt(to, c.qᶜⁱ))
+Adapt.adapt_structure(to, c::PrognosticCloudLiquid) = PrognosticCloudLiquid(adapt(to, c.ρqᶜˡ))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the condensate that a turbulence closure with a subgrid distribution distributes with the
+vapor: `AllCondensate()` (the default), `DiagnosedCloud(qᶜˡ, qᶜⁱ)` for a scheme whose moisture
+density includes the cloud but not the precipitation, or `PrognosticCloudLiquid(ρqᶜˡ)` for a
+scheme that carries the cloud liquid beside the vapor. Other condensate stays outside the
+distribution.
+"""
+@inline distributed_condensate(microphysics, microphysical_fields) = AllCondensate()
+
+# The mass fractions `(liquid, ice)` of the distributed condensate of a cell with the moisture mass fractions `q`
+@inline distributed_condensate_fractions(::AllCondensate, i, j, k, ρ, q) = (q.liquid, q.ice)
+@inline distributed_condensate_fractions(c::DiagnosedCloud, i, j, k, ρ, q) = @inbounds (c.qᶜˡ[i, j, k], c.qᶜⁱ[i, j, k])
+@inline distributed_condensate_fractions(c::DiagnosedCloud{<:Any, Nothing}, i, j, k, ρ, q) = @inbounds (c.qᶜˡ[i, j, k], zero(q.ice))
+@inline distributed_condensate_fractions(c::PrognosticCloudLiquid, i, j, k, ρ, q) = @inbounds (c.ρqᶜˡ[i, j, k] / ρ, zero(q.ice))

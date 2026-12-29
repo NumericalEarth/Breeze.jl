@@ -217,6 +217,8 @@ P3 is a non-equilibrium scheme: vapor (`qᵛ`) is the prognostic moisture variab
 """
 AM.moisture_prognostic_name(::P3) = :ρqᵛ
 
+@inline AM.distributed_condensate(::P3, μ) = AM.PrognosticCloudLiquid(μ.ρqᶜˡ)
+
 #####
 ##### Materialize microphysical fields
 #####

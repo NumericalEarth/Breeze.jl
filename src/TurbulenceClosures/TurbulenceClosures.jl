@@ -80,7 +80,8 @@ using ..BoundaryConditions: BoundaryConditions as AtmosphereBoundaryConditions, 
 
 using Breeze.AtmosphereModels: fill_bounded_halo_regions!, grid_moisture_fractions, dynamics_pressure, standard_pressure, total_density,
                               continuity_density, thermodynamic_state_density,
-                              precipitating_mass_fraction, standard_score, copy_parent!
+                              precipitating_mass_fraction, standard_score, copy_parent!, distributed_condensate,
+                              distributed_condensate_fractions, AllCondensate, PrognosticCloudLiquid
 using Breeze.CompressibleEquations: CompressibleDynamics
 using Breeze.AtmosphereModels.Diagnostics: microphysics_phase_equilibrium, condensate_phase_equilibrium
 using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant, saturation_specific_humidity,

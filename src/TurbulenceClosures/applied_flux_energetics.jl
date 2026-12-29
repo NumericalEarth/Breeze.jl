@@ -691,11 +691,9 @@ end
         qᵛᵉ = s.ρqᵛᵉ[i, j, k] / ρ
     end
     q = grid_moisture_fractions(i, j, k, grid, s.microphysics, ρ, qᵛᵉ, s.microphysical_fields)
-    return distributed_condensate(cloud_liquid_density(s.microphysical_fields), i, j, k, ρ, q)
+    condensate = distributed_condensate(s.microphysics, s.microphysical_fields)
+    return sum(distributed_condensate_fractions(condensate, i, j, k, ρ, q))
 end
-
-@inline distributed_condensate(::Nothing, i, j, k, ρ, q) = q.liquid + q.ice
-@inline distributed_condensate(ρqᶜˡ, i, j, k, ρ, q) = @inbounds ρqᶜˡ[i, j, k] / ρ
 
 @inline function cell_saturation_linearization(thermodynamics, i, j, k, grid, s, θʷ)
     @inbounds begin

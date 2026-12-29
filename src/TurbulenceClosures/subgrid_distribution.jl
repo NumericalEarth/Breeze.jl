@@ -314,19 +314,17 @@ end
 @inline Base.getindex(u::XFaceVelocity, i, j, k) = @inbounds u.momentum[i, j, k] / ℑxᶠᵃᵃ(i, j, k, u.grid, u.density)
 @inline Base.getindex(v::YFaceVelocity, i, j, k) = @inbounds v.momentum[i, j, k] / ℑyᵃᶠᵃ(i, j, k, v.grid, v.density)
 
-struct SpecificTotalWater{V, L, R}
-    vapor :: V
-    cloud_liquid :: L
+# The specific distributed water: the moisture density, with the cloud liquid where that is prognostic beside it
+struct SpecificTotalWater{V, C, R}
+    moisture_density :: V
+    condensate :: C
     density :: R
 end
 
 @inline Base.getindex(q::SpecificTotalWater, i, j, k) =
-    @inbounds (q.vapor[i, j, k] + q.cloud_liquid[i, j, k]) / q.density[i, j, k]
-@inline Base.getindex(q::SpecificTotalWater{<:Any, Nothing}, i, j, k) =
-    @inbounds q.vapor[i, j, k] / q.density[i, j, k]
-
-@inline cloud_liquid_density(microphysical_fields) =
-    hasproperty(microphysical_fields, :ρqᶜˡ) ? microphysical_fields.ρqᶜˡ : nothing
+    @inbounds q.moisture_density[i, j, k] / q.density[i, j, k]
+@inline Base.getindex(q::SpecificTotalWater{<:Any, <:PrognosticCloudLiquid}, i, j, k) =
+    @inbounds (q.moisture_density[i, j, k] + q.condensate.ρqᶜˡ[i, j, k]) / q.density[i, j, k]
 
 function distribution_potential_temperature_density(model)
     AtmosphereModels.thermodynamic_density_name(model.formulation) === :ρθ ||
@@ -340,7 +338,7 @@ struct DistributedWaterPotentialTemperature{Θ, D, R, V, L, P, G, M, F, C, X, S}
     continuity_density :: D
     density :: R
     moisture_density :: V
-    cloud_liquid :: L
+    condensate :: L
     pressure :: P
     grid :: G
     microphysics :: M
@@ -354,7 +352,7 @@ end
 Adapt.adapt_structure(to, θ::DistributedWaterPotentialTemperature) =
     DistributedWaterPotentialTemperature(adapt(to, θ.ρθ), adapt(to, θ.continuity_density), adapt(to, θ.density),
                                          adapt(to, θ.moisture_density),
-                                         adapt(to, θ.cloud_liquid), adapt(to, θ.pressure), adapt(to, θ.grid),
+                                         adapt(to, θ.condensate), adapt(to, θ.pressure), adapt(to, θ.grid),
                                          adapt(to, θ.microphysics), adapt(to, θ.microphysical_fields),
                                          θ.constants, θ.exner_exponent, θ.standard_pressure)
 
@@ -363,22 +361,22 @@ Adapt.adapt_structure(to, θ::DistributedWaterPotentialTemperature) =
     @inbounds begin
         ρ = θ.density[i, j, k]
         θˡⁱ = θ.ρθ[i, j, k] / θ.continuity_density[i, j, k]
-        qᶜˡ = θ.cloud_liquid[i, j, k] / ρ
         p = θ.pressure[i, j, k]
         qᵛᵉ = θ.moisture_density[i, j, k] / ρ
     end
     q = grid_moisture_fractions(i, j, k, θ.grid, θ.microphysics, ρ, qᵛᵉ, θ.microphysical_fields)
+    qᶜˡ, qᶜⁱ = distributed_condensate_fractions(θ.condensate, i, j, k, ρ, q)
     ĉᵖ = vapor_equivalent_heat_capacity(q, constants)
     Π = (p / θ.standard_pressure)^exner_exponent(θ.exner_exponent, q, constants)
     ℒˡ₀ = absolute_zero_latent_heat(constants, constants.liquid)
     ℒⁱ₀ = absolute_zero_latent_heat(constants, constants.ice)
-    return θˡⁱ + (ℒˡ₀ * (q.liquid - qᶜˡ) + ℒⁱ₀ * q.ice) / (ĉᵖ * Π)
+    return θˡⁱ + (ℒˡ₀ * (q.liquid - qᶜˡ) + ℒⁱ₀ * (q.ice - qᶜⁱ)) / (ĉᵖ * Π)
 end
 
 struct HeldCondensate{R, V, L, G, M, F}
     density :: R
     moisture_density :: V
-    cloud_liquid :: L
+    condensate :: L
     grid :: G
     microphysics :: M
     microphysical_fields :: F
@@ -387,15 +385,15 @@ end
 @inline function Base.getindex(h::HeldCondensate, i, j, k)
     @inbounds begin
         ρ = h.density[i, j, k]
-        qᶜˡ = h.cloud_liquid[i, j, k] / ρ
         qᵛᵉ = h.moisture_density[i, j, k] / ρ
     end
     q = grid_moisture_fractions(i, j, k, h.grid, h.microphysics, ρ, qᵛᵉ, h.microphysical_fields)
-    return (; liquid = q.liquid - qᶜˡ, ice = q.ice)
+    qᶜˡ, qᶜⁱ = distributed_condensate_fractions(h.condensate, i, j, k, ρ, q)
+    return (; liquid = q.liquid - qᶜˡ, ice = q.ice - qᶜⁱ)
 end
 
-@inline held_condensate_field(s, grid, ::Nothing) = nothing
-@inline held_condensate_field(s, grid, ρqᶜˡ) = HeldCondensate(s.ρ, s.ρqᵛᵉ, ρqᶜˡ, grid, s.microphysics, s.microphysical_fields)
+@inline held_condensate_field(s, grid, ::AllCondensate) = nothing
+@inline held_condensate_field(s, grid, condensate) = HeldCondensate(s.ρ, s.ρqᵛᵉ, condensate, grid, s.microphysics, s.microphysical_fields)
 
 @inline level_thermodynamics(thermodynamics::NamedTuple{names}, i, j, k) where names =
     level_thermodynamics(Val(:held_condensate ∈ names), thermodynamics, i, j, k)
@@ -407,18 +405,18 @@ end
 
 # The potential temperature density is per continuity density (the dry density on `CompressibleDynamics`), the water
 # densities per total density
-@inline distributed_water_potential_temperature(s, grid, ::Nothing) = SpecificValue(s.ρθ, s.ρᵈ)
+@inline distributed_water_potential_temperature(s, grid, ::AllCondensate) = SpecificValue(s.ρθ, s.ρᵈ)
 
-@inline distributed_water_potential_temperature(s, grid, ρqᶜˡ) =
-    DistributedWaterPotentialTemperature(s.ρθ, s.ρᵈ, s.ρ, s.ρqᵛᵉ, ρqᶜˡ, s.p, grid, s.microphysics, s.microphysical_fields, s.constants,
+@inline distributed_water_potential_temperature(s, grid, condensate) =
+    DistributedWaterPotentialTemperature(s.ρθ, s.ρᵈ, s.ρ, s.ρqᵛᵉ, condensate, s.p, grid, s.microphysics, s.microphysical_fields, s.constants,
                                          s.exner_exponent, s.standard_pressure)
 
 @inline function distributed_water(s, grid)
-    ρqᶜˡ = cloud_liquid_density(s.microphysical_fields)
-    θ = distributed_water_potential_temperature(s, grid, ρqᶜˡ)
-    qᵗ = SpecificTotalWater(s.ρqᵛᵉ, ρqᶜˡ, s.ρ)
+    condensate = distributed_condensate(s.microphysics, s.microphysical_fields)
+    θ = distributed_water_potential_temperature(s, grid, condensate)
+    qᵗ = SpecificTotalWater(s.ρqᵛᵉ, condensate, s.ρ)
     thermodynamics = (constants = s.constants, standard_pressure = s.standard_pressure, exner_exponent = s.exner_exponent,
-                      phase_equilibrium = s.phase_equilibrium, held_condensate = held_condensate_field(s, grid, ρqᶜˡ))
+                      phase_equilibrium = s.phase_equilibrium, held_condensate = held_condensate_field(s, grid, condensate))
     return (; θ, qᵗ, thermodynamics)
 end
 
