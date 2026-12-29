@@ -1165,6 +1165,40 @@ end
 end
 
 #####
+##### Cloud liquid freezing (cloud liquid → cloud ice) and the homogeneous condensation limit
+#####
+
+# Freezing of cloud liquid, selected by `processes.cloud_liquid_freezing`. Homogeneous
+# freezing (below T_hom, on τ_hom) is CloudMicrophysics' own `conv_q_lcl_to_q_icl`, which
+# needs no thermodynamics parameters. Bigg (1953) immersion freezing needs the freezing
+# temperature, so it is a translation using Breeze's `Tᶠ`.
+@inline cloud_liquid_freezing_rate(::Nothing, parameters, qᶜˡ, ρ, T, Tᶠ) = zero(qᶜˡ)
+
+@inline cloud_liquid_freezing_rate(opt::Homogeneous, parameters, qᶜˡ, ρ, T, Tᶠ) =
+    conv_q_lcl_to_q_icl(opt, parameters, nothing, (; q_lcl = qᶜˡ), (; ρ, T))
+
+@inline function cloud_liquid_freezing_rate(opt::Heterogeneous, parameters, qᶜˡ, ρ, T, Tᶠ)
+    FT = typeof(qᶜˡ)
+    (; ρw, N_0) = parameters.cloud.liquid
+    (; A, B) = CloudMicrophysics.Parameters.process_params(parameters, opt)
+    has_liquid = (qᶜˡ > ϵ_numerics(FT)) & (N_0 > ϵ_numerics(FT))
+    # Mean droplet volume from the prescribed droplet number
+    Vᵈ = ρ * qᶜˡ / N_0 / ρw
+    # Bigg freezing rate (Reisner et al. 1998, eq. A22)
+    rate = B * (exp(A * (Tᶠ - T)) - 1) * Vᵈ * qᶜˡ
+    return ifelse(has_liquid & (T < Tᶠ), convert(FT, rate), zero(FT))
+end
+
+@inline cloud_liquid_freezing_rate(::HomogeneousAndHeterogeneous, parameters, qᶜˡ, ρ, T, Tᶠ) =
+    cloud_liquid_freezing_rate(Homogeneous(), parameters, qᶜˡ, ρ, T, Tᶠ) +
+    cloud_liquid_freezing_rate(Heterogeneous(), parameters, qᶜˡ, ρ, T, Tᶠ)
+
+# Temperature below which vapor does not condense to cloud liquid, as in CloudMicrophysics'
+# `homogeneous_limiter`: T_hom of the `cloud_liquid_formation` option, or -∞ without one.
+@inline homogeneous_condensation_temperature(::Nothing, T) = convert(typeof(T), -Inf)
+@inline homogeneous_condensation_temperature(params, T) = convert(typeof(T), params.T_hom)
+
+#####
 ##### Microphysical tendencies for mixed-phase non-equilibrium 1M (MPNE1M)
 #####
 #
@@ -1179,8 +1213,8 @@ end
 # so they can be shared by multiple bulk microphysics schemes.
 #
 #   ρqᵛ:  −Sᶜᵒⁿᵈ − Sᵈᵉᵖ − Sᵉᵛᵃᵖ − Sˢᵘᵇˡ
-#   ρqᶜˡ: +Sᶜᵒⁿᵈ − Sᵃᶜⁿᵛ − Sᵃᶜᶜ − Sᵃᶜᶜˡˢⁿ + Sᵐᵉˡᵗᶜⁱ
-#   ρqᶜⁱ: +Sᵈᵉᵖ − Sᵃᶜⁿᵛⁱˢⁿ − Sᵃᶜᶜⁱˢⁿ − Sᵃᶜᶜⁱʳ − Sᵐᵉˡᵗᶜⁱ
+#   ρqᶜˡ: +Sᶜᵒⁿᵈ − Sᵃᶜⁿᵛ − Sᵃᶜᶜ − Sᵃᶜᶜˡˢⁿ + Sᵐᵉˡᵗᶜⁱ − Sᶠʳᶻ
+#   ρqᶜⁱ: +Sᵈᵉᵖ + Sᶠʳᶻ − Sᵃᶜⁿᵛⁱˢⁿ − Sᵃᶜᶜⁱˢⁿ − Sᵃᶜᶜⁱʳ − Sᵐᵉˡᵗᶜⁱ
 #   ρqʳ:  +Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵉᵛᵃᵖ − Sᵃᶜᶜʳⁱ + Sᵐᵉˡᵗ + T-routed(Sᵃᶜᶜˡˢⁿ, Sʳˢⁿ, Sˢⁿʳ, α)
 #   ρqˢⁿ: +Sᵃᶜⁿᵛⁱˢⁿ + Sᵃᶜᶜⁱˢⁿ + Sᵃᶜᶜⁱʳ + Sᵃᶜᶜʳⁱ + Sˢᵘᵇˡ − Sᵐᵉˡᵗ + T-routed(Sᵃᶜᶜˡˢⁿ, Sʳˢⁿ, Sˢⁿʳ, α)
 #####
@@ -1208,6 +1242,12 @@ end
     qᵛ⁺ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
     Sᶜᵒⁿᵈ = condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, constants)
     Sᶜᵒⁿᵈ = ifelse(isnan(Sᶜᵒⁿᵈ), zero(Sᶜᵒⁿᵈ), Sᶜᵒⁿᵈ)
+    # No condensation to liquid below T_hom, where all liquid freezes homogeneously.
+    Tʰᵒᵐ = homogeneous_condensation_temperature(parameters.process_params.cloud_liquid_formation, T)
+    Sᶜᵒⁿᵈ = ifelse((T < Tʰᵒᵐ) & (Sᶜᵒⁿᵈ > 0), zero(Sᶜᵒⁿᵈ), Sᶜᵒⁿᵈ)
+
+    # Freezing: cloud liquid → cloud ice (homogeneous below T_hom, Bigg immersion above)
+    Sᶠʳᶻ = cloud_liquid_freezing_rate(processes.cloud_liquid_freezing, parameters, qᶜˡ, ρ, T, Tᶠ)
 
     # Deposition: vapor ↔ cloud ice
     # Suppress warm cloud-ice growth, matching CloudMicrophysics' INP limiter.
@@ -1244,7 +1284,7 @@ end
     Sʳˢⁿᶜ = ifelse(is_warm, zero(Sʳˢⁿ), Sʳˢⁿ)                       # cold: rain → snow
 
     fᵛ  = sink_fraction(budget, Val(:ρqᵛ),  ρ, qᵛ,  Sᶜᵒⁿᵈ⁺ + Sᵈᵉᵖ⁺ + Sᵉᵛᵃᵖ⁺ + Sˢᵘᵇˡ⁺)
-    fᶜˡ = sink_fraction(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, -Sᶜᵒⁿᵈ⁻ + Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵃᶜᶜˡˢⁿ)
+    fᶜˡ = sink_fraction(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, -Sᶜᵒⁿᵈ⁻ + Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵃᶜᶜˡˢⁿ + Sᶠʳᶻ)
     fᶜⁱ = sink_fraction(budget, Val(:ρqᶜⁱ), ρ, qᶜⁱ, -Sᵈᵉᵖ⁻ + Sᵃᶜⁿᵛⁱˢⁿ + Sᵃᶜᶜⁱˢⁿ + Sᵃᶜᶜⁱʳ + Sᵐᵉˡᵗᶜⁱ)
     fʳ  = sink_fraction(budget, Val(:ρqʳ),  ρ, qʳ,  -Sᵉᵛᵃᵖ⁻ + Sᵃᶜᶜʳⁱ + Sʳˢⁿᶜ)
 
@@ -1258,7 +1298,7 @@ end
     Sᵈᵉᵖ  = fᵛ * Sᵈᵉᵖ⁺  + fᶜⁱ * Sᵈᵉᵖ⁻
     Sᵉᵛᵃᵖ = fᵛ * Sᵉᵛᵃᵖ⁺ + fʳ  * Sᵉᵛᵃᵖ⁻
     Sˢᵘᵇˡ = fᵛ * Sˢᵘᵇˡ⁺ + fˢⁿ * Sˢᵘᵇˡ⁻
-    Sᵃᶜⁿᵛ, Sᵃᶜᶜ = fᶜˡ * Sᵃᶜⁿᵛ, fᶜˡ * Sᵃᶜᶜ
+    Sᵃᶜⁿᵛ, Sᵃᶜᶜ, Sᶠʳᶻ = fᶜˡ * Sᵃᶜⁿᵛ, fᶜˡ * Sᵃᶜᶜ, fᶜˡ * Sᶠʳᶻ
     Sᵃᶜⁿᵛⁱˢⁿ, Sᵃᶜᶜⁱˢⁿ, Sᵃᶜᶜⁱʳ, Sᵐᵉˡᵗᶜⁱ = fᶜⁱ * Sᵃᶜⁿᵛⁱˢⁿ, fᶜⁱ * Sᵃᶜᶜⁱˢⁿ, fᶜⁱ * Sᵃᶜᶜⁱʳ, fᶜⁱ * Sᵐᵉˡᵗᶜⁱ
     Sᵃᶜᶜʳⁱ = fʳ * Sᵃᶜᶜʳⁱ
     Sᵐᵉˡᵗ = fˢⁿ * Sᵐᵉˡᵗ
@@ -1270,8 +1310,8 @@ end
 
     # Physics tendencies — conserved by construction: sum of all five = 0
     ρqᵛ_phys  = ρ * (-Sᶜᵒⁿᵈ - Sᵈᵉᵖ - Sᵉᵛᵃᵖ - Sˢᵘᵇˡ)
-    ρqᶜˡ_phys = ρ * ( Sᶜᵒⁿᵈ - Sᵃᶜⁿᵛ - Sᵃᶜᶜ - Sᵃᶜᶜˡˢⁿ + Sᵐᵉˡᵗᶜⁱ)
-    ρqᶜⁱ_phys = ρ * ( Sᵈᵉᵖ - Sᵃᶜⁿᵛⁱˢⁿ - Sᵃᶜᶜⁱˢⁿ - Sᵃᶜᶜⁱʳ - Sᵐᵉˡᵗᶜⁱ)
+    ρqᶜˡ_phys = ρ * ( Sᶜᵒⁿᵈ - Sᵃᶜⁿᵛ - Sᵃᶜᶜ - Sᵃᶜᶜˡˢⁿ + Sᵐᵉˡᵗᶜⁱ - Sᶠʳᶻ)
+    ρqᶜⁱ_phys = ρ * ( Sᵈᵉᵖ + Sᶠʳᶻ - Sᵃᶜⁿᵛⁱˢⁿ - Sᵃᶜᶜⁱˢⁿ - Sᵃᶜᶜⁱʳ - Sᵐᵉˡᵗᶜⁱ)
     ρqʳ_phys  = ρ * ( Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵉᵛᵃᵖ - Sᵃᶜᶜʳⁱ + Sᵐᵉˡᵗ
                      + ifelse(is_warm, Sᵃᶜᶜˡˢⁿ + αSᵃᶜᶜˡˢⁿ + Sˢⁿʳ + α * Sʳˢⁿ, zero(T))
                      - ifelse(is_warm, zero(T), Sʳˢⁿ))
