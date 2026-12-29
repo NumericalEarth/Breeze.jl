@@ -33,7 +33,7 @@ using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ∂x�
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Velocity-form vector-invariant momentum advection for `AtmosphereModel`. The horizontal vorticity and kinetic-energy
+**Experimental.** Velocity-form vector-invariant momentum advection for `AtmosphereModel`. The horizontal vorticity and kinetic-energy
 terms are those of `horizontal`, an Oceananigans `VectorInvariant`; the vertical advection of `u`, `v` and the
 advection of `w` are in advective form, reconstructed with `scheme` (`nothing` for second-order centred).
 With `CompressibleDynamics` this scheme makes the velocity the stepped variable and requires

@@ -296,6 +296,8 @@ reconstruction_buffer(g::GradientFormUpwinding) = reconstruction_buffer(g.scheme
 """
 $(TYPEDSIGNATURES)
 
+**Experimental.** On the conformal cubed sphere the error at the cube corners grows with resolution.
+
 Return a vector-invariant momentum advection scheme for the compressible `AtmosphereModel`, which
 advects the momentum density `ρ𝐮` with the mass flux `𝐔 = ρ𝐮` of the continuity equation,
 

@@ -37,12 +37,13 @@ const PairedVVI = VelocityVectorInvariant{<:Any, <:Any, <:PairedHorizontalTerms}
 """
     CubedSphereVelocityVectorInvariant(FT; order = 5, vortex_weights = nothing, kinetic_weights = nothing)
 
-Velocity-form vector-invariant momentum advection on a `ConformalCubedSphereGrid` with one region per panel. With the
+**Experimental.** Velocity-form vector-invariant momentum advection on a `ConformalCubedSphereGrid` with one region per panel. With the
 default weights it is `VelocityWENOVectorInvariant(FT; order)` (`VelocityVectorInvariant(FT)` for `order = nothing`),
 that is, the stock operators. `vortex_weights` (for example `StockPairing()`) replaces the vorticity flux by a
 `CubedSphereVortexOperator`; `StockPairing` and `CornerLocal` take `q` at the shared vertex and are centred, so
 `order` then applies only to the other terms, and `kinetic_weights` (for example `FaceMeanSquare()`) replaces
 the kinetic energy gradient by that of a `CubedSphereKineticEnergy`, both from `Oceananigans.MultiRegion`.
+`CellPairing` with `LinearExactFit` (scheme C) is **REJECTED, numerically unstable**.
 """
 function CubedSphereVelocityVectorInvariant(FT::DataType = Oceananigans.defaults.FloatType; order = 5,
                                             vortex_weights = nothing, kinetic_weights = nothing)
