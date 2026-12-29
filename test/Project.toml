@@ -30,6 +30,8 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [sources]
 Breeze = {path = ".."}
+# TEMPORARY, remove before merging: the cubed-sphere code needs the unreleased Oceananigans branch
+Oceananigans = {url = "https://github.com/CliMA/Oceananigans.jl", rev = "glw/cubed-sphere"}
 
 [compat]
 Adapt = "4.3.0"
