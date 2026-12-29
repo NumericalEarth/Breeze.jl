@@ -170,11 +170,10 @@ end
     ℐ_dn = GPointFluxColumn(workspace.downwelling, g, c, N)
     optics = LayerOptics(Longwave(), gas_model, workspace, mole_fractions, cloud, liquid_radius, ice_radius, c)
     surface_emission = TabulatedSurfaceEmission(gas_model, T₀; emissivity = ε)
-    transmittance, source_up = longwave_scratch(g, c, workspace)
 
     streaming_longwave_fluxes!(ℐ_up, ℐ_dn,
                                GPointLayerOptics(optics, g), GPointEntry(surface_emission, g), 1 - ε, zero(FT),
-                               (one(FT),), 1, N, transmittance, source_up)
+                               (one(FT),), 1, N, longwave_scratch(g, c, workspace)...)
 end
 
 # Shortwave: the horizontal irradiance at the top of the atmosphere is `S₀ μ₀`, zero at night
