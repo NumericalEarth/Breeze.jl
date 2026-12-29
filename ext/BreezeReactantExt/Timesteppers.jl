@@ -193,14 +193,14 @@ TimeSteppers.step_size_value(::ReactantState, Δt) = ConcreteRNumber(Float64(Δt
 @inline TimeSteppers.stage_fraction_at(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber) =
     select_stage_value(i, Tuple(tableau.d))
 
-@inline function TimeSteppers.stage_subdiagonal_alpha(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber)
+@inline function TimeSteppers.stage_offset_weight(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber)
     FT = eltype(tableau.α)
     s = number_of_stages(tableau)
     α_sub = ntuple(k -> k == 1 ? zero(FT) : tableau.α[k, k - 1], s)
     return select_stage_value(i, α_sub)
 end
 
-@inline function TimeSteppers.stage_diagonal_beta_over_d(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber)
+@inline function TimeSteppers.slow_tendency_weight(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber)
     FT = eltype(tableau.β)
     s = number_of_stages(tableau)
     wβ = ntuple(k -> tableau.β[k, k] / tableau.d[k], s)
@@ -208,7 +208,7 @@ end
     return select_stage_value(i, wβ)
 end
 
-@inline function TimeSteppers.stage_subdiagonal_gamma_over_d(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber)
+@inline function TimeSteppers.increment_forcing_weight(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber)
     FT = eltype(tableau.γ)
     s = number_of_stages(tableau)
     wγ = ntuple(k -> k == 1 ? zero(FT) : tableau.γ[k, k - 1] / tableau.d[k], s)

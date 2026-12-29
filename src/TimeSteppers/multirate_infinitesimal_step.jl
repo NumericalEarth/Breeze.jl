@@ -834,17 +834,20 @@ Base.size(d::StateIncrement) = size(d.u)
 Base.@propagate_inbounds Base.getindex(d::StateIncrement, i::Int, j::Int, k::Int) =
     with_residual(d.u[i, j, k] - d.Uⁿ[i, j, k], d.residual, i, j, k)
 
-@inline weighted_term_product(w, x) = ifelse(iszero(w), zero(x), w * x)
+# w x, but exactly zero when w is zero, even if x is NaN or Inf. Under Reactant the stage index is
+# traced, so a term whose weight is zero at this stage cannot be dropped at compile time; its array
+# may still hold values that would turn a plain product into NaN.
+@inline strong_zero_product(w, x) = ifelse(iszero(w), zero(x), w * x)
 
 # Σₘ wₘ aₘ over a tuple of arrays, added from the left, so that it reproduces a sum accumulated
 # term by term. Its length is known at compile time, so it unrolls.
 @inline weighted_sum(i, j, k, ::Tuple{}, ::Tuple{}) = false
 Base.@propagate_inbounds weighted_sum(i, j, k, a::Tuple, w::Tuple) =
-    weighted_sum(i, j, k, weighted_term_product(w[1], a[1][i, j, k]), Base.tail(a), Base.tail(w))
+    weighted_sum(i, j, k, strong_zero_product(w[1], a[1][i, j, k]), Base.tail(a), Base.tail(w))
 
 @inline weighted_sum(i, j, k, sum, ::Tuple{}, ::Tuple{}) = sum
 Base.@propagate_inbounds weighted_sum(i, j, k, sum, a::Tuple, w::Tuple) =
-    weighted_sum(i, j, k, sum + weighted_term_product(w[1], a[1][i, j, k]), Base.tail(a), Base.tail(w))
+    weighted_sum(i, j, k, sum + strong_zero_product(w[1], a[1][i, j, k]), Base.tail(a), Base.tail(w))
 
 # A weighted sum of arrays, formed where it is read.
 struct WeightedSum{T, A, W} <: AbstractArray{T, 3}
@@ -882,13 +885,16 @@ end
     return (; offset = ts.accumulators[max(i - 2, 1)].offset[name], weight, state_weight = zero(FT))
 end
 
-@inline stage_subdiagonal_alpha(tableau, i::Integer) = tableau.α[i, i - 1]
-@inline stage_diagonal_beta_over_d(tableau, i::Integer) = tableau.β[i, i] / tableau.d[i]
-@inline stage_subdiagonal_gamma_over_d(tableau, i::Integer) = tableau.γ[i, i - 1] / tableau.d[i]
+# Weights of stage i ≥ 2 with two registers: of ΔYᵢ₋₁ in the starting state Uⁿ + αᵢ,ᵢ₋₁ ΔYᵢ₋₁,
+# of the slow tendency in the fast forcing (βᵢᵢ / dᵢ), and of ΔYᵢ₋₁ / Δt in the fast forcing
+# (γᵢ,ᵢ₋₁ / dᵢ).
+@inline stage_offset_weight(tableau, i::Integer) = tableau.α[i, i - 1]
+@inline slow_tendency_weight(tableau, i::Integer) = tableau.β[i, i] / tableau.d[i]
+@inline increment_forcing_weight(tableau, i::Integer) = tableau.γ[i, i - 1] / tableau.d[i]
 
 # Stage i starts from Uⁿ + αᵢ,ᵢ₋₁ ΔYᵢ₋₁, with ΔYᵢ₋₁ read from the prognostic field.
 @inline function stage_offset(::TwoRegisterStorage, ts, model, name)
-    weight = stage_subdiagonal_alpha(ts.tableau, ts.stage[])
+    weight = stage_offset_weight(ts.tableau, ts.stage[])
     offset = StateIncrement(prognostic_fields(model)[name], ts.Uⁿ[name], nothing)
     return (; offset, weight, state_weight = weight)
 end
@@ -968,7 +974,7 @@ assemble_transport_density_tendency!(ts::MultirateInfinitesimalStep, model, Δt)
 function assemble_transport_density_tendency!(::TwoRegisterStorage, ts, model, Δt)
     grid = model.grid
     terms, weights = transport_density_increment_forcing(ts, model, Δt)
-    wβᵢ = stage_diagonal_beta_over_d(ts.tableau, ts.stage[])
+    wβᵢ = slow_tendency_weight(ts.tableau, ts.stage[])
     all(is_known_zero, weights) && is_known_one(wβᵢ) && return nothing
     launch!(architecture(grid), grid, :xyz, _combine_transport_density_tendency!,
             ts.substepper.transport_density_tendency, terms, weights, wβᵢ)
@@ -981,7 +987,7 @@ function transport_density_increment_forcing(ts, model, Δt)
     i = ts.stage[]
     has_increment_forcing(i, ts.tableau) || return (), ()
     ΔY = StateIncrement(model.dynamics.dry_density, ts.Uⁿ.ρᵈ, nothing)
-    return (ΔY,), (stage_subdiagonal_gamma_over_d(ts.tableau, i) / Δt,)
+    return (ΔY,), (increment_forcing_weight(ts.tableau, i) / Δt,)
 end
 
 @kernel function _combine_transport_density_tendency!(Gᵗ, terms, weights, wβᵢ)
@@ -1632,7 +1638,7 @@ has_increment_forcing(i::Integer, tableau) = i > 1
 @inline function increment_forcing(source, ts, model, Δt, name)
     i = ts.stage[]
     has_increment_forcing(i, ts.tableau) || return (), ()
-    return (prognostic_increment(source, ts, model, name),), (stage_subdiagonal_gamma_over_d(ts.tableau, i) / Δt,)
+    return (prognostic_increment(source, ts, model, name),), (increment_forcing_weight(ts.tableau, i) / Δt,)
 end
 
 store_stage_increment!(::TwoRegisterStorage, ts, model, i, Δt) = nothing
