@@ -52,7 +52,7 @@ using Oceananigans.Operators:
 using Oceananigans.Utils: launch!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, BoundaryCondition, NormalFlow, needs_implicit_solver
 
-using Oceananigans.Architectures: CPU, GPU
+using Oceananigans.Architectures: AbstractSerialArchitecture
 using Oceananigans.Grids: AbstractGrid, Flat, Bounded, Center, Face, peripheral_node,
                           topology,
                           minimum_xspacing, minimum_yspacing, minimum_zspacing
@@ -203,7 +203,7 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
 
 fill_substep_halos!(fields, model) = fill_substep_halos!(fields, model.grid)
 fill_substep_halos!(fields, grid::AbstractGrid) = fill_architecture_halos!(fields, architecture(grid))
-fill_architecture_halos!(fields, ::Union{CPU, GPU}) = nothing
+fill_architecture_halos!(fields, ::AbstractSerialArchitecture) = nothing
 fill_architecture_halos!(fields, arch) = fill_halo_regions!(fields)
 
 # The regions of a multi-region grid are connected through their halos, which the kernels read

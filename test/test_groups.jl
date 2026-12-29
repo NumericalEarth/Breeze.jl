@@ -40,6 +40,7 @@ const TEST_GROUPS = Dict(
         "numerical_radiation",
         "overlying_atmosphere_column",
         "p3_condensation",
+        "p3_gradient_guards",
         "p3_implicit_condensation",
         "p3_reference_process_routing",
         "parcel_microphysics_coupling",
