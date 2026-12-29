@@ -20,7 +20,7 @@ using KernelAbstractions: @index, @kernel
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 """
-    struct InstantaneousPrecipitation{S}
+    struct InstantaneousPrecipitation{S, C}
 
 Instantaneous-precipitation microphysics: an instantaneous,
 *irreversible* condensation with immediate rain-out and no re-evaporation
@@ -39,9 +39,12 @@ total density by the removed condensate. The remaining vapor mass fraction and
 potential temperature are recomputed at that density, preserving the temperature
 reached during condensation.
 """
-struct InstantaneousPrecipitation{S}
+struct InstantaneousPrecipitation{S, C}
     saturation_adjustment :: S
+    cloud_time_scale :: C
 end
+
+InstantaneousPrecipitation(sa::SaturationAdjustment) = InstantaneousPrecipitation(sa, nothing)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -49,12 +52,22 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Construct an `InstantaneousPrecipitation` scheme. `equilibrium` selects the phase
 equilibrium used by the underlying saturation solve (default warm-phase), and `solver`
 controls its iteration (see [`SaturationAdjustment`](@ref)).
+
+Cloud optics see the liquid and ice removed during the last step. By default this amount
+depends on the step length. Set `cloud_time_scale` in seconds to prescribe a residence time
+instead, so the optical condensate density is the condensation rate times that time.
+Zero disables this optical contribution. Neither option changes the thermodynamic state.
 """
 function InstantaneousPrecipitation(FT::DataType=Oceananigans.defaults.FloatType;
                                          equilibrium = WarmPhaseEquilibrium(),
-                                         solver = SecantSolver(FT))
+                                         solver = SecantSolver(FT),
+                                         cloud_time_scale = nothing)
     sa = SaturationAdjustment(FT; solver, equilibrium)
-    return InstantaneousPrecipitation(sa)
+    τ = isnothing(cloud_time_scale) ? nothing : FT(cloud_time_scale)
+    if !isnothing(τ) && !(isfinite(τ) && τ ≥ 0)
+        throw(ArgumentError("cloud_time_scale must be finite and nonnegative"))
+    end
+    return InstantaneousPrecipitation(sa, τ)
 end
 
 const IP = InstantaneousPrecipitation
@@ -71,9 +84,17 @@ AtmosphereModels.ice_mass_fraction(::IP, model) = nothing
 # generic `microphysical_velocities`/`sedimentation_velocity` fallbacks stand.
 @inline AtmosphereModels.microphysical_tendency(::IP, name, ρ, ℳ, 𝒰, constants) = zero(ρ)
 
-# Diagnostic vapor + a precipitation-rate field (kg m⁻³ s⁻¹ of condensed/removed water).
+# Store the optical condensate as densities (kg m⁻³). On the compressible core the
+# density changes during rain-out, so normalize only when radiation reads the fields.
 AtmosphereModels.materialize_microphysical_fields(::IP, grid, bcs) =
-    (; qᵛ = CenterField(grid), precipitation_rate = CenterField(grid))
+    (; qᵛ = CenterField(grid), precipitation_rate = CenterField(grid),
+       radiative_liquid_density = CenterField(grid), radiative_ice_density = CenterField(grid))
+
+@inline function AtmosphereModels.radiative_cloud_properties(i, j, k, grid, ::IP, ρ, μ, q, ice_radius)
+    @inbounds return (liquid = μ.radiative_liquid_density[i, j, k] / ρ,
+                      ice = μ.radiative_ice_density[i, j, k] / ρ,
+                      ice_radius = ice_radius)
+end
 
 # Prognostic vapor only; no stored condensate (all moisture is vapor between steps).
 @inline function AtmosphereModels.grid_moisture_fractions(i, j, k, grid, ::IP, ρ, qᵛ, μ)
@@ -135,9 +156,10 @@ function AtmosphereModels.microphysics_model_update!(microphysics::IP, model)
     saturation_adjustment = microphysics.saturation_adjustment
 
     kernel_Δt = kernel_time_step(arch, grid, Δt)
+    τ = something(microphysics.cloud_time_scale, kernel_Δt)
 
     @apply_regionally launch!(arch, grid, :xyz, _instantaneous_precipitation_update!,
-                              grid, formulation, model.dynamics, saturation_adjustment, constants, kernel_Δt, ρθˡⁱ, ρqᵛ, μ)
+                              grid, formulation, model.dynamics, saturation_adjustment, constants, kernel_Δt, τ, ρθˡⁱ, ρqᵛ, μ)
 
     # The kernel mutated prognostic fields in the interior only; refill halos and recompute
     # diagnostics and tendencies so the post-update state is consistent for the next step.
@@ -167,7 +189,7 @@ end
 # p / (Rᵐ T), not at the total density ρ = ρᵣ that weights the anelastic prognostics. The state takes
 # the formulation's temperature solver and Exner exponent.
 @kernel function _instantaneous_precipitation_update!(grid, formulation, dynamics, saturation_adjustment,
-                                                   constants, Δt, ρθˡⁱ, ρqᵛ, μ)
+                                                   constants, Δt, τ, ρθˡⁱ, ρqᵛ, μ)
     i, j, k = @index(Global, NTuple)
 
     ρ_field  = total_density(dynamics)       # total ρ: mass fractions and the density weighting them
@@ -204,8 +226,14 @@ end
         ρqᵛ[i, j, k]  = ρqᵛ⁺
         ρθˡⁱ[i, j, k] = ρᵈ * θᶠ    # ρθ = ρᵈθ (dry-coupled)
         μ.qᵛ[i, j, k] = 𝒰ᵥ.moisture_mass_fractions.vapor
-        μ.precipitation_rate[i, j, k] = ifelse(condensed_water_density > 0,
-                                               precipitation_rate,
-                                               μ.precipitation_rate[i, j, k])
+        μ.precipitation_rate[i, j, k] = precipitation_rate
+
+        # Overwrite both phases even on dry steps. Only the saturation solve knows
+        # the phase partition before the condensate leaves the thermodynamic state.
+        condensate = q.liquid + q.ice
+        ice_fraction = q.ice / ifelse(condensate > 0, condensate, one(condensate))
+        cloud_density = precipitation_rate * τ
+        μ.radiative_liquid_density[i, j, k] = cloud_density * (1 - ice_fraction)
+        μ.radiative_ice_density[i, j, k] = cloud_density * ice_fraction
     end
 end

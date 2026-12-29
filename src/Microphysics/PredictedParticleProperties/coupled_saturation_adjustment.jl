@@ -220,18 +220,33 @@ end
     return 2 * FT(π) * ρ * Dᵛ * nⁱ₊ * ventilated_capacitance
 end
 
-# One species' share of the diffusional-growth budget: its relaxation weight
-# `ε / ε_total` against the total driver, plus the transient approach to
-# the vapor excess over liquid, over the psychrometric correction `ξ` for the phase it condenses
-# into. All four species use this; only `ε` and `ξ` differ, so a transposed pair
-# would otherwise be invisible in four near-identical lines.
+# Over a step τ the mean vapor excess is f(a) V + τ g(a) D, where V is
+# the initial excess, D its external driver, and a = τ times the total
+# relaxation rate. For weak relaxation, subtracting D / rate from V loses
+# the signal. Even with expm1, forming g = (1 - f) / a loses its derivative.
+@inline function growth_weights(total_relaxation, τ)
+    a = total_relaxation * τ
+    FT = typeof(a)
+    small = a <= FT(0.25)
+
+    # g(a) = Σ (-a)^k / (k + 2)!. On [0, 1/4] the first omitted term
+    # is below 7e-19. Both branches must be finite for the pullback.
+    x = ifelse(small, a, zero(a))
+    series = evalpoly(-x, (FT(1/2), FT(1/6), FT(1/24), FT(1/120),
+                           FT(1/720), FT(1/5040), FT(1/40320), FT(1/362880),
+                           FT(1/3628800), FT(1/39916800), FT(1/479001600), FT(1/6227020800)))
+
+    denominator = ifelse(small, one(a), a)
+    initial = ifelse(small, 1 - x * series, -expm1(-a)) / denominator
+    forcing = ifelse(small, series, 1 - initial) / denominator
+    return (; initial, forcing = τ * forcing)
+end
+
+# Each species takes its own share of the same mean vapor excess.
 @inline function growth_share(relaxation_coefficient, psychrometric_correction,
-                              external_driver, total_relaxation, vapor_excess,
-                              transient_response)
-    relaxation_fraction = relaxation_coefficient / total_relaxation
-    return (external_driver * relaxation_fraction +
-            (vapor_excess - external_driver / total_relaxation) *
-            relaxation_fraction * transient_response) / psychrometric_correction
+                              external_driver, vapor_excess, weights)
+    mean_excess = vapor_excess * weights.initial + external_driver * weights.forcing
+    return relaxation_coefficient * mean_excess / psychrometric_correction
 end
 
 # The vapor relaxation coefficients ε [s⁻¹] of cloud liquid, rain, dry ice and liquid-coated ice,
@@ -319,7 +334,7 @@ cloud/precipitation fraction framework is handled separately.
     total_relaxation = max(cloud_relaxation + rain_relaxation +
                            dry_ice_relaxation * ice_liquid_coupling + coating_relaxation,
                            FT(floors.rate_scale))
-    transient_response = (1 - exp(-total_relaxation * τ)) / τ
+    weights = growth_weights(total_relaxation, τ)
     # `qᵛ`, `qᵛ⁺ˡ`, `qᵛ⁺ⁱ` arrive already adjusted by the G&M step in
     # `compute_p3_process_rates`, so the local diagnostic vapor excess here is
     # the post-G&M value, not the host-advected `δqᵛ⁺ˡ`.
@@ -329,8 +344,7 @@ cloud/precipitation fraction framework is handled separately.
                                                     pressure_tendency, constants)
     total_driver = external_driver + bergeron_driver
 
-    raw_ice_growth = growth_share(dry_ice_relaxation, ξⁱ, total_driver, total_relaxation,
-                                  vapor_excess, transient_response) +
+    raw_ice_growth = growth_share(dry_ice_relaxation, ξⁱ, total_driver, vapor_excess, weights) +
                      (qᵛ⁺ˡ - qᵛ⁺ⁱ) * dry_ice_relaxation / ξⁱ
     # Dry ice does not grow by deposition above freezing, where it melts; it can still sublimate.
     # Ice that does not grow takes no vapor, so its share goes to the liquid growths below. Its own
@@ -340,20 +354,16 @@ cloud/precipitation fraction framework is handled separately.
     raw_ice_growth = ifelse(no_deposition, zero(FT), raw_ice_growth)
     liquid_relaxation = max(cloud_relaxation + rain_relaxation + coating_relaxation, FT(floors.rate_scale))
     total_relaxation = ifelse(no_deposition, liquid_relaxation, total_relaxation)
-    transient_response = (1 - exp(-total_relaxation * τ)) / τ
+    weights = growth_weights(total_relaxation, τ)
 
     # Cloud liquid sees the subgrid supersaturation correlation Γ, when a subgrid model supplies it
     cloud_excess = cloud_vapor_excess(Γ, vapor_excess)
-    raw_cloud_growth = growth_share(cloud_relaxation, ξˡ, total_driver, total_relaxation,
-                                    cloud_excess, transient_response)
-    raw_rain_growth = growth_share(rain_relaxation, ξˡ, total_driver, total_relaxation,
-                                   vapor_excess, transient_response)
+    raw_cloud_growth = growth_share(cloud_relaxation, ξˡ, total_driver, cloud_excess, weights)
+    raw_rain_growth = growth_share(rain_relaxation, ξˡ, total_driver, vapor_excess, weights)
     # Liquid-on-ice coating uses `ξˡ` (like cloud) since the surface condenses
     # vapor as liquid; no Bergeron contribution because the surface is already
     # at liquid saturation.
-    raw_coating_growth = growth_share(coating_relaxation, ξˡ, total_driver,
-                                      total_relaxation, vapor_excess,
-                                      transient_response)
+    raw_coating_growth = growth_share(coating_relaxation, ξˡ, total_driver, vapor_excess, weights)
 
     𝒮ˡ = vapor_excess / max(qᵛ⁺ˡ, FT(floors.divisor))
     𝒮ⁱ = qᵛ / max(qᵛ⁺ⁱ, FT(floors.divisor)) - 1

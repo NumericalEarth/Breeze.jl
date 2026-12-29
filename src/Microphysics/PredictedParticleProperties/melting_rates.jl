@@ -218,7 +218,10 @@ end
     # With no tabulated ventilation on either side of the split there is nothing to
     # weight with, so the meltwater is divided evenly between rain and coating.
     degenerate_rain_fraction = FT(1) / 2
-    return ifelse(total > eps(FT), clamp(small / total, FT(0), FT(1)), degenerate_rain_fraction)
+    resolved = total > eps(FT)
+    numerator = ifelse(resolved, small, degenerate_rain_fraction)
+    denominator = ifelse(resolved, total, one(FT))
+    return clamp(numerator / denominator, FT(0), FT(1))
 end
 
 """

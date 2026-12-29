@@ -11,7 +11,10 @@ using CloudMicrophysics.Parameters:
     TemperatureDependent,
     WithSupersaturation,
     SublimationOnly,
-    CloudIceMelt
+    CloudIceMelt,
+    Homogeneous,
+    Heterogeneous,
+    HomogeneousAndHeterogeneous
 using CloudMicrophysics.Parameters: Blk1MVelType, Blk1MVelTypeRain, Blk1MVelTypeSnow
 using CloudMicrophysics.Parameters: AirProperties
 # Two-moment parameters
@@ -26,6 +29,7 @@ using SpecialFunctions: erf
 using CloudMicrophysics.Microphysics1M:
     conv_q_lcl_to_q_rai,
     conv_q_icl_to_q_sno,
+    conv_q_lcl_to_q_icl,
     accretion,
     accretion_rain_sink,
     accretion_snow_rain,
