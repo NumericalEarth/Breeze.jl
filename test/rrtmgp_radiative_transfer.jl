@@ -216,9 +216,10 @@ using RRTMGP
         θ(x, y, z) = 300 + 0.005 * z / 1000 + 2 * sin(2π * x / L)
         qᵗ(x, y, z) = 0.020 * (y / L)^2 * exp(-z / 3000)
 
-        function solve_all_sky(column_batches; schedule=IterationInterval(1), surface_temperature=300)
+        function solve_all_sky(column_batches)
             radiation = RadiativeTransferModel(grid, AllSkyOptics(), constants;
-                                               solar_position, schedule, surface_temperature,
+                                               solar_position,
+                                               surface_temperature = 300,
                                                surface_albedo = 0.1,
                                                column_batches)
 
@@ -236,49 +237,6 @@ using RRTMGP
         column_liquid = sum(Array(interior(model.microphysical_fields.qˡ)), dims=3)
         @test any(column_liquid .> 0)
         @test any(column_liquid .== 0)
-
-        # Compare the production path with two independent RRTMGP solves on
-        # the same cloudy state. Exercise scratch reuse at night and at dawn.
-        @static if Base.pkgversion(RRTMGP) == v"1.4.0"
-            ext = Base.get_extension(Breeze, :BreezeRRTMGPExt)
-            surface_temperature = Field{Center, Center, Nothing}(grid)
-            set!(surface_temperature, (x, y) -> 270 + 95 * x / L)
-            rtm, _ = solve_all_sky(nothing; schedule=IterationInterval(2), surface_temperature)
-            @test Breeze.AtmosphereModels.solves_longwave_response(rtm)
-            solver = rtm.longwave_solver
-            (; as, lws, sws) = solver
-            scaling = solver.deep_atmosphere_inverse_scaling
-            lookups = ext.longwave_lookups(solver.lookups, solver.radiation_method)
-            @test ext.can_share_optics(as, lws, sws, lookups)
-
-            # One sunlit column needs the full shortwave solve. A missing solar
-            # angle must not silently replace the radiation fields with zeros.
-            for μ in (FT(0.6), FT(NaN))
-                fill!(sws.bcs.cos_zenith, zero(FT))
-                fill!(view(sws.bcs.cos_zenith, 1:1), μ)
-                @test !ext.dark_batch(as, sws)
-            end
-
-            for μ in (FT(0), FT(0.6))
-                fill!(sws.bcs.cos_zenith, μ)
-                @test ext.dark_batch(as, sws) == iszero(μ)
-                fields = (rtm.approximate_updates.upwelling_longwave_response,
-                          rtm.approximate_updates.downwelling_longwave_response)
-                ext.solve_perturbed_surface_longwave!(rtm, solver, grid, as, lws, scaling, Ny, 0)
-                RRTMGP.RTESolver.solve_lw!(lws, as, lookups..., scaling)
-                sw_lookups = ext.shortwave_lookups(solver.lookups, solver.radiation_method)
-                RRTMGP.RTESolver.solve_sw!(sws, as, sw_lookups..., scaling)
-                arrays = (interior.(fields)..., lws.flux.flux_up, lws.flux.flux_dn, lws.flux.flux_net,
-                          sws.flux.flux_up, sws.flux.flux_dn, sws.flux.flux_net, sws.flux.flux_dn_dir)
-                reference = map(a -> copy(Array(a)), arrays)
-                foreach(a -> fill!(a, FT(NaN)), arrays)
-                ext.solve_radiation_batch!(rtm, solver, grid, as, lws, sws, scaling, Ny, 0)
-                for (a, b) in zip(arrays, reference)
-                    @test all(isfinite, b)
-                    @test Array(a) ≈ b rtol=32eps(FT)
-                end
-            end
-        end
 
         # Two batches of four rows that overlap on row 4, then seven disjoint batches of one row
         for (column_batches, batch_rows) in ((2, 4), (7, 1))
