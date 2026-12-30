@@ -51,12 +51,12 @@ end
 cooling(λ, φ, z, t) = -2 / 86400 * cosd(φ)
 
 # Moist, split-explicit acoustic RK3 with saturation adjustment, the TKE closure and a temperature forcing
-function moist_acoustic_model(grid)
+function moist_acoustic_model(grid, closure = TKEBasedTurbulenceClosure())
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=4);
                                     reference_potential_temperature = z -> 300 + 3e-3 * z)
     model = AtmosphereModel(grid; dynamics, coriolis=SphericalCoriolis(), advection=WENO(),
                             microphysics=SaturationAdjustment(equilibrium=WarmPhaseEquilibrium()),
-                            closure=TKEBasedTurbulenceClosure(), forcing=(; E=TemperatureForcing(cooling)))
+                            closure, forcing=(; E=TemperatureForcing(cooling)))
     set!(model; θ = (λ, φ, z) -> θᵢ(λ, φ, z) + 3e-3 * z,
                 qᵗ = (λ, φ, z) -> 0.02 * exp(-z / 3000) * (1 + 0.1 * cosd(2λ)),
                 u = uᵢ, ρe = 1e-2, ρ = model.dynamics.reference_state.density)
@@ -141,6 +141,14 @@ end
             step_both!(single, multi, 20, 3)
             test_prognostic_fields_agree(single, multi; rtol=rounding)
             @test maximum(single.microphysical_fields.qˡ) > 0
+        end
+
+        compiles_moist_multi_region_model() && exhaustive_tests() &&
+        @testset "SHOC applied fluxes across a region boundary" begin
+            single = moist_acoustic_model(grid, SHOC())
+            multi = moist_acoustic_model(xpartitioned_grid, SHOC())
+            step_both!(single, multi, 20, 1)
+            test_prognostic_fields_agree(single, multi; rtol=rounding)
         end
 
         @testset "Open boundaries in a partitioned Bounded direction" begin

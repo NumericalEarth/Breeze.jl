@@ -141,32 +141,23 @@ end
 ##### Stage update kernel
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
+# The closure exchanges halos across regions before the explicit update and between implicit solves.
+function ssp_rk3_substep!(model, Δt, α, save_initial=Val(false))
+    kernel_Δt = kernel_time_step(model.grid.architecture, model.grid, Δt)
+    closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, α)
+    @apply_regionally launch_ssp_rk3_substep!(model, kernel_Δt, α, save_initial)
+    implicit_stage_solves!(model, α * Δt)
+    return nothing
+end
 
-Apply an SSP RK3 substep with coefficient ``α``:
-```math
-u^{(m)} = (1 - α) u^{(0)} + α \\left[ u^{(m-1)} + Δt \\, G \\right]
-```
-where ``u^{(0)}`` is stored in the time stepper, ``u^{(m-1)}`` is the current field value,
-and ``G`` is the current tendency. The sum is rounded by the time stepper's round-off treatment
-(see [`StochasticRounding`](@ref Breeze.RoundingTreatments.StochasticRounding)).
-"""
-ssp_rk3_substep!(model, Δt, α, save_initial=Val(false)) =
-    @apply_regionally launch_ssp_rk3_substep!(model, Δt, α, save_initial)
-
-function launch_ssp_rk3_substep!(model, Δt, α, save_initial)
+# u = (1 - α) u⁰ + α (u + Δt G)
+function launch_ssp_rk3_substep!(model, kernel_Δt, α, save_initial)
     grid = model.grid
     arch = grid.architecture
     U⁰ = model.timestepper.U⁰
     Gⁿ = model.timestepper.Gⁿ
-    kernel_Δt = kernel_time_step(arch, grid, Δt)
-
     prognostic = prognostic_fields(model)
     rounding = model.timestepper.rounding
-
-    closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, α)
-
     field_numbers = ntuple(identity, Val(length(prognostic)))
 
     map(field_numbers, values(prognostic), values(U⁰), values(Gⁿ)) do field_number, u, u⁰, G
@@ -175,29 +166,29 @@ function launch_ssp_rk3_substep!(model, Δt, α, save_initial)
         return nothing
     end
 
-    # The closure's prognostics that ask for it first, then momentum and every scalar, the thermodynamic variable last
-    # (`implicit_solves_with_closure_hooks!`). Dynamics-specific prognostics (the compressible dry density, the
-    # kinematic driver's density) are advanced explicitly and have no diffusivity to apply; momentum and every scalar
-    # take the solve, momentum with `field_index = nothing` (viscosity) and the scalars with their position in the
-    # closure's scalar names (see `closure_scalar_index`). The tracers' solves move sedimenting condensate implicitly;
-    # its content moves with it, from the state the solves produced, before the solve of the thermodynamic variable,
-    # so that the moved content takes the same transport and diffusion as the rest of the field (see
-    # `implicit_sedimentation_step!`).
-    solve!(names) = foreach(name -> implicit_stage_step!(model, name, prognostic[name], α * Δt), names)
-    solved(name) = !skip_vertical_diffusion(model, name)
-    sediment!() = isnothing(model.timestepper.implicit_solver) || implicit_sedimentation_step!(model, α * Δt, model.velocities)
-    implicit_solves_with_closure_hooks!(solve!, solved, sediment!, model, α * Δt)
-
     return nothing
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
+function implicit_stage_solves!(model, Δt)
+    solve!(names) = @apply_regionally solve_stage_fields!(model, names, Δt)
+    solved(name) = !skip_vertical_diffusion(model, name)
+    sediment!() = @apply_regionally sediment_stage_fields!(model, Δt)
+    implicit_solves_with_closure_hooks!(solve!, solved, sediment!, model, Δt)
+    return nothing
+end
 
-Apply the vertically-implicit solve of the prognostic `u` named `name` over `Δt`: the
-first-order upwind remainder of adaptive implicit vertical advection and the vertically-implicit
-closure diffusion, in one tridiagonal system. A no-op when the time stepper has no implicit solver.
-"""
+function solve_stage_fields!(model, names, Δt)
+    prognostic = prognostic_fields(model)
+    foreach(name -> implicit_stage_step!(model, name, prognostic[name], Δt), names)
+    return nothing
+end
+
+function sediment_stage_fields!(model, Δt)
+    isnothing(model.timestepper.implicit_solver) && return nothing
+    implicit_sedimentation_step!(model, Δt, model.velocities)
+    return nothing
+end
+
 function implicit_stage_step!(model, name, u, Δt)
     # The implicit solve must carry the reference density whenever it runs at all: the
     # diffusion half is mass-flux weighted for the z-Center prognostics, and adaptive implicit

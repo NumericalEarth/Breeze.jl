@@ -267,8 +267,8 @@ AtmosphereModels.solved_before_other_variables(::FlavorOfTKEClosure, name) = nam
 # Whether the stage solves the TKE first, with the conversions of the state of the start of the stage, and then
 # momentum and the scalars at the diffusivities of the solved TKE
 tke_solved_first(fields, closure, model) = false
-tke_solved_first(::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, model) =
-    implicit_stage(closure, model) && AtmosphereModels.closure_prognostics_solved_first(model)
+tke_solved_first(::SubgridCloudFields{<:AppliedFluxEnergetics}, ::VerticallyImplicitTKEClosure, model) =
+    AtmosphereModels.closure_prognostics_solved_first(model)
 
 @inline function squared_increment(i, j, k, grid, ρu, ρu⁻)
     @inbounds δ = ρu[i, j, k] - ρu⁻[i, j, k]
@@ -317,12 +317,7 @@ end
     return ifelse(one_level, turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)^2, ū²)
 end
 
-const ImplicitAppliedFluxFields = SubgridCloudFields{<:AppliedFluxEnergetics}
-
-implicit_stage(closure, model) =
-    time_discretization(closure) isa VerticallyImplicitTimeDiscretization && !isnothing(model.timestepper.implicit_solver)
-
-implicit_stage(closure::TKEClosureArray, model) = implicit_stage(first(closure), model)
+const AppliedFluxClosureFields = TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:SubgridCloudFields{<:AppliedFluxEnergetics}}
 
 @inline function squared_combination_increment(i, j, k, grid, ρu, Gρu, ρu⁰, Δt)
     @inbounds δ = ρu[i, j, k] + Δt * Gρu[i, j, k] - ρu⁰[i, j, k]
@@ -341,30 +336,32 @@ end
 
 # The stage combination below compares the momentum with U⁰ at every face that it interpolates from, including the
 # faces on a `Bounded` boundary, which the `:xyz` stage kernels do not store and which carry the boundary's normal flow
-function AtmosphereModels.closure_store_initial_state!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
-                                                       closure::FlavorOfTKEClosure, model, U⁰)
-    implicit_stage(closure, model) || return nothing
+function AtmosphereModels.closure_store_initial_state!(closure_fields::AppliedFluxClosureFields,
+                                                       closure::VerticallyImplicitTKEClosure, model, U⁰)
     copy_parent!(U⁰.ρu, model.momentum.ρu)
     copy_parent!(U⁰.ρv, model.momentum.ρv)
     return nothing
 end
 
-function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
-                                                             closure::FlavorOfTKEClosure, model, Δt, α)
-    implicit_stage(closure, model) || return nothing
-    fill!(closure_fields.subgrid_cloud.cloud.stage_time_step, α * Δt)
+function AtmosphereModels.closure_before_stage_combination!(closure_fields::AppliedFluxClosureFields,
+                                                             closure::VerticallyImplicitTKEClosure, model, Δt, α)
+    cl = closure_fields.subgrid_cloud.cloud
+    @apply_regionally fill!(cl.stage_time_step, α * Δt)
     grid = model.grid
     U⁰ = model.timestepper.U⁰
     Gⁿ = model.timestepper.Gⁿ
     ρu, ρv = model.momentum.ρu, model.momentum.ρv
-    fill_halo_regions!((ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv))
-    launch!(grid.architecture, grid, :xyz, _stage_combination_kinetic_energy!, closure_fields.subgrid_cloud.cloud.stage_combination,
-            grid, ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv, total_density(model.dynamics), continuity_density(model.dynamics), Δt, α)
+    fill_halo_regions!((ρu, ρv))
+    fill_halo_regions!((Gⁿ.ρu, Gⁿ.ρv))
+    fill_halo_regions!((U⁰.ρu, U⁰.ρv))
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _stage_combination_kinetic_energy!, cl.stage_combination,
+                              grid, ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv,
+                              total_density(model.dynamics), continuity_density(model.dynamics), Δt, α)
     return nothing
 end
 
-function AtmosphereModels.build_closure_stage_storage(::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
-                                                      closure, grid, stages)
+function AtmosphereModels.build_closure_stage_storage(::AppliedFluxClosureFields,
+                                                      ::VerticallyImplicitTKEClosure, grid, stages)
     exchange = ntuple(_ -> CenterField(grid), stages)
     momentum = ntuple(_ -> (ρu = XFaceField(grid), ρv = YFaceField(grid)), stages - 1)
     return (; exchange, recombined_exchange = CenterField(grid), momentum)
@@ -403,46 +400,45 @@ end
     end
 end
 
-function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
-                                                             closure::FlavorOfTKEClosure, model, Δt,
+function AtmosphereModels.closure_before_stage_combination!(closure_fields::AppliedFluxClosureFields,
+                                                             closure::VerticallyImplicitTKEClosure, model, Δt,
                                                              recombination::AtmosphereModels.StageRecombination)
-    implicit_stage(closure, model) || return nothing
-    fill!(closure_fields.subgrid_cloud.cloud.stage_time_step, Δt)
+    cl = closure_fields.subgrid_cloud.cloud
+    @apply_regionally fill!(cl.stage_time_step, Δt)
     grid = model.grid
     arch = grid.architecture
-    cl = closure_fields.subgrid_cloud.cloud
     storage = recombination.storage
     i = recombination.stage
 
-    launch!(arch, grid, :xyz, _store_stage_exchange!, storage.exchange[i], cl)
-    launch!(arch, grid, :xyz, _recombine_stage_exchange!, storage.recombined_exchange,
-            storage.exchange[1:i], recombination.tendency_weights)
+    @apply_regionally launch!(arch, grid, :xyz, _store_stage_exchange!, storage.exchange[i], cl)
+    @apply_regionally launch!(arch, grid, :xyz, _recombine_stage_exchange!, storage.recombined_exchange,
+                              storage.exchange[1:i], recombination.tendency_weights)
 
     ρu, ρv = model.momentum.ρu, model.momentum.ρv
     ρuⁿ, ρvⁿ = recombination.step_start_state.ρu, recombination.step_start_state.ρv
-    fill_halo_regions!((ρu, ρv, ρuⁿ, ρvⁿ))
+    fill_halo_regions!((ρu, ρv))
+    fill_halo_regions!((ρuⁿ, ρvⁿ))
     if i > 1
-        parent(storage.momentum[i-1].ρu) .= parent(ρu)
-        parent(storage.momentum[i-1].ρv) .= parent(ρv)
+        copy_parent!(storage.momentum[i-1].ρu, ρu)
+        copy_parent!(storage.momentum[i-1].ρv, ρv)
     end
     ρus = (ρuⁿ, ntuple(j -> storage.momentum[j].ρu, i - 1)...)
     ρvs = (ρvⁿ, ntuple(j -> storage.momentum[j].ρv, i - 1)...)
-    launch!(arch, grid, :xyz, _stage_recombination_kinetic_energy!, cl.stage_combination, grid, ρus, ρvs,
-            recombination.state_weights, total_density(model.dynamics), continuity_density(model.dynamics))
+    @apply_regionally launch!(arch, grid, :xyz, _stage_recombination_kinetic_energy!, cl.stage_combination, grid, ρus, ρvs,
+                              recombination.state_weights, total_density(model.dynamics), continuity_density(model.dynamics))
     return nothing
 end
 
 # A stage that starts from the state of the step alone (`SingleStateRecombination`) recombines nothing: the
 # recombined exchange is the stage's own, and the kinetic energy of the recombination of states is zero
-function AtmosphereModels.closure_before_stage_combination!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
-                                                             closure::FlavorOfTKEClosure, model, Δt,
+function AtmosphereModels.closure_before_stage_combination!(closure_fields::AppliedFluxClosureFields,
+                                                             closure::VerticallyImplicitTKEClosure, model, Δt,
                                                              recombination::AtmosphereModels.SingleStateRecombination)
-    implicit_stage(closure, model) || return nothing
     cl = closure_fields.subgrid_cloud.cloud
-    fill!(cl.stage_time_step, Δt)
+    @apply_regionally fill!(cl.stage_time_step, Δt)
     grid = model.grid
-    launch!(grid.architecture, grid, :xyz, _store_stage_exchange!, recombination.storage.recombined_exchange, cl)
-    fill!(cl.stage_combination, 0)
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _store_stage_exchange!, recombination.storage.recombined_exchange, cl)
+    @apply_regionally fill!(cl.stage_combination, 0)
     return nothing
 end
 
@@ -458,14 +454,17 @@ recombined_stage_exchange(storages::Tuple) = first_recombined_exchange(recombine
 first_recombined_exchange(::Nothing, storages) = recombined_stage_exchange(storages)
 first_recombined_exchange(exchange, storages) = exchange
 
-function AtmosphereModels.closure_before_implicit_solve!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
-                                                          closure::FlavorOfTKEClosure, model, name)
-    implicit_stage(closure, model) || return nothing
+function AtmosphereModels.closure_before_implicit_solve!(closure_fields::AppliedFluxClosureFields,
+                                                          closure::VerticallyImplicitTKEClosure, model, name)
     cl = closure_fields.subgrid_cloud.cloud
-    name === :ρu && (interior(cl.ρu⁻) .= interior(model.momentum.ρu); fill_halo_regions!(cl.ρu⁻))
-    name === :ρv && (interior(cl.ρv⁻) .= interior(model.momentum.ρv); fill_halo_regions!(cl.ρv⁻))
+    # Both momentum components are still unsolved here. Connected regions rotate them as a pair.
+    if name === :ρu
+        copy_parent!(cl.ρu⁻, model.momentum.ρu)
+        copy_parent!(cl.ρv⁻, model.momentum.ρv)
+        fill_halo_regions!((cl.ρu⁻, cl.ρv⁻))
+    end
     pre = closure_fields.subgrid_cloud.presolve
-    name ∈ keys(pre) && (parent(pre[name]) .= parent(Oceananigans.prognostic_fields(model)[name]))
+    name ∈ keys(pre) && copy_parent!(pre[name], Oceananigans.prognostic_fields(model)[name])
     name === TKE_NAME && tke_solved_first(closure_fields.subgrid_cloud, closure, model) &&
         take_stable_conversion!(closure_fields, closure, model)
     return nothing
@@ -488,7 +487,7 @@ end
         x = -Δt * min(cl.B[i, j, k], zero(Δt))
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
-        paid = ifelse(e > 0, e * x / (e + x), zero(e))
+        paid = ifelse(e > 0, e * x / ifelse(e > 0, e + x, one(e)), zero(e))
         Lᵉ[i, j, k] += cl.ωᴮ[i, j, k] * active # the dissipation rate alone
         cl.ωᴮ[i, j, k] = -paid / Δt * active   # Bⁱ⁻, from here to the end of the stage (`buoyancy_sink_rate`)
         ρe[i, j, k] -= ρᵢ * paid * active
@@ -497,8 +496,8 @@ end
 
 function take_stable_conversion!(closure_fields, closure, model)
     grid = model.grid
-    launch!(grid.architecture, grid, :xyz, _take_stable_conversion!, model.tracers[TKE_NAME], closure_fields.Lᵉ,
-            closure_fields.subgrid_cloud.cloud, grid, total_density(model.dynamics))
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _take_stable_conversion!, model.tracers[TKE_NAME], closure_fields.Lᵉ,
+                              closure_fields.subgrid_cloud.cloud, grid, total_density(model.dynamics))
     return nothing
 end
 
@@ -507,17 +506,21 @@ end
 # the shear of the start of the stage). Their conversions, formed after the solves from the fluxes the solves
 # applied, differ from the conversions the TKE took by O(Δt); the internal energy takes the difference
 # (`_correct_tke_to_solved_conversions!`), so that the energy closes.
-function AtmosphereModels.closure_after_first_solves!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
-                                                      closure::FlavorOfTKEClosure, model, Δt)
+function AtmosphereModels.closure_after_first_solves!(closure_fields::AppliedFluxClosureFields,
+                                                      closure::VerticallyImplicitTKEClosure, model, Δt)
     tke_solved_first(closure_fields.subgrid_cloud, closure, model) || return nothing
+    fill_halo_regions!(model.tracers[TKE_NAME])
+    @apply_regionally update_solved_diffusivities!(closure_fields, closure, model)
+    fill_halo_regions!(closure_fields; only_local_halos=true)
+    return nothing
+end
+
+function update_solved_diffusivities!(closure_fields, closure, model)
     ρe = model.tracers[TKE_NAME]
-    fill_halo_regions!(ρe)
     tracers = NamedTuple{(TKE_NAME,)}((SpecificValue(ρe, total_density(model.dynamics)),))
-    # Over the columns of the evaluation of the closure fields: the diffusivities next to the interior, which the solves of
-    # momentum interpolate, are computed from the filled TKE. An array of closures has no halo columns.
+    # Momentum interpolates diffusivities from the adjacent halo columns.
     parameters = AtmosphereModels.closure_fields_kernel_parameters(model.grid, closure)
     compute_mixing_length_and_diffusivities!(closure_fields, closure, model, tracers, parameters)
-    parameters === :xyz && fill_halo_regions!(closure_fields)
     return nothing
 end
 
@@ -539,17 +542,16 @@ end
     end
 end
 
-function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
-                                                               closure::FlavorOfTKEClosure, model, Δt)
-    implicit_stage(closure, model) || return nothing
+function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::AppliedFluxClosureFields,
+                                                               closure::VerticallyImplicitTKEClosure, model, Δt)
     fields = closure_fields.subgrid_cloud
     grid = model.grid
     ρθ = distribution_potential_temperature_density(model)
-    launch!(grid.architecture, grid, :xyz, _heat_by_implicit_dissipation!, ρθ,
-            fields.cloud, fields.budget, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME], total_density(model.dynamics),
-            continuity_density(model.dynamics), Δt, tke_solved_first(fields, closure, model))
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _heat_by_implicit_dissipation!, ρθ,
+                              fields.cloud, fields.budget, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME], total_density(model.dynamics),
+                              continuity_density(model.dynamics), Δt, tke_solved_first(fields, closure, model))
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
-    name ∈ keys(fields.presolve) && (parent(fields.presolve[name]) .= parent(ρθ))
+    name ∈ keys(fields.presolve) && copy_parent!(fields.presolve[name], ρθ)
     return nothing
 end
 
@@ -626,21 +628,20 @@ transport_distributed_water!(stratification, closure_fields, closure, model, Δt
 @inline with_transport_work(conversion, ::Nothing) = conversion
 @inline with_transport_work(conversion, work) = conversion + work
 
-function AtmosphereModels.closure_after_implicit_solves!(closure_fields::TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:ImplicitAppliedFluxFields},
+function AtmosphereModels.closure_after_implicit_solves!(closure_fields::AppliedFluxClosureFields,
                                                           closure::FlavorOfTKEClosure, model, Δt)
     transport_distributed_water!(latent_stratification(closure_static_stability(closure)), closure_fields, closure, model, Δt)
-    implicit_stage(closure, model) || return nothing
+    closure isa VerticallyImplicitTKEClosure || return nothing
     grid = model.grid
     cl = closure_fields.subgrid_cloud.cloud
     s = applied_flux_state(model)
-    ρ = s.ρ
     fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
-    launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl,
-            closure_fields.subgrid_cloud.budget, grid, closure, s,
-            closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv, Δt,
-            recombined_stage_exchange(AtmosphereModels.closure_stage_storage(model.timestepper)),
-            tke_solved_first(closure_fields.subgrid_cloud, closure, model))
-    launch!(grid.architecture, grid, :xyz, _apply_after_solves_heating!, s.ρθ, cl)
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl,
+                              closure_fields.subgrid_cloud.budget, grid, closure, s,
+                              closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv, Δt,
+                              recombined_stage_exchange(AtmosphereModels.closure_stage_storage(model.timestepper)),
+                              tke_solved_first(closure_fields.subgrid_cloud, closure, model))
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _apply_after_solves_heating!, s.ρθ, cl)
     return nothing
 end
 
@@ -657,8 +658,8 @@ end
 
 add_dissipative_heating!(Gⁿ, fields, closure_fields, closure, model) = nothing
 
-function add_dissipative_heating!(Gⁿ, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, closure, model)
-    implicit_stage(closure, model) && return nothing
+function add_dissipative_heating!(Gⁿ, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields,
+                                  closure::FlavorOfTKEClosure{<:ExplicitTimeDiscretization}, model)
     grid = model.grid
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     launch!(grid.architecture, grid, :xyz, _add_dissipative_heating!, Gⁿ[name], grid, closure_fields,

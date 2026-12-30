@@ -59,11 +59,7 @@ function single_column_multirate_stage!(model, Δt, dᵢ)
         launch_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, key)
     end
 
-    # The solves of the stage in the order of every time stepper, the TKE first (`implicit_solves_with_closure_hooks!`)
-    solve!(names) = foreach(name -> implicit_stage_step!(model, name, prognostic[name], Δt_stage), names)
-    solved(name) = !skip_vertical_diffusion(model, name)
-    sediment!() = isnothing(ts.implicit_solver) || implicit_sedimentation_step!(model, Δt_stage, model.velocities)
-    implicit_solves_with_closure_hooks!(solve!, solved, sediment!, model, Δt_stage)
+    implicit_stage_solves!(model, Δt_stage)
 
     compute_pressure_correction!(model, Δt_stage)
     make_pressure_correction!(model, Δt_stage)

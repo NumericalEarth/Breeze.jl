@@ -174,6 +174,8 @@ struct SubgridCloudFields{BF, M, C, P, B}
     budget :: B   # the terms of the stage energy budget (`stage_energy_budget`), or `nothing`
 end
 
+@regional SubgridCloudFields
+
 Adapt.adapt_structure(to, f::SubgridCloudFields) =
     SubgridCloudFields(f.energetics, adapt(to, f.moments), adapt(to, f.cloud),
                        adapt(to, f.presolve), adapt(to, f.budget))
