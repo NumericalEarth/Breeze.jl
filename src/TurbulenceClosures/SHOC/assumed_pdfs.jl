@@ -199,15 +199,26 @@ end
     return (; s₁, s₂, σₛ₁, σₛ₂, qᶜ₁, qᶜ₂, aᶜ₁, aᶜ₂, qᵗ₁, qᵗ₂)
 end
 
+# The mean μ and the width σ of the vapor excess over liquid of each component of the PDF, and the slope ∂qᵛ⁺/∂θ of each
+@inline function component_liquid_vapor_excess(thermodynamics, p, c)
+    r = c.r
+    θˡⁱ₁, θˡⁱ₂, θˡⁱ′²₁, θˡⁱ′²₂, σθ₁, σθ₂ = c.potential_temperature
+    qᵗ₁, qᵗ₂, qᵗ′²₁, qᵗ′²₂, σq₁, σq₂ = c.total_water
+
+    liquid = (PlanarLiquidSurface(), WarmPhaseEquilibrium())
+    μ₁, σ₁, ∂₁ = component_vapor_excess_moments(thermodynamics, p, θˡⁱ₁, qᵗ₁, θˡⁱ′²₁, qᵗ′²₁, σθ₁, σq₁, r, liquid)
+    μ₂, σ₂, ∂₂ = component_vapor_excess_moments(thermodynamics, p, θˡⁱ₂, qᵗ₂, θˡⁱ′²₂, qᵗ′²₂, σθ₂, σq₂, r, liquid)
+    return (; μ₁, μ₂, σ₁, σ₂, ∂₁, ∂₂)
+end
+
+# With that over ice, and the correlation of the two within each component
 @inline function component_vapor_excess(thermodynamics, p, c)
     a, r = c.a, c.r
     θˡⁱ₁, θˡⁱ₂, θˡⁱ′²₁, θˡⁱ′²₂, σθ₁, σθ₂ = c.potential_temperature
     qᵗ₁, qᵗ₂, qᵗ′²₁, qᵗ′²₂, σq₁, σq₂ = c.total_water
 
-    liquid = (PlanarLiquidSurface(), WarmPhaseEquilibrium())
+    (; μ₁, μ₂, σ₁, σ₂, ∂₁, ∂₂) = component_liquid_vapor_excess(thermodynamics, p, c)
     ice = (PlanarIceSurface(), IceSurfaceEquilibrium())
-    μ₁, σ₁, ∂₁ = component_vapor_excess_moments(thermodynamics, p, θˡⁱ₁, qᵗ₁, θˡⁱ′²₁, qᵗ′²₁, σθ₁, σq₁, r, liquid)
-    μ₂, σ₂, ∂₂ = component_vapor_excess_moments(thermodynamics, p, θˡⁱ₂, qᵗ₂, θˡⁱ′²₂, qᵗ′²₂, σθ₂, σq₂, r, liquid)
     μⁱ₁, σⁱ₁, ∂ⁱ₁ = component_vapor_excess_moments(thermodynamics, p, θˡⁱ₁, qᵗ₁, θˡⁱ′²₁, qᵗ′²₁, σθ₁, σq₁, r, ice)
     μⁱ₂, σⁱ₂, ∂ⁱ₂ = component_vapor_excess_moments(thermodynamics, p, θˡⁱ₂, qᵗ₂, θˡⁱ′²₂, qᵗ′²₂, σθ₂, σq₂, r, ice)
     r₁ = component_excess_correlation(qᵗ′²₁, θˡⁱ′²₁, σθ₁, σq₁, r, ∂₁, ∂ⁱ₁, σ₁, σⁱ₁)

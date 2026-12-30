@@ -216,8 +216,9 @@ end
     cl = model.closure_fields.subgrid_cloud.cloud
     @test all(isfinite, column_values(cl.ΔN²ᴸ))
     # The statistics carry the excess over ice, below the excess over liquid in the cold cloud
-    stats = Breeze.AtmosphereModels.supersaturation_statistics(TurbulenceClosureStatistics(), 1, 1, 30, model.grid,
-                                                              model.closure, model.closure_fields, nothing)
+    condensation = model.microphysics.condensation
+    fields = PPP.subgrid_supersaturation_fields(condensation, model)
+    stats = PPP.subgrid_supersaturation_statistics(1, 1, 30, model.grid, condensation, fields)
     @test all(stats.μⁱ .> stats.μ)
     @test all(abs.(stats.𝕏ⁱ) .≤ 1 + 1e-12)
     # The second moments of the ice and of the departure of the cloud liquid: realizable and finite

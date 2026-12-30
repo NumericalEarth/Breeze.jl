@@ -216,7 +216,7 @@ end
 
 # The closure stores a statistic of its distribution only where something reads it. The cloud fraction and the
 # condensate have a reader outside the closure, a radiation with subgrid clouds, and are stored with any microphysics
-@testset "Stored statistics of the distribution [$name]" for name in (:one_moment, :P3)
+@testset "Stored statistics of the distribution [$name]" for name in (:saturation_adjustment, :P3)
     model = if name === :P3
         trade_cumulus_column(SimplifiedHigherOrderClosure())
     else
@@ -228,12 +228,13 @@ end
     for statistic in (:aᶜ, :qˡ)
         @test maximum(column_values(cloud[statistic])) > 0
     end
-    read_by_P3 = (:a₁, :ωᵐ, :μⁱ₁, :σⁱ₁, :𝕏ⁱ₁, :qⁱ′sⁱ′, :qᵈ′², :cell_ωˡ, :cell_Dⁱ)
+    read_by_P3 = (:ωᵐ, :qⁱ′sⁱ′, :qᵈ′², :cell_ωˡ, :cell_Dⁱ)
     @test all(statistic -> haskey(cloud, statistic) == (name === :P3), read_by_P3)
-    @test haskey(moments, :unit_variance) == (name === :P3)
-    @test !any(statistic -> haskey(cloud, statistic), (:s₁, :σₛ₁, :aʷ, :w′qˡ′, :w′θᵛ′, :qᵗ₁, :qᵗ₂, :qˡ′²))
+    @test !any(statistic -> haskey(cloud, statistic), (:s₁, :σₛ₁, :aʷ, :w′qˡ′, :w′θᵛ′, :qᵗ₁, :qᵗ₂, :qˡ′², :a₁, :μ₁, :σ₁, :μⁱ₁))
+    @test (cloud.b_qⁱ isa Field) == (name === :P3)
+    # The combination of a stage is used up before the next evaluation of the closure fields forms its time scale
+    @test cloud.stage_combination === moments.τ
     # The latent correction reads the condensate flux fraction of the cells, which the distribution forms from its components
-    @test all(statistic -> haskey(cloud, statistic) == (name === :P3), (:μ₁, :μ₂, :σ₁, :σ₂))
     aʷᶜ = column_values(cloud.aʷᶜ)
     @test all(a -> 0 ≤ a ≤ 1, aʷᶜ) && maximum(aʷᶜ) > 0
 end

@@ -56,10 +56,11 @@ end
 ##### What the P3 kernels read of the `condensation` option
 #####
 
-subgrid_supersaturation_fields(::GridMeanCondensation, model) = nothing
+subgrid_supersaturation_fields(::GridMeanCondensation, model; specific_tracers=false) = nothing
 
-subgrid_supersaturation_fields(::SubgridCondensation, model) =
-    (model.closure, model.closure_fields, AM.supersaturation_statistics_model_fields(model))
+subgrid_supersaturation_fields(condensation::SubgridCondensation, model; specific_tracers=false) =
+    (model.closure, model.closure_fields,
+     AM.supersaturation_statistics_model_fields(condensation.statistics, model, specific_tracers))
 
 @inline subgrid_supersaturation_statistics(i, j, k, grid, ::GridMeanCondensation, fields) = nothing
 

@@ -127,6 +127,10 @@ supersaturation_statistics_model_fields(model) =
        microphysical_fields = model.microphysical_fields,
        moisture_density = model.moisture_density)
 
+# A source of statistics that reads more of the model than these adds a method. `specific_tracers`: whether the tracers hold
+# their specific values, as within `update_state!`, or their densities
+supersaturation_statistics_model_fields(statistics, model, specific_tracers) = supersaturation_statistics_model_fields(model)
+
 reads_supersaturation_statistics(microphysics) = false
 
 #####

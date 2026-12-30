@@ -790,7 +790,7 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
             μ, model.formulation, model.dynamics, grid,
             model.thermodynamic_constants, p3, ρ_field,
             model.velocities,
-            subgrid_supersaturation_fields(p3.condensation, model))
+            subgrid_supersaturation_fields(p3.condensation, model; specific_tracers=true))
 
     return nothing
 end
