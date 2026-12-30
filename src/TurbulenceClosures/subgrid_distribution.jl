@@ -177,8 +177,12 @@ end
 @regional SubgridCloudFields
 
 Adapt.adapt_structure(to, f::SubgridCloudFields) =
-    SubgridCloudFields(f.energetics, adapt(to, f.moments), adapt(to, f.cloud),
+    SubgridCloudFields(f.energetics, adapt_each(to, f.moments), adapt_each(to, f.cloud),
                        adapt(to, f.presolve), adapt(to, f.budget))
+
+# `adapt` of a NamedTuple allocates on the host for more than 32 entries, in every launch of a kernel; this does not
+@generated adapt_each(to, fields::NamedTuple{names}) where names =
+    :(NamedTuple{names}(($((:(adapt(to, fields[$n])) for n in 1:length(names))...),)))
 
 # Enable extra stage diagnostics during model construction.
 const stage_energy_budget = ScopedValue(false)

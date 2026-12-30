@@ -5,6 +5,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 ##### condensing from the closure's distribution
 #####
 
+using Adapt: Adapt
 using Breeze
 using CloudMicrophysics
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
@@ -234,6 +235,20 @@ end
     @test all(statistic -> haskey(cloud, statistic) == (name === :P3), (:μ₁, :μ₂, :σ₁, :σ₂))
     aʷᶜ = column_values(cloud.aʷᶜ)
     @test all(a -> 0 ≤ a ≤ 1, aʷᶜ) && maximum(aʷᶜ) > 0
+end
+
+# Every launch of a kernel adapts the fields of the distribution, more than 32 with the subgrid condensation of P3. Plain
+# arrays, whose own adaptation is free, leave only the cost of the containers: the result itself and nothing on the way
+adapt_and_keep!(kept, ::Type{T}, fields) where T = (kept[] = Adapt.adapt(T, fields); nothing)
+
+@testset "The fields of the distribution are adapted without intermediate allocations" begin
+    names = ntuple(n -> Symbol(:field, n), 48)
+    arrays = NamedTuple{names}(ntuple(n -> zeros(1, 1, 2), 48))
+    fields = Breeze.TurbulenceClosures.SubgridCloudFields(nothing, arrays, arrays, nothing, nothing)
+    kept = Ref(Adapt.adapt(Array, fields))
+    adapt_and_keep!(kept, Array, fields)
+    @test (@allocated adapt_and_keep!(kept, Array, fields)) < 2 * sizeof(fields)
+    @test kept[].cloud === arrays
 end
 
 # A component says which of the closure's own fields its closure does not read; a closure that does not say keeps them all
