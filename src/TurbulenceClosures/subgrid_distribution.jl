@@ -438,19 +438,6 @@ end
     return w′³
 end
 
-@inline function third_moment_profile!(m, cl, i, j, grid, d, closure, closure_fields, g, θ, e)
-    Nz = size(grid, 3)
-    FT = grid_float_type(grid)
-    @inbounds begin
-        m.w′³[i, j, 1] = zero(FT)
-        m.w′³[i, j, Nz+1] = zero(FT)
-        for k in 2:Nz
-            m.w′³[i, j, k] = face_third_moment(i, j, k, grid, d, closure, closure_fields, m, cl, g, θ, e)
-        end
-    end
-    return nothing
-end
-
 # The variance of a scalar of unit gradient at face k, which only the moments of the condensate outside the distribution read
 @inline store_unit_variance!(::Val{false}, args...) = nothing
 
@@ -463,64 +450,32 @@ end
     return nothing
 end
 
-# The time scale, the scalar second moments, the fluxes, the unit variance and the transport of the scalar
-# variances of a column, from the diffusivities, mixing length, static stability and TKE of the closure fields
-@inline function subgrid_distribution_moments_column!(m, cl, i, j, grid, d, closure, closure_fields, θ, qᵗ, e, velocities,
-                                                      thermodynamics, reads_statistics)
-    Nz = size(grid, 3)
-    FT = grid_float_type(grid)
-    sm = d.second_moments
-    g = thermodynamics.constants.gravitational_acceleration
-
+# The time scale, the scalar second moments, the fluxes and the unit variance of face k, from the diffusivities, mixing
+# length, static stability and TKE of the closure fields, before the transport of the scalar variances
+@inline function local_subgrid_moments!(m, i, j, k, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, reads_statistics)
+    O = zero(grid_float_type(grid))
+    kᶠ = max(k, 2) # the lowest face takes the moments of the face above
     @inbounds begin
-        for k in 2:Nz
-            Δz = Δzᶜᶜᶠ(i, j, k, grid)
-            Kᶜ = closure_fields.Kᶜ[i, j, k]
-            Kᵘ = closure_fields.Kᵘ[i, j, k]
-            ℓ = closure_fields.ℓᵐ[i, j, k]
-            u = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)
-            τ = moment_time_scaleᶜᶜᶠ(i, j, k, grid, d.time_scale, closure, velocities, closure_fields, e, ℓ, u)
-            τ = ifelse(isfinite(τ), τ, zero(FT))
+        Δz = Δzᶜᶜᶠ(i, j, kᶠ, grid)
+        Kᶜ = closure_fields.Kᶜ[i, j, kᶠ]
+        ℓ = closure_fields.ℓᵐ[i, j, kᶠ]
+        u = ℑzᵃᵃᶠ(i, j, kᶠ, grid, turbulent_velocityᶜᶜᶜ, closure, e)
+        τ = moment_time_scaleᶜᶜᶠ(i, j, kᶠ, grid, d.time_scale, closure, velocities, closure_fields, e, ℓ, u)
+        τ = ifelse(isfinite(τ), τ, O)
 
-            Δθ = θ[i, j, k] - θ[i, j, k-1]
-            Δq = qᵗ[i, j, k] - qᵗ[i, j, k-1]
-            θˡⁱ′², qᵗ′², θˡⁱ′qᵗ′, w′θˡⁱ′, w′qᵗ′, _, _, _ =
-                interface_second_moments(sm, τ, Kᶜ, Kᵘ, 1 / Δz, Δθ, Δq, zero(FT), zero(FT), zero(FT))
-
-            θˡⁱ′², qᵗ′², θˡⁱ′qᵗ′ = local_scalar_second_moments(d.variance_stability_functions, i, j, k, grid, closure, velocities,
-                                                             closure_fields, e, Δθ, Δq, Δz, θˡⁱ′², qᵗ′², θˡⁱ′qᵗ′)
-
-            store_unit_variance!(reads_statistics, m, i, j, k, grid, d, closure, closure_fields, e, velocities, τ, Kᶜ, Δz)
-
-            m.τ[i, j, k] = τ
-            m.θˡⁱ′²[i, j, k] = θˡⁱ′²
-            m.qᵗ′²[i, j, k] = qᵗ′²
-            m.θˡⁱ′qᵗ′[i, j, k] = θˡⁱ′qᵗ′
-            m.w′θˡⁱ′[i, j, k] = w′θˡⁱ′
-            m.w′qᵗ′[i, j, k] = w′qᵗ′
-        end
-
-        k′ = min(2, Nz)
-        m.τ[i, j, 1] = m.τ[i, j, k′]
-        m.θˡⁱ′²[i, j, 1] = m.θˡⁱ′²[i, j, k′]
-        m.qᵗ′²[i, j, 1] = m.qᵗ′²[i, j, k′]
-        m.θˡⁱ′qᵗ′[i, j, 1] = m.θˡⁱ′qᵗ′[i, j, k′]
-        m.w′θˡⁱ′[i, j, 1] = m.w′θˡⁱ′[i, j, k′]
-        m.w′qᵗ′[i, j, 1] = m.w′qᵗ′[i, j, k′]
-        m.τ[i, j, Nz+1] = 0
-        m.θˡⁱ′²[i, j, Nz+1] = 0
-        m.qᵗ′²[i, j, Nz+1] = 0
-        m.θˡⁱ′qᵗ′[i, j, Nz+1] = 0
-        m.w′θˡⁱ′[i, j, Nz+1] = 0
-        m.w′qᵗ′[i, j, Nz+1] = 0
-
-        transport_scalar_variances!(d.variance_transport, m, cl, i, j, grid, d, closure, closure_fields, g, θ, e)
-
-        m.θˡⁱ′²[i, j, 1] = m.θˡⁱ′²[i, j, k′]
-        m.qᵗ′²[i, j, 1] = m.qᵗ′²[i, j, k′]
-        m.θˡⁱ′qᵗ′[i, j, 1] = m.θˡⁱ′qᵗ′[i, j, k′]
+        Δθ = θ[i, j, kᶠ] - θ[i, j, kᶠ-1]
+        Δq = qᵗ[i, j, kᶠ] - qᵗ[i, j, kᶠ-1]
+        θˡⁱ′², qᵗ′², θˡⁱ′qᵗ′, w′θˡⁱ′, w′qᵗ′, _, _, _ = interface_second_moments(d.second_moments, τ, Kᶜ, O, 1 / Δz, Δθ, Δq, O, O, O)
+        θˡⁱ′², qᵗ′², θˡⁱ′qᵗ′ = local_scalar_second_moments(d.variance_stability_functions, i, j, kᶠ, grid, closure, velocities,
+                                                         closure_fields, e, Δθ, Δq, Δz, θˡⁱ′², qᵗ′², θˡⁱ′qᵗ′)
+        m.τ[i, j, k] = τ
+        m.θˡⁱ′²[i, j, k] = θˡⁱ′²
+        m.qᵗ′²[i, j, k] = qᵗ′²
+        m.θˡⁱ′qᵗ′[i, j, k] = θˡⁱ′qᵗ′
+        m.w′θˡⁱ′[i, j, k] = w′θˡⁱ′
+        m.w′qᵗ′[i, j, k] = w′qᵗ′
     end
-
+    k > 1 && store_unit_variance!(reads_statistics, m, i, j, k, grid, d, closure, closure_fields, e, velocities, τ, Kᶜ, Δz)
     return nothing
 end
 
@@ -593,21 +548,49 @@ end
     return nothing
 end
 
-@inline distribution_moments_column!(::Val{false}, args...) = nothing
-@inline distribution_moments_column!(::Val{true}, args...) = subgrid_distribution_moments_column!(args...)
+# The moments of the faces. The faces above the uppermost cells keep the zeros of their fields
+@kernel function _compute_local_subgrid_moments!(closure_fields, grid, closure, e, velocities, s, reads_statistics)
+    i, j, k = @index(Global, NTuple)
+    closure_ij = getclosure(i, j, closure)
+    water = distributed_water(s, grid)
+    local_subgrid_moments!(closure_fields.subgrid_cloud.moments, i, j, k, grid, closure_ij.subgrid_distribution, closure_ij,
+                           closure_fields, water.θ, water.qᵗ, e, velocities, reads_statistics)
+end
 
-# The moments of a column and its third moment, whose hooks sweep the column (`transport_scalar_variances!`,
-# `third_moment_profile!`)
-@kernel function _compute_subgrid_moments!(closure_fields, grid, closure, e, velocities, s, moments, reads_statistics)
+# The transport of the scalar variances sweeps the column
+@kernel function _transport_scalar_variances!(closure_fields, grid, closure, e, s)
     i, j = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     d = closure_ij.subgrid_distribution
-    fields = closure_fields.subgrid_cloud
+    m, cl = closure_fields.subgrid_cloud.moments, closure_fields.subgrid_cloud.cloud
     water = distributed_water(s, grid)
-    distribution_moments_column!(moments, fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields, water.θ,
-                                 water.qᵗ, e, velocities, water.thermodynamics, reads_statistics)
-    third_moment_profile!(fields.moments, fields.cloud, i, j, grid, d, closure_ij, closure_fields,
-                          water.thermodynamics.constants.gravitational_acceleration, water.θ, e)
+    transport_scalar_variances!(d.variance_transport, m, cl, i, j, grid, d, closure_ij, closure_fields,
+                                water.thermodynamics.constants.gravitational_acceleration, water.θ, e)
+    @inbounds begin
+        m.θˡⁱ′²[i, j, 1] = m.θˡⁱ′²[i, j, 2]
+        m.qᵗ′²[i, j, 1] = m.qᵗ′²[i, j, 2]
+        m.θˡⁱ′qᵗ′[i, j, 1] = m.θˡⁱ′qᵗ′[i, j, 2]
+    end
+end
+
+# The third moment of a face reads the transported moments of the faces beside it
+@kernel function _compute_subgrid_third_moment!(closure_fields, grid, closure, e, s)
+    i, j, k = @index(Global, NTuple)
+    closure_ij = getclosure(i, j, closure)
+    m, cl = closure_fields.subgrid_cloud.moments, closure_fields.subgrid_cloud.cloud
+    water = distributed_water(s, grid)
+    w′³ = face_third_moment(i, j, max(k, 2), grid, closure_ij.subgrid_distribution, closure_ij, closure_fields, m, cl,
+                            water.thermodynamics.constants.gravitational_acceleration, water.θ, e)
+    @inbounds m.w′³[i, j, k] = ifelse(k > 1, w′³, zero(w′³))
+end
+
+function compute_subgrid_moments!(closure_fields, closure, model, e, s, reads_statistics, parameters)
+    grid = model.grid
+    arch = grid.architecture
+    launch!(arch, grid, parameters, _compute_local_subgrid_moments!, closure_fields, grid, closure, e, model.velocities, s, reads_statistics)
+    isnothing(subgrid_distribution(closure).variance_transport) ||
+        launch!(arch, grid, column_kernel_parameters(parameters), _transport_scalar_variances!, closure_fields, grid, closure, e, s)
+    return nothing
 end
 
 # The assumed PDF is local, and most of the work: a kernel over the cells spreads the levels of a column over threads
@@ -628,8 +611,10 @@ function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_field
     e = SpecificValue(model.tracers[TKE_NAME], nothing) # within `update_state!` the tracer holds its specific value
     s = applied_flux_state(model)
     reads_statistics = Val(AtmosphereModels.reads_supersaturation_statistics(model.microphysics))
-    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_subgrid_moments!, closure_fields, grid, closure, e,
-            model.velocities, s, Val(moments), reads_statistics)
+    if size(grid, 3) > 1 # a single level has no interior face: its moments stay zero
+        moments && compute_subgrid_moments!(closure_fields, closure, model, e, s, reads_statistics, parameters)
+        launch!(grid.architecture, grid, parameters, _compute_subgrid_third_moment!, closure_fields, grid, closure, e, s)
+    end
     launch!(grid.architecture, grid, parameters, _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities, s,
             Val(statistics), reads_statistics)
     statistics && compute_outside_condensate_moments!(fields, closure_fields, model, parameters)
