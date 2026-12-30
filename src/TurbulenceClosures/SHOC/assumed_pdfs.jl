@@ -145,29 +145,14 @@ end
     return ifelse(wet, qᶜ / sqrt(sqrt(1 + x² * x²)), zero(FT))
 end
 
-@inline function mixture_cloud(a, aᶜ₁, aᶜ₂, qˡ₁, qˡ₂, s₁, s₂, σₛ₁, σₛ₂)
-    aᶜ = min(1, a * aᶜ₁ + (1 - a) * aᶜ₂)
-    qˡ = a * qˡ₁ + (1 - a) * qˡ₂
-    qˡ′² = max(0, a * (s₁ * qˡ₁ + aᶜ₁ * (σₛ₁ * σₛ₁)) + (1 - a) * (s₂ * qˡ₂ + aᶜ₂ * (σₛ₂ * σₛ₂)) - qˡ * qˡ)
-    return aᶜ, qˡ, qˡ′²
-end
-
-@inline function double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
+# The components of the PDF from the mean state, w′² and the moments (w′³, θˡⁱ′², w′θˡⁱ′, θˡⁱ′qᵗ′, w′qᵗ′, qᵗ′²) of the cell
+@inline function double_gaussian_components(pdf, θˡⁱ, qᵗ, w′², (w′³, θˡⁱ′², w′θˡⁱ′, θˡⁱ′qᵗ′, w′qᵗ′, qᵗ′²))
     clipping = pdf.clipping
     FT = typeof(θˡⁱ)
     potential_temperature_tolerance = pdf.potential_temperature_tolerance
     total_water_tolerance = pdf.total_water_tolerance
     calm_variance = pdf.vertical_velocity_tolerance * pdf.vertical_velocity_tolerance
 
-    interpolate(n) = linearly_interpolate(zᶠ⁺, zᶠ⁻, moments_above[n], moments_below[n], zᶜ)
-    w′³ = interpolate(1)
-    θˡⁱ′² = interpolate(2)
-    w′θˡⁱ′ = interpolate(3)
-    θˡⁱ′qᵗ′ = interpolate(4)
-    w′qᵗ′ = interpolate(5)
-    qᵗ′² = interpolate(6)
-
-    σw = zero_safe_sqrt(w′²)
     w′²₊ = clipped_maximum(clipping, calm_variance, w′², calm_variance)
     σw₊ = sqrt(w′²₊)
     σθ₊ = clipped_maximum(clipping, potential_temperature_tolerance, zero_safe_sqrt(θˡⁱ′²), potential_temperature_tolerance)
@@ -194,7 +179,7 @@ end
                                ifelse(uncorrelated, one(FT), spread), -1, 1, 1)
     r = ifelse(uncorrelated, zero(FT), r)
 
-    return (; a, ŵ₁, ŵ₂, σw, w′θˡⁱ′, w′qᵗ′, potential_temperature, total_water, r)
+    return (; a, potential_temperature, total_water, r)
 end
 
 # The potential liquid s of each component of the PDF, its width σₛ, and the condensate and saturated fraction they give
@@ -214,26 +199,6 @@ end
     return (; s₁, s₂, σₛ₁, σₛ₂, qᶜ₁, qᶜ₂, aᶜ₁, aᶜ₂, qᵗ₁, qᵗ₂)
 end
 
-@inline function mixture_statistics(thermodynamics, p, θˡⁱ, w, qᵗ, c, e)
-    a = c.a
-    qᵗ₁, qᵗ₂ = c.total_water
-
-    w₁ = c.ŵ₁ * c.σw + w
-    w₂ = c.ŵ₂ * c.σw + w
-
-    qˡ₁ = bounded_condensate(e.qᶜ₁, qᵗ₁)
-    qˡ₂ = bounded_condensate(e.qᶜ₂, qᵗ₂)
-
-    aᶜ, qˡ, qˡ′² = mixture_cloud(a, e.aᶜ₁, e.aᶜ₂, qˡ₁, qˡ₂, e.s₁, e.s₂, e.σₛ₁, e.σₛ₂)
-
-    w′qˡ′ = a * ((w₁ - w) * qˡ₁) + (1 - a) * ((w₂ - w) * qˡ₂)
-
-    Aᵗ, Aᶜ = buoyancy_flux_coefficients(thermodynamics, p, θˡⁱ, qᵗ, qˡ)
-    w′θᵛ′ = c.w′θˡⁱ′ + Aᵗ * c.w′qᵗ′ + Aᶜ * w′qˡ′
-
-    return aᶜ, qˡ, qˡ′², w′qˡ′, w′θᵛ′
-end
-
 @inline function component_vapor_excess(thermodynamics, p, c)
     a, r = c.a, c.r
     θˡⁱ₁, θˡⁱ₂, θˡⁱ′²₁, θˡⁱ′²₂, σθ₁, σθ₂ = c.potential_temperature
@@ -250,25 +215,13 @@ end
     return (; a₁ = a, μ₁, μ₂, σ₁, σ₂, μⁱ₁, μⁱ₂, σⁱ₁, σⁱ₂, 𝕏ⁱ₁ = r₁, 𝕏ⁱ₂ = r₂)
 end
 
-# The mixture statistics of the PDF, and the potential liquid and the vapor excess over liquid and over ice of its components, from
-# one evaluation of the components
-@inline function assumed_pdf_and_components(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
-                                            moments_below, moments_above)
-    c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
+# The cloud fraction and condensate of the PDF, its components and their potential liquid
+@inline function assumed_pdf_cloud(pdf::ComponentDoubleGaussianPDF, thermodynamics, p, θˡⁱ, qᵗ, w′², moments)
+    c = double_gaussian_components(pdf, θˡⁱ, qᵗ, w′², moments)
     e = component_potential_liquid(pdf, thermodynamics, p, c)
-    statistics = mixture_statistics(thermodynamics, p, θˡⁱ, w, qᵗ, c, e)
-    return statistics, e, component_vapor_excess(thermodynamics, p, c)
-end
-
-# The cloud fraction and condensate of the PDF and the potential liquid of its components
-@inline function assumed_pdf_potential_liquid(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
-                                              moments_below, moments_above)
-    c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
-    e = component_potential_liquid(pdf, thermodynamics, p, c)
-    qˡ₁ = bounded_condensate(e.qᶜ₁, e.qᵗ₁)
-    qˡ₂ = bounded_condensate(e.qᶜ₂, e.qᵗ₂)
-    aᶜ, qˡ, _ = mixture_cloud(c.a, e.aᶜ₁, e.aᶜ₂, qˡ₁, qˡ₂, e.s₁, e.s₂, e.σₛ₁, e.σₛ₂)
-    return aᶜ, qˡ, e
+    aᶜ = min(1, c.a * e.aᶜ₁ + (1 - c.a) * e.aᶜ₂)
+    qˡ = c.a * bounded_condensate(e.qᶜ₁, e.qᵗ₁) + (1 - c.a) * bounded_condensate(e.qᶜ₂, e.qᵗ₂)
+    return aᶜ, qˡ, c, e
 end
 
 @inline function component_excess_correlation(qᵗ′², θˡⁱ′², σθ, σq, r, aˡ, aⁱ, σ, σⁱ)

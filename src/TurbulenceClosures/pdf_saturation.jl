@@ -71,32 +71,3 @@ end
     β = (ℒ / cᵖᵐ) * log_slope
     return qᵛ⁺, β, cᵖᵐ / ℒ, liquid_water_temperature_slope(thermodynamics, qᵗ, p)
 end
-
-@inline function buoyancy_flux_coefficients(thermodynamics, p, θˡⁱ, qᵗ, qᶜ)
-    constants = thermodynamics.constants
-    equilibrium = thermodynamics.phase_equilibrium
-    Rᵈ = dry_air_gas_constant(constants)
-    Rᵛ = vapor_gas_constant(constants)
-    cᵖᵈ = constants.dry_air.heat_capacity
-    cᵖᵛ = constants.vapor.heat_capacity
-
-    q₀ = component_moisture(thermodynamics, qᵗ)
-    ĉᵖ = vapor_equivalent_heat_capacity(q₀, constants)
-    R̂ = vapor_equivalent_gas_constant(q₀, constants)
-    ∂κ∂qᵗ = exner_exponent_moisture_derivative(thermodynamics.exner_exponent, R̂, ĉᵖ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ)
-    Π = component_exner_function(thermodynamics, qᵗ, p)
-
-    Tˡ = liquid_water_temperature(thermodynamics, θˡⁱ, qᵗ, p)
-    λ, _ = condensate_liquid_fraction(equilibrium, Tˡ)
-    q = MoistureMassFractions(q₀.vapor - qᶜ, q₀.liquid + λ * qᶜ, q₀.ice + (1 - λ) * qᶜ)
-    Rᵐ = mixture_gas_constant(q, constants)
-    cᵖᵐ = mixture_heat_capacity(q, constants)
-    ℒ₀ = λ * absolute_zero_latent_heat(constants, constants.liquid) + (1 - λ) * absolute_zero_latent_heat(constants, constants.ice)
-    T = (ĉᵖ * Π * θˡⁱ + ℒ₀ * qᶜ) / cᵖᵐ
-    ℒ = λ * liquid_latent_heat(T, constants) + (1 - λ) * ice_latent_heat(T, constants)
-
-    θ̃ = cᵖᵐ * T / (ĉᵖ * Π)
-    Aᵗ = θ̃ * ((Rᵛ - Rᵈ) / Rᵐ - (cᵖᵛ - cᵖᵈ) / cᵖᵐ) + θˡⁱ * ((cᵖᵛ - cᵖᵈ) / ĉᵖ + log(p / thermodynamics.standard_pressure) * ∂κ∂qᵗ)
-    Aᶜ = ℒ / (ĉᵖ * Π) - θ̃ * Rᵛ / Rᵐ
-    return Aᵗ, Aᶜ
-end

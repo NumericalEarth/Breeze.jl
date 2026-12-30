@@ -198,7 +198,7 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
                w′θˡⁱ′ = ZFaceField(grid), w′qᵗ′ = ZFaceField(grid),
                outside_condensate_moment_fields(grid, Val(read_statistics))...,
                scalar_variance_transport_fields(grid, distribution.variance_transport)...)
-    cloud = (aᶜ = CenterField(grid), qˡ = CenterField(grid), qˡ′² = CenterField(grid),
+    cloud = (aᶜ = CenterField(grid), qˡ = CenterField(grid),
              vapor_excess_statistics_fields(grid, Val(read_statistics))...,
              applied_flux_conversion_fields(grid, energetics)...,
              phase_relaxation_rate_fields(grid, Val(reads_phase_relaxation_rates(microphysics)))...,
@@ -480,9 +480,8 @@ end
 end
 
 # The assumed PDF of a cell, from the moments and the third moment of its faces
-@inline function subgrid_distribution_pdf_cell!(m, cl, i, j, k, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, p,
+@inline function subgrid_distribution_pdf_cell!(m, cl, i, j, k, grid, d, closure, closure_fields, θ, qᵗ, e, p,
                                                 thermodynamics, statistics, reads_statistics)
-    w = velocities.w
     ccc = (Center(), Center(), Center())
     ccf = (Center(), Center(), Face())
 
@@ -491,8 +490,6 @@ end
         zᶜ = znode(i, j, k, grid, ccc...)
         zˡ = znode(i, j, k, grid, ccf...)
         zᵘ = znode(i, j, k+1, grid, ccf...)
-        wᶜ = (w[i, j, k] + w[i, j, k+1]) / 2
-        θᵏ = θ[i, j, k]
         w′²ᶜ = cell_vertical_velocity_varianceᶜᶜᶜ(i, j, k, d, closure, e)
         w′³ᶜ = limit_third_moment(d.skewness, w′²ᶜ, linearly_interpolate(zᵘ, zˡ, m.w′³[i, j, k+1], m.w′³[i, j, k], zᶜ))
         mˡ = interface_moments(k)
@@ -500,8 +497,8 @@ end
         mᶜ = map((yᵘ, yˡ) -> linearly_interpolate(zᵘ, zˡ, yᵘ, yˡ, zᶜ), mᵘ, mˡ)
         mᶜ = (w′³ᶜ, mᶜ...)
         thermodynamicsᵏ = level_thermodynamics(thermodynamics, i, j, k)
-        store_assumed_pdf!(statistics, reads_statistics, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamicsᵏ, zᵘ, zˡ, zᶜ,
-                           p[i, j, k], θᵏ, wᶜ, qᵗ[i, j, k], w′²ᶜ, mᶜ)
+        store_assumed_pdf!(statistics, reads_statistics, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamicsᵏ,
+                           p[i, j, k], θ[i, j, k], qᵗ[i, j, k], w′²ᶜ, mᶜ)
     end
 
     return nothing
@@ -509,13 +506,12 @@ end
 
 # The assumed PDF of a cell with every statistic of its components
 @inline function store_assumed_pdf!(::Val{true}, reads_statistics, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamics,
-                                    zᵘ, zˡ, zᶜ, p, θ, w, qᵗ, w′², moments)
-    (aᶜ, qˡ, qˡ′²), potential_liquid, vapor_excess =
-        assumed_pdf_and_components(d.assumed_pdf, thermodynamics, zᵘ, zˡ, zᶜ, p, θ, w, qᵗ, w′², moments, moments)
+                                    p, θ, qᵗ, w′², moments)
+    aᶜ, qˡ, components, potential_liquid = assumed_pdf_cloud(d.assumed_pdf, thermodynamics, p, θ, qᵗ, w′², moments)
+    vapor_excess = component_vapor_excess(thermodynamics, p, components)
     @inbounds begin
         cl.aᶜ[i, j, k] = aᶜ
         cl.qˡ[i, j, k] = qˡ
-        cl.qˡ′²[i, j, k] = qˡ′²
     end
     store_vapor_excess_statistics!(reads_statistics, cl, i, j, k, grid, d, closure, closure_fields, e, vapor_excess)
     store_latent_correction_statistics!(latent_stratification(closure.static_stability), cl, i, j, k, d, w′², first(moments),
@@ -526,8 +522,8 @@ end
 # The cloud and the potential liquid of the components alone, for an evaluation that a later one of the same evaluation
 # of the closure fields replaces (`distribution_evaluated_again`)
 @inline function store_assumed_pdf!(::Val{false}, reads_statistics, cl, i, j, k, grid, d, closure, closure_fields, e, thermodynamics,
-                                    zᵘ, zˡ, zᶜ, p, θ, w, qᵗ, w′², moments)
-    aᶜ, qˡ, potential_liquid = assumed_pdf_potential_liquid(d.assumed_pdf, thermodynamics, zᵘ, zˡ, zᶜ, p, θ, w, qᵗ, w′², moments, moments)
+                                    p, θ, qᵗ, w′², moments)
+    aᶜ, qˡ, _, potential_liquid = assumed_pdf_cloud(d.assumed_pdf, thermodynamics, p, θ, qᵗ, w′², moments)
     @inbounds begin
         cl.aᶜ[i, j, k] = aᶜ
         cl.qˡ[i, j, k] = qˡ
@@ -594,13 +590,13 @@ function compute_subgrid_moments!(closure_fields, closure, model, e, s, reads_st
 end
 
 # The assumed PDF is local, and most of the work: a kernel over the cells spreads the levels of a column over threads
-@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, velocities, s, statistics, reads_statistics)
+@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, s, statistics, reads_statistics)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     fields = closure_fields.subgrid_cloud
     water = distributed_water(s, grid)
     subgrid_distribution_pdf_cell!(fields.moments, fields.cloud, i, j, k, grid, closure_ij.subgrid_distribution, closure_ij,
-                                   closure_fields, water.θ, water.qᵗ, e, velocities, s.p, water.thermodynamics, statistics,
+                                   closure_fields, water.θ, water.qᵗ, e, s.p, water.thermodynamics, statistics,
                                    reads_statistics)
 end
 
@@ -615,7 +611,7 @@ function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_field
         moments && compute_subgrid_moments!(closure_fields, closure, model, e, s, reads_statistics, parameters)
         launch!(grid.architecture, grid, parameters, _compute_subgrid_third_moment!, closure_fields, grid, closure, e, s)
     end
-    launch!(grid.architecture, grid, parameters, _compute_subgrid_distribution!, closure_fields, grid, closure, e, model.velocities, s,
+    launch!(grid.architecture, grid, parameters, _compute_subgrid_distribution!, closure_fields, grid, closure, e, s,
             Val(statistics), reads_statistics)
     statistics && compute_outside_condensate_moments!(fields, closure_fields, model, parameters)
     return nothing
