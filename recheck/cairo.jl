@@ -32,7 +32,7 @@ ink,muted,grid,teal,red,blue,plum=0x172c41,0x53687a,0xdee5eb,0x007b77,0xc75019,0
 using Printf
 sets=("outside","inside","matched")
 colors=(blue,red,teal)
-legends=("Slope outside (default)", "Slope inside", "Matched")
+legends=("Slope outside (default)", "Slope inside", "AdjointPressureFlux")
 function legend(y)
     for (x,i) in zip((34,263,427),1:3)
         seg(x,y,x+24,y,colors[i],3)

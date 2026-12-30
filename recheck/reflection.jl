@@ -6,7 +6,7 @@ function reflection(stencil, td, dt, ratio)
     hill(x) = 500 + 250cospi(2x/4000)
     g = terrain_grid(64ratio, hill)
     tc = ThermodynamicConstants(Float64; gravitational_acceleration=0)
-    dyn = CompressibleDynamics(td; slope_stencil=stencil, base_pressure=1e5, reference_state=nothing)
+    dyn = CompressibleDynamics(td; terrain_discretization=stencil, base_pressure=1e5, reference_state=nothing)
     ts = td isa ExplicitTimeStepping ? :SSPRungeKutta3 : :MultirateInfinitesimalStep
     m = AtmosphereModel(g; dynamics=dyn, timestepper=ts, thermodynamic_constants=tc, advection=Centered(order=2))
     R = dry_air_gas_constant(tc)

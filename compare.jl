@@ -2,11 +2,11 @@
 using Oceananigans, Breeze, Printf, Statistics, Test
 using Oceananigans.Operators: Vᶜᶜᶜ, Vᶠᶜᶜ, Vᶜᶜᶠ
 using Breeze.Thermodynamics: dry_air_gas_constant
-using Breeze.CompressibleEquations: MatchedTerrain
+using Breeze.CompressibleEquations: AdjointPressureFlux
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingVerticalDiscretization, LinearDecay,
                                              materialize_terrain!, SlopeOutsideInterpolation, SlopeInsideInterpolation
 
-const schemes = (outside=SlopeOutsideInterpolation(), inside=SlopeInsideInterpolation(), matched=MatchedTerrain())
+const schemes = (outside=SlopeOutsideInterpolation(), inside=SlopeInsideInterpolation(), matched=AdjointPressureFlux())
 const mis = get(ENV, "TERRAIN_MIS", "false") == "true"
 const stepper = mis ? :MultirateInfinitesimalStep : :SSPRungeKutta3
 time_scheme() = mis ? SplitExplicitTimeDiscretization(; substeps=4, forward_weight=0.5, damping=NoDivergenceDamping()) : ExplicitTimeStepping()
@@ -26,7 +26,7 @@ function sound_model(stencil, n, wavelength, amplitude)
     hill(x) = 500 + 250cospi(2x/wavelength)
     grid = terrain_grid(n, hill)
     constants = ThermodynamicConstants(Float64; gravitational_acceleration=0)
-    dynamics = CompressibleDynamics(time_scheme(); slope_stencil=stencil,
+    dynamics = CompressibleDynamics(time_scheme(); terrain_discretization=stencil,
                                     base_pressure=1e5, reference_state=nothing)
     model = AtmosphereModel(grid; dynamics, timestepper=stepper, thermodynamic_constants=constants, advection=Centered(order=2))
     R = dry_air_gas_constant(constants)
@@ -85,7 +85,7 @@ function mountain_model(stencil, n)
     grid = terrain_grid(n, hill)
     θ(z) = 300exp(1e-4z/9.80665)
     θ(x, z) = θ(z)
-    dynamics = CompressibleDynamics(time_scheme(); slope_stencil=stencil,
+    dynamics = CompressibleDynamics(time_scheme(); terrain_discretization=stencil,
                                     base_pressure=1e5, reference_potential_temperature=θ)
     model = AtmosphereModel(grid; dynamics, timestepper=stepper, advection=Centered(order=2))
     set!(model; ρ=model.dynamics.reference_state.density, θ, u=10.0, w=0.0, enforce_mass_conservation=false)

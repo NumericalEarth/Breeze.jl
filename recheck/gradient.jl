@@ -2,10 +2,10 @@
 # p(z) has no true horizontal pressure gradient. No reference subtraction.
 include(joinpath(@__DIR__,"..","compare.jl"))
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Breeze.CompressibleEquations: terrain_x_gradient, matched_model_gradient
+using Breeze.CompressibleEquations: terrain_x_gradient, adjoint_model_pressure_gradient
 using Breeze.TerrainFollowingDiscretization: TwoLevelDecay
 gx(st,i,k,g,p) = terrain_x_gradient(i,1,k,g,st,p)
-gx(::MatchedTerrain,i,k,g,p) = matched_model_gradient(i,1,k,g,(; pressure=p,reference_state=nothing),Val(:x))
+gx(::AdjointPressureFlux,i,k,g,p) = adjoint_model_pressure_gradient(i,1,k,g,(; pressure=p,reference_state=nothing),Val(:x))
 function evaluate(io, formulation, L, n, amp=100.)
     # Sine samples at x cell centers retain the full two-cell oscillation.
     dx=32000/n

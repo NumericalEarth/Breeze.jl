@@ -2,14 +2,14 @@ const W, H = 1040, 650
 include("cairo.jl")
 include("../analyze_profiles.jl")
 label(32, 42, "Spurious horizontal pressure gradient over diagonal terrain", 25, ink, true)
-label(32, 74, "Each dot compares one grid and terrain map. Values above 1 favor the quadratic matched scheme.", 17, muted)
+label(32, 74, "Each dot compares one grid and terrain map. Values above 1 favor AdjointPressureFlux.", 17, muted)
 labels = ("Exponential, 4 km", "Exponential, 8 km", "Exponential, 16 km", "Sine", "Tanh")
 for (i, name) in enumerate(labels)
     label(32, 171 + 78(i-1) + 5, name, 16, ink, true)
 end
 for (which, left, right, minimum_ratio, maximum_ratio, ticks, title) in
-    (("prototype", 218, 524, 0.80, 7.0, (1, 1.5, 2, 3, 4, 6), "Earlier matched / quadratic matched"),
-     ("outside", 634, 938, 0.20, 2.8, (0.25, 0.5, 1, 1.5, 2), "Breeze default / quadratic matched"))
+    (("prototype", 218, 524, 0.80, 7.0, (1, 1.5, 2, 3, 4, 6), "Prototype / AdjointPressureFlux"),
+     ("outside", 634, 938, 0.20, 2.8, (0.25, 0.5, 1, 1.5, 2), "Default / AdjointPressureFlux"))
     label(left, 116, title, 17, ink, true)
     label(right+46, 116, "Median", 13, muted, true, .5)
     pos(x) = left + (right-left)*log(x/minimum_ratio)/log(maximum_ratio/minimum_ratio)
@@ -32,7 +32,7 @@ for (which, left, right, minimum_ratio, maximum_ratio, ticks, title) in
     end
 end
 label(32,589,"RMS error ratio (log scale)",16,ink,true)
-for (x,t,col) in ((323,"Lower error with quadratic matched",teal),(670,"Higher error",red),(844,"Tie",muted))
+for (x,t,col) in ((323,"Lower error with AdjointPressureFlux",teal),(670,"Higher error",red),(844,"Tie",muted))
     dot(x,584,4.5,col)
     label(x+12,589,t,15,col,true)
 end

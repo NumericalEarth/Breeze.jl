@@ -1,4 +1,4 @@
-# The stock terrain builder stops here before slope_stencil is consulted.
+# The stock terrain builder stops here before terrain_discretization is consulted.
 using Oceananigans, Breeze
 using Oceananigans.MultiRegion: YinYangGrid
 using Oceananigans.Utils: getregion

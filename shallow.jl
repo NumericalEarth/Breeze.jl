@@ -9,7 +9,7 @@ function shallow(FT, n)
     p=CenterField(g)
     set!(p,(x,z)-> n>=3 ? z*(1-z/4200) : z)
     fill_halo_regions!(p)
-    raw = maximum(abs(CE.matched_gradient(i,1,k,g,Val(:x),nothing,scalar,p)) for i=1:16, k=1:n)
+    raw = maximum(abs(CE.adjoint_pressure_gradient(i,1,k,g,Val(:x),nothing,scalar,p)) for i=1:16, k=1:n)
     println("  maximum gradient = ",raw)
     @test raw < 100eps(FT)
 end

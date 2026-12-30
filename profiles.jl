@@ -1,13 +1,20 @@
 # Usage: julia --project=/path/to/Breeze.jl profiles.jl [output.csv]
 # Compare the raw operator in both horizontal directions, including end levels.
-include("compare.jl")
+using Oceananigans, Breeze, Statistics, Test
+# The archived prototype predates the current type and helper names.
+if isdefined(Breeze.CompressibleEquations, :AdjointPressureFlux)
+    using Breeze.CompressibleEquations: AdjointPressureFlux, adjoint_model_pressure_gradient
+else
+    using Breeze.CompressibleEquations: MatchedTerrain as AdjointPressureFlux, matched_model_gradient as adjoint_model_pressure_gradient
+end
+const schemes = (outside=SlopeOutsideInterpolation(), inside=SlopeInsideInterpolation(), matched=AdjointPressureFlux())
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Breeze.CompressibleEquations: matched_model_gradient, terrain_x_gradient, terrain_y_gradient
+using Breeze.CompressibleEquations: terrain_x_gradient, terrain_y_gradient
 using Breeze.TerrainFollowingDiscretization: TwoLevelDecay
 gradient(s, i, j, k, g, p, ::Val{:x}) = terrain_x_gradient(i,j,k,g,s,p)
 gradient(s, i, j, k, g, p, ::Val{:y}) = terrain_y_gradient(i,j,k,g,s,p)
-gradient(::MatchedTerrain, i, j, k, g, p, a::Val{:x}) = matched_model_gradient(i,j,k,g,(; pressure=p,reference_state=nothing),a)
-gradient(::MatchedTerrain, i, j, k, g, p, a::Val{:y}) = matched_model_gradient(i,j,k,g,(; pressure=p,reference_state=nothing),a)
+gradient(::AdjointPressureFlux, i, j, k, g, p, a::Val{:x}) = adjoint_model_pressure_gradient(i,j,k,g,(; pressure=p,reference_state=nothing),a)
+gradient(::AdjointPressureFlux, i, j, k, g, p, a::Val{:y}) = adjoint_model_pressure_gradient(i,j,k,g,(; pressure=p,reference_state=nothing),a)
 
 function profile_case(io, form, nx, stretch)
     # Same terrain at each refinement. Normalize profiles to comparable vertical slopes.

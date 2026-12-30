@@ -1,6 +1,6 @@
-# Matched terrain pressure and transport in Breeze
+# AdjointPressureFlux in Breeze
 
-These are the supporting simulations and figures for [the quadratic matched discretization](https://github.com/NumericalEarth/Breeze.jl/commit/16e010706a1f2d14d11df9fd939606bb00a758b5). The files on this branch are independent of the package source tree.
+These are the supporting simulations and figures for [the quadratic terrain discretization](https://github.com/NumericalEarth/Breeze.jl/commit/d2b21b767ad94496e3ed9f645ca662e646df885f). The files on this branch are independent of the package source tree.
 
 [Profile comparison](comparison.txt) · [Pressure work](work.txt) · [Grid checks](grids.txt) · [MIS ridge](mis/wave.txt) · [Reflected pressure](recheck/analysis.txt) · [Run summaries](tests.txt)
 
@@ -9,6 +9,17 @@ These are the supporting simulations and figures for [the quadratic matched disc
 ![Explicit and MIS time histories](recheck/time_steps.png)
 
 ![Reflected pressure and its difference from a fivefold refined run](recheck/reflection.gif)
+
+## How to select the scheme
+
+```julia
+using Breeze
+using Breeze.CompressibleEquations: AdjointPressureFlux
+
+dynamics = CompressibleDynamics(; terrain_discretization=AdjointPressureFlux())
+```
+
+The [complete MIS example](example.jl) builds the grid and takes one step. The archive retains the original `matched` data key for the new scheme, and for its predecessor within `prototype/`. The original measurements predate the API rename. The numerical operators are unchanged. The 3D profile sweep reproduced the original CSV byte for byte after the rename.
 
 ## What the data describe
 
@@ -25,7 +36,7 @@ Use Julia 1.13.2. The supplied manifest pins Oceananigans 0.120.1 and belongs in
 
 ```sh
 git clone https://github.com/NumericalEarth/Breeze.jl.git breeze-src
-git -C breeze-src checkout 16e010706a1f2d14d11df9fd939606bb00a758b5
+git -C breeze-src checkout d2b21b767ad94496e3ed9f645ca662e646df885f
 cp Manifest.toml breeze-src/
 julia --project=breeze-src -e 'using Pkg; Pkg.instantiate()'
 julia --project=breeze-src -O1 example.jl

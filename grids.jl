@@ -5,7 +5,7 @@ using Oceananigans.Operators: Vᶜᶜᶜ
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.OrthogonalSphericalShellGrids: RotatedLatitudeLongitudeGrid
 using Breeze.AtmosphereModels: x_pressure_gradient, y_pressure_gradient
-using Breeze.CompressibleEquations: MatchedTerrain, matched_flux
+using Breeze.CompressibleEquations: AdjointPressureFlux, adjoint_mass_flux
 using Breeze.Thermodynamics: dry_air_gas_constant
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingVerticalDiscretization, LinearDecay, TwoLevelDecay, materialize_terrain!
 
@@ -50,7 +50,7 @@ function check_grid(case, map; stepper=:MultirateInfinitesimalStep)
     constants = ThermodynamicConstants(Float64; gravitational_acceleration=0)
     ρ₀ = 1e5 / (dry_air_gas_constant(constants) * 300)
     td = stepper == :SSPRungeKutta3 ? ExplicitTimeStepping() : SplitExplicitTimeDiscretization(; substeps=4)
-    dynamics = CompressibleDynamics(td; slope_stencil=MatchedTerrain(), base_pressure=1e5, reference_state=nothing)
+    dynamics = CompressibleDynamics(td; terrain_discretization=AdjointPressureFlux(), base_pressure=1e5, reference_state=nothing)
     m = AtmosphereModel(g; dynamics, timestepper=stepper, thermodynamic_constants=constants, advection=Centered(order=2))
     d = m.dynamics
     V = [Vᶜᶜᶜ(i, j, k, g) for i=1:nx,j=1:ny,k=1:nz]
@@ -76,7 +76,7 @@ function check_grid(case, map; stepper=:MultirateInfinitesimalStep)
     speed = maximum(f -> maximum(abs, interior(f)), m.velocities)
     transform = maximum(I -> begin
         i,j,k = Tuple(I)
-        abs(m.momentum.ρw[i,j,k] - matched_flux(i,j,k,g,m.momentum.ρu,m.momentum.ρv) -
+        abs(m.momentum.ρw[i,j,k] - adjoint_mass_flux(i,j,k,g,m.momentum.ρu,m.momentum.ρv) -
             d.contravariant_vertical_momentum[i,j,k])
     end, pos)
     @test mass < 2e-12
@@ -90,7 +90,7 @@ end
 
 if abspath(PROGRAM_FILE) == @__FILE__
     cases = isempty(ARGS) ? (:xz,:yz,:periodic,:box,:region,:sphere,:rotated) : Symbol.(ARGS)
-    @testset "Matched MIS on terrain grids" begin
+    @testset "AdjointPressureFlux MIS on terrain grids" begin
         for case in cases, map in (LinearDecay(), TwoLevelDecay(large_scale_height=2800.,small_scale_height=1200.))
             @testset "$case $(nameof(typeof(map)))" begin
                 check_grid(case, map)

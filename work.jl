@@ -10,8 +10,8 @@ function work(case, map, g=make_test_grid(case, map); tolerance=1e-13)
     rng = Xoshiro(1027)
     nx, ny, nz = size(g)
     cells = CartesianIndices((nx,ny,nz))
-    metrics = build_terrain_metrics(g, MatchedTerrain())
-    dynamics = CompressibleDynamics(ExplicitTimeStepping(); slope_stencil=MatchedTerrain())
+    metrics = build_terrain_metrics(g, AdjointPressureFlux())
+    dynamics = CompressibleDynamics(ExplicitTimeStepping(); terrain_discretization=AdjointPressureFlux())
     d = (; terrain_metrics=CE.prepare_terrain_metrics(metrics,dynamics,g,0.))
     p = CenterField(g)
     u,v,w = XFaceField(g),YFaceField(g),ZFaceField(g)
@@ -27,10 +27,10 @@ function work(case, map, g=make_test_grid(case, map); tolerance=1e-13)
     fill_halo_regions!((p,u,v,w))
     for i in cells
         a,b,k = Tuple(i)
-        Gu[i] = -CE.matched_gradient(a,b,k,g,Val(:x),nothing,scalar,p)
-        Gv[i] = -CE.matched_gradient(a,b,k,g,Val(:y),nothing,scalar,p)
+        Gu[i] = -CE.adjoint_pressure_gradient(a,b,k,g,Val(:x),nothing,scalar,p)
+        Gv[i] = -CE.adjoint_pressure_gradient(a,b,k,g,Val(:y),nothing,scalar,p)
         Gw[i] = k==1 ? 0. : -∂zᶜᶜᶠ(a,b,k,g,p)
-        slope = CE.matched_flux(a,b,k,g,u,v)
+        slope = CE.adjoint_mass_flux(a,b,k,g,u,v)
         k==1 && (w[i]=slope)
         relative[i] = w[i]-slope
     end
@@ -41,7 +41,7 @@ function work(case, map, g=make_test_grid(case, map); tolerance=1e-13)
         uwork = Vᶠᶜᶜ(a,b,k,g)*u[i]*Gu[i]
         vwork = Vᶜᶠᶜ(a,b,k,g)*v[i]*Gv[i]
         wwork = if k==1
-            Azᶜᶜᶠ(a,b,k,g)*CE.wall_depth(a,b,g)*w[i]*CE.matched_flux(a,b,1,g,Gu,Gv)
+            Azᶜᶜᶠ(a,b,k,g)*CE.wall_depth(a,b,g)*w[i]*CE.adjoint_mass_flux(a,b,1,g,Gu,Gv)
         else
             Vᶜᶜᶠ(a,b,k,g)*w[i]*Gw[i]
         end

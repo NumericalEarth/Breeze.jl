@@ -8,7 +8,7 @@ function wind_model(st, td, ts)
     g = terrain_grid(64, x -> 250exp(-(x/4000)^2) * cospi(x/4000)^2)
     θ(z) = 300exp(1e-4z/9.80665)
     θ(x, z) = θ(z)
-    dynamics = CompressibleDynamics(td; slope_stencil=st, base_pressure=1e5, reference_potential_temperature=θ)
+    dynamics = CompressibleDynamics(td; terrain_discretization=st, base_pressure=1e5, reference_potential_temperature=θ)
     m = AtmosphereModel(g; dynamics, timestepper=ts, advection=Centered(order=2))
     set!(m; ρ=m.dynamics.reference_state.density, θ, u=10., w=0., enforce_mass_conservation=false)
     return m
