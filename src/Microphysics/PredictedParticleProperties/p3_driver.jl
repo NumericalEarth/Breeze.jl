@@ -807,12 +807,12 @@ const nucleation_possible_subsaturation = -0.05
 
 # Gridless form: the state the rates are evaluated at is the state they are applied to.
 @inline p3_processes_active(p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants) =
-    p3_processes_active(p3, ℳ, 𝒰, p3_saturation_state(p3, 𝒰, constants), zero(ρ))
+    rate_state_processes_active(p3, ℳ, 𝒰, p3_saturation_state(p3, 𝒰, constants), zero(ρ))
 
 # `vapor_excess_offset` is what the coming stage adds to the vapor excess of the rate state
 # before the liquid relaxation acts on it (zero without a stage).
-@inline function p3_processes_active(p3::P3, ℳ::P3MicrophysicalState, 𝒰, saturation::P3SaturationState,
-                                     vapor_excess_offset)
+@inline function rate_state_processes_active(p3::P3, ℳ::P3MicrophysicalState, 𝒰, saturation::P3SaturationState,
+                                             vapor_excess_offset)
     qsmall = p3.minimum_mass_mixing_ratio
     nsmall = p3.minimum_number_mixing_ratio
     qʷⁱ = active_liquid_on_ice(p3, ℳ.qʷⁱ)
@@ -839,7 +839,7 @@ end
     (; ρ, ℳ, 𝒰) = states
     offset = stage_vapor_excess_offset(i, j, k, G, stage, p3, states, saturation, constants)
 
-    return p3_processes_active(p3, ℳ, 𝒰, saturation, offset) |
+    return rate_state_processes_active(p3, ℳ, 𝒰, saturation, offset) |
            stage_hydrometeors_present(i, j, k, G, stage, p3, ρ)
 end
 
