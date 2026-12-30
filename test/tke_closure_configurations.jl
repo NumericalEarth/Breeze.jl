@@ -459,7 +459,8 @@ end
 end
 
 # 10.0 and 10f0 are the same number, so a difference is arithmetic in the type of the step rather than of the grid: it was
-# at least 3e-7 of the maximum when the implicit solves took the type of the step. The clock is kept in Float64
+# at least 3e-7 of the maximum when the implicit solves took the type of the step. Rounding the length of a stage once or
+# twice may move the last digit. The clock is kept in Float64
 @testset "The type of the time step does not enter the arithmetic of the grid [$name, $timestepper]" for
         (name, closure) in (("default", TKEBasedTurbulenceClosure(Float32)), ("SHOC", SimplifiedHigherOrderClosure(Float32))),
         timestepper in (:SSPRungeKutta3, :MultirateInfinitesimalStep)
@@ -469,6 +470,6 @@ end
         map(column_values, Oceananigans.prognostic_fields(model))
     end
     foreach(solutions...) do ψ₁, ψ₂
-        @test maximum(abs, ψ₁ .- ψ₂) ≤ 1f-8 * maximum(abs, ψ₁)
+        @test maximum(abs, ψ₁ .- ψ₂) ≤ 2 * eps(Float32) * maximum(abs, ψ₁)
     end
 end
