@@ -1,6 +1,8 @@
 using KernelAbstractions: @kernel, @index
 
-using Oceananigans: prognostic_fields, fields
+using Oceananigans: prognostic_fields, fields, location
+using Oceananigans.Grids: Face
+using Oceananigans.Solvers: BatchedTridiagonalSolver
 using Oceananigans.TimeSteppers:
     AbstractTimeStepper,
     next_time,
@@ -20,6 +22,8 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, compute_pressu
                                 closure_before_stage_combination!, closure_before_implicit_solve!,
                                 closure_before_thermodynamic_solve!, closure_after_implicit_solves!,
                                 closure_after_first_solves!, closure_store_initial_state!
+
+using Breeze.CompressibleEquations: implicit_steps_in_place!
 
 using Oceananigans.Utils: launch!, time_difference_in_seconds
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
@@ -179,10 +183,51 @@ function implicit_stage_solves!(model, Δt_stage)
     return nothing
 end
 
-function solve_stage_fields!(model, names, Δt)
+solve_stage_fields!(model, names, Δt) = solve_stage_fields!(model, names, Δt, model.timestepper.implicit_solver)
+
+solve_stage_fields!(model, names, Δt, ::Nothing) = nothing
+
+function solve_stage_fields!(model, names, Δt, implicit_solver)
     prognostic = prognostic_fields(model)
     foreach(name -> implicit_stage_step!(model, name, prognostic[name], Δt), names)
     return nothing
+end
+
+# The solves of `names` depend on no other of them, so one column thread sweeps several fields, as in the acoustic
+# stepper (`implicit_steps_in_place!`): the fields weighted with one density together. The solutions are bitwise those of
+# `implicit_stage_step!`. A field on the z-faces with a prescribed value at the top is solved alone, because the sweep of
+# several fields does not add that value to the right-hand side.
+function solve_stage_fields!(model, names, Δt, implicit_solver::BatchedTridiagonalSolver)
+    prognostic = prognostic_fields(model)
+    density(name) = implicit_advection_density(model.dynamics, model.formulation, name)
+
+    alone = filter(name -> has_prescribed_top_value(prognostic[name]), names)
+    foreach(name -> implicit_stage_step!(model, name, prognostic[name], Δt), alone)
+
+    remaining = filter(name -> name ∉ alone, names)
+    while !isempty(remaining)
+        ρ = density(first(remaining))
+        together = filter(name -> density(name) === ρ, remaining)
+        requests = map(name -> stage_implicit_request(model, name, prognostic[name]), together)
+        implicit_steps_in_place!(requests, implicit_solver, stage_solve_scratch(model.timestepper), model.closure,
+                                 model.closure_fields, model.clock, fields(model), Δt, ρ)
+        remaining = filter(name -> density(name) !== ρ, remaining)
+    end
+
+    return nothing
+end
+
+# The array of the solver and two tendencies, which the stage has already taken and `update_state!` computes anew
+stage_solve_scratch(timestepper) = (timestepper.implicit_solver.t, last(values(timestepper.Gⁿ), 2)...)
+
+# (field, closure tracer index, scheme, velocities), with the arguments of `implicit_stage_step!`
+stage_implicit_request(model, name, u) =
+    (u, closure_scalar_index(model, name), implicit_step_scheme(field_advection_scheme(model.advection, name)),
+     implicit_advection_velocities(model.dynamics, model.velocities, name, model.microphysics, model.microphysical_fields))
+
+function has_prescribed_top_value(u)
+    top = u.boundary_conditions.top
+    return location(u, 3) === Face && !isnothing(top) && !isnothing(top.condition)
 end
 
 function sediment_stage_fields!(model, Δt)

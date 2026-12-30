@@ -51,6 +51,7 @@ const TEST_GROUPS = Dict(
         "runge_kutta_stage_times",
         "saturation_adjustment",
         "solvers",
+        "ssp_implicit_solves",
         "static_energy_phase_changes",
         "terrain_divergence_damping",
         "terrain_following_latlon",
