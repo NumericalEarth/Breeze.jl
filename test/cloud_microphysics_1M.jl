@@ -1420,8 +1420,8 @@ end
     # The bounds-preserving limiter is cached on the scheme and refreshed from the specific field
     # by `update_state!` before the tendencies; the rain profile was written directly above, so
     # refresh it here the way `update_advection!` does.
-    Oceananigans.Advection.update_bounds_preserving_limiter!(rain.advection, grid, μ.qʳ)
-    @test any(θ -> θ < 1, Array(interior(rain.advection.bounds.limiter, 1, 1, :)))
+    Oceananigans.Advection.update_bounds_preserving_limiter!(rain.advection, grid, μ.qʳ, nothing, nothing)
+    @test any(θ -> θ < 1, Array(interior(rain.advection.bounds.reconstruction_limiter, 1, 1, :)))
     unlimited = (Breeze.AtmosphereModels.SedimentingCondensate(rain.velocity, rain.specific_humidity, rain.density,
                                                               rain.liquid_fraction, unlimited_scheme),)
 
@@ -1475,6 +1475,12 @@ end
     compute!(flux)
     ρ_face = @allowscalar ℑzᵃᵃᶠ(1, 1, 1, grid, total_density(model.dynamics))
     @test @allowscalar flux[1, 1] ≈ -ρ_face * (wʳ * qʳ + wˢⁿ * qˢⁿ)
+
+    # Computing the rain also computes the snow that it leaves out of the whole flux
+    rain = compute!(bottom_precipitation_flux(model, :liquid))
+    snow = compute!(bottom_precipitation_flux(model, :ice))
+    @test @allowscalar rain[1, 1] ≈ -ρ_face * wʳ * qʳ
+    @test @allowscalar snow[1, 1] ≈ -ρ_face * wˢⁿ * qˢⁿ
 end
 
 @testset "Mixed-phase non-equilibrium snow field materialization [$(FT)]" for FT in test_float_types()
@@ -1548,6 +1554,100 @@ end
 
     # Model should complete without errors (all tendencies computed)
     @test model.clock.iteration > 0
+end
+
+@testset "MPNE1M freezes cloud liquid and blocks condensation below T_hom [$(FT)]" for FT in test_float_types()
+    Ext = BreezeCloudMicrophysicsExt
+    TD = Breeze.Thermodynamics
+    constants = ThermodynamicConstants(FT)
+    cloud_formation = NonEquilibriumCloudFormation(CloudLiquid(FT), CloudIce(FT))
+    microphysics = OneMomentCloudMicrophysics(FT; cloud_formation)
+    parameters = microphysics.categories.parameters
+    τʰᵒᵐ = parameters.process_params.cloud_liquid_freezing.τ_hom
+    τⁿᵘᵐ = microphysics.categories.τⁿᵘᵐ
+    p = FT(25000)
+    qᶜˡ = FT(1e-3)
+
+    function air(T, qᵛ)
+        q = TD.MoistureMassFractions(qᵛ, qᶜˡ, zero(FT))
+        𝒰⁰ = TD.LiquidIcePotentialTemperatureState(zero(FT), q, FT(1e5), p)
+        return TD.with_temperature(𝒰⁰, T, constants)
+    end
+
+    function liquid_saturated_air(T, s)
+        qᵛ⁺ = zero(FT)
+        for _ in 1:20
+            qᵛ⁺ = TD.saturation_specific_humidity(T, TD.density(air(T, qᵛ⁺), constants), constants, TD.PlanarLiquidSurface())
+        end
+        return air(T, s * qᵛ⁺)
+    end
+
+    ℳ = Ext.MixedPhaseOneMomentState(qᶜˡ, zero(FT), zero(FT), zero(FT), zero(FT))
+
+    function specific_tendencies(T, s)
+        𝒰 = liquid_saturated_air(FT(T), FT(s))
+        ρ = TD.density(𝒰, constants)
+        G = Ext.mpne1m_tendencies(microphysics, ρ, ℳ, 𝒰, constants)
+        return map(g -> g / ρ, G)
+    end
+
+    # Homogeneous freezing at 220 K: liquid drains at qᶜˡ / τʰᵒᵐ, bounded by the budget,
+    # and condensation is blocked even in liquid-supersaturated air.
+    for s in (1, 1.2)
+        G = specific_tendencies(220, s)
+        freezing = -(G.ρqᶜˡ + G.ρqʳ)   # liquid sink not going to rain
+        expected = min(qᶜˡ / τʰᵒᵐ, qᶜˡ / τⁿᵘᵐ)
+        @test -G.ρqᶜˡ ≤ qᶜˡ / τⁿᵘᵐ * (1 + sqrt(eps(FT)))
+        @test freezing ≈ expected rtol = FT(1e-2)
+        @test G.ρqᶜⁱ ≥ freezing         # ice gains the frozen liquid (plus deposition)
+        @test G.ρqᶜⁱ + G.ρqᵛ ≈ freezing rtol = sqrt(eps(FT))
+        @test sum(G) ≈ 0 atol = sqrt(eps(FT)) * abs(G.ρqᶜˡ)
+    end
+    @test specific_tendencies(220, 1.2).ρqᶜˡ ≈ specific_tendencies(220, 1).ρqᶜˡ
+
+    # Bigg immersion freezing between T_hom and the melting point: a positive, slower rate
+    G = specific_tendencies(250, 1)
+    @test 0 < -(G.ρqᶜˡ + G.ρqʳ) < qᶜˡ / τʰᵒᵐ
+
+    # No freezing above the melting point; condensation proceeds in supersaturated air
+    for s in (1, 1.2)
+        G = specific_tendencies(275, s)
+        @test G.ρqᶜⁱ == 0
+        @test sum(G) ≈ 0 atol = sqrt(eps(FT)) * abs(G.ρqᶜˡ)
+    end
+    @test specific_tendencies(275, 1.2).ρqᶜˡ > 0
+end
+
+@testset "MPNE1M freezing keeps cloud liquid non-negative for Δt ≫ τ_hom [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=shared_size, x=(0, 100), y=(0, 100), z=(0, 100))
+
+    constants = ThermodynamicConstants()
+    reference_state = ReferenceState(grid, constants, base_pressure=101325, potential_temperature=215)
+    dynamics = AnelasticDynamics(reference_state)
+
+    cloud_formation = NonEquilibriumCloudFormation(CloudLiquid(FT), CloudIce(FT))
+    microphysics = OneMomentCloudMicrophysics(FT; cloud_formation,
+                                              precipitation_boundary_condition = ImpenetrableBoundaryCondition())
+    model = AtmosphereModel(grid; dynamics, microphysics)
+
+    set!(model; θ=215, qᵗ=2e-3, qᶜˡ=1e-3)
+    moisture = Breeze.AtmosphereModels.moisture_prognostic_name(microphysics)
+    names = (moisture, :ρqᶜˡ, :ρqᶜⁱ, :ρqʳ, :ρqˢⁿ)
+    all_fields = merge(Oceananigans.fields(model), model.microphysical_fields)
+    total_water() = sum(name -> sum(getproperty(all_fields, name)), names)
+    W⁰ = total_water()
+    ice⁰ = sum(model.microphysical_fields.ρqᶜⁱ)
+
+    for _ in 1:3
+        time_step!(model, 30)
+    end
+
+    @test minimum(model.microphysical_fields.ρqᶜˡ) ≥ 0
+    @test maximum(model.microphysical_fields.qᶜˡ) < FT(1e-4)
+    frozen = sum(model.microphysical_fields.ρqᶜⁱ) + sum(model.microphysical_fields.ρqˢⁿ) - ice⁰
+    @test frozen > FT(0.9) * sum(reference_state.density) * FT(1e-3)
+    @test total_water() ≈ W⁰ rtol = sqrt(eps(FT))
 end
 
 @testset "Saturation-adjustment 1M tendencies conserve water without transport" begin
@@ -2115,7 +2215,7 @@ end
 using Breeze
 using CloudMicrophysics
 using CloudMicrophysics.Parameters: CloudIce, CloudLiquid
-import CloudMicrophysics.BulkMicrophysicsTendencies as BMT
+import CloudMicrophysics.MicrophysicsNonEq as CMNonEq
 import CloudMicrophysics.Parameters as CMP
 import CloudMicrophysics.ThermodynamicsInterface as TDI
 import ClimaParams
@@ -2162,22 +2262,14 @@ end
 
     tps = TDI.TD.Parameters.ThermodynamicsParameters(FT)
     mp = CMP.Microphysics1MParams(FT)
-    reference = BMT.bulk_microphysics_tendencies(
-        BMT.Instantaneous(),
-        BMT.Microphysics1Moment(),
-        mp,
-        tps,
-        ρ,
-        T,
-        zero(FT), # vertical velocity
-        qᵛ + qᶜˡ + qᶜⁱ + qʳ + qˢⁿ,
-        qᶜˡ,
-        qᶜⁱ,
-        qʳ,
-        qˢⁿ,
-    )
+    microphysical_state = (; q_tot=qᵛ + qᶜˡ + qᶜⁱ + qʳ + qˢⁿ, q_lcl=qᶜˡ, q_icl=qᶜⁱ, q_rai=qʳ, q_sno=qˢⁿ)
+    thermodynamic_state = (; ρ, T)
 
-    @test reference.dq_icl_dt == zero(FT)
+    # With no condensate, vapor deposition is the only source of cloud ice
+    reference = CMNonEq.conv_q_vap_to_q_icl(mp.processes.cloud_ice_formation, mp, tps,
+                                            microphysical_state, thermodynamic_state)
+
+    @test reference == zero(FT)
     @test G.ρqᶜⁱ / ρ == zero(FT)
 end
 

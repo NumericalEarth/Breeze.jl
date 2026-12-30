@@ -246,8 +246,8 @@ The P3 scheme requires the following fields on `grid`:
   allocated alongside its own prognostic
 
 **Surface temperature** (`surface_temperature`): one value per column for
-Hallett–Mossop splintering, refreshed by `compute_p3_surface_temperature!` before
-each stage's microphysical tendencies.
+Hallett–Mossop splintering, refreshed by `compute_p3_surface_temperature!` whenever
+`update_state!` computes the temperature, which precedes each stage's microphysical tendencies.
 
 **Sedimentation velocities** (`wᶜˡ`, `wⁿᶜˡ`, `wʳ`, `wⁿʳ`, `wⁱ`, `wⁿⁱ`):
 z-Face fields, because the scalar flux divergence consumes them as advecting velocities at
@@ -762,8 +762,8 @@ end
 
 # `G` is the reduced tuple from `p3_tendency_fields`. The sums land on top of the
 # advection, diffusion and forcing the scalar kernels have already written. `relaxations`
-# and `rime` are the number relaxations and rime limits (see `p3_driver.jl`), added after
-# the process tendency of the field they correct.
+# and `rime` supply the number and rime corrections (see `p3_driver.jl`). The rime mass
+# tendency is already summed so it can match the dry ice tendency exactly.
 #
 # Every sum is formed before any is stored. The compiler cannot tell that the tendency
 # fields do not alias, so a load that follows a store is issued again; loading first lets
@@ -775,7 +775,7 @@ end
         Gρnʳ  = G.ρnʳ[i, j, k]  + result.tendency_ρnʳ + relaxations.rain
         Gρqⁱ  = G.ρqⁱ[i, j, k]  + result.tendency_ρqⁱ
         Gρnⁱ  = G.ρnⁱ[i, j, k]  + result.tendency_ρnⁱ + relaxations.ice
-        Gρqᶠ  = G.ρqᶠ[i, j, k]  + result.tendency_ρqᶠ + rime.mass
+        Gρqᶠ  = rime.mass_tendency
         Gρbᶠ  = G.ρbᶠ[i, j, k]  + result.tendency_ρbᶠ + rime.volume
         Gρqʷⁱ = G.ρqʷⁱ[i, j, k] + result.tendency_ρqʷⁱ
         Gρqᵛ  = G.ρqᵛ[i, j, k]  + result.tendency_ρqᵛ
@@ -918,6 +918,30 @@ end
                                                     rime_state.Fᶠ, Fˡ, rime_state.ρᶠ,
                                                     moments.qⁱ_total, moments.nⁱ,
                                                     moments.nⁱ_diagnostic, moments.prep)
+end
+
+# Ice and its coating share a projected area. Use the same bounded population as the
+# process rates, but its true mass for optics (the moment calculation has a mass floor).
+@inline function AM.radiative_cloud_properties(i, j, k, grid, p3::P3, ρ, μ, q, ice_radius)
+    @inbounds begin
+        qᶜˡ = μ.ρqᶜˡ[i, j, k] / ρ
+        qʷⁱ = active_liquid_on_ice(p3, μ.ρqʷⁱ[i, j, k] / ρ)
+        nⁱ = μ.ρnⁱ[i, j, k] / ρ
+        qᶠ = μ.ρqᶠ[i, j, k] / ρ
+        bᶠ = μ.ρbᶠ[i, j, k] / ρ
+    end
+
+    floors = p3.process_rates.floors
+    qⁱ = total_ice_mass(q.ice, qʷⁱ)
+    rime = consistent_rime_state(p3, q.ice, qᶠ, bᶠ)
+    Fˡ = liquid_fraction_on_ice(q.ice, qʷⁱ, floors)
+    moments = p3_ice_moments(p3, ρ, qⁱ, nⁱ, rime.Fᶠ, Fˡ, rime.ρᶠ)
+    m̄ = mean_total_ice_mass(q.ice, qʷⁱ, moments.nⁱ, floors)
+    table = p3.ice.bulk.effective_radius
+    bracket = ice_table_bracket(table, m̄, rime.Fᶠ, Fˡ, rime.ρᶠ, floors)
+    radius = evaluate_at(table, bracket)
+    radius = ifelse((qⁱ > 0) & (radius > 0), radius, ice_radius)
+    return (liquid = qᶜˡ, ice = qⁱ, ice_radius = radius)
 end
 
 @inline function p3_fall_speed_properties(p3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants)

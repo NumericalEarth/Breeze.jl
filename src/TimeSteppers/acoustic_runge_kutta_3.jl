@@ -189,6 +189,13 @@ end
 @inline AtmosphereModels.stage_starts_from_initial_state(::AcousticRungeKutta3, clock) = clock.stage > 1
 @inline AtmosphereModels.initial_state_fields(timestepper::AcousticRungeKutta3, model) = timestepper.U⁰
 
+# The current state is at the end of the preceding stage, which started from U⁰ too.
+@inline function AtmosphereModels.stage_elapsed_time(timestepper::AcousticRungeKutta3, clock)
+    Δt_stage = AtmosphereModels.stage_time_step(timestepper, clock)
+    ratio = ifelse(clock.stage == 2, timestepper.β₁ / timestepper.β₂, timestepper.β₂ / timestepper.β₃)
+    return ifelse(clock.stage > 1, ratio * Δt_stage, zero(Δt_stage))
+end
+
 #####
 ##### One stage of the outer scheme
 #####
@@ -309,6 +316,7 @@ the same field.
 
 Also seed the substepper's time-averaged transport velocity before the first tendencies are
 built, then freeze the copy that the first stage's implicit remainder splits.
+On subsequent steps, build any tendencies deferred until the new `Δt` was known.
 """
 function OceananigansTimeSteppers.maybe_prepare_first_time_step!(model::CompressibleAcousticModel, Δt, callbacks)
     clock = model.clock
@@ -324,7 +332,23 @@ function OceananigansTimeSteppers.maybe_prepare_first_time_step!(model::Compress
         seed_time_averaged_velocities!(model.timestepper.substepper, model)
         update_state!(model, callbacks)
         cache_transport_velocity!(model)
+    else
+        prepare_deferred_tendencies!(model, callbacks)
     end
+    return nothing
+end
+
+defer_first_stage_tendencies(::AcousticTimeStepper) = false
+
+# The preceding step already updated diagnostics, radiation and forcings. Only the
+# advection split and tendencies depend on the new Δt. Tendency callbacks run here once.
+function prepare_deferred_tendencies!(model, callbacks)
+    defer_first_stage_tendencies(model.timestepper) || return nothing
+    @apply_regionally tracer_density_to_specific!(model)
+    @apply_regionally Oceananigans.Advection.update_advection!(model.advection, model)
+    AtmosphereModels.compute_tendencies!(model, callbacks)
+    @apply_regionally tracer_specific_to_density!(model)
+    cache_transport_velocity!(model)
     return nothing
 end
 
@@ -381,8 +405,8 @@ end
 
 # Finish an outer step of an `AcousticTimeStepper` after its last stage: land the clock on
 # `tⁿ⁺¹`, step the closure prognostics, apply the once-per-step microphysics update, refresh the
-# state the next step starts from (solving scheduled radiation and building the tendencies its
-# first stage uses), and advect particles.
+# state the next step starts from (solving scheduled radiation and building any tendencies needed
+# before the next step), and advect particles.
 function complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
     corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
     tick_stage!(model.clock, corrected_Δt, Δt)
@@ -394,14 +418,16 @@ function complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
     microphysics_model_update!(model.microphysics, model)
 
     # The state the next step starts from: solves scheduled radiation and builds the tendencies
-    # of the next step's first stage, with the time stepper's callbacks.
-    update_state!(model, callbacks; compute_tendencies = true)
+    # of the next step's first stage, with the time stepper's callbacks, unless that build waits
+    # for the next step's Δt (see `defer_first_stage_tendencies`).
+    deferred = defer_first_stage_tendencies(model.timestepper)
+    update_state!(model, callbacks; compute_tendencies = !deferred)
 
     # After the step's last tendency build: the transport density tendency is the divergence of
     # the mass flux the moisture tendencies were built with, total density included. These
     # tendencies are consumed by stage 1 of the next step, after `freeze_linearization_state!`
     # has reseeded the live field.
-    cache_transport_velocity!(model)
+    deferred || cache_transport_velocity!(model)
 
     # Advect particles once per step, over the full Δt, with the velocity of the state
     # just refreshed to tⁿ⁺¹: Xⁿ⁺¹ = Xⁿ + Δt u(Xⁿ, tⁿ⁺¹) — consistent, but first order,

@@ -375,6 +375,9 @@ AtmosphereModels.liquid_mass_fraction(::DCMIP2016KM, model) = model.microphysica
     qˡ = qᶜˡ + qʳ
     return MoistureMassFractions(qᵛ, qˡ)
 end
+
+@inline AtmosphereModels.radiative_cloud_properties(i, j, k, grid, ::DCMIP2016KM, ρ, μ, q, ice_radius) =
+    @inbounds (liquid = μ.qᶜˡ[i, j, k], ice = zero(ρ), ice_radius = ice_radius)
 AtmosphereModels.ice_mass_fraction(::DCMIP2016KM, model) = nothing
 
 # Rain sedimentation is applied by the scheme's own column kernel, so no tracer

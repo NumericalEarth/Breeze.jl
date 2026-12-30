@@ -18,7 +18,7 @@ The model fields, constants and overlying atmosphere from which [`layer_state`](
 columns being solved: the extension pressures are those of the batch whose first row follows
 `row_offset` rows of the grid.
 """
-struct ColumnState{G, P, T, D, M, MP, MF, O, X, XP, C}
+struct ColumnState{G, P, T, D, M, MP, MF, R, O, X, XP, C}
     grid :: G
     pressure :: P
     temperature :: T
@@ -26,6 +26,7 @@ struct ColumnState{G, P, T, D, M, MP, MF, O, X, XP, C}
     moisture :: M
     microphysics :: MP
     microphysical_fields :: MF
+    ice_radius :: R
     ozone :: O
     extension :: X
     extension_pressure :: XP
@@ -41,6 +42,7 @@ Adapt.adapt_structure(to, state::ColumnState) =
                 adapt(to, state.moisture),
                 adapt(to, state.microphysics),
                 adapt(to, state.microphysical_fields),
+                state.ice_radius,
                 adapt(to, state.ozone),
                 adapt(to, state.extension),
                 adapt(to, state.extension_pressure),
@@ -63,6 +65,7 @@ function ColumnState(rtm, model, row_offset)
                        specific_prognostic_moisture(model),
                        model.microphysics,
                        model.microphysical_fields,
+                       isnothing(rtm.longwave_solver.cloud) ? nothing : rtm.ice_effective_radius.radius,
                        rtm.background_atmosphere.O₃,
                        workspace.extension,
                        workspace.extension_pressure,
@@ -71,6 +74,18 @@ function ColumnState(rtm, model, row_offset)
 end
 
 @inline number_of_layers(state::ColumnState) = size(state.grid, 3) + number_of_extension_layers(state.extension)
+
+# The ecCKD scattering tables are mapped at one radius per phase. Preserve the projected
+# area of a variable-size ice population by matching W / r at that reference radius.
+@inline function cloud_water_paths(i, j, k, grid, state, ρ, Δz, q, ice_radius)
+    cloud = radiative_cloud_properties(i, j, k, grid, state.microphysics, ρ, state.microphysical_fields, q, ice_radius)
+    liquid = ρ * max(0, cloud.liquid) * Δz
+    ice = ρ * max(0, cloud.ice) * Δz * (ice_radius / cloud.ice_radius)
+    return liquid, ice
+end
+
+# Clear-sky columns need only the gas amounts, even when microphysics carries ice.
+@inline cloud_water_paths(i, j, k, grid, state, ρ, Δz, q, ::Nothing) = (zero(ρ), zero(ρ))
 
 #####
 ##### Layers
@@ -84,10 +99,13 @@ ice water paths (kg m⁻²) of grid cell `k` of column `(i, j)`.
 
 The gas amounts follow the "dry" convention of the ecCKD tables: the dry-air amount
 is the layer's total mass over the dry molar mass, `ρ Δz / mᵈ` (`Δp / (g mᵈ)` for a hydrostatic
-layer), and the water vapor `ρ qᵛ Δz / mᵛ` is counted on top of it, so the ratio of the two is
-the mole fraction the tables are indexed by. NumericalRadiation's CKDMIP and RFMIP validation
-passes only with this convention; the moist form `ρ (1 - qᵗ) Δz / mᵈ` biases the surface
-downwelling longwave by -0.2 W m⁻².
+layer), and the water vapor is its mole fraction relative to dry air,
+`χᵛ = qᵛ / (1 - qᵗ) × mᵈ / mᵛ`, times that amount, as in [`extension_layer_state`](@ref).
+The ratio of the two is then the mole fraction the tables are indexed by. NumericalRadiation's
+CKDMIP and RFMIP validation passes only with this convention; the moist form `ρ (1 - qᵗ) Δz / mᵈ`
+biases the surface downwelling longwave by -0.2 W m⁻², and a vapor amount `ρ qᵛ Δz / mᵛ`, whose
+ratio to the dry air is `qᵛ mᵈ / mᵛ`, understates the mole fraction by the factor `1 - qᵗ`
+(-0.47 W m⁻² surface downwelling longwave on RFMIP).
 """
 @inline function grid_layer_state(i, j, k, grid, state)
     mᵈ = state.constants.dry_air.molar_mass
@@ -100,14 +118,18 @@ downwelling longwave by -0.2 W m⁻².
         χ³ = state.ozone[i, j, k]
         q = grid_moisture_fractions(i, j, k, grid, state.microphysics, ρ, state.moisture[i, j, k], state.microphysical_fields)
     end
+    liquid_water_path, ice_water_path = cloud_water_paths(i, j, k, grid, state, ρ, Δz, q, state.ice_radius)
     dry_air_moles = ρ * Δz / mᵈ
+    qᵛ = max(0, q.vapor)
+    qᵗ = qᵛ + max(0, q.liquid) + max(0, q.ice)
+    χᵛ = qᵛ / (1 - qᵗ) * mᵈ / mᵛ   # mole fraction relative to dry air
     return (pressure = p,
             temperature = T,
             dry_air = dry_air_moles,
-            water_vapor = ρ * max(0, q.vapor) * Δz / mᵛ,
+            water_vapor = χᵛ * dry_air_moles,
             ozone = χ³ * dry_air_moles,
-            liquid_water_path = ρ * max(0, q.liquid) * Δz,
-            ice_water_path = ρ * max(0, q.ice) * Δz)
+            liquid_water_path = liquid_water_path,
+            ice_water_path = ice_water_path)
 end
 
 """

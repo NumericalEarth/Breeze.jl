@@ -91,4 +91,4 @@ Report the final status to the user.
 - After pushing a fix, wait for CI to pick it up before checking again
 - Never force-push or rewrite history to fix CI — always add new commits
 - GPU jobs run on self-hosted `aws-linux-nvidia-gpu-*` runners (tests in `CI.yml`, docs in
-  `Documentation.yml`); `Validation.yml` runs the BOMEX example
+  `Documentation.yml`)

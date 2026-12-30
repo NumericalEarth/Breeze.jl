@@ -106,6 +106,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           JULIA_NUM_GC_THREADS: "4,1"
+          # LLVM's store merging and post-RA scheduling take superlinear time on the huge host
+          # functions of models on multi-region grids
+          JULIA_LLVM_ARGS: "-combiner-store-merging=false -post-RA-scheduler=false"
       - name: Stop earlyoom
         cancel: earlyoom
       - name: "Upload Manifest"

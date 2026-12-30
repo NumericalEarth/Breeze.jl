@@ -28,7 +28,7 @@ using Breeze.Utils: sum_properties
 
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.BoundaryConditions: BoundaryCondition, NormalFlow
-using Oceananigans.Fields: set!, ZeroField, ZFaceField
+using Oceananigans.Fields: Field, set!, ZeroField, ZFaceField
 using Oceananigans.Operators: Azᶜᶜᶠ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ, V⁻¹ᶜᶜᶜ, δzᵃᵃᶜ
 
 #####
@@ -317,12 +317,15 @@ step (`true`) or from the current state (`false`, as for forward Euler and SSP-R
 """
 @inline stage_starts_from_initial_state(timestepper, clock) = false
 
+# Most schemes select one of the two states. MIS can also supply a weight for the current state.
+@inline stage_start_rule(timestepper, clock) = stage_starts_from_initial_state(timestepper, clock)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The prognostic fields at the start of the time step, for time steppers whose stages start
-from them (see [`stage_starts_from_initial_state`](@ref)); otherwise `nothing`, because every
-stage starts from the current fields.
+from them or a blend with the current fields. Return `nothing` when every stage starts
+from the current fields.
 """
 @inline initial_state_fields(timestepper, model) = nothing
 
@@ -338,6 +341,14 @@ finite before the first time step.
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
+The time by which the current state is ahead of the state that the coming stage starts from:
+zero where the stage starts from the current state.
+"""
+@inline stage_elapsed_time(timestepper, clock) = zero(stage_time_step(timestepper, clock))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
 The tendencies that the coming stage applies along with `Gⁿ` but that `timestepper` holds
 apart from it while the microphysical tendencies are built, keyed by prognostic name, or
 `nothing` (the default) where `Gⁿ` holds every other tendency by then.
@@ -347,25 +358,28 @@ apart from it while the microphysical tendencies are built, keyed by prognostic 
 """
 $(TYPEDEF)
 
-The state that the coming stage starts from, the interval `Δt` it advances over, and the
-tendencies it applies that are held apart from `Gⁿ`, for kernels that build tendencies. See
-[`stage_start_value`](@ref) and [`accumulated_tendency`](@ref).
+The state that the coming stage starts from, the interval `Δt` it advances over, the
+tendencies it applies that are held apart from `Gⁿ`, and the `elapsed` time from the state it
+starts from to the current one, for kernels that build tendencies. See
+[`stage_start_value`](@ref), [`accumulated_tendency`](@ref) and [`stage_elapsed_time`](@ref).
 """
-struct StageStart{I, C, B, T, S}
-    initial :: I       # fields at the start of the time step, or `nothing` if no stage starts from them
+struct StageStart{I, C, B, T, S, E}
+    initial :: I       # fields at the start of the time step, or `nothing` if no stage uses them
     current :: C       # fields now
-    from_initial :: B  # whether the coming stage starts from `initial`
+    rule :: B          # select the initial or current state, or blend them
     Δt :: T            # interval of the coming stage
     separate_tendencies :: S  # tendencies the coming stage applies that `Gⁿ` does not hold, or `nothing`
+    elapsed :: E       # time from the state the stage starts from to the current one
 end
 
-StageStart(initial, current, from_initial, Δt) = StageStart(initial, current, from_initial, Δt, nothing)
+StageStart(initial, current, rule, Δt, separate_tendencies=nothing) =
+    StageStart(initial, current, rule, Δt, separate_tendencies, zero(Δt))
 
-# `from_initial` and `Δt` are adapted too: under Reactant both are traced numbers
+# `rule`, `Δt` and `elapsed` are adapted too: under Reactant they are traced numbers
 # that the kernel adaptor must convert.
 Adapt.adapt_structure(to, s::StageStart) =
-    StageStart(adapt(to, s.initial), adapt(to, s.current), adapt(to, s.from_initial), adapt(to, s.Δt),
-               adapt(to, s.separate_tendencies))
+    StageStart(adapt(to, s.initial), adapt(to, s.current), adapt(to, s.rule), adapt(to, s.Δt),
+               adapt(to, s.separate_tendencies), adapt(to, s.elapsed))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -377,11 +391,13 @@ function StageStart(model, select)
     timestepper = model.timestepper
     grid = model.grid
     Δt = kernel_time_step(grid.architecture, grid, stage_time_step(timestepper, model.clock))
+    elapsed = kernel_time_step(grid.architecture, grid, stage_elapsed_time(timestepper, model.clock))
     return StageStart(select_fields(select, initial_state_fields(timestepper, model)),
                       select(prognostic_fields(model)),
-                      stage_starts_from_initial_state(timestepper, model.clock),
+                      stage_start_rule(timestepper, model.clock),
                       Δt,
-                      select_fields(select, separate_stage_tendencies(timestepper, model)))
+                      select_fields(select, separate_stage_tendencies(timestepper, model)),
+                      elapsed)
 end
 
 select_fields(select, ::Nothing) = nothing
@@ -395,7 +411,15 @@ The value at `(i, j, k)` of the field `name` at the state the coming stage start
 @inline function stage_start_value(i, j, k, s::StageStart, ::Val{name}) where name
     @inbounds initial = getproperty(s.initial, name)[i, j, k]
     @inbounds current = getproperty(s.current, name)[i, j, k]
-    return ifelse(s.from_initial, initial, current)
+    return combine_stage_values(s.rule, initial, current)
+end
+
+@inline combine_stage_values(from_initial, initial, current) = ifelse(from_initial, initial, current)
+
+@inline function combine_stage_values(rule::NamedTuple{(:current_weight,)}, initial, current)
+    ψ = rule.current_weight
+    # At the first tendency evaluation the stored initial state can still be uninitialized.
+    return ifelse(isone(ψ), current, (1 - ψ) * initial + ψ * current)
 end
 
 # No stage starts from the step-start fields: one load, and no second set of arrays in the kernel.
@@ -473,18 +497,21 @@ Whether the interval of the coming stage is known. It is not before the first ti
 """
 @inline stage_interval_is_known(stage::StageStart) = isfinite(stage.Δt) & (stage.Δt > 0)
 
+# Before the first step the clock can report Inf. No tendency has acted yet.
+@inline stage_duration(stage::StageStart) = ifelse(stage_interval_is_known(stage), stage.Δt, zero(stage.Δt))
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 What the state the coming stage starts from and the tendencies accumulated so far (`G` and
 any held apart from it, see [`accumulated_tendency`](@ref)) leave of the field `name` at
 `(i, j, k)`: `c̃ = c⁰ + Δt Gᵒ`. Not clamped, so it is negative where transport has left a
-negative value.
+negative value. Before the first step, return the starting value.
 """
 @inline function stage_remainder(i, j, k, G, stage::StageStart, name)
     c⁰ = stage_start_value(i, j, k, stage, name)
     Gᵒ = accumulated_tendency(i, j, k, G, stage, name)
-    return c⁰ + stage.Δt * Gᵒ
+    return c⁰ + stage_duration(stage) * Gᵒ
 end
 
 # The share of what is left of a species that its sinks can take without being weighted.
@@ -502,8 +529,13 @@ nothing is left to give. `β = 0` is the Patankar weight `c̃ / (c̃ + Δt L)`.
     available = max(0, c̃)
     demand = Δt * max(0, L)
     excess = max(0, demand - β * available)
-    φ = available / (available + excess)
-    return ifelse(available + excess > 0, φ, one(φ))
+    # The weight is exactly one without excess demand, including an empty
+    # reservoir with no sink. Avoid differentiating a quotient of two zeros.
+    weighted = excess > 0
+    total = available + excess
+    numerator = ifelse(weighted, available, one(available))
+    denominator = ifelse(weighted, total, one(total))
+    return numerator / denominator
 end
 
 """
@@ -518,7 +550,7 @@ interval is not known.
 """
 @inline function patankar_sink_fraction(i, j, k, G, stage::StageStart, name, L)
     c̃ = stage_remainder(i, j, k, G, stage, name)
-    φ = patankar_fraction(c̃, stage.Δt, L)
+    φ = patankar_fraction(c̃, stage_duration(stage), L)
     return ifelse(stage_interval_is_known(stage), φ, one(φ))
 end
 
@@ -543,11 +575,13 @@ for any `Δt`. Both are one before the first time step, when the stage
 interval is not known.
 """
 @inline function sequential_sink_fractions(i, j, k, G, stage::StageStart, name, first_loss, other_loss)
-    Δt = stage.Δt
+    Δt = stage_duration(stage)
     c̃ = max(0, stage_remainder(i, j, k, G, stage, name))
     demand = Δt * max(0, first_loss)
     exhausted = demand > c̃
-    κ = ifelse(exhausted, c̃ / demand, one(c̃))
+    numerator = ifelse(exhausted, c̃, one(c̃))
+    denominator = ifelse(exhausted, demand, one(demand))
+    κ = numerator / denominator
     rest = ifelse(exhausted, zero(c̃), c̃ - demand)
     φ = patankar_fraction(rest, Δt, other_loss)
     known = stage_interval_is_known(stage)
@@ -942,6 +976,17 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
+Update the auxiliary fields of `microphysics` that are not local to a grid point, such as a
+reduction over each column, from the current state of `model`. Called by `update_state!`
+after `model.temperature` and the pointwise auxiliary fields
+([`update_microphysical_auxiliaries!`](@ref)) are computed, and before their halos are filled.
+Does nothing by default.
+"""
+update_microphysical_column_auxiliaries!(microphysics, model) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
 Update all microphysical fields at grid point `(i, j, k)`.
 
 This orchestrating function:
@@ -1070,6 +1115,17 @@ end
 
 # Fallback for Nothing microphysics (no fields to index)
 @inline grid_moisture_fractions(i, j, k, grid, microphysics::Nothing, ρ, qᵛ, μ) = MoistureMassFractions(qᵛ)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the liquid and ice mass fractions for cloud optics and the effective ice radius (m).
+The default uses the thermodynamic condensate in `q` and the radiation model's ice radius.
+Schemes with precipitation or a diagnosed ice size specialize this function. Gas optics still
+use the full [`grid_moisture_fractions`](@ref), including precipitation, to count dry air.
+"""
+@inline radiative_cloud_properties(i, j, k, grid, microphysics, ρ, μ, q, ice_radius) =
+    (liquid = q.liquid, ice = q.ice, ice_radius = ice_radius)
 
 #####
 ##### Total condensate and total air density (diagnosed from dry density)
@@ -1695,10 +1751,26 @@ Building the returned `Field` assembles a kernel operation, so construct it once
 Arguments:
 - `model`: An [`AtmosphereModel`](@ref) with a microphysics scheme
 
-The generic method is implemented in `Breeze.Advection`, which owns the flux kernel and is
+The generic methods are implemented in `Breeze.Advection`, which owns the flux kernel and is
 loaded after this module.
 """
 bottom_precipitation_flux(model) = bottom_precipitation_flux(model, model.microphysics)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return only the liquid or the frozen part of the bottom precipitation flux, with the same phase
+names as [`precipitation_rate`](@ref). The frozen part is the ice fraction of every sedimenting
+condensate (see [`condensate_liquid_fraction`](@ref)), and the liquid part is the rest of the flux.
+
+Arguments:
+- `model`: An [`AtmosphereModel`](@ref) with a microphysics scheme
+- `phase`: Either `:liquid` or `:ice`
+"""
+bottom_precipitation_flux(model, phase::Symbol) = bottom_precipitation_flux(model, model.microphysics, Val(phase))
+
+bottom_precipitation_flux(model, microphysics, ::Val{:liquid}) =
+    Field(bottom_precipitation_flux(model, microphysics) - bottom_precipitation_flux(model, microphysics, Val(:ice)))
 
 #####
 ##### Precipitation flux profile diagnostic

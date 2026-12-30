@@ -95,7 +95,14 @@ safe_divide(1.0, 0.0, -1.0)
 -1.0
 ```
 """
-@inline safe_divide(a, b, default) = ifelse(iszero(b), default, a / b)
+@inline function safe_divide(a, b, default)
+    # Select both operands before dividing. Selecting the result can leave
+    # a division by zero in the reverse pass, even with a zero output seed.
+    absent = iszero(b)
+    numerator = ifelse(absent, default, a)
+    denominator = ifelse(absent, one(b), b)
+    return numerator / denominator
+end
 
 #####
 ##### Chebyshev–Gauss quadrature
