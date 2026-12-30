@@ -615,6 +615,7 @@ function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_field
     return nothing
 end
 
+# If true, the evaluation that formed the moments must have `statistics = false`: these replace the unit variance in `qᵈ′²`.
 distribution_moments_current(distribution) = false
 
 # Skip storing statistics when a later evaluation replaces them before use.
