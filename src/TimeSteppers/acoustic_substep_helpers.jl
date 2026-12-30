@@ -27,7 +27,7 @@ using Breeze.AtmosphereModels:
     tracer_specific_to_density!
 
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
-                                     compute_transport_density_tendency!, scalar_state_dry_density
+                                     compute_transport_density_tendency!, scalar_state_dry_density, open_sides
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics
 
 const TerrainCompressibleAcousticModel =
@@ -144,7 +144,53 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     isnothing(model.timestepper.implicit_solver) ||
         implicit_sedimentation_step!(model, Δt_stage, velocities, model.formulation, ρ)
 
+    rescale_boundary_scalars!(model.timestepper.substepper.boundary_density_increments, model, prognostic, names)
     return nothing
+end
+
+# The scalar fluxes and their implicit solves do not carry the dry mass imposed by wall
+# relaxation. Scale every scalar density by the same ratio as dry density, preserving the
+# transported mixing ratios without prescribing a wall value for each cloud species.
+rescale_boundary_scalars!(::Nothing, model, prognostic, names) = nothing
+
+function rescale_boundary_scalars!(δρ, model, prognostic, names)
+    grid = model.grid
+    arch = architecture(grid)
+    Nx, Ny, Nz = size(grid)
+    west, east, south, north = open_sides(model.momentum.ρu, model.momentum.ρv)
+    scalars = Tuple(prognostic[names])
+    args = (scalars, model.dynamics.dry_density, δρ, Nx, Ny)
+
+    # The x strips own shared corners. Each boundary cell takes the sum of the increments once.
+    west && launch!(arch, grid, KernelParameters(1:1, 1:Ny, 1:Nz), _rescale_boundary_scalars!, args...)
+    if east && (!west || Nx > 1)
+        launch!(arch, grid, KernelParameters(Nx:Nx, 1:Ny, 1:Nz), _rescale_boundary_scalars!, args...)
+    end
+    ix = (1 + west):(Nx - east)
+    isempty(ix) && return nothing
+    south && launch!(arch, grid, KernelParameters(ix, 1:1, 1:Nz), _rescale_boundary_scalars!, args...)
+    if north && (!south || Ny > 1)
+        launch!(arch, grid, KernelParameters(ix, Ny:Ny, 1:Nz), _rescale_boundary_scalars!, args...)
+    end
+    return nothing
+end
+
+@kernel function _rescale_boundary_scalars!(scalars, ρᵈ, δρ, Nx, Ny)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ρ = ρᵈ[i, j, k]
+        Δρ = (ifelse(i == 1,  δρ.west[1, j, k],  zero(ρ)) +
+              ifelse(i == Nx, δρ.east[1, j, k],  zero(ρ)) +
+              ifelse(j == 1,  δρ.south[i, 1, k], zero(ρ)) +
+              ifelse(j == Ny, δρ.north[i, 1, k], zero(ρ)))
+        transported = ρ - Δρ
+        # A mixing ratio is undefined without air. Leave invalid states visible to diagnostics.
+        valid = (transported > 0) & (ρ > 0)
+        factor = ifelse(valid, ρ, one(ρ)) / ifelse(valid, transported, one(ρ))
+        for scalar in scalars
+            scalar[i, j, k] *= factor
+        end
+    end
 end
 
 # The explicit updates u = u⁰ + Δt G of `scalar_substep!`. A function barrier: the start state `U⁰`

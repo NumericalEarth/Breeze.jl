@@ -532,6 +532,14 @@ end
     )
 end
 
+# Below the existing rain threshold nʳ is exactly zero. A trace of rain
+# mass can still make the reciprocal overflow in the inactive pullback.
+@inline function rain_evaporation_number_rate(nʳ, evaporation, qʳ, rain_active)
+    denominator = ifelse(rain_active, qʳ, one(qʳ))
+    numerator = ifelse(rain_active, nʳ * evaporation, zero(nʳ))
+    return numerator / denominator
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -1192,7 +1200,7 @@ end
 
     rain_number_source_total = autoconversion / rain_seed_drop_mass(p3) + melting_number +
                                rain_breakup + shedding_number + cloud_warm_rain_number + wet_growth_shedding_number
-    rain_evaporation_number = safe_divide(nʳ * rain_evaporation, qʳ, zero(FT))
+    rain_evaporation_number = rain_evaporation_number_rate(nʳ, rain_evaporation, qʳ, rain_active)
     rain_number_available = max(0, nʳ) + rain_number_source_total * sink_timescale
     rain_number_available_after_freezing =
         max(0, rain_number_available - rain_freezing_number * sink_timescale)

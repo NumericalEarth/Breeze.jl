@@ -920,6 +920,30 @@ end
                                                     moments.nⁱ_diagnostic, moments.prep)
 end
 
+# Ice and its coating share a projected area. Use the same bounded population as the
+# process rates, but its true mass for optics (the moment calculation has a mass floor).
+@inline function AM.radiative_cloud_properties(i, j, k, grid, p3::P3, ρ, μ, q, ice_radius)
+    @inbounds begin
+        qᶜˡ = μ.ρqᶜˡ[i, j, k] / ρ
+        qʷⁱ = active_liquid_on_ice(p3, μ.ρqʷⁱ[i, j, k] / ρ)
+        nⁱ = μ.ρnⁱ[i, j, k] / ρ
+        qᶠ = μ.ρqᶠ[i, j, k] / ρ
+        bᶠ = μ.ρbᶠ[i, j, k] / ρ
+    end
+
+    floors = p3.process_rates.floors
+    qⁱ = total_ice_mass(q.ice, qʷⁱ)
+    rime = consistent_rime_state(p3, q.ice, qᶠ, bᶠ)
+    Fˡ = liquid_fraction_on_ice(q.ice, qʷⁱ, floors)
+    moments = p3_ice_moments(p3, ρ, qⁱ, nⁱ, rime.Fᶠ, Fˡ, rime.ρᶠ)
+    m̄ = mean_total_ice_mass(q.ice, qʷⁱ, moments.nⁱ, floors)
+    table = p3.ice.bulk.effective_radius
+    bracket = ice_table_bracket(table, m̄, rime.Fᶠ, Fˡ, rime.ρᶠ, floors)
+    radius = evaluate_at(table, bracket)
+    radius = ifelse((qⁱ > 0) & (radius > 0), radius, ice_radius)
+    return (liquid = qᶜˡ, ice = qⁱ, ice_radius = radius)
+end
+
 @inline function p3_fall_speed_properties(p3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants)
     FT = typeof(ρ)
     ice = p3_core_ice_properties(p3, ρ, ℳ)

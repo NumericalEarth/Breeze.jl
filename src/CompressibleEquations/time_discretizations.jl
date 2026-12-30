@@ -356,7 +356,9 @@ Fields
   prescribed wall value across the acoustic substeps. Default ``α = 0.5``,
   matching FV3-LAM's outermost-blend-row weight (``\\approx 0.6``). Without
   this enforcement the perturbation halos reflect, biasing the discrete mass
-  balance under transient open-boundary inflow (issue #738). The relaxation is
+  balance under transient open-boundary inflow (issue #738). At these cells,
+  thermal divergence damping uses the acoustic change after subtracting the
+  prescribed relaxation and the substep's stage forcing. The relaxation is
   a no-op when no side carries an active open BC (periodic, walls, impenetrable
   defaults all skip it).
 

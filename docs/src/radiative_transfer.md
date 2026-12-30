@@ -368,8 +368,10 @@ from the model's prognostic moisture, and ozone, from `BackgroundAtmosphere.O₃
 well-mixed and read from the [`BackgroundAtmosphere`](@ref): CO₂, CH₄, N₂O, CFC₁₁ and
 CFC₁₂. Nitrogen and oxygen form the dry air, whose absorption the tables fold in. Gas amounts follow the "dry" column convention the ecCKD tables were derived with:
 the dry-air amount of a layer is its total mass over the dry molar mass, `ρ Δz / mᵈ`
-(`Δp / (g mᵈ)` for a hydrostatic layer), the water vapor `ρ qᵛ Δz / mᵛ` is counted on top of
-it, and the well-mixed gases are their mole fractions times the dry-air amount. The
+(`Δp / (g mᵈ)` for a hydrostatic layer). Water vapor and the well-mixed gases each contribute
+their mole fraction relative to dry air times that amount. For water vapor this fraction is
+`qᵛ / (1 - qᵗ) × mᵈ / mᵛ`. Total moisture `qᵗ` includes all condensate still in the air,
+including precipitation, regardless of which particles contribute to cloud optics. The
 molar masses `mᵈ` and `mᵛ` and the gravitational acceleration `g` are those of the
 `ThermodynamicConstants` passed to `RadiativeTransferModel`; the Stefan–Boltzmann constant
 of the gray Planck source (used by g-points without a Planck source table) is carried by
@@ -404,6 +406,28 @@ absorption only and neglects longwave cloud scattering (ecRad's
 `do_lw_cloud_scattering = false` setting, as RRTMGP's no-scattering longwave solver does).
 With
 `clouds = nothing` (the default) the sky is clear whatever the microphysics holds.
+
+### Which particles contribute to cloud optics?
+
+Both ecCKD and RRTMGP obtain cloud properties from the microphysics scheme through
+`Breeze.AtmosphereModels.radiative_cloud_properties`. One-moment schemes supply cloud
+liquid and cloud ice. Rain and snow have no direct optical effect in this approximation.
+The warm two-moment and DCMIP2016 Kessler schemes likewise supply only cloud liquid.
+
+P3 supplies cloud droplets and a single population of ice particles. Liquid coating the
+ice contributes to the particle mass once, together with the frozen mass. P3 diagnoses
+the effective radius from its tabulated mass and projected area using the particle number,
+rime properties and liquid fraction. RRTMGP receives this radius and the full particle
+water path, subject to its optical table bounds. The ecCKD tables use one fixed ice radius,
+so Breeze multiplies the particle water path by the ratio of the configured radius to the
+P3 radius. This preserves projected area per unit horizontal area. It approximates the
+spectral properties of the particles using those at the configured radius.
+
+`InstantaneousPrecipitation` removes condensate before the next radiation solve. By
+default, cloud optics see the liquid and ice removed in the last step. A prescribed
+`cloud_time_scale` (s) multiplies the most recent condensation rate instead of using
+the step duration. A value of zero disables this contribution. This optical condensate
+does not enter the gas amounts or change the model's water budget.
 
 ### Sign and units conventions
 

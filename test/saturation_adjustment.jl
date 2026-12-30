@@ -203,6 +203,14 @@ end
     @test microphysics isa SaturationAdjustment
     @test microphysics.equilibrium isa MixedPhaseEquilibrium{FT}
 
+    @testset "Adjustment leaves the accumulated moisture tendency untouched" begin
+        tendency = model.timestepper.Gⁿ.ρqᵉ
+        fill!(parent(tendency), -zero(FT))
+        Breeze.AtmosphereModels.compute_microphysical_tendencies!(model)
+        @test all(isequal(-zero(FT)), Array(interior(tendency)))
+        fill!(parent(tendency), zero(FT))
+    end
+
     @testset "equilibrated_surface" begin
         surface_above_freezing = Breeze.Microphysics.equilibrated_surface(equilibrium, FT(300))
         @test surface_above_freezing isa PlanarMixedPhaseSurface{FT}
