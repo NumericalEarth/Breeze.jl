@@ -201,8 +201,14 @@ does not stay uniform. Built after each stage's own loop, from its mean mass flu
 do, their fluxes are exactly ``q / (1 - q)`` times the dry-mass flux the stage applied, and a
 uniform mass fraction stays uniform to round-off. This is the default of
 [`MultirateInfinitesimalStep`](@ref); [`AcousticRungeKutta3`](@ref) builds them between stages
-unless `post_loop_scalar_tendencies = true`. Under
-a multirate infinitesimal step the whole post-loop tendency, advection included, is recombined
+unless `post_loop_scalar_tendencies = true`.
+
+With `post_loop_scalar_tendencies = false`, MIS updates diagnostics at the end of the step
+and builds the first stage's tendencies at the beginning of the next step. This lets
+microphysics use the new step size even when it changes. The tendency callbacks run
+once per stage, after that stage's tendencies are built.
+
+Under a multirate infinitesimal step the whole post-loop tendency, advection included, is recombined
 across stages with the tableau like any other slow tendency. Leaving the advective part at weight
 one from the current stage would keep the fluxes paired with continuity's, but it integrates
 advection with a first-order, anti-diffusive method that amplifies scalars at every Courant

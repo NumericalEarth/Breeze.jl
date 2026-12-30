@@ -35,7 +35,7 @@ and the thermodynamic slow tendency is the full tendency minus ``-∇·(θ (ρu)
 discretization (see `compute_linearized_thermodynamic_flux_divergence!`). With
 the `:WickerSkamarock3` coefficients the scheme reduces to `AcousticRungeKutta3`.
 """
-struct MultirateInfinitesimalStep{TB, SW, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF} <: AcousticTimeStepper
+struct MultirateInfinitesimalStep{TB, SW, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF, MS} <: AcousticTimeStepper
     relinearize_stages :: Bool # re-linearize the fast operator at every stage entry, as `AcousticRungeKutta3` does; first-order with a non-diagonal `β`
     fold_stage_increments :: Bool # whether the acoustic prognostics form their increments in the assembly of the next stage (see `stage_increment_source`)
     tableau :: TB # the `MultirateInfinitesimalStepTableau`
@@ -54,9 +54,7 @@ struct MultirateInfinitesimalStep{TB, SW, SL, U0, TG, TI, AS, R, UN, AC, FC, ST,
     transport_density_accumulators :: TA # with `AccumulatorStorage`, stages 2 to s: the parts known so far of the transport density tendency's stage combination; stage 2's shares storage with `U⁰.ρᵈ`. Empty otherwise
     residual :: RS # what the rounded stage states of the acoustic prognostics lack of the exact ones (see `stage_residual_storage`); `nothing` when no stage recombines increments
     transport_mass_fluxes :: MF # the correction of the scalars' recombined mass fluxes (see `ScalarMassFluxCorrection`); `nothing` when no stage corrects them
-    stage :: Base.RefValue{Int} # the stage being integrated
-    next_stage :: Base.RefValue{Int} # the stage the next tendency evaluation feeds (sizes the adaptive-implicit split, see `adaptive_advection_timestep`)
-    current_Δt :: Base.RefValue{Float64} # the current outer step
+    stage :: Base.RefValue{MS} # the MultirateStage whose tendencies are being built or applied
 end
 
 """
@@ -96,7 +94,9 @@ or has no zero on its diagonal (see `PostLoopScalarTendencies` and `ScalarMassFl
 The loop's pressure takes the moisture tendencies the stage before built in place of the stage's
 own, which are not built yet (see `PredictedStageForcing`). `post_loop_scalar_tendencies = false`
 builds the scalar tendencies between stages, with the preceding loop's transport velocity, which
-does not keep a uniform mass fraction uniform, and needs less storage. Both are described in the
+does not keep a uniform mass fraction uniform, and needs less storage. In this mode the first
+tendency build, including its `TendencyCallsite` callbacks, runs at the start of the step once
+its `Δt` is known. Both modes are described in the
 [Compressible dynamics](@ref Compressible-section) section of the documentation.
 
 `moisture_forcing_names` names the moisture and condensate densities, whose tendencies the loop's
@@ -151,6 +151,8 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
 
     weights = slow_stage_weights(tableau)
     storage = stage_storage_from_weights(weights)
+    # Match the clock's time precision, which may differ from the grid's field precision.
+    stage = multirate_stage(tableau, weights, 1, OceananigansTimeSteppers.Clock(grid).last_Δt)
     fold = fold_stage_increments[]
     folded_names = fold ? (keys(dynamics_prognostic_fields(dynamics))..., :ρu, :ρv, :ρw) : ()
     Uⁿ = outer_step_state_storage(storage, prognostic_fields, U⁰)
@@ -173,7 +175,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     return MultirateInfinitesimalStep(relinearize_stages, fold, tableau, weights, storage, U⁰, Gⁿ, implicit_solver, substepper,
                                       rounding, Uⁿ, accumulators, fast_tendency, scalar_tendencies, step_start,
                                       transport_density_accumulator_storage(storage, grid, U⁰, fold, s), residual, transport_mass_fluxes,
-                                      Ref(1), Ref(1), Ref(NaN))
+                                      Ref(stage))
 end
 
 #####
@@ -365,7 +367,7 @@ function CompressibleEquations.start_state_residual(ts::MultirateInfinitesimalSt
 end
 
 CompressibleEquations.recovered_state_residual(ts::MultirateInfinitesimalStep) =
-    ts.stage[] == number_of_stages(ts.tableau) ? nothing : ts.residual
+    ts.stage[].index == number_of_stages(ts.tableau) ? nothing : ts.residual
 
 # Scratch for the fast parts of the tendencies (see the `fast_tendency` field).
 #
@@ -441,50 +443,57 @@ multirate_scalar_tendency_timing(::TwoRegisterStorage, post_loop_scalar_tendenci
 refresh_stage_linearization!(ts::MultirateInfinitesimalStep, substepper, model) =
     ts.relinearize_stages ? prepare_acoustic_cache!(substepper, model) : nothing
 
-@inline outer_time_step(ts::MultirateInfinitesimalStep, clock) =
-    ifelse(isfinite(ts.current_Δt[]), ts.current_Δt[], clock.last_Δt)
-
-# The fast interval dᵢ Δt of the stage that the tendencies about to be built will drive. Tendencies
-# built at the end of a step feed stage 1 of the next, whose Δt is not yet known; the current one is used.
-@inline function Oceananigans.Advection.adaptive_advection_timestep(ts::MultirateInfinitesimalStep, clock)
-    Δt = outer_time_step(ts, clock)
-    return ts.tableau.d[ts.next_stage[]] * Δt
+# The stage whose tendencies are being built, then applied. Advance it before update_state!
+# so advection and microphysics use the same stage as the acoustic loop that follows.
+struct MultirateStage{T, R}
+    index :: Int
+    outer_Δt :: T
+    fast_Δt :: T
+    slow_Δt :: T
+    elapsed :: T
+    rule :: R
 end
 
-# Whether a stage starts from, or is forced with, the increments of earlier stages.
-recombines_stage_increments(tableau) = any(!iszero, tableau.α) || any(!iszero, tableau.γ)
+# For a single slow tendency, the blend is at ψᵢ cᵢ₋₁ Δt and the rate state at cᵢ₋₁ Δt.
+# The remaining forcing interval (cᵢ - cᵢ₋₁) Δt can be negative, e.g. in stage 2 of MIS6.
+function multirate_stage(tableau, weights, i, Δt)
+    ψ = weights[i]
+    elapsed = i == 1 ? zero(Δt) : (1 - ψ) * tableau.c[i-1] * Δt
+    duration = tableau.d[i] * Δt
+    return MultirateStage(i, Δt, duration, duration, elapsed, (; current_weight = ψ))
+end
 
-# When a stage recombines slow tendencies, budget each sink from the state where it was
-# evaluated over the longest forward-Euler interval in the SSP decomposition. With C = 0
+# Recombined tendencies use the forward-Euler budget at the rate state. With C = 0
 # the full step is a fallback without a positivity guarantee.
-@inline function forward_euler_time_step(ts::MultirateInfinitesimalStep, clock)
-    Δt = outer_time_step(ts, clock)
-    C = ts.tableau.strong_stability_coefficient
+function forward_euler_time_step(tableau, Δt)
+    C = tableau.strong_stability_coefficient
     return ifelse(C > 0, Δt / C, Δt)
 end
 
-# A single slow tendency acts over dᵢ Δt = βᵢᵢ Δt from the blended state above.
-@inline function AtmosphereModels.stage_time_step(ts::MultirateInfinitesimalStep, clock)
-    isnothing(ts.slow_stage_weights) && return forward_euler_time_step(ts, clock)
-    return ts.tableau.d[ts.next_stage[]] * outer_time_step(ts, clock)
+function multirate_stage(tableau, ::Nothing, i, Δt)
+    budget = forward_euler_time_step(tableau, Δt)
+    return MultirateStage(i, Δt, tableau.d[i] * Δt, budget, zero(Δt), false)
 end
+
+function set_multirate_stage!(ts, i, Δt)
+    outer_Δt = convert(typeof(ts.stage[].outer_Δt), Δt)
+    ts.stage[] = multirate_stage(ts.tableau, ts.slow_stage_weights, i, outer_Δt)
+    return nothing
+end
+
+@inline Oceananigans.Advection.adaptive_advection_timestep(ts::MultirateInfinitesimalStep, clock) = ts.stage[].fast_Δt
+@inline AtmosphereModels.stage_time_step(ts::MultirateInfinitesimalStep, clock) = ts.stage[].slow_Δt
+@inline AtmosphereModels.stage_elapsed_time(ts::MultirateInfinitesimalStep, clock) = ts.stage[].elapsed
+@inline AtmosphereModels.stage_start_rule(ts::MultirateInfinitesimalStep, clock) = ts.stage[].rule
 
 @inline AtmosphereModels.initial_state_fields(ts::MultirateInfinitesimalStep, model) =
-    isnothing(ts.slow_stage_weights) ? nothing : ts.Uⁿ
+    slow_stage_initial_fields(ts.slow_stage_weights, ts.Uⁿ)
 
-@inline function AtmosphereModels.stage_start_rule(ts::MultirateInfinitesimalStep, clock)
-    isnothing(ts.slow_stage_weights) && return false
-    return (; current_weight = ts.slow_stage_weights[ts.next_stage[]])
-end
+@inline slow_stage_initial_fields(weights, Uⁿ) = Uⁿ
+@inline slow_stage_initial_fields(::Nothing, Uⁿ) = nothing
 
-# The rate state is at cᵢ₋₁ Δt and the blend at ψᵢ cᵢ₋₁ Δt. The remaining forcing
-# interval (cᵢ - cᵢ₋₁) Δt can be negative, e.g. in stage 2 of ConvexLinearMIS6.
-@inline function AtmosphereModels.stage_elapsed_time(ts::MultirateInfinitesimalStep, clock)
-    Δt = outer_time_step(ts, clock)
-    i = ts.next_stage[]
-    (isnothing(ts.slow_stage_weights) || i == 1) && return zero(Δt)
-    return (1 - ts.slow_stage_weights[i]) * ts.tableau.c[i-1] * Δt
-end
+# Whether a stage starts from, or is forced with, the increments of earlier stages.
+recombines_stage_increments(tableau) = any(!iszero, tableau.α) || any(!iszero, tableau.γ)
 
 # Stages that recombine earlier increments need the acoustic substeps to return the state they
 # were given without a skew between momentum and pressure (see `SymmetricSubsteps`). The others
@@ -876,7 +885,7 @@ Base.@propagate_inbounds Base.getindex(s::WeightedSum, i::Int, j::Int, k::Int) =
 
 # Whether the current stage starts from Uⁿ itself.
 function starts_from_step_start(ts::MultirateInfinitesimalStep)
-    i = ts.stage[]
+    i = ts.stage[].index
     i == 1 && return true
     return ts.storage isa TwoRegisterStorage && iszero(ts.tableau.α[i, i - 1])
 end
@@ -889,7 +898,7 @@ end
 # Stage 2 starts from Uⁿ + α₂₁ ΔY₁, with the raw ΔY₁ in the storage of stage 3's offset, and stage
 # i ≥ 3 from Uⁿ + Zᵢ.
 @inline function stage_offset(::AccumulatorStorage, ts, model, name)
-    i = ts.stage[]
+    i = ts.stage[].index
     FT = eltype(ts.tableau.d)
     weight = i == 2 ? ts.tableau.α[2, 1] : one(FT)
     return (; offset = ts.accumulators[max(i - 2, 1)].offset[name], weight, state_weight = zero(FT))
@@ -897,7 +906,7 @@ end
 
 # Stage i starts from Uⁿ + αᵢ,ᵢ₋₁ ΔYᵢ₋₁, with ΔYᵢ₋₁ read from the prognostic field.
 @inline function stage_offset(::TwoRegisterStorage, ts, model, name)
-    i = ts.stage[]
+    i = ts.stage[].index
     weight = ts.tableau.α[i, i - 1]
     offset = StateIncrement(prognostic_fields(model)[name], ts.Uⁿ[name], nothing)
     return (; offset, weight, state_weight = weight)
@@ -942,7 +951,7 @@ end
 static_number_of_stages(ts::MultirateInfinitesimalStep) = Val(length(ts.accumulators) + 2)
 
 # Call `f(Val(i), args...)` with the current stage i of a time stepper with `AccumulatorStorage`.
-@inline with_current_stage(f, ts, args...) = with_index(f, ts.stage[], static_number_of_stages(ts), args...)
+@inline with_current_stage(f, ts, args...) = with_index(f, ts.stage[].index, static_number_of_stages(ts), args...)
 
 # Assemble the start state and slow forcing of the current stage. On entry `Gⁿ` holds the full
 # tendency at Yᵢ₋₁. With `PostLoopScalarTendencies` the scalars are assembled after the loop instead.
@@ -976,7 +985,7 @@ assemble_transport_density_tendency!(ts::MultirateInfinitesimalStep, model, Δt)
 
 # With a diagonal `β`: βᵢᵢ Gᵗᵢ / dᵢ plus the increment part of the dry density's own forcing.
 function assemble_transport_density_tendency!(::TwoRegisterStorage, ts, model, Δt)
-    i = ts.stage[]
+    i = ts.stage[].index
     (; β, d) = ts.tableau
     grid = model.grid
     terms, weights = transport_density_increment_forcing(ts, model, Δt)
@@ -990,7 +999,7 @@ end
 # The increment of the dry density as the transport density tendency has always taken it, without
 # the rounding error of the recovery.
 function transport_density_increment_forcing(ts, model, Δt)
-    i = ts.stage[]
+    i = ts.stage[].index
     i == 1 && return (), ()
     (; γ, d) = ts.tableau
     ΔY = StateIncrement(model.dynamics.dry_density, ts.Uⁿ.ρᵈ, nothing)
@@ -1052,7 +1061,7 @@ end
 # `nothing` in stage 1, whose correction has no mass flux.
 stage_correction_mass_fluxes(::Nothing, ts, model) = nothing
 stage_correction_mass_fluxes(correction, ts, model) =
-    ts.stage[] == 1 ? nothing : correction_mass_fluxes(correction, ts, model)
+    ts.stage[].index == 1 ? nothing : correction_mass_fluxes(correction, ts, model)
 
 @inline correction_dry_density_tendency(i, j, k, grid, ::Nothing, ρᵈ, ρ) = zero(grid)
 
@@ -1116,7 +1125,7 @@ end
 # The acoustic prognostics keep the rounding errors of their intermediate stage states instead
 # (`residual`), so the loop rounds to nearest in every stage but the last.
 acoustic_loop_rounding(ts::MultirateInfinitesimalStep, rounding) =
-    ts.stage[] == number_of_stages(ts.tableau) ? ts.rounding : RoundToNearest()
+    ts.stage[].index == number_of_stages(ts.tableau) ? ts.rounding : RoundToNearest()
 
 pre_loop_assembly_names(::PreLoopScalarTendencies, model) = keys(prognostic_fields(model))
 pre_loop_assembly_names(::PostLoopScalarTendencies, model) = acoustic_prognostic_names(model)
@@ -1247,7 +1256,7 @@ Base.@propagate_inbounds Base.getindex(G::PredictedStageForcing, i::Int, j::Int,
 # The increments of the scalars are stored before the next stage starts (`store_stage_increment!`), so
 # the accumulated forcing of stage i ≥ 3 is complete but for its own tendency when its loop starts.
 @inline function predicted_stage_forcing(::AccumulatorStorage, ts, model, name)
-    i = ts.stage[]
+    i = ts.stage[].index
     (; β, γ, d) = ts.tableau
     FT = eltype(model.grid)
     S = previous_scalar_tendency(ts, name)
@@ -1256,7 +1265,7 @@ Base.@propagate_inbounds Base.getindex(G::PredictedStageForcing, i::Int, j::Int,
     i == 1 && return PredictedStageForcing(S, w, nothing, one(FT), nothing, one(FT))
 
     if i == 2
-        Δt = convert(FT, ts.current_Δt[])
+        Δt = convert(FT, ts.stage[].outer_Δt)
         return PredictedStageForcing(S, w, ts.accumulators[1].forcing[name], convert(FT, β[2, 1] / d[2]),
                                      ts.accumulators[1].offset[name], convert(FT, γ[2, 1] / (d[2] * Δt)))
     end
@@ -1271,7 +1280,7 @@ end
 @inline function predicted_stage_forcing(::TwoRegisterStorage, ts, model, name)
     FT = eltype(model.grid)
     S = previous_scalar_tendency(ts, name)
-    Δt = convert(FT, ts.current_Δt[])
+    Δt = convert(FT, ts.stage[].outer_Δt)
     terms, weights = increment_forcing(stage_increment_source(model, name), ts, model, Δt, name)
     all(is_known_zero, weights) && return S
     return PredictedStageForcing(S, one(FT), WeightedSum(terms, weights), one(FT), nothing, one(FT))
@@ -1339,7 +1348,7 @@ start_scalar_mass_flux_sums!(::Nothing, ts, model) = nothing
 
 # After stage 2's build: Aₖ = Ξₖ₁ F₁ + Ξₖ₂ F₂ for the stages k ≥ 3.
 function start_scalar_mass_flux_sums!(correction, ts, model)
-    ts.stage[] == 2 || return nothing
+    ts.stage[].index == 2 || return nothing
     grid = model.grid
     FT = eltype(grid)
     (; weights, mass_fluxes) = correction
@@ -1372,7 +1381,7 @@ end
 
 # The mass flux Rᵢ of stage i's correction, i ≥ 2, as the post-loop build reads it.
 function correction_mass_fluxes(correction, ts, model)
-    i = ts.stage[]
+    i = ts.stage[].index
     i == 2 || return correction.mass_fluxes[i - 2]
     FT = eltype(model.grid)
     (; weights, mass_fluxes) = correction
@@ -1638,7 +1647,7 @@ is_known_zero(w) = iszero(w)
 # The increment ΔYᵢ₋₁ that forces field `name` in the current stage and its weight wᵢ,ᵢ₋₁, as a
 # tuple of terms and a tuple of weights.
 @inline function increment_forcing(source, ts, model, Δt, name)
-    i = ts.stage[]
+    i = ts.stage[].index
     i == 1 && return (), ()
     return (prognostic_increment(source, ts, model, name),), (forcing_weight(ts.tableau, Δt, i, i - 1),)
 end
@@ -1779,13 +1788,22 @@ end
 ##### Time stepping
 #####
 
+# Pre-loop microphysics needs the actual step size for its relaxation and sink budgets.
+# The preceding step refreshes the state but leaves this tendency build to the next step.
+defer_first_stage_tendencies(ts::MultirateInfinitesimalStep) = ts.scalar_tendencies isa PreLoopScalarTendencies
+
+prepare_first_time_step!(model::MultirateAcousticModel, Δt) = prepare_multirate_step!(model, Δt, [])
+
+function prepare_multirate_step!(model, Δt, callbacks)
+    set_multirate_stage!(model.timestepper, 1, Δt)
+    return maybe_prepare_first_time_step!(model, Δt, callbacks)
+end
+
 function OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt; callbacks=[])
 
-    ts = model.timestepper
-    ts.current_Δt[] = Δt
-    ts.next_stage[] = 1
-    maybe_prepare_first_time_step!(model, Δt, callbacks)
+    prepare_multirate_step!(model, Δt, callbacks)
 
+    ts = model.timestepper
     (; c, d) = ts.tableau
     s = length(d)
     tⁿ⁺¹ = model.clock.time + Δt
@@ -1795,11 +1813,10 @@ function OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt;
     freeze_linearization_state!(ts.substepper, model)
 
     for i in 1:s
-        ts.stage[] = i
         acoustic_rk3_substep!(model, Δt, d[i], stage_rounding(ts, i), callbacks)
 
         if i < s
-            ts.next_stage[] = i + 1
+            set_multirate_stage!(ts, i + 1, Δt)
             Δc = i == 1 ? c[1] : c[i] - c[i-1]
             tick_stage!(model.clock, Δc * Δt)
             update_state!(model, callbacks; compute_tendencies = true)
@@ -1810,7 +1827,7 @@ function OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt;
         end
     end
 
-    ts.next_stage[] = 1
+    set_multirate_stage!(ts, 1, Δt)
     complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
 
     return nothing

@@ -320,6 +320,7 @@ the same field.
 
 Also seed the substepper's time-averaged transport velocity before the first tendencies are
 built, then freeze the copy that the first stage's implicit remainder splits.
+On subsequent steps, build any tendencies deferred until the new `Δt` was known.
 """
 function OceananigansTimeSteppers.maybe_prepare_first_time_step!(model::CompressibleAcousticModel, Δt, callbacks)
     clock = model.clock
@@ -335,7 +336,23 @@ function OceananigansTimeSteppers.maybe_prepare_first_time_step!(model::Compress
         seed_time_averaged_velocities!(model.timestepper.substepper, model)
         update_state!(model, callbacks)
         cache_transport_velocity!(model)
+    else
+        prepare_deferred_tendencies!(model, callbacks)
     end
+    return nothing
+end
+
+defer_first_stage_tendencies(::AcousticTimeStepper) = false
+
+# The preceding step already updated diagnostics, radiation and forcings. Only the
+# advection split and tendencies depend on the new Δt. Tendency callbacks run here once.
+function prepare_deferred_tendencies!(model, callbacks)
+    defer_first_stage_tendencies(model.timestepper) || return nothing
+    @apply_regionally tracer_density_to_specific!(model)
+    @apply_regionally Oceananigans.Advection.update_advection!(model.advection, model)
+    AtmosphereModels.compute_tendencies!(model, callbacks)
+    @apply_regionally tracer_specific_to_density!(model)
+    cache_transport_velocity!(model)
     return nothing
 end
 
@@ -391,7 +408,7 @@ function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, �
 end
 
 # Finish an outer step of an `AcousticTimeStepper` after its last stage: land the clock on
-# `tⁿ⁺¹`, step the closure prognostics, rebuild the tendencies stage 1 of the next step uses,
+# `tⁿ⁺¹`, step the closure prognostics, rebuild any tendencies needed before the next step,
 # apply the once-per-step microphysics update, and advect particles.
 function complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
     corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
@@ -407,7 +424,8 @@ function complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
     # whatever a tendency callback adds to Gⁿ here is overwritten before stage 1 of the next step.
     # Forwarding the callbacks through microphysics_model_update! would fix this and let the pass
     # always be skipped.
-    skip_tendencies = skip_pre_microphysics_tendencies(model.microphysics, Δt, callbacks)
+    deferred = defer_first_stage_tendencies(model.timestepper)
+    skip_tendencies = deferred || skip_pre_microphysics_tendencies(model.microphysics, Δt, callbacks)
     AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; compute_tendencies = !skip_tendencies)
 
     # Apply the operator-split microphysics update exactly once per step, on the post-RK
@@ -419,7 +437,7 @@ function complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
     # tendency is the divergence of the mass flux the moisture tendencies were built with, total
     # density included. These tendencies are consumed by stage 1 of the next step, after
     # `freeze_linearization_state!` has reseeded the live field.
-    cache_transport_velocity!(model)
+    deferred || cache_transport_velocity!(model)
 
     # Advect particles once per step, over the full Δt, with the velocity of the state
     # just refreshed to tⁿ⁺¹: Xⁿ⁺¹ = Xⁿ + Δt u(Xⁿ, tⁿ⁺¹) — consistent, but first order,

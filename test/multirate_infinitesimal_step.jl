@@ -17,7 +17,8 @@ using Breeze.CompressibleEquations: freeze_linearization_state!, compute_pressur
                                     pressure_change, moisture_content_arguments,
                                     horizontal_substep_form, ForwardBackwardSubsteps, SymmetricSubsteps
 using Breeze.TimeSteppers: MultirateInfinitesimalStepTableau, multirate_infinitesimal_step_tableau, number_of_stages,
-                           store_step_start_state!, forward_euler_time_step, stage_storage, structured_stage_storage,
+                           store_step_start_state!, forward_euler_time_step, set_multirate_stage!,
+                           stage_storage, structured_stage_storage,
                            TwoRegisterStorage, AccumulatorStorage
 using Oceananigans
 using Oceananigans: prognostic_fields
@@ -405,7 +406,7 @@ end
     Δt = 2
     time_step!(model, Δt)
     C = model.timestepper.tableau.strong_stability_coefficient
-    @test forward_euler_time_step(model.timestepper, model.clock) ≈ (C > 0 ? Δt / C : Δt)
+    @test forward_euler_time_step(model.timestepper.tableau, Δt) ≈ (C > 0 ? Δt / C : Δt)
 end
 
 @testset "MIS microphysics follows the slow stage [$coefficients]" for coefficients in all_mis_coefficient_sets
@@ -413,10 +414,9 @@ end
     ts = model.timestepper
     (; α, β, γ, c) = ts.tableau
     Δt = 10
-    ts.current_Δt[] = Δt
     fill!(model.moisture_density, 3)
     for i in eachindex(c)
-        ts.next_stage[] = i
+        set_multirate_stage!(ts, i, Δt)
         # When the first tendencies are built, Uⁿ can still hold the previous step.
         fill!(ts.Uⁿ.ρqᵛ, i == 1 ? NaN : 2)
         stage = StageStart(model, fields -> (; fields.ρqᵛ))
@@ -429,7 +429,7 @@ end
             @test stage.Δt - stage.elapsed ≈ (c[i] - previous) * Δt
         else
             @test start == 3
-            @test stage.Δt == forward_euler_time_step(ts, model.clock)
+            @test stage.Δt == forward_euler_time_step(ts.tableau, Δt)
             @test iszero(stage.elapsed)
         end
     end
