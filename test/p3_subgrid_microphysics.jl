@@ -284,8 +284,12 @@ end
         @test placement.χ == d.χ && placement.λ == d.λ && placement.subsaturated_share == d.subsaturated_share
 
         q₀ = FT(c̃) * (1 - FT(w))
-        solution = PPP.end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, d.ξˡ, q₀, FT(w), p3, ρ, transport, nᶜˡ)
+        # Bisected to round-off; the default count is within 1 % of it
+        solution = PPP.end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, d.ξˡ, q₀, FT(w), p3, ρ, transport, nᶜˡ, 64)
         q⁺ = solution.cloud_liquid
+        default = PPP.end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, d.ξˡ, q₀, FT(w), p3, ρ, transport, nᶜˡ)
+        @test default.cloud_liquid ≈ q⁺ rtol = 1e-2 atol = 1e-9
+        @test abs(default.cloud_liquid - q₀ - FT(w) * default.equilibrium) ≤ 4 * eps(FT) * max(q₀, q⁺, FT(w) * q★(q₀))
         @test q₀ ≤ q⁺ ≤ q₀ + FT(w) * q★(q₀)
         # A clear stage start (q₀ = 0) can end without cloud or with this one, of 8 × 10⁻⁵ or 9 × 10⁻⁵ kg/kg: q★ jumps at
         # P3's smallest cloud mass. The solve comes from above and must find the cloud

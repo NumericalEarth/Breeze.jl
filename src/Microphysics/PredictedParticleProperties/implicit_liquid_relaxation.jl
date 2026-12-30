@@ -155,65 +155,38 @@ end
     return (; moments, d.saturated_density)
 end
 
-# Iterations of the bracketed solve for the cloud the stage ends with (`end_of_stage_cloud_equilibrium`)
-const end_of_stage_cloud_iterations = 64
+# Bisections of the solve for the cloud the stage ends with (`end_of_stage_cloud_equilibrium`)
+const end_of_stage_cloud_bisections = 10
 
-# Solve q = q₀ + w q★(q) with a safeguarded Illinois method (Dowell and Jarratt, 1971).
-# Interpolate q★ across the final bracket to preserve the balance even at the droplet cutoff.
+# Solve q = q₀ + w q★(q) for the cloud liquid q that the stage ends with, q★(q) the equilibrium condensate of the
+# distribution at that cloud: a fixed number of bisections of [q₀, q₀ + w q★(q₀)], then a linear interpolation.
 @inline function end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, transport, nᶜˡ,
-                                                iterations = end_of_stage_cloud_iterations)
-    # The bracket [lower, upper], q★ at its ends, the residuals r = q - q₀ - w q★(q) there, and the residuals
-    # that choose the regula falsi point (`rˡ`, `rᵘ` with the Illinois correction)
+                                                bisections = end_of_stage_cloud_bisections)
     invariants = placement_invariants(d)
-    equilibrium_at(q) = placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
+    equilibrium_condensate(q) =
+        placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
+
     lower = q₀
-    q★ˡ = equilibrium_at(lower)
+    q★ˡ = equilibrium_condensate(lower)
     upper = q₀ + w * q★ˡ
-    q★ᵘ = equilibrium_at(upper)
-    residualˡ = -w * q★ˡ
-    residualᵘ = w * (q★ˡ - q★ᵘ)
-    rˡ = residualˡ
-    rᵘ = residualᵘ
-    kept = 0
-    halved = true
-    for _ in 1:iterations
-        # The bracket is a point or two neighboring numbers: no iterate changes it any more
-        nextfloat(lower) < upper || break
-        width = upper - lower
-        bracketed = rᵘ > rˡ
-        falsi = (lower * rᵘ - upper * rˡ) / ifelse(bracketed, rᵘ - rˡ, one(rᵘ))
-        falsi = min(max(ifelse(bracketed, falsi, upper), lower), upper)
-        # The midpoint is geometric where the bracket spans more than a factor of four, so that a root many orders
-        # of magnitude below the bracket's width is reached in a few halvings of its logarithm
-        positive_lower = max(lower, eps(upper) * upper)
-        spread = (positive_lower > 0) & (upper > 4 * positive_lower)
-        midpoint = ifelse(spread, sqrt(max(0, positive_lower * upper)), (lower + upper) / 2)
-        q = ifelse(halved & !spread, falsi, midpoint)
-        q★ = equilibrium_at(q)
-        r = q - q₀ - w * q★
-        below = r < 0
-        # Illinois: the end that is kept a second time in a row has its residual halved
-        rᵘ = ifelse(below & (kept == 1), rᵘ / 2, rᵘ)
-        rˡ = ifelse(!below & (kept == -1), rˡ / 2, rˡ)
-        # A root hit exactly closes the bracket on it
-        lower = ifelse(below | (r == 0), q, lower)
-        q★ˡ = ifelse(below | (r == 0), q★, q★ˡ)
-        residualˡ = ifelse(below | (r == 0), r, residualˡ)
-        rˡ = ifelse(below | (r == 0), r, rˡ)
-        upper = ifelse(below, upper, q)
-        q★ᵘ = ifelse(below, q★ᵘ, q★)
-        residualᵘ = ifelse(below, residualᵘ, r)
-        rᵘ = ifelse(below, rᵘ, r)
-        kept = ifelse(below, 1, -1)
-        halved = 2 * (upper - lower) <= width
+    # An empty bracket, most cells without cloud, needs neither a second evaluation nor a bisection
+    q★ᵘ = upper === lower ? q★ˡ : equilibrium_condensate(upper)
+
+    for _ in 1:ifelse(lower < upper, bisections, 0)
+        # The midpoint of the logarithm where the bracket spans more than a factor of four: small clouds are resolved too
+        wide = upper > max(0, 4 * lower)
+        geometric = sqrt(max(0, max(lower, eps(upper) * upper) * upper))
+        q = ifelse(wide, geometric, (lower + upper) / 2)
+        q★ = equilibrium_condensate(q)
+        below = q < q₀ + w * q★
+        lower, q★ˡ = ifelse(below, q, lower), ifelse(below, q★, q★ˡ)
+        upper, q★ᵘ = ifelse(below, upper, q), ifelse(below, q★ᵘ, q★)
     end
-    # The root of the residual interpolated linearly across the bracket, and q★ interpolated alike: then
-    # q = q₀ + w q★ holds to round-off. Where q★ is smooth, the interpolated q★ is q★(q) to within the bracket;
-    # where q★ jumps inside the bracket (where the cloud reaches P3's smallest mass or none), the cloud the stage
-    # ends with sits on the jump and the equilibrium condensate lies between its sides.
-    bracketed = residualᵘ > residualˡ
-    θ = min(max(-residualˡ / ifelse(bracketed, residualᵘ - residualˡ, one(residualᵘ)), zero(w)), one(w))
-    θ = ifelse(bracketed, θ, one(w))
+
+    # The same interpolation of q and q★, so that q = q₀ + w q★ holds to round-off
+    residualˡ = lower - q₀ - w * q★ˡ
+    residualᵘ = upper - q₀ - w * q★ᵘ
+    θ = clamp(safe_ratio(-residualˡ, residualᵘ - residualˡ, one(w)), zero(w), one(w))
     cloud_liquid = lower + θ * (upper - lower)
     equilibrium = q★ˡ + θ * (q★ᵘ - q★ˡ)
     return (; cloud_liquid, equilibrium, bracket = upper - lower)
