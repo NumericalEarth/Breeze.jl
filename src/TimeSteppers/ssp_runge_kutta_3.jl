@@ -169,7 +169,9 @@ function launch_ssp_rk3_substep!(model, kernel_Δt, α, save_initial)
     return nothing
 end
 
-function implicit_stage_solves!(model, Δt)
+function implicit_stage_solves!(model, Δt_stage)
+    # The step enters every coefficient of the column sweeps and the closure's hooks: in the float type of the grid.
+    Δt = kernel_time_step(model.grid.architecture, model.grid, Δt_stage)
     solve!(names) = @apply_regionally solve_stage_fields!(model, names, Δt)
     solved(name) = !skip_vertical_diffusion(model, name)
     sediment!() = @apply_regionally sediment_stage_fields!(model, Δt)

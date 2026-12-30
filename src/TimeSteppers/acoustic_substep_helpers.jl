@@ -455,6 +455,9 @@ acoustic_stage_implicit_solves!(model, Δt_stage) =
 acoustic_stage_implicit_solves!(model, ::Nothing, Δt_stage) = nothing
 
 function acoustic_stage_implicit_solves!(model, implicit_solver, Δt_stage)
+    # The step enters every coefficient of the column sweeps and the closure's hooks: in the float type of the grid.
+    grid = model.grid
+    Δt = kernel_time_step(architecture(grid), grid, Δt_stage)
     acoustic = acoustic_prognostic_names(model)
     momentum = keys(model.momentum)
     θ = thermodynamic_density_name(model.formulation)
@@ -462,17 +465,17 @@ function acoustic_stage_implicit_solves!(model, implicit_solver, Δt_stage)
     function solve!(names)
         dynamical = filter(name -> name ∈ momentum || name === θ, names)
         scalars = filter(name -> name ∉ acoustic, names)
-        isempty(dynamical) || @apply_regionally dynamical_implicit_steps!(model, implicit_solver, dynamical, Δt_stage)
-        isempty(scalars) || @apply_regionally stage_scalar_implicit_steps!(model, implicit_solver, scalars, Δt_stage)
+        isempty(dynamical) || @apply_regionally dynamical_implicit_steps!(model, implicit_solver, dynamical, Δt)
+        isempty(scalars) || @apply_regionally stage_scalar_implicit_steps!(model, implicit_solver, scalars, Δt)
         return nothing
     end
-    sediment!() = @apply_regionally scalar_implicit_sedimentation_step!(model, Δt_stage)
-    implicit_solves_with_closure_hooks!(solve!, solved, sediment!, model, Δt_stage)
+    sediment!() = @apply_regionally scalar_implicit_sedimentation_step!(model, Δt)
+    implicit_solves_with_closure_hooks!(solve!, solved, sediment!, model, Δt)
     return nothing
 end
 
 # The solves of the momentum components and of the thermodynamic variable among `names`
-function dynamical_implicit_steps!(model, implicit_solver, names, Δt_stage)
+function dynamical_implicit_steps!(model, implicit_solver, names, Δt)
     # Momentum and the thermodynamic variable are continuity-density-weighted (ρu = ρᵈ u, ρθ = ρᵈ θ).
     # Frozen stage-entry (w, ρᵈ), so the explicit and implicit halves partition one transport.
     w, ρᵈ = advecting_state(model)
@@ -481,10 +484,6 @@ function dynamical_implicit_steps!(model, implicit_solver, names, Δt_stage)
     # reconstructs u and θ from the prognostic the acoustic loop has just advanced, and unlike the
     # advective split it has no explicit fraction to pair with the frozen state.
     diffusion_density = continuity_density(model.dynamics)
-
-    # The step enters every coefficient of the column sweeps: in the float type of the grid.
-    grid = model.grid
-    Δt = kernel_time_step(architecture(grid), grid, Δt_stage)
 
     prognostic = prognostic_fields(model)
     momentum_scheme = implicit_step_scheme(model.advection.momentum, diffusion_density)
@@ -513,13 +512,11 @@ end
 # compressed by the acoustic loop since (see `scalar_implicit_density`). The vertical velocity is
 # frozen for the same reason (`cache_transport_velocity!`): the acoustic loop has already overwritten
 # the live time-averaged field with this stage's average, while `Gⁿ` was scaled by the previous one.
-function stage_scalar_implicit_steps!(model, implicit_solver, names, Δt_stage)
-    grid = model.grid
-    kernel_Δt = kernel_time_step(grid.architecture, grid, Δt_stage)
+function stage_scalar_implicit_steps!(model, implicit_solver, names, Δt)
     velocities = tendency_transport_velocities(model)
     requests = map(name -> scalar_implicit_request(model, name, velocities), names)
     scalar_implicit_steps!(requests, model.timestepper.substepper, implicit_solver, model.closure, model.closure_fields,
-                           model.clock, fields(model), kernel_Δt, scalar_implicit_density(model))
+                           model.clock, fields(model), Δt, scalar_implicit_density(model))
     return nothing
 end
 
