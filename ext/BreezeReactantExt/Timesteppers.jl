@@ -2,7 +2,7 @@ using Oceananigans: ReactantState, initialize!
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.TimeSteppers: Clock
 using Oceananigans.Utils: IterationInterval
-using Reactant: TracedRNumber, unwrapped_eltype, @trace
+using Reactant: ConcreteRNumber, RNumber, TracedRNumber, unwrapped_eltype, @trace
 using Oceananigans.TimeSteppers: TimeSteppers as OceananigansTimeSteppers, reconcile_state!,
                                  maybe_prepare_first_time_step!, next_time, tick_stage!,
                                  compute_flux_bc_tendencies!, step_lagrangian_particles!
@@ -12,8 +12,11 @@ using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, compute
                                compute_closure_tendencies!, microphysics_model_update!,
                                update_state_between_radiation_solves!
 using Breeze.Microphysics: Microphysics, DCMIP2016KesslerMicrophysics
-using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, AcousticRungeKutta3, CompressibleAcousticModel,
-                           store_initial_state!, ssp_rk3_substep!, acoustic_rk3_substep!,
+using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, AcousticRungeKutta3, MultirateInfinitesimalStep,
+                           MultirateInfinitesimalStepTableau, MultirateStage, TwoRegisterStorage, CompressibleAcousticModel,
+                           prepare_multirate_step!, set_multirate_stage!,
+                           number_of_stages, store_initial_state!, store_outer_step_state!,
+                           store_step_start_state!, ssp_rk3_substep!, acoustic_rk3_substep!,
                            cache_transport_velocity!
 using Breeze.CompressibleEquations: CompressibleDynamics, freeze_linearization_state!
 using Breeze.RoundingTreatments: RoundToNearest
@@ -169,6 +172,129 @@ function OceananigansTimeSteppers.time_step!(model::ReactantAcousticRungeKutta3M
     return nothing
 end
 
+#####
+##### Two-register MultirateInfinitesimalStep stages as one traced loop
+#####
+
+# Two-register tableaux (`:ConvexLinearMIS3`–`:ConvexLinearMIS6`, `:LowStorageMIS52`,
+# `:WickerSkamarock3`) with round-to-nearest carry uniform types across every stage once the stage
+# index and coefficients are traced, so all `s` stages trace once as one loop body instead of
+# unrolling `s` copies of the stage.
+const ReactantTwoRegisterMISModel =
+    AtmosphereModel{<:CompressibleDynamics, <:Any, <:ReactantState,
+                    <:MultirateInfinitesimalStep{<:Any, <:TwoRegisterStorage, <:Any, <:Any, <:Any, <:Any, <:RoundToNearest}}
+
+device_number(x::Number) = ConcreteRNumber(x)
+device_number(x::RNumber) = x
+
+TimeSteppers.step_size_value(::ReactantState, Δt) = device_number(Δt)
+
+# Every number of the stage is a device number, so the rolled loop can replace the stage with
+# one built from the traced stage index.
+function TimeSteppers.stage_ref_value(::ReactantState, ::TwoRegisterStorage, ::RoundToNearest, stage)
+    rule = (; current_weight = device_number(stage.rule.current_weight))
+    return MultirateStage(device_number(stage.index), device_number(stage.outer_Δt), device_number(stage.fast_Δt),
+                          device_number(stage.slow_Δt), device_number(stage.elapsed), rule)
+end
+
+# The stage of a traced index: every coefficient is selected by the index (see `multirate_stage`).
+function TimeSteppers.multirate_stage(tableau, weights::AbstractVector, i::TracedRNumber, Δt)
+    s = number_of_stages(tableau)
+    c = tableau.c
+    ψ = select_stage_value(i, Tuple(weights))
+    cᵢ₋₁ = select_stage_value(i, ntuple(k -> k == 1 ? zero(eltype(c)) : c[k - 1], s))
+    elapsed = (1 - ψ) * cᵢ₋₁ * Δt
+    duration = TimeSteppers.stage_fraction_at(tableau, i) * Δt
+    return MultirateStage(i, Δt, duration, duration, elapsed, (; current_weight = ψ))
+end
+
+@inline select_stage_value(stage, values::Tuple{Any}, k::Int = 1) = values[1]
+@inline select_stage_value(stage, values::Tuple, k::Int = 1) =
+    ifelse(stage == k, values[1], select_stage_value(stage, Base.tail(values), k + 1))
+
+@inline TimeSteppers.stage_fraction_at(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber) =
+    select_stage_value(i, Tuple(tableau.d))
+
+@inline function TimeSteppers.stage_offset_weight(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber)
+    FT = eltype(tableau.α)
+    s = number_of_stages(tableau)
+    α_sub = ntuple(k -> k == 1 ? zero(FT) : tableau.α[k, k - 1], s)
+    return select_stage_value(i, α_sub)
+end
+
+@inline function TimeSteppers.slow_tendency_weight(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber)
+    FT = eltype(tableau.β)
+    s = number_of_stages(tableau)
+    wβ = ntuple(k -> tableau.β[k, k] / tableau.d[k], s)
+    all(isone, wβ) && return one(FT)
+    return select_stage_value(i, wβ)
+end
+
+@inline function TimeSteppers.increment_forcing_weight(tableau::MultirateInfinitesimalStepTableau, i::TracedRNumber)
+    FT = eltype(tableau.γ)
+    s = number_of_stages(tableau)
+    wγ = ntuple(k -> k == 1 ? zero(FT) : tableau.γ[k, k - 1] / tableau.d[k], s)
+    return select_stage_value(i, wγ)
+end
+
+TimeSteppers.starts_from_step_start(::TracedRNumber, ts) =
+    ts.storage isa TwoRegisterStorage && all(iszero, ts.tableau.α)
+
+TimeSteppers.recovered_state_residual(::TracedRNumber, ts) = ts.residual
+
+TimeSteppers.has_increment_forcing(::TracedRNumber, tableau) = !all(iszero, tableau.γ)
+
+function OceananigansTimeSteppers.time_step!(model::ReactantTwoRegisterMISModel, Δt; callbacks=[])
+    # `+ zero(Δt)` as for SSP RK3 above: the stage must not alias the traced argument.
+    stage_Δt = Δt + zero(Δt)
+    prepare_multirate_step!(model, stage_Δt, callbacks)
+
+    ts = model.timestepper
+    (; c, d) = ts.tableau
+    s = length(d)
+    d_tuple = Tuple(d)
+    Δc_tuple = ntuple(i -> i == 1 ? c[1] : c[i] - c[i - 1], s)
+    tⁿ⁺¹ = next_time(model.clock, Δt)
+
+    store_outer_step_state!(ts, model)
+    store_step_start_state!(ts.step_start, model)
+    freeze_linearization_state!(ts.substepper, model)
+
+    @trace mincut=true checkpointing=false track_numbers=false for stage in 1:s
+        set_multirate_stage!(ts, stage, stage_Δt)
+        dᵢ = select_stage_value(stage, d_tuple)
+        acoustic_rk3_substep!(model, Δt, dᵢ, RoundToNearest(), callbacks)
+
+        # Advance the stage before the tendencies of the next one are built. Those built after
+        # the last stage feed stage 1 of the next step, with the current Δt.
+        set_multirate_stage!(ts, ifelse(stage < s, stage + 1, 1), stage_Δt)
+
+        # Stages 1 .. s - 1 tick to the next stage's abscissa; stage s lands on tⁿ⁺¹ exactly.
+        Δc = select_stage_value(stage, Δc_tuple)
+        final_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
+        tick_Δt = ifelse(stage < s, Δc * Δt, final_Δt)
+        tick_stage!(model.clock, tick_Δt)
+
+        update_radiation_fluxes! = (rtm, model) -> update_radiation_after_stage!(rtm, model, stage)
+        AtmosphereModels.update_atmosphere_state!(update_radiation_fluxes!, model, callbacks;
+                                                  compute_tendencies = true)
+        cache_transport_velocity!(model)
+    end
+
+    # The bookkeeping of `complete_acoustic_time_step!`; `+ zero(Δt)` as for SSP RK3 above.
+    model.clock.iteration += 1
+    model.clock.stage = 1
+    model.clock.last_Δt = Δt + zero(Δt)
+    set_multirate_stage!(ts, 1, stage_Δt)
+
+    step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
+    microphysics_model_update!(model.microphysics, model)
+    cache_transport_velocity!(model)
+    step_lagrangian_particles!(model, Δt)
+
+    return nothing
+end
+
 # The scheduled radiation solve of the first-stage `update_state!` (see `update_radiation!`),
 # under a traced conditional on the traced stage. The clock's stage is untraced and reads 2 while
 # the loop body is traced, so `radiation_update_due` sees the first-stage clock.
@@ -199,8 +325,9 @@ end
 # eager guard cannot branch on a traced value.
 @inline AtmosphereModels.invalid_time_step(::TracedRNumber) = false
 
-# A stage weight that holds a traced time step cannot be branched on, so its term is always added.
+# A stage weight that holds a traced value cannot be branched on, so its term is always applied.
 TimeSteppers.is_known_zero(::TracedRNumber) = false
+TimeSteppers.is_known_one(::TracedRNumber) = false
 
 # Reactant initializes through `first_time_step!`. Skip the eager guard on traced clock
 # fields, but still build tendencies that need the new step size.

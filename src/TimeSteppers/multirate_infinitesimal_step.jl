@@ -35,7 +35,7 @@ and the thermodynamic slow tendency is the full tendency minus ``-∇·(θ (ρu)
 discretization (see `compute_linearized_thermodynamic_flux_divergence!`). With
 the `:WickerSkamarock3` coefficients the scheme reduces to `AcousticRungeKutta3`.
 """
-struct MultirateInfinitesimalStep{TB, SW, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF, MS} <: AcousticTimeStepper
+struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF, SW, MS} <: AcousticTimeStepper
     relinearize_stages :: Bool # re-linearize the fast operator at every stage entry, as `AcousticRungeKutta3` does; first-order with a non-diagonal `β`
     fold_stage_increments :: Bool # whether the acoustic prognostics form their increments in the assembly of the next stage (see `stage_increment_source`)
     tableau :: TB # the `MultirateInfinitesimalStepTableau`
@@ -152,7 +152,8 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     weights = slow_stage_weights(tableau)
     storage = stage_storage_from_weights(weights)
     # Match the clock's time precision, which may differ from the grid's field precision.
-    stage = multirate_stage(tableau, weights, 1, OceananigansTimeSteppers.Clock(grid).last_Δt)
+    arch = grid.architecture
+    stage = multirate_stage(tableau, weights, 1, step_size_value(arch, OceananigansTimeSteppers.Clock(grid).last_Δt))
     fold = fold_stage_increments[]
     folded_names = fold ? (keys(dynamics_prognostic_fields(dynamics))..., :ρu, :ρv, :ρw) : ()
     Uⁿ = outer_step_state_storage(storage, prognostic_fields, U⁰)
@@ -175,8 +176,13 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     return MultirateInfinitesimalStep(relinearize_stages, fold, tableau, weights, storage, U⁰, Gⁿ, implicit_solver, substepper,
                                       rounding, Uⁿ, accumulators, fast_tendency, scalar_tendencies, step_start,
                                       transport_density_accumulator_storage(storage, grid, U⁰, fold, s), residual, transport_mass_fluxes,
-                                      Ref(stage))
+                                      Ref(stage_ref_value(arch, storage, rounding, stage)))
 end
+
+# The step size and the stage stored in the `stage` ref; ReactantState overrides these with device
+# numbers so a traced outer `Δt` and a rolled stage loop can update the ref inside `@trace`.
+step_size_value(arch, Δt) = Δt
+stage_ref_value(arch, storage, rounding, stage) = stage
 
 #####
 ##### Storage layouts
@@ -359,7 +365,7 @@ function CompressibleEquations.start_state_residual(ts::MultirateInfinitesimalSt
     residuals = map(map(Val, names)) do name_val
         name = unval(name_val)
         (; offset, weight, state_weight) = stage_offset(ts, model, name)
-        recovered = iszero(state_weight) ? nothing : stage_residual(ts.residual, model, name)
+        recovered = is_known_zero(state_weight) ? nothing : stage_residual(ts.residual, model, name)
         StartStateResidual(ts.Uⁿ[name], offset, weight, recovered, state_weight)
     end
 
@@ -367,7 +373,10 @@ function CompressibleEquations.start_state_residual(ts::MultirateInfinitesimalSt
 end
 
 CompressibleEquations.recovered_state_residual(ts::MultirateInfinitesimalStep) =
-    ts.stage[].index == number_of_stages(ts.tableau) ? nothing : ts.residual
+    recovered_state_residual(ts.stage[].index, ts)
+
+recovered_state_residual(stage::Integer, ts) =
+    stage == number_of_stages(ts.tableau) ? nothing : ts.residual
 
 # Scratch for the fast parts of the tendencies (see the `fast_tendency` field).
 #
@@ -443,10 +452,13 @@ multirate_scalar_tendency_timing(::TwoRegisterStorage, post_loop_scalar_tendenci
 refresh_stage_linearization!(ts::MultirateInfinitesimalStep, substepper, model) =
     ts.relinearize_stages ? prepare_acoustic_cache!(substepper, model) : nothing
 
+@inline stage_fraction_at(tableau, i::Integer) = tableau.d[i]
+
 # The stage whose tendencies are being built, then applied. Advance it before update_state!
 # so advection and microphysics use the same stage as the acoustic loop that follows.
-struct MultirateStage{T, R}
-    index :: Int
+# The index is an `Int`, or a traced integer when ReactantState rolls the stages into one loop.
+struct MultirateStage{I, T, R}
+    index :: I
     outer_Δt :: T
     fast_Δt :: T
     slow_Δt :: T
@@ -480,6 +492,12 @@ function set_multirate_stage!(ts, i, Δt)
     ts.stage[] = multirate_stage(ts.tableau, ts.slow_stage_weights, i, outer_Δt)
     return nothing
 end
+
+# The ref keeps one concrete stage type; under Reactant a stage built from plain numbers is
+# promoted to the traced numbers the ref holds.
+Base.convert(::Type{S}, stage::S) where S <: MultirateStage = stage
+Base.convert(::Type{MultirateStage{I, T, R}}, stage::MultirateStage) where {I, T, R} =
+    MultirateStage{I, T, R}(stage.index, stage.outer_Δt, stage.fast_Δt, stage.slow_Δt, stage.elapsed, stage.rule)
 
 @inline Oceananigans.Advection.adaptive_advection_timestep(ts::MultirateInfinitesimalStep, clock) = ts.stage[].fast_Δt
 @inline AtmosphereModels.stage_time_step(ts::MultirateInfinitesimalStep, clock) = ts.stage[].slow_Δt
@@ -807,8 +825,11 @@ Adapt.adapt_structure(to, s::StageStartState) =
 
 Base.size(s::StageStartState) = size(s.Uⁿ)
 
-Base.@propagate_inbounds Base.getindex(s::StageStartState, i::Int, j::Int, k::Int) =
-    rounded_add(s.rounding, s.Uⁿ[i, j, k], s.weight * s.offset[i, j, k], i, j, k, s.key)
+Base.@propagate_inbounds function Base.getindex(s::StageStartState, i::Int, j::Int, k::Int)
+    uⁿ = s.Uⁿ[i, j, k]
+    δ = ifelse(iszero(s.weight), zero(uⁿ), s.weight * s.offset[i, j, k])
+    return rounded_add(s.rounding, uⁿ, δ, i, j, k, s.key)
+end
 
 # What the round-to-nearest start state Uⁿ + w Z lacks of the exact sum, where the acoustic loop
 # reads it (see `start_state_residual`).
@@ -832,12 +853,13 @@ Base.size(r::StartStateResidual) = size(r.Uⁿ)
 
 Base.@propagate_inbounds function Base.getindex(r::StartStateResidual, i::Int, j::Int, k::Int)
     uⁿ = r.Uⁿ[i, j, k]
-    offset = r.weight * r.offset[i, j, k]
+    offset = ifelse(iszero(r.weight), zero(uⁿ), r.weight * r.offset[i, j, k])
     return with_recovered_residual(rounding_error(uⁿ, offset, uⁿ + offset), r.recovered, r.recovered_weight, i, j, k)
 end
 
 @inline with_recovered_residual(error, ::Nothing, weight, i, j, k) = error
-Base.@propagate_inbounds with_recovered_residual(error, recovered, weight, i, j, k) = error + weight * recovered[i, j, k]
+Base.@propagate_inbounds with_recovered_residual(error, recovered, weight, i, j, k) =
+    error + ifelse(iszero(weight), zero(error), weight * recovered[i, j, k])
 
 # The increment ΔYᵢ₋₁ = Yᵢ₋₁ - Uⁿ of the stage before the current one, formed where it is read from
 # the prognostic field `u`, which holds Yᵢ₋₁ until the stage updates it: the acoustic prognostics
@@ -859,15 +881,20 @@ Base.size(d::StateIncrement) = size(d.u)
 Base.@propagate_inbounds Base.getindex(d::StateIncrement, i::Int, j::Int, k::Int) =
     with_residual(d.u[i, j, k] - d.Uⁿ[i, j, k], d.residual, i, j, k)
 
+# w x, but exactly zero when w is zero, even if x is NaN or Inf. Under Reactant the stage index is
+# traced, so a term whose weight is zero at this stage cannot be dropped at compile time; its array
+# may still hold values that would turn a plain product into NaN.
+@inline strong_zero_product(w, x) = ifelse(iszero(w), zero(x), w * x)
+
 # Σₘ wₘ aₘ over a tuple of arrays, added from the left, so that it reproduces a sum accumulated
 # term by term. Its length is known at compile time, so it unrolls.
 @inline weighted_sum(i, j, k, ::Tuple{}, ::Tuple{}) = false
 Base.@propagate_inbounds weighted_sum(i, j, k, a::Tuple, w::Tuple) =
-    weighted_sum(i, j, k, w[1] * a[1][i, j, k], Base.tail(a), Base.tail(w))
+    weighted_sum(i, j, k, strong_zero_product(w[1], a[1][i, j, k]), Base.tail(a), Base.tail(w))
 
 @inline weighted_sum(i, j, k, sum, ::Tuple{}, ::Tuple{}) = sum
 Base.@propagate_inbounds weighted_sum(i, j, k, sum, a::Tuple, w::Tuple) =
-    weighted_sum(i, j, k, sum + w[1] * a[1][i, j, k], Base.tail(a), Base.tail(w))
+    weighted_sum(i, j, k, sum + strong_zero_product(w[1], a[1][i, j, k]), Base.tail(a), Base.tail(w))
 
 # A weighted sum of arrays, formed where it is read.
 struct WeightedSum{T, A, W} <: AbstractArray{T, 3}
@@ -884,8 +911,9 @@ Base.size(s::WeightedSum) = size(first(s.terms))
 Base.@propagate_inbounds Base.getindex(s::WeightedSum, i::Int, j::Int, k::Int) = weighted_sum(i, j, k, s.terms, s.weights)
 
 # Whether the current stage starts from Uⁿ itself.
-function starts_from_step_start(ts::MultirateInfinitesimalStep)
-    i = ts.stage[].index
+starts_from_step_start(ts::MultirateInfinitesimalStep) = starts_from_step_start(ts.stage[].index, ts)
+
+function starts_from_step_start(i::Integer, ts)
     i == 1 && return true
     return ts.storage isa TwoRegisterStorage && iszero(ts.tableau.α[i, i - 1])
 end
@@ -904,10 +932,16 @@ end
     return (; offset = ts.accumulators[max(i - 2, 1)].offset[name], weight, state_weight = zero(FT))
 end
 
+# Weights of stage i ≥ 2 with two registers: of ΔYᵢ₋₁ in the starting state Uⁿ + αᵢ,ᵢ₋₁ ΔYᵢ₋₁,
+# of the slow tendency in the fast forcing (βᵢᵢ / dᵢ), and of ΔYᵢ₋₁ / Δt in the fast forcing
+# (γᵢ,ᵢ₋₁ / dᵢ).
+@inline stage_offset_weight(tableau, i::Integer) = tableau.α[i, i - 1]
+@inline slow_tendency_weight(tableau, i::Integer) = tableau.β[i, i] / tableau.d[i]
+@inline increment_forcing_weight(tableau, i::Integer) = tableau.γ[i, i - 1] / tableau.d[i]
+
 # Stage i starts from Uⁿ + αᵢ,ᵢ₋₁ ΔYᵢ₋₁, with ΔYᵢ₋₁ read from the prognostic field.
 @inline function stage_offset(::TwoRegisterStorage, ts, model, name)
-    i = ts.stage[].index
-    weight = ts.tableau.α[i, i - 1]
+    weight = stage_offset_weight(ts.tableau, ts.stage[].index)
     offset = StateIncrement(prognostic_fields(model)[name], ts.Uⁿ[name], nothing)
     return (; offset, weight, state_weight = weight)
 end
@@ -958,7 +992,7 @@ static_number_of_stages(ts::MultirateInfinitesimalStep) = Val(length(ts.accumula
 function assemble_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt)
     # The stage weights divide by Δt, so Δt takes the grid's float type: a Float64 weight in a
     # Float32 kernel fails to compile on GPUs without Float64 (Metal).
-    Δt = convert(eltype(model.grid), Δt)
+    Δt = kernel_time_step(architecture(model.grid), model.grid, Δt)
     # The fast thermodynamic tendency is linearized about the stage-entry state, so it must be
     # evaluated here, before the loop.
     θ_name = thermodynamic_density_name(model.formulation)
@@ -985,12 +1019,10 @@ assemble_transport_density_tendency!(ts::MultirateInfinitesimalStep, model, Δt)
 
 # With a diagonal `β`: βᵢᵢ Gᵗᵢ / dᵢ plus the increment part of the dry density's own forcing.
 function assemble_transport_density_tendency!(::TwoRegisterStorage, ts, model, Δt)
-    i = ts.stage[].index
-    (; β, d) = ts.tableau
     grid = model.grid
     terms, weights = transport_density_increment_forcing(ts, model, Δt)
-    wβᵢ = β[i, i] / d[i]
-    all(is_known_zero, weights) && isone(wβᵢ) && return nothing
+    wβᵢ = slow_tendency_weight(ts.tableau, ts.stage[].index)
+    all(is_known_zero, weights) && is_known_one(wβᵢ) && return nothing
     launch!(architecture(grid), grid, :xyz, _combine_transport_density_tendency!,
             ts.substepper.transport_density_tendency, terms, weights, wβᵢ)
     return nothing
@@ -1000,10 +1032,9 @@ end
 # the rounding error of the recovery.
 function transport_density_increment_forcing(ts, model, Δt)
     i = ts.stage[].index
-    i == 1 && return (), ()
-    (; γ, d) = ts.tableau
+    has_increment_forcing(i, ts.tableau) || return (), ()
     ΔY = StateIncrement(model.dynamics.dry_density, ts.Uⁿ.ρᵈ, nothing)
-    return (ΔY,), (γ[i, i - 1] / (d[i] * Δt),)
+    return (ΔY,), (increment_forcing_weight(ts.tableau, i) / Δt,)
 end
 
 @kernel function _combine_transport_density_tendency!(Gᵗ, terms, weights, wβᵢ)
@@ -1124,6 +1155,9 @@ end
 
 # The acoustic prognostics keep the rounding errors of their intermediate stage states instead
 # (`residual`), so the loop rounds to nearest in every stage but the last.
+acoustic_loop_rounding(ts::MultirateInfinitesimalStep{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:RoundToNearest}, rounding) =
+    RoundToNearest()
+
 acoustic_loop_rounding(ts::MultirateInfinitesimalStep, rounding) =
     ts.stage[].index == number_of_stages(ts.tableau) ? ts.rounding : RoundToNearest()
 
@@ -1133,7 +1167,7 @@ pre_loop_assembly_names(::PostLoopScalarTendencies, model) = acoustic_prognostic
 # Assemble the scalars' stage forcing after the loop. Their whole tendency is slow: the
 # non-advective part in `Gⁿ` plus the advective part in the scalar's `fast_tendency` scratch.
 assemble_post_loop_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt) =
-    assemble_post_loop_stage_forcing!(ts.scalar_tendencies, ts, model, convert(eltype(model.grid), Δt))
+    assemble_post_loop_stage_forcing!(ts.scalar_tendencies, ts, model, kernel_time_step(architecture(model.grid), model.grid, Δt))
 
 assemble_post_loop_stage_forcing!(::PreLoopScalarTendencies, ts, model, Δt) = nothing
 
@@ -1174,7 +1208,7 @@ function complete_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, m
     isempty(names) && return nothing
 
     grid = model.grid
-    Δt = convert(eltype(grid), Δt)
+    Δt = kernel_time_step(architecture(grid), grid, Δt)
     C = ts.substepper.stage_end_moisture_content
     R = stage_correction_mass_fluxes(ts.transport_mass_fluxes, ts, model)
     scalars = specific_scalar_fields(model)
@@ -1265,7 +1299,7 @@ Base.@propagate_inbounds Base.getindex(G::PredictedStageForcing, i::Int, j::Int,
     i == 1 && return PredictedStageForcing(S, w, nothing, one(FT), nothing, one(FT))
 
     if i == 2
-        Δt = convert(FT, ts.stage[].outer_Δt)
+        Δt = kernel_time_step(architecture(model.grid), model.grid, ts.stage[].outer_Δt)
         return PredictedStageForcing(S, w, ts.accumulators[1].forcing[name], convert(FT, β[2, 1] / d[2]),
                                      ts.accumulators[1].offset[name], convert(FT, γ[2, 1] / (d[2] * Δt)))
     end
@@ -1280,7 +1314,7 @@ end
 @inline function predicted_stage_forcing(::TwoRegisterStorage, ts, model, name)
     FT = eltype(model.grid)
     S = previous_scalar_tendency(ts, name)
-    Δt = convert(FT, ts.stage[].outer_Δt)
+    Δt = kernel_time_step(architecture(model.grid), model.grid, ts.stage[].outer_Δt)
     terms, weights = increment_forcing(stage_increment_source(model, name), ts, model, Δt, name)
     all(is_known_zero, weights) && return S
     return PredictedStageForcing(S, one(FT), WeightedSum(terms, weights), one(FT), nothing, one(FT))
@@ -1638,18 +1672,20 @@ end
 @inline prognostic_increment(source::IncrementFromState, ts, model, name) =
     StateIncrement(source.u, ts.Uⁿ[name], stage_residual(ts.residual, model, name))
 
-forcing_weight(tableau, Δt, i, j) = tableau.γ[i, j] / (tableau.d[i] * Δt)
-
-# Whether a stage weight is known to be zero, so its term can be skipped. A weight that holds a traced
-# time step (Reactant) is not known, and its term is added with whatever value it has.
+# Whether a stage weight is known to be zero or one, so its term or scaling can be skipped. A
+# weight that holds a traced value (Reactant) is not known, and its term is applied as is.
 is_known_zero(w) = iszero(w)
+is_known_one(w) = isone(w)
+
+# Whether stage `i` can have an increment forcing term (`γ[i, i - 1]`).
+has_increment_forcing(i::Integer, tableau) = i > 1
 
 # The increment ΔYᵢ₋₁ that forces field `name` in the current stage and its weight wᵢ,ᵢ₋₁, as a
 # tuple of terms and a tuple of weights.
 @inline function increment_forcing(source, ts, model, Δt, name)
     i = ts.stage[].index
-    i == 1 && return (), ()
-    return (prognostic_increment(source, ts, model, name),), (forcing_weight(ts.tableau, Δt, i, i - 1),)
+    has_increment_forcing(i, ts.tableau) || return (), ()
+    return (prognostic_increment(source, ts, model, name),), (increment_forcing_weight(ts.tableau, i) / Δt,)
 end
 
 store_stage_increment!(::TwoRegisterStorage, ts, model, i, Δt) = nothing
@@ -1734,7 +1770,7 @@ end
 # Fold the increment ΔYᵢ = Yᵢ - Uⁿ of the stage just completed into the later stages' accumulators,
 # with Yᵢ the state `update_state!` has left.
 store_stage_increment!(ts::MultirateInfinitesimalStep, model, i, Δt) =
-    store_stage_increment!(ts.storage, ts, model, i, convert(eltype(model.grid), Δt))
+    store_stage_increment!(ts.storage, ts, model, i, kernel_time_step(architecture(model.grid), model.grid, Δt))
 
 store_stage_increment!(::AccumulatorStorage, ts, model, i, Δt) =
     with_index(store_stage_increments!, i, static_number_of_stages(ts), ts, model, Δt)
