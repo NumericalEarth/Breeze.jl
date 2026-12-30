@@ -581,7 +581,29 @@ struct WeightedPerturbation{T, X, Y}
 end
 
 Base.@propagate_inbounds Base.getindex(p::WeightedPerturbation, i, j, k) =
-    p.old_weight * p.old[i, j, k] + p.predictor_weight * p.predictor[i, j, k]
+    muladd(p.old_weight, p.old[i, j, k], p.predictor_weight * p.predictor[i, j, k])
+
+# A face kernel computes each product once. The direct stencil shares some of
+# those products between adjacent faces, which changes which multiply-adds
+# the GPU can contract. Round the same intermediates on both weighted paths.
+@inline pressure_product(x, y) = fma(x, y, zero(x))
+
+@inline δpᴸ(i, j, k, grid, p::WeightedPerturbation, Cᴸ) =
+    @inbounds pressure_product(Cᴸ[i, j, k], p[i, j, k])
+
+@inline function ∂zTᶜᶜᶠ(i, j, k, grid, f::typeof(δpᴸ), p::WeightedPerturbation, Cᴸ)
+    return pressure_product(δzTᵃᵃᶠ(i, j, k, grid, f, p, Cᴸ), Δz⁻¹ᶜᶜᶠ(i, j, k, grid))
+end
+
+@inline function dry_mass_weightedᶠᶜᶜ(i, j, k, grid, dynamics, gradient, p::WeightedPerturbation, Cᴸ)
+    qᵈ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
+    return pressure_product(qᵈ, gradient(i, j, k, grid, dynamics, p, Cᴸ))
+end
+
+@inline function dry_mass_weightedᶜᶠᶜ(i, j, k, grid, dynamics, gradient, p::WeightedPerturbation, Cᴸ)
+    qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
+    return pressure_product(qᵈ, gradient(i, j, k, grid, dynamics, p, Cᴸ))
+end
 
 # Match ℑxTᶜᵃᵃ and ℑyTᵃᶜᵃ on each region. Two-sided axes read face N+1,
 # including a connected seam. Periodic axes wrap to face 1. A flat axis has one face.
