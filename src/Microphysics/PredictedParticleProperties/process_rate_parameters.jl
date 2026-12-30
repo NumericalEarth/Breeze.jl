@@ -22,7 +22,7 @@ struct NumericalFloors{FT}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct the numerical floors shared by the P3 process rates: the smallest value each
 quantity is allowed to take before it enters a division or a logarithm, so that a
@@ -90,7 +90,50 @@ function Base.show(io::IO, floors::NumericalFloors)
     print(io, summary(floors), "(mass_scale=", floors.mass_scale, ")")
 end
 
-struct ProcessRate{FT, PS}
+"""
+$(TYPEDEF)
+
+Diagnose the vapor excess over liquid ``δqᵛ⁺ˡ = qᵛ - qᵛ⁺ˡ(T)`` from the thermodynamic
+state and relax cloud condensation toward saturation. This is P3's default; no extra
+prognostic field is carried.
+"""
+struct DiagnosticVaporExcess end
+
+"""
+$(TYPEDEF)
+
+Carry the density-weighted vapor excess over liquid ``ρδqᵛ⁺ˡ`` as a prognostic field and
+condense with the bounded saturation adjustment of
+[Grabowski and Morrison (2008)](@cite GrabowskiMorrison2008).
+"""
+struct PrognosticVaporExcess end
+
+Base.summary(::DiagnosticVaporExcess) = "DiagnosticVaporExcess"
+Base.summary(::PrognosticVaporExcess) = "PrognosticVaporExcess"
+
+"""
+$(TYPEDEF)
+
+Track liquid water on ice ``qʷⁱ`` and hence the liquid fraction of ice particles
+[Milbrandt et al. (2025)](@cite MilbrandtEtAl2025liquidfraction). Melting and
+above-freezing collection add liquid to the ice, which is shed to rain or refrozen.
+This is P3's default.
+"""
+struct PrognosticLiquidFraction end
+
+"""
+$(TYPEDEF)
+
+Carry no liquid on ice, as in P3 before [Milbrandt et al. (2025)](@cite MilbrandtEtAl2025liquidfraction):
+melting and above-freezing collection route liquid directly to rain, and any ``qʷⁱ``
+on the state is drained to rain over `sink_limiting_timescale`.
+"""
+struct NoLiquidFraction end
+
+Base.summary(::PrognosticLiquidFraction) = "PrognosticLiquidFraction"
+Base.summary(::NoLiquidFraction) = "NoLiquidFraction"
+
+struct ProcessRate{FT, VE, LF}
     # Properties cached from `ThermodynamicConstants`. These are not independent
     # parameters: each is copied from the constants at construction and cannot be set
     # separately, so the two can never disagree.
@@ -163,6 +206,10 @@ struct ProcessRate{FT, PS}
     maximum_rime_impact :: FT                # ℂʳⁱᵐᵉ₇ [-]
     minimum_riming_supercooling :: FT        # smallest T₀ - T admitted in Ri [K]
     unrimed_rime_density :: FT               # ℂʳⁱᵐᵉ₈ [kg/m³]
+    rime_density_constant_coefficient :: FT  # ℂʳⁱᵐᵉ₉ [kg/m³]
+    rime_density_linear_coefficient :: FT    # ℂʳⁱᵐᵉ₁₀ [kg/m³]
+    rime_density_quadratic_coefficient :: FT # ℂʳⁱᵐᵉ₁₁ [kg/m³]
+    rime_density_transition_impact :: FT     # ℂʳⁱᵐᵉ₁₂ [-]
 
     # Shedding
     shed_drop_mass :: FT                     # ℂˢʰᵉᵈ₁ [kg] (cloud/wet-growth shedding)
@@ -255,22 +302,20 @@ struct ProcessRate{FT, PS}
     tiny_mass_evaporation_threshold :: FT                    # [kg/kg]
     subsaturation_evaporation_threshold :: FT                # [-]
 
-    # Liquid fraction mode.
-    # When true: wet growth rime densification is suppressed (liquid tracked
-    # explicitly in qʷⁱ), and melt-densification is skipped.
-    liquid_fraction_active :: Bool
+    # Liquid fraction treatment. With `PrognosticLiquidFraction()` (default), wet growth
+    # rime densification is suppressed (liquid tracked explicitly in qʷⁱ), and
+    # melt-densification is skipped. `NoLiquidFraction()` routes that liquid to rain.
+    liquid_fraction :: LF
 
-    # Predicted supersaturation mode.
-    # When true, carry supersaturation as a prognostic variable and use
-    # bounded Grabowski-Morrison (2008) adjustment for condensation.
-    # When false (default), use relaxation-to-saturation.
+    # Vapor excess treatment: `DiagnosticVaporExcess()` (default) relaxes condensation
+    # toward saturation; `PrognosticVaporExcess()` carries `ρδqᵛ⁺ˡ` and uses the bounded
+    # Grabowski-Morrison (2008) adjustment for condensation.
     #
-    # The public field remains a `Bool`. The same value is carried by the `PS` type
-    # parameter so allocation decisions and kernel gates can dispatch at compile time.
-    # `prognostic_field_names` must fold to a constant tuple (a `Union` return type makes
-    # the host-side prognostic loop allocate), and `materialize_microphysical_fields`
-# needs the type value to decide whether `ρsᵛ⁺ˡ` exists at all.
-    predict_supersaturation :: Bool
+    # The `VE` type parameter lets allocation decisions and kernel gates dispatch at
+    # compile time. `prognostic_field_names` must fold to a constant tuple (a `Union`
+    # return type makes the host-side prognostic loop allocate), and
+    # `materialize_microphysical_fields` needs the type to decide whether `ρδqᵛ⁺ˡ` exists.
+    vapor_excess :: VE
 
     # Deposition/sublimation calibration factors.
     # Ad hoc multipliers to increase or decrease deposition and/or sublimation rates.
@@ -306,7 +351,7 @@ struct ProcessRate{FT, PS}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct process rate parameters with default values from P3 literature.
 
@@ -321,6 +366,14 @@ while `splintering_crystal_mass` uses `splintering_crystal_density`, which defau
 These parameters control the rates of all microphysical processes:
 autoconversion, accretion, aggregation, riming, melting, evaporation,
 deposition, nucleation, and freezing.
+
+The fresh-rime density polynomial has configurable `rime_density_constant_coefficient`,
+`rime_density_linear_coefficient`, and `rime_density_quadratic_coefficient` (all in kg/m³,
+since the impact parameter is dimensionless). `rime_density_transition_impact` selects
+the start of its linear extension. The extension is continuous and reaches
+`maximum_rime_density` at `maximum_rime_impact`; its intercept and slope are derived,
+not independent parameters. The impact bounds must satisfy
+`minimum_rime_impact ≤ rime_density_transition_impact < maximum_rime_impact`.
 
 Calibratable empirical values are denoted ``\\mathbb{C}`` in the theory. When a
 kernel unpacks one into a formula-local variable, the implementation uses the matching
@@ -346,18 +399,18 @@ path uses ``μ_r = 0``. None are duplicated in this rate-parameter container.
 
 # Example
 
-The second type parameter carries the value of the Boolean
-`predict_supersaturation` field, so the default `false` drops `ρsᵛ⁺ˡ` from the
-prognostic set entirely while `params.predict_supersaturation` remains usable in
-ordinary Boolean expressions.
+The second and third type parameters are the types of `vapor_excess` and
+`liquid_fraction`. The default `DiagnosticVaporExcess()` drops `ρδqᵛ⁺ˡ` from the
+prognostic set entirely.
 
 ```jldoctest
-using Breeze.Microphysics.PredictedParticleProperties: ProcessRate
+using Breeze.Microphysics.PredictedParticleProperties: ProcessRate, DiagnosticVaporExcess,
+                                                       PrognosticLiquidFraction
 params = ProcessRate(Float64)
 typeof(params)
 
 # output
-ProcessRate{Float64, false}
+ProcessRate{Float64, DiagnosticVaporExcess, PrognosticLiquidFraction}
 ```
 
 All parameters are keyword arguments with physically-based defaults. The coupled
@@ -443,6 +496,12 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         maximum_rime_impact = 12.0,
         minimum_riming_supercooling = 0.001,
         unrimed_rime_density = 400.0,
+        # Cober–List polynomial in SI density units; the upper branch connects
+        # its transition value to maximum_rime_density at maximum_rime_impact.
+        rime_density_constant_coefficient = 51.0,
+        rime_density_linear_coefficient = 114.0,
+        rime_density_quadratic_coefficient = -5.5,
+        rime_density_transition_impact = 8.0,
 
         # Shedding. Every path sheds the same 1 mm drop, so both masses are derived
         # from one diameter and the configured liquid density rather than carried as
@@ -467,7 +526,7 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         maximum_ice_nucleation_concentration = 100e3,
         ice_nucleation_timescale = 10.0,
         ice_nucleation_coefficient = 5.0,
-        # Cooper (1986): N = c exp(b (T₀ - T)) with b = 0.304 K⁻¹
+        # Cooper (1986): Nⁱⁿᵖ = ℂⁿᵘᶜˡ₅ exp(ℂⁿᵘᶜˡ₆ (T₀ - T)) with ℂⁿᵘᶜˡ₆ = 0.304 K⁻¹
         ice_nucleation_temperature_coefficient = 0.304,
 
         # Immersion freezing
@@ -542,11 +601,11 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         tiny_mass_evaporation_threshold = 1e-12,
         subsaturation_evaporation_threshold = 0.001,
 
-        # Liquid fraction mode
-        liquid_fraction_active = true,
+        # Liquid fraction treatment
+        liquid_fraction = PrognosticLiquidFraction(),
 
-        # Predicted supersaturation
-        predict_supersaturation = false,
+        # Vapor excess treatment
+        vapor_excess = DiagnosticVaporExcess(),
 
         # Deposition/sublimation calibration factors
         calibration_factor_deposition = 1.0,
@@ -558,9 +617,10 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
     coupled_sink_limiting_iterations > 0 ||
         throw(ArgumentError("coupled_sink_limiting_iterations must be positive"))
 
-    predict_supersaturation = Bool(predict_supersaturation)
+    FT(minimum_rime_impact) <= FT(rime_density_transition_impact) < FT(maximum_rime_impact) ||
+        throw(ArgumentError("rime impact bounds must satisfy minimum_rime_impact ≤ rime_density_transition_impact < maximum_rime_impact"))
 
-    return ProcessRate{FT, predict_supersaturation}(
+    return ProcessRate{FT, typeof(vapor_excess), typeof(liquid_fraction)}(
         FT(thermodynamic_constants.liquid.density),
         FT(thermodynamic_constants.ice.density),
         FT(freezing_temperature),
@@ -596,6 +656,10 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         FT(maximum_rime_impact),
         FT(minimum_riming_supercooling),
         FT(unrimed_rime_density),
+        FT(rime_density_constant_coefficient),
+        FT(rime_density_linear_coefficient),
+        FT(rime_density_quadratic_coefficient),
+        FT(rime_density_transition_impact),
         FT(shed_drop_mass),
         FT(shed_drop_mass_liqfrac),
         FT(wet_growth_hydrometeor_threshold),
@@ -635,8 +699,8 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         FT(tiny_ice_to_rain_threshold),
         FT(tiny_mass_evaporation_threshold),
         FT(subsaturation_evaporation_threshold),
-        Bool(liquid_fraction_active),
-        predict_supersaturation,
+        liquid_fraction,
+        vapor_excess,
         FT(calibration_factor_deposition),
         FT(calibration_factor_sublimation),
         NumericalFloors{FT}(floors),
@@ -665,12 +729,14 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
     )
 end
 
-# Gate a rate on the predicted-supersaturation switch. Dispatching on the type value
-# folds the branch at compile time while preserving a user-facing `Bool` field.
-@inline gate_predicted_supersaturation(::ProcessRate{FT, false}, x) where FT = 0 * x
-@inline gate_predicted_supersaturation(::ProcessRate{FT, true}, x) where FT = x
+# Gate a rate on the vapor excess treatment. Dispatching on the type folds the branch
+# at compile time.
+@inline gate_prognostic_vapor_excess(::ProcessRate{FT, DiagnosticVaporExcess}, x) where FT = 0 * x
+@inline gate_prognostic_vapor_excess(::ProcessRate{FT, PrognosticVaporExcess}, x) where FT = x
 
-@inline predicts_supersaturation(::ProcessRate{FT, PS}) where {FT, PS} = PS
+# Whether liquid on ice is tracked. A compile-time constant, so `ifelse` gates fold.
+@inline tracks_liquid_on_ice(::ProcessRate{FT, VE, PrognosticLiquidFraction}) where {FT, VE} = true
+@inline tracks_liquid_on_ice(::ProcessRate{FT, VE, NoLiquidFraction}) where {FT, VE} = false
 
 Base.summary(::ProcessRate) = "ProcessRate"
 

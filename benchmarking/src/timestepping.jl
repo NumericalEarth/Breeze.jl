@@ -52,17 +52,17 @@ end
 
 function loss(model, θ_init, Δt, Nsteps, checkpointing)
     set!(model; θ=θ_init, ρ=1.0)
-    # NOTE: forward step_loop! uses mincut=true, but the min-cut planner
-    # blows host RAM during AD compile (graph algorithm over the dataflow
-    # graph of one body iteration). Run AD without mincut.
-    @trace checkpointing=checkpointing track_numbers=false for _ in 1:Nsteps
+    # mincut in every traced loop, as in step_loop! and the acoustic substeps: the
+    # reverse pass caches a minimal cut of each loop body's values
+    @trace mincut=true checkpointing=checkpointing track_numbers=false for _ in 1:Nsteps
         time_step!(model, Δt)
     end
     return mean(interior(model.temperature) .^ 2)
 end
 
-function grad_loss!(model, dmodel, θ_init, dθ_init, Δt, Nsteps, checkpointing)
+function grad_loss!(model, θ_init, dθ_init, Δt, Nsteps, checkpointing)
     parent(dθ_init) .= 0
+    dmodel = Enzyme.make_zero(model)
     _, loss_value = Enzyme.autodiff(
         Enzyme.set_strong_zero(Enzyme.ReverseWithPrimal),
         loss, Enzyme.Active,

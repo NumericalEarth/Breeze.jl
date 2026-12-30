@@ -39,7 +39,7 @@ struct CloudShape{FT}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct `CloudShape`.
 
@@ -116,7 +116,7 @@ struct CloudDroplets{FT}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Diagnose the cloud droplet gamma PSD shape parameter μᶜˡ from the absolute number
 concentration `Nᶜˡ` [m⁻³] and the [`CloudShape`](@ref) `shape`:
@@ -161,7 +161,7 @@ round(liu_daum_shape_parameter(100e6, shape), digits=1)  # continental default
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Convenience wrapper evaluating [`liu_daum_shape_parameter`](@ref) with the default
 [`CloudShape`](@ref).
@@ -172,7 +172,7 @@ those must read `p3.cloud.shape` so that a configured fit is actually used.
 @inline liu_daum_shape_parameter(Nᶜˡ) = liu_daum_shape_parameter(Nᶜˡ, CloudShape(typeof(float(Nᶜˡ))))
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct `CloudDroplets` with prescribed parameters.
 
@@ -265,7 +265,7 @@ function CloudDroplets(FT = Oceananigans.defaults.FloatType;
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Slope parameter λᶜˡ [1/m] of the cloud gamma PSD carrying absolute mass
 `qᶜˡ_abs` [kg/m³] at number `Nᶜˡ` [1/m³] and shape `μᶜˡ`, before the
@@ -278,7 +278,7 @@ mean-diameter bounds of [`cloud_slope_bounds`](@ref) are applied.
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Bounds `(minimum_slope, maximum_slope)` [1/m] on the cloud PSD slope,
 `λ_min = (μᶜˡ + 1) / ⟨D⟩_max` and `λ_max = (μᶜˡ + 1) / ⟨D⟩_min`, from the mean-diameter
@@ -307,8 +307,15 @@ defaults admit mean droplet diameters of 1–40 μm.
     return ((μᶜˡ + 1) * inverse_ℂᶜˡ₅, (μᶜˡ + 1) * inverse_ℂᶜˡ₆)
 end
 
+# The droplet number [1/m³] that carries the cloud content `qᶜˡ_abs` [kg/m³] at the slope `λᶜˡ`:
+# N = qᶜˡ_abs × 6 λ³ / (π ρʷ Γ(μ+4)/Γ(μ+1)), with Γ(μ+4)/Γ(μ+1) = (μ+3)(μ+2)(μ+1).
+@inline function cloud_number_from_slope(qᶜˡ_abs, λᶜˡ, μᶜˡ, ρᴸ)
+    FT = typeof(qᶜˡ_abs)
+    return qᶜˡ_abs * FT(6) * λᶜˡ^3 / (FT(π) * ρᴸ * (μᶜˡ + 3) * (μᶜˡ + 2) * (μᶜˡ + 1))
+end
+
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Bounded cloud PSD slope λᶜˡ [1/m]: [`unbounded_cloud_slope_parameter`](@ref) clamped to
 [`cloud_slope_bounds`](@ref).
@@ -320,7 +327,7 @@ Bounded cloud PSD slope λᶜˡ [1/m]: [`unbounded_cloud_slope_parameter`](@ref)
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the cloud number concentration [1/m³] adjusted for the cloud slope bounds.
 
@@ -342,11 +349,8 @@ from the clamped slope to maintain mass-PSD consistency, so that downstream rate
     minimum_slope, maximum_slope = cloud_slope_bounds(μᶜˡ, parameters)
     λᶜˡ = clamp(unbounded_slope, minimum_slope, maximum_slope)
 
-    # If the slope was clamped, recompute N from it to maintain
-    # mass consistency: N = qᶜˡ_abs × λ³ × 6 / (π ρ_w Γ(μ+4)/Γ(μ+1))
-    # Since Γ(μ+4)/Γ(μ+1) = (μ+3)(μ+2)(μ+1), the result simplifies to:
-    Nᶜˡ_bounded = qᶜˡ_abs * FT(6) * λᶜˡ^3 /
-                  (FT(π) * ρᴸ * (μᶜˡ + 3) * (μᶜˡ + 2) * (μᶜˡ + 1))
+    # If the slope was clamped, recompute N from it to maintain mass consistency
+    Nᶜˡ_bounded = cloud_number_from_slope(qᶜˡ_abs, λᶜˡ, μᶜˡ, ρᴸ)
 
     # Only adjust when clamping was needed; use per-volume [1/m³] convention
     needs_adjustment = (unbounded_slope < minimum_slope) | (unbounded_slope > maximum_slope)
@@ -362,7 +366,7 @@ function Base.show(io::IO, c::CloudDroplets)
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Diagnose the cloud PSD state from cloud liquid and cloud number.
 
@@ -373,14 +377,14 @@ cloud number together with the shape and slope parameters `μᶜˡ` and `λᶜˡ
 """
 @inline function diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
     FT = typeof(qᶜˡ + nᶜˡ + ρ)
-    qᶜˡ_eff = max(0, qᶜˡ)
+    qᶜˡ₊ = max(0, qᶜˡ)
     parameters = p3.process_rates
     floors = parameters.floors
-    # The floor must be `FT`-wrapped: an untyped literal promotes `nᶜˡ_eff` and every
+    # The floor must be `FT`-wrapped: an untyped literal promotes `nᶜˡ₊` and every
     # quantity derived from it to Float64 in a Float32 run, which leaves the returned
     # `nᶜˡ` inferred as `Union{Float32, Float64}` through the `ifelse` below.
-    nᶜˡ_eff = max(nᶜˡ, FT(p3.minimum_number_mixing_ratio))
-    Nᶜˡ = nᶜˡ_eff * ρ
+    nᶜˡ₊ = max(nᶜˡ, FT(p3.minimum_number_mixing_ratio))
+    Nᶜˡ = nᶜˡ₊ * ρ
     ρᴸ = parameters.liquid_water_density
     mass_scale = FT(floors.mass_scale)
 
@@ -388,7 +392,7 @@ cloud number together with the shape and slope parameters `μᶜˡ` and `λᶜˡ
     # The clamped slope is the slope of the bounded population: where the clamp did not
     # fire the bounded number is the input number, and where it did the number was
     # rebuilt from the clamped slope, so re-diagnosing it would only round-trip.
-    bounded = bounded_cloud_number_and_slope(Nᶜˡ, μᶜˡ, qᶜˡ_eff, ρ, ρᴸ, mass_scale, parameters)
+    bounded = bounded_cloud_number_and_slope(Nᶜˡ, μᶜˡ, qᶜˡ₊, ρ, ρᴸ, mass_scale, parameters)
     Nᶜˡ_bounded = bounded.Nᶜˡ
     nᶜˡ_bounded = safe_divide(Nᶜˡ_bounded, ρ, zero(FT))
     λᶜˡ = bounded.λᶜˡ

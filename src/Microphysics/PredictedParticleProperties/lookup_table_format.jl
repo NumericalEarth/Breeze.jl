@@ -44,7 +44,7 @@ const LOG_LAMBDA_R_MAX = -log10(1.24^1 * 10e-6)
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Parse one whitespace-separated data line of a table file into a vector of
 Float64. Handles the `E`-exponent scientific notation the files are written in
@@ -60,7 +60,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Parse the P3 ice ASCII table file, which carries both table blocks.
 
@@ -162,7 +162,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Build a one- through five-dimensional `TabulatedFunction` directly from a
 pre-computed data array and axis ranges.
@@ -173,7 +173,7 @@ function make_lookup_table(data::Array{FT, N}, ranges, arch) where {FT, N}
     1 ≤ N ≤ 5 || throw(ArgumentError("lookup tables support 1 to 5 dimensions, received $N"))
     points = size(data)
     inv_delta = map(ranges, points) do (lo, hi), n
-        ifelse(n == 1, zero(FT), FT(1) / ((FT(hi) - FT(lo)) / (n - 1)))
+        n == 1 ? zero(FT) : FT(1) / ((FT(hi) - FT(lo)) / (n - 1))
     end
     gpu_data = on_architecture(arch, data)
     return TabulatedFunction{N, Nothing, typeof(gpu_data), typeof(ranges), typeof(inv_delta)}(

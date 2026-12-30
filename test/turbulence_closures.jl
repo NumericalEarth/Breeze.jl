@@ -40,30 +40,18 @@ test_thermodynamics = (:StaticEnergy, :LiquidIcePotentialTemperature)
             @test tuple_tendency ≈ total_tendency
         end
 
-        time_step!(tuple_model, FT(0.1))
+        # Each tuple compiles a time step of its own: one steps.
+        length(tuple) == 3 && time_step!(tuple_model, FT(0.1))
     end
 end
 
+# Every closure below is time stepped: the explicit and vertically implicit `ScalarDiffusivity`
+# by "Implicit diffusion solver", `DynamicSmagorinsky` by its own testset, and `SmagorinskyLilly`
+# and `AnisotropicMinimumDissipation` by "LES scalar diffusion".
 @testset "Time stepping with TurbulenceClosures [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch; size=(8, 8, 8), x=(0, 100), y=(0, 100), z=(0, 100))
     vitd = VerticallyImplicitTimeDiscretization()
-
-    closures = (
-        ScalarDiffusivity(ν=1, κ=2),
-        ScalarDiffusivity(vitd, ν=1),
-        SmagorinskyLilly(),
-        DynamicSmagorinsky(),
-        AnisotropicMinimumDissipation(),
-    )
-
-    for closure in closures
-        @testset let closure=closure
-            model = AtmosphereModel(grid; closure)
-            time_step!(model, 1)
-            @test true
-        end
-    end
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants)
@@ -87,7 +75,11 @@ end
             @test isapprox(static_energy_density(model), ρs₀, rtol=1e-5)
         end
 
-        @testset "Closure flux affects momentum tendency [$formulation, $(FT)]" begin
+        # The momentum closure and the closure fields do not depend on the thermodynamic
+        # formulation, so these three testsets run for the default one only.
+        momentum_closure_tests = exhaustive_tests() || formulation === :LiquidIcePotentialTemperature
+
+        momentum_closure_tests && @testset "Closure flux affects momentum tendency [$formulation, $(FT)]" begin
             closure = ScalarDiffusivity(ν=1e4)
             model = AtmosphereModel(grid; dynamics, formulation, advection=nothing, closure)
             set!(model; ρu = (x, y, z) -> exp((z - 50)^2 / (2 * 20^2)))
@@ -96,15 +88,7 @@ end
             @test maximum(abs, Gρu) > 0
         end
 
-        @testset "SmagorinskyLilly with velocity gradients [$formulation, $(FT)]" begin
-            model = AtmosphereModel(grid; dynamics, formulation, closure=SmagorinskyLilly())
-            θ₀ = model.dynamics.reference_state.potential_temperature
-            set!(model; θ=θ₀, ρu = (x, y, z) -> z / 100)
-            Breeze.AtmosphereModels.update_state!(model)
-            @test maximum(abs, model.closure_fields.νₑ) > 0
-        end
-
-        @testset "Closure-field halos are filled [$formulation, $(FT)]" begin
+        momentum_closure_tests && @testset "Closure-field halos are filled [$formulation, $(FT)]" begin
             # `compute_closure_fields!` writes only the interior, so without the
             # `fill_halo_regions!` in `compute_auxiliary_variables!` every closure-field halo
             # stays at its initial zero. The stress in the outermost column of each direction
@@ -138,7 +122,7 @@ end
             @test νₑ[ii, jj, Hz+Nz+1] == νₑ[ii, jj, Hz+Nz]
         end
 
-        @testset "DynamicSmagorinsky with velocity gradients [$formulation, $(FT)]" begin
+        momentum_closure_tests && @testset "DynamicSmagorinsky with velocity gradients [$formulation, $(FT)]" begin
             model = AtmosphereModel(grid; dynamics, formulation, closure=DynamicSmagorinsky())
             θ₀ = model.dynamics.reference_state.potential_temperature
             # Mean shear plus a triad wave in (x,y) so the test filter sees
@@ -158,13 +142,6 @@ end
             𝒥ᴸᴹ_after = Array(interior(model.closure_fields.𝒥ᴸᴹ))
             @test maximum(abs, model.closure_fields.νₑ) > 0
             @test 𝒥ᴸᴹ_after != 𝒥ᴸᴹ_seed
-        end
-
-        @testset "AnisotropicMinimumDissipation with velocity gradients [$formulation, $(FT)]" begin
-            model = AtmosphereModel(grid; dynamics, formulation, closure=AnisotropicMinimumDissipation())
-            set!(model; ρu = (x, y, z) -> z / 100)
-            Breeze.AtmosphereModels.update_state!(model)
-            @test haskey(model.closure_fields, :νₑ) || haskey(model.closure_fields, :κₑ)
         end
 
         # Test LES scalar diffusion with advection=nothing
@@ -205,4 +182,66 @@ end
             @test maximum(abs, ρc₁ - ρc₀) > 0
         end
     end
+end
+
+#####
+##### The buoyancy gradient seen by the closures
+#####
+
+using Oceananigans.TurbulenceClosures: buoyancy_force, buoyancy_tracers
+using Oceananigans.BuoyancyFormulations: ∂z_b
+using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant
+
+@testset "∂z_b is the gradient of the condensate-loaded buoyancy [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    Nz = 16
+    Lz = 800
+    grid = RectilinearGrid(default_arch; size = Nz, z = (0, Lz), topology = (Flat, Flat, Bounded))
+    microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium())
+    model = AtmosphereModel(grid; microphysics)
+    column(field) = Array(interior(field, 1, 1, :))
+
+    @test buoyancy_force(model).microphysics === model.microphysics
+    @test buoyancy_force(model).microphysical_fields === model.microphysical_fields
+
+    # Uniform potential temperature, and a step in total water at mid-depth that saturates the
+    # upper half of the column, so that there is liquid to load the air above the step
+    θ₀ = model.dynamics.reference_state.potential_temperature
+    qᵗ(z) = ifelse(z < Lz / 2, 4e-3, 20e-3)
+    set!(model; θ = θ₀, qᵗ)
+
+    qˡ = column(model.microphysical_fields.qˡ)
+    qᵛ = column(model.microphysical_fields.qᵛ)
+    T = column(model.temperature)
+    @test qˡ[1] == 0
+    @test qˡ[Nz] > 1e-3
+
+    N² = Field(KernelFunctionOperation{Center, Center, Face}(∂z_b, grid, buoyancy_force(model), buoyancy_tracers(model)))
+    N² = column(N²)
+
+    # θᵨ = (Rᵐ / Rᵈ) T (pˢᵗ / p)^{Rᵈ / cᵖᵈ} with Rᵐ = (1 - qᵛ - qˡ) Rᵈ + qᵛ Rᵛ, from the model's own
+    # temperature and moisture; and the same without the liquid, for the size of the loading
+    constants = model.thermodynamic_constants
+    g = constants.gravitational_acceleration
+    Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = vapor_gas_constant(constants)
+    cᵖᵈ = constants.dry_air.heat_capacity
+    pˢᵗ = model.dynamics.reference_state.standard_pressure
+    p = column(model.dynamics.reference_state.pressure)
+    θᵨ = @. ((1 - qᵛ - qˡ) * Rᵈ + qᵛ * Rᵛ) / Rᵈ * T * (pˢᵗ / p)^(Rᵈ / cᵖᵈ)
+    θᵛ = @. ((1 - qᵛ) * Rᵈ + qᵛ * Rᵛ) / Rᵈ * T * (pˢᵗ / p)^(Rᵈ / cᵖᵈ)
+    Δz = Lz / Nz
+
+    for k in 2:Nz
+        @test isapprox(N²[k], g * (log(θᵨ[k]) - log(θᵨ[k-1])) / Δz; atol = 1e-6, rtol = 1e-4)
+    end
+
+    # Across the step the liquid loads the air above by ≈ g Δqˡ / Δz relative to the vapor-only
+    # (virtual potential temperature) gradient
+    k★ = Nz ÷ 2 + 1
+    @test qˡ[k★] > 0
+    @test qˡ[k★-1] == 0
+    N²ᵛ = g * (log(θᵛ[k★]) - log(θᵛ[k★-1])) / Δz
+    @test N²[k★] < N²ᵛ
+    @test isapprox(N²[k★] - N²ᵛ, -g * (qˡ[k★] - qˡ[k★-1]) / Δz; rtol = 0.02)
 end

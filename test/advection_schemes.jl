@@ -14,6 +14,10 @@ using Test
     reference_state = ReferenceState(grid, constants, base_pressure=p₀, potential_temperature=θ₀)
     dynamics = AnelasticDynamics(reference_state)
 
+    # Every configuration builds both formulations, but time-steps only one of them: they alternate,
+    # so each formulation is stepped under three advection configurations and each configuration
+    # once, without compiling the time step twelve times.
+
     @testset "Default advection schemes" begin
         static_energy_model = AtmosphereModel(grid; thermodynamic_constants=constants, dynamics,
                                               formulation=:StaticEnergy)
@@ -26,8 +30,8 @@ using Test
         for model in (static_energy_model, potential_temperature_model)
             @test model.advection.momentum isa Centered
             @test model.advection.ρqᵛ isa Centered
-            time_step!(model, 1)
         end
+        time_step!(static_energy_model, 1)
     end
 
     @testset "Unified advection parameter" begin
@@ -43,8 +47,8 @@ using Test
         for model in (static_energy_model, potential_temperature_model)
             @test model.advection.momentum isa WENO
             @test model.advection.ρqᵛ isa WENO
-            time_step!(model, 1)
         end
+        time_step!(potential_temperature_model, 1)
     end
 
     @testset "Separate momentum and tracer advection" begin
@@ -58,8 +62,8 @@ using Test
         for model in (static_energy_model, potential_temperature_model)
             @test model.advection.momentum isa WENO
             @test model.advection.ρqᵛ isa Centered
-            time_step!(model, 1)
         end
+        time_step!(static_energy_model, 1)
     end
 
     @testset "FluxFormAdvection for momentum and tracers" begin
@@ -84,8 +88,8 @@ using Test
             @test model.advection.ρqᵛ.x isa WENO
             @test model.advection.ρqᵛ.y isa WENO
             @test model.advection.ρqᵛ.z isa Centered
-            time_step!(model, 1)
         end
+        time_step!(potential_temperature_model, 1)
     end
 
     @testset "Tracer advection with user tracers" begin
@@ -100,8 +104,8 @@ using Test
             @test model.advection.momentum isa Centered
             @test model.advection.ρqᵛ isa UpwindBiased
             @test model.advection.c isa UpwindBiased
-            time_step!(model, 1)
         end
+        time_step!(static_energy_model, 1)
     end
 
     @testset "Mixed configuration with tracers" begin
@@ -117,7 +121,23 @@ using Test
             @test model.advection.momentum isa WENO
             @test model.advection.ρqᵛ isa WENO
             @test model.advection.c isa Centered
-            time_step!(model, 1)
         end
+        time_step!(potential_temperature_model, 1)
     end
+end
+
+@testset "Tracer halos stay finite where the total density is zero [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch; size=(8, 8, 8), x=(0, 1_000), y=(0, 1_000), z=(0, 1_000),
+                           halo=(5, 5, 5), topology=(Bounded, Bounded, Bounded))
+    model = AtmosphereModel(grid; tracers=(:a,))
+    set!(model; u = 1)
+    set!(model.tracers.a, 1)
+
+    ρ = Array(parent(Breeze.AtmosphereModels.total_density(model.dynamics)))
+    @test any(iszero, ρ)   # the outer halo a mirror fill cannot reach
+
+    time_step!(model, 1)
+    @test !any(isnan, Array(parent(model.tracers.a)))
+    @test all(isfinite, Array(interior(model.tracers.a)))
 end

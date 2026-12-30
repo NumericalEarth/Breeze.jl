@@ -8,6 +8,7 @@ on:
       - ".github/workflows/Benchmarks.yml"
       - "benchmarking/**"
       - "src/**"
+      - "ext/BreezeReactantExt/**"
       - "Project.toml"
   pull_request:
     paths: *paths
@@ -57,17 +58,24 @@ jobs:
             backend: 'vanilla'
             topology: 'PPB'
             extra_flags: ''
-          # Reactant vs vanilla — compressible_explicit + WENO5 + 1M mixed-phase
-          # non-eq microphysics with ice on a PBB grid. Uses --simplified to
-          # drop the geostrophic forcing and field-dependent surface drag BCs
-          # (which do not currently materialize on ReactantState).
-          - dynamics: 'compressible_explicit'
-            microphysics: '1M_MixedNonEquilibrium'
-            grid: '256x256x128'
+          # Reactant vs vanilla on the AD job's physics: a LatitudeLongitudeGrid
+          # with SphericalCoriolis, split-explicit compressible dynamics (12
+          # acoustic substeps), WENO5 and no microphysics, on a PBB grid, at the
+          # AD job's size and a larger one. Uses --simplified to drop the
+          # geostrophic forcing and field-dependent surface drag BCs (which do
+          # not currently materialize on ReactantState).
+          - dynamics: 'compressible_splitexplicit'
+            microphysics: 'nothing'
+            grid: '128x128x32, 256x256x128'
             advection: 'WENO5'
             backend: 'vanilla, reactant'
+            julia_flags: '-O0'
             topology: 'PBB'
-            extra_flags: '--simplified --float_type=Float32'
+            # Two Reactant compiles of the split-explicit step
+            timeout: 60
+            # Profile the vanilla cases' kernels once every case is timed (--profile_kernels)
+            profile_kernels: true
+            extra_flags: '--simplified --float_type=Float32 --grid_type latitude_longitude'
           # AD: forward+backward via Enzyme reverse-mode through the same
           # @trace checkpointed loop. Reactant-only by construction. No
           # microphysics in v1 (Enzyme correctness through the 1M scheme is
@@ -76,15 +84,35 @@ jobs:
           # little extra compile; --checkpoints sweeps the checkpoint budget of
           # the binomial (revolve) schedule Enzyme uses for the reverse pass
           # (each value is a separate compile + run, recorded as its own
-          # result). To reproduce locally on CPU see benchmarking/README.md
-          # ("AD benchmark").
-          - dynamics: 'compressible_explicit'
+          # result). The model is the regional-forecast configuration: a
+          # LatitudeLongitudeGrid with SphericalCoriolis (the AD default) and
+          # split-explicit compressible dynamics (12 acoustic substeps). To reproduce locally
+          # on CPU see benchmarking/README.md ("AD benchmark").
+          - dynamics: 'compressible_splitexplicit'
             microphysics: 'nothing'
             grid: '128x128x32'
             advection: 'WENO5'
             backend: 'reactant'
+            julia_flags: '-O0'
             topology: 'PBB'
-            extra_flags: '--ad --simplified --float_type=Float32 --warmup_steps 1 --time_steps 64 --checkpoints 2,4,8 --checkpointing_mode binomial'
+            # The gradient compile needs more than the default 30-minute job
+            timeout: 60
+            extra_flags: '--ad --simplified --float_type=Float32 --warmup_steps 1 --time_steps 64 --checkpoints 2,8 --checkpointing_mode binomial'
+          # Match the two-checkpoint raised AD case. Kernel AD ran out of GPU memory with eight on the L4.
+          # --dump_mlir keeps the MLIR of every pass pipeline, kernel AD's included, as the
+          # mlir-dumps-*-kernelad artifact.
+          # Neither AD case passes --profile: XLA runs without command buffers while profiling, so the
+          # trace would not show the program that is timed.
+          - dynamics: 'compressible_splitexplicit'
+            microphysics: 'nothing'
+            grid: '128x128x32'
+            advection: 'WENO5'
+            backend: 'reactant'
+            julia_flags: '-O0'
+            topology: 'PBB'
+            mode: 'kernelad'
+            timeout: 120
+            extra_flags: '--ad --simplified --float_type=Float32 --warmup_steps 1 --time_steps 64 --checkpoints 2 --checkpointing_mode binomial --kernels kernelad --dump_mlir'
           # Scalar-tendency kernel sweep (no model): time the bare WENO
           # advective tendency Gc = -∇·(𝐮 c) on one grid across orders, for both
           # the Reactant-compiled XLA program and the eager vanilla launch.
@@ -95,12 +123,27 @@ jobs:
             grid: '256x256x128'
             advection: 'WENO5, WENO7, WENO9'
             backend: 'vanilla, reactant'
+            julia_flags: '-O0'
             topology: 'PPB'
             # `mode` distinguishes the two tendency entries in the artifact names
             # (their other matrix fields are identical, so without this they
             # collide and only one set of results survives the publish merge).
             mode: 'scalar_tendency'
             extra_flags: '--mode scalar_tendency --float_type=Float32,BFloat16 --time_steps 320'
+          # Reverse-mode AD of the scalar tendency: the gradient of
+          # L = mean(Gc²) with respect to c and 𝐮, differentiated by Enzyme-MLIR
+          # either after Reactant raises the kernel (raise=true) or as a kernel
+          # body (kernel AD, optimize=:kernelad). Reactant only: vanilla Enzyme
+          # cannot differentiate the kernel launch on the GPU.
+          - dynamics: 'none'
+            microphysics: 'none'
+            grid: '256x256x128'
+            advection: 'WENO5, WENO7, WENO9'
+            backend: 'reactant'
+            julia_flags: '-O0'
+            topology: 'PPB'
+            mode: 'scalar_tendency_ad'
+            extra_flags: '--mode scalar_tendency_ad --float_type=Float32 --time_steps 320'
           # Full-model tendency: time compute_tendencies! for a compressible
           # AtmosphereModel across WENO orders, vanilla vs Reactant. --mode
           # model_tendency builds the model, so dynamics/microphysics are unused.
@@ -109,6 +152,7 @@ jobs:
             grid: '256x256x128'
             advection: 'WENO5, WENO7, WENO9'
             backend: 'vanilla, reactant'
+            julia_flags: '-O0'
             topology: 'PPB'
             mode: 'model_tendency'
             extra_flags: '--mode model_tendency --float_type=Float32 --time_steps 320'
@@ -117,12 +161,13 @@ jobs:
         shell: bash
         working-directory: ./benchmarking
     container:
-      image: 'ghcr.io/numericalearth/breeze-docker-images:benchmarking-julia_1.13.0'
+      image: 'ghcr.io/numericalearth/breeze-docker-images:benchmarking-julia_1.13.2'
       options: --gpus=all
       volumes:
         # Mount host `/usr/local` so that we can delete some stuff afterwards
         - /usr/local:/host-usr-local
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.timeout || 30 }}
+    continue-on-error: ${{ matrix.mode == 'kernelad' }}
     steps:
       - name: "Check out repository"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,25 +192,29 @@ jobs:
           earlyoom -m 2 -s 100 -r 60 --prefer 'julia'
         background: true
       - name: Run benchmarks
-        timeout-minutes: 45
+        timeout-minutes: ${{ matrix.timeout || 45 }}
         env:
           XLA_FLAGS: '--xla_disable_hlo_passes=multi_output_fusion'
+        # `julia_flags` is `-O0` on the entries with the Reactant backend: Reactant times a compiled XLA
+        # program, so the Julia optimization level should only change how long tracing takes
         run: |
-          julia --color=yes --project run_benchmarks.jl --device GPU --dynamics "${{ matrix.dynamics }}" --microphysics "${{ matrix.microphysics }}" --advection "${{ matrix.advection }}" --size "${{ matrix.grid }}" --backend "${{ matrix.backend }}" --topology "${{ matrix.topology }}" --warmup_steps 8 --time_steps 80 ${{ matrix.extra_flags }}
+          julia ${{ matrix.julia_flags }} --color=yes --project run_benchmarks.jl --device GPU --dynamics "${{ matrix.dynamics }}" --microphysics "${{ matrix.microphysics }}" --advection "${{ matrix.advection }}" --size "${{ matrix.grid }}" --backend "${{ matrix.backend }}" --topology "${{ matrix.topology }}" --warmup_steps 8 --time_steps 80 ${{ matrix.extra_flags }} ${{ matrix.profile_kernels && '--profile_kernels' || '' }}
       - name: Stop earlyoom
         cancel: earlyoom
       - name: "Upload benchmark results as artifacts"
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: 'benchmarks-dynamics_${{ matrix.dynamics }}-microphysics_${{ matrix.microphysics }}-grid_${{ matrix.grid }}-advection_${{ matrix.advection }}-backend_${{ matrix.backend }}-topology_${{ matrix.topology }}-${{ matrix.mode }}'
-          path: benchmarking/benchmark_results.*
+          path: |
+            benchmarking/benchmark_results.*
+            benchmarking/kernel_profile.*
           retention-days: 90
           overwrite: false
       - name: "Upload MLIR dumps as artifacts"
-        # Only the tendency / model_tendency matrix entries dump MLIR (Reactant
-        # backend); other entries produce no files and are skipped.
+        # The tendency / model_tendency matrix entries dump MLIR (Reactant backend),
+        # and so do entries passing --dump_mlir; other entries produce no files and are skipped.
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: 'mlir-dumps-dynamics_${{ matrix.dynamics }}-grid_${{ matrix.grid }}-advection_${{ matrix.advection }}-backend_${{ matrix.backend }}-topology_${{ matrix.topology }}-${{ matrix.mode }}'
           path: benchmarking/mlir_dumps/
@@ -173,10 +222,10 @@ jobs:
           retention-days: 90
           overwrite: false
       - name: "Upload profiles as artifacts"
-        # Only the tendency / model_tendency matrix entries write xprof profiles
-        # (Reactant backend); other entries produce no files and are skipped.
+        # The tendency / model_tendency matrix entries write xprof profiles (Reactant backend),
+        # and so do entries passing --profile; other entries produce no files and are skipped.
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: 'profiles-dynamics_${{ matrix.dynamics }}-grid_${{ matrix.grid }}-advection_${{ matrix.advection }}-backend_${{ matrix.backend }}-topology_${{ matrix.topology }}-${{ matrix.mode }}'
           path: benchmarking/profiles/
@@ -186,7 +235,7 @@ jobs:
       - name: "Upload Manifest"
         if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: 'manifest-dynamics_${{ matrix.dynamics }}-microphysics_${{ matrix.microphysics }}-grid_${{ matrix.grid }}-advection_${{ matrix.advection }}-backend_${{ matrix.backend }}-topology_${{ matrix.topology }}-${{ matrix.mode }}'
           path: '**/Manifest*.toml'
@@ -194,8 +243,9 @@ jobs:
           overwrite: false
       - name: Create job summary
         timeout-minutes: 1
-        run:
+        run: |
           cat "benchmark_results.md" >> "${GITHUB_STEP_SUMMARY}"
+          if [ -f "kernel_profile.md" ]; then cat "kernel_profile.md" >> "${GITHUB_STEP_SUMMARY}"; fi
 
   publish-benchmarks:
     name: "Publish benchmarks"
@@ -209,7 +259,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: "Download benchmark results"
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: benchmarks-*
       - name: Merge results and create JSON for github-action-benchmark
@@ -231,6 +281,8 @@ jobs:
           # Build github-action-benchmark entries
           # Name format: <name>/<properties>/<gpu>/<grid_size>
           data = []
+          compile_data = []
+          memory_data = []
           for d in all_data:
               base_name = d['name'].split('_')[0]
               advection = d['advection']
@@ -255,6 +307,22 @@ jobs:
               grid = d['grid_size']
               grid_str = f"{grid[0]}x{grid[1]}x{grid[2]}"
 
+              # Peak XLA GPU memory of the timed run, measured for Reactant time stepping on a
+              # GPU: one figure per configuration, one panel per advection scheme, one line per
+              # grid and mode (forward, or AD with its checkpointing strategy), and per way of
+              # compiling the kernels when the backend names one (as in "reactant noraise")
+              peak = d.get('peak_gpu_memory_bytes')
+              if peak is not None:
+                  kernels = backend.removeprefix('reactant').strip()
+                  level_1 = f'Peak XLA GPU memory; {base_name}; Dynamics: {dynamics}; Microphysics: {microphysics} [{ft}]'
+                  level_2 = f'Advection: {advection}'
+                  level_3 = f'{gpu}'
+                  step = f'AD {checkpointing}' if mode == 'ad' else 'forward'
+                  level_4 = ' '.join(x for x in (grid_str, step, kernels) if x)
+
+                  name = f"{level_1}/{level_2}/{level_3}/{level_4}"
+                  memory_data.append({'name': name, 'unit': 'GiB', 'value': peak / 2**30, 'extra': extra})
+
               # AD (forward+backward via Enzyme) entries get their own chart,
               # one line per checkpointing strategy. Skip the forward-only
               # clauses below so an AD point doesn't also land on a forward
@@ -263,22 +331,37 @@ jobs:
                   level_1 = f'{base_name}; AD; Dynamics: {dynamics}; Microphysics: {microphysics} [{ft}]'
                   level_2 = f'Advection: {advection}'
                   level_3 = f'{gpu}'
-                  level_4 = f'{grid_str} {checkpointing}'.strip()
+                  # Keep kernel AD separate from the raised AD series.
+                  kernels = backend.removeprefix('reactant').strip()
+                  level_4 = f'{grid_str} {checkpointing} {kernels}'.strip()
 
                   name = f"{level_1}/{level_2}/{level_3}/{level_4}"
                   data.append({'name': name, 'unit': 'points/s', 'value': d['grid_points_per_second'], 'extra': extra})
+
+                  # The forward+backward compile, one panel per checkpointing strategy and one line per
+                  # stage, next to the tendency compile times
+                  if d.get('compile_tracing_time_seconds', 0) > 0:
+                      level_1 = f'Reactant compile time; AD; Advection: {advection}; Grid: {grid_str}'
+                      # Kernel AD has its own lines; raised AD keeps its names
+                      level_2 = f'{base_name} {checkpointing} {kernels}'.strip()
+                      level_3 = f'{gpu}'
+                      for stage in ('tracing', 'mlir', 'xla'):
+                          name = f"{level_1}/{level_2}/{level_3}/{stage}"
+                          compile_data.append({'name': name, 'unit': 's', 'value': d[f'compile_{stage}_time_seconds'], 'extra': extra})
                   continue
 
               # Scalar-tendency kernel sweep (no model): compare WENO orders on
               # a fixed grid. Reuses BenchmarkResult with mode == 'tendency';
               # closure/dynamics/microphysics are 'none', so skip the forward
               # clauses below via continue.
-              if mode in ('scalar_tendency', 'model_tendency'):
+              if mode in ('scalar_tendency', 'scalar_tendency_ad', 'model_tendency'):
                   # One figure per case (ScalarTendency / ModelTendency), one
                   # side-by-side panel per WENO order, and one line per
                   # float-type × backend config. Scalar gets 4 lines (Float32 /
                   # BFloat16 × vanilla / reactant); model gets 2 (Float32 only,
-                  # since it has no BFloat16 rows).
+                  # since it has no BFloat16 rows); AD gets 2 (Float32 Reactant
+                  # raise=true and kernelad), where points/s counts gradient
+                  # evaluations.
                   ft_short = {'Float32': 'F32', 'BFloat16': 'BF16', 'Float64': 'F64'}.get(ft, ft)
                   level_1 = f'{base_name}; Grid: {grid_str}'
                   level_2 = f'Advection: {advection}'
@@ -287,6 +370,14 @@ jobs:
 
                   name = f"{level_1}/{level_2}/{level_3}/{level_4}"
                   data.append({'name': name, 'unit': 'points/s', 'value': d['grid_points_per_second'], 'extra': extra})
+
+                  if advection == 'WENO5' and d.get('compile_tracing_time_seconds', 0) > 0:
+                      level_1 = f'Reactant compile time; Advection: {advection}; Grid: {grid_str}'
+                      level_2 = f'{base_name} {ft_short} {backend}'
+                      level_3 = f'{gpu}'
+                      for stage in ('tracing', 'mlir', 'xla'):
+                          name = f"{level_1}/{level_2}/{level_3}/{stage}"
+                          compile_data.append({'name': name, 'unit': 's', 'value': d[f'compile_{stage}_time_seconds'], 'extra': extra})
                   continue
 
               # We want to group benchmarks in different ways. NOTE:
@@ -311,7 +402,13 @@ jobs:
                   data.append({'name': name, 'unit': 'points/s', 'value': d['grid_points_per_second'], 'extra': extra})
                   pass
 
-              if microphysics == 'nothing':
+              # The Reactant vs vanilla sweep is the only forward case on a
+              # LatitudeLongitudeGrid, which the result name marks with _LatLon.
+              latlon = '_LatLon' in d['name']
+
+              # Without the latlon check the vanilla and Reactant points of the
+              # sweep would share a name here.
+              if microphysics == 'nothing' and not latlon:
                   level_1 = f'{base_name}; Dynamics: {dynamics}; Microphysics: {microphysics} [{ft}]'
                   level_2 = f'Advection: {advection}'
                   level_3 = f'{gpu}'
@@ -321,10 +418,10 @@ jobs:
                   data.append({'name': name, 'unit': 'points/s', 'value': d['grid_points_per_second'], 'extra': extra})
 
               # Reactant vs vanilla sweep: compare backends across grid sizes
-              # for a fixed compressible_explicit + WENO5 + 1M mixed-phase
-              # non-eq microphysics configuration.
-              if dynamics == 'compressible_explicit' and microphysics == '1M_MixedNonEquilibrium' and advection == 'WENO5':
-                  level_1 = f'{base_name}; Dynamics: {dynamics}; Microphysics: {microphysics} [{ft}]'
+              # on the AD job's physics (LatitudeLongitudeGrid, split-explicit
+              # dynamics, WENO5, no microphysics).
+              if latlon and advection == 'WENO5':
+                  level_1 = f'{base_name}; LatitudeLongitudeGrid; Dynamics: {dynamics}; Microphysics: {microphysics} [{ft}]'
                   level_2 = f'Compare backends'
                   level_3 = f'{gpu}'
                   level_4 = f'{backend} {grid_str}'
@@ -334,8 +431,39 @@ jobs:
 
           with open('github-action-benchmark.json', 'w') as f:
               json.dump(data, f)
+
+          if compile_data:
+              with open('github-action-benchmark-compile.json', 'w') as f:
+                  json.dump(compile_data, f)
+
+          if memory_data:
+              with open('github-action-benchmark-memory.json', 'w') as f:
+                  json.dump(memory_data, f)
+
+          # Per-kernel GPU times from run_benchmarks.jl --profile_kernels: one figure per
+          # configuration, one panel per grid, one line per kernel, in ms per time step
+          kernel_data = []
+          for path in sorted(glob.glob('benchmarks-*/kernel_profile.json')):
+              with open(path) as f:
+                  for d in json.load(f):
+                      base_name = d['name'].split('_')[0]
+                      grid = d['grid_size']
+                      grid_str = f"{grid[0]}x{grid[1]}x{grid[2]}"
+                      gpu = d['metadata']['gpu_name']
+                      level_1 = f"Kernel time; {base_name}; Dynamics: {d['dynamics']}; Microphysics: {d['microphysics']} [{d['float_type']}]"
+                      level_2 = f'Grid: {grid_str}'
+                      level_3 = f'{gpu}'
+                      for k in d['top_kernels']:
+                          kernel = k['name'].replace('/', '_')
+                          level_4 = kernel if len(kernel) <= 60 else kernel[:57] + '...'
+                          name = f"{level_1}/{level_2}/{level_3}/{level_4}"
+                          kernel_data.append({'name': name, 'unit': 'ms/step', 'value': 1e3 * k['total_time_seconds'] / d['time_steps']})
+
+          if kernel_data:
+              with open('github-action-benchmark-kernels.json', 'w') as f:
+                  json.dump(kernel_data, f)
       - name: "Generate token"
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         if: ${{ ! github.event.pull_request.head.repo.fork }}
         id: generate_token
         with:
@@ -371,7 +499,7 @@ jobs:
           benchmark-data-dir-path: "."
           gh-repository: "github.com/NumericalEarth/BreezeBenchmarks"
           github-token: ${{ github.event.pull_request.head.repo.fork && github.token || steps.generate_token.outputs.token }}
-          comment-always: false
+          comment-always: ${{ github.event_name == 'pull_request' }}
           summary-always: true
           alert-threshold: "110%"
           fail-on-alert: false
@@ -379,3 +507,64 @@ jobs:
           auto-push: ${{ github.event_name == 'push' }}
           max-items-in-chart: 1000
           comment-on-alert: true
+      - name: "Clean up benchmark data clone"
+        if: ${{ hashFiles('github-action-benchmark-compile.json') != '' }}
+        run: rm -rf benchmark-data-repository
+      - name: "Publish compile times"
+        if: ${{ hashFiles('github-action-benchmark-compile.json') != '' }}
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          name: Breeze.jl Compile Times
+          tool: "customSmallerIsBetter"
+          output-file-path: "github-action-benchmark-compile.json"
+          benchmark-data-dir-path: "."
+          gh-repository: "github.com/NumericalEarth/BreezeBenchmarks"
+          github-token: ${{ github.event.pull_request.head.repo.fork && github.token || steps.generate_token.outputs.token }}
+          comment-always: false
+          summary-always: true
+          # Compile times are noisier than run times
+          alert-threshold: "150%"
+          fail-on-alert: false
+          auto-push: ${{ github.event_name == 'push' }}
+          max-items-in-chart: 1000
+          comment-on-alert: false
+      - name: "Clean up benchmark data clone before kernel times"
+        if: ${{ hashFiles('github-action-benchmark-kernels.json') != '' }}
+        run: rm -rf benchmark-data-repository
+      - name: "Publish kernel times"
+        if: ${{ hashFiles('github-action-benchmark-kernels.json') != '' }}
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          name: Breeze.jl Kernel Times
+          tool: "customSmallerIsBetter"
+          output-file-path: "github-action-benchmark-kernels.json"
+          benchmark-data-dir-path: "."
+          gh-repository: "github.com/NumericalEarth/BreezeBenchmarks"
+          github-token: ${{ github.event.pull_request.head.repo.fork && github.token || steps.generate_token.outputs.token }}
+          comment-always: false
+          summary-always: true
+          alert-threshold: "150%"
+          fail-on-alert: false
+          auto-push: ${{ github.event_name == 'push' }}
+          max-items-in-chart: 1000
+          comment-on-alert: false
+      - name: "Clean up benchmark data clone before peak memory"
+        if: ${{ hashFiles('github-action-benchmark-memory.json') != '' }}
+        run: rm -rf benchmark-data-repository
+      - name: "Publish peak memory"
+        if: ${{ hashFiles('github-action-benchmark-memory.json') != '' }}
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          name: Breeze.jl Peak Memory
+          tool: "customSmallerIsBetter"
+          output-file-path: "github-action-benchmark-memory.json"
+          benchmark-data-dir-path: "."
+          gh-repository: "github.com/NumericalEarth/BreezeBenchmarks"
+          github-token: ${{ github.event.pull_request.head.repo.fork && github.token || steps.generate_token.outputs.token }}
+          comment-always: false
+          summary-always: true
+          alert-threshold: "110%"
+          fail-on-alert: false
+          auto-push: ${{ github.event_name == 'push' }}
+          max-items-in-chart: 1000
+          comment-on-alert: false

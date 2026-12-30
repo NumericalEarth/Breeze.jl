@@ -1,5 +1,7 @@
 using Breeze
 using RRTMGP, CloudMicrophysics # to load Breeze extensions
+using NumericalRadiation: NumericalRadiation # qualified: NumericalRadiation also exports a ThermodynamicConstants
+using NCDatasets # for the RRTMGP and ecCKD lookup tables
 using Documenter
 using DocumenterCitations
 using Pkg.Artifacts: ensure_artifact_installed
@@ -40,6 +42,7 @@ examples = [
     Example("Cloudy thermal bubble", "cloudy_thermal_bubble"; build_always=true, gpu=false),
     Example("Cloudy Kelvin-Helmholtz instability", "cloudy_kelvin_helmholtz"; build_always=true, gpu=false),
     Example("Baroclinic wave on the sphere", "baroclinic_wave"; build_always=true, gpu=true),
+    Example("Held-Suarez on the Yin-Yang grid", "held_suarez_yin_yang"; build_always=false, gpu=true),
     Example("Diurnal cycle of radiative convection", "radiative_convection"; build_always=false, gpu=true),
     Example("Shallow cumulus convection (BOMEX)", "bomex"; build_always=true, gpu=true),
     Example("Precipitating shallow cumulus (RICO)", "rico"; build_always=false, gpu=true),
@@ -50,9 +53,9 @@ examples = [
     Example("Single-column boundary layer with a prognostic-TKE closure", "single_column_tke_boundary_layer"; build_always=true, gpu=false),
     Example("Single-column ensemble", "single_column_ensemble"; build_always=true, gpu=false),
     Example("Stationary parcel model", "stationary_parcel_model"; build_always=true, gpu=false),
-    Example("Rising parcel: adiabatic ascent", "rising_parcels"; build_always=true, gpu=false),
+    Example("Rising dry and cloudy parcels", "rising_parcels"; build_always=true, gpu=false),
     Example("Acoustic wave in shear layer", "acoustic_wave"; build_always=true, gpu=false),
-    Example("Cloud formation in prescribed updraft", "kinematic_driver"; build_always=true, gpu=false),
+    Example("P3 microphysics in a prescribed updraft", "kinematic_driver"; build_always=true, gpu=false),
     Example("Schär mountain wave with terrain-following coordinates", "two_dimension_mountain_wave"; build_always=false, gpu=true),
     Example("Splitting supercell", "splitting_supercell"; build_always=false, gpu=true),
     Example("Tropical cyclone world", "tropical_cyclone_world"; build_always=false, gpu=true),
@@ -68,6 +71,7 @@ example_pages = ["Overview" => joinpath("literated", "index.md");
 # concurrent downloads, or examples and doctests not liking the extra messages
 # printed to screen during the download.
 ensure_artifact_installed("P3_lookup_tables", joinpath(dirname(@__DIR__), "Artifacts.toml"))
+ensure_artifact_installed("ecrad_data", joinpath(pkgdir(NumericalRadiation), "Artifacts.toml"))
 
 # Use a different semaphore for CPU and GPU examples, but will keep the maximum
 # of concurrent tasks running at all time to the number of threads.  This is
@@ -78,7 +82,14 @@ ncpu = max(1, (tot_threads * 2) ÷ 3)
 ngpu = max(1, tot_threads - ncpu)
 cpu_semaphore = Base.Semaphore(ncpu)
 gpu_semaphore = Base.Semaphore(ngpu)
-@time "literate" @sync for example in examples
+
+# Launch the slowest examples first, so that none of them starts late and then runs alone at the
+# end of the build. The others follow in page order, which this does not change.
+slowest_examples = ["single_column_tke_boundary_layer", "held_suarez_yin_yang", "baroclinic_wave",
+                    "rico", "tropical_cyclone_world"]
+launch_rank(example) = something(findfirst(==(example.basename), slowest_examples), length(slowest_examples) + 1)
+
+@time "literate" @sync for example in sort(examples; by=launch_rank)
     script_file = example.basename * ".jl"
     script_path = joinpath(examples_src_dir, script_file)
     Threads.@spawn :interactive Base.acquire(example.gpu ? gpu_semaphore : cpu_semaphore) do
@@ -89,8 +100,9 @@ end
 modules = Module[]
 BreezeRRTMGPExt = isdefined(Base, :get_extension) ? Base.get_extension(Breeze, :BreezeRRTMGPExt) : Breeze.BreezeRRTMGPExt
 BreezeCloudMicrophysicsExt = isdefined(Base, :get_extension) ? Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt) : Breeze.BreezeCloudMicrophysicsExt
+BreezeNumericalRadiationExt = isdefined(Base, :get_extension) ? Base.get_extension(Breeze, :BreezeNumericalRadiationExt) : Breeze.BreezeNumericalRadiationExt
 
-for m in [Breeze, BreezeRRTMGPExt, BreezeCloudMicrophysicsExt]
+for m in [Breeze, BreezeRRTMGPExt, BreezeCloudMicrophysicsExt, BreezeNumericalRadiationExt]
     if !isnothing(m)
         push!(modules, m)
     end
@@ -124,7 +136,7 @@ end
 
 function write_api_md()
     modules = get_submodules(Breeze)
-    append!(modules, [BreezeRRTMGPExt, BreezeCloudMicrophysicsExt])
+    append!(modules, [BreezeRRTMGPExt, BreezeCloudMicrophysicsExt, BreezeNumericalRadiationExt])
     io = IOBuffer()
 
     println(io, """
@@ -187,7 +199,9 @@ makedocs(
         ;
         size_threshold_warn = 2 ^ 19, # 512 KiB
         size_threshold = 2 ^ 20, # 1 MiB
-        size_threshold_ignore = ["api.md"], # auto-generated, grows with the docstring count
+        # api.md is auto-generated and grows with the docstring count; the single-column closure
+        # example carries five figures, two of them 83-member heatmaps
+        size_threshold_ignore = ["api.md", "literated/single_column_tke_boundary_layer.md"],
         prettyurls = get(ENV, "CI", "false") == "true",
     ),
     pages=[
@@ -223,6 +237,7 @@ makedocs(
             "Governing equations" => "dycore_equations_algorithms.md",
             "Anelastic dynamics" => "anelastic_dynamics.md",
             "Compressible dynamics" => "compressible_dynamics.md",
+            "Round-off in reduced precision" => "round_off.md",
             "Single column mode" => "single_column_mode.md",
             "Terrain-following coordinates" => "terrain_following_coordinates.md",
         ],
@@ -235,6 +250,8 @@ makedocs(
         "Contributors guide" => "contributing.md",
     ],
     linkcheck = true,
+    # The CM1 test pages time out from CI runners
+    linkcheck_ignore = [r"www2\.mmm\.ucar\.edu/people/bryan/cm1"],
     draft = false,
     doctest = true,
 )

@@ -15,9 +15,15 @@ using .BreezeCloudMicrophysicsExt:
     TwoMomentCategories,
     two_moment_cloud_microphysics_categories,
     AerosolActivation,
-    default_aerosol_activation
+    WarmPhaseTwoMomentState,
+    aerosol_activation_mass_tendency,
+    aerosol_activated_fraction,
+    default_aerosol_activation,
+    max_supersaturation_breeze
 
 using Breeze.Microphysics: ConstantRateCondensateFormation
+using Breeze.Thermodynamics: LiquidIcePotentialTemperatureState, MoistureMassFractions, PlanarLiquidSurface,
+                             density, saturation_specific_humidity, with_temperature
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Oceananigans.Operators: ℑzᵃᵃᶠ
 
@@ -343,6 +349,58 @@ end
 #####
 ##### Aerosol activation tests
 #####
+
+@testset "Aerosol activation mass tendency keeps the float type [$FT]" for FT in all_float_types()
+    constants = ThermodynamicConstants(FT)
+    categories = two_moment_cloud_microphysics_categories(FT)
+    aerosol_activation = categories.aerosol_activation
+    T = FT(285)
+    p = FT(90000)
+    velocities = (; u = zero(FT), v = zero(FT), w = FT(1))
+    ℳ = WarmPhaseTwoMomentState(zero(FT), zero(FT), zero(FT), zero(FT), FT(1e8), velocities)
+
+    # Supersaturated air activates droplets at the Köhler radius; subsaturated air falls back
+    # to the nucleation radius, which must keep the float type too.
+    for supersaturation in (FT(0.005), FT(-0.05))
+        q₀ = MoistureMassFractions(FT(0.01), zero(FT), zero(FT))
+        ρ = density(with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q₀, FT(1e5), p), T, constants), constants)
+        qᵛ = (1 + supersaturation) * saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
+        q = MoistureMassFractions(qᵛ, zero(FT), zero(FT))
+        𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, FT(1e5), p), T, constants)
+        tendency = @inferred aerosol_activation_mass_tendency(aerosol_activation, categories.air,
+                                                              density(𝒰, constants), ℳ, 𝒰, constants)
+        @test tendency isa FT
+        @test isfinite(tendency)
+    end
+end
+
+@testset "Maximum supersaturation is zero in a dry updraft [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    categories = two_moment_cloud_microphysics_categories(FT)
+    aerosol_activation = categories.aerosol_activation
+    T = FT(273.16)
+    p = FT(1e5)
+
+    function maximum_supersaturation(qᵛ, w)
+        q = MoistureMassFractions(qᵛ, zero(FT), zero(FT))
+        𝒰 = with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, FT(1e5), p), T, constants)
+        ρ = density(𝒰, constants)
+        velocities = (; u = zero(FT), v = zero(FT), w)
+        ℳ = WarmPhaseTwoMomentState(zero(FT), zero(FT), zero(FT), zero(FT), FT(1e8) / ρ, velocities)
+        Sᵐᵃˣ = max_supersaturation_breeze(aerosol_activation, categories.air, ρ, ℳ, 𝒰, constants)
+        fᵃᶜᵗ = aerosol_activated_fraction(aerosol_activation, categories.air, ρ, ℳ, 𝒰, constants)
+        return Sᵐᵃˣ, fᵃᶜᵗ
+    end
+
+    # Rising dry air has neither adiabatic vapor forcing nor condensate sinks.
+    @test maximum_supersaturation(zero(FT), FT(2)) == (0, 0)
+    @test maximum_supersaturation(zero(FT), zero(FT)) == (0, 0)
+
+    # A moist updraft still activates.
+    Sᵐᵃˣ, fᵃᶜᵗ = maximum_supersaturation(FT(1e-3), FT(2))
+    @test Sᵐᵃˣ > 0
+    @test 0 < fᵃᶜᵗ < 1
+end
 
 @testset "AerosolActivation construction [$FT]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT

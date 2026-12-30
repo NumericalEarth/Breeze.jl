@@ -7,7 +7,8 @@ function AtmosphereModels.precipitation_rate(model, microphysics::OneMomentLiqui
     qᶜˡ = model.microphysical_fields.qᶜˡ
     ρqʳ = model.microphysical_fields.ρqʳ
     ρ = total_density(model.dynamics)
-    kernel = OneMomentPrecipitationRateKernel(microphysics.categories, qᶜˡ, ρqʳ, ρ)
+    w = model.velocities.w
+    kernel = OneMomentPrecipitationRateKernel(microphysics.categories, qᶜˡ, ρqʳ, ρ, w)
     op = KernelFunctionOperation{Center, Center, Center}(kernel, grid)
     return Field(op)
 end
@@ -19,30 +20,33 @@ AtmosphereModels.precipitation_rate(model, ::OneMomentCloudMicrophysics, ::Val{:
 ##### Precipitation rate kernel (shared by all 1M schemes)
 #####
 
-struct OneMomentPrecipitationRateKernel{C, QL, RR, RS}
+struct OneMomentPrecipitationRateKernel{C, QL, RR, RS, W}
     categories :: C
     cloud_liquid :: QL
     rain_density :: RR
     density :: RS
+    vertical_velocity :: W
 end
 
 Adapt.adapt_structure(to, k::OneMomentPrecipitationRateKernel) =
     OneMomentPrecipitationRateKernel(adapt(to, k.categories),
                                       adapt(to, k.cloud_liquid),
                                       adapt(to, k.rain_density),
-                                      adapt(to, k.density))
+                                      adapt(to, k.density),
+                                      adapt(to, k.vertical_velocity))
 
 @inline function (k::OneMomentPrecipitationRateKernel)(i, j, k_idx, grid)
     categories = k.categories
     @inbounds qᶜˡ = k.cloud_liquid[i, j, k_idx]
     @inbounds ρqʳ = k.rain_density[i, j, k_idx]
     @inbounds ρ = k.density[i, j, k_idx]
+    w = ℑzᵃᵃᶜ(i, j, k_idx, grid, k.vertical_velocity)
 
     qʳ = ρqʳ / ρ
     parameters = categories.parameters
 
     # Autoconversion: cloud liquid → rain
-    Sᵃᶜⁿᵛ = liquid_autoconversion(parameters, qᶜˡ)
+    Sᵃᶜⁿᵛ = liquid_autoconversion(parameters, qᶜˡ, w)
 
     # Accretion: cloud liquid captured by falling rain
     Sᵃᶜᶜ = cloud_precipitation_accretion(
@@ -102,7 +106,10 @@ end
     q   = ρq / ρ
     n0  = get_n0(k.pdf, q, ρ)
     λ⁻¹ = lambda_inverse(k.pdf, k.mass, q, ρ)
-    return n0 * λ⁻¹
+
+    # `lambda_inverse` floors the slope to protect rate denominators, so n0 · λ⁻¹
+    # is positive even when there is no precipitation mass. An empty reservoir holds no particles.
+    return ifelse(ρq > 0, n0 * λ⁻¹, zero(ρq))
 end
 
 #####
@@ -215,5 +222,6 @@ function Base.show(io::IO, bμp::BulkMicrophysics{<:Any, <:CM1MCategories})
           "│   ├── ρᵢ:     ", prettysummary(snow.ρᵢ), '\n',
           "│   └── aspr:   ", prettysummary(snow.aspr), '\n',
           "├── freezing_temperature: ", prettysummary(bμp.categories.freezing_temperature), '\n',
+          "├── τⁿᵘᵐ: ", prettysummary(bμp.categories.τⁿᵘᵐ), '\n',
           "└── velocities: ", prettysummary(bμp.categories.hydrometeor_velocities))
 end

@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze: SpecificForcing
-using Breeze.AtmosphereModels: dynamics_density, is_density_tendency_forcing, total_density
+using Breeze.AtmosphereModels: continuity_density, is_density_tendency_forcing, total_density
 using Oceananigans: Oceananigans, prognostic_fields
 using Oceananigans.Forcings: MultipleForcings, Relaxation
 using Oceananigans.Fields: interior
@@ -59,22 +59,8 @@ end
 ##### Numerical correctness: anelastic Center- and Face-located forcings
 #####
 
-@testset "Specific θ forcing produces ρᵣ * F tendency [$(FT)]" for FT in test_float_types()
-    Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(4, 4, 4), x=(0, 100), y=(0, 100), z=(0, 100))
-
-    F_θ = FT(-1e-5)  # specific potential-temperature tendency, K/s
-    model = AtmosphereModel(grid; forcing=(; θ=Returns(F_θ)))
-    θ₀ = model.dynamics.reference_state.potential_temperature
-    set!(model; θ=θ₀)
-
-    # The kernel writes ρᵣ * F_θ into Gρθ
-    update_state!(model)
-    Gρθ = interior(model.timestepper.Gⁿ.ρθ) |> Array
-    ρᵣ = interior(model.dynamics.reference_state.density) |> Array
-    expected = ρᵣ .* F_θ
-    @test maximum(abs.(Gρθ .- expected)) < eps(FT) * 100
-end
+# The ρᵣ weighting of a specific θ forcing is pinned by "Specific-key path matches manual ρᵣ * field
+# under ρ-key" and "Specific-keyed Relaxation relaxes the specific variable".
 
 @testset "Unprefixed-tracer forcing wraps in SpecificForcing [$(FT)]" for FT in test_float_types()
     # A user tracer named `:c` (no `ρ` prefix) is itself in specific form, so any forcing
@@ -213,7 +199,7 @@ end
 ##### Compressible: ρ varies in (x, y, z, t)
 #####
 
-@testset "Specific θ forcing under compressible dynamics [$(FT)]" for FT in test_float_types()
+@testset "Specific forcing selects the compressible weighting density [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch;
                            size = (8, 8, 8), halo = (5, 5, 5),
@@ -226,56 +212,35 @@ end
                                     base_pressure = FT(1e5),
                                     standard_pressure = FT(1e5))
 
-    F_θ = FT(-1e-5)
-    model = AtmosphereModel(grid; dynamics, forcing=(; θ=Returns(F_θ)))
-    @test model.forcing.ρθ isa SpecificForcing
-
-    set!(model, ρ = (x, y, z) -> FT(1.2),
-                θ = (x, y, z) -> FT(300))
-    update_state!(model)
-
-    Gρθ = interior(model.timestepper.Gⁿ.ρθ) |> Array
-    ρ = interior(Breeze.AtmosphereModels.dynamics_density(model.dynamics)) |> Array
-    expected = ρ .* F_θ
-    @test maximum(abs.(Gρθ .- expected)) < eps(FT) * 100
-end
-
-@testset "Specific forcing selects the compressible density carrier [$(FT)]" for FT in test_float_types()
-    Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch;
-                           size = (8, 8, 8), halo = (5, 5, 5),
-                           x = (0, 100), y = (0, 100), z = (0, 100),
-                           topology = (Periodic, Periodic, Bounded))
-
-    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps = 2,
-                                                                    damping = NoDivergenceDamping());
-                                    reference_potential_temperature = FT(300),
-                                    base_pressure = FT(1e5),
-                                    standard_pressure = FT(1e5))
-
+    # The scalar tendencies are read from `Gⁿ` after `update_state!` below, which builds them only
+    # with pre-loop scalar tendencies: by default the split-explicit time stepper builds them after
+    # each stage's acoustic loop instead.
     F = FT(1e-5)
     model = AtmosphereModel(grid;
                             dynamics,
                             tracers = :c,
+                            timestepper_kwargs = (; post_loop_scalar_tendencies = false),
                             forcing = (; u=Returns(F),
                                          θ=Returns(F),
                                          E=Returns(zero(FT)),
                                          qᵛ=Returns(F),
                                          c=Returns(F)))
 
-    ρᵈ = dynamics_density(model.dynamics)
+    ρᵈ = continuity_density(model.dynamics)
     ρ = total_density(model.dynamics)
     @test ρ !== ρᵈ
 
-    # Momentum and both thermodynamic forcing channels carry dry-air-coupled
-    # conserved variables; moisture and passive tracers carry total-air fractions.
+    # Momentum and the thermodynamic variable are dry-air-coupled conserved variables; moisture,
+    # passive tracers, and the specific energy forcing E (a heating per unit total mass) carry
+    # total-air fractions.
     @test model.forcing.ρu.density === ρᵈ
+    @test model.forcing.ρθ isa SpecificForcing
     @test model.forcing.ρθ.density === ρᵈ
-    @test model.forcing.ρE.density === ρᵈ
+    @test model.forcing.ρE.density === ρ
     @test model.forcing.ρqᵛ.density === ρ
     @test model.forcing.c.density === ρ
 
-    # Make the two carriers observably different and verify the total-density
+    # Make the two densities observably different and verify the total-density
     # multiplier reaches the scalar tendency kernels.
     set!(model, ρ=FT(1.25), qᵛ=FT(0.2), θ=FT(300))
     update_state!(model)
@@ -287,8 +252,23 @@ end
 
     Gρqᵛ = interior(model.timestepper.Gⁿ.ρqᵛ) |> Array
     Gρc = interior(model.timestepper.Gⁿ.c) |> Array
+    Gρθ = interior(model.timestepper.Gⁿ.ρθ) |> Array
+    @test maximum(abs.(Gρθ .- ρᵈ_values .* F)) < eps(FT) * 100 # E adds nothing: it is zero
     @test maximum(abs.(Gρqᵛ .- ρ_values .* F)) < eps(FT) * 100
     @test maximum(abs.(Gρc .- ρ_values .* F)) < eps(FT) * 100
+
+    # A specific heating Ė under E must heat exactly like the volumetric ρ Ė under ρE.
+    Ė = FT(1e-2)
+    heated_models = map(((; E=Returns(Ė)), (; ρE=Returns(FT(1.25) * Ė)))) do energy_forcing
+        heated_model = AtmosphereModel(grid; dynamics, forcing=energy_forcing)
+        set!(heated_model, ρ=FT(1.25), qᵛ=FT(0.2), θ=FT(300))
+        update_state!(heated_model)
+        interior(heated_model.timestepper.Gⁿ.ρθ) |> Array
+    end
+
+    Gρθ_specific, Gρθ_volumetric = heated_models
+    @test maximum(abs, Gρθ_volumetric) > 0
+    @test maximum(abs.(Gρθ_specific .- Gρθ_volumetric)) < eps(FT) * 100 * maximum(abs, Gρθ_volumetric)
 end
 
 #####

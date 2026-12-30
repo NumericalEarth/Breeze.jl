@@ -18,9 +18,9 @@ using Breeze.Thermodynamics:
     equilibrated_surface
 
 using Breeze.Solvers: SecantSolver, secant_solve, materialize_solver
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
 using Oceananigans: Oceananigans, CenterField
-using DocStringExtensions: TYPEDSIGNATURES
 
 struct SaturationAdjustment{E, S}
     equilibrium :: E
@@ -30,7 +30,7 @@ end
 const SA = SaturationAdjustment
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `SaturationAdjustment` microphysics representing an instantaneous adjustment
 to `equilibrium` between condensates and water vapor, computed by a secant iteration
@@ -50,7 +50,8 @@ The options for `equilibrium` are:
 
 The options for `solver` are [`SecantSolver`](@ref) (default:
 `SecantSolver(abstol=1e-4, maxiter=20)`, an absolute tolerance on the temperature-like
-residual in Kelvin) and [`FixedIterations`](@ref Breeze.Solvers.FixedIterations), which performs a fixed number of secant
+residual in Kelvin, floored at the residual's rounding noise, about 1e-3 K in `Float32`)
+and [`FixedIterations`](@ref Breeze.Solvers.FixedIterations), which performs a fixed number of secant
 steps with no convergence test (the form required for Reactant tracing and cheap
 reverse-mode differentiation).
 """
@@ -74,7 +75,8 @@ end
 # No condensate sediments under saturation adjustment; the generic fallback stands.
 
 # SaturationAdjustment operates through the thermodynamic state adjustment pathway,
-# so no explicit model update is needed.
+# so neither an explicit update nor a kernel adding zero to the moisture tendency is needed.
+AtmosphereModels.compute_microphysical_tendencies!(::SaturationAdjustment, model) = nothing
 AtmosphereModels.microphysics_model_update!(::SaturationAdjustment, model) = nothing
 
 #####
@@ -154,6 +156,24 @@ end
     return MoistureMassFractions(qᵛ, qˡ, qⁱ)
 end
 
+# A change of the equilibrium moisture ρqᵉ at fixed temperature is vapor in unsaturated air. In
+# saturated air the vapor is held at saturation, which depends on the temperature alone, so the
+# change is cloud condensate, with the liquid fraction of the cloud the equilibrium diagnosed.
+@inline AtmosphereModels.prognostic_moisture_phase_fractions(i, j, k, grid, ::SA, μ, q) =
+    equilibrium_moisture_phase_fractions(q.liquid, q.ice)
+
+# In such cells the pressure re-diagnosed is that of the partition this equilibrium adjusts to.
+@inline AtmosphereModels.saturation_adjusted_equilibrium(μ::SA) = μ.equilibrium
+
+@inline function equilibrium_moisture_phase_fractions(qᶜˡ, qᶜⁱ)
+    qᶜ = qᶜˡ + qᶜⁱ
+    saturated = qᶜ > 0
+    λ = qᶜˡ / ifelse(saturated, qᶜ, one(qᶜ))
+    return (ifelse(saturated, zero(λ), one(λ)),
+            ifelse(saturated, λ, zero(λ)),
+            ifelse(saturated, 1 - λ, zero(λ)))
+end
+
 # State-based moisture fractions for saturation adjustment (used by parcel models).
 # The moisture fractions come from the thermodynamic state after adjustment.
 # Since NothingMicrophysicalState has no prognostic variables, we return all vapor.
@@ -195,10 +215,15 @@ end
 
 @inline saturation_adjustment_residual(T, 𝒰::ARPS, constants) = T - temperature(𝒰, constants)
 
-# At fixed density, solve θˡⁱ(T, ρ, q) - θ₀ = 0 directly. Reusing with_temperature
-# preserves the equation of state without nesting the θˡⁱ-to-T inversion in the secant solve.
+# Compare θ(T) with θ(T₁), T₁ being the temperature the dynamics diagnose with the state's own
+# inversion; the stored θ matches only a converged one. θ(T) increases strictly at fixed density
+# and composition, so the residual vanishes exactly at T = T₁, and the θ form keeps fixed-count
+# secant solves well conditioned. The cost is one inversion per residual evaluation.
 @inline function saturation_adjustment_residual(T, 𝒰::LiquidIceDensityState, constants)
-    return with_temperature(𝒰, T, constants).potential_temperature - 𝒰.potential_temperature
+    T₁ = temperature(𝒰, constants)
+    θ = with_temperature(𝒰, T, constants).potential_temperature
+    θ₁ = with_temperature(𝒰, T₁, constants).potential_temperature
+    return θ - θ₁
 end
 
 # This function allows saturation adjustment to be used as a microphysics scheme directly
@@ -209,13 +234,15 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the saturation-adjusted thermodynamic state using a secant iteration.
 
 The state selects the constraint: fixed pressure for reference-pressure states, or fixed
 density with pressure `p = ρ Rᵐ T` for `LiquidIceDensityState`. The conserved
 thermodynamic variable, initial temperature guesses, and solver are retained in either case.
+The residual uses the state's selected temperature inversion, including non-iterated and
+fixed-iteration inversions, so equilibrium is evaluated at the returned temperature.
 
 `precipitation = (qʳ, qˢⁿ)` specifies fixed rain and snow mass fractions, included in
 the state's total water, heat capacity, gas constant, and latent energy.
@@ -263,7 +290,7 @@ the state's total water, heat capacity, gas constant, and latent energy.
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Perform saturation adjustment and return the temperature
 associated with the adjusted state.
@@ -275,3 +302,9 @@ end
 
 # When no microphysics adjustment is needed
 compute_temperature(𝒰₀, ::Nothing, constants) = temperature(𝒰₀, constants)
+
+# Saturation adjustment removes the vapor excess instantly: the phase relaxation rate is infinite.
+@inline AtmosphereModels.phase_relaxation_rate(i, j, k, grid, ::SaturationAdjustment, μ, 𝒰, constants) =
+    convert(eltype(grid), Inf)
+
+AtmosphereModels.instantaneous_phase_relaxation(::SaturationAdjustment) = true

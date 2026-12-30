@@ -2,7 +2,12 @@
 ##### BulkSensibleHeatFluxFunction
 #####
 
-struct PotentialTemperatureFlux end
+# The surface difference a bulk sensible-heat flux forms: in θˡⁱ, defined with the Exner exponent
+# of the formulation, or in static energy.
+struct PotentialTemperatureFlux{E}
+    exner_exponent :: E
+end
+
 struct StaticEnergyFlux end
 
 struct BulkSensibleHeatFluxFunction{S, C, G, T, SP, TC, F, FV, FS, M}
@@ -19,12 +24,12 @@ struct BulkSensibleHeatFluxFunction{S, C, G, T, SP, TC, F, FV, FS, M}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 A bulk sensible heat flux function. The flux is computed as:
 
 ```math
-J = - ρˢ Cᵀ |U| Δϕ
+J = - qᵈ ρˢ Cᵀ |U| Δϕ
 ```
 
 where ``Cᵀ`` is the transfer coefficient, ``|U|`` is the wind speed tangential to the
@@ -42,6 +47,11 @@ the complete difference ``Δϕ`` is sampled at the filter height and filtered in
 Here ``pˢ`` is the actual surface pressure, while ``pˢᵗ`` is the fixed reference pressure
 used to define potential temperature.
 
+``ρˢ Cᵀ |U| Δϕ`` is a flux of ``ϕ`` per unit mass of the air mixture, while the flux lands on the
+continuity-density-weighted ``ρᵈ ϕ``, so it carries the near-wall dry-air mass fraction
+``qᵈ = ρᵈ / ρ``, as [`EnergyFluxBoundaryCondition`](@ref) and the interior heating do;
+``qᵈ = 1`` on the anelastic core.
+
 The flux may be placed on any of the six boundaries of a bounded domain. The sign above
 is for the bottom; on every wall the flux carries heat *into* the domain when the wall is
 warmer than the adjacent air.
@@ -52,7 +62,11 @@ thermodynamic formulation.
 # Keyword Arguments
 
 - `coefficient`: The sensible heat transfer coefficient.
-- `gustiness`: Minimum wind speed to prevent singularities (default: `0`).
+- `gustiness`: The gustiness ``Uᵍ`` added to the resolved wind, ``|U| = \\sqrt{u² + v² + Uᵍ²}``,
+               in the flux and in a [`PolynomialCoefficient`](@ref) alike: a number, a
+               [`TKEGustiness`](@ref), or the default [`DefaultGustiness`](@ref), which the
+               model replaces with a `TKEGustiness` under a `TKEBasedTurbulenceClosure` and with
+               `0` otherwise.
 - `surface_temperature`: The wall temperature. Can be a `Field`, a `Function`, or a `Number`.
                          Functions are evaluated at the wall at every time step with the
                          non-`Flat` coordinates of the wall followed by the time, as for
@@ -65,7 +79,7 @@ thermodynamic formulation.
                          with the same parameters (e.g., `height`, `timescale`) as `filtered_velocities`.
                          Filtering is supported on the bottom boundary only.
 """
-function BulkSensibleHeatFluxFunction(; coefficient, gustiness=0, surface_temperature, filtered_velocities=nothing)
+function BulkSensibleHeatFluxFunction(; coefficient, gustiness=DefaultGustiness(), surface_temperature, filtered_velocities=nothing)
     return BulkSensibleHeatFluxFunction(nothing, coefficient, gustiness, surface_temperature,
                                         nothing, nothing, nothing, filtered_velocities, nothing, nothing)
 end
@@ -84,18 +98,15 @@ Adapt.adapt_structure(to, bf::BulkSensibleHeatFluxFunction) =
 
 Base.summary(bf::BulkSensibleHeatFluxFunction) =
     string("BulkSensibleHeatFluxFunction(coefficient=", bf.coefficient,
-           ", gustiness=", bf.gustiness, ")")
+           ", gustiness=", prettysummary(bf.gustiness), ")")
 
-# Compute the thermodynamic variable difference at the wall.
-# Default to potential temperature flux when formulation is not set (ρθ BCs passed directly).
-@inline bulk_sensible_heat_difference(i, j, k, grid, side, ::Nothing, bf, Tˢ, fields, pˢ, ::Nothing) =
-    bulk_sensible_heat_difference(i, j, k, grid, side, PotentialTemperatureFlux(), bf, Tˢ, fields, pˢ, nothing)
-
-@inline function wall_potential_temperature(i, j, k, grid, bf, Tˢ, fields, pˢ)
+# Compute the thermodynamic variable difference at the wall. The model constructor sets the
+# formulation (`set_sensible_heat_formulation_bcs`), so an unset one has no method.
+@inline function wall_potential_temperature(i, j, k, grid, bf, Tˢ, fields, pˢ, κ̂)
     pˢᵗ = bf.standard_pressure
     constants = bf.thermodynamic_constants
     q = wall_moisture_fractions(i, j, k, grid, bf.microphysics, fields)
-    return potential_temperature_from_temperature(Tˢ, pˢ, pˢᵗ, constants, q)
+    return potential_temperature_from_temperature(Tˢ, pˢ, pˢᵗ, constants, q, κ̂)
 end
 
 # The total air density `fields.ρ` (from `dynamics_thermodynamic_fields`) converts the
@@ -109,9 +120,9 @@ end
 end
 
 # No filtered scalar: read from the near-wall cell of the 3D field
-@inline function bulk_sensible_heat_difference(i, j, k, grid, side, ::PotentialTemperatureFlux, bf, Tˢ, fields, pˢ, ::Nothing)
+@inline function bulk_sensible_heat_difference(i, j, k, grid, side, flux::PotentialTemperatureFlux, bf, Tˢ, fields, pˢ, ::Nothing)
     θ = @inbounds fields.θ[i, j, k]
-    return θ - wall_potential_temperature(i, j, k, grid, bf, Tˢ, fields, pˢ)
+    return θ - wall_potential_temperature(i, j, k, grid, bf, Tˢ, fields, pˢ, flux.exner_exponent)
 end
 
 # The filtered scalar stores the complete thermodynamic difference.
@@ -142,16 +153,20 @@ end
     Tˢ = wall_value(ℓ, m, grid, side, bf.surface_temperature, clock)
 
     U² = wall_wind_speed²(i, j, k, grid, side, nothing, fields, bf.filtered_velocities)
-    Ũ = sqrt(U² + bf.gustiness^2)
+    Uᵍ² = gustiness_squared(i, j, k, grid, bf.gustiness, fields)
+    Ũ = sqrt(U² + Uᵍ²)
 
     constants = bf.thermodynamic_constants
     pˢ = wall_air_pressure(i, j, k, grid, side, nothing, fields, constants)
     ρˢ = surface_density(pˢ, Tˢ, constants)
 
-    Cᵀ = bulk_coefficient(i, j, k, grid, side, bf.coefficient, fields, Tˢ, bf.filtered_velocities, pˢ)
+    Cᵀ = bulk_coefficient(i, j, k, grid, side, bf.coefficient, fields, Tˢ, bf.filtered_velocities, pˢ, Uᵍ²)
 
     Δϕ = bulk_sensible_heat_difference(i, j, k, grid, side, bf.formulation, bf, Tˢ, fields, pˢ, bf.filtered_scalar)
-    return outward_flux_sign(side) * ρˢ * Cᵀ * Ũ * Δϕ
+
+    # ϕ is per unit mixture mass and ρᵈ ϕ is the prognostic variable (ρθ = ρᵈ θ, ρs = ρᵈ s)
+    qᵈ = @inbounds fields.ρᵈ[i, j, k] / fields.ρ[i, j, k]
+    return outward_flux_sign(side) * qᵈ * ρˢ * Cᵀ * Ũ * Δϕ
 end
 
 const BulkSensibleHeatFluxBoundaryCondition = BoundaryCondition{<:Flux, <:BulkSensibleHeatFluxFunction}
@@ -174,9 +189,7 @@ struct BulkVaporFluxFunction{S, C, G, T, H, TC, SF, M, FV, FS}
 end
 
 """
-    BulkVaporFluxFunction(; coefficient, gustiness=0, surface_temperature,
-                            surface_relative_humidity=1, moisture_availability=nothing,
-                            filtered_velocities=nothing)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Create a bulk vapor flux function for computing wall moisture fluxes.
 The flux is computed as:
@@ -202,7 +215,11 @@ moister than the adjacent air.
 # Keyword Arguments
 
 - `coefficient`: The vapor transfer coefficient.
-- `gustiness`: Minimum wind speed to prevent singularities (default: `0`).
+- `gustiness`: The gustiness ``Uᵍ`` added to the resolved wind, ``|U| = \\sqrt{u² + v² + Uᵍ²}``,
+               in the flux and in a [`PolynomialCoefficient`](@ref) alike: a number, a
+               [`TKEGustiness`](@ref), or the default [`DefaultGustiness`](@ref), which the
+               model replaces with a `TKEGustiness` under a `TKEBasedTurbulenceClosure` and with
+               `0` otherwise.
 - `surface_temperature`: The wall temperature. Can be a `Field`, a `Function`, or a `Number`.
                          Used to compute the saturation specific humidity at the wall.
                          Functions take the non-`Flat` coordinates of the wall followed by
@@ -223,7 +240,7 @@ moister than the adjacent air.
                          with the same parameters (e.g., `height`, `timescale`) as `filtered_velocities`.
                          Filtering is supported on the bottom boundary only.
 """
-function BulkVaporFluxFunction(; coefficient, gustiness=0, surface_temperature,
+function BulkVaporFluxFunction(; coefficient, gustiness=DefaultGustiness(), surface_temperature,
                                  surface_relative_humidity=1, moisture_availability=nothing,
                                  filtered_velocities=nothing)
     isnothing(moisture_availability) || 0 ≤ moisture_availability ≤ 1 ||
@@ -268,12 +285,14 @@ end
     Δq = bulk_vapor_difference(i, j, k, fields, bf.filtered_scalar, qᵛˢ)
 
     U² = wall_wind_speed²(i, j, k, grid, side, nothing, fields, bf.filtered_velocities)
-    Ũ = sqrt(U² + bf.gustiness^2)
+    Uᵍ² = gustiness_squared(i, j, k, grid, bf.gustiness, fields)
+    Ũ = sqrt(U² + Uᵍ²)
 
-    Cᵛ = bulk_coefficient(i, j, k, grid, side, bf.coefficient, fields, Tˢ, bf.filtered_velocities, pˢ)
+    Cᵛ = bulk_coefficient(i, j, k, grid, side, bf.coefficient, fields, Tˢ, bf.filtered_velocities, pˢ, Uᵍ²)
 
     # Over the wet fraction β of the wall the air in contact with it holds qᵛˢ = ℋˢ qᵛ⁺(Tˢ), and
     # over the dry fraction the humidity of the air itself, so that qᵛ - qˢ = β (qᵛ - qᵛˢ)
+    # The vapor density ρqᵛ is per unit total mass (qᵛ = ρqᵛ / ρ), so no dry-air weighting applies.
     β = bf.moisture_availability
     return outward_flux_sign(side) * ρˢ * Cᵛ * Ũ * β * Δq
 end
@@ -303,16 +322,17 @@ const BulkVaporFluxBoundaryCondition = BoundaryCondition{<:Flux, <:BulkVaporFlux
 #####
 
 """
-    BulkSensibleHeatFlux(; coefficient, gustiness=0, surface_temperature)
+    BulkSensibleHeatFlux(; coefficient, gustiness=DefaultGustiness(), surface_temperature)
 
 Create a `FluxBoundaryCondition` for wall sensible heat flux, on any of the six boundaries.
 
 The bulk formula computes
 ```math
-J = -ρˢ Cᵀ |U| Δϕ
+J = -qᵈ ρˢ Cᵀ |U| Δϕ
 ```
 where ``Δϕ`` depends on the thermodynamic formulation: ``Δθ`` for potential
-temperature or ``Δs`` for static energy. The formulation is set automatically
+temperature or ``Δs`` for static energy, and ``qᵈ = ρᵈ / ρ`` is the near-wall dry-air
+mass fraction (``1`` on the anelastic core). The formulation is set automatically
 during model construction.
 
 See [`BulkSensibleHeatFluxFunction`](@ref) for details.
@@ -339,7 +359,7 @@ end
 
 """
     BulkVaporFlux(; coefficient, surface_temperature, surface_relative_humidity=1,
-                    moisture_availability=nothing, gustiness=0)
+                    moisture_availability=nothing, gustiness=DefaultGustiness())
 
 Create a `FluxBoundaryCondition` for wall moisture flux, on any of the six boundaries.
 

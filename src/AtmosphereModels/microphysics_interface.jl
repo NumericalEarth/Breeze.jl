@@ -26,9 +26,10 @@
 using Breeze.Thermodynamics: MoistureMassFractions
 using Breeze.Utils: sum_properties
 
+using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.BoundaryConditions: BoundaryCondition, NormalFlow
-using Oceananigans.Fields: set!, ZeroField, ZFaceField
-using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ, V⁻¹ᶜᶜᶜ, δzᵃᵃᶜ
+using Oceananigans.Fields: Field, set!, ZeroField, ZFaceField
+using Oceananigans.Operators: Azᶜᶜᶠ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ, V⁻¹ᶜᶜᶜ, δzᵃᵃᶜ
 
 #####
 ##### MicrophysicalState abstraction
@@ -98,7 +99,7 @@ end
 # This enables a generic grid-indexed wrapper that calls the gridless microphysical_state.
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Extract prognostic microphysical variables at grid point `(i, j, k)` into a NamedTuple
 of scalar values.
@@ -164,7 +165,7 @@ See also [`microphysical_tendency`](@ref), [`AbstractMicrophysicalState`](@ref).
 @inline microphysical_state(::Nothing, ρ, ::NamedTuple{(), Tuple{}}, 𝒰, velocities) = NothingMicrophysicalState(typeof(ρ))
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Restore scheme-specific constraints on density-weighted microphysical
 `prognostics` after a parcel time-integration substep.
@@ -175,7 +176,7 @@ constraints may extend this hook to return a corrected value.
 @inline postprocess_microphysical_prognostics(microphysics, prognostics, ρ) = prognostics
 
 """
-    grid_microphysical_state(i, j, k, grid, microphysics, μ_fields, ρ, 𝒰, velocities)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Build an [`AbstractMicrophysicalState`](@ref) (ℳ) at grid point `(i, j, k)`.
 
@@ -225,10 +226,17 @@ without grid indexing. It works identically for grid-based LES and parcel models
 # Arguments
 - `microphysics`: The microphysics scheme
 - `name`: Variable name as `Val(:name)` (e.g., `Val(:ρqᶜˡ)`)
-- `ρ`: Local density (scalar)
+- `ρ`: Total density, [`total_density`](@ref), which weights the density-weighted prognostics
+  and their tendencies (scalar). Because the prognostic condensate content is ``ρ q``, it also sets
+  the precipitation size distributions. On the anelastic core this is the reference density ``ρᵣ``.
 - `ℳ`: Microphysical state (e.g., `WarmPhaseOneMomentState`)
 - `𝒰`: Thermodynamic state
 - `constants`: Thermodynamic constants
+
+Saturation must not use `ρ`. The saturation specific humidity ``qᵛ⁺ = pᵛ⁺ / (ρᵗʰ Rᵛ T)`` and the
+supersaturation use the thermodynamic state density `density(𝒰, constants)`, which
+[`thermodynamic_state_density`](@ref) also returns: ``ρᵗʰ = pᵣ / (Rᵐ T)`` on the anelastic core and
+the total density on the compressible core.
 
 # Returns
 The tendency value (scalar, units depend on variable).
@@ -238,7 +246,7 @@ See also [`microphysical_state`](@ref), [`AbstractMicrophysicalState`](@ref).
 @inline microphysical_tendency(microphysics::Nothing, name, ρ, ℳ, 𝒰, constants) = zero(ρ)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the tendencies of `names` together, as a tuple in the order given.
 
@@ -269,7 +277,7 @@ See also [`microphysical_tendency`](@ref), [`compute_microphysical_tendencies!`]
 # `compute_tendencies=false`).
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Add microphysics tendency contributions to the model's `Gⁿ` fields.
 
@@ -291,6 +299,329 @@ override this method directly to compute the bundle once per cell.
 compute_microphysical_tendencies!(model) =
     compute_microphysical_tendencies!(model.microphysics, model)
 
+#####
+##### The stage that the tendencies being built will be applied over
+#####
+#
+# A multi-stage time stepper applies the tendencies evaluated at one state to another:
+# Wicker–Skamarock RK3 evaluates them at the latest stage state and adds them to the
+# step-start state. A scheme that budgets its sinks against the state it is evaluated at
+# therefore guarantees nothing about the state it is applied to. `StageStart` hands a
+# microphysics kernel what it needs to budget against the right one.
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether the coming stage of `timestepper` starts from the state at the start of the time
+step (`true`) or from the current state (`false`, as for forward Euler and SSP-RK3 stages).
+"""
+@inline stage_starts_from_initial_state(timestepper, clock) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The prognostic fields at the start of the time step, for time steppers whose stages start
+from them (see [`stage_starts_from_initial_state`](@ref)); otherwise `nothing`, because every
+stage starts from the current fields.
+"""
+@inline initial_state_fields(timestepper, model) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The interval over which the coming stage applies the tendencies being built. It is not
+finite before the first time step.
+"""
+@inline stage_time_step(timestepper, clock) =
+    Oceananigans.Advection.adaptive_advection_timestep(timestepper, clock)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The time by which the current state is ahead of the state that the coming stage starts from:
+zero where the stage starts from the current state.
+"""
+@inline stage_elapsed_time(timestepper, clock) = zero(stage_time_step(timestepper, clock))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The tendencies that the coming stage applies along with `Gⁿ` but that `timestepper` holds
+apart from it while the microphysical tendencies are built, keyed by prognostic name, or
+`nothing` (the default) where `Gⁿ` holds every other tendency by then.
+"""
+@inline separate_stage_tendencies(timestepper, model) = nothing
+
+"""
+$(TYPEDEF)
+
+The state that the coming stage starts from, the interval `Δt` it advances over, the
+tendencies it applies that are held apart from `Gⁿ`, and the `elapsed` time from the state it
+starts from to the current one, for kernels that build tendencies. See
+[`stage_start_value`](@ref), [`accumulated_tendency`](@ref) and [`stage_elapsed_time`](@ref).
+"""
+struct StageStart{I, C, B, T, S, E}
+    initial :: I       # fields at the start of the time step, or `nothing` if no stage starts from them
+    current :: C       # fields now
+    from_initial :: B  # whether the coming stage starts from `initial`
+    Δt :: T            # interval of the coming stage
+    separate_tendencies :: S  # tendencies the coming stage applies that `Gⁿ` does not hold, or `nothing`
+    elapsed :: E       # time from the state the stage starts from to the current one
+end
+
+StageStart(initial, current, from_initial, Δt, separate_tendencies=nothing) =
+    StageStart(initial, current, from_initial, Δt, separate_tendencies, zero(Δt))
+
+# `from_initial`, `Δt` and `elapsed` are adapted too: under Reactant they are traced numbers
+# that the kernel adaptor must convert.
+Adapt.adapt_structure(to, s::StageStart) =
+    StageStart(adapt(to, s.initial), adapt(to, s.current), adapt(to, s.from_initial), adapt(to, s.Δt),
+               adapt(to, s.separate_tendencies), adapt(to, s.elapsed))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The [`StageStart`](@ref) of `model` for the prognostic fields that `select` picks out of a
+`NamedTuple` of them.
+"""
+function StageStart(model, select)
+    timestepper = model.timestepper
+    grid = model.grid
+    Δt = kernel_time_step(grid.architecture, grid, stage_time_step(timestepper, model.clock))
+    elapsed = kernel_time_step(grid.architecture, grid, stage_elapsed_time(timestepper, model.clock))
+    return StageStart(select_fields(select, initial_state_fields(timestepper, model)),
+                      select(prognostic_fields(model)),
+                      stage_starts_from_initial_state(timestepper, model.clock),
+                      Δt,
+                      select_fields(select, separate_stage_tendencies(timestepper, model)),
+                      elapsed)
+end
+
+select_fields(select, ::Nothing) = nothing
+select_fields(select, fields) = select(fields)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The value at `(i, j, k)` of the field `name` at the state the coming stage starts from.
+"""
+@inline function stage_start_value(i, j, k, s::StageStart, ::Val{name}) where name
+    @inbounds initial = getproperty(s.initial, name)[i, j, k]
+    @inbounds current = getproperty(s.current, name)[i, j, k]
+    return ifelse(s.from_initial, initial, current)
+end
+
+# No stage starts from the step-start fields: one load, and no second set of arrays in the kernel.
+@inline stage_start_value(i, j, k, s::StageStart{Nothing}, ::Val{name}) where name =
+    @inbounds getproperty(s.current, name)[i, j, k]
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Every tendency of the field `name` at `(i, j, k)` that the coming stage applies and that is
+known when the microphysical tendencies are built: `G`, the field's entry of `Gⁿ`, plus the
+field's entry of the tendencies held apart from it (see [`separate_stage_tendencies`](@ref)).
+A microphysics kernel that budgets a sink reads the other tendencies through this function,
+before it adds its own to `G`.
+"""
+@inline accumulated_tendency(i, j, k, G, stage::StageStart, name) =
+    with_separate_tendency(i, j, k, G, stage.separate_tendencies, name)
+
+@inline with_separate_tendency(i, j, k, G, ::Nothing, ::Val) = @inbounds G[i, j, k]
+
+@inline with_separate_tendency(i, j, k, G, separate_tendencies, ::Val{name}) where name =
+    @inbounds G[i, j, k] + getproperty(separate_tendencies, name)[i, j, k]
+
+#####
+##### Patankar-limited sinks
+#####
+#
+# A scheme's process rates are evaluated at one state and applied by the time stepper to the
+# state the coming stage starts from, over the stage interval `Δt`, alongside transport.
+# Neither the state nor the interval need match those a rate was budgeted against, so the
+# rates alone cannot keep a species non-negative.
+#
+# A sink can instead be advanced in Patankar form. With `c̃ = c⁰ + Δt Gᵒ` what the stage start
+# `c⁰` and every other tendency `Gᵒ` leave of a species, and `L` its total microphysical loss
+# rate, the loss is weighted by the ratio of the updated to the available content,
+# `L c⁺ / c̃`, so that
+#
+#     c⁺ = c̃ / (1 + Δt L / c̃)
+#
+# is non-negative for any `Δt`. That is the explicit loss scaled by `c̃ / (c̃ + Δt L)`, which
+# is `1 - Δt L / c̃ + O(Δt²)`: below one wherever there is a sink, so that every sink is
+# advanced to first order in `Δt`, including those that ask for a small part of `c̃`.
+#
+# The weight is therefore blended with the explicit loss. A loss that asks for no more than
+# the share `β` of `c̃` (`unweighted_sink_share`) is taken in full, and only what it asks for
+# beyond that share enters the denominator:
+#
+#     φ = c̃ / (c̃ + max(0, Δt L - β c̃)).
+#
+# `φ` is exactly one where `Δt L ≤ β c̃`, where the sink keeps the accuracy of the time
+# stepper, and it is continuous in `c̃`, `Δt` and `L`. Where the loss asks for more,
+#
+#     c⁺ = c̃ - φ Δt L = (1 - β) c̃² / ((1 - β) c̃ + Δt L),
+#
+# which is `(1 - β) c̃` at `Δt L = β c̃`, decreases with `Δt L`, and is positive for any `Δt`.
+# `β = 0` is the Patankar weight, and `β` has to be less than one.
+#
+# Where each process is one transfer between species, scaling a transfer by the `φ` of the
+# species it draws on (the smallest, where it draws on several) scales the recipient's gain
+# by the same factor and conserves the exchange exactly. Gains are left out of `c̃`, which
+# makes each `φ` a function of the explicit rates alone and avoids a coupled solve; the
+# cost is that a species cannot spend, within a stage, what it gains in that stage.
+#
+# `Gᵒ` has to hold everything else the stage applies, transport above all: a sink budgeted
+# against `c⁰` alone can remove what advection removes too. A time stepper that keeps part of
+# a stage's tendency apart from `Gⁿ` (the multirate infinitesimal step with post-loop scalar
+# tendencies keeps the advective part apart where it recombines the tendencies of earlier
+# stages) hands it over through `separate_stage_tendencies`, and `accumulated_tendency` adds it
+# to `Gⁿ`.
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether the interval of the coming stage is known. It is not before the first time step.
+"""
+@inline stage_interval_is_known(stage::StageStart) = isfinite(stage.Δt) & (stage.Δt > 0)
+
+# Before the first step the clock can report Inf. No tendency has acted yet.
+@inline stage_duration(stage::StageStart) = ifelse(stage_interval_is_known(stage), stage.Δt, zero(stage.Δt))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+What the state the coming stage starts from and the tendencies accumulated so far (`G` and
+any held apart from it, see [`accumulated_tendency`](@ref)) leave of the field `name` at
+`(i, j, k)`: `c̃ = c⁰ + Δt Gᵒ`. Not clamped, so it is negative where transport has left a
+negative value. Before the first step, return the starting value.
+"""
+@inline function stage_remainder(i, j, k, G, stage::StageStart, name)
+    c⁰ = stage_start_value(i, j, k, stage, name)
+    Gᵒ = accumulated_tendency(i, j, k, G, stage, name)
+    return c⁰ + stage_duration(stage) * Gᵒ
+end
+
+# The share of what is left of a species that its sinks can take without being weighted.
+const unweighted_sink_share = 1//2
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The blended Patankar weight `φ = c̃ / (c̃ + max(0, Δt L - β c̃))` on a loss rate `L` drawn
+over `Δt` from the content `c̃`. `φ = 1` exactly where the loss asks for no more than the
+share `β` of `c̃`, and `c̃ - φ Δt L > 0` where it asks for more, for any `Δt`. `φ = 0` where
+nothing is left to give. `β = 0` is the Patankar weight `c̃ / (c̃ + Δt L)`.
+"""
+@inline function patankar_fraction(c̃, Δt, L, β=unweighted_sink_share)
+    available = max(0, c̃)
+    demand = Δt * max(0, L)
+    excess = max(0, demand - β * available)
+    # The weight is exactly one without excess demand, including an empty
+    # reservoir with no sink. Avoid differentiating a quotient of two zeros.
+    weighted = excess > 0
+    total = available + excess
+    numerator = ifelse(weighted, available, one(available))
+    denominator = ifelse(weighted, total, one(total))
+    return numerator / denominator
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The blended Patankar weight `φ = c̃ / (c̃ + max(0, Δt L - β c̃))` (see
+[`patankar_fraction`](@ref)) on the sinks of a species with loss rate `L` (a density
+tendency), where `c̃ = c⁰ + Δt Gᵒ` is what the state the coming stage starts from and every
+other tendency leave of it. `φ = 1` where the sinks ask for no more than the share `β` of
+`c̃`, `φ = 0` where nothing is left, and `φ = 1` before the first time step, when the stage
+interval is not known.
+"""
+@inline function patankar_sink_fraction(i, j, k, G, stage::StageStart, name, L)
+    c̃ = stage_remainder(i, j, k, G, stage, name)
+    φ = patankar_fraction(c̃, stage_duration(stage), L)
+    return ifelse(stage_interval_is_known(stage), φ, one(φ))
+end
+
+# A sink that is already advanced implicitly against the species it draws on (a relaxation of
+# that species toward a non-negative target, see below) asks for no more than `c̃` leaves, and
+# weighting it by `φ` as well would limit it twice: a reservoir relaxed at rate `ω` would keep
+# `(1 + ωΔt) / (1 + 2ωΔt)` of itself over a stage rather than `1 / (1 + ωΔt)`. Such a sink is
+# split from the others and drawn first, in full, and the others are advanced in Patankar form
+# against what it leaves, `c̃ - Δt L¹`. The draw is still limited to `c̃`, which matters only
+# where the rate was budgeted against a state other than the one the stage starts from.
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The fractions `(κ, φ)` on the sinks of a species that are split in sequence. The loss rate
+`first_loss` is drawn first and limited only by what the state the coming stage starts from
+and every other tendency leave of the species, `c̃ = c⁰ + Δt Gᵒ`: `κ = min(1, c̃ / (Δt L¹))`,
+which is exactly one where the draw fits. The loss rate `other_loss` is then weighted by the
+blended Patankar fraction `φ = c̃′ / (c̃′ + max(0, Δt L - β c̃′))` against the rest,
+`c̃′ = c̃ - Δt κ L¹` (see [`patankar_fraction`](@ref)). Together they remove no more than `c̃`
+for any `Δt`. Both are one before the first time step, when the stage
+interval is not known.
+"""
+@inline function sequential_sink_fractions(i, j, k, G, stage::StageStart, name, first_loss, other_loss)
+    Δt = stage_duration(stage)
+    c̃ = max(0, stage_remainder(i, j, k, G, stage, name))
+    demand = Δt * max(0, first_loss)
+    exhausted = demand > c̃
+    numerator = ifelse(exhausted, c̃, one(c̃))
+    denominator = ifelse(exhausted, demand, one(demand))
+    κ = numerator / denominator
+    rest = ifelse(exhausted, zero(c̃), c̃ - demand)
+    φ = patankar_fraction(rest, Δt, other_loss)
+    known = stage_interval_is_known(stage)
+    return ifelse(known, κ, one(κ)), ifelse(known, φ, one(φ))
+end
+
+#####
+##### Implicit relaxation toward a target
+#####
+#
+# A process that relaxes a content `c` toward a non-negative target `c_eq` at rate `ω`
+# (condensation toward the equilibrium condensate, activation toward the activated number) can
+# be advanced over the coming stage by backward Euler,
+#
+#     c⁺ = (c + ω Δt c_eq) / (1 + ω Δt),
+#
+# a convex combination of `c` and `c_eq`: non-negative when both are, and never past the
+# target, for any `ω Δt`. The time stepper takes tendencies, so the update is applied as the
+# equivalent rate `(c⁺ - c) / Δt = ω (c_eq - c) / (1 + ω Δt)`. Where several processes draw on
+# one excess `x` (cloud and rain on the vapor excess), the excess relaxes as
+# `x⁺ = x / (1 + Δt Σωᵢ)` and process `i` takes the share `ωᵢ / Σω` of `x - x⁺`.
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The content `(c + ωΔt c_eq) / (1 + ωΔt)` that backward Euler leaves after relaxing `c` toward
+`c_eq` over a stage, with `ωΔt` the product of the relaxation rate and the stage interval.
+"""
+@inline implicit_relaxation(c, c_eq, ωΔt) = (c + ωΔt * c_eq) / (1 + ωΔt)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The rate `ω (c_eq - c) / (1 + ω Δt)` that, applied over `Δt`, takes `c` to
+[`implicit_relaxation`](@ref)`(c, c_eq, ω Δt)`. It is the explicit rate `ω (c_eq - c)` at
+`Δt = 0`.
+"""
+@inline implicit_relaxation_rate(c, c_eq, ω, Δt) = ω * (c_eq - c) / (1 + ω * Δt)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The rates `ωᵢ xᵢ / (1 + Δt Σω)` of processes with relaxation rates `ω` that draw on one
+shared excess, each seeing the excess `xᵢ` (the same `x` for all when they see one excess):
+backward Euler for the excess, `x⁺ = x / (1 + Δt Σω)`, split by `ωᵢ / Σω`.
+"""
+@inline function shared_excess_relaxation_rates(x::Tuple, ω::Tuple, Δt)
+    D = 1 + Δt * sum(ω)
+    return map((xᵢ, ωᵢ) -> ωᵢ * xᵢ / D, x, ω)
+end
+
 # No microphysics: nothing to add.
 compute_microphysical_tendencies!(::Nothing, model) = nothing
 
@@ -307,10 +638,14 @@ function compute_microphysical_tendencies!(microphysics, model)
     G_tuple = map(n -> getproperty(G, n), all_names)
     name_tuple = map(Val, all_names)
 
+    # Microphysics responds to the physical velocity of the current state, so we pass
+    # `model.velocities` rather than `transport_velocities(model)`, which is the contravariant
+    # vertical velocity on terrain-following grids and the acoustic time average under the
+    # acoustic time steppers.
     launch!(arch, grid, :xyz, _default_microphysical_tendencies_kernel!,
             G_tuple, name_tuple, grid, microphysics, model.dynamics, model.formulation,
             model.thermodynamic_constants, specific_prognostic_moisture(model),
-            model.microphysical_fields, transport_velocities(model))
+            model.microphysical_fields, model.velocities)
 
     return nothing
 end
@@ -350,7 +685,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the prognostic moisture field name as a Symbol for the given microphysics scheme.
 
@@ -379,16 +714,18 @@ never itself prognostic and therefore works for any of them.
 """
 const total_moisture_density_name = :ρqᵗ
 
+# Foldable, so that a name known at compile time gives one known at compile time, and the field it
+# looks up in a `NamedTuple` is inferred (`specific_prognostic_moisture`, `specific_scalar_fields`).
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Strip the leading `ρ` from a density-weighted field name to obtain
 the specific (per-mass) name. For example, `:ρqᶜˡ` → `:qᶜˡ`.
 """
-specific_field_name(name::Symbol) = (s = string(name); Symbol(s[nextind(s, 1):end]))
+Base.@assume_effects :foldable specific_field_name(name::Symbol) = (s = string(name); Symbol(s[nextind(s, 1):end]))
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the specific (per-mass) moisture field name by stripping the `ρ` prefix
 from [`moisture_prognostic_name`](@ref).
@@ -396,7 +733,7 @@ from [`moisture_prognostic_name`](@ref).
 moisture_specific_name(microphysics) = specific_field_name(moisture_prognostic_name(microphysics))
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the prognostic specific moisture field for `model`.
 
@@ -407,7 +744,7 @@ microphysical variables, and the total air density.
 specific_prognostic_moisture(model) = model.microphysical_fields[moisture_specific_name(model.microphysics)]
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the specific humidity (vapor mass fraction) field for the given `model`.
 
@@ -423,7 +760,7 @@ liquid_mass_fraction(::Nothing, model) = nothing
 ice_mass_fraction(::Nothing, model) = nothing
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Possibly apply saturation adjustment. If a `microphysics` scheme does not invoke saturation adjustment,
 just return the `state` unmodified.
@@ -440,14 +777,14 @@ Non-equilibrium schemes return the state unchanged.
     maybe_adjust_thermodynamic_state(state, microphysics, qᵛᵉ, constants)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `tuple()` - `Nothing` microphysics has no prognostic variables.
 """
 prognostic_field_names(::Nothing) = tuple()
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the names of prognostic fields that carry aerosol populations for `microphysics`.
 
@@ -458,7 +795,7 @@ those fields without depending on scheme-specific names.
 @inline aerosol_field_names(microphysics) = tuple()
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the names of the prognostic microphysical fields that carry condensate *mass*
 (condensate and precipitation densities), excluding number-concentration fields.
@@ -471,9 +808,17 @@ volume. It defaults to all prognostic fields; schemes with prognostic number con
 condensate_field_names(microphysics) = prognostic_field_names(microphysics)
 condensate_field_names(::Nothing) = tuple()
 
+# The densities whose tendencies the pressure of an acoustic substep loop ramps with: the prognostic
+# moisture and the condensate masses. Number concentrations, other moments and tracers are not among them.
+moisture_forcing_names(microphysics) = (moisture_prognostic_name(microphysics), condensate_field_names(microphysics)...)
+
+# Precipitating water is part of the thermodynamic moisture bundle, but does not
+# equilibrate as cloud condensate during a saturated parcel displacement.
+@inline precipitating_mass_fraction(i, j, k, microphysics, microphysical_fields) = 0
+
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Build microphysical fields associated with `microphysics` on `grid` and with
 user defined `boundary_conditions`.
@@ -481,7 +826,7 @@ user defined `boundary_conditions`.
 materialize_microphysical_fields(microphysics::Nothing, grid, boundary_conditions) = (; qᵛ=CenterField(grid))
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the aerosol population stored in a microphysics scheme's native units.
 
@@ -495,7 +840,7 @@ Returns `0` by default.
 initial_aerosol_number(microphysics) = 0
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the default aerosol number *density* ``ρ nᵃ`` [m⁻³] for a microphysics scheme,
 given the air density `ρ` (a field for grid models, a number for parcels).
@@ -520,7 +865,7 @@ unless a scheme overrides it.
 initial_aerosol_number_density(microphysics, ρ) = initial_aerosol_number(microphysics)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Write the default aerosol reservoir [`initial_aerosol_number_density`](@ref) into `ρnᵃ`,
 using the total air density [`total_density`](@ref) of `model`. A no-op for schemes without
@@ -547,7 +892,7 @@ function set_default_aerosol_number!(model)
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Update auxiliary microphysical fields at grid point `(i, j, k)`.
 
@@ -618,7 +963,18 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Update the auxiliary fields of `microphysics` that are not local to a grid point, such as a
+reduction over each column, from the current state of `model`. Called by `update_state!`
+after `model.temperature` and the pointwise auxiliary fields
+([`update_microphysical_auxiliaries!`](@ref)) are computed, and before their halos are filled.
+Does nothing by default.
+"""
+update_microphysical_column_auxiliaries!(microphysics, model) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Update all microphysical fields at grid point `(i, j, k)`.
 
@@ -642,7 +998,7 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Convert total specific moisture ``qᵗ`` to the scheme-dependent specific moisture ``qᵛᵉ``
 given the density-weighted microphysical variables `μ` and the total air density `ρ`,
@@ -684,7 +1040,7 @@ specific_prognostic_moisture(microphysics, 0.02, μ, 1.2)
 @inline subtract_condensate(qᵗ, μ, ρ, names::Tuple{Symbol, Vararg}) = qᵗ - sum_properties(μ, names) / ρ
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute [`MoistureMassFractions`](@ref) from a microphysical state `ℳ` and
 scheme-dependent specific moisture ``qᵛᵉ``.
@@ -724,7 +1080,7 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Grid-indexed version of [`moisture_fractions`](@ref).
 
@@ -749,12 +1105,23 @@ end
 # Fallback for Nothing microphysics (no fields to index)
 @inline grid_moisture_fractions(i, j, k, grid, microphysics::Nothing, ρ, qᵛ, μ) = MoistureMassFractions(qᵛ)
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the liquid and ice mass fractions for cloud optics and the effective ice radius (m).
+The default uses the thermodynamic condensate in `q` and the radiation model's ice radius.
+Schemes with precipitation or a diagnosed ice size specialize this function. Gas optics still
+use the full [`grid_moisture_fractions`](@ref), including precipitation, to count dry air.
+"""
+@inline radiative_cloud_properties(i, j, k, grid, microphysics, ρ, μ, q, ice_radius) =
+    (liquid = q.liquid, ice = q.ice, ice_radius = ice_radius)
+
 #####
 ##### Total condensate and total air density (diagnosed from dry density)
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Total condensate density ``ρᵗ = ρqᵛᵉ + Σ ρqᶜ`` at `(i, j, k)`: the moisture density ``ρqᵛᵉ``
 (vapor or equilibrium moisture) plus every condensed-species density named by
@@ -777,7 +1144,7 @@ end
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Total air density ``ρ = ρᵈ + ρᵗ`` at `(i, j, k)`: the dry-air density `dry_density`
 plus the [`total_condensate_density`](@ref) ``ρᵗ``. This is the diagnosed total mass density used
@@ -807,7 +1174,7 @@ end
 # at the ice speed but carries liquid enthalpy.
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the sedimentation velocity field (vertical component, [m/s], negative = downward) for
 the prognostic tracer `name`, or `nothing` (the default) if the tracer does not sediment.
@@ -818,7 +1185,7 @@ Microphysics schemes extend this function for each sedimenting tracer, dispatchi
 @inline sedimentation_velocity(microphysics, microphysical_fields, ::Val) = nothing
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the liquid fraction of the condensate mass `name`: `1` for liquid, `0` for ice, a number
 in between for a mass of mixed composition, or `nothing` (the default) for anything that is not
@@ -833,11 +1200,14 @@ behind. The fraction is the enthalpy the mass carries, not what it falls with: P
 ice `ρqʷⁱ` falls at the ice speed yet is liquid, because no fusion enthalpy has been released
 for it and [`moisture_fractions`](@ref) counts it in the liquid mass fraction.
 
-The default `nothing` covers three cases, none needing a method: condensate that does not
-sediment (saturation-adjusted cloud), a sedimenting tracer that is not a condensate mass (a
-number moment such as `ρnᶜˡ`, or a non-additive property such as P3's `ρqᶠ` and `ρbᶠ`), and a
-scheme that precipitates by its own means. Only a sedimenting condensate mass with no liquid
-fraction is an error.
+The default `nothing` covers two cases, neither needing a method: condensate that is not a
+prognostic mass (saturation-adjusted cloud), and a tracer that is not a condensate mass (a
+number moment such as `ρnᶜˡ`, or a non-additive property such as P3's `ρqᶠ` and `ρbᶠ`). A
+sedimenting condensate mass with no liquid fraction is an error.
+
+The acoustic substep loop of the compressible core projects the tendency of every name in
+[`condensate_field_names`](@ref) onto its pressure with the sensitivity of the mass's phase, so
+there every such name must declare its fraction, whether or not it sediments.
 
 A mixed-phase particle is normally two condensate masses sharing a fall speed, as P3 carries ice
 `ρqⁱ` and the liquid on it `ρqʷⁱ`. One mass of mixed composition may instead return its liquid
@@ -847,7 +1217,38 @@ composition.
 @inline condensate_liquid_fraction(microphysics, ::Val) = nothing
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the fractions `(vapor, liquid, ice)` of a change of the prognostic moisture density
+([`moisture_prognostic_name`](@ref)) that each phase takes at fixed temperature, in a cell whose
+moisture mass fractions are `q`.
+
+The default is all vapor: a scheme with prognostic condensate carries the vapor as its moisture
+density. A scheme whose moisture density includes condensate that it diagnoses (saturation
+adjustment) extends this with the partition its equilibrium gives a change.
+
+The acoustic substep loop of the compressible core projects the moisture tendency onto its
+pressure with the sensitivities of these phases.
+"""
+@inline prognostic_moisture_phase_fractions(i, j, k, grid, microphysics, microphysical_fields, q) =
+    (one(q.vapor), zero(q.vapor), zero(q.vapor))
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the phase equilibrium to which the scheme adjusts the partition of its prognostic moisture
+density ([`moisture_prognostic_name`](@ref)) in saturated air, or `nothing` if it adjusts none.
+
+The default is `nothing`: a scheme with prognostic condensate holds the partition it carries.
+Saturation adjustment returns its equilibrium. In a cell where such a scheme holds cloud
+condensate (where [`prognostic_moisture_phase_fractions`](@ref) gives the vapor no share), the
+pressure that the compressible core re-diagnoses is that of the adjusted partition, in which
+warming evaporates condensate, and the acoustic substep loop linearizes that pressure.
+"""
+@inline saturation_adjusted_equilibrium(microphysics) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the microphysical velocities associated with `microphysics`, `microphysical_fields`, and tracer `name`.
 
@@ -871,7 +1272,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Build a `ZFaceField` suitable for storing a sedimentation velocity: `bottom = nothing`
 ensures a kernel-set bottom-face value is preserved during `fill_halo_regions!`, while the
@@ -898,7 +1299,7 @@ const ImpenetrableSedimentationBC = BoundaryCondition{<:NormalFlow, Nothing}
 @inline bottom_sedimentation_velocity(::ImpenetrableSedimentationBC, w) = zero(w)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Store the fall-speed magnitude `𝕎` diagnosed at cell center `(i, j, k)` in the
 sedimentation velocity field `w_field` at the cell's bottom face: microphysics libraries
@@ -957,7 +1358,7 @@ Base.show(io::IO, c::SedimentingCondensate) = print(io, summary(c))
 liquid_fraction_summary(f) = f == 1 ? "liquid" : f == 0 ? "ice" : string("liquid fraction ", prettysummary(f))
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Materialize the sedimenting condensates for the selected dynamics. Eulerian dynamics use
 the microphysics-only materializer by default.
@@ -966,7 +1367,7 @@ materialize_sedimentation(dynamics, microphysics, microphysical_fields, advectio
     materialize_sedimentation(microphysics, microphysical_fields, advection)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the `NamedTuple` of [`SedimentingCondensate`](@ref)s of `microphysics`, keyed by prognostic
 name: one for every name in [`condensate_field_names`](@ref) with a [`sedimentation_velocity`](@ref),
@@ -1003,8 +1404,8 @@ end
 ##### Sedimentation of the condensate part of the thermodynamic variables
 #####
 #
-# The thermodynamic variables carry a condensate part — the deficit −(ℒˡᵣ qˡ + ℒⁱᵣ qⁱ) / (cᵖᵐ Π)
-# of θˡⁱ, the content qˡ (cˡ T − ℒˡᵣ) + qⁱ (cⁱ T − ℒⁱᵣ) of s — and when condensate falls, that
+# The thermodynamic variables carry a condensate part — the deficit −(ℒˡ(T) qˡ + ℒⁱ(T) qⁱ) / (ĉᵖ Π)
+# of θˡⁱ, the content qˡ (cˡ T − ℒˡ₀) + qⁱ (cⁱ T − ℒⁱ₀) of s — and when condensate falls, that
 # part must fall with it. Rain-out then leaves the latent warming from forming the rain aloft
 # and pre-cools the layer that later evaporates it, the mechanism that drives cold pools.
 #
@@ -1029,8 +1430,8 @@ end
 # reconstructions per cell, and at the velocity that tendency transports the tracer with),
 # weighted like it by the total density; the enthalpy each brings is that of the cell it drains
 # (`condensate_content_fluxes`), the cell above the face when the condensate falls, the cell
-# below when an updraft outruns its fall speed; and the cell's coupling-to-total density ratio
-# turns the resulting change of the specific variable into that of the coupling-weighted
+# below when an updraft outruns its fall speed; and the cell's continuity-to-total density ratio
+# turns the resulting change of the specific variable into that of the continuity-density-weighted
 # prognostic.
 #
 # The content moves in the same two parts as the mass. `sedimentation_tendency` carries the part
@@ -1046,7 +1447,7 @@ end
 # the regime the solve exists for.
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the condensate content of the thermodynamic variable of `formulation` at cell `(i, j, k)`,
 as `(; χ = (χˡ, χⁱ), h = (hˡ, hⁱ), ∂φ∂h)`: per phase the content `χˣ = ∂φ/∂qˣ` of the specific
@@ -1054,7 +1455,7 @@ variable `φ` at fixed temperature along the dynamics' composition increment
 ([`sedimentation_composition_increment`](@ref)); per phase the enthalpy the falling mass
 carries (phase enthalpy `hˣ` on the compressible core, `hˣ − hᵈ` under the fixed-density
 convention); and `∂φ/∂h`, the local response of `φ` to heating: one for `s`, and for `θˡⁱ`
-`1 / (cᵖᵐ Π)` at prescribed pressure (the anelastic core) or the fixed-gas-density response
+`1 / (ĉᵖ Π)` at prescribed pressure (the anelastic core) or the fixed-gas-density response
 `β_cv` on the compressible core (see `sedimentation_thermal_response`). Each thermodynamic
 formulation extends this function for its `formulation` type. The remaining arguments are the model's
 `dynamics`, thermodynamic `constants`, `microphysics` and `microphysical_fields`, prognostic
@@ -1064,9 +1465,9 @@ consumes the content.
 function condensate_content end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return the tendency of the coupling-weighted thermodynamic variable (`ρθ = ρᵈ θ` or `ρs = ρᵈ s`)
+Return the tendency of the continuity-density-weighted thermodynamic variable (`ρθ = ρᵈ θ` or `ρs = ρᵈ s`)
 at cell `(i, j, k)` from the sedimentation of the condensate the `condensates` describe (see
 [`materialize_sedimentation`](@ref)): the part the tracer tendencies apply, which
 is the whole transport of an explicit scheme and the CFL-limited explicit fraction under adaptive
@@ -1083,7 +1484,7 @@ the tendency is
 where `Fᵢ(w)` is the vertical advective flux of condensate `i`'s humidity at velocity `w`
 through the face with the scheme that transports the tracer ([`sedimentation_mass_fluxes`](@ref)),
 `Wᵢ = wᵗ + wᵢ` its total velocity, `ρ` the [`total_density`](@ref) that weights the tracer's
-mass flux, `ρᵈ` the [`dynamics_density`](@ref) that carries the thermodynamic variable, and
+mass flux, `ρᵈ` the [`continuity_density`](@ref) that carries the thermodynamic variable, and
 `cᵢ(w) = χᵢ + (∂φ/∂h) (hᵢ(w) − hᵢ)` the content the flux delivers to the cell: the cell's own
 `χ` of the condensate's phase, plus its `∂φ/∂h` times the enthalpy in the upwind cell of `w` in
 excess of its own. A flux out drains the cell itself and delivers `χ` alone, changing the
@@ -1101,38 +1502,38 @@ does not. The `θˡⁱ` tendency is a cell-local response, not the divergence of
 conservative thermodynamic face flux. Continuity advances `ρᵈ` without a sedimentation source on
 every core, so the content moved per unit total mass is the change of the specific variable, and
 the cell's ratio `ρᵈ / ρ` (one on the anelastic core, the dry mass fraction on the compressible
-core) turns it into the change of the coupling-weighted prognostic.
+core) turns it into the change of the continuity-density-weighted prognostic.
 """
 @inline sedimentation_tendency(i, j, k, grid, condensates, wᵗ, formulation, dynamics, constants,
                                microphysics, microphysical_fields, specific_prognostic_moisture, temperature) =
     sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, explicit_condensate_mass_fluxes,
-                                   formulation, dynamics, constants, microphysics, microphysical_fields,
-                                   specific_prognostic_moisture, temperature)
+                                   total_density(dynamics), formulation, dynamics, constants, microphysics,
+                                   microphysical_fields, specific_prognostic_moisture, temperature)
 
 # The tendency from the part of each condensate's mass fluxes that `mass_fluxes` selects:
 # `explicit_condensate_mass_fluxes` for the part the tracer tendency applies,
-# `implicit_condensate_mass_fluxes` for the remainder the adaptive implicit solve applied.
+# `implicit_condensate_mass_fluxes` for the remainder the adaptive implicit solve applied. `ρ` is
+# the total density that weighted the mass fluxes: the one the solve was weighted with for the latter.
 @inline sedimentation_content_tendency(i, j, k, grid, ::Tuple{}, args...) = zero(grid)
 
-@inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes, formulation, dynamics,
+@inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, formulation, dynamics,
                                                 constants, microphysics, microphysical_fields, specific_prognostic_moisture,
                                                 temperature)
     # Content of the cells below, at, and above k; each face draws on the two cells flanking it.
-    # The clamps keep the bottom face (nothing enters through an impenetrable bottom) and the
-    # top face (the fall speeds vanish there) from reading unfilled halos.
-    c⁻ = condensate_content(i, j, max(k - 1, 1), grid, formulation, dynamics, constants,
-                            microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
-    c⁰ = condensate_content(i, j, k, grid, formulation, dynamics, constants,
-                            microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
-    c⁺ = condensate_content(i, j, min(k + 1, grid.Nz), grid, formulation, dynamics, constants,
-                            microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
-    ρ = total_density(dynamics)
-    ρᵈ = dynamics_density(dynamics)
+    # At k = 1 and k = Nz the cell's own content replaces the halo (impenetrable bottom; fall speeds
+    # vanish at the top). `ifelse` instead of a clamped index keeps Reactant from emitting a gather.
+    args = (grid, formulation, dynamics, constants, microphysics, microphysical_fields,
+            specific_prognostic_moisture, temperature)
+    c⁰ = condensate_content(i, j, k, args...)
+    c⁻ = ifelse(k == 1, c⁰, condensate_content(i, j, k - 1, args...))
+    c⁺ = ifelse(k == grid.Nz, c⁰, condensate_content(i, j, k + 1, args...))
+    ρᵈ = continuity_density(dynamics)
     Φ⁻, Φ⁺ = condensate_content_fluxes(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
-    ρᶠ⁻ = ℑzᵃᵃᶠ(i, j, k,     grid, ρ)
-    ρᶠ⁺ = ℑzᵃᵃᶠ(i, j, k + 1, grid, ρ)
-    @inbounds coupling_fraction = ρᵈ[i, j, k] / ρ[i, j, k] # one anelastic, qᵈ compressible
-    return -(coupling_fraction * V⁻¹ᶜᶜᶜ(i, j, k, grid) * (ρᶠ⁺ * Φ⁺ - ρᶠ⁻ * Φ⁻))
+    ρᶠ⁻ = densityᶜᶜᶠ(i, j, k,     grid, ρ)
+    ρᶠ⁺ = densityᶜᶜᶠ(i, j, k + 1, grid, ρ)
+    # anelastic: 1; compressible: qᵈ, provided ρᵈ and ρ are from the same time
+    @inbounds density_ratio = ρᵈ[i, j, k] / densityᶜᶜᶜ(i, j, k, grid, ρ)
+    return -(density_ratio * V⁻¹ᶜᶜᶜ(i, j, k, grid) * (ρᶠ⁺ * Φ⁺ - ρᶠ⁻ * Φ⁻))
 end
 
 # Σᵢ [cᵢ(Wᵢ) Fᵢ(Wᵢ) − cᵢ(wᵗ) Fᵢ(wᵗ)] through the lower and upper faces of cell (i, j, k): the
@@ -1192,7 +1593,7 @@ end
 @inline liquid_fraction_content(f, χ) = f * χ[1] + (1 - f) * χ[2]
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the vertical advective mass fluxes of humidity `q` through the lower and upper faces of
 cell `(i, j, k)`, as `((F⁻(wᵗ + wˢ), F⁻(wᵗ)), (F⁺(wᵗ + wˢ), F⁺(wᵗ)))`: at each face, the flux at
@@ -1211,7 +1612,7 @@ Implemented in `Breeze.Advection`, which owns the flux operators.
 function sedimentation_mass_fluxes end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Like [`sedimentation_mass_fluxes`](@ref), but the first-order upwind remainder that the adaptive
 implicit vertical solve applies to the tracer, evaluated at the solved state `ρq / ρ` with the
@@ -1231,7 +1632,7 @@ mirrors the solve's coefficients (see `density_weighted_implicit_diffusion.jl`).
     implicit_sedimentation_mass_fluxes(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity, condensate.density, ρ)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Apply the operator-split microphysics update for the given `microphysics` scheme.
 
@@ -1240,13 +1641,23 @@ apply microphysics processes that operate on the full model state by the full `�
 rather than through the per-stage tendency interface. It runs after the time-stepper's
 `update_state!` has refreshed the diagnostic state it reads. Schemes that mutate
 prognostic fields here are responsible for restoring a consistent model state (halos,
-diagnostics, and tendencies) before returning — e.g. by calling `update_state!`.
+diagnostics, and tendencies) before returning, by calling `update_state_between_radiation_solves!`.
 Defaults to a no-op; specific microphysics schemes extend this function.
 """
 microphysics_model_update!(microphysics::Nothing, model) = nothing
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Whether an operator-split microphysics update refreshes halos, diagnostics, and all
+tendencies before returning for a finite positive time step. Such schemes must not
+read the incoming tendencies. The time stepper may omit the preceding tendency pass
+only when no tendency callbacks would be lost. Defaults to `false`.
+"""
+refreshes_state_after_update(microphysics) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Validate that `microphysics` is compatible with the model's `thermodynamic_constants`.
 
@@ -1258,7 +1669,24 @@ failure surfaces as an opaque dynamic `getproperty` / GPU compilation error.
 validate_microphysics(microphysics, thermodynamic_constants) = nothing
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Validate that `microphysics` supports the model's thermodynamic `formulation` (a `Symbol` or a
+formulation) on `dynamics`, at model construction. Defaults to a no-op.
+"""
+validate_microphysics_formulation(microphysics, formulation, dynamics) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Validate that `microphysics` can run on architecture `arch`; a no-op by default. Extensions throw
+an `ArgumentError` at model construction for schemes that need settings an architecture requires
+(for example a static sedimentation substep bound under Reactant).
+"""
+validate_microphysics_architecture(microphysics, arch) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Adjust the thermodynamic `state` according to the `scheme`.
 For example, if `scheme isa SaturationAdjustment`, then this function
@@ -1274,7 +1702,7 @@ If a scheme is non-adjusting, we just return `state`.
 #####
 
 """
-    precipitation_rate(model, phase=:liquid)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a `KernelFunctionOperation` representing the precipitation rate for the given `phase`.
 
@@ -1301,7 +1729,7 @@ precipitation_rate(model, microphysics, phase) = CenterField(model.grid)
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a 2D `Field` representing the flux of precipitating moisture at the bottom boundary,
 in kg/m²/s (positive = downward flux out of domain).
@@ -1322,10 +1750,149 @@ Building the returned `Field` assembles a kernel operation, so construct it once
 Arguments:
 - `model`: An [`AtmosphereModel`](@ref) with a microphysics scheme
 
-The generic method is implemented in `Breeze.Advection`, which owns the flux kernel and is
+The generic methods are implemented in `Breeze.Advection`, which owns the flux kernel and is
 loaded after this module.
 """
 bottom_precipitation_flux(model) = bottom_precipitation_flux(model, model.microphysics)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return only the liquid or the frozen part of the bottom precipitation flux, with the same phase
+names as [`precipitation_rate`](@ref). The frozen part is the ice fraction of every sedimenting
+condensate (see [`condensate_liquid_fraction`](@ref)), and the liquid part is the rest of the flux.
+
+Arguments:
+- `model`: An [`AtmosphereModel`](@ref) with a microphysics scheme
+- `phase`: Either `:liquid` or `:ice`
+"""
+bottom_precipitation_flux(model, phase::Symbol) = bottom_precipitation_flux(model, model.microphysics, Val(phase))
+
+bottom_precipitation_flux(model, microphysics, ::Val{:liquid}) =
+    Field(bottom_precipitation_flux(model, microphysics) - bottom_precipitation_flux(model, microphysics, Val(:ice)))
+
+#####
+##### Precipitation flux profile diagnostic
+#####
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return a `KernelFunctionOperation` at `(Center, Center, Face)` for the downward mass flux of
+sedimenting condensate through every ``z``-face, in kg m⁻² s⁻¹ (positive downward).
+Multiply by `3600` to obtain a precipitation rate in mm h⁻¹ of liquid water equivalent.
+
+The flux is the sedimentation part of each condensate's advective mass flux,
+``-ρ (F(wᵗ + wˢ) - F(wᵗ)) / A_z``, formed with the same advection scheme and face
+reconstruction that transports the condensate ([`sedimentation_mass_fluxes`](@ref) plus the
+adaptive-implicit remainder [`implicit_sedimentation_mass_fluxes`](@ref)), so it matches the
+sedimentation the model applies. Here ``F(w)`` is the volume-weighted face flux of the
+condensate's specific humidity at velocity ``w``, ``wᵗ`` the transport velocity and ``wˢ``
+the condensate's (negative) sedimentation velocity. At the bottom face, where an impenetrable
+boundary makes ``wᵗ = 0``, it reduces to [`bottom_precipitation_flux`](@ref).
+
+The keyword argument `condensates` selects which sedimenting condensates contribute, by
+prognostic name (see `keys(model.sedimentation)`); by default all of them do, which for a
+scheme with sedimenting cloud condensate includes cloud droplet fallout. Use, for example,
+`condensates = (:ρqʳ,)` for the rain flux alone. Sedimentation velocities are those diagnosed
+during the most recent `update_state!`.
+
+# Example
+
+```jldoctest
+using Breeze
+grid = RectilinearGrid(size=(4, 4, 8), extent=(1e3, 1e3, 1e3))
+model = AtmosphereModel(grid; microphysics=P3Microphysics())
+set!(model, θ=290, qᵛ=0.01, qᶜˡ=1e-3)
+P = precipitation_flux(model, condensates=(:ρqʳ,))
+
+# output
+KernelFunctionOperation at (Center, Center, Face)
+├── grid: 4×4×8 RectilinearGrid{Float64, Periodic, Periodic, Bounded} on CPU with 3×3×3 halo
+├── kernel_function: precipitation_flux_kernel (generic function with 1 method)
+└── arguments: ("Tuple", "Field", "Field")
+```
+"""
+function precipitation_flux(model; condensates = keys(model.sedimentation))
+    sedimenting = values(model.sedimentation[condensates])
+    return KernelFunctionOperation{Center, Center, Face}(precipitation_flux_kernel, model.grid,
+                                                         sedimenting,
+                                                         total_density(model.dynamics),
+                                                         transport_velocities(model).w)
+end
+
+# The flux through face k is formed from the fluxes of the cell below it, except at the top
+# face (k = Nz + 1), which is the upper face of cell Nz; this keeps every evaluation inside the
+# cells whose face reconstructions the tracer tendency uses.
+@inline function precipitation_flux_kernel(i, j, k, grid, condensates, ρ, wᵗ)
+    Nz = size(grid, 3)
+    kᶜ = min(k, Nz)
+    top = k > Nz
+    F = sedimentation_face_flux(i, j, kᶜ, top, grid, condensates, wᵗ, ρ)
+    ρᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρ)
+    return -ρᶠ * F / Azᶜᶜᶠ(i, j, k, grid)
+end
+
+@inline sedimentation_face_flux(i, j, k, top, grid, ::Tuple{}, wᵗ, ρ) = zero(grid)
+
+@inline function sedimentation_face_flux(i, j, k, top, grid, condensates, wᵗ, ρ)
+    condensate = first(condensates)
+    Fᵉ⁻, Fᵉ⁺ = explicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
+    Fⁱ⁻, Fⁱ⁺ = implicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
+    # Each pair is (flux at wᵗ + wˢ, flux at wᵗ); their difference is the sedimentation part.
+    F⁻ = (Fᵉ⁻[1] - Fᵉ⁻[2]) + (Fⁱ⁻[1] - Fⁱ⁻[2])
+    F⁺ = (Fᵉ⁺[1] - Fᵉ⁺[2]) + (Fⁱ⁺[1] - Fⁱ⁺[2])
+    F = ifelse(top, F⁺, F⁻)
+    return F + sedimentation_face_flux(i, j, k, top, grid, Base.tail(condensates), wᵗ, ρ)
+end
+
+#####
+##### Microphysical process rate diagnostic
+#####
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return a `KernelFunctionOperation` at `(Center, Center, Center)` that evaluates the
+microphysical process rate called `name` of `model.microphysics` (for example
+`:autoconversion`, `:accretion`, `:condensation`, or `:rain_evaporation`).
+
+Rates are *specific*: per unit mass of moist air, in kg kg⁻¹ s⁻¹ for mass transfers and
+kg⁻¹ s⁻¹ for number transfers. Multiply by the density (for example
+[`total_density`](@ref)`(model.dynamics)`) for a rate per unit volume, whose vertical
+`Integral` is a column-integrated rate in kg m⁻² s⁻¹.
+
+Each scheme documents which rates it provides and their sign conventions. Schemes that
+compute their rates jointly with sink limiters evaluate the limited rates, that is, exactly
+the rates that drive the model tendencies, at the current model state. The operation
+is lazy: wrap it in `Field` to compute and store it, slice it with `Field(op; indices)`, or
+reduce it with `Integral` and `Average`.
+
+Supported schemes: `PredictedParticlePropertiesMicrophysics`, for which every rate field
+of `P3ProcessRates` is available.
+
+# Example
+
+```jldoctest
+using Breeze
+grid = RectilinearGrid(size=(4, 4, 8), extent=(1e3, 1e3, 1e3))
+model = AtmosphereModel(grid; microphysics=P3Microphysics())
+set!(model, θ=290, qᵛ=0.01, qᶜˡ=1e-3)
+autoconversion = MicrophysicalProcessRate(model, :autoconversion)
+
+# output
+KernelFunctionOperation at (Center, Center, Center)
+├── grid: 4×4×8 RectilinearGrid{Float64, Periodic, Periodic, Bounded} on CPU with 3×3×3 halo
+├── kernel_function: P3ProcessRateKernelFunction(:autoconversion,)
+└── arguments: ()
+```
+"""
+MicrophysicalProcessRate(model, name::Symbol) =
+    MicrophysicalProcessRate(model, model.microphysics, Val(name))
+
+MicrophysicalProcessRate(model, microphysics, ::Val{name}) where name =
+    throw(ArgumentError(string("MicrophysicalProcessRate is not implemented for :", name,
+                               " and microphysics of type ", summary(microphysics), ".")))
 
 #####
 ##### Cloud effective radius interface
@@ -1343,7 +1910,7 @@ struct ConstantRadiusParticles{FT}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the effective radius of cloud liquid droplets in meters.
 
@@ -1357,7 +1924,7 @@ based on cloud properties.
     effective_radius_model.radius
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the effective radius of cloud ice particles in meters.
 

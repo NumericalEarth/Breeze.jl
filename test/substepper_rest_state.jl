@@ -26,7 +26,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze: dynamics_density
+using Breeze: continuity_density
 using Breeze.CompressibleEquations: AcousticSubstepper,
                                     freeze_linearization_state!,
                                     assemble_slow_vertical_momentum_tendency!,
@@ -180,7 +180,7 @@ end
 
     Δp = maximum(abs, interior(model.dynamics.pressure) .- interior(ref.pressure))
     p_scale = maximum(abs, interior(ref.pressure))
-    Δρ = maximum(abs, interior(dynamics_density(model.dynamics)) .- interior(ref.density))
+    Δρ = maximum(abs, interior(continuity_density(model.dynamics)) .- interior(ref.density))
 
     # Contract: Δp ≤ 100 ulp of p, Δρ exactly zero.
     @test Δp <= 100 * eps(Float64) * p_scale
@@ -266,7 +266,9 @@ end
     # exact-rest contract.
     Δt_cases = (0.5, 20.0)
 
-    n_steps = 200
+    # The instability this guards against doubled `max|w|` every outer step and ran the
+    # density negative within about 15 of them, so 60 steps are far past its onset.
+    n_steps = 60
     bound   = 1e-10
 
     for Δt in Δt_cases
@@ -390,7 +392,7 @@ total_dry_mass(model) = sum(Float64.(interior(model.dynamics.dry_density)))
     @test relative_drift <= 1e-12
 end
 #####
-##### T8 — Unit test for _zero_x_wall_face! and _zero_y_wall_face! kernels
+##### T8 — Unit test for the _zero_x_wall_faces! and _zero_y_wall_faces! kernels
 #####
 ##### Direct coverage of the wall-zeroing kernels called by
 ##### `enforce_wall_impenetrability!`. Fills the momentum perturbation
@@ -419,8 +421,7 @@ end
     fill!(parent(ρu′), 1)
     fill!(parent(ρv′), 1)
 
-    arch = Oceananigans.architecture(grid)
-    enforce_wall_impenetrability!(sub, model, grid, arch)
+    enforce_wall_impenetrability!(sub, model)
 
     # x-wall faces: ρu′[1, :, :] and ρu′[Nx+1, :, :] must be zero.
     ρu_arr = Array(interior(ρu′, :, :, :))

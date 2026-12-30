@@ -5,8 +5,10 @@ using Breeze.AtmosphereModels: x_pressure_gradient
 
 using CUDA: @allowscalar
 
-using Breeze.CompressibleEquations: compute_contravariant_velocity!, sponge_rhs, sponge_term_diag
+using Breeze.CompressibleEquations: compute_contravariant_velocity!, sponge_rhs, sponge_term_diag,
+                                    sponge_slow_tendency, materialize_sponge
 using Oceananigans
+using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: rnode, xnode, znode
 using Oceananigans.Operators: divᶜᶜᶜ
 using Test
@@ -326,8 +328,9 @@ using Test
                 model.dynamics.pressure[i, 1, k] = pressure_function(x, z)
             end
 
+            # Every level: the lowest and highest ones must not read the vertical halos (#1382)
             maximum_error = 0.0
-            for i in 2:Nx-1, k in 2:Nz-1
+            for i in 2:Nx-1, k in 1:Nz
                 pressure_gradient = x_pressure_gradient(i, 1, k, grid, model.dynamics)
                 maximum_error = max(maximum_error, abs(pressure_gradient - expected_gradient))
             end
@@ -365,7 +368,7 @@ using Test
             end
 
             maximum_error = 0.0
-            for i in 3:Nx-2, k in 3:Nz-2
+            for i in 3:Nx-2, k in 1:Nz
                 pressure_gradient = x_pressure_gradient(i, 1, k, grid, model.dynamics)
                 maximum_error = max(maximum_error, abs(pressure_gradient))
             end
@@ -451,7 +454,7 @@ using Test
         h(x) = 500 * exp(-x^2 / 1000^2)
         materialize_terrain!(grid, h)
 
-        sponge = UpperSponge(damping_rate=0.2, depth=2000, ramp=LinearRamp())
+        sponge = materialize_sponge(grid, UpperSponge(damping_rate=0.2, depth=2000, ramp=LinearRamp()))
         δτᵐ⁺ = 3.0
         δτˢ⁻ = 2.0
         k = Nz
@@ -472,6 +475,55 @@ using Test
         @test sponge_term_diag(i_peak, 1, k, grid, sponge, δτᵐ⁺) ≈ expected_diag
         @test sponge_rhs(i_flat, 1, k, grid, sponge, δτˢ⁻, old_ρw) ≈ expected_rhs
         @test sponge_rhs(i_peak, 1, k, grid, sponge, δτˢ⁻, old_ρw) ≈ expected_rhs
+    end
+
+    #####
+    ##### The sponge must damp the CARTESIAN ρw, not the contravariant ρw̃. A horizontally uniform
+    ##### wind over sloping coordinate surfaces has ρw = 0 but ρw̃ = -slope·ρu ≠ 0 well above the
+    ##### terrain (0.4 m/s of w̃ at 10 km in the Schär setup), so a sponge targeting ρw̃ would drive
+    ##### the mean flow to follow the coordinate surfaces and radiate a spurious terrain-locked
+    ##### stationary wave down out of the layer. The give-away is that the spurious tendency is
+    ##### slope-correlated where the physical vertical velocity is identically zero.
+    #####
+
+    @testset "UpperSponge slow tendency targets Cartesian ρw, not ρw̃" begin
+        Nx, Nz = 32, 20
+        Lx, Lz = 20000.0, 10000.0
+
+        z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1));
+                                                        formulation = TwoLevelDecay(large_scale_height = Lz/2,
+                                                                                    small_scale_height = Lz/8))
+        grid = RectilinearGrid(default_arch; size=(Nx, Nz), halo=(5, 5),
+                               x=(-Lx/2, Lx/2), z=z_faces,
+                               topology=(Periodic, Flat, Bounded))
+        h(x) = 400 * exp(-x^2 / 2000^2)
+        materialize_terrain!(grid, h)
+
+        sponge = materialize_sponge(grid, UpperSponge(damping_rate = 0.2, depth = Lz/2, ramp = LinearRamp()))
+
+        k = Nz          # a face well inside the sponge layer
+        i_flat = 1      # far field
+        i_peak = Nx ÷ 2 # over the summit, where the coordinate slope is largest
+
+        # The coordinate really is still sloped at this height, so ρw̃ ≠ ρw here.
+        @test znode(i_flat, 1, k, grid, Center(), Center(), Face()) !=
+              znode(i_peak, 1, k, grid, Center(), Center(), Face())
+
+        γ = sponge.damping_rate * sponge.ramp(rnode(k, grid, Face()), grid.Lz, sponge.depth)
+        @test γ > 0
+
+        # A uniform wind has Cartesian ρw = 0 but contravariant ρw̃ = -slope·ρu ≠ 0. The sponge
+        # sees ρw, so it must return exactly zero and leave the mean flow alone.
+        ρw = ZFaceField(grid)
+        set!(ρw, 0)
+        @test sponge_slow_tendency(i_peak, 1, k, grid, sponge, ρw, 1) == 0
+        @test sponge_slow_tendency(i_flat, 1, k, grid, sponge, ρw, 1) == 0
+
+        # A genuine vertical velocity is damped at the full local rate, and identically in the
+        # sloped and flat columns (the ramp depends on the reference coordinate only).
+        set!(ρw, 3)
+        @test sponge_slow_tendency(i_peak, 1, k, grid, sponge, ρw, 1) ≈ -γ * 3
+        @test sponge_slow_tendency(i_flat, 1, k, grid, sponge, ρw, 1) ≈ -γ * 3
     end
 
     @testset "3D TFVD with non-Flat y: explicit step + ∂y operators" begin
@@ -582,6 +634,7 @@ using Test
 
         # --- Field-arg chain-rule overloads: build a Field at each operand
         # stagger, fill with physical z via set!, assert ≈ 0. ---
+        value(i, j, k, grid, ϕ) = ϕ[i, j, k]
         field_cases = (
             (Oceananigans.Operators.∂xᶠᶜᶜ, Center, Center, Center),
             (Oceananigans.Operators.∂xᶜᶜᶜ, Face,   Center, Center),
@@ -601,6 +654,15 @@ using Test
             set!(ϕ, (x, y, z) -> z)
             v = op(i, j, k, grid, ϕ)
             @test abs(v) < tol
+
+            # The lowest and highest cells, where ∂z would read the zero-gradient halos (#1382)
+            if LZ == Center
+                fill_halo_regions!(ϕ)
+                for k in (1, Nz)
+                    @test abs(op(i, j, k, grid, ϕ)) < tol
+                    @test abs(op(i, j, k, grid, value, ϕ)) < tol
+                end
+            end
         end
     end
 

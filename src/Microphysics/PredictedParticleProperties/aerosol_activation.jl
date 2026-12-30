@@ -21,7 +21,7 @@ struct AerosolMode{FT}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct an `AerosolMode` representing one component of a multimodal aerosol
 size distribution. Particles in a mode share one chemical composition and their
@@ -123,7 +123,7 @@ struct AerosolActivation{FT, P, M}
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Construct an `AerosolActivation` from one or more [`AerosolMode`](@ref)s.
 
@@ -218,7 +218,7 @@ function AerosolActivation(mode1::AerosolMode{FT}, rest::AerosolMode{FT}...;
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return whether the aerosol reservoir `ρnᵃ` is prognostic.
 """
@@ -243,7 +243,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the activated number [kg⁻¹] from a single lognormal aerosol mode
 at temperature `T` [K] and environmental supersaturation `S` [-].
@@ -286,34 +286,31 @@ and the activated fraction is ``N^a / 2 \\, [1 - \\text{erf}(u)]`` where
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Total aerosol number mixing ratio [kg⁻¹] across all modes.
 """
 @inline function sum_aerosol_number(aerosol::AerosolActivation)
     N_total = zero(aerosol.activation_timescale)
-    for mode in aerosol.modes
-        N_total += mode.number_mixing_ratio
-    end
-    return N_total
+    # Splat over the mode tuple instead of looping: the sum unrolls at compile time, so GPU kernels
+    # read each mode at a constant offset (a runtime tuple index blocks Reactant's kernel raising).
+    return +(N_total, map(mode -> mode.number_mixing_ratio, aerosol.modes)...)
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Total activated number [kg⁻¹] summed across all aerosol modes,
 capped at the total aerosol number.
 """
 @inline function total_activated_number(aerosol::AerosolActivation, T, S)
-    N_act = zero(T)
-    for mode in aerosol.modes
-        N_act += activated_number(mode, aerosol, T, S)
-    end
+    # Unrolled over the mode tuple, in the same summation order as a loop (see sum_aerosol_number).
+    N_act = +(zero(T), map(mode -> activated_number(mode, aerosol, T, S), aerosol.modes)...)
     return min(N_act, sum_aerosol_number(aerosol))
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute cloud droplet activation rates from the aerosol distribution.
 The supplied `nᵃ` limits activation to the remaining aerosol population;

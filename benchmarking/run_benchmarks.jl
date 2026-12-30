@@ -22,7 +22,7 @@
 using ArgParse: @add_arg_table!, ArgParseSettings, parse_args
 using BreezeBenchmarks: convective_boundary_layer, benchmark_time_stepping, run_benchmark_simulation, BenchmarkResult
 using BreezeBenchmarks: checkpointing_label
-using BreezeBenchmarks: scalar_tendency_problem, model_tendency_problem, benchmark_tendency
+using BreezeBenchmarks: scalar_tendency_problem, scalar_tendency_ad_problem, model_tendency_problem, benchmark_tendency
 using JSON: JSON
 using BFloat16s: BFloat16
 using Oceananigans
@@ -38,6 +38,9 @@ using Reactant: Reactant
 using Oceananigans.Architectures: ReactantState
 using CUDA: CUDABackend
 using AMDGPU: ROCBackend
+
+# `--profile_kernels`: per-kernel GPU times of the vanilla cases, after every case is timed
+include(joinpath(@__DIR__, "kernel_profiling", "kernel_profiling.jl"))
 using Metal: MetalBackend
 
 # Load CloudMicrophysics extension for OneMomentCloudMicrophysics
@@ -45,7 +48,7 @@ using CloudMicrophysics: CloudMicrophysics
 const CMExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
 using .CMExt: OneMomentCloudMicrophysics
 
-using Printf: @printf
+using Printf: @printf, @sprintf
 using Dates: DateTime, now, UTC
 
 #####
@@ -67,8 +70,9 @@ function parse_commandline()
     @add_arg_table! s begin
         "--mode"
             help = "Mode: 'benchmark' for quick performance tests, 'simulate' for full runs with output, " *
-                   "'scalar_tendency' for the bare scalar WENO kernel, or 'model_tendency' for the full-model " *
-                   "compute_tendencies! (both have no Simulation and run vanilla vs Reactant)"
+                   "'scalar_tendency' for the bare scalar WENO kernel, 'scalar_tendency_ad' for its reverse-mode " *
+                   "gradient, or 'model_tendency' for the full-model compute_tendencies! (all have no Simulation " *
+                   "and run vanilla vs Reactant)"
             arg_type = String
             default = "benchmark"
 
@@ -115,6 +119,24 @@ function parse_commandline()
             arg_type = String
             default = "anelastic"
 
+        "--substeps"
+            help = "Acoustic substeps per time step for compressible_splitexplicit dynamics."
+            arg_type = Int
+            default = 12
+
+        "--timestepper"
+            help = "Outer time stepper for compressible_splitexplicit dynamics: AcousticRungeKutta3 or " *
+                   "MultirateInfinitesimalStep."
+            arg_type = String
+            default = "AcousticRungeKutta3"
+
+        "--grid_type"
+            help = "Grid for the convective boundary layer: rectilinear, or latitude_longitude (the same box " *
+                   "on a LatitudeLongitudeGrid, with SphericalCoriolis). Defaults to latitude_longitude " *
+                   "with --ad and to rectilinear otherwise."
+            arg_type = String
+            default = ""
+
         "--closure"
             help = "Turbulence closure: nothing, SmagorinskyLilly, DynamicSmagorinsky. " *
                    "Multiple closures can be specified as comma-separated list."
@@ -150,6 +172,33 @@ function parse_commandline()
                    "Multiple values can be specified as comma-separated list; each is a separate compile."
             arg_type = String
             default = "auto"
+
+        "--kernels"
+            help = "How the Reactant backend compiles the model's kernels: 'raise' (raise them to StableHLO, " *
+                   "the default), 'noraise' (forward only: keep them as kernel calls) or 'kernelad' (keep them as " *
+                   "kernel calls through Reactant's optimize=:kernelad pipeline, from EnzymeAD/Reactant.jl#3472; " *
+                   "with --ad it differentiates the kernel bodies themselves). Comma-separated for multiple; each is a separate compile."
+            arg_type = String
+            default = "raise"
+
+        "--profile_kernels"
+            help = "After every case is timed and saved, profile the GPU kernels of each vanilla " *
+                   "time-stepping case with CUDA.@profile, in the same process so no kernel is " *
+                   "recompiled; writes kernel_profile.json and kernel_profile.md (benchmark mode, " *
+                   "--device GPU, without --ad)."
+            action = :store_true
+
+        "--profile"
+            help = "After each Reactant time-stepping case is timed, run its compiled program once " *
+                   "more under Reactant's xprof profiler, writing the trace to " *
+                   "profiles/<benchmark name>/ (benchmark mode). The timed run is not profiled."
+            action = :store_true
+
+        "--dump_mlir"
+            help = "Dump the input and output of every MLIR pass pipeline of each Reactant " *
+                   "time-stepping compile to mlir_dumps/<benchmark name>/ (benchmark mode). " *
+                   "Writing the dumps adds to the recorded compile time."
+            action = :store_true
 
         "--checkpointing_mode"
             help = "How an integer --checkpoints value is interpreted (--ad only): 'binomial' " *
@@ -315,13 +364,13 @@ end
 make_closure(name, FT) = name == "nothing" ? nothing : (@eval $(Symbol(name)))(FT)
 
 # Dynamics: "anelastic", "compressible_explicit", "compressible_splitexplicit"
-function make_dynamics(name::AbstractString, FT::Type)
+function make_dynamics(name::AbstractString, FT::Type; substeps = 12)
     if name == "anelastic"
         return nothing  # sentinel; convective_boundary_layer handles anelastic by default
     elseif name == "compressible_explicit"
         return CompressibleDynamics(ExplicitTimeStepping())
     elseif name == "compressible_splitexplicit"
-        return CompressibleDynamics(SplitExplicitTimeDiscretization(FT; substeps=12))
+        return CompressibleDynamics(SplitExplicitTimeDiscretization(FT; substeps))
     else
         error("Unknown dynamics: $name. Use anelastic, compressible_explicit, or compressible_splitexplicit.")
     end
@@ -366,7 +415,7 @@ end
 ##### Main benchmarking logic
 #####
 
-function run_benchmarks(args)
+function run_benchmarks(args; kernel_cases = [])
     mode = args["mode"]
     device = args["device"]
     configuration = args["configuration"]
@@ -384,6 +433,7 @@ function run_benchmarks(args)
     # Mode-specific parameters
     Δt = args["dt"]
     time_steps = args["time_steps"]
+    grid_type = isempty(args["grid_type"]) ? (args["ad"] ? "latitude_longitude" : "rectilinear") : args["grid_type"]
     warmup_steps = args["warmup_steps"]
     stop_time = args["stop_time"] * 3600  # Convert hours to seconds
     output_interval = args["output_interval"] * 60  # Convert minutes to seconds
@@ -395,6 +445,15 @@ function run_benchmarks(args)
         [make_checkpointing(s, args["checkpointing_mode"], time_steps) for s in parse_list(args["checkpoints"])]
     else
         [true]
+    end
+
+    # Kernel modes only apply to the Reactant time-stepping benchmark; Enzyme differentiates
+    # unraised kernels only through kernelad, so noraise is forward only. kernelad runs in both.
+    kernel_modes = parse_list(args["kernels"])
+    for kernels in kernel_modes
+        kernels in ("raise", "noraise", "kernelad") ||
+            error("Unknown --kernels value: $kernels. Use 'raise', 'noraise' or 'kernelad'.")
+        args["ad"] && kernels == "noraise" && error("--kernels noraise is forward only; use kernelad with --ad")
     end
 
     results = []
@@ -416,6 +475,7 @@ function run_benchmarks(args)
     if mode == "benchmark"
         println("Time steps: ", time_steps, " (warmup: ", warmup_steps, ")")
         args["ad"] && println("AD checkpointing: ", args["checkpoints"], " (", args["checkpointing_mode"], ")")
+        println("Kernels (Reactant): ", kernel_modes)
     else
         println("Stop time: ", args["stop_time"], " hours")
         println("Output interval: ", args["output_interval"], " minutes")
@@ -425,8 +485,13 @@ function run_benchmarks(args)
     println()
 
     # Loop over all combinations using Iterators.product
-    for (backend_name, topo_name, (Nx, Ny, Nz), FT, dyn_name, adv_name, cls_name, micro_name, checkpointing) in
-            Iterators.product(backends, topologies, sizes, float_types, dynamics_names, advections, closures, microphysics_schemes, checkpointings)
+    for (backend_name, topo_name, (Nx, Ny, Nz), FT, dyn_name, adv_name, cls_name, micro_name, checkpointing, kernels) in
+            Iterators.product(backends, topologies, sizes, float_types, dynamics_names, advections, closures, microphysics_schemes, checkpointings, kernel_modes)
+
+        # Vanilla, the simulation and the tendency modes (which sweep raise themselves) run once,
+        # not per kernel mode
+        reactant_stepping = backend_name == "reactant" && mode == "benchmark"
+        !reactant_stepping && kernels != first(kernel_modes) && continue
 
         # Set floating point precision so constructors pick up the right default
         Oceananigans.defaults.FloatType = FT
@@ -435,6 +500,11 @@ function run_benchmarks(args)
         size_str = "$(Nx)x$(Ny)x$(Nz)"
         ft_str = FT == Float32 ? "F32" : FT == Float64 ? "F64" : "BF16"
         mode_suffix = args["ad"] ? "_AD_$(checkpointing_label(checkpointing))" : ""
+        # Only non-raising kernel modes show in the name and the backend label, so the existing
+        # raising names stay as they are
+        raising = !reactant_stepping || kernels == "raise"
+        kernels_suffix = raising ? "" : "_$(kernels)"
+        backend_label = raising ? backend_name : kernels == "noraise" ? "reactant raise=false" : "reactant $kernels"
 
         # Tendency modes time a tendency evaluation with no Simulation.
         # "scalar_tendency" uses the bare scalar WENO kernel (no model);
@@ -442,30 +512,40 @@ function run_benchmarks(args)
         # both backends so the Reactant-compiled XLA program can be compared
         # against the eager vanilla launch. Handled up front; the model-stepping
         # path below is skipped.
-        if mode == "scalar_tendency" || mode == "model_tendency"
+        if mode in ("scalar_tendency", "scalar_tendency_ad", "model_tendency")
             m = match(r"^WENO(\d+)$", adv_name)
             isnothing(m) && error("$mode mode supports WENO<order> advection, got $adv_name")
             order = parse(Int, m[1])
 
-            label = mode == "scalar_tendency" ? "ScalarTendency" : "ModelTendency"
+            label, problem = mode == "scalar_tendency"    ? ("ScalarTendency",   scalar_tendency_problem) :
+                             mode == "scalar_tendency_ad" ? ("ScalarTendencyAD", scalar_tendency_ad_problem) :
+                                                            ("ModelTendency",    model_tendency_problem)
             arch = make_backend_arch(backend_name, device)
             topology = make_topology(topo_name)
-            problem = mode == "scalar_tendency" ? scalar_tendency_problem : model_tendency_problem
 
             # Reactant additionally compares raise=true vs raise=false (the
             # latter keeps kernels as XLA custom calls instead of raising them to
-            # StableHLO). raise=false needs the CUDA custom-call path, so it is
-            # skipped on TPU. Vanilla is eager — raise does not apply.
+            # StableHLO), and, next to raise=false, the optimize=:kernelad
+            # pipeline, which also keeps the kernels as kernel calls. Unraised
+            # kernels need the CUDA custom-call path, so they are skipped on TPU.
+            # AD differentiates either the raised kernels or, with kernelad, the
+            # kernel bodies; raise=false alone cannot be differentiated. Vanilla
+            # is eager — raise does not apply.
             configs = if backend_name == "reactant"
-                raises = device == "TPU" ? (true,) : (true, false)
-                [(r ? "reactant raise=true" : "reactant raise=false",
-                  r ? "reactant-raise"      : "reactant-noraise",
-                  r) for r in raises]
+                raised = ("reactant raise=true", "reactant-raise", true, true)
+                kernelad = ("reactant kernelad", "reactant-kernelad", false, :kernelad)
+                if device == "TPU"
+                    [raised]
+                elseif mode == "scalar_tendency_ad"
+                    [raised, kernelad]
+                else
+                    [raised, ("reactant raise=false", "reactant-noraise", false, true), kernelad]
+                end
             else
-                [(backend_name, backend_name, true)]
+                [(backend_name, backend_name, true, true)]
             end
 
-            for (backend_label, tag, raise) in configs
+            for (backend_label, tag, raise, optimize) in configs
                 name = "$(label)_$(size_str)_$(ft_str)_$(adv_name)_$(topo_name)_$(tag)"
                 println("\n", "-" ^ 70)
                 println("Running: $name")
@@ -494,12 +574,19 @@ function run_benchmarks(args)
                                                   backend = backend_label,
                                                   mode,
                                                   raise,
+                                                  optimize,
                                                   profile_dir))
             end
             continue
         end
 
-        name = "CBL_$(size_str)_$(ft_str)_$(dyn_name)_$(adv_name)_$(cls_name)_$(micro_name)_$(topo_name)_$(backend_name)$(mode_suffix)"
+        # Only non-default grids, substep counts and time steppers show in the name, so the existing names stay as they are
+        grid_suffix = grid_type == "rectilinear" ? "" : "_LatLon"
+        split_explicit = dyn_name == "compressible_splitexplicit"
+        substeps_suffix = split_explicit && args["substeps"] != 12 ? "_N$(args["substeps"])" : ""
+        timestepper = split_explicit ? Symbol(args["timestepper"]) : nothing
+        timestepper_suffix = split_explicit && timestepper !== :AcousticRungeKutta3 ? "_$(timestepper)" : ""
+        name = "CBL_$(size_str)_$(ft_str)_$(dyn_name)$(substeps_suffix)$(timestepper_suffix)_$(adv_name)_$(cls_name)_$(micro_name)_$(topo_name)$(grid_suffix)_$(backend_name)$(mode_suffix)$(kernels_suffix)"
 
         println("\n", "-" ^ 70)
         println("Running: $name")
@@ -508,26 +595,35 @@ function run_benchmarks(args)
         # Create arch (backend-aware) and schemes
         arch = make_backend_arch(backend_name, device)
         topology = make_topology(topo_name)
-        dynamics = make_dynamics(dyn_name, FT)
+        dynamics = make_dynamics(dyn_name, FT; substeps = args["substeps"])
         advection = make_advection(adv_name, FT)
         closure = make_closure(cls_name, FT)
         microphysics = make_microphysics(micro_name, FT)
 
-        # Create model based on configuration
-        model = if configuration == "convective_boundary_layer"
-            convective_boundary_layer(arch;
-                                      Nx, Ny, Nz,
-                                      float_type = FT,
-                                      dynamics,
-                                      advection,
-                                      closure,
-                                      microphysics,
-                                      topology,
-                                      simplified = args["simplified"],
-                                      )
-        else
-            error("Unknown configuration: $configuration")
+        # Create model based on configuration, through a function so that --profile_kernels
+        # can rebuild it once every case is timed
+        configuration == "convective_boundary_layer" || error("Unknown configuration: $configuration")
+        build_model = () -> convective_boundary_layer(arch;
+                                                      Nx, Ny, Nz,
+                                                      float_type = FT,
+                                                      dynamics,
+                                                      timestepper,
+                                                      advection,
+                                                      closure,
+                                                      microphysics,
+                                                      topology,
+                                                      grid_type = Symbol(grid_type),
+                                                      simplified = args["simplified"],
+                                                      )
+        model = build_model()
+
+        # One directory per case, so cases compiled in one run keep their dumps apart
+        if args["dump_mlir"] && reactant_stepping
+            Reactant.MLIR.IR.DUMP_MLIR_DIR[] = mkpath(joinpath(@__DIR__, "mlir_dumps", name))
+            Reactant.MLIR.IR.DUMP_MLIR_ALWAYS[] = true
         end
+
+        profile_dir = args["profile"] && reactant_stepping ? mkpath(joinpath(@__DIR__, "profiles", name)) : nothing
 
         # Run based on mode
         result = if mode == "benchmark"
@@ -541,9 +637,11 @@ function run_benchmarks(args)
                                     closure=cls_name,
                                     dynamics=dyn_name,
                                     microphysics=micro_name,
-                                    backend=backend_name,
+                                    backend=backend_label,
                                     ad=args["ad"],
+                                    kernels,
                                     checkpointing,
+                                    profile_dir,
                                     )
         elseif mode == "simulate"
             run_benchmark_simulation(model;
@@ -559,9 +657,16 @@ function run_benchmarks(args)
                                      microphysics=micro_name,
                                      )
         else
-            error("Unknown mode: $mode. Use 'benchmark', 'simulate', 'scalar_tendency', or 'model_tendency'.")
+            error("Unknown mode: $mode. Use 'benchmark', 'simulate', 'scalar_tendency', 'scalar_tendency_ad', or 'model_tendency'.")
         end
         push!(results, result)
+
+        # Profiled by `main` once every case is timed and saved; see kernel_profiling/
+        if args["profile_kernels"] && mode == "benchmark" && backend_name == "vanilla" && device == "GPU" && !args["ad"]
+            push!(kernel_cases, (; name, build_model, float_type = FT, Δt, warmup_steps, time_steps,
+                                 advection = adv_name, closure = cls_name, dynamics = dyn_name,
+                                 microphysics = micro_name))
+        end
     end
 
     return results
@@ -573,7 +678,8 @@ end
 
 function main()
     args = parse_commandline()
-    results = run_benchmarks(args)
+    kernel_cases = []
+    results = run_benchmarks(args; kernel_cases)
 
     #####
     ##### Summary table
@@ -638,6 +744,19 @@ function main()
         println("Markdown report saved to: $md_file")
     end
 
+    #####
+    ##### Kernel profiles, once every case is timed and saved
+    #####
+
+    if !isempty(kernel_cases)
+        try
+            write_kernel_profiles(profile_kernels(kernel_cases))
+        catch err
+            # A profiler failure must not fail the run, whose results above are already saved
+            @error "Kernel profiling failed" exception = (err, catch_backtrace())
+        end
+    end
+
     println("Benchmarks completed at ", now(UTC), "Z")
 end
 
@@ -677,8 +796,8 @@ function generate_markdown_report(filename, entries)
 
         println(io, "## Results")
         println(io)
-        println(io, "| Benchmark | Float | Backend | Grid | Time/Step (ms) | Steps/s | Points/s | Compile (s) | Timestamp |")
-        println(io, "|-----------|-------|---------|------|----------------|---------|----------|-------------|-----------|")
+        println(io, "| Benchmark | Float | Backend | Grid | Time/Step (ms) | Host time/step (ms) | Host allocations/step | GC (ms) | Steps/s | Points/s | Compile (s) | Peak XLA GPU memory | Timestamp |")
+        println(io, "|-----------|-------|---------|------|----------------|---------------------|-----------------------|---------|---------|----------|-------------|---------------------|-----------|")
 
         for entry in entries
             grid = entry["grid_size"]
@@ -687,15 +806,34 @@ function generate_markdown_report(filename, entries)
             backend = get(entry, "backend", "")
             compile_time = get(entry, "compile_time_seconds", 0.0)
 
-            @printf(io, "| `%s` | %s | %s | %s | %.2f | %.2f | %.2e | %.3f | %s |\n",
+            peak = get(entry, "peak_gpu_memory_bytes", nothing)
+            peak_str = isnothing(peak) ? "—" : Base.format_bytes(peak)
+
+            # Host-side cost of a step: when the host time is close to the time per step,
+            # the benchmark measures the host rather than the device. Entries from older
+            # results, simulations, and Reactant runs don't have (all of) these numbers.
+            host_time = get(entry, "host_time_per_step_seconds", 0.0)
+            host_time_str = host_time > 0 ? @sprintf("%.2f", 1000 * host_time) : "—"
+            host_allocations_str, gc_str = if haskey(entry, "allocated_bytes_per_step")
+                (Base.format_bytes(round(Int, entry["allocated_bytes_per_step"])),
+                 @sprintf("%.1f", 1000 * entry["gc_time_seconds"]))
+            else
+                ("—", "—")
+            end
+
+            @printf(io, "| `%s` | %s | %s | %s | %.2f | %s | %s | %s | %.2f | %.2e | %.3f | %s | %s |\n",
                     entry["name"],
                     entry["float_type"],
                     backend,
                     grid_str,
                     entry["time_per_step_seconds"] * 1000,
+                    host_time_str,
+                    host_allocations_str,
+                    gc_str,
                     entry["steps_per_second"],
                     entry["grid_points_per_second"],
                     compile_time,
+                    peak_str,
                     timestamp)
         end
     end

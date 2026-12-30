@@ -20,8 +20,13 @@ struct VirtualDensity <: AbstractVirtualFlavor end
 
 # Liquid-ice potential temperature flavors
 abstract type AbstractLiquidIceFlavor end
-struct SpecificLiquidIce <: AbstractLiquidIceFlavor end
-struct LiquidIceDensity <: AbstractLiquidIceFlavor end
+struct SpecificLiquidIce{E} <: AbstractLiquidIceFlavor
+    exner_exponent :: E # Exner exponent that defines θˡⁱ
+end
+
+struct LiquidIceDensity{E} <: AbstractLiquidIceFlavor
+    exner_exponent :: E
+end
 
 # Equivalent potential temperature flavors
 abstract type AbstractEquivalentFlavor end
@@ -55,7 +60,7 @@ const PotentialTemperatureDensityType = Union{
 #####
 ##### The kernel function stores the three fields needed for computing potential temperature:
 ##### - pressure: the pressure field used in the Exner function
-##### - density: the density field used for moisture fractions and density-weighted outputs
+##### - density: the total density, used for moisture fractions and density-weighted outputs
 ##### - standard_pressure: the reference pressure for potential temperature (typically 10⁵ Pa)
 #####
 ##### For anelastic dynamics, these come from the reference state (pᵣ, ρᵣ, pˢᵗ).
@@ -84,6 +89,8 @@ Adapt.adapt_structure(to, k::MoistPotentialTemperatureKernelFunction) =
                                             adapt(to, k.specific_prognostic_moisture),
                                             adapt(to, k.temperature),
                                             adapt(to, k.thermodynamic_constants))
+
+@regional MoistPotentialTemperatureKernelFunction
 
 @inline function virtual_potential_temperature(T, p, pˢᵗ, q, constants)
     Rᵈ = dry_air_gas_constant(constants)
@@ -121,7 +128,7 @@ const StabilityEquivalentPotentialTemperature = KernelFunctionOperation{C, C, C,
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the pressure field used for computing potential temperature.
 For anelastic dynamics, this is the reference pressure.
@@ -129,15 +136,7 @@ For anelastic dynamics, this is the reference pressure.
 dynamics_pressure_for_potential_temperature(dynamics) = dynamics.reference_state.pressure
 
 """
-$(TYPEDSIGNATURES)
-
-Return the density field used for computing potential temperature.
-For anelastic dynamics, this is the reference density.
-"""
-dynamics_density_for_potential_temperature(dynamics) = dynamics.reference_state.density
-
-"""
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return the standard pressure for potential temperature calculations.
 """
@@ -185,7 +184,7 @@ Field(θ)
 │   └── west: Periodic, east: Periodic, south: Periodic, north: Periodic, bottom: ZeroFlux, top: ZeroFlux, immersed: Nothing
 ├── operand: KernelFunctionOperation at (Center, Center, Center)
 ├── status: time=0.0
-└── data: 3×3×14 OffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
+└── data: 3×3×14 StaticStridesOffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
     └── max=300.0, min=300.0, mean=300.0
 ```
 """
@@ -201,7 +200,7 @@ function PotentialTemperature(model::AtmosphereModel, flavor_symbol=:specific)
     end
 
     p = dynamics_pressure_for_potential_temperature(model.dynamics)
-    ρ = dynamics_density_for_potential_temperature(model.dynamics)
+    ρ = total_density(model.dynamics)
     pˢᵗ = dynamics_standard_pressure(model.dynamics)
 
     func = MoistPotentialTemperatureKernelFunction(flavor,
@@ -263,7 +262,7 @@ Field(θᵛ)
 │   └── west: Periodic, east: Periodic, south: Periodic, north: Periodic, bottom: ZeroFlux, top: ZeroFlux, immersed: Nothing
 ├── operand: KernelFunctionOperation at (Center, Center, Center)
 ├── status: time=0.0
-└── data: 3×3×14 OffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
+└── data: 3×3×14 StaticStridesOffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
     └── max=301.82, min=301.8, mean=301.81
 ```
 """
@@ -279,7 +278,7 @@ function VirtualPotentialTemperature(model::AtmosphereModel, flavor_symbol=:spec
     end
 
     p = dynamics_pressure_for_potential_temperature(model.dynamics)
-    ρ = dynamics_density_for_potential_temperature(model.dynamics)
+    ρ = total_density(model.dynamics)
     pˢᵗ = dynamics_standard_pressure(model.dynamics)
 
     func = MoistPotentialTemperatureKernelFunction(flavor,
@@ -298,15 +297,18 @@ end
 
 Return a `KernelFunctionOperation` representing liquid-ice potential temperature ``θˡⁱ``.
 
-Liquid-ice potential temperature is a conserved quantity under moist adiabatic processes
-that accounts for the latent heat associated with liquid water and ice:
+Liquid-ice potential temperature is invariant under phase changes at fixed pressure and
+total water, and accounts for the latent heat associated with liquid water and ice:
 
 ```math
-θˡⁱ = θ \\left(1 - \\frac{ℒˡᵣ qˡ + ℒⁱᵣ qⁱ}{cᵖᵐ T}\\right)
+θˡⁱ = \\frac{cᵖᵐ T - ℒˡ₀ qˡ - ℒⁱ₀ qⁱ}{ĉᵖ Π}
 ```
 
-where ``θ`` is the mixture potential temperature, ``ℒˡᵣ`` and ``ℒⁱᵣ`` are the reference
-latent heats for liquid and ice, and ``qˡ``, ``qⁱ`` are the liquid and ice mass fractions.
+where ``ĉᵖ = qᵈ cᵖᵈ + qᵗ cᵖᵛ`` is the vapor-equivalent heat capacity, ``ℒˡ₀`` and ``ℒⁱ₀`` are the
+latent heats extrapolated to absolute zero, ``qˡ``, ``qⁱ`` are the liquid and ice mass fractions,
+and ``Π`` is the Exner function with the exponent of `model.formulation` (see
+[`Breeze.PotentialTemperatureFormulations.LiquidIcePotentialTemperatureFormulation`](@ref)). This is the variable that
+`LiquidIcePotentialTemperatureFormulation` evolves.
 
 # Arguments
 
@@ -332,23 +334,25 @@ Field(θˡⁱ)
 │   └── west: Periodic, east: Periodic, south: Periodic, north: Periodic, bottom: ZeroFlux, top: ZeroFlux, immersed: Nothing
 ├── operand: KernelFunctionOperation at (Center, Center, Center)
 ├── status: time=0.0
-└── data: 3×3×14 OffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
+└── data: 3×3×14 StaticStridesOffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
     └── max=300.0, min=300.0, mean=300.0
 ```
 """
 function LiquidIcePotentialTemperature(model::AtmosphereModel, flavor_symbol=:specific)
 
+    κ̂ = liquid_ice_exner_exponent(model.formulation)
+
     flavor = if flavor_symbol === :specific
-        SpecificLiquidIce()
+        SpecificLiquidIce(κ̂)
     elseif flavor_symbol === :density
-        LiquidIceDensity()
+        LiquidIceDensity(κ̂)
     else
         msg = "`flavor` must be :specific or :density, received :$flavor_symbol"
         throw(ArgumentError(msg))
     end
 
     p = dynamics_pressure_for_potential_temperature(model.dynamics)
-    ρ = dynamics_density_for_potential_temperature(model.dynamics)
+    ρ = total_density(model.dynamics)
     pˢᵗ = dynamics_standard_pressure(model.dynamics)
 
     func = MoistPotentialTemperatureKernelFunction(flavor,
@@ -367,16 +371,24 @@ end
 
 Return a `KernelFunctionOperation` representing equivalent potential temperature ``θᵉ``.
 
-Equivalent potential temperature is conserved during moist adiabatic processes
+Equivalent potential temperature is conserved during reversible moist adiabatic processes
 (including condensation and evaporation) and is useful for identifying air masses
-and tracking convective processes. Following [Emanuel1994](@cite Emanuel1994) equation 4.5.11:
+and tracking convective processes. We use equation 4.5.11 by [Emanuel1994](@cite Emanuel1994),
+written with mass fractions instead of mixing ratios:
 
 ```math
-θᵉ = T \\left(\\frac{p₀}{p}\\right)^{Rᵈ/cᵖᵐ} \\exp\\left(\\frac{ℒˡ qᵛ}{cᵖᵐ T}\\right) ℋ^γ
+θᵉ = T \\left(\\frac{pˢᵗ}{pᵈ}\\right)^{qᵈ Rᵈ / cᵖᵗ} ℋ^{- qᵛ Rᵛ / cᵖᵗ} \\exp\\left(\\frac{ℒˡ qᵛ}{cᵖᵗ T}\\right) ,
+\\qquad cᵖᵗ = qᵈ cᵖᵈ + qᵗ cˡ ,
 ```
 
-where ``ℒˡ`` is the latent heat of vaporization, ``qᵛ`` is the vapor mass fraction,
-``ℋ`` is the relative humidity, and ``γ = -Rᵛ qᵛ / cᵖᵐ``.
+where ``pᵈ = p - pᵛ`` is the partial pressure of dry air, ``qᵈ`` is the dry air mass fraction,
+``qᵛ`` is the vapor mass fraction, ``qᵗ`` is the total moisture mass fraction,
+``ℋ = pᵛ / pᵛ⁺`` is the relative humidity over a planar liquid surface,
+``ℒˡ(T)`` is the latent heat of vaporization at temperature ``T``,
+``cᵖᵈ`` is the heat capacity of dry air and ``cˡ`` is the heat capacity of liquid water.
+Emanuel's mixing ratio form follows on dividing the numerator and denominator of each exponent by ``qᵈ``.
+The heat capacity ``cᵖᵗ`` counts all water as liquid, so that it does not change when water changes phase.
+Ice is not treated separately: any ice counts as liquid in ``cᵖᵗ``.
 
 # Arguments
 
@@ -402,8 +414,8 @@ Field(θᵉ)
 │   └── west: Periodic, east: Periodic, south: Periodic, north: Periodic, bottom: ZeroFlux, top: ZeroFlux, immersed: Nothing
 ├── operand: KernelFunctionOperation at (Center, Center, Center)
 ├── status: time=0.0
-└── data: 3×3×14 OffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
-    └── max=326.162, min=325.851, mean=326.006
+└── data: 3×3×14 StaticStridesOffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
+    └── max=327.052, min=327.052, mean=327.052
 ```
 
 # References
@@ -422,7 +434,7 @@ function EquivalentPotentialTemperature(model::AtmosphereModel, flavor_symbol=:s
     end
 
     p = dynamics_pressure_for_potential_temperature(model.dynamics)
-    ρ = dynamics_density_for_potential_temperature(model.dynamics)
+    ρ = total_density(model.dynamics)
     pˢᵗ = dynamics_standard_pressure(model.dynamics)
 
     func = MoistPotentialTemperatureKernelFunction(flavor,
@@ -447,18 +459,22 @@ by [Durran and Klemp (1982)](@cite DurranKlemp1982), who show that the moist Bru
 frequency ``Nᵐ`` is correctly expressed in terms of the vertical gradient of a
 moist-conservative variable.
 
-The formulation is based on equation (17) by [Durran and Klemp (1982)](@cite DurranKlemp1982):
+Following equation (17) by [Durran and Klemp (1982)](@cite DurranKlemp1982), ``θᵇ`` is the
+temperature whose dry-air entropy ``cᵖᵈ \\log θᵇ`` equals the reversible moist entropy per unit
+mass of dry air:
 
 ```math
-θᵇ = θᵉ \\left( \\frac{T}{Tᵣ} \\right)^{cˡ qˡ / cᵖᵐ}
+θᵇ = Tᵣ \\left( \\frac{θᵉ}{Tᵣ} \\right)^{cᵖᵗ / (qᵈ cᵖᵈ)} ,
+\\qquad cᵖᵗ = qᵈ cᵖᵈ + qᵗ cˡ ,
 ```
 
-where ``θᵉ`` is the equivalent potential temperature, ``T`` is temperature, ``Tᵣ`` is
-the energy reference temperature, ``cˡ`` is the heat capacity of liquid water,
-``qᵗ`` is the total moisture specific humidity, and ``cᵖᵐ`` is the moist air heat capacity.
+where ``θᵉ`` is the [`EquivalentPotentialTemperature`](@ref), ``Tᵣ`` is the energy reference temperature,
+``qᵈ`` is the dry air mass fraction, ``qᵗ`` is the total moisture mass fraction,
+``cᵖᵈ`` is the heat capacity of dry air, and ``cˡ`` is the heat capacity of liquid water.
+This is the same as ``θᵉ_d (T / Tᵣ)^{cˡ qᵗ / (qᵈ cᵖᵈ)}``, the form of Durran and Klemp (1982),
+where ``θᵉ_d`` is ``θᵉ`` with ``cᵖᵗ / qᵈ`` replaced by ``cᵖᵈ`` in its three exponents.
 
-This quantity is conserved along moist adiabats and is appropriate for use in stability
-calculations in saturated atmospheres.
+Since ``θᵉ`` and ``qᵗ`` are both conserved along reversible moist adiabats, so is ``θᵇ``.
 
 # Arguments
 
@@ -484,8 +500,8 @@ Field(θᵇ)
 │   └── west: Periodic, east: Periodic, south: Periodic, north: Periodic, bottom: ZeroFlux, top: ZeroFlux, immersed: Nothing
 ├── operand: KernelFunctionOperation at (Center, Center, Center)
 ├── status: time=0.0
-└── data: 3×3×14 OffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
-    └── max=326.162, min=325.851, mean=326.006
+└── data: 3×3×14 StaticStridesOffsetArray(::Array{Float64, 3}, 0:2, 0:2, -2:11) with eltype Float64 with indices 0:2×0:2×-2:11
+    └── max=329.536, min=329.536, mean=329.536
 ```
 
 # References
@@ -505,7 +521,7 @@ function StabilityEquivalentPotentialTemperature(model::AtmosphereModel, flavor_
     end
 
     p = dynamics_pressure_for_potential_temperature(model.dynamics)
-    ρ = dynamics_density_for_potential_temperature(model.dynamics)
+    ρ = total_density(model.dynamics)
     pˢᵗ = dynamics_standard_pressure(model.dynamics)
 
     func = MoistPotentialTemperatureKernelFunction(flavor,
@@ -523,6 +539,50 @@ end
 ##### Unified kernel function
 #####
 
+@inline liquid_ice_potential_temperature(flavor::AbstractLiquidIceFlavor, T, p, pˢᵗ, q, constants) =
+    Thermodynamics.potential_temperature_from_temperature(T, p, pˢᵗ, constants, q, flavor.exner_exponent)
+
+# Heat capacity of dry air plus total water held as liquid, ``cᵖᵗ = qᵈ cᵖᵈ + qᵗ cˡ``.
+# Unlike ``cᵖᵐ``, it does not change when water changes phase.
+@inline function equivalent_heat_capacity(q, constants)
+    qᵈ = Thermodynamics.dry_air_mass_fraction(q)
+    qᵗ = Thermodynamics.total_specific_moisture(q)
+    cᵖᵈ = constants.dry_air.heat_capacity
+    cˡ = constants.liquid.heat_capacity
+    return qᵈ * cᵖᵈ + qᵗ * cˡ
+end
+
+# Equation 4.5.11 in Emanuel (1994), written with mass fractions instead of mixing ratios.
+@inline function equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+    Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = vapor_gas_constant(constants)
+    qᵈ = Thermodynamics.dry_air_mass_fraction(q)
+    qᵛ = q.vapor
+    cᵖᵗ = equivalent_heat_capacity(q, constants)
+
+    # Partial pressures of vapor and dry air
+    ρ = Thermodynamics.density(T, p, q, constants)
+    pᵛ = Thermodynamics.vapor_pressure(T, ρ, qᵛ, constants)
+    pᵈ = p - pᵛ
+
+    # Relative humidity over liquid and latent heat of vaporization at temperature T
+    ℋ = pᵛ / saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    ℒˡ = liquid_latent_heat(T, constants)
+
+    return T * (pˢᵗ / pᵈ)^(qᵈ * Rᵈ / cᵖᵗ) * ℋ^(- qᵛ * Rᵛ / cᵖᵗ) * exp(ℒˡ * qᵛ / (cᵖᵗ * T))
+end
+
+# θᵇ = Tᵣ (θᵉ / Tᵣ)^(cᵖᵗ / qᵈ cᵖᵈ), which is θᵉ (T / Tᵣ)^(cˡ rᵗ / cᵖᵈ) of Durran and Klemp (1982)
+# when θᵉ is defined with the dry-air heat capacity cᵖᵈ in place of cᵖᵗ / qᵈ.
+@inline function stability_equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+    θᵉ = equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+    Tᵣ = constants.energy_reference_temperature
+    qᵈ = Thermodynamics.dry_air_mass_fraction(q)
+    cᵖᵈ = constants.dry_air.heat_capacity
+    cᵖᵗ = equivalent_heat_capacity(q, constants)
+    return Tᵣ * (θᵉ / Tᵣ)^(cᵖᵗ / (qᵈ * cᵖᵈ))
+end
+
 function (d::MoistPotentialTemperatureKernelFunction)(i, j, k, grid)
     @inbounds begin
         p = d.pressure[i, j, k]
@@ -534,62 +594,25 @@ function (d::MoistPotentialTemperatureKernelFunction)(i, j, k, grid)
 
     constants = d.thermodynamic_constants
     q = grid_moisture_fractions(i, j, k, grid, d.microphysics, ρ, qᵛᵉ, d.microphysical_fields)
-    qᵛ = q.vapor
-    qˡ = q.liquid
-    qⁱ = q.ice
-
-    # Extract thermodynamic constants
-    Rᵈ = dry_air_gas_constant(constants)
-    Rᵛ = vapor_gas_constant(constants)
-    ℒˡᵣ = constants.liquid.reference_latent_heat
-    ℒⁱᵣ = constants.ice.reference_latent_heat
-
-    # Plain properties
-    Rᵐ = mixture_gas_constant(q, constants)
-    cᵖᵐ = mixture_heat_capacity(q, constants)
-    Πᵐ = (p / pˢᵗ)^(Rᵐ / cᵖᵐ)
-
-    # Plain potential temperature (used as a base for several others)
-    θ = T / Πᵐ
 
     θ★ = if d.flavor isa AbstractPlainFlavor
-        θ
+        Rᵐ = mixture_gas_constant(q, constants)
+        cᵖᵐ = mixture_heat_capacity(q, constants)
+        T / (p / pˢᵗ)^(Rᵐ / cᵖᵐ)
 
     elseif d.flavor isa AbstractLiquidIceFlavor
-        # Liquid-ice potential temperature
-        θ * (1 - (ℒˡᵣ * qˡ + ℒⁱᵣ * qⁱ) / (cᵖᵐ * T))
+        # Liquid-ice potential temperature, as LiquidIcePotentialTemperatureFormulation defines it
+        liquid_ice_potential_temperature(d.flavor, T, p, pˢᵗ, q, constants)
 
     elseif d.flavor isa AbstractVirtualFlavor
         # Virtual potential temperature
         virtual_potential_temperature(T, p, pˢᵗ, q, constants)
 
+    elseif d.flavor isa AbstractStabilityEquivalentFlavor
+        stability_equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
+
     elseif d.flavor isa AbstractEquivalentFlavor
-        # Saturation specific humidity over a liquid surface
-        surface = PlanarLiquidSurface()
-        ℋ = relative_humidity(T, p, q, constants, surface)
-        γ = - Rᵛ * qᵛ / cᵖᵐ
-
-        # Latent heat of vaporization at temperature T
-        ℒˡ = liquid_latent_heat(T, constants)
-
-        # Equation 4.5.11 in Emanuel 1994
-        # See also equation 17 in Durran & Klemp 1982
-        # TODO: many things here...
-        # - Equation 4.5.11 (and Emmanuel 1994's whole development) via moist entropy uses mixing ratios.
-        # - I have (mostly) guessed about these expressions, which we must form in terms
-        #   of mass fractions.
-        # - When this is verified, the math should be written in the documentation.
-        # - Could this also be written θᵉ = θ * exp(ℒˡ * qᵛ / (cᵖᵐ * T)) * ℋ^γ ?
-        θᵉ = T * (pˢᵗ / p)^(Rᵈ / cᵖᵐ) * exp(ℒˡ * qᵛ / (cᵖᵐ * T)) * ℋ^γ
-
-        if d.flavor isa AbstractStabilityEquivalentFlavor
-            # Equation 16, Durran & Klemp 1982
-            Tᵣ = constants.energy_reference_temperature
-            cˡ = constants.liquid.heat_capacity
-            θᵉ * (T / Tᵣ)^(cˡ * qˡ / cᵖᵐ)
-        else # d.flavor isa AbstractEquivalentFlavor (but not stability)
-            θᵉ
-        end
+        equivalent_potential_temperature(T, p, pˢᵗ, q, constants)
     end
 
     # Return specific or density-weighted value

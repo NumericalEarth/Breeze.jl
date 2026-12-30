@@ -54,14 +54,14 @@ end
 implicit_step_scheme(advection, density=nothing) = DensityWeightedImplicitOperator(advection, density)
 
 # Density weighting the advective flux of each prognostic. Momentum and the thermodynamic
-# variable are carried by the coupling density (`ρu = ρᵈ u`, `ρθ = ρᵈ θ`; see `dynamics_density`),
+# variable are carried by the continuity density (`ρu = ρᵈ u`, `ρθ = ρᵈ θ`; see `continuity_density`),
 # while water species and tracers advect as mass fractions of the total density ρ = ρᵈ + Σρˣ
 # (see `scalar_tendency`). The implicit solve must weight its upwind coefficients with the same
 # density the explicit flux divergence uses; on the anelastic core the two densities coincide.
 function implicit_advection_density(dynamics, formulation, name::Symbol)
-    coupling = name === :ρu || name === :ρv || name === :ρw ||
-               name === thermodynamic_density_name(formulation)
-    return coupling ? dynamics_density(dynamics) : total_density(dynamics)
+    continuity_weighted = name === :ρu || name === :ρv || name === :ρw ||
+                          name === thermodynamic_density_name(formulation)
+    return continuity_weighted ? continuity_density(dynamics) : total_density(dynamics)
 end
 
 """
@@ -86,7 +86,7 @@ Adapt.adapt_structure(to, w::OutflowEnabledVelocity) = OutflowEnabledVelocity(ad
 # advecting vertical velocity; scalars advect with `velocities` plus, for a sedimenting
 # microphysical tracer, its sedimentation velocity — the same sum `scalar_tendency` forms — and
 # that total is wrapped so the solve lets the tracer leave through the bottom boundary.
-function implicit_advection_velocities(dynamics, velocities, name::Symbol, microphysics, microphysical_fields)
+@inline function implicit_advection_velocities(dynamics, velocities, name::Symbol, microphysics, microphysical_fields)
     momentum = name === :ρu || name === :ρv || name === :ρw
     momentum && return (; w = advecting_vertical_velocity(dynamics, velocities))
     sedimentation = microphysical_velocities(microphysics, microphysical_fields, Val(name))

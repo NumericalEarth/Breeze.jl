@@ -17,7 +17,7 @@ using Oceananigans.Utils: TabulatedFunction
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Read the P3 lookup tables from their ASCII files and construct a complete
 `PredictedParticlePropertiesMicrophysics` with tabulated ice integrals.
@@ -55,12 +55,13 @@ function read_lookup_tables(directory::AbstractString;
                             minimum_mass_mixing_ratio = 1e-14,
                             minimum_number_mixing_ratio = 1e-16,
                             precipitation_boundary_condition = nothing,
-                            negative_moisture_correction = SpeciesBorrowing(),
+                            negative_moisture_correction = nothing,
                             aerosol = nothing,
                             cloud = nothing,
                             rain = nothing,
                             process_rates = nothing,
                             warm_rain_scheme = KhairoutdinovKogan2000(),
+                            condensation = GridMeanCondensation(),
                             arithmetic = IEEEArithmetic())
 
     table1_file = joinpath(directory, "p3_lookupTable_1.dat-v6.9-2momI")
@@ -107,6 +108,7 @@ function read_lookup_tables(directory::AbstractString;
         negative_moisture_correction,
         aerosol,
         warm_rain_scheme,
+        condensation,
         arithmetic
     )
 end
@@ -217,7 +219,7 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Materialize the three rain lookup tables of a [`RainDrops`](@ref) skeleton by integrating its
 [`RainFallSpeed`](@ref) law with Chebyshev-Gauss quadrature.

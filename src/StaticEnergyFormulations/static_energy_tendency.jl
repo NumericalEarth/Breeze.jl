@@ -60,23 +60,32 @@ end
                                         temperature_field)
 
     specific_energy = formulation.specific_energy
-    ρ_field = dynamics_density(dynamics)
+    ρ_field = continuity_density(dynamics)
 
-    # Compute the buoyancy flux term, ρᵣ w b
+    # The mixture buoyancy flux ρ w b (pressure work plus geopotential change, ρ Ds/Dt ∋ Dp/Dt + ρ g w
+    # with Dp/Dt ≈ w ∂z pᵣ). Like the heating, it enters ρᵈ s at qᵈ = ρᵈ / ρ, which is 1 on anelastic.
     buoyancy_flux = ℑzᵃᵃᶜ(i, j, k, grid, w_buoyancy_forceᶜᶜᶠ,
                           velocities.w, dynamics, temperature_field, specific_prognostic_moisture,
                           microphysics, microphysical_fields, constants)
 
-    closure_buoyancy = AtmosphereModelBuoyancy(dynamics, formulation, constants)
+    closure_buoyancy = AtmosphereModelBuoyancy(dynamics, formulation, constants, microphysics, microphysical_fields)
+
+    @inbounds begin
+        ρᵈ = ρ_field[i, j, k]
+        ρ = total_density(dynamics)[i, j, k]  # total ρ (mass fractions)
+    end
+
+    qᵈ = ρᵈ / ρ
+
+    FρE = ρE_forcing(i, j, k, grid, clock, model_fields)
+    div_ℐ = radiation_flux_divergence(i, j, k, grid, radiation_flux_divergence_field)
+
     return ( - div_ρUc(i, j, k, grid, advection, ρ_field, velocities, specific_energy)
              + c_div_ρU(i, j, k, grid, dynamics, velocities, specific_energy)
-             - buoyancy_flux
+             - qᵈ * buoyancy_flux
              - ∇_dot_Jᶜ(i, j, k, grid, ρ_field, closure, closure_fields, id, specific_energy, clock, model_fields, closure_buoyancy)
-             # An energy forcing (note: ρs and ρE are mutually exclusive) is an energy per unit mass
-             # and needs no conversion
              + ρs_forcing(i, j, k, grid, clock, model_fields)
-             + ρE_forcing(i, j, k, grid, clock, model_fields)
-             + radiation_flux_divergence(i, j, k, grid, radiation_flux_divergence_field))
+             + qᵈ * (FρE + div_ℐ)) # a volumetric heating Q changes s at Q / ρ, so ρᵈ s at (ρᵈ / ρ) Q (ρs and ρE forcings are mutually exclusive)
 end
 
 #####
@@ -87,9 +96,10 @@ end
 # composition increment Δqˣ of `sedimentation_composition_increment`: q̂ˣ − q̂ᵈ on the anelastic
 # core, whose total density is fixed, q̂ˣ − q on the compressible core, whose total density falls
 # with the condensate. Losing condensate at this content leaves the temperature unchanged on
-# either core. From s = cᵖᵐ T + g z − Λ, with Δcᵖ and ΔΛ the changes of cᵖᵐ and Λ along Δqˣ,
+# either core. From s = cᵖᵐ T + g z − Hᶜ, Hᶜ = ℒˡ₀ qˡ + ℒⁱ₀ qⁱ with the latent heats extrapolated
+# to zero kelvin (`absolute_zero_latent_heat`), and Δcᵖ and ΔHᶜ the changes of cᵖᵐ and Hᶜ along Δqˣ,
 #
-#   χˣ = Δcᵖ T − ΔΛ ,
+#   χˣ = Δcᵖ T − ΔHᶜ ,
 #
 # the enthalpy of the condensate relative to what its mass gives way to: hˣ − hᵈ against dry
 # air, hˣ − (s − g z) against the mixture. The geopotential is independent of the composition and
@@ -118,7 +128,7 @@ AtmosphereModels.set_thermodynamic_variable!(model::StaticEnergyModel, ::Val{:ρ
 
 function AtmosphereModels.set_thermodynamic_variable!(model::StaticEnergyModel, ::Val{:s}, value)
     set!(model.formulation.specific_energy, value)
-    ρ = dynamics_density(model.dynamics)
+    ρ = continuity_density(model.dynamics)
     s = model.formulation.specific_energy
     set!(model.formulation.energy_density, ρ * s)
     return nothing
@@ -134,17 +144,17 @@ function AtmosphereModels.set_thermodynamic_variable!(model::StaticEnergyModel, 
 
     grid = model.grid
     arch = grid.architecture
-    launch!(arch, grid, :xyz,
-            _energy_density_from_potential_temperature!,
-            formulation.energy_density,
-            formulation.specific_energy,
-            grid,
-            θ,
-            specific_prognostic_moisture(model),
-            model.dynamics,
-            model.microphysics,
-            model.microphysical_fields,
-            model.thermodynamic_constants)
+    @apply_regionally launch!(arch, grid, :xyz,
+                              _energy_density_from_potential_temperature!,
+                              formulation.energy_density,
+                              formulation.specific_energy,
+                              grid,
+                              θ,
+                              specific_prognostic_moisture(model),
+                              model.dynamics,
+                              model.microphysics,
+                              model.microphysical_fields,
+                              model.thermodynamic_constants)
 
     return nothing
 end
@@ -163,7 +173,7 @@ end
     @inbounds begin
         pᵣ = dynamics_pressure(dynamics)[i, j, k]
         ρ = total_density(dynamics)[i, j, k]      # total ρ (mass fractions)
-        ρᵈ = dynamics_density(dynamics)[i, j, k]  # coupling density ρᵈ (ρs = ρᵈs)
+        ρᵈ = continuity_density(dynamics)[i, j, k]  # continuity density ρᵈ (ρs = ρᵈs)
         qᵛᵉ = specific_prognostic_moisture[i, j, k]
         θ = potential_temperature[i, j, k]
     end
@@ -190,14 +200,14 @@ end
 #####
 
 """
-    $(TYPEDSIGNATURES)
+    $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Set the thermodynamic state from temperature ``T``.
 
 The temperature is converted to static energy ``s`` using the relation:
 
 ```math
-s = cᵖᵐ T + g z - ℒˡ qˡ - ℒⁱ qⁱ .
+s = cᵖᵐ T + g z - ℒˡ₀ qˡ - ℒⁱ₀ qⁱ .
 ```
 """
 function AtmosphereModels.set_thermodynamic_variable!(model::StaticEnergyModel, ::Val{:T}, value)
@@ -208,17 +218,17 @@ function AtmosphereModels.set_thermodynamic_variable!(model::StaticEnergyModel, 
     arch = grid.architecture
     formulation = model.formulation
 
-    launch!(arch, grid, :xyz,
-            _energy_density_from_temperature!,
-            formulation.energy_density,
-            formulation.specific_energy,
-            grid,
-            T_field,
-            specific_prognostic_moisture(model),
-            model.dynamics,
-            model.microphysics,
-            model.microphysical_fields,
-            model.thermodynamic_constants)
+    @apply_regionally launch!(arch, grid, :xyz,
+                              _energy_density_from_temperature!,
+                              formulation.energy_density,
+                              formulation.specific_energy,
+                              grid,
+                              T_field,
+                              specific_prognostic_moisture(model),
+                              model.dynamics,
+                              model.microphysics,
+                              model.microphysical_fields,
+                              model.thermodynamic_constants)
 
     return nothing
 end
@@ -236,7 +246,7 @@ end
 
     @inbounds begin
         ρ = total_density(dynamics)[i, j, k]      # total ρ (mass fractions)
-        ρᵈ = dynamics_density(dynamics)[i, j, k]  # coupling density ρᵈ (ρs = ρᵈs)
+        ρᵈ = continuity_density(dynamics)[i, j, k]  # continuity density ρᵈ (ρs = ρᵈs)
         qᵛᵉ = specific_prognostic_moisture[i, j, k]
         T = temperature_field[i, j, k]
     end

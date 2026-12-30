@@ -4,7 +4,7 @@
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute cloud droplet collection (riming) by ice particles using the
 continuous collection equation with the collision kernel integrated
@@ -39,7 +39,7 @@ read from Table 1 at the ice bracket, and
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Ice sweep-out of cloud water, gated by `temperature_active`. Below freezing the
 collected water rimes onto the ice; above freezing it is shed as rain. Both use
@@ -55,12 +55,12 @@ the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`
 
     ℂʳⁱᵐᵉ₁ = parameters.cloud_ice_collection_efficiency
 
-    qᶜˡ_eff = max(0, qᶜˡ)
+    qᶜˡ₊ = max(0, qᶜˡ)
     qⁱ_total = total_ice_mass(qⁱ, qʷⁱ)
-    nⁱ_eff = max(nⁱ, p3.minimum_number_mixing_ratio)
+    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
 
     active = temperature_active &
-             (qᶜˡ_eff >= p3.minimum_mass_mixing_ratio) &
+             (qᶜˡ₊ >= p3.minimum_mass_mixing_ratio) &
              (qⁱ_total >= p3.minimum_mass_mixing_ratio)
 
     # Number-normalized cloud-water collection kernel ⟨A×𝕎⟩ from the lookup table,
@@ -68,13 +68,13 @@ the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`
     collection_kernel = evaluate_at(p3.ice.collection.cloud_collection, lookups.prep)
 
     # Collection rate = E × qc × ni × ρ × rhofaci × ⟨A×𝕎⟩
-    rate = ℂʳⁱᵐᵉ₁ * qᶜˡ_eff * nⁱ_eff * ρ * lookups.ρ_correction * collection_kernel
+    rate = ℂʳⁱᵐᵉ₁ * qᶜˡ₊ * nⁱ₊ * ρ * lookups.ρ_correction * collection_kernel
 
     return ifelse(active, rate, zero(FT))
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute above-freezing cloud collection by melting ice.
 
@@ -97,7 +97,7 @@ is the mass of a 1 mm drop, ``π/6 ρ^L D³ ≈ 5.24 × 10⁻⁷`` kg.
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute above-freezing rain collection by melting ice.
 
@@ -118,7 +118,7 @@ See [Milbrandt et al. (2025)](@cite MilbrandtEtAl2025liquidfraction).
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute cloud droplet number sink from riming.
 
@@ -126,6 +126,7 @@ Returns `(Nᶜˡ / (ρ * qᶜˡ)) * riming_rate` [1/kg/s]: the per-mass cloud
 number removal proportional to the rimed cloud mass fraction.
 
 # Arguments
+- `p3`: the scheme, for `minimum_mass_mixing_ratio` (cloud below it is absent)
 - `qᶜˡ`: Cloud liquid mass fraction [kg/kg]
 - `Nᶜˡ`: Cloud droplet number concentration [1/m³]
 - `ρ`: Air density [kg/m³]
@@ -134,12 +135,12 @@ number removal proportional to the rimed cloud mass fraction.
 # Returns
 - Rate of cloud number loss [1/kg/s] (positive magnitude; sign applied in tendency assembly)
 """
-@inline function cloud_riming_number_rate(qᶜˡ, Nᶜˡ, ρ, riming_rate)
-    return cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ) * riming_rate
+@inline function cloud_riming_number_rate(p3, qᶜˡ, Nᶜˡ, ρ, riming_rate)
+    return cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_mixing_ratio) * riming_rate
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute rain collection (riming) by ice particles from the Table 2 double-PSD
 collection kernel.
@@ -176,7 +177,7 @@ slope limiter binds.
                               T <= p3.process_rates.freezing_temperature, qʷⁱ)
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Ice sweep-out of rain water, gated by `temperature_active`. Below freezing the
 collected rain rimes onto the ice; above freezing it becomes liquid coating. See
@@ -201,24 +202,24 @@ PSD-integrated number-weighted kernel.
 
     ℂʳⁱᵐᵉ₂ = parameters.rain_ice_collection_efficiency
 
-    qʳ_eff = max(0, qʳ)
+    qʳ₊ = max(0, qʳ)
     qⁱ_total = total_ice_mass(qⁱ, qʷⁱ)
     Fˡ = lookups.Fˡ
-    nⁱ_eff = max(nⁱ, p3.minimum_number_mixing_ratio)
+    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
 
     active = temperature_active &
-             (qʳ_eff >= p3.minimum_mass_mixing_ratio) &
+             (qʳ₊ >= p3.minimum_mass_mixing_ratio) &
              (qⁱ_total >= p3.minimum_mass_mixing_ratio)
 
     density_correction = lookups.ρ_correction
-    slope = rain_collection_slope(p3, qʳ_eff, nʳ, rain)
+    slope = rain_collection_slope(p3, qʳ₊, nʳ, rain)
 
     mass_kernel, number_kernel = ice_rain_collection_lookup_at_log(p3.ice.ice_rain,
                                                                    lookups.log_m_mean,
                                                                    slope.log_λʳ, Fᶠ, Fˡ, ρᶠ)
 
     Nʳ₀ = slope.nʳ * slope.λʳ
-    prefactor = ℂʳⁱᵐᵉ₂ * Nʳ₀ * nⁱ_eff * ρ * density_correction
+    prefactor = ℂʳⁱᵐᵉ₂ * Nʳ₀ * nⁱ₊ * ρ * density_correction
 
     return (ifelse(active, prefactor * mass_kernel, zero(FT)),
             ifelse(active, prefactor * number_kernel, zero(FT)))
@@ -227,15 +228,15 @@ end
 # Rain slope, its log, and the slope-consistent number seen by the collection kernel:
 # re-diagnosed from (qʳ, nʳ), or read from the cell's `P3RainSlope`, with which `nʳ`
 # is already consistent.
-@inline function rain_collection_slope(p3, qʳ_eff, nʳ, ::Nothing)
+@inline function rain_collection_slope(p3, qʳ₊, nʳ, ::Nothing)
     parameters = p3.process_rates
-    nʳ_eff = max(nʳ, p3.minimum_number_mixing_ratio)
-    λʳ = rain_slope_parameter(qʳ_eff, nʳ_eff, parameters)
-    nʳ_bounded = rain_number_from_slope(qʳ_eff, λʳ, parameters)
+    nʳ₊ = max(nʳ, p3.minimum_number_mixing_ratio)
+    λʳ = rain_slope_parameter(qʳ₊, nʳ₊, parameters)
+    nʳ_bounded = rain_number_from_slope(qʳ₊, λʳ, parameters)
     return (; λʳ, log_λʳ = log10(λʳ), nʳ = nʳ_bounded)
 end
 
-@inline rain_collection_slope(p3, qʳ_eff, nʳ, rain::P3RainSlope) =
+@inline rain_collection_slope(p3, qʳ₊, nʳ, rain::P3RainSlope) =
     (; rain.λʳ, rain.log_λʳ, nʳ = max(nʳ, p3.minimum_number_mixing_ratio))
 
 @inline rain_collection_mass_rate(p3, qʳ, nʳ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ, temperature_active,
@@ -247,7 +248,7 @@ end
     rain_collection_rates(p3, qʳ, nʳ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ, temperature_active, qʷⁱ)[2]
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute below-freezing rain number loss from riming using the tabulated
 number-weighted collection kernel (`IceRainCollection.number`).

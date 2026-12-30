@@ -446,7 +446,7 @@ operator:
 ```julia
 @inline function Oceananigans.Operators.∂xᶠᶜᶜ(i, j, k, grid::TerrainFollowingGrid, ϕ)
     ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, ϕ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    ∂z_ϕ    = ℑxzᶠᵃᶜ(i, j, k, grid, ∂zᶜᶜᶠ, ϕ)
+    ∂z_ϕ    = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, ∂zᶜᶜᶠ, ϕ)
     ∂x_z    = Oceananigans.Operators.∂x_zᶠᶜᶜ(i, j, k, grid)
     return ∂x_at_r - ∂x_z * ∂z_ϕ
 end
@@ -455,23 +455,24 @@ end
 Read: take ``\delta_x \phi`` at the face, interpolate ``\partial_z \phi`` to
 that same face position (the 4-point ``\mathcal{I}_{xz}^{F,C}`` average from
 ``(C, C, F)`` to ``(F, C, C)``), multiply by the grid metric ``\partial_x z`` *at*
-the face, subtract.
+the face, subtract. In the lowest and highest cells `ℑzEᵃᵃᶜ` extrapolates
+from the two nearest interior faces, because ``\partial_z \phi`` on the bottom and
+top faces would read the halos of ``\phi``.
 
 **[`SlopeInsideInterpolation`](@ref)** computes the slope-weighted vertical
 derivative *first*, on the cell-centered/face-centered grid where the slope
 lives, then interpolates the product:
 
 ```julia
-@inline function terrain_x_pressure_gradient(i, j, k, grid, d, ::SlopeInsideInterpolation, pᵣ)
-    ∂x_p′ = δxᶠᶜᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ) *
-            Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-    correction = ℑzᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z_p′,
-                       d.terrain_metrics, d.pressure, pᵣ)
-    return ∂x_p′ - correction
+@inline function terrain_x_gradient(i, j, k, grid, ::SlopeInsideInterpolation, args...)
+    ∂x_at_r = δxᶠᶜᶜ(i, j, k, grid, args...) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
+    correction = ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_times_∂z, args...)
+    return ∂x_at_r - correction
 end
 ```
 
-where `slope_x_times_∂z_p′(i, j, k, grid, metrics, p, pᵣ) = slope_x_ccf * ∂zᶜᶜᶠ(p − pᵣ)`.
+where `args...` is the field or kernel function differentiated (the perturbation pressure
+``p - p_r``) and `slope_x_times_∂z(i, j, k, grid, args...) = terrain_slope_x_ccf * ∂zᶜᶜᶠ(args...)`.
 
 The two are mathematically equivalent in the continuum limit but differ at
 ``O(\Delta x^2, \Delta z^2)`` for a non-uniform topographic slope. SlopeOutside
@@ -625,9 +626,10 @@ With the reference state available, the slow horizontal PGF subtracts
 ``p_r`` before taking the generalised derivative:
 
 ```julia
-@inline function terrain_x_pressure_gradient(i, j, k, grid, d, ::SlopeOutsideInterpolation, pᵣ)
-    return ∂xᶠᶜᶜ(i, j, k, grid, perturbation_pressure, d.pressure, pᵣ)
-end
+@inline terrain_x_pressure_gradient(i, j, k, grid, d, stencil, pᵣ) =
+    terrain_x_gradient(i, j, k, grid, stencil, perturbation_pressure, d.pressure, pᵣ)
+
+@inline terrain_x_gradient(i, j, k, grid, ::SlopeOutsideInterpolation, args...) = ∂xᶠᶜᶜ(i, j, k, grid, args...)
 
 @inline perturbation_pressure(i, j, k, grid, p, pᵣ) = @inbounds p[i, j, k] - pᵣ[i, j, k]
 ```
@@ -697,8 +699,32 @@ is needed.
 The lid at ``r = z_\text{top}`` is a closed boundary, but for gravity-wave
 problems we want to absorb rather than reflect upgoing energy. Breeze provides
 [`UpperSponge`](@ref) (`damp_opt = 3` in WRF-speak) — an implicit Rayleigh
-sponge folded into the column tridiag of the acoustic substep. See
-[`SplitExplicitTimeDiscretization`](@ref) for the keyword interface.
+sponge on the *total* vertical momentum, split like the damping in WRF: the
+stage-entry part rides in the slow tendency, while the acoustic perturbation
+part ``-\gamma (\rho \tilde{w})'`` is folded into the column tridiag of the
+substep.
+
+The stage-entry half damps the **Cartesian** ``\rho w``: it contributes
+``-\gamma \rho w^L`` to ``\partial_t (\rho w)``, and therefore the same term to
+``G^s_{\rho \tilde{w}}``, since the transformation
+
+```math
+\partial_t (\rho \tilde{w}) = \partial_t (\rho w)
+- \left(\frac{\partial z}{\partial x}\right)_r \partial_t (\rho u)
+- \left(\frac{\partial z}{\partial y}\right)_r \partial_t (\rho v)
+```
+
+picks the sponge up through ``\partial_t (\rho w)`` alone.
+
+Damping ``\rho \tilde{w}^L`` instead would be wrong by the mean flow: a
+horizontally uniform wind over sloping coordinate surfaces has ``\rho w = 0``
+but ``\rho \tilde{w} = -\text{slope}\cdot\rho u \neq 0`` (0.4 m/s of
+``\tilde{w}`` at 10 km in the Schär case), so the sponge would drive the mean
+flow to follow the coordinate surfaces and radiate a spurious terrain-locked
+stationary wave out of the layer. The perturbation half needs no such
+correction, because the mean-flow offset lives entirely in ``\rho \tilde{w}^L``.
+
+See [`SplitExplicitTimeDiscretization`](@ref) for the keyword interface.
 
 ### Particle trajectories over terrain
 

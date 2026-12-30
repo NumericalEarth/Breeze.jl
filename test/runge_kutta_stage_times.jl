@@ -1,7 +1,7 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: dynamics_density
+using Breeze.AtmosphereModels: continuity_density
 using Breeze.ParcelModels: ParcelDynamics
 using Oceananigans
 using Oceananigans: UpdateStateCallsite
@@ -27,7 +27,7 @@ step returns the Runge-Kutta quadrature of `F` over `[0, Δt]`, abscissae includ
 """
 function stepped_tracer_quadrature(grid, F, Δt)
     model = AtmosphereModel(grid; tracers = (:c,), forcing = (; c = F))
-    ρ = Array(interior(dynamics_density(model.dynamics)))
+    ρ = Array(interior(continuity_density(model.dynamics)))
     time_step!(model, Δt)
     ρc = Array(interior(model.tracers.c))
     return ρc[1, 1, 1] / ρ[1, 1, 1]
@@ -46,6 +46,21 @@ end
                            ((x, y, z, t) -> t^2, Δt^3 / 3),
                            ((x, y, z, t) -> t^3, Δt^4 / 4))
             @test isapprox(stepped_tracer_quadrature(grid, F, Δt), exact; rtol)
+        end
+    end
+
+    @testset "First stage saves the initial tracer on every step" begin
+        forcing = (; c = (x, y, z, t) -> one(x))
+        model = AtmosphereModel(grid; tracers=(:c,), forcing)
+        ρ = Array(interior(continuity_density(model.dynamics)))
+        ρc = model.tracers.c
+        initial = model.timestepper.U⁰.c
+        for step in 1:2
+            before = Array(interior(ρc))
+            fill!(parent(initial), FT(NaN))
+            time_step!(model, Δt)
+            @test Array(interior(initial)) == before
+            @test Array(interior(ρc)) ≈ before .+ Δt .* ρ rtol=rtol
         end
     end
 

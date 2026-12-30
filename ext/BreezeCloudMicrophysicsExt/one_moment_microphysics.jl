@@ -43,10 +43,12 @@ cloud formation in warm-phase (liquid only) simulations.
 # Fields
 - `qᶜˡ`: Cloud liquid mixing ratio (kg/kg)
 - `qʳ`: Rain mixing ratio (kg/kg)
+- `w`: Vertical velocity (m/s), used by the rain autoconversion
 """
 struct WarmPhaseOneMomentState{FT} <: AbstractMicrophysicalState{FT}
     qᶜˡ :: FT  # cloud liquid mixing ratio
     qʳ  :: FT  # rain mixing ratio
+    w   :: FT  # vertical velocity
 end
 
 """
@@ -63,18 +65,21 @@ cloud formation in mixed-phase simulations.
 - `qᶜⁱ`: Cloud ice mixing ratio (kg/kg)
 - `qʳ`: Rain mixing ratio (kg/kg)
 - `qˢⁿ`: Snow mixing ratio (kg/kg)
+- `w`: Vertical velocity (m/s), used by the rain autoconversion
 """
 struct MixedPhaseOneMomentState{FT} <: AbstractMicrophysicalState{FT}
     qᶜˡ :: FT  # cloud liquid mixing ratio
     qᶜⁱ :: FT  # cloud ice mixing ratio
     qʳ  :: FT  # rain mixing ratio
     qˢⁿ :: FT  # snow mixing ratio
+    w   :: FT  # vertical velocity
 end
 
 struct OneMomentCloudMicrophysicsCategories{P, V, FT}
     parameters :: P
     hydrometeor_velocities :: V
     freezing_temperature :: FT
+    τⁿᵘᵐ :: FT
 end
 
 struct TemperatureDependentIceFormation{FT, F} <: AbstractCondensateFormation
@@ -83,7 +88,7 @@ struct TemperatureDependentIceFormation{FT, F} <: AbstractCondensateFormation
 end
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return one-moment categories backed by CloudMicrophysics' unified
 `Microphysics1MParams` container.
@@ -95,12 +100,20 @@ Return one-moment categories backed by CloudMicrophysics' unified
   so the two containers cannot diverge.
 - `freezing_temperature`: Temperature used to route melting and freezing
   processes. Defaults to CloudMicrophysics' standard value, 273.15 K.
+- `τⁿᵘᵐ`: Numerical timescale [s]. In an `AtmosphereModel`, sinks are budgeted against
+  the state and interval of each time-stepper stage, which keeps every reservoir
+  non-negative for any time step, and `τⁿᵘᵐ` is the timescale over which a value that
+  transport left negative relaxes back to zero. For the gridless tendencies used by parcel
+  models it is also the timescale for limiting sinks: a donor reservoir loses at most its
+  content over `τⁿᵘᵐ`, which prevents overdraw within a step no longer than `τⁿᵘᵐ`.
+  Default: 10 seconds.
 """
 function one_moment_cloud_microphysics_categories(
     FT::DataType = Oceananigans.defaults.FloatType;
     parameters = Microphysics1MParams(FT),
     hydrometeor_velocities = TerminalVelocityParams(FT),
-    freezing_temperature = FT(273.15))
+    freezing_temperature = FT(273.15),
+    τⁿᵘᵐ = FT(10))
 
     # CloudMicrophysics owns the Blk1M rain and snow velocities. Retain Breeze's
     # aggregate velocity container for cloud condensate sedimentation, but make
@@ -110,15 +123,16 @@ function one_moment_cloud_microphysics_categories(
         hydrometeor_velocities.chen2022,
         blk1m = parameters.terminal_velocity)
     freezing_temperature = convert(FT, freezing_temperature)
+    τⁿᵘᵐ = convert(FT, τⁿᵘᵐ)
 
-    return OneMomentCloudMicrophysicsCategories(parameters, hydrometeor_velocities, freezing_temperature)
+    return OneMomentCloudMicrophysicsCategories(parameters, hydrometeor_velocities, freezing_temperature, τⁿᵘᵐ)
 end
 
 const CM1MCategories = OneMomentCloudMicrophysicsCategories{<:Microphysics1MParams, <:TerminalVelocityParams}
 const OneMomentCloudMicrophysics = BulkMicrophysics{<:Any, <:CM1MCategories}
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return a `OneMomentCloudMicrophysics` microphysics scheme for warm-rain and mixed-phase precipitation.
 
@@ -197,8 +211,6 @@ function OneMomentCloudMicrophysics(FT::DataType = Oceananigans.defaults.FloatTy
         cloud_formation = NonEquilibriumCloudFormation(liquid, ice)
     end
 
-    validate_rain_autoconversion(categories.parameters.process_params.rain_autoconversion)
-
     return BulkMicrophysics(cloud_formation, categories, precipitation_boundary_condition, negative_moisture_correction)
 end
 
@@ -224,36 +236,21 @@ function condensate_formation_from_option(option, params, reference)
 end
 
 # The Kessler rain autoconversion threshold and timescale blend between quiescent ("slow") and
-# convective ("fast") values with the vertical velocity `thermo.w`. We evaluate it at rest
-# (`w = 0`), which is exact only when the slow and fast values are equal (the defaults), so
-# `validate_rain_autoconversion` rejects parameters whose rate would depend on `w`.
-# TODO: carry the vertical velocity in the one-moment microphysical states (as the two-moment
-# state already does), pass it here, and remove `validate_rain_autoconversion`.
-validate_rain_autoconversion(parameters) = nothing
-
-function validate_rain_autoconversion(parameters::KesslerAcnv)
-    if parameters.τ_slow != parameters.τ_fast || parameters.q_threshold_slow != parameters.q_threshold_fast
-        throw(ArgumentError("Velocity-dependent Kessler rain autoconversion is not supported: " *
-                            "OneMomentCloudMicrophysics evaluates autoconversion at rest, so the " *
-                            "rain autoconversion parameters must have τ_slow == τ_fast and " *
-                            "q_threshold_slow == q_threshold_fast, got " * prettysummary(parameters)))
-    end
-    return nothing
-end
-
-@inline function liquid_autoconversion(parameters, qᶜˡ)
+# convective ("fast") values with the vertical velocity `w` (see `CloudMicrophysics.Parameters.KesslerAcnv`).
+# With the default parameters the slow and fast values are equal and the rate does not depend on `w`.
+@inline function liquid_autoconversion(parameters, qᶜˡ, w)
     micro = (; q_lcl = qᶜˡ)
-    thermo = (; w = zero(qᶜˡ))
+    thermo = (; w)
     option = parameters.processes.rain_autoconversion
     return conv_q_lcl_to_q_rai(option, parameters, nothing, micro, thermo)
 end
 
-@inline function ice_autoconversion(parameters, q, qᶜⁱ, ρ, T, Tᶠ, constants)
+@inline function ice_autoconversion(parameters, q, qᶜⁱ, ρ, ρᵗʰ, T, Tᶠ, constants)
     option = parameters.processes.snow_autoconversion
-    return ice_autoconversion(option, parameters, q, qᶜⁱ, ρ, T, Tᶠ, constants)
+    return ice_autoconversion(option, parameters, q, qᶜⁱ, ρ, ρᵗʰ, T, Tᶠ, constants)
 end
 
-@inline function ice_autoconversion(option, parameters, q, qᶜⁱ, ρ, T, Tᶠ, constants)
+@inline function ice_autoconversion(option, parameters, q, qᶜⁱ, ρ, ρᵗʰ, T, Tᶠ, constants)
     micro = (; q_icl = qᶜⁱ)
     return conv_q_icl_to_q_sno(option, parameters, nothing, micro, nothing)
 end
@@ -264,6 +261,7 @@ end
     q,
     qᶜⁱ,
     ρ,
+    ρᵗʰ,
     T,
     Tᶠ,
     constants,
@@ -274,6 +272,7 @@ end
         q,
         qᶜⁱ,
         ρ,
+        ρᵗʰ,
         T,
         Tᶠ,
         constants,
@@ -343,10 +342,12 @@ end
     )
 end
 
-@inline rain_evaporation_rate(::Nothing, rain, velocity, air, q, qʳ, ρ, T, constants) = 0
+# The total density `ρ` weights the prognostic precipitation (its size distribution); the
+# supersaturation is evaluated at the thermodynamic state density `ρᵗʰ`.
+@inline rain_evaporation_rate(::Nothing, rain, velocity, air, q, qʳ, ρ, ρᵗʰ, T, constants) = 0
 
-@inline function rain_evaporation_rate(option, rain, velocity, air, q, qʳ, ρ, T, constants)
-    return rain_evaporation(rain, velocity, air, q, qʳ, ρ, T, constants)
+@inline function rain_evaporation_rate(option, rain, velocity, air, q, qʳ, ρ, ρᵗʰ, T, constants)
+    return rain_evaporation(rain, velocity, air, q, qʳ, ρ, ρᵗʰ, T, constants)
 end
 
 @inline function snow_deposition_sublimation_rate(
@@ -357,14 +358,15 @@ end
     q,
     qˢⁿ,
     ρ,
+    ρᵗʰ,
     T,
     constants,
 )
     return 0
 end
 
-@inline function snow_deposition_sublimation_rate(option, snow, velocity, air, q, qˢⁿ, ρ, T, constants)
-    return snow_sublimation_deposition(snow, velocity, air, q, qˢⁿ, ρ, T, constants)
+@inline function snow_deposition_sublimation_rate(option, snow, velocity, air, q, qˢⁿ, ρ, ρᵗʰ, T, constants)
+    return snow_sublimation_deposition(snow, velocity, air, q, qˢⁿ, ρ, ρᵗʰ, T, constants)
 end
 
 @inline function snow_deposition_sublimation_rate(
@@ -375,10 +377,11 @@ end
     q,
     qˢⁿ,
     ρ,
+    ρᵗʰ,
     T,
     constants,
 )
-    return min(0, snow_sublimation_deposition(snow, velocity, air, q, qˢⁿ, ρ, T, constants))
+    return min(0, snow_sublimation_deposition(snow, velocity, air, q, qˢⁿ, ρ, ρᵗʰ, T, constants))
 end
 
 @inline snow_melt_rate(::Nothing, snow, velocity, air, qˢⁿ, ρ, T, Tᶠ, constants) = 0
@@ -453,6 +456,9 @@ const MixedPhase1M = Union{MP1M, MPNE1M}
 const NonEquilibrium1M = Union{WPNE1M, MPNE1M}
 const OneMomentLiquidRain = Union{WP1M, WPNE1M, MP1M, MPNE1M}
 
+@inline AM.precipitating_mass_fraction(i, j, k, ::WarmPhase1M, μ) = @inbounds μ.qʳ[i, j, k]
+@inline AM.precipitating_mass_fraction(i, j, k, ::MixedPhase1M, μ) = @inbounds μ.qʳ[i, j, k] + μ.qˢⁿ[i, j, k]
+
 # Snow sedimentation velocity (mixed-phase only)
 @inline AM.sedimentation_velocity(bμp::MixedPhase1M, μ, ::Val{:ρqˢⁿ}) = μ.wˢⁿ
 
@@ -475,19 +481,19 @@ const OneMomentLiquidRain = Union{WP1M, WPNE1M, MP1M, MPNE1M}
 # For non-equilibrium: cloud condensate comes from prognostic μ
 
 # Warm-phase saturation adjustment: cloud liquid from thermodynamic state, rain from prognostic
-# The velocities argument is required for interface compatibility but not used by one-moment schemes.
+# The vertical velocity is kept for the rain autoconversion.
 @inline function AM.microphysical_state(bμp::WP1M, ρ, μ, 𝒰, velocities)
     q = 𝒰.moisture_mass_fractions
     qʳ = μ.ρqʳ / ρ
     qᶜˡ = max(zero(qʳ), q.liquid - qʳ)  # cloud liquid = total liquid - rain
-    return WarmPhaseOneMomentState(qᶜˡ, qʳ)
+    return WarmPhaseOneMomentState(qᶜˡ, qʳ, velocities.w)
 end
 
 # Warm-phase non-equilibrium: all from prognostic μ
 @inline function AM.microphysical_state(bμp::WPNE1M, ρ, μ, 𝒰, velocities)
     qᶜˡ = μ.ρqᶜˡ / ρ
     qʳ = μ.ρqʳ / ρ
-    return WarmPhaseOneMomentState(qᶜˡ, qʳ)
+    return WarmPhaseOneMomentState(qᶜˡ, qʳ, velocities.w)
 end
 
 # Mixed-phase saturation adjustment: cloud condensate from thermodynamic state
@@ -497,7 +503,7 @@ end
     qˢⁿ = μ.ρqˢⁿ / ρ
     qᶜˡ = max(zero(qʳ), q.liquid - qʳ)  # cloud liquid = total liquid - rain
     qᶜⁱ = max(zero(qˢⁿ), q.ice - qˢⁿ)     # cloud ice = total ice - snow
-    return MixedPhaseOneMomentState(qᶜˡ, qᶜⁱ, qʳ, qˢⁿ)
+    return MixedPhaseOneMomentState(qᶜˡ, qᶜⁱ, qʳ, qˢⁿ, velocities.w)
 end
 
 # Mixed-phase non-equilibrium: all from prognostic μ
@@ -506,7 +512,7 @@ end
     qᶜⁱ = μ.ρqᶜⁱ / ρ
     qʳ = μ.ρqʳ / ρ
     qˢⁿ = μ.ρqˢⁿ / ρ
-    return MixedPhaseOneMomentState(qᶜˡ, qᶜⁱ, qʳ, qˢⁿ)
+    return MixedPhaseOneMomentState(qᶜˡ, qᶜⁱ, qʳ, qˢⁿ, velocities.w)
 end
 
 #####
@@ -594,6 +600,11 @@ function AM.materialize_microphysical_fields(bμp::OneMomentLiquidRain, grid, bc
 
     return (; zip(center_names, center_fields)..., wʳ)
 end
+
+# Diagnostic liquid (cloud liquid + rain) and ice (cloud ice + snow), used e.g. by `set_to_mean!`
+AM.liquid_mass_fraction(::OneMomentLiquidRain, model) = model.microphysical_fields.qˡ
+AM.ice_mass_fraction(::WarmPhase1M, model) = nothing
+AM.ice_mass_fraction(::MixedPhase1M, model) = model.microphysical_fields.qⁱ
 
 #####
 ##### update_microphysical_auxiliaries! for one-moment schemes
@@ -757,6 +768,13 @@ end
     return MoistureMassFractions(qᵛ, qˡ, qⁱ)
 end
 
+# Both cloud-formation schemes diagnose the cloud fields separately from rain and snow.
+@inline AM.radiative_cloud_properties(i, j, k, grid, ::WarmPhase1M, ρ, μ, q, ice_radius) =
+    @inbounds (liquid = μ.qᶜˡ[i, j, k], ice = zero(ρ), ice_radius = ice_radius)
+
+@inline AM.radiative_cloud_properties(i, j, k, grid, ::MixedPhase1M, ρ, μ, q, ice_radius) =
+    @inbounds (liquid = μ.qᶜˡ[i, j, k], ice = μ.qᶜⁱ[i, j, k], ice_radius = ice_radius)
+
 #####
 ##### grid_moisture_fractions for saturation adjustment schemes
 #####
@@ -769,6 +787,15 @@ end
     qᵛ = qᵉ - qᶜˡ
     return MoistureMassFractions(qᵛ, qˡ)
 end
+
+# Saturation adjustment schemes carry the equilibrium moisture, a change of which is cloud condensate
+# in saturated air (see `equilibrium_moisture_phase_fractions`). The cloud is the diagnosed condensate,
+# without the precipitation.
+@inline AM.prognostic_moisture_phase_fractions(i, j, k, grid, bμp::WP1M, μ, q) =
+    @inbounds equilibrium_moisture_phase_fractions(μ.qᶜˡ[i, j, k], zero(q.vapor))
+
+@inline AM.prognostic_moisture_phase_fractions(i, j, k, grid, bμp::MP1M, μ, q) =
+    @inbounds equilibrium_moisture_phase_fractions(μ.qᶜˡ[i, j, k], μ.qᶜⁱ[i, j, k])
 
 # Warm-phase non-equilibrium: prognostic stores true vapor; construct fractions directly.
 @inline function AM.grid_moisture_fractions(i, j, k, grid, bμp::WPNE1M, ρ, qᵛ, μ)
@@ -832,15 +859,21 @@ end
 # where qᵛ⁺ is the saturation specific humidity, τˡ is the relaxation timescale,
 # and Γˡ is a thermodynamic adjustment factor that accounts for latent heating:
 #
-#   Γˡ = 1 + (ℒˡ / cᵖᵐ) ⋅ dqᵛ⁺/dT
+#   Γˡ = 1 + dqᵛ⁺/dqᶜˡ = 1 + (dT/dqᶜˡ) ⋅ ∂qᵛ⁺/∂T + ∂qᵛ⁺/∂qᶜˡ
 #
 # This factor arises because condensation releases latent heat, which increases
 # temperature and hence increases the saturation specific humidity, creating a
 # negative feedback that slows the approach to equilibrium.
 #
-# The derivative dqᵛ*/dT follows from the Clausius-Clapeyron equation:
+# The saturation derivative follows the Clausius-Clapeyron equation at fixed composition.
+# With qᵛ⁺ = pᵛ⁺ / (ρ Rᵛ T),
 #
-#   dqᵛ⁺/dT = qᵛ⁺ ⋅ (ℒˡ / (Rᵛ T²) - 1/T)
+#   fixed pressure (anelastic, parcel): ∂qᵛ⁺/∂T = qᵛ⁺ ⋅ ℒˡ / (Rᵛ T²),  ∂qᵛ⁺/∂qᶜˡ = -qᵛ⁺ Rᵛ / Rᵐ
+#   fixed density (compressible):       ∂qᵛ⁺/∂T = qᵛ⁺ ⋅ (ℒˡ / (Rᵛ T²) - 1/T),  ∂qᵛ⁺/∂qᶜˡ = 0
+#
+# The heating response dT/dqᶜˡ follows the state's conserved enthalpy at fixed pressure,
+# or its θ–density relation and temperature solver at fixed density; see
+# `Microphysics.saturation_response`.
 #
 # See Morrison and Grabowski (2008, JAS), Appendix A, especially Eq. (A3).
 #####
@@ -849,7 +882,7 @@ end
 # so they can be shared by multiple bulk microphysics schemes.
 
 #####
-##### Rain tendency (shared by all 1M schemes)
+##### Rain tendency for warm-phase saturation adjustment 1M (WP1M)
 #####
 #
 # Rain mass evolves via:
@@ -857,14 +890,30 @@ end
 #   - Accretion: cloud liquid + rain → rain (source)
 #   - Evaporation: rain → vapor in subsaturated air (sink)
 #
-# This tendency is the same for equilibrium and non-equilibrium cloud formation.
+# The non-equilibrium and mixed-phase schemes evaluate these processes in their tendency bundles below.
 #####
 
-# Numerical timescale for limiting negative-value relaxation
-const τⁿᵘᵐ = 10  # seconds
+# Sinks are budgeted per donor reservoir, and negative values relaxed, by the `budget` each
+# bundle takes (see sink_budgets.jl): against the coming stage on the grid, and over the
+# numerical timescale `categories.τⁿᵘᵐ` (default 10 s) for the gridless tendencies of parcel models.
 
-# State-based rain tendency for all warm-phase 1M schemes
-@inline function AM.microphysical_tendency(bμp::WarmPhase1M, ::Val{:ρqʳ}, ρ, ℳ::WarmPhaseOneMomentState, 𝒰, constants)
+#####
+##### The two densities of the one-moment tendencies
+#####
+#
+# `ρ` is the total density that weights the prognostic mass fractions (the reference density ρᵣ on
+# the anelastic core). It converts specific rates S into the density tendencies ρ S and, since the
+# prognostic precipitation content is ρq, it also sets the size distributions behind every
+# collection, evaporation and melting rate, as it does for the sedimentation velocities written in
+# `update_microphysical_auxiliaries!`. Saturation alone is evaluated at the thermodynamic state
+# density ρᵗʰ = density(𝒰, constants): qᵛ⁺ = pᵛ⁺ / (ρᵗʰ Rᵛ T). On the compressible core the two
+# coincide. On the anelastic core ρᵣ is a dry profile about 1% heavier than moist air at qᵛ = 16 g/kg,
+# so saturating on ρ places qᵛ⁺ about 1% too low and condenses water in subsaturated air.
+
+# Saturation adjustment partitions ρqᵉ = ρ(qᵛ + qᶜˡ) diagnostically, so the precipitation
+# sources are drawn from ρqᵉ: ρqᵉ = −ρqʳ.
+@inline function wp1m_tendencies(bμp::WP1M, ρ, ℳ::WarmPhaseOneMomentState, 𝒰, constants,
+                                 budget = TimescaleSinkBudget(bμp.categories.τⁿᵘᵐ))
     categories = bμp.categories
     parameters = categories.parameters
     processes = parameters.processes
@@ -874,9 +923,10 @@ const τⁿᵘᵐ = 10  # seconds
     rain_velocity = parameters.terminal_velocity.rain
     qᶜˡ = ℳ.qᶜˡ
     qʳ = ℳ.qʳ
+    ρᵗʰ = density(𝒰, constants)  # thermodynamic state density, for saturation only
 
     # Autoconversion: cloud liquid → rain
-    Sᵃᶜⁿᵛ = liquid_autoconversion(parameters, qᶜˡ)
+    Sᵃᶜⁿᵛ = liquid_autoconversion(parameters, qᶜˡ, ℳ.w)
 
     # Accretion: cloud liquid captured by falling rain
     Sᵃᶜᶜ = cloud_precipitation_accretion(
@@ -900,80 +950,39 @@ const τⁿᵘᵐ = 10  # seconds
         q,
         qʳ,
         ρ,
+        ρᵗʰ,
         T,
         constants,
     )
 
     # Limit evaporation to available rain
-    Sᵉᵛᵃᵖ_min = -max(0, qʳ) / τⁿᵘᵐ
-    Sᵉᵛᵃᵖ = max(Sᵉᵛᵃᵖ, Sᵉᵛᵃᵖ_min)
+    Sᵉᵛᵃᵖ = max(Sᵉᵛᵃᵖ, -sink_rate_cap(budget, qʳ))
+    Sᵉᵛᵃᵖ⁺, Sᵉᵛᵃᵖ⁻ = max(Sᵉᵛᵃᵖ, 0), min(Sᵉᵛᵃᵖ, 0)
 
-    # Total tendency for ρqʳ
-    ΣρS = ρ * (Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵉᵛᵃᵖ)
+    # Donor-limited process rates: cloud liquid and vapor are parts of ρqᵉ, rain is prognostic.
+    Sᶜᵒˡˡ = Sᵃᶜⁿᵛ + Sᵃᶜᶜ
+    fᶜˡ = diagnostic_sink_fraction(budget, ρ, qᶜˡ, Sᶜᵒˡˡ)
+    fᵛ  = diagnostic_sink_fraction(budget, ρ, q.vapor, Sᵉᵛᵃᵖ⁺)
+    fᵉ  = equilibrium_moisture_sink_fraction(budget, ρ, fᶜˡ * Sᶜᵒˡˡ + fᵛ * Sᵉᵛᵃᵖ⁺)
+    fʳ  = sink_fraction(budget, Val(:ρqʳ), ρ, qʳ, -Sᵉᵛᵃᵖ⁻)
 
-    # Numerical relaxation for negative values
-    ρSⁿᵘᵐ = -ρ * qʳ / τⁿᵘᵐ
+    ρqʳ_phys = ρ * (fᵉ * fᶜˡ * Sᶜᵒˡˡ + fᵉ * fᵛ * Sᵉᵛᵃᵖ⁺ + fʳ * Sᵉᵛᵃᵖ⁻)
 
-    return ifelse(qʳ ≥ 0, ΣρS, ρSⁿᵘᵐ)
+    # Negative rain (from transport) relaxes back toward zero, drawing on ρqᵉ.
+    δʳ = negative_value_relaxation(budget, Val(:ρqʳ), ρ, qʳ, ρqʳ_phys)
+    gᵉ = relaxation_donor_fraction(budget, Val(:ρqᵉ), -ρqʳ_phys, δʳ)
+
+    ρqʳ = ρqʳ_phys + gᵉ * δʳ
+    ρqᵉ = -ρqʳ
+
+    return (; ρqᵉ, ρqʳ)
 end
 
-# State-based rain tendency for mixed-phase 1M schemes
-@inline function AM.microphysical_tendency(bμp::Union{MP1M, MPNE1M}, ::Val{:ρqʳ}, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants)
-    categories = bμp.categories
-    parameters = categories.parameters
-    processes = parameters.processes
-    process_params = parameters.process_params
-    cloud_liquid = parameters.cloud.liquid
-    rain = parameters.precip.rain
-    rain_velocity = parameters.terminal_velocity.rain
-    qᶜˡ = ℳ.qᶜˡ
-    qʳ = ℳ.qʳ
+@inline AM.microphysical_tendency(bμp::WP1M, ::Val{:ρqʳ}, ρ, ℳ::WarmPhaseOneMomentState, 𝒰, constants) =
+    wp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants).ρqʳ
 
-    # Autoconversion: cloud liquid → rain
-    Sᵃᶜⁿᵛ = liquid_autoconversion(parameters, qᶜˡ)
-
-    # Accretion: cloud liquid captured by falling rain
-    Sᵃᶜᶜ = cloud_precipitation_accretion(
-        process_params.cloud_liquid_rain_accretion,
-        cloud_liquid,
-        rain,
-        rain_velocity,
-        qᶜˡ,
-        qʳ,
-        ρ,
-    )
-
-    # Rain evaporation in subsaturated air
-    T = temperature(𝒰, constants)
-    q = 𝒰.moisture_mass_fractions
-    Sᵉᵛᵃᵖ = rain_evaporation_rate(
-        processes.rain_condensation_evaporation,
-        rain,
-        rain_velocity,
-        parameters.air_properties,
-        q,
-        qʳ,
-        ρ,
-        T,
-        constants,
-    )
-
-    # Limit evaporation to available rain
-    Sᵉᵛᵃᵖ_min = -max(0, qʳ) / τⁿᵘᵐ
-    Sᵉᵛᵃᵖ = max(Sᵉᵛᵃᵖ, Sᵉᵛᵃᵖ_min)
-
-    # Total tendency for ρqʳ
-    ΣρS = ρ * (Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵉᵛᵃᵖ)
-
-    # Numerical relaxation for negative values
-    ρSⁿᵘᵐ = -ρ * qʳ / τⁿᵘᵐ
-
-    return ifelse(qʳ ≥ 0, ΣρS, ρSⁿᵘᵐ)
-end
-
-# Saturation adjustment partitions ρqᵉ diagnostically, so precipitation sources are drawn from ρqᵉ.
-@inline AM.microphysical_tendency(bμp::Union{WP1M, MP1M}, ::Val{:ρqᵉ}, ρ, ℳ, 𝒰, constants) =
-    - AM.microphysical_tendency(bμp, Val(:ρqʳ), ρ, ℳ, 𝒰, constants) - AM.microphysical_tendency(bμp, Val(:ρqˢⁿ), ρ, ℳ, 𝒰, constants)
+@inline AM.microphysical_tendency(bμp::WP1M, ::Val{:ρqᵉ}, ρ, ℳ::WarmPhaseOneMomentState, 𝒰, constants) =
+    wp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants).ρqᵉ
 
 #####
 ##### Microphysical tendencies for warm-phase non-equilibrium 1M (WPNE1M)
@@ -990,7 +999,8 @@ end
 #   ρqʳ:  +Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵉᵛᵃᵖ  (autoconversion/accretion sources; evaporation sink)
 #####
 
-@inline function wpne1m_tendencies(bμp::WPNE1M, ρ, ℳ::WarmPhaseOneMomentState, 𝒰, constants)
+@inline function wpne1m_tendencies(bμp::WPNE1M, ρ, ℳ::WarmPhaseOneMomentState, 𝒰, constants,
+                                   budget = TimescaleSinkBudget(bμp.categories.τⁿᵘᵐ))
     categories = bμp.categories
     parameters = categories.parameters
     processes = parameters.processes
@@ -1005,10 +1015,11 @@ end
     T = temperature(𝒰, constants)
     q = 𝒰.moisture_mass_fractions
     qᵛ = q.vapor
+    ρᵗʰ = density(𝒰, constants)  # thermodynamic state density, for saturation only
 
     # Condensation: vapor ↔ cloud liquid
-    qᵛ⁺ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
-    Sᶜᵒⁿᵈ = condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, ρ, q, τᶜˡ, constants)
+    qᵛ⁺ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
+    Sᶜᵒⁿᵈ = condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, constants)
     Sᶜᵒⁿᵈ = ifelse(isnan(Sᶜᵒⁿᵈ), zero(Sᶜᵒⁿᵈ), Sᶜᵒⁿᵈ)
 
     # Evaporation: rain → vapor (Sᵉᵛᵃᵖ < 0 when rain evaporates)
@@ -1020,13 +1031,14 @@ end
         q,
         qʳ,
         ρ,
+        ρᵗʰ,
         T,
         constants,
     )
-    Sᵉᵛᵃᵖ = max(Sᵉᵛᵃᵖ, -max(0, qʳ) / τⁿᵘᵐ)
+    Sᵉᵛᵃᵖ = max(Sᵉᵛᵃᵖ, -sink_rate_cap(budget, qʳ))
 
     # Collection: cloud liquid → rain (does not involve vapor)
-    Sᵃᶜⁿᵛ = liquid_autoconversion(parameters, qᶜˡ)
+    Sᵃᶜⁿᵛ = liquid_autoconversion(parameters, qᶜˡ, ℳ.w)
     Sᵃᶜᶜ = cloud_precipitation_accretion(
         process_params.cloud_liquid_rain_accretion,
         cloud_liquid,
@@ -1037,21 +1049,40 @@ end
         ρ,
     )
 
+    # Positivity: every process draws from exactly one donor reservoir. Scale each donor's
+    # processes together to what the donor can give. Scaling a process scales its source and
+    # its sink alike, so conservation is untouched.
+    Sᶜᵒⁿᵈ⁺, Sᶜᵒⁿᵈ⁻ = max(Sᶜᵒⁿᵈ, 0), min(Sᶜᵒⁿᵈ, 0)
+    Sᵉᵛᵃᵖ⁺, Sᵉᵛᵃᵖ⁻ = max(Sᵉᵛᵃᵖ, 0), min(Sᵉᵛᵃᵖ, 0)
+
+    fᵛ  = sink_fraction(budget, Val(:ρqᵛ),  ρ, qᵛ,  Sᶜᵒⁿᵈ⁺ + Sᵉᵛᵃᵖ⁺)
+    fᶜˡ = sink_fraction(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, -Sᶜᵒⁿᵈ⁻ + Sᵃᶜⁿᵛ + Sᵃᶜᶜ)
+    fʳ  = sink_fraction(budget, Val(:ρqʳ),  ρ, qʳ,  -Sᵉᵛᵃᵖ⁻)
+
+    Sᶜᵒⁿᵈ = fᵛ * Sᶜᵒⁿᵈ⁺ + fᶜˡ * Sᶜᵒⁿᵈ⁻
+    Sᵉᵛᵃᵖ = fᵛ * Sᵉᵛᵃᵖ⁺ + fʳ  * Sᵉᵛᵃᵖ⁻
+    Sᵃᶜⁿᵛ, Sᵃᶜᶜ = fᶜˡ * Sᵃᶜⁿᵛ, fᶜˡ * Sᵃᶜᶜ
+
     # Physics tendencies — conserved by construction: ρqᵛ_phys + ρqᶜˡ_phys + ρqʳ_phys = 0
     ρqᵛ_phys  = ρ * (-Sᶜᵒⁿᵈ - Sᵉᵛᵃᵖ)
     ρqᶜˡ_phys = ρ * ( Sᶜᵒⁿᵈ - Sᵃᶜⁿᵛ - Sᵃᶜᶜ)
     ρqʳ_phys  = ρ * ( Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵉᵛᵃᵖ)
 
-    # Numerical relaxation guards — conserved by routing each correction to its exchange partner.
-    # When q < 0, replace with -ρq/τⁿᵘᵐ and route the delta: v→cl, cl→r, r→v.
+    # Numerical relaxation guards — conserved by taking each correction from the reservoir's
+    # exchange partner: negative vapor relaxes by drawing on cloud liquid, negative cloud
+    # liquid on rain, and negative rain on vapor (see `negative_value_relaxation`).
     # This preserves ρqᵛ + ρqᶜˡ + ρqʳ = 0 regardless of which guards fire.
-    δᵛ  = ifelse(qᵛ  ≥ 0, zero(ρqᵛ_phys),  -ρ * qᵛ  / τⁿᵘᵐ      - ρqᵛ_phys)
-    δᶜˡ = ifelse(qᶜˡ ≥ 0, zero(ρqᶜˡ_phys), -ρ * qᶜˡ / τⁿᵘᵐ      - ρqᶜˡ_phys)
-    δʳ  = ifelse(qʳ  ≥ 0, zero(ρqʳ_phys),  -ρ * qʳ  / τⁿᵘᵐ      - ρqʳ_phys)
+    δᵛ  = negative_value_relaxation(budget, Val(:ρqᵛ),  ρ, qᵛ,  ρqᵛ_phys)
+    δᶜˡ = negative_value_relaxation(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, ρqᶜˡ_phys)
+    δʳ  = negative_value_relaxation(budget, Val(:ρqʳ),  ρ, qʳ,  ρqʳ_phys)
 
-    ρqᵛ  = ρqᵛ_phys  + δᵛ  - δʳ
-    ρqᶜˡ = ρqᶜˡ_phys + δᶜˡ - δᵛ
-    ρqʳ  = ρqʳ_phys  + δʳ  - δᶜˡ
+    gᵛ  = relaxation_donor_fraction(budget, Val(:ρqᵛ),  ρqᵛ_phys,  δʳ)
+    gᶜˡ = relaxation_donor_fraction(budget, Val(:ρqᶜˡ), ρqᶜˡ_phys, δᵛ)
+    gʳ  = relaxation_donor_fraction(budget, Val(:ρqʳ),  ρqʳ_phys,  δᶜˡ)
+
+    ρqᵛ  = ρqᵛ_phys  + gᶜˡ * δᵛ  - gᵛ  * δʳ
+    ρqᶜˡ = ρqᶜˡ_phys + gʳ  * δᶜˡ - gᶜˡ * δᵛ
+    ρqʳ  = ρqʳ_phys  + gᵛ  * δʳ  - gʳ  * δᶜˡ
 
     return (; ρqᵛ, ρqᶜˡ, ρqʳ)
 end
@@ -1069,6 +1100,105 @@ end
 end
 
 #####
+##### Precipitation process rates shared by the mixed-phase 1M schemes
+#####
+#
+# Every process that moves mass into or out of rain and snow, evaluated identically for the
+# non-equilibrium (MPNE1M) and saturation-adjustment (MP1M) schemes. Vapor ↔ cloud exchange is not
+# here: MPNE1M relaxes it prognostically and saturation adjustment owns it for MP1M.
+# `ρ` sets the precipitation size distributions and `ρᵗʰ` the supersaturation (see "The two
+# densities of the one-moment tendencies").
+
+@inline function mixed_phase_precipitation_rates(bμp, ρ, ρᵗʰ, ℳ::MixedPhaseOneMomentState, q, T, Tᶠ, constants)
+    parameters = bμp.categories.parameters
+    processes = parameters.processes
+    process_params = parameters.process_params
+    cloud_liquid = parameters.cloud.liquid
+    cloud_ice = parameters.cloud.ice
+    rain = parameters.precip.rain
+    snow = parameters.precip.snow
+    rain_velocity = parameters.terminal_velocity.rain
+    snow_velocity = parameters.terminal_velocity.snow
+    air = parameters.air_properties
+    qᶜˡ, qᶜⁱ, qʳ, qˢⁿ = ℳ.qᶜˡ, ℳ.qᶜⁱ, ℳ.qʳ, ℳ.qˢⁿ
+
+    # Evaporation: rain → vapor (Sᵉᵛᵃᵖ < 0 when rain evaporates)
+    Sᵉᵛᵃᵖ = rain_evaporation_rate(processes.rain_condensation_evaporation,
+                                  rain, rain_velocity, air, q, qʳ, ρ, ρᵗʰ, T, constants)
+
+    # Snow sublimation/deposition: snow ↔ vapor (positive = deposition)
+    Sˢᵘᵇˡ = snow_deposition_sublimation_rate(processes.snow_deposition_sublimation,
+                                             snow, snow_velocity, air, q, qˢⁿ, ρ, ρᵗʰ, T, constants)
+
+    # Snow melting: snow → rain (always non-negative)
+    Sᵐᵉˡᵗ = snow_melt_rate(processes.snow_melt, snow, snow_velocity, air, qˢⁿ, ρ, T, Tᶠ, constants)
+
+    # Collection: cloud liquid → rain
+    Sᵃᶜⁿᵛ = liquid_autoconversion(parameters, qᶜˡ, ℳ.w)
+    Sᵃᶜᶜ = cloud_precipitation_accretion(process_params.cloud_liquid_rain_accretion,
+                                         cloud_liquid, rain, rain_velocity, qᶜˡ, qʳ, ρ)
+
+    # Ice → snow autoconversion
+    Sᵃᶜⁿᵛⁱˢⁿ = ice_autoconversion(parameters, q, qᶜⁱ, ρ, ρᵗʰ, T, Tᶠ, constants)
+
+    # Accretion: cloud liquid + snow (riming when cold, shedding to rain when warm)
+    Sᵃᶜᶜˡˢⁿ = cloud_precipitation_accretion(process_params.cloud_liquid_snow_accretion,
+                                            cloud_liquid, snow, snow_velocity, qᶜˡ, qˢⁿ, ρ)
+
+    # Accretion: cloud ice + snow → snow
+    Sᵃᶜᶜⁱˢⁿ = cloud_precipitation_accretion(process_params.cloud_ice_snow_accretion,
+                                            cloud_ice, snow, snow_velocity, qᶜⁱ, qˢⁿ, ρ)
+
+    # Accretion: cloud ice + rain → snow (ice sink) and the matching rain sink
+    Sᵃᶜᶜⁱʳ = cloud_precipitation_accretion(process_params.cloud_ice_rain_accretion,
+                                           cloud_ice, rain, rain_velocity, qᶜⁱ, qʳ, ρ)
+    Sᵃᶜᶜʳⁱ = rain_sink_accretion(process_params.cloud_ice_rain_accretion,
+                                 rain, cloud_ice, rain_velocity, qᶜⁱ, qʳ, ρ)
+
+    # Rain-snow collisions (computed for both cold and warm pathways)
+    Sʳˢⁿ = rain_snow_accretion(process_params.rain_snow_accretion,
+                               snow, rain, snow_velocity, rain_velocity, qˢⁿ, qʳ, ρ)
+    Sˢⁿʳ = rain_snow_accretion(process_params.rain_snow_accretion,
+                               rain, snow, rain_velocity, snow_velocity, qʳ, qˢⁿ, ρ)
+
+    return (; Sᵉᵛᵃᵖ, Sˢᵘᵇˡ, Sᵐᵉˡᵗ, Sᵃᶜⁿᵛ, Sᵃᶜᶜ, Sᵃᶜⁿᵛⁱˢⁿ, Sᵃᶜᶜˡˢⁿ, Sᵃᶜᶜⁱˢⁿ, Sᵃᶜᶜⁱʳ, Sᵃᶜᶜʳⁱ, Sʳˢⁿ, Sˢⁿʳ)
+end
+
+#####
+##### Cloud liquid freezing (cloud liquid → cloud ice) and the homogeneous condensation limit
+#####
+
+# Freezing of cloud liquid, selected by `processes.cloud_liquid_freezing`. Homogeneous
+# freezing (below T_hom, on τ_hom) is CloudMicrophysics' own `conv_q_lcl_to_q_icl`, which
+# needs no thermodynamics parameters. Bigg (1953) immersion freezing needs the freezing
+# temperature, so it is a translation using Breeze's `Tᶠ`.
+@inline cloud_liquid_freezing_rate(::Nothing, parameters, qᶜˡ, ρ, T, Tᶠ) = zero(qᶜˡ)
+
+@inline cloud_liquid_freezing_rate(opt::Homogeneous, parameters, qᶜˡ, ρ, T, Tᶠ) =
+    conv_q_lcl_to_q_icl(opt, parameters, nothing, (; q_lcl = qᶜˡ), (; ρ, T))
+
+@inline function cloud_liquid_freezing_rate(opt::Heterogeneous, parameters, qᶜˡ, ρ, T, Tᶠ)
+    FT = typeof(qᶜˡ)
+    (; ρw, N_0) = parameters.cloud.liquid
+    (; A, B) = CloudMicrophysics.Parameters.process_params(parameters, opt)
+    has_liquid = (qᶜˡ > ϵ_numerics(FT)) & (N_0 > ϵ_numerics(FT))
+    # Mean droplet volume from the prescribed droplet number
+    Vᵈ = ρ * qᶜˡ / N_0 / ρw
+    # Bigg freezing rate (Reisner et al. 1998, eq. A22)
+    rate = B * (exp(A * (Tᶠ - T)) - 1) * Vᵈ * qᶜˡ
+    return ifelse(has_liquid & (T < Tᶠ), convert(FT, rate), zero(FT))
+end
+
+@inline cloud_liquid_freezing_rate(::HomogeneousAndHeterogeneous, parameters, qᶜˡ, ρ, T, Tᶠ) =
+    cloud_liquid_freezing_rate(Homogeneous(), parameters, qᶜˡ, ρ, T, Tᶠ) +
+    cloud_liquid_freezing_rate(Heterogeneous(), parameters, qᶜˡ, ρ, T, Tᶠ)
+
+# Temperature below which vapor does not condense to cloud liquid, as in CloudMicrophysics'
+# `homogeneous_limiter`: T_hom of the `cloud_liquid_formation` option, or -∞ without one.
+@inline homogeneous_condensation_temperature(::Nothing, T) = convert(typeof(T), -Inf)
+@inline homogeneous_condensation_temperature(params, T) = convert(typeof(T), params.T_hom)
+
+#####
 ##### Microphysical tendencies for mixed-phase non-equilibrium 1M (MPNE1M)
 #####
 #
@@ -1083,23 +1213,18 @@ end
 # so they can be shared by multiple bulk microphysics schemes.
 #
 #   ρqᵛ:  −Sᶜᵒⁿᵈ − Sᵈᵉᵖ − Sᵉᵛᵃᵖ − Sˢᵘᵇˡ
-#   ρqᶜˡ: +Sᶜᵒⁿᵈ − Sᵃᶜⁿᵛ − Sᵃᶜᶜ − Sᵃᶜᶜˡˢⁿ + Sᵐᵉˡᵗᶜⁱ
-#   ρqᶜⁱ: +Sᵈᵉᵖ − Sᵃᶜⁿᵛⁱˢⁿ − Sᵃᶜᶜⁱˢⁿ − Sᵃᶜᶜⁱʳ − Sᵐᵉˡᵗᶜⁱ
+#   ρqᶜˡ: +Sᶜᵒⁿᵈ − Sᵃᶜⁿᵛ − Sᵃᶜᶜ − Sᵃᶜᶜˡˢⁿ + Sᵐᵉˡᵗᶜⁱ − Sᶠʳᶻ
+#   ρqᶜⁱ: +Sᵈᵉᵖ + Sᶠʳᶻ − Sᵃᶜⁿᵛⁱˢⁿ − Sᵃᶜᶜⁱˢⁿ − Sᵃᶜᶜⁱʳ − Sᵐᵉˡᵗᶜⁱ
 #   ρqʳ:  +Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵉᵛᵃᵖ − Sᵃᶜᶜʳⁱ + Sᵐᵉˡᵗ + T-routed(Sᵃᶜᶜˡˢⁿ, Sʳˢⁿ, Sˢⁿʳ, α)
 #   ρqˢⁿ: +Sᵃᶜⁿᵛⁱˢⁿ + Sᵃᶜᶜⁱˢⁿ + Sᵃᶜᶜⁱʳ + Sᵃᶜᶜʳⁱ + Sˢᵘᵇˡ − Sᵐᵉˡᵗ + T-routed(Sᵃᶜᶜˡˢⁿ, Sʳˢⁿ, Sˢⁿʳ, α)
 #####
 
-@inline function mpne1m_tendencies(bμp::MPNE1M, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants)
+@inline function mpne1m_tendencies(bμp::MPNE1M, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants,
+                                   budget = TimescaleSinkBudget(bμp.categories.τⁿᵘᵐ))
     categories = bμp.categories
     parameters = categories.parameters
     processes = parameters.processes
-    process_params = parameters.process_params
-    cloud_liquid = parameters.cloud.liquid
     cloud_ice = parameters.cloud.ice
-    rain = parameters.precip.rain
-    snow = parameters.precip.snow
-    rain_velocity = parameters.terminal_velocity.rain
-    snow_velocity = parameters.terminal_velocity.snow
     air = parameters.air_properties
     τᶜˡ = liquid_relaxation_timescale(bμp.cloud_formation, categories)
     qᶜˡ = ℳ.qᶜˡ
@@ -1111,141 +1236,37 @@ end
     Tᶠ = categories.freezing_temperature
     q = 𝒰.moisture_mass_fractions
     qᵛ = q.vapor
+    ρᵗʰ = density(𝒰, constants)  # thermodynamic state density, for saturation only
 
     # Condensation: vapor ↔ cloud liquid
-    qᵛ⁺ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
-    Sᶜᵒⁿᵈ = condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, ρ, q, τᶜˡ, constants)
+    qᵛ⁺ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
+    Sᶜᵒⁿᵈ = condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, constants)
     Sᶜᵒⁿᵈ = ifelse(isnan(Sᶜᵒⁿᵈ), zero(Sᶜᵒⁿᵈ), Sᶜᵒⁿᵈ)
+    # No condensation to liquid below T_hom, where all liquid freezes homogeneously.
+    Tʰᵒᵐ = homogeneous_condensation_temperature(parameters.process_params.cloud_liquid_formation, T)
+    Sᶜᵒⁿᵈ = ifelse((T < Tʰᵒᵐ) & (Sᶜᵒⁿᵈ > 0), zero(Sᶜᵒⁿᵈ), Sᶜᵒⁿᵈ)
+
+    # Freezing: cloud liquid → cloud ice (homogeneous below T_hom, Bigg immersion above)
+    Sᶠʳᶻ = cloud_liquid_freezing_rate(processes.cloud_liquid_freezing, parameters, qᶜˡ, ρ, T, Tᶠ)
 
     # Deposition: vapor ↔ cloud ice
     # Suppress warm cloud-ice growth, matching CloudMicrophysics' INP limiter.
-    qᵛ⁺ⁱ = saturation_specific_humidity(T, ρ, constants, PlanarIceSurface())
+    qᵛ⁺ⁱ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarIceSurface())
     τᶜⁱ = ice_relaxation_timescale(bμp.cloud_formation, categories, qᶜⁱ, T, qᵛ, qᵛ⁺ⁱ)
-    Sᵈᵉᵖ = deposition_rate(qᵛ, qᵛ⁺ⁱ, qᶜⁱ, T, ρ, q, τᶜⁱ, constants)
+    Sᵈᵉᵖ = deposition_rate(qᵛ, qᵛ⁺ⁱ, qᶜⁱ, T, 𝒰, τᶜⁱ, constants)
     Sᵈᵉᵖ = ifelse(isnan(Sᵈᵉᵖ), zero(Sᵈᵉᵖ), Sᵈᵉᵖ)
     Sᵈᵉᵖ = ifelse((T > Tᶠ) & (Sᵈᵉᵖ > 0), zero(Sᵈᵉᵖ), Sᵈᵉᵖ)
 
-    # Evaporation: rain → vapor (Sᵉᵛᵃᵖ < 0 when rain evaporates)
-    Sᵉᵛᵃᵖ = rain_evaporation_rate(
-        processes.rain_condensation_evaporation,
-        rain,
-        rain_velocity,
-        air,
-        q,
-        qʳ,
-        ρ,
-        T,
-        constants,
-    )
-    Sᵉᵛᵃᵖ = max(Sᵉᵛᵃᵖ, -max(0, qʳ) / τⁿᵘᵐ)
+    (; Sᵉᵛᵃᵖ, Sˢᵘᵇˡ, Sᵐᵉˡᵗ, Sᵃᶜⁿᵛ, Sᵃᶜᶜ, Sᵃᶜⁿᵛⁱˢⁿ, Sᵃᶜᶜˡˢⁿ, Sᵃᶜᶜⁱˢⁿ, Sᵃᶜᶜⁱʳ, Sᵃᶜᶜʳⁱ, Sʳˢⁿ, Sˢⁿʳ) =
+        mixed_phase_precipitation_rates(bμp, ρ, ρᵗʰ, ℳ, q, T, Tᶠ, constants)
 
-    # Snow sublimation/deposition: snow ↔ vapor (positive = deposition)
-    Sˢᵘᵇˡ = snow_deposition_sublimation_rate(
-        processes.snow_deposition_sublimation,
-        snow,
-        snow_velocity,
-        air,
-        q,
-        qˢⁿ,
-        ρ,
-        T,
-        constants,
-    )
-    Sˢᵘᵇˡ = max(Sˢᵘᵇˡ, -max(0, qˢⁿ) / τⁿᵘᵐ)
-
-    # Snow melting: snow → rain (always non-negative)
-    Sᵐᵉˡᵗ = snow_melt_rate(
-        processes.snow_melt,
-        snow,
-        snow_velocity,
-        air,
-        qˢⁿ,
-        ρ,
-        T,
-        Tᶠ,
-        constants,
-    )
-    Sᵐᵉˡᵗ = min(Sᵐᵉˡᵗ, max(0, qˢⁿ) / τⁿᵘᵐ)
+    Sᵉᵛᵃᵖ = max(Sᵉᵛᵃᵖ, -sink_rate_cap(budget, qʳ))
+    Sˢᵘᵇˡ = max(Sˢᵘᵇˡ, -sink_rate_cap(budget, qˢⁿ))
+    Sᵐᵉˡᵗ = min(Sᵐᵉˡᵗ, sink_rate_cap(budget, qˢⁿ))
 
     # Cloud ice melting: cloud ice → cloud liquid
-    Sᵐᵉˡᵗᶜⁱ = cloud_ice_melt_rate(
-        processes.cloud_ice_melt,
-        cloud_ice,
-        air,
-        qᶜⁱ,
-        ρ,
-        T,
-        Tᶠ,
-        constants,
-    )
-    Sᵐᵉˡᵗᶜⁱ = min(Sᵐᵉˡᵗᶜⁱ, max(0, qᶜⁱ) / τⁿᵘᵐ)
-
-    # Collection: cloud liquid → rain (does not involve vapor)
-    Sᵃᶜⁿᵛ = liquid_autoconversion(parameters, qᶜˡ)
-    Sᵃᶜᶜ = cloud_precipitation_accretion(
-        process_params.cloud_liquid_rain_accretion,
-        cloud_liquid,
-        rain,
-        rain_velocity,
-        qᶜˡ,
-        qʳ,
-        ρ,
-    )
-
-    # Ice → snow autoconversion
-    Sᵃᶜⁿᵛⁱˢⁿ = ice_autoconversion(parameters, q, qᶜⁱ, ρ, T, Tᶠ, constants)
-
-    # Accretion: cloud liquid + snow
-    Sᵃᶜᶜˡˢⁿ = cloud_precipitation_accretion(
-        process_params.cloud_liquid_snow_accretion,
-        cloud_liquid,
-        snow,
-        snow_velocity,
-        qᶜˡ,
-        qˢⁿ,
-        ρ,
-    )
-
-    # Accretion: cloud ice + snow → snow
-    Sᵃᶜᶜⁱˢⁿ = cloud_precipitation_accretion(
-        process_params.cloud_ice_snow_accretion,
-        cloud_ice,
-        snow,
-        snow_velocity,
-        qᶜⁱ,
-        qˢⁿ,
-        ρ,
-    )
-
-    # Accretion: cloud ice + rain → snow (ice sink)
-    Sᵃᶜᶜⁱʳ = cloud_precipitation_accretion(
-        process_params.cloud_ice_rain_accretion,
-        cloud_ice,
-        rain,
-        rain_velocity,
-        qᶜⁱ,
-        qʳ,
-        ρ,
-    )
-
-    # Rain sink from ice-rain collisions (rain sink, forms snow)
-    Sᵃᶜᶜʳⁱ = rain_sink_accretion(
-        process_params.cloud_ice_rain_accretion,
-        rain,
-        cloud_ice,
-        rain_velocity,
-        qᶜⁱ,
-        qʳ,
-        ρ,
-    )
-
-    # Rain-snow collisions (computed for both cold and warm pathways)
-    Sʳˢⁿ = rain_snow_accretion(process_params.rain_snow_accretion,
-                              snow, rain, snow_velocity, rain_velocity,
-                              qˢⁿ, qʳ, ρ)
-    Sˢⁿʳ = rain_snow_accretion(process_params.rain_snow_accretion,
-                              rain, snow, rain_velocity, snow_velocity,
-                              qʳ, qˢⁿ, ρ)
+    Sᵐᵉˡᵗᶜⁱ = cloud_ice_melt_rate(processes.cloud_ice_melt, cloud_ice, air, qᶜⁱ, ρ, T, Tᶠ, constants)
+    Sᵐᵉˡᵗᶜⁱ = min(Sᵐᵉˡᵗᶜⁱ, sink_rate_cap(budget, qᶜⁱ))
 
     # Thermal melt factor for warm accretion
     α = warm_accretion_melt_factor(T, Tᶠ, constants)
@@ -1253,32 +1274,70 @@ end
     # Temperature routing (branchless)
     is_warm = T ≥ Tᶠ
 
+    # Positivity: every process draws from exactly one donor reservoir. Scale each donor's
+    # processes together to what the donor can give (see `sink_fraction`).
+    # Scaling a process scales its source and its sink alike, so conservation is untouched.
+    Sᶜᵒⁿᵈ⁺, Sᶜᵒⁿᵈ⁻ = max(Sᶜᵒⁿᵈ, 0), min(Sᶜᵒⁿᵈ, 0)
+    Sᵈᵉᵖ⁺, Sᵈᵉᵖ⁻ = max(Sᵈᵉᵖ, 0), min(Sᵈᵉᵖ, 0)
+    Sᵉᵛᵃᵖ⁺, Sᵉᵛᵃᵖ⁻ = max(Sᵉᵛᵃᵖ, 0), min(Sᵉᵛᵃᵖ, 0)
+    Sˢᵘᵇˡ⁺, Sˢᵘᵇˡ⁻ = max(Sˢᵘᵇˡ, 0), min(Sˢᵘᵇˡ, 0)
+    Sʳˢⁿᶜ = ifelse(is_warm, zero(Sʳˢⁿ), Sʳˢⁿ)                       # cold: rain → snow
+
+    fᵛ  = sink_fraction(budget, Val(:ρqᵛ),  ρ, qᵛ,  Sᶜᵒⁿᵈ⁺ + Sᵈᵉᵖ⁺ + Sᵉᵛᵃᵖ⁺ + Sˢᵘᵇˡ⁺)
+    fᶜˡ = sink_fraction(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, -Sᶜᵒⁿᵈ⁻ + Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵃᶜᶜˡˢⁿ + Sᶠʳᶻ)
+    fᶜⁱ = sink_fraction(budget, Val(:ρqᶜⁱ), ρ, qᶜⁱ, -Sᵈᵉᵖ⁻ + Sᵃᶜⁿᵛⁱˢⁿ + Sᵃᶜᶜⁱˢⁿ + Sᵃᶜᶜⁱʳ + Sᵐᵉˡᵗᶜⁱ)
+    fʳ  = sink_fraction(budget, Val(:ρqʳ),  ρ, qʳ,  -Sᵉᵛᵃᵖ⁻ + Sᵃᶜᶜʳⁱ + Sʳˢⁿᶜ)
+
+    # Collected liquid supplies heat for the melt rate α Sᵃᶜᶜˡˢⁿ. Limit collection before
+    # computing this melt demand, then cap all snow sinks against the available snow.
+    Sᵃᶜᶜˡˢⁿ = fᶜˡ * Sᵃᶜᶜˡˢⁿ
+    Sˢⁿʷ = ifelse(is_warm, α * Sᵃᶜᶜˡˢⁿ + Sˢⁿʳ + α * Sʳˢⁿ, zero(T))
+    fˢⁿ = sink_fraction(budget, Val(:ρqˢⁿ), ρ, qˢⁿ, -Sˢᵘᵇˡ⁻ + Sᵐᵉˡᵗ + Sˢⁿʷ)
+
+    Sᶜᵒⁿᵈ = fᵛ * Sᶜᵒⁿᵈ⁺ + fᶜˡ * Sᶜᵒⁿᵈ⁻
+    Sᵈᵉᵖ  = fᵛ * Sᵈᵉᵖ⁺  + fᶜⁱ * Sᵈᵉᵖ⁻
+    Sᵉᵛᵃᵖ = fᵛ * Sᵉᵛᵃᵖ⁺ + fʳ  * Sᵉᵛᵃᵖ⁻
+    Sˢᵘᵇˡ = fᵛ * Sˢᵘᵇˡ⁺ + fˢⁿ * Sˢᵘᵇˡ⁻
+    Sᵃᶜⁿᵛ, Sᵃᶜᶜ, Sᶠʳᶻ = fᶜˡ * Sᵃᶜⁿᵛ, fᶜˡ * Sᵃᶜᶜ, fᶜˡ * Sᶠʳᶻ
+    Sᵃᶜⁿᵛⁱˢⁿ, Sᵃᶜᶜⁱˢⁿ, Sᵃᶜᶜⁱʳ, Sᵐᵉˡᵗᶜⁱ = fᶜⁱ * Sᵃᶜⁿᵛⁱˢⁿ, fᶜⁱ * Sᵃᶜᶜⁱˢⁿ, fᶜⁱ * Sᵃᶜᶜⁱʳ, fᶜⁱ * Sᵐᵉˡᵗᶜⁱ
+    Sᵃᶜᶜʳⁱ = fʳ * Sᵃᶜᶜʳⁱ
+    Sᵐᵉˡᵗ = fˢⁿ * Sᵐᵉˡᵗ
+    # Sᵃᶜᶜˡˢⁿ: the cloud-liquid part draws on cloud liquid, its warm melt part (α Sᵃᶜᶜˡˢⁿ) on snow.
+    # Sʳˢⁿ: rain donor when cold, its warm melt part (α Sʳˢⁿ) on snow. Sˢⁿʳ: snow donor (warm).
+    αSᵃᶜᶜˡˢⁿ = α * fˢⁿ * Sᵃᶜᶜˡˢⁿ
+    Sʳˢⁿ = ifelse(is_warm, fˢⁿ, fʳ) * Sʳˢⁿ
+    Sˢⁿʳ = fˢⁿ * Sˢⁿʳ
+
     # Physics tendencies — conserved by construction: sum of all five = 0
     ρqᵛ_phys  = ρ * (-Sᶜᵒⁿᵈ - Sᵈᵉᵖ - Sᵉᵛᵃᵖ - Sˢᵘᵇˡ)
-    ρqᶜˡ_phys = ρ * ( Sᶜᵒⁿᵈ - Sᵃᶜⁿᵛ - Sᵃᶜᶜ - Sᵃᶜᶜˡˢⁿ + Sᵐᵉˡᵗᶜⁱ)
-    ρqᶜⁱ_phys = ρ * ( Sᵈᵉᵖ - Sᵃᶜⁿᵛⁱˢⁿ - Sᵃᶜᶜⁱˢⁿ - Sᵃᶜᶜⁱʳ - Sᵐᵉˡᵗᶜⁱ)
+    ρqᶜˡ_phys = ρ * ( Sᶜᵒⁿᵈ - Sᵃᶜⁿᵛ - Sᵃᶜᶜ - Sᵃᶜᶜˡˢⁿ + Sᵐᵉˡᵗᶜⁱ - Sᶠʳᶻ)
+    ρqᶜⁱ_phys = ρ * ( Sᵈᵉᵖ + Sᶠʳᶻ - Sᵃᶜⁿᵛⁱˢⁿ - Sᵃᶜᶜⁱˢⁿ - Sᵃᶜᶜⁱʳ - Sᵐᵉˡᵗᶜⁱ)
     ρqʳ_phys  = ρ * ( Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵉᵛᵃᵖ - Sᵃᶜᶜʳⁱ + Sᵐᵉˡᵗ
-                     + ifelse(is_warm, Sᵃᶜᶜˡˢⁿ + α * Sᵃᶜᶜˡˢⁿ + Sˢⁿʳ + α * Sʳˢⁿ, zero(T))
+                     + ifelse(is_warm, Sᵃᶜᶜˡˢⁿ + αSᵃᶜᶜˡˢⁿ + Sˢⁿʳ + α * Sʳˢⁿ, zero(T))
                      - ifelse(is_warm, zero(T), Sʳˢⁿ))
     ρqˢⁿ_phys = ρ * ( Sᵃᶜⁿᵛⁱˢⁿ + Sᵃᶜᶜⁱˢⁿ + Sᵃᶜᶜⁱʳ + Sᵃᶜᶜʳⁱ + Sˢᵘᵇˡ - Sᵐᵉˡᵗ
                      + ifelse(is_warm, zero(T), Sᵃᶜᶜˡˢⁿ + Sʳˢⁿ)
-                     - ifelse(is_warm, α * Sᵃᶜᶜˡˢⁿ + Sˢⁿʳ + α * Sʳˢⁿ, zero(T)))
+                     - ifelse(is_warm, αSᵃᶜᶜˡˢⁿ + Sˢⁿʳ + α * Sʳˢⁿ, zero(T)))
 
-    # Numerical relaxation guards — conserved by routing each correction to its exchange partner.
-    # When q < 0, replace with -ρq/τⁿᵘᵐ and route the delta to the coupled tracer:
-    # Exchange partners are v↔cl, cl↔r, ci↔v, r↔v, and s↔v.
+    # Numerical relaxation guards — conserved by taking each correction from the reservoir's
+    # exchange partner: negative vapor relaxes by drawing on cloud liquid, negative cloud
+    # liquid on rain, and negative cloud ice, rain and snow on vapor (see `negative_value_relaxation`).
     # This preserves ρqᵛ + ρqᶜˡ + ρqᶜⁱ + ρqʳ + ρqˢⁿ = 0 regardless of which guards fire.
-    δᵛ  = ifelse(qᵛ  ≥ 0, zero(ρqᵛ_phys),  -ρ * qᵛ  / τⁿᵘᵐ - ρqᵛ_phys)
-    δᶜˡ = ifelse(qᶜˡ ≥ 0, zero(ρqᶜˡ_phys), -ρ * qᶜˡ / τⁿᵘᵐ - ρqᶜˡ_phys)
-    δᶜⁱ = ifelse(qᶜⁱ ≥ 0, zero(ρqᶜⁱ_phys), -ρ * qᶜⁱ / τⁿᵘᵐ - ρqᶜⁱ_phys)
-    δʳ  = ifelse(qʳ  ≥ 0, zero(ρqʳ_phys),  -ρ * qʳ  / τⁿᵘᵐ - ρqʳ_phys)
-    δˢⁿ = ifelse(qˢⁿ ≥ 0, zero(ρqˢⁿ_phys), -ρ * qˢⁿ / τⁿᵘᵐ - ρqˢⁿ_phys)
+    δᵛ  = negative_value_relaxation(budget, Val(:ρqᵛ),  ρ, qᵛ,  ρqᵛ_phys)
+    δᶜˡ = negative_value_relaxation(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, ρqᶜˡ_phys)
+    δᶜⁱ = negative_value_relaxation(budget, Val(:ρqᶜⁱ), ρ, qᶜⁱ, ρqᶜⁱ_phys)
+    δʳ  = negative_value_relaxation(budget, Val(:ρqʳ),  ρ, qʳ,  ρqʳ_phys)
+    δˢⁿ = negative_value_relaxation(budget, Val(:ρqˢⁿ), ρ, qˢⁿ, ρqˢⁿ_phys)
 
-    ρqᵛ  = ρqᵛ_phys  + δᵛ  - δᶜⁱ - δʳ - δˢⁿ
-    ρqᶜˡ = ρqᶜˡ_phys + δᶜˡ - δᵛ
-    ρqᶜⁱ = ρqᶜⁱ_phys + δᶜⁱ
-    ρqʳ  = ρqʳ_phys  + δʳ  - δᶜˡ
-    ρqˢⁿ = ρqˢⁿ_phys + δˢⁿ
+    gᵛ  = relaxation_donor_fraction(budget, Val(:ρqᵛ),  ρqᵛ_phys,  δᶜⁱ + δʳ + δˢⁿ)
+    gᶜˡ = relaxation_donor_fraction(budget, Val(:ρqᶜˡ), ρqᶜˡ_phys, δᵛ)
+    gʳ  = relaxation_donor_fraction(budget, Val(:ρqʳ),  ρqʳ_phys,  δᶜˡ)
+
+    ρqᵛ  = ρqᵛ_phys  + gᶜˡ * δᵛ  - gᵛ * δᶜⁱ - gᵛ * δʳ - gᵛ * δˢⁿ
+    ρqᶜˡ = ρqᶜˡ_phys + gʳ  * δᶜˡ - gᶜˡ * δᵛ
+    ρqᶜⁱ = ρqᶜⁱ_phys + gᵛ  * δᶜⁱ
+    ρqʳ  = ρqʳ_phys  + gᵛ  * δʳ  - gʳ * δᶜˡ
+    ρqˢⁿ = ρqˢⁿ_phys + gᵛ  * δˢⁿ
 
     return (; ρqᵛ, ρqᶜˡ, ρqᶜⁱ, ρqʳ, ρqˢⁿ)
 end
@@ -1305,54 +1364,127 @@ end
 end
 
 #####
-##### Fused microphysics tendency for MPNE1M
+##### Microphysical tendencies for mixed-phase saturation-adjustment 1M (MP1M)
 #####
 #
-# `mpne1m_tendencies` bundles all 5 prognostic tendencies in one call. We override
-# `compute_microphysical_tendencies!` to compute the bundle once per cell and
-# write to all 5 G fields in a single kernel.
+# Saturation adjustment partitions the equilibrium moisture ρqᵉ = ρ(qᵛ + qᶜˡ + qᶜⁱ) into vapor,
+# cloud liquid and cloud ice every stage, so only the exchanges with the two precipitating
+# reservoirs are tendencies. Each rate below is the MPNE1M rate of the same process:
+#
+#   ρqʳ:  +Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵉᵛᵃᵖ − Sᵃᶜᶜʳⁱ + Sᵐᵉˡᵗ + T-routed(Sᵃᶜᶜˡˢⁿ, Sʳˢⁿ, Sˢⁿʳ, α)
+#   ρqˢⁿ: +Sᵃᶜⁿᵛⁱˢⁿ + Sᵃᶜᶜⁱˢⁿ + Sᵃᶜᶜⁱʳ + Sᵃᶜᶜʳⁱ + Sˢᵘᵇˡ − Sᵐᵉˡᵗ + T-routed(Sᵃᶜᶜˡˢⁿ, Sʳˢⁿ, Sˢⁿʳ, α)
+#   ρqᵉ:  −(ρqʳ + ρqˢⁿ)
+#
+# Sinks are limited per donor reservoir (vapor, cloud liquid, cloud ice, rain, snow), which
+# keeps every reservoir non-negative without breaking conservation. Vapor, cloud liquid and
+# cloud ice are diagnostic parts of ρqᵉ: each is budgeted against its content, and what they
+# give together against ρqᵉ.
+#####
 
-@kernel function _compute_mpne1m_tendencies!(Gρqᵛ, Gρqᶜˡ, Gρqᶜⁱ, Gρqʳ, Gρqˢⁿ,
-                                             grid, microphysics, dynamics, formulation,
-                                             constants, specific_prognostic_moisture,
-                                             microphysical_fields)
-    i, j, k = @index(Global, NTuple)
+@inline function mp1m_tendencies(bμp::MP1M, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants,
+                                 budget = TimescaleSinkBudget(bμp.categories.τⁿᵘᵐ))
+    categories = bμp.categories
+    qᶜˡ = ℳ.qᶜˡ
+    qᶜⁱ = ℳ.qᶜⁱ
+    qʳ = ℳ.qʳ
+    qˢⁿ = ℳ.qˢⁿ
 
-    ρ_field = AM.total_density(dynamics)
-    @inbounds ρ = ρ_field[i, j, k]
-    @inbounds qᵛ = specific_prognostic_moisture[i, j, k]
+    T = temperature(𝒰, constants)
+    Tᶠ = categories.freezing_temperature
+    q = 𝒰.moisture_mass_fractions
+    qᵛ = q.vapor
+    ρᵗʰ = density(𝒰, constants)  # thermodynamic state density, for saturation only
 
-    # Reconstruct moisture fractions and thermodynamic state at this cell.
-    q = AM.grid_moisture_fractions(i, j, k, grid, microphysics, ρ, qᵛ, microphysical_fields)
-    𝒰 = AM.diagnose_thermodynamic_state(i, j, k, grid, formulation, dynamics, q)
+    (; Sᵉᵛᵃᵖ, Sˢᵘᵇˡ, Sᵐᵉˡᵗ, Sᵃᶜⁿᵛ, Sᵃᶜᶜ, Sᵃᶜⁿᵛⁱˢⁿ, Sᵃᶜᶜˡˢⁿ, Sᵃᶜᶜⁱˢⁿ, Sᵃᶜᶜⁱʳ, Sᵃᶜᶜʳⁱ, Sʳˢⁿ, Sˢⁿʳ) =
+        mixed_phase_precipitation_rates(bμp, ρ, ρᵗʰ, ℳ, q, T, Tᶠ, constants)
 
-    # Build the microphysical state directly to avoid the velocity interpolation
-    # in `grid_microphysical_state` (MPNE1M's `microphysical_state` does not use it).
-    @inbounds qᶜˡ = microphysical_fields.ρqᶜˡ[i, j, k] / ρ
-    @inbounds qᶜⁱ = microphysical_fields.ρqᶜⁱ[i, j, k] / ρ
-    @inbounds qʳ  = microphysical_fields.ρqʳ[i, j, k]  / ρ
-    @inbounds qˢⁿ = microphysical_fields.ρqˢⁿ[i, j, k] / ρ
-    ℳ = MixedPhaseOneMomentState(qᶜˡ, qᶜⁱ, qʳ, qˢⁿ)
+    α = warm_accretion_melt_factor(T, Tᶠ, constants)
+    is_warm = T ≥ Tᶠ
 
-    G = mpne1m_tendencies(microphysics, ρ, ℳ, 𝒰, constants)
+    # Donor-limited process rates (see `sink_fraction`)
+    Sᵉᵛᵃᵖ⁺, Sᵉᵛᵃᵖ⁻ = max(Sᵉᵛᵃᵖ, 0), min(Sᵉᵛᵃᵖ, 0)
+    Sˢᵘᵇˡ⁺, Sˢᵘᵇˡ⁻ = max(Sˢᵘᵇˡ, 0), min(Sˢᵘᵇˡ, 0)
+    Sʳˢⁿᶜ = ifelse(is_warm, zero(Sʳˢⁿ), Sʳˢⁿ)
 
-    @inbounds Gρqᵛ[i, j, k]  += G.ρqᵛ
-    @inbounds Gρqᶜˡ[i, j, k] += G.ρqᶜˡ
-    @inbounds Gρqᶜⁱ[i, j, k] += G.ρqᶜⁱ
-    @inbounds Gρqʳ[i, j, k]  += G.ρqʳ
-    @inbounds Gρqˢⁿ[i, j, k]  += G.ρqˢⁿ
+    Sᵛ  = Sᵉᵛᵃᵖ⁺ + Sˢᵘᵇˡ⁺
+    Sᶜˡ = Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵃᶜᶜˡˢⁿ
+    Sᶜⁱ = Sᵃᶜⁿᵛⁱˢⁿ + Sᵃᶜᶜⁱˢⁿ + Sᵃᶜᶜⁱʳ
+    fᵛ  = diagnostic_sink_fraction(budget, ρ, qᵛ,  Sᵛ)
+    fᶜˡ = diagnostic_sink_fraction(budget, ρ, qᶜˡ, Sᶜˡ)
+    fᶜⁱ = diagnostic_sink_fraction(budget, ρ, qᶜⁱ, Sᶜⁱ)
+    fᵉ  = equilibrium_moisture_sink_fraction(budget, ρ, fᵛ * Sᵛ + fᶜˡ * Sᶜˡ + fᶜⁱ * Sᶜⁱ)
+    fᵛ, fᶜˡ, fᶜⁱ = fᵉ * fᵛ, fᵉ * fᶜˡ, fᵉ * fᶜⁱ
+    fʳ  = sink_fraction(budget, Val(:ρqʳ), ρ, qʳ, -Sᵉᵛᵃᵖ⁻ + Sᵃᶜᶜʳⁱ + Sʳˢⁿᶜ)
+
+    # Collected liquid supplies heat for the melt rate α Sᵃᶜᶜˡˢⁿ. Limit collection before
+    # computing this melt demand, then cap all snow sinks against the available snow.
+    Sᵃᶜᶜˡˢⁿ = fᶜˡ * Sᵃᶜᶜˡˢⁿ
+    Sˢⁿʷ = ifelse(is_warm, α * Sᵃᶜᶜˡˢⁿ + Sˢⁿʳ + α * Sʳˢⁿ, zero(T))
+    fˢⁿ = sink_fraction(budget, Val(:ρqˢⁿ), ρ, qˢⁿ, -Sˢᵘᵇˡ⁻ + Sᵐᵉˡᵗ + Sˢⁿʷ)
+
+    Sᵉᵛᵃᵖ = fᵛ * Sᵉᵛᵃᵖ⁺ + fʳ * Sᵉᵛᵃᵖ⁻
+    Sˢᵘᵇˡ = fᵛ * Sˢᵘᵇˡ⁺ + fˢⁿ * Sˢᵘᵇˡ⁻
+    Sᵃᶜⁿᵛ, Sᵃᶜᶜ = fᶜˡ * Sᵃᶜⁿᵛ, fᶜˡ * Sᵃᶜᶜ
+    Sᵃᶜⁿᵛⁱˢⁿ, Sᵃᶜᶜⁱˢⁿ, Sᵃᶜᶜⁱʳ = fᶜⁱ * Sᵃᶜⁿᵛⁱˢⁿ, fᶜⁱ * Sᵃᶜᶜⁱˢⁿ, fᶜⁱ * Sᵃᶜᶜⁱʳ
+    Sᵃᶜᶜʳⁱ = fʳ * Sᵃᶜᶜʳⁱ
+    Sᵐᵉˡᵗ = fˢⁿ * Sᵐᵉˡᵗ
+    αSᵃᶜᶜˡˢⁿ = α * fˢⁿ * Sᵃᶜᶜˡˢⁿ
+    Sʳˢⁿ = ifelse(is_warm, fˢⁿ, fʳ) * Sʳˢⁿ
+    Sˢⁿʳ = fˢⁿ * Sˢⁿʳ
+
+    ρqʳ_phys  = ρ * ( Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵉᵛᵃᵖ - Sᵃᶜᶜʳⁱ + Sᵐᵉˡᵗ
+                     + ifelse(is_warm, Sᵃᶜᶜˡˢⁿ + αSᵃᶜᶜˡˢⁿ + Sˢⁿʳ + α * Sʳˢⁿ, zero(T))
+                     - ifelse(is_warm, zero(T), Sʳˢⁿ))
+    ρqˢⁿ_phys = ρ * ( Sᵃᶜⁿᵛⁱˢⁿ + Sᵃᶜᶜⁱˢⁿ + Sᵃᶜᶜⁱʳ + Sᵃᶜᶜʳⁱ + Sˢᵘᵇˡ - Sᵐᵉˡᵗ
+                     + ifelse(is_warm, zero(T), Sᵃᶜᶜˡˢⁿ + Sʳˢⁿ)
+                     - ifelse(is_warm, αSᵃᶜᶜˡˢⁿ + Sˢⁿʳ + α * Sʳˢⁿ, zero(T)))
+
+    # Negative precipitation (from transport) relaxes back toward zero, drawing on ρqᵉ.
+    δʳ  = negative_value_relaxation(budget, Val(:ρqʳ),  ρ, qʳ,  ρqʳ_phys)
+    δˢⁿ = negative_value_relaxation(budget, Val(:ρqˢⁿ), ρ, qˢⁿ, ρqˢⁿ_phys)
+    gᵉ  = relaxation_donor_fraction(budget, Val(:ρqᵉ), -ρqʳ_phys - ρqˢⁿ_phys, δʳ + δˢⁿ)
+
+    ρqʳ  = ρqʳ_phys  + gᵉ * δʳ
+    ρqˢⁿ = ρqˢⁿ_phys + gᵉ * δˢⁿ
+    ρqᵉ  = -ρqʳ - ρqˢⁿ
+
+    return (; ρqᵉ, ρqʳ, ρqˢⁿ)
 end
 
-function AM.compute_microphysical_tendencies!(microphysics::MPNE1M, model)
-    grid = model.grid
-    arch = grid.architecture
-    G = model.timestepper.Gⁿ
+@inline AM.microphysical_tendency(bμp::MP1M, ::Val{:ρqʳ}, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants) =
+    mp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants).ρqʳ
 
-    launch!(arch, grid, :xyz, _compute_mpne1m_tendencies!,
-            G.ρqᵛ, G.ρqᶜˡ, G.ρqᶜⁱ, G.ρqʳ, G.ρqˢⁿ,
-            grid, microphysics, model.dynamics, model.formulation,
-            model.thermodynamic_constants, AM.specific_prognostic_moisture(model),
-            model.microphysical_fields)
+@inline AM.microphysical_tendency(bμp::MP1M, ::Val{:ρqˢⁿ}, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants) =
+    mp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants).ρqˢⁿ
 
-    return nothing
+@inline AM.microphysical_tendency(bμp::MP1M, ::Val{:ρqᵉ}, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants) =
+    mp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants).ρqᵉ
+
+# Evaluate the bundle once for a request for several names (parcel models).
+@inline function AM.microphysical_tendencies(bμp::MP1M, names::Tuple, ρ, ℳ::MixedPhaseOneMomentState, 𝒰, constants)
+    G = mp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants)
+    return map(name -> getproperty(G, name), names)
 end
+
+#####
+##### Fused microphysics tendencies on the grid
+#####
+#
+# Every one-moment scheme computes its tendencies together, budgeted against the coming
+# stage, in one kernel (see sink_budgets.jl).
+
+@inline fused_tendencies(bμp::WP1M, ρ, ℳ, 𝒰, constants, budget) = wp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget)
+@inline fused_tendencies(bμp::WPNE1M, ρ, ℳ, 𝒰, constants, budget) = wpne1m_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget)
+@inline fused_tendencies(bμp::MP1M, ρ, ℳ, 𝒰, constants, budget) = mp1m_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget)
+@inline fused_tendencies(bμp::MPNE1M, ρ, ℳ, 𝒰, constants, budget) = mpne1m_tendencies(bμp, ρ, ℳ, 𝒰, constants, budget)
+
+# Only the vertical velocity is used (by the rain autoconversion), so the horizontal
+# velocities are not interpolated as `grid_microphysical_state` would.
+@inline function fused_microphysical_state(i, j, k, grid, bμp::OneMomentLiquidRain, μ, ρ, 𝒰, velocities)
+    prognostics = AM.extract_microphysical_prognostics(i, j, k, bμp, μ)
+    U = (; w = ℑzᵃᵃᶜ(i, j, k, grid, velocities.w))
+    return AM.microphysical_state(bμp, ρ, prognostics, 𝒰, U)
+end
+
+AM.compute_microphysical_tendencies!(microphysics::OneMomentLiquidRain, model) =
+    compute_fused_bulk_tendencies!(microphysics, model)

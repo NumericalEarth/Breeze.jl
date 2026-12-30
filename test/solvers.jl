@@ -43,6 +43,24 @@ using Breeze.Thermodynamics: newton_hydrostatic_pressure
         flat(x) = one(FT)
         @test isfinite(secant_solve(flat, SecantSolver(FT; abstol=1e-5, maxiter=50), x₁, x₂, scale))
         @test isfinite(secant_solve(flat, FixedIterations(5), x₁, x₂, scale))
+
+        # A temperature solve at its root: two iterates one ulp apart whose residuals,
+        # differences of potential temperatures near 300 K, differ only by rounding. Saturation
+        # adjustment met this on a GPU in Float32 with abstol = 1e-4 K, the rounding noise there:
+        # the slope was ~4e6 and T jumped to -155 K, where the residual is NaN.
+        T★ = FT(282.2824)
+        r★ = 10 * eps(T★)
+        noisy(T) = ifelse(T < 0, FT(NaN), ifelse(T > T★, nextfloat(r★), r★))
+        @test secant_solve(noisy, SecantSolver(FT; abstol=0), T★, nextfloat(T★), T★) ≈ T★
+
+        # A fixed count meets the same residual whenever it is larger than the solve needs, and
+        # takes no step there: any count returns the root.
+        for iterations in (1, 2, 20)
+            @test secant_solve(noisy, FixedIterations(iterations), T★, nextfloat(T★), T★) ≈ T★
+        end
+
+        # Steps past convergence change nothing
+        @test secant_solve(residual, FixedIterations(1000), x₁, x₂, scale) == secant_solve(residual, FixedIterations(20), x₁, x₂, scale)
     end
 
     @testset "default tolerances" begin
@@ -94,5 +112,10 @@ using Breeze.Thermodynamics: newton_hydrostatic_pressure
 
         @test materialize_solver(FixedIterations(2), FT) === FixedIterations(2)
         @test materialize_solver(nothing, FT) === nothing
+    end
+
+    @testset "show" begin
+        @test sprint(show, FixedIterations(2)) == "FixedIterations(2)"
+        @test startswith(sprint(show, materialize_solver(SecantSolver(abstol=1e-3), FT)), "SecantSolver(reltol=")
     end
 end

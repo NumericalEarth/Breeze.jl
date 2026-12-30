@@ -7,16 +7,14 @@ using Test
 
 using Breeze.Thermodynamics:
     MoistureMassFractions,
-    LiquidIcePotentialTemperatureState,
+    LiquidIceDensityState,
     StaticEnergyState,
-    exner_function,
     density,
-    with_moisture,
+    with_temperature,
     saturation_specific_humidity,
     mixture_heat_capacity,
     PlanarMixedPhaseSurface
 
-using Breeze.MoistAirBuoyancies: compute_boussinesq_adjustment_temperature
 using Breeze.Microphysics: compute_temperature, adjust_thermodynamic_state
 
 using Breeze: adjustment_saturation_specific_humidity
@@ -27,6 +25,78 @@ test_tol(FT::Type{Float64}) = 10 * sqrt(solver_tol(FT))
 test_tol(FT::Type{Float32}) = sqrt(solver_tol(FT))
 
 test_thermodynamics = (:StaticEnergy, :LiquidIcePotentialTemperature)
+
+@testset "Density-based saturation uses the selected temperature inversion [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    pˢᵗ = FT(1e5)
+    rtol = FT === Float32 ? FT(3e-4) : FT(1e-5)
+    solvers = temperature_solver_variants(FT)
+    cases = ((WarmPhaseEquilibrium(), 300, 1, 0.03),
+             (WarmPhaseEquilibrium(), 300, 0.23, 0.039),
+             (MixedPhaseEquilibrium(FT), 290, 0.8, 0.006),
+             (MixedPhaseEquilibrium(FT), 250, 0.8, 0.003),
+             (WarmPhaseEquilibrium(), 320, 1, 0.001))
+
+    # The cold, liquid-rich case is the hardest: with a converged inversion the θ residual reaches
+    # equilibrium in six secant steps, where a temperature residual leaves it 0.6% undersaturated;
+    # the non-iterated inversion needs eight.
+    for κ̂ in (VaporEquivalentExponent(), DryExponent()), solver in solvers,
+        adjustment_solver in (SecantSolver(FT), FixedIterations(8)),
+        (equilibrium, θ, ρ, qᵗ) in cases
+        adjustment = SaturationAdjustment(FT; equilibrium, solver=adjustment_solver)
+        𝒰₀ = LiquidIceDensityState(FT(θ), MoistureMassFractions(FT(qᵗ)), pˢᵗ, FT(ρ), solver, κ̂)
+        𝒰₁ = @inferred adjust_thermodynamic_state(𝒰₀, adjustment, constants)
+        T = Breeze.Thermodynamics.temperature(𝒰₁, constants)
+        q = 𝒰₁.moisture_mass_fractions
+        qᵛ⁺ = saturation_specific_humidity(T, FT(ρ), constants, equilibrium)
+
+        @test 𝒰₁.potential_temperature == 𝒰₀.potential_temperature
+        @test 𝒰₁.density == 𝒰₀.density
+        @test q.vapor + q.liquid + q.ice ≈ FT(qᵗ) rtol=5eps(FT)
+        @test q.vapor ≈ min(FT(qᵗ), qᵛ⁺) rtol=rtol
+        if qᵗ > 0.001
+            @test q.liquid + q.ice > 0
+        else
+            @test q.liquid + q.ice == 0
+        end
+    end
+end
+
+# Self-consistency holds for any inversion, so also bound the distance to the converged
+# equilibrium. Stopped inversions overshoot the root at second order and leave slightly less
+# condensate, about 1% for 5 g/kg; the former isobaric shift L left 20-45% more.
+@testset "Density-based saturation with stopped inversions stays near the converged equilibrium [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    pˢᵗ = FT(1e5)
+    θtol = FT === Float32 ? FT(3e-5) : FT(1e-6)
+    δT = FT === Float32 ? FT(3e-3) : FT(1e-3)
+    δq = FT(1e-5)
+    solvers = (nothing, FixedIterations(0), FixedIterations(1), NewtonSolver(FT; maxiter=1))
+    cases = ((WarmPhaseEquilibrium(), 300, 1, 0.03),
+             (WarmPhaseEquilibrium(), 300, 1.1, 0.025),
+             (WarmPhaseEquilibrium(), 290, 0.8, 0.012),
+             (MixedPhaseEquilibrium(FT), 290, 0.8, 0.006),
+             (MixedPhaseEquilibrium(FT), 250, 0.8, 0.003))
+
+    for κ̂ in (VaporEquivalentExponent(), DryExponent()), (equilibrium, θ, ρ, qᵗ) in cases
+        adjustment = SaturationAdjustment(FT; equilibrium)
+        state(solver) = LiquidIceDensityState(FT(θ), MoistureMassFractions(FT(qᵗ)), pˢᵗ, FT(ρ), solver, κ̂)
+        condensate(𝒰) = 𝒰.moisture_mass_fractions.liquid + 𝒰.moisture_mass_fractions.ice
+
+        # The converged equilibrium satisfies the definition of θˡⁱ at its temperature.
+        𝒰★ = adjust_thermodynamic_state(state(NewtonSolver(FT)), adjustment, constants)
+        T★ = Breeze.Thermodynamics.temperature(𝒰★, constants)
+        @test with_temperature(𝒰★, T★, constants).potential_temperature ≈ FT(θ) rtol=θtol
+        @test condensate(𝒰★) > 0
+
+        for solver in solvers
+            𝒰 = adjust_thermodynamic_state(state(solver), adjustment, constants)
+            T = Breeze.Thermodynamics.temperature(𝒰, constants)
+            @test -δT < T - T★ < FT(0.3)
+            @test FT(0.98) * condensate(𝒰★) - δq < condensate(𝒰) < condensate(𝒰★) + δq
+        end
+    end
+end
 
 @testset "Warm-phase saturation adjustment [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
@@ -77,8 +147,8 @@ test_thermodynamics = (:StaticEnergy, :LiquidIcePotentialTemperature)
                     qˡ₂ = qᵗ₂ - qᵛ⁺₂
                     q₂ = MoistureMassFractions(qᵛ⁺₂, qˡ₂)
                     cᵖᵐ = mixture_heat_capacity(q₂, constants)
-                    ℒˡᵣ = constants.liquid.reference_latent_heat
-                    s₂ = cᵖᵐ * T₂ + g * z - ℒˡᵣ * qˡ₂
+                    ℒˡ₀ = Breeze.Thermodynamics.absolute_zero_latent_heat(constants, constants.liquid)
+                    s₂ = cᵖᵐ * T₂ + g * z - ℒˡ₀ * qˡ₂
 
                     𝒰₂ = StaticEnergyState(s₂, q₂, z, pᵣ)
                     T★ = compute_temperature(𝒰₂, microphysics, constants)
@@ -108,8 +178,8 @@ end
     grid = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 1), y=(0, 1), z=(0, 1))
 
     constants = ThermodynamicConstants(FT)
-    ℒˡᵣ = constants.liquid.reference_latent_heat
-    ℒⁱᵣ = constants.ice.reference_latent_heat
+    ℒˡ₀ = Breeze.Thermodynamics.absolute_zero_latent_heat(constants, constants.liquid)
+    ℒⁱ₀ = Breeze.Thermodynamics.absolute_zero_latent_heat(constants, constants.ice)
     g = constants.gravitational_acceleration
     z = zero(FT)
 
@@ -132,6 +202,14 @@ end
     # Test constructor
     @test microphysics isa SaturationAdjustment
     @test microphysics.equilibrium isa MixedPhaseEquilibrium{FT}
+
+    @testset "Adjustment leaves the accumulated moisture tendency untouched" begin
+        tendency = model.timestepper.Gⁿ.ρqᵉ
+        fill!(parent(tendency), -zero(FT))
+        Breeze.AtmosphereModels.compute_microphysical_tendencies!(model)
+        @test all(isequal(-zero(FT)), Array(interior(tendency)))
+        fill!(parent(tendency), zero(FT))
+    end
 
     @testset "equilibrated_surface" begin
         surface_above_freezing = Breeze.Microphysics.equilibrated_surface(equilibrium, FT(300))
@@ -156,7 +234,7 @@ end
             qˡ = qᵗ - qᵛ⁺
             q = MoistureMassFractions(qᵛ⁺, qˡ)
             cᵖᵐ = mixture_heat_capacity(q, constants)
-            s = cᵖᵐ * T_warm + g * z - ℒˡᵣ * qˡ
+            s = cᵖᵐ * T_warm + g * z - ℒˡ₀ * qˡ
 
             𝒰 = StaticEnergyState(s, q, z, pᵣ)
             T★ = compute_temperature(𝒰, microphysics, constants)
@@ -184,7 +262,7 @@ end
             qⁱ = qᵗ - qᵛ⁺
             q = MoistureMassFractions(qᵛ⁺, zero(FT), qⁱ)
             cᵖᵐ = mixture_heat_capacity(q, constants)
-            s = cᵖᵐ * T_cold + g * z - ℒⁱᵣ * qⁱ
+            s = cᵖᵐ * T_cold + g * z - ℒⁱ₀ * qⁱ
 
             𝒰 = StaticEnergyState(s, q, z, pᵣ)
             T★ = compute_temperature(𝒰, microphysics, constants)
@@ -219,7 +297,7 @@ end
             @test q.vapor + q.liquid + q.ice ≈ qᵗ
 
             cᵖᵐ = mixture_heat_capacity(q, constants)
-            s = cᵖᵐ * T + g * z - ℒˡᵣ * qˡ - ℒⁱᵣ * qⁱ
+            s = cᵖᵐ * T + g * z - ℒˡ₀ * qˡ - ℒⁱ₀ * qⁱ
 
             𝒰_unadjusted = StaticEnergyState(s, MoistureMassFractions(qᵗ), z, pᵣ)
             T★ = compute_temperature(𝒰_unadjusted, microphysics, constants)
@@ -288,72 +366,4 @@ end
     @test isfinite(T★)
     @test 𝒰₁.moisture_mass_fractions.liquid > 0   # condensate formed
     @test isfinite(𝒰₁.moisture_mass_fractions.liquid)
-end
-
-@testset "Saturation adjustment (MoistAirBuoyancies)" for FT in test_float_types()
-    Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch; size=(1, 1, 1), x=(0, 1), y=(0, 1), z=(0, 1))
-    constants = ThermodynamicConstants(FT)
-    reference_state = ReferenceState(grid, constants; base_pressure=101325, potential_temperature=288)
-    atol = test_tol(FT)
-
-    pᵣ = @allowscalar reference_state.pressure[1, 1, 1]
-    p₀ = reference_state.base_pressure
-    z = FT(0.5)
-
-    # Case 0: Absolute zero potential temperature
-    θ₀ = zero(FT)
-    q₀ = MoistureMassFractions{FT} |> zero
-    𝒰₀ = LiquidIcePotentialTemperatureState(θ₀, q₀, p₀, pᵣ)
-    T₀ = compute_boussinesq_adjustment_temperature(𝒰₀, constants)
-    @test T₀ == 0
-
-    # Case 1: Unsaturated, dry
-    θ₁ = FT(300)
-    qᵗ₁ = zero(FT)
-    q₁ = MoistureMassFractions(qᵗ₁)
-    𝒰₁ = LiquidIcePotentialTemperatureState(θ₁, q₁, p₀, pᵣ)
-    Π₁ = exner_function(𝒰₁, constants)
-    T_dry₁ = Π₁ * θ₁
-
-    T₁ = compute_boussinesq_adjustment_temperature(𝒰₁, constants)
-    @test isapprox(T₁, T_dry₁; atol=atol)
-
-    # Case 2: Unsaturated, humid
-    θ₂ = FT(300)
-    q₂ = MoistureMassFractions{FT} |> zero
-    𝒰₂ = LiquidIcePotentialTemperatureState(θ₂, q₂, p₀, pᵣ)
-    Π₂ = exner_function(𝒰₂, constants)
-    T_dry₂ = Π₂ * θ₂
-
-    ρ₂ = density(T_dry₂, pᵣ, q₂, constants)
-    qᵛ⁺₂ = saturation_specific_humidity(T_dry₂, ρ₂, constants, constants.liquid)
-    qᵗ₂ = qᵛ⁺₂ / 2
-    q₂ = MoistureMassFractions(qᵗ₂)
-    𝒰₂ = with_moisture(𝒰₂, q₂)
-
-    T₂ = compute_boussinesq_adjustment_temperature(𝒰₂, constants)
-    Π₂ = exner_function(𝒰₂, constants)
-    T_dry₂ = Π₂ * θ₂
-    @test isapprox(T₂, T_dry₂; atol=atol)
-
-    # Case 3: Saturated
-    T₃ = θ̃ = FT(300)
-    qᵗ = FT(0.025)
-    q̃ = MoistureMassFractions(qᵗ)
-    𝒰 = LiquidIcePotentialTemperatureState(θ̃, q̃, p₀, pᵣ)
-    qᵛ⁺ = equilibrium_saturation_specific_humidity(T₃, pᵣ, qᵗ, constants, constants.liquid)
-    @test qᵗ > qᵛ⁺
-
-    qˡ = qᵗ - qᵛ⁺
-    q₃ = MoistureMassFractions(qᵛ⁺, qˡ)
-    𝒰₃ = with_moisture(𝒰, q₃)
-    Π₃ = exner_function(𝒰₃, constants)
-    cᵖᵐ = mixture_heat_capacity(q₃, constants)
-    ℒˡᵣ = constants.liquid.reference_latent_heat
-    θ₃ = (T₃ - ℒˡᵣ / cᵖᵐ * qˡ) / Π₃
-    𝒰₃ = LiquidIcePotentialTemperatureState(θ₃, q₃, p₀, pᵣ)
-
-    T₃_solve = compute_boussinesq_adjustment_temperature(𝒰₃, constants)
-    @test isapprox(T₃_solve, T₃; atol=atol)
 end

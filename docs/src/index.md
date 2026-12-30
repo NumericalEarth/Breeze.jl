@@ -34,7 +34,7 @@ features:
     details: Saturation adjustment, Kessler, one- and two-moment bulk schemes via [`CloudMicrophysics.jl`](https://github.com/CliMA/CloudMicrophysics.jl), and Predicted Particle Properties (P3) mixed-phase microphysics
   - icon: ☀️
     title: Radiative transfer
-    details: Gray, clear-sky, and all-sky solvers via [`RRTMGP.jl`](https://github.com/CliMA/RRTMGP.jl)
+    details: Gray, clear-sky, and all-sky solvers via [`RRTMGP.jl`](https://github.com/CliMA/RRTMGP.jl) and ecCKD gas optics via [`NumericalRadiation.jl`](https://github.com/NumericalEarth/NumericalRadiation.jl)
   - icon: 🦾
     title: High-order advection
     details: Including bounds-preserving WENO schemes
@@ -56,7 +56,7 @@ features:
 Breeze is a library for simulating atmospheric flows and weather phenomena, such as clouds and hurricanes, on both CPUs and GPUs.
 Built on [Oceananigans](https://github.com/CliMA/Oceananigans.jl), Breeze extends its grids, solvers, and advection schemes with atmospheric dynamics, thermodynamics, microphysics, and radiation.
 
-Learn more in the [examples](literated/index.md) or get in touch on the [NumericalEarth Slack](https://join.slack.com/t/numericalearth/shared_invite/zt-3pwpvky4k-XX7RkgQgHLIUt~wtwGXN~Q) or [GitHub discussions](https://github.com/NumericalEarth/Breeze.jl/discussions).
+Learn more in the [examples](literated/index.md) or get in touch on the [NumericalEarth Slack](https://tally.so/r/OQPdEg) or [GitHub discussions](https://github.com/NumericalEarth/Breeze.jl/discussions).
 
 ## Roadmap and a call to action
 

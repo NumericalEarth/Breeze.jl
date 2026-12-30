@@ -1,5 +1,5 @@
 #####
-##### Shared utilities for clear-sky and all-sky RRTMGP radiation
+##### Shared utilities for gray, clear-sky and all-sky RRTMGP radiation
 #####
 
 using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ
@@ -7,11 +7,12 @@ using Oceananigans.Architectures: architecture
 using Oceananigans.Fields: ConstantField
 using Oceananigans.Utils: launch!
 
+using Breeze.AtmosphereModels: SurfaceRadiation, BackgroundAtmosphere, specific_humidity
+using Breeze.Thermodynamics: surface_pressure_from_cell_center
+
 using RRTMGP: RRTMGPSolver
 using RRTMGP.AtmosphericStates: AtmosphericState
 using RRTMGP.VolumeMixingRatios: VmrGM
-
-using Breeze.AtmosphereModels: BackgroundAtmosphere, specific_humidity
 
 #####
 ##### Volume mixing ratio initialization (shared by clear-sky and all-sky)
@@ -32,6 +33,25 @@ function initialize_global_mean_vmr(Ngas, Nz, Nc, FT, ArrayType)
 end
 
 #####
+##### Level pressures (shared by gray, clear-sky and all-sky)
+#####
+
+# Pressure on level (face) k of column (i, j). The halo of the pressure field does not carry the
+# pressure of the boundary faces: a no-flux halo mirrors the boundary cell, so interpolating across
+# it puts the boundary level onto the adjacent layer and halves that layer's Δp (and zeroes it when
+# Nz = 1). The bottom and top levels are therefore extrapolated hydrostatically over the half cell
+# with the local scale height p / (ρg), which is exact for an isothermal half cell and keeps the
+# top level positive however thick the top cell is. Interior levels average the adjacent layers.
+@inline function rrtmgp_level_pressure(i, j, k, grid, p, ρ, g)
+    Nz = size(grid, 3)
+    k == 1 && return surface_pressure_from_cell_center(i, j, 1, grid, p, ρ, g)
+    # Extrapolating upward is the same half-cell extrapolation over -Δz.
+    k == Nz + 1 && return @inbounds surface_pressure_from_cell_center(p[i, j, Nz], ρ[i, j, Nz],
+                                                                     -Δzᶜᶜᶜ(i, j, Nz, grid), g)
+    return ℑzᵃᵃᶠ(i, j, k, grid, p)
+end
+
+#####
 ##### Gas state update (shared by clear-sky and all-sky)
 #####
 
@@ -45,6 +65,7 @@ function update_rrtmgp_gas_state!(as::AtmosphericState, model, surface_temperatu
     # pressure in practice, whose hydrostatic part dominates dynamic/acoustic perturbations by
     # orders of magnitude.
     p = dynamics_pressure(model.dynamics)
+    ρ = total_density(model.dynamics)
     T = model.temperature
     qᵛ = specific_humidity(model)
 
@@ -54,15 +75,20 @@ function update_rrtmgp_gas_state!(as::AtmosphericState, model, surface_temperatu
     ℕᴬ = params.avogad
     O₃ = background_atmosphere.O₃  # Can be ConstantField or Field
 
-    launch!(arch, grid, :xyz, _update_rrtmgp_gas_state!, as, grid, p, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
+    launch!(arch, grid, :xyz, _update_rrtmgp_gas_state!, as, grid, p, ρ, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
     return nothing
 end
 
-@kernel function _update_rrtmgp_gas_state!(as, grid, p, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
+# Range of RRTMGP's Planck tables, into which temperatures are clamped: extrapolation can give
+# negative sources and DomainErrors.
+# TODO: This clamping should ideally be done internally in RRTMGP.jl.
+const rrtmgp_temperature_bounds = (160, 355)
+
+@kernel function _update_rrtmgp_gas_state!(as, grid, p, ρ, T, qᵛ, surface_temperature, g, mᵈ, mᵛ, ℕᴬ, O₃)
     i, j, k = @index(Global, NTuple)
 
     Nz = size(grid, 3)
-    c = rrtmgp_column_index(i, j, grid.Nx)
+    c = column_index(i, j, grid.Nx)
 
     layerdata = as.layerdata
     pᶠ = as.p_lev
@@ -78,8 +104,8 @@ end
         qᵛₖ = max(qᵛ[i, j, k], zero(eltype(qᵛ)))
 
         # Face values at k and k+1 (needed for column dry air mass and level temperatures)
-        pᶠₖ = ℑzᵃᵃᶠ(i, j, k, grid, p)
-        pᶠₖ₊₁ = ℑzᵃᵃᶠ(i, j, k+1, grid, p)
+        pᶠₖ = rrtmgp_level_pressure(i, j, k, grid, p, ρ, g)
+        pᶠₖ₊₁ = rrtmgp_level_pressure(i, j, k+1, grid, p, ρ, g)
         Tᶠₖ = ℑzᵃᵃᶠ(i, j, k, grid, T)
         Tᶠₖ₊₁ = ℑzᵃᵃᶠ(i, j, k+1, grid, T)
 
@@ -90,12 +116,7 @@ end
         # mismatches at the grid Nyquist frequency.
         Tᶜ = (Tᶠₖ + Tᶠₖ₊₁) / 2
 
-        # RRTMGP Planck/source lookup tables are defined over a finite temperature range.
-        # Clamp temperatures to avoid extrapolation that can yield tiny negative source values
-        # and trigger DomainErrors in geometric means.
-        # TODO: This clamping should ideally be done internally in RRTMGP.jl.
-        Tmin = 160
-        Tmax = 355
+        Tmin, Tmax = rrtmgp_temperature_bounds
         Tᶜ = clamp(Tᶜ, Tmin, Tmax)
         Tᶠₖ = clamp(Tᶠₖ, Tmin, Tmax)
 
@@ -105,10 +126,10 @@ end
 
         # Topmost level (once)
         if k == 1
-            pᶠ[Nz+1, c] = ℑzᵃᵃᶠ(i, j, Nz+1, grid, p)
+            pᶠ[Nz+1, c] = rrtmgp_level_pressure(i, j, Nz+1, grid, p, ρ, g)
             Tᴺ⁺¹ = ℑzᵃᵃᶠ(i, j, Nz+1, grid, T)
             Tᶠ[Nz+1, c] = clamp(Tᴺ⁺¹, Tmin, Tmax)
-            T₀[c] = clamp(surface_temperature[i, j, 1], Tmin, Tmax)
+            T₀[c] = solved_surface_temperature(surface_temperature[i, j, 1], rrtmgp_temperature_bounds)
         end
 
         # Column dry air mass: molecules / cm² of dry air
@@ -138,50 +159,46 @@ end
 #####
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-The scalar behind a surface property that is constant in space and time, or `nothing` when the
-property carries no such scalar.
+Validate and materialize the user's surface properties into a `SurfaceRadiation`.
 
-A `ConstantField` is a scalar in a field's clothing — its value cannot change — so it reports the
-value it holds. A general `Field` reports `nothing`: it may be rewritten between radiation updates,
-so there is no single value to speak of.
+Albedo is given either as `surface_albedo`, used for both the direct and diffuse albedo, or as
+*both* `direct_surface_albedo` and `diffuse_surface_albedo`. Scalar emissivity, albedos and surface
+temperature become `ConstantField`s of the grid's float type; `surface_temperature = nothing` stays
+`nothing` until a coupled model binds one.
 """
-surface_fraction_scalar(x::Number) = x
-surface_fraction_scalar(x::ConstantField) = surface_fraction_scalar(x.constant)
-surface_fraction_scalar(x) = nothing
+function materialize_surface_radiation(grid, solar_position; surface_temperature, surface_emissivity,
+                                       surface_albedo, direct_surface_albedo, diffuse_surface_albedo)
 
-"""
-$(TYPEDSIGNATURES)
+    validate_surface_fractions(; surface_emissivity, surface_albedo,
+                                 direct_surface_albedo, diffuse_surface_albedo)
 
-Throw an `ArgumentError` for any keyword whose value is a spatially uniform scalar outside ``[0, 1]``.
+    direct_surface_albedo, diffuse_surface_albedo =
+        resolve_surface_albedos(surface_albedo, direct_surface_albedo, diffuse_surface_albedo, grid, solar_position)
 
-Emissivity and albedo are fractions, so a scalar outside the unit interval is a user error — an albedo
-given in percent, say — worth rejecting at construction rather than carrying into the solver. A
-property with no single value (a `Field`, a dataset, `nothing`) passes through, since a check at
-construction says nothing about what it holds at the next solve.
-"""
-function validate_surface_fractions(; kw...)
-    for (name, value) in kw
-        x = surface_fraction_scalar(value)
-        isnothing(x) || 0 <= x <= 1 ||
-            throw(ArgumentError("`$name` must lie in [0, 1]; received $x."))
-    end
+    surface_emissivity = materialize_surface_property(surface_emissivity, grid, solar_position)
+
+    FT = eltype(grid)
+    surface_temperature = constant_field_property(surface_temperature, FT)
+    surface_emissivity = constant_field_property(surface_emissivity, FT)
+    direct_surface_albedo = constant_field_property(direct_surface_albedo, FT)
+    diffuse_surface_albedo = constant_field_property(diffuse_surface_albedo, FT)
+
+    return SurfaceRadiation(surface_temperature, surface_emissivity,
+                            direct_surface_albedo, diffuse_surface_albedo)
+end
+
+# Seed RRTMGP's surface temperature from a constant one; any other is written at each radiation update.
+function initialize_surface_temperature!(T₀, surface_temperature::ConstantField)
+    T₀ .= surface_temperature.constant
     return nothing
 end
 
-"""
-$(TYPEDSIGNATURES)
-
-Wrap a scalar surface property in a `ConstantField` of the working precision, passing anything
-already field-valued through unchanged, so that emissivity and both albedos are uniformly
-field-valued whether the user supplied a number, a field, or a dataset.
-"""
-constant_field_property(x::Number, FT) = ConstantField(convert(FT, x))
-constant_field_property(x, FT) = x
+initialize_surface_temperature!(T₀, surface_temperature) = nothing
 
 """
-$(TYPEDSIGNATURES)
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Copy the surface emissivity `ε` and the direct and diffuse albedos `αᵈ`, `αˢ` from
 `surface_radiation` into RRTMGP's band-by-column boundary-condition arrays `ε₀`, `αᵈ₀`, `αˢ₀`.
@@ -216,7 +233,7 @@ update_rrtmgp_surface_boundary_conditions!(solver::RRTMGPSolver, surface_radiati
 @kernel function _update_rrtmgp_surface_boundary_conditions!(ε₀, αᵈ₀, αˢ₀, ε, αᵈ, αˢ, grid)
     i, j = @index(Global, NTuple)
 
-    c = rrtmgp_column_index(i, j, grid.Nx)
+    c = column_index(i, j, grid.Nx)
 
     @inbounds begin
         εᵢⱼ = ε[i, j, 1]
@@ -239,78 +256,39 @@ end
 #####
 
 # `batch_rows` and `j_offset` name the slab of latitude rows just solved. The presentation
-# buffers are batch-width, so the kernel reads them batch-locally and writes the global row.
+# buffers, (Nz+1, Nc) views refreshed by update_lw_fluxes!/update_sw_fluxes!, are batch-width,
+# so the kernel reads them batch-locally and writes the global row.
 function copy_rrtmgp_fluxes_to_fields!(rtm, solver, grid, batch_rows, j_offset)
-    arch = architecture(grid)
+    copy_rrtmgp_longwave_fluxes!(rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
+                                 solver, grid, batch_rows, j_offset)
 
-    # (Nz+1, Nc) presentation views, refreshed by update_lw_fluxes!/update_sw_fluxes!
-    lw_flux_up = RRTMGP.lw_flux_up(solver)
-    lw_flux_dn = RRTMGP.lw_flux_dn(solver)
-    sw_flux_up = RRTMGP.sw_flux_up(solver)
-    sw_flux_dn = RRTMGP.sw_flux_dn(solver)  # Total SW (direct + diffuse)
+    # Total SW (direct + diffuse)
+    copy_rrtmgp_flux_pair!(rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
+                           RRTMGP.sw_flux_up(solver), RRTMGP.sw_flux_dn(solver), grid, batch_rows, j_offset)
 
-    ℐ_lw_up = rtm.upwelling_longwave_flux
-    ℐ_lw_dn = rtm.downwelling_longwave_flux
-    ℐ_sw_up = rtm.upwelling_shortwave_flux
-    ℐ_sw_dn = rtm.downwelling_shortwave_flux
+    return nothing
+end
 
+# The longwave fluxes of the last longwave solve, into `ℐ_lw_up` and `ℐ_lw_dn`
+copy_rrtmgp_longwave_fluxes!(ℐ_lw_up, ℐ_lw_dn, solver, grid, batch_rows, j_offset) =
+    copy_rrtmgp_flux_pair!(ℐ_lw_up, ℐ_lw_dn, RRTMGP.lw_flux_up(solver), RRTMGP.lw_flux_dn(solver),
+                           grid, batch_rows, j_offset)
+
+function copy_rrtmgp_flux_pair!(ℐ_up, ℐ_dn, flux_up, flux_dn, grid, batch_rows, j_offset)
     Nx, _, Nz = size(grid)
-    launch!(arch, grid, (Nx, batch_rows, Nz+1), _copy_rrtmgp_fluxes!,
-            ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn,
-            lw_flux_up, lw_flux_dn, sw_flux_up, sw_flux_dn, grid, j_offset)
-
+    launch!(architecture(grid), grid, (Nx, batch_rows, Nz+1), _copy_rrtmgp_flux_pair!,
+            ℐ_up, ℐ_dn, flux_up, flux_dn, grid, j_offset)
     return nothing
 end
 
-@kernel function _copy_rrtmgp_fluxes!(ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn,
-                                      lw_flux_up, lw_flux_dn, sw_flux_up, sw_flux_dn, grid, j_offset)
+@kernel function _copy_rrtmgp_flux_pair!(ℐ_up, ℐ_dn, flux_up, flux_dn, grid, j_offset)
     i, j, k = @index(Global, NTuple)
 
-    c = rrtmgp_column_index(i, j, grid.Nx)  # batch-local column
-    jᵍ = j + j_offset                       # global latitude row
+    c = column_index(i, j, grid.Nx)  # batch-local column
+    jᵍ = j + j_offset                # global latitude row
 
     @inbounds begin
-        ℐ_lw_up[i, jᵍ, k] = lw_flux_up[k, c]
-        ℐ_lw_dn[i, jᵍ, k] = -lw_flux_dn[k, c]
-        ℐ_sw_up[i, jᵍ, k] = sw_flux_up[k, c]
-        ℐ_sw_dn[i, jᵍ, k] = -sw_flux_dn[k, c]
+        ℐ_up[i, jᵍ, k] = flux_up[k, c]
+        ℐ_dn[i, jᵍ, k] = -flux_dn[k, c]
     end
-end
-
-#####
-##### Compute radiation flux divergence from radiative fluxes
-#####
-
-function compute_radiation_flux_divergence!(rtm, grid)
-    arch = architecture(grid)
-    ℐ_lw_up = rtm.upwelling_longwave_flux
-    ℐ_lw_dn = rtm.downwelling_longwave_flux
-    ℐ_sw_up = rtm.upwelling_shortwave_flux
-    ℐ_sw_dn = rtm.downwelling_shortwave_flux
-    flux_div = rtm.flux_divergence
-    launch!(arch, grid, :xyz, _compute_radiation_flux_divergence!,
-            flux_div, ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn, grid)
-    return nothing
-end
-
-@kernel function _compute_radiation_flux_divergence!(flux_div, ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn, grid)
-    i, j, k = @index(Global, NTuple)
-    # Net flux at faces k and k+1 (positive upward)
-    @inbounds begin
-        F_k  = ℐ_lw_up[i, j, k]   + ℐ_lw_dn[i, j, k]   + ℐ_sw_up[i, j, k]   + ℐ_sw_dn[i, j, k]
-        F_k1 = ℐ_lw_up[i, j, k+1] + ℐ_lw_dn[i, j, k+1] + ℐ_sw_up[i, j, k+1] + ℐ_sw_dn[i, j, k+1]
-    end
-    Δz = Δzᶜᶜᶜ(i, j, k, grid)
-    # Flux divergence: -dF/dz (positive when flux convergence warms)
-    @inbounds flux_div[i, j, k] = -(F_k1 - F_k) / Δz
-end
-
-# The constructors accept `surface_temperature = nothing` so that a coupled model can bind
-# its interface surface temperature after construction; solving without one is an error.
-function assert_bound_surface_temperature(rtm)
-    isnothing(rtm.surface_radiation.surface_temperature) && throw(ArgumentError(
-        "This RadiativeTransferModel has no surface temperature: construct it with " *
-        "`surface_temperature = ...`, or bind one before the first radiation update " *
-        "(coupled models wire their interface surface temperature automatically)."))
-    return nothing
 end

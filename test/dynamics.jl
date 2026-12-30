@@ -42,7 +42,7 @@ end
 Δt = 1e-3
 tol = 1e-6
 
-@testset "Horizontal momentum conservation with spherical thermal bubble [$(FT)]" for FT in (Float32, Float64)
+@testset "Horizontal momentum conservation with spherical thermal bubble [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch;
                            size = (16, 16, 16),
@@ -77,7 +77,7 @@ tol = 1e-6
     end
 end
 
-@testset "Vertical momentum conservation for neutral initial condition [$(FT)]" for FT in (Float32, Float64)
+@testset "Vertical momentum conservation for neutral initial condition [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch;
                            size = (16, 5, 16),

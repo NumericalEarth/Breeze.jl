@@ -18,7 +18,7 @@ using Breeze.ParcelModels: step_parcel_state!
 using GPUArraysCore: @allowscalar
 
 using Oceananigans: Bounded, CPU, GPU, Center, CenterField, Face, Field, Flat, GridFittedBottom,
-                     ImmersedBoundaryGrid, RectilinearGrid, compute!, set!, time_step!
+                     ImmersedBoundaryGrid, RectilinearGrid, WENO, compute!, set!, time_step!
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Oceananigans.Fields: interior, location
@@ -153,6 +153,71 @@ end
         @test second_rain_source != first_rain_source
     end
 
+@testset "P3 numbers without mass decay to zero for any time step [$FT]" for FT in test_float_types()
+    # Rain and ice number with no mass, in dry air: the only process acting is the
+    # relaxation of each number towards its bound, which is zero without mass. Advanced
+    # explicitly over τ = sink_limiting_timescale it overshoots through zero for Δt > τ
+    # and is unstable for Δt ≳ 2.5 τ under Wicker–Skamarock RK3. Advanced implicitly over
+    # each stage, the number stays positive and decays for any Δt.
+    grid = RectilinearGrid(default_arch, FT; size = (6, 6, 6), halo = (5, 5, 5),
+                           x = (0, 6e3), y = (0, 6e3), z = (0, 6e3))
+    p3 = PredictedParticlePropertiesMicrophysics(FT; negative_moisture_correction = nothing)
+    τ = p3.process_rates.sink_limiting_timescale
+
+    compressible = CompressibleDynamics(SplitExplicitTimeDiscretization();
+                                        reference_potential_temperature = 300)
+
+    for (dynamics, Δt) in ((compressible, 5), (compressible, 45), (nothing, 45))
+        model = if isnothing(dynamics)
+            constants = ThermodynamicConstants(FT)
+            reference_state = ReferenceState(grid, constants; base_pressure = FT(101325),
+                                             potential_temperature = FT(300))
+            AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state),
+                            thermodynamic_constants = constants, microphysics = p3)
+        else
+            # Wicker–Skamarock RK3, whose last stage restarts from the step-start state (below)
+            AtmosphereModel(grid; advection = WENO(), dynamics, microphysics = p3,
+                            timestepper = :AcousticRungeKutta3)
+        end
+
+        if isnothing(dynamics)
+            set!(model; θ = FT(300), qᵛ = FT(1e-4), enforce_mass_conservation = false)
+        else
+            set!(model; θ = 300, u = 0, qᵗ = FT(1e-4), ρ = model.dynamics.reference_state.density)
+        end
+
+        μ = model.microphysical_fields
+        fill!(parent(μ.ρnʳ), 1)
+        fill!(parent(μ.ρnⁱ), 1000)
+        update_state!(model)
+
+        time_step!(model, Δt)
+        time_step!(model, Δt)
+
+        ρnʳ₁ = Array(interior(μ.ρnʳ))
+        ρnⁱ₁ = Array(interior(μ.ρnⁱ))
+        time_step!(model, Δt)
+        ρnʳ₂ = Array(interior(μ.ρnʳ))
+        ρnⁱ₂ = Array(interior(μ.ρnⁱ))
+
+        @test all(ρnʳ₂ .> 0)
+        @test all(ρnⁱ₂ .> 0)
+
+        # No overshoot, over steps shorter and longer than τ. The compressible stepper
+        # restarts its last stage from the step-start state, so the decay over a step is
+        # exactly backward Euler over Δt.
+        @test Δt < τ || Δt > 2.5τ
+        if !isnothing(dynamics)
+            decay = FT(τ / (τ + Δt))
+            @test all(isapprox.(ρnʳ₂ ./ ρnʳ₁, decay; rtol = 1e-3))
+            @test all(isapprox.(ρnⁱ₂ ./ ρnⁱ₁, decay; rtol = 1e-3))
+        else
+            @test all(ρnʳ₂ .< ρnʳ₁)
+            @test all(ρnⁱ₂ .< ρnⁱ₁)
+        end
+    end
+end
+
 @testset "P3 has no droplet-number state in the prescribed-Nᶜˡ path" begin
         # In the prescribed-Nᶜˡ path the droplet number is the scheme parameter at every
         # microphysics call, so it is not a state variable. Carrying `ρnᶜˡ`
@@ -219,36 +284,41 @@ end
         @test all(≈(droplet_number), Array(interior(μₐ.nᶜˡ)))
         @test number_concentration(aerosol_model, :cloud_liquid) === μₐ.ρnᶜˡ
 
-        # Rime mass with no rime volume is not a representable P3 state: ρᶠ = qᶠ/bᶠ is
-        # undefined, so `consistent_rime_state` zeroes both. The repair has to reach the
-        # prognostics, otherwise the hidden rime sits still while the ice carrying it is
-        # transported away, and reappears once bᶠ grows back.
+        # Rime mass with no rime volume, or exceeding the dry ice mass, is not a
+        # representable P3 state. The process rates see a consistent rime state, but it is
+        # never written back: the prognostics keep what transport and the tendencies gave
+        # them, and the advected specific fields are their raw ratios, so transport stays
+        # consistent with the prognostics.
         set!(model; qⁱ = FT(0.002), qᶠ = FT(0.0005), enforce_mass_conservation = false)
+        ρqᶠ_before = cpu(μ.ρqᶠ)
         update_state!(model)
 
         ρ = density()
-        @test all(==(0), cpu(μ.ρqᶠ))
-        @test all(==(0), cpu(μ.ρbᶠ))
+        @test cpu(μ.ρqᶠ) == ρqᶠ_before
+        @test all(>(0), cpu(μ.ρqᶠ))
         @test cpu(μ.qᶠ) ≈ cpu(μ.ρqᶠ) ./ ρ
         @test cpu(μ.bᶠ) ≈ cpu(μ.ρbᶠ) ./ ρ
 
-        # Rime mass exceeding the dry ice mass is capped at that mass, at fixed rime
-        # density. Rime is a component of the ice mass rather than an independent
-        # reservoir, so capping it must leave the total density untouched.
         rime_density = FT(400)
         dry_ice = FT(1e-4)
         excess_rime = FT(1e-3)
         set!(model; qⁱ = dry_ice, qᶠ = excess_rime, bᶠ = excess_rime / rime_density,
              enforce_mass_conservation = false)
-        density_before_repair = density()
+        density_before = density()
+        ρqᶠ_before = cpu(μ.ρqᶠ)
         update_state!(model)
 
         ρ = density()
-        @test ρ ≈ density_before_repair
-        @test all(≈(dry_ice), cpu(μ.ρqᶠ) ./ ρ)
-        @test all(≈(dry_ice / rime_density), cpu(μ.ρbᶠ) ./ ρ)
+        @test ρ ≈ density_before
+        @test cpu(μ.ρqᶠ) == ρqᶠ_before
         @test cpu(μ.qᶠ) ≈ cpu(μ.ρqᶠ) ./ ρ
         @test cpu(μ.bᶠ) ≈ cpu(μ.ρbᶠ) ./ ρ
+
+        # What the rates see is the consistent state: rime capped at the dry ice mass.
+        ℳ = @allowscalar AtmosphereModels.grid_microphysical_state(1, 1, 1, model.grid, model.microphysics,
+                                                                   μ, ρ[1, 1, 1], nothing,
+                                                                   model.velocities)
+        @test ℳ.qᶠ ≈ dry_ice
     end
 
     @testset "P3 parcel substeps write back a consistent rime state" begin
@@ -283,28 +353,6 @@ end
 
         @test state.μ.ρqᶠ / state.ρ ≈ dry_ice
         @test state.μ.ρbᶠ / state.ρ ≈ dry_ice / rime_density
-    end
-
-    @testset "P3 sedimentation velocities live at z-Faces" begin
-        FT = Float64
-        grid = RectilinearGrid(default_arch, FT; size = (2, 2, 4),
-                               extent = (100, 100, 200))
-        constants = ThermodynamicConstants(FT)
-        reference_state = ReferenceState(grid, constants;
-                                         base_pressure = FT(101325),
-                                         potential_temperature = FT(285))
-        dynamics = AnelasticDynamics(reference_state)
-        model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
-                                microphysics = PredictedParticlePropertiesMicrophysics(FT))
-        μ = model.microphysical_fields
-
-        # `div_ρUc` reads these as advecting velocities via `Az_qᶜᶜᶠ`, so they must be
-        # located at (Center, Center, Face) like the resolved `w`.
-        velocity_names = (:wᶜˡ, :wⁿᶜˡ, :wʳ, :wⁿʳ, :wⁱ, :wⁿⁱ)
-        for name in velocity_names
-            @test location(μ[name]) === (Center, Center, Face)
-            @test location(μ[name]) === location(model.velocities.w)
-        end
     end
 
     @testset "P3 surface precipitation boundary condition" begin
@@ -361,6 +409,19 @@ end
 
         @test closed_after ≈ closed_before rtol = 1e-12
         @test open_after < open_before
+
+        # P3 produces rain on its first RK step, and the cloud -> rain conversion conserves
+        # water: this needs the closed domain, where nothing sediments out. Before the first
+        # time step the stage interval is not known, so the first step is taken by a model that
+        # has not been stepped yet (of the same type as `closed_model`, so nothing compiles).
+        cloudy_model = rain_model(ImpenetrableBoundaryCondition())
+        set!(cloudy_model; θ = FT(285), qᵛ = FT(0.01), qᶜˡ = FT(0.003), qʳ = 0, nʳ = 0,
+             enforce_mass_conservation = false)
+        @test all(Array(interior(cloudy_model.microphysical_fields.ρqʳ)) .== 0)
+        cloud_before = total_water(cloudy_model.microphysical_fields, cloudy_model)
+        time_step!(cloudy_model, FT(0.01))
+        @test any(Array(interior(cloudy_model.microphysical_fields.ρqʳ)) .> 0)
+        @test total_water(cloudy_model.microphysical_fields, cloudy_model) ≈ cloud_before rtol = 1e-12
     end
 
     @testset "P3 repairs negative densities left by advection" begin
@@ -372,13 +433,16 @@ end
                                          base_pressure = FT(101325),
                                          potential_temperature = FT(285))
         dynamics = AnelasticDynamics(reference_state)
-        p3 = PredictedParticlePropertiesMicrophysics(FT)
+        # The repair is opt-in: P3's process tendencies are sign-preserving over each stage,
+        # and a repair that overwrites the prognostics between stages breaks multistage
+        # time integration.
+        @test isnothing(AtmosphereModels.negative_moisture_correction(PredictedParticlePropertiesMicrophysics(FT)))
+
+        p3 = PredictedParticlePropertiesMicrophysics(FT; negative_moisture_correction = AtmosphereModels.SpeciesBorrowing())
         model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
                                 microphysics = p3)
         μ = model.microphysical_fields
 
-        # The repair is opt-out, not opt-in: P3 carries eight prognostic densities in the
-        # default configuration, through a non-positive-definite advection operator.
         @test AtmosphereModels.negative_moisture_correction(p3) isa AtmosphereModels.SpeciesBorrowing
         @test AtmosphereModels.correction_moisture_fields(p3, μ) ===
               (μ.ρqʷⁱ, μ.ρqⁱ, μ.ρqʳ, μ.ρqᶜˡ)
@@ -441,20 +505,20 @@ end
         @test only_value(μ.ρbᶠ) == 0
         @test only_value(μ.ρnʳ) == 0
 
-        # The predicted supersaturation is left alone: subsaturation is legitimately negative.
+        # The prognostic vapor excess is left alone: subsaturation is legitimately negative.
         # The field exists only when the switch is on, so check it on such a model.
         supersaturation_p3 =
-            PredictedParticlePropertiesMicrophysics(FT; predict_supersaturation = true)
+            PredictedParticlePropertiesMicrophysics(FT; vapor_excess = PrognosticVaporExcess())
         supersaturation_model = AtmosphereModel(
             grid; dynamics, thermodynamic_constants = constants,
             microphysics = supersaturation_p3)
-        supersaturation_fields = supersaturation_model.microphysical_fields
-        @test !any(field === supersaturation_fields.ρsᵛ⁺ˡ for field in
+        vapor_excess_fields = supersaturation_model.microphysical_fields
+        @test !any(field === vapor_excess_fields.ρδqᵛ⁺ˡ for field in
                    AtmosphereModels.correction_number_fields(
-                       supersaturation_p3, supersaturation_fields))
-        set!(supersaturation_fields.ρsᵛ⁺ˡ, FT(-1e-5))
+                       supersaturation_p3, vapor_excess_fields))
+        set!(vapor_excess_fields.ρδqᵛ⁺ˡ, FT(-1e-5))
         AtmosphereModels.fix_negative_moisture!(supersaturation_model)
-        @test only_value(supersaturation_fields.ρsᵛ⁺ˡ) ≈ FT(-1e-5)
+        @test only_value(vapor_excess_fields.ρδqᵛ⁺ˡ) ≈ FT(-1e-5)
     end
 
     @testset "P3 initialization is consistent for total and dry density inputs" begin
@@ -480,9 +544,8 @@ end
         qⁱ = FT(0.002)
         qʷⁱ = FT(0.001)
         qᶠ = FT(0.0005)
-        # Rime mass needs a rime volume to go with it: `consistent_rime_state` zeroes both
-        # when `bᶠ` vanishes, and `clamp_rime_state!` writes that repair back. Pick a rime
-        # density inside [minimum_rime_density, maximum_rime_density] so the state survives.
+        # Rime mass needs a rime volume to go with it, at a rime density inside
+        # [minimum_rime_density, maximum_rime_density], to be a representable state.
         rime_density = FT(400)
         bᶠ = qᶠ / rime_density
         nⁱ = FT(1e4)
@@ -649,47 +712,6 @@ end
                                         enforce_mass_conservation = false)
     end
 
-    @testset "P3 produces rain on its first RK step" begin
-        FT = Float64
-        grid = RectilinearGrid(default_arch, FT; size = (2, 2, 2),
-                               extent = (100, 100, 100))
-        constants = ThermodynamicConstants(FT)
-        reference_state = ReferenceState(grid, constants;
-                                         base_pressure = FT(101325),
-                                         potential_temperature = FT(285))
-        dynamics = AnelasticDynamics(reference_state)
-        # The point of the budget check below is that the cloud -> rain conversion conserves
-        # water, so the domain has to be closed: with the default open surface, cloud
-        # droplets and rain sediment out through the bottom face and the interior total is
-        # *supposed* to drop. Periodic sides plus an impenetrable surface plus the zero top
-        # face make the box closed, so the remaining budget is purely microphysical.
-        p3 = PredictedParticlePropertiesMicrophysics(
-            FT; precipitation_boundary_condition = ImpenetrableBoundaryCondition())
-        model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
-                                microphysics = p3)
-
-        set!(model; θ = FT(285), qᵛ = FT(0.01), qᶜˡ = FT(0.003),
-             enforce_mass_conservation = false)
-        @test all(Array(interior(model.microphysical_fields.ρqʳ)) .== 0)
-
-        μ = model.microphysical_fields
-        total_water_before = sum(Array(interior(model.moisture_density))) +
-                             sum(Array(interior(μ.ρqᶜˡ))) +
-                             sum(Array(interior(μ.ρqʳ))) +
-                             sum(Array(interior(μ.ρqⁱ))) +
-                             sum(Array(interior(μ.ρqʷⁱ)))
-
-        time_step!(model, FT(0.01))
-
-        @test any(Array(interior(model.microphysical_fields.ρqʳ)) .> 0)
-        total_water_after = sum(Array(interior(model.moisture_density))) +
-                            sum(Array(interior(μ.ρqᶜˡ))) +
-                            sum(Array(interior(μ.ρqʳ))) +
-                            sum(Array(interior(μ.ρqⁱ))) +
-                            sum(Array(interior(μ.ρqʷⁱ)))
-        @test total_water_after ≈ total_water_before rtol = 1e-12
-    end
-
     @testset "P3 runs under the acoustic RK stepper" begin
         FT = Float64
         grid = RectilinearGrid(
@@ -748,6 +770,13 @@ end
                               (:ρbᶠ, :wⁱ), (:ρqʷⁱ, :wⁱ))
             @test sedimentation_velocity(p3, μ, Val(name)) === getproperty(μ, speed)
             @test microphysical_velocities(p3, μ, Val(name)).w === getproperty(μ, speed)
+        end
+
+        # `div_ρUc` reads the fall speeds as advecting velocities via `Az_qᶜᶜᶠ`, so they must be
+        # located at (Center, Center, Face) like the resolved `w`.
+        for name in (:wᶜˡ, :wⁿᶜˡ, :wʳ, :wⁿʳ, :wⁱ, :wⁿⁱ)
+            @test location(μ[name]) === (Center, Center, Face)
+            @test location(μ[name]) === location(model.velocities.w)
         end
 
         # Non-sedimenting prognostics stay stationary.
@@ -843,26 +872,8 @@ end
         @test !(G ≈ G_as_ice)
     end
 
-    @testset "P3 bottom precipitation flux" begin
-        FT = Float64
-        grid = RectilinearGrid(default_arch, FT; size = (2, 2, 4), extent = (100, 100, 100))
-        constants = ThermodynamicConstants(FT)
-        reference_state = ReferenceState(grid, constants;
-                                         base_pressure = FT(101325),
-                                         potential_temperature = FT(285))
-        dynamics = AnelasticDynamics(reference_state)
-        model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants,
-                                microphysics = PredictedParticlePropertiesMicrophysics(FT))
-
-        set!(model; θ = FT(285), qᵛ = FT(0.01), qᶜˡ = FT(0.003), qʳ = FT(0.001),
-             enforce_mass_conservation = false)
-
-        flux = bottom_precipitation_flux(model)
-        @test flux isa Field
-        compute!(flux)
-        @test @allowscalar(flux[1, 1]) > 0
-        @test all(isfinite, Array(interior(flux)))
-    end
+    # `bottom_precipitation_flux` of P3 is checked against the sedimentation flux in
+    # p3_condensation.jl ("Precipitation flux profile").
 
     @testset "P3 fast-math opt-in" begin
         FT = Float64
