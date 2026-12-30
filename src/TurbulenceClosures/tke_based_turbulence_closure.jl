@@ -475,11 +475,9 @@ end
     return ifelse(isnan(ℓ), d, ℓ)
 end
 
-@inline function fill_mixing_length!(ℓ, ℓˢ, i, j, grid, ::LocalMinimumMixingLength, closure, e, N²)
-    for k in 1:grid.Nz+1
-        @inbounds ℓ[i, j, k] = local_mixing_lengthᶜᶜᶠ(i, j, k, grid, closure, e, N²)
-        @inbounds ℓˢ[i, j, k] = ℓ[i, j, k]
-    end
+@inline function fill_face_mixing_length!(ℓ, ℓˢ, i, j, k, grid, ::LocalMinimumMixingLength, closure, e, N²)
+    @inbounds ℓ[i, j, k] = local_mixing_lengthᶜᶜᶠ(i, j, k, grid, closure, e, N²)
+    @inbounds ℓˢ[i, j, k] = ℓ[i, j, k]
     return nothing
 end
 
@@ -558,16 +556,14 @@ end
     return s # the ground stops what the stratification does not
 end
 
-@inline function fill_mixing_length!(ℓ, ℓˢ, i, j, grid, ml::IntegralMixingLength, closure, e, N²)
+@inline function fill_face_mixing_length!(ℓ, ℓˢ, i, j, k, grid, ml::IntegralMixingLength, closure, e, N²)
     ℂˢ = ml.ℂˢ
-    for k in 1:grid.Nz+1
-        w★ = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)
-        e★ = w★^2 / (2 * ℂˢ^2)
-        ascent = parcel_ascent(i, j, k, grid, N², e★)
-        descent = parcel_descent(i, j, k, grid, N², e★)
-        @inbounds ℓ[i, j, k] = ℂˢ * min(ascent, descent)
-        @inbounds ℓˢ[i, j, k] = ℓ[i, j, k]
-    end
+    w★ = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)
+    e★ = w★^2 / (2 * ℂˢ^2)
+    ascent = parcel_ascent(i, j, k, grid, N², e★)
+    descent = parcel_descent(i, j, k, grid, N², e★)
+    @inbounds ℓ[i, j, k] = ℂˢ * min(ascent, descent)
+    @inbounds ℓˢ[i, j, k] = ℓ[i, j, k]
     return nothing
 end
 
@@ -577,12 +573,30 @@ end
     fill_mixing_length!(ℓ, ℓˢ, ℓˢᶜ, i, j, grid, closure_ij.mixing_length, closure_ij, e, N²)
 end
 
+@kernel function _compute_face_mixing_length!(ℓ, ℓˢ, grid, closure, e, N²)
+    i, j, k = @index(Global, NTuple)
+    closure_ij = getclosure(i, j, closure)
+    fill_face_mixing_length!(ℓ, ℓˢ, i, j, k, grid, closure_ij.mixing_length, closure_ij, e, N²)
+end
+
+# Whether the length of a face depends on that of no other (`fill_face_mixing_length!`), so that the faces of a column spread
+# over threads. Any other mixing length sweeps the column (`fill_mixing_length!`)
+independent_faces(mixing_length) = false
+independent_faces(::Union{LocalMinimumMixingLength, IntegralMixingLength}) = true
+
 compute_mixing_length!(ℓ, ℓˢ, ℓˢᶜ, grid, closure, e, N²; parameters=:xyz) =
-    launch!(grid.architecture, grid, column_kernel_parameters(parameters),
-            _compute_mixing_length!, ℓ, ℓˢ, ℓˢᶜ, grid, closure, e, N²)
+    independent_faces(closure_mixing_length(closure)) ?
+        launch!(grid.architecture, grid, face_kernel_parameters(grid, parameters),
+                _compute_face_mixing_length!, ℓ, ℓˢ, grid, closure, e, N²) :
+        launch!(grid.architecture, grid, column_kernel_parameters(parameters),
+                _compute_mixing_length!, ℓ, ℓˢ, ℓˢᶜ, grid, closure, e, N²)
 
 column_kernel_parameters(::Symbol) = :xy
 column_kernel_parameters(::KernelParameters{S, O}) where {S, O} = KernelParameters(S[1:2], O[1:2])
+
+# The columns of `parameters` and all their Nz + 1 faces
+face_kernel_parameters(grid, ::Symbol) = KernelParameters((size(grid, 1), size(grid, 2), size(grid, 3) + 1), (0, 0, 0))
+face_kernel_parameters(grid, ::KernelParameters{S, O}) where {S, O} = KernelParameters((S[1], S[2], size(grid, 3) + 1), (O[1], O[2], 0))
 
 @inline mixing_lengthᶜᶜᶜ(i, j, k, grid, closure, e, closure_fields) =
     mixing_lengthᶜᶜᶜ(i, j, k, grid, closure.mixing_length, closure, e, closure_fields)

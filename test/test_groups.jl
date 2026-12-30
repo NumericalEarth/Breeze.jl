@@ -58,6 +58,7 @@ const TEST_GROUPS = Dict(
         "terrain_following_split_explicit",
         "tke_closure_compressible_stratification",
         "tke_closure_configurations",
+        "tke_face_mixing_length",
         "turbulence_closures",
         "utils",
         "vertical_diffusion",
