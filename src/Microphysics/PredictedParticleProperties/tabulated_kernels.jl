@@ -63,7 +63,7 @@ end
 Per-cell Table-1 quantities shared by every ice-side process rate: the bounded
 population's mean particle mass, liquid fraction, bracketed coordinate, fall-speed
 air-density correction, and two deposition ventilation integrals. Built once per cell by
-[`p3_ice_lookups`](@ref).
+`p3_ice_lookups`.
 """
 struct P3IceLookups{FT, P}
     "Mean total ice particle mass [kg]"
