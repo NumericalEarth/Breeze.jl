@@ -75,9 +75,9 @@ Fields
 - `∂x_h`: 2D field storing ``\\partial h / \\partial x`` at `(Face, Center)`
 - `∂y_h`: 2D field storing ``\\partial h / \\partial y`` at `(Center, Face)`
 - `z_top`: Height of the model top (top of the reference coordinate)
-- `pressure_gradient_stencil`: Stencil type for the terrain-corrected horizontal
-  pressure gradient ([`SlopeOutsideInterpolation`](@ref) or
-  [`SlopeInsideInterpolation`](@ref))
+- `pressure_gradient_stencil`: The terrain discretization selected by [`CompressibleDynamics`](@ref).
+  Options are [`SlopeOutsideInterpolation`](@ref), [`SlopeInsideInterpolation`](@ref)
+  and the experimental `Breeze.CompressibleEquations.AdjointPressureFlux()`.
 """
 struct TerrainMetrics{H, SX, SY, FT, PG}
     topography :: H

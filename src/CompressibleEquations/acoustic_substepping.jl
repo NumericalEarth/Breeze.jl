@@ -471,7 +471,7 @@ store_perturbation_pressure_gradients!(::Nothing, substepper, model) = nothing
 
 # What `_build_vertical_rhs!` forms the terrain projection of the horizontal perturbation pressure
 # force from, made ready for this substep's predictor: the stored face gradients, or the projected
-# force caches of `MatchedTerrain` (matched_terrain.jl). Both hold `.predictor` and `.old`.
+# force caches of `AdjointPressureFlux` (adjoint_pressure_flux.jl). Both hold `.predictor` and `.old`.
 function prepare_terrain_force_projection!(dynamics, substepper, model)
     P = substepper.perturbation_pressure_gradient
     store_perturbation_pressure_gradients!(P, substepper, model)
@@ -2202,7 +2202,7 @@ end
     @inbounds begin
         # `P★`, `Pˢ⁻`: what the terrain projection of the horizontal force is formed from. The stored
         # face gradients of (ρθ)′★ and of the old (ρθ)′ (`store_perturbation_pressure_gradients!`),
-        # the projected force caches of `MatchedTerrain`, or `nothing` to evaluate in place.
+        # the projected force caches of `AdjointPressureFlux`, or `nothing` to evaluate in place.
         ∂r_p′★  = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′★, Cᴸ, P★)
         ∂r_p′ˢ⁻ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′,  Cᴸ, Pˢ⁻)
         Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★ # pressure gradient
@@ -3195,7 +3195,7 @@ function launch_acoustic_column_solve!(substepper, model, stage)
     # On terrain grids: qᵈ ∂x p′, qᵈ ∂y p′ of the predictor (after its implicit advection and halo
     # fill) and of the old (ρθ)′, once per face, for the slope projection of the rhs below. The
     # stores read exactly what the rhs would read in place, at the same point of the substep.
-    # With `MatchedTerrain`: the projected force cache of the predictor instead.
+    # With `AdjointPressureFlux`: the projected force cache of the predictor instead.
     P = prepare_terrain_force_projection!(model.dynamics, substepper, model)
 
     launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),

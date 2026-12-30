@@ -783,10 +783,10 @@ const six_substeps_cfl = 0.005
 end
 end
 
-using Breeze.CompressibleEquations: MatchedTerrain
+using Breeze.CompressibleEquations: AdjointPressureFlux
 using Oceananigans.Operators: Vᶜᶜᶜ
 
-@testset "Matched terrain MIS recovers the explicit acoustic force" begin
+@testset "MIS with AdjointPressureFlux recovers the explicit acoustic force" begin
     # A stretched SLEVE mesh and a wave with both horizontal and vertical
     # gradients sample the metric correction, the wall solve and the recovery.
     nx, nz = 16, 8
@@ -798,7 +798,7 @@ using Oceananigans.Operators: Vᶜᶜᶜ
     ρ₀ = 1e5 / (dry_air_gas_constant(constants) * 300)
     ρ(x, z) = ρ₀ * (1 + 1e-4 * cospi(x/2000) * cospi(z/1350))
     function initialize_acoustic_model(td, timestepper)
-        dynamics = CompressibleDynamics(td; slope_stencil=MatchedTerrain(), base_pressure=1e5, reference_state=nothing)
+        dynamics = CompressibleDynamics(td; terrain_discretization=AdjointPressureFlux(), base_pressure=1e5, reference_state=nothing)
         model = AtmosphereModel(grid; dynamics, timestepper, thermodynamic_constants=constants, advection=Centered(order=2))
         set!(model; ρ, θ=300., enforce_mass_conservation=false)
         update_state!(model)

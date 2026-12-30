@@ -418,14 +418,17 @@ hill(x, y) = 250 * exp(-(x / 5e3)^2) * cos(π * x / 4e3)^2
 materialize_terrain!(grid, hill)
 ```
 
-The pressure-gradient stencil ([`TerrainMetrics`](@ref)) is built automatically by
-`CompressibleDynamics` from the grid; the default stencil is
-[`SlopeOutsideInterpolation`](@ref). Override with
-`CompressibleDynamics(...; slope_stencil = SlopeInsideInterpolation())` when desired.
+[`CompressibleDynamics`](@ref) builds [`TerrainMetrics`](@ref) from the grid.
+The grid's decay function determines the physical heights of the coordinate
+surfaces. The `terrain_discretization` keyword selects how the dynamics use
+those surfaces for pressure forces and mass transport. The default is
+[`SlopeOutsideInterpolation`](@ref). To change where the pressure gradient
+applies the slope, use `CompressibleDynamics(; terrain_discretization=SlopeInsideInterpolation())`.
+The older keyword `slope_stencil` remains an alias. Supply only one keyword.
 
 ## Discrete operators
 
-### Generalised ∂x — two stencils
+### Generalised ∂x with slope interpolation
 
 The chain-rule generalisation
 
@@ -535,16 +538,18 @@ Momentum and scalar tendency kernels use these tuples for advective fluxes, so
 vertical transport automatically uses the contravariant velocity when terrain
 metrics are attached.
 
-### Matched pressure and transport (experimental)
+### Adjoint pressure gradient and mass flux (experimental)
 
-`MatchedTerrain` changes the horizontal pressure force, terrain-relative transport
-and the kinematic ground condition together. It is an opt-in option for
-compressible dynamics on stationary terrain. The following example uses
-MIS with four nominal acoustic substeps and a two-level decay function.
+`AdjointPressureFlux` uses the volume-weighted adjoint of the horizontal
+pressure-gradient correction to compute the terrain contribution to the
+vertical mass flux. The ground condition accounts for pressure work in
+the bottom half-cell. This option applies to compressible dynamics on
+stationary terrain. The following example uses MIS with four nominal
+acoustic substeps and a two-level decay function.
 
 ```julia
 using Breeze, Oceananigans
-using Breeze.CompressibleEquations: MatchedTerrain
+using Breeze.CompressibleEquations: AdjointPressureFlux
 
 formulation = TwoLevelDecay(large_scale_height=2800, small_scale_height=1200)
 z = TerrainFollowingVerticalDiscretization(collect(0.0:500:16000); formulation)
@@ -553,7 +558,7 @@ grid = RectilinearGrid(CPU(); size=(64, 32), halo=(5, 5), x=(-16000, 16000), z,
 materialize_terrain!(grid, x -> 500 + 250cospi(x/2000))
 
 td = SplitExplicitTimeDiscretization(; substeps=4)
-dynamics = CompressibleDynamics(td; slope_stencil=MatchedTerrain(),
+dynamics = CompressibleDynamics(td; terrain_discretization=AdjointPressureFlux(),
                                 reference_potential_temperature=300)
 model = AtmosphereModel(grid; dynamics, timestepper=:MultirateInfinitesimalStep,
                         advection=Centered(order=2))
@@ -1017,7 +1022,7 @@ materialize_terrain!(grid, hill)
 
 # ---- dynamics ----
 # `CompressibleDynamics` auto-builds the PGF stencil from the TFVD grid; default
-# is `SlopeOutsideInterpolation()`, override with `slope_stencil = ...`.
+# is `SlopeOutsideInterpolation()`, override with `terrain_discretization = ...`.
 td = SplitExplicitTimeDiscretization(acoustic_cfl = 0.5)
 dyn = CompressibleDynamics(td;
     reference_potential_temperature  = θ_profile,
@@ -1058,7 +1063,9 @@ is carried by ``\rho w``'s bottom boundary condition and applied automatically b
     `CompressibleDynamics` on TFVD grids; `build_terrain_metrics` is also
     exported as an advanced/manual entry point)
   - [`SlopeOutsideInterpolation`](@ref), [`SlopeInsideInterpolation`](@ref) —
-    PGF stencil flavours (pass via `slope_stencil = ...` to `CompressibleDynamics`)
+    slope interpolation options for `terrain_discretization`
+  - `Breeze.CompressibleEquations.AdjointPressureFlux` — coupled pressure gradient,
+    relative mass flux and ground condition
   - `compute_terrain_reference_state!` — discrete hydrostatic reference (internal)
 
 ## References

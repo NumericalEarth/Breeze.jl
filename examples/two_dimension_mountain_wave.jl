@@ -157,7 +157,7 @@ grid = RectilinearGrid(arch, size = (Nx, Nz),
 # components inside the grid's `TerrainFollowingVerticalDiscretization`. The
 # pressure-gradient stencil ([`TerrainMetrics`](@ref)) is built automatically by
 # `CompressibleDynamics` from the grid; the default is `SlopeOutsideInterpolation`
-# and is overridden below with `slope_stencil = SlopeInsideInterpolation()`.
+# and is overridden below with `terrain_discretization = SlopeInsideInterpolation()`.
 
 materialize_terrain!(grid, hill)
 
@@ -234,7 +234,7 @@ const sponge_damping_rate = 0.1
 # advection, and terrain corrections. On a `TerrainFollowingVerticalDiscretization`
 # grid, [`CompressibleDynamics`](@ref) automatically activates the terrain-following
 # physics — contravariant vertical velocity, corrected pressure gradient, terrain-aware
-# divergence — and builds the pressure-gradient stencil with the `slope_stencil` kwarg.
+# divergence — and builds the pressure-gradient stencil with the `terrain_discretization` kwarg.
 # The `reference_potential_temperature` enables a perturbation pressure approach for
 # the horizontal pressure gradient that reduces the truncation error inherent in
 # terrain-following coordinates ([Klemp (2011)](@cite Klemp2011)).
@@ -245,7 +245,7 @@ time_discretization = SplitExplicitTimeDiscretization(acoustic_cfl = 0.5,
                                                                            ramp = GaussianRamp()))
 
 dynamics = CompressibleDynamics(time_discretization;
-                                slope_stencil = SlopeInsideInterpolation(),
+                                terrain_discretization = SlopeInsideInterpolation(),
                                 base_pressure = p₀,
                                 reference_potential_temperature = potential_temperature_profile)
 

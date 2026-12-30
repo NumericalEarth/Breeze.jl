@@ -4,26 +4,30 @@ using Oceananigans.Operators: Vᶠᶜᶜ, Vᶜᶠᶜ, Azᶜᶜᶠ, Δyᶠᶜᶜ,
 """
 $(TYPEDEF)
 
-Experimental `slope_stencil` for stationary terrain. Couples the horizontal
-pressure gradient, relative mass transport, and half-cell ground constraint.
-Materialize the terrain before constructing the model. The pressure-work
-identity holds for semidiscrete, constant-density dry acoustics at rest.
+Experimental terrain discretization for [`CompressibleDynamics`](@ref) on stationary
+terrain. Use `terrain_discretization=AdjointPressureFlux()` after materializing the terrain.
+
+The terrain correction to the relative vertical mass flux uses the volume-weighted
+adjoint of the correction to the horizontal pressure gradient. The ground condition
+includes the work of the diagnostic vertical momentum in the bottom half-cell.
+Together these operators conserve semidiscrete acoustic energy for small dry
+perturbations about uniform rest.
 """
-struct MatchedTerrain{W}
+struct AdjointPressureFlux{W}
     workspace :: W
 end
 
-MatchedTerrain() = MatchedTerrain(nothing)
-Adapt.adapt_structure(to, stencil::MatchedTerrain) = MatchedTerrain(adapt(to, stencil.workspace))
-Base.summary(::MatchedTerrain) = "MatchedTerrain"
+AdjointPressureFlux() = AdjointPressureFlux(nothing)
+Adapt.adapt_structure(to, stencil::AdjointPressureFlux) = AdjointPressureFlux(adapt(to, stencil.workspace))
+Base.summary(::AdjointPressureFlux) = "AdjointPressureFlux"
 
-const MatchedMetrics = TerrainMetrics{<:Any, <:Any, <:Any, <:Any, <:MatchedTerrain}
-const MatchedDynamics = CompressibleDynamics{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:MatchedMetrics}
+const AdjointPressureFluxMetrics = TerrainMetrics{<:Any, <:Any, <:Any, <:Any, <:AdjointPressureFlux}
+const AdjointPressureFluxDynamics = CompressibleDynamics{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:AdjointPressureFluxMetrics}
 
 @inline terrain_workspace(d) = d.terrain_metrics.pressure_gradient_stencil.workspace
 prepare_terrain_metrics(metrics, dynamics, grid, gravity) = metrics
 
-function prepare_terrain_metrics(m::MatchedMetrics, dynamics, grid, gravity)
+function prepare_terrain_metrics(m::AdjointPressureFluxMetrics, dynamics, grid, gravity)
     FT = eltype(grid)
     arch = architecture(grid)
     plane() = Field{Center, Center, Nothing}(grid)
@@ -40,7 +44,7 @@ function prepare_terrain_metrics(m::MatchedMetrics, dynamics, grid, gravity)
     surface = (; rhs, a, b, α, terms)
     split = dynamics.time_discretization isa SplitExplicitTimeDiscretization
     cache = split ? (; old=stage_pressure_gradient_storage(grid), predictor=stage_pressure_gradient_storage(grid)) : nothing
-    return TerrainMetrics(m.topography, m.∂x_h, m.∂y_h, m.z_top, MatchedTerrain((; surface, cache, gravity=FT(gravity))))
+    return TerrainMetrics(m.topography, m.∂x_h, m.∂y_h, m.z_top, AdjointPressureFlux((; surface, cache, gravity=FT(gravity))))
 end
 
 #####
@@ -130,20 +134,20 @@ end
     return edge_flux(i, j, k, grid, u, axis, false) + edge_flux(ip, jp, k, grid, u, axis, true)
 end
 
-@inline function matched_flux(i, j, k, grid, u, v)
+@inline function adjoint_mass_flux(i, j, k, grid, u, v)
     (k < 1 || k > grid.Nz) && return zero(grid)
     flux = edge_flux_pair(i, j, k, grid, u, Val(:x)) + edge_flux_pair(i, j, k, grid, v, Val(:y))
     distance = k == 1 ? one(grid) : terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
     return flux / (Azᶜᶜᶠ(i, j, k, grid) * distance)
 end
 
-@inline matched_bottom_ρw(i, j, grid, clock, fields) = matched_flux(i, j, 1, grid, fields.ρu, fields.ρv)
-terrain_ρw_boundary_conditions(grid, bcs, ::MatchedDynamics) = terrain_bottom_condition(bcs, matched_bottom_ρw)
-terrain_transport_kernel(::MatchedDynamics) = _matched_transport!
+@inline adjoint_bottom_ρw(i, j, grid, clock, fields) = adjoint_mass_flux(i, j, 1, grid, fields.ρu, fields.ρv)
+terrain_ρw_boundary_conditions(grid, bcs, ::AdjointPressureFluxDynamics) = terrain_bottom_condition(bcs, adjoint_bottom_ρw)
+terrain_transport_kernel(::AdjointPressureFluxDynamics) = _adjoint_transport!
 
-@kernel function _matched_transport!(w̃, ρw̃, grid, momentum, density)
+@kernel function _adjoint_transport!(w̃, ρw̃, grid, momentum, density)
     i, j, k = @index(Global, NTuple)
-    @inbounds flux = momentum.ρw[i, j, k] - matched_flux(i, j, k, grid, momentum.ρu, momentum.ρv)
+    @inbounds flux = momentum.ρw[i, j, k] - adjoint_mass_flux(i, j, k, grid, momentum.ρu, momentum.ρv)
     @inbounds ρw̃[i, j, k] = flux
     @inbounds w̃[i, j, k] = flux / ℑzᵃᵃᶠ(i, j, k, grid, density)
 end
@@ -159,7 +163,7 @@ end
 @inline terrain_weight(i, j, k, grid, weight) =
     perturbation_weight(i, j, k, grid, weight.g, weight.ρ, weight.ρᵣ)
 
-@inline function matched_secant(i, j, k, grid, weight, p, args...)
+@inline function pressure_secant(i, j, k, grid, weight, p, args...)
     Δp = p(i, j, k, grid, args...) - p(i, j, k-1, grid, args...)
     Δz = terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
     return Δp / Δz + (terrain_weight(i, j, k, grid, weight) + terrain_weight(i, j, k-1, grid, weight)) / 2
@@ -174,13 +178,13 @@ end
 
 @inline function reconstructed_derivative(i, j, k, grid, weight, p, args...)
     grid.Nz == 1 && return zero(grid)
-    grid.Nz == 2 && return matched_secant(i, j, 2, grid, weight, p, args...)
+    grid.Nz == 2 && return pressure_secant(i, j, 2, grid, weight, p, args...)
     r, lower, upper = pressure_weights(i, j, k, grid)
-    return lower * matched_secant(i, j, r, grid, weight, p, args...) +
-           upper * matched_secant(i, j, r+1, grid, weight, p, args...)
+    return lower * pressure_secant(i, j, r, grid, weight, p, args...) +
+           upper * pressure_secant(i, j, r+1, grid, weight, p, args...)
 end
 
-@inline function matched_gradient(i, j, k, grid, axis, weight, p, args...)
+@inline function adjoint_pressure_gradient(i, j, k, grid, axis, weight, p, args...)
     skip_edge(i, j, grid, axis) && return zero(grid)
     l, m = terrain_left(i, j, grid, axis)
     Δp = p(i, j, k, grid, args...) - p(l, m, k, grid, args...)
@@ -192,7 +196,7 @@ end
     return (edge_area(i, j, k, grid, axis) * (Δp + Δz * w) - correction) / edge_volume(i, j, k, grid, axis)
 end
 
-@inline function matched_model_gradient(i, j, k, grid, d, axis)
+@inline function adjoint_model_pressure_gradient(i, j, k, grid, d, axis)
     ref = d.reference_state
     weight = if isnothing(ref) || grid.Nz == 1
         nothing
@@ -200,13 +204,13 @@ end
         g = reference_gravitational_acceleration(i, j, k, grid, ref.pressure, ref.density)
         (; g, ρ=d.total_density, ρᵣ=ref.density)
     end
-    return matched_gradient(i, j, k, grid, axis, weight, terrain_pressure, d, ref)
+    return adjoint_pressure_gradient(i, j, k, grid, axis, weight, terrain_pressure, d, ref)
 end
 
-@inline AtmosphereModels.x_pressure_gradient(i, j, k, grid, d::MatchedDynamics) =
-    matched_model_gradient(i, j, k, grid, d, Val(:x))
-@inline AtmosphereModels.y_pressure_gradient(i, j, k, grid, d::MatchedDynamics) =
-    matched_model_gradient(i, j, k, grid, d, Val(:y))
+@inline AtmosphereModels.x_pressure_gradient(i, j, k, grid, d::AdjointPressureFluxDynamics) =
+    adjoint_model_pressure_gradient(i, j, k, grid, d, Val(:x))
+@inline AtmosphereModels.y_pressure_gradient(i, j, k, grid, d::AdjointPressureFluxDynamics) =
+    adjoint_model_pressure_gradient(i, j, k, grid, d, Val(:y))
 
 #####
 ##### Ground constraint. R maps bottom horizontal momentum to wall momentum.
@@ -248,7 +252,7 @@ end
         a = f(i, j, 2, grid, args...)
         bottom = grid.Nz == 2 ? a : ground_extrapolation(i, j, grid, a, f(i, j, 3, grid, args...))
     end
-    @inbounds rhs[i, j, 1] = matched_flux(i, j, 1, grid, Gu, Gv) - bottom
+    @inbounds rhs[i, j, 1] = adjoint_mass_flux(i, j, 1, grid, Gu, Gv) - bottom
 end
 
 @kernel function _wall_iteration!(out, grid, rhs, δ, α)
@@ -285,7 +289,7 @@ end
 
 project_terrain_surface!(model, dynamics) = nothing
 
-function project_terrain_surface!(model, d::MatchedDynamics)
+function project_terrain_surface!(model, d::AdjointPressureFluxDynamics)
     # Project each physical slow tendency before MIS mixes it with earlier
     # stage increments. Those increments are already admissible and must
     # not be projected a second time using extrapolated interior tendencies.
@@ -299,24 +303,24 @@ end
 ##### horizontal force of each pressure state for both momentum equations.
 #####
 
-@inline function transport_ρw(i, j, k, grid, d::MatchedDynamics, u, v, w)
+@inline function transport_ρw(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v, w)
     (k == 1 || k > grid.Nz) && return zero(grid)
-    @inbounds return w[i, j, k] - matched_flux(i, j, k, grid, u, v)
+    @inbounds return w[i, j, k] - adjoint_mass_flux(i, j, k, grid, u, v)
 end
 
-@inline function acoustic_recovered_vertical_momentum(i, j, k, grid, d::MatchedDynamics, base, u, v, w)
-    @inbounds return base + w[i, j, k] + matched_flux(i, j, k, grid, u, v)
+@inline function acoustic_recovered_vertical_momentum(i, j, k, grid, d::AdjointPressureFluxDynamics, base, u, v, w)
+    @inbounds return base + w[i, j, k] + adjoint_mass_flux(i, j, k, grid, u, v)
 end
 
-@inline terrain_slow_flux(i, j, k, grid, d::MatchedDynamics, u, v) = matched_flux(i, j, k, grid, u, v)
-@inline terrain_horizontal_pressure_gradient_correction(i, j, k, grid, d::MatchedDynamics, F) =
-    matched_flux(i, j, k, grid, F.x, F.y)
+@inline terrain_slow_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v) = adjoint_mass_flux(i, j, k, grid, u, v)
+@inline terrain_horizontal_pressure_gradient_correction(i, j, k, grid, d::AdjointPressureFluxDynamics, F) =
+    adjoint_mass_flux(i, j, k, grid, F.x, F.y)
 
 # MIS combines the stage-entry force remainder separately from the physical
 # slow tendency. The old acoustic force storage is free until the first substep.
-function pressure_gradient_stencil(d::MatchedDynamics)
+function pressure_gradient_stencil(d::AdjointPressureFluxDynamics)
     cache = terrain_workspace(d).cache
-    return isnothing(cache) ? MatchedTerrain() : MatchedTerrain(cache.old)
+    return isnothing(cache) ? AdjointPressureFlux() : AdjointPressureFlux(cache.old)
 end
 
 @kernel function _horizontal_force_remainder!(x, y, grid, rx, ry)
@@ -325,7 +329,7 @@ end
     @inbounds y[i, j, k] = force_remainder(i, j, k, grid, ry)
 end
 
-function project_force_remainder!(d::MatchedDynamics, step_start, substepper, model)
+function project_force_remainder!(d::AdjointPressureFluxDynamics, step_start, substepper, model)
     grid = model.grid
     F = substep_cache(d, Val(:old))
     rx = StageEntryForceRemainder(Val(:x), substepper, model, step_start)
@@ -336,24 +340,24 @@ function project_force_remainder!(d::MatchedDynamics, step_start, substepper, mo
 end
 
 # Stage assembly extends into halos, where the remainder is discarded.
-@inline function stage_entry_force_remainder(i, j, k, grid, s::MatchedTerrain, r::SEFR{Val{:x}})
+@inline function stage_entry_force_remainder(i, j, k, grid, s::AdjointPressureFlux, r::SEFR{Val{:x}})
     (1 ≤ i ≤ grid.Nx && 1 ≤ j ≤ grid.Ny && 1 ≤ k ≤ grid.Nz) || return zero(grid)
     @inbounds return s.workspace.x[i, j, k]
 end
 
-@inline function stage_entry_force_remainder(i, j, k, grid, s::MatchedTerrain, r::SEFR{Val{:y}})
+@inline function stage_entry_force_remainder(i, j, k, grid, s::AdjointPressureFlux, r::SEFR{Val{:y}})
     (1 ≤ i ≤ grid.Nx && 1 ≤ j ≤ grid.Ny && 1 ≤ k ≤ grid.Nz) || return zero(grid)
     @inbounds return s.workspace.y[i, j, k]
 end
 
-@inline terrain_x_gradient(i, j, k, grid, ::MatchedTerrain, f, args...) =
-    matched_gradient(i, j, k, grid, Val(:x), nothing, f, args...)
-@inline terrain_y_gradient(i, j, k, grid, ::MatchedTerrain, f, args...) =
-    matched_gradient(i, j, k, grid, Val(:y), nothing, f, args...)
-@inline terrain_x_linearized_pressure_gradient(i, j, k, grid, d, ::MatchedTerrain, ρθ′, Cᴸ) =
-    matched_gradient(i, j, k, grid, Val(:x), nothing, δpᴸ, ρθ′, Cᴸ)
-@inline terrain_y_linearized_pressure_gradient(i, j, k, grid, d, ::MatchedTerrain, ρθ′, Cᴸ) =
-    matched_gradient(i, j, k, grid, Val(:y), nothing, δpᴸ, ρθ′, Cᴸ)
+@inline terrain_x_gradient(i, j, k, grid, ::AdjointPressureFlux, f, args...) =
+    adjoint_pressure_gradient(i, j, k, grid, Val(:x), nothing, f, args...)
+@inline terrain_y_gradient(i, j, k, grid, ::AdjointPressureFlux, f, args...) =
+    adjoint_pressure_gradient(i, j, k, grid, Val(:y), nothing, f, args...)
+@inline terrain_x_linearized_pressure_gradient(i, j, k, grid, d, ::AdjointPressureFlux, ρθ′, Cᴸ) =
+    adjoint_pressure_gradient(i, j, k, grid, Val(:x), nothing, δpᴸ, ρθ′, Cᴸ)
+@inline terrain_y_linearized_pressure_gradient(i, j, k, grid, d, ::AdjointPressureFlux, ρθ′, Cᴸ) =
+    adjoint_pressure_gradient(i, j, k, grid, Val(:y), nothing, δpᴸ, ρθ′, Cᴸ)
 
 @inline function stage_wall_force(i, j, k, grid, d, g, factor)
     pg = terrain_vertical_pressure_gradient(i, j, k, grid, d.pressure, reference_pressure_field(d.reference_state))
@@ -367,7 +371,7 @@ end
     @inbounds y[i, j, k] *= AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, d)
 end
 
-function project_stage_forces!(grid, d::MatchedDynamics, F, g, factor)
+function project_stage_forces!(grid, d::AdjointPressureFluxDynamics, F, g, factor)
     launch!(architecture(grid), grid, :xyz, _weight_stage_pressure!, F.x, F.y, grid, d)
     project_ground!(grid, d, F.x, F.y, stage_wall_force, d, g, factor)
     return nothing
@@ -389,7 +393,7 @@ end
 @inline substep_cache(d, ::Val{:old}) = terrain_workspace(d).cache.old
 @inline substep_cache(d, ::Val{:predictor}) = terrain_workspace(d).cache.predictor
 
-function cache_substep_forces!(grid, d::MatchedDynamics, s, stage)
+function cache_substep_forces!(grid, d::AdjointPressureFluxDynamics, s, stage)
     F = substep_cache(d, stage)
     old = stage isa Val{:old}
     ρθ′ = old ? s.density_potential_temperature_perturbation : s.density_potential_temperature_predictor
@@ -400,19 +404,19 @@ function cache_substep_forces!(grid, d::MatchedDynamics, s, stage)
     return nothing
 end
 
-@inline function substep_pressure_forces(i, j, k, grid, d::MatchedDynamics, F, ρθ′, Cᴸ)
+@inline function substep_pressure_forces(i, j, k, grid, d::AdjointPressureFluxDynamics, F, ρθ′, Cᴸ)
     P = substep_cache(d, Val(:old))
     @inbounds return F.x[i, j, k] + P.x[i, j, k], F.y[i, j, k] + P.y[i, j, k]
 end
 
 # The force on the relative momentum from the projected force cache `P` of the pressure state.
-@inline function vertical_pressure_force′(i, j, k, grid, d::MatchedDynamics, ρθ′, Cᴸ, P::NamedTuple)
+@inline function vertical_pressure_force′(i, j, k, grid, d::AdjointPressureFluxDynamics, ρθ′, Cᴸ, P::NamedTuple)
     (k == 1 || k > grid.Nz) && return zero(grid)
     q = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, d)
-    return q * ∇ᶻp′(i, j, k, grid, d, ρθ′, Cᴸ) - matched_flux(i, j, k, grid, P.x, P.y)
+    return q * ∇ᶻp′(i, j, k, grid, d, ρθ′, Cᴸ) - adjoint_mass_flux(i, j, k, grid, P.x, P.y)
 end
 
-function prepare_terrain_force_projection!(d::MatchedDynamics, substepper, model)
+function prepare_terrain_force_projection!(d::AdjointPressureFluxDynamics, substepper, model)
     cache_substep_forces!(model.grid, d, substepper, Val(:predictor))
     return terrain_workspace(d).cache
 end
