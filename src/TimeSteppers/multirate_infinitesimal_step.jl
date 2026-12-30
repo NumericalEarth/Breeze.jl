@@ -35,10 +35,11 @@ and the thermodynamic slow tendency is the full tendency minus ``-∇·(θ (ρu)
 discretization (see `compute_linearized_thermodynamic_flux_divergence!`). With
 the `:WickerSkamarock3` coefficients the scheme reduces to `AcousticRungeKutta3`.
 """
-struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF} <: AcousticTimeStepper
+struct MultirateInfinitesimalStep{TB, SW, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF} <: AcousticTimeStepper
     relinearize_stages :: Bool # re-linearize the fast operator at every stage entry, as `AcousticRungeKutta3` does; first-order with a non-diagonal `β`
     fold_stage_increments :: Bool # whether the acoustic prognostics form their increments in the assembly of the next stage (see `stage_increment_source`)
     tableau :: TB # the `MultirateInfinitesimalStepTableau`
+    slow_stage_weights :: SW # weights of the preceding state in slow stages, or `nothing` for recombined tendencies
     storage :: SL # the storage layout: `TwoRegisterStorage` or `AccumulatorStorage` (see `stage_storage`)
     U⁰ :: U0 # `Uⁿ` with `TwoRegisterStorage`; with `AccumulatorStorage`, ΔY₁ during stage 2 and the offset Σⱼ α₃ⱼ ΔYⱼ during stage 3 (see `stage_start_state`)
     Gⁿ :: TG # tendency storage; holds the combined slow forcing during each acoustic loop
@@ -148,7 +149,8 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
 
     substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state)
 
-    storage = stage_storage(tableau)
+    weights = slow_stage_weights(tableau)
+    storage = stage_storage_from_weights(weights)
     fold = fold_stage_increments[]
     folded_names = fold ? (keys(dynamics_prognostic_fields(dynamics))..., :ρu, :ρv, :ρw) : ()
     Uⁿ = outer_step_state_storage(storage, prognostic_fields, U⁰)
@@ -168,7 +170,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     residual = recombines_stage_increments(tableau) ? stage_residual_storage(grid, dynamics, substepper) : nothing
     transport_mass_fluxes = transport_mass_flux_storage(scalar_tendencies, grid, tableau)
 
-    return MultirateInfinitesimalStep(relinearize_stages, fold, tableau, storage, U⁰, Gⁿ, implicit_solver, substepper,
+    return MultirateInfinitesimalStep(relinearize_stages, fold, tableau, weights, storage, U⁰, Gⁿ, implicit_solver, substepper,
                                       rounding, Uⁿ, accumulators, fast_tendency, scalar_tendencies, step_start,
                                       transport_density_accumulator_storage(storage, grid, U⁰, fold, s), residual, transport_mass_fluxes,
                                       Ref(1), Ref(1), Ref(NaN))
@@ -204,16 +206,25 @@ is_diagonal(β) = all(i == j || negligible(β[i, j], β) for i in axes(β, 1), j
 # stage before it alone.
 is_first_subdiagonal(A) = all(j == i - 1 || negligible(A[i, j], A) for i in axes(A, 1), j in axes(A, 2))
 
-# Choose the storage layout from the structure of the coefficients. Off, every coefficient set takes
-# `AccumulatorStorage`, which reproduces the others to round-off. A time stepper reads the switch
-# when it is constructed.
-const structured_stage_storage = Ref(true)
-
-# The storage layout of a coefficient set.
-function stage_storage(tableau)
+# For a slow variable, the α and γ contributions combine before the new tendency acts:
+# Yᵢ = (1 - wᵢ) Uⁿ + wᵢ Yᵢ₋₁ + βᵢᵢ Δt S(Yᵢ₋₁). This holds even when tests force
+# accumulator storage. Stage 1 uses the current state because Uⁿ may still hold the previous step.
+function slow_stage_weights(tableau)
     (; α, β, γ) = tableau
-    structured_stage_storage[] || return AccumulatorStorage()
-    is_diagonal(β) && is_first_subdiagonal(α) && is_first_subdiagonal(γ) && return TwoRegisterStorage()
+    is_diagonal(β) && is_first_subdiagonal(α) && is_first_subdiagonal(γ) || return nothing
+    weights = ones(eltype(β), number_of_stages(tableau))
+    for i in 2:length(weights)
+        weights[i] = α[i, i-1] + γ[i, i-1]
+    end
+    return weights
+end
+
+# The test switch forces the same coefficients through the general accumulator layout.
+const structured_stage_storage = Ref(true)
+stage_storage(tableau) = stage_storage_from_weights(slow_stage_weights(tableau))
+
+function stage_storage_from_weights(weights)
+    structured_stage_storage[] && !isnothing(weights) && return TwoRegisterStorage()
     return AccumulatorStorage()
 end
 
@@ -430,27 +441,49 @@ multirate_scalar_tendency_timing(::TwoRegisterStorage, post_loop_scalar_tendenci
 refresh_stage_linearization!(ts::MultirateInfinitesimalStep, substepper, model) =
     ts.relinearize_stages ? prepare_acoustic_cache!(substepper, model) : nothing
 
+@inline outer_time_step(ts::MultirateInfinitesimalStep, clock) =
+    ifelse(isfinite(ts.current_Δt[]), ts.current_Δt[], clock.last_Δt)
+
 # The fast interval dᵢ Δt of the stage that the tendencies about to be built will drive. Tendencies
 # built at the end of a step feed stage 1 of the next, whose Δt is not yet known; the current one is used.
 @inline function Oceananigans.Advection.adaptive_advection_timestep(ts::MultirateInfinitesimalStep, clock)
-    Δt = ifelse(isfinite(ts.current_Δt[]), ts.current_Δt[], clock.last_Δt)
+    Δt = outer_time_step(ts, clock)
     return ts.tableau.d[ts.next_stage[]] * Δt
 end
 
 # Whether a stage starts from, or is forced with, the increments of earlier stages.
 recombines_stage_increments(tableau) = any(!iszero, tableau.α) || any(!iszero, tableau.γ)
 
-# The interval over which microphysical sinks are budgeted so that they leave every species
-# non-negative: `Δt / C`, with `C` the strong-stability coefficient of the coefficient set (see
-# `strong_stability_coefficient`). Every MIS stage of a slow variable is then a convex combination
-# of forward-Euler steps no longer than this, each from the state its tendency was evaluated at,
-# which is the state `AtmosphereModels.StageStart` budgets against by default. A coefficient set
-# with `C = 0` has no such decomposition; the full step `Δt` is used, which bounds the drain of the
-# final stage's own tendency but guarantees nothing.
-@inline function AtmosphereModels.stage_time_step(ts::MultirateInfinitesimalStep, clock)
-    Δt = ifelse(isfinite(ts.current_Δt[]), ts.current_Δt[], clock.last_Δt)
+# When a stage recombines slow tendencies, budget each sink from the state where it was
+# evaluated over the longest forward-Euler interval in the SSP decomposition. With C = 0
+# the full step is a fallback without a positivity guarantee.
+@inline function forward_euler_time_step(ts::MultirateInfinitesimalStep, clock)
+    Δt = outer_time_step(ts, clock)
     C = ts.tableau.strong_stability_coefficient
     return ifelse(C > 0, Δt / C, Δt)
+end
+
+# A single slow tendency acts over dᵢ Δt = βᵢᵢ Δt from the blended state above.
+@inline function AtmosphereModels.stage_time_step(ts::MultirateInfinitesimalStep, clock)
+    isnothing(ts.slow_stage_weights) && return forward_euler_time_step(ts, clock)
+    return ts.tableau.d[ts.next_stage[]] * outer_time_step(ts, clock)
+end
+
+@inline AtmosphereModels.initial_state_fields(ts::MultirateInfinitesimalStep, model) =
+    isnothing(ts.slow_stage_weights) ? nothing : ts.Uⁿ
+
+@inline function AtmosphereModels.stage_start_rule(ts::MultirateInfinitesimalStep, clock)
+    isnothing(ts.slow_stage_weights) && return false
+    return (; current_weight = ts.slow_stage_weights[ts.next_stage[]])
+end
+
+# The rate state is at cᵢ₋₁ Δt and the blend at wᵢ cᵢ₋₁ Δt. The remaining forcing
+# interval (cᵢ - cᵢ₋₁) Δt can be negative, e.g. in stage 2 of ConvexLinearMIS6.
+@inline function AtmosphereModels.stage_elapsed_time(ts::MultirateInfinitesimalStep, clock)
+    Δt = outer_time_step(ts, clock)
+    i = ts.next_stage[]
+    (isnothing(ts.slow_stage_weights) || i == 1) && return zero(Δt)
+    return (1 - ts.slow_stage_weights[i]) * ts.tableau.c[i-1] * Δt
 end
 
 # Stages that recombine earlier increments need the acoustic substeps to return the state they

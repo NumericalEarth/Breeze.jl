@@ -63,9 +63,8 @@ bound what the stage can evaporate of them where the ice-phase caps project that
 `Gᵛ` is the tendency of the vapor per unit mass accumulated so far (transport and every other
 tendency but the microphysics'): the vapor available to the stage is that of its start plus
 `Δt Gᵛ`, which bounds what condensation and activation remove over the stage.
-`Δtᶠ` is the part of `Δt` over which the state the rates are evaluated at has not yet felt the
-external forcing: `Δt` where the stage starts from that state, and less where the state has
-already advanced from the stage start.
+`Δtᶠ` is the signed time from the rate state to the stage end. It accounts for the external
+forcing already present in the rate state. It can be negative when MIS stage times decrease.
 """
 struct LiquidRelaxationStage{FT, B}
     Δt :: FT
