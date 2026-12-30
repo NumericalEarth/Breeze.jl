@@ -3,10 +3,8 @@ module BreezeNumericalRadiationExt
 #####
 ##### ecCKD radiation for AtmosphereModel through NumericalRadiation.jl
 #####
-##### One kernel solves the longwave and shortwave fluxes of every column (plus an overlying atmosphere
-##### above the grid top) with NumericalRadiation's scalar ecCKD gas optics and streaming column
-##### solvers. The layer optics read the model's fields directly and the fluxes accumulate directly
-##### into the radiation model's `ZFaceField`s: the only per-column storage is the solvers' scratch.
+##### Layer optics read the model fields directly. Each work item solves one g point of
+##### one column, then a separate kernel sums the weighted fluxes on the grid faces.
 #####
 
 using Breeze
@@ -40,7 +38,7 @@ using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           add_cloud_scattering_layer, cloud_absorption_optical_depth,
                           streaming_longwave_fluxes!, ShortwaveColumnScratch, streaming_shortwave_fluxes!
 
-using Oceananigans.Architectures: architecture, on_architecture, array_type
+using Oceananigans.Architectures: GPU, architecture, on_architecture, array_type, device, convert_to_device
 using Oceananigans.Fields: ZFaceField, CenterField, AbstractField
 using Oceananigans.Grids: AbstractGrid, Center, Face, znode, znodes
 using Oceananigans.Operators: ℑzᵃᵃᶠ, Δzᶜᶜᶜ, ∂zᶜᶜᶠ
@@ -48,7 +46,7 @@ using Oceananigans.Utils: launch!, IterationInterval, prettysummary
 
 using Adapt: Adapt, adapt
 using GPUArraysCore: @allowscalar
-using KernelAbstractions: @kernel, @index
+using KernelAbstractions: @kernel, @index, @localmem, @private, @synchronize, StaticSize
 using DocStringExtensions: TYPEDEF
 
 include("overlying_atmosphere.jl")

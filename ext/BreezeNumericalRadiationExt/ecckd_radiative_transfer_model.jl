@@ -169,11 +169,9 @@ table) is carried by the gas optics model.
 - `overlying_atmosphere`: The atmosphere above the grid top (default: `OverlyingAtmosphereColumn(eltype(grid))`;
   `nothing` solves the grid's column only, with no atmosphere above it)
 - `column_batches`: Number of batches to split the radiation solve into, trading speed for memory
-  (default: `nothing`, one unbatched solve). The per-column state and scratch are then stored for
-  one batch only. Batches are whole j-rows of `cld(Ny, column_batches)` rows each, as for the
-  RRTMGP optics; when the rows do not divide `Ny`, the final batch overlaps the one before it. Each
-  batch is a separate kernel launch of a register-limited kernel, so on a GPU smaller batches cost
-  time: keep batches to several times the number of columns the GPU solves at once.
+  (default: `nothing`, one unbatched solve). The workspace holds one batch of layer state,
+  per-g-point scratch and temporary face fluxes. Batches contain `cld(Ny, column_batches)`
+  whole rows. The final batch overlaps the previous one when the rows do not divide `Ny`.
 """
 function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                                                  optics::EcCKDOptics,
