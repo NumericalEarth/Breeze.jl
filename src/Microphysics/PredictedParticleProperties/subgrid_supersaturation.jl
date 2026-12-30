@@ -111,6 +111,6 @@ end
 @inline function p3_liquid_psychrometric_correction(qᵛ⁺ˡ, q, T, constants)
     ℒˡ = vaporization_latent_heat(constants, T)
     cᵖᵐ = mixture_heat_capacity(q, constants)
-    ∂qᵛ⁺ˡ∂T = qᵛ⁺ˡ * saturation_vapor_pressure_log_slope(T, constants, PlanarLiquidSurface())
+    ∂qᵛ⁺ˡ∂T = qᵛ⁺ˡ * temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
     return 1 + ℒˡ * ∂qᵛ⁺ˡ∂T / cᵖᵐ
 end

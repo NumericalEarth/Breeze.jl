@@ -1,12 +1,6 @@
 include(joinpath(dirname(@__DIR__), "setup.jl"))
 
-#####
-##### Reactant raises the kernels of the closures to StableHLO, and a math function that the GPU compiler lowers to a
-##### library call it cannot raise (`hypot`, as `__nv_hypot`) fails the whole compilation. The math functions of the
-##### kernels are compiled here one by one, and the forward and the gradient of a column with
-##### `TKEBasedTurbulenceClosure` and with `SimplifiedHigherOrderClosure`.
-#####
-
+# Exercise kernel math under Reactant before compiling the full column and its gradient.
 using Breeze
 using Breeze.Utils: hypotenuse
 using Oceananigans

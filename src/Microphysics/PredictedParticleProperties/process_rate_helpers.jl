@@ -543,11 +543,11 @@ end
 # Named for the phase each caller drives, so call sites still read as ξˡ / ξⁱ.
 @inline liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T) =
     psychrometric_correction(ℒˡ, qᵛ⁺ˡ, p3_dry_air_heat_capacity(constants, typeof(T)),
-                             saturation_vapor_pressure_log_slope(T, constants, PlanarLiquidSurface()))
+                             temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface()))
 
 @inline ice_psychrometric_correction(constants, ℒⁱ, qᵛ⁺ⁱ, T) =
     psychrometric_correction(ℒⁱ, qᵛ⁺ⁱ, p3_dry_air_heat_capacity(constants, typeof(T)),
-                             saturation_vapor_pressure_log_slope(T, constants, PlanarIceSurface()))
+                             temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarIceSurface()))
 
 #####
 ##### Saturation vapor pressure at freezing

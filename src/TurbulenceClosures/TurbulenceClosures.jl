@@ -87,8 +87,8 @@ using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant, saturatio
                              equilibrated_surface, absolute_zero_latent_heat, specific_heat_difference,
                              vapor_equivalent_heat_capacity, vapor_equivalent_gas_constant, MoistureMassFractions
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, hypotenuse
-using Breeze.Thermodynamics: WarmPhaseEquilibrium, MixedPhaseEquilibrium, saturation_vapor_pressure_log_slope,
-                             saturation_vapor_pressure_liquid_fraction_log_slope, PlanarLiquidSurface, PlanarIceSurface,
+using Breeze.Thermodynamics: WarmPhaseEquilibrium, MixedPhaseEquilibrium, temperature_derivative_of_log_saturation_vapor_pressure,
+                             liquid_fraction_derivative_of_log_saturation_vapor_pressure, PlanarLiquidSurface, PlanarIceSurface,
                              liquid_latent_heat, ice_latent_heat, mixture_heat_capacity, exner_exponent, mixture_gas_constant
 using SpecialFunctions: erf
 

@@ -165,15 +165,11 @@ const end_of_stage_cloud_iterations = 64
     # The bracket [lower, upper], q★ at its ends, the residuals r = q - q₀ - w q★(q) there, and the residuals
     # that choose the regula falsi point (`rˡ`, `rᵘ` with the Illinois correction)
     invariants = placement_invariants(d)
+    equilibrium_at(q) = placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
     lower = q₀
-    # Where neither the distribution nor the stage start holds cloud, the placement at the stage start is that of `d`,
-    # whose correlation is Γ
-    cloud_free = (d.qᶜˡ == 0) & (q₀ <= 0)
-    q★ˡ = cloud_free ? liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ) :
-        placed_equilibrium_condensate(d, lower, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
+    q★ˡ = equilibrium_at(lower)
     upper = q₀ + w * q★ˡ
-    q★ᵘ = upper == lower ? q★ˡ :
-        placed_equilibrium_condensate(d, upper, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
+    q★ᵘ = equilibrium_at(upper)
     residualˡ = -w * q★ˡ
     residualᵘ = w * (q★ˡ - q★ᵘ)
     rˡ = residualˡ
@@ -193,7 +189,7 @@ const end_of_stage_cloud_iterations = 64
         spread = (positive_lower > 0) & (upper > 4 * positive_lower)
         midpoint = ifelse(spread, sqrt(max(0, positive_lower * upper)), (lower + upper) / 2)
         q = ifelse(halved & !spread, falsi, midpoint)
-        q★ = placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
+        q★ = equilibrium_at(q)
         r = q - q₀ - w * q★
         below = r < 0
         # Illinois: the end that is kept a second time in a row has its residual halved

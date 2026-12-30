@@ -26,8 +26,8 @@ test_tol(FT::Type{Float32}) = sqrt(solver_tol(FT))
 
 test_thermodynamics = (:StaticEnergy, :LiquidIcePotentialTemperature)
 
-using Breeze.Thermodynamics: saturation_vapor_pressure, saturation_vapor_pressure_log_slope,
-                             saturation_vapor_pressure_liquid_fraction_log_slope, PlanarLiquidSurface, PlanarIceSurface
+using Breeze.Thermodynamics: saturation_vapor_pressure, temperature_derivative_of_log_saturation_vapor_pressure,
+                             liquid_fraction_derivative_of_log_saturation_vapor_pressure, PlanarLiquidSurface, PlanarIceSurface
 
 # The saturation vapor pressure may be the Clausius-Clapeyron formula, Tetens' formula or the Flatau polynomial: the
 # adjustment must converge to the saturation of the formulation of its constants, and the slope the microphysics
@@ -68,7 +68,7 @@ end
         ln_pᵛ⁺(T) = log(Float64(saturation_vapor_pressure(FT(T), constants, surface)))
         ΔT = FT === Float32 ? 0.5 : 1e-3
         centered = (ln_pᵛ⁺(T + ΔT) - ln_pᵛ⁺(T - ΔT)) / 2ΔT
-        slope = @inferred saturation_vapor_pressure_log_slope(FT(T), constants, surface)
+        slope = @inferred temperature_derivative_of_log_saturation_vapor_pressure(FT(T), constants, surface)
         @test slope isa FT
         @test slope ≈ centered rtol=rtol
     end
@@ -77,7 +77,7 @@ end
         ln_pᵛ⁺(λ) = log(Float64(saturation_vapor_pressure(FT(T), constants, PlanarMixedPhaseSurface(FT(λ)))))
         Δλ = FT === Float32 ? 0.05 : 1e-5
         centered = (ln_pᵛ⁺(0.3 + Δλ) - ln_pᵛ⁺(0.3 - Δλ)) / 2Δλ
-        @test saturation_vapor_pressure_liquid_fraction_log_slope(FT(T), constants, PlanarMixedPhaseSurface(FT(0.3))) ≈ centered rtol=10rtol
+        @test liquid_fraction_derivative_of_log_saturation_vapor_pressure(FT(T), constants, PlanarMixedPhaseSurface(FT(0.3))) ≈ centered rtol=10rtol
     end
 end
 
@@ -424,13 +424,13 @@ end
 end
 
 using Breeze.Thermodynamics: FlatauPolynomial, PlanarLiquidSurface, PlanarIceSurface, PlanarMixedPhaseSurface,
-                             saturation_vapor_pressure, saturation_vapor_pressure_log_slope
+                             saturation_vapor_pressure, temperature_derivative_of_log_saturation_vapor_pressure
 @testset "Flatau log slope below the polynomial range" for FT in (Float32, Float64)
     constants = ThermodynamicConstants(FT; saturation_vapor_pressure=FlatauPolynomial(FT))
     for surface in (PlanarLiquidSurface(), PlanarIceSurface(), PlanarMixedPhaseSurface(FT(0.3))), T in FT.((150, 180, 192))
         δ = FT === Float32 ? FT(0.25) : FT(0.001)
         logp(t) = log(Float64(saturation_vapor_pressure(t, constants, surface)))
-        slope = @inferred saturation_vapor_pressure_log_slope(T, constants, surface)
+        slope = @inferred temperature_derivative_of_log_saturation_vapor_pressure(T, constants, surface)
         @test slope isa FT
         @test slope > 0
         @test slope ≈ (logp(T+δ) - logp(T-δ)) / (2δ) rtol=(FT === Float32 ? 2e-4 : 1e-7)

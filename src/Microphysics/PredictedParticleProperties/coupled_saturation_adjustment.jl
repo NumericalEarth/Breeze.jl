@@ -150,7 +150,7 @@ end
 @inline function external_vapor_excess_forcing(qᵛ⁺, surface, T, P, temperature_tendency,
                                                pressure_tendency, constants)
     # ∂qᵛ⁺/∂T at fixed pressure and composition, with the model's saturation vapor pressure over `surface`
-    dqᵛ⁺_dT = qᵛ⁺ * saturation_vapor_pressure_log_slope(T, constants, surface)
+    dqᵛ⁺_dT = qᵛ⁺ * temperature_derivative_of_log_saturation_vapor_pressure(T, constants, surface)
     return qᵛ⁺ * pressure_tendency / P - dqᵛ⁺_dT * temperature_tendency
 end
 
@@ -267,8 +267,8 @@ end
     ℒⁱ = sublimation_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
 
-    dqᵛ⁺ˡ_dT = qᵛ⁺ˡ * saturation_vapor_pressure_log_slope(T, constants, PlanarLiquidSurface())
-    dqᵛ⁺ⁱ_dT = qᵛ⁺ⁱ * saturation_vapor_pressure_log_slope(T, constants, PlanarIceSurface())
+    dqᵛ⁺ˡ_dT = qᵛ⁺ˡ * temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    dqᵛ⁺ⁱ_dT = qᵛ⁺ⁱ * temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
     # Psychrometric correction factors over liquid (ξˡ) and ice (ξⁱ) surfaces.
     ξˡ = 1 + ℒˡ * dqᵛ⁺ˡ_dT / cᵖᵈ
     ξⁱ = 1 + ℒⁱ * dqᵛ⁺ⁱ_dT / cᵖᵈ
@@ -455,15 +455,11 @@ end
 
     # The saturated part, over s
     s⁺ = d.positive_excess
-    # The droplets' relaxation at s is εᶜˡ (χ / f⁺)^(2/3) (χ s / s⁺)^(1/3): the liquid χ q̄ᶜˡ is placed over the saturated
-    # fraction f⁺ in proportion to s. Its coefficient εᶜˡ χ / (f⁺^(2/3) s⁺^(1/3)) is one ratio, with each power taken
-    # before the division: in a strongly subsaturated cell f⁺ and s⁺ are subnormal, and χ / s⁺ alone overflows,
-    # so that a cell without cloud liquid (εᶜˡ = 0) multiplied zero by infinity. A rate that overflows still has its
-    # limit in `local_ice_growth`.
-    one_third = convert(FT, 1//3)
-    droplet_relaxation = safe_ratio(εᶜˡ * max(0, d.χ),
-                                    positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, one_third),
-                                    zero(FT))
+    # Form the ratio last so subnormal f⁺ and s⁺ cannot produce 0 × Inf in a cloud-free cell.
+    numerator = εᶜˡ * max(0, d.χ)
+    denominator = positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, convert(FT, 1//3))
+    droplet_relaxation = safe_ratio(numerator, denominator, zero(FT))
+
     λⁱ = d.ξⁱˡ * d.λ / d.ξˡ
     saturated, = positive_part_quadrature(d) do s, i
         @inbounds βⁱᵢ = d.βⁱ[i]
@@ -471,7 +467,7 @@ end
         ε = uniform_relaxation + εⁱ⁺ * c + droplet_relaxation * cbrt(max(0, s))
         δ = (1 - d.λ) * s
         δⁱ = bᵢ + (βⁱᵢ - λⁱ) * s
-        (local_ice_growth(εⁱ⁺, c, ξⁱ, ε, τ, external_driver, δ, δⁱ - δ),)
+        return local_ice_growth(εⁱ⁺, c, ξⁱ, ε, τ, external_driver, δ, δⁱ - δ) |> tuple
     end
 
     # The subsaturated part, at its moments
