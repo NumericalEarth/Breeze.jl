@@ -6,7 +6,7 @@ using Oceananigans.Operators: Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ, Azᶜᶜᶠ, �
 using Breeze.TerrainFollowingDiscretization: build_terrain_metrics
 const CE = Breeze.CompressibleEquations
 scalar(i,j,k,g,p) = p[i,j,k]
-function work(case, map, g=make_test_grid(case, map); tolerance=1e-13)
+function work(case, map, g=make_test_grid(case, map); tolerance=1e-13, project! = CE.project_ground!)
     rng = Xoshiro(1027)
     nx, ny, nz = size(g)
     cells = CartesianIndices((nx,ny,nz))
@@ -34,7 +34,7 @@ function work(case, map, g=make_test_grid(case, map); tolerance=1e-13)
         k==1 && (w[i]=slope)
         relative[i] = w[i]-slope
     end
-    CE.project_ground!(g,d,Gu,Gv,CE.wall_tendency,Gw)
+    project!(g,d,Gu,Gv,CE.wall_tendency,Gw)
     W = P = scale = 0.
     for i in cells
         a,b,k = Tuple(i)

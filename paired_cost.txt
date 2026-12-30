@@ -1,0 +1,10 @@
+64 × 32   ground share 2.60%
+original  paired median vs default +39.79%, vs original +0.00%, vs default trials 1–4 +39.30% and 6–10 +40.19%
+direct    paired median vs default +39.75%, vs original +0.11%, vs default trials 1–4 +40.29% and 6–10 +39.84%
+cached    paired median vs default +10.66%, vs original -21.01%, vs default trials 1–4 +9.45% and 6–10 +11.66%
+both      paired median vs default +9.88%, vs original -21.95%, vs default trials 1–4 +9.91% and 6–10 +9.93%
+128 × 64   ground share 1.07%
+original  paired median vs default +26.83%, vs original +0.00%, vs default trials 1–4 +28.02% and 6–10 +26.74%
+direct    paired median vs default +26.45%, vs original -0.56%, vs default trials 1–4 +26.68% and 6–10 +26.55%
+cached    paired median vs default -1.15%, vs original -21.88%, vs default trials 1–4 -0.20% and 6–10 -1.19%
+both      paired median vs default -3.70%, vs original -24.31%, vs default trials 1–4 -3.20% and 6–10 -3.81%

@@ -1,0 +1,4 @@
+n=64 full 8192 entries, factored 160 entries, max absolute difference 8.899e-16, max coefficient 0.044792
+n=128 full 32768 entries, factored 320 entries, max absolute difference 1.84e-15, max coefficient 0.047587
+Test Summary:                          | Pass  Total  Time
+Separable LinearDecay interior weights |    2      2  6.4s

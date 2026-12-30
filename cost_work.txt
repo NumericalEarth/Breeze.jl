@@ -1,0 +1,10 @@
+64-original LinearDecay    normalised defect 2.6260e-17, surface terms 9
+64-direct  LinearDecay    normalised defect 2.6260e-17, surface terms 9
+64-cached  LinearDecay    normalised defect 2.6260e-17, surface terms 9
+64-both    LinearDecay    normalised defect 2.6260e-17, surface terms 9
+128-original LinearDecay    normalised defect 2.3743e-17, surface terms 10
+128-direct LinearDecay    normalised defect 2.3743e-17, surface terms 10
+128-cached LinearDecay    normalised defect 2.3743e-17, surface terms 10
+128-both   LinearDecay    normalised defect 2.3743e-17, surface terms 10
+Test Summary:                                              | Pass  Total  Time
+Work identity with cached geometry and direct ground solve |    8      8  5.8s

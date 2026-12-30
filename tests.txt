@@ -1,20 +1,23 @@
-Breeze 16e010706a1f2d14d11df9fd939606bb00a758b5
+Breeze d2b21b767ad94496e3ed9f645ca662e646df885f
 Julia 1.13.2, Oceananigans 0.120.1, CPU
 
 Package tests
 Test (Worker)                            time (s)   GC (s)   GC %     Alloc (MB)   RSS (MB)
-terrain_following_metrics          (4) │   105.38 │   3.03 │  2.9 │   11344.14 │  1500.00 │
-terrain_following_latlon           (3) │   145.84 │   4.39 │  3.0 │   14954.70 │  2014.03 │
-terrain_following_split_explicit   (2) │   387.78 │  10.34 │  2.7 │   37800.99 │  2469.06 │
-quality_assurance                  (1) │   390.71 │   5.38 │  1.4 │   14058.28 │  1801.03 │
+terrain_following_metrics          (4) │   198.28 │   6.60 │  3.3 │   11370.65 │  1559.61 │
+terrain_following_latlon           (2) │   258.03 │   9.68 │  3.8 │   14959.91 │  2306.22 │
+quality_assurance                  (1) │   281.29 │   8.74 │  3.1 │   12394.34 │  1859.11 │
+terrain_following_split_explicit   (3) │   463.15 │  14.20 │  3.1 │   37806.06 │  2684.97 │
 Test Summary: |  Pass  Total     Time
-  Overall     | 15855  15855  6m35.1s
+  Overall     | 15858  15858  7m51.8s
 
 Standalone simulations and checks
 
+The original simulations ran at 16e010706a1f2d14d11df9fd939606bb00a758b5.
+The nonlinear profiles below were rerun after the rename with identical CSV output.
+
 profiles.jl
 Test Summary:                          | Pass  Total   Time
-Nonlinear profiles on diagonal terrain |  228    228  20.1s
+Nonlinear profiles on diagonal terrain |  228    228  46.3s
 
 comparison.txt
 Test Summary:      | Pass  Total  Time

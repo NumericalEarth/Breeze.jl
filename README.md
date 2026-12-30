@@ -77,6 +77,58 @@ The package regressions can be run separately from `breeze-src`.
 CUDA_VISIBLE_DEVICES=-1 julia --project=. -e 'using Pkg; Pkg.test("Breeze"; test_args=`quality_assurance terrain_following_metrics terrain_following_split_explicit terrain_following_latlon`)'
 ```
 
+## What does the ground constraint cost?
+
+These follow-up measurements use the same dry, periodic x–z ridge, centered advection and four nominal MIS substeps as the timing experiment above. Forward weighting is 0.5 and divergence damping is off. Julia runs on CPU with Float64 and `-O1`. The time step is 0.2 s on the 64 × 32 grid and 0.1 s on the 128 × 64 grid.
+
+The [ground projection timing](projection_timing.csv) measures elapsed time inside the 38 ground projections per outer step. It uses nine rotating blocks of 18 steps per method after six warm-up steps. This first measurement ran concurrently with other tests. Its `bypass` case omits the entire ground projection solely to measure cost. That case violates the pressure-work identity and is unsuitable for simulations.
+
+The [second timing study](cost_study.csv) measures four ways to apply the same adjoint pair and the default control. It starts the timed blocks after the package tests exit. Each configuration receives six warm-up steps followed by ten 12-step blocks with rotating execution order. Each measurement is the block time divided by the number of outer steps, including any ground projections. Construction, setting the initial conditions, computing the coefficient cache, factorization and compilation are outside the timed blocks.
+
+| Method | Interior relative mass flux | Ground equation |
+|---|---|---|
+| `default` | Breeze slope-outside control | Breeze default condition |
+| `original` | Evaluate the coefficients from the grid | PR surface iteration |
+| `direct` | Evaluate the coefficients from the grid | Reuse a cyclic tridiagonal factorization |
+| `cached` | Reuse the four interior coefficients | PR surface iteration |
+| `both` | Reuse the four interior coefficients | Reuse the factorization |
+
+On this stationary x–z grid an interior vertical face gathers four horizontal momenta from the two neighboring horizontal faces on two levels. The cache evaluates each coefficient once by applying the original operator to a unit row. It uses four Float64 values per cell and leaves the one-sided end stencils unchanged. The direct variant evaluates the same bottom equation, using the fact that each bottom column couples only to its immediate neighbors. It factors the leading tridiagonal block once and solves the last row with a scalar Schur complement. On a 3D grid the ground equation couples neighbors along both horizontal axes.
+
+[Field checks](cost_study.txt) compare the infinity norm of each difference with the infinity norm of the PR field after 126 steps. The four values describe horizontal momentum, vertical momentum, pressure and dry density in that order. [Independent random-field tests](cost_work.txt) evaluate pressure-work cancellation including the ground half-cell. The iteration counts printed there describe the iterative solver configuration. The direct variants bypass those iterations by solving the same system.
+
+These two optimizations are diagnostic prototypes in the experiment scripts only. Each script specializes Breeze methods inside its Julia process and assumes one active, serial, periodic x–z grid. Run each command in a fresh process. The results do not establish performance on GPUs, 3D grids or distributed domains.
+
+```sh
+julia --project=breeze-src -O1 projection_timing.jl
+julia --project=breeze-src -O1 cost_study.jl
+julia --project=breeze-src -O1 cost_work.jl
+julia paired_cost.jl
+julia --project=breeze-src -O1 compact_weights.jl
+```
+
+### Timing results
+
+The CPU runtimes shifted together during trial five on the larger grid. To keep each comparison close in time, [the summary](paired_cost.txt) takes the median of ten **within-trial ratios**. The standalone simulation log in `cost_study.txt` prints ratios of separate time medians. Those are unreliable across the speed shift, especially for the larger grid. Use the paired summary for timing comparisons.
+
+| Grid | PR vs default | Direct vs default | Cache vs default | Both vs default | Cache vs PR | Ground share of PR step |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 × 32 | +39.79% | +39.75% | +10.66% | +9.88% | −21.01% | 2.60% |
+| 128 × 64 | +26.83% | +26.45% | −1.15% | −3.70% | −21.88% | 1.07% |
+
+On 128 × 64 the cached version was within 1.2% of the default in both the first four and final five trials by paired medians. Treat that as approximate parity on this case. The more robust result is that reusing the weights saved time in all 20 paired comparisons with the original adjoint implementation.
+
+### A smaller cache for the linear decay map
+
+On the benchmark grid $z_i(r)=h_i+J_i r$ with $J_i=1-h_i/H$, so the vertical stretch in a column is constant. For uniform reference levels the derivative weights are both one half in the interior. Each of the four coefficients for a given interface factors into a horizontal term for either incident edge and a vertical term for either neighboring level.
+
+$$
+C_{i,e,k}=\underbrace{\frac{h_R-h_L}{2\Delta x}\frac{J_L+J_R}{2J_i}}_{\text{horizontal}}\,
+\underbrace{\frac{1-r_k/H}{2}}_{\text{vertical}}.
+$$
+
+The two horizontal vectors and one vertical vector store $2N_x+N_z$ numbers in place of $4N_xN_z$. [Coefficient checks](compact_weights.txt) compare this expression with the full coefficients obtained from the operator. The largest absolute discrepancy was 1.84 × 10⁻¹⁵. This check covers interior rows with a uniform reference mesh and linear decay. The measured cache timings use the full table. No speed is inferred for this more compact representation or for two-level decay.
+
 ![Peak changes at larger steps, across substep counts and over varying heights](recheck/sensitivity.png)
 
 ![Flat controls](recheck/flat.png)

@@ -1,0 +1,14 @@
+Warmed 64 × 32. Surface terms 9
+ 64 default     7.884 ms wall 0.0000 ms vs default  +0.0%   max norm relative differences 0.00607 0.0251 0.000134 0.000103
+ 64 original   10.993 ms wall 0.2860 ms vs default +39.4%   max norm relative differences 0 0 0 0
+ 64 direct     11.016 ms wall 0.3140 ms vs default +39.7%   max norm relative differences 2.57e-14 1.41e-13 1.2e-15 1.95e-15
+ 64 cached      8.694 ms wall 0.2846 ms vs default +10.3%   max norm relative differences 2.45e-14 1.8e-13 1.65e-15 3.32e-15
+ 64 both        8.622 ms wall 0.3890 ms vs default  +9.4%   max norm relative differences 2.83e-14 2e-13 1.8e-15 3.32e-15
+Warmed 128 × 64. Surface terms 10
+128 default    29.399 ms wall 0.0000 ms vs default  +0.0%   max norm relative differences 0.0103 0.0161 0.000115 8.67e-05
+128 original   30.692 ms wall 0.4703 ms vs default  +4.4%   max norm relative differences 0 0 0 0
+128 direct     30.277 ms wall 0.2633 ms vs default  +3.0%   max norm relative differences 2.84e-14 1.61e-13 1.33e-15 2.8e-15
+128 cached     23.528 ms wall 0.4770 ms vs default -20.0%   max norm relative differences 3.3e-14 2.04e-13 1.92e-15 3.09e-15
+128 both       23.400 ms wall 0.2438 ms vs default -20.4%   max norm relative differences 3.05e-14 1.73e-13 1.92e-15 3.09e-15
+Test Summary:                                                  | Pass  Total     Time
+Fixed geometry and direct wall solve on the periodic x-z ridge |   18     18  5m40.5s
