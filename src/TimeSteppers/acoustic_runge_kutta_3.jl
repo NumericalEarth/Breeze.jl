@@ -289,6 +289,9 @@ function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = Round
     # when the timestepper has no implicit solver.
     @noinline acoustic_stage_implicit_solves!(model, β * Δt)
 
+    # The scalars of the cells at open walls follow the dry mass the walls' relaxation has added.
+    @apply_regionally rescale_boundary_scalars!(model)
+
     return nothing
 end
 
