@@ -478,8 +478,11 @@ end
 # The times of a stage have the type of its step size: under Reactant a product with a device
 # number evaluated outside a trace is a plain number.
 function stage_with_times(i, Δt::T, fast_Δt, slow_Δt, elapsed, rule) where T
-    return MultirateStage(i, Δt, convert(T, fast_Δt), convert(T, slow_Δt), convert(T, elapsed), rule)
+    return MultirateStage(i, stage_time(T, Δt), stage_time(T, fast_Δt), stage_time(T, slow_Δt), stage_time(T, elapsed), rule)
 end
+
+# ReactantState makes each time a number of its own (see `BreezeReactantExt`).
+@inline stage_time(::Type{T}, t) where T = convert(T, t)
 
 # Recombined tendencies use the forward-Euler budget at the rate state. With C = 0
 # the full step is a fallback without a positivity guarantee.

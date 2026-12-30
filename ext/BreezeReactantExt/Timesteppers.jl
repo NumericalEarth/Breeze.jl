@@ -195,6 +195,11 @@ function TimeSteppers.stage_ref_value(::ReactantState, ::TwoRegisterStorage, ::R
                           device_number(stage.slow_Δt), device_number(stage.elapsed), rule)
 end
 
+# Each time of a stage is a number of its own. A traced loop matches the numbers of its state before
+# and after its body by their place in the model, so two times of the stage may not be one number
+# (the fast and slow intervals of a two-register stage are equal), nor one of them the `Δt` argument.
+@inline TimeSteppers.stage_time(::Type{T}, t) where T <: RNumber = convert(T, t + zero(t))
+
 # The stage of a traced index: every coefficient is selected by the index (see `multirate_stage`).
 function TimeSteppers.multirate_stage(tableau, weights::AbstractVector, i::TracedRNumber, Δt)
     s = number_of_stages(tableau)
@@ -203,7 +208,7 @@ function TimeSteppers.multirate_stage(tableau, weights::AbstractVector, i::Trace
     cᵢ₋₁ = select_stage_value(i, ntuple(k -> k == 1 ? zero(eltype(c)) : c[k - 1], s))
     elapsed = (1 - ψ) * cᵢ₋₁ * Δt
     duration = TimeSteppers.stage_fraction_at(tableau, i) * Δt
-    return stage_with_times(i, Δt, duration, duration, elapsed, (; current_weight = ψ))
+    return stage_with_times(i + zero(i), Δt, duration, duration, elapsed, (; current_weight = ψ))
 end
 
 @inline select_stage_value(stage, values::Tuple{Any}, k::Int = 1) = values[1]
