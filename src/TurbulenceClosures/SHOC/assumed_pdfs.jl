@@ -79,27 +79,41 @@ end
     return x₁, x₂, x′²₁, x′²₂, zero_safe_sqrt(x′²₁), zero_safe_sqrt(x′²₂)
 end
 
-@inline function component_condensate(qᵗ, qᵛ⁺, β, cᵖᵐℒ⁻¹, ∂Tˡ∂θ, θˡⁱ′², qᵗ′², σθ, σq, r)
-    FT = typeof(qᵗ)
-    sqrt2 = sqrt(convert(FT, 2))
-
+# The mean s and the width σₛ of the potential liquid of a component
+@inline function potential_liquid_moments(qᵗ, qᵛ⁺, β, cᵖᵐℒ⁻¹, ∂Tˡ∂θ, θˡⁱ′², qᵗ′², σθ, σq, r)
     s = qᵗ - qᵛ⁺ * ((1 + β * qᵗ) / (1 + β * qᵛ⁺))
     denominator = 1 + β * qᵛ⁺
     c_θ = ((1 + β * qᵗ) / (denominator * denominator)) * cᵖᵐℒ⁻¹ * β * qᵛ⁺ * ∂Tˡ∂θ
     c_q = 1 / (1 + β * qᵛ⁺)
     σₛ = zero_safe_sqrt((c_θ * c_θ) * θˡⁱ′² + (c_q * c_q) * qᵗ′² - 2 * c_θ * σθ * c_q * σq * r)
+    return s, σₛ
+end
 
-    resolved = σₛ > sqrt(floatmin(FT)) * 100
+@inline resolved_width(σₛ) = σₛ > sqrt(floatmin(typeof(σₛ))) * 100
+
+@inline function component_condensate(qᵗ, s, σₛ)
+    FT = typeof(qᵗ)
+    sqrt2 = sqrt(convert(FT, 2))
+    resolved = resolved_width(σₛ)
     σₛ₊ = ifelse(resolved, σₛ, one(FT))
 
     # The potential liquid of a parcel is at most its water, s = qᵗ - qᵛ⁺ ≤ qᵗ (qᵛ⁺ ≥ 0): the condensate of the component
     # is the mean of s clamped to [0, qᵗ], and its saturated fraction the probability of 0 < s < qᵗ. Both vanish with
     # the water (a dry component has no saturated part however wide its temperature spread), and the cap is below
-    # round-off wherever qᵗ is many widths above s (2026-12-18, the dry-CBL aᶜ of §24)
+    # round-off wherever qᵗ is many widths above s
     q₊ = max(qᵗ, zero(FT))
-    wide_fraction = convert(FT, 0.5) * (erf(s / (sqrt2 * σₛ₊)) - erf((s - q₊) / (sqrt2 * σₛ₊)))
-    wide_condensate = ifelse(wide_fraction != 0, capped_gaussian_excess(s, σₛ₊, q₊), zero(FT))
+    ŝ = s / σₛ₊
+    ŝ₊ = (s - q₊) / σₛ₊
+    erfˢ = erf(ŝ / sqrt2)
+    erf₊ = erf(ŝ₊ / sqrt2)
+    wide_fraction = (erfˢ - erf₊) / 2
+    wide_condensate = ifelse(wide_fraction != 0, capped_gaussian_excess(s, σₛ₊, q₊, ŝ, ŝ₊, erfˢ, erf₊), zero(FT))
+    return condensate_and_fraction(resolved, wide_condensate, wide_fraction, s, q₊)
+end
 
+# The condensate and the saturated fraction of a component, those of a point where its width is not resolved
+@inline function condensate_and_fraction(resolved, wide_condensate, wide_fraction, s, q₊)
+    FT = typeof(s)
     narrow_fraction = ifelse((s > 0) & (s < q₊), one(FT), zero(FT))
     narrow_condensate = clamp(s, zero(FT), q₊)
 
@@ -110,18 +124,16 @@ end
     aᶜ = ifelse(empty, zero(FT), aᶜ)
     qᶜ = ifelse(empty, zero(FT), qᶜ)
 
-    return s, σₛ, qᶜ, aᶜ
+    return qᶜ, aᶜ
 end
 
-# The mean of a Gaussian (mean s, width σ) clamped to [0, q]: E[s⁺] - E[(s - q)⁺]
-@inline function capped_gaussian_excess(s, σ, q)
+# The mean of a Gaussian (mean s, width σ) clamped to [0, q], E[s⁺] - E[(s - q)⁺], with ŝ = s / σ, ŝ₊ = (s - q) / σ and the error
+# functions of ŝ / √2 and ŝ₊ / √2
+@inline function capped_gaussian_excess(s, σ, q, ŝ, ŝ₊, erfˢ, erf₊)
     FT = typeof(s)
-    sqrt2 = sqrt(convert(FT, 2))
     sqrt2pi = sqrt(2 * convert(FT, 3.14159265358979323))
-    ŝ = s / σ
-    ŝq = (s - q) / σ
-    E₀ = s * (convert(FT, 0.5) * (1 + erf(ŝ / sqrt2))) + (σ / sqrt2pi) * exp(convert(FT, -0.5) * (ŝ * ŝ))
-    Eq = (s - q) * (convert(FT, 0.5) * (1 + erf(ŝq / sqrt2))) + (σ / sqrt2pi) * exp(convert(FT, -0.5) * (ŝq * ŝq))
+    E₀ = s * ((1 + erfˢ) / 2) + (σ / sqrt2pi) * exp(-ŝ * ŝ / 2)
+    Eq = (s - q) * ((1 + erf₊) / 2) + (σ / sqrt2pi) * exp(-ŝ₊ * ŝ₊ / 2)
     return max(E₀ - Eq, zero(FT))
 end
 
@@ -185,8 +197,8 @@ end
     return (; a, ŵ₁, ŵ₂, σw, w′θˡⁱ′, w′qᵗ′, potential_temperature, total_water, r)
 end
 
-# The potential liquid s of each component, its width σₛ, and the condensate and saturated fraction they give
-@inline function component_potential_liquid(thermodynamics, p, c)
+# The potential liquid s of each component of the PDF, its width σₛ, and the condensate and saturated fraction they give
+@inline function component_potential_liquid(::ComponentDoubleGaussianPDF, thermodynamics, p, c)
     r = c.r
     θˡⁱ₁, θˡⁱ₂, θˡⁱ′²₁, θˡⁱ′²₂, σθ₁, σθ₂ = c.potential_temperature
     qᵗ₁, qᵗ₂, qᵗ′²₁, qᵗ′²₂, σq₁, σq₂ = c.total_water
@@ -194,11 +206,10 @@ end
     Tˡ₁ = liquid_water_temperature(thermodynamics, θˡⁱ₁, qᵗ₁, p)
     Tˡ₂ = liquid_water_temperature(thermodynamics, θˡⁱ₂, qᵗ₂, p)
 
-    qᵛ⁺₁, β₁, cᵖᵐℒ⁻¹₁, ∂Tˡ∂θ₁ = component_saturation(thermodynamics, Tˡ₁, qᵗ₁, p)
-    qᵛ⁺₂, β₂, cᵖᵐℒ⁻¹₂, ∂Tˡ∂θ₂ = component_saturation(thermodynamics, Tˡ₂, qᵗ₂, p)
-
-    s₁, σₛ₁, qᶜ₁, aᶜ₁ = component_condensate(qᵗ₁, qᵛ⁺₁, β₁, cᵖᵐℒ⁻¹₁, ∂Tˡ∂θ₁, θˡⁱ′²₁, qᵗ′²₁, σθ₁, σq₁, r)
-    s₂, σₛ₂, qᶜ₂, aᶜ₂ = component_condensate(qᵗ₂, qᵛ⁺₂, β₂, cᵖᵐℒ⁻¹₂, ∂Tˡ∂θ₂, θˡⁱ′²₂, qᵗ′²₂, σθ₂, σq₂, r)
+    s₁, σₛ₁ = potential_liquid_moments(qᵗ₁, component_saturation(thermodynamics, Tˡ₁, qᵗ₁, p)..., θˡⁱ′²₁, qᵗ′²₁, σθ₁, σq₁, r)
+    qᶜ₁, aᶜ₁ = component_condensate(qᵗ₁, s₁, σₛ₁)
+    s₂, σₛ₂ = potential_liquid_moments(qᵗ₂, component_saturation(thermodynamics, Tˡ₂, qᵗ₂, p)..., θˡⁱ′²₂, qᵗ′²₂, σθ₂, σq₂, r)
+    qᶜ₂, aᶜ₂ = component_condensate(qᵗ₂, s₂, σₛ₂)
 
     return (; s₁, s₂, σₛ₁, σₛ₂, qᶜ₁, qᶜ₂, aᶜ₁, aᶜ₂, qᵗ₁, qᵗ₂)
 end
@@ -244,7 +255,7 @@ end
 @inline function assumed_pdf_and_components(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
                                             moments_below, moments_above)
     c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
-    e = component_potential_liquid(thermodynamics, p, c)
+    e = component_potential_liquid(pdf, thermodynamics, p, c)
     statistics = mixture_statistics(thermodynamics, p, θˡⁱ, w, qᵗ, c, e)
     return statistics, e, component_vapor_excess(thermodynamics, p, c)
 end
@@ -253,7 +264,7 @@ end
 @inline function assumed_pdf_potential_liquid(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
                                               moments_below, moments_above)
     c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
-    e = component_potential_liquid(thermodynamics, p, c)
+    e = component_potential_liquid(pdf, thermodynamics, p, c)
     qˡ₁ = bounded_condensate(e.qᶜ₁, e.qᵗ₁)
     qˡ₂ = bounded_condensate(e.qᶜ₂, e.qᵗ₂)
     aᶜ, qˡ, _ = mixture_cloud(c.a, e.aᶜ₁, e.aᶜ₂, qˡ₁, qˡ₂, e.s₁, e.s₂, e.σₛ₁, e.σₛ₂)
