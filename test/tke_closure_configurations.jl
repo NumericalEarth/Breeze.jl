@@ -412,10 +412,12 @@ end
         state = Breeze.TurbulenceClosures.applied_flux_state(model)
         μ = model.microphysical_fields
         water = Breeze.TurbulenceClosures.distributed_water(state, grid)
-        outside = water.thermodynamics.held_condensate[1, 1, 2]
-        @test μ.qʳ[1, 1, 2] > 0
-        @test outside.liquid ≈ μ.qʳ[1, 1, 2]
-        @test outside.ice == 0
-        @test Breeze.TurbulenceClosures.distributed_condensateᶜᶜᶜ(1, 1, 2, grid, state) ≈ μ.qᶜˡ[1, 1, 2]
+        @allowscalar begin
+            outside = water.thermodynamics.held_condensate[1, 1, 2]
+            @test μ.qʳ[1, 1, 2] > 0
+            @test outside.liquid ≈ μ.qʳ[1, 1, 2]
+            @test outside.ice == 0
+            @test Breeze.TurbulenceClosures.distributed_condensateᶜᶜᶜ(1, 1, 2, grid, state) ≈ μ.qᶜˡ[1, 1, 2]
+        end
     end
 end
