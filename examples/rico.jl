@@ -12,8 +12,6 @@
 # together results from multiple large eddy simulation codes to establish benchmark
 # statistics for precipitating shallow cumulus.
 #
-# Initial and boundary conditions for this case are provided by the wonderfully useful
-# package [AtmosphericProfilesLibrary.jl](https://github.com/CliMA/AtmosphericProfilesLibrary.jl).
 # For precipitation we use the 1-moment scheme from
 # [CloudMicrophysics.jl](https://github.com/CliMA/CloudMicrophysics.jl), which provides
 # prognostic rain mass with autoconversion and accretion processes.
@@ -22,7 +20,6 @@ using Breeze
 using Oceananigans: Oceananigans
 using Oceananigans.Units
 
-using AtmosphericProfilesLibrary
 using CairoMakie
 using CloudMicrophysics
 using Printf
@@ -110,10 +107,10 @@ sponge = Relaxation(rate=sponge_rate, mask=sponge_mask)
 # The subsidence velocity profile increases linearly to ``-0.005`` m/s at 2260 m and
 # remains constant above [vanZanten2011](@cite),
 
-FT = eltype(grid)
-wˢ_profile = AtmosphericProfilesLibrary.Rico_subsidence(FT)
+wˢ_profile(z) = z ≤ 2260 ? -0.005 * z / 2260 : -0.005
+
 wˢ = Field{Nothing, Nothing, Face}(grid)
-set!(wˢ, z -> wˢ_profile(z))
+set!(wˢ, wˢ_profile)
 subsidence = SubsidenceForcing(wˢ)
 
 # This is what it looks like:
@@ -127,9 +124,9 @@ lines(wˢ; axis = (xlabel = "wˢ (m/s)",))
 
 coriolis = FPlane(f=4.5e-5)
 
-uᵍ = AtmosphericProfilesLibrary.Rico_geostrophic_ug(FT)
-vᵍ = AtmosphericProfilesLibrary.Rico_geostrophic_vg(FT)
-geostrophic = geostrophic_forcings(z -> uᵍ(z), z -> vᵍ(z))
+uᵍ(z) = -9.9 + 2e-3 * z
+vᵍ(z) = -3.8
+geostrophic = geostrophic_forcings(uᵍ, vᵍ)
 
 # ## Moisture tendency
 #
@@ -137,10 +134,12 @@ geostrophic = geostrophic_forcings(z -> uᵍ(z), z -> vᵍ(z))
 # by the large-scale circulation [vanZanten2011](@cite). We supply this tendency
 # in specific form; Breeze multiplies by ``ρ`` automatically at kernel time when
 # the forcing is keyed under the specific variable name `qᵉ`.
+# The tendency is given in g/kg per day, which we convert to kg/kg per second.
+
+dqdt_profile(z) = 1e-3 / day * (z ≤ 2980 ? -1 + 1.3456 * z / 2980 : 0.3456)
 
 ∂t_qᵉ_large_scale = Field{Nothing, Nothing, Center}(grid)
-dqdt_profile = AtmosphericProfilesLibrary.Rico_dqtdt(FT)
-set!(∂t_qᵉ_large_scale, z -> dqdt_profile(z))
+set!(∂t_qᵉ_large_scale, dqdt_profile)
 qᵉ_large_scale_forcing = Forcing(∂t_qᵉ_large_scale)
 
 # ## Radiative cooling
@@ -198,16 +197,16 @@ model = AtmosphereModel(grid; dynamics, coriolis, microphysics,
 #
 #    - Liquid-ice potential temperature ``θ^{\ell i}(z)``
 #    - Total water specific humidity ``q^t(z)``
-#    - Zonal velocity ``u(z)`` and meridional velocity ``v(z)``
-#
-# The profiles are implemented in the wonderfully useful
-# [AtmosphericProfilesLibrary](https://github.com/CliMA/AtmosphericProfilesLibrary.jl)
-# package developed by the Climate Modeling Alliance,
+#    - Zonal velocity ``u(z)`` and meridional velocity ``v(z)``, equal to the geostrophic wind
 
-θˡⁱ₀ = AtmosphericProfilesLibrary.Rico_θ_liq_ice(FT)
-qᵗ₀ = AtmosphericProfilesLibrary.Rico_q_tot(FT)
-u₀ = AtmosphericProfilesLibrary.Rico_u(FT)
-v₀ = AtmosphericProfilesLibrary.Rico_v(FT)
+θˡⁱ₀(z) = z ≤ 740 ? 297.9 : 297.9 + (317 - 297.9) * (z - 740) / (4000 - 740)
+
+qᵗ₀(z) = 1e-3 * (z ≤ 740  ? 16 + (13.8 - 16) * z / 740 :
+                 z ≤ 3260 ? 13.8 + (2.4 - 13.8) * (z - 740) / (3260 - 740) :
+                            2.4 + (1.8 - 2.4) * (z - 3260) / (4000 - 3260))
+
+u₀(z) = uᵍ(z)
+v₀(z) = vᵍ(z)
 
 # We add a small random perturbation below 1500 m to trigger convection.
 
