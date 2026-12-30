@@ -2951,11 +2951,19 @@ end
 
         # Thermodynamic state at temperature T with relative humidity ℋ over liquid (T ≥ T₀)
         # or ice (T < T₀), the surface `p3_processes_active` measures saturation against.
+        # Saturation is evaluated at the density of the thermodynamic state, which depends on the
+        # vapor, so the vapor fraction is iterated to the target humidity.
         function state(T, ℋ)
             surface = T ≥ p3.process_rates.freezing_temperature ? PlanarLiquidSurface() : PlanarIceSurface()
-            qᵛ = ℋ * saturation_specific_humidity(T, ρ, constants, surface)
-            q = MoistureMassFractions(qᵛ, FT(0), FT(0))
-            return with_temperature(LiquidIcePotentialTemperatureState(zero(FT), q, pˢᵗ, P), T, constants)
+            thermodynamic_state(qᵛ) = with_temperature(
+                LiquidIcePotentialTemperatureState(zero(FT), MoistureMassFractions(qᵛ, FT(0), FT(0)), pˢᵗ, P),
+                T, constants)
+            qᵛ = FT(1e-6)
+            for _ in 1:10
+                ρᵗʰ = density(thermodynamic_state(qᵛ), constants)
+                qᵛ = ℋ * saturation_specific_humidity(T, ρᵗʰ, constants, surface)
+            end
+            return thermodynamic_state(qᵛ)
         end
 
         hydrometeors(; qᶜˡ=0, qʳ=0, nʳ=0, qⁱ=0, nⁱ=0) =
@@ -2993,9 +3001,40 @@ end
             @test all(G -> abs(G) ≤ 3ρ * qsmall / 100 / τ, mass_tendencies)
         end
 
+        # On the grid the kernel also works on what the coming stage starts with and leaves:
+        # a clear, dry rate state is skipped only if the stage holds no hydrometeor either,
+        # and its vapor stays below the threshold with the stage offset and the forcing.
+        names = (:ρqᵛ, :ρqᶜˡ, :ρqʳ, :ρnʳ, :ρqⁱ, :ρnⁱ, :ρqᶠ, :ρbᶠ, :ρqʷⁱ)
+        cell(; kwargs...) = NamedTuple{names}(map(name -> fill(FT(get(kwargs, name, 0)), 1, 1, 1), names))
+        𝒰 = state(FT(285), FT(0.5))
+        ρqᵛ = ρ * 𝒰.moisture_mass_fractions.vapor
+        function grid_active(; initial = (;), tendencies = (;), Δt = 10, temperature_tendency = 0)
+            current = cell(; ρqᵛ)
+            stage = Breeze.AtmosphereModels.StageStart(cell(; ρqᵛ, initial...), current, true, FT(Δt))
+            states = (; ρ, ℳ = clear, 𝒰, temperature_tendency = FT(temperature_tendency),
+                      pressure_tendency = zero(FT))
+            saturation = PPP.p3_saturation_state(p3, 𝒰, constants)
+            return PPP.p3_processes_active(1, 1, 1, cell(; tendencies...), stage, p3, states, saturation, constants)
+        end
+
+        @test !grid_active()
+        @test grid_active(initial = (; ρqʳ = 1e-6))       # the stage starts with rain
+        @test grid_active(initial = (; ρnⁱ = 1e3))        # ... or with a leftover number
+        @test grid_active(tendencies = (; ρqᶜˡ = 1e-7))   # transport brings cloud in
+        @test grid_active(tendencies = (; ρnʳ = -1))      # ... or leaves a negative number
+        @test !grid_active(tendencies = (; ρqᶜˡ = qsmall / 1000))
+        @test grid_active(initial = (; ρqᵛ = 2ρqᵛ))       # the stage starts saturated
+        @test grid_active(temperature_tendency = -2)      # cooling saturates the air over the stage
+        @test !grid_active(temperature_tendency = -2, Δt = 0.01)
+
         # A prognostic vapor excess relaxes in clear air too, so it is never skipped.
         p3_ssat = PredictedParticlePropertiesMicrophysics(FT; vapor_excess = PPP.PrognosticVaporExcess())
         @test PPP.p3_processes_active(p3_ssat, ρ, clear, state(FT(285), FT(0.5)), constants)
+
+        # Subgrid condensation condenses where the grid mean is subsaturated: never skipped either.
+        p3_subgrid = PredictedParticlePropertiesMicrophysics(
+            FT; condensation = PPP.SubgridCondensation(Breeze.AtmosphereModels.PrescribedStatistics(FT(1e-4))))
+        @test PPP.p3_processes_active(p3_subgrid, ρ, clear, state(FT(285), FT(0.5)), constants)
     end
 
     @testset "Grid fall speeds equal the gridless fall-speed evaluation" begin
