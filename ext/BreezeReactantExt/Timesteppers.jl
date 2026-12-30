@@ -12,7 +12,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, compute_pressure_correction!, m
 using Breeze.Microphysics: Microphysics, DCMIP2016KesslerMicrophysics
 using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, AcousticRungeKutta3, MultirateInfinitesimalStep,
                            MultirateInfinitesimalStepTableau, MultirateStage, TwoRegisterStorage, CompressibleAcousticModel,
-                           prepare_multirate_step!, set_multirate_stage!,
+                           prepare_multirate_step!, set_multirate_stage!, stage_with_times,
                            number_of_stages, store_initial_state!, store_outer_step_state!,
                            store_step_start_state!, ssp_rk3_substep!, acoustic_rk3_substep!,
                            cache_transport_velocity!
@@ -179,8 +179,6 @@ const ReactantTwoRegisterMISModel =
 device_number(x::Number) = ConcreteRNumber(x)
 device_number(x::RNumber) = x
 
-TimeSteppers.step_size_value(::ReactantState, Δt) = device_number(Δt)
-
 # Every number of the stage is a device number, so the rolled loop can replace the stage with
 # one built from the traced stage index.
 function TimeSteppers.stage_ref_value(::ReactantState, ::TwoRegisterStorage, ::RoundToNearest, stage)
@@ -197,7 +195,7 @@ function TimeSteppers.multirate_stage(tableau, weights::AbstractVector, i::Trace
     cᵢ₋₁ = select_stage_value(i, ntuple(k -> k == 1 ? zero(eltype(c)) : c[k - 1], s))
     elapsed = (1 - ψ) * cᵢ₋₁ * Δt
     duration = TimeSteppers.stage_fraction_at(tableau, i) * Δt
-    return MultirateStage(i, Δt, duration, duration, elapsed, (; current_weight = ψ))
+    return stage_with_times(i, Δt, duration, duration, elapsed, (; current_weight = ψ))
 end
 
 @inline select_stage_value(stage, values::Tuple{Any}, k::Int = 1) = values[1]
