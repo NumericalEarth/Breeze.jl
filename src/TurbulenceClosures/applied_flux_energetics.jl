@@ -274,8 +274,8 @@ tke_solved_first(::SubgridCloudFields{<:AppliedFluxEnergetics}, ::VerticallyImpl
     return δ * δ
 end
 
-@inline function implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, cl, Δt)
-    δ² = ℑxᶜᵃᵃ(i, j, k, grid, squared_increment, s.ρu, cl.ρu⁻) + ℑyᵃᶜᵃ(i, j, k, grid, squared_increment, s.ρv, cl.ρv⁻)
+@inline function implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, (ρu⁻, ρv⁻), Δt)
+    δ² = ℑxᶜᵃᵃ(i, j, k, grid, squared_increment, s.ρu, ρu⁻) + ℑyᵃᶜᵃ(i, j, k, grid, squared_increment, s.ρv, ρv⁻)
     ρᵢ = @inbounds s.ρᵈ[i, j, k]
     return δ² / (ρᵢ * ρᵢ) / (2 * Δt)
 end
@@ -453,14 +453,18 @@ recombined_stage_exchange(storages::Tuple) = first_recombined_exchange(recombine
 first_recombined_exchange(::Nothing, storages) = recombined_stage_exchange(storages)
 first_recombined_exchange(exchange, storages) = exchange
 
+# The momentum before its implicit solve, in the storage of its tendencies: the stage has applied them by then, and the
+# next evaluation of the tendencies replaces them
+momentum_before_solve(model) = (model.timestepper.Gⁿ.ρu, model.timestepper.Gⁿ.ρv)
+
 function AtmosphereModels.closure_before_implicit_solve!(closure_fields::AppliedFluxClosureFields,
                                                           closure::VerticallyImplicitTKEClosure, model, name)
-    cl = closure_fields.subgrid_cloud.cloud
     # Both momentum components are still unsolved here. Connected regions rotate them as a pair.
     if name === :ρu
-        copy_parent!(cl.ρu⁻, model.momentum.ρu)
-        copy_parent!(cl.ρv⁻, model.momentum.ρv)
-        fill_halo_regions!((cl.ρu⁻, cl.ρv⁻))
+        ρu⁻, ρv⁻ = momentum_before_solve(model)
+        copy_parent!(ρu⁻, model.momentum.ρu)
+        copy_parent!(ρv⁻, model.momentum.ρv)
+        fill_halo_regions!((ρu⁻, ρv⁻))
     end
     pre = closure_fields.subgrid_cloud.presolve
     name ∈ keys(pre) && copy_parent!(pre[name], Oceananigans.prognostic_fields(model)[name])
@@ -573,7 +577,7 @@ end
     return nothing
 end
 
-@kernel function _correct_tke_to_solved_conversions!(ρe, cl, budget, grid, closure, s, Kᶜ, Kᵘ, ρu, ρv, Δt, X, solved_first)
+@kernel function _correct_tke_to_solved_conversions!(ρe, cl, budget, grid, closure, s, Kᶜ, Kᵘ, ρu, ρv, momentum⁻, Δt, X, solved_first)
     i, j, k = @index(Global, NTuple)
     u = XFaceVelocity(ρu, s.ρᵈ, grid)
     v = YFaceVelocity(ρv, s.ρᵈ, grid)
@@ -582,7 +586,7 @@ end
     @inbounds begin
         ρᵢ = s.ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
-        Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, cl, Δt)
+        Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, momentum⁻, Δt)
         B = cl.B[i, j, k]
         ωᴮ = buoyancy_sink_rate(i, j, k, cl, solved_first)
         given = cl.P[i, j, k] + max(B, zero(B)) - ωᴮ * e
@@ -637,7 +641,8 @@ function AtmosphereModels.closure_after_implicit_solves!(closure_fields::Applied
     fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
     @apply_regionally launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl,
                               closure_fields.subgrid_cloud.budget, grid, closure, s,
-                              closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv, Δt,
+                              closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv,
+                              momentum_before_solve(model), Δt,
                               recombined_stage_exchange(AtmosphereModels.closure_stage_storage(model.timestepper)),
                               tke_solved_first(closure_fields.subgrid_cloud, closure, model))
     @apply_regionally launch!(grid.architecture, grid, :xyz, _apply_after_solves_heating!, s.ρθ, cl)

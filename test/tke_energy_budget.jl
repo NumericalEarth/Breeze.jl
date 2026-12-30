@@ -151,7 +151,7 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
 
     KE(ρu, ρv) = sum(Δzᶜ .* (ρu .^ 2 .+ ρv .^ 2) ./ (2ρ))
     ΔKE = KE(budget_column(model.momentum.ρu), budget_column(model.momentum.ρv)) -
-          KE(budget_column(cl.ρu⁻), budget_column(cl.ρv⁻))
+          KE(budget_column(pre.ρu), budget_column(pre.ρv))
 
     β = hcat(budget_column(budget.stage_b_θ), budget_column(budget.stage_b_qᵛ), budget_column(budget.stage_b_qˡ), budget_column(budget.stage_b_qⁱ))
     Z = zeros(Nz, 4)

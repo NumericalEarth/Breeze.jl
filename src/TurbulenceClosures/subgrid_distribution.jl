@@ -170,7 +170,7 @@ struct SubgridCloudFields{BF, M, C, P, B}
     energetics :: BF
     moments :: M
     cloud :: C
-    presolve :: P # every closure scalar just before its implicit solve, with the stage energy budget; else empty
+    presolve :: P # every closure scalar and the momentum just before their implicit solves, with the stage energy budget; else empty
     budget :: B   # the terms of the stage energy budget (`stage_energy_budget`), or `nothing`
 end
 
@@ -198,9 +198,12 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
                w′θˡⁱ′ = ZFaceField(grid), w′qᵗ′ = ZFaceField(grid),
                outside_condensate_moment_fields(grid, Val(read_statistics))...,
                scalar_variance_transport_fields(grid, distribution.variance_transport)...)
+    # Only an evaluation of the closure fields reads its time scale τ, and a stage forms and uses up `stage_combination`
+    # between two evaluations: one field holds both, unless a budget reads the combination after the next evaluation
     cloud = (aᶜ = CenterField(grid), qˡ = CenterField(grid),
              vapor_excess_statistics_fields(grid, Val(read_statistics))...,
              applied_flux_conversion_fields(grid, energetics, microphysics)...,
+             stage_combination = stage_energy_budget[] ? CenterField(grid) : moments.τ,
              phase_relaxation_fields(grid, microphysics)...,
              latent_correction_fields(grid, stratification, microphysics)...,
              third_moment_fields(grid, distribution.third_moment)...,
@@ -224,11 +227,10 @@ outside_condensate_moment_fields(grid, ::Val{false}) = NamedTuple()
 outside_condensate_moment_fields(grid, ::Val{true}) = (; unit_variance = ZFaceField(grid))
 
 function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics, microphysics)
-    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :P, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :ĉᵖΠ, :stage_combination,
+    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :P, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :ĉᵖΠ,
                                                      cell_saturation_field_names...))
     surface = NamedTuple(name => Oceananigans.Fields.Field{Center, Center, Nothing}(grid) for name in (:Bˢ, :Pˢ))
     return merge(centers, surface, (b_qⁱ = ice_center_field(grid, microphysics, ZeroField), ΔN²ᴸ = ZFaceField(grid),
-                           ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
                            stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
 end
 
@@ -272,7 +274,8 @@ end
 phase_relaxation_rate_fields(grid, uniform_rates) = NamedTuple()
 phase_relaxation_rate_fields(grid, ::Nothing) = NamedTuple(name => CenterField(grid) for name in (:cell_ωˡ, :cell_ωᵈⁱ, :cell_ωʷⁱ))
 
-build_presolve_fields(grid, ::AppliedFluxEnergetics, tracer_names) = NamedTuple(name => CenterField(grid) for name in tracer_names)
+build_presolve_fields(grid, ::AppliedFluxEnergetics, tracer_names) =
+    merge(NamedTuple(name => CenterField(grid) for name in tracer_names), (ρu = XFaceField(grid), ρv = YFaceField(grid)))
 
 stage_energy_budget_fields(grid, ::AppliedFluxEnergetics) =
     NamedTuple(name => CenterField(grid) for name in (:Bᵖ, :Pᵖ, :given, :stage_b_θ, :stage_b_qᵛ, :stage_b_qˡ, :stage_b_qⁱ,
