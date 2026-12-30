@@ -97,6 +97,8 @@ Keyword Arguments
   and is used with `reference_potential_temperature`.
 - `slope_stencil`: Pressure-gradient slope-interpolation stencil for terrain-following grids.
   Default: [`SlopeOutsideInterpolation`](@ref). Ignored on non-terrain-following grids.
+  The experimental `Breeze.CompressibleEquations.MatchedTerrain()` also pairs the mass flux
+  and bottom boundary condition with the pressure force. Materialize terrain before model construction.
 - `terrain_metrics`: Escape hatch — pass a pre-built [`TerrainMetrics`](@ref) to bypass the
   automatic build. Default: `nothing` (auto-build from the grid using `slope_stencil`).
 - `reference_state`: Whether to carry the single hydrostatic reference state used for the
@@ -261,6 +263,7 @@ function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, g
     # `TerrainMetrics` passes through, anything else (a stencil flavor like
     # `SlopeOutsideInterpolation()`) drives `build_terrain_metrics(grid, ·)`.
     terrain_metrics = materialize_terrain_metrics(dynamics, grid)
+    terrain_metrics = prepare_terrain_metrics(terrain_metrics, dynamics, grid, thermodynamic_constants.gravitational_acceleration)
 
     # Build the single, grid-polymorphic reference state (or `nothing`). The reference is an
     # `ExnerReferenceState` in discrete hydrostatic balance, used identically by the flat and
@@ -646,13 +649,13 @@ end
 ##### Momentum and velocity materialization
 #####
 
-function AtmosphereModels.materialize_momentum_and_velocities(::CompressibleDynamics, grid, boundary_conditions)
+function AtmosphereModels.materialize_momentum_and_velocities(dynamics::CompressibleDynamics, grid, boundary_conditions)
     ρu = XFaceField(grid, boundary_conditions=boundary_conditions.ρu)
     ρv = YFaceField(grid, boundary_conditions=boundary_conditions.ρv)
     # On a terrain-following grid, `ρw` gets the kinematic terrain bottom BC
     # (ρw|₁ = slopeₓ·ρu + slopeᵧ·ρv ⟺ w̃|₁ = 0), dispatched by grid type; other
     # grids keep their given BCs. See `terrain_ρw_boundary_conditions`.
-    ρw = ZFaceField(grid, boundary_conditions=terrain_ρw_boundary_conditions(grid, boundary_conditions.ρw))
+    ρw = ZFaceField(grid, boundary_conditions=terrain_ρw_boundary_conditions(grid, boundary_conditions.ρw, dynamics))
     momentum = (; ρu, ρv, ρw)
 
     # Velocity is diagnostic (u = ρu/ρ via compute_velocities!). Use the auxiliary-field

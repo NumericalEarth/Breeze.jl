@@ -782,3 +782,46 @@ const six_substeps_cfl = 0.005
     end
 end
 end
+
+using Breeze.CompressibleEquations: MatchedTerrain
+using Oceananigans.Operators: Vᶜᶜᶜ
+
+@testset "Matched terrain MIS recovers the explicit acoustic force" begin
+    # A stretched SLEVE mesh and a wave with both horizontal and vertical
+    # gradients sample the metric correction, the wall solve and the recovery.
+    nx, nz = 16, 8
+    z = TerrainFollowingVerticalDiscretization([0., 315., 690., 1125., 1620., 2175., 2790., 3465., 4200.];
+                                               formulation=TwoLevelDecay(large_scale_height=2800., small_scale_height=1200.))
+    grid = RectilinearGrid(CPU(); size=(nx, nz), x=(0., 8000.), z, halo=(5, 5), topology=(Periodic, Flat, Bounded))
+    materialize_terrain!(grid, x -> 210 + 130cospi(x/1000))
+    constants = ThermodynamicConstants(Float64; gravitational_acceleration=0)
+    ρ₀ = 1e5 / (dry_air_gas_constant(constants) * 300)
+    ρ(x, z) = ρ₀ * (1 + 1e-4 * cospi(x/2000) * cospi(z/1350))
+    function initialize_acoustic_model(td, timestepper)
+        dynamics = CompressibleDynamics(td; slope_stencil=MatchedTerrain(), base_pressure=1e5, reference_state=nothing)
+        model = AtmosphereModel(grid; dynamics, timestepper, thermodynamic_constants=constants, advection=Centered(order=2))
+        set!(model; ρ, θ=300., enforce_mass_conservation=false)
+        update_state!(model)
+        return model
+    end
+
+    explicit = initialize_acoustic_model(ExplicitTimeStepping(), :SSPRungeKutta3)
+    split = SplitExplicitTimeDiscretization(; substeps=4, damping=NoDivergenceDamping())
+    mis = initialize_acoustic_model(split, :MultirateInfinitesimalStep)
+    G = explicit.timestepper.Gⁿ
+    V = [Vᶜᶜᶜ(i, 1, k, grid) for i=1:nx, j=1:1, k=1:nz]
+    M₀ = sum(V .* interior(mis.dynamics.dry_density))
+    Δt = 1e-4
+    time_step!(mis, Δt)
+    for (momentum, tendency, levels) in ((mis.momentum.ρu, G.ρu, 1:nz), (mis.momentum.ρw, G.ρw, 2:nz))
+        acceleration = interior(momentum)[:, :, levels] ./ Δt
+        force = interior(tendency)[:, :, levels]
+        @test maximum(abs, force) > 1e-4
+        @test maximum(abs, acceleration .- force) < 1e-6 * maximum(abs, force)
+    end
+    for step in 1:10
+        time_step!(mis, 0.2)
+    end
+    @test sum(V .* interior(mis.dynamics.dry_density)) ≈ M₀ rtol=1e-13
+    @test iszero(maximum(abs, interior(mis.dynamics.contravariant_vertical_momentum)[:, :, 1]))
+end

@@ -735,3 +735,97 @@ using Test
 
 end
 end
+
+using Breeze.CompressibleEquations: MatchedTerrain
+using Breeze.AtmosphereModels: y_pressure_gradient
+using Oceananigans.Operators: Vᶜᶜᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ
+using Oceananigans.TimeSteppers: update_state!
+using LinearAlgebra: Diagonal, dot
+
+@testset "Matched terrain pressure work and surface constraint" begin
+    # Independently assemble the dense ground map R on a small, doubly periodic
+    # domain. Unequal layer thicknesses and a diagonal ridge exercise both axes.
+    nx, ny, nz = 9, 8, 6
+    z = TerrainFollowingVerticalDiscretization([0., 80., 180., 300., 440., 600., 780.]; formulation=LinearDecay())
+    grid = RectilinearGrid(CPU(); size=(nx, ny, nz), x=(0., 900.), y=(0., 800.), z)
+    h(x, y) = 60 + 25sinpi(4x/900 + 2y/800) + 10cospi(6y/800)
+    materialize_terrain!(grid, h)
+    constants = ThermodynamicConstants(Float64; gravitational_acceleration=0)
+    dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_state=nothing, slope_stencil=MatchedTerrain())
+    m = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, advection=Centered(order=2))
+    d = m.dynamics
+    G = m.timestepper.Gⁿ
+    # Save the live mass tendency for a nontrivial velocity field.
+    u(x, y, z) = cospi(8x/900 + z/200) * cospi(4y/800)
+    v(x, y, z) = sinpi(4x/900 + 6y/800 - z/300)
+    w(x, y, z) = sinpi(2x/900 + 4y/800 + z/100)
+    set!(m; ρ=1, θ=300, u, v, w, enforce_mass_conservation=false)
+    update_state!(m)
+    U, V, W = map(f -> Array(interior(f)), m.momentum)
+    D = Array(interior(G.ρᵈ))
+    @test iszero(maximum(abs, interior(d.contravariant_vertical_momentum)[:, :, 1]))
+    cell = [Vᶜᶜᶜ(i, j, k, grid) for i=1:nx, j=1:ny, k=1:nz]
+    xvol = [Vᶠᶜᶜ(i, j, k, grid) for i=1:nx, j=1:ny, k=1:nz]
+    yvol = [Vᶜᶠᶜ(i, j, k, grid) for i=1:nx, j=1:ny, k=1:nz]
+    zvol = [Vᶜᶜᶠ(i, j, k, grid) for i=1:nx, j=1:ny, k=1:nz+1]
+    zvol[:, :, 1] .= cell[:, :, 1] ./ 2
+    @test abs(dot(D, cell)) ≤ 1e-13 * sum(abs, D .* cell)
+
+    n = nx * ny
+    index = LinearIndices((nx, ny))
+    R = zeros(n, 2n)
+    H = [h(100i-50, 100j-50) for i=1:nx, j=1:ny]
+    for j in 1:ny, i in 1:nx
+        a = index[i, j]
+        b = index[mod1(i-1, nx), j]
+        c = index[i, mod1(j-1, ny)]
+        R[a, a] = R[b, a] = (H[a] - H[b]) / 200
+        R[a, n+a] = R[c, n+a] = (H[a] - H[c]) / 200
+    end
+    bottom(A, B) = vcat(vec(A[:, :, 1]), vec(B[:, :, 1]))
+    @test R * bottom(U, V) ≈ vec(W[:, :, 1]) atol=1e-13
+
+    # The physical gradient must annihilate geometric height before projection.
+    set!(d.pressure, (x, y, z) -> z)
+    fill_halo_regions!(d.pressure)
+    positions = CartesianIndices((nx, ny, nz))
+    for gradient in (x_pressure_gradient, y_pressure_gradient)
+        @test maximum(I -> abs(gradient(Tuple(I)..., grid, d)), positions) < 1e-13
+    end
+
+    # A horizontally varying signal superposed on a quadratic in physical
+    # height must retain its flat-grid pressure difference, including both
+    # one-sided stencils. This also rules out returning zero for every edge.
+    signal(x, y) = 15sinpi(4x/900 + 2y/800)
+    set!(d.pressure, (x, y, z) -> signal(x, y) + z * (1 + z / 780))
+    fill_halo_regions!(d.pressure)
+    for (gradient, dx, dy) in ((x_pressure_gradient, 100, 0), (y_pressure_gradient, 0, 100))
+        error = maximum(positions) do I
+            i, j, k = Tuple(I)
+            x, y = 100i - 50, 100j - 50
+            expected = (signal(x, y) - signal(x - dx, y - dy)) / 100
+            abs(gradient(i, j, k, grid, d) - expected)
+        end
+        @test error < 1e-13
+    end
+
+    # Apply a general pressure with zero wind. This isolates the pressure term
+    # in the model's projected momentum tendency, independently of transport.
+    ρ(x, y, z) = 1 + 0.01sinpi(6x/900 + 2y/800 + z/140) + 0.02cospi(4y/800 - z/320)
+    set!(m; ρ, θ=300, u=0, v=0, w=0, enforce_mass_conservation=false)
+    update_state!(m)
+    p = Array(interior(d.pressure))
+    Gu, Gv, Gw = (Array(interior(f)) for f in (G.ρu, G.ρv, G.ρw))
+    unprojected = [-grad(i, j, 1, grid, d) for i=1:nx, j=1:ny, grad in (x_pressure_gradient, y_pressure_gradient)]
+    gb = vec(Gw[:, :, 2] .+ (80/100) .* (Gw[:, :, 2] .- Gw[:, :, 3]))
+    M = Diagonal(bottom(xvol, yvol))
+    B = Diagonal(vec(zvol[:, :, 1]))
+    direct = (M + R' * B * R) \ (M * vec(unprojected) + R' * B * gb)
+    @test bottom(Gu, Gv) ≈ direct rtol=2e-13
+    Gw[:, :, 1] .= reshape(R * bottom(Gu, Gv), nx, ny)
+    pressure_work = dot(D .* cell, p .- sum(p)/length(p))
+    horizontal = dot(U .* xvol, Gu) + dot(V .* yvol, Gv)
+    vertical = dot(W .* zvol, Gw)
+    scale = sum(abs, (pressure_work, horizontal, vertical))
+    @test abs(pressure_work + horizontal + vertical) < 1e-12 * scale
+end
