@@ -118,6 +118,7 @@ const TEST_GROUPS = Dict(
         "substepper_structural",
         "temperature_forcing",
         "terrain_following_metrics",
+        "terrain_weighted_pressure",
         "tke_closure",
         "tke_physics",
         "unit_tests",

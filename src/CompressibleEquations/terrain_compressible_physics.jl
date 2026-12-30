@@ -555,6 +555,115 @@ end
 
 stage_pressure_gradient_storage(grid::TerrainFollowingGrid) = (x = XFaceField(grid), y = YFaceField(grid))
 
+# Experimental, private construction option. The scoped value is read once, when
+# constructing a terrain substepper. Existing models and height coordinates keep
+# their original arithmetic. No switch or mutable global reaches a device kernel.
+const terrain_pressure_mode = Base.ScopedValues.ScopedValue(:separate)
+
+with_weighted_terrain_pressure(f; cache=true) =
+    Base.ScopedValues.with(f, terrain_pressure_mode => (cache ? :cached : :weighted))
+
+function perturbation_pressure_gradient_storage(grid::TerrainFollowingGrid)
+    mode = terrain_pressure_mode[]
+    mode === :separate && return nothing
+    mode === :weighted && return Val(:weighted)
+    return (x = XFaceField(grid), y = YFaceField(grid))
+end
+
+# The pressure coefficient, mass fractions and terrain metrics are frozen over
+# a substep. Apply their linear operator once to the weighted perturbations.
+# This changes floating-point rounding, especially near cancellation.
+struct WeightedPerturbation{T, X, Y}
+    old_weight :: T
+    old :: X
+    predictor_weight :: T
+    predictor :: Y
+end
+
+Base.@propagate_inbounds Base.getindex(p::WeightedPerturbation, i, j, k) =
+    muladd(p.old_weight, p.old[i, j, k], p.predictor_weight * p.predictor[i, j, k])
+
+# A face kernel computes each product once. The direct stencil shares some of
+# those products between adjacent faces, which changes which multiply-adds
+# the GPU can contract. Round the same intermediates on both weighted paths.
+@inline pressure_product(x, y) = fma(x, y, zero(x))
+
+@inline δpᴸ(i, j, k, grid, p::WeightedPerturbation, Cᴸ) =
+    @inbounds pressure_product(Cᴸ[i, j, k], p[i, j, k])
+
+@inline function ∂zTᶜᶜᶠ(i, j, k, grid, f::typeof(δpᴸ), p::WeightedPerturbation, Cᴸ)
+    return pressure_product(δzTᵃᵃᶠ(i, j, k, grid, f, p, Cᴸ), Δz⁻¹ᶜᶜᶠ(i, j, k, grid))
+end
+
+@inline function dry_mass_weightedᶠᶜᶜ(i, j, k, grid, dynamics, gradient, p::WeightedPerturbation, Cᴸ)
+    qᵈ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
+    return pressure_product(qᵈ, gradient(i, j, k, grid, dynamics, p, Cᴸ))
+end
+
+@inline function dry_mass_weightedᶜᶠᶜ(i, j, k, grid, dynamics, gradient, p::WeightedPerturbation, Cᴸ)
+    qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
+    return pressure_product(qᵈ, gradient(i, j, k, grid, dynamics, p, Cᴸ))
+end
+
+# Match ℑxTᶜᵃᵃ and ℑyTᵃᶜᵃ on each region. Two-sided axes read face N+1,
+# including a connected seam. Periodic axes wrap to face 1. A flat axis has one face.
+pressure_faces(::Type{<:TwoSided}, N) = 1:N+1
+pressure_faces(topology, N) = 1:N
+
+store_weighted_pressure_gradients!(::Val{:weighted}, args...) = nothing
+
+function store_weighted_pressure_gradients!(gradients::NamedTuple, arch, grid, dynamics, ρθ′, ρθ′★, Cᴸ, δτˢ⁻, δτᵐ⁺)
+    Nx, Ny, Nz = size(grid)
+    TX, TY, _ = topology(grid)
+    x_faces = KernelParameters(pressure_faces(TX, Nx), 1:Ny, 1:Nz)
+    y_faces = KernelParameters(1:Nx, pressure_faces(TY, Ny), 1:Nz)
+    launch!(arch, grid, x_faces, _compute_x_perturbation_pressure_gradient!,
+            gradients.x, grid, dynamics, ρθ′, ρθ′★, Cᴸ, δτˢ⁻, δτᵐ⁺)
+    launch!(arch, grid, y_faces, _compute_y_perturbation_pressure_gradient!,
+            gradients.y, grid, dynamics, ρθ′, ρθ′★, Cᴸ, δτˢ⁻, δτᵐ⁺)
+    return nothing
+end
+
+@kernel function _compute_x_perturbation_pressure_gradient!(∂x_p′, grid, dynamics, ρθ′, ρθ′★, Cᴸ, δτˢ⁻, δτᵐ⁺)
+    i, j, k = @index(Global, NTuple)
+    ρθ̃′ = WeightedPerturbation(δτˢ⁻, ρθ′, δτᵐ⁺, ρθ′★)
+    @inbounds ∂x_p′[i, j, k] = dry_mass_weightedᶠᶜᶜ(i, j, k, grid, dynamics, ∇ˣp′, ρθ̃′, Cᴸ)
+end
+
+@kernel function _compute_y_perturbation_pressure_gradient!(∂y_p′, grid, dynamics, ρθ′, ρθ′★, Cᴸ, δτˢ⁻, δτᵐ⁺)
+    i, j, k = @index(Global, NTuple)
+    ρθ̃′ = WeightedPerturbation(δτˢ⁻, ρθ′, δτᵐ⁺, ρθ′★)
+    @inbounds ∂y_p′[i, j, k] = dry_mass_weightedᶜᶠᶜ(i, j, k, grid, dynamics, ∇ʸp′, ρθ̃′, Cᴸ)
+end
+
+@inline weighted_pressure_force(i, j, k, grid, dynamics, ρθ̃′, Cᴸ, ::Val{:weighted}) =
+    vertical_pressure_force′(i, j, k, grid, dynamics, ρθ̃′, Cᴸ)
+
+@inline function weighted_pressure_force(i, j, k, grid, dynamics, ρθ̃′, Cᴸ, gradients::NamedTuple)
+    qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
+    slope_x = terrain_slope_x_ccf(i, j, k, grid)
+    slope_y = terrain_slope_y_ccf(i, j, k, grid)
+    ∂x_p′ = ℑzTᵃᵃᶠ(i, j, k, grid, ℑxTᶜᵃᵃ, gradients.x)
+    ∂y_p′ = ℑzTᵃᵃᶠ(i, j, k, grid, ℑyTᵃᶜᵃ, gradients.y)
+    return qᵈ * ∇ᶻp′(i, j, k, grid, dynamics, ρθ̃′, Cᴸ) - (slope_x * ∂x_p′ + slope_y * ∂y_p′)
+end
+
+function launch_vertical_rhs!(gradients::Union{Val{:weighted}, NamedTuple}, arch, grid, args...)
+    Nx, Ny, Nz = size(grid)
+    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 1:Nz+1), _build_weighted_vertical_rhs!, gradients, args...)
+    return nothing
+end
+
+@kernel function _build_weighted_vertical_rhs!(gradients, ρw′_rhs, ρ′★, ρθ′★, ρ′, ρθ′, ρw′,
+                                               grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, g, dˢ⁻,
+                                               fw, Gˢρw, sponge)
+    i, j, k = @index(Global, NTuple)
+    ρθ̃′ = WeightedPerturbation(δτˢ⁻, ρθ′, δτᵐ⁺, ρθ′★)
+    Gρwᵖ = weighted_pressure_force(i, j, k, grid, dynamics, ρθ̃′, Cᴸ, gradients)
+    @inbounds ρw′_rhs[i, j, k] = vertical_rhs_value(i, j, k, grid, Gρwᵖ, ρ′★, ρ′, ρw′, dynamics,
+                                                    Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge)
+end
+
 @kernel function _compute_stage_x_pressure_gradient!(∂x_p, grid, dynamics)
     i, j, k = @index(Global, NTuple)
     @inbounds ∂x_p[i, j, k] = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
