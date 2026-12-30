@@ -8,9 +8,8 @@
 ##### boundary conditions, and warm-phase saturation adjustment. The reconstructed global solution
 ##### is compared against the same simulation run on a single (serial) grid.
 #####
-##### The BOMEX profiles are written out here as piecewise-linear functions rather than taken from
-##### AtmosphericProfilesLibrary, and the initial noise is a smooth deterministic function of position
-##### rather than `rand()`, so that the serial and distributed runs start from identical states.
+##### The initial noise is a smooth deterministic function of position rather than `rand()`, so that
+##### the serial and distributed runs start from identical states.
 #####
 
 module BOMEX

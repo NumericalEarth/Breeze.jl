@@ -9,15 +9,11 @@
 # Experiment, which documented the structure and organization of trade-wind cumulus
 # clouds. The intercomparison study by [Siebesma2003](@citet) brought together results
 # from 10 different large eddy simulation codes to establish benchmark statistics.
-#
-# Initial and boundary conditions for this case are provided by the wonderfully useful
-# package [AtmosphericProfilesLibrary.jl](https://github.com/CliMA/AtmosphericProfilesLibrary.jl).
 
 using Breeze
 using Oceananigans: Oceananigans
 using Oceananigans.Units
 
-using AtmosphericProfilesLibrary
 using CairoMakie
 using CUDA
 using Printf
@@ -114,11 +110,16 @@ u★ = 0.28  # m/s
 # where ``W^s = -6.5 \times 10^{-3}`` m/s (note the negative sign for "subisdence"),
 # ``z_1 = 1500`` m and ``z_2 = 2100`` m.
 #
-# The subsidence velocity profile is provided by [AtmosphericProfilesLibrary](https://github.com/CliMA/AtmosphericProfilesLibrary.jl),
+# We write the subsidence velocity profile as a function of height,
+
+Wˢ = -6.5e-3 # m/s
+
+wˢ_profile(z) = z ≤ 1500 ? Wˢ * z / 1500 :
+                z ≤ 2100 ? Wˢ * (1 - (z - 1500) / 600) :
+                0.0
 
 wˢ = Field{Nothing, Nothing, Face}(grid)
-wˢ_profile = AtmosphericProfilesLibrary.Bomex_subsidence(FT)
-set!(wˢ, z -> wˢ_profile(z))
+set!(wˢ, wˢ_profile)
 
 # and looks like:
 
@@ -140,9 +141,9 @@ subsidence = SubsidenceForcing(wˢ)
 
 coriolis = FPlane(f=3.76e-5)
 
-uᵍ = AtmosphericProfilesLibrary.Bomex_geostrophic_u(FT)
-vᵍ = AtmosphericProfilesLibrary.Bomex_geostrophic_v(FT)
-geostrophic = geostrophic_forcings(z -> uᵍ(z), z -> vᵍ(z))
+uᵍ(z) = -10 + 1.8e-3 * z
+vᵍ(z) = 0.0
+geostrophic = geostrophic_forcings(uᵍ, vᵍ)
 
 # ## Moisture tendency (drying)
 #
@@ -152,9 +153,12 @@ geostrophic = geostrophic_forcings(z -> uᵍ(z), z -> vᵍ(z))
 # (per unit mass); Breeze multiplies by ``ρ`` automatically at kernel time when the
 # forcing is keyed under the specific variable name `qᵉ`.
 
+dqdt_profile(z) = z ≤ 300 ? -1.2e-8 :
+                  z ≤ 500 ? -1.2e-8 * (1 - (z - 300) / 200) :
+                  0.0
+
 drying = Field{Nothing, Nothing, Center}(grid)
-dqdt_profile = AtmosphericProfilesLibrary.Bomex_dqtdt(FT)
-set!(drying, z -> dqdt_profile(z))
+set!(drying, dqdt_profile)
 qᵉ_drying_forcing = Forcing(drying)
 
 # ## Radiative cooling
@@ -165,10 +169,12 @@ qᵉ_drying_forcing = Forcing(drying)
 # energy tendency `E` (J/kg/s) so it is consistently applied to the potential temperature
 # equation (see below).
 
+dTdt_bomex(z) = z ≤ 1500 ? -2 / day :
+                -2 / day * (1 - (z - 1500) / 1500)
+
 radiative_cooling = Field{Nothing, Nothing, Center}(grid)
 cᵖᵈ = constants.dry_air.heat_capacity
-dTdt_bomex = AtmosphericProfilesLibrary.Bomex_dTdt(FT)
-set!(radiative_cooling, z -> cᵖᵈ * dTdt_bomex(1, z))
+set!(radiative_cooling, z -> cᵖᵈ * dTdt_bomex(z))
 E_radiation_forcing = Forcing(radiative_cooling)
 
 # ## Assembling all the forcings
@@ -209,21 +215,25 @@ model = AtmosphereModel(grid; dynamics, coriolis, microphysics, advection, forci
 
 # ## Initial conditions
 #
-# ### Profiles from AtmosphericProfilesLibrary
+# ### Mean profiles
 #
 # Mean profiles are specified as piecewise linear functions by [Siebesma2003](@citet),
 # Appendix B, Tables B1 and B2, and include:
 #    - Liquid-ice potential temperature ``θ^{\ell i}(z)`` (Table B1)
 #    - Total water specific humidity ``q^t(z)`` (Table B1)
 #    - Zonal velocity ``u(z)`` (Table B2)
-#
-# The amazing and convenient [AtmosphericProfilesLibrary](https://github.com/CliMA/AtmosphericProfilesLibrary.jl)
-# implements functions that retrieve these profiles.
 
-FT = eltype(grid)
-θˡⁱ₀ = AtmosphericProfilesLibrary.Bomex_θ_liq_ice(FT)
-qᵗ₀ = AtmosphericProfilesLibrary.Bomex_q_tot(FT)
-u₀ = AtmosphericProfilesLibrary.Bomex_u(FT)
+θˡⁱ₀(z) = z ≤ 520  ? 298.7 :
+          z ≤ 1480 ? 298.7 + (302.4 - 298.7) * (z - 520) / (1480 - 520) :
+          z ≤ 2000 ? 302.4 + (308.2 - 302.4) * (z - 1480) / (2000 - 1480) :
+                     308.2 + (311.85 - 308.2) * (z - 2000) / (3000 - 2000)
+
+qᵗ₀(z) = 1e-3 * (z ≤ 520  ? 17.0 + (16.3 - 17.0) * z / 520 :
+                 z ≤ 1480 ? 16.3 + (10.7 - 16.3) * (z - 520) / (1480 - 520) :
+                 z ≤ 2000 ? 10.7 + (4.2 - 10.7) * (z - 1480) / (2000 - 1480) :
+                            4.2 + (3.0 - 4.2) * (z - 2000) / (3000 - 2000))
+
+u₀(z) = z ≤ 700 ? -8.75 : -8.75 + (-4.61 + 8.75) * (z - 700) / (3000 - 700)
 
 # The initial profiles are perturbed with random noise below 1600 m to trigger
 # convection. The perturbation amplitudes are specified by [Siebesma2003](@citet);
