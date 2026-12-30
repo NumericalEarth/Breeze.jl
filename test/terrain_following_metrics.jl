@@ -743,6 +743,7 @@ end
 end
 
 using Breeze.CompressibleEquations: AdjointPressureFlux
+using Breeze.CompressibleEquations: geometric_edge_flux, cached_edge_flux
 using Breeze.AtmosphereModels: y_pressure_gradient
 using Oceananigans.Operators: Vᶜᶜᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ
 using Oceananigans.TimeSteppers: update_state!
@@ -767,6 +768,17 @@ using LinearAlgebra: Diagonal, dot
     w(x, y, z) = sinpi(2x/900 + 4y/800 + z/100)
     set!(m; ρ=1, θ=300, u, v, w, enforce_mass_conservation=false)
     update_state!(m)
+    # Check the cached transpose against the geometric reconstruction on both
+    # sides of every horizontal edge, including the one-sided wall rows.
+    geometry = d.terrain_metrics.pressure_gradient_stencil.workspace.geometry
+    for (axis, fields, momentum) in ((Val(:x), geometry.x, m.momentum.ρu),
+                                      (Val(:y), geometry.y, m.momentum.ρv))
+        for side in 1:2, k in 1:nz, j in 1:ny, i in 1:nx
+            expected = geometric_edge_flux(i, j, k, grid, momentum, axis, side == 2)
+            actual = cached_edge_flux(i, j, k, grid, momentum, fields, side)
+            @test actual ≈ expected rtol=2e-13 atol=1e-13
+        end
+    end
     U, V, W = map(f -> Array(interior(f)), m.momentum)
     D = Array(interior(G.ρᵈ))
     @test iszero(maximum(abs, interior(d.contravariant_vertical_momentum)[:, :, 1]))
