@@ -77,7 +77,8 @@ end
         ln_pᵛ⁺(λ) = log(Float64(saturation_vapor_pressure(FT(T), constants, PlanarMixedPhaseSurface(FT(λ)))))
         Δλ = FT === Float32 ? 0.05 : 1e-5
         centered = (ln_pᵛ⁺(0.3 + Δλ) - ln_pᵛ⁺(0.3 - Δλ)) / 2Δλ
-        @test liquid_fraction_derivative_of_log_saturation_vapor_pressure(FT(T), constants, PlanarMixedPhaseSurface(FT(0.3))) ≈ centered rtol=10rtol
+        surface = PlanarMixedPhaseSurface(FT(0.3))
+        @test liquid_fraction_derivative_of_log_saturation_vapor_pressure(FT(T), constants, surface) ≈ centered rtol=10rtol
     end
 end
 

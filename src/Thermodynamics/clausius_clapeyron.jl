@@ -75,7 +75,8 @@ Return ``∂ \\ln pᵛ⁺ / ∂T`` over `surface` at fixed liquid fraction, in K
 latent heat ``ℒᵝ(T) = ℒᵝ₀ + Δcᵝ T``.
 """
 @inline function temperature_derivative_of_log_saturation_vapor_pressure(T,
-                                                                         constants::ClausiusClapeyronThermodynamicConstants, surface)
+                                                                         constants::ClausiusClapeyronThermodynamicConstants,
+                                                                         surface)
     ℒ₀ = absolute_zero_latent_heat(constants, surface)
     Δcᵝ = specific_heat_difference(constants, surface)
     Rᵛ = vapor_gas_constant(constants)
@@ -89,7 +90,8 @@ Return ``∂ \\ln pᵛ⁺ / ∂λ`` at fixed temperature, with ``λ`` the liquid
 ``\\ln(pᵛ⁺ˡ / pᵛ⁺ⁱ)``, because ``\\ln pᵛ⁺`` is linear in ``λ``.
 """
 @inline function liquid_fraction_derivative_of_log_saturation_vapor_pressure(T,
-                                                                             constants::ClausiusClapeyronThermodynamicConstants, surface)
+                                                                             constants::ClausiusClapeyronThermodynamicConstants,
+                                                                             surface)
     pᵛ⁺ˡ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
     pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
     return log(pᵛ⁺ˡ / pᵛ⁺ⁱ)

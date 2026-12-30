@@ -392,10 +392,7 @@ end
 
 @inline placed_condensation_correlation(::Nothing, Γ) = Γ
 
-@inline function placed_condensation_correlation(d, Γ)
-    d.degenerate && return Γ
-    return placed_condensation_correlation(d, Γ, d.saturated_density)
-end
+@inline placed_condensation_correlation(d, Γ) = placed_condensation_correlation(d, Γ, d.saturated_density)
 
 # Of the distribution `d`, in one quadrature over its saturated part: the 4/3 moment of the saturation excess, over the scale
 # f⁺^(2/3) s⁺^(1/3) of the saturated share `f⁺` and positive excess `s⁺`, which does not depend on the cloud liquid of the
@@ -417,12 +414,11 @@ end
 # The condensation correlation of the placement `d`, given the `saturated_density` of its distribution
 # (`saturated_part_moments`)
 @inline function placed_condensation_correlation(d, Γ, saturated_density)
-    d.degenerate && return Γ
     saturated = d.χ * (1 - d.λ) * saturated_density
     ψ = d.subsaturated_share
     subsaturated = ψ * (d.negative_excess - d.ξˡ * d.f⁻ * ψ * d.qᶜˡ)
     vapor_excess = d.mean_excess - d.ξˡ * d.qᶜˡ
-    return saturated + subsaturated - vapor_excess
+    return ifelse(d.degenerate, Γ, saturated + subsaturated - vapor_excess)
 end
 
 @inline function placed_cloud_liquid_moment(d, β, threshold, γ = zero(β))
