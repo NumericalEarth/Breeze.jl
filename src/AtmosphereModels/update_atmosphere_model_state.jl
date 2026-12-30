@@ -4,7 +4,7 @@ using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_lo
 using Oceananigans.Advection: update_advection!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
                                        update_boundary_conditions!, _compute_z_bcs!, NotFluxBC
-using Oceananigans.Grids: Flat, topology, TwoSided, Connected
+using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters, TwoSided, Connected
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
@@ -317,13 +317,7 @@ end
 #####
 
 # Diffusive fluxes need the closure in the first horizontal halo cell.
-function closure_fields_kernel_parameters(grid, closure)
-    Nx, Ny, Nz = size(grid)
-    TX, TY, _ = topology(grid)
-    ii = TX === Flat ? (1:Nx) : (0:Nx+1)
-    jj = TY === Flat ? (1:Ny) : (0:Ny+1)
-    return KernelParameters(ii, jj, 1:Nz)
-end
+closure_fields_kernel_parameters(grid, closure) = horizontally_extended_interior_kernel_parameters(grid)
 
 # An array of closures (a per-column ensemble) is indexed by column, and has no halo columns.
 closure_fields_kernel_parameters(grid, ::AbstractArray) = :xyz
