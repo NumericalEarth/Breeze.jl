@@ -301,13 +301,6 @@ end
             ice_liquid_coupling, ξˡ, ξⁱ, ℒˡ, ℒⁱ, Rᵛ, qⁱ_total, Fˡ)
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Compute cloud, rain, and ice diffusional growth rates using a shared
-semi-analytic saturation adjustment, in the `SCF = SPF = 1` limit; the subgrid
-cloud/precipitation fraction framework is handled separately.
-"""
 @inline function coupled_saturation_adjustment_rates(p3, qᶜˡ, qʳ, nʳ, qⁱ, qʷⁱ, nⁱ,
                                                      qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, Fᶠ, ρᶠ, T, P, ρ,
                                                      constants, transport, q,

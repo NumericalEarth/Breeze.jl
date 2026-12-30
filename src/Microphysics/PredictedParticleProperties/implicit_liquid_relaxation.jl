@@ -124,19 +124,7 @@ LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ) =
 @inline liquid_relaxation_is_active(::Nothing) = false
 @inline liquid_relaxation_is_active(stage::LiquidRelaxationStage) = stage.active
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The cloud liquid mass per unit mass that cloud liquid relaxes toward, given the
-`saturation_excess` `s̄ = qᵛ - qᵛ⁺ˡ + ξˡ qᶜˡ` of total water, the psychrometric correction `ξˡ`,
-and the subgrid condensation correlation `Γ = ⟨s⁺⟩ - s̄` of the `condensation` option
-(see `cloud_condensation_correlation`).
-
-On the grid mean (`Γ = nothing`) a cell holds condensate where it is saturated on the mean,
-`max(0, s̄) / ξˡ`. With subgrid condensation it holds the equilibrium condensate of its
-distribution of saturation excess, `⟨s⁺⟩ / ξˡ = max(0, s̄ + Γ) / ξˡ`, which is non-negative too,
-so the relaxation keeps its bounds.
-"""
+# The subgrid correlation Γ shifts the mean saturation excess to its positive-part mean.
 @inline liquid_equilibrium_condensate(::Nothing, saturation_excess, ξˡ) = max(0, saturation_excess) / ξˡ
 @inline liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ) = max(0, saturation_excess + Γ) / ξˡ
 

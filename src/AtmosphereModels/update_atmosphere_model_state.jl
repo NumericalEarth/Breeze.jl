@@ -284,18 +284,6 @@ function compute_vertical_momentum_tendency!(model::AtmosphereModel, Gρw, w_arg
     return nothing
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Compute auxiliary model variables:
-
-- velocities from momentum and density (eg ``u = ρu / ρ``)
-
-- thermodynamic variables from the prognostic thermodynamic state,
-    * temperature ``T``, possibly involving saturation adjustment
-    * specific thermodynamic variable (``s = ρs / ρ`` or ``θ = ρθ / ρ``)
-    * moisture mass fraction ``qᵗ = ρqᵗ / ρ``
-"""
 function compute_auxiliary_variables!(model; fill_momentum = true, fill_density = true)
     # Compute velocities from momentum (skip for kinematic dynamics with prescribed velocities)
     compute_velocities!(model; fill_momentum, fill_density)

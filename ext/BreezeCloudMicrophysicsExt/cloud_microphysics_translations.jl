@@ -24,29 +24,6 @@ const Γ = SF.gamma
 ##### Diffusional growth factor (TRANSLATION: uses Thermodynamics.jl in CloudMicrophysics)
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Compute the thermodynamic factor ``G`` that controls the rate of diffusional
-growth of cloud droplets and rain drops.
-
-The ``G`` factor combines the effects of thermal conductivity and vapor diffusivity
-on phase change. It appears in the Mason equation for droplet growth:
-
-```math
-\\frac{\\mathrm{d}m}{\\mathrm{d}t} = 4π r G 𝒮
-```
-
-where ``𝒮`` is supersaturation and ``r`` is droplet radius.
-
-This is a translation of `CloudMicrophysics.Common.G_func_liquid`
-using Breeze's thermodynamics instead of Thermodynamics.jl.
-
-See Eq. (13.28) by [Pruppacher & Klett (2010)](@cite pruppacher2010microphysics).
-
-# References
-* Pruppacher, H. R., Klett, J. D. (2010). Microphysics of clouds and precipitation. Springer Netherlands. 2nd Edition
-"""
 @inline function diffusional_growth_factor(aps::AirProperties{FT}, T, constants) where {FT}
     (; K_therm, D_vapor) = aps
     Rᵛ = vapor_gas_constant(constants)
@@ -582,30 +559,6 @@ Base.summary(::AerosolActivation) = "AerosolActivation"
 #            activation: 2. Multiple aerosol types. J. Geophys. Res., 105(D5), 6837-6844.
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Compute the maximum supersaturation using the [Abdul-Razzak and Ghan (2000)](@cite AbdulRazzakGhan2000)
-parameterization.
-
-This is a translation of `CloudMicrophysics.AerosolActivation.max_supersaturation` that uses
-Breeze's thermodynamics instead of Thermodynamics.jl.
-
-# Arguments
-- `aerosol_activation`: AerosolActivation containing activation parameters and aerosol distribution
-- `aps`: AirProperties (thermal conductivity, vapor diffusivity)
-- `ρ`: Air density [kg/m³]
-- `ℳ`: Microphysical state containing updraft velocity and number concentrations
-- `𝒰`: Thermodynamic state
-- `constants`: Breeze ThermodynamicConstants
-
-# Returns
-Maximum supersaturation (dimensionless, e.g., 0.01 = 1% supersaturation)
-
-# References
-* Abdul-Razzak, H. and Ghan, S.J. (2000). A parameterization of aerosol activation: 2. Multiple
-    aerosol types. J. Geophys. Res., 105(D5), 6837-6844.
-"""
 @inline function max_supersaturation_breeze(
     aerosol_activation::AerosolActivation,
     aps::AirProperties{FT},
