@@ -95,12 +95,15 @@ Keyword Arguments
 - `reference_vapor_mass_fraction`: Optional vapor mass fraction for building a moist
   compressible reference state. Can be a constant `qᵛ`, function `qᵛ(z)`, or field,
   and is used with `reference_potential_temperature`.
-- `slope_stencil`: Pressure-gradient slope-interpolation stencil for terrain-following grids.
-  Default: [`SlopeOutsideInterpolation`](@ref). Ignored on non-terrain-following grids.
-  The experimental `Breeze.CompressibleEquations.MatchedTerrain()` also pairs the mass flux
-  and bottom boundary condition with the pressure force. Materialize terrain before model construction.
-- `terrain_metrics`: Escape hatch — pass a pre-built [`TerrainMetrics`](@ref) to bypass the
-  automatic build. Default: `nothing` (auto-build from the grid using `slope_stencil`).
+- `terrain_discretization`: Select the pressure and transport operators on terrain-following
+  grids. Defaults to [`SlopeOutsideInterpolation`](@ref). [`SlopeInsideInterpolation`](@ref)
+  changes where the pressure gradient uses the slope. The experimental
+  `Breeze.CompressibleEquations.AdjointPressureFlux()` also couples the relative mass flux
+  and ground boundary condition to the pressure force. Materialize terrain before constructing
+  the model. This option has no effect on height-coordinate grids.
+- `slope_stencil`: Backward-compatible alias for `terrain_discretization`. Specify only one.
+- `terrain_metrics`: Supply pre-built [`TerrainMetrics`](@ref) to bypass automatic construction
+  from the grid and `terrain_discretization`.
 - `reference_state`: Whether to carry the single hydrostatic reference state used for the
   perturbation-form pressure-gradient force and buoyancy. Default: `:auto` — on a bounded vertical
   grid, build a standard-atmosphere (`θᵣ = 288` K) hydrostatic reference: a 1D column on
@@ -127,7 +130,8 @@ function CompressibleDynamics(time_discretization::TD = ExplicitTimeStepping();
                               reference_potential_temperature = nothing,
                               reference_temperature = nothing,
                               reference_vapor_mass_fraction = nothing,
-                              slope_stencil = SlopeOutsideInterpolation(),
+                              terrain_discretization = nothing,
+                              slope_stencil = nothing,
                               terrain_metrics = nothing,
                               reference_state = :auto,
                               temperature_tolerance = nothing,
@@ -179,11 +183,13 @@ function CompressibleDynamics(time_discretization::TD = ExplicitTimeStepping();
     else
         explicit_profile ? profile_spec : AutoReference()
     end
-    # Stash either a pre-built TerrainMetrics (escape hatch) or the stencil flavor in the
-    # `terrain_metrics` slot. `materialize_dynamics` resolves it: a stencil instance triggers
-    # `build_terrain_metrics(grid, stencil)` for TFVD grids; on non-TFVD grids the slot is
-    # zeroed regardless. The contravariant fields and reference state are built there too.
-    terrain_metrics_spec = terrain_metrics === nothing ? slope_stencil : terrain_metrics
+
+    if !isnothing(terrain_discretization) && !isnothing(slope_stencil)
+        throw(ArgumentError("Specify only one of `terrain_discretization` and its alias `slope_stencil`."))
+    end
+
+    # Retain pre-built metrics or store the choice until the grid is known.
+    terrain_metrics_spec = something(terrain_metrics, terrain_discretization, slope_stencil, SlopeOutsideInterpolation())
     return CompressibleDynamics(time_discretization, nothing, nothing, nothing, pˢᵗ, p₀, ref_spec,
                                 terrain_metrics_spec,
                                 nothing, nothing, nothing)

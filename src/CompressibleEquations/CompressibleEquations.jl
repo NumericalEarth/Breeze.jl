@@ -106,6 +106,6 @@ include("compressible_time_stepping.jl")
 include("tridiagonal_column_batches.jl")
 include("acoustic_substepping.jl")
 include("terrain_compressible_physics.jl")
-include("matched_terrain.jl")
+include("adjoint_pressure_flux.jl")
 
 end # module

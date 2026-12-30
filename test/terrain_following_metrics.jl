@@ -153,7 +153,13 @@ using Test
         @test model_default.dynamics.terrain_metrics isa TerrainMetrics
         @test model_default.dynamics.terrain_metrics.pressure_gradient_stencil isa SlopeOutsideInterpolation
 
-        # Override via slope_stencil kwarg
+        # Both keyword spellings select the same terrain operators.
+        inside = SlopeInsideInterpolation()
+        @test CompressibleDynamics(; terrain_discretization=inside).terrain_metrics === inside
+        @test CompressibleDynamics(; slope_stencil=inside).terrain_metrics === inside
+        @test_throws ArgumentError CompressibleDynamics(; terrain_discretization=inside,
+                                                        slope_stencil=SlopeOutsideInterpolation())
+
         model_inside = AtmosphereModel(grid;
             dynamics=CompressibleDynamics(ExplicitTimeStepping(); slope_stencil = SlopeInsideInterpolation()))
         @test model_inside.dynamics.terrain_metrics.pressure_gradient_stencil isa SlopeInsideInterpolation
@@ -736,13 +742,13 @@ using Test
 end
 end
 
-using Breeze.CompressibleEquations: MatchedTerrain
+using Breeze.CompressibleEquations: AdjointPressureFlux
 using Breeze.AtmosphereModels: y_pressure_gradient
 using Oceananigans.Operators: Vᶜᶜᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ
 using Oceananigans.TimeSteppers: update_state!
 using LinearAlgebra: Diagonal, dot
 
-@testset "Matched terrain pressure work and surface constraint" begin
+@testset "AdjointPressureFlux pressure work and surface constraint" begin
     # Independently assemble the dense ground map R on a small, doubly periodic
     # domain. Unequal layer thicknesses and a diagonal ridge exercise both axes.
     nx, ny, nz = 9, 8, 6
@@ -751,7 +757,7 @@ using LinearAlgebra: Diagonal, dot
     h(x, y) = 60 + 25sinpi(4x/900 + 2y/800) + 10cospi(6y/800)
     materialize_terrain!(grid, h)
     constants = ThermodynamicConstants(Float64; gravitational_acceleration=0)
-    dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_state=nothing, slope_stencil=MatchedTerrain())
+    dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_state=nothing, terrain_discretization=AdjointPressureFlux())
     m = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, advection=Centered(order=2))
     d = m.dynamics
     G = m.timestepper.Gⁿ
