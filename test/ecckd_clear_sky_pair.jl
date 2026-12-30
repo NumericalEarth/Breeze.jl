@@ -95,8 +95,7 @@ end
         μ₀ = reshape(FT[-0.4, 0.0, 0.05, 0.5, 0.9, -0.1, 0.3, 1.0, 0.0, 0.2, 0.7, -1.0, 0.6, 0.01, 0.4], 3, 5)
         cases = (cloudy = (; solar_position = FixedCosineZenith(FT(0.5))),
                  terminator = (; solar_position = FixedCosineZenith(μ₀)),
-                 batches = (; solar_position = FixedCosineZenith(μ₀), column_batch_size = 4),
-                 row_batches = (; solar_position = FixedCosineZenith(FT(0.5)), column_batches = 3),
+                 row_batches = (; solar_position = FixedCosineZenith(μ₀), column_batches = 3),
                  no_extension = (; solar_position = FixedCosineZenith(μ₀), overlying_atmosphere = nothing))
 
         # These comparisons must stay bitwise (`ndiff == 0`), never `≈`. The shortwave gas terms of the
