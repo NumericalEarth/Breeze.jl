@@ -1,16 +1,13 @@
-using Oceananigans.Grids: AbstractGrid, Flat, Bounded, topology
-
 using Breeze.AnelasticEquations: AnelasticDynamics
-
-const FlatHorizontalGrid = AbstractGrid{<:Any, <:Flat, <:Flat, <:Bounded}
+using Breeze.SingleColumnMode: SingleColumnGrid
 
 const SingleColumnMultirateModel =
-    AtmosphereModel{<:AnelasticDynamics, <:Any, <:Any, <:MultirateInfinitesimalStep, <:FlatHorizontalGrid}
+    AtmosphereModel{<:AnelasticDynamics, <:Any, <:Any, <:MultirateInfinitesimalStep, <:SingleColumnGrid}
 
 AtmosphereModels.closure_prognostics_solved_first(::SingleColumnMultirateModel) = true
 
 function multirate_substepper(grid, ::AnelasticDynamics, prognostic_fields; kw...)
-    grid isa FlatHorizontalGrid ||
+    grid isa SingleColumnGrid ||
         throw(ArgumentError("MultirateInfinitesimalStep supports AnelasticDynamics only on a single-column grid, " *
                             "topology = (Flat, Flat, Bounded), where the dynamics have no fast tendency; " *
                             "got topology = $(topology(grid))."))
@@ -73,6 +70,7 @@ function single_column_multirate_stage!(model, Δt, dᵢ)
 
     return nothing
 end
+
 function OceananigansTimeSteppers.time_step!(model::SingleColumnMultirateModel, Δt; callbacks=[])
     ts = model.timestepper
     ts.current_Δt[] = Δt

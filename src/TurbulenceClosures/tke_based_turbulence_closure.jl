@@ -362,6 +362,7 @@ Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, tracer_names, 
     AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_names, bcs, closure, UnknownMicrophysics())
 
 function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure, microphysics)
+    validate_closure_grid(grid, closure)
     face_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Face()))
     default_bcs = (Kᵘ = face_bcs, Kᶜ = face_bcs, Kᵉ = face_bcs)
     bcs = merge(default_bcs, bcs)

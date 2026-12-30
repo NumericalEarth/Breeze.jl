@@ -1,3 +1,5 @@
+using Breeze.SingleColumnMode: SingleColumnGrid
+
 """
 $(TYPEDEF)
 
@@ -65,18 +67,30 @@ function per_column_coefficients(closure)
     adapt(PerColumnCoefficientCollection(coefficients), closure)
     return coefficients
 end
+
+# Per-column arrays have no halo cells. Check again when a closure is reused on another grid.
+function validate_column_grid(grid, values)
+    grid isa SingleColumnGrid || throw(ArgumentError("Per-column coefficients require a grid with topology (Flat, Flat, Bounded)."))
+    columns = (size(grid, 1), size(grid, 2))
+    size(values) == columns || throw(ArgumentError("Got $(size(values)) coefficients for $columns columns."))
+    return nothing
+end
+
+validate_closure_grid(grid, closure) = nothing
+validate_closure_grid(grid, closure::TKEBasedTurbulenceClosure{<:Any, <:Any, <:Any, <:Any, <:PerColumnCoefficient}) =
+    validate_column_grid(grid, closure.minimum_tke.values)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return one closure that holds, in each of its floating-point scalars, the value of that scalar in
 each closure of `closures`, an `(Nx, Ny)` array of closures of one type for the `Nx × Ny` columns
-of the column ensemble `grid`. Each scalar becomes a [`PerColumnCoefficient`](@ref) on the
+of the column ensemble `grid` with topology `(Flat, Flat, Bounded)`. Each scalar becomes a [`PerColumnCoefficient`](@ref) on the
 architecture of `grid`, and column `(i, j)` of a model with this closure integrates `closures[i, j]`.
 """
 function per_column_closure(grid, closures::AbstractMatrix)
     Nx, Ny = size(grid, 1), size(grid, 2)
-    size(closures) == (Nx, Ny) ||
-        throw(ArgumentError("per_column_closure: $(size(closures)) closures for a grid of $Nx × $Ny columns"))
+    validate_column_grid(grid, closures)
     allequal(map(typeof, closures)) ||
         throw(ArgumentError("per_column_closure: the closures must have one type, but they have $(unique(map(typeof, closures)))"))
 
@@ -102,6 +116,13 @@ end
 
 Adapt.adapt_structure(transfer::ArchitectureTransfer, c::PerColumnCoefficient) =
     PerColumnCoefficient(on_architecture(transfer.architecture, c.values))
+
+# Compare the closure structure without reading coefficient arrays on the device.
+struct ColumnTemplate end
+
+Adapt.adapt_structure(::ColumnTemplate, c::PerColumnCoefficient) = zero(eltype(c.values))
+Adapt.adapt_storage(::ColumnTemplate, x::AbstractFloat) = zero(x)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -115,10 +136,10 @@ function set_per_column_coefficients!(closure, closures::AbstractMatrix)
         throw(ArgumentError("set_per_column_coefficients!: the closure has no PerColumnCoefficient; build it with per_column_closure"))
     size(closures) == size(first(coefficients).values) ||
         throw(ArgumentError("set_per_column_coefficients!: $(size(closures)) closures for $(size(first(coefficients).values)) columns"))
+    template = adapt(ColumnTemplate(), closure)
+    all(c -> adapt(ColumnTemplate(), c) === template, closures) ||
+        throw(ArgumentError("Only floating-point coefficient values may change. Rebuild the ensemble with per_column_closure."))
     scalars = map(closure_scalars_in_adapt_order, closures)
-    length(first(scalars)) == length(coefficients) ||
-        throw(ArgumentError("set_per_column_coefficients!: the closures have $(length(first(scalars))) scalars, " *
-                            "the per-column closure $(length(coefficients))"))
 
     for (n, coefficient) in enumerate(coefficients)
         values = map(column_scalars -> column_scalars[n], scalars)

@@ -39,11 +39,14 @@ convert_eltype(::Type{FT}, damping::ColumnStabilityDamping) where FT =
 
 Base.summary(damping::ColumnStabilityDamping{FT}) where FT = "ColumnStabilityDamping{$FT}"
 
+dissipation_summary(damping::ColumnStabilityDamping) = prettysummary(shoc_dissipation_coefficient(damping))
+dissipation_summary(::ColumnStabilityDamping{<:PerColumnCoefficient}) = "per column"
+
 function show_stability_function_lines(io::IO, damping::ColumnStabilityDamping, prefix)
     print(io, prefix, "├── ℂᵘ: ", prettysummary(damping.ℂᵘ), ", ℂᶜ: ", prettysummary(damping.ℂᶜ), '\n',
               prefix, "├── ℂᵝ₁: ", prettysummary(damping.ℂᵝ₁), ", ℂᵝ₂: ", prettysummary(damping.ℂᵝ₂),
                       ", ℂᵝ₃: ", prettysummary(damping.ℂᵝ₃), ", ℂᵝ₄: ", prettysummary(damping.ℂᵝ₄), '\n',
-              prefix, "├── 𝕊ᴰ: ", prettysummary(shoc_dissipation_coefficient(damping)), '\n',
+              prefix, "├── 𝕊ᴰ: ", dissipation_summary(damping), '\n',
               prefix, "└── ℂᴾ: ", prettysummary(damping.ℂᴾ))
     return nothing
 end

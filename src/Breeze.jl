@@ -320,6 +320,9 @@ using .CompressibleEquations: CompressibleDynamics, CompressibleModel, AcousticS
 include("KinematicDriver/KinematicDriver.jl")
 using .KinematicDriver: PrescribedDensity, PrescribedDynamics, KinematicModel
 
+include("single_column_mode.jl")
+using .SingleColumnMode: SingleColumnMode, SingleColumnGrid
+
 include("TimeSteppers/TimeSteppers.jl")
 using .TimeSteppers
 
@@ -340,9 +343,5 @@ using .Forcings
 
 include("VerticalGrids.jl")
 using .VerticalGrids
-
-# Loaded last: single-column / column-ensemble mode extends the dynamics, closure, and model modules.
-include("single_column_mode.jl")
-using .SingleColumnMode: SingleColumnMode, SingleColumnGrid
 
 end # module Breeze

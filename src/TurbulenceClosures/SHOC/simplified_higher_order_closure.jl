@@ -42,10 +42,10 @@ E3SM `shoc.F90` and its published coefficients.
 """
 function SimplifiedHigherOrderClosure(time_discretization = VerticallyImplicitTimeDiscretization(),
                                       FT = Oceananigans.defaults.FloatType;
-                                      mixing_length = BlendedMixingLength(Float64),
-                                      stability_functions = ColumnStabilityDamping(Float64),
+                                      mixing_length = BlendedMixingLength(FT),
+                                      stability_functions = ColumnStabilityDamping(FT),
                                       static_stability = SaturationWeightedStaticStability(CondensateFluxFraction(stratification = MeanLiquidStratification())),
-                                      subgrid_distribution = shoc_distribution(Float64),
+                                      subgrid_distribution = shoc_distribution(FT),
                                       kw...)
 
     return TKEBasedTurbulenceClosure(time_discretization, FT; mixing_length, stability_functions, static_stability,
@@ -84,4 +84,5 @@ function Base.show(io::IO, closure::SimplifiedHigherOrderClosure)
               "│   ├── skewness: ", summary(d.skewness), '\n',
               "│   └── assumed_pdf: ", summary(d.assumed_pdf), '\n')
     print(io, "└── minimum_tke: ", prettysummary(closure.minimum_tke))
+    return nothing
 end

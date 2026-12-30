@@ -28,6 +28,15 @@ include(joinpath(@__DIR__, "per_column_setup.jl"))
         set_per_column_coefficients!(closure, updated)
         @test @allowscalar all(column_closure(i, 1, closure) === updated[i, 1] for i in 1:3)
 
+        # Check every column before mutating any array, even if the scalar counts match.
+        dry = tke_closure(FT, 1, 2; static_stability = DryStaticStability())
+        incompatible = reshape([closures[1], closures[2], dry], 3, 1)
+        @test_throws ArgumentError set_per_column_coefficients!(closure, incompatible)
+        @test @allowscalar all(column_closure(i, 1, closure) === updated[i, 1] for i in 1:3)
+
+        horizontal_grid = RectilinearGrid(default_arch, FT; size=(3, 1, Nz), extent=(3, 1, 2000))
+        @test_throws ArgumentError per_column_closure(horizontal_grid, closures)
+        @test_throws ArgumentError AtmosphereModel(column_grid(FT, 2); closure)
         @test_throws ArgumentError per_column_closure(grid, closures[1:2, :])
         @test_throws ArgumentError per_column_closure(grid, reshape([closures[1], closures[2], SimplifiedHigherOrderClosure(FT)], 3, 1))
     end
@@ -42,6 +51,7 @@ include(joinpath(@__DIR__, "per_column_setup.jl"))
         @test all(closure -> closure isa SimplifiedHigherOrderClosure, closures)
         ensemble = per_column_closure(column_grid(FT, 2), reshape(closures, 2, 1))
         @test ensemble isa SimplifiedHigherOrderClosure
+        @test occursin("𝕊ᴰ: per column", sprint(show, ensemble))
         @test ensemble.stability_functions.ℂᶜ isa PerColumnCoefficient
         test_per_column_equals_single_columns(FT, closures)
     end
