@@ -1,0 +1,22 @@
+Float64-2  LinearDecay    normalised defect 0.0000e+00, surface terms 11
+  maximum gradient = 0.0
+Float64-3  LinearDecay    normalised defect 2.7053e-17, surface terms 11
+  maximum gradient = 5.014757754136446e-16
+Float64-4  LinearDecay    normalised defect 0.0000e+00, surface terms 11
+  maximum gradient = 3.1212361158938065e-16
+Float64-5  LinearDecay    normalised defect 0.0000e+00, surface terms 11
+  maximum gradient = 5.210137926375526e-16
+Float64-6  LinearDecay    normalised defect 3.4551e-17, surface terms 11
+  maximum gradient = 5.470644822694305e-16
+Float32-2  LinearDecay    normalised defect 1.3346e-08, surface terms 5
+  maximum gradient = 0.0
+Float32-3  LinearDecay    normalised defect 1.3517e-08, surface terms 5
+  maximum gradient = 2.251723e-7
+Float32-4  LinearDecay    normalised defect 3.0812e-09, surface terms 5
+  maximum gradient = 1.2749898e-7
+Float32-5  LinearDecay    normalised defect 5.1334e-09, surface terms 5
+  maximum gradient = 3.0961186e-7
+Float32-6  LinearDecay    normalised defect 1.2464e-08, surface terms 5
+  maximum gradient = 3.1719924e-7
+Test Summary:                                | Pass  Total   Time
+Shallow columns and overlapping end stencils |   20     20  13.7s

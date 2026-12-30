@@ -1,0 +1,23 @@
+MatchedTerrain             SSPRungeKutta3             dt= 0.1250  max|w|=1.86099  mass=3.77e-15  ground=0.00e+00
+MatchedTerrain             MultirateInfinitesimalStep dt= 1.0000  max|w|=1.86163  mass=1.33e-15  ground=0.00e+00
+MatchedTerrain             MultirateInfinitesimalStep dt= 0.5000  max|w|=1.86071  mass=0.00e+00  ground=0.00e+00
+Default damping RMS differences, in m/s  0.0719943 -> 0.0725724
+MatchedTerrain             MultirateInfinitesimalStep dt= 1.0000  max|w|=1.86021  mass=6.66e-16  ground=0.00e+00
+MatchedTerrain             MultirateInfinitesimalStep dt= 0.5000  max|w|=1.86072  mass=1.55e-15  ground=0.00e+00
+Damping off RMS differences, in m/s  0.055953 -> 0.042525
+SlopeOutsideInterpolation  SSPRungeKutta3             dt= 0.1250  max|w|=1.86501  mass=3.55e-15  ground=0.00e+00
+SlopeOutsideInterpolation  MultirateInfinitesimalStep dt= 1.0000  max|w|=1.86579  mass=0.00e+00  ground=0.00e+00
+SlopeOutsideInterpolation  MultirateInfinitesimalStep dt= 0.5000  max|w|=1.86483  mass=1.78e-15  ground=0.00e+00
+Default damping RMS differences, in m/s  0.0735616 -> 0.0741468
+SlopeOutsideInterpolation  MultirateInfinitesimalStep dt= 1.0000  max|w|=1.86436  mass=1.33e-15  ground=0.00e+00
+SlopeOutsideInterpolation  MultirateInfinitesimalStep dt= 0.5000  max|w|=1.86472  mass=4.44e-16  ground=0.00e+00
+Damping off RMS differences, in m/s  0.0577671 -> 0.0443733
+SlopeInsideInterpolation   SSPRungeKutta3             dt= 0.1250  max|w|=1.86586  mass=2.44e-15  ground=0.00e+00
+SlopeInsideInterpolation   MultirateInfinitesimalStep dt= 1.0000  max|w|=1.86643  mass=1.55e-15  ground=0.00e+00
+SlopeInsideInterpolation   MultirateInfinitesimalStep dt= 0.5000  max|w|=1.86546  mass=4.44e-16  ground=0.00e+00
+Default damping RMS differences, in m/s  0.0732087 -> 0.073796
+SlopeInsideInterpolation   MultirateInfinitesimalStep dt= 1.0000  max|w|=1.86505  mass=8.88e-16  ground=0.00e+00
+SlopeInsideInterpolation   MultirateInfinitesimalStep dt= 0.5000  max|w|=1.86552  mass=1.33e-15  ground=0.00e+00
+Damping off RMS differences, in m/s  0.0572566 -> 0.0439406
+Test Summary:                         | Pass  Total     Time
+Stratified wind over a ridge with MIS |   63     63  3m52.9s

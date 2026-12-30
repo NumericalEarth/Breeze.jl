@@ -1,0 +1,12 @@
+standard  outside  ratio=1 dt=0.250000  peak_change_pct=34.67911318
+standard  outside  ratio=1 dt=1.000000  peak_change_pct=84.16048716
+standard  inside   ratio=1 dt=0.250000  peak_change_pct=34.73622989
+standard  inside   ratio=1 dt=1.000000  peak_change_pct=83.96302288
+standard  matched  ratio=1 dt=0.250000  peak_change_pct=33.40829211
+standard  matched  ratio=1 dt=1.000000  peak_change_pct=84.27906263
+adaptive  outside  ratio=1 dt=0.250000  peak_change_pct=63.66610773
+adaptive  outside  ratio=1 dt=1.000000  peak_change_pct=86.96368390
+adaptive  inside   ratio=1 dt=0.250000  peak_change_pct=63.36686225
+adaptive  inside   ratio=1 dt=1.000000  peak_change_pct=86.87829004
+adaptive  matched  ratio=1 dt=0.250000  peak_change_pct=64.21184468
+adaptive  matched  ratio=1 dt=1.000000  peak_change_pct=86.99427580

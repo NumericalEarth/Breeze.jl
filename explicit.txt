@@ -1,0 +1,36 @@
+pulse outside  λ=4000 amp=1.0e-06 dt=0.2500 max|ΔE/E|=1.217406e-02 max|ΔM/M|=6.217e-15 wall=0.000e+00
+pulse inside   λ=4000 amp=1.0e-06 dt=0.2500 max|ΔE/E|=9.903556e-03 max|ΔM/M|=5.773e-15 wall=0.000e+00
+pulse matched  λ=4000 amp=1.0e-06 dt=0.2500 max|ΔE/E|=8.808685e-03 max|ΔM/M|=6.217e-15 wall=0.000e+00
+pulse outside  λ=4000 amp=1.0e-06 dt=0.1250 max|ΔE/E|=6.629112e-03 max|ΔM/M|=5.329e-15 wall=0.000e+00
+pulse inside   λ=4000 amp=1.0e-06 dt=0.1250 max|ΔE/E|=4.007744e-03 max|ΔM/M|=5.995e-15 wall=0.000e+00
+pulse matched  λ=4000 amp=1.0e-06 dt=0.1250 max|ΔE/E|=1.131555e-03 max|ΔM/M|=5.329e-15 wall=0.000e+00
+pulse outside  λ=4000 amp=1.0e-06 dt=0.0625 max|ΔE/E|=6.286518e-03 max|ΔM/M|=4.663e-15 wall=0.000e+00
+pulse inside   λ=4000 amp=1.0e-06 dt=0.0625 max|ΔE/E|=3.251508e-03 max|ΔM/M|=4.885e-15 wall=0.000e+00
+pulse matched  λ=4000 amp=1.0e-06 dt=0.0625 max|ΔE/E|=1.423258e-04 max|ΔM/M|=4.663e-15 wall=0.000e+00
+pulse outside  λ=4000 amp=1.0e-05 dt=0.0625 max|ΔE/E|=6.282738e-03 max|ΔM/M|=5.107e-15 wall=0.000e+00
+pulse inside   λ=4000 amp=1.0e-05 dt=0.0625 max|ΔE/E|=3.254974e-03 max|ΔM/M|=5.329e-15 wall=0.000e+00
+pulse matched  λ=4000 amp=1.0e-05 dt=0.0625 max|ΔE/E|=1.458969e-04 max|ΔM/M|=4.885e-15 wall=0.000e+00
+pulse outside  λ=8000 amp=1.0e-06 dt=0.0625 max|ΔE/E|=4.459624e-03 max|ΔM/M|=1.121e-14 wall=0.000e+00
+pulse inside   λ=8000 amp=1.0e-06 dt=0.0625 max|ΔE/E|=3.112552e-03 max|ΔM/M|=1.155e-14 wall=0.000e+00
+pulse matched  λ=8000 amp=1.0e-06 dt=0.0625 max|ΔE/E|=1.423569e-04 max|ΔM/M|=1.121e-14 wall=0.000e+00
+Test Summary:  | Pass  Total     Time
+Acoustic pulse |   10     10  1m00.5s
+mountain outside  n= 64 t=120.00 s wmax=1.86502 m/s 1.2243 ms/step
+mountain inside   n= 64 t=120.00 s wmax=1.86587 m/s 1.4319 ms/step
+mountain matched  n= 64 t=120.00 s wmax=1.86098 m/s 1.3946 ms/step
+mountain outside  n=192 t=120.00 s wmax=2.13161 m/s 13.1685 ms/step
+  outside  vs outside ×3 RMS all/interior/wall, max (m/s) 0.084447 0.08647 0.059507 0.28076
+  inside   vs outside ×3 RMS all/interior/wall, max (m/s) 0.084174 0.086188 0.059449 0.28032
+  matched  vs outside ×3 RMS all/interior/wall, max (m/s) 0.083759 0.085736 0.060368 0.27607
+mountain matched  n=192 t=120.00 s wmax=2.14731 m/s 15.0423 ms/step
+  outside  vs matched ×3 RMS all/interior/wall, max (m/s) 0.084402 0.086369 0.061926 0.28165
+  inside   vs matched ×3 RMS all/interior/wall, max (m/s) 0.084126 0.086083 0.061863 0.28121
+  matched  vs matched ×3 RMS all/interior/wall, max (m/s) 0.0837 0.085622 0.062642 0.28002
+mountain outside  n=320 t=120.00 s wmax=2.17070 m/s 37.2862 ms/step
+  outside  vs outside ×5 RMS all/interior/wall, max (m/s) 0.091405 0.093591 0.064567 0.32039
+  inside   vs outside ×5 RMS all/interior/wall, max (m/s) 0.091137 0.093314 0.064508 0.32061
+  matched  vs outside ×5 RMS all/interior/wall, max (m/s) 0.090627 0.09276 0.065553 0.32418
+mountain matched  n=320 t=120.00 s wmax=2.19412 m/s 44.1027 ms/step
+  outside  vs matched ×5 RMS all/interior/wall, max (m/s) 0.09144 0.093562 0.067496 0.31919
+  inside   vs matched ×5 RMS all/interior/wall, max (m/s) 0.091173 0.093286 0.067434 0.31942
+  matched  vs matched ×5 RMS all/interior/wall, max (m/s) 0.090659 0.092728 0.068382 0.32299

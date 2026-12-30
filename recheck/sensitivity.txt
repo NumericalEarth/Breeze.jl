@@ -1,0 +1,29 @@
+outside   h=250 m dt=2.00 s n= 4  max|ΔE|/E₀= 20.478937%   mass=5.77e-15  wall=0.00e+00
+inside    h=250 m dt=2.00 s n= 4  max|ΔE|/E₀= 20.571230%   mass=5.33e-15  wall=0.00e+00
+matched   h=250 m dt=2.00 s n= 4  max|ΔE|/E₀= 20.507331%   mass=5.55e-15  wall=0.00e+00
+outside   h=  0 m dt=1.00 s n= 4  max|ΔE|/E₀=  4.177165%   mass=9.10e-15  wall=0.00e+00
+inside    h=  0 m dt=1.00 s n= 4  max|ΔE|/E₀=  4.177165%   mass=9.10e-15  wall=0.00e+00
+matched   h=  0 m dt=1.00 s n= 4  max|ΔE|/E₀=  4.177165%   mass=9.10e-15  wall=0.00e+00
+outside   h=500 m dt=1.00 s n= 4  max|ΔE|/E₀=  4.471383%   mass=2.66e-15  wall=0.00e+00
+inside    h=500 m dt=1.00 s n= 4  max|ΔE|/E₀=  4.448695%   mass=2.89e-15  wall=0.00e+00
+matched   h=500 m dt=1.00 s n= 4  max|ΔE|/E₀=  4.222553%   mass=2.89e-15  wall=0.00e+00
+outside   h=125 m dt=1.00 s n= 4  max|ΔE|/E₀=  4.014492%   mass=7.88e-15  wall=0.00e+00
+inside    h=125 m dt=1.00 s n= 4  max|ΔE|/E₀=  4.141674%   mass=7.88e-15  wall=0.00e+00
+matched   h=125 m dt=1.00 s n= 4  max|ΔE|/E₀=  4.180050%   mass=7.88e-15  wall=0.00e+00
+outside   h=250 m dt=1.00 s n= 8  max|ΔE|/E₀=  3.911242%   mass=5.77e-15  wall=0.00e+00
+inside    h=250 m dt=1.00 s n= 8  max|ΔE|/E₀=  4.065072%   mass=5.77e-15  wall=0.00e+00
+matched   h=250 m dt=1.00 s n= 8  max|ΔE|/E₀=  4.133686%   mass=5.77e-15  wall=0.00e+00
+outside   h=250 m dt=1.00 s n=16  max|ΔE|/E₀=  3.874456%   mass=6.22e-15  wall=0.00e+00
+inside    h=250 m dt=1.00 s n=16  max|ΔE|/E₀=  4.026951%   mass=5.77e-15  wall=0.00e+00
+matched   h=250 m dt=1.00 s n=16  max|ΔE|/E₀=  4.098207%   mass=6.00e-15  wall=0.00e+00
+outside   h=  0 m dt=0.25 s n= 4  max|ΔE|/E₀=  0.076526%   mass=8.66e-15  wall=0.00e+00
+inside    h=  0 m dt=0.25 s n= 4  max|ΔE|/E₀=  0.076526%   mass=8.66e-15  wall=0.00e+00
+matched   h=  0 m dt=0.25 s n= 4  max|ΔE|/E₀=  0.076526%   mass=8.66e-15  wall=0.00e+00
+outside   h=125 m dt=0.25 s n= 4  max|ΔE|/E₀=  0.240455%   mass=8.33e-15  wall=0.00e+00
+inside    h=125 m dt=0.25 s n= 4  max|ΔE|/E₀=  0.155426%   mass=7.88e-15  wall=0.00e+00
+matched   h=125 m dt=0.25 s n= 4  max|ΔE|/E₀=  0.076550%   mass=8.10e-15  wall=0.00e+00
+outside   h=500 m dt=0.25 s n= 4  max|ΔE|/E₀=  1.458109%   mass=2.22e-15  wall=0.00e+00
+inside    h=500 m dt=0.25 s n= 4  max|ΔE|/E₀=  0.919683%   mass=2.66e-15  wall=0.00e+00
+matched   h=500 m dt=0.25 s n= 4  max|ΔE|/E₀=  0.077424%   mass=2.66e-15  wall=0.00e+00
+Test Summary:                        | Pass  Total     Time
+MIS over flat and corrugated terrain |   29     29  2m46.4s

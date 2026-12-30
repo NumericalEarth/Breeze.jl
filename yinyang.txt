@@ -1,0 +1,7 @@
+separate_panels=false  MethodError: no method matching iterate(::MultiRegionObject{Tuple{Array{Float64, 3}, Array{Float64, 3}}})
+  materialize_formulation! at materialize_terrain.jl:122
+  materialize_terrain! at materialize_terrain.jl:77
+separate_panels=true  FieldError: type Nothing has no field `rank`; Nothing has no fields at all.
+  terrain_height_field at materialize_terrain.jl:88
+  materialize_formulation! at materialize_terrain.jl:121
+  materialize_terrain! at materialize_terrain.jl:77

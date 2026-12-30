@@ -1,0 +1,10 @@
+explicit  outside  ratio=1 dt=0.062500  peak_change_pct=0.62865176
+explicit  outside  ratio=3 dt=0.083333  peak_change_pct=0.02245958
+explicit  outside  ratio=5 dt=0.050000  peak_change_pct=0.00904384
+explicit  matched  ratio=1 dt=0.062500  peak_change_pct=0.01423258
+explicit  matched  ratio=3 dt=0.083333  peak_change_pct=0.00948814
+explicit  matched  ratio=5 dt=0.050000  peak_change_pct=0.00209648
+explicit  inside   ratio=1 dt=0.062500  peak_change_pct=0.32515081
+undamped  outside  ratio=1 dt=0.250000  peak_change_pct=0.63784643
+undamped  inside   ratio=1 dt=0.250000  peak_change_pct=0.37523937
+undamped  matched  ratio=1 dt=0.250000  peak_change_pct=0.07663480

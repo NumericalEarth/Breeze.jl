@@ -1,0 +1,17 @@
+pulse outside  λ=4000 amp=1.0e-06 dt=1.0000 max|ΔE/E|=3.969446e-02 max|ΔM/M|=5.773e-15 wall=0.000e+00
+pulse inside   λ=4000 amp=1.0e-06 dt=1.0000 max|ΔE/E|=4.124504e-02 max|ΔM/M|=5.551e-15 wall=0.000e+00
+pulse matched  λ=4000 amp=1.0e-06 dt=1.0000 max|ΔE/E|=4.188671e-02 max|ΔM/M|=6.217e-15 wall=0.000e+00
+pulse outside  λ=4000 amp=1.0e-06 dt=0.5000 max|ΔE/E|=1.011639e-02 max|ΔM/M|=5.773e-15 wall=0.000e+00
+pulse inside   λ=4000 amp=1.0e-06 dt=0.5000 max|ΔE/E|=7.761496e-03 max|ΔM/M|=5.995e-15 wall=0.000e+00
+pulse matched  λ=4000 amp=1.0e-06 dt=0.5000 max|ΔE/E|=5.910831e-03 max|ΔM/M|=5.551e-15 wall=0.000e+00
+pulse outside  λ=4000 amp=1.0e-06 dt=0.2500 max|ΔE/E|=6.378464e-03 max|ΔM/M|=5.773e-15 wall=0.000e+00
+pulse inside   λ=4000 amp=1.0e-06 dt=0.2500 max|ΔE/E|=3.752394e-03 max|ΔM/M|=5.329e-15 wall=0.000e+00
+pulse matched  λ=4000 amp=1.0e-06 dt=0.2500 max|ΔE/E|=7.663480e-04 max|ΔM/M|=6.217e-15 wall=0.000e+00
+pulse outside  λ=4000 amp=1.0e-05 dt=0.2500 max|ΔE/E|=6.381829e-03 max|ΔM/M|=5.995e-15 wall=0.000e+00
+pulse inside   λ=4000 amp=1.0e-05 dt=0.2500 max|ΔE/E|=3.755783e-03 max|ΔM/M|=6.661e-15 wall=0.000e+00
+pulse matched  λ=4000 amp=1.0e-05 dt=0.2500 max|ΔE/E|=7.698196e-04 max|ΔM/M|=6.439e-15 wall=0.000e+00
+pulse outside  λ=8000 amp=1.0e-06 dt=0.2500 max|ΔE/E|=4.307181e-03 max|ΔM/M|=1.033e-14 wall=0.000e+00
+pulse inside   λ=8000 amp=1.0e-06 dt=0.2500 max|ΔE/E|=3.014658e-03 max|ΔM/M|=1.033e-14 wall=0.000e+00
+pulse matched  λ=8000 amp=1.0e-06 dt=0.2500 max|ΔE/E|=7.631924e-04 max|ΔM/M|=1.077e-14 wall=0.000e+00
+Test Summary:  | Pass  Total     Time
+Acoustic pulse |   10     10  1m56.7s

@@ -1,0 +1,29 @@
+Test Summary:      | Pass  Total  Time
+Identical controls |  144    144  0.1s
+RMS ratio prototype / revised. A value above one favors the revision.
+exp4                  11 better,  0 tied,  1 worse  min 0.916 median 1.253 max 1.733
+exp8                  12 better,  0 tied,  0 worse  min 1.348 median 1.873 max 3.125
+exp16                 12 better,  0 tied,  0 worse  min 2.236 median 3.153 max 6.21
+sine                  11 better,  0 tied,  1 worse  min 0.985 median 1.17 max 1.615
+tanh                  12 better,  0 tied,  0 worse  min 1.003 median 1.028 max 1.592
+all except quadratic  58 better,  0 tied,  2 worse  min 0.916 median 1.354 max 6.21
+RMS ratio outside / revised. A value above one favors the revision.
+exp4                   0 better,  3 tied,  9 worse  min 0.2424 median 0.6685 max 1
+exp8                   0 better,  3 tied,  9 worse  min 0.4492 median 0.8575 max 1
+exp16                  6 better,  3 tied,  3 worse  min 0.7344 median 1.191 max 2.384
+sine                   9 better,  3 tied,  0 worse  min 1 median 1.139 max 1.419
+tanh                   9 better,  3 tied,  0 worse  min 1 median 1.016 max 1.142
+all except quadratic  24 better, 15 tied, 21 worse  min 0.2424 median 1 max 2.384
+RMS ratio inside / revised. A value above one favors the revision.
+exp4                  12 better,  0 tied,  0 worse  min 33.73 median 66.24 max 141.1
+exp8                  12 better,  0 tied,  0 worse  min 129 median 248.6 max 509.5
+exp16                 12 better,  0 tied,  0 worse  min 502.4 median 943.5 max 1916
+sine                  12 better,  0 tied,  0 worse  min 31.23 median 57.7 max 127.5
+tanh                  12 better,  0 tied,  0 worse  min 5.017 median 9.155 max 13.76
+all except quadratic  60 better,  0 tied,  0 worse  min 5.017 median 101.9 max 1916
+prototype peak quadratic residual 0.0013463
+revised peak quadratic residual 6.7363e-15
+LinearDecay stretch=0.0 exponential 8 km   0.00013796 3.3781e-05 7.9633e-06    rates 2.030 2.085
+LinearDecay stretch=0.5 exponential 8 km   7.6967e-05 1.9348e-05 4.7941e-06    rates 1.992 2.013
+TwoLevelDecay stretch=0.0 exponential 8 km   9.2397e-05 2.3373e-05 5.902e-06    rates 1.983 1.986
+TwoLevelDecay stretch=0.5 exponential 8 km   4.1085e-05 1.0071e-05 2.9435e-06    rates 2.028 1.775

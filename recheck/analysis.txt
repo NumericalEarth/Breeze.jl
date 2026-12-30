@@ -1,0 +1,42 @@
+
+Reference outside 3x
+   method      dt       outside        inside       matched   reduction (%)
+ explicit  0.0625      0.217750      0.218712      0.215890         +0.8544
+ undamped  0.2500      0.220364      0.221285      0.218508         +0.8422
+ standard  0.2500      0.839844      0.840136      0.840201         -0.0426
+ standard  1.0000      0.635248      0.635511      0.635801         -0.0869
+ adaptive  0.2500      0.757440      0.757657      0.757833         -0.0519
+ adaptive  1.0000      0.543226      0.543482      0.543782         -0.1023
+
+Reference matched 3x
+   method      dt       outside        inside       matched   reduction (%)
+ explicit  0.0625      0.217945      0.218839      0.215874         +0.9502
+ undamped  0.2500      0.220554      0.221408      0.218491         +0.9352
+ standard  0.2500      0.839912      0.840203      0.840269         -0.0425
+ standard  1.0000      0.635327      0.635586      0.635871         -0.0857
+ adaptive  0.2500      0.757516      0.757731      0.757906         -0.0516
+ adaptive  1.0000      0.543294      0.543543      0.543832         -0.0991
+
+Reference outside 5x
+   method      dt       outside        inside       matched   reduction (%)
+ explicit  0.0625      0.233330      0.234197      0.231407         +0.8244
+ undamped  0.2500      0.235895      0.236723      0.233975         +0.8139
+ standard  0.2500      0.840497      0.840810      0.840858         -0.0429
+ standard  1.0000      0.636473      0.636770      0.637030         -0.0876
+ adaptive  0.2500      0.758304      0.758549      0.758702         -0.0525
+ adaptive  1.0000      0.544685      0.544970      0.545240         -0.1018
+
+Reference matched 5x
+   method      dt       outside        inside       matched   reduction (%)
+ explicit  0.0625      0.233378      0.234231      0.231393         +0.8502
+ undamped  0.2500      0.235941      0.236756      0.233961         +0.8391
+ standard  0.2500      0.840523      0.840836      0.840884         -0.0429
+ standard  1.0000      0.636501      0.636797      0.637056         -0.0871
+ adaptive  0.2500      0.758332      0.758577      0.758729         -0.0524
+ adaptive  1.0000      0.544707      0.544990      0.545256         -0.1007
+Relative difference between the two 3x references 0.002409
+Relative difference between the two 5x references 0.000864
+Relative difference between 3x and 5x outside references 0.018603
+Relative difference between 3x and 5x matched references 0.018523
+Test Summary:          | Pass  Total  Time
+Pressure field samples |  144    144  0.9s

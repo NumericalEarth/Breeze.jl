@@ -1,0 +1,16 @@
+xz         LinearDecay    normalised defect 5.6125e-17, surface terms 11
+xz         TwoLevelDecay  normalised defect 1.8664e-17, surface terms 11
+yz         LinearDecay    normalised defect 8.5195e-18, surface terms 11
+yz         TwoLevelDecay  normalised defect 1.3305e-17, surface terms 11
+periodic   LinearDecay    normalised defect 4.6898e-17, surface terms 12
+periodic   TwoLevelDecay  normalised defect 1.5629e-17, surface terms 12
+box        LinearDecay    normalised defect 1.6668e-17, surface terms 11
+box        TwoLevelDecay  normalised defect 1.6665e-17, surface terms 11
+region     LinearDecay    normalised defect 0.0000e+00, surface terms 11
+region     TwoLevelDecay  normalised defect 0.0000e+00, surface terms 11
+sphere     LinearDecay    normalised defect 3.7303e-17, surface terms 10
+sphere     TwoLevelDecay  normalised defect 9.3229e-17, surface terms 10
+rotated    LinearDecay    normalised defect 3.5733e-18, surface terms 8
+rotated    TwoLevelDecay  normalised defect 1.7865e-17, surface terms 8
+Test Summary:                        | Pass  Total   Time
+Projected pressure work across grids |   14     14  27.6s

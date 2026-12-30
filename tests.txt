@@ -1,0 +1,61 @@
+Breeze 16e010706a1f2d14d11df9fd939606bb00a758b5
+Julia 1.13.2, Oceananigans 0.120.1, CPU
+
+Package tests
+Test (Worker)                            time (s)   GC (s)   GC %     Alloc (MB)   RSS (MB)
+terrain_following_metrics          (4) │   105.38 │   3.03 │  2.9 │   11344.14 │  1500.00 │
+terrain_following_latlon           (3) │   145.84 │   4.39 │  3.0 │   14954.70 │  2014.03 │
+terrain_following_split_explicit   (2) │   387.78 │  10.34 │  2.7 │   37800.99 │  2469.06 │
+quality_assurance                  (1) │   390.71 │   5.38 │  1.4 │   14058.28 │  1801.03 │
+Test Summary: |  Pass  Total     Time
+  Overall     | 15855  15855  6m35.1s
+
+Standalone simulations and checks
+
+profiles.jl
+Test Summary:                          | Pass  Total   Time
+Nonlinear profiles on diagonal terrain |  228    228  20.1s
+
+comparison.txt
+Test Summary:      | Pass  Total  Time
+Identical controls |  144    144  0.1s
+
+recheck/gradient.jl
+Test Summary:                          | Pass  Total   Time
+Horizontally uniform pressure profiles |   98     98  12.8s
+
+work.txt
+Test Summary:                        | Pass  Total   Time
+Projected pressure work across grids |   14     14  27.6s
+
+shallow.txt
+Test Summary:                                | Pass  Total   Time
+Shallow columns and overlapping end stencils |   20     20  13.7s
+
+grids.txt
+Test Summary:                | Pass  Total      Time
+Matched MIS on terrain grids |   84     84  11m44.1s
+
+explicit.txt
+Test Summary:  | Pass  Total     Time
+Acoustic pulse |   10     10  1m00.5s
+
+mis/results.txt
+Test Summary:  | Pass  Total     Time
+Acoustic pulse |   10     10  1m56.7s
+
+mis/wave.txt
+Test Summary:                         | Pass  Total     Time
+Stratified wind over a ridge with MIS |   63     63  3m52.9s
+
+recheck/sensitivity.txt
+Test Summary:                        | Pass  Total     Time
+MIS over flat and corrugated terrain |   29     29  2m46.4s
+
+recheck/analysis.txt
+Test Summary:          | Pass  Total  Time
+Pressure field samples |  144    144  0.9s
+
+recheck/movie_samples.jl
+Test Summary:                        | Pass  Total   Time
+Animation matches pressure snapshots |    4      4  47.3s

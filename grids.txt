@@ -1,0 +1,16 @@
+xz       LinearDecay    MultirateInfinitesimalStep   Gz 0.000e+00 rest 0.000e+00 mass 5.551e-16 wall 0.000e+00 transform 0.000e+00 speed 0.005051
+xz       TwoLevelDecay  MultirateInfinitesimalStep   Gz 0.000e+00 rest 0.000e+00 mass 4.441e-16 wall 0.000e+00 transform 0.000e+00 speed 0.005305
+yz       LinearDecay    MultirateInfinitesimalStep   Gz 0.000e+00 rest 0.000e+00 mass 5.551e-16 wall 0.000e+00 transform 0.000e+00 speed 0.005051
+yz       TwoLevelDecay  MultirateInfinitesimalStep   Gz 0.000e+00 rest 0.000e+00 mass 4.441e-16 wall 0.000e+00 transform 0.000e+00 speed 0.005305
+periodic LinearDecay    MultirateInfinitesimalStep   Gz 2.691e-18 rest 0.000e+00 mass 3.664e-15 wall 0.000e+00 transform 0.000e+00 speed 0.003198
+periodic TwoLevelDecay  MultirateInfinitesimalStep   Gz 6.542e-19 rest 0.000e+00 mass 1.110e-15 wall 0.000e+00 transform 0.000e+00 speed 0.003181
+box      LinearDecay    MultirateInfinitesimalStep   Gz 2.421e-18 rest 0.000e+00 mass 2.220e-16 wall 0.000e+00 transform 0.000e+00 speed 0.003305
+box      TwoLevelDecay  MultirateInfinitesimalStep   Gz 3.119e-19 rest 0.000e+00 mass 1.110e-15 wall 0.000e+00 transform 0.000e+00 speed 0.003367
+region   LinearDecay    MultirateInfinitesimalStep   Gz 0.000e+00 rest 0.000e+00 mass 1.110e-15 wall 0.000e+00 transform 0.000e+00 speed 0.002748
+region   TwoLevelDecay  MultirateInfinitesimalStep   Gz 3.463e-19 rest 0.000e+00 mass 3.220e-15 wall 0.000e+00 transform 0.000e+00 speed 0.002777
+sphere   LinearDecay    MultirateInfinitesimalStep   Gz 0.000e+00 rest 0.000e+00 mass 4.441e-16 wall 0.000e+00 transform 0.000e+00 speed 0.001567
+sphere   TwoLevelDecay  MultirateInfinitesimalStep   Gz 0.000e+00 rest 0.000e+00 mass 1.665e-15 wall 0.000e+00 transform 0.000e+00 speed 0.001593
+rotated  LinearDecay    MultirateInfinitesimalStep   Gz 2.135e-18 rest 0.000e+00 mass 1.554e-15 wall 0.000e+00 transform 0.000e+00 speed 0.003274
+rotated  TwoLevelDecay  MultirateInfinitesimalStep   Gz 5.263e-19 rest 0.000e+00 mass 1.332e-15 wall 0.000e+00 transform 0.000e+00 speed 0.003339
+Test Summary:                | Pass  Total      Time
+Matched MIS on terrain grids |   84     84  11m44.1s
