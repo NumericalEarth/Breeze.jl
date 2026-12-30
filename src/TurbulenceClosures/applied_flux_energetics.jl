@@ -89,7 +89,6 @@ end
         cl.b_qᵛ[i, j, k] = b_qᵛ
         cl.b_qˡ[i, j, k] = b_qˡ
         cl.b_qⁱ[i, j, k] = b_qⁱ
-        store!(cl, Val(:b_qᶜ), condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k, cl, s), i, j, k)
         cl.ĉᵖΠ[i, j, k] = ĉᵖ * Π
     end
 end
@@ -763,17 +762,24 @@ end
     @inbounds begin
         cl.cell_c_q[i, j, k] = c_q
         cl.cell_c_θ[i, j, k] = c_θ
-        if haskey(cl, :cell_Dⁱ)
-            linⁱ = cell_saturation_linearization(ice_saturation_thermodynamics(thermodynamics), i, j, k, grid, s, θ)
-            ω = cell_phase_relaxation_rates(i, j, k, grid, s)
-            cl.cell_vⁱ_q[i, j, k] = linⁱ.v_q
-            cl.cell_vⁱ_θ[i, j, k] = linⁱ.v_θ
-            cl.cell_Dⁱ[i, j, k] = linⁱ.D
-            cl.cell_ωˡ[i, j, k] = ω.ωˡ
-            cl.cell_ωᵈⁱ[i, j, k] = ω.ωᵈⁱ
-            cl.cell_ωʷⁱ[i, j, k] = ω.ωʷⁱ
-        end
     end
+    store_phase_relaxation!(Val(reads_phase_relaxation_rates(s.microphysics)), cl, i, j, k, grid, s, thermodynamics, θ)
+end
+
+@inline store_phase_relaxation!(::Val{false}, args...) = nothing
+
+@inline function store_phase_relaxation!(::Val{true}, cl, i, j, k, grid, s, thermodynamics, θ)
+    linⁱ = cell_saturation_linearization(ice_saturation_thermodynamics(thermodynamics), i, j, k, grid, s, θ)
+    ω = cell_phase_relaxation_rates(i, j, k, grid, s)
+    @inbounds begin
+        cl.cell_vⁱ_q[i, j, k] = linⁱ.v_q
+        cl.cell_vⁱ_θ[i, j, k] = linⁱ.v_θ
+        cl.cell_Dⁱ[i, j, k] = linⁱ.D
+        cl.cell_ωˡ[i, j, k] = ω.ωˡ
+        cl.cell_ωᵈⁱ[i, j, k] = ω.ωᵈⁱ
+        cl.cell_ωʷⁱ[i, j, k] = ω.ωʷⁱ
+    end
+    return nothing
 end
 
 store_cell_saturation_thermodynamics!(fields, model, parameters) = nothing
@@ -788,8 +794,10 @@ end
 # Reuse the saturation derivatives evaluated when computing the subgrid distribution.
 @inline stored_saturated_condensate_coefficients(cl, i, j, k) = @inbounds (cl.cell_c_q[i, j, k], cl.cell_c_θ[i, j, k])
 
-@inline function stored_ice_saturated_condensate_coefficients(cl, i, j, k)
-    haskey(cl, :cell_Dⁱ) || return (zero(eltype(cl.cell_c_q)), zero(eltype(cl.cell_c_q)))
+# Those over ice, which an instantaneous phase relaxation does not read
+@inline stored_ice_saturated_condensate_coefficients(::Val{true}, cl, i, j, k) = (zero(eltype(cl.cell_c_q)), zero(eltype(cl.cell_c_q)))
+
+@inline function stored_ice_saturated_condensate_coefficients(::Val{false}, cl, i, j, k)
     @inbounds Dⁱ = cl.cell_Dⁱ[i, j, k]
     return @inbounds (cl.cell_vⁱ_q[i, j, k] / Dⁱ, cl.cell_vⁱ_θ[i, j, k] / Dⁱ)
 end
@@ -880,6 +888,7 @@ end
 
 @inline function latent_correctionᶜᶜᶠ(stratification, i, j, k, grid, closure_ij, closure_fields, velocities, s, qʷ, θʷ, e, thermodynamics, cl,
                                       aʷ)
+    instantaneous = Val(AtmosphereModels.instantaneous_phase_relaxation(s.microphysics))
     @inbounds begin
         θ⁺ = θʷ[i, j, k]
         θ⁻ = θʷ[i, j, k-1]
@@ -888,8 +897,8 @@ end
         Δz = Δzᶜᶜᶠ(i, j, k, grid)
         c_q⁺, c_θ⁺ = stored_saturated_condensate_coefficients(cl, i, j, k)
         c_q⁻, c_θ⁻ = stored_saturated_condensate_coefficients(cl, i, j, k-1)
-        c_qⁱ⁺, c_θⁱ⁺ = stored_ice_saturated_condensate_coefficients(cl, i, j, k)
-        c_qⁱ⁻, c_θⁱ⁻ = stored_ice_saturated_condensate_coefficients(cl, i, j, k-1)
+        c_qⁱ⁺, c_θⁱ⁺ = stored_ice_saturated_condensate_coefficients(instantaneous, cl, i, j, k)
+        c_qⁱ⁻, c_θⁱ⁻ = stored_ice_saturated_condensate_coefficients(instantaneous, cl, i, j, k-1)
         c_q = (c_q⁺ + c_q⁻) / 2
         c_θ = (c_θ⁺ + c_θ⁻) / 2
         c_qⁱ = (c_qⁱ⁺ + c_qⁱ⁻) / 2
@@ -904,7 +913,6 @@ end
         bˡᵛ = (cl.b_qˡ[i, j, k] + cl.b_qˡ[i, j, k-1] - bᵛ) / 2
     end
     tₑ = face_eddy_time(i, j, k, grid, closure_ij, closure_fields, velocities, e)
-    instantaneous = Val(AtmosphereModels.instantaneous_phase_relaxation(s.microphysics))
     η, ηⁱ, ηʷⁱ = saturated_response_sharesᶜᶜᶠ(instantaneous, tₑ, aʷ, i, j, k, grid, s, cl)
     ΔN²ᴸ = η * bᶜᵛ * (∂z_qᶜ - aʷ * ∂z_s) - ηⁱ * bⁱᵛ * ∂z_sⁱ - ηʷⁱ * bˡᵛ * ∂z_s
     return (; ΔN²ᴸ)
@@ -913,7 +921,6 @@ end
 @inline function store_latent_correction!(stratification, cl, i, j, k, interior, aʷ, L)
     FT = typeof(L.ΔN²ᴸ)
     @inbounds begin
-        store!(cl, Val(:aʷ), ifelse(interior, aʷ, zero(FT)), i, j, k)
         cl.ΔN²ᴸ[i, j, k] = ifelse(interior, L.ΔN²ᴸ, zero(FT))
     end
     return nothing

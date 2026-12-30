@@ -236,18 +236,17 @@ end
     μⁱ₂, σⁱ₂, ∂ⁱ₂ = component_vapor_excess_moments(thermodynamics, p, θˡⁱ₂, qᵗ₂, θˡⁱ′²₂, qᵗ′²₂, σθ₂, σq₂, r, ice)
     r₁ = component_excess_correlation(qᵗ′²₁, θˡⁱ′²₁, σθ₁, σq₁, r, ∂₁, ∂ⁱ₁, σ₁, σⁱ₁)
     r₂ = component_excess_correlation(qᵗ′²₂, θˡⁱ′²₂, σθ₂, σq₂, r, ∂₂, ∂ⁱ₂, σ₂, σⁱ₂)
-    return a, μ₁, μ₂, σ₁, σ₂, μⁱ₁, μⁱ₂, σⁱ₁, σⁱ₂, r₁, r₂
+    return (; a₁ = a, μ₁, μ₂, σ₁, σ₂, μⁱ₁, μⁱ₂, σⁱ₁, σⁱ₂, 𝕏ⁱ₁ = r₁, 𝕏ⁱ₂ = r₂)
 end
 
-# The mixture statistics of the PDF and the components of the vapor excess, from one evaluation of the components: the
-# statistics of the excess over liquid and over ice of each component, followed by its potential liquid, the width of
-# that and its water, (s₁, s₂, σₛ₁, σₛ₂, qᵗ₁, qᵗ₂)
+# The mixture statistics of the PDF, and the potential liquid and the vapor excess over liquid and over ice of its components, from
+# one evaluation of the components
 @inline function assumed_pdf_and_components(pdf::ComponentDoubleGaussianPDF, thermodynamics, zᶠ⁺, zᶠ⁻, zᶜ, p, θˡⁱ, w, qᵗ, w′²,
                                             moments_below, moments_above)
     c = double_gaussian_components(pdf, zᶠ⁺, zᶠ⁻, zᶜ, θˡⁱ, w, qᵗ, w′², moments_below, moments_above)
     e = component_potential_liquid(thermodynamics, p, c)
     statistics = mixture_statistics(thermodynamics, p, θˡⁱ, w, qᵗ, c, e)
-    return statistics, (component_vapor_excess(thermodynamics, p, c)..., e.s₁, e.s₂, e.σₛ₁, e.σₛ₂, e.qᵗ₁, e.qᵗ₂)
+    return statistics, e, component_vapor_excess(thermodynamics, p, c)
 end
 
 # The cloud fraction and condensate of the PDF and the potential liquid of its components
