@@ -3045,7 +3045,7 @@ interval that need not match that timescale:
 For multirate infinitesimal steps with diagonal ``β`` and only first-subdiagonal entries
 in ``α`` and ``γ``, the slow stage applies its tendency over ``β_{ii} Δt``. Implicit
 relaxation and sink budgets use that interval and start from
-``(1-w_i) U^n + w_i Y_{i-1}``, where ``w_i = α_{i,i-1} + γ_{i,i-1}`` after stage 1.
+``(1-ψ_i) U^n + ψ_i Y_{i-1}``, where ``ψ_i = α_{i,i-1} + γ_{i,i-1}`` after stage 1.
 The first stage starts at ``U^n``. The rate state already includes the external forcing
 up to ``c_{i-1} Δt``, so the liquid update adds ``A^l (c_i - c_{i-1}) Δt``.
 This correction can be negative, as in stage 2 of `:ConvexLinearMIS6`.

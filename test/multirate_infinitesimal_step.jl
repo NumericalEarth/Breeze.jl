@@ -422,9 +422,9 @@ end
         stage = StageStart(model, fields -> (; fields.ρqᵛ))
         start = @allowscalar stage_start_value(1, 1, 1, stage, Val(:ρqᵛ))
         if isdiag(β)
-            w = i == 1 ? 1 : α[i, i-1] + γ[i, i-1]
+            ψ = i == 1 ? 1 : α[i, i-1] + γ[i, i-1]
             previous = i == 1 ? 0 : c[i-1]
-            @test start ≈ 2 + w
+            @test start ≈ 2 + ψ
             @test stage.Δt ≈ β[i, i] * Δt
             @test stage.Δt - stage.elapsed ≈ (c[i] - previous) * Δt
         else

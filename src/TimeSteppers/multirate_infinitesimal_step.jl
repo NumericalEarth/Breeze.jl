@@ -206,8 +206,8 @@ is_diagonal(β) = all(i == j || negligible(β[i, j], β) for i in axes(β, 1), j
 # stage before it alone.
 is_first_subdiagonal(A) = all(j == i - 1 || negligible(A[i, j], A) for i in axes(A, 1), j in axes(A, 2))
 
-# For a slow variable, the α and γ contributions combine before the new tendency acts:
-# Yᵢ = (1 - wᵢ) Uⁿ + wᵢ Yᵢ₋₁ + βᵢᵢ Δt S(Yᵢ₋₁). This holds even when tests force
+# For a slow variable, ψᵢ = αᵢ,ᵢ₋₁ + γᵢ,ᵢ₋₁ weights the preceding state after stage 1:
+# Yᵢ = (1 - ψᵢ) Uⁿ + ψᵢ Yᵢ₋₁ + βᵢᵢ Δt S(Yᵢ₋₁). This holds even when tests force
 # accumulator storage. Stage 1 uses the current state because Uⁿ may still hold the previous step.
 function slow_stage_weights(tableau)
     (; α, β, γ) = tableau
@@ -271,9 +271,9 @@ transport_density_accumulator_storage(::TwoRegisterStorage, grid, U⁰, fold, s)
 
 # The correction of the scalars' recombined mass fluxes (see "Mass consistency of the recombined
 # scalar fluxes" below).
-struct ScalarMassFluxCorrection{W, F}
-    weights :: W      # W = β⁻¹ diag(d) - I, the weight of each stage's mass flux in each stage's correction
-    mass_fluxes :: F  # stages 3 to s: the part known so far of the correction's mass flux Rᵢ = Σⱼ Wᵢⱼ Fⱼ; the first holds F₁ through stage 2
+struct ScalarMassFluxCorrection{M, F}
+    weights :: M      # Ξ = β⁻¹ diag(d) - I, the weight of each stage's mass flux in each stage's correction
+    mass_fluxes :: F  # stages 3 to s: the part known so far of the correction's mass flux Rᵢ = Σⱼ Ξᵢⱼ Fⱼ; the first holds F₁ through stage 2
 end
 
 # `nothing` with pre-loop scalar tendencies, whose mass fluxes are those of the preceding loops
@@ -288,21 +288,21 @@ function transport_mass_flux_storage(::PostLoopScalarTendencies, grid, tableau)
     return ScalarMassFluxCorrection(mass_flux_correction_weights(tableau), mass_fluxes)
 end
 
-# W = β⁻¹ diag(d) - I by forward substitution. Its rows sum to zero, since Σⱼ βᵢⱼ = dᵢ.
+# Ξ = β⁻¹ diag(d) - I by forward substitution. Its rows sum to zero, since Σⱼ βᵢⱼ = dᵢ.
 function mass_flux_correction_weights(tableau)
     (; β, d) = tableau
     s = length(d)
     any(i -> iszero(β[i, i]), 1:s) &&
         throw(ArgumentError("post_loop_scalar_tendencies = true needs a coefficient set whose β is diagonal " *
                             "or has no zero on its diagonal."))
-    W = zeros(eltype(d), s, s)
+    Ξ = zeros(eltype(d), s, s)
     for k in 1:s, i in k:s
-        W[i, k] = ((i == k) * d[k] - sum(β[i, j] * W[j, k] for j in k:i-1; init = zero(eltype(d)))) / β[i, i]
+        Ξ[i, k] = ((i == k) * d[k] - sum(β[i, j] * Ξ[j, k] for j in k:i-1; init = zero(eltype(d)))) / β[i, i]
     end
     for i in 1:s
-        W[i, i] -= 1
+        Ξ[i, i] -= 1
     end
-    return W
+    return Ξ
 end
 
 # One field per acoustic prognostic for the rounding errors of its stage states (see
@@ -477,7 +477,7 @@ end
     return (; current_weight = ts.slow_stage_weights[ts.next_stage[]])
 end
 
-# The rate state is at cᵢ₋₁ Δt and the blend at wᵢ cᵢ₋₁ Δt. The remaining forcing
+# The rate state is at cᵢ₋₁ Δt and the blend at ψᵢ cᵢ₋₁ Δt. The remaining forcing
 # interval (cᵢ - cᵢ₋₁) Δt can be negative, e.g. in stage 2 of ConvexLinearMIS6.
 @inline function AtmosphereModels.stage_elapsed_time(ts::MultirateInfinitesimalStep, clock)
     Δt = outer_time_step(ts, clock)
@@ -1280,8 +1280,8 @@ end
 #####
 ##### Mass consistency of the recombined scalar fluxes
 #####
-##### Each stage transports the scalars with the mass flux Fⱼ + Rⱼ, Rⱼ = Σₖ Wⱼₖ Fₖ with
-##### W = β⁻¹ diag(d) - I, so that the recombined fluxes carry the stage's own, Σⱼ βᵢⱼ (Fⱼ + Rⱼ) = dᵢ Fᵢ,
+##### Each stage transports the scalars with the mass flux Fⱼ + Rⱼ, Rⱼ = Σₖ Ξⱼₖ Fₖ with
+##### Ξ = β⁻¹ diag(d) - I, so that the recombined fluxes carry the stage's own, Σⱼ βᵢⱼ (Fⱼ + Rⱼ) = dᵢ Fᵢ,
 ##### as part of the slow tendency Sⱼ and through one reconstruction of the scalar
 ##### (`MassConsistentVelocity`); the reasoning is in the Compressible dynamics section of the
 ##### documentation. Fⱼ is the flux the tendencies were built with: the stage-entry total density
@@ -1297,7 +1297,7 @@ prepare_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, model) =
 
 combine_scalar_mass_fluxes!(::Nothing, ts, model) = nothing
 
-# The sums Aₖ = Σⱼ Wₖⱼ Fⱼ over the stages j completed so far are kept for the stages k ≥ 3 that
+# The sums Aₖ = Σⱼ Ξₖⱼ Fⱼ over the stages j completed so far are kept for the stages k ≥ 3 that
 # follow, in `mass_fluxes[k - 2]`, and stage k completes its Rₖ over them with its own mass flux.
 # The mass fluxes depend on the loop's transport velocity alone, so this precedes the post-loop
 # build. Stage 1 (R₁ = 0) only has F₁ to keep, in the storage of A₃. Stage 2 forms its R₂ from F₁
@@ -1311,13 +1311,13 @@ function combine_scalar_mass_fluxes!(stage::Val{i}, correction, ts, model) where
     FT = eltype(grid)
     weights = correction.weights
     ks = later_stages(Val(max(i, 2)), static_number_of_stages(ts))
-    wᵢ = convert(FT, weights[i, i])
-    wᵏ = map(k -> convert(FT, weights[k, i]), ks)
-    foreach_name(combine_scalar_mass_flux!, keys(mass_flux_directions), stage, ks, wᵢ, wᵏ, correction.mass_fluxes, model)
+    Ξᵢᵢ = convert(FT, weights[i, i])
+    Ξₖᵢ = map(k -> convert(FT, weights[k, i]), ks)
+    foreach_name(combine_scalar_mass_flux!, keys(mass_flux_directions), stage, ks, Ξᵢᵢ, Ξₖᵢ, correction.mass_fluxes, model)
     return nothing
 end
 
-function combine_scalar_mass_flux!(::Val{name}, ::Val{i}, ks, wᵢ, wᵏ, mass_fluxes, model) where {name, i}
+function combine_scalar_mass_flux!(::Val{name}, ::Val{i}, ks, Ξᵢᵢ, Ξₖᵢ, mass_fluxes, model) where {name, i}
     grid = model.grid
     arch = architecture(grid)
     direction = mass_flux_directions[name]
@@ -1329,7 +1329,7 @@ function combine_scalar_mass_flux!(::Val{name}, ::Val{i}, ks, wᵢ, wᵏ, mass_f
     else
         A = map(k -> mass_fluxes[k - 2][name], ks)
         launch!(arch, grid, parameters, _combine_scalar_mass_fluxes!,
-                mass_fluxes[i - 2][name], A, grid, direction, advection, ρ, U, wᵢ, wᵏ)
+                mass_fluxes[i - 2][name], A, grid, direction, advection, ρ, U, Ξᵢᵢ, Ξₖᵢ)
     end
 
     return nothing
@@ -1337,7 +1337,7 @@ end
 
 start_scalar_mass_flux_sums!(::Nothing, ts, model) = nothing
 
-# After stage 2's build: Aₖ = Wₖ₁ F₁ + Wₖ₂ F₂ for the stages k ≥ 3.
+# After stage 2's build: Aₖ = Ξₖ₁ F₁ + Ξₖ₂ F₂ for the stages k ≥ 3.
 function start_scalar_mass_flux_sums!(correction, ts, model)
     ts.stage[] == 2 || return nothing
     grid = model.grid
@@ -1346,15 +1346,15 @@ function start_scalar_mass_flux_sums!(correction, ts, model)
     (; advection, ρ, U) = scalar_mass_flux_arguments(model)
 
     ks = later_stages(Val(2), static_number_of_stages(ts))
-    w¹ = map(k -> convert(FT, weights[k, 1]), ks)
-    w² = map(k -> convert(FT, weights[k, 2]), ks)
+    Ξₖ₁ = map(k -> convert(FT, weights[k, 1]), ks)
+    Ξₖ₂ = map(k -> convert(FT, weights[k, 2]), ks)
 
     foreach_name(keys(mass_flux_directions)) do name_val
         name = unval(name_val)
         direction = mass_flux_directions[name]
         A = map(k -> mass_fluxes[k - 2][name], ks)
         launch!(architecture(grid), grid, mass_flux_parameters(grid, direction), _start_scalar_mass_flux_sums!,
-                A, mass_fluxes[1][name], grid, direction, advection, ρ, U, w¹, w²)
+                A, mass_fluxes[1][name], grid, direction, advection, ρ, U, Ξₖ₁, Ξₖ₂)
     end
 
     return nothing
@@ -1414,7 +1414,7 @@ end
     return explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, scheme, OceananigansTimeSteppers.time_discretization(scheme), w)
 end
 
-# R₂ = W₂₂ F₂ + W₂₁ F₁ in one direction, evaluated where it is read from the stored F₁ and the
+# R₂ = Ξ₂₂ F₂ + Ξ₂₁ F₁ in one direction, evaluated where it is read from the stored F₁ and the
 # state F₂ is formed from. Stored, it would need a field of its own next to the sums that stage 2
 # starts for every later stage.
 struct SecondStageCorrectionMassFlux{D, A, R, V, F, T}
@@ -1423,8 +1423,8 @@ struct SecondStageCorrectionMassFlux{D, A, R, V, F, T}
     density :: R
     velocities :: V
     first_mass_flux :: F # F₁
-    weight :: T          # W₂₂
-    first_weight :: T    # W₂₁
+    weight :: T          # Ξ₂₂
+    first_weight :: T    # Ξ₂₁
 end
 
 Adapt.adapt_structure(to, R::SecondStageCorrectionMassFlux) =
@@ -1443,20 +1443,20 @@ end
     @inbounds F₁[i, j, k] = scalar_mass_flux(i, j, k, grid, direction, advection, ρ, U)
 end
 
-# Aₖ = Wₖ₁ F₁ + Wₖ₂ F₂ for the stages k ≥ 3. The first of them is written over F₁.
-@kernel function _start_scalar_mass_flux_sums!(A, F₁, grid, direction, advection, ρ, U, w¹, w²)
+# Aₖ = Ξₖ₁ F₁ + Ξₖ₂ F₂ for the stages k ≥ 3. The first of them is written over F₁.
+@kernel function _start_scalar_mass_flux_sums!(A, F₁, grid, direction, advection, ρ, U, Ξₖ₁, Ξₖ₂)
     i, j, k = @index(Global, NTuple)
     F₂ = scalar_mass_flux(i, j, k, grid, direction, advection, ρ, U)
-    combine!(i, j, k, A, w¹, w², @inbounds(F₁[i, j, k]), F₂)
+    combine!(i, j, k, A, Ξₖ₁, Ξₖ₂, @inbounds(F₁[i, j, k]), F₂)
 end
 
-# Rᵢ = Wᵢᵢ Fᵢ + Σⱼ Wᵢⱼ Fⱼ with the sum over the earlier stages j < i, which it is written over,
+# Rᵢ = Ξᵢᵢ Fᵢ + Σⱼ Ξᵢⱼ Fⱼ with the sum over the earlier stages j < i, which it is written over,
 # and Fᵢ added to the sums of the later stages.
-@kernel function _combine_scalar_mass_fluxes!(Rᵢ, A, grid, direction, advection, ρ, U, wᵢ, wᵏ)
+@kernel function _combine_scalar_mass_fluxes!(Rᵢ, A, grid, direction, advection, ρ, U, Ξᵢᵢ, Ξₖᵢ)
     i, j, k = @index(Global, NTuple)
     F = scalar_mass_flux(i, j, k, grid, direction, advection, ρ, U)
-    @inbounds Rᵢ[i, j, k] = wᵢ * F + Rᵢ[i, j, k]
-    accumulate!(i, j, k, A, wᵏ, F)
+    @inbounds Rᵢ[i, j, k] = Ξᵢᵢ * F + Rᵢ[i, j, k]
+    accumulate!(i, j, k, A, Ξₖᵢ, F)
 end
 
 # The post-loop build adds the non-advective part of each scalar's tendency to `Gⁿ` and writes the

@@ -417,9 +417,9 @@ end
 @inline combine_stage_values(from_initial, initial, current) = ifelse(from_initial, initial, current)
 
 @inline function combine_stage_values(rule::NamedTuple{(:current_weight,)}, initial, current)
-    w = rule.current_weight
+    ψ = rule.current_weight
     # At the first tendency evaluation the stored initial state can still be uninitialized.
-    return ifelse(isone(w), current, (1 - w) * initial + w * current)
+    return ifelse(isone(ψ), current, (1 - ψ) * initial + ψ * current)
 end
 
 # No stage starts from the step-start fields: one load, and no second set of arrays in the kernel.
