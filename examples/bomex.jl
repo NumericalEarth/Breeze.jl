@@ -62,7 +62,7 @@ dynamics = AnelasticDynamics(reference_state)
 # ## Surface fluxes
 #
 # BOMEX prescribes constant surface sensible and latent heat fluxes
-# ([Siebesma2003](@citet), Appendix B, after Eq. B4):
+# ([Siebesma2003](@citet), Appendix B, Eq. B1):
 # - Sensible heat flux: ``\overline{w'\theta'}|_0 = 8 \times 10^{-3}`` K m/s
 # - Moisture flux: ``\overline{w'q_t'}|_0 = 5.2 \times 10^{-5}`` m/s
 #
@@ -85,7 +85,7 @@ q₀ = Breeze.Thermodynamics.MoistureMassFractions{FT} |> zero
 # ## Surface momentum flux (drag)
 #
 # A bulk drag parameterization is applied with friction velocity
-# ``u_* = 0.28`` m/s ([Siebesma2003](@citet); Appendix B, after Eq. B4).
+# ``u_* = 0.28`` m/s ([Siebesma2003](@citet); Appendix B, after Eq. B2).
 
 u★ = 0.28  # m/s
 @inline ρu_drag(x, y, t, ρu, ρv, p) = - p.ρ₀ * p.u★^2 * ρu / sqrt(ρu^2 + ρv^2)
@@ -99,7 +99,7 @@ u★ = 0.28  # m/s
 # ## Large-scale subsidence
 #
 # The BOMEX case includes large-scale subsidence that advects mean profiles downward.
-# The subsidence velocity profile is prescribed by [Siebesma2003](@citet); Appendix B, Eq. B5:
+# The subsidence velocity profile is prescribed by [Siebesma2003](@citet); Appendix B, Table B1:
 # ```math
 # w^s(z) = \begin{cases}
 #   W^s \frac{z}{z_1} & z \le z_1 \\
@@ -134,7 +134,7 @@ subsidence = SubsidenceForcing(wˢ)
 # ## Geostrophic forcing
 #
 # The momentum equations include a Coriolis force with prescribed geostrophic wind.
-# The geostrophic wind profiles are given by [Siebesma2003](@citet); Appendix B, Eq. B6.
+# The geostrophic wind profiles are given by [Siebesma2003](@citet); Appendix B.
 # Using `geostrophic_forcings`, we specify the geostrophic velocity profiles as functions
 # of height, and the forcing is automatically materialized with the model's coriolis
 # parameter and reference density.
@@ -147,8 +147,8 @@ geostrophic = geostrophic_forcings(uᵍ, vᵍ)
 
 # ## Moisture tendency (drying)
 #
-# A prescribed large-scale drying tendency removes moisture above the cloud layer
-# ([Siebesma2003](@citet); Appendix B, Eq. B4). This represents the effects of
+# A prescribed large-scale drying tendency removes moisture in the lowest 500 m
+# ([Siebesma2003](@citet); Appendix B, Table B1). This represents the effects of
 # advection by the large-scale circulation. We supply this tendency in specific form
 # (per unit mass); Breeze multiplies by ``ρ`` automatically at kernel time when the
 # forcing is keyed under the specific variable name `qᵉ`.
@@ -164,7 +164,7 @@ qᵉ_drying_forcing = Forcing(drying)
 # ## Radiative cooling
 #
 # A prescribed radiative cooling profile is applied to the thermodynamic equation
-# ([Siebesma2003](@citet); Appendix B, Eq. B3). Below the inversion, radiative cooling
+# ([Siebesma2003](@citet); Appendix B, Table B1). Below the inversion, radiative cooling
 # of about 2 K/day counteracts the surface heating. We supply the cooling as a specific
 # energy tendency `E` (J/kg/s) so it is consistently applied to the potential temperature
 # equation (see below).
@@ -218,10 +218,10 @@ model = AtmosphereModel(grid; dynamics, coriolis, microphysics, advection, forci
 # ### Mean profiles
 #
 # Mean profiles are specified as piecewise linear functions by [Siebesma2003](@citet),
-# Appendix B, Tables B1 and B2, and include:
-#    - Liquid-ice potential temperature ``θ^{\ell i}(z)`` (Table B1)
-#    - Total water specific humidity ``q^t(z)`` (Table B1)
-#    - Zonal velocity ``u(z)`` (Table B2)
+# Appendix B, Table B1, and include:
+#    - Liquid-ice potential temperature ``θ^{\ell i}(z)``
+#    - Total water specific humidity ``q^t(z)``
+#    - Zonal velocity ``u(z)``
 
 θˡⁱ₀(z) = z ≤ 520  ? 298.7 :
           z ≤ 1480 ? 298.7 + (302.4 - 298.7) * (z - 520) / (1480 - 520) :
@@ -237,13 +237,10 @@ u₀(z) = z ≤ 700 ? -8.75 : -8.75 + (-4.61 + 8.75) * (z - 700) / (3000 - 700)
 
 # The initial profiles are perturbed with random noise below 1600 m to trigger
 # convection. The perturbation amplitudes are specified by [Siebesma2003](@citet);
-# Appendix B (third paragraph after Eq. B6):
+# Appendix B (the paragraph before Eq. B1):
 #
 # - Potential temperature perturbation: ``δθ = 0.1`` K
 # - Moisture perturbation: ``δqᵗ = 2.5 \times 10^{-5}`` kg/kg
-#
-# Magnitudes for the random perturbations applied to the initial profiles are given by
-# [Siebesma2003](@citet), Appendix B, third paragraph after Eq. B6.
 
 δθ = 0.1      # K
 δqᵗ = 2.5e-5  # kg/kg
