@@ -80,12 +80,7 @@ struct P3IceLookups{FT, P}
     enhanced_ventilation :: FT
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Build the [`P3IceLookups`](@ref) of the ice population `(qⁱ, qʷⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ)`.
-`nⁱ` is the bounded number the rates see, not the pre-limiter number.
-"""
+# Use the bounded ice number seen by the rates.
 @inline function p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ, ρ, freezing = true)
     parameters = p3.process_rates
     floors = parameters.floors

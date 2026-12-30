@@ -492,14 +492,6 @@ const MultirateAcousticModel = AtmosphereModel{<:CompressibleDynamics, <:Any, <:
 ##### What the closure is told about the stage
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The [`StageRecombination`](@ref Breeze.AtmosphereModels.StageRecombination) of the stage being
-integrated: the weights ``wᵢⱼ = αᵢⱼ + γᵢⱼ`` of the earlier stages' states (and
-``wᵢ₀ = 1 - Σⱼ wᵢⱼ`` of ``Uⁿ``) in the state the stage's slow forcing produces, and the weights
-``βᵢⱼ / dᵢ`` of the slow tendencies in that forcing.
-"""
 function stage_recombination(ts::MultirateInfinitesimalStep)
     i = ts.stage[]
     (; α, β, γ, d) = ts.tableau

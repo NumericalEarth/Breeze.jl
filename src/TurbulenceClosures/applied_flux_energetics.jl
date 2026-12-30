@@ -786,22 +786,9 @@ function store_cell_saturation_thermodynamics!(fields::SubgridCloudFields{<:Appl
     return nothing
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The saturated condensate coefficients `(c_q, c_θ)` of cell `(i, j, k)` over the phase of the distributed water, as
-`saturated_condensate_coefficients` gives them at the cell's state, read from the subgrid cloud fields `cl`
-(stored once per evaluation of the closure fields).
-"""
+# Reuse the saturation derivatives evaluated when computing the subgrid distribution.
 @inline stored_saturated_condensate_coefficients(cl, i, j, k) = @inbounds (cl.cell_c_q[i, j, k], cl.cell_c_θ[i, j, k])
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The saturated condensate coefficients `(c_qⁱ, c_θⁱ)` of cell `(i, j, k)` over ice, as `saturated_condensate_coefficients`
-of `ice_saturation_thermodynamics` gives them, read from the subgrid cloud fields `cl`; zero if those do not store them
-(instantaneous phase relaxation, whose latent correction gives the ice no share).
-"""
 @inline function stored_ice_saturated_condensate_coefficients(cl, i, j, k)
     haskey(cl, :cell_Dⁱ) || return (zero(eltype(cl.cell_c_q)), zero(eltype(cl.cell_c_q)))
     @inbounds Dⁱ = cl.cell_Dⁱ[i, j, k]

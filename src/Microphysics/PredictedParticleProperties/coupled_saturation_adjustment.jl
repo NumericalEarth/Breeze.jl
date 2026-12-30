@@ -146,23 +146,7 @@ end
             ρᵗʰ = adjusted_density)
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Externally driven change in the vapor excess over a surface with saturation specific
-humidity `qᵛ⁺` and latent heat `ℒ`, at fixed vapor,
-
-```math
--∂ₜqᵛ⁺ = -(dqᵛ⁺ / dT) ∂ₜT + qᵛ⁺ ∂ₜp / p ,
-```
-
-since ``qᵛ⁺ ∝ 1/p`` at fixed temperature and composition. In adiabatic ascent the
-pressure term offsets about a fifth of the cooling term. Over liquid, this forcing
-drives diffusional growth and, with [`PrognosticVaporExcess`](@ref), the prognostic
-``δqᵛ⁺ˡ``; over both surfaces it adds to the vapor excess available to the
-saturation-adjustment caps in `limit_vapor_rates`. Resolved vapor transport,
-turbulent mixing, radiation, and user forcing are omitted.
-"""
+# External forcing of vapor excess at fixed vapor is -∂ₜqᵛ⁺.
 @inline function external_vapor_excess_forcing(qᵛ⁺, surface, T, P, temperature_tendency,
                                                pressure_tendency, constants)
     # ∂qᵛ⁺/∂T at fixed pressure and composition, with the model's saturation vapor pressure over `surface`
@@ -526,17 +510,6 @@ end
 # ωˡ = 1 / τ with τ the condensation timescale of the cloud droplets. Rain is not condensate that the subgrid condensation acts
 # on and is not included. The same εˡ and ξˡ drive `coupled_saturation_adjustment_rates`.
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return the phase relaxation rates `(; ωˡ, ωⁱ, ωᶜ, ωʷⁱ, ωᵈⁱ)` [s⁻¹] of P3 at density `ρ`, microphysical state
-`ℳ` and thermodynamic state `𝒰`, the coefficients of the vapor excess in the rates of vapor exchange:
-
-- `ωˡ`, of the condensation of cloud liquid: ``4π Dᵛ Nᶜˡ r̄ / ξˡ`` with `DiffusionalGrowthRelaxation`, and
-  ``1 / τ``, ``τ`` the condensation timescale of the cloud droplets, with `CondensationTimescaleRelaxation`;
-- `ωᵈⁱ`, of the deposition on dry ice, and `ωʷⁱ`, of the condensation on the liquid coating of ice;
-- `ωⁱ`, of the ice, ``ωᵈⁱ + ωʷⁱ``, and `ωᶜ`, of all of the condensate, ``ωˡ + ωⁱ``.
-"""
 @inline function p3_phase_relaxation_rates(p3, ρ, ℳ, 𝒰, constants)
     T = temperature(𝒰, constants)
     ρᵗʰ = density(𝒰, constants, T)

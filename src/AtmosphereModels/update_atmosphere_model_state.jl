@@ -328,14 +328,7 @@ end
 ##### Closure fields, computed one cell into the horizontal halos
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return the kernel parameters over which the fields of `closure` are computed on `grid`: the
-interior plus one cell into the halo in every horizontal direction that is not `Flat`.
-The fallback `:xyz` (the interior alone) applies to closures whose fields cannot be computed
-from the halos of the model state.
-"""
+# Diffusive fluxes need the closure in the first horizontal halo cell.
 function closure_fields_kernel_parameters(grid, closure)
     Nx, Ny, Nz = size(grid)
     TX, TY, _ = topology(grid)
@@ -728,77 +721,20 @@ compute_closure_tendencies!(Gⁿ, closure_fields::Tuple, closures::Tuple, model)
 ##### Closure work around the vertically implicit solves of a stage
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Hooks a closure may extend to act on the state around the vertically implicit solves of a
-Runge–Kutta stage of length `Δt` (the stage's `α Δt`), so that what it adds is formed from the
-state the solves produce:
-
-* `closure_store_initial_state!(closure_fields, closure, model, U⁰)` — at the start of an SSP RK3 step, whose first
-  stage stores `U⁰` only at the points that it updates;
-* `closure_before_stage_combination!(closure_fields, closure, model, Δt, α)` — before the explicit
-  update ``u = (1 - α) u⁰ + α (u + Δt G)`` of the stage, with the step's `Δt` and the stage's `α`.
-  A multirate infinitesimal step passes the stage's `Δt` (its ``dᵢ Δt``) and a
-  [`StageRecombination`](@ref) in place of `α`;
-* `closure_before_implicit_solve!(closure_fields, closure, model, name)` — just before the solve of
-  the prognostic `name` (after its explicit stage update);
-* `closure_before_thermodynamic_solve!(closure_fields, closure, model, Δt)` — after the solves of
-  momentum and every tracer, before the solve of the thermodynamic variable;
-* `closure_after_implicit_solves!(closure_fields, closure, model, Δt)` — after every solve.
-
-All are no-ops by default.
-"""
+# Stage hooks receive the step length and α for SSP RK3, or the stage length and recombination for MIS.
 closure_before_stage_combination!(closure_fields, closure, model, Δt, α) = nothing
 closure_after_implicit_solves!(closure_fields, closure, model, Δt) = nothing
 closure_before_thermodynamic_solve!(closure_fields, closure, model, Δt) = nothing
 closure_before_implicit_solve!(closure_fields, closure, model, name) = nothing
 closure_store_initial_state!(closure_fields, closure, model, U⁰) = nothing
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Whether the closure asks for the vertically implicit solve of its prognostic `name` to come first in a stage, before
-the solves of momentum and the tracers, so that their diffusivities can be those of the prognostic it solved. Time
-steppers for which [`closure_prognostics_solved_first`](@ref) holds honor it.
-"""
 solved_before_other_variables(closure, name) = false
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Whether a stage of the time stepper of `model` makes the explicit update of every prognostic, then solves the
-closure's prognostics for which [`solved_before_other_variables`](@ref) holds, calls
-`closure_after_first_solves!(closure_fields, closure, model, Δt)`, and then solves momentum, the tracers and the
-thermodynamic variable. `false` unless a time stepper says so.
-"""
 closure_prognostics_solved_first(model) = false
 
 closure_after_first_solves!(closure_fields, closure, model, Δt) = nothing
 
-"""
-$(TYPEDEF)
-
-How stage ``i`` of a multirate infinitesimal step recombines the states and the slow tendencies of
-the stages before it. Without the fast tendency, the state its vertically implicit solves start
-from is
-
-```math
-Vᵢ = Σⱼ₌₀^{i-1} wᵢⱼ Yⱼ + dᵢ Δt Σⱼ₌₁^{i} bᵢⱼ Sⱼ , \\qquad Y₀ = Uⁿ , \\quad Sⱼ = S(Yⱼ₋₁) ,
-```
-
-with ``wᵢⱼ = αᵢⱼ + γᵢⱼ`` for ``j ≥ 1``, ``wᵢ₀ = 1 - Σⱼ wᵢⱼ`` and ``bᵢⱼ = βᵢⱼ / dᵢ`` (``Σⱼ bᵢⱼ = 1``).
-The weights of the states sum to one but need not be positive.
-
-Fields
-======
-
-- `stage`, `stages`: ``i`` and the number of stages ``s``.
-- `state_weights`: ``(wᵢ₀, …, wᵢ,ᵢ₋₁)``.
-- `tendency_weights`: ``(bᵢ₁, …, bᵢᵢ)``.
-- `step_start_state`: the prognostic fields of ``Uⁿ``.
-- `storage`: what the closure keeps from stage to stage (see [`closure_stage_storage`](@ref)).
-"""
+# MIS combines earlier states with weights α + γ and slow tendencies with weights β / dᵢ.
 struct StageRecombination{W, B, U, S}
     stage :: Int
     stages :: Int
@@ -808,53 +744,18 @@ struct StageRecombination{W, B, U, S}
     storage :: S
 end
 
-"""
-$(TYPEDEF)
-
-The [`StageRecombination`](@ref) of a stage that starts from the state ``Uⁿ`` of the step alone, with the slow
-tendency of the stage before it alone (``wᵢ₀ = 1`` and ``bᵢᵢ = 1``, as in Wicker–Skamarock RK3). It recombines
-nothing: the closure's exchange of the stage is its own, and the stage recombines no kinetic energy.
-
-Fields
-======
-
-- `storage`: what the closure keeps from stage to stage (see [`closure_stage_storage`](@ref)).
-"""
+# RK3 uses only the initial state and the latest slow tendency.
 struct SingleStateRecombination{S}
     storage :: S
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-What a closure keeps from stage to stage of `timestepper` (see [`StageRecombination`](@ref)), or
-`nothing` for a time stepper whose stages recombine nothing the closure accounts for.
-"""
 closure_stage_storage(timestepper) = nothing
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The fields a closure with `closure_fields` keeps from stage to stage of a time stepper with
-`stages` stages that recombines them (see [`StageRecombination`](@ref)). `nothing` by default.
-"""
 build_closure_stage_storage(closure_fields, closure, grid, stages) = nothing
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return `timestepper` holding the stage storage of the closure (see
-[`build_closure_stage_storage`](@ref)). The time stepper is built before the closure fields, so
-`AtmosphereModel` calls this once both exist. The default returns `timestepper` unchanged.
-"""
+# The time stepper is constructed before the closure fields are available.
 materialize_closure_stage_storage(timestepper, closure_fields, closure, grid) = timestepper
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Build the closure fields of an `AtmosphereModel`. A closure that stores fields for some `microphysics` only extends this
-function; the default is `Oceananigans.TurbulenceClosures.build_closure_fields`, which does not see the microphysics.
-"""
 build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics) =
     build_closure_fields(grid, clock, scalar_names, boundary_conditions, closure)
 

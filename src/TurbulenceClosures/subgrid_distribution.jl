@@ -178,13 +178,7 @@ Adapt.adapt_structure(to, f::SubgridCloudFields) =
     SubgridCloudFields(f.energetics, adapt(to, f.moments), adapt(to, f.cloud),
                        adapt(to, f.presolve), adapt(to, f.budget))
 
-"""
-Whether the subgrid cloud fields of a [`TKEBasedTurbulenceClosure`](@ref) with a subgrid distribution, built within
-this scope, store the terms of the energy budget of each stage: the closure's scalars just before their implicit
-solves, and the conversions, buoyancy derivatives and shortfall of the stage. They are diagnostics only (the time
-step does not read them), and `false` by default. Set it around the construction of the model, with
-`Base.ScopedValues.with(f, Breeze.TurbulenceClosures.stage_energy_budget => true)` and a function `f` that builds it.
-"""
+# Enable extra stage diagnostics during model construction.
 const stage_energy_budget = ScopedValue(false)
 
 build_subgrid_cloud_fields(grid, ::Nothing, static_stability, tracer_names, microphysics) = nothing
@@ -643,19 +637,7 @@ end
                                    closure_fields, water.θ, water.qᵗ, e, velocities, s.p, water.thermodynamics, statistics)
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Evaluate the subgrid distribution of every column: its moments, unless `moments = false`, and then its third moment
-and assumed PDF. With `moments = false` the moments are those the fields hold, which a caller may keep only where
-it knows that an earlier evaluation within the same evaluation of the closure fields computed them from the same
-inputs (see [`distribution_moments_current`](@ref)). With `statistics = false` it stores only the cloud fraction, the
-condensate and the potential liquid of the components, not the vapor excess of the components and the moments of the
-condensate outside the distribution: for an evaluation that a later one replaces before anything reads those (see
-[`distribution_evaluated_again`](@ref)). The columns are those of `parameters`, the kernel parameters of the evaluation of
-the closure fields: the diffusivities of a column read its distribution, so that both cover the same columns. They have no
-default: a caller that evaluated other columns would leave the halo columns of the diffusivities without inputs.
-"""
+# Evaluate the same halo columns as the diffusivities. Reuse moments only for unchanged inputs.
 function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_fields, closure, model;
                                        parameters, moments = true, statistics = true)
     grid = model.grid
@@ -669,27 +651,9 @@ function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_field
     return nothing
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Whether the moments of the subgrid `distribution` (the time scale, the scalar second moments and fluxes, the unit
-variance, w′² and the transported variances) that the subgrid cloud fields hold when `compute_subgrid_cloud!` runs
-are already those of the current evaluation of the closure fields, so that its evaluation of the distribution
-keeps them and evaluates the third moment and the PDF alone. That holds only where an earlier evaluation of the
-distribution, in the same evaluation of the closure fields (a third-moment pass), computed them from the same
-diffusivities, mixing length, static stability, TKE and column stability, with a variance transport that does not
-read the third moment. `false` by default; a distribution whose third-moment pass meets those conditions may
-return `true`.
-"""
 distribution_moments_current(distribution) = false
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Whether `distribute_applied_fluxes!` of the `stratification` of the latent correction and the `energetics` evaluates the distribution again,
-after the static stability, from the potential liquid of the components alone: the evaluations before it then skip the
-other statistics (`statistics = false` of [`compute_subgrid_distribution!`](@ref)). `false` by default.
-"""
+# Skip storing statistics when a later evaluation replaces them before use.
 distribution_evaluated_again(stratification, energetics) = false
 
 compute_outside_condensate_moments!(fields, closure_fields, model, parameters) = nothing

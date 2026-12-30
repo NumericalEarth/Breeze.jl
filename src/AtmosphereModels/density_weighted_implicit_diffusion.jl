@@ -261,62 +261,13 @@ end
 ##### recursion could be deleted here.
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The coefficient of ``q_{k+1}`` in row `k` of the vertically implicit solve of the prognostic `q`
-contributed by `closure` with fields `closure_fields`, for the closure scalar `id` (a `Val` index
-into the closure's scalar names, or `nothing` for momentum) at the vertical location `ℓz`.
-`Δt` is the interval of the solve, and `ρ` the density that reconstructs the specific value
-``c = q / ρ`` of the field being solved for. The coefficient multiplies `q` (the density-weighted
-prognostic), already includes `Δt`, and is added to the coefficients of the vertically implicit
-diffusion and advection. The default is zero; tuples of closures sum their members'.
-
-The closure's contribution to the diagonal is not supplied separately: it is derived as
-``-Δt λₖ - du_k - dl_{k-1}``, as in Oceananigans' `ivd_diagonal`, with `λ` from
-[`closure_implicit_linear_coefficient`](@ref). The solver also evaluates this function at
-`k = Nz` for the diagonal, so a closure must return zero across the top boundary face.
-"""
+# Off-diagonals include Δt and vanish at boundary faces. The lower entry at k belongs to row k + 1.
 @inline closure_implicit_upper_diagonal(i, j, k, grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) = zero(grid)
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The coefficient of ``q_{k′}`` in row `k′ + 1` of the vertically implicit solve contributed by
-`closure` (the `LinearAlgebra.Tridiagonal` convention, as in Oceananigans' `ivd_lower_diagonal`).
-The arguments and conventions are those of [`closure_implicit_upper_diagonal`](@ref). The solver
-also evaluates this function at `k′ = 0` for the diagonal of row 1, so a closure must return zero
-across the bottom boundary face. The default is zero.
-"""
 @inline closure_implicit_lower_diagonal(i, j, k′, grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) = zero(grid)
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The linear coefficient `λ` of row `k` contributed by `closure`, the Breeze analogue of
-Oceananigans' `implicit_linear_coefficient` for the closure-supplied transport: the solve treats
-``∂t q = λ q`` implicitly, and the closure's diagonal is ``-Δt λₖ - du_k - dl_{k-1}`` with the
-off-diagonals of [`closure_implicit_upper_diagonal`](@ref) and
-[`closure_implicit_lower_diagonal`](@ref). Unlike those, `λ` excludes `Δt`. The default is zero.
-
-With `λ = 0` the derived diagonal makes every row sum to one, which is the advective form: it
-preserves a constant `q` but, for a velocity that varies with height (a mass-flux return flow, for
-instance), it does not conserve the column. Conservation of the flux form requires `λ` to be minus
-the discrete divergence of the closure's velocity in the density-weighted sense used here. For
-first-order upwind transport by a face velocity `w` with flux
-``Fₖ = ρᶠₖ [max(wₖ, 0) qₖ₋₁ / ρᶜₖ₋₁ + min(wₖ, 0) qₖ / ρᶜₖ]``, the effective velocity of `q` across
-face `k` is ``ŵₖ = ρᶠₖ wₖ / ρᶜ_{upwind}``, and
-
-```
-λₖ = - (ŵ⁻ₖ₊₁ - ŵ⁺ₖ) / Δzᶜₖ,
-ŵ⁻ₖ₊₁ = ρᶠₖ₊₁ [max(wₖ₊₁, 0) / ρᶜₖ + min(wₖ₊₁, 0) / ρᶜₖ₊₁],
-ŵ⁺ₖ   = ρᶠₖ   [max(wₖ,   0) / ρᶜₖ₋₁ + min(wₖ, 0) / ρᶜₖ],
-```
-
-with `w` zero on the boundary faces: that is, `λ = -∂ŵ/∂z`, which reduces to `-∂w/∂z` for
-uniform density. Each column of the resulting matrix then sums to one with `Δz` weights, so
-``∑ₖ qₖ Δzᶜₖ`` is conserved exactly.
-"""
+# The diagonal adds -Δt λₖ - duₖ - dlₖ₋₁. Conservative transport needs λ = -∂z ŵ
+# where ŵ includes the face-to-upwind density ratio.
 @inline closure_implicit_linear_coefficient(i, j, k, grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) =
     zero(grid)
 

@@ -150,20 +150,7 @@ Shed liquid forms rain drops of approximately 1 mm diameter.
     return shed_rate / ℂˢʰᵉᵈ₂
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Compute the wet growth and refreezing capacities, the maximum rates at which
-collected water and the liquid coating can freeze, from the ventilated heat
-balance of an ice particle whose surface is held at `T₀`. Both share the
-conduction and vapor-diffusion terms; see [`wet_growth_capacity`](@ref) and
-[`refreezing_rate`](@ref) for what each freezes. The total density `ρ` weights the vapor
-flux; the freezing-point saturation fraction is evaluated at the thermodynamic state
-density `ρᵗʰ`.
-
-# Returns
-- `(wet_growth, refreezing)` capacities [kg/kg/s], zero when T ≥ T₀
-"""
+# The heat balance at the melting point limits wet growth and refreezing.
 @inline function freezing_capacities(p3, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport, lookups,
                                      exchange = ice_surface_exchange(p3, ρᵗʰ, constants))
     FT = typeof(T)

@@ -1,8 +1,3 @@
-"""
-Supertype of the assumed double-Gaussian PDFs of a [`DoubleGaussian`](@ref): two Gaussian components in vertical
-velocity, θˡⁱ and qᵗ. A subtype supplies `within_component_share(pdf, Sk)` and `scalar_component_parameters`, and has
-the fields `minimum_updraft_fraction`, `maximum_updraft_fraction`, the three tolerances and `clipping`.
-"""
 abstract type AbstractDoubleGaussianPDF <: AbstractSubgridDistributionComponent end
 
 """

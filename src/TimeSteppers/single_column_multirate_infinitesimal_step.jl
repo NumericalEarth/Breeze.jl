@@ -73,12 +73,6 @@ function single_column_multirate_stage!(model, Δt, dᵢ)
 
     return nothing
 end
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Step forward a single-column `model` with anelastic dynamics one time step `Δt` with the slow
-method of a multirate infinitesimal step (see `single_column_multirate_stage!`).
-"""
 function OceananigansTimeSteppers.time_step!(model::SingleColumnMultirateModel, Δt; callbacks=[])
     ts = model.timestepper
     ts.current_Δt[] = Δt

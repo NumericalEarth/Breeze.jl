@@ -170,38 +170,8 @@ end
 # Iterations of the bracketed solve for the cloud the stage ends with (`end_of_stage_cloud_equilibrium`)
 const end_of_stage_cloud_iterations = 64
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-The cloud liquid `q` that the stage ends with and the equilibrium condensate q★(q) that the cloud relaxes toward,
-evaluated at that cloud: the solution of the backward-Euler step in the placement,
-
-    q = q₀ + w q★(q),
-
-where `q₀ = (1 - w) c̃ + Δt aᵐ` is the cloud the stage would end with toward no condensate, `w < 1` the share of
-its excess that the stage closes, and q★(q) the equilibrium condensate (`liquid_equilibrium_condensate`) of
-the placement of the subgrid distribution `d` at the cloud liquid `q` (`placement_with_cloud_liquid`). The
-placement at the cloud the stage starts from instead would move the target with the cloud the stage leaves:
-q★ falls steeply with the cloud, so each stage would jump to a target lagged by a stage.
-
-q★ is non-negative, so `q₀` bounds the solution below, and where q★ does not increase with the cloud,
-`q₀ + w q★(q₀)` bounds it above. The solve keeps that bracket. Each iteration takes the regula falsi point of
-the bracket, with the Illinois correction (Dowell and Jarratt, 1971) that halves the residual of an end kept
-twice in a row, or its midpoint where the previous iteration did not halve the bracket, geometric where the
-bracket spans more than a factor of four: it converges superlinearly where q★ is smooth, at least halves the
-bracket (or its logarithm) every second iteration where it is not, and never leaves the bracket. The cloud and
-q★ it returns are interpolated linearly across the final bracket at the root of the residual, so that
-`q = q₀ + w q★` holds to round-off whatever the iterations leave. Where q★ jumps (below P3's smallest cloud
-mass, where the droplets' relaxation rate vanishes), the cloud the stage ends with sits on the jump and q★
-lies between its sides.
-
-The solve takes at most `iterations` and stops where the bracket cannot shrink any further. On a sweep of mixtures, vapor excesses, clouds and stage shares (3456 states),
-`end_of_stage_cloud_iterations` brings every cloud above 2 × 10⁻¹² kg/kg to round-off, a residual
-|q - q₀ - w q★(q)| of 4 eps of the cloud or a bracket of 2 eps of it (where q★ is steep), at Float64 and Float32;
-85 % of them take 16 iterations or fewer (`test/p3_subgrid_microphysics.jl` checks a subset). Where q★ increases with the cloud
-and the upper bound fails, the solve ends at that bound. With `w = 0`, or without condensate at `q₀`, the
-bracket is a point. Also returned is the `bracket` the iterations leave.
-"""
+# Solve q = q₀ + w q★(q) with a safeguarded Illinois method (Dowell and Jarratt, 1971).
+# Interpolate q★ across the final bracket to preserve the balance even at the droplet cutoff.
 @inline function end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, transport, nᶜˡ,
                                                 iterations = end_of_stage_cloud_iterations)
     # The bracket [lower, upper], q★ at its ends, the residuals r = q - q₀ - w q★(q) there, and the residuals

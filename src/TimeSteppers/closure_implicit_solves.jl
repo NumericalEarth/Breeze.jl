@@ -2,23 +2,7 @@
 ##### The vertically implicit solves of a stage and the closure's hooks around them
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Solve the prognostics of `model` vertically implicitly over a stage of length `Δt`, after their explicit stage
-update, and call the closure's hooks around the solves, in the order of every time stepper:
-
-1. the closure's prognostics for which [`solved_before_other_variables`](@ref AtmosphereModels.solved_before_other_variables)
-   holds (the TKE), each after `closure_before_implicit_solve!`, then `closure_after_first_solves!`, so that the
-   diffusivities of the other solves can be those of the solved closure prognostics;
-2. momentum and the tracers that `solved(name)` admits, after `closure_before_implicit_solve!` of each;
-3. `after_tracer_solves!()`, which moves the content of the condensate the tracers' solves sedimented;
-4. `closure_before_thermodynamic_solve!`, the solve of the thermodynamic variable and `closure_after_implicit_solves!`.
-
-The time stepper solves through `solve!(names)`, which solves the prognostics `names` (a tuple), one by one or
-together: the solves of step 2 depend on no other solve of the step, so a time stepper may batch them. A stage that
-uses this order makes [`closure_prognostics_solved_first`](@ref AtmosphereModels.closure_prognostics_solved_first) hold.
-"""
+# Solve TKE first to update diffusivities, then tracers and momentum before thermodynamics.
 function implicit_solves_with_closure_hooks!(solve!, solved, after_tracer_solves!, model, Δt)
     closure = model.closure
     closure_fields = model.closure_fields

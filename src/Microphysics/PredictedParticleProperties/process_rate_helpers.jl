@@ -49,37 +49,7 @@ end
     return ifelse(T >= freezing_temperature, qᵛ⁺ˡ, qᵛ⁺ⁱ)
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Cap vapor sinks and sources against the moist-adiabatic saturation-adjustment
-budget.
-
-Defining the liquid saturation-adjustment increment `δqˡ = (qᵛ - qᵛ⁺ˡ + Aˡ τ) / ξˡ` with
-the moist-static feedback factor `ξˡ = 1 + ℒˡ qᵛ⁺ˡ (∂ ln pᵛ⁺ˡ / ∂T) / cᵖᵈ`, where
-`Aˡ = -∂ₜqᵛ⁺ˡ` is the external forcing (see `external_vapor_excess_forcing`) and
-`τ = dt_safety`:
-
-- Liquid-phase condensation sinks (`cond > 0`, `ccn_activation_mass`, `rain_cond`,
-  `coat_cond`) cannot exceed `max(0, δqˡ)`.
-- Liquid-phase evaporation sources (`cond < 0`, `rain_evap`, `coat_evap`)
-  cannot exceed `max(0, -δqˡ)`.
-
-Ice-phase deposition and nucleation sinks (`dep > 0`, `nuc_q`) are limited by the vapor the
-rescaled liquid tendencies leave, so that it stays non-negative; sublimation (`dep < 0`) is limited
-by the ice mass in the per-species budgets of `compute_p3_process_rates`.
-
-Number rates `ccn_activation_number` and `nuc_n` are scaled by the same factor as
-their companion mass rates to preserve mean particle mass.
-
-The external forcing counts as available because the growth rates include it: they
-are evaluated from the current state, which does not yet carry the cooling and
-expansion over the next `dt_safety`. Without it the caps bind in steady ascent and
-hold the vapor excess near `A τ` rather than where diffusional growth balances
-the forcing.
-
-Returns a NamedTuple of the possibly-rescaled rates.
-"""
+# Include external cooling in the saturation budget. Scale number and mass rates together.
 @inline limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
                           rain_cond, rain_evap, dep, coat_cond, coat_evap,
                           nuc_q, nuc_n, qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants,
