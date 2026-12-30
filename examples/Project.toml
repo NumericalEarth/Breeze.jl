@@ -14,7 +14,6 @@ Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 RRTMGP = "a01a1ee8-cea4-48fc-987c-fc7878d79da1"
 
 [sources]
-Oceananigans = {url = "https://github.com/CliMA/Oceananigans.jl", rev = "main"}
 Breeze = {path = ".."}
 
 [compat]
@@ -25,7 +24,7 @@ ClimaParams = "1"
 CloudMicrophysics = "0.47, 0.48, 0.49, 0.51, 0.52, 0.53"
 NCDatasets = "0.14"
 NumericalRadiation = "0.2.2"
-Oceananigans = "0.120"
+Oceananigans = "0.121"
 Pkg = "1.11"
 Printf = "< 0.0.1, 1"
 RRTMGP = "1.0.1"
