@@ -8,6 +8,7 @@ using Breeze.BoundaryConditions: BulkDrag, BulkSensibleHeatFlux, BulkVaporFlux
 using CUDA: @allowscalar
 
 using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!, compute_acoustic_substeps, compute_contravariant_velocity!, freeze_linearization_state!, δpᴸ, terrain_horizontal_linearized_pressure_gradient_correction, terrain_slope_x_ccf, terrain_slope_y_ccf, vertical_pressure_force′
+using Breeze.CompressibleEquations: store_perturbation_pressure_gradients!, stored_horizontal_linearized_pressure_gradient_correction
 using Breeze.CompressibleEquations: predict_stress!, prepare_acoustic_cache!, remove_predicted_stress!
 using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′, dry_mass_weightedᶠᶜᶜ, dry_mass_weightedᶜᶠᶜ,
                                     terrain_x_linearized_pressure_gradient, terrain_y_linearized_pressure_gradient,
@@ -586,6 +587,23 @@ const six_substeps_cfl = 0.005
         time_step!(model, 0.1)
         @test isfinite(maximum(abs, model.velocities.w))
         @test isfinite(maximum(abs, model.velocities.v))
+
+        # Compare both pressure states on all interior z-faces, including cells on a seam.
+        if default_arch isa CPU
+            sub = model.timestepper.substepper
+            P = sub.perturbation_pressure_gradient
+            store_perturbation_pressure_gradients!(P, sub, model)
+            Cᴸ = sub.linearization_pressure_coefficient
+            for (stored, ρθ) in ((P.predictor, sub.density_potential_temperature_predictor),
+                                  (P.old, sub.density_potential_temperature_perturbation))
+                direct = [terrain_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, model.dynamics, ρθ, Cᴸ)
+                          for i in 1:Nx, j in 1:Ny, k in 2:Nz]
+                cached = [stored_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, stored)
+                          for i in 1:Nx, j in 1:Ny, k in 2:Nz]
+                @test all(isfinite, direct) && any(!iszero, direct)
+                @test isequal(cached, direct)
+            end
+        end
     end
 
     # Terrain grids of every lateral topology the substep loop supports, with a hill in the middle
@@ -631,6 +649,25 @@ const six_substeps_cfl = 0.005
         xfaces = TX === Periodic ? (1:Nx) : (1:Nx+1)
         yfaces = TY === Flat ? (1:1) : TY === Periodic ? (1:Ny) : (1:Ny+1)
         js = TY === Flat ? (1:1) : (1:Ny)
+
+        # A bounded grid needs the far east and north faces too. Poison the cache
+        # so a missed write cannot pass just because the boundary gradient is zero.
+        if default_arch isa CPU
+            P = model.timestepper.substepper.perturbation_pressure_gradient
+            for stored in (P.predictor, P.old), field in stored
+                fill!(parent(field), NaN)
+            end
+            states = (; density_potential_temperature_predictor = ρθ′,
+                        density_potential_temperature_perturbation = δ,
+                        linearization_pressure_coefficient = Cᴸ)
+            store_perturbation_pressure_gradients!(P, states, model)
+            for (stored, state) in ((P.predictor, ρθ′), (P.old, δ))
+                @test all(stored.x[i, j, k] == dry_mass_weightedᶠᶜᶜ(i, j, k, grid, d, ∇ˣp′, state, Cᴸ)
+                          for k in 1:Nz, j in js, i in xfaces)
+                @test all(stored.y[i, j, k] == dry_mass_weightedᶜᶠᶜ(i, j, k, grid, d, ∇ʸp′, state, Cᴸ)
+                          for k in 1:Nz, j in yfaces, i in 1:Nx)
+            end
+        end
 
         # The old slope-inside correction, written with the halo-reading operators.
         slope_x_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_x_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)

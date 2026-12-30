@@ -393,6 +393,80 @@ end
     return slope_x * ∂x_p′_ccf + slope_y * ∂y_p′_ccf
 end
 
+#####
+##### Stored dry-mass-weighted perturbation pressure gradients
+#####
+##### The correction above evaluates qᵈ ∂x p′ at the x-faces (i, i + 1) × (k − 1, k) and qᵈ ∂y p′ at
+##### the y-faces (j, j + 1) × (k − 1, k) of every z-face, and `_build_vertical_rhs!` takes it twice,
+##### for (ρθ)′★ and for the old (ρθ)′: sixteen chain-rule gradients per z-face per substep, each
+##### face gradient evaluated by four z-faces. The kernels below evaluate each face gradient once
+##### and the rhs interpolates the stored values.
+#####
+
+perturbation_pressure_gradient_storage(grid::TerrainFollowingGrid) =
+    (predictor = (x = XFaceField(grid), y = YFaceField(grid)),
+     old       = (x = XFaceField(grid), y = YFaceField(grid)))
+
+# The faces the interpolations of `stored_horizontal_linearized_pressure_gradient_correction` read
+# from cells 1:N. `ℑxTᶜᵃᵃ` and `ℑyTᵃᶜᵃ` read face N + 1 on a two-sided dimension (a wall, an open
+# boundary or a seam between ranks: there the gradient reads what the in-place evaluation reads),
+# wrap to face 1 on a periodic one, and read the single face of a `Flat` one.
+interpolated_faces(::Type{<:TwoSided}, N) = 1:N+1
+interpolated_faces(topology, N) = 1:N
+
+# Launched where `_build_vertical_rhs!` would evaluate the gradients in place: after the predictor's
+# implicit advection and halo fill, before anything writes (ρθ)′.
+function store_perturbation_pressure_gradients!(P::NamedTuple, substepper, model)
+    grid = model.grid
+    arch = architecture(grid)
+    Nx, Ny, Nz = size(grid)
+    TX, TY, _ = topology(grid)
+    ρθ′★ = substepper.density_potential_temperature_predictor
+    ρθ′ = substepper.density_potential_temperature_perturbation
+    Cᴸ = substepper.linearization_pressure_coefficient
+    x_faces = KernelParameters(interpolated_faces(TX, Nx), 1:Ny, 1:Nz)
+    y_faces = KernelParameters(1:Nx, interpolated_faces(TY, Ny), 1:Nz)
+    launch!(arch, grid, x_faces, _store_x_perturbation_pressure_gradients!,
+            P.predictor.x, P.old.x, grid, model.dynamics, ρθ′★, ρθ′, Cᴸ)
+    launch!(arch, grid, y_faces, _store_y_perturbation_pressure_gradients!,
+            P.predictor.y, P.old.y, grid, model.dynamics, ρθ′★, ρθ′, Cᴸ)
+    return nothing
+end
+
+# Both gradients are evaluated before either is stored, so that no store comes between the loads
+# they share (Cᴸ, qᵈ and the metrics).
+@kernel function _store_x_perturbation_pressure_gradients!(predictor_x, old_x, grid, dynamics, ρθ′★, ρθ′, Cᴸ)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ∂x_p′★ = dry_mass_weightedᶠᶜᶜ(i, j, k, grid, dynamics, ∇ˣp′, ρθ′★, Cᴸ)
+        ∂x_p′ˢ⁻ = dry_mass_weightedᶠᶜᶜ(i, j, k, grid, dynamics, ∇ˣp′, ρθ′, Cᴸ)
+        predictor_x[i, j, k] = ∂x_p′★
+        old_x[i, j, k] = ∂x_p′ˢ⁻
+    end
+end
+
+@kernel function _store_y_perturbation_pressure_gradients!(predictor_y, old_y, grid, dynamics, ρθ′★, ρθ′, Cᴸ)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ∂y_p′★ = dry_mass_weightedᶜᶠᶜ(i, j, k, grid, dynamics, ∇ʸp′, ρθ′★, Cᴸ)
+        ∂y_p′ˢ⁻ = dry_mass_weightedᶜᶠᶜ(i, j, k, grid, dynamics, ∇ʸp′, ρθ′, Cᴸ)
+        predictor_y[i, j, k] = ∂y_p′★
+        old_y[i, j, k] = ∂y_p′ˢ⁻
+    end
+end
+
+# The slope projection of `terrain_horizontal_linearized_pressure_gradient_correction` with each
+# dry-mass-weighted face gradient replaced by a load of its stored value `P.x`, `P.y`. The array
+# methods of `ℑxTᶜᵃᵃ` and `ℑyTᵃᶜᵃ` average the same two faces with the same `FT(0.5) * (a + b)` as
+# the function methods the in-place form goes through, and `ℑzTᵃᵃᶠ` is the same method in both.
+@inline function stored_horizontal_linearized_pressure_gradient_correction(i, j, k, grid::TerrainFollowingGrid, P)
+    slope_x = terrain_slope_x_ccf(i, j, k, grid)
+    slope_y = terrain_slope_y_ccf(i, j, k, grid)
+    ∂x_p′_ccf = ℑzTᵃᵃᶠ(i, j, k, grid, ℑxTᶜᵃᵃ, P.x)
+    ∂y_p′_ccf = ℑzTᵃᵃᶠ(i, j, k, grid, ℑyTᵃᶜᵃ, P.y)
+    return slope_x * ∂x_p′_ccf + slope_y * ∂y_p′_ccf
+end
+
 # The vertical gradient of the perturbation pressure, read without halos like the rest of the
 # substep loop; `vertical_pressure_force′` weights it by qᵈ and subtracts the slope correction.
 @inline ∇ᶻp′(i, j, k, grid, dynamics::TerrainCompressibleDynamics, ρθ′, Cᴸ) =
