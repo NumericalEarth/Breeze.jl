@@ -12,6 +12,11 @@ adjoint of the correction to the horizontal pressure gradient. The ground condit
 includes the work of the diagnostic vertical momentum in the bottom half-cell.
 Together these operators conserve semidiscrete acoustic energy for small dry
 perturbations about uniform rest.
+
+The stationary terrain transpose is cached at model construction. The cache
+stores ten scalar values per horizontal face and vertical level for each
+non-flat horizontal direction, including halo storage. Rebuild the model
+after changing the terrain geometry.
 """
 struct AdjointPressureFlux{W}
     workspace :: W
@@ -42,9 +47,10 @@ function prepare_terrain_metrics(m::AdjointPressureFluxMetrics, dynamics, grid, 
     rate = α == 1 ? bound : 1 - α
     terms = iszero(rate) ? 0 : max(1, ceil(Int, log(eps(FT)) / log(rate)))
     surface = (; rhs, a, b, α, terms)
+    geometry = adjoint_geometry(grid)
     split = dynamics.time_discretization isa SplitExplicitTimeDiscretization
     cache = split ? (; old=stage_pressure_gradient_storage(grid), predictor=stage_pressure_gradient_storage(grid)) : nothing
-    return TerrainMetrics(m.topography, m.∂x_h, m.∂y_h, m.z_top, AdjointPressureFlux((; surface, cache, gravity=FT(gravity))))
+    return TerrainMetrics(m.topography, m.∂x_h, m.∂y_h, m.z_top, AdjointPressureFlux((; surface, cache, geometry, gravity=FT(gravity))))
 end
 
 #####
@@ -102,7 +108,7 @@ end
     return edge_span(i, j, 1, grid, axis) * (terrain_face(i, j, 1, grid) - terrain_face(l, m, 1, grid)) / 2
 end
 
-@inline function edge_flux(i, j, k, grid, u, axis, right)
+@inline function geometric_edge_flux(i, j, k, grid, u, axis, right)
     skip_edge(i, j, grid, axis) && return zero(grid)
     k == 1 && return wall_coefficient(i, j, grid, axis) * @inbounds(u[i, j, 1])
     l, m = terrain_left(i, j, grid, axis)
@@ -129,25 +135,92 @@ end
     return flux
 end
 
-@inline function edge_flux_pair(i, j, k, grid, u, axis)
-    ip, jp = terrain_right(i, j, grid, axis)
-    return edge_flux(i, j, k, grid, u, axis, false) + edge_flux(ip, jp, k, grid, u, axis, true)
+# Probe the linear transpose once on the stationary grid. Each edge
+# contributes to two columns and at most five neighboring vertical rows.
+struct UnitPressureRow
+    k :: Int
+end
+@inline Base.getindex(row::UnitPressureRow, i, j, k) = k == row.k ? 1 : 0
+
+@kernel function _cache_adjoint_geometry!(fields, grid, axis)
+    i, j, k = @index(Global, NTuple)
+    for side in 1:2, offset in -2:2
+        row = UnitPressureRow(k + offset)
+        value = if 1 <= k + offset <= grid.Nz
+            geometric_edge_flux(i, j, k, grid, row, axis, side == 2)
+        else
+            zero(grid)
+        end
+        @inbounds fields[5 * (side - 1) + offset + 3][i, j, k] = value
+    end
 end
 
-@inline function adjoint_mass_flux(i, j, k, grid, u, v)
+function adjoint_geometry(grid)
+    arch = architecture(grid)
+    x = topology(grid, 1) === Flat ? nothing : ntuple(_ -> XFaceField(grid), 10)
+    y = topology(grid, 2) === Flat ? nothing : ntuple(_ -> YFaceField(grid), 10)
+    if !isnothing(x)
+        launch!(arch, grid, :xyz, _cache_adjoint_geometry!, x, grid, Val(:x))
+        fill_halo_regions!(x)
+    end
+    if !isnothing(y)
+        launch!(arch, grid, :xyz, _cache_adjoint_geometry!, y, grid, Val(:y))
+        fill_halo_regions!(y)
+    end
+    # Kernels only need the storage, not the fields' grids and boundary conditions.
+    storage(fields) = isnothing(fields) ? nothing : map(f -> f.data, fields)
+    return (; x=storage(x), y=storage(y))
+end
+
+@inline function cached_edge_flux(i, j, k, grid, u, fields, side)
+    value = zero(grid)
+    for offset in -2:2
+        r = k + offset
+        if 1 <= r <= grid.Nz
+            @inbounds value += fields[5 * (side - 1) + offset + 3][i, j, k] * u[i, j, r]
+        end
+    end
+    return value
+end
+
+@inline function edge_flux_pair(i, j, k, grid, u, axis, fields)
+    topology(grid, axis isa Val{:x} ? 1 : 2) === Flat && return zero(grid)
+    ip, jp = terrain_right(i, j, grid, axis)
+    left = skip_edge(i, j, grid, axis) ? zero(grid) : cached_edge_flux(i, j, k, grid, u, fields, 1)
+    right = skip_edge(ip, jp, grid, axis) ? zero(grid) : cached_edge_flux(ip, jp, k, grid, u, fields, 2)
+    return left + right
+end
+
+@inline function adjoint_mass_flux(i, j, k, grid, u, v, geometry)
     (k < 1 || k > grid.Nz) && return zero(grid)
-    flux = edge_flux_pair(i, j, k, grid, u, Val(:x)) + edge_flux_pair(i, j, k, grid, v, Val(:y))
+    flux = edge_flux_pair(i, j, k, grid, u, Val(:x), geometry.x) +
+           edge_flux_pair(i, j, k, grid, v, Val(:y), geometry.y)
     distance = k == 1 ? one(grid) : terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
     return flux / (Azᶜᶜᶠ(i, j, k, grid) * distance)
 end
 
-@inline adjoint_bottom_ρw(i, j, grid, clock, fields) = adjoint_mass_flux(i, j, 1, grid, fields.ρu, fields.ρv)
-terrain_ρw_boundary_conditions(grid, bcs, ::AdjointPressureFluxDynamics) = terrain_bottom_condition(bcs, adjoint_bottom_ρw)
-terrain_transport_kernel(::AdjointPressureFluxDynamics) = _adjoint_transport!
+struct AdjointBottomFlux{G} <: Function
+    geometry :: G
+end
+Adapt.adapt_structure(to, f::AdjointBottomFlux) = AdjointBottomFlux(adapt(to, f.geometry))
+@inline (f::AdjointBottomFlux)(i, j, grid, clock, fields) =
+    adjoint_mass_flux(i, j, 1, grid, fields.ρu, fields.ρv, f.geometry)
 
-@kernel function _adjoint_transport!(w̃, ρw̃, grid, momentum, density)
+terrain_ρw_boundary_conditions(grid, bcs, d::AdjointPressureFluxDynamics) = terrain_bottom_condition(bcs, AdjointBottomFlux(terrain_workspace(d).geometry))
+function compute_contravariant_velocity!(model::AtmosphereModel{<:AdjointPressureFluxDynamics})
+    grid = model.grid
+    dynamics = model.dynamics
+    w̃, ρw̃ = dynamics.contravariant_vertical_velocity, dynamics.contravariant_vertical_momentum
+    launch!(architecture(grid), grid, :xyz, _adjoint_transport!, w̃, ρw̃, grid,
+            model.momentum, dynamics.dry_density, terrain_workspace(dynamics).geometry)
+    fill_halo_regions!(w̃)
+    fill_halo_regions!(ρw̃)
+    return nothing
+end
+
+@kernel function _adjoint_transport!(w̃, ρw̃, grid, momentum, density, geometry)
     i, j, k = @index(Global, NTuple)
-    @inbounds flux = momentum.ρw[i, j, k] - adjoint_mass_flux(i, j, k, grid, momentum.ρu, momentum.ρv)
+    @inbounds flux = momentum.ρw[i, j, k] - adjoint_mass_flux(i, j, k, grid, momentum.ρu, momentum.ρv, geometry)
     @inbounds ρw̃[i, j, k] = flux
     @inbounds w̃[i, j, k] = flux / ℑzᵃᵃᶠ(i, j, k, grid, density)
 end
@@ -245,14 +318,14 @@ end
 
 @inline wall_tendency(i, j, k, grid, Gw) = @inbounds Gw[i, j, k]
 
-@kernel function _wall_rhs!(rhs, grid, Gu, Gv, f, args)
+@kernel function _wall_rhs!(rhs, grid, Gu, Gv, f, args, geometry)
     i, j = @index(Global, NTuple)
     bottom = zero(grid)
     if grid.Nz > 1
         a = f(i, j, 2, grid, args...)
         bottom = grid.Nz == 2 ? a : ground_extrapolation(i, j, grid, a, f(i, j, 3, grid, args...))
     end
-    @inbounds rhs[i, j, 1] = adjoint_mass_flux(i, j, 1, grid, Gu, Gv) - bottom
+    @inbounds rhs[i, j, 1] = adjoint_mass_flux(i, j, 1, grid, Gu, Gv, geometry) - bottom
 end
 
 @kernel function _wall_iteration!(out, grid, rhs, δ, α)
@@ -273,7 +346,7 @@ function project_ground!(grid, d, u, v, f, args...)
     # indexed directly, including within each surface iteration.
     fill_substep_halos!((u, v), grid)
     iszero(terms) && return nothing
-    launch!(arch, grid, :xy, _wall_rhs!, rhs, grid, u, v, f, args)
+    launch!(arch, grid, :xy, _wall_rhs!, rhs, grid, u, v, f, args, terrain_workspace(d).geometry)
     δ = rhs
     for n in 2:terms
         fill_substep_halos!(δ, grid)
@@ -305,16 +378,16 @@ end
 
 @inline function transport_ρw(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v, w)
     (k == 1 || k > grid.Nz) && return zero(grid)
-    @inbounds return w[i, j, k] - adjoint_mass_flux(i, j, k, grid, u, v)
+    @inbounds return w[i, j, k] - adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
 end
 
 @inline function acoustic_recovered_vertical_momentum(i, j, k, grid, d::AdjointPressureFluxDynamics, base, u, v, w)
-    @inbounds return base + w[i, j, k] + adjoint_mass_flux(i, j, k, grid, u, v)
+    @inbounds return base + w[i, j, k] + adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
 end
 
-@inline terrain_slow_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v) = adjoint_mass_flux(i, j, k, grid, u, v)
+@inline terrain_slow_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v) = adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
 @inline terrain_horizontal_pressure_gradient_correction(i, j, k, grid, d::AdjointPressureFluxDynamics, F) =
-    adjoint_mass_flux(i, j, k, grid, F.x, F.y)
+    adjoint_mass_flux(i, j, k, grid, F.x, F.y, terrain_workspace(d).geometry)
 
 # MIS combines the stage-entry force remainder separately from the physical
 # slow tendency. The old acoustic force storage is free until the first substep.
@@ -413,5 +486,5 @@ end
     (k == 1 || k > grid.Nz) && return zero(grid)
     P = substep_cache(d, stage)
     q = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, d)
-    return q * ∇ᶻp′(i, j, k, grid, d, ρθ′, Cᴸ) - adjoint_mass_flux(i, j, k, grid, P.x, P.y)
+    return q * ∇ᶻp′(i, j, k, grid, d, ρθ′, Cᴸ) - adjoint_mass_flux(i, j, k, grid, P.x, P.y, terrain_workspace(d).geometry)
 end
