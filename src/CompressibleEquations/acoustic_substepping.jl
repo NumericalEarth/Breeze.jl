@@ -100,11 +100,13 @@ Fields:
 - `time_averaged_vertical_velocity_cache`: the acoustic-mean transport velocity the moisture and
   tracer tendencies were built with, frozen for `scalar_substep!` and for the thermodynamic
   tendency's condensate sedimentation term (see `cache_transport_velocity!`).
+- `boundary_density_increments`: the net dry density added by each open wall during the stage,
+  stored on four lateral strips. `nothing` without open boundaries.
 - `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
   on other grids.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -118,6 +120,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     sponge :: US
     # Open-boundary relaxation factor α for `ρ′,(ρθ)′` (issue #738).
     open_boundary_relaxation :: FT
+    boundary_density_increments :: BI
 
     # Linearization basic state θᴸ and Cᴸ, derived per stage from live model fields
     # (`model.dynamics.dry_density`, `model.dynamics.total_density`, the moisture and the
@@ -166,6 +169,7 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        a.substep_distribution,
                        adapt(to, a.sponge),
                        a.open_boundary_relaxation,
+                       adapt(to, a.boundary_density_increments),
                        adapt(to, a.linearization_potential_temperature),
                        adapt(to, a.linearization_pressure_coefficient),
                        adapt(to, a.fixed_composition_sensitivity),
@@ -325,7 +329,7 @@ Construct an `AcousticSubstepper` with auxiliary BCs for perturbations and trans
 Bounded normal faces default to `nothing`; the loop explicitly zeros lateral momentum perturbations.
 Prescribed flow stays in the stage-entry state, with prognostic BCs reapplied after stage recovery.
 Inheriting momentum BCs would impose full-state targets on perturbations (issue \\#716) and velocities.
-The `prognostic_momentum` kwarg is retained for backwards compatibility but no longer consulted.
+The boundary conditions of `prognostic_momentum` determine whether to allocate open-wall storage.
 """
 function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretization;
                             prognostic_momentum = nothing, substep_floattype = eltype(grid),
@@ -395,6 +399,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     time_averaged_vertical_velocity_cache = ZFaceField(grid)
     # The coefficients of the model's implicit solver (`implicit_diffusion_solver`), in a factorized solver of its own
     implicit_advection_solver = cache_advecting_state ? construct_regionally(factorized_implicit_solver, grid) : nothing
+    boundary_density_increments = open_boundary_storage(grid, prognostic_momentum)
     seam_face_velocities = seam_face_velocity_storage(grid)
     stage_pressure_gradient = stage_pressure_gradient_storage(grid)
 
@@ -403,7 +408,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               vertical_pressure_tendency_factor,
                               final_stage_vertical_pressure_tendency_factor,
                               damping, substep_distribution,
-                              sponge, open_boundary_relaxation,
+                              sponge, open_boundary_relaxation, boundary_density_increments,
                               linearization_potential_temperature,
                               linearization_pressure_coefficient,
                               fixed_composition_sensitivity,
@@ -2739,22 +2744,33 @@ end
 # wall value in a single kernel: target = v − cᴸ[iᴮ] = (cᴸ[iᴴ] − cᴸ[iᴮ]) / 2, plus
 # the content of the loop's (ρθ)′ there (`content_arguments` are those of `substep_content`).
 # `iᴮ` is the outermost interior cell index, `iᴴ` the adjacent halo cell index.
-@kernel function _relax_open_boundary_x!(ρ′, ρθ′, ρᴸ, ρθᴸ, iᴮ, iᴴ, α, content_arguments)
-    j, k = @index(Global, NTuple)
-    content = substep_content(iᴮ, j, k, content_arguments...)
+# Only the acoustic change in (ρθ)′ measures divergence here. The imposed wall
+# increment is independent of Δτ and later MIS stages also carry it in their
+# forcing. Subtract both from the change used by thermal divergence damping.
+@inline function relax_open_boundary_cell!(i, j, k, iᴴ, jᴴ, interval, ρ′, ρθ′, ρθ′ˢ⁻, ρᴸ, ρθᴸ, α, Gˢρᵡ, content_arguments)
+    content = substep_content(i, j, k, content_arguments...)
     @inbounds begin
-        ρ′[iᴮ, j, k]  += α * ((ρᴸ[iᴴ, j, k]  - ρᴸ[iᴮ, j, k])  / 2 - ρ′[iᴮ, j, k])
-        ρθ′[iᴮ, j, k] += α * (((ρθᴸ[iᴴ, j, k] - ρθᴸ[iᴮ, j, k]) / 2 + content) - ρθ′[iᴮ, j, k])
+        Δρ = α * ((ρᴸ[iᴴ, jᴴ, k] - ρᴸ[i, j, k]) / 2 - ρ′[i, j, k])
+        ρ′[i, j, k] += Δρ
+        increment = α * ((ρθᴸ[iᴴ, jᴴ, k] - ρθᴸ[i, j, k]) / 2 + content - ρθ′[i, j, k])
+        ρθ′[i, j, k] += increment
+        ρθ′ˢ⁻[i, j, k] += increment + interval * Gˢρᵡ[i, j, k]
     end
+    return Δρ
 end
 
-@kernel function _relax_open_boundary_y!(ρ′, ρθ′, ρᴸ, ρθᴸ, jᴮ, jᴴ, α, content_arguments)
+@kernel function _relax_open_boundary_x!(iᴮ, iᴴ, interval, δρ, n, args)
+    j, k = @index(Global, NTuple)
+    Δρ = relax_open_boundary_cell!(iᴮ, j, k, iᴴ, j, interval, args...)
+    @inbounds δρ[1, j, k] = ifelse(n == 1, zero(Δρ), δρ[1, j, k]) + Δρ
+end
+
+@kernel function _relax_open_boundary_y!(jᴮ, jᴴ, interval, west, east, Nx, δρ, n, args)
     i, k = @index(Global, NTuple)
-    content = substep_content(i, jᴮ, k, content_arguments...)
-    @inbounds begin
-        ρ′[i, jᴮ, k]  += α * ((ρᴸ[i, jᴴ, k]  - ρᴸ[i, jᴮ, k])  / 2 - ρ′[i, jᴮ, k])
-        ρθ′[i, jᴮ, k] += α * (((ρθᴸ[i, jᴴ, k] - ρθᴸ[i, jᴮ, k]) / 2 + content) - ρθ′[i, jᴮ, k])
-    end
+    # Count the forcing once at a corner, even though both walls relax it.
+    corner = (west & (i == 1)) | (east & (i == Nx))
+    Δρ = relax_open_boundary_cell!(i, jᴮ, k, i, jᴴ, ifelse(corner, zero(interval), interval), args...)
+    @inbounds δρ[i, 1, k] = ifelse(n == 1, zero(Δρ), δρ[i, 1, k]) + Δρ
 end
 
 # What the loop's pressure variable holds beyond the perturbation of the thermodynamic density with
@@ -2776,6 +2792,17 @@ open_sides(ρu, ρv) = (is_active_open_bc(ρu.boundary_conditions.west), is_acti
 has_open_sides(ρu, ρv) = any(open_sides(ρu, ρv))
 has_open_sides(ρu::MultiRegionField, ρv) = any(any, construct_regionally(open_sides, ρu, ρv).regional_objects)
 
+# Relaxation changes dry mass without a corresponding face flux. Keep the four contributions
+# separate so both walls can act at a corner, with no volume-sized storage or reset kernel.
+function open_boundary_storage(grid, momentum)
+    isnothing(momentum) && return nothing
+    has_open_sides(momentum.ρu, momentum.ρv) || return nothing
+    return (west  = Field{Nothing, Center, Center}(grid),
+            east  = Field{Nothing, Center, Center}(grid),
+            south = Field{Center, Nothing, Center}(grid),
+            north = Field{Center, Nothing, Center}(grid))
+end
+
 # `n` substeps of the stage have run.
 function apply_open_boundary_relaxation!(substepper, model, stage, n)
     has_open_sides(model.momentum.ρu, model.momentum.ρv) || return nothing
@@ -2794,6 +2821,7 @@ function launch_open_boundary_relaxation!(substepper, model, stage, n)
     ρθ′ = substepper.density_potential_temperature_perturbation
     ρᴸ  = model.dynamics.dry_density
     ρθᴸ = thermodynamic_density(model.formulation)
+    ρθ′ˢ⁻ = substepper.previous_density_potential_temperature_perturbation
 
     # The forcing interval this substep has reached falls short of the stage's by this much.
     (; Δτ, Gˢρᵡ, U⁰, forcing_interval) = stage
@@ -2802,10 +2830,13 @@ function launch_open_boundary_relaxation!(substepper, model, stage, n)
     content_arguments = (substepper.stage_end_moisture_content, Gˢρᵡ, Gρᵡ, remaining_interval,
                          fast_content_arguments(substepper, model, U⁰)..., Δτ, 1 - substepper.forward_weight)
 
-    west  && launch!(arch, grid, :yz, _relax_open_boundary_x!, ρ′, ρθ′, ρᴸ, ρθᴸ, 1, 0, α, content_arguments)
-    east  && launch!(arch, grid, :yz, _relax_open_boundary_x!, ρ′, ρθ′, ρᴸ, ρθᴸ, Nx, Nx + 1, α, content_arguments)
-    south && launch!(arch, grid, :xz, _relax_open_boundary_y!, ρ′, ρθ′, ρᴸ, ρθᴸ, 1, 0, α, content_arguments)
-    north && launch!(arch, grid, :xz, _relax_open_boundary_y!, ρ′, ρθ′, ρᴸ, ρθᴸ, Ny, Ny + 1, α, content_arguments)
+    interval = Δτ * substepper.thermodynamic_tendency_factor
+    args = (ρ′, ρθ′, ρθ′ˢ⁻, ρᴸ, ρθᴸ, α, Gˢρᵡ, content_arguments)
+    δρ = substepper.boundary_density_increments
+    west  && launch!(arch, grid, :yz, _relax_open_boundary_x!, 1, 0, interval, δρ.west, n, args)
+    east  && launch!(arch, grid, :yz, _relax_open_boundary_x!, Nx, Nx + 1, interval, δρ.east, n, args)
+    south && launch!(arch, grid, :xz, _relax_open_boundary_y!, 1, 0, interval, west, east, Nx, δρ.south, n, args)
+    north && launch!(arch, grid, :xz, _relax_open_boundary_y!, Ny, Ny + 1, interval, west, east, Nx, δρ.north, n, args)
     return nothing
 end
 
