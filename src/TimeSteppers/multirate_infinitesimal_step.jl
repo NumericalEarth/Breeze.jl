@@ -153,7 +153,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     storage = stage_storage_from_weights(weights)
     # Match the clock's time precision, which may differ from the grid's field precision.
     arch = grid.architecture
-    stage = multirate_stage(tableau, weights, 1, step_size_value(arch, OceananigansTimeSteppers.Clock(grid).last_Δt))
+    stage = multirate_stage(tableau, weights, 1, OceananigansTimeSteppers.Clock(grid).last_Δt)
     fold = fold_stage_increments[]
     folded_names = fold ? (keys(dynamics_prognostic_fields(dynamics))..., :ρu, :ρv, :ρw) : ()
     Uⁿ = outer_step_state_storage(storage, prognostic_fields, U⁰)
@@ -179,9 +179,9 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                       Ref(stage_ref_value(arch, storage, rounding, stage)))
 end
 
-# The step size and the stage stored in the `stage` ref; ReactantState overrides these with device
-# numbers so a traced outer `Δt` and a rolled stage loop can update the ref inside `@trace`.
-step_size_value(arch, Δt) = Δt
+# The stage stored in the `stage` ref. Its times have the type of the clock's `last_Δt`, a device
+# number on ReactantState, so a traced outer `Δt` can update the ref inside `@trace`; ReactantState
+# also stores the index and blend weight of a rolled stage loop as device numbers.
 stage_ref_value(arch, storage, rounding, stage) = stage
 
 #####
@@ -472,7 +472,13 @@ function multirate_stage(tableau, weights, i, Δt)
     ψ = weights[i]
     elapsed = i == 1 ? zero(Δt) : (1 - ψ) * tableau.c[i-1] * Δt
     duration = tableau.d[i] * Δt
-    return MultirateStage(i, Δt, duration, duration, elapsed, (; current_weight = ψ))
+    return stage_with_times(i, Δt, duration, duration, elapsed, (; current_weight = ψ))
+end
+
+# The times of a stage have the type of its step size: under Reactant a product with a device
+# number evaluated outside a trace is a plain number.
+function stage_with_times(i, Δt::T, fast_Δt, slow_Δt, elapsed, rule) where T
+    return MultirateStage(i, Δt, convert(T, fast_Δt), convert(T, slow_Δt), convert(T, elapsed), rule)
 end
 
 # Recombined tendencies use the forward-Euler budget at the rate state. With C = 0
@@ -484,7 +490,7 @@ end
 
 function multirate_stage(tableau, ::Nothing, i, Δt)
     budget = forward_euler_time_step(tableau, Δt)
-    return MultirateStage(i, Δt, tableau.d[i] * Δt, budget, zero(Δt), false)
+    return stage_with_times(i, Δt, tableau.d[i] * Δt, budget, zero(Δt), false)
 end
 
 function set_multirate_stage!(ts, i, Δt)
