@@ -103,8 +103,9 @@ Fields:
 - `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
   on other grids.
+- `perturbation_pressure_gradient`: optional storage for the weighted perturbation pressure force on terrain.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, PPG}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -150,6 +151,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     time_averaged_vertical_velocity_cache :: TWC  # acoustic-mean w the moisture and tracer tendencies were built with
     implicit_advection_solver :: IS               # factorized solver of the (ρθ)′ implicit-advection system, factored per stage; `nothing` without AIVA
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
+    perturbation_pressure_gradient :: PPG
     stage_pressure_gradient :: PG                 # stage-entry ∂p/∂x, ∂p/∂y, computed once per stage on terrain grids; `nothing` on other grids
 end
 
@@ -187,6 +189,7 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.time_averaged_vertical_velocity_cache),
                        adapt(to, a.implicit_advection_solver),
                        adapt(to, a.seam_face_velocities),
+                       adapt(to, a.perturbation_pressure_gradient),
                        adapt(to, a.stage_pressure_gradient))
 
 @regional AcousticSubstepper
@@ -425,6 +428,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               time_averaged_vertical_velocity_cache,
                               implicit_advection_solver,
                               seam_face_velocities,
+                              perturbation_pressure_gradient_storage(grid),
                               stage_pressure_gradient)
 end
 
@@ -432,6 +436,7 @@ end
 # expensive, it is computed once per stage (`assemble_slow_vertical_momentum_tendency!`) and read by
 # the substeps; elsewhere the substeps evaluate it directly.
 stage_pressure_gradient_storage(grid) = nothing
+perturbation_pressure_gradient_storage(grid) = nothing
 
 @inline stage_x_pressure_gradient(i, j, k, grid, dynamics, ::Nothing) = AtmosphereModels.x_pressure_gradient(i, j, k, grid, dynamics)
 @inline stage_y_pressure_gradient(i, j, k, grid, dynamics, ::Nothing) = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
@@ -2146,13 +2151,18 @@ end
                                       grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, g, dˢ⁻,
                                       fw, Gˢρw, sponge)
     i, j, k = @index(Global, NTuple)
+    ∂r_p′★  = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′★, Cᴸ)
+    ∂r_p′ˢ⁻ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′,  Cᴸ)
+    Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★
+
+    @inbounds ρw′_rhs[i, j, k] = vertical_rhs_value(i, j, k, grid, Gρwᵖ, ρ′★, ρ′, ρw′, dynamics,
+                                                    Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge)
+end
+
+@inline function vertical_rhs_value(i, j, k, grid, Gρwᵖ, ρ′★, ρ′, ρw′, dynamics,
+                                    Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge)
     Nz = size(grid, 3)
-
     @inbounds begin
-        ∂r_p′★  = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′★, Cᴸ)
-        ∂r_p′ˢ⁻ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′,  Cᴸ)
-        Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★ # pressure gradient
-
         qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
         ρ′ᶜᶜᶠ★  = ℑzᵃᵃᶠ(i, j, k, grid, ρ′★)
         ρ′ᶜᶜᶠˢ⁻ = ℑzᵃᵃᶠ(i, j, k, grid, ρ′)
@@ -2169,7 +2179,7 @@ end
         # (tridiag b[1] = 1 ⇒ (ρw)′[1] = 0; impenetrability w(top) = 0). Branchless (launched over
         # 1:Nz+1, no warp divergence); the boundary stencils read unfilled k=0/Nz+1 halos but the
         # result is discarded.
-        ρw′_rhs[i, j, k] = ifelse((k != 1) & (k != Nz + 1), rhs, zero(rhs))
+        return ifelse((k != 1) & (k != Nz + 1), rhs, zero(rhs))
     end
 end
 
@@ -3093,6 +3103,35 @@ function launch_acoustic_predictors!(substepper, model, stage, advection)
     return nothing
 end
 
+# The predictor (including implicit advection) has finished. Both pressure inputs
+# remain read-only until the column solve, so a neighbor can still read the old value.
+function build_vertical_rhs!(gradients, substepper, grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻)
+    arch = architecture(grid)
+    ρθ′ = substepper.density_potential_temperature_perturbation
+    ρθ′★ = substepper.density_potential_temperature_predictor
+    Cᴸ = substepper.linearization_pressure_coefficient
+    store_weighted_pressure_gradients!(gradients, arch, grid, dynamics, ρθ′, ρθ′★, Cᴸ, δτˢ⁻, δτᵐ⁺)
+
+    launch_vertical_rhs!(gradients, arch, grid,
+                         substepper.vertical_solver_source_term,
+                         substepper.density_predictor, ρθ′★,
+                         substepper.density_perturbation, ρθ′,
+                         substepper.momentum_perturbation.w,
+                         grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ,
+                         g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
+                         substepper.slow_vertical_momentum_tendency,
+                         substepper.sponge)
+    return nothing
+end
+
+store_weighted_pressure_gradients!(::Nothing, args...) = nothing
+
+function launch_vertical_rhs!(::Nothing, arch, grid, args...)
+    Nx, Ny, Nz = size(grid)
+    launch!(arch, grid, KernelParameters(1:Nx, 1:Ny, 1:Nz+1), _build_vertical_rhs!, args...)
+    return nothing
+end
+
 # Steps C and D on one region: the (ρw)′ tridiagonal RHS and solve, and the post-solve recovery,
 # which are local to each column. The caller fills the halos.
 function launch_acoustic_column_solve!(substepper, model, stage)
@@ -3112,19 +3151,8 @@ function launch_acoustic_column_solve!(substepper, model, stage)
     # `damp_vertical=false`.
     _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
 
-    launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),
-            _build_vertical_rhs!,
-            substepper.vertical_solver_source_term,
-            substepper.density_predictor,
-            substepper.density_potential_temperature_predictor,
-            substepper.density_perturbation,
-            substepper.density_potential_temperature_perturbation,
-            substepper.momentum_perturbation.w,
-            grid, model.dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
-            substepper.linearization_pressure_coefficient,
-            g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
-            substepper.slow_vertical_momentum_tendency,
-            substepper.sponge)
+    build_vertical_rhs!(substepper.perturbation_pressure_gradient, substepper, grid, model.dynamics,
+                        Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻)
 
     # Step C: implicit tridiag solve for (ρw)′ with implicit-half δτᵐ⁺
     # and (when active) implicit vertical damping prefactor `dᵐ⁺`.
