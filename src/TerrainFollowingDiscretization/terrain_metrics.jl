@@ -92,7 +92,7 @@ Adapt.adapt_structure(to, m::TerrainMetrics) =
                    adapt(to, m.∂x_h),
                    adapt(to, m.∂y_h),
                    m.z_top,
-                   m.pressure_gradient_stencil)
+                   adapt(to, m.pressure_gradient_stencil))
 
 Base.summary(tf::TerrainMetrics) = "TerrainMetrics for $(summary(tf.topography)) using $(summary(tf.pressure_gradient_stencil))"
 

@@ -535,6 +535,86 @@ Momentum and scalar tendency kernels use these tuples for advective fluxes, so
 vertical transport automatically uses the contravariant velocity when terrain
 metrics are attached.
 
+### Matched pressure and transport (experimental)
+
+`MatchedTerrain` changes the horizontal pressure force, terrain-relative transport
+and the kinematic ground condition together. It is an opt-in option for
+compressible dynamics on stationary terrain. The following example uses
+MIS with four nominal acoustic substeps and a two-level decay function.
+
+```julia
+using Breeze, Oceananigans
+using Breeze.CompressibleEquations: MatchedTerrain
+
+formulation = TwoLevelDecay(large_scale_height=2800, small_scale_height=1200)
+z = TerrainFollowingVerticalDiscretization(collect(0.0:500:16000); formulation)
+grid = RectilinearGrid(CPU(); size=(64, 32), halo=(5, 5), x=(-16000, 16000), z,
+                       topology=(Periodic, Flat, Bounded))
+materialize_terrain!(grid, x -> 500 + 250cospi(x/2000))
+
+td = SplitExplicitTimeDiscretization(; substeps=4)
+dynamics = CompressibleDynamics(td; slope_stencil=MatchedTerrain(),
+                                reference_potential_temperature=300)
+model = AtmosphereModel(grid; dynamics, timestepper=:MultirateInfinitesimalStep,
+                        advection=Centered(order=2))
+set!(model; ρ=model.dynamics.reference_state.density, θ=300, u=10, w=0,
+     enforce_mass_conservation=false)
+time_step!(model, 0.25)
+```
+
+Two cells on the same terrain-following level generally have different physical
+heights. Even when pressure depends only on height, subtracting the two values
+gives a pressure difference. The correction estimates how much of that difference
+comes from the change in height.
+
+Consider the pressure operator without a reference state. Let ``L`` and ``R``
+denote the two cells at a horizontal face ``e``, with face area ``A_e`` and
+momentum control volume ``V_e``. Before enforcing the ground condition, the
+horizontal gradient is
+
+```math
+G_e p = \frac{A_e}{V_e} \left[p_R - p_L -
+    (z_R - z_L) \frac{D_L p + D_R p}{2}\right].
+```
+
+In each column, ``D p`` differentiates the quadratic through three neighboring
+pressure values at their physical center heights ``a < b < c``. At height ``z``,
+
+```math
+D p = α \frac{p_b-p_a}{b-a} + (1-α) \frac{p_c-p_b}{c-b},
+\qquad α = \frac{b+c-2z}{c-a}.
+```
+
+The first and last levels use the nearest three centers, so the reconstruction
+needs no pressure ghost values. With two levels it uses the single secant.
+With one level it omits the correction. For three or more levels and a quadratic
+``p(z)``, the derivative is linear. Its average at the two heights integrates
+exactly across the height jump. This cancels the terrain contribution while
+retaining the face difference of any added height-independent horizontal signal.
+
+The terrain contribution to vertical mass transport uses the transpose of these
+same weights with the finite-volume area and distance factors. Each vertical
+face gathers contributions from every horizontal pressure stencil that uses its
+secant. This includes the inward shifts at the top and bottom. Changing just
+the pressure stencil would leave unmatched terms in the pressure work.
+
+#### Ground condition and pressure work
+
+At the ground let ``R`` map the lowest horizontal momentum to the diagnostic
+Cartesian vertical momentum. Its adjoint ``R^\dagger`` uses horizontal momentum
+volumes and the bottom half-cell volumes. The code solves
+``(I + R R^\dagger) \delta = R G_h - G_b`` on the surface, then subtracts
+``R^\dagger \delta`` from the bottom horizontal force. The iteration count is
+set by the terrain at model construction. A steeper surface can require more
+iterations. When using MIS the projection precedes stage mixing. The substepper
+stores the horizontal forces of the old and predictor acoustic states.
+
+For a closed or periodic domain the semidiscrete pressure work cancels the
+compressional energy tendency of small dry sound waves about uniform rest,
+including the ground half-cell contribution. Finite time steps, damping,
+advection, moisture and background stratification affect the energy budget.
+This property alone gives no guarantee of smaller error in a mountain wave.
+
 ## The reference state and well-balancing
 
 ### Why a reference state at all

@@ -1691,9 +1691,7 @@ fill_residual_halos!(residual, model) = nothing
 #
 # `Gⁿρu` (SlowDynamics) carries non-pressure slow terms with PGF zeroed;
 # we reinstate the frozen large-step PGF here (MPAS keeps it in `tend_u_euler`).
-@kernel function _explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv, ∇pᴸ)
-    i, j, k = @index(Global, NTuple)
-
+@inline function substep_pressure_forces(i, j, k, grid, dynamics, ∇pᴸ, ρθ′, Cᴸ)
     qᵈˣ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
     qᵈʸ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
 
@@ -1705,9 +1703,19 @@ fill_residual_halos!(residual, model) = nothing
 
         ∂x_p = ∂x_pᴸ + ∂x_p′
         ∂y_p = ∂y_pᴸ + ∂y_p′
+        return qᵈˣ * ∂x_p, qᵈʸ * ∂y_p
+    end
+end
 
-        ρu′[i, j, k] += Δτᵐ * (Gⁿρu[i, j, k] - qᵈˣ * ∂x_p)
-        ρv′[i, j, k] += Δτᵐ * (Gⁿρv[i, j, k] - qᵈʸ * ∂y_p)
+cache_substep_forces!(grid, dynamics, substepper, stage) = nothing
+
+@kernel function _explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv, ∇pᴸ)
+    i, j, k = @index(Global, NTuple)
+
+    @inbounds begin
+        Fx, Fy = substep_pressure_forces(i, j, k, grid, dynamics, ∇pᴸ, ρθ′, Cᴸ)
+        ρu′[i, j, k] += Δτᵐ * (Gⁿρu[i, j, k] - Fx)
+        ρv′[i, j, k] += Δτᵐ * (Gⁿρv[i, j, k] - Fy)
     end
 end
 
@@ -1725,23 +1733,13 @@ end
                                                    ρθ′ˢ⁻, θᴸ, x_damping_scale, y_damping_scale, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
 
-    qᵈˣ = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics)
-    qᵈʸ = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics)
-
     @inbounds begin
-        ∂x_pᴸ  = stage_x_pressure_gradient(i, j, k, grid, dynamics, ∇pᴸ)
-        ∂x_p′  = ∇ˣp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
-        ∂y_pᴸ  = stage_y_pressure_gradient(i, j, k, grid, dynamics, ∇pᴸ)
-        ∂y_p′  = ∇ʸp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
-
-        ∂x_p = ∂x_pᴸ + ∂x_p′
-        ∂y_p = ∂y_pᴸ + ∂y_p′
-
+        Fx, Fy = substep_pressure_forces(i, j, k, grid, dynamics, ∇pᴸ, ρθ′, Cᴸ)
         ρu′ᵈ = ρu′[i, j, k] - x_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, x_damping_scale)
         ρv′ᵈ = ρv′[i, j, k] - y_thermal_divergence_damping(i, j, k, grid, ρθ′, ρθ′ˢ⁻, θᴸ, Δτ, y_damping_scale)
 
-        ρu′[i, j, k] = ρu′ᵈ + Δτᵐ * (Gⁿρu[i, j, k] - qᵈˣ * ∂x_p)
-        ρv′[i, j, k] = ρv′ᵈ + Δτᵐ * (Gⁿρv[i, j, k] - qᵈʸ * ∂y_p)
+        ρu′[i, j, k] = ρu′ᵈ + Δτᵐ * (Gⁿρu[i, j, k] - Fx)
+        ρv′[i, j, k] = ρv′ᵈ + Δτᵐ * (Gⁿρv[i, j, k] - Fy)
     end
 end
 
@@ -1750,6 +1748,7 @@ end
 function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
+    cache_substep_forces!(grid, model.dynamics, substepper, Val(:old))
     launch!(architecture(grid), grid, :xyz, _explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
             substepper.momentum_perturbation.v,
@@ -1765,6 +1764,7 @@ function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
     x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid)
+    cache_substep_forces!(grid, model.dynamics, substepper, Val(:old))
     launch!(architecture(grid), grid, :xyz, _damped_explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
             substepper.momentum_perturbation.v,
@@ -1814,6 +1814,9 @@ horizontal_substep_form(timestepper) = ForwardBackwardSubsteps()
 # The perturbation pressure force that the (ρw)′ solve subtracts: `qᵈ ∂z p′` on the dry-air ρw.
 # On terrain-following grids it acts on ρw̃ = ρw − slopeₓ·ρu − slopeᵧ·ρv, so it also subtracts the
 # slope projection of the horizontal forces on ρu and ρv (zero on other grids).
+@inline substep_vertical_force(i, j, k, grid, dynamics, ρθ′, Cᴸ, stage) =
+    vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
+
 @inline vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′, Cᴸ) =
     AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics) * ∇ᶻp′(i, j, k, grid, dynamics, ρθ′, Cᴸ) -
     terrain_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, dynamics, ρθ′, Cᴸ)
@@ -1841,7 +1844,7 @@ end
 const SEFR = StageEntryForceRemainder
 
 Adapt.adapt_structure(to, r::SEFR) =
-    StageEntryForceRemainder(r.direction, r.pressure_gradient_stencil,
+    StageEntryForceRemainder(r.direction, adapt(to, r.pressure_gradient_stencil),
                              adapt(to, r.pressure_remainder),
                              adapt(to, r.total_density), adapt(to, r.dry_density),
                              adapt(to, r.step_start_total_moisture_density),
@@ -1896,10 +1899,12 @@ function compute_pressure_remainder!(step_start, substepper, model, Uⁿ)
             Uⁿ.ρᵈ, Uⁿ[moisture_name], values(Uⁿ[condensate_names]),
             model.moisture_density, values(model.microphysical_fields[condensate_names]))
     fill_halo_regions!(step_start.pressure_remainder)
+    project_force_remainder!(model.dynamics, step_start, substepper, model)
     return nothing
 end
 
 compute_pressure_remainder!(::Nothing, substepper, model, Uⁿ) = nothing
+project_force_remainder!(dynamics, step_start, substepper, model) = nothing
 
 @kernel function _compute_pressure_remainder!(R, grid, state, Cᴸ, p, pⁿ, qᶜⁿ, ρᵡⁿ, ρᵡ, ρᵈⁿ, ρqᵐⁿ, ρqᶜⁿ, ρqᵐ, ρqᶜ)
     i, j, k = @index(Global, NTuple)
@@ -2149,8 +2154,8 @@ end
     Nz = size(grid, 3)
 
     @inbounds begin
-        ∂r_p′★  = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′★, Cᴸ)
-        ∂r_p′ˢ⁻ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′,  Cᴸ)
+        ∂r_p′★  = substep_vertical_force(i, j, k, grid, dynamics, ρθ′★, Cᴸ, Val(:predictor))
+        ∂r_p′ˢ⁻ = substep_vertical_force(i, j, k, grid, dynamics, ρθ′, Cᴸ, Val(:old))
         Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★ # pressure gradient
 
         qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
@@ -3112,6 +3117,7 @@ function launch_acoustic_column_solve!(substepper, model, stage)
     # `damp_vertical=false`.
     _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
 
+    cache_substep_forces!(grid, model.dynamics, substepper, Val(:predictor))
     launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),
             _build_vertical_rhs!,
             substepper.vertical_solver_source_term,
