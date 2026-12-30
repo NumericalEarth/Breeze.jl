@@ -200,8 +200,8 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
                scalar_variance_transport_fields(grid, distribution.variance_transport)...)
     cloud = (aᶜ = CenterField(grid), qˡ = CenterField(grid),
              vapor_excess_statistics_fields(grid, Val(read_statistics))...,
-             applied_flux_conversion_fields(grid, energetics)...,
-             phase_relaxation_rate_fields(grid, Val(reads_phase_relaxation_rates(microphysics)))...,
+             applied_flux_conversion_fields(grid, energetics, microphysics)...,
+             phase_relaxation_fields(grid, microphysics)...,
              latent_correction_fields(grid, stratification, microphysics)...,
              third_moment_fields(grid, distribution.third_moment)...,
              tke_transport_fields(grid, distribution.tke_transport)...)
@@ -223,11 +223,12 @@ vapor_excess_statistics_fields(grid, ::Val{true}) =
 outside_condensate_moment_fields(grid, ::Val{false}) = NamedTuple()
 outside_condensate_moment_fields(grid, ::Val{true}) = (; unit_variance = ZFaceField(grid))
 
-function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics)
-    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :P, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :b_qⁱ, :ĉᵖΠ, :stage_combination,
+function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics, microphysics)
+    centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :P, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :ĉᵖΠ, :stage_combination,
                                                      cell_saturation_field_names...))
     surface = NamedTuple(name => Oceananigans.Fields.Field{Center, Center, Nothing}(grid) for name in (:Bˢ, :Pˢ))
-    return merge(centers, surface, (ΔN²ᴸ = ZFaceField(grid), ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
+    return merge(centers, surface, (b_qⁱ = ice_center_field(grid, microphysics, ZeroField), ΔN²ᴸ = ZFaceField(grid),
+                           ρu⁻ = XFaceField(grid), ρv⁻ = YFaceField(grid),
                            stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
 end
 
@@ -247,14 +248,29 @@ latent_correction_fields(grid, stratification, microphysics) =
 # (`store_cell_saturation_thermodynamics!`): the saturated condensate coefficients of the distributed water
 const cell_saturation_field_names = (:cell_c_q, :cell_c_θ)
 
+# A field that is read only times an amount or a rate of ice. A microphysics without ice stores none: the constant
+# field `C` stands for it
+ice_center_field(grid, microphysics, C) = AtmosphereModels.holds_ice(microphysics) ? CenterField(grid) : C(eltype(grid))
+
+@inline store_cell_value!(field, i, j, k, value) = @inbounds field[i, j, k] = value
+@inline store_cell_value!(::Union{OneField, ZeroField}, i, j, k, value) = nothing
+
 # The saturation linearisation over ice and the phase relaxation rates, which the moments of the outside condensate
 # read, and the latent correction unless the phase relaxation is instantaneous
 @inline reads_phase_relaxation_rates(microphysics) =
     AtmosphereModels.reads_supersaturation_statistics(microphysics) || !AtmosphereModels.instantaneous_phase_relaxation(microphysics)
 
-phase_relaxation_rate_fields(grid, ::Val{false}) = NamedTuple()
-phase_relaxation_rate_fields(grid, ::Val{true}) =
-    NamedTuple(name => CenterField(grid) for name in (:cell_vⁱ_q, :cell_vⁱ_θ, :cell_Dⁱ, :cell_ωˡ, :cell_ωᵈⁱ, :cell_ωʷⁱ))
+function phase_relaxation_fields(grid, microphysics)
+    reads_phase_relaxation_rates(microphysics) || return NamedTuple()
+    linearization = (cell_vⁱ_q = ice_center_field(grid, microphysics, ZeroField),
+                     cell_vⁱ_θ = ice_center_field(grid, microphysics, ZeroField),
+                     cell_Dⁱ = ice_center_field(grid, microphysics, OneField)) # a divisor
+    return merge(linearization, phase_relaxation_rate_fields(grid, AtmosphereModels.uniform_phase_relaxation_rates(grid, microphysics)))
+end
+
+# Rates that are the same in every cell are read from the microphysics (`stored_phase_relaxation_rates`)
+phase_relaxation_rate_fields(grid, uniform_rates) = NamedTuple()
+phase_relaxation_rate_fields(grid, ::Nothing) = NamedTuple(name => CenterField(grid) for name in (:cell_ωˡ, :cell_ωᵈⁱ, :cell_ωʷⁱ))
 
 build_presolve_fields(grid, ::AppliedFluxEnergetics, tracer_names) = NamedTuple(name => CenterField(grid) for name in tracer_names)
 
@@ -656,8 +672,8 @@ end
             sⁱ′² = max(0, vⁱ_q * vⁱ_q * m.qᵗ′²[i, j, k] - 2 * vⁱ_q * vⁱ_θ * m.θˡⁱ′qᵗ′[i, j, k] + vⁱ_θ * vⁱ_θ * m.θˡⁱ′²[i, j, k])
             ∂z_sⁱ = (vⁱ_q * (qʷ[i, j, k] - qʷ[i, j, k-1]) - vⁱ_θ * (θ[i, j, k] - θ[i, j, k-1])) / Δz
             ∂z_qⁱ = (convert(FT, outside_ice(held, i, j, k)) - convert(FT, outside_ice(held, i, j, k-1))) / Δz
-            ω⁺ = stored_phase_relaxation_rates(cl, i, j, k)
-            ω⁻ = stored_phase_relaxation_rates(cl, i, j, k-1)
+            ω⁺ = stored_phase_relaxation_rates(cl, i, j, k, grid, s)
+            ω⁻ = stored_phase_relaxation_rates(cl, i, j, k-1, grid, s)
             ωⁱ = (ω⁺.ωᵈⁱ + ω⁻.ωᵈⁱ) / 2
             ωˡ = (ω⁺.ωˡ + ω⁻.ωˡ) / 2
             covariance = τᵠ * (2 * K * ∂z_qⁱ * ∂z_sⁱ + ωⁱ * sⁱ′²) / (1 + τᵠ * ωⁱ)

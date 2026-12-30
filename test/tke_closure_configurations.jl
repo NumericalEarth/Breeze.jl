@@ -8,6 +8,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Adapt: Adapt
 using Breeze
 using CloudMicrophysics
+using GPUArraysCore: @allowscalar
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
 using Breeze.TurbulenceClosures: CondensateFluxFraction, MeanLiquidStratification, ReturnToIsotropyTimeScale, SaturationWeightedStaticStability
 using Oceananigans
@@ -235,6 +236,25 @@ end
     @test all(statistic -> haskey(cloud, statistic) == (name === :P3), (:μ₁, :μ₂, :σ₁, :σ₂))
     aʷᶜ = column_values(cloud.aʷᶜ)
     @test all(a -> 0 ≤ a ≤ 1, aʷᶜ) && maximum(aʷᶜ) > 0
+end
+
+# A bulk scheme relaxes every cell at the same rates, and one without cloud ice has no amount or rate of ice to weight
+# what the closure evaluates over ice: neither is stored, and the kernels read the same values without the fields
+@testset "Stored phase relaxation of one-moment microphysics [ice = $ice]" for ice in (false, true)
+    one_moment = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt).OneMomentCloudMicrophysics
+    cloud_formation = ice ? NonEquilibriumCloudFormation(nothing, ConstantRateCondensateFormation(1e-3)) :
+                            NonEquilibriumCloudFormation(nothing, nothing)
+    model = trade_cumulus_column(SimplifiedHigherOrderClosure(); microphysics = one_moment(; cloud_formation))
+    @test Breeze.AtmosphereModels.holds_ice(model.microphysics) == ice
+    time_step!(model, 30)
+    (; cloud) = model.closure_fields.subgrid_cloud
+    @test !haskey(cloud, :cell_ωˡ)
+    @test all(name -> (cloud[name] isa Field) == ice, (:b_qⁱ, :cell_vⁱ_q, :cell_vⁱ_θ, :cell_Dⁱ))
+    s = Breeze.TurbulenceClosures.applied_flux_state(model)
+    k = 20
+    rates = Breeze.TurbulenceClosures.stored_phase_relaxation_rates(cloud, 1, 1, k, model.grid, s)
+    @test rates === @allowscalar Breeze.TurbulenceClosures.cell_phase_relaxation_rates(1, 1, k, model.grid, s)
+    @test rates.ωˡ > 0 && (rates.ωᵈⁱ > 0) == ice
 end
 
 # Every launch of a kernel adapts the fields of the distribution, more than 32 with the subgrid condensation of P3. Plain

@@ -381,6 +381,7 @@ end
 @inline AtmosphereModels.radiative_cloud_properties(i, j, k, grid, ::DCMIP2016KM, ρ, μ, q, ice_radius) =
     @inbounds (liquid = μ.qᶜˡ[i, j, k], ice = zero(ρ), ice_radius = ice_radius)
 AtmosphereModels.ice_mass_fraction(::DCMIP2016KM, model) = nothing
+AtmosphereModels.holds_ice(::DCMIP2016KM) = false
 
 # Rain sedimentation is applied by the scheme's own column kernel, so no tracer
 # advertises a sedimentation velocity and the generic fallback (`nothing`) stands.

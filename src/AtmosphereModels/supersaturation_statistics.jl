@@ -168,6 +168,22 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
+Return the [`phase_relaxation_rates`](@ref) of a `microphysics` whose rates are the same in every cell, or `nothing`
+(the default) where they depend on the state of the cell.
+"""
+@inline uniform_phase_relaxation_rates(grid, microphysics) = nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+`false` when the type of `microphysics` excludes ice, so that its ice mass fraction is zero in every cell.
+"""
+holds_ice(microphysics) = true
+holds_ice(::Nothing) = false
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
 `true` when `microphysics` removes vapor excess instantly (saturation adjustment), so that
 [`phase_relaxation_rate`](@ref) is infinite. A caller that uses ``η(t ωᶜ)`` with
 ``η → 1`` as ``ωᶜ → ∞`` may set ``η = 1`` directly on this trait.

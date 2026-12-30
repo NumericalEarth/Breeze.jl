@@ -88,9 +88,9 @@ end
         cl.b_θ[i, j, k] = b_θ
         cl.b_qᵛ[i, j, k] = b_qᵛ
         cl.b_qˡ[i, j, k] = b_qˡ
-        cl.b_qⁱ[i, j, k] = b_qⁱ
         cl.ĉᵖΠ[i, j, k] = ĉᵖ * Π
     end
+    store_cell_value!(cl.b_qⁱ, i, j, k, b_qⁱ)
 end
 
 compute_buoyancy_derivatives!(fields, model, parameters = :xyz) = nothing
@@ -769,12 +769,28 @@ end
 @inline store_phase_relaxation!(::Val{false}, args...) = nothing
 
 @inline function store_phase_relaxation!(::Val{true}, cl, i, j, k, grid, s, thermodynamics, θ)
+    store_ice_saturation_linearization!(cl.cell_Dⁱ, cl, i, j, k, grid, s, thermodynamics, θ)
+    store_phase_relaxation_rates!(AtmosphereModels.uniform_phase_relaxation_rates(grid, s.microphysics), cl, i, j, k, grid, s)
+    return nothing
+end
+
+@inline store_ice_saturation_linearization!(::OneField, args...) = nothing # without ice
+
+@inline function store_ice_saturation_linearization!(cell_Dⁱ, cl, i, j, k, grid, s, thermodynamics, θ)
     linⁱ = cell_saturation_linearization(ice_saturation_thermodynamics(thermodynamics), i, j, k, grid, s, θ)
-    ω = cell_phase_relaxation_rates(i, j, k, grid, s)
     @inbounds begin
         cl.cell_vⁱ_q[i, j, k] = linⁱ.v_q
         cl.cell_vⁱ_θ[i, j, k] = linⁱ.v_θ
-        cl.cell_Dⁱ[i, j, k] = linⁱ.D
+        cell_Dⁱ[i, j, k] = linⁱ.D
+    end
+    return nothing
+end
+
+@inline store_phase_relaxation_rates!(uniform_rates, args...) = nothing
+
+@inline function store_phase_relaxation_rates!(::Nothing, cl, i, j, k, grid, s)
+    ω = cell_phase_relaxation_rates(i, j, k, grid, s)
+    @inbounds begin
         cl.cell_ωˡ[i, j, k] = ω.ωˡ
         cl.cell_ωᵈⁱ[i, j, k] = ω.ωᵈⁱ
         cl.cell_ωʷⁱ[i, j, k] = ω.ωʷⁱ
@@ -805,8 +821,11 @@ end
 # The vapor excess coefficients over ice `(vⁱ_q, vⁱ_θ)` of a cell (`cell_saturation_linearization`), stored
 @inline stored_ice_vapor_excess_coefficients(cl, i, j, k) = @inbounds (cl.cell_vⁱ_q[i, j, k], cl.cell_vⁱ_θ[i, j, k])
 
-# The phase relaxation rates `(; ωˡ, ωᵈⁱ, ωʷⁱ)` of a cell (`cell_phase_relaxation_rates`), stored
-@inline stored_phase_relaxation_rates(cl, i, j, k) =
+# The phase relaxation rates `(; ωˡ, ωᵈⁱ, ωʷⁱ)` of a cell (`cell_phase_relaxation_rates`), stored unless they are uniform
+@inline stored_phase_relaxation_rates(cl, i, j, k, grid, s) =
+    stored_phase_relaxation_rates(AtmosphereModels.uniform_phase_relaxation_rates(grid, s.microphysics), cl, i, j, k)
+@inline stored_phase_relaxation_rates(uniform_rates, cl, i, j, k) = uniform_rates
+@inline stored_phase_relaxation_rates(::Nothing, cl, i, j, k) =
     @inbounds (; ωˡ = cl.cell_ωˡ[i, j, k], ωᵈⁱ = cl.cell_ωᵈⁱ[i, j, k], ωʷⁱ = cl.cell_ωʷⁱ[i, j, k])
 
 @inline function condensing_fraction(x)
@@ -825,7 +844,8 @@ end
 @inline saturated_response_sharesᶜᶜᶠ(::Val{true}, tₑ, aʷ, i, j, k, grid, s, cl) = (one(tₑ), zero(tₑ), zero(tₑ))
 
 @inline saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, s, cl) =
-    saturated_response_shares(tₑ, aʷ, stored_phase_relaxation_rates(cl, i, j, k), stored_phase_relaxation_rates(cl, i, j, k-1))
+    saturated_response_shares(tₑ, aʷ, stored_phase_relaxation_rates(cl, i, j, k, grid, s),
+                              stored_phase_relaxation_rates(cl, i, j, k-1, grid, s))
 
 @inline function saturated_response_shares(tₑ, aʷ, above, below)
     ωˡ = (above.ωˡ + below.ωˡ) / 2

@@ -359,10 +359,19 @@ AtmosphereModels.instantaneous_phase_relaxation(bμp::BulkMicrophysics) =
 @inline AtmosphereModels.phase_relaxation_rates(i, j, k, grid, bμp::BulkMicrophysics, μ, 𝒰, constants) =
     AtmosphereModels.phase_relaxation_rates(i, j, k, grid, bμp.cloud_formation, μ, 𝒰, constants)
 
-# The cloud liquid is distributed; the cloud ice is not
 @inline AtmosphereModels.phase_relaxation_rates(i, j, k, grid, cloud_formation::NonEquilibriumCloudFormation, μ, 𝒰, constants) =
+    AtmosphereModels.uniform_phase_relaxation_rates(grid, cloud_formation)
+
+@inline AtmosphereModels.uniform_phase_relaxation_rates(grid, bμp::BulkMicrophysics) =
+    AtmosphereModels.uniform_phase_relaxation_rates(grid, bμp.cloud_formation)
+
+# The cloud liquid is distributed; the cloud ice is not
+@inline AtmosphereModels.uniform_phase_relaxation_rates(grid, cloud_formation::NonEquilibriumCloudFormation) =
     (; ωˡ = constant_formation_rate(cloud_formation.liquid, grid), ωᵈⁱ = constant_formation_rate(cloud_formation.ice, grid),
        ωʷⁱ = zero(eltype(grid)))
 
 @inline constant_formation_rate(formation::ConstantRateCondensateFormation, grid) = convert(eltype(grid), formation.rate)
 @inline constant_formation_rate(formation, grid) = zero(eltype(grid))
+
+AtmosphereModels.holds_ice(bμp::BulkMicrophysics) = AtmosphereModels.holds_ice(bμp.cloud_formation)
+AtmosphereModels.holds_ice(::NonEquilibriumCloudFormation{<:Any, Nothing}) = false

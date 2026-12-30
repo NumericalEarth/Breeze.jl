@@ -204,7 +204,7 @@ function ice_response_share(model)
     return map(2:size(grid, 3)) do k
         aʷ = face_condensate_flux_fraction(latent_stratification(closure.static_stability), 1, 1, k, cl)
         tₑ = face_eddy_time(1, 1, k, grid, closure, closure_fields, velocities, tracers.ρe)
-        saturated_response_sharesᶜᶜᶠ(Val(false), tₑ, aʷ, 1, 1, k, grid, nothing, cl)[2]
+        saturated_response_sharesᶜᶜᶠ(Val(false), tₑ, aʷ, 1, 1, k, grid, (; model.microphysics), cl)[2]
     end
 end
 
