@@ -1,4 +1,5 @@
 using Oceananigans.AbstractOperations: KernelFunctionOperation
+using Oceananigans.Architectures: GPU
 using Oceananigans.Fields: Center, ZeroField
 using Oceananigans.Grids: inactive_cell
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
@@ -88,17 +89,16 @@ end
 ##### whichever bracket matches the population it belongs to.
 #####
 
-# Everything `compute_p3_process_rates` needs at cell (i, j, k), assembled exactly as the
-# tendency kernel assembles it, so that the process-rate diagnostics
-# (`MicrophysicalProcessRate`) evaluate the very rates that drive the model.
-@inline function p3_grid_process_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
-                                        constants, ρ_field, velocities)
+# The states at cell (i, j, k) that the activity gate of the tendency kernel reads
+# (`p3_processes_active`), and that `p3_grid_process_inputs` completes for the process rates.
+@inline function p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
+                                      constants, ρ_field, velocities)
     @inbounds begin
         ρ = ρ_field[i, j, k]
         qᵛᵉ = μ.qᵛ[i, j, k]
         surface_temperature = μ.surface_temperature[i, j, 1]
 
-        ℳ = AM.grid_microphysical_state(i, j, k, grid, p3, μ, ρ, nothing, velocities)
+        ℳ, rime_state = p3_grid_state_and_rime(i, j, k, grid, p3, μ, ρ, velocities)
         q = AM.moisture_fractions(p3, ℳ, qᵛᵉ)
         𝒰₀ = AM.diagnose_thermodynamic_state(i, j, k, grid, formulation, dynamics, q)
         𝒰 = AM.maybe_adjust_thermodynamic_state(𝒰₀, p3, qᵛᵉ, constants)
@@ -110,42 +110,64 @@ end
         pressure_tendency = p3_adiabatic_pressure_tendency(ρ, ℳ, constants)
     end
 
-    properties = p3_process_properties(p3, ρ, ℳ)
+    return (; ρ, ℳ, rime_state, 𝒰, surface_temperature, temperature_tendency, pressure_tendency)
+end
 
-    return (; ρ, ℳ, 𝒰, properties, surface_temperature, temperature_tendency, pressure_tendency)
+# Everything `compute_p3_process_rates` needs at cell (i, j, k), assembled exactly as the
+# tendency kernel assembles it, so that the process-rate diagnostics
+# (`MicrophysicalProcessRate`) evaluate the very rates that drive the model.
+@inline p3_grid_process_inputs(i, j, k, grid, p3, μ, formulation, dynamics, constants, ρ_field, velocities) =
+    p3_grid_process_inputs(p3, p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
+                                                    constants, ρ_field, velocities))
+
+# The grid kernels pass on the consistent rime state that `p3_grid_state_and_rime` built.
+@inline function p3_grid_process_inputs(p3, states)
+    properties = p3_process_properties(p3, states.ρ, states.ℳ, states.rime_state)
+    return (; states.ρ, states.ℳ, states.𝒰, properties, states.surface_temperature,
+            states.temperature_tendency, states.pressure_tendency)
 end
 
 @kernel function _p3_add_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field, velocities,
                                             condensation_fields)
     i, j, k = @index(Global, NTuple)
 
-    inputs = p3_grid_process_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
-                                    constants, ρ_field, velocities)
+    states = p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
+                                  constants, ρ_field, velocities)
 
-    # Statistics of the `condensation` option; `nothing` for `GridMeanCondensation`
-    statistics = subgrid_supersaturation_statistics(i, j, k, grid, p3.condensation, condensation_fields)
+    # Temperature and saturation humidities are evaluated once, for the gate and the rates.
+    saturation = p3_saturation_state(p3, states.𝒰, constants)
 
-    rates = compute_p3_process_rates(p3, inputs.ρ, inputs.ℳ, inputs.𝒰, constants, inputs.properties,
-                                     inputs.surface_temperature, inputs.temperature_tendency,
-                                     inputs.pressure_tendency, statistics,
-                                     GridLiquidRelaxationStage(i, j, k, G, stage))
+    # A deliberate branch rather than `ifelse`: cells P3 has no work in are skipped outright,
+    # which is where most of the domain sits (see `p3_processes_active`). Clear air is
+    # spatially coherent, so warps take the branch together.
+    if p3_processes_active(i, j, k, G, stage, p3, states, saturation, constants)
+        inputs = p3_grid_process_inputs(p3, states)
 
-    # Scale every transfer to what the coming stage leaves of the species it draws on.
-    φ = p3_sink_fractions(i, j, k, G, stage, p3, inputs.ρ, inputs.ℳ, inputs.properties, rates)
-    unlimited_condensation = rates.condensation
-    rates = patankar_limited_rates(rates, φ)
+        # Statistics of the `condensation` option; `nothing` for `GridMeanCondensation`
+        statistics = subgrid_supersaturation_statistics(i, j, k, grid, p3.condensation, condensation_fields)
 
-    excess = stage_vapor_excess_tendency(p3.process_rates, inputs, stage, constants, rates, unlimited_condensation)
-    result = p3_tendencies(p3, inputs.ρ, inputs.ℳ, inputs.properties, rates, excess)
+        rates = compute_p3_process_rates(p3, inputs.ρ, inputs.ℳ, inputs.𝒰, constants, inputs.properties,
+                                         inputs.surface_temperature, inputs.temperature_tendency,
+                                         inputs.pressure_tendency, statistics,
+                                         GridLiquidRelaxationStage(i, j, k, G, stage), saturation)
 
-    # Read `G` before the process tendencies land on it: each number is relaxed into the size
-    # bounds of the mass that the stage start and every tendency leave.
-    relaxations = p3_number_relaxations(i, j, k, G, stage, p3, inputs.ρ, inputs.ℳ,
-                                        inputs.properties, rates, result)
+        # Scale every transfer to what the coming stage leaves of the species it draws on.
+        φ = p3_sink_fractions(i, j, k, G, stage, p3, inputs.ρ, inputs.ℳ, inputs.properties, rates)
+        unlimited_condensation = rates.condensation
+        rates = patankar_limited_rates(rates, φ)
 
-    rime = p3_rime_limits(i, j, k, G, stage, result)
+        excess = stage_vapor_excess_tendency(p3.process_rates, inputs, stage, constants, rates, unlimited_condensation)
+        result = p3_tendencies(p3, inputs.ρ, inputs.ℳ, inputs.properties, rates, excess)
 
-    add_p3_tendencies!(G, i, j, k, grid, p3, result, relaxations, rime)
+        # Read `G` before the process tendencies land on it: each number is relaxed into the size
+        # bounds of the mass that the stage start and every tendency leave.
+        relaxations = p3_number_relaxations(i, j, k, G, stage, p3, inputs.ρ, inputs.ℳ,
+                                            inputs.properties, rates, result)
+
+        rime = p3_rime_limits(i, j, k, G, stage, result)
+
+        add_p3_tendencies!(G, i, j, k, grid, p3, result, relaxations, rime)
+    end
 end
 
 @inline stage_vapor_excess_tendency(::ProcessRate{FT, DiagnosticVaporExcess}, inputs, stage, constants,
@@ -738,12 +760,139 @@ end
     explicit = ρ * rates.cloud_number_correction
     ρq̃ᶜˡ = max(0, stage_remainder_with(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ), result.tendency_ρqᶜˡ))
     ρñᶜˡ = stage_remainder_with(i, j, k, G.ρnᶜˡ, stage, Val(:ρnᶜˡ), result.tendency_ρnᶜˡ - explicit)
-    μᶜˡ = liu_daum_shape_parameter(max(ℳ.nᶜˡ, FT(p3.minimum_number_mixing_ratio)) * ρ, p3.cloud.shape)
+    μᶜˡ = liu_daum_shape_parameter(max(ℳ.nᶜˡ, FT(p3.minimum_number_per_unit_mass)) * ρ, p3.cloud.shape)
     minimum_slope, maximum_slope = cloud_slope_bounds(μᶜˡ, parameters)
     lower = cloud_number_from_slope(ρq̃ᶜˡ, minimum_slope, μᶜˡ, parameters.liquid_water_density)
     upper = cloud_number_from_slope(ρq̃ᶜˡ, maximum_slope, μᶜˡ, parameters.liquid_water_density)
     return bounded_number_relaxation(ρñᶜˡ, lower, upper, explicit, τ, stage)
 end
+
+#####
+##### Cells with no microphysical work
+#####
+##### Following the reference implementation's `compute_procs` test (`microphy_p3.f90`), the
+##### process rates are evaluated only where hydrometeors are present or nucleation is
+##### possible, i.e. where the relative humidity reaches
+##### `nucleation_relative_humidity_threshold` (95%) with respect to liquid (T ≥ T₀) or
+##### ice (T < T₀). Elsewhere every rate is gated to zero, so the full evaluation would
+##### only add zeros to `Gⁿ`. A leftover rain or ice number with no mass counts as present:
+##### the full evaluation relaxes it to zero, and skipping the cell would leave it in place.
+#####
+##### The tendency kernel does more than add the rates of the state it reads. It advances
+##### the liquid vapor exchange implicitly from what the coming stage starts with, relaxes
+##### each number into the size bounds of the mass the stage leaves, and bounds the rime by
+##### the ice the stage leaves (`implicit_liquid_relaxation.jl`, `p3_number_relaxations`,
+##### `p3_rime_limits`). Each of those reads the state the stage starts from and the
+##### tendencies accumulated so far, transport above all, which can hold hydrometeors where
+##### the current state holds none. A cell is therefore skipped only if
+#####
+#####   * the current state holds no hydrometeor mass at or above `minimum_mass_fraction`
+#####     and no number above `minimum_number_per_unit_mass` in magnitude;
+#####   * neither does what the stage start and the accumulated tendencies leave of each
+#####     hydrometeor field (`AtmosphereModels.stage_remainder`), in magnitude, so that a
+#####     negative remainder that the relaxations would refill is worked on too;
+#####   * the vapor is below the saturation threshold after adding what the implicit liquid
+#####     relaxation adds to the vapor excess of the rate state: the vapor the stage starts
+#####     with above that state, with its latent heat (`ξˡ Δqᵛ`), and the external forcing
+#####     over the rest of the stage (`Δtᶠ Aˡ`);
+#####   * the scheme has no process that acts in clear, subsaturated air: no prognostic vapor
+#####     excess and no subgrid condensation, whose correlation Γ condenses where the grid
+#####     mean is subsaturated.
+#####
+##### What a skipped cell leaves out is then the drain of residue below the mass and number
+##### floors, at no more than the residue per `sink_limiting_timescale`.
+#####
+
+# Relative humidity qᵛ / qᵛ⁺ above which nucleation is possible (the reference `compute_procs`
+# test is a subsaturation qᵛ / qᵛ⁺ - 1 ≥ -0.05). `1 + FT(-0.05) == FT(0.95)` in Float32 and Float64.
+const nucleation_relative_humidity_threshold = 0.95
+
+# Gridless form: the state the rates are evaluated at is the state they are applied to.
+@inline p3_processes_active(p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants) =
+    rate_state_processes_active(p3, ℳ, 𝒰, p3_saturation_state(p3, 𝒰, constants), zero(ρ))
+
+# `vapor_excess_offset` is what the coming stage adds to the vapor excess of the rate state
+# before the liquid relaxation acts on it (zero without a stage).
+@inline function rate_state_processes_active(p3::P3, ℳ::P3MicrophysicalState, 𝒰, saturation::P3SaturationState,
+                                             vapor_excess_offset)
+    qᵐⁱⁿ = p3.minimum_mass_fraction
+    nᵐⁱⁿ = p3.minimum_number_per_unit_mass
+    qʷⁱ = active_liquid_on_ice(p3, ℳ.qʷⁱ)
+    # The raw coating counts too: where it is not tracked the rates drain what is left of it.
+    hydrometeors_present = (ℳ.qᶜˡ ≥ qᵐⁱⁿ) | (ℳ.qʳ ≥ qᵐⁱⁿ) |
+                           (total_ice_mass(ℳ.qⁱ, qʷⁱ) ≥ qᵐⁱⁿ) | (ℳ.qʷⁱ ≥ qᵐⁱⁿ) |
+                           (abs(ℳ.nʳ) > nᵐⁱⁿ) | (abs(ℳ.nⁱ) > nᵐⁱⁿ) |
+                           cloud_number_present(p3.aerosol, ℳ.nᶜˡ, nᵐⁱⁿ)
+
+    # Saturation over ice below T₀ and over liquid at or above it. The threshold factor
+    # is rounded to the working precision so the comparison stays in `FT`.
+    FT = typeof(qᵐⁱⁿ)
+    qᵛ = 𝒰.moisture_mass_fractions.vapor + max(0, vapor_excess_offset)
+    qᵛ⁺ = saturation.ice_or_liquid_saturation_specific_humidity
+    nucleation_possible = qᵛ ≥ FT(nucleation_relative_humidity_threshold) * qᵛ⁺
+
+    return hydrometeors_present | nucleation_possible | always_evaluate_processes(p3)
+end
+
+# Grid form: the current state, and what the coming stage starts with and leaves.
+@inline function p3_processes_active(i, j, k, G, stage, p3::P3, states, saturation::P3SaturationState, constants)
+    always_evaluate_processes(p3) && return true
+
+    (; ρ, ℳ, 𝒰) = states
+    offset = stage_vapor_excess_offset(i, j, k, G, stage, p3, states, saturation, constants)
+
+    return rate_state_processes_active(p3, ℳ, 𝒰, saturation, offset) |
+           stage_hydrometeors_present(i, j, k, G, stage, p3, ρ)
+end
+
+# What the implicit liquid relaxation adds to the vapor excess `qᵛ - qᵛ⁺ˡ` of the rate state
+# (`implicit_liquid_vapor_rates`): `ξˡ Δqᵛ + Δtᶠ Aˡ`, zero before the first time step.
+@inline function stage_vapor_excess_offset(i, j, k, G, stage, p3, states, saturation, constants)
+    (; ρ, 𝒰) = states
+    FT = typeof(ρ)
+    liquid_stage = liquid_relaxation_stage(GridLiquidRelaxationStage(i, j, k, G, stage), p3.aerosol, ρ)
+    T = saturation.T
+    qᵛ⁺ˡ = saturation.qᵛ⁺ˡ
+    Rᵛ = FT(vapor_gas_constant(constants))
+    ℒˡ = vaporization_latent_heat(constants, T)
+    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
+    P = air_pressure(𝒰, constants, T)
+    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, states.temperature_tendency,
+                                       states.pressure_tendency, constants)
+    return ξˡ * stage_vapor_offset(liquid_stage, FT) + liquid_stage.Δtᶠ * Aˡ
+end
+
+# Whether the state the coming stage starts from and the tendencies accumulated so far leave
+# any hydrometeor: a mass at or above the mass floor or a number above the number floor, in
+# magnitude. Before the first time step the remainder is the starting value.
+@inline function stage_hydrometeors_present(i, j, k, G, stage, p3, ρ)
+    ρqᵐⁱⁿ = ρ * p3.minimum_mass_fraction
+    ρnᵐⁱⁿ = ρ * p3.minimum_number_per_unit_mass
+    mass_left = (abs(AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ))) ≥ ρqᵐⁱⁿ) |
+                (abs(AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ))) ≥ ρqᵐⁱⁿ) |
+                (abs(AM.stage_remainder(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ))) ≥ ρqᵐⁱⁿ) |
+                (abs(AM.stage_remainder(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ))) ≥ ρqᵐⁱⁿ) |
+                (abs(AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ))) ≥ ρqᵐⁱⁿ)
+    number_left = (abs(AM.stage_remainder(i, j, k, G.ρnʳ, stage, Val(:ρnʳ))) > ρnᵐⁱⁿ) |
+                  (abs(AM.stage_remainder(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ))) > ρnᵐⁱⁿ) |
+                  cloud_number_present(p3.aerosol, p3_cloud_number_remainder(i, j, k, G, stage, p3.aerosol),
+                                       ρnᵐⁱⁿ)
+    return mass_left | number_left
+end
+
+# The prescribed droplet number is a scheme parameter, not a leftover to relax away.
+@inline cloud_number_present(::Nothing, nᶜˡ, nᵐⁱⁿ) = false
+@inline cloud_number_present(::AerosolActivation, nᶜˡ, nᵐⁱⁿ) = abs(nᶜˡ) > nᵐⁱⁿ
+
+# A prognostic vapor excess relaxes towards its diagnosed value in clear air too, and the
+# subgrid condensation correlation condenses where the grid mean is subsaturated.
+@inline always_evaluate_processes(p3::P3) =
+    always_evaluate_processes(p3.process_rates) | always_evaluate_processes(p3.condensation)
+
+@inline always_evaluate_processes(::ProcessRate{FT, DiagnosticVaporExcess}) where FT = false
+@inline always_evaluate_processes(::ProcessRate{FT, PrognosticVaporExcess}) where FT = true
+@inline always_evaluate_processes(::GridMeanCondensation) = false
+@inline always_evaluate_processes(condensation) = true
 
 #####
 ##### Fused tendency override (fast path for AtmosphereModel)
@@ -775,6 +924,31 @@ end
 AM.update_microphysical_column_auxiliaries!(p3::P3, model) =
     compute_p3_surface_temperature!(model.microphysical_fields.surface_temperature, model.temperature, model.grid)
 
+#####
+##### Kernel arithmetic: the architecture the P3 tendency kernel is compiled for
+#####
+
+p3_kernel_architecture(::IEEEArithmetic, arch) = arch
+p3_kernel_architecture(::FastArithmetic, arch) = fastmath_architecture(arch)
+
+fastmath_architecture(arch) = arch
+fastmath_architecture(arch::GPU) = GPU(fastmath_device(arch.device))
+
+# KernelAbstractions backends that support fast math (CUDA.jl's `CUDABackend`) carry a
+# `fastmath::Bool` field. Rebuild the device with that field set, keeping its other options,
+# so Breeze needs no dependency on the backend package. Devices without it are returned as is,
+# with a warning: this runs once, when the kernel architecture is chosen, not in a kernel.
+function fastmath_device(device)
+    D = typeof(device)
+    if !hasfield(D, :fastmath)
+        @warn "Fast arithmetic was requested, but the device $D has no `fastmath` option; " *
+              "P3 kernels will run without fast math." maxlog=1
+        return device
+    end
+    options = map(name -> name === :fastmath ? true : getfield(device, name), fieldnames(D))
+    return D(options...)
+end
+
 function AM.compute_microphysical_tendencies!(p3::P3, model)
     grid = model.grid
     arch = grid.architecture
@@ -784,7 +958,7 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
 
     stage = AM.StageStart(model, fields -> p3_tendency_fields(fields, p3))
 
-    launch!(arch, grid, :xyz, _p3_add_tendencies_kernel!,
+    launch!(p3_kernel_architecture(p3.arithmetic, arch), grid, :xyz, _p3_add_tendencies_kernel!,
             p3_tendency_fields(model.timestepper.Gⁿ, p3), stage,
             μ, model.formulation, model.dynamics, grid,
             model.thermodynamic_constants, p3, ρ_field,

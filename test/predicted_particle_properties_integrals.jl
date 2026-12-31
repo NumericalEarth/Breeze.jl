@@ -61,8 +61,8 @@ const PPP = Breeze.Microphysics.PredictedParticleProperties
         p3 = PredictedParticlePropertiesMicrophysics()
         @test p3 isa PredictedParticlePropertiesMicrophysics
         @test p3.process_rates.liquid_water_density == 1000.0
-        @test p3.minimum_mass_mixing_ratio == 1e-14
-        @test p3.minimum_number_mixing_ratio == 1e-16
+        @test p3.minimum_mass_fraction == 1e-14
+        @test p3.minimum_number_per_unit_mass == 1e-16
 
         # Test alias
         p3_alias = P3Microphysics()
@@ -71,7 +71,7 @@ const PPP = Breeze.Microphysics.PredictedParticleProperties
         # Test with Float32
         p3_f32 = PredictedParticlePropertiesMicrophysics(Float32)
         @test p3_f32.process_rates.liquid_water_density isa Float32
-        @test p3_f32.minimum_mass_mixing_ratio isa Float32
+        @test p3_f32.minimum_mass_fraction isa Float32
         @test p3_f32.ice.fall_speed.reference_air_density isa Float32
     end
 

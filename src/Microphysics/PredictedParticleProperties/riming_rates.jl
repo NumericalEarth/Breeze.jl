@@ -57,11 +57,11 @@ the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`
 
     qᶜˡ₊ = max(0, qᶜˡ)
     qⁱ_total = total_ice_mass(qⁱ, qʷⁱ)
-    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
+    nⁱ₊ = max(nⁱ, p3.minimum_number_per_unit_mass)
 
     active = temperature_active &
-             (qᶜˡ₊ >= p3.minimum_mass_mixing_ratio) &
-             (qⁱ_total >= p3.minimum_mass_mixing_ratio)
+             (qᶜˡ₊ >= p3.minimum_mass_fraction) &
+             (qⁱ_total >= p3.minimum_mass_fraction)
 
     # Number-normalized cloud-water collection kernel ⟨A×𝕎⟩ from the lookup table,
     # ∫ 𝕎(D) A(D) N'(D) dD / ∫ N'(D) dD, with E=1.
@@ -126,7 +126,7 @@ Returns `(Nᶜˡ / (ρ * qᶜˡ)) * riming_rate` [1/kg/s]: the per-mass cloud
 number removal proportional to the rimed cloud mass fraction.
 
 # Arguments
-- `p3`: the scheme, for `minimum_mass_mixing_ratio` (cloud below it is absent)
+- `p3`: the scheme, for `minimum_mass_fraction` (cloud below it is absent)
 - `qᶜˡ`: Cloud liquid mass fraction [kg/kg]
 - `Nᶜˡ`: Cloud droplet number concentration [1/m³]
 - `ρ`: Air density [kg/m³]
@@ -136,7 +136,7 @@ number removal proportional to the rimed cloud mass fraction.
 - Rate of cloud number loss [1/kg/s] (positive magnitude; sign applied in tendency assembly)
 """
 @inline function cloud_riming_number_rate(p3, qᶜˡ, Nᶜˡ, ρ, riming_rate)
-    return cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_mixing_ratio) * riming_rate
+    return cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction) * riming_rate
 end
 
 """
@@ -159,7 +159,7 @@ slope limiter binds.
 # Arguments
 - `p3`: P3 microphysics scheme (provides parameters)
 - `qʳ`: Rain mass fraction [kg/kg]
-- `nʳ`: Rain number concentration [1/kg]; floored at `minimum_number_mixing_ratio`
+- `nʳ`: Rain number concentration [1/kg]; floored at `minimum_number_per_unit_mass`
 - `qⁱ`: Ice mass fraction [kg/kg]
 - `nⁱ`: Ice number concentration [1/kg]
 - `T`: Temperature [K]
@@ -195,41 +195,49 @@ PSD-integrated number-weighted kernel.
 @inline function rain_collection_rates(p3, qʳ, nʳ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ,
                                        temperature_active,
                                        qʷⁱ = zero(typeof(qⁱ)),
-                                       lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ))
+                                       lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ),
+                                       rain = nothing)
     FT = typeof(qʳ)
     parameters = p3.process_rates
 
     ℂʳⁱᵐᵉ₂ = parameters.rain_ice_collection_efficiency
 
     qʳ₊ = max(0, qʳ)
-    nʳ₊ = max(nʳ, p3.minimum_number_mixing_ratio)
     qⁱ_total = total_ice_mass(qⁱ, qʷⁱ)
     Fˡ = lookups.Fˡ
-    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
+    nⁱ₊ = max(nⁱ, p3.minimum_number_per_unit_mass)
 
     active = temperature_active &
-             (qʳ₊ >= p3.minimum_mass_mixing_ratio) &
-             (qⁱ_total >= p3.minimum_mass_mixing_ratio)
+             (qʳ₊ >= p3.minimum_mass_fraction) &
+             (qⁱ_total >= p3.minimum_mass_fraction)
 
-    m_mean = lookups.m_mean
     density_correction = lookups.ρ_correction
+    slope = rain_collection_slope(p3, qʳ₊, nʳ, rain)
 
-    # Diagnose rain DSD slope parameter
-    λʳ = rain_slope_parameter(qʳ₊, nʳ₊, parameters)
-    nʳ_bounded = rain_number_from_slope(qʳ₊, λʳ, parameters)
+    mass_kernel, number_kernel = ice_rain_collection_lookup_at_log(p3.ice.ice_rain,
+                                                                   lookups.log_m_mean,
+                                                                   slope.log_λʳ, Fᶠ, Fˡ, ρᶠ)
 
-    # Use Table 2 (double-PSD kernel) for ice-rain collection. The table stores the
-    # double-PSD integrals with N₀ʳ factored out, so each rate is
-    # kernel × N₀ʳ × nⁱ × ρ × (density correction) × E, with N₀ʳ = nʳ λʳ at μʳ = 0.
-    mass_kernel, number_kernel = ice_rain_collection_lookup(p3.ice.ice_rain,
-                                                            m_mean, λʳ, Fᶠ, Fˡ, ρᶠ)
-
-    Nʳ₀ = nʳ_bounded * λʳ
+    Nʳ₀ = slope.nʳ * slope.λʳ
     prefactor = ℂʳⁱᵐᵉ₂ * Nʳ₀ * nⁱ₊ * ρ * density_correction
 
     return (ifelse(active, prefactor * mass_kernel, zero(FT)),
             ifelse(active, prefactor * number_kernel, zero(FT)))
 end
+
+# Rain slope, its log, and the slope-consistent number seen by the collection kernel:
+# re-diagnosed from (qʳ, nʳ), or read from the cell's `P3RainSlope`, with which `nʳ`
+# is already consistent.
+@inline function rain_collection_slope(p3, qʳ₊, nʳ, ::Nothing)
+    parameters = p3.process_rates
+    nʳ₊ = max(nʳ, p3.minimum_number_per_unit_mass)
+    λʳ = rain_slope_parameter(qʳ₊, nʳ₊, parameters)
+    nʳ_bounded = rain_number_from_slope(qʳ₊, λʳ, parameters)
+    return (; λʳ, log_λʳ = log10(λʳ), nʳ = nʳ_bounded)
+end
+
+@inline rain_collection_slope(p3, qʳ₊, nʳ, rain::P3RainSlope) =
+    (; rain.λʳ, rain.log_λʳ, nʳ = max(nʳ, p3.minimum_number_per_unit_mass))
 
 @inline rain_collection_mass_rate(p3, qʳ, nʳ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ, temperature_active,
                                   qʷⁱ = zero(typeof(qⁱ))) =

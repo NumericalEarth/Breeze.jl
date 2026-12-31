@@ -13,7 +13,7 @@ struct NumericalFloors{FT}
     mass_scale :: FT                # floors mass and volume denominators and log₁₀
                                     # arguments [kg/kg, kg, or m³/kg]
     number_scale :: FT              # floors number denominators [1/kg]; the scheme-less
-                                    # counterpart of `minimum_number_mixing_ratio`
+                                    # counterpart of `minimum_number_per_unit_mass`
     rate_scale :: FT                # rate below which a process is treated as inactive
     divisor :: FT                   # smallest positive value admitted beneath a division or a `log`
     mean_particle_mass_fallback :: FT   # mean particle mass substituted where the number
@@ -213,7 +213,7 @@ struct ProcessRate{FT, VE, LF}
 
     # Shedding
     shed_drop_mass :: FT                     # ℂˢʰᵉᵈ₁ [kg] (cloud/wet-growth shedding)
-    shed_drop_mass_liqfrac :: FT             # ℂˢʰᵉᵈ₂ [kg] (liquid-fraction shedding)
+    shed_drop_mass_liquid_fraction :: FT             # ℂˢʰᵉᵈ₂ [kg] (liquid-fraction shedding)
 
     # Wet growth is off where there is too little cloud plus rain to collect, or where
     # collection barely outpaces the freezing capacity.
@@ -326,6 +326,27 @@ struct ProcessRate{FT, VE, LF}
 
     # Numerical floors shared by every process rate
     floors :: NumericalFloors{FT}
+
+    # Derived constants, materialized at construction from the fields above so the
+    # per-cell rates multiply by a stored reciprocal or prefactor instead of dividing
+    # by (or raising) a scheme parameter in every cell. They are not keywords: each is
+    # a pure function of the independent parameters and cannot disagree with them.
+    inverse_sink_limiting_timescale :: FT          # 1 / sink_limiting_timescale [1/s]
+    inverse_ice_nucleation_timescale :: FT         # 1 / ice_nucleation_timescale [1/s]
+    inverse_shed_drop_mass :: FT                   # 1 / shed_drop_mass [1/kg]
+    inverse_shed_drop_mass_liquid_fraction :: FT  # 1 / shed_drop_mass_liquid_fraction [1/kg]
+    inverse_initial_rain_drop_mass :: FT           # 1 / initial_rain_drop_mass [1/kg]
+    inverse_maximum_rime_density :: FT             # 1 / maximum_rime_density [m³/kg]
+    inverse_liquid_water_density :: FT             # 1 / liquid_water_density [m³/kg]
+    inverse_pi_liquid_water_density :: FT          # 1 / (π ρʷ), as in nʳ = qʳ λʳ³ / (π ρʷ) [m³/kg]
+    inverse_maximum_mean_droplet_diameter :: FT    # 1 / ℂᶜˡ₅ [1/m]
+    inverse_minimum_mean_droplet_diameter :: FT    # 1 / ℂᶜˡ₆ [1/m]
+    autoconversion_prefactor :: FT                 # ℂᵃᵘᵗᵒ₁ (Nᶜˡ_r)^(-ℂᵃᵘᵗᵒ₃)
+    reference_air_density_correction :: FT         # ρ₀^ℂᵈᵉⁿˢ₁, so (ρ₀/ρ)^α = ρ₀^α ρ^(-α)
+    aggregation_efficiency_temperature_slope :: FT # (ℂᵃᵍᵍʳ₁ - ℂᵃᵍᵍʳ₂) / (ℂᵃᵍᵍʳ₄ - ℂᵃᵍᵍʳ₃) [1/K]
+    inverse_aggregation_rime_fraction_range :: FT  # 1 / (ℂᵃᵍᵍʳ₆ - ℂᵃᵍᵍʳ₅) [-]
+    inverse_splintering_warm_range :: FT           # 1 / (ℂᴴᴹ₃ - ℂᴴᴹ₁) [1/K]
+    inverse_splintering_cold_range :: FT           # 1 / (ℂᴴᴹ₂ - ℂᴴᴹ₃) [1/K]
 end
 
 """
@@ -411,7 +432,7 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         reference_temperature = 273.15,
         reference_air_density = reference_pressure /
             (dry_air_gas_constant(thermodynamic_constants) * reference_temperature),
-        fall_speed_density_correction_exponent = 0.54,
+        fall_speed_density_correction_exponent = default_fall_speed_density_correction_exponent,
         minimum_fall_speed_air_density = 0.01,
 
         # Newly formed particles. The nucleated crystal is a sphere of
@@ -489,7 +510,7 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         shed_drop_diameter = 1e-3,             # D_shed [m]
         shed_drop_mass = FT(π) / 6 * thermodynamic_constants.liquid.density *
                          shed_drop_diameter^3, # cloud and wet-growth shedding
-        shed_drop_mass_liqfrac = shed_drop_mass, # liquid-fraction shedding
+        shed_drop_mass_liquid_fraction = shed_drop_mass, # liquid-fraction shedding
 
         # Wet growth
         wet_growth_hydrometeor_threshold = 1e-6,
@@ -639,7 +660,7 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         FT(rime_density_quadratic_coefficient),
         FT(rime_density_transition_impact),
         FT(shed_drop_mass),
-        FT(shed_drop_mass_liqfrac),
+        FT(shed_drop_mass_liquid_fraction),
         FT(wet_growth_hydrometeor_threshold),
         FT(wet_growth_excess_threshold),
         FT(refreezing_timescale),
@@ -681,7 +702,28 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         vapor_excess,
         FT(calibration_factor_deposition),
         FT(calibration_factor_sublimation),
-        NumericalFloors{FT}(floors)
+        NumericalFloors{FT}(floors),
+        # Derived constants (see the struct). Each is evaluated in `FT` from the
+        # `FT`-rounded parameter, the value a per-cell `x / parameter` would see.
+        inv(FT(sink_limiting_timescale)),
+        inv(FT(ice_nucleation_timescale)),
+        inv(FT(shed_drop_mass)),
+        inv(FT(shed_drop_mass_liquid_fraction)),
+        inv(FT(initial_rain_drop_mass)),
+        inv(FT(maximum_rime_density)),
+        inv(FT(thermodynamic_constants.liquid.density)),
+        inv(FT(π) * FT(thermodynamic_constants.liquid.density)),
+        inv(FT(maximum_mean_droplet_diameter)),
+        inv(FT(minimum_mean_droplet_diameter)),
+        FT(autoconversion_coefficient) *
+            FT(autoconversion_reference_concentration)^(-FT(autoconversion_exponent_droplet)),
+        FT(reference_air_density)^FT(fall_speed_density_correction_exponent),
+        (FT(maximum_aggregation_efficiency) - FT(minimum_aggregation_efficiency)) /
+            (FT(aggregation_efficiency_ramp_end_temperature) -
+             FT(aggregation_efficiency_ramp_start_temperature)),
+        inv(FT(maximum_aggregation_rime_fraction) - FT(minimum_aggregation_rime_fraction)),
+        inv(FT(splintering_temperature_peak) - FT(minimum_splintering_temperature)),
+        inv(FT(maximum_splintering_temperature) - FT(splintering_temperature_peak))
     )
 end
 
