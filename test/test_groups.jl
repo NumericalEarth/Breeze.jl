@@ -85,6 +85,7 @@ const TEST_GROUPS = Dict(
         "moist_static_stability",
         "multi_region_atmosphere_model",
         "multirate_infinitesimal_step",
+        "open_boundary_energetics",
         "open_boundary_momentum",
         "p3_lookup_table_reader",
         "p3_number_relaxation_conditioning",

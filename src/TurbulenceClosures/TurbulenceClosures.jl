@@ -37,7 +37,7 @@ using Oceananigans.Architectures: on_architecture
 using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions, fill_halo_regions!
 using Oceananigans.BuoyancyFormulations: ∂z_b
 using Oceananigans.Fields: Field, CenterField, XFaceField, YFaceField, ZFaceField, OneField, ZeroField
-using Oceananigans.Grids: AbstractGrid, AbstractUnderlyingGrid, Bounded, Center, Face, Flat, inactive_cell
+using Oceananigans.Grids: AbstractGrid, AbstractUnderlyingGrid, Bounded, BoundarySide, Center, Face, Flat, TwoSided, inactive_cell, topology
 
 using Oceananigans.Operators:
     # Face-centered difference operators with area metrics

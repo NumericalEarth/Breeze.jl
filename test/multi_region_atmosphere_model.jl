@@ -64,10 +64,10 @@ function moist_acoustic_model(grid, closure = TKEBasedTurbulenceClosure())
 end
 
 # Open boundaries in a Bounded partitioned direction: the last region holds the east face
-function open_boundary_model(grid)
+function open_boundary_model(grid; kwargs...)
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
     ρu_bcs = FieldBoundaryConditions(west=NormalFlowBoundaryCondition(6), east=NormalFlowBoundaryCondition(6))
-    model = AtmosphereModel(grid; dynamics, advection=WENO(), boundary_conditions=(; ρu=ρu_bcs))
+    model = AtmosphereModel(grid; dynamics, advection=WENO(), boundary_conditions=(; ρu=ρu_bcs), kwargs...)
     set!(model; θ = (x, y, z) -> 300 + exp(-((x - 4e3)^2 + (z - 2e3)^2) / 1e6), u=5, ρ=HydrostaticallyBalancedDensity())
     return model
 end
@@ -162,6 +162,17 @@ end
             test_prognostic_fields_agree(single, multi; rtol=rounding, atol)
             ρu = global_interior(multi.momentum.ρu)
             @test all(==(6), view(ρu, 1, :, :)) && all(==(6), view(ρu, size(box, 1) + 1, :, :))
+
+            # The energetics of the closure leave out the faces of the open sides, but not those between the regions
+            compiles_moist_multi_region_model() && exhaustive_tests() &&
+            @testset "SHOC applied fluxes" begin
+                closure = SimplifiedHigherOrderClosure(FT)
+                single = open_boundary_model(box; closure)
+                multi = open_boundary_model(MultiRegionGrid(box; partition=XPartition(2)); closure)
+                step_both!(single, multi, 2, 2)
+                atol = rounding * maximum(abs, single.momentum.ρu)
+                test_prognostic_fields_agree(single, multi; rtol=rounding, atol)
+            end
         end
     finally
         Oceananigans.defaults.FloatType = previous_float_type

@@ -300,8 +300,20 @@ tke_solved_first(::SubgridCloudFields{<:AppliedFluxEnergetics}, ::VerticallyImpl
     return δ * δ
 end
 
+# A quantity of the x or y faces without the faces on a boundary of the domain, whose momentum is prescribed: its change
+# is not an exchange of energy with the flow. A side connected to another rank or region keeps its faces
+@inline on_left_boundary(topology, i) = false
+@inline on_left_boundary(::Type{<:TwoSided{<:BoundarySide}}, i) = i == 1
+@inline on_right_boundary(topology, i, N) = false
+@inline on_right_boundary(::Type{<:TwoSided{<:Any, <:BoundarySide}}, i, N) = i == N + 1
+@inline on_boundary(topology, i, N) = on_left_boundary(topology, i) | on_right_boundary(topology, i, N)
+
+@inline off_boundary_x_faces(i, j, k, grid, f, args...) = f(i, j, k, grid, args...) * !on_boundary(topology(grid, 1), i, grid.Nx)
+@inline off_boundary_y_faces(i, j, k, grid, f, args...) = f(i, j, k, grid, args...) * !on_boundary(topology(grid, 2), j, grid.Ny)
+
 @inline function implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, (ρu⁻, ρv⁻), Δt)
-    δ² = ℑxᶜᵃᵃ(i, j, k, grid, squared_increment, s.ρu, ρu⁻) + ℑyᵃᶜᵃ(i, j, k, grid, squared_increment, s.ρv, ρv⁻)
+    δ² = ℑxᶜᵃᵃ(i, j, k, grid, off_boundary_x_faces, squared_increment, s.ρu, ρu⁻) +
+         ℑyᵃᶜᵃ(i, j, k, grid, off_boundary_y_faces, squared_increment, s.ρv, ρv⁻)
     ρᵢ = @inbounds s.ρᵈ[i, j, k]
     return δ² / (ρᵢ * ρᵢ) / (2 * Δt)
 end
@@ -353,14 +365,14 @@ end
 @kernel function _stage_combination_kinetic_energy!(K, grid, ρu, ρv, Gρu, Gρv, ρu⁰, ρv⁰, ρ, ρᵈ, Δt, α)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        δ² = ℑxᶜᵃᵃ(i, j, k, grid, squared_combination_increment, ρu, Gρu, ρu⁰, Δt) +
-             ℑyᵃᶜᵃ(i, j, k, grid, squared_combination_increment, ρv, Gρv, ρv⁰, Δt)
+        δ² = ℑxᶜᵃᵃ(i, j, k, grid, off_boundary_x_faces, squared_combination_increment, ρu, Gρu, ρu⁰, Δt) +
+             ℑyᵃᶜᵃ(i, j, k, grid, off_boundary_y_faces, squared_combination_increment, ρv, Gρv, ρv⁰, Δt)
         K[i, j, k] = α * (1 - α) * δ² / (2 * ρᵈ[i, j, k]) * (ρ[i, j, k] / ρᵈ[i, j, k]) * !inactive_cell(i, j, k, grid)
     end
 end
 
 # The stage combination below compares the momentum with U⁰ at every face that it interpolates from, including the
-# faces on a `Bounded` boundary, which the `:xyz` stage kernels do not store and which carry the boundary's normal flow
+# periodic images and the faces between ranks, which the `:xyz` stage kernels do not store
 function AtmosphereModels.closure_store_initial_state!(closure_fields::AppliedFluxClosureFields,
                                                        closure::VerticallyImplicitTKEClosure, model, U⁰)
     copy_parent!(U⁰.ρu, model.momentum.ρu)
@@ -376,9 +388,8 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::Appl
     U⁰ = model.timestepper.U⁰
     Gⁿ = model.timestepper.Gⁿ
     ρu, ρv = model.momentum.ρu, model.momentum.ρv
-    fill_halo_regions!((ρu, ρv))
+    # The momentum and U⁰ keep the halos that `update_state!` filled, each at its own time
     fill_halo_regions!((Gⁿ.ρu, Gⁿ.ρv))
-    fill_halo_regions!((U⁰.ρu, U⁰.ρv))
     @apply_regionally launch!(grid.architecture, grid, :xyz, _stage_combination_kinetic_energy!, cl.stage_combination,
                               grid, ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv,
                               total_density(model.dynamics), continuity_density(model.dynamics), Δt, α)
@@ -419,8 +430,8 @@ end
 @kernel function _stage_recombination_kinetic_energy!(K, grid, ρu, ρv, w, ρ, ρᵈ)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        δ² = ℑxᶜᵃᵃ(i, j, k, grid, pairwise_squared_differences, ρu, w) +
-             ℑyᵃᶜᵃ(i, j, k, grid, pairwise_squared_differences, ρv, w)
+        δ² = ℑxᶜᵃᵃ(i, j, k, grid, off_boundary_x_faces, pairwise_squared_differences, ρu, w) +
+             ℑyᵃᶜᵃ(i, j, k, grid, off_boundary_y_faces, pairwise_squared_differences, ρv, w)
         K[i, j, k] = δ² / (2 * ρᵈ[i, j, k]) * (ρ[i, j, k] / ρᵈ[i, j, k]) * !inactive_cell(i, j, k, grid)
     end
 end
@@ -441,9 +452,12 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::Appl
 
     ρu, ρv = model.momentum.ρu, model.momentum.ρv
     ρuⁿ, ρvⁿ = recombination.step_start_state.ρu, recombination.step_start_state.ρv
-    fill_halo_regions!((ρu, ρv))
-    fill_halo_regions!((ρuⁿ, ρvⁿ))
-    if i > 1
+    # `update_state!` filled the halos of this state. The state of the start of the step, from which the first stage
+    # begins, takes them from there and keeps them.
+    if i == 1
+        copy_parent!(ρuⁿ, ρu)
+        copy_parent!(ρvⁿ, ρv)
+    else
         copy_parent!(storage.momentum[i-1].ρu, ρu)
         copy_parent!(storage.momentum[i-1].ρv, ρv)
     end
@@ -483,13 +497,25 @@ first_recombined_exchange(exchange, storages) = exchange
 # next evaluation of the tendencies replaces them
 momentum_before_solve(model) = (model.timestepper.Gⁿ.ρu, model.timestepper.Gⁿ.ρv)
 
+# Not the last face of a `Bounded` direction, on which no kernel stores a tendency but on which some read one: the slow
+# tendency of the vertical momentum over terrain interpolates from it
+@kernel function _copy_horizontal_momentum!(ρu⁻, ρv⁻, ρu, ρv)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ρu⁻[i, j, k] = ρu[i, j, k]
+        ρv⁻[i, j, k] = ρv[i, j, k]
+    end
+end
+
 function AtmosphereModels.closure_before_implicit_solve!(closure_fields::AppliedFluxClosureFields,
                                                           closure::VerticallyImplicitTKEClosure, model, name)
     # Both momentum components are still unsolved here. Connected regions rotate them as a pair.
     if name === :ρu
+        # The boundary faces keep the values of the tendencies: `_correct_tke_to_solved_conversions!` leaves them out
+        ρu, ρv = model.momentum.ρu, model.momentum.ρv
         ρu⁻, ρv⁻ = momentum_before_solve(model)
-        copy_parent!(ρu⁻, model.momentum.ρu)
-        copy_parent!(ρv⁻, model.momentum.ρv)
+        grid = model.grid
+        @apply_regionally launch!(grid.architecture, grid, :xyz, _copy_horizontal_momentum!, ρu⁻, ρv⁻, ρu, ρv)
         fill_halo_regions!((ρu⁻, ρv⁻))
     end
     pre = closure_fields.subgrid_cloud.presolve
@@ -538,7 +564,7 @@ end
 function AtmosphereModels.closure_after_first_solves!(closure_fields::AppliedFluxClosureFields,
                                                       closure::VerticallyImplicitTKEClosure, model, Δt)
     tke_solved_first(closure_fields.subgrid_cloud, closure, model) || return nothing
-    fill_halo_regions!(model.tracers[TKE_NAME])
+    fill_halo_regions!(model.tracers[TKE_NAME], boundary_condition_args(model)...)
     @apply_regionally update_solved_diffusivities!(closure_fields, closure, model)
     fill_halo_regions!(closure_fields; only_local_halos=true)
     return nothing
@@ -664,7 +690,7 @@ function AtmosphereModels.closure_after_implicit_solves!(closure_fields::Applied
     grid = model.grid
     cl = closure_fields.subgrid_cloud.cloud
     s = applied_flux_state(model)
-    fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
+    fill_halo_regions!((model.momentum.ρu, model.momentum.ρv), boundary_condition_args(model)...)
     @apply_regionally launch!(grid.architecture, grid, :xyz, _store_applied_stratification!, cl, grid, s)
     @apply_regionally launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl,
                               closure_fields.subgrid_cloud.budget, grid, closure, s,
