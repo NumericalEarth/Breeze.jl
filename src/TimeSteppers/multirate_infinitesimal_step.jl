@@ -3,7 +3,7 @@ using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_f
                                CellwiseSedimentation, ColumnwiseSedimentation,
                                moisture_prognostic_name, microphysical_velocities, nonadvective_scalar_tendency,
                                div_ρUc, advective_tendency_storage, launch_split_scalar_tendency!,
-                               scalar_advective_tendency, specific_scalar_fields
+                               scalar_advective_tendency, specific_scalar_fields, built_scalar_advection!
 using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_divergence!,
                                     StageEntryForceRemainder, stage_entry_force_remainder,
                                     step_start_force_state, store_step_start_force_state!,
@@ -1258,12 +1258,15 @@ function complete_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, m
     C = ts.substepper.stage_end_moisture_content
     R = stage_correction_mass_fluxes(ts.transport_mass_fluxes, ts, model)
     scalars = specific_scalar_fields(model)
+    build = post_loop_scalar_tendency_kernel(ts, model)
+    velocities = transport_velocities(model)
 
     foreach_name(names) do name_val
         name = unval(name_val)
+        advection = built_scalar_advection!(build, grid, name_val, scalars[name], model.advection[name], model.dynamics,
+                                            velocities, model.microphysics, model.microphysical_fields)
         launch!(architecture(grid), grid, :xyz, _compute_scalar_advective_tendency!, C, grid, R,
-                scalars[name], name_val, model.advection[name], model.dynamics, transport_velocities(model),
-                model.microphysics, model.microphysical_fields)
+                scalars[name], name_val, advection, model.dynamics, velocities, model.microphysics, model.microphysical_fields)
         assemble_stage_forcing!(ts, model, Δt, name_val, TransientPartitionedTendencySplit(C))
     end
 

@@ -65,6 +65,7 @@ using ..AtmosphereModels:
     advective_tendency_storage,
     div_ρUc,
     launch_scalar_tendency!,
+    built_scalar_advection!,
     microphysical_velocities,
     total_density,
     transport_velocities
@@ -330,18 +331,25 @@ end
 function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencies, arch, grid, name, Gc, args)
     c, advection, dynamics, velocities, microphysics, microphysical_fields = args[1], args[5], args[6], args[10], args[11], args[12]
 
-    if isnothing(advection) || c isa ZeroField || !advects_scalar(build.kernel, name)
+    if !advects_scalar(build.kernel, name)
         return launch_scalar_tendency!(build.kernel, arch, grid, name, Gc, args)
     end
 
+    advection = built_scalar_advection!(build, grid, name, c, advection, dynamics, velocities, microphysics, microphysical_fields)
+    return launch_scalar_tendency!(build.kernel, arch, grid, name, Gc, Base.setindex(args, advection, 5))
+end
+
+# Compute the mass fluxes of the scalar `c` that `build` transports, and return their divergence to take the
+# place of its advection scheme. A scalar that is not advected keeps what it has.
+function AtmosphereModels.built_scalar_advection!(build::FaceFluxScalarTendencies, grid, name, c, advection, dynamics,
+                                                  velocities, microphysics, microphysical_fields)
+    (isnothing(advection) || c isa ZeroField) && return advection
     ρ = total_density(dynamics)
     Uᵖ = microphysical_velocities(microphysics, microphysical_fields, name)
     U = scalar_transport(build.kernel, grid, advection, ρ, sum_of_velocities(velocities, Uᵖ))
     M = shares_horizontal_transport(Uᵖ) ? build.transport_mass_fluxes : nothing
     compute_tracer_mass_fluxes!(build.mass_fluxes, grid, advection, ρ, U, c, M)
-
-    divergence = TracerMassFluxDivergence(build.mass_fluxes)
-    return launch_scalar_tendency!(build.kernel, arch, grid, name, Gc, Base.setindex(args, divergence, 5))
+    return TracerMassFluxDivergence(build.mass_fluxes)
 end
 
 #####

@@ -624,6 +624,10 @@ FaceFluxScalarTendencies(kernel, mass_fluxes) = FaceFluxScalarTendencies(kernel,
 # the build transports with. Nothing by default.
 prepare_scalar_tendency_build!(kernel, model, velocities) = kernel
 
+# What a kernel evaluates as the advection scheme of the scalar `c` in this build: the scheme itself by default,
+# or something computed from it here, which holds until the next scalar's (see `FaceFluxScalarTendencies`).
+built_scalar_advection!(kernel, grid, name, c, advection, dynamics, velocities, microphysics, microphysical_fields) = advection
+
 @kernel function add_split_scalar_tendency!(Gc, C, grid, args)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
