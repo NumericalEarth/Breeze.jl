@@ -429,7 +429,55 @@ end
 # fraction and density from a state that is already consistent. The specific quantities
 # stay `ρx / ρ` rather than `ρx × (1/ρ)`: the reservoir limiters compare `q / τ × τ` with
 # `q`, so `q` must round exactly as before or cells near those limits re-sort.
-@inline function p3_grid_state_and_rime(i, j, k, grid, p3::P3, μ, ρ, velocities)
+@inline p3_grid_state_and_rime(i, j, k, grid, p3::P3, μ, ρ, velocities) =
+    p3_grid_state_and_rime(ComputedSpecificQuantities(), i, j, k, grid, p3, μ, ρ, velocities)
+
+# Where the grid state takes its specific quantities from
+struct ComputedSpecificQuantities end   # ρx / ρ, from the prognostic fields
+struct StoredSpecificQuantities end     # the specific fields that `p3_update_microphysical_auxiliaries!` wrote
+
+# The tendency kernel reads the stored specific fields: `update_state!` wrote them as ρx / ρ from
+# the prognostic fields and the density that the kernel sees, so they are the quotients the kernel
+# would form, bit for bit, and reading them saves nine divisions in every cell, including the cells
+# the activity gate then skips. With fast math the kernel divides differently than the auxiliary
+# kernel does, so there it keeps dividing; and it keeps dividing with approximate division, whose
+# divisions cost less than reading nine more fields.
+@inline tendency_specific_quantities(arithmetic) = StoredSpecificQuantities()
+@inline tendency_specific_quantities(::FastArithmetic) = ComputedSpecificQuantities()
+@inline tendency_specific_quantities(::ApproximateDivision) = ComputedSpecificQuantities()
+
+@inline stored_cloud_droplet_number(p3::P3, ::Nothing, μ, i, j, k, ρ) = grid_cloud_droplet_number(p3, nothing, μ, i, j, k, ρ)
+@inline stored_cloud_droplet_number(p3::P3, ::AerosolActivation, μ, i, j, k, ρ) = @inbounds μ.nᶜˡ[i, j, k]
+
+@inline stored_aerosol_number(aerosol, μ, i, j, k, ρ) = grid_aerosol_number(aerosol, μ, i, j, k, ρ)
+@inline stored_aerosol_number(::AerosolActivation{<:Any, true}, μ, i, j, k, ρ) = @inbounds μ.nᵃ[i, j, k]
+
+@inline stored_vapor_excess(::ProcessRate{FT, DiagnosticVaporExcess}, μ, i, j, k, ρ) where FT = 0 * ρ
+@inline stored_vapor_excess(::ProcessRate{FT, PrognosticVaporExcess}, μ, i, j, k, ρ) where FT = @inbounds μ.δqᵛ⁺ˡ[i, j, k]
+
+# The grid state before the rime projection: `qᶠ` and `bᶠ` are the raw ratios ρqᶠ / ρ and ρbᶠ / ρ.
+# The activity gate of the tendency kernel reads nothing of the rime, so the kernel builds this
+# state for every cell and projects the rime (`p3_consistent_state`) only in the cells it evaluates.
+@inline function p3_grid_raw_state(::StoredSpecificQuantities, i, j, k, grid, p3::P3, μ, ρ, velocities)
+    nᶜˡ = stored_cloud_droplet_number(p3, p3.aerosol, μ, i, j, k, ρ)
+    @inbounds begin
+        qᶜˡ = μ.qᶜˡ[i, j, k]
+        qʳ  = μ.qʳ[i, j, k]
+        nʳ  = μ.nʳ[i, j, k]
+        qⁱ  = μ.qⁱ[i, j, k]
+        nⁱ  = μ.nⁱ[i, j, k]
+        qᶠ  = μ.qᶠ[i, j, k]
+        bᶠ  = μ.bᶠ[i, j, k]
+        qʷⁱ = μ.qʷⁱ[i, j, k]
+    end
+    FT = typeof(ρ)
+    δqᵛ⁺ˡ = stored_vapor_excess(p3.process_rates, μ, i, j, k, ρ)
+    nᵃ = stored_aerosol_number(p3.aerosol, μ, i, j, k, ρ)
+    w = interpolate_w_to_center(grid, i, j, k, velocities.w, FT)
+    return P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, δqᵛ⁺ˡ, nᵃ, w)
+end
+
+@inline function p3_grid_raw_state(::ComputedSpecificQuantities, i, j, k, grid, p3::P3, μ, ρ, velocities)
     nᶜˡ = grid_cloud_droplet_number(p3, p3.aerosol, μ, i, j, k, ρ)
     @inbounds begin
         qᶜˡ = divide(p3.arithmetic, μ.ρqᶜˡ[i, j, k], ρ)
@@ -437,19 +485,27 @@ end
         nʳ  = divide(p3.arithmetic, μ.ρnʳ[i, j, k], ρ)
         qⁱ  = divide(p3.arithmetic, μ.ρqⁱ[i, j, k], ρ)
         nⁱ  = divide(p3.arithmetic, μ.ρnⁱ[i, j, k], ρ)
+        qᶠ  = divide(p3.arithmetic, μ.ρqᶠ[i, j, k], ρ)
+        bᶠ  = divide(p3.arithmetic, μ.ρbᶠ[i, j, k], ρ)
         qʷⁱ = divide(p3.arithmetic, μ.ρqʷⁱ[i, j, k], ρ)
     end
     FT = typeof(ρ)
-    rime_state = consistent_rime_state(p3, qⁱ, divide(p3.arithmetic, @inbounds(μ.ρqᶠ[i, j, k]), ρ),
-                                       divide(p3.arithmetic, @inbounds(μ.ρbᶠ[i, j, k]), ρ))
-    qᶠ  = rime_state.qᶠ
-    bᶠ  = rime_state.bᶠ
     δqᵛ⁺ˡ = grid_vapor_excess(p3.process_rates, μ, i, j, k, ρ, p3.arithmetic)
-    nᵃ   = grid_aerosol_number(p3.aerosol, μ, i, j, k, ρ, p3.arithmetic)
+    nᵃ = grid_aerosol_number(p3.aerosol, μ, i, j, k, ρ, p3.arithmetic)
     w = interpolate_w_to_center(grid, i, j, k, velocities.w, FT)
-    ℳ = P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, δqᵛ⁺ˡ, nᵃ, w)
-    return ℳ, rime_state
+    return P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, δqᵛ⁺ˡ, nᵃ, w)
 end
+
+# The state with its rime projected onto the consistent rime state, and that rime state
+@inline function p3_consistent_state(p3::P3, ℳ::P3MicrophysicalState)
+    rime_state = consistent_rime_state(p3, ℳ.qⁱ, ℳ.qᶠ, ℳ.bᶠ)
+    consistent = P3MicrophysicalState(ℳ.qᶜˡ, ℳ.nᶜˡ, ℳ.qʳ, ℳ.nʳ, ℳ.qⁱ, ℳ.nⁱ, rime_state.qᶠ, rime_state.bᶠ,
+                                      ℳ.qʷⁱ, ℳ.δqᵛ⁺ˡ, ℳ.nᵃ, ℳ.w)
+    return consistent, rime_state
+end
+
+@inline p3_grid_state_and_rime(source, i, j, k, grid, p3::P3, μ, ρ, velocities) =
+    p3_consistent_state(p3, p3_grid_raw_state(source, i, j, k, grid, p3, μ, ρ, velocities))
 
 # Bounded ice moments plus the Table-1 bracket (`prep`) of the diagnostic population, which
 # the λ-limiter and the mean-density read share.

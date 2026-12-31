@@ -10,11 +10,15 @@ using Breeze.Utils: ApproximateDivision, divide, safe_divide
 using Breeze.Microphysics.PredictedParticleProperties: AerosolActivation,
                                                        AerosolMode,
                                                        FastArithmetic,
+                                                       ComputedSpecificQuantities,
                                                        IEEEArithmetic,
                                                        PredictedParticlePropertiesMicrophysics,
+                                                       StoredSpecificQuantities,
                                                        fastmath_architecture,
                                                        fastmath_device,
-                                                       p3_kernel_architecture
+                                                       p3_grid_state_and_rime,
+                                                       p3_kernel_architecture,
+                                                       tendency_specific_quantities
 using Breeze.ParcelModels: step_parcel_state!
 using GPUArraysCore: @allowscalar
 
@@ -940,5 +944,33 @@ end
         @test divide(ApproximateDivision(), 1, 3f0) === 1 / 3f0
         @test divide(ApproximateDivision(), 3f0, 7) === 3f0 / 7
         @test divide(ApproximateDivision(), 1.0, 3.0) === 1.0 / 3.0
+    end
+
+    @testset "P3 tendency kernel reads the stored specific quantities [$FT]" for FT in (Float32, Float64)
+        grid = RectilinearGrid(default_arch, FT; size = (2, 2, 4), extent = (100, 100, 100))
+        constants = ThermodynamicConstants(FT)
+        reference_state = ReferenceState(grid, constants; base_pressure = FT(101325), potential_temperature = FT(260))
+        for aerosol in (nothing, AerosolActivation(AerosolMode(FT)))
+            p3 = PredictedParticlePropertiesMicrophysics(FT; aerosol)
+            model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
+                                    microphysics = p3)
+            set!(model; θ = FT(260), qᵛ = FT(0.003), qᶜˡ = FT(0.0007), qʳ = FT(0.0003), nʳ = FT(3e4), qⁱ = FT(0.0011),
+                 nⁱ = FT(7e4), qᶠ = FT(0.0003), bᶠ = FT(7e-7), qʷⁱ = FT(0.00013), enforce_mass_conservation = false)
+            aerosol === nothing || set!(model; nᶜˡ = FT(3e8), enforce_mass_conservation = false)
+            μ = model.microphysical_fields
+            ρ_field = AtmosphereModels.total_density(model.dynamics)
+            velocities = model.velocities
+            # The fields `update_state!` stored are the quotients the kernel would form, bit for bit
+            @allowscalar for k in 1:4
+                ρ = ρ_field[1, 1, k]
+                computed = p3_grid_state_and_rime(ComputedSpecificQuantities(), 1, 1, k, grid, p3, μ, ρ, velocities)
+                stored = p3_grid_state_and_rime(StoredSpecificQuantities(), 1, 1, k, grid, p3, μ, ρ, velocities)
+                @test stored === computed
+                @test first(stored).qⁱ > 0
+            end
+        end
+        @test tendency_specific_quantities(IEEEArithmetic()) isa StoredSpecificQuantities
+        @test tendency_specific_quantities(ApproximateDivision()) isa ComputedSpecificQuantities
+        @test tendency_specific_quantities(FastArithmetic()) isa ComputedSpecificQuantities
     end
 end

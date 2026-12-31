@@ -92,13 +92,15 @@ end
 # The states at cell (i, j, k) that the activity gate of the tendency kernel reads
 # (`p3_processes_active`), and that `p3_grid_process_inputs` completes for the process rates.
 @inline function p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
-                                      constants, ρ_field, velocities)
+                                      constants, ρ_field, velocities,
+                                      specific_quantities = ComputedSpecificQuantities())
     @inbounds begin
         ρ = ρ_field[i, j, k]
         qᵛᵉ = μ.qᵛ[i, j, k]
         surface_temperature = μ.surface_temperature[i, j, 1]
 
-        ℳ, rime_state = p3_grid_state_and_rime(i, j, k, grid, p3, μ, ρ, velocities)
+        # Before the rime projection: the gate reads nothing of the rime (`p3_grid_raw_state`)
+        ℳ = p3_grid_raw_state(specific_quantities, i, j, k, grid, p3, μ, ρ, velocities)
         q = AM.moisture_fractions(p3, ℳ, qᵛᵉ)
         𝒰₀ = AM.diagnose_thermodynamic_state(i, j, k, grid, formulation, dynamics, q)
         𝒰 = AM.maybe_adjust_thermodynamic_state(𝒰₀, p3, qᵛᵉ, constants)
@@ -110,7 +112,7 @@ end
         pressure_tendency = p3_adiabatic_pressure_tendency(ρ, ℳ, constants)
     end
 
-    return (; ρ, ℳ, rime_state, 𝒰, surface_temperature, temperature_tendency, pressure_tendency)
+    return (; ρ, ℳ, 𝒰, surface_temperature, temperature_tendency, pressure_tendency)
 end
 
 # Everything `compute_p3_process_rates` needs at cell (i, j, k), assembled exactly as the
@@ -120,10 +122,12 @@ end
     p3_grid_process_inputs(p3, p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
                                                     constants, ρ_field, velocities))
 
-# The grid kernels pass on the consistent rime state that `p3_grid_state_and_rime` built.
+# The rime of the state is projected here (`p3_consistent_state`), after the activity gate of the
+# tendency kernel, and the grid kernels pass the consistent rime state on.
 @inline function p3_grid_process_inputs(p3, states)
-    properties = p3_process_properties(p3, states.ρ, states.ℳ, states.rime_state)
-    return (; states.ρ, states.ℳ, states.𝒰, properties, states.surface_temperature,
+    ℳ, rime_state = p3_consistent_state(p3, states.ℳ)
+    properties = p3_process_properties(p3, states.ρ, ℳ, rime_state)
+    return (; states.ρ, ℳ, states.𝒰, properties, states.surface_temperature,
             states.temperature_tendency, states.pressure_tendency)
 end
 
@@ -132,7 +136,7 @@ end
     i, j, k = @index(Global, NTuple)
 
     states = p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
-                                  constants, ρ_field, velocities)
+                                  constants, ρ_field, velocities, tendency_specific_quantities(p3.arithmetic))
 
     # Temperature and saturation humidities are evaluated once, for the gate and the rates.
     saturation = p3_saturation_state(p3, states.𝒰, constants, @inbounds temperature_field[i, j, k])
@@ -255,6 +259,18 @@ end
                                  ifelse(active, qʳ, unbounded), ifelse(active, qʷⁱ, unbounded),
                                  ifelse(active, Gᵛ, zero(Gᵛ)),
                                  ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt)))
+end
+
+# The two entries of `liquid_relaxation_stage` that the activity gate reads: the vapor the stage
+# starts with above the current fields, per unit mass, and what is left of the stage. The gate asks
+# for these alone, so that the cells it skips do not form the other quotients of the stage.
+@inline function liquid_relaxation_stage_offset(grid_stage::GridLiquidRelaxationStage, ρ, arithmetic = IEEEArithmetic())
+    i, j, k = grid_stage.i, grid_stage.j, grid_stage.k
+    stage = grid_stage.stage
+    active = AM.stage_interval_is_known(stage)
+    @inbounds ρqᵛ = stage.current.ρqᵛ[i, j, k]
+    Δqᵛ = divide(arithmetic, AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ, ρ)
+    return ifelse(active, Δqᵛ, zero(Δqᵛ)), ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt))
 end
 
 @inline liquid_interval(s::GridLiquidRelaxationStage, fallback) =
@@ -852,7 +868,7 @@ end
 @inline function stage_vapor_excess_offset(i, j, k, G, stage, p3, states, saturation, constants)
     (; ρ, 𝒰) = states
     FT = typeof(ρ)
-    liquid_stage = liquid_relaxation_stage(GridLiquidRelaxationStage(i, j, k, G, stage), p3.aerosol, ρ, p3.arithmetic)
+    Δqᵛ, Δtᶠ = liquid_relaxation_stage_offset(GridLiquidRelaxationStage(i, j, k, G, stage), ρ, p3.arithmetic)
     T = saturation.T
     qᵛ⁺ˡ = saturation.qᵛ⁺ˡ
     Rᵛ = FT(vapor_gas_constant(constants))
@@ -861,7 +877,7 @@ end
     P = air_pressure(𝒰, constants, T)
     Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, states.temperature_tendency,
                                        states.pressure_tendency, constants, p3.arithmetic)
-    return ξˡ * stage_vapor_offset(liquid_stage, FT) + liquid_stage.Δtᶠ * Aˡ
+    return ξˡ * Δqᵛ + Δtᶠ * Aˡ
 end
 
 # Whether the state the coming stage starts from and the tendencies accumulated so far leave
