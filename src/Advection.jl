@@ -10,6 +10,20 @@ using Oceananigans.Advection:
     _advective_tracer_flux_z,
     div_Uc,
     AbstractUpwindBiasedAdvectionScheme,
+    FixedWeightWENO,
+    _ε₂,
+    beta_loop,
+    biased_interpolate,
+    every_node_has_data,
+    global_smoothness_indicator,
+    shifted_indices,
+    update_adaptive_timestep!,
+    update_bounds_preserving_limiter!,
+    update_flux_limiter!,
+    weight_normalization,
+    weno_differences,
+    weno_reconstruction,
+    zweno_alpha_loop,
     AdaptiveImplicitVerticalAdvection,
     bias,
     biased_interpolate_xᶠᶜᶜ,
@@ -33,7 +47,9 @@ using Adapt: Adapt
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: architecture
 using Oceananigans.Fields: Field, ZeroField, XFaceField, YFaceField, ZFaceField
-using Oceananigans.Grids: AbstractUnderlyingGrid, Center, Flat, topology, XFlatGrid, YFlatGrid, ZFlatGrid
+using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!
+using Oceananigans.Grids: AbstractUnderlyingGrid, Center, Flat, topology, XFlatGrid, YFlatGrid, ZFlatGrid,
+                          horizontally_extended_interior_kernel_parameters
 using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ
 using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!, sum_of_velocities, worksize
 using Oceananigans.TimeSteppers: time_discretization
@@ -45,7 +61,9 @@ using KernelAbstractions: @index, @kernel
 using ..AtmosphereModels:
     AtmosphereModels,
     FaceFluxScalarTendencies,
+    ScalarLimiterUpdate,
     SplitScalarTendencies,
+    coming_stage,
     advective_tendency_storage,
     div_ρUc,
     launch_scalar_tendency!,
@@ -329,6 +347,107 @@ function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencie
 
     divergence = TracerMassFluxDivergence(build.mass_fluxes)
     return launch_scalar_tendency!(build.kernel, arch, grid, name, Gc, Base.setindex(args, divergence, 5))
+end
+
+#####
+##### Refreshing the bounds-preserving limiter
+#####
+
+function AtmosphereModels.update_scalar_advection!(update::ScalarLimiterUpdate, scheme, model, field)
+    update_adaptive_timestep!(scheme, model)
+    update_scalar_limiter!(update, scheme, model, field)
+    update_flux_limiter!(scheme, model, field)
+    return nothing
+end
+
+# Schemes with no limiter, or one this update does not know (an adaptive weight, a `FluxFormAdvection`)
+update_scalar_limiter!(update, scheme, model, field) = update_bounds_preserving_limiter!(scheme, model, field)
+
+function update_scalar_limiter!(update, scheme::FixedWeightWENO, model, field)
+    isnothing(field) && return nothing
+    θ = scheme.bounds.reconstruction_limiter
+    stage, stages = coming_stage(model.timestepper)
+
+    if update.stages === :last && stage != stages
+        # θ = 1 leaves the reconstructions as they are. Nothing else writes θ before the last stage.
+        stage == 1 && fill!(parent(θ), 1)
+        return nothing
+    end
+
+    update.shared_stencils || return update_bounds_preserving_limiter!(scheme, model, field)
+
+    grid = model.grid
+    launch!(architecture(grid), grid, horizontally_extended_interior_kernel_parameters(grid),
+            _compute_shared_stencil_limiter!, θ, grid, scheme, field)
+    fill_bottom_and_top_halo!(θ.data, θ.boundary_conditions, θ.indices, (Center(), Center(), Center()), grid)
+    return nothing
+end
+
+@kernel function _compute_shared_stencil_limiter!(θ, grid, scheme, c)
+    i, j, k = @index(Global, NTuple)
+    @inbounds θ[i, j, k] = shared_stencil_limiter(i, j, k, grid, scheme, c)
+end
+
+const ccc = (Center(), Center(), Center())
+
+# The reconstructions of `c` at the two faces of cell (i, j, k) along `direction`, from the cell's own
+# stencil: `(c⁻, c⁺)`, right-biased at the low face and left-biased at the high face, as
+# `reconstruction_extrema_x` forms them. Both draw on the same 2N - 1 values, mirrored, so the
+# smoothness indicators of one are those of the other in reverse order, and are evaluated once.
+# Next to a boundary the two stencils are extrapolated differently, and are reconstructed apart.
+@inline function cell_edge_values(i, j, k, grid, scheme::WENO{N}, direction, c) where N
+    i⁺, j⁺, k⁺ = shifted_indices(i, j, k, direction, 1)
+    interior = every_node_has_data(i,  j,  k,  grid, scheme, direction, ccc) &
+               every_node_has_data(i⁺, j⁺, k⁺, grid, scheme, direction, ccc)
+
+    if interior
+        ψ  = ntuple(n -> @inbounds(c[shifted_indices(i, j, k, direction, n - N)...]), Val(2N - 1))
+        δ  = weno_differences(scheme, ψ)
+        δʳ = weno_differences(scheme, reverse(ψ))
+        β  = beta_loop(scheme, δ)
+        τ  = global_smoothness_indicator(Val(N), β)
+        α  = zweno_alpha_loop(scheme, β, τ)
+        αʳ = zweno_alpha_loop(scheme, reverse(β), τ)
+        ω  = α  .* weight_normalization(scheme, α)
+        ωʳ = αʳ .* weight_normalization(scheme, αʳ)
+        ψ₀ = @inbounds ψ[N]
+        return weno_reconstruction(scheme, ψ₀, δʳ, ωʳ), weno_reconstruction(scheme, ψ₀, δ, ω)
+    else
+        return biased_interpolate(i,  j,  k,  grid, scheme, RightBias, direction, ccc, c),
+               biased_interpolate(i⁺, j⁺, k⁺, grid, scheme, LeftBias,  direction, ccc, c)
+    end
+end
+
+@inline function cell_edge_extrema(i, j, k, grid, scheme, direction, c, cᵢ, m, M, ω̂₁)
+    c⁻, c⁺ = cell_edge_values(i, j, k, grid, scheme, direction, c)
+    p̃ = (cᵢ - ω̂₁ * (c⁻ + c⁺)) / (1 - 2ω̂₁)
+    return min(m, p̃, c⁻, c⁺), max(M, p̃, c⁻, c⁺)
+end
+
+@inline cell_edge_extrema(i, j, k, ::XFlatGrid, scheme, ::Val{1}, c, cᵢ, m, M, ω̂₁) = (m, M)
+@inline cell_edge_extrema(i, j, k, ::YFlatGrid, scheme, ::Val{2}, c, cᵢ, m, M, ω̂₁) = (m, M)
+@inline cell_edge_extrema(i, j, k, ::ZFlatGrid, scheme, ::Val{3}, c, cᵢ, m, M, ω̂₁) = (m, M)
+
+# `Oceananigans.Advection.bounds_preserving_limiter` for a fixed quadrature weight, with `cell_edge_values`
+@inline function shared_stencil_limiter(i, j, k, grid, scheme::FixedWeightWENO, c)
+    FT = eltype(c)
+    ε₂ = convert(FT, _ε₂)
+
+    cᵐⁱⁿ = scheme.bounds.minimum_value
+    cᵐᵃˣ = scheme.bounds.maximum_value
+    ω̂₁ = scheme.bounds.maximum_cfl
+
+    cᵢ = @inbounds c[i, j, k]
+
+    m, M = cᵢ, cᵢ
+    m, M = cell_edge_extrema(i, j, k, grid, scheme, Val(1), c, cᵢ, m, M, ω̂₁)
+    m, M = cell_edge_extrema(i, j, k, grid, scheme, Val(2), c, cᵢ, m, M, ω̂₁)
+    m, M = cell_edge_extrema(i, j, k, grid, scheme, Val(3), c, cᵢ, m, M, ω̂₁)
+
+    θᵐᵃˣ = abs((cᵐᵃˣ - cᵢ) / (M - cᵢ + ε₂))
+    θᵐⁱⁿ = abs((cᵐⁱⁿ - cᵢ) / (m - cᵢ - ε₂))
+
+    return min(θᵐᵃˣ, θᵐⁱⁿ, one(FT))
 end
 
 # Fallback for nothing advection

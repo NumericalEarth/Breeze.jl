@@ -1,5 +1,5 @@
 using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_fields, SplitScalarTendencies,
-                               FaceFluxScalarTendencies,
+                               FaceFluxScalarTendencies, ScalarLimiterUpdate,
                                moisture_prognostic_name, microphysical_velocities, nonadvective_scalar_tendency,
                                div_ρUc, advective_tendency_storage, launch_split_scalar_tendency!,
                                scalar_advective_tendency, specific_scalar_fields
@@ -36,7 +36,7 @@ and the thermodynamic slow tendency is the full tendency minus ``-∇·(θ (ρu)
 discretization (see `compute_linearized_thermodynamic_flux_divergence!`). With
 the `:WickerSkamarock3` coefficients the scheme reduces to `AcousticRungeKutta3`.
 """
-struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF, SG, DT, FF} <: AcousticTimeStepper
+struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF, SG, DT, FF, LU} <: AcousticTimeStepper
     relinearize_stages :: Bool # re-linearize the fast operator at every stage entry, as `AcousticRungeKutta3` does; first-order with a non-diagonal `β`
     fold_stage_increments :: Bool # whether the acoustic prognostics form their increments in the assembly of the next stage (see `stage_increment_source`)
     tableau :: TB # the `MultirateInfinitesimalStepTableau`
@@ -58,6 +58,7 @@ struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS,
     next_stage :: Base.RefValue{SG} # the stage the next tendency evaluation feeds (sizes the adaptive-implicit split, see `adaptive_advection_timestep`)
     current_Δt :: Base.RefValue{DT} # the current outer step
     scalar_mass_fluxes :: FF # scratch for the scalars' mass fluxes, computed once per face (see `FaceFluxScalarTendencies`); `nothing` unless `face_flux_scalar_advection`
+    limiter_update :: LU # how the bounds-preserving limiters are refreshed (see `ScalarLimiterUpdate`); `nothing` for Oceananigans' update at every stage
 end
 
 """
@@ -107,6 +108,12 @@ both faces of every cell in that kernel. The horizontal mass fluxes of the air a
 stage, in two more face fields, and shared by the scalars. The tendencies agree to rounding. It
 needs `post_loop_scalar_tendencies = true`.
 
+`shared_limiter_stencils = true` refreshes the limiter of bounds-preserving WENO from one evaluation
+of the smoothness indicators per cell and direction for both of the cell's edge values, which
+differs from the default by rounding. `limiter_stages = :last` limits the last stage of each step
+alone, which changes the scheme and gives up the guarantee of the bounds (see
+`ScalarLimiterUpdate`).
+
 `moisture_forcing_names` names the moisture and condensate densities, whose tendencies the loop's
 pressure ramps with; `AtmosphereModel` provides them. With `nothing`, the time stepper cannot tell
 them from the other scalars, and keeps a field for every prognostic that the loop does not advance
@@ -144,6 +151,8 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                     relinearize_stages = false,
                                     post_loop_scalar_tendencies = true,
                                     face_flux_scalar_advection = false,
+                                    shared_limiter_stencils = false,
+                                    limiter_stages = :all,
                                     moisture_forcing_names = nothing,
                                     microphysical_names = (),
                                     Gⁿ = map(similar, prognostic_fields),
@@ -185,7 +194,8 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                       Ref(stage_index_value(arch, storage, rounding, 1)),
                                       Ref(stage_index_value(arch, storage, rounding, 1)),
                                       Ref(step_size_value(arch, NaN)),
-                                      scalar_mass_flux_storage(face_flux_scalar_advection, scalar_tendencies, grid))
+                                      scalar_mass_flux_storage(face_flux_scalar_advection, scalar_tendencies, grid),
+                                      scalar_limiter_update(shared_limiter_stencils, limiter_stages))
 end
 
 # Values stored in `stage`/`next_stage` and `current_Δt` refs; ReactantState overrides these with
@@ -1478,6 +1488,12 @@ end
 # (`keep_previous_scalar_tendencies!`).
 post_loop_scalar_tendency_kernel(ts::MultirateInfinitesimalStep, model) =
     face_flux_build(ts.scalar_mass_fluxes, post_loop_scalar_tendency_kernel(ts.storage, ts, model))
+
+scalar_limiter_update(shared_stencils::Bool, stages::Symbol) =
+    shared_stencils || stages !== :all ? ScalarLimiterUpdate(shared_stencils, stages) : nothing
+
+AtmosphereModels.scalar_limiter_update(ts::MultirateInfinitesimalStep) = ts.limiter_update
+AtmosphereModels.coming_stage(ts::MultirateInfinitesimalStep) = (ts.next_stage[], number_of_stages(ts.tableau))
 
 # With `face_flux_scalar_advection`, the build computes each scalar's mass fluxes once per face
 # and differences them (`FaceFluxScalarTendencies`), whatever it does with the tendency's parts.
