@@ -10,6 +10,9 @@ using Oceananigans.Advection:
     _advective_tracer_flux_z,
     div_Uc,
     AdaptiveImplicitVerticalAdvection,
+    bias,
+    biased_interpolate_xᶠᶜᶜ,
+    biased_interpolate_yᶜᶠᶜ,
     biased_interpolate_zᶜᶜᶠ,
     BoundsPreservation,
     BoundsPreservingWENO,
@@ -28,19 +31,24 @@ using Oceananigans.Advection:
 using Adapt: Adapt
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: architecture
-using Oceananigans.Fields: Field, ZeroField
-using Oceananigans.Grids: Center, Flat, topology
-using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Azᶜᶜᶠ
-using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!, worksize
+using Oceananigans.Fields: Field, ZeroField, XFaceField, YFaceField, ZFaceField
+using Oceananigans.Grids: Center, Flat, topology, XFlatGrid, YFlatGrid, ZFlatGrid
+using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ
+using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!, sum_of_velocities, worksize
 using Oceananigans.TimeSteppers: time_discretization
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
 
-using Breeze.TimeSteppers: MassConsistentVelocity
+using Breeze.TimeSteppers: MassConsistentVelocity, MassConsistentScalarTendencies, mass_consistent_velocities
 using KernelAbstractions: @index, @kernel
 
 using ..AtmosphereModels:
     AtmosphereModels,
+    FaceFluxScalarTendencies,
+    SplitScalarTendencies,
+    advective_tendency_storage,
     div_ρUc,
+    launch_scalar_tendency!,
+    microphysical_velocities,
     total_density,
     transport_velocities
 
@@ -64,14 +72,77 @@ const AIVA = AdaptiveImplicitVerticalAdvection
         δzᵃᵃᶜ(i, j, k, grid, tracer_mass_flux_z, ρ, advection, U.w, c))
 end
 
+#####
+##### Tracer mass fluxes computed once per face
+#####
+#
+# `div_ρUc(i, j, k, grid, advection, ρ, U, c)` reconstructs the flux through both faces of every
+# cell, so each interior face is reconstructed twice, once for each of the two cells that share it,
+# and bounds-preserving WENO reconstructs both sides of each face on top of that: twelve
+# reconstructions per cell. `compute_tracer_mass_fluxes!` writes each face's flux once, from the
+# single reconstruction its upwind side takes (three per cell), and `div_ρUc(i, j, k, grid, fluxes)`
+# takes their divergence.
+
+# The mass flux of `c` through the face (i, j, k) in each direction, the fluxes whose differences
+# `div_ρUc(i, j, k, grid, advection, ρ, U, c)` takes.
+@inline face_tracer_mass_flux_x(i, j, k, grid, advection, ρ, U, c) = tracer_mass_flux_x(i, j, k, grid, ρ, advection, U.u, c)
+@inline face_tracer_mass_flux_y(i, j, k, grid, advection, ρ, U, c) = tracer_mass_flux_y(i, j, k, grid, ρ, advection, U.v, c)
+@inline face_tracer_mass_flux_z(i, j, k, grid, advection, ρ, U, c) = tracer_mass_flux_z(i, j, k, grid, ρ, advection, U.w, c)
+
+# Bounds-preserving WENO. `bounded_face_flux_x` reconstructs both sides of the face and weights
+# them with `upwind_biased_product(ũ, cᴸ, cᴿ)`, which is `ũ cᴸ` for `ũ > 0` and `ũ cᴿ` otherwise:
+# the downwind reconstruction is multiplied by zero. Only the upwind one is formed here, rescaled
+# by the limiter θ of the cell it draws on, so the flux is the same with half the reconstructions.
+@inline function face_tracer_mass_flux_x(i, j, k, grid, advection::BoundsPreservingWENO, ρ, U, c)
+    θ = advection.bounds.reconstruction_limiter
+    ũ = @inbounds U.u[i, j, k]
+    ĉ = biased_interpolate_xᶠᶜᶜ(i, j, k, grid, advection, bias(ũ), c)
+    ĉ = rescaled_reconstruction(ĉ, ifelse(ũ > 0, i - 1, i), j, k, grid, θ, c)
+    return ℑxᶠᵃᵃ(i, j, k, grid, ρ) * Axᶠᶜᶜ(i, j, k, grid) * (ũ * ĉ)
+end
+
+@inline function face_tracer_mass_flux_y(i, j, k, grid, advection::BoundsPreservingWENO, ρ, U, c)
+    θ = advection.bounds.reconstruction_limiter
+    ṽ = @inbounds U.v[i, j, k]
+    ĉ = biased_interpolate_yᶜᶠᶜ(i, j, k, grid, advection, bias(ṽ), c)
+    ĉ = rescaled_reconstruction(ĉ, i, ifelse(ṽ > 0, j - 1, j), k, grid, θ, c)
+    return ℑyᵃᶠᵃ(i, j, k, grid, ρ) * Ayᶜᶠᶜ(i, j, k, grid) * (ṽ * ĉ)
+end
+
+# The vertical velocity is the explicitly transported one, formed as the bounded divergence forms
+# it (`explicit_vertical_velocity`, then the scale `bounded_face_flux_z` applies), so the two agree
+# under adaptive implicit vertical advection and with a `MassConsistentVelocity`.
+@inline function face_tracer_mass_flux_z(i, j, k, grid, advection::BoundsPreservingWENO, ρ, U, c)
+    θ = advection.bounds.reconstruction_limiter
+    w = explicit_vertical_velocity(advection, grid, U.w)
+    w̃ = @inbounds explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, advection, advection.time_discretization, w) * w[i, j, k]
+    ĉ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, bias(w̃), c)
+    ĉ = rescaled_reconstruction(ĉ, i, j, ifelse(w̃ > 0, k - 1, k), grid, θ, c)
+    return ℑzᵃᵃᶠ(i, j, k, grid, ρ) * Azᶜᶜᶠ(i, j, k, grid) * (w̃ * ĉ)
+end
+
+# Support for Flat directions, which have no neighbors to index
+@inline face_tracer_mass_flux_x(i, j, k, grid::XFlatGrid, ::BoundsPreservingWENO, ρ, U, c) = zero(grid)
+@inline face_tracer_mass_flux_y(i, j, k, grid::YFlatGrid, ::BoundsPreservingWENO, ρ, U, c) = zero(grid)
+@inline face_tracer_mass_flux_z(i, j, k, grid::ZFlatGrid, ::BoundsPreservingWENO, ρ, U, c) = zero(grid)
+
 @kernel function _compute_tracer_mass_fluxes!(Fx, Fy, Fz, grid, advection, ρ, U, c)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        Fx[i, j, k] = tracer_mass_flux_x(i, j, k, grid, ρ, advection, U.u, c)
-        Fy[i, j, k] = tracer_mass_flux_y(i, j, k, grid, ρ, advection, U.v, c)
-        Fz[i, j, k] = tracer_mass_flux_z(i, j, k, grid, ρ, advection, U.w, c)
+        Fx[i, j, k] = face_tracer_mass_flux_x(i, j, k, grid, advection, ρ, U, c)
+        Fy[i, j, k] = face_tracer_mass_flux_y(i, j, k, grid, advection, ρ, U, c)
+        Fz[i, j, k] = face_tracer_mass_flux_z(i, j, k, grid, advection, ρ, U, c)
     end
 end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return `(; x, y, z)` with new fields at `(Face, Center, Center)`, `(Center, Face, Center)` and
+`(Center, Center, Face)` on `grid`, to hold the mass fluxes of one tracer through every cell face
+for [`compute_tracer_mass_fluxes!`](@ref).
+"""
+tracer_mass_flux_fields(grid) = (x = XFaceField(grid), y = YFaceField(grid), z = ZFaceField(grid))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -81,6 +152,10 @@ through every cell face once, into `fluxes = (; x, y, z)`: fields at `(Face, Cen
 `(Center, Face, Center)` and `(Center, Center, Face)`. `div_ρUc(i, j, k, grid, fluxes)` is then
 the divergence that `div_ρUc(i, j, k, grid, advection, ρ, U, c)` obtains by reconstructing both
 faces of every cell.
+
+This includes bounds-preserving WENO, whose limiter must have been refreshed for `c` first as for
+`div_ρUc`, adaptive implicit vertical advection, whose fluxes are the explicit part, and velocities
+that carry a stage's mass-flux correction (`MassConsistentVelocity`).
 """
 function compute_tracer_mass_fluxes!(fluxes, grid, advection, ρ, U, c)
     faces = worksize(grid) .+ (topology(grid) .!= Flat) # the far face of the last cell included
@@ -90,6 +165,56 @@ function compute_tracer_mass_fluxes!(fluxes, grid, advection, ρ, U, c)
 end
 
 @inline AtmosphereModels.div_ρUc(i, j, k, grid, fluxes::NamedTuple{(:x, :y, :z)}) = div_Uc(i, j, k, grid, fluxes)
+
+# Stands in for the advection scheme of a scalar whose mass fluxes are in hand, in the argument
+# list of the scalar tendency kernels: the divergence reads the fluxes, and neither the density,
+# the velocities nor the scalar.
+struct TracerMassFluxDivergence{F}
+    mass_fluxes :: F
+end
+
+Adapt.adapt_structure(to, divergence::TracerMassFluxDivergence) =
+    TracerMassFluxDivergence(Adapt.adapt(to, divergence.mass_fluxes))
+
+# In the association order of `div_ρUc` for bounds-preserving WENO, the sum of the three differences
+@inline function AtmosphereModels.div_ρUc(i, j, k, grid, divergence::TracerMassFluxDivergence, ρ, U, c)
+    F = divergence.mass_fluxes
+    div_x = δxᶜᵃᵃ(i, j, k, grid, F.x)
+    div_y = δyᵃᶜᵃ(i, j, k, grid, F.y)
+    div_z = δzᵃᵃᶜ(i, j, k, grid, F.z)
+    return V⁻¹ᶜᶜᶜ(i, j, k, grid) * (div_x + div_y + div_z)
+end
+
+# Whether `kernel` evaluates the advective tendency of the scalar `name`
+advects_scalar(kernel, name) = true
+advects_scalar(kernel::SplitScalarTendencies, name) = !isnothing(advective_tendency_storage(kernel, name))
+advects_scalar(kernel::MassConsistentScalarTendencies, name) = advects_scalar(kernel.split, name)
+
+# The velocities `kernel` transports a scalar with: the model's plus the scalar's own, and the
+# mass flux of the stage's correction where the build carries one.
+scalar_transport(kernel, grid, advection, ρ, Uᵗ) = Uᵗ
+
+scalar_transport(kernel::MassConsistentScalarTendencies, grid, advection, ρ, Uᵗ) =
+    mass_consistent_velocities(Uᵗ, kernel.mass_flux, ρ, grid, advection)
+
+# The arguments follow `(c, id, name, forcing, advection, dynamics, formulation, constants,
+# specific_prognostic_moisture, velocities, microphysics, microphysical_fields, ...)`, as
+# `compute_scalar_tendencies!` builds them for `scalar_tendency`.
+function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencies, arch, grid, name, Gc, args)
+    c, advection, dynamics, velocities, microphysics, microphysical_fields = args[1], args[5], args[6], args[10], args[11], args[12]
+
+    if isnothing(advection) || c isa ZeroField || !advects_scalar(build.kernel, name)
+        return launch_scalar_tendency!(build.kernel, arch, grid, name, Gc, args)
+    end
+
+    ρ = total_density(dynamics)
+    Uᵗ = sum_of_velocities(velocities, microphysical_velocities(microphysics, microphysical_fields, name))
+    U = scalar_transport(build.kernel, grid, advection, ρ, Uᵗ)
+    compute_tracer_mass_fluxes!(build.mass_fluxes, grid, advection, ρ, U, c)
+
+    divergence = TracerMassFluxDivergence(build.mass_fluxes)
+    return launch_scalar_tendency!(build.kernel, arch, grid, name, Gc, Base.setindex(args, divergence, 5))
+end
 
 # Fallback for nothing advection
 @inline AtmosphereModels.div_ρUc(i, j, k, grid, ::Nothing, ρ, U, c) = zero(grid)

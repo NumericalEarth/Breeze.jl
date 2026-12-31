@@ -1,4 +1,5 @@
 using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_fields, SplitScalarTendencies,
+                               FaceFluxScalarTendencies,
                                moisture_prognostic_name, microphysical_velocities, nonadvective_scalar_tendency,
                                div_ρUc, advective_tendency_storage, launch_split_scalar_tendency!,
                                scalar_advective_tendency, specific_scalar_fields
@@ -35,7 +36,7 @@ and the thermodynamic slow tendency is the full tendency minus ``-∇·(θ (ρu)
 discretization (see `compute_linearized_thermodynamic_flux_divergence!`). With
 the `:WickerSkamarock3` coefficients the scheme reduces to `AcousticRungeKutta3`.
 """
-struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF, SG, DT} <: AcousticTimeStepper
+struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF, SG, DT, FF} <: AcousticTimeStepper
     relinearize_stages :: Bool # re-linearize the fast operator at every stage entry, as `AcousticRungeKutta3` does; first-order with a non-diagonal `β`
     fold_stage_increments :: Bool # whether the acoustic prognostics form their increments in the assembly of the next stage (see `stage_increment_source`)
     tableau :: TB # the `MultirateInfinitesimalStepTableau`
@@ -56,6 +57,7 @@ struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS,
     stage :: Base.RefValue{SG} # the stage being integrated
     next_stage :: Base.RefValue{SG} # the stage the next tendency evaluation feeds (sizes the adaptive-implicit split, see `adaptive_advection_timestep`)
     current_Δt :: Base.RefValue{DT} # the current outer step
+    scalar_mass_fluxes :: FF # scratch for the scalars' mass fluxes, computed once per face (see `FaceFluxScalarTendencies`); `nothing` unless `face_flux_scalar_advection`
 end
 
 """
@@ -98,6 +100,12 @@ builds the scalar tendencies between stages, with the preceding loop's transport
 does not keep a uniform mass fraction uniform, and needs less storage. Both are described in the
 [Compressible dynamics](@ref Compressible-section) section of the documentation.
 
+`face_flux_scalar_advection = true` computes the advective mass fluxes of each moisture and tracer
+field once per face, into three face fields the scalars share, and differences them in the
+tendency kernel (see `FaceFluxScalarTendencies`), instead of reconstructing the fluxes through
+both faces of every cell in that kernel. The tendencies agree to rounding. It needs
+`post_loop_scalar_tendencies = true`.
+
 `moisture_forcing_names` names the moisture and condensate densities, whose tendencies the loop's
 pressure ramps with; `AtmosphereModel` provides them. With `nothing`, the time stepper cannot tell
 them from the other scalars, and keeps a field for every prognostic that the loop does not advance
@@ -134,6 +142,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                     cache_advecting_state = false,
                                     relinearize_stages = false,
                                     post_loop_scalar_tendencies = true,
+                                    face_flux_scalar_advection = false,
                                     moisture_forcing_names = nothing,
                                     microphysical_names = (),
                                     Gⁿ = map(similar, prognostic_fields),
@@ -174,7 +183,8 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                       transport_density_accumulator_storage(storage, grid, U⁰, fold, s), residual, transport_mass_fluxes,
                                       Ref(stage_index_value(arch, storage, rounding, 1)),
                                       Ref(stage_index_value(arch, storage, rounding, 1)),
-                                      Ref(step_size_value(arch, NaN)))
+                                      Ref(step_size_value(arch, NaN)),
+                                      scalar_mass_flux_storage(face_flux_scalar_advection, scalar_tendencies, grid))
 end
 
 # Values stored in `stage`/`next_stage` and `current_Δt` refs; ReactantState overrides these with
@@ -1466,7 +1476,21 @@ end
 # the next stage's loop before the assembly adds the increments' part of the stage forcing to them
 # (`keep_previous_scalar_tendencies!`).
 post_loop_scalar_tendency_kernel(ts::MultirateInfinitesimalStep, model) =
-    post_loop_scalar_tendency_kernel(ts.storage, ts, model)
+    face_flux_build(ts.scalar_mass_fluxes, post_loop_scalar_tendency_kernel(ts.storage, ts, model))
+
+# With `face_flux_scalar_advection`, the build computes each scalar's mass fluxes once per face
+# and differences them (`FaceFluxScalarTendencies`), whatever it does with the tendency's parts.
+face_flux_build(::Nothing, kernel) = kernel
+face_flux_build(mass_fluxes, kernel) = FaceFluxScalarTendencies(kernel, mass_fluxes)
+
+scalar_mass_flux_storage(face_fluxes::Bool, scalar_tendencies, grid) =
+    face_fluxes ? scalar_mass_flux_storage(scalar_tendencies, grid) : nothing
+
+scalar_mass_flux_storage(::PostLoopScalarTendencies, grid) = (x = XFaceField(grid), y = YFaceField(grid), z = ZFaceField(grid))
+
+scalar_mass_flux_storage(scalar_tendencies, grid) =
+    throw(ArgumentError("face_flux_scalar_advection = true needs post_loop_scalar_tendencies = true: " *
+                        "the scalar tendencies built in `update_state!` do not use it."))
 
 post_loop_scalar_tendency_kernel(::TwoRegisterStorage, ts, model) = add_scalar_tendency!
 
@@ -1513,11 +1537,15 @@ end
     Uᵖ = microphysical_velocities(microphysics, microphysical_fields, name)
     Uᵗ = sum_of_velocities(velocities, Uᵖ)
     ρ = total_density(dynamics)
-    U = (u = MassConsistentVelocity(Val(:x), Uᵗ.u, R.u, ρ, grid, nothing),
-         v = MassConsistentVelocity(Val(:y), Uᵗ.v, R.v, ρ, grid, nothing),
-         w = MassConsistentVelocity(Val(:z), Uᵗ.w, R.w, ρ, grid, advection))
+    U = mass_consistent_velocities(Uᵗ, R, ρ, grid, advection)
     return - div_ρUc(i, j, k, grid, advection, ρ, U, c)
 end
+
+# The velocities whose mass fluxes are those of `Uᵗ` plus the area-weighted mass fluxes `R`
+@inline mass_consistent_velocities(Uᵗ, R, ρ, grid, advection) =
+    (u = MassConsistentVelocity(Val(:x), Uᵗ.u, R.u, ρ, grid, nothing),
+     v = MassConsistentVelocity(Val(:y), Uᵗ.v, R.v, ρ, grid, nothing),
+     w = MassConsistentVelocity(Val(:z), Uᵗ.w, R.w, ρ, grid, advection))
 
 # The same, taking the argument list of `AtmosphereModels.scalar_tendency` after `R`.
 @inline mass_consistent_advective_tendency(i, j, k, grid, R, c, id, name, c_forcing, advection, dynamics, formulation,
