@@ -677,8 +677,13 @@ function refresh_linearization_basic_state!(substepper::AcousticSubstepper, mode
                         substepper.linearization_pressure_coefficient,
                         substepper.fixed_composition_sensitivity))
 
+    # What `FusedHorizontalStep` folded from the old linearization is stale
+    expire_linearization_folds!(substepper.horizontal_launch)
+
     return nothing
 end
+
+expire_linearization_folds!(launch) = nothing
 
 function launch_linearization_basic_state!(substepper, model)
     grid = model.grid

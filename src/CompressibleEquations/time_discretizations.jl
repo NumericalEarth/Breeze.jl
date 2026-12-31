@@ -668,12 +668,14 @@ Fields:
 - `maximum_registers`: a cap on the registers per thread of the column kernel on CUDA devices
   (`nothing` for none).
 - `stage_folds`: `(tendency, damping)`, whether the column kernel reads what is constant over a
-  stage from one field per component, written once per stage: the slow tendency less the stage
-  pressure gradient, and the coefficient of the divergence damping over the potential
-  temperature. The fields are force caches that the ordering leaves idle, so neither takes new
-  storage. A fold costs one launch per stage and saves loads and divisions in every substep.
+  stage from one field per component: the slow tendency less the stage pressure gradient,
+  written once per stage, and the coefficient of the divergence damping over the potential
+  temperature, written when the linearization is refreshed (once per outer step where the
+  time stepper freezes it for the step). The fields are force caches that the ordering leaves
+  idle, so neither takes new storage. A fold costs one launch and saves loads and divisions in
+  every substep.
 - `storage`: two planes for the projected force of the bottom level, which the column kernel
-  reads, allocated with the substepper (`nothing` until then).
+  reads, and the state of the damping fold, allocated with the substepper (`nothing` until then).
 """
 struct FusedHorizontalStep{L, W, R, F, S}
     launch :: L

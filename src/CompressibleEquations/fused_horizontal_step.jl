@@ -364,23 +364,29 @@ end
 #####
 ##### The step adds Δτᵐ (Gⁿ − ∇pᴸ − P) to the damped momentum, where the slow tendency Gⁿ and the
 ##### weighted, projected stage pressure gradient ∇pᴸ do not change over the substeps of a stage.
-##### Their difference T is stored once per stage. So is the coefficient of the divergence damping,
-##### Γ = γ / θᴸ at the edge, with its steepness limit and its division.
+##### Their difference T is stored once per stage.
+#####
+##### The coefficient of the divergence damping at the edge is Γ = γ / θᴸ, with γ = κ / Δτ limited by
+##### the steepness. The substep size Δτ may differ from stage to stage, but it enters as 1 / Δτ
+##### alone, so Γ Δτ changes only with the linearization θᴸ. It is stored when θᴸ is refreshed, and
+##### the kernel multiplies by 1 / Δτ: once per outer step under MIS, which freezes the linearization
+##### for the step, and once per stage where every stage refreshes it.
 #####
 ##### Neither takes new storage. `CartesianVerticalMomentum` leaves the force cache of the predictor
-##### unused, which takes T. The force cache of the old pressure state holds the stage-entry force
-##### remainder of MIS until the slow tendencies are assembled and is then free: the column kernel
-##### reads the projected force of the bottom level from two planes instead, so the cache takes Γ.
+##### unused, which takes T once the stage-entry force remainder of MIS has gone into the slow
+##### tendencies. The column kernel reads the projected force of the bottom level from two planes,
+##### so the force cache of the old pressure state is unused too and takes Γ Δτ.
 #####
 
 # The folded fields, or what they are folded from when `stage_folds` leaves one out
 const UnfoldedTendency = NamedTuple{(:Gⁿ, :∇pᴸ)}
 const UnfoldedDamping = NamedTuple{(:scale, :θᴸ, :Δτ)}
+const FoldedDamping = NamedTuple{(:ΓΔτ, :Δτ⁻¹)}
 
 @inline edge_tendency(T, i, j, k) = @inbounds T[i, j, k]
 @inline edge_tendency(T::UnfoldedTendency, i, j, k) = @inbounds T.Gⁿ[i, j, k] - T.∇pᴸ[i, j, k]
 
-@inline edge_damping(Γ, i, j, k, grid, axis) = @inbounds Γ[i, j, k]
+@inline edge_damping(Γ::FoldedDamping, i, j, k, grid, axis) = @inbounds Γ.ΓΔτ[i, j, k] * Γ.Δτ⁻¹
 @inline edge_damping(Γ::UnfoldedDamping, i, j, k, grid, ::Val{:x}) = κˣ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑxᶠᵃᵃ(i, j, k, grid, Γ.θᴸ)
 @inline edge_damping(Γ::UnfoldedDamping, i, j, k, grid, ::Val{:y}) = κʸ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑyᵃᶠᵃ(i, j, k, grid, Γ.θᴸ)
 
@@ -390,19 +396,31 @@ const UnfoldedDamping = NamedTuple{(:scale, :θᴸ, :Δτ)}
     @inbounds T.y[i, j, k] = Gⁿρv[i, j, k] - stage_y_pressure_gradient(i, j, k, grid, d, ∇pᴸ)
 end
 
-@kernel function _fold_stage_damping!(Γ, grid, θᴸ, x_scale, y_scale, Δτ)
+# Γ Δτ: the coefficient of a unit substep
+@kernel function _fold_damping!(ΓΔτ, grid, θᴸ, x_scale, y_scale)
     i, j, k = @index(Global, NTuple)
-    @inbounds Γ.x[i, j, k] = κˣ(i, j, k, grid, x_scale, Δτ) / ℑxᶠᵃᵃ(i, j, k, grid, θᴸ)
-    @inbounds Γ.y[i, j, k] = κʸ(i, j, k, grid, y_scale, Δτ) / ℑyᵃᶠᵃ(i, j, k, grid, θᴸ)
+    @inbounds ΓΔτ.x[i, j, k] = κˣ(i, j, k, grid, x_scale, one(grid)) / ℑxᶠᵃᵃ(i, j, k, grid, θᴸ)
+    @inbounds ΓΔτ.y[i, j, k] = κʸ(i, j, k, grid, y_scale, one(grid)) / ℑyᵃᶠᵃ(i, j, k, grid, θᴸ)
 end
+
+# Whether the stored Γ Δτ is that of the current linearization
+mutable struct LinearizationFold
+    current :: Bool
+end
+
+expire_linearization_folds!(config::FusedHorizontalStep) = expire_linearization_folds!(config, config.storage)
+expire_linearization_folds!(config, ::Nothing) = nothing
+expire_linearization_folds!(config, storage) = (storage.damping.current = false; nothing)
 
 fused_stage_tendency(d) = substep_cache(d, Val(:predictor))
 fused_stage_damping(d) = substep_cache(d, Val(:old))
 
-# Store what the column kernel takes as constant over the stage that is about to start with
-# substeps of size Δτ. Called once per stage, after the slow tendencies and the stage pressure
-# gradient are final. A driver that changes them, or that calls `acoustic_substep!` on its own,
-# calls this first.
+# Store what the column kernel takes as constant over the stage that is about to start. Called
+# once per stage, after the slow tendencies and the stage pressure gradient are final. A driver
+# that changes them, or that calls `acoustic_substep!` on its own, calls this first. The damping
+# coefficient is stored again only after `refresh_linearization_basic_state!`; a driver that
+# changes θᴸ by other means, or writes to the force cache of the old pressure state, calls
+# `expire_linearization_folds!` first.
 prepare_fused_horizontal_step!(launch, substepper, model, Δτ) = nothing
 
 function prepare_fused_horizontal_step!(config::FusedHorizontalStep, substepper, model, Δτ)
@@ -418,10 +436,12 @@ function prepare_fused_horizontal_step!(config::FusedHorizontalStep, substepper,
     end
 
     damping = fused_divergence_damping(substepper.damping)
-    if config.stage_folds.damping && damping isa ThermalDivergenceDamping
+    fold = config.storage.damping
+    if config.stage_folds.damping && damping isa ThermalDivergenceDamping && !fold.current
         x_scale, y_scale = horizontal_damping_scales(damping, grid, d)
-        launch!(arch, grid, :xyz, _fold_stage_damping!, fused_stage_damping(d), grid,
-                substepper.linearization_potential_temperature, x_scale, y_scale, Δτ)
+        launch!(arch, grid, :xyz, _fold_damping!, fused_stage_damping(d), grid,
+                substepper.linearization_potential_temperature, x_scale, y_scale)
+        fold.current = true
     end
 
     return nothing
@@ -442,7 +462,11 @@ fused_damping(::Nothing, config, d, substepper, grid, Δτ) = nothing
 
 function fused_damping(damping, config, d, substepper, grid, Δτ)
     ρθ′ˢ⁻ = substepper.previous_density_potential_temperature_perturbation
-    config.stage_folds.damping && return (; ρθ′ˢ⁻, Γ = fused_stage_damping(d))
+    if config.stage_folds.damping
+        ΓΔτ = fused_stage_damping(d)
+        Δτ⁻¹ = 1 / Δτ
+        return (; ρθ′ˢ⁻, Γ = (x = (ΓΔτ = ΓΔτ.x, Δτ⁻¹ = Δτ⁻¹), y = (ΓΔτ = ΓΔτ.y, Δτ⁻¹ = Δτ⁻¹)))
+    end
     x_scale, y_scale = horizontal_damping_scales(damping, grid, d)
     θᴸ = substepper.linearization_potential_temperature
     return (; ρθ′ˢ⁻, Γ = (x = (scale = x_scale, θᴸ = θᴸ, Δτ = Δτ), y = (scale = y_scale, θᴸ = θᴸ, Δτ = Δτ)))
@@ -495,7 +519,7 @@ end
 
 #####
 ##### Storage of the column kernel, allocated with the substepper: two planes for the projected
-##### force of the bottom level
+##### force of the bottom level, and the state of the damping fold
 #####
 
 materialize_horizontal_launch(launch, grid, dynamics) = launch
@@ -505,6 +529,7 @@ materialize_horizontal_launch(launch, grid, dynamics) = launch
 function materialize_horizontal_launch(config::FusedHorizontalStep, grid, dynamics)
     needed = fused_step_applies(config, dynamics) && !isnothing(config.column_workgroup) && column_kernel_grid(grid)
     needed || return config
-    storage = (; ground = (x = Field{Face, Center, Nothing}(grid), y = Field{Center, Face, Nothing}(grid)))
+    storage = (; ground = (x = Field{Face, Center, Nothing}(grid), y = Field{Center, Face, Nothing}(grid)),
+                 damping = LinearizationFold(false))
     return FusedHorizontalStep(config.launch, config.column_workgroup, config.maximum_registers, config.stage_folds, storage)
 end

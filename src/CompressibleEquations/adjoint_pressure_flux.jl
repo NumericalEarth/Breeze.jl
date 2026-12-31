@@ -719,10 +719,12 @@ end
     adjoint_mass_flux(i, j, k, grid, F.x, F.y, terrain_workspace(d).geometry)
 
 # MIS combines the stage-entry force remainder separately from the physical
-# slow tendency. The old acoustic force storage is free until the first substep.
+# slow tendency. The force storage of the predictor is free until the first substep.
+# That of the old pressure state is too, except with `FusedHorizontalStep`, whose
+# damping coefficient stays there for as long as the linearization does.
 function pressure_gradient_stencil(d::AdjointPressureFluxDynamics)
     cache = terrain_workspace(d).cache
-    return isnothing(cache) ? AdjointPressureFlux() : AdjointPressureFlux(cache.old)
+    return isnothing(cache) ? AdjointPressureFlux() : AdjointPressureFlux(cache.predictor)
 end
 
 @kernel function _horizontal_force_remainder!(x, y, grid, rx, ry)
@@ -733,7 +735,7 @@ end
 
 function project_force_remainder!(d::AdjointPressureFluxDynamics, step_start, substepper, model)
     grid = model.grid
-    F = substep_cache(d, Val(:old))
+    F = pressure_gradient_stencil(d).workspace
     rx = StageEntryForceRemainder(Val(:x), substepper, model, step_start)
     ry = StageEntryForceRemainder(Val(:y), substepper, model, step_start)
     rz = StageEntryForceRemainder(Val(:z), substepper, model, step_start)

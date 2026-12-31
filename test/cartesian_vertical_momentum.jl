@@ -5,7 +5,7 @@ using Breeze.AtmosphereModels: field_advection_scheme, thermodynamic_density, th
 using Breeze.CompressibleEquations: AdjointPressureFlux, CartesianVerticalMomentum, TerrainRelativeFlux,
                                     SeparateColumnLaunches, TwoSweepColumn, ThreeSweepColumn, NoTerrainProjection,
                                     FusedHorizontalStep, HorizontalStepLaunch, prepare_fused_horizontal_step!,
-                                    fused_step_columns,
+                                    fused_step_columns, fused_stage_damping, refresh_linearization_basic_state!,
                                     acoustic_substep!, acoustic_recovered_vertical_momentum,
                                     factor_implicit_advection!, factor_vertical_solver!,
                                     launch_acoustic_predictors!, regional_substep_view, substep_ordering
@@ -429,8 +429,28 @@ end
     model = ordering_model(FT, grid; pairing = pairings.adjoint, ordering = CartesianVerticalMomentum(),
                            horizontal_launch = fused_steps.columns)
     storage = model.timestepper.substepper.horizontal_launch.storage
-    @test keys(storage) == (:ground,)
+    @test keys(storage) == (:ground, :damping)
     @test all(size(plane, 3) == 1 for plane in storage.ground)
+
+    # The damping coefficient is folded when the linearization is refreshed, and lasts until the next refresh
+    for timestepper in (:MultirateInfinitesimalStep, :AcousticRungeKutta3)
+        model = ordering_model(FT, grid; pairing = pairings.adjoint, ordering = CartesianVerticalMomentum(), damped = true,
+                               timestepper, horizontal_launch = fused_steps.columns)
+        s = model.timestepper.substepper
+        fold = s.horizontal_launch.storage.damping
+        @test !fold.current
+        time_step!(model, 2)
+        @test fold.current
+        Γ = map(F -> Array(interior(F)), fused_stage_damping(model.dynamics))
+        @test all(F -> all(isfinite, F) && maximum(abs, F) > 0, Γ)
+        prepare_fused_horizontal_step!(s.horizontal_launch, s, model, FT(1))
+        @test fold.current
+        time_step!(model, 2)
+        Γ′ = map(F -> Array(interior(F)), fused_stage_damping(model.dynamics))
+        @test all(isfinite, Γ′.x) && (Γ′.x != Γ.x) # refreshed with the linearization of the new step
+        refresh_linearization_basic_state!(s, model)
+        @test !fold.current
+    end
 end
 
 #####
