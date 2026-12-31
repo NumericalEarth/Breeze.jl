@@ -287,6 +287,34 @@ end
         @test ndiff(pair.all_sky, separate[1]) == 0
         @test ndiff(pair.clear_sky, separate[2]) == 0
     end
+
+    # The GPU's staged g-point sum, run here on the CPU, against the plain sum: a partial last block
+    # (15 columns of a 128-column block) and g-point counts that are not multiples of the chunk of 8
+    default_arch isa CPU && @testset "Staged g-point sum == plain sum [$FT]" for FT in test_float_types()
+        Oceananigans.defaults.FloatType = FT
+        grid = pair_test_grid(FT)
+        rtm = ecckd_model(grid, shared_surface(grid); solar_position = FixedCosineZenith(FT(0.5)))
+        workspace = rtm.atmospheric_state
+        Nx, Ny = size(grid, 1), size(grid, 2)
+        faces = NumericalRadiationExt.number_of_grid_faces(workspace)
+        Nb = NumericalRadiationExt.batch_columns(workspace)
+        workspace.upwelling .= rand(FT, size(workspace.upwelling))
+        workspace.downwelling .= rand(FT, size(workspace.downwelling))
+        weights = Array(rtm.longwave_solver.gas_model.longwave_weights)
+        columns = NumericalRadiationExt.SUM_G_POINT_COLUMNS
+        device = Oceananigans.Architectures.device(CPU())
+
+        for Ng in (1, 8, 13, length(weights))
+            plain = (zeros(FT, Nx, Ny, faces), zeros(FT, Nx, Ny, faces))
+            staged = (zeros(FT, Nx, Ny, faces), zeros(FT, Nx, Ny, faces))
+            NumericalRadiationExt._sum_g_point_fluxes!(device, (16, 16), (Nx, Ny, faces))(plain..., workspace, Nx, 0, weights[1:Ng])
+            padded = (cld(Nb, columns) * columns, faces)
+            loop! = NumericalRadiationExt._staged_sum_g_point_fluxes!(device, (columns, 1), padded)
+            loop!(staged..., workspace, Nx, 0, weights[1:Ng], Val(Ng))
+            @test staged[1] == plain[1]
+            @test staged[2] == plain[2]
+        end
+    end
 end
 
 Oceananigans.defaults.FloatType = Float64
