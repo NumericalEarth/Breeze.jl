@@ -36,6 +36,10 @@ BreezeNumericalRadiationExt = "NumericalRadiation"
 BreezeRRTMGPExt = ["ClimaComms", "RRTMGP"]
 BreezeReactantExt = "Reactant"
 
+[sources]
+# Hydrostatic transport uses the face cache and timestep hook from Oceananigans #6534.
+Oceananigans = {url = "https://github.com/CliMA/Oceananigans.jl", rev = "a1b8dd2869935e8d83409c5d78d65a8736495990"}
+
 [compat]
 Adapt = "4.3.0"
 Artifacts = "<0.0.1, 1"
@@ -50,7 +54,7 @@ JLD2 = "0.5.13, 0.6"
 KernelAbstractions = "0.9"
 LazyArtifacts = "<0.0.1, 1"
 NumericalRadiation = "0.2"
-Oceananigans = "0.119"
+Oceananigans = "0.118.2"
 OffsetArrays = "1.4"
 Printf = "1"
 RRTMGP = "0.22, 0.23, 1"

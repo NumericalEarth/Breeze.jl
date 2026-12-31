@@ -507,4 +507,14 @@ needs no updates, and under Reactant the fluxes are not updated between solves.
 
 ## Architecture Support
 
-The radiative transfer implementation supports both CPU and GPU architectures. The column-based RRTMGP solver is called from Oceananigans' field data arrays with appropriate data layout conversions. The ecCKD backend runs on the grid's architecture without leaving the device. It can solve the columns in batches of whole grid rows (`column_batches`, as for RRTMGP; one solve of the whole grid by default): per batch, a layer pass reads the model's fields directly and stores each layer's gas-optics stencil, gas amounts, cloud water paths and interface temperatures, one work item per layer, and a column kernel streams the g points through them and accumulates the fluxes directly into the radiation model's flux fields. Only one batch of per-column storage is allocated, so setting `column_batches` caps the radiation's memory on large grids, at some cost in speed on a GPU.
+Both radiation backends run on CPUs and GPUs. The RRTMGP solver reads the model fields through
+a column layout conversion. The ecCKD backend prepares the layer state once per batch, then
+solves each g point of each column independently. A final pass sums the weighted fluxes on
+each grid face in g-point order. On GPUs this pass stages eight g points at a time in shared
+memory for blocks of 128 columns.
+
+The ecCKD solvers reuse the same scratch arrays for longwave and shortwave radiation.
+For a batch of `Nb` columns with `N` layers including the overlying atmosphere, `Nz` grid
+layers and at most `Ng` g points in either spectrum, the scratch and temporary flux arrays
+hold `Ng × Nb × (7 N + 2 Nz + 4)` floating-point values. Increase `column_batches` to
+reduce peak storage. Each batch contains whole grid rows.
