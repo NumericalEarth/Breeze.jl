@@ -10,6 +10,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using Breeze: AtmosphereModels, CompressibleEquations
 using Breeze.AtmosphereModels: StageStart, stage_start_value, stage_time_step, moisture_prognostic_name
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticlePropertiesMicrophysics
 using Breeze.CompressibleEquations: freeze_linearization_state!, compute_pressure_remainder!,
@@ -23,6 +24,7 @@ using Breeze.TimeSteppers: MultirateInfinitesimalStepTableau, multirate_infinite
 using Oceananigans
 using Oceananigans: prognostic_fields
 using Oceananigans.BoundaryConditions: fill_halo_regions!
+using Oceananigans.Operators: divᶜᶜᶜ
 using Oceananigans.TimeSteppers: update_state!
 using CloudMicrophysics: CloudMicrophysics
 using CloudMicrophysics.Parameters: CloudIce, CloudLiquid
@@ -648,4 +650,31 @@ end
         scale = maximum(abs, accumulated[name])
         @test maximum(abs, structured[name] .- accumulated[name]) ≤ 4000 * eps(scale)
     end
+end
+
+# The part of the thermodynamic tendency that the acoustic loop integrates, which `AccumulatorStorage`
+# takes off the full tendency, has the flux through the coordinate surfaces at its z-faces. With
+# θᴸ = 1 it is the mass flux divergence, which `divᶜᶜᶜ` gives independently.
+@testset "MIS fast thermodynamic tendency over terrain has the contravariant flux [$FT]" for FT in (Float32, Float64)
+    z = TerrainFollowingVerticalDiscretization(collect(range(0, 8000, length = 9)); formulation = LinearDecay())
+    grid = RectilinearGrid(default_arch, FT; size = (16, 8, 8), halo = (5, 5, 5), x = (0, 32000), y = (0, 16000), z,
+                           topology = (Periodic, Periodic, Bounded))
+    materialize_terrain!(grid, (x, y) -> 600 * exp(-((x - 16000)^2 + (y - 8000)^2) / 5000^2))
+
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(FT); reference_potential_temperature = 300)
+    model = AtmosphereModel(grid; dynamics, advection = WENO(FT), timestepper = :MultirateInfinitesimalStep,
+                            timestepper_kwargs = (; coefficients = :SSPMIS43))
+    set!(model; ρ = model.dynamics.reference_state.density, θ = 300, u = 10, v = 5)
+    time_step!(model, 2)
+
+    substepper = model.timestepper.substepper
+    parent(substepper.linearization_potential_temperature) .= 1
+    ρu, ρv, ρw̃ = AtmosphereModels.advecting_momentum(model)
+    C = CenterField(grid)
+    CompressibleEquations.compute_linearized_thermodynamic_flux_divergence!(C, substepper, model)
+    ∇M = Field(KernelFunctionOperation{Center, Center, Center}(divᶜᶜᶜ, grid, ρu, ρv, ρw̃))
+    compute!(∇M)
+
+    @test maximum(abs, ∇M) > 0
+    @test maximum(abs, Array(interior(C)) .+ Array(interior(∇M))) < 1000 * eps(FT) * maximum(abs, ρu) / minimum_xspacing(grid)
 end
