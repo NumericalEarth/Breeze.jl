@@ -110,24 +110,9 @@ end
 @inline update_each_advection!(::Tuple{}, ::Tuple{}, model) = nothing
 
 @inline function update_each_advection!(schemes::Tuple, fields::Tuple, model)
-    update_scalar_advection!(scalar_limiter_update(model.timestepper), first(schemes), model, first(fields))
+    Oceananigans.Advection.update_advection!(first(schemes), model, first(fields))
     return update_each_advection!(Base.tail(schemes), Base.tail(fields), model)
 end
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-An update of the limiter of the bounds-preserving schemes before each tendency evaluation, in place of
-Oceananigans' own: both edge values of a cell are reconstructed from one evaluation of the smoothness
-indicators of the stencil they share, in each direction (nine indicators per cell instead of
-eighteen). The limiter differs by rounding. The update is in `Breeze.Advection`.
-"""
-struct SharedStencilLimiterUpdate end
-
-# The `SharedStencilLimiterUpdate` of a time stepper, or `nothing` for Oceananigans' update
-scalar_limiter_update(timestepper) = nothing
-
-update_scalar_advection!(::Nothing, scheme, model, field) = Oceananigans.Advection.update_advection!(scheme, model, field)
 
 # The specific field each scheme reconstructs, keyed like `advection`. `momentum` limits
 # nothing; the rest name a scalar Breeze advects as a mass fraction.
@@ -499,7 +484,6 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
 function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
     grid = model.grid
     arch = grid.architecture
-    kernel = prepare_scalar_tendency_build!(kernel, model, advecting_velocities)
     common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
 
     #####
@@ -593,46 +577,6 @@ launch_split_scalar_tendency!(C, arch, grid, Gc, args) =
 
 launch_split_scalar_tendency!(::Nothing, arch, grid, Gc, args) =
     launch!(arch, grid, :xyz, add_nonadvective_scalar_tendency!, Gc, grid, args)
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-A build of the scalar tendencies (see `compute_scalar_tendencies!`) that computes the mass fluxes of
-each scalar once per face into `mass_fluxes = (; x, y, z)`, scratch at `(Face, Center, Center)`,
-`(Center, Face, Center)` and `(Center, Center, Face)` that every scalar shares, and hands `kernel`,
-the build it wraps, their divergence in place of the advection scheme. `kernel` is whatever the
-build would have been: a kernel function that writes the whole tendency, `SplitScalarTendencies`
-or a time stepper's own.
-
-The fluxes are those the wrapped build differences, from one reconstruction per face instead of
-four (bounds-preserving WENO) or two (other upwind schemes), so the tendencies agree to rounding.
-
-`transport_mass_fluxes = (; x, y)`, when given, is scratch at `(Face, Center, Center)` and
-`(Center, Face, Center)` for the horizontal mass fluxes of the air, which are formed once per
-build and shared by the scalars: a scalar's flux kernel then reads neither the density nor the
-horizontal velocities.
-
-With `every_scalar = false`, only the scalars with a bounds-preserving scheme get face fluxes. The others reconstruct
-only the upwind side of a face in either path, and without the shared mass fluxes of the air, storing and loading
-their fluxes costs a GPU more than the second reconstruction of each face. The launch is in `Breeze.Advection`.
-"""
-struct FaceFluxScalarTendencies{K, F, M}
-    kernel :: K
-    mass_fluxes :: F
-    transport_mass_fluxes :: M
-    every_scalar :: Bool
-end
-
-FaceFluxScalarTendencies(kernel, mass_fluxes, transport_mass_fluxes=nothing) =
-    FaceFluxScalarTendencies(kernel, mass_fluxes, transport_mass_fluxes, true)
-
-# What a build of the scalar tendencies needs in hand before the first scalar, given the velocities
-# the build transports with. Nothing by default.
-prepare_scalar_tendency_build!(kernel, model, velocities) = kernel
-
-# What a kernel evaluates as the advection scheme of the scalar `c` in this build: the scheme itself by default,
-# or something computed from it here, which holds until the next scalar's (see `FaceFluxScalarTendencies`).
-built_scalar_advection!(kernel, grid, name, c, advection, dynamics, velocities, microphysics, microphysical_fields) = advection
 
 @kernel function add_split_scalar_tendency!(Gc, C, grid, args)
     i, j, k = @index(Global, NTuple)

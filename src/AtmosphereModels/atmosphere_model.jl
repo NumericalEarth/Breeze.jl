@@ -345,7 +345,6 @@ function AtmosphereModel(grid;
                                               cache_advecting_state = advection_needs_solver,
                                               moisture_forcing_names = moisture_forcing_names(microphysics),
                                               microphysical_names = prognostic_field_names(microphysics),
-                                              timestepper_advection_options(timestepper, scalar_advection_tuple)...,
                                               timestepper_kwargs...)
     else
         timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
@@ -433,10 +432,6 @@ timestepper_uses_dynamics(::Val{:SSPRungeKutta3}) = true
 timestepper_uses_dynamics(::Val{:AcousticRungeKutta3}) = true
 timestepper_uses_dynamics(::Val{:MultirateInfinitesimalStep}) = true
 timestepper_uses_dynamics(s::Symbol) = timestepper_uses_dynamics(Val(s))
-
-# What a time stepper that accepts `dynamics` is told of the scalars' advection schemes: nothing by default
-timestepper_advection_options(::Val, schemes) = (;)
-timestepper_advection_options(s::Symbol, schemes) = timestepper_advection_options(Val(s), schemes)
 
 function Base.summary(model::AtmosphereModel)
     A = nameof(typeof(model.grid.architecture))

@@ -296,42 +296,9 @@ end
 ##### difference; the mass the content follows is still the mass the tracers' solves moved.
 #####
 
-@inline function implicit_sedimentation_mass_fluxes(i, j, k, grid, advection::AIVA, wᵗ, wˢ, ρq, ρ)
-    w = SumOfArrays{2}(wᵗ, wˢ)
-    F⁻ = (implicit_sedimentation_mass_flux(i, j, k,   grid, advection, w,  ρq, ρ),
-          implicit_sedimentation_mass_flux(i, j, k,   grid, advection, wᵗ, ρq, ρ))
-    F⁺ = (implicit_sedimentation_mass_flux(i, j, k+1, grid, advection, w,  ρq, ρ),
-          implicit_sedimentation_mass_flux(i, j, k+1, grid, advection, wᵗ, ρq, ρ))
-    return F⁻, F⁺
-end
-
-@inline function implicit_sedimentation_face_mass_fluxes(i, j, k, grid, advection::AIVA, wᵗ, wˢ, ρq, ρ)
-    w = SumOfArrays{2}(wᵗ, wˢ)
-    return (implicit_sedimentation_mass_flux(i, j, k, grid, advection, w,  ρq, ρ),
-            implicit_sedimentation_mass_flux(i, j, k, grid, advection, wᵗ, ρq, ρ))
-end
-
-# The implicit remainder moves content through face k only where the condensate falls, where
-# one of the two cells the upwind flux draws on holds mass, and where the adaptive split leaves
-# an implicit part of either velocity (see `moves_content`).
-@inline moves_content(::typeof(implicit_condensate_face_mass_fluxes), i, j, k, grid, condensate, wᵗ, ρ) =
-    implicit_remainder_moves_content(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity, condensate.density)
-
-@inline implicit_remainder_moves_content(i, j, k, grid, advection, wᵗ, wˢ, ρq) = false
-
-@inline function implicit_remainder_moves_content(i, j, k, grid, advection::AIVA, wᵗ, wˢ, ρq)
-    @inbounds falls = wˢ[i, j, k] != 0
-    falls || return false
-    k⁻ = max(k - 1, 1)
-    k⁺ = min(k, grid.Nz)
-    @inbounds holds_mass = (ρq[i, j, k⁻] != 0) | (ρq[i, j, k⁺] != 0)
-    holds_mass || return false
-    scheme = vertical_scheme(advection)
-    td = time_discretization(scheme)
-    Wⁱ  = implicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, scheme, td, SumOfArrays{2}(wᵗ, wˢ))
-    wᵗⁱ = implicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, scheme, td, wᵗ)
-    return (Wⁱ != 0) | (wᵗⁱ != 0)
-end
+@inline implicit_sedimentation_mass_fluxes(i, j, k, grid, advection::AIVA, wᵗ, wˢ, ρq, ρ) =
+    (implicit_sedimentation_mass_flux(i, j, k, grid, advection, SumOfArrays{2}(wᵗ, wˢ), ρq, ρ),
+     implicit_sedimentation_mass_flux(i, j, k, grid, advection, wᵗ, ρq, ρ))
 
 # The solve's flux through face k per unit face density, `Az [max(wⁱ, 0) qₖ₋₁ + min(wⁱ, 0) qₖ]`
 # with q = ρq / ρ: the row of cell k couples the cell below only when there is one (k > 1) and
@@ -376,26 +343,19 @@ thermal-energy reconstruction. Matching the implicit mass flux alone does not re
 finite-step error.
 """
 function implicit_sedimentation_step!(model, Δt, velocities, formulation = model.formulation,
-                                      ρ = total_density(model.dynamics),
-                                      layout = sedimentation_kernel_layout(model.timestepper))
+                                      ρ = total_density(model.dynamics))
     condensates = values(model.sedimentation)
     implicit_sedimentation(condensates) || return nothing
     grid = model.grid
     arch = grid.architecture
     φ = thermodynamic_density(model.formulation)
-    launch_implicit_sedimentation_step!(layout, arch, grid,
-            φ, grid, kernel_time_step(arch, grid, Δt), condensates, velocities.w, ρ,
-            formulation, model.dynamics, model.thermodynamic_constants, model.microphysics,
-            model.microphysical_fields, specific_prognostic_moisture(model),
-            content_temperature(formulation, model.temperature))
+    content_args = (formulation, model.dynamics, model.thermodynamic_constants, model.microphysics,
+                    model.microphysical_fields, specific_prognostic_moisture(model),
+                    content_temperature(formulation, model.temperature))
+    launch_sedimentation!(arch, grid, φ, grid, kernel_time_step(arch, grid, Δt), condensates, velocities.w,
+                          implicit_condensate_mass_fluxes, ρ, content_args)
     return nothing
 end
-
-launch_implicit_sedimentation_step!(::CellwiseSedimentation, arch, grid, args...) =
-    launch!(arch, grid, :xyz, _implicit_sedimentation_step!, args...)
-
-launch_implicit_sedimentation_step!(layout::ColumnwiseSedimentation, arch, grid, args...) =
-    launch_columns!(arch, grid, _implicit_sedimentation_column_step!, layout, args...)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -407,60 +367,15 @@ tendency kernel: fused, its per-constituent flux reconstructions and condensate 
 kernel's register use and cut its occupancy for every cell, whether or not anything sediments
 there. A no-op when no condensate sediments.
 """
-function add_sedimentation_tendency!(G, model, tracer_transport_velocity,
-                                     layout = sedimentation_kernel_layout(model.timestepper))
+function add_sedimentation_tendency!(G, model, tracer_transport_velocity)
     condensates = values(model.sedimentation)
     isempty(condensates) && return nothing
     grid = model.grid
-    launch_sedimentation_tendency!(layout, grid.architecture, grid,
-            G, grid, condensates, tracer_transport_velocity, model.formulation, model.dynamics,
-            model.thermodynamic_constants, model.microphysics, model.microphysical_fields,
-            specific_prognostic_moisture(model), model.temperature)
+    content_args = (model.formulation, model.dynamics, model.thermodynamic_constants, model.microphysics,
+                    model.microphysical_fields, specific_prognostic_moisture(model), model.temperature)
+    launch_sedimentation!(grid.architecture, grid, G, grid, one(grid), condensates, tracer_transport_velocity,
+                          explicit_condensate_mass_fluxes, total_density(model.dynamics), content_args)
     return nothing
-end
-
-launch_sedimentation_tendency!(::CellwiseSedimentation, arch, grid, args...) =
-    launch!(arch, grid, :xyz, _add_sedimentation_tendency!, args...)
-
-launch_sedimentation_tendency!(layout::ColumnwiseSedimentation, arch, grid, args...) =
-    launch_columns!(arch, grid, _add_sedimentation_column_tendency!, layout, args...)
-
-launch_columns!(arch, grid, kernel!, args...) = launch!(arch, grid, :xy, kernel!, args...)
-
-# A thread of the column kernels holds some 200 registers, so a streaming multiprocessor fits one
-# block of the 256 threads that `launch!` would give it and leaves a third of its registers
-# idle. Blocks of 128 threads, one warp of 32 neighbors in x per row, fit more threads on it.
-function launch_columns!(arch::GPU, grid, kernel!, args...)
-    Nx, Ny, _ = size(grid)
-    loop! = kernel!(device(arch), (min(Nx, 32), min(Ny, 4)), (Nx, Ny))
-    loop!(args...)
-    return nothing
-end
-
-@kernel function _add_sedimentation_column_tendency!(layout, G, grid, condensates, wᵗ, formulation, dynamics, constants,
-                                                     microphysics, microphysical_fields, specific_prognostic_moisture,
-                                                     temperature)
-    i, j = @index(Global, NTuple)
-    add_sedimentation_content_column!(G, nothing, layout, i, j, grid, condensates, wᵗ, explicit_condensate_face_mass_fluxes,
-                                      total_density(dynamics), formulation, dynamics, constants, microphysics,
-                                      microphysical_fields, specific_prognostic_moisture, temperature)
-end
-
-@kernel function _implicit_sedimentation_column_step!(layout, φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics,
-                                                      constants, microphysics, microphysical_fields,
-                                                      specific_prognostic_moisture, temperature)
-    i, j = @index(Global, NTuple)
-    add_sedimentation_content_column!(φ, Δt, layout, i, j, grid, condensates, wᵗ, implicit_condensate_face_mass_fluxes,
-                                      ρ, formulation, dynamics, constants, microphysics, microphysical_fields,
-                                      specific_prognostic_moisture, temperature)
-end
-
-@kernel function _add_sedimentation_tendency!(G, grid, condensates, wᵗ, formulation, dynamics, constants,
-                                              microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
-    i, j, k = @index(Global, NTuple)
-    @inbounds G[i, j, k] += sedimentation_tendency(i, j, k, grid, condensates, wᵗ, formulation, dynamics, constants,
-                                                   microphysics, microphysical_fields, specific_prognostic_moisture,
-                                                   temperature)
 end
 
 """
@@ -472,12 +387,3 @@ Return the temperature argument `implicit_sedimentation_step!` passes to
 which the tracers' solves have moved away from the one the temperature field was diagnosed from.
 """
 content_temperature(formulation, temperature_field) = temperature_field
-
-@kernel function _implicit_sedimentation_step!(φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
-                                               microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
-    i, j, k = @index(Global, NTuple)
-    tendency = sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, implicit_condensate_mass_fluxes,
-                                              ρ, formulation, dynamics, constants, microphysics, microphysical_fields,
-                                              specific_prognostic_moisture, temperature)
-    @inbounds φ[i, j, k] += Δt * tendency
-end

@@ -174,8 +174,7 @@ using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Oceananigans, Center, Face, CenterField, fields
-using Oceananigans.Advection: AbstractAdvectionScheme, FluxFormAdvection
-using Oceananigans.Architectures: GPU, device
+using Oceananigans.Architectures: ReactantState, child_architecture
 using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions, regularize_field_boundary_conditions, fill_halo_regions!
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Operators: Δzᶜᶜᶜ, ∂zᶜᶜᶜ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
@@ -223,6 +222,7 @@ include("approximate_radiation_updates.jl")
 include("dynamics_kernel_functions.jl")
 include("implicit_vertical_advection.jl")
 include("density_weighted_implicit_diffusion.jl")
+include("column_sedimentation.jl")
 include("multi_region_atmosphere_model.jl")
 include("cell_advection_timescale.jl")
 include("negative_moisture_correction.jl")

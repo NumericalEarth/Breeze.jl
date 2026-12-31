@@ -1437,8 +1437,7 @@ end
 # responses, not exact finite-step thermal reconstructions.
 #
 # The mass fluxes are the ones the tracer tendency actually applies to the cell
-# (`sedimentation_mass_fluxes`, formed per cell because bounds-preserving WENO limits its
-# reconstructions per cell, and at the velocity that tendency transports the tracer with),
+# (`sedimentation_mass_fluxes`, at the velocity that tendency transports the tracer with),
 # weighted like it by the total density; the enthalpy each brings is that of the cell it drains
 # (`condensate_content_fluxes`), the cell above the face when the condensate falls, the cell
 # below when an updraft outruns its fall speed; and the cell's continuity-to-total density ratio
@@ -1538,8 +1537,14 @@ core) turns it into the change of the continuity-density-weighted prognostic.
     c⁰ = condensate_content(i, j, k, args...)
     c⁻ = ifelse(k == 1, c⁰, condensate_content(i, j, k - 1, args...))
     c⁺ = ifelse(k == grid.Nz, c⁰, condensate_content(i, j, k + 1, args...))
-    ρᵈ = continuity_density(dynamics)
-    Φ⁻, Φ⁺ = condensate_content_fluxes(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
+    F⁻ = map(condensate -> mass_fluxes(i, j, k,     grid, condensate, wᵗ, ρ), condensates)
+    F⁺ = map(condensate -> mass_fluxes(i, j, k + 1, grid, condensate, wᵗ, ρ), condensates)
+    return content_tendency(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, ρ, continuity_density(dynamics), c⁻, c⁰, c⁺)
+end
+
+# The tendency from the condensates' mass fluxes through the two faces of the cell and the contents of three cells
+@inline function content_tendency(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, ρ, ρᵈ, c⁻, c⁰, c⁺)
+    Φ⁻, Φ⁺ = condensate_content_fluxes(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, c⁻, c⁰, c⁺)
     ρᶠ⁻ = densityᶜᶜᶠ(i, j, k,     grid, ρ)
     ρᶠ⁺ = densityᶜᶜᶠ(i, j, k + 1, grid, ρ)
     # anelastic: 1; compressible: qᵈ, provided ρᵈ and ρ are from the same time
@@ -1550,9 +1555,8 @@ end
 # Σᵢ [cᵢ(Wᵢ) Fᵢ(Wᵢ) − cᵢ(wᵗ) Fᵢ(wᵗ)] through the lower and upper faces of cell (i, j, k): the
 # sedimentation part of the advective flux of condensate content the cell receives through each
 # face, per unit density and integrated over the face area, summed over the condensates.
-# `mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)` returns the condensate's `((F⁻(W), F⁻(wᵗ)),
-# (F⁺(W), F⁺(wᵗ)))`. `c⁻`, `c⁰` and `c⁺` are the `(; χ, h, ∂φ∂h)` of the cells below, at and
-# above k.
+# `F⁻` and `F⁺` hold each condensate's mass fluxes `(F(W), F(wᵗ))` through the two faces. `c⁻`, `c⁰`
+# and `c⁺` are the `(; χ, h, ∂φ∂h)` of the cells below, at and above k.
 #
 # An upwind flux at Wᵢ does not decompose into scheme(wᵗ) + first-order(wᵢ), so the difference
 # of the two fluxes is the only form consistent with the mass the tracer tendency moves. Taking
@@ -1563,20 +1567,19 @@ end
 # below). Constituents are binned by their liquid fraction, so P3's liquid on ice contributes
 # its ice-speed flux to the liquid content, and a fraction in between blends the two
 # (`liquid_fraction_content`).
-@inline condensate_content_fluxes(i, j, k, grid, ::Tuple{}, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺) = (zero(grid), zero(grid))
+@inline condensate_content_fluxes(i, j, k, grid, ::Tuple{}, wᵗ, F⁻, F⁺, c⁻, c⁰, c⁺) = (zero(grid), zero(grid))
 
-@inline function condensate_content_fluxes(i, j, k, grid, condensates::Tuple, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
+@inline function condensate_content_fluxes(i, j, k, grid, condensates::Tuple, wᵗ, F⁻, F⁺, c⁻, c⁰, c⁺)
     condensate = first(condensates)
     w = condensate.velocity
     f = condensate.liquid_fraction
-    F⁻, F⁺ = mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
     χ = liquid_fraction_content(f, c⁰.χ)
     h⁻ = liquid_fraction_content(f, c⁻.h)
     h⁰ = liquid_fraction_content(f, c⁰.h)
     h⁺ = liquid_fraction_content(f, c⁺.h)
-    Φ⁻ = condensate_content_flux(i, j, k,     wᵗ, w, F⁻, χ, c⁰.∂φ∂h, h⁰, h⁻, h⁰)
-    Φ⁺ = condensate_content_flux(i, j, k + 1, wᵗ, w, F⁺, χ, c⁰.∂φ∂h, h⁰, h⁰, h⁺)
-    rest⁻, rest⁺ = condensate_content_fluxes(i, j, k, grid, Base.tail(condensates), wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
+    Φ⁻ = condensate_content_flux(i, j, k,     wᵗ, w, first(F⁻), χ, c⁰.∂φ∂h, h⁰, h⁻, h⁰)
+    Φ⁺ = condensate_content_flux(i, j, k + 1, wᵗ, w, first(F⁺), χ, c⁰.∂φ∂h, h⁰, h⁰, h⁺)
+    rest⁻, rest⁺ = condensate_content_fluxes(i, j, k, grid, Base.tail(condensates), wᵗ, Base.tail(F⁻), Base.tail(F⁺), c⁻, c⁰, c⁺)
     return Φ⁻ + rest⁻, Φ⁺ + rest⁺
 end
 
@@ -1606,17 +1609,13 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return the vertical advective mass fluxes of humidity `q` through the lower and upper faces of
-cell `(i, j, k)`, as `((F⁻(wᵗ + wˢ), F⁻(wᵗ)), (F⁺(wᵗ + wˢ), F⁺(wᵗ)))`: at each face, the flux at
-the combined velocity and at the resolved transport velocity `wᵗ` alone, both with the tracer's
-own `advection` scheme, integrated over the face area and per unit density [m³ s⁻¹]. Their
-difference is the sedimentation part of the mass flux the tracer tendency applies to the cell;
-[`sedimentation_tendency`](@ref) weights each with the content it delivers to the cell. The
-fluxes belong to the cell rather than to a face because bounds-preserving WENO limits its
-reconstructions cell by cell, so the flux through a face differs between the two cells that
-share it. Under adaptive implicit vertical advection these are the CFL-scaled explicit fluxes
-only; the first-order remainder the implicit solve applies is
-[`implicit_sedimentation_mass_fluxes`](@ref).
+Return the vertical advective mass fluxes of humidity `q` through face `k`, as `(F(wᵗ + wˢ), F(wᵗ))`:
+the flux at the combined velocity and at the resolved transport velocity `wᵗ` alone, both with the
+tracer's own `advection` scheme, integrated over the face area and per unit density [m³ s⁻¹]. Their
+difference is the sedimentation part of the mass flux the tracer tendency applies through the face;
+[`sedimentation_tendency`](@ref) weights each with the content it delivers to the cell. Under
+adaptive implicit vertical advection these are the CFL-scaled explicit fluxes only; the first-order
+remainder the implicit solve applies is [`implicit_sedimentation_mass_fluxes`](@ref).
 
 Implemented in `Breeze.Advection`, which owns the flux operators.
 """
@@ -1632,343 +1631,15 @@ a scheme without an adaptive-implicit vertical discretization; the adaptive-impl
 mirrors the solve's coefficients (see `density_weighted_implicit_diffusion.jl`).
 """
 @inline implicit_sedimentation_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, ρq, ρ) =
-    ((zero(grid), zero(grid)), (zero(grid), zero(grid)))
+    (zero(grid), zero(grid))
 
-# A condensate's mass fluxes through the faces of cell (i, j, k): the part the tracer tendency
+# A condensate's mass fluxes through face k: the part the tracer tendency
 # applies, and the first-order remainder the adaptive implicit solve applied at the solved state.
 @inline explicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ) =
     sedimentation_mass_fluxes(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity, condensate.specific_humidity)
 
 @inline implicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ) =
     implicit_sedimentation_mass_fluxes(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity, condensate.density, ρ)
-
-#####
-##### Sedimentation of condensate content, a column at a time
-#####
-#
-# `sedimentation_content_tendency` serves one cell: it evaluates the content of three cells and
-# the mass fluxes of two faces, so a kernel over cells evaluates every content three times and
-# every face flux twice. The mass flux through a face is the same for the two cells that share
-# it (`sedimentation_face_mass_fluxes`), and so is a cell's content for the three cells that read
-# it, so a loop up a column carries the lower face's fluxes and the contents of the two cells
-# below the next one and forms each once. The arithmetic of every cell is that of
-# `sedimentation_content_tendency`, operation for operation, so the two agree bit for bit.
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return the pair `(F(wᵗ + wˢ), F(wᵗ))` of [`sedimentation_mass_fluxes`](@ref) through face `k`
-alone: the flux through a face is the same for the two cells that share it.
-
-Implemented in `Breeze.Advection`, which owns the flux operators.
-"""
-function sedimentation_face_mass_fluxes end
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return the pair `(F(wᵗ + wˢ), F(wᵗ))` of [`implicit_sedimentation_mass_fluxes`](@ref) through
-face `k` alone.
-"""
-@inline implicit_sedimentation_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, ρq, ρ) = (zero(grid), zero(grid))
-
-@inline explicit_condensate_face_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ) =
-    sedimentation_face_mass_fluxes(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity, condensate.specific_humidity)
-
-@inline implicit_condensate_face_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ) =
-    implicit_sedimentation_face_mass_fluxes(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity, condensate.density, ρ)
-
-"""
-$(TYPEDEF)
-
-Evaluate the sedimentation of condensate content in a kernel over cells, each cell forming the
-content of its two neighbors and the mass fluxes of its two faces for itself
-(`sedimentation_content_tendency`).
-"""
-struct CellwiseSedimentation end
-
-"""
-$(TYPEDEF)
-
-Evaluate the sedimentation of condensate content in a kernel over columns that forms every
-content and every face flux once ([`add_sedimentation_content_column!`](@ref)).
-`ColumnwiseSedimentation(skip_inactive = true)` evaluates no content where no condensate moves
-mass through either face of a cell, where the tendency is identically zero.
-"""
-struct ColumnwiseSedimentation{S} end
-
-ColumnwiseSedimentation(; skip_inactive = true) = ColumnwiseSedimentation{skip_inactive}()
-
-# The `(F(W), F(wᵗ))` of every condensate through face k, as a tuple over the condensates
-@inline face_mass_fluxes(layout, i, j, k, grid, ::Tuple{}, wᵗ, mass_fluxes, ρ) = ()
-
-@inline face_mass_fluxes(layout, i, j, k, grid, condensates::Tuple, wᵗ, mass_fluxes, ρ) =
-    (condensate_face_mass_fluxes(layout, i, j, k, grid, first(condensates), wᵗ, mass_fluxes, ρ),
-     face_mass_fluxes(layout, i, j, k, grid, Base.tail(condensates), wᵗ, mass_fluxes, ρ)...)
-
-@inline condensate_face_mass_fluxes(layout, i, j, k, grid, condensate, wᵗ, mass_fluxes, ρ) =
-    mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
-
-# Skipping the fluxes that cannot move content. A condensate with no fall speed at a face is
-# transported through it at `wᵗ + 0`, which is `wᵗ` to the bit: its two mass fluxes are the same
-# number, they deliver the same content, and the difference of the two content fluxes is zero.
-# And a flux formed from a stencil that holds no mass is zero. Either way the condensate adds
-# nothing to the content flux through the face, so its mass fluxes are not formed there
-# (`moves_content`); what is skipped is identically zero for finite fields.
-@inline function condensate_face_mass_fluxes(::ColumnwiseSedimentation{true}, i, j, k, grid, condensate, wᵗ, mass_fluxes, ρ)
-    if moves_content(mass_fluxes, i, j, k, grid, condensate, wᵗ, ρ)
-        return mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
-    else
-        return (zero(grid), zero(grid))
-    end
-end
-
-# Whether `mass_fluxes` can give a condensate a pair of fluxes through face k that differ from
-# each other. The loop carries a condensate whose explicit fluxes are reconstructed as a
-# `WindowedCondensate`, which has a method of its own below; one without an advection scheme has none.
-@inline moves_content(::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, condensate, wᵗ, ρ) = false
-
-# `condensate_content_fluxes` from mass fluxes formed beforehand, summed in the same order
-@inline carried_content_fluxes(i, j, k, grid, ::Tuple{}, wᵗ, ::Tuple{}, ::Tuple{}, c⁻, c⁰, c⁺) = (zero(grid), zero(grid))
-
-@inline function carried_content_fluxes(i, j, k, grid, condensates::Tuple, wᵗ, F⁻::Tuple, F⁺::Tuple, c⁻, c⁰, c⁺)
-    condensate = first(condensates)
-    w = condensate.velocity
-    f = condensate.liquid_fraction
-    χ = liquid_fraction_content(f, c⁰.χ)
-    h⁻ = liquid_fraction_content(f, c⁻.h)
-    h⁰ = liquid_fraction_content(f, c⁰.h)
-    h⁺ = liquid_fraction_content(f, c⁺.h)
-    Φ⁻ = condensate_content_flux(i, j, k,     wᵗ, w, first(F⁻), χ, c⁰.∂φ∂h, h⁰, h⁻, h⁰)
-    Φ⁺ = condensate_content_flux(i, j, k + 1, wᵗ, w, first(F⁺), χ, c⁰.∂φ∂h, h⁰, h⁰, h⁺)
-    rest⁻, rest⁺ = carried_content_fluxes(i, j, k, grid, Base.tail(condensates), wᵗ,
-                                          Base.tail(F⁻), Base.tail(F⁺), c⁻, c⁰, c⁺)
-    return Φ⁻ + rest⁻, Φ⁺ + rest⁺
-end
-
-# The explicit fluxes of a face reconstruct the humidity from a stencil of cells, and the stencils
-# of successive faces overlap in all but one cell. A kernel over columns that indexes the field
-# loads every cell of the stencil at every face; in a memory-bound kernel that is most of its
-# cost. The loop therefore carries each condensate's stencil in a `ColumnWindow`, which the
-# flux functions index like the field, and loads one new level per face. The values are the
-# field's, so the fluxes are unchanged.
-struct ColumnWindow{V}
-    values :: V  # a tuple
-    below :: Int # `values[n]` is the value at level `below + n`
-end
-
-Base.@propagate_inbounds Base.getindex(window::ColumnWindow, i, j, k) = window.values[k - window.below]
-
-# The window of `field` that holds levels `first_level` to `first_level + N - 1`, and the one a
-# level higher
-@inline ColumnWindow(field, i, j, first_level, ::Val{N}) where N =
-    ColumnWindow(ntuple(n -> @inbounds(field[i, j, first_level - 1 + n]), Val(N)), first_level - 1)
-
-@inline function raised(window::ColumnWindow{<:NTuple{N, Any}}, field, i, j) where N
-    below = window.below + 1
-    @inbounds top = field[i, j, below + N]
-    return ColumnWindow((Base.tail(window.values)..., top), below)
-end
-
-# A `SedimentingCondensate` in a column loop: the humidity and the reconstruction limiter (or
-# `nothing`) as windows around a face.
-struct WindowedCondensate{W, Q, L, D, P, A}
-    velocity :: W
-    specific_humidity :: Q
-    limiter :: L
-    density :: D
-    liquid_fraction :: P
-    advection :: A
-end
-
-# Twice the stencil buffer of the scheme: the cells `k - B` to `k + B - 1` a flux through face k reads
-@inline stencil_width(::AbstractAdvectionScheme{B}) where B = Val(2B)
-@inline stencil_width(advection::FluxFormAdvection) = stencil_width(advection.z)
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return the field that limits the reconstructions of `advection` cell by cell, or `nothing`.
-Implemented in `Breeze.Advection` for bounds-preserving WENO.
-"""
-@inline reconstruction_limiter(advection) = nothing
-
-# What a column loop carries for each condensate at face k, and its update on moving to the next
-# face: the condensates themselves unless `mass_fluxes` reconstructs from a stencil.
-@inline column_condensates(mass_fluxes, i, j, k, grid, condensates) = condensates
-@inline raised_condensates(mass_fluxes, i, j, k, grid, carried, condensates) = condensates
-
-@inline column_condensates(::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, ::Tuple{}) = ()
-@inline column_condensates(f::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, condensates::Tuple) =
-    (windowed_condensate(i, j, k, first(condensates), first(condensates).advection),
-     column_condensates(f, i, j, k, grid, Base.tail(condensates))...)
-
-@inline raised_condensates(::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, ::Tuple{}, ::Tuple{}) = ()
-@inline raised_condensates(f::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, carried::Tuple, condensates::Tuple) =
-    (raised_condensate(i, j, first(carried), first(condensates)),
-     raised_condensates(f, i, j, k, grid, Base.tail(carried), Base.tail(condensates))...)
-
-@inline windowed_condensate(i, j, k, condensate, ::Nothing) = condensate
-@inline raised_condensate(i, j, carried::SedimentingCondensate, condensate) = condensate
-
-@inline function windowed_condensate(i, j, k, c, advection)
-    width = stencil_width(advection)
-    q = ColumnWindow(c.specific_humidity, i, j, k - half(width), width)
-    θ = limiter_window(reconstruction_limiter(advection), i, j, k)
-    return WindowedCondensate(c.velocity, q, θ, c.density, c.liquid_fraction, advection)
-end
-
-@inline half(::Val{N}) where N = N ÷ 2
-@inline limiter_window(::Nothing, i, j, k) = nothing
-@inline limiter_window(θ, i, j, k) = ColumnWindow(θ, i, j, k - 1, Val(2))
-
-@inline function raised_condensate(i, j, carried::WindowedCondensate, c)
-    q = raised(carried.specific_humidity, c.specific_humidity, i, j)
-    θ = raised_limiter(carried.limiter, reconstruction_limiter(c.advection), i, j)
-    return WindowedCondensate(c.velocity, q, θ, c.density, c.liquid_fraction, c.advection)
-end
-
-@inline raised_limiter(::Nothing, ::Nothing, i, j) = nothing
-@inline raised_limiter(window, θ, i, j) = raised(window, θ, i, j)
-
-@inline explicit_condensate_face_mass_fluxes(i, j, k, grid, condensate::WindowedCondensate, wᵗ, ρ) =
-    limited_face_mass_fluxes(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity,
-                             condensate.specific_humidity, condensate.limiter)
-
-# A scheme with a limiter takes it as a last argument
-@inline limited_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q, ::Nothing) =
-    sedimentation_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q)
-@inline limited_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q, θ) =
-    sedimentation_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q, θ)
-
-@inline function moves_content(::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, condensate::WindowedCondensate, wᵗ, ρ)
-    @inbounds falls = condensate.velocity[i, j, k] != 0
-    return falls & any_nonzero(condensate.specific_humidity.values)
-end
-
-@inline any_nonzero(::Tuple{}) = false
-@inline any_nonzero(values::Tuple) = (first(values) != 0) | any_nonzero(Base.tail(values))
-
-# Whether any condensate moves mass through a face
-@inline any_mass_flux(::Tuple{}) = false
-@inline any_mass_flux(F::Tuple) = (first(F)[1] != 0) | (first(F)[2] != 0) | any_mass_flux(Base.tail(F))
-
-# The tendency of cell k from the fluxes of its two faces and the contents of the three cells, as
-# `sedimentation_content_tendency` forms it
-@inline function carried_content_tendency(i, j, k, grid, condensates, wᵗ, ρ, ρᵈ, F⁻, F⁺, ρᶠ⁻, ρᶠ⁺, c⁻, c⁰, c⁺)
-    Φ⁻, Φ⁺ = carried_content_fluxes(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, c⁻, c⁰, c⁺)
-    @inbounds density_ratio = ρᵈ[i, j, k] / densityᶜᶜᶜ(i, j, k, grid, ρ)
-    return -(density_ratio * V⁻¹ᶜᶜᶜ(i, j, k, grid) * (ρᶠ⁺ * Φ⁺ - ρᶠ⁻ * Φ⁻))
-end
-
-# G += tendency for the explicit part (`Δt = nothing`), φ += Δt tendency for the implicit one
-@inline content_increment(::Nothing, tendency) = tendency
-@inline content_increment(Δt, tendency) = Δt * tendency
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return how the kernels of [`add_sedimentation_tendency!`](@ref) and
-[`implicit_sedimentation_step!`](@ref) traverse the grid with `timestepper`:
-[`CellwiseSedimentation`](@ref) unless the time stepper has a layout of its own.
-"""
-sedimentation_kernel_layout(timestepper) = CellwiseSedimentation()
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Add to `φ` the sedimentation tendency of the thermodynamic variable in every cell of column
-`(i, j)`, times `Δt` (or the tendency itself for `Δt = nothing`): what
-`sedimentation_content_tendency` returns cell by cell, with `face_mass_fluxes(i, j, k,
-grid, condensate, wᵗ, ρ)` returning a condensate's `(F(W), F(wᵗ))` through face `k`
-(`explicit_condensate_face_mass_fluxes` or `implicit_condensate_face_mass_fluxes`). The loop
-runs upward and carries the fluxes of the lower face and the contents of the cells below and at
-`k`, so each is formed once.
-"""
-@inline function add_sedimentation_content_column!(φ, Δt, layout::ColumnwiseSedimentation{false}, i, j, grid, condensates, wᵗ,
-                                                   mass_fluxes, ρ, formulation, dynamics, constants, microphysics,
-                                                   microphysical_fields, specific_prognostic_moisture, temperature)
-    Nz = grid.Nz
-    args = (grid, formulation, dynamics, constants, microphysics, microphysical_fields,
-            specific_prognostic_moisture, temperature)
-    ρᵈ = continuity_density(dynamics)
-
-    # At k = 1 and k = Nz the cell's own content replaces the halo, as in the cellwise tendency.
-    c⁰ = condensate_content(i, j, 1, args...)
-    c⁻ = c⁰
-    falling = column_condensates(mass_fluxes, i, j, 1, grid, condensates)
-    F⁻ = face_mass_fluxes(layout, i, j, 1, grid, falling, wᵗ, mass_fluxes, ρ)
-    ρᶠ⁻ = densityᶜᶜᶠ(i, j, 1, grid, ρ)
-
-    for k in 1:Nz
-        c⁺ = k == Nz ? c⁰ : condensate_content(i, j, k + 1, args...)
-        falling = raised_condensates(mass_fluxes, i, j, k + 1, grid, falling, condensates)
-        F⁺ = face_mass_fluxes(layout, i, j, k + 1, grid, falling, wᵗ, mass_fluxes, ρ)
-        ρᶠ⁺ = densityᶜᶜᶠ(i, j, k + 1, grid, ρ)
-
-        tendency = carried_content_tendency(i, j, k, grid, condensates, wᵗ, ρ, ρᵈ, F⁻, F⁺, ρᶠ⁻, ρᶠ⁺, c⁻, c⁰, c⁺)
-        @inbounds φ[i, j, k] += content_increment(Δt, tendency)
-
-        c⁻, c⁰ = c⁰, c⁺
-        F⁻, ρᶠ⁻ = F⁺, ρᶠ⁺
-    end
-
-    return nothing
-end
-
-# Skipping the cells through whose faces no condensate moves mass: every content flux there is a
-# product with a vanishing mass flux, so the tendency is zero and φ keeps its value. A content
-# is then formed when the first cell that reads it needs it, and `known⁻` and `known⁰` record
-# whether the carried contents of the cells below and at k have been.
-@inline function add_sedimentation_content_column!(φ, Δt, layout::ColumnwiseSedimentation{true}, i, j, grid, condensates, wᵗ,
-                                                   mass_fluxes, ρ, formulation, dynamics, constants, microphysics,
-                                                   microphysical_fields, specific_prognostic_moisture, temperature)
-    Nz = grid.Nz
-    args = (grid, formulation, dynamics, constants, microphysics, microphysical_fields,
-            specific_prognostic_moisture, temperature)
-    ρᵈ = continuity_density(dynamics)
-
-    c⁰ = condensate_content(i, j, 1, args...)
-    c⁻ = c⁰
-    known⁻ = false
-    known⁰ = true
-    falling = column_condensates(mass_fluxes, i, j, 1, grid, condensates)
-    F⁻ = face_mass_fluxes(layout, i, j, 1, grid, falling, wᵗ, mass_fluxes, ρ)
-    ρᶠ⁻ = densityᶜᶜᶠ(i, j, 1, grid, ρ)
-    active⁻ = any_mass_flux(F⁻)
-
-    for k in 1:Nz
-        falling = raised_condensates(mass_fluxes, i, j, k + 1, grid, falling, condensates)
-        F⁺ = face_mass_fluxes(layout, i, j, k + 1, grid, falling, wᵗ, mass_fluxes, ρ)
-        ρᶠ⁺ = densityᶜᶜᶠ(i, j, k + 1, grid, ρ)
-        active⁺ = any_mass_flux(F⁺)
-
-        if active⁻ | active⁺
-            if !known⁰
-                c⁰ = condensate_content(i, j, k, args...)
-            end
-            if k == 1
-                c⁻ = c⁰
-            elseif !known⁻
-                c⁻ = condensate_content(i, j, k - 1, args...)
-            end
-            c⁺ = k == Nz ? c⁰ : condensate_content(i, j, k + 1, args...)
-
-            tendency = carried_content_tendency(i, j, k, grid, condensates, wᵗ, ρ, ρᵈ, F⁻, F⁺, ρᶠ⁻, ρᶠ⁺, c⁻, c⁰, c⁺)
-            @inbounds φ[i, j, k] += content_increment(Δt, tendency)
-
-            c⁻, c⁰ = c⁰, c⁺
-            known⁻, known⁰ = true, k < Nz
-        else
-            c⁻ = c⁰
-            known⁻, known⁰ = known⁰, false
-        end
-
-        F⁻, ρᶠ⁻, active⁻ = F⁺, ρᶠ⁺, active⁺
-    end
-
-    return nothing
-end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -2160,29 +1831,17 @@ function precipitation_flux(model; condensates = keys(model.sedimentation))
                                                          transport_velocities(model).w)
 end
 
-# The flux through face k is formed from the fluxes of the cell below it, except at the top
-# face (k = Nz + 1), which is the upper face of cell Nz; this keeps every evaluation inside the
-# cells whose face reconstructions the tracer tendency uses.
-@inline function precipitation_flux_kernel(i, j, k, grid, condensates, ρ, wᵗ)
-    Nz = size(grid, 3)
-    kᶜ = min(k, Nz)
-    top = k > Nz
-    F = sedimentation_face_flux(i, j, kᶜ, top, grid, condensates, wᵗ, ρ)
-    ρᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρ)
-    return -ρᶠ * F / Azᶜᶜᶠ(i, j, k, grid)
-end
+@inline precipitation_flux_kernel(i, j, k, grid, condensates, ρ, wᵗ) =
+    -ℑzᵃᵃᶠ(i, j, k, grid, ρ) * sedimentation_face_flux(i, j, k, grid, condensates, wᵗ, ρ) / Azᶜᶜᶠ(i, j, k, grid)
 
-@inline sedimentation_face_flux(i, j, k, top, grid, ::Tuple{}, wᵗ, ρ) = zero(grid)
+@inline sedimentation_face_flux(i, j, k, grid, ::Tuple{}, wᵗ, ρ) = zero(grid)
 
-@inline function sedimentation_face_flux(i, j, k, top, grid, condensates, wᵗ, ρ)
+@inline function sedimentation_face_flux(i, j, k, grid, condensates, wᵗ, ρ)
     condensate = first(condensates)
-    Fᵉ⁻, Fᵉ⁺ = explicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
-    Fⁱ⁻, Fⁱ⁺ = implicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
     # Each pair is (flux at wᵗ + wˢ, flux at wᵗ); their difference is the sedimentation part.
-    F⁻ = (Fᵉ⁻[1] - Fᵉ⁻[2]) + (Fⁱ⁻[1] - Fⁱ⁻[2])
-    F⁺ = (Fᵉ⁺[1] - Fᵉ⁺[2]) + (Fⁱ⁺[1] - Fⁱ⁺[2])
-    F = ifelse(top, F⁺, F⁻)
-    return F + sedimentation_face_flux(i, j, k, top, grid, Base.tail(condensates), wᵗ, ρ)
+    Fᵉ = explicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
+    Fⁱ = implicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
+    return (Fᵉ[1] - Fᵉ[2]) + (Fⁱ[1] - Fⁱ[2]) + sedimentation_face_flux(i, j, k, grid, Base.tail(condensates), wᵗ, ρ)
 end
 
 #####

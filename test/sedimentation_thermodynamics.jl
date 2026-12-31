@@ -2,6 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze, Oceananigans, Test
 using Oceananigans.TimeSteppers: update_state!
+using Oceananigans.Utils: launch!
 
 const AM = Breeze.AtmosphereModels
 const TH = Breeze.Thermodynamics
@@ -125,99 +126,35 @@ end
     end
 end
 
-#####
-##### Columnwise kernels
-#####
-
-# A column with rain aloft in some columns and none in others, a resolved updraft that outruns the
-# fall in places and a downdraft elsewhere, so that every upwind branch of the content fluxes is
-# taken and the columnwise kernel has cells to skip.
-function sedimentation_layout_model(FT, advection, formulation; compressible)
+# The kernel over columns skips the cells through whose faces nothing falls, and carries contents and fluxes
+# from cell to cell. Rain in part of the domain, with an updraft that outruns its fall in places, takes every branch.
+@testset "Sedimentation over columns and cells agrees [$FT, $formulation]" for FT in test_float_types(),
+                                                                               formulation in (:LiquidIcePotentialTemperature, :StaticEnergy)
     Oceananigans.defaults.FloatType = FT
-    grid = RectilinearGrid(default_arch, FT; size=(8, 10), halo=(5, 5), x=(0, 800), z=(0, 200),
-                           topology=(Periodic, Flat, Bounded))
+    grid = RectilinearGrid(default_arch, FT; size=(8, 10), halo=(5, 5), x=(0, 800), z=(0, 200), topology=(Periodic, Flat, Bounded))
     constants = ThermodynamicConstants(FT)
-    reference = ReferenceState(grid, constants; base_pressure=1e5, potential_temperature=290)
-    dynamics = compressible ? CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature=290) :
-                              AnelasticDynamics(reference)
+    dynamics = AnelasticDynamics(ReferenceState(grid, constants; base_pressure=1e5, potential_temperature=290))
+    advection = WENO(FT; order=5, bounds=(0, 1), time_discretization=AdaptiveVerticallyImplicitDiscretization(FT; cfl=0.5))
     model = AtmosphereModel(grid; dynamics, formulation, thermodynamic_constants=constants,
-                            microphysics=SedimentationOnly(Val(:liquid), FT(5), false),
-                            scalar_advection=(; ρqʳ=advection))
-    rain(x, z) = ifelse((x > 200) & (40 < z < 160), FT(1e-3) * (1 + sinpi(z / 100)^2) * (1 + x / 800), zero(FT))
-    updraft(x, z) = ifelse(x > 500, FT(8), ifelse(x > 300, FT(-2), zero(FT))) * sinpi(z / 200)
-    θ(x, z) = 290 + z / 100
-    if compressible
-        set!(model; ρ=model.dynamics.reference_state.density, θ, qᵛ=FT(0.005), qʳ=rain, w=updraft)
-    else
-        set!(model; θ, qᵛ=FT(0.005), qʳ=rain, w=updraft)
-    end
-    update_state!(model)
-    # Over this step the fall alone crosses 2.5 cells, so adaptive implicit advection engages and
-    # splits the sedimentation between the tendency and the solve. `update_state!` resets the step.
+                            microphysics=SedimentationOnly(Val(:liquid), FT(5), false), scalar_advection=(; ρqʳ=advection))
+    rain(x, z) = (x > 200) & (40 < z < 160) ? 1e-3 * (1 + sinpi(z / 100)^2) : 0
+    updraft(x, z) = (x > 500 ? 8 : x > 300 ? -2 : 0) * sinpi(z / 200)
+    set!(model; θ=(x, z) -> 290 + z / 100, qᵛ=0.005, qʳ=rain, w=updraft)
+
+    # The fall alone crosses 2.5 cells in this step, so the tendency and the implicit solve share it
     Δt = FT(10)
-    td = Oceananigans.TimeSteppers.time_discretization(model.advection.ρqʳ)
-    hasproperty(td, :Δt) && (td.Δt[] = Δt)
-    AM.compute_tendencies!(model)
-    return model, Δt
-end
+    Oceananigans.TimeSteppers.time_discretization(model.advection.ρqʳ).Δt[] = Δt
+    content_args = (model.formulation, model.dynamics, constants, model.microphysics, model.microphysical_fields,
+                    AM.specific_prognostic_moisture(model), model.temperature)
 
-@testset "Columnwise sedimentation kernels reproduce the cellwise kernels [$FT]" for FT in test_float_types()
-    adaptive = AdaptiveVerticallyImplicitDiscretization(FT; cfl=0.5)
-    upwind = UpwindBiased(FT; order=1)
-    limited = WENO(FT; order=5, bounds=(0, 1), time_discretization=adaptive)
-    layouts = (AM.ColumnwiseSedimentation(skip_inactive=false), AM.ColumnwiseSedimentation(skip_inactive=true))
-    grid = RectilinearGrid(default_arch, FT; size=(8, 8, 8), halo=(5, 5, 5), extent=(1, 1, 1))
-    stepper(; kw...) = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization()),
-                                       timestepper = :MultirateInfinitesimalStep, kw...).timestepper
-    @test AM.sedimentation_kernel_layout(stepper()) isa AM.ColumnwiseSedimentation
-    for layout in (AM.CellwiseSedimentation(), first(layouts))
-        @test AM.sedimentation_kernel_layout(stepper(timestepper_kwargs = (; sedimentation_layout = layout))) === layout
-    end
-
-    cases = ((upwind, :LiquidIcePotentialTemperature, false), (upwind, :StaticEnergy, false),
-             (upwind, :LiquidIcePotentialTemperature, true), (limited, :LiquidIcePotentialTemperature, false),
-             (limited, :StaticEnergy, false), (limited, :LiquidIcePotentialTemperature, true))
-
-    for (advection, formulation, compressible) in cases
-        model, Δt = sedimentation_layout_model(FT, advection, formulation; compressible)
-        G = model.timestepper.Gⁿ[AM.thermodynamic_density_name(model.formulation)]
-        φ = AM.thermodynamic_density(model.formulation)
-        wᵗ = AM.transport_velocities(model).w
-
-        # The field after a kernel has been applied with `layout`, and before; the field is restored.
-        function applied(kernel!, field, layout)
-            before = copy(parent(field))
-            unchanged = Array(interior(field))
-            kernel!(layout)
-            after = Array(interior(field))
-            copyto!(parent(field), before)
-            return after, unchanged
-        end
-
-        explicit!(layout) = AM.add_sedimentation_tendency!(G, model, wᵗ, layout)
-        implicit!(layout) = AM.implicit_sedimentation_step!(model, Δt, model.velocities, model.formulation,
-                                                            AM.total_density(model.dynamics), layout)
-
-        kernels = advection === limited ? (explicit!, implicit!) : (explicit!,)
-        for kernel! in kernels
-            field = kernel! === explicit! ? G : φ
-            cellwise, before = applied(kernel!, field, AM.CellwiseSedimentation())
-            @test any(cellwise .!= before) # the kernel is not vacuous
-            @test any(cellwise .== before) # and there are cells without sedimentation to skip
-
-            for layout in layouts
-                columnwise, _ = applied(kernel!, field, layout)
-                if advection === upwind && default_arch isa CPU
-                    # No reconstruction arithmetic, so nothing for the compiler to contract
-                    # differently in the two kernels: the results agree bit for bit.
-                    @test columnwise == cellwise
-                else
-                    # The reconstructions contract multiply-adds (`@muladd`), which the compiler
-                    # fuses or not depending on the surrounding code (and always may on a GPU), so
-                    # the kernels agree to the rounding of the fluxes.
-                    @test isapprox(columnwise, cellwise; rtol=0, atol=1000 * eps(FT) * maximum(abs, cellwise))
-                end
-            end
-        end
+    for mass_fluxes in (AM.explicit_condensate_mass_fluxes, AM.implicit_condensate_mass_fluxes)
+        columns, cells = CenterField(grid), CenterField(grid)
+        args = (grid, Δt, values(model.sedimentation), AM.transport_velocities(model).w, mass_fluxes,
+                AM.total_density(model.dynamics), content_args)
+        launch!(default_arch, grid, :xy, AM._sediment_columns!, columns, args...)
+        launch!(default_arch, grid, :xyz, AM._sediment_cells!, cells, args...)
+        a, b = Array(interior(columns)), Array(interior(cells))
+        @test any(b .!= 0) && any(b .== 0)
+        @test maximum(abs, a .- b) ≤ 1000 * eps(FT) * maximum(abs, b)
     end
 end

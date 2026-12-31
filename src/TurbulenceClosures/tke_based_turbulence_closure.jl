@@ -499,20 +499,10 @@ function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, trace
     return TKEClosureFields(Kᵘ, Kᶜ, Kᵉ, N², ℓ, ℓˢ, Lᵉ, tracer_diffusivities, implicit_linear_coefficients)
 end
 
-# With vertically implicit diffusion, Oceananigans leaves to the tendency the explicit vertical flux
-# of a scalar through the bottom and top faces alone (`diffusive_flux_z` for a
-# `VerticallyImplicitTimeDiscretization`), by selecting between that flux and zero: every cell
-# evaluates the flux through both its faces, with the diffusivity, the scalar and the density it
-# reads, to discard it. Only the cells next to the bottom and the top can have a difference that
-# is not zero, so the others return the zero without evaluating it. The level is the same across a
-# block of threads on a GPU, so this branch does not diverge within one.
-@inline function δz_Az_Jᶜz(i, j, k, grid, ρᵣ, disc::VerticallyImplicitTimeDiscretization, closure::FlavorOfTKEClosure, args...)
-    if (k == 1) | (k == grid.Nz)
-        return δzᵃᵃᶜ(i, j, k, grid, Az_Jᶜz, ρᵣ, disc, closure, args...)
-    else
-        return zero(grid)
-    end
-end
+# With vertically implicit diffusion the explicit diffusive flux of a scalar is nonzero only through the bottom
+# and top faces. The generic divergence evaluates it in every cell to select zero, so skip it in the interior.
+@inline AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid, ρ, closure::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) =
+    1 < k < grid.Nz ? zero(grid) : scalar_flux_divergence(i, j, k, grid, ρ, closure, args...)
 
 @inline Oceananigans.TurbulenceClosures.viscosity_location(::FlavorOfTKEClosure) = (Center(), Center(), Face())
 @inline Oceananigans.TurbulenceClosures.diffusivity_location(::FlavorOfTKEClosure) = (Center(), Center(), Face())

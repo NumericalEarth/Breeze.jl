@@ -29,7 +29,7 @@ using Oceananigans.Operators:
     Ax_qᶜᶜᶜ, Ax_qᶠᶠᶜ, Ax_qᶠᶜᶠ,
     Ay_qᶠᶠᶜ, Ay_qᶜᶜᶜ, Ay_qᶜᶠᶠ,
     Az_qᶠᶜᶠ, Az_qᶜᶠᶠ, Az_qᶜᶜᶜ,
-    Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ,
+    Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ, Az_qᶜᶜᶠ,
     # Interpolator functions used for ρᵣ at faces
     ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
     ℑxyᶠᶠᵃ, ℑxzᶠᵃᶠ, ℑyzᵃᶠᶠ, ℑxzᶠᵃᶠ,
@@ -115,41 +115,27 @@ end
 # Note: args must include (disc, closure, closure_fields, id, c, clock, model_fields, buoyancy)
 # where id is the tracer index (Val(n)) and c is the tracer field.
 
-# A flux that vanishes identically (the horizontal fluxes of a vertical closure, the vertical flux
-# of a vertically implicit one away from the boundaries) is a literal zero once inlined, but its
-# product with a density, an area or a volume is not: `ρ * 0` is NaN for a NaN `ρ`, so the compiler
-# keeps the product and everything it reads. `weighted` returns the zero itself, so the weight
-# and its loads are removed with it. For a non-zero flux it is the product.
-@inline weighted(weight, flux) = ifelse(flux == 0, zero(flux), weight * flux)
+@inline Jᶜx(i, j, k, grid, ρ, args...) = ℑxᶠᵃᵃ(i, j, k, grid, ρ) * _diffusive_flux_x(i, j, k, grid, args...)
+@inline Jᶜy(i, j, k, grid, ρ, args...) = ℑyᵃᶠᵃ(i, j, k, grid, ρ) * _diffusive_flux_y(i, j, k, grid, args...)
+@inline Jᶜz(i, j, k, grid, ρ, args...) = ℑzᵃᵃᶠ(i, j, k, grid, ρ) * _diffusive_flux_z(i, j, k, grid, args...)
 
-@inline Jᶜx(i, j, k, grid, ρ, args...) = weighted(ℑxᶠᵃᵃ(i, j, k, grid, ρ), _diffusive_flux_x(i, j, k, grid, args...))
-@inline Jᶜy(i, j, k, grid, ρ, args...) = weighted(ℑyᵃᶠᵃ(i, j, k, grid, ρ), _diffusive_flux_y(i, j, k, grid, args...))
-@inline Jᶜz(i, j, k, grid, ρ, args...) = weighted(ℑzᵃᵃᶠ(i, j, k, grid, ρ), _diffusive_flux_z(i, j, k, grid, args...))
+@inline AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid, ρᵣ, closure::AbstractTurbulenceClosure, args...) =
+    scalar_flux_divergence(i, j, k, grid, ρᵣ, closure, args...)
 
-# The area-weighted fluxes, as `Ax_qᶠᶜᶜ` and its like form them
-@inline Ax_Jᶜx(i, j, k, grid, args...) = weighted(Axᶠᶜᶜ(i, j, k, grid), Jᶜx(i, j, k, grid, args...))
-@inline Ay_Jᶜy(i, j, k, grid, args...) = weighted(Ayᶜᶠᶜ(i, j, k, grid), Jᶜy(i, j, k, grid, args...))
-@inline Az_Jᶜz(i, j, k, grid, args...) = weighted(Azᶜᶜᶠ(i, j, k, grid), Jᶜz(i, j, k, grid, args...))
-
-# The difference of the area-weighted vertical fluxes through the two faces of cell (i, j, k). A
-# closure whose explicit vertical flux is known to vanish away from the boundaries extends this
-# to skip the cells it vanishes in (see `tke_based_turbulence_closure.jl`).
-@inline δz_Az_Jᶜz(i, j, k, grid, ρᵣ, disc, closure, args...) = δzᵃᵃᶜ(i, j, k, grid, Az_Jᶜz, ρᵣ, disc, closure, args...)
-
-@inline function AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid, ρᵣ, closure::AbstractTurbulenceClosure, closure_fields, id, c, clock, model_fields, buoyancy)
+@inline function scalar_flux_divergence(i, j, k, grid, ρᵣ, closure, closure_fields, id, c, clock, model_fields, buoyancy)
     disc = time_discretization(closure)
-    return weighted(V⁻¹ᶜᶜᶜ(i, j, k, grid),
-          δxᶜᵃᵃ(i, j, k, grid, Ax_Jᶜx, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy)
-        + δyᵃᶜᵃ(i, j, k, grid, Ay_Jᶜy, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy)
-        + δz_Az_Jᶜz(i, j, k, grid, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy))
+    return V⁻¹ᶜᶜᶜ(i, j, k, grid) * (
+          δxᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶜᶜ, Jᶜx, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy)
+        + δyᵃᶜᵃ(i, j, k, grid, Ay_qᶜᶠᶜ, Jᶜy, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy)
+        + δzᵃᵃᶜ(i, j, k, grid, Az_qᶜᶜᶠ, Jᶜz, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy))
 end
 
 # The horizontal part of `∇_dot_Jᶜ`, from the same face fluxes
 @inline function AtmosphereModels.∇ʰ_dot_Jᶜ(i, j, k, grid, ρᵣ, closure::AbstractTurbulenceClosure, closure_fields, id, c, clock, model_fields, buoyancy)
     disc = time_discretization(closure)
-    return weighted(V⁻¹ᶜᶜᶜ(i, j, k, grid),
-          δxᶜᵃᵃ(i, j, k, grid, Ax_Jᶜx, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy)
-        + δyᵃᶜᵃ(i, j, k, grid, Ay_Jᶜy, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy))
+    return V⁻¹ᶜᶜᶜ(i, j, k, grid) * (
+          δxᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶜᶜ, Jᶜx, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy)
+        + δyᵃᶜᵃ(i, j, k, grid, Ay_qᶜᶠᶜ, Jᶜy, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy))
 end
 
 @inline AtmosphereModels.∇ʰ_dot_Jᶜ(i, j, k, grid, ρ, ::Nothing, args...) = zero(grid)

@@ -1,9 +1,7 @@
 using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_fields, SplitScalarTendencies,
-                               FaceFluxScalarTendencies, SharedStencilLimiterUpdate,
-                               CellwiseSedimentation, ColumnwiseSedimentation,
                                moisture_prognostic_name, microphysical_velocities, nonadvective_scalar_tendency,
                                div_ρUc, advective_tendency_storage, launch_split_scalar_tendency!,
-                               scalar_advective_tendency, specific_scalar_fields, built_scalar_advection!
+                               scalar_advective_tendency, specific_scalar_fields
 using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_divergence!,
                                     StageEntryForceRemainder, stage_entry_force_remainder,
                                     step_start_force_state, store_step_start_force_state!,
@@ -13,8 +11,8 @@ using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_diverg
 using Breeze.RoundingTreatments: rounding_error
 
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
-using Oceananigans.Advection: BoundsPreservingWENO, explicit_velocity_scaleᶜᶜᶠ
-using Oceananigans.Architectures: GPU, ReactantState, child_architecture
+using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
+using Oceananigans.Architectures: ReactantState, child_architecture
 using Oceananigans.Grids: topology, Periodic, Flat
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
 using Oceananigans.Utils: launch!, KernelParameters, sum_of_velocities, AdaptiveVerticallyImplicitDiscretization
@@ -38,7 +36,7 @@ and the thermodynamic slow tendency is the full tendency minus ``-∇·(θ (ρu)
 discretization (see `compute_linearized_thermodynamic_flux_divergence!`). With
 the `:WickerSkamarock3` coefficients the scheme reduces to `AcousticRungeKutta3`.
 """
-struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF, SW, MS, FF, LU, SK} <: AcousticTimeStepper
+struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS, TA, RS, MF, SW, MS} <: AcousticTimeStepper
     relinearize_stages :: Bool # re-linearize the fast operator at every stage entry, as `AcousticRungeKutta3` does; first-order with a non-diagonal `β`
     fold_stage_increments :: Bool # whether the acoustic prognostics form their increments in the assembly of the next stage (see `stage_increment_source`)
     tableau :: TB # the `MultirateInfinitesimalStepTableau`
@@ -58,9 +56,6 @@ struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS,
     residual :: RS # what the rounded stage states of the acoustic prognostics lack of the exact ones (see `stage_residual_storage`); `nothing` when no stage recombines increments
     transport_mass_fluxes :: MF # the correction of the scalars' recombined mass fluxes (see `ScalarMassFluxCorrection`); `nothing` when no stage corrects them
     stage :: Base.RefValue{MS} # the MultirateStage whose tendencies are being built or applied
-    scalar_mass_fluxes :: FF # scratch for the scalars' mass fluxes, computed once per face (see `FaceFluxScalarTendencies`); `nothing` without `face_flux_scalar_advection`
-    limiter_update :: LU # how the bounds-preserving limiters are refreshed (see `SharedStencilLimiterUpdate`); `nothing` for Oceananigans' update at every stage
-    sedimentation_layout :: SK # how the kernels of the condensates' sedimentation of energy traverse the grid (see `CellwiseSedimentation`)
 end
 
 """
@@ -105,29 +100,6 @@ tendency build, including its `TendencyCallsite` callbacks, runs at the start of
 its `Δt` is known. Both modes are described in the
 [Compressible dynamics](@ref Compressible-section) section of the documentation.
 
-The next three options each choose between two paths that agree to rounding, and default to the faster
-one on the architecture. On `ReactantState`, where they are not timed, they default to the other.
-
-`face_flux_scalar_advection = true` (default if any scalar has a bounds-preserving scheme; it needs `post_loop_scalar_tendencies = true`)
-computes the advective mass fluxes of the moisture and tracer fields once per face, into three face
-fields the scalars share, and differences them in the tendency kernel (see `FaceFluxScalarTendencies`).
-It does so where that is faster: for every scalar on terrain-following grids, and for those with a
-bounds-preserving scheme on other grids.
-`false` reconstructs the fluxes through both faces of every cell in that kernel. The fluxes take
-workspaces of the acoustic loop. On terrain-following grids these also hold the horizontal mass fluxes
-of the air, formed once per stage for all the scalars, and nothing is allocated; on other grids the
-horizontal fluxes take two fields of their own.
-
-`bounds_preserving_scalars` tells whether any scalar has a bounds-preserving scheme; `AtmosphereModel` provides it.
-
-`shared_limiter_stencils = true` (default on GPUs) refreshes the limiter of bounds-preserving WENO from one
-evaluation of the smoothness indicators per cell and direction for both of the cell's edge values
-(see `SharedStencilLimiterUpdate`); `false` (default elsewhere: a CPU gains nothing) evaluates them once for each edge value.
-
-`sedimentation_layout` sets how the kernels that sediment the condensates' energy traverse the grid:
-`ColumnwiseSedimentation()` (default) loops over each column and forms the fluxes once per face, and
-`CellwiseSedimentation()` forms the fluxes through both faces of every cell.
-
 `moisture_forcing_names` names the moisture and condensate densities, whose tendencies the loop's
 pressure ramps with; `AtmosphereModel` provides them. With `nothing`, the time stepper cannot tell
 them from the other scalars, and keeps a field for every prognostic that the loop does not advance
@@ -164,12 +136,8 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                     cache_advecting_state = false,
                                     relinearize_stages = false,
                                     post_loop_scalar_tendencies = true,
-                                    face_flux_scalar_advection = nothing,
-                                    shared_limiter_stencils = nothing,
-                                    sedimentation_layout = nothing,
                                     moisture_forcing_names = nothing,
                                     microphysical_names = (),
-                                    bounds_preserving_scalars = true,
                                     Gⁿ = map(similar, prognostic_fields),
                                     U⁰ = map(similar, prognostic_fields),
                                     rounding = RoundToNearest())
@@ -203,22 +171,13 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
               "the slow tendencies of earlier stages were split against a different fast operator."
     end
 
-    # Unset, these options take the faster path where it is supported and known to be faster.
-    child_arch = child_architecture(arch)
-    face_fluxes = something(face_flux_scalar_advection, bounds_preserving_scalars && face_fluxes_by_default(scalar_tendencies, child_arch))
-    shared_stencils = something(shared_limiter_stencils, shared_limiter_stencils_by_default(child_arch))
-    sedimentation_layout = something(sedimentation_layout, default_sedimentation_layout(child_arch))
-
     residual = recombines_stage_increments(tableau) ? stage_residual_storage(grid, dynamics, substepper) : nothing
     transport_mass_fluxes = transport_mass_flux_storage(scalar_tendencies, grid, tableau)
 
     return MultirateInfinitesimalStep(relinearize_stages, fold, tableau, weights, storage, U⁰, Gⁿ, implicit_solver, substepper,
                                       rounding, Uⁿ, accumulators, fast_tendency, scalar_tendencies, step_start,
                                       transport_density_accumulator_storage(storage, grid, U⁰, fold, s), residual, transport_mass_fluxes,
-                                      Ref(stage_ref_value(arch, storage, rounding, stage)),
-                                      scalar_mass_flux_storage(face_fluxes, scalar_tendencies, grid, substepper),
-                                      scalar_limiter_update(shared_stencils),
-                                      validate_sedimentation_layout(sedimentation_layout, child_arch))
+                                      Ref(stage_ref_value(arch, storage, rounding, stage)))
 end
 
 # The stage stored in the `stage` ref. Its times have the type of the clock's `last_Δt`, a device
@@ -1277,15 +1236,12 @@ function complete_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, m
     C = ts.substepper.stage_end_moisture_content
     R = stage_correction_mass_fluxes(ts.transport_mass_fluxes, ts, model)
     scalars = specific_scalar_fields(model)
-    build = post_loop_scalar_tendency_kernel(ts, model)
-    velocities = transport_velocities(model)
 
     foreach_name(names) do name_val
         name = unval(name_val)
-        advection = built_scalar_advection!(build, grid, name_val, scalars[name], model.advection[name], model.dynamics,
-                                            velocities, model.microphysics, model.microphysical_fields)
         launch!(architecture(grid), grid, :xyz, _compute_scalar_advective_tendency!, C, grid, R,
-                scalars[name], name_val, advection, model.dynamics, velocities, model.microphysics, model.microphysical_fields)
+                scalars[name], name_val, model.advection[name], model.dynamics, transport_velocities(model),
+                model.microphysics, model.microphysical_fields)
         assemble_stage_forcing!(ts, model, Δt, name_val, TransientPartitionedTendencySplit(C))
     end
 
@@ -1584,65 +1540,31 @@ end
 # the next stage's loop before the assembly adds the increments' part of the stage forcing to them
 # (`keep_previous_scalar_tendencies!`).
 post_loop_scalar_tendency_kernel(ts::MultirateInfinitesimalStep, model) =
-    face_flux_build(ts.scalar_mass_fluxes, post_loop_scalar_tendency_kernel(ts.storage, ts, model))
+    post_loop_scalar_tendency_kernel(ts.storage, ts, model)
 
-scalar_limiter_update(shared_stencils::Bool) = shared_stencils ? SharedStencilLimiterUpdate() : nothing
+post_loop_scalar_tendency_kernel(::TwoRegisterStorage, ts, model) =
+    whole_scalar_tendencies(child_architecture(model.grid), ts, model)
 
-AtmosphereModels.scalar_limiter_update(ts::MultirateInfinitesimalStep) = ts.limiter_update
-AtmosphereModels.sedimentation_kernel_layout(ts::MultirateInfinitesimalStep) = ts.sedimentation_layout
+whole_scalar_tendencies(::ReactantState, ts, model) = add_scalar_tendency! # face fluxes are not timed there
 
-# The defaults of the options with a faster path. They are timed on CPUs and GPUs, not on `ReactantState`.
-# The shared stencils of the limiter gain nothing on a CPU.
-face_fluxes_by_default(scalar_tendencies, arch) = false
-face_fluxes_by_default(::PostLoopScalarTendencies, arch) = true
-face_fluxes_by_default(::PostLoopScalarTendencies, ::ReactantState) = false
+# The loop has used up the momentum tendencies, and `update_state!` builds them anew, so their fields hold the
+# scalars' fluxes in between. Over terrain, the loop's perturbation pressure gradients, which every substep
+# writes before it reads them, hold the horizontal mass fluxes of the air.
+function whole_scalar_tendencies(arch, ts, model)
+    (; ρu, ρv, ρw) = ts.Gⁿ
+    gradients = ts.substepper.perturbation_pressure_gradient
+    storage = isnothing(gradients) ? nothing : gradients.predictor
+    return face_flux_scalar_tendencies(model, (x = ρu, y = ρv, z = ρw), storage)
+end
 
-shared_limiter_stencils_by_default(arch) = false
-shared_limiter_stencils_by_default(::GPU) = true
+# A build of the scalar tendencies that computes the mass fluxes of each bounds-preserving scalar once per face,
+# into `fluxes`, and adds the whole tendency to `Gⁿ`. Implemented in `Breeze.Advection`.
+struct FaceFluxScalarTendencies{F, M}
+    fluxes :: F
+    air_mass_fluxes :: M # horizontal
+end
 
-default_sedimentation_layout(arch) = ColumnwiseSedimentation()
-default_sedimentation_layout(::ReactantState) = CellwiseSedimentation()
-
-validate_sedimentation_layout(layout, arch) = layout
-
-# A traced kernel takes no data-dependent branch
-validate_sedimentation_layout(::ColumnwiseSedimentation, ::ReactantState) =
-    throw(ArgumentError("ColumnwiseSedimentation is not supported on ReactantState; use CellwiseSedimentation()."))
-
-# With `face_flux_scalar_advection`, the build computes each scalar's mass fluxes once per face
-# and differences them (`FaceFluxScalarTendencies`), whatever it does with the tendency's parts.
-face_flux_build(::Nothing, kernel) = kernel
-face_flux_build(storage, kernel) =
-    FaceFluxScalarTendencies(kernel, storage.scalar, storage.transport, !isnothing(storage.transport))
-
-# What `AtmosphereModel` tells this time stepper of the scalars' schemes
-AtmosphereModels.timestepper_advection_options(::Val{:MultirateInfinitesimalStep}, schemes) =
-    (; bounds_preserving_scalars = any(scheme -> scheme isa BoundsPreservingWENO, values(schemes)))
-
-scalar_mass_flux_storage(face_fluxes::Bool, scalar_tendencies, grid, substepper) =
-    face_fluxes ? scalar_mass_flux_storage(scalar_tendencies, grid, substepper) : nothing
-
-# The fluxes of one scalar through every face, and the horizontal mass fluxes of the air that the scalars share.
-# They live from the start of a post-loop build to its end, so they take workspaces of the acoustic loop that every
-# substep writes before it reads them: the right-hand side of the vertical solve and, over terrain, the stored
-# gradients of the perturbation pressure. The momentum perturbations are not free: they may hold the residuals the
-# next stage starts from (see `stage_residual_storage`).
-scalar_mass_flux_storage(::PostLoopScalarTendencies, grid, substepper) =
-    scalar_mass_flux_storage(substepper.perturbation_pressure_gradient, substepper.vertical_solver_source_term, grid)
-
-scalar_mass_flux_storage(gradients::NamedTuple, z, grid) =
-    (scalar = (x = gradients.old.x, y = gradients.old.y, z = z),
-     transport = (x = gradients.predictor.x, y = gradients.predictor.y))
-
-# Without the stored gradients the horizontal fluxes of the scalar take two fields of their own, and
-# each scalar forms the mass fluxes of the air anew.
-scalar_mass_flux_storage(::Nothing, z, grid) = (scalar = (x = XFaceField(grid), y = YFaceField(grid), z = z), transport = nothing)
-
-scalar_mass_flux_storage(scalar_tendencies, grid, substepper) =
-    throw(ArgumentError("face_flux_scalar_advection = true needs post_loop_scalar_tendencies = true: " *
-                        "the scalar tendencies built in `update_state!` do not use it."))
-
-post_loop_scalar_tendency_kernel(::TwoRegisterStorage, ts, model) = add_scalar_tendency!
+function face_flux_scalar_tendencies end
 
 post_loop_scalar_tendency_kernel(::AccumulatorStorage, ts, model) =
     post_loop_scalar_tendency_kernel(ts.transport_mass_fluxes, ts, model)
@@ -1687,15 +1609,11 @@ end
     Uᵖ = microphysical_velocities(microphysics, microphysical_fields, name)
     Uᵗ = sum_of_velocities(velocities, Uᵖ)
     ρ = total_density(dynamics)
-    U = mass_consistent_velocities(Uᵗ, R, ρ, grid, advection)
+    U = (u = MassConsistentVelocity(Val(:x), Uᵗ.u, R.u, ρ, grid, nothing),
+         v = MassConsistentVelocity(Val(:y), Uᵗ.v, R.v, ρ, grid, nothing),
+         w = MassConsistentVelocity(Val(:z), Uᵗ.w, R.w, ρ, grid, advection))
     return - div_ρUc(i, j, k, grid, advection, ρ, U, c)
 end
-
-# The velocities whose mass fluxes are those of `Uᵗ` plus the area-weighted mass fluxes `R`
-@inline mass_consistent_velocities(Uᵗ, R, ρ, grid, advection) =
-    (u = MassConsistentVelocity(Val(:x), Uᵗ.u, R.u, ρ, grid, nothing),
-     v = MassConsistentVelocity(Val(:y), Uᵗ.v, R.v, ρ, grid, nothing),
-     w = MassConsistentVelocity(Val(:z), Uᵗ.w, R.w, ρ, grid, advection))
 
 # The same, taking the argument list of `AtmosphereModels.scalar_tendency` after `R`.
 @inline mass_consistent_advective_tendency(i, j, k, grid, R, c, id, name, c_forcing, advection, dynamics, formulation,
