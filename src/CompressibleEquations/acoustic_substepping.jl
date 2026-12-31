@@ -344,10 +344,11 @@ Bounded normal faces default to `nothing`; the loop explicitly zeros lateral mom
 Prescribed flow stays in the stage-entry state, with prognostic BCs reapplied after stage recovery.
 Inheriting momentum BCs would impose full-state targets on perturbations (issue \\#716) and velocities.
 The boundary conditions of `prognostic_momentum` determine whether to allocate open-wall storage.
+`dynamics` determines whether a [`FusedHorizontalStep`](@ref) applies and allocates its storage.
 """
 function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretization;
                             prognostic_momentum = nothing, substep_floattype = eltype(grid),
-                            cache_advecting_state = false)
+                            cache_advecting_state = false, dynamics = nothing)
     Ns = split_explicit.substeps
     FT = eltype(grid)
     ω = convert(FT, split_explicit.forward_weight)
@@ -448,7 +449,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               stage_pressure_gradient,
                               perturbation_pressure_gradient,
                               split_explicit.column_solve,
-                              split_explicit.horizontal_launch)
+                              materialize_horizontal_launch(split_explicit.horizontal_launch, grid, dynamics))
 end
 
 # The stage-entry horizontal pressure gradient is frozen over a stage. On terrain grids, where it is
@@ -1867,6 +1868,10 @@ end
 
 cache_substep_forces!(grid, dynamics, substepper, stage) = nothing
 
+# Step A in the form of a `FusedHorizontalStep` (fused_horizontal_step.jl) where it applies:
+# returns whether the step was taken.
+fused_horizontal_step!(launch, damping, substepper, model, Δτ, Δτᵐ) = false
+
 @kernel function _explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
 
@@ -1906,6 +1911,7 @@ end
 function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
+    fused_horizontal_step!(substepper.horizontal_launch, nothing, substepper, model, Δτ, Δτᵐ) && return nothing
     cache_substep_forces!(grid, model.dynamics, substepper, Val(:old))
     launch_horizontal_step!(substepper.horizontal_launch, grid, _explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
@@ -1922,6 +1928,7 @@ function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
     x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid, model.dynamics)
+    fused_horizontal_step!(substepper.horizontal_launch, damping, substepper, model, Δτ, Δτᵐ) && return nothing
     cache_substep_forces!(grid, model.dynamics, substepper, Val(:old))
     launch_horizontal_step!(substepper.horizontal_launch, grid, _damped_explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
@@ -3453,6 +3460,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
+    prepare_fused_horizontal_step!(substepper.horizontal_launch, substepper, model, Δτ)
     acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
 
     # Stage-end: convert the accumulated momentum perturbations into a

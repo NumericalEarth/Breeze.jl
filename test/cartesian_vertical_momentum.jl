@@ -4,6 +4,8 @@ using Breeze
 using Breeze.AtmosphereModels: field_advection_scheme, thermodynamic_density, thermodynamic_density_name
 using Breeze.CompressibleEquations: AdjointPressureFlux, CartesianVerticalMomentum, TerrainRelativeFlux,
                                     SeparateColumnLaunches, TwoSweepColumn, ThreeSweepColumn, NoTerrainProjection,
+                                    FusedHorizontalStep, HorizontalStepLaunch, prepare_fused_horizontal_step!,
+                                    fused_step_columns,
                                     acoustic_substep!, acoustic_recovered_vertical_momentum,
                                     factor_implicit_advection!, factor_vertical_solver!,
                                     launch_acoustic_predictors!, regional_substep_view, substep_ordering
@@ -42,11 +44,11 @@ bump(x, y) = 400 * exp(-((x - 600)^2 + (y + 400)^2) / 2000^2)
 
 function ordering_model(FT, grid; pairing, ordering, column_solve = SeparateColumnLaunches(), damped = true,
                         implicit_advection = false, timestepper = :AcousticRungeKutta3, moist = false,
-                        forward_weight = 0.65)
+                        forward_weight = 0.65, horizontal_launch = nothing, degree = 1)
     damping = damped ? ThermalDivergenceDamping(coefficient = FT(0.1), damp_vertical = true) : NoDivergenceDamping()
     sponge = damped ? UpperSponge(damping_rate = 0.2, depth = 2000) : nothing
     time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge, column_solve, forward_weight,
-                                                          substep_ordering = ordering)
+                                                          substep_ordering = ordering, horizontal_launch)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization = pairing,
                                     reference_potential_temperature = 300)
     advection = implicit_advection ?
@@ -67,8 +69,9 @@ function ordering_model(FT, grid; pairing, ordering, column_solve = SeparateColu
     microphysics = moist ? SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()) : nothing
     model = AtmosphereModel(grid; dynamics, advection, boundary_conditions, timestepper, microphysics)
 
-    Lx, Lz = 10000, 5000
-    θᵢ(x, y, z) = 300 + 0.01 * z / 1000 + 2 * exp(-((x + 900)^2 + (y - 700)^2 + (z - 1500)^2) / 1200^2)
+    # `degree` is the length of a unit of the horizontal coordinates: 1 m, or about 1e5 m for degrees
+    Lx, Lz = 10000 / degree, 5000
+    θᵢ(x, y, z) = 300 + 0.01 * z / 1000 + 2 * exp(-((degree * x + 900)^2 + (degree * y - 700)^2 + (z - 1500)^2) / 1200^2)
     uᵢ(x, y, z) = 10 + sin(2π * x / Lx) * cos(2π * y / Lx)
     vᵢ(x, y, z) = 5 + cos(2π * x / Lx)
     wᵢ(x, y, z) = 2 * sin(π * z / Lz) * cos(2π * x / Lx)
@@ -276,6 +279,147 @@ close_sweep = exhaustive_tests() ? close_sweep : close_sweep[[1, end]]
 end
 
 #####
+##### `FusedHorizontalStep` forms the horizontal pressure force of `AdjointPressureFlux` in the
+##### horizontal step, with one thread per grid point or per column, and caches and projects the
+##### bottom level alone. The operators are those of the default launch.
+#####
+
+const fused_steps = (points = FusedHorizontalStep(columns = false, launch = HorizontalStepLaunch(workgroup = (3, 2, 1))),
+                     columns = FusedHorizontalStep(workgroup = (3, 2)),
+                     unfolded = FusedHorizontalStep(workgroup = (3, 2), stage_folds = false))
+
+function fused_step_grid(FT, sides, formulation)
+    Nx, Ny, Nz = 8, 6, 6
+    z = TerrainFollowingVerticalDiscretization(FT[5000 * (k / Nz)^1.3 for k in 0:Nz]; formulation)
+    TX, TY = sides
+    if TY === Flat
+        grid = RectilinearGrid(default_arch, FT; size = (Nx, Nz), halo = (5, 5), x = (-5000, 5000), z, topology = (TX, Flat, Bounded))
+        materialize_terrain!(grid, x -> bump(x, 0))
+    else
+        grid = RectilinearGrid(default_arch, FT; size = (Nx, Ny, Nz), halo = (5, 5, 5), x = (-5000, 5000), y = (-5000, 5000), z,
+                               topology = (TX, TY, Bounded))
+        materialize_terrain!(grid, bump)
+    end
+    return grid
+end
+
+fused_step_cases = [(FT, sides, formulation, damped, timestepper)
+                    for (formulation, damped, timestepper) in ((LinearDecay(), true, :AcousticRungeKutta3),
+                                                              (TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800), false, :MultirateInfinitesimalStep),
+                                                              (TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800), true, :AcousticRungeKutta3)),
+                        sides in ((Periodic, Periodic), (Bounded, Bounded)), FT in (Float64, Float32)][:]
+fused_step_cases = exhaustive_tests() ? fused_step_cases : fused_step_cases[[1, 4, 6, 11]]
+
+@testset "FusedHorizontalStep matches the default launch [$FT, $(nameof(sides[1])), $(nameof(typeof(formulation))), damped = $damped, $timestepper]" for
+        (FT, sides, formulation, damped, timestepper) in fused_step_cases
+
+    grid = fused_step_grid(FT, sides, formulation)
+    kw = (; pairing = pairings.adjoint, ordering = CartesianVerticalMomentum(), damped, timestepper)
+    reference = ordering_model(FT, grid; kw...)
+    for _ in 1:3
+        time_step!(reference, 2)
+    end
+    b = snapshot(prognostic_state(reference))
+    @test maximum(abs, b.ρw) > 0.1
+
+    for (form, horizontal_launch) in pairs(fused_steps)
+        model = ordering_model(FT, grid; horizontal_launch, kw...)
+        for _ in 1:3
+            time_step!(model, 2)
+        end
+        a = snapshot(prognostic_state(model))
+        report_difference("fused $form − default $FT", a, b)
+        for n in keys(a)
+            scale = n === :ρw ? maximum(abs, b.ρu) : maximum(abs, b[n])
+            @test maximum(abs, a[n] .- b[n]) ≤ 1000 * eps(FT) * scale
+        end
+    end
+end
+
+# The Houston replay runs on a `LatitudeLongitudeGrid`. There the area of an edge over its volume is
+# not the inverse spacing, and the column kernel must take what `adjoint_pressure_gradient` takes.
+function fused_step_sphere(FT, λ_topology, formulation)
+    Nx, Ny, Nz = 8, 6, 6
+    z = TerrainFollowingVerticalDiscretization(FT[5000 * (k / Nz)^1.3 for k in 0:Nz]; formulation)
+    longitude = λ_topology === Periodic ? (-180, 180) : (-0.05, 0.05)
+    latitude = λ_topology === Periodic ? (20, 60) : (-0.05, 0.05) .+ 40
+    grid = LatitudeLongitudeGrid(default_arch, FT; size = (Nx, Ny, Nz), halo = (5, 5, 5), longitude, latitude, z,
+                                 topology = (λ_topology, Bounded, Bounded))
+    degree = λ_topology === Periodic ? 10000 / 360 : 1e5 # maps the domain onto that of `bump`
+    materialize_terrain!(grid, (λ, φ) -> bump(degree * λ, degree * (φ - 40)))
+    return grid, degree
+end
+
+sphere_cases = [(FT, λ_topology, formulation, damped, timestepper)
+                for (formulation, damped, timestepper) in ((LinearDecay(), true, :AcousticRungeKutta3),
+                                                          (TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800), true, :MultirateInfinitesimalStep)),
+                    λ_topology in (Bounded, Periodic), FT in (Float64, Float32)][:]
+sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[[1, 2, 3, 8]]
+
+@testset "FusedHorizontalStep on a LatitudeLongitudeGrid [$FT, $(nameof(λ_topology)), $(nameof(typeof(formulation))), $timestepper]" for
+        (FT, λ_topology, formulation, damped, timestepper) in sphere_cases
+
+    grid, degree = fused_step_sphere(FT, λ_topology, formulation)
+    kw = (; pairing = pairings.adjoint, ordering = CartesianVerticalMomentum(), damped, timestepper, degree)
+    reference = ordering_model(FT, grid; kw...)
+    for _ in 1:3
+        time_step!(reference, 2)
+    end
+    b = snapshot(prognostic_state(reference))
+    @test maximum(abs, b.ρw) > 0.1
+
+    for (form, horizontal_launch) in pairs(fused_steps)
+        model = ordering_model(FT, grid; horizontal_launch, kw...)
+        # The column kernel is in use: a fallback to the point kernels fails here
+        launch = model.timestepper.substepper.horizontal_launch
+        @test fused_step_columns(launch, grid) == (form !== :points)
+        for _ in 1:3
+            time_step!(model, 2)
+        end
+        a = snapshot(prognostic_state(model))
+        report_difference("sphere, fused $form − default $FT", a, b)
+        for n in keys(a)
+            scale = n === :ρw ? maximum(abs, b.ρu) : maximum(abs, b[n])
+            @test maximum(abs, a[n] .- b[n]) ≤ 1000 * eps(FT) * scale
+        end
+    end
+end
+
+@testset "FusedHorizontalStep arguments and fallbacks" begin
+    @test FusedHorizontalStep().column_workgroup == (128, 1)
+    @test FusedHorizontalStep().launch isa HorizontalStepLaunch
+    @test isnothing(FusedHorizontalStep(columns = false).column_workgroup)
+    @test_throws ArgumentError FusedHorizontalStep(workgroup = (128, 1, 1))
+    @test_throws ArgumentError FusedHorizontalStep(launch = :fast)
+    @test_throws ArgumentError FusedHorizontalStep(maximum_registers = 64.0)
+    @test_throws ArgumentError FusedHorizontalStep(stage_folds = :all)
+    @test FusedHorizontalStep().stage_folds == (tendency = true, damping = true)
+    @test FusedHorizontalStep(stage_folds = false).stage_folds == (tendency = false, damping = false)
+
+    # Other pairings and orderings take their own step, with the launch of the point kernels
+    FT = Float64
+    grid = ordering_grid(FT, bump)
+    for (pairing, ordering) in ((pairings.default, CartesianVerticalMomentum()), (pairings.adjoint, TerrainRelativeFlux()))
+        reference = ordering_model(FT, grid; pairing, ordering)
+        fused = ordering_model(FT, grid; pairing, ordering, horizontal_launch = fused_steps.columns)
+        for _ in 1:2
+            time_step!(reference, 2)
+            time_step!(fused, 2)
+        end
+        a, b = snapshot(prognostic_state(fused)), snapshot(prognostic_state(reference))
+        @test all(a[n] == b[n] for n in keys(a))
+        @test isnothing(fused.timestepper.substepper.horizontal_launch.storage)
+    end
+
+    # The column kernel takes two planes of new storage and no three-dimensional field
+    model = ordering_model(FT, grid; pairing = pairings.adjoint, ordering = CartesianVerticalMomentum(),
+                           horizontal_launch = fused_steps.columns)
+    storage = model.timestepper.substepper.horizontal_launch.storage
+    @test keys(storage) == (:ground,)
+    @test all(size(plane, 3) == 1 for plane in storage.ground)
+end
+
+#####
 ##### The discrete acoustic invariant. With the transposed pairing (`AdjointPressureFlux`), forward
 ##### weight 1/2 and no damping, a substep of `CartesianVerticalMomentum` conserves
 #####
@@ -285,11 +429,16 @@ end
 ##### Euler. Measured on the substep kernels themselves, from random perturbations.
 #####
 
-function acoustic_invariant_model(pairing, ordering; three_dimensional, column_solve = SeparateColumnLaunches())
+function acoustic_invariant_model(pairing, ordering; three_dimensional, column_solve = SeparateColumnLaunches(),
+                                  horizontal_launch = nothing, sphere = false)
     FT = Float64
     Nx, Nz = 16, 8
     z = TerrainFollowingVerticalDiscretization([8000 * (k / Nz)^1.3 for k in 0:Nz]; formulation = LinearDecay())
-    if three_dimensional
+    if sphere # a walled patch at 40°N, about 16 km × 8 km
+        grid = LatitudeLongitudeGrid(default_arch, FT; size = (Nx, 8, Nz), halo = (4, 4, 4), longitude = (-0.08, 0.08),
+                                     latitude = (39.96, 40.04), z, topology = (Bounded, Bounded, Bounded))
+        materialize_terrain!(grid, (λ, φ) -> 500 + 250 * cospi(50λ) * cospi(50 * (φ - 40)))
+    elseif three_dimensional
         grid = RectilinearGrid(default_arch, FT; size = (Nx, 8, Nz), halo = (4, 4, 4), x = (-8000, 8000), y = (-4000, 4000), z,
                                topology = (Periodic, Periodic, Bounded))
         materialize_terrain!(grid, (x, y) -> 500 + 250 * cospi(x / 2000) * cospi(y / 2000))
@@ -300,7 +449,7 @@ function acoustic_invariant_model(pairing, ordering; three_dimensional, column_s
     end
     constants = ThermodynamicConstants(FT; gravitational_acceleration = 0)
     time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 4, forward_weight = 0.5, damping = NoDivergenceDamping(),
-                                                          substep_ordering = ordering, column_solve)
+                                                          substep_ordering = ordering, column_solve, horizontal_launch)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization = pairing, base_pressure = 1e5,
                                     reference_state = nothing)
     model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants, advection = Centered(order = 2))
@@ -324,8 +473,14 @@ function start_acoustic_stage!(model, Δτ)
     interior(s.density_perturbation) .= ρ′
     interior(s.density_potential_temperature_perturbation) .= ρ′ .* θᴸ
     interior(s.previous_density_potential_temperature_perturbation) .= ρ′ .* θᴸ
-    interior(s.momentum_perturbation.u) .= 0.1 .* randn(rng, Nx, Ny, Nz)
-    Ny > 1 && (interior(s.momentum_perturbation.v) .= 0.1 .* randn(rng, Nx, Ny, Nz))
+    # Random on the faces that move: all of them on a periodic direction, none of the walls
+    u, v = interior(s.momentum_perturbation.u), interior(s.momentum_perturbation.v)
+    fill!(parent(s.momentum_perturbation.u), 0)
+    fill!(parent(s.momentum_perturbation.v), 0)
+    is = size(u, 1) == Nx ? (1:Nx) : (2:Nx)
+    js = size(v, 2) == Ny ? (1:Ny) : (2:Ny)
+    view(u, is, :, :) .= 0.1 .* randn(rng, length(is), Ny, Nz)
+    Ny > 1 && (view(v, :, js, :) .= 0.1 .* randn(rng, Nx, length(js), Nz))
     fill!(parent(s.momentum_perturbation.w), 0)
     interior(s.momentum_perturbation.w)[:, :, 2:Nz] .= 0.1 .* randn(rng, Nx, Ny, Nz - 1)
     foreach(fill_halo_regions!, (s.density_perturbation, s.density_potential_temperature_perturbation,
@@ -337,6 +492,7 @@ function start_acoustic_stage!(model, Δτ)
                forcing_interval = 4Δτ)
     factor_implicit_advection!(model, s, advection, Δτ)
     factor_vertical_solver!(s, model.grid, model.dynamics, model.thermodynamic_constants, stage.δτᵐ⁺)
+    prepare_fused_horizontal_step!(s.horizontal_launch, s, model, Δτ) # the zeroed tendencies, folded
     return stage, advection
 end
 
@@ -376,8 +532,9 @@ function acoustic_energies(model, stage, advection)
     return E, Ẽ
 end
 
-function invariant_drift(pairing, ordering; three_dimensional, column_solve = SeparateColumnLaunches(), substeps = 100, Δτ = 1.0)
-    model = acoustic_invariant_model(pairing, ordering; three_dimensional, column_solve)
+function invariant_drift(pairing, ordering; three_dimensional, column_solve = SeparateColumnLaunches(), substeps = 100, Δτ = 1.0,
+                         horizontal_launch = nothing, sphere = false)
+    model = acoustic_invariant_model(pairing, ordering; three_dimensional, column_solve, horizontal_launch, sphere)
     stage, advection = start_acoustic_stage!(model, Δτ)
     E₀, Ẽ₀ = acoustic_energies(model, stage, advection)
     ΔE = ΔẼ = 0.0
@@ -409,9 +566,29 @@ end
     @printf("    three-sweep column: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", ΔE, ΔẼ)
     @test ΔẼ < 1e-12
 
+    # The same with the horizontal pressure force formed in the horizontal step
+    for (form, horizontal_launch) in pairs(fused_steps)
+        ΔE, ΔẼ = invariant_drift(pairings.adjoint, CartesianVerticalMomentum(); three_dimensional, horizontal_launch)
+        @printf("    fused horizontal step, %s: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", form, ΔE, ΔẼ)
+        @test ΔẼ < 1e-12
+    end
+
     # Neither the default ordering nor the default pairing has the invariant
     @test drift[(:adjoint, :TerrainRelativeFlux)][2] > 1e-4
     @test drift[(:default, :CartesianVerticalMomentum)][2] > 1e-4
+end
+
+@testset "The discrete acoustic energy on a walled LatitudeLongitudeGrid, with FusedHorizontalStep" begin
+    ΔE, ΔẼ = invariant_drift(pairings.adjoint, CartesianVerticalMomentum(); three_dimensional = true, sphere = true)
+    @printf("    sphere, default launch: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", ΔE, ΔẼ)
+    @test ΔẼ < 1e-12
+    @test ΔE > 1e-3
+
+    for (form, horizontal_launch) in pairs(fused_steps)
+        ΔE, ΔẼ = invariant_drift(pairings.adjoint, CartesianVerticalMomentum(); three_dimensional = true, sphere = true, horizontal_launch)
+        @printf("    sphere, fused horizontal step, %s: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", form, ΔE, ΔẼ)
+        @test ΔẼ < 1e-12
+    end
 end
 
 # A resting, stratified atmosphere over a steep ridge with a pressure reference that carries only

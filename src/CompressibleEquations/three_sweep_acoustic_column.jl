@@ -20,8 +20,8 @@
 ##### The equations are those of `SeparateColumnLaunches`; the results agree to rounding.
 #####
 
-using Oceananigans.Operators: σⁿ, Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ, Δr⁻¹ᵃᵃᶠ
-using Breeze.TerrainFollowingDiscretization: LinearDecay, TerrainFollowingGrid
+using Oceananigans.Operators: Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ
+using Breeze.TerrainFollowingDiscretization: TerrainFollowingGrid
 
 # What the terrain flux through the z-faces takes from the horizontal momentum of level k, and the
 # flux B(ρu′, ρv′) through the interior face k from that of the levels below and above. `B` is
@@ -67,14 +67,10 @@ end
 # keeps at all levels, Δz = Δr (1 − h / H): inverted once per column, it leaves no division per level.
 # Other formulations, and grids without terrain, return `nothing` and take the grid's own spacing.
 @inline inverse_stretching(i, j, grid) = nothing
-@inline inverse_stretching(i, j, grid::TerrainFollowingGrid) = inverse_stretching(i, j, grid, grid.z.formulation)
-@inline inverse_stretching(i, j, grid, formulation) = nothing
-@inline inverse_stretching(i, j, grid, ::LinearDecay) = 1 / σⁿ(i, j, 1, grid, Center(), Center(), Center())
+@inline inverse_stretching(i, j, grid::TerrainFollowingGrid) = inverse_stretching(i, j, grid, Center(), Center())
 
 @inline inverse_center_spacing(i, j, k, grid, ::Nothing) = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
 @inline inverse_center_spacing(i, j, k, grid, ς) = Δr⁻¹ᵃᵃᶜ(i, j, k, grid) * ς
-@inline inverse_face_spacing(i, j, k, grid, ::Nothing) = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
-@inline inverse_face_spacing(i, j, k, grid, ς) = Δr⁻¹ᵃᵃᶠ(i, j, k, grid) * ς
 
 # What `terrain_level_momentum` and `terrain_face_flux` read, with shared layouts where it has arrays
 @inline column_terrain(dynamics, center, xface, yface) = dynamics

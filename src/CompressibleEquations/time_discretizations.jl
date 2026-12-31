@@ -646,6 +646,68 @@ function HorizontalStepLaunch(; workgroup = (128, 1, 1), maximum_registers = 96)
     return HorizontalStepLaunch(workgroup, maximum_registers)
 end
 
+"""
+$(TYPEDEF)
+
+An opt-in form of the explicit horizontal step of the acoustic substep for
+[`AdjointPressureFlux`](@ref) with [`CartesianVerticalMomentum`](@ref), passed to
+[`SplitExplicitTimeDiscretization`](@ref) as `horizontal_launch`.
+
+With that ordering the projected horizontal pressure force of a substep is read by the horizontal
+step alone, and its ground projection changes the bottom level only. So the force is formed in the
+step itself: the bottom level is cached and projected in two-dimensional launches, and no
+three-dimensional force is stored and reloaded.
+
+Fields:
+- `launch`: the launch of the kernels with one thread per grid point, `nothing` or a
+  [`HorizontalStepLaunch`](@ref). Every other dynamics and ordering takes its horizontal step with
+  it, unchanged.
+- `column_workgroup`: `nothing` for one thread per grid point, or the horizontal workgroup
+  `(wx, wy)` of a launch with one thread per column, which marches up the column and loads every
+  level of the pressure of a column once (grids with at least three levels).
+- `maximum_registers`: a cap on the registers per thread of the column kernel on CUDA devices
+  (`nothing` for none).
+- `stage_folds`: `(tendency, damping)`, whether the column kernel reads what is constant over a
+  stage from one field per component, written once per stage: the slow tendency less the stage
+  pressure gradient, and the coefficient of the divergence damping over the potential
+  temperature. The fields are force caches that the ordering leaves idle, so neither takes new
+  storage. A fold costs one launch per stage and saves loads and divisions in every substep.
+- `storage`: two planes for the projected force of the bottom level, which the column kernel
+  reads, allocated with the substepper (`nothing` until then).
+"""
+struct FusedHorizontalStep{L, W, R, F, S}
+    launch :: L
+    column_workgroup :: W
+    maximum_registers :: R
+    stage_folds :: F
+    storage :: S
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return a [`FusedHorizontalStep`](@ref). `columns = true` takes one thread per column with blocks of
+`workgroup = (wx, wy)` threads, `columns = false` one thread per grid point launched with `launch`.
+`stage_folds` is `true`, `false` or `(; tendency, damping)`.
+"""
+function FusedHorizontalStep(; launch = HorizontalStepLaunch(), columns = true, workgroup = (128, 1),
+                             maximum_registers = nothing, stage_folds = true)
+    launch isa Union{Nothing, HorizontalStepLaunch} ||
+        throw(ArgumentError("`launch` must be `nothing` or a `HorizontalStepLaunch`"))
+
+    workgroup isa NTuple{2, Int} && all(>(0), workgroup) ||
+        throw(ArgumentError("`workgroup` must be a tuple of two positive integers (got $(workgroup))"))
+
+    maximum_registers isa Union{Nothing, Int} ||
+        throw(ArgumentError("`maximum_registers` must be `nothing` or an integer (got $(maximum_registers))"))
+
+    stage_folds isa Bool && (stage_folds = (tendency = stage_folds, damping = stage_folds))
+    stage_folds isa NamedTuple{(:tendency, :damping), Tuple{Bool, Bool}} ||
+        throw(ArgumentError("`stage_folds` must be a Bool or `(; tendency, damping)` of Bools (got $(stage_folds))"))
+
+    return FusedHorizontalStep(launch, columns ? workgroup : nothing, maximum_registers, stage_folds, nothing)
+end
+
 #####
 ##### Column solve of the acoustic substep
 #####
@@ -786,8 +848,8 @@ solve, an acoustic `damping` strategy such as
 selects the [`AcousticSubstepOrdering`](@ref) of the terrain coupling
 ([`TerrainRelativeFlux`](@ref) by default, or the experimental [`CartesianVerticalMomentum`](@ref)).
 `horizontal_launch` is the launch configuration of the explicit horizontal step and of the stores of
-the terrain perturbation pressure gradients (`nothing`, Oceananigans' `launch!`, by default, or a
-[`HorizontalStepLaunch`](@ref)).
+the terrain perturbation pressure gradients (`nothing`, Oceananigans' `launch!`, by default, a
+[`HorizontalStepLaunch`](@ref), or a [`FusedHorizontalStep`](@ref)).
 
 Backward integration (`time_step!(model, Δt)` with `Δt < 0`) is supported
 for the linearized acoustic substep loop. See the field-documentation
@@ -847,8 +909,8 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
     substep_ordering isa AcousticSubstepOrdering ||
         throw(ArgumentError("`substep_ordering` must be an `AcousticSubstepOrdering`"))
 
-    horizontal_launch isa Union{Nothing, HorizontalStepLaunch} ||
-        throw(ArgumentError("`horizontal_launch` must be `nothing` or a `HorizontalStepLaunch`"))
+    horizontal_launch isa Union{Nothing, HorizontalStepLaunch, FusedHorizontalStep} ||
+        throw(ArgumentError("`horizontal_launch` must be `nothing`, a `HorizontalStepLaunch` or a `FusedHorizontalStep`"))
 
     return SplitExplicitTimeDiscretization(
         substeps,
