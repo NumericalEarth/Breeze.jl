@@ -225,7 +225,7 @@ function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics, microphys
     centers = NamedTuple(name => CenterField(grid) for name in (:B, :Bᴸ, :P, :ωᴮ, :b_θ, :b_qᵛ, :b_qˡ, :ĉᵖΠ,
                                                      cell_saturation_field_names...))
     surface = NamedTuple(name => Oceananigans.Fields.Field{Center, Center, Nothing}(grid) for name in (:Bˢ, :Pˢ))
-    return merge(centers, surface, (b_qⁱ = ice_center_field(grid, microphysics, ZeroField), ΔN²ᴸ = ZFaceField(grid),
+    return merge(centers, surface, (b_qⁱ = ice_center_field(grid, microphysics, ZeroField), ΔN²ᴸ = ZFaceField(grid), N²ᵇ = ZFaceField(grid),
                            stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
 end
 

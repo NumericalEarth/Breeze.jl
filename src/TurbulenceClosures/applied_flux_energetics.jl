@@ -99,7 +99,9 @@ compute_buoyancy_derivatives!(fields, model, parameters = :xyz) = nothing
 # on the state of their own cell, whose halos are filled
 function compute_buoyancy_derivatives!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, model, parameters = :xyz)
     grid = model.grid
-    launch!(grid.architecture, grid, parameters, _compute_buoyancy_derivatives!, fields.cloud, grid, applied_flux_state(model))
+    s = applied_flux_state(model)
+    launch!(grid.architecture, grid, parameters, _compute_buoyancy_derivatives!, fields.cloud, grid, s)
+    launch!(grid.architecture, grid, parameters, _store_applied_stratification!, fields.cloud, grid, s)
     return nothing
 end
 
@@ -116,7 +118,17 @@ end
     return MoistureMassFractions(q.vapor + (qᵛᵉ - qᵛᵉₛ), q.liquid, q.ice)
 end
 
-@inline function applied_stratificationᶜᶜᶠ(i, j, k, grid, s, cl)
+# The stratification N²ᵇ of the applied fluxes at the interior faces. Every pass of the static stability and the conversions of
+# both cells beside a face read it. It is stored with the buoyancy derivatives of an evaluation of the closure fields, and
+# again for the state that the implicit solves produced
+@inline applied_stratificationᶜᶜᶠ(i, j, k, grid, s, cl) = @inbounds cl.N²ᵇ[i, j, k]
+
+@kernel function _store_applied_stratification!(cl, grid, s)
+    i, j, k = @index(Global, NTuple)
+    @inbounds cl.N²ᵇ[i, j, k] = evaluated_applied_stratificationᶜᶜᶠ(i, j, max(k, 2), grid, s, cl)
+end
+
+@inline function evaluated_applied_stratificationᶜᶜᶠ(i, j, k, grid, s, cl)
     @inbounds begin
         ρ⁺ = s.ρ[i, j, k]
         ρ⁻ = s.ρ[i, j, k-1]
@@ -639,6 +651,7 @@ function AtmosphereModels.closure_after_implicit_solves!(closure_fields::Applied
     cl = closure_fields.subgrid_cloud.cloud
     s = applied_flux_state(model)
     fill_halo_regions!((model.momentum.ρu, model.momentum.ρv))
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _store_applied_stratification!, cl, grid, s)
     @apply_regionally launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl,
                               closure_fields.subgrid_cloud.budget, grid, closure, s,
                               closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv,

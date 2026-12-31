@@ -135,6 +135,30 @@ end
     end
 end
 
+@testset "The stored stratification of the applied fluxes follows the state" begin
+    model = moist_tke_column(path = :shoc, surface_fluxes = true)
+    cl = model.closure_fields.subgrid_cloud.cloud
+    evaluated(k) = Breeze.TurbulenceClosures.evaluated_applied_stratificationᶜᶜᶠ(1, 1, k, model.grid,
+                                                                                 Breeze.TurbulenceClosures.applied_flux_state(model), cl)
+    stratification() = [evaluated(k) for k in 2:size(model.grid, 3)]
+    first_state = stratification()
+    @test budget_column(cl.N²ᵇ)[2:end-1] == first_state
+    time_step!(model, 10)
+    @test budget_column(cl.N²ᵇ)[2:end-1] == stratification()
+
+    # An evaluation of the closure fields stores that of a new state, and so do the implicit solves for the state they produced
+    set!(model; θ = z -> 299 + 0.004z)
+    new_state = stratification()
+    @test !(new_state ≈ first_state)
+    @test budget_column(cl.N²ᵇ)[2:end-1] == new_state
+    ρθ = parent(model.formulation.potential_temperature_density)
+    ρθ .*= reshape(range(1, 1.01, length = length(ρθ)), size(ρθ))
+    solved_state = stratification()
+    @test !(solved_state ≈ new_state)
+    Breeze.AtmosphereModels.closure_after_implicit_solves!(model.closure_fields, model.closure, model, 10.0)
+    @test budget_column(cl.N²ᵇ)[2:end-1] == solved_state
+end
+
 # `ρ` is the density of the stage's solves and conversions: the reference density of anelastic dynamics, the total
 # density at the start of the stage of compressible dynamics
 function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
