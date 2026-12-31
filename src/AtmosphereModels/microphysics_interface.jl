@@ -1683,7 +1683,7 @@ $(TYPEDEF)
 
 Evaluate the sedimentation of condensate content in a kernel over cells, each cell forming the
 content of its two neighbors and the mass fluxes of its two faces for itself
-([`sedimentation_content_tendency`](@ref)).
+(`sedimentation_content_tendency`).
 """
 struct CellwiseSedimentation end
 
@@ -1769,8 +1769,8 @@ end
 # cost. The loop therefore carries each condensate's stencil in a `ColumnWindow`, which the
 # flux functions index like the field, and loads one new level per face. The values are the
 # field's, so the fluxes are unchanged.
-struct ColumnWindow{N, T}
-    values :: NTuple{N, T}
+struct ColumnWindow{V}
+    values :: V  # a tuple
     below :: Int # `values[n]` is the value at level `below + n`
 end
 
@@ -1781,7 +1781,7 @@ Base.@propagate_inbounds Base.getindex(window::ColumnWindow, i, j, k) = window.v
 @inline ColumnWindow(field, i, j, first_level, ::Val{N}) where N =
     ColumnWindow(ntuple(n -> @inbounds(field[i, j, first_level - 1 + n]), Val(N)), first_level - 1)
 
-@inline function raised(window::ColumnWindow{N}, field, i, j) where N
+@inline function raised(window::ColumnWindow{<:NTuple{N, Any}}, field, i, j) where N
     below = window.below + 1
     @inbounds top = field[i, j, below + N]
     return ColumnWindow((Base.tail(window.values)..., top), below)
@@ -1896,7 +1896,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Add to `φ` the sedimentation tendency of the thermodynamic variable in every cell of column
 `(i, j)`, times `Δt` (or the tendency itself for `Δt = nothing`): what
-[`sedimentation_content_tendency`](@ref) returns cell by cell, with `face_mass_fluxes(i, j, k,
+`sedimentation_content_tendency` returns cell by cell, with `face_mass_fluxes(i, j, k,
 grid, condensate, wᵗ, ρ)` returning a condensate's `(F(W), F(wᵗ))` through face `k`
 (`explicit_condensate_face_mass_fluxes` or `implicit_condensate_face_mass_fluxes`). The loop
 runs upward and carries the fluxes of the lower face and the contents of the cells below and at
