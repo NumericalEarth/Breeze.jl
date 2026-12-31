@@ -421,7 +421,7 @@ end
 
 # A traced kernel takes no data-dependent branch, and the cellwise kernel is the one Reactant's
 # tests cover.
-sedimentation_kernel_layout(::Oceananigans.Architectures.ReactantState) = CellwiseSedimentation()
+sedimentation_kernel_layout(::ReactantState) = CellwiseSedimentation()
 
 launch_sedimentation_tendency!(::CellwiseSedimentation, arch, grid, args...) =
     launch!(arch, grid, :xyz, _add_sedimentation_tendency!, args...)

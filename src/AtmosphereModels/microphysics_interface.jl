@@ -1734,7 +1734,7 @@ end
     return falls && stencil_holds_mass(i, j, k, flux_stencil_buffer(condensate.advection), condensate.specific_humidity)
 end
 
-@inline flux_stencil_buffer(advection) = Oceananigans.Grids.required_halo_size_z(advection)
+@inline flux_stencil_buffer(advection) = required_halo_size_z(advection)
 @inline flux_stencil_buffer(::Nothing) = 0
 
 @inline function stencil_holds_mass(i, j, k, buffer, q)
@@ -1762,6 +1762,109 @@ end
                                           Base.tail(F⁻), Base.tail(F⁺), c⁻, c⁰, c⁺)
     return Φ⁻ + rest⁻, Φ⁺ + rest⁺
 end
+
+# The explicit fluxes of a face reconstruct the humidity from a stencil of cells, and the stencils
+# of successive faces overlap in all but one cell. A kernel over columns that indexes the field
+# loads every cell of the stencil at every face; in a memory-bound kernel that is most of its
+# cost. The loop therefore carries each condensate's stencil in a `ColumnWindow`, which the
+# flux functions index like the field, and loads one new level per face. The values are the
+# field's, so the fluxes are unchanged.
+struct ColumnWindow{N, T}
+    values :: NTuple{N, T}
+    below :: Int # `values[n]` is the value at level `below + n`
+end
+
+Base.@propagate_inbounds Base.getindex(window::ColumnWindow, i, j, k) = window.values[k - window.below]
+
+# The window of `field` that holds levels `first_level` to `first_level + N - 1`, and the one a
+# level higher
+@inline ColumnWindow(field, i, j, first_level, ::Val{N}) where N =
+    ColumnWindow(ntuple(n -> @inbounds(field[i, j, first_level - 1 + n]), Val(N)), first_level - 1)
+
+@inline function raised(window::ColumnWindow{N}, field, i, j) where N
+    below = window.below + 1
+    @inbounds top = field[i, j, below + N]
+    return ColumnWindow((Base.tail(window.values)..., top), below)
+end
+
+# A `SedimentingCondensate` in a column loop: the humidity and the reconstruction limiter (or
+# `nothing`) as windows around a face.
+struct WindowedCondensate{W, Q, L, D, P, A}
+    velocity :: W
+    specific_humidity :: Q
+    limiter :: L
+    density :: D
+    liquid_fraction :: P
+    advection :: A
+end
+
+# Twice the stencil buffer of the scheme: the cells `k - B` to `k + B - 1` a flux through face k reads
+@inline stencil_width(::AbstractAdvectionScheme{B}) where B = Val(2B)
+@inline stencil_width(advection::FluxFormAdvection) = stencil_width(advection.z)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the field that limits the reconstructions of `advection` cell by cell, or `nothing`.
+Implemented in `Breeze.Advection` for bounds-preserving WENO.
+"""
+@inline reconstruction_limiter(advection) = nothing
+
+# What a column loop carries for each condensate at face k, and its update on moving to the next
+# face: the condensates themselves unless `mass_fluxes` reconstructs from a stencil.
+@inline column_condensates(mass_fluxes, i, j, k, grid, condensates) = condensates
+@inline raised_condensates(mass_fluxes, i, j, k, grid, carried, condensates) = condensates
+
+@inline column_condensates(::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, ::Tuple{}) = ()
+@inline column_condensates(f::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, condensates::Tuple) =
+    (windowed_condensate(i, j, k, first(condensates), first(condensates).advection),
+     column_condensates(f, i, j, k, grid, Base.tail(condensates))...)
+
+@inline raised_condensates(::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, ::Tuple{}, ::Tuple{}) = ()
+@inline raised_condensates(f::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, carried::Tuple, condensates::Tuple) =
+    (raised_condensate(i, j, first(carried), first(condensates)),
+     raised_condensates(f, i, j, k, grid, Base.tail(carried), Base.tail(condensates))...)
+
+@inline windowed_condensate(i, j, k, condensate, ::Nothing) = condensate
+@inline raised_condensate(i, j, carried::SedimentingCondensate, condensate) = condensate
+
+@inline function windowed_condensate(i, j, k, c, advection)
+    width = stencil_width(advection)
+    q = ColumnWindow(c.specific_humidity, i, j, k - half(width), width)
+    θ = limiter_window(reconstruction_limiter(advection), i, j, k)
+    return WindowedCondensate(c.velocity, q, θ, c.density, c.liquid_fraction, advection)
+end
+
+@inline half(::Val{N}) where N = N ÷ 2
+@inline limiter_window(::Nothing, i, j, k) = nothing
+@inline limiter_window(θ, i, j, k) = ColumnWindow(θ, i, j, k - 1, Val(2))
+
+@inline function raised_condensate(i, j, carried::WindowedCondensate, c)
+    q = raised(carried.specific_humidity, c.specific_humidity, i, j)
+    θ = raised_limiter(carried.limiter, reconstruction_limiter(c.advection), i, j)
+    return WindowedCondensate(c.velocity, q, θ, c.density, c.liquid_fraction, c.advection)
+end
+
+@inline raised_limiter(::Nothing, ::Nothing, i, j) = nothing
+@inline raised_limiter(window, θ, i, j) = raised(window, θ, i, j)
+
+@inline explicit_condensate_face_mass_fluxes(i, j, k, grid, condensate::WindowedCondensate, wᵗ, ρ) =
+    limited_face_mass_fluxes(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity,
+                             condensate.specific_humidity, condensate.limiter)
+
+# A scheme with a limiter takes it as a last argument
+@inline limited_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q, ::Nothing) =
+    sedimentation_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q)
+@inline limited_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q, θ) =
+    sedimentation_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q, θ)
+
+@inline function moves_content(::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, condensate::WindowedCondensate, wᵗ, ρ)
+    @inbounds falls = condensate.velocity[i, j, k] != 0
+    return falls & any_nonzero(condensate.specific_humidity.values)
+end
+
+@inline any_nonzero(::Tuple{}) = false
+@inline any_nonzero(values::Tuple) = (first(values) != 0) | any_nonzero(Base.tail(values))
 
 # Whether any condensate moves mass through a face
 @inline any_mass_flux(::Tuple{}) = false
@@ -1810,12 +1913,14 @@ runs upward and carries the fluxes of the lower face and the contents of the cel
     # At k = 1 and k = Nz the cell's own content replaces the halo, as in the cellwise tendency.
     c⁰ = condensate_content(i, j, 1, args...)
     c⁻ = c⁰
-    F⁻ = face_mass_fluxes(layout, i, j, 1, grid, condensates, wᵗ, mass_fluxes, ρ)
+    falling = column_condensates(mass_fluxes, i, j, 1, grid, condensates)
+    F⁻ = face_mass_fluxes(layout, i, j, 1, grid, falling, wᵗ, mass_fluxes, ρ)
     ρᶠ⁻ = densityᶜᶜᶠ(i, j, 1, grid, ρ)
 
     for k in 1:Nz
         c⁺ = k == Nz ? c⁰ : condensate_content(i, j, k + 1, args...)
-        F⁺ = face_mass_fluxes(layout, i, j, k + 1, grid, condensates, wᵗ, mass_fluxes, ρ)
+        falling = raised_condensates(mass_fluxes, i, j, k + 1, grid, falling, condensates)
+        F⁺ = face_mass_fluxes(layout, i, j, k + 1, grid, falling, wᵗ, mass_fluxes, ρ)
         ρᶠ⁺ = densityᶜᶜᶠ(i, j, k + 1, grid, ρ)
 
         tendency = carried_content_tendency(i, j, k, grid, condensates, wᵗ, ρ, ρᵈ, F⁻, F⁺, ρᶠ⁻, ρᶠ⁺, c⁻, c⁰, c⁺)
@@ -1844,12 +1949,14 @@ end
     c⁻ = c⁰
     known⁻ = false
     known⁰ = true
-    F⁻ = face_mass_fluxes(layout, i, j, 1, grid, condensates, wᵗ, mass_fluxes, ρ)
+    falling = column_condensates(mass_fluxes, i, j, 1, grid, condensates)
+    F⁻ = face_mass_fluxes(layout, i, j, 1, grid, falling, wᵗ, mass_fluxes, ρ)
     ρᶠ⁻ = densityᶜᶜᶠ(i, j, 1, grid, ρ)
     active⁻ = any_mass_flux(F⁻)
 
     for k in 1:Nz
-        F⁺ = face_mass_fluxes(layout, i, j, k + 1, grid, condensates, wᵗ, mass_fluxes, ρ)
+        falling = raised_condensates(mass_fluxes, i, j, k + 1, grid, falling, condensates)
+        F⁺ = face_mass_fluxes(layout, i, j, k + 1, grid, falling, wᵗ, mass_fluxes, ρ)
         ρᶠ⁺ = densityᶜᶜᶠ(i, j, k + 1, grid, ρ)
         active⁺ = any_mass_flux(F⁺)
 

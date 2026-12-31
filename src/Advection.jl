@@ -181,12 +181,16 @@ end
 # Face k alone: its left state is limited by cell k − 1 and its right state by cell k, whichever
 # of the two cells asks, so the pair equals the one `sedimentation_mass_fluxes` returns for the
 # upper face of cell k − 1 and for the lower face of cell k.
-@inline function AtmosphereModels.sedimentation_face_mass_fluxes(i, j, k, grid, advection::BoundsPreservingWENO, wᵗ, wˢ, q)
+@inline function AtmosphereModels.sedimentation_face_mass_fluxes(i, j, k, grid, advection::BoundsPreservingWENO, wᵗ, wˢ, q,
+                                                                 θ = advection.bounds.reconstruction_limiter)
     w = SumOfArrays{2}(wᵗ, wˢ)
-    cᴸ, cᴿ = bounded_face_reconstruction(i, j, k, grid, advection, q)
+    cᴸ, cᴿ = bounded_face_reconstruction(i, j, k, grid, advection, q, θ)
     return (bounded_sedimentation_mass_flux(i, j, k, grid, advection, w,  q, cᴸ, cᴿ),
             bounded_sedimentation_mass_flux(i, j, k, grid, advection, wᵗ, q, cᴸ, cᴿ))
 end
+
+# The humidity `q` and the limiter `θ` may be `AtmosphereModels.ColumnWindow`s around the face.
+@inline AtmosphereModels.reconstruction_limiter(advection::BoundsPreservingWENO) = advection.bounds.reconstruction_limiter
 
 # Face flux from the limited reconstructions `cᴸ`, `cᴿ`, with the explicit CFL scaling that
 # `div_ρUc` applies under adaptive implicit vertical advection.
@@ -220,9 +224,7 @@ end
 
 # The limited reconstructions `(cᴸ, cᴿ)` of `c` at face k alone, as `bounded_face_reconstructions`
 # forms them for the lower face of cell k and the upper face of cell k − 1.
-@inline function bounded_face_reconstruction(i, j, k, grid, advection::BoundsPreservingWENO, c)
-    θ = advection.bounds.reconstruction_limiter
-
+@inline function bounded_face_reconstruction(i, j, k, grid, advection::BoundsPreservingWENO, c, θ)
     cᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, LeftBias,  c)
     cᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, RightBias, c)
 
