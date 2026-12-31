@@ -222,3 +222,39 @@ end
         @test minimum(c) ≥ -10 * eps(FT)
     end
 end
+
+# The scalars' fluxes share storage with workspaces of the acoustic loop, so neither may rely on what the other
+# left there: overwriting that storage with NaN between steps changes nothing.
+@testset "Storage of the face fluxes [$(FT), $kind]" for FT in test_float_types(), kind in (:flat, :terrain, :slice)
+    Oceananigans.defaults.FloatType = FT
+    label, scheme = first(face_flux_test_schemes(FT))
+    reference = face_flux_test_model(FT, kind, scheme)
+    model = face_flux_test_model(FT, kind, scheme; face_flux_scalar_advection=true)
+    poisoned = face_flux_test_model(FT, kind, scheme; face_flux_scalar_advection=true)
+
+    (; scalar, transport) = poisoned.timestepper.scalar_mass_fluxes
+    substepper = poisoned.timestepper.substepper
+    @test scalar.z === substepper.vertical_solver_source_term
+
+    if kind === :terrain
+        gradients = substepper.perturbation_pressure_gradient
+        @test (scalar.x, scalar.y) === (gradients.old.x, gradients.old.y)
+        @test (transport.x, transport.y) === (gradients.predictor.x, gradients.predictor.y)
+    else
+        @test isnothing(transport)
+    end
+
+    storage = isnothing(transport) ? values(scalar) : (values(scalar)..., values(transport)...)
+
+    for _ in 1:3
+        foreach(f -> fill!(parent(f), NaN), storage)
+        time_step!(poisoned, 20)
+        time_step!(model, 20)
+        time_step!(reference, 20)
+    end
+
+    for (c, cᵖ, cʳ) in zip(Oceananigans.prognostic_fields(model), Oceananigans.prognostic_fields(poisoned), Oceananigans.prognostic_fields(reference))
+        @test Array(interior(cᵖ)) == Array(interior(c))
+        @test Array(interior(c)) ≈ Array(interior(cʳ)) rtol = sqrt(eps(FT))
+    end
+end

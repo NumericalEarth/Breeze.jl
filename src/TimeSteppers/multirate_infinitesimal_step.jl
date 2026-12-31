@@ -108,9 +108,10 @@ its `Δt` is known. Both modes are described in the
 `face_flux_scalar_advection = true` computes the advective mass fluxes of each moisture and tracer
 field once per face, into three face fields the scalars share, and differences them in the
 tendency kernel (see `FaceFluxScalarTendencies`), instead of reconstructing the fluxes through
-both faces of every cell in that kernel. The horizontal mass fluxes of the air are formed once per
-stage, in two more face fields, and shared by the scalars. The tendencies agree to rounding. It
-needs `post_loop_scalar_tendencies = true`.
+both faces of every cell in that kernel. The fluxes take workspaces of the acoustic loop. On
+terrain-following grids these also hold the horizontal mass fluxes of the air, formed once per stage
+for all the scalars, and nothing is allocated; on other grids the horizontal fluxes take two fields
+of their own. The tendencies agree to rounding. It needs `post_loop_scalar_tendencies = true`.
 
 `shared_limiter_stencils = true` refreshes the limiter of bounds-preserving WENO from one evaluation
 of the smoothness indicators per cell and direction for both of the cell's edge values, which
@@ -202,7 +203,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                       rounding, Uⁿ, accumulators, fast_tendency, scalar_tendencies, step_start,
                                       transport_density_accumulator_storage(storage, grid, U⁰, fold, s), residual, transport_mass_fluxes,
                                       Ref(stage_ref_value(arch, storage, rounding, stage)),
-                                      scalar_mass_flux_storage(face_flux_scalar_advection, scalar_tendencies, grid),
+                                      scalar_mass_flux_storage(face_flux_scalar_advection, scalar_tendencies, grid, substepper),
                                       scalar_limiter_update(shared_limiter_stencils),
                                       validate_sedimentation_layout(sedimentation_layout, arch))
 end
@@ -1568,15 +1569,26 @@ validate_sedimentation_layout(::ColumnwiseSedimentation, ::ReactantState) =
 face_flux_build(::Nothing, kernel) = kernel
 face_flux_build(storage, kernel) = FaceFluxScalarTendencies(kernel, storage.scalar, storage.transport)
 
-scalar_mass_flux_storage(face_fluxes::Bool, scalar_tendencies, grid) =
-    face_fluxes ? scalar_mass_flux_storage(scalar_tendencies, grid) : nothing
+scalar_mass_flux_storage(face_fluxes::Bool, scalar_tendencies, grid, substepper) =
+    face_fluxes ? scalar_mass_flux_storage(scalar_tendencies, grid, substepper) : nothing
 
-# The fluxes of one scalar through every face, and the horizontal mass fluxes of the air that the scalars share
-scalar_mass_flux_storage(::PostLoopScalarTendencies, grid) =
-    (scalar = (x = XFaceField(grid), y = YFaceField(grid), z = ZFaceField(grid)),
-     transport = (x = XFaceField(grid), y = YFaceField(grid)))
+# The fluxes of one scalar through every face, and the horizontal mass fluxes of the air that the scalars share.
+# They live from the start of a post-loop build to its end, so they take workspaces of the acoustic loop that every
+# substep writes before it reads them: the right-hand side of the vertical solve and, over terrain, the stored
+# gradients of the perturbation pressure. The momentum perturbations are not free: they may hold the residuals the
+# next stage starts from (see `stage_residual_storage`).
+scalar_mass_flux_storage(::PostLoopScalarTendencies, grid, substepper) =
+    scalar_mass_flux_storage(substepper.perturbation_pressure_gradient, substepper.vertical_solver_source_term, grid)
 
-scalar_mass_flux_storage(scalar_tendencies, grid) =
+scalar_mass_flux_storage(gradients::NamedTuple, z, grid) =
+    (scalar = (x = gradients.old.x, y = gradients.old.y, z = z),
+     transport = (x = gradients.predictor.x, y = gradients.predictor.y))
+
+# Without the stored gradients the horizontal fluxes of the scalar take two fields of their own, and
+# each scalar forms the mass fluxes of the air anew.
+scalar_mass_flux_storage(::Nothing, z, grid) = (scalar = (x = XFaceField(grid), y = YFaceField(grid), z = z), transport = nothing)
+
+scalar_mass_flux_storage(scalar_tendencies, grid, substepper) =
     throw(ArgumentError("face_flux_scalar_advection = true needs post_loop_scalar_tendencies = true: " *
                         "the scalar tendencies built in `update_state!` do not use it."))
 
