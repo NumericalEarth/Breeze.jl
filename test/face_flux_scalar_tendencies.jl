@@ -201,7 +201,7 @@ end
     # The faster paths are the defaults, but for tendencies built before the loop, which have no face fluxes
     default = face_flux_test_model(FT, :flat, scheme).timestepper
     @test default.scalar_mass_fluxes isa NamedTuple{(:scalar, :transport)}
-    @test default.limiter_update isa Breeze.AtmosphereModels.SharedStencilLimiterUpdate
+    @test (default.limiter_update isa Breeze.AtmosphereModels.SharedStencilLimiterUpdate) == (default_arch isa GPU)
     @test isnothing(face_flux_test_model(FT, :flat, scheme; post_loop_scalar_tendencies=false).timestepper.scalar_mass_fluxes)
 end
 

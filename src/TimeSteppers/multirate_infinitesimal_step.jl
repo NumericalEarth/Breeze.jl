@@ -14,7 +14,7 @@ using Breeze.RoundingTreatments: rounding_error
 
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
 using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
-using Oceananigans.Architectures: ReactantState, child_architecture
+using Oceananigans.Architectures: GPU, ReactantState, child_architecture
 using Oceananigans.Grids: topology, Periodic, Flat
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
 using Oceananigans.Utils: launch!, KernelParameters, sum_of_velocities, AdaptiveVerticallyImplicitDiscretization
@@ -106,7 +106,7 @@ its `Δt` is known. Both modes are described in the
 [Compressible dynamics](@ref Compressible-section) section of the documentation.
 
 The next three options each choose between two paths that agree to rounding, and default to the faster
-one. On `ReactantState`, where they are not timed, they default to the other.
+one on the architecture. On `ReactantState`, where they are not timed, they default to the other.
 
 `face_flux_scalar_advection = true` (default with `post_loop_scalar_tendencies = true`, which it needs)
 computes the advective mass fluxes of each moisture and tracer field once per face, into three face
@@ -116,9 +116,9 @@ workspaces of the acoustic loop. On terrain-following grids these also hold the 
 of the air, formed once per stage for all the scalars, and nothing is allocated; on other grids the
 horizontal fluxes take two fields of their own.
 
-`shared_limiter_stencils = true` (default) refreshes the limiter of bounds-preserving WENO from one
+`shared_limiter_stencils = true` (default on GPUs) refreshes the limiter of bounds-preserving WENO from one
 evaluation of the smoothness indicators per cell and direction for both of the cell's edge values
-(see `SharedStencilLimiterUpdate`); `false` evaluates them once for each edge value.
+(see `SharedStencilLimiterUpdate`); `false` (default elsewhere: a CPU gains nothing) evaluates them once for each edge value.
 
 `sedimentation_layout` sets how the kernels that sediment the condensates' energy traverse the grid:
 `ColumnwiseSedimentation()` (default) loops over each column and forms the fluxes once per face, and
@@ -1570,12 +1570,13 @@ AtmosphereModels.scalar_limiter_update(ts::MultirateInfinitesimalStep) = ts.limi
 AtmosphereModels.sedimentation_kernel_layout(ts::MultirateInfinitesimalStep) = ts.sedimentation_layout
 
 # The defaults of the options with a faster path. They are timed on CPUs and GPUs, not on `ReactantState`.
+# The shared stencils of the limiter gain nothing on a CPU.
 face_fluxes_by_default(scalar_tendencies, arch) = false
 face_fluxes_by_default(::PostLoopScalarTendencies, arch) = true
 face_fluxes_by_default(::PostLoopScalarTendencies, ::ReactantState) = false
 
-shared_limiter_stencils_by_default(arch) = true
-shared_limiter_stencils_by_default(::ReactantState) = false
+shared_limiter_stencils_by_default(arch) = false
+shared_limiter_stencils_by_default(::GPU) = true
 
 default_sedimentation_layout(arch) = ColumnwiseSedimentation()
 default_sedimentation_layout(::ReactantState) = CellwiseSedimentation()
