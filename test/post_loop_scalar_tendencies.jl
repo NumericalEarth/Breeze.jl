@@ -598,7 +598,7 @@ using Breeze.TimeSteppers: post_loop_scalar_tendency_kernel
 
     # The tendencies as the first stage builds them, with a mass flux that no layout corrects:
     # the whole of each...
-    ts.stage[] = 1
+    @test ts.stage[].index == 1
     names = scalar_prognostic_names(model)
     zero_scalar_tendencies!() = foreach(name -> fill!(parent(ts.Gⁿ[name]), 0), names)
     tracer_density_to_specific!(model)

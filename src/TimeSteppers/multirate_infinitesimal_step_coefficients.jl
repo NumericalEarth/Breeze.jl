@@ -131,7 +131,7 @@ function strong_stability_coefficient(α, β, γ)
     absolutely_monotonic(1e-9, 1e-12) || return 0.0
 
     # The radius is bisected without a tolerance, so that the result never exceeds it: `Δt / C` is
-    # the interval sinks are budgeted over (`AtmosphereModels.stage_time_step`), and a sink that
+    # the sink budget interval for recombined tendencies (`forward_euler_time_step`). A sink that
     # takes all of a species over an interval shorter than the forward-Euler step that applies it
     # takes more than all of it. A tolerance of 1e-12 overestimates `C` by as many parts in 1e12
     # as the inverse of the slope of the entry that changes sign: 4 to 15 for the sets below.
@@ -266,9 +266,9 @@ end
 # order coupled, `β` diagonal and `α`, `γ` on the first subdiagonal only, as `:LowStorageMIS52`: for a variable with no
 # fast tendency, stage i is
 #
-#     Yᵢ = (1 - wᵢ) Uⁿ + wᵢ [Yᵢ₋₁ + (βᵢᵢ / wᵢ) Δt S(Yᵢ₋₁)],   wᵢ = αᵢ,ᵢ₋₁ + γᵢ,ᵢ₋₁ ∈ [0, 1],
+#     Yᵢ = (1 - ψᵢ) Uⁿ + ψᵢ [Yᵢ₋₁ + (βᵢᵢ / ψᵢ) Δt S(Yᵢ₋₁)],   ψᵢ = αᵢ,ᵢ₋₁ + γᵢ,ᵢ₋₁ ∈ [0, 1],
 #
-# a convex combination of Uⁿ and one forward-Euler step of length (βᵢᵢ / wᵢ) Δt ≤ Δt / r from the stage before, with r
+# a convex combination of Uⁿ and one forward-Euler step of length (βᵢᵢ / ψᵢ) Δt ≤ Δt / r from the stage before, with r
 # the strong-stability coefficient. Two registers (Uⁿ and the tendency) suffice, as for Wicker–Skamarock RK3 (see
 # `TwoRegisterStorage`). The start states of the fast integration are not constrained to be convex: the
 # sets with four and more stages start stage 2 from Uⁿ - |α₂₁| ΔY₁.
