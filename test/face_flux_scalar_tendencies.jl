@@ -12,13 +12,17 @@ using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, material
                               update_bounds_preserving_limiter!
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Operators: Vᶜᶜᶜ
-using Random
 using Test
 
 divergence!(G, args...) = set!(G, KernelFunctionOperation{Center, Center, Center}(div_ρUc, G.grid, args...))
 
-function random_field!(field, offset, amplitude=1)
-    set!(field, (args...) -> offset + amplitude * (rand() - 1/2))
+# Grid-scale noise in offset ± amplitude / 2, reproducible without a random number generator: a hash of
+# the node and of the number of the field
+const noisy_fields = Ref(0)
+
+function noisy_field!(field, offset, amplitude=1)
+    n = noisy_fields[] += 1
+    set!(field, (nodes...) -> offset + amplitude * (hash((n, nodes...)) / typemax(UInt) - 1/2))
     fill_halo_regions!(field)
     return field
 end
@@ -28,17 +32,16 @@ agree(a, b, FT) = maximum(abs, a .- b) ≤ 200 * eps(FT) * max(maximum(abs, b), 
 
 @testset "Tracer mass fluxes computed once per face [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
-    Random.seed!(123)
     grid = RectilinearGrid(default_arch; size=(8, 8, 8), halo=(6, 6, 6), x=(0, 1), y=(0, 2), z=(0, 3),
                            topology=(Periodic, Bounded, Bounded))
 
-    ρ = random_field!(CenterField(grid), 1)
-    U = (u = random_field!(XFaceField(grid), 0), v = random_field!(YFaceField(grid), 0), w = random_field!(ZFaceField(grid), 0))
+    ρ = noisy_field!(CenterField(grid), 1)
+    U = (u = noisy_field!(XFaceField(grid), 0), v = noisy_field!(YFaceField(grid), 0), w = noisy_field!(ZFaceField(grid), 0))
     fluxes = tracer_mass_flux_fields(grid)
     from_both_faces, from_fluxes = CenterField(grid), CenterField(grid)
 
     @testset "$(summary(scheme))" for scheme in (Centered(order=2), UpwindBiased(order=5), WENO(order=5), WENO(order=9))
-        c = random_field!(CenterField(grid), 0)
+        c = noisy_field!(CenterField(grid), 0)
         advection = materialize_advection(scheme, grid)
         divergence!(from_both_faces, advection, ρ, U, c)
         compute_tracer_mass_fluxes!(fluxes, grid, advection, ρ, U, c)
@@ -49,7 +52,7 @@ agree(a, b, FT) = maximum(abs, a .- b) ≤ 200 * eps(FT) * max(maximum(abs, b), 
     # Bounds-preserving WENO: one upwind reconstruction per face against both sides of both faces.
     # The tracer sits at the bounds in part of the domain and outside them elsewhere, so the limiter acts.
     @testset "WENO(order=5, bounds=(0, 1)) [$label]" for (label, c₀, amplitude) in (("within", 0.5, 0.9), ("at the bounds", 0.5, 3))
-        c = random_field!(CenterField(grid), c₀, amplitude)
+        c = noisy_field!(CenterField(grid), c₀, amplitude)
         label == "at the bounds" && (parent(c) .= clamp.(parent(c), 0, 1))
         advection = materialize_advection(WENO(order=5, bounds=(0, 1)), grid)
         update_bounds_preserving_limiter!(advection, grid, c, nothing, nothing)
@@ -126,7 +129,6 @@ face_flux_test_schemes(FT) = (
 
 @testset "Scalar tendencies from face fluxes [$(FT), $kind]" for FT in test_float_types(), kind in (:flat, :terrain, :slice)
     Oceananigans.defaults.FloatType = FT
-    Random.seed!(123)
 
     @testset "$label" for (label, scheme) in test_sweep(face_flux_test_schemes(FT); representatives = kind === :flat ? 4 : 1)
         model = face_flux_test_model(FT, kind, scheme)
@@ -152,7 +154,7 @@ face_flux_test_schemes(FT) = (
         _, C₂ = built_scalar_tendencies(model, FaceFluxScalarTendencies(split, fluxes), C)
         @test all(agree(c₂, c₁, FT) for (c₁, c₂) in zip(C₁, C₂))
 
-        R = (u = random_field!(XFaceField(grid), 0, 100), v = random_field!(YFaceField(grid), 0, 100), w = random_field!(ZFaceField(grid), 0, 100))
+        R = (u = noisy_field!(XFaceField(grid), 0, 100), v = noisy_field!(YFaceField(grid), 0, 100), w = noisy_field!(ZFaceField(grid), 0, 100))
         consistent = MassConsistentScalarTendencies(split, R)
         _, C₃ = built_scalar_tendencies(model, consistent, C)
         _, C₄ = built_scalar_tendencies(model, FaceFluxScalarTendencies(consistent, fluxes), C)
