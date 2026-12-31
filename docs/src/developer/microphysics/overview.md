@@ -259,8 +259,9 @@ acoustic path, whose implicit thermodynamic transport runs inside the substep lo
 splitting difference). Rain-out thus leaves latent warming aloft and pre-cools
 the layer that later evaporates the arriving rain, the mechanism that builds cold pools.
 
-Both terms run in kernels of their own, over columns rather than cells
-(`ColumnwiseSedimentation`, the default of `sedimentation_kernel_layout`). A cell's tendency reads
+Both terms run in kernels of their own, over cells by default (`CellwiseSedimentation`).
+`MultirateInfinitesimalStep` can run them over columns instead, with
+`sedimentation_layout = ColumnwiseSedimentation()`, except on `ReactantState`. A cell's tendency reads
 the content of three cells and the mass fluxes of two faces, and the flux through a face is the
 same for the two cells that share it, so a loop up a column forms every content and every face
 flux once, carries each flux stencil in registers, and skips what is identically zero: a
@@ -269,7 +270,6 @@ content fluxes cancel), a flux whose stencil holds no mass, the reconstruction o
 velocity draws from, and the content of a cell through whose faces nothing moves. The arithmetic
 of every cell is that of `sedimentation_tendency`, so the two layouts agree to the rounding of the
 reconstructions' fused multiply-adds, and bit for bit where the compiler contracts them alike.
-`CellwiseSedimentation` keeps the kernel over cells; Reactant uses it.
 
 ### Bottom Precipitation Flux
 

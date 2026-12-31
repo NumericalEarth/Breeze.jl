@@ -377,7 +377,7 @@ finite-step error.
 """
 function implicit_sedimentation_step!(model, Δt, velocities, formulation = model.formulation,
                                       ρ = total_density(model.dynamics),
-                                      layout = sedimentation_kernel_layout(model.grid.architecture))
+                                      layout = sedimentation_kernel_layout(model.timestepper))
     condensates = values(model.sedimentation)
     implicit_sedimentation(condensates) || return nothing
     grid = model.grid
@@ -408,7 +408,7 @@ kernel's register use and cut its occupancy for every cell, whether or not anyth
 there. A no-op when no condensate sediments.
 """
 function add_sedimentation_tendency!(G, model, tracer_transport_velocity,
-                                     layout = sedimentation_kernel_layout(model.grid.architecture))
+                                     layout = sedimentation_kernel_layout(model.timestepper))
     condensates = values(model.sedimentation)
     isempty(condensates) && return nothing
     grid = model.grid
@@ -418,10 +418,6 @@ function add_sedimentation_tendency!(G, model, tracer_transport_velocity,
             specific_prognostic_moisture(model), model.temperature)
     return nothing
 end
-
-# A traced kernel takes no data-dependent branch, and the cellwise kernel is the one Reactant's
-# tests cover.
-sedimentation_kernel_layout(::ReactantState) = CellwiseSedimentation()
 
 launch_sedimentation_tendency!(::CellwiseSedimentation, arch, grid, args...) =
     launch!(arch, grid, :xyz, _add_sedimentation_tendency!, args...)

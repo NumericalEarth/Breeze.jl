@@ -175,7 +175,7 @@ using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Oceananigans, Center, Face, CenterField, fields
 using Oceananigans.Advection: AbstractAdvectionScheme, FluxFormAdvection
-using Oceananigans.Architectures: ReactantState, GPU, device
+using Oceananigans.Architectures: GPU, device
 using Oceananigans.Grids: required_halo_size_z
 using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions, regularize_field_boundary_conditions, fill_halo_regions!
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!

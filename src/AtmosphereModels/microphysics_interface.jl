@@ -1886,10 +1886,10 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return how the kernels of [`add_sedimentation_tendency!`](@ref) and
-[`implicit_sedimentation_step!`](@ref) traverse the grid on `arch`:
-[`ColumnwiseSedimentation`](@ref) by default.
+[`implicit_sedimentation_step!`](@ref) traverse the grid with `timestepper`:
+[`CellwiseSedimentation`](@ref) unless the time stepper has a layout of its own.
 """
-sedimentation_kernel_layout(arch) = ColumnwiseSedimentation()
+sedimentation_kernel_layout(timestepper) = CellwiseSedimentation()
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
