@@ -77,15 +77,8 @@ function refresh_diagnostic_state!(model)
     return nothing
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Refresh the halos and diagnostic variables an operator-split microphysics update reads
-(temperature, pressure, the diagnostic thermodynamic variable, specific moisture), without
-updating boundary conditions or radiation or computing tendencies. Called at the start of a
-`microphysics_model_update!` that mutates prognostic fields; the time stepper's `update_state!`
-after it then rebuilds the full state from the updated prognostics.
-"""
+# Refresh the halos and diagnostics an operator-split microphysics update reads, without
+# boundary conditions, radiation or tendencies.
 function refresh_for_microphysics!(model)
     refresh_diagnostic_state!(model)
     @apply_regionally tracer_specific_to_density!(model)

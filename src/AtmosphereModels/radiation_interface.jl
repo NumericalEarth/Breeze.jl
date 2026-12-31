@@ -19,7 +19,7 @@ due and between solves otherwise; the solve itself is `_update_radiation!(rtm, m
 
 The full solve runs at most once per time step; every other `update_state!` applies the cheap
 update between solves (see [`update_radiation_between_solves!`](@ref)), once per Runge-Kutta stage.
-Only an `update_state!` at the start of a step ([`start_of_step`](@ref)) can solve: the one that
+Only an `update_state!` at the start of a step (`start_of_step`) can solve: the one that
 ends the previous step, whose state is the one the next step starts from, and any `update_state!`
 between steps (model construction, `set!`, `run!`). It solves
 
@@ -50,15 +50,7 @@ end
 solve_radiation_branch(args) = (solve_scheduled_radiation!(args.rtm, args.model), )
 update_radiation_branch(args) = (update_radiation_between_solves!(args.rtm, args.model), )
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Whether `clock` is at the start of a time step. The clock's stage is the next stage to run: a
-multi-stage time stepper counts it up after each intermediate stage, and its last stage adds 1 to
-the iteration and resets the stage to 1. So the `update_state!` after the last stage of a step,
-and any `update_state!` between steps, sees `start_of_step(clock)`, while those after
-intermediate stages do not.
-"""
+# The stage is the next one to run; the last stage of a step resets it to 1.
 start_of_step(clock) = clock.stage == 1
 
 """
@@ -159,19 +151,8 @@ function _update_radiation!(rtm::RadiativeTransferModel, model)
     return nothing
 end
 
-"""
-$(TYPEDEF)
-
-An all-sky radiation model and its clear-sky twin, solved together for the same state (internal;
-a driver builds it for clear-sky diagnostics). `_update_radiation!(pair, model)` solves both: by
-default each with its own `_update_radiation!`, all-sky first. A backend can solve a pair in one
-pass instead, where the two skies share their gas optics; it then decides at construction, with
-`clear_sky_fusion_mismatch`, whether this pair qualifies (`fused`). Values are compared
-only there, once; the fused solve itself reads every input from the all-sky model. The mole
-fractions, the ozone and the solar constant are among the values compared at construction and
-assumed constant during a run: if only one model's are changed later, the fused solve uses the
-all-sky model's for both skies.
-"""
+# An all-sky radiation model and its clear-sky twin, solved for the same state (internal).
+# A backend may fuse the solve when `clear_sky_fusion_mismatch` returns `nothing` at construction.
 struct ClearSkyPair{A, C}
     all_sky :: A
     clear_sky :: C
@@ -181,12 +162,7 @@ struct ClearSkyPair{A, C}
         new{A, C}(all_sky, clear_sky, isnothing(clear_sky_fusion_mismatch(all_sky, clear_sky)))
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Why `all_sky` and `clear_sky` cannot be solved in one fused pass, as a string, or `nothing` when
-they can. Without a backend method no pair is fused.
-"""
+# Why a pair cannot be fused (a string), or `nothing` when it can.
 clear_sky_fusion_mismatch(all_sky, clear_sky) = "no fused solve for these radiation models"
 
 # The default: each sky by its own solve

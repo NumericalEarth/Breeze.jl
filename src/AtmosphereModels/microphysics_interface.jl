@@ -1652,7 +1652,7 @@ apply microphysics processes that operate on the full model state by the full `Î
 rather than through the per-stage tendency interface. It runs after the last stage of a step
 and before the `update_state!` that ends the step, which rebuilds halos, diagnostics,
 radiation and tendencies from the updated prognostics. Schemes that read diagnostics here
-refresh them first with [`refresh_for_microphysics!`](@ref).
+refresh them first with `refresh_for_microphysics!`.
 Defaults to a no-op; specific microphysics schemes extend this function.
 """
 microphysics_model_update!(microphysics::Nothing, model) = nothing

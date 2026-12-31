@@ -136,13 +136,7 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
     return nothing
 end
 
-"""
-    launch_g_point_kernel!(arch, grid, worksize, kernel!, args...)
-
-Launch the g-point kernel `kernel!` over `worksize = (Ng, Nx, rows)` as `launch!` does, but on a GPU
-with work groups of whole 32-g-point columns, `G_POINT_WORKGROUP`, instead of Oceananigans' 16 × 16,
-which splits each column's g points over two blocks. On the CPU it is `launch!`.
-"""
+# On GPU, launch with work groups of whole 32-g-point columns instead of 16 × 16.
 launch_g_point_kernel!(arch, grid, worksize, kernel!, args...) = launch!(arch, grid, worksize, kernel!, args...)
 
 # Measured, not derived: blocks of all 32 g points of 16 columns of one row ran the four LW/SW g-point
@@ -262,17 +256,7 @@ end
     end
 end
 
-"""
-    launch_sum_g_point_fluxes!(arch, grid, worksize, upwelling, downwelling, workspace, Nx, row_offset, weights)
-
-Launch the g-point sums over `worksize = (Nx, rows, faces)`. On the CPU it is `launch!` of
-`_sum_g_point_fluxes!`. On a GPU it is `_staged_sum_g_point_fluxes!`, which gives the same
-results, bitwise: per `(c, k)` one work item still adds `w * flux` over `g = 1:Ng` in order, into
-one accumulator. Its block of `SUM_G_POINT_COLUMNS` columns copies the workspace through local
-memory `SUM_G_POINT_CHUNK` g points at a time, consecutive work items reading consecutive
-addresses (runs of `SUM_G_POINT_CHUNK` values per column). The plain kernel reads `workspace[g, c, k]`
-with stride `Ng` across work items, poorly coalesced.
-"""
+# On GPU, a staged kernel with coalesced reads through local memory; bitwise identical sums.
 launch_sum_g_point_fluxes!(arch, grid, worksize, args...) = launch!(arch, grid, worksize, _sum_g_point_fluxes!, args...)
 
 # Columns per block and g points per staged chunk: two (8 + 1) × 128 local tiles, 9 KiB for Float32,

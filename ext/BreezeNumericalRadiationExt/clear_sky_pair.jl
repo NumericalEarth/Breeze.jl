@@ -87,12 +87,7 @@ end
     return τₐ, τₛ, 𝒢
 end
 
-"""
-$(TYPEDEF)
-
-The all-sky layer optics `optics` of g point `g`, which also store the gas terms of every layer
-they evaluate in the scratch of `clear_workspace`, for [`RecordedGasOptics`](@ref).
-"""
+# All-sky optics of g point `g` that also store each layer's gas terms in `clear_workspace`.
 struct RecordingGasOptics{O, W}
     optics :: O
     clear_workspace :: W
@@ -106,12 +101,7 @@ end
     return add_layer_clouds(optics, g, k, terms)
 end
 
-"""
-$(TYPEDEF)
-
-The clear-sky layer optics `optics` of g point `g`, with the gas terms that
-[`RecordingGasOptics`](@ref) stored in `optics.workspace` in place of their evaluation.
-"""
+# Clear-sky optics that read the gas terms stored by `RecordingGasOptics`.
 struct RecordedGasOptics{O}
     optics :: O
     g :: Int
@@ -257,22 +247,8 @@ end
 gas_float_type(::EcCKDTabulatedGasOpticsModel{FT}) where FT = FT
 gas_float_type(::EcCKDGasOpticsModel{FT}) where FT = FT
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Why the ecCKD models `all_sky` and `clear_sky` cannot be solved in one pass, or `nothing`. They
-must be a cloudy and a cloud-free model without approximate updates (so without a longwave
-response), with the same batch layout, and with the same inputs: the fused solve reads every input
-of both skies from `all_sky` alone, so each must be that of `clear_sky` too.
-
-- The surface fields are rewritten during a run (the coupled surface temperature, emissivity and
-  albedos), so they must be the same arrays (`===`): an update of one is an update of the other.
-- The rest is configuration that a run does not change (gas optics tables, mole fractions, ozone,
-  overlying atmosphere, solar constant and solar position): equal contents are enough, compared
-  here, once, on the host.
-
-A pair that does not qualify keeps the separate solves.
-"""
+# Fusable pairs: cloudy + cloud-free, no approximate updates, same batch layout, identical
+# surface arrays (`===`, they change during a run) and equal configuration (compared once here).
 function AtmosphereModels.clear_sky_fusion_mismatch(all_sky::EcCKDRadiativeTransferModel, clear_sky::EcCKDRadiativeTransferModel)
     all_sky isa CloudyEcCKDModel || return "the all-sky model must be cloudy and have no approximate updates"
     clear_sky isa ClearEcCKDModel || return "the clear-sky model must be cloud-free and have no approximate updates"
@@ -312,22 +288,8 @@ function AtmosphereModels._update_radiation!(pair::FusableClearSkyPair, model)
     return nothing
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Solve the all-sky model `rtm` and its clear-sky twin `clear` of a fused `ClearSkyPair` for
-the current state of `model`: per batch, one extension pressure and layer pass into `rtm`'s
-workspace, one longwave and one shortwave kernel for both skies, and each sky's g-point sums; then
-each sky's flux divergence. Every input is read from `rtm` (see `clear_sky_fusion_mismatch`), so
-nothing of `clear` can diverge from it later; `clear` contributes its clouds (`nothing`), its
-scratch and g-point rows, and its own cosine of the solar zenith angle, kept current for its readers.
-
-The layer-state arrays of `clear`'s workspace (gas amounts, stencils, interface temperatures and
-brackets, extension pressures) are neither written nor read on this path: their contents are stale.
-They are kept because the separate solve needs them, and so that a driver checkpoint of every
-reachable array keeps its keys. That matters only to a checkpoint that includes `atmospheric_state`
-and a restart that rejects a changed key set; `prognostic_state` does not save the workspace.
-"""
+# One pass for both skies, reading every input from `rtm`. The layer-state arrays of `clear`'s
+# workspace are left stale on this path; they are kept for the separate solve and checkpoints.
 function solve_clear_sky_pair!(rtm, clear, model)
     assert_bound_surface_temperature(rtm)
     assert_bound_surface_temperature(clear)
