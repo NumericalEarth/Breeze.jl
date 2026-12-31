@@ -492,7 +492,7 @@ reach both the startup quadrature and the runtime kernels. Sixteen scalars in to
 
 `CloudShape` is stored in `CloudDroplets.shape` and read by
 every path that diagnoses ``μ^{cl}`` from a local droplet number: the construction-time
-diagnosis, `diagnose_cloud_dsd`, and `immersion_freezing_cloud_rate`.
+diagnosis, `diagnose_cloud_size_distribution`, and `immersion_freezing_cloud_rate`.
 `RainFallSpeed` and `RainVentilation` are stored in
 `RainDrops.fall_speed` and `RainDrops.ventilation`, and survive the lookup-table
 materialization that fills in the tabulated integrals.
@@ -1583,7 +1583,7 @@ bracket. The λ limiter and mean density are indexed by the pre-limiter number
 and share a second bracket (`diagnostic_ice_bracket`); Table 2, with its extra
 ``\log λ^r`` axis, is bracketed on its own. The mass coordinate is clamped to the
 table's axis (min ≈ 1.56 × 10⁻¹⁵ kg per particle), not to the bulk
-`minimum_mass_mixing_ratio`.
+`minimum_mass_fraction`.
 
 ```@example p3_integrals
 using Breeze
@@ -2306,7 +2306,7 @@ where ``\mathcal{I}_\text{shed}`` is the tabulated mass integral
 ``\int_{D \ge 9\,\text{mm}} m(D)\, N'(D)\, dD / n^i``
 loaded from `p3_lookupTable_1`. The rate is bounded by
 ``q^{wi} / τ_\text{sink}`` (default 10 s) for stability. The shed mass is
-added to rain; the shed number divides by `shed_drop_mass_liqfrac`, which is
+added to rain; the shed number divides by `shed_drop_mass_liquid_fraction`, which is
 carried separately from the `shed_drop_mass` used by cloud and wet-growth
 shedding so the two paths stay independently tunable, but defaults to the same
 1 mm drop.
@@ -2674,7 +2674,7 @@ G_{ρn^r}
   physically one signed rate, so Breeze collapses the two directions before
   the number limiter runs and at most one of them is nonzero.
 - ``\dot{n}_\text{shed} = \dot{q}_\text{shed} / m_{\text{shed},F^l}``, where
-  ``m_{\text{shed},F^l}`` is `shed_drop_mass_liqfrac`.
+  ``m_{\text{shed},F^l}`` is `shed_drop_mass_liquid_fraction`.
 - ``\dot{n}^{cl}_\text{col} = \dot{q}^{cl}_\text{col} / m_\text{shed}``, where
   ``m_\text{shed}`` is `shed_drop_mass`, and only when liquid fraction is *off*.
   Both masses default to a 1 mm drop, ``π/6\, ρ^L D^3 ≈ 5.24 \times 10^{-7}`` kg.
@@ -3109,8 +3109,8 @@ using Breeze
 
 microphysics = PredictedParticlePropertiesMicrophysics()
 
-(microphysics.minimum_mass_mixing_ratio,     # [kg/kg]
- microphysics.minimum_number_mixing_ratio)   # [1/kg]
+(microphysics.minimum_mass_fraction,     # [kg/kg]
+ microphysics.minimum_number_per_unit_mass)   # [1/kg]
 
 # output
 (1.0e-14, 1.0e-16)
@@ -3186,8 +3186,8 @@ end
 ```@example p3_prognostics
 # Access thresholds
 println("\nNumerical thresholds:")
-println("  Minimum mass mixing ratio: ", p3.minimum_mass_mixing_ratio, " kg/kg")
-println("  Minimum number mixing ratio: ", p3.minimum_number_mixing_ratio, " 1/kg")
+println("  Minimum mass fraction: ", p3.minimum_mass_fraction, " kg/kg")
+println("  Minimum number per unit mass: ", p3.minimum_number_per_unit_mass, " 1/kg")
 ```
 
 ### References for This Section

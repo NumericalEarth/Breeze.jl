@@ -760,7 +760,7 @@ end
     explicit = ρ * rates.cloud_number_correction
     ρq̃ᶜˡ = max(0, stage_remainder_with(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ), result.tendency_ρqᶜˡ))
     ρñᶜˡ = stage_remainder_with(i, j, k, G.ρnᶜˡ, stage, Val(:ρnᶜˡ), result.tendency_ρnᶜˡ - explicit)
-    μᶜˡ = liu_daum_shape_parameter(max(ℳ.nᶜˡ, FT(p3.minimum_number_mixing_ratio)) * ρ, p3.cloud.shape)
+    μᶜˡ = liu_daum_shape_parameter(max(ℳ.nᶜˡ, FT(p3.minimum_number_per_unit_mass)) * ρ, p3.cloud.shape)
     minimum_slope, maximum_slope = cloud_slope_bounds(μᶜˡ, parameters)
     lower = cloud_number_from_slope(ρq̃ᶜˡ, minimum_slope, μᶜˡ, parameters.liquid_water_density)
     upper = cloud_number_from_slope(ρq̃ᶜˡ, maximum_slope, μᶜˡ, parameters.liquid_water_density)
@@ -772,11 +772,11 @@ end
 #####
 ##### Following the reference implementation's `compute_procs` test (`microphy_p3.f90`), the
 ##### process rates are evaluated only where hydrometeors are present or nucleation is
-##### possible, i.e. where the air is within `nucleation_possible_subsaturation` of
-##### saturation over liquid (T ≥ T₀) or ice (T < T₀). Elsewhere every rate is gated to
-##### zero, so the full evaluation would only add zeros to `Gⁿ`. A leftover rain or ice
-##### number with no mass counts as present: the full evaluation relaxes it to zero, and
-##### skipping the cell would leave it in place.
+##### possible, i.e. where the relative humidity reaches
+##### `nucleation_relative_humidity_threshold` (95%) with respect to liquid (T ≥ T₀) or
+##### ice (T < T₀). Elsewhere every rate is gated to zero, so the full evaluation would
+##### only add zeros to `Gⁿ`. A leftover rain or ice number with no mass counts as present:
+##### the full evaluation relaxes it to zero, and skipping the cell would leave it in place.
 #####
 ##### The tendency kernel does more than add the rates of the state it reads. It advances
 ##### the liquid vapor exchange implicitly from what the coming stage starts with, relaxes
@@ -786,8 +786,8 @@ end
 ##### tendencies accumulated so far, transport above all, which can hold hydrometeors where
 ##### the current state holds none. A cell is therefore skipped only if
 #####
-#####   * the current state holds no hydrometeor mass at or above `minimum_mass_mixing_ratio`
-#####     and no number above `minimum_number_mixing_ratio` in magnitude;
+#####   * the current state holds no hydrometeor mass at or above `minimum_mass_fraction`
+#####     and no number above `minimum_number_per_unit_mass` in magnitude;
 #####   * neither does what the stage start and the accumulated tendencies leave of each
 #####     hydrometeor field (`AtmosphereModels.stage_remainder`), in magnitude, so that a
 #####     negative remainder that the relaxations would refill is worked on too;
@@ -803,7 +803,9 @@ end
 ##### floors, at no more than the residue per `sink_limiting_timescale`.
 #####
 
-const nucleation_possible_subsaturation = -0.05
+# Relative humidity qᵛ / qᵛ⁺ above which nucleation is possible (the reference `compute_procs`
+# test is a subsaturation qᵛ / qᵛ⁺ - 1 ≥ -0.05). `1 + FT(-0.05) == FT(0.95)` in Float32 and Float64.
+const nucleation_relative_humidity_threshold = 0.95
 
 # Gridless form: the state the rates are evaluated at is the state they are applied to.
 @inline p3_processes_active(p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants) =
@@ -813,21 +815,21 @@ const nucleation_possible_subsaturation = -0.05
 # before the liquid relaxation acts on it (zero without a stage).
 @inline function rate_state_processes_active(p3::P3, ℳ::P3MicrophysicalState, 𝒰, saturation::P3SaturationState,
                                              vapor_excess_offset)
-    qsmall = p3.minimum_mass_mixing_ratio
-    nsmall = p3.minimum_number_mixing_ratio
+    qᵐⁱⁿ = p3.minimum_mass_fraction
+    nᵐⁱⁿ = p3.minimum_number_per_unit_mass
     qʷⁱ = active_liquid_on_ice(p3, ℳ.qʷⁱ)
     # The raw coating counts too: where it is not tracked the rates drain what is left of it.
-    hydrometeors_present = (ℳ.qᶜˡ ≥ qsmall) | (ℳ.qʳ ≥ qsmall) |
-                           (total_ice_mass(ℳ.qⁱ, qʷⁱ) ≥ qsmall) | (ℳ.qʷⁱ ≥ qsmall) |
-                           (abs(ℳ.nʳ) > nsmall) | (abs(ℳ.nⁱ) > nsmall) |
-                           cloud_number_present(p3.aerosol, ℳ.nᶜˡ, nsmall)
+    hydrometeors_present = (ℳ.qᶜˡ ≥ qᵐⁱⁿ) | (ℳ.qʳ ≥ qᵐⁱⁿ) |
+                           (total_ice_mass(ℳ.qⁱ, qʷⁱ) ≥ qᵐⁱⁿ) | (ℳ.qʷⁱ ≥ qᵐⁱⁿ) |
+                           (abs(ℳ.nʳ) > nᵐⁱⁿ) | (abs(ℳ.nⁱ) > nᵐⁱⁿ) |
+                           cloud_number_present(p3.aerosol, ℳ.nᶜˡ, nᵐⁱⁿ)
 
     # Saturation over ice below T₀ and over liquid at or above it. The threshold factor
     # is rounded to the working precision so the comparison stays in `FT`.
-    FT = typeof(qsmall)
+    FT = typeof(qᵐⁱⁿ)
     qᵛ = 𝒰.moisture_mass_fractions.vapor + max(0, vapor_excess_offset)
-    qᵛ⁺ = saturation.qᵛ⁺ⁱ
-    nucleation_possible = qᵛ ≥ (1 + FT(nucleation_possible_subsaturation)) * qᵛ⁺
+    qᵛ⁺ = saturation.ice_or_liquid_saturation_specific_humidity
+    nucleation_possible = qᵛ ≥ FT(nucleation_relative_humidity_threshold) * qᵛ⁺
 
     return hydrometeors_present | nucleation_possible | always_evaluate_processes(p3)
 end
@@ -864,23 +866,23 @@ end
 # any hydrometeor: a mass at or above the mass floor or a number above the number floor, in
 # magnitude. Before the first time step the remainder is the starting value.
 @inline function stage_hydrometeors_present(i, j, k, G, stage, p3, ρ)
-    ρqsmall = ρ * p3.minimum_mass_mixing_ratio
-    ρnsmall = ρ * p3.minimum_number_mixing_ratio
-    mass_left = (abs(AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ))) ≥ ρqsmall) |
-                (abs(AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ))) ≥ ρqsmall) |
-                (abs(AM.stage_remainder(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ))) ≥ ρqsmall) |
-                (abs(AM.stage_remainder(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ))) ≥ ρqsmall) |
-                (abs(AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ))) ≥ ρqsmall)
-    number_left = (abs(AM.stage_remainder(i, j, k, G.ρnʳ, stage, Val(:ρnʳ))) > ρnsmall) |
-                  (abs(AM.stage_remainder(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ))) > ρnsmall) |
+    ρqᵐⁱⁿ = ρ * p3.minimum_mass_fraction
+    ρnᵐⁱⁿ = ρ * p3.minimum_number_per_unit_mass
+    mass_left = (abs(AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ))) ≥ ρqᵐⁱⁿ) |
+                (abs(AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ))) ≥ ρqᵐⁱⁿ) |
+                (abs(AM.stage_remainder(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ))) ≥ ρqᵐⁱⁿ) |
+                (abs(AM.stage_remainder(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ))) ≥ ρqᵐⁱⁿ) |
+                (abs(AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ))) ≥ ρqᵐⁱⁿ)
+    number_left = (abs(AM.stage_remainder(i, j, k, G.ρnʳ, stage, Val(:ρnʳ))) > ρnᵐⁱⁿ) |
+                  (abs(AM.stage_remainder(i, j, k, G.ρnⁱ, stage, Val(:ρnⁱ))) > ρnᵐⁱⁿ) |
                   cloud_number_present(p3.aerosol, p3_cloud_number_remainder(i, j, k, G, stage, p3.aerosol),
-                                       ρnsmall)
+                                       ρnᵐⁱⁿ)
     return mass_left | number_left
 end
 
 # The prescribed droplet number is a scheme parameter, not a leftover to relax away.
-@inline cloud_number_present(::Nothing, nᶜˡ, nsmall) = false
-@inline cloud_number_present(::AerosolActivation, nᶜˡ, nsmall) = abs(nᶜˡ) > nsmall
+@inline cloud_number_present(::Nothing, nᶜˡ, nᵐⁱⁿ) = false
+@inline cloud_number_present(::AerosolActivation, nᶜˡ, nᵐⁱⁿ) = abs(nᶜˡ) > nᵐⁱⁿ
 
 # A prognostic vapor excess relaxes towards its diagnosed value in clear air too, and the
 # subgrid condensation correlation condenses where the grid mean is subsaturated.
@@ -934,10 +936,15 @@ fastmath_architecture(arch::GPU) = GPU(fastmath_device(arch.device))
 
 # KernelAbstractions backends that support fast math (CUDA.jl's `CUDABackend`) carry a
 # `fastmath::Bool` field. Rebuild the device with that field set, keeping its other options,
-# so Breeze needs no dependency on the backend package; devices without it are returned as is.
+# so Breeze needs no dependency on the backend package. Devices without it are returned as is,
+# with a warning: this runs once, when the kernel architecture is chosen, not in a kernel.
 function fastmath_device(device)
     D = typeof(device)
-    hasfield(D, :fastmath) || return device
+    if !hasfield(D, :fastmath)
+        @warn "Fast arithmetic was requested, but the device $D has no `fastmath` option; " *
+              "P3 kernels will run without fast math." maxlog=1
+        return device
+    end
     options = map(name -> name === :fastmath ? true : getfield(device, name), fieldnames(D))
     return D(options...)
 end

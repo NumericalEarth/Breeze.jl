@@ -66,11 +66,11 @@ See [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     ℂᵃᵍᵍʳ₆ = parameters.maximum_aggregation_rime_fraction
 
     qⁱ_total = total_ice_mass(qⁱ, qʷⁱ)
-    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
+    nⁱ₊ = max(nⁱ, p3.minimum_number_per_unit_mass)
 
     # Aggregation is gated on bulk ice mass only, with the number floored at
-    # `minimum_number_mixing_ratio` before the collection kernel is evaluated.
-    aggregation_active = qⁱ_total >= p3.minimum_mass_mixing_ratio
+    # `minimum_number_per_unit_mass` before the collection kernel is evaluated.
+    aggregation_active = qⁱ_total >= p3.minimum_mass_fraction
 
     # Temperature-dependent sticking efficiency (linear ramp)
     # Cold ice is less sticky, near-melting ice is very sticky
@@ -81,8 +81,8 @@ See [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     # Rime-fraction limiter (Eii_fact): shut off aggregation for heavily rimed ice
     # Eii_fact = 1 for Fᶠ<0.6, a linear ramp to 0 for 0.6≤Fᶠ<0.9, and 0 for Fᶠ≥0.9
     # 1 / (ℂᵃᵍᵍʳ₆ - ℂᵃᵍᵍʳ₅) is materialized in `ProcessRate`.
-    rime_fraction_range⁻¹ = parameters.inverse_aggregation_rime_fraction_range
-    rime_fraction_factor = clamp(1 - (Fᶠ - ℂᵃᵍᵍʳ₅) * rime_fraction_range⁻¹, 0, 1)
+    inverse_aggregation_rime_fraction_range = parameters.inverse_aggregation_rime_fraction_range
+    rime_fraction_factor = clamp(1 - (Fᶠ - ℂᵃᵍᵍʳ₅) * inverse_aggregation_rime_fraction_range, 0, 1)
     aggregation_efficiency *= rime_fraction_factor
 
     # PSD-integrated self-collection kernel (E-free) from lookup table.

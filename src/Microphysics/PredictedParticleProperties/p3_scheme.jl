@@ -16,8 +16,8 @@ The Predicted Particle Properties (P3) microphysics scheme. See the constructor
 """
 struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NMC, AERO, WRS, SG, ARI}
     # Top-level thresholds
-    minimum_mass_mixing_ratio :: FT
-    minimum_number_mixing_ratio :: FT
+    minimum_mass_fraction :: FT
+    minimum_number_per_unit_mass :: FT
     # Property containers
     ice :: ICE
     rain :: RAIN
@@ -65,19 +65,19 @@ Other architectures are unaffected. Selected with `fastmath = true` in
 struct FastArithmetic end
 
 # With IEEE arithmetic
-PredictedParticlePropertiesMicrophysics(minimum_mass_mixing_ratio, minimum_number_mixing_ratio, ice, rain, cloud,
+PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                         process_rates, precipitation_boundary_condition,
                                         negative_moisture_correction, aerosol, warm_rain_scheme, condensation) =
-    PredictedParticlePropertiesMicrophysics(minimum_mass_mixing_ratio, minimum_number_mixing_ratio, ice, rain, cloud,
+    PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                             process_rates, precipitation_boundary_condition,
                                             negative_moisture_correction, aerosol, warm_rain_scheme,
                                             condensation, IEEEArithmetic())
 
 # With grid-mean condensation and IEEE arithmetic
-PredictedParticlePropertiesMicrophysics(minimum_mass_mixing_ratio, minimum_number_mixing_ratio, ice, rain, cloud,
+PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                         process_rates, precipitation_boundary_condition,
                                         negative_moisture_correction, aerosol, warm_rain_scheme) =
-    PredictedParticlePropertiesMicrophysics(minimum_mass_mixing_ratio, minimum_number_mixing_ratio, ice, rain, cloud,
+    PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                             process_rates, precipitation_boundary_condition,
                                             negative_moisture_correction, aerosol, warm_rain_scheme,
                                             GridMeanCondensation())
@@ -135,9 +135,9 @@ Optional fields are allocated and advected only when enabled.
 - `thermodynamic_constants`: Source of shared phase and dry-air properties.
 - `lookup_tables`: Path to a directory containing P3 lookup table files
   (default to the artifact `P3_lookup_tables` in `Artifacts.toml`).
-- `minimum_mass_mixing_ratio`: Mass below which a species is treated as absent
+- `minimum_mass_fraction`: Mass below which a species is treated as absent
   [kg/kg] (default 10⁻¹⁴)
-- `minimum_number_mixing_ratio`: Number below which a population is treated as
+- `minimum_number_per_unit_mass`: Number below which a population is treated as
   absent [kg⁻¹] (default 10⁻¹⁶)
 - `cloud`: [`CloudDroplets`](@ref) holding the prescribed droplet number and the
   [`CloudShape`](@ref) every μᶜˡ diagnosis reads. `nothing` (default) uses
@@ -264,8 +264,8 @@ See also the [P3 documentation](@ref p3_overview) for detailed physics.
 function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.defaults.FloatType;
                                                  lookup_tables = artifact"P3_lookup_tables",
                                                  thermodynamic_constants = ThermodynamicConstants(FT),
-                                                 minimum_mass_mixing_ratio = 1e-14,
-                                                 minimum_number_mixing_ratio = 1e-16,
+                                                 minimum_mass_fraction = 1e-14,
+                                                 minimum_number_per_unit_mass = 1e-16,
                                                  precipitation_boundary_condition = nothing,
                                                  negative_moisture_correction = nothing,
                                                  aerosol = nothing,
@@ -284,7 +284,7 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
     end
     return read_lookup_tables(lookup_tables; FT,
                               thermodynamic_constants,
-                              minimum_mass_mixing_ratio, minimum_number_mixing_ratio,
+                              minimum_mass_fraction, minimum_number_per_unit_mass,
                               precipitation_boundary_condition,
                               negative_moisture_correction,
                               aerosol, cloud, rain, process_rates, warm_rain_scheme, condensation,
@@ -300,7 +300,7 @@ function Base.show(io::IO, p3::PredictedParticlePropertiesMicrophysics)
     print(io, summary(p3), '\n')
     p3.arithmetic isa FastArithmetic && print(io, "├── arithmetic: fast-math tendency kernel\n")
     print(io, "├── ρʷ: ", p3.process_rates.liquid_water_density, " kg/m³\n")
-    print(io, "├── qmin: ", p3.minimum_mass_mixing_ratio, " kg/kg\n")
+    print(io, "├── qmin: ", p3.minimum_mass_fraction, " kg/kg\n")
     print(io, "├── ice: ", summary(p3.ice), "\n")
     print(io, "├── rain: ", summary(p3.rain), "\n")
     print(io, "├── cloud: ", summary(p3.cloud), "\n")

@@ -465,7 +465,7 @@ end
     qⁱ_total = max(qⁱ_raw, mass_scale)
     nⁱ_global = min(max(0, nⁱ_raw),
                     p3.process_rates.maximum_ice_number_density / ρ)
-    nⁱ_diagnostic = max(nⁱ_global, p3.minimum_number_mixing_ratio)
+    nⁱ_diagnostic = max(nⁱ_global, p3.minimum_number_per_unit_mass)
     limiter = p3.ice.lambda_limiter
     prep = diagnostic_ice_bracket(limiter, qⁱ_total, nⁱ_diagnostic, Fᶠ, Fˡ, ρᶠ, floors)
     nⁱ_bounded = bounded_ice_number(limiter, prep, qⁱ_total, nⁱ_diagnostic, floors)
@@ -588,7 +588,7 @@ end
 end
 
 # GPU-safe property structs (NamedTuples require jl_f_tuple on GPU).
-struct P3CoreIceProps{FT, P}
+struct P3CoreIceProperties{FT, P}
     qᶠ :: FT
     bᶠ :: FT
     Fᶠ :: FT
@@ -605,7 +605,7 @@ struct P3CoreIceProps{FT, P}
     prep :: P
 end
 
-struct P3FallSpeedProps{FT}
+struct P3FallSpeedProperties{FT}
     Fᶠ :: FT
     Fˡ :: FT
     ρᶠ :: FT
@@ -616,7 +616,7 @@ struct P3FallSpeedProps{FT}
     ν :: FT
 end
 
-struct P3ProcessProps{FT}
+struct P3ProcessProperties{FT}
     qᶠ :: FT
     bᶠ :: FT
     Fᶠ :: FT
@@ -630,8 +630,8 @@ struct P3ProcessProps{FT}
     ρ_mean :: FT
     # Cloud size distribution of `ℳ`, reused by `compute_p3_process_rates` when no
     # supersaturation adjustment changes the cloud water.
-    Nᶜˡ :: FT
-    nᶜˡ :: FT
+    Nᶜˡ :: FT  # cloud droplet number per unit volume [1/m³]
+    nᶜˡ :: FT  # cloud droplet number per unit mass of air [1/kg]
     μᶜˡ :: FT
     λᶜˡ :: FT
     λʳ :: FT
@@ -662,7 +662,7 @@ end
 # process rates need the resolved host tendencies assembled during that step.
 # Keep both computations scalar and return concrete structs for GPU compilation.
 @inline function p3_fall_speed_compute(p3::P3, ρ, ℳ::P3MicrophysicalState,
-                                       properties::P3FallSpeedProps, constants)
+                                       properties::P3FallSpeedProperties, constants)
     Fᶠ = properties.Fᶠ
     ρᶠ = properties.ρᶠ
 
@@ -698,7 +698,7 @@ end
 end
 
 @inline p3_tendency_compute(p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰,
-                            constants, properties::P3ProcessProps,
+                            constants, properties::P3ProcessProperties,
                             surface_temperature, temperature_tendency, pressure_tendency) =
     p3_tendency_compute(p3, ρ, ℳ, 𝒰, constants, properties,
                         surface_temperature, temperature_tendency, pressure_tendency,
@@ -707,7 +707,7 @@ end
 # `subgrid_statistics` are the statistics of the `condensation` option (`nothing`
 # for `GridMeanCondensation`).
 @inline function p3_tendency_compute(p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰,
-                                     constants, properties::P3ProcessProps,
+                                     constants, properties::P3ProcessProperties,
                                      surface_temperature, temperature_tendency,
                                      pressure_tendency, subgrid_statistics)
     # Passing `properties` lets compute_p3_process_rates skip the redundant
@@ -720,7 +720,7 @@ end
 end
 
 # The tendency of every P3 prognostic from one set of process rates.
-@inline function p3_tendencies(p3::P3, ρ, ℳ::P3MicrophysicalState, properties::P3ProcessProps,
+@inline function p3_tendencies(p3::P3, ρ, ℳ::P3MicrophysicalState, properties::P3ProcessProperties,
                                rates::P3ProcessRates, vapor_excess_tendency = tendency_ρδqᵛ⁺ˡ(rates, ρ, p3.process_rates))
     Fᶠ = properties.Fᶠ
     ρᶠ = properties.ρᶠ
@@ -861,36 +861,36 @@ end
 @inline function p3_compute_fall_speeds!(μ, i, j, k, p3::P3, ρ, ℳ::P3MicrophysicalState, rime_state,
                                          𝒰, constants)
     FT = typeof(ρ)
-    qsmall = p3.minimum_mass_mixing_ratio
+    qᵐⁱⁿ = p3.minimum_mass_fraction
 
-    cloud = if ℳ.qᶜˡ ≥ qsmall
-        cloud_dsd = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+    cloud = if ℳ.qᶜˡ ≥ qᵐⁱⁿ
+        cloud_size_distribution = diagnose_cloud_size_distribution(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
         ν = air_kinematic_viscosity(temperature(𝒰, constants), air_pressure(𝒰, constants), constants)
-        cloud_terminal_velocities(p3, ℳ.qᶜˡ, ρ, ν, cloud_dsd.μᶜˡ, cloud_dsd.λᶜˡ, constants)
+        cloud_terminal_velocities(p3, ℳ.qᶜˡ, ρ, ν, cloud_size_distribution.μᶜˡ, cloud_size_distribution.λᶜˡ, constants)
     else
         CloudTerminalVelocities{FT}(0, 0)
     end
 
     # Rain and ice fall speeds share the density power ρ^(-α) of their air-density
     # corrections; evaluate it once where either species is present.
-    rain_present = max(0, ℳ.qʳ) ≥ qsmall
-    ice_present = total_ice_mass(ℳ.qⁱ, active_liquid_on_ice(p3, ℳ.qʷⁱ)) ≥ qsmall
-    density_power = if rain_present | ice_present
-        fall_speed_density_power(p3.process_rates, ρ)
+    rain_present = max(0, ℳ.qʳ) ≥ qᵐⁱⁿ
+    ice_present = total_ice_mass(ℳ.qⁱ, active_liquid_on_ice(p3, ℳ.qʷⁱ)) ≥ qᵐⁱⁿ
+    ρ⁻ᵅ = if rain_present | ice_present
+        fall_speed_density_factor(p3.process_rates, ρ)
     else
         zero(FT)
     end
 
     rain = if rain_present
-        rain_terminal_velocities(p3, ℳ.qʳ, ℳ.nʳ, ρ, density_power)
+        rain_terminal_velocities(p3, ℳ.qʳ, ℳ.nʳ, ρ, ρ⁻ᵅ)
     else
         RainTerminalVelocities{FT}(0, 0)
     end
 
     ice = if ice_present
-        props = p3_core_ice_properties(p3, ρ, ℳ, rime_state)
-        ice_terminal_velocities(p3, props.qⁱ_total, props.nⁱ, props.Fᶠ, props.ρᶠ, ρ;
-                                Fˡ = props.Fˡ, density_power)
+        ice_properties = p3_core_ice_properties(p3, ρ, ℳ, rime_state)
+        ice_terminal_velocities(p3, ice_properties.qⁱ_total, ice_properties.nⁱ, ice_properties.Fᶠ, ice_properties.ρᶠ, ρ;
+                                Fˡ = ice_properties.Fˡ, ρ⁻ᵅ)
     else
         IceTerminalVelocities{FT}(0, 0)
     end
@@ -987,7 +987,7 @@ end
     Fˡ = liquid_fraction_on_ice(ℳ.qⁱ, qʷⁱ, p3.process_rates.floors)
     moments = p3_ice_moments(p3, ρ, qⁱ_raw, ℳ.nⁱ,
                              rime_state.Fᶠ, Fˡ, rime_state.ρᶠ)
-    return P3CoreIceProps{FT, typeof(moments.prep)}(rime_state.qᶠ, rime_state.bᶠ,
+    return P3CoreIceProperties{FT, typeof(moments.prep)}(rime_state.qᶠ, rime_state.bᶠ,
                                                     rime_state.Fᶠ, Fˡ, rime_state.ρᶠ,
                                                     moments.qⁱ_total, moments.nⁱ,
                                                     moments.nⁱ_diagnostic, moments.prep)
@@ -1020,11 +1020,11 @@ end
 @inline function p3_fall_speed_properties(p3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants)
     FT = typeof(ρ)
     ice = p3_core_ice_properties(p3, ρ, ℳ)
-    cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+    cloud = diagnose_cloud_size_distribution(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
     T = temperature(𝒰, constants)
     P = air_pressure(𝒰, constants)
     ν = air_kinematic_viscosity(T, P, constants)
-    return P3FallSpeedProps{FT}(ice.Fᶠ, ice.Fˡ, ice.ρᶠ, ice.qⁱ_total, ice.nⁱ,
+    return P3FallSpeedProperties{FT}(ice.Fᶠ, ice.Fˡ, ice.ρᶠ, ice.qⁱ_total, ice.nⁱ,
                                 cloud.μᶜˡ, cloud.λᶜˡ, ν)
 end
 
@@ -1034,12 +1034,12 @@ end
 @inline function p3_process_properties(p3, ρ, ℳ::P3MicrophysicalState, rime_state)
     FT = typeof(ρ)
     ice = p3_core_ice_properties(p3, ρ, ℳ, rime_state)
-    cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+    cloud = diagnose_cloud_size_distribution(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
     λʳ = rain_slope_parameter(ℳ.qʳ, ℳ.nʳ, p3.process_rates)
     ρ_mean = ice_mean_density(p3.ice.bulk, ice.prep)
     nⁱ_minimum_per_mass = minimum_ice_number_per_mass(p3.ice.lambda_limiter, ice.prep, ice.qⁱ_total)
     nⁱ_maximum_per_mass = maximum_ice_number_per_mass(p3.ice.lambda_limiter, ice.prep, ice.qⁱ_total)
-    return P3ProcessProps{FT}(ice.qᶠ, ice.bᶠ, ice.Fᶠ, ice.Fˡ, ice.ρᶠ,
+    return P3ProcessProperties{FT}(ice.qᶠ, ice.bᶠ, ice.Fᶠ, ice.Fˡ, ice.ρᶠ,
                               ice.qⁱ_total, ice.nⁱ, ice.nⁱ_diagnostic, nⁱ_minimum_per_mass, nⁱ_maximum_per_mass,
                               ρ_mean,
                               cloud.Nᶜˡ, cloud.nᶜˡ, cloud.μᶜˡ, cloud.λᶜˡ, λʳ)

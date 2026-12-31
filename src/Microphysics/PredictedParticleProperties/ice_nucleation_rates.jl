@@ -129,7 +129,7 @@ gamma PSD the mass (6th moment) rate carries the correction
     ℂⁱᵐᵐᶠ₃ = parameters.immersion_freezing_nucleation_coefficient
 
     freezing_active = (T <= ℂⁱᵐᵐᶠ₁) &
-                      (q₊ >= p3.minimum_mass_mixing_ratio)
+                      (q₊ >= p3.minimum_mass_fraction)
 
     supercooling = max(parameters.freezing_temperature - T, zero(FT))
 
@@ -180,7 +180,7 @@ negligible for small droplets.
     # droplet population. The relation itself is read from `p3.cloud.shape`,
     # the same container the construction-time and prognostic paths use.
     # Nᶜˡ is volumetric; nᶜˡ = Nᶜˡ/ρ is per-mass.
-    nᶜˡ = max(Nᶜˡ / ρ, p3.minimum_number_mixing_ratio)
+    nᶜˡ = max(Nᶜˡ / ρ, p3.minimum_number_per_unit_mass)
     μᶜˡ = liu_daum_shape_parameter(Nᶜˡ, p3.cloud.shape)
     return stochastic_immersion_freezing(p3, qᶜˡ, nᶜˡ, nᶜˡ, μᶜˡ, T)
 end
@@ -212,7 +212,7 @@ is computed from the actual rain shape parameter ``\\mu_r``, not from a fixed va
     # nʳ is already per-mass. The drop mass needs a floored number to stay finite,
     # but the number rate scales with the unfloored one.
     nʳ₊ = max(0, nʳ)
-    return stochastic_immersion_freezing(p3, qʳ, max(nʳ₊, p3.minimum_number_mixing_ratio),
+    return stochastic_immersion_freezing(p3, qʳ, max(nʳ₊, p3.minimum_number_per_unit_mass),
                                          nʳ₊, μʳ, T)
 end
 
@@ -237,7 +237,7 @@ number per unit mass [1/kg].
 
     q₊ = max(0, q)
     freezing_active = (T < ℂʰᵒᵐᶠ₁) &
-                      (q₊ >= p3.minimum_mass_mixing_ratio)
+                      (q₊ >= p3.minimum_mass_fraction)
 
     # A reservoir drain, so it keeps the division (see `compute_p3_process_rates`).
     return (ifelse(freezing_active, q₊ / ℂʰᵒᵐᶠ₂, zero(FT)),
@@ -371,7 +371,7 @@ See [Hallett and Mossop (1974)](@cite HallettMossop1974).
     # than one, splintering_cloud_riming_scale = 0 disables it.
     scaled_cloud_riming = max(0, cloud_riming) * FT(parameters.splintering_cloud_riming_scale)
     nonnegative_rain_riming = max(0, rain_riming)
-    has_rime = qᶠ >= p3.minimum_mass_mixing_ratio
+    has_rime = qᶠ >= p3.minimum_mass_fraction
     active = (D_ice ≥ ℂᴴᴹ₆) &
              has_rime &
              (Fˡ < ℂᴴᴹ₇) &

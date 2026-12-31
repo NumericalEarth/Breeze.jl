@@ -358,7 +358,7 @@ preferentially, driving the remaining rime toward the configured solid-ice densi
 end
 
 @inline function cloud_number_loss(rates, ρ, Nᶜˡ, qᶜˡ, p3)
-    number_per_mass = cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_mixing_ratio)
+    number_per_mass = cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction)
     autoconversion = cloud_number_loss_from_autoconversion(p3, rates.autoconversion, qᶜˡ, Nᶜˡ, ρ)
     return autoconversion + number_per_mass * rates.accretion + rates.cloud_self_collection +
            rates.cloud_riming_number + rates.cloud_freezing_number + rates.cloud_homogeneous_number +

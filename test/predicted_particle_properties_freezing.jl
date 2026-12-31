@@ -266,7 +266,7 @@ using Oceananigans.Fields: interior
     @testset "ice terminal velocity resolves sub-qmin mean particle mass (issue #6)" begin
         # The lookup coordinate is the mean *particle* mass m̄ = qⁱ/nⁱ [kg], which
         # must not be floored by the bulk mass-mixing-ratio threshold
-        # `minimum_mass_mixing_ratio` (1e-14 kg/kg). The Table-1 mass axis extends
+        # `minimum_mass_fraction` (1e-14 kg/kg). The Table-1 mass axis extends
         # down to ≈1.56e-15 kg, and newly nucleated ice is ≈3.77e-15 kg. The lookup
         # takes the raw m̄ and clamps only the table coordinate, so small ice must fall
         # slower than heavier ice instead of collapsing to a single speed.

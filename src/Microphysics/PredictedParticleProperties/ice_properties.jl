@@ -26,13 +26,17 @@ struct IceFallSpeed{FT, N, M}
     # α (`ProcessRate.fall_speed_density_correction_exponent`), so the per-cell correction
     # (ρ₀/ρ)^α = ρ₀^α ρ^(-α) and its square root need one power of ρ and no division.
     reference_air_density_correction :: FT       # ρ₀^α
-    sqrt_reference_air_density_correction :: FT  # ρ₀^(α/2)
+    square_root_reference_air_density_correction :: FT  # ρ₀^(α/2)
 end
 
-# The skeleton and table-materialization constructors. `density_correction_exponent` must
-# be the α of the `ProcessRate` the scheme runs with; `read_lookup_tables` passes it.
+# Default fall-speed density-correction exponent α (Heymsfield et al. 2007), the single
+# source of the `ProcessRate.fall_speed_density_correction_exponent` default.
+const default_fall_speed_density_correction_exponent = 0.54
+
+# The table-materialization constructor. `density_correction_exponent` has no default: it must
+# be the α of the `ProcessRate` the scheme runs with, which `read_lookup_tables` passes.
 function IceFallSpeed(reference_air_density, number_weighted, mass_weighted;
-                      density_correction_exponent = 0.54)
+                      density_correction_exponent)
     ρ₀ = reference_air_density
     α = convert(typeof(ρ₀), density_correction_exponent)
     return IceFallSpeed(ρ₀, number_weighted, mass_weighted, ρ₀^α, ρ₀^(α / 2))
@@ -75,7 +79,10 @@ function IceFallSpeed(FT::DataType = Oceananigans.defaults.FloatType;
                       reference_temperature = 253.15, # -20 °C
                       reference_air_density = reference_pressure /
                       (dry_air_gas_constant(thermodynamic_constants) * reference_temperature))
-    return IceFallSpeed(FT(reference_air_density), nothing, nothing)
+    # The skeleton's derived corrections are placeholders: `read_lookup_tables` rebuilds the
+    # container with the α of the `ProcessRate` the scheme runs with.
+    return IceFallSpeed(FT(reference_air_density), nothing, nothing;
+                        density_correction_exponent = default_fall_speed_density_correction_exponent)
 end
 
 Base.summary(::IceFallSpeed) = "IceFallSpeed"

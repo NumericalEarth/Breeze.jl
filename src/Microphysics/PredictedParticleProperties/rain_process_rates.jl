@@ -87,8 +87,8 @@ Falling rain drops collect cloud droplets via gravitational sweep-out. See
     parameters = p3.process_rates
     qᶜˡ₊ = max(0, qᶜˡ)
     qʳ₊ = max(0, qʳ)
-    active = (qᶜˡ₊ >= p3.minimum_mass_mixing_ratio) &
-             (qʳ₊ >= p3.minimum_mass_mixing_ratio)
+    active = (qᶜˡ₊ >= p3.minimum_mass_fraction) &
+             (qʳ₊ >= p3.minimum_mass_fraction)
 
     ℂᵃᶜᶜʳ₁ = parameters.accretion_coefficient
     ℂᵃᶜᶜʳ₂ = parameters.accretion_exponent
@@ -124,7 +124,7 @@ with ``\\mathbb{C}_{\\mathrm{self},1} = 5.78`` m³ kg⁻¹ s⁻¹ by default.
     parameters = p3.process_rates
     qʳ₊ = max(0, qʳ)
     nʳ₊ = bounded_rain_number(nʳ, qʳ₊, parameters)
-    active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    active = qʳ₊ >= p3.minimum_mass_fraction
 
     ℂˢᵉˡᶠ₁ = parameters.rain_self_collection_coefficient
     rate = ℂˢᵉˡᶠ₁ * ρ * qʳ₊ * nʳ₊
@@ -145,7 +145,7 @@ end
     parameters = p3.process_rates
     qʳ₊ = max(0, qʳ)
     nʳ₊ = max(0, nʳ)
-    active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    active = qʳ₊ >= p3.minimum_mass_fraction
 
     ℂˢᵉˡᶠ₁ = parameters.rain_self_collection_coefficient
     rate = ℂˢᵉˡᶠ₁ * ρ * qʳ₊ * nʳ₊
@@ -220,7 +220,7 @@ end
     # When Dʳ ≥ Dᵗʰ: modifier < 1 → breakup > 0 (number source)
     # self_collection is a positive magnitude; breakup is positive (number source).
     rate = (FT(1) - breakup_modifier) * self_collection
-    active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    active = qʳ₊ >= p3.minimum_mass_fraction
     return ifelse(active, rate, zero(FT))
 end
 
@@ -429,7 +429,7 @@ proportion to the cloud mass lost.
 
 @inline function cloud_number_loss_from_autoconversion(::KhairoutdinovKogan2000,
                                                        p3, autoconversion, qᶜˡ, Nᶜˡ, ρ)
-    return autoconversion * cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_mixing_ratio)
+    return autoconversion * cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction)
 end
 
 """

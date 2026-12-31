@@ -79,8 +79,8 @@ const PPP = Breeze.Microphysics.PredictedParticleProperties
 
 function p3_with_process_rates(p3, process_rates)
     return PredictedParticlePropertiesMicrophysics(
-        p3.minimum_mass_mixing_ratio,
-        p3.minimum_number_mixing_ratio,
+        p3.minimum_mass_fraction,
+        p3.minimum_number_per_unit_mass,
         p3.ice,
         p3.rain,
         p3.cloud,
@@ -167,7 +167,7 @@ function expected_reference_rain_vapor_relaxation(p3, qʳ, nʳ, ρ, transport, F
                            f₂ᵣ * schmidt_correction /
                            sqrt(max(transport.ν, FT(1e-10))) * velocity_diameter_integral
     rain_relaxation = FT(2π) * Nʳ₀ * ρ * transport.Dᵛ * evaporation_integral
-    return ifelse(qʳ₊ >= p3.minimum_mass_mixing_ratio, rain_relaxation, zero(FT))
+    return ifelse(qʳ₊ >= p3.minimum_mass_fraction, rain_relaxation, zero(FT))
 end
 
 function expected_reference_warm_rain_collection_number(p3, qʳ, nʳ, qⁱ, qʷⁱ,
@@ -211,7 +211,7 @@ function expected_reference_ice_vapor_relaxation(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, �
                                       transport.ν, transport.Dᵛ, ρ_correction)
     ice_relaxation = FT(2π) * ρ * transport.Dᵛ * max(max(0, nⁱ), FT(1e-16)) * ventilated_capacitance
     qⁱ_total = PPP.total_ice_mass(qⁱ, qʷⁱ)
-    active = (qⁱ_total >= p3.minimum_mass_mixing_ratio) &
+    active = (qⁱ_total >= p3.minimum_mass_fraction) &
              (Fˡ < p3.process_rates.liquid_fraction_clipping_threshold)
     return ifelse(active, ice_relaxation, zero(FT))
 end
@@ -229,7 +229,7 @@ function expected_reference_coating_vapor_relaxation(p3, qⁱ, qʷⁱ, nⁱ, F�
                                       transport.ν, transport.Dᵛ, ρ_correction)
     coating_relaxation = FT(2π) * ρ * transport.Dᵛ * max(max(0, nⁱ), FT(1e-16)) * ventilated_capacitance
     qⁱ_total = PPP.total_ice_mass(qⁱ, qʷⁱ)
-    active = (qⁱ_total >= p3.minimum_mass_mixing_ratio) &
+    active = (qⁱ_total >= p3.minimum_mass_fraction) &
              (Fˡ >= p3.process_rates.liquid_fraction_clipping_threshold)
     return ifelse(active, coating_relaxation, zero(FT))
 end
@@ -251,7 +251,7 @@ function expected_reduced_reference_vapor_rates(p3, qᶜˡ, nᶜˡ, qʳ, nʳ, q�
     liquid_psychrometric_correction = 1 + ℒˡ * dqᵛ⁺ˡ_dT / cᵖᵈ
     ice_psychrometric_correction = 1 + ℒⁱ * dqᵛ⁺ⁱ_dT / cᵖᵈ
 
-    cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+    cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
     cloud_relaxation = PPP.cloud_vapor_relaxation_coefficient(
         p3, qᶜˡ, ρ, transport.Dᵛ, cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ)
     rain_relaxation = expected_reference_rain_vapor_relaxation(p3, qʳ, nʳ, ρ,
@@ -675,7 +675,7 @@ end
 
         properties = PPP.p3_fall_speed_properties(p3, ρ, ℳ, 𝒰, constants)
         cache = PPP.p3_fall_speed_compute(p3, ρ, ℳ, properties, constants)
-        cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+        cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
         transport = air_transport_properties(T, P, constants)
         η = transport.ν * ρ
         a_cn = constants.gravitational_acceleration * p3.process_rates.liquid_water_density /
@@ -866,7 +866,7 @@ end
                   (FT(1e-3), FT(1e8), FT(0)))
 
         for (qᶜˡ, nᶜˡ, ρ) in states
-            cloud = @inferred PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+            cloud = @inferred PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
             @test all(v -> v isa FT, values(cloud))
         end
     end
@@ -1037,7 +1037,7 @@ end
         expected_ice_relaxation = expected_reference_ice_vapor_relaxation(
             p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, T, P, ρ, constants, transport, q)
 
-        cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+        cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
         # vapor_excess defaults to DiagnosticVaporExcess(), so this M&G call sees
         # the host state directly and the G&M ε is gated to zero by
         # `compute_p3_process_rates` (not this function).
@@ -1093,7 +1093,7 @@ end
             qᵛ_ad = qᵛ⁺ˡ_ad  # exactly saturated → supersaturation = 0
             q_ad = MoistureMassFractions(qᵛ_ad, qᶜˡ + qʳ + qʷⁱ, zero(FT))
             transport_ad = air_transport_properties(T_ad, P, constants)
-            cloud_ad = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+            cloud_ad = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
             cᵖᵐ_ad = mixture_heat_capacity(q_ad, constants)
             temperature_tendency = -constants.gravitational_acceleration / cᵖᵐ_ad
             rates_cooling = PPP.coupled_saturation_adjustment_rates(
@@ -1117,7 +1117,7 @@ end
             qᵛ_s = qᵛ⁺ˡ_s
             q_s = MoistureMassFractions(qᵛ_s, qᶜˡ + qʳ + qʷⁱ, zero(FT))
             transport_s = air_transport_properties(T_s, P, constants)
-            cloud_s = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+            cloud_s = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
             common = (p3, qᶜˡ, qʳ, nʳ, zero(FT), zero(FT), zero(FT),
                       qᵛ_s, qᵛ⁺ˡ_s, qᵛ⁺ⁱ_s, Fᶠ, ρᶠ, T_s, P, ρ,
                       constants, transport_s, q_s,
@@ -1165,7 +1165,7 @@ end
         expected_coating_relaxation = expected_reference_coating_vapor_relaxation(
             p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, T, P, ρ, constants, transport, q)
 
-        cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+        cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
         rates = PPP.coupled_saturation_adjustment_rates(
             p3, qᶜˡ, qʳ, nʳ, qⁱ, qʷⁱ, nⁱ,
             qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, Fᶠ, ρᶠ, T, P, ρ,
@@ -1250,7 +1250,7 @@ end
         function vapor_rates(qⁱ, nⁱ; qᶜˡ, qʳ, nʳ, vapor_excess, temperature_tendency)
             qᵛ = qᵛ⁺ + vapor_excess
             q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ, z)
-            cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+            cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
             return PPP.coupled_saturation_adjustment_rates(
                 p3, qᶜˡ, qʳ, nʳ, qⁱ, z, nⁱ, qᵛ, qᵛ⁺, qᵛ⁺, z, FT(400), T, P, ρ,
                 constants, transport, q, cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ, temperature_tendency, z)
@@ -1550,14 +1550,14 @@ end
         @test rates_wet.complete_melting >= 0
     end
 
-    @testset "ventilation_sc_correction includes sqrt(rhofaci)" begin
+    @testset "schmidt_ventilation_correction includes sqrt(rhofaci)" begin
         PPP = Breeze.Microphysics.PredictedParticleProperties
         ν = 1.5e-5
         Dᵥ = 2.0e-5
 
         floors = PPP.NumericalFloors(Float64)
-        base = PPP.ventilation_sc_correction(ν, Dᵥ, 1.0, floors)
-        doubled = PPP.ventilation_sc_correction(ν, Dᵥ, 4.0, floors)
+        base = PPP.schmidt_ventilation_correction(ν, Dᵥ, 1.0, floors)
+        doubled = PPP.schmidt_ventilation_correction(ν, Dᵥ, 4.0, floors)
 
         @test doubled ≈ 2 * base
     end
@@ -1687,7 +1687,7 @@ end
         bᶠ = qᶠ / FT(400)
         Fᶠ = FT(0.1)
         ρᶠ = FT(400)
-        cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, FT(300e6), ρ)
+        cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, FT(300e6), ρ)
         q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ, qⁱ)
         transport = air_transport_properties(T, P, constants)
         ice = PPP.p3_ice_lookups(p3, qⁱ, FT(0), nⁱ, Fᶠ, FT(0), ρᶠ, ρ)
@@ -1760,7 +1760,7 @@ end
         bᶠ = qᶠ / FT(400)
         Fᶠ = FT(0.1)
         ρᶠ = FT(400)
-        cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, FT(300e6), ρ)
+        cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, FT(300e6), ρ)
         q = MoistureMassFractions(qᵛ, qᶜˡ + qʳ, qⁱ)
         transport = air_transport_properties(T, P, constants)
         ice = PPP.p3_ice_lookups(p3, qⁱ, FT(0), nⁱ, Fᶠ, FT(0), ρᶠ, ρ)
@@ -2012,7 +2012,7 @@ end
                     rime_density_transition_impact = 6,
                     maximum_rime_impact = 14,
                     maximum_rime_density = 850) : ProcessRate(FT)
-                p3 = (; process_rates = parameters, minimum_mass_mixing_ratio = FT(1e-12))
+                p3 = (; process_rates = parameters, minimum_mass_fraction = FT(1e-12))
                 @test isbitstype(typeof(parameters))
                 @test parameters.rime_density_constant_coefficient isa FT
                 # Choose ice speed to prescribe the impact parameter directly.
@@ -2056,8 +2056,8 @@ end
             ρᶠ = FT(NaN)
 
             # Mirrors `consistent_rime_state`: the rime-volume floor is
-            # `minimum_mass_mixing_ratio / maximum_rime_density`.
-            if bᶠ >= p3.minimum_mass_mixing_ratio / parameters.maximum_rime_density
+            # `minimum_mass_fraction / maximum_rime_density`.
+            if bᶠ >= p3.minimum_mass_fraction / parameters.maximum_rime_density
                 ρᶠ = qᶠ / bᶠ
                 if ρᶠ < parameters.minimum_rime_density
                     ρᶠ = parameters.minimum_rime_density
@@ -2072,7 +2072,7 @@ end
                 ρᶠ = 0
             end
 
-            if qᶠ < p3.minimum_mass_mixing_ratio
+            if qᶠ < p3.minimum_mass_fraction
                 qᶠ = 0
                 bᶠ = 0
             elseif qᶠ > max(qⁱ, 0) && ρᶠ > 0
@@ -2083,7 +2083,7 @@ end
             return (; qᶠ, bᶠ, ρᶠ)
         end
 
-        bsmall = p3.minimum_mass_mixing_ratio / parameters.maximum_rime_density
+        bsmall = p3.minimum_mass_fraction / parameters.maximum_rime_density
         @test bsmall ≈ FT(1e-14) / FT(900)
 
         # Below `bsmall` no admissible density leaves significant rime: drop the pair.
@@ -2254,9 +2254,9 @@ end
         rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants)
         τ = FT(p3.process_rates.homogeneous_freezing_timescale)
         cloud_remaining = rates.cloud_homogeneous_mass * τ
-        bounded_cloud = PPP.diagnose_cloud_dsd(p3, cloud_remaining, prescribed_nᶜˡ, ρ)
+        bounded_cloud = PPP.diagnose_cloud_size_distribution(p3, cloud_remaining, prescribed_nᶜˡ, ρ)
 
-        @test cloud_remaining > p3.minimum_mass_mixing_ratio
+        @test cloud_remaining > p3.minimum_mass_fraction
         @test bounded_cloud.nᶜˡ < prescribed_nᶜˡ
         @test rates.cloud_homogeneous_number ≈ bounded_cloud.nᶜˡ / τ
         @test rates.cloud_homogeneous_number / rates.cloud_homogeneous_mass ≈
@@ -2343,7 +2343,7 @@ end
                                 qᶠ, qᶠ / FT(400), qʷⁱ, δqᵛ⁺ˡ, zero(FT), zero(FT))
 
         rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants)
-        cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+        cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
         expected_cloud_number_per_mass = cloud.Nᶜˡ / (ρ * qᶜˡ)
 
         @test rates.cloud_warm_collection > 0
@@ -2947,7 +2947,7 @@ end
         P = FT(80000)
         pˢᵗ = FT(100000)
         τ = p3.process_rates.sink_limiting_timescale
-        qsmall = p3.minimum_mass_mixing_ratio
+        qᵐⁱⁿ = p3.minimum_mass_fraction
 
         # Thermodynamic state at temperature T with relative humidity ℋ over liquid (T ≥ T₀)
         # or ice (T < T₀), the surface `p3_processes_active` measures saturation against.
@@ -2993,12 +2993,12 @@ end
 
             # Residue below the mass floor is skipped; the full evaluation would only drain
             # it, at no more than its own mass per sink-limiting timescale.
-            residue = hydrometeors(qᶜˡ=qsmall / 100, qʳ=qsmall / 100, qⁱ=qsmall / 100)
+            residue = hydrometeors(qᶜˡ=qᵐⁱⁿ / 100, qʳ=qᵐⁱⁿ / 100, qⁱ=qᵐⁱⁿ / 100)
             @test !active(residue, 𝒰_dry)
             r = tendencies(residue, 𝒰_dry)
             mass_tendencies = (r.tendency_ρqᵛ, r.tendency_ρqᶜˡ, r.tendency_ρqʳ,
                                r.tendency_ρqⁱ, r.tendency_ρqᶠ, r.tendency_ρqʷⁱ)
-            @test all(G -> abs(G) ≤ 3ρ * qsmall / 100 / τ, mass_tendencies)
+            @test all(G -> abs(G) ≤ 3ρ * qᵐⁱⁿ / 100 / τ, mass_tendencies)
         end
 
         # On the grid the kernel also works on what the coming stage starts with and leaves:
@@ -3022,7 +3022,7 @@ end
         @test grid_active(initial = (; ρnⁱ = 1e3))        # ... or with a leftover number
         @test grid_active(tendencies = (; ρqᶜˡ = 1e-7))   # transport brings cloud in
         @test grid_active(tendencies = (; ρnʳ = -1))      # ... or leaves a negative number
-        @test !grid_active(tendencies = (; ρqᶜˡ = qsmall / 1000))
+        @test !grid_active(tendencies = (; ρqᶜˡ = qᵐⁱⁿ / 1000))
         @test grid_active(initial = (; ρqᵛ = 2ρqᵛ))       # the stage starts saturated
         @test grid_active(temperature_tendency = -2)      # cooling saturates the air over the stage
         @test !grid_active(temperature_tendency = -2, Δt = 0.01)

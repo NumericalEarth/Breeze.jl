@@ -86,7 +86,7 @@ end
     end
     𝒰 = thermodynamic_state(qᵛ)
     ρ = density(𝒰, constants)
-    ρqˢ = ρ * FT(p3.minimum_mass_mixing_ratio)
+    ρqˢ = ρ * FT(p3.minimum_mass_fraction)
 
     # The number tendencies of rain, ice and cloud droplets over a stage that starts with the
     # number densities `ρn` and the mass densities `ρq`, with the number sources `S` among the

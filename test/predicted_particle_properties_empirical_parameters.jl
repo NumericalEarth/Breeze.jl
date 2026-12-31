@@ -15,7 +15,7 @@ using Breeze.Microphysics.PredictedParticleProperties:
     RainDrops,
     RainVentilation,
     air_transport_properties,
-    diagnose_cloud_dsd,
+    diagnose_cloud_size_distribution,
     immersion_freezing_cloud_rate,
     liu_daum_shape_parameter,
     rain_evaporation_rate,
@@ -348,8 +348,8 @@ end
         nᶜˡ = FT(100e6) / ρ         # specific number [1/kg] giving Nᶜˡ = 100e6 m⁻³
 
         # (2) prognostic diagnosis
-        default_dsd = diagnose_cloud_dsd(default_p3, qᶜˡ, nᶜˡ, ρ)
-        custom_dsd = diagnose_cloud_dsd(custom_p3, qᶜˡ, nᶜˡ, ρ)
+        default_dsd = diagnose_cloud_size_distribution(default_p3, qᶜˡ, nᶜˡ, ρ)
+        custom_dsd = diagnose_cloud_size_distribution(custom_p3, qᶜˡ, nᶜˡ, ρ)
         @test default_dsd.μᶜˡ ≈ liu_daum_shape_parameter(FT(100e6), CloudShape(FT))
         @test custom_dsd.μᶜˡ ≈ liu_daum_shape_parameter(FT(100e6), custom_shape)
         @test custom_dsd.μᶜˡ != default_dsd.μᶜˡ
@@ -362,7 +362,7 @@ end
             cloud = CloudDroplets(FT; number_concentration = 100e6,
                           shape_parameter = 4))
         @test overridden_p3.cloud.shape_parameter == FT(4)
-        @test diagnose_cloud_dsd(overridden_p3, qᶜˡ, nᶜˡ, ρ).μᶜˡ ≈ default_dsd.μᶜˡ
+        @test diagnose_cloud_size_distribution(overridden_p3, qᶜˡ, nᶜˡ, ρ).μᶜˡ ≈ default_dsd.μᶜˡ
 
         # (3) immersion freezing reads the configured local relation
         T = FT(265)
@@ -619,7 +619,7 @@ end
         @test p3.rain.ventilation isa RainVentilation{FT}
         @test p3.cloud.shape_parameter isa FT
 
-        dsd = @inferred diagnose_cloud_dsd(p3, FT(5e-4), FT(1e8), FT(1.2))
+        dsd = @inferred diagnose_cloud_size_distribution(p3, FT(5e-4), FT(1e8), FT(1.2))
         @test dsd.μᶜˡ isa FT
         @test dsd.λᶜˡ isa FT
 

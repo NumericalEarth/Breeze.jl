@@ -886,7 +886,7 @@ end
         @test p3_kernel_architecture(IEEEArithmetic(), GPU(device)).device === device
         @test p3_kernel_architecture(FastArithmetic(), CPU()) === CPU()
         @test fastmath_device(device) == FastMathCapableDevice(true, false, true)
-        @test fastmath_device(:no_fastmath_option) === :no_fastmath_option
+        @test (@test_logs (:warn, r"no `fastmath` option") fastmath_device(:no_fastmath_option)) === :no_fastmath_option
         @test fastmath_architecture(GPU(device)).device == FastMathCapableDevice(true, false, true)
 
         # A fast-math model steps, and stays close to the IEEE model.

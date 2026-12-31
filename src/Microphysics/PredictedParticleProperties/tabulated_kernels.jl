@@ -33,7 +33,7 @@ f_{Sc} = \\frac{Sc^{1/3} \\sqrt{\\rho_{fac}}}{\\sqrt{\\nu}}
 
 See `rain_quadrature.jl` for the table storage convention.
 """
-@inline function ventilation_sc_correction(ν, Dᵛ, ρ_correction, floors)
+@inline function schmidt_ventilation_correction(ν, Dᵛ, ρ_correction, floors)
     FT = typeof(ν)
     Sc = ν / max(Dᵛ, FT(floors.divisor))
     return cbrt(Sc) * sqrt(ρ_correction) / sqrt(ν)
@@ -41,7 +41,7 @@ end
 
 # The ρ-independent part `Sc^{1/3} / √ν` of the correction. It depends on the cell's
 # thermodynamic state only, so `compute_p3_process_rates` evaluates it once per cell and
-# carries it in the `transport` tuple of the phase rates, where `ventilation_sc_correction`
+# carries it in the `transport` tuple of the phase rates, where `schmidt_ventilation_correction`
 # picks it up instead of re-deriving it at each of the ventilated rates.
 @inline function schmidt_viscosity_factor(ν, Dᵛ, floors)
     FT = typeof(ν)
@@ -50,11 +50,11 @@ end
 
 const TransportWithSchmidtFactor = NamedTuple{(:Dᵛ, :Kᵃ, :ν, :schmidt_factor)}
 
-@inline ventilation_sc_correction(transport::TransportWithSchmidtFactor, ρ_correction, floors) =
+@inline schmidt_ventilation_correction(transport::TransportWithSchmidtFactor, ρ_correction, floors) =
     transport.schmidt_factor * sqrt(ρ_correction)
 
-@inline ventilation_sc_correction(transport, ρ_correction, floors) =
-    ventilation_sc_correction(transport.ν, transport.Dᵛ, ρ_correction, floors)
+@inline schmidt_ventilation_correction(transport, ρ_correction, floors) =
+    schmidt_ventilation_correction(transport.ν, transport.Dᵛ, ρ_correction, floors)
 
 #####
 ##### Shared Table-1 coordinate
@@ -64,7 +64,7 @@ const TransportWithSchmidtFactor = NamedTuple{(:Dᵛ, :Kᵃ, :ν, :schmidt_facto
 #####
 
 # `m_mean` [kg] is a per-particle mass: the log guard is `floors.mass_scale`, NOT the bulk
-# `minimum_mass_mixing_ratio`, and the table clamps to its own mass axis (min ≈ 1.56e-15 kg).
+# `minimum_mass_fraction`, and the table clamps to its own mass axis (min ≈ 1.56e-15 kg).
 @inline function ice_table_log_mass(m_mean, floors)
     FT = typeof(m_mean)
     return log10(max(m_mean, FT(floors.mass_scale)))
@@ -120,7 +120,7 @@ Build the [`P3IceLookups`](@ref) of the ice population `(qⁱ, qʷⁱ, nⁱ, F�
     prep = ice_table_bracket_at_log_mass(deposition.ventilation, log_m, Fᶠ, Fˡ, ρᶠ)
     # The ice reference density (≈0.83 kg/m³ at 600 hPa, 253.15 K; see `IceFallSpeed`),
     # not the rain reference ≈1.275 kg/m³ of `ProcessRate`.
-    ρ_correction = ice_air_density_correction(p3, fall_speed_density_power(parameters, ρ))
+    ρ_correction = ice_air_density_correction(p3, fall_speed_density_factor(parameters, ρ))
     return P3IceLookups{FT, typeof(prep)}(m_mean, Fˡ, prep, ρ_correction,
                                           evaluate_at(deposition.ventilation, prep),
                                           evaluate_at(deposition.enhanced_ventilation, prep),
@@ -135,10 +135,10 @@ end
 # C(D) fᵛ(D) from its two tabulated terms. The Sc correction is the caller's: the vapor
 # relaxation coefficient uses the thermodynamic air density, wet growth the dynamics density.
 @inline ventilation_from_terms(ventilation, enhanced_ventilation, ν, Dᵛ, ρ_correction, floors) =
-    ventilation + ventilation_sc_correction(ν, Dᵛ, ρ_correction, floors) * enhanced_ventilation
+    ventilation + schmidt_ventilation_correction(ν, Dᵛ, ρ_correction, floors) * enhanced_ventilation
 
 @inline ventilation_from_terms(ventilation, enhanced_ventilation, transport, ρ_correction, floors) =
-    ventilation + ventilation_sc_correction(transport, ρ_correction, floors) * enhanced_ventilation
+    ventilation + schmidt_ventilation_correction(transport, ρ_correction, floors) * enhanced_ventilation
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

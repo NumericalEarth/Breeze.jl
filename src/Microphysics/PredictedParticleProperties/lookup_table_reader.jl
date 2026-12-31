@@ -52,8 +52,8 @@ function read_lookup_tables(directory::AbstractString;
                             FT::DataType = Oceananigans.defaults.FloatType,
                             arch = CPU(),
                             thermodynamic_constants = ThermodynamicConstants(FT),
-                            minimum_mass_mixing_ratio = 1e-14,
-                            minimum_number_mixing_ratio = 1e-16,
+                            minimum_mass_fraction = 1e-14,
+                            minimum_number_per_unit_mass = 1e-16,
                             precipitation_boundary_condition = nothing,
                             negative_moisture_correction = nothing,
                             aerosol = nothing,
@@ -98,8 +98,8 @@ function read_lookup_tables(directory::AbstractString;
                                                       floors = input_process_rates.floors)
 
     return PredictedParticlePropertiesMicrophysics(
-        FT(minimum_mass_mixing_ratio),
-        FT(minimum_number_mixing_ratio),
+        FT(minimum_mass_fraction),
+        FT(minimum_number_per_unit_mass),
         ice,
         materialized_rain,
         cloud,
@@ -149,7 +149,7 @@ end
 
 function build_ice_properties_from_tables(ice_4d, rain_ice, FT;
                                           thermodynamic_constants = ThermodynamicConstants(FT),
-                                          density_correction_exponent = 0.54)
+                                          density_correction_exponent)
     # Start from default Ice for physical constants
     ice_base = IceParticles(FT; thermodynamic_constants)
 

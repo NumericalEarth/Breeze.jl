@@ -104,7 +104,7 @@ struct CloudDroplets{FT}
     number_concentration :: FT
     condensation_timescale :: FT
     # Coefficients and bounds of the Liu-Daum relative-dispersion relation. Read by every
-    # path that diagnoses μᶜˡ from a local droplet number: `diagnose_cloud_dsd` and
+    # path that diagnoses μᶜˡ from a local droplet number: `diagnose_cloud_size_distribution` and
     # `immersion_freezing_cloud_rate`, as well as the constructor below.
     shape :: CloudShape{FT}
     # Cloud gamma PSD shape parameter μᶜˡ ∈ [ℂᶜˡ₃, ℂᶜˡ₄] at `number_concentration`,
@@ -131,7 +131,7 @@ The relation is written for the absolute number density, so a specific droplet
 number [kg⁻¹] would first have to be multiplied by ρ. `Nᶜˡ` here is already the
 absolute density [m⁻³], so no ρ is required.
 
-Every model path — construction-time diagnosis, `diagnose_cloud_dsd`, and the
+Every model path — construction-time diagnosis, `diagnose_cloud_size_distribution`, and the
 `immersion_freezing_cloud_rate` PSD correction — passes `p3.cloud.shape`, so a
 custom fit reaches all three.
 
@@ -375,7 +375,7 @@ the prescribed concentration divided by ρ) to an absolute concentration, then
 diagnose `μᶜˡ` via Liu-Daum, apply the slope bounds, and return the adjusted
 cloud number together with the shape and slope parameters `μᶜˡ` and `λᶜˡ`.
 """
-@inline function diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+@inline function diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
     FT = typeof(qᶜˡ + nᶜˡ + ρ)
     qᶜˡ₊ = max(0, qᶜˡ)
     parameters = p3.process_rates
@@ -383,7 +383,7 @@ cloud number together with the shape and slope parameters `μᶜˡ` and `λᶜˡ
     # The floor must be `FT`-wrapped: an untyped literal promotes `nᶜˡ₊` and every
     # quantity derived from it to Float64 in a Float32 run, which leaves the returned
     # `nᶜˡ` inferred as `Union{Float32, Float64}` through the `ifelse` below.
-    nᶜˡ₊ = max(nᶜˡ, FT(p3.minimum_number_mixing_ratio))
+    nᶜˡ₊ = max(nᶜˡ, FT(p3.minimum_number_per_unit_mass))
     Nᶜˡ = nᶜˡ₊ * ρ
     ρᴸ = parameters.liquid_water_density
     mass_scale = FT(floors.mass_scale)

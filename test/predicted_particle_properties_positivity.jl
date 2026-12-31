@@ -427,7 +427,7 @@ one_cell_aerosol_fields(values) = NamedTuple{p3_aerosol_density_names}(map(v -> 
 
         # The droplets' vapor relaxation rate
         transport = PPP.air_transport_properties(T, air_pressure(𝒰, constants), constants)
-        cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+        cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
         εˡ = PPP.cloud_vapor_relaxation_coefficient(p3, qᶜˡ, ρ, transport.Dᵛ, cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ)
 
         # The stage starts from the state the rates see, and nothing else acts on the cloud.

@@ -109,11 +109,11 @@ end
     # table generation, so they are not evaluated over the dry-ice PSD).
     # All 4 tables share Table-1 axes, so they are read at the one bracket `prep`.
     dep = p3.ice.deposition
-    sc_corr = ventilation_sc_correction(transport, ρ_correction, parameters.floors)
+    schmidt_correction = schmidt_ventilation_correction(transport, ρ_correction, parameters.floors)
     small = evaluate_at(dep.small_ice_ventilation_constant, prep) +
-            sc_corr * evaluate_at(dep.small_ice_ventilation_reynolds, prep)
+            schmidt_correction * evaluate_at(dep.small_ice_ventilation_reynolds, prep)
     large = evaluate_at(dep.large_ice_ventilation_constant, prep) +
-            sc_corr * evaluate_at(dep.large_ice_ventilation_reynolds, prep)
+            schmidt_correction * evaluate_at(dep.large_ice_ventilation_reynolds, prep)
     ventilated_capacitance = small + large
 
     # Heat flux terms (Eq. 44 from MM15a)
