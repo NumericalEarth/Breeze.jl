@@ -32,10 +32,12 @@ struct Example
     build_always::Bool
     # Whether the example needs to use the GPU;
     gpu::Bool
+    # Number of default threads of the Julia process that runs the example
+    threads::Int
 end
 
-Example(title::String, basename::String; build_always::Bool, gpu::Bool) =
-    Example(title, basename, build_always, gpu)
+Example(title::String, basename::String; build_always::Bool, gpu::Bool, threads::Int=1) =
+    Example(title, basename, build_always, gpu, threads)
 
 examples = [
     Example("Stratified dry thermal bubble", "dry_thermal_bubble"; build_always=true, gpu=false),
@@ -50,7 +52,7 @@ examples = [
     Example("Inertia gravity wave: many time steppers", "inertia_gravity_wave"; build_always=true, gpu=false),
     Example("Neutral atmospheric boundary layer", "neutral_atmospheric_boundary_layer"; build_always=false, gpu=true),
     Example("Single column radiation", "single_column_radiation"; build_always=true, gpu=false),
-    Example("Single-column boundary layer with a prognostic-TKE closure", "single_column_tke_boundary_layer"; build_always=true, gpu=false),
+    Example("Single-column boundary layer with a prognostic-TKE closure", "single_column_tke_boundary_layer"; build_always=true, gpu=false, threads=2),
     Example("Single-column ensemble", "single_column_ensemble"; build_always=true, gpu=false),
     Example("Stationary parcel model", "stationary_parcel_model"; build_always=true, gpu=false),
     Example("Rising dry and cloudy parcels", "rising_parcels"; build_always=true, gpu=false),
@@ -73,27 +75,37 @@ example_pages = ["Overview" => joinpath("literated", "index.md");
 ensure_artifact_installed("P3_lookup_tables", joinpath(dirname(@__DIR__), "Artifacts.toml"))
 ensure_artifact_installed("ecrad_data", joinpath(pkgdir(NumericalRadiation), "Artifacts.toml"))
 
-# Use a different semaphore for CPU and GPU examples, but will keep the maximum
-# of concurrent tasks running at all time to the number of threads.  This is
-# very heuristic-y, can be refined later: reserve a larger semaphore for CPU
-# jobs, than for the GPU ones.
+# Run as many examples at a time as there are interactive threads, in separate slots for CPU and
+# GPU examples. The GPU examples take longer in total, and the CPU ones other than the slowest finish
+# early, so the GPU examples get the larger half.
 tot_threads = Threads.nthreads(:interactive)
-ncpu = max(1, (tot_threads * 2) ÷ 3)
-ngpu = max(1, tot_threads - ncpu)
-cpu_semaphore = Base.Semaphore(ncpu)
-gpu_semaphore = Base.Semaphore(ngpu)
+ngpu = max(1, cld(tot_threads, 2))
+ncpu = max(1, tot_threads - ngpu)
 
 # Launch the slowest examples first, so that none of them starts late and then runs alone at the
 # end of the build. The others follow in page order, which this does not change.
 slowest_examples = ["single_column_tke_boundary_layer", "held_suarez_yin_yang", "baroclinic_wave",
-                    "rico", "tropical_cyclone_world"]
+                    "rico", "neutral_atmospheric_boundary_layer", "tropical_cyclone_world"]
 launch_rank(example) = something(findfirst(==(example.basename), slowest_examples), length(slowest_examples) + 1)
 
-@time "literate" @sync for example in sort(examples; by=launch_rank)
-    script_file = example.basename * ".jl"
-    script_path = joinpath(examples_src_dir, script_file)
-    Threads.@spawn :interactive Base.acquire(example.gpu ? gpu_semaphore : cpu_semaphore) do
-        run(`$(Base.julia_cmd()) --color=yes --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "literate.jl")) $(script_path) $(literated_dir)`)
+function run_example(example)
+    script_path = joinpath(examples_src_dir, example.basename * ".jl")
+    threads = example.threads > 1 ? `--threads=$(example.threads)` : ``
+    run(`$(Base.julia_cmd()) --color=yes $threads --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "literate.jl")) $(script_path) $(literated_dir)`)
+    return nothing
+end
+
+# Each kind of example is a queue in launch order, emptied by one worker per slot: a worker that
+# finishes an example takes the next one, so the examples start exactly in launch order.
+launch_order = sort(examples; by=launch_rank)
+@time "literate" @sync for (gpu, nslots) in ((false, ncpu), (true, ngpu))
+    queue = Channel{Example}(Inf)
+    foreach(example -> put!(queue, example), filter(example -> example.gpu == gpu, launch_order))
+    close(queue)
+    for _ in 1:nslots
+        Threads.@spawn :interactive for example in queue
+            run_example(example)
+        end
     end
 end
 
