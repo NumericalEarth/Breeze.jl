@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: field_advection_scheme, thermodynamic_density, thermodynamic_density_name
-using Breeze.CompressibleEquations: SeparateColumnLaunches, TwoSweepColumn, acoustic_substep!,
+using Breeze.CompressibleEquations: SeparateColumnLaunches, TwoSweepColumn, HorizontalStepLaunch, acoustic_substep!,
                                     factor_implicit_advection!, factor_vertical_solver!
 using Oceananigans
 using Oceananigans: UpdateStateCallsite
@@ -34,14 +34,15 @@ function twin_grid(FT, terrain, bounded; Nx = 8, Ny = 6, Nz = 6)
     return grid
 end
 
-function twin_model(FT, column_solve; terrain, bounded, implicit_advection, damped)
+function twin_model(FT, column_solve; terrain, bounded, implicit_advection, damped, horizontal_launch = nothing)
     grid = twin_grid(FT, terrain, bounded)
 
     # The implicit halves of the vertical damping and of the sponge are in the factorization, their
     # explicit halves in the right-hand side
     damping = damped ? ThermalDivergenceDamping(coefficient = FT(0.1), damp_vertical = true) : NoDivergenceDamping()
     sponge = damped ? UpperSponge(damping_rate = 0.2, depth = 2000) : nothing
-    time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge, column_solve)
+    time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge, column_solve,
+                                                          horizontal_launch)
     dynamics = CompressibleDynamics(time_discretization; reference_potential_temperature = 300)
 
     advection = implicit_advection ?
@@ -223,4 +224,41 @@ end
     @test_throws ArgumentError TwoSweepColumn(workgroup = 16)
     @test_throws ArgumentError TwoSweepColumn(maximum_registers = 96.0)
     @test_throws ArgumentError SplitExplicitTimeDiscretization(column_solve = :two_sweep)
+end
+
+#####
+##### `HorizontalStepLaunch` launches the kernels of the explicit horizontal step and of the gradient
+##### stores with other blocks (and a register cap on CUDA devices): the same kernels over the same
+##### indices, so the same bits. Blocks of 3 × 2 × 1 do not divide the 8 × 6 × 6 grid nor its 9 faces.
+#####
+
+@testset "HorizontalStepLaunch matches the default launch [$FT, $configuration]" for FT in all_float_types(),
+        configuration in configurations[[1, 2, end - 1, end]]
+    for column_solve in (SeparateColumnLaunches(), TwoSweepColumn())
+        default = twin_model(FT, column_solve; configuration...)
+        configured = twin_model(FT, column_solve; configuration...,
+                                horizontal_launch = HorizontalStepLaunch(workgroup = (3, 2, 1)))
+        @test default.timestepper.substepper.horizontal_launch === nothing
+        @test configured.timestepper.substepper.horizontal_launch isa HorizontalStepLaunch
+        for _ in 1:2
+            time_step!(default, 2)
+            time_step!(configured, 2)
+        end
+        d = differences(snapshot(prognostic_state(configured)), snapshot(prognostic_state(default)))
+        report("horizontal launch", d)
+        @test all(identical, d)
+        @test d.ρw.scale > 0
+    end
+end
+
+@testset "HorizontalStepLaunch arguments" begin
+    launch = HorizontalStepLaunch()
+    @test launch.workgroup == (128, 1, 1)
+    @test launch.maximum_registers == 96
+    @test HorizontalStepLaunch(maximum_registers = nothing).maximum_registers === nothing
+    @test SplitExplicitTimeDiscretization().horizontal_launch === nothing
+    @test_throws ArgumentError HorizontalStepLaunch(workgroup = (128, 1))
+    @test_throws ArgumentError HorizontalStepLaunch(workgroup = (0, 1, 1))
+    @test_throws ArgumentError HorizontalStepLaunch(maximum_registers = 96.0)
+    @test_throws ArgumentError SplitExplicitTimeDiscretization(horizontal_launch = (128, 1, 1))
 end

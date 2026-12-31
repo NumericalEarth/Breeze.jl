@@ -449,20 +449,20 @@ interpolated_faces(topology, N) = 1:N
 
 # Launched where `_build_vertical_rhs!` would evaluate the gradients in place: after the predictor's
 # implicit advection and halo fill, before anything writes (ρθ)′.
-function store_perturbation_pressure_gradients!(P::NamedTuple, substepper, model)
+# `launch` is the `horizontal_launch` of the substepper: `nothing` for Oceananigans' `launch!`.
+function store_perturbation_pressure_gradients!(P::NamedTuple, substepper, model, launch = nothing)
     grid = model.grid
-    arch = architecture(grid)
     Nx, Ny, Nz = size(grid)
     TX, TY, _ = topology(grid)
     ρθ′★ = substepper.density_potential_temperature_predictor
     ρθ′ = substepper.density_potential_temperature_perturbation
     Cᴸ = substepper.linearization_pressure_coefficient
-    x_faces = KernelParameters(interpolated_faces(TX, Nx), 1:Ny, 1:Nz)
-    y_faces = KernelParameters(1:Nx, interpolated_faces(TY, Ny), 1:Nz)
-    launch!(arch, grid, x_faces, _store_x_perturbation_pressure_gradients!,
-            P.predictor.x, P.old.x, grid, model.dynamics, ρθ′★, ρθ′, Cᴸ)
-    launch!(arch, grid, y_faces, _store_y_perturbation_pressure_gradients!,
-            P.predictor.y, P.old.y, grid, model.dynamics, ρθ′★, ρθ′, Cᴸ)
+    x_faces = (interpolated_faces(TX, Nx), 1:Ny, 1:Nz)
+    y_faces = (1:Nx, interpolated_faces(TY, Ny), 1:Nz)
+    launch_gradient_store!(launch, grid, x_faces, _store_x_perturbation_pressure_gradients!,
+                           P.predictor.x, P.old.x, grid, model.dynamics, ρθ′★, ρθ′, Cᴸ)
+    launch_gradient_store!(launch, grid, y_faces, _store_y_perturbation_pressure_gradients!,
+                           P.predictor.y, P.old.y, grid, model.dynamics, ρθ′★, ρθ′, Cᴸ)
     return nothing
 end
 

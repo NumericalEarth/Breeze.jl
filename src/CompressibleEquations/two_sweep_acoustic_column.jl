@@ -216,9 +216,45 @@ end
 function launch_two_sweep_column!(column_solve::TwoSweepColumn, arch, grid, kernel!, args...)
     Nx, Ny, _ = size(grid)
     workgroup = two_sweep_workgroup(column_solve.workgroup, Nx, Ny)
-    loop! = kernel!(device(arch), KernelAbstractions.StaticSize(workgroup), KernelAbstractions.StaticSize((Nx, Ny)))
-    launch_with_register_cap!(register_capping_module(loop!, column_solve.maximum_registers), loop!,
-                              column_solve.maximum_registers, convert_to_device(arch, args))
+    configured_launch!(arch, kernel!, workgroup, (Nx, Ny), column_solve.maximum_registers, args...)
+    return nothing
+end
+
+# `kernel!` over the indices 1:ndrange[d] with blocks of `workgroup` threads and at most
+# `maximum_registers` registers per thread on CUDA devices (`nothing`: no cap).
+function configured_launch!(arch, kernel!, workgroup, ndrange, maximum_registers, args...)
+    loop! = kernel!(device(arch), KernelAbstractions.StaticSize(workgroup), KernelAbstractions.StaticSize(ndrange))
+    launch_with_register_cap!(register_capping_module(loop!, maximum_registers), loop!,
+                              maximum_registers, convert_to_device(arch, args))
+    return nothing
+end
+
+#####
+##### Launch configuration of the horizontal step and of the gradient stores (`HorizontalStepLaunch`)
+#####
+##### The default, `nothing`, is Oceananigans' `launch!`. A `HorizontalStepLaunch` launches the same
+##### kernels over the same indices (all ranges start at 1, so no offset is needed) with other blocks,
+##### and caps the registers of the step: the results are identical.
+#####
+
+launch_horizontal_step!(::Nothing, grid, kernel!, args...) =
+    launch!(architecture(grid), grid, :xyz, kernel!, args...)
+
+function launch_horizontal_step!(config::HorizontalStepLaunch, grid, kernel!, args...)
+    ndrange = size(grid)
+    configured_launch!(architecture(grid), kernel!, min.(config.workgroup, ndrange), ndrange,
+                       config.maximum_registers, args...)
+    return nothing
+end
+
+launch_gradient_store!(::Nothing, grid, ranges, kernel!, args...) =
+    launch!(architecture(grid), grid, KernelParameters(ranges...), kernel!, args...)
+
+function launch_gradient_store!(config::HorizontalStepLaunch, grid, ranges, kernel!, args...)
+    all(r -> first(r) == 1, ranges) ||
+        throw(ArgumentError("`HorizontalStepLaunch` launches index ranges that start at 1 (got $(ranges))"))
+    ndrange = map(length, ranges)
+    configured_launch!(architecture(grid), kernel!, min.(config.workgroup, ndrange), ndrange, nothing, args...)
     return nothing
 end
 

@@ -48,6 +48,7 @@ export
     AcousticSubstepOrdering,
     TerrainRelativeFlux,
     CartesianVerticalMomentum,
+    HorizontalStepLaunch,
     AcousticDampingStrategy,
     NoDivergenceDamping,
     ThermalDivergenceDamping,

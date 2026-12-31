@@ -111,8 +111,10 @@ Fields:
   `nothing` on other grids.
 - `column_solve`: the `AcousticColumnSolve` of the substeps' vertically implicit part
   (`SeparateColumnLaunches` or `TwoSweepColumn`).
+- `horizontal_launch`: the launch configuration of the explicit horizontal step and of the stores of the
+  perturbation pressure gradients: `nothing` (Oceananigans' `launch!`) or a `HorizontalStepLaunch`.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, PPG, CS}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, PPG, CS, HL}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -162,6 +164,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     stage_pressure_gradient :: PG                 # stage-entry ∂p/∂x, ∂p/∂y, computed once per stage on terrain grids; `nothing` on other grids
     perturbation_pressure_gradient :: PPG         # qᵈ ∂x p′, qᵈ ∂y p′ of (ρθ)′★ and of the old (ρθ)′, stored once per substep on terrain grids; `nothing` on other grids
     column_solve :: CS                            # how a substep launches the (ρw)′ rhs, solve and recovery (`AcousticColumnSolve`)
+    horizontal_launch :: HL                       # launch of the horizontal step and gradient stores: `nothing` or a `HorizontalStepLaunch`
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -201,7 +204,8 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.seam_face_velocities),
                        adapt(to, a.stage_pressure_gradient),
                        adapt(to, a.perturbation_pressure_gradient),
-                       a.column_solve)
+                       a.column_solve,
+                       a.horizontal_launch)
 
 @regional AcousticSubstepper
 
@@ -443,7 +447,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               seam_face_velocities,
                               stage_pressure_gradient,
                               perturbation_pressure_gradient,
-                              split_explicit.column_solve)
+                              split_explicit.column_solve,
+                              split_explicit.horizontal_launch)
 end
 
 # The stage-entry horizontal pressure gradient is frozen over a stage. On terrain grids, where it is
@@ -576,7 +581,7 @@ end
 
 # Nothing to store off terrain grids. The terrain method is in
 # terrain_compressible_physics.jl.
-store_perturbation_pressure_gradients!(::Nothing, substepper, model) = nothing
+store_perturbation_pressure_gradients!(::Nothing, substepper, model, launch = nothing) = nothing
 
 # What `_build_vertical_rhs!` forms the terrain projection of the horizontal perturbation pressure
 # force from, made ready for this substep's predictor: the stored face gradients, or the projected
@@ -588,7 +593,7 @@ prepare_terrain_force_projection!(::CartesianVerticalMomentum, dynamics, substep
 
 function prepare_terrain_force_projection!(::TerrainRelativeFlux, dynamics, substepper, model)
     P = substepper.perturbation_pressure_gradient
-    store_perturbation_pressure_gradients!(P, substepper, model)
+    store_perturbation_pressure_gradients!(P, substepper, model, substepper.horizontal_launch)
     return P
 end
 
@@ -1902,7 +1907,7 @@ function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δ�
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
     cache_substep_forces!(grid, model.dynamics, substepper, Val(:old))
-    launch!(architecture(grid), grid, :xyz, _explicit_horizontal_step!,
+    launch_horizontal_step!(substepper.horizontal_launch, grid, _explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
             substepper.momentum_perturbation.v,
             grid, model.dynamics, Δτᵐ,
@@ -1918,7 +1923,7 @@ function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper
     Gⁿ = model.timestepper.Gⁿ
     x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid, model.dynamics)
     cache_substep_forces!(grid, model.dynamics, substepper, Val(:old))
-    launch!(architecture(grid), grid, :xyz, _damped_explicit_horizontal_step!,
+    launch_horizontal_step!(substepper.horizontal_launch, grid, _damped_explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
             substepper.momentum_perturbation.v,
             grid, model.dynamics, Δτ, Δτᵐ,

@@ -605,6 +605,48 @@ convert_acoustic_parameter(::Type{FT}, sponge::UpperSponge) where FT =
                 sponge.ramp, sponge.mask, sponge.damping_profile)
 
 #####
+##### Launch configuration of the horizontal step of the acoustic substep
+#####
+
+"""
+$(TYPEDEF)
+
+A launch configuration for the explicit horizontal step of the acoustic substep and for the stores
+of the terrain perturbation pressure gradients, passed to
+[`SplitExplicitTimeDiscretization`](@ref) as `horizontal_launch`. The kernels are those of the
+default launch (`horizontal_launch = nothing`, Oceananigans' `launch!` with its 16 × 16 blocks):
+only the shape of the blocks and the register allocation change, so the results are identical.
+
+Fields:
+- `workgroup`: the threads of a block, `(wx, wy, wz)`, for both the step and the stores.
+- `maximum_registers`: a cap on the registers per thread of the horizontal step on CUDA devices
+  (`nothing` for none). The stores are launched without a cap. Ignored on other architectures.
+
+On an A100 at 750 × 750 × 94 (Float32) blocks of 128 × 1 × 1 with at most 96 registers take a whole
+acoustic substep from 25.3 to 23.4 ms.
+"""
+struct HorizontalStepLaunch{W, R}
+    workgroup :: W
+    maximum_registers :: R
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return a [`HorizontalStepLaunch`](@ref) with blocks of `workgroup` threads and a cap of
+`maximum_registers` registers per thread for the horizontal step.
+"""
+function HorizontalStepLaunch(; workgroup = (128, 1, 1), maximum_registers = 96)
+    workgroup isa NTuple{3, Int} && all(>(0), workgroup) ||
+        throw(ArgumentError("`workgroup` must be a tuple of three positive integers (got $(workgroup))"))
+
+    maximum_registers isa Union{Nothing, Int} ||
+        throw(ArgumentError("`maximum_registers` must be `nothing` or an integer (got $(maximum_registers))"))
+
+    return HorizontalStepLaunch(workgroup, maximum_registers)
+end
+
+#####
 ##### Column solve of the acoustic substep
 #####
 
@@ -711,6 +753,9 @@ solve, an acoustic `damping` strategy such as
 ([`SeparateColumnLaunches`](@ref) by default, or [`TwoSweepColumn`](@ref)). `substep_ordering`
 selects the [`AcousticSubstepOrdering`](@ref) of the terrain coupling
 ([`TerrainRelativeFlux`](@ref) by default, or the experimental [`CartesianVerticalMomentum`](@ref)).
+`horizontal_launch` is the launch configuration of the explicit horizontal step and of the stores of
+the terrain perturbation pressure gradients (`nothing`, Oceananigans' `launch!`, by default, or a
+[`HorizontalStepLaunch`](@ref)).
 
 Backward integration (`time_step!(model, Δt)` with `Δt < 0`) is supported
 for the linearized acoustic substep loop. See the field-documentation
@@ -719,7 +764,7 @@ substep count, and the irreversibility caveat for the optional
 [`UpperSponge`](@ref).
 """
 struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution, CS <: AcousticColumnSolve,
-                                       SO <: AcousticSubstepOrdering}
+                                       SO <: AcousticSubstepOrdering, HL}
     substeps :: N
     acoustic_cfl :: FT
     forward_weight :: FT
@@ -733,6 +778,7 @@ struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistri
     open_boundary_relaxation :: FT
     column_solve :: CS
     substep_ordering :: SO
+    horizontal_launch :: HL
 end
 
 function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
@@ -748,7 +794,8 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
                                          substep_distribution = ProportionalSubsteps(),
                                          open_boundary_relaxation = FT(0.5),
                                          column_solve = SeparateColumnLaunches(),
-                                         substep_ordering = TerrainRelativeFlux())
+                                         substep_ordering = TerrainRelativeFlux(),
+                                         horizontal_launch = nothing)
 
     damping isa AcousticDampingStrategy ||
         throw(ArgumentError("`damping` must be an `AcousticDampingStrategy`"))
@@ -768,6 +815,9 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
     substep_ordering isa AcousticSubstepOrdering ||
         throw(ArgumentError("`substep_ordering` must be an `AcousticSubstepOrdering`"))
 
+    horizontal_launch isa Union{Nothing, HorizontalStepLaunch} ||
+        throw(ArgumentError("`horizontal_launch` must be `nothing` or a `HorizontalStepLaunch`"))
+
     return SplitExplicitTimeDiscretization(
         substeps,
         convert(FT, acoustic_cfl),
@@ -782,6 +832,7 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
         convert(FT, open_boundary_relaxation),
         column_solve,
         substep_ordering,
+        horizontal_launch,
     )
 end
 
