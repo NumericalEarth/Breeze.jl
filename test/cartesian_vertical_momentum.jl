@@ -3,7 +3,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using Breeze.AtmosphereModels: field_advection_scheme, thermodynamic_density, thermodynamic_density_name
 using Breeze.CompressibleEquations: AdjointPressureFlux, CartesianVerticalMomentum, TerrainRelativeFlux,
-                                    SeparateColumnLaunches, TwoSweepColumn, NoTerrainProjection,
+                                    SeparateColumnLaunches, TwoSweepColumn, ThreeSweepColumn, NoTerrainProjection,
                                     acoustic_substep!, acoustic_recovered_vertical_momentum,
                                     factor_implicit_advection!, factor_vertical_solver!,
                                     launch_acoustic_predictors!, regional_substep_view, substep_ordering
@@ -168,6 +168,45 @@ end
     @test maximum(abs, a.ρw) > 0.1
 end
 
+# One launch for the predictors, the implicit advection, the (ρw)′ solve and the recovery: the same
+# equations with the (ρw)′ system factored from the lid down, so the results agree to rounding.
+three_sweep_cases = [(FT, name, implicit_advection, bounded)
+                     for bounded in (true, false), implicit_advection in (true, false),
+                         name in (:adjoint, :default), FT in (Float64, Float32)][:]
+three_sweep_cases = exhaustive_tests() ? three_sweep_cases : three_sweep_cases[[1, 4, 7, 10]]
+
+@testset "ThreeSweepColumn matches SeparateColumnLaunches [$FT, $name, implicit advection = $implicit_advection, bounded = $bounded]" for
+        (FT, name, implicit_advection, bounded) in three_sweep_cases
+
+    grid = ordering_grid(FT, bump; bounded)
+    kw = (; pairing = pairings[name], ordering = CartesianVerticalMomentum(), implicit_advection)
+    separate = ordering_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
+    three_sweep = ordering_model(FT, grid; column_solve = ThreeSweepColumn(), kw...)
+    start = snapshot(prognostic_state(separate))
+
+    for _ in 1:3
+        time_step!(separate, 2)
+        time_step!(three_sweep, 2)
+    end
+
+    a, b = snapshot(prognostic_state(three_sweep)), snapshot(prognostic_state(separate))
+    report_difference("three-sweep − separate $FT $name", a, b)
+    @test all(all(isfinite, x) for x in a)
+    @test maximum(abs, a.ρw) > 0.1
+    # relative to the size of the field for the rounding of the state, which is not small next to ρw
+    for n in keys(a)
+        scale = n === :ρw ? maximum(abs, b.ρu) : maximum(abs, b[n])
+        @test maximum(abs, a[n] .- b[n]) < 1000 * eps(FT) * scale
+    end
+end
+
+@testset "ThreeSweepColumn over terrain requires CartesianVerticalMomentum" begin
+    grid = ordering_grid(Float64, bump)
+    model = ordering_model(Float64, grid; pairing = pairings.default, ordering = TerrainRelativeFlux(),
+                           column_solve = ThreeSweepColumn())
+    @test_throws ArgumentError time_step!(model, 2)
+end
+
 # `TwoSweepColumn` with the cached forces of `AdjointPressureFlux` and the default ordering
 @testset "TwoSweepColumn matches SeparateColumnLaunches with AdjointPressureFlux [$FT]" for FT in test_sweep((Float32, Float64))
     grid = ordering_grid(FT, bump)
@@ -232,7 +271,7 @@ end
 ##### Euler. Measured on the substep kernels themselves, from random perturbations.
 #####
 
-function acoustic_invariant_model(pairing, ordering; three_dimensional)
+function acoustic_invariant_model(pairing, ordering; three_dimensional, column_solve = SeparateColumnLaunches())
     FT = Float64
     Nx, Nz = 16, 8
     z = TerrainFollowingVerticalDiscretization([8000 * (k / Nz)^1.3 for k in 0:Nz]; formulation = LinearDecay())
@@ -247,7 +286,7 @@ function acoustic_invariant_model(pairing, ordering; three_dimensional)
     end
     constants = ThermodynamicConstants(FT; gravitational_acceleration = 0)
     time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 4, forward_weight = 0.5, damping = NoDivergenceDamping(),
-                                                          substep_ordering = ordering)
+                                                          substep_ordering = ordering, column_solve)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization = pairing, base_pressure = 1e5,
                                     reference_state = nothing)
     model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants, advection = Centered(order = 2))
@@ -323,8 +362,8 @@ function acoustic_energies(model, stage, advection)
     return E, Ẽ
 end
 
-function invariant_drift(pairing, ordering; three_dimensional, substeps = 100, Δτ = 1.0)
-    model = acoustic_invariant_model(pairing, ordering; three_dimensional)
+function invariant_drift(pairing, ordering; three_dimensional, column_solve = SeparateColumnLaunches(), substeps = 100, Δτ = 1.0)
+    model = acoustic_invariant_model(pairing, ordering; three_dimensional, column_solve)
     stage, advection = start_acoustic_stage!(model, Δτ)
     E₀, Ẽ₀ = acoustic_energies(model, stage, advection)
     ΔE = ΔẼ = 0.0
@@ -350,6 +389,11 @@ end
     ΔE, ΔẼ = drift[(:adjoint, :CartesianVerticalMomentum)]
     @test ΔẼ < 1e-12
     @test ΔE > 1e-3 # E itself oscillates at the order of the Courant number: the invariant is Ẽ
+
+    # The same with everything after the horizontal step in one launch
+    ΔE, ΔẼ = invariant_drift(pairings.adjoint, CartesianVerticalMomentum(); three_dimensional, column_solve = ThreeSweepColumn())
+    @printf("    three-sweep column: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", ΔE, ΔẼ)
+    @test ΔẼ < 1e-12
 
     # Neither the default ordering nor the default pairing has the invariant
     @test drift[(:adjoint, :TerrainRelativeFlux)][2] > 1e-4

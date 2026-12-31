@@ -3227,9 +3227,11 @@ function factor_vertical_solver!(substepper, grid, dynamics, thermodynamic_const
     args = (substepper.linearization_potential_temperature,
             substepper.linearization_pressure_coefficient, g, δτᵐ⁺, dᵐ⁺,
             substepper.sponge, dynamics)
-    compute_factorization!(substepper.vertical_solver, args...)
+    factor_vertical_system!(substepper.column_solve, substepper.vertical_solver, args...)
     return nothing
 end
+
+factor_vertical_system!(column_solve, solver, args...) = compute_factorization!(solver, args...)
 
 # Substep `n` of the stage, of size `stage.Δτ`. `stage` holds the loop-invariant quantities of the outer
 # stage (Δτ, the Crank–Nicolson weights δτᵐ⁺ and δτˢ⁻, the slow thermodynamic tendency Gˢρᵡ, the
@@ -3261,13 +3263,8 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # (old (ρθ)′ is stashed into ρθ′ˢ⁻ inside `_build_predictors!`; its halos are filled with
     # those of the new (ρθ)′ after Step D, before the damping that reads them.)
 
-    # Step B: the predictors ρ′★, ρθ′★, with the implicit half of the thermodynamic perturbation's
-    # vertical advection applied to ρθ′★.
-    @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection)
-    fill_halo_regions!(substepper.density_potential_temperature_predictor)
-
-    # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′.
-    @apply_regionally launch_acoustic_column_solve!(substepper, model, stage)
+    # Steps B, C and D, all vertical: the predictors, the implicit (ρw)′ solve and the recovery.
+    advance_acoustic_columns!(substepper.column_solve, substepper, model, stage, advection)
 
     # Per-substep open-boundary enforcement (issue #738): relax the outermost
     # open-boundary cell of ρ′, (ρθ)′ toward the prescribed wall value, before
@@ -3284,6 +3281,17 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # `finish_horizontal_momentum_perturbations!`.
     apply_divergence_damping!(separate_divergence_damping(substepper.damping), substepper, grid, stage.Δτ, constants)
     # (time-averaged velocity accumulation is fused into `_post_solve_recovery!`)
+    return nothing
+end
+
+function advance_acoustic_columns!(column_solve, substepper, model, stage, advection)
+    # Step B: the predictors ρ′★, ρθ′★, with the implicit half of the thermodynamic perturbation's
+    # vertical advection applied to ρθ′★.
+    @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection)
+    fill_halo_regions!(substepper.density_potential_temperature_predictor)
+
+    # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′.
+    @apply_regionally launch_acoustic_column_solve!(substepper, model, stage)
     return nothing
 end
 

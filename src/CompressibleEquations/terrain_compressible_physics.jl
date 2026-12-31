@@ -323,6 +323,18 @@ end
     return ifelse(interior_face, flux, zero(flux))
 end
 
+# The same flux at an interior face, from the horizontal averages of the levels below and above
+@inline terrain_level_momentum(i, j, k, grid, ::TerrainCompressibleDynamics, ρu′, ρv′) =
+    (x = ℑxTᶜᵃᵃ(i, j, k, grid, ρu′), y = ℑyTᵃᶜᵃ(i, j, k, grid, ρv′))
+
+@inline terrain_face_flux(i, j, k, grid, ::TerrainCompressibleDynamics, ρu′, ρv′, L⁻::NamedTuple, L⁺::NamedTuple) =
+    terrain_slope_x_ccf(i, j, k, grid) * (L⁻.x + L⁺.x) / 2 +
+    terrain_slope_y_ccf(i, j, k, grid) * (L⁻.y + L⁺.y) / 2
+
+validate_three_sweep_column(dynamics::TerrainCompressibleDynamics) =
+    substep_ordering(dynamics) isa CartesianVerticalMomentum ||
+        throw(ArgumentError("`ThreeSweepColumn` requires `substep_ordering = CartesianVerticalMomentum()` over terrain."))
+
 fill_residual_halos!(residual::NamedTuple, model::TerrainCompressibleModel) = foreach(fill_halo_regions!, residual)
 
 @inline function ∇ˣp′(i, j, k, grid,

@@ -178,24 +178,24 @@ function launch_column_solve!(column_solve::TwoSweepColumn, substepper, model, s
 
     validate_two_sweep_column(model.dynamics, P)
 
-    launch_two_sweep_column!(column_solve, arch, grid, _two_sweep_acoustic_column!,
-                             substepper.momentum_perturbation.w,
-                             substepper.density_perturbation,
-                             substepper.density_potential_temperature_perturbation,
-                             substepper.momentum_perturbation.u,
-                             substepper.momentum_perturbation.v,
-                             substepper.density_predictor,
-                             substepper.density_potential_temperature_predictor,
-                             substepper.time_averaged_velocities,
-                             factors.β, factors.a, solver.t,
-                             eltype(substepper.vertical_solver_source_term),
-                             grid, model.dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
-                             substepper.linearization_pressure_coefficient,
-                             substepper.linearization_potential_temperature,
-                             g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
-                             substepper.slow_vertical_momentum_tendency,
-                             substepper.sponge,
-                             predictor_pressure_gradient(P), old_pressure_gradient(P))
+    launch_column_sweeps!(column_solve, arch, grid, _two_sweep_acoustic_column!,
+                          substepper.momentum_perturbation.w,
+                          substepper.density_perturbation,
+                          substepper.density_potential_temperature_perturbation,
+                          substepper.momentum_perturbation.u,
+                          substepper.momentum_perturbation.v,
+                          substepper.density_predictor,
+                          substepper.density_potential_temperature_predictor,
+                          substepper.time_averaged_velocities,
+                          factors.β, factors.a, solver.t,
+                          eltype(substepper.vertical_solver_source_term),
+                          grid, model.dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
+                          substepper.linearization_pressure_coefficient,
+                          substepper.linearization_potential_temperature,
+                          g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
+                          substepper.slow_vertical_momentum_tendency,
+                          substepper.sponge,
+                          predictor_pressure_gradient(P), old_pressure_gradient(P))
 
     return nothing
 end
@@ -213,7 +213,7 @@ end
 
 # `launch!` takes neither a workgroup nor compiler options, so the launch is configured here.
 # TODO: an Oceananigans `launch!` that takes a workgroup and compiler options would replace this.
-function launch_two_sweep_column!(column_solve::TwoSweepColumn, arch, grid, kernel!, args...)
+function launch_column_sweeps!(column_solve, arch, grid, kernel!, args...)
     Nx, Ny, _ = size(grid)
     workgroup = two_sweep_workgroup(column_solve.workgroup, Nx, Ny)
     configured_launch!(arch, kernel!, workgroup, (Nx, Ny), column_solve.maximum_registers, args...)

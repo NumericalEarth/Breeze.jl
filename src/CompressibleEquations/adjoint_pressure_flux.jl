@@ -437,6 +437,12 @@ end
     return adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
 end
 
+# Per level the slope sum S(k), shared by the faces below and above (`ThreeSweepColumn`)
+@inline terrain_level_momentum(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v) =
+    level_slope_momentum(i, j, k, grid, u, v, terrain_workspace(d).geometry)
+@inline terrain_face_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v, S⁻::Number, S⁺::Number) =
+    interior_adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry, S⁻, S⁺)
+
 @inline terrain_slow_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v) = adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
 @inline terrain_horizontal_pressure_gradient_correction(i, j, k, grid, d::AdjointPressureFluxDynamics, F) =
     adjoint_mass_flux(i, j, k, grid, F.x, F.y, terrain_workspace(d).geometry)

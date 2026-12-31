@@ -692,14 +692,45 @@ struct TwoSweepColumn{W, R} <: AcousticColumnSolve
     maximum_registers :: R
 end
 
-function TwoSweepColumn(; workgroup=nothing, maximum_registers=nothing)
+function validate_column_launch(workgroup, maximum_registers)
     workgroup isa Union{Nothing, NTuple{2, Int}} ||
         throw(ArgumentError("`workgroup` must be `nothing` or a tuple of two integers (got $(workgroup))"))
 
     maximum_registers isa Union{Nothing, Int} ||
         throw(ArgumentError("`maximum_registers` must be `nothing` or an integer (got $(maximum_registers))"))
 
+    return nothing
+end
+
+function TwoSweepColumn(; workgroup=nothing, maximum_registers=nothing)
+    validate_column_launch(workgroup, maximum_registers)
     return TwoSweepColumn(workgroup, maximum_registers)
+end
+
+"""
+$(TYPEDEF)
+
+An [`AcousticColumnSolve`](@ref) with one thread per column that also takes in the predictors of the
+substep and their implicit vertical advection, so that everything after the horizontal step is one
+launch. It sweeps the column three times: up for the predictors, down for the right-hand side of the
+``(ρw)′`` system and its elimination, up for the solution and the recovery of ``ρ′`` and ``(ρθ)′``.
+Over terrain it requires `substep_ordering = CartesianVerticalMomentum()`: with
+[`TerrainRelativeFlux`](@ref) a column reads the predicted pressure of its neighbours.
+
+The equations are those of [`SeparateColumnLaunches`](@ref), and the results agree to rounding.
+
+Fields:
+- `workgroup`: the horizontal workgroup `(wx, wy)` of the launch, as in [`TwoSweepColumn`](@ref).
+- `maximum_registers`: a cap on the registers per thread on CUDA devices, as in [`TwoSweepColumn`](@ref).
+"""
+struct ThreeSweepColumn{W, R} <: AcousticColumnSolve
+    workgroup :: W
+    maximum_registers :: R
+end
+
+function ThreeSweepColumn(; workgroup=nothing, maximum_registers=nothing)
+    validate_column_launch(workgroup, maximum_registers)
+    return ThreeSweepColumn(workgroup, maximum_registers)
 end
 
 #####
@@ -750,7 +781,8 @@ solve, an acoustic `damping` strategy such as
 [`ThermalDivergenceDamping`](@ref), an optional [`UpperSponge`](@ref), a
 `substep_distribution` such as [`ProportionalSubsteps`](@ref), and a `column_solve`, the
 [`AcousticColumnSolve`](@ref) of the vertically implicit part of a substep
-([`SeparateColumnLaunches`](@ref) by default, or [`TwoSweepColumn`](@ref)). `substep_ordering`
+([`SeparateColumnLaunches`](@ref) by default, [`TwoSweepColumn`](@ref) or
+[`ThreeSweepColumn`](@ref)). `substep_ordering`
 selects the [`AcousticSubstepOrdering`](@ref) of the terrain coupling
 ([`TerrainRelativeFlux`](@ref) by default, or the experimental [`CartesianVerticalMomentum`](@ref)).
 `horizontal_launch` is the launch configuration of the explicit horizontal step and of the stores of

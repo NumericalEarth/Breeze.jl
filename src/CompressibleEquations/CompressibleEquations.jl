@@ -45,6 +45,7 @@ export
     AcousticColumnSolve,
     SeparateColumnLaunches,
     TwoSweepColumn,
+    ThreeSweepColumn,
     AcousticSubstepOrdering,
     TerrainRelativeFlux,
     CartesianVerticalMomentum,
@@ -113,6 +114,7 @@ include("compressible_time_stepping.jl")
 include("tridiagonal_column_batches.jl")
 include("acoustic_substepping.jl")
 include("two_sweep_acoustic_column.jl")
+include("three_sweep_acoustic_column.jl")
 include("terrain_compressible_physics.jl")
 include("adjoint_pressure_flux.jl")
 
