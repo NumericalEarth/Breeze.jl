@@ -168,6 +168,18 @@ face_flux_test_schemes(FT) = (
         G₅, _ = built_scalar_tendencies(model, partial, C)
         G₆, _ = built_scalar_tendencies(model, FaceFluxScalarTendencies(partial, fluxes), C)
         @test all(g₅ == g₆ for (g₅, g₆) in zip(G₅, G₆))
+
+        # Without the shared mass fluxes of the air, only bounds-preserving schemes gain from face fluxes: any
+        # other scalar keeps the kernel it has, to the bit, and leaves the flux storage alone
+        foreach(f -> fill!(parent(f), 0), fluxes)
+        G₉, _ = built_scalar_tendencies(model, FaceFluxScalarTendencies(add_scalar_tendency!, fluxes, nothing, false))
+        @test all(agree(g₉, g₁, FT) for (g₁, g₉) in zip(G₁, G₉))
+        if startswith(label, "bounded")
+            @test maximum(abs, interior(fluxes.x)) > 0
+        else
+            @test all(g₉ == g₁ for (g₁, g₉) in zip(G₁, G₉))
+            @test all(iszero, interior(fluxes.x))
+        end
     end
 end
 
@@ -203,6 +215,11 @@ end
     @test default.scalar_mass_fluxes isa NamedTuple{(:scalar, :transport)}
     @test (default.limiter_update isa Breeze.AtmosphereModels.SharedStencilLimiterUpdate) == (default_arch isa GPU)
     @test isnothing(face_flux_test_model(FT, :flat, scheme; post_loop_scalar_tendencies=false).timestepper.scalar_mass_fluxes)
+
+    # No scalar gains from them without a bounds-preserving scheme, so nothing is allocated
+    unbounded = WENO(FT; order=5)
+    @test isnothing(face_flux_test_model(FT, :flat, unbounded).timestepper.scalar_mass_fluxes)
+    @test isnothing(face_flux_test_model(FT, :terrain, unbounded).timestepper.scalar_mass_fluxes)
 end
 
 @testset "Limiter updates [$(FT), $kind]" for FT in test_float_types(), kind in (:flat, :terrain, :slice)

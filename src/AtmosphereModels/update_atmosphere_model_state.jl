@@ -610,15 +610,21 @@ four (bounds-preserving WENO) or two (other upwind schemes), so the tendencies a
 `transport_mass_fluxes = (; x, y)`, when given, is scratch at `(Face, Center, Center)` and
 `(Center, Face, Center)` for the horizontal mass fluxes of the air, which are formed once per
 build and shared by the scalars: a scalar's flux kernel then reads neither the density nor the
-horizontal velocities. The launch is in `Breeze.Advection`.
+horizontal velocities.
+
+With `every_scalar = false`, only the scalars with a bounds-preserving scheme get face fluxes. The others reconstruct
+only the upwind side of a face in either path, and without the shared mass fluxes of the air, storing and loading
+their fluxes costs a GPU more than the second reconstruction of each face. The launch is in `Breeze.Advection`.
 """
 struct FaceFluxScalarTendencies{K, F, M}
     kernel :: K
     mass_fluxes :: F
     transport_mass_fluxes :: M
+    every_scalar :: Bool
 end
 
-FaceFluxScalarTendencies(kernel, mass_fluxes) = FaceFluxScalarTendencies(kernel, mass_fluxes, nothing)
+FaceFluxScalarTendencies(kernel, mass_fluxes, transport_mass_fluxes=nothing) =
+    FaceFluxScalarTendencies(kernel, mass_fluxes, transport_mass_fluxes, true)
 
 # What a build of the scalar tendencies needs in hand before the first scalar, given the velocities
 # the build transports with. Nothing by default.

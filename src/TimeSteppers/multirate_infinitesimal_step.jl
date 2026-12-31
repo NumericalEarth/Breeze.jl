@@ -13,7 +13,7 @@ using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_diverg
 using Breeze.RoundingTreatments: rounding_error
 
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
-using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
+using Oceananigans.Advection: BoundsPreservingWENO, explicit_velocity_scaleᶜᶜᶠ
 using Oceananigans.Architectures: GPU, ReactantState, child_architecture
 using Oceananigans.Grids: topology, Periodic, Flat
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
@@ -108,13 +108,17 @@ its `Δt` is known. Both modes are described in the
 The next three options each choose between two paths that agree to rounding, and default to the faster
 one on the architecture. On `ReactantState`, where they are not timed, they default to the other.
 
-`face_flux_scalar_advection = true` (default with `post_loop_scalar_tendencies = true`, which it needs)
-computes the advective mass fluxes of each moisture and tracer field once per face, into three face
-fields the scalars share, and differences them in the tendency kernel (see `FaceFluxScalarTendencies`);
+`face_flux_scalar_advection = true` (default if any scalar has a bounds-preserving scheme; it needs `post_loop_scalar_tendencies = true`)
+computes the advective mass fluxes of the moisture and tracer fields once per face, into three face
+fields the scalars share, and differences them in the tendency kernel (see `FaceFluxScalarTendencies`).
+It does so where that is faster: for every scalar on terrain-following grids, and for those with a
+bounds-preserving scheme on other grids.
 `false` reconstructs the fluxes through both faces of every cell in that kernel. The fluxes take
 workspaces of the acoustic loop. On terrain-following grids these also hold the horizontal mass fluxes
 of the air, formed once per stage for all the scalars, and nothing is allocated; on other grids the
 horizontal fluxes take two fields of their own.
+
+`bounds_preserving_scalars` tells whether any scalar has a bounds-preserving scheme; `AtmosphereModel` provides it.
 
 `shared_limiter_stencils = true` (default on GPUs) refreshes the limiter of bounds-preserving WENO from one
 evaluation of the smoothness indicators per cell and direction for both of the cell's edge values
@@ -165,6 +169,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                     sedimentation_layout = nothing,
                                     moisture_forcing_names = nothing,
                                     microphysical_names = (),
+                                    bounds_preserving_scalars = true,
                                     Gⁿ = map(similar, prognostic_fields),
                                     U⁰ = map(similar, prognostic_fields),
                                     rounding = RoundToNearest())
@@ -200,7 +205,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
 
     # Unset, these options take the faster path where it is supported and known to be faster.
     child_arch = child_architecture(arch)
-    face_fluxes = something(face_flux_scalar_advection, face_fluxes_by_default(scalar_tendencies, child_arch))
+    face_fluxes = something(face_flux_scalar_advection, bounds_preserving_scalars && face_fluxes_by_default(scalar_tendencies, child_arch))
     shared_stencils = something(shared_limiter_stencils, shared_limiter_stencils_by_default(child_arch))
     sedimentation_layout = something(sedimentation_layout, default_sedimentation_layout(child_arch))
 
@@ -1590,7 +1595,12 @@ validate_sedimentation_layout(::ColumnwiseSedimentation, ::ReactantState) =
 # With `face_flux_scalar_advection`, the build computes each scalar's mass fluxes once per face
 # and differences them (`FaceFluxScalarTendencies`), whatever it does with the tendency's parts.
 face_flux_build(::Nothing, kernel) = kernel
-face_flux_build(storage, kernel) = FaceFluxScalarTendencies(kernel, storage.scalar, storage.transport)
+face_flux_build(storage, kernel) =
+    FaceFluxScalarTendencies(kernel, storage.scalar, storage.transport, !isnothing(storage.transport))
+
+# What `AtmosphereModel` tells this time stepper of the scalars' schemes
+AtmosphereModels.timestepper_advection_options(::Val{:MultirateInfinitesimalStep}, schemes) =
+    (; bounds_preserving_scalars = any(scheme -> scheme isa BoundsPreservingWENO, values(schemes)))
 
 scalar_mass_flux_storage(face_fluxes::Bool, scalar_tendencies, grid, substepper) =
     face_fluxes ? scalar_mass_flux_storage(scalar_tendencies, grid, substepper) : nothing

@@ -340,10 +340,11 @@ function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencie
 end
 
 # Compute the mass fluxes of the scalar `c` that `build` transports, and return their divergence to take the
-# place of its advection scheme. A scalar that is not advected keeps what it has.
+# place of its advection scheme. A scalar that is not advected, or that `build` leaves out, keeps what it has.
 function AtmosphereModels.built_scalar_advection!(build::FaceFluxScalarTendencies, grid, name, c, advection, dynamics,
                                                   velocities, microphysics, microphysical_fields)
     (isnothing(advection) || c isa ZeroField) && return advection
+    build.every_scalar || advection isa BoundsPreservingWENO || return advection
     ρ = total_density(dynamics)
     Uᵖ = microphysical_velocities(microphysics, microphysical_fields, name)
     U = scalar_transport(build.kernel, grid, advection, ρ, sum_of_velocities(velocities, Uᵖ))
