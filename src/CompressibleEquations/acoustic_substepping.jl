@@ -3321,10 +3321,13 @@ end
 # `prepare_acoustic_cache!` must have run for this stage.
 function compute_linearized_thermodynamic_flux_divergence!(C, substepper::AcousticSubstepper, model)
     grid = model.grid
+    # On terrain the flux through the z-faces is that of the contravariant momentum, as in the loop
+    # and in the full tendency that `C` is taken off.
+    ρu, ρv, ρw = AtmosphereModels.advecting_momentum(model)
     launch!(architecture(grid), grid, :xyz, _linearized_thermodynamic_flux_divergence!,
             C, grid, model.dynamics, substepper.linearization_potential_temperature,
             substepper.fixed_composition_sensitivity,
-            model.momentum.ρu, model.momentum.ρv, model.momentum.ρw)
+            ρu, ρv, ρw)
     return nothing
 end
 
