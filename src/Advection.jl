@@ -149,12 +149,18 @@ end
 # (`AtmosphereModels.implicit_sedimentation_mass_fluxes`).
 
 @inline function AtmosphereModels.sedimentation_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q)
-    w = SumOfArrays{2}(wᵗ, wˢ)
-    F⁻ = (_advective_tracer_flux_z(i, j, k,   grid, advection, w,  q),
-          _advective_tracer_flux_z(i, j, k,   grid, advection, wᵗ, q))
-    F⁺ = (_advective_tracer_flux_z(i, j, k+1, grid, advection, w,  q),
-          _advective_tracer_flux_z(i, j, k+1, grid, advection, wᵗ, q))
+    F⁻ = AtmosphereModels.sedimentation_face_mass_fluxes(i, j, k,   grid, advection, wᵗ, wˢ, q)
+    F⁺ = AtmosphereModels.sedimentation_face_mass_fluxes(i, j, k+1, grid, advection, wᵗ, wˢ, q)
     return F⁻, F⁺
+end
+
+# The pair `(F(wᵗ + wˢ), F(wᵗ))` through face k alone. The flux through a face is the same for
+# the two cells that share it, so a loop over a column forms each once
+# (`AtmosphereModels.add_sedimentation_content_column!`).
+@inline function AtmosphereModels.sedimentation_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q)
+    w = SumOfArrays{2}(wᵗ, wˢ)
+    return (_advective_tracer_flux_z(i, j, k, grid, advection, w,  q),
+            _advective_tracer_flux_z(i, j, k, grid, advection, wᵗ, q))
 end
 
 # Bounds-preserving WENO rescales its face reconstructions by the cached limiter of the cell
@@ -170,6 +176,16 @@ end
     F⁺ = (bounded_sedimentation_mass_flux(i, j, k+1, grid, advection, w,  q, c₊ᴸ, c₊ᴿ),
           bounded_sedimentation_mass_flux(i, j, k+1, grid, advection, wᵗ, q, c₊ᴸ, c₊ᴿ))
     return F⁻, F⁺
+end
+
+# Face k alone: its left state is limited by cell k − 1 and its right state by cell k, whichever
+# of the two cells asks, so the pair equals the one `sedimentation_mass_fluxes` returns for the
+# upper face of cell k − 1 and for the lower face of cell k.
+@inline function AtmosphereModels.sedimentation_face_mass_fluxes(i, j, k, grid, advection::BoundsPreservingWENO, wᵗ, wˢ, q)
+    w = SumOfArrays{2}(wᵗ, wˢ)
+    cᴸ, cᴿ = bounded_face_reconstruction(i, j, k, grid, advection, q)
+    return (bounded_sedimentation_mass_flux(i, j, k, grid, advection, w,  q, cᴸ, cᴿ),
+            bounded_sedimentation_mass_flux(i, j, k, grid, advection, wᵗ, q, cᴸ, cᴿ))
 end
 
 # Face flux from the limited reconstructions `cᴸ`, `cᴿ`, with the explicit CFL scaling that
@@ -200,6 +216,20 @@ end
     c₋ᴿ = rescaled_reconstruction(c₋ᴿ, i, j, k,   grid, θ, c)
 
     return c₋ᴸ, c₋ᴿ, c₊ᴸ, c₊ᴿ
+end
+
+# The limited reconstructions `(cᴸ, cᴿ)` of `c` at face k alone, as `bounded_face_reconstructions`
+# forms them for the lower face of cell k and the upper face of cell k − 1.
+@inline function bounded_face_reconstruction(i, j, k, grid, advection::BoundsPreservingWENO, c)
+    θ = advection.bounds.reconstruction_limiter
+
+    cᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, LeftBias,  c)
+    cᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, RightBias, c)
+
+    cᴸ = rescaled_reconstruction(cᴸ, i, j, k-1, grid, θ, c)
+    cᴿ = rescaled_reconstruction(cᴿ, i, j, k,   grid, θ, c)
+
+    return cᴸ, cᴿ
 end
 
 #####
