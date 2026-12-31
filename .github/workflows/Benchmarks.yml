@@ -187,6 +187,9 @@ jobs:
           using Pkg
           Pkg.instantiate()
       - name: Start earlyoom
+        # The runner occasionally marks cancelling this background step as a
+        # failure (actions/runner#4971); that must not fail the job.
+        continue-on-error: true
         id: earlyoom
         run: |
           earlyoom -m 2 -s 100 -r 60 --prefer 'julia'
