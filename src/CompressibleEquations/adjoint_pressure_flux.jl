@@ -493,3 +493,8 @@ function prepare_terrain_force_projection!(d::AdjointPressureFluxDynamics, subst
     cache_substep_forces!(model.grid, d, substepper, Val(:predictor))
     return terrain_workspace(d).cache
 end
+
+# `TwoSweepColumn`: the adjoint flux of the cached forces is taken at the face.
+@inline centered_horizontal_gradients(i, j, k, grid, ::AdjointPressureFluxDynamics, P::NamedTuple) = nothing
+@inline slope_projection(i, j, k, grid, d::AdjointPressureFluxDynamics, P::NamedTuple, ::Nothing, ::Nothing) =
+    adjoint_mass_flux(i, j, k, grid, P.x, P.y, terrain_workspace(d).geometry)

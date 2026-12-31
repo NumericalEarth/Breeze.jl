@@ -42,6 +42,9 @@ export
     ProportionalSubsteps,
     ConstantSubstepSize,
     MonolithicFirstStage,
+    AcousticColumnSolve,
+    SeparateColumnLaunches,
+    TwoSweepColumn,
     AcousticDampingStrategy,
     NoDivergenceDamping,
     ThermalDivergenceDamping,
@@ -105,6 +108,7 @@ include("compressible_density_tendency.jl")
 include("compressible_time_stepping.jl")
 include("tridiagonal_column_batches.jl")
 include("acoustic_substepping.jl")
+include("two_sweep_acoustic_column.jl")
 include("terrain_compressible_physics.jl")
 include("adjoint_pressure_flux.jl")
 

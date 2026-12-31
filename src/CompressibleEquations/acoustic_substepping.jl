@@ -109,8 +109,10 @@ Fields:
   predictor (ρθ)′★ (`.predictor.x/.y`) and of the substep's old (ρθ)′ (`.old.x/.y`), evaluated once per
   face per substep and interpolated by `_build_vertical_rhs!` (see `store_perturbation_pressure_gradients!`);
   `nothing` on other grids.
+- `column_solve`: the `AcousticColumnSolve` of the substeps' vertically implicit part
+  (`SeparateColumnLaunches` or `TwoSweepColumn`).
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, PPG}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, PPG, CS}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -159,6 +161,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
     stage_pressure_gradient :: PG                 # stage-entry ∂p/∂x, ∂p/∂y, computed once per stage on terrain grids; `nothing` on other grids
     perturbation_pressure_gradient :: PPG         # qᵈ ∂x p′, qᵈ ∂y p′ of (ρθ)′★ and of the old (ρθ)′, stored once per substep on terrain grids; `nothing` on other grids
+    column_solve :: CS                            # how a substep launches the (ρw)′ rhs, solve and recovery (`AcousticColumnSolve`)
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -197,7 +200,8 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.implicit_advection_solver),
                        adapt(to, a.seam_face_velocities),
                        adapt(to, a.stage_pressure_gradient),
-                       adapt(to, a.perturbation_pressure_gradient))
+                       adapt(to, a.perturbation_pressure_gradient),
+                       a.column_solve)
 
 @regional AcousticSubstepper
 
@@ -438,7 +442,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               implicit_advection_solver,
                               seam_face_velocities,
                               stage_pressure_gradient,
-                              perturbation_pressure_gradient)
+                              perturbation_pressure_gradient,
+                              split_explicit.column_solve)
 end
 
 # The stage-entry horizontal pressure gradient is frozen over a stage. On terrain grids, where it is
@@ -3197,6 +3202,17 @@ function launch_acoustic_column_solve!(substepper, model, stage)
     # stores read exactly what the rhs would read in place, at the same point of the substep.
     # With `AdjointPressureFlux`: the projected force cache of the predictor instead.
     P = prepare_terrain_force_projection!(model.dynamics, substepper, model)
+
+    launch_column_solve!(substepper.column_solve, substepper, model, stage, g, dˢ⁻, P)
+
+    return nothing
+end
+
+# The rhs, the substitution and the recovery as three launches
+function launch_column_solve!(::SeparateColumnLaunches, substepper, model, stage, g, dˢ⁻, P)
+    grid = model.grid
+    arch = architecture(grid)
+    (; Δτ, δτᵐ⁺, δτˢ⁻) = stage
 
     launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),
             _build_vertical_rhs!,

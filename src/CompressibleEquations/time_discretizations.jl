@@ -604,6 +604,62 @@ convert_acoustic_parameter(::Type{FT}, sponge::UpperSponge) where FT =
     UpperSponge(convert(FT, sponge.damping_rate), convert(FT, sponge.depth),
                 sponge.ramp, sponge.mask, sponge.damping_profile)
 
+#####
+##### Column solve of the acoustic substep
+#####
+
+"""
+$(TYPEDEF)
+
+How an acoustic substep launches its vertically implicit part: the right-hand side of the ``(ρw)′``
+tridiagonal system, its solve, and the recovery of ``ρ′`` and ``(ρθ)′`` from the solution.
+"""
+abstract type AcousticColumnSolve end
+
+"""
+$(TYPEDEF)
+
+The default [`AcousticColumnSolve`](@ref): one launch over all faces for the right-hand side, one
+column launch for the tridiagonal substitution, and one launch over all cells for the recovery.
+"""
+struct SeparateColumnLaunches <: AcousticColumnSolve end
+
+"""
+$(TYPEDEF)
+
+An [`AcousticColumnSolve`](@ref) with one thread per column, which sweeps the column twice. The
+upward sweep forms the right-hand side of the ``(ρw)′`` system at each face, carrying the values of
+the level below, and eliminates it with the factorization stored for the stage. The downward sweep
+substitutes back, recovers ``ρ′`` and ``(ρθ)′`` and accumulates the transport average. The
+right-hand side is never stored, and each array is loaded once per level. The arithmetic is that of
+[`SeparateColumnLaunches`](@ref), operation for operation: on a CPU the results are identical.
+
+Fields:
+- `workgroup`: the horizontal workgroup `(wx, wy)` of the launch, the threads of a block on a GPU;
+  `nothing` (default) takes blocks of up to 128 threads along `x`.
+- `maximum_registers`: a cap on the registers per thread of the compiled kernel on CUDA devices;
+  `nothing` (default) leaves the allocation to the compiler. The cap changes the register
+  allocation only, not the instructions: with fewer registers per thread more columns are in
+  flight. Ignored on other architectures.
+
+On a GPU the results differ from those of [`SeparateColumnLaunches`](@ref) in the last bits, since
+the device's compiler contracts multiplications and additions differently in the two kernels.
+"""
+struct TwoSweepColumn{W, R} <: AcousticColumnSolve
+    workgroup :: W
+    maximum_registers :: R
+end
+
+function TwoSweepColumn(; workgroup=nothing, maximum_registers=nothing)
+    workgroup isa Union{Nothing, NTuple{2, Int}} ||
+        throw(ArgumentError("`workgroup` must be `nothing` or a tuple of two integers (got $(workgroup))"))
+
+    maximum_registers isa Union{Nothing, Int} ||
+        throw(ArgumentError("`maximum_registers` must be `nothing` or an integer (got $(maximum_registers))"))
+
+    return TwoSweepColumn(workgroup, maximum_registers)
+end
+
 """
 $(TYPEDEF)
 
@@ -614,8 +670,10 @@ or a multirate infinitesimal step) and acoustic terms with split-explicit inner 
 The constructor accepts `substeps` or an `acoustic_cfl` for choosing the
 number of acoustic substeps, a `forward_weight` for off-centering the acoustic
 solve, an acoustic `damping` strategy such as
-[`ThermalDivergenceDamping`](@ref), an optional [`UpperSponge`](@ref), and a
-`substep_distribution` such as [`ProportionalSubsteps`](@ref).
+[`ThermalDivergenceDamping`](@ref), an optional [`UpperSponge`](@ref), a
+`substep_distribution` such as [`ProportionalSubsteps`](@ref), and a `column_solve`, the
+[`AcousticColumnSolve`](@ref) of the vertically implicit part of a substep
+([`SeparateColumnLaunches`](@ref) by default, or [`TwoSweepColumn`](@ref)).
 
 Backward integration (`time_step!(model, Δt)` with `Δt < 0`) is supported
 for the linearized acoustic substep loop. See the field-documentation
@@ -623,7 +681,7 @@ docstring for the A-stability argument, sign-handling of the adaptive
 substep count, and the irreversibility caveat for the optional
 [`UpperSponge`](@ref).
 """
-struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution}
+struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution, CS <: AcousticColumnSolve}
     substeps :: N
     acoustic_cfl :: FT
     forward_weight :: FT
@@ -635,6 +693,7 @@ struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistri
     sponge :: US
     substep_distribution :: AD
     open_boundary_relaxation :: FT
+    column_solve :: CS
 end
 
 function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
@@ -648,7 +707,8 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
                                          damping = ThermalDivergenceDamping(; coefficient = FT(0.1)),
                                          sponge = nothing,
                                          substep_distribution = ProportionalSubsteps(),
-                                         open_boundary_relaxation = FT(0.5))
+                                         open_boundary_relaxation = FT(0.5),
+                                         column_solve = SeparateColumnLaunches())
 
     damping isa AcousticDampingStrategy ||
         throw(ArgumentError("`damping` must be an `AcousticDampingStrategy`"))
@@ -662,6 +722,9 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
     0 < open_boundary_relaxation ≤ 1 ||
         throw(ArgumentError("`open_boundary_relaxation` must be in (0, 1] (got $(open_boundary_relaxation))"))
 
+    column_solve isa AcousticColumnSolve ||
+        throw(ArgumentError("`column_solve` must be an `AcousticColumnSolve`"))
+
     return SplitExplicitTimeDiscretization(
         substeps,
         convert(FT, acoustic_cfl),
@@ -674,6 +737,7 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
         convert_acoustic_parameter(FT, sponge),
         substep_distribution,
         convert(FT, open_boundary_relaxation),
+        column_solve,
     )
 end
 

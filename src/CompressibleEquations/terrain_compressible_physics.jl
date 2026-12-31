@@ -1145,3 +1145,7 @@ function AtmosphereModels.reset_reference_state!(model::TerrainCompressibleModel
 
     return nothing
 end
+
+validate_two_sweep_column(::TerrainCompressibleDynamics, ::Nothing) =
+    throw(ArgumentError("`TwoSweepColumn` needs the stored perturbation pressure gradients on terrain-following " *
+                        "grids (`perturbation_pressure_gradient_storage`). Use `SeparateColumnLaunches`."))
