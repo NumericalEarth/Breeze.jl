@@ -101,6 +101,11 @@ jobs:
         run: |
           earlyoom -m 2 -s 100 -r 60 --prefer 'julia'
         background: true
+      - name: Start GPU utilization monitor
+        id: gpumon
+        background: true
+        continue-on-error: true
+        run: nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.free,memory.total,utilization.memory --format=csv,noheader -l 20
       - name: Build documentation
         shell: bash
         timeout-minutes: 150
@@ -114,6 +119,8 @@ jobs:
           JULIA_LLVM_ARGS: "-combiner-store-merging=false -post-RA-scheduler=false"
       - name: Stop earlyoom
         cancel: earlyoom
+      - name: Stop GPU monitor
+        cancel: gpumon
       - name: "Upload Manifest"
         if: always()
         timeout-minutes: 2
