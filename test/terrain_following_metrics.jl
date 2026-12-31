@@ -743,11 +743,52 @@ end
 end
 
 using Breeze.CompressibleEquations: AdjointPressureFlux
-using Breeze.CompressibleEquations: geometric_edge_flux, cached_edge_flux
+using Breeze.CompressibleEquations: adjoint_mass_flux, terrain_center, terrain_left, terrain_right, skip_edge, pressure_weights,
+                                    pressure_coupling, wall_coefficient, wall_depth, ground_extrapolation
 using Breeze.AtmosphereModels: y_pressure_gradient
-using Oceananigans.Operators: Vᶜᶜᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ
+using Oceananigans.Operators: Vᶜᶜᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ, Azᶜᶜᶠ, ∂zᶜᶜᶠ
 using Oceananigans.TimeSteppers: update_state!
 using LinearAlgebra: Diagonal, dot
+
+# The transpose of the pressure reconstruction gathered edge by edge, straight from the geometry:
+# the reference for the factored, cached `adjoint_mass_flux`.
+function geometric_edge_flux(i, j, k, grid, u, axis, right)
+    skip_edge(i, j, grid, axis) && return zero(grid)
+    k == 1 && return wall_coefficient(i, j, grid, axis) * @inbounds(u[i, j, 1])
+    l, m = terrain_left(i, j, grid, axis)
+    ci, cj = right ? (l, m) : (i, j)
+    # Gather the transpose of the pressure reconstruction. Only the first
+    # and last rows can use a secant outside their two adjacent interfaces.
+    flux = zero(grid)
+    first_row = ifelse(k == 3, 1, k-1)
+    last_row = ifelse(k == grid.Nz-1, grid.Nz, k)
+    for r in first_row:last_row
+        f, lower, upper = pressure_weights(ci, cj, r, grid)
+        weight = ifelse(k == f, lower, upper)
+        @inbounds flux += pressure_coupling(i, j, r, grid, axis) * weight * u[i, j, r]
+    end
+    # The projected pressure force already includes the extrapolated
+    # vertical force at the wall. Remove that contribution from the dual
+    # interior flux using the same half volume and native vertical metric.
+    if k <= 3
+        weight = grid.Nz == 2 ? one(grid) : ground_extrapolation(ci, cj, grid, k == 2, k == 3)
+        response = ∂zᶜᶜᶠ(ci, cj, k, grid, terrain_center)
+        wall = wall_coefficient(i, j, grid, axis) * wall_depth(ci, cj, grid)
+        @inbounds flux -= wall * weight * response * u[i, j, 1]
+    end
+    return flux
+end
+
+function geometric_mass_flux(i, j, k, grid, u, v)
+    flux = 0.0
+    for (axis, momentum) in ((Val(:x), u), (Val(:y), v))
+        ip, jp = terrain_right(i, j, grid, axis)
+        flux += geometric_edge_flux(i, j, k, grid, momentum, axis, false)
+        flux += geometric_edge_flux(ip, jp, k, grid, momentum, axis, true)
+    end
+    distance = k == 1 ? 1 : terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
+    return flux / (Azᶜᶜᶠ(i, j, k, grid) * distance)
+end
 
 @testset "AdjointPressureFlux pressure work and surface constraint" begin
     # Independently assemble the dense ground map R on a small, doubly periodic
@@ -768,16 +809,13 @@ using LinearAlgebra: Diagonal, dot
     w(x, y, z) = sinpi(2x/900 + 4y/800 + z/100)
     set!(m; ρ=1, θ=300, u, v, w, enforce_mass_conservation=false)
     update_state!(m)
-    # Check the cached transpose against the geometric reconstruction on both
-    # sides of every horizontal edge, including the one-sided wall rows.
+    # Check the cached transpose against the geometric reconstruction on every
+    # face, including the one-sided rows at the ground and the lid.
     geometry = d.terrain_metrics.pressure_gradient_stencil.workspace.geometry
-    for (axis, fields, momentum) in ((Val(:x), geometry.x, m.momentum.ρu),
-                                      (Val(:y), geometry.y, m.momentum.ρv))
-        for side in 1:2, k in 1:nz, j in 1:ny, i in 1:nx
-            expected = geometric_edge_flux(i, j, k, grid, momentum, axis, side == 2)
-            actual = cached_edge_flux(i, j, k, grid, momentum, fields, side)
-            @test actual ≈ expected rtol=2e-13 atol=1e-13
-        end
+    for k in 1:nz, j in 1:ny, i in 1:nx
+        expected = geometric_mass_flux(i, j, k, grid, m.momentum.ρu, m.momentum.ρv)
+        actual = adjoint_mass_flux(i, j, k, grid, m.momentum.ρu, m.momentum.ρv, geometry)
+        @test actual ≈ expected rtol=2e-13 atol=1e-13
     end
     U, V, W = map(f -> Array(interior(f)), m.momentum)
     D = Array(interior(G.ρᵈ))

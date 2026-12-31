@@ -13,10 +13,9 @@ includes the work of the diagnostic vertical momentum in the bottom half-cell.
 Together these operators conserve semidiscrete acoustic energy for small dry
 perturbations about uniform rest.
 
-The stationary terrain transpose is cached at model construction. The cache
-stores ten scalar values per horizontal face and vertical level for each
-non-flat horizontal direction, including halo storage. Rebuild the model
-after changing the terrain geometry.
+The stationary terrain transpose is cached at model construction, as one coupling
+per horizontal face and level for each non-flat horizontal direction and two weights
+per vertical face. Rebuild the model after changing the terrain geometry.
 """
 struct AdjointPressureFlux{W}
     workspace :: W
@@ -108,107 +107,142 @@ end
     return edge_span(i, j, 1, grid, axis) * (terrain_face(i, j, 1, grid) - terrain_face(l, m, 1, grid)) / 2
 end
 
-@inline function geometric_edge_flux(i, j, k, grid, u, axis, right)
-    skip_edge(i, j, grid, axis) && return zero(grid)
-    k == 1 && return wall_coefficient(i, j, grid, axis) * @inbounds(u[i, j, 1])
-    l, m = terrain_left(i, j, grid, axis)
-    ci, cj = right ? (l, m) : (i, j)
-    # Gather the transpose of the pressure reconstruction. Only the first
-    # and last rows can use a secant outside their two adjacent interfaces.
-    flux = zero(grid)
-    first_row = ifelse(k == 3, 1, k-1)
-    last_row = ifelse(k == grid.Nz-1, grid.Nz, k)
-    for r in first_row:last_row
-        f, lower, upper = pressure_weights(ci, cj, r, grid)
-        weight = ifelse(k == f, lower, upper)
-        @inbounds flux += pressure_coupling(i, j, r, grid, axis) * weight * u[i, j, r]
-    end
-    # The projected pressure force already includes the extrapolated
-    # vertical force at the wall. Remove that contribution from the dual
-    # interior flux using the same half volume and native vertical metric.
-    if k <= 3
-        weight = grid.Nz == 2 ? one(grid) : ground_extrapolation(ci, cj, grid, k == 2, k == 3)
-        response = ∂zᶜᶜᶠ(ci, cj, k, grid, terrain_center)
-        wall = wall_coefficient(i, j, grid, axis) * wall_depth(ci, cj, grid)
-        @inbounds flux -= wall * weight * response * u[i, j, 1]
-    end
-    return flux
+#####
+##### The terrain mass flux B(ρu, ρv) through the z-face k: the transpose of the pressure
+##### reconstruction. Every horizontal edge e of a column c couples to the column's own secant weights,
+#####
+#####   B(k) = Σᵣ W(r, k) S(r) + G(k) S₀,    S(r) = Σₑ Cₑ(r) uₑ(r),    S₀ = Σₑ C⁰ₑ uₑ(1),
+#####
+##### so the four edges are summed once per level, S(r), and weighted twice, for the faces below and
+##### above the level. C is `pressure_coupling`, C⁰ `wall_coefficient`, W(r, k) the weight of the
+##### secant at face k in the derivative at level r (`pressure_weights`) over the dual volume of the
+##### face, and G the ground constraint. W has rows r = k - 1 and r = k, and one more next to the
+##### ground (r = 1 at k = 3) and to the lid (r = Nz at k = Nz - 1), where the stencil is one-sided.
+#####
+
+@inline function secant_weight(i, j, r, k, grid)
+    f, lower, upper = pressure_weights(i, j, r, grid)
+    return ifelse(k == f, lower, ifelse(k == f + 1, upper, zero(grid)))
 end
 
-# Probe the linear transpose once on the stationary grid. Each edge
-# contributes to two columns and at most five neighboring vertical rows.
-struct UnitPressureRow
-    k :: Int
-end
-@inline Base.getindex(row::UnitPressureRow, i, j, k) = k == row.k ? 1 : 0
+@inline inverse_dual_volume(i, j, k, grid) =
+    1 / (Azᶜᶜᶠ(i, j, k, grid) * (terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)))
 
-@kernel function _cache_adjoint_geometry!(fields, grid, axis)
+@kernel function _compute_edge_coupling!(coupling, grid, axis)
     i, j, k = @index(Global, NTuple)
-    for side in 1:2, offset in -2:2
-        row = UnitPressureRow(k + offset)
-        value = if 1 <= k + offset <= grid.Nz
-            geometric_edge_flux(i, j, k, grid, row, axis, side == 2)
-        else
-            zero(grid)
-        end
-        @inbounds fields[5 * (side - 1) + offset + 3][i, j, k] = value
+    @inbounds coupling[i, j, k] = skip_edge(i, j, grid, axis) ? zero(grid) : pressure_coupling(i, j, k, grid, axis)
+end
+
+@kernel function _compute_wall_coupling!(coupling, grid, axis)
+    i, j = @index(Global, NTuple)
+    @inbounds coupling[i, j, 1] = skip_edge(i, j, grid, axis) ? zero(grid) : wall_coefficient(i, j, grid, axis)
+end
+
+@kernel function _compute_secant_weights!(row_below, row_above, grid)
+    i, j, k = @index(Global, NTuple)
+    if k == 1
+        @inbounds row_below[i, j, k] = zero(grid)
+        @inbounds row_above[i, j, k] = zero(grid)
+    else
+        V⁻¹ = inverse_dual_volume(i, j, k, grid)
+        @inbounds row_below[i, j, k] = secant_weight(i, j, k-1, k, grid) * V⁻¹
+        @inbounds row_above[i, j, k] = secant_weight(i, j, k, k, grid) * V⁻¹
     end
+end
+
+# The projected pressure force already includes the extrapolated vertical force at the wall. Its
+# contribution is removed from the interior faces 2 and 3 with the same half volume and native
+# vertical metric. The wall itself (k = 1) carries S₀ per unit area.
+@inline function wall_weight(i, j, k, grid)
+    k > grid.Nz && return zero(grid)
+    k == 1 && return 1 / Azᶜᶜᶠ(i, j, 1, grid)
+    weight = grid.Nz == 2 ? one(grid) : ground_extrapolation(i, j, grid, k == 2, k == 3)
+    response = ∂zᶜᶜᶠ(i, j, k, grid, terrain_center)
+    return - wall_depth(i, j, grid) * weight * response * inverse_dual_volume(i, j, k, grid)
+end
+
+@kernel function _compute_boundary_weights!(wall, ground_row, lid_row, grid)
+    i, j = @index(Global, NTuple)
+    Nz = grid.Nz
+    @inbounds begin
+        wall[1][i, j, 1] = wall_weight(i, j, 1, grid)
+        wall[2][i, j, 1] = wall_weight(i, j, 2, grid)
+        wall[3][i, j, 1] = wall_weight(i, j, 3, grid)
+        ground_row[i, j, 1] = Nz < 3 ? zero(grid) : secant_weight(i, j, 1, 3, grid) * inverse_dual_volume(i, j, 3, grid)
+        lid_row[i, j, 1] = Nz < 3 ? zero(grid) : secant_weight(i, j, Nz, Nz-1, grid) * inverse_dual_volume(i, j, Nz-1, grid)
+    end
+end
+
+function edge_couplings(grid, axis::Val{D}) where D
+    topology(grid, D === :x ? 1 : 2) === Flat && return nothing
+    arch = architecture(grid)
+    levels = D === :x ? XFaceField(grid) : YFaceField(grid)
+    wall = D === :x ? Field{Face, Center, Nothing}(grid) : Field{Center, Face, Nothing}(grid)
+    launch!(arch, grid, :xyz, _compute_edge_coupling!, levels, grid, axis)
+    launch!(arch, grid, :xy, _compute_wall_coupling!, wall, grid, axis)
+    fill_halo_regions!((levels, wall))
+    return (; levels = levels.data, wall = wall.data)
 end
 
 function adjoint_geometry(grid)
     arch = architecture(grid)
-    x = topology(grid, 1) === Flat ? nothing : ntuple(_ -> XFaceField(grid), 10)
-    y = topology(grid, 2) === Flat ? nothing : ntuple(_ -> YFaceField(grid), 10)
-    if !isnothing(x)
-        launch!(arch, grid, :xyz, _cache_adjoint_geometry!, x, grid, Val(:x))
-        fill_halo_regions!(x)
-    end
-    if !isnothing(y)
-        launch!(arch, grid, :xyz, _cache_adjoint_geometry!, y, grid, Val(:y))
-        fill_halo_regions!(y)
-    end
+    plane() = Field{Center, Center, Nothing}(grid)
+    row_below, row_above = CenterField(grid), CenterField(grid)
+    wall, ground_row, lid_row = (plane(), plane(), plane()), plane(), plane()
+    launch!(arch, grid, :xyz, _compute_secant_weights!, row_below, row_above, grid)
+    launch!(arch, grid, :xy, _compute_boundary_weights!, wall, ground_row, lid_row, grid)
+    fill_halo_regions!((row_below, row_above, wall..., ground_row, lid_row))
     # Kernels only need the storage, not the fields' grids and boundary conditions.
-    storage(fields) = isnothing(fields) ? nothing : map(f -> f.data, fields)
-    return (; x=storage(x), y=storage(y))
+    return (; x = edge_couplings(grid, Val(:x)), y = edge_couplings(grid, Val(:y)),
+              row_below = row_below.data, row_above = row_above.data,
+              wall = map(f -> f.data, wall), ground_row = ground_row.data, lid_row = lid_row.data)
 end
 
-# The rows `geometric_edge_flux` gathers at face k are k - 1 and k, with the bottom row besides at
-# k = 3 and the top row at k = Nz - 1. The other cached weights are zero and are not loaded.
-# Unrolled so that every tuple index is a constant: the rows are summed in the same order, and an
-# absent row adds an exact zero.
-@inline function cached_edge_term(i, j, k, grid, u, fields, side, ::Val{offset}) where offset
-    r = k + offset
-    @inbounds term = fields[5 * (side - 1) + offset + 3][i, j, k] * u[i, j, r]
-    return ifelse((1 <= r) & (r <= grid.Nz), term, zero(term))
-end
+@inline edge_pair_momentum(i, j, k, m, grid, u, axis, ::Nothing) = zero(grid)
 
-@inline function cached_edge_flux(i, j, k, grid, u, fields, side)
-    value = zero(grid)
-    if k == 3
-        value += cached_edge_term(i, j, k, grid, u, fields, side, Val(-2))
-    end
-    value += cached_edge_term(i, j, k, grid, u, fields, side, Val(-1))
-    value += cached_edge_term(i, j, k, grid, u, fields, side, Val(0))
-    if k == grid.Nz - 1
-        value += cached_edge_term(i, j, k, grid, u, fields, side, Val(1))
-    end
-    return value
-end
-
-@inline function edge_flux_pair(i, j, k, grid, u, axis, fields)
-    topology(grid, axis isa Val{:x} ? 1 : 2) === Flat && return zero(grid)
+@inline function edge_pair_momentum(i, j, k, m, grid, u, axis, coupling)
     ip, jp = terrain_right(i, j, grid, axis)
-    left = skip_edge(i, j, grid, axis) ? zero(grid) : cached_edge_flux(i, j, k, grid, u, fields, 1)
-    right = skip_edge(ip, jp, grid, axis) ? zero(grid) : cached_edge_flux(ip, jp, k, grid, u, fields, 2)
-    return left + right
+    return @inbounds coupling[i, j, m] * u[i, j, k] + coupling[ip, jp, m] * u[ip, jp, k]
+end
+
+@inline edge_levels(::Nothing) = nothing
+@inline edge_levels(coupling) = coupling.levels
+@inline edge_wall(::Nothing) = nothing
+@inline edge_wall(coupling) = coupling.wall
+
+# S(k) and S₀ above
+@inline level_slope_momentum(i, j, k, grid, u, v, geometry) =
+    edge_pair_momentum(i, j, k, k, grid, u, Val(:x), edge_levels(geometry.x)) +
+    edge_pair_momentum(i, j, k, k, grid, v, Val(:y), edge_levels(geometry.y))
+
+@inline wall_slope_momentum(i, j, grid, u, v, geometry) =
+    edge_pair_momentum(i, j, 1, 1, grid, u, Val(:x), edge_wall(geometry.x)) +
+    edge_pair_momentum(i, j, 1, 1, grid, v, Val(:y), edge_wall(geometry.y))
+
+# B at the interior face k from S⁻ = S(k-1) and S⁺ = S(k)
+@inline function interior_adjoint_mass_flux(i, j, k, grid, u, v, geometry, S⁻, S⁺)
+    @inbounds begin
+        flux = geometry.row_below[i, j, k] * S⁻ + geometry.row_above[i, j, k] * S⁺
+        if k ≤ 3
+            wall = ifelse(k == 2, geometry.wall[2][i, j, 1], geometry.wall[3][i, j, 1])
+            flux += wall * wall_slope_momentum(i, j, grid, u, v, geometry)
+        end
+        if k == 3
+            flux += geometry.ground_row[i, j, 1] * level_slope_momentum(i, j, 1, grid, u, v, geometry)
+        end
+        if k == grid.Nz - 1
+            flux += geometry.lid_row[i, j, 1] * level_slope_momentum(i, j, k + 1, grid, u, v, geometry)
+        end
+    end
+    return flux
 end
 
 @inline function adjoint_mass_flux(i, j, k, grid, u, v, geometry)
     (k < 1 || k > grid.Nz) && return zero(grid)
-    flux = edge_flux_pair(i, j, k, grid, u, Val(:x), geometry.x) +
-           edge_flux_pair(i, j, k, grid, v, Val(:y), geometry.y)
-    distance = k == 1 ? one(grid) : terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
-    return flux / (Azᶜᶜᶠ(i, j, k, grid) * distance)
+    k == 1 && return @inbounds geometry.wall[1][i, j, 1] * wall_slope_momentum(i, j, grid, u, v, geometry)
+    S⁻ = level_slope_momentum(i, j, k-1, grid, u, v, geometry)
+    S⁺ = level_slope_momentum(i, j, k, grid, u, v, geometry)
+    return interior_adjoint_mass_flux(i, j, k, grid, u, v, geometry, S⁻, S⁺)
 end
 
 struct AdjointBottomFlux{G} <: Function
