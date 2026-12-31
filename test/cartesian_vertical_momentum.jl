@@ -11,6 +11,7 @@ using Breeze.CompressibleEquations: AdjointPressureFlux, CartesianVerticalMoment
                                     launch_acoustic_predictors!, regional_substep_view, substep_ordering
 using Breeze.TerrainFollowingDiscretization: SlopeOutsideInterpolation
 using Breeze.Thermodynamics: dry_air_gas_constant
+using GPUArraysCore: @allowscalar
 using Oceananigans
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: topology
@@ -103,6 +104,19 @@ function report_difference(label, a::NamedTuple, b::NamedTuple)
     return worst
 end
 
+# Kernels with the same arithmetic agree bit for bit on a CPU. The compiler of a GPU contracts
+# multiplications and additions differently in two kernels, so there they agree to rounding.
+function same_arithmetic(a::NamedTuple, b::NamedTuple, FT)
+    tolerance = default_arch isa CPU ? 0 : 128 * eps(FT)
+    return all(keys(a)) do n
+        scale = n === :ρw ? maximum(abs, b.ρu) : maximum(abs, b[n]) # as large as the rounding of the state
+        maximum(abs, a[n] .- b[n]) <= tolerance * scale
+    end
+end
+
+total_mass(model) = @allowscalar sum(Array(interior(model.dynamics.dry_density)) .*
+                                     [Vᶜᶜᶜ(i, j, k, model.grid) for i in 1:model.grid.Nx, j in 1:model.grid.Ny, k in 1:model.grid.Nz])
+
 @testset "substep_ordering keyword" begin
     @test SplitExplicitTimeDiscretization().substep_ordering isa TerrainRelativeFlux
     @test SplitExplicitTimeDiscretization(substep_ordering = CartesianVerticalMomentum()).substep_ordering isa CartesianVerticalMomentum
@@ -143,10 +157,10 @@ flat_sweep = exhaustive_tests() ? flat_sweep : flat_sweep[[1, end]]
         time_step!(cartesian, 2)
     end
 
-    worst = report_difference("flat $FT $name $(nameof(typeof(column_solve))) $timestepper",
-                              snapshot(prognostic_state(cartesian)), snapshot(prognostic_state(relative)))
+    a, b = snapshot(prognostic_state(cartesian)), snapshot(prognostic_state(relative))
+    report_difference("flat $FT $name $(nameof(typeof(column_solve))) $timestepper", a, b)
     @test maximum(abs, interior(relative.momentum.ρw)) > 0.1
-    @test worst == 0 # the same arithmetic, bit for bit
+    @test same_arithmetic(a, b, FT)
 end
 
 # The column of the Cartesian ordering is that of a grid without terrain, in either form
@@ -165,7 +179,7 @@ end
 
     a, b = snapshot(prognostic_state(two_sweep)), snapshot(prognostic_state(separate))
     report_difference("two-sweep − separate $FT $name", a, b)
-    @test all(a[n] == b[n] for n in keys(a))
+    @test same_arithmetic(a, b, FT)
     @test all(isfinite, a.ρw)
     @test maximum(abs, a.ρw) > 0.1
 end
@@ -208,9 +222,11 @@ end
     for field in (CenterField(grid), XFaceField(grid), YFaceField(grid), ZFaceField(grid))
         parent(field) .= reshape(1:length(parent(field)), size(parent(field)))
         shared = CE.share_layout(CE.index_layout(field.data), field.data)
-        @test all(shared[I] == field.data[I] for I in CartesianIndices(field.data))
-        shared[2, 3, 4] = -1
-        @test field[2, 3, 4] == -1
+        @allowscalar begin
+            @test all(shared[I] == field.data[I] for I in CartesianIndices(field.data))
+            shared[2, 3, 4] = -1
+            @test field[2, 3, 4] == -1
+        end
     end
     @test CE.have_same_layout(CenterField(grid), ZFaceField(grid), nothing)
     @test !CE.have_same_layout(CenterField(grid), XFaceField(grid))
@@ -237,7 +253,7 @@ end
 
     a, b = snapshot(prognostic_state(two_sweep)), snapshot(prognostic_state(separate))
     report_difference("two-sweep − separate $FT adjoint relative", a, b)
-    @test all(a[n] == b[n] for n in keys(a))
+    @test same_arithmetic(a, b, FT)
 end
 
 # Over terrain the orderings are different schemes that agree to the order of the substep.
@@ -255,7 +271,7 @@ close_sweep = exhaustive_tests() ? close_sweep : close_sweep[[1, end]]
     cartesian = ordering_model(FT, grid; ordering = CartesianVerticalMomentum(), kw...)
     start = snapshot(prognostic_state(relative))
 
-    M₀ = sum(interior(cartesian.dynamics.dry_density) .* [Vᶜᶜᶜ(i, j, k, grid) for i in 1:8, j in 1:6, k in 1:6])
+    M₀ = total_mass(cartesian)
     for _ in 1:5
         time_step!(relative, 2)
         time_step!(cartesian, 2)
@@ -272,7 +288,7 @@ close_sweep = exhaustive_tests() ? close_sweep : close_sweep[[1, end]]
     # No flow through the ground, and (periodic) mass conserved
     @test maximum(abs, interior(cartesian.dynamics.contravariant_vertical_momentum)[:, :, 1]) ≤ 100 * eps(FT)
     if topology(grid, 1) === Periodic
-        M = sum(interior(cartesian.dynamics.dry_density) .* [Vᶜᶜᶜ(i, j, k, grid) for i in 1:8, j in 1:6, k in 1:6])
+        M = total_mass(cartesian)
         @test M ≈ M₀ rtol = 100 * eps(FT)
     end
 end
@@ -335,8 +351,7 @@ fused_step_cases = exhaustive_tests() ? fused_step_cases : fused_step_cases[[1, 
     end
 end
 
-# The Houston replay runs on a `LatitudeLongitudeGrid`. There the area of an edge over its volume is
-# not the inverse spacing, and the column kernel must take what `adjoint_pressure_gradient` takes.
+# On a `LatitudeLongitudeGrid` the area of an edge over its volume is not the inverse spacing, and the column kernel must take what `adjoint_pressure_gradient` takes.
 function fused_step_sphere(FT, λ_topology, formulation)
     Nx, Ny, Nz = 8, 6, 6
     z = TerrainFollowingVerticalDiscretization(FT[5000 * (k / Nz)^1.3 for k in 0:Nz]; formulation)
@@ -406,7 +421,7 @@ end
             time_step!(fused, 2)
         end
         a, b = snapshot(prognostic_state(fused)), snapshot(prognostic_state(reference))
-        @test all(a[n] == b[n] for n in keys(a))
+        @test same_arithmetic(a, b, FT)
         @test isnothing(fused.timestepper.substepper.horizontal_launch.storage)
     end
 
