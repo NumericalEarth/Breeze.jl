@@ -131,12 +131,17 @@ end
 @inline Ay_Jᶜy(i, j, k, grid, args...) = weighted(Ayᶜᶠᶜ(i, j, k, grid), Jᶜy(i, j, k, grid, args...))
 @inline Az_Jᶜz(i, j, k, grid, args...) = weighted(Azᶜᶜᶠ(i, j, k, grid), Jᶜz(i, j, k, grid, args...))
 
+# The difference of the area-weighted vertical fluxes through the two faces of cell (i, j, k). A
+# closure whose explicit vertical flux is known to vanish away from the boundaries extends this
+# to skip the cells it vanishes in (see `tke_based_turbulence_closure.jl`).
+@inline δz_Az_Jᶜz(i, j, k, grid, ρᵣ, disc, closure, args...) = δzᵃᵃᶜ(i, j, k, grid, Az_Jᶜz, ρᵣ, disc, closure, args...)
+
 @inline function AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid, ρᵣ, closure::AbstractTurbulenceClosure, closure_fields, id, c, clock, model_fields, buoyancy)
     disc = time_discretization(closure)
     return weighted(V⁻¹ᶜᶜᶜ(i, j, k, grid),
           δxᶜᵃᵃ(i, j, k, grid, Ax_Jᶜx, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy)
         + δyᵃᶜᵃ(i, j, k, grid, Ay_Jᶜy, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy)
-        + δzᵃᵃᶜ(i, j, k, grid, Az_Jᶜz, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy))
+        + δz_Az_Jᶜz(i, j, k, grid, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy))
 end
 
 # The horizontal part of `∇_dot_Jᶜ`, from the same face fluxes
