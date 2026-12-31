@@ -94,6 +94,9 @@ jobs:
           # complains about dubious ownership when using the Docker image.
           git config --global --add safe.directory ${PWD}
       - name: Start earlyoom
+        # The runner occasionally marks cancelling this background step as a
+        # failure (actions/runner#4971); that must not fail the job.
+        continue-on-error: true
         id: earlyoom
         run: |
           earlyoom -m 2 -s 100 -r 60 --prefer 'julia'
