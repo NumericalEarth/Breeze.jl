@@ -60,11 +60,43 @@ end
 @inline recover_advected_density(i, j, k, ::Nothing, χ, θᴸ, ρ′★) = χ
 @inline recover_advected_density(i, j, k, factors, χ, θᴸ, ρ′★) = @inbounds χ + θᴸ[i, j, k] * ρ′★
 
+# What `terrain_level_momentum` and `terrain_face_flux` read, with shared layouts where it has arrays
+@inline column_terrain(dynamics, center, xface, yface) = dynamics
+
+@inline share_factors(layout, ::Nothing) = nothing
+@inline share_factors(layout, factors) = map(a -> share_layout(layout, a), factors)
+
 @kernel function _three_sweep_acoustic_column!(ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f,
-                                               β⁻¹, β⁻¹c, γ, advection_factors,
-                                               grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻,
+                                               β⁻¹, β⁻¹c, γ, advection_factors, grid, dynamics,
+                                               Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻,
                                                Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
     i, j = @index(Global, NTuple)
+    three_sweep_column!(i, j, ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f, β⁻¹, β⁻¹c, γ, advection_factors,
+                        grid, dynamics, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻, Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
+end
+
+# The same with one linear index for all arrays of a location (`SharedLayoutArray`)
+@kernel function _three_sweep_shared_layout_column!(ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f,
+                                                    β⁻¹, β⁻¹c, γ, advection_factors, grid, dynamics,
+                                                    Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻,
+                                                    Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
+    i, j = @index(Global, NTuple)
+    c = index_layout(ρ′)
+    x = index_layout(ρu′)
+    y = index_layout(ρv′)
+    s = index_layout(β⁻¹)
+    shared_avg = (u = share_layout(x, avg.u), v = share_layout(y, avg.v), w = share_layout(c, avg.w))
+    three_sweep_column!(i, j, share_layout(c, ρw′), share_layout(c, ρ′), share_layout(c, ρθ′),
+                        share_layout(x, ρu′), share_layout(y, ρv′),
+                        share_layout(c, ρ′★), share_layout(c, ρθ′★), share_layout(c, ρθ′ˢ⁻), shared_avg, share_layout(c, f),
+                        share_layout(s, β⁻¹), share_layout(s, β⁻¹c), share_layout(s, γ), share_factors(s, advection_factors),
+                        grid, dynamics, column_terrain(dynamics, c, x, y), Δτ, δτᵐ⁺, δτˢ⁻, share_layout(c, Cᴸ), share_layout(c, θᴸ),
+                        g, dˢ⁻, share_layout(c, Gˢρ), share_layout(c, Gˢρᵡ), fθ, fw, share_layout(c, Gˢρw), sponge)
+end
+
+@inline function three_sweep_column!(i, j, ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f,
+                                     β⁻¹, β⁻¹c, γ, advection_factors, grid, dynamics, terrain,
+                                     Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻, Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
     Nz = size(grid, 3)
 
     @inbounds begin
@@ -79,7 +111,7 @@ end
         θF⁻ = zero(grid)
         χ = zero(grid)
         wᵏ = ρw′[i, j, 1]
-        L = terrain_level_momentum(i, j, 1, grid, dynamics, ρu′, ρv′)
+        L = terrain_level_momentum(i, j, 1, grid, terrain, ρu′, ρv′)
 
         for k = 1:Nz
             Δz⁻¹ᶜ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
@@ -89,8 +121,8 @@ end
             # the terrain flux of the advanced horizontal momentum over the whole substep.
             F⁺ = δτˢ⁻ * wᵏ⁺
             if k < Nz
-                L⁺ = terrain_level_momentum(i, j, k+1, grid, dynamics, ρu′, ρv′)
-                F⁺ -= Δτ * terrain_face_flux(i, j, k+1, grid, dynamics, ρu′, ρv′, L, L⁺)
+                L⁺ = terrain_level_momentum(i, j, k+1, grid, terrain, ρu′, ρv′)
+                F⁺ -= Δτ * terrain_face_flux(i, j, k+1, grid, terrain, ρu′, ρv′, L, L⁺)
                 L = L⁺
             end
             θF⁺ = ℑbzᵃᵃᶠ(i, j, k+1, grid, θᴸ) * F⁺
@@ -180,6 +212,8 @@ end
             θw⁻ = θw⁺
         end
     end
+
+    return nothing
 end
 
 # A = U L of the (ρw)′ system, from the lid down: with row k reading aᵏ⁻¹ wᵏ⁻¹ + bᵏ wᵏ + cᵏ wᵏ⁺¹ = fᵏ,
@@ -224,7 +258,11 @@ function launch_three_sweep_column!(column_solve, substepper, model, stage, adve
     _, dˢ⁻ = implicit_damping_factors(substepper.damping, FT(substepper.forward_weight), grid, FT)
     solver = substepper.vertical_solver
 
-    launch_column_sweeps!(column_solve, architecture(grid), grid, _three_sweep_acoustic_column!,
+    factors = implicit_advection_factors(substepper, advection)
+    shares_layout = columns_share_layout(substepper, model, stage, factors)
+    kernel! = shares_layout ? _three_sweep_shared_layout_column! : _three_sweep_acoustic_column!
+
+    launch_column_sweeps!(column_solve, architecture(grid), grid, kernel!,
                           substepper.momentum_perturbation.w,
                           substepper.density_perturbation,
                           substepper.density_potential_temperature_perturbation,
@@ -236,7 +274,7 @@ function launch_three_sweep_column!(column_solve, substepper, model, stage, adve
                           substepper.time_averaged_velocities,
                           substepper.vertical_solver_source_term,
                           solver.factors.β, solver.factors.a, solver.t,
-                          implicit_advection_factors(substepper, advection),
+                          factors,
                           grid, model.dynamics, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻,
                           substepper.linearization_pressure_coefficient,
                           substepper.linearization_potential_temperature,
@@ -247,4 +285,29 @@ function launch_three_sweep_column!(column_solve, substepper, model, stage, adve
                           substepper.slow_vertical_momentum_tendency,
                           substepper.sponge)
     return nothing
+end
+
+column_terrain_shares_layout(dynamics, center, xface, yface) = true
+
+function columns_share_layout(substepper, model, stage, factors)
+    center = substepper.density_perturbation
+    xface = substepper.momentum_perturbation.u
+    yface = substepper.momentum_perturbation.v
+    avg = substepper.time_averaged_velocities
+    solver = substepper.vertical_solver
+    advection_factors = isnothing(factors) ? () : values(factors)
+
+    return have_same_layout(center, substepper.momentum_perturbation.w,
+                            substepper.density_potential_temperature_perturbation,
+                            substepper.density_predictor,
+                            substepper.density_potential_temperature_predictor,
+                            substepper.previous_density_potential_temperature_perturbation,
+                            avg.w, substepper.vertical_solver_source_term,
+                            substepper.linearization_pressure_coefficient,
+                            substepper.linearization_potential_temperature,
+                            model.timestepper.Gⁿ.ρᵈ, stage.Gˢρᵡ,
+                            substepper.slow_vertical_momentum_tendency) &&
+           have_same_layout(xface, avg.u) && have_same_layout(yface, avg.v) &&
+           have_same_layout(solver.factors.β, solver.factors.a, solver.t, advection_factors...) &&
+           column_terrain_shares_layout(model.dynamics, center, xface, yface)
 end

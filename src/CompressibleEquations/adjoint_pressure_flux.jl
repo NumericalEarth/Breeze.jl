@@ -443,6 +443,34 @@ end
 @inline terrain_face_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v, S⁻::Number, S⁺::Number) =
     interior_adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry, S⁻, S⁺)
 
+# The geometry alone, its arrays read through the layouts of the column's fields
+struct ColumnAdjointGeometry{G}
+    geometry :: G
+end
+
+@inline share_edge_layout(layout, ::Nothing) = nothing
+@inline share_edge_layout(layout, coupling) = (levels = share_layout(layout, coupling.levels), wall = coupling.wall)
+
+@inline function column_terrain(d::AdjointPressureFluxDynamics, center, xface, yface)
+    geometry = terrain_workspace(d).geometry
+    shared = (x = share_edge_layout(xface, geometry.x), y = share_edge_layout(yface, geometry.y),
+              row_below = share_layout(center, geometry.row_below), row_above = share_layout(center, geometry.row_above),
+              wall = geometry.wall, ground_row = geometry.ground_row, lid_row = geometry.lid_row)
+    return ColumnAdjointGeometry(shared)
+end
+
+function column_terrain_shares_layout(d::AdjointPressureFluxDynamics, center, xface, yface)
+    geometry = terrain_workspace(d).geometry
+    return have_same_layout(center, geometry.row_below, geometry.row_above) &&
+           have_same_layout(xface, edge_levels(geometry.x)) &&
+           have_same_layout(yface, edge_levels(geometry.y))
+end
+
+@inline terrain_level_momentum(i, j, k, grid, t::ColumnAdjointGeometry, u, v) =
+    level_slope_momentum(i, j, k, grid, u, v, t.geometry)
+@inline terrain_face_flux(i, j, k, grid, t::ColumnAdjointGeometry, u, v, S⁻::Number, S⁺::Number) =
+    interior_adjoint_mass_flux(i, j, k, grid, u, v, t.geometry, S⁻, S⁺)
+
 @inline terrain_slow_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v) = adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
 @inline terrain_horizontal_pressure_gradient_correction(i, j, k, grid, d::AdjointPressureFluxDynamics, F) =
     adjoint_mass_flux(i, j, k, grid, F.x, F.y, terrain_workspace(d).geometry)

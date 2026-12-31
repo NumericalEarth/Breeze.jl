@@ -200,6 +200,20 @@ three_sweep_cases = exhaustive_tests() ? three_sweep_cases : three_sweep_cases[[
     end
 end
 
+@testset "Arrays with a shared layout read and write the same elements" begin
+    CE = Breeze.CompressibleEquations
+    grid = ordering_grid(Float64, bump; bounded = true)
+    for field in (CenterField(grid), XFaceField(grid), YFaceField(grid), ZFaceField(grid))
+        parent(field) .= reshape(1:length(parent(field)), size(parent(field)))
+        shared = CE.share_layout(CE.index_layout(field.data), field.data)
+        @test all(shared[I] == field.data[I] for I in CartesianIndices(field.data))
+        shared[2, 3, 4] = -1
+        @test field[2, 3, 4] == -1
+    end
+    @test CE.have_same_layout(CenterField(grid), ZFaceField(grid), nothing)
+    @test !CE.have_same_layout(CenterField(grid), XFaceField(grid))
+end
+
 @testset "ThreeSweepColumn over terrain requires CartesianVerticalMomentum" begin
     grid = ordering_grid(Float64, bump)
     model = ordering_model(Float64, grid; pairing = pairings.default, ordering = TerrainRelativeFlux(),

@@ -74,6 +74,7 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceField, ZFaceField,
                     KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!
+using Oceananigans.Fields: AbstractField
 using Oceananigans.Grids: rnode, znode, halo_size
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
                               ∂zᶜᶜᶜ, ∂zᶜᶜᶠ, divᶜᶜᶜ
@@ -112,6 +113,7 @@ const CompressibleModel = AtmosphereModel{<:CompressibleDynamics}
 include("compressible_density_tendency.jl")
 include("compressible_time_stepping.jl")
 include("tridiagonal_column_batches.jl")
+include("shared_layout_arrays.jl")
 include("acoustic_substepping.jl")
 include("two_sweep_acoustic_column.jl")
 include("three_sweep_acoustic_column.jl")
