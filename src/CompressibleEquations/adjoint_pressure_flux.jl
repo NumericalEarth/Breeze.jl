@@ -1,5 +1,6 @@
 using Oceananigans.DistributedComputations: all_reduce
-using Oceananigans.Operators: Vᶠᶜᶜ, Vᶜᶠᶜ, Azᶜᶜᶠ, Δyᶠᶜᶜ, Δxᶜᶠᶜ
+using Oceananigans.Operators: Vᶠᶜᶜ, Vᶜᶠᶜ, Azᶜᶜᶠ, Δyᶠᶜᶜ, Δxᶜᶠᶜ, Δrᵃᵃᶜ, Δrᵃᵃᶠ, Δr⁻¹ᵃᵃᶠ, σⁿ
+using Breeze.TerrainFollowingDiscretization: LinearDecay, b_linear
 
 """
 $(TYPEDEF)
@@ -15,7 +16,9 @@ perturbations about uniform rest.
 
 The stationary terrain transpose is cached at model construction, as one coupling
 per horizontal face and level for each non-flat horizontal direction and two weights
-per vertical face. Rebuild the model after changing the terrain geometry.
+per vertical face. Under `LinearDecay` each of them is the product of a factor per level
+and a factor per column or horizontal face, and only the factors are stored.
+Rebuild the model after changing the terrain geometry.
 """
 struct AdjointPressureFlux{W}
     workspace :: W
@@ -81,26 +84,90 @@ end
 @inline skip_edge(i, j, grid, ::Val{:x}) = closed_edge(i, grid.Nx, topology(grid, 1))
 @inline skip_edge(i, j, grid, ::Val{:y}) = closed_edge(j, grid.Ny, topology(grid, 2))
 
+#####
+##### The heights enter the gradient and the transport only through three differences: between the
+##### levels of a column, in the secant weights and in the distance of a secant, and between the two
+##### columns of an edge at one level. `PointwiseGeometry` takes each difference from the heights
+##### themselves, and stores a weight and a coupling per grid point.
+#####
+##### Under `LinearDecay` the height is z = r σ + h with the stretching σ = 1 − h / H of the column,
+##### so the differences factor into a part per level and a part per column or edge:
+#####
+#####   z(k) − z(k−1) = [r(k) − r(k−1)] σ,     zᵢ(k) − zₗ(k) = [1 − r(k) / H] (hᵢ − hₗ),
+#####
+##### and the secant weights, ratios of differences within a column, depend on the level alone.
+##### `SeparableGeometry` takes the differences in this form, where no height cancels, and stores
+##### the factors: three arrays of levels and three planes in place of four arrays of grid points.
+##### The gradient and the transport take the same differences, so they stay transposes of each other.
+#####
+
+struct PointwiseGeometry end
+struct SeparableGeometry end
+
+@inline geometry_form(grid) = PointwiseGeometry()
+@inline geometry_form(grid::TerrainFollowingGrid) = formulation_geometry(grid.z.formulation)
+@inline formulation_geometry(formulation) = PointwiseGeometry()
+@inline formulation_geometry(::LinearDecay) = SeparableGeometry()
+
+# The height of a level for the secant weights. The stretching and the terrain of a column
+# cancel in them, so the reference height serves under `LinearDecay`.
+@inline level_height(i, j, k, grid, ::PointwiseGeometry) = terrain_center(i, j, k, grid)
+@inline level_height(i, j, k, grid, ::SeparableGeometry) = rnode(k, grid, Center())
+
+# The distance between the levels k − 1 and k of a column
+@inline secant_distance(i, j, k, grid, ::PointwiseGeometry) = terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
+@inline secant_distance(i, j, k, grid, ::SeparableGeometry) = Δrᵃᵃᶠ(i, j, k, grid) * σⁿ(i, j, k, grid, Center(), Center(), Face())
+
+@inline edge_scaling(i, j, grid, ::Val{:x}) = σⁿ(i, j, 1, grid, Face(), Center(), Center())
+@inline edge_scaling(i, j, grid, ::Val{:y}) = σⁿ(i, j, 1, grid, Center(), Face(), Center())
+
+# The factors of the height difference across an edge at level k
+@inline level_decay(k, grid) = b_linear(rnode(k, grid, Center()), grid.z.formulation.z_top)
+
+@inline function terrain_difference(i, j, grid, axis)
+    l, m = terrain_left(i, j, grid, axis)
+    h = grid.z.formulation.h
+    return @inbounds h[i, j, 1] - h[l, m, 1]
+end
+
+@inline function edge_height_difference(i, j, k, grid, axis, ::PointwiseGeometry)
+    l, m = terrain_left(i, j, grid, axis)
+    return terrain_center(i, j, k, grid) - terrain_center(l, m, k, grid)
+end
+
+@inline edge_height_difference(i, j, k, grid, axis, ::SeparableGeometry) =
+    level_decay(k, grid) * terrain_difference(i, j, grid, axis)
+
 # At a horizontal edge, differentiate the quadratic interpolant through
 # three physical heights in each column. Its two secant weights sum to one.
 # Shift the stencil inwards at the walls. A two-level column has one secant.
-@inline function pressure_weights(i, j, k, grid)
+@inline pressure_weights(i, j, k, grid) = pressure_weights(i, j, k, grid, geometry_form(grid))
+
+@inline function pressure_weights(i, j, k, grid, form)
     grid.Nz == 2 && return 2, one(grid), zero(grid)
     r = clamp(k, 2, grid.Nz-1)
-    a = terrain_center(i, j, r-1, grid)
-    b = terrain_center(i, j, r, grid)
-    c = terrain_center(i, j, r+1, grid)
-    z = terrain_center(i, j, k, grid)
+    a = level_height(i, j, r-1, grid, form)
+    b = level_height(i, j, r, grid, form)
+    c = level_height(i, j, r+1, grid, form)
+    z = level_height(i, j, k, grid, form)
     # The two secants sample the derivative at (a+b)/2 and (b+c)/2.
     lower = ((c - z) + (b - z)) / (c - a)
     return r, lower, 1 - lower
 end
 
-@inline function pressure_coupling(i, j, k, grid, axis)
-    l, m = terrain_left(i, j, grid, axis)
-    Δh = terrain_center(i, j, k, grid) - terrain_center(l, m, k, grid)
-    return edge_area(i, j, k, grid, axis) * Δh / 2
-end
+@inline pressure_coupling(i, j, k, grid, axis) = pressure_coupling(i, j, k, grid, axis, geometry_form(grid))
+
+@inline pressure_coupling(i, j, k, grid, axis, form::PointwiseGeometry) =
+    edge_area(i, j, k, grid, axis) * edge_height_difference(i, j, k, grid, axis, form) / 2
+
+# The same coupling, the area of the edge Δy Δr σ times half the height difference, with the
+# factors of the level first and those of the edge second
+@inline pressure_coupling(i, j, k, grid, axis, ::SeparableGeometry) =
+    level_coupling(k, grid) * edge_coupling(i, j, grid, axis)
+
+@inline level_coupling(k, grid) = Δrᵃᵃᶜ(1, 1, k, grid) * level_decay(k, grid)
+@inline edge_coupling(i, j, grid, axis) =
+    edge_span(i, j, 1, grid, axis) * edge_scaling(i, j, grid, axis) * terrain_difference(i, j, grid, axis) / 2
 
 @inline function wall_coefficient(i, j, grid, axis)
     l, m = terrain_left(i, j, grid, axis)
@@ -120,17 +187,58 @@ end
 ##### ground (r = 1 at k = 3) and to the lid (r = Nz at k = Nz - 1), where the stencil is one-sided.
 #####
 
-@inline function secant_weight(i, j, r, k, grid)
-    f, lower, upper = pressure_weights(i, j, r, grid)
+@inline function secant_weight(i, j, r, k, grid, form=PointwiseGeometry())
+    f, lower, upper = pressure_weights(i, j, r, grid, form)
     return ifelse(k == f, lower, ifelse(k == f + 1, upper, zero(grid)))
 end
 
 @inline inverse_dual_volume(i, j, k, grid) =
-    1 / (Azᶜᶜᶠ(i, j, k, grid) * (terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)))
+    1 / (Azᶜᶜᶠ(i, j, k, grid) * secant_distance(i, j, k, grid, PointwiseGeometry()))
+
+# A weight or coupling of `SeparableGeometry`: the factor of the level times that of the column or
+# edge. The transport and the gradient read it as they read the array of `PointwiseGeometry`.
+struct LevelProduct{L, P}
+    levels :: L
+    plane :: P
+end
+
+Adapt.adapt_structure(to, w::LevelProduct) = LevelProduct(adapt(to, w.levels), adapt(to, w.plane))
+Base.@propagate_inbounds Base.getindex(w::LevelProduct, i, j, k) = w.levels[1, 1, k] * w.plane[i, j, 1]
+@inline share_layout(layout::IndexLayout, w::LevelProduct) = w
 
 @kernel function _compute_edge_coupling!(coupling, grid, axis)
     i, j, k = @index(Global, NTuple)
-    @inbounds coupling[i, j, k] = skip_edge(i, j, grid, axis) ? zero(grid) : pressure_coupling(i, j, k, grid, axis)
+    form = PointwiseGeometry()
+    @inbounds coupling[i, j, k] = skip_edge(i, j, grid, axis) ? zero(grid) : pressure_coupling(i, j, k, grid, axis, form)
+end
+
+@kernel function _compute_edge_factor!(factor, grid, axis)
+    i, j = @index(Global, NTuple)
+    @inbounds factor[i, j, 1] = skip_edge(i, j, grid, axis) ? zero(grid) : edge_coupling(i, j, grid, axis)
+end
+
+# The inverse dual volume of the face k is the factor of the column times 1 / Δr of the face.
+@kernel function _compute_column_factor!(factor, grid)
+    i, j = @index(Global, NTuple)
+    @inbounds factor[i, j, 1] = 1 / (Azᶜᶜᶠ(i, j, 1, grid) * σⁿ(i, j, 1, grid, Center(), Center(), Face()))
+end
+
+@kernel function _compute_level_factors!(below, above, coupling, ground, lid, grid)
+    _, _, k = @index(Global, NTuple)
+    Nz = grid.Nz
+    form = SeparableGeometry()
+    @inbounds begin
+        coupling[1, 1, k] = level_coupling(k, grid)
+        if k == 1
+            below[1, 1, k] = zero(grid)
+            above[1, 1, k] = zero(grid)
+            ground[1, 1, 1] = Nz < 3 ? zero(grid) : secant_weight(1, 1, 1, 3, grid, form) * Δr⁻¹ᵃᵃᶠ(1, 1, 3, grid)
+            lid[1, 1, 1] = Nz < 3 ? zero(grid) : secant_weight(1, 1, Nz, Nz-1, grid, form) * Δr⁻¹ᵃᵃᶠ(1, 1, Nz-1, grid)
+        else
+            below[1, 1, k] = secant_weight(1, 1, k-1, k, grid, form) * Δr⁻¹ᵃᵃᶠ(1, 1, k, grid)
+            above[1, 1, k] = secant_weight(1, 1, k, k, grid, form) * Δr⁻¹ᵃᵃᶠ(1, 1, k, grid)
+        end
+    end
 end
 
 @kernel function _compute_wall_coupling!(coupling, grid, axis)
@@ -161,41 +269,89 @@ end
     return - wall_depth(i, j, grid) * weight * response * inverse_dual_volume(i, j, k, grid)
 end
 
-@kernel function _compute_boundary_weights!(wall, ground_row, lid_row, grid)
+@kernel function _compute_wall_weights!(wall, grid)
     i, j = @index(Global, NTuple)
-    Nz = grid.Nz
     @inbounds begin
         wall[1][i, j, 1] = wall_weight(i, j, 1, grid)
         wall[2][i, j, 1] = wall_weight(i, j, 2, grid)
         wall[3][i, j, 1] = wall_weight(i, j, 3, grid)
+    end
+end
+
+@kernel function _compute_boundary_rows!(ground_row, lid_row, grid)
+    i, j = @index(Global, NTuple)
+    Nz = grid.Nz
+    @inbounds begin
         ground_row[i, j, 1] = Nz < 3 ? zero(grid) : secant_weight(i, j, 1, 3, grid) * inverse_dual_volume(i, j, 3, grid)
         lid_row[i, j, 1] = Nz < 3 ? zero(grid) : secant_weight(i, j, Nz, Nz-1, grid) * inverse_dual_volume(i, j, Nz-1, grid)
     end
 end
 
-function edge_couplings(grid, axis::Val{D}) where D
-    topology(grid, D === :x ? 1 : 2) === Flat && return nothing
-    arch = architecture(grid)
-    levels = D === :x ? XFaceField(grid) : YFaceField(grid)
-    wall = D === :x ? Field{Face, Center, Nothing}(grid) : Field{Center, Face, Nothing}(grid)
-    launch!(arch, grid, :xyz, _compute_edge_coupling!, levels, grid, axis)
-    launch!(arch, grid, :xy, _compute_wall_coupling!, wall, grid, axis)
-    fill_halo_regions!((levels, wall))
-    return (; levels = levels.data, wall = wall.data)
+edge_plane(grid, ::Val{:x}) = Field{Face, Center, Nothing}(grid)
+edge_plane(grid, ::Val{:y}) = Field{Center, Face, Nothing}(grid)
+
+function edge_wall_coupling(grid, axis)
+    wall = edge_plane(grid, axis)
+    launch!(architecture(grid), grid, :xy, _compute_wall_coupling!, wall, grid, axis)
+    fill_halo_regions!(wall)
+    return wall.data
 end
 
-function adjoint_geometry(grid)
+function edge_couplings(grid, axis::Val{D}, ::PointwiseGeometry, level_coupling) where D
+    topology(grid, D === :x ? 1 : 2) === Flat && return nothing
+    levels = D === :x ? XFaceField(grid) : YFaceField(grid)
+    launch!(architecture(grid), grid, :xyz, _compute_edge_coupling!, levels, grid, axis)
+    fill_halo_regions!(levels)
+    return (; levels = levels.data, wall = edge_wall_coupling(grid, axis))
+end
+
+function edge_couplings(grid, axis::Val{D}, ::SeparableGeometry, level_coupling) where D
+    topology(grid, D === :x ? 1 : 2) === Flat && return nothing
+    factor = edge_plane(grid, axis)
+    launch!(architecture(grid), grid, :xy, _compute_edge_factor!, factor, grid, axis)
+    fill_halo_regions!(factor)
+    return (; levels = LevelProduct(level_coupling, factor.data), wall = edge_wall_coupling(grid, axis))
+end
+
+# W of the interior faces and of the one-sided rows, one value per grid point
+function secant_rows(grid, ::PointwiseGeometry)
     arch = architecture(grid)
     plane() = Field{Center, Center, Nothing}(grid)
     row_below, row_above = CenterField(grid), CenterField(grid)
-    wall, ground_row, lid_row = (plane(), plane(), plane()), plane(), plane()
+    ground_row, lid_row = plane(), plane()
     launch!(arch, grid, :xyz, _compute_secant_weights!, row_below, row_above, grid)
-    launch!(arch, grid, :xy, _compute_boundary_weights!, wall, ground_row, lid_row, grid)
-    fill_halo_regions!((row_below, row_above, wall..., ground_row, lid_row))
+    launch!(arch, grid, :xy, _compute_boundary_rows!, ground_row, lid_row, grid)
+    fill_halo_regions!((row_below, row_above, ground_row, lid_row))
+    return (; row_below = row_below.data, row_above = row_above.data,
+              ground_row = ground_row.data, lid_row = lid_row.data, level_coupling = nothing)
+end
+
+# The same as products: the weights of the levels, with 1 / Δr of the face, and 1 / (Az σ) of the
+# column. The one-sided rows keep their weight at the first index of an array of levels.
+function secant_rows(grid, ::SeparableGeometry)
+    arch = architecture(grid)
+    levels() = Field{Nothing, Nothing, Center}(grid)
+    below, above, coupling, ground, lid = levels(), levels(), levels(), levels(), levels()
+    column = Field{Center, Center, Nothing}(grid)
+    launch!(arch, grid, KernelParameters(1:1, 1:1, 1:grid.Nz), _compute_level_factors!, below, above, coupling, ground, lid, grid)
+    launch!(arch, grid, :xy, _compute_column_factor!, column, grid)
+    fill_halo_regions!(column)
+    return (; row_below = LevelProduct(below.data, column.data), row_above = LevelProduct(above.data, column.data),
+              ground_row = LevelProduct(ground.data, column.data), lid_row = LevelProduct(lid.data, column.data),
+              level_coupling = coupling.data)
+end
+
+function adjoint_geometry(grid, form=geometry_form(grid))
+    # The weights of the ground constraint keep the heights themselves in both forms.
+    wall = ntuple(n -> Field{Center, Center, Nothing}(grid), 3)
+    launch!(architecture(grid), grid, :xy, _compute_wall_weights!, wall, grid)
+    fill_halo_regions!(wall)
+    rows = secant_rows(grid, form)
     # Kernels only need the storage, not the fields' grids and boundary conditions.
-    return (; x = edge_couplings(grid, Val(:x)), y = edge_couplings(grid, Val(:y)),
-              row_below = row_below.data, row_above = row_above.data,
-              wall = map(f -> f.data, wall), ground_row = ground_row.data, lid_row = lid_row.data)
+    return (; x = edge_couplings(grid, Val(:x), form, rows.level_coupling),
+              y = edge_couplings(grid, Val(:y), form, rows.level_coupling),
+              row_below = rows.row_below, row_above = rows.row_above,
+              wall = map(f -> f.data, wall), ground_row = rows.ground_row, lid_row = rows.lid_row)
 end
 
 @inline edge_pair_momentum(i, j, k, m, grid, u, axis, ::Nothing) = zero(grid)
@@ -282,9 +438,9 @@ end
 @inline terrain_weight(i, j, k, grid, weight) =
     perturbation_weight(i, j, k, grid, weight.g, weight.ρ, weight.ρᵣ)
 
-@inline function pressure_secant(i, j, k, grid, weight, p, args...)
+@inline function pressure_secant(form, i, j, k, grid, weight, p, args...)
     Δp = p(i, j, k, grid, args...) - p(i, j, k-1, grid, args...)
-    Δz = terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
+    Δz = secant_distance(i, j, k, grid, form)
     return Δp / Δz + (terrain_weight(i, j, k, grid, weight) + terrain_weight(i, j, k-1, grid, weight)) / 2
 end
 
@@ -295,23 +451,27 @@ end
     return a + (z₂ - z₁) / (z₃ - z₂) * (a - b)
 end
 
-@inline function reconstructed_derivative(i, j, k, grid, weight, p, args...)
+@inline function reconstructed_derivative(form, i, j, k, grid, weight, p, args...)
     grid.Nz == 1 && return zero(grid)
-    grid.Nz == 2 && return pressure_secant(i, j, 2, grid, weight, p, args...)
-    r, lower, upper = pressure_weights(i, j, k, grid)
-    return lower * pressure_secant(i, j, r, grid, weight, p, args...) +
-           upper * pressure_secant(i, j, r+1, grid, weight, p, args...)
+    grid.Nz == 2 && return pressure_secant(form, i, j, 2, grid, weight, p, args...)
+    r, lower, upper = pressure_weights(i, j, k, grid, form)
+    return lower * pressure_secant(form, i, j, r, grid, weight, p, args...) +
+           upper * pressure_secant(form, i, j, r+1, grid, weight, p, args...)
 end
 
-@inline function adjoint_pressure_gradient(i, j, k, grid, axis, weight, p, args...)
+@inline adjoint_pressure_gradient(i, j, k, grid, axis, weight, p, args...) =
+    formed_pressure_gradient(geometry_form(grid), i, j, k, grid, axis, weight, p, args...)
+
+# The gradient with the height differences of the `form`, which are those of the transport
+@inline function formed_pressure_gradient(form, i, j, k, grid, axis, weight, p, args...)
     skip_edge(i, j, grid, axis) && return zero(grid)
     l, m = terrain_left(i, j, grid, axis)
     Δp = p(i, j, k, grid, args...) - p(l, m, k, grid, args...)
     w = (terrain_weight(i, j, k, grid, weight) + terrain_weight(l, m, k, grid, weight)) / 2
-    correction = pressure_coupling(i, j, k, grid, axis) *
-                 (reconstructed_derivative(l, m, k, grid, weight, p, args...) +
-                  reconstructed_derivative(i, j, k, grid, weight, p, args...))
-    Δz = terrain_center(i, j, k, grid) - terrain_center(l, m, k, grid)
+    correction = pressure_coupling(i, j, k, grid, axis, form) *
+                 (reconstructed_derivative(form, l, m, k, grid, weight, p, args...) +
+                  reconstructed_derivative(form, i, j, k, grid, weight, p, args...))
+    Δz = edge_height_difference(i, j, k, grid, axis, form)
     return (edge_area(i, j, k, grid, axis) * (Δp + Δz * w) - correction) / edge_volume(i, j, k, grid, axis)
 end
 
@@ -461,10 +621,13 @@ end
 
 function column_terrain_shares_layout(d::AdjointPressureFluxDynamics, center, xface, yface)
     geometry = terrain_workspace(d).geometry
-    return have_same_layout(center, geometry.row_below, geometry.row_above) &&
-           have_same_layout(xface, edge_levels(geometry.x)) &&
-           have_same_layout(yface, edge_levels(geometry.y))
+    return shares_terrain_layout(center, geometry.row_below) && shares_terrain_layout(center, geometry.row_above) &&
+           shares_terrain_layout(xface, edge_levels(geometry.x)) &&
+           shares_terrain_layout(yface, edge_levels(geometry.y))
 end
+
+shares_terrain_layout(a, weights) = have_same_layout(a, weights)
+shares_terrain_layout(a, ::LevelProduct) = true
 
 @inline terrain_level_momentum(i, j, k, grid, t::ColumnAdjointGeometry, u, v) =
     level_slope_momentum(i, j, k, grid, u, v, t.geometry)

@@ -22,8 +22,7 @@
 #####
 
 using Oceananigans.Grids: XFlatGrid, YFlatGrid, RectilinearGrid, LatitudeLongitudeGrid
-using Oceananigans.Operators: σⁿ, Δr⁻¹ᵃᵃᶜ, Δr⁻¹ᵃᵃᶠ, Azᶠᶜᶜ, Azᶜᶠᶜ
-using Breeze.TerrainFollowingDiscretization: LinearDecay
+using Oceananigans.Operators: Δr⁻¹ᵃᵃᶜ, Azᶠᶜᶜ, Azᶜᶠᶜ
 
 # Every other dynamics takes the step and the gradient stores with the launch of the point kernels.
 launch_horizontal_step!(config::FusedHorizontalStep, grid, kernel!, args...) =

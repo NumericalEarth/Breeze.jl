@@ -885,3 +885,94 @@ end
     scale = sum(abs, (pressure_work, horizontal, vertical))
     @test abs(pressure_work + horizontal + vertical) < 1e-12 * scale
 end
+
+using Breeze.CompressibleEquations: adjoint_geometry, formed_pressure_gradient, geometry_form, edge_area, edge_volume,
+                                    PointwiseGeometry, SeparableGeometry, LevelProduct
+using Oceananigans.Grids: topology
+
+function separable_test_grid(FT, kind, formulation)
+    Nx, Ny, Nz = 7, 6, 8
+    Lz = 3000
+    z = TerrainFollowingVerticalDiscretization(FT[Lz * (0.2 * (k / Nz) + 0.8 * (k / Nz)^2.2) for k in 0:Nz]; formulation)
+    if kind === :sphere
+        grid = LatitudeLongitudeGrid(CPU(), FT; size=(Nx, Ny, Nz), halo=(5, 5, 5), longitude=(-0.07, 0.07), latitude=(29.94, 30.06), z,
+                                     topology=(Bounded, Bounded, Bounded))
+        materialize_terrain!(grid, (λ, φ) -> 400 * (1 + sinpi(λ / 0.07) * cospi((φ - 30) / 0.03)) + 900 * exp(-((λ - 0.02)^2 + (φ - 30.01)^2) / 0.03^2))
+    else
+        T = kind === :periodic ? Periodic : Bounded
+        grid = RectilinearGrid(CPU(), FT; size=(Nx, Ny, Nz), halo=(5, 5, 5), x=(0, 14000), y=(0, 12000), z, topology=(T, T, Bounded))
+        materialize_terrain!(grid, (x, y) -> 400 * (1 + sinpi(x / 7000) * cospi(y / 3000)) + 900 * exp(-((x - 5600)^2 + (y - 6600)^2) / 2100^2))
+    end
+    return grid
+end
+
+@testset "AdjointPressureFlux separable geometry under LinearDecay [$FT, $kind]" for FT in (Float64, Float32), kind in (:periodic, :bounded, :sphere)
+    grid = separable_test_grid(FT, kind, LinearDecay())
+    Nx, Ny, Nz = size(grid)
+    @test geometry_form(grid) isa SeparableGeometry
+    @test geometry_form(separable_test_grid(FT, kind, TwoLevelDecay(large_scale_height=1500, small_scale_height=500))) isa PointwiseGeometry
+
+    # Under LinearDecay the model stores factors: no array of grid points for the weights and couplings
+    points = adjoint_geometry(grid, PointwiseGeometry())
+    factors = adjoint_geometry(grid)
+    @test all(w -> w isa LevelProduct, (factors.row_below, factors.row_above, factors.ground_row, factors.lid_row, factors.x.levels, factors.y.levels))
+    @test all(w -> ndims(w) == 3 && size(w, 3) > Nz, (points.row_below, points.row_above, points.x.levels, points.y.levels))
+    @test factors.wall == points.wall && factors.x.wall == points.x.wall && factors.y.wall == points.y.wall
+
+    # The weights of grid points take differences of heights, which cancel digits in proportion to
+    # the height over the difference. The factors do not, so the two agree to that rounding.
+    spacing = minimum(k -> rnode(k+1, grid, Face()) - rnode(k, grid, Face()), 1:Nz)
+    tolerance = 8 * eps(FT) * grid.Lz / spacing
+    @test tolerance < 2e-4
+    ends = (topology(grid, 1) === Bounded, topology(grid, 2) === Bounded)
+    for (old, new, extra, levels) in ((points.row_below, factors.row_below, (0, 0), 1:Nz), (points.row_above, factors.row_above, (0, 0), 1:Nz),
+                                      (points.ground_row, factors.ground_row, (0, 0), 1:1), (points.lid_row, factors.lid_row, (0, 0), 1:1),
+                                      (points.x.levels, factors.x.levels, (ends[1], 0), 1:Nz), (points.y.levels, factors.y.levels, (0, ends[2]), 1:Nz))
+        a = [old[i, j, k] for i in 1:Nx+extra[1], j in 1:Ny+extra[2], k in levels]
+        b = [new[i, j, k] for i in 1:Nx+extra[1], j in 1:Ny+extra[2], k in levels]
+        @test maximum(abs, a) > 0
+        @test maximum(abs, a .- b) ≤ tolerance * maximum(abs, a)
+    end
+
+    # The terrain flux and the pressure gradient in the two forms
+    u, v, p = XFaceField(grid), YFaceField(grid), CenterField(grid)
+    set!(u, (x, y, z) -> cospi(x + z / 700) * sinpi(3y + 0.2))
+    set!(v, (x, y, z) -> sinpi(2x - z / 900) + cospi(5y))
+    set!(p, (x, y, z) -> 1e5 * exp(-z / 8000) + 30 * sinpi(4x + z / 500) * cospi(3y))
+    fill_halo_regions!((u, v, p))
+    flux(geometry) = [adjoint_mass_flux(i, j, k, grid, u.data, v.data, geometry) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
+    @test maximum(abs, flux(points) .- flux(factors)) ≤ tolerance * maximum(abs, flux(points))
+    value(i, j, k, grid, p) = @inbounds p[i, j, k]
+    for axis in (Val(:x), Val(:y))
+        gradient(form) = [formed_pressure_gradient(form, i, j, k, grid, axis, nothing, value, p.data) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
+        old, new = gradient(PointwiseGeometry()), gradient(SeparableGeometry())
+        # The terrain correction is the gradient less the difference along the level
+        level = [skip_edge(i, j, grid, axis) ? zero(FT) :
+                 edge_area(i, j, k, grid, axis) * (p[i, j, k] - p[terrain_left(i, j, grid, axis)..., k]) / edge_volume(i, j, k, grid, axis)
+                 for i in 1:Nx, j in 1:Ny, k in 1:Nz]
+        @test maximum(abs, old .- level) > 0
+        @test maximum(abs, old .- new) ≤ tolerance * maximum(abs, old .- level)
+    end
+
+    # The transpose with the factors, for the secant rows (the wall rows are those of the ground
+    # constraint, tested above): Σ u V Gₕ(p) + Σ Az B(u) δz p = 0 over the terrain parts
+    rows = merge(factors, (; wall = map(zero, factors.wall)))
+    work = transport = magnitude = 0.0
+    for k in 1:Nz, j in 1:Ny, i in 1:Nx
+        for (axis, momentum) in ((Val(:x), u), (Val(:y), v))
+            skip_edge(i, j, grid, axis) && continue
+            l, m = terrain_left(i, j, grid, axis)
+            G = Float64(formed_pressure_gradient(SeparableGeometry(), i, j, k, grid, axis, nothing, value, p.data))
+            G -= Float64(edge_area(i, j, k, grid, axis)) * (Float64(p[i, j, k]) - Float64(p[l, m, k])) / Float64(edge_volume(i, j, k, grid, axis))
+            term = Float64(momentum[i, j, k]) * Float64(edge_volume(i, j, k, grid, axis)) * G
+            work += term
+            magnitude += abs(term)
+        end
+        if k > 1
+            B = Float64(adjoint_mass_flux(i, j, k, grid, u.data, v.data, rows))
+            transport += B * Float64(Azᶜᶜᶠ(i, j, k, grid)) * (Float64(p[i, j, k]) - Float64(p[i, j, k-1]))
+        end
+    end
+    @test magnitude > 0
+    @test abs(work + transport) ≤ 100 * eps(FT) * magnitude
+end
