@@ -481,6 +481,7 @@ scalar_tendency_arguments(model, model_fields, advecting_velocities) = (
 function compute_scalar_tendencies!(model, model_fields, advecting_velocities, kernel)
     grid = model.grid
     arch = grid.architecture
+    kernel = prepare_scalar_tendency_build!(kernel, model, advecting_velocities)
     common_args = scalar_tendency_arguments(model, model_fields, advecting_velocities)
 
     #####
@@ -587,12 +588,23 @@ or a time stepper's own.
 
 The fluxes are those the wrapped build differences, from one reconstruction per face instead of
 four (bounds-preserving WENO) or two (other upwind schemes), so the tendencies agree to rounding.
-The launch is in `Breeze.Advection`.
+
+`transport_mass_fluxes = (; x, y)`, when given, is scratch at `(Face, Center, Center)` and
+`(Center, Face, Center)` for the horizontal mass fluxes of the air, which are formed once per
+build and shared by the scalars: a scalar's flux kernel then reads neither the density nor the
+horizontal velocities. The launch is in `Breeze.Advection`.
 """
-struct FaceFluxScalarTendencies{K, F}
+struct FaceFluxScalarTendencies{K, F, M}
     kernel :: K
     mass_fluxes :: F
+    transport_mass_fluxes :: M
 end
+
+FaceFluxScalarTendencies(kernel, mass_fluxes) = FaceFluxScalarTendencies(kernel, mass_fluxes, nothing)
+
+# What a build of the scalar tendencies needs in hand before the first scalar, given the velocities
+# the build transports with. Nothing by default.
+prepare_scalar_tendency_build!(kernel, model, velocities) = kernel
 
 @kernel function add_split_scalar_tendency!(Gc, C, grid, args)
     i, j, k = @index(Global, NTuple)

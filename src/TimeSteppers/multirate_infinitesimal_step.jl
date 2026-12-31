@@ -103,8 +103,9 @@ does not keep a uniform mass fraction uniform, and needs less storage. Both are 
 `face_flux_scalar_advection = true` computes the advective mass fluxes of each moisture and tracer
 field once per face, into three face fields the scalars share, and differences them in the
 tendency kernel (see `FaceFluxScalarTendencies`), instead of reconstructing the fluxes through
-both faces of every cell in that kernel. The tendencies agree to rounding. It needs
-`post_loop_scalar_tendencies = true`.
+both faces of every cell in that kernel. The horizontal mass fluxes of the air are formed once per
+stage, in two more face fields, and shared by the scalars. The tendencies agree to rounding. It
+needs `post_loop_scalar_tendencies = true`.
 
 `moisture_forcing_names` names the moisture and condensate densities, whose tendencies the loop's
 pressure ramps with; `AtmosphereModel` provides them. With `nothing`, the time stepper cannot tell
@@ -1481,12 +1482,15 @@ post_loop_scalar_tendency_kernel(ts::MultirateInfinitesimalStep, model) =
 # With `face_flux_scalar_advection`, the build computes each scalar's mass fluxes once per face
 # and differences them (`FaceFluxScalarTendencies`), whatever it does with the tendency's parts.
 face_flux_build(::Nothing, kernel) = kernel
-face_flux_build(mass_fluxes, kernel) = FaceFluxScalarTendencies(kernel, mass_fluxes)
+face_flux_build(storage, kernel) = FaceFluxScalarTendencies(kernel, storage.scalar, storage.transport)
 
 scalar_mass_flux_storage(face_fluxes::Bool, scalar_tendencies, grid) =
     face_fluxes ? scalar_mass_flux_storage(scalar_tendencies, grid) : nothing
 
-scalar_mass_flux_storage(::PostLoopScalarTendencies, grid) = (x = XFaceField(grid), y = YFaceField(grid), z = ZFaceField(grid))
+# The fluxes of one scalar through every face, and the horizontal mass fluxes of the air that the scalars share
+scalar_mass_flux_storage(::PostLoopScalarTendencies, grid) =
+    (scalar = (x = XFaceField(grid), y = YFaceField(grid), z = ZFaceField(grid)),
+     transport = (x = XFaceField(grid), y = YFaceField(grid)))
 
 scalar_mass_flux_storage(scalar_tendencies, grid) =
     throw(ArgumentError("face_flux_scalar_advection = true needs post_loop_scalar_tendencies = true: " *

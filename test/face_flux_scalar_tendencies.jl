@@ -105,6 +105,7 @@ function face_flux_test_model(FT, kind, scheme; kw...)
     uᵢ(args...) = 5 * sinpi(2 * first(args) / Lx) * sinpi(last(args) / Lz)
     wᵢ(args...) = 6 * cospi(2 * first(args) / Lx) * sinpi(last(args) / Lz)
     set!(model; ρ=ρᵢ, θ=300, u=uᵢ, w=wᵢ)
+    kind === :slice || set!(model; v = (x, y, z) -> 3 * cospi(2x / Lx) * sinpi(z / Lz))
     ρ = Breeze.AtmosphereModels.total_density(model.dynamics)
     # Mass fractions with sharp edges at both bounds, and a smooth one in between
     set!(model.tracers.ρa, (args...) -> 2000 < last(args) < 4000 && first(args) < Lx / 2 ? 1 : 0)
@@ -142,12 +143,17 @@ face_flux_test_schemes(FT) = (
         grid = model.grid
         time_step!(model, 20) # the vertical Courant number passes the explicit limit, so the split is active
         fluxes = tracer_mass_flux_fields(grid)
+        transport = (x = XFaceField(grid), y = YFaceField(grid))
 
-        # The whole tendency in one kernel, as the default coefficient set builds it
+        # The whole tendency in one kernel, as the default coefficient set builds it,
+        # then with the horizontal mass fluxes of the air shared by the scalars
         G₁, _ = built_scalar_tendencies(model, add_scalar_tendency!)
         G₂, _ = built_scalar_tendencies(model, FaceFluxScalarTendencies(add_scalar_tendency!, fluxes))
+        G₇, _ = built_scalar_tendencies(model, FaceFluxScalarTendencies(add_scalar_tendency!, fluxes, transport))
         @test all(maximum(abs, g) > 0 for g in G₁[2:3])
         @test all(agree(g₂, g₁, FT) for (g₁, g₂) in zip(G₁, G₂))
+        @test all(agree(g₇, g₁, FT) for (g₁, g₇) in zip(G₁, G₇))
+        kind === :slice || @test maximum(abs, interior(transport.y)) > 0
 
         # The advective part on its own, and with the mass flux of a stage's correction
         C = (ρqᵛ = CenterField(grid), ρa = CenterField(grid), ρb = CenterField(grid))
@@ -160,8 +166,10 @@ face_flux_test_schemes(FT) = (
         consistent = MassConsistentScalarTendencies(split, R)
         _, C₃ = built_scalar_tendencies(model, consistent, C)
         _, C₄ = built_scalar_tendencies(model, FaceFluxScalarTendencies(consistent, fluxes), C)
+        _, C₈ = built_scalar_tendencies(model, FaceFluxScalarTendencies(consistent, fluxes, transport), C)
         @test !all(agree(c₃, c₁, FT) for (c₁, c₃) in zip(C₁, C₃))
         @test all(agree(c₄, c₃, FT) for (c₃, c₄) in zip(C₃, C₄))
+        @test all(agree(c₈, c₃, FT) for (c₃, c₈) in zip(C₃, C₈))
 
         # A scalar the split keeps no advective tendency for is left to whoever builds it later
         partial = SplitScalarTendencies((; ρa = C.ρa))
@@ -177,7 +185,7 @@ end
     reference = face_flux_test_model(FT, :flat, scheme)
     model = face_flux_test_model(FT, :flat, scheme; face_flux_scalar_advection=true)
     @test isnothing(reference.timestepper.scalar_mass_fluxes)
-    @test model.timestepper.scalar_mass_fluxes isa NamedTuple{(:x, :y, :z)}
+    @test model.timestepper.scalar_mass_fluxes isa NamedTuple{(:scalar, :transport)}
 
     grid = model.grid
     V = KernelFunctionOperation{Center, Center, Center}(Vᶜᶜᶜ, grid)

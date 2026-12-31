@@ -9,6 +9,7 @@ using Oceananigans.Advection:
     _advective_tracer_flux_y,
     _advective_tracer_flux_z,
     div_Uc,
+    AbstractUpwindBiasedAdvectionScheme,
     AdaptiveImplicitVerticalAdvection,
     bias,
     biased_interpolate_xᶠᶜᶜ,
@@ -32,7 +33,7 @@ using Adapt: Adapt
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: architecture
 using Oceananigans.Fields: Field, ZeroField, XFaceField, YFaceField, ZFaceField
-using Oceananigans.Grids: Center, Flat, topology, XFlatGrid, YFlatGrid, ZFlatGrid
+using Oceananigans.Grids: AbstractUnderlyingGrid, Center, Flat, topology, XFlatGrid, YFlatGrid, ZFlatGrid
 using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ
 using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!, sum_of_velocities, worksize
 using Oceananigans.TimeSteppers: time_discretization
@@ -126,6 +127,91 @@ end
 @inline face_tracer_mass_flux_y(i, j, k, grid::YFlatGrid, ::BoundsPreservingWENO, ρ, U, c) = zero(grid)
 @inline face_tracer_mass_flux_z(i, j, k, grid::ZFlatGrid, ::BoundsPreservingWENO, ρ, U, c) = zero(grid)
 
+#####
+##### Horizontal face fluxes from the transport's mass fluxes
+#####
+#
+# The area-weighted mass fluxes `ρᶠ A u` of the air's transport are the same for every scalar
+# of a stage, so they are formed once (`compute_transport_mass_fluxes!`) and each scalar's
+# horizontal face flux is their product with the upwind reconstruction. The scalar's flux kernel
+# then reads neither the density nor the horizontal velocities nor their metrics. The vertical
+# flux is formed from the velocity as above: it carries the scalar's own sedimentation velocity
+# and the explicit fraction of its own scheme.
+
+const UpwindScheme = AbstractUpwindBiasedAdvectionScheme
+
+# Whether the horizontal fluxes of `advection` have a mass-flux form
+has_mass_flux_form(advection, grid) = false
+has_mass_flux_form(::UpwindScheme, ::AbstractUnderlyingGrid) = true
+
+@inline function transported_tracer_flux_x(i, j, k, grid, advection::UpwindScheme, Mx, c)
+    m = @inbounds Mx[i, j, k]
+    return m * biased_interpolate_xᶠᶜᶜ(i, j, k, grid, advection, bias(m), c)
+end
+
+@inline function transported_tracer_flux_y(i, j, k, grid, advection::UpwindScheme, My, c)
+    m = @inbounds My[i, j, k]
+    return m * biased_interpolate_yᶜᶠᶜ(i, j, k, grid, advection, bias(m), c)
+end
+
+@inline function transported_tracer_flux_x(i, j, k, grid, advection::BoundsPreservingWENO, Mx, c)
+    θ = advection.bounds.reconstruction_limiter
+    m = @inbounds Mx[i, j, k]
+    ĉ = biased_interpolate_xᶠᶜᶜ(i, j, k, grid, advection, bias(m), c)
+    return m * rescaled_reconstruction(ĉ, ifelse(m > 0, i - 1, i), j, k, grid, θ, c)
+end
+
+@inline function transported_tracer_flux_y(i, j, k, grid, advection::BoundsPreservingWENO, My, c)
+    θ = advection.bounds.reconstruction_limiter
+    m = @inbounds My[i, j, k]
+    ĉ = biased_interpolate_yᶜᶠᶜ(i, j, k, grid, advection, bias(m), c)
+    return m * rescaled_reconstruction(ĉ, i, ifelse(m > 0, j - 1, j), k, grid, θ, c)
+end
+
+@inline transported_tracer_flux_x(i, j, k, grid::XFlatGrid, ::UpwindScheme, Mx, c) = zero(grid)
+@inline transported_tracer_flux_y(i, j, k, grid::YFlatGrid, ::UpwindScheme, My, c) = zero(grid)
+@inline transported_tracer_flux_x(i, j, k, grid::XFlatGrid, ::BoundsPreservingWENO, Mx, c) = zero(grid)
+@inline transported_tracer_flux_y(i, j, k, grid::YFlatGrid, ::BoundsPreservingWENO, My, c) = zero(grid)
+
+@inline transport_mass_flux_x(i, j, k, grid, ρ, u) = @inbounds ℑxᶠᵃᵃ(i, j, k, grid, ρ) * Axᶠᶜᶜ(i, j, k, grid) * u[i, j, k]
+@inline transport_mass_flux_y(i, j, k, grid, ρ, v) = @inbounds ℑyᵃᶠᵃ(i, j, k, grid, ρ) * Ayᶜᶠᶜ(i, j, k, grid) * v[i, j, k]
+
+@inline transport_mass_flux_x(i, j, k, grid::XFlatGrid, ρ, u) = zero(grid)
+@inline transport_mass_flux_y(i, j, k, grid::YFlatGrid, ρ, v) = zero(grid)
+
+@kernel function _compute_transport_mass_fluxes!(Mx, My, grid, ρ, U)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        Mx[i, j, k] = transport_mass_flux_x(i, j, k, grid, ρ, U.u)
+        My[i, j, k] = transport_mass_flux_y(i, j, k, grid, ρ, U.v)
+    end
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Compute the area-weighted horizontal mass fluxes of the velocities `U` through density `ρ` into
+`mass_fluxes = (; x, y)`, fields at `(Face, Center, Center)` and `(Center, Face, Center)`, for the
+`transport_mass_fluxes` of [`compute_tracer_mass_fluxes!`](@ref).
+"""
+function compute_transport_mass_fluxes!(mass_fluxes, grid, ρ, U)
+    launch!(architecture(grid), grid, face_flux_kernel_parameters(grid), _compute_transport_mass_fluxes!,
+            mass_fluxes.x, mass_fluxes.y, grid, ρ, U)
+    return nothing
+end
+
+@kernel function _compute_transported_tracer_mass_fluxes!(Fx, Fy, Fz, grid, advection, M, ρ, U, c)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        Fx[i, j, k] = transported_tracer_flux_x(i, j, k, grid, advection, M.x, c)
+        Fy[i, j, k] = transported_tracer_flux_y(i, j, k, grid, advection, M.y, c)
+        Fz[i, j, k] = face_tracer_mass_flux_z(i, j, k, grid, advection, ρ, U, c)
+    end
+end
+
+# The faces the interior cells' divergences read: one more than the cells in every non-Flat direction
+face_flux_kernel_parameters(grid) = KernelParameters(worksize(grid) .+ (topology(grid) .!= Flat), (0, 0, 0))
+
 @kernel function _compute_tracer_mass_fluxes!(Fx, Fy, Fz, grid, advection, ρ, U, c)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
@@ -156,11 +242,20 @@ faces of every cell.
 This includes bounds-preserving WENO, whose limiter must have been refreshed for `c` first as for
 `div_ρUc`, adaptive implicit vertical advection, whose fluxes are the explicit part, and velocities
 that carry a stage's mass-flux correction (`MassConsistentVelocity`).
+
+With `transport_mass_fluxes = (; x, y)`, the horizontal mass fluxes of `U` through `ρ` from
+[`compute_transport_mass_fluxes!`](@ref), the horizontal fluxes of an upwind-biased scheme are
+their products with the upwind reconstruction, and only the vertical flux reads `ρ` and `U`. The
+fluxes then differ from the others by rounding: `(ρᶠ A u) ĉ` against `ρᶠ A (u ĉ)`.
 """
-function compute_tracer_mass_fluxes!(fluxes, grid, advection, ρ, U, c)
-    faces = worksize(grid) .+ (topology(grid) .!= Flat) # the far face of the last cell included
-    launch!(architecture(grid), grid, KernelParameters(faces, (0, 0, 0)), _compute_tracer_mass_fluxes!,
-            fluxes.x, fluxes.y, fluxes.z, grid, advection, ρ, U, c)
+function compute_tracer_mass_fluxes!(fluxes, grid, advection, ρ, U, c, transport_mass_fluxes=nothing)
+    if isnothing(transport_mass_fluxes) || !has_mass_flux_form(advection, grid)
+        launch!(architecture(grid), grid, face_flux_kernel_parameters(grid), _compute_tracer_mass_fluxes!,
+                fluxes.x, fluxes.y, fluxes.z, grid, advection, ρ, U, c)
+    else
+        launch!(architecture(grid), grid, face_flux_kernel_parameters(grid), _compute_transported_tracer_mass_fluxes!,
+                fluxes.x, fluxes.y, fluxes.z, grid, advection, transport_mass_fluxes, ρ, U, c)
+    end
     return nothing
 end
 
@@ -190,12 +285,31 @@ advects_scalar(kernel, name) = true
 advects_scalar(kernel::SplitScalarTendencies, name) = !isnothing(advective_tendency_storage(kernel, name))
 advects_scalar(kernel::MassConsistentScalarTendencies, name) = advects_scalar(kernel.split, name)
 
-# The velocities `kernel` transports a scalar with: the model's plus the scalar's own, and the
-# mass flux of the stage's correction where the build carries one.
+# The velocities `kernel` transports the air with, and a scalar with: the model's, plus the
+# scalar's own, and the mass flux of the stage's correction where the build carries one.
 scalar_transport(kernel, grid, advection, ρ, Uᵗ) = Uᵗ
 
 scalar_transport(kernel::MassConsistentScalarTendencies, grid, advection, ρ, Uᵗ) =
     mass_consistent_velocities(Uᵗ, kernel.mass_flux, ρ, grid, advection)
+
+# The scalar's own velocity leaves the horizontal transport as it is
+shares_horizontal_transport(::Nothing) = true
+shares_horizontal_transport(Uᵖ) = Uᵖ.u isa ZeroField && Uᵖ.v isa ZeroField
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Form the horizontal mass fluxes of the velocities `build` transports the air with, which the
+scalars share, before the build of a stage (see `FaceFluxScalarTendencies`).
+"""
+function AtmosphereModels.prepare_scalar_tendency_build!(build::FaceFluxScalarTendencies, model, velocities)
+    isnothing(build.transport_mass_fluxes) && return build
+    grid = model.grid
+    ρ = total_density(model.dynamics)
+    U = scalar_transport(build.kernel, grid, nothing, ρ, velocities)
+    compute_transport_mass_fluxes!(build.transport_mass_fluxes, grid, ρ, U)
+    return build
+end
 
 # The arguments follow `(c, id, name, forcing, advection, dynamics, formulation, constants,
 # specific_prognostic_moisture, velocities, microphysics, microphysical_fields, ...)`, as
@@ -208,9 +322,10 @@ function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencie
     end
 
     ρ = total_density(dynamics)
-    Uᵗ = sum_of_velocities(velocities, microphysical_velocities(microphysics, microphysical_fields, name))
-    U = scalar_transport(build.kernel, grid, advection, ρ, Uᵗ)
-    compute_tracer_mass_fluxes!(build.mass_fluxes, grid, advection, ρ, U, c)
+    Uᵖ = microphysical_velocities(microphysics, microphysical_fields, name)
+    U = scalar_transport(build.kernel, grid, advection, ρ, sum_of_velocities(velocities, Uᵖ))
+    M = shares_horizontal_transport(Uᵖ) ? build.transport_mass_fluxes : nothing
+    compute_tracer_mass_fluxes!(build.mass_fluxes, grid, advection, ρ, U, c, M)
 
     divergence = TracerMassFluxDivergence(build.mass_fluxes)
     return launch_scalar_tendency!(build.kernel, arch, grid, name, Gc, Base.setindex(args, divergence, 5))
