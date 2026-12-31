@@ -20,6 +20,9 @@
 ##### The equations are those of `SeparateColumnLaunches`; the results agree to rounding.
 #####
 
+using Oceananigans.Operators: σⁿ, Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ, Δr⁻¹ᵃᵃᶠ
+using Breeze.TerrainFollowingDiscretization: LinearDecay, TerrainFollowingGrid
+
 # What the terrain flux through the z-faces takes from the horizontal momentum of level k, and the
 # flux B(ρu′, ρv′) through the interior face k from that of the levels below and above. `B` is
 # `terrain_momentum_flux`; here each level is evaluated once for the two faces that share it.
@@ -60,6 +63,19 @@ end
 @inline recover_advected_density(i, j, k, ::Nothing, χ, θᴸ, ρ′★) = χ
 @inline recover_advected_density(i, j, k, factors, χ, θᴸ, ρ′★) = @inbounds χ + θᴸ[i, j, k] * ρ′★
 
+# Under `LinearDecay` the vertical spacing is the reference spacing times a stretching that a column
+# keeps at all levels, Δz = Δr (1 − h / H): inverted once per column, it leaves no division per level.
+# Other formulations, and grids without terrain, return `nothing` and take the grid's own spacing.
+@inline inverse_stretching(i, j, grid) = nothing
+@inline inverse_stretching(i, j, grid::TerrainFollowingGrid) = inverse_stretching(i, j, grid, grid.z.formulation)
+@inline inverse_stretching(i, j, grid, formulation) = nothing
+@inline inverse_stretching(i, j, grid, ::LinearDecay) = 1 / σⁿ(i, j, 1, grid, Center(), Center(), Center())
+
+@inline inverse_center_spacing(i, j, k, grid, ::Nothing) = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
+@inline inverse_center_spacing(i, j, k, grid, ς) = Δr⁻¹ᵃᵃᶜ(i, j, k, grid) * ς
+@inline inverse_face_spacing(i, j, k, grid, ::Nothing) = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
+@inline inverse_face_spacing(i, j, k, grid, ς) = Δr⁻¹ᵃᵃᶠ(i, j, k, grid) * ς
+
 # What `terrain_level_momentum` and `terrain_face_flux` read, with shared layouts where it has arrays
 @inline column_terrain(dynamics, center, xface, yface) = dynamics
 
@@ -98,6 +114,8 @@ end
                                      β⁻¹, β⁻¹c, γ, advection_factors, grid, dynamics, terrain,
                                      Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻, Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
     Nz = size(grid, 3)
+    ς = inverse_stretching(i, j, grid)
+    Az⁻¹ = Az⁻¹ᶜᶜᶜ(i, j, 1, grid)
 
     @inbounds begin
         #####
@@ -114,7 +132,7 @@ end
         L = terrain_level_momentum(i, j, 1, grid, terrain, ρu′, ρv′)
 
         for k = 1:Nz
-            Δz⁻¹ᶜ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
+            Δz⁻¹ᶜ = inverse_center_spacing(i, j, k, grid, ς)
             wᵏ⁺ = ρw′[i, j, k+1]
 
             # What crosses the face above in the predictor: the old vertical momentum over δτˢ⁻, less
@@ -127,9 +145,9 @@ end
             end
             θF⁺ = ℑbzᵃᵃᶠ(i, j, k+1, grid, θᴸ) * F⁺
 
-            V⁻¹ = V⁻¹ᶜᶜᶜ(i, j, k, grid)
+            V⁻¹ = Az⁻¹ * Δz⁻¹ᶜ
             ∇ʰ_M  = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶜᶜ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, Ay_qᶜᶠᶜ, ρv′))
-            ∇ʰ_θM = div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′)
+            ∇ʰ_θM = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, θFˣ, θᴸ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, θFʸ, θᴸ, ρv′))
 
             ρ′ᵏ = ρ′[i, j, k]
             ρθ′ᵏ = ρθ′[i, j, k]
@@ -140,7 +158,7 @@ end
             p′ᵏ = Cᴸ[i, j, k] * ρθ′ᵏ
             ∂z_w⁺ = (wᵏ⁺ - wᵏ) * Δz⁻¹ᶜ
             if k > 1
-                Δz⁻¹ᶠ = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
+                Δz⁻¹ᶠ = inverse_face_spacing(i, j, k, grid, ς)
                 qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
                 f[i, j, k] = wᵏ + Δτ * fw * Gˢρw[i, j, k] -
                     δτˢ⁻ * qᵈ * ((p′ᵏ - p′ᵏ⁻) * Δz⁻¹ᶠ + g * (ρ′ᵏ + ρ′ᵏ⁻) / 2) +
@@ -179,7 +197,7 @@ end
 
             if k < Nz
                 qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k+1, grid, dynamics)
-                fᵏ = f[i, j, k+1] - δτᵐ⁺ * qᵈ * ((p★⁺ - p★) * Δz⁻¹ᶜᶜᶠ(i, j, k+1, grid) + g * (ρ★⁺ + ρ★) / 2)
+                fᵏ = f[i, j, k+1] - δτᵐ⁺ * qᵈ * ((p★⁺ - p★) * inverse_face_spacing(i, j, k+1, grid, ς) + g * (ρ★⁺ + ρ★) / 2)
                 φ = fᵏ * β⁻¹[i, j, k+1] - β⁻¹c[i, j, k+1] * φ
                 ρw′[i, j, k+1] = φ
             end
@@ -205,7 +223,7 @@ end
                 avg.w[i, j, k+1] += wᵏ⁺
             end
             θw⁺ = ℑbzᵃᵃᶠ(i, j, k+1, grid, θᴸ) * wᵏ⁺
-            δτ_Δz = δτᵐ⁺ * Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
+            δτ_Δz = δτᵐ⁺ * inverse_center_spacing(i, j, k, grid, ς)
             ρ′[i, j, k]  = ρ′★[i, j, k]  - δτ_Δz * (wᵏ⁺ - wᵏ)
             ρθ′[i, j, k] = ρθ′★[i, j, k] - δτ_Δz * (θw⁺ - θw⁻)
             wᵏ = wᵏ⁺
