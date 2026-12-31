@@ -9,7 +9,11 @@ name: Background step cancel race
 # cancellation before the coordinator thread cancels the background token, the exception filter
 # takes the timeout branch and the step is marked failed.
 #
-# Every job runs several start/cancel pairs. The background steps have `continue-on-error: true`
+# The jobs run in a container because that is where the race can be lost: there the SIGINT reaches
+# the `docker exec` client, which exits at once. On the host the step's shell does not exit on
+# SIGINT, so the runner waits out its 7.5 s grace period and marks the step cancelled.
+#
+# Every job runs many start/cancel pairs. The background steps have `continue-on-error: true`
 # so that a lost race does not stop the job; the last step counts the trials whose outcome was
 # `failure` and fails the job if there were any.
 
@@ -31,22 +35,19 @@ permissions:
 
 jobs:
   trial:
-    name: "${{ matrix.env }} - ${{ matrix.payload }} - ${{ matrix.load }} - ${{ matrix.repeat }}"
+    name: "${{ matrix.payload }} - ${{ matrix.load }} - ${{ matrix.repeat }}"
     runs-on: ubuntu-latest
-    # An empty string runs the job on the host
-    container: ${{ matrix.env == 'container' && 'ubuntu:24.04' || '' }}
+    container: 'ubuntu:24.04'
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        env: ['host', 'container']
         # earlyoom: the command used in Benchmarks.yml, CI.yml and Documentation.yml
-        # sleep: a payload that exits as soon as it gets SIGINT
-        # trap: earlyoom behind a shell that waits one second before exiting on SIGINT/SIGTERM
-        payload: ['earlyoom', 'sleep', 'trap']
+        # sleep: a payload that does nothing, to rule out anything specific to earlyoom
+        payload: ['earlyoom', 'sleep']
         # busy: one spinning process per CPU, to make thread scheduling in the runner less predictable
         load: ['idle', 'busy']
-        repeat: [1, 2, 3]
+        repeat: [1, 2, 3, 4, 5, 6, 7, 8]
     defaults:
       run:
         shell: bash
@@ -55,12 +56,9 @@ jobs:
     steps:
       - name: Install earlyoom
         run: |
-          SUDO=$(command -v sudo || true)
           export DEBIAN_FRONTEND=noninteractive
-          $SUDO apt-get update -qq
-          $SUDO apt-get install -y -qq earlyoom procps jq > /dev/null
-          # The package starts a system-wide earlyoom on the host; it is not what we are testing
-          $SUDO systemctl stop earlyoom 2> /dev/null || true
+          apt-get update -qq
+          apt-get install -y -qq earlyoom procps jq > /dev/null
           earlyoom -v
       - name: Write payload script
         run: |
@@ -71,12 +69,6 @@ jobs:
               ;;
             sleep)
               exec sleep infinity
-              ;;
-            trap)
-              earlyoom -m 2 -s 100 -r 60 --prefer 'julia' &
-              pid=$!
-              trap 'sleep 1; kill "${pid}"; exit 0' INT TERM
-              wait "${pid}"
               ;;
           esac
           SCRIPT
@@ -92,7 +84,7 @@ jobs:
         continue-on-error: true
         run: bash "${RUNNER_TEMP}/payload.sh"
       - name: Work 1
-        run: sleep 3
+        run: sleep 0.5
       - name: Stop background 1
         cancel: bg1
       - name: Start background 2
@@ -101,7 +93,7 @@ jobs:
         continue-on-error: true
         run: bash "${RUNNER_TEMP}/payload.sh"
       - name: Work 2
-        run: sleep 3
+        run: sleep 0.5
       - name: Stop background 2
         cancel: bg2
       - name: Start background 3
@@ -110,7 +102,7 @@ jobs:
         continue-on-error: true
         run: bash "${RUNNER_TEMP}/payload.sh"
       - name: Work 3
-        run: sleep 3
+        run: sleep 0.5
       - name: Stop background 3
         cancel: bg3
       - name: Start background 4
@@ -119,7 +111,7 @@ jobs:
         continue-on-error: true
         run: bash "${RUNNER_TEMP}/payload.sh"
       - name: Work 4
-        run: sleep 3
+        run: sleep 0.5
       - name: Stop background 4
         cancel: bg4
       - name: Start background 5
@@ -128,7 +120,7 @@ jobs:
         continue-on-error: true
         run: bash "${RUNNER_TEMP}/payload.sh"
       - name: Work 5
-        run: sleep 3
+        run: sleep 0.5
       - name: Stop background 5
         cancel: bg5
       - name: Start background 6
@@ -137,7 +129,7 @@ jobs:
         continue-on-error: true
         run: bash "${RUNNER_TEMP}/payload.sh"
       - name: Work 6
-        run: sleep 3
+        run: sleep 0.5
       - name: Stop background 6
         cancel: bg6
       - name: Start background 7
@@ -146,7 +138,7 @@ jobs:
         continue-on-error: true
         run: bash "${RUNNER_TEMP}/payload.sh"
       - name: Work 7
-        run: sleep 3
+        run: sleep 0.5
       - name: Stop background 7
         cancel: bg7
       - name: Start background 8
@@ -155,7 +147,7 @@ jobs:
         continue-on-error: true
         run: bash "${RUNNER_TEMP}/payload.sh"
       - name: Work 8
-        run: sleep 3
+        run: sleep 0.5
       - name: Stop background 8
         cancel: bg8
       - name: Start background 9
@@ -164,7 +156,7 @@ jobs:
         continue-on-error: true
         run: bash "${RUNNER_TEMP}/payload.sh"
       - name: Work 9
-        run: sleep 3
+        run: sleep 0.5
       - name: Stop background 9
         cancel: bg9
       - name: Start background 10
@@ -173,9 +165,369 @@ jobs:
         continue-on-error: true
         run: bash "${RUNNER_TEMP}/payload.sh"
       - name: Work 10
-        run: sleep 3
+        run: sleep 0.5
       - name: Stop background 10
         cancel: bg10
+      - name: Start background 11
+        id: bg11
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 11
+        run: sleep 0.5
+      - name: Stop background 11
+        cancel: bg11
+      - name: Start background 12
+        id: bg12
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 12
+        run: sleep 0.5
+      - name: Stop background 12
+        cancel: bg12
+      - name: Start background 13
+        id: bg13
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 13
+        run: sleep 0.5
+      - name: Stop background 13
+        cancel: bg13
+      - name: Start background 14
+        id: bg14
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 14
+        run: sleep 0.5
+      - name: Stop background 14
+        cancel: bg14
+      - name: Start background 15
+        id: bg15
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 15
+        run: sleep 0.5
+      - name: Stop background 15
+        cancel: bg15
+      - name: Start background 16
+        id: bg16
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 16
+        run: sleep 0.5
+      - name: Stop background 16
+        cancel: bg16
+      - name: Start background 17
+        id: bg17
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 17
+        run: sleep 0.5
+      - name: Stop background 17
+        cancel: bg17
+      - name: Start background 18
+        id: bg18
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 18
+        run: sleep 0.5
+      - name: Stop background 18
+        cancel: bg18
+      - name: Start background 19
+        id: bg19
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 19
+        run: sleep 0.5
+      - name: Stop background 19
+        cancel: bg19
+      - name: Start background 20
+        id: bg20
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 20
+        run: sleep 0.5
+      - name: Stop background 20
+        cancel: bg20
+      - name: Start background 21
+        id: bg21
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 21
+        run: sleep 0.5
+      - name: Stop background 21
+        cancel: bg21
+      - name: Start background 22
+        id: bg22
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 22
+        run: sleep 0.5
+      - name: Stop background 22
+        cancel: bg22
+      - name: Start background 23
+        id: bg23
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 23
+        run: sleep 0.5
+      - name: Stop background 23
+        cancel: bg23
+      - name: Start background 24
+        id: bg24
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 24
+        run: sleep 0.5
+      - name: Stop background 24
+        cancel: bg24
+      - name: Start background 25
+        id: bg25
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 25
+        run: sleep 0.5
+      - name: Stop background 25
+        cancel: bg25
+      - name: Start background 26
+        id: bg26
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 26
+        run: sleep 0.5
+      - name: Stop background 26
+        cancel: bg26
+      - name: Start background 27
+        id: bg27
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 27
+        run: sleep 0.5
+      - name: Stop background 27
+        cancel: bg27
+      - name: Start background 28
+        id: bg28
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 28
+        run: sleep 0.5
+      - name: Stop background 28
+        cancel: bg28
+      - name: Start background 29
+        id: bg29
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 29
+        run: sleep 0.5
+      - name: Stop background 29
+        cancel: bg29
+      - name: Start background 30
+        id: bg30
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 30
+        run: sleep 0.5
+      - name: Stop background 30
+        cancel: bg30
+      - name: Start background 31
+        id: bg31
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 31
+        run: sleep 0.5
+      - name: Stop background 31
+        cancel: bg31
+      - name: Start background 32
+        id: bg32
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 32
+        run: sleep 0.5
+      - name: Stop background 32
+        cancel: bg32
+      - name: Start background 33
+        id: bg33
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 33
+        run: sleep 0.5
+      - name: Stop background 33
+        cancel: bg33
+      - name: Start background 34
+        id: bg34
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 34
+        run: sleep 0.5
+      - name: Stop background 34
+        cancel: bg34
+      - name: Start background 35
+        id: bg35
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 35
+        run: sleep 0.5
+      - name: Stop background 35
+        cancel: bg35
+      - name: Start background 36
+        id: bg36
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 36
+        run: sleep 0.5
+      - name: Stop background 36
+        cancel: bg36
+      - name: Start background 37
+        id: bg37
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 37
+        run: sleep 0.5
+      - name: Stop background 37
+        cancel: bg37
+      - name: Start background 38
+        id: bg38
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 38
+        run: sleep 0.5
+      - name: Stop background 38
+        cancel: bg38
+      - name: Start background 39
+        id: bg39
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 39
+        run: sleep 0.5
+      - name: Stop background 39
+        cancel: bg39
+      - name: Start background 40
+        id: bg40
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 40
+        run: sleep 0.5
+      - name: Stop background 40
+        cancel: bg40
+      - name: Start background 41
+        id: bg41
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 41
+        run: sleep 0.5
+      - name: Stop background 41
+        cancel: bg41
+      - name: Start background 42
+        id: bg42
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 42
+        run: sleep 0.5
+      - name: Stop background 42
+        cancel: bg42
+      - name: Start background 43
+        id: bg43
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 43
+        run: sleep 0.5
+      - name: Stop background 43
+        cancel: bg43
+      - name: Start background 44
+        id: bg44
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 44
+        run: sleep 0.5
+      - name: Stop background 44
+        cancel: bg44
+      - name: Start background 45
+        id: bg45
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 45
+        run: sleep 0.5
+      - name: Stop background 45
+        cancel: bg45
+      - name: Start background 46
+        id: bg46
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 46
+        run: sleep 0.5
+      - name: Stop background 46
+        cancel: bg46
+      - name: Start background 47
+        id: bg47
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 47
+        run: sleep 0.5
+      - name: Stop background 47
+        cancel: bg47
+      - name: Start background 48
+        id: bg48
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 48
+        run: sleep 0.5
+      - name: Stop background 48
+        cancel: bg48
+      - name: Start background 49
+        id: bg49
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 49
+        run: sleep 0.5
+      - name: Stop background 49
+        cancel: bg49
+      - name: Start background 50
+        id: bg50
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 50
+        run: sleep 0.5
+      - name: Stop background 50
+        cancel: bg50
       - name: Count lost races
         if: ${{ always() }}
         env:
