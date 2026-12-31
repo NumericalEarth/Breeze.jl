@@ -176,7 +176,7 @@ end
     FT = typeof(qᶜˡ)
     floors = p3.process_rates.floors
     integrated_diameter = nᶜˡ_bounded * (μᶜˡ + 1) / max(λᶜˡ, FT(floors.divisor))
-    active = qᶜˡ >= p3.minimum_mass_mixing_ratio
+    active = qᶜˡ >= p3.minimum_mass_fraction
     return ifelse(active, 2 * FT(π) * ρ * Dᵛ * integrated_diameter, zero(FT))
 end
 
@@ -184,8 +184,8 @@ end
     FT = typeof(qʳ)
     qʳ₊ = max(0, qʳ)
     parameters = p3.process_rates
-    nʳ₊ = max(nʳ, FT(p3.minimum_number_mixing_ratio))
-    active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    nʳ₊ = max(nʳ, FT(p3.minimum_number_per_unit_mass))
+    active = qʳ₊ >= p3.minimum_mass_fraction
 
     integrals = rain_ventilation_integral(p3.rain.evaporation, p3.rain.ventilation, qʳ₊, nʳ₊,
                                           transport.ν, transport.Dᵛ, parameters)
@@ -194,6 +194,25 @@ end
 
     return ifelse(active, relaxation_coefficient, zero(FT))
 end
+
+# Same coefficient from the cell's rain slope, already diagnosed once in
+# `compute_p3_process_rates`; `nʳ` is the slope-consistent number.
+@inline function rain_vapor_relaxation_coefficient(p3, qʳ, nʳ, ρ, transport, rain::P3RainSlope)
+    FT = typeof(qʳ)
+    qʳ₊ = max(0, qʳ)
+    active = qʳ₊ >= p3.minimum_mass_fraction
+
+    nʳ₊ = max(nʳ, FT(p3.minimum_number_per_unit_mass))
+    integrals = rain_ventilation_integral(p3.rain.evaporation, p3.rain.ventilation, nʳ₊,
+                                          transport, rain, p3.process_rates)
+    relaxation_coefficient = 2 * FT(π) * integrals.Nʳ₀ * ρ * transport.Dᵛ *
+                             integrals.integral
+
+    return ifelse(active, relaxation_coefficient, zero(FT))
+end
+
+@inline rain_vapor_relaxation_coefficient(p3, qʳ, nʳ, ρ, transport, ::Nothing) =
+    rain_vapor_relaxation_coefficient(p3, qʳ, nʳ, ρ, transport)
 
 @inline ice_vapor_relaxation_coefficient(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, T, P, ρ, constants, transport, q) =
     ice_vapor_relaxation_coefficient(p3, nⁱ, T, P, ρ, constants, transport, q,
@@ -204,20 +223,29 @@ end
                                                   lookups::P3IceLookups)
     FT = typeof(T)
     parameters = p3.process_rates
-    nⁱ₊ = max(nⁱ, FT(p3.minimum_number_mixing_ratio))
+    nⁱ₊ = max(nⁱ, FT(p3.minimum_number_per_unit_mass))
 
     Dᵛ = transport.Dᵛ
     ν = transport.ν
 
     # The Sc correction uses the thermodynamic air density, not the `lookups` correction.
     ρ_air = density(T, P, q, constants)
-    ρ_correction = ice_air_density_correction(parameters, p3.ice.fall_speed.reference_air_density, ρ_air)
-    ventilated_capacitance = ventilation_from_terms(lookups.ventilation, lookups.enhanced_ventilation,
-                                                    ν, Dᵛ, ρ_correction, parameters.floors)
+    schmidt_correction = ice_vapor_schmidt_ventilation_correction(p3, transport, ρ_air, parameters.floors)
+    ventilated_capacitance = lookups.ventilation + schmidt_correction * lookups.enhanced_ventilation
 
     # This is the raw inverse relaxation coefficient; the psychrometric correction
     # is applied later through the coupled `ξˡ` / `ξⁱ` factor.
     return 2 * FT(π) * ρ * Dᵛ * nⁱ₊ * ventilated_capacitance
+end
+
+# With the per-cell Schmidt factor at hand, √((ρ₀/ρ)^α) is a single power of ρ.
+@inline ice_vapor_schmidt_ventilation_correction(p3, transport::TransportWithSchmidtFactor, ρ_air, floors) =
+    transport.schmidt_factor * square_root_ice_air_density_correction(p3, ρ_air)
+
+@inline function ice_vapor_schmidt_ventilation_correction(p3, transport, ρ_air, floors)
+    parameters = p3.process_rates
+    ρ_correction = ice_air_density_correction(parameters, p3.ice.fall_speed.reference_air_density, ρ_air)
+    return schmidt_ventilation_correction(transport.ν, transport.Dᵛ, ρ_correction, floors)
 end
 
 # Over a step τ the mean vapor excess is f(a) V + τ g(a) D, where V is
@@ -256,22 +284,29 @@ end
 # `p3_phase_relaxation_rate`, so that ωᶜ is the rate that drives P3's own condensation.
 @inline function p3_vapor_relaxation_coefficients(p3, qᶜˡ, qʳ, nʳ, qⁱ, qʷⁱ, nⁱ, qᵛ⁺ˡ, qᵛ⁺ⁱ,
                                                   T, P, ρ, constants, transport, q,
-                                                  μᶜˡ, λᶜˡ, nᶜˡ_bounded, lookups)
+                                                  μᶜˡ, λᶜˡ, nᶜˡ_bounded, lookups, rain = nothing)
     FT = typeof(qᶜˡ)
     Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
     ℒⁱ = sublimation_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
+    inverse_dry_air_heat_capacity = 1 / cᵖᵈ
+    inverse_vapor_gas_constant_temperature_squared = 1 / (Rᵛ * T^2)
 
-    dqᵛ⁺ˡ_dT = qᵛ⁺ˡ * ℒˡ / (Rᵛ * T^2)
-    dqᵛ⁺ⁱ_dT = qᵛ⁺ⁱ * ℒⁱ / (Rᵛ * T^2)
+    dqᵛ⁺ˡ_dT = qᵛ⁺ˡ * ℒˡ * inverse_vapor_gas_constant_temperature_squared
+    dqᵛ⁺ⁱ_dT = qᵛ⁺ⁱ * ℒⁱ * inverse_vapor_gas_constant_temperature_squared
     # Psychrometric correction factors over liquid (ξˡ) and ice (ξⁱ) surfaces.
-    ξˡ = 1 + ℒˡ * dqᵛ⁺ˡ_dT / cᵖᵈ
-    ξⁱ = 1 + ℒⁱ * dqᵛ⁺ⁱ_dT / cᵖᵈ
+    ξˡ = 1 + ℒˡ * dqᵛ⁺ˡ_dT * inverse_dry_air_heat_capacity
+    ξⁱ = 1 + ℒⁱ * dqᵛ⁺ⁱ_dT * inverse_dry_air_heat_capacity
 
     cloud_relaxation = cloud_vapor_relaxation_coefficient(p3, qᶜˡ, ρ, transport.Dᵛ,
                                                           μᶜˡ, λᶜˡ, nᶜˡ_bounded)
-    rain_relaxation = rain_vapor_relaxation_coefficient(p3, qʳ, nʳ, ρ, transport)
+    # Both relaxation coefficients are gated on their own species; skipping them where
+    # that species is absent spares the rain ventilation table read and the ice density
+    # and ventilation evaluation (see `p3_phase1_rates`).
+    qᵐⁱⁿ = p3.minimum_mass_fraction
+    rain_relaxation = max(0, qʳ) >= qᵐⁱⁿ ?
+                      rain_vapor_relaxation_coefficient(p3, qʳ, nʳ, ρ, transport, rain) : zero(FT)
     # `qⁱ` is the dry ice mass; `qⁱ_total` and `Fˡ` gate the relaxation and tiny-mass overrides.
     qⁱ_total = total_ice_mass(qⁱ, qʷⁱ)
     Fˡ = lookups.Fˡ
@@ -280,9 +315,10 @@ end
     # regimes (dry ice below the wet-ice threshold, liquid-coated ice at or above it),
     # so evaluate the coefficient — which carries a `density()` and a
     # ventilation-table lookup — once.
-    ice_relaxation_active = qⁱ_total >= p3.minimum_mass_mixing_ratio
-    ice_relaxation = ice_vapor_relaxation_coefficient(p3, nⁱ, T, P, ρ, constants, transport, q,
-                                                      lookups)
+    ice_relaxation_active = qⁱ_total >= qᵐⁱⁿ
+    ice_relaxation = ice_relaxation_active ?
+                     ice_vapor_relaxation_coefficient(p3, nⁱ, T, P, ρ, constants, transport, q,
+                                                      lookups) : zero(FT)
     dry_ice_relaxation = ifelse(
         ice_relaxation_active & (Fˡ < p3.process_rates.liquid_fraction_clipping_threshold),
         ice_relaxation, zero(FT))
@@ -292,7 +328,7 @@ end
         ice_relaxation_active & (Fˡ >= p3.process_rates.liquid_fraction_clipping_threshold),
         ice_relaxation, zero(FT))
 
-    ice_liquid_coupling = (1 + ℒⁱ * dqᵛ⁺ˡ_dT / cᵖᵈ) / ξⁱ
+    ice_liquid_coupling = (1 + ℒⁱ * dqᵛ⁺ˡ_dT * inverse_dry_air_heat_capacity) / ξⁱ
     return (; cloud_relaxation, rain_relaxation, dry_ice_relaxation, coating_relaxation,
             ice_liquid_coupling, ξˡ, ξⁱ, ℒˡ, ℒⁱ, Rᵛ, qⁱ_total, Fˡ)
 end
@@ -311,14 +347,15 @@ cloud/precipitation fraction framework is handled separately.
                                                      temperature_tendency,
                                                      pressure_tendency,
                                                      lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ),
-                                                     Γ = nothing)
+                                                     Γ = nothing,
+                                                     rain = nothing)
     FT = typeof(qᶜˡ)
     parameters = p3.process_rates
     floors = parameters.floors
     τ = max(parameters.sink_limiting_timescale, eps(FT))
     coefficients = p3_vapor_relaxation_coefficients(p3, qᶜˡ, qʳ, nʳ, qⁱ, qʷⁱ, nⁱ, qᵛ⁺ˡ, qᵛ⁺ⁱ,
                                                     T, P, ρ, constants, transport, q,
-                                                    μᶜˡ, λᶜˡ, nᶜˡ_bounded, lookups)
+                                                    μᶜˡ, λᶜˡ, nᶜˡ_bounded, lookups, rain)
     cloud_relaxation = coefficients.cloud_relaxation
     rain_relaxation = coefficients.rain_relaxation
     dry_ice_relaxation = coefficients.dry_ice_relaxation
@@ -389,8 +426,9 @@ cloud/precipitation fraction framework is handled separately.
                                 (Fˡ >= parameters.liquid_fraction_clipping_threshold),
                                 -qʷⁱ / τ, raw_coating_growth)
 
-    condensation = clamp(raw_cloud_growth, -max(0, qᶜˡ) / τ, max(0, qᵛ) / τ)
-    rain_condensation = min(max(0, raw_rain_growth), max(0, qᵛ) / τ)
+    maximum_vapor_uptake_rate = max(0, qᵛ) / τ
+    condensation = clamp(raw_cloud_growth, -max(0, qᶜˡ) / τ, maximum_vapor_uptake_rate)
+    rain_condensation = min(max(0, raw_rain_growth), maximum_vapor_uptake_rate)
     rain_evaporation = min(max(0, -raw_rain_growth), max(0, qʳ) / τ)
 
     is_sublimation = raw_ice_growth < 0
@@ -399,9 +437,9 @@ cloud/precipitation fraction framework is handled separately.
     calibration = ifelse(is_sublimation, ℂᵈⁱᶠᶠ₂, ℂᵈⁱᶠᶠ₁)
     deposition_raw = raw_ice_growth * calibration
     # Sublimation is limited to the dry ice mass per unit time, `qⁱ / τ`.
-    deposition = clamp(deposition_raw, -max(0, qⁱ) / τ, max(0, qᵛ) / τ)
+    deposition = clamp(deposition_raw, -max(0, qⁱ) / τ, maximum_vapor_uptake_rate)
 
-    coating_condensation = min(max(0, raw_coating_growth), max(0, qᵛ) / τ)
+    coating_condensation = min(max(0, raw_coating_growth), maximum_vapor_uptake_rate)
     coating_evaporation = min(max(0, -raw_coating_growth), max(0, qʷⁱ) / τ)
 
     return P3CoupledVaporRates{FT}(condensation, rain_evaporation, rain_condensation,
@@ -447,7 +485,7 @@ of cloud liquid (``ωˡ = 4π Dᵛ Nᶜˡ r̄ / ξˡ``) and the deposition rate 
     transport = air_transport_properties(T, P, constants)
 
     properties = p3_process_properties(p3, ρ, ℳ)
-    cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+    cloud = diagnose_cloud_size_distribution(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
     qʷⁱ = active_liquid_on_ice(p3, ℳ.qʷⁱ)
     lookups = p3_ice_lookups(p3, ℳ.qⁱ, qʷⁱ, properties.nⁱ, properties.Fᶠ, properties.Fˡ, properties.ρᶠ, ρ)
 

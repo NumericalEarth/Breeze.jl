@@ -201,15 +201,21 @@ does not stay uniform. Built after each stage's own loop, from its mean mass flu
 do, their fluxes are exactly ``q / (1 - q)`` times the dry-mass flux the stage applied, and a
 uniform mass fraction stays uniform to round-off. This is the default of
 [`MultirateInfinitesimalStep`](@ref); [`AcousticRungeKutta3`](@ref) builds them between stages
-unless `post_loop_scalar_tendencies = true`. Under
-a multirate infinitesimal step the whole post-loop tendency, advection included, is recombined
+unless `post_loop_scalar_tendencies = true`.
+
+With `post_loop_scalar_tendencies = false`, MIS updates diagnostics at the end of the step
+and builds the first stage's tendencies at the beginning of the next step. This lets
+microphysics use the new step size even when it changes. The tendency callbacks run
+once per stage, after that stage's tendencies are built.
+
+Under a multirate infinitesimal step the whole post-loop tendency, advection included, is recombined
 across stages with the tableau like any other slow tendency. Leaving the advective part at weight
 one from the current stage would keep the fluxes paired with continuity's, but it integrates
 advection with a first-order, anti-diffusive method that amplifies scalars at every Courant
 number. Recombined, the tendencies of earlier stages carry the mass fluxes ``F_j`` of those stages'
 loops, while stage ``i`` moves the dry air with ``d_i F_i``. Each stage therefore transports the
 water and the tracers with the mass flux ``F_j + R_j``,
-``R_j = \sum_{k \le j} W_{jk} F_k``, ``W = β^{-1} \mathrm{diag}(d) - I``, for which the recombined
+``R_j = \sum_{k \le j} Ξ_{jk} F_k``, ``Ξ = β^{-1} \mathrm{diag}(d) - I``, for which the recombined
 fluxes carry the stage's own: ``\sum_j β_{ij} (F_j + R_j) = d_i F_i``. With it the stage applies
 exactly its own mass flux to a uniform mass fraction, which stays uniform to round-off with every
 coefficient set. ``F_j + R_j`` is the slow mass flux that the stages would recombine into the dry

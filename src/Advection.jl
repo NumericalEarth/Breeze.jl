@@ -8,7 +8,6 @@ using Oceananigans.Advection:
     _advective_tracer_flux_x,
     _advective_tracer_flux_y,
     _advective_tracer_flux_z,
-    div_Uc,
     AbstractUpwindBiasedAdvectionScheme,
     FixedWeightWENO,
     _ε₂,
@@ -277,7 +276,8 @@ function compute_tracer_mass_fluxes!(fluxes, grid, advection, ρ, U, c, transpor
     return nothing
 end
 
-@inline AtmosphereModels.div_ρUc(i, j, k, grid, fluxes::NamedTuple{(:x, :y, :z)}) = div_Uc(i, j, k, grid, fluxes)
+@inline AtmosphereModels.div_ρUc(i, j, k, grid, F::NamedTuple{(:x, :y, :z)}) =
+    V⁻¹ᶜᶜᶜ(i, j, k, grid) * (δxᶜᵃᵃ(i, j, k, grid, F.x) + δyᵃᶜᵃ(i, j, k, grid, F.y) + δzᵃᵃᶜ(i, j, k, grid, F.z))
 
 # Stands in for the advection scheme of a scalar whose mass fluxes are in hand, in the argument
 # list of the scalar tendency kernels: the divergence reads the fluxes, and neither the density,
@@ -291,11 +291,7 @@ Adapt.adapt_structure(to, divergence::TracerMassFluxDivergence) =
 
 # In the association order of `div_ρUc` for bounds-preserving WENO, the sum of the three differences
 @inline function AtmosphereModels.div_ρUc(i, j, k, grid, divergence::TracerMassFluxDivergence, ρ, U, c)
-    F = divergence.mass_fluxes
-    div_x = δxᶜᵃᵃ(i, j, k, grid, F.x)
-    div_y = δyᵃᶜᵃ(i, j, k, grid, F.y)
-    div_z = δzᵃᵃᶜ(i, j, k, grid, F.z)
-    return V⁻¹ᶜᶜᶜ(i, j, k, grid) * (div_x + div_y + div_z)
+    return div_ρUc(i, j, k, grid, divergence.mass_fluxes)
 end
 
 # Whether `kernel` evaluates the advective tendency of the scalar `name`
