@@ -15,8 +15,8 @@ using Test
 ##### `TwoSweepColumn` forms the right-hand side of the (ρw)′ system, eliminates it, substitutes back
 ##### and recovers ρ′ and (ρθ)′ in one column launch, with the expressions of the three launches of
 ##### `SeparateColumnLaunches`. Twin models that differ only in `column_solve` must therefore hold the
-##### same fields after every substep, every stage and every step, bit for bit. Each comparison
-##### records the signed extremes, the root mean square and the mean of the difference.
+##### same fields after every substep, every stage and every step, bit for bit on CPUs and to rounding on GPUs (see `same_up_to_fma`).
+##### Each comparison records the signed extremes, the root mean square and the mean of the difference.
 #####
 
 const Lx = 10000.0
@@ -107,6 +107,17 @@ differences(two_sweep::NamedTuple, separate::NamedTuple) = map(Difference, two_s
 
 identical(d::Difference) = d.largest == 0 && d.smallest == 0 && isfinite(d.scale)
 
+# On CPUs the sweeps reproduce the separate launches bit for bit. On GPUs, ptxas contracts a multiply
+# and an add into one fused multiply-add wherever a kernel's code allows it, and one fused kernel
+# allows it in other places than three separate launches do. The twins then differ by rounding:
+# on L4s (CI run 52946076140, Julia 1.11 and 1.13) at most 40 eps(FT) of a field's scale after three
+# steps, in Float32 and Float64 alike, with no bias. A race or an index error would differ by the
+# size of a substep's increment instead. `HorizontalStepLaunch`, which launches the same kernels,
+# stays bit for bit on every architecture.
+const gpu_rounding_eps = 128
+rounding_level(d::Difference, FT) = isfinite(d.scale) && max(d.largest, -d.smallest) <= gpu_rounding_eps * eps(FT) * d.scale
+same_up_to_fma(d::Difference, FT) = default_arch isa CPU ? identical(d) : rounding_level(d, FT)
+
 function report(label, d::NamedTuple)
     for (name, δ) in pairs(d)
         @printf("    %-28s %-5s max %+.3e  min %+.3e  rms %.3e  bias %+.3e  (scale %.3e)\n",
@@ -180,7 +191,7 @@ function compare_twins(FT; Δt = 2, steps = 2, substeps = 4, configuration...)
 
     for (label, d) in pairs(results)
         report(label, d)
-        @test all(identical, d)
+        @test all(δ -> same_up_to_fma(δ, FT), d)
     end
 
     # The comparison is not of fields at rest
@@ -219,7 +230,10 @@ end
     end
     d = differences(snapshot(prognostic_state(configured)), snapshot(prognostic_state(separate)))
     report("configured", d)
-    @test all(identical, d)
+    @test all(δ -> same_up_to_fma(δ, FT), d)
+
+    # `TwoSweepColumn` reads the stored gradients on terrain-following grids
+    @test_throws ArgumentError Breeze.CompressibleEquations.validate_two_sweep_column(separate.dynamics, nothing)
 
     @test_throws ArgumentError TwoSweepColumn(workgroup = 16)
     @test_throws ArgumentError TwoSweepColumn(maximum_registers = 96.0)
