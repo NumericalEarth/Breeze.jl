@@ -128,14 +128,14 @@ end
 end
 
 @kernel function _p3_add_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field, velocities,
-                                            condensation_fields)
+                                            condensation_fields, temperature_field)
     i, j, k = @index(Global, NTuple)
 
     states = p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
                                   constants, ρ_field, velocities)
 
     # Temperature and saturation humidities are evaluated once, for the gate and the rates.
-    saturation = p3_saturation_state(p3, states.𝒰, constants)
+    saturation = p3_saturation_state(p3, states.𝒰, constants, @inbounds temperature_field[i, j, k])
 
     # A deliberate branch rather than `ifelse`: cells P3 has no work in are skipped outright,
     # which is where most of the domain sits (see `p3_processes_active`). Clear air is
@@ -963,7 +963,7 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
             μ, model.formulation, model.dynamics, grid,
             model.thermodynamic_constants, p3, ρ_field,
             model.velocities,
-            subgrid_supersaturation_fields(p3.condensation, model))
+            subgrid_supersaturation_fields(p3.condensation, model), model.temperature)
 
     return nothing
 end

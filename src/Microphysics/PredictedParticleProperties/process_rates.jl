@@ -653,8 +653,11 @@ struct P3SaturationState{FT}
     ice_or_liquid_saturation_specific_humidity :: FT
 end
 
-@inline function p3_saturation_state(p3, 𝒰, constants)
-    T = temperature(𝒰, constants)
+@inline p3_saturation_state(p3, 𝒰, constants) = p3_saturation_state(p3, 𝒰, constants, temperature(𝒰, constants))
+
+# With the temperature already diagnosed for this state (`model.temperature`, which `update_state!`
+# computes from the same prognostic fields), so the potential temperature is not inverted again.
+@inline function p3_saturation_state(p3, 𝒰, constants, T)
     ρᵗʰ = density(𝒰, constants)
     qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
     T₀ = p3.process_rates.freezing_temperature
