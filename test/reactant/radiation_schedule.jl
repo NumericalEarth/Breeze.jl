@@ -20,6 +20,7 @@ using Breeze.Thermodynamics: TetensFormula
 using Oceananigans
 using Oceananigans.Architectures: ReactantState, architecture, on_architecture
 using Oceananigans.TimeSteppers: first_time_step!
+using Oceananigans: TendencyCallsite
 using Oceananigans.Utils: launch!
 using Oceananigans.Utils.KernelAbstractions: @kernel, @index
 using Reactant
@@ -149,5 +150,32 @@ column_state(model) = map(f -> Array(interior(f)), (model.temperature, model.mic
         set_radiation_cache_validity!(model.radiation.cache_valid, false)
         update!(model.radiation, model)
         @test radiation_updates(model) == before + 2
+    end
+
+    @testset "Tendency callbacks run once per stage" begin
+        # A device counter, so that a traced callback counts the calls the compiled step runs
+        function callback_steps!(model, callbacks, Δt, steps)
+            @trace mincut=true checkpointing=false track_numbers=false for _ in 1:steps
+                time_step!(model, Δt; callbacks)
+            end
+            return nothing
+        end
+
+        calls(counter) = Int(Array(counter)[1])
+        Δt, steps = 2.0, 3
+        for arch in (CPU(), ReactantState())
+            model = scheduled_radiation_column(arch, IterationInterval(4))
+            prepare_first_time_step!(model, Δt)
+            counter = on_architecture(arch, zeros(1))
+            callbacks = [Callback((model, counter) -> (counter .+= 1; nothing); parameters = counter,
+                                  callsite = TendencyCallsite())]
+            if arch isa CPU
+                time_step!(model, Δt) # an eager first step prepares itself again, with the callbacks
+                callback_steps!(model, callbacks, Δt, steps)
+            else
+                Reactant.@jit compile_options=compile_options callback_steps!(model, callbacks, Δt, steps)
+            end
+            @test calls(counter) == 3steps
+        end
     end
 end

@@ -73,9 +73,11 @@ function OceananigansTimeSteppers.time_step!(model::ReactantSSPRungeKutta3Model,
         tick_stage!(model.clock, stage_Δt)
 
         # Solves no radiation: the clock's stage is untraced and reads 2 while the body is traced
-        # (see `update_radiation!`). After the last stage this update is one the unrolled step does
-        # not run; the update below, from the state the next step starts from, supersedes it.
-        update_state!(model, callbacks; compute_tendencies = true)
+        # (see `update_radiation!`). The last stage skips it: the update after the loop, from the
+        # state the next step starts from, builds the next step's first-stage tendencies.
+        @trace track_numbers=false if stage < 3
+            update_state!(model, callbacks; compute_tendencies = true)
+        end
     end
 
     # The bookkeeping of the three-argument `tick_stage!` that ends the unrolled step.
@@ -142,9 +144,11 @@ function OceananigansTimeSteppers.time_step!(model::ReactantAcousticRungeKutta3M
         stage_Δt = ifelse(stage == 1, β₁ * Δt, ifelse(stage == 2, (β₂ - β₁) * Δt, final_Δt))
         tick_stage!(model.clock, stage_Δt)
 
-        # Solves no radiation, as for SSP RK3 above
-        update_state!(model, callbacks; compute_tendencies = true)
-        cache_transport_velocity!(model)
+        # Solves no radiation and skips the last stage, as for SSP RK3 above
+        @trace track_numbers=false if stage < 3
+            update_state!(model, callbacks; compute_tendencies = true)
+            cache_transport_velocity!(model)
+        end
     end
 
     # The bookkeeping of the three-argument `tick_stage!` in `complete_acoustic_time_step!`;
@@ -270,9 +274,11 @@ function OceananigansTimeSteppers.time_step!(model::ReactantTwoRegisterMISModel,
         tick_Δt = ifelse(stage < s, Δc * Δt, final_Δt)
         tick_stage!(model.clock, tick_Δt)
 
-        # Solves no radiation, as for SSP RK3 above
-        update_state!(model, callbacks; compute_tendencies = true)
-        cache_transport_velocity!(model)
+        # Solves no radiation and skips the last stage, as for SSP RK3 above
+        @trace track_numbers=false if stage < s
+            update_state!(model, callbacks; compute_tendencies = true)
+            cache_transport_velocity!(model)
+        end
     end
 
     # The bookkeeping of `complete_acoustic_time_step!`; `+ zero(Δt)` as for SSP RK3 above.
