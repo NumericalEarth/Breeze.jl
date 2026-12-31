@@ -95,31 +95,66 @@ function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencie
 end
 
 #####
-##### The limiter of a scalar at one of its bounds
+##### The limiter, without the reconstructions that cannot change it
 #####
+# TODO: this belongs in Oceananigans' `_compute_bounds_preserving_limiter!`.
 
-# There θ = |(bound - c) / (...)| = 0 whatever the reconstructions are, so none is formed.
-@kernel function _compute_limiter_off_bounds!(θ, grid, scheme, c, U, Δt)
+# Whether the scalar varies too little along a direction, with unit offsets (a, b, d), for the cell's two edge values
+# or its remainder p̃ to come near a bound, in which case they leave θ as it is. With r the largest |c - cᵢ| over the
+# two cells on either side, the third-order candidates of WENO5 lie within 3r/2 of cᵢ, hence the edge values, which
+# are convex combinations of them, and p̃ lies within 2ω̂₁ / (1 - 2ω̂₁) times as far. The margin covers the rounding
+# of the reconstructions and the ε₂ of the limiter.
+@inline function far_from_bounds(i, j, k, (a, b, d), scheme, c, cᵢ)
+    (; minimum_value, maximum_value, maximum_cfl) = scheme.bounds
+    @inbounds r = max(abs(c[i - 2a, j - 2b, k - 2d] - cᵢ), abs(c[i - a, j - b, k - d] - cᵢ),
+                      abs(c[i + a, j + b, k + d] - cᵢ), abs(c[i + 2a, j + 2b, k + 2d] - cᵢ))
+    margin = 8 * max(1, 2 * maximum_cfl / (1 - 2 * maximum_cfl)) * r / 5 + 32 * eps(cᵢ) + 2 * convert(typeof(cᵢ), _ε₂)
+    return (cᵢ - minimum_value > margin) & (maximum_value - cᵢ > margin)
+end
+
+# Next to the end of a bounded direction the stencils are extrapolated, and the reconstructions are always formed
+@inline whole_stencils(i, N, periodic) = periodic | ((4 ≤ i) & (i ≤ N - 3))
+
+@kernel function _compute_limiter_where_needed!(θ, grid, scheme, c, periodic, offsets)
     i, j, k = @index(Global, NTuple)
     cᵢ = @inbounds c[i, j, k]
-    if (cᵢ == scheme.bounds.minimum_value) | (cᵢ == scheme.bounds.maximum_value)
+    cᵐⁱⁿ, cᵐᵃˣ, ω̂₁ = scheme.bounds.minimum_value, scheme.bounds.maximum_value, scheme.bounds.maximum_cfl
+
+    if (cᵢ == cᵐⁱⁿ) | (cᵢ == cᵐᵃˣ) # θ = |(bound - cᵢ) / (...)| = 0 whatever the reconstructions are
         @inbounds θ[i, j, k] = 0
     else
-        @inbounds θ[i, j, k] = bounds_preserving_limiter(i, j, k, grid, scheme, c, U, Δt)
+        m, M = cᵢ, cᵢ
+        if !(whole_stencils(i, grid.Nx, periodic[1]) && far_from_bounds(i, j, k, (offsets[1], 0, 0), scheme, c, cᵢ))
+            m, M = reconstruction_extrema_x(i, j, k, grid, scheme, c, m, M, ω̂₁)
+        end
+        if !(whole_stencils(j, grid.Ny, periodic[2]) && far_from_bounds(i, j, k, (0, offsets[2], 0), scheme, c, cᵢ))
+            m, M = reconstruction_extrema_y(i, j, k, grid, scheme, c, m, M, ω̂₁)
+        end
+        if !(whole_stencils(k, grid.Nz, periodic[3]) && far_from_bounds(i, j, k, (0, 0, offsets[3]), scheme, c, cᵢ))
+            m, M = reconstruction_extrema_z(i, j, k, grid, scheme, c, m, M, ω̂₁)
+        end
+        ε₂ = convert(typeof(cᵢ), _ε₂)
+        θᵐᵃˣ = abs((cᵐᵃˣ - cᵢ) / (M - cᵢ + ε₂))
+        θᵐⁱⁿ = abs((cᵐⁱⁿ - cᵢ) / (m - cᵢ - ε₂))
+        @inbounds θ[i, j, k] = min(θᵐᵃˣ, θᵐⁱⁿ, 1)
     end
 end
 
-limiter_kernel(arch) = _compute_limiter_off_bounds!
-limiter_kernel(::ReactantState) = _compute_bounds_preserving_limiter! # a traced kernel takes no data-dependent branch
-
-# As Oceananigans' method for a grid, with the kernel above
-function OceananigansAdvection.update_bounds_preserving_limiter!(scheme::FixedWeightWENO, model::AtmosphereModel, c)
+# As Oceananigans' method for a grid, which immersed boundaries and a traced kernel, which takes no data-dependent
+# branch, keep. A Flat direction counts as periodic with no offset: its test passes, and it has no reconstruction.
+function OceananigansAdvection.update_bounds_preserving_limiter!(scheme::WENO{3, <:Any, <:Any, <:Any, <:BoundsPreservation{<:Any, Nothing}},
+                                                                 model::AtmosphereModel, c)
     isnothing(c) && return nothing
     grid = model.grid
     arch = architecture(grid)
+    grid isa AbstractUnderlyingGrid && !(child_architecture(arch) isa ReactantState) ||
+        return update_bounds_preserving_limiter!(scheme, grid, c, nothing, nothing)
+
     θ = scheme.bounds.reconstruction_limiter
-    launch!(arch, grid, horizontally_extended_interior_kernel_parameters(grid), limiter_kernel(child_architecture(arch)),
-            θ, grid, scheme, c, nothing, nothing)
+    periodic = map(T -> T <: Union{Periodic, Flat}, topology(grid))
+    offsets = map(T -> Int(T !== Flat), topology(grid))
+    launch!(arch, grid, horizontally_extended_interior_kernel_parameters(grid), _compute_limiter_where_needed!,
+            θ, grid, scheme, c, periodic, offsets)
     fill_bottom_and_top_halo!(θ.data, θ.boundary_conditions, θ.indices, (Center(), Center(), Center()), grid)
     return nothing
 end
