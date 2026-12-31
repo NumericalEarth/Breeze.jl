@@ -1374,9 +1374,9 @@ end
                                 rain_number_tendency * sink_timescale)
 
     cloud_homogeneous_freezing_mass, cloud_homogeneous_freezing_number = homogeneous_freezing_rate(
-        p3, cloud_remaining, cloud_number_remaining, T)
+        p3, cloud_remaining, freezing_cloud_number(p3, cloud_number_remaining, cloud_remaining, cloud.μᶜˡ), T)
     rain_homogeneous_freezing_mass, rain_homogeneous_freezing_number = homogeneous_freezing_rate(
-        p3, rain_remaining, max(0, rain_number_remaining), T)
+        p3, rain_remaining, freezing_rain_number(p3, max(0, rain_number_remaining), rain_remaining), T)
 
     # `homogeneous_freezing_timescale` and `sink_limiting_timescale` are
     # independently configurable. Cap both mass and number consistently so one

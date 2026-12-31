@@ -392,3 +392,18 @@ end
         rime_splintering_rates(p3, cloud_riming, rain_riming, T, D_ice, Fˡ, surface_T, qᶠ)
     return qᶜˡ_splintering_rate + qʳ_splintering_rate, n_splintering_rate
 end
+
+# The numbers of cloud droplets and rain drops (per unit mass) that homogeneous freezing can take: of
+# the number `n` that the other processes leave, no more than the smallest drops the scheme admits
+# (the upper bound of the slope of the size distribution) that carry the mass `q` they leave. That
+# mass is a difference, zero or one unit of round-off where the other sinks take the whole reservoir;
+# without the bound the round-off would switch the freezing of the whole number on and off. Number
+# above the bound stays with the liquid, where `p3_number_relaxations` removes it.
+@inline function freezing_cloud_number(p3, n, q, μᶜˡ)
+    parameters = p3.process_rates
+    _, maximum_slope = cloud_slope_bounds(μᶜˡ, parameters)
+    return min(n, cloud_number_from_slope(q, maximum_slope, μᶜˡ, parameters.liquid_water_density))
+end
+
+@inline freezing_rain_number(p3, n, q) =
+    min(n, rain_number_from_slope(q, p3.process_rates.maximum_rain_slope, p3.process_rates))
