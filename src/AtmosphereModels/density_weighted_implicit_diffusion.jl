@@ -395,7 +395,7 @@ launch_implicit_sedimentation_step!(::CellwiseSedimentation, arch, grid, args...
     launch!(arch, grid, :xyz, _implicit_sedimentation_step!, args...)
 
 launch_implicit_sedimentation_step!(layout::ColumnwiseSedimentation, arch, grid, args...) =
-    launch!(arch, grid, :xy, _implicit_sedimentation_column_step!, layout, args...)
+    launch_columns!(arch, grid, _implicit_sedimentation_column_step!, layout, args...)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -427,7 +427,19 @@ launch_sedimentation_tendency!(::CellwiseSedimentation, arch, grid, args...) =
     launch!(arch, grid, :xyz, _add_sedimentation_tendency!, args...)
 
 launch_sedimentation_tendency!(layout::ColumnwiseSedimentation, arch, grid, args...) =
-    launch!(arch, grid, :xy, _add_sedimentation_column_tendency!, layout, args...)
+    launch_columns!(arch, grid, _add_sedimentation_column_tendency!, layout, args...)
+
+launch_columns!(arch, grid, kernel!, args...) = launch!(arch, grid, :xy, kernel!, args...)
+
+# A thread of the column kernels holds some 200 registers, so a streaming multiprocessor fits one
+# block of the 256 threads that `launch!` would give it and leaves a third of its registers
+# idle. Blocks of 128 threads, one warp of 32 neighbors in x per row, fit more threads on it.
+function launch_columns!(arch::GPU, grid, kernel!, args...)
+    Nx, Ny, _ = size(grid)
+    loop! = kernel!(device(arch), (min(Nx, 32), min(Ny, 4)), (Nx, Ny))
+    loop!(args...)
+    return nothing
+end
 
 @kernel function _add_sedimentation_column_tendency!(layout, G, grid, condensates, wᵗ, formulation, dynamics, constants,
                                                      microphysics, microphysical_fields, specific_prognostic_moisture,
