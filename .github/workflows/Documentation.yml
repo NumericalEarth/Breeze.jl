@@ -94,11 +94,13 @@ jobs:
           # complains about dubious ownership when using the Docker image.
           git config --global --add safe.directory ${PWD}
       - name: Start earlyoom
-        # A plain background process rather than a `background: true` step: cancelling that step
-        # occasionally races in the runner ("timed out after 0 minutes") and fails the job.
+        # The runner occasionally marks cancelling this background step as a
+        # failure (actions/runner#4971); that must not fail the job.
+        continue-on-error: true
+        id: earlyoom
         run: |
-          nohup earlyoom -m 2 -s 100 -r 60 --prefer 'julia' > "${RUNNER_TEMP}/earlyoom.log" 2>&1 &
-          echo $! > "${RUNNER_TEMP}/earlyoom.pid"
+          earlyoom -m 2 -s 100 -r 60 --prefer 'julia'
+        background: true
       - name: Build documentation
         shell: bash
         timeout-minutes: 150
@@ -111,12 +113,7 @@ jobs:
           # functions of models on multi-region grids
           JULIA_LLVM_ARGS: "-combiner-store-merging=false -post-RA-scheduler=false"
       - name: Stop earlyoom
-        if: ${{ always() }}
-        shell: bash
-        run: |
-          [ -f "${RUNNER_TEMP}/earlyoom.pid" ] || exit 0
-          kill "$(cat "${RUNNER_TEMP}/earlyoom.pid")" 2>/dev/null || true
-          cat "${RUNNER_TEMP}/earlyoom.log"
+        cancel: earlyoom
       - name: "Upload Manifest"
         if: always()
         timeout-minutes: 2

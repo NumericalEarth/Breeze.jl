@@ -253,12 +253,14 @@ jobs:
           mkdir -vp "${TMPDIR}"
           echo "TMPDIR=${TMPDIR}" | tee -a "${GITHUB_ENV}"
       - name: Start earlyoom
+        # The runner occasionally marks cancelling this background step as a
+        # failure (actions/runner#4971); that must not fail the job.
+        continue-on-error: true
         if:  ${{ runner.os == 'Linux' }}
-        # A plain background process rather than a `background: true` step: cancelling that step
-        # occasionally races in the runner ("timed out after 0 minutes") and fails the job.
+        id: earlyoom
         run: |
-          nohup earlyoom -m 2 -s 100 -r 60 --prefer 'julia' > "${RUNNER_TEMP}/earlyoom.log" 2>&1 &
-          echo $! > "${RUNNER_TEMP}/earlyoom.pid"
+          earlyoom -m 2 -s 100 -r 60 --prefer 'julia'
+        background: true
       - name: Run tests
         uses: julia-actions/julia-runtest@e89ac6c957d7c4d7e0cb3162f12d8290a008f9d1 # v1.13.0
         with:
@@ -268,12 +270,7 @@ jobs:
         env:
           XLA_FLAGS: '--xla_disable_hlo_passes=multi_output_fusion'
       - name: Stop earlyoom
-        if: ${{ always() && runner.os == 'Linux' }}
-        shell: bash
-        run: |
-          [ -f "${RUNNER_TEMP}/earlyoom.pid" ] || exit 0
-          kill "$(cat "${RUNNER_TEMP}/earlyoom.pid")" 2>/dev/null || true
-          cat "${RUNNER_TEMP}/earlyoom.log"
+        cancel: earlyoom
       - name: "Upload Manifest"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
