@@ -412,6 +412,8 @@ closure_stability_functions(closure::TKEBasedTurbulenceClosure) = closure.stabil
 closure_stability_functions(closure::TKEClosureArray) = first(closure).stability_functions
 closure_mixing_length(closure::TKEBasedTurbulenceClosure) = closure.mixing_length
 closure_mixing_length(closure::TKEClosureArray) = first(closure).mixing_length
+closure_shear(closure::TKEBasedTurbulenceClosure) = closure.shear
+closure_shear(closure::TKEClosureArray) = first(closure).shear
 
 # The static stability a mixing length reads. The buoyancy length ℂˡᵇ √e / N of the lengths that have one is that
 # of the static stability of the mixing length, N²ℓ; the others read the static stability N² itself.

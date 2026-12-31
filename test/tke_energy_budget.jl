@@ -159,6 +159,29 @@ end
     @test budget_column(cl.N²ᵇ)[2:end-1] == solved_state
 end
 
+# A time scale of the moments for stability functions without a return-to-isotropy time scale
+struct EddyTurnoverTimeScale end
+Breeze.TurbulenceClosures.convert_eltype(::Type{FT}, time_scale::EddyTurnoverTimeScale) where FT = time_scale
+Breeze.TurbulenceClosures.moment_time_scaleᶜᶜᶠ(i, j, k, grid, ::EddyTurnoverTimeScale, closure, velocities, closure_fields, e, ℓ, u) = ℓ / u
+Breeze.TurbulenceClosures.third_moment_time_scale(::EddyTurnoverTimeScale, τ, ℓ, u, N²) = τ
+
+@testset "The shear production of the stored shear follows the velocities" begin
+    # The default stability functions store the squared shear, those of SHOC do not
+    stability_functions = TKEBasedTurbulenceClosure().stability_functions
+    subgrid_distribution = Breeze.TurbulenceClosures.DoubleGaussian(; time_scale = EddyTurnoverTimeScale())
+    model = moist_tke_column(path = :shoc, closure_keywords = (; stability_functions, subgrid_distribution))
+    (; S², Kᵘ, subgrid_cloud) = model.closure_fields
+    @test Breeze.TurbulenceClosures.resolved_shear(S², model.closure.shear, model.velocities) === S²
+    for a in (1, 3)
+        set!(model; u = z -> a * 1e-3 * z)
+        production = [Kᵘ[1, 1, k] * (a * 1e-3)^2 for k in 2:size(model.grid, 3)]
+        # A cell of a uniform grid takes half of the production of each face, by the density of the face
+        ρ = budget_column(model.dynamics.reference_state.density)
+        faces = [(ρ[k] + ρ[k-1]) / 2 * production[k-1] for k in 2:length(ρ)]
+        @test budget_column(subgrid_cloud.cloud.P)[2:end-1] ≈ (faces[1:end-1] .+ faces[2:end]) ./ 2ρ[2:end-1] rtol = 1e-10
+    end
+end
+
 # `ρ` is the density of the stage's solves and conversions: the reference density of anelastic dynamics, the total
 # density at the start of the stage of compressible dynamics
 function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),

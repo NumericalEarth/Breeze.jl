@@ -152,7 +152,7 @@ end
     return wˡᵒʷ, wᵘᵖ, ρΔz
 end
 
-@inline function interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
+@inline function interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, shear)
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
     kˡᵒʷ = max(k, 2)
@@ -161,11 +161,20 @@ end
     Bᵘᵖ = ifelse(k < Nz, applied_buoyancy_conversionᶜᶜᶠ(i, j, kᵘᵖ, grid, s, cl, Kᶜ), zero(FT))
     Lˡᵒʷ = ifelse(k > 1, latent_conversionᶜᶜᶠ(i, j, kˡᵒʷ, grid, cl, Kᶜ), zero(FT))
     Lᵘᵖ = ifelse(k < Nz, latent_conversionᶜᶜᶠ(i, j, kᵘᵖ, grid, cl, Kᶜ), zero(FT))
-    Pˡᵒʷ = ifelse(k > 1, shear_productionᶜᶜᶠ(i, j, kˡᵒʷ, grid, Kᵘ, u, v), zero(FT))
-    Pᵘᵖ = ifelse(k < Nz, shear_productionᶜᶜᶠ(i, j, kᵘᵖ, grid, Kᵘ, u, v), zero(FT))
+    Pˡᵒʷ = ifelse(k > 1, shear_productionᶜᶜᶠ(i, j, kˡᵒʷ, grid, Kᵘ, shear), zero(FT))
+    Pᵘᵖ = ifelse(k < Nz, shear_productionᶜᶜᶠ(i, j, kᵘᵖ, grid, Kᵘ, shear), zero(FT))
     wˡᵒʷ, wᵘᵖ, ρΔz = half_cell_weights(i, j, k, grid, s.ρ)
     return (wˡᵒʷ * Bˡᵒʷ + wᵘᵖ * Bᵘᵖ) / ρΔz, (wˡᵒʷ * Pˡᵒʷ + wᵘᵖ * Pᵘᵖ) / ρΔz, (wˡᵒʷ * Lˡᵒʷ + wᵘᵖ * Lᵘᵖ) / ρΔz
 end
+
+# The shear production is that of the resolved wind: from the S² of the evaluation where that is stored and is the shear of the
+# resolved wind alone, else from the velocities
+resolved_shear(S², shear, velocities) = velocities
+resolved_shear(S²::AbstractArray, ::GridMeanShear, velocities) = S²
+
+@inline shear_productionᶜᶜᶠ(i, j, k, grid, Kᵘ, S²::AbstractArray) = @inbounds Kᵘ[i, j, k] * S²[i, j, k]
+@inline shear_productionᶜᶜᶠ(i, j, k, grid, Kᵘ, velocities::NamedTuple) =
+    shear_productionᶜᶜᶠ(i, j, k, grid, Kᵘ, velocities.u, velocities.v)
 
 @inline latent_conversionᶜᶜᶠ(i, j, k, grid, cl, Kᶜ) = @inbounds Kᶜ[i, j, k] * cl.ΔN²ᴸ[i, j, k]
 
@@ -196,10 +205,10 @@ end
     end
 end
 
-@kernel function _compute_applied_flux_conversions!(cl, grid, closure, s, Kᶜ, Kᵘ, u, v, e)
+@kernel function _compute_applied_flux_conversions!(cl, grid, closure, s, Kᶜ, Kᵘ, shear, e)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
-    B, P, Bᴸ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
+    B, P, Bᴸ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, shear)
     Bˢ = ifelse(k == 1, @inbounds(cl.Bˢ[i, j, 1]), zero(B))
     Pˢ = ifelse(k == 1, @inbounds(cl.Pˢ[i, j, 1]), zero(P))
     B = B + Bˢ + Bᴸ
@@ -263,7 +272,7 @@ function compute_applied_flux_conversions!(fields::SubgridCloudFields{<:AppliedF
     launch!(arch, grid, column_kernel_parameters(parameters), _compute_surface_conversions!, cl, grid, s, u, v,
             applied_flux_bottom_bcs(model), boundary_condition_args(model))
     launch!(arch, grid, parameters, _compute_applied_flux_conversions!, cl, grid, closure, s, closure_fields.Kᶜ,
-            closure_fields.Kᵘ, u, v, tracers[TKE_NAME])
+            closure_fields.Kᵘ, resolved_shear(closure_fields.S², closure_shear(closure), (; u, v)), tracers[TKE_NAME])
     return nothing
 end
 
@@ -593,7 +602,7 @@ end
     i, j, k = @index(Global, NTuple)
     u = XFaceVelocity(ρu, s.ρᵈ, grid)
     v = YFaceVelocity(ρv, s.ρᵈ, grid)
-    Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, u, v)
+    Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, (; u, v))
     Wᵗ = distributed_water_transport_work(latent_stratification(getclosure(i, j, closure).static_stability), cl, i, j, k)
     @inbounds begin
         ρᵢ = s.ρ[i, j, k]
