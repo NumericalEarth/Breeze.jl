@@ -1227,15 +1227,29 @@ function assemble_post_loop_stage_forcing!(::PostLoopScalarTendencies, ts, model
     deferred_names = deferred_advection_names(ts, model)
     # The others are assembled already (`complete_post_loop_scalar_tendencies!`).
     names = select_names(name -> name ∉ deferred_names, scalar_prognostic_names(model))
-    foreach_name(names) do name
-        assemble_stage_forcing!(ts, model, Δt, name, post_loop_tendency_split(ts.storage, ts, unval(name)))
-    end
+    assemble_scalar_forcings!(ts.storage, ts, model, Δt, names)
     start_scalar_mass_flux_sums!(ts.transport_mass_fluxes, ts, model)
     return nothing
 end
 
-@inline post_loop_tendency_split(::AccumulatorStorage, ts, name) = PartitionedTendencySplit(fast_tendency_scratch(ts, name))
-@inline post_loop_tendency_split(::TwoRegisterStorage, ts, name) = SlowTendencySplit() # the build has added the whole tendency to `Gⁿ`
+function assemble_scalar_forcings!(::AccumulatorStorage, ts, model, Δt, names)
+    foreach_name(names) do name
+        split = PartitionedTendencySplit(fast_tendency_scratch(ts, unval(name)))
+        assemble_stage_forcing!(ts, model, Δt, name, split)
+    end
+    return nothing
+end
+
+# With two registers the build has added the whole tendency to `Gⁿ`, and the scalars' update is all that reads
+# their forcing after the loop: it adds the increment's part itself, in one pass over the fields instead of two.
+assemble_scalar_forcings!(::TwoRegisterStorage, ts, model, Δt, names) = nothing
+
+scalar_stage_forcing(ts::MultirateInfinitesimalStep, model, name) =
+    scalar_stage_forcing(ts.scalar_tendencies, ts.storage, ts, model, name)
+
+scalar_stage_forcing(scalar_tendencies, storage, ts, model, name) = ts.Gⁿ[name]
+scalar_stage_forcing(::PostLoopScalarTendencies, ::TwoRegisterStorage, ts, model, name) =
+    with_increment_forcing(ts.Gⁿ[name], ts, model, name)
 
 # The post-loop scalars whose advective tendency has no field of its own (see
 # `fast_tendency_storage`): the build left it out, and it is built and assembled one scalar at a
@@ -1362,12 +1376,15 @@ Base.@propagate_inbounds Base.getindex(G::PredictedStageForcing, i::Int, j::Int,
 end
 
 # With a diagonal `β` the stage applies its own tendency whole (βᵢᵢ = dᵢ), so the prediction is
-# Sᵢ₋₁ plus the increment's part of the stage forcing, read where the stage's assembly will read it
+# Sᵢ₋₁ plus the increment's part of the stage forcing, read where the scalars' update will read it
 # after the loop (`increment_forcing`): nothing changes the scalars in between.
 # A stage that no increment forces (every stage of Wicker–Skamarock RK3) takes Sᵢ₋₁ as it is.
-@inline function predicted_stage_forcing(::TwoRegisterStorage, ts, model, name)
+@inline predicted_stage_forcing(::TwoRegisterStorage, ts, model, name) =
+    with_increment_forcing(previous_scalar_tendency(ts, name), ts, model, name)
+
+# The tendency `S` plus the increment's part of the current stage's forcing, summed where it is read
+@inline function with_increment_forcing(S, ts, model, name)
     FT = eltype(model.grid)
-    S = previous_scalar_tendency(ts, name)
     Δt = kernel_time_step(architecture(model.grid), model.grid, ts.stage[].outer_Δt)
     terms, weights = increment_forcing(stage_increment_source(model, name), ts, model, Δt, name)
     all(is_known_zero, weights) && return S
