@@ -1526,24 +1526,22 @@ core) turns it into the change of the continuity-density-weighted prognostic.
 # the total density that weighted the mass fluxes: the one the solve was weighted with for the latter.
 @inline sedimentation_content_tendency(i, j, k, grid, ::Tuple{}, args...) = zero(grid)
 
-@inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, formulation, dynamics,
-                                                constants, microphysics, microphysical_fields, specific_prognostic_moisture,
-                                                temperature)
+@inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, content_args...)
+    F⁻ = map(condensate -> mass_fluxes(i, j, k,     grid, condensate, wᵗ, ρ), condensates)
+    F⁺ = map(condensate -> mass_fluxes(i, j, k + 1, grid, condensate, wᵗ, ρ), condensates)
+    return content_tendency(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, ρ, content_args...)
+end
+
+# The tendency from the condensates' mass fluxes through the two faces of the cell
+@inline function content_tendency(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, ρ, formulation, dynamics, content_args...)
     # Content of the cells below, at, and above k; each face draws on the two cells flanking it.
     # At k = 1 and k = Nz the cell's own content replaces the halo (impenetrable bottom; fall speeds
     # vanish at the top). `ifelse` instead of a clamped index keeps Reactant from emitting a gather.
-    args = (grid, formulation, dynamics, constants, microphysics, microphysical_fields,
-            specific_prognostic_moisture, temperature)
+    args = (grid, formulation, dynamics, content_args...)
     c⁰ = condensate_content(i, j, k, args...)
     c⁻ = ifelse(k == 1, c⁰, condensate_content(i, j, k - 1, args...))
     c⁺ = ifelse(k == grid.Nz, c⁰, condensate_content(i, j, k + 1, args...))
-    F⁻ = map(condensate -> mass_fluxes(i, j, k,     grid, condensate, wᵗ, ρ), condensates)
-    F⁺ = map(condensate -> mass_fluxes(i, j, k + 1, grid, condensate, wᵗ, ρ), condensates)
-    return content_tendency(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, ρ, continuity_density(dynamics), c⁻, c⁰, c⁺)
-end
-
-# The tendency from the condensates' mass fluxes through the two faces of the cell and the contents of three cells
-@inline function content_tendency(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, ρ, ρᵈ, c⁻, c⁰, c⁺)
+    ρᵈ = continuity_density(dynamics)
     Φ⁻, Φ⁺ = condensate_content_fluxes(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, c⁻, c⁰, c⁺)
     ρᶠ⁻ = densityᶜᶜᶠ(i, j, k,     grid, ρ)
     ρᶠ⁺ = densityᶜᶜᶠ(i, j, k + 1, grid, ρ)

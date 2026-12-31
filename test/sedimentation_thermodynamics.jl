@@ -126,9 +126,9 @@ end
     end
 end
 
-# The kernel over columns skips the cells through whose faces nothing falls, and carries contents and fluxes
-# from cell to cell. Rain in part of the domain, with an updraft that outruns its fall in places, takes every branch.
-@testset "Sedimentation over columns and cells agrees [$FT, $formulation]" for FT in test_float_types(),
+# One kernel skips the cells through whose faces nothing falls.
+# Rain in part of the domain, with an updraft that outruns its fall in places, takes every branch.
+@testset "Sedimentation of falling cells and of all cells agrees [$FT, $formulation]" for FT in test_float_types(),
                                                                                formulation in (:LiquidIcePotentialTemperature, :StaticEnergy)
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch, FT; size=(8, 10), halo=(5, 5), x=(0, 800), z=(0, 200), topology=(Periodic, Flat, Bounded))
@@ -148,12 +148,12 @@ end
                     AM.specific_prognostic_moisture(model), model.temperature)
 
     for mass_fluxes in (AM.explicit_condensate_mass_fluxes, AM.implicit_condensate_mass_fluxes)
-        columns, cells = CenterField(grid), CenterField(grid)
+        falling, cells = CenterField(grid), CenterField(grid)
         args = (grid, Δt, values(model.sedimentation), AM.transport_velocities(model).w, mass_fluxes,
                 AM.total_density(model.dynamics), content_args)
-        launch!(default_arch, grid, :xy, AM._sediment_columns!, columns, args...)
+        launch!(default_arch, grid, :xyz, AM._sediment_falling_cells!, falling, args...)
         launch!(default_arch, grid, :xyz, AM._sediment_cells!, cells, args...)
-        a, b = Array(interior(columns)), Array(interior(cells))
+        a, b = Array(interior(falling)), Array(interior(cells))
         @test any(b .!= 0) && any(b .== 0)
         @test maximum(abs, a .- b) ≤ 1000 * eps(FT) * maximum(abs, b)
     end
