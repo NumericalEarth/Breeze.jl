@@ -174,15 +174,23 @@ end
 
 # The rows `geometric_edge_flux` gathers at face k are k - 1 and k, with the bottom row besides at
 # k = 3 and the top row at k = Nz - 1. The other cached weights are zero and are not loaded.
+# Unrolled so that every tuple index is a constant: the rows are summed in the same order, and an
+# absent row adds an exact zero.
+@inline function cached_edge_term(i, j, k, grid, u, fields, side, ::Val{offset}) where offset
+    r = k + offset
+    @inbounds term = fields[5 * (side - 1) + offset + 3][i, j, k] * u[i, j, r]
+    return ifelse((1 <= r) & (r <= grid.Nz), term, zero(term))
+end
+
 @inline function cached_edge_flux(i, j, k, grid, u, fields, side)
     value = zero(grid)
-    first_offset = ifelse(k == 3, -2, -1)
-    last_offset = ifelse(k == grid.Nz - 1, 1, 0)
-    for offset in first_offset:last_offset
-        r = k + offset
-        if 1 <= r <= grid.Nz
-            @inbounds value += fields[5 * (side - 1) + offset + 3][i, j, k] * u[i, j, r]
-        end
+    if k == 3
+        value += cached_edge_term(i, j, k, grid, u, fields, side, Val(-2))
+    end
+    value += cached_edge_term(i, j, k, grid, u, fields, side, Val(-1))
+    value += cached_edge_term(i, j, k, grid, u, fields, side, Val(0))
+    if k == grid.Nz - 1
+        value += cached_edge_term(i, j, k, grid, u, fields, side, Val(1))
     end
     return value
 end
