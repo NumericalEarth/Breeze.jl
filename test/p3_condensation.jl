@@ -14,7 +14,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, PrescribedStatistics,
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties, GridMeanCondensation,
                                                        SubgridCondensation, P3MicrophysicalState, CloudDroplets,
                                                        compute_p3_process_rates, p3_state_tendencies,
-                                                       p3_phase_relaxation_rates, diagnose_cloud_dsd,
+                                                       p3_phase_relaxation_rates, diagnose_cloud_size_distribution,
                                                        subgrid_vapor_excess_correlation, air_transport_properties
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, saturation_specific_humidity, PlanarLiquidSurface, density
@@ -215,7 +215,7 @@ end
     @test 1 < 1 / ω.ωᶜ < 30
 
     # The formula
-    dsd = diagnose_cloud_dsd(p3, qᶜˡ, N / ρ, ρ)
+    dsd = diagnose_cloud_size_distribution(p3, qᶜˡ, N / ρ, ρ)
     r̄ = (dsd.μᶜˡ + 1) / (2 * dsd.λᶜˡ)
     T = temperature(𝒰, constants)
     Dᵛ = air_transport_properties(T, Breeze.Thermodynamics.air_pressure(𝒰, constants), constants).Dᵛ

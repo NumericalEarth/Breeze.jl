@@ -14,10 +14,10 @@ using LazyArtifacts: LazyArtifacts
 The Predicted Particle Properties (P3) microphysics scheme. See the constructor
 [`PredictedParticlePropertiesMicrophysics()`](@ref) for usage and documentation.
 """
-struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NMC, AERO, WRS, SG, CR}
+struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NMC, AERO, WRS, SG, CR, ARI}
     # Top-level thresholds
-    minimum_mass_mixing_ratio :: FT
-    minimum_number_mixing_ratio :: FT
+    minimum_mass_fraction :: FT
+    minimum_number_per_unit_mass :: FT
     # Property containers
     ice :: ICE
     rain :: RAIN
@@ -36,25 +36,53 @@ struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NM
     condensation :: SG
     # Phase relaxation rate of cloud liquid: `DiffusionalGrowthRelaxation()` or `CondensationTimescaleRelaxation()`
     cloud_relaxation :: CR
+    # Floating-point mode of the P3 tendency kernel: `IEEEArithmetic()` or `FastArithmetic()`
+    arithmetic :: ARI
 end
 
-# With grid-mean condensation
-PredictedParticlePropertiesMicrophysics(minimum_mass_mixing_ratio, minimum_number_mixing_ratio, ice, rain, cloud,
+#####
+##### Kernel arithmetic
+#####
+##### The P3 tendency kernel inlines rate functions from a dozen files, so a fast-math mode
+##### cannot be selected with `@fastmath` in source: the macro is lexical and would not
+##### reach the callees. Instead the mode chooses the device the kernel is compiled for
+##### (see `p3_kernel_architecture` in `p3_driver.jl`).
+#####
+
+"""
+$(TYPEDEF)
+
+Compile the P3 tendency kernel with IEEE-compliant Float32 arithmetic (the default).
+"""
+struct IEEEArithmetic end
+
+"""
+$(TYPEDEF)
+
+Compile the P3 tendency kernel in the device's fast-math mode. On CUDA GPUs this uses
+approximate division, `pow`, `exp` and `log`, and flushes Float32 subnormals to zero.
+Other architectures are unaffected. Selected with `fastmath = true` in
+[`PredictedParticlePropertiesMicrophysics`](@ref).
+"""
+struct FastArithmetic end
+
+# With the droplets' diffusional-growth relaxation and IEEE arithmetic
+PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
+                                        process_rates, precipitation_boundary_condition,
+                                        negative_moisture_correction, aerosol, warm_rain_scheme, condensation) =
+    PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
+                                            process_rates, precipitation_boundary_condition,
+                                            negative_moisture_correction, aerosol, warm_rain_scheme,
+                                            condensation, DiffusionalGrowthRelaxation(), IEEEArithmetic())
+
+# And with grid-mean condensation
+PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                         process_rates, precipitation_boundary_condition,
                                         negative_moisture_correction, aerosol, warm_rain_scheme) =
-    PredictedParticlePropertiesMicrophysics(minimum_mass_mixing_ratio, minimum_number_mixing_ratio, ice, rain, cloud,
+    PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                             process_rates, precipitation_boundary_condition,
                                             negative_moisture_correction, aerosol, warm_rain_scheme,
                                             GridMeanCondensation())
-
-# With the droplets' diffusional-growth relaxation
-PredictedParticlePropertiesMicrophysics(minimum_mass_mixing_ratio, minimum_number_mixing_ratio, ice, rain, cloud,
-                                        process_rates, precipitation_boundary_condition,
-                                        negative_moisture_correction, aerosol, warm_rain_scheme, condensation) =
-    PredictedParticlePropertiesMicrophysics(minimum_mass_mixing_ratio, minimum_number_mixing_ratio, ice, rain, cloud,
-                                            process_rates, precipitation_boundary_condition,
-                                            negative_moisture_correction, aerosol, warm_rain_scheme,
-                                            condensation, DiffusionalGrowthRelaxation())
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -109,9 +137,9 @@ Optional fields are allocated and advected only when enabled.
 - `thermodynamic_constants`: Source of shared phase and dry-air properties.
 - `lookup_tables`: Path to a directory containing P3 lookup table files
   (default to the artifact `P3_lookup_tables` in `Artifacts.toml`).
-- `minimum_mass_mixing_ratio`: Mass below which a species is treated as absent
+- `minimum_mass_fraction`: Mass below which a species is treated as absent
   [kg/kg] (default 10⁻¹⁴)
-- `minimum_number_mixing_ratio`: Number below which a population is treated as
+- `minimum_number_per_unit_mass`: Number below which a population is treated as
   absent [kg⁻¹] (default 10⁻¹⁶)
 - `cloud`: [`CloudDroplets`](@ref) holding the prescribed droplet number and the
   [`CloudShape`](@ref) every μᶜˡ diagnosis reads. `nothing` (default) uses
@@ -131,6 +159,8 @@ Optional fields are allocated and advected only when enabled.
   `nothing` (default) is an open surface: the diagnosed fall speed is retained at the
   bottom face, so all sedimenting species leave the domain. `ImpenetrableBoundaryCondition()`
   zeroes the fall speed there instead, so precipitation accumulates in the lowest cell.
+- `fastmath`: Compile the P3 tendency kernel in fast-math mode (`false` by default); see
+  "Fast-math tendency kernel" below.
 - `negative_moisture_correction`: Repair of negative densities, applied at the top of
   `update_state!`. Defaults to `nothing`: P3's process tendencies are sign-preserving over
   each time-stepper stage, so with non-negative transport no repair is needed, and a repair
@@ -175,6 +205,16 @@ The `cloud_relaxation` keyword selects ``ωˡ``:
 - `CondensationTimescaleRelaxation()`: the fixed rate ``ωˡ = 1 / τ``, with
   ``τ`` = `cloud.condensation_timescale`; see
   [`CondensationTimescaleRelaxation`](@ref Breeze.Microphysics.PredictedParticleProperties.CondensationTimescaleRelaxation).
+
+# Fast-math tendency kernel
+
+`fastmath = true` compiles the P3 process-rate kernel with the GPU's fast-math mode:
+approximate division, `pow`, `exp` and `log`, and Float32 subnormals flushed to zero. On an
+H100 this made the P3 tendency kernel about 2.5× faster in a DCMIP2016 supercell with P3.
+The results are not roundoff-equivalent to the default: tendencies differ by up to ~10⁻³ of
+their maxima in active cells, and the sink limiters, which compare a drained reservoir against
+`eps`, can respond differently where a rate exhausts a species. Only the P3 tendency kernel is
+affected; the other kernels, and CPU or non-CUDA architectures, keep IEEE arithmetic.
 
 # Configuring the empirical warm-phase parameters
 
@@ -237,8 +277,8 @@ See also the [P3 documentation](@ref p3_overview) for detailed physics.
 function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.defaults.FloatType;
                                                  lookup_tables = artifact"P3_lookup_tables",
                                                  thermodynamic_constants = ThermodynamicConstants(FT),
-                                                 minimum_mass_mixing_ratio = 1e-14,
-                                                 minimum_number_mixing_ratio = 1e-16,
+                                                 minimum_mass_fraction = 1e-14,
+                                                 minimum_number_per_unit_mass = 1e-16,
                                                  precipitation_boundary_condition = nothing,
                                                  negative_moisture_correction = nothing,
                                                  aerosol = nothing,
@@ -249,7 +289,8 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                                                  liquid_fraction = PrognosticLiquidFraction(),
                                                  warm_rain_scheme = KhairoutdinovKogan2000(),
                                                  condensation = GridMeanCondensation(),
-                                                 cloud_relaxation = DiffusionalGrowthRelaxation())
+                                                 cloud_relaxation = DiffusionalGrowthRelaxation(),
+                                                 fastmath = false)
     condensation = validate_p3_condensation(condensation)
     cloud_relaxation = validate_p3_cloud_relaxation(cloud_relaxation)
     if isnothing(process_rates)
@@ -258,11 +299,12 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
     end
     return read_lookup_tables(lookup_tables; FT,
                               thermodynamic_constants,
-                              minimum_mass_mixing_ratio, minimum_number_mixing_ratio,
+                              minimum_mass_fraction, minimum_number_per_unit_mass,
                               precipitation_boundary_condition,
                               negative_moisture_correction,
                               aerosol, cloud, rain, process_rates, warm_rain_scheme, condensation,
-                              cloud_relaxation)
+                              cloud_relaxation,
+                              arithmetic = fastmath ? FastArithmetic() : IEEEArithmetic())
 end
 
 # Shorthand alias
@@ -272,8 +314,9 @@ Base.summary(::PredictedParticlePropertiesMicrophysics) = "PredictedParticleProp
 
 function Base.show(io::IO, p3::PredictedParticlePropertiesMicrophysics)
     print(io, summary(p3), '\n')
+    p3.arithmetic isa FastArithmetic && print(io, "├── arithmetic: fast-math tendency kernel\n")
     print(io, "├── ρʷ: ", p3.process_rates.liquid_water_density, " kg/m³\n")
-    print(io, "├── qmin: ", p3.minimum_mass_mixing_ratio, " kg/kg\n")
+    print(io, "├── qmin: ", p3.minimum_mass_fraction, " kg/kg\n")
     print(io, "├── ice: ", summary(p3.ice), "\n")
     print(io, "├── rain: ", summary(p3.rain), "\n")
     print(io, "├── cloud: ", summary(p3.cloud), "\n")

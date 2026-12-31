@@ -10,14 +10,15 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: stage_time_step, moisture_prognostic_name
+using Breeze.AtmosphereModels: StageStart, stage_start_value, stage_time_step, moisture_prognostic_name
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticlePropertiesMicrophysics
 using Breeze.CompressibleEquations: freeze_linearization_state!, compute_pressure_remainder!,
                                     StageEntryForceRemainder, linearized_pressure_remainder,
                                     pressure_change, moisture_content_arguments,
                                     horizontal_substep_form, ForwardBackwardSubsteps, SymmetricSubsteps
 using Breeze.TimeSteppers: MultirateInfinitesimalStepTableau, multirate_infinitesimal_step_tableau, number_of_stages,
-                           store_step_start_state!, stage_storage, structured_stage_storage,
+                           store_step_start_state!, forward_euler_time_step, set_multirate_stage!,
+                           stage_storage, structured_stage_storage,
                            TwoRegisterStorage, AccumulatorStorage
 using Oceananigans
 using Oceananigans: prognostic_fields
@@ -405,7 +406,33 @@ end
     Δt = 2
     time_step!(model, Δt)
     C = model.timestepper.tableau.strong_stability_coefficient
-    @test stage_time_step(model.timestepper, model.clock) ≈ (C > 0 ? Δt / C : Δt)
+    @test forward_euler_time_step(model.timestepper.tableau, Δt) ≈ (C > 0 ? Δt / C : Δt)
+end
+
+@testset "MIS microphysics follows the slow stage [$coefficients]" for coefficients in all_mis_coefficient_sets
+    model = mis_bubble_model(; coefficients, post_loop_scalar_tendencies = false)
+    ts = model.timestepper
+    (; α, β, γ, c) = ts.tableau
+    Δt = 10
+    fill!(model.moisture_density, 3)
+    for i in eachindex(c)
+        set_multirate_stage!(ts, i, Δt)
+        # When the first tendencies are built, Uⁿ can still hold the previous step.
+        fill!(ts.Uⁿ.ρqᵛ, i == 1 ? NaN : 2)
+        stage = StageStart(model, fields -> (; fields.ρqᵛ))
+        start = @allowscalar stage_start_value(1, 1, 1, stage, Val(:ρqᵛ))
+        if isdiag(β)
+            ψ = i == 1 ? 1 : α[i, i-1] + γ[i, i-1]
+            previous = i == 1 ? 0 : c[i-1]
+            @test start ≈ 2 + ψ
+            @test stage.Δt ≈ β[i, i] * Δt
+            @test stage.Δt - stage.elapsed ≈ (c[i] - previous) * Δt
+        else
+            @test start == 3
+            @test stage.Δt == forward_euler_time_step(ts.tableau, Δt)
+            @test iszero(stage.elapsed)
+        end
+    end
 end
 
 #####

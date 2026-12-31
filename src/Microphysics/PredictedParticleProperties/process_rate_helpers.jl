@@ -43,10 +43,31 @@ end
     return p3_ice_saturation_specific_humidity(T, ρᵗʰ, constants, freezing_temperature, qᵛ⁺ˡ)
 end
 
+# Selecting the phase before evaluating the saturation vapor pressure evaluates one
+# exponential instead of two; the arithmetic is that of
+# `adjustment_saturation_specific_humidity`, so the result is the same as selecting
+# between the two evaluated humidities.
 @inline function p3_adjustment_ice_saturation_specific_humidity(T, P, qᵗ, constants, freezing_temperature)
-    qᵛ⁺ˡ = adjustment_saturation_specific_humidity(T, P, qᵗ, constants, PlanarLiquidSurface())
-    qᵛ⁺ⁱ = adjustment_saturation_specific_humidity(T, P, qᵗ, constants, PlanarIceSurface())
-    return ifelse(T >= freezing_temperature, qᵛ⁺ˡ, qᵛ⁺ⁱ)
+    pᵛ⁺ = phase_saturation_vapor_pressure(T, constants, T >= freezing_temperature)
+    Rᵈ = dry_air_gas_constant(constants)
+    Rᵛ = vapor_gas_constant(constants)
+    ϵᵈᵛ = Rᵈ / Rᵛ
+    return ϵᵈᵛ * (1 - qᵗ) * pᵛ⁺ / (P - pᵛ⁺)
+end
+
+# Saturation vapor pressure over liquid (`liquid = true`) or ice. Generic formulas
+# evaluate both and select; Tetens selects its coefficients and evaluates once.
+@inline phase_saturation_vapor_pressure(T, constants, liquid) =
+    ifelse(liquid, saturation_vapor_pressure(T, constants, PlanarLiquidSurface()),
+                   saturation_vapor_pressure(T, constants, PlanarIceSurface()))
+
+@inline function phase_saturation_vapor_pressure(T, constants::TetensFormulaThermodynamicConstants, liquid)
+    tf = constants.saturation_vapor_pressure
+    pᵛ⁺ᵣ = tf.reference_saturation_vapor_pressure
+    a = ifelse(liquid, tf.liquid_coefficient, tf.ice_coefficient)
+    Tᵣ = tf.reference_temperature
+    δT = ifelse(liquid, tf.liquid_temperature_offset, tf.ice_temperature_offset)
+    return pᵛ⁺ᵣ * exp(a * (T - Tᵣ) / (T - δT))
 end
 
 # Include external cooling in the saturation budget. Scale number and mass rates together.
@@ -252,12 +273,12 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Cloud droplets per unit cloud mass, ``Nᶜˡ / (ρ qᶜˡ)`` [1/kg], which converts a cloud
-mass rate into its number rate. Zero below `minimum_mass_mixing_ratio`, where the
+mass rate into its number rate. Zero below `minimum_mass_fraction`, where the
 quotient would overflow to `Inf` and turn a zero companion rate into `NaN`.
 """
-@inline function cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, minimum_mass_mixing_ratio)
+@inline function cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, minimum_mass_fraction)
     FT = typeof(qᶜˡ)
-    absent = qᶜˡ < minimum_mass_mixing_ratio
+    absent = qᶜˡ < minimum_mass_fraction
     qᶜˡ_safe = ifelse(absent, one(FT), qᶜˡ)
     return ifelse(absent, zero(FT), Nᶜˡ / (ρ * qᶜˡ_safe))
 end
@@ -287,7 +308,7 @@ in mean droplet mass.
                                ccn_activation_number)
     autoconversion_number = cloud_number_loss_from_autoconversion(p3, autoconversion, qᶜˡ, Nᶜˡ, ρ)
     # The mass threshold keeps the quotient bounded by Nᶜˡ / (ρ qmin) and zero for absent cloud.
-    collection_number = accretion * cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_mixing_ratio)
+    collection_number = accretion * cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction)
     number_loss = autoconversion_number + collection_number + self_collection +
                   riming_number + freezing_number + warm_collection_number
     return activation_number - number_loss
@@ -314,10 +335,10 @@ above-freezing collection by ice.
                                                                   wet_growth_shedding_number)
     FT = typeof(autoconversion)
     parameters = p3.process_rates
-    number_from_autoconversion = autoconversion / rain_seed_drop_mass(p3)
+    number_from_autoconversion = autoconversion * inverse_rain_seed_drop_mass(p3)
     number_from_melting = melting_number
     cloud_warm_rain_number = ifelse(tracks_liquid_on_ice(parameters), zero(FT),
-                                    cloud_warm_collection / parameters.shed_drop_mass)
+                                    cloud_warm_collection * parameters.inverse_shed_drop_mass)
     number_gain = number_from_autoconversion + number_from_melting + breakup +
                   shedding_number + cloud_warm_rain_number + wet_growth_shedding_number
     number_loss = evaporation_number + self_collection + riming_number +
@@ -336,13 +357,38 @@ end
     return (reference_air_density / max(air_density, ρ_floor))^ℂᵈᵉⁿˢ₁
 end
 
+# The same correction with ρ₀^α materialized at construction: (ρ₀/ρ)^α = ρ₀^α ρ^(-α),
+# one power and no division. `ρ⁻ᵅ` is `max(ρ, ρ_floor)^(-α)`, which the rain
+# and ice corrections at the same ρ share.
+@inline function fall_speed_density_factor(parameters, air_density)
+    FT = typeof(air_density)
+    ρ_floor = FT(parameters.minimum_fall_speed_air_density)
+    return max(air_density, ρ_floor)^(-parameters.fall_speed_density_correction_exponent)
+end
+
+@inline rain_air_density_correction(parameters, ρ⁻ᵅ) =
+    parameters.reference_air_density_correction * ρ⁻ᵅ
+
+@inline ice_air_density_correction(p3, ρ⁻ᵅ) =
+    p3.ice.fall_speed.reference_air_density_correction * ρ⁻ᵅ
+
+# √((ρ₀ⁱ/ρ)^α) = ρ₀ⁱ^(α/2) ρ^(-α/2), for the ventilation Schmidt correction.
+@inline function square_root_ice_air_density_correction(p3, air_density)
+    parameters = p3.process_rates
+    FT = typeof(air_density)
+    ρ_floor = FT(parameters.minimum_fall_speed_air_density)
+    half_exponent = -parameters.fall_speed_density_correction_exponent / 2
+    return p3.ice.fall_speed.square_root_reference_air_density_correction *
+           max(air_density, ρ_floor)^half_exponent
+end
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Apply a bulk rime-density consistency pass to the prognostic rime state.
 Returns corrected `qᶠ`, `bᶠ`, rime fraction `Fᶠ`, and rime density `ρᶠ`.
 
-The rime-volume threshold is `minimum_mass_mixing_ratio / maximum_rime_density`,
+The rime-volume threshold is `minimum_mass_fraction / maximum_rime_density`,
 so that it scales with the scheme's mass floor rather than being a fixed literal.
 
 `qⁱ` is the dry ice mass, so it is already the bound on rime; there is no `qʷⁱ` argument,
@@ -359,7 +405,7 @@ unlike the reference implementation, which passes total ice and subtracts it her
     # Rime volume floor [m³/kg]: the volume a just-significant rime mass occupies at
     # the densest admissible packing. Below it, zero the pair rather than divide by a
     # vanishing bᶠ. `rime_not_small` below is the mass counterpart.
-    has_rime_volume = bᶠ_raw >= p3.minimum_mass_mixing_ratio / parameters.maximum_rime_density
+    has_rime_volume = bᶠ_raw >= p3.minimum_mass_fraction / parameters.maximum_rime_density
     ρᶠ_raw = safe_divide(qᶠ_raw, bᶠ_raw, zero(FT))
     ρᶠ_bounded = clamp(ρᶠ_raw, parameters.minimum_rime_density, parameters.maximum_rime_density)
 
@@ -369,7 +415,7 @@ unlike the reference implementation, which passes total ice and subtracts it her
                              zero(FT))
     ρᶠ = ifelse(has_rime_volume, ρᶠ_bounded, zero(FT))
 
-    rime_not_small = qᶠ_after_volume >= p3.minimum_mass_mixing_ratio
+    rime_not_small = qᶠ_after_volume >= p3.minimum_mass_fraction
     qᶠ_after_small = ifelse(rime_not_small, qᶠ_after_volume, zero(FT))
     bᶠ_after_small = ifelse(rime_not_small, bᶠ_after_volume, zero(FT))
 
@@ -445,6 +491,18 @@ end
                               p3.process_rates.floors)
 end
 
+# The rain slope of a cell and the two quantities its consumers derive from it,
+# evaluated once in `compute_p3_process_rates` (and carried in `P3DerivedState`) rather
+# than re-diagnosed from (qʳ, nʳ) by the ventilation, self-collection, breakup, and
+# rain-collection rates.
+struct P3RainSlope{FT}
+    λʳ :: FT          # bounded slope [1/m]
+    log_λʳ :: FT      # log₁₀ λʳ, the rain table coordinate
+    inverse_λʳ :: FT  # 1 / λʳ, the number-mean drop diameter [m]
+end
+
+@inline P3RainSlope(λʳ) = P3RainSlope{typeof(λʳ)}(λʳ, log10(λʳ), 1 / λʳ)
+
 # Exponential rain PSD: λʳ = (π ρʷ nʳ / qʳ)^(1/3). `bounded_rain_number` needs the
 # unclamped value to tell whether the clamp fired.
 @inline function unbounded_rain_slope_parameter(qʳ, nʳ, parameters)
@@ -471,9 +529,8 @@ The result is clamped between `parameters.minimum_rain_slope` and
 end
 
 @inline function rain_number_from_slope(qʳ, λʳ, parameters)
-    FT = typeof(qʳ)
     qʳ₊ = max(0, qʳ)
-    return qʳ₊ * λʳ^3 / (FT(π) * parameters.liquid_water_density)
+    return qʳ₊ * λʳ^3 * parameters.inverse_pi_liquid_water_density
 end
 
 @inline function bounded_rain_number(nʳ, qʳ, parameters)

@@ -44,7 +44,6 @@ Available schemes:
     FT = typeof(qᶜˡ)
     parameters = p3.process_rates
 
-    ℂᵃᵘᵗᵒ₁ = parameters.autoconversion_coefficient
     ℂᵃᵘᵗᵒ₂ = parameters.autoconversion_exponent_cloud
     ℂᵃᵘᵗᵒ₃ = parameters.autoconversion_exponent_droplet
     ℂᵃᵘᵗᵒ₄ = parameters.autoconversion_threshold
@@ -53,9 +52,9 @@ Available schemes:
 
     # KK2000 scales with droplet number per volume, so no reference-density
     # normalization is needed — Nᶜˡ is already per-volume [1/m³].
-    scaled_cloud_number = Nᶜˡ / parameters.autoconversion_reference_concentration
-
-    return ℂᵃᵘᵗᵒ₁ * qᶜˡ₊^ℂᵃᵘᵗᵒ₂ * scaled_cloud_number^ℂᵃᵘᵗᵒ₃
+    # ℂᵃᵘᵗᵒ₁ (Nᶜˡ / Nᶜˡ_r)^ℂᵃᵘᵗᵒ₃ = [ℂᵃᵘᵗᵒ₁ (Nᶜˡ_r)^(-ℂᵃᵘᵗᵒ₃)] (Nᶜˡ)^ℂᵃᵘᵗᵒ₃, with the
+    # bracket materialized as `autoconversion_prefactor`.
+    return parameters.autoconversion_prefactor * qᶜˡ₊^ℂᵃᵘᵗᵒ₂ * Nᶜˡ^ℂᵃᵘᵗᵒ₃
 end
 
 """
@@ -88,8 +87,8 @@ Falling rain drops collect cloud droplets via gravitational sweep-out. See
     parameters = p3.process_rates
     qᶜˡ₊ = max(0, qᶜˡ)
     qʳ₊ = max(0, qʳ)
-    active = (qᶜˡ₊ >= p3.minimum_mass_mixing_ratio) &
-             (qʳ₊ >= p3.minimum_mass_mixing_ratio)
+    active = (qᶜˡ₊ >= p3.minimum_mass_fraction) &
+             (qʳ₊ >= p3.minimum_mass_fraction)
 
     ℂᵃᶜᶜʳ₁ = parameters.accretion_coefficient
     ℂᵃᶜᶜʳ₂ = parameters.accretion_exponent
@@ -125,7 +124,28 @@ with ``\\mathbb{C}_{\\mathrm{self},1} = 5.78`` m³ kg⁻¹ s⁻¹ by default.
     parameters = p3.process_rates
     qʳ₊ = max(0, qʳ)
     nʳ₊ = bounded_rain_number(nʳ, qʳ₊, parameters)
-    active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    active = qʳ₊ >= p3.minimum_mass_fraction
+
+    ℂˢᵉˡᶠ₁ = parameters.rain_self_collection_coefficient
+    rate = ℂˢᵉˡᶠ₁ * ρ * qʳ₊ * nʳ₊
+    return ifelse(active, rate, zero(FT))
+end
+
+# With the cell's rain slope, `nʳ` is already the slope-consistent number, so the
+# re-bounding (one more cube root) is skipped.
+# `p3` is typed so these do not overlap the scheme-dispatched methods, whose first argument
+# is the warm-rain scheme.
+@inline rain_self_collection_rate(p3::PredictedParticlePropertiesMicrophysics, qʳ, nʳ, ρ, ::Nothing) =
+    rain_self_collection_rate(p3, qʳ, nʳ, ρ)
+@inline rain_self_collection_rate(p3::PredictedParticlePropertiesMicrophysics, qʳ, nʳ, ρ, rain::P3RainSlope) =
+    rain_self_collection_rate(p3.warm_rain_scheme, p3, qʳ, nʳ, ρ, rain)
+
+@inline function rain_self_collection_rate(::KhairoutdinovKogan2000, p3, qʳ, nʳ, ρ, rain::P3RainSlope)
+    FT = typeof(qʳ)
+    parameters = p3.process_rates
+    qʳ₊ = max(0, qʳ)
+    nʳ₊ = max(0, nʳ)
+    active = qʳ₊ >= p3.minimum_mass_fraction
 
     ℂˢᵉˡᶠ₁ = parameters.rain_self_collection_coefficient
     rate = ℂˢᵉˡᶠ₁ * ρ * qʳ₊ * nʳ₊
@@ -162,7 +182,6 @@ net rain-number tendency changes sign only when ``f_{brkp} = 0``, at
 - Breakup rate [1/kg/s] (positive = number source)
 """
 @inline function rain_breakup_rate(p3, qʳ, nʳ, self_collection)
-    FT = typeof(qʳ)
     parameters = p3.process_rates
 
     qʳ₊ = max(0, qʳ)
@@ -171,7 +190,19 @@ net rain-number tendency changes sign only when ``f_{brkp} = 0``, at
     # Dʳ = 1/λʳ, evaluated after the rain lambda limiter has been applied and the
     # DSD-consistent number recomputed.
     λʳ = rain_slope_parameter(qʳ₊, nʳ₊, parameters)
-    mean_rain_diameter = 1 / λʳ
+    return rain_breakup_rate_at_diameter(p3, qʳ₊, 1 / λʳ, self_collection)
+end
+
+# With the cell's rain slope the mean diameter 1/λʳ is already at hand.
+@inline rain_breakup_rate(p3, qʳ, nʳ, self_collection, ::Nothing) =
+    rain_breakup_rate(p3, qʳ, nʳ, self_collection)
+
+@inline rain_breakup_rate(p3, qʳ, nʳ, self_collection, rain::P3RainSlope) =
+    rain_breakup_rate_at_diameter(p3, max(0, qʳ), rain.inverse_λʳ, self_collection)
+
+@inline function rain_breakup_rate_at_diameter(p3, qʳ₊, mean_rain_diameter, self_collection)
+    FT = typeof(qʳ₊)
+    parameters = p3.process_rates
 
     ℂᵇʳᵏᵖ₁ = parameters.rain_breakup_diameter_threshold
     ℂᵇʳᵏᵖ₂ = parameters.rain_breakup_coefficient
@@ -189,7 +220,7 @@ net rain-number tendency changes sign only when ``f_{brkp} = 0``, at
     # When Dʳ ≥ Dᵗʰ: modifier < 1 → breakup > 0 (number source)
     # self_collection is a positive magnitude; breakup is positive (number source).
     rate = (FT(1) - breakup_modifier) * self_collection
-    active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    active = qʳ₊ >= p3.minimum_mass_fraction
     return ifelse(active, rate, zero(FT))
 end
 
@@ -329,6 +360,32 @@ saturation-adjustment relaxation coefficient, both of which pass `p3.rain.ventil
     return (; λʳ, Nʳ₀, integral)
 end
 
+# The same integral from the cell's rain slope (`nʳ` slope-consistent) and the transport
+# tuple, whose per-cell Schmidt factor `Sc^{1/3} / √ν` replaces the local re-derivation.
+@inline function rain_ventilation_integral(table, ventilation, nʳ, transport, rain::P3RainSlope,
+                                           parameters)
+    FT = typeof(nʳ)
+    Nʳ₀ = nʳ * rain.λʳ
+
+    ℂᵛᵉⁿᵗ₁ = FT(ventilation.constant_coefficient)
+    ℂᵛᵉⁿᵗ₂ = FT(ventilation.reynolds_coefficient)
+
+    constant_integral = ℂᵛᵉⁿᵗ₁ * rain.inverse_λʳ^2
+    schmidt_factor = rain_schmidt_factor(transport, parameters)
+    integral = constant_integral + ℂᵛᵉⁿᵗ₂ * schmidt_factor * table(rain.log_λʳ)
+
+    return (; λʳ = rain.λʳ, Nʳ₀, integral)
+end
+
+@inline rain_schmidt_factor(transport::TransportWithSchmidtFactor, parameters) = transport.schmidt_factor
+
+@inline function rain_schmidt_factor(transport, parameters)
+    FT = typeof(transport.ν)
+    coefficient_floor = FT(parameters.floors.transport_coefficient)
+    return cbrt(transport.ν / max(transport.Dᵛ, coefficient_floor)) /
+           sqrt(max(transport.ν, coefficient_floor))
+end
+
 # Tabulated path: use PSD-integrated ventilation integral I_evap(λʳ)
 @inline function rain_evaporation_rate(table::TabulatedFunction1D, ventilation,
                                        qʳ, nʳ, S,
@@ -374,7 +431,7 @@ proportion to the cloud mass lost.
 
 @inline function cloud_number_loss_from_autoconversion(::KhairoutdinovKogan2000,
                                                        p3, autoconversion, qᶜˡ, Nᶜˡ, ρ)
-    return autoconversion * cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_mixing_ratio)
+    return autoconversion * cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction)
 end
 
 """
@@ -391,3 +448,9 @@ inside that keyword's default expression; there is no separate radius keyword.
 @inline rain_seed_drop_mass(p3) = rain_seed_drop_mass(p3.warm_rain_scheme, p3)
 
 @inline rain_seed_drop_mass(::KhairoutdinovKogan2000, p3) = p3.process_rates.initial_rain_drop_mass
+
+# 1 / [`rain_seed_drop_mass`](@ref), stored at construction for KK2000.
+@inline inverse_rain_seed_drop_mass(p3) = inverse_rain_seed_drop_mass(p3.warm_rain_scheme, p3)
+
+@inline inverse_rain_seed_drop_mass(::KhairoutdinovKogan2000, p3) =
+    p3.process_rates.inverse_initial_rain_drop_mass

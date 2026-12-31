@@ -317,12 +317,15 @@ step (`true`) or from the current state (`false`, as for forward Euler and SSP-R
 """
 @inline stage_starts_from_initial_state(timestepper, clock) = false
 
+# Most schemes select one of the two states. MIS can also supply a weight for the current state.
+@inline stage_start_rule(timestepper, clock) = stage_starts_from_initial_state(timestepper, clock)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The prognostic fields at the start of the time step, for time steppers whose stages start
-from them (see [`stage_starts_from_initial_state`](@ref)); otherwise `nothing`, because every
-stage starts from the current fields.
+from them or a blend with the current fields. Return `nothing` when every stage starts
+from the current fields.
 """
 @inline initial_state_fields(timestepper, model) = nothing
 
@@ -361,21 +364,21 @@ starts from to the current one, for kernels that build tendencies. See
 [`stage_start_value`](@ref), [`accumulated_tendency`](@ref) and [`stage_elapsed_time`](@ref).
 """
 struct StageStart{I, C, B, T, S, E}
-    initial :: I       # fields at the start of the time step, or `nothing` if no stage starts from them
+    initial :: I       # fields at the start of the time step, or `nothing` if no stage uses them
     current :: C       # fields now
-    from_initial :: B  # whether the coming stage starts from `initial`
+    rule :: B          # select the initial or current state, or blend them
     Δt :: T            # interval of the coming stage
     separate_tendencies :: S  # tendencies the coming stage applies that `Gⁿ` does not hold, or `nothing`
     elapsed :: E       # time from the state the stage starts from to the current one
 end
 
-StageStart(initial, current, from_initial, Δt, separate_tendencies=nothing) =
-    StageStart(initial, current, from_initial, Δt, separate_tendencies, zero(Δt))
+StageStart(initial, current, rule, Δt, separate_tendencies=nothing) =
+    StageStart(initial, current, rule, Δt, separate_tendencies, zero(Δt))
 
-# `from_initial`, `Δt` and `elapsed` are adapted too: under Reactant they are traced numbers
+# `rule`, `Δt` and `elapsed` are adapted too: under Reactant they are traced numbers
 # that the kernel adaptor must convert.
 Adapt.adapt_structure(to, s::StageStart) =
-    StageStart(adapt(to, s.initial), adapt(to, s.current), adapt(to, s.from_initial), adapt(to, s.Δt),
+    StageStart(adapt(to, s.initial), adapt(to, s.current), adapt(to, s.rule), adapt(to, s.Δt),
                adapt(to, s.separate_tendencies), adapt(to, s.elapsed))
 
 """
@@ -391,7 +394,7 @@ function StageStart(model, select)
     elapsed = kernel_time_step(grid.architecture, grid, stage_elapsed_time(timestepper, model.clock))
     return StageStart(select_fields(select, initial_state_fields(timestepper, model)),
                       select(prognostic_fields(model)),
-                      stage_starts_from_initial_state(timestepper, model.clock),
+                      stage_start_rule(timestepper, model.clock),
                       Δt,
                       select_fields(select, separate_stage_tendencies(timestepper, model)),
                       elapsed)
@@ -408,7 +411,15 @@ The value at `(i, j, k)` of the field `name` at the state the coming stage start
 @inline function stage_start_value(i, j, k, s::StageStart, ::Val{name}) where name
     @inbounds initial = getproperty(s.initial, name)[i, j, k]
     @inbounds current = getproperty(s.current, name)[i, j, k]
-    return ifelse(s.from_initial, initial, current)
+    return combine_stage_values(s.rule, initial, current)
+end
+
+@inline combine_stage_values(from_initial, initial, current) = ifelse(from_initial, initial, current)
+
+@inline function combine_stage_values(rule::NamedTuple{(:current_weight,)}, initial, current)
+    ψ = rule.current_weight
+    # At the first tendency evaluation the stored initial state can still be uninitialized.
+    return ifelse(isone(ψ), current, (1 - ψ) * initial + ψ * current)
 end
 
 # No stage starts from the step-start fields: one load, and no second set of arrays in the kernel.

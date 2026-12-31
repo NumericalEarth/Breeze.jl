@@ -101,7 +101,7 @@ end
 @inline function placement_with_cloud_liquid(d, qᶜˡ, p3, ρ, transport, nᶜˡ,
                                              moments = saturation_excess_moments(d.a, d.m, d.σ))
     q̄ᶜˡ = max(0, qᶜˡ)
-    cloud = diagnose_cloud_dsd(p3, q̄ᶜˡ, nᶜˡ, ρ)
+    cloud = diagnose_cloud_size_distribution(p3, q̄ᶜˡ, nᶜˡ, ρ)
     ωˡ = p3_cloud_phase_relaxation_rate(p3, d.ξˡ, q̄ᶜˡ, ρ, transport, cloud)
     return placed_cloud_liquid(d.placement, d.a, d.m, d.σ, d.mean_excess, d.ξˡ, q̄ᶜˡ, d.qᵛ⁺ˡ, ωˡ, d.ωᵐ, moments)
 end
@@ -489,8 +489,8 @@ end
     ℂᵃᶜᶜʳ₂ = parameters.accretion_exponent
     d.degenerate && return rain_accretion_rate(p3, qᶜˡ, qʳ, ρ)
     qʳ₊ = max(0, qʳ)
-    qʳ₊ >= p3.minimum_mass_mixing_ratio || return zero(FT)   # no rain to accrete
-    moment = departed_liquid_moment(d, ℂᵃᶜᶜʳ₂, p3.minimum_mass_mixing_ratio)
+    qʳ₊ >= p3.minimum_mass_fraction || return zero(FT)   # no rain to accrete
+    moment = departed_liquid_moment(d, ℂᵃᶜᶜʳ₂, p3.minimum_mass_fraction)
     return ℂᵃᶜᶜʳ₁ * moment * qʳ₊^ℂᵃᶜᶜʳ₂
 end
 

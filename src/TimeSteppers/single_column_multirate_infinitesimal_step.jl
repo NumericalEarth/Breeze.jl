@@ -52,7 +52,7 @@ function single_column_multirate_stage!(model, Δt, dᵢ)
     Gⁿ = ts.Gⁿ
     prognostic = prognostic_fields(model)
 
-    rounding = stage_rounding(ts, ts.stage[])
+    rounding = stage_rounding(ts, ts.stage[].index)
 
     for (field_number, (u, u⁰, G)) in enumerate(zip(prognostic, U⁰, Gⁿ))
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
@@ -68,11 +68,9 @@ function single_column_multirate_stage!(model, Δt, dᵢ)
 end
 
 function OceananigansTimeSteppers.time_step!(model::SingleColumnMultirateModel, Δt; callbacks=[])
-    ts = model.timestepper
-    ts.current_Δt[] = Δt
-    ts.next_stage[] = 1
-    maybe_prepare_first_time_step!(model, Δt, callbacks)
+    prepare_multirate_step!(model, Δt, callbacks)
 
+    ts = model.timestepper
     (; c, d) = ts.tableau
     s = length(d)
     tⁿ⁺¹ = next_time(model.clock, Δt)
@@ -80,11 +78,10 @@ function OceananigansTimeSteppers.time_step!(model::SingleColumnMultirateModel, 
     store_outer_step_state!(ts, model)
 
     for i in 1:s
-        ts.stage[] = i
         single_column_multirate_stage!(model, Δt, d[i])
 
         if i < s
-            ts.next_stage[] = i + 1
+            set_multirate_stage!(ts, i + 1, Δt)
             Δc = i == 1 ? c[1] : c[i] - c[i-1]
             tick_stage!(model.clock, Δc * Δt)
             update_stage_state!(model, callbacks, i)
@@ -92,7 +89,7 @@ function OceananigansTimeSteppers.time_step!(model::SingleColumnMultirateModel, 
         end
     end
 
-    ts.next_stage[] = 1
+    set_multirate_stage!(ts, 1, Δt)
 
     corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
     tick_stage!(model.clock, corrected_Δt, Δt)

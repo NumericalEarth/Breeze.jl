@@ -70,7 +70,7 @@ function routing_derived_state(p3, air_density, microphysical_state,
     vapor_saturation_ice = saturation_specific_humidity(
         air_temperature, air_density, constants, PlanarIceSurface())
     transport = PPP.air_transport_properties(air_temperature, pressure, constants)
-    cloud = PPP.diagnose_cloud_dsd(
+    cloud = PPP.diagnose_cloud_size_distribution(
         p3, microphysical_state.qᶜˡ, microphysical_state.nᶜˡ, air_density)
     coating = PPP.active_liquid_on_ice(p3, microphysical_state.qʷⁱ)
     ice = PPP.p3_ice_lookups(p3, microphysical_state.qⁱ, coating, properties.nⁱ,
@@ -166,7 +166,7 @@ end
             zero(FT), zero(FT))
 
         @test dry_ice < FT(1e-20)
-        @test dry_ice + coating >= p3.minimum_mass_mixing_ratio
+        @test dry_ice + coating >= p3.minimum_mass_fraction
         @test phase1.deposition == 0
         @test phase1.coating_condensation > 0
         @test phase1.coating_evaporation == 0
@@ -365,12 +365,12 @@ end
 
         # tiny_ice_to_rain_threshold defaults to 1e-12 regardless of the liquid-fraction setting.
         @test p3.process_rates.tiny_ice_to_rain_threshold == FT(1e-12)
-        overridden_qsmall = FT(3e-9)
+        overridden_qᵐⁱⁿ = FT(3e-9)
         p3_overridden = PredictedParticlePropertiesMicrophysics(
             FT; process_rates = ProcessRate(
                 FT; liquid_fraction = NoLiquidFraction(),
-                tiny_ice_to_rain_threshold = overridden_qsmall))
-        @test p3_overridden.process_rates.tiny_ice_to_rain_threshold == overridden_qsmall
+                tiny_ice_to_rain_threshold = overridden_qᵐⁱⁿ))
+        @test p3_overridden.process_rates.tiny_ice_to_rain_threshold == overridden_qᵐⁱⁿ
 
         mixed_precision = PredictedParticlePropertiesMicrophysics(
             Float64; process_rates = ProcessRate(

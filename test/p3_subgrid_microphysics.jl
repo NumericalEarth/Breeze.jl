@@ -274,7 +274,7 @@ end
 
         qᵛ = qᵛ⁺ˡ + FT(excess)
         q = MoistureMassFractions(qᵛ, FT(qᶜˡ), zero(FT))
-        cloud = PPP.diagnose_cloud_dsd(p3, FT(qᶜˡ), nᶜˡ, ρ)
+        cloud = PPP.diagnose_cloud_size_distribution(p3, FT(qᶜˡ), nᶜˡ, ρ)
         d = subgrid_process_distribution(p3.condensation, stats, qᵛ, qᵛ⁺ˡ, FT(qᶜˡ), q, T, constants, p3, ρ, transport, cloud)
         Γ = PPP.placed_condensation_correlation(d, zero(FT))
         saturation_excess = qᵛ - qᵛ⁺ˡ + d.ξˡ * FT(c̃)
@@ -306,7 +306,7 @@ end
         # and that is the equilibrium condensate at q⁺, to round-off, where q★ is continuous (above P3's smallest
         # cloud mass, below which the droplets' relaxation rate and with it the placement jump)
         # (or, where q★ is steep, to a bracket of the round-off of q⁺)
-        if q⁺ > 200 * p3.minimum_mass_mixing_ratio
+        if q⁺ > 200 * p3.minimum_mass_fraction
             residual = abs(q⁺ - q₀ - FT(w) * q★(q⁺)) / max(q⁺, FT(w) * q★(q⁺))
             worst = max(worst, residual)
             @test residual ≤ 4 * eps(FT) || solution.bracket ≤ 2 * eps(FT) * q⁺
