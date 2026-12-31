@@ -166,7 +166,7 @@ end
     upwind = UpwindBiased(FT; order=1)
     limited = WENO(FT; order=5, bounds=(0, 1), time_discretization=adaptive)
     layouts = (AM.ColumnwiseSedimentation(skip_inactive=false), AM.ColumnwiseSedimentation(skip_inactive=true))
-    grid = RectilinearGrid(default_arch, FT; size=(4, 4, 8), halo=(5, 5, 5), extent=(1, 1, 1))
+    grid = RectilinearGrid(default_arch, FT; size=(8, 8, 8), halo=(5, 5, 5), extent=(1, 1, 1))
     stepper(; kw...) = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization()),
                                        timestepper = :MultirateInfinitesimalStep, kw...).timestepper
     @test AM.sedimentation_kernel_layout(stepper()) isa AM.CellwiseSedimentation
