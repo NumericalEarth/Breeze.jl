@@ -206,3 +206,60 @@ end
 
     @test_throws ArgumentError face_flux_test_model(FT, :flat, scheme; face_flux_scalar_advection=true, post_loop_scalar_tendencies=false)
 end
+
+@testset "Limiter updates [$(FT), $kind]" for FT in test_float_types(), kind in (:flat, :terrain, :slice)
+    Oceananigans.defaults.FloatType = FT
+    label, scheme = first(face_flux_test_schemes(FT))
+    reference = face_flux_test_model(FT, kind, scheme)
+    shared = face_flux_test_model(FT, kind, scheme; shared_limiter_stencils=true)
+    @test isnothing(reference.timestepper.limiter_update)
+    @test shared.timestepper.limiter_update isa Breeze.AtmosphereModels.ScalarLimiterUpdate
+
+    # The same state gives the same limiter to rounding, one evaluation of the smoothness indicators
+    # for both edges of a cell against one for each; and it is active
+    for name in (:ρa, :ρb)
+        θʳ = Array(interior(reference.advection[name].bounds.reconstruction_limiter))
+        θ = Array(interior(shared.advection[name].bounds.reconstruction_limiter))
+        @test maximum(abs, θ .- θʳ) ≤ 100 * eps(FT)
+    end
+    @test minimum(interior(shared.advection.ρa.bounds.reconstruction_limiter)) < 1/2
+
+    time_step!(reference, 20)
+    time_step!(shared, 20)
+    for name in (:ρa, :ρb)
+        c, cʳ = Array(interior(shared.tracers[name])), Array(interior(reference.tracers[name]))
+        @test c ≈ cʳ rtol = sqrt(eps(FT))
+        @test minimum(c) ≥ -10 * eps(FT)
+    end
+end
+
+@testset "Limiting the last stage alone [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    label, scheme = first(face_flux_test_schemes(FT))
+    reference = face_flux_test_model(FT, :flat, scheme)
+    model = face_flux_test_model(FT, :flat, scheme; limiter_stages=:last, shared_limiter_stencils=true, face_flux_scalar_advection=true)
+    θ = model.advection.ρa.bounds.reconstruction_limiter
+
+    # Before the first stage of a step the limiter is off
+    @test all(==(1), Array(interior(θ)))
+
+    grid = model.grid
+    V = KernelFunctionOperation{Center, Center, Center}(Vᶜᶜᶜ, grid)
+    mass(c) = sum(Float64.(Array(interior(Field(V * c)))))
+    initial_mass = map(mass, model.tracers)
+
+    for _ in 1:4
+        time_step!(reference, 20)
+        time_step!(model, 20)
+    end
+
+    @test all(==(1), Array(interior(θ)))
+    for name in (:ρa, :ρb)
+        c, cʳ = Array(interior(model.tracers[name])), Array(interior(reference.tracers[name]))
+        @test abs(mass(model.tracers[name]) - initial_mass[name]) ≤ 100 * eps(FT) * initial_mass[name] # still conservative
+        @test maximum(abs, c .- cʳ) < 0.05 # a different scheme, close to the one that limits every stage
+        @test minimum(c) > -0.01          # the bounds are no longer guaranteed
+    end
+
+    @test_throws ArgumentError face_flux_test_model(FT, :flat, scheme; limiter_stages=:first)
+end
