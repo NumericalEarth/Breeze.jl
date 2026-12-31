@@ -1724,26 +1724,9 @@ ColumnwiseSedimentation(; skip_inactive = true) = ColumnwiseSedimentation{skip_i
 end
 
 # Whether `mass_fluxes` can give a condensate a pair of fluxes through face k that differ from
-# each other. The fallback forms the fluxes.
-@inline moves_content(mass_fluxes, i, j, k, grid, condensate, wᵗ, ρ) = true
-
-# The explicit fluxes reconstruct the humidity from the cells `k - B` to `k + B - 1`, with `B` the
-# halo the scheme requires.
-@inline function moves_content(::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, condensate, wᵗ, ρ)
-    @inbounds falls = condensate.velocity[i, j, k] != 0
-    return falls && stencil_holds_mass(i, j, k, flux_stencil_buffer(condensate.advection), condensate.specific_humidity)
-end
-
-@inline flux_stencil_buffer(advection) = required_halo_size_z(advection)
-@inline flux_stencil_buffer(::Nothing) = 0
-
-@inline function stencil_holds_mass(i, j, k, buffer, q)
-    holds_mass = false
-    for m in k-buffer:k+buffer-1
-        holds_mass |= @inbounds q[i, j, m] != 0
-    end
-    return holds_mass
-end
+# each other. The loop carries a condensate whose explicit fluxes are reconstructed as a
+# `WindowedCondensate`, which has a method of its own below; one without an advection scheme has none.
+@inline moves_content(::typeof(explicit_condensate_face_mass_fluxes), i, j, k, grid, condensate, wᵗ, ρ) = false
 
 # `condensate_content_fluxes` from mass fluxes formed beforehand, summed in the same order
 @inline carried_content_fluxes(i, j, k, grid, ::Tuple{}, wᵗ, ::Tuple{}, ::Tuple{}, c⁻, c⁰, c⁺) = (zero(grid), zero(grid))
