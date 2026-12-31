@@ -144,3 +144,20 @@ end
     @test 0 < vʳ.mass_weighted < 20
     @test 0 < vʳ.number_weighted < 20
 end
+
+# The ice fall-speed density correction keeps ρ₀^α and ρ₀^(α/2) for the α of the process
+# rates, so a configured exponent cannot disagree between rain and ice.
+@testset "Ice fall speed shares the process-rate density-correction exponent" begin
+    FT = Float64
+
+    for α in (0.54, 0.4)
+        p3 = PredictedParticlePropertiesMicrophysics(
+            FT; process_rates = ProcessRate(FT; fall_speed_density_correction_exponent = α))
+        fall_speed = p3.ice.fall_speed
+        ρ₀ = fall_speed.reference_air_density
+
+        @test p3.process_rates.fall_speed_density_correction_exponent == FT(α)
+        @test fall_speed.reference_air_density_correction == ρ₀^FT(α)
+        @test fall_speed.square_root_reference_air_density_correction == ρ₀^(FT(α) / 2)
+    end
+end

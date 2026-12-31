@@ -187,7 +187,7 @@ end
 # latent heat moves with exactly the mass the tracer tendency moves. The limiter is refreshed by
 # `update_advection!` before the tendencies that consume it (see `update_state!`).
 @inline function bounded_face_reconstructions(i, j, k, grid, advection::BoundsPreservingWENO, c)
-    θ = advection.bounds.limiter
+    θ = advection.bounds.reconstruction_limiter
 
     c₊ᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k+1, grid, advection, LeftBias,  c)
     c₊ᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k+1, grid, advection, RightBias, c)
