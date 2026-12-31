@@ -137,13 +137,22 @@ end
 #   - `slope`: what the half slope σ = C / V of the gradient is multiplied by for the slope
 #     ∂x z = Δh / Δx of the damping: C / V = [Ax Δh / 2] / V, so ∂x z = 2 σ Δ⁻¹ / (Ax / V).
 #   - `ς`: the inverse stretching over the horizontal area (`inverse_edge_volume`).
-@inline function edge_metrics(i, j, grid, axis)
+#   - `coupling`: under `SeparableGeometry`, the factor of the edge in the coupling C times `ς`:
+#     the half slope of level k is this times the factors of the level (`half_slope`).
+@inline function edge_metrics(i, j, grid, axis, C)
     Az = horizontal_edge_area(i, j, grid, axis)
     area_per_volume = edge_span(i, j, 1, grid, axis) / Az
     Δ⁻¹ = inverse_edge_spacing(i, j, 1, grid, axis)
-    return (; area_per_volume, Δ⁻¹, slope = 2 * Δ⁻¹ / area_per_volume,
-              ς = edge_stretching(edge_inverse_stretching(i, j, grid, axis), Az))
+    ς = edge_stretching(edge_inverse_stretching(i, j, grid, axis), Az)
+    return (; area_per_volume, Δ⁻¹, slope = 2 * Δ⁻¹ / area_per_volume, ς, coupling = edge_slope_factor(C, i, j, ς))
 end
+
+@inline edge_slope_factor(C, i, j, ς) = nothing
+@inline edge_slope_factor(C::LevelProduct, i, j, ς) = @inbounds C.plane[i, j, 1] * ς
+
+# Under `SeparableGeometry`, the factor of the column in its weights W times the area of its faces
+@inline column_weight(i, j, row_below, Az) = nothing
+@inline column_weight(i, j, row_below::LevelProduct, Az) = @inbounds row_below.plane[i, j, 1] * Az
 
 @inline inverse_face_spacing(i, j, k, grid, ::Nothing) = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
 @inline inverse_face_spacing(i, j, k, grid, ς) = Δr⁻¹ᵃᵃᶠ(i, j, k, grid) * ς
@@ -154,10 +163,10 @@ end
 @inline face_derivative(i, j, k, grid, ς, ::Nothing, ::Nothing) = nothing
 @inline face_derivative(i, j, k, grid, ς, D⁻, D⁺) = (D⁺ - D⁻) * inverse_face_spacing(i, j, k, grid, ς)
 
-@inline column_window(::Nothing, m, grid, ρθ′, Cᴸ, ρθ′ˢ⁻) = nothing
+@inline column_window(::Nothing, m, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻) = nothing
 
 # Levels m − 1, m, m + 1 of a column, and the differences of D across the faces m and m + 1
-@inline function column_window((i, j)::Tuple, m, grid, ρθ′, Cᴸ, ρθ′ˢ⁻)
+@inline function column_window((i, j)::Tuple, m, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
     p⁻ = δpᴸ(i, j, m-1, grid, ρθ′, Cᴸ)
     p⁰ = δpᴸ(i, j, m,   grid, ρθ′, Cᴸ)
     p⁺ = δpᴸ(i, j, m+1, grid, ρθ′, Cᴸ)
@@ -166,7 +175,7 @@ end
     D⁺ = damping_difference(i, j, m+1, grid, ρθ′, ρθ′ˢ⁻)
     ς = column_stretching((i, j), grid)
     Az = Azᶜᶜᶠ(i, j, 1, grid) # the horizontal area of the column, the same at all levels
-    return (; p⁻, p⁰, p⁺, D⁻, D⁰, D⁺, ς, Az,
+    return (; p⁻, p⁰, p⁺, D⁻, D⁰, D⁺, ς, Az, κ = column_weight(i, j, geometry.row_below, Az),
               d⁻ = face_derivative(i, j, m, grid, ς, D⁻, D⁰), d⁺ = face_derivative(i, j, m+1, grid, ς, D⁰, D⁺))
 end
 
@@ -176,7 +185,7 @@ end
 @inline function advance_window(w, (i, j)::Tuple, m, grid, ρθ′, Cᴸ, ρθ′ˢ⁻)
     p⁺ = δpᴸ(i, j, m+1, grid, ρθ′, Cᴸ)
     D⁺ = damping_difference(i, j, m+1, grid, ρθ′, ρθ′ˢ⁻)
-    return (; p⁻ = w.p⁰, p⁰ = w.p⁺, p⁺, D⁻ = w.D⁰, D⁰ = w.D⁺, D⁺, ς = w.ς, Az = w.Az,
+    return (; p⁻ = w.p⁰, p⁰ = w.p⁺, p⁺, D⁻ = w.D⁰, D⁰ = w.D⁺, D⁺, ς = w.ς, Az = w.Az, κ = w.κ,
               d⁻ = w.d⁺, d⁺ = face_derivative(i, j, m+1, grid, w.ς, w.D⁺, D⁺))
 end
 
@@ -211,14 +220,29 @@ end
 @inline transposed_weights(i, j, k, grid, geometry, ::Val{1}) =
     @inbounds (geometry.lid_row[i, j, 1], geometry.row_above[i, j, k])
 
+@inline function window_derivative(w, ::Nothing, i, j, k, grid, geometry, position)
+    W⁻, W⁺ = transposed_weights(i, j, k, grid, geometry, position)
+    return W⁻ * (w.Az * (w.p⁰ - w.p⁻)) + W⁺ * (w.Az * (w.p⁺ - w.p⁰))
+end
+
+# Under `SeparableGeometry` the weights are those of the level, which all columns share, times the
+# factor of the column, which the window carries
+@inline level_weights(k, geometry, ::Val{-1}) = @inbounds (geometry.row_below.levels[1, 1, 2], geometry.ground_row.levels[1, 1, 1])
+@inline level_weights(k, geometry, ::Val{0}) = @inbounds (geometry.row_above.levels[1, 1, k], geometry.row_below.levels[1, 1, k+1])
+@inline level_weights(k, geometry, ::Val{1}) = @inbounds (geometry.lid_row.levels[1, 1, 1], geometry.row_above.levels[1, 1, k])
+
+@inline function window_derivative(w, κ, i, j, k, grid, geometry, position)
+    W⁻, W⁺ = level_weights(k, geometry, position)
+    return κ * (W⁻ * (w.p⁰ - w.p⁻) + W⁺ * (w.p⁺ - w.p⁰))
+end
+
 # What an edge of level k takes from a column: p′ and D at the level, the reconstructed ∂z p′,
 # and ∂z D at the two faces of the window. A flat direction has no neighbour: its edges take the
 # column itself, as the topology-aware operators do.
 @inline column_level(::Nothing, ::Nothing, k, position, grid, geometry, here) = here
 
 @inline function column_level(w, (i, j)::Tuple, k, position::Val{P}, grid, geometry, here=nothing) where P
-    W⁻, W⁺ = transposed_weights(i, j, k, grid, geometry, position)
-    ∂z_p = W⁻ * (w.Az * (w.p⁰ - w.p⁻)) + W⁺ * (w.Az * (w.p⁺ - w.p⁰))
+    ∂z_p = window_derivative(w, w.κ, i, j, k, grid, geometry, position)
     return (p = window_level(position, w.p⁻, w.p⁰, w.p⁺),
             D = window_level(position, w.D⁻, w.D⁰, w.D⁺),
             ∂z_p, d⁻ = w.d⁻, d⁺ = w.d⁺)
@@ -240,8 +264,9 @@ end
 # flux skips) over the volume of the edge, as `adjoint_pressure_gradient` takes it. On a
 # rectilinear grid it is half the slope of the coordinate surface, C / V = [Ax Δh / 2] / [Ax Δx].
 # No array is stored for it. A flat direction has none.
-@inline half_slope(::Nothing, i, j, k, grid, axis, ς) = zero(grid)
-@inline half_slope(C, i, j, k, grid, axis, ς) = @inbounds C[i, j, k] * inverse_edge_volume(i, j, k, grid, axis, ς)
+@inline half_slope(::Nothing, i, j, k, grid, axis, e) = zero(grid)
+@inline half_slope(C, i, j, k, grid, axis, e) = @inbounds C[i, j, k] * inverse_edge_volume(i, j, k, grid, axis, e.ς)
+@inline half_slope(C::LevelProduct, i, j, k, grid, axis, e) = @inbounds (C.levels[1, 1, k] * Δr⁻¹ᵃᵃᶜ(i, j, k, grid)) * e.coupling
 
 # The slope the divergence damping takes, ∂x z or ∂y z at constant level. It is not zero on the
 # edges the flux skips.
@@ -288,7 +313,7 @@ end
 # (ρu)′ or (ρv)′ at level k after the step. `T` is the slow tendency less the stage pressure
 # gradient, `ground` the projected perturbation pressure force of the bottom level.
 @inline function stepped_momentum(ρu′, i, j, k, position, grid, d, axis, C, e, here, left, Γ, Δτᵐ, T, ground)
-    σ = half_slope(C, i, j, k, grid, axis, e.ς)
+    σ = half_slope(C, i, j, k, grid, axis, e)
     P = edge_force(i, j, k, position, grid, d, axis, σ, e, here, left, ground)
     ρu′ᵈ = damped_momentum(@inbounds(ρu′[i, j, k]), i, j, k, position, grid, axis, σ, e, here, left, Γ)
     return ρu′ᵈ + Δτᵐ * (edge_tendency(T, i, j, k) - P)
@@ -313,12 +338,12 @@ end
     west = left_column(i, j, grid, Val(:x))
     south = left_column(i, j, grid, Val(:y))
     geometry = terrain_workspace(d).geometry
-    e = (edge_metrics(i, j, grid, Val(:x)), edge_metrics(i, j, grid, Val(:y)))
+    e = (edge_metrics(i, j, grid, Val(:x), edge_levels(geometry.x)), edge_metrics(i, j, grid, Val(:y), edge_levels(geometry.y)))
 
     # The window of levels 1, 2, 3 serves the bottom level and level 2
-    c = column_window(centre, 2, grid, ρθ′, Cᴸ, ρθ′ˢ⁻)
-    w = column_window(west,   2, grid, ρθ′, Cᴸ, ρθ′ˢ⁻)
-    s = column_window(south,  2, grid, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    c = column_window(centre, 2, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    w = column_window(west,   2, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    s = column_window(south,  2, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
     step_level!(ρu′, ρv′, i, j, 1, Val(-1), grid, d, Δτᵐ, T, ground, Γ, geometry, e, c, w, s, west, south)
 
     for k in 2:Nz-1

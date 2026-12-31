@@ -75,6 +75,9 @@ end
 # What `terrain_level_momentum` and `terrain_face_flux` read, with shared layouts where it has arrays
 @inline column_terrain(dynamics, center, xface, yface) = dynamics
 
+# The same with what the column keeps at all levels taken once, where the terrain flux has such parts
+@inline column_terrain_factors(i, j, grid, terrain, ρu′, ρv′) = terrain
+
 @inline share_factors(layout, ::Nothing) = nothing
 @inline share_factors(layout, factors) = map(a -> share_layout(layout, a), factors)
 
@@ -112,6 +115,7 @@ end
     Nz = size(grid, 3)
     ς = inverse_stretching(i, j, grid)
     Az⁻¹ = Az⁻¹ᶜᶜᶜ(i, j, 1, grid)
+    terrain = column_terrain_factors(i, j, grid, terrain, ρu′, ρv′)
 
     @inbounds begin
         #####

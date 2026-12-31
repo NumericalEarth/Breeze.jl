@@ -634,6 +634,86 @@ shares_terrain_layout(a, ::LevelProduct) = true
 @inline terrain_face_flux(i, j, k, grid, t::ColumnAdjointGeometry, u, v, S⁻::Number, S⁺::Number) =
     interior_adjoint_mass_flux(i, j, k, grid, u, v, t.geometry, S⁻, S⁺)
 
+#####
+##### The terrain flux of a column thread under `SeparableGeometry`. The factors of the column and
+##### of its four edges are read once, with the wall term, which takes the bottom level alone. Each
+##### level then reads its own factors, three numbers that all columns share, in place of the six
+##### weights and couplings per level of `PointwiseGeometry`.
+#####
+
+struct SeparableColumn{FT, L, C, X, Y}
+    below :: L
+    above :: L
+    coupling :: C
+    column :: FT
+    x :: X
+    y :: Y
+    wall₂ :: FT
+    wall₃ :: FT
+    ground :: FT
+    lid :: FT
+end
+
+@inline edge_factors(i, j, grid, axis, ::Nothing) = nothing
+
+@inline function edge_factors(i, j, grid, axis, coupling)
+    ip, jp = terrain_right(i, j, grid, axis)
+    factor = coupling.levels.plane
+    return @inbounds (factor[i, j, 1], factor[ip, jp, 1])
+end
+
+@inline edge_factor_momentum(i, j, k, grid, u, axis, ::Nothing) = zero(grid)
+
+@inline function edge_factor_momentum(i, j, k, grid, u, axis, (here, right))
+    ip, jp = terrain_right(i, j, grid, axis)
+    return @inbounds here * u[i, j, k] + right * u[ip, jp, k]
+end
+
+@inline column_terrain_factors(i, j, grid, d::AdjointPressureFluxDynamics, u, v) =
+    column_terrain_factors(i, j, grid, d, terrain_workspace(d).geometry, u, v)
+@inline column_terrain_factors(i, j, grid, t::ColumnAdjointGeometry, u, v) =
+    column_terrain_factors(i, j, grid, t, t.geometry, u, v)
+@inline column_terrain_factors(i, j, grid, terrain, geometry, u, v) =
+    separable_column(i, j, grid, terrain, geometry, geometry.row_below, u, v)
+
+@inline separable_column(i, j, grid, terrain, geometry, row_below, u, v) = terrain
+
+@inline function separable_column(i, j, grid, terrain, geometry, row_below::LevelProduct, u, v)
+    S₀ = wall_slope_momentum(i, j, grid, u, v, geometry)
+    @inbounds begin
+        column = row_below.plane[i, j, 1]
+        return SeparableColumn(row_below.levels, geometry.row_above.levels, level_factors(geometry.x, geometry.y), column,
+                               edge_factors(i, j, grid, Val(:x), geometry.x), edge_factors(i, j, grid, Val(:y), geometry.y),
+                               geometry.wall[2][i, j, 1] * S₀, geometry.wall[3][i, j, 1] * S₀,
+                               geometry.ground_row.levels[1, 1, 1] * column, geometry.lid_row.levels[1, 1, 1] * column)
+    end
+end
+
+# The couplings of the levels, which the two directions share
+@inline level_factors(x, y) = x.levels.levels
+@inline level_factors(::Nothing, y) = y.levels.levels
+@inline level_factors(::Nothing, ::Nothing) = nothing
+
+@inline terrain_level_momentum(i, j, k, grid, t::SeparableColumn, u, v) =
+    @inbounds t.coupling[1, 1, k] * (edge_factor_momentum(i, j, k, grid, u, Val(:x), t.x) +
+                                     edge_factor_momentum(i, j, k, grid, v, Val(:y), t.y))
+
+@inline function terrain_face_flux(i, j, k, grid, t::SeparableColumn, u, v, S⁻::Number, S⁺::Number)
+    @inbounds begin
+        flux = t.column * (t.below[1, 1, k] * S⁻ + t.above[1, 1, k] * S⁺)
+        if k ≤ 3
+            flux += ifelse(k == 2, t.wall₂, t.wall₃)
+        end
+        if k == 3
+            flux += t.ground * terrain_level_momentum(i, j, 1, grid, t, u, v)
+        end
+        if k == grid.Nz - 1
+            flux += t.lid * terrain_level_momentum(i, j, k + 1, grid, t, u, v)
+        end
+    end
+    return flux
+end
+
 @inline terrain_slow_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v) = adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
 @inline terrain_horizontal_pressure_gradient_correction(i, j, k, grid, d::AdjointPressureFluxDynamics, F) =
     adjoint_mass_flux(i, j, k, grid, F.x, F.y, terrain_workspace(d).geometry)
