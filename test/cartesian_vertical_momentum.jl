@@ -16,7 +16,6 @@ using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: topology
 using Oceananigans.Operators: Vᶜᶜᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ
 using Printf
-using Random: MersenneTwister
 using Statistics: mean
 using Test
 
@@ -435,15 +434,15 @@ function acoustic_invariant_model(pairing, ordering; three_dimensional, column_s
     Nx, Nz = 16, 8
     z = TerrainFollowingVerticalDiscretization([8000 * (k / Nz)^1.3 for k in 0:Nz]; formulation = LinearDecay())
     if sphere # a walled patch at 40°N, about 16 km × 8 km
-        grid = LatitudeLongitudeGrid(default_arch, FT; size = (Nx, 8, Nz), halo = (4, 4, 4), longitude = (-0.08, 0.08),
+        grid = LatitudeLongitudeGrid(CPU(), FT; size = (Nx, 8, Nz), halo = (4, 4, 4), longitude = (-0.08, 0.08),
                                      latitude = (39.96, 40.04), z, topology = (Bounded, Bounded, Bounded))
         materialize_terrain!(grid, (λ, φ) -> 500 + 250 * cospi(50λ) * cospi(50 * (φ - 40)))
     elseif three_dimensional
-        grid = RectilinearGrid(default_arch, FT; size = (Nx, 8, Nz), halo = (4, 4, 4), x = (-8000, 8000), y = (-4000, 4000), z,
+        grid = RectilinearGrid(CPU(), FT; size = (Nx, 8, Nz), halo = (4, 4, 4), x = (-8000, 8000), y = (-4000, 4000), z,
                                topology = (Periodic, Periodic, Bounded))
         materialize_terrain!(grid, (x, y) -> 500 + 250 * cospi(x / 2000) * cospi(y / 2000))
     else
-        grid = RectilinearGrid(default_arch, FT; size = (Nx, Nz), halo = (4, 4), x = (-8000, 8000), z,
+        grid = RectilinearGrid(CPU(), FT; size = (Nx, Nz), halo = (4, 4), x = (-8000, 8000), z,
                                topology = (Periodic, Flat, Bounded))
         materialize_terrain!(grid, x -> 500 + 250 * cospi(x / 2000)) # a 4Δx wave
     end
@@ -457,7 +456,10 @@ function acoustic_invariant_model(pairing, ordering; three_dimensional, column_s
     return model
 end
 
-# A stage of substeps on a uniform state at rest: no slow tendencies, random perturbations
+# Reproducible grid-scale noise of unit variance: quadratic phases of an irrational number
+noise(seed, dims...) = reshape([sqrt(2) * sinpi(2 * mod(seed * sqrt(2) + n^2 * (sqrt(5) - 1) / 2, 1)) for n in 1:prod(dims)], dims)
+
+# A stage of substeps on a uniform state at rest: no slow tendencies, noise in the perturbations
 function start_acoustic_stage!(model, Δτ)
     time_step!(model, Δτ) # builds the linearization of the uniform state
     s = model.timestepper.substepper
@@ -466,23 +468,22 @@ function start_acoustic_stage!(model, Δτ)
     fill!(parent(s.scaled_thermodynamic_tendency), 0)
     foreach(∂p -> fill!(parent(∂p), 0), s.stage_pressure_gradient)
 
-    rng = MersenneTwister(1)
     Nx, Ny, Nz = size(model.grid)
     θᴸ = Array(interior(s.linearization_potential_temperature))
-    ρ′ = 1e-3 .* randn(rng, Nx, Ny, Nz)
+    ρ′ = 1e-3 .* noise(1, Nx, Ny, Nz)
     interior(s.density_perturbation) .= ρ′
     interior(s.density_potential_temperature_perturbation) .= ρ′ .* θᴸ
     interior(s.previous_density_potential_temperature_perturbation) .= ρ′ .* θᴸ
-    # Random on the faces that move: all of them on a periodic direction, none of the walls
+    # Noise on the faces that move: all of them on a periodic direction, none of the walls
     u, v = interior(s.momentum_perturbation.u), interior(s.momentum_perturbation.v)
     fill!(parent(s.momentum_perturbation.u), 0)
     fill!(parent(s.momentum_perturbation.v), 0)
     is = size(u, 1) == Nx ? (1:Nx) : (2:Nx)
     js = size(v, 2) == Ny ? (1:Ny) : (2:Ny)
-    view(u, is, :, :) .= 0.1 .* randn(rng, length(is), Ny, Nz)
-    Ny > 1 && (view(v, :, js, :) .= 0.1 .* randn(rng, Nx, length(js), Nz))
+    view(u, is, :, :) .= 0.1 .* noise(2, length(is), Ny, Nz)
+    Ny > 1 && (view(v, :, js, :) .= 0.1 .* noise(3, Nx, length(js), Nz))
     fill!(parent(s.momentum_perturbation.w), 0)
-    interior(s.momentum_perturbation.w)[:, :, 2:Nz] .= 0.1 .* randn(rng, Nx, Ny, Nz - 1)
+    interior(s.momentum_perturbation.w)[:, :, 2:Nz] .= 0.1 .* noise(4, Nx, Ny, Nz - 1)
     foreach(fill_halo_regions!, (s.density_perturbation, s.density_potential_temperature_perturbation,
                                  s.previous_density_potential_temperature_perturbation,
                                  s.momentum_perturbation.u, s.momentum_perturbation.v))
