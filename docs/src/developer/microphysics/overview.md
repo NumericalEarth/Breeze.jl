@@ -259,9 +259,9 @@ acoustic path, whose implicit thermodynamic transport runs inside the substep lo
 splitting difference). Rain-out thus leaves latent warming aloft and pre-cools
 the layer that later evaporates the arriving rain, the mechanism that builds cold pools.
 
-Both terms run in kernels of their own, over cells by default (`CellwiseSedimentation`).
-`MultirateInfinitesimalStep` can run them over columns instead, with
-`sedimentation_layout = ColumnwiseSedimentation()`, except on `ReactantState`. A cell's tendency reads
+Both terms run in kernels of their own, over cells (`CellwiseSedimentation`) or, by default with
+`MultirateInfinitesimalStep` except on `ReactantState`, over columns (`ColumnwiseSedimentation`). The
+`sedimentation_layout` of that time stepper selects either. A cell's tendency reads
 the content of three cells and the mass fluxes of two faces, and the flux through a face is the
 same for the two cells that share it, so a loop up a column forms every content and every face
 flux once, carries each flux stencil in registers, and skips what is identically zero: a

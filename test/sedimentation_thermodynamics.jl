@@ -169,9 +169,10 @@ end
     grid = RectilinearGrid(default_arch, FT; size=(8, 8, 8), halo=(5, 5, 5), extent=(1, 1, 1))
     stepper(; kw...) = AtmosphereModel(grid; dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization()),
                                        timestepper = :MultirateInfinitesimalStep, kw...).timestepper
-    @test AM.sedimentation_kernel_layout(stepper()) isa AM.CellwiseSedimentation
-    columnwise_stepper = stepper(timestepper_kwargs = (; sedimentation_layout = first(layouts)))
-    @test AM.sedimentation_kernel_layout(columnwise_stepper) === first(layouts)
+    @test AM.sedimentation_kernel_layout(stepper()) isa AM.ColumnwiseSedimentation
+    for layout in (AM.CellwiseSedimentation(), first(layouts))
+        @test AM.sedimentation_kernel_layout(stepper(timestepper_kwargs = (; sedimentation_layout = layout))) === layout
+    end
 
     cases = ((upwind, :LiquidIcePotentialTemperature, false), (upwind, :StaticEnergy, false),
              (upwind, :LiquidIcePotentialTemperature, true), (limited, :LiquidIcePotentialTemperature, false),

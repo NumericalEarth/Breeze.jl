@@ -174,7 +174,7 @@ end
 @testset "Time stepping with face-flux scalar advection [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     label, scheme = first(face_flux_test_schemes(FT))
-    reference = face_flux_test_model(FT, :flat, scheme)
+    reference = face_flux_test_model(FT, :flat, scheme; face_flux_scalar_advection=false)
     model = face_flux_test_model(FT, :flat, scheme; face_flux_scalar_advection=true)
     @test isnothing(reference.timestepper.scalar_mass_fluxes)
     @test model.timestepper.scalar_mass_fluxes isa NamedTuple{(:scalar, :transport)}
@@ -197,12 +197,18 @@ end
     end
 
     @test_throws ArgumentError face_flux_test_model(FT, :flat, scheme; face_flux_scalar_advection=true, post_loop_scalar_tendencies=false)
+
+    # The faster paths are the defaults, but for tendencies built before the loop, which have no face fluxes
+    default = face_flux_test_model(FT, :flat, scheme).timestepper
+    @test default.scalar_mass_fluxes isa NamedTuple{(:scalar, :transport)}
+    @test default.limiter_update isa Breeze.AtmosphereModels.SharedStencilLimiterUpdate
+    @test isnothing(face_flux_test_model(FT, :flat, scheme; post_loop_scalar_tendencies=false).timestepper.scalar_mass_fluxes)
 end
 
 @testset "Limiter updates [$(FT), $kind]" for FT in test_float_types(), kind in (:flat, :terrain, :slice)
     Oceananigans.defaults.FloatType = FT
     label, scheme = first(face_flux_test_schemes(FT))
-    reference = face_flux_test_model(FT, kind, scheme)
+    reference = face_flux_test_model(FT, kind, scheme; shared_limiter_stencils=false)
     shared = face_flux_test_model(FT, kind, scheme; shared_limiter_stencils=true)
     @test isnothing(reference.timestepper.limiter_update)
     @test shared.timestepper.limiter_update isa Breeze.AtmosphereModels.SharedStencilLimiterUpdate
@@ -230,7 +236,7 @@ end
 @testset "Storage of the face fluxes [$(FT), $kind]" for FT in test_float_types(), kind in (:flat, :terrain, :slice)
     Oceananigans.defaults.FloatType = FT
     label, scheme = first(face_flux_test_schemes(FT))
-    reference = face_flux_test_model(FT, kind, scheme)
+    reference = face_flux_test_model(FT, kind, scheme; face_flux_scalar_advection=false, shared_limiter_stencils=false)
     model = face_flux_test_model(FT, kind, scheme; face_flux_scalar_advection=true)
     poisoned = face_flux_test_model(FT, kind, scheme; face_flux_scalar_advection=true)
 

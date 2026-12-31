@@ -14,7 +14,7 @@ using Breeze.RoundingTreatments: rounding_error
 
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
 using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
-using Oceananigans.Architectures: ReactantState
+using Oceananigans.Architectures: ReactantState, child_architecture
 using Oceananigans.Grids: topology, Periodic, Flat
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
 using Oceananigans.Utils: launch!, KernelParameters, sum_of_velocities, AdaptiveVerticallyImplicitDiscretization
@@ -58,7 +58,7 @@ struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS,
     residual :: RS # what the rounded stage states of the acoustic prognostics lack of the exact ones (see `stage_residual_storage`); `nothing` when no stage recombines increments
     transport_mass_fluxes :: MF # the correction of the scalars' recombined mass fluxes (see `ScalarMassFluxCorrection`); `nothing` when no stage corrects them
     stage :: Base.RefValue{MS} # the MultirateStage whose tendencies are being built or applied
-    scalar_mass_fluxes :: FF # scratch for the scalars' mass fluxes, computed once per face (see `FaceFluxScalarTendencies`); `nothing` unless `face_flux_scalar_advection`
+    scalar_mass_fluxes :: FF # scratch for the scalars' mass fluxes, computed once per face (see `FaceFluxScalarTendencies`); `nothing` without `face_flux_scalar_advection`
     limiter_update :: LU # how the bounds-preserving limiters are refreshed (see `SharedStencilLimiterUpdate`); `nothing` for Oceananigans' update at every stage
     sedimentation_layout :: SK # how the kernels of the condensates' sedimentation of energy traverse the grid (see `CellwiseSedimentation`)
 end
@@ -105,22 +105,24 @@ tendency build, including its `TendencyCallsite` callbacks, runs at the start of
 its `Δt` is known. Both modes are described in the
 [Compressible dynamics](@ref Compressible-section) section of the documentation.
 
-`face_flux_scalar_advection = true` computes the advective mass fluxes of each moisture and tracer
-field once per face, into three face fields the scalars share, and differences them in the
-tendency kernel (see `FaceFluxScalarTendencies`), instead of reconstructing the fluxes through
-both faces of every cell in that kernel. The fluxes take workspaces of the acoustic loop. On
-terrain-following grids these also hold the horizontal mass fluxes of the air, formed once per stage
-for all the scalars, and nothing is allocated; on other grids the horizontal fluxes take two fields
-of their own. The tendencies agree to rounding. It needs `post_loop_scalar_tendencies = true`.
+The next three options each choose between two paths that agree to rounding, and default to the faster
+one. On `ReactantState`, where they are not timed, they default to the other.
 
-`shared_limiter_stencils = true` refreshes the limiter of bounds-preserving WENO from one evaluation
-of the smoothness indicators per cell and direction for both of the cell's edge values, which
-differs from the default by rounding (see `SharedStencilLimiterUpdate`).
+`face_flux_scalar_advection = true` (default with `post_loop_scalar_tendencies = true`, which it needs)
+computes the advective mass fluxes of each moisture and tracer field once per face, into three face
+fields the scalars share, and differences them in the tendency kernel (see `FaceFluxScalarTendencies`);
+`false` reconstructs the fluxes through both faces of every cell in that kernel. The fluxes take
+workspaces of the acoustic loop. On terrain-following grids these also hold the horizontal mass fluxes
+of the air, formed once per stage for all the scalars, and nothing is allocated; on other grids the
+horizontal fluxes take two fields of their own.
+
+`shared_limiter_stencils = true` (default) refreshes the limiter of bounds-preserving WENO from one
+evaluation of the smoothness indicators per cell and direction for both of the cell's edge values
+(see `SharedStencilLimiterUpdate`); `false` evaluates them once for each edge value.
 
 `sedimentation_layout` sets how the kernels that sediment the condensates' energy traverse the grid:
-`CellwiseSedimentation()` (default) forms the fluxes through both faces of every cell, and
-`ColumnwiseSedimentation()` loops over each column and forms them once per face. The two agree to
-rounding.
+`ColumnwiseSedimentation()` (default) loops over each column and forms the fluxes once per face, and
+`CellwiseSedimentation()` forms the fluxes through both faces of every cell.
 
 `moisture_forcing_names` names the moisture and condensate densities, whose tendencies the loop's
 pressure ramps with; `AtmosphereModel` provides them. With `nothing`, the time stepper cannot tell
@@ -158,9 +160,9 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                     cache_advecting_state = false,
                                     relinearize_stages = false,
                                     post_loop_scalar_tendencies = true,
-                                    face_flux_scalar_advection = false,
-                                    shared_limiter_stencils = false,
-                                    sedimentation_layout = CellwiseSedimentation(),
+                                    face_flux_scalar_advection = nothing,
+                                    shared_limiter_stencils = nothing,
+                                    sedimentation_layout = nothing,
                                     moisture_forcing_names = nothing,
                                     microphysical_names = (),
                                     Gⁿ = map(similar, prognostic_fields),
@@ -196,6 +198,12 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
               "the slow tendencies of earlier stages were split against a different fast operator."
     end
 
+    # Unset, these options take the faster path where it is supported and known to be faster.
+    child_arch = child_architecture(arch)
+    face_fluxes = something(face_flux_scalar_advection, face_fluxes_by_default(scalar_tendencies, child_arch))
+    shared_stencils = something(shared_limiter_stencils, shared_limiter_stencils_by_default(child_arch))
+    sedimentation_layout = something(sedimentation_layout, default_sedimentation_layout(child_arch))
+
     residual = recombines_stage_increments(tableau) ? stage_residual_storage(grid, dynamics, substepper) : nothing
     transport_mass_fluxes = transport_mass_flux_storage(scalar_tendencies, grid, tableau)
 
@@ -203,9 +211,9 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                       rounding, Uⁿ, accumulators, fast_tendency, scalar_tendencies, step_start,
                                       transport_density_accumulator_storage(storage, grid, U⁰, fold, s), residual, transport_mass_fluxes,
                                       Ref(stage_ref_value(arch, storage, rounding, stage)),
-                                      scalar_mass_flux_storage(face_flux_scalar_advection, scalar_tendencies, grid, substepper),
-                                      scalar_limiter_update(shared_limiter_stencils),
-                                      validate_sedimentation_layout(sedimentation_layout, arch))
+                                      scalar_mass_flux_storage(face_fluxes, scalar_tendencies, grid, substepper),
+                                      scalar_limiter_update(shared_stencils),
+                                      validate_sedimentation_layout(sedimentation_layout, child_arch))
 end
 
 # The stage stored in the `stage` ref. Its times have the type of the clock's `last_Δt`, a device
@@ -1557,6 +1565,17 @@ scalar_limiter_update(shared_stencils::Bool) = shared_stencils ? SharedStencilLi
 
 AtmosphereModels.scalar_limiter_update(ts::MultirateInfinitesimalStep) = ts.limiter_update
 AtmosphereModels.sedimentation_kernel_layout(ts::MultirateInfinitesimalStep) = ts.sedimentation_layout
+
+# The defaults of the options with a faster path. They are timed on CPUs and GPUs, not on `ReactantState`.
+face_fluxes_by_default(scalar_tendencies, arch) = false
+face_fluxes_by_default(::PostLoopScalarTendencies, arch) = true
+face_fluxes_by_default(::PostLoopScalarTendencies, ::ReactantState) = false
+
+shared_limiter_stencils_by_default(arch) = true
+shared_limiter_stencils_by_default(::ReactantState) = false
+
+default_sedimentation_layout(arch) = ColumnwiseSedimentation()
+default_sedimentation_layout(::ReactantState) = CellwiseSedimentation()
 
 validate_sedimentation_layout(layout, arch) = layout
 
