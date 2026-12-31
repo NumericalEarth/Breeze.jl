@@ -32,10 +32,12 @@ struct Example
     build_always::Bool
     # Whether the example needs to use the GPU;
     gpu::Bool
+    # Number of default threads of the Julia process that runs the example
+    threads::Int
 end
 
-Example(title::String, basename::String; build_always::Bool, gpu::Bool) =
-    Example(title, basename, build_always, gpu)
+Example(title::String, basename::String; build_always::Bool, gpu::Bool, threads::Int=1) =
+    Example(title, basename, build_always, gpu, threads)
 
 examples = [
     Example("Stratified dry thermal bubble", "dry_thermal_bubble"; build_always=true, gpu=false),
@@ -50,7 +52,7 @@ examples = [
     Example("Inertia gravity wave: many time steppers", "inertia_gravity_wave"; build_always=true, gpu=false),
     Example("Neutral atmospheric boundary layer", "neutral_atmospheric_boundary_layer"; build_always=false, gpu=true),
     Example("Single column radiation", "single_column_radiation"; build_always=true, gpu=false),
-    Example("Single-column boundary layer with a prognostic-TKE closure", "single_column_tke_boundary_layer"; build_always=true, gpu=false),
+    Example("Single-column boundary layer with a prognostic-TKE closure", "single_column_tke_boundary_layer"; build_always=true, gpu=false, threads=2),
     Example("Single-column ensemble", "single_column_ensemble"; build_always=true, gpu=false),
     Example("Stationary parcel model", "stationary_parcel_model"; build_always=true, gpu=false),
     Example("Rising dry and cloudy parcels", "rising_parcels"; build_always=true, gpu=false),
@@ -93,7 +95,8 @@ launch_rank(example) = something(findfirst(==(example.basename), slowest_example
     script_file = example.basename * ".jl"
     script_path = joinpath(examples_src_dir, script_file)
     Threads.@spawn :interactive Base.acquire(example.gpu ? gpu_semaphore : cpu_semaphore) do
-        run(`$(Base.julia_cmd()) --color=yes --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "literate.jl")) $(script_path) $(literated_dir)`)
+        threads = example.threads > 1 ? `--threads=$(example.threads)` : ``
+        run(`$(Base.julia_cmd()) --color=yes $threads --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "literate.jl")) $(script_path) $(literated_dir)`)
     end
 end
 
