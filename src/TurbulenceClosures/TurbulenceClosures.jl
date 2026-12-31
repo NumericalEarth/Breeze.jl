@@ -160,7 +160,10 @@ end
 @inline 𝒯_wy(i, j, k, grid, ρ, args...) = ℑyzᵃᶠᶠ(i, j, k, grid, ρ) * _viscous_flux_wy(i, j, k, grid, args...)
 @inline 𝒯_wz(i, j, k, grid, ρ, args...) = @inbounds ρ[i, j, k]     * _viscous_flux_wz(i, j, k, grid, args...)
 
-@inline function AtmosphereModels.∂ⱼ_𝒯₁ⱼ(i, j, k, grid, ρᵣ, closure::AbstractTurbulenceClosure, closure_fields, clock, model_fields, buoyancy)
+@inline AtmosphereModels.∂ⱼ_𝒯₁ⱼ(i, j, k, grid, ρᵣ, closure::AbstractTurbulenceClosure, args...) = x_stress_divergence(i, j, k, grid, ρᵣ, closure, args...)
+@inline AtmosphereModels.∂ⱼ_𝒯₂ⱼ(i, j, k, grid, ρᵣ, closure::AbstractTurbulenceClosure, args...) = y_stress_divergence(i, j, k, grid, ρᵣ, closure, args...)
+
+@inline function x_stress_divergence(i, j, k, grid, ρᵣ, closure, closure_fields, clock, model_fields, buoyancy)
     disc = time_discretization(closure)
     return V⁻¹ᶠᶜᶜ(i, j, k, grid) * (
           δxᶠᵃᵃ(i, j, k, grid, Ax_qᶜᶜᶜ, 𝒯_ux, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy)
@@ -168,7 +171,7 @@ end
         + δzᵃᵃᶜ(i, j, k, grid, Az_qᶠᶜᶠ, 𝒯_uz, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy))
 end
 
-@inline function AtmosphereModels.∂ⱼ_𝒯₂ⱼ(i, j, k, grid, ρᵣ, closure::AbstractTurbulenceClosure, closure_fields, clock, model_fields, buoyancy)
+@inline function y_stress_divergence(i, j, k, grid, ρᵣ, closure, closure_fields, clock, model_fields, buoyancy)
     disc = time_discretization(closure)
     return V⁻¹ᶜᶠᶜ(i, j, k, grid) * (
           δxᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶠᶜ, 𝒯_vx, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy)

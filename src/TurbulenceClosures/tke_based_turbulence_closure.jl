@@ -504,6 +504,15 @@ end
 @inline AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid, ρ, closure::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) =
     1 < k < grid.Nz ? zero(grid) : scalar_flux_divergence(i, j, k, grid, ρ, closure, args...)
 
+# The same holds for the stress: of its fluxes only those of horizontal momentum through the bottom and top faces are explicit.
+@inline AtmosphereModels.∂ⱼ_𝒯₁ⱼ(i, j, k, grid, ρ, closure::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) =
+    1 < k < grid.Nz ? zero(grid) : x_stress_divergence(i, j, k, grid, ρ, closure, args...)
+
+@inline AtmosphereModels.∂ⱼ_𝒯₂ⱼ(i, j, k, grid, ρ, closure::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) =
+    1 < k < grid.Nz ? zero(grid) : y_stress_divergence(i, j, k, grid, ρ, closure, args...)
+
+@inline AtmosphereModels.∂ⱼ_𝒯₃ⱼ(i, j, k, grid, ρ, ::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) = zero(grid)
+
 @inline Oceananigans.TurbulenceClosures.viscosity_location(::FlavorOfTKEClosure) = (Center(), Center(), Face())
 @inline Oceananigans.TurbulenceClosures.diffusivity_location(::FlavorOfTKEClosure) = (Center(), Center(), Face())
 
