@@ -1,0 +1,304 @@
+#####
+##### Column kernels that sum the g points as they sweep
+#####
+##### On a GPU, a radiation model that updates its fluxes between solves runs these two kernels instead
+##### of the g-point kernels and sums of `radiative_transfer_kernels.jl`. A work group holds all g points
+##### of a few columns. The fluxes of a few faces at a time go through local memory, where one work item
+##### per face sums them over the g points, in their order. The longwave solver has no scattering, so its
+##### layer coefficients and downwelling flux do not depend on the surface temperature: the response to
+##### it is one more upward flux in the same sweep. Fluxes agree with the g-point kernels to rounding.
+#####
+
+using NumericalRadiation: no_scattering_longwave_sources, shortwave_two_stream_layer
+
+# Measured on an A100 (750 × 75 columns of 134 layers, Float32, climate_32x32): fastest within noise
+const STREAMED_COLUMNS = 2
+const STREAMED_FACES = 8
+const STREAMED_REGISTERS = 128
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The tabulated `gas_model` (on the host) with the tables of all gases in a fixed proportion `mole_fractions`
+to dry air merged into one, or `nothing` where that does not apply. The optical depth is linear in the tables,
+so ``∑ⱼ cⱼ (χⱼ - rⱼ) n`` is one table times the dry air amount `n`, with `rⱼ` the reference mole fractions.
+Water vapor keeps its own table, which also depends on its mole fraction.
+"""
+merge_well_mixed_gases(gas_model, mole_fractions) = nothing
+
+function merge_well_mixed_gases(gas_model::EcCKDTabulatedGasOpticsModel{FT, Names}, mole_fractions) where {FT, Names}
+    Names == ECCKD_GAS_NAMES || return nothing
+    water, ozone = findfirst(==(:H₂O), Names), findfirst(==(:O₃), Names)
+    tables = (; gas_model.longwave_absorption, gas_model.shortwave_absorption)
+    all(table -> size(table, 1) >= 2STREAMED_FACES && all(iszero, view(table, :, water, :, :)), tables) || return nothing
+
+    χ = map(Names) do name
+        name === :dry_air ? 1.0 : name in (:H₂O, :O₃) ? 0.0 : Float64(mole_fractions[name])
+    end
+    reference = Float64.(gas_model.gas_reference_mole_fractions)
+
+    merged = map(tables) do table
+        well_mixed = sum(Float64.(table[:, j:j, :, :]) .* (χ[j] - reference[j]) for j in eachindex(Names))
+        FT.(cat(well_mixed, table[:, ozone:ozone, :, :]; dims = 2))
+    end
+
+    names = fieldnames(typeof(gas_model))
+    fields = NamedTuple{names}(map(name -> getfield(gas_model, name), names))
+    fields = merge(fields, merged, (; gas_reference_mole_fractions = zeros(FT, 2)))
+    arrays = Base.front(Tuple(fields))
+    return EcCKDTabulatedGasOpticsModel{FT, (:dry_air, :O₃), map(typeof, arrays)...}(arrays..., gas_model.stefan_boltzmann)
+end
+
+streams_g_point_sums(arch, rtm) = false
+streams_g_point_sums(::GPU, rtm) = solves_longwave_response(rtm) && !isnothing(rtm.longwave_solver.merged_gas_model)
+
+# The CUDA module when `loop!` is a CUDA kernel, found through Oceananigans' CUDA extension
+function cuda_module(loop!)
+    nameof(typeof(KernelAbstractions.backend(loop!))) === :CUDABackend || return nothing
+    extension = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
+    isnothing(extension) && return nothing
+    CUDA = extension.CUDA
+    return isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA
+end
+
+# KernelAbstractions has no register option, so on CUDA devices this repeats what its backend does, with `maxregs`
+function launch_streamed_kernel!(arch, kernel!, Ng, Nx, rows, args...)
+    Nc = gcd(STREAMED_COLUMNS, Nx)   # whole work groups only, so that every work item reaches the barriers
+    loop! = kernel!(device(arch), StaticSize((Ng, Nc, 1)), StaticSize((Ng, Nx, rows)))
+    args = (convert_to_device(arch, args)..., Val(Ng), Val(STREAMED_FACES), Val(Nc))
+    launch_with_registers!(cuda_module(loop!), loop!, args)
+    return nothing
+end
+
+launch_with_registers!(::Nothing, loop!, args) = loop!(args...)
+
+function launch_with_registers!(cuda::Module, loop!, args)
+    ndrange, _, iterspace, _ = KernelAbstractions.launch_config(loop!, nothing, nothing)
+    context = KernelAbstractions.mkcontext(loop!, ndrange, iterspace)
+    threads = length(KernelAbstractions.workitems(iterspace))
+    blocks = length(KernelAbstractions.blocks(iterspace))
+    kernel_args = map(cuda.cudaconvert, (context, args...))
+    kernel = cuda.cufunction(loop!.f, Tuple{map(Core.Typeof, kernel_args)...}; maxthreads = threads, maxregs = STREAMED_REGISTERS,
+                             always_inline = KernelAbstractions.backend(loop!).always_inline)
+    kernel(kernel_args...; threads, blocks)
+    return nothing
+end
+
+function solve_streamed_columns!(rtm, state, (Nx, rows))
+    arch = architecture(state.grid)
+    longwave, shortwave = rtm.longwave_solver, rtm.shortwave_solver
+    surface, updates = rtm.surface_radiation, rtm.approximate_updates
+    gas_model = longwave.merged_gas_model
+    radii = (rtm.liquid_effective_radius.radius, rtm.ice_effective_radius.radius)
+
+    launch_streamed_kernel!(arch, _streamed_longwave!, length(gas_model.longwave_weights), Nx, rows,
+                            rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
+                            updates.upwelling_longwave_response, updates.downwelling_longwave_response,
+                            rtm.atmospheric_state, Nx, state.row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
+                            surface.surface_temperature, surface_temperature_bounds(rtm), surface.surface_emissivity, radii...)
+
+    launch_streamed_kernel!(arch, _streamed_shortwave!, length(gas_model.shortwave_weights), Nx, rows,
+                            rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
+                            rtm.atmospheric_state, Nx, state.row_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
+                            shortwave.solar_constant, surface.direct_surface_albedo, surface.diffuse_surface_albedo, radii...)
+    return nothing
+end
+
+@inline longwave_layer_depth(o::LayerOptics{Longwave}, g, k) = begin
+    w, c = o.workspace, o.column
+    gases = layer_gas_amounts(stored_layer_gases(c, k, w), o.mole_fractions)
+    stencil = stored_layer_stencil(c, k, w.stencil)
+    longwave_optical_depth(o.gas_model, g, gases, stencil) +
+        cloud_absorption_optical_depth(o.liquid_cloud, g, o.liquid_bracket, stored_water_path(c, k, w.liquid_water_path)) +
+        cloud_absorption_optical_depth(o.ice_cloud, g, o.ice_bracket, stored_water_path(c, k, w.ice_water_path))
+end
+
+# GPU only: a work group holds all Ng g points (first dimension) of Nc columns. Fluxes of CH faces at a time go
+# through local memory, and work item g then sums face g of the chunk over the g points, in their order.
+@kernel function _streamed_longwave!(F_up, F_dn, R_up, R_dn, workspace, Nx, row_offset, gas_model, cloud, χ, T₀, bounds,
+                                     emissivity, rˡ, rⁱ, ::Val{Ng}, ::Val{CH}, ::Val{Nc}) where {Ng, CH, Nc}
+    FT = eltype(workspace)
+    tile = @localmem eltype(workspace) (Ng + 1, 2CH, Nc)
+    g, i, jᵇ = @index(Global, NTuple)
+    _, q, _ = @index(Local, NTuple)
+    j = jᵇ + row_offset
+    c = batch_column(i, jᵇ, Nx)
+    N = number_of_layers(workspace)
+    Nf = size(F_up, 3)
+    Nₑ = N + 1 - Nf
+    weights = gas_model.longwave_weights
+    𝒯 = workspace.transmittance
+    S = workspace.reflectance
+    optics = LayerOptics(Longwave(), gas_model, workspace, χ, cloud, rˡ, rⁱ, c)
+
+    down = zero(FT)
+    B = planck_source(gas_model, g, c, 1, workspace)
+    for k in 1:Nₑ
+        B₊ = planck_source(gas_model, g, c, k + 1, workspace)
+        t, _, s = no_scattering_longwave_sources(FT, longwave_layer_depth(optics, g, k), B, B₊)
+        down = down * t + s
+        B = B₊
+    end
+    for m₀ in 0:CH:Nf-1
+        for s in 1:CH
+            m = m₀ + s
+            if m <= Nf
+                @inbounds tile[g, s, q] = down
+                if m < Nf
+                    k = Nₑ + m
+                    B₊ = planck_source(gas_model, g, c, k + 1, workspace)
+                    t, u, d = no_scattering_longwave_sources(FT, longwave_layer_depth(optics, g, k), B, B₊)
+                    @inbounds 𝒯[g, c, k] = t
+                    @inbounds S[g, c, k] = u
+                    down = down * t + d
+                    B = B₊
+                end
+            end
+        end
+        @synchronize
+        if g <= CH && m₀ + g <= Nf
+            a = zero(FT)
+            for h in 1:Ng
+                @inbounds a += convert(FT, weights[h]) * tile[h, g, q]
+            end
+            @inbounds F_dn[i, j, Nf + 1 - m₀ - g] = -a
+            @inbounds R_dn[i, j, Nf + 1 - m₀ - g] = -a
+        end
+        @synchronize
+    end
+
+    @inbounds ε = emissivity[i, j, 1]
+    @inbounds T = T₀[i, j, 1]
+    up = TabulatedSurfaceEmission(gas_model, T; emissivity = ε)[g] + (1 - ε) * down
+    up′ = TabulatedSurfaceEmission(gas_model, perturbed_surface_temperature(T, bounds); emissivity = ε)[g] + (1 - ε) * down
+    for m₀ in 0:CH:Nf-1
+        for s in 1:CH
+            kᶠ = m₀ + s
+            if kᶠ <= Nf
+                @inbounds tile[g, s, q] = up
+                @inbounds tile[g, CH + s, q] = up′
+                if kᶠ < Nf
+                    k = N + 1 - kᶠ
+                    @inbounds t = 𝒯[g, c, k]
+                    @inbounds u = S[g, c, k]
+                    up = up * t + u
+                    up′ = up′ * t + u
+                end
+            end
+        end
+        @synchronize
+        if g <= 2CH
+            s = ifelse(g > CH, g - CH, g)
+            if m₀ + s <= Nf
+                a = zero(FT)
+                for h in 1:Ng
+                    @inbounds a += convert(FT, weights[h]) * tile[h, g, q]
+                end
+                if g > CH
+                    @inbounds R_up[i, j, m₀ + s] = a
+                else
+                    @inbounds F_up[i, j, m₀ + s] = a
+                end
+            end
+        end
+        @synchronize
+    end
+end
+
+@kernel function _streamed_shortwave!(F_up, F_dn, workspace, Nx, row_offset, gas_model, cloud, χ, S₀, α_dir, α_dif,
+                                      rˡ, rⁱ, ::Val{Ng}, ::Val{CH}, ::Val{Nc}) where {Ng, CH, Nc}
+    FT = eltype(workspace)
+    tile = @localmem eltype(workspace) (Ng + 1, 2CH, Nc)
+    g, i, jᵇ = @index(Global, NTuple)
+    _, q, _ = @index(Local, NTuple)
+    j = jᵇ + row_offset
+    c = batch_column(i, jᵇ, Nx)
+    N = number_of_layers(workspace)
+    Nf = size(F_up, 3)
+    Nₑ = N + 1 - Nf
+    weights = gas_model.shortwave_weights
+    @inbounds μ = workspace.cos_zenith[column_index(i, j, Nx)]
+    sunlit = μ > 0
+    μ₀ = max(μ, sqrt(eps(FT)))
+    normal = solar_constant_at(S₀, i, j) * μ / μ₀
+    R, 𝒯, Rd, 𝒯d, D, A, S = workspace.reflectance, workspace.transmittance, workspace.direct_reflectance,
+                            workspace.direct_diffuse_transmittance, workspace.direct_flux, workspace.stack_albedo, workspace.source
+    if sunlit
+        optics = LayerOptics(Shortwave(), gas_model, workspace, χ, cloud, rˡ, rⁱ, c)
+        direct = normal
+        @inbounds for k in 1:N
+            τₐ, τₛ, 𝒢 = optics(g, k)
+            τₐ = max(τₐ, zero(FT)); τₛ = max(τₛ, zero(FT)); τ = τₐ + τₛ
+            ω = ifelse(τ == zero(FT), zero(FT), τₛ / τ)
+            R[g, c, k], 𝒯[g, c, k], Rd[g, c, k], 𝒯d[g, c, k], b = shortwave_two_stream_layer(FT, μ₀, τ, ω, clamp(𝒢, -one(FT), one(FT)))
+            direct *= b
+            D[g, c, k] = direct
+        end
+        @inbounds below = α_dif[i, j, 1]
+        @inbounds src = α_dir[i, j, 1] * direct * μ₀
+        @inbounds A[g, c, N + 1] = below
+        @inbounds S[g, c, N + 1] = src
+        @inbounds for n in 1:N
+            k = N + 1 - n
+            r, t = R[g, c, k], 𝒯[g, c, k]
+            above = k == 1 ? normal : D[g, c, k - 1]
+            e = inv(one(FT) - below * r)
+            ub = src + below * 𝒯d[g, c, k] * above
+            src = Rd[g, c, k] * above + t * ub * e
+            below = r + t * t * below * e
+            A[g, c, k] = below
+            S[g, c, k] = src
+        end
+    end
+    diffuse = zero(FT)
+    above = normal
+    fu = zero(FT)
+    fd = zero(FT)
+    if sunlit
+        @inbounds fu = S[g, c, 1]
+        fd = normal * μ₀
+        @inbounds for k in 1:Nₑ
+            below, r, s⁺, here = A[g, c, k + 1], R[g, c, k], S[g, c, k + 1], D[g, c, k]
+            diffuse = (𝒯[g, c, k] * diffuse + r * s⁺ + 𝒯d[g, c, k] * above) * inv(one(FT) - below * r)
+            fu = below * diffuse + s⁺
+            fd = diffuse + here * μ₀
+            above = here
+        end
+    end
+    for m₀ in 0:CH:Nf-1
+        for s in 1:CH
+            m = m₀ + s
+            if m <= Nf
+                @inbounds tile[g, s, q] = fu
+                @inbounds tile[g, CH + s, q] = fd
+                if m < Nf && sunlit
+                    k = Nₑ + m
+                    @inbounds below, r, s⁺, here = A[g, c, k + 1], R[g, c, k], S[g, c, k + 1], D[g, c, k]
+                    @inbounds diffuse = (𝒯[g, c, k] * diffuse + r * s⁺ + 𝒯d[g, c, k] * above) * inv(one(FT) - below * r)
+                    fu = below * diffuse + s⁺
+                    fd = diffuse + here * μ₀
+                    above = here
+                end
+            end
+        end
+        @synchronize
+        if g <= 2CH
+            s = ifelse(g > CH, g - CH, g)
+            m = m₀ + s
+            if m <= Nf
+                a = zero(FT)
+                if sunlit
+                    for h in 1:Ng
+                        @inbounds a += convert(FT, weights[h]) * tile[h, g, q]
+                    end
+                end
+                if g > CH
+                    @inbounds F_dn[i, j, Nf + 1 - m] = -a
+                else
+                    @inbounds F_up[i, j, Nf + 1 - m] = a
+                end
+            end
+        end
+        @synchronize
+    end
+end

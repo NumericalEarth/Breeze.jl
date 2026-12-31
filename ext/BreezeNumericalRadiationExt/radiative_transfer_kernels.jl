@@ -91,6 +91,8 @@ second time at the perturbed surface temperature, into the longwave responses.
 function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
     grid = state.grid
     arch = architecture(grid)
+    streams_g_point_sums(arch, rtm) && return solve_streamed_columns!(rtm, state, batch_size)
+
     workspace = rtm.atmospheric_state
     longwave = rtm.longwave_solver
     shortwave = rtm.shortwave_solver

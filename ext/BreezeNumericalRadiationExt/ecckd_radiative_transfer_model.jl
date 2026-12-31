@@ -12,12 +12,14 @@ Fields:
 - `cloud`: Longwave cloud optics, or `nothing` for clear sky
 - `weights`: Longwave spectral weights
 - `mole_fractions`: Mole fractions of the well-mixed gases relative to dry air
+- `merged_gas_model`: `gas_model` with the well-mixed gases in one table, for the GPU's streamed kernels, or `nothing`
 """
-struct EcCKDLongwave{M, C, W, FT}
+struct EcCKDLongwave{M, C, W, FT, G}
     gas_model :: M
     cloud :: C
     weights :: W
     mole_fractions :: NamedTuple{(:CO₂, :CH₄, :N₂O, :CFC₁₁, :CFC₁₂), NTuple{5, FT}}
+    merged_gas_model :: G
 end
 
 """
@@ -247,7 +249,8 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                       CFC₁₁ = convert(FT, background_atmosphere.CFC₁₁),
                       CFC₁₂ = convert(FT, background_atmosphere.CFC₁₂))
 
-    longwave = EcCKDLongwave(gas_model, longwave_cloud, gas_model.longwave_weights, mole_fractions)
+    merged_gas_model = arch isa GPU ? adapt(array_type(arch){FT}, merge_well_mixed_gases(adapt(Array, host_gas_model), mole_fractions)) : nothing
+    longwave = EcCKDLongwave(gas_model, longwave_cloud, gas_model.longwave_weights, mole_fractions, merged_gas_model)
     shortwave = EcCKDShortwave(gas_model, shortwave_cloud, gas_model.shortwave_weights, solar_constant)
 
     upwelling_longwave_flux = ZFaceField(grid)
