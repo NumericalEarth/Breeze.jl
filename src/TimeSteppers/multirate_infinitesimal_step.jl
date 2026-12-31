@@ -1,5 +1,5 @@
 using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_fields, SplitScalarTendencies,
-                               FaceFluxScalarTendencies, ScalarLimiterUpdate,
+                               FaceFluxScalarTendencies, SharedStencilLimiterUpdate,
                                CellwiseSedimentation, ColumnwiseSedimentation,
                                moisture_prognostic_name, microphysical_velocities, nonadvective_scalar_tendency,
                                div_ρUc, advective_tendency_storage, launch_split_scalar_tendency!,
@@ -59,7 +59,7 @@ struct MultirateInfinitesimalStep{TB, SL, U0, TG, TI, AS, R, UN, AC, FC, ST, SS,
     transport_mass_fluxes :: MF # the correction of the scalars' recombined mass fluxes (see `ScalarMassFluxCorrection`); `nothing` when no stage corrects them
     stage :: Base.RefValue{MS} # the MultirateStage whose tendencies are being built or applied
     scalar_mass_fluxes :: FF # scratch for the scalars' mass fluxes, computed once per face (see `FaceFluxScalarTendencies`); `nothing` unless `face_flux_scalar_advection`
-    limiter_update :: LU # how the bounds-preserving limiters are refreshed (see `ScalarLimiterUpdate`); `nothing` for Oceananigans' update at every stage
+    limiter_update :: LU # how the bounds-preserving limiters are refreshed (see `SharedStencilLimiterUpdate`); `nothing` for Oceananigans' update at every stage
     sedimentation_layout :: SK # how the kernels of the condensates' sedimentation of energy traverse the grid (see `CellwiseSedimentation`)
 end
 
@@ -114,9 +114,7 @@ needs `post_loop_scalar_tendencies = true`.
 
 `shared_limiter_stencils = true` refreshes the limiter of bounds-preserving WENO from one evaluation
 of the smoothness indicators per cell and direction for both of the cell's edge values, which
-differs from the default by rounding. `limiter_stages = :last` limits the last stage of each step
-alone, which changes the scheme and gives up the guarantee of the bounds (see
-`ScalarLimiterUpdate`).
+differs from the default by rounding (see `SharedStencilLimiterUpdate`).
 
 `sedimentation_layout` sets how the kernels that sediment the condensates' energy traverse the grid:
 `CellwiseSedimentation()` (default) forms the fluxes through both faces of every cell, and
@@ -161,7 +159,6 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                     post_loop_scalar_tendencies = true,
                                     face_flux_scalar_advection = false,
                                     shared_limiter_stencils = false,
-                                    limiter_stages = :all,
                                     sedimentation_layout = CellwiseSedimentation(),
                                     moisture_forcing_names = nothing,
                                     microphysical_names = (),
@@ -206,7 +203,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                       transport_density_accumulator_storage(storage, grid, U⁰, fold, s), residual, transport_mass_fluxes,
                                       Ref(stage_ref_value(arch, storage, rounding, stage)),
                                       scalar_mass_flux_storage(face_flux_scalar_advection, scalar_tendencies, grid),
-                                      scalar_limiter_update(shared_limiter_stencils, limiter_stages),
+                                      scalar_limiter_update(shared_limiter_stencils),
                                       validate_sedimentation_layout(sedimentation_layout, arch))
 end
 
@@ -1555,8 +1552,7 @@ end
 post_loop_scalar_tendency_kernel(ts::MultirateInfinitesimalStep, model) =
     face_flux_build(ts.scalar_mass_fluxes, post_loop_scalar_tendency_kernel(ts.storage, ts, model))
 
-scalar_limiter_update(shared_stencils::Bool, stages::Symbol) =
-    shared_stencils || stages !== :all ? ScalarLimiterUpdate(shared_stencils, stages) : nothing
+scalar_limiter_update(shared_stencils::Bool) = shared_stencils ? SharedStencilLimiterUpdate() : nothing
 
 AtmosphereModels.scalar_limiter_update(ts::MultirateInfinitesimalStep) = ts.limiter_update
 AtmosphereModels.sedimentation_kernel_layout(ts::MultirateInfinitesimalStep) = ts.sedimentation_layout
@@ -1566,8 +1562,6 @@ validate_sedimentation_layout(layout, arch) = layout
 # A traced kernel takes no data-dependent branch
 validate_sedimentation_layout(::ColumnwiseSedimentation, ::ReactantState) =
     throw(ArgumentError("ColumnwiseSedimentation is not supported on ReactantState; use CellwiseSedimentation()."))
-
-AtmosphereModels.coming_stage(ts::MultirateInfinitesimalStep) = (ts.stage[].index, number_of_stages(ts.tableau))
 
 # With `face_flux_scalar_advection`, the build computes each scalar's mass fluxes once per face
 # and differences them (`FaceFluxScalarTendencies`), whatever it does with the tendency's parts.

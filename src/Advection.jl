@@ -60,9 +60,8 @@ using KernelAbstractions: @index, @kernel
 using ..AtmosphereModels:
     AtmosphereModels,
     FaceFluxScalarTendencies,
-    ScalarLimiterUpdate,
+    SharedStencilLimiterUpdate,
     SplitScalarTendencies,
-    coming_stage,
     advective_tendency_storage,
     div_ρUc,
     launch_scalar_tendency!,
@@ -349,7 +348,7 @@ end
 ##### Refreshing the bounds-preserving limiter
 #####
 
-function AtmosphereModels.update_scalar_advection!(update::ScalarLimiterUpdate, scheme, model, field)
+function AtmosphereModels.update_scalar_advection!(update::SharedStencilLimiterUpdate, scheme, model, field)
     update_adaptive_timestep!(scheme, model)
     update_scalar_limiter!(update, scheme, model, field)
     update_flux_limiter!(scheme, model, field)
@@ -362,16 +361,6 @@ update_scalar_limiter!(update, scheme, model, field) = update_bounds_preserving_
 function update_scalar_limiter!(update, scheme::FixedWeightWENO, model, field)
     isnothing(field) && return nothing
     θ = scheme.bounds.reconstruction_limiter
-    stage, stages = coming_stage(model.timestepper)
-
-    if update.stages === :last && stage != stages
-        # θ = 1 leaves the reconstructions as they are. Nothing else writes θ before the last stage.
-        stage == 1 && fill!(parent(θ), 1)
-        return nothing
-    end
-
-    update.shared_stencils || return update_bounds_preserving_limiter!(scheme, model, field)
-
     grid = model.grid
     launch!(architecture(grid), grid, horizontally_extended_interior_kernel_parameters(grid),
             _compute_shared_stencil_limiter!, θ, grid, scheme, field)

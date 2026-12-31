@@ -117,35 +117,17 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-How a time stepper refreshes the limiter of the bounds-preserving schemes before a tendency
-evaluation, in place of Oceananigans' own update at every evaluation.
-
-- `shared_stencils`: both edge values of a cell are reconstructed from one evaluation of the
-  smoothness indicators of the stencil they share, in each direction (nine indicators per cell
-  instead of eighteen). The limiter differs by rounding.
-- `stages`: `:all` to limit every stage, or `:last` to limit the last stage of each step alone and
-  reconstruct without the limiter in the others. `:last` changes the scheme: the bounds are no
-  longer guaranteed, since the stages before the last one may leave them.
-
-The update is in `Breeze.Advection`.
+An update of the limiter of the bounds-preserving schemes before each tendency evaluation, in place of
+Oceananigans' own: both edge values of a cell are reconstructed from one evaluation of the smoothness
+indicators of the stencil they share, in each direction (nine indicators per cell instead of
+eighteen). The limiter differs by rounding. The update is in `Breeze.Advection`.
 """
-struct ScalarLimiterUpdate
-    shared_stencils :: Bool
-    stages :: Symbol
+struct SharedStencilLimiterUpdate end
 
-    function ScalarLimiterUpdate(shared_stencils, stages)
-        stages in (:all, :last) || throw(ArgumentError("limiter stages must be :all or :last, got $(repr(stages))"))
-        return new(shared_stencils, stages)
-    end
-end
-
-# The `ScalarLimiterUpdate` of a time stepper, or `nothing` for Oceananigans' update
+# The `SharedStencilLimiterUpdate` of a time stepper, or `nothing` for Oceananigans' update
 scalar_limiter_update(timestepper) = nothing
 
 update_scalar_advection!(::Nothing, scheme, model, field) = Oceananigans.Advection.update_advection!(scheme, model, field)
-
-# The stage the next tendency evaluation feeds, and the number of stages
-coming_stage(timestepper) = (1, 1)
 
 # The specific field each scheme reconstructs, keyed like `advection`. `momentum` limits
 # nothing; the rest name a scalar Breeze advects as a mass fraction.
