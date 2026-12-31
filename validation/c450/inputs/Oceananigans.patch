@@ -1,0 +1,1781 @@
+diff --git a/src/Advection/implicit_vertical_advection.jl b/src/Advection/implicit_vertical_advection.jl
+index 3535c2278..cbfa0ed93 100644
+--- a/src/Advection/implicit_vertical_advection.jl
++++ b/src/Advection/implicit_vertical_advection.jl
+@@ -6,6 +6,14 @@ using Oceananigans.Operators: Az, V⁻¹, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃ
+ @inline vertical_scheme(advection::VectorInvariant) = advection.vertical_advection_scheme
+ @inline vertical_scheme(advection::FluxFormAdvection) = advection.z
+
++# The scheme whose symmetric interpolation gives the vertical transport at `u` and `v` points. The explicit flux, the
++# explicit fraction and the implicit coefficients must all use it. A self-upwinded `VectorInvariant` takes it from the
++# `cross_scheme` of its divergence flux, so that the two cancel discretely.
++@inline transport_scheme(advection) = vertical_scheme(advection)
++@inline transport_scheme(vi::VectorInvariantSelfVerticalUpwinding) = transport_scheme(vi, vi.vertical_advection_scheme)
++@inline transport_scheme(vi::VectorInvariant, vertical) = vertical
++@inline transport_scheme(vi::VectorInvariant, ::UpwindScheme) = vi.upwinding.cross_scheme
++
+ #####
+ ##### Implicit vertical velocity: wⁱ = w - wᵉ = w * (1 - 1/f(α, cfl))
+ #####
+@@ -100,8 +108,8 @@ const AdvectionOrNothing = Union{Nothing, AbstractAdvectionScheme}
+
+ # Upper diagonal: coefficient of q_{k+1} in the tridiagonal system
+ @inline function implicit_advection_upper_diagonal(i, j, k, grid, advection::AIVA, w, Δt, ℓx, ℓy, ℓz::Center, density=nothing)
+-    scheme = vertical_scheme(advection)
+-    td  = TimeSteppers.time_discretization(scheme)
++    scheme = transport_scheme(advection)
++    td  = TimeSteppers.time_discretization(vertical_scheme(advection))
+     wⁱ  = implicit_vertical_velocity(ℓx, ℓy, i, j, k+1, grid, scheme, td, w)
+     Azᵢ = Az(i, j, k+1, grid, ℓx, ℓy, Face())
+     ρᶠ  = densityᶜᶜᶠ(i, j, k+1, grid, density)
+@@ -113,8 +121,8 @@ end
+ # Lower diagonal: coefficient of q_{k-1} in the tridiagonal system
+ # Uses k′ = k-1 indexing convention (LinearAlgebra.Tridiagonal convention, matching ivd_lower_diagonal)
+ @inline function implicit_advection_lower_diagonal(i, j, k′, grid, advection::AIVA, w, Δt, ℓx, ℓy, ℓz::Center, density=nothing)
+-    scheme = vertical_scheme(advection)
+-    td  = TimeSteppers.time_discretization(scheme)
++    scheme = transport_scheme(advection)
++    td  = TimeSteppers.time_discretization(vertical_scheme(advection))
+     k   = k′ + 1
+     wⁱ  = implicit_vertical_velocity(ℓx, ℓy, i, j, k, grid, scheme, td, w)
+     Azᵢ = Az(i, j, k, grid, ℓx, ℓy, Face())
+@@ -125,8 +133,8 @@ end
+ end
+
+ @inline function implicit_advection_diagonal(i, j, k, grid, advection::AIVA, w, Δt, ℓx, ℓy, ℓz::Center, density=nothing)
+-    scheme = vertical_scheme(advection)
+-    td     = TimeSteppers.time_discretization(scheme)
++    scheme = transport_scheme(advection)
++    td     = TimeSteppers.time_discretization(vertical_scheme(advection))
+     wⁱ⁺ = implicit_vertical_velocity(ℓx, ℓy, i, j, k+1, grid, scheme, td, w)
+     wⁱ⁻ = implicit_vertical_velocity(ℓx, ℓy, i, j, k,   grid, scheme, td, w)
+
+diff --git a/src/Advection/vector_invariant_self_upwinding.jl b/src/Advection/vector_invariant_self_upwinding.jl
+index 9c6709706..11406a047 100644
+--- a/src/Advection/vector_invariant_self_upwinding.jl
++++ b/src/Advection/vector_invariant_self_upwinding.jl
+@@ -80,6 +80,18 @@ end
+     return conditional_flux(i, j, k, grid, Center(), Face(), Face(), zero(grid), w̃ * vᴿ)
+ end
+
++# Adaptive implicit vertical advection: the explicit part is the same flux scaled by the explicit fraction of the same
++# transport, which the implicit part also takes (see `transport_scheme`)
++@inline function self_upwinding_flux_Wu(i, j, k, grid, scheme, vertical_scheme::UpwindScheme, td::AdaptiveVerticallyImplicitDiscretization, W, u)
++    s = explicit_velocity_scaleᶠᶜᶠ(i, j, k, grid, scheme.upwinding.cross_scheme, td, W)
++    return s * self_upwinding_flux_Wu(i, j, k, grid, scheme, vertical_scheme, ExplicitTimeDiscretization(), W, u)
++end
++
++@inline function self_upwinding_flux_Wv(i, j, k, grid, scheme, vertical_scheme::UpwindScheme, td::AdaptiveVerticallyImplicitDiscretization, W, v)
++    s = explicit_velocity_scaleᶜᶠᶠ(i, j, k, grid, scheme.upwinding.cross_scheme, td, W)
++    return s * self_upwinding_flux_Wv(i, j, k, grid, scheme, vertical_scheme, ExplicitTimeDiscretization(), W, v)
++end
++
+ #####
+ ##### Self Upwinding of Kinetic Energy Gradient
+ #####
+diff --git a/src/Coriolis/spherical_coriolis.jl b/src/Coriolis/spherical_coriolis.jl
+index 16750807c..5ee529c96 100644
+--- a/src/Coriolis/spherical_coriolis.jl
++++ b/src/Coriolis/spherical_coriolis.jl
+@@ -168,16 +168,18 @@ const CubePanel = ConformalCubedSpherePanelGridOfSomeKind
+     return (hack_cosd(φ) * hack_cosd(λ), hack_cosd(φ) * hack_sind(λ), hack_sind(φ))
+ end
+
+-# z component of the unit tangent at `x` along the chord from vertex `(i, j)` to vertex `(i′, j′)`
+-@inline function chord_tangent_z(i, j, i′, j′, grid, x)
+-    a = unit_position(i, j, grid, face, face)
+-    b = unit_position(i′, j′, grid, face, face)
++# z component of the unit tangent at `x` along the chord from the point `a` to the point `b`
++@inline function chord_tangent_z(a, b, x)
+     c = (b[1] - a[1], b[2] - a[2], b[3] - a[3])
+     r = c[1] * x[1] + c[2] * x[2] + c[3] * x[3]
+     t = (c[1] - r * x[1], c[2] - r * x[2], c[3] - r * x[3])
+     return t[3] / sqrt(t[1]^2 + t[2]^2 + t[3]^2)
+ end
+
++# z component of the unit tangent at `x` along the chord from vertex `(i, j)` to vertex `(i′, j′)`
++@inline chord_tangent_z(i, j, i′, j′, grid, x) =
++    chord_tangent_z(unit_position(i, j, grid, face, face), unit_position(i′, j′, grid, face, face), x)
++
+ # Grid components of the horizontal rotation vector, `f̃ n̂ ⋅ t`, along the face normal of the other velocity
+ @inline tilt_uᶠᶜᵃ(i, j, grid, coriolis) = + 2 * coriolis.rotation_rate * chord_tangent_z(i, j, i, j+1, grid, unit_position(i, j, grid, face, center))
+ @inline tilt_vᶜᶠᵃ(i, j, grid, coriolis) = - 2 * coriolis.rotation_rate * chord_tangent_z(i, j, i+1, j, grid, unit_position(i, j, grid, center, face))
+@@ -196,20 +198,38 @@ end
+     tilt_vᶜᶠᵃ(i, j, grid, coriolis) * ℑzᵃᵃᶜ(i, j, k, grid, y_mean_wᶜᶠᶠ, U[3])
+
+ # The transpose: `T u Δz Az_face / (areas)` on the two u faces and two v faces of the cell, at one cell level
+-@inline function x_tilt_transposeᶠᶜᶜ(i, j, k, grid, coriolis, u)
+-    return @inbounds tilt_uᶠᶜᵃ(i, j, grid, coriolis) * u[i, j, k] * Δzᶠᶜᶜ(i, j, k, grid) * Azᶠᶜᶜ(i, j, k, grid) / cell_areasᶠᶜ(i, j, k, grid)
++@inline x_tilt_transposeᶠᶜᶜ(i, j, k, grid, tilt, u) =
++    @inbounds tilt * u[i, j, k] * Δzᶠᶜᶜ(i, j, k, grid) * Azᶠᶜᶜ(i, j, k, grid) / cell_areasᶠᶜ(i, j, k, grid)
++
++@inline y_tilt_transposeᶜᶠᶜ(i, j, k, grid, tilt, v) =
++    @inbounds tilt * v[i, j, k] * Δzᶜᶠᶜ(i, j, k, grid) * Azᶜᶠᶜ(i, j, k, grid) / cell_areasᶜᶠ(i, j, k, grid)
++
++# The tilts of the west, east, south and north faces of the cell `(i, j)`. They do not depend on the level,
++# and the faces share the four vertices, so each position is evaluated once.
++@inline function cell_face_tilts(i, j, grid, coriolis)
++    sw = unit_position(i,   j,   grid, face, face)
++    se = unit_position(i+1, j,   grid, face, face)
++    nw = unit_position(i,   j+1, grid, face, face)
++    ne = unit_position(i+1, j+1, grid, face, face)
++    Ω = coriolis.rotation_rate
++
++    west  = + 2 * Ω * chord_tangent_z(sw, nw, unit_position(i,   j,   grid, face, center))
++    east  = + 2 * Ω * chord_tangent_z(se, ne, unit_position(i+1, j,   grid, face, center))
++    south = - 2 * Ω * chord_tangent_z(sw, se, unit_position(i,   j,   grid, center, face))
++    north = - 2 * Ω * chord_tangent_z(nw, ne, unit_position(i,   j+1, grid, center, face))
++
++    return west, east, south, north
+ end
+
+-@inline y_tilt_transposeᶜᶠᶜ(i, j, k, grid, coriolis, v) =
+-    @inbounds tilt_vᶜᶠᵃ(i, j, grid, coriolis) * v[i, j, k] * Δzᶜᶠᶜ(i, j, k, grid) * Azᶜᶠᶜ(i, j, k, grid) / cell_areasᶜᶠ(i, j, k, grid)
++@inline tilt_transposeᶜᶜᶜ(i, j, k, grid, (west, east, south, north), u, v) =
++    x_tilt_transposeᶠᶜᶜ(i, j, k, grid, west, u)  + x_tilt_transposeᶠᶜᶜ(i+1, j, k, grid, east, u) +
++    y_tilt_transposeᶜᶠᶜ(i, j, k, grid, south, v) + y_tilt_transposeᶜᶠᶜ(i, j+1, k, grid, north, v)
+
+-@inline tilt_transposeᶜᶜᶜ(i, j, k, grid, coriolis, u, v) =
+-    x_tilt_transposeᶠᶜᶜ(i, j, k, grid, coriolis, u) + x_tilt_transposeᶠᶜᶜ(i+1, j, k, grid, coriolis, u) +
+-    y_tilt_transposeᶜᶠᶜ(i, j, k, grid, coriolis, v) + y_tilt_transposeᶜᶠᶜ(i, j+1, k, grid, coriolis, v)
+-
+-@inline z_f̃_cross_U(i, j, k, grid::CubePanel, coriolis, U) =
+-    - (tilt_transposeᶜᶜᶜ(i, j, k-1, grid, coriolis, U[1], U[2]) +
+-       tilt_transposeᶜᶜᶜ(i, j, k,   grid, coriolis, U[1], U[2])) / 2 * Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
++@inline function z_f̃_cross_U(i, j, k, grid::CubePanel, coriolis, U)
++    tilts = cell_face_tilts(i, j, grid, coriolis)
++    return - (tilt_transposeᶜᶜᶜ(i, j, k-1, grid, tilts, U[1], U[2]) +
++              tilt_transposeᶜᶜᶜ(i, j, k,   grid, tilts, U[1], U[2])) / 2 * Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
++end
+
+ # The traditional part is the scheme's stencil, with one method per scheme to avoid ambiguities with the
+ # `AbstractRotation{<:Scheme}` methods
+diff --git a/src/Fields/field.jl b/src/Fields/field.jl
+index b69dbbf61..d064c6578 100644
+--- a/src/Fields/field.jl
++++ b/src/Fields/field.jl
+@@ -639,7 +639,7 @@ end
+ # methods above read it there), or neither, in which case it is windowed to its plane on (`Face`) or
+ # adjacent to (`Center`) the boundary.
+ function BoundaryConditions.regularize_boundary_condition(condition::Field, grid, loc, dim, side, args...)
+-    indices = condition.indices
++    indices = axes_indices(condition)
+     tangential_dims = filter(!=(dim), (1, 2, 3))
+
+     all(indices[d] isa Colon for d in tangential_dims) ||
+@@ -665,7 +665,7 @@ boundary_plane(::Type{LeftBoundary},  condition, dim) = 1
+ boundary_plane(::Type{RightBoundary}, condition, dim) = size(condition, dim)
+
+ function window_to_boundary(condition, dim, side)
+-    windowed = !(condition.indices[dim] isa Colon)
++    windowed = !(axes_indices(condition)[dim] isa Colon)
+     reduced = location(condition)[dim] === Nothing
+     (windowed || reduced) && return condition
+     window = ntuple(d -> d == dim ? boundary_plane(side, condition, dim) : Colon(), 3)
+diff --git a/src/Grids/inactive_node.jl b/src/Grids/inactive_node.jl
+index 3301547dd..0afed183a 100644
+--- a/src/Grids/inactive_node.jl
++++ b/src/Grids/inactive_node.jl
+@@ -116,14 +116,33 @@ For `Center` locations, this means the direction is `Bounded` and that the
+ cell or interface centered on the location is completely outside the active
+ region of the grid.
+ """
++# The two columns `(i⁻, j⁻)` and `(i⁺, j⁺)` that the x-face or y-face `(i, j)` separates. Every quantity of a face that
++# is built from its two columns goes through these, because on some grids the columns are not the index neighbors:
++# the corner halos of a cubed sphere panel stand for different cells along x and along y.
++@inline x_face_columns(i, j, grid) = (i-1, j, i, j)
++@inline y_face_columns(i, j, grid) = (i, j-1, i, j)
++
++@inline function inactive_cells_of_x_face(i, j, k, grid)
++    i⁻, j⁻, i⁺, j⁺ = x_face_columns(i, j, grid)
++    return inactive_cell(i⁻, j⁻, k, grid), inactive_cell(i⁺, j⁺, k, grid)
++end
++
++@inline function inactive_cells_of_y_face(i, j, k, grid)
++    i⁻, j⁻, i⁺, j⁺ = y_face_columns(i, j, grid)
++    return inactive_cell(i⁻, j⁻, k, grid), inactive_cell(i⁺, j⁺, k, grid)
++end
++
+ @inline inactive_node(i, j, k, grid, LX, LY, LZ) = inactive_cell(i, j, k, grid)
+
+-@inline inactive_node(i, j, k, grid, ::Face, LY, LZ) = inactive_cell(i, j, k, grid) & inactive_cell(i-1, j, k, grid)
+-@inline inactive_node(i, j, k, grid, LX, ::Face, LZ) = inactive_cell(i, j, k, grid) & inactive_cell(i, j-1, k, grid)
++@inline inactive_node(i, j, k, grid, ::Face, LY, LZ) = (&)(inactive_cells_of_x_face(i, j, k, grid)...)
++@inline inactive_node(i, j, k, grid, LX, ::Face, LZ) = (&)(inactive_cells_of_y_face(i, j, k, grid)...)
+ @inline inactive_node(i, j, k, grid, LX, LY, ::Face) = inactive_cell(i, j, k, grid) & inactive_cell(i, j, k-1, grid)
+
+ @inline inactive_node(i, j, k, grid, ::Face, ::Face, LZ) = inactive_node(i, j, k, grid, c, f, c) & inactive_node(i-1, j, k, grid, c, f, c)
+-@inline inactive_node(i, j, k, grid, ::Face, LY, ::Face) = inactive_node(i, j, k, grid, c, c, f) & inactive_node(i-1, j, k, grid, c, c, f)
++@inline function inactive_node(i, j, k, grid, ::Face, LY, ::Face)
++    i⁻, j⁻, i⁺, j⁺ = x_face_columns(i, j, grid)
++    return inactive_node(i⁻, j⁻, k, grid, c, c, f) & inactive_node(i⁺, j⁺, k, grid, c, c, f)
++end
+ @inline inactive_node(i, j, k, grid, LX, ::Face, ::Face) = inactive_node(i, j, k, grid, c, f, c) & inactive_node(i, j, k-1, grid, c, f, c)
+
+ @inline inactive_node(i, j, k, grid, ::Face, ::Face, ::Face) = inactive_node(i, j, k, grid, c, f, f) & inactive_node(i-1, j, k, grid, c, f, f)
+@@ -146,12 +165,15 @@ lies on the boundary between inactive and active cells in a `Bounded` direction.
+ """
+ @inline peripheral_node(i, j, k, grid, LX, LY, LZ) = inactive_cell(i, j, k, grid)
+
+-@inline peripheral_node(i, j, k, grid, ::Face, LY, LZ) = inactive_cell(i, j, k, grid) | inactive_cell(i-1, j, k, grid)
+-@inline peripheral_node(i, j, k, grid, LX, ::Face, LZ) = inactive_cell(i, j, k, grid) | inactive_cell(i, j-1, k, grid)
++@inline peripheral_node(i, j, k, grid, ::Face, LY, LZ) = (|)(inactive_cells_of_x_face(i, j, k, grid)...)
++@inline peripheral_node(i, j, k, grid, LX, ::Face, LZ) = (|)(inactive_cells_of_y_face(i, j, k, grid)...)
+ @inline peripheral_node(i, j, k, grid, LX, LY, ::Face) = inactive_cell(i, j, k, grid) | inactive_cell(i, j, k-1, grid)
+
+ @inline peripheral_node(i, j, k, grid, ::Face, ::Face, LZ) = peripheral_node(i, j, k, grid, c, f, c) | peripheral_node(i-1, j, k, grid, c, f, c)
+-@inline peripheral_node(i, j, k, grid, ::Face, LY, ::Face) = peripheral_node(i, j, k, grid, c, c, f) | peripheral_node(i-1, j, k, grid, c, c, f)
++@inline function peripheral_node(i, j, k, grid, ::Face, LY, ::Face)
++    i⁻, j⁻, i⁺, j⁺ = x_face_columns(i, j, grid)
++    return peripheral_node(i⁻, j⁻, k, grid, c, c, f) | peripheral_node(i⁺, j⁺, k, grid, c, c, f)
++end
+ @inline peripheral_node(i, j, k, grid, LX, ::Face, ::Face) = peripheral_node(i, j, k, grid, c, f, c) | peripheral_node(i, j, k-1, grid, c, f, c)
+
+ @inline peripheral_node(i, j, k, grid, ::Face, ::Face, ::Face) = peripheral_node(i, j, k, grid, c, f, f) | peripheral_node(i-1, j, k, grid, c, f, f)
+diff --git a/src/ImmersedBoundaries/grid_fitted_bottom.jl b/src/ImmersedBoundaries/grid_fitted_bottom.jl
+index bc95b7d4c..0aa35eef9 100644
+--- a/src/ImmersedBoundaries/grid_fitted_bottom.jl
++++ b/src/ImmersedBoundaries/grid_fitted_bottom.jl
+@@ -1,6 +1,6 @@
+ using Oceananigans.BoundaryConditions: FBC
+ using Oceananigans.Fields: Field, fill_halo_regions!, interior
+-using Oceananigans.Grids: Grids, constructor_arguments, rnode
++using Oceananigans.Grids: Grids, constructor_arguments, rnode, x_face_columns, y_face_columns
+ using Oceananigans.Utils: KernelParameters
+ using OffsetArrays: AbstractOffsetArray
+
+@@ -247,9 +247,14 @@ function materialize_height(grid, height)
+     height_field = Field{Center, Center, Nothing}(grid)
+     set_bottom_height!(height_field, height)
+     fill_halo_regions!(height_field)
++    @apply_regionally fill_ownerless_corner_columns!(height_field, grid)
+     return height_field
+ end
+
++# Halo columns that no neighbor fills (the corners of a cubed sphere panel) are given the data of a real column,
++# so that they are not mistaken for land
++fill_ownerless_corner_columns!(field, grid) = nothing
++
+ # A missing bottom or top is the bottom or top of the domain
+ @inline height_value(i, j, height,    missing_height) = @inbounds height[i, j, 1]
+ @inline height_value(i, j, ::Nothing, missing_height) = missing_height
+@@ -381,8 +386,15 @@ end
+ #####
+
+ @inline Grids.static_column_depthᶜᶜᵃ(i, j, ibg::AGFBIBG) = top_height(i, j, ibg) - bottom_height(i, j, ibg)
+-@inline Grids.static_column_depthᶜᶠᵃ(i, j, ibg::AGFBIBG) = face_column_depth(i, j, i, j-1, ibg)
+-@inline Grids.static_column_depthᶠᶜᵃ(i, j, ibg::AGFBIBG) = face_column_depth(i, j, i-1, j, ibg)
++@inline function Grids.static_column_depthᶜᶠᵃ(i, j, ibg::AGFBIBG)
++    i⁻, j⁻, i⁺, j⁺ = y_face_columns(i, j, ibg)
++    return face_column_depth(i⁺, j⁺, i⁻, j⁻, ibg)
++end
++
++@inline function Grids.static_column_depthᶠᶜᵃ(i, j, ibg::AGFBIBG)
++    i⁻, j⁻, i⁺, j⁺ = x_face_columns(i, j, ibg)
++    return face_column_depth(i⁺, j⁺, i⁻, j⁻, ibg)
++end
+ @inline Grids.static_column_depthᶠᶠᵃ(i, j, ibg::AGFBIBG) = min(static_column_depthᶠᶜᵃ(i, j-1, ibg), static_column_depthᶠᶜᵃ(i, j, ibg))
+
+ # A face is open over the overlap of its two columns' tops and bottoms; without a top,
+diff --git a/src/ImmersedBoundaries/grid_fitted_boundary.jl b/src/ImmersedBoundaries/grid_fitted_boundary.jl
+index 01726e4d3..ed7ac89f9 100644
+--- a/src/ImmersedBoundaries/grid_fitted_boundary.jl
++++ b/src/ImmersedBoundaries/grid_fitted_boundary.jl
+@@ -1,3 +1,4 @@
++using Oceananigans.Utils: @apply_regionally
+ using Oceananigans.Fields: Field, set!
+ using Oceananigans.Grids: Grids, constructor_arguments
+
+@@ -21,6 +22,7 @@ function compute_mask(grid, ib)
+     mask_field = Field{Center, Center, Center}(grid, Bool)
+     set!(mask_field, ib.mask)
+     fill_halo_regions!(mask_field)
++    @apply_regionally fill_ownerless_corner_columns!(mask_field, grid)
+     return mask_field
+ end
+
+diff --git a/src/ImmersedBoundaries/partial_cell_bottom.jl b/src/ImmersedBoundaries/partial_cell_bottom.jl
+index 9fb6f7077..d861955f4 100644
+--- a/src/ImmersedBoundaries/partial_cell_bottom.jl
++++ b/src/ImmersedBoundaries/partial_cell_bottom.jl
+@@ -1,5 +1,5 @@
+ using Oceananigans.Fields: Field, fill_halo_regions!, set!
+-using Oceananigans.Grids: Grids, AbstractStaticGrid, constructor_arguments
++using Oceananigans.Grids: Grids, AbstractStaticGrid, constructor_arguments, x_face_columns, y_face_columns
+ using Oceananigans.Operators: Δrᶜᶜᶜ, Δrᶜᶜᶠ, Δrᶜᶠᶜ, Δrᶜᶠᶠ, Δrᶠᶜᶜ, Δrᶠᶜᶠ, Δrᶠᶠᶜ, Δrᶠᶠᶠ, Δr⁻¹ᶜᶜᶜ, Δr⁻¹ᶜᶜᶠ, Δr⁻¹ᶜᶠᶜ,
+                               Δr⁻¹ᶜᶠᶠ, Δr⁻¹ᶠᶜᶜ, Δr⁻¹ᶠᶜᶠ, Δr⁻¹ᶠᶠᶜ, Δr⁻¹ᶠᶠᶠ
+ using Oceananigans.Utils: KernelParameters, prettysummary
+@@ -387,13 +387,26 @@ end
+     return ifelse(shallow, zero(h), h)
+ end
+
+-@inline Operators.Δrᶠᶜᶜ(i, j, k, ibg::PCBIBG) = face_spacing(i-1, j, i, j, k, ibg)
+-@inline Operators.Δrᶜᶠᶜ(i, j, k, ibg::PCBIBG) = face_spacing(i, j-1, i, j, k, ibg)
++@inline function Operators.Δrᶠᶜᶜ(i, j, k, ibg::PCBIBG)
++    i⁻, j⁻, i⁺, j⁺ = x_face_columns(i, j, ibg)
++    return face_spacing(i⁻, j⁻, i⁺, j⁺, k, ibg)
++end
++
++@inline function Operators.Δrᶜᶠᶜ(i, j, k, ibg::PCBIBG)
++    i⁻, j⁻, i⁺, j⁺ = y_face_columns(i, j, ibg)
++    return face_spacing(i⁻, j⁻, i⁺, j⁺, k, ibg)
++end
+
+ @inline Operators.Δrᶠᶠᶜ(i, j, k, ibg::PCBIBG) = min(Δrᶠᶜᶜ(i, j-1, k, ibg), Δrᶠᶜᶜ(i, j, k, ibg))
+
+-@inline Operators.Δrᶠᶜᶠ(i, j, k, ibg::PCBIBG) = min(Δrᶜᶜᶠ(i-1, j, k, ibg), Δrᶜᶜᶠ(i, j, k, ibg))
+-@inline Operators.Δrᶜᶠᶠ(i, j, k, ibg::PCBIBG) = min(Δrᶜᶜᶠ(i, j-1, k, ibg), Δrᶜᶜᶠ(i, j, k, ibg))
++@inline function Operators.Δrᶠᶜᶠ(i, j, k, ibg::PCBIBG)
++    i⁻, j⁻, i⁺, j⁺ = x_face_columns(i, j, ibg)
++    return min(Δrᶜᶜᶠ(i⁻, j⁻, k, ibg), Δrᶜᶜᶠ(i⁺, j⁺, k, ibg))
++end
++@inline function Operators.Δrᶜᶠᶠ(i, j, k, ibg::PCBIBG)
++    i⁻, j⁻, i⁺, j⁺ = y_face_columns(i, j, ibg)
++    return min(Δrᶜᶜᶠ(i⁻, j⁻, k, ibg), Δrᶜᶜᶠ(i⁺, j⁺, k, ibg))
++end
+ @inline Operators.Δrᶠᶠᶠ(i, j, k, ibg::PCBIBG) = min(Δrᶠᶜᶠ(i, j-1, k, ibg), Δrᶠᶜᶠ(i, j, k, ibg))
+
+ # Make sure Δz works for horizontally-Flat topologies.
+@@ -412,8 +425,15 @@ const XYFlatPCBIBG = ImmersedBoundaryGrid{<:Any, <:Flat, <:Flat, <:Any, <:Any, <
+ @inline Operators.Δrᶠᶠᶜ(i, j, k, ibg::XYFlatPCBIBG) = Δrᶜᶜᶜ(i, j, k, ibg)
+
+ # A face with no depth is a wall
+-@inline Grids.peripheral_node(i, j, k, ibg::PCBTIBG, ::Face, ::Center, ::Center) = inactive_cell(i, j, k, ibg) | inactive_cell(i-1, j, k, ibg) | (static_column_depthᶠᶜᵃ(i, j, ibg) == 0)
+-@inline Grids.peripheral_node(i, j, k, ibg::PCBTIBG, ::Center, ::Face, ::Center) = inactive_cell(i, j, k, ibg) | inactive_cell(i, j-1, k, ibg) | (static_column_depthᶜᶠᵃ(i, j, ibg) == 0)
++@inline function Grids.peripheral_node(i, j, k, ibg::PCBTIBG, ::Face, ::Center, ::Center)
++    i⁻, j⁻, i⁺, j⁺ = x_face_columns(i, j, ibg)
++    return inactive_cell(i⁻, j⁻, k, ibg) | inactive_cell(i⁺, j⁺, k, ibg) | (static_column_depthᶠᶜᵃ(i, j, ibg) == 0)
++end
++
++@inline function Grids.peripheral_node(i, j, k, ibg::PCBTIBG, ::Center, ::Face, ::Center)
++    i⁻, j⁻, i⁺, j⁺ = y_face_columns(i, j, ibg)
++    return inactive_cell(i⁻, j⁻, k, ibg) | inactive_cell(i⁺, j⁺, k, ibg) | (static_column_depthᶜᶠᵃ(i, j, ibg) == 0)
++end
+
+ # Vertically-static, partial cell bottom, immersed boundary grid
+ VSPCBIBG = ImmersedBoundaryGrid{<:Any, <:Any, <:Any, <:Any, <:AbstractStaticGrid, <:PartialCellVerticalBoundaries}
+@@ -451,12 +471,24 @@ end
+ end
+
+ # The reciprocal of the smallest spacing is the largest reciprocal
+-@inline Operators.Δr⁻¹ᶠᶜᶜ(i, j, k, ibg::PCBIBG) = face_reciprocal_spacing(i-1, j, i, j, k, ibg)
+-@inline Operators.Δr⁻¹ᶜᶠᶜ(i, j, k, ibg::PCBIBG) = face_reciprocal_spacing(i, j-1, i, j, k, ibg)
++@inline function Operators.Δr⁻¹ᶠᶜᶜ(i, j, k, ibg::PCBIBG)
++    i⁻, j⁻, i⁺, j⁺ = x_face_columns(i, j, ibg)
++    return face_reciprocal_spacing(i⁻, j⁻, i⁺, j⁺, k, ibg)
++end
++@inline function Operators.Δr⁻¹ᶜᶠᶜ(i, j, k, ibg::PCBIBG)
++    i⁻, j⁻, i⁺, j⁺ = y_face_columns(i, j, ibg)
++    return face_reciprocal_spacing(i⁻, j⁻, i⁺, j⁺, k, ibg)
++end
+ @inline Operators.Δr⁻¹ᶠᶠᶜ(i, j, k, ibg::PCBIBG) = max(Δr⁻¹ᶠᶜᶜ(i, j-1, k, ibg), Δr⁻¹ᶠᶜᶜ(i, j, k, ibg))
+
+-@inline Operators.Δr⁻¹ᶠᶜᶠ(i, j, k, ibg::PCBIBG) = max(Δr⁻¹ᶜᶜᶠ(i-1, j, k, ibg), Δr⁻¹ᶜᶜᶠ(i, j, k, ibg))
+-@inline Operators.Δr⁻¹ᶜᶠᶠ(i, j, k, ibg::PCBIBG) = max(Δr⁻¹ᶜᶜᶠ(i, j-1, k, ibg), Δr⁻¹ᶜᶜᶠ(i, j, k, ibg))
++@inline function Operators.Δr⁻¹ᶠᶜᶠ(i, j, k, ibg::PCBIBG)
++    i⁻, j⁻, i⁺, j⁺ = x_face_columns(i, j, ibg)
++    return max(Δr⁻¹ᶜᶜᶠ(i⁻, j⁻, k, ibg), Δr⁻¹ᶜᶜᶠ(i⁺, j⁺, k, ibg))
++end
++@inline function Operators.Δr⁻¹ᶜᶠᶠ(i, j, k, ibg::PCBIBG)
++    i⁻, j⁻, i⁺, j⁺ = y_face_columns(i, j, ibg)
++    return max(Δr⁻¹ᶜᶜᶠ(i⁻, j⁻, k, ibg), Δr⁻¹ᶜᶜᶠ(i⁺, j⁺, k, ibg))
++end
+ @inline Operators.Δr⁻¹ᶠᶠᶠ(i, j, k, ibg::PCBIBG) = max(Δr⁻¹ᶠᶜᶠ(i, j-1, k, ibg), Δr⁻¹ᶠᶜᶠ(i, j, k, ibg))
+
+ @inline Operators.Δr⁻¹ᶠᶜᶜ(i, j, k, ibg::XFlatPCBIBG) = Δr⁻¹ᶜᶜᶜ(i, j, k, ibg)
+diff --git a/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/SplitExplicitFreeSurfaces.jl b/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/SplitExplicitFreeSurfaces.jl
+index 3e92b0b4a..204518721 100644
+--- a/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/SplitExplicitFreeSurfaces.jl
++++ b/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/SplitExplicitFreeSurfaces.jl
+@@ -14,16 +14,18 @@ using Oceananigans.BoundaryConditions: East, FieldBoundaryConditions, North, RNF
+                                        regularize_field_boundary_conditions, step_boundary_conditions!
+ using Oceananigans.DistributedComputations: DistributedComputations, @root, DistributedGrid, all_reduce
+ using Oceananigans.Fields: Field, instantiated_location
+-using Oceananigans.Grids: Center, Connected, Face, Open, TwoSided, column_depthᶜᶠᵃ, column_depthᶠᶜᵃ, topology
+-using Oceananigans.ImmersedBoundaries: IBG, column_depthTᶜᶠᵃ, column_depthTᶠᶜᵃ, column_depthᶜᶠᵃ, column_depthᶠᶜᵃ,
++using Oceananigans.Grids: Center, Connected, Face, Open, TwoSided, column_depthᶜᶠᵃ, column_depthᶠᶜᵃ,
++                          static_column_depthᶜᶜᵃ, static_column_depthᶜᶠᵃ, static_column_depthᶠᶜᵃ, topology
++using Oceananigans.ImmersedBoundaries: IBG, MutableGridOfSomeKind, MutableImmersedTopGrid, column_depthTᶜᶠᵃ, column_depthTᶠᶜᵃ, column_depthᶜᶠᵃ, column_depthᶠᶜᵃ,
+                                        conditional_uᶠᶜᶜ, conditional_vᶜᶠᶜ, inactive_node, mask_immersed_field!
+ using Oceananigans.Models: update_model_field_time_series!
+ using Oceananigans.Models.HydrostaticFreeSurfaceModels: HydrostaticFreeSurfaceModels,
+                                                         AbstractFreeSurface,
++                                                        ZStarCoordinate,
+                                                         free_surface_displacement_field,
+                                                         update_vertical_velocities!
+ using Oceananigans.Operators: Az⁻¹ᶜᶜᶠ, Δx_qᶜᶠᶠ, Δxᶜᶠᵃ, Δy_qᶠᶜᶠ, Δyᶠᶜᵃ, Δzᶜᶠᶜ, Δzᶠᶜᶜ, δxTᶜᵃᵃ, δxᶜᵃᵃ, δyTᵃᶜᵃ, δyᵃᶜᵃ,
+-                              ∂xᵣTᶠᶜᶠ, ∂xᵣᶠᶜᶠ, ∂yᵣTᶜᶠᶠ, ∂yᵣᶜᶠᶠ
++                              ∂xᵣTᶠᶜᶠ, ∂xᵣᶠᶜᶠ, ∂yᵣTᶜᶠᶠ, ∂yᵣᶜᶠᶠ, δxTᶠᵃᵃ, δyTᵃᶠᵃ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ
+ using Oceananigans.Units: Time
+ using Oceananigans.Utils: Utils, @apply_regionally, KernelParameters, add_time_interval, configure_kernel, launch!, SIGNATURES, TYPEDSIGNATURES
+
+@@ -33,6 +35,7 @@ include("split_explicit_averaging_kernels.jl")
+ include("split_explicit_free_surface.jl")
+ include("distributed_split_explicit_free_surface.jl")
+ include("initialize_split_explicit_substepping.jl")
++include("barotropic_thickness_advection.jl")
+ include("compute_slow_tendencies.jl")
+ include("barotropic_targeted_transport.jl")
+ include("step_split_explicit_free_surface.jl")
+diff --git a/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/barotropic_thickness_advection.jl b/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/barotropic_thickness_advection.jl
+new file mode 100644
+index 000000000..873793db2
+--- /dev/null
++++ b/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/barotropic_thickness_advection.jl
+@@ -0,0 +1,161 @@
++#####
++##### Column thickness changes on moving grids
++#####
++##### The barotropic transport satisfies `∂t U = H ∂t ū + ū ∂t H`, where `ū` is the column velocity. The substeps evolve
++##### `V = U - ū (H - H⁰)`, which has the pressure gradient and the slow forcing only, and the free surface is advanced
++##### with `V + ū (H - H⁰)`. `H⁰` is the column depth at the start of the sub-cycle. Since the thickness change is taken
++##### from the substeps' own free surface it does not lag, and a uniform flow stays uniform.
++
++# The fields are added to the filtered state of moving grids only
++materialize_thickness_advection(grid, velocities, free_surface, bcs) = NamedTuple()
++
++thickness_advection_fields(state) =
++    haskey(state, :η⁰) ? (; state.ū, state.v̄, state.Aˣ, state.Aʸ, state.η⁰, state.η⁻) : nothing
++
++function materialize_thickness_advection(grid::MutableGridOfSomeKind, velocities, free_surface, bcs)
++    ū  = Field{Face, Center, Nothing}(grid, boundary_conditions = bcs.U)
++    v̄  = Field{Center, Face, Nothing}(grid, boundary_conditions = bcs.V)
++    Aˣ = Field{Face, Center, Nothing}(grid, boundary_conditions = bcs.U) # ū (H - H⁰)
++    Aʸ = Field{Center, Face, Nothing}(grid, boundary_conditions = bcs.V)
++    η⁰ = free_surface_displacement_field(velocities, free_surface, grid) # η at the start of the sub-cycle
++    η⁻ = free_surface_displacement_field(velocities, free_surface, grid) # η at the previous substep
++    return (; ū, v̄, Aˣ, Aʸ, η⁰, η⁻)
++end
++
++#####
++##### Column velocities
++#####
++
++compute_column_velocities!(::Nothing, grid, model) = nothing
++
++function compute_column_velocities!(thickness_advection, grid, model)
++    ū, v̄ = thickness_advection.ū, thickness_advection.v̄
++    u, v = model.transport_velocities.u, model.transport_velocities.v # the velocities before this step
++    moving = model.vertical_coordinate isa ZStarCoordinate
++    @apply_regionally launch!(architecture(grid), grid, :xy, _compute_column_velocities!, ū, v̄, grid, u, v, moving)
++    fill_halo_regions!((ū, v̄))
++    return nothing
++end
++
++@kernel function _compute_column_velocities!(ū, v̄, grid, u, v, moving)
++    i, j = @index(Global, NTuple)
++
++    U = zero(grid)
++    V = zero(grid)
++
++    for k in 1:grid.Nz
++        @inbounds U += Δzᶠᶜᶜ(i, j, k, grid) * u[i, j, k] * !peripheral_node(i, j, k, grid, Face(), Center(), Center())
++        @inbounds V += Δzᶜᶠᶜ(i, j, k, grid) * v[i, j, k] * !peripheral_node(i, j, k, grid, Center(), Face(), Center())
++    end
++
++    Hᶠᶜ = column_depthᶠᶜᵃ(i, j, grid)
++    Hᶜᶠ = column_depthᶜᶠᵃ(i, j, grid)
++
++    @inbounds ū[i, j, 1] = ifelse(moving & (Hᶠᶜ != 0), U / Hᶠᶜ, zero(grid))
++    @inbounds v̄[i, j, 1] = ifelse(moving & (Hᶜᶠ != 0), V / Hᶜᶠ, zero(grid))
++end
++
++initialize_thickness_advection!(::Nothing, η) = nothing
++
++function initialize_thickness_advection!(thickness_advection, η)
++    parent(thickness_advection.η⁰) .= parent(η)
++    parent(thickness_advection.η⁻) .= parent(η)
++    return nothing
++end
++
++#####
++##### Change of the column depth at velocity points
++#####
++
++# Interpolation to faces; topology-aware when the halos are not filled between substeps. The topology-aware differences
++# are defined on underlying grids only (an immersed grid would fall back to reading the halos), while `f` needs `grid`.
++@inline topology_grid(grid) = grid
++@inline topology_grid(ibg::IBG) = ibg.underlying_grid
++@inline evaluate_on(i, j, k, _grid, grid, f, args...) = f(i, j, k, grid, args...)
++
++@inline x_face_mean(i, j, k, grid, ::Val{true}, f, args...) = ℑxᶠᵃᵃ(i, j, k, grid, f, args...)
++@inline y_face_mean(i, j, k, grid, ::Val{true}, f, args...) = ℑyᵃᶠᵃ(i, j, k, grid, f, args...)
++
++@inline x_face_mean(i, j, k, grid, ::Val{false}, f, args...) =
++    f(i, j, k, grid, args...) - δxTᶠᵃᵃ(i, j, k, topology_grid(grid), evaluate_on, grid, f, args...) / 2
++
++@inline y_face_mean(i, j, k, grid, ::Val{false}, f, args...) =
++    f(i, j, k, grid, args...) - δyTᵃᶠᵃ(i, j, k, topology_grid(grid), evaluate_on, grid, f, args...) / 2
++
++# Free surface change since the start of the sub-cycle, and its value extrapolated half a substep ahead,
++# which centres the advection of the forward-backward scheme
++@inline free_surface_change(i, j, k, grid, η, η⁰) = @inbounds η[i, j, k] - η⁰[i, j, k]
++@inline extrapolated_free_surface_change(i, j, k, grid, η, η⁻, η⁰) = @inbounds (3 * η[i, j, k] - η⁻[i, j, k]) / 2 - η⁰[i, j, k]
++
++@inline column_depth_changeᶠᶜ(i, j, k, grid, filled_halos, Δη, args...) = x_face_mean(i, j, k, grid, filled_halos, Δη, args...)
++@inline column_depth_changeᶜᶠ(i, j, k, grid, filled_halos, Δη, args...) = y_face_mean(i, j, k, grid, filled_halos, Δη, args...)
++
++# Beneath an immersed top a face stretches with the mean of its two columns, `H = h (σ⁻ + σ⁺) / 2`
++@inline function relative_change(i, j, k, grid, Δη, args...)
++    h = static_column_depthᶜᶜᵃ(i, j, grid)
++    return ifelse(h == 0, zero(grid), Δη(i, j, k, grid, args...) / h)
++end
++
++@inline column_depth_changeᶠᶜ(i, j, k, grid::MutableImmersedTopGrid, filled_halos, Δη, args...) =
++    static_column_depthᶠᶜᵃ(i, j, grid) * x_face_mean(i, j, k, grid, filled_halos, relative_change, Δη, args...)
++
++@inline column_depth_changeᶜᶠ(i, j, k, grid::MutableImmersedTopGrid, filled_halos, Δη, args...) =
++    static_column_depthᶜᶠᵃ(i, j, grid) * y_face_mean(i, j, k, grid, filled_halos, relative_change, Δη, args...)
++
++# Forward-backward substeps store `ū (H - H⁰)`: the free surface kernel cannot read the neighbours of the η it writes
++@inline store_thickness_advection!(::Nothing, i, j, grid, filled_halos, η) = nothing
++
++@inline function store_thickness_advection!(thickness_advection, i, j, grid, filled_halos, η)
++    (; ū, v̄, Aˣ, Aʸ, η⁰, η⁻) = thickness_advection
++    k_top = grid.Nz + 1
++
++    @inbounds Aˣ[i, j, 1] = ū[i, j, 1] * column_depth_changeᶠᶜ(i, j, k_top, grid, filled_halos, extrapolated_free_surface_change, η, η⁻, η⁰)
++    @inbounds Aʸ[i, j, 1] = v̄[i, j, 1] * column_depth_changeᶜᶠ(i, j, k_top, grid, filled_halos, extrapolated_free_surface_change, η, η⁻, η⁰)
++
++    return nothing
++end
++
++@inline cache_thickness_free_surface!(::Nothing, i, j, k, η) = nothing
++@inline cache_thickness_free_surface!(thickness_advection, i, j, k, η) = @inbounds thickness_advection.η⁻[i, j, k] = η[i, j, k]
++
++# The transports that advance the free surface
++@inline advancing_Uᶠᶜ(i, j, k, grid, ::Nothing, timestepper, U) = U★(i, j, k, grid, timestepper, U)
++@inline advancing_Vᶜᶠ(i, j, k, grid, ::Nothing, timestepper, V) = V★(i, j, k, grid, timestepper, V)
++@inline advancing_Uᶠᶜ(i, j, k, grid, ta, timestepper, U) = @inbounds U★(i, j, k, grid, timestepper, U) + ta.Aˣ[i, j, 1]
++@inline advancing_Vᶜᶠ(i, j, k, grid, ta, timestepper, V) = @inbounds V★(i, j, k, grid, timestepper, V) + ta.Aʸ[i, j, 1]
++
++# The stages of RungeKutta3Scheme read the previous stage, which they do not write, so nothing is stored. `grid` is
++# passed again because the masked differences of immersed grids evaluate their operand on the underlying grid.
++@inline stage_Uᶠᶜ(i, j, k, _grid, grid, ::Nothing, filled_halos, U, η) = @inbounds U[i, j, 1]
++@inline stage_Vᶜᶠ(i, j, k, _grid, grid, ::Nothing, filled_halos, V, η) = @inbounds V[i, j, 1]
++
++@inline function stage_Uᶠᶜ(i, j, k, _grid, grid, ta, filled_halos, U, η)
++    ΔH = column_depth_changeᶠᶜ(i, j, grid.Nz + 1, grid, filled_halos, free_surface_change, η, ta.η⁰)
++    return @inbounds U[i, j, 1] + ta.ū[i, j, 1] * ΔH
++end
++
++@inline function stage_Vᶜᶠ(i, j, k, _grid, grid, ta, filled_halos, V, η)
++    ΔH = column_depth_changeᶜᶠ(i, j, grid.Nz + 1, grid, filled_halos, free_surface_change, η, ta.η⁰)
++    return @inbounds V[i, j, 1] + ta.v̄[i, j, 1] * ΔH
++end
++
++#####
++##### Recovering the transport at the end of the sub-cycle: `U = V + ū (H - H⁰)`
++#####
++
++add_thickness_advection!(::Nothing, U, V, grid, η̅) = nothing
++
++function add_thickness_advection!(thickness_advection, U, V, grid, η̅)
++    (; ū, v̄, η⁰) = thickness_advection
++    fill_halo_regions!(η̅)
++    @apply_regionally launch!(architecture(grid), grid, :xy, _add_thickness_advection!, U, V, grid, ū, v̄, η̅, η⁰)
++    return nothing
++end
++
++@kernel function _add_thickness_advection!(U, V, grid, ū, v̄, η̅, η⁰)
++    i, j = @index(Global, NTuple)
++    k_top = grid.Nz + 1
++
++    @inbounds U[i, j, 1] += ū[i, j, 1] * column_depth_changeᶠᶜ(i, j, k_top, grid, Val(true), free_surface_change, η̅, η⁰)
++    @inbounds V[i, j, 1] += v̄[i, j, 1] * column_depth_changeᶜᶠ(i, j, k_top, grid, Val(true), free_surface_change, η̅, η⁰)
++end
+diff --git a/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/compute_slow_tendencies.jl b/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/compute_slow_tendencies.jl
+index b7cb6a613..e7f7218ef 100644
+--- a/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/compute_slow_tendencies.jl
++++ b/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/compute_slow_tendencies.jl
+@@ -1,4 +1,5 @@
+ # The barotropic tendency is the depth-integrated velocity change the step realized, `(∫u dz - ∫u⁻ dz)/Δt`.
++# On moving grids the transport also changes with the column thickness, which the barotropic substeps account for.
+ @kernel function _compute_realized_barotropic_tendency!(Gᵁ, Gⱽ, grid, u, v, u⁻, v⁻, Δt)
+     i, j = @index(Global, NTuple)
+
+@@ -33,6 +34,8 @@ function HydrostaticFreeSurfaceModels.compute_free_surface_tendency!(grid, model
+
+     fill_halo_regions!((GUⁿ, GVⁿ); async=true)
+
++    compute_column_velocities!(thickness_advection_fields(free_surface.filtered_state), grid, model)
++
+     @apply_regionally store_stage_slow_forcing!(free_surface.slow_forcing, grid, GUⁿ, GVⁿ, model.pressure.pHY′, model.clock.stage)
+
+     return nothing
+diff --git a/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/split_explicit_free_surface.jl b/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/split_explicit_free_surface.jl
+index 7daaedbf7..395aa69f8 100644
+--- a/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/split_explicit_free_surface.jl
++++ b/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/split_explicit_free_surface.jl
+@@ -90,6 +90,8 @@ When materialized (see [`materialize_free_surface`](@ref)), a `SplitExplicitFree
+   * `η̅`: Filtered free surface displacement field.
+   * `U̅`, `V̅`: Filtered barotropic velocities.
+   * `Ũ`, `Ṽ`: complementary filtered transport barotropic velocities, used as transport barotropic velocities for tracer advection.
++  * `ū`, `v̄`, `Aˣ`, `Aʸ`, `η⁰`, `η⁻`: on moving grids only, the fields that carry the column velocity across the change
++    of the column depth during the substeps.
+
+ - `gravitational_acceleration`: Gravitational acceleration constant (of type `FloatType`).
+
+@@ -297,7 +299,9 @@ function HydrostaticFreeSurfaceModels.materialize_free_surface(free_surface::Spl
+     Ũ = Field{Face, Center, Nothing}(maybe_extended_grid, boundary_conditions = bcs.U)
+     Ṽ = Field{Center, Face, Nothing}(maybe_extended_grid, boundary_conditions = bcs.V)
+
++    thickness_advection = materialize_thickness_advection(maybe_extended_grid, velocities, free_surface, bcs)
+     filtered_state = (η̅ = η̅, U̅ = U̅, V̅ = V̅, Ũ = Ũ, Ṽ = Ṽ)
++    filtered_state = merge(filtered_state, thickness_advection)
+     barotropic_velocities = (U = U, V = V)
+     boundary_transport = materialize_barotropic_boundary_transport(U, V, maybe_extended_grid)
+
+diff --git a/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/step_split_explicit_free_surface.jl b/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/step_split_explicit_free_surface.jl
+index 4fe9dcf55..1014bc6bf 100644
+--- a/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/step_split_explicit_free_surface.jl
++++ b/src/Models/HydrostaticFreeSurfaceModels/SplitExplicitFreeSurfaces/step_split_explicit_free_surface.jl
+@@ -50,7 +50,7 @@ end
+ #
+ # The free surface field η and its average η̄ are located on `Face`s at the surface (grid.Nz +1). All other intermediate
+ # variables (U, V, Ū, V̄) are barotropic fields (`ReducedField`) for which a k index is not defined.
+-@kernel function _split_explicit_barotropic_velocity!(averaging_weight, sᵐ, grid, filled_halos, Δτ, η, U, V, Gᵁ, Gⱽ, Gᵁᶜ, Gⱽᶜ, w, g, U̅, V̅, timestepper)
++@kernel function _split_explicit_barotropic_velocity!(averaging_weight, sᵐ, grid, filled_halos, Δτ, η, U, V, Gᵁ, Gⱽ, Gᵁᶜ, Gⱽᶜ, w, g, U̅, V̅, timestepper, ta)
+     i, j = @index(Global, NTuple)
+     k_top = grid.Nz+1
+
+@@ -75,9 +75,11 @@ end
+         U̅[i, j, 1] += averaging_weight * Uᵐ⁺¹
+         V̅[i, j, 1] += averaging_weight * Vᵐ⁺¹
+     end
++
++    store_thickness_advection!(ta, i, j, grid, filled_halos, η)
+ end
+
+-@kernel function _split_explicit_free_surface!(averaging_weight, transport_weight, grid, filled_halos, Δτ, η, U, V, F, clock, η̅, Ũ, Ṽ, timestepper)
++@kernel function _split_explicit_free_surface!(averaging_weight, transport_weight, grid, filled_halos, Δτ, η, U, V, F, clock, η̅, Ũ, Ṽ, timestepper, ta)
+     i, j = @index(Global, NTuple)
+     k_top = grid.Nz+1
+
+@@ -86,8 +88,10 @@ end
+     δx = x_difference_operator(filled_halos)
+     δy = y_difference_operator(filled_halos)
+
+-    δh_U = (δx(i, j, grid.Nz, grid, Δy_qᶠᶜᶠ, U★, timestepper, U) +
+-            δy(i, j, grid.Nz, grid, Δx_qᶜᶠᶠ, V★, timestepper, V)) * Az⁻¹ᶜᶜᶠ(i, j, k_top, grid)
++    δh_U = (δx(i, j, grid.Nz, grid, Δy_qᶠᶜᶠ, advancing_Uᶠᶜ, ta, timestepper, U) +
++            δy(i, j, grid.Nz, grid, Δx_qᶜᶠᶠ, advancing_Vᶜᶠ, ta, timestepper, V)) * Az⁻¹ᶜᶜᶠ(i, j, k_top, grid)
++
++    cache_thickness_free_surface!(ta, i, j, k_top, η)
+
+     @inbounds begin
+         Fᵐ⁺¹ = F(i, j, k_top, grid, clock, (; η, U, V))
+@@ -97,30 +101,30 @@ end
+         η̅[i, j, k_top] += averaging_weight * ηᵐ⁺¹
+
+         # Averaging the transport that advanced η, so that the filtered transport is consistent with η̅
+-        Ũ[i, j, 1] += transport_weight * U★(i, j, 1, grid, timestepper, U)
+-        Ṽ[i, j, 1] += transport_weight * V★(i, j, 1, grid, timestepper, V)
++        Ũ[i, j, 1] += transport_weight * advancing_Uᶠᶜ(i, j, 1, grid, ta, timestepper, U)
++        Ṽ[i, j, 1] += transport_weight * advancing_Vᶜᶠ(i, j, 1, grid, ta, timestepper, V)
+     end
+
+     TX, TY, _ = topology(grid)
+     Nx, Ny, _ = size(grid)
+-    accumulate_edge_U_transport!(TX(), i, j, Nx, transport_weight, Ũ, timestepper, grid, U)
+-    accumulate_edge_V_transport!(TY(), i, j, Ny, transport_weight, Ṽ, timestepper, grid, V)
++    accumulate_edge_U_transport!(TX(), i, j, Nx, transport_weight, Ũ, ta, timestepper, grid, U)
++    accumulate_edge_V_transport!(TY(), i, j, Ny, transport_weight, Ṽ, ta, timestepper, grid, V)
+ end
+
+ # Fallback...
+ @inline accumulate_edge_U_transport!(TX, i, j, args...) = nothing
+ @inline accumulate_edge_V_transport!(TY, i, j, args...) = nothing
+
+-@inline function accumulate_edge_U_transport!(::TwoSided{<:Any, Open}, i, j, Nx, transport_weight, Ũ, timestepper, grid, U)
++@inline function accumulate_edge_U_transport!(::TwoSided{<:Any, Open}, i, j, Nx, transport_weight, Ũ, ta, timestepper, grid, U)
+     if i == Nx
+-        @inbounds Ũ[i+1, j, 1] += transport_weight * U★(i+1, j, 1, grid, timestepper, U)
++        @inbounds Ũ[i+1, j, 1] += transport_weight * advancing_Uᶠᶜ(i+1, j, 1, grid, ta, timestepper, U)
+     end
+     return nothing
+ end
+
+-@inline function accumulate_edge_V_transport!(::TwoSided{<:Any, Open}, i, j, Ny, transport_weight, Ṽ, timestepper, grid, V)
++@inline function accumulate_edge_V_transport!(::TwoSided{<:Any, Open}, i, j, Ny, transport_weight, Ṽ, ta, timestepper, grid, V)
+     if j == Ny
+-        @inbounds Ṽ[i, j+1, 1] += transport_weight * V★(i, j+1, 1, grid, timestepper, V)
++        @inbounds Ṽ[i, j+1, 1] += transport_weight * advancing_Vᶜᶠ(i, j+1, 1, grid, ta, timestepper, V)
+     end
+     return nothing
+ end
+@@ -132,7 +136,7 @@ end
+ ##### its own buffer. The final stage writes back into the substep-start state and alone accumulates the averages.
+
+ # ∂τ(U) = - gH ∇η + G and ∂τ(η) = - ∇⋅U, both evaluated at `previous_state` and applied from `substep_state`.
+-@inline function barotropic_stage_tendencies(i, j, grid, filled_halos, ηᵖ, Uᵖ, Vᵖ, slow_forcings, g, F, clock, sᵐ)
++@inline function barotropic_stage_tendencies(i, j, grid, filled_halos, ηᵖ, Uᵖ, Vᵖ, slow_forcings, g, F, clock, sᵐ, ta)
+     k_top = grid.Nz + 1
+
+     Gᵁ, Gⱽ, Gᵁᶜ, Gⱽᶜ, w = slow_forcings
+@@ -147,8 +151,8 @@ end
+     Gᵁˢ = slow_forcing(i, j, Gᵁ, Gᵁᶜ, w, sᵐ)
+     Gⱽˢ = slow_forcing(i, j, Gⱽ, Gⱽᶜ, w, sᵐ)
+
+-    δh_U = (δx(i, j, grid.Nz, grid, Δy_qᶠᶜᶠ, Uᵖ) +
+-            δy(i, j, grid.Nz, grid, Δx_qᶜᶠᶠ, Vᵖ)) * Az⁻¹ᶜᶜᶠ(i, j, k_top, grid)
++    δh_U = (δx(i, j, grid.Nz, grid, Δy_qᶠᶜᶠ, stage_Uᶠᶜ, grid, ta, filled_halos, Uᵖ, ηᵖ) +
++            δy(i, j, grid.Nz, grid, Δx_qᶜᶠᶠ, stage_Vᶜᶠ, grid, ta, filled_halos, Vᵖ, ηᵖ)) * Az⁻¹ᶜᶜᶠ(i, j, k_top, grid)
+
+     Gη = F(i, j, k_top, grid, clock, (; η = ηᵖ, U = Uᵖ, V = Vᵖ)) - δh_U
+     GU = - g * Hᶠᶜ * ∂xᵣ(i, j, k_top, grid, ηᵖ) + Gᵁˢ
+@@ -158,7 +162,7 @@ end
+ end
+
+ @kernel function _barotropic_stage!(averaging_weight, transport_weight, sᵐ, Δτ, grid, filled_halos,
+-                                    substep_state, previous_state, stage_state, slow_forcings, g, F, clock, averages)
++                                    substep_state, previous_state, stage_state, slow_forcings, g, F, clock, averages, ta)
+
+     i, j = @index(Global, NTuple)
+     k_top = grid.Nz + 1
+@@ -167,7 +171,7 @@ end
+     ηᵖ, Uᵖ, Vᵖ = previous_state
+     η,  U,  V  = stage_state
+
+-    Gη, GU, GV = barotropic_stage_tendencies(i, j, grid, filled_halos, ηᵖ, Uᵖ, Vᵖ, slow_forcings, g, F, clock, sᵐ)
++    Gη, GU, GV = barotropic_stage_tendencies(i, j, grid, filled_halos, ηᵖ, Uᵖ, Vᵖ, slow_forcings, g, F, clock, sᵐ, ta)
+
+     @inbounds begin
+         ηᵐ⁺¹ = ηⁿ[i, j, k_top] + Δτ * Gη
+@@ -179,13 +183,14 @@ end
+         V[i, j, 1]     = Vᵐ⁺¹
+     end
+
+-    accumulate_barotropic_averages!(averages, i, j, grid, averaging_weight, transport_weight, ηᵐ⁺¹, Uᵐ⁺¹, Vᵐ⁺¹, Uᵖ, Vᵖ)
++    accumulate_barotropic_averages!(averages, i, j, grid, averaging_weight, transport_weight, ηᵐ⁺¹, Uᵐ⁺¹, Vᵐ⁺¹, ηᵖ, Uᵖ, Vᵖ, ta, filled_halos)
+ end
+
+ # Only the last stage, which writes back into the substep-start state, accumulates the time averages
+-@inline accumulate_barotropic_averages!(::Nothing, i, j, grid, averaging_weight, transport_weight, ηᵐ⁺¹, Uᵐ⁺¹, Vᵐ⁺¹, Uᵖ, Vᵖ) = nothing
++@inline accumulate_barotropic_averages!(::Nothing, i, j, grid, args...) = nothing
+
+-@inline function accumulate_barotropic_averages!(averages, i, j, grid, averaging_weight, transport_weight, ηᵐ⁺¹, Uᵐ⁺¹, Vᵐ⁺¹, Uᵖ, Vᵖ)
++@inline function accumulate_barotropic_averages!(averages, i, j, grid, averaging_weight, transport_weight, ηᵐ⁺¹, Uᵐ⁺¹, Vᵐ⁺¹,
++                                                 ηᵖ, Uᵖ, Vᵖ, ta, filled_halos)
+     η̅, U̅, V̅, Ũ, Ṽ = averages
+     k_top = grid.Nz + 1
+
+@@ -195,14 +200,15 @@ end
+         V̅[i, j, 1]     += averaging_weight * Vᵐ⁺¹
+
+         # The transport in the tracer-continuity average is the flux that advanced η, i.e. the previous stage.
+-        Ũ[i, j, 1] += transport_weight * Uᵖ[i, j, 1]
+-        Ṽ[i, j, 1] += transport_weight * Vᵖ[i, j, 1]
++        Ũ[i, j, 1] += transport_weight * stage_Uᶠᶜ(i, j, 1, grid, grid, ta, filled_halos, Uᵖ, ηᵖ)
++        Ṽ[i, j, 1] += transport_weight * stage_Vᶜᶠ(i, j, 1, grid, grid, ta, filled_halos, Vᵖ, ηᵖ)
+     end
+
+     TX, TY, _ = topology(grid)
+     Nx, Ny, _ = size(grid)
+-    accumulate_edge_U_transport!(TX(), i, j, Nx, transport_weight, Ũ, RungeKutta3Scheme(), grid, Uᵖ)
+-    accumulate_edge_V_transport!(TY(), i, j, Ny, transport_weight, Ṽ, RungeKutta3Scheme(), grid, Vᵖ)
++    # Open boundary faces carry no column velocity
++    accumulate_edge_U_transport!(TX(), i, j, Nx, transport_weight, Ũ, nothing, RungeKutta3Scheme(), grid, Uᵖ)
++    accumulate_edge_V_transport!(TY(), i, j, Ny, transport_weight, Ṽ, nothing, RungeKutta3Scheme(), grid, Vᵖ)
+
+     return nothing
+ end
+@@ -239,6 +245,8 @@ end
+ function exchange_extended_halos!(free_surface::SplitExplicitFreeSurface{ExtendedHalos}, halo_exchange)
+     U, V = free_surface.barotropic_velocities
+     halo_exchange && fill_halo_regions!((U, V, free_surface.displacement))
++    ta = thickness_advection_fields(free_surface.filtered_state)
++    halo_exchange && !isnothing(ta) && fill_halo_regions!(ta.η⁻)
+     return nothing
+ end
+
+@@ -259,6 +267,21 @@ end
+ @inline substep_filled_halos(::SplitExplicitFreeSurface{ExtendedHalos}) = Val(false)
+ @inline substep_filled_halos(::FillHaloSplitExplicit)                   = Val(true)
+
++# Fields whose halos are filled along with the velocities and with the free surface. Panelled grids fill each group
++# together, so a pair of vector components forms its own group and two scalars do not share one.
++@inline thickness_velocity_halos(::Nothing, U, V) = ((U, V),)
++@inline thickness_velocity_halos(ta, U, V) = ((U, V), (ta.Aˣ, ta.Aʸ))
++@inline thickness_surface_halos(::Nothing, η) = ((η,),)
++@inline thickness_surface_halos(ta, η) = ((η,), (ta.η⁻,))
++
++@inline grouped_halo_arguments(free_surface, arch, grid, ref_fields, ::Tuple{}) = ()
++
++@inline function grouped_halo_arguments(free_surface, arch, grid, ref_fields, groups::Tuple)
++    halo_args = barotropic_halo_arguments(free_surface, arch, grid, ref_fields, first(groups))
++    remaining = grouped_halo_arguments(free_surface, arch, grid, ref_fields, Base.tail(groups))
++    return (halo_args..., remaining...)
++end
++
+ #####
+ ##### Barotropic substeppers
+ #####
+@@ -277,6 +300,7 @@ function barotropic_substepper(timestepper::ForwardBackwardScheme, free_surface,
+     Ũ, Ṽ    = state.Ũ, state.Ṽ
+
+     (; Δτᴮ, clock, F, g, GUⁿ, GVⁿ, Gᵁᶜ, Gⱽᶜ, w) = substep_arguments
++    ta = thickness_advection_fields(state)
+
+     filled_halos = substep_filled_halos(free_surface)
+
+@@ -284,16 +308,16 @@ function barotropic_substepper(timestepper::ForwardBackwardScheme, free_surface,
+     @apply_regionally velocity_kernel!, _     = configure_kernel(arch, grid, workspec, _split_explicit_barotropic_velocity!)
+     @apply_regionally free_surface_kernel!, _ = configure_kernel(arch, grid, workspec, _split_explicit_free_surface!)
+
+-    U_args = (grid, filled_halos, Δτᴮ, η, U, V, GUⁿ, GVⁿ, Gᵁᶜ, Gⱽᶜ, w, g, U̅, V̅, timestepper)
+-    η_args = (grid, filled_halos, Δτᴮ, η, U, V, F, clock, η̅, Ũ, Ṽ, timestepper)
++    U_args = (grid, filled_halos, Δτᴮ, η, U, V, GUⁿ, GVⁿ, Gᵁᶜ, Gⱽᶜ, w, g, U̅, V̅, timestepper, ta)
++    η_args = (grid, filled_halos, Δτᴮ, η, U, V, F, clock, η̅, Ũ, Ṽ, timestepper, ta)
+
+     @apply_regionally converted_U_args = convert_to_device(arch, U_args)
+     @apply_regionally converted_η_args = convert_to_device(arch, η_args)
+
+     barotropic_model_fields = (; U, V, η)
+
+-    velocity_halos     = barotropic_halo_arguments(free_surface, arch, grid, barotropic_model_fields, (U, V))
+-    free_surface_halos = barotropic_halo_arguments(free_surface, arch, grid, barotropic_model_fields, (η, ))
++    velocity_halos     = grouped_halo_arguments(free_surface, arch, grid, barotropic_model_fields, thickness_velocity_halos(ta, U, V))
++    free_surface_halos = grouped_halo_arguments(free_surface, arch, grid, barotropic_model_fields, thickness_surface_halos(ta, η))
+
+     face_pins = configure_face_pins(arch, grid, U, V, free_surface.boundary_transport)
+
+@@ -317,6 +341,7 @@ function barotropic_substepper(timestepper::RungeKutta3Scheme, free_surface, arc
+     Ũ, Ṽ    = state.Ũ, state.Ṽ
+
+     (; Δτᴮ, clock, F, g, GUⁿ, GVⁿ, Gᵁᶜ, Gⱽᶜ, w) = substep_arguments
++    ta = thickness_advection_fields(state)
+
+     filled_halos = substep_filled_halos(free_surface)
+
+@@ -339,7 +364,7 @@ function barotropic_substepper(timestepper::RungeKutta3Scheme, free_surface, arc
+
+     stage_args = ntuple(Val(Nstages)) do stage
+         args = (stages_Δτ[stage], grid, filled_halos, substep_state, previous_state[stage], stage_state[stage],
+-                slow_forcings, g, F, clock, stage_averages[stage])
++                slow_forcings, g, F, clock, stage_averages[stage], ta)
+
+         @apply_regionally converted_args = convert_to_device(arch, args)
+         converted_args
+@@ -445,6 +470,9 @@ function iterate_split_explicit!(free_surface, grid, GUⁿ, GVⁿ, Δτᴮ, Δt,
+     substep_arguments = (; Δτᴮ, clock, F, g, GUⁿ, GVⁿ, Gᵁᶜ, Gⱽᶜ, w)
+     substepper = barotropic_substepper(timestepper, free_surface, arch, grid, parameters, substep_arguments)
+
++    ta = thickness_advection_fields(free_surface.filtered_state)
++    @apply_regionally initialize_thickness_advection!(ta, free_surface.displacement)
++
+     exchange_interval = halo_exchange_interval(free_surface, grid, Nsubsteps)
+
+     # The substepper holds device values that do not root the fields they point into.
+@@ -535,6 +563,7 @@ function HydrostaticFreeSurfaceModels.step_free_surface!(free_surface::SplitExpl
+
+     # Update eta and velocities for the next timestep. The halos are updated in the `update_state!` function.
+     @apply_regionally launch!(architecture(free_surface_grid), free_surface_grid, :xy, _update_split_explicit_state!, η, U, V, free_surface_grid, filtered_state)
++    add_thickness_advection!(thickness_advection_fields(filtered_state), U, V, free_surface_grid, filtered_state.η̅)
+     @apply_regionally HydrostaticFreeSurfaceModels.blend_free_surface!(free_surface, baroclinic_timestepper, model.clock.stage)
+
+     # Fill all the barotropic state. Ũ and Ṽ accumulate their boundary faces, so their normal-flow sides stay in place.
+diff --git a/src/MultiRegion/MultiRegion.jl b/src/MultiRegion/MultiRegion.jl
+index fcb9049c4..34b831d62 100644
+--- a/src/MultiRegion/MultiRegion.jl
++++ b/src/MultiRegion/MultiRegion.jl
+@@ -62,6 +62,7 @@ include("multi_region_grid.jl")
+ include("cubed_sphere_grid.jl")
+ include("cubed_sphere_field.jl")
+ include("cubed_sphere_boundary_conditions.jl")
++include("cubed_sphere_merged_halos.jl")
+ include("yin_yang_grid.jl")
+ include("yin_yang_halo_reconstruction.jl")
+ include("yin_yang_remapping.jl")
+diff --git a/src/MultiRegion/cubed_sphere_boundary_conditions.jl b/src/MultiRegion/cubed_sphere_boundary_conditions.jl
+index 7efbfd6c9..ce23f6760 100644
+--- a/src/MultiRegion/cubed_sphere_boundary_conditions.jl
++++ b/src/MultiRegion/cubed_sphere_boundary_conditions.jl
+@@ -7,6 +7,15 @@ using Oceananigans.Utils: launch!
+ function BoundaryConditions.fill_halo_regions!(field::CubedSphereField{<:Center, <:Center}, args...; kwargs...)
+     grid = field.grid
+
++    exchange_cubed_sphere_halos!(exchange_center_center_halos!, (field,))
++    fill_cubed_sphere_vertical_halos!(grid, field, args...; kwargs...)
++
++    return nothing
++end
++
++function exchange_center_center_halos!(field, plmn)
++    grid = field.grid
++
+     multiregion_field = Reference(field.data.regional_objects)
+     regions = Iterate(1:6)
+
+@@ -16,20 +25,19 @@ function BoundaryConditions.fill_halo_regions!(field::CubedSphereField{<:Center,
+     @apply_regionally fill_cubed_sphere_field_horizontal_halo_event!(grid, field, multiregion_field, regions,
+         grid.connectivity.connections, SouthAndNorth(),
+         _fill_cubed_sphere_center_center_field_north_south_halo_regions!)
+-    @apply_regionally fill_cubed_sphere_field_vertical_halo_event!(grid, field)
+
+     return nothing
+ end
+
+ @inline function fill_cubed_sphere_field_horizontal_halo_event!(grid, field, multiregion_field, region, connections,
+-                                                                side, _fill_halo_kernel!)
++                                                                side, _fill_halo_kernel!, extra_args...)
+     sz = fill_halo_size(field.data, side, field.indices, TwoSided{Connected, Connected}, instantiated_location(field), grid)
+     of = fill_halo_offset(sz, side, field.indices)
+     kernel_parameters = KernelParameters(sz, of)
+     reduced_dims = reduced_dimensions(field)
+
+     return launch!(grid.architecture, grid, kernel_parameters, _fill_halo_kernel!, field, multiregion_field, region,
+-                   connections, grid.Nx, grid.Hx; reduced_dimensions = reduced_dims)
++                   connections, grid.Nx, grid.Hx, extra_args...; reduced_dimensions = reduced_dims)
+ end
+
+ @kernel function _fill_cubed_sphere_center_center_field_east_west_halo_regions!(field, multiregion_field, region,
+@@ -99,16 +107,26 @@ end
+     end
+ end
+
+-@inline function fill_cubed_sphere_field_vertical_halo_event!(grid, field)
++@inline function fill_cubed_sphere_field_vertical_halo_event!(grid, field, args...; kwargs...)
+     loc = instantiated_location(field)
+     kernels!, bcs = get_boundary_kernels(field.boundary_conditions, field.data, grid, loc, field.indices)
+     kernel! = kernels!.bottom_and_top
+     bc = bcs.bottom_and_top
+
+-    fill_halo_event!(field.data, kernel!, bc, loc, grid)
++    fill_halo_event!(field.data, kernel!, bc, loc, grid, args...; kwargs...)
++end
++
++function BoundaryConditions.fill_halo_regions!(field::CubedSphereField{<:Face, <:Face}, args...; signed = false, kwargs...)
++    grid = field.grid
++    plmn = signed ? -1 : 1
++
++    exchange_cubed_sphere_halos!(exchange_face_face_halos!, (field,), plmn)
++    fill_cubed_sphere_vertical_halos!(grid, field, args...; kwargs...)
++
++    return nothing
+ end
+
+-function BoundaryConditions.fill_halo_regions!(field::CubedSphereField{<:Face, <:Face}, args...; kwargs...)
++function exchange_face_face_halos!(field, plmn)
+     grid = field.grid
+
+     multiregion_field = Reference(field.data.regional_objects)
+@@ -116,17 +134,16 @@ function BoundaryConditions.fill_halo_regions!(field::CubedSphereField{<:Face, <
+
+     @apply_regionally fill_cubed_sphere_field_horizontal_halo_event!(grid, field, multiregion_field, regions,
+         grid.connectivity.connections, WestAndEast(),
+-        _fill_cubed_sphere_face_face_field_east_west_halo_regions!)
++        _fill_cubed_sphere_face_face_field_east_west_halo_regions!, plmn)
+     @apply_regionally fill_cubed_sphere_field_horizontal_halo_event!(grid, field, multiregion_field, regions,
+         grid.connectivity.connections, SouthAndNorth(),
+-        _fill_cubed_sphere_face_face_field_north_south_halo_regions!)
+-    @apply_regionally fill_cubed_sphere_field_vertical_halo_event!(grid, field)
++        _fill_cubed_sphere_face_face_field_north_south_halo_regions!, plmn)
+
+     return nothing
+ end
+
+ @kernel function _fill_cubed_sphere_face_face_field_east_west_halo_regions!(field, multiregion_field, region,
+-                                                                            connections, Nc, Hc)
++                                                                            connections, Nc, Hc, plmn)
+     j, k = @index(Global, NTuple)
+
+     region_W = connections.west.from_rank
+@@ -136,6 +153,8 @@ end
+
+     # The commented blocks below show the equivalent non-GPU vectorized implementation, which can be useful for visually
+     # verifying halo filling against schematics or physical cubed sphere models.
++    # When `plmn = -1` (used for the off-diagonal component σ₁₂ of a symmetric tensor), edges with a ±90° panel rotation
++    # flip sign while unrotated (0°) and 180°-rotated extensions keep their sign.
+
+     #- E + W Halo for field:
+     for i in 1:Hc
+@@ -144,39 +163,39 @@ end
+                 #=
+                 field[region][Nc+1:Nc+Hc, 1:Nc, k]   .=         field[region_E][1:Hc, 1:Nc, k]
+                 field[region][Nc+1:Nc+Hc, Nc+1, k]   .=         field[region_N][1:Hc, 1, k]
+-                field[region][1-Hc:0, 2:Nc+1, k]     .= reverse(field[region_W][1:Nc, Nc+1-Hc:Nc, k], dims=1)'
+-                field[region][1-Hc:0, 1, k]          .=         field[region_S][1, Nc+1-Hc:Nc, k]
++                field[region][1-Hc:0, 2:Nc+1, k]     .= reverse(field[region_W][1:Nc, Nc+1-Hc:Nc, k], dims=1)' * plmn
++                field[region][1-Hc:0, 1, k]          .=         field[region_S][1, Nc+1-Hc:Nc, k] * plmn
+                 =#
+                 field[Nc+i, j, k]    = multiregion_field[region_E][i, j, k]
+                 field[Nc+i, Nc+1, k] = multiregion_field[region_N][i, 1, k]
+-                field[i-Hc, j+1, k]  = multiregion_field[region_W][Nc+1-j, Nc+i-Hc, k]
+-                field[i-Hc, 1, k]    = multiregion_field[region_S][1, Nc+i-Hc, k]
++                field[i-Hc, j+1, k]  = multiregion_field[region_W][Nc+1-j, Nc+i-Hc, k] * plmn
++                field[i-Hc, 1, k]    = multiregion_field[region_S][1, Nc+i-Hc, k] * plmn
+             end
+         elseif iseven(region)
+             @inbounds begin
+                 #=
+-                field[region][Nc+1:Nc+Hc, 2:Nc+1, k] .= reverse(field[region_E][1:Nc, 1:Hc, k], dims=1)'
++                field[region][Nc+1:Nc+Hc, 2:Nc+1, k] .= reverse(field[region_E][1:Nc, 1:Hc, k], dims=1)' * plmn
+                 if Hc > 1
+                     field[region][Nc+2:Nc+Hc, 1, k]  .= reverse(field[region_S][Nc+2-Hc:Nc, 1, k])
+                 end
+                 Note that the halo corresponding to the "missing" south-east corner of even panels, specifically
+                 field[region][Nc+1, 1, k], remains unfilled.
+                 =#
+-                field[Nc+i, j+1, k] = multiregion_field[region_E][Nc+1-j, i, k]
++                field[Nc+i, j+1, k] = multiregion_field[region_E][Nc+1-j, i, k] * plmn
+                 (Hc > 1 && i > 1) && (field[Nc+i, 1, k] = multiregion_field[region_S][Nc+2-i, 1, k])
+                 #=
+                 field[region][1-Hc:0, 1:Nc, k]       .=         field[region_W][Nc+1-Hc:Nc, 1:Nc, k]
+-                field[region][1-Hc:0, Nc+1, k]       .= reverse(field[region_N][1, 2:Hc+1, k])'
++                field[region][1-Hc:0, Nc+1, k]       .= reverse(field[region_N][1, 2:Hc+1, k])' * plmn
+                 =#
+                 field[i-Hc, j, k] = multiregion_field[region_W][Nc+i-Hc, j, k]
+-                field[i-Hc, Nc+1, k] = multiregion_field[region_N][1, Hc+2-i, k]
++                field[i-Hc, Nc+1, k] = multiregion_field[region_N][1, Hc+2-i, k] * plmn
+             end
+         end
+     end
+ end
+
+ @kernel function _fill_cubed_sphere_face_face_field_north_south_halo_regions!(field, multiregion_field, region,
+-                                                                              connections, Nc, Hc)
++                                                                              connections, Nc, Hc, plmn)
+     i, k = @index(Global, NTuple)
+
+     region_W = connections.west.from_rank
+@@ -192,34 +211,34 @@ end
+         if isodd(region)
+             @inbounds begin
+                 #=
+-                field[region][2:Nc+1, Nc+1:Nc+Hc, k] .= reverse(field[region_N][1:Hc, 1:Nc, k], dims=2)'
++                field[region][2:Nc+1, Nc+1:Nc+Hc, k] .= reverse(field[region_N][1:Hc, 1:Nc, k], dims=2)' * plmn
+                 if Hc > 1
+                     field[region][1, Nc+2:Nc+Hc, k]  .= reverse(field[region_W][1, Nc+2-Hc:Nc, k])
+                 end
+                 Note that the halo corresponding to the "missing" north-west corner of odd panels, specifically
+                 field[region][1, Nc+1, k], remains unfilled.
+                 =#
+-                field[i+1, Nc+j, k] = multiregion_field[region_N][j, Nc+1-i, k]
++                field[i+1, Nc+j, k] = multiregion_field[region_N][j, Nc+1-i, k] * plmn
+                 (Hc > 1 && j > 1) && (field[1, Nc+j, k] = multiregion_field[region_W][1, Nc+2-j, k])
+                 #=
+                 field[region][1:Nc, 1-Hc:0, k]       .=         field[region_S][1:Nc, Nc+1-Hc:Nc, k]
+-                field[region][Nc+1, 1-Hc:0, k]       .= reverse(field[region_E][2:Hc+1, 1, k])
++                field[region][Nc+1, 1-Hc:0, k]       .= reverse(field[region_E][2:Hc+1, 1, k]) * plmn
+                 =#
+                 field[i, j-Hc, k] = multiregion_field[region_S][i, Nc+j-Hc, k]
+-                field[Nc+1, j-Hc, k] = multiregion_field[region_E][Hc+2-j, 1, k]
++                field[Nc+1, j-Hc, k] = multiregion_field[region_E][Hc+2-j, 1, k] * plmn
+             end
+         elseif iseven(region)
+             @inbounds begin
+                 #=
+                 field[region][1:Nc, Nc+1:Nc+Hc, k]   .=         field[region_N][1:Nc, 1:Hc, k]
+                 field[region][Nc+1, Nc+1:Nc+Hc, k]   .=         field[region_E][1, 1:Hc, k]
+-                field[region][2:Nc+1, 1-Hc:0, k]     .= reverse(field[region_S][Nc+1-Hc:Nc, 1:Nc, k], dims=2)'
+-                field[region][1, 1-Hc:0, k]          .=         field[region_W][Nc+1-Hc:Nc, 1, k]
++                field[region][2:Nc+1, 1-Hc:0, k]     .= reverse(field[region_S][Nc+1-Hc:Nc, 1:Nc, k], dims=2)' * plmn
++                field[region][1, 1-Hc:0, k]          .=         field[region_W][Nc+1-Hc:Nc, 1, k] * plmn
+                 =#
+                 field[i, Nc+j, k] = multiregion_field[region_N][i, j, k]
+                 field[Nc+1, Nc+j, k] = multiregion_field[region_E][1, j, k]
+-                field[i+1, j-Hc, k] = multiregion_field[region_S][Nc+j-Hc, Nc+1-i, k]
+-                field[1, j-Hc, k] = multiregion_field[region_W][Nc+j-Hc, 1, k]
++                field[i+1, j-Hc, k] = multiregion_field[region_S][Nc+j-Hc, Nc+1-i, k] * plmn
++                field[1, j-Hc, k] = multiregion_field[region_W][Nc+j-Hc, 1, k] * plmn
+             end
+         end
+     end
+@@ -232,10 +251,10 @@ const CubedSphereFaceCenterField = CubedSphereField{<:Face, <:Center}
+ const CubedSphereCenterFaceField = CubedSphereField{<:Center, <:Face}
+
+ BoundaryConditions.fill_halo_regions!((u, v)::Tuple{CubedSphereFaceCenterField, CubedSphereCenterFaceField}, args...; signed=true, kwargs...) =
+-    fill_halo_regions!(u, v; signed, kwargs...)
++    fill_halo_regions!(u, v, args...; signed, kwargs...)
+
+ BoundaryConditions.fill_halo_regions!((v, u)::Tuple{CubedSphereCenterFaceField, CubedSphereFaceCenterField}, args...; signed=true, kwargs...) =
+-    fill_halo_regions!(u, v; signed, kwargs...)
++    fill_halo_regions!(u, v, args...; signed, kwargs...)
+
+ function BoundaryConditions.fill_halo_regions!(field_1::CubedSphereField{<:Center, <:Center},
+                                                field_2::CubedSphereField{<:Center, <:Center}, args...; signed=true, kwargs...)
+@@ -243,6 +262,16 @@ function BoundaryConditions.fill_halo_regions!(field_1::CubedSphereField{<:Cente
+
+     plmn = signed ? -1 : 1
+
++    exchange_cubed_sphere_halos!(exchange_center_center_pair_halos!, (field_1, field_2), plmn)
++    fill_cubed_sphere_vertical_halos!(grid, field_1, args...; kwargs...)
++    fill_cubed_sphere_vertical_halos!(grid, field_2, args...; kwargs...)
++
++    return nothing
++end
++
++function exchange_center_center_pair_halos!(field_1, field_2, plmn)
++    grid = field_1.grid
++
+     multiregion_field_1 = Reference(field_1.data.regional_objects)
+     multiregion_field_2 = Reference(field_2.data.regional_objects)
+     regions = Iterate(1:6)
+@@ -253,7 +282,6 @@ function BoundaryConditions.fill_halo_regions!(field_1::CubedSphereField{<:Cente
+     @apply_regionally fill_cubed_sphere_field_pairs_horizontal_halo_event!(grid, field_1, multiregion_field_1, field_2,
+         multiregion_field_2, regions, grid.connectivity.connections, plmn, SouthAndNorth(),
+         _fill_cubed_sphere_center_center_center_center_field_pairs_north_south_halo_regions!)
+-    @apply_regionally fill_cubed_sphere_field_vertical_halo_event!(grid, field_1, field_2)
+
+     return nothing
+ end
+@@ -371,23 +399,22 @@ field_1, multiregion_field_1, field_2, multiregion_field_2, region, connections,
+     end
+ end
+
+-@inline function fill_cubed_sphere_field_vertical_halo_event!(grid, field_1, field_2)
+-    for field in (field_1, field_2)
+-        loc = instantiated_location(field)
+-        kernels!, bcs = get_boundary_kernels(field.boundary_conditions, field.data, grid, loc, field.indices)
+-        kernel! = kernels!.bottom_and_top
+-        bc = bcs.bottom_and_top
+-
+-        fill_halo_event!(field.data, kernel!, bc, loc, grid)
+-    end
+-end
+-
+ function BoundaryConditions.fill_halo_regions!(field_1::CubedSphereField{<:Face, <:Center},
+                                                field_2::CubedSphereField{<:Center, <:Face}, args...; signed = true, kwargs...)
+     grid = field_1.grid
+
+     plmn = signed ? -1 : 1
+
++    exchange_cubed_sphere_halos!(exchange_face_center_center_face_pair_halos!, (field_1, field_2), plmn)
++    fill_cubed_sphere_vertical_halos!(grid, field_1, args...; kwargs...)
++    fill_cubed_sphere_vertical_halos!(grid, field_2, args...; kwargs...)
++
++    return nothing
++end
++
++function exchange_face_center_center_face_pair_halos!(field_1, field_2, plmn)
++    grid = field_1.grid
++
+     multiregion_field_1 = Reference(field_1.data.regional_objects)
+     multiregion_field_2 = Reference(field_2.data.regional_objects)
+     regions = Iterate(1:6)
+@@ -411,8 +438,6 @@ function BoundaryConditions.fill_halo_regions!(field_1::CubedSphereField{<:Face,
+             _fill_cubed_sphere_center_face_field_corner_halo_regions!)
+     end
+
+-    @apply_regionally fill_cubed_sphere_field_vertical_halo_event!(grid, field_1, field_2)
+-
+     return nothing
+ end
+
+@@ -619,6 +644,16 @@ function BoundaryConditions.fill_halo_regions!(field_1::CubedSphereField{<:Face,
+
+     plmn = signed ? -1 : 1
+
++    exchange_cubed_sphere_halos!(exchange_face_face_pair_halos!, (field_1, field_2), plmn)
++    fill_cubed_sphere_vertical_halos!(grid, field_1, args...; kwargs...)
++    fill_cubed_sphere_vertical_halos!(grid, field_2, args...; kwargs...)
++
++    return nothing
++end
++
++function exchange_face_face_pair_halos!(field_1, field_2, plmn)
++    grid = field_1.grid
++
+     multiregion_field_1 = Reference(field_1.data.regional_objects)
+     multiregion_field_2 = Reference(field_2.data.regional_objects)
+     regions = Iterate(1:6)
+@@ -629,7 +664,6 @@ function BoundaryConditions.fill_halo_regions!(field_1::CubedSphereField{<:Face,
+     @apply_regionally fill_cubed_sphere_field_pairs_horizontal_halo_event!(grid, field_1, multiregion_field_1, field_2,
+         multiregion_field_2, regions, grid.connectivity.connections, plmn, SouthAndNorth(),
+         _fill_cubed_sphere_face_face_face_face_field_pairs_north_south_halo_regions!)
+-    @apply_regionally fill_cubed_sphere_field_vertical_halo_event!(grid, field_1, field_2)
+
+     return nothing
+ end
+diff --git a/src/MultiRegion/cubed_sphere_grid.jl b/src/MultiRegion/cubed_sphere_grid.jl
+index a75786321..310c9960e 100644
+--- a/src/MultiRegion/cubed_sphere_grid.jl
++++ b/src/MultiRegion/cubed_sphere_grid.jl
+@@ -15,7 +15,7 @@ using Oceananigans.OrthogonalSphericalShellGrids: ConformalCubedSpherePanelGrid,
+                                                   set_panel_geometry!, panel_geometry, with_orthogonalization
+ import Oceananigans.OrthogonalSphericalShellGrids: orthogonalization
+
+-using CubedSphere: GeometricSpacing, conformal_cubed_sphere_mapping
++using CubedSphere: GeometricSpacing, EllipticSpacing, conformal_cubed_sphere_mapping
+ using CubedSphere.SphericalGeometry: cartesian_to_lat_lon, lat_lon_to_cartesian
+ using JLD2: jldopen
+ using Oceananigans.Grids: fill_metric_halo_regions!
+@@ -201,6 +201,11 @@ function ConformalCubedSphereGrid(arch::AbstractArchitecture=CPU(),
+
+     Nx !== Ny && error("Horizontal sizes for ConformalCubedSphereGrid must be equal; Nx=Ny.")
+
++    if spacing isa EllipticSpacing
++        non_uniform_conformal_mapping || throw(ArgumentError("Elliptic spacing requires non_uniform_conformal_mapping=true."))
++        length(partition) == 6 || throw(ArgumentError("Elliptic spacing requires one region per panel."))
++    end
++
+     # First we construct the grid on CPU, and then convert to user-prescribed architecture later...
+     connectivity = CubedSphereConnectivity(partition)
+
+diff --git a/src/MultiRegion/cubed_sphere_merged_halos.jl b/src/MultiRegion/cubed_sphere_merged_halos.jl
+new file mode 100644
+index 000000000..bf28dbb56
+--- /dev/null
++++ b/src/MultiRegion/cubed_sphere_merged_halos.jl
+@@ -0,0 +1,187 @@
++#####
++##### One kernel for a cubed sphere halo exchange
++#####
++##### The per-panel exchange launches a kernel for every panel, pair of sides and corner, and the host cost of those
++##### launches is a large part of a time step on a GPU. A horizontal exchange only copies values, up to a sign, from the
++##### same level of some panel. The list of those copies is read off the per-panel kernels, by running them once on
++##### fields that hold the index of each cell, and one kernel over all panels then applies the list.
++#####
++
++using Oceananigans.Architectures: CPU, GPU, on_architecture
++using Oceananigans.BoundaryConditions: BoundaryCondition, Flux
++using Oceananigans.Grids: halo_size, topology
++using Oceananigans.Utils: within_autodiff
++
++# Switch for comparing with the per-panel exchange
++const merged_cubed_sphere_halos = Ref(true)
++
++struct CubedSphereExchangeTable{D, S}
++    destination :: D # (panel array number, horizontal linear index)
++    source      :: S # (panel array number, horizontal linear index, sign)
++    first_plane :: Int
++    planes      :: Int
++end
++
++# A `nothing` entry marks an exchange that is not a list of copies
++const cubed_sphere_exchange_tables = Dict{Any, Union{Nothing, CubedSphereExchangeTable}}()
++
++# Device vectors of panel arrays, keyed on the addresses of the arrays they point to
++const cubed_sphere_panel_pointers = Dict{Any, Any}()
++
++panel_arrays(field) = map(parent, field.data.regional_objects)
++
++# The indices of a multi-region field are one tuple per panel
++whole_field_indices(indices) = indices isa Tuple{Colon, Colon, Colon}
++whole_field_indices(indices::MultiRegionObject) = all(whole_field_indices, indices.regional_objects)
++
++# Fields whose halos the merged kernels can fill: whole, three-dimensional fields of floating point numbers
++function mergeable_cubed_sphere_field(field)
++    return whole_field_indices(field.indices) &&
++           isempty(reduced_dimensions(field)) &&
++           eltype(field.grid) <: AbstractFloat &&
++           eltype(parent(first(field.data.regional_objects))) <: AbstractFloat
++end
++
++function merged_cubed_sphere_halos_apply(grid)
++    arch = grid.architecture
++    return merged_cubed_sphere_halos[] && (arch isa CPU || arch isa GPU) &&
++           number_of_regions(grid) == 6 && !within_autodiff(arch)
++end
++
++function cubed_sphere_exchange_table(exchange!, fields, plmn)
++    probes = map(f -> Field(instantiated_location(f), f.grid), fields)
++    arrays = reduce((a, b) -> (a..., b...), map(panel_arrays, probes))
++    Nx, Ny, Nz = size(first(arrays))
++    all(a -> size(a) == (Nx, Ny, Nz), arrays) || return nothing
++
++    FT = eltype(first(arrays))
++    length(arrays) * Nx * Ny <= maxintfloat(FT) || return nothing
++    index = [FT[(a - 1) * Nx * Ny + i + (j - 1) * Nx for i in 1:Nx, j in 1:Ny] for a in eachindex(arrays)]
++
++    for (array, plane) in zip(arrays, index)
++        copyto!(array, repeat(plane, 1, 1, Nz))
++    end
++
++    exchange!(probes..., plmn)
++    filled = map(Array, arrays)
++
++    changed(k) = any(a -> filled[a][:, :, k] != index[a], eachindex(arrays))
++    planes = filter(changed, 1:Nz)
++    isempty(planes) && return nothing
++    k₁ = first(planes)
++    planes == k₁:last(planes) || return nothing
++    all(k -> all(a -> filled[a][:, :, k] == filled[a][:, :, k₁], eachindex(arrays)), planes) || return nothing
++
++    destination = NTuple{2, Int32}[]
++    source = Tuple{Int32, Int32, FT}[]
++    for a in eachindex(arrays), n in 1:Nx*Ny
++        value = filled[a][n + (k₁ - 1) * Nx * Ny]
++        value == index[a][n] && continue
++        id = abs(value)
++        (isinteger(id) && 1 <= id <= length(arrays) * Nx * Ny) || return nothing
++        source_array, source_index = fldmod1(Int(id), Nx * Ny)
++        push!(destination, (a, n))
++        push!(source, (source_array, source_index, sign(value)))
++    end
++
++    # One kernel cannot keep the order of the copies if a destination is also a source
++    sources = Set((s[1], s[2]) for s in source)
++    any(in(sources), destination) && return nothing
++
++    arch = first(fields).grid.architecture
++    return CubedSphereExchangeTable(on_architecture(arch, destination), on_architecture(arch, source), k₁, length(planes))
++end
++
++# The panel arrays are read from a vector in device memory: a tuple of arrays indexed with a run time index
++# makes the kernel several times slower than the copy itself.
++panel_vector(::CPU, kernel, arrays) = collect(arrays)
++
++function panel_vector(arch, kernel, arrays)
++    # Arrays are converted at every call, which keeps the bookkeeping of the backend. The addresses in the key
++    # tell reallocated arrays apart, and the cache does not keep the arrays of temporary fields alive.
++    converted = map(a -> KA.argconvert(kernel, a), arrays)
++    key = (map(a -> UInt(pointer(a)), arrays), size(first(arrays)), typeof(first(converted)))
++    length(cubed_sphere_panel_pointers) > 1000 && empty!(cubed_sphere_panel_pointers)
++    return get!(() -> on_architecture(arch, collect(converted)), cubed_sphere_panel_pointers, key)
++end
++
++@kernel function _exchange_cubed_sphere_halos!(arrays, destination, source, offset, stride)
++    n, k = @index(Global, NTuple)
++    @inbounds begin
++        a, i = destination[n]
++        b, j, s = source[n]
++        shift = offset + (k - 1) * stride
++        to = arrays[a]
++        from = arrays[b]
++        to[i + shift] = s * from[j + shift]
++    end
++end
++
++"""
++    exchange_cubed_sphere_halos!(exchange!, fields, plmn = 1)
++
++Fill the horizontal halos of `fields` as `exchange!(fields..., plmn)` does with one kernel per panel, side pair and
++corner, but with a single kernel over all panels where possible.
++"""
++function exchange_cubed_sphere_halos!(exchange!, fields, plmn = 1)
++    grid = first(fields).grid
++
++    if !(merged_cubed_sphere_halos_apply(grid) && all(mergeable_cubed_sphere_field, fields))
++        return exchange!(fields..., plmn)
++    end
++
++    key = (exchange!, map(instantiated_location, fields), plmn, typeof(grid.architecture), eltype(grid),
++           size(getregion(grid, 1)), halo_size(grid), grid.connectivity.connections)
++
++    table = get!(() -> cubed_sphere_exchange_table(exchange!, fields, plmn), cubed_sphere_exchange_tables, key)
++    table === nothing && return exchange!(fields..., plmn)
++
++    arrays = reduce((a, b) -> (a..., b...), map(panel_arrays, fields))
++    kernel! = _exchange_cubed_sphere_halos!(KA.get_backend(first(arrays)))
++    stride = size(first(arrays), 1) * size(first(arrays), 2)
++
++    kernel!(panel_vector(grid.architecture, kernel!, arrays), table.destination, table.source,
++            (table.first_plane - 1) * stride, stride; ndrange = (length(table.destination), table.planes))
++
++    return nothing
++end
++
++#####
++##### Bottom and top halos of all panels in one kernel, for flux boundary conditions, which only copy
++#####
++
++@kernel function _fill_cubed_sphere_bottom_and_top_flux_halos!(arrays, Hz, Nz)
++    i, j, r = @index(Global, NTuple)
++    @inbounds begin
++        c = arrays[r]
++        c[i, j, Hz]      = c[i, j, Hz+1]
++        c[i, j, Hz+Nz+1] = c[i, j, Hz+Nz]
++    end
++end
++
++flux_boundary_condition(bc) = bc isa BoundaryCondition && bc.classification isa Flux
++
++function mergeable_vertical_fill(grid, field)
++    merged_cubed_sphere_halos_apply(grid) && mergeable_cubed_sphere_field(field) || return false
++    instantiated_location(field)[3] isa Center && topology(getregion(grid, 1), 3) === Bounded || return false
++    return all(1:6) do r
++        bcs = getregion(field.boundary_conditions, r)
++        !isnothing(bcs) && flux_boundary_condition(bcs.bottom) && flux_boundary_condition(bcs.top)
++    end
++end
++
++function fill_cubed_sphere_vertical_halos!(grid, field, args...; kwargs...)
++    if mergeable_vertical_fill(grid, field)
++        arrays = panel_arrays(field)
++        kernel! = _fill_cubed_sphere_bottom_and_top_flux_halos!(KA.get_backend(first(arrays)))
++        Nz = size(getregion(grid, 1), 3)
++        Hz = halo_size(grid)[3]
++        # Every column, horizontal halos included, as the per-panel fill does
++        columns = (size(first(arrays), 1), size(first(arrays), 2))
++        kernel!(panel_vector(grid.architecture, kernel!, arrays), Hz, Nz; ndrange = (columns..., 6))
++    else
++        apply_regionally!(fill_cubed_sphere_field_vertical_halo_event!, grid, field, args...; kwargs...)
++    end
++
++    return nothing
++end
+diff --git a/src/MultiRegion/cubed_sphere_vector_invariant.jl b/src/MultiRegion/cubed_sphere_vector_invariant.jl
+index 30813fa4e..862a13179 100644
+--- a/src/MultiRegion/cubed_sphere_vector_invariant.jl
++++ b/src/MultiRegion/cubed_sphere_vector_invariant.jl
+@@ -74,6 +74,7 @@ Grids.required_halo_size_z(s::CSVI) = Grids.required_halo_size_z(s.vector_invari
+
+ TimeSteppers.time_discretization(s::CSVI) = TimeSteppers.time_discretization(s.vector_invariant)
+ Advection.vertical_scheme(s::CSVI) = Advection.vertical_scheme(s.vector_invariant)
++Advection.transport_scheme(s::CSVI) = Advection.transport_scheme(s.vector_invariant)
+ Advection.adapt_advection_order(s::CSVI, grid::AbstractGrid) = s
+
+ #####
+diff --git a/src/MultiRegion/multi_region_boundary_conditions.jl b/src/MultiRegion/multi_region_boundary_conditions.jl
+index 1db8d3add..22d013fbf 100644
+--- a/src/MultiRegion/multi_region_boundary_conditions.jl
++++ b/src/MultiRegion/multi_region_boundary_conditions.jl
+@@ -4,6 +4,7 @@ using Oceananigans.BoundaryConditions:
+     BoundaryCondition,
+     ContinuousBoundaryFunction,
+     DiscreteBoundaryFunction,
++    IMEXFlux,
+     fill_halo_event!,
+     needs_implicit_solver,
+     MultiRegionFillHalo,
+@@ -194,7 +195,7 @@ end
+                                     fc.kernels,
+                                     getregion(fc.ordered_bcs, i))
+
+-@regional BoundaryCondition, XZReducedCondition{D}, ContinuousBoundaryFunction{X, Y, Z, I}, DiscreteBoundaryFunction
++@regional BoundaryCondition, XZReducedCondition{D}, ContinuousBoundaryFunction{X, Y, Z, I}, DiscreteBoundaryFunction, IMEXFlux
+
+ # Everything goes for multi-region BC
+ validate_boundary_condition_location(::MultiRegionObject, ::Center, side) = nothing
+diff --git a/src/MultiRegion/multi_region_field.jl b/src/MultiRegion/multi_region_field.jl
+index 08e80d6e7..6dc8c3ca2 100644
+--- a/src/MultiRegion/multi_region_field.jl
++++ b/src/MultiRegion/multi_region_field.jl
+@@ -4,7 +4,7 @@ using Oceananigans.Diagnostics: Diagnostics, hasnan
+ using Oceananigans.DistributedComputations: reconstruct_global_field, CommunicationBuffers
+ using Oceananigans.Fields: FunctionField, AbstractField, ZeroField, Scan, compute!, compute_at!, data_summary,
+                            Fields, indices, instantiated_location, interior, set!, validate_indices
+-using Oceananigans.Grids: xnodes, ynodes
++using Oceananigans.Grids: xnodes, ynodes, instantiate
+ using Oceananigans.Operators: assumed_field_location
+ using Oceananigans.OutputWriters: output_indices
+
+@@ -155,13 +155,16 @@ end
+ Fields.validate_indices(indices, loc, mrg::MultiRegionGrids) =
+     construct_regionally(validate_indices, indices, loc, mrg.region_grids)
+
++Fields.field(loc, data::MultiRegionObject, grid::MultiRegionGrids) = Field(map(instantiate, loc), grid; data)
++
+ Fields.communication_buffers(grid::MultiRegionGrid, data, bcs) =
+     construct_regionally(CommunicationBuffers, grid, data, bcs)
+
+ Fields.communication_buffers(grid::MultiRegionGrid, data, ::Nothing) = nothing
+ Fields.communication_buffers(grid::MultiRegionGrid, data, ::Missing) = nothing
+
+-# Yin-Yang halos are interpolated from the other panel's data without buffers
++# Cubed-sphere and Yin-Yang halos read directly from neighbor panel arrays without communication buffers
++Fields.communication_buffers(grid::ConformalCubedSphereGrid, data, ::MultiRegionObject) = nothing
+ Fields.communication_buffers(grid::YinYangGrid, data, ::MultiRegionObject) = nothing
+
+ function BoundaryConditions.regularize_field_boundary_conditions(bcs::FieldBoundaryConditions,
+diff --git a/src/MultiRegion/multi_region_models.jl b/src/MultiRegion/multi_region_models.jl
+index c8c28f827..6f1d7dbfc 100644
+--- a/src/MultiRegion/multi_region_models.jl
++++ b/src/MultiRegion/multi_region_models.jl
+@@ -2,6 +2,7 @@ using Oceananigans.Advection: Advection, WENO, VectorInvariant, adapt_advection_
+                               BoundsPreservation, FluxLimiter, OnlySelfUpwinding, CrossAndSelfUpwinding
+ using Oceananigans.BuoyancyFormulations: BuoyancyFormulations, BuoyancyForce, NegativeZDirection, AbstractBuoyancyFormulation, validate_unit_vector
+ using Oceananigans.Fields: XFaceField, YFaceField
++using Oceananigans.Forcings: MultipleForcings, DiscreteForcing
+ using Oceananigans.ImmersedBoundaries: GridFittedVerticalBoundaries, PartialCellVerticalBoundaries, GridFittedBoundary
+ using Oceananigans.Models: Models, ExplicitFreeSurface, HydrostaticFreeSurfaceModel, ImplicitFreeSurface, PrescribedVelocityFields
+ using Oceananigans.Models.HydrostaticFreeSurfaceModels: HydrostaticFreeSurfaceModels
+@@ -11,8 +12,11 @@ using Oceananigans.Operators: rotation_angle
+ using Oceananigans.Solvers: ConjugateGradientSolver
+ using Oceananigans.TimeSteppers: TimeSteppers, QuasiAdamsBashforth2TimeStepper, SplitRungeKuttaTimeStepper, SSPRungeKutta3TimeStepper
+ using Oceananigans.TurbulenceClosures: TurbulenceClosures, VerticallyImplicitTimeDiscretization, implicit_diffusion_solver,
+-                                       add_closure_specific_boundary_conditions, closure_required_tracers, step_closure_prognostics!
+-using Oceananigans.TurbulenceClosures.TKEBasedVerticalDiffusivities: FlavorOfCATKE, FlavorOfTD, CATKEClosureFields, TKEDissipationClosureFields
++                                       add_closure_specific_boundary_conditions, closure_required_tracers, step_closure_prognostics!,
++                                       ScalarDiffusivity, DiscreteDiffusionFunction
++using Oceananigans.TurbulenceClosures.TKEBasedVerticalDiffusivities: FlavorOfCATKE, FlavorOfTD,
++                                                                     CATKEVerticalDiffusivity, TKEDissipationVerticalDiffusivity,
++                                                                     CATKEClosureFields, TKEDissipationClosureFields
+
+ const MultiRegionModel = HydrostaticFreeSurfaceModel{<:Any, <:Any, <:AbstractArchitecture, <:Any, <:MultiRegionGrids}
+ const CubedSphereModel = HydrostaticFreeSurfaceModel{<:Any, <:Any, <:AbstractArchitecture, <:Any, <:ConformalCubedSphereGridOfSomeKind}
+@@ -33,8 +37,22 @@ end
+ @regional HydrostaticFreeSurfaceModel, ImplicitFreeSurface, ExplicitFreeSurface, QuasiAdamsBashforth2TimeStepper,
+           SplitRungeKuttaTimeStepper, SSPRungeKutta3TimeStepper, PrescribedVelocityFields, ConjugateGradientSolver,
+           CrossAndSelfUpwinding, OnlySelfUpwinding, GridFittedBoundary, GridFittedVerticalBoundaries,
+-          PartialCellVerticalBoundaries, BoundsPreservation, FluxLimiter, CATKEClosureFields, TKEDissipationClosureFields,
+-          SplitExplicitFreeSurface{E}
++          PartialCellVerticalBoundaries, BoundsPreservation, FluxLimiter,
++          TKEDissipationVerticalDiffusivity{TD}, DiscreteDiffusionFunction{LX, LY, LZ},
++          CATKEClosureFields, TKEDissipationClosureFields,
++          SplitExplicitFreeSurface{E}, MultipleForcings, DiscreteForcing
++
++@inline Utils.getregion(c::CATKEVerticalDiffusivity, r) =
++    TurbulenceClosures.with_penetrative_radiation(c, _getregion(c.penetrative_radiation, r))
++
++@inline Utils._getregion(c::CATKEVerticalDiffusivity, r) =
++    TurbulenceClosures.with_penetrative_radiation(c, getregion(c.penetrative_radiation, r))
++
++@inline Utils.getregion(c::ScalarDiffusivity{TD, F, N, V, K, O}, r) where {TD, F, N, V, K, O} =
++    ScalarDiffusivity{TD, F, N}(_getregion(c.ν, r), _getregion(c.κ, r), Val(O))
++
++@inline Utils._getregion(c::ScalarDiffusivity{TD, F, N, V, K, O}, r) where {TD, F, N, V, K, O} =
++    ScalarDiffusivity{TD, F, N}(getregion(c.ν, r), getregion(c.κ, r), Val(O))
+
+ @inline Utils.isregional(fs::SplitExplicitFreeSurface) = isregional(fs.displacement)
+ @inline Utils.regions(fs::SplitExplicitFreeSurface)    = regions(fs.displacement)
+diff --git a/src/OrthogonalSphericalShellGrids/OrthogonalSphericalShellGrids.jl b/src/OrthogonalSphericalShellGrids/OrthogonalSphericalShellGrids.jl
+index 4fc70a5a2..ca0c699a8 100644
+--- a/src/OrthogonalSphericalShellGrids/OrthogonalSphericalShellGrids.jl
++++ b/src/OrthogonalSphericalShellGrids/OrthogonalSphericalShellGrids.jl
+@@ -33,6 +33,7 @@ include("conformal_conic_interpolation.jl")
+ include("circumcentric_cubed_sphere.jl")
+ include("conformal_cubed_sphere_panel.jl")
+ include("conformal_cubed_sphere_kinetic_energy.jl")
++include("cubed_sphere_immersed_corners.jl")
+
+ # Distributed computations on a tripolar grid
+ include("distributed_tripolar_grid.jl")
+diff --git a/src/OrthogonalSphericalShellGrids/conformal_cubed_sphere_panel.jl b/src/OrthogonalSphericalShellGrids/conformal_cubed_sphere_panel.jl
+index d39c32c30..b8a0d4f62 100644
+--- a/src/OrthogonalSphericalShellGrids/conformal_cubed_sphere_panel.jl
++++ b/src/OrthogonalSphericalShellGrids/conformal_cubed_sphere_panel.jl
+@@ -1,10 +1,10 @@
+-using CubedSphere: GeometricSpacing, conformal_cubed_sphere_mapping,
++using CubedSphere: GeometricSpacing, EllipticSpacing, elliptic_panel_coordinates, conformal_cubed_sphere_mapping,
+                    optimized_non_uniform_conformal_cubed_sphere_coordinates
+ using CubedSphere.SphericalGeometry: cartesian_to_lat_lon, lat_lon_to_cartesian, spherical_area_quadrilateral
+ using JLD2: jldopen
+ using Oceananigans.BoundaryConditions: fill_halo_kernel, select_bc
+ using Oceananigans.Grids: Bounded, Connected, λnode, φnode, offset_data, static_column_depthᶜᶜᵃ, validate_topology, xnodes, ynodes
+-using Oceananigans.ImmersedBoundaries: AbstractGridFittedBottom
++using Oceananigans.ImmersedBoundaries: ImmersedBoundaries, AbstractGridFittedBottom
+ using Oceananigans.Operators: Δx_qᶠᶜᶜ, Δy_qᶜᶠᶜ, δxᶠᶠᶜ, δyᶠᶠᶜ
+ using OffsetArrays: OffsetArrays, OffsetArray, AbstractOffsetArray
+
+@@ -47,6 +47,17 @@ function non_uniform_conformal_mapping_coordinates(FT, Nξ, Nη, spacing)
+             [FT(0.5 * (ηᵃᶠᵃ[j] + ηᵃᶠᵃ[j+1])) for j in 1:Nη])
+ end
+
++# The elliptic pre-map varies along both axes. Keep the transverse axis at
++# half-cell spacing so each face and center is sampled at its own location.
++function non_uniform_conformal_mapping_coordinates(FT, Nξ, Nη, spacing::EllipticSpacing)
++    Nξ == Nη || throw(ArgumentError("Elliptic spacing requires a square panel."))
++    ξ, η = elliptic_panel_coordinates(Nξ, spacing)
++    return FT.(ξ[1:2:end, :]), FT.(η[:, 1:2:end]), FT.(ξ[2:2:end, :]), FT.(η[:, 2:2:end])
++end
++
++@inline panel_coordinates(ξ::AbstractVector, η::AbstractVector, i, j, xface, yface) = (ξ[i], η[j])
++@inline panel_coordinates(ξ::AbstractMatrix, η::AbstractMatrix, i, j, xface, yface) = (ξ[i, 2j-yface], η[2i-xface, j])
++
+ function Architectures.on_architecture(architecture, conformal_mapping::CubedSphereConformalMapping)
+     return CubedSphereConformalMapping(
+         conformal_mapping.rotation,
+@@ -441,8 +452,7 @@ function ConformalCubedSpherePanelGrid(architecture::AbstractArchitecture = CPU(
+         end
+     end
+
+-    # Collected so that a uniform and a non-uniform mapping share one concrete
+-    # `CubedSphereConformalMapping` type; these are never indexed inside a kernel.
++    # Materialize the reference coordinates on the host before computing the metric fields.
+     ξᶠᵃᵃ, ηᵃᶠᵃ, ξᶜᵃᵃ, ηᵃᶜᵃ = map(coordinate -> collect(FT, coordinate), ξη_coordinates)
+
+     ## The vertical coordinates and metrics can come out of the regular rectilinear grid!
+@@ -467,8 +477,9 @@ function ConformalCubedSpherePanelGrid(architecture::AbstractArchitecture = CPU(
+     φS = (φᶜᶜᵃ, φᶠᶜᵃ, φᶜᶠᵃ, φᶠᶠᵃ)
+
+     for (ξ, η, λ, φ) in zip(ξS, ηS, λS, φS)
+-        for j in 1:length(η), i in 1:length(ξ)
+-            x, y, z = @inbounds conformal_cubed_sphere_mapping(ξ[i], η[j])
++        xface, yface = Base.size(λ, 1) == Nξ+1, Base.size(λ, 2) == Nη+1
++        for j in axes(λ, 2), i in axes(λ, 1)
++            x, y, z = conformal_cubed_sphere_mapping(panel_coordinates(ξ, η, i, j, xface, yface)...)
+
+             if !isnothing(rotation)
+                 x, y, z = rotation * [x, y, z]
+@@ -901,36 +912,36 @@ end
+ ##### Support for simulations on conformal cubed sphere panel grids
+ #####
+
+-@inline Operators.ℑxᶠᵃᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, c) =
+-    @inbounds ifelse((i == 1) & (j < 1),               (c[1, j, k] + c[j, 1, k])/2,
+-              ifelse((i == grid.Nx+1) & (j < 1),       (c[grid.Nx-j+1, 1, k] + c[grid.Nx, j, k])/2,
+-              ifelse((i == grid.Nx+1) & (j > grid.Ny), (c[j, grid.Ny, k] + c[grid.Nx, j, k])/2,
+-              ifelse((i == 1) & (j > grid.Ny),         (c[1, j, k] + c[grid.Nx-j+1, grid.Ny, k])/2,
+-                                                       (c[i, j, k] + c[i-1, j, k])/2))))
++@inline Operators.ℑxᶠᵃᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind{FT}, c) where FT =
++    @inbounds FT(0.5) * ifelse((i == 1) & (j < 1),               c[1, j, k] + c[j, 1, k],
++                        ifelse((i == grid.Nx+1) & (j < 1),       c[grid.Nx-j+1, 1, k] + c[grid.Nx, j, k],
++                        ifelse((i == grid.Nx+1) & (j > grid.Ny), c[j, grid.Ny, k] + c[grid.Nx, j, k],
++                        ifelse((i == 1) & (j > grid.Ny),         c[1, j, k] + c[grid.Nx-j+1, grid.Ny, k],
++                                                                 c[i, j, k] + c[i-1, j, k]))))
+
+-@inline Operators.ℑyᵃᶠᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, c) =
+-    @inbounds ifelse((i < 1) & (j == 1),               (c[i, 1, k] + c[1, i, k])/2,
+-              ifelse((i > grid.Nx) & (j == 1),         (c[i, 1, k] + c[grid.Nx, grid.Ny+1-i, k])/2,
+-              ifelse((i > grid.Nx) & (j == grid.Ny+1), (c[grid.Nx, i, k] + c[i, grid.Ny, k])/2,
+-              ifelse((i < 1) & (j == grid.Ny+1),       (c[1, grid.Ny-i+1, k] + c[i, grid.Ny, k])/2,
+-                                                       (c[i, j, k] + c[i, j-1, k])/2))))
++@inline Operators.ℑyᵃᶠᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind{FT}, c) where FT =
++    @inbounds FT(0.5) * ifelse((i < 1) & (j == 1),               c[i, 1, k] + c[1, i, k],
++                        ifelse((i > grid.Nx) & (j == 1),         c[i, 1, k] + c[grid.Nx, grid.Ny+1-i, k],
++                        ifelse((i > grid.Nx) & (j == grid.Ny+1), c[grid.Nx, i, k] + c[i, grid.Ny, k],
++                        ifelse((i < 1) & (j == grid.Ny+1),       c[1, grid.Ny-i+1, k] + c[i, grid.Ny, k],
++                                                                 c[i, j, k] + c[i, j-1, k]))))
+
+ @inline Operators.ℑxᶠᵃᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, f::Number, args...) = f
+ @inline Operators.ℑyᵃᶠᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, f::Number, args...) = f
+
+-@inline Operators.ℑxᶠᵃᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, f::F, args...) where {F<:Function} =
+-    @inbounds ifelse((i == 1) & (j < 1),               (f(1, j, k, grid, args...) + f(j, 1, k, grid, args...))/2,
+-              ifelse((i == grid.Nx+1) & (j < 1),       (f(grid.Nx-j+1, 1, k, grid, args...) + f(grid.Nx, j, k, grid, args...))/2,
+-              ifelse((i == grid.Nx+1) & (j > grid.Ny), (f(j, grid.Ny, k, grid, args...) + f(grid.Nx, j, k, grid, args...))/2,
+-              ifelse((i == 1) & (j > grid.Ny),         (f(1, j, k, grid, args...) + f(grid.Nx-j+1, grid.Ny, k, grid, args...))/2,
+-                                                       (f(i, j, k, grid, args...) + f(i-1, j, k, grid, args...))/2))))
++@inline Operators.ℑxᶠᵃᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind{FT}, f::F, args...) where {FT, F<:Function} =
++    @inbounds FT(0.5) * ifelse((i == 1) & (j < 1),               f(1, j, k, grid, args...) + f(j, 1, k, grid, args...),
++                        ifelse((i == grid.Nx+1) & (j < 1),       f(grid.Nx-j+1, 1, k, grid, args...) + f(grid.Nx, j, k, grid, args...),
++                        ifelse((i == grid.Nx+1) & (j > grid.Ny), f(j, grid.Ny, k, grid, args...) + f(grid.Nx, j, k, grid, args...),
++                        ifelse((i == 1) & (j > grid.Ny),         f(1, j, k, grid, args...) + f(grid.Nx-j+1, grid.Ny, k, grid, args...),
++                                                                 f(i, j, k, grid, args...) + f(i-1, j, k, grid, args...)))))
+
+-@inline Operators.ℑyᵃᶠᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, f::F, args...) where {F<:Function} =
+-    @inbounds ifelse((i < 1) & (j == 1),               (f(i, 1, k, grid, args...) + f(1, i, k, grid, args...))/2,
+-              ifelse((i > grid.Nx) & (j == 1),         (f(i, 1, k, grid, args...) + f(grid.Nx, grid.Ny+1-i, k, grid, args...))/2,
+-              ifelse((i > grid.Nx) & (j == grid.Ny+1), (f(grid.Nx, i, k, grid, args...) + f(i, grid.Ny, k, grid, args...))/2,
+-              ifelse((i < 1) & (j == grid.Ny+1),       (f(1, grid.Ny-i+1, k, grid, args...) + f(i, grid.Ny, k, grid, args...))/2,
+-                                                       (f(i, j, k, grid, args...) + f(i, j-1, k, grid, args...))/2))))
++@inline Operators.ℑyᵃᶠᵃ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind{FT}, f::F, args...) where {FT, F<:Function} =
++    @inbounds FT(0.5) * ifelse((i < 1) & (j == 1),               f(i, 1, k, grid, args...) + f(1, i, k, grid, args...),
++                        ifelse((i > grid.Nx) & (j == 1),         f(i, 1, k, grid, args...) + f(grid.Nx, grid.Ny+1-i, k, grid, args...),
++                        ifelse((i > grid.Nx) & (j == grid.Ny+1), f(grid.Nx, i, k, grid, args...) + f(i, grid.Ny, k, grid, args...),
++                        ifelse((i < 1) & (j == grid.Ny+1),       f(1, grid.Ny-i+1, k, grid, args...) + f(i, grid.Ny, k, grid, args...),
++                                                                 f(i, j, k, grid, args...) + f(i, j-1, k, grid, args...)))))
+
+ # The transports in the energy-conserving vorticity flux, `Δx v` and `Δy u`, live on faces in the direction transverse
+ # to the interpolation, so their index `N+1` along that direction is a panel edge and not a halo row or column. The
+@@ -976,12 +987,10 @@ end
+               ifelse((i == 1) & (j > grid.Ny),         min(static_column_depthᶜᶜᵃ(1, j, grid), static_column_depthᶜᶜᵃ(grid.Nx-j+1, grid.Ny, grid)),
+                                                        min(static_column_depthᶜᶜᵃ(i, j, grid), static_column_depthᶜᶜᵃ(i-1, j, grid))))))
+
+-@inline Grids.static_column_depthᶠᶜᵃ(i, j, grid::AGFIBConformalCubedSpherePanelGrid) =
+-    @inbounds ifelse((i == 1) & (j < 1),               min(static_column_depthᶜᶜᵃ(1, j, grid), static_column_depthᶜᶜᵃ(j, 1, grid)),
+-              ifelse((i == grid.Nx+1) & (j < 1),       min(static_column_depthᶜᶜᵃ(grid.Nx-j+1, 1, grid), static_column_depthᶜᶜᵃ(grid.Nx, j, grid)),
+-              ifelse((i == grid.Nx+1) & (j > grid.Ny), min(static_column_depthᶜᶜᵃ(j, grid.Ny, grid), static_column_depthᶜᶜᵃ(grid.Nx, j, grid)),
+-              ifelse((i == 1) & (j > grid.Ny),         min(static_column_depthᶜᶜᵃ(1, j, grid), static_column_depthᶜᶜᵃ(grid.Nx-j+1, grid.Ny, grid)),
+-                                                       min(static_column_depthᶜᶜᵃ(i, j, grid), static_column_depthᶜᶜᵃ(i-1, j, grid))))))
++@inline function Grids.static_column_depthᶠᶜᵃ(i, j, grid::AGFIBConformalCubedSpherePanelGrid)
++    i⁻, j⁻, i⁺, j⁺ = Grids.x_face_columns(i, j, grid)
++    return ImmersedBoundaries.face_column_depth(i⁺, j⁺, i⁻, j⁻, grid)
++end
+
+ @inline Grids.static_column_depthᶠᶜᵃ(i, j, grid::XFlatAGFIBConformalCubedSpherePanelGrid) = static_column_depthᶜᶜᵃ(i, j, grid)
+
+@@ -992,12 +1001,10 @@ end
+               ifelse((i < 1) & (j == grid.Ny+1),       min(static_column_depthᶜᶜᵃ(1, grid.Ny-i+1, grid), static_column_depthᶜᶜᵃ(i, grid.Ny, grid)),
+                                                        min(static_column_depthᶜᶜᵃ(i, j, grid), static_column_depthᶜᶜᵃ(i, j-1, grid))))))
+
+-@inline Grids.static_column_depthᶜᶠᵃ(i, j, grid::AGFIBConformalCubedSpherePanelGrid) =
+-    @inbounds ifelse((i < 1) & (j == 1),               min(static_column_depthᶜᶜᵃ(i, 1, grid), static_column_depthᶜᶜᵃ(1, i, grid)),
+-              ifelse((i > grid.Nx) & (j == 1),         min(static_column_depthᶜᶜᵃ(i, 1, grid), static_column_depthᶜᶜᵃ(grid.Nx, grid.Ny+1-i, grid)),
+-              ifelse((i > grid.Nx) & (j == grid.Ny+1), min(static_column_depthᶜᶜᵃ(grid.Nx, i, grid), static_column_depthᶜᶜᵃ(i, grid.Ny, grid)),
+-              ifelse((i < 1) & (j == grid.Ny+1),       min(static_column_depthᶜᶜᵃ(1, grid.Ny-i+1, grid), static_column_depthᶜᶜᵃ(i, grid.Ny, grid)),
+-                                                       min(static_column_depthᶜᶜᵃ(i, j, grid), static_column_depthᶜᶜᵃ(i, j-1, grid))))))
++@inline function Grids.static_column_depthᶜᶠᵃ(i, j, grid::AGFIBConformalCubedSpherePanelGrid)
++    i⁻, j⁻, i⁺, j⁺ = Grids.y_face_columns(i, j, grid)
++    return ImmersedBoundaries.face_column_depth(i⁺, j⁺, i⁻, j⁻, grid)
++end
+
+ @inline Grids.static_column_depthᶜᶠᵃ(i, j, grid::YFlatAGFIBConformalCubedSpherePanelGrid) = static_column_depthᶜᶜᵃ(i, j, grid)
+
+diff --git a/src/OrthogonalSphericalShellGrids/cubed_sphere_immersed_corners.jl b/src/OrthogonalSphericalShellGrids/cubed_sphere_immersed_corners.jl
+new file mode 100644
+index 000000000..072d73e9f
+--- /dev/null
++++ b/src/OrthogonalSphericalShellGrids/cubed_sphere_immersed_corners.jl
+@@ -0,0 +1,72 @@
++# Immersed boundaries on cubed sphere panels.
++#
++# A corner block of a panel's halo has no cell of its own. Along x it continues into the panel across the y-edge, and
++# along y into the panel across the x-edge, as in the corner halos of velocity pairs. The two faces of the third cube
++# edge that leaves each vertex separate cells of those two panels. So the columns of a face are looked up here, and
++# the corner columns of the immersed boundary's arrays hold the x-direction data.
++
++using Oceananigans.Grids: Grids
++using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
++using Oceananigans.Utils: KernelParameters, launch!
++using Oceananigans.Architectures: architecture
++
++const ImmersedCubedSpherePanel = ImmersedBoundaryGrid{<:Any, <:Any, <:Any, <:Any, <:ConformalCubedSpherePanelGrid}
++
++# Depth of an index into the halo (0 inside), the index `n` cells inside from the side of `i`, and `n` cells outside it
++@inline halo_depth(i, N) = ifelse(i < 1, 1 - i, ifelse(i > N, i - N, 0))
++@inline inside(i, n, N)  = ifelse(2i ≤ N + 1, n, N + 1 - n)
++@inline outside(i, n, N) = ifelse(2i ≤ N + 1, 1 - n, N + n)
++
++@inline function Grids.x_face_columns(i, j, grid::ImmersedCubedSpherePanel)
++    Nx, Ny = grid.Nx, grid.Ny
++    q = halo_depth(j, Ny)
++    third_edge = (q > 0) & ((i == 1) | (i == Nx+1))
++    beyond, within, row = outside(i, q, Nx), inside(i, 1, Nx), inside(j, 1, Ny)
++    west = i == 1
++    i⁻ = ifelse(third_edge, ifelse(west, beyond, within), i-1)
++    j⁻ = ifelse(third_edge, ifelse(west, row, j), j)
++    i⁺ = ifelse(third_edge, ifelse(west, within, beyond), i)
++    j⁺ = ifelse(third_edge, ifelse(west, j, row), j)
++    return i⁻, j⁻, i⁺, j⁺
++end
++
++# The column that `(i, j)` stands for along y
++@inline function y_direction_column(i, j, Nx, Ny)
++    p, q = halo_depth(i, Nx), halo_depth(j, Ny)
++    corner = (p > 0) & (q > 0)
++    return ifelse(corner, outside(i, q, Nx), i), ifelse(corner, inside(j, p, Ny), j)
++end
++
++@inline function Grids.y_face_columns(i, j, grid::ImmersedCubedSpherePanel)
++    Nx, Ny = grid.Nx, grid.Ny
++    p = halo_depth(i, Nx)
++    third_edge = (p > 0) & ((j == 1) | (j == Ny+1))
++    a, b = y_direction_column(i, j-1, Nx, Ny)
++    c, d = y_direction_column(i, j, Nx, Ny)
++    beyond, within, column = outside(j, p, Ny), inside(j, 1, Ny), inside(i, 1, Nx)
++    south = j == 1
++    i⁻ = ifelse(third_edge, ifelse(south, column, i), a)
++    j⁻ = ifelse(third_edge, ifelse(south, beyond, within), b)
++    i⁺ = ifelse(third_edge, ifelse(south, i, column), c)
++    j⁺ = ifelse(third_edge, ifelse(south, within, beyond), d)
++    return i⁻, j⁻, i⁺, j⁺
++end
++
++# The corner block at depths `(p, q)` takes the column that it stands for along x
++@kernel function _fill_corner_columns!(data, Nx, Ny)
++    p, q, k = @index(Global, NTuple)
++    @inbounds begin
++        data[1-p,  1-q,  k] = data[q,      1-p,  k]
++        data[Nx+p, 1-q,  k] = data[Nx+1-q, 1-p,  k]
++        data[1-p,  Ny+q, k] = data[q,      Ny+p, k]
++        data[Nx+p, Ny+q, k] = data[Nx+1-q, Ny+p, k]
++    end
++end
++
++function ImmersedBoundaries.fill_ownerless_corner_columns!(field, grid::ConformalCubedSpherePanelGrid)
++    Hx, Hy, _ = halo_size(grid)
++    Hx == Hy || throw(ArgumentError("immersed boundaries on cubed sphere panels need equal x and y halos"))
++    parameters = KernelParameters(1:Hx, 1:Hy, axes(field.data, 3))
++    launch!(architecture(grid), grid, parameters, _fill_corner_columns!, field.data, grid.Nx, grid.Ny)
++    return nothing
++end
+diff --git a/src/Utils/multi_region_transformation.jl b/src/Utils/multi_region_transformation.jl
+index c7aa67b0e..63db4155c 100644
+--- a/src/Utils/multi_region_transformation.jl
++++ b/src/Utils/multi_region_transformation.jl
+@@ -277,3 +277,11 @@ function Oceananigans.restore_prognostic_state!(restored::MultiRegionObject, fro
+ end
+
+ Oceananigans.restore_prognostic_state!(::MultiRegionObject, ::Nothing) = nothing
++
++"""
++    within_autodiff(arch)
++
++Whether the caller is being differentiated on `arch`. Caches of values derived from the arrays of a model have no
++derivative, so code that keeps them must compute the values anew under automatic differentiation.
++"""
++@inline within_autodiff(arch) = false

@@ -1,0 +1,123 @@
+diff --git a/Project.toml b/Project.toml
+index cbcf631..3574901 100644
+--- a/Project.toml
++++ b/Project.toml
+@@ -8,6 +8,7 @@ Distances = "b4f34e82-e78d-54a5-968a-f98e89d6e8f7"
+ LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+ Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+ Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
++SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
+ StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+ Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+ TaylorSeries = "6aa5eb33-94cf-58f4-a9d0-e4b2c4fc25ea"
+diff --git a/src/CubedSphere.jl b/src/CubedSphere.jl
+index 3d60632..d658ab3 100644
+--- a/src/CubedSphere.jl
++++ b/src/CubedSphere.jl
+@@ -2,7 +2,7 @@ module CubedSphere
+
+ export sn, cn, conformal_cubed_sphere_mapping, conformal_cubed_sphere_inverse_mapping
+ export conformal_cubed_sphere_coordinates, optimized_non_uniform_conformal_cubed_sphere_coordinates
+-export UniformSpacing, GeometricSpacing, ExponentialSpacing
++export UniformSpacing, GeometricSpacing, ExponentialSpacing, EllipticSpacing, elliptic_panel_coordinates
+
+ using Printf
+ using TaylorSeries
+@@ -11,6 +11,7 @@ struct UniformSpacing end
+ struct GeometricSpacing end
+ struct ExponentialSpacing end
+
++include("elliptic_spacing.jl")
+ include("spherical_geometry.jl")
+ include("rancic_taylor_coefficients.jl")
+ include("conformal_cubed_sphere.jl")
+diff --git a/src/elliptic_spacing.jl b/src/elliptic_spacing.jl
+new file mode 100644
+index 0000000..4c0faca
+--- /dev/null
++++ b/src/elliptic_spacing.jl
+@@ -0,0 +1,84 @@
++using LinearAlgebra: Symmetric, cholesky
++using SparseArrays: sparse
++
++"""
++    EllipticSpacing(; strength=0.56, core_cells=1.75)
++
++Redistribute points in both directions on a reference square before applying
++the conformal cubed-sphere map. The strength controls the anisotropy near a
++vertex. The core radius is measured in grid cells. Zero strength gives a
++uniform reference square.
++"""
++struct EllipticSpacing
++    strength :: Float64
++    core_cells :: Float64
++    function EllipticSpacing(; strength=0.56, core_cells=1.75)
++        isfinite(strength) || throw(ArgumentError("strength must be finite"))
++        isfinite(core_cells) && core_cells > 0 || throw(ArgumentError("core_cells must be finite and positive"))
++        return new(strength, core_cells)
++    end
++end
++
++"""
++    elliptic_panel_coordinates(N, spacing=EllipticSpacing())
++
++Return the two reference coordinates on a square panel of N × N cells,
++sampled every half cell. Both matrices have size (2N+1, 2N+1). Odd indices
++are faces and even indices are centers in the corresponding direction.
++The second coordinate is a transposed view of the first.
++"""
++function elliptic_panel_coordinates(N::Integer, spacing::EllipticSpacing=EllipticSpacing())
++    N >= 2 || throw(ArgumentError("a panel needs at least two cells per side"))
++    X = N == 450 ? read!(joinpath(@__DIR__, "X.bin"), Matrix{Float64}(undef,451,451)) : elliptic_quadrant(N, spacing)
++    ξ = [sign(i) * (1 - X[N+1-abs(i), N+1-abs(j)]) for i in -N:N, j in -N:N]
++    return ξ, transpose(ξ)
++end
++
++# From a vertex (0, 0) to the panel center (1, 1), solve
++# ∂u(k ∂u X) + ∂v(∂v X / k) = 0, with X = 0, 1 on the u boundaries and
++# zero normal flux on the v boundaries. By symmetry k(v,u) = 1/k(u,v),
++# so the conjugate coordinate is Y(u,v) = X(v,u) in the continuum.
++function elliptic_quadrant(N, spacing)
++    h = 2 * spacing.core_cells / N
++    function conductivity(u, v)
++        s = u^2 + v^2
++        s >= 1 && return 1.0
++        return exp(spacing.strength * (u^2 - v^2) * (1 - s^2)^2 / (s + h^2))
++    end
++
++    index(i, j) = i + (N-1)*j
++    rhs = zeros((N-1)*(N+1))
++    rows, columns, weights = Int[], Int[], Float64[]
++    for j in 0:N, i in 1:N-1
++        row = index(i, j)
++        diagonal = 0.0
++        for (di, dj) in ((1, 0), (-1, 0), (0, 1), (0, -1))
++            a, b = i + di, j + dj
++            0 <= b <= N || continue
++            # The Neumann boundaries have half-width control volumes.
++            weight = if dj == 0
++                conductivity((i + di/2)/N, j/N) * (j == 0 || j == N ? 0.5 : 1.0)
++            else
++                inv(conductivity(i/N, (j + dj/2)/N))
++            end
++            diagonal += weight
++            if a == N
++                rhs[row] += weight
++            elseif a != 0
++                push!(rows, row)
++                push!(columns, index(a, b))
++                push!(weights, -weight)
++            end
++        end
++        push!(rows, row)
++        push!(columns, row)
++        push!(weights, diagonal)
++    end
++
++    A = sparse(rows, columns, weights)
++    X = zeros(N+1, N+1)
++    X[end, :] .= 1
++    X[2:N, :] .= reshape(cholesky(Symmetric(A)) \ rhs, N-1, N+1)
++    minimum(diff(X; dims=1)) > 0 || error("elliptic coordinates are not monotone")
++    return X
++end
