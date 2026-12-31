@@ -412,7 +412,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
     boundary_density_increments = open_boundary_storage(grid, prognostic_momentum)
     seam_face_velocities = seam_face_velocity_storage(grid)
     stage_pressure_gradient = stage_pressure_gradient_storage(grid)
-    perturbation_pressure_gradient = perturbation_pressure_gradient_storage(grid)
+    perturbation_pressure_gradient = perturbation_pressure_gradient_storage(grid, split_explicit.substep_ordering)
 
     return AcousticSubstepper(Ns, acoustic_cfl, Δx_min, ω, thermodynamic_tendency_factor,
                               vertical_momentum_tendency_factor,
@@ -464,6 +464,110 @@ stage_pressure_gradient_storage(grid) = nothing
 # (`store_perturbation_pressure_gradients!`, terrain_compressible_physics.jl) and the rhs interpolates
 # the stored values: the same expressions on the same operands, stored in the grid's float type.
 perturbation_pressure_gradient_storage(grid) = nothing
+perturbation_pressure_gradient_storage(grid, ::TerrainRelativeFlux) = perturbation_pressure_gradient_storage(grid)
+perturbation_pressure_gradient_storage(grid, ::CartesianVerticalMomentum) = nothing # no force is projected
+
+#####
+##### Ordering of the terrain coupling (`AcousticSubstepOrdering`)
+#####
+##### `TerrainRelativeFlux`: the loop's vertical momentum (ρw)′ is the flux through the coordinate
+##### surfaces, W̃ = W − B U, forced by the vertical force less B applied to the horizontal force.
+#####
+##### `CartesianVerticalMomentum`: (ρw)′ is the Cartesian W at the interior faces, forced by vertical
+##### terms only, and the flux through the coordinate surfaces is diagnosed from the horizontal
+##### momentum the substep has already advanced. With A = D_h − D_z B and forward weight ω:
+#####
+#####   U⁺ = U − Δτ G_h pⁿ
+#####   p★ = pⁿ − Δτ c² A U⁺ − (1 − ω) Δτ c² D_z Wⁿ          (B acts once, on U⁺)
+#####   (I − ω² Δτ² c² G_z D_z) W⁺ = Wⁿ − (1 − ω) Δτ G_z pⁿ − ω Δτ G_z p★
+#####   p⁺ = p★ − ω Δτ c² D_z W⁺
+#####
+##### The column system, its right-hand side and the recovery are those of a grid without terrain:
+##### the terrain enters the predictors only (`terrain_flux_divergences`). The bottom face of (ρw)′
+##### stays zero in the loop, as the relative flux through the ground is: the Cartesian momentum
+##### there is diagnosed from the horizontal momentum when the state is recovered.
+#####
+##### The ordering only matters over terrain: every other dynamics takes `TerrainRelativeFlux`,
+##### whose methods are the ones a grid without terrain has always used.
+#####
+
+@inline substep_ordering(dynamics) = TerrainRelativeFlux()
+
+"""
+$(TYPEDEF)
+
+Marks a substep whose vertical momentum takes no projection of the horizontal pressure force
+([`CartesianVerticalMomentum`](@ref)), in place of the stored gradients that projection is formed from.
+"""
+struct NoTerrainProjection end
+
+@inline predictor_pressure_gradient(P::NoTerrainProjection) = P
+@inline old_pressure_gradient(P::NoTerrainProjection) = P
+
+# The terrain flux B(ρu′, ρv′) at the z-face k: what the horizontal momentum carries through the
+# coordinate surface. Zero without terrain and on the bottom and top faces.
+@inline terrain_momentum_flux(i, j, k, grid, dynamics, ρu′, ρv′) = zero(grid)
+
+# What the terrain flux of the updated horizontal momentum adds to the horizontal divergences of
+# the predictors, − ∂z B(ρu′, ρv′) and − ∂z (θᴸ B(ρu′, ρv′)): with them the divergences are taken
+# at constant height. `nothing` where the loop's vertical momentum carries the terrain flux itself.
+@inline terrain_flux_divergences(::TerrainRelativeFlux, i, j, k, grid, dynamics, θᴸ, ρu′, ρv′) = nothing, nothing
+
+@inline function terrain_flux_divergences(::CartesianVerticalMomentum, i, j, k, grid, dynamics, θᴸ, ρu′, ρv′)
+    # The terrain flux of each face once, for both divergences
+    M⁻ = terrain_momentum_flux(i, j, k, grid, dynamics, ρu′, ρv′)
+    M⁺ = terrain_momentum_flux(i, j, k + 1, grid, dynamics, ρu′, ρv′)
+    θ⁻ = ℑbzᵃᵃᶠ(i, j, k, grid, θᴸ)
+    θ⁺ = ℑbzᵃᵃᶠ(i, j, k + 1, grid, θᴸ)
+    Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
+    return - (M⁺ - M⁻) * Δz⁻¹, - (θ⁺ * M⁺ - θ⁻ * M⁻) * Δz⁻¹
+end
+
+@inline constant_height_divergence(∇ʰ, ::Nothing) = ∇ʰ
+@inline constant_height_divergence(∇ʰ, ∂z_terrain) = ∇ʰ + ∂z_terrain
+
+# The loop's vertical momentum of a state, and the perturbation a stage starts from.
+@inline loop_vertical_momentum(::TerrainRelativeFlux, i, j, k, grid, dynamics, ρu, ρv, ρw) =
+    transport_ρw(i, j, k, grid, dynamics, ρu, ρv, ρw)
+@inline loop_vertical_momentum(::CartesianVerticalMomentum, i, j, k, grid, dynamics, ρu, ρv, ρw) =
+    @inbounds ifelse(k == 1, zero(grid), ρw[i, j, k])
+
+@inline loop_vertical_momentum_rewind(i, j, k, grid, dynamics, ρu⁰, ρv⁰, ρw⁰, ρuᴸ, ρvᴸ, ρwᴸ) =
+    loop_vertical_momentum(substep_ordering(dynamics), i, j, k, grid, dynamics, ρu⁰, ρv⁰, ρw⁰) -
+    loop_vertical_momentum(substep_ordering(dynamics), i, j, k, grid, dynamics, ρuᴸ, ρvᴸ, ρwᴸ)
+
+# The Cartesian vertical momentum a stage recovers from the loop's perturbations
+@inline loop_recovered_vertical_momentum(i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′) =
+    loop_recovered_vertical_momentum(substep_ordering(dynamics), i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+
+@inline loop_recovered_vertical_momentum(::TerrainRelativeFlux, i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′) =
+    acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+
+# The bottom face holds no perturbation of its own ((ρw)′ = 0 there): its momentum is the terrain
+# flux of the horizontal perturbations, as with `TerrainRelativeFlux`.
+@inline function loop_recovered_vertical_momentum(::CartesianVerticalMomentum, i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+    k == 1 && return acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+    return @inbounds ρwᴸ_ccf + ρw′[i, j, k]
+end
+
+# The sum of (ρw)′ over the substeps becomes the sum of the flux through the coordinate surfaces
+# with the terrain flux of the summed horizontal momentum (B is linear). Each substep's predictor
+# took the terrain flux of the horizontal momentum that the recovery then added to the sums.
+integrate_terrain_flux!(substepper, model) = integrate_terrain_flux!(substep_ordering(model.dynamics), substepper, model)
+integrate_terrain_flux!(::TerrainRelativeFlux, substepper, model) = nothing
+
+function integrate_terrain_flux!(::CartesianVerticalMomentum, substepper, model)
+    fill_integrated_momentum_halos!(substepper, model)
+    Σ = substepper.time_averaged_velocities
+    @apply_regionally launch!(architecture(model.grid), model.grid, :xyz, _subtract_terrain_flux!,
+                              Σ.w, model.grid, model.dynamics, Σ.u, Σ.v)
+    return nothing
+end
+
+@kernel function _subtract_terrain_flux!(Σρw′, grid, dynamics, Σρu′, Σρv′)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Σρw′[i, j, k] -= terrain_momentum_flux(i, j, k, grid, dynamics, Σρu′, Σρv′)
+end
 
 @inline predictor_pressure_gradient(::Nothing) = nothing
 @inline predictor_pressure_gradient(P) = P.predictor
@@ -477,7 +581,12 @@ store_perturbation_pressure_gradients!(::Nothing, substepper, model) = nothing
 # What `_build_vertical_rhs!` forms the terrain projection of the horizontal perturbation pressure
 # force from, made ready for this substep's predictor: the stored face gradients, or the projected
 # force caches of `AdjointPressureFlux` (adjoint_pressure_flux.jl). Both hold `.predictor` and `.old`.
-function prepare_terrain_force_projection!(dynamics, substepper, model)
+prepare_terrain_force_projection!(dynamics, substepper, model) =
+    prepare_terrain_force_projection!(substep_ordering(dynamics), dynamics, substepper, model)
+
+prepare_terrain_force_projection!(::CartesianVerticalMomentum, dynamics, substepper, model) = NoTerrainProjection()
+
+function prepare_terrain_force_projection!(::TerrainRelativeFlux, dynamics, substepper, model)
     P = substepper.perturbation_pressure_gradient
     store_perturbation_pressure_gradients!(P, substepper, model)
     return P
@@ -1018,8 +1127,7 @@ end
 # difference of `transport_ρw`, as in `_finalize_time_averaged_velocity!`. The top face, which
 # `initialize_vertical_momentum_perturbation!` does not reach, starts from zero.
 @inline function fast_content_flux_z(i, j, k, grid, Λᴴ, dynamics, Σρw′, ρw′, ρu⁰, ρv⁰, ρw⁰, ρ𝐮ᴸ, ωˢ⁻)
-    rewind = transport_ρw(i, j, k, grid, dynamics, ρu⁰, ρv⁰, ρw⁰) -
-             transport_ρw(i, j, k, grid, dynamics, ρ𝐮ᴸ.ρu, ρ𝐮ᴸ.ρv, ρ𝐮ᴸ.ρw)
+    rewind = loop_vertical_momentum_rewind(i, j, k, grid, dynamics, ρu⁰, ρv⁰, ρw⁰, ρ𝐮ᴸ.ρu, ρ𝐮ᴸ.ρv, ρ𝐮ᴸ.ρw)
     ρw′⁰ = ifelse(k > size(grid, 3), zero(rewind), rewind)
     return @inbounds ℑbzᵃᵃᶠ(i, j, k, grid, Λᴴ) * (Σρw′[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰))
 end
@@ -1808,7 +1916,7 @@ end
 function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
-    x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid)
+    x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid, model.dynamics)
     cache_substep_forces!(grid, model.dynamics, substepper, Val(:old))
     launch!(architecture(grid), grid, :xyz, _damped_explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
@@ -1873,6 +1981,10 @@ horizontal_substep_form(timestepper) = ForwardBackwardSubsteps()
 @inline vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′, Cᴸ, P) =
     AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics) * ∇ᶻp′(i, j, k, grid, dynamics, ρθ′, Cᴸ) -
     stored_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, P)
+
+# The force on the Cartesian ρw (`CartesianVerticalMomentum`): no slope projection
+@inline vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′, Cᴸ, ::NoTerrainProjection) =
+    AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics) * ∇ᶻp′(i, j, k, grid, dynamics, ρθ′, Cᴸ)
 
 
 #####
@@ -2159,7 +2271,7 @@ end
 
 close_horizontal_momentum_substeps!(::ForwardBackwardSubsteps, substepper, model, Δτ) =
     apply_divergence_damping!(fused_divergence_damping(substepper.damping), substepper, model.grid, Δτ,
-                              model.thermodynamic_constants)
+                              model.thermodynamic_constants, model.dynamics)
 
 close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ) =
     @apply_regionally explicit_horizontal_step!(fused_divergence_damping(substepper.damping), substepper,
@@ -2185,6 +2297,12 @@ close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ
         V⁻¹ = V⁻¹ᶜᶜᶜ(i, j, k, grid)
         ∇ʰ_M  = V⁻¹ * (δxTᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶜᶜ, ρu′) + δyTᵃᶜᵃ(i, j, k, grid, Ay_qᶜᶠᶜ, ρv′))
         ∇ʰ_θM = div_xy_ρUθ(i, j, k, grid, θᴸ, ρu′, ρv′)
+
+        # With `CartesianVerticalMomentum` over terrain, the divergences at constant height: less the
+        # divergence of the terrain flux of the horizontal momentum, which Step A has advanced.
+        ∂z_M̃, ∂z_θM̃ = terrain_flux_divergences(substep_ordering(dynamics), i, j, k, grid, dynamics, θᴸ, ρu′, ρv′)
+        ∇ʰ_M = constant_height_divergence(∇ʰ_M, ∂z_M̃)
+        ∇ʰ_θM = constant_height_divergence(∇ʰ_θM, ∂z_θM̃)
 
         ρ′★[i, j, k] = ρ′[i, j, k] +
             Δτ * (Gˢρ[i, j, k] - ∇ʰ_M) - δτˢ⁻ * ∂zᶜᶜᶜ(i, j, k, grid, Fʷ, dynamics, ρu′, ρv′, ρw′)
@@ -2376,10 +2494,11 @@ static_minimum_zspacing(grid::MultiRegionGrids) =
 # vertical component is not applied by default; the default vertical acoustic
 # damping comes from off-centering (`forward_weight > 0.5`) in the implicit
 # column solve.
-function apply_divergence_damping!(damping::ThermalDivergenceDamping, substepper, grid, Δτ, thermodynamic_constants)
+function apply_divergence_damping!(damping::ThermalDivergenceDamping, substepper, grid, Δτ, thermodynamic_constants,
+                                   dynamics = nothing)
     FT   = eltype(grid)
     arch = architecture(grid)
-    x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid)
+    x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid, dynamics)
 
     @apply_regionally launch!(arch, grid, :xyz, _thermal_divergence_damping!,
                               substepper.momentum_perturbation.u,
@@ -2400,9 +2519,28 @@ function horizontal_damping_scales(damping::ThermalDivergenceDamping, grid)
     return x_damping_scale, y_damping_scale
 end
 
+# With `CartesianVerticalMomentum` over terrain the damped momentum feeds back on D through the
+# divergence at constant height, A = D_h − D_z B, whose norm grows with the steepness
+# r = |∂x z| Δx / Δz of the coordinate surfaces: the explicit damping is stable for α Δx² ‖A‖² ≲ 2,
+# and ‖A‖² Δx² ≈ 4 (1 + r²). The scales are therefore limited by 1 / (1 + r²) there
+# (terrain_compressible_physics.jl). With `TerrainRelativeFlux` the relative momentum does not
+# see the damping increment, the loop closes through D_h alone, and the scales are not limited.
+horizontal_damping_scales(damping, grid, dynamics) =
+    limit_damping_scales(substep_ordering(dynamics), horizontal_damping_scales(damping, grid))
+
+limit_damping_scales(::TerrainRelativeFlux, scales) = scales
+limit_damping_scales(::CartesianVerticalMomentum, scales) = map(steepness_limited_scale, scales)
+
 @inline dρθ′(i, j, k, grid, ρθ′, ρθ′ˢ⁻) = @inbounds ρθ′[i, j, k] - ρθ′ˢ⁻[i, j, k]
 
 struct NoHorizontalDampingScale end
+
+struct SteepnessLimitedDampingScale{S}
+    scale :: S
+end
+
+steepness_limited_scale(scale::NoHorizontalDampingScale) = scale
+steepness_limited_scale(scale) = SteepnessLimitedDampingScale(scale)
 
 # Stores only the dimensionless Klemp coefficient α. Δτ is excluded from the
 # struct so that a TracedRNumber substep size never ends up as a struct field
@@ -2682,7 +2820,8 @@ end
 
         if z_face
             ρwᴸ = transport_ρw(i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage)
-            ρw′⁰ = transport_ρw(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer) - ρwᴸ
+            ρw′⁰ = loop_vertical_momentum_rewind(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer,
+                                                 ρu_stage, ρv_stage, ρw_stage)
             ρw_total = ρwᴸ + (w_avg[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰)) * inv_Nτ
             ρᶜᶜᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρᴸ)
             ρ̂ᶜᶜᶠ = ifelse(ρᶜᶜᶠ == 0, one(ρᶜᶜᶠ), ρᶜᶜᶠ)
@@ -2747,10 +2886,10 @@ end
 # Round-to-nearest keeps the original summation order (bitwise unchanged); other treatments
 # round the sum of the stage-entry value and the whole recovered increment.
 @inline rounded_recovered_vertical_momentum(::RoundToNearest, i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′, key) =
-    acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+    loop_recovered_vertical_momentum(i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
 
 @inline function rounded_recovered_vertical_momentum(rounding, i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′, key)
-    δ = acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics, 0, ρu′, ρv′, ρw′)
+    δ = loop_recovered_vertical_momentum(i, j, k, grid, dynamics, 0, ρu′, ρv′, ρw′)
     return rounded_add(rounding, ρwᴸ_ccf, δ, i, j, k, key)
 end
 
@@ -2759,7 +2898,7 @@ end
 
 # With a residual to keep, the sum is that of the stage-entry value and the whole recovered increment.
 @inline function recovered_vertical_momentum(residual, rounding, i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′, key)
-    δ = acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics, 0, ρu′, ρv′, ρw′)
+    δ = loop_recovered_vertical_momentum(i, j, k, grid, dynamics, 0, ρu′, ρv′, ρw′)
     ρwᵐ⁺ = ρwᴸ_ccf + δ
     store_rounding_error!(residual, i, j, k, ρwᴸ_ccf, δ, ρwᵐ⁺)
     return ρwᵐ⁺
@@ -3309,6 +3448,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # Done BEFORE `_recover_full_state!` so we read the stage-entry
     # `model.momentum.*` (substep loop hasn't touched it) and stage-entry
     # `model.dynamics.dry_density` as the Uᴸ_stage reference.
+    integrate_terrain_flux!(substepper, model)
     remove_moisture_content!(substepper, model, Uᴸ, Δτ)
     finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ)
 

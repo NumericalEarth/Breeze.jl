@@ -172,9 +172,13 @@ function adjoint_geometry(grid)
     return (; x=storage(x), y=storage(y))
 end
 
+# The rows `geometric_edge_flux` gathers at face k are k - 1 and k, with the bottom row besides at
+# k = 3 and the top row at k = Nz - 1. The other cached weights are zero and are not loaded.
 @inline function cached_edge_flux(i, j, k, grid, u, fields, side)
     value = zero(grid)
-    for offset in -2:2
+    first_offset = ifelse(k == 3, -2, -1)
+    last_offset = ifelse(k == grid.Nz - 1, 1, 0)
+    for offset in first_offset:last_offset
         r = k + offset
         if 1 <= r <= grid.Nz
             @inbounds value += fields[5 * (side - 1) + offset + 3][i, j, k] * u[i, j, r]
@@ -385,6 +389,12 @@ end
     @inbounds return base + w[i, j, k] + adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
 end
 
+# The interior faces' terrain flux for `CartesianVerticalMomentum`: the bottom face is the wall
+@inline function terrain_momentum_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v)
+    k == 1 && return zero(grid)
+    return adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
+end
+
 @inline terrain_slow_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v) = adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
 @inline terrain_horizontal_pressure_gradient_correction(i, j, k, grid, d::AdjointPressureFluxDynamics, F) =
     adjoint_mass_flux(i, j, k, grid, F.x, F.y, terrain_workspace(d).geometry)
@@ -489,7 +499,7 @@ end
     return q * ∇ᶻp′(i, j, k, grid, d, ρθ′, Cᴸ) - adjoint_mass_flux(i, j, k, grid, P.x, P.y, terrain_workspace(d).geometry)
 end
 
-function prepare_terrain_force_projection!(d::AdjointPressureFluxDynamics, substepper, model)
+function prepare_terrain_force_projection!(::TerrainRelativeFlux, d::AdjointPressureFluxDynamics, substepper, model)
     cache_substep_forces!(model.grid, d, substepper, Val(:predictor))
     return terrain_workspace(d).cache
 end

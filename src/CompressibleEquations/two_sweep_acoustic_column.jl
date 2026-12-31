@@ -47,6 +47,7 @@ using Oceananigans.Solvers: masked_multiply
 end
 
 @inline centered_horizontal_gradients(i, j, k, grid, dynamics, ::Nothing) = nothing
+@inline centered_horizontal_gradients(i, j, k, grid, dynamics, ::NoTerrainProjection) = nothing
 @inline centered_horizontal_gradients(i, j, k, grid, dynamics, P) =
     (x = ℑxTᶜᵃᵃ(i, j, k, grid, P.x), y = ℑyTᵃᶜᵃ(i, j, k, grid, P.y))
 

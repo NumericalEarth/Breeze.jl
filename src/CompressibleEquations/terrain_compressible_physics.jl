@@ -26,7 +26,7 @@ using Oceananigans: architecture
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Fields: Field, ZeroField, interior, set!
-using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ, Δzᶜᶜᶜ,
+using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ, Δzᶜᶜᶜ, Δzᶠᶜᶜ, Δzᶜᶠᶜ,
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
 using Oceananigans.BoundaryConditions: fill_halo_regions!, NormalFlowBoundaryCondition, FieldBoundaryConditions
 using Oceananigans.Grids: halo_size, inflate_halo_size
@@ -46,6 +46,9 @@ using Breeze.AtmosphereModels: tendency_kernel_parameters, extended_tendency_fac
 
 const TerrainCompressibleDynamics = CompressibleDynamics{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:TerrainMetrics}
 const TerrainCompressibleModel = AtmosphereModel{<:TerrainCompressibleDynamics}
+
+const SplitExplicitTerrainDynamics = CompressibleDynamics{<:SplitExplicitTimeDiscretization, <:Any, <:Any, <:Any, <:Any, <:Any, <:TerrainMetrics}
+@inline substep_ordering(dynamics::SplitExplicitTerrainDynamics) = dynamics.time_discretization.substep_ordering
 
 # Vertical transport on terrain-following grids goes through the tilted coordinate surfaces:
 # momentum advects with the contravariant momentum ρw̃ (see `advecting_momentum` below), so the
@@ -262,6 +265,18 @@ end
     return ∂y_at_r - ∂y_z * ∂z_f
 end
 
+# The damping scales of `CartesianVerticalMomentum`, limited where the coordinate surfaces are steep
+# (see `horizontal_damping_scales`): r is the height a surface changes by across a cell, in layer depths.
+@inline function κˣ(i, j, k, grid::TerrainFollowingGrid, s::SteepnessLimitedDampingScale, Δτ)
+    r = ∂x_zᶠᶜᶜ(i, j, k, grid) * Δxᶠᶜᶜ(i, j, k, grid) / Δzᶠᶜᶜ(i, j, k, grid)
+    return κˣ(i, j, k, grid, s.scale, Δτ) / (1 + r^2)
+end
+
+@inline function κʸ(i, j, k, grid::TerrainFollowingGrid, s::SteepnessLimitedDampingScale, Δτ)
+    r = ∂y_zᶜᶠᶜ(i, j, k, grid) * Δyᶜᶠᶜ(i, j, k, grid) / Δzᶜᶠᶜ(i, j, k, grid)
+    return κʸ(i, j, k, grid, s.scale, Δτ) / (1 + r^2)
+end
+
 # Divergence damping differentiates at constant physical height.
 @inline x_damping_gradient(i, j, k, grid::TerrainFollowingGrid, args...) = ∂xTᶠᶜᶜ(i, j, k, grid, args...)
 @inline y_damping_gradient(i, j, k, grid::TerrainFollowingGrid, args...) = ∂yTᶜᶠᶜ(i, j, k, grid, args...)
@@ -283,8 +298,9 @@ end
                                                                      ρu_stage, ρv_stage, ρw_stage,
                                                                      grid, dynamics, residual)
     i, j, k = @index(Global, NTuple)
-    ρw̃_outer = transport_ρw(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer)
-    ρw̃_stage = transport_ρw(i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage)
+    ordering = substep_ordering(dynamics)
+    ρw̃_outer = loop_vertical_momentum(ordering, i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer)
+    ρw̃_stage = loop_vertical_momentum(ordering, i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage)
     @inbounds ρw̃′[i, j, k] = with_terrain_residual(ρw̃_outer - ρw̃_stage, i, j, k, grid, dynamics, residual)
 end
 
@@ -292,7 +308,20 @@ end
 # contravariant momentum: the transform is linear.
 @inline with_terrain_residual(ρw̃′, i, j, k, grid, dynamics, ::Nothing) = ρw̃′
 @inline with_terrain_residual(ρw̃′, i, j, k, grid, dynamics, residual) =
-    ρw̃′ + transport_ρw(i, j, k, grid, dynamics, residual.ρu, residual.ρv, residual.ρw)
+    ρw̃′ + loop_vertical_momentum(substep_ordering(dynamics), i, j, k, grid, dynamics, residual.ρu, residual.ρv, residual.ρw)
+
+# The terrain flux of the horizontal momentum perturbations at the interior z-faces, read without
+# halos like the rest of the substep loop: the slope projection `acoustic_recovered_vertical_momentum`
+# adds to the relative momentum.
+@inline function terrain_momentum_flux(i, j, k, grid, dynamics::TerrainCompressibleDynamics, ρu′, ρv′)
+    slope_x = terrain_slope_x_ccf(i, j, k, grid)
+    slope_y = terrain_slope_y_ccf(i, j, k, grid)
+    ρu′ᶜᶜᶠ = ℑzTᵃᵃᶠ(i, j, k, grid, ℑxTᶜᵃᵃ, ρu′)
+    ρv′ᶜᶜᶠ = ℑzTᵃᵃᶠ(i, j, k, grid, ℑyTᵃᶜᵃ, ρv′)
+    flux = slope_x * ρu′ᶜᶜᶠ + slope_y * ρv′ᶜᶜᶠ
+    interior_face = (k > 1) & (k < size(grid, 3) + 1)
+    return ifelse(interior_face, flux, zero(flux))
+end
 
 fill_residual_halos!(residual::NamedTuple, model::TerrainCompressibleModel) = foreach(fill_halo_regions!, residual)
 
@@ -666,8 +695,8 @@ end
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
     ∂z_p′ = terrain_vertical_pressure_gradient(i, j, k, grid, pᴸ, pᵣ)
     ρ′ᶜᶜᶠ = terrain_vertical_buoyancy_density(i, j, k, grid, ρᴸ, ρᵣ)
-    horizontal_slow_tendency = terrain_slow_flux(i, j, k, grid, dynamics, Gⁿρu, Gⁿρv)
-    horizontal_pressure_gradient = terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
+    Gⁿρw̃ = slow_loop_vertical_momentum_tendency(substep_ordering(dynamics), i, j, k, grid, dynamics, Gⁿρu, Gⁿρv, Gⁿρw)
+    horizontal_pressure_gradient = slow_terrain_pressure_projection(substep_ordering(dynamics), i, j, k, grid, dynamics, ∇pᴸ)
     # Rayleigh damping of the stage-entry momentum; the acoustic perturbation half is in the column
     # tridiag. The damped variable is the **Cartesian** ρw, even though this tendency drives ρw̃:
     # ∂t(ρw̃) = ∂t(ρw) − slopeₓ ∂t(ρu) − slopeᵧ ∂t(ρv), so asking for ∂t(ρw) ⊃ −γ ρw puts −γ ρwᴸ
@@ -678,12 +707,24 @@ end
     # unaffected: (ρw̃)′ carries no mean-flow offset, since the offset lives entirely in ρw̃ᴸ.
     sponge_tendency = sponge_slow_tendency(i, j, k, grid, sponge, ρwᴸ, direction)
 
-    @inbounds Gˢρw̃[i, j, k] = (Gⁿρw[i, j, k] -
-                                horizontal_slow_tendency -
+    @inbounds Gˢρw̃[i, j, k] = (Gⁿρw̃ -
                                 qᵈ * (vertical_pressure_tendency_factor * ∂z_p′ + g * ρ′ᶜᶜᶠ) +
                                 horizontal_pressure_gradient +
                                 sponge_tendency) * (k > 1)
 end
+
+# The slow tendency of the loop's vertical momentum: of the relative momentum, the Cartesian
+# tendency less the terrain flux of the horizontal ones, plus the terrain projection of the
+# stage-entry horizontal pressure force. The Cartesian momentum takes neither: the horizontal
+# momentum takes both forces in Step A and the terrain flux is diagnosed from it.
+@inline slow_loop_vertical_momentum_tendency(::TerrainRelativeFlux, i, j, k, grid, dynamics, Gⁿρu, Gⁿρv, Gⁿρw) =
+    @inbounds Gⁿρw[i, j, k] - terrain_slow_flux(i, j, k, grid, dynamics, Gⁿρu, Gⁿρv)
+@inline slow_loop_vertical_momentum_tendency(::CartesianVerticalMomentum, i, j, k, grid, dynamics, Gⁿρu, Gⁿρv, Gⁿρw) =
+    @inbounds Gⁿρw[i, j, k]
+
+@inline slow_terrain_pressure_projection(::TerrainRelativeFlux, i, j, k, grid, dynamics, ∇pᴸ) =
+    terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
+@inline slow_terrain_pressure_projection(::CartesianVerticalMomentum, i, j, k, grid, dynamics, ∇pᴸ) = zero(grid)
 
 @inline terrain_vertical_pressure_gradient(i, j, k, grid, p, ::Nothing) =
     ∂zᶜᶜᶠ(i, j, k, grid, p)

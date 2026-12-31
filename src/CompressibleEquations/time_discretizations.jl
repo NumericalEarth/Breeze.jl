@@ -660,6 +660,41 @@ function TwoSweepColumn(; workgroup=nothing, maximum_registers=nothing)
     return TwoSweepColumn(workgroup, maximum_registers)
 end
 
+#####
+##### Ordering of the terrain coupling in the acoustic substep
+#####
+
+"""
+$(TYPEDEF)
+
+How an acoustic substep couples the vertical momentum to the horizontal momentum over terrain.
+The choice has no effect on grids without terrain.
+"""
+abstract type AcousticSubstepOrdering end
+
+"""
+$(TYPEDEF)
+
+The default [`AcousticSubstepOrdering`](@ref). The substeps advance the momentum through the
+coordinate surfaces, ``ρw̃ = ρw - B(ρu, ρv)`` with ``B`` the terrain flux operator. Its force
+includes the slope projection of the horizontal pressure force, of the pressure at the start
+of the substep and of the predicted pressure.
+"""
+struct TerrainRelativeFlux <: AcousticSubstepOrdering end
+
+"""
+$(TYPEDEF)
+
+Experimental [`AcousticSubstepOrdering`](@ref) that follows WRF and ICON. The substeps advance the
+Cartesian vertical momentum ``ρw``, which feels vertical forces only. The flux through the
+coordinate surfaces is diagnosed once per substep by applying the terrain flux operator ``B`` to
+the horizontal momentum that the substep has already advanced, and enters the pressure and density
+predictors with the whole substep as its weight. No horizontal pressure gradient is evaluated at
+vertical faces. With `terrain_discretization = AdjointPressureFlux()` and `forward_weight = 0.5`
+the substep conserves a discrete acoustic energy.
+"""
+struct CartesianVerticalMomentum <: AcousticSubstepOrdering end
+
 """
 $(TYPEDEF)
 
@@ -673,7 +708,9 @@ solve, an acoustic `damping` strategy such as
 [`ThermalDivergenceDamping`](@ref), an optional [`UpperSponge`](@ref), a
 `substep_distribution` such as [`ProportionalSubsteps`](@ref), and a `column_solve`, the
 [`AcousticColumnSolve`](@ref) of the vertically implicit part of a substep
-([`SeparateColumnLaunches`](@ref) by default, or [`TwoSweepColumn`](@ref)).
+([`SeparateColumnLaunches`](@ref) by default, or [`TwoSweepColumn`](@ref)). `substep_ordering`
+selects the [`AcousticSubstepOrdering`](@ref) of the terrain coupling
+([`TerrainRelativeFlux`](@ref) by default, or the experimental [`CartesianVerticalMomentum`](@ref)).
 
 Backward integration (`time_step!(model, Δt)` with `Δt < 0`) is supported
 for the linearized acoustic substep loop. See the field-documentation
@@ -681,7 +718,8 @@ docstring for the A-stability argument, sign-handling of the adaptive
 substep count, and the irreversibility caveat for the optional
 [`UpperSponge`](@ref).
 """
-struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution, CS <: AcousticColumnSolve}
+struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution, CS <: AcousticColumnSolve,
+                                       SO <: AcousticSubstepOrdering}
     substeps :: N
     acoustic_cfl :: FT
     forward_weight :: FT
@@ -694,6 +732,7 @@ struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistri
     substep_distribution :: AD
     open_boundary_relaxation :: FT
     column_solve :: CS
+    substep_ordering :: SO
 end
 
 function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
@@ -708,7 +747,8 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
                                          sponge = nothing,
                                          substep_distribution = ProportionalSubsteps(),
                                          open_boundary_relaxation = FT(0.5),
-                                         column_solve = SeparateColumnLaunches())
+                                         column_solve = SeparateColumnLaunches(),
+                                         substep_ordering = TerrainRelativeFlux())
 
     damping isa AcousticDampingStrategy ||
         throw(ArgumentError("`damping` must be an `AcousticDampingStrategy`"))
@@ -725,6 +765,9 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
     column_solve isa AcousticColumnSolve ||
         throw(ArgumentError("`column_solve` must be an `AcousticColumnSolve`"))
 
+    substep_ordering isa AcousticSubstepOrdering ||
+        throw(ArgumentError("`substep_ordering` must be an `AcousticSubstepOrdering`"))
+
     return SplitExplicitTimeDiscretization(
         substeps,
         convert(FT, acoustic_cfl),
@@ -738,6 +781,7 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
         substep_distribution,
         convert(FT, open_boundary_relaxation),
         column_solve,
+        substep_ordering,
     )
 end
 
