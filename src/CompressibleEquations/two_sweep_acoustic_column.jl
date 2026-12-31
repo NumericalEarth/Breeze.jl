@@ -78,13 +78,14 @@ end
 # centers below (`c⁻`) and above (`c⁺`), the old (ρw)′ of the face (`wᵏ`) and the old ∂z (ρw)′ of
 # the two centers (`∂z_w⁻`, `∂z_w⁺`).
 @inline function column_vertical_rhs(i, j, k, grid::AbstractGrid{FT}, dynamics, c⁻, c⁺, wᵏ, ∂z_w⁻, ∂z_w⁺,
-                                     Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge, P★, Pˢ⁻) where FT
+                                     Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge, P★, Pˢ⁻, κ) where FT
     Δz⁻¹ᶠ = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
 
     ∂r_p′★  = column_pressure_force′(i, j, k, grid, dynamics, P★,  qᵈ, Δz⁻¹ᶠ, c⁻.p′★,  c⁺.p′★,  c⁻.∇p′★,  c⁺.∇p′★)
     ∂r_p′ˢ⁻ = column_pressure_force′(i, j, k, grid, dynamics, Pˢ⁻, qᵈ, Δz⁻¹ᶠ, c⁻.p′ˢ⁻, c⁺.p′ˢ⁻, c⁻.∇p′ˢ⁻, c⁺.∇p′ˢ⁻)
     Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★ # pressure gradient
+    Gρwᵖ = with_added_mass_force(Gρwᵖ, κ, δτᵐ⁺, ∂r_p′★, ∂r_p′ˢ⁻)
 
     ρ′ᶜᶜᶠ★  = FT(0.5) * (c⁻.ρ′★ + c⁺.ρ′★)
     ρ′ᶜᶜᶠˢ⁻ = FT(0.5) * (c⁻.ρ′ˢ⁻ + c⁺.ρ′ˢ⁻)
@@ -98,22 +99,44 @@ end
     return @inbounds wᵏ + Δτ * fw * Gˢρw[i, j, k] - Gρwᵖ - Gρwᵇ - Gρwᵈ - Gρwˢ
 end
 
-# `_post_solve_recovery!` at cell k, from the solutions of its faces and their θᴸ
-@inline function recover_column_cell!(i, j, k, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺, θᵏ, θᵏ⁺)
+# `_post_solve_recovery!` at cell k, from the solutions of its faces and their θᴸ. Returns the change
+# of the cell's pressure over the substep where the column has an added mass, `nothing` otherwise.
+@inline function recover_column_cell!(i, j, k, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺, θᵏ, θᵏ⁺, Cᴸ, added_mass)
     Δz⁻¹ᶜ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
     @inbounds begin
         ρ′[i, j, k]  = ρ′★[i, j, k]  - δτᵐ⁺ * ((wᵏ⁺ - wᵏ) * Δz⁻¹ᶜ)
-        ρθ′[i, j, k] = ρθ′★[i, j, k] - δτᵐ⁺ * ((θᵏ⁺ * wᵏ⁺ - θᵏ * wᵏ) * Δz⁻¹ᶜ)
+        ρθ′ᵐ⁺ = ρθ′★[i, j, k] - δτᵐ⁺ * ((θᵏ⁺ * wᵏ⁺ - θᵏ * wᵏ) * Δz⁻¹ᶜ)
+        δp′ = pressure_change(i, j, k, added_mass, Cᴸ, ρθ′, ρθ′ᵐ⁺)
+        ρθ′[i, j, k] = ρθ′ᵐ⁺
         avg.u[i, j, k] += ρu′[i, j, k]
         avg.v[i, j, k] += ρv′[i, j, k]
         avg.w[i, j, k] += wᵏ
+    end
+    return δp′
+end
+
+# Cᴸ times the change of (ρθ)′ of cell k, read before the new value is stored
+@inline pressure_change(i, j, k, ::Nothing, Cᴸ, ρθ′, ρθ′ᵐ⁺) = nothing
+@inline pressure_change(i, j, k, added_mass, Cᴸ, ρθ′, ρθ′ᵐ⁺) = @inbounds Cᴸ[i, j, k] * (ρθ′ᵐ⁺ - ρθ′[i, j, k])
+
+# The Cartesian momentum of the interior face k from the flux `Fᵏ` that the sweeps solved for, which
+# the face holds and the transport average has taken (see `recover_vertical_momentum!`)
+@inline store_cartesian_momentum!(ρw′, Σρw′, i, j, k, grid, ::Nothing, dynamics, δτᵐ⁺, Fᵏ, δp′⁻, δp′⁺) = nothing
+
+@inline function store_cartesian_momentum!(ρw′, Σρw′, i, j, k, grid, added_mass, dynamics, δτᵐ⁺, Fᵏ, δp′⁻, δp′⁺)
+    κ = added_mass_ratio(i, j, k, grid, added_mass)
+    qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
+    δw = added_mass_momentum(κ, δτᵐ⁺, qᵈ, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), δp′⁻, δp′⁺)
+    @inbounds begin
+        ρw′[i, j, k] = Fᵏ + δw
+        Σρw′[i, j, k] += added_mass.old_weight * δw
     end
     return nothing
 end
 
 @kernel function _two_sweep_acoustic_column!(ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, β, a, t, ::Type{F},
                                              grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻,
-                                             fw, Gˢρw, sponge, P★, Pˢ⁻) where F
+                                             fw, Gˢρw, sponge, P★, Pˢ⁻, added_mass) where F
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     Φ = eltype(ρw′)
@@ -137,7 +160,8 @@ end
             c⁺ = column_center_state(i, j, k, grid, dynamics, ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, P★, Pˢ⁻)
 
             rhs = column_vertical_rhs(i, j, k, grid, dynamics, c⁻, c⁺, wᵏ, ∂z_w⁻, ∂z_w⁺,
-                                      Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge, P★, Pˢ⁻)
+                                      Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge, P★, Pˢ⁻,
+                                      added_mass_ratio(i, j, k, grid, added_mass))
             fᵏ = convert(F, rhs) # rounded as the store into the source term rounds it
 
             # As `Oceananigans.Solvers.solve_batched_tridiagonal_system!` with a stored factorization
@@ -156,7 +180,7 @@ end
         wᵏ⁺ = ρw′[i, j, Nz + 1]
         θᵏ = ℑbzᵃᵃᶠ(i, j, Nz, grid, θᴸ)
         θᵏ⁺ = ℑbzᵃᵃᶠ(i, j, Nz + 1, grid, θᴸ)
-        recover_column_cell!(i, j, Nz, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺, θᵏ, θᵏ⁺)
+        δp′⁺ = recover_column_cell!(i, j, Nz, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺, θᵏ, θᵏ⁺, Cᴸ, added_mass)
 
         for k = Nz-1:-1:1
             wᵏ⁺ = wᵏ
@@ -164,7 +188,10 @@ end
             wᵏ = convert(Φ, ρw′[i, j, k] - masked_multiply(t[i, j, k + 1], wᵏ⁺))
             ρw′[i, j, k] = wᵏ
             θᵏ = ℑbzᵃᵃᶠ(i, j, k, grid, θᴸ)
-            recover_column_cell!(i, j, k, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺, θᵏ, θᵏ⁺)
+            δp′ = recover_column_cell!(i, j, k, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺, θᵏ, θᵏ⁺, Cᴸ, added_mass)
+            # With an added mass the face above, whose two cells are now recovered, takes its Cartesian momentum
+            store_cartesian_momentum!(ρw′, avg.w, i, j, k + 1, grid, added_mass, dynamics, δτᵐ⁺, wᵏ⁺, δp′, δp′⁺)
+            δp′⁺ = δp′
         end
     end
 end
@@ -200,7 +227,8 @@ function launch_column_solve!(column_solve::TwoSweepColumn, substepper, model, s
                           g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
                           substepper.slow_vertical_momentum_tendency,
                           substepper.sponge,
-                          predictor_pressure_gradient(P), old_pressure_gradient(P))
+                          predictor_pressure_gradient(P), old_pressure_gradient(P),
+                          substepper.added_mass)
 
     return nothing
 end

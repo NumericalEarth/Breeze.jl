@@ -114,7 +114,7 @@ Fields:
 - `launch_configuration`: the launch configuration of the explicit update of the horizontal momentum and of the stores of the
   perturbation pressure gradients: `nothing` (Oceananigans' `launch!`) or a `LaunchConfiguration`.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, PPG, CS, HL}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, PPG, CS, HL, AM}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -165,6 +165,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     perturbation_pressure_gradient :: PPG         # qᵈ ∂x p′, qᵈ ∂y p′ of (ρθ)′★ and of the old (ρθ)′, stored once per substep on terrain grids; `nothing` on other grids
     column_solve :: CS                            # how a substep launches the (ρw)′ rhs, solve and recovery (`AcousticColumnSolve`)
     launch_configuration :: HL                    # launch of the horizontal momentum update and the gradient stores: `nothing` or a `LaunchConfiguration`
+    added_mass :: AM                              # `TerrainAddedMass` of the column solve over steep terrain with `CartesianVerticalMomentum`, else `nothing`
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -205,7 +206,8 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.stage_pressure_gradient),
                        adapt(to, a.perturbation_pressure_gradient),
                        a.column_solve,
-                       a.launch_configuration)
+                       a.launch_configuration,
+                       a.added_mass)
 
 @regional AcousticSubstepper
 
@@ -455,7 +457,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               stage_pressure_gradient,
                               perturbation_pressure_gradient,
                               split_explicit.column_solve,
-                              materialize_launch_configuration(split_explicit.launch_configuration, grid, dynamics))
+                              materialize_launch_configuration(split_explicit.launch_configuration, grid, dynamics),
+                              terrain_added_mass(grid, split_explicit.substep_ordering, ω))
 end
 
 # The stage-entry horizontal pressure gradient is frozen over a stage. On terrain grids, where it is
@@ -494,16 +497,97 @@ perturbation_pressure_gradient_storage(grid, ::CartesianVerticalMomentum) = noth
 #####   (I − ω² Δτ² c² G_z D_z) W⁺ = Wⁿ − (1 − ω) Δτ G_z pⁿ − ω Δτ G_z p★
 #####   p⁺ = p★ − ω Δτ c² D_z W⁺
 #####
-##### The column system, its right-hand side and the recovery are those of a grid without terrain:
-##### the terrain enters the predictors only (`terrain_flux_divergences`). The bottom face of (ρw)′
-##### stays zero in the loop, as the relative flux through the ground is: the Cartesian momentum
-##### there is diagnosed from the horizontal momentum when the state is recovered.
+##### The terrain enters the predictors (`terrain_flux_divergences`) and, as an added mass, the column
+##### system (below). The bottom face of (ρw)′ stays zero in the loop, as the relative flux through
+##### the ground is: the Cartesian momentum there is diagnosed from the horizontal momentum when the
+##### state is recovered.
+#####
+##### Added mass. The loop between U and p above is explicit, and over a slope s it sees the
+##### horizontal wavenumber k − s m of a wave with vertical wavenumber m: its stiffness holds the
+##### terrain part (c Δτ s m)², which only the off-centring of the column solve restrains. A Fourier
+##### mode is stable where a² ≤ 4 + (2ω − 1)² b², with a = c Δτ (k − s m) and b = c Δτ m, so steep
+##### slopes over thin layers are unstable at the forward weights in use. The column solve therefore
+##### takes θ s² b² of the terrain part implicitly: it solves for the flux F through the faces with
+##### ω² + θ s² in place of ω² on its elastic entries, that is with κ = θ s² / ω² at each face,
+#####
+#####   (I − ω² (1 + κ) Δτ² c² G_z D_z) F = Wⁿ − (1 − ω) Δτ G_z pⁿ − ω Δτ G_z p★ − κ ω Δτ G_z (p★ − pⁿ)
+#####   p⁺ = p★ − ω Δτ c² D_z F
+#####   W⁺ = F + κ ω Δτ G_z (p⁺ − pⁿ)        (= Wⁿ − Δτ G_z [(1 − ω) pⁿ + ω p⁺], the momentum equation)
+#####
+##### Density and pressure take the same flux F, and so does the transport average. The mode above is
+##### then stable where a² ≤ 4 + ((2ω − 1)² + 4 θ s²) b², which holds for every m and s, at any weight
+##### ω ≥ 1/2, where θ ≥ 1 / (4 − a_h²), a_h = c Δτ k being the horizontal Courant number of the mode. In
+##### p the change is the symmetric term θ Δτ² c² D_z s² G_z (p⁺ − pⁿ): it adds no damping, and at
+##### ω = 1/2 with the transposed pairing the substep conserves the acoustic energy plus
+##### (θ Δτ² / 2) ‖s G_z p‖². It slows the acoustic modes whose phase changes over a slope, and leaves
+##### flat ground untouched. The gravity entries of the system keep their form: they act on the flux
+##### F, as before, and the added mass is that of the pressure force alone (with the buoyancy
+##### included the gravity waves of the Fourier mode change by less than 1e-5 of their frequency).
 #####
 ##### The ordering only matters over terrain: every other dynamics takes `TerrainRelativeFlux`,
 ##### whose methods are the ones a grid without terrain has always used.
 #####
 
 @inline substep_ordering(dynamics) = TerrainRelativeFlux()
+
+# θ of the added mass. The Fourier mode needs θ ≥ 1 / (4 − a_h²): 1/2 covers horizontal Courant numbers
+# a_h up to √2, the largest of a grid-scale wave in two horizontal directions at an acoustic CFL of
+# 0.5 (1/3 would cover an x–z section at that CFL, and no θ covers a_h = 2, the limit of flat ground).
+# The matrices of a substep of a stratified atmosphere at rest agree (x–z, slopes 0.46 to 1, slope
+# Δx / Δz of 5 to 30, a_h up to 1.4, all three pressure stencils): no growing mode from θ = 0.3 on at
+# ω = 0.65; at ω = 1/2 with the transposed pairing, growth at θ = 0.36 and none from 0.4 on.
+const terrain_added_mass_coefficient = 1//2
+
+"""
+$(TYPEDEF)
+
+The added mass of the terrain flux in the column solve of [`CartesianVerticalMomentum`](@ref):
+`ratio` is θ / ω², which times the squared slope of a face gives κ there (`added_mass_ratio`), and
+`old_weight` is 1 − ω.
+"""
+struct TerrainAddedMass{FT}
+    ratio :: FT
+    old_weight :: FT
+end
+
+# Decided once, when the substepper is built: `nothing` where the loop's vertical momentum carries
+# the terrain flux itself, without terrain, and over terrain that needs none (see
+# `added_mass_slope_threshold`; the method for terrain is in terrain_compressible_physics.jl).
+terrain_added_mass(grid, ordering, ω) = nothing
+
+function terrain_added_mass(::CartesianVerticalMomentum, ω)
+    θ = convert(typeof(ω), terrain_added_mass_coefficient)
+    ratio = ifelse(ω == 0, zero(ω), θ / ω^2) # without an implicit half there is no solve to take it
+    return TerrainAddedMass(ratio, 1 - ω)
+end
+
+# The largest slope s that needs no added mass. Without one the mode above is stable where
+# (a_h + s b)² ≤ 4 + (2ω − 1)² b², which holds for every b where s ≤ (2ω − 1) √(1 − a_h² / 4). Half the
+# off-centring, (2ω − 1) / 2, covers horizontal Courant numbers a_h up to √3 (√2 is the largest at an
+# acoustic CFL of 0.5), whatever the time step and the layer depths: 0.15 at the default ω = 0.65,
+# where rest-state runs fail from slope 0.46 and matrices from 0.4. With the centred weight there
+# is no such slope, and every terrain takes the added mass.
+added_mass_slope_threshold(ω) = (2ω - 1) / 2
+
+# κ at the z-face k: `nothing` without an added mass. The methods for terrain are in
+# terrain_compressible_physics.jl.
+@inline added_mass_ratio(i, j, k, grid, ::Nothing) = nothing
+
+# What a column thread keeps of the added mass at all levels (see `added_mass_ratio`)
+@inline column_added_mass(i, j, grid, added_mass) = added_mass
+
+# x (1 + κ): the elastic entries of the column system
+@inline with_added_mass(x, ::Nothing) = x
+@inline with_added_mass(x, κ) = (1 + κ) * x
+
+# The pressure force of the right-hand side, δτˢ⁻ G p′ⁿ + δτᵐ⁺ G p′★, with the added mass's
+# κ δτᵐ⁺ G (p′★ − p′ⁿ)
+@inline with_added_mass_force(Gρwᵖ, ::Nothing, δτᵐ⁺, ∂z_p′★, ∂z_p′ˢ⁻) = Gρwᵖ
+@inline with_added_mass_force(Gρwᵖ, κ, δτᵐ⁺, ∂z_p′★, ∂z_p′ˢ⁻) = Gρwᵖ + κ * δτᵐ⁺ * (∂z_p′★ - ∂z_p′ˢ⁻)
+
+# What the Cartesian momentum W⁺ of a face has over the flux F the column solve returns,
+# κ δτᵐ⁺ qᵈ ∂z (p′⁺ − p′ⁿ), from the pressure changes of the cells below and above
+@inline added_mass_momentum(κ, δτᵐ⁺, qᵈ, Δz⁻¹ᶠ, δp′⁻, δp′⁺) = κ * δτᵐ⁺ * qᵈ * ((δp′⁺ - δp′⁻) * Δz⁻¹ᶠ)
 
 """
 $(TYPEDEF)
@@ -1476,8 +1560,15 @@ end
 @inline sponge_slow_tendency(i, j, k, grid, sponge::UpperSponge, ρwᴸ, direction) =
     @inbounds -direction * sponge_damping(i, j, k, grid, sponge) * ρwᴸ[i, j, k]
 
+# Without the last argument: no added mass
+const AcousticTridiagEntry = Union{AcousticTridiagLower, AcousticTridiagDiagonal, AcousticTridiagUpper}
+
+@inline get_coefficient(i, j, k, grid, entry::AcousticTridiagEntry, p, direction::ZDirection,
+                        θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics) =
+    get_coefficient(i, j, k, grid, entry, p, direction, θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, nothing)
+
 @inline function get_coefficient(i, j, k, grid, ::AcousticTridiagLower, p, ::ZDirection,
-                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics)
+                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass)
     kᶠ     = k + 1
     Δz⁻¹ᶠ  = Δz⁻¹ᶜᶜᶠ(i, j, kᶠ, grid)
     Δz⁻¹ᵏ⁻ = Δz⁻¹ᶜᶜᶜ(i, j, kᶠ - 1, grid)
@@ -1489,6 +1580,7 @@ end
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, kᶠ, grid, dynamics)
 
     pgf_term  = - δτᵐ⁺^2 * Cᵏ⁻ * θᵏ⁻ * Δz⁻¹ᵏ⁻ * Δz⁻¹ᶠ
+    pgf_term  = with_added_mass(pgf_term, added_mass_ratio(i, j, kᶠ, grid, added_mass))
     buoy_term = + δτᵐ⁺^2 * g * Δz⁻¹ᵏ⁻ / 2
     damp_term = - dᵐ⁺ * Δz⁻¹ᵏ⁻ * Δz⁻¹ᶠ
 
@@ -1497,7 +1589,7 @@ end
 end
 
 @inline function get_coefficient(i, j, k, grid, ::AcousticTridiagDiagonal, p, ::ZDirection,
-                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics)
+                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass)
 
     Δz⁻¹ᶠ  = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
     Δz⁻¹ᵏ⁺ = Δz⁻¹ᶜᶜᶜ(i, j, k,     grid)
@@ -1512,6 +1604,7 @@ end
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
 
     pgf_diag   = δτᵐ⁺^2 * θᶜᶜᶠ * (Cᵏ⁺ * Δz⁻¹ᵏ⁺ + Cᵏ⁻ * Δz⁻¹ᵏ⁻) * Δz⁻¹ᶠ
+    pgf_diag   = with_added_mass(pgf_diag, added_mass_ratio(i, j, k, grid, added_mass))
     buoy_diag  = δτᵐ⁺^2 * g * (Δz⁻¹ᵏ⁺ - Δz⁻¹ᵏ⁻) / 2
     damp_diag  = dᵐ⁺ * (Δz⁻¹ᵏ⁺ + Δz⁻¹ᵏ⁻) * Δz⁻¹ᶠ
     spnge_diag = sponge_term_diag(i, j, k, grid, sponge, δτᵐ⁺)
@@ -1520,7 +1613,7 @@ end
 end
 
 @inline function get_coefficient(i, j, k, grid, ::AcousticTridiagUpper, p, ::ZDirection,
-                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics)
+                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass)
 
     Δz⁻¹ᶠ  = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
     Δz⁻¹ᵏ⁺ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
@@ -1530,6 +1623,7 @@ end
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
 
     pgf_term  = - δτᵐ⁺^2 * Cᵏ⁺ * θᵏ⁺ * Δz⁻¹ᵏ⁺ * Δz⁻¹ᶠ
+    pgf_term  = with_added_mass(pgf_term, added_mass_ratio(i, j, k, grid, added_mass))
     buoy_term = - δτᵐ⁺^2 * g * Δz⁻¹ᵏ⁺ / 2
     damp_term = - dᵐ⁺ * Δz⁻¹ᵏ⁺ * Δz⁻¹ᶠ
 
@@ -2345,7 +2439,7 @@ end
 # top face Nz+1 lives outside the solver (impenetrability w(top) = 0).
 @kernel function _build_vertical_rhs!(ρw′_rhs, ρ′★, ρθ′★, ρ′, ρθ′, ρw′,
                                       grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, g, dˢ⁻,
-                                      fw, Gˢρw, sponge, P★, Pˢ⁻)
+                                      fw, Gˢρw, sponge, P★, Pˢ⁻, added_mass)
     i, j, k = @index(Global, NTuple)
     Nz = size(grid, 3)
 
@@ -2356,6 +2450,8 @@ end
         ∂r_p′★  = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′★, Cᴸ, P★)
         ∂r_p′ˢ⁻ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′,  Cᴸ, Pˢ⁻)
         Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★ # pressure gradient
+        κ = added_mass_ratio(i, j, k, grid, added_mass)
+        Gρwᵖ = with_added_mass_force(Gρwᵖ, κ, δτᵐ⁺, ∂r_p′★, ∂r_p′ˢ⁻)
 
         qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
         ρ′ᶜᶜᶠ★  = ℑzᵃᵃᶠ(i, j, k, grid, ρ′★)
@@ -2399,17 +2495,56 @@ end
 # NOTE: this runs *before* the divergence damping, so `avg` accumulates the pre-damping (ρu)′,(ρv)′.
 # Identical for dry runs (the transport velocity is unused without scalars); for moist
 # runs it omits the per-substep damping increment from the transport average.
-@kernel function _post_solve_recovery!(ρ′, ρθ′, ρw′, ρu′, ρv′, ρ′★, ρθ′★, avg, grid, dynamics, δτᵐ⁺, θᴸ)
+#
+# `F` is the flux through the z-faces that the solve returned: (ρw)′ itself, or with an added mass
+# (`flux_recovery`) the field the system was solved in, from which the Cartesian (ρw)′ is formed here.
+@kernel function _post_solve_recovery!(ρ′, ρθ′, ρw′, ρu′, ρv′, ρ′★, ρθ′★, avg, grid, dynamics, δτᵐ⁺, θᴸ, F, recovery)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        ρ′[i, j, k]  = ρ′★[i, j, k]  - δτᵐ⁺ * ∂zᶜᶜᶜ(i, j, k, grid, Fʷ, dynamics, ρu′, ρv′, ρw′)
-        ρθ′ᵐ⁺ = ρθ′★[i, j, k] - δτᵐ⁺ * ∂zᶜᶜᶜ(i, j, k, grid, θFᶻ, θᴸ, dynamics, ρu′, ρv′, ρw′)
+        ρ′[i, j, k]  = ρ′★[i, j, k]  - δτᵐ⁺ * ∂zᶜᶜᶜ(i, j, k, grid, Fʷ, dynamics, ρu′, ρv′, F)
+        ρθ′ᵐ⁺ = ρθ′★[i, j, k] - δτᵐ⁺ * ∂zᶜᶜᶜ(i, j, k, grid, θFᶻ, θᴸ, dynamics, ρu′, ρv′, F)
         ρθ′[i, j, k] = ρθ′ᵐ⁺
         avg.u[i, j, k] += ρu′[i, j, k]
         avg.v[i, j, k] += ρv′[i, j, k]
-        avg.w[i, j, k] += ρw′[i, j, k]
+        recover_vertical_momentum!(ρw′, avg.w, i, j, k, grid, recovery, dynamics, δτᵐ⁺, θᴸ, ρu′, ρv′, ρθ′★, ρθ′ᵐ⁺, F)
     end
 end
+
+@inline function recover_vertical_momentum!(ρw′, Σρw′, i, j, k, grid, ::Nothing, dynamics, δτᵐ⁺, θᴸ, ρu′, ρv′, ρθ′★, ρθ′ᵐ⁺, F)
+    @inbounds Σρw′[i, j, k] += ρw′[i, j, k]
+    return nothing
+end
+
+# With an added mass: the Cartesian momentum of the face below cell k from the flux, with the
+# pressure changes of the cells k − 1 and k. That of cell k − 1 is formed again, from the old (ρθ)′
+# the predictor stashed: its own thread is writing it. The transport average takes the flux the
+# density took, (1 − ω) (ρw)′ⁿ + ω F, which is how `_finalize_time_averaged_velocity!` reads the sum.
+@inline function recover_vertical_momentum!(ρw′, Σρw′, i, j, k, grid, r::NamedTuple, dynamics, δτᵐ⁺, θᴸ, ρu′, ρv′, ρθ′★, ρθ′ᵐ⁺, F)
+    Cᴸ, ρθ′ˢ⁻ = r.Cᴸ, r.ρθ′ˢ⁻
+    κ = added_mass_ratio(i, j, k, grid, r.added_mass)
+    @inbounds begin
+        ρθ′ᵐ⁺_below = ρθ′★[i, j, k-1] - δτᵐ⁺ * ∂zᶜᶜᶜ(i, j, k-1, grid, θFᶻ, θᴸ, dynamics, ρu′, ρv′, F)
+        δp′⁺ = Cᴸ[i, j, k] * (ρθ′ᵐ⁺ - ρθ′ˢ⁻[i, j, k])
+        δp′⁻ = Cᴸ[i, j, k-1] * (ρθ′ᵐ⁺_below - ρθ′ˢ⁻[i, j, k-1])
+        qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
+        δw = added_mass_momentum(κ, δτᵐ⁺, qᵈ, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), δp′⁻, δp′⁺)
+        δw = ifelse(k == 1, zero(δw), δw) # the bottom face is pinned
+        Fᵏ = F[i, j, k]
+        ρw′[i, j, k] = Fᵏ + δw
+        Σρw′[i, j, k] = (Σρw′[i, j, k] + Fᵏ) + r.added_mass.old_weight * δw
+    end
+    return nothing
+end
+
+# Where the separate launches solve the column system and what the recovery then needs: in (ρw)′
+# itself without an added mass, in the field of the right-hand side with one
+flux_recovery(::Nothing, substepper) = substepper.momentum_perturbation.w, nothing
+
+flux_recovery(added_mass, substepper) =
+    substepper.vertical_solver_source_term,
+    (; added_mass,
+       Cᴸ = substepper.linearization_pressure_coefficient,
+       ρθ′ˢ⁻ = substepper.previous_density_potential_temperature_perturbation)
 
 #####
 ##### Section 9 — Damping
@@ -3248,7 +3383,7 @@ function factor_vertical_solver!(substepper, grid, dynamics, thermodynamic_const
     dᵐ⁺, _ = implicit_damping_factors(substepper.damping, ω, grid, FT)
     args = (substepper.linearization_potential_temperature,
             substepper.linearization_pressure_coefficient, g, δτᵐ⁺, dᵐ⁺,
-            substepper.sponge, dynamics)
+            substepper.sponge, dynamics, substepper.added_mass)
     factor_vertical_system!(substepper.column_solve, substepper.vertical_solver, args...)
     return nothing
 end
@@ -3387,6 +3522,8 @@ function launch_column_solve!(::SeparateColumnLaunches, substepper, model, stage
     grid = model.grid
     arch = architecture(grid)
     (; Δτ, δτᵐ⁺, δτˢ⁻) = stage
+    added_mass = substepper.added_mass
+    F, recovery = flux_recovery(added_mass, substepper)
 
     launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),
             _build_vertical_rhs!,
@@ -3401,14 +3538,16 @@ function launch_column_solve!(::SeparateColumnLaunches, substepper, model, stage
             g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
             substepper.slow_vertical_momentum_tendency,
             substepper.sponge,
-            predictor_pressure_gradient(P), old_pressure_gradient(P))
+            predictor_pressure_gradient(P), old_pressure_gradient(P), added_mass)
 
     # Step C: implicit tridiag solve for (ρw)′ with implicit-half δτᵐ⁺
     # and (when active) implicit vertical damping prefactor `dᵐ⁺`.
     # `sponge` may add an implicit Rayleigh contribution on the
     # diagonal in a layer below the lid. The system is the same on every substep
     # of the stage, so it was factored once (`factor_vertical_solver!`).
-    solve!(substepper.momentum_perturbation.w, substepper.vertical_solver, substepper.vertical_solver_source_term)
+    # With an added mass the solution is the flux through the faces, left in the source term's field
+    # (the substitution reads each right-hand side before it writes that solution).
+    solve!(F, substepper.vertical_solver, substepper.vertical_solver_source_term)
 
     # Step D: post-solve recovery of ρ′, (ρθ)′ using new (ρw)′
     launch!(arch, grid, :xyz, _post_solve_recovery!,
@@ -3421,7 +3560,7 @@ function launch_column_solve!(::SeparateColumnLaunches, substepper, model, stage
             substepper.density_potential_temperature_predictor,
             substepper.time_averaged_velocities,
             grid, model.dynamics, δτᵐ⁺,
-            substepper.linearization_potential_temperature)
+            substepper.linearization_potential_temperature, F, recovery)
 
     return nothing
 end

@@ -33,7 +33,7 @@ using Oceananigans.Grids: halo_size, inflate_halo_size
 
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
                                               SlopeInsideInterpolation,
-                                              TerrainFollowingGrid, ∂z∂x, ∂z∂y, ℑzEᵃᵃᶜ
+                                              TerrainFollowingGrid, ∂z∂x, ∂z∂y, ℑzEᵃᵃᶜ, LinearDecay
 using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!,
                              newton_hydrostatic_pressure, moist_reference_constants,
                              moist_hydrostatic_pressure, VaporEquivalentExponent
@@ -371,6 +371,47 @@ end
 
 @inline terrain_slope_y_ccf(i, j, k, grid::TerrainFollowingGrid) =
     ℑyᵃᶜᵃ(i, j, k, grid, ∂z∂y, Face())
+
+# κ = θ s² / ω² of the added mass at the z-face k (`TerrainAddedMass`), s² the squared slope there
+@inline squared_slope_ccf(i, j, k, grid) = terrain_slope_x_ccf(i, j, k, grid)^2 + terrain_slope_y_ccf(i, j, k, grid)^2
+
+# Over terrain whose z-faces are nowhere steeper than `added_mass_slope_threshold` the column solve
+# takes no added mass, and its kernels are those of flat ground.
+function terrain_added_mass(grid::TerrainFollowingGrid, ordering::CartesianVerticalMomentum, ω)
+    squared_slope = KernelFunctionOperation{Center, Center, Face}(squared_slope_ccf, grid)
+    sqrt(maximum(squared_slope)) > added_mass_slope_threshold(ω) || return nothing
+    return terrain_added_mass(ordering, ω)
+end
+
+@inline added_mass_ratio(i, j, k, grid::TerrainFollowingGrid, a::TerrainAddedMass) =
+    a.ratio * squared_slope_ccf(i, j, k, grid)
+
+"""
+$(TYPEDEF)
+
+The added mass of a column under `LinearDecay`, where the slope of a face is that of the ground
+times 1 − r / H: `ground` is κ for the slope of the ground and `inverse_top` is 1 / H, so a
+level takes its κ from the reference height of its face alone.
+"""
+struct ColumnAddedMass{FT}
+    ground :: FT
+    inverse_top :: FT
+    old_weight :: FT
+end
+
+@inline column_added_mass(i, j, grid::TerrainFollowingGrid, a::TerrainAddedMass) =
+    column_added_mass(i, j, grid, grid.z.formulation, a)
+
+@inline column_added_mass(i, j, grid, formulation, a::TerrainAddedMass) = a
+
+@inline function column_added_mass(i, j, grid, formulation::LinearDecay, a::TerrainAddedMass)
+    slope_x = ℑxᶜᵃᵃ(i, j, 1, grid, formulation.∂x_h)
+    slope_y = ℑyᵃᶜᵃ(i, j, 1, grid, formulation.∂y_h)
+    return ColumnAddedMass(a.ratio * (slope_x^2 + slope_y^2), 1 / formulation.z_top, a.old_weight)
+end
+
+@inline added_mass_ratio(i, j, k, grid::TerrainFollowingGrid, a::ColumnAddedMass) =
+    a.ground * (1 - rnode(k, grid, Face()) * a.inverse_top)^2
 
 #####
 ##### Bottom kinematic boundary condition for ρw (declarative, dispatch-selected)

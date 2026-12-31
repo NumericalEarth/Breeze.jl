@@ -585,7 +585,8 @@ for arch in arches
                 substepper.vertical_momentum_tendency_factor,
                 substepper.slow_vertical_momentum_tendency,
                 substepper.sponge,
-                nothing, nothing) # no stored perturbation pressure gradients off terrain grids
+                nothing, nothing, # no stored perturbation pressure gradients off terrain grids
+                nothing) # and no added mass
 
         # Building the RHS must not touch its own (ρw)′ input.
         @test interior(substepper.momentum_perturbation.w) == ρw′

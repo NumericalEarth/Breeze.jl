@@ -87,17 +87,17 @@ end
 @kernel function _three_sweep_acoustic_column!(ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f,
                                                β⁻¹, β⁻¹c, γ, advection_factors, grid, dynamics,
                                                Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻,
-                                               Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
+                                               Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge, added_mass)
     i, j = @index(Global, NTuple)
     three_sweep_column!(i, j, grid, ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f, β⁻¹, β⁻¹c, γ, advection_factors,
-                        dynamics, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻, Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
+                        dynamics, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻, Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge, added_mass)
 end
 
 # The same with one linear index for all arrays of a location (`SharedLayoutArray`)
 @kernel function _three_sweep_shared_layout_column!(ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f,
                                                     β⁻¹, β⁻¹c, γ, advection_factors, grid, dynamics,
                                                     Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻,
-                                                    Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
+                                                    Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge, added_mass)
     i, j = @index(Global, NTuple)
     center = index_layout(ρ′)
     xface = index_layout(ρu′)
@@ -118,16 +118,17 @@ end
                         dynamics, column_terrain(dynamics, center, xface, yface), Δτ, δτᵐ⁺, δτˢ⁻,
                         share_layout(center, Cᴸ), share_layout(center, θᴸ), g, dˢ⁻,
                         share_layout(center, Gˢρ), share_layout(center, Gˢρᵡ), fθ, fw,
-                        share_layout(center, Gˢρw), sponge)
+                        share_layout(center, Gˢρw), sponge, added_mass)
 end
 
 @inline function three_sweep_column!(i, j, grid, ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f,
                                      β⁻¹, β⁻¹c, γ, advection_factors, dynamics, terrain,
-                                     Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻, Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
+                                     Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻, Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge, added_mass)
     Nz = size(grid, 3)
     ς = inverse_stretching(i, j, grid)
     Az⁻¹ = Az⁻¹ᶜᶜᶜ(i, j, 1, grid)
     terrain = column_terrain_factors(i, j, grid, terrain, ρu′, ρv′)
+    added_mass = column_added_mass(i, j, grid, added_mass)
 
     @inbounds begin
         #####
@@ -172,10 +173,13 @@ end
             if k > 1
                 Δz⁻¹ᶠ = inverse_face_spacing(i, j, k, grid, ς)
                 qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
-                f[i, j, k] = wᵏ + Δτ * fw * Gˢρw[i, j, k] -
-                    δτˢ⁻ * qᵈ * ((p′ᵏ - p′ᵏ⁻) * Δz⁻¹ᶠ + g * (ρ′ᵏ + ρ′ᵏ⁻) / 2) +
+                ∂z_p′ = (p′ᵏ - p′ᵏ⁻) * Δz⁻¹ᶠ
+                fᵏ = wᵏ + Δτ * fw * Gˢρw[i, j, k] -
+                    δτˢ⁻ * qᵈ * (∂z_p′ + g * (ρ′ᵏ + ρ′ᵏ⁻) / 2) +
                     dˢ⁻ * (∂z_w⁺ - ∂z_w⁻) * Δz⁻¹ᶠ -
                     abs(δτˢ⁻) * sponge_damping(i, j, k, grid, sponge) * wᵏ
+                # With an added mass: plus κ δτᵐ⁺ times the old pressure force
+                f[i, j, k] = with_added_mass_term(fᵏ, added_mass_ratio(i, j, k, grid, added_mass), δτᵐ⁺ * qᵈ * ∂z_p′)
             end
 
             ρ′★[i, j, k] = ρ★
@@ -209,7 +213,10 @@ end
 
             if k < Nz
                 qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k+1, grid, dynamics)
-                fᵏ = f[i, j, k+1] - δτᵐ⁺ * qᵈ * ((p★⁺ - p★) * inverse_face_spacing(i, j, k+1, grid, ς) + g * (ρ★⁺ + ρ★) / 2)
+                ∂z_p★ = (p★⁺ - p★) * inverse_face_spacing(i, j, k+1, grid, ς)
+                fᵏ = f[i, j, k+1] - δτᵐ⁺ * qᵈ * (∂z_p★ + g * (ρ★⁺ + ρ★) / 2)
+                # With an added mass: less κ δτᵐ⁺ times the predictor's pressure force
+                fᵏ = with_added_mass_term(fᵏ, added_mass_ratio(i, j, k+1, grid, added_mass), - δτᵐ⁺ * qᵈ * ∂z_p★)
                 φ = fᵏ * β⁻¹[i, j, k+1] - β⁻¹c[i, j, k+1] * φ
                 ρw′[i, j, k+1] = φ
             end
@@ -226,24 +233,61 @@ end
         wᵏ = zero(grid)
         θw⁻ = zero(grid)
         ρw′[i, j, 1] = wᵏ
+        δp′⁻ = zero(grid)
 
         for k = 1:Nz
             wᵏ⁺ = zero(grid)
             if k < Nz
                 wᵏ⁺ = ρw′[i, j, k+1] - γ[i, j, k+1] * wᵏ
-                ρw′[i, j, k+1] = wᵏ⁺
-                avg.w[i, j, k+1] += wᵏ⁺
+                store_column_flux!(ρw′, avg.w, i, j, k+1, added_mass, wᵏ⁺)
             end
             θw⁺ = ℑbzᵃᵃᶠ(i, j, k+1, grid, θᴸ) * wᵏ⁺
             δτ_Δz = δτᵐ⁺ * inverse_center_spacing(i, j, k, grid, ς)
             ρ′[i, j, k]  = ρ′★[i, j, k]  - δτ_Δz * (wᵏ⁺ - wᵏ)
-            ρθ′[i, j, k] = ρθ′★[i, j, k] - δτ_Δz * (θw⁺ - θw⁻)
+            ρθ′ᵐ⁺ = ρθ′★[i, j, k] - δτ_Δz * (θw⁺ - θw⁻)
+            # With an added mass the face below, whose two cells are now recovered, takes its Cartesian momentum
+            δp′⁻ = store_column_momentum!(ρw′, avg.w, i, j, k, grid, added_mass, dynamics, ς, δτᵐ⁺, wᵏ, δp′⁻, Cᴸ, ρθ′, ρθ′ᵐ⁺)
+            ρθ′[i, j, k] = ρθ′ᵐ⁺
             wᵏ = wᵏ⁺
             θw⁻ = θw⁺
         end
     end
 
     return nothing
+end
+
+@inline with_added_mass_term(f, ::Nothing, term) = f
+@inline with_added_mass_term(f, κ, term) = f + κ * term
+
+# The solution of the interior face k: (ρw)′ and its share of the transport average. With an added
+# mass it is the flux through the face, and both are stored once the cells of the face are recovered.
+@inline function store_column_flux!(ρw′, Σρw′, i, j, k, ::Nothing, wᵏ)
+    @inbounds begin
+        ρw′[i, j, k] = wᵏ
+        Σρw′[i, j, k] += wᵏ
+    end
+    return nothing
+end
+
+@inline store_column_flux!(ρw′, Σρw′, i, j, k, added_mass, Fᵏ) = nothing
+
+@inline store_column_momentum!(ρw′, Σρw′, i, j, k, grid, ::Nothing, dynamics, ς, δτᵐ⁺, Fᵏ, δp′⁻, Cᴸ, ρθ′, ρθ′ᵐ⁺) = δp′⁻
+
+# The Cartesian momentum of the face below cell k from its flux `Fᵏ` and the pressure changes of the
+# cells k − 1 (`δp′⁻`) and k, as `recover_vertical_momentum!`. Called before the new (ρθ)′ of cell k,
+# `ρθ′ᵐ⁺`, is stored; returns the pressure change of cell k.
+@inline function store_column_momentum!(ρw′, Σρw′, i, j, k, grid, added_mass, dynamics, ς, δτᵐ⁺, Fᵏ, δp′⁻, Cᴸ, ρθ′, ρθ′ᵐ⁺)
+    @inbounds δp′ = Cᴸ[i, j, k] * (ρθ′ᵐ⁺ - ρθ′[i, j, k])
+    if k > 1
+        κ = added_mass_ratio(i, j, k, grid, added_mass)
+        qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
+        δw = added_mass_momentum(κ, δτᵐ⁺, qᵈ, inverse_face_spacing(i, j, k, grid, ς), δp′⁻, δp′)
+        @inbounds begin
+            ρw′[i, j, k] = Fᵏ + δw
+            Σρw′[i, j, k] += Fᵏ + added_mass.old_weight * δw
+        end
+    end
+    return δp′
 end
 
 # A = U L of the (ρw)′ system, from the lid down: with row k reading aᵏ⁻¹ wᵏ⁻¹ + bᵏ wᵏ + cᵏ wᵏ⁺¹ = fᵏ,
@@ -313,7 +357,8 @@ function launch_three_sweep_column!(column_solve, substepper, model, stage, adve
                           substepper.thermodynamic_tendency_factor,
                           substepper.vertical_momentum_tendency_factor,
                           substepper.slow_vertical_momentum_tendency,
-                          substepper.sponge)
+                          substepper.sponge,
+                          substepper.added_mass)
     return nothing
 end
 
