@@ -4,7 +4,7 @@ using Test
 
 using Breeze
 using Breeze.AtmosphereModels: StageStart, accumulated_tendency, patankar_fraction, patankar_sink_fraction,
-                                sequential_sink_fractions, stage_interval_is_known, stage_remainder
+                                sequential_sink_fractions, stage_interval_is_known, stage_remainder, stage_start_value
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions,
                              LiquidIcePotentialTemperatureState, LiquidIceDensityState,
                              PlanarLiquidSurface, PlanarIceSurface,
@@ -1148,10 +1148,9 @@ function rime_stage_write(stage, transport, ice_rate, rime_rate)
     PPP.add_p3_tendencies!(G, 1, 1, 1, nothing, p3, result, (; rain=z, ice=z), limits)
     @test G.ρqⁱ[1] == transport.ρqⁱ[1] + ice_rate
     @test G.ρqᵛ[1] == -ice_rate
-    start = stage.from_initial ? stage.initial : stage.current
-    ice = start.ρqⁱ[1] + stage.Δt * G.ρqⁱ[1]
-    rime = start.ρqᶠ[1] + stage.Δt * G.ρqᶠ[1]
-    volume = start.ρbᶠ[1] + stage.Δt * G.ρbᶠ[1]
+    ice = stage_start_value(1, 1, 1, stage, Val(:ρqⁱ)) + stage.Δt * G.ρqⁱ[1]
+    rime = stage_start_value(1, 1, 1, stage, Val(:ρqᶠ)) + stage.Δt * G.ρqᶠ[1]
+    volume = stage_start_value(1, 1, 1, stage, Val(:ρbᶠ)) + stage.Δt * G.ρbᶠ[1]
     return (; ice, rime, volume, limits)
 end
 

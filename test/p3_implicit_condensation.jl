@@ -7,14 +7,15 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: StageStart, implicit_relaxation, implicit_relaxation_rate,
-                               shared_excess_relaxation_rates, stage_elapsed_time
+                               shared_excess_relaxation_rates, stage_elapsed_time, stage_time_step
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties, P3MicrophysicalState,
                                                        LiquidRelaxationStage, GridLiquidRelaxationStage,
                                                        compute_p3_process_rates, liquid_equilibrium_condensate
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, with_moisture, saturation_specific_humidity,
                              PlanarLiquidSurface, PlanarIceSurface, density, temperature, air_pressure
-using Oceananigans: CPU, RectilinearGrid, Flat, Bounded
+using Oceananigans: CPU, RectilinearGrid, Flat, Bounded, TendencyCallsite
+using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Enzyme: Enzyme, autodiff, Forward, Duplicated, Const
 using Test
 
@@ -324,15 +325,70 @@ end
 @testset "Time elapsed since the stage start" begin
     grid = RectilinearGrid(CPU(); size=4, z=(0, 400), topology=(Flat, Flat, Bounded))
     Δt = 6.0
-    for (timestepper, elapsed) in ((:AcousticRungeKutta3, (0, Δt / 3, Δt / 2)), (:MultirateInfinitesimalStep, (0, 0, 0)))
-        model = AtmosphereModel(grid; dynamics=CompressibleDynamics(SplitExplicitTimeDiscretization()), timestepper)
-        for stage in 1:3
-            clock = model.clock
-            clock.stage = stage
-            clock.last_Δt = Δt
-            clock.last_stage_Δt = Inf
-            @test stage_elapsed_time(model.timestepper, clock) ≈ elapsed[stage]
-        end
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization())
+    model = AtmosphereModel(grid; dynamics, timestepper=:AcousticRungeKutta3)
+    clock = model.clock
+    clock.last_Δt = Δt
+    clock.last_stage_Δt = Inf
+    for (stage, elapsed) in enumerate((0, Δt / 3, Δt / 2))
+        clock.stage = stage
+        @test stage_elapsed_time(model.timestepper, clock) ≈ elapsed
+    end
+    # "MIS microphysics follows the slow stage" in multirate_infinitesimal_step.jl
+    # tests the elapsed time for every MIS stage and tableau.
+end
+
+# A closed, supersaturated cell.
+function mis_cloud(; post_loop_scalar_tendencies=true)
+    grid = RectilinearGrid(CPU(), Float64; size=1, z=(0, 500), topology=(Flat, Flat, Bounded))
+    microphysics = P3Microphysics(Float64; precipitation_boundary_condition=ImpenetrableBoundaryCondition())
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization())
+    model = AtmosphereModel(grid; dynamics, microphysics, timestepper=:MultirateInfinitesimalStep,
+                            timestepper_kwargs=(; coefficients=:ConvexLinearMIS6, post_loop_scalar_tendencies))
+    T = 285.0
+    qᵛ = saturation_specific_humidity(T, 1.0, model.thermodynamic_constants, PlanarLiquidSurface()) + 1e-3
+    set!(model; T, ρ=1.0, qᵛ, qᶜˡ=3e-4)
+    return model
+end
+
+# Measure net condensation by the vapor loss so that autoconversion into rain
+# does not affect the comparison.
+function mis_condensation(Δt, steps)
+    model = mis_cloud()
+    μ = model.microphysical_fields
+    vapor() = model.moisture_density[1, 1, 1]
+    water() = vapor() + μ.ρqᶜˡ[1, 1, 1] + μ.ρqʳ[1, 1, 1] + μ.ρqⁱ[1, 1, 1] + μ.ρqʷⁱ[1, 1, 1]
+    initial_vapor = vapor()
+    initial_water = water()
+    for _ in 1:steps
+        time_step!(model, Δt)
+    end
+    @test water() ≈ initial_water rtol=1e-12
+    return initial_vapor - vapor()
+end
+
+@testset "P3 condensation over a long MIS6 step" begin
+    # At 5 s, relaxing over Δt / C in every stage gives 74% of the fine-step
+    # condensation. Relaxing over the slow stage intervals gives 90%.
+    reference = mis_condensation(5 / 200, 200)
+    @test reference > 0
+    @test mis_condensation(5, 1) ≈ reference rtol=0.15
+end
+
+@testset "Pre-loop P3 uses the new MIS step size" begin
+    # Without transport the two scalar timings must give the same vapor loss.
+    # Check every tendency build, including the first one after a change in Δt.
+    pre = mis_cloud(post_loop_scalar_tendencies=false)
+    post = mis_cloud()
+    intervals = Float64[]
+    record_interval!(m) = push!(intervals, stage_time_step(m.timestepper, m.clock))
+    callbacks = [Callback(record_interval!, IterationInterval(1); callsite=TendencyCallsite())]
+    for Δt in (1, 5, 2)
+        empty!(intervals)
+        time_step!(pre, Δt; callbacks)
+        time_step!(post, Δt)
+        @test intervals ≈ pre.timestepper.tableau.d .* Δt
+        @test pre.moisture_density[1, 1, 1] ≈ post.moisture_density[1, 1, 1]
     end
 end
 
