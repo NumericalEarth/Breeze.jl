@@ -175,7 +175,8 @@ Optional fields are allocated and advected only when enabled.
 By default, cloud droplet concentration is prescribed by `cloud.number_concentration`.
 Pass `aerosol = AerosolActivation(AerosolMode())` to predict droplet number from
 aerosol activation. Set `prognostic=true` in [`AerosolActivation`](@ref) to also
-track depletion of the unactivated aerosol reservoir.
+track depletion of the unactivated aerosol reservoir, or `number_field=true` to prescribe
+an aerosol number that varies in space.
 
 # Condensation
 

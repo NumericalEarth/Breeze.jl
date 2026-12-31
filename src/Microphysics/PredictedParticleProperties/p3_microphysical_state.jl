@@ -1,4 +1,4 @@
-using Oceananigans: CenterField, Field
+using Oceananigans: CenterField, Field, set!
 using Oceananigans.Fields: ZeroField
 using Oceananigans.Grids: Center
 using Oceananigans.Operators: ℑzᵃᵃᶜ
@@ -316,6 +316,12 @@ end
 @inline aerosol_fields(::Nothing, grid) = (;)
 @inline aerosol_fields(::AerosolActivation{<:Any, false}, grid) = (;)
 
+function aerosol_fields(aerosol::AerosolActivation{<:Any, false, <:Any, true}, grid)
+    nᵃ = CenterField(grid)              # Prescribed total aerosol number [kg⁻¹]
+    set!(nᵃ, sum_aerosol_number(aerosol))
+    return (; nᵃ)
+end
+
 @inline aerosol_fields(::AerosolActivation{<:Any, true}, grid) =
     (; ρnᵃ = CenterField(grid),         # Unactivated aerosol number density [1/m³]
      nᵃ = CenterField(grid))            # Unactivated aerosol [kg⁻¹]
@@ -403,6 +409,7 @@ end
 
 @inline grid_aerosol_number(::Nothing, μ, i, j, k, ρ) = 0 * ρ
 @inline grid_aerosol_number(::AerosolActivation{<:Any, false}, μ, i, j, k, ρ) = 0 * ρ
+@inline grid_aerosol_number(::AerosolActivation{<:Any, false, <:Any, true}, μ, i, j, k, ρ) = @inbounds μ.nᵃ[i, j, k]
 
 @inline grid_aerosol_number(::AerosolActivation{<:Any, true}, μ, i, j, k, ρ) = @inbounds μ.ρnᵃ[i, j, k] / ρ
 

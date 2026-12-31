@@ -77,6 +77,13 @@ end
     return (; mass = result.qcnuc, number = result.ncnuc)
 end
 
+# With a number field, `nᵃ` is the local total of the fixed population.
+@inline function compute_cloud_droplet_activation(aerosol::AerosolActivation{<:Any, false, <:Any, true},
+                                                  p3, qᶜˡ, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T, ρ, constants)
+    result = aerosol_activation_rate(aerosol, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T)
+    return (; mass = result.qcnuc, number = result.ncnuc)
+end
+
 # Prognostic populations are limited by the remaining nᵃ.
 @inline function compute_cloud_droplet_activation(aerosol::AerosolActivation{<:Any, true},
                                                   p3, qᶜˡ, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T, ρ, constants)

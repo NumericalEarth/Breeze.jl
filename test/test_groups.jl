@@ -83,6 +83,7 @@ const TEST_GROUPS = Dict(
         "open_boundary_momentum",
         "p3_lookup_table_reader",
         "p3_number_relaxation_conditioning",
+        "p3_prescribed_aerosol_number",
         "p3_reference_trace_regressions",
         "parcel_dynamics",
         "polynomial_bulk_coefficients",

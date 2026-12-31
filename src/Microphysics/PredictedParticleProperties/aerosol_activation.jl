@@ -101,8 +101,9 @@ function Base.show(io::IO, m::AerosolMode)
     print(io, "σg=", m.geometric_std, ")")
 end
 
-# P selects a prognostic aerosol reservoir at compile time.
-struct AerosolActivation{FT, P, M}
+# P selects a prognostic aerosol reservoir at compile time; F selects a fixed population whose local
+# number is read from the microphysical field `nᵃ`.
+struct AerosolActivation{FT, P, M, F}
     modes :: M                       # Tuple of AerosolMode{FT}
     molecular_weight_water :: FT     # Mw [kg/mol]
     universal_gas_constant :: FT     # R [J/(mol·K)]
@@ -134,6 +135,11 @@ Passing an `AerosolActivation` to P3 makes cloud droplet number prognostic. The
 `prognostic` keyword is separate: `true` carries the unactivated aerosol reservoir
 ``ρn^a``, which activation depletes, while the default `false` holds the population
 fixed at the distribution total.
+
+With `number_field = true` the fixed population varies in space. The microphysical field `nᵃ`
+holds the local total aerosol number [kg⁻¹], and the number of every mode is scaled by the
+ratio of `nᵃ` to the distribution total. The field starts at the distribution total; set it
+with `set!(model.microphysical_fields.nᵃ, ...)`. Activation reads it and does not deplete it.
 
 Everything else the activation physics needs is a keyword here rather than a
 literal in [`activated_number`](@ref): the condensate density and molecular
@@ -184,6 +190,7 @@ summary(AerosolActivation(AerosolMode()))
 """
 function AerosolActivation(mode1::AerosolMode{FT}, rest::AerosolMode{FT}...;
                            prognostic = false,
+                           number_field = false,
                            thermodynamic_constants = ThermodynamicConstants(FT),
                            molecular_weight_water = thermodynamic_constants.vapor.molar_mass,
                            universal_gas_constant = thermodynamic_constants.molar_gas_constant,
@@ -203,7 +210,9 @@ function AerosolActivation(mode1::AerosolMode{FT}, rest::AerosolMode{FT}...;
     modes = (mode1, rest...)
     liquid_water_density = thermodynamic_constants.liquid.density
     prognostic = Bool(prognostic)
-    return AerosolActivation{FT, prognostic, typeof(modes)}(
+    number_field = Bool(number_field)
+    prognostic && number_field && throw(ArgumentError("number_field = true requires prognostic = false"))
+    return AerosolActivation{FT, prognostic, typeof(modes), number_field}(
                              modes, FT(molecular_weight_water),
                              FT(universal_gas_constant), FT(activation_timescale),
                              FT(liquid_water_density),
@@ -223,10 +232,12 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Return whether the aerosol reservoir `ρnᵃ` is prognostic.
 """
 @inline has_prognostic_aerosol(::AerosolActivation{<:Any, P}) where P = P
+@inline has_aerosol_number_field(::AerosolActivation{<:Any, <:Any, <:Any, F}) where F = F
 
 function Base.summary(a::AerosolActivation)
     n = length(a.modes)
-    reservoir = has_prognostic_aerosol(a) ? "prognostic reservoir" : "fixed reservoir"
+    reservoir = has_prognostic_aerosol(a) ? "prognostic reservoir" :
+                has_aerosol_number_field(a) ? "prescribed number field" : "fixed reservoir"
     return "AerosolActivation($n mode$(n == 1 ? "" : "s"), $reservoir)"
 end
 
@@ -309,6 +320,11 @@ capped at the total aerosol number.
     return min(N_act, sum_aerosol_number(aerosol))
 end
 
+# The activated number of the local population: a number field scales every mode by `nᵃ` over the total
+@inline local_activated_number(aerosol, nᵃ, T, S) = total_activated_number(aerosol, T, S)
+@inline local_activated_number(aerosol::AerosolActivation{<:Any, false, <:Any, true}, nᵃ, T, S) =
+    max(0, nᵃ) / sum_aerosol_number(aerosol) * total_activated_number(aerosol, T, S)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
@@ -350,7 +366,7 @@ droplet of the activated radius, 1 μm by default.
     S > ℂᶠᵒʳᵐ₃ || return (; ncnuc = zero(FT), qcnuc = zero(FT))
 
     # Diagnostic equilibrium activation count from M&G2007.
-    N_activated = total_activated_number(aerosol, T, S)
+    N_activated = local_activated_number(aerosol, nᵃ, T, S)
 
     # Cap by available pool: at most n^a more aerosols can ever activate.
     nᵃ_available = max(0, nᵃ)

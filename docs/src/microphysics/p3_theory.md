@@ -2877,6 +2877,8 @@ prognostic_field_names(microphysics)
 ```
 
 [`AerosolActivation`](@ref) adds ``ρnᶜˡ``; `prognostic=true` also adds ``ρnᵃ``.
+`number_field=true` instead prescribes the total aerosol number in space through the field
+`microphysical_fields.nᵃ` [kg⁻¹], which is neither transported nor depleted.
 `vapor_excess = PrognosticVaporExcess()` adds ``ρδqᵛ⁺ˡ``.
 
 P3's aerosol distribution is specified **per unit mass of air**: `AerosolMode.number_mixing_ratio`

@@ -287,6 +287,7 @@ end
 end
 
 @inline activation_pool(aerosol::AerosolActivation{<:Any, false}, nᵃ) = sum_aerosol_number(aerosol)
+@inline activation_pool(aerosol::AerosolActivation{<:Any, false, <:Any, true}, nᵃ) = nᵃ
 @inline activation_pool(aerosol::AerosolActivation{<:Any, true}, nᵃ) = nᵃ
 
 # Aerosol activation: the droplet number relaxes toward the activated number over
@@ -301,7 +302,7 @@ end
     S > aerosol.activation_supersaturation_threshold ||
         return (; mass = zero(FT) * seed_mass, number = zero(FT), relaxation)
     ñ = max(0, ñ)
-    target = min(total_activated_number(aerosol, T, S), ñ + max(0, activation_pool(aerosol, ℳ.nᵃ)))
+    target = min(local_activated_number(aerosol, ℳ.nᵃ, T, S), ñ + max(0, activation_pool(aerosol, ℳ.nᵃ)))
     number = convert(FT, max(0, AM.implicit_relaxation_rate(ñ, target, relaxation, Δt)))
     return (; mass = number * seed_mass, number, relaxation)
 end
