@@ -275,6 +275,7 @@ fig
 # produced.
 
 using NCDatasets
+using Oceananigans.Grids: ColumnEnsembleSize
 using Pkg.Artifacts: ensure_artifact_installed, artifact_hash, artifact_path
 
 artifacts_toml = joinpath(pkgdir(Breeze), "Artifacts.toml")
@@ -298,6 +299,10 @@ member(site, month) = joinpath(library, "cfsite$(lpad(site, 2, '0'))_CNRM-CM6-1_
 # Temperature tendencies are supplied as energy forcings (`E`, a static-energy tendency), which the model
 # converts to its potential temperature. Microphysics is warm-phase saturation adjustment; the LES also had
 # drizzle, which is one reason its stratocumulus is thinner than a non-precipitating column's.
+#
+# The members are run together, as a column ensemble (see the single-column ensemble example): one
+# model holds a column for each member, with the reference state, forcing and surface fluxes of
+# that member's LES. The columns don't interact, and every kernel launch advances all of them.
 
 function interpolated(zs, vs)
     return function (z)
@@ -309,106 +314,141 @@ function interpolated(zs, vs)
     end
 end
 
-# The diagnostics of the column are averaged over the LES's own analysis window, the final two
+# The diagnostics of each column are averaged over the analysis window of its LES, the final two
 # days, by a callback that accumulates them every ten minutes.
 
 mutable struct TimeAverages{D, S}
     diagnostics :: D
     sums :: S
-    count :: Int
-    start :: Float64
+    counts :: Vector{Int}
+    starts :: Vector{Float64}
+    ends :: Vector{Float64}
 end
 
-TimeAverages(diagnostics, start) =
-    TimeAverages(diagnostics, map(f -> zeros(length(interior(f, 1, 1, :))), diagnostics), 0, start)
+TimeAverages(diagnostics, starts, ends) =
+    TimeAverages(diagnostics, map(f -> zeros(size(interior(f, :, 1, :))), diagnostics),
+                 zeros(Int, length(starts)), starts, ends)
 
 function (averages::TimeAverages)(simulation)
-    time(simulation) < averages.start && return nothing
+    averaging = averages.starts .≤ time(simulation) .≤ averages.ends
+    any(averaging) || return nothing
     for (sum, field) in zip(averages.sums, averages.diagnostics)
         compute!(field)
-        sum .+= interior(field, 1, 1, :)
+        sum[averaging, :] .+= interior(field, :, 1, :)[averaging, :]
     end
-    averages.count += 1
+    averages.counts .+= averaging
     return nothing
 end
 
-time_means(averages) = map(sum -> sum ./ averages.count, averages.sums)
+time_means(averages, column) = map(sum -> sum[column, :] ./ averages.counts[column], averages.sums)
+
+# Each column relaxes toward its own target profile and takes its own surface fluxes, through
+# discrete-form forcings and boundary conditions that read the column's row of a field or of a time
+# series. The time series are interpolated linearly in time, and held at their ends.
+
+ramp(z) = z < 3000 ? 0.0 : z > 3500 ? 1.0 : (1 - cos(π * (z - 3000) / 500)) / 2
+everywhere(z) = 1.0
+
+@inline function relaxation(ϕ, i, j, k, grid, p)
+    z = znode(i, j, k, grid, Center(), Center(), Center())
+    return @inbounds p.rate * p.mask(z) * (p.target[i, j, k] - ϕ[i, j, k])
+end
+
+relax_u(i, j, k, grid, clock, fields, p) = relaxation(fields.u, i, j, k, grid, p)
+relax_v(i, j, k, grid, clock, fields, p) = relaxation(fields.v, i, j, k, grid, p)
+relax_θ(i, j, k, grid, clock, fields, p) = relaxation(fields.θ, i, j, k, grid, p)
+relax_q(i, j, k, grid, clock, fields, p) = relaxation(fields.qᵉ, i, j, k, grid, p)
+
+@inline function prescribed_flux(i, j, grid, clock, fields, p)
+    times = p.times
+    n = clamp(searchsortedlast(times, clock.time), 1, length(times) - 1)
+    w = clamp((clock.time - times[n]) / (times[n+1] - times[n]), 0, 1)
+    return @inbounds (1 - w) * p.values[i, n] + w * p.values[i, n+1]
+end
+
+# A profile of every member at the heights `z` of the model, as an `(N, 1, Nz)` array, and a time
+# series of every member at `times`, as an `(N, Nt)` matrix
+
+member_profiles(f, datasets, z) =
+    reshape(stack([interpolated(ds["z"][:], f(ds)).(z) for ds in datasets]; dims = 1), length(datasets), 1, length(z))
+
+member_series(f, datasets, times) = stack([interpolated(ds["time"][:], f(ds)).(times) for ds in datasets]; dims = 1)
 
 using Breeze.TurbulenceClosures: shear_productionᶜᶜᶠ, buoyancy_productionᶜᶜᶠ, dissipationᶜᶜᶜ
 
-function les_driven_column(path; closure, Δt = 1minute)
-    ds = NCDataset(path)
-    z = ds["z"][:]
-    t = ds["time"][:]
+function les_driven_columns(paths; closure, Δt = 1minute)
+    datasets = NCDataset.(paths)
+    N = length(datasets)
+    ## the members share the vertical grid of the LES
+    z = datasets[1]["z"][:]
     Nz = length(z)
     Lz = z[end] + (z[2] - z[1]) / 2
-    grid = RectilinearGrid(size = Nz, z = (0, Lz), topology = (Flat, Flat, Bounded))
+    grid = RectilinearGrid(size = ColumnEnsembleSize(Nz = Nz, ensemble = (N, 1)), z = (0, Lz),
+                           topology = (Flat, Flat, Bounded))
+    zᶜ = znodes(grid, Center())
+    zᶠ = znodes(grid, Face())
 
     constants = ThermodynamicConstants()
     g = constants.gravitational_acceleration
     cᵖᵈ = constants.dry_air.heat_capacity
 
-    ## The LES reference pressure extrapolated to the surface, and the initial mixed-layer θ
-    p₀ = ds["p0"][1] + ds["rho0"][1] * g * z[1]
-    θ₀ = ds["thetali_mean_initial"][1]
+    ## Each column's reference state: its LES's reference pressure extrapolated to the surface, and
+    ## its initial mixed-layer θ
+    p₀ = [ds["p0"][1] + ds["rho0"][1] * g * z[1] for ds in datasets, j in 1:1]
+    θ₀ = [ds["thetali_mean_initial"][1] for ds in datasets, j in 1:1]
     reference_state = ReferenceState(grid; base_pressure = p₀, potential_temperature = θ₀)
     dynamics = AnelasticDynamics(reference_state)
-    ρ₀ = surface_density(reference_state)
+    ρ₀ = Array(interior(reference_state.surface_density, :, 1, 1))
     microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium())
 
-    profile(name) = interpolated(z, ds[name][:])
+    profiles(name; z = zᶜ) = member_profiles(ds -> ds[name][:], datasets, z)
 
     ## Large-scale forcing
-    wˢ = Field{Nothing, Nothing, Face}(grid)
-    set!(wˢ, profile("ls_subsidence"))
+    wˢ = set!(ZFaceField(grid), profiles("ls_subsidence", z = zᶠ))
     subsidence = SubsidenceForcing(wˢ)
 
-    dTdt = Field{Nothing, Nothing, Center}(grid)
-    set!(dTdt, interpolated(z, cᵖᵈ .* (ds["dtdt_hadv"][:] .+ ds["dtdt_fluc"][:])))
-    dqdt = Field{Nothing, Nothing, Center}(grid)
-    set!(dqdt, interpolated(z, ds["dqtdt_hadv"][:] .+ ds["dqtdt_fluc"][:]))
+    dTdt = set!(CenterField(grid), member_profiles(ds -> cᵖᵈ .* (ds["dtdt_hadv"][:] .+ ds["dtdt_fluc"][:]), datasets, zᶜ))
+    dqdt = set!(CenterField(grid), member_profiles(ds -> ds["dqtdt_hadv"][:] .+ ds["dqtdt_fluc"][:], datasets, zᶜ))
 
-    ## The LES's radiative heating, hourly, padded to the end of the run
-    t_end = ds.attrib["target_window_end"]
-    times = vcat(t, t_end)
+    ## The LES's radiative heating, hourly, on the times of the longest LES. A shorter LES keeps its
+    ## last heating rate after it ends.
+    times = Float64.(argmax(length, [ds["time"][:] for ds in datasets]))
     dTdt_rad = FieldTimeSeries{Center, Center, Center}(grid, times)
-    heating = ds["dtdt_rad_hourly"][:, :]
+    heating = [cᵖᵈ .* ds["dtdt_rad_hourly"][:, :] for ds in datasets]
     for n in eachindex(times)
-        set!(dTdt_rad[n], reshape(cᵖᵈ .* heating[:, min(n, length(t))], 1, 1, Nz))
+        rates = stack([h[:, min(n, size(h, 2))] for h in heating]; dims = 1)
+        set!(dTdt_rad[n], reshape(rates, N, 1, Nz))
     end
 
     ## Relaxation, as in the LES, toward the GCM profiles the LES was initialized from: winds on 6 h everywhere,
     ## thermodynamics on 24 h above 3 km. (The file's `*_mean_nudge` profiles are the LES's own run means, not the targets.)
-    uₙ, vₙ, θₙ, qₙ = profile("u_mean_initial"), profile("v_mean_initial"), profile("thetali_mean_initial"), profile("qt_mean_initial")
-    ramp(z) = z < 3000 ? 0.0 : z > 3500 ? 1.0 : (1 - cos(π * (z - 3000) / 500)) / 2
-    relax_u = Relaxation(rate = 1 / 6hours, target = (z, t) -> uₙ(z))
-    relax_v = Relaxation(rate = 1 / 6hours, target = (z, t) -> vₙ(z))
-    relax_θ = Relaxation(rate = 1 / 24hours, mask = ramp, target = (z, t) -> θₙ(z))
-    relax_q = Relaxation(rate = 1 / 24hours, mask = ramp, target = (z, t) -> qₙ(z))
+    relax(f, name, rate; mask = everywhere) =
+        Forcing(f, discrete_form = true, parameters = (; rate, mask, target = set!(CenterField(grid), profiles(name))))
 
-    forcing = (u = (subsidence, relax_u),
-               v = (subsidence, relax_v),
-               θ = (subsidence, relax_θ),
-               qᵉ = (subsidence, Forcing(dqdt), relax_q),
+    forcing = (u = (subsidence, relax(relax_u, "u_mean_initial", 1 / 6hours)),
+               v = (subsidence, relax(relax_v, "v_mean_initial", 1 / 6hours)),
+               θ = (subsidence, relax(relax_θ, "thetali_mean_initial", 1 / 24hours; mask = ramp)),
+               qᵉ = (subsidence, Forcing(dqdt), relax(relax_q, "qt_mean_initial", 1 / 24hours; mask = ramp)),
                E = (Forcing(dTdt), Forcing(dTdt_rad)))
 
     ## Surface fluxes prescribed from the LES time series
-    series(name) = interpolated(t, ds[name][:])
-    shf, lhf, uw, vw = series("shf_surface_mean"), series("lhf_surface_mean"), series("uw_surface_mean"), series("vw_surface_mean")
-    ℒᵛ = Breeze.Thermodynamics.liquid_latent_heat(ds["surface_temperature"][1], constants)
-    prescribed(flux) = FluxBoundaryCondition((i, j, grid, clock, fields) -> flux(clock.time), discrete_form = true)
-    boundary_conditions = (ρE = FieldBoundaryConditions(bottom = prescribed(shf)),
-                           ρqᵉ = FieldBoundaryConditions(bottom = prescribed(t -> lhf(t) / ℒᵛ)),
-                           ρu = FieldBoundaryConditions(bottom = prescribed(t -> ρ₀ * uw(t))),
-                           ρv = FieldBoundaryConditions(bottom = prescribed(t -> ρ₀ * vw(t))))
+    series(name) = member_series(ds -> ds[name][:], datasets, times)
+    ℒᵛ = [Breeze.Thermodynamics.liquid_latent_heat(ds["surface_temperature"][1], constants) for ds in datasets]
+    prescribed(values) = FluxBoundaryCondition(prescribed_flux, discrete_form = true, parameters = (; times, values))
+    boundary_conditions = (ρE = FieldBoundaryConditions(bottom = prescribed(series("shf_surface_mean"))),
+                           ρqᵉ = FieldBoundaryConditions(bottom = prescribed(series("lhf_surface_mean") ./ ℒᵛ)),
+                           ρu = FieldBoundaryConditions(bottom = prescribed(ρ₀ .* series("uw_surface_mean"))),
+                           ρv = FieldBoundaryConditions(bottom = prescribed(ρ₀ .* series("vw_surface_mean"))))
 
     model = AtmosphereModel(grid; dynamics, microphysics, closure, forcing, boundary_conditions, advection = nothing)
 
-    set!(model; θ = profile("thetali_mean_initial"), qᵗ = profile("qt_mean_initial"),
-                u = profile("u_mean_initial"), v = profile("v_mean_initial"), ρe = 1e-3)
+    set!(model; θ = profiles("thetali_mean_initial"), qᵗ = profiles("qt_mean_initial"),
+                u = profiles("u_mean_initial"), v = profiles("v_mean_initial"), ρe = 1e-3)
     set!(model.tracers.ρe, reference_state.density * model.tracers.ρe)
 
-    simulation = Simulation(model; Δt, stop_time = t_end, verbose = false)
+    window_starts = [ds.attrib["target_window_start"] for ds in datasets]
+    window_ends = [ds.attrib["target_window_end"] for ds in datasets]
+    simulation = Simulation(model; Δt, stop_time = maximum(window_ends), verbose = false)
 
     ## Diagnostics: the state, the closure's fluxes, and the terms of its TKE budget
     Kᵘ, Kᶜ, N² = model.closure_fields.Kᵘ, model.closure_fields.Kᶜ, model.closure_fields.N²
@@ -426,10 +466,10 @@ function les_driven_column(path; closure, Δt = 1minute)
                    B = Field(KernelFunctionOperation{Center, Center, Face}(buoyancy_productionᶜᶜᶠ, grid, Kᶜ, N²)),
                    ε = Field(KernelFunctionOperation{Center, Center, Center}(dissipationᶜᶜᶜ, grid, closure, e, model.velocities, model.closure_fields)))
 
-    averages = TimeAverages(diagnostics, ds.attrib["target_window_start"])
+    averages = TimeAverages(diagnostics, window_starts, window_ends)
     add_callback!(simulation, averages, IterationInterval(10))
 
-    close(ds)
+    close.(datasets)
     return simulation, averages
 end
 
@@ -488,6 +528,26 @@ configuration_linestyles = (NN09 = :solid, Rational = :solid, NN09_moist = :dash
 configuration_labels = (NN09 = "Nakanishi–Niino, dry N²", Rational = "Rational, dry N²",
                         NN09_moist = "Nakanishi–Niino, moist N²", Rational_moist = "Rational, moist N²")
 
+# ## Running the library
+#
+# Every member of the `amip` climate — 21 sites and four months, 83 columns — runs with each of the
+# four configurations. Site 16 is not in the library and site 15 has no January member. The
+# members are six days long, except site 17 in July, whose LES is shorter: its column keeps the
+# last forcing of its LES after its analysis window ends, which doesn't change its averages.
+
+sites = [2:15; 17:23]
+months = ["01", "04", "07", "10"]
+
+members = [(; i, j, path = member(site, month))
+           for (j, month) in enumerate(months) for (i, site) in enumerate(sites) if isfile(member(site, month))]
+paths = [m.path for m in members]
+
+runs = map(configurations) do closure
+    simulation, averages = les_driven_columns(paths; closure)
+    run!(simulation)
+    (; simulation, averages)
+end
+
 # ## Two members in detail
 #
 # Site 17 in July is the stratocumulus deck off California: cloud fraction 0.96, a 460–1190 m cloud,
@@ -498,11 +558,8 @@ configuration_labels = (NN09 = "Nakanishi–Niino, dry N²", Rational = "Rationa
 details = (stratocumulus = member(17, "07"), cumulus = member(22, "07"))
 
 detail_columns = map(details) do path
-    map(configurations) do closure
-        simulation, averages = les_driven_column(path; closure)
-        run!(simulation)
-        (; simulation, means = time_means(averages))
-    end
+    column = findfirst(==(path), paths)
+    map(run -> (; run.simulation, means = time_means(run.averages, column)), runs)
 end
 
 detail_les = map(les_means, details)
@@ -590,30 +647,21 @@ fig
 
 # ## The ensemble
 #
-# Every member of the `amip` climate — 21 sites and four months, 83 columns — is run with the four
-# configurations, and each is scored by the root-mean-square error of its time-mean ``θˡ`` and
+# Each column of the ensemble is scored by the root-mean-square error of its time-mean ``θˡ`` and
 # ``qᵗ`` below 3 km against its LES. The sites are laid out as in Shen et al. (2022): 2–4 lie off
 # Peru, 11–15 in the deep tropics near the ITCZ, 17–18 under the California stratocumulus, and
-# 19–23 across the northeast Pacific trades. Site 16 is not in the library and site 15 has no
-# January member.
-
-sites = [2:15; 17:23]
-months = ["01", "04", "07", "10"]
+# 19–23 across the northeast Pacific trades.
 
 errors = Dict(name => (θˡ = fill(NaN, length(sites), length(months)),
                        qᵗ = fill(NaN, length(sites), length(months))) for name in keys(configurations))
 
-for (i, site) in enumerate(sites), (j, month) in enumerate(months)
-    path = member(site, month)
-    isfile(path) || continue
-    les = les_means(path)
-    for (name, closure) in pairs(configurations)
-        simulation, averages = les_driven_column(path; closure)
-        run!(simulation)
-        means = time_means(averages)
-        z = znodes(simulation.model.grid, Center())
-        errors[name].θˡ[i, j] = rmse(means.θˡ, les.θˡ, z)
-        errors[name].qᵗ[i, j] = 1e3 * rmse(means.qᵗ, les.qᵗ, z)
+for (column, m) in enumerate(members)
+    les = les_means(m.path)
+    for (name, run) in pairs(runs)
+        means = time_means(run.averages, column)
+        z = znodes(run.simulation.model.grid, Center())
+        errors[name].θˡ[m.i, m.j] = rmse(means.θˡ, les.θˡ, z)
+        errors[name].qᵗ[m.i, m.j] = 1e3 * rmse(means.qᵗ, les.qᵗ, z)
     end
 end
 
