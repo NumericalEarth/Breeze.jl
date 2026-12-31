@@ -248,8 +248,13 @@ function applied_flux_state(model)
             microphysics = model.microphysics,
             microphysical_fields = model.microphysical_fields,
             constants = model.thermodynamic_constants,
-            phase_equilibrium = condensate_phase_equilibrium(model.microphysics))
+            phase_equilibrium = condensate_phase_equilibrium(model.microphysics),
+            stored_water = nothing)
 end
+
+# The state during an evaluation of the closure fields, which does not change it: with the θʷ and qʷ that the evaluation stored
+# at its start, if the distribution stores them
+evaluated_state(model, cl) = merge(applied_flux_state(model), (; cl.stored_water))
 
 function applied_flux_bottom_bcs(model)
     ρθ = distribution_potential_temperature_density(model)
@@ -783,13 +788,14 @@ end
 # moments outside the distribution reads them.
 @kernel function _store_cell_saturation_thermodynamics!(cl, grid, s)
     i, j, k = @index(Global, NTuple)
-    θʷ, _, thermodynamics = distributed_water(s, grid)
+    θʷ, qʷ, thermodynamics = distributed_water(s, grid)
     θ = @inbounds θʷ[i, j, k]
     c_q, c_θ = saturated_condensate_coefficients(thermodynamics, i, j, k, grid, s, θ)
     @inbounds begin
         cl.cell_c_q[i, j, k] = c_q
         cl.cell_c_θ[i, j, k] = c_θ
     end
+    store_water!(cl.stored_water, i, j, k, θ, qʷ)
     store_phase_relaxation!(Val(reads_phase_relaxation_rates(s.microphysics)), cl, i, j, k, grid, s, thermodynamics, θ)
 end
 
@@ -1027,7 +1033,7 @@ function compute_latent_correction!(fields::SubgridCloudFields{<:AppliedFluxEner
                                     parameters)
     grid = model.grid
     launch!(grid.architecture, grid, parameters, _compute_latent_correction!, grid, closure, closure_fields,
-            model.velocities, applied_flux_state(model), tracers[TKE_NAME])
+            model.velocities, evaluated_state(model, fields.cloud), tracers[TKE_NAME])
     return nothing
 end
 

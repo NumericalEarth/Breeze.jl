@@ -156,6 +156,13 @@ validate_variance_stability_functions(stability_functions, ::Nothing) = nothing
 scalar_variance_transport_fields(grid, ::Nothing) = NamedTuple()
 @inline transport_scalar_variances!(::Nothing, m, cl, i, j, grid, d, closure, closure_fields, g, θ, e) = nothing
 
+# θʷ and qʷ of the cells, `(CenterField(grid), CenterField(grid))` for a distribution whose evaluation reads them in enough
+# passes to pay for two fields. The others form them where they read them
+stored_water_fields(grid, distribution) = nothing
+
+@inline store_water!(::Nothing, i, j, k, θ, qʷ) = nothing
+@inline store_water!((θʷ, qᵗ), i, j, k, θ, qʷ) = @inbounds (θʷ[i, j, k] = θ; qᵗ[i, j, k] = qʷ[i, j, k]; nothing)
+
 # A third moment with fields, an evaluation and a transport of TKE of its own
 third_moment_fields(grid, third_moment) = NamedTuple()
 diagnose_third_moment!(fields, distribution, closure_fields, closure, model, tracers, parameters) = nothing
@@ -203,6 +210,7 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
              vapor_excess_statistics_fields(grid, Val(read_statistics))...,
              applied_flux_conversion_fields(grid, energetics, microphysics)...,
              stage_combination = stage_energy_budget[] ? CenterField(grid) : moments.τ,
+             stored_water = stored_water_fields(grid, distribution),
              phase_relaxation_fields(grid, microphysics)...,
              latent_correction_fields(grid, stratification, microphysics)...,
              third_moment_fields(grid, distribution.third_moment)...,
@@ -401,10 +409,14 @@ end
     DistributedWaterPotentialTemperature(s.ρθ, s.ρᵈ, s.ρ, s.ρqᵛᵉ, condensate, s.p, grid, s.microphysics, s.microphysical_fields, s.constants,
                                          s.exner_exponent, s.standard_pressure)
 
+# θʷ and qʷ of the state `s`: those stored for an evaluation of the closure fields (`evaluated_state`), or else formed where they are read
+@inline distributed_water_values(stored, s, grid, condensate) = stored
+@inline distributed_water_values(::Nothing, s, grid, condensate) =
+    (distributed_water_potential_temperature(s, grid, condensate), SpecificTotalWater(s.ρqᵛᵉ, condensate, s.ρ))
+
 @inline function distributed_water(s, grid)
     condensate = distributed_condensate(s.microphysics, s.microphysical_fields)
-    θ = distributed_water_potential_temperature(s, grid, condensate)
-    qᵗ = SpecificTotalWater(s.ρqᵛᵉ, condensate, s.ρ)
+    θ, qᵗ = distributed_water_values(s.stored_water, s, grid, condensate)
     thermodynamics = (constants = s.constants, standard_pressure = s.standard_pressure, exner_exponent = s.exner_exponent,
                       phase_equilibrium = s.phase_equilibrium, held_condensate = held_condensate_field(s, grid, condensate))
     return (; θ, qᵗ, thermodynamics)
@@ -603,7 +615,7 @@ function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_field
                                        parameters, moments = true, statistics = true)
     grid = model.grid
     e = SpecificValue(model.tracers[TKE_NAME], nothing) # within `update_state!` the tracer holds its specific value
-    s = applied_flux_state(model)
+    s = evaluated_state(model, fields.cloud)
     reads_statistics = Val(AtmosphereModels.reads_supersaturation_statistics(model.microphysics))
     if size(grid, 3) > 1 # a single level has no interior face: its moments stay zero
         moments && compute_subgrid_moments!(closure_fields, closure, model, e, s, reads_statistics, parameters)
@@ -628,7 +640,7 @@ function compute_outside_condensate_moments!(fields::SubgridCloudFields{<:Applie
     AtmosphereModels.reads_supersaturation_statistics(model.microphysics) || return nothing
     grid = model.grid
     launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_outside_condensate_moments!, fields.cloud,
-            fields.moments, grid, closure_fields.Kᶜ, applied_flux_state(model))
+            fields.moments, grid, closure_fields.Kᶜ, evaluated_state(model, fields.cloud))
     return nothing
 end
 

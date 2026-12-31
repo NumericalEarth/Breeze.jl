@@ -165,10 +165,34 @@ Breeze.TurbulenceClosures.convert_eltype(::Type{FT}, time_scale::EddyTurnoverTim
 Breeze.TurbulenceClosures.moment_time_scaleᶜᶜᶠ(i, j, k, grid, ::EddyTurnoverTimeScale, closure, velocities, closure_fields, e, ℓ, u) = ℓ / u
 Breeze.TurbulenceClosures.third_moment_time_scale(::EddyTurnoverTimeScale, τ, ℓ, u, N²) = τ
 
+# A distribution that stores the water it distributes
+Breeze.TurbulenceClosures.stored_water_fields(grid, ::DoubleGaussian{EddyTurnoverTimeScale}) = (CenterField(grid), CenterField(grid))
+
+@testset "The stored θʷ and qʷ of an evaluation of the closure fields follow the state" begin
+    subgrid_distribution = DoubleGaussian(; time_scale = EddyTurnoverTimeScale())
+    model = moist_tke_column(path = :shoc, surface_fluxes = true, closure_keywords = (; subgrid_distribution))
+    cl = model.closure_fields.subgrid_cloud.cloud
+    distributed_water(s) = Breeze.TurbulenceClosures.distributed_water(s, model.grid)
+    formed_water() = map(f -> [f[1, 1, k] for k in 1:size(model.grid, 3)],
+                         Tuple(distributed_water(Breeze.TurbulenceClosures.applied_flux_state(model)))[1:2])
+    first_state = formed_water()
+    @test map(budget_column, cl.stored_water) == first_state
+    time_step!(model, 10)
+    @test map(budget_column, cl.stored_water) == formed_water()
+    set!(model; θ = z -> 299 + 0.004z, qᵗ = z -> 0.012 * exp(-z / 2000))
+    @test all(.!(formed_water() .≈ first_state))
+    @test map(budget_column, cl.stored_water) == formed_water()
+
+    # An evaluation reads the stored values. The distribution of SHOC stores none
+    water = distributed_water(Breeze.TurbulenceClosures.evaluated_state(model, cl))
+    @test (water.θ, water.qᵗ) === cl.stored_water
+    @test moist_tke_column(path = :shoc).closure_fields.subgrid_cloud.cloud.stored_water === nothing
+end
+
 @testset "The shear production of the stored shear follows the velocities" begin
     # The default stability functions store the squared shear, those of SHOC do not
     stability_functions = TKEBasedTurbulenceClosure().stability_functions
-    subgrid_distribution = Breeze.TurbulenceClosures.DoubleGaussian(; time_scale = EddyTurnoverTimeScale())
+    subgrid_distribution = DoubleGaussian(; time_scale = EddyTurnoverTimeScale())
     model = moist_tke_column(path = :shoc, closure_keywords = (; stability_functions, subgrid_distribution))
     (; S², Kᵘ, subgrid_cloud) = model.closure_fields
     @test Breeze.TurbulenceClosures.resolved_shear(S², model.closure.shear, model.velocities) === S²
