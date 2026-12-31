@@ -7,25 +7,15 @@ using Breeze.AtmosphereModels: FaceFluxScalarTendencies, SplitScalarTendencies, 
                                transport_velocities
 using Breeze.CompressibleEquations: CompressibleDynamics, SplitExplicitTimeDiscretization
 using Breeze.TimeSteppers: MassConsistentScalarTendencies
-using KernelAbstractions: @index, @kernel
 using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, materialize_advection,
                               update_bounds_preserving_limiter!
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Operators: Vᶜᶜᶜ
-using Oceananigans.Utils: launch!
 using Random
 using Test
 
-@kernel function _divergence_from_both_faces!(G, grid, advection, ρ, U, c)
-    i, j, k = @index(Global, NTuple)
-    @inbounds G[i, j, k] = div_ρUc(i, j, k, grid, advection, ρ, U, c)
-end
-
-@kernel function _divergence_from_fluxes!(G, grid, fluxes)
-    i, j, k = @index(Global, NTuple)
-    @inbounds G[i, j, k] = div_ρUc(i, j, k, grid, fluxes)
-end
+divergence!(G, args...) = set!(G, KernelFunctionOperation{Center, Center, Center}(div_ρUc, G.grid, args...))
 
 function random_field!(field, offset, amplitude=1)
     set!(field, (args...) -> offset + amplitude * (rand() - 1/2))
@@ -50,9 +40,9 @@ agree(a, b, FT) = maximum(abs, a .- b) ≤ 200 * eps(FT) * max(maximum(abs, b), 
     @testset "$(summary(scheme))" for scheme in (Centered(order=2), UpwindBiased(order=5), WENO(order=5), WENO(order=9))
         c = random_field!(CenterField(grid), 0)
         advection = materialize_advection(scheme, grid)
-        launch!(default_arch, grid, :xyz, _divergence_from_both_faces!, from_both_faces, grid, advection, ρ, U, c)
+        divergence!(from_both_faces, advection, ρ, U, c)
         compute_tracer_mass_fluxes!(fluxes, grid, advection, ρ, U, c)
-        launch!(default_arch, grid, :xyz, _divergence_from_fluxes!, from_fluxes, grid, fluxes)
+        divergence!(from_fluxes, fluxes)
         @test Array(interior(from_fluxes)) ≈ Array(interior(from_both_faces)) rtol = 100 * eps(FT)
     end
 
@@ -65,9 +55,9 @@ agree(a, b, FT) = maximum(abs, a .- b) ≤ 200 * eps(FT) * max(maximum(abs, b), 
         update_bounds_preserving_limiter!(advection, grid, c, nothing, nothing)
         θ = advection.bounds.reconstruction_limiter
         label == "at the bounds" && @test minimum(interior(θ)) < 1/2
-        launch!(default_arch, grid, :xyz, _divergence_from_both_faces!, from_both_faces, grid, advection, ρ, U, c)
+        divergence!(from_both_faces, advection, ρ, U, c)
         compute_tracer_mass_fluxes!(fluxes, grid, advection, ρ, U, c)
-        launch!(default_arch, grid, :xyz, _divergence_from_fluxes!, from_fluxes, grid, fluxes)
+        divergence!(from_fluxes, fluxes)
         @test agree(Array(interior(from_fluxes)), Array(interior(from_both_faces)), FT)
     end
 end
