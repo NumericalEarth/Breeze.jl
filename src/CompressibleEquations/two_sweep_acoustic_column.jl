@@ -38,18 +38,23 @@ using Oceananigans.Solvers: masked_multiply
 # once: the two pressures p′ = Cᴸ (ρθ)′, the two densities, and the horizontal averages of the
 # stored face gradients (`nothing` off terrain grids).
 @inline function column_center_state(i, j, k, grid, dynamics, ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, P★, Pˢ⁻)
-    return (p′★ = δpᴸ(i, j, k, grid, ρθ′★, Cᴸ),
-            p′ˢ⁻ = δpᴸ(i, j, k, grid, ρθ′, Cᴸ),
-            ρ′★ = @inbounds(ρ′★[i, j, k]),
-            ρ′ˢ⁻ = @inbounds(ρ′[i, j, k]),
-            ∇p′★ = centered_horizontal_gradients(i, j, k, grid, dynamics, P★),
-            ∇p′ˢ⁻ = centered_horizontal_gradients(i, j, k, grid, dynamics, Pˢ⁻))
+    p′★ = δpᴸ(i, j, k, grid, ρθ′★, Cᴸ)
+    p′ˢ⁻ = δpᴸ(i, j, k, grid, ρθ′, Cᴸ)
+    ρ★ = @inbounds ρ′★[i, j, k]
+    ρˢ⁻ = @inbounds ρ′[i, j, k]
+    ∇p′★ = centered_horizontal_gradients(i, j, k, grid, dynamics, P★)
+    ∇p′ˢ⁻ = centered_horizontal_gradients(i, j, k, grid, dynamics, Pˢ⁻)
+    return (; p′★, p′ˢ⁻, ρ′★ = ρ★, ρ′ˢ⁻ = ρˢ⁻, ∇p′★, ∇p′ˢ⁻)
 end
 
 @inline centered_horizontal_gradients(i, j, k, grid, dynamics, ::Nothing) = nothing
 @inline centered_horizontal_gradients(i, j, k, grid, dynamics, ::NoTerrainProjection) = nothing
-@inline centered_horizontal_gradients(i, j, k, grid, dynamics, P) =
-    (x = ℑxTᶜᵃᵃ(i, j, k, grid, P.x), y = ℑyTᵃᶜᵃ(i, j, k, grid, P.y))
+
+@inline function centered_horizontal_gradients(i, j, k, grid, dynamics, P)
+    ∂x_p′ = ℑxTᶜᵃᵃ(i, j, k, grid, P.x)
+    ∂y_p′ = ℑyTᵃᶜᵃ(i, j, k, grid, P.y)
+    return (x = ∂x_p′, y = ∂y_p′)
+end
 
 # `stored_horizontal_linearized_pressure_gradient_correction` at face k, from the averages at the
 # centers below (⁻) and above (⁺): `ℑzTᵃᵃᶠ` on the interior faces 2…Nz the sweep visits.
@@ -230,17 +235,17 @@ function configured_launch!(arch, kernel!, workgroup, ndrange, maximum_registers
 end
 
 #####
-##### Launch configuration of the horizontal step and of the gradient stores (`HorizontalStepLaunch`)
+##### Launch configuration of the horizontal momentum update and of the gradient stores (`LaunchConfiguration`)
 #####
-##### The default, `nothing`, is Oceananigans' `launch!`. A `HorizontalStepLaunch` launches the same
+##### The default, `nothing`, is Oceananigans' `launch!`. A `LaunchConfiguration` launches the same
 ##### kernels over the same indices (all ranges start at 1, so no offset is needed) with other blocks,
 ##### and caps the registers of the step: the results are identical.
 #####
 
-launch_horizontal_step!(::Nothing, grid, kernel!, args...) =
+launch_horizontal_momentum_update!(::Nothing, grid, kernel!, args...) =
     launch!(architecture(grid), grid, :xyz, kernel!, args...)
 
-function launch_horizontal_step!(config::HorizontalStepLaunch, grid, kernel!, args...)
+function launch_horizontal_momentum_update!(config::LaunchConfiguration, grid, kernel!, args...)
     ndrange = size(grid)
     configured_launch!(architecture(grid), kernel!, min.(config.workgroup, ndrange), ndrange,
                        config.maximum_registers, args...)
@@ -250,9 +255,9 @@ end
 launch_gradient_store!(::Nothing, grid, ranges, kernel!, args...) =
     launch!(architecture(grid), grid, KernelParameters(ranges...), kernel!, args...)
 
-function launch_gradient_store!(config::HorizontalStepLaunch, grid, ranges, kernel!, args...)
+function launch_gradient_store!(config::LaunchConfiguration, grid, ranges, kernel!, args...)
     all(r -> first(r) == 1, ranges) ||
-        throw(ArgumentError("`HorizontalStepLaunch` launches index ranges that start at 1 (got $(ranges))"))
+        throw(ArgumentError("`LaunchConfiguration` launches index ranges that start at 1 (got $(ranges))"))
     ndrange = map(length, ranges)
     configured_launch!(architecture(grid), kernel!, min.(config.workgroup, ndrange), ndrange, nothing, args...)
     return nothing

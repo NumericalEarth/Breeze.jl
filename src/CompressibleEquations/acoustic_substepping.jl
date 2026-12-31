@@ -111,8 +111,8 @@ Fields:
   `nothing` on other grids.
 - `column_solve`: the `AcousticColumnSolve` of the substeps' vertically implicit part
   (`SeparateColumnLaunches` or `TwoSweepColumn`).
-- `horizontal_launch`: the launch configuration of the explicit horizontal step and of the stores of the
-  perturbation pressure gradients: `nothing` (Oceananigans' `launch!`) or a `HorizontalStepLaunch`.
+- `launch_configuration`: the launch configuration of the explicit update of the horizontal momentum and of the stores of the
+  perturbation pressure gradients: `nothing` (Oceananigans' `launch!`) or a `LaunchConfiguration`.
 """
 struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, PPG, CS, HL}
     substeps :: N
@@ -164,7 +164,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     stage_pressure_gradient :: PG                 # stage-entry ∂p/∂x, ∂p/∂y, computed once per stage on terrain grids; `nothing` on other grids
     perturbation_pressure_gradient :: PPG         # qᵈ ∂x p′, qᵈ ∂y p′ of (ρθ)′★ and of the old (ρθ)′, stored once per substep on terrain grids; `nothing` on other grids
     column_solve :: CS                            # how a substep launches the (ρw)′ rhs, solve and recovery (`AcousticColumnSolve`)
-    horizontal_launch :: HL                       # launch of the horizontal step and gradient stores: `nothing` or a `HorizontalStepLaunch`
+    launch_configuration :: HL                    # launch of the horizontal momentum update and the gradient stores: `nothing` or a `LaunchConfiguration`
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -205,7 +205,7 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.stage_pressure_gradient),
                        adapt(to, a.perturbation_pressure_gradient),
                        a.column_solve,
-                       a.horizontal_launch)
+                       a.launch_configuration)
 
 @regional AcousticSubstepper
 
@@ -339,12 +339,18 @@ const AGZB = AbstractGrid{FT, <:Any, <:Any, Bounded} where FT
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Construct an `AcousticSubstepper` with auxiliary BCs for perturbations and transport velocities.
+Construct an `AcousticSubstepper`. Users do not call this: they build a
+[`SplitExplicitTimeDiscretization`](@ref), whose options hold no arrays, and `AtmosphereModel` materializes
+it here, through its time stepper, once the grid and `dynamics` are known.
+
+The substepper has auxiliary BCs for perturbations and transport velocities.
 Bounded normal faces default to `nothing`; the loop explicitly zeros lateral momentum perturbations.
 Prescribed flow stays in the stage-entry state, with prognostic BCs reapplied after stage recovery.
 Inheriting momentum BCs would impose full-state targets on perturbations (issue \\#716) and velocities.
 The boundary conditions of `prognostic_momentum` determine whether to allocate open-wall storage.
-`dynamics` determines whether a [`FusedHorizontalStep`](@ref) applies and allocates its storage.
+`dynamics` determines whether a [`FusedHorizontalMomentumUpdate`](@ref) applies, and its storage is then
+allocated here. Without `dynamics` it stays without storage, and the momentum update takes one
+thread per grid point.
 """
 function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretization;
                             prognostic_momentum = nothing, substep_floattype = eltype(grid),
@@ -449,7 +455,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               stage_pressure_gradient,
                               perturbation_pressure_gradient,
                               split_explicit.column_solve,
-                              materialize_horizontal_launch(split_explicit.horizontal_launch, grid, dynamics))
+                              materialize_launch_configuration(split_explicit.launch_configuration, grid, dynamics))
 end
 
 # The stage-entry horizontal pressure gradient is frozen over a stage. On terrain grids, where it is
@@ -471,7 +477,7 @@ stage_pressure_gradient_storage(grid) = nothing
 # the stored values: the same expressions on the same operands, stored in the grid's float type.
 perturbation_pressure_gradient_storage(grid) = nothing
 perturbation_pressure_gradient_storage(grid, ::TerrainRelativeFlux) = perturbation_pressure_gradient_storage(grid)
-perturbation_pressure_gradient_storage(grid, ::CartesianVerticalMomentum) = nothing # no force is projected
+perturbation_pressure_gradient_storage(grid, ::CartesianVerticalMomentum) = nothing # no horizontal force enters ρw
 
 #####
 ##### Ordering of the terrain coupling (`AcousticSubstepOrdering`)
@@ -517,41 +523,43 @@ struct NoTerrainProjection end
 # What the terrain flux of the updated horizontal momentum adds to the horizontal divergences of
 # the predictors, − ∂z B(ρu′, ρv′) and − ∂z (θᴸ B(ρu′, ρv′)): with them the divergences are taken
 # at constant height. `nothing` where the loop's vertical momentum carries the terrain flux itself.
-@inline terrain_flux_divergences(::TerrainRelativeFlux, i, j, k, grid, dynamics, θᴸ, ρu′, ρv′) = nothing, nothing
+@inline terrain_flux_divergences(i, j, k, grid, ::TerrainRelativeFlux, dynamics, θᴸ, ρu′, ρv′) = nothing, nothing
 
-@inline function terrain_flux_divergences(::CartesianVerticalMomentum, i, j, k, grid, dynamics, θᴸ, ρu′, ρv′)
+@inline function terrain_flux_divergences(i, j, k, grid, ::CartesianVerticalMomentum, dynamics, θᴸ, ρu′, ρv′)
     # The terrain flux of each face once, for both divergences
     M⁻ = terrain_momentum_flux(i, j, k, grid, dynamics, ρu′, ρv′)
     M⁺ = terrain_momentum_flux(i, j, k + 1, grid, dynamics, ρu′, ρv′)
     θ⁻ = ℑbzᵃᵃᶠ(i, j, k, grid, θᴸ)
     θ⁺ = ℑbzᵃᵃᶠ(i, j, k + 1, grid, θᴸ)
     Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
-    return - (M⁺ - M⁻) * Δz⁻¹, - (θ⁺ * M⁺ - θ⁻ * M⁻) * Δz⁻¹
+    ∂z_M = - (M⁺ - M⁻) * Δz⁻¹
+    ∂z_θM = - (θ⁺ * M⁺ - θ⁻ * M⁻) * Δz⁻¹
+    return ∂z_M, ∂z_θM
 end
 
 @inline constant_height_divergence(∇ʰ, ::Nothing) = ∇ʰ
 @inline constant_height_divergence(∇ʰ, ∂z_terrain) = ∇ʰ + ∂z_terrain
 
 # The loop's vertical momentum of a state, and the perturbation a stage starts from.
-@inline loop_vertical_momentum(::TerrainRelativeFlux, i, j, k, grid, dynamics, ρu, ρv, ρw) =
+@inline loop_vertical_momentum(i, j, k, grid, ::TerrainRelativeFlux, dynamics, ρu, ρv, ρw) =
     transport_ρw(i, j, k, grid, dynamics, ρu, ρv, ρw)
-@inline loop_vertical_momentum(::CartesianVerticalMomentum, i, j, k, grid, dynamics, ρu, ρv, ρw) =
+@inline loop_vertical_momentum(i, j, k, grid, ::CartesianVerticalMomentum, dynamics, ρu, ρv, ρw) =
     @inbounds ifelse(k == 1, zero(grid), ρw[i, j, k])
 
 @inline loop_vertical_momentum_rewind(i, j, k, grid, dynamics, ρu⁰, ρv⁰, ρw⁰, ρuᴸ, ρvᴸ, ρwᴸ) =
-    loop_vertical_momentum(substep_ordering(dynamics), i, j, k, grid, dynamics, ρu⁰, ρv⁰, ρw⁰) -
-    loop_vertical_momentum(substep_ordering(dynamics), i, j, k, grid, dynamics, ρuᴸ, ρvᴸ, ρwᴸ)
+    loop_vertical_momentum(i, j, k, grid, substep_ordering(dynamics), dynamics, ρu⁰, ρv⁰, ρw⁰) -
+    loop_vertical_momentum(i, j, k, grid, substep_ordering(dynamics), dynamics, ρuᴸ, ρvᴸ, ρwᴸ)
 
 # The Cartesian vertical momentum a stage recovers from the loop's perturbations
 @inline loop_recovered_vertical_momentum(i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′) =
-    loop_recovered_vertical_momentum(substep_ordering(dynamics), i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+    loop_recovered_vertical_momentum(i, j, k, grid, substep_ordering(dynamics), dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
 
-@inline loop_recovered_vertical_momentum(::TerrainRelativeFlux, i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′) =
+@inline loop_recovered_vertical_momentum(i, j, k, grid, ::TerrainRelativeFlux, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′) =
     acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
 
 # The bottom face holds no perturbation of its own ((ρw)′ = 0 there): its momentum is the terrain
 # flux of the horizontal perturbations, as with `TerrainRelativeFlux`.
-@inline function loop_recovered_vertical_momentum(::CartesianVerticalMomentum, i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+@inline function loop_recovered_vertical_momentum(i, j, k, grid, ::CartesianVerticalMomentum, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
     k == 1 && return acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
     return @inbounds ρwᴸ_ccf + ρw′[i, j, k]
 end
@@ -585,7 +593,7 @@ end
 store_perturbation_pressure_gradients!(::Nothing, substepper, model, launch = nothing) = nothing
 
 # What `_build_vertical_rhs!` forms the terrain projection of the horizontal perturbation pressure
-# force from, made ready for this substep's predictor: the stored face gradients, or the projected
+# force from, made ready for this substep's predictor: the stored face gradients, or the
 # force caches of `AdjointPressureFlux` (adjoint_pressure_flux.jl). Both hold `.predictor` and `.old`.
 prepare_terrain_force_projection!(dynamics, substepper, model) =
     prepare_terrain_force_projection!(substep_ordering(dynamics), dynamics, substepper, model)
@@ -594,7 +602,7 @@ prepare_terrain_force_projection!(::CartesianVerticalMomentum, dynamics, substep
 
 function prepare_terrain_force_projection!(::TerrainRelativeFlux, dynamics, substepper, model)
     P = substepper.perturbation_pressure_gradient
-    store_perturbation_pressure_gradients!(P, substepper, model, substepper.horizontal_launch)
+    store_perturbation_pressure_gradients!(P, substepper, model, substepper.launch_configuration)
     return P
 end
 
@@ -677,8 +685,8 @@ function refresh_linearization_basic_state!(substepper::AcousticSubstepper, mode
                         substepper.linearization_pressure_coefficient,
                         substepper.fixed_composition_sensitivity))
 
-    # What `FusedHorizontalStep` folded from the old linearization is stale
-    expire_linearization_folds!(substepper.horizontal_launch)
+    # What `FusedHorizontalMomentumUpdate` folded from the old linearization is stale
+    expire_linearization_folds!(substepper.launch_configuration)
 
     return nothing
 end
@@ -1873,9 +1881,9 @@ end
 
 cache_substep_forces!(grid, dynamics, substepper, stage) = nothing
 
-# Step A in the form of a `FusedHorizontalStep` (fused_horizontal_step.jl) where it applies:
+# The momentum update (Step A) in the form of a `FusedHorizontalMomentumUpdate` (fused_horizontal_momentum_update.jl) where it applies:
 # returns whether the step was taken.
-fused_horizontal_step!(launch, damping, substepper, model, Δτ, Δτᵐ) = false
+fused_horizontal_momentum_update!(launch, damping, substepper, model, Δτ, Δτᵐ) = false
 
 @kernel function _explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
@@ -1916,16 +1924,16 @@ end
 function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
-    fused_horizontal_step!(substepper.horizontal_launch, nothing, substepper, model, Δτ, Δτᵐ) && return nothing
+    fused_horizontal_momentum_update!(substepper.launch_configuration, nothing, substepper, model, Δτ, Δτᵐ) && return nothing
     cache_substep_forces!(grid, model.dynamics, substepper, Val(:old))
-    launch_horizontal_step!(substepper.horizontal_launch, grid, _explicit_horizontal_step!,
-            substepper.momentum_perturbation.u,
-            substepper.momentum_perturbation.v,
-            grid, model.dynamics, Δτᵐ,
-            substepper.density_potential_temperature_perturbation,
-            substepper.linearization_pressure_coefficient,
-            Gⁿ.ρu, Gⁿ.ρv,
-            substepper.stage_pressure_gradient)
+    launch_horizontal_momentum_update!(substepper.launch_configuration, grid, _explicit_horizontal_step!,
+                                       substepper.momentum_perturbation.u,
+                                       substepper.momentum_perturbation.v,
+                                       grid, model.dynamics, Δτᵐ,
+                                       substepper.density_potential_temperature_perturbation,
+                                       substepper.linearization_pressure_coefficient,
+                                       Gⁿ.ρu, Gⁿ.ρv,
+                                       substepper.stage_pressure_gradient)
     return nothing
 end
 
@@ -1933,19 +1941,19 @@ function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
     x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid, model.dynamics)
-    fused_horizontal_step!(substepper.horizontal_launch, damping, substepper, model, Δτ, Δτᵐ) && return nothing
+    fused_horizontal_momentum_update!(substepper.launch_configuration, damping, substepper, model, Δτ, Δτᵐ) && return nothing
     cache_substep_forces!(grid, model.dynamics, substepper, Val(:old))
-    launch_horizontal_step!(substepper.horizontal_launch, grid, _damped_explicit_horizontal_step!,
-            substepper.momentum_perturbation.u,
-            substepper.momentum_perturbation.v,
-            grid, model.dynamics, Δτ, Δτᵐ,
-            substepper.density_potential_temperature_perturbation,
-            substepper.linearization_pressure_coefficient,
-            Gⁿ.ρu, Gⁿ.ρv,
-            substepper.previous_density_potential_temperature_perturbation,
-            substepper.linearization_potential_temperature,
-            x_damping_scale, y_damping_scale,
-            substepper.stage_pressure_gradient)
+    launch_horizontal_momentum_update!(substepper.launch_configuration, grid, _damped_explicit_horizontal_step!,
+                                       substepper.momentum_perturbation.u,
+                                       substepper.momentum_perturbation.v,
+                                       grid, model.dynamics, Δτ, Δτᵐ,
+                                       substepper.density_potential_temperature_perturbation,
+                                       substepper.linearization_pressure_coefficient,
+                                       Gⁿ.ρu, Gⁿ.ρv,
+                                       substepper.previous_density_potential_temperature_perturbation,
+                                       substepper.linearization_potential_temperature,
+                                       x_damping_scale, y_damping_scale,
+                                       substepper.stage_pressure_gradient)
     return nothing
 end
 
@@ -2079,12 +2087,14 @@ function compute_pressure_remainder!(step_start, substepper, model, Uⁿ)
             Uⁿ.ρᵈ, Uⁿ[moisture_name], values(Uⁿ[condensate_names]),
             model.moisture_density, values(model.microphysical_fields[condensate_names]))
     fill_halo_regions!(step_start.pressure_remainder)
-    project_force_remainder!(model.dynamics, step_start, substepper, model)
+    # With `AdjointPressureFlux` the horizontal force of the remainder must agree with its vertical force
+    # at the ground, where the vertical momentum is diagnosed from the horizontal momentum.
+    impose_ground_constraint_on_force_remainder!(model.dynamics, step_start, substepper, model)
     return nothing
 end
 
 compute_pressure_remainder!(::Nothing, substepper, model, Uⁿ) = nothing
-project_force_remainder!(dynamics, step_start, substepper, model) = nothing
+impose_ground_constraint_on_force_remainder!(dynamics, step_start, substepper, model) = nothing
 
 @kernel function _compute_pressure_remainder!(R, grid, state, Cᴸ, p, pⁿ, qᶜⁿ, ρᵡⁿ, ρᵡ, ρᵈⁿ, ρqᵐⁿ, ρqᶜⁿ, ρqᵐ, ρqᶜ)
     i, j, k = @index(Global, NTuple)
@@ -2317,7 +2327,7 @@ close_horizontal_momentum_substeps!(::SymmetricSubsteps, substepper, model, Δτ
 
         # With `CartesianVerticalMomentum` over terrain, the divergences at constant height: less the
         # divergence of the terrain flux of the horizontal momentum, which Step A has advanced.
-        ∂z_M̃, ∂z_θM̃ = terrain_flux_divergences(substep_ordering(dynamics), i, j, k, grid, dynamics, θᴸ, ρu′, ρv′)
+        ∂z_M̃, ∂z_θM̃ = terrain_flux_divergences(i, j, k, grid, substep_ordering(dynamics), dynamics, θᴸ, ρu′, ρv′)
         ∇ʰ_M = constant_height_divergence(∇ʰ_M, ∂z_M̃)
         ∇ʰ_θM = constant_height_divergence(∇ʰ_θM, ∂z_θM̃)
 
@@ -3465,7 +3475,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
-    prepare_fused_horizontal_step!(substepper.horizontal_launch, substepper, model, Δτ)
+    prepare_fused_horizontal_momentum_update!(substepper.launch_configuration, substepper, model, Δτ)
     acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
 
     # Stage-end: convert the accumulated momentum perturbations into a

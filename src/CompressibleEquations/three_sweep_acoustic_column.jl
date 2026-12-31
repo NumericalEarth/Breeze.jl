@@ -36,13 +36,16 @@ implicit_advection_factors(substepper, advection) = nothing
 
 function implicit_advection_factors(substepper, ::AdaptiveImplicitVerticalAdvection)
     solver = substepper.implicit_advection_solver
-    return (β = solver.factors.β, a = solver.factors.a, t = solver.t)
+    β = solver.factors.β
+    a = solver.factors.a
+    t = solver.t
+    return (; β, a, t)
 end
 
 # The implicit advection acts on (ρθ)′★ − θᴸ ρ′★ (see `implicit_advection_substep!`)
-@inline eliminate_implicit_advection(i, j, k, ::Nothing, ρθ′★, θᴸρ′★, χ⁻) = ρθ′★
+@inline eliminate_implicit_advection(i, j, k, grid, ::Nothing, ρθ′★, θᴸρ′★, χ⁻) = ρθ′★
 
-@inline function eliminate_implicit_advection(i, j, k, factors, ρθ′★, θᴸρ′★, χ⁻)
+@inline function eliminate_implicit_advection(i, j, k, grid, factors, ρθ′★, θᴸρ′★, χ⁻)
     @inbounds β = factors.β[i, j, k]
     χ = ρθ′★ - θᴸρ′★
     if k > 1
@@ -60,8 +63,8 @@ end
     return χ
 end
 
-@inline recover_advected_density(i, j, k, ::Nothing, χ, θᴸ, ρ′★) = χ
-@inline recover_advected_density(i, j, k, factors, χ, θᴸ, ρ′★) = @inbounds χ + θᴸ[i, j, k] * ρ′★
+@inline recover_advected_density(i, j, k, grid, ::Nothing, χ, θᴸ, ρ′★) = χ
+@inline recover_advected_density(i, j, k, grid, factors, χ, θᴸ, ρ′★) = @inbounds χ + θᴸ[i, j, k] * ρ′★
 
 # Under `LinearDecay` the vertical spacing is the reference spacing times a stretching that a column
 # keeps at all levels, Δz = Δr (1 − h / H): inverted once per column, it leaves no division per level.
@@ -86,8 +89,8 @@ end
                                                Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻,
                                                Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
     i, j = @index(Global, NTuple)
-    three_sweep_column!(i, j, ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f, β⁻¹, β⁻¹c, γ, advection_factors,
-                        grid, dynamics, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻, Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
+    three_sweep_column!(i, j, grid, ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f, β⁻¹, β⁻¹c, γ, advection_factors,
+                        dynamics, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻, Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
 end
 
 # The same with one linear index for all arrays of a location (`SharedLayoutArray`)
@@ -96,21 +99,30 @@ end
                                                     Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻,
                                                     Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
     i, j = @index(Global, NTuple)
-    c = index_layout(ρ′)
-    x = index_layout(ρu′)
-    y = index_layout(ρv′)
-    s = index_layout(β⁻¹)
-    shared_avg = (u = share_layout(x, avg.u), v = share_layout(y, avg.v), w = share_layout(c, avg.w))
-    three_sweep_column!(i, j, share_layout(c, ρw′), share_layout(c, ρ′), share_layout(c, ρθ′),
-                        share_layout(x, ρu′), share_layout(y, ρv′),
-                        share_layout(c, ρ′★), share_layout(c, ρθ′★), share_layout(c, ρθ′ˢ⁻), shared_avg, share_layout(c, f),
-                        share_layout(s, β⁻¹), share_layout(s, β⁻¹c), share_layout(s, γ), share_factors(s, advection_factors),
-                        grid, dynamics, column_terrain(dynamics, c, x, y), Δτ, δτᵐ⁺, δτˢ⁻, share_layout(c, Cᴸ), share_layout(c, θᴸ),
-                        g, dˢ⁻, share_layout(c, Gˢρ), share_layout(c, Gˢρᵡ), fθ, fw, share_layout(c, Gˢρw), sponge)
+    center = index_layout(ρ′)
+    xface = index_layout(ρu′)
+    yface = index_layout(ρv′)
+    scratch = index_layout(β⁻¹) # the solver's arrays have no halos
+
+    avg_u = share_layout(xface, avg.u)
+    avg_v = share_layout(yface, avg.v)
+    avg_w = share_layout(center, avg.w)
+    shared_avg = (u = avg_u, v = avg_v, w = avg_w)
+
+    three_sweep_column!(i, j, grid, share_layout(center, ρw′), share_layout(center, ρ′), share_layout(center, ρθ′),
+                        share_layout(xface, ρu′), share_layout(yface, ρv′),
+                        share_layout(center, ρ′★), share_layout(center, ρθ′★), share_layout(center, ρθ′ˢ⁻),
+                        shared_avg, share_layout(center, f),
+                        share_layout(scratch, β⁻¹), share_layout(scratch, β⁻¹c), share_layout(scratch, γ),
+                        share_factors(scratch, advection_factors),
+                        dynamics, column_terrain(dynamics, center, xface, yface), Δτ, δτᵐ⁺, δτˢ⁻,
+                        share_layout(center, Cᴸ), share_layout(center, θᴸ), g, dˢ⁻,
+                        share_layout(center, Gˢρ), share_layout(center, Gˢρᵡ), fθ, fw,
+                        share_layout(center, Gˢρw), sponge)
 end
 
-@inline function three_sweep_column!(i, j, ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f,
-                                     β⁻¹, β⁻¹c, γ, advection_factors, grid, dynamics, terrain,
+@inline function three_sweep_column!(i, j, grid, ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, ρθ′ˢ⁻, avg, f,
+                                     β⁻¹, β⁻¹c, γ, advection_factors, dynamics, terrain,
                                      Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻, Gˢρ, Gˢρᵡ, fθ, fw, Gˢρw, sponge)
     Nz = size(grid, 3)
     ς = inverse_stretching(i, j, grid)
@@ -153,7 +165,7 @@ end
             ρθ′ᵏ = ρθ′[i, j, k]
             ρ★ = ρ′ᵏ + Δτ * (Gˢρ[i, j, k] - ∇ʰ_M) - (F⁺ - F⁻) * Δz⁻¹ᶜ
             ρθ★ = ρθ′ᵏ + Δτ * (fθ * Gˢρᵡ[i, j, k] - ∇ʰ_θM) - (θF⁺ - θF⁻) * Δz⁻¹ᶜ
-            χ = eliminate_implicit_advection(i, j, k, advection_factors, ρθ★, θᴸ[i, j, k] * ρ★, χ)
+            χ = eliminate_implicit_advection(i, j, k, grid, advection_factors, ρθ★, θᴸ[i, j, k] * ρ★, χ)
 
             p′ᵏ = Cᴸ[i, j, k] * ρθ′ᵏ
             ∂z_w⁺ = (wᵏ⁺ - wᵏ) * Δz⁻¹ᶜ
@@ -191,7 +203,7 @@ end
         for k = Nz:-1:1
             χ = substitute_implicit_advection(i, j, k, grid, advection_factors, ρθ′★[i, j, k], χ)
             ρ★ = ρ′★[i, j, k]
-            ρθ★ = recover_advected_density(i, j, k, advection_factors, χ, θᴸ, ρ★)
+            ρθ★ = recover_advected_density(i, j, k, grid, advection_factors, χ, θᴸ, ρ★)
             ρθ′★[i, j, k] = ρθ★
             p★ = Cᴸ[i, j, k] * ρθ★
 

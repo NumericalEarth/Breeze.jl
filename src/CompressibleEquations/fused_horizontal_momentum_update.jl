@@ -1,17 +1,17 @@
 #####
-##### Fused explicit horizontal step (`FusedHorizontalStep`) for `AdjointPressureFlux` with
-##### `CartesianVerticalMomentum`
+##### Fused explicit update of the horizontal momentum (`FusedHorizontalMomentumUpdate`)
+##### for `AdjointPressureFlux` with `CartesianVerticalMomentum`
 #####
-##### The step of the default launch caches the projected perturbation pressure force of the substep
-##### in three dimensions (`cache_substep_forces!`), solves the ground constraint, which changes the
-##### bottom level of the cache only (`project_ground!`), and reloads the cache in the step. With
+##### The update of the default launch caches the perturbation pressure force of the substep in three
+##### dimensions (`cache_substep_forces!`), imposes the ground constraint, which changes the bottom
+##### level of the cache only (`impose_ground_constraint!`), and reloads the cache. With
 ##### `CartesianVerticalMomentum` nothing else reads that cache inside the substep loop: the vertical
-##### momentum takes no projection of the horizontal force. So here
+##### momentum takes no part of the horizontal force. So here
 #####
-#####   1. the force of the bottom level alone is cached and projected, in two-dimensional launches
+#####   1. the force of the bottom level alone is cached and constrained, in two-dimensional launches
 #####      (`cache_ground_forces!`): the same kernels of the ground solve on the same operands;
-#####   2. the step forms the force of the levels above in place, with the same expression
-#####      (`adjoint_pressure_gradient`), and reads the projected force at the bottom level.
+#####   2. the update forms the force of the levels above in place, with the same expression
+#####      (`adjoint_pressure_gradient`), and reads the constrained force at the bottom level.
 #####
 ##### The horizontal pressure gradient G_h stays the transpose of the terrain flux of
 ##### `adjoint_mass_flux`, ground constraint included: neither operator changes, only where the
@@ -24,34 +24,34 @@
 using Oceananigans.Grids: XFlatGrid, YFlatGrid, RectilinearGrid, LatitudeLongitudeGrid
 using Oceananigans.Operators: Δr⁻¹ᵃᵃᶜ, Azᶠᶜᶜ, Azᶜᶠᶜ
 
-# Every other dynamics takes the step and the gradient stores with the launch of the point kernels.
-launch_horizontal_step!(config::FusedHorizontalStep, grid, kernel!, args...) =
-    launch_horizontal_step!(config.launch, grid, kernel!, args...)
+# Every other dynamics takes the momentum update and the gradient stores with the launch of the point kernels.
+launch_horizontal_momentum_update!(config::FusedHorizontalMomentumUpdate, grid, kernel!, args...) =
+    launch_horizontal_momentum_update!(config.launch_configuration, grid, kernel!, args...)
 
-launch_gradient_store!(config::FusedHorizontalStep, grid, ranges, kernel!, args...) =
-    launch_gradient_store!(config.launch, grid, ranges, kernel!, args...)
+launch_gradient_store!(config::FusedHorizontalMomentumUpdate, grid, ranges, kernel!, args...) =
+    launch_gradient_store!(config.launch_configuration, grid, ranges, kernel!, args...)
 
 # The column kernel carries a window of three levels and reads its horizontal neighbours as the
 # topology-aware operators index them on periodic, bounded and flat directions. It takes two
-# planes of storage from the substepper (`materialize_horizontal_launch`).
+# planes of storage from the substepper (`materialize_launch_configuration`).
 supported_column_topology(T) = T === Periodic || T === Flat || T <: TwoSided || T === Bounded
 
 column_kernel_grid(grid) =
     grid isa Union{RectilinearGrid, LatitudeLongitudeGrid} && size(grid, 3) ≥ 3 && supported_column_topology(topology(grid, 1)) && supported_column_topology(topology(grid, 2))
 
-fused_step_columns(config::FusedHorizontalStep, grid) =
+fused_update_columns(config::FusedHorizontalMomentumUpdate, grid) =
     !isnothing(config.column_workgroup) && !isnothing(config.storage) && column_kernel_grid(grid)
 
 #####
-##### The force of the bottom level, projected onto the ground constraint
+##### The pressure force of the bottom level, under the ground constraint
 #####
 
-@kernel function _cache_ground_forces!(x, y, grid, d, ρθ′, Cᴸ)
+@kernel function _cache_ground_forces!(Fx, Fy, grid, d, ρθ′, Cᴸ)
     i, j = @index(Global, NTuple)
     qx = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, 1, grid, d)
     qy = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, 1, grid, d)
-    @inbounds x[i, j, 1] = qx * ∇ˣp′(i, j, 1, grid, d, ρθ′, Cᴸ)
-    @inbounds y[i, j, 1] = qy * ∇ʸp′(i, j, 1, grid, d, ρθ′, Cᴸ)
+    @inbounds Fx[i, j, 1] = qx * ∇ˣp′(i, j, 1, grid, d, ρθ′, Cᴸ)
+    @inbounds Fy[i, j, 1] = qy * ∇ʸp′(i, j, 1, grid, d, ρθ′, Cᴸ)
 end
 
 # The bottom level of the force of the old pressure state, as `cache_substep_forces!` leaves it, in
@@ -62,7 +62,7 @@ function cache_ground_forces!(grid, d, s, F)
     ρ′ = s.density_perturbation
     Cᴸ = s.linearization_pressure_coefficient
     launch!(architecture(grid), grid, :xy, _cache_ground_forces!, F.x, F.y, grid, d, ρθ′, Cᴸ)
-    project_ground!(grid, d, F.x, F.y, perturbation_wall_force, d, ρθ′, Cᴸ, ρ′, terrain_workspace(d).gravity)
+    impose_ground_constraint!(grid, d, F.x, F.y, perturbation_wall_force, d, ρθ′, Cᴸ, ρ′, terrain_workspace(d).gravity)
     return F
 end
 
@@ -98,10 +98,6 @@ end
 ##### every level is loaded once and every difference is taken once.
 #####
 
-@inline left_column(i, j, grid, axis) = terrain_left(i, j, grid, axis)
-@inline left_column(i, j, grid::XFlatGrid, ::Val{:x}) = nothing
-@inline left_column(i, j, grid::YFlatGrid, ::Val{:y}) = nothing
-
 @inline damping_difference(i, j, k, grid, ρθ′, ::Nothing) = nothing
 @inline damping_difference(i, j, k, grid, ρθ′, ρθ′ˢ⁻) = dρθ′(i, j, k, grid, ρθ′, ρθ′ˢ⁻)
 
@@ -113,9 +109,6 @@ end
 @inline inverse_stretching(i, j, grid, ℓx, ℓy) = inverse_stretching(i, j, grid, grid.z.formulation, ℓx, ℓy)
 @inline inverse_stretching(i, j, grid, formulation, ℓx, ℓy) = nothing
 @inline inverse_stretching(i, j, grid, ::LinearDecay, ℓx, ℓy) = 1 / σⁿ(i, j, 1, grid, ℓx, ℓy, Center())
-
-@inline column_stretching(::Nothing, grid) = nothing
-@inline column_stretching((i, j)::Tuple, grid) = inverse_stretching(i, j, grid, Center(), Center())
 
 # The inverse stretching of an edge over its horizontal area: the inverse volume of the edge at
 # level k is this times the inverse reference spacing of the level
@@ -143,16 +136,18 @@ end
     Az = horizontal_edge_area(i, j, grid, axis)
     area_per_volume = edge_span(i, j, 1, grid, axis) / Az
     Δ⁻¹ = inverse_edge_spacing(i, j, 1, grid, axis)
+    slope = 2 * Δ⁻¹ / area_per_volume
     ς = edge_stretching(edge_inverse_stretching(i, j, grid, axis), Az)
-    return (; area_per_volume, Δ⁻¹, slope = 2 * Δ⁻¹ / area_per_volume, ς, coupling = edge_slope_factor(C, i, j, ς))
+    coupling = edge_slope_factor(i, j, grid, C, ς)
+    return (; area_per_volume, Δ⁻¹, slope, ς, coupling)
 end
 
-@inline edge_slope_factor(C, i, j, ς) = nothing
-@inline edge_slope_factor(C::LevelProduct, i, j, ς) = @inbounds C.plane[i, j, 1] * ς
+@inline edge_slope_factor(i, j, grid, C, ς) = nothing
+@inline edge_slope_factor(i, j, grid, C::LevelProduct, ς) = @inbounds C.plane[i, j, 1] * ς
 
 # Under `SeparableGeometry`, the factor of the column in its weights W times the area of its faces
-@inline column_weight(i, j, row_below, Az) = nothing
-@inline column_weight(i, j, row_below::LevelProduct, Az) = @inbounds row_below.plane[i, j, 1] * Az
+@inline column_weight(i, j, grid, row_below, Az) = nothing
+@inline column_weight(i, j, grid, row_below::LevelProduct, Az) = @inbounds row_below.plane[i, j, 1] * Az
 
 @inline inverse_face_spacing(i, j, k, grid, ::Nothing) = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
 @inline inverse_face_spacing(i, j, k, grid, ς) = Δr⁻¹ᵃᵃᶠ(i, j, k, grid) * ς
@@ -163,30 +158,51 @@ end
 @inline face_derivative(i, j, k, grid, ς, ::Nothing, ::Nothing) = nothing
 @inline face_derivative(i, j, k, grid, ς, D⁻, D⁺) = (D⁺ - D⁻) * inverse_face_spacing(i, j, k, grid, ς)
 
-@inline column_window(::Nothing, m, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻) = nothing
-
 # Levels m − 1, m, m + 1 of a column, and the differences of D across the faces m and m + 1
-@inline function column_window((i, j)::Tuple, m, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
+@inline function column_window(i, j, m, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
     p⁻ = δpᴸ(i, j, m-1, grid, ρθ′, Cᴸ)
     p⁰ = δpᴸ(i, j, m,   grid, ρθ′, Cᴸ)
     p⁺ = δpᴸ(i, j, m+1, grid, ρθ′, Cᴸ)
     D⁻ = damping_difference(i, j, m-1, grid, ρθ′, ρθ′ˢ⁻)
     D⁰ = damping_difference(i, j, m,   grid, ρθ′, ρθ′ˢ⁻)
     D⁺ = damping_difference(i, j, m+1, grid, ρθ′, ρθ′ˢ⁻)
-    ς = column_stretching((i, j), grid)
+    ς = inverse_stretching(i, j, grid, Center(), Center())
     Az = Azᶜᶜᶠ(i, j, 1, grid) # the horizontal area of the column, the same at all levels
-    return (; p⁻, p⁰, p⁺, D⁻, D⁰, D⁺, ς, Az, κ = column_weight(i, j, geometry.row_below, Az),
-              d⁻ = face_derivative(i, j, m, grid, ς, D⁻, D⁰), d⁺ = face_derivative(i, j, m+1, grid, ς, D⁰, D⁺))
+    κ = column_weight(i, j, grid, geometry.row_below, Az)
+    d⁻ = face_derivative(i, j, m, grid, ς, D⁻, D⁰)
+    d⁺ = face_derivative(i, j, m+1, grid, ς, D⁰, D⁺)
+    return (; p⁻, p⁰, p⁺, D⁻, D⁰, D⁺, ς, Az, κ, d⁻, d⁺)
 end
 
-@inline advance_window(::Nothing, ::Nothing, m, grid, ρθ′, Cᴸ, ρθ′ˢ⁻) = nothing
-
 # The window one level up, centred at m: one new level and one new face
-@inline function advance_window(w, (i, j)::Tuple, m, grid, ρθ′, Cᴸ, ρθ′ˢ⁻)
+@inline function advance_window(i, j, m, grid, window, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    (; ς, Az, κ) = window
+    p⁻ = window.p⁰
+    p⁰ = window.p⁺
     p⁺ = δpᴸ(i, j, m+1, grid, ρθ′, Cᴸ)
+    D⁻ = window.D⁰
+    D⁰ = window.D⁺
     D⁺ = damping_difference(i, j, m+1, grid, ρθ′, ρθ′ˢ⁻)
-    return (; p⁻ = w.p⁰, p⁰ = w.p⁺, p⁺, D⁻ = w.D⁰, D⁰ = w.D⁺, D⁺, ς = w.ς, Az = w.Az, κ = w.κ,
-              d⁻ = w.d⁺, d⁺ = face_derivative(i, j, m+1, grid, w.ς, w.D⁺, D⁺))
+    d⁻ = window.d⁺
+    d⁺ = face_derivative(i, j, m+1, grid, ς, D⁰, D⁺)
+    return (; p⁻, p⁰, p⁺, D⁻, D⁰, D⁺, ς, Az, κ, d⁻, d⁺)
+end
+
+# The same for the column to the left of the edge (i, j), west along x and south along y. A flat
+# direction has no such column.
+@inline function left_column_window(i, j, m, grid, axis, args...)
+    l, n = terrain_left(i, j, grid, axis)
+    return column_window(l, n, m, grid, args...)
+end
+
+@inline left_column_window(i, j, m, grid::XFlatGrid, ::Val{:x}, args...) = nothing
+@inline left_column_window(i, j, m, grid::YFlatGrid, ::Val{:y}, args...) = nothing
+
+@inline advance_left_window(i, j, m, grid, axis, ::Nothing, args...) = nothing
+
+@inline function advance_left_window(i, j, m, grid, axis, window, args...)
+    l, n = terrain_left(i, j, grid, axis)
+    return advance_window(l, n, m, grid, window, args...)
 end
 
 # Where a level sits in the window: at its centre for the interior levels (`Val(0)`), below it for
@@ -220,7 +236,7 @@ end
 @inline transposed_weights(i, j, k, grid, geometry, ::Val{1}) =
     @inbounds (geometry.lid_row[i, j, 1], geometry.row_above[i, j, k])
 
-@inline function window_derivative(w, ::Nothing, i, j, k, grid, geometry, position)
+@inline function window_derivative(i, j, k, grid, w, ::Nothing, geometry, position)
     W⁻, W⁺ = transposed_weights(i, j, k, grid, geometry, position)
     return W⁻ * (w.Az * (w.p⁰ - w.p⁻)) + W⁺ * (w.Az * (w.p⁺ - w.p⁰))
 end
@@ -231,7 +247,7 @@ end
 @inline level_weights(k, geometry, ::Val{0}) = @inbounds (geometry.row_above.levels[1, 1, k], geometry.row_below.levels[1, 1, k+1])
 @inline level_weights(k, geometry, ::Val{1}) = @inbounds (geometry.lid_row.levels[1, 1, 1], geometry.row_above.levels[1, 1, k])
 
-@inline function window_derivative(w, κ, i, j, k, grid, geometry, position)
+@inline function window_derivative(i, j, k, grid, w, κ, geometry, position)
     W⁻, W⁺ = level_weights(k, geometry, position)
     return κ * (W⁻ * (w.p⁰ - w.p⁻) + W⁺ * (w.p⁺ - w.p⁰))
 end
@@ -239,13 +255,19 @@ end
 # What an edge of level k takes from a column: p′ and D at the level, the reconstructed ∂z p′,
 # and ∂z D at the two faces of the window. A flat direction has no neighbour: its edges take the
 # column itself, as the topology-aware operators do.
-@inline column_level(::Nothing, ::Nothing, k, position, grid, geometry, here) = here
+@inline function column_level(i, j, k, grid, position, window, geometry)
+    p = window_level(position, window.p⁻, window.p⁰, window.p⁺)
+    D = window_level(position, window.D⁻, window.D⁰, window.D⁺)
+    ∂z_p = window_derivative(i, j, k, grid, window, window.κ, geometry, position)
+    (; d⁻, d⁺) = window
+    return (; p, D, ∂z_p, d⁻, d⁺)
+end
 
-@inline function column_level(w, (i, j)::Tuple, k, position::Val{P}, grid, geometry, here=nothing) where P
-    ∂z_p = window_derivative(w, w.κ, i, j, k, grid, geometry, position)
-    return (p = window_level(position, w.p⁻, w.p⁰, w.p⁺),
-            D = window_level(position, w.D⁻, w.D⁰, w.D⁺),
-            ∂z_p, d⁻ = w.d⁻, d⁺ = w.d⁺)
+@inline left_column_level(i, j, k, grid, axis, position, ::Nothing, geometry, here) = here
+
+@inline function left_column_level(i, j, k, grid, axis, position, window, geometry, here)
+    l, n = terrain_left(i, j, grid, axis)
+    return column_level(l, n, k, grid, position, window, geometry)
 end
 
 # The value an operator reads at (i′, j′): that of the thread's column, or of its neighbour
@@ -264,9 +286,9 @@ end
 # flux skips) over the volume of the edge, as `adjoint_pressure_gradient` takes it. On a
 # rectilinear grid it is half the slope of the coordinate surface, C / V = [Ax Δh / 2] / [Ax Δx].
 # No array is stored for it. A flat direction has none.
-@inline half_slope(::Nothing, i, j, k, grid, axis, e) = zero(grid)
-@inline half_slope(C, i, j, k, grid, axis, e) = @inbounds C[i, j, k] * inverse_edge_volume(i, j, k, grid, axis, e.ς)
-@inline half_slope(C::LevelProduct, i, j, k, grid, axis, e) = @inbounds (C.levels[1, 1, k] * Δr⁻¹ᵃᵃᶜ(i, j, k, grid)) * e.coupling
+@inline half_slope(i, j, k, grid, axis, ::Nothing, e) = zero(grid)
+@inline half_slope(i, j, k, grid, axis, C, e) = @inbounds C[i, j, k] * inverse_edge_volume(i, j, k, grid, axis, e.ς)
+@inline half_slope(i, j, k, grid, axis, C::LevelProduct, e) = @inbounds (C.levels[1, 1, k] * Δr⁻¹ᵃᵃᶜ(i, j, k, grid)) * e.coupling
 
 # The slope the divergence damping takes, ∂x z or ∂y z at constant level. It is not zero on the
 # edges the flux skips.
@@ -286,84 +308,88 @@ end
 end
 
 # The momentum less `x_thermal_divergence_damping` (`∂xTᶠᶜᶜ` of D) or its y counterpart, with the
-# coefficient Γ = γ / θᴸ of the stage (`prepare_fused_horizontal_step!`)
-@inline damped_momentum(ρu′, i, j, k, position, grid, axis, σ, e, here, left, ::Nothing) = ρu′
+# coefficient Γ = γ / θᴸ of the stage (`prepare_fused_horizontal_momentum_update!`)
+@inline damped_momentum(i, j, k, grid, position, axis, ρu′, σ, e, here, left, ::Nothing) = ρu′
 
-@inline function damped_momentum(ρu′, i, j, k, position, grid, axis, σ, e, here, left, Γ)
+@inline function damped_momentum(i, j, k, grid, position, axis, ρu′, σ, e, here, left, Γ)
     ∂_at_r = edge_difference(i, j, k, grid, axis, here.D, left.D) * e.Δ⁻¹
     ∂z_D⁻ = edge_average(i, j, k, grid, axis, here.d⁻, left.d⁻)
     ∂z_D⁺ = edge_average(i, j, k, grid, axis, here.d⁺, left.d⁺)
     ∂z_D = window_average(position, ∂z_D⁻, ∂z_D⁺)
     ∂_div = ∂_at_r - damping_slope(i, j, k, grid, axis, σ, e) * ∂z_D
-    return ρu′ - edge_damping(Γ, i, j, k, grid, axis) * ∂_div
+    return ρu′ - edge_damping(i, j, k, grid, axis, Γ) * ∂_div
 end
 
 @inline previous_perturbation(::Nothing) = nothing
 @inline previous_perturbation(damping) = damping.ρθ′ˢ⁻
-@inline damping_coefficients(::Nothing) = (nothing, nothing)
-@inline damping_coefficients(damping) = (damping.Γ.x, damping.Γ.y)
+@inline damping_coefficients(::Nothing) = (x = nothing, y = nothing)
+@inline damping_coefficients(damping) = damping.Γ
 
-# The perturbation pressure force at the edge: projected onto the ground constraint at the bottom
+# The perturbation pressure force at the edge: under the ground constraint at the bottom
 # level (`cache_ground_forces!`), formed from the carried columns above it
-@inline edge_force(i, j, k, ::Val{-1}, grid, d, axis, σ, e, here, left, ground) = @inbounds ground[i, j, 1]
+@inline edge_force(i, j, k, grid, ::Val{-1}, d, axis, σ, e, here, left, ground) = @inbounds ground[i, j, 1]
 
-@inline edge_force(i, j, k, position, grid, d, axis, σ, e, here, left, ground) =
+@inline edge_force(i, j, k, grid, position, d, axis, σ, e, here, left, ground) =
     edge_mass_fraction(i, j, k, grid, d, axis) * carried_pressure_gradient(i, j, k, grid, axis, σ, e, here, left)
 
-# (ρu)′ or (ρv)′ at level k after the step. `T` is the slow tendency less the stage pressure
-# gradient, `ground` the projected perturbation pressure force of the bottom level.
-@inline function stepped_momentum(ρu′, i, j, k, position, grid, d, axis, C, e, here, left, Γ, Δτᵐ, T, ground)
-    σ = half_slope(C, i, j, k, grid, axis, e)
-    P = edge_force(i, j, k, position, grid, d, axis, σ, e, here, left, ground)
-    ρu′ᵈ = damped_momentum(@inbounds(ρu′[i, j, k]), i, j, k, position, grid, axis, σ, e, here, left, Γ)
-    return ρu′ᵈ + Δτᵐ * (edge_tendency(T, i, j, k) - P)
+# (ρu)′ or (ρv)′ at level k after the update. `T` is the slow tendency less the stage pressure
+# gradient, `ground` the perturbation pressure force of the bottom level under the ground constraint.
+@inline function updated_momentum(i, j, k, grid, position, d, axis, ρu′, C, e, here, left, Γ, Δτᵐ, T, ground)
+    σ = half_slope(i, j, k, grid, axis, C, e)
+    P = edge_force(i, j, k, grid, position, d, axis, σ, e, here, left, ground)
+    ρu′ᵈ = damped_momentum(i, j, k, grid, position, axis, @inbounds(ρu′[i, j, k]), σ, e, here, left, Γ)
+    return ρu′ᵈ + Δτᵐ * (edge_tendency(i, j, k, grid, T) - P)
 end
 
 # Both components at level k, from the windows of the three columns
-@inline function step_level!(ρu′, ρv′, i, j, k, position, grid, d, Δτᵐ, T, ground, Γ, geometry, e, c, w, s, west, south)
-    here = column_level(c, (i, j), k, position, grid, geometry)
-    left = column_level(w, west,   k, position, grid, geometry, here)
-    back = column_level(s, south,  k, position, grid, geometry, here)
-    @inbounds ρu′[i, j, k] = stepped_momentum(ρu′, i, j, k, position, grid, d, Val(:x), edge_levels(geometry.x), e[1], here, left, Γ[1], Δτᵐ, T.x, ground.x)
-    @inbounds ρv′[i, j, k] = stepped_momentum(ρv′, i, j, k, position, grid, d, Val(:y), edge_levels(geometry.y), e[2], here, back, Γ[2], Δτᵐ, T.y, ground.y)
+@inline function update_level_momentum!(i, j, k, grid, position, d, ρu′, ρv′, Δτᵐ, T, ground, Γ, geometry,
+                                        x_edge, y_edge, window, west_window, south_window)
+    here = column_level(i, j, k, grid, position, window, geometry)
+    west = left_column_level(i, j, k, grid, Val(:x), position, west_window, geometry, here)
+    south = left_column_level(i, j, k, grid, Val(:y), position, south_window, geometry, here)
+    Cx = edge_levels(geometry.x_coupling)
+    Cy = edge_levels(geometry.y_coupling)
+    @inbounds ρu′[i, j, k] = updated_momentum(i, j, k, grid, position, d, Val(:x), ρu′, Cx, x_edge, here, west, Γ.x, Δτᵐ, T.x, ground.x)
+    @inbounds ρv′[i, j, k] = updated_momentum(i, j, k, grid, position, d, Val(:y), ρv′, Cy, y_edge, here, south, Γ.y, Δτᵐ, T.y, ground.y)
     return nothing
 end
 
-@kernel function _column_horizontal_step!(ρu′, ρv′, grid, d, Δτᵐ, ρθ′, Cᴸ, T, ground, damping)
+@kernel function _column_horizontal_momentum_update!(ρu′, ρv′, grid, d, Δτᵐ, ρθ′, Cᴸ, T, ground, damping)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     ρθ′ˢ⁻ = previous_perturbation(damping)
     Γ = damping_coefficients(damping)
-    centre = (i, j)
-    west = left_column(i, j, grid, Val(:x))
-    south = left_column(i, j, grid, Val(:y))
     geometry = terrain_workspace(d).geometry
-    e = (edge_metrics(i, j, grid, Val(:x), edge_levels(geometry.x)), edge_metrics(i, j, grid, Val(:y), edge_levels(geometry.y)))
+    x_edge = edge_metrics(i, j, grid, Val(:x), edge_levels(geometry.x_coupling))
+    y_edge = edge_metrics(i, j, grid, Val(:y), edge_levels(geometry.y_coupling))
 
     # The window of levels 1, 2, 3 serves the bottom level and level 2
-    c = column_window(centre, 2, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
-    w = column_window(west,   2, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
-    s = column_window(south,  2, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
-    step_level!(ρu′, ρv′, i, j, 1, Val(-1), grid, d, Δτᵐ, T, ground, Γ, geometry, e, c, w, s, west, south)
+    window = column_window(i, j, 2, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    west_window = left_column_window(i, j, 2, grid, Val(:x), geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    south_window = left_column_window(i, j, 2, grid, Val(:y), geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    update_level_momentum!(i, j, 1, grid, Val(-1), d, ρu′, ρv′, Δτᵐ, T, ground, Γ, geometry,
+                           x_edge, y_edge, window, west_window, south_window)
 
     for k in 2:Nz-1
         if k > 2 # the window follows the level
-            c = advance_window(c, centre, k, grid, ρθ′, Cᴸ, ρθ′ˢ⁻)
-            w = advance_window(w, west,   k, grid, ρθ′, Cᴸ, ρθ′ˢ⁻)
-            s = advance_window(s, south,  k, grid, ρθ′, Cᴸ, ρθ′ˢ⁻)
+            window = advance_window(i, j, k, grid, window, ρθ′, Cᴸ, ρθ′ˢ⁻)
+            west_window = advance_left_window(i, j, k, grid, Val(:x), west_window, ρθ′, Cᴸ, ρθ′ˢ⁻)
+            south_window = advance_left_window(i, j, k, grid, Val(:y), south_window, ρθ′, Cᴸ, ρθ′ˢ⁻)
         end
-        step_level!(ρu′, ρv′, i, j, k, Val(0), grid, d, Δτᵐ, T, ground, Γ, geometry, e, c, w, s, west, south)
+        update_level_momentum!(i, j, k, grid, Val(0), d, ρu′, ρv′, Δτᵐ, T, ground, Γ, geometry,
+                               x_edge, y_edge, window, west_window, south_window)
     end
 
     # The window of levels Nz - 2, Nz - 1, Nz serves the top level too
-    step_level!(ρu′, ρv′, i, j, Nz, Val(1), grid, d, Δτᵐ, T, ground, Γ, geometry, e, c, w, s, west, south)
+    update_level_momentum!(i, j, Nz, grid, Val(1), d, ρu′, ρv′, Δτᵐ, T, ground, Γ, geometry,
+                           x_edge, y_edge, window, west_window, south_window)
 end
 
 #####
 ##### What is constant over a stage, in one field per component
 #####
-##### The step adds Δτᵐ (Gⁿ − ∇pᴸ − P) to the damped momentum, where the slow tendency Gⁿ and the
-##### weighted, projected stage pressure gradient ∇pᴸ do not change over the substeps of a stage.
+##### The update adds Δτᵐ (Gⁿ − ∇pᴸ − P) to the damped momentum, where the slow tendency Gⁿ and the
+##### weighted, constrained stage pressure gradient ∇pᴸ do not change over the substeps of a stage.
 ##### Their difference T is stored once per stage.
 #####
 ##### The coefficient of the divergence damping at the edge is Γ = γ / θᴸ, with γ = κ / Δτ limited by
@@ -374,7 +400,7 @@ end
 #####
 ##### Neither takes new storage. `CartesianVerticalMomentum` leaves the force cache of the predictor
 ##### unused, which takes T once the stage-entry force remainder of MIS has gone into the slow
-##### tendencies. The column kernel reads the projected force of the bottom level from two planes,
+##### tendencies. The column kernel reads the constrained force of the bottom level from two planes,
 ##### so the force cache of the old pressure state is unused too and takes Γ Δτ.
 #####
 
@@ -383,12 +409,12 @@ const UnfoldedTendency = NamedTuple{(:Gⁿ, :∇pᴸ)}
 const UnfoldedDamping = NamedTuple{(:scale, :θᴸ, :Δτ)}
 const FoldedDamping = NamedTuple{(:ΓΔτ, :Δτ⁻¹)}
 
-@inline edge_tendency(T, i, j, k) = @inbounds T[i, j, k]
-@inline edge_tendency(T::UnfoldedTendency, i, j, k) = @inbounds T.Gⁿ[i, j, k] - T.∇pᴸ[i, j, k]
+@inline edge_tendency(i, j, k, grid, T) = @inbounds T[i, j, k]
+@inline edge_tendency(i, j, k, grid, T::UnfoldedTendency) = @inbounds T.Gⁿ[i, j, k] - T.∇pᴸ[i, j, k]
 
-@inline edge_damping(Γ::FoldedDamping, i, j, k, grid, axis) = @inbounds Γ.ΓΔτ[i, j, k] * Γ.Δτ⁻¹
-@inline edge_damping(Γ::UnfoldedDamping, i, j, k, grid, ::Val{:x}) = κˣ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑxᶠᵃᵃ(i, j, k, grid, Γ.θᴸ)
-@inline edge_damping(Γ::UnfoldedDamping, i, j, k, grid, ::Val{:y}) = κʸ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑyᵃᶠᵃ(i, j, k, grid, Γ.θᴸ)
+@inline edge_damping(i, j, k, grid, axis, Γ::FoldedDamping) = @inbounds Γ.ΓΔτ[i, j, k] * Γ.Δτ⁻¹
+@inline edge_damping(i, j, k, grid, ::Val{:x}, Γ::UnfoldedDamping) = κˣ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑxᶠᵃᵃ(i, j, k, grid, Γ.θᴸ)
+@inline edge_damping(i, j, k, grid, ::Val{:y}, Γ::UnfoldedDamping) = κʸ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑyᵃᶠᵃ(i, j, k, grid, Γ.θᴸ)
 
 @kernel function _fold_stage_tendency!(T, grid, Gⁿρu, Gⁿρv, d, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
@@ -408,7 +434,7 @@ mutable struct LinearizationFold
     current :: Bool
 end
 
-expire_linearization_folds!(config::FusedHorizontalStep) = expire_linearization_folds!(config, config.storage)
+expire_linearization_folds!(config::FusedHorizontalMomentumUpdate) = expire_linearization_folds!(config, config.storage)
 expire_linearization_folds!(config, ::Nothing) = nothing
 expire_linearization_folds!(config, storage) = (storage.damping.current = false; nothing)
 
@@ -421,12 +447,12 @@ fused_stage_damping(d) = substep_cache(d, Val(:old))
 # coefficient is stored again only after `refresh_linearization_basic_state!`; a driver that
 # changes θᴸ by other means, or writes to the force cache of the old pressure state, calls
 # `expire_linearization_folds!` first.
-prepare_fused_horizontal_step!(launch, substepper, model, Δτ) = nothing
+prepare_fused_horizontal_momentum_update!(launch, substepper, model, Δτ) = nothing
 
-function prepare_fused_horizontal_step!(config::FusedHorizontalStep, substepper, model, Δτ)
+function prepare_fused_horizontal_momentum_update!(config::FusedHorizontalMomentumUpdate, substepper, model, Δτ)
     grid = model.grid
     d = model.dynamics
-    fused_step_applies(config, d) && fused_step_columns(config, grid) || return nothing
+    fused_update_applies(config, d) && fused_update_columns(config, grid) || return nothing
     arch = architecture(grid)
     Gⁿ = model.timestepper.Gⁿ
 
@@ -448,14 +474,16 @@ function prepare_fused_horizontal_step!(config::FusedHorizontalStep, substepper,
 end
 
 #####
-##### The step
+##### The update
 #####
 
 function fused_tendency(config, d, substepper, model)
     config.stage_folds.tendency && return fused_stage_tendency(d)
     Gⁿ = model.timestepper.Gⁿ
     ∇pᴸ = substepper.stage_pressure_gradient
-    return (x = (Gⁿ = Gⁿ.ρu, ∇pᴸ = ∇pᴸ.x), y = (Gⁿ = Gⁿ.ρv, ∇pᴸ = ∇pᴸ.y))
+    Tx = (Gⁿ = Gⁿ.ρu, ∇pᴸ = ∇pᴸ.x)
+    Ty = (Gⁿ = Gⁿ.ρv, ∇pᴸ = ∇pᴸ.y)
+    return (x = Tx, y = Ty)
 end
 
 fused_damping(::Nothing, config, d, substepper, grid, Δτ) = nothing
@@ -465,35 +493,43 @@ function fused_damping(damping, config, d, substepper, grid, Δτ)
     if config.stage_folds.damping
         ΓΔτ = fused_stage_damping(d)
         Δτ⁻¹ = 1 / Δτ
-        return (; ρθ′ˢ⁻, Γ = (x = (ΓΔτ = ΓΔτ.x, Δτ⁻¹ = Δτ⁻¹), y = (ΓΔτ = ΓΔτ.y, Δτ⁻¹ = Δτ⁻¹)))
+        Γx = (ΓΔτ = ΓΔτ.x, Δτ⁻¹ = Δτ⁻¹)
+        Γy = (ΓΔτ = ΓΔτ.y, Δτ⁻¹ = Δτ⁻¹)
+        Γ = (x = Γx, y = Γy)
+        return (; ρθ′ˢ⁻, Γ)
     end
     x_scale, y_scale = horizontal_damping_scales(damping, grid, d)
     θᴸ = substepper.linearization_potential_temperature
-    return (; ρθ′ˢ⁻, Γ = (x = (scale = x_scale, θᴸ = θᴸ, Δτ = Δτ), y = (scale = y_scale, θᴸ = θᴸ, Δτ = Δτ)))
+    Γx = (scale = x_scale, θᴸ = θᴸ, Δτ = Δτ)
+    Γy = (scale = y_scale, θᴸ = θᴸ, Δτ = Δτ)
+    Γ = (x = Γx, y = Γy)
+    return (; ρθ′ˢ⁻, Γ)
 end
 
-fused_step_applies(config, d) = d isa AdjointPressureFluxDynamics && substep_ordering(d) isa CartesianVerticalMomentum
+fused_update_applies(config, d) = d isa AdjointPressureFluxDynamics && substep_ordering(d) isa CartesianVerticalMomentum
 
-function fused_horizontal_step!(config::FusedHorizontalStep, damping, substepper, model, Δτ, Δτᵐ)
-    fused_step_applies(config, model.dynamics) || return false
-    fused_horizontal_step!(Val(fused_step_columns(config, model.grid)), config, damping, substepper, model, Δτ, Δτᵐ)
+function fused_horizontal_momentum_update!(config::FusedHorizontalMomentumUpdate, damping, substepper, model, Δτ, Δτᵐ)
+    fused_update_applies(config, model.dynamics) || return false
+    fused_horizontal_momentum_update!(Val(fused_update_columns(config, model.grid)), config, damping, substepper, model, Δτ, Δτᵐ)
     return true
 end
 
-function fused_horizontal_step!(::Val{false}, config, damping, substepper, model, Δτ, Δτᵐ)
+function fused_horizontal_momentum_update!(::Val{false}, config, damping, substepper, model, Δτ, Δτᵐ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
     ρu′, ρv′ = substepper.momentum_perturbation.u, substepper.momentum_perturbation.v
     ρθ′ = substepper.density_potential_temperature_perturbation
     Cᴸ = substepper.linearization_pressure_coefficient
-    F = (stage = substepper.stage_pressure_gradient, ground = cache_ground_forces!(grid, model.dynamics, substepper, substep_cache(model.dynamics, Val(:old))))
+    stage = substepper.stage_pressure_gradient
+    ground = cache_ground_forces!(grid, model.dynamics, substepper, substep_cache(model.dynamics, Val(:old)))
+    F = (; stage, ground)
 
     if isnothing(damping)
-        launch_horizontal_step!(config.launch, grid, _explicit_horizontal_step!,
+        launch_horizontal_momentum_update!(config.launch_configuration, grid, _explicit_horizontal_step!,
                                 ρu′, ρv′, grid, model.dynamics, Δτᵐ, ρθ′, Cᴸ, Gⁿ.ρu, Gⁿ.ρv, F)
     else
         x_scale, y_scale = horizontal_damping_scales(damping, grid, model.dynamics)
-        launch_horizontal_step!(config.launch, grid, _damped_explicit_horizontal_step!,
+        launch_horizontal_momentum_update!(config.launch_configuration, grid, _damped_explicit_horizontal_step!,
                                 ρu′, ρv′, grid, model.dynamics, Δτ, Δτᵐ, ρθ′, Cᴸ, Gⁿ.ρu, Gⁿ.ρv,
                                 substepper.previous_density_potential_temperature_perturbation,
                                 substepper.linearization_potential_temperature, x_scale, y_scale, F)
@@ -502,12 +538,12 @@ function fused_horizontal_step!(::Val{false}, config, damping, substepper, model
     return nothing
 end
 
-function fused_horizontal_step!(::Val{true}, config, damping, substepper, model, Δτ, Δτᵐ)
+function fused_horizontal_momentum_update!(::Val{true}, config, damping, substepper, model, Δτ, Δτᵐ)
     grid = model.grid
     d = model.dynamics
     Nx, Ny, _ = size(grid)
     ground = cache_ground_forces!(grid, d, substepper, config.storage.ground)
-    configured_launch!(architecture(grid), _column_horizontal_step!, min.(config.column_workgroup, (Nx, Ny)), (Nx, Ny),
+    configured_launch!(architecture(grid), _column_horizontal_momentum_update!, min.(config.column_workgroup, (Nx, Ny)), (Nx, Ny),
                        config.maximum_registers,
                        substepper.momentum_perturbation.u, substepper.momentum_perturbation.v, grid, d, Δτᵐ,
                        substepper.density_potential_temperature_perturbation,
@@ -518,18 +554,21 @@ function fused_horizontal_step!(::Val{true}, config, damping, substepper, model,
 end
 
 #####
-##### Storage of the column kernel, allocated with the substepper: two planes for the projected
+##### Storage of the column kernel, allocated with the substepper: two planes for the constrained
 ##### force of the bottom level, and the state of the damping fold
 #####
 
-materialize_horizontal_launch(launch, grid, dynamics) = launch
+materialize_launch_configuration(launch, grid, dynamics) = launch
 
 # The planes are allocated only where the column kernel takes the step: for `AdjointPressureFlux`
 # with `CartesianVerticalMomentum` on a grid the kernel supports.
-function materialize_horizontal_launch(config::FusedHorizontalStep, grid, dynamics)
-    needed = fused_step_applies(config, dynamics) && !isnothing(config.column_workgroup) && column_kernel_grid(grid)
+function materialize_launch_configuration(config::FusedHorizontalMomentumUpdate, grid, dynamics)
+    needed = fused_update_applies(config, dynamics) && !isnothing(config.column_workgroup) && column_kernel_grid(grid)
     needed || return config
-    storage = (; ground = (x = Field{Face, Center, Nothing}(grid), y = Field{Center, Face, Nothing}(grid)),
-                 damping = LinearizationFold(false))
-    return FusedHorizontalStep(config.launch, config.column_workgroup, config.maximum_registers, config.stage_folds, storage)
+    ground_x = Field{Face, Center, Nothing}(grid)
+    ground_y = Field{Center, Face, Nothing}(grid)
+    ground = (x = ground_x, y = ground_y)
+    damping = LinearizationFold(false)
+    storage = (; ground, damping)
+    return FusedHorizontalMomentumUpdate(config.launch_configuration, config.column_workgroup, config.maximum_registers, config.stage_folds, storage)
 end

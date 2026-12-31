@@ -538,7 +538,7 @@ Momentum and scalar tendency kernels use these tuples for advective fluxes, so
 vertical transport automatically uses the contravariant velocity when terrain
 metrics are attached.
 
-### Adjoint pressure gradient and mass flux (experimental)
+### Adjoint pressure gradient and mass flux
 
 `AdjointPressureFlux` uses the volume-weighted adjoint of the horizontal
 pressure-gradient correction to compute the terrain contribution to the

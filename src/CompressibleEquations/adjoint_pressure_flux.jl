@@ -51,7 +51,9 @@ function prepare_terrain_metrics(m::AdjointPressureFluxMetrics, dynamics, grid, 
     surface = (; rhs, a, b, α, terms)
     geometry = adjoint_geometry(grid)
     split = dynamics.time_discretization isa SplitExplicitTimeDiscretization
-    cache = split ? (; old=stage_pressure_gradient_storage(grid), predictor=stage_pressure_gradient_storage(grid)) : nothing
+    old = split ? stage_pressure_gradient_storage(grid) : nothing
+    predictor = split ? stage_pressure_gradient_storage(grid) : nothing
+    cache = split ? (; old, predictor) : nothing
     return TerrainMetrics(m.topography, m.∂x_h, m.∂y_h, m.z_top, AdjointPressureFlux((; surface, cache, geometry, gravity=FT(gravity))))
 end
 
@@ -258,7 +260,7 @@ end
     end
 end
 
-# The projected pressure force already includes the extrapolated vertical force at the wall. Its
+# The pressure force under the ground constraint already includes the extrapolated vertical force at the wall. Its
 # contribution is removed from the interior faces 2 and 3 with the same half volume and native
 # vertical metric. The wall itself (k = 1) carries S₀ per unit area.
 @inline function wall_weight(i, j, k, grid)
@@ -302,7 +304,8 @@ function edge_couplings(grid, axis::Val{D}, ::PointwiseGeometry, level_coupling)
     levels = D === :x ? XFaceField(grid) : YFaceField(grid)
     launch!(architecture(grid), grid, :xyz, _compute_edge_coupling!, levels, grid, axis)
     fill_halo_regions!(levels)
-    return (; levels = levels.data, wall = edge_wall_coupling(grid, axis))
+    wall = edge_wall_coupling(grid, axis)
+    return (; levels = levels.data, wall)
 end
 
 function edge_couplings(grid, axis::Val{D}, ::SeparableGeometry, level_coupling) where D
@@ -310,7 +313,9 @@ function edge_couplings(grid, axis::Val{D}, ::SeparableGeometry, level_coupling)
     factor = edge_plane(grid, axis)
     launch!(architecture(grid), grid, :xy, _compute_edge_factor!, factor, grid, axis)
     fill_halo_regions!(factor)
-    return (; levels = LevelProduct(level_coupling, factor.data), wall = edge_wall_coupling(grid, axis))
+    levels = LevelProduct(level_coupling, factor.data)
+    wall = edge_wall_coupling(grid, axis)
+    return (; levels, wall)
 end
 
 # W of the interior faces and of the one-sided rows, one value per grid point
@@ -336,9 +341,11 @@ function secant_rows(grid, ::SeparableGeometry)
     launch!(arch, grid, KernelParameters(1:1, 1:1, 1:grid.Nz), _compute_level_factors!, below, above, coupling, ground, lid, grid)
     launch!(arch, grid, :xy, _compute_column_factor!, column, grid)
     fill_halo_regions!(column)
-    return (; row_below = LevelProduct(below.data, column.data), row_above = LevelProduct(above.data, column.data),
-              ground_row = LevelProduct(ground.data, column.data), lid_row = LevelProduct(lid.data, column.data),
-              level_coupling = coupling.data)
+    row_below = LevelProduct(below.data, column.data)
+    row_above = LevelProduct(above.data, column.data)
+    ground_row = LevelProduct(ground.data, column.data)
+    lid_row = LevelProduct(lid.data, column.data)
+    return (; row_below, row_above, ground_row, lid_row, level_coupling = coupling.data)
 end
 
 function adjoint_geometry(grid, form=geometry_form(grid))
@@ -347,11 +354,12 @@ function adjoint_geometry(grid, form=geometry_form(grid))
     launch!(architecture(grid), grid, :xy, _compute_wall_weights!, wall, grid)
     fill_halo_regions!(wall)
     rows = secant_rows(grid, form)
+    (; row_below, row_above, ground_row, lid_row, level_coupling) = rows
+    x_coupling = edge_couplings(grid, Val(:x), form, level_coupling)
+    y_coupling = edge_couplings(grid, Val(:y), form, level_coupling)
     # Kernels only need the storage, not the fields' grids and boundary conditions.
-    return (; x = edge_couplings(grid, Val(:x), form, rows.level_coupling),
-              y = edge_couplings(grid, Val(:y), form, rows.level_coupling),
-              row_below = rows.row_below, row_above = rows.row_above,
-              wall = map(f -> f.data, wall), ground_row = rows.ground_row, lid_row = rows.lid_row)
+    wall = map(f -> f.data, wall)
+    return (; x_coupling, y_coupling, row_below, row_above, wall, ground_row, lid_row)
 end
 
 @inline edge_pair_momentum(i, j, k, m, grid, u, axis, ::Nothing) = zero(grid)
@@ -368,12 +376,12 @@ end
 
 # S(k) and S₀ above
 @inline level_slope_momentum(i, j, k, grid, u, v, geometry) =
-    edge_pair_momentum(i, j, k, k, grid, u, Val(:x), edge_levels(geometry.x)) +
-    edge_pair_momentum(i, j, k, k, grid, v, Val(:y), edge_levels(geometry.y))
+    edge_pair_momentum(i, j, k, k, grid, u, Val(:x), edge_levels(geometry.x_coupling)) +
+    edge_pair_momentum(i, j, k, k, grid, v, Val(:y), edge_levels(geometry.y_coupling))
 
 @inline wall_slope_momentum(i, j, grid, u, v, geometry) =
-    edge_pair_momentum(i, j, 1, 1, grid, u, Val(:x), edge_wall(geometry.x)) +
-    edge_pair_momentum(i, j, 1, 1, grid, v, Val(:y), edge_wall(geometry.y))
+    edge_pair_momentum(i, j, 1, 1, grid, u, Val(:x), edge_wall(geometry.x_coupling)) +
+    edge_pair_momentum(i, j, 1, 1, grid, v, Val(:y), edge_wall(geometry.y_coupling))
 
 # B at the interior face k from S⁻ = S(k-1) and S⁺ = S(k)
 @inline function interior_adjoint_mass_flux(i, j, k, grid, u, v, geometry, S⁻, S⁺)
@@ -438,7 +446,7 @@ end
 @inline terrain_weight(i, j, k, grid, weight) =
     perturbation_weight(i, j, k, grid, weight.g, weight.ρ, weight.ρᵣ)
 
-@inline function pressure_secant(form, i, j, k, grid, weight, p, args...)
+@inline function pressure_secant(i, j, k, grid, form, weight, p, args...)
     Δp = p(i, j, k, grid, args...) - p(i, j, k-1, grid, args...)
     Δz = secant_distance(i, j, k, grid, form)
     return Δp / Δz + (terrain_weight(i, j, k, grid, weight) + terrain_weight(i, j, k-1, grid, weight)) / 2
@@ -451,26 +459,26 @@ end
     return a + (z₂ - z₁) / (z₃ - z₂) * (a - b)
 end
 
-@inline function reconstructed_derivative(form, i, j, k, grid, weight, p, args...)
+@inline function reconstructed_derivative(i, j, k, grid, form, weight, p, args...)
     grid.Nz == 1 && return zero(grid)
-    grid.Nz == 2 && return pressure_secant(form, i, j, 2, grid, weight, p, args...)
+    grid.Nz == 2 && return pressure_secant(i, j, 2, grid, form, weight, p, args...)
     r, lower, upper = pressure_weights(i, j, k, grid, form)
-    return lower * pressure_secant(form, i, j, r, grid, weight, p, args...) +
-           upper * pressure_secant(form, i, j, r+1, grid, weight, p, args...)
+    return lower * pressure_secant(i, j, r, grid, form, weight, p, args...) +
+           upper * pressure_secant(i, j, r+1, grid, form, weight, p, args...)
 end
 
 @inline adjoint_pressure_gradient(i, j, k, grid, axis, weight, p, args...) =
-    formed_pressure_gradient(geometry_form(grid), i, j, k, grid, axis, weight, p, args...)
+    formed_pressure_gradient(i, j, k, grid, geometry_form(grid), axis, weight, p, args...)
 
 # The gradient with the height differences of the `form`, which are those of the transport
-@inline function formed_pressure_gradient(form, i, j, k, grid, axis, weight, p, args...)
+@inline function formed_pressure_gradient(i, j, k, grid, form, axis, weight, p, args...)
     skip_edge(i, j, grid, axis) && return zero(grid)
     l, m = terrain_left(i, j, grid, axis)
     Δp = p(i, j, k, grid, args...) - p(l, m, k, grid, args...)
     w = (terrain_weight(i, j, k, grid, weight) + terrain_weight(l, m, k, grid, weight)) / 2
     correction = pressure_coupling(i, j, k, grid, axis, form) *
-                 (reconstructed_derivative(form, l, m, k, grid, weight, p, args...) +
-                  reconstructed_derivative(form, i, j, k, grid, weight, p, args...))
+                 (reconstructed_derivative(l, m, k, grid, form, weight, p, args...) +
+                  reconstructed_derivative(i, j, k, grid, form, weight, p, args...))
     Δz = edge_height_difference(i, j, k, grid, axis, form)
     return (edge_area(i, j, k, grid, axis) * (Δp + Δz * w) - correction) / edge_volume(i, j, k, grid, axis)
 end
@@ -494,7 +502,8 @@ end
 #####
 ##### Ground constraint. R maps bottom horizontal momentum to wall momentum.
 ##### R† = M₀⁻¹ Rᵀ M_b uses the physical half-layer at the wall. Solve
-##### (I + R R†) δ = R Gₕ - G_b and subtract R† δ from the horizontal RHS.
+##### (I + R R†) δ = R Gₕ - G_b and subtract R† δ from the horizontal RHS:
+##### this projects the forces onto those that keep ρw = R(ρu, ρv) at the ground.
 #####
 
 @inline function wall_adjoint(i, j, grid, axis, δ)
@@ -539,13 +548,13 @@ end
     @inbounds out[i, j, 1] = δ[i, j, 1] + α * (rhs[i, j, 1] - δ[i, j, 1] - wall_map(i, j, grid, δ))
 end
 
-@kernel function _apply_wall_projection!(Gu, Gv, grid, δ)
+@kernel function _apply_ground_constraint!(Gu, Gv, grid, δ)
     i, j = @index(Global, NTuple)
     @inbounds Gu[i, j, 1] -= wall_adjoint(i, j, grid, Val(:x), δ)
     @inbounds Gv[i, j, 1] -= wall_adjoint(i, j, grid, Val(:y), δ)
 end
 
-function project_ground!(grid, d, u, v, f, args...)
+function impose_ground_constraint!(grid, d, u, v, f, args...)
     arch = architecture(grid)
     (; rhs, a, b, α, terms) = terrain_workspace(d).surface
     # Only distributed grids need exchanges. Serial periodic neighbors are
@@ -561,19 +570,19 @@ function project_ground!(grid, d, u, v, f, args...)
         δ = out
     end
     fill_substep_halos!(δ, grid)
-    launch!(arch, grid, :xy, _apply_wall_projection!, u, v, grid, δ)
+    launch!(arch, grid, :xy, _apply_ground_constraint!, u, v, grid, δ)
     fill_substep_halos!((u, v), grid)
     return nothing
 end
 
-project_terrain_surface!(model, dynamics) = nothing
+impose_ground_constraint_on_slow_tendencies!(model, dynamics) = nothing
 
-function project_terrain_surface!(model, d::AdjointPressureFluxDynamics)
-    # Project each physical slow tendency before MIS mixes it with earlier
-    # stage increments. Those increments are already admissible and must
-    # not be projected a second time using extrapolated interior tendencies.
+function impose_ground_constraint_on_slow_tendencies!(model, d::AdjointPressureFluxDynamics)
+    # Impose the constraint on each physical slow tendency before MIS mixes it with
+    # earlier stage increments. Those increments already satisfy it and must
+    # not be constrained a second time using extrapolated interior tendencies.
     G = model.timestepper.Gⁿ
-    return project_ground!(model.grid, d, G.ρu, G.ρv, wall_tendency, G.ρw)
+    return impose_ground_constraint!(model.grid, d, G.ρu, G.ρv, wall_tendency, G.ρw)
 end
 
 #####
@@ -609,21 +618,28 @@ struct ColumnAdjointGeometry{G}
 end
 
 @inline share_edge_layout(layout, ::Nothing) = nothing
-@inline share_edge_layout(layout, coupling) = (levels = share_layout(layout, coupling.levels), wall = coupling.wall)
+
+@inline function share_edge_layout(layout, coupling)
+    levels = share_layout(layout, coupling.levels)
+    return (; levels, wall = coupling.wall)
+end
 
 @inline function column_terrain(d::AdjointPressureFluxDynamics, center, xface, yface)
     geometry = terrain_workspace(d).geometry
-    shared = (x = share_edge_layout(xface, geometry.x), y = share_edge_layout(yface, geometry.y),
-              row_below = share_layout(center, geometry.row_below), row_above = share_layout(center, geometry.row_above),
-              wall = geometry.wall, ground_row = geometry.ground_row, lid_row = geometry.lid_row)
+    x_coupling = share_edge_layout(xface, geometry.x_coupling)
+    y_coupling = share_edge_layout(yface, geometry.y_coupling)
+    row_below = share_layout(center, geometry.row_below)
+    row_above = share_layout(center, geometry.row_above)
+    (; wall, ground_row, lid_row) = geometry
+    shared = (; x_coupling, y_coupling, row_below, row_above, wall, ground_row, lid_row)
     return ColumnAdjointGeometry(shared)
 end
 
 function column_terrain_shares_layout(d::AdjointPressureFluxDynamics, center, xface, yface)
     geometry = terrain_workspace(d).geometry
     return shares_terrain_layout(center, geometry.row_below) && shares_terrain_layout(center, geometry.row_above) &&
-           shares_terrain_layout(xface, edge_levels(geometry.x)) &&
-           shares_terrain_layout(yface, edge_levels(geometry.y))
+           shares_terrain_layout(xface, edge_levels(geometry.x_coupling)) &&
+           shares_terrain_layout(yface, edge_levels(geometry.y_coupling))
 end
 
 shares_terrain_layout(a, weights) = have_same_layout(a, weights)
@@ -646,8 +662,8 @@ struct SeparableColumn{FT, L, C, X, Y}
     above :: L
     coupling :: C
     column :: FT
-    x :: X
-    y :: Y
+    x_edges :: X
+    y_edges :: Y
     wall₂ :: FT
     wall₃ :: FT
     ground :: FT
@@ -680,23 +696,28 @@ end
 
 @inline function separable_column(i, j, grid, terrain, geometry, row_below::LevelProduct, u, v)
     S₀ = wall_slope_momentum(i, j, grid, u, v, geometry)
+    x_edges = edge_factors(i, j, grid, Val(:x), geometry.x_coupling)
+    y_edges = edge_factors(i, j, grid, Val(:y), geometry.y_coupling)
+    coupling = level_factors(geometry.x_coupling, geometry.y_coupling)
     @inbounds begin
         column = row_below.plane[i, j, 1]
-        return SeparableColumn(row_below.levels, geometry.row_above.levels, level_factors(geometry.x, geometry.y), column,
-                               edge_factors(i, j, grid, Val(:x), geometry.x), edge_factors(i, j, grid, Val(:y), geometry.y),
-                               geometry.wall[2][i, j, 1] * S₀, geometry.wall[3][i, j, 1] * S₀,
-                               geometry.ground_row.levels[1, 1, 1] * column, geometry.lid_row.levels[1, 1, 1] * column)
+        wall₂ = geometry.wall[2][i, j, 1] * S₀
+        wall₃ = geometry.wall[3][i, j, 1] * S₀
+        ground = geometry.ground_row.levels[1, 1, 1] * column
+        lid = geometry.lid_row.levels[1, 1, 1] * column
     end
+    return SeparableColumn(row_below.levels, geometry.row_above.levels, coupling, column,
+                           x_edges, y_edges, wall₂, wall₃, ground, lid)
 end
 
 # The couplings of the levels, which the two directions share
-@inline level_factors(x, y) = x.levels.levels
-@inline level_factors(::Nothing, y) = y.levels.levels
+@inline level_factors(x_coupling, y_coupling) = x_coupling.levels.levels
+@inline level_factors(::Nothing, y_coupling) = y_coupling.levels.levels
 @inline level_factors(::Nothing, ::Nothing) = nothing
 
 @inline terrain_level_momentum(i, j, k, grid, t::SeparableColumn, u, v) =
-    @inbounds t.coupling[1, 1, k] * (edge_factor_momentum(i, j, k, grid, u, Val(:x), t.x) +
-                                     edge_factor_momentum(i, j, k, grid, v, Val(:y), t.y))
+    @inbounds t.coupling[1, 1, k] * (edge_factor_momentum(i, j, k, grid, u, Val(:x), t.x_edges) +
+                                     edge_factor_momentum(i, j, k, grid, v, Val(:y), t.y_edges))
 
 @inline function terrain_face_flux(i, j, k, grid, t::SeparableColumn, u, v, S⁻::Number, S⁺::Number)
     @inbounds begin
@@ -720,27 +741,27 @@ end
 
 # MIS combines the stage-entry force remainder separately from the physical
 # slow tendency. The force storage of the predictor is free until the first substep.
-# That of the old pressure state is too, except with `FusedHorizontalStep`, whose
+# That of the old pressure state is too, except with `FusedHorizontalMomentumUpdate`, whose
 # damping coefficient stays there for as long as the linearization does.
 function pressure_gradient_stencil(d::AdjointPressureFluxDynamics)
     cache = terrain_workspace(d).cache
     return isnothing(cache) ? AdjointPressureFlux() : AdjointPressureFlux(cache.predictor)
 end
 
-@kernel function _horizontal_force_remainder!(x, y, grid, rx, ry)
+@kernel function _horizontal_force_remainder!(Fx, Fy, grid, Rx, Ry)
     i, j, k = @index(Global, NTuple)
-    @inbounds x[i, j, k] = force_remainder(i, j, k, grid, rx)
-    @inbounds y[i, j, k] = force_remainder(i, j, k, grid, ry)
+    @inbounds Fx[i, j, k] = force_remainder(i, j, k, grid, Rx)
+    @inbounds Fy[i, j, k] = force_remainder(i, j, k, grid, Ry)
 end
 
-function project_force_remainder!(d::AdjointPressureFluxDynamics, step_start, substepper, model)
+function impose_ground_constraint_on_force_remainder!(d::AdjointPressureFluxDynamics, step_start, substepper, model)
     grid = model.grid
     F = pressure_gradient_stencil(d).workspace
-    rx = StageEntryForceRemainder(Val(:x), substepper, model, step_start)
-    ry = StageEntryForceRemainder(Val(:y), substepper, model, step_start)
-    rz = StageEntryForceRemainder(Val(:z), substepper, model, step_start)
-    launch!(architecture(grid), grid, :xyz, _horizontal_force_remainder!, F.x, F.y, grid, rx, ry)
-    return project_ground!(grid, d, F.x, F.y, force_remainder, rz)
+    Rx = StageEntryForceRemainder(Val(:x), substepper, model, step_start)
+    Ry = StageEntryForceRemainder(Val(:y), substepper, model, step_start)
+    Rz = StageEntryForceRemainder(Val(:z), substepper, model, step_start)
+    launch!(architecture(grid), grid, :xyz, _horizontal_force_remainder!, F.x, F.y, grid, Rx, Ry)
+    return impose_ground_constraint!(grid, d, F.x, F.y, force_remainder, Rz)
 end
 
 # Stage assembly extends into halos, where the remainder is discarded.
@@ -769,15 +790,15 @@ end
     return AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, d) * (factor * pg + g * ρ)
 end
 
-@kernel function _weight_stage_pressure!(x, y, grid, d)
+@kernel function _weight_stage_pressure!(Fx, Fy, grid, d)
     i, j, k = @index(Global, NTuple)
-    @inbounds x[i, j, k] *= AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, d)
-    @inbounds y[i, j, k] *= AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, d)
+    @inbounds Fx[i, j, k] *= AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, d)
+    @inbounds Fy[i, j, k] *= AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, d)
 end
 
-function project_stage_forces!(grid, d::AdjointPressureFluxDynamics, F, g, factor)
+function impose_ground_constraint_on_stage_forces!(grid, d::AdjointPressureFluxDynamics, F, g, factor)
     launch!(architecture(grid), grid, :xyz, _weight_stage_pressure!, F.x, F.y, grid, d)
-    project_ground!(grid, d, F.x, F.y, stage_wall_force, d, g, factor)
+    impose_ground_constraint!(grid, d, F.x, F.y, stage_wall_force, d, g, factor)
     return nothing
 end
 
@@ -786,12 +807,12 @@ end
     return q * (∇ᶻp′(i, j, k, grid, d, ρθ′, Cᴸ) + g * ℑzᵃᵃᶠ(i, j, k, grid, ρ′))
 end
 
-@kernel function _cache_perturbation_forces!(x, y, grid, d, ρθ′, Cᴸ)
+@kernel function _cache_perturbation_forces!(Fx, Fy, grid, d, ρθ′, Cᴸ)
     i, j, k = @index(Global, NTuple)
     qx = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, d)
     qy = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, d)
-    @inbounds x[i, j, k] = qx * ∇ˣp′(i, j, k, grid, d, ρθ′, Cᴸ)
-    @inbounds y[i, j, k] = qy * ∇ʸp′(i, j, k, grid, d, ρθ′, Cᴸ)
+    @inbounds Fx[i, j, k] = qx * ∇ˣp′(i, j, k, grid, d, ρθ′, Cᴸ)
+    @inbounds Fy[i, j, k] = qy * ∇ʸp′(i, j, k, grid, d, ρθ′, Cᴸ)
 end
 
 @inline substep_cache(d, ::Val{:old}) = terrain_workspace(d).cache.old
@@ -804,7 +825,7 @@ function cache_substep_forces!(grid, d::AdjointPressureFluxDynamics, s, stage)
     ρ′ = old ? s.density_perturbation : s.density_predictor
     Cᴸ = s.linearization_pressure_coefficient
     launch!(architecture(grid), grid, :xyz, _cache_perturbation_forces!, F.x, F.y, grid, d, ρθ′, Cᴸ)
-    project_ground!(grid, d, F.x, F.y, perturbation_wall_force, d, ρθ′, Cᴸ, ρ′, terrain_workspace(d).gravity)
+    impose_ground_constraint!(grid, d, F.x, F.y, perturbation_wall_force, d, ρθ′, Cᴸ, ρ′, terrain_workspace(d).gravity)
     return nothing
 end
 
@@ -813,7 +834,7 @@ end
     @inbounds return F.x[i, j, k] + P.x[i, j, k], F.y[i, j, k] + P.y[i, j, k]
 end
 
-# The force on the relative momentum from the projected force cache `P` of the pressure state.
+# The force on the relative momentum from the force cache `P`, under the ground constraint, of the pressure state.
 @inline function vertical_pressure_force′(i, j, k, grid, d::AdjointPressureFluxDynamics, ρθ′, Cᴸ, P::NamedTuple)
     (k == 1 || k > grid.Nz) && return zero(grid)
     q = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, d)

@@ -49,8 +49,8 @@ export
     AcousticSubstepOrdering,
     TerrainRelativeFlux,
     CartesianVerticalMomentum,
-    HorizontalStepLaunch,
-    FusedHorizontalStep,
+    LaunchConfiguration,
+    FusedHorizontalMomentumUpdate,
     AcousticDampingStrategy,
     NoDivergenceDamping,
     ThermalDivergenceDamping,
@@ -120,6 +120,6 @@ include("two_sweep_acoustic_column.jl")
 include("three_sweep_acoustic_column.jl")
 include("terrain_compressible_physics.jl")
 include("adjoint_pressure_flux.jl")
-include("fused_horizontal_step.jl")
+include("fused_horizontal_momentum_update.jl")
 
 end # module

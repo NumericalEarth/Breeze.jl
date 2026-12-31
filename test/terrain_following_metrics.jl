@@ -915,9 +915,10 @@ end
     # Under LinearDecay the model stores factors: no array of grid points for the weights and couplings
     points = adjoint_geometry(grid, PointwiseGeometry())
     factors = adjoint_geometry(grid)
-    @test all(w -> w isa LevelProduct, (factors.row_below, factors.row_above, factors.ground_row, factors.lid_row, factors.x.levels, factors.y.levels))
-    @test all(w -> ndims(w) == 3 && size(w, 3) > Nz, (points.row_below, points.row_above, points.x.levels, points.y.levels))
-    @test factors.wall == points.wall && factors.x.wall == points.x.wall && factors.y.wall == points.y.wall
+    @test all(w -> w isa LevelProduct, (factors.row_below, factors.row_above, factors.ground_row, factors.lid_row,
+                                       factors.x_coupling.levels, factors.y_coupling.levels))
+    @test all(w -> ndims(w) == 3 && size(w, 3) > Nz, (points.row_below, points.row_above, points.x_coupling.levels, points.y_coupling.levels))
+    @test factors.wall == points.wall && factors.x_coupling.wall == points.x_coupling.wall && factors.y_coupling.wall == points.y_coupling.wall
 
     # The weights of grid points take differences of heights, which cancel digits in proportion to
     # the height over the difference. The factors do not, so the two agree to that rounding.
@@ -927,7 +928,7 @@ end
     ends = (topology(grid, 1) === Bounded, topology(grid, 2) === Bounded)
     for (old, new, extra, levels) in ((points.row_below, factors.row_below, (0, 0), 1:Nz), (points.row_above, factors.row_above, (0, 0), 1:Nz),
                                       (points.ground_row, factors.ground_row, (0, 0), 1:1), (points.lid_row, factors.lid_row, (0, 0), 1:1),
-                                      (points.x.levels, factors.x.levels, (ends[1], 0), 1:Nz), (points.y.levels, factors.y.levels, (0, ends[2]), 1:Nz))
+                                      (points.x_coupling.levels, factors.x_coupling.levels, (ends[1], 0), 1:Nz), (points.y_coupling.levels, factors.y_coupling.levels, (0, ends[2]), 1:Nz))
         a = [old[i, j, k] for i in 1:Nx+extra[1], j in 1:Ny+extra[2], k in levels]
         b = [new[i, j, k] for i in 1:Nx+extra[1], j in 1:Ny+extra[2], k in levels]
         @test maximum(abs, a) > 0
@@ -944,7 +945,7 @@ end
     @test maximum(abs, flux(points) .- flux(factors)) ≤ tolerance * maximum(abs, flux(points))
     value(i, j, k, grid, p) = @inbounds p[i, j, k]
     for axis in (Val(:x), Val(:y))
-        gradient(form) = [formed_pressure_gradient(form, i, j, k, grid, axis, nothing, value, p.data) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
+        gradient(form) = [formed_pressure_gradient(i, j, k, grid, form, axis, nothing, value, p.data) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
         old, new = gradient(PointwiseGeometry()), gradient(SeparableGeometry())
         # The terrain correction is the gradient less the difference along the level
         level = [skip_edge(i, j, grid, axis) ? zero(FT) :
@@ -962,7 +963,7 @@ end
         for (axis, momentum) in ((Val(:x), u), (Val(:y), v))
             skip_edge(i, j, grid, axis) && continue
             l, m = terrain_left(i, j, grid, axis)
-            G = Float64(formed_pressure_gradient(SeparableGeometry(), i, j, k, grid, axis, nothing, value, p.data))
+            G = Float64(formed_pressure_gradient(i, j, k, grid, SeparableGeometry(), axis, nothing, value, p.data))
             G -= Float64(edge_area(i, j, k, grid, axis)) * (Float64(p[i, j, k]) - Float64(p[l, m, k])) / Float64(edge_volume(i, j, k, grid, axis))
             term = Float64(momentum[i, j, k]) * Float64(edge_volume(i, j, k, grid, axis)) * G
             work += term

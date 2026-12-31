@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: field_advection_scheme, thermodynamic_density, thermodynamic_density_name
-using Breeze.CompressibleEquations: SeparateColumnLaunches, TwoSweepColumn, HorizontalStepLaunch, acoustic_substep!,
+using Breeze.CompressibleEquations: SeparateColumnLaunches, TwoSweepColumn, LaunchConfiguration, acoustic_substep!,
                                     factor_implicit_advection!, factor_vertical_solver!
 using Oceananigans
 using Oceananigans: UpdateStateCallsite
@@ -34,7 +34,7 @@ function twin_grid(FT, terrain, bounded; Nx = 8, Ny = 6, Nz = 6)
     return grid
 end
 
-function twin_model(FT, column_solve; terrain, bounded, implicit_advection, damped, horizontal_launch = nothing)
+function twin_model(FT, column_solve; terrain, bounded, implicit_advection, damped, launch_configuration = nothing)
     grid = twin_grid(FT, terrain, bounded)
 
     # The implicit halves of the vertical damping and of the sponge are in the factorization, their
@@ -42,7 +42,7 @@ function twin_model(FT, column_solve; terrain, bounded, implicit_advection, damp
     damping = damped ? ThermalDivergenceDamping(coefficient = FT(0.1), damp_vertical = true) : NoDivergenceDamping()
     sponge = damped ? UpperSponge(damping_rate = 0.2, depth = 2000) : nothing
     time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge, column_solve,
-                                                          horizontal_launch)
+                                                          launch_configuration)
     dynamics = CompressibleDynamics(time_discretization; reference_potential_temperature = 300)
 
     advection = implicit_advection ?
@@ -112,7 +112,7 @@ identical(d::Difference) = d.largest == 0 && d.smallest == 0 && isfinite(d.scale
 # allows it in other places than three separate launches do. The twins then differ by rounding:
 # on L4s (CI run 52946076140, Julia 1.11 and 1.13) at most 40 eps(FT) of a field's scale after three
 # steps, in Float32 and Float64 alike, with no bias. A race or an index error would differ by the
-# size of a substep's increment instead. `HorizontalStepLaunch`, which launches the same kernels,
+# size of a substep's increment instead. `LaunchConfiguration`, which launches the same kernels,
 # stays bit for bit on every architecture.
 const gpu_rounding_eps = 128
 rounding_level(d::Difference, FT) = isfinite(d.scale) && max(d.largest, -d.smallest) <= gpu_rounding_eps * eps(FT) * d.scale
@@ -241,19 +241,19 @@ end
 end
 
 #####
-##### `HorizontalStepLaunch` launches the kernels of the explicit horizontal step and of the gradient
+##### `LaunchConfiguration` launches the kernels of the explicit horizontal momentum update and of the gradient
 ##### stores with other blocks (and a register cap on CUDA devices): the same kernels over the same
 ##### indices, so the same bits. Blocks of 3 × 2 × 1 do not divide the 8 × 6 × 6 grid nor its 9 faces.
 #####
 
-@testset "HorizontalStepLaunch matches the default launch [$FT, $configuration]" for FT in all_float_types(),
+@testset "LaunchConfiguration matches the default launch [$FT, $configuration]" for FT in all_float_types(),
         configuration in configurations[[1, 2, end - 1, end]]
     for column_solve in (SeparateColumnLaunches(), TwoSweepColumn())
         default = twin_model(FT, column_solve; configuration...)
         configured = twin_model(FT, column_solve; configuration...,
-                                horizontal_launch = HorizontalStepLaunch(workgroup = (3, 2, 1)))
-        @test default.timestepper.substepper.horizontal_launch === nothing
-        @test configured.timestepper.substepper.horizontal_launch isa HorizontalStepLaunch
+                                launch_configuration = LaunchConfiguration(workgroup = (3, 2, 1)))
+        @test default.timestepper.substepper.launch_configuration === nothing
+        @test configured.timestepper.substepper.launch_configuration isa LaunchConfiguration
         for _ in 1:2
             time_step!(default, 2)
             time_step!(configured, 2)
@@ -265,14 +265,14 @@ end
     end
 end
 
-@testset "HorizontalStepLaunch arguments" begin
-    launch = HorizontalStepLaunch()
+@testset "LaunchConfiguration arguments" begin
+    launch = LaunchConfiguration()
     @test launch.workgroup == (128, 1, 1)
     @test launch.maximum_registers == 96
-    @test HorizontalStepLaunch(maximum_registers = nothing).maximum_registers === nothing
-    @test SplitExplicitTimeDiscretization().horizontal_launch === nothing
-    @test_throws ArgumentError HorizontalStepLaunch(workgroup = (128, 1))
-    @test_throws ArgumentError HorizontalStepLaunch(workgroup = (0, 1, 1))
-    @test_throws ArgumentError HorizontalStepLaunch(maximum_registers = 96.0)
-    @test_throws ArgumentError SplitExplicitTimeDiscretization(horizontal_launch = (128, 1, 1))
+    @test LaunchConfiguration(maximum_registers = nothing).maximum_registers === nothing
+    @test SplitExplicitTimeDiscretization().launch_configuration === nothing
+    @test_throws ArgumentError LaunchConfiguration(workgroup = (128, 1))
+    @test_throws ArgumentError LaunchConfiguration(workgroup = (0, 1, 1))
+    @test_throws ArgumentError LaunchConfiguration(maximum_registers = 96.0)
+    @test_throws ArgumentError SplitExplicitTimeDiscretization(launch_configuration = (128, 1, 1))
 end

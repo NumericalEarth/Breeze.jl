@@ -468,7 +468,7 @@ without_sponge(td::SplitExplicitTimeDiscretization) =
                                     td.open_boundary_relaxation,
                                     td.column_solve,
                                     td.substep_ordering,
-                                    td.horizontal_launch)
+                                    td.launch_configuration)
 
 # Adiabatic-balance twin dynamics (extends the solver-agnostic fallback in AtmosphereModels). The
 # sponge is always stripped — it is irreversible. The default builds the fully-explicit twin

@@ -299,16 +299,16 @@ end
                                                                      grid, dynamics, residual)
     i, j, k = @index(Global, NTuple)
     ordering = substep_ordering(dynamics)
-    ρw̃_outer = loop_vertical_momentum(ordering, i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer)
-    ρw̃_stage = loop_vertical_momentum(ordering, i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage)
-    @inbounds ρw̃′[i, j, k] = with_terrain_residual(ρw̃_outer - ρw̃_stage, i, j, k, grid, dynamics, residual)
+    ρw̃_outer = loop_vertical_momentum(i, j, k, grid, ordering, dynamics, ρu_outer, ρv_outer, ρw_outer)
+    ρw̃_stage = loop_vertical_momentum(i, j, k, grid, ordering, dynamics, ρu_stage, ρv_stage, ρw_stage)
+    @inbounds ρw̃′[i, j, k] = with_terrain_residual(i, j, k, grid, dynamics, ρw̃_outer - ρw̃_stage, residual)
 end
 
 # What the rounded start state lacks of the exact one (see `start_state_residual`), as a
 # contravariant momentum: the transform is linear.
-@inline with_terrain_residual(ρw̃′, i, j, k, grid, dynamics, ::Nothing) = ρw̃′
-@inline with_terrain_residual(ρw̃′, i, j, k, grid, dynamics, residual) =
-    ρw̃′ + loop_vertical_momentum(substep_ordering(dynamics), i, j, k, grid, dynamics, residual.ρu, residual.ρv, residual.ρw)
+@inline with_terrain_residual(i, j, k, grid, dynamics, ρw̃′, ::Nothing) = ρw̃′
+@inline with_terrain_residual(i, j, k, grid, dynamics, ρw̃′, residual) =
+    ρw̃′ + loop_vertical_momentum(i, j, k, grid, substep_ordering(dynamics), dynamics, residual.ρu, residual.ρv, residual.ρw)
 
 # The terrain flux of the horizontal momentum perturbations at the interior z-faces, read without
 # halos like the rest of the substep loop: the slope projection `acoustic_recovered_vertical_momentum`
@@ -324,12 +324,15 @@ end
 end
 
 # The same flux at an interior face, from the horizontal averages of the levels below and above
-@inline terrain_level_momentum(i, j, k, grid, ::TerrainCompressibleDynamics, ρu′, ρv′) =
-    (x = ℑxTᶜᵃᵃ(i, j, k, grid, ρu′), y = ℑyTᵃᶜᵃ(i, j, k, grid, ρv′))
+@inline function terrain_level_momentum(i, j, k, grid, ::TerrainCompressibleDynamics, ρu′, ρv′)
+    ρu′ᶜᶜᶜ = ℑxTᶜᵃᵃ(i, j, k, grid, ρu′)
+    ρv′ᶜᶜᶜ = ℑyTᵃᶜᵃ(i, j, k, grid, ρv′)
+    return (ρu = ρu′ᶜᶜᶜ, ρv = ρv′ᶜᶜᶜ)
+end
 
 @inline terrain_face_flux(i, j, k, grid, ::TerrainCompressibleDynamics, ρu′, ρv′, L⁻::NamedTuple, L⁺::NamedTuple) =
-    terrain_slope_x_ccf(i, j, k, grid) * (L⁻.x + L⁺.x) / 2 +
-    terrain_slope_y_ccf(i, j, k, grid) * (L⁻.y + L⁺.y) / 2
+    terrain_slope_x_ccf(i, j, k, grid) * (L⁻.ρu + L⁺.ρu) / 2 +
+    terrain_slope_y_ccf(i, j, k, grid) * (L⁻.ρv + L⁺.ρv) / 2
 
 validate_three_sweep_column(dynamics::TerrainCompressibleDynamics) =
     substep_ordering(dynamics) isa CartesianVerticalMomentum ||
@@ -461,7 +464,7 @@ interpolated_faces(topology, N) = 1:N
 
 # Launched where `_build_vertical_rhs!` would evaluate the gradients in place: after the predictor's
 # implicit advection and halo fill, before anything writes (ρθ)′.
-# `launch` is the `horizontal_launch` of the substepper: `nothing` for Oceananigans' `launch!`.
+# `launch` is the `launch_configuration` of the substepper: `nothing` for Oceananigans' `launch!`.
 function store_perturbation_pressure_gradients!(P::NamedTuple, substepper, model, launch = nothing)
     grid = model.grid
     Nx, Ny, Nz = size(grid)
@@ -629,7 +632,7 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
     x_parameters, y_parameters = AtmosphereModels.horizontal_momentum_tendency_kernel_parameters(model)
     launch!(arch, grid, x_parameters, _compute_stage_x_pressure_gradient!, ∇pᴸ.x, grid, dynamics)
     launch!(arch, grid, y_parameters, _compute_stage_y_pressure_gradient!, ∇pᴸ.y, grid, dynamics)
-    project_stage_forces!(grid, dynamics, ∇pᴸ, g, vertical_pressure_tendency_factor)
+    impose_ground_constraint_on_stage_forces!(grid, dynamics, ∇pᴸ, g, vertical_pressure_tendency_factor)
     fill_halo_regions!(∇pᴸ.x; only_local_halos=true)
     fill_halo_regions!(∇pᴸ.y; only_local_halos=true)
 
@@ -685,7 +688,7 @@ end
     @inbounds ∂y_p[i, j, k] = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
 end
 
-project_stage_forces!(grid, dynamics, pressure, g, factor) = nothing
+impose_ground_constraint_on_stage_forces!(grid, dynamics, pressure, g, factor) = nothing
 
 @inline function terrain_slow_flux(i, j, k, grid, dynamics, Gⁿρu, Gⁿρv)
     slope_x = terrain_slope_x_ccf(i, j, k, grid)
@@ -707,8 +710,8 @@ end
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
     ∂z_p′ = terrain_vertical_pressure_gradient(i, j, k, grid, pᴸ, pᵣ)
     ρ′ᶜᶜᶠ = terrain_vertical_buoyancy_density(i, j, k, grid, ρᴸ, ρᵣ)
-    Gⁿρw̃ = slow_loop_vertical_momentum_tendency(substep_ordering(dynamics), i, j, k, grid, dynamics, Gⁿρu, Gⁿρv, Gⁿρw)
-    horizontal_pressure_gradient = slow_terrain_pressure_projection(substep_ordering(dynamics), i, j, k, grid, dynamics, ∇pᴸ)
+    Gⁿρw̃ = slow_loop_vertical_momentum_tendency(i, j, k, grid, substep_ordering(dynamics), dynamics, Gⁿρu, Gⁿρv, Gⁿρw)
+    horizontal_pressure_gradient = slow_terrain_pressure_projection(i, j, k, grid, substep_ordering(dynamics), dynamics, ∇pᴸ)
     # Rayleigh damping of the stage-entry momentum; the acoustic perturbation half is in the column
     # tridiag. The damped variable is the **Cartesian** ρw, even though this tendency drives ρw̃:
     # ∂t(ρw̃) = ∂t(ρw) − slopeₓ ∂t(ρu) − slopeᵧ ∂t(ρv), so asking for ∂t(ρw) ⊃ −γ ρw puts −γ ρwᴸ
@@ -729,14 +732,14 @@ end
 # tendency less the terrain flux of the horizontal ones, plus the terrain projection of the
 # stage-entry horizontal pressure force. The Cartesian momentum takes neither: the horizontal
 # momentum takes both forces in Step A and the terrain flux is diagnosed from it.
-@inline slow_loop_vertical_momentum_tendency(::TerrainRelativeFlux, i, j, k, grid, dynamics, Gⁿρu, Gⁿρv, Gⁿρw) =
+@inline slow_loop_vertical_momentum_tendency(i, j, k, grid, ::TerrainRelativeFlux, dynamics, Gⁿρu, Gⁿρv, Gⁿρw) =
     @inbounds Gⁿρw[i, j, k] - terrain_slow_flux(i, j, k, grid, dynamics, Gⁿρu, Gⁿρv)
-@inline slow_loop_vertical_momentum_tendency(::CartesianVerticalMomentum, i, j, k, grid, dynamics, Gⁿρu, Gⁿρv, Gⁿρw) =
+@inline slow_loop_vertical_momentum_tendency(i, j, k, grid, ::CartesianVerticalMomentum, dynamics, Gⁿρu, Gⁿρv, Gⁿρw) =
     @inbounds Gⁿρw[i, j, k]
 
-@inline slow_terrain_pressure_projection(::TerrainRelativeFlux, i, j, k, grid, dynamics, ∇pᴸ) =
+@inline slow_terrain_pressure_projection(i, j, k, grid, ::TerrainRelativeFlux, dynamics, ∇pᴸ) =
     terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
-@inline slow_terrain_pressure_projection(::CartesianVerticalMomentum, i, j, k, grid, dynamics, ∇pᴸ) = zero(grid)
+@inline slow_terrain_pressure_projection(i, j, k, grid, ::CartesianVerticalMomentum, dynamics, ∇pᴸ) = zero(grid)
 
 @inline terrain_vertical_pressure_gradient(i, j, k, grid, p, ::Nothing) =
     ∂zᶜᶜᶠ(i, j, k, grid, p)
@@ -923,7 +926,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::TerrainCompressibleM
     ρw̃ = model.dynamics.contravariant_vertical_momentum
 
     launch!(arch, grid, :xyz, _compute_terrain_density_tendency!, Gρ, grid, model.momentum, ρw̃)
-    project_terrain_surface!(model, model.dynamics)
+    impose_ground_constraint_on_slow_tendencies!(model, model.dynamics)
 
     return nothing
 end

@@ -33,15 +33,15 @@ end
 
 @inline Base.size(a::SharedLayoutArray) = size(a.data)
 
-@inline linear_index(l::IndexLayout, i, j, k) =
+@inline linear_index(i, j, k, l::IndexLayout) =
     (i % Int32) + l.stride_y * (j % Int32) + l.stride_z * (k % Int32) + l.shift
 
 # No bounds checks: only for kernels, whose accesses are `@inbounds`.
 @inline Base.getindex(a::SharedLayoutArray, i::Integer, j::Integer, k::Integer) =
-    @inbounds a.data[linear_index(a.layout, i, j, k)]
+    @inbounds a.data[linear_index(i, j, k, a.layout)]
 
 @inline Base.setindex!(a::SharedLayoutArray, value, i::Integer, j::Integer, k::Integer) =
-    @inbounds a.data[linear_index(a.layout, i, j, k)] = value
+    @inbounds a.data[linear_index(i, j, k, a.layout)] = value
 
 @inline share_layout(layout, ::Nothing) = nothing
 @inline share_layout(layout::IndexLayout, a::AbstractArray{T, 3}) where T = SharedLayoutArray{T, typeof(parent(a))}(parent(a), layout)
