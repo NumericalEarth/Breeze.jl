@@ -345,6 +345,10 @@ droplet of the activated radius, 1 μm by default.
     # Environmental supersaturation
     S = (qᵛ - qᵛ⁺ˡ) / max(qᵛ⁺ˡ, aerosol.minimum_saturation_mass_fraction)
 
+    # Only activate when supersaturated. A branch rather than `ifelse`: the activated count costs
+    # two logarithms and an error function per mode, and most cells are not supersaturated.
+    S > ℂᶠᵒʳᵐ₃ || return (; ncnuc = zero(FT), qcnuc = zero(FT))
+
     # Diagnostic equilibrium activation count from M&G2007.
     N_activated = total_activated_number(aerosol, T, S)
 
@@ -359,12 +363,7 @@ droplet of the activated radius, 1 μm by default.
     seed_mass = 4 * FT(π) / 3 * aerosol.liquid_water_density * ℂᶠᵒʳᵐ₂^3
     qcnuc = ncnuc * seed_mass
 
-    # Only activate when supersaturated
-    is_supersaturated = S > ℂᶠᵒʳᵐ₃
-    ncnuc = ifelse(is_supersaturated, ncnuc, zero(FT))
-    qcnuc = ifelse(is_supersaturated, qcnuc, zero(FT))
-
-    return (; ncnuc, qcnuc)
+    return (; ncnuc = convert(FT, ncnuc), qcnuc = convert(FT, qcnuc))
 end
 
 # Fixed-population form: with the whole distribution as the pool the cap cannot bind

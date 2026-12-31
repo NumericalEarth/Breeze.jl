@@ -295,11 +295,13 @@ end
                                                    qᵛ, qᵛ⁺ˡ, ξˡ, T, ρ)
     FT = typeof(ρ)
     S = (qᵛ - qᵛ⁺ˡ) / max(qᵛ⁺ˡ, aerosol.minimum_saturation_mass_fraction)
+    seed_mass = 4 * FT(π) / 3 * aerosol.liquid_water_density * aerosol.activated_droplet_radius^3
+    relaxation = 1 / aerosol.activation_timescale
+    # A branch rather than `ifelse`: see `aerosol_activation_rate`.
+    S > aerosol.activation_supersaturation_threshold ||
+        return (; mass = zero(FT) * seed_mass, number = zero(FT), relaxation)
     ñ = max(0, ñ)
     target = min(total_activated_number(aerosol, T, S), ñ + max(0, activation_pool(aerosol, ℳ.nᵃ)))
-    number = max(0, AM.implicit_relaxation_rate(ñ, target, 1 / aerosol.activation_timescale, Δt))
-    seed_mass = 4 * FT(π) / 3 * aerosol.liquid_water_density * aerosol.activated_droplet_radius^3
-    supersaturated = S > aerosol.activation_supersaturation_threshold
-    number = ifelse(supersaturated, number, zero(FT))
-    return (; mass = number * seed_mass, number, relaxation = 1 / aerosol.activation_timescale)
+    number = convert(FT, max(0, AM.implicit_relaxation_rate(ñ, target, relaxation, Δt)))
+    return (; mass = number * seed_mass, number, relaxation)
 end
