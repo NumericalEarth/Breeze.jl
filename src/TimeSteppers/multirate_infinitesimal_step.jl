@@ -1201,7 +1201,14 @@ end
 
 # With two registers the build has added the whole tendency to `Gⁿ`, and the scalars' update is all that reads
 # their forcing after the loop: it adds the increment's part itself, in one pass over the fields instead of two.
-assemble_scalar_forcings!(::TwoRegisterStorage, ts, model, Δt, names) = nothing
+# What is left to do is to clear the scalars' fluxes from the horizontal momentum tendencies (see
+# `whole_scalar_tendencies`): no kernel computes a tendency on the last face of a bounded direction, which must
+# stay zero, since over terrain the vertical momentum tendency interpolates from it.
+function assemble_scalar_forcings!(::TwoRegisterStorage, ts, model, Δt, names)
+    fill!(parent(ts.Gⁿ.ρu), 0)
+    fill!(parent(ts.Gⁿ.ρv), 0)
+    return nothing
+end
 
 scalar_stage_forcing(ts::MultirateInfinitesimalStep, model, name) =
     scalar_stage_forcing(ts.scalar_tendencies, ts.storage, ts, model, name)
@@ -1548,8 +1555,8 @@ post_loop_scalar_tendency_kernel(::TwoRegisterStorage, ts, model) =
 whole_scalar_tendencies(::ReactantState, ts, model) = add_scalar_tendency! # face fluxes are not timed there
 
 # The loop has used up the momentum tendencies, and `update_state!` builds them anew, so their fields hold the
-# scalars' fluxes in between. Over terrain, the loop's perturbation pressure gradients, which every substep
-# writes before it reads them, hold the horizontal mass fluxes of the air.
+# scalars' fluxes in between; `assemble_scalar_forcings!` clears them. Over terrain, the loop's perturbation
+# pressure gradients, which every substep writes before it reads them, hold the horizontal mass fluxes of the air.
 function whole_scalar_tendencies(arch, ts, model)
     (; ρu, ρv, ρw) = ts.Gⁿ
     gradients = ts.substepper.perturbation_pressure_gradient

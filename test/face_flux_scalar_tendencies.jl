@@ -76,3 +76,30 @@ end
     @test maximum(abs, Ga .- Gaʳ) ≤ 200 * eps(FT) * maximum(abs, Gaʳ)
     @test Gb == Gbʳ # without bounds, the same kernel
 end
+
+# The scalars' fluxes borrow the fields of the momentum tendencies, and wind through open sides leaves fluxes on the
+# last faces, where no momentum tendency is computed but the terrain's vertical momentum tendency reads.
+# A passive tracer cannot change the flow, whichever scheme advects it.
+@testset "Face fluxes leave no trace in the momentum with open sides over terrain [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    function flow_through_open_sides(tracer_advection)
+        z = TerrainFollowingVerticalDiscretization(collect(range(0, 6000, length=13)); formulation=LinearDecay())
+        grid = RectilinearGrid(default_arch, FT; size=(8, 8, 12), halo=(5, 5, 5), x=(0, 16000), y=(0, 16000), z,
+                               topology=(Bounded, Bounded, Bounded))
+        materialize_terrain!(grid, (x, y) -> (x + y) / 80)
+        inflow = NormalFlowBoundaryCondition(10)
+        boundary_conditions = (ρu = FieldBoundaryConditions(west=inflow, east=inflow), ρv = FieldBoundaryConditions(south=inflow, north=inflow))
+        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+        model = AtmosphereModel(grid; dynamics, boundary_conditions, tracers = :ρa, momentum_advection = WENO(FT; order=5),
+                                scalar_advection = (ρθ = WENO(FT; order=5), ρa = tracer_advection), timestepper = :MultirateInfinitesimalStep)
+        set!(model; θ=300, ρ=model.dynamics.reference_state.density, ρu=10, ρv=10)
+        set!(model.tracers.ρa, 1/2)
+        foreach(_ -> time_step!(model, 2), 1:3)
+        return map(c -> Array(interior(c)), model.momentum)
+    end
+
+    bounded = flow_through_open_sides(WENO(FT; order=5, bounds=(0, 1)))
+    unbounded = flow_through_open_sides(WENO(FT; order=5))
+    @test maximum(abs, unbounded.ρw) > 0
+    @test bounded == unbounded
+end
