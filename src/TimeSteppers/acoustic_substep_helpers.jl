@@ -27,7 +27,7 @@ using Breeze.AtmosphereModels:
     tracer_specific_to_density!
 
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
-                                     compute_transport_density_tendency!, scalar_state_dry_density
+                                     compute_transport_density_tendency!, scalar_state_dry_density, open_sides
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics
 
 const TerrainCompressibleAcousticModel =
@@ -92,13 +92,9 @@ tendency_transport_velocities(model) =
 # tracers), followed by their implicit solves over `Δt_stage`. `kernel_Δt` is `Δt_stage` as the
 # kernels take it (`kernel_time_step`).
 function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
-    grid = model.grid
-    arch = grid.architecture
     U⁰ = stage_start_state(model.timestepper, model)
-    Gⁿ = model.timestepper.Gⁿ
     prognostic = prognostic_fields(model)
-    names = keys(prognostic)
-    acoustic_names = acoustic_prognostic_names(model)
+    names = scalar_prognostic_names(model)
 
     # Water species and tracers advect as mass fractions of the total density ρ = ρᵈ + Σρˣ
     # (see `scalar_tendency`), so the implicit solve is weighted with the same density; only
@@ -111,37 +107,30 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     ρ = scalar_implicit_density(model)
     velocities = tendency_transport_velocities(model)
     implicit_solver = model.timestepper.implicit_solver
-    implicit_requests = []
 
-    for (field_number, (name, u, u⁰, G)) in enumerate(zip(names, prognostic, U⁰, Gⁿ))
-        name ∈ acoustic_names && continue
-
-        key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
-        launch_rk3_substep!(rounding, arch, grid, u, u⁰, G, kernel_Δt, key)
-
-        field_index = closure_scalar_index(model, name)
-        advection = field_advection_scheme(model.advection, name)
-
-        # Guarded on the solver rather than on `needs_implicit_solver(advection)`; see the note in
-        # ssp_runge_kutta_3.jl for why that predicate would drop the mass-flux weighting.
-        if !isnothing(implicit_solver)
-            # The explicit tendency advected this species with the full transport velocity —
-            # dynamical plus microphysical (terminal) — so the implicit half must split the
-            # same combined velocity, or precipitating species lose the withheld fraction of
-            # their sedimentation flux wherever the split engages (issue #914);
-            # `implicit_advection_velocities` forms that sum and lets the implicit remainder
-            # carry sedimenting condensate out through the bottom.
-            w = implicit_advection_velocities(model.dynamics, velocities, name,
-                                              model.microphysics, model.microphysical_fields)
-            push!(implicit_requests, (u, field_index, implicit_step_scheme(advection), w))
-        end
-    end
+    explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
 
     # The scalars' implicit solves, several fields per column thread, once every scalar has taken
     # its explicit update: no scalar's implicit coefficients depend on another scalar.
     # The solvers and their scratch are per region; a tuple of requests is split into regions.
+    # Guarded on the solver rather than on `needs_implicit_solver(advection)`; see the note in
+    # ssp_runge_kutta_3.jl for why that predicate would drop the mass-flux weighting.
     if !isnothing(implicit_solver)
-        @apply_regionally scalar_implicit_steps!(Tuple(implicit_requests), model.timestepper.substepper, implicit_solver,
+        # The explicit tendency advected each species with the full transport velocity —
+        # dynamical plus microphysical (terminal) — so the implicit half must split the
+        # same combined velocity, or precipitating species lose the withheld fraction of
+        # their sedimentation flux wherever the split engages (issue #914);
+        # `implicit_advection_velocities` forms that sum and lets the implicit remainder
+        # carry sedimenting condensate out through the bottom.
+        implicit_requests = map(map(Val, names)) do name_val
+            name = unval(name_val)
+            advection = field_advection_scheme(model.advection, name)
+            w = implicit_advection_velocities(model.dynamics, velocities, name,
+                                              model.microphysics, model.microphysical_fields)
+            return (prognostic[name], closure_scalar_index(model, name), implicit_step_scheme(advection), w)
+        end
+
+        @apply_regionally scalar_implicit_steps!(implicit_requests, model.timestepper.substepper, implicit_solver,
                                                  model.closure, model.closure_fields, model.clock, fields(model),
                                                  kernel_Δt, ρ)
     end
@@ -154,6 +143,71 @@ function scalar_substep!(model, Δt_stage, kernel_Δt, rounding)
     # step (a first-order splitting difference).
     isnothing(model.timestepper.implicit_solver) ||
         implicit_sedimentation_step!(model, Δt_stage, velocities, model.formulation, ρ)
+
+    rescale_boundary_scalars!(model.timestepper.substepper.boundary_density_increments, model, prognostic, names)
+    return nothing
+end
+
+# The scalar fluxes and their implicit solves do not carry the dry mass imposed by wall
+# relaxation. Scale every scalar density by the same ratio as dry density, preserving the
+# transported mixing ratios without prescribing a wall value for each cloud species.
+rescale_boundary_scalars!(::Nothing, model, prognostic, names) = nothing
+
+function rescale_boundary_scalars!(δρ, model, prognostic, names)
+    grid = model.grid
+    arch = architecture(grid)
+    Nx, Ny, Nz = size(grid)
+    west, east, south, north = open_sides(model.momentum.ρu, model.momentum.ρv)
+    scalars = Tuple(prognostic[names])
+    args = (scalars, model.dynamics.dry_density, δρ, Nx, Ny)
+
+    # The x strips own shared corners. Each boundary cell takes the sum of the increments once.
+    west && launch!(arch, grid, KernelParameters(1:1, 1:Ny, 1:Nz), _rescale_boundary_scalars!, args...)
+    if east && (!west || Nx > 1)
+        launch!(arch, grid, KernelParameters(Nx:Nx, 1:Ny, 1:Nz), _rescale_boundary_scalars!, args...)
+    end
+    ix = (1 + west):(Nx - east)
+    isempty(ix) && return nothing
+    south && launch!(arch, grid, KernelParameters(ix, 1:1, 1:Nz), _rescale_boundary_scalars!, args...)
+    if north && (!south || Ny > 1)
+        launch!(arch, grid, KernelParameters(ix, Ny:Ny, 1:Nz), _rescale_boundary_scalars!, args...)
+    end
+    return nothing
+end
+
+@kernel function _rescale_boundary_scalars!(scalars, ρᵈ, δρ, Nx, Ny)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ρ = ρᵈ[i, j, k]
+        Δρ = (ifelse(i == 1,  δρ.west[1, j, k],  zero(ρ)) +
+              ifelse(i == Nx, δρ.east[1, j, k],  zero(ρ)) +
+              ifelse(j == 1,  δρ.south[i, 1, k], zero(ρ)) +
+              ifelse(j == Ny, δρ.north[i, 1, k], zero(ρ)))
+        transported = ρ - Δρ
+        # A mixing ratio is undefined without air. Leave invalid states visible to diagnostics.
+        valid = (transported > 0) & (ρ > 0)
+        factor = ifelse(valid, ρ, one(ρ)) / ifelse(valid, transported, one(ρ))
+        for scalar in scalars
+            scalar[i, j, k] *= factor
+        end
+    end
+end
+
+# The explicit updates u = u⁰ + Δt G of `scalar_substep!`. A function barrier: the start state `U⁰`
+# is of a different type at the first stage of a multirate step than at the others
+# (`stage_start_state`), so the caller can only split on it, and the loop is compiled for each.
+# A field's number is its position among all the prognostics (`rounding_key`).
+function explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
+    grid = model.grid
+    arch = grid.architecture
+    Gⁿ = model.timestepper.Gⁿ
+    prognostic = prognostic_fields(model)
+
+    foreach_name(names) do name_val
+        name = unval(name_val)
+        key = rounding_key(rounding, model.clock.iteration, model.clock.stage, name_position(name, keys(prognostic)))
+        launch_rk3_substep!(rounding, arch, grid, prognostic[name], U⁰[name], Gⁿ[name], kernel_Δt, key)
+    end
 
     return nothing
 end
@@ -186,7 +240,7 @@ acoustic_prognostic_names(model) = tuple(keys(dynamics_prognostic_fields(model.d
                                          thermodynamic_density_name(model.formulation))
 
 # The prognostics `scalar_substep!` advances: every one the acoustic substep loop does not.
-scalar_prognostic_names(model) = filter(name -> name ∉ acoustic_prognostic_names(model), keys(prognostic_fields(model)))
+scalar_prognostic_names(model) = select_names(name -> name ∉ acoustic_prognostic_names(model), keys(prognostic_fields(model)))
 
 #####
 ##### When the moisture and tracer tendencies are built: before or after the stage's acoustic loop
@@ -255,7 +309,8 @@ keep_previous_scalar_tendencies!(::Nothing, model) = nothing
 
 function keep_previous_scalar_tendencies!(previous_tendencies, model)
     Gⁿ = model.timestepper.Gⁿ
-    for name in moisture_forcing_names(model.microphysics)
+    foreach_name(moisture_forcing_names(model.microphysics)) do name_val
+        name = unval(name_val)
         copyto!(parent(previous_tendencies[name]), parent(Gⁿ[name]))
     end
     return nothing
@@ -271,9 +326,7 @@ prepare_scalar_tendencies!(::PreLoopScalarTendencies, model) = nothing
 
 function prepare_scalar_tendencies!(::PostLoopScalarTendencies, model)
     Gⁿ = model.timestepper.Gⁿ
-    for name in scalar_prognostic_names(model)
-        fill!(parent(Gⁿ[name]), 0)
-    end
+    foreach_name(name_val -> fill!(parent(Gⁿ[unval(name_val)]), 0), scalar_prognostic_names(model))
     return nothing
 end
 

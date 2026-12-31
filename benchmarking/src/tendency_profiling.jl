@@ -19,17 +19,21 @@
                        backend::AbstractString = "reactant",
                        mode::AbstractString = "tendency",
                        raise = true,
+                       optimize = true,
                        verbose = true)
 
 Time `tendency!(args...)` on the architecture of `grid`. `args` is the argument
 tuple for `tendency!` — e.g. `(Gc, grid, advection, U, c)` from
 `scalar_tendency_problem`, or `(model,)` from `model_tendency_problem`. On a
-`ReactantState` grid the call is compiled with `Reactant.@compile raise=raise
-raise_first=raise sync=true` (compile time recorded separately, broken down into
-tracing / MLIR / XLA stages by `timed_reactant_compile`) and profiled via
-`Reactant.Profiler.@timed`. On a vanilla grid it is run eagerly and timed over
-`nrepeat` calls with device synchronization (no Reactant compile). When
-`profile_dir` is set, the Reactant profiler writes its xprof trace files there.
+`ReactantState` grid the call is compiled with `Reactant.@compile` using
+`baseline_compile_options(; raise, raise_first = raise, optimization_passes = optimize)`
+(compile time recorded separately, broken down into tracing / MLIR / XLA stages by
+`timed_reactant_compile`) and profiled via `Reactant.Profiler.@timed`.
+`optimize = :kernelad` selects Reactant's kernel AD pipeline, which, with
+`raise = false`, keeps the kernels as kernel calls. On a
+vanilla grid it is run eagerly and timed over `nrepeat` calls with device
+synchronization (no Reactant compile). When `profile_dir` is set, the Reactant
+profiler writes its xprof trace files there.
 
 Returns a `BenchmarkResult` tagged with `mode`, where `time_per_step_seconds` is
 the mean wall time of one tendency evaluation and `grid_points_per_second` is the
@@ -42,6 +46,7 @@ function benchmark_tendency(tendency!, args, grid;
                             backend::AbstractString = "reactant",
                             mode::AbstractString = "tendency",
                             raise = true,
+                            optimize = true,
                             profile_dir = nothing,
                             verbose = true)
 
@@ -65,9 +70,10 @@ function benchmark_tendency(tendency!, args, grid;
         # it. Passing the already-compiled thunk makes @timed profile it
         # directly (it special-cases `::Reactant.Compiler.Thunk`). `runtime_ns`
         # is the mean over `nrepeat`.
-        verbose && @info "  Compiling tendency with Reactant (raise=$raise)..."
+        verbose && @info "  Compiling tendency with Reactant (raise=$raise, optimize=$optimize)..."
+        compile_options = baseline_compile_options(; raise, raise_first = raise, optimization_passes = optimize)
         compiled!, compile_timings = timed_reactant_compile() do
-            Reactant.@compile raise=raise raise_first=raise sync=true tendency!(args...)
+            Reactant.@compile compile_options=compile_options tendency!(args...)
         end
         # `profile_dir` (when set) directs the xprof trace files there; when
         # `nothing`, the profiler uses its default scratch directory.
@@ -127,6 +133,7 @@ function benchmark_tendency(tendency!, args, grid;
         compile_timings.mlir,
         compile_timings.xla,
         gpu_memory_used,
+        nothing,     # peak_gpu_memory_bytes is measured only for Reactant time stepping
         gc_time_seconds,
         allocated_bytes_per_step,
         allocations_per_step,

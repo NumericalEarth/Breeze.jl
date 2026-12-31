@@ -70,6 +70,7 @@ export
     stage_starts_from_initial_state,
     initial_state_fields,
     stage_time_step,
+    stage_elapsed_time,
     separate_stage_tendencies,
     accumulated_tendency,
     stage_interval_is_known,
@@ -84,6 +85,7 @@ export
     grid_moisture_fractions,
     update_microphysical_fields!,
     update_microphysical_auxiliaries!,
+    update_microphysical_column_auxiliaries!,
     aerosol_field_names,
     initial_aerosol_number,
     initial_aerosol_number_density,
@@ -165,7 +167,7 @@ export
     # Radiation schedules that the architecture can evaluate
     validate_schedule
 
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, foreach_name, name_position, unval
 
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS
 using Adapt: Adapt, adapt

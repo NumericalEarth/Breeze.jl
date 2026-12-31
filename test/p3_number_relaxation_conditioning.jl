@@ -22,7 +22,7 @@ const PPP = Breeze.Microphysics.PredictedParticleProperties
 ##### The relaxation of a number into its size bounds
 #####
 
-@testset "Relaxation of a number into its size bounds [$FT]" for FT in (Float32, Float64)
+@testset "Relaxation of a number into its size bounds [$FT]" for FT in test_float_types()
     τ = FT(10)
     lower, upper = FT(2), FT(5)
     field = fill(zero(FT), 1, 1, 1)

@@ -490,9 +490,53 @@ end
         @test pⁱ_flatau ≈ pⁱ_cc rtol=FT(0.05)
     end
 
-    # far below the fit range the argument is clamped rather than extrapolated
-    @test saturation_vapor_pressure(FT(150), thermo_flatau, PlanarLiquidSurface()) ==
-          saturation_vapor_pressure(FT(193.16), thermo_flatau, PlanarLiquidSurface())
+    # Below the fits' range (Tₘ = 193.16 K) the pressure follows a Clausius–Clapeyron tail that
+    # matches the polynomial's value and slope at Tₘ. Regression for a constant clamp, which made
+    # the saturation specific humidity at fixed density fall with warming below Tₘ.
+    Tₘ = flatau.reference_temperature - flatau.minimum_temperature_offset
+    # Float32 rounding in the polynomial near Tₘ is about 10⁻⁴ Pa, so take wider differences there
+    δ = FT == Float64 ? FT(1e-2) : FT(1e-1)
+    slope_rtol = FT == Float64 ? FT(0.05) : FT(0.2)
+    ρ = FT(0.2) # near the tropical tropopause
+    for surface in (PlanarLiquidSurface(), PlanarIceSurface(), PlanarMixedPhaseSurface(FT(0.3)))
+        pᵛ⁺(T) = saturation_vapor_pressure(T, thermo_flatau, surface)
+
+        # continuity and matching one-sided slopes at the junction
+        @test pᵛ⁺(Tₘ - δ / 100) ≈ pᵛ⁺(Tₘ) rtol=FT(1e-3)
+        left_slope = (pᵛ⁺(Tₘ) - pᵛ⁺(Tₘ - δ)) / δ
+        right_slope = (pᵛ⁺(Tₘ + δ) - pᵛ⁺(Tₘ)) / δ
+        @test left_slope > 0
+        @test right_slope > 0
+        @test left_slope ≈ right_slope rtol=slope_rtol
+
+        # positive and increasing below Tₘ, vanishing toward absolute zero
+        Ts = FT.((100, 150, 170, 180, 185, 190, 192, 193, 194, 195, 200))
+        ps = pᵛ⁺.(Ts)
+        @test all(>(0), ps)
+        @test issorted(ps) && allunique(ps)
+        @test 0 <= pᵛ⁺(FT(20)) < pᵛ⁺(FT(100)) * eps(FT)
+
+        # the saturation specific humidity at fixed density increases with temperature
+        qᵛ⁺ = [Breeze.Thermodynamics.saturation_specific_humidity(T, ρ, thermo_flatau, surface) for T in Ts]
+        @test issorted(qᵛ⁺) && allunique(qᵛ⁺)
+    end
+
+    # The tail stays near the integrated Clausius–Clapeyron ice curve across the tropical
+    # tropopause (the polynomial is already 6 % high at Tₘ); the constant clamp was 11× high at 180 K.
+    for T in FT.((180, 185, 190))
+        pⁱ_flatau = saturation_vapor_pressure(T, thermo_flatau, PlanarIceSurface())
+        pⁱ_cc = saturation_vapor_pressure(T, thermo_cc, PlanarIceSurface())
+        @test pⁱ_flatau ≈ pⁱ_cc rtol=FT(0.35)
+    end
+
+    # The tail's exponent is computed at construction in Float64. Evaluated in Float32 at Tₘ, where the
+    # polynomial cancels to 10⁻⁵ of its largest term, it was 1.6 % off for ice, which put the
+    # Float32 tail 14 % off at 150 K. What remains is the ~1 % rounding of the polynomial at Tₘ.
+    thermo_flatau64 = ThermodynamicConstants(Float64; saturation_vapor_pressure=FlatauPolynomial(Float64))
+    for surface in (PlanarLiquidSurface(), PlanarIceSurface()), T in FT.((120, 150, 180))
+        @test saturation_vapor_pressure(T, thermo_flatau, surface) ≈
+              saturation_vapor_pressure(Float64(T), thermo_flatau64, surface) rtol=0.015
+    end
 
     # mixed-phase surface: λ-weighted blend of the liquid and ice polynomials. Regression for a
     # missing `saturation_vapor_pressure(..., ::PlanarMixedPhaseSurface)` method — without it,
@@ -513,8 +557,9 @@ end
     surface = PlanarMixedPhaseSurface(FT(0.4))
     # Broadcasting over a device array compiles a kernel that calls the mixed-phase SVP. On a GPU this
     # is the exact codegen that failed (InvalidIRError from a dynamic MethodError throw) when the
-    # PlanarMixedPhaseSurface method was missing — SaturationAdjustment uses it every step.
-    Ts = Oceananigans.Architectures.on_architecture(default_arch, collect(FT, 250:5:290))
+    # PlanarMixedPhaseSurface method was missing — SaturationAdjustment uses it every step. The
+    # temperatures include the Clausius–Clapeyron tail below 193.16 K.
+    Ts = Oceananigans.Architectures.on_architecture(default_arch, collect(FT, 170:5:290))
     p = saturation_vapor_pressure.(Ts, Ref(thermo), Ref(surface))
     @test all(isfinite, Array(p))
 end

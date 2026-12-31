@@ -676,14 +676,16 @@ Maximum supersaturation (dimensionless, e.g., 0.01 = 1% supersaturation)
 
     ξ = pᵛ⁺ / pᵛ⁺ⁱ
 
-    # Phase-relaxation corrected Sᵐᵃˣ (Eq. A13 in Korolev and Mazin 2003)
-    # Use safe denominator conditioned on w > 0 to avoid NaN
+    # Phase-relaxation corrected Sᵐᵃˣ (Eq. A13 in Korolev and Mazin 2003).
+    # The denominator vanishes in a rising parcel with no vapor and no condensate
+    # (α = 0, Kˡ = Kⁱ = 0); no supersaturation develops there.
     denominator = α * w + (Kˡ + Kⁱ * ξ) * Sᵐᵃˣ₀
-    safe_denominator = ifelse(w > zero(FT), denominator, one(FT))
+    activating = (w > zero(FT)) & (denominator != zero(FT))
+    safe_denominator = ifelse(activating, denominator, one(FT))
     Sᵐᵃˣ_computed = Sᵐᵃˣ₀ * (α * w - Kⁱ * (ξ - 1)) / safe_denominator
 
     # Activation only occurs with positive updraft velocity
-    Sᵐᵃˣ = ifelse(w > zero(FT), Sᵐᵃˣ_computed, zero(FT))
+    Sᵐᵃˣ = ifelse(activating, Sᵐᵃˣ_computed, zero(FT))
 
     return max(zero(FT), Sᵐᵃˣ)
 end

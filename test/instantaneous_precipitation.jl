@@ -198,6 +198,8 @@ end
         @test Array(interior(model.dynamics.dry_density)) == ρd
         @test all(ρt1 .< ρt)
         @test ρt1 ≈ ρt .- Δt .* prate rtol = roundtrip_tolerance
+        @test Array(interior(model.microphysical_fields.radiative_liquid_density)) ≈ Δt .* prate
+        @test all(iszero, Array(interior(model.microphysical_fields.radiative_ice_density)))
         @test prate ≈ (ρq0 .- ρq1) ./ Δt rtol = roundtrip_tolerance
     end
 
@@ -211,6 +213,9 @@ end
         prate = Array(interior(model.microphysical_fields.precipitation_rate))
         @test all(prate .> 0)
     end
+
+    @test_throws ArgumentError InstantaneousPrecipitation(FT; cloud_time_scale=-1)
+    @test_throws ArgumentError InstantaneousPrecipitation(FT; cloud_time_scale=Inf)
 
     @testset "subsaturated ⇒ no-op" begin
         model = build_model(0.001)

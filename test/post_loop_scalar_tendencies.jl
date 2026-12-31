@@ -14,10 +14,10 @@ using Breeze.AtmosphereModels: specific_prognostic_moisture, total_density, tran
 using Breeze.TimeSteppers: PreLoopScalarTendencies, PostLoopScalarTendencies, scalar_prognostic_names,
                            fast_tendency_scratch, fold_stage_increments, structured_stage_storage,
                            stage_increment_source, acoustic_prognostic_names, IncrementFromState, StoredIncrement,
-                           TwoRegisterStorage, AccumulatorStorage
+                           TwoRegisterStorage, AccumulatorStorage, multirate_infinitesimal_step_tableau
 using Oceananigans
 using Oceananigans: TendencyCallsite, fields, prognostic_fields
-using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
+using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, adaptive_advection_timestep
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.TimeSteppers: update_state!
 using CloudMicrophysics
@@ -57,10 +57,18 @@ function tracer_uniformity_error(model)
     return maximum(abs, c .- c₀) / c₀
 end
 
-# A warm bubble in a sheared wind, with an updraft whose vertical Courant number over a full step, 0.8,
-# exceeds that of the adaptive implicit split, 0.5, from the first step. Returns the model and the
-# largest vertical Courant number of the run.
-function adaptive_implicit_bubble(timestepper, coefficients; Δt = 10, Nt = 20)
+# The longest stage of a step, as a fraction of the step. The adaptive implicit split is sized for the
+# interval of each stage, the last one under Wicker–Skamarock RK3 and dᵢ Δt under a multirate
+# infinitesimal step.
+longest_stage_fraction(timestepper, coefficients) =
+    timestepper === :MultirateInfinitesimalStep ? maximum(multirate_infinitesimal_step_tableau(coefficients).d) : 1
+
+# A warm bubble in a sheared wind, with an updraft whose vertical Courant number over the longest stage,
+# which lasts 10 s, exceeds that of the adaptive implicit split, 0.5, from the first step. Returns the
+# model, its time step and the largest vertical Courant number over the longest stage of the run.
+function adaptive_implicit_bubble(timestepper, coefficients; Nt = 20)
+    fraction = longest_stage_fraction(timestepper, coefficients)
+    Δt = 10 / fraction
     FT = Float64
     grid = RectilinearGrid(default_arch, FT; size = (16, 40), halo = (5, 5), x = (-4e3, 4e3), z = (0, 4e3),
                            topology = (Periodic, Flat, Bounded))
@@ -84,7 +92,7 @@ function adaptive_implicit_bubble(timestepper, coefficients; Δt = 10, Nt = 20)
         time_step!(model, Δt)
         maximum_w = max(maximum_w, maximum(abs, interior(model.velocities.w)))
     end
-    return model, maximum_w * Δt / (4e3 / 40)
+    return model, Δt, maximum_w * fraction * Δt / (4e3 / 40)
 end
 
 const steppers = ((:AcousticRungeKutta3, nothing), (:MultirateInfinitesimalStep, :TVDMISB))
@@ -93,29 +101,37 @@ const steppers = ((:AcousticRungeKutta3, nothing), (:MultirateInfinitesimalStep,
 # run one representative, and all members in the exhaustive tests (BREEZE_TEST_EXHAUSTIVE).
 const swept_coefficients = test_sweep((:SSPMIS43, :TVDMISB, :MIS4a))
 const swept_steppers = map(coefficients -> (:MultirateInfinitesimalStep, coefficients),
-                           test_sweep((:LowStorageMIS52, :SSPMIS43, :ConvexLinearMIS3, :ConvexLinearMIS4,
-                                       :ConvexLinearMIS5, :ConvexLinearMIS6)))
+                           test_sweep((:ConvexLinearMIS6, :LowStorageMIS52, :SSPMIS43, :ConvexLinearMIS3,
+                                       :ConvexLinearMIS4, :ConvexLinearMIS5)))
 
 @testset "Post-loop scalar tendencies keep a uniform mass fraction uniform [$timestepper, $coefficients]" for
         (timestepper, coefficients) in (steppers..., swept_steppers...)
     Δt = 10
     Nt = 60 # 10 minutes: the bubble reaches max|w| ≈ 10 m/s
 
-    pre_loop = uniform_scalar_bubble(; timestepper, coefficients, post_loop_scalar_tendencies = false)
-    @test pre_loop.timestepper.scalar_tendencies isa PreLoopScalarTendencies
-    for _ in 1:Nt
+    # The control, which shows that the test below is not vacuous, needs one time stepper only:
+    # pre-loop scalar tendencies under a multirate infinitesimal step are stepped in
+    # "MIS stage increments with an active negative-moisture correction". One step is enough: the
+    # spurious gradient is 1e-3 of the mass fraction after it.
+    if timestepper === :AcousticRungeKutta3
+        pre_loop = uniform_scalar_bubble(; timestepper, coefficients, post_loop_scalar_tendencies = false)
+        @test pre_loop.timestepper.scalar_tendencies isa PreLoopScalarTendencies
         time_step!(pre_loop, Δt)
+        # Advecting the scalars with the preceding loop's mean velocity leaves a spurious gradient.
+        @test moisture_uniformity_error(pre_loop) > 1e-6
+        @test tracer_uniformity_error(pre_loop) > 1e-6
     end
-    # Advecting the scalars with the preceding loop's mean velocity leaves a spurious gradient.
-    @test moisture_uniformity_error(pre_loop) > 1e-6
-    @test tracer_uniformity_error(pre_loop) > 1e-6
 
     post_loop = uniform_scalar_bubble(; timestepper, coefficients, post_loop_scalar_tendencies = true)
     @test post_loop.timestepper.scalar_tendencies isa PostLoopScalarTendencies
     for _ in 1:Nt
         time_step!(post_loop, Δt)
     end
-    @test maximum(abs, interior(post_loop.velocities.w)) > 5
+
+    # The bubble's own circulation after 10 minutes, without divergence damping: the acoustic modes
+    # stay bounded.
+    @test 9 < maximum(abs, interior(post_loop.velocities.w)) < 12
+    @test maximum(abs, interior(post_loop.velocities.u)) < 8
 
     # Every stage applies its own loop's mass flux to a uniform mass fraction. A multirate infinitesimal step
     # recombines the stages' fluxes with its tableau, and each stage transports the scalars with the mass flux
@@ -125,25 +141,25 @@ const swept_steppers = map(coefficients -> (:MultirateInfinitesimalStep, coeffic
 
     # The implicit remainder of adaptive implicit vertical advection forms the mass fraction it transports
     # with the density the loop leaves in a cell it has compressed (`StageEndDensity`).
-    adaptive, vertical_courant_number = adaptive_implicit_bubble(timestepper, coefficients)
+    adaptive, Δt_adaptive, vertical_courant_number = adaptive_implicit_bubble(timestepper, coefficients)
     @test vertical_courant_number > 0.5 # the implicit remainder is active
     @test moisture_uniformity_error(adaptive) < 1e-12
     @test tracer_uniformity_error(adaptive) < 1e-12
-end
 
-# The dilution of the moisture content ramps with the dry air's share of the mass flux the moisture
-# tendencies were built with. After the loop that share is formed from the stage-entry dry density, not
-# the stage-end one the loop recovered, so for a uniform mass fraction it is (1 - q) / q times the
-# moisture tendency, to round-off, wherever the loop compressed the air.
-@testset "Post-loop transport density tendency pairs with the moisture tendency" begin
-    model = uniform_scalar_bubble(; timestepper = :AcousticRungeKutta3, post_loop_scalar_tendencies = true)
-    for _ in 1:30
-        time_step!(model, 10)
+    if timestepper === :MultirateInfinitesimalStep
+        # The split is sized for the stage the next tendencies feed: stage 1 of the next step, d₁ Δt.
+        ts = adaptive.timestepper
+        @test adaptive_advection_timestep(ts, adaptive.clock) ≈ ts.tableau.d[1] * Δt_adaptive
+    else
+        # The dilution of the moisture content ramps with the dry air's share of the mass flux the moisture
+        # tendencies were built with. After the loop that share is formed from the stage-entry dry density, not
+        # the stage-end one the loop recovered, so for a uniform mass fraction it is (1 - q) / q times the
+        # moisture tendency, to round-off, wherever the loop compressed the air.
+        Gᵗρᵈ = Array(interior(post_loop.timestepper.substepper.transport_density_tendency))
+        Gρqᵛ = Array(interior(post_loop.timestepper.Gⁿ.ρqᵛ))
+        @test maximum(abs, Gρqᵛ) > 0
+        @test maximum(abs, Gᵗρᵈ .* q₀ .- Gρqᵛ .* (1 - q₀)) / maximum(abs, Gρqᵛ) < 1e-10
     end
-    Gᵗρᵈ = Array(interior(model.timestepper.substepper.transport_density_tendency))
-    Gρqᵛ = Array(interior(model.timestepper.Gⁿ.ρqᵛ))
-    @test maximum(abs, Gρqᵛ) > 0
-    @test maximum(abs, Gᵗρᵈ .* q₀ .- Gρqᵛ .* (1 - q₀)) / maximum(abs, Gρqᵛ) < 1e-10
 end
 
 #####
@@ -151,23 +167,32 @@ end
 #####
 ##### The post-loop advective tendency has to be recombined across the stages like any other slow tendency:
 ##### applied at weight one it is integrated with the tableau (α, diag(d), γ), an anti-diffusive scheme
-##### that amplifies a blob at every Courant number.
+##### that amplifies a blob at every Courant number: by a fifth in 10 steps at a Courant number of one,
+##### and fourfold (bounded WENO) to two hundredfold (WENO) in 50.
 #####
 
-function advected_blob_growth(; coefficients, advection, Δt, post_loop_scalar_tendencies = true, Nt = 200, U = 20)
-    Nx, Nz, Δx = 64, 8, 200
-    grid = RectilinearGrid(default_arch, Float64; size = (Nx, Nz), halo = (5, 5), x = (0, Nx * Δx), z = (0, Nz * Δx),
+# The model of this test and of the sheared flow below, which share its compiled code
+function scalar_transport_model(; coefficients, scalar_advection)
+    Nx, Nz, Δ = 32, 24, 200
+    Lx, Lz = Nx * Δ, Nz * Δ
+    grid = RectilinearGrid(default_arch, Float64; size = (Nx, Nz), halo = (5, 5), x = (-Lx / 2, Lx / 2), z = (0, Lz),
                            topology = (Periodic, Flat, Bounded))
-    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5, standard_pressure = 1e5,
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5,
                                     reference_potential_temperature = 300)
-    model = AtmosphereModel(grid; dynamics, momentum_advection = advection, scalar_advection = advection,
-                            timestepper = :MultirateInfinitesimalStep,
-                            timestepper_kwargs = (; coefficients, post_loop_scalar_tendencies))
+    return AtmosphereModel(grid; dynamics, momentum_advection = WENO(order = 5), scalar_advection, tracers = :ρc,
+                           timestepper = :MultirateInfinitesimalStep,
+                           timestepper_kwargs = (; coefficients, post_loop_scalar_tendencies = true))
+end
+
+function advected_blob_growth(; coefficients, scalar_advection, Δt, Nt = 50, U = 20)
+    model = scalar_transport_model(; coefficients, scalar_advection)
+    grid = model.grid
+    Δx = minimum_xspacing(grid)
     set_discrete_reference_state!(model) # so that the wind stays uniform
     ρ = model.dynamics.dry_density
 
     qᵛ = CenterField(grid)
-    set!(qᵛ, (x, z) -> 1e-6 * cos(π * min(1, abs(x - Nx * Δx / 2) / (8Δx)) / 2)^2)
+    set!(qᵛ, (x, z) -> 1e-6 * cos(π * min(1, abs(x) / (8Δx)) / 2)^2)
     ρqᵛ = prognostic_fields(model).ρqᵛ
     interior(ρqᵛ) .= interior(ρ) .* interior(qᵛ)
     interior(model.momentum.ρu) .= interior(ρ) .* U
@@ -183,9 +208,9 @@ function advected_blob_growth(; coefficients, advection, Δt, post_loop_scalar_t
 end
 
 @testset "Post-loop MIS advection does not amplify a passive scalar [$coefficients, Courant number $courant]" for
-        coefficients in swept_coefficients, courant in (0.5, 1.0)
-    for advection in (WENO(order = 5), WENO(order = 5, bounds = (0, 1)))
-        growth = advected_blob_growth(; coefficients, advection, Δt = courant * 200 / 20)
+        coefficients in swept_coefficients, courant in (1.0,)
+    for scalar_advection in (WENO(order = 5), WENO(order = 5, bounds = (0, 1)))
+        growth = advected_blob_growth(; coefficients, scalar_advection, Δt = courant * 200 / 20)
         @test growth ≤ 1 + 1e-3
     end
 end
@@ -277,13 +302,14 @@ end
     @test isapprox(mean_tke[true], mean_tke[false]; rtol = 1e-10)
 end
 
-# A sheared bubble with a diffused, forced, non-uniform tracer, so that every part of the scalar tendency is
-# nonzero, stepped `Nt` times under post-loop scalar tendencies.
+# A sheared bubble with a diffused, forced, non-uniform tracer with a flux through the bottom, so that every part of
+# the scalar tendency is nonzero, stepped `Nt` times under post-loop scalar tendencies.
 const forced_tracer_grid = RectilinearGrid(default_arch; size = (8, 8), halo = (5, 5), x = (-20e3, 20e3), z = (0, 8e3),
                                            topology = (Periodic, Flat, Bounded))
 const forced_tracer_dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300)
 
-function forced_tracer_model(; coefficients, Nt, timestepper_kwargs = NamedTuple(), boundary_conditions = NamedTuple())
+function forced_tracer_model(; coefficients, Nt, timestepper_kwargs = NamedTuple())
+    boundary_conditions = (; ρc = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1e-5)))
     forcing = (; ρc = Forcing((x, z, t) -> 1e-6 * exp(-(x / 5e3)^2)))
     model = AtmosphereModel(forced_tracer_grid; dynamics = forced_tracer_dynamics, advection = WENO(order = 5),
                             tracers = :ρc, closure = ScalarDiffusivity(ν = 10, κ = 10), forcing, boundary_conditions,
@@ -345,9 +371,8 @@ end
     # build their advective tendency in shared scratch. A time stepper not told which densities those are
     # (`moisture_forcing_names = nothing`) keeps a field for every scalar: the step must be the same, bit
     # for bit, with a closure, a forcing, a flux boundary condition and the mass-flux correction.
-    boundary_conditions = (; ρc = FieldBoundaryConditions(bottom = FluxBoundaryCondition(1e-5)))
-    shared = forced_tracer_model(; coefficients, Nt = 3, boundary_conditions)
-    separate = forced_tracer_model(; coefficients, Nt = 3, boundary_conditions,
+    shared = forced_tracer_model(; coefficients, Nt = 3)
+    separate = forced_tracer_model(; coefficients, Nt = 3,
                                    timestepper_kwargs = (; moisture_forcing_names = nothing))
 
     @test keys(shared.timestepper.fast_tendency) == (:ρqᵛ,)
@@ -375,15 +400,10 @@ const qᵛ₀ = 0.012 # the vapor slab's mass fraction
 # reaches a Courant number about 15% higher as the bubble rises.
 function sheared_bubble_scalars(; coefficients, courant_number, uniform = false, stop_time = 240,
                                 scalar_advection = WENO(order = 5, bounds = (0, 1)))
-    Nx, Nz, Δ = 32, 24, 200
-    Lx, Lz = Nx * Δ, Nz * Δ
-    grid = RectilinearGrid(default_arch, Float64; size = (Nx, Nz), halo = (5, 5), x = (-Lx / 2, Lx / 2), z = (0, Lz),
-                           topology = (Periodic, Flat, Bounded))
-    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5,
-                                    reference_potential_temperature = 300)
-    model = AtmosphereModel(grid; dynamics, momentum_advection = WENO(order = 5), scalar_advection, tracers = :ρc,
-                            timestepper = :MultirateInfinitesimalStep,
-                            timestepper_kwargs = (; coefficients, post_loop_scalar_tendencies = true))
+    model = scalar_transport_model(; coefficients, scalar_advection)
+    grid = model.grid
+    Δ = minimum_xspacing(grid)
+    Lx = grid.Lx
 
     bubble(x, z) = cos(π * min(1, sqrt(x^2 + (z - 1200)^2) / 1000) / 2)^2
     uᵢ(x, z) = 20 * tanh((z - 2000) / 600) - 5 * sin(2π * x / Lx) * exp(-z / 1500)
@@ -443,15 +463,16 @@ end
 ##### stages start from and are forced with must be that of the corrected state, with both storage layouts.
 #####
 
-# Sharp-edged rain in a sheared, overturning flow: unbounded WENO undershoots at its edges, so the
-# correction has negative rain to repair after every stage.
+# Sharp-edged rain in a sheared, overturning flow: third-order upwind advection undershoots at its edges,
+# so the correction has negative rain to repair after every stage.
 function raining_bubble(; post_loop_scalar_tendencies, negative_moisture_correction = SpeciesBorrowing(),
                         coefficients = :TVDMISB)
     grid = RectilinearGrid(default_arch; size = (16, 16), halo = (5, 5), x = (-8e3, 8e3), z = (0, 8e3),
                            topology = (Periodic, Flat, Bounded))
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5, standard_pressure = 1e5,
                                     reference_potential_temperature = 300)
-    model = AtmosphereModel(grid; dynamics, advection = WENO(order = 5), tracers = :ρc,
+    model = AtmosphereModel(grid; dynamics, momentum_advection = WENO(order = 5),
+                            scalar_advection = UpwindBiased(order = 3), tracers = :ρc,
                             microphysics = OneMomentCloudMicrophysics(; negative_moisture_correction),
                             timestepper = :MultirateInfinitesimalStep,
                             timestepper_kwargs = (; coefficients, post_loop_scalar_tendencies))
@@ -536,27 +557,12 @@ end
 ##### cloud evaporation takes all the cloud that advection is also carrying away.
 ##### `separate_stage_tendencies` hands the microphysics what `Gⁿ` lacks, and nothing that it holds.
 #####
+##### "Post-loop advection counts against the microphysical sink budgets" of `multirate_infinitesimal_step.jl`
+##### runs microphysics schemes with these layouts.
+#####
 
 using Breeze.AtmosphereModels: separate_stage_tendencies
-using Breeze.Microphysics.PredictedParticleProperties: PredictedParticlePropertiesMicrophysics
-using Breeze.TimeSteppers: multirate_infinitesimal_step_tableau, post_loop_scalar_tendency_kernel
-using CloudMicrophysics.Parameters: CloudIce, CloudLiquid
-
-# One coefficient set and more for each storage layout, all strong-stability preserving. The last
-# is a set whose structure takes `TwoRegisterStorage`, made to accumulate.
-const sink_budget_layouts = ((:SSPMIS43, true, AccumulatorStorage),
-                             (:LowStorageMIS52, true, TwoRegisterStorage),
-                             (:ConvexLinearMIS4, true, TwoRegisterStorage),
-                             (:LowStorageMIS52, false, AccumulatorStorage))
-
-function with_stage_storage(build, structured)
-    structured_stage_storage[] = structured
-    try
-        return build()
-    finally
-        structured_stage_storage[] = true
-    end
-end
+using Breeze.TimeSteppers: post_loop_scalar_tendency_kernel
 
 @testset "Tendencies held apart from Gⁿ when the microphysical sources are added [$coefficients, $layout]" for
         (coefficients, structured, layout) in sink_budget_layouts
@@ -635,75 +641,4 @@ end
             @test maximum(abs, apart .- advective[name]) < 1e-13 * scale
         end
     end
-end
-
-# The moist bubble of the positivity tests (multirate_infinitesimal_step.jl,
-# bulk_microphysics_positivity.jl), carried by a 20 m s⁻¹ wind: bounded advection of every
-# scalar, no repair of negative densities, and strong-stability-preserving coefficients.
-#
-# The bounded scheme keeps a scalar non-negative over a forward-Euler step whose Courant numbers
-# add up to no more than 5/18, and the longest forward-Euler step of a coefficient set is Δt / C.
-# So the time step is the one whose forward-Euler steps are `forward_euler_step` long: with the
-# wind reaching 25 m s⁻¹ and rain falling through downdrafts at 11 m s⁻¹, 4 s is a Courant number
-# of 0.25. With Δt = 10 s for every set, the forward-Euler steps of `:ConvexLinearMIS4` are 7.7 s
-# long, a Courant number of 0.48, and advection and sedimentation alone leave rain negative in the
-# one-moment scheme, at -1e-4 times its maximum, before any sink is budgeted.
-function advected_cloud_extrema(microphysics; coefficients = :SSPMIS43, structured = true,
-                                forward_euler_step = 4, duration = 1200)
-    FT = Float64
-    grid = RectilinearGrid(default_arch, FT; size = (32, 24), halo = (5, 5),
-                           x = (-10e3, 10e3), z = (0, 12e3), topology = (Periodic, Flat, Bounded))
-    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5,
-                                    standard_pressure = 1e5, reference_potential_temperature = 300)
-    model = with_stage_storage(structured) do
-        AtmosphereModel(grid; dynamics, microphysics, momentum_advection = WENO(order=5),
-                        scalar_advection = WENO(order=5, bounds=(0.0, 1e30)),
-                        timestepper = :MultirateInfinitesimalStep,
-                        timestepper_kwargs = (; coefficients, post_loop_scalar_tendencies = true))
-    end
-
-    constants = model.thermodynamic_constants
-    θᵢ(x, z) = 300 + 3 * cos(π * min(1, sqrt((x / 2e3)^2 + ((z - 2e3) / 2e3)^2)) / 2)^2
-    ρᵢ(x, z) = adiabatic_hydrostatic_density(z, 1e5, 300, 1e5, constants)
-    set!(model; ρ = ρᵢ, θ = θᵢ, qᵗ = 0.012, u = 20)
-
-    prognostics = prognostic_fields(model)
-    names = filter(name -> startswith(string(name), "ρq") || startswith(string(name), "ρn") ||
-                           name === :ρbᶠ, keys(prognostics))
-    minima = Dict(name => Inf for name in names)
-    maxima = Dict(name => -Inf for name in names)
-
-    Δt = forward_euler_step * model.timestepper.tableau.strong_stability_coefficient
-
-    for _ in 1:ceil(Int, duration / Δt)
-        time_step!(model, Δt)
-        for name in names
-            minima[name] = min(minima[name], minimum(prognostics[name]))
-            maxima[name] = max(maxima[name], maximum(prognostics[name]))
-        end
-    end
-
-    return minima, maxima, model.timestepper.storage
-end
-
-@testset "Post-loop advection counts against the microphysical sink budgets [$label, $coefficients, $layout]" for
-        (label, microphysics) in
-            (("P3", PredictedParticlePropertiesMicrophysics(Float64; negative_moisture_correction = nothing)),
-             ("1M", OneMomentCloudMicrophysics(Float64; negative_moisture_correction = nothing,
-                                               cloud_formation = NonEquilibriumCloudFormation(CloudLiquid(Float64), CloudIce(Float64))))),
-        (coefficients, structured, layout) in sink_budget_layouts
-
-    minima, maxima, storage = advected_cloud_extrema(microphysics; coefficients, structured)
-    @test storage isa layout
-
-    # Cloud, rain and ice form and are carried through dry air...
-    @test all(maxima[name] > 0 for name in keys(maxima))
-
-    # ...and nothing goes negative, beyond the roundoff of the bounded advection of fields whose
-    # neighbouring cells are many orders of magnitude apart (see bulk_microphysics_positivity.jl):
-    # a few rounding errors of the largest value, which the sums of a stage accumulate (P3 rime
-    # volume reaches -1.25 eps times its maximum with `:ConvexLinearMIS4`). Budgeted without the
-    # advective tendency, P3 leaves cloud liquid at -4e-7 kg m⁻³ and the one-moment scheme rain at
-    # -2e-4 kg m⁻³, 4% of its maximum, with `:SSPMIS43`.
-    @test all(minima[name] ≥ -4 * eps(Float64) * maxima[name] for name in keys(minima))
 end

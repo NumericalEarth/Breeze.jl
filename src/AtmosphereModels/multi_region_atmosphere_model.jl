@@ -182,7 +182,7 @@ struct ConservationFixer{D, E, C, A, I}
 end
 
 # Over the panels of a Yin-Yang grid, `Integral` weights every cell by the fraction of it that its panel owns
-owned_integral(f) = Field(Integral(f))
+owned_integral(f) = Field(Integral(f); compute=false)
 owned_integral_value(∫f) = @allowscalar ∫f[1, 1, 1]
 
 Base.summary(fixer::ConservationFixer) = string("ConservationFixer of ", join(keys(fixer.densities), ", ", " and "))

@@ -19,11 +19,14 @@ function anelastic_model()
     return AtmosphereModel(grid; clock = Clock(time = t₀))
 end
 
+# Split-explicit, whose default stepper is the acoustic RK3 (explicit time stepping would take the
+# SSP RK3 of the anelastic model), with the type of the model of the balance test below.
 function compressible_model()
     grid = RectilinearGrid(default_arch; size=(8, 8, 8), halo=(5, 5, 5),
                            x=(0, 1_000), y=(0, 1_000), z=(0, 1_000), topology=(Periodic, Periodic, Bounded))
-    dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_potential_temperature=300)
-    model = AtmosphereModel(grid; dynamics, clock = Clock(time = t₀))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
+    model = AtmosphereModel(grid; dynamics, coriolis = nothing, clock = Clock(time = t₀))
+    @test model.timestepper isa AcousticRungeKutta3
     set!(model; ρ = model.dynamics.reference_state.density, θ = 300)
     return model
 end

@@ -7,13 +7,14 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: StageStart, implicit_relaxation, implicit_relaxation_rate,
-                               shared_excess_relaxation_rates
+                               shared_excess_relaxation_rates, stage_elapsed_time
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties, P3MicrophysicalState,
                                                        LiquidRelaxationStage, GridLiquidRelaxationStage,
                                                        compute_p3_process_rates, liquid_equilibrium_condensate
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, with_moisture, saturation_specific_humidity,
                              PlanarLiquidSurface, PlanarIceSurface, density, temperature, air_pressure
+using Oceananigans: CPU, RectilinearGrid, Flat, Bounded
 using Enzyme: Enzyme, autodiff, Forward, Duplicated, Const
 using Test
 
@@ -55,7 +56,7 @@ function cloud_relaxation_rate(p3, qᶜˡ, constants)
     return PPP.cloud_vapor_relaxation_coefficient(p3, qᶜˡ, one(FT), transport.Dᵛ, cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ)
 end
 
-@testset "Implicit relaxation helpers [$FT]" for FT in (Float32, Float64)
+@testset "Implicit relaxation helpers [$FT]" for FT in test_float_types()
     for ωΔt in FT.((0.1, 1, 10, 1e3)), (c, c_eq) in ((FT(0), FT(1)), (FT(1), FT(0)), (FT(0.3), FT(0.7)))
         c⁺ = implicit_relaxation(c, c_eq, ωΔt)
         @test c⁺ isa FT
@@ -86,7 +87,7 @@ function march(p3, qᵛ, qᶜˡ, constants, Δt, n)
     return history
 end
 
-@testset "One cell at ωΔt ∈ {0.1, 1, 10, 1e3}: non-negative, monotone, no overshoot [$FT]" for FT in (Float32, Float64)
+@testset "One cell at ωΔt ∈ {0.1, 1, 10, 1e3}: non-negative, monotone, no overshoot [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT)
     εˡ = cloud_relaxation_rate(p3, FT(3e-4), constants)
@@ -110,7 +111,7 @@ end
     end
 end
 
-@testset "Implicit relaxation conserves water and energy [$FT]" for FT in (Float32, Float64)
+@testset "Implicit relaxation conserves water and energy [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT)
     for (excess, qᶜˡ) in ((2e-4, 2e-4), (-1e-4, 3e-4), (2e-4, 0.0))
@@ -130,7 +131,7 @@ end
     end
 end
 
-@testset "Implicit and explicit rates agree as ωΔt → 0 [$FT]" for FT in (Float32, Float64)
+@testset "Implicit and explicit rates agree as ωΔt → 0 [$FT]" for FT in test_float_types()
     constants = ThermodynamicConstants(FT)
     p3 = P3Microphysics(FT; process_rates = PPP.ProcessRate(FT; sink_limiting_timescale = FT(1e-3)))
     qᵛ = cell_saturation(FT(3e-4), constants) + FT(1e-5)
@@ -285,6 +286,56 @@ end
     end
 end
 
+# A cloudy cell cooled at the rate Ṫ, stepped by stages of the given fractions of Δt that each
+# start from the step start, over `total` seconds. Returns the vapor excess at the end.
+function steady_ascent_excess(p3, constants, Δt, fractions; Ṫ = -0.02, total = 240.0)
+    T, qᵛ, qᶜˡ = 285.0, cell_saturation(3e-4, constants), 3e-4
+    ℒˡ_cᵖ = PPP.vaporization_latent_heat(constants, T) / PPP.p3_dry_air_heat_capacity(constants, Float64)
+    for _ in 1:round(Int, total / Δt)
+        rate_T, rate_vapor, rate_cloud, elapsed = T, qᵛ, qᶜˡ, 0.0
+        for fraction in fractions
+            h = fraction * Δt
+            stage = LiquidRelaxationStage(h, qᶜˡ, 1e8, true, qᵛ - rate_vapor, Inf, Inf, 0.0, h - elapsed)
+            r = compute_p3_process_rates(p3, 1.0, cell_microphysics(rate_cloud, 1e8),
+                                         cell_state(rate_vapor, rate_cloud, constants; T = rate_T), constants,
+                                         nothing, rate_T, Ṫ, 0.0, nothing, stage)
+            increment = h * (r.condensation + r.ccn_activation_mass)
+            rate_T = T + h * Ṫ + ℒˡ_cᵖ * increment
+            rate_vapor, rate_cloud, elapsed = qᵛ - increment, qᶜˡ + increment, h
+        end
+        T, qᵛ, qᶜˡ = rate_T, rate_vapor, rate_cloud
+    end
+    saturation = saturation_specific_humidity(T, density(cell_state(qᵛ, qᶜˡ, constants; T), constants),
+                                              constants, PlanarLiquidSurface())
+    return qᵛ - saturation
+end
+
+@testset "The vapor excess in steady ascent does not depend on the stage interval" begin
+    constants = ThermodynamicConstants(Float64)
+    p3 = P3Microphysics(Float64)
+    reference = steady_ascent_excess(p3, constants, 0.1, (1.0,))
+    @test reference > 0
+    # Forward stages, and the stages of `AcousticRungeKutta3`, which restart from the step start
+    for fractions in ((1.0,), (1/3, 1/2, 1.0)), Δt in (2.0, 10.0, 30.0)
+        @test steady_ascent_excess(p3, constants, Δt, fractions) ≈ reference rtol=0.15
+    end
+end
+
+@testset "Time elapsed since the stage start" begin
+    grid = RectilinearGrid(CPU(); size=4, z=(0, 400), topology=(Flat, Flat, Bounded))
+    Δt = 6.0
+    for (timestepper, elapsed) in ((:AcousticRungeKutta3, (0, Δt / 3, Δt / 2)), (:MultirateInfinitesimalStep, (0, 0, 0)))
+        model = AtmosphereModel(grid; dynamics=CompressibleDynamics(SplitExplicitTimeDiscretization()), timestepper)
+        for stage in 1:3
+            clock = model.clock
+            clock.stage = stage
+            clock.last_Δt = Δt
+            clock.last_stage_Δt = Inf
+            @test stage_elapsed_time(model.timestepper, clock) ≈ elapsed[stage]
+        end
+    end
+end
+
 @testset "Prognostic vapor excess does not move without phase change or forcing" begin
     constants = ThermodynamicConstants(Float64)
     p3 = P3Microphysics(Float64; vapor_excess=PrognosticVaporExcess())
@@ -403,4 +454,27 @@ end
         # backward Euler toward a target capped by the reservoir: never more than nᵃ in one stage
         @test 0 ≤ Δt * r.ccn_activation_number ≤ nᵃ * (1 + 1e-12)
     end
+end
+
+@testset "Deposition nucleation never passes nⁱⁿᵖ over a stage [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    p3 = P3Microphysics(FT)
+    T = FT(250)
+    𝒰 = cell_state(FT(1e-3), zero(FT), constants; T)
+    ice_saturation = saturation_specific_humidity(T, density(𝒰, constants), constants, PlanarIceSurface())
+    𝒰 = cell_state(FT(1.1) * ice_saturation, zero(FT), constants; T)
+    ℳ = cell_microphysics(zero(FT), zero(FT))
+    rates(stage) = compute_p3_process_rates(p3, one(FT), ℳ, 𝒰, constants, nothing, T,
+                                            zero(FT), zero(FT), nothing, stage)
+    explicit = rates(nothing).nucleation_number
+    τ = FT(p3.process_rates.ice_nucleation_timescale)
+    # With no ice the gap to the ice-nucleating particle number nⁱⁿᵖ is the explicit rate times τ
+    gap = explicit * τ
+    @test explicit > 0
+    for Δt in FT.((2, 10, 60, 600))
+        implicit = rates(LiquidRelaxationStage(Δt, zero(FT), zero(FT), true)).nucleation_number
+        @test implicit ≈ explicit * τ / (τ + Δt)
+        @test Δt * implicit < gap
+    end
+    @test rates(LiquidRelaxationStage(FT(60), zero(FT), zero(FT), false)).nucleation_number == explicit
 end

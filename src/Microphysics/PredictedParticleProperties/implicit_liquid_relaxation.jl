@@ -14,8 +14,14 @@
 #     later stage has already been brought toward saturation by an earlier one, and its vapor
 #     excess alone would add almost nothing to the cloud the stage starts from. Cloud also sees
 #     the subgrid condensation correlation Γ;
+#   * the external forcing Aˡ of the vapor excess (`external_vapor_excess_forcing`: adiabatic
+#     cooling and expansion) acts over the stage too. The update is the backward-Euler step of
+#     ∂ₜx = Aˡ - Σε x, so the excess x above includes Aˡ Δt. In steady ascent it then settles at
+#     Aˡ / Σε for any stage interval, and not at Aˡ (1 / Σε + Δt). Where the stages of a step all
+#     start from the step start, the state of a later stage already holds the forcing of the
+#     earlier one, and only the rest of the interval is added (`Δtᶠ`);
 #   * their relaxation coefficients are evaluated at that same state. Cloud can evaporate
-#     at most the stage remainder c̃, so its target is max(0, max(0, c̃) + (qᵛ - qᵛ⁺ˡ + Γ) / ξˡ),
+#     at most the stage remainder c̃, so its target is max(0, max(0, c̃) + (qᵛ - qᵛ⁺ˡ + Aˡ Δtᶠ + Γ) / ξˡ),
 #     which is non-negative where transport leaves a negative remainder too.
 #
 # Cloud and rain draw on one vapor excess, so they are relaxed together
@@ -57,6 +63,9 @@ bound what the stage can evaporate of them where the ice-phase caps project that
 `Gᵛ` is the tendency of the vapor per unit mass accumulated so far (transport and every other
 tendency but the microphysics'): the vapor available to the stage is that of its start plus
 `Δt Gᵛ`, which bounds what condensation and activation remove over the stage.
+`Δtᶠ` is the part of `Δt` over which the state the rates are evaluated at has not yet felt the
+external forcing: `Δt` where the stage starts from that state, and less where the state has
+already advanced from the stage start.
 """
 struct LiquidRelaxationStage{FT, B}
     Δt :: FT
@@ -67,16 +76,17 @@ struct LiquidRelaxationStage{FT, B}
     qʳ :: FT
     qʷⁱ :: FT
     Gᵛ :: FT
+    Δtᶠ :: FT
 end
 
 # A stage that starts from the state the rates see, with no other vapor tendency and with rain
 # and coating that do not bound their evaporation (single-cell tests).
 LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active) =
-    LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, zero(Δt), convert(typeof(Δt), Inf), convert(typeof(Δt), Inf), zero(Δt))
+    LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, zero(Δt), convert(typeof(Δt), Inf), convert(typeof(Δt), Inf), zero(Δt), Δt)
 
 # A stage with the vapor offset, rain and coating of a stage and no other vapor tendency
 LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ) =
-    LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ, zero(Δt))
+    LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ, zero(Δt), Δt)
 
 # A stage that is already evaluated (single-cell tests). The grid kernel passes one that reads
 # the tendencies where the relaxation needs them; see `GridLiquidRelaxationStage`.
@@ -138,7 +148,8 @@ so the relaxation keeps its bounds.
 # `cloud_relaxation` and `rain_relaxation` are the relaxation coefficients that the coupled
 # explicit rates were built with (`coupled_saturation_adjustment_rates`), at the same state.
 @inline function implicit_liquid_vapor_rates(stage, liquid_rates, p3, ρ, ℳ, state, constants,
-                                             cloud_water_adjustment, cloud_relaxation, rain_relaxation, Γ)
+                                             cloud_water_adjustment, cloud_relaxation, rain_relaxation, Γ,
+                                             temperature_tendency, pressure_tendency)
     FT = typeof(ρ)
     parameters = p3.process_rates
     τ = parameters.sink_limiting_timescale
@@ -158,7 +169,11 @@ so the relaxation keeps its bounds.
     # separate the two states. Vapor that transport moved between them is weighted likewise,
     # and deposition by the latent heat of vaporization, for want of the heat the stage starts
     # from; TODO: diagnose the thermodynamic state of the stage start instead.
-    vapor_excess = qᵛ - qᵛ⁺ˡ + ξˡ * stage.Δqᵛ
+    #
+    # The external forcing Aˡ changes the excess over the stage. The rate state already holds its
+    # effect since the stage start where it is ahead of it, so only the rest of the interval is added.
+    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, state.P, temperature_tendency, pressure_tendency, constants)
+    vapor_excess = qᵛ - qᵛ⁺ˡ + ξˡ * stage.Δqᵛ + stage.Δtᶠ * Aˡ
     # Tiny cloud in subsaturated air evaporates no slower than over `sink_limiting_timescale`
     subsaturated = vapor_excess / max(qᵛ⁺ˡ, FT(parameters.floors.divisor)) <
                    -parameters.subsaturation_evaporation_threshold

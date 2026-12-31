@@ -198,3 +198,21 @@ function test_kernel_functions_inferred(model; i=2, j=2, k=2)
 
     return nothing
 end
+
+# One set of multirate infinitesimal step coefficients and more for each storage layout, all strong-stability
+# preserving: the coefficients, the argument of `with_stage_storage`, and the layout. The last is a set whose
+# structure takes `TwoRegisterStorage`, made to accumulate.
+const sink_budget_layouts = ((:SSPMIS43, true, Breeze.TimeSteppers.AccumulatorStorage),
+                             (:LowStorageMIS52, true, Breeze.TimeSteppers.TwoRegisterStorage),
+                             (:ConvexLinearMIS4, true, Breeze.TimeSteppers.TwoRegisterStorage),
+                             (:LowStorageMIS52, false, Breeze.TimeSteppers.AccumulatorStorage))
+
+# `build()` with the storage layout that the structure of the coefficients allows, or with accumulators
+function with_stage_storage(build, structured)
+    Breeze.TimeSteppers.structured_stage_storage[] = structured
+    try
+        return build()
+    finally
+        Breeze.TimeSteppers.structured_stage_storage[] = true
+    end
+end

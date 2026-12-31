@@ -23,7 +23,8 @@ AM.microphysics_model_update!(::P3, model) = nothing
 ##### Hallett-Mossop rime splintering is switched off over a warm surface
 ##### (`maximum_splintering_surface_temperature`); that shutoff is the only part of the
 ##### scheme that needs a column-bottom value rather than a local one, so the bottom-most
-##### active temperature of each column is gathered once per stage into `μ.surface_temperature`.
+##### active temperature of each column is gathered into `μ.surface_temperature` with the
+##### temperature in `update_state!`, which precedes every stage's tendencies.
 #####
 
 @kernel function _p3_surface_temperature_kernel!(surface_temperature, temperature_field)
@@ -228,7 +229,8 @@ end
     return LiquidRelaxationStage(Δt, ifelse(active, qᶜˡ, zero(qᶜˡ)), ifelse(active, nᶜˡ, zero(nᶜˡ)), active,
                                  ifelse(active, Δqᵛ, zero(Δqᵛ)),
                                  ifelse(active, qʳ, unbounded), ifelse(active, qʷⁱ, unbounded),
-                                 ifelse(active, Gᵛ, zero(Gᵛ)))
+                                 ifelse(active, Gᵛ, zero(Gᵛ)),
+                                 ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt)))
 end
 
 @inline liquid_interval(s::GridLiquidRelaxationStage, fallback) =
@@ -313,8 +315,19 @@ sinks together, to which it reduces where `n_min` is zero. One where the stage i
 not `known`.
 """
 @inline function floored_sink_fraction(φ, ñ, n_min, Δt, number_only_loss, known)
-    φᶠ = min(φ, patankar_fraction(ñ - n_min, Δt, number_only_loss))
+    duration = ifelse(known, Δt, zero(Δt))
+    φᶠ = min(φ, patankar_fraction(ñ - n_min, duration, number_only_loss))
     return ifelse(known, φᶠ, one(φ))
+end
+
+# If the product ρ Δt underflows, positive capacity accepts the entire rate.
+# With no capacity every frozen drop is in excess, even in that limit.
+@inline function freezing_number_excess(frozen_number, capacity, mass_interval)
+    vanishing = iszero(mass_interval)
+    limit = ifelse(capacity > 0, frozen_number, zero(frozen_number))
+    numerator = ifelse(vanishing, limit, capacity)
+    denominator = ifelse(vanishing, one(mass_interval), mass_interval)
+    return max(0, frozen_number - numerator / denominator)
 end
 
 @inline function p3_sink_fractions(i, j, k, G, stage, p3::P3, ρ, ℳ, properties, rates::P3ProcessRates)
@@ -367,7 +380,7 @@ end
     # and the mass sinks leave. A loss `L` that is weighted by `φ` leaves `c̃ - φ Δt L` of the
     # `c̃` it is drawn from. The sinks that are scaled by the smaller of two fractions are
     # counted as `patankar_limited_rates` scales them.
-    Δt = stage.Δt
+    Δt = AM.stage_duration(stage)
     known = AM.stage_interval_is_known(stage)
 
     ρqʳ_left = max(0, max(0, AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ))) -
@@ -403,7 +416,8 @@ end
     ordinary_number = ρnⁱ_left + Δt * ρ * (ordinary_gain - φᵃᵍᵍ * rates.aggregation)
     capacity = max(0, p3.process_rates.maximum_ice_number_density - ordinary_number)
     frozen_number = cn * rates.cloud_homogeneous_number + rn * rates.rain_homogeneous_number
-    excess = ifelse(known, max(0, frozen_number - capacity / (ρ * Δt)), rates.homogeneous_number_excess)
+    excess = freezing_number_excess(frozen_number, capacity, ρ * Δt)
+    excess = ifelse(known, excess, rates.homogeneous_number_excess)
 
     return P3SinkFractions(
         φᵛ, φᶜˡ, φʳ, φⁿᶜˡ, φˢᵖˡ, excess, φⁿʳ, φⁱ, φⁿⁱ, φʷⁱ,
@@ -517,12 +531,15 @@ end
 # Rime mass and volume are properties of the ice, not separate reservoirs: they lose in
 # proportion to the ice that melts or sublimates, at the rime fraction and density of the
 # state the rates were evaluated at. The stage-start state can hold less rime than that,
-# so their loss is bounded by what the coming stage leaves of each. No mass is exchanged
-# with another species by this bound.
+# so their loss is bounded by what the coming stage leaves of each. A stage-start state with a
+# larger rime fraction loses too little rime instead, so the rime mass is also bounded by the
+# dry ice the stage leaves.
+# No mass is exchanged with another species by these bounds.
 
 struct P3RimeLimits{FT}
-    mass :: FT    # tendency added to the rime mass tendency so it removes no more than there is
-    volume :: FT
+    mass :: FT    # correction to the rime mass tendency
+    volume :: FT  # correction to the rime volume tendency
+    mass_tendency :: FT  # rounded tendency to store, excluding any separate transport
 end
 
 """
@@ -533,18 +550,56 @@ The tendency to add to the process tendency `Gᵖ` so that it removes no more th
 `Gᵒ` leave. Zero before the first time step, when the stage interval is not known.
 """
 @inline function nonnegative_tendency_limit(i, j, k, G, stage, name, Gᵖ)
-    Δt = stage.Δt
+    known_interval = AM.stage_interval_is_known(stage)
+    Δt = ifelse(known_interval, stage.Δt, one(stage.Δt))
     c⁰ = AM.stage_start_value(i, j, k, stage, name)
     Gᵒ = AM.accumulated_tendency(i, j, k, G, stage, name)
     c̃ = max(0, c⁰ + Δt * Gᵒ)
     limited = max(Gᵖ, -c̃ / Δt)
-    known_interval = isfinite(Δt) & (Δt > 0)
     return ifelse(known_interval, limited - Gᵖ, zero(Gᵖ))
 end
 
-@inline p3_rime_limits(i, j, k, G, stage, result) =
-    P3RimeLimits(nonnegative_tendency_limit(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ), result.tendency_ρqᶠ),
-                 nonnegative_tendency_limit(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ), result.tendency_ρbᶠ))
+# Rime is part of the dry ice. Its loss follows the rime fraction of the state the rates were
+# evaluated at, which can be smaller than that of the state the stage starts from, so the stage
+# can leave more rime than dry ice. The excess is removed from the rime mass, and the rime volume
+# loses the same fraction, so the rime density is kept.
+@inline function p3_rime_limits(i, j, k, G, stage, result)
+    mass = nonnegative_tendency_limit(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ), result.tendency_ρqᶠ)
+    volume = nonnegative_tendency_limit(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ), result.tendency_ρbᶠ)
+
+    known = AM.stage_interval_is_known(stage)
+    Δt_safe = ifelse(known, stage.Δt, one(stage.Δt))
+    # Form the net tendencies before advancing, as in add_p3_tendencies!. Rounding the
+    # transported state first can hide a one-ulp excess or trim a valid equality.
+    ice₀ = AM.stage_start_value(i, j, k, stage, Val(:ρqⁱ))
+    rime₀ = AM.stage_start_value(i, j, k, stage, Val(:ρqᶠ))
+    volume₀ = AM.stage_start_value(i, j, k, stage, Val(:ρbᶠ))
+    Gⁱ = AM.accumulated_tendency(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ)) + result.tendency_ρqⁱ
+    Gᶠ = AM.accumulated_tendency(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ)) + result.tendency_ρqᶠ
+    Gᵇ = AM.accumulated_tendency(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ)) + result.tendency_ρbᶠ
+    ice = ice₀ + Δt_safe * Gⁱ
+    ice_left = max(0, ice)
+    rime_left = max(0, rime₀ + Δt_safe * (Gᶠ + mass))
+    volume_left = max(0, volume₀ + Δt_safe * (Gᵇ + volume))
+
+    excess = max(0, rime_left - ice_left)
+    capped = known & (excess > 0)
+    # `excess ≤ rime_left`, so the fraction is at most one; the floor keeps it and its derivative
+    # finite where nothing is capped, rather than relying on the `ifelse` below.
+    removed_fraction = excess / max(rime_left, sqrt(floatmin(typeof(rime_left))))
+    # With no pristine ice at the opening (including an empty RK restart), the two
+    # tendencies must agree at the bound. Avoid converting their difference to a
+    # stage increment and back, which can round the corrected write above the ice.
+    match_ice = capped & (ice₀ == rime₀) & (ice ≥ 0)
+    mass_cap = ifelse(match_ice, Gⁱ - Gᶠ, mass - ifelse(capped, excess / Δt_safe, zero(mass)))
+    volume_cap = ifelse(capped, -removed_fraction * volume_left / Δt_safe, zero(volume))
+
+    # Adding a rounded correction back to a much larger tendency can lose the target.
+    # Separately held transport enters the budget above but must not be posted twice.
+    posted = @inbounds G.ρqᶠ[i, j, k] + result.tendency_ρqᶠ + mass_cap
+    mass_tendency = ifelse(match_ice & isnothing(stage.separate_tendencies), Gⁱ, posted)
+    return P3RimeLimits(mass_cap, volume + volume_cap, mass_tendency)
+end
 
 #####
 ##### Implicit relaxation of the numbers into their size bounds
@@ -618,14 +673,16 @@ are zero, and the number decays to `c̃ τ / (τ + Δt)` over the stage. Zero (s
 relaxation stands) before the first time step, when the stage interval is not known.
 """
 @inline function bounded_number_relaxation(c̃, lower, upper, explicit, τ, stage)
-    implicit = (clamp(c̃, lower, upper) - c̃) / (τ + stage.Δt)
-    return ifelse(AM.stage_interval_is_known(stage), implicit - explicit, zero(explicit))
+    known = AM.stage_interval_is_known(stage)
+    change = ifelse(known, clamp(c̃, lower, upper) - c̃, zero(c̃))
+    duration = ifelse(known, τ + stage.Δt, one(τ))
+    return change / duration - ifelse(known, explicit, zero(explicit))
 end
 
 # What the stage start and every tendency leave of the field `name`, given the P3 process
 # tendency `Gᵖ` of it, which is not in `G` yet.
 @inline stage_remainder_with(i, j, k, G, stage, name, Gᵖ) =
-    AM.stage_remainder(i, j, k, G, stage, name) + stage.Δt * Gᵖ
+    AM.stage_remainder(i, j, k, G, stage, name) + AM.stage_duration(stage) * Gᵖ
 
 @inline function p3_number_relaxations(i, j, k, G, stage, p3::P3, ρ, ℳ, properties, rates, result)
     FT = typeof(ρ)
@@ -661,8 +718,12 @@ end
 
 # The most ice particles that the mass density `ρqⁱ` can be carried by. Without the tables
 # there is no size bound (`nⁱ_maximum_per_mass` is infinite), and only the cap applies.
-@inline maximum_ice_number(nⁱ_maximum_per_mass, ρqⁱ) =
-    ifelse(isfinite(nⁱ_maximum_per_mass), nⁱ_maximum_per_mass * ρqⁱ, oftype(ρqⁱ, Inf))
+@inline function maximum_ice_number(nⁱ_maximum_per_mass, ρqⁱ)
+    bounded = isfinite(nⁱ_maximum_per_mass)
+    number_per_mass = ifelse(bounded, nⁱ_maximum_per_mass, zero(nⁱ_maximum_per_mass))
+    unbounded = ifelse(bounded, zero(ρqⁱ), oftype(ρqⁱ, Inf))
+    return number_per_mass * ρqⁱ + unbounded
+end
 
 # The prescribed-Nᶜˡ path has no cloud number prognostic.
 @inline p3_cloud_number_relaxation(i, j, k, G, stage, p3, ::Nothing, ρ, ℳ, properties, rates, result, τ) = zero(ρ)
@@ -709,14 +770,17 @@ end
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, DiagnosticVaporExcess}) where FT = (;)
 @inline p3_vapor_excess_tendency_fields(G, ::ProcessRate{FT, PrognosticVaporExcess}) where FT = (; G.ρδqᵛ⁺ˡ)
 
+# The surface temperature is auxiliary state, refreshed by `update_state!` with the temperature,
+# so that the tendencies and diagnostics read after a `set!` see the current column.
+AM.update_microphysical_column_auxiliaries!(p3::P3, model) =
+    compute_p3_surface_temperature!(model.microphysical_fields.surface_temperature, model.temperature, model.grid)
+
 function AM.compute_microphysical_tendencies!(p3::P3, model)
     grid = model.grid
     arch = grid.architecture
     μ = model.microphysical_fields
 
     ρ_field = AM.total_density(model.dynamics)
-
-    compute_p3_surface_temperature!(μ.surface_temperature, model.temperature, grid)
 
     stage = AM.StageStart(model, fields -> p3_tendency_fields(fields, p3))
 

@@ -307,7 +307,7 @@ This matches the finite-volume staggering used in Oceananigans:
 
 ```
                         ┌─────────────────────────────────────────────────┐
-    z_lev[Nz+1] ━━━━━━━ │  level Nz+1 (TOA):  p_lev, t_lev, z_lev         │ ← from halo
+    z_lev[Nz+1] ━━━━━━━ │  level Nz+1 (TOA):  p_lev, t_lev, z_lev         │ ← extrapolated
                         └─────────────────────────────────────────────────┘
                         ┌─────────────────────────────────────────────────┐
                         │  layer Nz:  T[Nz], p_lay[Nz] = p[Nz]            │ ← from model
@@ -324,7 +324,7 @@ This matches the finite-volume staggering used in Oceananigans:
                         ┌─────────────────────────────────────────────────┐
                         │  layer 1:   T[1], p_lay[1] = p[1]               │ ← from model
                         └─────────────────────────────────────────────────┘
-    z_lev[1]    ━━━━━━━   level 1 (surface, bottom face):  p_lev, t_lev   │ ← from halo
+    z_lev[1]    ━━━━━━━   level 1 (surface, bottom face):  p_lev, t_lev   │ ← extrapolated
                         ══════════════════════════════════════════════════
                                         GROUND (t_sfc)
 ```
@@ -335,23 +335,12 @@ RRTMGP is a general-purpose radiative transfer solver that operates on columns o
 atmospheric data. It does not interpolate from layers to levels internally because:
 
 1. **Boundary conditions**: The surface (level 1) and TOA (level Nz+1) require boundary values
-   that only the atmospheric model knows. Breeze applies the same interior average there, so each
-   boundary level takes whatever that field's halo carries. A `Value` bottom boundary condition
-   (carried by the anelastic and 1D-column Exner reference pressures) reproduces the prescribed
-   surface pressure exactly; a default `NoFlux` halo mirrors the interior (`p[0] = p[1]`), which
-   collapses the level value onto the adjacent layer value.
-
-   That prescribed value is `surface_pressure`, the pressure at the column's bottom face, and not
-   the `base_pressure` datum at z = 0. The two coincide only on a domain whose bottom is the
-   ground; on a raised or terrain-following domain they differ by the hydrostatic reduction from
-   the datum to that face, which is the level 1 pressure radiation must see.
-
-   TODO: extrapolate to the boundary faces explicitly rather than inheriting the halo. Wherever
-   the halo mirrors, `p_lev` equals `p_lay` at that end, so the layer spans only half a cell in
-   pressure while `_compute_radiation_flux_divergence!` still divides its flux difference by the
-   full `Δzᶜᶜᶜ`, roughly halving that cell's heating rate. This affects the top cell always, and
-   the bottom cell whenever `dynamics_pressure` carries no `Value` bottom boundary condition
-   (compressible dynamics, and every terrain reference state).
+   that only the atmospheric model knows. The pressure field's halo does not carry them (a
+   `NoFlux` halo mirrors the boundary cell, which would collapse the level onto the adjacent
+   layer and halve that layer's `Δp`), so the boundary level pressures are extrapolated
+   hydrostatically over the half cell from the adjacent layer with the local scale height
+   `p / (ρ g)` (see `surface_pressure_from_cell_center`). The boundary level
+   temperatures still take whatever the temperature halo carries.
 
 2. **Interpolation to levels**: Interior levels use `ℑzᵃᵃᶠ`, the arithmetic average of the two
    adjacent cell centers, for both pressure and temperature. That is second-order on a uniform
@@ -380,15 +369,17 @@ function update_rrtmgp_state!(rrtmgp_state::GrayAtmosphericState, model, surface
     arch = architecture(grid)
 
     p = dynamics_pressure(model.dynamics)
+    ρ = total_density(model.dynamics)
+    g = model.thermodynamic_constants.gravitational_acceleration
     T = model.temperature
     T₀ = surface_temperature
 
-    launch!(arch, grid, :xyz, _update_rrtmgp_state!, rrtmgp_state, grid, p, T, T₀)
+    launch!(arch, grid, :xyz, _update_rrtmgp_state!, rrtmgp_state, grid, p, ρ, g, T, T₀)
 
     return nothing
 end
 
-@kernel function _update_rrtmgp_state!(rrtmgp_state, grid, p, T, surface_temperature)
+@kernel function _update_rrtmgp_state!(rrtmgp_state, grid, p, ρ, g, T, surface_temperature)
     i, j, k = @index(Global, NTuple)
 
     Nz = size(grid, 3)
@@ -407,7 +398,7 @@ end
 
     @inbounds begin
         # Face values at k and k+1
-        pᶠ[k, c] = ℑzᵃᵃᶠ(i, j, k, grid, p)
+        pᶠ[k, c] = rrtmgp_level_pressure(i, j, k, grid, p, ρ, g)
         Tᶠ[k, c] = ℑzᵃᵃᶠ(i, j, k, grid, T)
 
         # Layer values: use face-averaged temperature for consistency with level sources,
@@ -419,7 +410,7 @@ end
         # Because kernel spans (Nx, Ny, Nz)
         if k == 1
             T₀[c] = surface_temperature[i, j, 1]
-            pᶠ[Nz+1, c] = ℑzᵃᵃᶠ(i, j, Nz+1, grid, p)
+            pᶠ[Nz+1, c] = rrtmgp_level_pressure(i, j, Nz+1, grid, p, ρ, g)
             Tᶠ[Nz+1, c] = ℑzᵃᵃᶠ(i, j, Nz+1, grid, T)
         end
     end

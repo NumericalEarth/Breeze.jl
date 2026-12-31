@@ -1,5 +1,5 @@
 #####
-##### MPI worker script, launched on several ranks by `test/distributed/tracer_transport.jl`.
+##### One of the cases that the MPI worker script `all_cases.jl` runs on several ranks.
 #####
 ##### Transports two passive tracers, one with a uniform mass fraction and one with a bubble of it,
 ##### through a rising thermal with split-explicit `CompressibleDynamics` on a `Distributed` grid,
@@ -17,41 +17,22 @@
 #####     (`remove_moisture_content!`), a term that vanishes identically in clear air;
 #####   - an eddy viscosity is computed in the interior and read across cell faces.
 #####
-##### The last cases close the domain with walls in `y`. A rank of a partitioned `Bounded` direction
+##### The last configurations close the domain with walls in `y`. A rank of a partitioned `Bounded` direction
 ##### has a wall on one side at most, so its own topology is not `Bounded`, and the acoustic loop has
 ##### to hold the wall-normal momentum perturbation at zero on the wall it does have.
 #####
-##### Stand-alone usage:
-#####
-#####     mpiexec -n 4 julia --project=test test/mpi/tracer_transport.jl xy
-#####
-##### where the (optional) argument is the partition: `x`, `y`, or `xy` (default).
-#####
-##### Uses one GPU per rank when CUDA is functional and there are at least as many devices as ranks.
-#####
 
-using MPI
-MPI.Init()
+module TracerTransport
+
+using ..DistributedTestSetup
 
 using Breeze
 using Breeze.AtmosphereModels: total_density
 using Oceananigans
 using Oceananigans: prognostic_fields
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Oceananigans.DistributedComputations: Distributed, Partition, reconstruct_global_field
-using CUDA: CUDA
+using Oceananigans.DistributedComputations: Distributed
 using Test
-
-const comm = MPI.COMM_WORLD
-const rank = MPI.Comm_rank(comm)
-const nranks = MPI.Comm_size(comm)
-
-# Use one GPU per rank when there are enough of them; otherwise run on the CPU.
-const use_gpu = CUDA.functional() && length(CUDA.devices()) >= nranks
-if !use_gpu && CUDA.functional()
-    @warn "Not enough GPU devices available, falling back to CPU"
-end
-const child_architecture = use_gpu ? GPU() : CPU()
 
 # No operation of a step is reduced across ranks, so on the CPU the distributed and serial runs are
 # bitwise identical. Rounding differs between CPU and GPU, so GPU runs are compared with the serial
@@ -59,15 +40,6 @@ const child_architecture = use_gpu ? GPU() : CPU()
 const tolerance = use_gpu ? 1e-6 : 0
 
 relative_difference(distributed, serial) = maximum(abs, distributed .- serial) / maximum(abs, serial)
-
-const partition_name = isempty(ARGS) ? "xy" : ARGS[1]
-
-function partition_for(name, nranks)
-    name == "x"  && return Partition(nranks, 1)
-    name == "y"  && return Partition(1, nranks)
-    name == "xy" && return Partition(2, nranks ÷ 2)
-    error("Unknown partition $(repr(name))")
-end
 
 const c₀ = 1e-3 # tracer mass fraction
 
@@ -114,59 +86,55 @@ function tracer_transport_model(arch; timestepper, timestepper_kwargs, cloudy=fa
     return model
 end
 
-ark3 = :AcousticRungeKutta3
-mis = :MultirateInfinitesimalStep
-mis_kwargs = NamedTuple() # the default coefficients
+const ark3 = :AcousticRungeKutta3
+const mis = :MultirateInfinitesimalStep
+const mis_kwargs = NamedTuple() # the default coefficients
 
-# (time stepper, its keyword arguments, cloudy, walls in y)
-cases = ((ark3, (; post_loop_scalar_tendencies = false), false, false),
-         (ark3, (; post_loop_scalar_tendencies = true), false, false),
-         (mis, (; mis_kwargs..., post_loop_scalar_tendencies = false), false, false),
-         (mis, (; mis_kwargs..., post_loop_scalar_tendencies = true), false, false),
-         (mis, (; mis_kwargs..., post_loop_scalar_tendencies = true), true, false),
-         (ark3, (; post_loop_scalar_tendencies = false), false, true),
-         (mis, (; mis_kwargs..., post_loop_scalar_tendencies = true), true, true))
+# Each configuration compiles its own model on every rank. The clear, periodic ones cover the seams
+# of a periodic y, where with two ranks in y both neighbours of a rank are the same rank, and the
+# multirate step with pre-loop scalar tendencies, its only distributed run; the walled ones cover a
+# seam next to a wall, the pre-loop scalar tendencies of the Wicker–Skamarock step, and the
+# condensate and the eddy viscosity, whose halos are read across the seam in y between the two walls
+# and across the periodic seam in x just as across any other.
+const configurations = (
+    (timestepper = ark3, timestepper_kwargs = (; post_loop_scalar_tendencies = true), cloudy = false, walls = false),
+    (timestepper = mis, timestepper_kwargs = (; mis_kwargs..., post_loop_scalar_tendencies = false), cloudy = false, walls = false),
+    (timestepper = mis, timestepper_kwargs = (; mis_kwargs..., post_loop_scalar_tendencies = true), cloudy = false, walls = false),
+    (timestepper = ark3, timestepper_kwargs = (; post_loop_scalar_tendencies = false), cloudy = false, walls = true),
+    (timestepper = mis, timestepper_kwargs = (; mis_kwargs..., post_loop_scalar_tendencies = true), cloudy = true, walls = true))
 
-for (timestepper, timestepper_kwargs, cloudy, walls) in cases
-    post_loop_scalar_tendencies = timestepper_kwargs.post_loop_scalar_tendencies
+serial_solution(configuration) = host_solution(prognostic_fields(tracer_transport_model(CPU(); configuration...)))
+
+function test_configuration(configuration, layout, serial)
+    (; timestepper, cloudy, walls) = configuration
+    post_loop_scalar_tendencies = configuration.timestepper_kwargs.post_loop_scalar_tendencies
     timing = post_loop_scalar_tendencies ? "post-loop" : "pre-loop"
     air = cloudy ? "cloudy, with an eddy viscosity" : "clear"
     sides = walls ? "walls in y" : "periodic in y"
-    @testset "Tracer transport on Distributed($(partition_name)) with $(timestepper), $(timing) scalar tendencies, $(air), $(sides) [$(nranks) ranks, $(use_gpu ? "GPU" : "CPU")]" begin
-        arch = Distributed(child_architecture; partition=partition_for(partition_name, nranks))
-        model = tracer_transport_model(arch; timestepper, timestepper_kwargs, cloudy, walls)
+    @testset "Tracer transport with $(timestepper), $(timing) scalar tendencies, $(air), $(sides) on $(description(layout))" begin
+        model = tracer_transport_model(distributed_architecture(layout); configuration...)
         @test model.clock.iteration == 3
         @test model.grid.architecture isa Distributed
 
-        if rank == 0
-            serial_model = tracer_transport_model(CPU(); timestepper, timestepper_kwargs, cloudy, walls)
-        end
+        distributed = global_solution(prognostic_fields(model))
+        ρ = global_solution((; ρ = total_density(model.dynamics)))[:ρ]
 
-        # Every prognostic, compared on the host: in GPU runs the reconstructed field is on the
-        # GPU and the serial reference on the CPU (Breeze issue #1193).
-        for name in keys(prognostic_fields(model))
-            global_field = reconstruct_global_field(prognostic_fields(model)[name])
-
-            if rank == 0
-                distributed_data = Array(interior(global_field))
-                serial_data = Array(interior(prognostic_fields(serial_model)[name]))
+        if is_root(layout)
+            for name in keys(prognostic_fields(model))
                 @testset "$(name)" begin
-                    @test !any(isnan, distributed_data)
-                    @test relative_difference(distributed_data, serial_data) <= tolerance
+                    @test !any(isnan, distributed[name])
+                    @test relative_difference(distributed[name], serial[name]) <= tolerance
                 end
             end
-        end
 
-        # A uniform mass fraction stays uniform to round-off when each stage transports it with
-        # its own loop's mass flux, which a stale halo across a rank boundary would break.
-        global_ρa = reconstruct_global_field(model.tracers.ρa)
-        global_ρ = reconstruct_global_field(total_density(model.dynamics))
-        if rank == 0 && post_loop_scalar_tendencies && !cloudy
-            a = Array(interior(global_ρa)) ./ Array(interior(global_ρ))
-            @test maximum(abs, a .- c₀) / c₀ < 1e-12
+            # A uniform mass fraction stays uniform to round-off when each stage transports it with
+            # its own loop's mass flux, which a stale halo across a rank boundary would break.
+            if post_loop_scalar_tendencies && !cloudy
+                a = distributed[:ρa] ./ ρ
+                @test maximum(abs, a .- c₀) / c₀ < 1e-12
+            end
         end
     end
 end
 
-MPI.Barrier(comm)
-rank == 0 && println("DISTRIBUTED_TRACER_TRANSPORT_OK")
+end # module

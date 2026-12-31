@@ -23,6 +23,11 @@ git diff --check origin/main
 The `reactant/` tests run only with `--check-bounds=auto` on Julia older than 1.14; `test/runtests.jl`
 drops them otherwise. Examples have their own environment, `examples/Project.toml`.
 
+## Reactant compilation
+
+Use `julia -O0 --project=...` for Reactant workflows, including precompilation,
+native reference runs, gradient tests, and resume jobs.
+
 ## Formulations and how inputs are keyed
 
 Dynamics (`dynamics` keyword of `AtmosphereModel`) and thermodynamic formulation (`formulation`

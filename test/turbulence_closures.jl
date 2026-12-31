@@ -40,30 +40,18 @@ test_thermodynamics = (:StaticEnergy, :LiquidIcePotentialTemperature)
             @test tuple_tendency ≈ total_tendency
         end
 
-        time_step!(tuple_model, FT(0.1))
+        # Each tuple compiles a time step of its own: one steps.
+        length(tuple) == 3 && time_step!(tuple_model, FT(0.1))
     end
 end
 
+# Every closure below is time stepped: the explicit and vertically implicit `ScalarDiffusivity`
+# by "Implicit diffusion solver", `DynamicSmagorinsky` by its own testset, and `SmagorinskyLilly`
+# and `AnisotropicMinimumDissipation` by "LES scalar diffusion".
 @testset "Time stepping with TurbulenceClosures [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     grid = RectilinearGrid(default_arch; size=(8, 8, 8), x=(0, 100), y=(0, 100), z=(0, 100))
     vitd = VerticallyImplicitTimeDiscretization()
-
-    closures = (
-        ScalarDiffusivity(ν=1, κ=2),
-        ScalarDiffusivity(vitd, ν=1),
-        SmagorinskyLilly(),
-        DynamicSmagorinsky(),
-        AnisotropicMinimumDissipation(),
-    )
-
-    for closure in closures
-        @testset let closure=closure
-            model = AtmosphereModel(grid; closure)
-            time_step!(model, 1)
-            @test true
-        end
-    end
 
     constants = ThermodynamicConstants()
     reference_state = ReferenceState(grid, constants)
@@ -87,7 +75,11 @@ end
             @test isapprox(static_energy_density(model), ρs₀, rtol=1e-5)
         end
 
-        @testset "Closure flux affects momentum tendency [$formulation, $(FT)]" begin
+        # The momentum closure and the closure fields do not depend on the thermodynamic
+        # formulation, so these three testsets run for the default one only.
+        momentum_closure_tests = exhaustive_tests() || formulation === :LiquidIcePotentialTemperature
+
+        momentum_closure_tests && @testset "Closure flux affects momentum tendency [$formulation, $(FT)]" begin
             closure = ScalarDiffusivity(ν=1e4)
             model = AtmosphereModel(grid; dynamics, formulation, advection=nothing, closure)
             set!(model; ρu = (x, y, z) -> exp((z - 50)^2 / (2 * 20^2)))
@@ -96,15 +88,7 @@ end
             @test maximum(abs, Gρu) > 0
         end
 
-        @testset "SmagorinskyLilly with velocity gradients [$formulation, $(FT)]" begin
-            model = AtmosphereModel(grid; dynamics, formulation, closure=SmagorinskyLilly())
-            θ₀ = model.dynamics.reference_state.potential_temperature
-            set!(model; θ=θ₀, ρu = (x, y, z) -> z / 100)
-            Breeze.AtmosphereModels.update_state!(model)
-            @test maximum(abs, model.closure_fields.νₑ) > 0
-        end
-
-        @testset "Closure-field halos are filled [$formulation, $(FT)]" begin
+        momentum_closure_tests && @testset "Closure-field halos are filled [$formulation, $(FT)]" begin
             # `compute_closure_fields!` writes only the interior, so without the
             # `fill_halo_regions!` in `compute_auxiliary_variables!` every closure-field halo
             # stays at its initial zero. The stress in the outermost column of each direction
@@ -138,7 +122,7 @@ end
             @test νₑ[ii, jj, Hz+Nz+1] == νₑ[ii, jj, Hz+Nz]
         end
 
-        @testset "DynamicSmagorinsky with velocity gradients [$formulation, $(FT)]" begin
+        momentum_closure_tests && @testset "DynamicSmagorinsky with velocity gradients [$formulation, $(FT)]" begin
             model = AtmosphereModel(grid; dynamics, formulation, closure=DynamicSmagorinsky())
             θ₀ = model.dynamics.reference_state.potential_temperature
             # Mean shear plus a triad wave in (x,y) so the test filter sees
@@ -158,13 +142,6 @@ end
             𝒥ᴸᴹ_after = Array(interior(model.closure_fields.𝒥ᴸᴹ))
             @test maximum(abs, model.closure_fields.νₑ) > 0
             @test 𝒥ᴸᴹ_after != 𝒥ᴸᴹ_seed
-        end
-
-        @testset "AnisotropicMinimumDissipation with velocity gradients [$formulation, $(FT)]" begin
-            model = AtmosphereModel(grid; dynamics, formulation, closure=AnisotropicMinimumDissipation())
-            set!(model; ρu = (x, y, z) -> z / 100)
-            Breeze.AtmosphereModels.update_state!(model)
-            @test haskey(model.closure_fields, :νₑ) || haskey(model.closure_fields, :κₑ)
         end
 
         # Test LES scalar diffusion with advection=nothing

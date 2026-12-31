@@ -41,7 +41,7 @@ You can pass the arguments with the `test_args` keyword argument to `Pkg.test`, 
 
 ```julia
 import Pkg
-Pkg.test("Breeze"; test_args=`--verbose --jobs 2 moist_air atmosphere`)
+Pkg.test("Breeze"; test_args=`--verbose --jobs 2 moist_state atmosphere`)
 ```
 
 Similarly, to run only the doctests, you can use the command

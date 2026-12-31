@@ -106,7 +106,10 @@ end
     q   = ρq / ρ
     n0  = get_n0(k.pdf, q, ρ)
     λ⁻¹ = lambda_inverse(k.pdf, k.mass, q, ρ)
-    return n0 * λ⁻¹
+
+    # `lambda_inverse` floors the slope to protect rate denominators, so n0 · λ⁻¹
+    # is positive even when there is no precipitation mass. An empty reservoir holds no particles.
+    return ifelse(ρq > 0, n0 * λ⁻¹, zero(ρq))
 end
 
 #####

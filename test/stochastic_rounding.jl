@@ -120,8 +120,9 @@ end
 uᵢ(x, y, z) = cos(2π * x / 1000) * sin(π * z / 1000)
 
 # Each time stepper compiles its own stages for each float type and each rounding. The multirate
-# infinitesimal step, the default of compressible dynamics, takes the slow heating below in both
-# roundings and both float types, so the bitwise checks run it only in the exhaustive tests.
+# infinitesimal step takes the slow heating below in both roundings and both float types, so the
+# bitwise checks run it only in the exhaustive tests, as they run Float64: single precision is where
+# stochastic rounding matters (NumericalEarth/Breeze.jl#1122).
 const compressible_timesteppers = (compressible = :AcousticRungeKutta3, multirate_compressible = :MultirateInfinitesimalStep)
 const rounded_dynamics = exhaustive_tests() ? (:anelastic, :compressible, :multirate_compressible) : (:anelastic, :compressible)
 
@@ -163,7 +164,7 @@ bitwise_equal(a, b) = all(map((x, y) -> isequal(x, y), a, b))
 default_FT = Oceananigans.defaults.FloatType
 
 @testset "Round-off treatment of $(dynamics_kind) time stepping [$FT]" for dynamics_kind in rounded_dynamics,
-                                                                           FT in (Float32, Float64)
+                                                                           FT in test_sweep((Float32, Float64))
 
     model = rounding_test_model(FT, dynamics_kind)
     @test model.timestepper.rounding isa RoundToNearest

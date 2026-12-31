@@ -173,21 +173,14 @@ import Breeze.AtmosphereModels as AM
                                 topology=(Periodic, Periodic, Bounded))
         cdyn() = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
 
-        # AIVA on a transport scalar (tracer) with the acoustic substepper: those scalars are
-        # advanced by the generic implicit step (`scalar_substep!`).
+        # AIVA on a transport scalar alone, with the acoustic substepper, wires the implicit solver:
+        # those scalars are advanced by the generic implicit step (`scalar_substep!`), which is
+        # time-stepped on `pair_model` in "Tracer split pairs one transport velocity across the
+        # acoustic loop".
         model = AtmosphereModel(cgrid; dynamics=cdyn(), timestepper=:AcousticRungeKutta3,
                                 tracers=:ρc, scalar_advection=(; ρc=aiva()))
         @test needs_implicit_solver(model.advection.ρc)
         @test model.timestepper.implicit_solver isa BatchedTridiagonalSolver
-
-        ref = model.dynamics.reference_state
-        set!(model; θ = (x, y, z) -> 300 + 2 * exp(-((x-4kilometers)^2 + (z-4kilometers)^2) / (2*(1kilometers)^2)),
-                    ρ = ref.density,
-                    ρc = (x, y, z) -> exp(-(z - 4kilometers)^2 / (2*(1kilometers)^2)))
-        for _ in 1:5
-            time_step!(model, 1)
-        end
-        @test all(isfinite, Array(interior(model.tracers.ρc)))
 
         # Momentum and thermodynamic-variable AIVA with the acoustic substepper: the implicit
         # remainder is applied once per RK stage after the substep loop
@@ -266,69 +259,6 @@ import Breeze.AtmosphereModels as AM
         end
     end
 
-    @testset "Advecting-state cache pairs the implicit half with the slow tendencies" begin
-        Nx, Nz = 16, 24
-        z_faces = TerrainFollowingVerticalDiscretization(collect(range(0, 2400.0, length=Nz+1)); formulation=LinearDecay())
-        cache_grid = RectilinearGrid(default_arch; size=(Nx, Nz), halo=(5, 5),
-                                     x=(-8000.0, 8000.0), z=z_faces,
-                                     topology=(Periodic, Flat, Bounded))
-        materialize_terrain!(cache_grid, x -> 200 * exp(-x^2 / 2000^2))
-        cache_dynamics() = CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature=300)
-
-        # No adaptive-implicit scheme ⇒ no cache is allocated and closure-only solves read live state.
-        explicit_model = AtmosphereModel(cache_grid; dynamics=cache_dynamics(), timestepper=:AcousticRungeKutta3,
-                                         momentum_advection=WENO(FT), scalar_advection=(; ρθ=WENO(FT)))
-        @test explicit_model.timestepper.substepper.vertical_velocity_cache === nothing
-        @test explicit_model.timestepper.substepper.density_cache === nothing
-
-        adaptive_model = AtmosphereModel(cache_grid; dynamics=cache_dynamics(), timestepper=:AcousticRungeKutta3,
-                                         momentum_advection=aiva(), scalar_advection=(; ρθ=WENO(FT)))
-        substepper = adaptive_model.timestepper.substepper
-        @test substepper.vertical_velocity_cache isa Field
-        @test substepper.density_cache isa Field
-
-        p₀, θ₀, pˢᵗ = 101325.0, 300.0, 100000.0
-        set!(adaptive_model; ρ=(x, z) -> adiabatic_hydrostatic_density(z, p₀, θ₀, pˢᵗ, constants), θ=θ₀, u=10)
-        for _ in 1:3
-            time_step!(adaptive_model, 1)
-        end
-
-        # The cache must hold exactly the state the slow tendencies split, immune to anything
-        # written to the live fields between tendency computation and the implicit solve.
-        Breeze.TimeSteppers.prepare_acoustic_cache!(substepper, adaptive_model)
-        Breeze.TimeSteppers.cache_advecting_state!(adaptive_model)
-        w_live = AM.advecting_vertical_velocity(adaptive_model.dynamics, adaptive_model.velocities)
-        ρ_live = AM.continuity_density(adaptive_model.dynamics)
-        w_at_tendency = Array(parent(w_live))
-        ρ_at_tendency = Array(parent(ρ_live))
-        parent(w_live) .*= 3
-        parent(ρ_live) .*= 2
-        w_used, ρ_used = Breeze.TimeSteppers.advecting_state(adaptive_model)
-        @test Array(parent(w_used)) == w_at_tendency
-        @test Array(parent(ρ_used)) == ρ_at_tendency
-        parent(w_live) ./= 3
-        parent(ρ_live) ./= 2
-
-        # Split identity wᴸ = wᵉ + wⁱ through the real interpolation, at a Δt that saturates
-        # the split (s < 1) — the identity is vacuous where s ≡ 1.
-        scheme = Oceananigans.Advection.vertical_scheme(adaptive_model.advection.momentum)
-        td = Oceananigans.TimeSteppers.time_discretization(scheme)
-        td.Δt[] = 500
-        w_cpu = Oceananigans.on_architecture(CPU(), w_used)
-        cpu_grid = Oceananigans.on_architecture(CPU(), cache_grid)
-        residual = zero(FT)
-        saturated = 0
-        for i in 1:Nx, k in 2:Nz
-            s_face = Oceananigans.Advection.explicit_velocity_scaleᶜᶜᶠ(i, 1, k, cpu_grid, scheme, td, w_cpu)
-            wⁱ = Oceananigans.Advection.implicit_vertical_velocityᶜᶜᶠ(i, 1, k, cpu_grid, scheme, td, w_cpu)
-            wᴸ = @inbounds w_cpu[i, 1, k]
-            residual = max(residual, abs(wᴸ - (s_face * wᴸ + wⁱ)))
-            saturated += s_face < 1
-        end
-        @test saturated > 0
-        @test residual < 10 * eps(FT)
-    end
-
     @testset "Terrain-following dynamics (TFVD, acoustic)" begin
         Nx, Nz = 16, 16
         Lx, Lz = 10000.0, 4000.0
@@ -348,6 +278,14 @@ import Breeze.AtmosphereModels as AM
                                          momentum_advection=WENO(FT), scalar_advection=(; ρθ=WENO(FT)))
         adaptive_model = AtmosphereModel(terrain_grid; dynamics=terrain_dynamics(), timestepper=:AcousticRungeKutta3,
                                          momentum_advection=aiva(), scalar_advection=(; ρθ=aiva()))
+
+        # No adaptive-implicit scheme ⇒ no cache is allocated and closure-only solves read live state.
+        @test explicit_model.timestepper.substepper.vertical_velocity_cache === nothing
+        @test explicit_model.timestepper.substepper.density_cache === nothing
+
+        substepper = adaptive_model.timestepper.substepper
+        @test substepper.vertical_velocity_cache isa Field
+        @test substepper.density_cache isa Field
 
         # On terrain-following grids the adaptive-implicit split partitions the contravariant velocity.
         @test AM.advecting_vertical_velocity(adaptive_model.dynamics, adaptive_model.velocities) ===
@@ -379,6 +317,43 @@ import Breeze.AtmosphereModels as AM
         for name in (:ρu, :ρv, :ρw, :ρθ)
             @test all(isfinite, Array(interior(Oceananigans.fields(adaptive_model)[name])))
         end
+
+        ##### The advecting-state cache pairs the implicit half with the slow tendencies
+
+        # The cache must hold exactly the state the slow tendencies split, immune to anything
+        # written to the live fields between tendency computation and the implicit solve.
+        Breeze.TimeSteppers.prepare_acoustic_cache!(substepper, adaptive_model)
+        Breeze.TimeSteppers.cache_advecting_state!(adaptive_model)
+        w_live = AM.advecting_vertical_velocity(adaptive_model.dynamics, adaptive_model.velocities)
+        ρ_live = AM.continuity_density(adaptive_model.dynamics)
+        w_at_tendency = Array(parent(w_live))
+        ρ_at_tendency = Array(parent(ρ_live))
+        parent(w_live) .*= 3
+        parent(ρ_live) .*= 2
+        w_used, ρ_used = Breeze.TimeSteppers.advecting_state(adaptive_model)
+        @test Array(parent(w_used)) == w_at_tendency
+        @test Array(parent(ρ_used)) == ρ_at_tendency
+        parent(w_live) ./= 3
+        parent(ρ_live) ./= 2
+
+        # Split identity wᴸ = wᵉ + wⁱ through the real interpolation, at a Δt that saturates
+        # the split (s < 1) — the identity is vacuous where s ≡ 1.
+        scheme = Oceananigans.Advection.vertical_scheme(adaptive_model.advection.momentum)
+        td = Oceananigans.TimeSteppers.time_discretization(scheme)
+        td.Δt[] = 500
+        w_cpu = Oceananigans.on_architecture(CPU(), w_used)
+        cpu_grid = Oceananigans.on_architecture(CPU(), terrain_grid)
+        residual = zero(FT)
+        saturated = 0
+        for i in 1:Nx, k in 2:Nz
+            s_face = Oceananigans.Advection.explicit_velocity_scaleᶜᶜᶠ(i, 1, k, cpu_grid, scheme, td, w_cpu)
+            wⁱ = Oceananigans.Advection.implicit_vertical_velocityᶜᶜᶠ(i, 1, k, cpu_grid, scheme, td, w_cpu)
+            wᴸ = @inbounds w_cpu[i, 1, k]
+            residual = max(residual, abs(wᴸ - (s_face * wᴸ + wⁱ)))
+            saturated += s_face < 1
+        end
+        @test saturated > 0
+        @test residual < 10 * eps(FT)
     end
 
     #####
@@ -627,6 +602,10 @@ import Breeze.AtmosphereModels as AM
              w=(x, y, z) -> sinpi(z / 4kilometers),
              ρc=(x, y, z) -> 1 + z / 4kilometers)
 
+        # Tracers are advanced by the generic implicit step (`scalar_substep!`)
+        @test needs_implicit_solver(pair_model.advection.ρc)
+        @test pair_model.timestepper.implicit_solver isa BatchedTridiagonalSolver
+
         pair_substepper = pair_model.timestepper.substepper
 
         # `TendencyCallsite` fires at the end of `compute_tendencies!`: `live` is the velocity the
@@ -661,6 +640,7 @@ import Breeze.AtmosphereModels as AM
         # Not vacuous: the live field really is rebuilt between stages, so splitting it live
         # would have used a velocity that `Gⁿ` was never built with.
         @test any(observed[k].live != observed[k-1].live for k in 2:length(observed))
+        @test all(isfinite, Array(interior(pair_model.tracers.ρc)))
 
         # And the split is active, so the pairing is load-bearing: most of the vertical transport
         # goes through the implicit remainder at the tightest stage.
@@ -681,8 +661,10 @@ import Breeze.AtmosphereModels as AM
         engaged_aiva() = WENO(FT; time_discretization=AdaptiveVerticallyImplicitDiscretization(FT; cfl=FT(1//100)))
         z16 = TerrainFollowingVerticalDiscretization(collect(range(0, 4000, length=17)); formulation=LinearDecay())
 
-        for (hillheight, θᵢ, name) in ((0,   (x, z) -> 300 + 5 * exp(-(x^2 + (z - 1000)^2) / (2 * 600^2)), "flat bubble"),
-                                       (600, (x, z) -> 300.0, "hill uniform θ"))
+        # The flat-bottom bubble that also failed in #897 is run by "Bounded WENO + AVID transports
+        # once" (`b_model`: same bubble, wind, split and step size, for 30 steps where the failure
+        # took ~5), so only the hill, which also covers the terrain-following path, is run here.
+        for (hillheight, θᵢ, name) in ((600, (x, z) -> 300.0, "hill uniform θ"),)
             fold_grid = RectilinearGrid(default_arch; size=(32, 16), halo=(5, 5),
                                         x=(-10kilometers, 10kilometers), z=z16,
                                         topology=(Periodic, Flat, Bounded))

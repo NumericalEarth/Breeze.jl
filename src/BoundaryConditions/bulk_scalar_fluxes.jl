@@ -29,7 +29,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 A bulk sensible heat flux function. The flux is computed as:
 
 ```math
-J = - ρˢ Cᵀ |U| Δϕ
+J = - qᵈ ρˢ Cᵀ |U| Δϕ
 ```
 
 where ``Cᵀ`` is the transfer coefficient, ``|U|`` is the wind speed tangential to the
@@ -46,6 +46,11 @@ the complete difference ``Δϕ`` is sampled at the filter height and filtered in
 
 Here ``pˢ`` is the actual surface pressure, while ``pˢᵗ`` is the fixed reference pressure
 used to define potential temperature.
+
+``ρˢ Cᵀ |U| Δϕ`` is a flux of ``ϕ`` per unit mass of the air mixture, while the flux lands on the
+continuity-density-weighted ``ρᵈ ϕ``, so it carries the near-wall dry-air mass fraction
+``qᵈ = ρᵈ / ρ``, as [`EnergyFluxBoundaryCondition`](@ref) and the interior heating do;
+``qᵈ = 1`` on the anelastic core.
 
 The flux may be placed on any of the six boundaries of a bounded domain. The sign above
 is for the bottom; on every wall the flux carries heat *into* the domain when the wall is
@@ -158,7 +163,10 @@ end
     Cᵀ = bulk_coefficient(i, j, k, grid, side, bf.coefficient, fields, Tˢ, bf.filtered_velocities, pˢ, Uᵍ²)
 
     Δϕ = bulk_sensible_heat_difference(i, j, k, grid, side, bf.formulation, bf, Tˢ, fields, pˢ, bf.filtered_scalar)
-    return outward_flux_sign(side) * ρˢ * Cᵀ * Ũ * Δϕ
+
+    # ϕ is per unit mixture mass and ρᵈ ϕ is the prognostic variable (ρθ = ρᵈ θ, ρs = ρᵈ s)
+    qᵈ = @inbounds fields.ρᵈ[i, j, k] / fields.ρ[i, j, k]
+    return outward_flux_sign(side) * qᵈ * ρˢ * Cᵀ * Ũ * Δϕ
 end
 
 const BulkSensibleHeatFluxBoundaryCondition = BoundaryCondition{<:Flux, <:BulkSensibleHeatFluxFunction}
@@ -284,6 +292,7 @@ end
 
     # Over the wet fraction β of the wall the air in contact with it holds qᵛˢ = ℋˢ qᵛ⁺(Tˢ), and
     # over the dry fraction the humidity of the air itself, so that qᵛ - qˢ = β (qᵛ - qᵛˢ)
+    # The vapor density ρqᵛ is per unit total mass (qᵛ = ρqᵛ / ρ), so no dry-air weighting applies.
     β = bf.moisture_availability
     return outward_flux_sign(side) * ρˢ * Cᵛ * Ũ * β * Δq
 end
@@ -319,10 +328,11 @@ Create a `FluxBoundaryCondition` for wall sensible heat flux, on any of the six 
 
 The bulk formula computes
 ```math
-J = -ρˢ Cᵀ |U| Δϕ
+J = -qᵈ ρˢ Cᵀ |U| Δϕ
 ```
 where ``Δϕ`` depends on the thermodynamic formulation: ``Δθ`` for potential
-temperature or ``Δs`` for static energy. The formulation is set automatically
+temperature or ``Δs`` for static energy, and ``qᵈ = ρᵈ / ρ`` is the near-wall dry-air
+mass fraction (``1`` on the anelastic core). The formulation is set automatically
 during model construction.
 
 See [`BulkSensibleHeatFluxFunction`](@ref) for details.

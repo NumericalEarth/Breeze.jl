@@ -3,8 +3,8 @@
 #####
 ##### The streaming solvers of NumericalRadiation take the optics of a column as a functor
 ##### `(g, k) -> ...` evaluated per g point and layer. What depends only on the layer (its gas
-##### optics stencil, gas amounts and water paths, and its interface temperatures) is computed
-##### once per layer from the model's fields (`column_state.jl`) by the layer pass below, with one
+##### optics stencil, gas amounts and water paths, and its interface temperatures with their
+##### brackets on the Planck source table) is computed once per layer from the model's fields (`column_state.jl`) by the layer pass below, with one
 ##### work item per layer, and stored in the workspace. The functors read it back per g point and
 ##### call NumericalRadiation's scalar layer API: the well-mixed gases are formed from their mole
 ##### fractions relative to dry air, the Planck sources from the interface temperatures, and cloud
@@ -49,7 +49,7 @@ end
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute the gas optics stencil, gas amounts and water paths of every layer and the temperature of
-every interface of the `batch_size = (Nx, rows)` columns of the batch of `state`, and store them in
+every interface, with its bracket on the Planck source table, of the `batch_size = (Nx, rows)` columns of the batch of `state`, and store them in
 `workspace` for the column kernel.
 """
 function compute_layer_state!(workspace, state, gas_model, batch_size)
@@ -57,7 +57,7 @@ function compute_layer_state!(workspace, state, gas_model, batch_size)
     N = number_of_layers(workspace)
     arch = architecture(grid)
     launch!(arch, grid, (batch_size..., N), _compute_layer_state!, workspace, grid, state, gas_model)
-    launch!(arch, grid, (batch_size..., N + 1), _compute_interface_temperature!, workspace, grid, state)
+    launch!(arch, grid, (batch_size..., N + 1), _compute_interface_temperature!, workspace, grid, state, gas_model)
     return nothing
 end
 
@@ -75,10 +75,12 @@ end
     store_layer_stencil!(workspace.stencil, c, k, layer_stencil(gas_model, layer))
 end
 
-@kernel function _compute_interface_temperature!(workspace, grid, state)
+@kernel function _compute_interface_temperature!(workspace, grid, state, gas_model)
     i, jᵇ, k = @index(Global, NTuple)
     c = batch_column(i, jᵇ, grid.Nx)
-    @inbounds workspace.interface_temperatures[c, k] = interface_temperature(i, jᵇ + state.row_offset, k, grid, state)
+    T = interface_temperature(i, jᵇ + state.row_offset, k, grid, state)
+    @inbounds workspace.interface_temperatures[c, k] = T
+    store_source_bracket!(workspace.source_bracket, c, k, source_table_bracket(gas_model, T))
 end
 
 @inline store_water_path!(::Nothing, c, k, path) = nothing
@@ -94,6 +96,16 @@ end
         stencils.temperature_weight[c, k] = stencil.temperature[3]
         stencils.water_vapor_index[c, k] = stencil.water_vapor[1] % Int32
         stencils.water_vapor_weight[c, k] = stencil.water_vapor[3]
+    end
+    return nothing
+end
+
+@inline store_source_bracket!(::Nothing, c, k, bracket) = nothing
+
+@inline function store_source_bracket!(brackets::SourceBrackets, c, k, bracket)
+    @inbounds begin
+        brackets.index[c, k] = bracket[1] % Int32
+        brackets.weight[c, k] = bracket[3]
     end
     return nothing
 end
@@ -122,8 +134,21 @@ end
 @inline stored_water_path(c, k, ::Nothing) = false
 @inline stored_water_path(c, k, paths) = @inbounds paths[c, k]
 
-# The Planck source of g point `g` at temperature `T`
-@inline planck_source(gas_model, g, T) = longwave_source(gas_model, g, T, source_table_bracket(gas_model, T))
+# The bracket of interface `k` of batch column `c` on the Planck source table, rebuilt from its
+# stored lower index and weight; `nothing` for a model without a source table
+@inline stored_source_bracket(c, k, ::Nothing) = nothing
+
+@inline function stored_source_bracket(c, k, brackets::SourceBrackets)
+    @inbounds i₀ = Int(brackets.index[c, k])
+    @inbounds w = brackets.weight[c, k]
+    return i₀, i₀ + 1, w
+end
+
+# The Planck source of g point `g` on interface `k` of batch column `c`
+@inline function planck_source(gas_model, g, c, k, workspace)
+    @inbounds T = workspace.interface_temperatures[c, k]
+    return longwave_source(gas_model, g, T, stored_source_bracket(c, k, workspace.source_bracket))
+end
 
 # The two cloud phases of a cloud optics container: `nothing` for clear sky. Each phase is folded
 # into the layer optics by NumericalRadiation's `add_cloud_scattering_layer` (shortwave) and
@@ -189,10 +214,8 @@ end
         cloud_absorption_optical_depth(optics.liquid_cloud, g, optics.liquid_bracket, liquid_water_path) +
         cloud_absorption_optical_depth(optics.ice_cloud, g, optics.ice_bracket, ice_water_path)
 
-    @inbounds begin
-        Bₖ = planck_source(gas_model, g, workspace.interface_temperatures[c, k])
-        Bₖ₊₁ = planck_source(gas_model, g, workspace.interface_temperatures[c, k + 1])
-    end
+    Bₖ = planck_source(gas_model, g, c, k, workspace)
+    Bₖ₊₁ = planck_source(gas_model, g, c, k + 1, workspace)
 
     return τ, Bₖ, Bₖ₊₁
 end

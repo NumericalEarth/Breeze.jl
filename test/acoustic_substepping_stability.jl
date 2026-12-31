@@ -30,34 +30,8 @@ as_test_float_types(arch) = arch isa GPU{MetalBackend} ? (Float32,) : test_float
 
 for arch in arches
 
-    #####
-    ##### Test that models with acoustic substepping run without NaN
-    #####
-
-    @testset "WS-RK3 model runs without NaN [$(arch), $(FT)]" for FT in as_test_float_types(arch)
-        old_FT = Oceananigans.defaults.FloatType
-        Oceananigans.defaults.FloatType = FT
-        grid = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5),
-                               x=(0, 8kilometers), y=(0, 8kilometers), z=(0, 8kilometers))
-
-        dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
-                                        reference_potential_temperature=300)
-        model = AtmosphereModel(grid;
-                                advection=WENO(),
-                                dynamics)
-
-        ref = model.dynamics.reference_state
-        set!(model; θ=300, u=0, qᵗ=0, ρ=ref.density)
-
-        simulation = Simulation(model; Δt=6, stop_iteration=5, verbose=false)
-        run!(simulation)
-
-        @test model.clock.iteration == 5
-        @test !any(isnan, parent(model.momentum.ρu))
-        @test !any(isnan, parent(model.momentum.ρw))
-        @test !any(isnan, parent(model.dynamics.dry_density))
-        Oceananigans.defaults.FloatType = old_FT
-    end
+    # A WS-RK3 model of this type runs without NaN in "Backward integration: one step forward and
+    # back" below, which checks the same fields for NaN and Inf after a step in each direction.
 
     #####
     ##### Backward integration: one step forward, one step back

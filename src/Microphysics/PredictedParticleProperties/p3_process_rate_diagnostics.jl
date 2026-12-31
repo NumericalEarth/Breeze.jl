@@ -131,7 +131,8 @@ activation implicitly over the coming stage and scaling every other transfer by 
 fraction of the species it draws on, both of which depend on the stage and are not part of this
 diagnostic. As in the tendency evaluation, the diffusional-growth driver uses the adiabatic temperature and
 pressure tendency of the local vertical velocity, and the surface temperature that gates
-rime splintering is the one stored by the most recent tendency evaluation.
+rime splintering is that of the bottom-most active cell of each column, stored by the most
+recent `update_state!`.
 """
 AM.MicrophysicalProcessRate(model, p3::P3, ::Val{name}) where name = P3ProcessRate(model, p3, (name,))
 

@@ -23,7 +23,8 @@ function initialized_water_mass(model, total_water)
     return sum(interior(model.moisture_density))
 end
 
-function initialization_gradient!(model, dmodel, total_water, dtotal_water)
+function initialization_gradient!(model, total_water, dtotal_water)
+    dmodel = Enzyme.make_zero(model)
     Enzyme.autodiff(Enzyme.ReverseWithPrimal, initialized_water_mass, Enzyme.Active,
                     Enzyme.Duplicated(model, dmodel), Enzyme.Duplicated(total_water, dtotal_water))
     return dtotal_water
@@ -57,11 +58,10 @@ end
     end
 
     # The moisture check must not prevent differentiation through initialization.
-    dmodel = Enzyme.make_zero(model)
     dtotal_water = CenterField(grid)
     compiled_gradient = @with_stack_size Reactant.@compile raise=true raise_first=true sync=true initialization_gradient!(
-        model, dmodel, total_water, dtotal_water)
-    gradient = @with_stack_size compiled_gradient(model, dmodel, total_water, dtotal_water)
+        model, total_water, dtotal_water)
+    gradient = @with_stack_size compiled_gradient(model, total_water, dtotal_water)
     @test all(isapprox.(Array(interior(gradient)), FT(1); rtol=50eps(FT)))
 
     # This value changes after compilation. The eager call raises; the compiled call
