@@ -1,0 +1,188 @@
+name: Background step cancel race
+
+# Reproducer for the intermittent "The background step 'Start earlyoom' has timed out after 0
+# minutes" failure when a `cancel:` step stops a `background: true` step.
+#
+# In actions/runner (src/Runner.Worker/BackgroundStepCoordinator.cs, CancelWithGracePeriodAsync)
+# the step's own cancellation token is cancelled, which sends SIGINT to the step's process,
+# before the background token is. If the process exits and the step task observes the
+# cancellation before the coordinator thread cancels the background token, the exception filter
+# takes the timeout branch and the step is marked failed.
+#
+# Every job runs several start/cancel pairs. The background steps have `continue-on-error: true`
+# so that a lost race does not stop the job; the last step counts the trials whose outcome was
+# `failure` and fails the job if there were any.
+
+on:
+  push:
+    paths:
+      - ".github/workflows/BackgroundStepCancel.yml"
+  pull_request:
+    paths:
+      - ".github/workflows/BackgroundStepCancel.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    name: "${{ matrix.env }} - ${{ matrix.payload }} - ${{ matrix.load }} - ${{ matrix.repeat }}"
+    runs-on: ubuntu-latest
+    # An empty string runs the job on the host
+    container: ${{ matrix.env == 'container' && 'ubuntu:24.04' || '' }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        env: ['host', 'container']
+        # earlyoom: the command used in Benchmarks.yml, CI.yml and Documentation.yml
+        # sleep: a payload that exits as soon as it gets SIGINT
+        # trap: earlyoom behind a shell that waits one second before exiting on SIGINT/SIGTERM
+        payload: ['earlyoom', 'sleep', 'trap']
+        # busy: one spinning process per CPU, to make thread scheduling in the runner less predictable
+        load: ['idle', 'busy']
+        repeat: [1, 2, 3]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PAYLOAD: ${{ matrix.payload }}
+    steps:
+      - name: Install earlyoom
+        run: |
+          SUDO=$(command -v sudo || true)
+          export DEBIAN_FRONTEND=noninteractive
+          $SUDO apt-get update -qq
+          $SUDO apt-get install -y -qq earlyoom procps jq > /dev/null
+          # The package starts a system-wide earlyoom on the host; it is not what we are testing
+          $SUDO systemctl stop earlyoom 2> /dev/null || true
+          earlyoom -v
+      - name: Write payload script
+        run: |
+          cat > "${RUNNER_TEMP}/payload.sh" << 'SCRIPT'
+          case "${PAYLOAD}" in
+            earlyoom)
+              exec earlyoom -m 2 -s 100 -r 60 --prefer 'julia'
+              ;;
+            sleep)
+              exec sleep infinity
+              ;;
+            trap)
+              earlyoom -m 2 -s 100 -r 60 --prefer 'julia' &
+              pid=$!
+              trap 'sleep 1; kill "${pid}"; exit 0' INT TERM
+              wait "${pid}"
+              ;;
+          esac
+          SCRIPT
+      - name: Start CPU load
+        if: ${{ matrix.load == 'busy' }}
+        run: |
+          for _ in $(seq "$(nproc)"); do
+            nohup bash -c 'while :; do :; done' > /dev/null 2>&1 &
+          done
+      - name: Start background 1
+        id: bg1
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 1
+        run: sleep 3
+      - name: Stop background 1
+        cancel: bg1
+      - name: Start background 2
+        id: bg2
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 2
+        run: sleep 3
+      - name: Stop background 2
+        cancel: bg2
+      - name: Start background 3
+        id: bg3
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 3
+        run: sleep 3
+      - name: Stop background 3
+        cancel: bg3
+      - name: Start background 4
+        id: bg4
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 4
+        run: sleep 3
+      - name: Stop background 4
+        cancel: bg4
+      - name: Start background 5
+        id: bg5
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 5
+        run: sleep 3
+      - name: Stop background 5
+        cancel: bg5
+      - name: Start background 6
+        id: bg6
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 6
+        run: sleep 3
+      - name: Stop background 6
+        cancel: bg6
+      - name: Start background 7
+        id: bg7
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 7
+        run: sleep 3
+      - name: Stop background 7
+        cancel: bg7
+      - name: Start background 8
+        id: bg8
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 8
+        run: sleep 3
+      - name: Stop background 8
+        cancel: bg8
+      - name: Start background 9
+        id: bg9
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 9
+        run: sleep 3
+      - name: Stop background 9
+        cancel: bg9
+      - name: Start background 10
+        id: bg10
+        background: true
+        continue-on-error: true
+        run: bash "${RUNNER_TEMP}/payload.sh"
+      - name: Work 10
+        run: sleep 3
+      - name: Stop background 10
+        cancel: bg10
+      - name: Count lost races
+        if: ${{ always() }}
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          echo "${STEPS}"
+          failures=$(echo "${STEPS}" | jq '[to_entries[] | select(.key | startswith("bg")) | select(.value.outcome == "failure")] | length')
+          total=$(echo "${STEPS}" | jq '[to_entries[] | select(.key | startswith("bg"))] | length')
+          echo "Lost races: ${failures} of ${total}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          [ "${failures}" -eq 0 ]
