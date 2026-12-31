@@ -7,23 +7,29 @@
 # reconstruction on its upwind side, three per cell, and the tendency kernel takes the divergence.
 # TODO: use `div_Uc` of precomputed fluxes from Oceananigans once CliMA/Oceananigans.jl#6668 is released.
 
+# The scalar on the upwind side of a face, cell (iᵘ, jᵘ, kᵘ). Where that cell's limiter is zero it is the cell's
+# own value, θ (ĉ - c) + c = c, and nothing is reconstructed: condensate is absent from most cells.
+@inline function upwind_scalar(interpolate, i, j, k, grid, advection, m, c, iᵘ, jᵘ, kᵘ)
+    θ = advection.bounds.reconstruction_limiter
+    @inbounds(θ[iᵘ, jᵘ, kᵘ] == 0) && return @inbounds c[iᵘ, jᵘ, kᵘ]
+    ĉ = interpolate(i, j, k, grid, advection, bias(m), c)
+    return rescaled_reconstruction(ĉ, iᵘ, jᵘ, kᵘ, grid, θ, c)
+end
+
 @inline function scalar_mass_flux_x(i, j, k, grid, advection, M, c)
     m = @inbounds M[i, j, k]
-    ĉ = biased_interpolate_xᶠᶜᶜ(i, j, k, grid, advection, bias(m), c)
-    return m * rescaled_reconstruction(ĉ, ifelse(m > 0, i - 1, i), j, k, grid, advection.bounds.reconstruction_limiter, c)
+    return m * upwind_scalar(biased_interpolate_xᶠᶜᶜ, i, j, k, grid, advection, m, c, ifelse(m > 0, i - 1, i), j, k)
 end
 
 @inline function scalar_mass_flux_y(i, j, k, grid, advection, M, c)
     m = @inbounds M[i, j, k]
-    ĉ = biased_interpolate_yᶜᶠᶜ(i, j, k, grid, advection, bias(m), c)
-    return m * rescaled_reconstruction(ĉ, i, ifelse(m > 0, j - 1, j), k, grid, advection.bounds.reconstruction_limiter, c)
+    return m * upwind_scalar(biased_interpolate_yᶜᶠᶜ, i, j, k, grid, advection, m, c, i, ifelse(m > 0, j - 1, j), k)
 end
 
 # The vertical velocity includes the scalar's own, and is the explicitly transported fraction
 @inline function scalar_mass_flux_z(i, j, k, grid, advection, ρ, w, c)
     m = ℑzᵃᵃᶠ(i, j, k, grid, ρ) * Azᶜᶜᶠ(i, j, k, grid) * @inbounds explicit_vertical_velocity(advection, grid, w)[i, j, k]
-    ĉ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, bias(m), c)
-    return m * rescaled_reconstruction(ĉ, i, j, ifelse(m > 0, k - 1, k), grid, advection.bounds.reconstruction_limiter, c)
+    return m * upwind_scalar(biased_interpolate_zᶜᶜᶠ, i, j, k, grid, advection, m, c, i, j, ifelse(m > 0, k - 1, k))
 end
 
 @inline scalar_mass_flux_x(i, j, k, grid::XFlatGrid, advection, M, c) = zero(grid)
@@ -78,5 +84,35 @@ function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencie
     end
 
     launch!(arch, grid, :xyz, add_scalar_tendency!, Gc, grid, args)
+    return nothing
+end
+
+#####
+##### The limiter of a scalar at one of its bounds
+#####
+
+# There θ = |(bound - c) / (...)| = 0 whatever the reconstructions are, so none is formed.
+@kernel function _compute_limiter_off_bounds!(θ, grid, scheme, c, U, Δt)
+    i, j, k = @index(Global, NTuple)
+    cᵢ = @inbounds c[i, j, k]
+    if (cᵢ == scheme.bounds.minimum_value) | (cᵢ == scheme.bounds.maximum_value)
+        @inbounds θ[i, j, k] = 0
+    else
+        @inbounds θ[i, j, k] = bounds_preserving_limiter(i, j, k, grid, scheme, c, U, Δt)
+    end
+end
+
+limiter_kernel(arch) = _compute_limiter_off_bounds!
+limiter_kernel(::ReactantState) = _compute_bounds_preserving_limiter! # a traced kernel takes no data-dependent branch
+
+# As Oceananigans' method for a grid, with the kernel above
+function OceananigansAdvection.update_bounds_preserving_limiter!(scheme::FixedWeightWENO, model::AtmosphereModel, c)
+    isnothing(c) && return nothing
+    grid = model.grid
+    arch = architecture(grid)
+    θ = scheme.bounds.reconstruction_limiter
+    launch!(arch, grid, horizontally_extended_interior_kernel_parameters(grid), limiter_kernel(child_architecture(arch)),
+            θ, grid, scheme, c, nothing, nothing)
+    fill_bottom_and_top_halo!(θ.data, θ.boundary_conditions, θ.indices, (Center(), Center(), Center()), grid)
     return nothing
 end

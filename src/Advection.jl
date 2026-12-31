@@ -23,15 +23,19 @@ using Oceananigans.Advection:
     bounded_tracer_flux_divergence_x,
     bounded_tracer_flux_divergence_y,
     bounded_tracer_flux_divergence_z,
+    bounds_preserving_limiter,
+    _compute_bounds_preserving_limiter!,
+    FixedWeightWENO,
     explicit_velocity_scaleᶜᶜᶠ,
     vertical_scheme,
     WENO
 
 using Adapt: Adapt
 using Oceananigans.AbstractOperations: KernelFunctionOperation
-using Oceananigans.Architectures: architecture
+using Oceananigans.Architectures: ReactantState, architecture, child_architecture
+using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!
 using Oceananigans.Fields: Field, ZeroField
-using Oceananigans.Grids: Center, Face, Flat, XFlatGrid, YFlatGrid, topology
+using Oceananigans.Grids: Center, Face, Flat, XFlatGrid, YFlatGrid, horizontally_extended_interior_kernel_parameters, topology
 using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ
 using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!, sum_of_velocities
 using KernelAbstractions: @index, @kernel
@@ -42,6 +46,7 @@ using Breeze.TimeSteppers: TimeSteppers, FaceFluxScalarTendencies, MassConsisten
 
 using ..AtmosphereModels:
     AtmosphereModels,
+    AtmosphereModel,
     add_scalar_tendency!,
     div_ρUc,
     microphysical_velocities,

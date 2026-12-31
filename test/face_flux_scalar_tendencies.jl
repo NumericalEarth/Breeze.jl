@@ -62,6 +62,13 @@ end
     @test build isa FaceFluxScalarTendencies
     Ga, Gb = built_tendencies(model, build)
     Gaʳ, Gbʳ = built_tendencies(model, add_scalar_tendency!)
+
+    # Cells at a bound form no reconstruction, and get the limiter Oceananigans computes
+    θ = model.advection.ρa.bounds.reconstruction_limiter
+    Oceananigans.Advection.update_advection!(model.advection, model)
+    θ_off_bounds = Array(parent(θ))
+    Oceananigans.Advection.update_bounds_preserving_limiter!(model.advection.ρa, model.grid, model.tracers.ρa, nothing, nothing)
+    @test Array(parent(θ)) == θ_off_bounds
     tracer_specific_to_density!(model)
 
     # The two contract their multiply-adds differently
