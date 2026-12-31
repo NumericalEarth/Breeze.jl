@@ -702,7 +702,7 @@ end
     set!(model.formulation.potential_temperature_density, reshape(ρ_prof .* θˡⁱ_init, 1, 1, Nz))
     model.clock.last_Δt = Δt
     # Refresh the diagnostic state from the prognostics, then apply the operator-split
-    # Kessler update once, mirroring how the time-steppers call it after `update_state!`.
+    # Kessler update once, which refreshes the diagnostics it reads itself.
     update_state!(model)
     microphysics_model_update!(model.microphysics, model)
 
@@ -782,7 +782,9 @@ end
     qʳ_ref = ρʳ_ref ./ (ρᵈ .+ ρᵗ_ref)
 
     model.clock.last_Δt = Δt
+    # As in a time step: the operator-split update, then the `update_state!` that ends the step
     microphysics_model_update!(model.microphysics, model)
+    update_state!(model)
 
     rtol = 1e-10
     for i in 1:Nx, j in 1:Nx
@@ -909,6 +911,9 @@ end
         @test column(model.microphysical_fields.ρqʳ) ≈ ρᵈ .* rʳ_ref rtol=rtol
         @test column(model.formulation.potential_temperature_density) ≈ ρᵈ .* θˡⁱ_ref rtol=rtol
         @test column(model.moisture_density) == zeros(FT, Nz)
+        # The flux is the precipitation rate times the diagnosed total density, which `update_state!`
+        # refreshes from the updated prognostics (as the time steppers do after the update)
+        update_state!(model)
         precipitation_flux = Array(interior(compute!(bottom_precipitation_flux(model))))
         @test all(≈(surface_mass_flux_legacy; rtol), precipitation_flux)
         @test surface_mass_flux_legacy > 0
@@ -1093,4 +1098,31 @@ end
     # Δt k₁ ≤ 1: the explicit autoconversion step is unchanged
     Δt = FT(0.5) / k₁
     @test cloud_to_rain_production(rᶜˡ, zero(FT), Δt, microphysics) ≈ Δt * k₁ * (rᶜˡ - rᶜˡ★) rtol=1e-14
+end
+
+# The time steppers call the operator-split update right after the last RK stage, whose prognostic
+# fields the diagnostics do not yet reflect: the update must diagnose them itself.
+@testset "Kessler update reads the prognostic state, not stale diagnostics [$FT]" for FT in test_float_types()
+    function stale_kessler_column(refresh)
+        grid = RectilinearGrid(default_arch, FT; size=16, z=(0, 2400), topology=(Flat, Flat, Bounded))
+        constants = ThermodynamicConstants(FT; saturation_vapor_pressure=TetensFormula())
+        reference_state = ReferenceState(grid, constants; base_pressure=101500, potential_temperature=299)
+        model = AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state), thermodynamic_constants=constants,
+                                microphysics=DCMIP2016KesslerMicrophysics(), advection=nothing)
+        set!(model; θ = z -> 299 + 3e-3 * z, qᵛ = z -> 0.016 * exp(-z / 2000),
+                    qᶜˡ = z -> 6e-4 * exp(-((z - 1200) / 200)^2), qʳ = z -> 2e-3 * exp(-((z - 900) / 300)^2))
+
+        # Change the prognostic state as an RK stage does, without refreshing the diagnostics
+        ρθ = model.formulation.potential_temperature_density
+        interior(ρθ) .*= FT(1.01)
+        refresh && update_state!(model)
+
+        model.clock.last_Δt = 1
+        microphysics_model_update!(model.microphysics, model)
+        return map(f -> Array(interior(f)), (ρθ, model.moisture_density, model.microphysical_fields.ρqʳ))
+    end
+
+    for (stale, refreshed) in zip(stale_kessler_column(false), stale_kessler_column(true))
+        @test stale ≈ refreshed rtol = 10eps(FT)
+    end
 end

@@ -82,8 +82,8 @@ Solve the longwave and shortwave fluxes of the `batch_size = (Nx, rows)` columns
 `state`, whose layer state the layer pass has stored in `rtm`'s workspace: per g point of every
 column, stream the no-scattering longwave solver and then the two-stream shortwave solver through
 the column's layer optics, and after each sum the g points' fluxes with their weights into the
-flux fields of `rtm`. At night the shortwave irradiance `S₀ max(μ₀, 0)` is zero and the shortwave
-fluxes vanish without a branch.
+flux fields of `rtm`. At night the shortwave irradiance `S₀ max(μ₀, 0)` is zero, the shortwave
+fluxes vanish and the columns are not solved.
 
 When `rtm` solves the longwave response of its approximate updates, the longwave solver runs a
 second time at the perturbed surface temperature, into the longwave responses.
@@ -102,11 +102,11 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
     faces = number_of_grid_faces(workspace)
     row_offset = state.row_offset
 
-    launch!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
-            workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
-            surface.surface_temperature, UnperturbedSurface(), surface.surface_emissivity, liquid_radius, ice_radius)
+    launch_g_point_kernel!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
+                           workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
+                           surface.surface_temperature, UnperturbedSurface(), surface.surface_emissivity, liquid_radius, ice_radius)
 
-    launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
+    launch_sum_g_point_fluxes!(arch, grid, (Nx, rows, faces),
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
             workspace, Nx, row_offset, gas_model.longwave_weights)
 
@@ -115,24 +115,42 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
         updates = rtm.approximate_updates
         perturbation = PerturbedSurface(surface_temperature_bounds(rtm))
 
-        launch!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
-                workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
-                surface.surface_temperature, perturbation, surface.surface_emissivity, liquid_radius, ice_radius)
+        launch_g_point_kernel!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
+                               workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
+                               surface.surface_temperature, perturbation, surface.surface_emissivity, liquid_radius, ice_radius)
 
-        launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
+        launch_sum_g_point_fluxes!(arch, grid, (Nx, rows, faces),
                 updates.upwelling_longwave_response, updates.downwelling_longwave_response,
                 workspace, Nx, row_offset, gas_model.longwave_weights)
     end
 
-    launch!(arch, grid, (length(gas_model.shortwave_weights), Nx, rows), _shortwave_g_point_fluxes!,
-            workspace, Nx, row_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
-            shortwave.solar_constant,
-            surface.direct_surface_albedo, surface.diffuse_surface_albedo, liquid_radius, ice_radius)
+    launch_g_point_kernel!(arch, grid, (length(gas_model.shortwave_weights), Nx, rows), _shortwave_g_point_fluxes!,
+                           workspace, Nx, row_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
+                           shortwave.solar_constant,
+                           surface.direct_surface_albedo, surface.diffuse_surface_albedo, liquid_radius, ice_radius)
 
-    launch!(arch, grid, (Nx, rows, faces), _sum_g_point_fluxes!,
+    launch_sum_g_point_fluxes!(arch, grid, (Nx, rows, faces),
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
             workspace, Nx, row_offset, gas_model.shortwave_weights)
 
+    return nothing
+end
+
+# On GPU, launch with work groups of whole 32-g-point columns instead of 16 × 16.
+launch_g_point_kernel!(arch, grid, worksize, kernel!, args...) = launch!(arch, grid, worksize, kernel!, args...)
+
+# Measured, not derived: blocks of all 32 g points of 16 columns of one row ran the four LW/SW g-point
+# kernels fastest in the AMIP SISL configuration (T63, 49 + 12 overlying layers, 10944 columns, Float32,
+# ecCKD climate_32x32; A100: 10.6 vs 14.6 ms per all-sky + clear-sky pair with the 16 × 16 default).
+# The size changes speed only: the results are bitwise the same for every work group. The index range is
+# `launch!`'s, `(1:Ng, 1:Nx, 1:rows)`, with no offsets and no active-cells map; work items of a partial
+# last block outside it are not run.
+const G_POINT_WORKGROUP = (32, 16, 1)
+
+function launch_g_point_kernel!(arch::GPU, grid, worksize::NTuple{3, Int}, kernel!, args...)
+    prod(worksize) == 0 && return nothing
+    loop! = kernel!(device(arch), StaticSize(G_POINT_WORKGROUP), StaticSize(worksize))
+    loop!(convert_to_device(arch, args)...)
     return nothing
 end
 
@@ -176,7 +194,7 @@ end
                                (one(FT),), 1, N, longwave_scratch(g, c, workspace)...)
 end
 
-# Shortwave: the horizontal irradiance at the top of the atmosphere is `S₀ μ₀`, zero at night
+# Shortwave: the horizontal irradiance at the top of the atmosphere is `S₀ μ₀` where the sun is up
 @kernel function _shortwave_g_point_fluxes!(workspace, Nx, row_offset, gas_model, cloud, mole_fractions,
                                             solar_constant,
                                             direct_surface_albedo, diffuse_surface_albedo, liquid_radius, ice_radius)
@@ -197,10 +215,20 @@ end
     ℐ_dn = GPointFluxColumn(workspace.downwelling, g, c, N)
     optics = LayerOptics(Shortwave(), gas_model, workspace, mole_fractions, cloud, liquid_radius, ice_radius, c)
 
-    streaming_shortwave_fluxes!(ℐ_up, ℐ_dn,
-                                GPointLayerOptics(optics, g), μ₀,
-                                solar_constant_at(solar_constant, i, j) * max(μ₀, 0), α_direct, α_diffuse,
-                                (one(FT),), 1, N, shortwave_scratch(g, c, workspace))
+    # In the dark the solver returns zeros, which are stored without the solve. This is a branch
+    # on a value that varies across the grid, taken by all the g points of a column alike, and
+    # what it skips is the whole cost of the work item.
+    if μ₀ > 0
+        streaming_shortwave_fluxes!(ℐ_up, ℐ_dn,
+                                    GPointLayerOptics(optics, g), μ₀,
+                                    solar_constant_at(solar_constant, i, j) * μ₀, α_direct, α_diffuse,
+                                    (one(FT),), 1, N, shortwave_scratch(g, c, workspace))
+    else
+        @inbounds for k in 1:number_of_grid_faces(workspace)
+            workspace.upwelling[g, c, k] = zero(FT)
+            workspace.downwelling[g, c, k] = zero(FT)
+        end
+    end
 end
 
 # The fluxes on face `kᶠ` of column `(i, j)`: the g points' fluxes times their weights, added in
@@ -225,6 +253,83 @@ end
     @inbounds begin
         upwelling[i, j, kᶠ] = ℐ_up
         downwelling[i, j, kᶠ] = -ℐ_dn
+    end
+end
+
+# On GPU, a staged kernel with coalesced reads through local memory; bitwise identical sums.
+launch_sum_g_point_fluxes!(arch, grid, worksize, args...) = launch!(arch, grid, worksize, _sum_g_point_fluxes!, args...)
+
+# Columns per block and g points per staged chunk: two (8 + 1) × 128 local tiles, 9 KiB for Float32,
+# small enough for full occupancy on an A100
+const SUM_G_POINT_COLUMNS = 128
+const SUM_G_POINT_CHUNK = 8
+
+# The staged kernel ranges over the batch columns `c = batch_column(i, jᵇ, Nx)` and the faces
+function launch_sum_g_point_fluxes!(arch::GPU, grid, worksize::NTuple{3, Int}, upwelling, downwelling,
+                                    workspace, Nx, row_offset, weights)
+    prod(worksize) == 0 && return nothing
+    Ng = length(weights)
+    # Whole blocks only, so that every work item reaches the barriers; the kernel skips the columns past the batch
+    Nb = worksize[1] * worksize[2]
+    faces = worksize[3]
+    padded = (cld(Nb, SUM_G_POINT_COLUMNS) * SUM_G_POINT_COLUMNS, faces)
+    loop! = _staged_sum_g_point_fluxes!(device(arch), StaticSize((SUM_G_POINT_COLUMNS, 1)), StaticSize(padded))
+    loop!(convert_to_device(arch, (upwelling, downwelling, workspace, Nx, row_offset, weights))..., Val(Ng))
+    return nothing
+end
+
+# The tile rows are padded to SUM_G_POINT_CHUNK + 1 (odd) so that the work items' reads `tile[g, t]` fall in
+# different banks. On the CPU, KernelAbstractions splits the kernel at each barrier: the accumulators are
+# private memory and the indices are taken again after each barrier.
+@kernel function _staged_sum_g_point_fluxes!(upwelling, downwelling, workspace, Nx, row_offset, weights,
+                                             ::Val{Ng}) where Ng
+    tile_up = @localmem eltype(workspace) (SUM_G_POINT_CHUNK + 1, SUM_G_POINT_COLUMNS)
+    tile_dn = @localmem eltype(workspace) (SUM_G_POINT_CHUNK + 1, SUM_G_POINT_COLUMNS)
+    ℐ = @private eltype(workspace) (2,)
+    @inbounds begin
+        ℐ[1] = zero(eltype(workspace))
+        ℐ[2] = zero(eltype(workspace))
+    end
+
+    for g₀ in 0:SUM_G_POINT_CHUNK:Ng - 1
+        # Copy workspace[g₀ + 1:g₀ + G, c₀ + 1:c₀ + Nc, k], element m by work item m mod Nc
+        t, _ = @index(Local, NTuple)
+        c, kᶠ = @index(Global, NTuple)
+        Nc = SUM_G_POINT_COLUMNS
+        G = min(SUM_G_POINT_CHUNK, Ng - g₀)
+        Nb = batch_columns(workspace)
+        k = number_of_grid_faces(workspace) + 1 - kᶠ
+        c₀ = c - t
+        @inbounds for m in t-1:Nc:G * Nc - 1
+            g = m % G + 1
+            s = m ÷ G + 1
+            if c₀ + s <= Nb
+                tile_up[g, s] = workspace.upwelling[g₀ + g, c₀ + s, k]
+                tile_dn[g, s] = workspace.downwelling[g₀ + g, c₀ + s, k]
+            end
+        end
+
+        @synchronize
+
+        t, _ = @index(Local, NTuple)
+        FT = eltype(workspace)
+        @inbounds for g in 1:min(SUM_G_POINT_CHUNK, Ng - g₀)
+            w = convert(FT, weights[g₀ + g])
+            ℐ[1] += w * tile_up[g, t]
+            ℐ[2] += w * tile_dn[g, t]
+        end
+
+        @synchronize
+    end
+
+    c, kᶠ = @index(Global, NTuple)
+    if c <= batch_columns(workspace)
+        i = batch_column_i(c, Nx)
+        j = batch_column_row(c, Nx) + row_offset
+        @inbounds begin
+            upwelling[i, j, kᶠ] = ℐ[1]
+            downwelling[i, j, kᶠ] = -ℐ[2]
+        end
     end
 end
 
