@@ -17,6 +17,11 @@ const NSPIN = 6
 const NRESTART = 4
 const Δt = 0.4
 
+# Explicit time stepping resolves the acoustic waves. On the 125 m cells of `test_grid` it is
+# unstable at `Δt`, in Float64 as in Float32: vertical velocities reach 50 m/s within 10 steps,
+# and the density or the potential temperature then turns negative.
+const explicit_Δt = 0.1
+
 function test_grid(FT)
     Oceananigans.defaults.FloatType = FT
     return RectilinearGrid(default_arch; size=(8, 8, 8), halo=(5, 5, 5),
@@ -59,14 +64,14 @@ end
 snapshot(model) = Dict(string(name) => Array(interior(field))
                        for (name, field) in pairs(Oceananigans.prognostic_fields(model)))
 
-function run_continuously(build)
+function run_continuously(build, Δt)
     model = build()
     simulation = Simulation(model; Δt, stop_iteration=NSPIN + NRESTART, verbose=false)
     run!(simulation)
     return snapshot(model)
 end
 
-function run_with_restart(build, dir)
+function run_with_restart(build, Δt, dir)
     model = build()
     simulation = Simulation(model; Δt, stop_iteration=NSPIN, verbose=false)
     simulation.output_writers[:checkpointer] = Checkpointer(model; schedule=IterationInterval(NSPIN), dir)
@@ -81,9 +86,12 @@ function run_with_restart(build, dir)
     return snapshot(model)
 end
 
-function test_bitwise_restart(build)
-    continuous = run_continuously(build)
-    restarted = mktempdir(dir -> run_with_restart(build, dir))
+function test_bitwise_restart(build; Δt=Δt)
+    continuous = run_continuously(build, Δt)
+    restarted = mktempdir(dir -> run_with_restart(build, Δt, dir))
+
+    # An unstable run can restart bitwise too. The flow is at most a few m/s here, and ρ is about 1 kg/m³.
+    @test maximum(abs, continuous["ρw"]) < 10
 
     @test issetequal(keys(continuous), keys(restarted))
     for name in sort(collect(keys(continuous)))
@@ -127,7 +135,7 @@ end
 
     @testset "Compressible dynamics" begin
         @testset "explicit, no microphysics, no closure" begin
-            test_bitwise_restart(() -> compressible_model(FT))
+            test_bitwise_restart(() -> compressible_model(FT); Δt=explicit_Δt)
         end
 
         @testset "split-explicit, no microphysics, no closure" begin
@@ -166,7 +174,7 @@ end
         end
 
         @testset "non-equilibrium microphysics, two species" begin
-            test_bitwise_restart(() -> compressible_model(FT; microphysics=OneMomentCloudMicrophysics()))
+            test_bitwise_restart(() -> compressible_model(FT; microphysics=OneMomentCloudMicrophysics()); Δt=explicit_Δt)
         end
 
         # The scheme rebuilds the tendencies in its own update at the end of the step, and the
