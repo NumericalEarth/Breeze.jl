@@ -104,6 +104,9 @@ function report_difference(label, a::NamedTuple, b::NamedTuple)
     return worst
 end
 
+# Every model compiles its own kernels, which takes about a minute on a GPU: fewer cases run there.
+gpu_or_cpu(gpu_cases, cpu_cases) = default_arch isa CPU ? cpu_cases : gpu_cases
+
 # Kernels with the same arithmetic agree bit for bit on a CPU. The compiler of a GPU contracts
 # multiplications and additions differently in two kernels, so there they agree to rounding.
 function same_arithmetic(a::NamedTuple, b::NamedTuple, FT)
@@ -142,7 +145,7 @@ flat_sweep = [(FT, name, column_solve, timestepper)
               for timestepper in (:MultirateInfinitesimalStep, :AcousticRungeKutta3),
                   column_solve in (TwoSweepColumn(), SeparateColumnLaunches()),
                   name in (:adjoint, :default), FT in (Float64, Float32)][:]
-flat_sweep = exhaustive_tests() ? flat_sweep : flat_sweep[[1, end]]
+flat_sweep = exhaustive_tests() ? flat_sweep : flat_sweep[gpu_or_cpu([length(flat_sweep)], [1, length(flat_sweep)])]
 
 @testset "Orderings agree over flat terrain [$FT, $name, $(nameof(typeof(column_solve))), $timestepper]" for
         (FT, name, column_solve, timestepper) in flat_sweep
@@ -165,7 +168,7 @@ end
 
 # The column of the Cartesian ordering is that of a grid without terrain, in either form
 @testset "TwoSweepColumn matches SeparateColumnLaunches with CartesianVerticalMomentum [$FT, $name]" for
-        (FT, name) in test_sweep([(Float32, :adjoint), (Float64, :default), (Float64, :adjoint), (Float32, :default)]; representatives = 2)
+        (FT, name) in test_sweep([(Float32, :adjoint), (Float64, :default), (Float64, :adjoint), (Float32, :default)]; representatives = gpu_or_cpu(1, 2))
 
     grid = ordering_grid(FT, bump; bounded = name === :default)
     kw = (; pairing = pairings[name], ordering = CartesianVerticalMomentum(), implicit_advection = true)
@@ -189,7 +192,7 @@ end
 three_sweep_cases = [(FT, name, implicit_advection, bounded)
                      for bounded in (true, false), implicit_advection in (true, false),
                          name in (:adjoint, :default), FT in (Float64, Float32)][:]
-three_sweep_cases = exhaustive_tests() ? three_sweep_cases : three_sweep_cases[[1, 4, 7, 10]]
+three_sweep_cases = exhaustive_tests() ? three_sweep_cases : three_sweep_cases[gpu_or_cpu([1, 10], [1, 4, 7, 10])]
 
 @testset "ThreeSweepColumn matches SeparateColumnLaunches [$FT, $name, implicit advection = $implicit_advection, bounded = $bounded]" for
         (FT, name, implicit_advection, bounded) in three_sweep_cases
@@ -260,7 +263,7 @@ end
 close_sweep = [(FT, name, timestepper, moist)
                for (timestepper, moist) in ((:MultirateInfinitesimalStep, true), (:AcousticRungeKutta3, false)),
                    name in (:adjoint, :default), FT in (Float64, Float32)][:]
-close_sweep = exhaustive_tests() ? close_sweep : close_sweep[[1, end]]
+close_sweep = exhaustive_tests() ? close_sweep : close_sweep[gpu_or_cpu([1], [1, length(close_sweep)])]
 
 @testset "Orderings stay close over terrain [$FT, $name, $timestepper, moist = $moist]" for
         (FT, name, timestepper, moist) in close_sweep
@@ -323,7 +326,7 @@ fused_step_cases = [(FT, sides, formulation, damped, timestepper)
                                                               (TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800), false, :MultirateInfinitesimalStep),
                                                               (TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800), true, :AcousticRungeKutta3)),
                         sides in ((Periodic, Periodic), (Bounded, Bounded)), FT in (Float64, Float32)][:]
-fused_step_cases = exhaustive_tests() ? fused_step_cases : fused_step_cases[[1, 4, 6, 11]]
+fused_step_cases = exhaustive_tests() ? fused_step_cases : fused_step_cases[gpu_or_cpu([11], [1, 4, 6, 11])]
 
 @testset "FusedHorizontalStep matches the default launch [$FT, $(nameof(sides[1])), $(nameof(typeof(formulation))), damped = $damped, $timestepper]" for
         (FT, sides, formulation, damped, timestepper) in fused_step_cases
@@ -368,7 +371,7 @@ sphere_cases = [(FT, λ_topology, formulation, damped, timestepper)
                 for (formulation, damped, timestepper) in ((LinearDecay(), true, :AcousticRungeKutta3),
                                                           (TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800), true, :MultirateInfinitesimalStep)),
                     λ_topology in (Bounded, Periodic), FT in (Float64, Float32)][:]
-sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[[1, 2, 3, 8]]
+sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[gpu_or_cpu([5], [1, 2, 3, 8])]
 
 @testset "FusedHorizontalStep on a LatitudeLongitudeGrid [$FT, $(nameof(λ_topology)), $(nameof(typeof(formulation))), $timestepper]" for
         (FT, λ_topology, formulation, damped, timestepper) in sphere_cases
@@ -583,6 +586,8 @@ function invariant_drift(pairing, ordering; three_dimensional, column_solve = Se
     return ΔE, ΔẼ
 end
 
+if default_arch isa CPU || exhaustive_tests() # these models are on the CPU, or long to run
+
 @testset "CartesianVerticalMomentum conserves a discrete acoustic energy with AdjointPressureFlux [3D = $three_dimensional]" for
         three_dimensional in test_sweep((true, false))
 
@@ -663,4 +668,6 @@ end
     @printf("    resting ridge, %s: max |u| = %.3e m/s, max |w| = %.3e m/s\n", name,
             maximum(abs, interior(model.velocities.u)), maximum(abs, interior(model.velocities.w)))
     @test maximum(abs, interior(model.velocities.u)) < 0.1
+end
+
 end
