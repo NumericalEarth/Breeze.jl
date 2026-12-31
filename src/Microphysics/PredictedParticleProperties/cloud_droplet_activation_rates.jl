@@ -28,7 +28,7 @@ consistent with `limit_vapor_rates` and `prognostic_vapor_excess_adjustment`.
     droplet_mass = activated_droplet_mass(parameters, FT)
 
     # Target cloud mass for prescribed droplet concentration
-    qᶜˡ_target = Nᶜˡ / ρ * droplet_mass
+    qᶜˡ_target = divide(p3.arithmetic, Nᶜˡ, ρ) * droplet_mass
 
     # Deficit: how much mass is needed to reach the minimum
     deficit = max(0, qᶜˡ_target - max(0, qᶜˡ))
@@ -39,12 +39,12 @@ consistent with `limit_vapor_rates` and `prognostic_vapor_excess_adjustment`.
     ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
 
     # Limit by the available supersaturation
-    max_from_ss = max(0, (qᵛ - qᵛ⁺ˡ) / ξˡ)
-    rate = min(deficit, max_from_ss) / parameters.sink_limiting_timescale
+    max_from_ss = max(0, divide(p3.arithmetic, qᵛ - qᵛ⁺ˡ, ξˡ))
+    rate = divide(p3.arithmetic, min(deficit, max_from_ss), parameters.sink_limiting_timescale)
 
     # Only activate when supersaturated
     floors = parameters.floors
-    S = (qᵛ - qᵛ⁺ˡ) / max(qᵛ⁺ˡ, floors.saturation_mass_fraction)
+    S = divide(p3.arithmetic, qᵛ - qᵛ⁺ˡ, max(qᵛ⁺ˡ, floors.saturation_mass_fraction))
     ℂᶠᵒʳᵐ₃ = parameters.activation_supersaturation_threshold
     is_supersaturated = S > ℂᶠᵒʳᵐ₃
     return ifelse(is_supersaturated, rate, zero(FT))
@@ -73,20 +73,20 @@ end
 # Fixed populations use the full distribution; the unused nᵃ argument is zero.
 @inline function compute_cloud_droplet_activation(aerosol::AerosolActivation{<:Any, false},
                                                   p3, qᶜˡ, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T, ρ, constants)
-    result = aerosol_activation_rate(aerosol, nᶜˡ, qᵛ, qᵛ⁺ˡ, T)
+    result = aerosol_activation_rate(aerosol, nᶜˡ, qᵛ, qᵛ⁺ˡ, T, p3.arithmetic)
     return (; mass = result.qcnuc, number = result.ncnuc)
 end
 
 # With a number field, `nᵃ` is the local total of the fixed population.
 @inline function compute_cloud_droplet_activation(aerosol::AerosolActivation{<:Any, false, <:Any, true},
                                                   p3, qᶜˡ, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T, ρ, constants)
-    result = aerosol_activation_rate(aerosol, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T)
+    result = aerosol_activation_rate(aerosol, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T, p3.arithmetic)
     return (; mass = result.qcnuc, number = result.ncnuc)
 end
 
 # Prognostic populations are limited by the remaining nᵃ.
 @inline function compute_cloud_droplet_activation(aerosol::AerosolActivation{<:Any, true},
                                                   p3, qᶜˡ, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T, ρ, constants)
-    result = aerosol_activation_rate(aerosol, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T)
+    result = aerosol_activation_rate(aerosol, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T, p3.arithmetic)
     return (; mass = result.qcnuc, number = result.ncnuc)
 end

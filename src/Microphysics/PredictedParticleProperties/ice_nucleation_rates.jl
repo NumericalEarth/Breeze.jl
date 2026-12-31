@@ -43,7 +43,7 @@ than a grid-mean vapor state.
 
     # Ice supersaturation, evaluated cloud-side; in the `SCF = 1` limit `qᵛ` is
     # both the grid-mean and the cloud-side value.
-    Sⁱ = (qᵛ - qᵛ⁺ⁱ) / max(qᵛ⁺ⁱ, floors.saturation_mass_fraction)
+    Sⁱ = divide(p3.arithmetic, qᵛ - qᵛ⁺ⁱ, max(qᵛ⁺ⁱ, floors.saturation_mass_fraction))
 
     # Conditions for nucleation
     # The supersaturation threshold is inclusive
@@ -53,7 +53,7 @@ than a grid-mean vapor state.
     # (Cooper 1986, ℂⁿᵘᶜˡ₅ = 5 m⁻³), capped at ℂⁿᵘᶜˡ₃, and per unit mass nⁱⁿᵖ = Nⁱⁿᵖ / ρ [1/kg]
     supercooling = freezing_temperature - T
     Nⁱⁿᵖ = min(ℂⁿᵘᶜˡ₅ * exp(ℂⁿᵘᶜˡ₆ * supercooling), ℂⁿᵘᶜˡ₃)
-    nⁱⁿᵖ = Nⁱⁿᵖ / ρ
+    nⁱⁿᵖ = divide(p3.arithmetic, Nⁱⁿᵖ, ρ)
 
     # Explicit relaxation of the ice number toward nⁱⁿᵖ over ℂⁿᵘᶜˡ₄ (stored inverse);
     # advanced by backward Euler over the stage in `compute_p3_process_rates`
@@ -75,7 +75,7 @@ end
                                                      temperature_exponent_coefficient,
                                                      supercooling,
                                                      maximum_multiplier,
-                                                     divisor_floor)
+                                                     divisor_floor, arithmetic = IEEEArithmetic())
     FT = typeof(nucleation_rate_coefficient + droplet_volume +
                 temperature_exponent_coefficient + supercooling + maximum_multiplier)
     # Evaluated in the log domain, and not as `per_drop * exp(a ΔT)`: at large
@@ -88,7 +88,7 @@ end
     # Apply only a common numerical overflow guard. The species-level budget
     # later scales both raw moments together; capping here at 1/τ would prevent
     # newly condensed liquid from participating in the combined budget.
-    maximum_rate = sqrt(floatmax(FT)) / max(maximum_multiplier, one(FT))
+    maximum_rate = divide(arithmetic, sqrt(floatmax(FT)), max(maximum_multiplier, one(FT)))
     return exp(min(log_rate, log(maximum_rate)))
 end
 
@@ -123,7 +123,7 @@ gamma PSD the mass (6th moment) rate carries the correction
     parameters = p3.process_rates
 
     q₊ = max(0, q)
-    psd_correction = psd_correction_spherical_volume(μ)
+    psd_correction = psd_correction_spherical_volume(μ, p3.arithmetic)
     ℂⁱᵐᵐᶠ₁ = parameters.maximum_immersion_freezing_temperature
     ℂⁱᵐᵐᶠ₂ = parameters.immersion_freezing_coefficient
     ℂⁱᵐᵐᶠ₃ = parameters.immersion_freezing_nucleation_coefficient
@@ -134,7 +134,7 @@ gamma PSD the mass (6th moment) rate carries the correction
     supercooling = max(parameters.freezing_temperature - T, zero(FT))
 
     # Individual drop mass and volume (monodisperse assumption)
-    droplet_volume = q₊ / n_for_mass * FT(parameters.inverse_liquid_water_density)
+    droplet_volume = divide(p3.arithmetic, q₊, n_for_mass) * FT(parameters.inverse_liquid_water_density)
 
     # The per-drop freezing coefficient (NO psd_correction) is a linear per-second
     # rate. Any numerical cap is applied equally before the two moment products so
@@ -144,7 +144,7 @@ gamma PSD the mass (6th moment) rate carries the correction
     maximum_multiplier = max(q₊ * psd_correction, n_for_rate)
     freezing_rate = immersion_freezing_rate_coefficient(
         ℂⁱᵐᵐᶠ₃, droplet_volume, ℂⁱᵐᵐᶠ₂, supercooling,
-        maximum_multiplier, parameters.floors.divisor)
+        maximum_multiplier, parameters.floors.divisor, p3.arithmetic)
 
     return (ifelse(freezing_active, q₊ * psd_correction * freezing_rate, zero(FT)),
             ifelse(freezing_active, n_for_rate * freezing_rate, zero(FT)))
@@ -180,8 +180,8 @@ negligible for small droplets.
     # droplet population. The relation itself is read from `p3.cloud.shape`,
     # the same container the construction-time and prognostic paths use.
     # Nᶜˡ is volumetric; nᶜˡ = Nᶜˡ/ρ is per-mass.
-    nᶜˡ = max(Nᶜˡ / ρ, p3.minimum_number_per_unit_mass)
-    μᶜˡ = liu_daum_shape_parameter(Nᶜˡ, p3.cloud.shape)
+    nᶜˡ = max(divide(p3.arithmetic, Nᶜˡ, ρ), p3.minimum_number_per_unit_mass)
+    μᶜˡ = liu_daum_shape_parameter(Nᶜˡ, p3.cloud.shape, p3.arithmetic)
     return stochastic_immersion_freezing(p3, qᶜˡ, nᶜˡ, nᶜˡ, μᶜˡ, T)
 end
 
@@ -240,8 +240,8 @@ number per unit mass [1/kg].
                       (q₊ >= p3.minimum_mass_fraction)
 
     # A reservoir drain, so it keeps the division (see `compute_p3_process_rates`).
-    return (ifelse(freezing_active, q₊ / ℂʰᵒᵐᶠ₂, zero(FT)),
-            ifelse(freezing_active, n / ℂʰᵒᵐᶠ₂, zero(FT)))
+    return (ifelse(freezing_active, divide(p3.arithmetic, q₊, ℂʰᵒᵐᶠ₂), zero(FT)),
+            ifelse(freezing_active, divide(p3.arithmetic, n, ℂʰᵒᵐᶠ₂), zero(FT)))
 end
 
 """
@@ -282,7 +282,7 @@ round.((Q, N), sigdigits=4)
 ```
 """
 @inline homogeneous_freezing_cloud_rate(p3, qᶜˡ, Nᶜˡ, T, ρ) =
-    homogeneous_freezing_rate(p3, qᶜˡ, Nᶜˡ / ρ, T)  # Nᶜˡ is [1/m³]; nᶜˡ = Nᶜˡ/ρ
+    homogeneous_freezing_rate(p3, qᶜˡ, divide(p3.arithmetic, Nᶜˡ, ρ), T)  # Nᶜˡ is [1/m³]; nᶜˡ = Nᶜˡ/ρ
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

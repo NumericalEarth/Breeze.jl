@@ -106,7 +106,7 @@ end
         # Approximate the resolved diffusional-growth driver with hydrostatic adiabatic
         # expansion from the local vertical velocity. External vapor forcing is
         # intentionally neglected.
-        temperature_tendency = p3_adiabatic_temperature_tendency(ℳ, 𝒰, constants)
+        temperature_tendency = p3_adiabatic_temperature_tendency(ℳ, 𝒰, constants, p3.arithmetic)
         pressure_tendency = p3_adiabatic_pressure_tendency(ρ, ℳ, constants)
     end
 
@@ -156,7 +156,8 @@ end
         unlimited_condensation = rates.condensation
         rates = patankar_limited_rates(rates, φ)
 
-        excess = stage_vapor_excess_tendency(p3.process_rates, inputs, stage, constants, rates, unlimited_condensation)
+        excess = stage_vapor_excess_tendency(p3.process_rates, inputs, stage, constants, rates,
+                                             unlimited_condensation, p3.arithmetic)
         result = p3_tendencies(p3, inputs.ρ, inputs.ℳ, inputs.properties, rates, excess)
 
         # Read `G` before the process tendencies land on it: each number is relaxed into the size
@@ -164,14 +165,14 @@ end
         relaxations = p3_number_relaxations(i, j, k, G, stage, p3, inputs.ρ, inputs.ℳ,
                                             inputs.properties, rates, result)
 
-        rime = p3_rime_limits(i, j, k, G, stage, result)
+        rime = p3_rime_limits(i, j, k, G, stage, result, p3.arithmetic)
 
         add_p3_tendencies!(G, i, j, k, grid, p3, result, relaxations, rime)
     end
 end
 
 @inline stage_vapor_excess_tendency(::ProcessRate{FT, DiagnosticVaporExcess}, inputs, stage, constants,
-                                    rates, unlimited_condensation) where FT = zero(inputs.ρ)
+                                    rates, unlimited_condensation, arithmetic = IEEEArithmetic()) where FT = zero(inputs.ρ)
 
 # The prognostic vapor excess follows the phase changes that the stage applies: the limited
 # `rates`, over the stage interval. As in `final_prognostic_vapor_excess_tendency`, they are
@@ -188,7 +189,8 @@ end
 # it is part of; `unlimited_condensation` is that rate before the limit. Liquid includes cloud,
 # rain and the coating on ice.
 @inline function stage_vapor_excess_tendency(parameters::ProcessRate{FT, PrognosticVaporExcess},
-                                             inputs, stage, constants, rates, unlimited_condensation) where FT
+                                             inputs, stage, constants, rates, unlimited_condensation,
+                                             arithmetic = IEEEArithmetic()) where FT
     (; ρ, 𝒰) = inputs
     q = 𝒰.moisture_mass_fractions
     known = AM.stage_interval_is_known(stage)
@@ -197,7 +199,7 @@ end
 
     alignment_rate = rates.prognostic_vapor_excess_adjustment
     cloud_water_adjustment = τ * alignment_rate
-    applied_alignment_rate = alignment_rate * safe_divide(rates.condensation, unlimited_condensation, one(ρ))
+    applied_alignment_rate = alignment_rate * safe_divide(rates.condensation, unlimited_condensation, one(ρ), arithmetic)
 
     Δqᵛ = Δt * (tendency_ρqᵛ(rates, one(ρ)) + applied_alignment_rate)
     Δqⁱ = Δt * tendency_ρqⁱ(rates, one(ρ))
@@ -211,8 +213,8 @@ end
     initial = qᵛ - qᵛ⁺ˡ
     forcing = external_vapor_excess_forcing(qᵛ⁺ˡ, vaporization_latent_heat(constants, T), T,
                                             air_pressure(𝒰ᵃ, constants), inputs.temperature_tendency,
-                                            inputs.pressure_tendency, constants)
-    return ρ * ifelse(known, (final - initial) / Δt + forcing, rates.prognostic_vapor_excess_tendency)
+                                            inputs.pressure_tendency, constants, arithmetic)
+    return ρ * ifelse(known, divide(arithmetic, final - initial, Δt) + forcing, rates.prognostic_vapor_excess_tendency)
 end
 
 #####
@@ -234,19 +236,19 @@ end
 # What the stage start and every other tendency leave of the cloud, the rain and the liquid
 # coating of ice, per unit mass, the vapor that the stage starts with above the current
 # fields, which the rates are evaluated at, and the vapor tendency accumulated so far.
-@inline function liquid_relaxation_stage(grid_stage::GridLiquidRelaxationStage, aerosol, ρ)
+@inline function liquid_relaxation_stage(grid_stage::GridLiquidRelaxationStage, aerosol, ρ, arithmetic = IEEEArithmetic())
     i, j, k = grid_stage.i, grid_stage.j, grid_stage.k
     G = grid_stage.tendencies
     stage = grid_stage.stage
     active = AM.stage_interval_is_known(stage)
     Δt = ifelse(active, stage.Δt, zero(stage.Δt))
-    qᶜˡ = AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ)) / ρ
-    nᶜˡ = p3_cloud_number_remainder(i, j, k, G, stage, aerosol) / ρ
-    qʳ = AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ)) / ρ
-    qʷⁱ = AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)) / ρ
+    qᶜˡ = divide(arithmetic, AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ)), ρ)
+    nᶜˡ = divide(arithmetic, p3_cloud_number_remainder(i, j, k, G, stage, aerosol), ρ)
+    qʳ = divide(arithmetic, AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ)), ρ)
+    qʷⁱ = divide(arithmetic, AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)), ρ)
     @inbounds ρqᵛ = stage.current.ρqᵛ[i, j, k]
-    Δqᵛ = (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
-    Gᵛ = AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)) / ρ
+    Δqᵛ = divide(arithmetic, AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ, ρ)
+    Gᵛ = divide(arithmetic, AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)), ρ)
     unbounded = convert(typeof(Δt), Inf)
     return LiquidRelaxationStage(Δt, ifelse(active, qᶜˡ, zero(qᶜˡ)), ifelse(active, nᶜˡ, zero(nᶜˡ)), active,
                                  ifelse(active, Δqᵛ, zero(Δqᵛ)),
@@ -344,12 +346,12 @@ end
 
 # If the product ρ Δt underflows, positive capacity accepts the entire rate.
 # With no capacity every frozen drop is in excess, even in that limit.
-@inline function freezing_number_excess(frozen_number, capacity, mass_interval)
+@inline function freezing_number_excess(frozen_number, capacity, mass_interval, arithmetic = IEEEArithmetic())
     vanishing = iszero(mass_interval)
     limit = ifelse(capacity > 0, frozen_number, zero(frozen_number))
     numerator = ifelse(vanishing, limit, capacity)
     denominator = ifelse(vanishing, one(mass_interval), mass_interval)
-    return max(0, frozen_number - numerator / denominator)
+    return max(0, frozen_number - divide(arithmetic, numerator, denominator))
 end
 
 @inline function p3_sink_fractions(i, j, k, G, stage, p3::P3, ρ, ℳ, properties, rates::P3ProcessRates)
@@ -427,7 +429,7 @@ end
 
     # Splinter production is linear in each riming rate, with a configurable cloud weight.
     cloud_rime = rates.cloud_riming * p3.process_rates.splintering_cloud_riming_scale
-    φˢᵖˡ = safe_divide(φᶜˡ * cloud_rime + φʳ * rates.rain_riming, cloud_rime + rates.rain_riming, one(ρ))
+    φˢᵖˡ = safe_divide(φᶜˡ * cloud_rime + φʳ * rates.rain_riming, cloud_rime + rates.rain_riming, one(ρ), p3.arithmetic)
 
     # Homogeneous freezing only hands ice as many frozen drops as fit after
     # the other limited gains and losses. Every frozen drop leaves its liquid donor.
@@ -438,7 +440,7 @@ end
     ordinary_number = ρnⁱ_left + Δt * ρ * (ordinary_gain - φᵃᵍᵍ * rates.aggregation)
     capacity = max(0, p3.process_rates.maximum_ice_number_density - ordinary_number)
     frozen_number = cn * rates.cloud_homogeneous_number + rn * rates.rain_homogeneous_number
-    excess = freezing_number_excess(frozen_number, capacity, ρ * Δt)
+    excess = freezing_number_excess(frozen_number, capacity, ρ * Δt, p3.arithmetic)
     excess = ifelse(known, excess, rates.homogeneous_number_excess)
 
     return P3SinkFractions(
@@ -571,13 +573,13 @@ The tendency to add to the process tendency `Gᵖ` so that it removes no more th
 `c̃ = c⁰ + Δt Gᵒ`, what the state the coming stage starts from and every other tendency
 `Gᵒ` leave. Zero before the first time step, when the stage interval is not known.
 """
-@inline function nonnegative_tendency_limit(i, j, k, G, stage, name, Gᵖ)
+@inline function nonnegative_tendency_limit(i, j, k, G, stage, name, Gᵖ, arithmetic = IEEEArithmetic())
     known_interval = AM.stage_interval_is_known(stage)
     Δt = ifelse(known_interval, stage.Δt, one(stage.Δt))
     c⁰ = AM.stage_start_value(i, j, k, stage, name)
     Gᵒ = AM.accumulated_tendency(i, j, k, G, stage, name)
     c̃ = max(0, c⁰ + Δt * Gᵒ)
-    limited = max(Gᵖ, -c̃ / Δt)
+    limited = max(Gᵖ, divide(arithmetic, -c̃, Δt))
     return ifelse(known_interval, limited - Gᵖ, zero(Gᵖ))
 end
 
@@ -585,9 +587,9 @@ end
 # evaluated at, which can be smaller than that of the state the stage starts from, so the stage
 # can leave more rime than dry ice. The excess is removed from the rime mass, and the rime volume
 # loses the same fraction, so the rime density is kept.
-@inline function p3_rime_limits(i, j, k, G, stage, result)
-    mass = nonnegative_tendency_limit(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ), result.tendency_ρqᶠ)
-    volume = nonnegative_tendency_limit(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ), result.tendency_ρbᶠ)
+@inline function p3_rime_limits(i, j, k, G, stage, result, arithmetic = IEEEArithmetic())
+    mass = nonnegative_tendency_limit(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ), result.tendency_ρqᶠ, arithmetic)
+    volume = nonnegative_tendency_limit(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ), result.tendency_ρbᶠ, arithmetic)
 
     known = AM.stage_interval_is_known(stage)
     Δt_safe = ifelse(known, stage.Δt, one(stage.Δt))
@@ -608,13 +610,13 @@ end
     capped = known & (excess > 0)
     # `excess ≤ rime_left`, so the fraction is at most one; the floor keeps it and its derivative
     # finite where nothing is capped, rather than relying on the `ifelse` below.
-    removed_fraction = excess / max(rime_left, sqrt(floatmin(typeof(rime_left))))
+    removed_fraction = divide(arithmetic, excess, max(rime_left, sqrt(floatmin(typeof(rime_left)))))
     # With no pristine ice at the opening (including an empty RK restart), the two
     # tendencies must agree at the bound. Avoid converting their difference to a
     # stage increment and back, which can round the corrected write above the ice.
     match_ice = capped & (ice₀ == rime₀) & (ice ≥ 0)
-    mass_cap = ifelse(match_ice, Gⁱ - Gᶠ, mass - ifelse(capped, excess / Δt_safe, zero(mass)))
-    volume_cap = ifelse(capped, -removed_fraction * volume_left / Δt_safe, zero(volume))
+    mass_cap = ifelse(match_ice, Gⁱ - Gᶠ, mass - ifelse(capped, divide(arithmetic, excess, Δt_safe), zero(mass)))
+    volume_cap = ifelse(capped, divide(arithmetic, -removed_fraction * volume_left, Δt_safe), zero(volume))
 
     # Adding a rounded correction back to a much larger tendency can lose the target.
     # Separately held transport enters the budget above but must not be posted twice.
@@ -694,11 +696,11 @@ and the bounds, with `lower ≤ upper`, are those of the mass that they leave. W
 are zero, and the number decays to `c̃ τ / (τ + Δt)` over the stage. Zero (so that the explicit
 relaxation stands) before the first time step, when the stage interval is not known.
 """
-@inline function bounded_number_relaxation(c̃, lower, upper, explicit, τ, stage)
+@inline function bounded_number_relaxation(c̃, lower, upper, explicit, τ, stage, arithmetic = IEEEArithmetic())
     known = AM.stage_interval_is_known(stage)
     change = ifelse(known, clamp(c̃, lower, upper) - c̃, zero(c̃))
     duration = ifelse(known, τ + stage.Δt, one(τ))
-    return change / duration - ifelse(known, explicit, zero(explicit))
+    return divide(arithmetic, change, duration) - ifelse(known, explicit, zero(explicit))
 end
 
 # What the stage start and every tendency leave of the field `name`, given the P3 process
@@ -719,7 +721,7 @@ end
     rain = bounded_number_relaxation(ρñʳ,
                                      rain_number_from_slope(ρq̃ʳ, parameters.minimum_rain_slope, parameters),
                                      rain_number_from_slope(ρq̃ʳ, parameters.maximum_rain_slope, parameters),
-                                     rain_explicit, τ, stage)
+                                     rain_explicit, τ, stage, p3.arithmetic)
 
     # Ice: the λ limiter bounds the number per unit of total ice mass (with the liquid coating
     # where it is tracked), and the number density is capped.
@@ -731,7 +733,7 @@ end
     ice_upper = min(maximum_ice_number(properties.nⁱ_maximum_per_mass, ρq̃ⁱ),
                     FT(parameters.maximum_ice_number_density))
     ice_lower = min(properties.nⁱ_minimum_per_mass * ρq̃ⁱ, ice_upper)
-    ice = bounded_number_relaxation(ρñⁱ, ice_lower, ice_upper, ice_explicit, τ, stage)
+    ice = bounded_number_relaxation(ρñⁱ, ice_lower, ice_upper, ice_explicit, τ, stage, p3.arithmetic)
 
     cloud = p3_cloud_number_relaxation(i, j, k, G, stage, p3, p3.aerosol, ρ, ℳ, properties, rates, result, τ)
 
@@ -760,11 +762,11 @@ end
     explicit = ρ * rates.cloud_number_correction
     ρq̃ᶜˡ = max(0, stage_remainder_with(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ), result.tendency_ρqᶜˡ))
     ρñᶜˡ = stage_remainder_with(i, j, k, G.ρnᶜˡ, stage, Val(:ρnᶜˡ), result.tendency_ρnᶜˡ - explicit)
-    μᶜˡ = liu_daum_shape_parameter(max(ℳ.nᶜˡ, FT(p3.minimum_number_per_unit_mass)) * ρ, p3.cloud.shape)
+    μᶜˡ = liu_daum_shape_parameter(max(ℳ.nᶜˡ, FT(p3.minimum_number_per_unit_mass)) * ρ, p3.cloud.shape, p3.arithmetic)
     minimum_slope, maximum_slope = cloud_slope_bounds(μᶜˡ, parameters)
-    lower = cloud_number_from_slope(ρq̃ᶜˡ, minimum_slope, μᶜˡ, parameters.liquid_water_density)
-    upper = cloud_number_from_slope(ρq̃ᶜˡ, maximum_slope, μᶜˡ, parameters.liquid_water_density)
-    return bounded_number_relaxation(ρñᶜˡ, lower, upper, explicit, τ, stage)
+    lower = cloud_number_from_slope(ρq̃ᶜˡ, minimum_slope, μᶜˡ, parameters.liquid_water_density, p3.arithmetic)
+    upper = cloud_number_from_slope(ρq̃ᶜˡ, maximum_slope, μᶜˡ, parameters.liquid_water_density, p3.arithmetic)
+    return bounded_number_relaxation(ρñᶜˡ, lower, upper, explicit, τ, stage, p3.arithmetic)
 end
 
 #####
@@ -850,7 +852,7 @@ end
 @inline function stage_vapor_excess_offset(i, j, k, G, stage, p3, states, saturation, constants)
     (; ρ, 𝒰) = states
     FT = typeof(ρ)
-    liquid_stage = liquid_relaxation_stage(GridLiquidRelaxationStage(i, j, k, G, stage), p3.aerosol, ρ)
+    liquid_stage = liquid_relaxation_stage(GridLiquidRelaxationStage(i, j, k, G, stage), p3.aerosol, ρ, p3.arithmetic)
     T = saturation.T
     qᵛ⁺ˡ = saturation.qᵛ⁺ˡ
     Rᵛ = FT(vapor_gas_constant(constants))
@@ -858,7 +860,7 @@ end
     ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
     P = air_pressure(𝒰, constants, T)
     Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, states.temperature_tendency,
-                                       states.pressure_tendency, constants)
+                                       states.pressure_tendency, constants, p3.arithmetic)
     return ξˡ * stage_vapor_offset(liquid_stage, FT) + liquid_stage.Δtᶠ * Aˡ
 end
 
@@ -929,6 +931,7 @@ AM.update_microphysical_column_auxiliaries!(p3::P3, model) =
 #####
 
 p3_kernel_architecture(::IEEEArithmetic, arch) = arch
+p3_kernel_architecture(::ApproximateDivision, arch) = arch
 p3_kernel_architecture(::FastArithmetic, arch) = fastmath_architecture(arch)
 
 fastmath_architecture(arch) = arch
@@ -983,14 +986,14 @@ end
     FT = typeof(ρ)
     nᶜˡ = grid_cloud_droplet_number(p3, p3.aerosol, μ, i, j, k, ρ)
     @inbounds begin
-        qᶜˡ = μ.ρqᶜˡ[i, j, k] / ρ
-        qʳ  = μ.ρqʳ[i, j, k] / ρ
-        nʳ  = μ.ρnʳ[i, j, k] / ρ
-        qⁱ  = μ.ρqⁱ[i, j, k] / ρ
-        nⁱ  = μ.ρnⁱ[i, j, k] / ρ
-        qᶠ  = μ.ρqᶠ[i, j, k] / ρ
-        bᶠ  = μ.ρbᶠ[i, j, k] / ρ
-        qʷⁱ = μ.ρqʷⁱ[i, j, k] / ρ
+        qᶜˡ = divide(p3.arithmetic, μ.ρqᶜˡ[i, j, k], ρ)
+        qʳ  = divide(p3.arithmetic, μ.ρqʳ[i, j, k], ρ)
+        nʳ  = divide(p3.arithmetic, μ.ρnʳ[i, j, k], ρ)
+        qⁱ  = divide(p3.arithmetic, μ.ρqⁱ[i, j, k], ρ)
+        nⁱ  = divide(p3.arithmetic, μ.ρnⁱ[i, j, k], ρ)
+        qᶠ  = divide(p3.arithmetic, μ.ρqᶠ[i, j, k], ρ)
+        bᶠ  = divide(p3.arithmetic, μ.ρbᶠ[i, j, k], ρ)
+        qʷⁱ = divide(p3.arithmetic, μ.ρqʷⁱ[i, j, k], ρ)
     end
     return P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, zero(FT), zero(FT), zero(FT))
 end

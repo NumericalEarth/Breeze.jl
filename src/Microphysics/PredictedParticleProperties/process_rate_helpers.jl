@@ -24,12 +24,12 @@ The denominator is never below `available_mass` or `√floatmin`, so neither the
 derivative overflows in the branch `ifelse` discards.
 GPU-compatible: uses `ifelse` instead of branching.
 """
-@inline function sink_limiting_factor(total_sink, available_mass, dt_safety)
+@inline function sink_limiting_factor(total_sink, available_mass, dt_safety, arithmetic = IEEEArithmetic())
     FT = typeof(available_mass)
     projected = total_sink * dt_safety
     available = max(0, available_mass)
     return ifelse(projected > available,
-                  available / max(projected, available, sqrt(floatmin(FT))),
+                  divide(arithmetic, available, max(projected, available, sqrt(floatmin(FT)))),
                   one(FT))
 end
 
@@ -47,27 +47,29 @@ end
 # exponential instead of two; the arithmetic is that of
 # `adjustment_saturation_specific_humidity`, so the result is the same as selecting
 # between the two evaluated humidities.
-@inline function p3_adjustment_ice_saturation_specific_humidity(T, P, qᵗ, constants, freezing_temperature)
-    pᵛ⁺ = phase_saturation_vapor_pressure(T, constants, T >= freezing_temperature)
+@inline function p3_adjustment_ice_saturation_specific_humidity(T, P, qᵗ, constants, freezing_temperature,
+                                                                arithmetic = IEEEArithmetic())
+    pᵛ⁺ = phase_saturation_vapor_pressure(T, constants, T >= freezing_temperature, arithmetic)
     Rᵈ = dry_air_gas_constant(constants)
     Rᵛ = vapor_gas_constant(constants)
-    ϵᵈᵛ = Rᵈ / Rᵛ
-    return ϵᵈᵛ * (1 - qᵗ) * pᵛ⁺ / (P - pᵛ⁺)
+    ϵᵈᵛ = divide(arithmetic, Rᵈ, Rᵛ)
+    return divide(arithmetic, ϵᵈᵛ * (1 - qᵗ) * pᵛ⁺, P - pᵛ⁺)
 end
 
 # Saturation vapor pressure over liquid (`liquid = true`) or ice. Generic formulas
 # evaluate both and select; Tetens selects its coefficients and evaluates once.
-@inline phase_saturation_vapor_pressure(T, constants, liquid) =
+@inline phase_saturation_vapor_pressure(T, constants, liquid, arithmetic = IEEEArithmetic()) =
     ifelse(liquid, saturation_vapor_pressure(T, constants, PlanarLiquidSurface()),
                    saturation_vapor_pressure(T, constants, PlanarIceSurface()))
 
-@inline function phase_saturation_vapor_pressure(T, constants::TetensFormulaThermodynamicConstants, liquid)
+@inline function phase_saturation_vapor_pressure(T, constants::TetensFormulaThermodynamicConstants, liquid,
+                                                 arithmetic = IEEEArithmetic())
     tf = constants.saturation_vapor_pressure
     pᵛ⁺ᵣ = tf.reference_saturation_vapor_pressure
     a = ifelse(liquid, tf.liquid_coefficient, tf.ice_coefficient)
     Tᵣ = tf.reference_temperature
     δT = ifelse(liquid, tf.liquid_temperature_offset, tf.ice_temperature_offset)
-    return pᵛ⁺ᵣ * exp(a * (T - Tᵣ) / (T - δT))
+    return pᵛ⁺ᵣ * exp(divide(arithmetic, a * (T - Tᵣ), T - δT))
 end
 
 """
@@ -130,7 +132,7 @@ end
 @inline function limit_liquid_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
                                           rain_cond, rain_evap, coat_cond, coat_evap,
                                           qᵛ, qᵛ⁺ˡ, T, P, constants, dt_safety,
-                                          temperature_tendency, pressure_tendency, ::Nothing)
+                                          temperature_tendency, pressure_tendency, ::Nothing, arithmetic = IEEEArithmetic())
     FT = typeof(qᵛ)
     Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
@@ -140,14 +142,14 @@ end
     # and evaporation budgets collapse to the same signed increment `δqˡ`;
     # condensation sees the positive part, evaporation the negative part.
     Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, temperature_tendency,
-                                       pressure_tendency, constants)
-    δqˡ = (qᵛ - qᵛ⁺ˡ + Aˡ * dt_safety) / ξˡ
+                                       pressure_tendency, constants, arithmetic)
+    δqˡ = divide(arithmetic, qᵛ - qᵛ⁺ˡ + Aˡ * dt_safety, ξˡ)
     qcon_cap = max(0, δqˡ)
     qevp_cap = max(0, -δqˡ)
 
     # Condensation cap
     cond_sink_total = max(0, cond) + ccn_activation_mass + rain_cond + coat_cond
-    f_cond = sink_limiting_factor(cond_sink_total, qcon_cap, dt_safety)
+    f_cond = sink_limiting_factor(cond_sink_total, qcon_cap, dt_safety, arithmetic)
 
     ccn_activation_mass = ccn_activation_mass * f_cond
     ccn_activation_number = ccn_activation_number * f_cond
@@ -157,7 +159,7 @@ end
     # Evaporation cap: zero when supersaturated, otherwise rescale the lumped
     # evaporation rates to fit within `qevp_cap`.
     evp_total = max(0, -cond) + rain_evap + coat_evap
-    f_evp = sink_limiting_factor(evp_total, qevp_cap, dt_safety)
+    f_evp = sink_limiting_factor(evp_total, qevp_cap, dt_safety, arithmetic)
 
     cond = max(0, cond) * f_cond + min(0, cond) * f_evp
     rain_evap = rain_evap * f_evp
@@ -173,28 +175,28 @@ end
 @inline function limit_liquid_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
                                           rain_cond, rain_evap, coat_cond, coat_evap,
                                           qᵛ, qᵛ⁺ˡ, T, P, constants, dt_safety,
-                                          temperature_tendency, pressure_tendency, Γ)
+                                          temperature_tendency, pressure_tendency, Γ, arithmetic = IEEEArithmetic())
     FT = typeof(qᵛ)
     Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
     ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
 
     Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, temperature_tendency,
-                                       pressure_tendency, constants)
-    δqˡ = (qᵛ - qᵛ⁺ˡ + Aˡ * dt_safety) / ξˡ
-    δqˡᶜ = δqˡ + Γ / ξˡ
+                                       pressure_tendency, constants, arithmetic)
+    δqˡ = divide(arithmetic, qᵛ - qᵛ⁺ˡ + Aˡ * dt_safety, ξˡ)
+    δqˡᶜ = δqˡ + divide(arithmetic, Γ, ξˡ)
 
     # Cloud liquid
     cloud_source_total = max(0, cond) + ccn_activation_mass
-    f_cloud_cond = sink_limiting_factor(cloud_source_total, max(0, δqˡᶜ), dt_safety)
-    f_cloud_evp = sink_limiting_factor(max(0, -cond), max(0, -δqˡᶜ), dt_safety)
+    f_cloud_cond = sink_limiting_factor(cloud_source_total, max(0, δqˡᶜ), dt_safety, arithmetic)
+    f_cloud_evp = sink_limiting_factor(max(0, -cond), max(0, -δqˡᶜ), dt_safety, arithmetic)
     ccn_activation_mass = ccn_activation_mass * f_cloud_cond
     ccn_activation_number = ccn_activation_number * f_cloud_cond
     cond = max(0, cond) * f_cloud_cond + min(0, cond) * f_cloud_evp
 
     # Rain and the liquid coating of ice
-    f_cond = sink_limiting_factor(rain_cond + coat_cond, max(0, δqˡ), dt_safety)
-    f_evp = sink_limiting_factor(rain_evap + coat_evap, max(0, -δqˡ), dt_safety)
+    f_cond = sink_limiting_factor(rain_cond + coat_cond, max(0, δqˡ), dt_safety, arithmetic)
+    f_evp = sink_limiting_factor(rain_evap + coat_evap, max(0, -δqˡ), dt_safety, arithmetic)
     rain_cond = rain_cond * f_cond
     coat_cond = coat_cond * f_cond
     rain_evap = rain_evap * f_evp
@@ -230,7 +232,7 @@ end
                                        coating_available = convert(typeof(qᵛ), Inf),
                                        vapor_tendency = zero(qᵛ),
                                        ice_relaxation = zero(qᵛ),
-                                       parameters = nothing)
+                                       parameters = nothing, arithmetic = IEEEArithmetic())
     (; cond, ccn_activation_mass, ccn_activation_number, rain_cond, rain_evap, coat_cond, coat_evap) = liquid
     FT = typeof(qᵛ)
 
@@ -239,13 +241,13 @@ end
     liquid_change = (cond + ccn_activation_mass + rain_cond + coat_cond) * liquid_dt - evaporated - vapor_offset
     qᵛ_after = qᵛ - liquid_change
     dep = implicit_ice_deposition(parameters, dep, ice_relaxation, qᵛ_after, liquid_change, T, P, qᵗ, constants,
-                                  freezing_temperature, liquid_dt)
+                                  freezing_temperature, liquid_dt, arithmetic)
 
     # Deposition and nucleation, over the stage where it is longer than `dt_safety`
     available_vapor = max(0, qᵛ_after + liquid_dt * vapor_tendency)
     ice_dt = max(dt_safety, liquid_dt)
     dep_sink_total = max(0, dep) + nuc_q
-    f_dep = sink_limiting_factor(dep_sink_total, available_vapor, ice_dt)
+    f_dep = sink_limiting_factor(dep_sink_total, available_vapor, ice_dt, arithmetic)
 
     nuc_q = nuc_q * f_dep
     nuc_n = nuc_n * f_dep
@@ -256,25 +258,26 @@ end
 end
 
 # The explicit deposition rate, where no relaxation coefficient is given
-@inline implicit_ice_deposition(::Nothing, dep, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants, freezing_temperature, Δt) = dep
+@inline implicit_ice_deposition(::Nothing, dep, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants, freezing_temperature, Δt,
+                                arithmetic = IEEEArithmetic()) = dep
 
 # Deposition onto dry ice relaxed implicitly over the stage `Δt` (see `limit_ice_vapor_rates`), at the
 # state the liquid exchange leaves: its vapor `qᵛ` and the temperature its latent heat sets. A zero
 # coefficient (no dry ice, or no stage) keeps the explicit rate `dep`.
 @inline function implicit_ice_deposition(parameters, dep, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants,
-                                         freezing_temperature, Δt)
+                                         freezing_temperature, Δt, arithmetic = IEEEArithmetic())
     FT = typeof(qᵛ)
     Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
-    T_after = T + liquid_change * ℒˡ / cᵖᵈ
-    qᵛ⁺ⁱ = p3_adjustment_ice_saturation_specific_humidity(T_after, P, qᵗ, constants, freezing_temperature)
+    T_after = T + divide(arithmetic, liquid_change * ℒˡ, cᵖᵈ)
+    qᵛ⁺ⁱ = p3_adjustment_ice_saturation_specific_humidity(T_after, P, qᵗ, constants, freezing_temperature, arithmetic)
     ℒⁱ = sublimation_latent_heat(constants, T_after)
     ξⁱ = ice_psychrometric_correction(constants, ℒⁱ, qᵛ⁺ⁱ, Rᵛ, T_after)
     x = qᵛ - qᵛ⁺ⁱ
     ℂᵈⁱᶠᶠ = ifelse(x < 0, FT(parameters.calibration_factor_sublimation), FT(parameters.calibration_factor_deposition))
-    ωⁱ = ℂᵈⁱᶠᶠ * εⁱ / ξⁱ
-    relaxed = ωⁱ * x / (1 + ξⁱ * ωⁱ * Δt)
+    ωⁱ = divide(arithmetic, ℂᵈⁱᶠᶠ * εⁱ, ξⁱ)
+    relaxed = divide(arithmetic, ωⁱ * x, 1 + ξⁱ * ωⁱ * Δt)
     # No deposition onto dry ice above freezing, as in `coupled_saturation_adjustment_rates`
     relaxed = ifelse(T_after > freezing_temperature, min(relaxed, zero(FT)), relaxed)
     return ifelse(εⁱ > 0, relaxed, dep)
@@ -300,11 +303,11 @@ Cloud droplets per unit cloud mass, ``Nᶜˡ / (ρ qᶜˡ)`` [1/kg], which conve
 mass rate into its number rate. Zero below `minimum_mass_fraction`, where the
 quotient would overflow to `Inf` and turn a zero companion rate into `NaN`.
 """
-@inline function cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, minimum_mass_fraction)
+@inline function cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, minimum_mass_fraction, arithmetic = IEEEArithmetic())
     FT = typeof(qᶜˡ)
     absent = qᶜˡ < minimum_mass_fraction
     qᶜˡ_safe = ifelse(absent, one(FT), qᶜˡ)
-    return ifelse(absent, zero(FT), Nᶜˡ / (ρ * qᶜˡ_safe))
+    return ifelse(absent, zero(FT), divide(arithmetic, Nᶜˡ, ρ * qᶜˡ_safe))
 end
 
 """
@@ -328,11 +331,11 @@ in mean droplet mass.
     parameters = p3.process_rates
     seed_drop_mass = activated_droplet_mass(parameters, FT)
     activation_number = ifelse(iszero(ccn_activation_number),
-                               ccn_activation_mass / seed_drop_mass,
+                               divide(p3.arithmetic, ccn_activation_mass, seed_drop_mass),
                                ccn_activation_number)
     autoconversion_number = cloud_number_loss_from_autoconversion(p3, autoconversion, qᶜˡ, Nᶜˡ, ρ)
     # The mass threshold keeps the quotient bounded by Nᶜˡ / (ρ qmin) and zero for absent cloud.
-    collection_number = accretion * cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction)
+    collection_number = accretion * cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction, p3.arithmetic)
     number_loss = autoconversion_number + collection_number + self_collection +
                   riming_number + freezing_number + warm_collection_number
     return activation_number - number_loss
@@ -374,11 +377,11 @@ end
 # the [Heymsfield et al. (2007)](@cite HeymsfieldEtAl2007) fit and the default density
 # floor only bites above ~30 km, where there is no condensate to fall; both are settable
 # on [`ProcessRate`](@ref).
-@inline function ice_air_density_correction(parameters, reference_air_density, air_density)
+@inline function ice_air_density_correction(parameters, reference_air_density, air_density, arithmetic = IEEEArithmetic())
     FT = typeof(reference_air_density)
     ρ_floor = FT(parameters.minimum_fall_speed_air_density)
     ℂᵈᵉⁿˢ₁ = FT(parameters.fall_speed_density_correction_exponent)
-    return (reference_air_density / max(air_density, ρ_floor))^ℂᵈᵉⁿˢ₁
+    return (divide(arithmetic, reference_air_density, max(air_density, ρ_floor)))^ℂᵈᵉⁿˢ₁
 end
 
 # The same correction with ρ₀^α materialized at construction: (ρ₀/ρ)^α = ρ₀^α ρ^(-α),
@@ -429,13 +432,13 @@ unlike the reference implementation, which passes total ice and subtracts it her
     # Rime volume floor [m³/kg]: the volume a just-significant rime mass occupies at
     # the densest admissible packing. Below it, zero the pair rather than divide by a
     # vanishing bᶠ. `rime_not_small` below is the mass counterpart.
-    has_rime_volume = bᶠ_raw >= p3.minimum_mass_fraction / parameters.maximum_rime_density
-    ρᶠ_raw = safe_divide(qᶠ_raw, bᶠ_raw, zero(FT))
+    has_rime_volume = bᶠ_raw >= divide(p3.arithmetic, p3.minimum_mass_fraction, parameters.maximum_rime_density)
+    ρᶠ_raw = safe_divide(qᶠ_raw, bᶠ_raw, zero(FT), p3.arithmetic)
     ρᶠ_bounded = clamp(ρᶠ_raw, parameters.minimum_rime_density, parameters.maximum_rime_density)
 
     qᶠ_after_volume = ifelse(has_rime_volume, qᶠ_raw, zero(FT))
     bᶠ_after_volume = ifelse(has_rime_volume,
-                             safe_divide(qᶠ_after_volume, ρᶠ_bounded, zero(FT)),
+                             safe_divide(qᶠ_after_volume, ρᶠ_bounded, zero(FT), p3.arithmetic),
                              zero(FT))
     ρᶠ = ifelse(has_rime_volume, ρᶠ_bounded, zero(FT))
 
@@ -447,38 +450,38 @@ unlike the reference implementation, which passes total ice and subtracts it her
     exceeds_dry_ice = (qᶠ_after_small > qⁱ_dry) & (ρᶠ > zero(FT))
     qᶠ_consistent = ifelse(exceeds_dry_ice, qⁱ_dry, qᶠ_after_small)
     bᶠ_consistent = ifelse(exceeds_dry_ice,
-                           safe_divide(qᶠ_consistent, ρᶠ, zero(FT)),
+                           safe_divide(qᶠ_consistent, ρᶠ, zero(FT), p3.arithmetic),
                            bᶠ_after_small)
-    Fᶠ = safe_divide(qᶠ_consistent, qⁱ_dry, zero(FT))
+    Fᶠ = safe_divide(qᶠ_consistent, qⁱ_dry, zero(FT), p3.arithmetic)
 
     return (; qᶠ = qᶠ_consistent, bᶠ = bᶠ_consistent, Fᶠ, ρᶠ)
 end
 
 @inline total_ice_mass(qⁱ, qʷⁱ) = max(0, qⁱ) + max(0, qʷⁱ)
 
-@inline function liquid_fraction_on_ice(qⁱ, qʷⁱ, floors)
+@inline function liquid_fraction_on_ice(qⁱ, qʷⁱ, floors, arithmetic = IEEEArithmetic())
     FT = typeof(qⁱ)
     qⁱ_total = max(total_ice_mass(qⁱ, qʷⁱ), FT(floors.mass_scale))
-    return max(0, qʷⁱ) / qⁱ_total
+    return divide(arithmetic, max(0, qʷⁱ), qⁱ_total)
 end
 
 @inline active_liquid_on_ice(p3, qʷⁱ) = ifelse(tracks_liquid_on_ice(p3.process_rates), qʷⁱ, zero(qʷⁱ))
 
-@inline function mean_total_ice_mass(qⁱ, qʷⁱ, nⁱ, floors)
+@inline function mean_total_ice_mass(qⁱ, qʷⁱ, nⁱ, floors, arithmetic = IEEEArithmetic())
     FT = typeof(qⁱ)
     return safe_divide(max(total_ice_mass(qⁱ, qʷⁱ), FT(floors.mass_scale)),
                        max(nⁱ, FT(floors.number_scale)),
-                       FT(floors.mass_scale))
+                       FT(floors.mass_scale), arithmetic)
 end
 
 # Table-1 bracket of the *diagnostic* population (total ice mass, pre-limiter number),
 # shared by the λ-limiter and the mean-density read. `qⁱ_total` already includes the coating.
-@inline diagnostic_ice_bracket(limiter::IceLambdaLimiter, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ, floors) =
-    ice_table_bracket(limiter.large_q, mean_total_ice_mass(qⁱ_total, zero(qⁱ_total), nⁱ, floors),
+@inline diagnostic_ice_bracket(limiter::IceLambdaLimiter, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ, floors, arithmetic = IEEEArithmetic()) =
+    ice_table_bracket(limiter.large_q, mean_total_ice_mass(qⁱ_total, zero(qⁱ_total), nⁱ, floors, arithmetic),
                       Fᶠ, Fˡ, ρᶠ, floors)
 
-@inline bounded_ice_number(limiter::IceLambdaLimiter, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ, floors) =
-    bounded_ice_number(limiter, diagnostic_ice_bracket(limiter, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ, floors),
+@inline bounded_ice_number(limiter::IceLambdaLimiter, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ, floors, arithmetic = IEEEArithmetic()) =
+    bounded_ice_number(limiter, diagnostic_ice_bracket(limiter, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ, floors, arithmetic),
                        qⁱ_total, nⁱ, floors)
 
 # The fewest particles a unit of ice mass can be carried by: the inverse mean particle mass at
@@ -512,7 +515,7 @@ end
 
 @inline function bounded_ice_number(p3, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ)
     return bounded_ice_number(p3.ice.lambda_limiter, qⁱ_total, nⁱ, Fᶠ, Fˡ, ρᶠ,
-                              p3.process_rates.floors)
+                              p3.process_rates.floors, p3.arithmetic)
 end
 
 # The rain slope of a cell and the two quantities its consumers derive from it,
@@ -525,16 +528,15 @@ struct P3RainSlope{FT}
     inverse_λʳ :: FT  # 1 / λʳ, the number-mean drop diameter [m]
 end
 
-@inline P3RainSlope(λʳ) = P3RainSlope{typeof(λʳ)}(λʳ, log10(λʳ), 1 / λʳ)
+@inline P3RainSlope(λʳ, arithmetic = IEEEArithmetic()) = P3RainSlope{typeof(λʳ)}(λʳ, log10(λʳ), divide(arithmetic, 1, λʳ))
 
 # Exponential rain PSD: λʳ = (π ρʷ nʳ / qʳ)^(1/3). `bounded_rain_number` needs the
 # unclamped value to tell whether the clamp fired.
-@inline function unbounded_rain_slope_parameter(qʳ, nʳ, parameters)
+@inline function unbounded_rain_slope_parameter(qʳ, nʳ, parameters, arithmetic = IEEEArithmetic())
     FT = typeof(qʳ)
     qʳ₊ = max(0, qʳ)
     nʳ₊ = max(0, nʳ)
-    λʳ_cubed = FT(π) * parameters.liquid_water_density * nʳ₊ /
-               max(qʳ₊, FT(parameters.floors.mass_scale))
+    λʳ_cubed = divide(arithmetic, FT(π) * parameters.liquid_water_density * nʳ₊, max(qʳ₊, FT(parameters.floors.mass_scale)))
     return cbrt(λʳ_cubed)
 end
 
@@ -546,10 +548,10 @@ diagnosed from the rain mass concentration `qʳ` and number concentration `nʳ`.
 The result is clamped between `parameters.minimum_rain_slope` and
 `parameters.maximum_rain_slope`.
 """
-@inline function rain_slope_parameter(qʳ, nʳ, parameters)
+@inline function rain_slope_parameter(qʳ, nʳ, parameters, arithmetic = IEEEArithmetic())
     ℂʳ₁ = parameters.minimum_rain_slope
     ℂʳ₂ = parameters.maximum_rain_slope
-    return clamp(unbounded_rain_slope_parameter(qʳ, nʳ, parameters), ℂʳ₁, ℂʳ₂)
+    return clamp(unbounded_rain_slope_parameter(qʳ, nʳ, parameters, arithmetic), ℂʳ₁, ℂʳ₂)
 end
 
 @inline function rain_number_from_slope(qʳ, λʳ, parameters)
@@ -557,10 +559,10 @@ end
     return qʳ₊ * λʳ^3 * parameters.inverse_pi_liquid_water_density
 end
 
-@inline function bounded_rain_number(nʳ, qʳ, parameters)
+@inline function bounded_rain_number(nʳ, qʳ, parameters, arithmetic = IEEEArithmetic())
     qʳ₊ = max(0, qʳ)
     nʳ₊ = max(0, nʳ)
-    unbounded_slope = unbounded_rain_slope_parameter(qʳ₊, nʳ₊, parameters)
+    unbounded_slope = unbounded_rain_slope_parameter(qʳ₊, nʳ₊, parameters, arithmetic)
     ℂʳ₁ = parameters.minimum_rain_slope
     ℂʳ₂ = parameters.maximum_rain_slope
     λʳ = clamp(unbounded_slope, ℂʳ₁, ℂʳ₂)
@@ -587,7 +589,7 @@ shape parameter computed when the table was generated.
 """
 @inline function compute_ice_shape_parameter(p3, qⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ)
     FT = typeof(qⁱ)
-    m̄ = safe_divide(qⁱ, nⁱ, one(FT))
+    m̄ = safe_divide(qⁱ, nⁱ, one(FT), p3.arithmetic)
     log_m = log10(ifelse(m̄ > 0, m̄, one(FT)))
     return p3.ice.bulk.shape(log_m, Fᶠ, Fˡ, ρᶠ)
 end
@@ -647,7 +649,7 @@ end
 # A dry-air mixing ratio ε e_s0/(P - e_s0) would only be correct against a vapor
 # variable that is itself a dry-air mixing ratio; mixing the two mass bases would
 # bias the melting and refreezing heat balances, so both call sites share this.
-@inline function freezing_point_saturation_mass_fraction(constants, T₀, ρ)
+@inline function freezing_point_saturation_mass_fraction(constants, T₀, ρ, arithmetic = IEEEArithmetic())
     Rᵛ = typeof(ρ)(vapor_gas_constant(constants))
-    return saturation_vapor_pressure_at_freezing(constants, T₀) / (Rᵛ * T₀ * ρ)
+    return divide(arithmetic, saturation_vapor_pressure_at_freezing(constants, T₀), Rᵛ * T₀ * ρ)
 end

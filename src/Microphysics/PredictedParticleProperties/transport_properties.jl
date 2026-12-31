@@ -21,18 +21,17 @@ const SUTHERLAND_TEMPERATURE = 120                       # [K]
 const AIR_HEAT_CAPACITY_PRANDTL_RATIO = 1414             # Kᵃ / η = cᵖ / Pr [J kg⁻¹ K⁻¹]
 const MINIMUM_TRANSPORT_TEMPERATURE = 1                  # [K], keeps the power laws finite
 
-@inline function sutherland_dynamic_viscosity(T_safe)
+@inline function sutherland_dynamic_viscosity(T_safe, arithmetic = IEEEArithmetic())
     FT = typeof(T_safe)
-    return FT(SUTHERLAND_COEFFICIENT) * sqrt(T_safe)^3 /
-           (T_safe + FT(SUTHERLAND_TEMPERATURE))
+    return divide(arithmetic, FT(SUTHERLAND_COEFFICIENT) * sqrt(T_safe)^3, T_safe + FT(SUTHERLAND_TEMPERATURE))
 end
 
-@inline function air_kinematic_viscosity(T, P, constants)
+@inline function air_kinematic_viscosity(T, P, constants, arithmetic = IEEEArithmetic())
     FT = typeof(T)
     T_safe = max(T, FT(MINIMUM_TRANSPORT_TEMPERATURE))
-    η = sutherland_dynamic_viscosity(T_safe)
+    η = sutherland_dynamic_viscosity(T_safe, arithmetic)
     Rᵈ = FT(dry_air_gas_constant(constants))
-    return η * Rᵈ * T_safe / P
+    return divide(arithmetic, η * Rᵈ * T_safe, P)
 end
 
 """
@@ -76,20 +75,20 @@ map(x -> round(x, sigdigits=3), properties)
 (Dᵛ = 2.23e-5, Kᵃ = 0.0243, ν = 1.33e-5)
 ```
 """
-@inline function air_transport_properties(T, P, constants)
+@inline function air_transport_properties(T, P, constants, arithmetic = IEEEArithmetic())
     FT = typeof(T)
     T_safe = max(T, FT(MINIMUM_TRANSPORT_TEMPERATURE))
 
-    Dᵛ = FT(VAPOR_DIFFUSIVITY_COEFFICIENT) *
-         T_safe^FT(VAPOR_DIFFUSIVITY_TEMPERATURE_EXPONENT) / P
+    Dᵛ = divide(arithmetic, FT(VAPOR_DIFFUSIVITY_COEFFICIENT) *
+         T_safe^FT(VAPOR_DIFFUSIVITY_TEMPERATURE_EXPONENT), P)
 
     # Sutherland's law. The dynamic viscosity is η, not μ, which denotes the
     # PSD shape parameter everywhere else in this module.
-    η = sutherland_dynamic_viscosity(T_safe)
+    η = sutherland_dynamic_viscosity(T_safe, arithmetic)
 
     Kᵃ = FT(AIR_HEAT_CAPACITY_PRANDTL_RATIO) * η
     Rᵈ = FT(dry_air_gas_constant(constants))
-    ν = η * Rᵈ * T_safe / P
+    ν = divide(arithmetic, η * Rᵈ * T_safe, P)
 
     return (; Dᵛ, Kᵃ, ν)
 end

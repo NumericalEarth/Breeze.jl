@@ -34,7 +34,7 @@ struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NM
     warm_rain_scheme :: WRS
     # Condensation of cloud liquid: `GridMeanCondensation()` or `SubgridCondensation(statistics)`
     condensation :: SG
-    # Floating-point mode of the P3 tendency kernel: `IEEEArithmetic()` or `FastArithmetic()`
+    # Arithmetic of the P3 tendency kernel: `IEEEArithmetic()`, `ApproximateDivision()` or `FastArithmetic()`
     arithmetic :: ARI
 end
 
@@ -43,16 +43,10 @@ end
 #####
 ##### The P3 tendency kernel inlines rate functions from a dozen files, so a fast-math mode
 ##### cannot be selected with `@fastmath` in source: the macro is lexical and would not
-##### reach the callees. Instead the mode chooses the device the kernel is compiled for
-##### (see `p3_kernel_architecture` in `p3_driver.jl`).
+##### reach the callees. Instead `FastArithmetic` chooses the device the kernel is compiled for
+##### (see `p3_kernel_architecture` in `p3_driver.jl`). `ApproximateDivision` (in `Breeze.Utils`)
+##### changes the divisions alone, which the rate functions write as `divide(arithmetic, x, y)`.
 #####
-
-"""
-$(TYPEDEF)
-
-Compile the P3 tendency kernel with IEEE-compliant Float32 arithmetic (the default).
-"""
-struct IEEEArithmetic end
 
 """
 $(TYPEDEF)
@@ -62,7 +56,7 @@ approximate division, `pow`, `exp` and `log`, and flushes Float32 subnormals to 
 Other architectures are unaffected. Selected with `fastmath = true` in
 [`PredictedParticlePropertiesMicrophysics`](@ref).
 """
-struct FastArithmetic end
+struct FastArithmetic <: AbstractArithmetic end
 
 # With IEEE arithmetic
 PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
@@ -159,6 +153,10 @@ Optional fields are allocated and advected only when enabled.
   zeroes the fall speed there instead, so precipitation accumulates in the lowest cell.
 - `fastmath`: Compile the P3 tendency kernel in fast-math mode (`false` by default); see
   "Fast-math tendency kernel" below.
+- `arithmetic`: Arithmetic of the P3 tendency kernel. `IEEEArithmetic()` (default) is IEEE-compliant;
+  `ApproximateDivision()` uses the GPU's approximate Float32 division and leaves every other
+  operation IEEE-compliant; see "Approximate division" below. `fastmath = true` selects
+  `FastArithmetic()`.
 - `negative_moisture_correction`: Repair of negative densities, applied at the top of
   `update_state!`. Defaults to `nothing`: P3's process tendencies are sign-preserving over
   each time-stepper stage, so with non-negative transport no repair is needed, and a repair
@@ -203,6 +201,14 @@ The results are not roundoff-equivalent to the default: tendencies differ by up 
 their maxima in active cells, and the sink limiters, which compare a drained reservoir against
 `eps`, can respond differently where a rate exhausts a species. Only the P3 tendency kernel is
 affected; the other kernels, and CPU or non-CUDA architectures, keep IEEE arithmetic.
+
+# Approximate division
+
+`arithmetic = ApproximateDivision()` evaluates the Float32 divisions of the P3 tendency kernel
+with the GPU's approximate division, whose relative error is at most 1.4 × 10⁻⁷, and changes
+nothing else: `pow`, `exp`, `log` and `sqrt` stay IEEE-compliant, nothing is reassociated, and
+subnormals are kept. Division is where most of the fast-math speed-up comes from. The results
+are not bitwise those of the default. Float64 models and CPU architectures are unaffected.
 
 # Configuring the empirical warm-phase parameters
 
@@ -277,7 +283,8 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                                                  liquid_fraction = PrognosticLiquidFraction(),
                                                  warm_rain_scheme = KhairoutdinovKogan2000(),
                                                  condensation = GridMeanCondensation(),
-                                                 fastmath = false)
+                                                 fastmath = false,
+                                                 arithmetic = fastmath ? FastArithmetic() : IEEEArithmetic())
     condensation = validate_p3_condensation(condensation)
     if isnothing(process_rates)
         process_rates = ProcessRate(FT; thermodynamic_constants,
@@ -289,7 +296,7 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                               precipitation_boundary_condition,
                               negative_moisture_correction,
                               aerosol, cloud, rain, process_rates, warm_rain_scheme, condensation,
-                              arithmetic = fastmath ? FastArithmetic() : IEEEArithmetic())
+                              arithmetic)
 end
 
 # Shorthand alias
@@ -300,6 +307,7 @@ Base.summary(::PredictedParticlePropertiesMicrophysics) = "PredictedParticleProp
 function Base.show(io::IO, p3::PredictedParticlePropertiesMicrophysics)
     print(io, summary(p3), '\n')
     p3.arithmetic isa FastArithmetic && print(io, "├── arithmetic: fast-math tendency kernel\n")
+    p3.arithmetic isa ApproximateDivision && print(io, "├── arithmetic: approximate division in the tendency kernel\n")
     print(io, "├── ρʷ: ", p3.process_rates.liquid_water_density, " kg/m³\n")
     print(io, "├── qmin: ", p3.minimum_mass_fraction, " kg/kg\n")
     print(io, "├── ice: ", summary(p3.ice), "\n")

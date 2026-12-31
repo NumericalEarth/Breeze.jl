@@ -60,14 +60,14 @@ where:
 
     # Liquid fraction for the Fˡ-blended ventilation tables.
     qⁱ_total = max(total_ice_mass(qⁱ, qʷⁱ), FT(floors.mass_scale))
-    Fˡ = liquid_fraction_on_ice(qⁱ, qʷⁱ, floors)
+    Fˡ = liquid_fraction_on_ice(qⁱ, qʷⁱ, floors, p3.arithmetic)
 
     # Table lookup uses the total mass per particle, not the dry-only mass,
     # because the tables are indexed by total mass.
     # With no particles the rate below is nⁱ₊ * dm/dt = 0 regardless, so the
     # fallback mean mass only has to sit inside the table's mass axis.
-    m_mean = safe_divide(qⁱ_total, max(0, nⁱ), FT(floors.mean_particle_mass_fallback))
-    ρ_correction = ice_air_density_correction(parameters, p3.ice.fall_speed.reference_air_density, ρ)
+    m_mean = safe_divide(qⁱ_total, max(0, nⁱ), FT(floors.mean_particle_mass_fallback), p3.arithmetic)
+    ρ_correction = ice_air_density_correction(parameters, p3.ice.fall_speed.reference_air_density, ρ, p3.arithmetic)
     prep = ice_table_bracket(p3.ice.deposition.small_ice_ventilation_constant,
                              m_mean, Fᶠ, Fˡ, ρᶠ, floors)
 
@@ -101,7 +101,7 @@ end
     Kᵃ = transport.Kᵃ       # Thermal conductivity of air [W/m/K]
     Dᵛ = transport.Dᵛ       # Diffusivity of water vapor [m²/s]
 
-    q_sat0 = freezing_point_saturation_mass_fraction(constants, T₀, ρᵗʰ)
+    q_sat0 = freezing_point_saturation_mass_fraction(constants, T₀, ρᵗʰ, p3.arithmetic)
 
     # Use the dry-ice PSD ventilation tables (small + large) for melting. The total
     # Ventilation/VentilationEnhanced tables use the wet-ice PSD and are not
@@ -109,7 +109,7 @@ end
     # table generation, so they are not evaluated over the dry-ice PSD).
     # All 4 tables share Table-1 axes, so they are read at the one bracket `prep`.
     dep = p3.ice.deposition
-    schmidt_correction = schmidt_ventilation_correction(transport, ρ_correction, parameters.floors)
+    schmidt_correction = schmidt_ventilation_correction(transport, ρ_correction, parameters.floors, p3.arithmetic)
     small = evaluate_at(dep.small_ice_ventilation_constant, prep) +
             schmidt_correction * evaluate_at(dep.small_ice_ventilation_reynolds, prep)
     large = evaluate_at(dep.large_ice_ventilation_constant, prep) +
@@ -130,7 +130,7 @@ end
     # Melting rate per particle (negative dm/dt → positive melt rate)
     # Uses 2π (not 4π) because ventilation integral stores capm = cap × D
     # (the P3 convention), which is 2× the physical capacitance.
-    dm_dt_melt = 2 * FT(π) * ventilated_capacitance * 𝒬ᵗ / ℒᶠʳ
+    dm_dt_melt = divide(p3.arithmetic, 2 * FT(π) * ventilated_capacitance * 𝒬ᵗ, ℒᶠʳ)
 
     # Clamp to positive (only melting, not refreezing here)
     dm_dt_melt = max(0, dm_dt_melt)
@@ -142,7 +142,7 @@ end
     # Guard against numerical overflow with a safety timescale (dt_safety).
     # The driver or time integrator must additionally limit melting to
     # available ice per dt.
-    max_melt = qⁱ₊ / p3.process_rates.sink_limiting_timescale
+    max_melt = divide(p3.arithmetic, qⁱ₊, p3.process_rates.sink_limiting_timescale)
     melt_rate = min(melt_rate, max_melt)
 
     return (ifelse(is_melting, melt_rate, zero(FT)), small, large)
@@ -186,7 +186,7 @@ Requires tabulated small/large ice ventilation integrals.
         ice_melting_rate_and_ventilation(p3, qⁱ, nⁱ, qʷⁱ, T, qᵛ, Fᶠ, ρᶠ, ρ, ρᵗʰ,
                                          constants, transport)
 
-    return partition_melting(total_melt, small, large)
+    return partition_melting(total_melt, small, large, p3.arithmetic)
 end
 
 # Shared-lookup variant used by `p3_phase1_rates`.
@@ -195,11 +195,11 @@ end
     total_melt, small, large =
         ice_melting_at_bracket(p3, qⁱ, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport,
                                lookups.ρ_correction, lookups.prep)
-    return partition_melting(total_melt, small, large)
+    return partition_melting(total_melt, small, large, p3.arithmetic)
 end
 
-@inline function partition_melting(total_melt, small, large)
-    rain_fraction = psd_melting_rain_fraction(small, large)
+@inline function partition_melting(total_melt, small, large, arithmetic = IEEEArithmetic())
+    rain_fraction = psd_melting_rain_fraction(small, large, arithmetic)
 
     complete = total_melt * rain_fraction
     partial  = total_melt * (1 - rain_fraction)
@@ -210,7 +210,7 @@ end
 # Fraction of melting that goes to rain (small particles, D ≤ D_crit), from the
 # PSD-integrated small/large ice ventilation integrals computed by
 # `ice_melting_rate_and_ventilation`.
-@inline function psd_melting_rain_fraction(small, large)
+@inline function psd_melting_rain_fraction(small, large, arithmetic = IEEEArithmetic())
     FT = typeof(small)
     total = small + large
 
@@ -220,7 +220,7 @@ end
     resolved = total > eps(FT)
     numerator = ifelse(resolved, small, degenerate_rain_fraction)
     denominator = ifelse(resolved, total, one(FT))
-    return clamp(numerator / denominator, FT(0), FT(1))
+    return clamp(divide(arithmetic, numerator, denominator), FT(0), FT(1))
 end
 
 """
@@ -238,7 +238,7 @@ Number of melted particles equals number of rain drops produced.
 # Returns
 - Rate of ice number loss [1/kg/s] (positive magnitude; sign applied in tendency assembly)
 """
-@inline function ice_melting_number_rate(qⁱ, nⁱ, qⁱ_melt_rate)
+@inline function ice_melting_number_rate(qⁱ, nⁱ, qⁱ_melt_rate, arithmetic = IEEEArithmetic())
     FT = typeof(qⁱ)
 
     qⁱ₊ = max(0, qⁱ)
@@ -251,7 +251,7 @@ Number of melted particles equals number of rain drops produced.
     # is subnormal (reachable in Float32 as melting drains the dry ice), and Inf × 0 = NaN
     # when nothing melts. The melt rate is limited to qⁱ / sink_limiting_timescale, so the
     # fraction stays bounded.
-    melted_fraction = safe_divide(qⁱ_melt_rate, qⁱ₊, zero(FT))
+    melted_fraction = safe_divide(qⁱ_melt_rate, qⁱ₊, zero(FT), arithmetic)
 
     return nⁱ₊ * melted_fraction
 end

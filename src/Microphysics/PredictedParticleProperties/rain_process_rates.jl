@@ -123,7 +123,7 @@ with ``\\mathbb{C}_{\\mathrm{self},1} = 5.78`` m³ kg⁻¹ s⁻¹ by default.
     FT = typeof(qʳ)
     parameters = p3.process_rates
     qʳ₊ = max(0, qʳ)
-    nʳ₊ = bounded_rain_number(nʳ, qʳ₊, parameters)
+    nʳ₊ = bounded_rain_number(nʳ, qʳ₊, parameters, p3.arithmetic)
     active = qʳ₊ >= p3.minimum_mass_fraction
 
     ℂˢᵉˡᶠ₁ = parameters.rain_self_collection_coefficient
@@ -185,12 +185,12 @@ net rain-number tendency changes sign only when ``f_{brkp} = 0``, at
     parameters = p3.process_rates
 
     qʳ₊ = max(0, qʳ)
-    nʳ₊ = bounded_rain_number(nʳ, qʳ₊, parameters)
+    nʳ₊ = bounded_rain_number(nʳ, qʳ₊, parameters, p3.arithmetic)
 
     # Dʳ = 1/λʳ, evaluated after the rain lambda limiter has been applied and the
     # DSD-consistent number recomputed.
-    λʳ = rain_slope_parameter(qʳ₊, nʳ₊, parameters)
-    return rain_breakup_rate_at_diameter(p3, qʳ₊, 1 / λʳ, self_collection)
+    λʳ = rain_slope_parameter(qʳ₊, nʳ₊, parameters, p3.arithmetic)
+    return rain_breakup_rate_at_diameter(p3, qʳ₊, divide(p3.arithmetic, 1, λʳ), self_collection)
 end
 
 # With the cell's rain slope the mean diameter 1/λʳ is already at hand.
@@ -228,19 +228,19 @@ end
 # liquid surface, shared by rain evaporation and rain condensation. `e_s` is
 # recovered by inverting qᵛ⁺ˡ = ε e_s / (P - (1 - ε) e_s), consistent with the
 # ice deposition path.
-@inline function mason_thermodynamic_factor(qᵛ⁺ˡ, T, P, constants, transport, parameters, FT)
+@inline function mason_thermodynamic_factor(qᵛ⁺ˡ, T, P, constants, transport, parameters, FT, arithmetic = IEEEArithmetic())
     Rᵛ = FT(vapor_gas_constant(constants))
     Rᵈ = FT(dry_air_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)  # Latent heat of vaporization [J/kg]
     Kᵃ = transport.Kᵃ                        # Thermal conductivity of air [W/m/K]
     Dᵛ = transport.Dᵛ                        # Diffusivity of water vapor [m²/s]
 
-    ε = Rᵈ / Rᵛ
+    ε = divide(arithmetic, Rᵈ, Rᵛ)
     qᵛ⁺ˡ_safe = max(qᵛ⁺ˡ, FT(parameters.floors.divisor))
-    e_s = P * qᵛ⁺ˡ_safe / (ε + qᵛ⁺ˡ_safe * (1 - ε))
+    e_s = divide(arithmetic, P * qᵛ⁺ˡ_safe, ε + qᵛ⁺ˡ_safe * (1 - ε))
 
-    A = ℒˡ / (Kᵃ * T) * (ℒˡ / (Rᵛ * T) - 1)
-    B = Rᵛ * T / (e_s * Dᵛ)
+    A = divide(arithmetic, ℒˡ, Kᵃ * T) * (divide(arithmetic, ℒˡ, Rᵛ * T) - 1)
+    B = divide(arithmetic, Rᵛ * T, e_s * Dᵛ)
     # Φ is only ever a divisor, so the floor is the generic division guard rather than
     # a physical threshold. It never binds: A ≈ 7×10⁶ and B ≈ 9×10⁶ near freezing at
     # 1 atm, and the degenerate limits raise the sum rather than lower it (Kᵃ → 0 sends
@@ -284,7 +284,7 @@ table read plus the runtime `1/√ν`, `ℂᵛᵉⁿᵗ` and Schmidt contributio
 """
 @inline function rain_evaporation_rate(p3, qʳ, nʳ, qᵛ, qᵛ⁺ˡ, T, ρ, P,
                                        constants,
-                                       transport=air_transport_properties(T, P, constants))
+                                       transport=air_transport_properties(T, P, constants, p3.arithmetic))
     FT = typeof(qʳ)
     parameters = p3.process_rates
 
@@ -292,23 +292,23 @@ table read plus the runtime `1/√ν`, `ℂᵛᵉⁿᵗ` and Schmidt contributio
     nʳ₊ = max(0, nʳ)
 
     # Only evaporate in subsaturated conditions
-    S = qᵛ / max(qᵛ⁺ˡ, FT(parameters.floors.saturation_mass_fraction))
+    S = divide(p3.arithmetic, qᵛ, max(qᵛ⁺ˡ, FT(parameters.floors.saturation_mass_fraction)))
     is_subsaturated = S < 1
 
     # T,P-dependent transport properties (pre-computed or computed on demand)
     Dᵛ = transport.Dᵛ       # Diffusivity of water vapor [m²/s]
     ν  = transport.ν        # Kinematic viscosity [m²/s]
 
-    thermodynamic_factor = mason_thermodynamic_factor(qᵛ⁺ˡ, T, P, constants, transport, parameters, FT)
+    thermodynamic_factor = mason_thermodynamic_factor(qᵛ⁺ˡ, T, P, constants, transport, parameters, FT, p3.arithmetic)
 
     # Internal helpers return negative (S - 1 < 0 when subsaturated).
     # Negate to get positive magnitude.
     evap_rate = -rain_evaporation_rate(p3.rain.evaporation, p3.rain.ventilation, qʳ₊, nʳ₊, S,
-                                       thermodynamic_factor, parameters, ν, Dᵛ, FT)
+                                       thermodynamic_factor, parameters, ν, Dᵛ, FT, p3.arithmetic)
 
     # Cannot evaporate more than available
     τ_evap = parameters.rain_evaporation_timescale
-    max_evap = qʳ₊ / τ_evap
+    max_evap = divide(p3.arithmetic, qʳ₊, τ_evap)
     evap_rate = min(evap_rate, max_evap)
 
     return ifelse(is_subsaturated, evap_rate, zero(FT))
@@ -335,13 +335,13 @@ neither is baked into the table, so both remain configurable at runtime. Returns
 Consumed by [`rain_evaporation_rate`](@ref) and by the coupled
 saturation-adjustment relaxation coefficient, both of which pass `p3.rain.ventilation`.
 """
-@inline function rain_ventilation_integral(table, ventilation, qʳ, nʳ, ν, Dᵛ, parameters)
+@inline function rain_ventilation_integral(table, ventilation, qʳ, nʳ, ν, Dᵛ, parameters, arithmetic = IEEEArithmetic())
     FT = typeof(qʳ)
     coefficient_floor = FT(parameters.floors.transport_coefficient)
 
     # Diagnose λʳ from (qʳ, Nʳ) for exponential DSD (μʳ = 0):
     #   qʳ = Nʳ * <m> = Nʳ * π ρᴸ / λʳ³  ⟹  λʳ = (π ρᴸ / m̄)^(1/3)
-    λʳ = rain_slope_parameter(qʳ, nʳ, parameters)
+    λʳ = rain_slope_parameter(qʳ, nʳ, parameters, arithmetic)
     # Intercept Nʳ₀ = Nʳ * λʳ  (for exponential DSD N'(D) = Nʳ₀ exp(-λ D))
     Nʳ₀ = rain_number_from_slope(qʳ, λʳ, parameters) * λʳ
 
@@ -349,9 +349,9 @@ saturation-adjustment relaxation coefficient, both of which pass `p3.rain.ventil
     ℂᵛᵉⁿᵗ₂ = FT(ventilation.reynolds_coefficient)
 
     # Constant term: ℂᵛᵉⁿᵗ₁ ∫ D exp(-λD) dD = ℂᵛᵉⁿᵗ₁ / λ² for μʳ = 0.
-    constant_integral = ℂᵛᵉⁿᵗ₁ / λʳ^2
-    schmidt_factor = cbrt(ν / max(Dᵛ, coefficient_floor))
-    inverse_sqrt_viscosity = 1 / sqrt(max(ν, coefficient_floor))
+    constant_integral = divide(arithmetic, ℂᵛᵉⁿᵗ₁, λʳ^2)
+    schmidt_factor = cbrt(divide(arithmetic, ν, max(Dᵛ, coefficient_floor)))
+    inverse_sqrt_viscosity = divide(arithmetic, 1, sqrt(max(ν, coefficient_floor)))
     integral = constant_integral + ℂᵛᵉⁿᵗ₂ * schmidt_factor *
                                       inverse_sqrt_viscosity * table(log10(λʳ))
 
@@ -361,7 +361,7 @@ end
 # The same integral from the cell's rain slope (`nʳ` slope-consistent) and the transport
 # tuple, whose per-cell Schmidt factor `Sc^{1/3} / √ν` replaces the local re-derivation.
 @inline function rain_ventilation_integral(table, ventilation, nʳ, transport, rain::P3RainSlope,
-                                           parameters)
+                                           parameters, arithmetic = IEEEArithmetic())
     FT = typeof(nʳ)
     Nʳ₀ = nʳ * rain.λʳ
 
@@ -369,32 +369,33 @@ end
     ℂᵛᵉⁿᵗ₂ = FT(ventilation.reynolds_coefficient)
 
     constant_integral = ℂᵛᵉⁿᵗ₁ * rain.inverse_λʳ^2
-    schmidt_factor = rain_schmidt_factor(transport, parameters)
+    schmidt_factor = rain_schmidt_factor(transport, parameters, arithmetic)
     integral = constant_integral + ℂᵛᵉⁿᵗ₂ * schmidt_factor * table(rain.log_λʳ)
 
     return (; λʳ = rain.λʳ, Nʳ₀, integral)
 end
 
-@inline rain_schmidt_factor(transport::TransportWithSchmidtFactor, parameters) = transport.schmidt_factor
+@inline rain_schmidt_factor(transport::TransportWithSchmidtFactor, parameters, arithmetic = IEEEArithmetic()) =
+    transport.schmidt_factor
 
-@inline function rain_schmidt_factor(transport, parameters)
+@inline function rain_schmidt_factor(transport, parameters, arithmetic = IEEEArithmetic())
     FT = typeof(transport.ν)
     coefficient_floor = FT(parameters.floors.transport_coefficient)
-    return cbrt(transport.ν / max(transport.Dᵛ, coefficient_floor)) /
-           sqrt(max(transport.ν, coefficient_floor))
+    return divide(arithmetic, cbrt(divide(arithmetic, transport.ν, max(transport.Dᵛ, coefficient_floor))),
+                  sqrt(max(transport.ν, coefficient_floor)))
 end
 
 # Tabulated path: use PSD-integrated ventilation integral I_evap(λʳ)
 @inline function rain_evaporation_rate(table::TabulatedFunction1D, ventilation,
                                        qʳ, nʳ, S,
-                                       thermodynamic_factor, parameters, ν, Dᵛ, FT)
-    integrals = rain_ventilation_integral(table, ventilation, qʳ, nʳ, ν, Dᵛ, parameters)
+                                       thermodynamic_factor, parameters, ν, Dᵛ, FT, arithmetic = IEEEArithmetic())
+    integrals = rain_ventilation_integral(table, ventilation, qʳ, nʳ, ν, Dᵛ, parameters, arithmetic)
 
     # Evaporation rate (Mason 1971, PSD-integrated):
     #   dm/dt per drop = 4π × C × f_v × (S-1)/Φ,  C = D/2 (spherical capacitance)
     #   dq^r/dt = N_0 × ∫ 4π × (D/2) × f_v × exp(-λD) dD × (S-1)/Φ
     #           = 2π × N_0 × I_evap × (S-1) / Φ,  I_evap = ∫ D × f_v × exp(-λD) dD
-    return 2 * FT(π) * integrals.Nʳ₀ * integrals.integral * (S - 1) / thermodynamic_factor
+    return divide(arithmetic, 2 * FT(π) * integrals.Nʳ₀ * integrals.integral * (S - 1), thermodynamic_factor)
 end
 
 #####
@@ -429,7 +430,7 @@ proportion to the cloud mass lost.
 
 @inline function cloud_number_loss_from_autoconversion(::KhairoutdinovKogan2000,
                                                        p3, autoconversion, qᶜˡ, Nᶜˡ, ρ)
-    return autoconversion * cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction)
+    return autoconversion * cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction, p3.arithmetic)
 end
 
 """

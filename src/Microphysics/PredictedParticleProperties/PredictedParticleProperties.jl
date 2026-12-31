@@ -144,7 +144,11 @@ using Breeze.Thermodynamics: MoistureMassFractions,
                              vapor_gas_constant,
                              with_moisture
 using Breeze.Utils: @adapt_architecture,
+                    AbstractArithmetic,
+                    ApproximateDivision,
+                    IEEEArithmetic,
                     chebyshev_gauss_nodes_weights,
+                    divide,
                     jacobian_diameter_transform,
                     safe_divide,
                     transform_to_diameter

@@ -2012,7 +2012,8 @@ end
                     rime_density_transition_impact = 6,
                     maximum_rime_impact = 14,
                     maximum_rime_density = 850) : ProcessRate(FT)
-                p3 = (; process_rates = parameters, minimum_mass_fraction = FT(1e-12))
+                p3 = (; process_rates = parameters, minimum_mass_fraction = FT(1e-12),
+                        arithmetic = PPP.IEEEArithmetic())
                 @test isbitstype(typeof(parameters))
                 @test parameters.rime_density_constant_coefficient isa FT
                 # Choose ice speed to prescribe the impact parameter directly.

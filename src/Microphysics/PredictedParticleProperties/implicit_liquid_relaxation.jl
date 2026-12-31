@@ -89,8 +89,8 @@ LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ) =
 
 # A stage that is already evaluated (single-cell tests). The grid kernel passes one that reads
 # the tendencies where the relaxation needs them; see `GridLiquidRelaxationStage`.
-@inline liquid_relaxation_stage(stage::LiquidRelaxationStage, aerosol, ρ) = stage
-@inline liquid_relaxation_stage(::Nothing, aerosol, ρ) = nothing
+@inline liquid_relaxation_stage(stage::LiquidRelaxationStage, aerosol, ρ, arithmetic = IEEEArithmetic()) = stage
+@inline liquid_relaxation_stage(::Nothing, aerosol, ρ, arithmetic = IEEEArithmetic()) = nothing
 
 # What the ice-phase limits (`limit_ice_vapor_rates`) need of the stage to project the vapor it
 # leaves: the vapor the stage starts with above the rate state, the vapor tendency of every other
@@ -136,8 +136,10 @@ On the grid mean (`Γ = nothing`) a cell holds condensate where it is saturated 
 distribution of saturation excess, `⟨s⁺⟩ / ξˡ = max(0, s̄ + Γ) / ξˡ`, which is non-negative too,
 so the relaxation keeps its bounds.
 """
-@inline liquid_equilibrium_condensate(::Nothing, saturation_excess, ξˡ) = max(0, saturation_excess) / ξˡ
-@inline liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ) = max(0, saturation_excess + Γ) / ξˡ
+@inline liquid_equilibrium_condensate(::Nothing, saturation_excess, ξˡ, arithmetic = IEEEArithmetic()) =
+    divide(arithmetic, max(0, saturation_excess), ξˡ)
+@inline liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ, arithmetic = IEEEArithmetic()) =
+    divide(arithmetic, max(0, saturation_excess + Γ), ξˡ)
 
 # Gridless rates (parcels, tests): the explicit caps of `limit_liquid_vapor_rates`.
 @inline implicit_liquid_vapor_rates(::Nothing, liquid_rates, args...) = liquid_rates
@@ -171,13 +173,13 @@ so the relaxation keeps its bounds.
     #
     # The external forcing Aˡ changes the excess over the stage. The rate state already holds its
     # effect since the stage start where it is ahead of it, so only the rest of the interval is added.
-    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, state.P, temperature_tendency, pressure_tendency, constants)
+    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, state.P, temperature_tendency, pressure_tendency, constants, p3.arithmetic)
     vapor_excess = qᵛ - qᵛ⁺ˡ + ξˡ * stage.Δqᵛ + stage.Δtᶠ * Aˡ
     # Tiny cloud in subsaturated air evaporates no slower than over `sink_limiting_timescale`
-    subsaturated = vapor_excess / max(qᵛ⁺ˡ, FT(parameters.floors.divisor)) <
+    subsaturated = divide(p3.arithmetic, vapor_excess, max(qᵛ⁺ˡ, FT(parameters.floors.divisor))) <
                    -parameters.subsaturation_evaporation_threshold
     tiny_cloud = subsaturated & (ℳ.qᶜˡ < parameters.tiny_mass_evaporation_threshold) & (ℳ.qᶜˡ > 0)
-    cloud_relaxation = ifelse(tiny_cloud, max(cloud_relaxation, 1 / τ), cloud_relaxation)
+    cloud_relaxation = ifelse(tiny_cloud, max(cloud_relaxation, divide(p3.arithmetic, 1, τ)), cloud_relaxation)
 
     # With a prognostic vapor excess the rates see a state whose cloud is shifted by
     # `cloud_water_adjustment` to align the vapor excess with the prognostic one (`ℳ` and `state`
@@ -190,9 +192,9 @@ so the relaxation keeps its bounds.
     # thermodynamic rate state drives evaporation. A negative remainder is not a donor: the
     # target is that of no cloud, and the cloud relaxes toward it from the remainder itself,
     # so the deficit is refilled from vapor.
-    rain_excess = vapor_excess / ξˡ
+    rain_excess = divide(p3.arithmetic, vapor_excess, ξˡ)
     saturation_excess = vapor_excess + ξˡ * max(0, c̃)
-    cloud_excess = liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ) - c̃
+    cloud_excess = liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ, p3.arithmetic) - c̃
     # Activation relaxes toward its own target (`implicit_cloud_droplet_activation`) at its own
     # rate ωᵃ, drawing on the same vapor excess as cloud growth and rain: activation, cloud and
     # rain are channels of one backward-Euler relaxation of the vapor, which decays over the
@@ -211,19 +213,19 @@ so the relaxation keeps its bounds.
     activation = implicit_cloud_droplet_activation(p3.aerosol, p3, Δt, c̃, stage.nᶜˡ, ℳ,
                                                    qᵛ⁺ˡ + vapor_excess, qᵛ⁺ˡ, ξˡ, T, ρ)
     ωᵃ = ifelse(activation.mass > 0, activation.relaxation, zero(FT))
-    activation_share = (1 + Δt * ωᵃ) / (1 + Δt * (cloud_relaxation + rain_relaxation + ωᵃ))
+    activation_share = divide(p3.arithmetic, 1 + Δt * ωᵃ, 1 + Δt * (cloud_relaxation + rain_relaxation + ωᵃ))
     cloud_relaxation = seeded_cloud_relaxation(p3, cloud_relaxation, activation, activation_share,
                                                c̃, stage.nᶜˡ, Δt, ρ, state.Dᵛ)
     shared_decay = 1 + Δt * (cloud_relaxation + rain_relaxation + ωᵃ)
-    cloud_rate = cloud_relaxation * cloud_excess / shared_decay
-    rain_rate = rain_relaxation * rain_excess / shared_decay
-    activation_share = (1 + Δt * ωᵃ) / shared_decay
+    cloud_rate = divide(p3.arithmetic, cloud_relaxation * cloud_excess, shared_decay)
+    rain_rate = divide(p3.arithmetic, rain_relaxation * rain_excess, shared_decay)
+    activation_share = divide(p3.arithmetic, 1 + Δt * ωᵃ, shared_decay)
     activation = (; mass = activation.mass * activation_share, number = activation.number * activation_share)
 
     # Tiny rain in subsaturated air: the backstop of the explicit rates (no target)
     tiny_rain = subsaturated & (ℳ.qʳ < parameters.tiny_mass_evaporation_threshold)
     rain_cond = ifelse(tiny_rain, zero(FT), max(0, rain_rate))
-    rain_evap = ifelse(tiny_rain, max(0, ℳ.qʳ) / τ, max(0, -rain_rate))
+    rain_evap = ifelse(tiny_rain, divide(p3.arithmetic, max(0, ℳ.qʳ), τ), max(0, -rain_rate))
 
     # Diffusional growth and the seed mass of activation draw on one vapor: the vapor the stage
     # starts with plus what every other tendency adds or removes over the stage, `Δt Gᵛ`. Where
@@ -235,7 +237,7 @@ so the relaxation keeps its bounds.
     # which keeps the size of the activated droplets.
     available_vapor = max(0, qᵛ + stage.Δqᵛ + Δt * stage.Gᵛ)
     growth = max(0, cloud_rate) + rain_cond
-    shared_fraction = sink_limiting_factor(growth + activation.mass, available_vapor, Δt)
+    shared_fraction = sink_limiting_factor(growth + activation.mass, available_vapor, Δt, p3.arithmetic)
     cloud_rate = ifelse(cloud_rate > 0, shared_fraction * cloud_rate, cloud_rate)
     rain_cond = shared_fraction * rain_cond
 
@@ -263,7 +265,7 @@ end
     return ifelse(seeded, max(cloud_relaxation, seeded_relaxation), cloud_relaxation)
 end
 
-@inline seeded_cloud_number(::Nothing, p3, n, ρ) = p3.cloud.number_concentration / ρ
+@inline seeded_cloud_number(::Nothing, p3, n, ρ) = divide(p3.arithmetic, p3.cloud.number_concentration, ρ)
 @inline seeded_cloud_number(aerosol, p3, n, ρ) = n
 
 #####
@@ -277,13 +279,13 @@ end
     FT = typeof(ρ)
     parameters = p3.process_rates
     τ = parameters.sink_limiting_timescale
-    seed_target = p3.cloud.number_concentration / ρ * activated_droplet_mass(parameters, FT)
+    seed_target = divide(p3.arithmetic, p3.cloud.number_concentration, ρ) * activated_droplet_mass(parameters, FT)
     c̃ = max(0, c̃)
-    target = min(seed_target, c̃ + max(0, (qᵛ - qᵛ⁺ˡ) / ξˡ))
-    mass = max(0, AM.implicit_relaxation_rate(c̃, target, 1 / τ, Δt))
-    S = (qᵛ - qᵛ⁺ˡ) / max(qᵛ⁺ˡ, parameters.floors.saturation_mass_fraction)
+    target = min(seed_target, c̃ + max(0, divide(p3.arithmetic, qᵛ - qᵛ⁺ˡ, ξˡ)))
+    mass = max(0, AM.implicit_relaxation_rate(c̃, target, divide(p3.arithmetic, 1, τ), Δt))
+    S = divide(p3.arithmetic, qᵛ - qᵛ⁺ˡ, max(qᵛ⁺ˡ, parameters.floors.saturation_mass_fraction))
     supersaturated = S > parameters.activation_supersaturation_threshold
-    return (; mass = ifelse(supersaturated, mass, zero(FT)), number = zero(FT), relaxation = 1 / τ)
+    return (; mass = ifelse(supersaturated, mass, zero(FT)), number = zero(FT), relaxation = divide(p3.arithmetic, 1, τ))
 end
 
 @inline activation_pool(aerosol::AerosolActivation{<:Any, false}, nᵃ) = sum_aerosol_number(aerosol)
@@ -295,14 +297,14 @@ end
 @inline function implicit_cloud_droplet_activation(aerosol::AerosolActivation, p3, Δt, c̃, ñ, ℳ,
                                                    qᵛ, qᵛ⁺ˡ, ξˡ, T, ρ)
     FT = typeof(ρ)
-    S = (qᵛ - qᵛ⁺ˡ) / max(qᵛ⁺ˡ, aerosol.minimum_saturation_mass_fraction)
+    S = divide(p3.arithmetic, qᵛ - qᵛ⁺ˡ, max(qᵛ⁺ˡ, aerosol.minimum_saturation_mass_fraction))
     seed_mass = 4 * FT(π) / 3 * aerosol.liquid_water_density * aerosol.activated_droplet_radius^3
-    relaxation = 1 / aerosol.activation_timescale
+    relaxation = divide(p3.arithmetic, 1, aerosol.activation_timescale)
     # A branch rather than `ifelse`: see `aerosol_activation_rate`.
     S > aerosol.activation_supersaturation_threshold ||
         return (; mass = zero(FT) * seed_mass, number = zero(FT), relaxation)
     ñ = max(0, ñ)
-    target = min(local_activated_number(aerosol, ℳ.nᵃ, T, S), ñ + max(0, activation_pool(aerosol, ℳ.nᵃ)))
+    target = min(local_activated_number(aerosol, ℳ.nᵃ, T, S, p3.arithmetic), ñ + max(0, activation_pool(aerosol, ℳ.nᵃ)))
     number = convert(FT, max(0, AM.implicit_relaxation_rate(ñ, target, relaxation, Δt)))
     return (; mass = number * seed_mass, number, relaxation)
 end
