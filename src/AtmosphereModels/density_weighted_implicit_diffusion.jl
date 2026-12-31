@@ -311,6 +311,28 @@ end
             implicit_sedimentation_mass_flux(i, j, k, grid, advection, wᵗ, ρq, ρ))
 end
 
+# The implicit remainder moves content through face k only where the condensate falls, where
+# one of the two cells the upwind flux draws on holds mass, and where the adaptive split leaves
+# an implicit part of either velocity (see `moves_content`).
+@inline moves_content(::typeof(implicit_condensate_face_mass_fluxes), i, j, k, grid, condensate, wᵗ, ρ) =
+    implicit_remainder_moves_content(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity, condensate.density)
+
+@inline implicit_remainder_moves_content(i, j, k, grid, advection, wᵗ, wˢ, ρq) = false
+
+@inline function implicit_remainder_moves_content(i, j, k, grid, advection::AIVA, wᵗ, wˢ, ρq)
+    @inbounds falls = wˢ[i, j, k] != 0
+    falls || return false
+    k⁻ = max(k - 1, 1)
+    k⁺ = min(k, grid.Nz)
+    @inbounds holds_mass = (ρq[i, j, k⁻] != 0) | (ρq[i, j, k⁺] != 0)
+    holds_mass || return false
+    scheme = vertical_scheme(advection)
+    td = time_discretization(scheme)
+    Wⁱ  = implicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, scheme, td, SumOfArrays{2}(wᵗ, wˢ))
+    wᵗⁱ = implicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, scheme, td, wᵗ)
+    return (Wⁱ != 0) | (wᵗⁱ != 0)
+end
+
 # The solve's flux through face k per unit face density, `Az [max(wⁱ, 0) qₖ₋₁ + min(wⁱ, 0) qₖ]`
 # with q = ρq / ρ: the row of cell k couples the cell below only when there is one (k > 1) and
 # the row of cell k − 1 couples the cell above only when there is one (k ≤ Nz), while outflow
