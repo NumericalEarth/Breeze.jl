@@ -534,12 +534,18 @@ end
 # (`AtmosphereModels.implicit_sedimentation_mass_fluxes`).
 
 @inline function AtmosphereModels.sedimentation_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q)
-    w = SumOfArrays{2}(wᵗ, wˢ)
-    F⁻ = (_advective_tracer_flux_z(i, j, k,   grid, advection, w,  q),
-          _advective_tracer_flux_z(i, j, k,   grid, advection, wᵗ, q))
-    F⁺ = (_advective_tracer_flux_z(i, j, k+1, grid, advection, w,  q),
-          _advective_tracer_flux_z(i, j, k+1, grid, advection, wᵗ, q))
+    F⁻ = AtmosphereModels.sedimentation_face_mass_fluxes(i, j, k,   grid, advection, wᵗ, wˢ, q)
+    F⁺ = AtmosphereModels.sedimentation_face_mass_fluxes(i, j, k+1, grid, advection, wᵗ, wˢ, q)
     return F⁻, F⁺
+end
+
+# The pair `(F(wᵗ + wˢ), F(wᵗ))` through face k alone. The flux through a face is the same for
+# the two cells that share it, so a loop over a column forms each once
+# (`AtmosphereModels.add_sedimentation_content_column!`).
+@inline function AtmosphereModels.sedimentation_face_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q)
+    w = SumOfArrays{2}(wᵗ, wˢ)
+    return (_advective_tracer_flux_z(i, j, k, grid, advection, w,  q),
+            _advective_tracer_flux_z(i, j, k, grid, advection, wᵗ, q))
 end
 
 # Bounds-preserving WENO rescales its face reconstructions by the cached limiter of the cell
@@ -555,6 +561,36 @@ end
     F⁺ = (bounded_sedimentation_mass_flux(i, j, k+1, grid, advection, w,  q, c₊ᴸ, c₊ᴿ),
           bounded_sedimentation_mass_flux(i, j, k+1, grid, advection, wᵗ, q, c₊ᴸ, c₊ᴿ))
     return F⁻, F⁺
+end
+
+# Face k alone: its left state is limited by cell k − 1 and its right state by cell k, whichever
+# of the two cells asks, so the pair equals the one `sedimentation_mass_fluxes` returns for the
+# upper face of cell k − 1 and for the lower face of cell k. The humidity `q` and the limiter `θ`
+# may be `AtmosphereModels.ColumnWindow`s around the face.
+#
+# An upwind flux multiplies the reconstruction on its downwind side by zero, so a side that
+# neither velocity draws on is not reconstructed: where the condensate falls and the air sinks,
+# which is most of a precipitating column, one WENO reconstruction serves both fluxes.
+@inline function AtmosphereModels.sedimentation_face_mass_fluxes(i, j, k, grid, advection::BoundsPreservingWENO, wᵗ, wˢ, q,
+                                                                 θ = advection.bounds.reconstruction_limiter)
+    @inbounds Wₑ  = explicit_vertical_velocity(advection, grid, SumOfArrays{2}(wᵗ, wˢ))[i, j, k]
+    @inbounds wᵗₑ = explicit_vertical_velocity(advection, grid, wᵗ)[i, j, k]
+
+    cᴸ = zero(grid)
+    cᴿ = zero(grid)
+
+    if (Wₑ > 0) | (wᵗₑ > 0)
+        cᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, LeftBias, q)
+        cᴸ = rescaled_reconstruction(cᴸ, i, j, k-1, grid, θ, q)
+    end
+
+    if (Wₑ < 0) | (wᵗₑ < 0)
+        cᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, RightBias, q)
+        cᴿ = rescaled_reconstruction(cᴿ, i, j, k, grid, θ, q)
+    end
+
+    Az = Azᶜᶜᶠ(i, j, k, grid)
+    return Az * upwind_biased_product(Wₑ, cᴸ, cᴿ), Az * upwind_biased_product(wᵗₑ, cᴸ, cᴿ)
 end
 
 # Face flux from the limited reconstructions `cᴸ`, `cᴿ`, with the explicit CFL scaling that
