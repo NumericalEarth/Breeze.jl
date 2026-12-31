@@ -938,7 +938,8 @@ end
                                         stage_ice_relaxation(relaxation_stage,
                                                              ifelse(whole_particle_clipping, zero(FT),
                                                                     phase1.ice_relaxation)),
-                                        p3.process_rates, p3.arithmetic)
+                                        p3.process_rates, p3.arithmetic,
+                                        stage_start(relaxation_stage))
     condensation = vapor_rates.condensation
     ccn_activation_mass = vapor_rates.ccn_activation_mass
     ccn_activation_number = vapor_rates.ccn_activation_number

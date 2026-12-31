@@ -406,6 +406,38 @@ select_fields(select, fields) = select(fields)
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
+The [`StageStart`](@ref) of `model` for its thermodynamic density and the prognostic density of
+its dynamics, from which [`stage_start_thermodynamic_state`](@ref) diagnoses the thermodynamic
+state that the coming stage starts from.
+"""
+function thermodynamic_stage_start(model)
+    names = (thermodynamic_density_name(model.formulation), keys(dynamics_prognostic_fields(model.dynamics))...)
+    select = fields -> NamedTuple{names}(map(name -> getproperty(fields, name), names))
+    timestepper = model.timestepper
+    grid = model.grid
+    Δt = kernel_time_step(grid.architecture, grid, stage_time_step(timestepper, model.clock))
+    elapsed = kernel_time_step(grid.architecture, grid, stage_elapsed_time(timestepper, model.clock))
+    return StageStart(select_fields(select, initial_state_fields(timestepper, model)),
+                      select(prognostic_fields(model)),
+                      stage_start_rule(timestepper, model.clock),
+                      Δt, nothing, elapsed)
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The thermodynamic state at `(i, j, k)` that the coming stage starts from, given
+`thermodynamic_stage` (see [`thermodynamic_stage_start`](@ref)) and the vapor, liquid and ice
+densities `ρqᵛ`, `ρqˡ` and `ρqⁱ` of that start, or `nothing` where `formulation` and `dynamics`
+do not provide it. Only time steppers whose stages start from a state other than the current one
+(`AcousticRungeKutta3`, `MultirateInfinitesimalStep`) need it, and those run `CompressibleDynamics`.
+"""
+@inline stage_start_thermodynamic_state(i, j, k, grid, formulation, dynamics, thermodynamic_stage, ρqᵛ, ρqˡ, ρqⁱ) =
+    nothing
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
 The value at `(i, j, k)` of the field `name` at the state the coming stage starts from.
 """
 @inline function stage_start_value(i, j, k, s::StageStart, ::Val{name}) where name

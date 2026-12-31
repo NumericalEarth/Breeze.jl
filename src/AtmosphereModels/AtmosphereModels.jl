@@ -71,6 +71,8 @@ export
     initial_state_fields,
     stage_time_step,
     stage_elapsed_time,
+    thermodynamic_stage_start,
+    stage_start_thermodynamic_state,
     separate_stage_tendencies,
     accumulated_tendency,
     stage_interval_is_known,

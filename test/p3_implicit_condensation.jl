@@ -6,7 +6,9 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: StageStart, implicit_relaxation, implicit_relaxation_rate,
+using Breeze.AtmosphereModels: StageStart, implicit_relaxation, implicit_relaxation_rate, stage_start_value,
+                               thermodynamic_stage_start, stage_start_thermodynamic_state,
+                               compute_microphysical_tendencies!,
                                shared_excess_relaxation_rates, stage_elapsed_time, stage_time_step
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties, P3MicrophysicalState,
                                                        LiquidRelaxationStage, GridLiquidRelaxationStage,
@@ -14,8 +16,9 @@ using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperti
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, with_moisture, saturation_specific_humidity,
                              PlanarLiquidSurface, PlanarIceSurface, density, temperature, air_pressure
-using Oceananigans: CPU, RectilinearGrid, Flat, Bounded, TendencyCallsite
+using Oceananigans: CPU, RectilinearGrid, Flat, Bounded, TendencyCallsite, prognostic_fields
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
+using Oceananigans.TimeSteppers: update_state!
 using Enzyme: Enzyme, autodiff, Forward, Duplicated, Const
 using Test
 
@@ -533,4 +536,63 @@ end
         @test Δt * implicit < gap
     end
     @test rates(LiquidRelaxationStage(FT(60), zero(FT), zero(FT), false)).nucleation_number == explicit
+end
+
+# A closed cell under `AcousticRungeKutta3` whose stage 2 starts from `U⁰` with the vapor excess
+# `start_excess` over liquid saturation, while transport has since removed `transported` of vapor
+# and cooled the cell by `cooled` in θ: the current state has less vapor and less ρθ at the same dry
+# density. Returns the model at stage 2 and the temperature of `U⁰`.
+function transported_vapor_cell(start_excess, transported; cooled = 0.0)
+    grid = RectilinearGrid(CPU(), Float64; size=1, z=(0, 500), topology=(Flat, Flat, Bounded))
+    microphysics = P3Microphysics(Float64; precipitation_boundary_condition=ImpenetrableBoundaryCondition())
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization())
+    model = AtmosphereModel(grid; dynamics, microphysics, timestepper=:AcousticRungeKutta3)
+    constants = model.thermodynamic_constants
+    T = 285.0
+    qᵛ = saturation_specific_humidity(T, 1.0, constants, PlanarLiquidSurface()) + start_excess
+    set!(model; T, ρ=1.0, qᵛ, qᶜˡ=3e-4)
+    start_temperature = model.temperature[1, 1, 1]
+    foreach((u⁰, u) -> parent(u⁰) .= parent(u), model.timestepper.U⁰, prognostic_fields(model))
+    model.moisture_density[1, 1, 1] -= transported * model.dynamics.total_density[1, 1, 1]
+    prognostic_fields(model).ρθ[1, 1, 1] -= cooled * model.dynamics.dry_density[1, 1, 1]
+    update_state!(model)
+    clock = model.clock
+    clock.last_Δt = 6.0
+    clock.last_stage_Δt = Inf
+    clock.stage = 2
+    return model, start_temperature
+end
+
+function transported_vapor_condensation(start_excess, transported; cooled = 0.0)
+    model, _ = transported_vapor_cell(start_excess, transported; cooled)
+    G = model.timestepper.Gⁿ
+    foreach(g -> fill!(parent(g), 0), G)
+    compute_microphysical_tendencies!(model.microphysics, model)
+    return G.ρqᶜˡ[1, 1, 1]
+end
+
+@testset "The thermodynamic state of the stage start is diagnosed from that start" begin
+    model, start_temperature = transported_vapor_cell(-5e-5, 1e-4; cooled = 0.1)
+    stage = StageStart(model, fields -> PPP.p3_tendency_fields(fields, model.microphysics))
+    value(name) = stage_start_value(1, 1, 1, stage, Val(name))
+    𝒰⁰ = stage_start_thermodynamic_state(1, 1, 1, model.grid, model.formulation, model.dynamics,
+                                         thermodynamic_stage_start(model), value(:ρqᵛ),
+                                         value(:ρqᶜˡ) + value(:ρqʳ) + value(:ρqʷⁱ), value(:ρqⁱ))
+    @test temperature(𝒰⁰, model.thermodynamic_constants) ≈ start_temperature rtol=1e-10
+    @test model.temperature[1, 1, 1] != start_temperature
+end
+
+@testset "Vapor and heat that transport moved since the stage start do not change its condensation" begin
+    # Stage 2 starts 0.05 g/kg below or above saturation. Since then, transport has removed 0.1 g/kg of
+    # vapor, which carries no latent heat, or cooled the cell by 0.1 K in θ, or both. The condensation
+    # follows the excess of the stage start alone: weighting the transported vapor by the latent-heating
+    # factor ξˡ, or reading the temperature of the current state, would turn the subsaturated start into a
+    # supersaturated one and condense.
+    for start_excess in (-5e-5, 5e-5)
+        untransported = transported_vapor_condensation(start_excess, 0.0)
+        @test sign(untransported) == sign(start_excess)
+        for (transported, cooled) in ((1e-4, 0.0), (-1e-4, 0.0), (0.0, 0.1), (1e-4, 0.1))
+            @test transported_vapor_condensation(start_excess, transported; cooled) ≈ untransported rtol=0.02
+        end
+    end
 end

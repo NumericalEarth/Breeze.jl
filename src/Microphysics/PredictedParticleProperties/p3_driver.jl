@@ -131,8 +131,8 @@ end
             states.temperature_tendency, states.pressure_tendency)
 end
 
-@kernel function _p3_add_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field, velocities,
-                                            condensation_fields, temperature_field)
+@kernel function _p3_add_tendencies_kernel!(G, stage, thermodynamic_stage, μ, formulation, dynamics, grid, constants, p3,
+                                            ρ_field, velocities, condensation_fields, temperature_field)
     i, j, k = @index(Global, NTuple)
 
     states = p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
@@ -140,11 +140,14 @@ end
 
     # Temperature and saturation humidities are evaluated once, for the gate and the rates.
     saturation = p3_saturation_state(p3, states.𝒰, constants, @inbounds temperature_field[i, j, k])
+    start = p3_stage_start_state(i, j, k, grid, p3, formulation, dynamics, thermodynamic_stage, stage, constants,
+                                 states, saturation)
+    liquid_stage = GridLiquidRelaxationStage(i, j, k, G, stage, start)
 
     # A deliberate branch rather than `ifelse`: cells P3 has no work in are skipped outright,
     # which is where most of the domain sits (see `p3_processes_active`). Clear air is
     # spatially coherent, so warps take the branch together.
-    if p3_processes_active(i, j, k, G, stage, p3, states, saturation, constants)
+    if p3_processes_active(i, j, k, G, stage, p3, states, saturation, constants, liquid_stage)
         inputs = p3_grid_process_inputs(p3, states)
 
         # Statistics of the `condensation` option; `nothing` for `GridMeanCondensation`
@@ -152,8 +155,7 @@ end
 
         rates = compute_p3_process_rates(p3, inputs.ρ, inputs.ℳ, inputs.𝒰, constants, inputs.properties,
                                          inputs.surface_temperature, inputs.temperature_tendency,
-                                         inputs.pressure_tendency, statistics,
-                                         GridLiquidRelaxationStage(i, j, k, G, stage), saturation)
+                                         inputs.pressure_tendency, statistics, liquid_stage, saturation)
 
         # Scale every transfer to what the coming stage leaves of the species it draws on.
         φ = p3_sink_fractions(i, j, k, G, stage, p3, inputs.ρ, inputs.ℳ, inputs.properties, rates)
@@ -229,12 +231,42 @@ end
 # what the kernel already has, and the tendencies `G` are read where the relaxation needs them
 # (`liquid_relaxation_stage`), so nothing more is carried through the process rates. `G` is read
 # before the P3 tendencies are added.
-struct GridLiquidRelaxationStage{I, G, S}
+struct GridLiquidRelaxationStage{I, G, S, T}
     i :: I
     j :: I
     k :: I
     tendencies :: G
     stage :: S
+    start :: T
+end
+
+# Without the thermodynamic state of the stage start (see `LiquidRelaxationStage`)
+GridLiquidRelaxationStage(i, j, k, G, stage) = GridLiquidRelaxationStage(i, j, k, G, stage, nothing)
+
+# What the thermodynamic state of the stage start gives the relaxation: the difference between
+# its vapor excess over liquid saturation and that of the rate state, which `states` and
+# `saturation` hold, and its temperature. `nothing` where the formulation and the dynamics do not
+# provide that state, or where every stage starts from the current state, whose vapor offset is zero.
+@inline p3_stage_start_state(i, j, k, grid, p3, formulation, dynamics, ::AM.StageStart{Nothing}, stage, constants,
+                             states, saturation) = nothing
+
+@inline function p3_stage_start_state(i, j, k, grid, p3, formulation, dynamics, thermodynamic_stage, stage, constants,
+                                      states, saturation)
+    ρqᵛ = AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ))
+    ρqˡ = AM.stage_start_value(i, j, k, stage, Val(:ρqᶜˡ)) + AM.stage_start_value(i, j, k, stage, Val(:ρqʳ)) +
+          AM.stage_start_value(i, j, k, stage, Val(:ρqʷⁱ))
+    ρqⁱ = AM.stage_start_value(i, j, k, stage, Val(:ρqⁱ))
+    𝒰⁰ = AM.stage_start_thermodynamic_state(i, j, k, grid, formulation, dynamics, thermodynamic_stage, ρqᵛ, ρqˡ, ρqⁱ)
+    return p3_stage_start_state(𝒰⁰, p3, constants, states, saturation)
+end
+
+@inline p3_stage_start_state(::Nothing, p3, constants, states, saturation) = nothing
+
+@inline function p3_stage_start_state(𝒰⁰, p3, constants, states, saturation)
+    start = p3_saturation_state(p3, 𝒰⁰, constants)
+    start_excess = 𝒰⁰.moisture_mass_fractions.vapor - start.qᵛ⁺ˡ
+    rate_excess = states.𝒰.moisture_mass_fractions.vapor - saturation.qᵛ⁺ˡ
+    return (; vapor_excess_offset = start_excess - rate_excess, start.T)
 end
 
 # What the stage start and every other tendency leave of the cloud, the rain and the liquid
@@ -258,7 +290,8 @@ end
                                  ifelse(active, Δqᵛ, zero(Δqᵛ)),
                                  ifelse(active, qʳ, unbounded), ifelse(active, qʷⁱ, unbounded),
                                  ifelse(active, Gᵛ, zero(Gᵛ)),
-                                 ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt)))
+                                 ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt)),
+                                 stage_start_when_active(grid_stage.start, active))
 end
 
 # The two entries of `liquid_relaxation_stage` that the activity gate reads: the vapor the stage
@@ -272,6 +305,11 @@ end
     Δqᵛ = @withmath arithmetic (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
     return ifelse(active, Δqᵛ, zero(Δqᵛ)), ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt))
 end
+
+# Before the first time step the stage starts from the rate state.
+@inline stage_start_when_active(::Nothing, active) = nothing
+@inline stage_start_when_active(start, active) =
+    (; vapor_excess_offset = ifelse(active, start.vapor_excess_offset, zero(start.vapor_excess_offset)), start.T)
 
 @inline liquid_interval(s::GridLiquidRelaxationStage, fallback) =
     ifelse(AM.stage_interval_is_known(s.stage), s.stage.Δt, fallback)
@@ -853,22 +891,25 @@ const nucleation_relative_humidity_threshold = 0.95
 end
 
 # Grid form: the current state, and what the coming stage starts with and leaves.
-@inline function p3_processes_active(i, j, k, G, stage, p3::P3, states, saturation::P3SaturationState, constants)
+@inline function p3_processes_active(i, j, k, G, stage, p3::P3, states, saturation::P3SaturationState, constants,
+                                     grid_stage = GridLiquidRelaxationStage(i, j, k, G, stage))
     always_evaluate_processes(p3) && return true
 
     (; ρ, ℳ, 𝒰) = states
-    offset = stage_vapor_excess_offset(i, j, k, G, stage, p3, states, saturation, constants)
+    offset = stage_vapor_excess_offset(grid_stage, p3, states, saturation, constants)
 
     return rate_state_processes_active(p3, ℳ, 𝒰, saturation, offset) |
            stage_hydrometeors_present(i, j, k, G, stage, p3, ρ)
 end
 
 # What the implicit liquid relaxation adds to the vapor excess `qᵛ - qᵛ⁺ˡ` of the rate state
-# (`implicit_liquid_vapor_rates`): `ξˡ Δqᵛ + Δtᶠ Aˡ`, zero before the first time step.
-@inline function stage_vapor_excess_offset(i, j, k, G, stage, p3, states, saturation, constants)
+# (`implicit_liquid_vapor_rates`): the difference to the excess of the stage start
+# (`stage_start_vapor_excess`) and `Δtᶠ Aˡ`, zero before the first time step.
+@inline function stage_vapor_excess_offset(grid_stage::GridLiquidRelaxationStage, p3, states, saturation, constants)
     (; ρ, 𝒰) = states
     FT = typeof(ρ)
-    Δqᵛ, Δtᶠ = liquid_relaxation_stage_offset(GridLiquidRelaxationStage(i, j, k, G, stage), ρ, p3.arithmetic)
+    Δqᵛ, Δtᶠ = liquid_relaxation_stage_offset(grid_stage, ρ, p3.arithmetic)
+    start = stage_start_when_active(grid_stage.start, AM.stage_interval_is_known(grid_stage.stage))
     T = saturation.T
     qᵛ⁺ˡ = saturation.qᵛ⁺ˡ
     Rᵛ = FT(vapor_gas_constant(constants))
@@ -877,7 +918,8 @@ end
     P = air_pressure(𝒰, constants, T)
     Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, states.temperature_tendency,
                                        states.pressure_tendency, constants, p3.arithmetic)
-    return ξˡ * Δqᵛ + Δtᶠ * Aˡ
+    qᵛ = 𝒰.moisture_mass_fractions.vapor
+    return stage_start_vapor_excess(start, qᵛ, qᵛ⁺ˡ, ξˡ, Δqᵛ) - (qᵛ - qᵛ⁺ˡ) + Δtᶠ * Aˡ
 end
 
 # Whether the state the coming stage starts from and the tendencies accumulated so far leave
@@ -976,9 +1018,10 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
     ρ_field = AM.total_density(model.dynamics)
 
     stage = AM.StageStart(model, fields -> p3_tendency_fields(fields, p3))
+    thermodynamic_stage = AM.thermodynamic_stage_start(model)
 
     launch!(p3_kernel_architecture(p3.arithmetic, arch), grid, :xyz, _p3_add_tendencies_kernel!,
-            p3_tendency_fields(model.timestepper.Gⁿ, p3), stage,
+            p3_tendency_fields(model.timestepper.Gⁿ, p3), stage, thermodynamic_stage,
             μ, model.formulation, model.dynamics, grid,
             model.thermodynamic_constants, p3, ρ_field,
             model.velocities,

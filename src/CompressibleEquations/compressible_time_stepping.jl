@@ -521,3 +521,17 @@ end
     pˢᵗ = standard_pressure(dynamics)
     return LiquidIceDensityState(θ, q, pˢᵗ, ρ, formulation.temperature_solver, formulation.exner_exponent)
 end
+
+# As `diagnose_thermodynamic_state`, at the stage start: θ from the dry density of that start, and
+# the total density of that start, the dry density plus the moisture densities.
+@inline function AtmosphereModels.stage_start_thermodynamic_state(i, j, k, grid,
+                                                                  formulation::LiquidIcePotentialTemperatureFormulation,
+                                                                  dynamics::CompressibleDynamics, thermodynamic_stage,
+                                                                  ρqᵛ, ρqˡ, ρqⁱ)
+    ρᵈ = AtmosphereModels.stage_start_value(i, j, k, thermodynamic_stage, Val(:ρᵈ))
+    ρθ = AtmosphereModels.stage_start_value(i, j, k, thermodynamic_stage, Val(:ρθ))
+    ρ = ρᵈ + ρqᵛ + ρqˡ + ρqⁱ
+    q = MoistureMassFractions(ρqᵛ / ρ, ρqˡ / ρ, ρqⁱ / ρ)
+    return LiquidIceDensityState(ρθ / ρᵈ, q, standard_pressure(dynamics), ρ,
+                                 formulation.temperature_solver, formulation.exner_exponent)
+end

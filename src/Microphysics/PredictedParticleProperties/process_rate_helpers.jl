@@ -239,7 +239,8 @@ end
                                        coating_available = convert(typeof(qᵛ), Inf),
                                        vapor_tendency = zero(qᵛ),
                                        ice_relaxation = zero(qᵛ),
-                                       parameters = nothing, arithmetic = IEEEArithmetic())
+                                       parameters = nothing, arithmetic = IEEEArithmetic(),
+                                       start = nothing)
     (; condensation, ccn_activation_mass, ccn_activation_number, rain_condensation, rain_evaporation,
        coating_condensation, coating_evaporation) = liquid
     FT = typeof(qᵛ)
@@ -249,7 +250,8 @@ end
     liquid_change = (condensation + ccn_activation_mass + rain_condensation + coating_condensation) * liquid_Δt - evaporated - vapor_offset
     qᵛ_after = qᵛ - liquid_change
     deposition = implicit_ice_deposition(parameters, deposition, ice_relaxation, qᵛ_after, liquid_change,
-                                         T, P, qᵗ, constants, freezing_temperature, liquid_Δt, arithmetic)
+                                         T, P, qᵗ, constants, freezing_temperature, liquid_Δt, arithmetic,
+                                         start, vapor_offset)
 
     # Deposition and nucleation, over the stage where it is longer than `sink_timescale`
     available_vapor = max(0, qᵛ_after + liquid_Δt * vapor_tendency)
@@ -267,18 +269,19 @@ end
 
 # The explicit deposition rate, where no relaxation coefficient is given
 @inline implicit_ice_deposition(::Nothing, deposition, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants, freezing_temperature, Δt,
-                                arithmetic = IEEEArithmetic()) = deposition
+                                arithmetic = IEEEArithmetic(), start = nothing, vapor_offset = zero(qᵛ)) = deposition
 
 # Deposition onto dry ice relaxed implicitly over the stage `Δt` (see `limit_ice_vapor_rates`), at the
-# state the liquid exchange leaves: its vapor `qᵛ` and the temperature its latent heat sets. A zero
-# coefficient (no dry ice, or no stage) keeps the explicit rate `deposition`.
+# state the liquid exchange leaves: its vapor `qᵛ` and the temperature its latent heat sets
+# (`stage_end_temperature`). A zero coefficient (no dry ice, or no stage) keeps the explicit rate `deposition`.
 @inline function implicit_ice_deposition(parameters, deposition, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants,
-                                         freezing_temperature, Δt, arithmetic = IEEEArithmetic())
+                                         freezing_temperature, Δt, arithmetic = IEEEArithmetic(),
+                                         start = nothing, vapor_offset = zero(qᵛ))
     FT = typeof(qᵛ)
     Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
-    T_after = @withmath arithmetic T +  liquid_change * ℒˡ / cᵖᵈ
+    T_after = stage_end_temperature(start, T, liquid_change, vapor_offset, @withmath(arithmetic, ℒˡ / cᵖᵈ))
     qᵛ⁺ⁱ = p3_adjustment_ice_saturation_specific_humidity(T_after, P, qᵗ, constants, freezing_temperature, arithmetic)
     ℒⁱ = sublimation_latent_heat(constants, T_after)
     ξⁱ = ice_psychrometric_correction(constants, ℒⁱ, qᵛ⁺ⁱ, Rᵛ, T_after)
