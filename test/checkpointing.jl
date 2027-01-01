@@ -187,7 +187,7 @@ end
         end
 
         @testset "prognostic TKE closure" begin
-            test_bitwise_restart(() -> compressible_model(FT; closure=TKEBasedTurbulenceClosure(; subgrid_distribution=nothing)))
+            test_bitwise_restart(() -> compressible_model(FT; closure=TKEBasedTurbulenceClosure(; subgrid_distribution=nothing)); Δt=explicit_Δt)
         end
 
         # Stochastic rounding keeps no state: its random numbers are a hash of the seed and the
