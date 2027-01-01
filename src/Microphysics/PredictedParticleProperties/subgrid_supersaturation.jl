@@ -86,12 +86,12 @@ Adapt.adapt_structure(to, condensation::SubgridCondensation) =
 # overflowing Q (σ → 0, or a huge evaporation shift) never forms ∞ ⋅ 0.
 @inline function gaussian_excess_correlation(μ, σ, arithmetic = IEEEArithmetic())
     FT = typeof(μ)
-    σ₊ = max(σ, divide(arithmetic, floatmin(FT), eps(FT)))
-    Q = divide(arithmetic, μ, σ₊)
+    σ₊ = @withmath arithmetic max(σ, floatmin(FT) / eps(FT))
+    Q = @withmath arithmetic μ / σ₊
     Qᵐᵃˣ = convert(FT, 40)
     Qᶜ = clamp(Q, -Qᵐᵃˣ, Qᵐᵃˣ)
-    φ = divide(arithmetic, exp(-Qᶜ^2 / 2), sqrt(2 * FT(π)))
-    Φ⁻ = erfc(divide(arithmetic, Qᶜ, sqrt(FT(2)))) / 2
+    φ = @withmath arithmetic exp(-Qᶜ^2 / 2) / sqrt(2 * FT(π))
+    Φ⁻ = @withmath arithmetic erfc(Qᶜ / sqrt(FT(2))) / 2
     tail = ifelse(Q > Qᵐᵃˣ, zero(FT), -μ)
     return max(0, ifelse(abs(Q) > Qᵐᵃˣ, tail, σ₊ * (φ - Qᶜ * Φ⁻)))
 end
@@ -238,6 +238,6 @@ end
     Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
-    dqᵛ⁺ˡ_dT = divide(arithmetic, qᵛ⁺ˡ * ℒˡ, Rᵛ * T^2)
-    return 1 + divide(arithmetic, ℒˡ * dqᵛ⁺ˡ_dT, cᵖᵈ)
+    dqᵛ⁺ˡ_dT = @withmath arithmetic qᵛ⁺ˡ * ℒˡ / (Rᵛ * T^2)
+    return @withmath arithmetic 1 +  ℒˡ * dqᵛ⁺ˡ_dT / cᵖᵈ
 end

@@ -218,7 +218,7 @@ end
     forcing = external_vapor_excess_forcing(qᵛ⁺ˡ, vaporization_latent_heat(constants, T), T,
                                             air_pressure(𝒰ᵃ, constants), inputs.temperature_tendency,
                                             inputs.pressure_tendency, constants, arithmetic)
-    return ρ * ifelse(known, divide(arithmetic, final - initial, Δt) + forcing, rates.prognostic_vapor_excess_tendency)
+    return @withmath arithmetic ρ * ifelse(known, (final - initial) / Δt + forcing, rates.prognostic_vapor_excess_tendency)
 end
 
 #####
@@ -246,13 +246,13 @@ end
     stage = grid_stage.stage
     active = AM.stage_interval_is_known(stage)
     Δt = ifelse(active, stage.Δt, zero(stage.Δt))
-    qᶜˡ = divide(arithmetic, AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ)), ρ)
-    nᶜˡ = divide(arithmetic, p3_cloud_number_remainder(i, j, k, G, stage, aerosol), ρ)
-    qʳ = divide(arithmetic, AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ)), ρ)
-    qʷⁱ = divide(arithmetic, AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)), ρ)
+    qᶜˡ = @withmath arithmetic AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ)) / ρ
+    nᶜˡ = @withmath arithmetic p3_cloud_number_remainder(i, j, k, G, stage, aerosol) / ρ
+    qʳ = @withmath arithmetic AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ)) / ρ
+    qʷⁱ = @withmath arithmetic AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)) / ρ
     @inbounds ρqᵛ = stage.current.ρqᵛ[i, j, k]
-    Δqᵛ = divide(arithmetic, AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ, ρ)
-    Gᵛ = divide(arithmetic, AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)), ρ)
+    Δqᵛ = @withmath arithmetic (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
+    Gᵛ = @withmath arithmetic AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)) / ρ
     unbounded = convert(typeof(Δt), Inf)
     return LiquidRelaxationStage(Δt, ifelse(active, qᶜˡ, zero(qᶜˡ)), ifelse(active, nᶜˡ, zero(nᶜˡ)), active,
                                  ifelse(active, Δqᵛ, zero(Δqᵛ)),
@@ -269,7 +269,7 @@ end
     stage = grid_stage.stage
     active = AM.stage_interval_is_known(stage)
     @inbounds ρqᵛ = stage.current.ρqᵛ[i, j, k]
-    Δqᵛ = divide(arithmetic, AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ, ρ)
+    Δqᵛ = @withmath arithmetic (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
     return ifelse(active, Δqᵛ, zero(Δqᵛ)), ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt))
 end
 
@@ -367,7 +367,7 @@ end
     limit = ifelse(capacity > 0, frozen_number, zero(frozen_number))
     numerator = ifelse(vanishing, limit, capacity)
     denominator = ifelse(vanishing, one(mass_interval), mass_interval)
-    return max(0, frozen_number - divide(arithmetic, numerator, denominator))
+    return @withmath arithmetic max(0, frozen_number - numerator / denominator)
 end
 
 @inline function p3_sink_fractions(i, j, k, G, stage, p3::P3, ρ, ℳ, properties, rates::P3ProcessRates)
@@ -595,7 +595,7 @@ The tendency to add to the process tendency `Gᵖ` so that it removes no more th
     c⁰ = AM.stage_start_value(i, j, k, stage, name)
     Gᵒ = AM.accumulated_tendency(i, j, k, G, stage, name)
     c̃ = max(0, c⁰ + Δt * Gᵒ)
-    limited = max(Gᵖ, divide(arithmetic, -c̃, Δt))
+    limited = @withmath arithmetic max(Gᵖ,  -c̃ / Δt)
     return ifelse(known_interval, limited - Gᵖ, zero(Gᵖ))
 end
 
@@ -626,13 +626,13 @@ end
     capped = known & (excess > 0)
     # `excess ≤ rime_left`, so the fraction is at most one; the floor keeps it and its derivative
     # finite where nothing is capped, rather than relying on the `ifelse` below.
-    removed_fraction = divide(arithmetic, excess, max(rime_left, sqrt(floatmin(typeof(rime_left)))))
+    removed_fraction = @withmath arithmetic excess / max(rime_left, sqrt(floatmin(typeof(rime_left))))
     # With no pristine ice at the opening (including an empty RK restart), the two
     # tendencies must agree at the bound. Avoid converting their difference to a
     # stage increment and back, which can round the corrected write above the ice.
     match_ice = capped & (ice₀ == rime₀) & (ice ≥ 0)
-    mass_cap = ifelse(match_ice, Gⁱ - Gᶠ, mass - ifelse(capped, divide(arithmetic, excess, Δt_safe), zero(mass)))
-    volume_cap = ifelse(capped, divide(arithmetic, -removed_fraction * volume_left, Δt_safe), zero(volume))
+    mass_cap = @withmath arithmetic ifelse(match_ice, Gⁱ - Gᶠ, mass - ifelse(capped, excess / Δt_safe, zero(mass)))
+    volume_cap = @withmath arithmetic ifelse(capped,  -removed_fraction * volume_left / Δt_safe, zero(volume))
 
     # Adding a rounded correction back to a much larger tendency can lose the target.
     # Separately held transport enters the budget above but must not be posted twice.
@@ -716,7 +716,7 @@ relaxation stands) before the first time step, when the stage interval is not kn
     known = AM.stage_interval_is_known(stage)
     change = ifelse(known, clamp(c̃, lower, upper) - c̃, zero(c̃))
     duration = ifelse(known, τ + stage.Δt, one(τ))
-    return divide(arithmetic, change, duration) - ifelse(known, explicit, zero(explicit))
+    return @withmath arithmetic change / duration - ifelse(known, explicit, zero(explicit))
 end
 
 # What the stage start and every tendency leave of the field `name`, given the P3 process
@@ -1002,14 +1002,14 @@ end
     FT = typeof(ρ)
     nᶜˡ = grid_cloud_droplet_number(p3, p3.aerosol, μ, i, j, k, ρ)
     @inbounds begin
-        qᶜˡ = divide(p3.arithmetic, μ.ρqᶜˡ[i, j, k], ρ)
-        qʳ  = divide(p3.arithmetic, μ.ρqʳ[i, j, k], ρ)
-        nʳ  = divide(p3.arithmetic, μ.ρnʳ[i, j, k], ρ)
-        qⁱ  = divide(p3.arithmetic, μ.ρqⁱ[i, j, k], ρ)
-        nⁱ  = divide(p3.arithmetic, μ.ρnⁱ[i, j, k], ρ)
-        qᶠ  = divide(p3.arithmetic, μ.ρqᶠ[i, j, k], ρ)
-        bᶠ  = divide(p3.arithmetic, μ.ρbᶠ[i, j, k], ρ)
-        qʷⁱ = divide(p3.arithmetic, μ.ρqʷⁱ[i, j, k], ρ)
+        qᶜˡ = @withmath p3.arithmetic μ.ρqᶜˡ[i, j, k] / ρ
+        qʳ  = @withmath p3.arithmetic μ.ρqʳ[i, j, k] / ρ
+        nʳ  = @withmath p3.arithmetic μ.ρnʳ[i, j, k] / ρ
+        qⁱ  = @withmath p3.arithmetic μ.ρqⁱ[i, j, k] / ρ
+        nⁱ  = @withmath p3.arithmetic μ.ρnⁱ[i, j, k] / ρ
+        qᶠ  = @withmath p3.arithmetic μ.ρqᶠ[i, j, k] / ρ
+        bᶠ  = @withmath p3.arithmetic μ.ρbᶠ[i, j, k] / ρ
+        qʷⁱ = @withmath p3.arithmetic μ.ρqʷⁱ[i, j, k] / ρ
     end
     return P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, zero(FT), zero(FT), zero(FT))
 end

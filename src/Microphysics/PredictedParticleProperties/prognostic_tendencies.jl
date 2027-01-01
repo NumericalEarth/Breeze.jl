@@ -134,7 +134,7 @@ Rain number loses from:
 
     # Phase 1: New drops from autoconversion, at the scheme's seed-drop mass
     # (KK2000 → 25 μm radius).
-    n_from_autoconv = divide(p3.arithmetic, rates.autoconversion, rain_seed_drop_mass(p3))
+    n_from_autoconv = @withmath p3.arithmetic rates.autoconversion / rain_seed_drop_mass(p3)
 
     # Phase 1: New drops from complete melting (conserve number). The process
     # limiter carries this companion explicitly because whole-particle cleanup
@@ -159,8 +159,8 @@ Rain number loses from:
     #      with them for any non-default drop mass. Only in the non-liquid-fraction
     #      path; when liquid fraction is active, collected mass goes to qʷⁱ, not rain.
     # wet_growth_shedding_number → rain drops from excess wet growth
-    cloud_warm_rain_n = ifelse(tracks_liquid_on_ice(parameters), zero(FT),
-                               divide(p3.arithmetic, rates.cloud_warm_collection, parameters.shed_drop_mass))
+    cloud_warm_rain_n = @withmath p3.arithmetic ifelse(tracks_liquid_on_ice(parameters), zero(FT),
+                                                       rates.cloud_warm_collection / parameters.shed_drop_mass)
     n_gain = n_from_autoconv + n_from_melt +
              rates.rain_breakup +
              rates.shedding_number +
@@ -314,7 +314,7 @@ preferentially, driving the remaining rime toward the configured solid-ice densi
     # Rain rime and freezing deposit at the maximum rime density. Homogeneous freezing
     # likewise deposits at the maximum rime density, not at the solid-ice density.
     ρ_rimemax⁻¹ = parameters.inverse_maximum_rime_density
-    ρᶠ_safe⁻¹ = divide(arithmetic, 1, ρᶠ_safe)
+    ρᶠ_safe⁻¹ = @withmath arithmetic 1 / ρᶠ_safe
 
     # Phase 2: Volume gain from new rime
     # Cloud riming uses the Cober-List computed density; rain riming, immersion
@@ -325,11 +325,11 @@ preferentially, driving the remaining rime toward the configured solid-ice densi
     # collection is already inside `cloud_riming`/`rain_riming` above, carrying the
     # same fresh-rime / maximum-rime-density split, and the soaking densification
     # comes through `wet_growth_densification_volume`.
-    volume_gain = divide(arithmetic, rates.cloud_riming, ρ_rim_new_safe) +
-                   (rates.rain_riming + rates.refreezing +
-                    rates.cloud_freezing_mass + rates.rain_freezing_mass +
-                    rates.cloud_homogeneous_mass + rates.rain_homogeneous_mass) * ρ_rimemax⁻¹ +
-                   rates.wet_growth_densification_volume
+    volume_gain = @withmath arithmetic rates.cloud_riming / ρ_rim_new_safe +
+                                       (rates.rain_riming + rates.refreezing +
+                                        rates.cloud_freezing_mass + rates.rain_freezing_mass +
+                                        rates.cloud_homogeneous_mass + rates.rain_homogeneous_mass) * ρ_rimemax⁻¹ +
+                                       rates.wet_growth_densification_volume
 
     # Ordinary melting and sublimation remove volume proportionally. A whole-
     # particle clip uses the reconstructed companion volume so post-process rime
@@ -378,9 +378,9 @@ to the cloud mass they consume.
     FT = typeof(ρ)
     parameters = p3.process_rates
     seed_drop_mass = activated_droplet_mass(parameters, FT)
-    activation_number = ifelse(iszero(rates.ccn_activation_number),
-                               divide(p3.arithmetic, rates.ccn_activation_mass, seed_drop_mass),
-                               rates.ccn_activation_number)
+    activation_number = @withmath p3.arithmetic ifelse(iszero(rates.ccn_activation_number),
+                                                       rates.ccn_activation_mass / seed_drop_mass,
+                                                       rates.ccn_activation_number)
 
     # DSD number correction feedback (the cloud PSD diagnosis writes back a bounded Nᶜˡ)
     return ρ * (activation_number - cloud_number_loss(rates, ρ, Nᶜˡ, qᶜˡ, p3) + rates.cloud_number_correction)

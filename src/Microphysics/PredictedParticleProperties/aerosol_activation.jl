@@ -279,19 +279,19 @@ and the activated fraction is ``N^a / 2 \\, [1 - \\text{erf}(u)]`` where
           (T - aerosol.surface_tension_reference_temperature)
 
     # Kelvin parameter: Aact = 2 Mw σv / (ρᴸ R T)
-    A_act = divide(arithmetic, 2 * aerosol.molecular_weight_water * σ_v,
-                   aerosol.liquid_water_density * aerosol.universal_gas_constant * T)
+    A_act = @withmath arithmetic 2 * aerosol.molecular_weight_water * σ_v /
+                                  (aerosol.liquid_water_density * aerosol.universal_gas_constant * T)
 
     # Critical supersaturation: sm = 2 (1/βact)^{1/2} (Aact / (3 rm))^{3/2}.
     # `sqrt(x)^3` avoids the `pow` call that `x^1.5` compiles to.
-    kelvin_ratio = divide(arithmetic, A_act, 3 * mode.mean_radius)
-    s_m = divide(arithmetic, 2, sqrt(mode.solute_activity)) * sqrt(kelvin_ratio)^3
+    kelvin_ratio = @withmath arithmetic A_act / (3 * mode.mean_radius)
+    s_m = @withmath arithmetic (2 / sqrt(mode.solute_activity)) * sqrt(kelvin_ratio)^3
 
     # Activated fraction via error function
     # Guard against S ≤ 0: argument → large positive → erf → 1 → N_act → 0
     S_safe = max(S, aerosol.minimum_supersaturation)
-    erf_argument = divide(arithmetic, 2 * log(divide(arithmetic, s_m, S_safe)),
-                          aerosol.lognormal_activation_factor * log(mode.geometric_std))
+    erf_argument = @withmath arithmetic 2 * log(s_m / S_safe) /
+                                         (aerosol.lognormal_activation_factor * log(mode.geometric_std))
 
     return mode.number_mixing_ratio * FT(0.5) * (1 - erf(erf_argument))
 end
@@ -324,7 +324,7 @@ end
 @inline local_activated_number(aerosol, nᵃ, T, S, arithmetic = IEEEArithmetic()) =
     total_activated_number(aerosol, T, S, arithmetic)
 @inline local_activated_number(aerosol::AerosolActivation{<:Any, false, <:Any, true}, nᵃ, T, S, arithmetic = IEEEArithmetic()) =
-    divide(arithmetic, max(0, nᵃ), sum_aerosol_number(aerosol)) * total_activated_number(aerosol, T, S, arithmetic)
+    @withmath arithmetic (max(0, nᵃ) / sum_aerosol_number(aerosol)) * total_activated_number(aerosol, T, S, arithmetic)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -360,7 +360,7 @@ droplet of the activated radius, 1 μm by default.
     ℂᶠᵒʳᵐ₄ = aerosol.activation_timescale
 
     # Environmental supersaturation
-    S = divide(arithmetic, qᵛ - qᵛ⁺ˡ, max(qᵛ⁺ˡ, aerosol.minimum_saturation_mass_fraction))
+    S = @withmath arithmetic (qᵛ - qᵛ⁺ˡ) / max(qᵛ⁺ˡ, aerosol.minimum_saturation_mass_fraction)
 
     # Only activate when supersaturated. A branch rather than `ifelse`: the activated count costs
     # two logarithms and an error function per mode, and most cells are not supersaturated.
@@ -374,7 +374,7 @@ droplet of the activated radius, 1 μm by default.
     N_target = min(N_activated, nᶜˡ + nᵃ_available)
 
     # Relaxation toward the (capped) equilibrium
-    number = divide(arithmetic, max(0, N_target - nᶜˡ), ℂᶠᵒʳᵐ₄)
+    number = @withmath arithmetic max(0, N_target - nᶜˡ) / ℂᶠᵒʳᵐ₄
 
     # Seed droplet mass, from the activated-droplet radius (1 μm by default)
     seed_mass = 4 * FT(π) / 3 * aerosol.liquid_water_density * ℂᶠᵒʳᵐ₂^3

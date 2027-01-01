@@ -190,7 +190,7 @@ net rain-number tendency changes sign only when ``f_{brkp} = 0``, at
     # Dʳ = 1/λʳ, evaluated after the rain lambda limiter has been applied and the
     # DSD-consistent number recomputed.
     λʳ = rain_slope_parameter(qʳ₊, nʳ₊, parameters, p3.arithmetic)
-    return rain_breakup_rate_at_diameter(p3, qʳ₊, divide(p3.arithmetic, 1, λʳ), self_collection)
+    return @withmath p3.arithmetic rain_breakup_rate_at_diameter(p3, qʳ₊, 1 / λʳ, self_collection)
 end
 
 # With the cell's rain slope the mean diameter 1/λʳ is already at hand.
@@ -235,12 +235,12 @@ end
     Kᵃ = transport.Kᵃ                        # Thermal conductivity of air [W/m/K]
     Dᵛ = transport.Dᵛ                        # Diffusivity of water vapor [m²/s]
 
-    ε = divide(arithmetic, Rᵈ, Rᵛ)
+    ε = @withmath arithmetic Rᵈ / Rᵛ
     qᵛ⁺ˡ_safe = max(qᵛ⁺ˡ, FT(parameters.floors.divisor))
-    e_s = divide(arithmetic, P * qᵛ⁺ˡ_safe, ε + qᵛ⁺ˡ_safe * (1 - ε))
+    e_s = @withmath arithmetic P * qᵛ⁺ˡ_safe / (ε + qᵛ⁺ˡ_safe * (1 - ε))
 
-    A = divide(arithmetic, ℒˡ, Kᵃ * T) * (divide(arithmetic, ℒˡ, Rᵛ * T) - 1)
-    B = divide(arithmetic, Rᵛ * T, e_s * Dᵛ)
+    A = @withmath arithmetic (ℒˡ / (Kᵃ * T)) * (ℒˡ / (Rᵛ * T) - 1)
+    B = @withmath arithmetic Rᵛ * T / (e_s * Dᵛ)
     # Φ is only ever a divisor, so the floor is the generic division guard rather than
     # a physical threshold. It never binds: A ≈ 7×10⁶ and B ≈ 9×10⁶ near freezing at
     # 1 atm, and the degenerate limits raise the sum rather than lower it (Kᵃ → 0 sends
@@ -292,7 +292,7 @@ table read plus the runtime `1/√ν`, `ℂᵛᵉⁿᵗ` and Schmidt contributio
     nʳ₊ = max(0, nʳ)
 
     # Only evaporate in subsaturated conditions
-    S = divide(p3.arithmetic, qᵛ, max(qᵛ⁺ˡ, FT(parameters.floors.saturation_mass_fraction)))
+    S = @withmath p3.arithmetic qᵛ / max(qᵛ⁺ˡ, FT(parameters.floors.saturation_mass_fraction))
     is_subsaturated = S < 1
 
     # T,P-dependent transport properties (pre-computed or computed on demand)
@@ -308,7 +308,7 @@ table read plus the runtime `1/√ν`, `ℂᵛᵉⁿᵗ` and Schmidt contributio
 
     # Cannot evaporate more than available
     τ_evap = parameters.rain_evaporation_timescale
-    max_evap = divide(p3.arithmetic, qʳ₊, τ_evap)
+    max_evap = @withmath p3.arithmetic qʳ₊ / τ_evap
     evap_rate = min(evap_rate, max_evap)
 
     return ifelse(is_subsaturated, evap_rate, zero(FT))
@@ -349,9 +349,9 @@ saturation-adjustment relaxation coefficient, both of which pass `p3.rain.ventil
     ℂᵛᵉⁿᵗ₂ = FT(ventilation.reynolds_coefficient)
 
     # Constant term: ℂᵛᵉⁿᵗ₁ ∫ D exp(-λD) dD = ℂᵛᵉⁿᵗ₁ / λ² for μʳ = 0.
-    constant_integral = divide(arithmetic, ℂᵛᵉⁿᵗ₁, λʳ^2)
-    schmidt_factor = cbrt(divide(arithmetic, ν, max(Dᵛ, coefficient_floor)))
-    inverse_sqrt_viscosity = divide(arithmetic, 1, sqrt(max(ν, coefficient_floor)))
+    constant_integral = @withmath arithmetic ℂᵛᵉⁿᵗ₁ / λʳ^2
+    schmidt_factor = @withmath arithmetic cbrt(ν / max(Dᵛ, coefficient_floor))
+    inverse_sqrt_viscosity = @withmath arithmetic 1 / sqrt(max(ν, coefficient_floor))
     integral = constant_integral + ℂᵛᵉⁿᵗ₂ * schmidt_factor *
                                       inverse_sqrt_viscosity * table(log10(λʳ))
 
@@ -381,8 +381,8 @@ end
 @inline function rain_schmidt_factor(transport, parameters, arithmetic = IEEEArithmetic())
     FT = typeof(transport.ν)
     coefficient_floor = FT(parameters.floors.transport_coefficient)
-    return divide(arithmetic, cbrt(divide(arithmetic, transport.ν, max(transport.Dᵛ, coefficient_floor))),
-                  sqrt(max(transport.ν, coefficient_floor)))
+    return @withmath arithmetic cbrt(transport.ν / max(transport.Dᵛ, coefficient_floor)) /
+                                sqrt(max(transport.ν, coefficient_floor))
 end
 
 # Tabulated path: use PSD-integrated ventilation integral I_evap(λʳ)
@@ -395,7 +395,7 @@ end
     #   dm/dt per drop = 4π × C × f_v × (S-1)/Φ,  C = D/2 (spherical capacitance)
     #   dq^r/dt = N_0 × ∫ 4π × (D/2) × f_v × exp(-λD) dD × (S-1)/Φ
     #           = 2π × N_0 × I_evap × (S-1) / Φ,  I_evap = ∫ D × f_v × exp(-λD) dD
-    return divide(arithmetic, 2 * FT(π) * integrals.Nʳ₀ * integrals.integral * (S - 1), thermodynamic_factor)
+    return @withmath arithmetic 2 * FT(π) * integrals.Nʳ₀ * integrals.integral * (S - 1) / thermodynamic_factor
 end
 
 #####

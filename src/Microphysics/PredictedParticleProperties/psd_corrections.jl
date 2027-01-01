@@ -55,4 +55,4 @@ psd_correction_spherical_volume(0.0)
 ```
 """
 @inline psd_correction_spherical_volume(mu, arithmetic = IEEEArithmetic()) =
-    divide(arithmetic, (mu + 6) * (mu + 5) * (mu + 4), (mu + 3) * (mu + 2) * (mu + 1))
+    @withmath arithmetic (mu + 6) * (mu + 5) * (mu + 4) / ((mu + 3) * (mu + 2) * (mu + 1))

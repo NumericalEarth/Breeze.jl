@@ -130,7 +130,7 @@ end
     # Melting rate per particle (negative dm/dt → positive melt rate)
     # Uses 2π (not 4π) because ventilation integral stores capm = cap × D
     # (the P3 convention), which is 2× the physical capacitance.
-    dm_dt_melt = divide(p3.arithmetic, 2 * FT(π) * ventilated_capacitance * 𝒬ᵗ, ℒᶠʳ)
+    dm_dt_melt = @withmath p3.arithmetic 2 * FT(π) * ventilated_capacitance * 𝒬ᵗ / ℒᶠʳ
 
     # Clamp to positive (only melting, not refreezing here)
     dm_dt_melt = max(0, dm_dt_melt)
@@ -142,7 +142,7 @@ end
     # Guard against numerical overflow with the sink limiting timescale.
     # The driver or time integrator must additionally limit melting to
     # available ice per dt.
-    max_melt = divide(p3.arithmetic, qⁱ₊, p3.process_rates.sink_limiting_timescale)
+    max_melt = @withmath p3.arithmetic qⁱ₊ / p3.process_rates.sink_limiting_timescale
     melt_rate = min(melt_rate, max_melt)
 
     return (ifelse(is_melting, melt_rate, zero(FT)), small, large)
@@ -220,7 +220,7 @@ end
     resolved = total > eps(FT)
     numerator = ifelse(resolved, small, degenerate_rain_fraction)
     denominator = ifelse(resolved, total, one(FT))
-    return clamp(divide(arithmetic, numerator, denominator), FT(0), FT(1))
+    return @withmath arithmetic clamp(numerator / denominator, FT(0), FT(1))
 end
 
 """

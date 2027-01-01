@@ -154,7 +154,7 @@ round(liu_daum_shape_parameter(100e6, shape), digits=1)  # continental default
     # χ is the relative dispersion of the droplet spectrum; see `CloudShape`
     # for what the regression means and why the bounds are there.
     χ = ℂᶜˡ₁ * Nᶜˡ + ℂᶜˡ₂
-    μᶜˡ = divide(arithmetic, FT(1), χ^2) - FT(1)
+    μᶜˡ = @withmath arithmetic FT(1) / χ^2 - FT(1)
     ℂᶜˡ₃ = FT(shape.minimum_shape_parameter)
     ℂᶜˡ₄ = FT(shape.maximum_shape_parameter)
     return clamp(μᶜˡ, ℂᶜˡ₃, ℂᶜˡ₄)
@@ -273,7 +273,7 @@ mean-diameter bounds of [`cloud_slope_bounds`](@ref) are applied.
 """
 @inline function unbounded_cloud_slope_parameter(Nᶜˡ, μᶜˡ, qᶜˡ_abs, ρᴸ, arithmetic = IEEEArithmetic())
     FT = typeof(qᶜˡ_abs)
-    return cbrt(divide(arithmetic, FT(π) * ρᴸ * Nᶜˡ * (μᶜˡ + 3) * (μᶜˡ + 2) * (μᶜˡ + 1), FT(6) * qᶜˡ_abs))
+    return @withmath arithmetic cbrt(FT(π) * ρᴸ * Nᶜˡ * (μᶜˡ + 3) * (μᶜˡ + 2) * (μᶜˡ + 1) / (FT(6) * qᶜˡ_abs))
 end
 
 """
@@ -310,7 +310,7 @@ end
 # N = qᶜˡ_abs × 6 λ³ / (π ρʷ Γ(μ+4)/Γ(μ+1)), with Γ(μ+4)/Γ(μ+1) = (μ+3)(μ+2)(μ+1).
 @inline function cloud_number_from_slope(qᶜˡ_abs, λᶜˡ, μᶜˡ, ρᴸ, arithmetic = IEEEArithmetic())
     FT = typeof(qᶜˡ_abs)
-    return divide(arithmetic, qᶜˡ_abs * FT(6) * λᶜˡ^3, FT(π) * ρᴸ * (μᶜˡ + 3) * (μᶜˡ + 2) * (μᶜˡ + 1))
+    return @withmath arithmetic qᶜˡ_abs * FT(6) * λᶜˡ^3 / (FT(π) * ρᴸ * (μᶜˡ + 3) * (μᶜˡ + 2) * (μᶜˡ + 1))
 end
 
 """

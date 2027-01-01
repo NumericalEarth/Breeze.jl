@@ -24,13 +24,13 @@ end
 # parameter, so both call these helpers rather than repeating the arithmetic with their
 # own gravitational acceleration.
 @inline cloud_stokes_prefactor(g, ρᴸ, η, floors, arithmetic = IEEEArithmetic()) =
-    divide(arithmetic, g * ρᴸ, 18 * max(η, oftype(η, floors.divisor)))
+    @withmath arithmetic g * ρᴸ / (18 * max(η, oftype(η, floors.divisor)))
 
 @inline cloud_mass_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ, arithmetic = IEEEArithmetic()) =
-    divide(arithmetic, stokes_prefactor * (μᶜˡ + 5) * (μᶜˡ + 4), λᶜˡ^2)
+    @withmath arithmetic stokes_prefactor * (μᶜˡ + 5) * (μᶜˡ + 4) / λᶜˡ^2
 
 @inline cloud_number_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ, arithmetic = IEEEArithmetic()) =
-    divide(arithmetic, stokes_prefactor * (μᶜˡ + 2) * (μᶜˡ + 1), λᶜˡ^2)
+    @withmath arithmetic stokes_prefactor * (μᶜˡ + 2) * (μᶜˡ + 1) / λᶜˡ^2
 
 # `μᶜˡ` and `λᶜˡ` are the cloud-DSD shape/slope diagnosed by `diagnose_cloud_size_distribution`;
 # the caller passes the values already computed in `p3_fall_speed_properties`
@@ -43,7 +43,7 @@ end
                                               p3.process_rates.floors, p3.arithmetic)
     active = qᶜˡ >= p3.minimum_mass_fraction
     # The two moments share `a_cn / λᶜˡ²`, so divide once.
-    scaled_prefactor = divide(p3.arithmetic, stokes_prefactor, λᶜˡ^2)
+    scaled_prefactor = @withmath p3.arithmetic stokes_prefactor / λᶜˡ^2
     mass_weighted = scaled_prefactor * (μᶜˡ + 5) * (μᶜˡ + 4)
     number_weighted = scaled_prefactor * (μᶜˡ + 2) * (μᶜˡ + 1)
     return CloudTerminalVelocities{FT}(ifelse(active, mass_weighted, zero(FT)),
@@ -113,7 +113,7 @@ and [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     nⁱ₊ = max(nⁱ, p3.minimum_number_per_unit_mass)
 
     # Mean ice particle mass
-    m̄ = divide(p3.arithmetic, qⁱ₊, nⁱ₊)
+    m̄ = @withmath p3.arithmetic qⁱ₊ / nⁱ₊
 
     ρ_correction = ice_air_density_correction(parameters, ρ₀, ρ, p3.arithmetic)
 
@@ -185,7 +185,7 @@ speed framework.
     # --- Shared computation (done once instead of twice) ---
     qⁱ₊ = max(0, qⁱ)
     nⁱ₊ = max(nⁱ, p3.minimum_number_per_unit_mass)
-    m̄ = divide(p3.arithmetic, qⁱ₊, nⁱ₊)
+    m̄ = @withmath p3.arithmetic qⁱ₊ / nⁱ₊
 
     ρ_correction = ice_air_density_correction(p3, ρ⁻ᵅ)
 

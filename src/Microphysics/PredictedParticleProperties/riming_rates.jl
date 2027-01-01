@@ -93,7 +93,7 @@ is the mass of a 1 mm drop, ``π/6 ρ^L D³ ≈ 5.24 × 10⁻⁷`` kg.
     mass_rate = cloud_collection_mass_rate(p3, qᶜˡ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ, above_freezing, qʷⁱ)
     # Collected water is shed as 1 mm drops: m = π/6 × 1000 × 0.001³ ≈ 5.2e-7 kg.
     # The gate is already applied to `mass_rate`, so the quotient carries it.
-    return (mass_rate, divide(p3.arithmetic, mass_rate, p3.process_rates.shed_drop_mass))
+    return @withmath p3.arithmetic (mass_rate, mass_rate / p3.process_rates.shed_drop_mass)
 end
 
 """

@@ -115,10 +115,10 @@ end
     # part of the prognostic excess, so that it takes the air no lower than saturation where
     # the prognostic excess is negative, and condenses nothing in subsaturated air.
     vapor_excess = qᵛ - qᵛ⁺ˡ
-    condensation = divide(p3.arithmetic, max(0, vapor_excess - max(0, δqᵛ⁺ˡ)), Γˡ)
+    condensation = @withmath p3.arithmetic max(0, vapor_excess - max(0, δqᵛ⁺ˡ)) / Γˡ
     # Evaporation draws on the cloud, in Patankar form: all of it where it asks for no more
     # than half the cloud, and less than the cloud where it asks for more.
-    evaporation = divide(p3.arithmetic, max(0, δqᵛ⁺ˡ - vapor_excess), Γˡ)
+    evaporation = @withmath p3.arithmetic max(0, δqᵛ⁺ˡ - vapor_excess) / Γˡ
     φ = patankar_fraction(qᶜˡ, 1, evaporation)
     cloud_water_adjustment = condensation - φ * evaporation
     adjusted_moisture = MoistureMassFractions(qᵛ - cloud_water_adjustment,
@@ -135,15 +135,15 @@ end
     adjusted_saturation = saturation_specific_humidity(
         adjusted_temperature, adjusted_density, constants, PlanarLiquidSurface())
 
-    return (; cloud_water_adjustment,
-            rate = divide(p3.arithmetic, cloud_water_adjustment, τ),
-            qᶜˡ = qᶜˡ + cloud_water_adjustment,
-            qᵛ = adjusted_moisture.vapor,
-            qᵛ⁺ˡ = adjusted_saturation,
-            T = adjusted_temperature,
-            P = adjusted_pressure,
-            q = adjusted_moisture,
-            ρᵗʰ = adjusted_density)
+    return @withmath p3.arithmetic (; cloud_water_adjustment,
+                                    rate = cloud_water_adjustment / τ,
+                                    qᶜˡ = qᶜˡ + cloud_water_adjustment,
+                                    qᵛ = adjusted_moisture.vapor,
+                                    qᵛ⁺ˡ = adjusted_saturation,
+                                    T = adjusted_temperature,
+                                    P = adjusted_pressure,
+                                    q = adjusted_moisture,
+                                    ρᵗʰ = adjusted_density)
 end
 
 """
@@ -167,15 +167,15 @@ turbulent mixing, radiation, and user forcing are omitted.
                                                pressure_tendency, constants, arithmetic = IEEEArithmetic())
     FT = typeof(T)
     Rᵛ = FT(vapor_gas_constant(constants))
-    dqᵛ⁺_dT = divide(arithmetic, qᵛ⁺ * ℒ, Rᵛ * T^2)
-    return divide(arithmetic, qᵛ⁺ * pressure_tendency, P) - dqᵛ⁺_dT * temperature_tendency
+    dqᵛ⁺_dT = @withmath arithmetic qᵛ⁺ * ℒ / (Rᵛ * T^2)
+    return @withmath arithmetic qᵛ⁺ * pressure_tendency / P - dqᵛ⁺_dT * temperature_tendency
 end
 
 @inline function cloud_vapor_relaxation_coefficient(p3, qᶜˡ, ρ, Dᵛ, μᶜˡ, λᶜˡ,
                                                     nᶜˡ_bounded)
     FT = typeof(qᶜˡ)
     floors = p3.process_rates.floors
-    integrated_diameter = divide(p3.arithmetic, nᶜˡ_bounded * (μᶜˡ + 1), max(λᶜˡ, FT(floors.divisor)))
+    integrated_diameter = @withmath p3.arithmetic nᶜˡ_bounded * (μᶜˡ + 1) / max(λᶜˡ, FT(floors.divisor))
     active = qᶜˡ >= p3.minimum_mass_fraction
     return ifelse(active, 2 * FT(π) * ρ * Dᵛ * integrated_diameter, zero(FT))
 end
@@ -265,8 +265,8 @@ end
                            FT(1/3628800), FT(1/39916800), FT(1/479001600), FT(1/6227020800)))
 
     denominator = ifelse(small, one(a), a)
-    initial = divide(arithmetic, ifelse(small, 1 - x * series, -expm1(-a)), denominator)
-    forcing = divide(arithmetic, ifelse(small, series, 1 - initial), denominator)
+    initial = @withmath arithmetic ifelse(small, 1 - x * series, -expm1(-a)) / denominator
+    forcing = @withmath arithmetic ifelse(small, series, 1 - initial) / denominator
     return (; initial, forcing = τ * forcing)
 end
 
@@ -274,7 +274,7 @@ end
 @inline function growth_share(relaxation_coefficient, psychrometric_correction,
                               external_driver, vapor_excess, weights, arithmetic = IEEEArithmetic())
     mean_excess = vapor_excess * weights.initial + external_driver * weights.forcing
-    return divide(arithmetic, relaxation_coefficient * mean_excess, psychrometric_correction)
+    return @withmath arithmetic relaxation_coefficient * mean_excess / psychrometric_correction
 end
 
 # The vapor relaxation coefficients ε [s⁻¹] of cloud liquid, rain, dry ice and liquid-coated ice,
@@ -290,8 +290,8 @@ end
     ℒˡ = vaporization_latent_heat(constants, T)
     ℒⁱ = sublimation_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
-    inverse_dry_air_heat_capacity = divide(p3.arithmetic, 1, cᵖᵈ)
-    inverse_vapor_gas_constant_temperature_squared = divide(p3.arithmetic, 1, Rᵛ * T^2)
+    inverse_dry_air_heat_capacity = @withmath p3.arithmetic 1 / cᵖᵈ
+    inverse_vapor_gas_constant_temperature_squared = @withmath p3.arithmetic 1 / (Rᵛ * T^2)
 
     dqᵛ⁺ˡ_dT = qᵛ⁺ˡ * ℒˡ * inverse_vapor_gas_constant_temperature_squared
     dqᵛ⁺ⁱ_dT = qᵛ⁺ⁱ * ℒⁱ * inverse_vapor_gas_constant_temperature_squared
@@ -328,7 +328,7 @@ end
         ice_relaxation_active & (Fˡ >= p3.process_rates.liquid_fraction_clipping_threshold),
         ice_relaxation, zero(FT))
 
-    ice_liquid_coupling = divide(p3.arithmetic, 1 + ℒⁱ * dqᵛ⁺ˡ_dT * inverse_dry_air_heat_capacity, ξⁱ)
+    ice_liquid_coupling = @withmath p3.arithmetic (1 + ℒⁱ * dqᵛ⁺ˡ_dT * inverse_dry_air_heat_capacity) / ξⁱ
     return (; cloud_relaxation, rain_relaxation, dry_ice_relaxation, coating_relaxation,
             ice_liquid_coupling, ξˡ, ξⁱ, ℒˡ, ℒⁱ, Rᵛ, qⁱ_total, Fˡ)
 end
@@ -381,8 +381,9 @@ cloud/precipitation fraction framework is handled separately.
                                                     pressure_tendency, constants, p3.arithmetic)
     total_driver = external_driver + bergeron_driver
 
-    raw_ice_growth = growth_share(dry_ice_relaxation, ξⁱ, total_driver, vapor_excess, weights, p3.arithmetic) +
-                     divide(p3.arithmetic, (qᵛ⁺ˡ - qᵛ⁺ⁱ) * dry_ice_relaxation, ξⁱ)
+    raw_ice_growth = @withmath p3.arithmetic growth_share(dry_ice_relaxation, ξⁱ, total_driver, vapor_excess,
+                                                          weights, p3.arithmetic) +
+                                             (qᵛ⁺ˡ - qᵛ⁺ⁱ) * dry_ice_relaxation / ξⁱ
     # Dry ice does not grow by deposition above freezing, where it melts; it can still sublimate.
     # Ice that does not grow takes no vapor, so its share goes to the liquid growths below. Its own
     # growth is not recomputed with the smaller total, which could turn it into spurious sublimation.
@@ -402,34 +403,34 @@ cloud/precipitation fraction framework is handled separately.
     # at liquid saturation.
     raw_coating_growth = growth_share(coating_relaxation, ξˡ, total_driver, vapor_excess, weights, p3.arithmetic)
 
-    𝒮ˡ = divide(p3.arithmetic, vapor_excess, max(qᵛ⁺ˡ, FT(floors.divisor)))
-    𝒮ⁱ = divide(p3.arithmetic, qᵛ, max(qᵛ⁺ⁱ, FT(floors.divisor))) - 1
+    𝒮ˡ = @withmath p3.arithmetic vapor_excess / max(qᵛ⁺ˡ, FT(floors.divisor))
+    𝒮ⁱ = @withmath p3.arithmetic qᵛ / max(qᵛ⁺ⁱ, FT(floors.divisor)) - 1
     # Each tiny-mass clause below gates on its own reservoir: `qᶜˡ` for cloud, `qʳ` for
     # rain, and the total ice mass `qⁱ_total` (computed above) for both ice clauses.
     tiny_mass = parameters.tiny_mass_evaporation_threshold
     subsaturated = -parameters.subsaturation_evaporation_threshold
-    𝒮ˡᶜ = divide(p3.arithmetic, cloud_excess, max(qᵛ⁺ˡ, FT(floors.divisor)))
-    raw_cloud_growth = ifelse((𝒮ˡᶜ < subsaturated) & (qᶜˡ < tiny_mass),
-                              divide(p3.arithmetic, -qᶜˡ, τ), raw_cloud_growth)
-    raw_rain_growth = ifelse((𝒮ˡ < subsaturated) & (qʳ < tiny_mass),
-                             divide(p3.arithmetic, -qʳ, τ), raw_rain_growth)
+    𝒮ˡᶜ = @withmath p3.arithmetic cloud_excess / max(qᵛ⁺ˡ, FT(floors.divisor))
+    raw_cloud_growth = @withmath p3.arithmetic ifelse((𝒮ˡᶜ < subsaturated) & (qᶜˡ < tiny_mass),
+                                                      -qᶜˡ / τ, raw_cloud_growth)
+    raw_rain_growth = @withmath p3.arithmetic ifelse((𝒮ˡ < subsaturated) & (qʳ < tiny_mass),
+                                                     -qʳ / τ, raw_rain_growth)
     # Match the cloud/rain branches above: do NOT clamp the prognostic
     # before the sign flip. When advection leaves qⁱ or qʷⁱ slightly negative,
     # the override should produce a positive deposition/coating-condensation
     # rate so the `deposition` and `coating_condensation` caps below can pull mass back
     # from vapor and restore the field. The qᵛ/τ caps still bound the magnitude.
-    raw_ice_growth = ifelse((𝒮ⁱ < subsaturated) & (qⁱ_total < tiny_mass) &
-                            (Fˡ < parameters.liquid_fraction_clipping_threshold),
-                            divide(p3.arithmetic, -qⁱ, τ), raw_ice_growth)
+    raw_ice_growth = @withmath p3.arithmetic ifelse((𝒮ⁱ < subsaturated) & (qⁱ_total < tiny_mass) &
+                                                    (Fˡ < parameters.liquid_fraction_clipping_threshold),
+                                                     -qⁱ / τ, raw_ice_growth)
     # Wet-ice tiny-mass instant evaporation of the liquid coating.
-    raw_coating_growth = ifelse((𝒮ⁱ < subsaturated) & (qⁱ_total < tiny_mass) &
-                                (Fˡ >= parameters.liquid_fraction_clipping_threshold),
-                                divide(p3.arithmetic, -qʷⁱ, τ), raw_coating_growth)
+    raw_coating_growth = @withmath p3.arithmetic ifelse((𝒮ⁱ < subsaturated) & (qⁱ_total < tiny_mass) &
+                                                        (Fˡ >= parameters.liquid_fraction_clipping_threshold),
+                                                         -qʷⁱ / τ, raw_coating_growth)
 
-    maximum_vapor_uptake_rate = divide(p3.arithmetic, max(0, qᵛ), τ)
-    condensation = clamp(raw_cloud_growth, divide(p3.arithmetic, -max(0, qᶜˡ), τ), maximum_vapor_uptake_rate)
+    maximum_vapor_uptake_rate = @withmath p3.arithmetic max(0, qᵛ) / τ
+    condensation = @withmath p3.arithmetic clamp(raw_cloud_growth,  -max(0, qᶜˡ) / τ, maximum_vapor_uptake_rate)
     rain_condensation = min(max(0, raw_rain_growth), maximum_vapor_uptake_rate)
-    rain_evaporation = min(max(0, -raw_rain_growth), divide(p3.arithmetic, max(0, qʳ), τ))
+    rain_evaporation = @withmath p3.arithmetic min(max(0, -raw_rain_growth), max(0, qʳ) / τ)
 
     is_sublimation = raw_ice_growth < 0
     ℂᵈⁱᶠᶠ₁ = p3.process_rates.calibration_factor_deposition
@@ -437,10 +438,10 @@ cloud/precipitation fraction framework is handled separately.
     calibration = ifelse(is_sublimation, ℂᵈⁱᶠᶠ₂, ℂᵈⁱᶠᶠ₁)
     deposition_raw = raw_ice_growth * calibration
     # Sublimation is limited to the dry ice mass per unit time, `qⁱ / τ`.
-    deposition = clamp(deposition_raw, divide(p3.arithmetic, -max(0, qⁱ), τ), maximum_vapor_uptake_rate)
+    deposition = @withmath p3.arithmetic clamp(deposition_raw,  -max(0, qⁱ) / τ, maximum_vapor_uptake_rate)
 
     coating_condensation = min(max(0, raw_coating_growth), maximum_vapor_uptake_rate)
-    coating_evaporation = min(max(0, -raw_coating_growth), divide(p3.arithmetic, max(0, qʷⁱ), τ))
+    coating_evaporation = @withmath p3.arithmetic min(max(0, -raw_coating_growth), max(0, qʷⁱ) / τ)
 
     return P3CoupledVaporRates{FT}(condensation, rain_evaporation, rain_condensation,
                                    deposition, coating_condensation, coating_evaporation,
@@ -498,8 +499,8 @@ end
 
 @inline function phase_relaxation_rates(p3, coefficients)
     ℂᵈⁱᶠᶠ₁ = p3.process_rates.calibration_factor_deposition
-    ωˡ = divide(p3.arithmetic, coefficients.cloud_relaxation, coefficients.ξˡ)
-    ωⁱ = divide(p3.arithmetic, ℂᵈⁱᶠᶠ₁ * coefficients.dry_ice_relaxation, coefficients.ξⁱ) +
-         divide(p3.arithmetic, coefficients.coating_relaxation, coefficients.ξˡ)
+    ωˡ = @withmath p3.arithmetic coefficients.cloud_relaxation / coefficients.ξˡ
+    ωⁱ = @withmath p3.arithmetic ℂᵈⁱᶠᶠ₁ * coefficients.dry_ice_relaxation / coefficients.ξⁱ +
+                                 coefficients.coating_relaxation / coefficients.ξˡ
     return (; ωˡ, ωⁱ, ωᶜ = ωˡ + ωⁱ)
 end

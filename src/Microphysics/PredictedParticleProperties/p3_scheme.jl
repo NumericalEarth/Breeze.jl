@@ -47,7 +47,7 @@ end
 ##### cannot be selected with `@fastmath` in source: the macro is lexical and would not
 ##### reach the callees. Instead `FastArithmetic` chooses the device the kernel is compiled for
 ##### (see `p3_kernel_architecture` in `p3_driver.jl`). `ApproximateDivision` (in `Breeze.Utils`)
-##### changes the divisions alone, which the rate functions write as `divide(arithmetic, x, y)`.
+##### changes the divisions alone, which the rate functions write as `@withmath arithmetic x / y`.
 #####
 
 """

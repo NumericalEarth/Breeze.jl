@@ -6,7 +6,7 @@ using Breeze
 using Breeze.AtmosphereModels: AtmosphereModels, condensate_liquid_fraction, microphysical_velocities,
                                sedimentation_velocity
 using Breeze.Thermodynamics: MoistureMassFractions, LiquidIcePotentialTemperatureState
-using Breeze.Utils: ApproximateDivision, divide, safe_divide
+using Breeze.Utils: ApproximateDivision, divide, safe_divide, @withmath
 using Breeze.Microphysics.PredictedParticleProperties: AerosolActivation,
                                                        AerosolMode,
                                                        FastArithmetic,
@@ -944,6 +944,19 @@ end
         @test divide(ApproximateDivision(), 1, 3f0) === 1 / 3f0
         @test divide(ApproximateDivision(), 3f0, 7) === 3f0 / 7
         @test divide(ApproximateDivision(), 1.0, 3.0) === 1.0 / 3.0
+    end
+
+    @testset "@withmath" begin
+        # Every division written in the expression becomes `divide`, and nothing else changes
+        expansion = @macroexpand @withmath p3.arithmetic f(a / b) + c * (d / (e / 2))^2
+        @test count("divide", string(expansion)) == 3 && !occursin("/", string(expansion))
+
+        for arithmetic in (IEEEArithmetic(), ApproximateDivision(), FastArithmetic())
+            x, y, z = 3f0, 7f0, 11f0
+            @test (@withmath arithmetic (x + y) / max(y, z)) === divide(arithmetic, x + y, max(y, z))
+            @test (@withmath arithmetic x * y / z / y) === divide(arithmetic, divide(arithmetic, x * y, z), y)
+            @test (@withmath arithmetic x + y) === x + y
+        end
     end
 
     @testset "P3 tendency kernel reads the stored specific quantities [$FT]" for FT in (Float32, Float64)

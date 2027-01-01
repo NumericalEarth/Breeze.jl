@@ -51,13 +51,13 @@ is used.
     # DSD, shared with `cloud_terminal_velocities`.
     stokes_prefactor = cloud_stokes_prefactor(g, ρᴸ, η, parameters.floors, p3.arithmetic)
     𝕎ᶜˡ = cloud_mass_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ, p3.arithmetic)
-    cloud_mean_diameter = divide(p3.arithmetic, μᶜˡ + 4, λᶜˡ)
+    cloud_mean_diameter = @withmath p3.arithmetic (μᶜˡ + 4) / λᶜˡ
 
     # Riming impact parameter Ri = c Dᶜ |𝕎ⁱ - 𝕎ᶜˡ| / (T₀ - T): large drops striking
     # fast at weak supercooling pack dense rime. The supercooling floor keeps Ri
     # finite as T → T₀, and the clamp holds Ri inside the range the fit below covers.
     supercooling = min(-parameters.minimum_riming_supercooling, T - T₀)
-    inverse_supercooling = divide(p3.arithmetic, one(supercooling), supercooling)
+    inverse_supercooling = @withmath p3.arithmetic one(supercooling) / supercooling
     Ri = clamp(-(ℂʳⁱᵐᵉ₅ * cloud_mean_diameter) *
                abs(𝕎ⁱ - 𝕎ᶜˡ) * inverse_supercooling,
                ℂʳⁱᵐᵉ₆, ℂʳⁱᵐᵉ₇)
@@ -66,7 +66,7 @@ is used.
     # to preserve continuity and reach the configured maximum density at the
     # maximum impact parameter. Defaults recover 611 + 72.25 (Ri - 8).
     transition_density = ℂʳⁱᵐᵉ₉ + ℂʳⁱᵐᵉ₁₀ * ℂʳⁱᵐᵉ₁₂ + ℂʳⁱᵐᵉ₁₁ * ℂʳⁱᵐᵉ₁₂^2
-    slope = divide(p3.arithmetic, ℂʳⁱᵐᵉ₄ - transition_density, ℂʳⁱᵐᵉ₇ - ℂʳⁱᵐᵉ₁₂)
+    slope = @withmath p3.arithmetic (ℂʳⁱᵐᵉ₄ - transition_density) / (ℂʳⁱᵐᵉ₇ - ℂʳⁱᵐᵉ₁₂)
     ρ_rime_Ri = ifelse(
         Ri <= ℂʳⁱᵐᵉ₁₂,
         ℂʳⁱᵐᵉ₉ + ℂʳⁱᵐᵉ₁₀ * Ri + ℂʳⁱᵐᵉ₁₁ * Ri^2,
@@ -124,7 +124,7 @@ where `f1pr28 = ∫_{D≥9mm} m(D) N'(D) dD` (lookup table, Fl-blended mass),
     # Bound by available liquid: qlshd ≤ qwi / sink_limiting_timescale
     rate = max(0, rate)
     τ_safety = p3.process_rates.sink_limiting_timescale
-    rate = min(rate, divide(p3.arithmetic, qʷⁱ₊, τ_safety))
+    rate = @withmath p3.arithmetic min(rate, qʷⁱ₊ / τ_safety)
 
     return rate
 end
@@ -188,12 +188,12 @@ density `ρᵗʰ`.
     ℒᶠʳ₀ = fusion_latent_heat(constants, T₀)
     cˡ = constants.liquid.heat_capacity
     drop_temperature = max(T, parameters.homogeneous_freezing_temperature)
-    wet_growth = divide(p3.arithmetic, conduction + ℒˡ₀ * vapor_flux, ℒᶠʳ₀ + cˡ * (drop_temperature - T₀))
+    wet_growth = @withmath p3.arithmetic (conduction + ℒˡ₀ * vapor_flux) / (ℒᶠʳ₀ + cˡ * (drop_temperature - T₀))
 
     # Refreezing: the coating needs no warming.
     ℒⁱ = sublimation_latent_heat(constants, T)
     ℒᶠʳ = fusion_latent_heat(constants, T)
-    refreezing = divide(p3.arithmetic, conduction + ℒⁱ * vapor_flux, ℒᶠʳ)
+    refreezing = @withmath p3.arithmetic (conduction + ℒⁱ * vapor_flux) / ℒᶠʳ
 
     below_freezing = T < T₀
     return ifelse(below_freezing, max(0, wet_growth), zero(wet_growth)),
@@ -292,4 +292,4 @@ temperature gate here.
 end
 
 @inline refreezing_rate_from_capacity(p3, qʷⁱ, capacity) =
-    min(capacity, divide(p3.arithmetic, max(0, qʷⁱ), p3.process_rates.sink_limiting_timescale))
+    @withmath p3.arithmetic min(capacity, max(0, qʷⁱ) / p3.process_rates.sink_limiting_timescale)

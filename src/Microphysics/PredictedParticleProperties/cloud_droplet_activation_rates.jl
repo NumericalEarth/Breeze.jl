@@ -28,7 +28,7 @@ consistent with `limit_vapor_rates` and `prognostic_vapor_excess_adjustment`.
     droplet_mass = activated_droplet_mass(parameters, FT)
 
     # Target cloud mass for prescribed droplet concentration
-    qᶜˡ_target = divide(p3.arithmetic, Nᶜˡ, ρ) * droplet_mass
+    qᶜˡ_target = @withmath p3.arithmetic (Nᶜˡ / ρ) * droplet_mass
 
     # Deficit: how much mass is needed to reach the minimum
     deficit = max(0, qᶜˡ_target - max(0, qᶜˡ))
@@ -39,12 +39,12 @@ consistent with `limit_vapor_rates` and `prognostic_vapor_excess_adjustment`.
     ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
 
     # Limit by the available supersaturation
-    max_from_ss = max(0, divide(p3.arithmetic, qᵛ - qᵛ⁺ˡ, ξˡ))
-    rate = divide(p3.arithmetic, min(deficit, max_from_ss), parameters.sink_limiting_timescale)
+    max_from_ss = @withmath p3.arithmetic max(0, (qᵛ - qᵛ⁺ˡ) / ξˡ)
+    rate = @withmath p3.arithmetic min(deficit, max_from_ss) / parameters.sink_limiting_timescale
 
     # Only activate when supersaturated
     floors = parameters.floors
-    S = divide(p3.arithmetic, qᵛ - qᵛ⁺ˡ, max(qᵛ⁺ˡ, floors.saturation_mass_fraction))
+    S = @withmath p3.arithmetic (qᵛ - qᵛ⁺ˡ) / max(qᵛ⁺ˡ, floors.saturation_mass_fraction)
     ℂᶠᵒʳᵐ₃ = parameters.activation_supersaturation_threshold
     is_supersaturated = S > ℂᶠᵒʳᵐ₃
     return ifelse(is_supersaturated, rate, zero(FT))

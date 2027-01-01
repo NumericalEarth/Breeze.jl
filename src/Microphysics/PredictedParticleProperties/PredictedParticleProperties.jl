@@ -150,7 +150,7 @@ using Breeze.Utils: @adapt_architecture,
                     ApproximateDivision,
                     IEEEArithmetic,
                     chebyshev_gauss_nodes_weights,
-                    divide,
+                    @withmath,
                     jacobian_diameter_transform,
                     safe_divide,
                     transform_to_diameter

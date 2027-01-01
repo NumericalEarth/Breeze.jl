@@ -35,8 +35,8 @@ See `rain_quadrature.jl` for the table storage convention.
 """
 @inline function schmidt_ventilation_correction(ν, Dᵛ, ρ_correction, floors, arithmetic = IEEEArithmetic())
     FT = typeof(ν)
-    Sc = divide(arithmetic, ν, max(Dᵛ, FT(floors.divisor)))
-    return divide(arithmetic, cbrt(Sc) * sqrt(ρ_correction), sqrt(ν))
+    Sc = @withmath arithmetic ν / max(Dᵛ, FT(floors.divisor))
+    return @withmath arithmetic cbrt(Sc) * sqrt(ρ_correction) / sqrt(ν)
 end
 
 # The ρ-independent part `Sc^{1/3} / √ν` of the correction. It depends on the cell's
@@ -45,7 +45,7 @@ end
 # picks it up instead of re-deriving it at each of the ventilated rates.
 @inline function schmidt_viscosity_factor(ν, Dᵛ, floors, arithmetic = IEEEArithmetic())
     FT = typeof(ν)
-    return divide(arithmetic, cbrt(divide(arithmetic, ν, max(Dᵛ, FT(floors.divisor)))), sqrt(ν))
+    return @withmath arithmetic cbrt(ν / max(Dᵛ, FT(floors.divisor))) / sqrt(ν)
 end
 
 const TransportWithSchmidtFactor = NamedTuple{(:Dᵛ, :Kᵃ, :ν, :schmidt_factor)}
