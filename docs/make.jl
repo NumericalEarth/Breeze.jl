@@ -230,6 +230,7 @@ makedocs(
             "Overview" => "microphysics/microphysics_overview.md",
             "Warm-phase saturation adjustment" => "microphysics/warm_phase_saturation_adjustment.md",
             "Mixed-phase saturation adjustment" => "microphysics/mixed_phase_saturation_adjustment.md",
+            "Non-equilibrium cloud formation" => "microphysics/non_equilibrium_cloud_formation.md",
             "Predicted Particle Properties (P3)" => Any[
                 "Theory" => "microphysics/p3_theory.md",
                 "Usage" => "microphysics/p3_usage.md",
