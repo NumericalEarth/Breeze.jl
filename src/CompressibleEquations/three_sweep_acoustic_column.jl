@@ -42,16 +42,21 @@ function implicit_advection_factors(substepper, ::AdaptiveImplicitVerticalAdvect
     return (; β, a, t)
 end
 
-# The implicit advection acts on (ρθ)′★ − θᴸ ρ′★ (see `implicit_advection_substep!`)
-@inline eliminate_implicit_advection(i, j, k, grid, ::Nothing, ρθ′★, θᴸρ′★, χ⁻) = ρθ′★
+# The highest level whose row the implicit advection couples to another, zero in a column without any.
+# The explicit advection carries the whole flux where the vertical Courant number is small, so the sweeps
+# leave the levels above, and most columns, alone and load nothing of the factorization there. The
+# factorization stores it in `t` at the first level, which has no elimination ratio.
+@inline implicit_advection_top(i, j, ::Nothing) = 0
+@inline implicit_advection_top(i, j, factors) = unsafe_trunc(Int, @inbounds factors.t[i, j, 1])
 
-@inline function eliminate_implicit_advection(i, j, k, grid, factors, ρθ′★, θᴸρ′★, χ⁻)
-    @inbounds β = factors.β[i, j, k]
-    χ = ρθ′★ - θᴸρ′★
+# The implicit advection acts on χ = (ρθ)′★ − θᴸ ρ′★ (see `implicit_advection_substep!`)
+@inline eliminate_implicit_advection(i, j, k, grid, ::Nothing, χ, χ⁻) = χ
+
+@inline function eliminate_implicit_advection(i, j, k, grid, factors, χ, χ⁻)
     if k > 1
         @inbounds χ -= factors.a[i, j, k-1] * χ⁻
     end
-    return χ / β
+    return @inbounds χ / factors.β[i, j, k]
 end
 
 @inline substitute_implicit_advection(i, j, k, grid, ::Nothing, χ, χ⁺) = χ
@@ -62,9 +67,6 @@ end
     end
     return χ
 end
-
-@inline recover_advected_density(i, j, k, grid, ::Nothing, χ, θᴸ, ρ′★) = χ
-@inline recover_advected_density(i, j, k, grid, factors, χ, θᴸ, ρ′★) = @inbounds χ + θᴸ[i, j, k] * ρ′★
 
 # Under `LinearDecay` the vertical spacing is the reference spacing times a stretching that a column
 # keeps at all levels, Δz = Δr (1 − h / H): inverted once per column, it leaves no division per level.
@@ -129,6 +131,7 @@ end
     Az⁻¹ = Az⁻¹ᶜᶜᶜ(i, j, 1, grid)
     terrain = column_terrain_factors(i, j, grid, terrain, ρu′, ρv′)
     added_mass = column_added_mass(i, j, grid, added_mass)
+    advection_top = implicit_advection_top(i, j, advection_factors)
 
     @inbounds begin
         #####
@@ -166,7 +169,10 @@ end
             ρθ′ᵏ = ρθ′[i, j, k]
             ρ★ = ρ′ᵏ + Δτ * (Gˢρ[i, j, k] - ∇ʰ_M) - (F⁺ - F⁻) * Δz⁻¹ᶜ
             ρθ★ = ρθ′ᵏ + Δτ * (fθ * Gˢρᵡ[i, j, k] - ∇ʰ_θM) - (θF⁺ - θF⁻) * Δz⁻¹ᶜ
-            χ = eliminate_implicit_advection(i, j, k, grid, advection_factors, ρθ★, θᴸ[i, j, k] * ρ★, χ)
+            if k ≤ advection_top
+                χ = eliminate_implicit_advection(i, j, k, grid, advection_factors, ρθ★ - θᴸ[i, j, k] * ρ★, χ)
+                ρθ★ = χ
+            end
 
             p′ᵏ = Cᴸ[i, j, k] * ρθ′ᵏ
             ∂z_w⁺ = (wᵏ⁺ - wᵏ) * Δz⁻¹ᶜ
@@ -183,7 +189,7 @@ end
             end
 
             ρ′★[i, j, k] = ρ★
-            ρθ′★[i, j, k] = χ
+            ρθ′★[i, j, k] = ρθ★
             ρθ′ˢ⁻[i, j, k] = ρθ′ᵏ # stash old (ρθ)′ for the divergence damping
             avg.u[i, j, k] += ρu′[i, j, k]
             avg.v[i, j, k] += ρv′[i, j, k]
@@ -203,12 +209,16 @@ end
         ρ★⁺ = zero(grid)
         p★⁺ = zero(grid)
         φ = zero(grid)
+        χ = zero(grid)
 
         for k = Nz:-1:1
-            χ = substitute_implicit_advection(i, j, k, grid, advection_factors, ρθ′★[i, j, k], χ)
             ρ★ = ρ′★[i, j, k]
-            ρθ★ = recover_advected_density(i, j, k, grid, advection_factors, χ, θᴸ, ρ★)
-            ρθ′★[i, j, k] = ρθ★
+            ρθ★ = ρθ′★[i, j, k]
+            if k ≤ advection_top
+                χ = substitute_implicit_advection(i, j, k, grid, advection_factors, ρθ★, χ)
+                ρθ★ = χ + θᴸ[i, j, k] * ρ★
+                ρθ′★[i, j, k] = ρθ★
+            end
             p★ = Cᴸ[i, j, k] * ρθ★
 
             if k < Nz
@@ -374,6 +384,7 @@ end
         ρwⁱ⁻ = zero(grid) # through the face below cell k
         c⁻ = zero(grid)   # the entry of cell k in the row of the cell below
         β⁻ = one(grid)
+        top = 0
 
         for k = 1:Nz
             ρ⁺ = k < Nz ? ρ[i, j, k+1] : ρᵏ
@@ -391,10 +402,13 @@ end
                 t[i, j, k] = tᵏ
             end
 
+            top = ifelse(ρwⁱ⁻ == 0, top, k)
             ρ⁻ = ρᵏ
             ρᵏ = ρ⁺
             ρwⁱ⁻ = ρwⁱ⁺
         end
+
+        t[i, j, 1] = top # see `implicit_advection_top`
     end
 end
 

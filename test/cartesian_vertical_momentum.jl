@@ -52,8 +52,9 @@ function substep_model(FT, grid; pairing, column_solve = SeparateColumnLaunches(
                                                           launch_configuration)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization = pairing,
                                     reference_potential_temperature = 300)
+    # A cfl this small leaves part of the vertical advection to the implicit solve in most columns
     advection = implicit_advection ?
-        WENO(FT; time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(1//100))) : WENO(FT)
+        WENO(FT; time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl = FT(1//1000))) : WENO(FT)
 
     bounded = topology(grid, 1) === Bounded
     if bounded
@@ -167,6 +168,11 @@ push!(three_sweep_cases, (Float64, :inside, true, true))
 
     a, b = snapshot(prognostic_state(three_sweep)), snapshot(prognostic_state(separate))
     report_difference("three-sweep − separate $FT $name", a, b)
+    if implicit_advection
+        active = Array(three_sweep.timestepper.substepper.implicit_advection_solver.factors.β) .!= 1
+        @test count(active) > length(active) / 4
+        @test !all(active)
+    end
     @test all(all(isfinite, x) for x in a)
     @test maximum(abs, a.ρw) > 0.1
     # relative to the size of the field for the rounding of the state, which is not small next to ρw
