@@ -248,6 +248,10 @@ end
 # Column `c` of the batch, row `jᵇ` of it
 @inline batch_column(i, jᵇ, Nx) = i + (jᵇ - 1) * Nx
 
+# Its inverse: the `i` and the batch row `jᵇ` of batch column `c`
+@inline batch_column_i(c, Nx) = (c - 1) % Nx + 1
+@inline batch_column_row(c, Nx) = (c - 1) ÷ Nx + 1
+
 # The scratch of g point `g` of batch column `c`: the shortwave adding method's, and the longwave
 # solution's transmittance, upward source and entering downward flux in three of the same rows
 @inline shortwave_scratch(g, c, workspace) = ShortwaveColumnScratch(view(workspace.reflectance, g, c, :),

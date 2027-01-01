@@ -12,7 +12,7 @@ using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateColumnLaunches,
                                     added_mass_slope_threshold
 using Breeze.TerrainFollowingDiscretization: SlopeOutsideInterpolation, SlopeInsideInterpolation
 using Breeze.Thermodynamics: dry_air_gas_constant
-using Breeze.Utils: launch_with_register_cap!
+using Breeze.Utils: launch_with_register_limit!
 using GPUArraysCore: @allowscalar
 using Oceananigans
 using Oceananigans.Architectures: device
@@ -319,8 +319,8 @@ end
     @test ThreeSweepColumn().launch == ColumnLaunch(workgroup = (128, 1), maximum_registers = nothing)
     @test AdjointPressureFlux().launch == ColumnLaunch(workgroup = (128, 1), maximum_registers = 80)
     if default_arch isa GPU # the register cap comes from BreezeCUDAExt
-        cap = which(launch_with_register_cap!, Tuple{typeof(device(default_arch)), Any, Int, Tuple})
-        @test parentmodule(cap) !== parentmodule(launch_with_register_cap!)
+        cap = which(launch_with_register_limit!, Tuple{typeof(device(default_arch)), Any, Tuple, Int})
+        @test parentmodule(cap) !== parentmodule(launch_with_register_limit!)
     end
     @test_throws ArgumentError ThreeSweepColumn(workgroup = 16)
     @test_throws ArgumentError AdjointPressureFlux(workgroup = (128, 1, 1))

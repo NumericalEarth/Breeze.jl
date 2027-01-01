@@ -13,52 +13,49 @@ using InteractiveUtils: subtypes
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Update the radiative fluxes of `rtm` from the current model state when they are due; the
-computation itself is `_update_radiation!(rtm, model)`.
+Update the radiative fluxes of `rtm` from the current model state, by a full solve when one is
+due and between solves otherwise; the solve itself is `_update_radiation!(rtm, model)`. Called by
+`update_state!`.
 
-`update_state!` runs several times per time step: after each Runge-Kutta stage, and again after an
-operator-split update such as Kessler microphysics. Full radiation solves run
+The full solve runs at most once per time step; every other `update_state!` applies the cheap
+update between solves (see [`approximate_radiation_update!`](@ref)), once per Runge-Kutta stage.
+Only an `update_state!` at the start of a step (`start_of_step`) can solve: the one that
+ends the previous step, whose state is the one the next step starts from, and any `update_state!`
+between steps (model construction, `set!`, `run!`). It solves
 
-- at initialization: by every `update_state!` between steps at iteration 0 (`clock.stage == 1`),
-  that is model construction, `set!` and the preparation of the first step, which all see the
-  initial state;
-- during time stepping: once per iteration `n > 0` at which `rtm.schedule` actuates, by the
-  first-stage `update_state!` of the step that begins at `n` (the clock is then at stage 2 in
-  Breeze's Runge-Kutta steppers). The new fluxes enter from the second stage of that step. Later
-  stages, the end of the step and operator-split updates do not run scheduled solves.
+- at iteration 0, so the initial fluxes describe the initial state whatever the schedule;
+- when `rtm.schedule` actuates;
+- when the radiation cache is invalid, e.g. after a checkpoint restored without it.
 
 With `schedule = IterationInterval(80)` and `Δt = 7.5` s, the fluxes are computed from the initial
-state and then every 600 s, in the steps that begin at iterations 80, 160, …
+state and then every 600 s, from the states at iterations 80, 160, ….
 
-Every other `update_state!` updates the fluxes between solves instead (see
-[`update_radiation_between_solves!`](@ref)). A checkpoint restored without the radiation cache
-solves at the next `update_state!` outside a step, or else at the next first stage.
+Every `update_state!` calls `update_radiation!`, so a radiation type that wraps a
+`RadiativeTransferModel` extends this function, and `initialize_radiation_schedule!` so that a time
+schedule starts at the model's clock.
 
-Under Reactant the iteration is traced: `BreezeReactantExt` applies the scheduled update with a
-traced conditional, which requires a stateless schedule such as `IterationInterval`, and computes
-the initial fluxes in `Breeze.TimeSteppers.prepare_first_time_step!`
-(also called by `first_time_step!`), which a traced window calls before its loop of `time_step!`.
+The decision is a single `ReactantCore.traced_if`: an ordinary conditional natively, and a traced
+conditional under Reactant, where the iteration is traced and the schedule must be stateless, such
+as `IterationInterval`. The stage is not traced, so the stages within a step trace no solve.
 """
 function update_radiation!(rtm, model)
-    isnothing(rtm) && return nothing
-    due = radiation_update_due(rtm.schedule, model.clock, model) | !radiation_cache_is_valid(rtm)
-    conditionally_update_radiation!(due, rtm, model)
+    clock = model.clock
+    start_of_step(clock) || return approximate_radiation_update!(rtm, model)
+
+    due = (clock.iteration == 0) | rtm.schedule(model) | !radiation_cache_is_valid(rtm)
+
+    # `traced_if` is what `ReactantCore.@trace if` expands to, called directly because the macro's
+    # expansion boxes its result variable
+    traced_if(due, solve_radiation_branch, update_radiation_branch, (; rtm, model); track_numbers=Union{})
+
     return nothing
 end
 
-function radiation_update_due(schedule, clock, model)
-    initialization = clock.iteration == 0 && clock.stage == 1
-    return initialization || (clock.iteration > 0 && clock.stage == 2 && schedule(model))
-end
+solve_radiation_branch(args) = (solve_scheduled_radiation!(args.rtm, args.model), )
+update_radiation_branch(args) = (approximate_radiation_update!(args.rtm, args.model), )
 
-function conditionally_update_radiation!(due::Bool, rtm, model)
-    if due
-        solve_scheduled_radiation!(rtm, model)
-    else
-        update_radiation_between_solves!(rtm, model)
-    end
-    return nothing
-end
+# The stage is the next one to run; the last stage of a step resets it to 1.
+start_of_step(clock) = clock.stage == 1
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -157,6 +154,29 @@ function _update_radiation!(rtm::RadiativeTransferModel, model)
     complete_radiation_solve!(rtm, model)
     return nothing
 end
+
+# An all-sky radiation model and its clear-sky twin, solved for the same state (internal).
+# A backend may fuse the solve when `clear_sky_fusion_mismatch` returns `nothing` at construction.
+struct ClearSkyPair{A, C}
+    all_sky :: A
+    clear_sky :: C
+    fused :: Bool
+
+    ClearSkyPair(all_sky::A, clear_sky::C) where {A, C} =
+        new{A, C}(all_sky, clear_sky, isnothing(clear_sky_fusion_mismatch(all_sky, clear_sky)))
+end
+
+# Why a pair cannot be fused (a string), or `nothing` when it can.
+clear_sky_fusion_mismatch(all_sky, clear_sky) = "no fused solve for these radiation models"
+
+# The default: each sky by its own solve
+function solve_each_sky!(pair::ClearSkyPair, model)
+    _update_radiation!(pair.all_sky, model)
+    _update_radiation!(pair.clear_sky, model)
+    return nothing
+end
+
+_update_radiation!(pair::ClearSkyPair, model) = solve_each_sky!(pair, model)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -270,6 +290,73 @@ Base.show(io::IO, tables::CloudScatteringTables) =
 """
 $(TYPEDEF)
 
+The default `wavelength_integration` of [`EcCKDOptics`](@ref). The integral over wavelength of the
+fluxes is the weighted sum of the fluxes of the g points, each of which stands for the parts of the
+spectrum with similar absorption. Here the flux of every g point is stored, and the sum is taken after
+the sweep through the layers, by a separate kernel. Runs on every architecture.
+
+The fields set the GPU work groups, and change speed only, not results:
+- `g_point_workgroup`: the work group `(g points, columns, rows)` of the kernels that solve the
+  fluxes of the g points
+- `summed_columns_per_workgroup`: the columns of a work group of the sum over the g points
+- `g_points_per_tile`: the g points the sum reads through local memory at a time
+"""
+struct DeferredWavelengthIntegration
+    g_point_workgroup :: NTuple{3, Int}
+    summed_columns_per_workgroup :: Int
+    g_points_per_tile :: Int
+end
+
+# Measured, not derived: 32 g points of 16 columns ran the g-point kernels fastest in an AMIP
+# configuration (T63, 49 + 12 overlying layers, climate_32x32, Float32, A100: 10.6 vs 14.6 ms per
+# all-sky and clear-sky pair with 16 × 16). Two (8 + 1) × 128 local tiles of the sum, 9 KiB in
+# Float32, keep an A100 at full occupancy.
+DeferredWavelengthIntegration(; g_point_workgroup = (32, 16, 1),
+                                summed_columns_per_workgroup = 128,
+                                g_points_per_tile = 8) =
+    DeferredWavelengthIntegration(g_point_workgroup, summed_columns_per_workgroup, g_points_per_tile)
+
+"""
+$(TYPEDEF)
+
+A `wavelength_integration` of [`EcCKDOptics`](@ref) that sums the fluxes over the g points inline, as
+the sweep through the layers computes them, with the same g points and weights as
+[`DeferredWavelengthIntegration`](@ref). Each GPU work group holds all g points of a few columns, and
+the longwave response to the surface temperature comes from the same sweep as the fluxes. This is
+faster than the deferred sum. The fluxes agree with it to rounding but are not bitwise identical.
+
+It runs on a single `GPU()`, in a model that updates its radiation between solves and whose surface
+temperature can change. Anywhere else, including on a `CPU()`, the deferred sum runs. It needs a
+tabulated gas model with the gases of the ecCKD reference models, and stores a second set of absorption
+tables, merged into two gases.
+
+The fields set the GPU work groups, and change speed only:
+- `columns_per_workgroup`: the columns of a work group, which holds all of their g points
+- `faces_per_tile`: the faces whose fluxes go through local memory at a time, to be summed
+- `maximum_registers`: the registers per thread the CUDA compiler may use, or `nothing` for no limit
+- `merged_gas_model`: the absorption tables merged into two gases, built with the radiation model
+"""
+struct InlineWavelengthIntegration{R, G}
+    columns_per_workgroup :: Int
+    faces_per_tile :: Int
+    maximum_registers :: R
+    merged_gas_model :: G
+end
+
+# Measured on an A100 (750 × 75 columns of 134 layers, climate_32x32, Float32): fastest within noise.
+# The register limit matters most: with 256 × 256 columns of 94 layers a solve takes 55.6 ms with
+# 128 registers and 86.0 ms with no limit.
+InlineWavelengthIntegration(; columns_per_workgroup = 2, faces_per_tile = 8, maximum_registers = 128) =
+    InlineWavelengthIntegration(columns_per_workgroup, faces_per_tile, maximum_registers, nothing)
+
+Base.summary(::DeferredWavelengthIntegration) = "DeferredWavelengthIntegration()"
+Base.summary(::InlineWavelengthIntegration) = "InlineWavelengthIntegration()"
+Base.show(io::IO, integration::Union{DeferredWavelengthIntegration, InlineWavelengthIntegration}) =
+    print(io, summary(integration))
+
+"""
+$(TYPEDEF)
+
 Full-spectrum radiation with the ecCKD correlated-*k* gas optics of
 [Hogan & Matricardi (2022)](@cite HoganMatricardi2022), solved column by column by
 NumericalRadiation.jl. Can be used as the optics argument of [`RadiativeTransferModel`](@ref)
@@ -290,6 +377,9 @@ Fields:
   Planck-source tables of a gas model read from files, or `nothing` for NumericalRadiation's default.
   `NumericalRadiation.FixedBinarySearch()` has no data-dependent loop exit, which Reactant's
   while-loop raising needs to differentiate through the gas optics
+- `wavelength_integration`: how the fluxes of the g points are summed over wavelength:
+  [`DeferredWavelengthIntegration`](@ref) (the default) or [`InlineWavelengthIntegration`](@ref), faster on a
+  GPU, whose fluxes differ by rounding
 
 ```jldoctest
 julia> using Breeze
@@ -305,10 +395,11 @@ EcCKDOptics
 └── clouds: CloudScatteringTables(liquid=:mie_droplet, ice=:baum_general_habit_mixture)
 ```
 """
-struct EcCKDOptics{M, C, S} <: AbstractOptics
+struct EcCKDOptics{M, C, S, K} <: AbstractOptics
     gas_model :: M
     clouds :: C
     lookup_search :: S
+    wavelength_integration :: K
 end
 
 """
@@ -317,10 +408,12 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Construct [`EcCKDOptics`](@ref) with the reference `gas_model` (default `:climate_32x32`) and,
 for all-sky radiation, [`CloudScatteringTables`](@ref) as `clouds` (default `nothing`: clear sky).
 `lookup_search` (default `nothing`: NumericalRadiation's default) selects how the gas optics tables
-are bracketed.
+are bracketed. `wavelength_integration` (default [`DeferredWavelengthIntegration`](@ref)) can be
+[`InlineWavelengthIntegration`](@ref) for faster GPU kernels.
 """
-EcCKDOptics(gas_model = :climate_32x32; clouds = nothing, lookup_search = nothing) =
-    EcCKDOptics(gas_model, clouds, lookup_search)
+EcCKDOptics(gas_model = :climate_32x32; clouds = nothing, lookup_search = nothing,
+            wavelength_integration = DeferredWavelengthIntegration()) =
+    EcCKDOptics(gas_model, clouds, lookup_search, wavelength_integration)
 
 # Selectors and paths are shown as literals; a preloaded gas optics model by its summary
 optics_selector_string(x::Union{Symbol, AbstractString, NamedTuple}) = repr(x)
@@ -329,11 +422,13 @@ optics_selector_string(x) = summary(x)
 function Base.show(io::IO, optics::EcCKDOptics)
     print(io, "EcCKDOptics", "\n",
           "├── gas_model: ", optics_selector_string(optics.gas_model), "\n")
-    if isnothing(optics.lookup_search)
-        print(io, "└── clouds: ", optics.clouds)
-    else
-        print(io, "├── clouds: ", optics.clouds, "\n",
-                  "└── lookup_search: ", optics.lookup_search)
+    # The defaults are not shown
+    shown(option) = !(isnothing(option) || option isa DeferredWavelengthIntegration)
+    options = filter(shown ∘ last, (:lookup_search => optics.lookup_search,
+                                    :wavelength_integration => optics.wavelength_integration))
+    print(io, isempty(options) ? "└── " : "├── ", "clouds: ", optics.clouds)
+    for (n, (name, option)) in enumerate(options)
+        print(io, "\n", n == length(options) ? "└── " : "├── ", name, ": ", option)
     end
 end
 

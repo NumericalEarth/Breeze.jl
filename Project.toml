@@ -39,7 +39,7 @@ BreezeReactantExt = "Reactant"
 [compat]
 Adapt = "4.3.0"
 Artifacts = "<0.0.1, 1"
-CUDA = "5.9.1, 6"
+CUDA = "5.8.5, 5.9.1, 6"
 ClimaComms = "0.6"
 CloudMicrophysics = "0.47, 0.48, 0.49, 0.51, 0.52, 0.53"
 Dates = "<0.0.1, 1"

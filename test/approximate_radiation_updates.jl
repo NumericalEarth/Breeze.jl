@@ -1,7 +1,8 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: update_radiation_between_solves!, _update_radiation!, surface_temperature_bounds
+using Breeze.AtmosphereModels: approximate_radiation_update!, update_radiation!, _update_radiation!,
+                               surface_temperature_bounds
 using Breeze.CelestialMechanics: cos_solar_zenith_angle
 using Dates
 using GPUArraysCore: @allowscalar
@@ -9,7 +10,7 @@ using Oceananigans
 using Oceananigans.Units
 using Oceananigans: UpdateStateCallsite, prognostic_state, restore_prognostic_state!
 using Oceananigans.TimeSteppers: update_state!
-using Oceananigans.Utils: SpecifiedTimes
+using Oceananigans.Utils: SpecifiedTimes, next_actuation_time
 using Test
 
 # Load both radiation extensions
@@ -27,7 +28,9 @@ function radiating_column(grid; epoch = nothing,
                           clock = Clock(time=zero(eltype(grid))),
                           dynamics = nothing,
                           θ = z -> 300 + 5e-6 * z,
-                          qᵗ = z -> 0.020 * exp(-z / 3000))
+                          qᵗ = z -> 0.020 * exp(-z / 3000),
+                          wrap = identity,
+                          radiation_options...)
     constants = ThermodynamicConstants()
     if isnothing(dynamics) || dynamics === PrescribedDynamics
         reference_state = ReferenceState(grid, constants; base_pressure=101325, potential_temperature=300)
@@ -35,13 +38,32 @@ function radiating_column(grid; epoch = nothing,
     end
     radiation = RadiativeTransferModel(grid, optics, constants;
                                        surface_temperature, surface_emissivity = 0.98, surface_albedo = 0.1,
-                                       solar_position, schedule)
+                                       solar_position, schedule, radiation_options...) |> wrap
 
     microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium())
     model = AtmosphereModel(grid; dynamics, microphysics, radiation, clock, advection=nothing)
     set!(model; θ, qᵗ)
     return model
 end
+
+# A radiation type that wraps a radiative transfer model extends `update_radiation!`, and
+# `initialize_radiation_schedule!` so that a time schedule starts at the model's clock
+struct WrappedRadiation{F, S, R}
+    flux_divergence :: F
+    schedule :: S
+    radiative_transfer_model :: R
+end
+
+WrappedRadiation(rtm) = WrappedRadiation(rtm.flux_divergence, rtm.schedule, rtm)
+
+Breeze.AtmosphereModels.update_radiation!(radiation::WrappedRadiation, model) =
+    Breeze.AtmosphereModels.update_radiation!(radiation.radiative_transfer_model, model)
+
+Breeze.AtmosphereModels.initialize_radiation_schedule!(radiation::WrappedRadiation, clock) =
+    Breeze.AtmosphereModels.initialize_radiation_schedule!(radiation.radiative_transfer_model, clock)
+
+radiative_transfer_model(radiation) = radiation
+radiative_transfer_model(radiation::WrappedRadiation) = radiation.radiative_transfer_model
 
 solved_cosine(model) = Array(model.radiation.approximate_updates.solved_cos_zenith)
 
@@ -70,7 +92,7 @@ function longwave_update_and_solve(grid, optics, solved_temperature, updated_tem
     before = longwave_columns(radiation)
 
     set!(T₀, updated_temperature)
-    update_radiation_between_solves!(radiation, model)
+    approximate_radiation_update!(radiation, model)
     updated = longwave_columns(radiation)
 
     _update_radiation!(radiation, model)
@@ -95,16 +117,16 @@ drop(nt, names...) = (; (name => value for (name, value) in pairs(nt) if name �
 
     # The same final temperature gives the same fluxes however many updates reach it, even in Float32
     set!(T₀, 301)
-    update_radiation_between_solves!(radiation, model)
+    approximate_radiation_update!(radiation, model)
     single_update = longwave_columns(radiation)
     single_heating = column(radiation.flux_divergence)
     set!(T₀, 300)
-    update_radiation_between_solves!(radiation, model)
+    approximate_radiation_update!(radiation, model)
     @test longwave_columns(radiation) == before
 
     for n in 1:10000
         set!(T₀, FT(300) + FT(n) / FT(10000))
-        update_radiation_between_solves!(radiation, model)
+        approximate_radiation_update!(radiation, model)
     end
     @test longwave_columns(radiation) == single_update
     @test column(radiation.flux_divergence) == single_heating
@@ -115,11 +137,85 @@ drop(nt, names...) = (; (name => value for (name, value) in pairs(nt) if name �
     @test single_heating .- heating_before ≈ column(radiation.flux_divergence) .- heating_before rtol=sqrt(eps(FT))
 end
 
+@testset "InlineWavelengthIntegration [$(FT)]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    clouds = CloudScatteringTables()
+    wavelength_integration = InlineWavelengthIntegration()
+    @test EcCKDOptics().wavelength_integration isa DeferredWavelengthIntegration
+    @test endswith(sprint(show, EcCKDOptics()), "└── clouds: nothing")
+    @test endswith(sprint(show, EcCKDOptics(; wavelength_integration)), "├── clouds: nothing\n└── wavelength_integration: InlineWavelengthIntegration()")
+
+    # Columns of different temperature and cloud, in batches that overlap, at day and at night
+    grid = RectilinearGrid(default_arch, FT; size = (3, 5, 16), x = (0, 3kilometers), y = (0, 5kilometers), z = (0, 10kilometers))
+    θ(x, y, z) = 300 + x / 1000 + 5e-6 * z
+    qᵗ(x, y, z) = (0.014 + 0.002 * y / 1000) * exp(-z / 3000)
+
+    for cos_zenith in (0.6, 0.0)
+        deferred, inline = map((DeferredWavelengthIntegration(), wavelength_integration)) do wavelength_integration
+            T₀ = Field{Center, Center, Nothing}(grid)
+            set!(T₀, (x, y) -> 300 + y / 1000)
+            model = radiating_column(grid; optics = EcCKDOptics(; clouds, wavelength_integration), surface_temperature = T₀,
+                                     solar_position = FixedCosineZenith(cos_zenith), column_batches = 2, θ, qᵗ)
+            solved = Array(interior(model.radiation.flux_divergence))
+            set!(T₀, 305)
+            approximate_radiation_update!(model.radiation, model)
+            (; model.radiation, solved)
+        end
+
+        # Only a GPU runs the inline integration
+        @test deferred.radiation.longwave_solver.wavelength_integration isa DeferredWavelengthIntegration
+        @test (inline.radiation.longwave_solver.wavelength_integration isa InlineWavelengthIntegration) == (default_arch isa GPU)
+
+        rtol = 10sqrt(eps(FT))
+        @test maximum(abs, deferred.solved) > 0
+        @test deferred.solved ≈ inline.solved rtol = rtol
+        for name in (:upwelling_longwave_flux, :downwelling_longwave_flux, :upwelling_shortwave_flux, :downwelling_shortwave_flux)
+            a, b = (Array(interior(getproperty(r.radiation, name))) for r in (deferred, inline))
+            @test all(isfinite, b)
+            @test a ≈ b rtol = rtol
+        end
+        for name in (:upwelling_longwave_response, :downwelling_longwave_response)
+            a, b = (Array(interior(getproperty(r.radiation.approximate_updates, name))) for r in (deferred, inline))
+            @test a ≈ b rtol = FT(0.01)
+        end
+    end
+end
+
+@testset "A radiation solve writes only the faces of the grid: $(nameof(typeof(wavelength_integration))) [$(FT)]" for FT in test_float_types(),
+        wavelength_integration in (DeferredWavelengthIntegration(), InlineWavelengthIntegration())
+
+    Oceananigans.defaults.FloatType = FT
+    grid = radiation_column_grid(FT, 16, 10kilometers)
+    T₀ = Field{Center, Center, Nothing}(grid)
+    set!(T₀, 300)
+    model = radiating_column(grid; optics = EcCKDOptics(; wavelength_integration), surface_temperature = T₀,
+                             solar_position = FixedCosineZenith(0.6))
+    radiation = model.radiation
+    updates = radiation.approximate_updates
+    fields = (radiation.upwelling_longwave_flux, radiation.downwelling_longwave_flux,
+              radiation.upwelling_shortwave_flux, radiation.downwelling_shortwave_flux,
+              updates.upwelling_longwave_response, updates.downwelling_longwave_response)
+
+    # Levels below and above the faces of the grid hold a sentinel, which the solve must leave alone
+    sentinel = FT(-999)
+    foreach(field -> fill!(parent(field), sentinel), fields)
+    _update_radiation!(radiation, model)
+
+    Hz, Nz = grid.Hz, size(grid, 3)
+    for field in fields
+        levels = Array(parent(field))
+        @test size(levels, 3) == Nz + 1 + 2Hz
+        @test all(==(sentinel), levels[:, :, 1:Hz])
+        @test all(==(sentinel), levels[:, :, Hz+Nz+2:end])
+        @test !any(==(sentinel), Array(interior(field)))
+    end
+end
+
 @testset "Approximate radiation updates between solves [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
 
     @testset "Longwave fluxes follow the surface temperature: $(nameof(typeof(optics)))" for optics in
-            (GrayOptics(), ClearSkyOptics(), AllSkyOptics(), EcCKDOptics())
+            (GrayOptics(), ClearSkyOptics(), AllSkyOptics(), EcCKDOptics(), EcCKDOptics(wavelength_integration = InlineWavelengthIntegration()))
 
         grid = radiation_column_grid(FT, 16, 10kilometers)
         radiation, before, updated, solved = longwave_update_and_solve(grid, optics, 300, 305)
@@ -168,7 +264,7 @@ end
         @test top_downwelling_shortwave(radiation) ≈ -S₀ * cos_solar_zenith_angle(epoch, 0, 45) rtol = sqrt(eps(FT))
 
         model.clock.time = 45minutes
-        update_radiation_between_solves!(radiation, model)
+        approximate_radiation_update!(radiation, model)
         @test top_downwelling_shortwave(radiation) ≈ -S₀ * cos_solar_zenith_angle(epoch + Minute(45), 0, 45) rtol = sqrt(eps(FT))
     end
 
@@ -180,7 +276,7 @@ end
         @test all(iszero, column(radiation.downwelling_shortwave_flux))
 
         model.clock.time = 55minutes
-        update_radiation_between_solves!(radiation, model)
+        approximate_radiation_update!(radiation, model)
         μ₀ = cos_solar_zenith_angle(epoch + Minute(55), 0, 45)
         @test μ₀ > 0
         @test top_downwelling_shortwave(radiation) ≈ -radiation.solar_constant * μ₀ rtol = sqrt(eps(FT))
@@ -220,18 +316,19 @@ end
             model = radiating_column(grid; epoch, schedule, clock)
             @test solved_cosine(model) ≈ first_half_hour
 
-            # Actuate at the first listed time; the next solve is another half hour away.
+            # Actuate in the update that ends the step reaching the first listed time; the next solve is
+            # another half hour away.
             model.clock.time += ifelse(model.clock.time isa DateTime, Minute(30), 30minutes)
             model.clock.iteration = 1
-            model.clock.stage = 2
-            update_state!(model; compute_tendencies=false)
+            update_radiation!(model.radiation, model)
             @test solved_cosine(model) ≈ second_half_hour
             expected = -model.radiation.solar_constant * cos_solar_zenith_angle(epoch + Minute(30), 0, 45)
             @test top_downwelling_shortwave(model.radiation) ≈ expected rtol = sqrt(eps(FT))
 
             # Exhaust explicit times without trying to sample an infinite interval.
             model.clock.time += ifelse(model.clock.time isa DateTime, Hour(1), 1hours)
-            update_state!(model; compute_tendencies=false)
+            model.clock.iteration = 2
+            update_radiation!(model.radiation, model)
             @test all(isfinite, column(model.radiation.downwelling_shortwave_flux))
         end
 
@@ -341,7 +438,7 @@ end
         ω = 2π / solar_position.day_length
         Δt = 10
 
-        # Sunset falls 7 s into the solving step: SSP RK3's first stage is after it, the second before
+        # Sunset falls 7 s after the solve that ends the second step, within the third step
         model = radiating_column(grid; dynamics, solar_position, schedule=IterationInterval(2),
                                  clock=Clock(time=FT(6hours - 2Δt - 7)))
         for _ in 1:2
@@ -379,27 +476,29 @@ end
             time_step!(model, 10minutes; callbacks=[callback])
         end
 
-        # The first step solves again with its time step known, and the hourly schedule twice more.
-        # Along the terminator no stage finds sunlight its solve did not average over.
-        @test solves[] == 3
+        # The hourly schedule solves at the end of the sixth and twelfth steps. The window of the
+        # initial solve already ends at the first of them, so the first step does not solve again,
+        # and along the terminator no stage finds sunlight its solve did not average over.
+        @test solves[] == 2
         @test model.radiation.schedule.actuations == 2
     end
 
-    @testset "Fluxes follow every stage and the completed step" for dynamics in
-            (nothing, CompressibleDynamics(SplitExplicitTimeDiscretization()))
+    @testset "Fluxes follow every stage and the completed step ($wrap)" for dynamics in
+            (nothing, CompressibleDynamics(SplitExplicitTimeDiscretization())), wrap in (identity, WrappedRadiation)
         grid = radiation_column_grid(FT, 8, 10kilometers)
         solar_position = DiurnalSolarPosition(FT; latitude=0)
-        model = radiating_column(grid; dynamics, solar_position, clock=Clock(time=FT(5hours)))
+        model = radiating_column(grid; dynamics, solar_position, clock=Clock(time=FT(5hours)), wrap)
+        rtm = radiative_transfer_model(model.radiation)
         stages = Int[]
         function check_sun(model)
             push!(stages, model.clock.stage)
-            expected = -model.radiation.solar_constant * cos(2π * model.clock.time / solar_position.day_length)
-            @test top_downwelling_shortwave(model.radiation) ≈ expected rtol = sqrt(eps(FT))
+            expected = -rtm.solar_constant * cos(2π * model.clock.time / solar_position.day_length)
+            @test top_downwelling_shortwave(rtm) ≈ expected rtol = sqrt(eps(FT))
         end
         callback = Callback(check_sun, IterationInterval(1); callsite=UpdateStateCallsite())
         time_step!(model, 10; callbacks=[callback])
         @test stages == [1, 2, 3, 1]
-        @test model.radiation.schedule.actuations == 0 # every stage updates between solves
+        @test rtm.schedule.actuations == 0 # every stage updates between solves
     end
 
     @testset "Older checkpoints refresh missing radiation caches: $schedule_kind" for schedule_kind in (:hourly, :every_step)
@@ -409,9 +508,7 @@ end
         model = radiating_column(grid; solar_position, schedule=make_schedule())
         model.clock.time = FT(12hours)
         model.clock.iteration = 10
-        model.clock.stage = 2
-        update_state!(model; compute_tendencies=false)
-        model.clock.stage = 1
+        update_radiation!(model.radiation, model)
         saved = prognostic_state(model)
         without_cache = merge(saved, (; radiation=drop(saved.radiation, :approximate_updates, :cache_valid)))
         without_radiation = drop(saved, :radiation)
@@ -435,7 +532,13 @@ end
             for (restored_flux, expected_flux) in zip(longwave_columns(restored.radiation), longwave_columns(model.radiation))
                 @test restored_flux ≈ expected_flux rtol = sqrt(eps(FT))
             end
-            @test prognostic_state(restored.radiation.schedule) == schedule_state
+            # The update at the start of a step consults the schedule: an actuation due now is
+            # consumed by this solve, and a stateless schedule is unchanged
+            if schedule_kind === :hourly
+                @test next_actuation_time(restored.radiation.schedule) > restored.clock.time
+            else
+                @test prognostic_state(restored.radiation.schedule) == schedule_state
+            end
         end
     end
 

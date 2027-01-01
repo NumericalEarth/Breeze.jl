@@ -11,7 +11,6 @@ export sum_properties,
        chebyshev_gauss_nodes_weights,
        transform_to_diameter,
        jacobian_diameter_transform,
-       launch_with_register_cap!,
        @adapt_architecture,
        @regional
 
@@ -49,22 +48,6 @@ const TYPEDSIGNATURES_WITH_DEFAULTS_NO_RETURN =
     else
         DocStringExtensions.TYPEDSIGNATURES
     end
-
-#####
-##### Kernel launches
-#####
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Launch the kernel `loop!`, built for `backend` with a static workgroup and a static range, on the tuple
-`args`. On CUDA devices an integer `maximum_registers` caps the registers per thread (`BreezeCUDAExt`);
-other backends, and `maximum_registers = nothing`, launch the kernel without a cap.
-"""
-function launch_with_register_cap!(backend, loop!, maximum_registers, args::Tuple)
-    loop!(args...)
-    return nothing
-end
 
 #####
 ##### Sums of selected properties
@@ -293,5 +276,16 @@ macro regional(T)
         @inline Oceananigans.Utils._getregion(x::$T, r) = $T($(inner_args...))
     end
 end
+
+
+#####
+##### Kernel launch with a register limit
+#####
+
+# Launch the KernelAbstractions kernel `loop!` with `args`, asking the backend's compiler to use at most
+# `maximum_registers` registers per thread, or without a limit (`nothing`). KernelAbstractions has no
+# register option; backends that support one extend this in an extension (`BreezeCUDAExt`), and
+# elsewhere the kernel is launched as usual.
+launch_with_register_limit!(backend, loop!, args, maximum_registers) = loop!(args...)
 
 end # module Utils
