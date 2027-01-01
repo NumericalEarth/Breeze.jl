@@ -84,28 +84,28 @@ end
 
 @inline function final_prognostic_vapor_excess_tendency(
     ::ProcessRate{FT, DiagnosticVaporExcess}, 𝒰, qᵛ, qˡ, qⁱ, constants,
-    initial_vapor_excess, dt, vapor_to_liquid, vapor_to_ice, liquid_to_ice,
+    initial_vapor_excess, Δt, vapor_to_liquid, vapor_to_ice, liquid_to_ice,
     external_forcing, arithmetic = IEEEArithmetic()
 ) where FT
     return zero(qᵛ)
 end
 
-# The phase-change part re-diagnoses δqᵛ⁺ˡ after applying the process rates over `dt`.
-# That state is the host's, which does not see the dynamical forcing over `dt`, so the
+# The phase-change part re-diagnoses δqᵛ⁺ˡ after applying the process rates over `Δt`.
+# That state is the host's, which does not see the dynamical forcing over `Δt`, so the
 # external forcing is added explicitly as in Grabowski and Morrison (2008). Without it
 # the prognostic δqᵛ⁺ˡ sees only the phase-change sink, and the host's diagnosed
 # vapor excess grows until the G&M alignment ε / τ balances the forcing, at ~ forcing × τ.
 @inline function final_prognostic_vapor_excess_tendency(
     ::ProcessRate{FT, PrognosticVaporExcess}, 𝒰, qᵛ, qˡ, qⁱ, constants,
-    initial_vapor_excess, dt, vapor_to_liquid, vapor_to_ice, liquid_to_ice,
+    initial_vapor_excess, Δt, vapor_to_liquid, vapor_to_ice, liquid_to_ice,
     external_forcing, arithmetic = IEEEArithmetic()
 ) where FT
-    qᵛ_final = qᵛ - (vapor_to_liquid + vapor_to_ice) * dt
-    qˡ_final = qˡ + (vapor_to_liquid - liquid_to_ice) * dt
-    qⁱ_final = qⁱ + (vapor_to_ice + liquid_to_ice) * dt
+    qᵛ_final = qᵛ - (vapor_to_liquid + vapor_to_ice) * Δt
+    qˡ_final = qˡ + (vapor_to_liquid - liquid_to_ice) * Δt
+    qⁱ_final = qⁱ + (vapor_to_ice + liquid_to_ice) * Δt
     final_vapor_excess = vapor_excess_after_moisture_update(
         𝒰, qᵛ_final, qˡ_final, qⁱ_final, constants)
-    return divide(arithmetic, final_vapor_excess - initial_vapor_excess, dt) + external_forcing
+    return divide(arithmetic, final_vapor_excess - initial_vapor_excess, Δt) + external_forcing
 end
 
 # Phase 1 process rates: condensation, rain, deposition, and melting.
