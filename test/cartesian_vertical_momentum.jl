@@ -17,6 +17,7 @@ using Breeze.Thermodynamics: dry_air_gas_constant
 using Breeze.Utils: launch_with_register_limit!
 using GPUArraysCore: @allowscalar
 using Oceananigans
+using Oceananigans: UpdateStateCallsite
 using Oceananigans.Architectures: device
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: topology
@@ -49,7 +50,7 @@ bump(x, y) = 400 * exp(-((x - 600)^2 + (y + 400)^2) / 2000^2)
 
 function substep_model(FT, grid; pairing, vertical_update = SeparateVerticalKernels(), damped = true,
                         implicit_advection = false, timestepper = :AcousticRungeKutta3, moist = false,
-                        forward_weight = 0.65, degree = 1,
+                        forward_weight = 0.65, degree = 1, closure = nothing,
                         timestepper_kwargs = NamedTuple())
     damping = damped ? ThermalDivergenceDamping(coefficient = FT(0.1), damp_vertical = true) : NoDivergenceDamping()
     sponge = damped ? UpperSponge(damping_rate = 0.2, depth = 2000) : nothing
@@ -79,7 +80,7 @@ function substep_model(FT, grid; pairing, vertical_update = SeparateVerticalKern
 
     microphysics = moist ? SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()) : nothing
     model = AtmosphereModel(grid; dynamics, advection, boundary_conditions,
-                            timestepper, timestepper_kwargs, microphysics)
+                            timestepper, timestepper_kwargs, microphysics, closure)
 
     # `degree` is the length of a unit of the horizontal coordinates: 1 m, or about 1e5 m for degrees
     Lx, Lz = 10000 / degree, 5000
@@ -707,4 +708,46 @@ end
     # Against a reference at Δt = 1/16 s, an error ∝ Δt falls 5 times from Δt = 1 s to 1/4 s, one ∝ Δt² 17 times
     @test errors[1] > errors[2] > errors[3]
     @test errors[1] / errors[3] > (forward_weight == 0.5 ? 12 : 3.5)
+end
+
+#####
+##### A TKE closure with a subgrid distribution keeps the momentum before its implicit solve in the storage of the
+##### horizontal momentum tendencies. Over steep terrain too, the substeps must be done with the tendencies by then,
+##### and nothing may read what the closure leaves there
+#####
+
+steep_bump(x, y) = 1000 * exp(-((x - 600)^2 + (y + 400)^2) / 2000^2)
+
+@testset "TKE closure with a subgrid distribution over steep terrain, $timestepper" for timestepper in (:AcousticRungeKutta3, :MultirateInfinitesimalStep)
+    function stepped_state(overwrite)
+        model = substep_model(Float64, substep_grid(Float64, steep_bump); pairing = AdjointPressureFlux(),
+                              vertical_update = ThreeSweepColumn(), timestepper, moist = true,
+                              closure = SimplifiedHigherOrderClosure())
+        set!(model; ρe = 0.5)
+        @test model.timestepper.substepper.steep_terrain isa SteepTerrain
+
+        # Right before every evaluation of the tendencies
+        storage = (model.timestepper.Gⁿ.ρu, model.timestepper.Gⁿ.ρv)
+        largest = Float64[]
+        function visit_storage(model)
+            push!(largest, maximum(abs, interior(storage[1])))
+            overwrite && foreach(G -> fill!(parent(G), 1e10), storage)
+            return nothing
+        end
+        callbacks = [Callback(visit_storage, IterationInterval(1); callsite = UpdateStateCallsite())]
+        for _ in 1:3
+            time_step!(model, 2; callbacks)
+        end
+        return snapshot(merge(prognostic_state(model), (; ρe = model.tracers.ρe))), largest
+    end
+
+    state, largest = stepped_state(false)
+    @test all(field -> all(isfinite, field), state)
+    @test last(largest) > 5 # the momentum, about 10 kg m⁻² s⁻¹, and not its tendency
+
+    # A substep that took the momentum for its tendency would accelerate the wind by several m s⁻¹ every second
+    @test maximum(state.ρu ./ state.ρᵈ) < 15
+
+    overwritten_state, _ = stepped_state(true)
+    @test overwritten_state == state
 end
