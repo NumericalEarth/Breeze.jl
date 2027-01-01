@@ -114,14 +114,15 @@ end
 @testset "Traced MultirateInfinitesimalStep stages stay rolled and match CPU" begin
     Δt = 0.5
 
-    # The six stages of `:ConvexLinearMIS6` compile as one traced outer loop containing the inner
-    # acoustic loop (two `stablehlo.while` ops total) and match the unrolled CPU step.
+    # The first five stages of `:ConvexLinearMIS6` compile as one traced outer loop containing the
+    # inner acoustic loop, and the last stage after it with an acoustic loop of its own (three
+    # `stablehlo.while` ops total); the step matches the unrolled CPU step.
     cpu_model = multirate_model(6, CPU())
     time_step!(cpu_model, Δt)
 
     reactant_model = multirate_model(6)
     ir = string(Reactant.@code_hlo compile_options=compile_options time_step!(reactant_model, Δt))
-    @test length(collect(eachmatch(r"stablehlo\.while\b", ir))) == 2
+    @test length(collect(eachmatch(r"stablehlo\.while\b", ir))) == 3
 
     Reactant.@jit compile_options=compile_options time_step!(reactant_model, Δt)
     @test Reactant.to_number(reactant_model.clock.time) ≈ Δt
