@@ -284,7 +284,7 @@ struct P3ProcessRates{FT}
     # G&M (2008) bounded supersaturation adjustment, also folded into
     # `condensation` so vapor and cloud tendencies include it automatically.
     # Carried separately so callers/tests can inspect the G&M contribution.
-    # Sized as `ε / sink_limiting_timescale`, so dt = sink_limiting_timescale
+    # Sized as `ε / sink_limiting_timescale`, so Δt = sink_limiting_timescale
     # integrates the one-shot adjustment exactly (see
     # `prognostic_vapor_excess_adjustment`).
     prognostic_vapor_excess_adjustment :: FT

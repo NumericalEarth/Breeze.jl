@@ -284,7 +284,7 @@ struct ProcessRate{FT, VE, LF}
     maximum_ice_number_density :: FT         # ℂᵖʰᵃˢ₂ [1/m³]
 
     # Liquid fraction clipping threshold (Milbrandt et al. 2025)
-    # Fl < this: instantly freeze all qwi to rime; Fl > (1 - this): fully melt to rain.
+    # Fl < this: instantly freeze all qʷⁱ to rime; Fl > (1 - this): fully melt to rain.
     # Implemented as a relaxation drain over refreezing_timescale.
     liquid_fraction_clipping_threshold :: FT # ℂᵖʰᵃˢ₃ [-]
 

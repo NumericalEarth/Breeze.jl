@@ -141,7 +141,7 @@ end
     # Limit melting rate: physical heat-transfer rate is the true limiter.
     # Guard against numerical overflow with the sink limiting timescale.
     # The driver or time integrator must additionally limit melting to
-    # available ice per dt.
+    # available ice per sink limiting timescale.
     max_melt = @withmath p3.arithmetic qⁱ₊ / p3.process_rates.sink_limiting_timescale
     melt_rate = min(melt_rate, max_melt)
 

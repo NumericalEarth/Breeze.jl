@@ -58,8 +58,8 @@ where it asks for no more than half the cloud, and ``qᶜˡ + ε > 0`` where it 
 
 The returned ``rate = ε / τ`` is
 sized to `sink_limiting_timescale`, so one host step with
-``dt = sink_limiting_timescale`` reproduces the one-shot ``ε`` exactly. If
-the host integrates with ``dt ≠ τ`` the vapor-excess alignment relaxes over multiple
+``Δt = sink_limiting_timescale`` reproduces the one-shot ``ε`` exactly. If
+the host integrates with ``Δt ≠ τ`` the vapor-excess alignment relaxes over multiple
 steps rather than landing in one.
 
 When `vapor_excess = DiagnosticVaporExcess()`, dispatch bypasses the adjustment and the

@@ -401,11 +401,11 @@ full budget is:
 
 Gains from:
 - Partial melting (meltwater stays on ice as liquid coating)
-- Above-freezing cloud collection (qccoll: T > T₀, cloud → qʷⁱ)
-- Above-freezing rain collection (qrcoll: T > T₀, rain → qʷⁱ)
+- Above-freezing cloud collection (T > T₀, cloud → qʷⁱ)
+- Above-freezing rain collection (T > T₀, rain → qʷⁱ)
 - Wet growth cloud rerouting (qwgrth1c: excess collection → qʷⁱ)
 - Wet growth rain rerouting (qwgrth1r: excess collection → qʷⁱ)
-- Condensation onto the liquid coating (qcond,coat)
+- Condensation onto the liquid coating
 
 Loses from:
 - Shedding (liquid sheds to rain from D ≥ 9 mm particles)
@@ -459,7 +459,7 @@ When `vapor_excess = PrognosticVaporExcess()`, the G&M one-shot alignment is
 folded into `rates.condensation` (the M&G condensation rate plus the G&M
 contribution, which `rates.prognostic_vapor_excess_adjustment` also carries
 separately so it stays inspectable), so vapor and cloud tendencies pick it up
-automatically when integrated with `dt = sink_limiting_timescale`. See
+automatically when integrated with `Δt = sink_limiting_timescale`. See
 `prognostic_vapor_excess_adjustment`.
 """
 @inline function tendency_ρqᵛ(rates::P3ProcessRates, ρ)
