@@ -49,14 +49,16 @@ end
 @inline share_layout(layout::IndexLayout, a::AbstractField) = share_layout(layout, a.data)
 
 # Whether arrays can share a layout, to be asked on the host before a kernel shares it: the same
-# horizontal size and offsets, and a parent that holds the elements contiguously and nothing else
+# horizontal size and offsets, and a parent that holds the elements contiguously and nothing else, in a
+# number that a 32-bit index reaches
 horizontal_layout(a::AbstractField) = horizontal_layout(a.data)
 horizontal_layout(a::AbstractArray{<:Any, 3}) = (size(a, 1), size(a, 2), map(first, axes(a))...)
 
-owns_contiguous_storage(::Nothing) = true
-owns_contiguous_storage(a::AbstractField) = owns_contiguous_storage(a.data)
-owns_contiguous_storage(a::AbstractArray{<:Any, 3}) = size(parent(a)) == size(a) && parent(a) isa DenseArray
+has_shareable_storage(::Nothing) = true
+has_shareable_storage(a::AbstractField) = has_shareable_storage(a.data)
+has_shareable_storage(a::AbstractArray{<:Any, 3}) =
+    size(parent(a)) == size(a) && parent(a) isa DenseArray && length(a) ≤ typemax(Int32)
 
 have_same_layout(a, others...) =
-    all(owns_contiguous_storage, (a, others...)) &&
+    all(has_shareable_storage, (a, others...)) &&
     all(b -> isnothing(b) || horizontal_layout(b) == horizontal_layout(a), others)

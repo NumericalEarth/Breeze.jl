@@ -22,8 +22,8 @@
 
 using Oceananigans.Advection: implicit_vertical_velocityᶜᶜᶠ, vertical_scheme
 using Oceananigans.TimeSteppers: time_discretization
-using Oceananigans.Operators: Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ
-using Breeze.TerrainFollowingDiscretization: TerrainFollowingGrid
+using Oceananigans.Operators: Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ, Δr⁻¹ᵃᵃᶠ, σⁿ
+using Breeze.TerrainFollowingDiscretization: TerrainFollowingGrid, LinearDecay
 
 # What the terrain flux through the z-faces takes from the horizontal momentum of level k, and the
 # flux (ρ𝒰)′ through the interior face k from that of the levels below and above. (ρ𝒰)′ is
@@ -69,13 +69,18 @@ end
 end
 
 # Under `LinearDecay` the vertical spacing is the reference spacing times a stretching that a column
-# keeps at all levels, Δz = Δr (1 − h / H): inverted once per column, it leaves no division per level.
-# Other formulations, and grids without terrain, return `nothing` and take the grid's own spacing.
+# keeps at all levels, Δz = Δr (1 − h / H): inverted once per column or edge, it leaves no division per
+# level. Other formulations, and grids without terrain, return `nothing` and take the grid's own spacing.
 @inline inverse_stretching(i, j, grid) = nothing
 @inline inverse_stretching(i, j, grid::TerrainFollowingGrid) = inverse_stretching(i, j, grid, Center(), Center())
+@inline inverse_stretching(i, j, grid, ℓx, ℓy) = inverse_stretching(i, j, grid, grid.z.formulation, ℓx, ℓy)
+@inline inverse_stretching(i, j, grid, formulation, ℓx, ℓy) = nothing
+@inline inverse_stretching(i, j, grid, ::LinearDecay, ℓx, ℓy) = 1 / σⁿ(i, j, 1, grid, ℓx, ℓy, Center())
 
 @inline inverse_center_spacing(i, j, k, grid, ::Nothing) = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
 @inline inverse_center_spacing(i, j, k, grid, ς) = Δr⁻¹ᵃᵃᶜ(i, j, k, grid) * ς
+@inline inverse_face_spacing(i, j, k, grid, ::Nothing) = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
+@inline inverse_face_spacing(i, j, k, grid, ς) = Δr⁻¹ᵃᵃᶠ(i, j, k, grid) * ς
 
 # What `terrain_level_momentum` and `terrain_face_flux` read, with shared layouts where it has arrays
 @inline column_terrain(dynamics, center, xface, yface) = dynamics
@@ -185,7 +190,7 @@ end
                     dˢ⁻ * (∂z_w⁺ - ∂z_w⁻) * Δz⁻¹ᶠ -
                     abs(δτˢ⁻) * sponge_damping(i, j, k, grid, sponge) * wᵏ
                 # With an added mass: plus κ δτᵐ⁺ times the initial pressure force
-                f[i, j, k] = with_added_mass_term(fᵏ, added_mass_ratio(i, j, k, grid, added_mass), δτᵐ⁺ * qᵈ * ∂z_p′)
+                f[i, j, k] = with_added_mass_force(fᵏ, added_mass_ratio(i, j, k, grid, added_mass), δτᵐ⁺ * qᵈ * ∂z_p′)
             end
 
             ρ′★[i, j, k] = ρ★
@@ -226,7 +231,7 @@ end
                 ∂z_p★ = (p★⁺ - p★) * inverse_face_spacing(i, j, k+1, grid, ς)
                 fᵏ = f[i, j, k+1] - δτᵐ⁺ * qᵈ * (∂z_p★ + g * (ρ★⁺ + ρ★) / 2)
                 # With an added mass: less κ δτᵐ⁺ times the predictor's pressure force
-                fᵏ = with_added_mass_term(fᵏ, added_mass_ratio(i, j, k+1, grid, added_mass), - δτᵐ⁺ * qᵈ * ∂z_p★)
+                fᵏ = with_added_mass_force(fᵏ, added_mass_ratio(i, j, k+1, grid, added_mass), - δτᵐ⁺ * qᵈ * ∂z_p★)
                 φ = fᵏ * β⁻¹[i, j, k+1] - β⁻¹c[i, j, k+1] * φ
                 ρw′[i, j, k+1] = φ
             end
@@ -266,9 +271,6 @@ end
 
     return nothing
 end
-
-@inline with_added_mass_term(f, ::Nothing, term) = f
-@inline with_added_mass_term(f, κ, term) = f + κ * term
 
 # The solution of the interior face k: (ρw)′ and its share of the transport average. With an added
 # mass it is the flux through the face, and both are stored once the cells of the face are recovered.
@@ -365,8 +367,8 @@ end
 
 function factor_vertical_system!(vertical_update::ThreeSweepColumn, solver, args...)
     grid = solver.grid
-    launch_column_sweeps!(vertical_update, architecture(grid), grid, _factor_vertical_solver_from_lid!,
-                          solver.factors.β, solver.factors.a, solver.t, grid, args...)
+    launch_columns!(vertical_update.launch, grid, _factor_vertical_solver_from_lid!,
+                    solver.factors.β, solver.factors.a, solver.t, grid, args...)
     return nothing
 end
 
@@ -418,9 +420,9 @@ end
 function factor_implicit_advection_system!(vertical_update::ThreeSweepColumn, model, substepper, advection, Δτ)
     grid = model.grid
     solver = substepper.implicit_advection_solver
-    launch_column_sweeps!(vertical_update, architecture(grid), grid, _factor_implicit_advection_from_ground!,
-                          solver.factors.β, solver.factors.a, solver.t,
-                          grid, advection, substepper.vertical_velocity_cache, substepper.density_cache, Δτ)
+    launch_columns!(vertical_update.launch, grid, _factor_implicit_advection_from_ground!,
+                    solver.factors.β, solver.factors.a, solver.t,
+                    grid, advection, substepper.vertical_velocity_cache, substepper.density_cache, Δτ)
     return nothing
 end
 
@@ -440,29 +442,29 @@ function launch_three_sweep_column!(vertical_update, substepper, model, stage, a
     shares_layout = columns_share_layout(substepper, model, stage, factors)
     kernel! = shares_layout ? _three_sweep_shared_layout_column! : _three_sweep_acoustic_column!
 
-    launch_column_sweeps!(vertical_update, architecture(grid), grid, kernel!,
-                          substepper.momentum_perturbation.w,
-                          substepper.density_perturbation,
-                          substepper.density_potential_temperature_perturbation,
-                          substepper.momentum_perturbation.u,
-                          substepper.momentum_perturbation.v,
-                          substepper.density_predictor,
-                          substepper.density_potential_temperature_predictor,
-                          substepper.previous_density_potential_temperature_perturbation,
-                          substepper.time_averaged_velocities,
-                          substepper.vertical_solver_source_term,
-                          solver.factors.β, solver.factors.a, solver.t,
-                          factors,
-                          grid, model.dynamics, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻,
-                          substepper.linearization_pressure_coefficient,
-                          substepper.linearization_potential_temperature,
-                          g, dˢ⁻,
-                          model.timestepper.Gⁿ.ρᵈ, stage.Gˢρᵡ,
-                          substepper.thermodynamic_tendency_factor,
-                          substepper.vertical_momentum_tendency_factor,
-                          substepper.slow_vertical_momentum_tendency,
-                          substepper.sponge,
-                          substepper.added_mass)
+    launch_columns!(vertical_update.launch, grid, kernel!,
+                    substepper.momentum_perturbation.w,
+                    substepper.density_perturbation,
+                    substepper.density_potential_temperature_perturbation,
+                    substepper.momentum_perturbation.u,
+                    substepper.momentum_perturbation.v,
+                    substepper.density_predictor,
+                    substepper.density_potential_temperature_predictor,
+                    substepper.previous_density_potential_temperature_perturbation,
+                    substepper.time_averaged_velocities,
+                    substepper.vertical_solver_source_term,
+                    solver.factors.β, solver.factors.a, solver.t,
+                    factors,
+                    grid, model.dynamics, stage.Δτ, stage.δτᵐ⁺, stage.δτˢ⁻,
+                    substepper.linearization_pressure_coefficient,
+                    substepper.linearization_potential_temperature,
+                    g, dˢ⁻,
+                    model.timestepper.Gⁿ.ρᵈ, stage.Gˢρᵡ,
+                    substepper.thermodynamic_tendency_factor,
+                    substepper.vertical_momentum_tendency_factor,
+                    substepper.slow_vertical_momentum_tendency,
+                    substepper.sponge,
+                    substepper.added_mass)
     return nothing
 end
 

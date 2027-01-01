@@ -2,9 +2,9 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: field_advection_scheme, thermodynamic_density, thermodynamic_density_name
-using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateColumnLaunches, TwoSweepColumn, ThreeSweepColumn,
-                                    FusedHorizontalMomentumUpdate, LaunchConfiguration, prepare_fused_horizontal_momentum_update!,
-                                    fused_stage_damping, refresh_linearization_basic_state!,
+using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateColumnLaunches, ThreeSweepColumn, ColumnLaunch,
+                                    FusedHorizontalMomentumUpdate, prepare_fused_horizontal_momentum_update!,
+                                    fused_update_storage, substep_forces, refresh_linearization_basic_state!,
                                     acoustic_substep!, acoustic_recovered_vertical_momentum,
                                     factor_implicit_advection!, factor_vertical_solver!,
                                     launch_acoustic_predictors!, regional_substep_view,
@@ -29,13 +29,13 @@ using Test
 
 const pairings = (default = SlopeOutsideInterpolation(), inside = SlopeInsideInterpolation(), adjoint = AdjointPressureFlux())
 
-function substep_grid(FT, hill; Nx = 8, Ny = 6, Nz = 6, bounded = false, Lx = 10000, Lz = 5000)
+function substep_grid(FT, hill; Nx = 8, Ny = 6, Nz = 6, bounded = false, terrain = true, Lx = 10000, Lz = 5000)
     lateral = bounded ? Bounded : Periodic
     z_faces = FT[Lz * (k / Nz)^1.3 for k in 0:Nz]
-    z = TerrainFollowingVerticalDiscretization(z_faces; formulation = LinearDecay())
+    z = terrain ? TerrainFollowingVerticalDiscretization(z_faces; formulation = LinearDecay()) : z_faces
     grid = RectilinearGrid(default_arch, FT; size = (Nx, Ny, Nz), halo = (5, 5, 5),
                            x = (-Lx/2, Lx/2), y = (-Lx/2, Lx/2), z, topology = (lateral, lateral, Bounded))
-    materialize_terrain!(grid, hill)
+    terrain && materialize_terrain!(grid, hill)
     return grid
 end
 
@@ -93,73 +93,47 @@ prognostic_state(model) = (ρᵈ = model.dynamics.dry_density,
 
 snapshot(fields) = map(field -> Array(interior(field)), fields)
 
-# Signed statistics of a − b
+# Prints signed statistics of a − b, and returns the largest difference relative to the size of its field.
+# ρw is small next to the rounding of the state, which has the size of ρu.
 function report_difference(label, a::NamedTuple, b::NamedTuple)
-    worst = 0.0
-    for name in keys(a)
+    return maximum(keys(a)) do name
         δ = Float64.(a[name]) .- Float64.(b[name])
-        scale = maximum(abs, b[name])
+        scale = maximum(abs, name === :ρw ? b.ρu : b[name])
         @printf("    %-44s %-3s max %+.3e  min %+.3e  rms %.3e  bias %+.3e  (scale %.3e)\n",
                 label, name, maximum(δ), minimum(δ), sqrt(mean(abs2, δ)), mean(δ), scale)
-        worst = max(worst, maximum(abs, δ) / scale)
+        maximum(abs, δ) / scale
     end
-    return worst
 end
 
 # Every model compiles its own kernels, which takes about a minute on a GPU: fewer cases run there.
 gpu_or_cpu(gpu_cases, cpu_cases) = default_arch isa CPU ? cpu_cases : gpu_cases
 
-# Kernels with the same arithmetic agree bit for bit on a CPU. The compiler of a GPU contracts
-# multiplications and additions differently in two kernels, so there they agree to rounding.
-function same_arithmetic(a::NamedTuple, b::NamedTuple, FT)
-    tolerance = default_arch isa CPU ? 0 : 128 * eps(FT)
-    return all(keys(a)) do n
-        scale = n === :ρw ? maximum(abs, b.ρu) : maximum(abs, b[n]) # as large as the rounding of the state
-        maximum(abs, a[n] .- b[n]) <= tolerance * scale
-    end
-end
-
 total_mass(model) = @allowscalar sum(Array(interior(model.dynamics.dry_density)) .*
                                      [Vᶜᶜᶜ(i, j, k, model.grid) for i in 1:model.grid.Nx, j in 1:model.grid.Ny, k in 1:model.grid.Nz])
 
-# The column solve over terrain is that of a grid without terrain, in either form
-@testset "TwoSweepColumn matches SeparateColumnLaunches over terrain [$FT, $name]" for
-        (FT, name) in test_sweep([(Float32, :adjoint), (Float64, :inside), (Float64, :default), (Float64, :adjoint), (Float32, :default), (Float32, :inside)];
-                                 representatives = gpu_or_cpu(1, 3))
-
-    grid = substep_grid(FT, bump; bounded = name === :default)
-    kw = (; pairing = pairings[name], implicit_advection = true)
-    separate = substep_model(FT, grid; vertical_update = SeparateColumnLaunches(), kw...)
-    two_sweep = substep_model(FT, grid; vertical_update = TwoSweepColumn(), kw...)
-
-    for _ in 1:3
-        time_step!(separate, 2)
-        time_step!(two_sweep, 2)
-    end
-
-    a, b = snapshot(prognostic_state(two_sweep)), snapshot(prognostic_state(separate))
-    report_difference("two-sweep − separate $FT $name", a, b)
-    @test same_arithmetic(a, b, FT)
-    @test all(isfinite, a.ρw)
-    @test maximum(abs, a.ρw) > 0.1
-end
-
 # One launch for the predictors, the implicit advection, the (ρw)′ solve and the recovery: the same
 # equations with the (ρw)′ system factored from the lid down, so the results agree to rounding.
-three_sweep_cases = [(FT, name, implicit_advection, bounded)
+# `:flat` is a grid without terrain.
+three_sweep_cases = [(FT, name, implicit_advection, bounded, true)
                      for bounded in (true, false), implicit_advection in (true, false),
                          name in (:adjoint, :default), FT in (Float64, Float32)][:]
-three_sweep_cases = exhaustive_tests() ? three_sweep_cases : three_sweep_cases[gpu_or_cpu([1, 10], [1, 4, 7, 10])]
-push!(three_sweep_cases, (Float64, :inside, true, true))
+flat_cases = [(FT, :flat, implicit_advection, bounded, damped)
+              for FT in (Float32, Float64), damped in (true, false), implicit_advection in (true, false),
+                  bounded in (true, false)][:]
+if !exhaustive_tests()
+    three_sweep_cases = three_sweep_cases[gpu_or_cpu([1, 10], [1, 4, 7, 10])]
+    flat_cases = flat_cases[gpu_or_cpu([1], [1, 6, 12, 15])]
+end
+push!(three_sweep_cases, (Float64, :inside, true, true, true))
 
-@testset "ThreeSweepColumn matches SeparateColumnLaunches [$FT, $name, implicit advection = $implicit_advection, bounded = $bounded]" for
-        (FT, name, implicit_advection, bounded) in three_sweep_cases
+@testset "ThreeSweepColumn matches SeparateColumnLaunches [$FT, $name, implicit advection = $implicit_advection, bounded = $bounded, damped = $damped]" for
+        (FT, name, implicit_advection, bounded, damped) in vcat(three_sweep_cases, flat_cases)
 
-    grid = substep_grid(FT, bump; bounded)
-    kw = (; pairing = pairings[name], implicit_advection)
-    separate = substep_model(FT, grid; vertical_update = SeparateColumnLaunches(), kw...)
-    three_sweep = substep_model(FT, grid; vertical_update = ThreeSweepColumn(), kw...)
-    start = snapshot(prognostic_state(separate))
+    grid = substep_grid(FT, bump; bounded, terrain = name !== :flat)
+    kw = (; pairing = name === :flat ? nothing : pairings[name], implicit_advection, damped)
+    vertical_update = name === :flat ? ThreeSweepColumn(workgroup = (3, 2), maximum_registers = 96) : ThreeSweepColumn()
+    separate = substep_model(FT, grid; kw...)
+    three_sweep = substep_model(FT, grid; vertical_update, kw...)
 
     for _ in 1:3
         time_step!(separate, 2)
@@ -167,23 +141,17 @@ push!(three_sweep_cases, (Float64, :inside, true, true))
     end
 
     a, b = snapshot(prognostic_state(three_sweep)), snapshot(prognostic_state(separate))
-    report_difference("three-sweep − separate $FT $name", a, b)
     if implicit_advection
         active = Array(three_sweep.timestepper.substepper.implicit_advection_solver.factors.β) .!= 1
         @test count(active) > length(active) / 4
         @test !all(active)
     end
-    @test all(all(isfinite, x) for x in a)
     @test maximum(abs, a.ρw) > 0.1
-    # relative to the size of the field for the rounding of the state, which is not small next to ρw
-    for n in keys(a)
-        scale = n === :ρw ? maximum(abs, b.ρu) : maximum(abs, b[n])
-        @test maximum(abs, a[n] .- b[n]) < 1000 * eps(FT) * scale
-    end
+    @test report_difference("three-sweep − separate $FT $name", a, b) < 1000 * eps(FT)
 end
 
 # Over terrain steeper than `added_mass_slope_threshold` the column solve takes an added mass
-# (`bump`, of slope 0.12 on this grid, is below it at the default forward weight): the three solves still agree.
+# (`bump`, of slope 0.12 on this grid, is below it at the default forward weight): the two solves still agree.
 steep_bump(x, y) = 3 * bump(x, y)
 
 @testset "Column solves agree with the added mass of steep terrain [$FT, $name, bounded = $bounded]" for
@@ -193,25 +161,21 @@ steep_bump(x, y) = 3 * bump(x, y)
     grid = substep_grid(FT, steep_bump; bounded)
     kw = (; pairing = pairings[name], implicit_advection = true)
     separate = substep_model(FT, grid; vertical_update = SeparateColumnLaunches(), kw...)
-    two_sweep = substep_model(FT, grid; vertical_update = TwoSweepColumn(), kw...)
     three_sweep = substep_model(FT, grid; vertical_update = ThreeSweepColumn(), kw...)
-    @test all(model.timestepper.substepper.added_mass isa TerrainAddedMass for model in (separate, two_sweep, three_sweep))
+    @test all(model.timestepper.substepper.added_mass isa TerrainAddedMass for model in (separate, three_sweep))
 
-    for _ in 1:3, model in (separate, two_sweep, three_sweep)
+    for _ in 1:3, model in (separate, three_sweep)
         time_step!(model, 2)
     end
 
-    a, b, c = map(model -> snapshot(prognostic_state(model)), (two_sweep, separate, three_sweep))
-    report_difference("steep two-sweep − separate $FT $name", a, b)
-    report_difference("steep three-sweep − separate $FT $name", c, b)
-    @test all(all(isfinite, x) for x in c)
+    a, b = snapshot(prognostic_state(three_sweep)), snapshot(prognostic_state(separate))
     @test maximum(abs, b.ρw) > 0.1
-    @test same_arithmetic(a, b, FT)
-    for n in keys(c)
-        scale = n === :ρw ? maximum(abs, b.ρu) : maximum(abs, b[n])
-        @test maximum(abs, c[n] .- b[n]) < 1000 * eps(FT) * scale
-    end
+    @test report_difference("steep three-sweep − separate $FT $name", a, b) < 1000 * eps(FT)
 end
+
+# More elements than a 32-bit index reaches
+struct LongArray <: DenseArray{Float32, 3} end
+Base.size(::LongArray) = (2^11, 2^11, 2^9)
 
 @testset "Arrays with a shared layout read and write the same elements" begin
     CE = Breeze.CompressibleEquations
@@ -227,6 +191,7 @@ end
     end
     @test CE.have_same_layout(CenterField(grid), ZFaceField(grid), nothing)
     @test !CE.have_same_layout(CenterField(grid), XFaceField(grid))
+    @test !CE.have_same_layout(LongArray(), LongArray())
 end
 
 ground_sweep = [(FT, name, timestepper, moist)
@@ -257,13 +222,11 @@ end
 
 #####
 ##### `FusedHorizontalMomentumUpdate` forms the horizontal pressure force of `AdjointPressureFlux` in the
-##### momentum update, with one thread per grid point or per column, and caches and projects the
-##### bottom level alone. The operators are those of the default launch.
+##### momentum update, with one thread per column, and stores and constrains the bottom level alone.
+##### The operators are those of the default update.
 #####
 
-const fused_updates = (points = FusedHorizontalMomentumUpdate(columns = false, launch_configuration = LaunchConfiguration(workgroup = (3, 2, 1))),
-                     columns = FusedHorizontalMomentumUpdate(workgroup = (3, 2)),
-                     unfolded = FusedHorizontalMomentumUpdate(workgroup = (3, 2), stage_folds = false))
+const fused_update = FusedHorizontalMomentumUpdate(workgroup = (3, 2))
 
 function fused_update_grid(FT, sides, formulation)
     Nx, Ny, Nz = 8, 6, 6
@@ -287,7 +250,7 @@ fused_update_cases = [(FT, sides, formulation, damped, timestepper)
                         sides in ((Periodic, Periodic), (Bounded, Bounded)), FT in (Float64, Float32)][:]
 fused_update_cases = exhaustive_tests() ? fused_update_cases : fused_update_cases[gpu_or_cpu([11], [1, 4, 6, 11])]
 
-@testset "FusedHorizontalMomentumUpdate matches the default launch [$FT, $(nameof(sides[1])), $(nameof(typeof(formulation))), damped = $damped, $timestepper]" for
+@testset "FusedHorizontalMomentumUpdate matches the default update [$FT, $(nameof(sides[1])), $(nameof(typeof(formulation))), damped = $damped, $timestepper]" for
         (FT, sides, formulation, damped, timestepper) in fused_update_cases
 
     grid = fused_update_grid(FT, sides, formulation)
@@ -299,21 +262,17 @@ fused_update_cases = exhaustive_tests() ? fused_update_cases : fused_update_case
     b = snapshot(prognostic_state(reference))
     @test maximum(abs, b.ρw) > 0.1
 
-    for (form, horizontal_momentum_update) in pairs(fused_updates)
-        model = substep_model(FT, grid; horizontal_momentum_update, kw...)
-        for _ in 1:3
-            time_step!(model, 2)
-        end
-        a = snapshot(prognostic_state(model))
-        report_difference("fused $form − default $FT", a, b)
-        for n in keys(a)
-            scale = n === :ρw ? maximum(abs, b.ρu) : maximum(abs, b[n])
-            @test maximum(abs, a[n] .- b[n]) ≤ 1000 * eps(FT) * scale
-        end
+    model = substep_model(FT, grid; horizontal_momentum_update = fused_update, kw...)
+    @test !isnothing(fused_update_storage(model.dynamics))
+    for _ in 1:3
+        time_step!(model, 2)
     end
+    a = snapshot(prognostic_state(model))
+    @test report_difference("fused − default $FT", a, b) ≤ 1000 * eps(FT)
 end
 
-# On a `LatitudeLongitudeGrid` the area of an edge over its volume is not the inverse spacing, and the column kernel must take what `adjoint_pressure_gradient` takes.
+# On a `LatitudeLongitudeGrid` the area of an edge over its volume is not the inverse spacing, and the column
+# kernel must take what `adjoint_pressure_gradient` takes.
 function fused_update_sphere(FT, λ_topology, formulation)
     Nx, Ny, Nz = 8, 6, 6
     z = TerrainFollowingVerticalDiscretization(FT[5000 * (k / Nz)^1.3 for k in 0:Nz]; formulation)
@@ -344,69 +303,52 @@ sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[gpu_or_cpu([5], 
     b = snapshot(prognostic_state(reference))
     @test maximum(abs, b.ρw) > 0.1
 
-    for (form, horizontal_momentum_update) in pairs(fused_updates)
-        model = substep_model(FT, grid; horizontal_momentum_update, kw...)
-        # The column kernel is in use: a fallback to the point kernels fails here
-        storage = model.timestepper.substepper.horizontal_momentum_storage
-        @test isnothing(storage) == (form === :points)
-        for _ in 1:3
-            time_step!(model, 2)
-        end
-        a = snapshot(prognostic_state(model))
-        report_difference("sphere, fused $form − default $FT", a, b)
-        for n in keys(a)
-            scale = n === :ρw ? maximum(abs, b.ρu) : maximum(abs, b[n])
-            @test maximum(abs, a[n] .- b[n]) ≤ 1000 * eps(FT) * scale
-        end
+    model = substep_model(FT, grid; horizontal_momentum_update = fused_update, kw...)
+    @test !isnothing(fused_update_storage(model.dynamics)) # not the fallback to the default update
+    for _ in 1:3
+        time_step!(model, 2)
     end
+    a = snapshot(prognostic_state(model))
+    @test report_difference("sphere, fused − default $FT", a, b) ≤ 1000 * eps(FT)
 end
 
-@testset "FusedHorizontalMomentumUpdate arguments and fallbacks" begin
-    @test FusedHorizontalMomentumUpdate().column_workgroup == (128, 1)
-    @test FusedHorizontalMomentumUpdate().launch_configuration isa LaunchConfiguration
-    @test isnothing(FusedHorizontalMomentumUpdate(columns = false).column_workgroup)
+@testset "Column launches, and the fallback of FusedHorizontalMomentumUpdate" begin
+    @test ThreeSweepColumn().launch == ColumnLaunch(workgroup = (128, 1), maximum_registers = nothing)
+    @test FusedHorizontalMomentumUpdate().launch == ColumnLaunch(workgroup = (128, 1), maximum_registers = 80)
+    @test_throws ArgumentError ThreeSweepColumn(workgroup = 16)
     @test_throws ArgumentError FusedHorizontalMomentumUpdate(workgroup = (128, 1, 1))
-    @test_throws ArgumentError FusedHorizontalMomentumUpdate(launch_configuration = :fast)
     @test_throws ArgumentError FusedHorizontalMomentumUpdate(maximum_registers = 64.0)
-    @test_throws ArgumentError FusedHorizontalMomentumUpdate(stage_folds = :all)
-    @test FusedHorizontalMomentumUpdate().stage_folds == (tendency = true, damping = true)
-    @test FusedHorizontalMomentumUpdate(stage_folds = false).stage_folds == (tendency = false, damping = false)
+    @test_throws ArgumentError SplitExplicitTimeDiscretization(vertical_update = :three_sweep)
+    @test_throws ArgumentError SplitExplicitTimeDiscretization(horizontal_momentum_update = (128, 1))
 
-    # Other pairings take their own step, with the launch of the point kernels
+    # Other terrain discretizations take the default update, with the kernels of the reference
     FT = Float64
     grid = substep_grid(FT, bump)
     reference = substep_model(FT, grid; pairing = pairings.default)
-    fused = substep_model(FT, grid; pairing = pairings.default, horizontal_momentum_update = fused_updates.columns)
+    fused = substep_model(FT, grid; pairing = pairings.default, horizontal_momentum_update = fused_update)
+    @test isnothing(fused_update_storage(fused.dynamics))
     for _ in 1:2
         time_step!(reference, 2)
         time_step!(fused, 2)
     end
     a, b = snapshot(prognostic_state(fused)), snapshot(prognostic_state(reference))
-    @test same_arithmetic(a, b, FT)
-    @test isnothing(fused.timestepper.substepper.horizontal_momentum_storage)
-
-    # The column kernel takes two planes of new storage and no three-dimensional field
-    model = substep_model(FT, grid; pairing = pairings.adjoint,
-                           horizontal_momentum_update = fused_updates.columns)
-    storage = model.timestepper.substepper.horizontal_momentum_storage
-    @test keys(storage) == (:ground, :damping)
-    @test all(size(plane, 3) == 1 for plane in storage.ground)
+    @test report_difference("fallback − default", a, b) == 0
 
     # The damping coefficient is folded when the linearization is refreshed, and lasts until the next refresh
     for timestepper in (:MultirateInfinitesimalStep, :AcousticRungeKutta3)
         model = substep_model(FT, grid; pairing = pairings.adjoint, damped = true,
-                               timestepper, horizontal_momentum_update = fused_updates.columns)
+                               timestepper, horizontal_momentum_update = fused_update)
         s = model.timestepper.substepper
-        fold = s.horizontal_momentum_storage.damping
+        fold = fused_update_storage(model.dynamics).damping
         @test !fold.current
         time_step!(model, 2)
         @test fold.current
-        Γ = map(F -> Array(interior(F)), fused_stage_damping(model.dynamics))
+        Γ = map(F -> Array(interior(F)), substep_forces(model.dynamics))
         @test all(F -> all(isfinite, F) && maximum(abs, F) > 0, Γ)
-        prepare_fused_horizontal_momentum_update!(s.horizontal_momentum_storage, s, model)
+        prepare_fused_horizontal_momentum_update!(model.dynamics, s, model)
         @test fold.current
         time_step!(model, 2)
-        Γ′ = map(F -> Array(interior(F)), fused_stage_damping(model.dynamics))
+        Γ′ = map(F -> Array(interior(F)), substep_forces(model.dynamics))
         @test all(isfinite, Γ′.x) && (Γ′.x != Γ.x) # refreshed with the linearization of the new step
         refresh_linearization_basic_state!(s, model)
         @test !fold.current
@@ -494,7 +436,7 @@ function start_acoustic_stage!(model, Δτ)
                forcing_interval = 4Δτ)
     factor_implicit_advection!(model, s, advection, Δτ)
     factor_vertical_solver!(s, model.grid, model.dynamics, model.thermodynamic_constants, stage.δτᵐ⁺)
-    prepare_fused_horizontal_momentum_update!(s.horizontal_momentum_storage, s, model) # the zeroed tendencies, folded
+    prepare_fused_horizontal_momentum_update!(model.dynamics, s, model) # the zeroed tendencies, folded
     return stage, advection
 end
 
@@ -577,11 +519,9 @@ if default_arch isa CPU || exhaustive_tests() # these models are on the CPU, or 
     @test ΔẼ < 1e-12
 
     # The same with the horizontal pressure force formed in the momentum update
-    for (form, horizontal_momentum_update) in pairs(fused_updates)
-        ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional, horizontal_momentum_update)
-        @printf("    fused momentum update, %s: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", form, ΔE, ΔẼ)
-        @test ΔẼ < 1e-12
-    end
+    ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional, horizontal_momentum_update = fused_update)
+    @printf("    fused momentum update: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", ΔE, ΔẼ)
+    @test ΔẼ < 1e-12
 
     # The pairings whose pressure gradient is not the transpose of the terrain flux do not have the invariant
     @test drift.default[2] > 1e-4
@@ -594,11 +534,9 @@ end
     @test ΔẼ < 1e-12
     @test ΔE > 1e-3
 
-    for (form, horizontal_momentum_update) in pairs(fused_updates)
-        ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional = true, sphere = true, horizontal_momentum_update)
-        @printf("    sphere, fused momentum update, %s: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", form, ΔE, ΔẼ)
-        @test ΔẼ < 1e-12
-    end
+    ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional = true, sphere = true, horizontal_momentum_update = fused_update)
+    @printf("    sphere, fused momentum update: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", ΔE, ΔẼ)
+    @test ΔẼ < 1e-12
 end
 
 # A resting, stratified atmosphere over a steep ridge with a pressure reference that carries only

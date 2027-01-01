@@ -604,192 +604,97 @@ convert_acoustic_parameter(::Type{FT}, sponge::UpperSponge) where FT =
                 sponge.ramp, sponge.mask, sponge.damping_profile)
 
 #####
-##### Launch configuration of the horizontal momentum update
+##### How an acoustic substep launches its horizontal and vertical updates
 #####
 
 """
 $(TYPEDEF)
 
-A launch configuration for the explicit update of the horizontal momentum in the acoustic substep.
-Passed to [`SplitExplicitTimeDiscretization`](@ref) as `horizontal_momentum_update`. The kernels are those of the
-default launch (`horizontal_momentum_update = nothing`, Oceananigans' `launch!` with its 16 × 16 blocks):
-only the shape of the blocks and the register allocation change, so the results are identical.
+The launch of a kernel that takes one thread per column.
 
 Fields:
-- `workgroup`: the threads of a block, `(wx, wy, wz)`.
-- `maximum_registers`: a cap on the registers per thread of the momentum update on CUDA devices
-  (`nothing` for none). Ignored on other architectures.
+- `workgroup`: the columns of a block, `(wx, wy)`. Blocks are never larger than the grid; for a slice
+  in `y` take `(1, 128)`.
+- `maximum_registers`: a cap on the registers per thread on CUDA devices, `nothing` for none. With
+  fewer registers per thread more columns are in flight, until the compiler has to spill. The cap
+  changes the register allocation only. Other architectures ignore it.
 """
-struct LaunchConfiguration{W, R}
-    workgroup :: W
+struct ColumnLaunch{R}
+    workgroup :: Tuple{Int, Int}
     maximum_registers :: R
 end
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return a [`LaunchConfiguration`](@ref) with blocks of `workgroup` threads and a cap of
-`maximum_registers` registers per thread for the horizontal momentum update.
+Return a [`ColumnLaunch`](@ref).
 """
-function LaunchConfiguration(; workgroup = (128, 1, 1), maximum_registers = 96)
-    workgroup isa NTuple{3, Int} && all(>(0), workgroup) ||
-        throw(ArgumentError("`workgroup` must be a tuple of three positive integers (got $(workgroup))"))
+function ColumnLaunch(; workgroup = (128, 1), maximum_registers = nothing)
+    workgroup isa NTuple{2, Int} && all(>(0), workgroup) ||
+        throw(ArgumentError("`workgroup` must be a tuple of two positive integers (got $(workgroup))"))
 
     maximum_registers isa Union{Nothing, Int} ||
         throw(ArgumentError("`maximum_registers` must be `nothing` or an integer (got $(maximum_registers))"))
 
-    return LaunchConfiguration(workgroup, maximum_registers)
+    return ColumnLaunch(workgroup, maximum_registers)
 end
 
 """
 $(TYPEDEF)
 
 An opt-in form of the explicit update of the horizontal momentum in the acoustic substep for
-[`AdjointPressureFlux`](@ref), passed to
-[`SplitExplicitTimeDiscretization`](@ref) as `horizontal_momentum_update`.
+[`AdjointPressureFlux`](@ref), passed to [`SplitExplicitTimeDiscretization`](@ref) as
+`horizontal_momentum_update`.
 
-The horizontal pressure force of a substep is read by the update of the
-horizontal momentum alone, and the ground constraint changes its bottom level only. So the update
-forms the force itself: the bottom level is cached and constrained in two-dimensional launches, and
-no three-dimensional force is stored and reloaded.
+One thread per column forms the horizontal pressure force of the substep and applies it with the
+divergence damping, in place of one launch that stores the force and one that reads it. What is
+constant over a stage is folded into one field per component. The results agree with those of the
+default update to rounding.
 
-It holds no arrays: the acoustic substepper stores two planes for the constrained force of the bottom level.
+Other terrain discretizations, and grids with fewer than three levels, take the default update.
 
 Fields:
-- `launch_configuration`: the launch of the kernels with one thread per grid point, `nothing` or a
-  [`LaunchConfiguration`](@ref). Every other dynamics launches its momentum update with
-  it, unchanged.
-- `column_workgroup`: `nothing` for one thread per grid point, or the horizontal workgroup
-  `(wx, wy)` of a launch with one thread per column, which marches up the column and loads every
-  level of the pressure of a column once (grids with at least three levels).
-- `maximum_registers`: a cap on the registers per thread of the column kernel on CUDA devices
-  (`nothing` for none).
-- `stage_folds`: `(tendency, damping)`, whether the column kernel reads what is constant over a
-  stage from one field per component: the slow tendency less the stage pressure gradient,
-  written once per stage, and the coefficient of the divergence damping over the potential
-  temperature, written when the linearization is refreshed (once per outer step where the
-  time stepper freezes it for the step). The fields are force caches that are
-  idle meanwhile, so neither takes new storage. A fold costs one launch and saves loads and divisions in
-  every substep.
+- `launch`: the [`ColumnLaunch`](@ref) of the kernel, built from the keyword arguments of the constructor.
 """
-struct FusedHorizontalMomentumUpdate{L, W, R, F}
-    launch_configuration :: L
-    column_workgroup :: W
-    maximum_registers :: R
-    stage_folds :: F
+struct FusedHorizontalMomentumUpdate{L}
+    launch :: L
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return a [`FusedHorizontalMomentumUpdate`](@ref). `columns = true` takes one thread per column with blocks of
-`workgroup = (wx, wy)` threads, `columns = false` one thread per grid point launched with `launch_configuration`.
-`stage_folds` is `true`, `false` or `(; tendency, damping)`.
-"""
-function FusedHorizontalMomentumUpdate(; launch_configuration = LaunchConfiguration(), columns = true,
-                                       workgroup = (128, 1), maximum_registers = 80, stage_folds = true)
-    launch_configuration isa Union{Nothing, LaunchConfiguration} ||
-        throw(ArgumentError("`launch_configuration` must be `nothing` or a `LaunchConfiguration`"))
-
-    workgroup isa NTuple{2, Int} && all(>(0), workgroup) ||
-        throw(ArgumentError("`workgroup` must be a tuple of two positive integers (got $(workgroup))"))
-
-    maximum_registers isa Union{Nothing, Int} ||
-        throw(ArgumentError("`maximum_registers` must be `nothing` or an integer (got $(maximum_registers))"))
-
-    stage_folds isa Bool && (stage_folds = (tendency = stage_folds, damping = stage_folds))
-    stage_folds isa NamedTuple{(:tendency, :damping), Tuple{Bool, Bool}} ||
-        throw(ArgumentError("`stage_folds` must be a Bool or `(; tendency, damping)` of Bools (got $(stage_folds))"))
-
-    column_workgroup = columns ? workgroup : nothing
-    return FusedHorizontalMomentumUpdate(launch_configuration, column_workgroup, maximum_registers, stage_folds)
-end
-
-#####
-##### Column solve of the acoustic substep
-#####
+FusedHorizontalMomentumUpdate(; maximum_registers = 80, kw...) =
+    FusedHorizontalMomentumUpdate(ColumnLaunch(; maximum_registers, kw...))
 
 """
 $(TYPEDEF)
 
-How an acoustic substep launches its vertical update: the right-hand side of the ``(ρw)′``
-tridiagonal system, its solve, and the recovery of ``ρ′`` and ``(ρθ)′`` from the solution.
+How an acoustic substep launches its vertical update: the predictors, the right-hand side of the
+``(ρw)′`` tridiagonal system, its solve, and the recovery of ``ρ′`` and ``(ρθ)′`` from the solution.
 """
 abstract type AcousticVerticalUpdate end
 
 """
 $(TYPEDEF)
 
-The default [`AcousticVerticalUpdate`](@ref): one launch over all faces for the right-hand side, one
-column launch for the tridiagonal substitution, and one launch over all cells for the recovery.
+The default [`AcousticVerticalUpdate`](@ref): separate launches for the predictors, the right-hand
+side, the tridiagonal substitution and the recovery.
 """
 struct SeparateColumnLaunches <: AcousticVerticalUpdate end
 
 """
 $(TYPEDEF)
 
-An [`AcousticVerticalUpdate`](@ref) with one thread per column, which sweeps the column twice. The
-upward sweep forms the right-hand side of the ``(ρw)′`` system at each face, carrying the values of
-the level below, and eliminates it with the factorization stored for the stage. The downward sweep
-substitutes back, recovers ``ρ′`` and ``(ρθ)′`` and accumulates the transport average. The
-right-hand side is never stored, and each array is loaded once per level. The arithmetic is that of
-[`SeparateColumnLaunches`](@ref), operation for operation: on a CPU the results are identical.
+An [`AcousticVerticalUpdate`](@ref) in one launch with one thread per column, which sweeps the column
+three times: up for the predictors and their implicit vertical advection, down for the right-hand
+side of the ``(ρw)′`` system and its elimination, up for the solution and the recovery of ``ρ′`` and
+``(ρθ)′``. The results agree with those of [`SeparateColumnLaunches`](@ref) to rounding.
 
 Fields:
-- `workgroup`: the horizontal workgroup `(wx, wy)` of the launch, the threads of a block on a GPU, by
-  default `(128, 1)`. Blocks are never larger than the grid; for a slice in `y` take `(1, 128)`.
-- `maximum_registers`: a cap on the registers per thread of the compiled kernel on CUDA devices;
-  `nothing` (default) leaves the allocation to the compiler. The cap changes the register
-  allocation only, not the instructions: with fewer registers per thread more columns are in
-  flight. Ignored on other architectures.
-
-On a GPU the results differ from those of [`SeparateColumnLaunches`](@ref) in the last bits, since
-the device's compiler contracts multiplications and additions differently in the two kernels.
+- `launch`: the [`ColumnLaunch`](@ref) of the kernels, built from the keyword arguments of the constructor.
 """
-struct TwoSweepColumn{W, R} <: AcousticVerticalUpdate
-    workgroup :: W
-    maximum_registers :: R
+struct ThreeSweepColumn{L} <: AcousticVerticalUpdate
+    launch :: L
 end
 
-function validate_column_launch(workgroup, maximum_registers)
-    workgroup isa NTuple{2, Int} && all(>(0), workgroup) ||
-        throw(ArgumentError("`workgroup` must be a tuple of two positive integers (got $(workgroup))"))
-
-    maximum_registers isa Union{Nothing, Int} ||
-        throw(ArgumentError("`maximum_registers` must be `nothing` or an integer (got $(maximum_registers))"))
-
-    return nothing
-end
-
-function TwoSweepColumn(; workgroup=(128, 1), maximum_registers=nothing)
-    validate_column_launch(workgroup, maximum_registers)
-    return TwoSweepColumn(workgroup, maximum_registers)
-end
-
-"""
-$(TYPEDEF)
-
-An [`AcousticVerticalUpdate`](@ref) with one thread per column that also takes in the predictors of the
-substep and their implicit vertical advection, so that everything after the update of the
-horizontal momentum is one launch. It sweeps the column three times: up for the predictors, down for
-the right-hand side of the ``(ρw)′`` system and its elimination, up for the solution and the recovery
-of ``ρ′`` and ``(ρθ)′``.
-
-The equations are those of [`SeparateColumnLaunches`](@ref), and the results agree to rounding.
-
-Fields:
-- `workgroup`: the horizontal workgroup `(wx, wy)` of the launch, as in [`TwoSweepColumn`](@ref).
-- `maximum_registers`: a cap on the registers per thread on CUDA devices, as in [`TwoSweepColumn`](@ref).
-"""
-struct ThreeSweepColumn{W, R} <: AcousticVerticalUpdate
-    workgroup :: W
-    maximum_registers :: R
-end
-
-function ThreeSweepColumn(; workgroup=(128, 1), maximum_registers=nothing)
-    validate_column_launch(workgroup, maximum_registers)
-    return ThreeSweepColumn(workgroup, maximum_registers)
-end
+ThreeSweepColumn(; kw...) = ThreeSweepColumn(ColumnLaunch(; kw...))
 
 """
 $(TYPEDEF)
@@ -804,11 +709,9 @@ solve, an acoustic `damping` strategy such as
 [`ThermalDivergenceDamping`](@ref), an optional [`UpperSponge`](@ref), a
 `substep_distribution` such as [`ProportionalSubsteps`](@ref), and a `vertical_update`, the
 [`AcousticVerticalUpdate`](@ref) that launches the vertically implicit part of a substep
-([`SeparateColumnLaunches`](@ref) by default, [`TwoSweepColumn`](@ref) or
-[`ThreeSweepColumn`](@ref)).
-`horizontal_momentum_update` launches the explicit update of the horizontal momentum
-(`nothing`, Oceananigans' `launch!`, by default, a [`LaunchConfiguration`](@ref), or a
-[`FusedHorizontalMomentumUpdate`](@ref)).
+([`SeparateColumnLaunches`](@ref) by default, or [`ThreeSweepColumn`](@ref)).
+`horizontal_momentum_update` selects the form of the explicit update of the horizontal momentum
+(`nothing` by default, or a [`FusedHorizontalMomentumUpdate`](@ref)).
 
 Over terrain the substeps advance the Cartesian vertical momentum ``ρw``, which feels vertical
 forces only. The flux through the coordinate surfaces is diagnosed once per substep by applying the
@@ -870,9 +773,8 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
     vertical_update isa AcousticVerticalUpdate ||
         throw(ArgumentError("`vertical_update` must be an `AcousticVerticalUpdate`"))
 
-    horizontal_momentum_update isa Union{Nothing, LaunchConfiguration, FusedHorizontalMomentumUpdate} ||
-        throw(ArgumentError("`horizontal_momentum_update` must be `nothing`, a `LaunchConfiguration` " *
-                            "or a `FusedHorizontalMomentumUpdate`"))
+    horizontal_momentum_update isa Union{Nothing, FusedHorizontalMomentumUpdate} ||
+        throw(ArgumentError("`horizontal_momentum_update` must be `nothing` or a `FusedHorizontalMomentumUpdate`"))
 
     return SplitExplicitTimeDiscretization(
         substeps,

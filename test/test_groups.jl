@@ -56,7 +56,6 @@ const TEST_GROUPS = Dict(
         "terrain_following_split_explicit",
         "turbulence_closures",
         "cartesian_vertical_momentum",
-        "two_sweep_acoustic_column",
         "utils",
         "vertical_diffusion",
         "yin_yang",

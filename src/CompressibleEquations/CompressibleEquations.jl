@@ -44,9 +44,8 @@ export
     MonolithicFirstStage,
     AcousticVerticalUpdate,
     SeparateColumnLaunches,
-    TwoSweepColumn,
     ThreeSweepColumn,
-    LaunchConfiguration,
+    ColumnLaunch,
     FusedHorizontalMomentumUpdate,
     AcousticDampingStrategy,
     NoDivergenceDamping,
@@ -111,9 +110,9 @@ const CompressibleModel = AtmosphereModel{<:CompressibleDynamics}
 include("compressible_density_tendency.jl")
 include("compressible_time_stepping.jl")
 include("tridiagonal_column_batches.jl")
+include("column_launches.jl")
 include("shared_layout_arrays.jl")
 include("acoustic_substepping.jl")
-include("two_sweep_acoustic_column.jl")
 include("three_sweep_acoustic_column.jl")
 include("terrain_compressible_physics.jl")
 include("adjoint_pressure_flux.jl")

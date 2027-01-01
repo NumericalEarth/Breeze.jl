@@ -168,9 +168,9 @@ function compute_contravariant_velocity!(model::TerrainCompressibleModel)
     ρw̃ = dynamics.contravariant_vertical_momentum
 
     launch!(arch, grid, :xyz,
-            terrain_transport_kernel(dynamics),
+            _compute_contravariant_velocity!,
             w̃, ρw̃,
-            grid, model.momentum, dynamics.dry_density)
+            grid, dynamics, model.momentum, dynamics.dry_density)
 
     # The terrain kinematic BC (w̃ = 0 at the surface) is enforced declaratively:
     # `ρw` carries a NormalFlow bottom BC ρw|₁ = slopeₓ·ρu + slopeᵧ·ρv (see
@@ -184,24 +184,11 @@ function compute_contravariant_velocity!(model::TerrainCompressibleModel)
     return nothing
 end
 
-terrain_transport_kernel(::TerrainCompressibleDynamics) = _compute_contravariant_velocity!
-
-@kernel function _compute_contravariant_velocity!(w̃, ρw̃, grid, momentum, density)
+@kernel function _compute_contravariant_velocity!(w̃, ρw̃, grid, dynamics, momentum, density)
     i, j, k = @index(Global, NTuple)
 
-    # Terrain slopes (∂z/∂x, ∂z/∂y)_r at (Center, Center, Face), from the grid
-    # operator (which carries the formulation decay).
-    slope_x = terrain_slope_x_ccf(i, j, k, grid)
-    slope_y = terrain_slope_y_ccf(i, j, k, grid)
-
-    # Momentum interpolated to (Center, Center, Face).
-    # ρu is at (Face, Center, Center) → ℑx then ℑz to (Center, Center, Face)
-    ρu_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, momentum.ρu)
-    ρv_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, momentum.ρv)
-    @inbounds ρw_ccf = momentum.ρw[i, j, k]
-
     # Contravariant vertical momentum (primary quantity)
-    ρw̃_ijk = ρw_ccf - slope_x * ρu_ccf - slope_y * ρv_ccf
+    ρw̃_ijk = transport_ρw(i, j, k, grid, dynamics, momentum.ρu, momentum.ρv, momentum.ρw)
 
     # Diagnose velocity from momentum for discrete consistency: ρ_face · w̃ ≡ ρw̃
     ρ_ccf = ℑzᵃᵃᶠ(i, j, k, grid, density)

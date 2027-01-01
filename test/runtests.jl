@@ -78,7 +78,6 @@ if Sys.isapple() && get(ENV, "GITHUB_ACTIONS", "false") == "true"
             "post_loop_scalar_tendencies",
             "terrain_following_latlon",
             "terrain_following_split_explicit",
-            "two_sweep_acoustic_column",
             "yin_yang",
         ]
         append!(serial, filter(in(keys(testsuite)), memory_heavy_tests))

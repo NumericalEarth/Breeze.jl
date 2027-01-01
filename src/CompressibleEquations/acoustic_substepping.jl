@@ -105,10 +105,10 @@ Fields:
 - `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
   on other grids.
-- `horizontal_momentum_storage`: what a `FusedHorizontalMomentumUpdate` with one thread per column stores (see
-  `horizontal_momentum_storage`); `nothing` for every other update.
+- `added_mass`: the added mass of the terrain flux in the column solve, over steep terrain
+  (see `TerrainAddedMass`); `nothing` elsewhere.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, HS, AM}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, AM}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -158,7 +158,6 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     implicit_advection_solver :: IS               # factorized solver of the (ρθ)′ implicit-advection system, factored per stage; `nothing` without AIVA
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
     stage_pressure_gradient :: PG                 # stage-entry ∂p/∂x, ∂p/∂y, computed once per stage on terrain grids; `nothing` on other grids
-    horizontal_momentum_storage :: HS             # of a column `FusedHorizontalMomentumUpdate`, else `nothing`
     added_mass :: AM                              # `TerrainAddedMass` over steep terrain, else `nothing`
 end
 
@@ -198,7 +197,6 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.implicit_advection_solver),
                        adapt(to, a.seam_face_velocities),
                        adapt(to, a.stage_pressure_gradient),
-                       adapt(to, a.horizontal_momentum_storage),
                        a.added_mass)
 
 @regional AcousticSubstepper
@@ -333,22 +331,15 @@ const AGZB = AbstractGrid{FT, <:Any, <:Any, Bounded} where FT
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Construct an `AcousticSubstepper`. Users do not call this: they build a
-[`SplitExplicitTimeDiscretization`](@ref), whose options hold no arrays, and `AtmosphereModel` materializes
-it here, through its time stepper, once the grid and `dynamics` are known.
-
-The substepper has auxiliary BCs for perturbations and transport velocities.
+Construct an `AcousticSubstepper` with auxiliary BCs for perturbations and transport velocities.
 Bounded normal faces default to `nothing`; the loop explicitly zeros lateral momentum perturbations.
 Prescribed flow stays in the stage-entry state, with prognostic BCs reapplied after stage recovery.
 Inheriting momentum BCs would impose full-state targets on perturbations (issue \\#716) and velocities.
 The boundary conditions of `prognostic_momentum` determine whether to allocate open-wall storage.
-`dynamics` determines whether a [`FusedHorizontalMomentumUpdate`](@ref) applies, and its storage is then
-allocated here. Without `dynamics` it stays without storage, and the momentum update takes one
-thread per grid point.
 """
 function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretization;
                             prognostic_momentum = nothing, substep_floattype = eltype(grid),
-                            cache_advecting_state = false, dynamics = nothing)
+                            cache_advecting_state = false)
     Ns = split_explicit.substeps
     FT = eltype(grid)
     ω = convert(FT, split_explicit.forward_weight)
@@ -446,7 +437,6 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               implicit_advection_solver,
                               seam_face_velocities,
                               stage_pressure_gradient,
-                              horizontal_momentum_storage(split_explicit.horizontal_momentum_update, grid, dynamics),
                               terrain_added_mass(grid, ω))
 end
 
@@ -463,53 +453,34 @@ stage_pressure_gradient_storage(grid) = nothing
 #####
 ##### Terrain coupling of the substep
 #####
-##### Over terrain the loop's vertical momentum (ρw)′ is the Cartesian W at the interior faces, forced
-##### by vertical terms only, and the flux through the coordinate surfaces W̃ = W − 𝒰 U, with 𝒰 the
-##### terrain flux operator, is diagnosed from the horizontal momentum the substep has already
-##### advanced. With A = D_h − D_z 𝒰 and forward weight ω:
+##### Over terrain the loop's vertical momentum (ρw)′ is the Cartesian W at the interior faces, forced by
+##### vertical terms only. The flux through the coordinate surfaces is W − 𝒰 U, with 𝒰 the terrain
+##### flux operator on the horizontal momentum the substep has already advanced. With
+##### A = D_h − D_z 𝒰 and forward weight ω a substep is
 #####
 #####   U⁺ = U − Δτ G_h pⁿ
-#####   p★ = pⁿ − Δτ c² A U⁺ − (1 − ω) Δτ c² D_z Wⁿ          (𝒰 acts once, on U⁺)
-#####   (I − ω² Δτ² c² G_z D_z) W⁺ = Wⁿ − (1 − ω) Δτ G_z pⁿ − ω Δτ G_z p★
-#####   p⁺ = p★ − ω Δτ c² D_z W⁺
-#####
-##### The terrain enters the predictors (`terrain_flux_divergences`) and, as an added mass, the column
-##### system (below). The bottom face of (ρw)′ stays zero in the loop, as the flux through
-##### the ground is: the Cartesian momentum there is diagnosed from the horizontal momentum when the
-##### state is recovered.
-#####
-##### Added mass. The loop between U and p above is explicit, and over a slope s it sees the
-##### horizontal wavenumber k − s m of a wave with vertical wavenumber m: its stiffness holds the
-##### terrain part (c Δτ s m)², which only the off-centring of the column solve restrains. A Fourier
-##### mode is stable where a² ≤ 4 + (2ω − 1)² b², with a = c Δτ (k − s m) and b = c Δτ m, so steep
-##### slopes over thin layers are unstable at the forward weights in use. The column solve therefore
-##### takes θ s² b² of the terrain part implicitly: it solves for the flux F through the faces with
-##### ω² + θ s² in place of ω² on its elastic entries, that is with κ = θ s² / ω² at each face,
-#####
+#####   p★ = pⁿ − Δτ c² A U⁺ − (1 − ω) Δτ c² D_z Wⁿ
 #####   (I − ω² (1 + κ) Δτ² c² G_z D_z) F = Wⁿ − (1 − ω) Δτ G_z pⁿ − ω Δτ G_z p★ − κ ω Δτ G_z (p★ − pⁿ)
 #####   p⁺ = p★ − ω Δτ c² D_z F
-#####   W⁺ = F + κ ω Δτ G_z (p⁺ − pⁿ)        (= Wⁿ − Δτ G_z [(1 − ω) pⁿ + ω p⁺], the momentum equation)
+#####   W⁺ = F + κ ω Δτ G_z (p⁺ − pⁿ)
 #####
-##### Density and pressure take the same flux F, and so does the transport average. The mode above is
-##### then stable where a² ≤ 4 + ((2ω − 1)² + 4 θ s²) b², which holds for every m and s, at any weight
-##### ω ≥ 1/2, where θ ≥ 1 / (4 − a_h²), a_h = c Δτ k being the horizontal Courant number of the mode. In
-##### p the change is the symmetric term θ Δτ² c² D_z s² G_z (p⁺ − pⁿ): it adds no damping, and at
-##### ω = 1/2 with the transposed pairing the substep conserves the acoustic energy plus
-##### (θ Δτ² / 2) ‖s G_z p‖². It slows the acoustic modes whose phase changes over a slope, and leaves
-##### flat ground untouched. The gravity entries of the system keep their form: they act on the flux
-##### F, as before, and the added mass is that of the pressure force alone (with the buoyancy
-##### included the gravity waves of the Fourier mode change by less than 1e-5 of their frequency).
+##### The bottom face of (ρw)′ stays zero in the loop, as the flux through the ground is. The Cartesian
+##### momentum there is diagnosed from the horizontal momentum when the state is recovered.
 #####
-##### The functions below are those of a grid without terrain, where W̃ = W; the methods for terrain are
-##### in terrain_compressible_physics.jl and adjoint_pressure_flux.jl.
+##### κ = θ s² / ω², at a face of slope s, is an added mass; without it F = W⁺. The loop between U and p
+##### is explicit: a Fourier mode is stable where a² ≤ 4 + (2ω − 1)² b², with a = c Δτ (k − s m) and
+##### b = c Δτ m, which thin layers over steep slopes violate. The added mass takes θ s² b² of the
+##### terrain stiffness implicitly, which changes the condition to a² ≤ 4 + ((2ω − 1)² + 4 θ s²) b². That holds
+##### for every m and s where θ ≥ 1 / (4 − a_h²), with a_h = c Δτ k. It adds no damping: at ω = 1/2
+##### with `AdjointPressureFlux` the conserved energy gains (θ Δτ² / 2) ‖s G_z p‖². Density, pressure and
+##### the transport average take the same flux F, and the gravity entries of the system act on it unchanged.
+#####
+##### The functions below are those of a grid without terrain; the methods for terrain are in
+##### terrain_compressible_physics.jl and adjoint_pressure_flux.jl.
 #####
 
-# θ of the added mass. The Fourier mode needs θ ≥ 1 / (4 − a_h²): 1/2 covers horizontal Courant numbers
-# a_h up to √2, the largest of a grid-scale wave in two horizontal directions at an acoustic CFL of
-# 0.5 (1/3 would cover an x–z section at that CFL, and no θ covers a_h = 2, the limit of flat ground).
-# The matrices of a substep of a stratified atmosphere at rest agree (x–z, slopes 0.46 to 1, slope
-# Δx / Δz of 5 to 30, a_h up to 1.4, all three pressure stencils): no growing mode from θ = 0.3 on at
-# ω = 0.65; at ω = 1/2 with the transposed pairing, growth at θ = 0.36 and none from 0.4 on.
+# θ = 1/2 covers horizontal Courant numbers a_h up to √2, the largest of a grid-scale wave in two
+# horizontal directions at an acoustic CFL of 0.5.
 const terrain_added_mass_coefficient = 1//2
 
 """
@@ -534,12 +505,9 @@ function TerrainAddedMass(ω)
     return TerrainAddedMass(ratio, 1 - ω)
 end
 
-# The largest slope s that needs no added mass. Without one the mode above is stable where
-# (a_h + s b)² ≤ 4 + (2ω − 1)² b², which holds for every b where s ≤ (2ω − 1) √(1 − a_h² / 4). Half the
-# off-centring, (2ω − 1) / 2, covers horizontal Courant numbers a_h up to √3 (√2 is the largest at an
-# acoustic CFL of 0.5), whatever the time step and the layer depths: 0.15 at the default ω = 0.65,
-# where rest-state runs fail from slope 0.46 and matrices from 0.4. With the centred weight there
-# is no such slope, and every terrain takes the added mass.
+# The largest slope that needs no added mass. Without one every mode is stable where
+# s ≤ (2ω − 1) √(1 − a_h² / 4): half the off-centering, (2ω − 1) / 2, covers a_h up to √3, whatever the
+# time step and the layer depths. With the centered weight every slope takes the added mass.
 added_mass_slope_threshold(ω) = (2ω - 1) / 2
 
 # κ at the z-face k: `nothing` without an added mass. The methods for terrain are in
@@ -553,10 +521,9 @@ added_mass_slope_threshold(ω) = (2ω - 1) / 2
 @inline with_added_mass(x, ::Nothing) = x
 @inline with_added_mass(x, κ) = (1 + κ) * x
 
-# The pressure force of the right-hand side, δτˢ⁻ G p′ⁿ + δτᵐ⁺ G p′★, with the added mass's
-# κ δτᵐ⁺ G (p′★ − p′ⁿ)
-@inline with_added_mass_force(Gρwᵖ, ::Nothing, δτᵐ⁺, ∂z_p′★, ∂z_p′ˢ⁻) = Gρwᵖ
-@inline with_added_mass_force(Gρwᵖ, κ, δτᵐ⁺, ∂z_p′★, ∂z_p′ˢ⁻) = Gρwᵖ + κ * δτᵐ⁺ * (∂z_p′★ - ∂z_p′ˢ⁻)
+# A right-hand side with κ times a part of its pressure force
+@inline with_added_mass_force(f, ::Nothing, force) = f
+@inline with_added_mass_force(f, κ, force) = f + κ * force
 
 # What the Cartesian momentum W⁺ of a face has over the flux F the column solve returns,
 # κ δτᵐ⁺ qᵈ ∂z (p′⁺ − p′ⁿ), from the pressure changes of the cells below and above
@@ -666,12 +633,12 @@ function refresh_linearization_basic_state!(substepper::AcousticSubstepper, mode
                         substepper.fixed_composition_sensitivity))
 
     # What `FusedHorizontalMomentumUpdate` folded from the previous linearization is stale
-    expire_linearization_folds!(substepper.horizontal_momentum_storage)
+    expire_linearization_folds!(model.dynamics)
 
     return nothing
 end
 
-expire_linearization_folds!(::Nothing) = nothing
+expire_linearization_folds!(dynamics) = nothing
 
 function launch_linearization_basic_state!(substepper, model)
     grid = model.grid
@@ -1456,15 +1423,8 @@ end
 @inline sponge_slow_tendency(i, j, k, grid, sponge::UpperSponge, ρwᴸ, direction) =
     @inbounds -direction * sponge_damping(i, j, k, grid, sponge) * ρwᴸ[i, j, k]
 
-# Without the last argument: no added mass
-const AcousticTridiagEntry = Union{AcousticTridiagLower, AcousticTridiagDiagonal, AcousticTridiagUpper}
-
-@inline get_coefficient(i, j, k, grid, entry::AcousticTridiagEntry, p, direction::ZDirection,
-                        θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics) =
-    get_coefficient(i, j, k, grid, entry, p, direction, θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, nothing)
-
 @inline function get_coefficient(i, j, k, grid, ::AcousticTridiagLower, p, ::ZDirection,
-                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass)
+                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass=nothing)
     kᶠ     = k + 1
     Δz⁻¹ᶠ  = Δz⁻¹ᶜᶜᶠ(i, j, kᶠ, grid)
     Δz⁻¹ᵏ⁻ = Δz⁻¹ᶜᶜᶜ(i, j, kᶠ - 1, grid)
@@ -1485,7 +1445,7 @@ const AcousticTridiagEntry = Union{AcousticTridiagLower, AcousticTridiagDiagonal
 end
 
 @inline function get_coefficient(i, j, k, grid, ::AcousticTridiagDiagonal, p, ::ZDirection,
-                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass)
+                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass=nothing)
 
     Δz⁻¹ᶠ  = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
     Δz⁻¹ᵏ⁺ = Δz⁻¹ᶜᶜᶜ(i, j, k,     grid)
@@ -1509,7 +1469,7 @@ end
 end
 
 @inline function get_coefficient(i, j, k, grid, ::AcousticTridiagUpper, p, ::ZDirection,
-                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass)
+                                 θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass=nothing)
 
     Δz⁻¹ᶠ  = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
     Δz⁻¹ᵏ⁺ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
@@ -1871,10 +1831,10 @@ end
 
 cache_substep_forces!(grid, dynamics, substepper) = nothing
 
-# The momentum update (Step A) in the form of a `FusedHorizontalMomentumUpdate`
-# (fused_horizontal_momentum_update.jl) where it applies:
-# returns whether the step was taken.
-fused_horizontal_momentum_update!(launch, damping, substepper, model, Δτ, Δτᵐ) = false
+# What a `FusedHorizontalMomentumUpdate` stores (fused_horizontal_momentum_update.jl): `nothing` where
+# Step A takes its default form.
+fused_update_storage(dynamics) = nothing
+prepare_fused_horizontal_momentum_update!(dynamics, substepper, model) = nothing
 
 @kernel function _explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
@@ -1915,38 +1875,38 @@ end
 function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
-    (; horizontal_momentum_update) = model.dynamics.time_discretization
-    fused_horizontal_momentum_update!(horizontal_momentum_update, nothing, substepper, model, Δτ, Δτᵐ) && return nothing
+    isnothing(fused_update_storage(model.dynamics)) ||
+        return fused_horizontal_momentum_update!(nothing, substepper, model, Δτ, Δτᵐ)
     cache_substep_forces!(grid, model.dynamics, substepper)
-    launch_horizontal_momentum_update!(horizontal_momentum_update, grid, _explicit_horizontal_step!,
-                                       substepper.momentum_perturbation.u,
-                                       substepper.momentum_perturbation.v,
-                                       grid, model.dynamics, Δτᵐ,
-                                       substepper.density_potential_temperature_perturbation,
-                                       substepper.linearization_pressure_coefficient,
-                                       Gⁿ.ρu, Gⁿ.ρv,
-                                       substepper.stage_pressure_gradient)
+    launch!(architecture(grid), grid, :xyz, _explicit_horizontal_step!,
+            substepper.momentum_perturbation.u,
+            substepper.momentum_perturbation.v,
+            grid, model.dynamics, Δτᵐ,
+            substepper.density_potential_temperature_perturbation,
+            substepper.linearization_pressure_coefficient,
+            Gⁿ.ρu, Gⁿ.ρv,
+            substepper.stage_pressure_gradient)
     return nothing
 end
 
 function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
-    x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid, model.dynamics)
-    (; horizontal_momentum_update) = model.dynamics.time_discretization
-    fused_horizontal_momentum_update!(horizontal_momentum_update, damping, substepper, model, Δτ, Δτᵐ) && return nothing
+    isnothing(fused_update_storage(model.dynamics)) ||
+        return fused_horizontal_momentum_update!(damping, substepper, model, Δτ, Δτᵐ)
     cache_substep_forces!(grid, model.dynamics, substepper)
-    launch_horizontal_momentum_update!(horizontal_momentum_update, grid, _damped_explicit_horizontal_step!,
-                                       substepper.momentum_perturbation.u,
-                                       substepper.momentum_perturbation.v,
-                                       grid, model.dynamics, Δτ, Δτᵐ,
-                                       substepper.density_potential_temperature_perturbation,
-                                       substepper.linearization_pressure_coefficient,
-                                       Gⁿ.ρu, Gⁿ.ρv,
-                                       substepper.previous_density_potential_temperature_perturbation,
-                                       substepper.linearization_potential_temperature,
-                                       x_damping_scale, y_damping_scale,
-                                       substepper.stage_pressure_gradient)
+    x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid, model.dynamics)
+    launch!(architecture(grid), grid, :xyz, _damped_explicit_horizontal_step!,
+            substepper.momentum_perturbation.u,
+            substepper.momentum_perturbation.v,
+            grid, model.dynamics, Δτ, Δτᵐ,
+            substepper.density_potential_temperature_perturbation,
+            substepper.linearization_pressure_coefficient,
+            Gⁿ.ρu, Gⁿ.ρv,
+            substepper.previous_density_potential_temperature_perturbation,
+            substepper.linearization_potential_temperature,
+            x_damping_scale, y_damping_scale,
+            substepper.stage_pressure_gradient)
     return nothing
 end
 
@@ -2327,7 +2287,7 @@ end
         ∂r_p′ˢ⁻ = vertical_pressure_force′(i, j, k, grid, dynamics, ρθ′,  Cᴸ)
         Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★ # pressure gradient
         κ = added_mass_ratio(i, j, k, grid, added_mass)
-        Gρwᵖ = with_added_mass_force(Gρwᵖ, κ, δτᵐ⁺, ∂r_p′★, ∂r_p′ˢ⁻)
+        Gρwᵖ = with_added_mass_force(Gρwᵖ, κ, δτᵐ⁺ * (∂r_p′★ - ∂r_p′ˢ⁻))
 
         qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
         ρ′ᶜᶜᶠ★  = ℑzᵃᵃᶠ(i, j, k, grid, ρ′★)
@@ -3482,7 +3442,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
-    prepare_fused_horizontal_momentum_update!(substepper.horizontal_momentum_storage, substepper, model)
+    prepare_fused_horizontal_momentum_update!(model.dynamics, substepper, model)
     acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
 
     # Stage-end: convert the accumulated momentum perturbations into a

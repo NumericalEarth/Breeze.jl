@@ -1,90 +1,20 @@
 #####
-##### Fused explicit update of the horizontal momentum (`FusedHorizontalMomentumUpdate`)
-##### for `AdjointPressureFlux`
+##### Explicit update of the horizontal momentum with one thread per column
+##### (`FusedHorizontalMomentumUpdate`), for `AdjointPressureFlux`
 #####
-##### The update of the default launch caches the perturbation pressure force of the substep in three
-##### dimensions (`cache_substep_forces!`), imposes the ground constraint, which changes the bottom
-##### level of the cache only (`impose_ground_constraint!`), and reloads the cache. Nothing
-##### else reads that cache inside the substep loop: the vertical momentum takes no part of the
-##### horizontal force. So here
-#####
-#####   1. the force of the bottom level alone is cached and constrained, in two-dimensional launches
-#####      (`cache_ground_forces!`): the same kernels of the ground solve on the same operands;
-#####   2. the update forms the force of the levels above in place, with the same expression
-#####      (`adjoint_pressure_gradient`), and reads the constrained force at the bottom level.
-#####
-##### The horizontal pressure gradient G_h stays the transpose of the terrain flux of
-##### `adjoint_mass_flux`, ground constraint included: neither operator changes, only where the
-##### gradient is evaluated. With one thread per grid point the results are those of the default
-##### launch bit for bit on a CPU. With one thread per column the same gradient is written as the
-##### transpose of the factored flux, with the weights and couplings that the flux reads, and the
-##### results agree to rounding.
+##### The default update stores the perturbation pressure force in three dimensions, imposes the ground
+##### constraint, which changes its bottom level only, and reloads it. Nothing else in the substep
+##### reads that force. So here the bottom level alone is stored and constrained
+##### (`cache_perturbation_forces!`), and the kernel forms the force of the levels above in place, as the
+##### transpose of the factored terrain flux, with the weights and couplings that the flux reads.
 #####
 
 using Oceananigans.Grids: XFlatGrid, YFlatGrid, RectilinearGrid, LatitudeLongitudeGrid
-using Oceananigans.Operators: Δr⁻¹ᵃᵃᶜ, Azᶠᶜᶜ, Azᶜᶠᶜ
+using Oceananigans.Operators: Azᶠᶜᶜ, Azᶜᶠᶜ
 
-# Every other dynamics takes the momentum update with the launch of the point kernels.
-launch_horizontal_momentum_update!(config::FusedHorizontalMomentumUpdate, grid, kernel!, args...) =
-    launch_horizontal_momentum_update!(config.launch_configuration, grid, kernel!, args...)
-
-# The column kernel carries a window of three levels and reads its horizontal neighbours as the
-# topology-aware operators index them on periodic, bounded and flat directions. It takes two
-# planes of storage from the substepper (`horizontal_momentum_storage`).
-const ColumnTopology = Union{Periodic, Flat, TwoSided} # `Bounded` is a `TwoSided`
-
-const ColumnKernelGrid = Union{RectilinearGrid{<:Any, <:ColumnTopology, <:ColumnTopology},
-                               LatitudeLongitudeGrid{<:Any, <:ColumnTopology, <:ColumnTopology}}
-
-supports_column_kernel(grid) = false
-supports_column_kernel(grid::ColumnKernelGrid) = size(grid, 3) ≥ 3
-
-# The update takes one thread per column where it has a column workgroup.
-const ColumnMomentumUpdate = FusedHorizontalMomentumUpdate{<:Any, <:Tuple}
-
-#####
-##### The pressure force of the bottom level, under the ground constraint
-#####
-
-@kernel function _cache_ground_forces!(Fx, Fy, grid, d, ρθ′, Cᴸ)
-    i, j = @index(Global, NTuple)
-    qx = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, 1, grid, d)
-    qy = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, 1, grid, d)
-    @inbounds Fx[i, j, 1] = qx * ∇ˣp′(i, j, 1, grid, d, ρθ′, Cᴸ)
-    @inbounds Fy[i, j, 1] = qy * ∇ʸp′(i, j, 1, grid, d, ρθ′, Cᴸ)
-end
-
-# The bottom level of the force of the substep's pressure state, as `cache_substep_forces!` leaves it, in
-# the bottom level of `F`: the force cache itself, whose levels above keep whatever they held, or
-# a pair of planes.
-function cache_ground_forces!(grid, d, s, F)
-    ρθ′ = s.density_potential_temperature_perturbation
-    ρ′ = s.density_perturbation
-    Cᴸ = s.linearization_pressure_coefficient
-    launch!(architecture(grid), grid, :xy, _cache_ground_forces!, F.x, F.y, grid, d, ρθ′, Cᴸ)
-    impose_ground_constraint!(grid, d, F.x, F.y, perturbation_wall_force, d, ρθ′, Cᴸ, ρ′, terrain_workspace(d).gravity)
-    return F
-end
-
-#####
-##### One thread per grid point: the kernels of the default launch, with the force formed in place
-#####
-
-# `F.stage` is the stage pressure gradient, `F.ground` the force cache whose bottom level is current.
-const InPlaceForces = NamedTuple{(:stage, :ground)}
-
-@inline function substep_pressure_forces(i, j, k, grid, d::AdjointPressureFluxDynamics, F::InPlaceForces, ρθ′, Cᴸ)
-    @inbounds begin
-        if k == 1
-            Px = F.ground.x[i, j, 1]
-            Py = F.ground.y[i, j, 1]
-        else
-            Px = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, d) * ∇ˣp′(i, j, k, grid, d, ρθ′, Cᴸ)
-            Py = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, d) * ∇ʸp′(i, j, k, grid, d, ρθ′, Cᴸ)
-        end
-        return F.stage.x[i, j, k] + Px, F.stage.y[i, j, k] + Py
-    end
-end
+# The kernel carries a window of three levels, and takes horizontal areas that do not depend on the level.
+supports_column_update(grid) = false
+supports_column_update(grid::Union{RectilinearGrid, LatitudeLongitudeGrid}) = size(grid, 3) ≥ 3
 
 #####
 ##### One thread per column
@@ -100,15 +30,6 @@ end
 
 @inline damping_difference(i, j, k, grid, ρθ′, ::Nothing) = nothing
 @inline damping_difference(i, j, k, grid, ρθ′, ρθ′ˢ⁻) = dρθ′(i, j, k, grid, ρθ′, ρθ′ˢ⁻)
-
-# Under `LinearDecay` the vertical spacing is the reference spacing of the level times a stretching
-# that the column keeps at all levels, Δz = Δr (1 − h / H). The thread then inverts the stretching
-# once per column and edge and takes the inverse reference spacing of each level from the grid,
-# in place of one division per column, edge and level. Other formulations return `nothing` and
-# divide at every level.
-@inline inverse_stretching(i, j, grid, ℓx, ℓy) = inverse_stretching(i, j, grid, grid.z.formulation, ℓx, ℓy)
-@inline inverse_stretching(i, j, grid, formulation, ℓx, ℓy) = nothing
-@inline inverse_stretching(i, j, grid, ::LinearDecay, ℓx, ℓy) = 1 / σⁿ(i, j, 1, grid, ℓx, ℓy, Center())
 
 # The inverse stretching of an edge over its horizontal area: the inverse volume of the edge at
 # level k is this times the inverse reference spacing of the level
@@ -149,8 +70,6 @@ end
 @inline column_weight(i, j, grid, row_below, Az) = nothing
 @inline column_weight(i, j, grid, row_below::LevelProduct, Az) = @inbounds row_below.plane[i, j, 1] * Az
 
-@inline inverse_face_spacing(i, j, k, grid, ::Nothing) = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
-@inline inverse_face_spacing(i, j, k, grid, ς) = Δr⁻¹ᵃᵃᶠ(i, j, k, grid) * ς
 @inline inverse_edge_volume(i, j, k, grid, axis, ::Nothing) = 1 / edge_volume(i, j, k, grid, axis)
 @inline inverse_edge_volume(i, j, k, grid, axis, ς) = Δr⁻¹ᵃᵃᶜ(i, j, k, grid) * ς
 
@@ -158,35 +77,31 @@ end
 @inline face_derivative(i, j, k, grid, ς, ::Nothing, ::Nothing) = nothing
 @inline face_derivative(i, j, k, grid, ς, D⁻, D⁺) = (D⁺ - D⁻) * inverse_face_spacing(i, j, k, grid, ς)
 
-# Levels m − 1, m, m + 1 of a column, and the differences of D across the faces m and m + 1
-@inline function column_window(i, j, m, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
-    p⁻ = δpᴸ(i, j, m-1, grid, ρθ′, Cᴸ)
-    p⁰ = δpᴸ(i, j, m,   grid, ρθ′, Cᴸ)
+# Levels m − 1, m, m + 1 of a column, and the differences of D across the faces m and m + 1. `c` is what
+# the column keeps at all levels; the values of the levels m − 1 and m and of the face m are given.
+@inline function extend_window(i, j, m, grid, c, p⁻, p⁰, D⁻, D⁰, d⁻, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    (; ς, Az, κ) = c
     p⁺ = δpᴸ(i, j, m+1, grid, ρθ′, Cᴸ)
-    D⁻ = damping_difference(i, j, m-1, grid, ρθ′, ρθ′ˢ⁻)
-    D⁰ = damping_difference(i, j, m,   grid, ρθ′, ρθ′ˢ⁻)
     D⁺ = damping_difference(i, j, m+1, grid, ρθ′, ρθ′ˢ⁻)
-    ς = inverse_stretching(i, j, grid, Center(), Center())
-    Az = Azᶜᶜᶠ(i, j, 1, grid) # the horizontal area of the column, the same at all levels
-    κ = column_weight(i, j, grid, geometry.row_below, Az)
-    d⁻ = face_derivative(i, j, m, grid, ς, D⁻, D⁰)
     d⁺ = face_derivative(i, j, m+1, grid, ς, D⁰, D⁺)
     return (; p⁻, p⁰, p⁺, D⁻, D⁰, D⁺, ς, Az, κ, d⁻, d⁺)
 end
 
-# The window one level up, centred at m: one new level and one new face
-@inline function advance_window(i, j, m, grid, window, ρθ′, Cᴸ, ρθ′ˢ⁻)
-    (; ς, Az, κ) = window
-    p⁻ = window.p⁰
-    p⁰ = window.p⁺
-    p⁺ = δpᴸ(i, j, m+1, grid, ρθ′, Cᴸ)
-    D⁻ = window.D⁰
-    D⁰ = window.D⁺
-    D⁺ = damping_difference(i, j, m+1, grid, ρθ′, ρθ′ˢ⁻)
-    d⁻ = window.d⁺
-    d⁺ = face_derivative(i, j, m+1, grid, ς, D⁰, D⁺)
-    return (; p⁻, p⁰, p⁺, D⁻, D⁰, D⁺, ς, Az, κ, d⁻, d⁺)
+@inline function column_window(i, j, m, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    p⁻ = δpᴸ(i, j, m-1, grid, ρθ′, Cᴸ)
+    p⁰ = δpᴸ(i, j, m,   grid, ρθ′, Cᴸ)
+    D⁻ = damping_difference(i, j, m-1, grid, ρθ′, ρθ′ˢ⁻)
+    D⁰ = damping_difference(i, j, m,   grid, ρθ′, ρθ′ˢ⁻)
+    ς = inverse_stretching(i, j, grid, Center(), Center())
+    Az = Azᶜᶜᶠ(i, j, 1, grid) # the horizontal area of the column, the same at all levels
+    κ = column_weight(i, j, grid, geometry.row_below, Az)
+    d⁻ = face_derivative(i, j, m, grid, ς, D⁻, D⁰)
+    return extend_window(i, j, m, grid, (; ς, Az, κ), p⁻, p⁰, D⁻, D⁰, d⁻, ρθ′, Cᴸ, ρθ′ˢ⁻)
 end
+
+# The window one level up, centered at m: one new level and one new face
+@inline advance_window(i, j, m, grid, w, ρθ′, Cᴸ, ρθ′ˢ⁻) =
+    extend_window(i, j, m, grid, w, w.p⁰, w.p⁺, w.D⁰, w.D⁺, w.d⁺, ρθ′, Cᴸ, ρθ′ˢ⁻)
 
 # The same for the column to the left of the edge (i, j), west along x and south along y. A flat
 # direction has no such column.
@@ -326,7 +241,7 @@ end
     ∂z_D⁺ = edge_average(i, j, k, grid, axis, here.d⁺, left.d⁺)
     ∂z_D = window_average(position, ∂z_D⁻, ∂z_D⁺)
     ∂_div = ∂_at_r - damping_slope(i, j, k, grid, axis, σ, e) * ∂z_D
-    return ρu′ - edge_damping(i, j, k, grid, axis, Γ) * ∂_div
+    return ρu′ - @inbounds(Γ.ΓΔτ[i, j, k]) * Γ.Δτ⁻¹ * ∂_div
 end
 
 @inline previous_perturbation(::Nothing) = nothing
@@ -335,7 +250,7 @@ end
 @inline damping_coefficients(damping) = damping.Γ
 
 # The perturbation pressure force at the edge: under the ground constraint at the bottom
-# level (`cache_ground_forces!`), formed from the carried columns above it
+# level (`cache_perturbation_forces!`), formed from the carried columns above it
 @inline edge_force(i, j, k, grid, ::Val{-1}, d, axis, σ, e, here, left, ground) = @inbounds ground[i, j, 1]
 
 @inline edge_force(i, j, k, grid, position, d, axis, σ, e, here, left, ground) =
@@ -347,7 +262,7 @@ end
     σ = half_slope(i, j, k, grid, axis, C, e)
     P = edge_force(i, j, k, grid, position, d, axis, σ, e, here, left, ground)
     ρu′ᵈ = damped_momentum(i, j, k, grid, position, axis, @inbounds(ρu′[i, j, k]), σ, e, here, left, Γ)
-    return ρu′ᵈ + Δτᵐ * (edge_tendency(i, j, k, grid, T) - P)
+    return ρu′ᵈ + Δτᵐ * (@inbounds(T[i, j, k]) - P)
 end
 
 # Both components at level k, from the windows of the three columns
@@ -404,30 +319,14 @@ end
 ##### Their difference T is stored once per stage.
 #####
 ##### The coefficient of the divergence damping at the edge is Γ = γ / θᴸ, with γ = κ / Δτ limited by
-##### the steepness. The substep size Δτ may differ from stage to stage, but it enters as 1 / Δτ
-##### alone, so Γ Δτ changes only with the linearization θᴸ. It is stored when θᴸ is refreshed, and
-##### the kernel multiplies by 1 / Δτ: once per outer step under MIS, which freezes the linearization
-##### for the step, and once per stage where every stage refreshes it.
+##### the steepness. The substep size may differ from stage to stage, but it enters as 1 / Δτ alone,
+##### so Γ Δτ changes only with the linearization θᴸ and is stored when θᴸ is refreshed: once per outer
+##### step under MIS, and once per stage where every stage refreshes it.
 #####
-##### Neither takes new storage. The stage's force storage (`stage_forces`) takes T once the stage-entry force
-##### remainder of MIS has gone into the slow
-##### tendencies. The column kernel reads the constrained force of the bottom level from two planes,
-##### so the storage of the substep's force (`substep_forces`) is unused and takes Γ Δτ.
+##### Neither takes new three-dimensional storage. T goes into the storage of the stage's force
+##### (`stage_forces`), which is free once the stage-entry force remainder of MIS has gone into the slow
+##### tendencies, and Γ Δτ into that of the substep's force (`substep_forces`), which this update leaves unused.
 #####
-
-# The folded fields, or what they are folded from when `stage_folds` leaves one out
-const UnfoldedTendency = NamedTuple{(:Gⁿ, :∇pᴸ)}
-const UnfoldedDamping = NamedTuple{(:scale, :θᴸ, :Δτ)}
-const FoldedDamping = NamedTuple{(:ΓΔτ, :Δτ⁻¹)}
-
-@inline edge_tendency(i, j, k, grid, T) = @inbounds T[i, j, k]
-@inline edge_tendency(i, j, k, grid, T::UnfoldedTendency) = @inbounds T.Gⁿ[i, j, k] - T.∇pᴸ[i, j, k]
-
-@inline edge_damping(i, j, k, grid, axis, Γ::FoldedDamping) = @inbounds Γ.ΓΔτ[i, j, k] * Γ.Δτ⁻¹
-@inline edge_damping(i, j, k, grid, ::XDirection, Γ::UnfoldedDamping) =
-    κˣ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑxᶠᵃᵃ(i, j, k, grid, Γ.θᴸ)
-@inline edge_damping(i, j, k, grid, ::YDirection, Γ::UnfoldedDamping) =
-    κʸ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑyᵃᶠᵃ(i, j, k, grid, Γ.θᴸ)
 
 @kernel function _fold_stage_tendency!(T, grid, Gⁿρu, Gⁿρv, d, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
@@ -442,43 +341,48 @@ end
     @inbounds ΓΔτ.y[i, j, k] = κʸ(i, j, k, grid, y_scale, one(grid)) / ℑyᵃᶠᵃ(i, j, k, grid, θᴸ)
 end
 
-# Whether the stored Γ Δτ is that of the current linearization
+# Whether the stored Γ Δτ is that of the current linearization. Kernels do not read it.
 mutable struct LinearizationFold
     current :: Bool
 end
 
-expire_linearization_folds!(storage::NamedTuple) = (storage.damping.current = false; nothing)
+Adapt.adapt_structure(to, ::LinearizationFold) = nothing
 
-fused_stage_tendency(d) = stage_forces(d)
-fused_stage_damping(d) = substep_forces(d)
+# Two planes for the constrained force of the bottom level, and the state of the damping fold
+allocate_fused_update_storage(::Nothing, grid) = nothing
 
-# Store what the column kernel takes as constant over the stage that is about to start. Called
-# once per stage, after the slow tendencies and the stage pressure gradient are final. A driver
-# that changes them, or that calls `acoustic_substep!` on its own, calls this first. The damping
-# coefficient is stored again only after `refresh_linearization_basic_state!`; a driver that
-# changes θᴸ by other means, or writes to the storage of the substep's force, calls
-# `expire_linearization_folds!` first.
-prepare_fused_horizontal_momentum_update!(::Nothing, substepper, model) = nothing
+function allocate_fused_update_storage(::FusedHorizontalMomentumUpdate, grid)
+    supports_column_update(grid) || return nothing
+    ground = (x = edge_plane(grid, XDirection()), y = edge_plane(grid, YDirection()))
+    return (; ground, damping = LinearizationFold(false))
+end
 
-function prepare_fused_horizontal_momentum_update!(storage::NamedTuple, substepper, model)
+fused_update_storage(d::AdjointPressureFluxDynamics) = terrain_workspace(d).cache.fused_update
+
+function expire_linearization_folds!(d::AdjointPressureFluxDynamics)
+    storage = fused_update_storage(d)
+    isnothing(storage) || (storage.damping.current = false)
+    return nothing
+end
+
+# Called once per stage, after the slow tendencies and the stage pressure gradient are final. A driver
+# that changes them, or that calls `acoustic_substep!` on its own, calls this first. A driver that changes
+# θᴸ other than by `refresh_linearization_basic_state!` calls `expire_linearization_folds!` before it.
+function prepare_fused_horizontal_momentum_update!(d::AdjointPressureFluxDynamics, substepper, model)
+    storage = fused_update_storage(d)
+    isnothing(storage) && return nothing
     grid = model.grid
-    d = model.dynamics
-    config = d.time_discretization.horizontal_momentum_update
     arch = architecture(grid)
     Gⁿ = model.timestepper.Gⁿ
-
-    if config.stage_folds.tendency
-        launch!(arch, grid, :xyz, _fold_stage_tendency!, fused_stage_tendency(d), grid,
-                Gⁿ.ρu, Gⁿ.ρv, d, substepper.stage_pressure_gradient)
-    end
+    launch!(arch, grid, :xyz, _fold_stage_tendency!, stage_forces(d), grid,
+            Gⁿ.ρu, Gⁿ.ρv, d, substepper.stage_pressure_gradient)
 
     damping = fused_divergence_damping(substepper.damping)
-    fold = storage.damping
-    if config.stage_folds.damping && damping isa ThermalDivergenceDamping && !fold.current
+    if damping isa ThermalDivergenceDamping && !storage.damping.current
         x_scale, y_scale = horizontal_damping_scales(damping, grid, d)
-        launch!(arch, grid, :xyz, _fold_damping!, fused_stage_damping(d), grid,
+        launch!(arch, grid, :xyz, _fold_damping!, substep_forces(d), grid,
                 substepper.linearization_potential_temperature, x_scale, y_scale)
-        fold.current = true
+        storage.damping.current = true
     end
 
     return nothing
@@ -488,96 +392,26 @@ end
 ##### The update
 #####
 
-function fused_tendency(config, d, substepper, model)
-    config.stage_folds.tendency && return fused_stage_tendency(d)
-    Gⁿ = model.timestepper.Gⁿ
-    ∇pᴸ = substepper.stage_pressure_gradient
-    Tx = (Gⁿ = Gⁿ.ρu, ∇pᴸ = ∇pᴸ.x)
-    Ty = (Gⁿ = Gⁿ.ρv, ∇pᴸ = ∇pᴸ.y)
-    return (x = Tx, y = Ty)
-end
+fused_damping(::Nothing, d, substepper, Δτ) = nothing
 
-fused_damping(::Nothing, config, d, substepper, grid, Δτ) = nothing
-
-function fused_damping(damping, config, d, substepper, grid, Δτ)
+function fused_damping(damping, d, substepper, Δτ)
     ρθ′ˢ⁻ = substepper.previous_density_potential_temperature_perturbation
-    if config.stage_folds.damping
-        ΓΔτ = fused_stage_damping(d)
-        Δτ⁻¹ = 1 / Δτ
-        Γx = (ΓΔτ = ΓΔτ.x, Δτ⁻¹ = Δτ⁻¹)
-        Γy = (ΓΔτ = ΓΔτ.y, Δτ⁻¹ = Δτ⁻¹)
-        Γ = (x = Γx, y = Γy)
-        return (; ρθ′ˢ⁻, Γ)
-    end
-    x_scale, y_scale = horizontal_damping_scales(damping, grid, d)
-    θᴸ = substepper.linearization_potential_temperature
-    Γx = (scale = x_scale, θᴸ = θᴸ, Δτ = Δτ)
-    Γy = (scale = y_scale, θᴸ = θᴸ, Δτ = Δτ)
-    Γ = (x = Γx, y = Γy)
-    return (; ρθ′ˢ⁻, Γ)
+    ΓΔτ = substep_forces(d)
+    Δτ⁻¹ = 1 / Δτ
+    Γx = (ΓΔτ = ΓΔτ.x, Δτ⁻¹ = Δτ⁻¹)
+    Γy = (ΓΔτ = ΓΔτ.y, Δτ⁻¹ = Δτ⁻¹)
+    return (; ρθ′ˢ⁻, Γ = (x = Γx, y = Γy))
 end
 
-fused_update_applies(config, d) = d isa AdjointPressureFluxDynamics
-
-function fused_horizontal_momentum_update!(config::FusedHorizontalMomentumUpdate, damping, substepper, model, Δτ, Δτᵐ)
-    fused_update_applies(config, model.dynamics) || return false
-    fused_horizontal_momentum_update!(substepper.horizontal_momentum_storage, config, damping,
-                                      substepper, model, Δτ, Δτᵐ)
-    return true
-end
-
-function fused_horizontal_momentum_update!(::Nothing, config, damping, substepper, model, Δτ, Δτᵐ)
-    grid = model.grid
-    Gⁿ = model.timestepper.Gⁿ
-    ρu′, ρv′ = substepper.momentum_perturbation.u, substepper.momentum_perturbation.v
-    ρθ′ = substepper.density_potential_temperature_perturbation
-    Cᴸ = substepper.linearization_pressure_coefficient
-    stage = substepper.stage_pressure_gradient
-    ground = cache_ground_forces!(grid, model.dynamics, substepper, substep_forces(model.dynamics))
-    F = (; stage, ground)
-
-    if isnothing(damping)
-        launch_horizontal_momentum_update!(config.launch_configuration, grid, _explicit_horizontal_step!,
-                                ρu′, ρv′, grid, model.dynamics, Δτᵐ, ρθ′, Cᴸ, Gⁿ.ρu, Gⁿ.ρv, F)
-    else
-        x_scale, y_scale = horizontal_damping_scales(damping, grid, model.dynamics)
-        launch_horizontal_momentum_update!(config.launch_configuration, grid, _damped_explicit_horizontal_step!,
-                                ρu′, ρv′, grid, model.dynamics, Δτ, Δτᵐ, ρθ′, Cᴸ, Gⁿ.ρu, Gⁿ.ρv,
-                                substepper.previous_density_potential_temperature_perturbation,
-                                substepper.linearization_potential_temperature, x_scale, y_scale, F)
-    end
-
-    return nothing
-end
-
-function fused_horizontal_momentum_update!(storage::NamedTuple, config, damping, substepper, model, Δτ, Δτᵐ)
+function fused_horizontal_momentum_update!(damping, substepper, model, Δτ, Δτᵐ)
     grid = model.grid
     d = model.dynamics
-    Nx, Ny, _ = size(grid)
-    ground = cache_ground_forces!(grid, d, substepper, storage.ground)
-    workgroup = min.(config.column_workgroup, (Nx, Ny))
-    configured_launch!(architecture(grid), _column_horizontal_momentum_update!, workgroup, (Nx, Ny),
-                       config.maximum_registers,
-                       substepper.momentum_perturbation.u, substepper.momentum_perturbation.v, grid, d, Δτᵐ,
-                       substepper.density_potential_temperature_perturbation,
-                       substepper.linearization_pressure_coefficient,
-                       fused_tendency(config, d, substepper, model), ground,
-                       fused_damping(damping, config, d, substepper, grid, Δτ))
+    ground = fused_update_storage(d).ground
+    cache_perturbation_forces!(ground, grid, d, substepper, 1:1)
+    launch_columns!(d.time_discretization.horizontal_momentum_update.launch, grid, _column_horizontal_momentum_update!,
+                    substepper.momentum_perturbation.u, substepper.momentum_perturbation.v, grid, d, Δτᵐ,
+                    substepper.density_potential_temperature_perturbation,
+                    substepper.linearization_pressure_coefficient,
+                    stage_forces(d), ground, fused_damping(damping, d, substepper, Δτ))
     return nothing
-end
-
-#####
-##### Storage of the column kernel, allocated with the substepper: two planes for the constrained
-##### force of the bottom level, and the state of the damping fold
-#####
-
-horizontal_momentum_storage(update, grid, dynamics) = nothing
-
-# The planes are allocated only where the column kernel takes the step: for `AdjointPressureFlux`
-# on a grid the kernel supports.
-function horizontal_momentum_storage(update::ColumnMomentumUpdate, grid, dynamics)
-    fused_update_applies(update, dynamics) && supports_column_kernel(grid) || return nothing
-    ground_x = Field{Face, Center, Nothing}(grid)
-    ground_y = Field{Center, Face, Nothing}(grid)
-    return (ground = (x = ground_x, y = ground_y), damping = LinearizationFold(false))
 end

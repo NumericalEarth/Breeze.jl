@@ -51,12 +51,19 @@ function prepare_terrain_metrics(m::AdjointPressureFluxMetrics, dynamics, grid, 
     terms = iszero(rate) ? 0 : max(1, ceil(Int, log(eps(FT)) / log(rate)))
     surface = (; rhs, a, b, α, terms)
     geometry = adjoint_geometry(grid)
-    split = dynamics.time_discretization isa SplitExplicitTimeDiscretization
-    substep = split ? stage_pressure_gradient_storage(grid) : nothing
-    stage = split ? stage_pressure_gradient_storage(grid) : nothing
-    cache = split ? (; substep, stage) : nothing
+    cache = force_storage(dynamics.time_discretization, grid)
     stencil = AdjointPressureFlux((; surface, cache, geometry, gravity=FT(gravity)))
     return TerrainMetrics(m.topography, m.∂x_h, m.∂y_h, m.z_top, stencil)
+end
+
+# The forces of a substep and of a stage
+force_storage(time_discretization, grid) = nothing
+
+function force_storage(time_discretization::SplitExplicitTimeDiscretization, grid)
+    substep = stage_pressure_gradient_storage(grid)
+    stage = stage_pressure_gradient_storage(grid)
+    fused_update = allocate_fused_update_storage(time_discretization.horizontal_momentum_update, grid)
+    return (; substep, stage, fused_update)
 end
 
 #####
@@ -431,23 +438,6 @@ Adapt.adapt_structure(to, f::AdjointBottomFlux) = AdjointBottomFlux(adapt(to, f.
 
 terrain_ρw_boundary_conditions(grid, bcs, d::AdjointPressureFluxDynamics) =
     terrain_bottom_condition(bcs, AdjointBottomFlux(terrain_workspace(d).geometry))
-function compute_contravariant_velocity!(model::AtmosphereModel{<:AdjointPressureFluxDynamics})
-    grid = model.grid
-    dynamics = model.dynamics
-    w̃, ρw̃ = dynamics.contravariant_vertical_velocity, dynamics.contravariant_vertical_momentum
-    launch!(architecture(grid), grid, :xyz, _adjoint_transport!, w̃, ρw̃, grid,
-            model.momentum, dynamics.dry_density, terrain_workspace(dynamics).geometry)
-    fill_halo_regions!(w̃)
-    fill_halo_regions!(ρw̃)
-    return nothing
-end
-
-@kernel function _adjoint_transport!(w̃, ρw̃, grid, momentum, density, geometry)
-    i, j, k = @index(Global, NTuple)
-    @inbounds flux = momentum.ρw[i, j, k] - adjoint_mass_flux(i, j, k, grid, momentum.ρu, momentum.ρv, geometry)
-    @inbounds ρw̃[i, j, k] = flux
-    @inbounds w̃[i, j, k] = flux / ℑzᵃᵃᶠ(i, j, k, grid, density)
-end
 
 #####
 ##### Dual pressure gradient. The physical vertical secant uses actual heights.
@@ -775,14 +765,11 @@ function impose_ground_constraint_on_force_remainder!(d::AdjointPressureFluxDyna
 end
 
 # Stage assembly extends into halos, where the remainder is discarded.
-@inline function stage_entry_force_remainder(i, j, k, grid, s::AdjointPressureFlux, r::SEFR{Val{:x}})
+@inline function stage_entry_force_remainder(i, j, k, grid, s::AdjointPressureFlux,
+                                             r::SEFR{<:Union{Val{:x}, Val{:y}}})
     (1 ≤ i ≤ grid.Nx && 1 ≤ j ≤ grid.Ny && 1 ≤ k ≤ grid.Nz) || return zero(grid)
-    @inbounds return s.workspace.x[i, j, k]
-end
-
-@inline function stage_entry_force_remainder(i, j, k, grid, s::AdjointPressureFlux, r::SEFR{Val{:y}})
-    (1 ≤ i ≤ grid.Nx && 1 ≤ j ≤ grid.Ny && 1 ≤ k ≤ grid.Nz) || return zero(grid)
-    @inbounds return s.workspace.y[i, j, k]
+    F = r.direction isa Val{:x} ? s.workspace.x : s.workspace.y
+    return @inbounds F[i, j, k]
 end
 
 @inline terrain_x_gradient(i, j, k, grid, ::AdjointPressureFlux, f, args...) =
@@ -828,15 +815,21 @@ end
 @inline substep_forces(d) = terrain_workspace(d).cache.substep
 @inline stage_forces(d) = terrain_workspace(d).cache.stage
 
-function cache_substep_forces!(grid, d::AdjointPressureFluxDynamics, s)
-    F = substep_forces(d)
+# The perturbation pressure force of `levels`, from the bottom one on, under the ground constraint,
+# which changes the bottom level alone
+function cache_perturbation_forces!(F, grid, d, s, levels)
+    Nx, Ny, _ = size(grid)
     ρθ′ = s.density_potential_temperature_perturbation
     ρ′ = s.density_perturbation
     Cᴸ = s.linearization_pressure_coefficient
-    launch!(architecture(grid), grid, :xyz, _cache_perturbation_forces!, F.x, F.y, grid, d, ρθ′, Cᴸ)
+    launch!(architecture(grid), grid, KernelParameters(1:Nx, 1:Ny, levels), _cache_perturbation_forces!,
+            F.x, F.y, grid, d, ρθ′, Cᴸ)
     impose_ground_constraint!(grid, d, F.x, F.y, perturbation_wall_force, d, ρθ′, Cᴸ, ρ′, terrain_workspace(d).gravity)
     return nothing
 end
+
+cache_substep_forces!(grid, d::AdjointPressureFluxDynamics, s) =
+    cache_perturbation_forces!(substep_forces(d), grid, d, s, 1:size(grid, 3))
 
 @inline function substep_pressure_forces(i, j, k, grid, d::AdjointPressureFluxDynamics, F, ρθ′, Cᴸ)
     P = substep_forces(d)
