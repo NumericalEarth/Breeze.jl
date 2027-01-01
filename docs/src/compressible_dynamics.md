@@ -450,14 +450,14 @@ When [`CompressibleDynamics`](@ref) is given terrain metrics, mass and heat cros
 ``\zeta``-surfaces with the contravariant vertical momentum
 
 ```math
-ρ\tilde{w} = ρw - B(ρu, ρv) , \qquad
-B(ρu, ρv) = \left(\frac{\partial z}{\partial x}\right)_\zeta ρu
-          + \left(\frac{\partial z}{\partial y}\right)_\zeta ρv ,
+ρ\tilde{w} = ρw - ρ\mathscr{U} , \qquad
+ρ\mathscr{U} = \left(\frac{\partial z}{\partial x}\right)_\zeta ρu
+             + \left(\frac{\partial z}{\partial y}\right)_\zeta ρv ,
 ```
 
-with ``B`` the terrain flux operator. The acoustic substep loop advances the Cartesian
-perturbations ``(ρu)'``, ``(ρv)'`` and ``(ρw)'``, and diagnoses the flux ``B`` from the horizontal
-momentum.
+where ``ρ\mathscr{U}`` is the terrain momentum flux: what the horizontal momentum carries through the
+sloping surfaces. The acoustic substep loop advances the Cartesian perturbations ``(ρu)'``, ``(ρv)'``
+and ``(ρw)'``, and diagnoses ``ρ\mathscr{U}`` from the horizontal momentum.
 
 The horizontally explicit update advances ``(ρu)'`` and ``(ρv)'`` first, with the terrain-aware
 physical pressure gradient ``(\partial p / \partial x)_z`` and ``(\partial p / \partial y)_z``
@@ -467,22 +467,23 @@ constant height:
 
 ```math
 \begin{aligned}
-∂_τ ρ'    &+ ∂_x(ρu)' + ∂_y(ρv)' - ∂_\zeta B' + ∂_\zeta (ρw)' = G^s_ρ , \\
+∂_τ ρ'    &+ ∂_x(ρu)' + ∂_y(ρv)' - ∂_\zeta (ρ\mathscr{U})' + ∂_\zeta (ρw)' = G^s_ρ , \\
 ∂_τ (ρθ)' &+ ∂_x\!\left(θ^L (ρu)'\right)
             + ∂_y\!\left(θ^L (ρv)'\right)
-            - ∂_\zeta\!\left(θ^L B'\right)
+            - ∂_\zeta\!\left(θ^L (ρ\mathscr{U})'\right)
             + ∂_\zeta\!\left(θ^L (ρw)'\right) = G^s_{ρθ} ,
 \end{aligned}
 ```
 
-where ``B' = B((ρu)', (ρv)')`` at the interior faces. ``B'`` has the weight of the whole substep, like
-the horizontal divergence, and only ``(ρw)'`` is off-centered. The pressure part of the fast
-vertical force is ``q^d \, \partial_\zeta p'``, as without terrain: no horizontal pressure
-gradient is evaluated at vertical faces. The slow vertical tendency is likewise the Cartesian one.
-The vertically implicit column solve is therefore the tridiagonal solve of the height-coordinate
-system, and a column reads the pressure of its neighbours only in the explicit update of the
-horizontal momentum. With `terrain_discretization = AdjointPressureFlux()` and a centered solve
-(`forward_weight = 0.5`) without damping, a substep conserves a discrete acoustic energy.
+where ``(ρ\mathscr{U})'`` is the terrain momentum flux of ``(ρu)'`` and ``(ρv)'`` at the interior faces.
+It has the weight of the whole substep, like the horizontal divergence, and only ``(ρw)'`` is
+off-centered. The pressure part of the fast vertical force is ``q^d \, \partial_\zeta p'``, as
+without terrain: no horizontal pressure gradient is evaluated at vertical faces. The slow vertical
+tendency is likewise the Cartesian one. The vertically implicit column solve is therefore the
+tridiagonal solve of the height-coordinate system, and a column reads the pressure of its neighbours
+only in the explicit update of the horizontal momentum. With
+`terrain_discretization = AdjointPressureFlux()` and a centered solve (`forward_weight = 0.5`) without
+damping, a substep conserves a discrete acoustic energy.
 
 The explicit loop between the horizontal momentum and the pressure sees the horizontal wavenumber
 ``k - s m`` of a wave with vertical wavenumber ``m`` over a slope ``s``, so thin layers over steep

@@ -419,7 +419,7 @@ end
 #####
 #####   Ẽ = ½ UᵀM_uU + ½ WᵀM_wW + ½ pᵀM_cp / c² + (Δτ/2) pᵀ M_c A U + (θ Δτ²/2) (s G_z p)ᵀ M_w (s G_z p),
 #####
-##### with A = D_h − D_z B, exactly: the W–p part of the substep is the implicit midpoint rule, the
+##### with A = D_h − D_z 𝒰, exactly: the W–p part of the substep is the implicit midpoint rule, the
 ##### U–p part symplectic Euler. The last term belongs to the added mass of the column solve
 ##### (coefficient θ, slope s of the z-faces, vertical gradient G_z): the pressure the solve returns obeys
 #####

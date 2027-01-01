@@ -26,7 +26,7 @@ using Oceananigans.Operators: Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingGrid
 
 # What the terrain flux through the z-faces takes from the horizontal momentum of level k, and the
-# flux B(ρu′, ρv′) through the interior face k from that of the levels below and above. `B` is
+# flux (ρ𝒰)′ through the interior face k from that of the levels below and above. (ρ𝒰)′ is
 # `terrain_momentum_flux`; here each level is evaluated once for the two faces that share it.
 @inline terrain_level_momentum(i, j, k, grid, dynamics, ρu′, ρv′) = nothing
 @inline terrain_face_flux(i, j, k, grid, dynamics, ρu′, ρv′, ::Nothing, ::Nothing) = zero(grid)

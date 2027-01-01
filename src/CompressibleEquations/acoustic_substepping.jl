@@ -469,12 +469,12 @@ stage_pressure_gradient_storage(grid) = nothing
 ##### Terrain coupling of the substep
 #####
 ##### Over terrain the loop's vertical momentum (ρw)′ is the Cartesian W at the interior faces, forced
-##### by vertical terms only, and the flux through the coordinate surfaces W̃ = W − B U, with B the
+##### by vertical terms only, and the flux through the coordinate surfaces W̃ = W − 𝒰 U, with 𝒰 the
 ##### terrain flux operator, is diagnosed from the horizontal momentum the substep has already
-##### advanced. With A = D_h − D_z B and forward weight ω:
+##### advanced. With A = D_h − D_z 𝒰 and forward weight ω:
 #####
 #####   U⁺ = U − Δτ G_h pⁿ
-#####   p★ = pⁿ − Δτ c² A U⁺ − (1 − ω) Δτ c² D_z Wⁿ          (B acts once, on U⁺)
+#####   p★ = pⁿ − Δτ c² A U⁺ − (1 − ω) Δτ c² D_z Wⁿ          (𝒰 acts once, on U⁺)
 #####   (I − ω² Δτ² c² G_z D_z) W⁺ = Wⁿ − (1 − ω) Δτ G_z pⁿ − ω Δτ G_z p★
 #####   p⁺ = p★ − ω Δτ c² D_z W⁺
 #####
@@ -567,12 +567,12 @@ added_mass_slope_threshold(ω) = (2ω - 1) / 2
 # κ δτᵐ⁺ qᵈ ∂z (p′⁺ − p′ⁿ), from the pressure changes of the cells below and above
 @inline added_mass_momentum(κ, δτᵐ⁺, qᵈ, Δz⁻¹ᶠ, δp′⁻, δp′⁺) = κ * δτᵐ⁺ * qᵈ * ((δp′⁺ - δp′⁻) * Δz⁻¹ᶠ)
 
-# The terrain flux B(ρu′, ρv′) at the z-face k: what the horizontal momentum carries through the
-# coordinate surface. Zero without terrain and on the bottom and top faces.
+# The terrain momentum flux (ρ𝒰)′ of ρu′ and ρv′ at the z-face k: what the horizontal momentum
+# carries through the coordinate surface. Zero without terrain and on the bottom and top faces.
 @inline terrain_momentum_flux(i, j, k, grid, dynamics, ρu′, ρv′) = zero(grid)
 
 # What the terrain flux of the updated horizontal momentum adds to the horizontal divergences of
-# the predictors, − ∂z B(ρu′, ρv′) and − ∂z (θᴸ B(ρu′, ρv′)): with them the divergences are taken
+# the predictors, − ∂z (ρ𝒰)′ and − ∂z (θᴸ (ρ𝒰)′): with them the divergences are taken
 # at constant height. `nothing` without terrain.
 @inline terrain_flux_divergences(i, j, k, grid, dynamics, θᴸ, ρu′, ρv′) = nothing, nothing
 
@@ -587,7 +587,7 @@ added_mass_slope_threshold(ω) = (2ω - 1) / 2
     loop_vertical_momentum(i, j, k, grid, dynamics, ρuᴸ, ρvᴸ, ρwᴸ)
 
 # The sum of (ρw)′ over the substeps becomes the sum of the flux through the coordinate surfaces
-# with the terrain flux of the summed horizontal momentum (B is linear). Each substep's predictor
+# with the terrain flux of the summed horizontal momentum (it is linear). Each substep's predictor
 # took the terrain flux of the horizontal momentum that the recovery then added to the sums.
 integrate_terrain_flux!(dynamics, substepper, model) = nothing
 

@@ -177,10 +177,10 @@ end
 end
 
 #####
-##### The terrain mass flux B(ρu, ρv) through the z-face k: the transpose of the pressure
+##### The terrain momentum flux ρ𝒰 through the z-face k: the transpose of the pressure
 ##### reconstruction. Every horizontal edge e of a column c couples to the column's own secant weights,
 #####
-#####   B(k) = Σᵣ W(r, k) S(r) + G(k) S₀,    S(r) = Σₑ Cₑ(r) uₑ(r),    S₀ = Σₑ C⁰ₑ uₑ(1),
+#####   ρ𝒰(k) = Σᵣ W(r, k) S(r) + G(k) S₀,    S(r) = Σₑ Cₑ(r) uₑ(r),    S₀ = Σₑ C⁰ₑ uₑ(1),
 #####
 ##### so the four edges are summed once per level, S(r), and weighted twice, for the faces below and
 ##### above the level. C is `pressure_coupling`, C⁰ `wall_coefficient`, W(r, k) the weight of the
@@ -383,7 +383,7 @@ end
     edge_pair_momentum(i, j, 1, 1, grid, u, Val(:x), edge_wall(geometry.x_coupling)) +
     edge_pair_momentum(i, j, 1, 1, grid, v, Val(:y), edge_wall(geometry.y_coupling))
 
-# B at the interior face k from S⁻ = S(k-1) and S⁺ = S(k)
+# ρ𝒰 at the interior face k from S⁻ = S(k-1) and S⁺ = S(k)
 @inline function interior_adjoint_mass_flux(i, j, k, grid, u, v, geometry, S⁻, S⁺)
     @inbounds begin
         flux = geometry.row_below[i, j, k] * S⁻ + geometry.row_above[i, j, k] * S⁺

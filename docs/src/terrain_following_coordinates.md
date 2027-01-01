@@ -558,12 +558,9 @@ grid = RectilinearGrid(CPU(); size=(64, 32), halo=(5, 5), x=(-16000, 16000), z,
 materialize_terrain!(grid, x -> 500 + 250cospi(x/2000))
 
 td = SplitExplicitTimeDiscretization(; substeps=4)
-dynamics = CompressibleDynamics(td; terrain_discretization=AdjointPressureFlux(),
-                                reference_potential_temperature=300)
-model = AtmosphereModel(grid; dynamics, timestepper=:MultirateInfinitesimalStep,
-                        advection=Centered(order=2))
-set!(model; ρ=model.dynamics.reference_state.density, θ=300, u=10, w=0,
-     enforce_mass_conservation=false)
+dynamics = CompressibleDynamics(td; terrain_discretization=AdjointPressureFlux())
+model = AtmosphereModel(grid; dynamics, timestepper=:MultirateInfinitesimalStep)
+set!(model; ρ=model.dynamics.reference_state.density, θ=300, u=10, w=0)
 time_step!(model, 0.25)
 ```
 
@@ -578,8 +575,7 @@ momentum control volume ``V_e``. Before enforcing the ground condition, the
 horizontal gradient is
 
 ```math
-G_e p = \frac{A_e}{V_e} \left[p_R - p_L -
-    (z_R - z_L) \frac{D_L p + D_R p}{2}\right].
+G_e p = \frac{A_e}{V_e} \left[ p_R - p_L - (z_R - z_L) \frac{D_L p + D_R p}{2} \right].
 ```
 
 In each column, ``D p`` differentiates the quadratic through three neighboring

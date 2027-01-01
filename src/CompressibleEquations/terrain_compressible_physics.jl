@@ -262,7 +262,7 @@ end
     return ∂y_at_r - ∂y_z * ∂z_f
 end
 
-# The damped momentum feeds back on D through the divergence at constant height, A = D_h − D_z B, whose
+# The damped momentum feeds back on D through the divergence at constant height, A = D_h − D_z 𝒰, whose
 # norm grows with the steepness r = |∂x z| Δx / Δz of the coordinate surfaces: the explicit damping is
 # stable for α Δx² ‖A‖² ≲ 2, and ‖A‖² Δx² ≈ 4 (1 + r²). The scales are therefore limited by 1 / (1 + r²).
 # r is the height a surface changes by across a cell, in layer depths.
