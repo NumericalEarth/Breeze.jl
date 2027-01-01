@@ -9,6 +9,8 @@ on:
       - "benchmarking/**"
       - "src/**"
       - "ext/BreezeReactantExt/**"
+      - "ext/BreezeNumericalRadiationExt/**"
+      - "ext/BreezeCloudMicrophysicsExt/**"
       - "Project.toml"
   pull_request:
     paths: *paths
@@ -37,6 +39,36 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - dynamics: 'anelastic'
+            microphysics: 'P3'
+            grid: '128x128x128'
+            advection: 'WENO5'
+            backend: 'vanilla'
+            topology: 'PPB'
+            mode: 'flat-p3'
+            timeout: 60
+            profile_kernels: true
+            extra_flags: '--configuration moist_convection --dt 1 --time_steps 16'
+          - dynamics: 'compressible_splitexplicit'
+            microphysics: '1M_MixedNonEquilibrium'
+            grid: '128x128x128'
+            advection: 'WENO5'
+            backend: 'vanilla'
+            topology: 'PPB'
+            mode: 'terrain-1m'
+            timeout: 60
+            profile_kernels: true
+            extra_flags: '--configuration moist_convection --dt 1 --time_steps 16 --timestepper MultirateInfinitesimalStep --substeps 48'
+          - dynamics: 'compressible_splitexplicit'
+            microphysics: 'P3'
+            grid: '128x128x128'
+            advection: 'WENO5'
+            backend: 'vanilla'
+            topology: 'PPB'
+            mode: 'terrain-p3'
+            timeout: 60
+            profile_kernels: true
+            extra_flags: '--configuration moist_convection --dt 1 --time_steps 16 --timestepper MultirateInfinitesimalStep --substeps 48'
           - dynamics: 'anelastic'
             microphysics: 'nothing'
             grid: '256x256x128, 512x512x256, 768x768x256'
@@ -381,6 +413,12 @@ jobs:
                       for stage in ('tracing', 'mlir', 'xla'):
                           name = f"{level_1}/{level_2}/{level_3}/{stage}"
                           compile_data.append({'name': name, 'unit': 's', 'value': d[f'compile_{stage}_time_seconds'], 'extra': extra})
+                  continue
+
+              if base_name in ('Flat', 'Terrain'):
+                  case = d['name'].split('_' + grid_str + '_')[0]
+                  name = f"Moist convection [{ft}]/Grid: {grid_str}/{gpu}/{case} {microphysics}"
+                  data.append({'name': name, 'unit': 'points/s', 'value': d['grid_points_per_second'], 'extra': extra})
                   continue
 
               # We want to group benchmarks in different ways. NOTE:

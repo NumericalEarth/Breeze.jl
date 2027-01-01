@@ -47,6 +47,7 @@ using Metal: MetalBackend
 using CloudMicrophysics: CloudMicrophysics
 const CMExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
 using .CMExt: OneMomentCloudMicrophysics
+include("src/moist_convection.jl")
 
 using Printf: @printf, @sprintf
 using Dates: DateTime, now, UTC
@@ -88,7 +89,7 @@ function parse_commandline()
             default = "GPU"
 
         "--configuration"
-            help = "Benchmark configuration: convective_boundary_layer"
+            help = "Benchmark configuration: convective_boundary_layer or moist_convection"
             arg_type = String
             default = "convective_boundary_layer"
 
@@ -108,7 +109,7 @@ function parse_commandline()
             help = "Microphysics scheme: nothing, SaturationAdjustment, " *
                    "MixedPhaseEquilibrium, WarmPhaseEquilibrium, " *
                    "1M_WarmEquilibrium, 1M_MixedEquilibrium, " *
-                   "1M_WarmNonEquilibrium, 1M_MixedNonEquilibrium. " *
+                   "1M_WarmNonEquilibrium, 1M_MixedNonEquilibrium, P3 (moist_convection). " *
                    "Multiple schemes can be specified as comma-separated list."
             arg_type = String
             default = "nothing"
@@ -588,33 +589,50 @@ function run_benchmarks(args; kernel_cases = [])
         timestepper_suffix = split_explicit && timestepper !== :AcousticRungeKutta3 ? "_$(timestepper)" : ""
         name = "CBL_$(size_str)_$(ft_str)_$(dyn_name)$(substeps_suffix)$(timestepper_suffix)_$(adv_name)_$(cls_name)_$(micro_name)_$(topo_name)$(grid_suffix)_$(backend_name)$(mode_suffix)$(kernels_suffix)"
 
-        println("\n", "-" ^ 70)
-        println("Running: $name")
-        println("-" ^ 70)
-
         # Create arch (backend-aware) and schemes
         arch = make_backend_arch(backend_name, device)
         topology = make_topology(topo_name)
         dynamics = make_dynamics(dyn_name, FT; substeps = args["substeps"])
         advection = make_advection(adv_name, FT)
         closure = make_closure(cls_name, FT)
-        microphysics = make_microphysics(micro_name, FT)
+        microphysics = micro_name == "P3" ? PredictedParticlePropertiesMicrophysics(FT) : make_microphysics(micro_name, FT)
 
         # Create model based on configuration, through a function so that --profile_kernels
         # can rebuild it once every case is timed
-        configuration == "convective_boundary_layer" || error("Unknown configuration: $configuration")
-        build_model = () -> convective_boundary_layer(arch;
-                                                      Nx, Ny, Nz,
-                                                      float_type = FT,
-                                                      dynamics,
-                                                      timestepper,
-                                                      advection,
-                                                      closure,
-                                                      microphysics,
-                                                      topology,
-                                                      grid_type = Symbol(grid_type),
-                                                      simplified = args["simplified"],
-                                                      )
+        if configuration == "moist_convection"
+            FT === Float32 && adv_name == "WENO5" && cls_name == "nothing" && topo_name == "PPB" &&
+                backend_name == "vanilla" && grid_type == "rectilinear" && !args["simplified"] ||
+                error("moist_convection requires vanilla Float32, WENO5, no closure and a rectilinear PPB grid")
+            if split_explicit
+                timestepper === :MultirateInfinitesimalStep || error("Terrain cases require MultirateInfinitesimalStep")
+                micro_name in ("1M_MixedNonEquilibrium", "P3") || error("Select 1M_MixedNonEquilibrium or P3")
+            else
+                dyn_name == "anelastic" && micro_name == "P3" || error("The flat case requires anelastic P3")
+            end
+            prefix = !split_explicit ? "Flat" : micro_name == "P3" ? "Terrain_AIVA_ecCKD4" : "Terrain_AIVA"
+            name = replace(name, "CBL_" => "$(prefix)_"; count=1)
+            build_model = () -> moist_convection(arch, FT, (Nx, Ny, Nz), dynamics, microphysics)
+        elseif configuration == "convective_boundary_layer"
+            micro_name == "P3" && error("Use --configuration moist_convection for P3")
+            build_model = () -> convective_boundary_layer(arch;
+                                                          Nx, Ny, Nz,
+                                                          float_type = FT,
+                                                          dynamics,
+                                                          timestepper,
+                                                          advection,
+                                                          closure,
+                                                          microphysics,
+                                                          topology,
+                                                          grid_type = Symbol(grid_type),
+                                                          simplified = args["simplified"],
+                                                          )
+        else
+            error("Unknown configuration: $configuration")
+        end
+        println("\n", "-" ^ 70)
+        println("Running: $name")
+        println("-" ^ 70)
+
         model = build_model()
 
         # One directory per case, so cases compiled in one run keep their dumps apart
@@ -658,6 +676,9 @@ function run_benchmarks(args; kernel_cases = [])
                                      )
         else
             error("Unknown mode: $mode. Use 'benchmark', 'simulate', 'scalar_tendency', 'scalar_tendency_ad', or 'model_tendency'.")
+        end
+        if configuration == "moist_convection"
+            all(isfinite, interior(model.temperature)) || error("Nonfinite temperature after $name")
         end
         push!(results, result)
 
