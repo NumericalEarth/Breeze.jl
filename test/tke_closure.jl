@@ -2,10 +2,12 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: solved_before_other_variables
+using Breeze.AtmosphereModels: materialize_closure
 using Breeze.TurbulenceClosures: TKE_NAME, TKEClosureFields, absorb_stratification_coefficient, dissipationᶜᶜᶜ,
                                  tke_sink_rate, momentum_stability_function, tracer_stability_function, dissipation_stability_function,
                                  neutral_wall_length_coefficient
 using Oceananigans
+using Oceananigans.Architectures: ReactantState
 using Oceananigans.TimeSteppers: update_state!, time_discretization
 using Oceananigans.TurbulenceClosures: VerticallyImplicitTimeDiscretization, ExplicitTimeDiscretization,
                                        buoyancy_tracers, buoyancy_force
@@ -591,6 +593,23 @@ end
             Breeze.AtmosphereModels.compute_closure_tendencies!(tuple_model)
             @test column(tuple_model.timestepper.Gⁿ.ρe) ≈ column(Gρe)
         end
+    end
+
+    @testset "skipping the zero divergences of the interior changes nothing" begin
+        skipping = TKEBasedTurbulenceClosure(FT; skip_interior_divergence = true)
+        @test skipping.skip_interior_divergence === Val(true)
+        @test TKEBasedTurbulenceClosure(FT).skip_interior_divergence === Val(false)
+        @test materialize_closure(skipping, (TKE_NAME,), ReactantState()).skip_interior_divergence === Val(false)
+        @test materialize_closure((skipping,), (TKE_NAME,), ReactantState())[1].skip_interior_divergence === Val(false)
+
+        skipped, evaluated = map((skipping, TKEBasedTurbulenceClosure(FT))) do closure
+            model = AtmosphereModel(grid; closure)
+            set!(model; θ = z -> 300 + z / 100, u = z -> z / 100)
+            set_tke!(model, FT(0.5))
+            time_step!(model, 1)
+            return map(column, Oceananigans.prognostic_fields(model))
+        end
+        @test all(map(≈, skipped, evaluated))
     end
 
     @testset "dissipation decays TKE at the analytic rate" begin

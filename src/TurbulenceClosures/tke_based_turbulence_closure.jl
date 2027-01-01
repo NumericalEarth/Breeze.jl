@@ -158,7 +158,7 @@ A vertical eddy-diffusivity closure with a prognostic turbulent kinetic energy `
 ([Wagner et al. 2025](@cite Wagner25catke)): ``Kᵘ = 𝕊ᵘ ℓ \\sqrt{e}``, ``Kᶜ = 𝕊ᶜ ℓ \\sqrt{e}``, ``Kᵉ = 𝕊ᵉ ℓ \\sqrt{e}``
 and ``ε = 𝕊ᴰ e^{3/2} / ℓ``.
 """
-struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD} <: AbstractScalarDiffusivity{TD, VerticalFormulation, 2}
+struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD, SI} <: AbstractScalarDiffusivity{TD, VerticalFormulation, 2}
     mixing_length :: ML                   # the primary mixing length ℓ
     stability_functions :: SF             # 𝕊ᵘ, 𝕊ᶜ, 𝕊ᵉ, 𝕊ᴰ
     static_stability :: SS                # how N² is diagnosed
@@ -166,6 +166,7 @@ struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD} <: AbstractScalarDi
     shear :: SH                           # the squared shear S² and its floor S²ᵐⁱⁿ in Ri = N² / (S² + S²ᵐⁱⁿ)
     negative_tke_damping_time_scale :: FT # time scale on which negative e is damped, s
     subgrid_distribution :: SD            # `nothing`, or a `DoubleGaussian`
+    skip_interior_divergence :: SI        # Val(true) to branch around the interior's zero explicit flux divergences
 end
 
 const TKEClosureArray{TD} = AbstractArray{<:TKEBasedTurbulenceClosure{TD}} where TD
@@ -177,7 +178,8 @@ function Adapt.adapt_structure(to, closure::TKEBasedTurbulenceClosure{TD}) where
                                          adapt(to, closure.minimum_tke),
                                          adapt(to, closure.shear),
                                          adapt(to, closure.negative_tke_damping_time_scale),
-                                         adapt(to, closure.subgrid_distribution))
+                                         adapt(to, closure.subgrid_distribution),
+                                         closure.skip_interior_divergence)
 end
 """Either a single `TKEBasedTurbulenceClosure` or an ensemble array of them."""
 const FlavorOfTKEClosure{TD} = Union{TKEBasedTurbulenceClosure{TD}, TKEClosureArray{TD}} where TD
@@ -186,12 +188,14 @@ function TKEBasedTurbulenceClosure{TD}(mixing_length::ML, stability_functions::S
                                        minimum_tke::FT,
                                        shear::SH,
                                        negative_tke_damping_time_scale::FT,
-                                       subgrid_distribution::SD = nothing) where {TD, ML, SF, SS, FT, SH, SD}
-    return TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD}(mixing_length, stability_functions, static_stability,
+                                       subgrid_distribution::SD = nothing,
+                                       skip_interior_divergence::SI = Val(false)) where {TD, ML, SF, SS, FT, SH, SD, SI}
+    return TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD, SI}(mixing_length, stability_functions, static_stability,
                                                                      minimum_tke,
                                                                      shear,
                                                                      negative_tke_damping_time_scale,
-                                                                     subgrid_distribution)
+                                                                     subgrid_distribution,
+                                                                     skip_interior_divergence)
 end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -203,6 +207,11 @@ Construct a [`TKEBasedTurbulenceClosure`](@ref): by default a [`GradientLimitedM
 
 The other keyword arguments replace coefficients by name, whichever component holds them, as
 [`with_parameters`](@ref) does; [`closure_parameters`](@ref) lists them.
+
+With vertically implicit diffusion the explicit vertical fluxes are zero except through the bottom and top
+faces. `skip_interior_divergence = true` skips their divergences in the cells between, which is faster on a
+GPU and changes no result. It puts a branch in the tendency kernels, so it is off by default, and a model on
+`ReactantState` turns it off.
 
 ```jldoctest
 using Breeze
@@ -224,6 +233,7 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
                                    shear = GridMeanShear(),
                                    minimum_shear_squared = nothing,
                                    negative_tke_damping_time_scale = 1minute,
+                                   skip_interior_divergence = false,
                                    coefficients...) where TD
 
     shear = with_minimum_shear_squared(shear, minimum_shear_squared)
@@ -244,7 +254,8 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
                                             convert(FT, minimum_tke),
                                             convert_eltype(FT, shear),
                                             convert(FT, negative_tke_damping_time_scale),
-                                            subgrid_distribution)
+                                            subgrid_distribution,
+                                            Val(skip_interior_divergence))
 
     return with_coefficients(closure, FT, NamedTuple(coefficients))
 end
@@ -427,6 +438,30 @@ compute_column_stability!(λ, grid, closure, N², model; parameters=:xyz) =
     compute_column_stability!(closure_stability_functions(closure), λ, grid, closure, N², model; parameters)
 
 function return_to_isotropy_time_scaleᶜᶜᶠ end
+# With vertically implicit diffusion the explicit fluxes are zero except those of the scalars and of horizontal
+# momentum through the bottom and top faces. The generic divergences evaluate them in every cell to select zero;
+# `skip_interior_divergence` branches around them in the cells between.
+const InteriorSkippingTKEClosure =
+    TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, Val{true}}
+
+@inline AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid, ρ, closure::InteriorSkippingTKEClosure, args...) =
+    1 < k < grid.Nz ? zero(grid) : scalar_flux_divergence(i, j, k, grid, ρ, closure, args...)
+
+@inline AtmosphereModels.∂ⱼ_𝒯₁ⱼ(i, j, k, grid, ρ, closure::InteriorSkippingTKEClosure, args...) =
+    1 < k < grid.Nz ? zero(grid) : x_stress_divergence(i, j, k, grid, ρ, closure, args...)
+
+@inline AtmosphereModels.∂ⱼ_𝒯₂ⱼ(i, j, k, grid, ρ, closure::InteriorSkippingTKEClosure, args...) =
+    1 < k < grid.Nz ? zero(grid) : y_stress_divergence(i, j, k, grid, ρ, closure, args...)
+
+# A traced kernel takes no branch
+AtmosphereModels.materialize_closure(closure::InteriorSkippingTKEClosure, scalar_names, arch) =
+    Utils.with_tracers(scalar_names, child_architecture(arch) isa ReactantState ? without_interior_skip(closure) : closure)
+
+without_interior_skip(closure::TKEBasedTurbulenceClosure{TD}) where TD =
+    TKEBasedTurbulenceClosure{TD}(ntuple(n -> getfield(closure, n), fieldcount(typeof(closure)) - 1)..., Val(false))
+
+@inline AtmosphereModels.∂ⱼ_𝒯₃ⱼ(i, j, k, grid, ρ, ::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) = zero(grid)
+
 @inline Oceananigans.TurbulenceClosures.viscosity_location(::FlavorOfTKEClosure) = (Center(), Center(), Face())
 @inline Oceananigans.TurbulenceClosures.diffusivity_location(::FlavorOfTKEClosure) = (Center(), Center(), Face())
 
@@ -845,6 +880,7 @@ function Base.show(io::IO, closure::TKEBasedTurbulenceClosure)
     print(io, '\n',
               "├── negative_tke_damping_time_scale: ", prettysummary(closure.negative_tke_damping_time_scale), '\n',
               "├── subgrid_distribution: ", summary(closure.subgrid_distribution), "\n")
+    print(io, "├── skip_interior_divergence: ", closure isa InteriorSkippingTKEClosure, '\n')
 end
 
 Oceananigans.prognostic_state(::TKEClosureFields) = nothing
