@@ -287,7 +287,10 @@ end
 @inline tke_shear_productionᶜᶜᶜ(i, j, k, grid, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, u, v) =
     @inbounds fields.cloud.P[i, j, k]
 
-AtmosphereModels.solved_before_other_variables(::FlavorOfTKEClosure, name) = name === TKE_NAME
+# Only a closure with a subgrid distribution updates its diffusivities with the solved TKE. Otherwise no solve reads
+# another's result, and the TKE shares a batch of column solves with the other scalars.
+AtmosphereModels.solved_before_other_variables(closure::FlavorOfTKEClosure, name) =
+    name === TKE_NAME && !isnothing(subgrid_distribution(closure))
 
 # Whether the stage solves the TKE first, with the conversions of the state of the start of the stage, and then
 # momentum and the scalars at the diffusivities of the solved TKE

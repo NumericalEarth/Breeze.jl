@@ -1,6 +1,7 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
+using Breeze.AtmosphereModels: solved_before_other_variables
 using Breeze.TurbulenceClosures: TKE_NAME, TKEClosureFields, absorb_stratification_coefficient, dissipationᶜᶜᶜ,
                                  tke_sink_rate, momentum_stability_function, tracer_stability_function, dissipation_stability_function,
                                  neutral_wall_length_coefficient
@@ -648,6 +649,13 @@ end
         end
         @test all(isfinite, column(model.tracers.ρe))
         @test all(column(model.tracers.ρe) .≥ 0)
+    end
+
+    @testset "the TKE is solved first only for a closure that updates its diffusivities with it" begin
+        solved_first(closure) = filter(name -> solved_before_other_variables(closure, name), (:ρu, :ρv, :ρθ, :ρqᵛ, :ρe))
+        @test solved_first(closure) == ()
+        @test solved_first(SimplifiedHigherOrderClosure()) == (:ρe,)
+        @test solved_first((closure, SimplifiedHigherOrderClosure())) == (:ρe,)
     end
 
     @testset "compressible dynamics" begin
