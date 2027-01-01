@@ -34,7 +34,7 @@ using Test
         # Check that metrics are returned
         @test metrics isa TerrainMetrics
         @test occursin("SlopeOutsideInterpolation", summary(metrics))
-        @test occursin("terrain_discretization: SlopeOutsideInterpolation", sprint(show, metrics))
+        @test occursin(r"terrain_discretization: .*SlopeOutsideInterpolation", sprint(show, metrics))
 
         # Check z_top
         @test metrics.z_top ≈ Lz
