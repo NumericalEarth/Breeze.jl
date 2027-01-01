@@ -29,6 +29,9 @@ NumericalRadiation = "cd8119b0-1744-44d6-9ede-6ad1ad750b26"
 RRTMGP = "a01a1ee8-cea4-48fc-987c-fc7878d79da1"
 Reactant = "3c362404-f566-11ee-1572-e11a4b42c853"
 
+[sources]
+Oceananigans = {url = "https://github.com/CliMA/Oceananigans.jl", rev = "glw/cube-vertex-frame-star"}
+
 [extensions]
 BreezeCUDAExt = "CUDA"
 BreezeCloudMicrophysicsExt = ["CloudMicrophysics", "SpecialFunctions"]

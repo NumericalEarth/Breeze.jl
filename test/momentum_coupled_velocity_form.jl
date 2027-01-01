@@ -273,10 +273,10 @@ end
 # With ρ = 1 the u and v tendencies are those of Oceananigans' `WENOVectorInvariant`. Halos are not filled:
 # both sides read the same values, whatever they are.
 function against_vector_invariant(grid)
-    # `VectorInvariant` upwinds the whole divergence in the cells next to a cube vertex
-    split = Breeze.Advection.VelocityDifference(Breeze.Advection.UpwindedCornerDivergence())
+    # Oceananigans PR 6923 uses self-upwinding at cube vertices.
+    split = Breeze.Advection.VelocityDifference(Breeze.Advection.SelfUpwindedCornerDivergence())
     model = compressible(grid, MomentumCoupledVelocityWENOVectorInvariant(divergence_split = split))
-    stock = Oceananigans.Advection.materialize_advection(WENOVectorInvariant(cube_corner_cells = 4), grid)
+    stock = Oceananigans.Advection.materialize_advection(WENOVectorInvariant(), grid)
     ρ = AM.continuity_density(model.dynamics)
     Random.seed!(7)
     u, v, w = model.velocities
@@ -322,7 +322,7 @@ end
                                     z_halo = 5)
     grid = getregion(cube, 1)
     model = compressible(grid, MomentumCoupledVelocityWENOVectorInvariant(; order))
-    stock = Oceananigans.Advection.materialize_advection(WENOVectorInvariant(; order, cube_corner_cells = 4), grid)
+    stock = Oceananigans.Advection.materialize_advection(WENOVectorInvariant(; order), grid)
     ρ = AM.continuity_density(model.dynamics)
     fields = (ρ, model.velocities..., model.momentum...)
     Random.seed!(5)
