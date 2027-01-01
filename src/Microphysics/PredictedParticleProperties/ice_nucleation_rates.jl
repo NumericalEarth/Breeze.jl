@@ -55,9 +55,9 @@ than a grid-mean vapor state.
     Nⁱⁿᵖ = min(ℂⁿᵘᶜˡ₅ * exp(ℂⁿᵘᶜˡ₆ * supercooling), ℂⁿᵘᶜˡ₃)
     nⁱⁿᵖ = Nⁱⁿᵖ / ρ
 
-    # Explicit relaxation of the ice number toward nⁱⁿᵖ; advanced by backward Euler over
-    # the stage in `compute_p3_process_rates`
-    nucleated_number_rate = max(0, nⁱⁿᵖ - nⁱ) / ℂⁿᵘᶜˡ₄
+    # Explicit relaxation of the ice number toward nⁱⁿᵖ over ℂⁿᵘᶜˡ₄ (stored inverse);
+    # advanced by backward Euler over the stage in `compute_p3_process_rates`
+    nucleated_number_rate = max(0, nⁱⁿᵖ - nⁱ) * parameters.inverse_ice_nucleation_timescale
 
     # Mass nucleation rate
     nucleated_mass_rate = nucleated_number_rate * ℂᶠᵒʳᵐ₁
@@ -129,12 +129,12 @@ gamma PSD the mass (6th moment) rate carries the correction
     ℂⁱᵐᵐᶠ₃ = parameters.immersion_freezing_nucleation_coefficient
 
     freezing_active = (T <= ℂⁱᵐᵐᶠ₁) &
-                      (q₊ >= p3.minimum_mass_mixing_ratio)
+                      (q₊ >= p3.minimum_mass_fraction)
 
     supercooling = max(parameters.freezing_temperature - T, zero(FT))
 
     # Individual drop mass and volume (monodisperse assumption)
-    droplet_volume = q₊ / n_for_mass / FT(parameters.liquid_water_density)
+    droplet_volume = q₊ / n_for_mass * FT(parameters.inverse_liquid_water_density)
 
     # The per-drop freezing coefficient (NO psd_correction) is a linear per-second
     # rate. Any numerical cap is applied equally before the two moment products so
@@ -180,7 +180,7 @@ negligible for small droplets.
     # droplet population. The relation itself is read from `p3.cloud.shape`,
     # the same container the construction-time and prognostic paths use.
     # Nᶜˡ is volumetric; nᶜˡ = Nᶜˡ/ρ is per-mass.
-    nᶜˡ = max(Nᶜˡ / ρ, p3.minimum_number_mixing_ratio)
+    nᶜˡ = max(Nᶜˡ / ρ, p3.minimum_number_per_unit_mass)
     μᶜˡ = liu_daum_shape_parameter(Nᶜˡ, p3.cloud.shape)
     return stochastic_immersion_freezing(p3, qᶜˡ, nᶜˡ, nᶜˡ, μᶜˡ, T)
 end
@@ -212,7 +212,7 @@ is computed from the actual rain shape parameter ``\\mu_r``, not from a fixed va
     # nʳ is already per-mass. The drop mass needs a floored number to stay finite,
     # but the number rate scales with the unfloored one.
     nʳ₊ = max(0, nʳ)
-    return stochastic_immersion_freezing(p3, qʳ, max(nʳ₊, p3.minimum_number_mixing_ratio),
+    return stochastic_immersion_freezing(p3, qʳ, max(nʳ₊, p3.minimum_number_per_unit_mass),
                                          nʳ₊, μʳ, T)
 end
 
@@ -237,8 +237,9 @@ number per unit mass [1/kg].
 
     q₊ = max(0, q)
     freezing_active = (T < ℂʰᵒᵐᶠ₁) &
-                      (q₊ >= p3.minimum_mass_mixing_ratio)
+                      (q₊ >= p3.minimum_mass_fraction)
 
+    # A reservoir drain, so it keeps the division (see `compute_p3_process_rates`).
     return (ifelse(freezing_active, q₊ / ℂʰᵒᵐᶠ₂, zero(FT)),
             ifelse(freezing_active, n / ℂʰᵒᵐᶠ₂, zero(FT)))
 end
@@ -361,15 +362,16 @@ See [Hallett and Mossop (1974)](@cite HallettMossop1974).
     # Use the Hallett-Mossop splinter crystal mass (D = 10 μm), NOT the nucleated
     # ice mass (D = 2 μm). Splinters are 125× heavier.
 
-    warm_branch = clamp((T - ℂᴴᴹ₁) / (ℂᴴᴹ₃ - ℂᴴᴹ₁), zero(FT), one(FT))
-    cold_branch = clamp((ℂᴴᴹ₂ - T) / (ℂᴴᴹ₂ - ℂᴴᴹ₃), zero(FT), one(FT))
+    # 1 / (ℂᴴᴹ₃ - ℂᴴᴹ₁) and 1 / (ℂᴴᴹ₂ - ℂᴴᴹ₃) are materialized in `ProcessRate`.
+    warm_branch = clamp((T - ℂᴴᴹ₁) * parameters.inverse_splintering_warm_range, zero(FT), one(FT))
+    cold_branch = clamp((ℂᴴᴹ₂ - T) * parameters.inverse_splintering_cold_range, zero(FT), one(FT))
     efficiency = ifelse(T <= ℂᴴᴹ₃, warm_branch, cold_branch)
 
     # Cloud-riming splintering applies only with a single ice category; with more
     # than one, splintering_cloud_riming_scale = 0 disables it.
     scaled_cloud_riming = max(0, cloud_riming) * FT(parameters.splintering_cloud_riming_scale)
     nonnegative_rain_riming = max(0, rain_riming)
-    has_rime = qᶠ >= p3.minimum_mass_mixing_ratio
+    has_rime = qᶠ >= p3.minimum_mass_fraction
     active = (D_ice ≥ ℂᴴᴹ₆) &
              has_rime &
              (Fˡ < ℂᴴᴹ₇) &

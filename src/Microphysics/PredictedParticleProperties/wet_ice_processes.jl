@@ -27,7 +27,7 @@ is used.
                       μᶜˡ, λᶜˡ)
     FT = typeof(T)
     parameters = p3.process_rates
-    qsmall = p3.minimum_mass_mixing_ratio
+    qᵐⁱⁿ = p3.minimum_mass_fraction
 
     ℂʳⁱᵐᵉ₃ = parameters.minimum_rime_density
     ℂʳⁱᵐᵉ₄ = parameters.maximum_rime_density
@@ -72,7 +72,7 @@ is used.
         transition_density + slope * (Ri - ℂʳⁱᵐᵉ₁₂)
     )
 
-    active_cloud_riming = (cloud_rim >= qsmall) & (qᶜˡ >= qsmall) & (T < T₀)
+    active_cloud_riming = (cloud_rim >= qᵐⁱⁿ) & (qᶜˡ >= qᵐⁱⁿ) & (T < T₀)
     ρᶠ = ifelse(active_cloud_riming, ρ_rime_Ri, ℂʳⁱᵐᵉ₈)
 
     return clamp(ρᶠ, ℂʳⁱᵐᵉ₃, ℂʳⁱᵐᵉ₄)
@@ -145,9 +145,8 @@ Shed liquid forms rain drops of approximately 1 mm diameter.
 @inline function shedding_number_rate(p3, shed_rate)
     # Liquid-fraction shedding carries its own drop mass so it can be tuned
     # separately; by default it equals `shed_drop_mass`, the mass of a 1 mm drop.
-    ℂˢʰᵉᵈ₂ = p3.process_rates.shed_drop_mass_liqfrac
-
-    return shed_rate / ℂˢʰᵉᵈ₂
+    # Multiplies by the stored 1 / ℂˢʰᵉᵈ₂ (`shed_drop_mass_liquid_fraction`).
+    return shed_rate * p3.process_rates.inverse_shed_drop_mass_liquid_fraction
 end
 
 """
@@ -173,7 +172,7 @@ density `ρᵗʰ`.
 
     # Ventilation integral (same as deposition/melting)
     ventilated_capacitance = ventilation_from_terms(lookups.ventilation, lookups.enhanced_ventilation,
-                                                    transport.ν, transport.Dᵛ, lookups.ρ_correction,
+                                                    transport, lookups.ρ_correction,
                                                     parameters.floors)
 
     # 2π (not 4π) because ventilated_capacitance stores capm = 2 × capacitance, as in melting.

@@ -53,7 +53,7 @@ function cloud_relaxation_rate(p3, qᶜˡ, constants)
     FT = typeof(qᶜˡ)
     𝒰 = cell_state(cell_saturation(qᶜˡ, constants), qᶜˡ, constants)
     transport = PPP.air_transport_properties(temperature(𝒰, constants), air_pressure(𝒰, constants), constants)
-    cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, FT(1e8), one(FT))
+    cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, FT(1e8), one(FT))
     return PPP.cloud_vapor_relaxation_coefficient(p3, qᶜˡ, one(FT), transport.Dᵛ, cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ)
 end
 

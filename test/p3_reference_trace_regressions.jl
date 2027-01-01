@@ -20,29 +20,29 @@ const PPP = Breeze.Microphysics.PredictedParticleProperties
     end
 
     p3 = PPP.PredictedParticlePropertiesMicrophysics(Float64)
-    qsmall = p3.minimum_mass_mixing_ratio
-    qtrace = qsmall / 2
+    qᵐⁱⁿ = p3.minimum_mass_fraction
+    qtrace = qᵐⁱⁿ / 2
     ρ = 0.8
 
-    @testset "warm-rain qsmall gates" begin
+    @testset "warm-rain qᵐⁱⁿ gates" begin
         # These are the KK2000 gates; the default selection is what puts them under test.
         @test p3.warm_rain_scheme isa PPP.KhairoutdinovKogan2000
 
-        @test PPP.rain_accretion_rate(p3, qtrace, qsmall, ρ) == 0
-        @test PPP.rain_accretion_rate(p3, qsmall, qtrace, ρ) == 0
-        @test PPP.rain_accretion_rate(p3, qsmall, qsmall, ρ) > 0
+        @test PPP.rain_accretion_rate(p3, qtrace, qᵐⁱⁿ, ρ) == 0
+        @test PPP.rain_accretion_rate(p3, qᵐⁱⁿ, qtrace, ρ) == 0
+        @test PPP.rain_accretion_rate(p3, qᵐⁱⁿ, qᵐⁱⁿ, ρ) > 0
 
         @test PPP.rain_self_collection_rate(p3, qtrace, 1e3, ρ) == 0
-        @test PPP.rain_self_collection_rate(p3, qsmall, 1e3, ρ) > 0
+        @test PPP.rain_self_collection_rate(p3, qᵐⁱⁿ, 1e3, ρ) > 0
         @test PPP.rain_breakup_rate(p3, qtrace, 1e3, 1.0) == 0
 
         # KK2000 carries no explicit cloud self-collection sink.
-        @test PPP.cloud_self_collection_rate(p3, qsmall, 1e8, ρ) == 0
+        @test PPP.cloud_self_collection_rate(p3, qᵐⁱⁿ, 1e8, ρ) == 0
     end
 
-    @testset "terminal-velocity qsmall gates" begin
+    @testset "terminal-velocity qᵐⁱⁿ gates" begin
         rain_trace = PPP.rain_terminal_velocities(p3, qtrace, 1e2, ρ)
-        rain_active = PPP.rain_terminal_velocities(p3, qsmall, 1e2, ρ)
+        rain_active = PPP.rain_terminal_velocities(p3, qᵐⁱⁿ, 1e2, ρ)
 
         @test rain_trace.mass_weighted == 0
         @test rain_trace.number_weighted == 0
@@ -50,7 +50,7 @@ const PPP = Breeze.Microphysics.PredictedParticleProperties
         @test rain_active.number_weighted > 0
 
         ice_trace = PPP.ice_terminal_velocities(p3, qtrace, 1e2, 0.0, 400.0, ρ)
-        ice_active = PPP.ice_terminal_velocities(p3, qsmall, 1e2, 0.0, 400.0, ρ)
+        ice_active = PPP.ice_terminal_velocities(p3, qᵐⁱⁿ, 1e2, 0.0, 400.0, ρ)
 
         @test ice_trace.mass_weighted == 0
         @test ice_trace.number_weighted == 0
@@ -68,25 +68,25 @@ const PPP = Breeze.Microphysics.PredictedParticleProperties
 
         @test PPP.ice_aggregation_rate(p3, qtrace, 0.5, temperature_cold,
                                        rime_fraction, rime_density, ρ) == 0
-        @test PPP.ice_aggregation_rate(p3, qsmall, 0.5, temperature_cold,
+        @test PPP.ice_aggregation_rate(p3, qᵐⁱⁿ, 0.5, temperature_cold,
                                        rime_fraction, rime_density, ρ) > 0
 
-        @test PPP.cloud_riming_rate(p3, qsmall, active_ice_mass, 0.5, temperature_cold,
+        @test PPP.cloud_riming_rate(p3, qᵐⁱⁿ, active_ice_mass, 0.5, temperature_cold,
                                     rime_fraction, rime_density, ρ) > 0
         @test PPP.cloud_riming_rate(p3, qtrace, active_ice_mass, 0.5, temperature_cold,
                                     rime_fraction, rime_density, ρ) == 0
-        @test PPP.cloud_warm_collection_rate(p3, qsmall, active_ice_mass, 0.5, temperature_warm,
+        @test PPP.cloud_warm_collection_rate(p3, qᵐⁱⁿ, active_ice_mass, 0.5, temperature_warm,
                                              rime_fraction, rime_density, ρ)[1] > 0
 
-        @test PPP.rain_riming_rate(p3, qsmall, 0.5, qsmall, 0.5, temperature_cold,
+        @test PPP.rain_riming_rate(p3, qᵐⁱⁿ, 0.5, qᵐⁱⁿ, 0.5, temperature_cold,
                                    rime_fraction, rime_density, ρ) > 0
-        @test PPP.rain_riming_number_rate(p3, qsmall, 0.5, qsmall, 0.5,
+        @test PPP.rain_riming_number_rate(p3, qᵐⁱⁿ, 0.5, qᵐⁱⁿ, 0.5,
                                           temperature_cold, rime_fraction, rime_density,
                                           ρ) > 0
-        @test PPP.rain_warm_collection_rate(p3, qsmall, 0.5, qsmall, 0.5,
+        @test PPP.rain_warm_collection_rate(p3, qᵐⁱⁿ, 0.5, qᵐⁱⁿ, 0.5,
                                             temperature_warm, rime_fraction, rime_density,
                                             ρ) > 0
-        @test PPP.rain_riming_rate(p3, qtrace, 0.5, qsmall, 0.5, temperature_cold,
+        @test PPP.rain_riming_rate(p3, qtrace, 0.5, qᵐⁱⁿ, 0.5, temperature_cold,
                                    rime_fraction, rime_density, ρ) == 0
     end
 end

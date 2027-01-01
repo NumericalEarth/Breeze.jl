@@ -258,7 +258,7 @@ end
     seeded = activation.mass > 0
     qᶜˡ = max(0, c̃) + Δt * activation_share * activation.mass
     nᶜˡ = seeded_cloud_number(p3.aerosol, p3, max(0, ñ) + Δt * activation_share * activation.number, ρ)
-    dsd = diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+    dsd = diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
     seeded_relaxation = cloud_vapor_relaxation_coefficient(p3, qᶜˡ, ρ, Dᵛ, dsd.μᶜˡ, dsd.λᶜˡ, dsd.nᶜˡ)
     return ifelse(seeded, max(cloud_relaxation, seeded_relaxation), cloud_relaxation)
 end
