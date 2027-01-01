@@ -2352,10 +2352,11 @@ end
     return nothing
 end
 
-# With an added mass: the Cartesian momentum of the face below cell k from the flux, with the
-# pressure changes of the cells k − 1 and k. That of cell k − 1 is formed again, from the (ρθ)′ the substep started from
-# the predictor stashed: its own thread is writing it. The transport average takes the flux the
-# density took, (1 − ω) (ρw)′ⁿ + ω F, which is how `_finalize_time_averaged_velocity!` reads the sum.
+# With an added mass: the Cartesian momentum of the face below cell k from the flux and the pressure
+# changes of the cells k − 1 and k. That of cell k − 1 is formed again, because its own thread is writing
+# it, from the (ρθ)′ of the start of the substep that the predictor stashed. The transport average takes
+# the flux the density took, (1 − ω) (ρw)′ⁿ + ω F, which is how `_finalize_time_averaged_velocity!` reads
+# the sum.
 @inline function recover_vertical_momentum!(ρw′, Σρw′, i, j, k, grid, r::NamedTuple, dynamics, δτᵐ⁺, θᴸ,
                                             ρu′, ρv′, ρθ′★, ρθ′ᵐ⁺, F)
     Cᴸ, ρθ′ˢ⁻ = r.Cᴸ, r.ρθ′ˢ⁻

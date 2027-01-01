@@ -1,23 +1,14 @@
 #####
 ##### Three-sweep acoustic column (`ThreeSweepColumn`)
 #####
-##### Steps B, C and D of a substep as one launch with one thread per column: the predictors with the
-##### terrain flux and their implicit vertical advection, the implicit (ρw)′ solve, and the recovery.
-##### The loop's vertical momentum is Cartesian, so the horizontal momentum is the only thing a column
-##### reads from its neighbours after Step A, besides the frozen θᴸ, and none of the steps writes
-##### either. So a thread can run a column from start to end:
+##### Steps B, C and D of a substep in one launch with one thread per column: the predictors with their
+##### implicit vertical advection, the implicit (ρw)′ solve, and the recovery. After Step A a column reads
+##### nothing from its neighbours but the horizontal momentum and the frozen θᴸ, which these steps do
+##### not write, so a thread can run its column from start to end.
 #####
-#####   - Upward: the predictors ρ′★, (ρθ)′★ of cell k from the fluxes through its faces, the lower of
-#####     which is carried, with the elimination of the implicit advection. The state at the substep's
-#####     start is in hand, so its half of the right-hand side of the (ρw)′ system is formed here and
-#####     stored, as is the sum of the horizontal momentum for the transport average.
-#####   - Downward: the back substitution of the implicit advection gives (ρθ)′★ of cell k; with that of
-#####     the cell above it completes the right-hand side of the face between them, which is eliminated
-#####     at once. The (ρw)′ system is therefore factored from the lid down, A = U L
-#####     (`factor_vertical_solver!`), where the other column solves factor it from the ground up.
-#####   - Upward: the substitution of (ρw)′ and the recovery of ρ′ and (ρθ)′.
-#####
-##### The equations are those of `SeparateColumnLaunches`; the results agree to rounding.
+##### The downward sweep substitutes the implicit advection and eliminates the (ρw)′ system at once, so
+##### that system is factored from the lid down, A = U L (`factor_vertical_system!`), where
+##### `SeparateColumnLaunches` factors it from the ground up.
 #####
 
 using Oceananigans.Advection: implicit_vertical_velocityᶜᶜᶠ, vertical_scheme
