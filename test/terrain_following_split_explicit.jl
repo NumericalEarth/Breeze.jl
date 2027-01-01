@@ -33,7 +33,7 @@ const six_substeps_cfl = 0.005
 
 @allowscalar begin
 @testset "TerrainFollowing split-explicit dynamics" begin
-    @testset "Terrain acoustic recovery cancels the stage-base horizontal momenta" begin
+    @testset "Terrain acoustic recovery adds the terrain flux at the ground face alone" begin
         Nx, Ny, Nz = 8, 8, 6
         Lx, Ly, Lz = 10000.0, 10000.0, 5000.0
 
@@ -53,24 +53,27 @@ const six_substeps_cfl = 0.005
         model = AtmosphereModel(grid; dynamics)
 
         ρwᴸ_ccf = 3
-        ρu′, ρv′, ρw̃′ = XFaceField(grid), YFaceField(grid), ZFaceField(grid)
+        ρu′, ρv′, ρw′ = XFaceField(grid), YFaceField(grid), ZFaceField(grid)
         set!(ρu′, 1)
         set!(ρv′, 2)
-        set!(ρw̃′, 4)
+        set!(ρw′, 4)
 
-        # An interior point on a slope: the ℑ stencils span i:i+1, j:j+1, k-1:k, which stays
-        # off the halos that `set!(::Field, ::Number)` leaves at zero.
-        i, j, k = 3, 3, 3
-        slope_x = terrain_slope_x_ccf(i, j, k, grid)
-        slope_y = terrain_slope_y_ccf(i, j, k, grid)
+        # A column on a slope: the ℑ stencils span i:i+1, j:j+1, which stays off the halos that
+        # `set!(::Field, ::Number)` leaves at zero.
+        i, j = 3, 3
+        recovered(k) = acoustic_recovered_vertical_momentum(i, j, k, grid, model.dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+
+        # An interior face holds the Cartesian perturbation: ρw = ρwᴸ + ρw′
+        @test terrain_slope_x_ccf(i, j, 3, grid) != 0
+        @test terrain_slope_y_ccf(i, j, 3, grid) != 0
+        @test recovered(3) == ρwᴸ_ccf + 4
+
+        # The ground face takes the flow along the ground: ρw = ρwᴸ + ρw′ + slopeₓ ℑρu′ + slopeᵧ ℑρv′
+        slope_x = terrain_slope_x_ccf(i, j, 1, grid)
+        slope_y = terrain_slope_y_ccf(i, j, 1, grid)
         @test slope_x != 0
         @test slope_y != 0
-
-        # ρw = ρwᴸ + ρw̃′ + slopeₓ ℑρu′ + slopeᵧ ℑρv′, the stage-base horizontal momenta
-        # having cancelled against those buried in ρw̃ᴸ.
-        recovered = acoustic_recovered_vertical_momentum(i, j, k, grid, model.dynamics,
-                                                         ρwᴸ_ccf, ρu′, ρv′, ρw̃′)
-        @test recovered ≈ ρwᴸ_ccf + 4 + slope_x * 1 + slope_y * 2
+        @test recovered(1) ≈ ρwᴸ_ccf + ρw′[i, j, 1] + slope_x * 1 + slope_y * 2
     end
 
     @testset "Split-explicit zero terrain matches height coordinates" begin
