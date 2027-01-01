@@ -85,12 +85,13 @@ function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencie
 
     if advection isa BoundsPreservingWENO && !(c isa ZeroField)
         U = sum_of_velocities(velocities, microphysical_velocities(microphysics, microphysical_fields, name))
-        launch!(arch, grid, face_parameters(grid), _compute_scalar_mass_fluxes!,
-                build.fluxes, grid, advection, build.air_mass_fluxes, total_density(dynamics), U.w, c)
+        launch_advection_kernel!(arch, grid, face_parameters(grid), (Face(), Face(), Face()), advection,
+                                 _compute_scalar_mass_fluxes!, build.fluxes, advection, build.air_mass_fluxes,
+                                 total_density(dynamics), U.w, c)
         args = Base.setindex(args, build.fluxes, 5)
     end
 
-    launch!(arch, grid, :xyz, add_scalar_tendency!, Gc, grid, args)
+    launch!(arch, grid, :xyz, add_scalar_tendency!, Gc, grid, args; workgroup=advection_workgroup(grid))
     return nothing
 end
 
@@ -189,8 +190,8 @@ function OceananigansAdvection.update_bounds_preserving_limiter!(scheme::WENO{3,
     θ = scheme.bounds.reconstruction_limiter
     periodic = map(T -> T <: Union{Periodic, Flat}, topology(grid))
     offsets = map(T -> Int(T !== Flat), topology(grid))
-    launch!(arch, grid, horizontally_extended_interior_kernel_parameters(grid), _compute_limiter_where_needed!,
-            θ, grid, scheme, c, periodic, offsets)
+    launch_advection_kernel!(arch, grid, horizontally_extended_interior_kernel_parameters(grid), (Center(), Center(), Center()),
+                             scheme, _compute_limiter_where_needed!, θ, scheme, c, periodic, offsets; workgroup=nothing)
     fill_bottom_and_top_halo!(θ.data, θ.boundary_conditions, θ.indices, (Center(), Center(), Center()), grid)
     return nothing
 end

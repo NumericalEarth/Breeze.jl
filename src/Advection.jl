@@ -49,7 +49,7 @@ using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δz�
 using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!, newton_div, sum_of_velocities
 using KernelAbstractions: @index, @kernel
 using Oceananigans.TimeSteppers: time_discretization
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, advection_workgroup, launch_advection_kernel!
 
 using Breeze.TimeSteppers: TimeSteppers, FaceFluxScalarTendencies
 
