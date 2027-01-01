@@ -86,11 +86,12 @@ function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencie
     if advection isa BoundsPreservingWENO && !(c isa ZeroField)
         U = sum_of_velocities(velocities, microphysical_velocities(microphysics, microphysical_fields, name))
         launch!(arch, grid, face_parameters(grid), _compute_scalar_mass_fluxes!,
-                build.fluxes, grid, advection, build.air_mass_fluxes, total_density(dynamics), U.w, c)
+                build.fluxes, grid, advection, build.air_mass_fluxes, total_density(dynamics), U.w, c;
+                workgroup = advection_workgroup(grid))
         args = Base.setindex(args, build.fluxes, 5)
     end
 
-    launch!(arch, grid, :xyz, add_scalar_tendency!, Gc, grid, args)
+    launch!(arch, grid, :xyz, add_scalar_tendency!, Gc, grid, args; workgroup=advection_workgroup(grid))
     return nothing
 end
 

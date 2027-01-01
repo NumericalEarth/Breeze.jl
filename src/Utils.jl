@@ -17,7 +17,7 @@ export sum_properties,
 using Adapt: Adapt
 using DocStringExtensions: DocStringExtensions
 using Oceananigans: Oceananigans
-using Oceananigans.Architectures: on_architecture
+using Oceananigans.Architectures: GPU, architecture, child_architecture, on_architecture
 using Oceananigans.Utils: getregion, _getregion
 
 #####
@@ -174,6 +174,17 @@ Jacobian `dD/dx` of the diameter transform used by [`transform_to_diameter`](@re
     FT = typeof(x)
     return FT(scale) / λ * (2 + eps(FT)) / (1 - x + eps(FT))^2
 end
+
+#####
+##### Thread blocks of the kernels that reconstruct advective fluxes
+#####
+
+# These kernels hold many registers, and a GPU then keeps more threads of them at work in blocks of 128 along x
+# than in the 16 x 16 blocks that Oceananigans launches. `nothing` is Oceananigans' choice.
+# TODO: this belongs in Oceananigans' `workgroup_layout`, which does not know the kernel.
+advection_workgroup(grid) = advection_workgroup(child_architecture(architecture(grid)), size(grid)...)
+advection_workgroup(arch, Nx, Ny, Nz) = nothing
+advection_workgroup(::GPU, Nx, Ny, Nz) = Nx ≥ 128 && Ny > 1 ? (128, 1) : nothing
 
 #####
 ##### Architecture transfer for container structs

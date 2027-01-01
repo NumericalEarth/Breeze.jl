@@ -238,8 +238,9 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
                    model.thermodynamic_constants)
 
     u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
-    launch!(arch, grid, u_parameters, compute_x_momentum_tendency!, Gρu, grid, u_args)
-    launch!(arch, grid, v_parameters, compute_y_momentum_tendency!, Gρv, grid, v_args)
+    workgroup = advection_workgroup(grid)
+    launch!(arch, grid, u_parameters, compute_x_momentum_tendency!, Gρu, grid, u_args; workgroup)
+    launch!(arch, grid, v_parameters, compute_y_momentum_tendency!, Gρv, grid, v_args; workgroup)
     compute_vertical_momentum_tendency!(model, Gρw, w_args)
 
     return nothing
@@ -278,7 +279,7 @@ end
 # anelastic mass constraint with rigid boundaries forces no resolved vertical velocity in a column.
 function compute_vertical_momentum_tendency!(model::AtmosphereModel, Gρw, w_args)
     grid = model.grid
-    launch!(grid.architecture, grid, :xyz, compute_z_momentum_tendency!, Gρw, grid, w_args)
+    launch!(grid.architecture, grid, :xyz, compute_z_momentum_tendency!, Gρw, grid, w_args; workgroup=advection_workgroup(grid))
     return nothing
 end
 
