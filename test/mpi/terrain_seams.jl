@@ -130,7 +130,7 @@ function test_configuration(configuration, layout, serial)
 
         # Gathering a field also reconstructs its grid. Check the terrain itself,
         # including the exterior halos and the slopes at the old rank boundaries.
-        if isnothing(closure)
+        if isnothing(configuration)
             terrain = reconstruct_global_grid(model.grid).z.formulation
             if is_root(layout)
                 reference = terrain_grid(CPU()).z.formulation
