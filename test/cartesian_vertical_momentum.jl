@@ -2,7 +2,8 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: field_advection_scheme, thermodynamic_density, thermodynamic_density_name
-using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateVerticalKernels, ThreeSweepColumn, ColumnLaunch,
+using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateVerticalKernels, ThreeSweepColumn,
+                                    ColumnLaunchSettings,
                                     prepare_column_momentum_update!, column_momentum_storage,
                                     substep_forces, refresh_linearization_basic_state!,
                                     acoustic_substep!, acoustic_recovered_vertical_momentum,
@@ -350,8 +351,8 @@ sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[gpu_or_cpu([5], 
 end
 
 @testset "Column launches, and the damping fold of the column update" begin
-    @test ThreeSweepColumn().launch == ColumnLaunch(workgroup = (128, 1), maximum_registers = nothing)
-    @test AdjointPressureFlux().launch == ColumnLaunch(workgroup = (128, 1), maximum_registers = 80)
+    @test ThreeSweepColumn().launch == ColumnLaunchSettings(workgroup = (128, 1), maximum_registers = nothing)
+    @test AdjointPressureFlux().launch == ColumnLaunchSettings(workgroup = (128, 1), maximum_registers = 80)
     if default_arch isa GPU # the register cap comes from BreezeCUDAExt
         cap = which(launch_with_register_limit!, Tuple{typeof(device(default_arch)), Any, Tuple, Int})
         @test parentmodule(cap) !== parentmodule(launch_with_register_limit!)
@@ -509,7 +510,7 @@ function acoustic_energies(model, stage, advection)
 
     # The added mass: θ Δτ² / 2 times the squared slope times the squared vertical pressure gradient
     # of the interior z-faces
-    squared_slope(i, j, k) = added_mass_ratio(i, j, k, grid, TerrainAddedMass(1.0, 0.0))
+    squared_slope(i, j, k) = added_mass_ratio(i, j, k, grid, TerrainAddedMass(1.0, 1.0))
     ∂z_p′(i, j, k) = (p′[i, j, k] - p′[i, j, k-1]) / Δzᶜᶜᶠ(i, j, k, grid)
     sGp² = sum(Vw[i, j, k] * squared_slope(i, j, k) * ∂z_p′(i, j, k)^2 for i in 1:Nx, j in 1:Ny, k in 2:Nz)
     Ẽ += terrain_added_mass_coefficient * stage.Δτ^2 * sGp² / 2ρ₀
@@ -622,7 +623,7 @@ end
     @test isnothing(steep_terrain(substep_grid(Float64, flat), 0.65))
     @test isnothing(steep_terrain(substep_grid(Float64, gentle), 0.65))
     @test steep_terrain(substep_grid(Float64, steep), 0.65) isa SteepTerrain
-    @test TerrainAddedMass(0.65) == TerrainAddedMass(0.5 / 0.65^2, 1 - 0.65)
+    @test TerrainAddedMass(0.65) == TerrainAddedMass(0.5 / 0.65^2, 0.65)
     # The centred weight has no off-centring to spare: every slope takes it, and flat ground has none to take
     @test steep_terrain(substep_grid(Float64, gentle), 0.5) isa SteepTerrain
     @test TerrainAddedMass(0.5) == TerrainAddedMass(2.0, 0.5)

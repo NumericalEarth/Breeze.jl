@@ -137,7 +137,7 @@ end
 # weight W(r, f); so the derivative at level r takes the pressure difference across face f with the
 # same weight and the area of the face,
 #
-#   ρ𝓤(f) = Σᵣ W(r, f) S(r)   ⟺   ∂z p′(r) = Σ_f W(r, f) Az(f) [p′(f) − p′(f − 1)],
+#   ρŵ(f) = Σᵣ W(r, f) S(r)   ⟺   ∂z p′(r) = Σ_f W(r, f) Az(f) [p′(f) − p′(f − 1)],
 #
 # with the two faces f = m, m + 1 of the window. W is read from the arrays the flux reads:
 # `row_above[f]` = W(f, f), `row_below[f]` = W(f − 1, f), and next to the ground and the lid
@@ -351,7 +351,7 @@ Adapt.adapt_structure(to, ::LinearizationFold) = nothing
 # Two planes for the constrained force of the bottom level, and the state of the damping fold
 allocate_column_momentum_storage(::Nothing, grid) = nothing
 
-function allocate_column_momentum_storage(::ColumnLaunch, grid)
+function allocate_column_momentum_storage(::ColumnLaunchSettings, grid)
     supports_column_update(grid) || return nothing
     ground = (x = edge_plane(grid, XDirection()), y = edge_plane(grid, YDirection()))
     return (; ground, damping = LinearizationFold(false))

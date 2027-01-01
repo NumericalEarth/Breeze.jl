@@ -913,8 +913,8 @@ end
     grid = separable_test_grid(FT, kind, LinearDecay())
     Nx, Ny, Nz = size(grid)
     @test geometry_form(grid) isa SeparableGeometry
-    @test geometry_form(separable_test_grid(FT, kind, TwoLevelDecay(large_scale_height=1500, small_scale_height=500))) isa
-          PointwiseGeometry
+    two_level_decay = TwoLevelDecay(large_scale_height=1500, small_scale_height=500)
+    @test geometry_form(separable_test_grid(FT, kind, two_level_decay)) isa PointwiseGeometry
 
     # Under LinearDecay the model stores factors: no array of grid points for the weights and couplings
     points = adjoint_geometry(grid, PointwiseGeometry())
@@ -967,7 +967,7 @@ end
     end
 
     # The transpose with the factors, for the secant rows (the wall rows are those of the ground
-    # constraint, tested above): Σ u V Gₕ(p) + Σ Az ρ𝓤(u) δz p = 0 over the terrain parts
+    # constraint, tested above): Σ u V Gₕ(p) + Σ Az ρŵ(u) δz p = 0 over the terrain parts
     rows = merge(factors, (; wall = map(zero, factors.wall)))
     work = transport = magnitude = 0.0
     for k in 1:Nz, j in 1:Ny, i in 1:Nx

@@ -17,7 +17,7 @@ using Oceananigans.Operators: Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ, Δr⁻¹ᵃ�
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingGrid, LinearDecay
 
 # What the terrain flux through the z-faces takes from the horizontal momentum of level k, and the
-# flux (ρ𝓤)′ through the interior face k from that of the levels below and above. (ρ𝓤)′ is
+# flux (ρŵ)′ through the interior face k from that of the levels below and above. (ρŵ)′ is
 # `terrain_momentum_flux`; here each level is evaluated once for the two faces that share it.
 @inline terrain_level_momentum(i, j, k, grid, dynamics, ρu′, ρv′) = nothing
 @inline terrain_face_flux(i, j, k, grid, dynamics, ρu′, ρv′, ::Nothing, ::Nothing) = zero(grid)
@@ -289,7 +289,7 @@ end
         δw = added_mass_momentum(κ, δτᵐ⁺, qᵈ, inverse_face_spacing(i, j, k, grid, ς), δp′⁻, δp′)
         @inbounds begin
             ρw′[i, j, k] = Fᵏ + δw
-            Σρw′[i, j, k] += Fᵏ + added_mass.explicit_weight * δw
+            Σρw′[i, j, k] += Fᵏ + (1 - added_mass.forward_weight) * δw
         end
     end
     return δp′

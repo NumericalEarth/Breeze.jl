@@ -22,7 +22,7 @@ Rebuild the model after changing the terrain geometry.
 
 In the acoustic substep one thread per column forms the horizontal pressure force and applies
 it to the horizontal momentum together with the divergence damping. `workgroup` and
-`maximum_registers` set the [`ColumnLaunch`](@ref) of that kernel. Grids with fewer than three
+`maximum_registers` set the [`ColumnLaunchSettings`](@ref) of that kernel. Grids with fewer than three
 levels, and grids other than rectilinear and latitude-longitude ones, take one thread per grid point.
 """
 struct AdjointPressureFlux{L, W}
@@ -31,7 +31,7 @@ struct AdjointPressureFlux{L, W}
 end
 
 AdjointPressureFlux(; workgroup = (128, 1), maximum_registers = 80) =
-    AdjointPressureFlux(ColumnLaunch(; workgroup, maximum_registers), nothing)
+    AdjointPressureFlux(ColumnLaunchSettings(; workgroup, maximum_registers), nothing)
 
 Adapt.adapt_structure(to, stencil::AdjointPressureFlux) =
     AdjointPressureFlux(stencil.launch, adapt(to, stencil.workspace))
@@ -199,10 +199,10 @@ end
 end
 
 #####
-##### The terrain momentum flux ρ𝓤 through the z-face k: the transpose of the pressure
+##### The terrain momentum flux ρŵ through the z-face k: the transpose of the pressure
 ##### reconstruction. Every horizontal edge e of a column c couples to the column's own secant weights,
 #####
-#####   ρ𝓤(k) = Σᵣ W(r, k) S(r) + G(k) S₀,    S(r) = Σₑ Cₑ(r) uₑ(r),    S₀ = Σₑ C⁰ₑ uₑ(1),
+#####   ρŵ(k) = Σᵣ W(r, k) S(r) + G(k) S₀,    S(r) = Σₑ Cₑ(r) uₑ(r),    S₀ = Σₑ C⁰ₑ uₑ(1),
 #####
 ##### so the four edges are summed once per level, S(r), and weighted twice, for the faces below and
 ##### above the level. C is `pressure_coupling`, C⁰ `wall_coefficient`, W(r, k) the weight of the
@@ -414,7 +414,7 @@ end
     edge_pair_momentum(i, j, 1, 1, grid, u, XDirection(), edge_wall(geometry.x_coupling)) +
     edge_pair_momentum(i, j, 1, 1, grid, v, YDirection(), edge_wall(geometry.y_coupling))
 
-# ρ𝓤 at the interior face k from S⁻ = S(k-1) and S⁺ = S(k)
+# ρŵ at the interior face k from S⁻ = S(k-1) and S⁺ = S(k)
 @inline function interior_adjoint_mass_flux(i, j, k, grid, u, v, geometry, S⁻, S⁺)
     @inbounds begin
         flux = geometry.row_below[i, j, k] * S⁻ + geometry.row_above[i, j, k] * S⁺

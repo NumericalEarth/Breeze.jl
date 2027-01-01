@@ -450,14 +450,14 @@ When [`CompressibleDynamics`](@ref) is given terrain metrics, mass and heat cros
 ``\zeta``-surfaces with the contravariant vertical momentum
 
 ```math
-ρ\tilde{w} = ρw - ρ\mathscr{U} , \qquad
-ρ\mathscr{U} = \left(\frac{\partial z}{\partial x}\right)_\zeta ρu
+ρ\tilde{w} = ρw - ρ\hat{w} , \qquad
+ρ\hat{w} = \left(\frac{\partial z}{\partial x}\right)_\zeta ρu
              + \left(\frac{\partial z}{\partial y}\right)_\zeta ρv ,
 ```
 
-where ``ρ\mathscr{U}`` is the terrain momentum flux: what the horizontal momentum carries through the
+where ``ρ\hat{w}`` is the terrain momentum flux: what the horizontal momentum carries through the
 sloping surfaces. The acoustic substep loop advances the Cartesian perturbations ``(ρu)'``, ``(ρv)'``
-and ``(ρw)'``, and diagnoses ``ρ\mathscr{U}`` from the horizontal momentum.
+and ``(ρw)'``, and diagnoses ``ρ\hat{w}`` from the horizontal momentum.
 
 The horizontally explicit update advances ``(ρu)'`` and ``(ρv)'`` first, with the terrain-aware
 physical pressure gradient ``(\partial p / \partial x)_z`` and ``(\partial p / \partial y)_z``
@@ -467,15 +467,15 @@ constant height:
 
 ```math
 \begin{aligned}
-∂_τ ρ'    &+ ∂_x(ρu)' + ∂_y(ρv)' - ∂_\zeta (ρ\mathscr{U})' + ∂_\zeta (ρw)' = G^s_ρ , \\
+∂_τ ρ'    &+ ∂_x(ρu)' + ∂_y(ρv)' - ∂_\zeta (ρ\hat{w})' + ∂_\zeta (ρw)' = G^s_ρ , \\
 ∂_τ (ρθ)' &+ ∂_x\!\left(θ^L (ρu)'\right)
             + ∂_y\!\left(θ^L (ρv)'\right)
-            - ∂_\zeta\!\left(θ^L (ρ\mathscr{U})'\right)
+            - ∂_\zeta\!\left(θ^L (ρ\hat{w})'\right)
             + ∂_\zeta\!\left(θ^L (ρw)'\right) = G^s_{ρθ} ,
 \end{aligned}
 ```
 
-where ``(ρ\mathscr{U})'`` is the terrain momentum flux of ``(ρu)'`` and ``(ρv)'`` at the interior faces.
+where ``(ρ\hat{w})'`` is the terrain momentum flux of ``(ρu)'`` and ``(ρv)'`` at the interior faces.
 It has the weight of the whole substep, like the horizontal divergence, and only ``(ρw)'`` is
 off-centered. The pressure part of the fast vertical force is ``q^d \, \partial_\zeta p'``, as
 without terrain: no horizontal pressure gradient is evaluated at vertical faces. The slow vertical

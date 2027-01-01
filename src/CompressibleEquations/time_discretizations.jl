@@ -619,7 +619,7 @@ Fields:
   fewer registers per thread more columns are in flight, until the compiler has to spill. The cap
   changes the register allocation only. Other architectures ignore it.
 """
-struct ColumnLaunch{R}
+struct ColumnLaunchSettings{R}
     workgroup :: Tuple{Int, Int}
     maximum_registers :: R
 end
@@ -627,16 +627,16 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return a [`ColumnLaunch`](@ref).
+Return a [`ColumnLaunchSettings`](@ref).
 """
-function ColumnLaunch(; workgroup = (128, 1), maximum_registers = nothing)
+function ColumnLaunchSettings(; workgroup = (128, 1), maximum_registers = nothing)
     workgroup isa NTuple{2, Int} && all(>(0), workgroup) ||
         throw(ArgumentError("`workgroup` must be a tuple of two positive integers (got $(workgroup))"))
 
     maximum_registers isa Union{Nothing, Int} ||
         throw(ArgumentError("`maximum_registers` must be `nothing` or an integer (got $(maximum_registers))"))
 
-    return ColumnLaunch(workgroup, maximum_registers)
+    return ColumnLaunchSettings(workgroup, maximum_registers)
 end
 
 """
@@ -664,13 +664,14 @@ side of the ``(ρw)′`` system and its elimination, up for the solution and the
 ``(ρθ)′``. The results agree with those of [`SeparateVerticalKernels`](@ref) to rounding.
 
 Fields:
-- `launch`: the [`ColumnLaunch`](@ref) of the kernels, built from the keyword arguments of the constructor.
+- `launch`: the [`ColumnLaunchSettings`](@ref) of the kernels, built from the keyword arguments
+  of the constructor.
 """
 struct ThreeSweepColumn{L} <: AcousticVerticalUpdate
     launch :: L
 end
 
-ThreeSweepColumn(; kw...) = ThreeSweepColumn(ColumnLaunch(; kw...))
+ThreeSweepColumn(; kw...) = ThreeSweepColumn(ColumnLaunchSettings(; kw...))
 
 """
 $(TYPEDEF)

@@ -45,7 +45,7 @@ export
     AcousticVerticalUpdate,
     SeparateVerticalKernels,
     ThreeSweepColumn,
-    ColumnLaunch,
+    ColumnLaunchSettings,
     AcousticDampingStrategy,
     NoDivergenceDamping,
     ThermalDivergenceDamping,

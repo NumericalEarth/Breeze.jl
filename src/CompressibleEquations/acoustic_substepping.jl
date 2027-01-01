@@ -454,9 +454,9 @@ stage_pressure_gradient_storage(grid) = nothing
 ##### Terrain coupling of the substep
 #####
 ##### Over terrain the loop's vertical momentum (ρw)′ is the Cartesian W at the interior faces, forced by
-##### vertical terms only. The flux through the coordinate surfaces is W − 𝓤 U, with 𝓤 the terrain
+##### vertical terms only. The flux through the coordinate surfaces is W − Ŵ U, with Ŵ the terrain
 ##### flux operator on the horizontal momentum the substep has already advanced. With
-##### A = D_h − D_z 𝓤 and forward weight ω a substep is
+##### A = D_h − D_z Ŵ and forward weight ω a substep is
 #####
 #####   U⁺ = U − Δτ G_h pⁿ
 #####   p★ = pⁿ − Δτ c² A U⁺ − (1 − ω) Δτ c² D_z Wⁿ
@@ -488,11 +488,11 @@ $(TYPEDEF)
 
 The added mass of the terrain flux in the column solve:
 `ratio` is θ / ω², which times the squared slope of a face gives κ there (`added_mass_ratio`), and
-`explicit_weight` is 1 − ω.
+the recovery takes the explicit weight 1 − ω from the `forward_weight` ω.
 """
 struct TerrainAddedMass{FT}
     ratio :: FT
-    explicit_weight :: FT
+    forward_weight :: FT
 end
 
 # Marks a substepper whose column solve takes the added mass. Decided once, when the substepper is
@@ -509,7 +509,7 @@ substep_added_mass(::SteepTerrain, ω) = TerrainAddedMass(ω)
 function TerrainAddedMass(ω)
     θ = convert(typeof(ω), terrain_added_mass_coefficient)
     ratio = ifelse(ω == 0, zero(ω), θ / ω^2) # without an implicit half there is no solve to take it
-    return TerrainAddedMass(ratio, 1 - ω)
+    return TerrainAddedMass(ratio, ω)
 end
 
 # The largest slope that needs no added mass. Without one every mode is stable where
@@ -536,12 +536,12 @@ added_mass_slope_threshold(ω) = (2ω - 1) / 2
 # κ δτᵐ⁺ qᵈ ∂z (p′⁺ − p′ⁿ), from the pressure changes of the cells below and above
 @inline added_mass_momentum(κ, δτᵐ⁺, qᵈ, Δz⁻¹ᶠ, δp′⁻, δp′⁺) = κ * δτᵐ⁺ * qᵈ * ((δp′⁺ - δp′⁻) * Δz⁻¹ᶠ)
 
-# The terrain momentum flux (ρ𝓤)′ of ρu′ and ρv′ at the z-face k: what the horizontal momentum
+# The terrain momentum flux (ρŵ)′ of ρu′ and ρv′ at the z-face k: what the horizontal momentum
 # carries through the coordinate surface. Zero without terrain and on the bottom and top faces.
 @inline terrain_momentum_flux(i, j, k, grid, dynamics, ρu′, ρv′) = zero(grid)
 
 # What the terrain flux of the updated horizontal momentum adds to the horizontal divergences of
-# the predictors, − ∂z (ρ𝓤)′ and − ∂z (θᴸ (ρ𝓤)′): with them the divergences are taken
+# the predictors, − ∂z (ρŵ)′ and − ∂z (θᴸ (ρŵ)′): with them the divergences are taken
 # at constant height. `nothing` without terrain.
 @inline terrain_flux_divergences(i, j, k, grid, dynamics, θᴸ, ρu′, ρv′) = nothing, nothing
 
@@ -2381,7 +2381,7 @@ end
         δw = ifelse(k == 1, zero(δw), δw) # the bottom face is pinned
         Fᵏ = F[i, j, k]
         ρw′[i, j, k] = Fᵏ + δw
-        Σρw′[i, j, k] = (Σρw′[i, j, k] + Fᵏ) + r.added_mass.explicit_weight * δw
+        Σρw′[i, j, k] = (Σρw′[i, j, k] + Fᵏ) + (1 - r.added_mass.forward_weight) * δw
     end
     return nothing
 end
