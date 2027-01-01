@@ -2183,16 +2183,19 @@ terrain_discretization(dynamics) = nothing
 @inline remainder_x_gradient(i, j, k, grid, ::Nothing, args...) = ∂xᶠᶜᶜ(i, j, k, grid, args...)
 @inline remainder_y_gradient(i, j, k, grid, ::Nothing, args...) = ∂yᶜᶠᶜ(i, j, k, grid, args...)
 
-@inline stage_entry_force_remainder(i, j, k, grid, r::SEFR) = stage_entry_force_remainder(i, j, k, grid, r.terrain_discretization, r)
+@inline stage_entry_force_remainder(i, j, k, grid, r::SEFR) =
+    stage_entry_force_remainder(i, j, k, grid, r.terrain_discretization, r)
 @inline stage_entry_force_remainder(i, j, k, grid, ::Nothing, r::SEFR) = force_remainder(i, j, k, grid, r)
 
 # The remainder is a mixture force like the pressure gradient and gravity it is the remainder of,
 # so it lands on the dry-air momentum with the face dry-air mass fraction qᵈ = ρᵈ/ρ, as they do
 # (`dynamics_mass_fraction*`).
 @inline force_remainder(i, j, k, grid, r::SEFR{Val{:x}}) =
-    @inbounds r.dry_mass_fraction.x[i, j, k] * remainder_x_gradient(i, j, k, grid, r.terrain_discretization, linearized_pressure_remainder, r)
+    @inbounds r.dry_mass_fraction.x[i, j, k] *
+              remainder_x_gradient(i, j, k, grid, r.terrain_discretization, linearized_pressure_remainder, r)
 @inline force_remainder(i, j, k, grid, r::SEFR{Val{:y}}) =
-    @inbounds r.dry_mass_fraction.y[i, j, k] * remainder_y_gradient(i, j, k, grid, r.terrain_discretization, linearized_pressure_remainder, r)
+    @inbounds r.dry_mass_fraction.y[i, j, k] *
+              remainder_y_gradient(i, j, k, grid, r.terrain_discretization, linearized_pressure_remainder, r)
 
 # The bottom and top faces carry no vertical momentum tendency (see `_build_vertical_rhs!`).
 @inline function force_remainder(i, j, k, grid, r::SEFR{Val{:z}})

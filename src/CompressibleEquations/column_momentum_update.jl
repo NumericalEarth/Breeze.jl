@@ -1,11 +1,12 @@
 #####
 ##### How `AdjointPressureFlux` updates the horizontal momentum: one thread per column
 #####
-##### The update with one thread per grid point stores the perturbation pressure force in three dimensions, imposes the ground
-##### constraint, which changes its bottom level only, and reloads it. Nothing else in the substep
-##### reads that force. So here the bottom level alone is stored and constrained
-##### (`cache_perturbation_forces!`), and the kernel forms the force of the levels above in place, as the
-##### transpose of the factored terrain flux, with the weights and couplings that the flux reads.
+##### The update with one thread per grid point stores the perturbation pressure force in three
+##### dimensions, imposes the ground constraint, which changes its bottom level only, and reloads it.
+##### Nothing else in the substep reads that force. So here the bottom level alone is stored and
+##### constrained (`cache_perturbation_forces!`), and the kernel forms the force of the levels above
+##### in place, as the transpose of the factored terrain flux, with the weights and couplings that the
+##### flux reads.
 #####
 
 using Oceananigans.Grids: XFlatGrid, YFlatGrid, RectilinearGrid, LatitudeLongitudeGrid

@@ -75,7 +75,8 @@ Fields
 - `∂x_h`: 2D field storing ``\\partial h / \\partial x`` at `(Face, Center)`
 - `∂y_h`: 2D field storing ``\\partial h / \\partial y`` at `(Center, Face)`
 - `z_top`: Height of the model top (top of the reference coordinate)
-- `terrain_discretization`: The terrain discretization selected by [`CompressibleDynamics`](@ref Breeze.CompressibleEquations.CompressibleDynamics).
+- `terrain_discretization`: The terrain discretization selected by
+  [`CompressibleDynamics`](@ref Breeze.CompressibleEquations.CompressibleDynamics).
   Options are [`SlopeOutsideInterpolation`](@ref), [`SlopeInsideInterpolation`](@ref)
   and the experimental `Breeze.CompressibleEquations.AdjointPressureFlux()`.
 """
@@ -94,7 +95,8 @@ Adapt.adapt_structure(to, m::TerrainMetrics) =
                    m.z_top,
                    adapt(to, m.terrain_discretization))
 
-Base.summary(tf::TerrainMetrics) = "TerrainMetrics for $(summary(tf.topography)) using $(summary(tf.terrain_discretization))"
+Base.summary(tf::TerrainMetrics) =
+    "TerrainMetrics for $(summary(tf.topography)) using $(summary(tf.terrain_discretization))"
 
 function Base.show(io::IO, tm::TerrainMetrics)
     print(io, "TerrainMetrics", '\n')
