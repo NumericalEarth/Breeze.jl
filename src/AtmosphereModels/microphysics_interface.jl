@@ -1969,15 +1969,9 @@ end
 Adapt.adapt_structure(to, c::DiagnosedCloud) = DiagnosedCloud(adapt(to, c.qᶜˡ), adapt(to, c.qᶜⁱ))
 Adapt.adapt_structure(to, c::PrognosticCloudLiquid) = PrognosticCloudLiquid(adapt(to, c.ρqᶜˡ))
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Return the condensate that a turbulence closure with a subgrid distribution distributes with the
-vapor: `AllCondensate()` (the default), `DiagnosedCloud(qᶜˡ, qᶜⁱ)` for a scheme whose moisture
-density includes the cloud but not the precipitation, or `PrognosticCloudLiquid(ρqᶜˡ)` for a
-scheme that carries the cloud liquid beside the vapor. Other condensate stays outside the
-distribution.
-"""
+# The condensate that a closure's subgrid distribution distributes with the vapor: `AllCondensate()`, `DiagnosedCloud`
+# where the moisture density includes the cloud but not the precipitation, or `PrognosticCloudLiquid` where the cloud
+# liquid is carried beside the vapor. Other condensate stays outside the distribution.
 @inline distributed_condensate(microphysics, microphysical_fields) = AllCondensate()
 
 # The mass fractions `(liquid, ice)` of the distributed condensate of a cell with the moisture mass fractions `q`
