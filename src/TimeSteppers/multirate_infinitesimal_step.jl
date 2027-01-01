@@ -14,7 +14,9 @@ using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFac
 using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
 using Oceananigans.Grids: topology, Periodic, Flat
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
-using Oceananigans.Utils: launch!, KernelParameters, sum_of_velocities, AdaptiveVerticallyImplicitDiscretization
+using Oceananigans.Utils: launch!, KernelParameters, sum_of_velocities, AdaptiveVerticallyImplicitDiscretization,
+                          @apply_regionally
+using Oceananigans.MultiRegion: MultiRegionGrids
 using Adapt: Adapt, adapt
 using KernelAbstractions: @kernel, @index
 
@@ -810,10 +812,26 @@ end
 
 # The interior, boundary faces included: no kernel reads the halos of the fields assembled. The
 # terrain-following acoustic loop does read them, so the whole array is covered there.
-stage_assembly_parameters(model, field) = KernelParameters(size(field), (0, 0, 0))
+# On terrain and on multi-region grids the halos of every combination assembled here equal the exchange of that
+# combination, so the halo points are assembled too.
+struct InteriorCoverage end
+struct HaloCoverage end
 
-stage_assembly_parameters(::TerrainCompressibleAcousticModel, field) =
-    KernelParameters(axes(field.data)...)
+stage_assembly_coverage(model) = stage_assembly_coverage(model, model.grid)
+stage_assembly_coverage(model, grid) = InteriorCoverage()
+stage_assembly_coverage(model, ::MultiRegionGrids) = HaloCoverage()
+stage_assembly_coverage(::TerrainCompressibleAcousticModel, grid) = HaloCoverage()
+stage_assembly_coverage(::TerrainCompressibleAcousticModel, ::MultiRegionGrids) = HaloCoverage()
+
+stage_assembly_parameters(::InteriorCoverage, field) = KernelParameters(size(field), (0, 0, 0))
+stage_assembly_parameters(::HaloCoverage, field) = KernelParameters(axes(field.data)...)
+
+# Runs region by region (`@apply_regionally`), so the extent is that of the region's own field
+launch_stage_kernel!(grid, coverage, field, kernel!, args...) =
+    launch!(architecture(grid), grid, stage_assembly_parameters(coverage, field), kernel!, args...)
+
+launch_mass_flux_kernel!(grid, direction, kernel!, args...) =
+    launch!(architecture(grid), grid, mass_flux_parameters(grid, direction), kernel!, args...)
 
 # The start state U⁰ = Uⁿ + w Z of one field in stages 2 to s, summed where it is read rather than
 # stored: it is read a few times per stage, when the acoustic loop starts and ends and by the
@@ -1032,7 +1050,7 @@ function assemble_transport_density_tendency!(::TwoRegisterStorage, ts, model, �
     terms, weights = transport_density_increment_forcing(ts, model, Δt)
     wβᵢ = slow_tendency_weight(ts.tableau, ts.stage[].index)
     all(is_known_zero, weights) && is_known_one(wβᵢ) && return nothing
-    launch!(architecture(grid), grid, :xyz, _combine_transport_density_tendency!,
+    @apply_regionally launch!(architecture(grid), grid, :xyz, _combine_transport_density_tendency!,
             ts.substepper.transport_density_tendency, terms, weights, wβᵢ)
     return nothing
 end
@@ -1063,7 +1081,7 @@ function assemble_transport_density_tendency!(::Val{i}, ts, model, Δt) where i
     wγᵢ = i == 1 ? zero(eltype(d)) : γ[i, i - 1] / (d[i] * Δt)
     wγᵏ = i == 1 ? map(k -> zero(eltype(d)), ks) : increment_weights(γ, d, Δt, i - 1, ks)
     wβᵏ = transport_density_forcing_weights(ts.scalar_tendencies, β, d, i, ks)
-    launch!(architecture(grid), grid, :xyz, _assemble_transport_density_tendency!,
+    @apply_regionally launch!(architecture(grid), grid, :xyz, _assemble_transport_density_tendency!,
             ts.substepper.transport_density_tendency, Tᵢ, map(k -> T[k - 1], ks),
             model.dynamics.dry_density, ts.Uⁿ.ρᵈ, β[i, i] / d[i], wγᵢ, wγᵏ, wβᵏ)
     return nothing
@@ -1092,7 +1110,7 @@ function complete_transport_density_tendency!(::Val{i}, ts, model) where i
     ks = later_stages(Val(i), static_number_of_stages(ts))
     T = ts.transport_density_accumulators
     R = stage_correction_mass_fluxes(ts.transport_mass_fluxes, ts, model)
-    launch!(architecture(grid), grid, :xyz, _complete_transport_density_tendency!,
+    @apply_regionally launch!(architecture(grid), grid, :xyz, _complete_transport_density_tendency!,
             ts.substepper.transport_density_tendency, map(k -> T[k - 1], ks), grid, R,
             scalar_state_dry_density(model), total_density(model.dynamics), forcing_weights(β, d, i, ks))
     return nothing
@@ -1224,7 +1242,7 @@ function complete_post_loop_scalar_tendencies!(ts::MultirateInfinitesimalStep, m
 
     foreach_name(names) do name_val
         name = unval(name_val)
-        launch!(architecture(grid), grid, :xyz, _compute_scalar_advective_tendency!, C, grid, R,
+        @apply_regionally launch!(architecture(grid), grid, :xyz, _compute_scalar_advective_tendency!, C, grid, R,
                 scalars[name], name_val, model.advection[name], model.dynamics, transport_velocities(model),
                 model.microphysics, model.microphysical_fields)
         assemble_stage_forcing!(ts, model, Δt, name_val, TransientPartitionedTendencySplit(C))
@@ -1373,14 +1391,13 @@ function combine_scalar_mass_flux!(::Val{name}, ::Val{i}, ks, Ξᵢᵢ, Ξₖᵢ
     grid = model.grid
     arch = architecture(grid)
     direction = mass_flux_directions[name]
-    parameters = mass_flux_parameters(grid, direction)
     (; advection, ρ, U) = scalar_mass_flux_arguments(model)
 
     if i == 1
-        launch!(arch, grid, parameters, _store_scalar_mass_flux!, mass_fluxes[1][name], grid, direction, advection, ρ, U)
+        @apply_regionally launch_mass_flux_kernel!(grid, direction, _store_scalar_mass_flux!, mass_fluxes[1][name], grid, direction, advection, ρ, U)
     else
         A = map(k -> mass_fluxes[k - 2][name], ks)
-        launch!(arch, grid, parameters, _combine_scalar_mass_fluxes!,
+        @apply_regionally launch_mass_flux_kernel!(grid, direction, _combine_scalar_mass_fluxes!,
                 mass_fluxes[i - 2][name], A, grid, direction, advection, ρ, U, Ξᵢᵢ, Ξₖᵢ)
     end
 
@@ -1405,7 +1422,7 @@ function start_scalar_mass_flux_sums!(correction, ts, model)
         name = unval(name_val)
         direction = mass_flux_directions[name]
         A = map(k -> mass_fluxes[k - 2][name], ks)
-        launch!(architecture(grid), grid, mass_flux_parameters(grid, direction), _start_scalar_mass_flux_sums!,
+        @apply_regionally launch_mass_flux_kernel!(grid, direction, _start_scalar_mass_flux_sums!,
                 A, mass_fluxes[1][name], grid, direction, advection, ρ, U, Ξₖ₁, Ξₖ₂)
     end
 
@@ -1548,7 +1565,7 @@ AtmosphereModels.launch_scalar_tendency!(kernel::MassConsistentScalarTendencies,
     launch_mass_consistent_scalar_tendency!(advective_tendency_storage(kernel.split, name), kernel, arch, grid, Gc, args)
 
 launch_mass_consistent_scalar_tendency!(C, kernel, arch, grid, Gc, args) =
-    launch!(arch, grid, :xyz, _add_mass_consistent_scalar_tendency!, Gc, C, grid, kernel.mass_flux, args)
+    @apply_regionally launch!(arch, grid, :xyz, _add_mass_consistent_scalar_tendency!, Gc, C, grid, kernel.mass_flux, args)
 
 # A scalar with no storage for its advective part gets the non-advective part alone, as the split does.
 launch_mass_consistent_scalar_tendency!(::Nothing, kernel, arch, grid, Gc, args) =
@@ -1671,7 +1688,8 @@ function assemble_stage_forcing!(::TwoRegisterStorage, ts, model, Δt, ::Val{nam
     # Nothing to do in stage 1, nor in any stage of Wicker–Skamarock RK3
     all(is_known_zero, weights) && return nothing
 
-    launch!(architecture(grid), grid, stage_assembly_parameters(model, G), _assemble_increment_forcing!,
+    coverage = stage_assembly_coverage(model)
+    @apply_regionally launch_stage_kernel!(grid, coverage, G, _assemble_increment_forcing!,
             G, grid, split, terms, weights)
 
     return nothing
@@ -1719,15 +1737,15 @@ function assemble_stage_forcing!(::Val{i}, ts, model, Δt, ::Val{name}, split) w
     Uⁿ = ts.Uⁿ[name]
     source = stage_increment_source(model, name)
     F = accumulator_fields(ts, name, ks, :forcing)
-    parameters = stage_assembly_parameters(model, G)
+    coverage = stage_assembly_coverage(model)
     residual = stage_residual(ts.residual, model, name)
 
     if i == 1
-        launch!(arch, grid, parameters, _first_multirate_stage!, G, grid, split, wᵢ,
+        @apply_regionally launch_stage_kernel!(grid, coverage, G, _first_multirate_stage!, G, grid, split, wᵢ,
                 ts.accumulators[1].forcing[name])
     elseif i == 2
         ΔY₁ = ts.accumulators[1].offset[name]
-        launch!(arch, grid, parameters, _second_multirate_stage!, G, grid, Uⁿ, ΔY₁, source, split, wᵢ,
+        @apply_regionally launch_stage_kernel!(grid, coverage, G, _second_multirate_stage!, G, grid, Uⁿ, ΔY₁, source, split, wᵢ,
                 β[2, 1] / d[2], γ[2, 1] / (d[2] * Δt), F,
                 forcing_weights(β, d, 1, ks), increment_weights(γ, d, Δt, 1, ks),
                 forcing_weights(β, d, 2, ks), residual)
@@ -1735,7 +1753,7 @@ function assemble_stage_forcing!(::Val{i}, ts, model, Δt, ::Val{name}, split) w
         F₃ = ts.accumulators[1].forcing[name]
         Z₃ = ts.accumulators[1].offset[name]
         Z = accumulator_fields(ts, name, ks, :offset)
-        launch!(arch, grid, parameters, _third_multirate_stage!, G, grid, Uⁿ, source, split, wᵢ,
+        @apply_regionally launch_stage_kernel!(grid, coverage, G, _third_multirate_stage!, G, grid, Uⁿ, source, split, wᵢ,
                 F₃, Z₃, γ[3, 2] / (d[3] * Δt), α[3, 1], α[3, 2], F, Z,
                 increment_weights(γ, d, Δt, 2, ks), forcing_weights(β, d, 3, ks),
                 offset_weights(α, 1, ks), offset_weights(α, 2, ks), residual)
@@ -1743,7 +1761,7 @@ function assemble_stage_forcing!(::Val{i}, ts, model, Δt, ::Val{name}, split) w
         Fᵢ = ts.accumulators[i - 2].forcing[name]
         Zᵢ = ts.accumulators[i - 2].offset[name]
         Z = accumulator_fields(ts, name, ks, :offset)
-        launch!(arch, grid, parameters, _later_multirate_stage!, G, grid, Uⁿ, source, split, wᵢ,
+        @apply_regionally launch_stage_kernel!(grid, coverage, G, _later_multirate_stage!, G, grid, Uⁿ, source, split, wᵢ,
                 Fᵢ, Zᵢ, γ[i, i - 1] / (d[i] * Δt), α[i, i - 1], F, Z,
                 increment_weights(γ, d, Δt, i - 1, ks), forcing_weights(β, d, i, ks),
                 offset_weights(α, i - 1, ks), residual)
@@ -1796,22 +1814,22 @@ function store_stage_increment!(::Val{name}, ::Val{i}, ts, model, Δt) where {na
     ks = later_stages(Val(max(i, 2)), s)
     u = prognostic_fields(model)[name]
     Uⁿ = ts.Uⁿ[name]
-    parameters = stage_assembly_parameters(model, u)
+    coverage = stage_assembly_coverage(model)
     residual = stage_residual(ts.residual, model, name)
 
     if i == 1
-        launch!(arch, grid, parameters, _store_first_increment!,
+        @apply_regionally launch_stage_kernel!(grid, coverage, u, _store_first_increment!,
                 ts.accumulators[1].offset[name], u, Uⁿ, residual)
     elseif i == 2
         # Stage 3's offset holds the raw ΔY₁, and the offsets of stages 4 to s are first written here.
         later = later_stages(Val(3), s)
-        launch!(arch, grid, parameters, _accumulate_second_increment!,
+        @apply_regionally launch_stage_kernel!(grid, coverage, u, _accumulate_second_increment!,
                 accumulator_fields(ts, name, ks, :forcing), ts.accumulators[1].offset[name],
                 accumulator_fields(ts, name, later, :offset), u, Uⁿ,
                 increment_weights(γ, d, Δt, 2, ks), α[3, 1], α[3, 2],
                 offset_weights(α, 1, later), offset_weights(α, 2, later), residual)
     else
-        launch!(arch, grid, parameters, _accumulate_increment!,
+        @apply_regionally launch_stage_kernel!(grid, coverage, u, _accumulate_increment!,
                 accumulator_fields(ts, name, ks, :forcing), accumulator_fields(ts, name, ks, :offset),
                 u, Uⁿ, increment_weights(γ, d, Δt, i, ks), offset_weights(α, i, ks), residual)
     end
@@ -1822,9 +1840,9 @@ end
 # One kernel pass over the points the stages read, rather than a broadcast over the parent arrays.
 function store_outer_step_state!(ts::MultirateInfinitesimalStep, model)
     grid = model.grid
-    arch = architecture(grid)
+    coverage = stage_assembly_coverage(model)
     map(ts.Uⁿ, prognostic_fields(model)) do uⁿ, u
-        launch!(arch, grid, stage_assembly_parameters(model, u), _store_outer_step_state!, uⁿ, u)
+        @apply_regionally launch_stage_kernel!(grid, coverage, u, _store_outer_step_state!, uⁿ, u)
     end
     return nothing
 end
