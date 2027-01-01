@@ -13,8 +13,8 @@
 
 using Oceananigans.Advection: implicit_vertical_velocityᶜᶜᶠ, vertical_scheme
 using Oceananigans.TimeSteppers: time_discretization
-using Oceananigans.Operators: Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ, Δr⁻¹ᵃᵃᶠ, σⁿ
-using Breeze.TerrainFollowingDiscretization: TerrainFollowingGrid, LinearDecay
+using Oceananigans.Operators: Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ, Δr⁻¹ᵃᵃᶠ
+using Breeze.TerrainFollowingDiscretization: TerrainFollowingGrid, LinearDecay, inverse_σ
 
 # What the terrain flux through the z-faces takes from the horizontal momentum of level k, and the
 # flux (ρŵ)′ through the interior face k from that of the levels below and above. (ρŵ)′ is
@@ -66,7 +66,7 @@ end
 @inline inverse_stretching(i, j, grid::TerrainFollowingGrid) = inverse_stretching(i, j, grid, Center(), Center())
 @inline inverse_stretching(i, j, grid, ℓx, ℓy) = inverse_stretching(i, j, grid, grid.z.formulation, ℓx, ℓy)
 @inline inverse_stretching(i, j, grid, formulation, ℓx, ℓy) = nothing
-@inline inverse_stretching(i, j, grid, ::LinearDecay, ℓx, ℓy) = 1 / σⁿ(i, j, 1, grid, ℓx, ℓy, Center())
+@inline inverse_stretching(i, j, grid, formulation::LinearDecay, ℓx, ℓy) = inverse_σ(i, j, formulation, ℓx, ℓy)
 
 @inline inverse_center_spacing(i, j, k, grid, ::Nothing) = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
 @inline inverse_center_spacing(i, j, k, grid, ς) = Δr⁻¹ᵃᵃᶜ(i, j, k, grid) * ς

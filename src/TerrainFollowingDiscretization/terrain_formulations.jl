@@ -27,23 +27,25 @@ Gal-Chen & Somerville (1975) terrain-following formulation: a single decay
 basis ``b(r) = 1 - r/z_{top}`` that linearly attenuates the terrain from the
 surface to the model top.
 """
-struct LinearDecay{FT, H, SX, SY} <: AbstractTerrainFormulation
+struct LinearDecay{FT, H, SX, SY, S} <: AbstractTerrainFormulation
     z_top :: FT
     h     :: H      # terrain height (Center, Center)
     ∂x_h  :: SX     # ∂h/∂x (Face, Center)
     ∂y_h  :: SY     # ∂h/∂y (Center, Face)
+    σ⁻¹   :: S      # 1 / σ of the column at (Center, Center), (Face, Center), (Center, Face), (Face, Face)
 end
 
-LinearDecay() = LinearDecay(nothing, nothing, nothing, nothing)
+LinearDecay() = LinearDecay(nothing, nothing, nothing, nothing, nothing)
 
 Adapt.adapt_structure(to, f::LinearDecay) =
-    LinearDecay(f.z_top, Adapt.adapt(to, f.h), Adapt.adapt(to, f.∂x_h), Adapt.adapt(to, f.∂y_h))
+    LinearDecay(f.z_top, Adapt.adapt(to, f.h), Adapt.adapt(to, f.∂x_h), Adapt.adapt(to, f.∂y_h), Adapt.adapt(to, f.σ⁻¹))
 
 Oceananigans.Architectures.on_architecture(arch, f::LinearDecay) =
     LinearDecay(f.z_top,
                 Oceananigans.Architectures.on_architecture(arch, f.h),
                 Oceananigans.Architectures.on_architecture(arch, f.∂x_h),
-                Oceananigans.Architectures.on_architecture(arch, f.∂y_h))
+                Oceananigans.Architectures.on_architecture(arch, f.∂y_h),
+                Oceananigans.Architectures.on_architecture(arch, f.σ⁻¹))
 
 @inline b_linear(r, z_top)  = 1 - r / z_top
 @inline b′_linear(z_top)    = -1 / z_top
@@ -67,6 +69,12 @@ Oceananigans.Architectures.on_architecture(arch, f::LinearDecay) =
     h = terrain_at_stagger(i, j, grid, f.h, ℓx, ℓy)
     return 1 + h * b′_linear(f.z_top)
 end
+
+# σ is the same at every level of a column, so its reciprocal is stored rather than divided by at every use.
+@inline inverse_σ(i, j, f::LinearDecay, ::Center, ::Center) = @inbounds f.σ⁻¹[1][i, j, 1]
+@inline inverse_σ(i, j, f::LinearDecay, ::Face,   ::Center) = @inbounds f.σ⁻¹[2][i, j, 1]
+@inline inverse_σ(i, j, f::LinearDecay, ::Center, ::Face)   = @inbounds f.σ⁻¹[3][i, j, 1]
+@inline inverse_σ(i, j, f::LinearDecay, ::Face,   ::Face)   = @inbounds f.σ⁻¹[4][i, j, 1]
 
 @inline function terrain_following_Δz_surface(i, j, k, grid, f::LinearDecay, ℓx, ℓy, ℓz)
     r = rnode(k, grid, ℓz)
