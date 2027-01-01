@@ -328,7 +328,10 @@ prepare_scalar_tendencies!(::PreLoopScalarTendencies, model) = nothing
 
 function prepare_scalar_tendencies!(::PostLoopScalarTendencies, model)
     Gⁿ = model.timestepper.Gⁿ
-    foreach_name(name_val -> fill!(parent(Gⁿ[unval(name_val)]), 0), scalar_prognostic_names(model))
+    foreach_name(scalar_prognostic_names(model)) do name_val
+        tendency = Gⁿ[unval(name_val)]
+        @apply_regionally fill!(parent(tendency), 0)
+    end
     return nothing
 end
 
