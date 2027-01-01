@@ -45,6 +45,13 @@ const AdjointPressureFluxDynamics =
 @inline terrain_workspace(d) = d.terrain_metrics.terrain_discretization.workspace
 prepare_terrain_metrics(metrics, dynamics, grid, gravity) = metrics
 
+# The ground constraint iterates over the whole grid, with halo exchanges between its iterations, from
+# within the launches of the substep, which run region by region on a `MultiRegionGrid`; and the halo
+# values between regions are interpolated, so the gradient and the transport are not transposes there.
+prepare_terrain_metrics(::AdjointPressureFluxMetrics, dynamics, ::MultiRegionGrids, gravity) =
+    throw(ArgumentError("AdjointPressureFlux is not supported on a MultiRegionGrid such as a YinYangGrid; " *
+                        "use SlopeOutsideInterpolation() or SlopeInsideInterpolation()."))
+
 function prepare_terrain_metrics(m::AdjointPressureFluxMetrics, dynamics, grid, gravity)
     FT = eltype(grid)
     arch = architecture(grid)
