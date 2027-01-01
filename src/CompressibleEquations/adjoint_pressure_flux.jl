@@ -8,7 +8,7 @@ $(TYPEDEF)
 Experimental terrain discretization for [`CompressibleDynamics`](@ref) on stationary
 terrain. Use `terrain_discretization=AdjointPressureFlux()` after materializing the terrain.
 
-The terrain correction to the relative vertical mass flux uses the volume-weighted
+The terrain correction to the mass flux through the coordinate surfaces uses the volume-weighted
 adjoint of the correction to the horizontal pressure gradient. The ground condition
 includes the work of the diagnostic vertical momentum in the bottom half-cell.
 Together these operators conserve semidiscrete acoustic energy for small dry
@@ -51,9 +51,9 @@ function prepare_terrain_metrics(m::AdjointPressureFluxMetrics, dynamics, grid, 
     surface = (; rhs, a, b, α, terms)
     geometry = adjoint_geometry(grid)
     split = dynamics.time_discretization isa SplitExplicitTimeDiscretization
-    old = split ? stage_pressure_gradient_storage(grid) : nothing
-    predictor = split ? stage_pressure_gradient_storage(grid) : nothing
-    cache = split ? (; old, predictor) : nothing
+    substep = split ? stage_pressure_gradient_storage(grid) : nothing
+    stage = split ? stage_pressure_gradient_storage(grid) : nothing
+    cache = split ? (; substep, stage) : nothing
     return TerrainMetrics(m.topography, m.∂x_h, m.∂y_h, m.z_top, AdjointPressureFlux((; surface, cache, geometry, gravity=FT(gravity))))
 end
 
@@ -586,9 +586,9 @@ function impose_ground_constraint_on_slow_tendencies!(model, d::AdjointPressureF
 end
 
 #####
-##### Acoustic RK and MIS. Carry perturbations in relative momentum and
-##### reconstruct Cartesian momentum only at recovery. Cache the projected
-##### horizontal force of each pressure state for both momentum equations.
+##### Acoustic RK and MIS. The loop's vertical momentum is Cartesian; the flux through the coordinate
+##### surfaces is the adjoint flux of the horizontal momentum. The horizontal force of the
+##### pressure state of a substep is cached under the ground constraint.
 #####
 
 @inline function transport_ρw(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v, w)
@@ -596,11 +596,11 @@ end
     @inbounds return w[i, j, k] - adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
 end
 
-@inline function acoustic_recovered_vertical_momentum(i, j, k, grid, d::AdjointPressureFluxDynamics, base, u, v, w)
-    @inbounds return base + w[i, j, k] + adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
+@inline function recovered_bottom_momentum(i, j, grid, d::AdjointPressureFluxDynamics, base, u, v, w)
+    @inbounds return base + w[i, j, 1] + adjoint_mass_flux(i, j, 1, grid, u, v, terrain_workspace(d).geometry)
 end
 
-# The interior faces' terrain flux for `CartesianVerticalMomentum`: the bottom face is the wall
+# The terrain flux of the interior faces: nothing crosses the bottom face, which is the wall
 @inline function terrain_momentum_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v)
     flux = adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
     return ifelse(k == 1, zero(grid), flux)
@@ -735,17 +735,13 @@ end
     return flux
 end
 
-@inline terrain_slow_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v) = adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
-@inline terrain_horizontal_pressure_gradient_correction(i, j, k, grid, d::AdjointPressureFluxDynamics, F) =
-    adjoint_mass_flux(i, j, k, grid, F.x, F.y, terrain_workspace(d).geometry)
-
 # MIS combines the stage-entry force remainder separately from the physical
-# slow tendency. The force storage of the predictor is free until the first substep.
-# That of the old pressure state is too, except with `FusedHorizontalMomentumUpdate`, whose
-# damping coefficient stays there for as long as the linearization does.
+# slow tendency, and keeps it in the stage's force storage, which is free until the first substep.
+# (`FusedHorizontalMomentumUpdate` then stores its stage tendency there. The storage of the substep's
+# force is not free: that update keeps its damping coefficient there as long as the linearization lasts.)
 function pressure_gradient_stencil(d::AdjointPressureFluxDynamics)
     cache = terrain_workspace(d).cache
-    return isnothing(cache) ? AdjointPressureFlux() : AdjointPressureFlux(cache.predictor)
+    return isnothing(cache) ? AdjointPressureFlux() : AdjointPressureFlux(cache.stage)
 end
 
 @kernel function _horizontal_force_remainder!(Fx, Fy, grid, Rx, Ry)
@@ -815,14 +811,13 @@ end
     @inbounds Fy[i, j, k] = qy * ∇ʸp′(i, j, k, grid, d, ρθ′, Cᴸ)
 end
 
-@inline substep_cache(d, ::Val{:old}) = terrain_workspace(d).cache.old
-@inline substep_cache(d, ::Val{:predictor}) = terrain_workspace(d).cache.predictor
+@inline substep_forces(d) = terrain_workspace(d).cache.substep
+@inline stage_forces(d) = terrain_workspace(d).cache.stage
 
-function cache_substep_forces!(grid, d::AdjointPressureFluxDynamics, s, stage)
-    F = substep_cache(d, stage)
-    old = stage isa Val{:old}
-    ρθ′ = old ? s.density_potential_temperature_perturbation : s.density_potential_temperature_predictor
-    ρ′ = old ? s.density_perturbation : s.density_predictor
+function cache_substep_forces!(grid, d::AdjointPressureFluxDynamics, s)
+    F = substep_forces(d)
+    ρθ′ = s.density_potential_temperature_perturbation
+    ρ′ = s.density_perturbation
     Cᴸ = s.linearization_pressure_coefficient
     launch!(architecture(grid), grid, :xyz, _cache_perturbation_forces!, F.x, F.y, grid, d, ρθ′, Cᴸ)
     impose_ground_constraint!(grid, d, F.x, F.y, perturbation_wall_force, d, ρθ′, Cᴸ, ρ′, terrain_workspace(d).gravity)
@@ -830,23 +825,6 @@ function cache_substep_forces!(grid, d::AdjointPressureFluxDynamics, s, stage)
 end
 
 @inline function substep_pressure_forces(i, j, k, grid, d::AdjointPressureFluxDynamics, F, ρθ′, Cᴸ)
-    P = substep_cache(d, Val(:old))
+    P = substep_forces(d)
     @inbounds return F.x[i, j, k] + P.x[i, j, k], F.y[i, j, k] + P.y[i, j, k]
 end
-
-# The force on the relative momentum from the force cache `P`, under the ground constraint, of the pressure state.
-@inline function vertical_pressure_force′(i, j, k, grid, d::AdjointPressureFluxDynamics, ρθ′, Cᴸ, P::NamedTuple)
-    (k == 1 || k > grid.Nz) && return zero(grid)
-    q = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, d)
-    return q * ∇ᶻp′(i, j, k, grid, d, ρθ′, Cᴸ) - adjoint_mass_flux(i, j, k, grid, P.x, P.y, terrain_workspace(d).geometry)
-end
-
-function prepare_terrain_force_projection!(::TerrainRelativeFlux, d::AdjointPressureFluxDynamics, substepper, model)
-    cache_substep_forces!(model.grid, d, substepper, Val(:predictor))
-    return terrain_workspace(d).cache
-end
-
-# `TwoSweepColumn`: the adjoint flux of the cached forces is taken at the face.
-@inline centered_horizontal_gradients(i, j, k, grid, ::AdjointPressureFluxDynamics, P::NamedTuple) = nothing
-@inline slope_projection(i, j, k, grid, d::AdjointPressureFluxDynamics, P::NamedTuple, ::Nothing, ::Nothing) =
-    adjoint_mass_flux(i, j, k, grid, P.x, P.y, terrain_workspace(d).geometry)

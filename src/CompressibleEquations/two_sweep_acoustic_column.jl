@@ -5,9 +5,8 @@
 ##### stores the right-hand side f of the (ρw)′ system (`_build_vertical_rhs!`), substitutes it
 ##### through the stage's factorization (`solve!`), and reloads the solution with the predictors to
 ##### recover ρ′ and (ρθ)′ (`_post_solve_recovery!`). Each of the three reads and writes only its own
-##### column of what the others write: (ρw)′, f, ρ′, (ρθ)′ and the accumulators. The right-hand side
-##### reads its horizontal neighbours only in the stored perturbation pressure gradients, which none
-##### of them writes. So one thread can run a column from start to end:
+##### column of what the others write: (ρw)′, f, ρ′, (ρθ)′ and the accumulators, and the right-hand side
+##### takes vertical forces only, over terrain too. So one thread can run a column from start to end:
 #####
 #####   - Upward, k = 2…Nz: the right-hand side of face k from the values of centers k − 1 and k,
 #####     those of k − 1 carried from the level before (`column_center_state`), then its elimination
@@ -17,15 +16,13 @@
 #####   - Downward, k = Nz…1: the back substitution of face k, then the recovery of ρ′, (ρθ)′ and the
 #####     transport averages of cell k from the solutions of faces k and k + 1, both in hand.
 #####
-##### f is never stored. Per level the upward sweep loads each array once (twice for the stored
-##### gradients: two horizontal faces), where the face launch loads two levels, and the downward
+##### f is never stored. Per level the upward sweep loads each array once, where the face launch loads two levels, and the downward
 ##### sweep does not reload the solution. The expressions are those of the three launches with the
 ##### same operands in the same order and types, so the results are identical bit for bit on a CPU.
 ##### A GPU compiler contracts a * b + c differently in the two kernels: there they agree to rounding.
 #####
 ##### Not in the sweeps, because they read what neighbouring columns write in the same launch: the
-##### predictors on terrain (the stored gradients need (ρθ)′★ of the neighbours, after its implicit
-##### advection and halo fill), the open-boundary relaxation, and the horizontal divergence damping,
+##### predictors (see `ThreeSweepColumn` for a column that takes them in), the open-boundary relaxation, and the horizontal divergence damping,
 ##### which reads the new (ρθ)′ of the neighbours. The implicit vertical damping and the sponge are
 ##### in the sweeps: their implicit halves in the factorization, their explicit halves in f.
 #####
@@ -35,55 +32,28 @@ using Oceananigans.Architectures: device, convert_to_device
 using Oceananigans.Solvers: masked_multiply
 
 # What the right-hand side of the faces below and above center k takes from that center, loaded
-# once: the two pressures p′ = Cᴸ (ρθ)′, the two densities, and the horizontal averages of the
-# stored face gradients (`nothing` off terrain grids).
-@inline function column_center_state(i, j, k, grid, dynamics, ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, P★, Pˢ⁻)
+# once: the two pressures p′ = Cᴸ (ρθ)′ and the two densities.
+@inline function column_center_state(i, j, k, grid, ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ)
     p′★ = δpᴸ(i, j, k, grid, ρθ′★, Cᴸ)
     p′ˢ⁻ = δpᴸ(i, j, k, grid, ρθ′, Cᴸ)
     ρ★ = @inbounds ρ′★[i, j, k]
     ρˢ⁻ = @inbounds ρ′[i, j, k]
-    ∇p′★ = centered_horizontal_gradients(i, j, k, grid, dynamics, P★)
-    ∇p′ˢ⁻ = centered_horizontal_gradients(i, j, k, grid, dynamics, Pˢ⁻)
-    return (; p′★, p′ˢ⁻, ρ′★ = ρ★, ρ′ˢ⁻ = ρˢ⁻, ∇p′★, ∇p′ˢ⁻)
+    return (; p′★, p′ˢ⁻, ρ′★ = ρ★, ρ′ˢ⁻ = ρˢ⁻)
 end
 
-@inline centered_horizontal_gradients(i, j, k, grid, dynamics, ::Nothing) = nothing
-@inline centered_horizontal_gradients(i, j, k, grid, dynamics, ::NoTerrainProjection) = nothing
-
-@inline function centered_horizontal_gradients(i, j, k, grid, dynamics, P)
-    ∂x_p′ = ℑxTᶜᵃᵃ(i, j, k, grid, P.x)
-    ∂y_p′ = ℑyTᵃᶜᵃ(i, j, k, grid, P.y)
-    return (x = ∂x_p′, y = ∂y_p′)
-end
-
-# `stored_horizontal_linearized_pressure_gradient_correction` at face k, from the averages at the
-# centers below (⁻) and above (⁺): `ℑzTᵃᵃᶠ` on the interior faces 2…Nz the sweep visits.
-# `P` is what the averages were taken from; a terrain discretization that carries nothing from the
-# centers (`AdjointPressureFlux`) projects `P` at the face itself, which reads no field the sweeps write.
-@inline slope_projection(i, j, k, grid, dynamics, P, ::Nothing, ::Nothing) = zero(grid)
-
-@inline function slope_projection(i, j, k, grid::AbstractGrid{FT}, dynamics, P, ∇p′⁻::NamedTuple, ∇p′⁺::NamedTuple) where FT
-    slope_x = terrain_slope_x_ccf(i, j, k, grid)
-    slope_y = terrain_slope_y_ccf(i, j, k, grid)
-    ∂x_p′_ccf = FT(0.5) * (∇p′⁻.x + ∇p′⁺.x)
-    ∂y_p′_ccf = FT(0.5) * (∇p′⁻.y + ∇p′⁺.y)
-    return slope_x * ∂x_p′_ccf + slope_y * ∂y_p′_ccf
-end
-
-# `vertical_pressure_force′` at face k from the pressures of the centers below and above
-@inline column_pressure_force′(i, j, k, grid, dynamics, P, qᵈ, Δz⁻¹ᶠ, p′⁻, p′⁺, ∇p′⁻, ∇p′⁺) =
-    qᵈ * ((p′⁺ - p′⁻) * Δz⁻¹ᶠ) - slope_projection(i, j, k, grid, dynamics, P, ∇p′⁻, ∇p′⁺)
+# `vertical_pressure_force′` at a face from the pressures of the centers below and above
+@inline column_pressure_force′(qᵈ, Δz⁻¹ᶠ, p′⁻, p′⁺) = qᵈ * ((p′⁺ - p′⁻) * Δz⁻¹ᶠ)
 
 # The right-hand side of `_build_vertical_rhs!` at the interior face k, from the states of the
 # centers below (`c⁻`) and above (`c⁺`), the old (ρw)′ of the face (`wᵏ`) and the old ∂z (ρw)′ of
 # the two centers (`∂z_w⁻`, `∂z_w⁺`).
 @inline function column_vertical_rhs(i, j, k, grid::AbstractGrid{FT}, dynamics, c⁻, c⁺, wᵏ, ∂z_w⁻, ∂z_w⁺,
-                                     Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge, P★, Pˢ⁻, κ) where FT
+                                     Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge, κ) where FT
     Δz⁻¹ᶠ = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
 
-    ∂r_p′★  = column_pressure_force′(i, j, k, grid, dynamics, P★,  qᵈ, Δz⁻¹ᶠ, c⁻.p′★,  c⁺.p′★,  c⁻.∇p′★,  c⁺.∇p′★)
-    ∂r_p′ˢ⁻ = column_pressure_force′(i, j, k, grid, dynamics, Pˢ⁻, qᵈ, Δz⁻¹ᶠ, c⁻.p′ˢ⁻, c⁺.p′ˢ⁻, c⁻.∇p′ˢ⁻, c⁺.∇p′ˢ⁻)
+    ∂r_p′★  = column_pressure_force′(qᵈ, Δz⁻¹ᶠ, c⁻.p′★,  c⁺.p′★)
+    ∂r_p′ˢ⁻ = column_pressure_force′(qᵈ, Δz⁻¹ᶠ, c⁻.p′ˢ⁻, c⁺.p′ˢ⁻)
     Gρwᵖ = δτˢ⁻ * ∂r_p′ˢ⁻ + δτᵐ⁺ * ∂r_p′★ # pressure gradient
     Gρwᵖ = with_added_mass_force(Gρwᵖ, κ, δτᵐ⁺, ∂r_p′★, ∂r_p′ˢ⁻)
 
@@ -136,7 +106,7 @@ end
 
 @kernel function _two_sweep_acoustic_column!(ρw′, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, β, a, t, ::Type{F},
                                              grid, dynamics, Δτ, δτᵐ⁺, δτˢ⁻, Cᴸ, θᴸ, g, dˢ⁻,
-                                             fw, Gˢρw, sponge, P★, Pˢ⁻, added_mass) where F
+                                             fw, Gˢρw, sponge, added_mass) where F
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     Φ = eltype(ρw′)
@@ -149,7 +119,7 @@ end
         ρw′[i, j, 1] = ϕ⁻
 
         # Upward: the right-hand side of face k and its elimination
-        c⁻ = column_center_state(i, j, 1, grid, dynamics, ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, P★, Pˢ⁻)
+        c⁻ = column_center_state(i, j, 1, grid, ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ)
         wᵏ⁺ = ρw′[i, j, min(2, Nz + 1)]
         ∂z_w⁻ = (wᵏ⁺ - wᵏ) * Δz⁻¹ᶜᶜᶜ(i, j, 1, grid)
 
@@ -157,10 +127,10 @@ end
             wᵏ = wᵏ⁺
             wᵏ⁺ = ρw′[i, j, k + 1]
             ∂z_w⁺ = (wᵏ⁺ - wᵏ) * Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
-            c⁺ = column_center_state(i, j, k, grid, dynamics, ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ, P★, Pˢ⁻)
+            c⁺ = column_center_state(i, j, k, grid, ρ′★, ρθ′★, ρ′, ρθ′, Cᴸ)
 
             rhs = column_vertical_rhs(i, j, k, grid, dynamics, c⁻, c⁺, wᵏ, ∂z_w⁻, ∂z_w⁺,
-                                      Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge, P★, Pˢ⁻,
+                                      Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge,
                                       added_mass_ratio(i, j, k, grid, added_mass))
             fᵏ = convert(F, rhs) # rounded as the store into the source term rounds it
 
@@ -196,19 +166,12 @@ end
     end
 end
 
-# The sweeps interpolate the stored face gradients, so that the column reads its neighbours only in
-# fields the launch does not write. Evaluated in place, the slope projection would read (ρθ)′ of
-# the neighbouring columns, which their threads overwrite in the downward sweep.
-validate_two_sweep_column(dynamics, P) = nothing
-
-function launch_column_solve!(column_solve::TwoSweepColumn, substepper, model, stage, g, dˢ⁻, P)
+function launch_column_solve!(column_solve::TwoSweepColumn, substepper, model, stage, g, dˢ⁻)
     grid = model.grid
     arch = architecture(grid)
     (; Δτ, δτᵐ⁺, δτˢ⁻) = stage
     solver = substepper.vertical_solver
     factors = solver.factors
-
-    validate_two_sweep_column(model.dynamics, P)
 
     launch_column_sweeps!(column_solve, arch, grid, _two_sweep_acoustic_column!,
                           substepper.momentum_perturbation.w,
@@ -227,7 +190,6 @@ function launch_column_solve!(column_solve::TwoSweepColumn, substepper, model, s
                           g, dˢ⁻, substepper.vertical_momentum_tendency_factor,
                           substepper.slow_vertical_momentum_tendency,
                           substepper.sponge,
-                          predictor_pressure_gradient(P), old_pressure_gradient(P),
                           substepper.added_mass)
 
     return nothing
@@ -263,10 +225,10 @@ function configured_launch!(arch, kernel!, workgroup, ndrange, maximum_registers
 end
 
 #####
-##### Launch configuration of the horizontal momentum update and of the gradient stores (`LaunchConfiguration`)
+##### Launch configuration of the horizontal momentum update (`LaunchConfiguration`)
 #####
 ##### The default, `nothing`, is Oceananigans' `launch!`. A `LaunchConfiguration` launches the same
-##### kernels over the same indices (all ranges start at 1, so no offset is needed) with other blocks,
+##### kernels over the same indices with other blocks,
 ##### and caps the registers of the step: the results are identical.
 #####
 
@@ -277,17 +239,6 @@ function launch_horizontal_momentum_update!(config::LaunchConfiguration, grid, k
     ndrange = size(grid)
     configured_launch!(architecture(grid), kernel!, min.(config.workgroup, ndrange), ndrange,
                        config.maximum_registers, args...)
-    return nothing
-end
-
-launch_gradient_store!(::Nothing, grid, ranges, kernel!, args...) =
-    launch!(architecture(grid), grid, KernelParameters(ranges...), kernel!, args...)
-
-function launch_gradient_store!(config::LaunchConfiguration, grid, ranges, kernel!, args...)
-    all(r -> first(r) == 1, ranges) ||
-        throw(ArgumentError("`LaunchConfiguration` launches index ranges that start at 1 (got $(ranges))"))
-    ndrange = map(length, ranges)
-    configured_launch!(architecture(grid), kernel!, min.(config.workgroup, ndrange), ndrange, nothing, args...)
     return nothing
 end
 

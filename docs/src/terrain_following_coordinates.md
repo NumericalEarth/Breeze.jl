@@ -612,7 +612,7 @@ volumes and the bottom half-cell volumes. The code solves
 ``R^\dagger \delta`` from the bottom horizontal force. The iteration count is
 set by the terrain at model construction. A steeper surface can require more
 iterations. When using MIS the projection precedes stage mixing. The substepper
-stores the horizontal forces of the old and predictor acoustic states.
+stores the horizontal force of the acoustic pressure of a substep.
 
 For a closed or periodic domain the semidiscrete pressure work cancels the
 compressional energy tendency of small dry sound waves about uniform rest,
@@ -786,28 +786,15 @@ problems we want to absorb rather than reflect upgoing energy. Breeze provides
 [`UpperSponge`](@ref) (`damp_opt = 3` in WRF-speak) — an implicit Rayleigh
 sponge on the *total* vertical momentum, split like the damping in WRF: the
 stage-entry part rides in the slow tendency, while the acoustic perturbation
-part ``-\gamma (\rho \tilde{w})'`` is folded into the column tridiag of the
+part ``-\gamma (\rho w)'`` is folded into the column tridiag of the
 substep.
 
-The stage-entry half damps the **Cartesian** ``\rho w``: it contributes
-``-\gamma \rho w^L`` to ``\partial_t (\rho w)``, and therefore the same term to
-``G^s_{\rho \tilde{w}}``, since the transformation
-
-```math
-\partial_t (\rho \tilde{w}) = \partial_t (\rho w)
-- \left(\frac{\partial z}{\partial x}\right)_r \partial_t (\rho u)
-- \left(\frac{\partial z}{\partial y}\right)_r \partial_t (\rho v)
-```
-
-picks the sponge up through ``\partial_t (\rho w)`` alone.
-
-Damping ``\rho \tilde{w}^L`` instead would be wrong by the mean flow: a
-horizontally uniform wind over sloping coordinate surfaces has ``\rho w = 0``
+Both halves damp the **Cartesian** ``\rho w``. Damping ``\rho \tilde{w}`` instead would be wrong by
+the mean flow: a horizontally uniform wind over sloping coordinate surfaces has ``\rho w = 0``
 but ``\rho \tilde{w} = -\text{slope}\cdot\rho u \neq 0`` (0.4 m/s of
 ``\tilde{w}`` at 10 km in the Schär case), so the sponge would drive the mean
 flow to follow the coordinate surfaces and radiate a spurious terrain-locked
-stationary wave out of the layer. The perturbation half needs no such
-correction, because the mean-flow offset lives entirely in ``\rho \tilde{w}^L``.
+stationary wave out of the layer.
 
 See [`SplitExplicitTimeDiscretization`](@ref) for the keyword interface.
 
@@ -827,7 +814,9 @@ Terrain dynamics inherit Breeze's
 [`SplitExplicitTimeDiscretization`](@ref): a Wicker–Skamarock RK3 outer step
 with acoustic substepping. The relevant terrain-specific bits are:
 
-  - All vertical transport inside the substep loop uses ``\tilde{w}``, not ``w``.
+  - The substep loop advances the Cartesian ``\rho w``. The transport through the
+    coordinate surfaces inside the loop takes the terrain flux of the horizontal momentum
+    that the substep has already advanced, so it is that of ``\tilde{w}``, not ``w``.
   - The slow tendency for ``\rho w`` is the perturbation form
     ``-\partial_z p' - g \rho'``, so a well-balanced reference state suppresses
     the dominant ``\mathcal{O}(\rho g)`` truncation error.
@@ -839,8 +828,7 @@ with acoustic substepping. The relevant terrain-specific bits are:
     damping over centred CN.
 
 The split-explicit machinery is the same as in flat-terrain models; what
-changes is *which* fields go into the kernels (contravariant vs Cartesian
-momentum) and *which* references are subtracted (3D ``p_r, \rho_r``
+changes is the terrain flux of the horizontal momentum in the transport and *which* references are subtracted (3D ``p_r, \rho_r``
 vs 1D background).
 
 ## Initial conditions over terrain

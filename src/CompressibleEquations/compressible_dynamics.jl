@@ -98,7 +98,7 @@ Keyword Arguments
 - `terrain_discretization`: Select the pressure and transport operators on terrain-following
   grids. Defaults to [`SlopeOutsideInterpolation`](@ref). [`SlopeInsideInterpolation`](@ref)
   changes where the pressure gradient uses the slope. The experimental
-  `Breeze.CompressibleEquations.AdjointPressureFlux()` also couples the relative mass flux
+  `Breeze.CompressibleEquations.AdjointPressureFlux()` also couples the mass flux through the coordinate surfaces
   and ground boundary condition to the pressure force. Materialize terrain before constructing
   the model. This option has no effect on height-coordinate grids.
 - `slope_stencil`: Backward-compatible alias for `terrain_discretization`. Specify only one.
@@ -467,7 +467,6 @@ without_sponge(td::SplitExplicitTimeDiscretization) =
                                     td.substep_distribution,
                                     td.open_boundary_relaxation,
                                     td.column_solve,
-                                    td.substep_ordering,
                                     td.launch_configuration)
 
 # Adiabatic-balance twin dynamics (extends the solver-agnostic fallback in AtmosphereModels). The

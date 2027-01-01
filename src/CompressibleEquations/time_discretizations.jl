@@ -229,8 +229,7 @@ Fields
   ``γ_y = α Δy^2 / Δτ``). Setting `length_scale = ℓ` forces a fixed
   ``γ = α \\, ℓ² / Δτ`` in both horizontal directions.
 - `damp_vertical`: If `true`, the vertical part of the divergence
-  damping is folded into the column tridiag (a Laplacian on `(ρw)′` in
-  height coordinates or `(ρw̃)′` in terrain-following coordinates).
+  damping is folded into the column tridiag (a Laplacian on `(ρw)′`).
   If `false` (default), no extra vertical damping is applied — the
   vertical acoustic modes are damped solely by the off-centering of the
   implicit pressure-gradient solve (``\\omega > 0.5``), which Klemp et
@@ -611,19 +610,15 @@ convert_acoustic_parameter(::Type{FT}, sponge::UpperSponge) where FT =
 """
 $(TYPEDEF)
 
-A launch configuration for the kernels of the acoustic substep that visit every grid point: the
-explicit update of the horizontal momentum, and the stores of the terrain perturbation pressure
-gradients. Passed to [`SplitExplicitTimeDiscretization`](@ref) as `launch_configuration`. The kernels are those of the
+A launch configuration for the explicit update of the horizontal momentum in the acoustic substep.
+Passed to [`SplitExplicitTimeDiscretization`](@ref) as `launch_configuration`. The kernels are those of the
 default launch (`launch_configuration = nothing`, Oceananigans' `launch!` with its 16 × 16 blocks):
 only the shape of the blocks and the register allocation change, so the results are identical.
 
 Fields:
-- `workgroup`: the threads of a block, `(wx, wy, wz)`, for both the momentum update and the stores.
+- `workgroup`: the threads of a block, `(wx, wy, wz)`.
 - `maximum_registers`: a cap on the registers per thread of the momentum update on CUDA devices
-  (`nothing` for none). The stores are launched without a cap. Ignored on other architectures.
-
-On an A100 at 750 × 750 × 94 (Float32) blocks of 128 × 1 × 1 with at most 96 registers take a whole
-acoustic substep from 25.3 to 23.4 ms.
+  (`nothing` for none). Ignored on other architectures.
 """
 struct LaunchConfiguration{W, R}
     workgroup :: W
@@ -650,10 +645,10 @@ end
 $(TYPEDEF)
 
 An opt-in form of the explicit update of the horizontal momentum in the acoustic substep for
-[`AdjointPressureFlux`](@ref) with [`CartesianVerticalMomentum`](@ref), passed to
+[`AdjointPressureFlux`](@ref), passed to
 [`SplitExplicitTimeDiscretization`](@ref) as `launch_configuration`.
 
-With that ordering the horizontal pressure force of a substep is read by the update of the
+The horizontal pressure force of a substep is read by the update of the
 horizontal momentum alone, and the ground constraint changes its bottom level only. So the update
 forms the force itself: the bottom level is cached and constrained in two-dimensional launches, and
 no three-dimensional force is stored and reloaded.
@@ -663,7 +658,7 @@ when it materializes the acoustic substepper for its grid and dynamics.
 
 Fields:
 - `launch_configuration`: the launch of the kernels with one thread per grid point, `nothing` or a
-  [`LaunchConfiguration`](@ref). Every other dynamics and ordering launches its momentum update with
+  [`LaunchConfiguration`](@ref). Every other dynamics launches its momentum update with
   it, unchanged.
 - `column_workgroup`: `nothing` for one thread per grid point, or the horizontal workgroup
   `(wx, wy)` of a launch with one thread per column, which marches up the column and loads every
@@ -674,8 +669,8 @@ Fields:
   stage from one field per component: the slow tendency less the stage pressure gradient,
   written once per stage, and the coefficient of the divergence damping over the potential
   temperature, written when the linearization is refreshed (once per outer step where the
-  time stepper freezes it for the step). The fields are force caches that the ordering leaves
-  idle, so neither takes new storage. A fold costs one launch and saves loads and divisions in
+  time stepper freezes it for the step). The fields are force caches that are
+  idle meanwhile, so neither takes new storage. A fold costs one launch and saves loads and divisions in
   every substep.
 - `storage`: two planes for the constrained force of the bottom level, which the column kernel
   reads, and the state of the damping fold, allocated with the substepper (`nothing` until then).
@@ -781,8 +776,6 @@ An [`AcousticColumnSolve`](@ref) with one thread per column that also takes in t
 substep and their implicit vertical advection, so that everything after the update of the
 horizontal momentum is one launch. It sweeps the column three times: up for the predictors, down for the right-hand side of the
 ``(ρw)′`` system and its elimination, up for the solution and the recovery of ``ρ′`` and ``(ρθ)′``.
-Over terrain it requires `substep_ordering = CartesianVerticalMomentum()`: with
-[`TerrainRelativeFlux`](@ref) a column reads the predicted pressure of its neighbours.
 
 The equations are those of [`SeparateColumnLaunches`](@ref), and the results agree to rounding.
 
@@ -800,41 +793,6 @@ function ThreeSweepColumn(; workgroup=nothing, maximum_registers=nothing)
     return ThreeSweepColumn(workgroup, maximum_registers)
 end
 
-#####
-##### Ordering of the terrain coupling in the acoustic substep
-#####
-
-"""
-$(TYPEDEF)
-
-How an acoustic substep couples the vertical momentum to the horizontal momentum over terrain.
-The choice has no effect on grids without terrain.
-"""
-abstract type AcousticSubstepOrdering end
-
-"""
-$(TYPEDEF)
-
-The default [`AcousticSubstepOrdering`](@ref). The substeps advance the momentum through the
-coordinate surfaces, ``ρw̃ = ρw - B(ρu, ρv)`` with ``B`` the terrain flux operator. Its force
-includes the slope projection of the horizontal pressure force, of the pressure at the start
-of the substep and of the predicted pressure.
-"""
-struct TerrainRelativeFlux <: AcousticSubstepOrdering end
-
-"""
-$(TYPEDEF)
-
-Experimental [`AcousticSubstepOrdering`](@ref) that follows WRF and ICON. The substeps advance the
-Cartesian vertical momentum ``ρw``, which feels vertical forces only. The flux through the
-coordinate surfaces is diagnosed once per substep by applying the terrain flux operator ``B`` to
-the horizontal momentum that the substep has already advanced, and enters the pressure and density
-predictors with the whole substep as its weight. No horizontal pressure gradient is evaluated at
-vertical faces. With `terrain_discretization = AdjointPressureFlux()` and `forward_weight = 0.5`
-the substep conserves a discrete acoustic energy.
-"""
-struct CartesianVerticalMomentum <: AcousticSubstepOrdering end
-
 """
 $(TYPEDEF)
 
@@ -849,12 +807,17 @@ solve, an acoustic `damping` strategy such as
 `substep_distribution` such as [`ProportionalSubsteps`](@ref), and a `column_solve`, the
 [`AcousticColumnSolve`](@ref) of the vertically implicit part of a substep
 ([`SeparateColumnLaunches`](@ref) by default, [`TwoSweepColumn`](@ref) or
-[`ThreeSweepColumn`](@ref)). `substep_ordering`
-selects the [`AcousticSubstepOrdering`](@ref) of the terrain coupling
-([`TerrainRelativeFlux`](@ref) by default, or the experimental [`CartesianVerticalMomentum`](@ref)).
-`launch_configuration` is the launch configuration of the explicit update of the horizontal momentum and of the
-stores of the terrain perturbation pressure gradients (`nothing`, Oceananigans' `launch!`, by default, a
-[`LaunchConfiguration`](@ref), or a [`FusedHorizontalMomentumUpdate`](@ref)).
+[`ThreeSweepColumn`](@ref)).
+`launch_configuration` is the launch configuration of the explicit update of the horizontal momentum
+(`nothing`, Oceananigans' `launch!`, by default, a [`LaunchConfiguration`](@ref), or a
+[`FusedHorizontalMomentumUpdate`](@ref)).
+
+Over terrain the substeps advance the Cartesian vertical momentum ``ρw``, which feels vertical
+forces only. The flux through the coordinate surfaces is diagnosed once per substep by applying the
+terrain flux operator to the horizontal momentum that the substep has already advanced, and enters
+the pressure and density predictors with the whole substep as its weight. No horizontal pressure
+gradient is evaluated at vertical faces. With `terrain_discretization = AdjointPressureFlux()` and
+`forward_weight = 0.5` the substep conserves a discrete acoustic energy.
 
 Backward integration (`time_step!(model, Δt)` with `Δt < 0`) is supported
 for the linearized acoustic substep loop. See the field-documentation
@@ -862,8 +825,7 @@ docstring for the A-stability argument, sign-handling of the adaptive
 substep count, and the irreversibility caveat for the optional
 [`UpperSponge`](@ref).
 """
-struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution, CS <: AcousticColumnSolve,
-                                       SO <: AcousticSubstepOrdering, HL}
+struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution, CS <: AcousticColumnSolve, HL}
     substeps :: N
     acoustic_cfl :: FT
     forward_weight :: FT
@@ -876,7 +838,6 @@ struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistri
     substep_distribution :: AD
     open_boundary_relaxation :: FT
     column_solve :: CS
-    substep_ordering :: SO
     launch_configuration :: HL
 end
 
@@ -893,7 +854,6 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
                                          substep_distribution = ProportionalSubsteps(),
                                          open_boundary_relaxation = FT(0.5),
                                          column_solve = SeparateColumnLaunches(),
-                                         substep_ordering = TerrainRelativeFlux(),
                                          launch_configuration = nothing)
 
     damping isa AcousticDampingStrategy ||
@@ -911,9 +871,6 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
     column_solve isa AcousticColumnSolve ||
         throw(ArgumentError("`column_solve` must be an `AcousticColumnSolve`"))
 
-    substep_ordering isa AcousticSubstepOrdering ||
-        throw(ArgumentError("`substep_ordering` must be an `AcousticSubstepOrdering`"))
-
     launch_configuration isa Union{Nothing, LaunchConfiguration, FusedHorizontalMomentumUpdate} ||
         throw(ArgumentError("`launch_configuration` must be `nothing`, a `LaunchConfiguration` or a `FusedHorizontalMomentumUpdate`"))
 
@@ -930,7 +887,6 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
         substep_distribution,
         convert(FT, open_boundary_relaxation),
         column_solve,
-        substep_ordering,
         launch_configuration,
     )
 end

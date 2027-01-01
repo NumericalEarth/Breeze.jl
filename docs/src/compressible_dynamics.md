@@ -446,63 +446,51 @@ what makes each stage's substep system linear.
 
 ### Terrain-following fast acoustic system
 
-When [`CompressibleDynamics`](@ref) is given terrain metrics, the acoustic substep loop
-uses the contravariant vertical momentum ``ρ\tilde{w}`` for transport through
-``\zeta``-surfaces. The perturbation stored in the substepper's vertical momentum slot is
+When [`CompressibleDynamics`](@ref) is given terrain metrics, mass and heat cross the
+``\zeta``-surfaces with the contravariant vertical momentum
 
 ```math
-(ρ\tilde{w})' =
-\left[ρw - \left(\frac{\partial z}{\partial x}\right)_\zeta ρu
-          - \left(\frac{\partial z}{\partial y}\right)_\zeta ρv \right]
--
-\left[ρw - \left(\frac{\partial z}{\partial x}\right)_\zeta ρu
-          - \left(\frac{\partial z}{\partial y}\right)_\zeta ρv \right]^L .
+ρ\tilde{w} = ρw - B(ρu, ρv) , \qquad
+B(ρu, ρv) = \left(\frac{\partial z}{\partial x}\right)_\zeta ρu
+          + \left(\frac{\partial z}{\partial y}\right)_\zeta ρv ,
 ```
 
-The horizontally explicit momentum update still advances Cartesian momenta ``(ρu)'`` and
-``(ρv)'``, but the pressure-gradient operator is the terrain-aware physical gradient
-``(\partial p / \partial x)_z`` and ``(\partial p / \partial y)_z`` described in
-[Terrain-following coordinates](@ref Terrain-following-section). The mass and thermodynamic
-fast equations use the contravariant vertical perturbation flux:
+with ``B`` the terrain flux operator. The acoustic substep loop advances the Cartesian
+perturbations ``(ρu)'``, ``(ρv)'`` and ``(ρw)'``, and diagnoses the flux ``B`` from the horizontal
+momentum.
+
+The horizontally explicit update advances ``(ρu)'`` and ``(ρv)'`` first, with the terrain-aware
+physical pressure gradient ``(\partial p / \partial x)_z`` and ``(\partial p / \partial y)_z``
+described in [Terrain-following coordinates](@ref Terrain-following-section). The mass and
+thermodynamic fast equations then take the divergence of the updated horizontal momentum at
+constant height:
 
 ```math
 \begin{aligned}
-∂_τ ρ'    &+ ∂_x(ρu)' + ∂_y(ρv)' + ∂_\zeta (ρ\tilde{w})' = G^s_ρ , \\
+∂_τ ρ'    &+ ∂_x(ρu)' + ∂_y(ρv)' - ∂_\zeta B' + ∂_\zeta (ρw)' = G^s_ρ , \\
 ∂_τ (ρθ)' &+ ∂_x\!\left(θ^L (ρu)'\right)
             + ∂_y\!\left(θ^L (ρv)'\right)
-            + ∂_\zeta\!\left(θ^L (ρ\tilde{w})'\right) = G^s_{ρθ}.
+            - ∂_\zeta\!\left(θ^L B'\right)
+            + ∂_\zeta\!\left(θ^L (ρw)'\right) = G^s_{ρθ} ,
 \end{aligned}
 ```
 
-The vertical acoustic equation is projected onto the same contravariant
-momentum. With static terrain slopes, the pressure part of the fast force is
+where ``B' = B((ρu)', (ρv)')`` at the interior faces. ``B'`` has the weight of the whole substep, like
+the horizontal divergence, and only ``(ρw)'`` is off-centered. The pressure part of the fast
+vertical force is ``q^d \, \partial_\zeta p'``, as without terrain: no horizontal pressure
+gradient is evaluated at vertical faces. The slow vertical tendency is likewise the Cartesian one.
+The vertically implicit column solve is therefore the tridiagonal solve of the height-coordinate
+system, and a column reads the pressure of its neighbours only in the explicit update of the
+horizontal momentum. With `terrain_discretization = AdjointPressureFlux()` and a centered solve
+(`forward_weight = 0.5`) without damping, a substep conserves a discrete acoustic energy.
 
-```math
-q^d \, \partial_\zeta p'
-- \left(\frac{\partial z}{\partial x}\right)_\zeta q^d \, \partial_x p'
-- \left(\frac{\partial z}{\partial y}\right)_\zeta q^d \, \partial_y p' ,
-```
-
-where each ``q^d`` sits at the face of the momentum component whose force it converts — the
-horizontal ones exactly as they enter the ``(ρu)'`` and ``(ρv)'`` updates, so the contravariant
-projection stays in step with them.
-
-The slow vertical tendency is projected consistently as the Cartesian
-vertical-momentum slow tendency minus the slope-weighted horizontal slow
-tendencies, plus the slope-weighted frozen horizontal pressure gradients.
-This prevents the recovery step below from adding a spurious slope times
-horizontal momentum update to the Cartesian ``ρw`` tendency.
-
-The vertically implicit column solve remains a tridiagonal solve in the contravariant
-vertical-momentum perturbation. After the solve, Breeze recovers the Cartesian vertical
-momentum needed by the rest of the model through
-
-```math
-(ρw)^{τ+Δτ} =
-(ρ\tilde{w})^{τ+Δτ}
-+ \left(\frac{\partial z}{\partial x}\right)_\zeta (ρu)^{τ+Δτ}
-+ \left(\frac{\partial z}{\partial y}\right)_\zeta (ρv)^{τ+Δτ}.
-```
+The explicit loop between the horizontal momentum and the pressure sees the horizontal wavenumber
+``k - s m`` of a wave with vertical wavenumber ``m`` over a slope ``s``, so thin layers over steep
+slopes would limit the substep. Where a slope anywhere on the grid exceeds ``(2ω - 1)/2``, with ``ω``
+the `forward_weight`, the column solve takes a part of the terrain stiffness implicitly, as an
+added mass that multiplies the elastic entries of its matrix by ``1 + s^2 / (2 ω^2)``. The added mass
+introduces no damping. The horizontal divergence damping is limited over steep coordinate surfaces,
+by ``1 / (1 + r^2)`` where a surface changes its height by ``r`` layer depths across a cell.
 
 At the lower boundary, the no-normal-flow condition is imposed as
 ``\tilde{w} = 0`` and ``ρ\tilde{w} = 0`` on the bottom face. This is the terrain-surface

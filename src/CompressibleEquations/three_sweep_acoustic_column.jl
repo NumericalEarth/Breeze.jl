@@ -3,7 +3,7 @@
 #####
 ##### Steps B, C and D of a substep as one launch with one thread per column: the predictors with the
 ##### terrain flux and their implicit vertical advection, the implicit (ρw)′ solve, and the recovery.
-##### Where the loop's vertical momentum is Cartesian (`CartesianVerticalMomentum`, or no terrain),
+##### The loop's vertical momentum is Cartesian, so
 ##### the horizontal momentum is the only thing a column reads from its neighbours after Step A, besides
 ##### the frozen θᴸ, and none of the steps writes either. So a thread can run a column from start to end:
 #####
@@ -28,8 +28,6 @@ using Breeze.TerrainFollowingDiscretization: TerrainFollowingGrid
 # `terrain_momentum_flux`; here each level is evaluated once for the two faces that share it.
 @inline terrain_level_momentum(i, j, k, grid, dynamics, ρu′, ρv′) = nothing
 @inline terrain_face_flux(i, j, k, grid, dynamics, ρu′, ρv′, ::Nothing, ::Nothing) = zero(grid)
-
-validate_three_sweep_column(dynamics) = nothing
 
 # The stored factorization of the implicit vertical advection, `nothing` where there is none
 implicit_advection_factors(substepper, advection) = nothing
@@ -320,7 +318,6 @@ function factor_vertical_system!(::ThreeSweepColumn, solver, args...)
 end
 
 function advance_acoustic_columns!(column_solve::ThreeSweepColumn, substepper, model, stage, advection)
-    validate_three_sweep_column(model.dynamics)
     @apply_regionally launch_three_sweep_column!(column_solve, substepper, model, stage, advection)
     return nothing
 end

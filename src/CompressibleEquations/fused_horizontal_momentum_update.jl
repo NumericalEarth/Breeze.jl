@@ -1,12 +1,12 @@
 #####
 ##### Fused explicit update of the horizontal momentum (`FusedHorizontalMomentumUpdate`)
-##### for `AdjointPressureFlux` with `CartesianVerticalMomentum`
+##### for `AdjointPressureFlux`
 #####
 ##### The update of the default launch caches the perturbation pressure force of the substep in three
 ##### dimensions (`cache_substep_forces!`), imposes the ground constraint, which changes the bottom
-##### level of the cache only (`impose_ground_constraint!`), and reloads the cache. With
-##### `CartesianVerticalMomentum` nothing else reads that cache inside the substep loop: the vertical
-##### momentum takes no part of the horizontal force. So here
+##### level of the cache only (`impose_ground_constraint!`), and reloads the cache. Nothing
+##### else reads that cache inside the substep loop: the vertical momentum takes no part of the
+##### horizontal force. So here
 #####
 #####   1. the force of the bottom level alone is cached and constrained, in two-dimensional launches
 #####      (`cache_ground_forces!`): the same kernels of the ground solve on the same operands;
@@ -24,12 +24,9 @@
 using Oceananigans.Grids: XFlatGrid, YFlatGrid, RectilinearGrid, LatitudeLongitudeGrid
 using Oceananigans.Operators: Δr⁻¹ᵃᵃᶜ, Azᶠᶜᶜ, Azᶜᶠᶜ
 
-# Every other dynamics takes the momentum update and the gradient stores with the launch of the point kernels.
+# Every other dynamics takes the momentum update with the launch of the point kernels.
 launch_horizontal_momentum_update!(config::FusedHorizontalMomentumUpdate, grid, kernel!, args...) =
     launch_horizontal_momentum_update!(config.launch_configuration, grid, kernel!, args...)
-
-launch_gradient_store!(config::FusedHorizontalMomentumUpdate, grid, ranges, kernel!, args...) =
-    launch_gradient_store!(config.launch_configuration, grid, ranges, kernel!, args...)
 
 # The column kernel carries a window of three levels and reads its horizontal neighbours as the
 # topology-aware operators index them on periodic, bounded and flat directions. It takes two
@@ -54,7 +51,7 @@ fused_update_columns(config::FusedHorizontalMomentumUpdate, grid) =
     @inbounds Fy[i, j, 1] = qy * ∇ʸp′(i, j, 1, grid, d, ρθ′, Cᴸ)
 end
 
-# The bottom level of the force of the old pressure state, as `cache_substep_forces!` leaves it, in
+# The bottom level of the force of the substep's pressure state, as `cache_substep_forces!` leaves it, in
 # the bottom level of `F`: the force cache itself, whose levels above keep whatever they held, or
 # a pair of planes.
 function cache_ground_forces!(grid, d, s, F)
@@ -398,10 +395,9 @@ end
 ##### the kernel multiplies by 1 / Δτ: once per outer step under MIS, which freezes the linearization
 ##### for the step, and once per stage where every stage refreshes it.
 #####
-##### Neither takes new storage. `CartesianVerticalMomentum` leaves the force cache of the predictor
-##### unused, which takes T once the stage-entry force remainder of MIS has gone into the slow
+##### Neither takes new storage. The stage's force storage (`stage_forces`) takes T once the stage-entry force remainder of MIS has gone into the slow
 ##### tendencies. The column kernel reads the constrained force of the bottom level from two planes,
-##### so the force cache of the old pressure state is unused too and takes Γ Δτ.
+##### so the storage of the substep's force (`substep_forces`) is unused and takes Γ Δτ.
 #####
 
 # The folded fields, or what they are folded from when `stage_folds` leaves one out
@@ -438,14 +434,14 @@ expire_linearization_folds!(config::FusedHorizontalMomentumUpdate) = expire_line
 expire_linearization_folds!(config, ::Nothing) = nothing
 expire_linearization_folds!(config, storage) = (storage.damping.current = false; nothing)
 
-fused_stage_tendency(d) = substep_cache(d, Val(:predictor))
-fused_stage_damping(d) = substep_cache(d, Val(:old))
+fused_stage_tendency(d) = stage_forces(d)
+fused_stage_damping(d) = substep_forces(d)
 
 # Store what the column kernel takes as constant over the stage that is about to start. Called
 # once per stage, after the slow tendencies and the stage pressure gradient are final. A driver
 # that changes them, or that calls `acoustic_substep!` on its own, calls this first. The damping
 # coefficient is stored again only after `refresh_linearization_basic_state!`; a driver that
-# changes θᴸ by other means, or writes to the force cache of the old pressure state, calls
+# changes θᴸ by other means, or writes to the storage of the substep's force, calls
 # `expire_linearization_folds!` first.
 prepare_fused_horizontal_momentum_update!(launch, substepper, model, Δτ) = nothing
 
@@ -506,7 +502,7 @@ function fused_damping(damping, config, d, substepper, grid, Δτ)
     return (; ρθ′ˢ⁻, Γ)
 end
 
-fused_update_applies(config, d) = d isa AdjointPressureFluxDynamics && substep_ordering(d) isa CartesianVerticalMomentum
+fused_update_applies(config, d) = d isa AdjointPressureFluxDynamics
 
 function fused_horizontal_momentum_update!(config::FusedHorizontalMomentumUpdate, damping, substepper, model, Δτ, Δτᵐ)
     fused_update_applies(config, model.dynamics) || return false
@@ -521,7 +517,7 @@ function fused_horizontal_momentum_update!(::Val{false}, config, damping, subste
     ρθ′ = substepper.density_potential_temperature_perturbation
     Cᴸ = substepper.linearization_pressure_coefficient
     stage = substepper.stage_pressure_gradient
-    ground = cache_ground_forces!(grid, model.dynamics, substepper, substep_cache(model.dynamics, Val(:old)))
+    ground = cache_ground_forces!(grid, model.dynamics, substepper, substep_forces(model.dynamics))
     F = (; stage, ground)
 
     if isnothing(damping)
@@ -561,7 +557,7 @@ end
 materialize_launch_configuration(launch, grid, dynamics) = launch
 
 # The planes are allocated only where the column kernel takes the step: for `AdjointPressureFlux`
-# with `CartesianVerticalMomentum` on a grid the kernel supports.
+# on a grid the kernel supports.
 function materialize_launch_configuration(config::FusedHorizontalMomentumUpdate, grid, dynamics)
     needed = fused_update_applies(config, dynamics) && !isnothing(config.column_workgroup) && column_kernel_grid(grid)
     needed || return config
