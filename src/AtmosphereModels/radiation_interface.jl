@@ -286,20 +286,33 @@ Base.show(io::IO, tables::CloudScatteringTables) =
 """
 $(TYPEDEF)
 
-Opt-in GPU kernels for [`EcCKDOptics`](@ref), passed as its `column_kernels`. Each work group holds all
-g points of a few columns and sums the fluxes over them as it sweeps through the layers, and the longwave
-response to the surface temperature comes from the same sweep as the fluxes. This is faster than the
-default kernels. The fluxes agree with theirs to rounding but are not bitwise identical.
+The default `wavelength_integration` of [`EcCKDOptics`](@ref). The integral over wavelength of the
+fluxes is the weighted sum of the fluxes of the g points, each of which stands for the parts of the
+spectrum with similar absorption. Here the flux of every g point is stored, and the sum is taken after
+the sweep through the layers, by a separate kernel. Runs on every architecture.
+"""
+struct DeferredWavelengthIntegration end
 
-They run on a single `GPU()`, in a model that updates its radiation between solves and whose surface
-temperature can change. Anywhere else, including on a `CPU()`, the default kernels run. They need a
-tabulated gas model with the gases of the ecCKD reference models, and store a second set of absorption
+"""
+$(TYPEDEF)
+
+A `wavelength_integration` of [`EcCKDOptics`](@ref) that sums the fluxes over the g points inline, as
+the sweep through the layers computes them, with the same g points and weights as
+[`DeferredWavelengthIntegration`](@ref). Each GPU work group holds all g points of a few columns, and
+the longwave response to the surface temperature comes from the same sweep as the fluxes. This is
+faster than the deferred sum. The fluxes agree with it to rounding but are not bitwise identical.
+
+It runs on a single `GPU()`, in a model that updates its radiation between solves and whose surface
+temperature can change. Anywhere else, including on a `CPU()`, the deferred sum runs. It needs a
+tabulated gas model with the gases of the ecCKD reference models, and stores a second set of absorption
 tables, merged into two gases.
 """
-struct StreamedColumnKernels end
+struct InlineWavelengthIntegration end
 
-Base.summary(::StreamedColumnKernels) = "StreamedColumnKernels()"
-Base.show(io::IO, kernels::StreamedColumnKernels) = print(io, summary(kernels))
+Base.summary(::DeferredWavelengthIntegration) = "DeferredWavelengthIntegration()"
+Base.summary(::InlineWavelengthIntegration) = "InlineWavelengthIntegration()"
+Base.show(io::IO, integration::Union{DeferredWavelengthIntegration, InlineWavelengthIntegration}) =
+    print(io, summary(integration))
 
 """
 $(TYPEDEF)
@@ -324,8 +337,9 @@ Fields:
   Planck-source tables of a gas model read from files, or `nothing` for NumericalRadiation's default.
   `NumericalRadiation.FixedBinarySearch()` has no data-dependent loop exit, which Reactant's
   while-loop raising needs to differentiate through the gas optics
-- `column_kernels`: [`StreamedColumnKernels`](@ref) for faster GPU kernels, whose fluxes differ by rounding,
-  or `nothing` for the default kernels
+- `wavelength_integration`: how the fluxes of the g points are summed over wavelength:
+  [`DeferredWavelengthIntegration`](@ref) (the default) or [`InlineWavelengthIntegration`](@ref), faster on a
+  GPU, whose fluxes differ by rounding
 
 ```jldoctest
 julia> using Breeze
@@ -345,7 +359,7 @@ struct EcCKDOptics{M, C, S, K} <: AbstractOptics
     gas_model :: M
     clouds :: C
     lookup_search :: S
-    column_kernels :: K
+    wavelength_integration :: K
 end
 
 """
@@ -354,11 +368,12 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Construct [`EcCKDOptics`](@ref) with the reference `gas_model` (default `:climate_32x32`) and,
 for all-sky radiation, [`CloudScatteringTables`](@ref) as `clouds` (default `nothing`: clear sky).
 `lookup_search` (default `nothing`: NumericalRadiation's default) selects how the gas optics tables
-are bracketed. `column_kernels` (default `nothing`: the default kernels) can be
-[`StreamedColumnKernels`](@ref) for faster GPU kernels.
+are bracketed. `wavelength_integration` (default [`DeferredWavelengthIntegration`](@ref)) can be
+[`InlineWavelengthIntegration`](@ref) for faster GPU kernels.
 """
-EcCKDOptics(gas_model = :climate_32x32; clouds = nothing, lookup_search = nothing, column_kernels = nothing) =
-    EcCKDOptics(gas_model, clouds, lookup_search, column_kernels)
+EcCKDOptics(gas_model = :climate_32x32; clouds = nothing, lookup_search = nothing,
+            wavelength_integration = DeferredWavelengthIntegration()) =
+    EcCKDOptics(gas_model, clouds, lookup_search, wavelength_integration)
 
 # Selectors and paths are shown as literals; a preloaded gas optics model by its summary
 optics_selector_string(x::Union{Symbol, AbstractString, NamedTuple}) = repr(x)
@@ -367,8 +382,10 @@ optics_selector_string(x) = summary(x)
 function Base.show(io::IO, optics::EcCKDOptics)
     print(io, "EcCKDOptics", "\n",
           "├── gas_model: ", optics_selector_string(optics.gas_model), "\n")
-    options = filter(!isnothing ∘ last, (:lookup_search => optics.lookup_search,
-                                         :column_kernels => optics.column_kernels))
+    # The defaults are not shown
+    shown(option) = !(isnothing(option) || option isa DeferredWavelengthIntegration)
+    options = filter(shown ∘ last, (:lookup_search => optics.lookup_search,
+                                    :wavelength_integration => optics.wavelength_integration))
     print(io, isempty(options) ? "└── " : "├── ", "clouds: ", optics.clouds)
     for (n, (name, option)) in enumerate(options)
         print(io, "\n", n == length(options) ? "└── " : "├── ", name, ": ", option)

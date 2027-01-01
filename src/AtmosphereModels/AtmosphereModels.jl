@@ -115,7 +115,8 @@ export
     AllSkyOptics,
     EcCKDOptics,
     CloudScatteringTables,
-    StreamedColumnKernels,
+    DeferredWavelengthIntegration,
+    InlineWavelengthIntegration,
     OverlyingAtmosphereColumn,
     standard_atmosphere_temperature,
 

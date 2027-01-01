@@ -407,17 +407,19 @@ absorption only and neglects longwave cloud scattering (ecRad's
 With
 `clouds = nothing` (the default) the sky is clear whatever the microphysics holds.
 
-### Faster kernels on a GPU
+### Faster wavelength integration on a GPU
 
-[`StreamedColumnKernels`](@ref) selects kernels that sum the fluxes over the g-points as they sweep through the layers,
-and that solve the longwave response to the surface temperature in the same sweep:
+The fluxes are integrated over wavelength as the weighted sum of the fluxes of the g points. By default
+([`DeferredWavelengthIntegration`](@ref)) the flux of every g point is stored and summed after the sweep
+through the layers. [`InlineWavelengthIntegration`](@ref) sums them inline, as the sweep computes them,
+and solves the longwave response to the surface temperature in the same sweep:
 
 ```julia
-optics = EcCKDOptics(column_kernels = StreamedColumnKernels())
+optics = EcCKDOptics(wavelength_integration = InlineWavelengthIntegration())
 ```
 
-They run on a single GPU in models that update their radiation between solves; elsewhere the default kernels run. Their
-fluxes agree with those of the default kernels to rounding, but not bitwise, so they are not the default.
+It runs on a single GPU in models that update their radiation between solves; elsewhere the deferred sum runs.
+Its fluxes agree with those of the deferred sum to rounding, but not bitwise, so it is not the default.
 
 ### Which particles contribute to cloud optics?
 

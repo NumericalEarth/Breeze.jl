@@ -12,7 +12,7 @@ module BreezeNumericalRadiationExt
 using Breeze
 
 using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, SurfaceRadiation, resolve_column_batch_rows,
-                               EcCKDOptics, StreamedColumnKernels, CloudScatteringTables,
+                               EcCKDOptics, DeferredWavelengthIntegration, InlineWavelengthIntegration, CloudScatteringTables,
                                OverlyingAtmosphereColumn, BackgroundAtmosphere,
                                ConstantRadiusParticles, AbstractSolarPosition, ApparentSolarPosition,
                                materialize_background_atmosphere, materialize_surface_property,
@@ -60,7 +60,7 @@ include("ecckd_radiative_transfer_model.jl")
 include("column_state.jl")
 include("layer_optics.jl")
 include("radiative_transfer_kernels.jl")
-include("streamed_column_kernels.jl")
+include("inline_wavelength_integration.jl")
 include("clear_sky_pair.jl")
 include("column_atmosphere.jl")
 

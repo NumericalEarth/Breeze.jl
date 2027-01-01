@@ -117,12 +117,13 @@ drop(nt, names...) = (; (name => value for (name, value) in pairs(nt) if name �
     @test single_heating .- heating_before ≈ column(radiation.flux_divergence) .- heating_before rtol=sqrt(eps(FT))
 end
 
-@testset "StreamedColumnKernels [$(FT)]" for FT in test_float_types()
+@testset "InlineWavelengthIntegration [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
     clouds = CloudScatteringTables()
-    column_kernels = StreamedColumnKernels()
-    @test isnothing(EcCKDOptics().column_kernels)
-    @test endswith(sprint(show, EcCKDOptics(; column_kernels)), "├── clouds: nothing\n└── column_kernels: StreamedColumnKernels()")
+    wavelength_integration = InlineWavelengthIntegration()
+    @test EcCKDOptics().wavelength_integration isa DeferredWavelengthIntegration
+    @test endswith(sprint(show, EcCKDOptics()), "└── clouds: nothing")
+    @test endswith(sprint(show, EcCKDOptics(; wavelength_integration)), "├── clouds: nothing\n└── wavelength_integration: InlineWavelengthIntegration()")
 
     # Columns of different temperature and cloud, in batches that overlap, at day and at night
     grid = RectilinearGrid(default_arch, FT; size = (3, 5, 16), x = (0, 3kilometers), y = (0, 5kilometers), z = (0, 10kilometers))
@@ -130,10 +131,10 @@ end
     qᵗ(x, y, z) = (0.014 + 0.002 * y / 1000) * exp(-z / 3000)
 
     for cos_zenith in (0.6, 0.0)
-        default, streamed = map((nothing, column_kernels)) do column_kernels
+        deferred, inline = map((DeferredWavelengthIntegration(), wavelength_integration)) do wavelength_integration
             T₀ = Field{Center, Center, Nothing}(grid)
             set!(T₀, (x, y) -> 300 + y / 1000)
-            model = radiating_column(grid; optics = EcCKDOptics(; clouds, column_kernels), surface_temperature = T₀,
+            model = radiating_column(grid; optics = EcCKDOptics(; clouds, wavelength_integration), surface_temperature = T₀,
                                      solar_position = FixedCosineZenith(cos_zenith), column_batches = 2, θ, qᵗ)
             solved = Array(interior(model.radiation.flux_divergence))
             set!(T₀, 305)
@@ -141,20 +142,20 @@ end
             (; model.radiation, solved)
         end
 
-        # Only a GPU runs the streamed kernels
-        @test isnothing(default.radiation.longwave_solver.merged_gas_model)
-        @test isnothing(streamed.radiation.longwave_solver.merged_gas_model) == !(default_arch isa GPU)
+        # Only a GPU runs the inline integration
+        @test isnothing(deferred.radiation.longwave_solver.merged_gas_model)
+        @test isnothing(inline.radiation.longwave_solver.merged_gas_model) == !(default_arch isa GPU)
 
         rtol = 10sqrt(eps(FT))
-        @test maximum(abs, default.solved) > 0
-        @test default.solved ≈ streamed.solved rtol = rtol
+        @test maximum(abs, deferred.solved) > 0
+        @test deferred.solved ≈ inline.solved rtol = rtol
         for name in (:upwelling_longwave_flux, :downwelling_longwave_flux, :upwelling_shortwave_flux, :downwelling_shortwave_flux)
-            a, b = (Array(interior(getproperty(r.radiation, name))) for r in (default, streamed))
+            a, b = (Array(interior(getproperty(r.radiation, name))) for r in (deferred, inline))
             @test all(isfinite, b)
             @test a ≈ b rtol = rtol
         end
         for name in (:upwelling_longwave_response, :downwelling_longwave_response)
-            a, b = (Array(interior(getproperty(r.radiation.approximate_updates, name))) for r in (default, streamed))
+            a, b = (Array(interior(getproperty(r.radiation.approximate_updates, name))) for r in (deferred, inline))
             @test a ≈ b rtol = FT(0.01)
         end
     end
@@ -164,7 +165,7 @@ end
     Oceananigans.defaults.FloatType = FT
 
     @testset "Longwave fluxes follow the surface temperature: $(nameof(typeof(optics)))" for optics in
-            (GrayOptics(), ClearSkyOptics(), AllSkyOptics(), EcCKDOptics(), EcCKDOptics(column_kernels = StreamedColumnKernels()))
+            (GrayOptics(), ClearSkyOptics(), AllSkyOptics(), EcCKDOptics(), EcCKDOptics(wavelength_integration = InlineWavelengthIntegration()))
 
         grid = radiation_column_grid(FT, 16, 10kilometers)
         radiation, before, updated, solved = longwave_update_and_solve(grid, optics, 300, 305)
