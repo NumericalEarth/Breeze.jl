@@ -31,7 +31,7 @@ using Oceananigans.BoundaryConditions: _unwrap_for_gpu
 using Oceananigans.Operators: V⁻¹ᶠᶜᶜ, V⁻¹ᶜᶠᶜ, V⁻¹ᶜᶜᶠ, Δzᶜᶜᶠ,
                               δxᶠᵃᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ, δyᵃᶠᵃ, δzᵃᵃᶜ, δzᵃᵃᶠ
 using Oceananigans.TimeSteppers: ExplicitTimeDiscretization, time_discretization
-using Oceananigans.Utils: AdaptiveVerticallyImplicitDiscretization, BackendOptimizedDivision, newton_div
+using Oceananigans.Utils: AdaptiveVerticallyImplicitDiscretization
 
 const AIVA = AdaptiveImplicitVerticalAdvection
 
@@ -40,12 +40,13 @@ const AIVA = AdaptiveImplicitVerticalAdvection
 #####
 
 # wᵉ = s w with s = min(1, cfl / α) and α = |w| Δt / Δz is w limited to ± cfl Δz / Δt, which needs neither α nor
-# Δz⁻¹, and no exact division on a GPU. NaN stays NaN. The implicit solve transports w less `explicit_velocity_scaleᶜᶜᶠ`
-# times w, which is this to rounding.
+# Δz⁻¹. The division is exact: an approximate one gives NaN for the infinite Δt before the first step, where wᵉ = 0.
+# NaN stays NaN. The implicit solve transports w less `explicit_velocity_scaleᶜᶜᶠ` times w, which is this to
+# rounding.
 # TODO: in Oceananigans, for `explicit_velocity_scaleᶜᶜᶠ(...) * w` and, as w less this, `implicit_vertical_velocityᶜᶜᶠ`.
 @inline function explicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, td::AdaptiveVerticallyImplicitDiscretization, w)
     wᵢ = @inbounds w[i, j, k]
-    wᵐᵃˣ = Δzᶜᶜᶠ(i, j, k, grid) * newton_div(BackendOptimizedDivision, td.cfl, _unwrap_for_gpu(td.Δt))
+    wᵐᵃˣ = Δzᶜᶜᶠ(i, j, k, grid) * (td.cfl / _unwrap_for_gpu(td.Δt))
     return ifelse(wᵢ > wᵐᵃˣ, wᵐᵃˣ, ifelse(wᵢ < -wᵐᵃˣ, -wᵐᵃˣ, wᵢ))
 end
 
