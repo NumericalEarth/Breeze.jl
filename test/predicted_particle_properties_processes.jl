@@ -1304,12 +1304,12 @@ end
         dep = FT(3e-5)
         coat_cond = FT(2e-5)
         coat_evap = FT(0)
-        nuc_q = FT(1e-5)
-        nuc_n = FT(5e2)
+        nucleation_mass = FT(1e-5)
+        nucleation_number = FT(5e2)
 
         limited = PPP.limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
                                         rain_cond, rain_evap,
-                                        dep, coat_cond, coat_evap, nuc_q, nuc_n,
+                                        dep, coat_cond, coat_evap, nucleation_mass, nucleation_number,
                                         qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants, dt_safety, FT(273.15))
 
         @test limited.cond < cond
@@ -1319,8 +1319,8 @@ end
         @test limited.coat_cond < coat_cond
         # Deposition and nucleation are limited by the vapor, of which there is plenty, not by its excess over ice
         @test limited.dep == dep
-        @test limited.nuc_q == nuc_q
-        @test limited.nuc_n == nuc_n
+        @test limited.nucleation_mass == nucleation_mass
+        @test limited.nucleation_number == nucleation_number
 
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
         ℒˡ = Breeze.Thermodynamics.liquid_latent_heat(T, constants)
@@ -1337,15 +1337,15 @@ end
                      limited.rain_cond + limited.coat_cond -
                      rain_evap - coat_evap - max(zero(FT), -limited.cond)
         qᵛ_after = qᵛ - net_liquid * dt_safety
-        dep_sink_total = max(zero(FT), limited.dep) + limited.nuc_q
+        dep_sink_total = max(zero(FT), limited.dep) + limited.nucleation_mass
         @test dep_sink_total * dt_safety <= qᵛ_after + FT(10) * eps(FT)
 
         # With little vapor they are scaled to it, and the vapor stays non-negative
         scarce = PPP.limit_vapor_rates(zero(FT), zero(FT), zero(FT), zero(FT), zero(FT),
                                        FT(1e-3), zero(FT), zero(FT), FT(1e-3), FT(5e2),
                                        FT(1e-4), qᵛ⁺ˡ, T, P, qᵗ, constants, dt_safety, FT(273.15))
-        @test (scarce.dep + scarce.nuc_q) * dt_safety ≈ FT(1e-4)
-        @test scarce.nuc_n / scarce.nuc_q ≈ FT(5e2) / FT(1e-3)
+        @test (scarce.dep + scarce.nucleation_mass) * dt_safety ≈ FT(1e-4)
+        @test scarce.nucleation_number / scarce.nucleation_mass ≈ FT(5e2) / FT(1e-3)
     end
 
     @testset "Prescribed droplet activation and the vapor caps share one psychrometric convention" begin
@@ -1412,12 +1412,12 @@ end
         dep = FT(-1e-5)  # sublimation
         coat_cond = FT(0)
         coat_evap = FT(3e-5)
-        nuc_q = FT(0)
-        nuc_n = FT(0)
+        nucleation_mass = FT(0)
+        nucleation_number = FT(0)
 
         limited = PPP.limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
                                         rain_cond, rain_evap,
-                                        dep, coat_cond, coat_evap, nuc_q, nuc_n,
+                                        dep, coat_cond, coat_evap, nucleation_mass, nucleation_number,
                                         qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants, dt_safety, FT(273.15))
 
         # Evaporation rates should all be reduced (scaled toward the cap).

@@ -947,8 +947,8 @@ end
     deposition = vapor_rates.dep
     coating_condensation = vapor_rates.coat_cond
     coating_evaporation = vapor_rates.coat_evap
-    nucleation_mass = vapor_rates.nuc_q
-    nucleation_number = vapor_rates.nuc_n
+    nucleation_mass = vapor_rates.nucleation_mass
+    nucleation_number = vapor_rates.nucleation_number
 
     # --- Cloud liquid sinks ---
     # The per-species conservation budget splits the signed condensation rate into a

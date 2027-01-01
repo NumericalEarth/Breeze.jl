@@ -88,11 +88,11 @@ the moist-static feedback factor `ξˡ = 1 + ℒˡ² qᵛ⁺ˡ / (cᵖᵈ Rᵛ T
 - Liquid-phase evaporation sources (`cond < 0`, `rain_evap`, `coat_evap`)
   cannot exceed `max(0, -δqˡ)`.
 
-Ice-phase deposition and nucleation sinks (`dep > 0`, `nuc_q`) are limited by the vapor the
+Ice-phase deposition and nucleation sinks (`dep > 0`, `nucleation_mass`) are limited by the vapor the
 rescaled liquid tendencies leave, so that it stays non-negative; sublimation (`dep < 0`) is limited
 by the ice mass in the per-species budgets of `compute_p3_process_rates`.
 
-Number rates `ccn_activation_number` and `nuc_n` are scaled by the same factor as
+Number rates `ccn_activation_number` and `nucleation_number` are scaled by the same factor as
 their companion mass rates to preserve mean particle mass.
 
 The external forcing counts as available because the growth rates include it: they
@@ -105,16 +105,16 @@ Returns a NamedTuple of the possibly-rescaled rates.
 """
 @inline limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
                           rain_cond, rain_evap, dep, coat_cond, coat_evap,
-                          nuc_q, nuc_n, qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants,
+                          nucleation_mass, nucleation_number, qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants,
                           dt_safety, freezing_temperature) =
     limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
                       rain_cond, rain_evap, dep, coat_cond, coat_evap,
-                      nuc_q, nuc_n, qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants,
+                      nucleation_mass, nucleation_number, qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants,
                       dt_safety, freezing_temperature, zero(qᵛ), zero(qᵛ))
 
 @inline function limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
                                    rain_cond, rain_evap, dep, coat_cond, coat_evap,
-                                   nuc_q, nuc_n, qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants,
+                                   nucleation_mass, nucleation_number, qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants,
                                    dt_safety, freezing_temperature,
                                    temperature_tendency, pressure_tendency, Γ = nothing)
     liquid = limit_liquid_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
@@ -122,7 +122,7 @@ Returns a NamedTuple of the possibly-rescaled rates.
                                       qᵛ, qᵛ⁺ˡ, T, P, constants, dt_safety,
                                       temperature_tendency, pressure_tendency, Γ)
 
-    return limit_ice_vapor_rates(liquid, dep, nuc_q, nuc_n, qᵛ, T, P, qᵗ, constants,
+    return limit_ice_vapor_rates(liquid, dep, nucleation_mass, nucleation_number, qᵛ, T, P, qᵗ, constants,
                                  dt_safety, freezing_temperature,
                                  temperature_tendency, pressure_tendency)
 end
@@ -224,7 +224,7 @@ end
 # it stays non-negative; not by its excess over ice saturation. Sublimation is limited by the ice
 # mass, which the per-species budgets of `compute_p3_process_rates` (and on the grid the Patankar
 # fractions of the ice) bound, the ice number following it.
-@inline function limit_ice_vapor_rates(liquid, dep, nuc_q, nuc_n, qᵛ, T, P, qᵗ, constants,
+@inline function limit_ice_vapor_rates(liquid, dep, nucleation_mass, nucleation_number, qᵛ, T, P, qᵗ, constants,
                                        dt_safety, freezing_temperature,
                                        temperature_tendency, pressure_tendency, liquid_dt = dt_safety,
                                        vapor_offset = zero(qᵛ),
@@ -246,15 +246,15 @@ end
     # Deposition and nucleation, over the stage where it is longer than `dt_safety`
     available_vapor = max(0, qᵛ_after + liquid_dt * vapor_tendency)
     ice_dt = max(dt_safety, liquid_dt)
-    dep_sink_total = max(0, dep) + nuc_q
+    dep_sink_total = max(0, dep) + nucleation_mass
     f_dep = sink_limiting_factor(dep_sink_total, available_vapor, ice_dt, arithmetic)
 
-    nuc_q = nuc_q * f_dep
-    nuc_n = nuc_n * f_dep
+    nucleation_mass = nucleation_mass * f_dep
+    nucleation_number = nucleation_number * f_dep
     dep = max(0, dep) * f_dep + min(0, dep)
 
     return (; cond, ccn_activation_mass, ccn_activation_number, rain_cond, rain_evap,
-            dep, coat_cond, coat_evap, nuc_q, nuc_n)
+            dep, coat_cond, coat_evap, nucleation_mass, nucleation_number)
 end
 
 # The explicit deposition rate, where no relaxation coefficient is given
