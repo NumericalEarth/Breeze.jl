@@ -183,11 +183,12 @@ end
 #####
 
 # These kernels hold many registers, and a GPU then keeps more threads of them at work in blocks of 128 along x
-# than in the 16 x 16 blocks that Oceananigans launches. `nothing` is Oceananigans' choice.
+# than in the 16 x 16 blocks that Oceananigans launches; kernels that write several fields do better in 32 x 2 x 4.
+# `nothing` is Oceananigans' choice.
 # TODO: this belongs in Oceananigans' `workgroup_layout`, which does not know the kernel.
-advection_workgroup(grid) = advection_workgroup(child_architecture(architecture(grid)), size(grid)...)
-advection_workgroup(arch, Nx, Ny, Nz) = nothing
-advection_workgroup(::GPU, Nx, Ny, Nz) = Nx ≥ 128 && Ny > 1 ? (128, 1) : nothing
+advection_workgroup(grid, shape=(128, 1)) = advection_workgroup(child_architecture(architecture(grid)), size(grid), shape)
+advection_workgroup(arch, N, shape) = nothing
+advection_workgroup(::GPU, N, shape) = N[2] > 1 && all(d -> N[d] ≥ shape[d], eachindex(shape)) ? shape : nothing
 
 # Every stencil of an advection scheme carries the code that extrapolates it beyond a wall, which only the few cells
 # next to a wall need. `launch_advection_kernel!` launches `kernel!(a, grid, args...)` over the cells whose stencils
