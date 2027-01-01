@@ -275,8 +275,8 @@ struct ProcessRate{FT, VE, LF}
     sink_limiting_timescale :: FT            # dt_safety [s]
 
     # Coupled donor-budget limiter
-    # Fixed re-projection passes for the coupled dry-ice, rain, total-ice,
-    # and coating-water sink budgets. Must be positive.
+    # Re-projections of the coupled dry-ice, rain, total-ice,
+    # and coating-water sink budgets after the first pass. Zero makes a single pass.
     coupled_sink_limiting_iterations :: Int
 
     # Global ice number limiter.
@@ -413,8 +413,9 @@ ProcessRate{Float64, DiagnosticVaporExcess, PrognosticLiquidFraction}
 ```
 
 All parameters are keyword arguments with physically-based defaults. The coupled
-donor-budget limiter uses four re-projection passes by default; set
-`coupled_sink_limiting_iterations` to tune that count.
+donor-budget limiter makes a single pass, closed by one common factor; set
+`coupled_sink_limiting_iterations` above zero to re-project the budgets that many
+times before closing them.
 """
 function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         # Shared thermodynamic properties. `liquid_water_density`, `pure_ice_density`, and
@@ -582,7 +583,7 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         sink_limiting_timescale = 10.0, # dt_safety [s]
 
         # Coupled donor-budget limiter
-        coupled_sink_limiting_iterations::Integer = 4,
+        coupled_sink_limiting_iterations::Integer = 0,
 
         # Global ice number limiter: a relaxation sink drains nⁱ toward the
         # configured maximum divided by ρ.
@@ -613,8 +614,8 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         # Numerical floors (see `NumericalFloors`)
         floors = NumericalFloors(FT))
 
-    coupled_sink_limiting_iterations > 0 ||
-        throw(ArgumentError("coupled_sink_limiting_iterations must be positive"))
+    coupled_sink_limiting_iterations >= 0 ||
+        throw(ArgumentError("coupled_sink_limiting_iterations must not be negative"))
 
     FT(minimum_rime_impact) <= FT(rime_density_transition_impact) < FT(maximum_rime_impact) ||
         throw(ArgumentError("rime impact bounds must satisfy minimum_rime_impact ≤ rime_density_transition_impact < maximum_rime_impact"))

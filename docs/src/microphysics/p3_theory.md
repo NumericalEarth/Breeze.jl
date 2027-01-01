@@ -2942,7 +2942,8 @@ sink against what is available over `sink_limiting_timescale` and rescales every
 sink for that species proportionally. Because rain, dry ice, total ice, and
 coating water exchange mass with one another, one sequential pass can credit a
 source that a later donor limiter then reduces, so those four budgets are
-re-projected `coupled_sink_limiting_iterations` times (default 4). Every
+re-projected `coupled_sink_limiting_iterations` times (default 0) and then closed by one
+common factor on every transfer among them. Every
 projection only reduces rates, so the loop converges monotonically while staying
 allocation-free and GPU-safe.
 

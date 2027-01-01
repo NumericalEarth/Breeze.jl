@@ -618,11 +618,11 @@ end
 
     @testset "coupled sink limiter iterations are configurable" begin
         FT = Float32
-        @test ProcessRate(FT).coupled_sink_limiting_iterations == 4
+        @test ProcessRate(FT).coupled_sink_limiting_iterations == 0
         configured = ProcessRate(FT; coupled_sink_limiting_iterations = 3)
         @test configured.coupled_sink_limiting_iterations == 3
         @test_throws ArgumentError ProcessRate(FT;
-                                               coupled_sink_limiting_iterations = 0)
+                                               coupled_sink_limiting_iterations = -1)
     end
 
     # The demand is not floored at `eps(FT)`, which in Float32 would limit a sink smaller than about
