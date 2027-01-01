@@ -168,9 +168,9 @@ const end_of_stage_cloud_bisections = 10
     lower = q₀
     q★ˡ = equilibrium_condensate(lower)
     upper = q₀ + w * q★ˡ
-    # An empty bracket, most cells without cloud, needs neither a second evaluation nor a bisection
-    q★ᵘ = upper === lower ? q★ˡ : equilibrium_condensate(upper)
+    q★ᵘ = equilibrium_condensate(upper)
 
+    # An empty bracket, most cells without cloud, needs no bisection
     for _ in 1:ifelse(lower < upper, bisections, 0)
         # The midpoint of the logarithm where the bracket spans more than a factor of four: small clouds are resolved too
         wide = upper > max(0, 4 * lower)
