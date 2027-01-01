@@ -2,7 +2,6 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 
 # Exercise kernel math under Reactant before compiling the full column and its gradient.
 using Breeze
-using Breeze.Utils: hypotenuse
 using Oceananigans
 using Oceananigans.Architectures: ReactantState
 using Oceananigans.AbstractOperations: KernelFunctionOperation
@@ -22,25 +21,21 @@ small_while_loop_options = (; xla_backend_extra_options = Dict("xla_cpu_small_wh
 compile_options = CompileOptions(; raise = true, raise_first = true, sync = true,
                                  xla_debug_options = default_arch isa GPU ? (;) : small_while_loop_options)
 
-# The math functions of Breeze's kernels: the hypotenuse of Breeze.Utils in place of `hypot`, and those of the
-# microphysics, the acoustic substeps and the energetics
-kernel_math_functions = (hypotenuse = hypotenuse, cbrt = x -> cbrt(x), expm1 = x -> expm1(x), log1p = x -> log1p(x),
+# The math functions of the kernels of the microphysics, the acoustic substeps and the energetics
+kernel_math_functions = (cbrt = x -> cbrt(x), expm1 = x -> expm1(x), log1p = x -> log1p(x),
                          erf = x -> erf(x), erfc = x -> erfc(x), log10 = x -> log10(x), exp10 = x -> exp10(x))
 
-@inline math_function_valueᶜᶜᶜ(i, j, k, grid, f, x, y) = @inbounds apply_math_function(f, x[i, j, k], y[i, j, k])
-apply_math_function(f::typeof(hypotenuse), x, y) = f(x, y)
-apply_math_function(f, x, y) = f(x)
+@inline math_function_valueᶜᶜᶜ(i, j, k, grid, f, x) = @inbounds f(x[i, j, k])
 
 # A field computed by a kernel that applies `f`
-math_function_field(grid, f, x, y) = Field(KernelFunctionOperation{Center, Center, Center}(math_function_valueᶜᶜᶜ, grid, f, x, y))
+math_function_field(grid, f, x) = Field(KernelFunctionOperation{Center, Center, Center}(math_function_valueᶜᶜᶜ, grid, f, x))
 
 @testset "Kernel math functions compile under Reactant [$name]" for (name, f) in pairs(kernel_math_functions)
     function result(arch)
         grid = RectilinearGrid(arch; size = 8, z = (0, 8), topology = (Flat, Flat, Bounded))
-        x, y = CenterField(grid), CenterField(grid)
+        x = CenterField(grid)
         set!(x, z -> 1e-3 + z / 8)
-        set!(y, z -> 2 - z / 8)
-        return math_function_field(grid, f, x, y)
+        return math_function_field(grid, f, x)
     end
     cpu = result(CPU())
     compute!(cpu)
@@ -49,16 +44,6 @@ math_function_field(grid, f, x, y) = Field(KernelFunctionOperation{Center, Cente
     compiled = Reactant.@compile compile_options=compile_options compute!(reactant)
     compiled(reactant)
     @test Array(interior(reactant)) ≈ Array(interior(cpu)) rtol = 1e-12
-end
-
-# The hypotenuse is `hypot` to rounding, and does not overflow or underflow in the squares
-@testset "hypotenuse against hypot" begin
-    for (a, b) in ((3.0, 4.0), (1e-3, 2.0), (-5.0, 1e-300), (1e300, 1e300), (1e-300, 3e-300), (0.0, 0.0), (0.0, -2.0),
-                   (Inf, 1.0), (Inf, Inf), (2f0, 1f-20))
-        @test hypotenuse(a, b) ≈ hypot(a, b) rtol = 4eps(typeof(a))
-    end
-    ∂a = Enzyme.autodiff(Enzyme.Reverse, hypotenuse, Enzyme.Active, Enzyme.Active(0.0), Enzyme.Active(0.0))[1][1]
-    @test isfinite(∂a)
 end
 
 function column_loss(model, θ_init, Δt, Nsteps)

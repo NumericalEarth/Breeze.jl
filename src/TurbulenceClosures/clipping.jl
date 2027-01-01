@@ -26,7 +26,7 @@ Adapt.adapt_structure(to, policy::SmoothClipping) = (width = adapt(to, policy.wi
 @inline function smooth_clamp(x, x⁻, x⁺, δ)
     d⁻ = x - x⁻
     d⁺ = x - x⁺
-    t = (d⁻ + d⁺) / (hypotenuse(d⁻, δ) + hypotenuse(d⁺, δ))
+    t = (d⁻ + d⁺) / (sqrt(d⁻ * d⁻ + δ * δ) + sqrt(d⁺ * d⁺ + δ * δ))
     return (x⁻ * (1 - t) + x⁺ * (1 + t)) / 2
 end
 

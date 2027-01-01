@@ -107,12 +107,12 @@ end
                                    closure, closure_fields, model_fields) =
     (; a = statistics.a, μ = statistics.μ, σ = statistics.σ)
 
-# The standard score (a - b) / σ, regular at σ = 0: (a - b) / √(σ² + δ²) with δ the round-off of a - b
+# The standard score (a - b) / σ, regular at σ = 0: (a - b) / max(σ, δ) with δ the round-off of a - b
 @inline function standard_score(a, b, σ)
     FT = typeof(σ)
     x = a - b
     δ = eps(FT) * (abs(a) + abs(b)) + floatmin(FT)
-    return ifelse(isfinite(x), x / hypotenuse(σ, δ), x)
+    return ifelse(isfinite(x), x / max(σ, δ), x)
 end
 
 """

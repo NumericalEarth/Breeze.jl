@@ -30,7 +30,7 @@ Adapt.adapt_structure(to, condensation::SubgridCondensation) =
 @inline function gaussian_excess_correlation(μ, σ)
     FT = typeof(μ)
     Q = standard_score(μ, zero(FT), σ)
-    σ̃ = hypotenuse(σ, eps(FT) * abs(μ) + floatmin(FT))
+    σ̃ = max(σ, eps(FT) * abs(μ) + floatmin(FT)) # the width of `standard_score`
     φ = exp(-Q^2 / 2) / sqrt(2 * FT(π))
     Φ⁻ = erfc(Q / sqrt(FT(2))) / 2
     return max(0, σ̃ * (φ - Q * Φ⁻))

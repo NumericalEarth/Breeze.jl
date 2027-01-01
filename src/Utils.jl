@@ -104,18 +104,6 @@ safe_divide(1.0, 0.0, -1.0)
     return numerator / denominator
 end
 
-# In place of `hypot`, which crashes the compiler of Reactant 0.2.331 in a kernel compiled with the default options,
-# as in the construction of a model; with `raise = true` it compiles. Scale first to avoid overflow and guard 0/0
-# and Inf/Inf in both the primal and its derivative.
-@inline function hypotenuse(a, b)
-    a⁺ = abs(a)
-    b⁺ = abs(b)
-    m = max(a⁺, b⁺)
-    regular = (m > 0) & (m < Inf)
-    r = ifelse(regular, min(a⁺, b⁺), zero(m)) / ifelse(regular, m, one(m))
-    return m * sqrt(1 + r * r)
-end
-
 #####
 ##### Chebyshev–Gauss quadrature
 #####
