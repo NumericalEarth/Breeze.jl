@@ -3,7 +3,7 @@
 #####
 
 function launch_sedimentation!(arch, grid, workgroup, args...)
-    launch!(arch, grid, :xyz, sedimentation_kernel(child_architecture(arch)), args...; workgroup)
+    launch_with_workgroup!(workgroup, arch, grid, :xyz, sedimentation_kernel(child_architecture(arch)), args...)
     return nothing
 end
 

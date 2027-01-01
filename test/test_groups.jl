@@ -106,6 +106,7 @@ const TEST_GROUPS = Dict(
         "reactant/radiation_schedule",
         "reactant/split_explicit_traced_time_step",
         "reactant/surface_flux_time_series",
+        "reactant/tke_sedimentation",
         "reactant/unit",
         "reactant/weno5",
         "rrtmgp_radiative_transfer",

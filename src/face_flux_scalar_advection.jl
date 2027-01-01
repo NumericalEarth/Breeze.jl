@@ -91,7 +91,7 @@ function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencie
         args = Base.setindex(args, build.fluxes, 5)
     end
 
-    launch!(arch, grid, :xyz, add_scalar_tendency!, Gc, grid, args; workgroup=advection_workgroup(grid))
+    launch_with_workgroup!(advection_workgroup(grid), arch, grid, :xyz, add_scalar_tendency!, Gc, grid, args)
     return nothing
 end
 

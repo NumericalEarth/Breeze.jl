@@ -16,12 +16,13 @@ export sum_properties,
 
 using Adapt: Adapt
 using DocStringExtensions: DocStringExtensions
+using KernelAbstractions.NDIteration: StaticSize
 using Oceananigans: Oceananigans
-using Oceananigans.Advection: AbstractAdvectionScheme, MinmodExtrapolation, LinearExtrapolation, ContinuedExtrapolation,
-                              BottomExtrapolation, WholeStencils
-using Oceananigans.Architectures: CPU, GPU, architecture, child_architecture, on_architecture
+using Oceananigans.Advection: Advection, AbstractAdvectionScheme, Centered, UpwindBiased, WENO, MinmodExtrapolation,
+                              LinearExtrapolation, ContinuedExtrapolation, BottomExtrapolation
+using Oceananigans.Architectures: CPU, GPU, architecture, child_architecture, convert_to_device, device, on_architecture
 using Oceananigans.Grids: AbstractUnderlyingGrid, Center, Face, Periodic, Flat, TwoSided, Closed, Open, topology
-using Oceananigans.Utils: KernelParameters, launch!, getregion, _getregion
+using Oceananigans.Utils: KernelParameters, configure_kernel, launch!, getregion, _getregion
 
 #####
 ##### Docstring signatures
@@ -179,6 +180,34 @@ Jacobian `dD/dx` of the diameter transform used by [`transform_to_diameter`](@re
 end
 
 #####
+##### TEMPORARY: two additions to Oceananigans
+#####
+##### Remove this section when Oceananigans PR #WG (https://github.com/CliMA/Oceananigans.jl/pull/WG) and
+##### PR #WS (https://github.com/CliMA/Oceananigans.jl/pull/WS) are released.
+#####
+
+# PR #WG: `launch!(arch, grid, workspec, kernel!, args...; workgroup)`
+launch_with_workgroup!(::Nothing, arch, grid, workspec, kernel!::K, args::Vararg{Any, N}) where {K, N} =
+    launch!(arch, grid, workspec, kernel!, args...)
+
+function launch_with_workgroup!(workgroup, arch, grid, workspec, kernel!::K, args::Vararg{Any, N}) where {K, N}
+    grid isa AbstractUnderlyingGrid || return launch!(arch, grid, workspec, kernel!, args...) # it may map active cells
+    _, worksize = configure_kernel(arch, grid, workspec, kernel!)
+    loop! = kernel!(device(arch), StaticSize(workgroup), worksize)
+    length(worksize) > 0 && loop!(convert_to_device(arch, args)...)
+    return nothing
+end
+
+# PR #WS: `Oceananigans.Advection.WholeStencils`, for kernels launched only where every node of the stencil has data
+struct WholeStencils end
+
+const WholeStencilScheme = Union{Centered{<:Any, <:Any, <:Any, WholeStencils},
+                                 UpwindBiased{<:Any, <:Any, <:Any, WholeStencils},
+                                 WENO{<:Any, <:Any, <:Any, <:Any, <:Any, WholeStencils}}
+
+@inline Advection.every_node_has_data(i, j, k, grid::AbstractUnderlyingGrid, ::WholeStencilScheme, dir, ℓ) = true
+
+#####
 ##### Launches of the kernels that reconstruct advective fluxes
 #####
 
@@ -256,9 +285,9 @@ end
 function launch_advection_kernel!(arch, grid, workspec, ℓ, advection, kernel!, a, args...;
                                   workgroup = advection_workgroup(grid))
     split = interior_ranges(grid, workspec, ℓ, advection)
-    isnothing(split) && return launch!(arch, grid, workspec, kernel!, a, grid, args...; workgroup)
+    isnothing(split) && return launch_with_workgroup!(workgroup, arch, grid, workspec, kernel!, a, grid, args...)
     ranges, interior = split
-    launch!(arch, grid, KernelParameters(interior), kernel!, a, grid, Adapt.adapt(InteriorStencils(), args)...; workgroup)
+    launch_with_workgroup!(workgroup, arch, grid, KernelParameters(interior), kernel!, a, grid, Adapt.adapt(InteriorStencils(), args)...)
     launch!(arch, grid, Shell(ranges, interior), kernel!, a, grid, args...)
     return nothing
 end
