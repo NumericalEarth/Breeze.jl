@@ -138,7 +138,9 @@ end
     return min(lo, m - cᵢ), max(hi, M - cᵢ)
 end
 
-@inline whole_stencils(i, N, periodic) = periodic | ((4 ≤ i) & (i ≤ N - 3))
+# In a launch over the interior this is known to the compiler, which then leaves the code for walls out
+@inline whole_stencils(scheme, i, N, periodic) =
+    scheme.boundary_extrapolation isa WholeStencils || periodic | ((4 ≤ i) & (i ≤ N - 3))
 
 @kernel function _compute_limiter_where_needed!(θ, grid, scheme, c, periodic, offsets)
     i, j, k = @index(Global, NTuple)
@@ -150,17 +152,17 @@ end
     else
         κ = ω̂₁ / (1 - 2ω̂₁)
         lo = hi = zero(cᵢ)
-        if whole_stencils(i, grid.Nx, periodic[1])
+        if whole_stencils(scheme, i, grid.Nx, periodic[1])
             lo, hi = deviation_extrema(i, j, k, (offsets[1], 0, 0), scheme, c, cᵢ, lo, hi, κ)
         else
             lo, hi = deviation_extrema(reconstruction_extrema_x, i, j, k, grid, scheme, c, cᵢ, lo, hi, ω̂₁)
         end
-        if whole_stencils(j, grid.Ny, periodic[2])
+        if whole_stencils(scheme, j, grid.Ny, periodic[2])
             lo, hi = deviation_extrema(i, j, k, (0, offsets[2], 0), scheme, c, cᵢ, lo, hi, κ)
         else
             lo, hi = deviation_extrema(reconstruction_extrema_y, i, j, k, grid, scheme, c, cᵢ, lo, hi, ω̂₁)
         end
-        if whole_stencils(k, grid.Nz, periodic[3])
+        if whole_stencils(scheme, k, grid.Nz, periodic[3])
             lo, hi = deviation_extrema(i, j, k, (0, 0, offsets[3]), scheme, c, cᵢ, lo, hi, κ)
         else
             lo, hi = deviation_extrema(reconstruction_extrema_z, i, j, k, grid, scheme, c, cᵢ, lo, hi, ω̂₁)

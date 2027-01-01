@@ -36,6 +36,7 @@ using Oceananigans.Advection:
     zweno_ratio_term,
     zweno_regularization,
     vertical_scheme,
+    WholeStencils,
     WENO
 
 using Adapt: Adapt
