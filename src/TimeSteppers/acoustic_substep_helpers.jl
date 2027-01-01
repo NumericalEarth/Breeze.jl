@@ -353,6 +353,8 @@ function cache_post_loop_transport!(model)
     return nothing
 end
 
+@regional AtmosphereModels.SplitScalarTendencies
+
 # Build the scalar tendencies with the loop's time-averaged transport velocity, fire the
 # `TendencyCallsite` callbacks again, keep what the next stage's loop needs of them, freeze the
 # transport velocity and assemble the stage forcing. A time stepper that left part of a scalar's
@@ -361,10 +363,10 @@ end
 compute_post_loop_scalar_tendencies!(::PreLoopScalarTendencies, model, Δt, callbacks) = nothing
 
 function compute_post_loop_scalar_tendencies!(timing::PostLoopScalarTendencies, model, Δt, callbacks)
-    tracer_density_to_specific!(model)
+    @apply_regionally tracer_density_to_specific!(model)
     prepare_post_loop_scalar_tendencies!(model.timestepper, model)
     kernel = post_loop_scalar_tendency_kernel(model.timestepper, model)
-    compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel)
+    @apply_regionally compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel)
 
     for callback in callbacks
         callback.callsite isa TendencyCallsite && callback(model)
@@ -374,7 +376,7 @@ function compute_post_loop_scalar_tendencies!(timing::PostLoopScalarTendencies, 
     cache_post_loop_transport!(model)
     complete_post_loop_scalar_tendencies!(model.timestepper, model, Δt)
     # The assembly may read the prognostic fields (see `StateIncrement`), so the tracers are densities again.
-    tracer_specific_to_density!(model)
+    @apply_regionally tracer_specific_to_density!(model)
     assemble_post_loop_stage_forcing!(model.timestepper, model, Δt)
     return nothing
 end

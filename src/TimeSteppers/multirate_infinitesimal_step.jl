@@ -1862,6 +1862,8 @@ end
 @regional PredictedStageForcing
 @regional IncrementFromState
 @regional FastSlowTendencySplit
+@regional TransientPartitionedTendencySplit
+@regional MassConsistentScalarTendencies
 
 #####
 ##### Time stepping
