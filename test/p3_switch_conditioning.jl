@@ -143,10 +143,10 @@ end
 # One stage of the linear model of the relaxation: the vapor excess `x` (over ξˡ) relaxes onto
 # cloud with the constant coefficient `ε`, and the seed mass `y` of the droplets still to
 # activate is added with the coefficient `ω`, ∂ₜy = -ω y and ∂ₜx = A - ε x - ω y. The rates are
-# built from `liquid_relaxation_decays` as `implicit_liquid_vapor_rates` builds them.
+# built from `liquid_relaxation_decay_factors` as `implicit_liquid_vapor_rates` builds them.
 function linear_stage_rates(activation_vapor_sink, ε, ω, Δt, x, y)
     ωᵃ = ifelse(y > 0, ω, zero(ω))
-    decay = PPP.liquid_relaxation_decays(activation_vapor_sink, Δt, ε, zero(ε), ωᵃ, x, x, y)
+    decay = PPP.liquid_relaxation_decay_factors(activation_vapor_sink, Δt, ε, zero(ε), ωᵃ, x, x, y)
     return (; condensation = ε * x / decay.cloud, activation = ωᵃ * y / decay.activation)
 end
 
