@@ -2,19 +2,14 @@
 ##### Inline wavelength integration: kernels that sum the g points as they sweep
 #####
 ##### With `InlineWavelengthIntegration`, a model on a GPU that updates its fluxes between solves runs these two instead
-##### of the g-point kernels and sums of `radiative_transfer_kernels.jl`. A work group holds all g points
+##### of the g-point kernels and the deferred sums of `radiative_transfer_kernels.jl`. A work group holds all g points
 ##### of a few columns. The fluxes of a few faces at a time go through local memory, where one work item
 ##### per face sums them over the g points, in their order. The longwave solver has no scattering, so its
 ##### layer coefficients and downwelling flux do not depend on the surface temperature: the response to
-##### it is one more upward flux in the same sweep. Fluxes agree with the g-point kernels to rounding.
+##### it is one more upward flux in the same sweep. Fluxes agree with the deferred sum to rounding.
 #####
 
 using NumericalRadiation: no_scattering_longwave_sources, shortwave_two_stream_layer
-
-# Measured on an A100 (750 × 75 columns of 134 layers, Float32, climate_32x32): fastest within noise
-const STREAMED_COLUMNS = 2
-const STREAMED_FACES = 8
-const STREAMED_REGISTERS = 128
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -22,24 +17,26 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 The tabulated `gas_model` (on the host) with the tables of all gases in a fixed proportion `mole_fractions`
 to dry air merged into one, or `nothing` where that does not apply. The optical depth is linear in the tables,
 so ``∑ⱼ cⱼ (χⱼ - rⱼ) n`` is one table times the dry air amount `n`, with `rⱼ` the reference mole fractions.
-Water vapor keeps its own table, which also depends on its mole fraction.
+Water vapor keeps its own table, which also depends on its mole fraction. Each band needs at least
+`minimum_g_points`.
 """
-merge_well_mixed_gases(gas_model, mole_fractions) = nothing
+merge_well_mixed_gases(gas_model, mole_fractions, minimum_g_points) = nothing
 
-function merge_well_mixed_gases(gas_model::EcCKDTabulatedGasOpticsModel{FT, Names}, mole_fractions) where {FT, Names}
+function merge_well_mixed_gases(gas_model::EcCKDTabulatedGasOpticsModel{FT, Names}, mole_fractions,
+                                minimum_g_points) where {FT, Names}
     Names == ECCKD_GAS_NAMES || return nothing
     water, ozone = findfirst(==(:H₂O), Names), findfirst(==(:O₃), Names)
     tables = (; gas_model.longwave_absorption, gas_model.shortwave_absorption)
-    all(table -> size(table, 1) >= 2STREAMED_FACES && all(iszero, view(table, :, water, :, :)), tables) || return nothing
+    all(table -> size(table, 1) >= minimum_g_points && all(iszero, view(table, :, water, :, :)), tables) || return nothing
 
     χ = map(Names) do name
-        name === :dry_air ? 1.0 : name in (:H₂O, :O₃) ? 0.0 : Float64(mole_fractions[name])
+        name === :dry_air ? one(FT) : name in (:H₂O, :O₃) ? zero(FT) : convert(FT, mole_fractions[name])
     end
-    reference = Float64.(gas_model.gas_reference_mole_fractions)
+    reference = gas_model.gas_reference_mole_fractions
 
     merged = map(tables) do table
-        well_mixed = sum(Float64.(table[:, j:j, :, :]) .* (χ[j] - reference[j]) for j in eachindex(Names))
-        FT.(cat(well_mixed, table[:, ozone:ozone, :, :]; dims = 2))
+        well_mixed = sum(table[:, j:j, :, :] .* (χ[j] - reference[j]) for j in eachindex(Names))
+        cat(well_mixed, table[:, ozone:ozone, :, :]; dims = 2)
     end
 
     names = fieldnames(typeof(gas_model))
@@ -49,21 +46,26 @@ function merge_well_mixed_gases(gas_model::EcCKDTabulatedGasOpticsModel{FT, Name
     return EcCKDTabulatedGasOpticsModel{FT, (:dry_air, :O₃), map(typeof, arrays)...}(arrays..., gas_model.stefan_boltzmann)
 end
 
-# The merged gas model of the inline integration, or `nothing` for the deferred one
-streamed_gas_model(::DeferredWavelengthIntegration, arch, gas_model, mole_fractions) = nothing
-streamed_gas_model(::InlineWavelengthIntegration, arch, gas_model, mole_fractions) = nothing
+# The integration a radiation model solves with: the inline integration, with its merged gas model, on a GPU,
+# and the deferred sum elsewhere
+materialize_wavelength_integration(integration::DeferredWavelengthIntegration, arch, gas_model, mole_fractions) = integration
+materialize_wavelength_integration(::InlineWavelengthIntegration, arch, gas_model, mole_fractions) = DeferredWavelengthIntegration()
 
-function streamed_gas_model(::InlineWavelengthIntegration, arch::GPU, gas_model, mole_fractions)
-    merged = merge_well_mixed_gases(adapt(Array, gas_model), mole_fractions)
+function materialize_wavelength_integration(integration::InlineWavelengthIntegration, arch::GPU, gas_model, mole_fractions)
+    minimum_g_points = 2 * integration.faces_per_tile
+    merged = merge_well_mixed_gases(adapt(Array, gas_model), mole_fractions, minimum_g_points)
     isnothing(merged) &&
         throw(ArgumentError("InlineWavelengthIntegration needs a tabulated gas model with the gases $ECCKD_GAS_NAMES, no absorption " *
-                            "of water vapor outside its own table, and at least $(2STREAMED_FACES) g points in each band; " *
+                            "of water vapor outside its own table, and at least $minimum_g_points g points in each band; " *
                             "omit `wavelength_integration` to use the deferred sum."))
-    return adapt(array_type(arch){eltype(merged.longwave_weights)}, merged)
+    merged = adapt(array_type(arch){eltype(merged.longwave_weights)}, merged)
+    return InlineWavelengthIntegration(integration.columns_per_workgroup, integration.faces_per_tile,
+                                       integration.maximum_registers, merged)
 end
 
-streams_g_point_sums(arch, rtm) = false
-streams_g_point_sums(::GPU, rtm) = solves_longwave_response(rtm) && !isnothing(rtm.longwave_solver.merged_gas_model)
+# The inline kernels solve the longwave response in the same sweep, so they run only where it is solved
+integrates_inline(arch, rtm) = false
+integrates_inline(::GPU, rtm) = solves_longwave_response(rtm) && rtm.longwave_solver.wavelength_integration isa InlineWavelengthIntegration
 
 # The CUDA module when `loop!` is a CUDA kernel, found through Oceananigans' CUDA extension
 function cuda_module(loop!)
@@ -75,42 +77,44 @@ function cuda_module(loop!)
 end
 
 # KernelAbstractions has no register option, so on CUDA devices this repeats what its backend does, with `maxregs`
-function launch_streamed_kernel!(arch, kernel!, Ng, Nx, rows, args...)
-    Nc = gcd(STREAMED_COLUMNS, Nx)   # whole work groups only, so that every work item reaches the barriers
+function launch_inline_kernel!(integration, arch, kernel!, Ng, Nx, rows, args...)
+    Nc = gcd(integration.columns_per_workgroup, Nx)   # whole work groups only, so that every work item reaches the barriers
     loop! = kernel!(device(arch), StaticSize((Ng, Nc, 1)), StaticSize((Ng, Nx, rows)))
-    args = (convert_to_device(arch, args)..., Val(Ng), Val(STREAMED_FACES), Val(Nc))
-    launch_with_registers!(cuda_module(loop!), loop!, args)
+    args = (convert_to_device(arch, args)..., Val(Ng), Val(integration.faces_per_tile), Val(Nc))
+    launch_with_registers!(cuda_module(loop!), loop!, args, integration.maximum_registers)
     return nothing
 end
 
-launch_with_registers!(::Nothing, loop!, args) = loop!(args...)
+# Without CUDA or without a register limit, KernelAbstractions launches the kernel
+launch_with_registers!(cuda, loop!, args, maximum_registers) = loop!(args...)
 
-function launch_with_registers!(cuda::Module, loop!, args)
+function launch_with_registers!(cuda::Module, loop!, args, maximum_registers::Integer)
     ndrange, _, iterspace, _ = KernelAbstractions.launch_config(loop!, nothing, nothing)
     context = KernelAbstractions.mkcontext(loop!, ndrange, iterspace)
     threads = length(KernelAbstractions.workitems(iterspace))
     blocks = length(KernelAbstractions.blocks(iterspace))
     kernel_args = map(cuda.cudaconvert, (context, args...))
-    kernel = cuda.cufunction(loop!.f, Tuple{map(Core.Typeof, kernel_args)...}; maxthreads = threads, maxregs = STREAMED_REGISTERS,
+    kernel = cuda.cufunction(loop!.f, Tuple{map(Core.Typeof, kernel_args)...}; maxthreads = threads, maxregs = maximum_registers,
                              always_inline = KernelAbstractions.backend(loop!).always_inline)
     kernel(kernel_args...; threads, blocks)
     return nothing
 end
 
-function solve_streamed_columns!(rtm, state, (Nx, rows))
+function solve_columns_inline!(rtm, state, (Nx, rows))
     arch = architecture(state.grid)
     longwave, shortwave = rtm.longwave_solver, rtm.shortwave_solver
     surface, updates = rtm.surface_radiation, rtm.approximate_updates
-    gas_model = longwave.merged_gas_model
+    integration = longwave.wavelength_integration
+    gas_model = integration.merged_gas_model
     radii = (rtm.liquid_effective_radius.radius, rtm.ice_effective_radius.radius)
 
-    launch_streamed_kernel!(arch, _streamed_longwave!, length(gas_model.longwave_weights), Nx, rows,
+    launch_inline_kernel!(integration, arch, _inline_longwave_fluxes!, length(gas_model.longwave_weights), Nx, rows,
                             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
                             updates.upwelling_longwave_response, updates.downwelling_longwave_response,
                             rtm.atmospheric_state, Nx, state.row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
                             surface.surface_temperature, surface_temperature_bounds(rtm), surface.surface_emissivity, radii...)
 
-    launch_streamed_kernel!(arch, _streamed_shortwave!, length(gas_model.shortwave_weights), Nx, rows,
+    launch_inline_kernel!(integration, arch, _inline_shortwave_fluxes!, length(gas_model.shortwave_weights), Nx, rows,
                             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
                             rtm.atmospheric_state, Nx, state.row_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
                             shortwave.solar_constant, surface.direct_surface_albedo, surface.diffuse_surface_albedo, radii...)
@@ -128,7 +132,7 @@ end
 
 # GPU only: a work group holds all Ng g points (first dimension) of Nc columns. Fluxes of CH faces at a time go
 # through local memory, and work item g then sums face g of the chunk over the g points, in their order.
-@kernel function _streamed_longwave!(F_up, F_dn, R_up, R_dn, workspace, Nx, row_offset, gas_model, cloud, χ, T₀, bounds,
+@kernel function _inline_longwave_fluxes!(F_up, F_dn, R_up, R_dn, workspace, Nx, row_offset, gas_model, cloud, χ, T₀, bounds,
                                      emissivity, rˡ, rⁱ, ::Val{Ng}, ::Val{CH}, ::Val{Nc}) where {Ng, CH, Nc}
     FT = eltype(workspace)
     tile = @localmem eltype(workspace) (Ng + 1, 2CH, Nc)
@@ -218,7 +222,7 @@ end
     end
 end
 
-@kernel function _streamed_shortwave!(F_up, F_dn, workspace, Nx, row_offset, gas_model, cloud, χ, S₀, α_dir, α_dif,
+@kernel function _inline_shortwave_fluxes!(F_up, F_dn, workspace, Nx, row_offset, gas_model, cloud, χ, S₀, α_dir, α_dif,
                                       rˡ, rⁱ, ::Val{Ng}, ::Val{CH}, ::Val{Nc}) where {Ng, CH, Nc}
     FT = eltype(workspace)
     tile = @localmem eltype(workspace) (Ng + 1, 2CH, Nc)

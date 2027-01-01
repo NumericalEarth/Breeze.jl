@@ -9,17 +9,18 @@ The longwave half of an ecCKD radiation model.
 
 Fields:
 - `gas_model`: ecCKD gas optics model
+- `wavelength_integration`: how the fluxes of the g points are summed, for the shortwave too:
+  `DeferredWavelengthIntegration`, or on a GPU `InlineWavelengthIntegration` with its merged gas model
 - `cloud`: Longwave cloud optics, or `nothing` for clear sky
 - `weights`: Longwave spectral weights
 - `mole_fractions`: Mole fractions of the well-mixed gases relative to dry air
-- `merged_gas_model`: `gas_model` with the well-mixed gases in one table, for `InlineWavelengthIntegration` on a GPU, or `nothing`
 """
-struct EcCKDLongwave{M, C, W, FT, G}
+struct EcCKDLongwave{M, I, C, W, FT}
     gas_model :: M
+    wavelength_integration :: I
     cloud :: C
     weights :: W
     mole_fractions :: NamedTuple{(:CO₂, :CH₄, :N₂O, :CFC₁₁, :CFC₁₂), NTuple{5, FT}}
-    merged_gas_model :: G
 end
 
 """
@@ -249,8 +250,9 @@ function AtmosphereModels.RadiativeTransferModel(grid::AbstractGrid,
                       CFC₁₁ = convert(FT, background_atmosphere.CFC₁₁),
                       CFC₁₂ = convert(FT, background_atmosphere.CFC₁₂))
 
-    merged_gas_model = streamed_gas_model(optics.wavelength_integration, arch, host_gas_model, mole_fractions)
-    longwave = EcCKDLongwave(gas_model, longwave_cloud, gas_model.longwave_weights, mole_fractions, merged_gas_model)
+    wavelength_integration = materialize_wavelength_integration(optics.wavelength_integration, arch,
+                                                                host_gas_model, mole_fractions)
+    longwave = EcCKDLongwave(gas_model, wavelength_integration, longwave_cloud, gas_model.longwave_weights, mole_fractions)
     shortwave = EcCKDShortwave(gas_model, shortwave_cloud, gas_model.shortwave_weights, solar_constant)
 
     upwelling_longwave_flux = ZFaceField(grid)

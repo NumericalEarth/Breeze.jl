@@ -290,8 +290,27 @@ The default `wavelength_integration` of [`EcCKDOptics`](@ref). The integral over
 fluxes is the weighted sum of the fluxes of the g points, each of which stands for the parts of the
 spectrum with similar absorption. Here the flux of every g point is stored, and the sum is taken after
 the sweep through the layers, by a separate kernel. Runs on every architecture.
+
+The fields set the GPU work groups, and change speed only, not results:
+- `g_point_workgroup`: the work group `(g points, columns, rows)` of the kernels that solve the
+  fluxes of the g points
+- `summed_columns_per_workgroup`: the columns of a work group of the sum over the g points
+- `g_points_per_tile`: the g points the sum reads through local memory at a time
 """
-struct DeferredWavelengthIntegration end
+struct DeferredWavelengthIntegration
+    g_point_workgroup :: NTuple{3, Int}
+    summed_columns_per_workgroup :: Int
+    g_points_per_tile :: Int
+end
+
+# Measured, not derived: 32 g points of 16 columns ran the g-point kernels fastest in an AMIP
+# configuration (T63, 49 + 12 overlying layers, climate_32x32, Float32, A100: 10.6 vs 14.6 ms per
+# all-sky and clear-sky pair with 16 × 16). Two (8 + 1) × 128 local tiles of the sum, 9 KiB in
+# Float32, keep an A100 at full occupancy.
+DeferredWavelengthIntegration(; g_point_workgroup = (32, 16, 1),
+                                summed_columns_per_workgroup = 128,
+                                g_points_per_tile = 8) =
+    DeferredWavelengthIntegration(g_point_workgroup, summed_columns_per_workgroup, g_points_per_tile)
 
 """
 $(TYPEDEF)
@@ -306,8 +325,25 @@ It runs on a single `GPU()`, in a model that updates its radiation between solve
 temperature can change. Anywhere else, including on a `CPU()`, the deferred sum runs. It needs a
 tabulated gas model with the gases of the ecCKD reference models, and stores a second set of absorption
 tables, merged into two gases.
+
+The fields set the GPU work groups, and change speed only:
+- `columns_per_workgroup`: the columns of a work group, which holds all of their g points
+- `faces_per_tile`: the faces whose fluxes go through local memory at a time, to be summed
+- `maximum_registers`: the registers per thread the CUDA compiler may use, or `nothing` for no limit
+- `merged_gas_model`: the absorption tables merged into two gases, built with the radiation model
 """
-struct InlineWavelengthIntegration end
+struct InlineWavelengthIntegration{R, G}
+    columns_per_workgroup :: Int
+    faces_per_tile :: Int
+    maximum_registers :: R
+    merged_gas_model :: G
+end
+
+# Measured on an A100 (750 × 75 columns of 134 layers, climate_32x32, Float32): fastest within noise.
+# The register limit matters most: with 256 × 256 columns of 94 layers a solve takes 55.6 ms with
+# 128 registers and 86.0 ms with no limit.
+InlineWavelengthIntegration(; columns_per_workgroup = 2, faces_per_tile = 8, maximum_registers = 128) =
+    InlineWavelengthIntegration(columns_per_workgroup, faces_per_tile, maximum_registers, nothing)
 
 Base.summary(::DeferredWavelengthIntegration) = "DeferredWavelengthIntegration()"
 Base.summary(::InlineWavelengthIntegration) = "InlineWavelengthIntegration()"

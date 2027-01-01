@@ -143,8 +143,8 @@ end
         end
 
         # Only a GPU runs the inline integration
-        @test isnothing(deferred.radiation.longwave_solver.merged_gas_model)
-        @test isnothing(inline.radiation.longwave_solver.merged_gas_model) == !(default_arch isa GPU)
+        @test deferred.radiation.longwave_solver.wavelength_integration isa DeferredWavelengthIntegration
+        @test (inline.radiation.longwave_solver.wavelength_integration isa InlineWavelengthIntegration) == (default_arch isa GPU)
 
         rtol = 10sqrt(eps(FT))
         @test maximum(abs, deferred.solved) > 0

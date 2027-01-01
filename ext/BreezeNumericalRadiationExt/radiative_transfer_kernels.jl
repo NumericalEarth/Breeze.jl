@@ -91,24 +91,25 @@ second time at the perturbed surface temperature, into the longwave responses.
 function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
     grid = state.grid
     arch = architecture(grid)
-    streams_g_point_sums(arch, rtm) && return solve_streamed_columns!(rtm, state, batch_size)
+    integrates_inline(arch, rtm) && return solve_columns_inline!(rtm, state, batch_size)
 
     workspace = rtm.atmospheric_state
     longwave = rtm.longwave_solver
     shortwave = rtm.shortwave_solver
     surface = rtm.surface_radiation
     gas_model = longwave.gas_model
+    integration = deferred_integration(longwave.wavelength_integration)
     liquid_radius = rtm.liquid_effective_radius.radius
     ice_radius = rtm.ice_effective_radius.radius
     Nx, rows = batch_size
     faces = number_of_grid_faces(workspace)
     row_offset = state.row_offset
 
-    launch_g_point_kernel!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
+    launch_g_point_kernel!(integration, arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
                            workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
                            surface.surface_temperature, UnperturbedSurface(), surface.surface_emissivity, liquid_radius, ice_radius)
 
-    launch_sum_g_point_fluxes!(arch, grid, (Nx, rows, faces),
+    launch_sum_g_point_fluxes!(integration, arch, grid, (Nx, rows, faces),
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
             workspace, Nx, row_offset, gas_model.longwave_weights)
 
@@ -117,41 +118,39 @@ function solve_columns!(rtm::EcCKDRadiativeTransferModel, state, batch_size)
         updates = rtm.approximate_updates
         perturbation = PerturbedSurface(surface_temperature_bounds(rtm))
 
-        launch_g_point_kernel!(arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
+        launch_g_point_kernel!(integration, arch, grid, (length(gas_model.longwave_weights), Nx, rows), _longwave_g_point_fluxes!,
                                workspace, Nx, row_offset, gas_model, longwave.cloud, longwave.mole_fractions,
                                surface.surface_temperature, perturbation, surface.surface_emissivity, liquid_radius, ice_radius)
 
-        launch_sum_g_point_fluxes!(arch, grid, (Nx, rows, faces),
+        launch_sum_g_point_fluxes!(integration, arch, grid, (Nx, rows, faces),
                 updates.upwelling_longwave_response, updates.downwelling_longwave_response,
                 workspace, Nx, row_offset, gas_model.longwave_weights)
     end
 
-    launch_g_point_kernel!(arch, grid, (length(gas_model.shortwave_weights), Nx, rows), _shortwave_g_point_fluxes!,
+    launch_g_point_kernel!(integration, arch, grid, (length(gas_model.shortwave_weights), Nx, rows), _shortwave_g_point_fluxes!,
                            workspace, Nx, row_offset, gas_model, shortwave.cloud, longwave.mole_fractions,
                            shortwave.solar_constant,
                            surface.direct_surface_albedo, surface.diffuse_surface_albedo, liquid_radius, ice_radius)
 
-    launch_sum_g_point_fluxes!(arch, grid, (Nx, rows, faces),
+    launch_sum_g_point_fluxes!(integration, arch, grid, (Nx, rows, faces),
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
             workspace, Nx, row_offset, gas_model.shortwave_weights)
 
     return nothing
 end
 
-# On GPU, launch with work groups of whole 32-g-point columns instead of 16 × 16.
-launch_g_point_kernel!(arch, grid, worksize, kernel!, args...) = launch!(arch, grid, worksize, kernel!, args...)
+# The deferred sum's work groups where the inline integration does not run
+deferred_integration(integration::DeferredWavelengthIntegration) = integration
+deferred_integration(::InlineWavelengthIntegration) = DeferredWavelengthIntegration()
 
-# Measured, not derived: blocks of all 32 g points of 16 columns of one row ran the four LW/SW g-point
-# kernels fastest in the AMIP SISL configuration (T63, 49 + 12 overlying layers, 10944 columns, Float32,
-# ecCKD climate_32x32; A100: 10.6 vs 14.6 ms per all-sky + clear-sky pair with the 16 × 16 default).
-# The size changes speed only: the results are bitwise the same for every work group. The index range is
-# `launch!`'s, `(1:Ng, 1:Nx, 1:rows)`, with no offsets and no active-cells map; work items of a partial
-# last block outside it are not run.
-const G_POINT_WORKGROUP = (32, 16, 1)
+# On GPU, launch with the integration's work groups. They change speed only: the results are bitwise the
+# same for every work group. The index range is `launch!`'s, `(1:Ng, 1:Nx, 1:rows)`, with no offsets and
+# no active-cells map; work items of a partial last block outside it are not run.
+launch_g_point_kernel!(integration, arch, grid, worksize, kernel!, args...) = launch!(arch, grid, worksize, kernel!, args...)
 
-function launch_g_point_kernel!(arch::GPU, grid, worksize::NTuple{3, Int}, kernel!, args...)
+function launch_g_point_kernel!(integration, arch::GPU, grid, worksize::NTuple{3, Int}, kernel!, args...)
     prod(worksize) == 0 && return nothing
-    loop! = kernel!(device(arch), StaticSize(G_POINT_WORKGROUP), StaticSize(worksize))
+    loop! = kernel!(device(arch), StaticSize(integration.g_point_workgroup), StaticSize(worksize))
     loop!(convert_to_device(arch, args)...)
     return nothing
 end
@@ -259,46 +258,44 @@ end
 end
 
 # On GPU, a staged kernel with coalesced reads through local memory; bitwise identical sums.
-launch_sum_g_point_fluxes!(arch, grid, worksize, args...) = launch!(arch, grid, worksize, _sum_g_point_fluxes!, args...)
-
-# Columns per block and g points per staged chunk: two (8 + 1) × 128 local tiles, 9 KiB for Float32,
-# small enough for full occupancy on an A100
-const SUM_G_POINT_COLUMNS = 128
-const SUM_G_POINT_CHUNK = 8
+launch_sum_g_point_fluxes!(integration, arch, grid, worksize, args...) =
+    launch!(arch, grid, worksize, _sum_g_point_fluxes!, args...)
 
 # The staged kernel ranges over the batch columns `c = batch_column(i, jᵇ, Nx)` and the faces
-function launch_sum_g_point_fluxes!(arch::GPU, grid, worksize::NTuple{3, Int}, upwelling, downwelling,
+function launch_sum_g_point_fluxes!(integration, arch::GPU, grid, worksize::NTuple{3, Int}, upwelling, downwelling,
                                     workspace, Nx, row_offset, weights)
     prod(worksize) == 0 && return nothing
     Ng = length(weights)
+    Nc = integration.summed_columns_per_workgroup
+    Gt = integration.g_points_per_tile
     # Whole blocks only, so that every work item reaches the barriers; the kernel skips the columns past the batch
     Nb = worksize[1] * worksize[2]
     faces = worksize[3]
-    padded = (cld(Nb, SUM_G_POINT_COLUMNS) * SUM_G_POINT_COLUMNS, faces)
-    loop! = _staged_sum_g_point_fluxes!(device(arch), StaticSize((SUM_G_POINT_COLUMNS, 1)), StaticSize(padded))
-    loop!(convert_to_device(arch, (upwelling, downwelling, workspace, Nx, row_offset, weights))..., Val(Ng))
+    padded = (cld(Nb, Nc) * Nc, faces)
+    loop! = _staged_sum_g_point_fluxes!(device(arch), StaticSize((Nc, 1)), StaticSize(padded))
+    loop!(convert_to_device(arch, (upwelling, downwelling, workspace, Nx, row_offset, weights))...,
+          Val(Ng), Val(Nc), Val(Gt))
     return nothing
 end
 
-# The tile rows are padded to SUM_G_POINT_CHUNK + 1 (odd) so that the work items' reads `tile[g, t]` fall in
-# different banks. On the CPU, KernelAbstractions splits the kernel at each barrier: the accumulators are
-# private memory and the indices are taken again after each barrier.
+# The tile rows are padded to Gt + 1 (odd) so that the work items' reads `tile[g, t]` fall in different
+# banks. On the CPU, KernelAbstractions splits the kernel at each barrier: the accumulators are private
+# memory and the indices are taken again after each barrier.
 @kernel function _staged_sum_g_point_fluxes!(upwelling, downwelling, workspace, Nx, row_offset, weights,
-                                             ::Val{Ng}) where Ng
-    tile_up = @localmem eltype(workspace) (SUM_G_POINT_CHUNK + 1, SUM_G_POINT_COLUMNS)
-    tile_dn = @localmem eltype(workspace) (SUM_G_POINT_CHUNK + 1, SUM_G_POINT_COLUMNS)
+                                             ::Val{Ng}, ::Val{Nc}, ::Val{Gt}) where {Ng, Nc, Gt}
+    tile_up = @localmem eltype(workspace) (Gt + 1, Nc)
+    tile_dn = @localmem eltype(workspace) (Gt + 1, Nc)
     ℐ = @private eltype(workspace) (2,)
     @inbounds begin
         ℐ[1] = zero(eltype(workspace))
         ℐ[2] = zero(eltype(workspace))
     end
 
-    for g₀ in 0:SUM_G_POINT_CHUNK:Ng - 1
+    for g₀ in 0:Gt:Ng - 1
         # Copy workspace[g₀ + 1:g₀ + G, c₀ + 1:c₀ + Nc, k], element m by work item m mod Nc
         t, _ = @index(Local, NTuple)
         c, kᶠ = @index(Global, NTuple)
-        Nc = SUM_G_POINT_COLUMNS
-        G = min(SUM_G_POINT_CHUNK, Ng - g₀)
+        G = min(Gt, Ng - g₀)
         Nb = batch_columns(workspace)
         k = number_of_grid_faces(workspace) + 1 - kᶠ
         c₀ = c - t
@@ -315,7 +312,7 @@ end
 
         t, _ = @index(Local, NTuple)
         FT = eltype(workspace)
-        @inbounds for g in 1:min(SUM_G_POINT_CHUNK, Ng - g₀)
+        @inbounds for g in 1:min(Gt, Ng - g₀)
             w = convert(FT, weights[g₀ + g])
             ℐ[1] += w * tile_up[g, t]
             ℐ[2] += w * tile_dn[g, t]

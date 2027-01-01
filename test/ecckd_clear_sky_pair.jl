@@ -301,7 +301,9 @@ end
         workspace.upwelling .= rand(FT, size(workspace.upwelling))
         workspace.downwelling .= rand(FT, size(workspace.downwelling))
         weights = Array(rtm.longwave_solver.gas_model.longwave_weights)
-        columns = NumericalRadiationExt.SUM_G_POINT_COLUMNS
+        integration = DeferredWavelengthIntegration()
+        columns = integration.summed_columns_per_workgroup
+        tile = integration.g_points_per_tile
         device = Oceananigans.Architectures.device(CPU())
 
         for Ng in (1, 8, 13, length(weights))
@@ -310,7 +312,7 @@ end
             NumericalRadiationExt._sum_g_point_fluxes!(device, (16, 16), (Nx, Ny, faces))(plain..., workspace, Nx, 0, weights[1:Ng])
             padded = (cld(Nb, columns) * columns, faces)
             loop! = NumericalRadiationExt._staged_sum_g_point_fluxes!(device, (columns, 1), padded)
-            loop!(staged..., workspace, Nx, 0, weights[1:Ng], Val(Ng))
+            loop!(staged..., workspace, Nx, 0, weights[1:Ng], Val(Ng), Val(columns), Val(tile))
             @test staged[1] == plain[1]
             @test staged[2] == plain[2]
         end

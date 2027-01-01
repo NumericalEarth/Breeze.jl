@@ -54,9 +54,9 @@ end
     liquid_water_path = stored_water_path(c, k, workspace.liquid_water_path)
     ice_water_path = stored_water_path(c, k, workspace.ice_water_path)
 
-    τ = τ +
-        cloud_absorption_optical_depth(optics.liquid_cloud, g, optics.liquid_bracket, liquid_water_path) +
-        cloud_absorption_optical_depth(optics.ice_cloud, g, optics.ice_bracket, ice_water_path)
+    # Added one at a time, in the order of `LayerOptics`, so that the sums are bitwise the same
+    τ += cloud_absorption_optical_depth(optics.liquid_cloud, g, optics.liquid_bracket, liquid_water_path)
+    τ += cloud_absorption_optical_depth(optics.ice_cloud, g, optics.ice_bracket, ice_water_path)
 
     return τ, Bₖ, Bₖ₊₁
 end
@@ -219,11 +219,11 @@ end
 #####
 
 const CloudyEcCKDModel = RadiativeTransferModel{<:Any, <:Any, <:Any, <:BackgroundAtmosphere, <:ColumnWorkspace,
-                                                <:EcCKDLongwave{<:Any, <:NamedTuple}, <:EcCKDShortwave{<:Any, <:NamedTuple},
+                                                <:EcCKDLongwave{<:Any, <:Any, <:NamedTuple}, <:EcCKDShortwave{<:Any, <:NamedTuple},
                                                 <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, Nothing}
 
 const ClearEcCKDModel = RadiativeTransferModel{<:Any, <:Any, <:Any, <:BackgroundAtmosphere, <:ColumnWorkspace,
-                                               <:EcCKDLongwave{<:Any, Nothing}, <:EcCKDShortwave{<:Any, Nothing},
+                                               <:EcCKDLongwave{<:Any, <:Any, Nothing}, <:EcCKDShortwave{<:Any, Nothing},
                                                <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, Nothing}
 
 const FusableClearSkyPair = ClearSkyPair{<:CloudyEcCKDModel, <:ClearEcCKDModel}
@@ -304,6 +304,7 @@ function solve_clear_sky_pair!(rtm, clear, model)
     shortwave = rtm.shortwave_solver
     surface = rtm.surface_radiation
     gas_model = longwave.gas_model
+    integration = deferred_integration(longwave.wavelength_integration)
     radii = (rtm.liquid_effective_radius.radius, rtm.ice_effective_radius.radius,
              clear.liquid_effective_radius.radius, clear.ice_effective_radius.radius)
     faces = number_of_grid_faces(workspace)
@@ -316,25 +317,25 @@ function solve_clear_sky_pair!(rtm, clear, model)
         compute_extension_pressure!(state, batch_size)
         compute_layer_state!(workspace, state, gas_model, batch_size)
 
-        launch_g_point_kernel!(arch, grid, (Ng_lw, Nx, rows), _clear_sky_pair_longwave_g_point_fluxes!,
+        launch_g_point_kernel!(integration, arch, grid, (Ng_lw, Nx, rows), _clear_sky_pair_longwave_g_point_fluxes!,
                                workspace, clear_workspace, Nx, row_offset, gas_model,
                                longwave.cloud, clear.longwave_solver.cloud, longwave.mole_fractions,
                                surface.surface_temperature, surface.surface_emissivity, radii...)
 
         for sky in (rtm, clear)
-            launch_sum_g_point_fluxes!(arch, grid, (Nx, rows, faces),
+            launch_sum_g_point_fluxes!(integration, arch, grid, (Nx, rows, faces),
                     sky.upwelling_longwave_flux, sky.downwelling_longwave_flux,
                     sky.atmospheric_state, Nx, row_offset, gas_model.longwave_weights)
         end
 
-        launch_g_point_kernel!(arch, grid, (Ng_sw, Nx, rows), _clear_sky_pair_shortwave_g_point_fluxes!,
+        launch_g_point_kernel!(integration, arch, grid, (Ng_sw, Nx, rows), _clear_sky_pair_shortwave_g_point_fluxes!,
                                workspace, clear_workspace, Nx, row_offset, gas_model,
                                shortwave.cloud, clear.shortwave_solver.cloud, longwave.mole_fractions,
                                shortwave.solar_constant,
                                surface.direct_surface_albedo, surface.diffuse_surface_albedo, radii...)
 
         for sky in (rtm, clear)
-            launch_sum_g_point_fluxes!(arch, grid, (Nx, rows, faces),
+            launch_sum_g_point_fluxes!(integration, arch, grid, (Nx, rows, faces),
                     sky.upwelling_shortwave_flux, sky.downwelling_shortwave_flux,
                     sky.atmospheric_state, Nx, row_offset, gas_model.shortwave_weights)
         end
