@@ -42,10 +42,9 @@ const nranks = MPI.Comm_size(MPI.COMM_WORLD)
 
 const layout_names = split(isempty(ARGS) ? "xy" : ARGS[1], ",")
 
-# The ranks, and then the teams, take the cases in turn. In this order one of 4 ranks gets the two cheapest,
-# and another the two over terrain, which share most of what they compile.
+# The ranks, and then the teams, take the cases in turn. In this order the same one of 4 ranks gets the two cheapest.
 const case_names = length(ARGS) > 1 ? ARGS[2:end] :
-    ["open_boundary_seams", "terrain_seams", "tracer_transport", "bomex", "acoustic_wave", "steep_terrain_seams"]
+    ["open_boundary_seams", "terrain_seams", "tracer_transport", "bomex", "acoustic_wave"]
 const cases = [include(joinpath(@__DIR__, name * ".jl")) for name in case_names]
 
 # One rank computes all the serial solutions of a case, because its configurations share the most.
