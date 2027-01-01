@@ -1,6 +1,7 @@
 using Oceananigans.Advection: div_𝐯u, div_𝐯v, div_𝐯w,
                               U_dot_∇u_metric, U_dot_∇v_metric, U_dot_∇w_metric
 using Oceananigans.Coriolis: x_f_cross_U, y_f_cross_U, z_f_cross_U
+using Oceananigans.OrthogonalSphericalShellGrids: ConformalCubedSpherePanelGridOfSomeKind
 using Oceananigans.Utils: sum_of_velocities
 
 # Fallback kernel functions
@@ -57,6 +58,18 @@ Used for the buoyancy flux term in the energy equation.
     return @inbounds ρ_b * w[i, j, k]
 end
 
+# Whether a momentum advection scheme makes the velocity, not the momentum, the variable the time stepper advances
+steps_velocity(advection) = false
+
+# The Coriolis term the momentum tendencies add: none where the advection scheme contains it
+momentum_coriolis(advection, coriolis) = coriolis
+
+# Fields a momentum advection scheme computes, with halos, before the tendencies of each evaluation
+update_momentum_auxiliaries!(advection, model) = nothing
+
+# Time steppers that can advance the velocity extend this
+validate_velocity_stepping(dynamics, timestepper) = nothing
+
 # Default: flux-form `∇·(ρ𝐯⊗u)` plus the explicit curvilinear metric correction.
 @inline x_momentum_flux_divergence(i, j, k, grid, advection, momentum, velocities, dynamics) =
     div_𝐯u(i, j, k, grid, advection, momentum, velocities.u) +
@@ -75,6 +88,14 @@ end
 ##### 1 on anelastic) converts them onto the dry-air momentum ρu = ρᵈ u. Advection and Coriolis
 ##### already carry ρᵈ u, and the stress is modeled with ρᵈ (see docs/src/compressible_dynamics.md).
 #####
+
+# On cube panels `z_f_cross_U` is the transpose of the w -> (u, v) Coriolis map, which acts on `ρw`: give it the
+# velocities and weight by the continuity density at the w face, so that the pair does no work.
+@inline z_coriolis_termᶜᶜᶠ(i, j, k, grid, coriolis, momentum, velocities, dynamics) =
+    z_f_cross_U(i, j, k, grid, coriolis, momentum)
+
+@inline z_coriolis_termᶜᶜᶠ(i, j, k, grid::ConformalCubedSpherePanelGridOfSomeKind, coriolis, momentum, velocities, dynamics) =
+    ℑzᵃᵃᶠ(i, j, k, grid, continuity_density(dynamics)) * z_f_cross_U(i, j, k, grid, coriolis, velocities)
 
 @inline function x_momentum_tendency(i, j, k, grid,
                                      reference_density,
@@ -145,7 +166,7 @@ end
              - qᵈ * explicit_z_pressure_gradient(i, j, k, grid, dynamics)
              + qᵈ * explicit_buoyancy_forceᶜᶜᶠ(i, j, k, grid, dynamics, temperature,
                                                 specific_prognostic_moisture, microphysics, microphysical_fields, constants)
-             - z_f_cross_U(i, j, k, grid, coriolis, momentum)
+             - z_coriolis_termᶜᶜᶠ(i, j, k, grid, coriolis, momentum, velocities, dynamics)
              - ∂ⱼ_𝒯₃ⱼ(i, j, k, grid, density, closure, closure_fields, clock, model_fields, nothing)
              + ρw_forcing(i, j, k, grid, clock, model_fields))
 end

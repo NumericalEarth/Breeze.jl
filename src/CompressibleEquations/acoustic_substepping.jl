@@ -3435,6 +3435,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     arch = architecture(grid)
     FT = eltype(grid)
     constants = model.thermodynamic_constants
+    Uᴸ = velocity_start_state(model, Uᴸ) # `Uᴸ` itself unless the velocity is stepped
 
     # Substep count Nτ and size Δτ for this stage, which covers β·Δt (β = dᵢ of the outer tableau;
     # 1/3, 1/2, 1 under WS-RK3). The distribution decides how to split: ProportionalSubsteps fits
@@ -3487,6 +3488,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
         @apply_regionally remove_predicted_stress!(model, substepper, Nτ * Δτ)
         fill_substep_halos!((substepper.momentum_perturbation.u, substepper.momentum_perturbation.v), model)
     end
+
+    rescale_momentum_increments!(substepper, model) # no-op unless the velocity is stepped
 
     # Stage-end: recover the full prognostic state in-place. `model.dynamics.dry_density`,
     # `ρᵡ`, and `model.momentum.*` are still the stage-entry Uᴸ values here

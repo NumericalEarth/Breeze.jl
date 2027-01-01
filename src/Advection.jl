@@ -1,7 +1,22 @@
 module Advection
 
 export div_ρUc,
-       bottom_advective_tracer_flux
+       bottom_advective_tracer_flux,
+       VelocityVectorInvariant,
+       VelocityWENOVectorInvariant,
+       MomentumCoupledVelocityVectorInvariant,
+       MomentumCoupledVelocityWENOVectorInvariant,
+       CompressibleVectorInvariant,
+       CompressibleWENOVectorInvariant,
+       SplitVerticalAdvection,
+       UnsplitVerticalAdvection,
+       CornerVorticityPairing,
+       UpwindVorticityPairing,
+       UnpairedVorticityUpwinding,
+       MomentumStencil,
+       ScaledSelfStencil,
+       GradientFormUpwinding,
+       AveragedVorticityPairing
 
 using Oceananigans.Advection:
     Advection as OceananigansAdvection,
@@ -187,7 +202,7 @@ end
 # latent heat moves with exactly the mass the tracer tendency moves. The limiter is refreshed by
 # `update_advection!` before the tendencies that consume it (see `update_state!`).
 @inline function bounded_face_reconstructions(i, j, k, grid, advection::BoundsPreservingWENO, c)
-    θ = advection.bounds.limiter
+    θ = advection.bounds.reconstruction_limiter
 
     c₊ᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k+1, grid, advection, LeftBias,  c)
     c₊ᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k+1, grid, advection, RightBias, c)
@@ -286,5 +301,9 @@ function AtmosphereModels.bottom_precipitation_flux(model, microphysics)
                                                                  transport_velocities(model).w)
     return Field(operation)
 end
+
+include("velocity_form_vector_invariant.jl")
+include("momentum_coupled_velocity_form.jl")
+include("compressible_vector_invariant.jl")
 
 end # module
