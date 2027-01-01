@@ -58,7 +58,7 @@ jobs:
       - name: "Install Julia"
         uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
         with:
-          version: "1.13.2"
+          version: "v1.13.5"
       - name: Every test file is in exactly one group
         run: |
           julia --startup-file=no test/test_groups.jl
