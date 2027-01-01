@@ -27,6 +27,9 @@ end
 
 AllProcesses(; liquid_placement=MixingEvaporationBalance()) = AllProcesses(liquid_placement)
 
+# Droplets activate in the saturated part of the cell, and `ProportionalActivationSink` compares with the grid-mean excess
+default_activation_vapor_sink(::SubgridCondensation{<:Any, <:AllProcesses}) = UniformActivationSink()
+
 validate_subgrid_processes(processes::CloudCondensationOnly) = processes
 validate_subgrid_processes(processes::AllProcesses) = processes
 validate_subgrid_processes(processes) =

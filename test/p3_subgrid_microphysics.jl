@@ -152,6 +152,30 @@ end
     end
 end
 
+@testset "P3 subgrid microphysics: droplets activated in the saturated tail grow" begin
+    constants = ThermodynamicConstants(Float64)
+    aerosol = AerosolActivation(AerosolMode())
+    condensation = SubgridCondensation(PrescribedStatistics(0.0); processes = AllProcesses())
+    p3 = P3Microphysics(Float64; aerosol, condensation)
+    sink(; kw...) = P3Microphysics(Float64; aerosol, kw...).conditioning.activation_vapor_sink
+    @test sink(; condensation) isa PPP.UniformActivationSink
+    @test sink(; condensation, activation_vapor_sink = PPP.ProportionalActivationSink()) isa PPP.ProportionalActivationSink
+    @test sink(; condensation = SubgridCondensation(PrescribedStatistics(0.0))) isa PPP.ProportionalActivationSink
+    @test sink() isa PPP.ProportionalActivationSink
+
+    # No cloud yet, and a distribution that is saturated in part: the seeds grow where the grid mean is subsaturated,
+    # and the condensation is continuous where the grid mean crosses saturation
+    qᵛ⁺ = cell_saturation(9.5e-3, constants)
+    condensed(excess, Δt) = Δt * cell_rates(p3, qᵛ⁺ + excess, 0.0, constants; statistics = gaussian(1e-3), nᶜˡ = 0.0,
+                                            stage = LiquidRelaxationStage(Δt, 0.0, 0.0, true)).condensation
+    for Δt in (2.0, 30.0)
+        @test condensed(-1e-4, Δt) > 1e-6
+        crossing = [condensed(excess, Δt) for excess in -5e-6:1e-7:5e-6]
+        @test maximum(abs, diff(crossing)) < maximum(crossing) / 20
+        @test condensed(-1e-4, Δt) < condensed(0.0, Δt) < condensed(1e-4, Δt)
+    end
+end
+
 @testset "P3 subgrid microphysics: water is conserved and θ is untouched" begin
     constants = ThermodynamicConstants(Float64)
     qᵛ⁺ = cell_saturation(9.5e-3, constants)
