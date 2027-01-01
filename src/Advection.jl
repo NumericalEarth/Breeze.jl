@@ -28,6 +28,13 @@ using Oceananigans.Advection:
     reconstruction_extrema_z,
     update_bounds_preserving_limiter!,
     _ε₂,
+    beta_loop,
+    C★,
+    global_smoothness_indicator,
+    weight_normalization,
+    weno_reconstruction,
+    zweno_ratio_term,
+    zweno_regularization,
     explicit_velocity_scaleᶜᶜᶠ,
     vertical_scheme,
     WENO
@@ -40,7 +47,7 @@ using Oceananigans.Fields: Field, ZeroField
 using Oceananigans.Grids: AbstractUnderlyingGrid, Center, Face, Flat, Periodic, XFlatGrid, YFlatGrid,
                            horizontally_extended_interior_kernel_parameters, topology
 using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ
-using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!, sum_of_velocities
+using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!, newton_div, sum_of_velocities
 using KernelAbstractions: @index, @kernel
 using Oceananigans.TimeSteppers: time_discretization
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
