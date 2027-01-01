@@ -549,6 +549,98 @@ end
 end
 
 #####
+##### Vapor exchange of cloud liquid and cloud ice in the non-equilibrium schemes
+#####
+#
+# The gridless tendencies (parcel models) apply the explicit relaxation rates
+# `Microphysics.condensation_rate` and `Microphysics.deposition_rate`. On the grid the
+# relaxation is advanced by backward Euler over the coming stage, liquid and ice together
+# (see "Implicit relaxation to saturation over a stage" in `Microphysics`), so that it is
+# stable and does not pass saturation at any time step:
+#
+#   * the excess is that of the state the stage starts from: the vapor and the cloud ice that
+#     the stage starts with above the current state are returned to the excess of the current
+#     state with their latent heat, `ξˡˡ (Δqᵛ + Δqᶜⁱ) - ξˡⁱ Δqᶜⁱ` over liquid (vapor that is not
+#     in the ice is taken to have condensed or evaporated). That is exact where condensation,
+#     deposition and freezing alone separate the two states;
+#   * the external forcing of each excess acts over the stage too: hydrostatic adiabatic
+#     cooling and expansion at the local vertical velocity, ∂ₜT = -g w / cᵖᵐ and ∂ₜp = -ρ g w,
+#     as for the P3 scheme. Resolved transport of the excess, mixing and radiation are left out;
+#   * evaporation and sublimation take no more than the stage leaves of the cloud
+#     (`stage_specific_remainder`), so they are not weighted by the Patankar fraction of their
+#     donor as well (`sequential_sink_fractions`);
+#   * before the first time step, when the stage interval is not known, the rates are the
+#     explicit ones.
+
+# The forcing -∂ₜqᵛ⁺ of the vapor excess over `surface`, with the saturation specific humidity `qᵛ⁺`, in
+# hydrostatic adiabatic ascent at the vertical velocity `w`
+@inline function adiabatic_vapor_excess_forcing(qᵛ⁺, surface, T, ρ, w, 𝒰, constants)
+    g = constants.gravitational_acceleration
+    cᵖᵐ = mixture_heat_capacity(𝒰.moisture_mass_fractions, constants)
+    p = air_pressure(𝒰, constants, T)
+    return external_vapor_excess_forcing(qᵛ⁺, surface, T, p, -g * w / cᵖᵐ, -ρ * g * w, constants)
+end
+
+@inline liquid_vapor_exchange_rate(::TimescaleSinkBudget, ρ, qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, w, constants) =
+    condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, constants)
+
+@inline function liquid_vapor_exchange_rate(budget::CellStageBudget, ρ, qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, w, constants)
+    explicit = condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, constants)
+
+    stage = budget.stage
+    Δt = AM.stage_duration(stage)
+    ξˡ = thermodynamic_adjustment_factor(qᵛ⁺, T, 𝒰, constants)
+    Aˡ = adiabatic_vapor_excess_forcing(qᵛ⁺, PlanarLiquidSurface(), T, ρ, w, 𝒰, constants)
+    Δqᵛ = stage_start_offset(budget, Val(:ρqᵛ), ρ)
+    δqᵛ⁺ = qᵛ - qᵛ⁺ + ξˡ * Δqᵛ + stage_forcing_interval(budget) * Aˡ
+    c̃ = stage_specific_remainder(budget, Val(:ρqᶜˡ), ρ)
+    implicit = implicit_condensation_rate(δqᵛ⁺, c̃, ξˡ, 1 / τᶜˡ, Δt)
+
+    return ifelse(AM.stage_interval_is_known(stage), implicit, explicit)
+end
+
+# `Sᶜᵒⁿᵈ` and `Sᵈᵉᵖ` are the explicit rates, which the gridless budget keeps.
+@inline cloud_vapor_exchange_rates(::TimescaleSinkBudget, Sᶜᵒⁿᵈ, Sᵈᵉᵖ, args...) = Sᶜᵒⁿᵈ, Sᵈᵉᵖ
+
+@inline function cloud_vapor_exchange_rates(budget::CellStageBudget, Sᶜᵒⁿᵈ, Sᵈᵉᵖ, bμp, ρ, ℳ,
+                                            qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, T, Tᶠ, Tʰᵒᵐ, 𝒰, constants)
+    categories = bμp.categories
+    stage = budget.stage
+    Δt = AM.stage_duration(stage)
+    Δtᶠ = stage_forcing_interval(budget)
+
+    ξ = two_phase_adjustment_factors(qᵛ⁺ˡ, qᵛ⁺ⁱ, T, 𝒰, constants)
+    Aˡ = adiabatic_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T, ρ, ℳ.w, 𝒰, constants)
+    Aⁱ = adiabatic_vapor_excess_forcing(qᵛ⁺ⁱ, PlanarIceSurface(), T, ρ, ℳ.w, 𝒰, constants)
+
+    # The excess that the stage starts from, and the forcing over the rest of it
+    Δqᵛ = stage_start_offset(budget, Val(:ρqᵛ), ρ)
+    Δqᶜⁱ = stage_start_offset(budget, Val(:ρqᶜⁱ), ρ)
+    δqᵛ⁺ˡ = qᵛ - qᵛ⁺ˡ + ξ.ξˡˡ * (Δqᵛ + Δqᶜⁱ) - ξ.ξˡⁱ * Δqᶜⁱ + Δtᶠ * Aˡ
+    δqᵛ⁺ⁱ = qᵛ - qᵛ⁺ⁱ + ξ.ξⁱˡ * (Δqᵛ + Δqᶜⁱ) - ξ.ξⁱⁱ * Δqᶜⁱ + Δtᶠ * Aⁱ
+
+    c̃ˡ = stage_specific_remainder(budget, Val(:ρqᶜˡ), ρ)
+    c̃ⁱ = stage_specific_remainder(budget, Val(:ρqᶜⁱ), ρ)
+
+    # The ice time scale depends on whether the ice grows or sublimates. The ice rate has the
+    # sign of the excess over ice that the stage would end with if the liquid relaxed alone,
+    # and vanishes with it, so that the rate is continuous where the time scale changes.
+    ωˡ = 1 / liquid_relaxation_timescale(bμp.cloud_formation, categories)
+    Sˡ₀ = implicit_condensation_rate(δqᵛ⁺ˡ, c̃ˡ, ξ.ξˡˡ, ωˡ, Δt)
+    Sˡ₀ = ifelse(T ≥ Tʰᵒᵐ, Sˡ₀, min(Sˡ₀, zero(Sˡ₀)))
+    δqᵛ⁺ⁱ₀ = δqᵛ⁺ⁱ - Δt * ξ.ξⁱˡ * Sˡ₀
+    ωⁱ = 1 / ice_relaxation_timescale(bμp.cloud_formation, categories, ℳ.qᶜⁱ, T, qᵛ⁺ⁱ + δqᵛ⁺ⁱ₀, qᵛ⁺ⁱ)
+
+    # No condensation below T_hom and no growth of cloud ice above freezing, as for the explicit rates
+    Sˡ, Sⁱ = implicit_condensation_deposition_rates(δqᵛ⁺ˡ, δqᵛ⁺ⁱ, c̃ˡ, c̃ⁱ, ξ, ωˡ, ωⁱ, Δt, T ≥ Tʰᵒᵐ, T ≤ Tᶠ)
+    Sˡ = ifelse(isnan(Sˡ), zero(Sˡ), Sˡ)
+    Sⁱ = ifelse(isnan(Sⁱ), zero(Sⁱ), Sⁱ)
+
+    known = AM.stage_interval_is_known(stage)
+    return ifelse(known, Sˡ, Sᶜᵒⁿᵈ), ifelse(known, Sⁱ, Sᵈᵉᵖ)
+end
+
+#####
 ##### Prognostic field names
 #####
 
@@ -858,12 +950,12 @@ end
 #
 # The condensation rate follows Morrison and Grabowski (2008, JAS), Appendix Eq. (A3):
 #
-#   dqˡ/dt = (qᵛ - qᵛ⁺) / (Γˡ τˡ)
+#   dqˡ/dt = (qᵛ - qᵛ⁺) / (ξˡ τˡ)
 #
 # where qᵛ⁺ is the saturation specific humidity, τˡ is the relaxation timescale,
-# and Γˡ is a thermodynamic adjustment factor that accounts for latent heating:
+# and ξˡ is a thermodynamic adjustment factor that accounts for latent heating:
 #
-#   Γˡ = 1 + dqᵛ⁺/dqᶜˡ = 1 + (dT/dqᶜˡ) ⋅ ∂qᵛ⁺/∂T + ∂qᵛ⁺/∂qᶜˡ
+#   ξˡ = 1 + dqᵛ⁺/dqᶜˡ = 1 + (dT/dqᶜˡ) ⋅ ∂qᵛ⁺/∂T + ∂qᵛ⁺/∂qᶜˡ
 #
 # This factor arises because condensation releases latent heat, which increases
 # temperature and hence increases the saturation specific humidity, creating a
@@ -1023,7 +1115,8 @@ end
 
     # Condensation: vapor ↔ cloud liquid
     qᵛ⁺ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
-    Sᶜᵒⁿᵈ = condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, constants)
+    # (relaxed implicitly over the coming stage on the grid, see `liquid_vapor_exchange_rate`)
+    Sᶜᵒⁿᵈ = liquid_vapor_exchange_rate(budget, ρ, qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, ℳ.w, constants)
     Sᶜᵒⁿᵈ = ifelse(isnan(Sᶜᵒⁿᵈ), zero(Sᶜᵒⁿᵈ), Sᶜᵒⁿᵈ)
 
     # Evaporation: rain → vapor (Sᵉᵛᵃᵖ < 0 when rain evaporates)
@@ -1060,10 +1153,11 @@ end
     Sᵉᵛᵃᵖ⁺, Sᵉᵛᵃᵖ⁻ = max(Sᵉᵛᵃᵖ, 0), min(Sᵉᵛᵃᵖ, 0)
 
     fᵛ  = sink_fraction(budget, Val(:ρqᵛ),  ρ, qᵛ,  Sᶜᵒⁿᵈ⁺ + Sᵉᵛᵃᵖ⁺)
-    fᶜˡ = sink_fraction(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, -Sᶜᵒⁿᵈ⁻ + Sᵃᶜⁿᵛ + Sᵃᶜᶜ)
+    # Evaporation is already limited to the cloud that the stage leaves: it is drawn first (κᶜˡ)
+    κᶜˡ, fᶜˡ = sequential_sink_fractions(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, -Sᶜᵒⁿᵈ⁻, Sᵃᶜⁿᵛ, Sᵃᶜᶜ)
     fʳ  = sink_fraction(budget, Val(:ρqʳ),  ρ, qʳ,  -Sᵉᵛᵃᵖ⁻)
 
-    Sᶜᵒⁿᵈ = fᵛ * Sᶜᵒⁿᵈ⁺ + fᶜˡ * Sᶜᵒⁿᵈ⁻
+    Sᶜᵒⁿᵈ = fᵛ * Sᶜᵒⁿᵈ⁺ + κᶜˡ * Sᶜᵒⁿᵈ⁻
     Sᵉᵛᵃᵖ = fᵛ * Sᵉᵛᵃᵖ⁺ + fʳ  * Sᵉᵛᵃᵖ⁻
     Sᵃᶜⁿᵛ, Sᵃᶜᶜ = fᶜˡ * Sᵃᶜⁿᵛ, fᶜˡ * Sᵃᶜᶜ
 
@@ -1208,10 +1302,10 @@ end
 #
 # The deposition rate follows Morrison and Grabowski (2008, JAS), Appendix Eq. (A3), but for ice:
 #
-#   dqⁱ/dt = (qᵛ - qᵛ⁺ⁱ) / (Γⁱ τⁱ)
+#   dqⁱ/dt = (qᵛ - qᵛ⁺ⁱ) / (ξⁱ τⁱ)
 #
 # where qᵛ⁺ⁱ is the saturation specific humidity over ice, τⁱ is the ice relaxation
-# timescale, and Γⁱ is the thermodynamic adjustment factor using ice latent heat.
+# timescale, and ξⁱ is the thermodynamic adjustment factor using ice latent heat.
 #
 # `ice_thermodynamic_adjustment_factor` and `deposition_rate` are defined in `Breeze.Microphysics`
 # so they can be shared by multiple bulk microphysics schemes.
@@ -1261,6 +1355,9 @@ end
     Sᵈᵉᵖ = ifelse(isnan(Sᵈᵉᵖ), zero(Sᵈᵉᵖ), Sᵈᵉᵖ)
     Sᵈᵉᵖ = ifelse((T > Tᶠ) & (Sᵈᵉᵖ > 0), zero(Sᵈᵉᵖ), Sᵈᵉᵖ)
 
+    # On the grid both are relaxed together, implicitly over the coming stage
+    Sᶜᵒⁿᵈ, Sᵈᵉᵖ = cloud_vapor_exchange_rates(budget, Sᶜᵒⁿᵈ, Sᵈᵉᵖ, bμp, ρ, ℳ, qᵛ, qᵛ⁺, qᵛ⁺ⁱ, T, Tᶠ, Tʰᵒᵐ, 𝒰, constants)
+
     (; Sᵉᵛᵃᵖ, Sˢᵘᵇˡ, Sᵐᵉˡᵗ, Sᵃᶜⁿᵛ, Sᵃᶜᶜ, Sᵃᶜⁿᵛⁱˢⁿ, Sᵃᶜᶜˡˢⁿ, Sᵃᶜᶜⁱˢⁿ, Sᵃᶜᶜⁱʳ, Sᵃᶜᶜʳⁱ, Sʳˢⁿ, Sˢⁿʳ) =
         mixed_phase_precipitation_rates(bμp, ρ, ρᵗʰ, ℳ, q, T, Tᶠ, constants)
 
@@ -1288,8 +1385,10 @@ end
     Sʳˢⁿᶜ = ifelse(is_warm, zero(Sʳˢⁿ), Sʳˢⁿ)                       # cold: rain → snow
 
     fᵛ  = sink_fraction(budget, Val(:ρqᵛ),  ρ, qᵛ,  Sᶜᵒⁿᵈ⁺ + Sᵈᵉᵖ⁺ + Sᵉᵛᵃᵖ⁺ + Sˢᵘᵇˡ⁺)
-    fᶜˡ = sink_fraction(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, -Sᶜᵒⁿᵈ⁻ + Sᵃᶜⁿᵛ + Sᵃᶜᶜ + Sᵃᶜᶜˡˢⁿ + Sᶠʳᶻ)
-    fᶜⁱ = sink_fraction(budget, Val(:ρqᶜⁱ), ρ, qᶜⁱ, -Sᵈᵉᵖ⁻ + Sᵃᶜⁿᵛⁱˢⁿ + Sᵃᶜᶜⁱˢⁿ + Sᵃᶜᶜⁱʳ + Sᵐᵉˡᵗᶜⁱ)
+    # Evaporation and sublimation are already limited to the cloud that the stage leaves: they
+    # are drawn first (κᶜˡ, κᶜⁱ), and the other sinks of the cloud are budgeted against the rest.
+    κᶜˡ, fᶜˡ = sequential_sink_fractions(budget, Val(:ρqᶜˡ), ρ, qᶜˡ, -Sᶜᵒⁿᵈ⁻, Sᵃᶜⁿᵛ, Sᵃᶜᶜ, Sᵃᶜᶜˡˢⁿ, Sᶠʳᶻ)
+    κᶜⁱ, fᶜⁱ = sequential_sink_fractions(budget, Val(:ρqᶜⁱ), ρ, qᶜⁱ, -Sᵈᵉᵖ⁻, Sᵃᶜⁿᵛⁱˢⁿ, Sᵃᶜᶜⁱˢⁿ, Sᵃᶜᶜⁱʳ, Sᵐᵉˡᵗᶜⁱ)
     fʳ  = sink_fraction(budget, Val(:ρqʳ),  ρ, qʳ,  -Sᵉᵛᵃᵖ⁻ + Sᵃᶜᶜʳⁱ + Sʳˢⁿᶜ)
 
     # Collected liquid supplies heat for the melt rate α Sᵃᶜᶜˡˢⁿ. Limit collection before
@@ -1298,8 +1397,8 @@ end
     Sˢⁿʷ = ifelse(is_warm, α * Sᵃᶜᶜˡˢⁿ + Sˢⁿʳ + α * Sʳˢⁿ, zero(T))
     fˢⁿ = sink_fraction(budget, Val(:ρqˢⁿ), ρ, qˢⁿ, -Sˢᵘᵇˡ⁻ + Sᵐᵉˡᵗ + Sˢⁿʷ)
 
-    Sᶜᵒⁿᵈ = fᵛ * Sᶜᵒⁿᵈ⁺ + fᶜˡ * Sᶜᵒⁿᵈ⁻
-    Sᵈᵉᵖ  = fᵛ * Sᵈᵉᵖ⁺  + fᶜⁱ * Sᵈᵉᵖ⁻
+    Sᶜᵒⁿᵈ = fᵛ * Sᶜᵒⁿᵈ⁺ + κᶜˡ * Sᶜᵒⁿᵈ⁻
+    Sᵈᵉᵖ  = fᵛ * Sᵈᵉᵖ⁺  + κᶜⁱ * Sᵈᵉᵖ⁻
     Sᵉᵛᵃᵖ = fᵛ * Sᵉᵛᵃᵖ⁺ + fʳ  * Sᵉᵛᵃᵖ⁻
     Sˢᵘᵇˡ = fᵛ * Sˢᵘᵇˡ⁺ + fˢⁿ * Sˢᵘᵇˡ⁻
     Sᵃᶜⁿᵛ, Sᵃᶜᶜ, Sᶠʳᶻ = fᶜˡ * Sᵃᶜⁿᵛ, fᶜˡ * Sᵃᶜᶜ, fᶜˡ * Sᶠʳᶻ

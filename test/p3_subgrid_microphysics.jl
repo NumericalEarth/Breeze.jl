@@ -122,6 +122,36 @@ end
     @test cell_rates(all_processes, qᵛ, 0.0, constants; T, statistics = gaussian(qᵛ⁺ⁱ / 10)).nucleation_number > 0
 end
 
+@testset "P3 integration: aerosol conditioning with subgrid placement" begin
+    constants = ThermodynamicConstants(Float64)
+    aerosol = AerosolActivation(AerosolMode())
+    qᵛ⁺ = cell_saturation(9.5e-3, constants)
+    for sink in (PPP.UniformActivationSink(), PPP.ProportionalActivationSink())
+        grid_mean = P3Microphysics(; aerosol, activation_vapor_sink = sink,
+                                    condensation = SubgridCondensation(PrescribedStatistics(0.0)))
+        subgrid = P3Microphysics(; aerosol, activation_vapor_sink = sink,
+                                  condensation = SubgridCondensation(PrescribedStatistics(0.0); processes = AllProcesses()))
+        for Δt in (1.0, 30.0, 300.0), qᶜˡ in (0.0, 1e-4), excess in (-5e-4, 2e-4)
+            qᵛ = qᵛ⁺ + excess
+            stage = LiquidRelaxationStage(Δt, qᶜˡ, 0.0, true)
+            reference = cell_rates(grid_mean, qᵛ, qᶜˡ, constants; stage, statistics = gaussian(0.0), nᶜˡ = 0.0)
+            resolved = cell_rates(subgrid, qᵛ, qᶜˡ, constants; stage, statistics = gaussian(0.0), nᶜˡ = 0.0)
+            @test resolved === reference
+            rates = cell_rates(subgrid, qᵛ, qᶜˡ, constants; stage, statistics = gaussian(1e-3), nᶜˡ = 0.0)
+            ℳ = P3MicrophysicalState(qᶜˡ, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            properties = PPP.p3_process_properties(subgrid, 1.0, ℳ)
+            result = PPP.p3_tendencies(subgrid, 1.0, ℳ, properties, rates)
+            tendencies = (result.tendency_ρqᵛ, result.tendency_ρqᶜˡ, result.tendency_ρqʳ,
+                          result.tendency_ρqⁱ, result.tendency_ρqʷⁱ)
+            @test all(isfinite, tendencies)
+            @test abs(sum(tendencies)) ≤ 10eps() * (sum(abs, tendencies) + eps())
+            @test qᵛ + Δt * result.tendency_ρqᵛ ≥ -10eps()
+            @test qᶜˡ + Δt * rates.condensation ≥ -10eps()
+            @test rates.ccn_activation_number ≥ 0
+        end
+    end
+end
+
 @testset "P3 subgrid microphysics: water is conserved and θ is untouched" begin
     constants = ThermodynamicConstants(Float64)
     qᵛ⁺ = cell_saturation(9.5e-3, constants)

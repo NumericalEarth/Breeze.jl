@@ -91,6 +91,7 @@ function p3_with_process_rates(p3, process_rates)
         p3.warm_rain_scheme,
         p3.condensation,
         p3.cloud_relaxation,
+        p3.conditioning,
         p3.arithmetic)
 end
 
@@ -512,7 +513,7 @@ end
         # Create rates with typical warm-rain and ice process activity
         # Sign convention: all one-directional rates are positive magnitudes
         rates = P3ProcessRates(
-            # Phase 1: Cloud condensation/evaporation (bidirectional: +cond, −evap)
+            # Phase 1: Cloud condensation/evaporation (bidirectional: +condensation, −evap)
             FT(5e-7),   # condensation
             # Phase 1: Rain (all positive magnitudes)
             FT(1e-7),   # autoconversion
@@ -536,13 +537,13 @@ end
             FT(0.0),    # coating_evaporation_number
             # Phase 2: Aggregation (positive magnitude)
             FT(500.0),  # aggregation
-            FT(0.0),    # ni_limit (global Nⁱ cap; zero in warm-environment test)
+            FT(0.0),    # ice_number_limit (global Nⁱ cap; zero in warm-environment test)
             # Phase 2: Riming (all positive magnitudes)
             FT(1e-7),   # cloud_riming
             FT(1e4),    # cloud_riming_number (positive magnitude)
             FT(5e-8),   # rain_riming
             FT(500.0),  # rain_riming_number (positive magnitude)
-            FT(300.0),  # rime_density_new
+            FT(300.0),  # new_rime_density
             # Phase 2: Shedding and refreezing
             FT(2e-8),   # shedding
             FT(100.0),  # shedding_number
@@ -619,11 +620,11 @@ end
 
     @testset "coupled sink limiter iterations are configurable" begin
         FT = Float32
-        @test ProcessRate(FT).coupled_sink_limiting_iterations == 4
+        @test ProcessRate(FT).coupled_sink_limiting_iterations == 0
         configured = ProcessRate(FT; coupled_sink_limiting_iterations = 3)
         @test configured.coupled_sink_limiting_iterations == 3
         @test_throws ArgumentError ProcessRate(FT;
-                                               coupled_sink_limiting_iterations = 0)
+                                               coupled_sink_limiting_iterations = -1)
     end
 
     # The demand is not floored at `eps(FT)`, which in Float32 would limit a sink smaller than about
@@ -1290,63 +1291,63 @@ end
     @testset "limit_vapor_rates caps coupled sinks against satadj budget" begin
         FT = Float64
         constants = ThermodynamicConstants(FT)
-        dt_safety = FT(10)
+        sink_timescale = FT(10)
         P = FT(8e4)
         T = FT(253.15)
         qᵗ = FT(3.0e-3)
         qᵛ⁺ˡ = adjustment_saturation_specific_humidity(T, P, qᵗ, constants, PlanarLiquidSurface())
         qᵛ = qᵛ⁺ˡ + FT(1e-4)
 
-        cond = FT(4e-5)
+        condensation = FT(4e-5)
         ccn_activation_mass = FT(1e-5)
         ccn_activation_number = FT(2e3)
-        rain_cond = FT(2e-5)
-        rain_evap = FT(0)
-        dep = FT(3e-5)
-        coat_cond = FT(2e-5)
-        coat_evap = FT(0)
-        nuc_q = FT(1e-5)
-        nuc_n = FT(5e2)
+        rain_condensation = FT(2e-5)
+        rain_evaporation = FT(0)
+        deposition = FT(3e-5)
+        coating_condensation = FT(2e-5)
+        coating_evaporation = FT(0)
+        nucleation_mass = FT(1e-5)
+        nucleation_number = FT(5e2)
 
-        limited = PPP.limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
-                                        rain_cond, rain_evap,
-                                        dep, coat_cond, coat_evap, nuc_q, nuc_n,
-                                        qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants, dt_safety, FT(273.15))
+        limited = PPP.limit_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
+                                        rain_condensation, rain_evaporation,
+                                        deposition, coating_condensation, coating_evaporation, nucleation_mass, nucleation_number,
+                                        qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants, sink_timescale, FT(273.15))
 
-        @test limited.cond < cond
+        @test limited.condensation < condensation
         @test limited.ccn_activation_mass < ccn_activation_mass
         @test limited.ccn_activation_number < ccn_activation_number
-        @test limited.rain_cond < rain_cond
-        @test limited.coat_cond < coat_cond
+        @test limited.rain_condensation < rain_condensation
+        @test limited.coating_condensation < coating_condensation
         # Deposition and nucleation are limited by the vapor, of which there is plenty, not by its excess over ice
-        @test limited.dep == dep
-        @test limited.nuc_q == nuc_q
-        @test limited.nuc_n == nuc_n
+        @test limited.deposition == deposition
+        @test limited.nucleation_mass == nucleation_mass
+        @test limited.nucleation_number == nucleation_number
 
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
         ℒˡ = Breeze.Thermodynamics.liquid_latent_heat(T, constants)
         ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
 
-        # Liquid satadj cap: cond + ccn_activation_mass + rain_cond + coat_cond ≤ qcon_cap/dt_safety
-        qcon_cap = max(zero(FT), qᵛ - qᵛ⁺ˡ) / ξˡ
-        cond_sink_total = max(zero(FT), limited.cond) + limited.ccn_activation_mass +
-                          limited.rain_cond + limited.coat_cond
-        @test cond_sink_total * dt_safety <= qcon_cap + FT(10) * eps(FT)
+        # Liquid satadj cap: condensation + ccn_activation_mass + rain_condensation + coating_condensation ≤ condensation_capacity/sink_timescale
+        condensation_capacity = max(zero(FT), qᵛ - qᵛ⁺ˡ) / ξˡ
+        total_condensation = max(zero(FT), limited.condensation) + limited.ccn_activation_mass +
+                             limited.rain_condensation + limited.coating_condensation
+        @test total_condensation * sink_timescale <= condensation_capacity + FT(10) * eps(FT)
 
-        # Deposition and nucleation remove no more than the vapor the liquid sinks leave over `dt_safety`
-        net_liquid = max(zero(FT), limited.cond) + limited.ccn_activation_mass +
-                     limited.rain_cond + limited.coat_cond -
-                     rain_evap - coat_evap - max(zero(FT), -limited.cond)
-        qᵛ_after = qᵛ - net_liquid * dt_safety
-        dep_sink_total = max(zero(FT), limited.dep) + limited.nuc_q
-        @test dep_sink_total * dt_safety <= qᵛ_after + FT(10) * eps(FT)
+        # Deposition and nucleation remove no more than the vapor the liquid sinks leave over `sink_timescale`
+        net_liquid = max(zero(FT), limited.condensation) + limited.ccn_activation_mass +
+                     limited.rain_condensation + limited.coating_condensation -
+                     rain_evaporation - coating_evaporation - max(zero(FT), -limited.condensation)
+        qᵛ_after = qᵛ - net_liquid * sink_timescale
+        total_deposition = max(zero(FT), limited.deposition) + limited.nucleation_mass
+        @test total_deposition * sink_timescale <= qᵛ_after + FT(10) * eps(FT)
 
         # With little vapor they are scaled to it, and the vapor stays non-negative
         scarce = PPP.limit_vapor_rates(zero(FT), zero(FT), zero(FT), zero(FT), zero(FT),
                                        FT(1e-3), zero(FT), zero(FT), FT(1e-3), FT(5e2),
-                                       FT(1e-4), qᵛ⁺ˡ, T, P, qᵗ, constants, dt_safety, FT(273.15))
-        @test (scarce.dep + scarce.nuc_q) * dt_safety ≈ FT(1e-4)
-        @test scarce.nuc_n / scarce.nuc_q ≈ FT(5e2) / FT(1e-3)
+                                       FT(1e-4), qᵛ⁺ˡ, T, P, qᵗ, constants, sink_timescale, FT(273.15))
+        @test (scarce.deposition + scarce.nucleation_mass) * sink_timescale ≈ FT(1e-4)
+        @test scarce.nucleation_number / scarce.nucleation_mass ≈ FT(5e2) / FT(1e-3)
     end
 
     @testset "Prescribed droplet activation and the vapor caps share one psychrometric convention" begin
@@ -1396,7 +1397,7 @@ end
     @testset "limit_vapor_rates caps evaporation when subsaturated" begin
         FT = Float64
         constants = ThermodynamicConstants(FT)
-        dt_safety = FT(10)
+        sink_timescale = FT(10)
         P = FT(8e4)
         T = FT(263.15)
         qᵗ = FT(3.0e-3)
@@ -1404,42 +1405,42 @@ end
         # Subsaturated over both liquid and ice
         qᵛ = qᵛ⁺ˡ - FT(1e-4)
 
-        # Negative cond → cloud evaporation; rain_evap and coat_evap > 0
-        cond = FT(-2e-5)
+        # Negative condensation → cloud evaporation; rain_evaporation and coating_evaporation > 0
+        condensation = FT(-2e-5)
         ccn_activation_mass = FT(0)
         ccn_activation_number = FT(0)
-        rain_cond = FT(0)
-        rain_evap = FT(5e-5)
-        dep = FT(-1e-5)  # sublimation
-        coat_cond = FT(0)
-        coat_evap = FT(3e-5)
-        nuc_q = FT(0)
-        nuc_n = FT(0)
+        rain_condensation = FT(0)
+        rain_evaporation = FT(5e-5)
+        deposition = FT(-1e-5)  # sublimation
+        coating_condensation = FT(0)
+        coating_evaporation = FT(3e-5)
+        nucleation_mass = FT(0)
+        nucleation_number = FT(0)
 
-        limited = PPP.limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
-                                        rain_cond, rain_evap,
-                                        dep, coat_cond, coat_evap, nuc_q, nuc_n,
-                                        qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants, dt_safety, FT(273.15))
+        limited = PPP.limit_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
+                                        rain_condensation, rain_evaporation,
+                                        deposition, coating_condensation, coating_evaporation, nucleation_mass, nucleation_number,
+                                        qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants, sink_timescale, FT(273.15))
 
         # Evaporation rates should all be reduced (scaled toward the cap).
-        @test limited.rain_evap < rain_evap
-        @test limited.coat_evap < coat_evap
-        @test limited.cond > cond  # less negative → smaller magnitude
-        @test limited.dep == dep   # sublimation is limited by the ice mass in the per-species budgets, not here
+        @test limited.rain_evaporation < rain_evaporation
+        @test limited.coating_evaporation < coating_evaporation
+        @test limited.condensation > condensation  # less negative → smaller magnitude
+        @test limited.deposition == deposition   # sublimation is limited by the ice mass in the per-species budgets, not here
 
-        # Verify the liquid evaporation cap: |cond_neg| + rain_evap + coat_evap ≤ qevp_cap/dt_safety
+        # Verify the liquid evaporation cap: |cond_neg| + rain_evaporation + coating_evaporation ≤ evaporation_capacity/sink_timescale
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
         ℒˡ = Breeze.Thermodynamics.liquid_latent_heat(T, constants)
         ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
-        qevp_cap = max(zero(FT), -(qᵛ - qᵛ⁺ˡ) / ξˡ)
-        evp_total = max(zero(FT), -limited.cond) + limited.rain_evap + limited.coat_evap
-        @test evp_total * dt_safety <= qevp_cap + FT(10) * eps(FT)
+        evaporation_capacity = max(zero(FT), -(qᵛ - qᵛ⁺ˡ) / ξˡ)
+        total_evaporation = max(zero(FT), -limited.condensation) + limited.rain_evaporation + limited.coating_evaporation
+        @test total_evaporation * sink_timescale <= evaporation_capacity + FT(10) * eps(FT)
     end
 
     @testset "limit_vapor_rates zeroes evaporation when supersaturated" begin
         FT = Float64
         constants = ThermodynamicConstants(FT)
-        dt_safety = FT(10)
+        sink_timescale = FT(10)
         P = FT(8e4)
         T = FT(263.15)
         qᵗ = FT(3.0e-3)
@@ -1449,10 +1450,10 @@ end
         # Pathological evaporation rates in supersaturated air should be zeroed.
         limited = PPP.limit_vapor_rates(FT(0), FT(0), FT(0), FT(0), FT(5e-5),
                                         FT(0), FT(0), FT(3e-5), FT(0), FT(0),
-                                        qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants, dt_safety, FT(273.15))
+                                        qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants, sink_timescale, FT(273.15))
 
-        @test limited.rain_evap == 0
-        @test limited.coat_evap == 0
+        @test limited.rain_evaporation == 0
+        @test limited.coating_evaporation == 0
     end
 
     @testset "ice_melting_rate" begin
@@ -2013,7 +2014,8 @@ end
                     rime_density_transition_impact = 6,
                     maximum_rime_impact = 14,
                     maximum_rime_density = 850) : ProcessRate(FT)
-                p3 = (; process_rates = parameters, minimum_mass_fraction = FT(1e-12))
+                p3 = (; process_rates = parameters, minimum_mass_fraction = FT(1e-12),
+                        arithmetic = PPP.IEEEArithmetic())
                 @test isbitstype(typeof(parameters))
                 @test parameters.rime_density_constant_coefficient isa FT
                 # Choose ice speed to prescribe the impact parameter directly.
@@ -2229,8 +2231,8 @@ end
         @test rates.aggregation >= 0
 
         # Rime density should be physical
-        @test rates.rime_density_new >= 50
-        @test rates.rime_density_new <= 900
+        @test rates.new_rime_density >= 50
+        @test rates.new_rime_density <= 900
     end
 
     @testset "Prescribed cloud number remains DSD-bounded during homogeneous freezing" begin
@@ -2393,7 +2395,7 @@ end
         # total ice mass and the coating mass equally and leaving the dry ice mass
         # unchanged.
         wet_growth_rates = p3_process_rates_with(FT;
-            rime_density_new = FT(300),
+            new_rime_density = FT(300),
             wet_growth_cloud = FT(3e-8),
             wet_growth_rain = FT(2e-8),
             wet_growth_shedding = FT(1e-8),
@@ -2411,7 +2413,7 @@ end
         retained_cloud = FT(2.4e-8)
         retained_rain = FT(1.6e-8)
         retained_rates = p3_process_rates_with(FT;
-            rime_density_new = FT(300),
+            new_rime_density = FT(300),
             cloud_riming = retained_cloud,
             rain_riming = retained_rain,
         )
@@ -2700,23 +2702,23 @@ end
     @testset "Condensation cap counts the external forcing over the limiter interval" begin
         FT = Float64
         constants = ThermodynamicConstants(FT)
-        dt_safety = FT(10)
+        sink_timescale = FT(10)
         P = FT(90000)
         T = FT(283.15)
         qᵗ = FT(1.2e-2)
         qᵛ⁺ˡ = adjustment_saturation_specific_humidity(T, P, qᵗ, constants, PlanarLiquidSurface())
         qᵛ = qᵛ⁺ˡ
-        cond = FT(1e-5)
+        condensation = FT(1e-5)
         z = zero(FT)
 
-        limit(∂ₜT, ∂ₜp) = PPP.limit_vapor_rates(cond, z, z, z, z, z, z, z, z, z,
-                                                qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants, dt_safety,
+        limit(∂ₜT, ∂ₜp) = PPP.limit_vapor_rates(condensation, z, z, z, z, z, z, z, z, z,
+                                                qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants, sink_timescale,
                                                 FT(273.15), ∂ₜT, ∂ₜp)
 
         # Exactly saturated with no forcing: nothing is available to condense.
-        @test limit(z, z).cond == 0
+        @test limit(z, z).condensation == 0
 
-        # A 2 m/s updraft supplies Aˡ dt_safety of vapor excess over the interval.
+        # A 2 m/s updraft supplies Aˡ sink_timescale of vapor excess over the interval.
         ρ = P / (dry_air_gas_constant(constants) * T)
         ∂ₜT = -constants.gravitational_acceleration * 2 / constants.dry_air.heat_capacity
         ∂ₜp = -ρ * constants.gravitational_acceleration * 2
@@ -2726,8 +2728,8 @@ end
         ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
 
         @test Aˡ > 0
-        @test Aˡ / ξˡ < cond
-        @test limit(∂ₜT, ∂ₜp).cond ≈ Aˡ / ξˡ
+        @test Aˡ / ξˡ < condensation
+        @test limit(∂ₜT, ∂ₜp).condensation ≈ Aˡ / ξˡ
     end
 
     @testset "PrognosticVaporExcess final recompute uses formulation state with splintering active" begin

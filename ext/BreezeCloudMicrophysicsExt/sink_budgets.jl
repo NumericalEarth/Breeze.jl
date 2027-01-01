@@ -11,7 +11,7 @@
 #     loses at most its content, at the state the rates are evaluated at, over the fixed
 #     timescale `τⁿᵘᵐ`.
 #
-#   * `StageSinkBudget`: the budget of a grid cell. The time stepper applies the tendency to
+#   * `CellStageBudget`: the budget of a grid cell. The time stepper applies the tendency to
 #     the state the coming stage starts from, over the stage interval `Δt`, alongside
 #     transport, so each transfer is scaled by the Patankar fraction of the reservoir it draws
 #     on (see `AtmosphereModels.patankar_sink_fraction`). That keeps every reservoir
@@ -25,8 +25,10 @@ struct TimescaleSinkBudget{FT}
     τ :: FT  # timescale over which a reservoir may be drained
 end
 
-struct StageSinkBudget{I, J, K, G, S, FT}
-    i :: I
+# The budget of the reservoirs of one cell over the coming stage. `G` and `stage` hold whole fields, so
+# the budget carries the indices of its cell to read what each reservoir has there.
+struct CellStageBudget{I, J, K, G, S, FT}
+    i :: I      # indices of the cell
     j :: J
     k :: K
     G :: G      # tendencies accumulated so far, keyed by prognostic name
@@ -54,7 +56,7 @@ An empty or negative reservoir gives nothing.
 """
 @inline sink_fraction(budget::TimescaleSinkBudget, name, ρ, q, ΣS) = donor_limiter(q, ΣS, budget.τ)
 
-@inline function sink_fraction(budget::StageSinkBudget, name::Val{N}, ρ, q, ΣS) where N
+@inline function sink_fraction(budget::CellStageBudget, name::Val{N}, ρ, q, ΣS) where N
     (; i, j, k, stage) = budget
     G = getproperty(budget.G, N)
     φ = AM.patankar_sink_fraction(i, j, k, G, stage, name, ρ * ΣS)
@@ -74,7 +76,7 @@ rates are evaluated at, over the stage interval.
 """
 @inline diagnostic_sink_fraction(budget::TimescaleSinkBudget, ρ, q, ΣS) = donor_limiter(q, ΣS, budget.τ)
 
-@inline function diagnostic_sink_fraction(budget::StageSinkBudget, ρ, q, ΣS)
+@inline function diagnostic_sink_fraction(budget::CellStageBudget, ρ, q, ΣS)
     stage = budget.stage
     φ = AM.patankar_fraction(ρ * q, stage.Δt, ρ * ΣS)
     return ifelse(AM.stage_interval_is_known(stage), φ, donor_limiter(q, ΣS, budget.τ))
@@ -89,7 +91,7 @@ reservoirs it is partitioned into are already budgeted and add up to it.
 """
 @inline equilibrium_moisture_sink_fraction(budget::TimescaleSinkBudget, ρ, ΣS) = one(ρ)
 
-@inline function equilibrium_moisture_sink_fraction(budget::StageSinkBudget, ρ, ΣS)
+@inline function equilibrium_moisture_sink_fraction(budget::CellStageBudget, ρ, ΣS)
     (; i, j, k, G, stage) = budget
     return AM.patankar_sink_fraction(i, j, k, G.ρqᵉ, stage, Val(:ρqᵉ), ρ * ΣS)
 end
@@ -103,7 +105,7 @@ process whose reservoir is empty at the state its rate is evaluated at.
 """
 @inline sink_rate_cap(budget::TimescaleSinkBudget, q) = max(0, q) / budget.τ
 
-@inline function sink_rate_cap(budget::StageSinkBudget, q)
+@inline function sink_rate_cap(budget::CellStageBudget, q)
     uncapped = ifelse(q > 0, oftype(q, Inf), zero(q))
     return ifelse(AM.stage_interval_is_known(budget.stage), uncapped, max(0, q) / budget.τ)
 end
@@ -124,7 +126,7 @@ zero for any `Δt`. That is the tendency `-c̃ / (τⁿᵘᵐ + Δt)`, applied w
 @inline negative_value_relaxation(budget::TimescaleSinkBudget, name, ρ, q, Gᵖ) =
     ifelse(q ≥ 0, zero(Gᵖ), -ρ * q / budget.τ - Gᵖ)
 
-@inline function negative_value_relaxation(budget::StageSinkBudget, name::Val{N}, ρ, q, Gᵖ) where N
+@inline function negative_value_relaxation(budget::CellStageBudget, name::Val{N}, ρ, q, Gᵖ) where N
     (; i, j, k, stage, τ) = budget
     Δt = stage.Δt
     c̃ = AM.stage_remainder(i, j, k, getproperty(budget.G, N), stage, name) + Δt * Gᵖ
@@ -143,7 +145,7 @@ processes leave of the reservoir, so a relaxation never takes its donor below ze
 """
 @inline relaxation_donor_fraction(budget::TimescaleSinkBudget, name, Gᵖ, δ) = one(Gᵖ)
 
-@inline function relaxation_donor_fraction(budget::StageSinkBudget, name::Val{N}, Gᵖ, δ) where N
+@inline function relaxation_donor_fraction(budget::CellStageBudget, name::Val{N}, Gᵖ, δ) where N
     (; i, j, k, stage) = budget
     Δt = stage.Δt
     c̃ = AM.stage_remainder(i, j, k, getproperty(budget.G, N), stage, name) + Δt * Gᵖ
@@ -169,11 +171,84 @@ the smaller fraction.
     return (φ, φ, φ)
 end
 
-@inline function coupled_sink_fractions(budget::StageSinkBudget, φᵐ, φⁿ)
+@inline function coupled_sink_fractions(budget::CellStageBudget, φᵐ, φⁿ)
     φᵐ, φⁿ = promote(φᵐ, φⁿ)
     φ = min(φᵐ, φⁿ)
     known = AM.stage_interval_is_known(budget.stage)
     return (ifelse(known, φᵐ, φ), φ, ifelse(known, φⁿ, φ))
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The fractions `(κ, φ)` of the sinks of the reservoir `name`, with specific content `q` at the
+state the rates are evaluated at, where the specific rate `S¹` is already advanced implicitly
+against the reservoir over the coming stage (evaporation or sublimation by
+`implicit_condensation_rate`) and `S` are its other sinks.
+
+On the grid the implicit sink asks for no more than the stage leaves of the reservoir, and
+weighting it by the Patankar fraction as well would limit it twice. It is drawn first, in full
+(`κ = 1` but for what rounding leaves), and the others take the Patankar fraction of the rest
+(see `AtmosphereModels.sequential_sink_fractions`). The gridless budget, and the grid before
+the first time step, scale every sink by the same fraction.
+"""
+@inline function sequential_sink_fractions(budget::TimescaleSinkBudget, name, ρ, q, S¹, S...)
+    φ = donor_limiter(q, +(S¹, S...), budget.τ)
+    return φ, φ
+end
+
+@inline function sequential_sink_fractions(budget::CellStageBudget, name::Val{N}, ρ, q, S¹, S...) where N
+    (; i, j, k, stage) = budget
+    ΣS = +(S...)
+    G = getproperty(budget.G, N)
+    κ, φ = AM.sequential_sink_fractions(i, j, k, G, stage, name, ρ * S¹, ρ * ΣS)
+    # A rate evaluated at an empty reservoir carries no information about what it can give.
+    φ = ifelse(q > 0, φ, ifelse(ΣS > 0, zero(φ), one(φ)))
+    f = donor_limiter(q, +(S¹, S...), budget.τ)
+    known = AM.stage_interval_is_known(stage)
+    return ifelse(known, κ, f), ifelse(known, φ, f)
+end
+
+#####
+##### The stage of the implicit relaxation of cloud to saturation
+#####
+#
+# The non-equilibrium schemes relax vapor toward saturation over liquid and over ice. On the
+# grid they advance that relaxation by backward Euler over the coming stage
+# (`Microphysics.implicit_condensation_rate`), for which they need, besides the interval:
+#
+#   * the condensate that the stage has to evaporate, which is what the stage start and every
+#     other tendency leave of it (`stage_specific_remainder`);
+#   * the vapor excess that the stage starts from. The rates see the current state, and a stage
+#     that starts from the state at the start of the time step applies them to another one,
+#     which an earlier stage has not yet brought toward saturation. The difference of the two
+#     in vapor and in cloud ice (`stage_start_offset`) is returned to the excess of the current
+#     state with its latent heat;
+#   * the time over which the external forcing of the excess still has to act: the current
+#     state already holds the forcing since the stage start (`stage_forcing_interval`).
+#
+# The gridless budget has no stage: its rates are the explicit ones.
+
+# What the stage start and every other tendency leave of the reservoir `name`, per unit mass
+@inline function stage_specific_remainder(budget::CellStageBudget, name::Val{N}, ρ) where N
+    (; i, j, k, stage) = budget
+    return AM.stage_remainder(i, j, k, getproperty(budget.G, N), stage, name) / ρ
+end
+
+# The content of the reservoir `name` that the stage starts with above the current one, per unit mass
+@inline function stage_start_offset(budget::CellStageBudget, name::Val{N}, ρ) where N
+    (; i, j, k, stage) = budget
+    @inbounds current = getproperty(stage.current, N)[i, j, k]
+    offset = (AM.stage_start_value(i, j, k, stage, name) - current) / ρ
+    # Before the first time step the state at the start of the step is not yet stored.
+    return ifelse(AM.stage_interval_is_known(stage), offset, zero(offset))
+end
+
+# The time from the current state to the end of the stage. It can be negative where the stage
+# times of a multirate scheme decrease.
+@inline function stage_forcing_interval(budget::CellStageBudget)
+    stage = budget.stage
+    return ifelse(AM.stage_interval_is_known(stage), stage.Δt - stage.elapsed, zero(stage.Δt))
 end
 
 #####
@@ -207,7 +282,7 @@ end
     𝒰 = AM.diagnose_thermodynamic_state(i, j, k, grid, formulation, dynamics, q)
     ℳ = fused_microphysical_state(i, j, k, grid, microphysics, microphysical_fields, ρ, 𝒰, velocities)
 
-    budget = StageSinkBudget(i, j, k, G, stage, microphysics.categories.τⁿᵘᵐ)
+    budget = CellStageBudget(i, j, k, G, stage, microphysics.categories.τⁿᵘᵐ)
     Gᵖ = fused_tendencies(microphysics, ρ, ℳ, 𝒰, constants, budget)
 
     add_fused_tendencies!(G, i, j, k, Gᵖ)

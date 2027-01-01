@@ -178,18 +178,18 @@ end
     constants = ThermodynamicConstants(Float64)
     T, P, τ = 263.0, 9e4, 10.0
     vapor = 2.3e-3
-    function capped_deposition(cond, interval; coat_cond=1e-7)
-        liquid = (; cond, ccn_activation_mass=0.0, ccn_activation_number=0.0,
-                  rain_cond=0.0, rain_evap=0.0, coat_cond, coat_evap=0.0)
+    function capped_deposition(condensation, interval; coating_condensation=1e-7)
+        liquid = (; condensation, ccn_activation_mass=0.0, ccn_activation_number=0.0,
+                  rain_condensation=0.0, rain_evaporation=0.0, coating_condensation, coating_evaporation=0.0)
         return PPP.limit_ice_vapor_rates(liquid, 1e-3, 0.0, 0.0, vapor, T, P, vapor,
-                                         constants, τ, 273.15, 0.0, 0.0, interval).dep
+                                         constants, τ, 273.15, 0.0, 0.0, interval).deposition
     end
     @test 0 < capped_deposition(1e-5, 2.0) < capped_deposition(0.0, 2.0)
     # Cloud and coating exchange are both projected over the stage interval
-    @test capped_deposition(1e-5, 2.0) ≈ capped_deposition(2e-6, τ; coat_cond=2e-8)
-    @test capped_deposition(0.0, 2.0) > capped_deposition(0.0, 2.0; coat_cond=1e-5)
+    @test capped_deposition(1e-5, 2.0) ≈ capped_deposition(2e-6, τ; coating_condensation=2e-8)
+    @test capped_deposition(0.0, 2.0) > capped_deposition(0.0, 2.0; coating_condensation=1e-5)
     # A stage longer than the limiting timescale consumes the ice excess once, not Δt / τ times.
-    @test 50 * capped_deposition(0.0, 50.0; coat_cond=0.0) ≈ τ * capped_deposition(0.0, τ; coat_cond=0.0)
+    @test 50 * capped_deposition(0.0, 50.0; coating_condensation=0.0) ≈ τ * capped_deposition(0.0, τ; coating_condensation=0.0)
 end
 
 @testset "Stage vapor excess follows the limited phase changes, not the host" begin
@@ -441,12 +441,12 @@ end
     @test empty.deposition < rates(1e-6).deposition < supplied.deposition
 
     # Coating evaporation is projected over the stage, and no further than the coating it leaves
-    liquid = (; cond=0.0, ccn_activation_mass=0.0, ccn_activation_number=0.0, rain_cond=0.0,
-              rain_evap=0.0, coat_cond=0.0, coat_evap=1e-7)
+    liquid = (; condensation=0.0, ccn_activation_mass=0.0, ccn_activation_number=0.0, rain_condensation=0.0,
+              rain_evaporation=0.0, coating_condensation=0.0, coating_evaporation=1e-7)
     qᵛ = ice_saturation + ice_excess
     P = air_pressure(𝒰, constants)
     capped(coating) = PPP.limit_ice_vapor_rates(liquid, 1e-6, 0.0, 0.0, qᵛ, T, P, qᵛ, constants, 10.0, 273.15,
-                                                0.0, 0.0, Δt, 0.0, Inf, coating, 0.0, 1e-2, p3.process_rates).dep
+                                                0.0, 0.0, Δt, 0.0, Inf, coating, 0.0, 1e-2, p3.process_rates).deposition
     @test capped(0.0) < capped(1e-6) < capped(Inf)
     @test capped(Inf) ≈ capped(Δt * 1e-7)
 end
@@ -487,8 +487,12 @@ end
     constants = ThermodynamicConstants(Float64)
     τ = 1e3
     cloud = PPP.CloudDroplets(Float64; condensation_timescale = τ)
-    fixed = P3Microphysics(Float64; aerosol, cloud, cloud_relaxation = PPP.CondensationTimescaleRelaxation())
-    physical = P3Microphysics(Float64; aerosol, cloud)
+    # This analytic denominator is the uniform activation sink; the proportional default
+    # for aerosol activation is checked separately in p3_switch_conditioning.jl.
+    activation_vapor_sink = PPP.UniformActivationSink()
+    fixed = P3Microphysics(Float64; aerosol, cloud, activation_vapor_sink,
+                            cloud_relaxation = PPP.CondensationTimescaleRelaxation())
+    physical = P3Microphysics(Float64; aerosol, cloud, activation_vapor_sink)
     ωᵃ = isnothing(aerosol) ? 1 / fixed.process_rates.sink_limiting_timescale : 1 / aerosol.activation_timescale
 
     qᵛ = cell_saturation(0.0, constants) + 1e-4

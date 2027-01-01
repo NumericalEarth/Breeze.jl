@@ -751,13 +751,13 @@ ice_number_after_sinks(n, Δt, rates) =
             @test rates.aggregation > 0
             @test rates.melting_number == 0
             @test rates.sublimation_number == 0
-            @test abs(rates.ice_number_correction - rates.ni_limit) * τ ≤ 10 * eps(FT) * nⁱ
+            @test abs(rates.ice_number_correction - rates.ice_number_limit) * τ ≤ 10 * eps(FT) * nⁱ
             @test Δt * rates.aggregation > 10 * (nⁱ - nⁱ_min)
             @test nⁱ - Δt * stage.φ.ice_number * rates.aggregation < nⁱ_min
 
             nⁱ⁺ = ice_number_after_sinks(nⁱ, Δt, limited_rates)
             @test limited_rates.aggregation == stage.φ.aggregation * rates.aggregation
-            @test stage.result.tendency_ρnⁱ ≈ ρ * (rates.ice_number_correction - rates.ni_limit - limited_rates.aggregation)
+            @test stage.result.tendency_ρnⁱ ≈ ρ * (rates.ice_number_correction - rates.ice_number_limit - limited_rates.aggregation)
             @test nⁱ⁺ ≥ nⁱ_min * (1 - 10 * eps(FT))
             @test nⁱ⁺ - nⁱ_min ≤ (nⁱ - nⁱ_min)^2 / (Δt * rates.aggregation) + 10 * eps(FT) * nⁱ
             Δt == FT(1e7) && @test nⁱ⁺ ≈ nⁱ_min rtol = 0.02

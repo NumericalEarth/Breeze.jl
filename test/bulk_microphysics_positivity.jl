@@ -19,7 +19,7 @@ BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysics
 using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMicrophysics,
                                    one_moment_cloud_microphysics_categories,
                                    two_moment_cloud_microphysics_categories,
-                                   TimescaleSinkBudget, StageSinkBudget, donor_limiter,
+                                   TimescaleSinkBudget, CellStageBudget, donor_limiter,
                                    sink_fraction, diagnostic_sink_fraction, sink_rate_cap,
                                    negative_value_relaxation, relaxation_donor_fraction,
                                    coupled_sink_fractions
@@ -40,7 +40,7 @@ is_water(name) = startswith(string(name), "ρq")
     fields = (; ρq = fill(FT(2e-3), 1, 1, 1))
     G = (; ρq = fill(FT(-1e-5), 1, 1, 1))
     stage = StageStart(fields, fields, false, Δt)
-    budget = StageSinkBudget(1, 1, 1, G, stage, τ)
+    budget = CellStageBudget(1, 1, 1, G, stage, τ)
     gridless = TimescaleSinkBudget(τ)
 
     @test patankar_fraction(FT(1), FT(10), FT(0.3)) ≈ FT(2 / 7)
@@ -60,7 +60,7 @@ is_water(name) = startswith(string(name), "ρq")
     @test φ ≈ c̃ / (c̃ / 2 + Δt * ΣS)
     @test c̃ - Δt * φ * ΣS ≈ c̃^2 / (c̃ + 2 * Δt * ΣS)
     @test c̃ - Δt * φ * ΣS > 0
-    @test sink_fraction(StageSinkBudget(1, 1, 1, G, stage, FT(1)), Val(:ρq), ρ, q, ΣS) == φ
+    @test sink_fraction(CellStageBudget(1, 1, 1, G, stage, FT(1)), Val(:ρq), ρ, q, ΣS) == φ
 
     # No demand, no limit; an empty reservoir at the evaluated state gives nothing.
     @test sink_fraction(budget, Val(:ρq), ρ, q, zero(FT)) == 1
@@ -78,7 +78,7 @@ is_water(name) = startswith(string(name), "ρq")
 
     # Before the first time step the stage interval is unknown and the grid budget falls
     # back to the fixed timescale.
-    unknown = StageSinkBudget(1, 1, 1, G, StageStart(fields, fields, false, FT(Inf)), τ)
+    unknown = CellStageBudget(1, 1, 1, G, StageStart(fields, fields, false, FT(Inf)), τ)
     @test !stage_interval_is_known(unknown.stage)
     @test sink_fraction(unknown, Val(:ρq), ρ, q, ΣS) == sink_fraction(gridless, Val(:ρq), ρ, q, ΣS)
     @test diagnostic_sink_fraction(unknown, ρ, q, ΣS) == donor_limiter(q, ΣS, τ)
@@ -90,7 +90,7 @@ is_water(name) = startswith(string(name), "ρq")
     negative = (; ρq = fill(FT(-1e-4), 1, 1, 1))
     Gᵒ = (; ρq = fill(FT(1e-7), 1, 1, 1))
     Gᵖ = FT(2e-7)
-    relaxing = StageSinkBudget(1, 1, 1, Gᵒ, StageStart(negative, negative, false, Δt), τ)
+    relaxing = CellStageBudget(1, 1, 1, Gᵒ, StageStart(negative, negative, false, Δt), τ)
     c̃ = FT(-1e-4) + Δt * (FT(1e-7) + Gᵖ)
     δ = @inferred negative_value_relaxation(relaxing, Val(:ρq), ρ, FT(-1e-4), Gᵖ)
     @test δ ≈ -c̃ / (τ + Δt)

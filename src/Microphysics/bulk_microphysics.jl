@@ -127,6 +127,10 @@ Base.summary(::ConstantRateCondensateFormation) = "ConstantRateCondensateFormati
 # At fixed pressure (reference-pressure states) the factor is Thermodynamics'
 # `isobaric_saturation_adjustment_factor` (see `thermodynamic_adjustment_factor` below).
 #
+# `ℒ` and `Δcᵖ` are those of the phase that forms, which sets the heating, and `∂ln_pᵛ⁺∂T` is the slope
+# over the surface that `qᵛ⁺` is the saturation specific humidity over. They belong to the same phase for the
+# response of a surface to its own phase, and differ for the response of saturation over liquid to
+# forming ice and over ice to forming liquid.
 # Fixed θ and ρ: H = ĉᵖ Π θ with Π = (ρ Rᵐ T / pˢᵗ)^κ. Phase exchange holds total water,
 # ĉᵖ, and κ fixed, with dH = cᵖᵐ dT - ℒ dqᶜ and dRᵐ = -Rᵛ dqᶜ. Differentiating gives
 # (cᵖᵐ - κ H / T) dT = (ℒ - κ H Rᵛ / Rᵐ) dqᶜ. This agrees with the constant-internal-energy
@@ -167,7 +171,7 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Compute the thermodynamic adjustment factor `Γ = 1 + dqᵛ⁺/dqᶜ` used in
+Compute the thermodynamic adjustment factor `ξ = 1 + dqᵛ⁺/dqᶜ` used in
 relaxation-to-saturation condensation/evaporation tendencies, so that condensation alone relaxes
 the supersaturation excess `qᵛ - qᵛ⁺` over the relaxation timescale.
 
@@ -192,7 +196,7 @@ its chosen Exner exponent and the temperature its `temperature_solver` returns.
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Compute the thermodynamic adjustment factor `Γ` used in relaxation-to-saturation
+Compute the thermodynamic adjustment factor `ξ` used in relaxation-to-saturation
 deposition/sublimation tendencies (ice analogue of `thermodynamic_adjustment_factor`).
 """
 @inline ice_thermodynamic_adjustment_factor(qᵛ⁺ⁱ, T, 𝒰, constants) =
@@ -209,8 +213,8 @@ This returns the rate of change of cloud liquid mass fraction (kg/kg/s). Positiv
 condensation; negative values indicate evaporation. Evaporation is limited by the available cloud liquid.
 """
 @inline function condensation_rate(qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, constants)
-    Γˡ = thermodynamic_adjustment_factor(qᵛ⁺, T, 𝒰, constants)
-    timescale = Γˡ * τᶜˡ
+    ξˡ = thermodynamic_adjustment_factor(qᵛ⁺, T, 𝒰, constants)
+    timescale = ξˡ * τᶜˡ
     Sᶜᵒⁿᵈ = (qᵛ - qᵛ⁺) / timescale
 
     # Limit evaporation to available cloud liquid
@@ -227,13 +231,153 @@ This returns the rate of change of cloud ice mass fraction (kg/kg/s). Positive v
 deposition; negative values indicate sublimation. Sublimation is limited by the available cloud ice.
 """
 @inline function deposition_rate(qᵛ, qᵛ⁺ⁱ, qᶜⁱ, T, 𝒰, τᶜⁱ, constants)
-    Γⁱ = ice_thermodynamic_adjustment_factor(qᵛ⁺ⁱ, T, 𝒰, constants)
-    timescale = Γⁱ * τᶜⁱ
+    ξⁱ = ice_thermodynamic_adjustment_factor(qᵛ⁺ⁱ, T, 𝒰, constants)
+    timescale = ξⁱ * τᶜⁱ
     Sᵈᵉᵖ = (qᵛ - qᵛ⁺ⁱ) / timescale
 
     # Limit sublimation to available cloud ice
     Sᵈᵉᵖ_min = -max(0, qᶜⁱ) / timescale
     return max(Sᵈᵉᵖ, Sᵈᵉᵖ_min)
+end
+
+#####
+##### Implicit relaxation to saturation over a stage
+#####
+#
+# The rates above are evaluated at one state and applied by the time stepper over the interval
+# `Δt` of the coming stage. Applied explicitly, a relaxation with time scale `τ` passes saturation
+# where `Δt > τ` and grows in amplitude where `Δt > 2τ`. On the grid the cloud schemes therefore
+# advance the relaxation by backward Euler over the stage, and return the equivalent rate.
+#
+# With `δqᵛ⁺ˡ = qᵛ - qᵛ⁺ˡ` and `δqᵛ⁺ⁱ = qᵛ - qᵛ⁺ⁱ` the vapor excess over liquid and over ice,
+# condensation `Sˡ = δqᵛ⁺ˡ / (ξˡˡ τˡ)` and deposition `Sⁱ = δqᵛ⁺ⁱ / (ξⁱⁱ τⁱ)` draw on one vapor and
+# heat one air, so that
+#
+#     ∂ₜδqᵛ⁺ˡ = Aˡ - ξˡˡ Sˡ - ξˡⁱ Sⁱ ,        ∂ₜδqᵛ⁺ⁱ = Aⁱ - ξⁱˡ Sˡ - ξⁱⁱ Sⁱ ,
+#
+# where `ξᵃᵇ = 1 + dqᵛ⁺ᵃ/dqᵇ` is the response of the excess over surface `a` to forming
+# condensate of phase `b` (`two_phase_adjustment_factors`) and `A` is the external forcing of
+# each excess. Backward Euler for both excesses, `τ ξ S = δqᵛ⁺ + Δt ∂ₜδqᵛ⁺`, is a 2×2 linear system
+# for the two rates,
+#
+#     ξˡˡ (1 + ωˡ Δt) Sˡ + ωˡ Δt ξˡⁱ Sⁱ = ωˡ (δqᵛ⁺ˡ + Δt Aˡ) ,
+#     ωⁱ Δt ξⁱˡ Sˡ + ξⁱⁱ (1 + ωⁱ Δt) Sⁱ = ωⁱ (δqᵛ⁺ⁱ + Δt Aⁱ) ,        ω = 1 / τ ,
+#
+# which reduces to the explicit rates at `Δt = 0` and, for one phase, to
+# `S = (δqᵛ⁺ + Δt A) / (ξ (τ + Δt))`: the excess that the stage ends with is `τ / (τ + Δt)` of what
+# it would end with without phase change, never past saturation, and in steady forcing it
+# settles at `A τ` for any `Δt`. With both phases the liquid evaporates within the stage where
+# the ice draws the vapor below liquid saturation (Wegener–Bergeron–Findeisen), which two
+# separate implicit steps would miss.
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The responses `(; ξˡˡ, ξˡⁱ, ξⁱˡ, ξⁱⁱ)` of the vapor excess over liquid (first index `ˡ`) and
+over ice (first index `ⁱ`) to forming cloud liquid (second index `ˡ`) and cloud ice (second
+index `ⁱ`) from vapor, `ξᵃᵇ = 1 + dqᵛ⁺ᵃ/dqᵇ`, at the conserved variables of `𝒰`. `ξˡˡ` and `ξⁱⁱ`
+are [`thermodynamic_adjustment_factor`](@ref) and [`ice_thermodynamic_adjustment_factor`](@ref).
+"""
+@inline function two_phase_adjustment_factors(qᵛ⁺ˡ, qᵛ⁺ⁱ, T, 𝒰, constants)
+    ℒˡ = liquid_latent_heat(T, constants)
+    ℒⁱ = ice_latent_heat(T, constants)
+    Δcˡ = specific_heat_difference(constants, constants.liquid)
+    Δcⁱ = specific_heat_difference(constants, constants.ice)
+    ∂ln_pᵛ⁺ˡ∂T = ∂ln_pᵛ⁺_∂T(T, constants, PlanarLiquidSurface())
+    ∂ln_pᵛ⁺ⁱ∂T = ∂ln_pᵛ⁺_∂T(T, constants, PlanarIceSurface())
+    ξˡˡ = thermodynamic_adjustment_factor(qᵛ⁺ˡ, T, 𝒰, ℒˡ, Δcˡ, ∂ln_pᵛ⁺ˡ∂T, constants)
+    ξˡⁱ = thermodynamic_adjustment_factor(qᵛ⁺ˡ, T, 𝒰, ℒⁱ, Δcⁱ, ∂ln_pᵛ⁺ˡ∂T, constants)
+    ξⁱˡ = thermodynamic_adjustment_factor(qᵛ⁺ⁱ, T, 𝒰, ℒˡ, Δcˡ, ∂ln_pᵛ⁺ⁱ∂T, constants)
+    ξⁱⁱ = thermodynamic_adjustment_factor(qᵛ⁺ⁱ, T, 𝒰, ℒⁱ, Δcⁱ, ∂ln_pᵛ⁺ⁱ∂T, constants)
+    return (; ξˡˡ, ξˡⁱ, ξⁱˡ, ξⁱⁱ)
+end
+
+# The largest rate of evaporation or sublimation: the explicit rates remove the condensate `q`
+# no faster than over `ξ τ`, and backward Euler for that decay over the stage leaves
+# `c̃ / (1 + ω Δt / ξ)` of the condensate `c̃` that the stage has, which is positive for any `Δt`.
+@inline implicit_condensate_loss_limit(c̃, ξ, ω, Δt) = -max(0, c̃) * ω / (ξ + ω * Δt)
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The rate of condensation (positive) or evaporation (negative) of cloud that relaxes the vapor
+excess `δqᵛ⁺` toward saturation at the rate `ω = 1/τ` by backward Euler over the stage interval
+`Δt`, `ω δqᵛ⁺ / (ξ (1 + ω Δt))`. `δqᵛ⁺` is the excess that the stage would end with without phase
+change (the excess it starts from and the external forcing over it), `ξ` the
+[`thermodynamic_adjustment_factor`](@ref), and `c̃` the cloud that the stage has to evaporate.
+It is [`condensation_rate`](@ref) at `Δt = 0`.
+"""
+@inline function implicit_condensation_rate(δqᵛ⁺, c̃, ξ, ω, Δt)
+    S = ω * δqᵛ⁺ / (ξ * (1 + ω * Δt))
+    return max(S, implicit_condensate_loss_limit(c̃, ξ, ω, Δt))
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+The rates `(Sˡ, Sⁱ)` of condensation and deposition (negative: evaporation and sublimation)
+that relax the vapor excess over liquid `δqᵛ⁺ˡ` and over ice `δqᵛ⁺ⁱ` together by backward Euler over
+the stage interval `Δt`, at the rates `ωˡ` and `ωⁱ` and with the responses `ξ` of
+[`two_phase_adjustment_factors`](@ref). `δqᵛ⁺ˡ` and `δqᵛ⁺ⁱ` are the excesses that the stage would end
+with without phase change, and `c̃ˡ` and `c̃ⁱ` the cloud liquid and ice that it has to
+evaporate and sublimate. A phase that cannot grow (`liquid_grows` or `ice_grows` false) only
+evaporates or sublimates.
+
+Each rate solves its own equation given the other rate, within its limits: a rate that meets a
+limit is held there and the other phase is relaxed alone, with the vapor
+and the heat of the limited one. The rates are the explicit ones, [`condensation_rate`](@ref)
+and [`deposition_rate`](@ref), at `Δt = 0`.
+"""
+@inline function implicit_condensation_deposition_rates(δqᵛ⁺ˡ, δqᵛ⁺ⁱ, c̃ˡ, c̃ⁱ, ξ, ωˡ, ωⁱ, Δt, liquid_grows, ice_grows)
+    (; ξˡˡ, ξⁱˡ, ξⁱⁱ) = ξ
+    # The two excesses decay together only where the cross responses do not exceed the direct
+    # ones, ξˡⁱ ξⁱˡ ≤ ξˡˡ ξⁱⁱ. They do by up to 0.44 % below about 265 K, and the
+    # excess over one surface then has no equilibrium while the other phase lasts. Limiting ξˡⁱ
+    # keeps the system solvable for any Δt; what is left out is of second order in Δt.
+    ξˡⁱ = min(ξ.ξˡⁱ, ξˡˡ * ξⁱⁱ / ξⁱˡ)
+
+    aˡ = ξˡˡ * (1 + ωˡ * Δt)
+    aⁱ = ξⁱⁱ * (1 + ωⁱ * Δt)
+    bˡ = ωˡ * Δt * ξˡⁱ
+    bⁱ = ωⁱ * Δt * ξⁱˡ
+    yˡ = ωˡ * δqᵛ⁺ˡ
+    yⁱ = ωⁱ * δqᵛ⁺ⁱ
+
+    # Limits: what the stage has of each condensate, and no growth of a phase that cannot grow
+    Sˡ⁻ = implicit_condensate_loss_limit(c̃ˡ, ξˡˡ, ωˡ, Δt)
+    Sⁱ⁻ = implicit_condensate_loss_limit(c̃ⁱ, ξⁱⁱ, ωⁱ, Δt)
+    Sˡ⁺ = ifelse(liquid_grows, oftype(Sˡ⁻, Inf), zero(Sˡ⁻))
+    Sⁱ⁺ = ifelse(ice_grows, oftype(Sⁱ⁻, Inf), zero(Sⁱ⁻))
+
+    # Each rate is the solution of its own equation given the other rate, held within its
+    # limits. Each equation decreases with the other rate, and the map from one rate to itself
+    # through the other has the slope bˡ bⁱ / (aˡ aⁱ) < 1, so there is exactly one such pair:
+    # either both rates are free, or one is at a limit and the other follows from it. Each of
+    # these candidates is formed, and the one that is consistent is the solution.
+    Sˡ = (aⁱ * yˡ - bˡ * yⁱ) / (aˡ * aⁱ - bˡ * bⁱ)
+    Sⁱ = (yⁱ - bⁱ * Sˡ) / aⁱ
+    both_free = (Sˡ⁻ ≤ Sˡ) & (Sˡ ≤ Sˡ⁺) & (Sⁱ⁻ ≤ Sⁱ) & (Sⁱ ≤ Sⁱ⁺)
+
+    # Ice at its loss limit, or unable to grow; liquid given that
+    Sˡ₁ = clamp((yˡ - bˡ * Sⁱ⁻) / aˡ, Sˡ⁻, Sˡ⁺)
+    ice_lost = (yⁱ - bⁱ * Sˡ₁) / aⁱ ≤ Sⁱ⁻
+    Sˡ₂ = clamp(yˡ / aˡ, Sˡ⁻, Sˡ⁺)
+    ice_held = !ice_grows & ((yⁱ - bⁱ * Sˡ₂) / aⁱ ≥ 0)
+
+    # Liquid at its loss limit, or unable to grow; ice given that
+    Sⁱ₃ = clamp((yⁱ - bⁱ * Sˡ⁻) / aⁱ, Sⁱ⁻, Sⁱ⁺)
+    liquid_lost = (yˡ - bˡ * Sⁱ₃) / aˡ ≤ Sˡ⁻
+    Sⁱ₄ = clamp(yⁱ / aⁱ, Sⁱ⁻, Sⁱ⁺)
+    liquid_held = !liquid_grows & ((yˡ - bˡ * Sⁱ₄) / aˡ ≥ 0)
+
+    # Where rounding leaves no candidate consistent, two of them coincide to rounding, and so
+    # does the free pair held within the limits.
+    Sˡ = clamp(Sˡ, Sˡ⁻, Sˡ⁺)
+    Sⁱ = clamp(Sⁱ, Sⁱ⁻, Sⁱ⁺)
+    Sˡ = ifelse(both_free, Sˡ, ifelse(ice_lost, Sˡ₁, ifelse(ice_held, Sˡ₂, ifelse(liquid_lost, Sˡ⁻, ifelse(liquid_held, zero(Sˡ), Sˡ)))))
+    Sⁱ = ifelse(both_free, Sⁱ, ifelse(ice_lost, Sⁱ⁻, ifelse(ice_held, zero(Sⁱ), ifelse(liquid_lost, Sⁱ₃, ifelse(liquid_held, Sⁱ₄, Sⁱ)))))
+
+    return Sˡ, Sⁱ
 end
 
 struct FourCategories{L, I, R, S, C, V, A}
