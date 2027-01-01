@@ -141,6 +141,8 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     density_potential_temperature_perturbation :: CF
     momentum_perturbation :: MP
 
+    # Free from the end of a stage's loop to the start of the next, which zeroes them: other kernels may
+    # store in them in between.
     density_predictor :: CF
     density_potential_temperature_predictor :: CF
     previous_density_potential_temperature_perturbation :: CF
