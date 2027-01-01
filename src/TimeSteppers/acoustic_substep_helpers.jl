@@ -200,17 +200,20 @@ end
 function explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
     grid = model.grid
     arch = grid.architecture
-    Gⁿ = model.timestepper.Gⁿ
     prognostic = prognostic_fields(model)
 
     foreach_name(names) do name_val
         name = unval(name_val)
+        G = scalar_stage_forcing(model.timestepper, model, name)
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, name_position(name, keys(prognostic)))
-        launch_rk3_substep!(rounding, arch, grid, prognostic[name], U⁰[name], Gⁿ[name], kernel_Δt, key)
+        launch_rk3_substep!(rounding, arch, grid, prognostic[name], U⁰[name], G, kernel_Δt, key)
     end
 
     return nothing
 end
+
+# The forcing G of a scalar's explicit update. A time stepper may form part of it where the update reads it.
+scalar_stage_forcing(timestepper, model, name) = timestepper.Gⁿ[name]
 
 function scalar_implicit_steps!(requests, substepper, implicit_solver, closure, closure_fields, clock, model_fields,
                                 Δt, density)
