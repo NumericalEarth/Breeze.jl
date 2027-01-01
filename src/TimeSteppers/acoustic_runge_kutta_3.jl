@@ -169,6 +169,14 @@ AtmosphereModels.closure_prognostics_solved_first(::AtmosphereModel{<:Compressib
 
 @regional AcousticRungeKutta3
 
+function AtmosphereModels.validate_velocity_stepping(dynamics::CompressibleDynamics, timestepper)
+    timestepper isa AcousticRungeKutta3 ||
+        throw(ArgumentError("velocity-form momentum advection requires AcousticRungeKutta3 with CompressibleDynamics"))
+    dynamics isa TerrainCompressibleDynamics &&
+        throw(ArgumentError("velocity-form momentum advection does not support terrain-following coordinates yet"))
+    return nothing
+end
+
 # The substepper every `AcousticTimeStepper` drives, built from the model's prognostic fields.
 build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state = false) =
     AcousticSubstepper(grid, dynamics.time_discretization;

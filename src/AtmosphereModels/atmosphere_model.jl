@@ -381,6 +381,8 @@ function AtmosphereModel(grid;
     # What the closure keeps from stage to stage of a time stepper that recombines its stages.
     timestepper = materialize_closure_stage_storage(timestepper, closure_fields, closure, grid)
 
+    steps_velocity(materialized_advection.momentum) && validate_velocity_stepping(dynamics, timestepper)
+
     model = AtmosphereModel(arch,
                             grid,
                             clock,

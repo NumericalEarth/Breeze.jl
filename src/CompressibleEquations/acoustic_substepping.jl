@@ -2414,9 +2414,10 @@ post_recovery_halo_fields(damping, substepper) = (substepper.density_potential_t
 
 # `ThermalDivergenceDamping` differentiates (ρθ)′ − (ρθ)′ˢ⁻ horizontally, and reads no halo of
 # (ρθ)′ˢ⁻ before this fill.
+# A `NamedTuple`: a plain tuple of two scalars may be exchanged as a vector
 post_recovery_halo_fields(::ThermalDivergenceDamping, substepper) =
-    (substepper.density_potential_temperature_perturbation,
-     substepper.previous_density_potential_temperature_perturbation)
+    (ρθ′ = substepper.density_potential_temperature_perturbation,
+     ρθ′ˢ⁻ = substepper.previous_density_potential_temperature_perturbation)
 
 # Implicit-vertical-damping prefactors threaded into the column tridiag and
 # its RHS. Returns `(dᵐ⁺, dˢ⁻) = (ω, 1−ω) · α · Δz²` for
@@ -3408,6 +3409,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     arch = architecture(grid)
     FT = eltype(grid)
     constants = model.thermodynamic_constants
+    Uᴸ = velocity_start_state(model, Uᴸ) # `Uᴸ` itself unless the velocity is stepped
 
     # Substep count Nτ and size Δτ for this stage, which covers β·Δt (β = dᵢ of the outer tableau;
     # 1/3, 1/2, 1 under WS-RK3). The distribution decides how to split: ProportionalSubsteps fits
@@ -3456,6 +3458,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     remove_moisture_content!(substepper, model, Uᴸ, Δτ)
     finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ)
 
+    rescale_momentum_increments!(substepper, model) # no-op unless the velocity is stepped
+
     # Stage-end: recover the full prognostic state in-place. `model.dynamics.dry_density`,
     # `ρᵡ`, and `model.momentum.*` are still the stage-entry Uᴸ values here
     # (the substep loop only touched substepper.* perturbation fields). The
@@ -3482,7 +3486,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
 
     # Thread clock + model fields so time-dependent Open BCs on the recovered
     # prognostic state dispatch correctly in `getbc` (see #717).
-    fill_halo_regions!((model.dynamics.dry_density, ρᵡ), boundary_condition_args(model)...)
+    # A `NamedTuple`: a plain tuple of two scalars may be exchanged as a vector
+    fill_halo_regions!((ρᵈ = model.dynamics.dry_density, ρᵡ = ρᵡ), boundary_condition_args(model)...)
     fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
     AtmosphereModels.compute_velocities!(model; fill_momentum = false, fill_density = false) # filled just above
 

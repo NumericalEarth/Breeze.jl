@@ -114,6 +114,10 @@ end
 @inline Oceananigans.Advection.densityᶜᶜᶠ(i, j, k, grid, ρ::StageEndDensity) =
     ℑzᵃᵃᶠ(i, j, k, grid, ρ.stage_entry_density)
 
+# The density or densities an advection scheme's coefficients take, from the density `ρ` the solve is called
+# with and the operator's own, `nothing` when it defers to `ρ`
+@inline advection_densities(scheme, ρ, ρ_operator) = ρ
+
 # The implicit-advection contribution, which is present only for adaptive-implicit schemes.
 @inline density_weighted_advection_upper_diagonal(i, j, k, grid, scheme, w, Δt, ℓx, ℓy, ℓz, ρ) = zero(grid)
 @inline density_weighted_advection_lower_diagonal(i, j, k, grid, scheme, w, Δt, ℓx, ℓy, ℓz, ρ) = zero(grid)
@@ -306,7 +310,8 @@ end
                                          operator::DensityWeightedImplicitOperator, w, ρ, args...)
     ρ_diff = weighting_density(operator.density, ρ)
     du_diff = density_weighted_ivd_upper_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
-    du_adv  = density_weighted_advection_upper_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
+    ρ_adv   = advection_densities(operator.scheme, ρ, operator.density)
+    du_adv  = density_weighted_advection_upper_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ_adv)
     du_clo  = closure_implicit_upper_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
     return du_diff + du_adv + du_clo
 end
@@ -316,7 +321,8 @@ end
                                          operator::DensityWeightedImplicitOperator, w, ρ, args...)
     ρ_diff = weighting_density(operator.density, ρ)
     dl_diff = density_weighted_ivd_lower_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
-    dl_adv  = density_weighted_advection_lower_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
+    ρ_adv   = advection_densities(operator.scheme, ρ, operator.density)
+    dl_adv  = density_weighted_advection_lower_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ_adv)
     dl_clo  = closure_implicit_lower_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
     return dl_diff + dl_adv + dl_clo
 end
@@ -327,7 +333,8 @@ end
                                          top_bc, bottom_bc, immersed_bc, ϕ, args...)
     ρ_diff = weighting_density(operator.density, ρ)
     d_diff = density_weighted_ivd_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
-    d_adv  = density_weighted_advection_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
+    ρ_adv  = advection_densities(operator.scheme, ρ, operator.density)
+    d_adv  = density_weighted_advection_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ_adv)
     d_bc   = boundary_flux_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, top_bc, bottom_bc, immersed_bc, ϕ)
     d_clo  = closure_implicit_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
     return d_diff + d_adv + d_bc + d_clo

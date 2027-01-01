@@ -1,7 +1,23 @@
 module Advection
 
 export div_ρUc,
-       bottom_advective_tracer_flux
+       bottom_advective_tracer_flux,
+       VelocityVectorInvariant,
+       VelocityWENOVectorInvariant,
+       CubedSphereVelocityVectorInvariant,
+       MomentumCoupledVelocityVectorInvariant,
+       MomentumCoupledVelocityWENOVectorInvariant,
+       CompressibleVectorInvariant,
+       CompressibleWENOVectorInvariant,
+       SplitVerticalAdvection,
+       UnsplitVerticalAdvection,
+       CornerVorticityPairing,
+       UpwindVorticityPairing,
+       UnpairedVorticityUpwinding,
+       MomentumStencil,
+       ScaledSelfStencil,
+       GradientFormUpwinding,
+       AveragedVorticityPairing
 
 using Oceananigans.Advection:
     Advection as OceananigansAdvection,
@@ -297,5 +313,10 @@ function sedimenting_bottom_flux_field(model, mass_fraction)
 end
 
 include("face_flux_scalar_advection.jl")
+
+include("velocity_form_vector_invariant.jl")
+include("cubed_sphere_velocity_invariant.jl")
+include("momentum_coupled_velocity_form.jl")
+include("compressible_vector_invariant.jl")
 
 end # module

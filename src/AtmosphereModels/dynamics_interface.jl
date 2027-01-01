@@ -548,6 +548,7 @@ Adapt.adapt_structure(to, s::SlowDynamics) = SlowDynamics(adapt(to, s.dynamics))
 
 # Forward continuity_density to the wrapped dynamics
 @inline continuity_density(s::SlowDynamics) = continuity_density(s.dynamics)
+@inline advecting_vertical_velocity(s::SlowDynamics, velocities) = advecting_vertical_velocity(s.dynamics, velocities)
 
 # Fast terms return zero for slow dynamics
 @inline x_pressure_gradient(i, j, k, grid, ::SlowDynamics) = zero(grid)
