@@ -238,7 +238,7 @@ export
     ImmersedBoundaryGrid, GridFittedBottom, PartialCellBottom, ImmersedBoundaryCondition,
     Distributed, Partition,
     Centered, UpwindBiased, WENO, FluxFormAdvection,
-    VelocityVectorInvariant, VelocityWENOVectorInvariant, CubedSphereVelocityVectorInvariant,
+    VelocityVectorInvariant, VelocityWENOVectorInvariant,
     MomentumCoupledVelocityVectorInvariant, MomentumCoupledVelocityWENOVectorInvariant,
     CompressibleVectorInvariant, CompressibleWENOVectorInvariant, SplitVerticalAdvection, UnsplitVerticalAdvection,
     CornerVorticityPairing, UpwindVorticityPairing,

@@ -4,7 +4,6 @@ export div_ρUc,
        bottom_advective_tracer_flux,
        VelocityVectorInvariant,
        VelocityWENOVectorInvariant,
-       CubedSphereVelocityVectorInvariant,
        MomentumCoupledVelocityVectorInvariant,
        MomentumCoupledVelocityWENOVectorInvariant,
        CompressibleVectorInvariant,
@@ -304,7 +303,6 @@ function AtmosphereModels.bottom_precipitation_flux(model, microphysics)
 end
 
 include("velocity_form_vector_invariant.jl")
-include("cubed_sphere_velocity_invariant.jl")
 include("momentum_coupled_velocity_form.jl")
 include("compressible_vector_invariant.jl")
 
