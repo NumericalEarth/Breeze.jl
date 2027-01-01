@@ -42,43 +42,36 @@ end
 ##### SSP RK3 stages as one traced loop
 #####
 
-# The three stages are traced once, as one loop body, rather than unrolled, so the compiled program
-# holds one copy of the stage instead of three. Enzyme-JAX unrolls loops of up to 4 iterations by
-# default: compile with `Reactant.CompileOptions(; unroll_threshold = 2)` to keep this one.
+# The first two stages are traced once, as one loop body, rather than unrolled, and the last stage
+# after the loop, so the compiled program holds two copies of the stage instead of three. Enzyme-JAX
+# unrolls loops of up to 4 iterations by default: compile with
+# `Reactant.CompileOptions(; unroll_threshold = 2)` to keep this one.
+#
+# The last stage is outside the loop because no `update_state!` follows it before the end of the
+# step. Skipping that update with a traced conditional inside the loop body instead makes the
+# reverse pass cache every intermediate of the conditional's branch, for every stage.
 function OceananigansTimeSteppers.time_step!(model::ReactantSSPRungeKutta3Model, Δt; callbacks=[])
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
-    ts = model.timestepper
-    α¹ = ts.α¹
-    α² = ts.α²
-    α³ = ts.α³
-    c¹, c² = TimeSteppers.stage_abscissae(ts)  # = 1, 1/2
     tⁿ⁺¹ = next_time(model.clock, Δt)
 
     store_initial_state!(model)
 
-    @trace mincut=true checkpointing=false track_numbers=false for stage in 1:3
-        α = ifelse(stage == 1, α¹, ifelse(stage == 2, α², α³))
-
-        compute_flux_bc_tendencies!(model)
-        compute_closure_tendencies!(model)
-        ssp_rk3_substep!(model, Δt, α)
-
-        compute_pressure_correction!(model, α * Δt)
-        make_pressure_correction!(model, α * Δt)
-
-        # Stage 2 steps back to tⁿ + Δt/2, the abscissa of u^(2); stage 3 lands on tⁿ⁺¹ exactly.
-        final_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
-        stage_Δt = ifelse(stage == 1, c¹ * Δt, ifelse(stage == 2, (c² - c¹) * Δt, final_Δt))
-        tick_stage!(model.clock, stage_Δt)
+    @trace mincut=true checkpointing=false track_numbers=false for stage in 1:2
+        ssp_rk3_stage!(model, Δt, stage, tⁿ⁺¹)
 
         # Solves no radiation: the clock's stage is untraced and reads 2 while the body is traced
-        # (see `update_radiation!`). The last stage skips it: the update after the loop, from the
-        # state the next step starts from, builds the next step's first-stage tendencies.
-        @trace track_numbers=false if stage < 3
-            update_state!(model, callbacks; compute_tendencies = true)
-        end
+        # (see `update_radiation!`). Called without `compute_tendencies = true`, which is the
+        # default: the variables of a traced loop body are untyped when Julia infers it, and the
+        # keyword call matches few enough methods for inference to follow them with abstract
+        # types, deep enough to overflow the stack on Julia 1.11 (JuliaLang/julia#54998).
+        update_state!(model, callbacks)
     end
+
+    # The last stage: the update after it is the one that ends the step, below. It is traced with
+    # the (untraced) clock stage the loop body was traced with, so every stage reads the same one.
+    model.clock.stage = 1
+    ssp_rk3_stage!(model, Δt, last_stage(3), tⁿ⁺¹)
 
     # The bookkeeping of the three-argument `tick_stage!` that ends the unrolled step.
     model.clock.iteration += 1
@@ -104,6 +97,30 @@ function OceananigansTimeSteppers.time_step!(model::ReactantSSPRungeKutta3Model,
     return nothing
 end
 
+# A stage of SSP RK3 and the clock's tick to the next one, for a traced `stage`
+function ssp_rk3_stage!(model, Δt, stage, tⁿ⁺¹)
+    ts = model.timestepper
+    c¹, c² = TimeSteppers.stage_abscissae(ts)  # = 1, 1/2
+    α = ifelse(stage == 1, ts.α¹, ifelse(stage == 2, ts.α², ts.α³))
+
+    compute_flux_bc_tendencies!(model)
+    compute_closure_tendencies!(model)
+    ssp_rk3_substep!(model, Δt, α)
+
+    compute_pressure_correction!(model, α * Δt)
+    make_pressure_correction!(model, α * Δt)
+
+    # Stage 2 steps back to tⁿ + Δt/2, the abscissa of u^(2); stage 3 lands on tⁿ⁺¹ exactly.
+    final_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
+    stage_Δt = ifelse(stage == 1, c¹ * Δt, ifelse(stage == 2, (c² - c¹) * Δt, final_Δt))
+    tick_stage!(model.clock, stage_Δt)
+
+    return nothing
+end
+
+# The stage after the loop, traced as the loop's stages are so that it runs the same methods
+last_stage(stage) = convert(TracedRNumber{Int}, stage)
+
 #####
 ##### Wicker–Skamarock acoustic RK3 stages as one traced loop
 #####
@@ -114,8 +131,9 @@ const ReactantAcousticRungeKutta3Model =
     AtmosphereModel{<:CompressibleDynamics, <:Any, <:ReactantState,
                     <:AcousticRungeKutta3{<:Any, <:Any, <:Any, <:Any, <:Any, <:RoundToNearest}}
 
-# The three stages of `time_step!(::CompressibleAcousticModel, Δt)`, traced once as one loop body
-# as for SSP RK3 above. The stage fraction β and so the stage's acoustic substep count are traced.
+# The stages of `time_step!(::CompressibleAcousticModel, Δt)`: the first two traced once as one
+# loop body and the last after the loop, as for SSP RK3 above. The stage fraction β and so the
+# stage's acoustic substep count are traced.
 #
 # The clock's stage is untraced, so code inside a stage that reads `clock.stage` sees the value it
 # had when the body was traced, for all three stages: the adaptive-implicit split time step
@@ -126,30 +144,21 @@ const ReactantAcousticRungeKutta3Model =
 function OceananigansTimeSteppers.time_step!(model::ReactantAcousticRungeKutta3Model, Δt; callbacks=[])
     maybe_prepare_first_time_step!(model, Δt, callbacks)
 
-    ts = model.timestepper
-    β₁ = ts.β₁
-    β₂ = ts.β₂
-    β₃ = ts.β₃
     tⁿ⁺¹ = next_time(model.clock, Δt)
 
     store_initial_state!(model)
-    freeze_linearization_state!(ts.substepper, model)
+    freeze_linearization_state!(model.timestepper.substepper, model)
 
-    @trace mincut=true checkpointing=false track_numbers=false for stage in 1:3
-        β = ifelse(stage == 1, β₁, ifelse(stage == 2, β₂, β₃))
-        acoustic_rk3_substep!(model, Δt, β, RoundToNearest(), callbacks)
+    @trace mincut=true checkpointing=false track_numbers=false for stage in 1:2
+        acoustic_rk3_stage!(model, Δt, stage, tⁿ⁺¹, callbacks)
 
-        # Stages 1 and 2 tick to the next stage's abscissa; stage 3 lands on tⁿ⁺¹ exactly.
-        final_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
-        stage_Δt = ifelse(stage == 1, β₁ * Δt, ifelse(stage == 2, (β₂ - β₁) * Δt, final_Δt))
-        tick_stage!(model.clock, stage_Δt)
-
-        # Solves no radiation and skips the last stage, as for SSP RK3 above
-        @trace track_numbers=false if stage < 3
-            update_state!(model, callbacks; compute_tendencies = true)
-            cache_transport_velocity!(model)
-        end
+        # Solves no radiation and passes no keyword, as for SSP RK3 above
+        update_state!(model, callbacks)
+        cache_transport_velocity!(model)
     end
+
+    model.clock.stage = 1 # as for SSP RK3 above
+    acoustic_rk3_stage!(model, Δt, last_stage(3), tⁿ⁺¹, callbacks)
 
     # The bookkeeping of the three-argument `tick_stage!` in `complete_acoustic_time_step!`;
     # `+ zero(Δt)` as for SSP RK3 above.
@@ -168,14 +177,28 @@ function OceananigansTimeSteppers.time_step!(model::ReactantAcousticRungeKutta3M
     return nothing
 end
 
+# A stage of the acoustic RK3 and the clock's tick to the next one, for a traced `stage`
+function acoustic_rk3_stage!(model, Δt, stage, tⁿ⁺¹, callbacks)
+    ts = model.timestepper
+    β = ifelse(stage == 1, ts.β₁, ifelse(stage == 2, ts.β₂, ts.β₃))
+    acoustic_rk3_substep!(model, Δt, β, RoundToNearest(), callbacks)
+
+    # Stages 1 and 2 tick to the next stage's abscissa; stage 3 lands on tⁿ⁺¹ exactly.
+    final_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
+    stage_Δt = ifelse(stage == 1, ts.β₁ * Δt, ifelse(stage == 2, (ts.β₂ - ts.β₁) * Δt, final_Δt))
+    tick_stage!(model.clock, stage_Δt)
+
+    return nothing
+end
+
 #####
 ##### Two-register MultirateInfinitesimalStep stages as one traced loop
 #####
 
 # Two-register tableaux (`:ConvexLinearMIS3`–`:ConvexLinearMIS6`, `:LowStorageMIS52`,
 # `:WickerSkamarock3`) with round-to-nearest carry uniform types across every stage once the stage
-# index and coefficients are traced, so all `s` stages trace once as one loop body instead of
-# unrolling `s` copies of the stage.
+# index and coefficients are traced, so the first `s - 1` stages trace once as one loop body, and
+# the last stage after the loop (as for SSP RK3 above), instead of unrolling `s` copies of the stage.
 const ReactantTwoRegisterMISModel =
     AtmosphereModel{<:CompressibleDynamics, <:Any, <:ReactantState,
                     <:MultirateInfinitesimalStep{<:Any, <:TwoRegisterStorage, <:Any, <:Any, <:Any, <:Any, <:RoundToNearest}}
@@ -249,37 +272,24 @@ function OceananigansTimeSteppers.time_step!(model::ReactantTwoRegisterMISModel,
     prepare_multirate_step!(model, stage_Δt, callbacks)
 
     ts = model.timestepper
-    (; c, d) = ts.tableau
-    s = length(d)
-    d_tuple = Tuple(d)
-    Δc_tuple = ntuple(i -> i == 1 ? c[1] : c[i] - c[i - 1], s)
+    s = length(ts.tableau.d)
     tⁿ⁺¹ = next_time(model.clock, Δt)
 
     store_outer_step_state!(ts, model)
     store_step_start_state!(ts.step_start, model)
     freeze_linearization_state!(ts.substepper, model)
 
-    @trace mincut=true checkpointing=false track_numbers=false for stage in 1:s
-        set_multirate_stage!(ts, stage, stage_Δt)
-        dᵢ = select_stage_value(stage, d_tuple)
-        acoustic_rk3_substep!(model, Δt, dᵢ, RoundToNearest(), callbacks)
+    # The first s - 1 stages as one loop body and the last after the loop, as for SSP RK3 above
+    @trace mincut=true checkpointing=false track_numbers=false for stage in 1:(s - 1)
+        multirate_stage!(model, Δt, stage_Δt, stage, tⁿ⁺¹, callbacks)
 
-        # Advance the stage before the tendencies of the next one are built. Those built after
-        # the last stage feed stage 1 of the next step, with the current Δt.
-        set_multirate_stage!(ts, ifelse(stage < s, stage + 1, 1), stage_Δt)
-
-        # Stages 1 .. s - 1 tick to the next stage's abscissa; stage s lands on tⁿ⁺¹ exactly.
-        Δc = select_stage_value(stage, Δc_tuple)
-        final_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
-        tick_Δt = ifelse(stage < s, Δc * Δt, final_Δt)
-        tick_stage!(model.clock, tick_Δt)
-
-        # Solves no radiation and skips the last stage, as for SSP RK3 above
-        @trace track_numbers=false if stage < s
-            update_state!(model, callbacks; compute_tendencies = true)
-            cache_transport_velocity!(model)
-        end
+        # Solves no radiation and passes no keyword, as for SSP RK3 above
+        update_state!(model, callbacks)
+        cache_transport_velocity!(model)
     end
+
+    model.clock.stage = 1 # as for SSP RK3 above
+    multirate_stage!(model, Δt, stage_Δt, last_stage(s), tⁿ⁺¹, callbacks)
 
     # The bookkeeping of `complete_acoustic_time_step!`; `+ zero(Δt)` as for SSP RK3 above.
     model.clock.iteration += 1
@@ -296,6 +306,29 @@ function OceananigansTimeSteppers.time_step!(model::ReactantTwoRegisterMISModel,
     update_state!(model, callbacks; compute_tendencies = !deferred)
     deferred || cache_transport_velocity!(model)
     step_lagrangian_particles!(model, Δt)
+
+    return nothing
+end
+
+# A stage of the multirate step and the clock's tick to the next one, for a traced `stage`
+function multirate_stage!(model, Δt, stage_Δt, stage, tⁿ⁺¹, callbacks)
+    ts = model.timestepper
+    (; c, d) = ts.tableau
+    s = length(d)
+
+    set_multirate_stage!(ts, stage, stage_Δt)
+    dᵢ = select_stage_value(stage, Tuple(d))
+    acoustic_rk3_substep!(model, Δt, dᵢ, RoundToNearest(), callbacks)
+
+    # Advance the stage before the tendencies of the next one are built. Those built after
+    # the last stage feed stage 1 of the next step, with the current Δt.
+    set_multirate_stage!(ts, ifelse(stage < s, stage + 1, 1), stage_Δt)
+
+    # Stages 1 .. s - 1 tick to the next stage's abscissa; stage s lands on tⁿ⁺¹ exactly.
+    Δc = select_stage_value(stage, ntuple(i -> i == 1 ? c[1] : c[i] - c[i - 1], s))
+    final_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
+    tick_Δt = ifelse(stage < s, Δc * Δt, final_Δt)
+    tick_stage!(model.clock, tick_Δt)
 
     return nothing
 end
