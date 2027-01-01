@@ -1865,6 +1865,10 @@ end
 @regional TransientPartitionedTendencySplit
 @regional MassConsistentScalarTendencies
 @regional SplitScalarTendencies
+@regional PartitionedTendencySplit
+@regional StageEntryForceSplit
+@regional SecondStageCorrectionMassFlux
+@regional MassConsistentVelocity
 
 #####
 ##### Time stepping
