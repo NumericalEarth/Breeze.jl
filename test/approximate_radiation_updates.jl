@@ -181,6 +181,36 @@ end
     end
 end
 
+@testset "A radiation solve writes only the faces of the grid: $(nameof(typeof(wavelength_integration))) [$(FT)]" for FT in test_float_types(),
+        wavelength_integration in (DeferredWavelengthIntegration(), InlineWavelengthIntegration())
+
+    Oceananigans.defaults.FloatType = FT
+    grid = radiation_column_grid(FT, 16, 10kilometers)
+    T₀ = Field{Center, Center, Nothing}(grid)
+    set!(T₀, 300)
+    model = radiating_column(grid; optics = EcCKDOptics(; wavelength_integration), surface_temperature = T₀,
+                             solar_position = FixedCosineZenith(0.6))
+    radiation = model.radiation
+    updates = radiation.approximate_updates
+    fields = (radiation.upwelling_longwave_flux, radiation.downwelling_longwave_flux,
+              radiation.upwelling_shortwave_flux, radiation.downwelling_shortwave_flux,
+              updates.upwelling_longwave_response, updates.downwelling_longwave_response)
+
+    # Levels below and above the faces of the grid hold a sentinel, which the solve must leave alone
+    sentinel = FT(-999)
+    foreach(field -> fill!(parent(field), sentinel), fields)
+    _update_radiation!(radiation, model)
+
+    Hz, Nz = grid.Hz, size(grid, 3)
+    for field in fields
+        levels = Array(parent(field))
+        @test size(levels, 3) == Nz + 1 + 2Hz
+        @test all(==(sentinel), levels[:, :, 1:Hz])
+        @test all(==(sentinel), levels[:, :, Hz+Nz+2:end])
+        @test !any(==(sentinel), Array(interior(field)))
+    end
+end
+
 @testset "Approximate radiation updates between solves [$(FT)]" for FT in test_float_types()
     Oceananigans.defaults.FloatType = FT
 
