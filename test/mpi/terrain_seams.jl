@@ -5,8 +5,7 @@
 ##### advection and a turbulence closure on a `Distributed` grid, and compares the reconstructed
 ##### global solution with the same simulation on a single (serial) grid. Values read across a seam
 ##### between ranks that are neither computed nor exchanged make the two runs differ there:
-##### momentum tendencies on the face past the interior (read by the terrain slow vertical-momentum
-##### tendency), the bottom and top flux boundary conditions on that face, and closure fields in the
+##### the horizontal momentum on the face past the interior (read by the terrain flux), the bottom and top flux boundary conditions on that face, and closure fields in the
 ##### halos (read by the closure fluxes).
 #####
 

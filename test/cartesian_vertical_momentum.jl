@@ -2,16 +2,15 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: field_advection_scheme, thermodynamic_density, thermodynamic_density_name
-using Breeze.CompressibleEquations: AdjointPressureFlux, CartesianVerticalMomentum, TerrainRelativeFlux,
-                                    SeparateColumnLaunches, TwoSweepColumn, ThreeSweepColumn, NoTerrainProjection,
+using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateColumnLaunches, TwoSweepColumn, ThreeSweepColumn,
                                     FusedHorizontalMomentumUpdate, LaunchConfiguration, prepare_fused_horizontal_momentum_update!,
                                     fused_update_columns, fused_stage_damping, refresh_linearization_basic_state!,
                                     acoustic_substep!, acoustic_recovered_vertical_momentum,
                                     factor_implicit_advection!, factor_vertical_solver!,
-                                    launch_acoustic_predictors!, regional_substep_view, substep_ordering,
+                                    launch_acoustic_predictors!, regional_substep_view,
                                     TerrainAddedMass, added_mass_ratio, terrain_added_mass, terrain_added_mass_coefficient,
                                     added_mass_slope_threshold
-using Breeze.TerrainFollowingDiscretization: SlopeOutsideInterpolation
+using Breeze.TerrainFollowingDiscretization: SlopeOutsideInterpolation, SlopeInsideInterpolation
 using Breeze.Thermodynamics: dry_air_gas_constant
 using GPUArraysCore: @allowscalar
 using Oceananigans
@@ -23,15 +22,14 @@ using Statistics: mean
 using Test
 
 #####
-##### `CartesianVerticalMomentum` advances the Cartesian (ρw)′ with vertical forces only and takes
+##### Over terrain the substeps advance the Cartesian (ρw)′ with vertical forces only and take
 ##### the flux through the coordinate surfaces from the horizontal momentum the substep has already
-##### advanced (the ordering of WRF and ICON). It is selected with `substep_ordering`, for either
-##### terrain discretization and either column solve.
+##### advanced, for every terrain discretization and every column solve.
 #####
 
-const pairings = (default = SlopeOutsideInterpolation(), adjoint = AdjointPressureFlux())
+const pairings = (default = SlopeOutsideInterpolation(), inside = SlopeInsideInterpolation(), adjoint = AdjointPressureFlux())
 
-function ordering_grid(FT, hill; Nx = 8, Ny = 6, Nz = 6, bounded = false, Lx = 10000, Lz = 5000)
+function substep_grid(FT, hill; Nx = 8, Ny = 6, Nz = 6, bounded = false, Lx = 10000, Lz = 5000)
     lateral = bounded ? Bounded : Periodic
     z_faces = FT[Lz * (k / Nz)^1.3 for k in 0:Nz]
     z = TerrainFollowingVerticalDiscretization(z_faces; formulation = LinearDecay())
@@ -44,14 +42,14 @@ end
 flat(x, y) = zero(x)
 bump(x, y) = 400 * exp(-((x - 600)^2 + (y + 400)^2) / 2000^2)
 
-function ordering_model(FT, grid; pairing, ordering, column_solve = SeparateColumnLaunches(), damped = true,
+function substep_model(FT, grid; pairing, column_solve = SeparateColumnLaunches(), damped = true,
                         implicit_advection = false, timestepper = :AcousticRungeKutta3, moist = false,
                         forward_weight = 0.65, launch_configuration = nothing, degree = 1,
                         timestepper_kwargs = NamedTuple())
     damping = damped ? ThermalDivergenceDamping(coefficient = FT(0.1), damp_vertical = true) : NoDivergenceDamping()
     sponge = damped ? UpperSponge(damping_rate = 0.2, depth = 2000) : nothing
     time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge, column_solve, forward_weight,
-                                                          substep_ordering = ordering, launch_configuration)
+                                                          launch_configuration)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization = pairing,
                                     reference_potential_temperature = 300)
     advection = implicit_advection ?
@@ -123,60 +121,15 @@ end
 total_mass(model) = @allowscalar sum(Array(interior(model.dynamics.dry_density)) .*
                                      [Vᶜᶜᶜ(i, j, k, model.grid) for i in 1:model.grid.Nx, j in 1:model.grid.Ny, k in 1:model.grid.Nz])
 
-@testset "substep_ordering keyword" begin
-    @test SplitExplicitTimeDiscretization().substep_ordering isa TerrainRelativeFlux
-    @test SplitExplicitTimeDiscretization(substep_ordering = CartesianVerticalMomentum()).substep_ordering isa CartesianVerticalMomentum
-    @test_throws ArgumentError SplitExplicitTimeDiscretization(substep_ordering = :cartesian)
+# The column solve over terrain is that of a grid without terrain, in either form
+@testset "TwoSweepColumn matches SeparateColumnLaunches over terrain [$FT, $name]" for
+        (FT, name) in test_sweep([(Float32, :adjoint), (Float64, :inside), (Float64, :default), (Float64, :adjoint), (Float32, :default), (Float32, :inside)];
+                                 representatives = gpu_or_cpu(1, 3))
 
-    # Only terrain dynamics take the ordering: elsewhere the two are the same scheme
-    FT = Float64
-    cartesian = SplitExplicitTimeDiscretization(FT; substep_ordering = CartesianVerticalMomentum())
-    box = RectilinearGrid(default_arch, FT; size = (8, 8, 8), halo = (5, 5, 5), x = (0, 1e3), y = (0, 1e3), z = (0, 1e3))
-    model = AtmosphereModel(box; dynamics = CompressibleDynamics(cartesian))
-    @test substep_ordering(model.dynamics) isa TerrainRelativeFlux
-
-    grid = ordering_grid(FT, bump)
-    model = ordering_model(FT, grid; pairing = pairings.default, ordering = CartesianVerticalMomentum())
-    @test substep_ordering(model.dynamics) isa CartesianVerticalMomentum
-    @test isnothing(model.timestepper.substepper.perturbation_pressure_gradient) # no stored gradients
-end
-
-# Without terrain the terrain flux operator vanishes and the two orderings are the same algebra.
-# Each member compiles its own models: two representatives by default, all with BREEZE_TEST_EXHAUSTIVE.
-# Float32 is included because the equality is one of rounding: the terrain terms must vanish exactly.
-flat_sweep = [(FT, name, column_solve, timestepper)
-              for timestepper in (:MultirateInfinitesimalStep, :AcousticRungeKutta3),
-                  column_solve in (TwoSweepColumn(), SeparateColumnLaunches()),
-                  name in (:adjoint, :default), FT in (Float64, Float32)][:]
-flat_sweep = exhaustive_tests() ? flat_sweep : flat_sweep[gpu_or_cpu([length(flat_sweep)], [1, length(flat_sweep)])]
-
-@testset "Orderings agree over flat terrain [$FT, $name, $(nameof(typeof(column_solve))), $timestepper]" for
-        (FT, name, column_solve, timestepper) in flat_sweep
-
-    grid = ordering_grid(FT, flat; bounded = name === :default)
-    kw = (; pairing = pairings[name], column_solve, timestepper, implicit_advection = true)
-    relative = ordering_model(FT, grid; ordering = TerrainRelativeFlux(), kw...)
-    cartesian = ordering_model(FT, grid; ordering = CartesianVerticalMomentum(), kw...)
-
-    for _ in 1:3
-        time_step!(relative, 2)
-        time_step!(cartesian, 2)
-    end
-
-    a, b = snapshot(prognostic_state(cartesian)), snapshot(prognostic_state(relative))
-    report_difference("flat $FT $name $(nameof(typeof(column_solve))) $timestepper", a, b)
-    @test maximum(abs, interior(relative.momentum.ρw)) > 0.1
-    @test same_arithmetic(a, b, FT)
-end
-
-# The column of the Cartesian ordering is that of a grid without terrain, in either form
-@testset "TwoSweepColumn matches SeparateColumnLaunches with CartesianVerticalMomentum [$FT, $name]" for
-        (FT, name) in test_sweep([(Float32, :adjoint), (Float64, :default), (Float64, :adjoint), (Float32, :default)]; representatives = gpu_or_cpu(1, 2))
-
-    grid = ordering_grid(FT, bump; bounded = name === :default)
-    kw = (; pairing = pairings[name], ordering = CartesianVerticalMomentum(), implicit_advection = true)
-    separate = ordering_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
-    two_sweep = ordering_model(FT, grid; column_solve = TwoSweepColumn(), kw...)
+    grid = substep_grid(FT, bump; bounded = name === :default)
+    kw = (; pairing = pairings[name], implicit_advection = true)
+    separate = substep_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
+    two_sweep = substep_model(FT, grid; column_solve = TwoSweepColumn(), kw...)
 
     for _ in 1:3
         time_step!(separate, 2)
@@ -196,14 +149,15 @@ three_sweep_cases = [(FT, name, implicit_advection, bounded)
                      for bounded in (true, false), implicit_advection in (true, false),
                          name in (:adjoint, :default), FT in (Float64, Float32)][:]
 three_sweep_cases = exhaustive_tests() ? three_sweep_cases : three_sweep_cases[gpu_or_cpu([1, 10], [1, 4, 7, 10])]
+push!(three_sweep_cases, (Float64, :inside, true, true))
 
 @testset "ThreeSweepColumn matches SeparateColumnLaunches [$FT, $name, implicit advection = $implicit_advection, bounded = $bounded]" for
         (FT, name, implicit_advection, bounded) in three_sweep_cases
 
-    grid = ordering_grid(FT, bump; bounded)
-    kw = (; pairing = pairings[name], ordering = CartesianVerticalMomentum(), implicit_advection)
-    separate = ordering_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
-    three_sweep = ordering_model(FT, grid; column_solve = ThreeSweepColumn(), kw...)
+    grid = substep_grid(FT, bump; bounded)
+    kw = (; pairing = pairings[name], implicit_advection)
+    separate = substep_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
+    three_sweep = substep_model(FT, grid; column_solve = ThreeSweepColumn(), kw...)
     start = snapshot(prognostic_state(separate))
 
     for _ in 1:3
@@ -227,14 +181,14 @@ end
 steep_bump(x, y) = 3 * bump(x, y)
 
 @testset "Column solves agree with the added mass of steep terrain [$FT, $name, bounded = $bounded]" for
-        (FT, name, bounded) in test_sweep([(Float64, :adjoint, true), (Float64, :default, false), (Float32, :adjoint, false)];
-                                          representatives = gpu_or_cpu(1, 2))
+        (FT, name, bounded) in test_sweep([(Float64, :adjoint, true), (Float64, :default, false), (Float64, :inside, false), (Float32, :adjoint, false)];
+                                          representatives = gpu_or_cpu(1, 3))
 
-    grid = ordering_grid(FT, steep_bump; bounded)
-    kw = (; pairing = pairings[name], ordering = CartesianVerticalMomentum(), implicit_advection = true)
-    separate = ordering_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
-    two_sweep = ordering_model(FT, grid; column_solve = TwoSweepColumn(), kw...)
-    three_sweep = ordering_model(FT, grid; column_solve = ThreeSweepColumn(), kw...)
+    grid = substep_grid(FT, steep_bump; bounded)
+    kw = (; pairing = pairings[name], implicit_advection = true)
+    separate = substep_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
+    two_sweep = substep_model(FT, grid; column_solve = TwoSweepColumn(), kw...)
+    three_sweep = substep_model(FT, grid; column_solve = ThreeSweepColumn(), kw...)
     @test all(model.timestepper.substepper.added_mass isa TerrainAddedMass for model in (separate, two_sweep, three_sweep))
 
     for _ in 1:3, model in (separate, two_sweep, three_sweep)
@@ -255,7 +209,7 @@ end
 
 @testset "Arrays with a shared layout read and write the same elements" begin
     CE = Breeze.CompressibleEquations
-    grid = ordering_grid(Float64, bump; bounded = true)
+    grid = substep_grid(Float64, bump; bounded = true)
     for field in (CenterField(grid), XFaceField(grid), YFaceField(grid), ZFaceField(grid))
         parent(field) .= reshape(1:length(parent(field)), size(parent(field)))
         shared = CE.share_layout(CE.index_layout(field.data), field.data)
@@ -269,63 +223,28 @@ end
     @test !CE.have_same_layout(CenterField(grid), XFaceField(grid))
 end
 
-@testset "ThreeSweepColumn over terrain requires CartesianVerticalMomentum" begin
-    grid = ordering_grid(Float64, bump)
-    model = ordering_model(Float64, grid; pairing = pairings.default, ordering = TerrainRelativeFlux(),
-                           column_solve = ThreeSweepColumn())
-    @test_throws ArgumentError time_step!(model, 2)
-end
+ground_sweep = [(FT, name, timestepper, moist)
+                for (timestepper, moist) in ((:MultirateInfinitesimalStep, true), (:AcousticRungeKutta3, false)),
+                    name in (:adjoint, :default, :inside), FT in (Float64, Float32)][:]
+ground_sweep = exhaustive_tests() ? ground_sweep : ground_sweep[gpu_or_cpu([1], [1, 5, length(ground_sweep) - 2])]
 
-# `TwoSweepColumn` with the cached forces of `AdjointPressureFlux` and the default ordering
-@testset "TwoSweepColumn matches SeparateColumnLaunches with AdjointPressureFlux [$FT]" for FT in test_sweep((Float32, Float64))
-    grid = ordering_grid(FT, bump)
-    kw = (; pairing = pairings.adjoint, ordering = TerrainRelativeFlux())
-    separate = ordering_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
-    two_sweep = ordering_model(FT, grid; column_solve = TwoSweepColumn(), kw...)
+@testset "No flow through the ground, and mass is conserved [$FT, $name, $timestepper, moist = $moist]" for
+        (FT, name, timestepper, moist) in ground_sweep
 
-    for _ in 1:3
-        time_step!(separate, 2)
-        time_step!(two_sweep, 2)
-    end
+    grid = substep_grid(FT, bump; bounded = name === :default && !moist)
+    model = substep_model(FT, grid; pairing = pairings[name], timestepper, moist)
 
-    a, b = snapshot(prognostic_state(two_sweep)), snapshot(prognostic_state(separate))
-    report_difference("two-sweep − separate $FT adjoint relative", a, b)
-    @test same_arithmetic(a, b, FT)
-end
-
-# Over terrain the orderings are different schemes that agree to the order of the substep.
-close_sweep = [(FT, name, timestepper, moist)
-               for (timestepper, moist) in ((:MultirateInfinitesimalStep, true), (:AcousticRungeKutta3, false)),
-                   name in (:adjoint, :default), FT in (Float64, Float32)][:]
-close_sweep = exhaustive_tests() ? close_sweep : close_sweep[gpu_or_cpu([1], [1, length(close_sweep)])]
-
-@testset "Orderings stay close over terrain [$FT, $name, $timestepper, moist = $moist]" for
-        (FT, name, timestepper, moist) in close_sweep
-
-    grid = ordering_grid(FT, bump; bounded = name === :default && !moist)
-    kw = (; pairing = pairings[name], timestepper, moist)
-    relative = ordering_model(FT, grid; ordering = TerrainRelativeFlux(), kw...)
-    cartesian = ordering_model(FT, grid; ordering = CartesianVerticalMomentum(), kw...)
-    start = snapshot(prognostic_state(relative))
-
-    M₀ = total_mass(cartesian)
+    M₀ = total_mass(model)
     for _ in 1:5
-        time_step!(relative, 2)
-        time_step!(cartesian, 2)
+        time_step!(model, 2)
     end
 
-    a, b = snapshot(prognostic_state(cartesian)), snapshot(prognostic_state(relative))
-    report_difference("terrain $FT $name $timestepper", a, b)
+    a = snapshot(prognostic_state(model))
     @test all(all(isfinite, x) for x in a)
-    # relative to how far the state has moved
-    for n in (:ρθ, :ρu, :ρw)
-        @test maximum(abs, a[n] .- b[n]) < 0.05 * maximum(abs, b[n] .- start[n])
-    end
-
-    # No flow through the ground, and (periodic) mass conserved
-    @test maximum(abs, interior(cartesian.dynamics.contravariant_vertical_momentum)[:, :, 1]) ≤ 100 * eps(FT)
+    @test maximum(abs, a.ρw) > 0.1
+    @test maximum(abs, interior(model.dynamics.contravariant_vertical_momentum)[:, :, 1]) ≤ 100 * eps(FT)
     if topology(grid, 1) === Periodic
-        M = total_mass(cartesian)
+        M = total_mass(model)
         @test M ≈ M₀ rtol = 100 * eps(FT)
     end
 end
@@ -366,8 +285,8 @@ fused_update_cases = exhaustive_tests() ? fused_update_cases : fused_update_case
         (FT, sides, formulation, damped, timestepper) in fused_update_cases
 
     grid = fused_update_grid(FT, sides, formulation)
-    kw = (; pairing = pairings.adjoint, ordering = CartesianVerticalMomentum(), damped, timestepper)
-    reference = ordering_model(FT, grid; kw...)
+    kw = (; pairing = pairings.adjoint, damped, timestepper)
+    reference = substep_model(FT, grid; kw...)
     for _ in 1:3
         time_step!(reference, 2)
     end
@@ -375,7 +294,7 @@ fused_update_cases = exhaustive_tests() ? fused_update_cases : fused_update_case
     @test maximum(abs, b.ρw) > 0.1
 
     for (form, launch_configuration) in pairs(fused_updates)
-        model = ordering_model(FT, grid; launch_configuration, kw...)
+        model = substep_model(FT, grid; launch_configuration, kw...)
         for _ in 1:3
             time_step!(model, 2)
         end
@@ -411,8 +330,8 @@ sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[gpu_or_cpu([5], 
         (FT, λ_topology, formulation, damped, timestepper) in sphere_cases
 
     grid, degree = fused_update_sphere(FT, λ_topology, formulation)
-    kw = (; pairing = pairings.adjoint, ordering = CartesianVerticalMomentum(), damped, timestepper, degree)
-    reference = ordering_model(FT, grid; kw...)
+    kw = (; pairing = pairings.adjoint, damped, timestepper, degree)
+    reference = substep_model(FT, grid; kw...)
     for _ in 1:3
         time_step!(reference, 2)
     end
@@ -420,7 +339,7 @@ sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[gpu_or_cpu([5], 
     @test maximum(abs, b.ρw) > 0.1
 
     for (form, launch_configuration) in pairs(fused_updates)
-        model = ordering_model(FT, grid; launch_configuration, kw...)
+        model = substep_model(FT, grid; launch_configuration, kw...)
         # The column kernel is in use: a fallback to the point kernels fails here
         launch = model.timestepper.substepper.launch_configuration
         @test fused_update_columns(launch, grid) == (form !== :points)
@@ -447,23 +366,21 @@ end
     @test FusedHorizontalMomentumUpdate().stage_folds == (tendency = true, damping = true)
     @test FusedHorizontalMomentumUpdate(stage_folds = false).stage_folds == (tendency = false, damping = false)
 
-    # Other pairings and orderings take their own step, with the launch of the point kernels
+    # Other pairings take their own step, with the launch of the point kernels
     FT = Float64
-    grid = ordering_grid(FT, bump)
-    for (pairing, ordering) in ((pairings.default, CartesianVerticalMomentum()), (pairings.adjoint, TerrainRelativeFlux()))
-        reference = ordering_model(FT, grid; pairing, ordering)
-        fused = ordering_model(FT, grid; pairing, ordering, launch_configuration = fused_updates.columns)
-        for _ in 1:2
-            time_step!(reference, 2)
-            time_step!(fused, 2)
-        end
-        a, b = snapshot(prognostic_state(fused)), snapshot(prognostic_state(reference))
-        @test same_arithmetic(a, b, FT)
-        @test isnothing(fused.timestepper.substepper.launch_configuration.storage)
+    grid = substep_grid(FT, bump)
+    reference = substep_model(FT, grid; pairing = pairings.default)
+    fused = substep_model(FT, grid; pairing = pairings.default, launch_configuration = fused_updates.columns)
+    for _ in 1:2
+        time_step!(reference, 2)
+        time_step!(fused, 2)
     end
+    a, b = snapshot(prognostic_state(fused)), snapshot(prognostic_state(reference))
+    @test same_arithmetic(a, b, FT)
+    @test isnothing(fused.timestepper.substepper.launch_configuration.storage)
 
     # The column kernel takes two planes of new storage and no three-dimensional field
-    model = ordering_model(FT, grid; pairing = pairings.adjoint, ordering = CartesianVerticalMomentum(),
+    model = substep_model(FT, grid; pairing = pairings.adjoint,
                            launch_configuration = fused_updates.columns)
     storage = model.timestepper.substepper.launch_configuration.storage
     @test keys(storage) == (:ground, :damping)
@@ -471,7 +388,7 @@ end
 
     # The damping coefficient is folded when the linearization is refreshed, and lasts until the next refresh
     for timestepper in (:MultirateInfinitesimalStep, :AcousticRungeKutta3)
-        model = ordering_model(FT, grid; pairing = pairings.adjoint, ordering = CartesianVerticalMomentum(), damped = true,
+        model = substep_model(FT, grid; pairing = pairings.adjoint, damped = true,
                                timestepper, launch_configuration = fused_updates.columns)
         s = model.timestepper.substepper
         fold = s.launch_configuration.storage.damping
@@ -492,7 +409,7 @@ end
 
 #####
 ##### The discrete acoustic invariant. With the transposed pairing (`AdjointPressureFlux`), forward
-##### weight 1/2 and no damping, a substep of `CartesianVerticalMomentum` conserves
+##### weight 1/2 and no damping, a substep over terrain conserves
 #####
 #####   Ẽ = ½ UᵀM_uU + ½ WᵀM_wW + ½ pᵀM_cp / c² + (Δτ/2) pᵀ M_c A U + (θ Δτ²/2) (s G_z p)ᵀ M_w (s G_z p),
 #####
@@ -506,7 +423,7 @@ end
 ##### term. Measured on the substep kernels themselves, from random perturbations.
 #####
 
-function acoustic_invariant_model(pairing, ordering; three_dimensional, column_solve = SeparateColumnLaunches(),
+function acoustic_invariant_model(pairing; three_dimensional, column_solve = SeparateColumnLaunches(),
                                   launch_configuration = nothing, sphere = false)
     FT = Float64
     Nx, Nz = 16, 8
@@ -526,7 +443,7 @@ function acoustic_invariant_model(pairing, ordering; three_dimensional, column_s
     end
     constants = ThermodynamicConstants(FT; gravitational_acceleration = 0)
     time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 4, forward_weight = 0.5, damping = NoDivergenceDamping(),
-                                                          substep_ordering = ordering, column_solve, launch_configuration)
+                                                          column_solve, launch_configuration)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization = pairing, base_pressure = 1e5,
                                     reference_state = nothing)
     model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants, advection = Centered(order = 2))
@@ -609,21 +526,19 @@ function acoustic_energies(model, stage, advection)
     E = (sum(Vu .* U.^2) + sum(Vv .* V.^2) + sum(Vw .* W.^2) + sum(Vc .* p′.^2 ./ (Cᴸ .* θᴸ))) / 2ρ₀
     Ẽ = E + stage.Δτ / 2 * sum(Vc .* p′ .* AU) / ρ₀
 
-    # The added mass of `CartesianVerticalMomentum`: θ Δτ² / 2 times the squared slope times the
-    # squared vertical pressure gradient of the interior z-faces
-    if substep_ordering(model.dynamics) isa CartesianVerticalMomentum
-        squared_slope(i, j, k) = added_mass_ratio(i, j, k, grid, TerrainAddedMass(1.0, 0.0))
-        ∂z_p′(i, j, k) = (p′[i, j, k] - p′[i, j, k-1]) / Δzᶜᶜᶠ(i, j, k, grid)
-        sGp² = sum(Vw[i, j, k] * squared_slope(i, j, k) * ∂z_p′(i, j, k)^2 for i in 1:Nx, j in 1:Ny, k in 2:Nz)
-        Ẽ += terrain_added_mass_coefficient * stage.Δτ^2 * sGp² / 2ρ₀
-    end
+    # The added mass: θ Δτ² / 2 times the squared slope times the squared vertical pressure gradient
+    # of the interior z-faces
+    squared_slope(i, j, k) = added_mass_ratio(i, j, k, grid, TerrainAddedMass(1.0, 0.0))
+    ∂z_p′(i, j, k) = (p′[i, j, k] - p′[i, j, k-1]) / Δzᶜᶜᶠ(i, j, k, grid)
+    sGp² = sum(Vw[i, j, k] * squared_slope(i, j, k) * ∂z_p′(i, j, k)^2 for i in 1:Nx, j in 1:Ny, k in 2:Nz)
+    Ẽ += terrain_added_mass_coefficient * stage.Δτ^2 * sGp² / 2ρ₀
 
     return E, Ẽ
 end
 
-function invariant_drift(pairing, ordering; three_dimensional, column_solve = SeparateColumnLaunches(), substeps = 100, Δτ = 1.0,
+function invariant_drift(pairing; three_dimensional, column_solve = SeparateColumnLaunches(), substeps = 100, Δτ = 1.0,
                          launch_configuration = nothing, sphere = false)
-    model = acoustic_invariant_model(pairing, ordering; three_dimensional, column_solve, launch_configuration, sphere)
+    model = acoustic_invariant_model(pairing; three_dimensional, column_solve, launch_configuration, sphere)
     stage, advection = start_acoustic_stage!(model, Δτ)
     E₀, Ẽ₀ = acoustic_energies(model, stage, advection)
     ΔE = ΔẼ = 0.0
@@ -638,45 +553,43 @@ end
 
 if default_arch isa CPU || exhaustive_tests() # these models are on the CPU, or long to run
 
-@testset "CartesianVerticalMomentum conserves a discrete acoustic energy with AdjointPressureFlux [3D = $three_dimensional]" for
+@testset "A substep over terrain conserves a discrete acoustic energy with AdjointPressureFlux [3D = $three_dimensional]" for
         three_dimensional in test_sweep((true, false))
 
-    drift = Dict((name, nameof(typeof(ordering))) => invariant_drift(pairings[name], ordering; three_dimensional)
-                 for name in keys(pairings), ordering in (TerrainRelativeFlux(), CartesianVerticalMomentum()))
-
-    for (key, (ΔE, ΔẼ)) in sort(collect(drift); by = first)
-        @printf("    %-8s %-26s max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", key..., ΔE, ΔẼ)
+    drift = map(pairing -> invariant_drift(pairing; three_dimensional), pairings)
+    for (name, (ΔE, ΔẼ)) in pairs(drift)
+        @printf("    %-8s max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", name, ΔE, ΔẼ)
     end
 
-    ΔE, ΔẼ = drift[(:adjoint, :CartesianVerticalMomentum)]
+    ΔE, ΔẼ = drift.adjoint
     @test ΔẼ < 1e-12
     @test ΔE > 1e-3 # E itself oscillates at the order of the Courant number: the invariant is Ẽ
 
     # The same with everything after the horizontal momentum update in one launch
-    ΔE, ΔẼ = invariant_drift(pairings.adjoint, CartesianVerticalMomentum(); three_dimensional, column_solve = ThreeSweepColumn())
+    ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional, column_solve = ThreeSweepColumn())
     @printf("    three-sweep column: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", ΔE, ΔẼ)
     @test ΔẼ < 1e-12
 
     # The same with the horizontal pressure force formed in the momentum update
     for (form, launch_configuration) in pairs(fused_updates)
-        ΔE, ΔẼ = invariant_drift(pairings.adjoint, CartesianVerticalMomentum(); three_dimensional, launch_configuration)
+        ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional, launch_configuration)
         @printf("    fused momentum update, %s: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", form, ΔE, ΔẼ)
         @test ΔẼ < 1e-12
     end
 
-    # Neither the default ordering nor the default pairing has the invariant
-    @test drift[(:adjoint, :TerrainRelativeFlux)][2] > 1e-4
-    @test drift[(:default, :CartesianVerticalMomentum)][2] > 1e-4
+    # The pairings whose pressure gradient is not the transpose of the terrain flux do not have the invariant
+    @test drift.default[2] > 1e-4
+    @test drift.inside[2] > 1e-4
 end
 
 @testset "The discrete acoustic energy on a walled LatitudeLongitudeGrid, with FusedHorizontalMomentumUpdate" begin
-    ΔE, ΔẼ = invariant_drift(pairings.adjoint, CartesianVerticalMomentum(); three_dimensional = true, sphere = true)
+    ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional = true, sphere = true)
     @printf("    sphere, default launch: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", ΔE, ΔẼ)
     @test ΔẼ < 1e-12
     @test ΔE > 1e-3
 
     for (form, launch_configuration) in pairs(fused_updates)
-        ΔE, ΔẼ = invariant_drift(pairings.adjoint, CartesianVerticalMomentum(); three_dimensional = true, sphere = true, launch_configuration)
+        ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional = true, sphere = true, launch_configuration)
         @printf("    sphere, fused momentum update, %s: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", form, ΔE, ΔẼ)
         @test ΔẼ < 1e-12
     end
@@ -684,7 +597,7 @@ end
 
 # A resting, stratified atmosphere over a steep ridge with a pressure reference that carries only
 # half of the stratification (as in terrain_following_split_explicit.jl)
-@testset "Resting stratified atmosphere over a ridge with CartesianVerticalMomentum [$name]" for name in test_sweep((:adjoint, :default))
+@testset "Resting stratified atmosphere over a ridge [$name]" for name in test_sweep((:adjoint, :inside, :default))
     g = 9.80665
     θ₀, N² = 300, 1e-4
     θ_initial(z) = θ₀ * exp(N² * z / g)
@@ -701,8 +614,7 @@ end
 
     function ridge_dynamics(θ_reference)
         time_discretization = SplitExplicitTimeDiscretization(acoustic_cfl = 0.5,
-                                                              sponge = UpperSponge(damping_rate = 0.1, depth = H / 4),
-                                                              substep_ordering = CartesianVerticalMomentum())
+                                                              sponge = UpperSponge(damping_rate = 0.1, depth = H / 4))
         return CompressibleDynamics(time_discretization; base_pressure = 1e5, terrain_discretization = pairings[name],
                                     reference_potential_temperature = θ_reference)
     end
@@ -727,20 +639,18 @@ end
 # unless the column solve takes the terrain part of its stiffness (the added mass): without it the
 # winds grow from rounding to hundreds of m/s, and the step fails, within 150 to 350 s.
 @testset "The column solve takes an added mass over steep terrain alone" begin
-    cartesian = CartesianVerticalMomentum()
     @test added_mass_slope_threshold(0.65) ≈ 0.15
     gentle(x, y) = 100 * exp(-(x^2 + y^2) / 2000^2) # slope 0.03 on this grid
     steep(x, y) = 1000 * exp(-(x^2 + y^2) / 2000^2) # slope 0.3
-    @test isnothing(terrain_added_mass(ordering_grid(Float64, flat), cartesian, 0.65))
-    @test isnothing(terrain_added_mass(ordering_grid(Float64, gentle), cartesian, 0.65))
-    @test isnothing(terrain_added_mass(ordering_grid(Float64, steep), TerrainRelativeFlux(), 0.65))
-    @test terrain_added_mass(ordering_grid(Float64, steep), cartesian, 0.65) == TerrainAddedMass(0.5 / 0.65^2, 1 - 0.65)
+    @test isnothing(terrain_added_mass(substep_grid(Float64, flat), 0.65))
+    @test isnothing(terrain_added_mass(substep_grid(Float64, gentle), 0.65))
+    @test terrain_added_mass(substep_grid(Float64, steep), 0.65) == TerrainAddedMass(0.5 / 0.65^2, 1 - 0.65)
     # The centred weight has no off-centring to spare: every slope takes it, and flat ground has none to take
-    @test terrain_added_mass(ordering_grid(Float64, gentle), cartesian, 0.5) == TerrainAddedMass(2.0, 0.5)
-    @test isnothing(terrain_added_mass(ordering_grid(Float64, flat), cartesian, 0.5))
+    @test terrain_added_mass(substep_grid(Float64, gentle), 0.5) == TerrainAddedMass(2.0, 0.5)
+    @test isnothing(terrain_added_mass(substep_grid(Float64, flat), 0.5))
 end
 
-@testset "Resting stratified atmosphere over steep terrain with thin layers [$name]" for name in (:default, :adjoint)
+@testset "Resting stratified atmosphere over steep terrain with thin layers [$name]" for name in keys(pairings)
     Nx, Nz, Lz = 64, 40, 20000
     z_faces = [Lz * (0.1 * s + 0.9 * s^2.5) for s in range(0, 1, length = Nz + 1)] # lowest layer 50 m
     z = TerrainFollowingVerticalDiscretization(z_faces; formulation = LinearDecay())
@@ -749,8 +659,7 @@ end
     materialize_terrain!(grid, x -> 2500 / (1 + (x / 2500)^2))
 
     θ_stratified(z) = 300 * exp(1e-4 * z / 9.80665)
-    time_discretization = SplitExplicitTimeDiscretization(acoustic_cfl = 0.5, forward_weight = 0.65,
-                                                          substep_ordering = CartesianVerticalMomentum())
+    time_discretization = SplitExplicitTimeDiscretization(acoustic_cfl = 0.5, forward_weight = 0.65)
     dynamics = CompressibleDynamics(time_discretization; base_pressure = 1e5, terrain_discretization = pairings[name],
                                     reference_potential_temperature = θ_stratified)
     model = AtmosphereModel(grid; dynamics, advection = WENO(order = 5), timestepper = :MultirateInfinitesimalStep)
@@ -767,7 +676,7 @@ end
     @test w < 1e-10
 end
 
-# The transposed pairing under the multirate infinitesimal step, in both orderings: the vertical
+# The transposed pairing under the multirate infinitesimal step: the vertical
 # momentum of the ground face stays the one the horizontal momentum implies, and the state converges
 # to that of small steps, at second order with the centred weight and at first order with the
 # default one. Without damping and sponge, whose strength per substep is fixed and so changes the
@@ -776,16 +685,15 @@ end
 # (`impose_ground_constraint_on_force_remainder!`). The remainder moves this state by 4e-5 of its
 # change at most and its ground constraint by 2e-6, so the convergence covers that code and does not
 # measure it.
-@testset "AdjointPressureFlux with MultirateInfinitesimalStep over terrain [$coefficients, $(nameof(typeof(ordering))), forward weight $forward_weight]" for
-        coefficients in (:ConvexLinearMIS6, :SSPMIS43), ordering in (TerrainRelativeFlux(), CartesianVerticalMomentum()),
-        forward_weight in (0.5, 0.65)
+@testset "AdjointPressureFlux with MultirateInfinitesimalStep over terrain [$coefficients, forward weight $forward_weight]" for
+        coefficients in (:ConvexLinearMIS6, :SSPMIS43), forward_weight in (0.5, 0.65)
 
     FT = Float64 # the errors of the smallest steps are below the rounding of Float32
-    grid = ordering_grid(FT, bump)
+    grid = substep_grid(FT, bump)
     still = ZFaceField(grid)
 
     function advanced_state(Δt)
-        model = ordering_model(FT, grid; pairing = pairings.adjoint, ordering, forward_weight, damped = false,
+        model = substep_model(FT, grid; pairing = pairings.adjoint, forward_weight, damped = false,
                                timestepper = :MultirateInfinitesimalStep, timestepper_kwargs = (; coefficients))
         @test isnothing(model.timestepper.step_start) == (coefficients === :ConvexLinearMIS6)
         start = snapshot(prognostic_state(model))
@@ -806,8 +714,8 @@ end
         @test ground_error < 100 * eps(FT) * ground_scale
         # relative to how far the state has moved
         error = maximum(maximum(abs, state[n] .- reference[n]) / maximum(abs, reference[n] .- start[n]) for n in (:ρθ, :ρu, :ρw))
-        @printf("    APF, %s, %s, ω = %.2f, Δt = %.2f s: ground |ρw − implied| = %.2e of %.2e, error against Δt = 1/16 s: %.3e\n",
-                coefficients, nameof(typeof(ordering)), forward_weight, Δt, ground_error, ground_scale, error)
+        @printf("    APF, %s, ω = %.2f, Δt = %.2f s: ground |ρw − implied| = %.2e of %.2e, error against Δt = 1/16 s: %.3e\n",
+                coefficients, forward_weight, Δt, ground_error, ground_scale, error)
         error
     end
 

@@ -232,18 +232,15 @@ end
     report("configured", d)
     @test all(δ -> same_up_to_fma(δ, FT), d)
 
-    # `TwoSweepColumn` reads the stored gradients on terrain-following grids
-    @test_throws ArgumentError Breeze.CompressibleEquations.validate_two_sweep_column(separate.dynamics, nothing)
-
     @test_throws ArgumentError TwoSweepColumn(workgroup = 16)
     @test_throws ArgumentError TwoSweepColumn(maximum_registers = 96.0)
     @test_throws ArgumentError SplitExplicitTimeDiscretization(column_solve = :two_sweep)
 end
 
 #####
-##### `LaunchConfiguration` launches the kernels of the explicit horizontal momentum update and of the gradient
-##### stores with other blocks (and a register cap on CUDA devices): the same kernels over the same
-##### indices, so the same bits. Blocks of 3 × 2 × 1 do not divide the 8 × 6 × 6 grid nor its 9 faces.
+##### `LaunchConfiguration` launches the kernels of the explicit horizontal momentum update with
+##### other blocks (and a register cap on CUDA devices): the same kernels over the same
+##### indices, so the same bits. Blocks of 3 × 2 × 1 do not divide the 8 × 6 × 6 grid.
 #####
 
 @testset "LaunchConfiguration matches the default launch [$FT, $configuration]" for FT in all_float_types(),
