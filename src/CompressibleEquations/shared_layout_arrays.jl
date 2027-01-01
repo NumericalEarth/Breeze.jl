@@ -44,7 +44,8 @@ end
     @inbounds a.data[linear_index(i, j, k, a.layout)] = value
 
 @inline share_layout(layout, ::Nothing) = nothing
-@inline share_layout(layout::IndexLayout, a::AbstractArray{T, 3}) where T = SharedLayoutArray{T, typeof(parent(a))}(parent(a), layout)
+@inline share_layout(layout::IndexLayout, a::AbstractArray{T, 3}) where T =
+    SharedLayoutArray{T, typeof(parent(a))}(parent(a), layout)
 @inline share_layout(layout::IndexLayout, a::AbstractField) = share_layout(layout, a.data)
 
 # Whether arrays can share a layout, to be asked on the host before a kernel shares it: the same

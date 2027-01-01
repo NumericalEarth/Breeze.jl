@@ -4,7 +4,7 @@ using Breeze
 using Breeze.AtmosphereModels: field_advection_scheme, thermodynamic_density, thermodynamic_density_name
 using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateColumnLaunches, TwoSweepColumn, ThreeSweepColumn,
                                     FusedHorizontalMomentumUpdate, LaunchConfiguration, prepare_fused_horizontal_momentum_update!,
-                                    fused_update_columns, fused_stage_damping, refresh_linearization_basic_state!,
+                                    fused_stage_damping, refresh_linearization_basic_state!,
                                     acoustic_substep!, acoustic_recovered_vertical_momentum,
                                     factor_implicit_advection!, factor_vertical_solver!,
                                     launch_acoustic_predictors!, regional_substep_view,
@@ -347,8 +347,8 @@ sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[gpu_or_cpu([5], 
     for (form, horizontal_momentum_update) in pairs(fused_updates)
         model = substep_model(FT, grid; horizontal_momentum_update, kw...)
         # The column kernel is in use: a fallback to the point kernels fails here
-        launch = model.timestepper.substepper.horizontal_momentum_update
-        @test fused_update_columns(launch, grid) == (form !== :points)
+        storage = model.timestepper.substepper.horizontal_momentum_storage
+        @test isnothing(storage) == (form === :points)
         for _ in 1:3
             time_step!(model, 2)
         end
@@ -383,12 +383,12 @@ end
     end
     a, b = snapshot(prognostic_state(fused)), snapshot(prognostic_state(reference))
     @test same_arithmetic(a, b, FT)
-    @test isnothing(fused.timestepper.substepper.horizontal_momentum_update.storage)
+    @test isnothing(fused.timestepper.substepper.horizontal_momentum_storage)
 
     # The column kernel takes two planes of new storage and no three-dimensional field
     model = substep_model(FT, grid; pairing = pairings.adjoint,
                            horizontal_momentum_update = fused_updates.columns)
-    storage = model.timestepper.substepper.horizontal_momentum_update.storage
+    storage = model.timestepper.substepper.horizontal_momentum_storage
     @test keys(storage) == (:ground, :damping)
     @test all(size(plane, 3) == 1 for plane in storage.ground)
 
@@ -397,13 +397,13 @@ end
         model = substep_model(FT, grid; pairing = pairings.adjoint, damped = true,
                                timestepper, horizontal_momentum_update = fused_updates.columns)
         s = model.timestepper.substepper
-        fold = s.horizontal_momentum_update.storage.damping
+        fold = s.horizontal_momentum_storage.damping
         @test !fold.current
         time_step!(model, 2)
         @test fold.current
         Γ = map(F -> Array(interior(F)), fused_stage_damping(model.dynamics))
         @test all(F -> all(isfinite, F) && maximum(abs, F) > 0, Γ)
-        prepare_fused_horizontal_momentum_update!(s.horizontal_momentum_update, s, model, FT(1))
+        prepare_fused_horizontal_momentum_update!(s.horizontal_momentum_storage, s, model)
         @test fold.current
         time_step!(model, 2)
         Γ′ = map(F -> Array(interior(F)), fused_stage_damping(model.dynamics))
@@ -494,7 +494,7 @@ function start_acoustic_stage!(model, Δτ)
                forcing_interval = 4Δτ)
     factor_implicit_advection!(model, s, advection, Δτ)
     factor_vertical_solver!(s, model.grid, model.dynamics, model.thermodynamic_constants, stage.δτᵐ⁺)
-    prepare_fused_horizontal_momentum_update!(s.horizontal_momentum_update, s, model, Δτ) # the zeroed tendencies, folded
+    prepare_fused_horizontal_momentum_update!(s.horizontal_momentum_storage, s, model) # the zeroed tendencies, folded
     return stage, advection
 end
 

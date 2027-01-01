@@ -29,7 +29,8 @@ Adapt.adapt_structure(to, stencil::AdjointPressureFlux) = AdjointPressureFlux(ad
 Base.summary(::AdjointPressureFlux) = "AdjointPressureFlux"
 
 const AdjointPressureFluxMetrics = TerrainMetrics{<:Any, <:Any, <:Any, <:Any, <:AdjointPressureFlux}
-const AdjointPressureFluxDynamics = CompressibleDynamics{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:AdjointPressureFluxMetrics}
+const AdjointPressureFluxDynamics =
+    CompressibleDynamics{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:AdjointPressureFluxMetrics}
 
 @inline terrain_workspace(d) = d.terrain_metrics.pressure_gradient_stencil.workspace
 prepare_terrain_metrics(metrics, dynamics, grid, gravity) = metrics
@@ -54,7 +55,8 @@ function prepare_terrain_metrics(m::AdjointPressureFluxMetrics, dynamics, grid, 
     substep = split ? stage_pressure_gradient_storage(grid) : nothing
     stage = split ? stage_pressure_gradient_storage(grid) : nothing
     cache = split ? (; substep, stage) : nothing
-    return TerrainMetrics(m.topography, m.∂x_h, m.∂y_h, m.z_top, AdjointPressureFlux((; surface, cache, geometry, gravity=FT(gravity))))
+    stencil = AdjointPressureFlux((; surface, cache, geometry, gravity=FT(gravity)))
+    return TerrainMetrics(m.topography, m.∂x_h, m.∂y_h, m.z_top, stencil)
 end
 
 #####
@@ -117,8 +119,10 @@ struct SeparableGeometry end
 @inline level_height(i, j, k, grid, ::SeparableGeometry) = rnode(k, grid, Center())
 
 # The distance between the levels k − 1 and k of a column
-@inline secant_distance(i, j, k, grid, ::PointwiseGeometry) = terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
-@inline secant_distance(i, j, k, grid, ::SeparableGeometry) = Δrᵃᵃᶠ(i, j, k, grid) * σⁿ(i, j, k, grid, Center(), Center(), Face())
+@inline secant_distance(i, j, k, grid, ::PointwiseGeometry) =
+    terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
+@inline secant_distance(i, j, k, grid, ::SeparableGeometry) =
+    Δrᵃᵃᶠ(i, j, k, grid) * σⁿ(i, j, k, grid, Center(), Center(), Face())
 
 @inline edge_scaling(i, j, grid, ::XDirection) = σⁿ(i, j, 1, grid, Face(), Center(), Center())
 @inline edge_scaling(i, j, grid, ::YDirection) = σⁿ(i, j, 1, grid, Center(), Face(), Center())
@@ -211,7 +215,8 @@ Base.@propagate_inbounds Base.getindex(w::LevelProduct, i, j, k) = w.levels[1, 1
 @kernel function _compute_edge_coupling!(coupling, grid, axis)
     i, j, k = @index(Global, NTuple)
     form = PointwiseGeometry()
-    @inbounds coupling[i, j, k] = skip_edge(i, j, grid, axis) ? zero(grid) : pressure_coupling(i, j, k, grid, axis, form)
+    @inbounds coupling[i, j, k] = skip_edge(i, j, grid, axis) ? zero(grid) :
+                                  pressure_coupling(i, j, k, grid, axis, form)
 end
 
 @kernel function _compute_edge_factor!(factor, grid, axis)
@@ -285,7 +290,8 @@ end
     Nz = grid.Nz
     @inbounds begin
         ground_row[i, j, 1] = Nz < 3 ? zero(grid) : secant_weight(i, j, 1, 3, grid) * inverse_dual_volume(i, j, 3, grid)
-        lid_row[i, j, 1] = Nz < 3 ? zero(grid) : secant_weight(i, j, Nz, Nz-1, grid) * inverse_dual_volume(i, j, Nz-1, grid)
+        lid_row[i, j, 1] = Nz < 3 ? zero(grid) :
+                           secant_weight(i, j, Nz, Nz-1, grid) * inverse_dual_volume(i, j, Nz-1, grid)
     end
 end
 
@@ -338,7 +344,8 @@ function secant_rows(grid, ::SeparableGeometry)
     levels() = Field{Nothing, Nothing, Center}(grid)
     below, above, coupling, ground, lid = levels(), levels(), levels(), levels(), levels()
     column = Field{Center, Center, Nothing}(grid)
-    launch!(arch, grid, KernelParameters(1:1, 1:1, 1:grid.Nz), _compute_level_factors!, below, above, coupling, ground, lid, grid)
+    launch!(arch, grid, KernelParameters(1:1, 1:1, 1:grid.Nz), _compute_level_factors!, below, above,
+            coupling, ground, lid, grid)
     launch!(arch, grid, :xy, _compute_column_factor!, column, grid)
     fill_halo_regions!(column)
     row_below = LevelProduct(below.data, column.data)
@@ -416,7 +423,8 @@ Adapt.adapt_structure(to, f::AdjointBottomFlux) = AdjointBottomFlux(adapt(to, f.
 @inline (f::AdjointBottomFlux)(i, j, grid, clock, fields) =
     adjoint_mass_flux(i, j, 1, grid, fields.ρu, fields.ρv, f.geometry)
 
-terrain_ρw_boundary_conditions(grid, bcs, d::AdjointPressureFluxDynamics) = terrain_bottom_condition(bcs, AdjointBottomFlux(terrain_workspace(d).geometry))
+terrain_ρw_boundary_conditions(grid, bcs, d::AdjointPressureFluxDynamics) =
+    terrain_bottom_condition(bcs, AdjointBottomFlux(terrain_workspace(d).geometry))
 function compute_contravariant_velocity!(model::AtmosphereModel{<:AdjointPressureFluxDynamics})
     grid = model.grid
     dynamics = model.dynamics

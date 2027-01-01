@@ -189,7 +189,8 @@ function CompressibleDynamics(time_discretization::TD = ExplicitTimeStepping();
     end
 
     # Retain pre-built metrics or store the choice until the grid is known.
-    terrain_metrics_spec = something(terrain_metrics, terrain_discretization, slope_stencil, SlopeOutsideInterpolation())
+    terrain_metrics_spec = something(terrain_metrics, terrain_discretization, slope_stencil,
+                                     SlopeOutsideInterpolation())
     return CompressibleDynamics(time_discretization, nothing, nothing, nothing, pˢᵗ, p₀, ref_spec,
                                 terrain_metrics_spec,
                                 nothing, nothing, nothing)
@@ -269,7 +270,8 @@ function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, g
     # `TerrainMetrics` passes through, anything else (a stencil flavor like
     # `SlopeOutsideInterpolation()`) drives `build_terrain_metrics(grid, ·)`.
     terrain_metrics = materialize_terrain_metrics(dynamics, grid)
-    terrain_metrics = prepare_terrain_metrics(terrain_metrics, dynamics, grid, thermodynamic_constants.gravitational_acceleration)
+    terrain_metrics = prepare_terrain_metrics(terrain_metrics, dynamics, grid,
+                                              thermodynamic_constants.gravitational_acceleration)
 
     # Build the single, grid-polymorphic reference state (or `nothing`). The reference is an
     # `ExnerReferenceState` in discrete hydrostatic balance, used identically by the flat and

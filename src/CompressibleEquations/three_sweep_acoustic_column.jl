@@ -8,7 +8,8 @@
 ##### the frozen θᴸ, and none of the steps writes either. So a thread can run a column from start to end:
 #####
 #####   - Upward: the predictors ρ′★, (ρθ)′★ of cell k from the fluxes through its faces, the lower of
-#####     which is carried, with the elimination of the implicit advection. The old state is in hand, so
+#####     which is carried, with the elimination of the implicit advection. The state at the substep's start
+##### is in hand, so
 #####     its half of the right-hand side of the (ρw)′ system is formed here and stored, as is the
 #####     sum of the horizontal momentum for the transport average.
 #####   - Downward: the back substitution of the implicit advection gives (ρθ)′★ of cell k; with that of
@@ -135,7 +136,7 @@ end
 
     @inbounds begin
         #####
-        ##### Upward: predictors, elimination of the implicit advection, old half of f
+        ##### Upward: predictors, elimination of the implicit advection, explicit half of f
         #####
 
         ρ′ᵏ⁻ = zero(grid)
@@ -151,7 +152,7 @@ end
             Δz⁻¹ᶜ = inverse_center_spacing(i, j, k, grid, ς)
             wᵏ⁺ = ρw′[i, j, k+1]
 
-            # What crosses the face above in the predictor: the old vertical momentum over δτˢ⁻, less
+            # What crosses the face above in the predictor: the substep's initial vertical momentum over δτˢ⁻, less
             # the terrain flux of the advanced horizontal momentum over the whole substep.
             F⁺ = δτˢ⁻ * wᵏ⁺
             if k < Nz
@@ -184,13 +185,13 @@ end
                     δτˢ⁻ * qᵈ * (∂z_p′ + g * (ρ′ᵏ + ρ′ᵏ⁻) / 2) +
                     dˢ⁻ * (∂z_w⁺ - ∂z_w⁻) * Δz⁻¹ᶠ -
                     abs(δτˢ⁻) * sponge_damping(i, j, k, grid, sponge) * wᵏ
-                # With an added mass: plus κ δτᵐ⁺ times the old pressure force
+                # With an added mass: plus κ δτᵐ⁺ times the initial pressure force
                 f[i, j, k] = with_added_mass_term(fᵏ, added_mass_ratio(i, j, k, grid, added_mass), δτᵐ⁺ * qᵈ * ∂z_p′)
             end
 
             ρ′★[i, j, k] = ρ★
             ρθ′★[i, j, k] = ρθ★
-            ρθ′ˢ⁻[i, j, k] = ρθ′ᵏ # stash old (ρθ)′ for the divergence damping
+            ρθ′ˢ⁻[i, j, k] = ρθ′ᵏ # stash the initial (ρθ)′ for the divergence damping
             avg.u[i, j, k] += ρu′[i, j, k]
             avg.v[i, j, k] += ρv′[i, j, k]
 
@@ -256,7 +257,8 @@ end
             ρ′[i, j, k]  = ρ′★[i, j, k]  - δτ_Δz * (wᵏ⁺ - wᵏ)
             ρθ′ᵐ⁺ = ρθ′★[i, j, k] - δτ_Δz * (θw⁺ - θw⁻)
             # With an added mass the face below, whose two cells are now recovered, takes its Cartesian momentum
-            δp′⁻ = store_column_momentum!(ρw′, avg.w, i, j, k, grid, added_mass, dynamics, ς, δτᵐ⁺, wᵏ, δp′⁻, Cᴸ, ρθ′, ρθ′ᵐ⁺)
+            δp′⁻ = store_column_momentum!(ρw′, avg.w, i, j, k, grid, added_mass, dynamics, ς, δτᵐ⁺, wᵏ,
+                                          δp′⁻, Cᴸ, ρθ′, ρθ′ᵐ⁺)
             ρθ′[i, j, k] = ρθ′ᵐ⁺
             wᵏ = wᵏ⁺
             θw⁻ = θw⁺
@@ -286,7 +288,8 @@ end
 # The Cartesian momentum of the face below cell k from its flux `Fᵏ` and the pressure changes of the
 # cells k − 1 (`δp′⁻`) and k, as `recover_vertical_momentum!`. Called before the new (ρθ)′ of cell k,
 # `ρθ′ᵐ⁺`, is stored; returns the pressure change of cell k.
-@inline function store_column_momentum!(ρw′, Σρw′, i, j, k, grid, added_mass, dynamics, ς, δτᵐ⁺, Fᵏ, δp′⁻, Cᴸ, ρθ′, ρθ′ᵐ⁺)
+@inline function store_column_momentum!(ρw′, Σρw′, i, j, k, grid, added_mass, dynamics, ς, δτᵐ⁺, Fᵏ,
+                                        δp′⁻, Cᴸ, ρθ′, ρθ′ᵐ⁺)
     @inbounds δp′ = Cᴸ[i, j, k] * (ρθ′ᵐ⁺ - ρθ′[i, j, k])
     if k > 1
         κ = added_mass_ratio(i, j, k, grid, added_mass)
@@ -309,7 +312,8 @@ end
 #
 # The coefficients are those of `get_coefficient` for `AcousticTridiagEntry`, with what two faces or two
 # diagonals share evaluated once.
-@kernel function _factor_vertical_solver_from_lid!(β⁻¹, β⁻¹c, γ, grid, θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass)
+@kernel function _factor_vertical_solver_from_lid!(β⁻¹, β⁻¹c, γ, grid, θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge,
+                                                   dynamics, added_mass)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     ς = inverse_stretching(i, j, grid)

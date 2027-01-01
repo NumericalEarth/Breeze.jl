@@ -157,8 +157,8 @@ function compare_twins(FT; Δt = 2, steps = 2, substeps = 4, configuration...)
     separate = twin_model(FT, SeparateColumnLaunches(); configuration...)
     two_sweep = twin_model(FT, TwoSweepColumn(); configuration...)
 
-    @test separate.timestepper.substepper.vertical_update isa SeparateColumnLaunches
-    @test two_sweep.timestepper.substepper.vertical_update isa TwoSweepColumn
+    @test separate.dynamics.time_discretization.vertical_update isa SeparateColumnLaunches
+    @test two_sweep.dynamics.time_discretization.vertical_update isa TwoSweepColumn
 
     # After every stage: `update_state!` runs once the stage has recovered the full state
     stage_states = (separate = [], two_sweep = [])
@@ -249,8 +249,8 @@ end
         default = twin_model(FT, vertical_update; configuration...)
         configured = twin_model(FT, vertical_update; configuration...,
                                 horizontal_momentum_update = LaunchConfiguration(workgroup = (3, 2, 1)))
-        @test default.timestepper.substepper.horizontal_momentum_update === nothing
-        @test configured.timestepper.substepper.horizontal_momentum_update isa LaunchConfiguration
+        @test default.dynamics.time_discretization.horizontal_momentum_update === nothing
+        @test configured.dynamics.time_discretization.horizontal_momentum_update isa LaunchConfiguration
         for _ in 1:2
             time_step!(default, 2)
             time_step!(configured, 2)

@@ -926,11 +926,11 @@ end
     tolerance = 8 * eps(FT) * grid.Lz / spacing
     @test tolerance < 2e-4
     ends = (topology(grid, 1) === Bounded, topology(grid, 2) === Bounded)
-    for (old, new, extra, levels) in ((points.row_below, factors.row_below, (0, 0), 1:Nz), (points.row_above, factors.row_above, (0, 0), 1:Nz),
+    for (pointwise, separable, extra, levels) in ((points.row_below, factors.row_below, (0, 0), 1:Nz), (points.row_above, factors.row_above, (0, 0), 1:Nz),
                                       (points.ground_row, factors.ground_row, (0, 0), 1:1), (points.lid_row, factors.lid_row, (0, 0), 1:1),
                                       (points.x_coupling.levels, factors.x_coupling.levels, (ends[1], 0), 1:Nz), (points.y_coupling.levels, factors.y_coupling.levels, (0, ends[2]), 1:Nz))
-        a = [old[i, j, k] for i in 1:Nx+extra[1], j in 1:Ny+extra[2], k in levels]
-        b = [new[i, j, k] for i in 1:Nx+extra[1], j in 1:Ny+extra[2], k in levels]
+        a = [pointwise[i, j, k] for i in 1:Nx+extra[1], j in 1:Ny+extra[2], k in levels]
+        b = [separable[i, j, k] for i in 1:Nx+extra[1], j in 1:Ny+extra[2], k in levels]
         @test maximum(abs, a) > 0
         @test maximum(abs, a .- b) ≤ tolerance * maximum(abs, a)
     end
@@ -946,13 +946,13 @@ end
     value(i, j, k, grid, p) = @inbounds p[i, j, k]
     for axis in (XDirection(), YDirection())
         gradient(form) = [formed_pressure_gradient(i, j, k, grid, form, axis, nothing, value, p.data) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
-        old, new = gradient(PointwiseGeometry()), gradient(SeparableGeometry())
+        pointwise, separable = gradient(PointwiseGeometry()), gradient(SeparableGeometry())
         # The terrain correction is the gradient less the difference along the level
         level = [skip_edge(i, j, grid, axis) ? zero(FT) :
                  edge_area(i, j, k, grid, axis) * (p[i, j, k] - p[terrain_left(i, j, grid, axis)..., k]) / edge_volume(i, j, k, grid, axis)
                  for i in 1:Nx, j in 1:Ny, k in 1:Nz]
-        @test maximum(abs, old .- level) > 0
-        @test maximum(abs, old .- new) ≤ tolerance * maximum(abs, old .- level)
+        @test maximum(abs, pointwise .- level) > 0
+        @test maximum(abs, pointwise .- separable) ≤ tolerance * maximum(abs, pointwise .- level)
     end
 
     # The transpose with the factors, for the secant rows (the wall rows are those of the ground

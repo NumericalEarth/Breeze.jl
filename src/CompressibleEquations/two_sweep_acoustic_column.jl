@@ -11,18 +11,20 @@
 #####   - Upward, k = 2…Nz: the right-hand side of face k from the values of centers k − 1 and k,
 #####     those of k − 1 carried from the level before (`column_center_state`), then its elimination
 #####     with the stored pivot and sub-diagonal. The intermediate solution is stored in (ρw)′ after
-#####     the old (ρw)′ of faces k and k + 1 has been read: the explicit halves of the vertical
-#####     damping and of the sponge read the old values.
+#####     the initial (ρw)′ of faces k and k + 1 has been read: the explicit halves of the vertical
+#####     damping and of the sponge read the initial values.
 #####   - Downward, k = Nz…1: the back substitution of face k, then the recovery of ρ′, (ρθ)′ and the
 #####     transport averages of cell k from the solutions of faces k and k + 1, both in hand.
 #####
-##### f is never stored. Per level the upward sweep loads each array once, where the face launch loads two levels, and the downward
+##### f is never stored. Per level the upward sweep loads each array once, where the face launch loads two
+##### levels, and the downward
 ##### sweep does not reload the solution. The expressions are those of the three launches with the
 ##### same operands in the same order and types, so the results are identical bit for bit on a CPU.
 ##### A GPU compiler contracts a * b + c differently in the two kernels: there they agree to rounding.
 #####
 ##### Not in the sweeps, because they read what neighbouring columns write in the same launch: the
-##### predictors (see `ThreeSweepColumn` for a column that takes them in), the open-boundary relaxation, and the horizontal divergence damping,
+##### predictors (see `ThreeSweepColumn` for a column that takes them in), the open-boundary relaxation, and
+##### the horizontal divergence damping,
 ##### which reads the new (ρθ)′ of the neighbours. The implicit vertical damping and the sponge are
 ##### in the sweeps: their implicit halves in the factorization, their explicit halves in f.
 #####
@@ -45,7 +47,7 @@ end
 @inline column_pressure_force′(qᵈ, Δz⁻¹ᶠ, p′⁻, p′⁺) = qᵈ * ((p′⁺ - p′⁻) * Δz⁻¹ᶠ)
 
 # The right-hand side of `_build_vertical_rhs!` at the interior face k, from the states of the
-# centers below (`c⁻`) and above (`c⁺`), the old (ρw)′ of the face (`wᵏ`) and the old ∂z (ρw)′ of
+# centers below (`c⁻`) and above (`c⁺`), the initial (ρw)′ of the face (`wᵏ`) and the initial ∂z (ρw)′ of
 # the two centers (`∂z_w⁻`, `∂z_w⁺`).
 @inline function column_vertical_rhs(i, j, k, grid::AbstractGrid{FT}, dynamics, c⁻, c⁺, wᵏ, ∂z_w⁻, ∂z_w⁺,
                                      Δτ, δτᵐ⁺, δτˢ⁻, g, dˢ⁻, fw, Gˢρw, sponge, κ) where FT
@@ -71,7 +73,8 @@ end
 
 # `_post_solve_recovery!` at cell k, from the solutions of its faces and their θᴸ. Returns the change
 # of the cell's pressure over the substep where the column has an added mass, `nothing` otherwise.
-@inline function recover_column_cell!(i, j, k, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺, θᵏ, θᵏ⁺, Cᴸ, added_mass)
+@inline function recover_column_cell!(i, j, k, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺,
+                                      θᵏ, θᵏ⁺, Cᴸ, added_mass)
     Δz⁻¹ᶜ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
     @inbounds begin
         ρ′[i, j, k]  = ρ′★[i, j, k]  - δτᵐ⁺ * ((wᵏ⁺ - wᵏ) * Δz⁻¹ᶜ)
@@ -114,7 +117,7 @@ end
 
     @inbounds begin
         # Row 1 is the bottom face: f = 0, as `_build_vertical_rhs!` stores it.
-        wᵏ = ρw′[i, j, 1] # old (ρw)′ of the face the sweep is at
+        wᵏ = ρw′[i, j, 1] # initial (ρw)′ of the face the sweep is at
         ϕ⁻ = convert(Φ, zero(F) / β[i, j, 1])
         ρw′[i, j, 1] = ϕ⁻
 
@@ -150,7 +153,8 @@ end
         wᵏ⁺ = ρw′[i, j, Nz + 1]
         θᵏ = ℑbzᵃᵃᶠ(i, j, Nz, grid, θᴸ)
         θᵏ⁺ = ℑbzᵃᵃᶠ(i, j, Nz + 1, grid, θᴸ)
-        δp′⁺ = recover_column_cell!(i, j, Nz, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺, θᵏ, θᵏ⁺, Cᴸ, added_mass)
+        δp′⁺ = recover_column_cell!(i, j, Nz, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺,
+                                    θᵏ, θᵏ⁺, Cᴸ, added_mass)
 
         for k = Nz-1:-1:1
             wᵏ⁺ = wᵏ
@@ -158,7 +162,8 @@ end
             wᵏ = convert(Φ, ρw′[i, j, k] - masked_multiply(t[i, j, k + 1], wᵏ⁺))
             ρw′[i, j, k] = wᵏ
             θᵏ = ℑbzᵃᵃᶠ(i, j, k, grid, θᴸ)
-            δp′ = recover_column_cell!(i, j, k, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺, θᵏ, θᵏ⁺, Cᴸ, added_mass)
+            δp′ = recover_column_cell!(i, j, k, grid, ρ′, ρθ′, ρu′, ρv′, ρ′★, ρθ′★, avg, δτᵐ⁺, wᵏ, wᵏ⁺,
+                                       θᵏ, θᵏ⁺, Cᴸ, added_mass)
             # With an added mass the face above, whose two cells are now recovered, takes its Cartesian momentum
             store_cartesian_momentum!(ρw′, avg.w, i, j, k + 1, grid, added_mass, dynamics, δτᵐ⁺, wᵏ⁺, δp′, δp′⁺)
             δp′⁺ = δp′
@@ -210,7 +215,7 @@ end
 # TODO: an Oceananigans `launch!` that takes a workgroup and compiler options would replace this.
 function launch_column_sweeps!(vertical_update, arch, grid, kernel!, args...)
     Nx, Ny, _ = size(grid)
-    workgroup = two_sweep_workgroup(vertical_update.workgroup, Nx, Ny)
+    workgroup = min.(vertical_update.workgroup, (Nx, Ny))
     configured_launch!(arch, kernel!, workgroup, (Nx, Ny), vertical_update.maximum_registers, args...)
     return nothing
 end
@@ -228,8 +233,7 @@ end
 ##### Launch configuration of the horizontal momentum update (`LaunchConfiguration`)
 #####
 ##### The default, `nothing`, is Oceananigans' `launch!`. A `LaunchConfiguration` launches the same
-##### kernels over the same indices with other blocks,
-##### and caps the registers of the step: the results are identical.
+##### kernels over the same indices with other blocks, and caps their registers: the results are identical.
 #####
 
 launch_horizontal_momentum_update!(::Nothing, grid, kernel!, args...) =
@@ -241,11 +245,6 @@ function launch_horizontal_momentum_update!(config::LaunchConfiguration, grid, k
                        config.maximum_registers, args...)
     return nothing
 end
-
-const two_sweep_block_size = 128
-
-two_sweep_workgroup(::Nothing, Nx, Ny) = Nx == 1 ? (1, min(two_sweep_block_size, Ny)) : (min(two_sweep_block_size, Nx), 1)
-two_sweep_workgroup(workgroup, Nx, Ny) = min.(workgroup, (Nx, Ny))
 
 register_capping_module(loop!, ::Nothing) = nothing
 
