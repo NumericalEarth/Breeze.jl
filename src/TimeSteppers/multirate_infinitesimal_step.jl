@@ -1,7 +1,7 @@
 using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_fields, SplitScalarTendencies,
                                moisture_prognostic_name, microphysical_velocities, nonadvective_scalar_tendency,
                                div_ρUc, advective_tendency_storage, launch_split_scalar_tendency!,
-                               scalar_advective_tendency, specific_scalar_fields,
+                               scalar_advective_tendency, specific_scalar_fields, explicit_vertical_velocityᶜᶜᶠ,
                                StageRecombination, build_closure_stage_storage
 using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_divergence!,
                                     StageEntryForceRemainder, stage_entry_force_remainder,
@@ -12,7 +12,7 @@ using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_diverg
 using Breeze.RoundingTreatments: rounding_error
 
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
-using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
+using Oceananigans.Architectures: ReactantState, child_architecture
 using Oceananigans.Grids: topology, Periodic, Flat
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
 using Oceananigans.Utils: launch!, KernelParameters, sum_of_velocities, AdaptiveVerticallyImplicitDiscretization
@@ -1258,15 +1258,36 @@ function assemble_post_loop_stage_forcing!(::PostLoopScalarTendencies, ts, model
     deferred_names = deferred_advection_names(ts, model)
     # The others are assembled already (`complete_post_loop_scalar_tendencies!`).
     names = select_names(name -> name ∉ deferred_names, scalar_prognostic_names(model))
-    foreach_name(names) do name
-        assemble_stage_forcing!(ts, model, Δt, name, post_loop_tendency_split(ts.storage, ts, unval(name)))
-    end
+    assemble_scalar_forcings!(ts.storage, ts, model, Δt, names)
     start_scalar_mass_flux_sums!(ts.transport_mass_fluxes, ts, model)
     return nothing
 end
 
-@inline post_loop_tendency_split(::AccumulatorStorage, ts, name) = PartitionedTendencySplit(fast_tendency_scratch(ts, name))
-@inline post_loop_tendency_split(::TwoRegisterStorage, ts, name) = SlowTendencySplit() # the build has added the whole tendency to `Gⁿ`
+function assemble_scalar_forcings!(::AccumulatorStorage, ts, model, Δt, names)
+    foreach_name(names) do name
+        split = PartitionedTendencySplit(fast_tendency_scratch(ts, unval(name)))
+        assemble_stage_forcing!(ts, model, Δt, name, split)
+    end
+    return nothing
+end
+
+# With two registers the build has added the whole tendency to `Gⁿ`, and the scalars' update is all that reads
+# their forcing after the loop: it adds the increment's part itself, in one pass over the fields instead of two.
+# What is left to do is to clear the scalars' fluxes from the horizontal momentum tendencies (see
+# `whole_scalar_tendencies`): no kernel computes a tendency on the last face of a bounded direction, which must
+# stay zero, since over terrain the vertical momentum tendency interpolates from it.
+function assemble_scalar_forcings!(::TwoRegisterStorage, ts, model, Δt, names)
+    fill!(parent(ts.Gⁿ.ρu), 0)
+    fill!(parent(ts.Gⁿ.ρv), 0)
+    return nothing
+end
+
+scalar_stage_forcing(ts::MultirateInfinitesimalStep, model, name) =
+    scalar_stage_forcing(ts.scalar_tendencies, ts.storage, ts, model, name)
+
+scalar_stage_forcing(scalar_tendencies, storage, ts, model, name) = ts.Gⁿ[name]
+scalar_stage_forcing(::PostLoopScalarTendencies, ::TwoRegisterStorage, ts, model, name) =
+    with_increment_forcing(ts.Gⁿ[name], ts, model, name)
 
 # The post-loop scalars whose advective tendency has no field of its own (see
 # `fast_tendency_storage`): the build left it out, and it is built and assembled one scalar at a
@@ -1390,12 +1411,15 @@ Base.@propagate_inbounds Base.getindex(G::PredictedStageForcing, i::Int, j::Int,
 end
 
 # With a diagonal `β` the stage applies its own tendency whole (βᵢᵢ = dᵢ), so the prediction is
-# Sᵢ₋₁ plus the increment's part of the stage forcing, read where the stage's assembly will read it
+# Sᵢ₋₁ plus the increment's part of the stage forcing, read where the scalars' update will read it
 # after the loop (`increment_forcing`): nothing changes the scalars in between.
 # A stage that no increment forces (every stage of Wicker–Skamarock RK3) takes Sᵢ₋₁ as it is.
-@inline function predicted_stage_forcing(::TwoRegisterStorage, ts, model, name)
+@inline predicted_stage_forcing(::TwoRegisterStorage, ts, model, name) =
+    with_increment_forcing(previous_scalar_tendency(ts, name), ts, model, name)
+
+# The tendency `S` plus the increment's part of the current stage's forcing, summed where it is read
+@inline function with_increment_forcing(S, ts, model, name)
     FT = eltype(model.grid)
-    S = previous_scalar_tendency(ts, name)
     Δt = kernel_time_step(architecture(model.grid), model.grid, ts.stage[].outer_Δt)
     terms, weights = increment_forcing(stage_increment_source(model, name), ts, model, Δt, name)
     all(is_known_zero, weights) && return S
@@ -1529,15 +1553,13 @@ end
 
 @inline scalar_mass_flux(i, j, k, grid, ::Val{:z}, advection, ρ, U) =
     @inbounds Azᶜᶜᶠ(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ρ) *
-              explicit_vertical_fraction(i, j, k, grid, advection, U.w) * U.w[i, j, k]
+              explicit_vertical_velocity(i, j, k, grid, advection, U.w)
 
-# The fraction of the vertical velocity `w` that `advection` transports explicitly.
-@inline explicit_vertical_fraction(i, j, k, grid, ::Nothing, w) = one(grid)
+# The part of the vertical velocity `w` that `advection` transports explicitly.
+@inline explicit_vertical_velocity(i, j, k, grid, ::Nothing, w) = @inbounds w[i, j, k]
 
-@inline function explicit_vertical_fraction(i, j, k, grid, advection, w)
-    scheme = vertical_scheme(advection)
-    return explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, scheme, OceananigansTimeSteppers.time_discretization(scheme), w)
-end
+@inline explicit_vertical_velocity(i, j, k, grid, advection, w) =
+    explicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, OceananigansTimeSteppers.time_discretization(vertical_scheme(advection)), w)
 
 # R₂ = Ξ₂₂ F₂ + Ξ₂₁ F₁ in one direction, evaluated where it is read from the stored F₁ and the
 # state F₂ is formed from. Stored, it would need a field of its own next to the sums that stage 2
@@ -1597,7 +1619,30 @@ end
 post_loop_scalar_tendency_kernel(ts::MultirateInfinitesimalStep, model) =
     post_loop_scalar_tendency_kernel(ts.storage, ts, model)
 
-post_loop_scalar_tendency_kernel(::TwoRegisterStorage, ts, model) = add_scalar_tendency!
+post_loop_scalar_tendency_kernel(::TwoRegisterStorage, ts, model) =
+    whole_scalar_tendencies(child_architecture(model.grid), ts, model)
+
+whole_scalar_tendencies(::ReactantState, ts, model) = add_scalar_tendency! # face fluxes are not timed there
+
+# The loop has used up the momentum tendencies, and `update_state!` builds them anew, so their fields hold the
+# scalars' fluxes in between; `assemble_scalar_forcings!` clears them. Over terrain, the loop's predictors,
+# which every substep writes before it reads them, hold the horizontal mass fluxes of the air.
+function whole_scalar_tendencies(arch, ts, model)
+    (; ρu, ρv, ρw) = ts.Gⁿ
+    (; density_predictor, density_potential_temperature_predictor) = ts.substepper
+    storage = model.dynamics isa TerrainCompressibleDynamics ?
+              (x = density_predictor, y = density_potential_temperature_predictor) : nothing
+    return face_flux_scalar_tendencies(model, (x = ρu, y = ρv, z = ρw), storage)
+end
+
+# A build of the scalar tendencies that computes the mass fluxes of each bounds-preserving scalar once per face,
+# into `fluxes`, and adds the whole tendency to `Gⁿ`. Implemented in `Breeze.Advection`.
+struct FaceFluxScalarTendencies{F, M}
+    fluxes :: F
+    air_mass_fluxes :: M # horizontal
+end
+
+function face_flux_scalar_tendencies end
 
 post_loop_scalar_tendency_kernel(::AccumulatorStorage, ts, model) =
     post_loop_scalar_tendency_kernel(ts.transport_mass_fluxes, ts, model)
@@ -1660,7 +1705,7 @@ end
 # operator carries both with one reconstruction of the scalar. The vertical component is the
 # explicitly transported one: the fraction of `velocity` that `advection` transports explicitly,
 # as the mass fluxes of the correction are (`scalar_mass_flux`), plus the correction's, which the
-# operator takes as it is (`explicit_velocity_scaleᶜᶜᶠ`).
+# operator takes as it is (`explicit_vertical_velocityᶜᶜᶠ`).
 struct MassConsistentVelocity{D, U, R, P, G, A}
     direction :: D
     velocity :: U
@@ -1692,13 +1737,12 @@ end
                                                        Ayᶜᶠᶜ(i, j, k, v.grid), ℑyᵃᶠᵃ(i, j, k, v.grid, v.density))
 
 @inline Base.getindex(w::MCV{Val{:z}}, i, j, k) =
-    @inbounds explicit_vertical_fraction(i, j, k, w.grid, w.advection, w.velocity) * w.velocity[i, j, k] +
+    @inbounds explicit_vertical_velocity(i, j, k, w.grid, w.advection, w.velocity) +
               mass_flux_velocity(correction_mass_flux(i, j, k, w.grid, w.mass_flux),
                                  Azᶜᶜᶠ(i, j, k, w.grid), ℑzᵃᵃᶠ(i, j, k, w.grid, w.density))
 
 # The vertical component is already the explicitly transported velocity.
-@inline Oceananigans.Advection.explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, scheme, ::AdaptiveVerticallyImplicitDiscretization,
-                                                         ::MCV) = one(grid)
+@inline AtmosphereModels.explicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, ::AdaptiveVerticallyImplicitDiscretization, w::MCV) = @inbounds w[i, j, k]
 
 # The microphysical sources are added between that build and the assembly. Sinks are budgeted
 # against what the stage start and every other tendency leave of a species, advection and

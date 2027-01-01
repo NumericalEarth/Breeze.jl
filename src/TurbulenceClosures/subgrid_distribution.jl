@@ -760,7 +760,8 @@ function with_parameters(closure::TKEBasedTurbulenceClosure{TD}; kw...) where TD
 
     return TKEBasedTurbulenceClosure{TD}(mixing_length, stability_functions, static_stability,
                                          closure.minimum_tke, shear,
-                                         closure.negative_tke_damping_time_scale, subgrid_distribution)
+                                         closure.negative_tke_damping_time_scale, subgrid_distribution,
+                                         closure.skip_interior_divergence)
 end
 
 # The exchange rate ωᵐ of the components is stored: the mixing length changes after the distribution that it belongs to
