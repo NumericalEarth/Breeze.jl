@@ -46,7 +46,6 @@ export
     SeparateColumnLaunches,
     ThreeSweepColumn,
     ColumnLaunch,
-    FusedHorizontalMomentumUpdate,
     AcousticDampingStrategy,
     NoDivergenceDamping,
     ThermalDivergenceDamping,
@@ -116,6 +115,6 @@ include("acoustic_substepping.jl")
 include("three_sweep_acoustic_column.jl")
 include("terrain_compressible_physics.jl")
 include("adjoint_pressure_flux.jl")
-include("fused_horizontal_momentum_update.jl")
+include("column_momentum_update.jl")
 
 end # module

@@ -604,7 +604,7 @@ convert_acoustic_parameter(::Type{FT}, sponge::UpperSponge) where FT =
                 sponge.ramp, sponge.mask, sponge.damping_profile)
 
 #####
-##### How an acoustic substep launches its horizontal and vertical updates
+##### How an acoustic substep launches its vertical update
 #####
 
 """
@@ -638,30 +638,6 @@ function ColumnLaunch(; workgroup = (128, 1), maximum_registers = nothing)
 
     return ColumnLaunch(workgroup, maximum_registers)
 end
-
-"""
-$(TYPEDEF)
-
-An opt-in form of the explicit update of the horizontal momentum in the acoustic substep for
-[`AdjointPressureFlux`](@ref), passed to [`SplitExplicitTimeDiscretization`](@ref) as
-`horizontal_momentum_update`.
-
-One thread per column forms the horizontal pressure force of the substep and applies it with the
-divergence damping, in place of one launch that stores the force and one that reads it. What is
-constant over a stage is folded into one field per component. The results agree with those of the
-default update to rounding.
-
-Other terrain discretizations, and grids with fewer than three levels, take the default update.
-
-Fields:
-- `launch`: the [`ColumnLaunch`](@ref) of the kernel, built from the keyword arguments of the constructor.
-"""
-struct FusedHorizontalMomentumUpdate{L}
-    launch :: L
-end
-
-FusedHorizontalMomentumUpdate(; maximum_registers = 80, kw...) =
-    FusedHorizontalMomentumUpdate(ColumnLaunch(; maximum_registers, kw...))
 
 """
 $(TYPEDEF)
@@ -710,8 +686,6 @@ solve, an acoustic `damping` strategy such as
 `substep_distribution` such as [`ProportionalSubsteps`](@ref), and a `vertical_update`, the
 [`AcousticVerticalUpdate`](@ref) that launches the vertically implicit part of a substep
 ([`SeparateColumnLaunches`](@ref) by default, or [`ThreeSweepColumn`](@ref)).
-`horizontal_momentum_update` selects the form of the explicit update of the horizontal momentum
-(`nothing` by default, or a [`FusedHorizontalMomentumUpdate`](@ref)).
 
 Over terrain the substeps advance the Cartesian vertical momentum ``ρw``, which feels vertical
 forces only. The flux through the coordinate surfaces is diagnosed once per substep by applying the
@@ -727,7 +701,7 @@ substep count, and the irreversibility caveat for the optional
 [`UpperSponge`](@ref).
 """
 struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution,
-                                       VU <: AcousticVerticalUpdate, HU}
+                                       VU <: AcousticVerticalUpdate}
     substeps :: N
     acoustic_cfl :: FT
     forward_weight :: FT
@@ -740,7 +714,6 @@ struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistri
     substep_distribution :: AD
     open_boundary_relaxation :: FT
     vertical_update :: VU
-    horizontal_momentum_update :: HU
 end
 
 function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
@@ -755,8 +728,7 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
                                          sponge = nothing,
                                          substep_distribution = ProportionalSubsteps(),
                                          open_boundary_relaxation = FT(0.5),
-                                         vertical_update = SeparateColumnLaunches(),
-                                         horizontal_momentum_update = nothing)
+                                         vertical_update = SeparateColumnLaunches())
 
     damping isa AcousticDampingStrategy ||
         throw(ArgumentError("`damping` must be an `AcousticDampingStrategy`"))
@@ -773,9 +745,6 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
     vertical_update isa AcousticVerticalUpdate ||
         throw(ArgumentError("`vertical_update` must be an `AcousticVerticalUpdate`"))
 
-    horizontal_momentum_update isa Union{Nothing, FusedHorizontalMomentumUpdate} ||
-        throw(ArgumentError("`horizontal_momentum_update` must be `nothing` or a `FusedHorizontalMomentumUpdate`"))
-
     return SplitExplicitTimeDiscretization(
         substeps,
         convert(FT, acoustic_cfl),
@@ -789,7 +758,6 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
         substep_distribution,
         convert(FT, open_boundary_relaxation),
         vertical_update,
-        horizontal_momentum_update,
     )
 end
 

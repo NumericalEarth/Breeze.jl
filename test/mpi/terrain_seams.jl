@@ -18,7 +18,7 @@ module TerrainSeams
 using ..DistributedTestSetup
 
 using Breeze
-using Breeze.CompressibleEquations: AdjointPressureFlux, FusedHorizontalMomentumUpdate, SeparateColumnLaunches,
+using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateColumnLaunches,
                                     ThreeSweepColumn, TerrainAddedMass, added_mass_slope_threshold, squared_slope_ccf
 using Oceananigans
 using Oceananigans: prognostic_fields
@@ -82,9 +82,9 @@ momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondit
                          ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
 
 const steep_configurations =
-    ((SlopeOutsideInterpolation(), SeparateColumnLaunches(), nothing),
-     (SlopeInsideInterpolation(), ThreeSweepColumn(), nothing),
-     (AdjointPressureFlux(), ThreeSweepColumn(), FusedHorizontalMomentumUpdate()))
+    ((SlopeOutsideInterpolation(), SeparateColumnLaunches()),
+     (SlopeInsideInterpolation(), ThreeSweepColumn()),
+     (AdjointPressureFlux(), ThreeSweepColumn()))
 
 # The closures, the discretizations over steep terrain, and, last, the constructor error, which steps nothing
 const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(), steep_configurations..., :halo_too_small)
@@ -96,8 +96,8 @@ terrain_model(arch, closure) = terrain_simulation(arch, closure; boundary_condit
 
 const forward_weight = 0.65
 
-function terrain_model(arch, (terrain_discretization, vertical_update, horizontal_momentum_update)::Tuple)
-    dynamics = terrain_dynamics(terrain_discretization; forward_weight, vertical_update, horizontal_momentum_update)
+function terrain_model(arch, (terrain_discretization, vertical_update)::Tuple)
+    dynamics = terrain_dynamics(terrain_discretization; forward_weight, vertical_update)
     return terrain_simulation(arch, nothing; topography = steep_hill, dynamics)
 end
 

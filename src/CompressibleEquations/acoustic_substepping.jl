@@ -632,7 +632,7 @@ function refresh_linearization_basic_state!(substepper::AcousticSubstepper, mode
                         substepper.linearization_pressure_coefficient,
                         substepper.fixed_composition_sensitivity))
 
-    # What `FusedHorizontalMomentumUpdate` folded from the previous linearization is stale
+    # What the column update of the horizontal momentum folded from the previous linearization is stale
     expire_linearization_folds!(model.dynamics)
 
     return nothing
@@ -1831,10 +1831,10 @@ end
 
 cache_substep_forces!(grid, dynamics, substepper) = nothing
 
-# What a `FusedHorizontalMomentumUpdate` stores (fused_horizontal_momentum_update.jl): `nothing` where
-# Step A takes its default form.
-fused_update_storage(dynamics) = nothing
-prepare_fused_horizontal_momentum_update!(dynamics, substepper, model) = nothing
+# The storage of the column update that `AdjointPressureFlux` takes for Step A (column_momentum_update.jl),
+# `nothing` where Step A has one thread per grid point.
+column_momentum_storage(dynamics) = nothing
+prepare_column_momentum_update!(dynamics, substepper, model) = nothing
 
 @kernel function _explicit_horizontal_step!(ρu′, ρv′, grid, dynamics, Δτᵐ, ρθ′, Cᴸ, Gⁿρu, Gⁿρv, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
@@ -1875,8 +1875,8 @@ end
 function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
-    isnothing(fused_update_storage(model.dynamics)) ||
-        return fused_horizontal_momentum_update!(nothing, substepper, model, Δτ, Δτᵐ)
+    isnothing(column_momentum_storage(model.dynamics)) ||
+        return column_momentum_update!(nothing, substepper, model, Δτ, Δτᵐ)
     cache_substep_forces!(grid, model.dynamics, substepper)
     launch!(architecture(grid), grid, :xyz, _explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
@@ -1892,8 +1892,8 @@ end
 function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
-    isnothing(fused_update_storage(model.dynamics)) ||
-        return fused_horizontal_momentum_update!(damping, substepper, model, Δτ, Δτᵐ)
+    isnothing(column_momentum_storage(model.dynamics)) ||
+        return column_momentum_update!(damping, substepper, model, Δτ, Δτᵐ)
     cache_substep_forces!(grid, model.dynamics, substepper)
     x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid, model.dynamics)
     launch!(architecture(grid), grid, :xyz, _damped_explicit_horizontal_step!,
@@ -3443,7 +3443,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
-    prepare_fused_horizontal_momentum_update!(model.dynamics, substepper, model)
+    prepare_column_momentum_update!(model.dynamics, substepper, model)
     acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
 
     # Stage-end: convert the accumulated momentum perturbations into a

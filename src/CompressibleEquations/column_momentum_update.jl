@@ -1,8 +1,7 @@
 #####
-##### Explicit update of the horizontal momentum with one thread per column
-##### (`FusedHorizontalMomentumUpdate`), for `AdjointPressureFlux`
+##### How `AdjointPressureFlux` updates the horizontal momentum: one thread per column
 #####
-##### The default update stores the perturbation pressure force in three dimensions, imposes the ground
+##### The update with one thread per grid point stores the perturbation pressure force in three dimensions, imposes the ground
 ##### constraint, which changes its bottom level only, and reloads it. Nothing else in the substep
 ##### reads that force. So here the bottom level alone is stored and constrained
 ##### (`cache_perturbation_forces!`), and the kernel forms the force of the levels above in place, as the
@@ -232,7 +231,7 @@ end
 end
 
 # The momentum less `x_thermal_divergence_damping` (`∂xTᶠᶜᶜ` of D) or its y counterpart, with the
-# coefficient Γ = γ / θᴸ of the stage (`prepare_fused_horizontal_momentum_update!`)
+# coefficient Γ = γ / θᴸ of the stage (`prepare_column_momentum_update!`)
 @inline damped_momentum(i, j, k, grid, position, axis, ρu′, σ, e, here, left, ::Nothing) = ρu′
 
 @inline function damped_momentum(i, j, k, grid, position, axis, ρu′, σ, e, here, left, Γ)
@@ -280,7 +279,7 @@ end
     return nothing
 end
 
-@kernel function _column_horizontal_momentum_update!(ρu′, ρv′, grid, d, Δτᵐ, ρθ′, Cᴸ, T, ground, damping)
+@kernel function _column_momentum_update!(ρu′, ρv′, grid, d, Δτᵐ, ρθ′, Cᴸ, T, ground, damping)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     ρθ′ˢ⁻ = previous_perturbation(damping)
@@ -349,18 +348,18 @@ end
 Adapt.adapt_structure(to, ::LinearizationFold) = nothing
 
 # Two planes for the constrained force of the bottom level, and the state of the damping fold
-allocate_fused_update_storage(::Nothing, grid) = nothing
+allocate_column_momentum_storage(::Nothing, grid) = nothing
 
-function allocate_fused_update_storage(::FusedHorizontalMomentumUpdate, grid)
+function allocate_column_momentum_storage(::ColumnLaunch, grid)
     supports_column_update(grid) || return nothing
     ground = (x = edge_plane(grid, XDirection()), y = edge_plane(grid, YDirection()))
     return (; ground, damping = LinearizationFold(false))
 end
 
-fused_update_storage(d::AdjointPressureFluxDynamics) = terrain_workspace(d).cache.fused_update
+column_momentum_storage(d::AdjointPressureFluxDynamics) = terrain_workspace(d).cache.column_update
 
 function expire_linearization_folds!(d::AdjointPressureFluxDynamics)
-    storage = fused_update_storage(d)
+    storage = column_momentum_storage(d)
     isnothing(storage) || (storage.damping.current = false)
     return nothing
 end
@@ -368,8 +367,8 @@ end
 # Called once per stage, after the slow tendencies and the stage pressure gradient are final. A driver
 # that changes them, or that calls `acoustic_substep!` on its own, calls this first. A driver that changes
 # θᴸ other than by `refresh_linearization_basic_state!` calls `expire_linearization_folds!` before it.
-function prepare_fused_horizontal_momentum_update!(d::AdjointPressureFluxDynamics, substepper, model)
-    storage = fused_update_storage(d)
+function prepare_column_momentum_update!(d::AdjointPressureFluxDynamics, substepper, model)
+    storage = column_momentum_storage(d)
     isnothing(storage) && return nothing
     grid = model.grid
     arch = architecture(grid)
@@ -403,12 +402,12 @@ function fused_damping(damping, d, substepper, Δτ)
     return (; ρθ′ˢ⁻, Γ = (x = Γx, y = Γy))
 end
 
-function fused_horizontal_momentum_update!(damping, substepper, model, Δτ, Δτᵐ)
+function column_momentum_update!(damping, substepper, model, Δτ, Δτᵐ)
     grid = model.grid
     d = model.dynamics
-    ground = fused_update_storage(d).ground
+    ground = column_momentum_storage(d).ground
     cache_perturbation_forces!(ground, grid, d, substepper, 1:1)
-    launch_columns!(d.time_discretization.horizontal_momentum_update.launch, grid, _column_horizontal_momentum_update!,
+    launch_columns!(d.terrain_metrics.terrain_discretization.launch, grid, _column_momentum_update!,
                     substepper.momentum_perturbation.u, substepper.momentum_perturbation.v, grid, d, Δτᵐ,
                     substepper.density_potential_temperature_perturbation,
                     substepper.linearization_pressure_coefficient,

@@ -19,13 +19,23 @@ per horizontal face and level for each non-flat horizontal direction and two wei
 per vertical face. Under `LinearDecay` each of them is the product of a factor per level
 and a factor per column or horizontal face, and only the factors are stored.
 Rebuild the model after changing the terrain geometry.
+
+In the acoustic substep one thread per column forms the horizontal pressure force and applies
+it to the horizontal momentum together with the divergence damping. `workgroup` and
+`maximum_registers` set the [`ColumnLaunch`](@ref) of that kernel. Grids with fewer than three
+levels, and grids other than rectilinear and latitude-longitude ones, take one thread per grid point.
 """
-struct AdjointPressureFlux{W}
+struct AdjointPressureFlux{L, W}
+    launch :: L # `nothing` for one thread per grid point, the reference of the tests
     workspace :: W
 end
 
-AdjointPressureFlux() = AdjointPressureFlux(nothing)
-Adapt.adapt_structure(to, stencil::AdjointPressureFlux) = AdjointPressureFlux(adapt(to, stencil.workspace))
+AdjointPressureFlux(; workgroup = (128, 1), maximum_registers = 80) =
+    AdjointPressureFlux(ColumnLaunch(; workgroup, maximum_registers), nothing)
+
+Adapt.adapt_structure(to, stencil::AdjointPressureFlux) =
+    AdjointPressureFlux(stencil.launch, adapt(to, stencil.workspace))
+
 Base.summary(::AdjointPressureFlux) = "AdjointPressureFlux"
 
 const AdjointPressureFluxMetrics = TerrainMetrics{<:Any, <:Any, <:Any, <:Any, <:AdjointPressureFlux}
@@ -51,19 +61,20 @@ function prepare_terrain_metrics(m::AdjointPressureFluxMetrics, dynamics, grid, 
     terms = iszero(rate) ? 0 : max(1, ceil(Int, log(eps(FT)) / log(rate)))
     surface = (; rhs, a, b, α, terms)
     geometry = adjoint_geometry(grid)
-    cache = force_storage(dynamics.time_discretization, grid)
-    stencil = AdjointPressureFlux((; surface, cache, geometry, gravity=FT(gravity)))
+    launch = m.terrain_discretization.launch
+    cache = force_storage(dynamics.time_discretization, grid, launch)
+    stencil = AdjointPressureFlux(launch, (; surface, cache, geometry, gravity=FT(gravity)))
     return TerrainMetrics(m.topography, m.∂x_h, m.∂y_h, m.z_top, stencil)
 end
 
-# The forces of a substep and of a stage
-force_storage(time_discretization, grid) = nothing
+# The forces of a substep and of a stage, and what the column update of the momentum stores besides
+force_storage(time_discretization, grid, launch) = nothing
 
-function force_storage(time_discretization::SplitExplicitTimeDiscretization, grid)
+function force_storage(::SplitExplicitTimeDiscretization, grid, launch)
     substep = stage_pressure_gradient_storage(grid)
     stage = stage_pressure_gradient_storage(grid)
-    fused_update = allocate_fused_update_storage(time_discretization.horizontal_momentum_update, grid)
-    return (; substep, stage, fused_update)
+    column_update = allocate_column_momentum_storage(launch, grid)
+    return (; substep, stage, column_update)
 end
 
 #####
@@ -741,11 +752,11 @@ end
 
 # MIS combines the stage-entry force remainder separately from the physical
 # slow tendency, and keeps it in the stage's force storage, which is free until the first substep.
-# (`FusedHorizontalMomentumUpdate` then stores its stage tendency there. The storage of the substep's
-# force is not free: that update keeps its damping coefficient there as long as the linearization lasts.)
+# (The column update of the momentum then stores its stage tendency there. The storage of the substep's
+# force is not free: the column update keeps its damping coefficient there as long as the linearization lasts.)
 function terrain_discretization(d::AdjointPressureFluxDynamics)
     cache = terrain_workspace(d).cache
-    return isnothing(cache) ? AdjointPressureFlux() : AdjointPressureFlux(cache.stage)
+    return AdjointPressureFlux(nothing, isnothing(cache) ? nothing : cache.stage)
 end
 
 @kernel function _horizontal_force_remainder!(Fx, Fy, grid, Rx, Ry)
