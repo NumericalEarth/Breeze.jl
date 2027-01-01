@@ -67,36 +67,11 @@ end
 integrates_inline(arch, rtm) = false
 integrates_inline(::GPU, rtm) = solves_longwave_response(rtm) && rtm.longwave_solver.wavelength_integration isa InlineWavelengthIntegration
 
-# The CUDA module when `loop!` is a CUDA kernel, found through Oceananigans' CUDA extension
-function cuda_module(loop!)
-    nameof(typeof(KernelAbstractions.backend(loop!))) === :CUDABackend || return nothing
-    extension = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
-    isnothing(extension) && return nothing
-    CUDA = extension.CUDA
-    return isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA
-end
-
-# KernelAbstractions has no register option, so on CUDA devices this repeats what its backend does, with `maxregs`
 function launch_inline_kernel!(integration, arch, kernel!, Ng, Nx, rows, args...)
     Nc = gcd(integration.columns_per_workgroup, Nx)   # whole work groups only, so that every work item reaches the barriers
     loop! = kernel!(device(arch), StaticSize((Ng, Nc, 1)), StaticSize((Ng, Nx, rows)))
     args = (convert_to_device(arch, args)..., Val(Ng), Val(integration.faces_per_tile), Val(Nc))
-    launch_with_registers!(cuda_module(loop!), loop!, args, integration.maximum_registers)
-    return nothing
-end
-
-# Without CUDA or without a register limit, KernelAbstractions launches the kernel
-launch_with_registers!(cuda, loop!, args, maximum_registers) = loop!(args...)
-
-function launch_with_registers!(cuda::Module, loop!, args, maximum_registers::Integer)
-    ndrange, _, iterspace, _ = KernelAbstractions.launch_config(loop!, nothing, nothing)
-    context = KernelAbstractions.mkcontext(loop!, ndrange, iterspace)
-    threads = length(KernelAbstractions.workitems(iterspace))
-    blocks = length(KernelAbstractions.blocks(iterspace))
-    kernel_args = map(cuda.cudaconvert, (context, args...))
-    kernel = cuda.cufunction(loop!.f, Tuple{map(Core.Typeof, kernel_args)...}; maxthreads = threads, maxregs = maximum_registers,
-                             always_inline = KernelAbstractions.backend(loop!).always_inline)
-    kernel(kernel_args...; threads, blocks)
+    launch_with_register_limit!(device(arch), loop!, args, integration.maximum_registers)
     return nothing
 end
 

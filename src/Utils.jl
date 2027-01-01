@@ -277,4 +277,15 @@ macro regional(T)
     end
 end
 
+
+#####
+##### Kernel launch with a register limit
+#####
+
+# Launch the KernelAbstractions kernel `loop!` with `args`, asking the backend's compiler to use at most
+# `maximum_registers` registers per thread, or without a limit (`nothing`). KernelAbstractions has no
+# register option; backends that support one extend this in an extension (`BreezeCUDAExt`), and
+# elsewhere the kernel is launched as usual.
+launch_with_register_limit!(backend, loop!, args, maximum_registers) = loop!(args...)
+
 end # module Utils

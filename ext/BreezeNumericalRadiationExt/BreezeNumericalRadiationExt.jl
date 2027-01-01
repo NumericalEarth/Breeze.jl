@@ -27,7 +27,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, Surface
                                dynamics_pressure, total_density, specific_prognostic_moisture,
                                grid_moisture_fractions, radiative_cloud_properties
 using Breeze.Thermodynamics: ThermodynamicConstants, dry_air_gas_constant
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, launch_with_register_limit!
 
 using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           read_reference_ecckd_gas_optics, read_ecckd_tabulated_gas_optics,
@@ -41,7 +41,6 @@ using NumericalRadiation: EcCKDTabulatedGasOpticsModel, EcCKDGasOpticsModel,
                           add_cloud_scattering_layer, cloud_absorption_optical_depth,
                           streaming_longwave_fluxes!, ShortwaveColumnScratch, streaming_shortwave_fluxes!
 
-using Oceananigans: Oceananigans
 using Oceananigans.Architectures: GPU, architecture, on_architecture, array_type, device, convert_to_device
 using Oceananigans.Fields: ZFaceField, CenterField, AbstractField, Field, interior
 using Oceananigans.Grids: AbstractGrid, Center, Face, znode, znodes
