@@ -138,12 +138,12 @@ end
 # implementation detail.
 struct P3Phase2Rates{FT}
     aggregation :: FT
-    ni_limit :: FT
+    ice_number_limit :: FT
     cloud_riming :: FT
     cloud_riming_number :: FT
     rain_riming :: FT
     rain_riming_number :: FT
-    rime_density_new :: FT
+    new_rime_density :: FT
     wet_growth_cloud :: FT
     wet_growth_rain :: FT
     wet_growth_shedding :: FT
@@ -211,14 +211,14 @@ struct P3ProcessRates{FT}
     aggregation :: FT              # Ice number loss magnitude from self-collection [1/kg/s]
 
     # Global ice number limiter (positive magnitude)
-    ni_limit :: FT                 # Ice number excess removal rate [1/kg/s]
+    ice_number_limit :: FT         # Ice number excess removal rate [1/kg/s]
 
     # Phase 2: Riming (all positive magnitudes)
     cloud_riming :: FT             # Cloud → ice via riming [kg/kg/s]
     cloud_riming_number :: FT      # Cloud number loss magnitude [1/kg/s]
     rain_riming :: FT              # Rain → ice via riming [kg/kg/s]
     rain_riming_number :: FT       # Rain number loss magnitude [1/kg/s]
-    rime_density_new :: FT         # Density of new rime [kg/m³]
+    new_rime_density :: FT         # Density of new rime [kg/m³]
 
     # Phase 2: Shedding and refreezing
     shedding :: FT                 # Liquid on ice → rain [kg/kg/s]
@@ -823,12 +823,12 @@ end
 
     # Phase 2
     aggregation = phase2.aggregation
-    ice_number_limit = phase2.ni_limit
+    ice_number_limit = phase2.ice_number_limit
     cloud_riming = phase2.cloud_riming
     cloud_riming_number = phase2.cloud_riming_number
     rain_riming = phase2.rain_riming
     rain_riming_number = phase2.rain_riming_number
-    new_rime_density = phase2.rime_density_new
+    new_rime_density = phase2.new_rime_density
     wet_growth_cloud = phase2.wet_growth_cloud
     wet_growth_rain = phase2.wet_growth_rain
     wet_growth_shedding = phase2.wet_growth_shedding
@@ -939,14 +939,14 @@ end
                                                              ifelse(whole_particle_clipping, zero(FT),
                                                                     phase1.ice_relaxation)),
                                         p3.process_rates, p3.arithmetic)
-    condensation = vapor_rates.cond
+    condensation = vapor_rates.condensation
     ccn_activation_mass = vapor_rates.ccn_activation_mass
     ccn_activation_number = vapor_rates.ccn_activation_number
-    rain_condensation = vapor_rates.rain_cond
-    rain_evaporation = vapor_rates.rain_evap
-    deposition = vapor_rates.dep
-    coating_condensation = vapor_rates.coat_cond
-    coating_evaporation = vapor_rates.coat_evap
+    rain_condensation = vapor_rates.rain_condensation
+    rain_evaporation = vapor_rates.rain_evaporation
+    deposition = vapor_rates.deposition
+    coating_condensation = vapor_rates.coating_condensation
+    coating_evaporation = vapor_rates.coating_evaporation
     nucleation_mass = vapor_rates.nucleation_mass
     nucleation_number = vapor_rates.nucleation_number
 

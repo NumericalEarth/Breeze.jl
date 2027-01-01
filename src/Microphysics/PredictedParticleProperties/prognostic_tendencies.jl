@@ -248,8 +248,8 @@ raises `nⁱ` where the tabulated lower bound binds and lowers it where the uppe
            rates.rain_freezing_number + rates.splintering_number + homogeneous_gain
     # Losses (all positive magnitudes)
     # sublimation_number — ice number loss from sublimation
-    # ni_limit: global Nⁱ cap; relaxation sink above Nⁱ_max/ρ.
-    loss = rates.melting_number + rates.sublimation_number + rates.aggregation + rates.ni_limit
+    # ice_number_limit: global Nⁱ cap; relaxation sink above Nⁱ_max/ρ.
+    loss = rates.melting_number + rates.sublimation_number + rates.aggregation + rates.ice_number_limit
     return ρ * (gain - loss + rates.ice_number_correction)
 end
 
@@ -309,7 +309,7 @@ preferentially, driving the remaining rime toward the configured solid-ice densi
     FT = typeof(ρ)
 
     ρᶠ_safe = max(ρᶠ, parameters.minimum_rime_density)
-    ρ_rim_new_safe = max(rates.rime_density_new, parameters.minimum_rime_density)
+    ρ_rim_new_safe = max(rates.new_rime_density, parameters.minimum_rime_density)
 
     # Rain rime and freezing deposit at the maximum rime density. Homogeneous freezing
     # likewise deposits at the maximum rime density, not at the solid-ice density.

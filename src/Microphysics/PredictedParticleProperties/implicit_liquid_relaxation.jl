@@ -241,8 +241,8 @@ so the relaxation keeps its bounds.
 
     # Tiny rain in subsaturated air: the backstop of the explicit rates (no target)
     tiny_rain = subsaturated & (ℳ.qʳ < parameters.tiny_mass_evaporation_threshold)
-    rain_cond = ifelse(tiny_rain, zero(FT), max(0, rain_rate))
-    rain_evap = ifelse(tiny_rain, divide(p3.arithmetic, max(0, ℳ.qʳ), τ), max(0, -rain_rate))
+    rain_condensation = ifelse(tiny_rain, zero(FT), max(0, rain_rate))
+    rain_evaporation = ifelse(tiny_rain, divide(p3.arithmetic, max(0, ℳ.qʳ), τ), max(0, -rain_rate))
 
     # Diffusional growth and the seed mass of activation draw on one vapor: the vapor the stage
     # starts with plus what every other tendency adds or removes over the stage, `Δt Gᵛ`. Where
@@ -253,19 +253,19 @@ so the relaxation keeps its bounds.
     # remainder, the seed of activation). The seed mass and the number take the same fraction,
     # which keeps the size of the activated droplets.
     available_vapor = max(0, qᵛ + stage.Δqᵛ + Δt * stage.Gᵛ)
-    growth = max(0, cloud_rate) + rain_cond
+    growth = max(0, cloud_rate) + rain_condensation
     shared_fraction = sink_limiting_factor(growth + activation.mass, available_vapor, Δt, p3.arithmetic)
     cloud_rate = ifelse(cloud_rate > 0, shared_fraction * cloud_rate, cloud_rate)
-    rain_cond = shared_fraction * rain_cond
+    rain_condensation = shared_fraction * rain_condensation
 
     a = stage.active
-    return (; cond = ifelse(a, cloud_rate, liquid_rates.cond),
+    return (; condensation = ifelse(a, cloud_rate, liquid_rates.condensation),
             ccn_activation_mass = ifelse(a, shared_fraction * activation.mass, liquid_rates.ccn_activation_mass),
             ccn_activation_number = ifelse(a, shared_fraction * activation.number, liquid_rates.ccn_activation_number),
-            rain_cond = ifelse(a, rain_cond, liquid_rates.rain_cond),
-            rain_evap = ifelse(a, rain_evap, liquid_rates.rain_evap),
-            coat_cond = liquid_rates.coat_cond,
-            coat_evap = liquid_rates.coat_evap)
+            rain_condensation = ifelse(a, rain_condensation, liquid_rates.rain_condensation),
+            rain_evaporation = ifelse(a, rain_evaporation, liquid_rates.rain_evaporation),
+            coating_condensation = liquid_rates.coating_condensation,
+            coating_evaporation = liquid_rates.coating_evaporation)
 end
 
 # The decay `Dᵢ` that divides the rate `ωᵢ xᵢ` of each channel of the implicit liquid relaxation:

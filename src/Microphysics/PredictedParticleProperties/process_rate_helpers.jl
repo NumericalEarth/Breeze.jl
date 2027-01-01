@@ -16,17 +16,17 @@
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Compute proportional rescaling factor for sink rates so that
-`total_sink × dt_safety` does not exceed `available_mass`.
+`total_sink × sink_timescale` does not exceed `available_mass`.
 
-Returns 1 when sinks are within budget, or `available_mass / (total_sink × dt_safety)`
+Returns 1 when sinks are within budget, or `available_mass / (total_sink × sink_timescale)`
 when they exceed it, however small the demand. A negative `available_mass` counts as none.
 The denominator is never below `available_mass` or `√floatmin`, so neither the factor nor its
 derivative overflows in the branch `ifelse` discards.
 GPU-compatible: uses `ifelse` instead of branching.
 """
-@inline function sink_limiting_factor(total_sink, available_mass, dt_safety, arithmetic = IEEEArithmetic())
+@inline function sink_limiting_factor(total_sink, available_mass, sink_timescale, arithmetic = IEEEArithmetic())
     FT = typeof(available_mass)
-    projected = total_sink * dt_safety
+    projected = total_sink * sink_timescale
     available = max(0, available_mass)
     return ifelse(projected > available,
                   divide(arithmetic, available, max(projected, available, sqrt(floatmin(FT)))),
@@ -81,15 +81,15 @@ budget.
 Defining the liquid saturation-adjustment increment `δqˡ = (qᵛ - qᵛ⁺ˡ + Aˡ τ) / ξˡ` with
 the moist-static feedback factor `ξˡ = 1 + ℒˡ² qᵛ⁺ˡ / (cᵖᵈ Rᵛ T²)`, where
 `Aˡ = -∂ₜqᵛ⁺ˡ` is the external forcing (see `external_vapor_excess_forcing`) and
-`τ = dt_safety`:
+`τ = sink_timescale`, the sink limiting timescale of the process rates (not the time step):
 
-- Liquid-phase condensation sinks (`cond > 0`, `ccn_activation_mass`, `rain_cond`,
-  `coat_cond`) cannot exceed `max(0, δqˡ)`.
-- Liquid-phase evaporation sources (`cond < 0`, `rain_evap`, `coat_evap`)
+- Liquid-phase condensation sinks (`condensation > 0`, `ccn_activation_mass`, `rain_condensation`,
+  `coating_condensation`) cannot exceed `max(0, δqˡ)`.
+- Liquid-phase evaporation sources (`condensation < 0`, `rain_evaporation`, `coating_evaporation`)
   cannot exceed `max(0, -δqˡ)`.
 
-Ice-phase deposition and nucleation sinks (`dep > 0`, `nucleation_mass`) are limited by the vapor the
-rescaled liquid tendencies leave, so that it stays non-negative; sublimation (`dep < 0`) is limited
+Ice-phase deposition and nucleation sinks (`deposition > 0`, `nucleation_mass`) are limited by the vapor the
+rescaled liquid tendencies leave, so that it stays non-negative; sublimation (`deposition < 0`) is limited
 by the ice mass in the per-species budgets of `compute_p3_process_rates`.
 
 Number rates `ccn_activation_number` and `nucleation_number` are scaled by the same factor as
@@ -97,41 +97,44 @@ their companion mass rates to preserve mean particle mass.
 
 The external forcing counts as available because the growth rates include it: they
 are evaluated from the current state, which does not yet carry the cooling and
-expansion over the next `dt_safety`. Without it the caps bind in steady ascent and
+expansion over the next `sink_timescale`. Without it the caps bind in steady ascent and
 hold the vapor excess near `A τ` rather than where diffusional growth balances
 the forcing.
 
 Returns a NamedTuple of the possibly-rescaled rates.
 """
-@inline limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
-                          rain_cond, rain_evap, dep, coat_cond, coat_evap,
+@inline limit_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
+                          rain_condensation, rain_evaporation, deposition,
+                          coating_condensation, coating_evaporation,
                           nucleation_mass, nucleation_number, qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants,
-                          dt_safety, freezing_temperature) =
-    limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
-                      rain_cond, rain_evap, dep, coat_cond, coat_evap,
+                          sink_timescale, freezing_temperature) =
+    limit_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
+                      rain_condensation, rain_evaporation, deposition,
+                      coating_condensation, coating_evaporation,
                       nucleation_mass, nucleation_number, qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants,
-                      dt_safety, freezing_temperature, zero(qᵛ), zero(qᵛ))
+                      sink_timescale, freezing_temperature, zero(qᵛ), zero(qᵛ))
 
-@inline function limit_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
-                                   rain_cond, rain_evap, dep, coat_cond, coat_evap,
+@inline function limit_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
+                                   rain_condensation, rain_evaporation, deposition,
+                                   coating_condensation, coating_evaporation,
                                    nucleation_mass, nucleation_number, qᵛ, qᵛ⁺ˡ, T, P, qᵗ, constants,
-                                   dt_safety, freezing_temperature,
+                                   sink_timescale, freezing_temperature,
                                    temperature_tendency, pressure_tendency, Γ = nothing)
-    liquid = limit_liquid_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
-                                      rain_cond, rain_evap, coat_cond, coat_evap,
-                                      qᵛ, qᵛ⁺ˡ, T, P, constants, dt_safety,
+    liquid = limit_liquid_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
+                                      rain_condensation, rain_evaporation, coating_condensation, coating_evaporation,
+                                      qᵛ, qᵛ⁺ˡ, T, P, constants, sink_timescale,
                                       temperature_tendency, pressure_tendency, Γ)
 
-    return limit_ice_vapor_rates(liquid, dep, nucleation_mass, nucleation_number, qᵛ, T, P, qᵗ, constants,
-                                 dt_safety, freezing_temperature,
+    return limit_ice_vapor_rates(liquid, deposition, nucleation_mass, nucleation_number, qᵛ, T, P, qᵗ, constants,
+                                 sink_timescale, freezing_temperature,
                                  temperature_tendency, pressure_tendency)
 end
 
 # The liquid-phase caps of `limit_vapor_rates` on the grid mean (`Γ = nothing`): the rates of
 # cloud liquid, activation, rain and the liquid coating of ice, rescaled.
-@inline function limit_liquid_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
-                                          rain_cond, rain_evap, coat_cond, coat_evap,
-                                          qᵛ, qᵛ⁺ˡ, T, P, constants, dt_safety,
+@inline function limit_liquid_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
+                                          rain_condensation, rain_evaporation, coating_condensation, coating_evaporation,
+                                          qᵛ, qᵛ⁺ˡ, T, P, constants, sink_timescale,
                                           temperature_tendency, pressure_tendency, ::Nothing, arithmetic = IEEEArithmetic())
     FT = typeof(qᵛ)
     Rᵛ = FT(vapor_gas_constant(constants))
@@ -143,38 +146,39 @@ end
     # condensation sees the positive part, evaporation the negative part.
     Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, temperature_tendency,
                                        pressure_tendency, constants, arithmetic)
-    δqˡ = divide(arithmetic, qᵛ - qᵛ⁺ˡ + Aˡ * dt_safety, ξˡ)
-    qcon_cap = max(0, δqˡ)
-    qevp_cap = max(0, -δqˡ)
+    δqˡ = divide(arithmetic, qᵛ - qᵛ⁺ˡ + Aˡ * sink_timescale, ξˡ)
+    condensation_capacity = max(0, δqˡ)
+    evaporation_capacity = max(0, -δqˡ)
 
     # Condensation cap
-    cond_sink_total = max(0, cond) + ccn_activation_mass + rain_cond + coat_cond
-    f_cond = sink_limiting_factor(cond_sink_total, qcon_cap, dt_safety, arithmetic)
+    total_condensation = max(0, condensation) + ccn_activation_mass + rain_condensation + coating_condensation
+    condensation_factor = sink_limiting_factor(total_condensation, condensation_capacity, sink_timescale, arithmetic)
 
-    ccn_activation_mass = ccn_activation_mass * f_cond
-    ccn_activation_number = ccn_activation_number * f_cond
-    rain_cond = rain_cond * f_cond
-    coat_cond = coat_cond * f_cond
+    ccn_activation_mass = ccn_activation_mass * condensation_factor
+    ccn_activation_number = ccn_activation_number * condensation_factor
+    rain_condensation = rain_condensation * condensation_factor
+    coating_condensation = coating_condensation * condensation_factor
 
     # Evaporation cap: zero when supersaturated, otherwise rescale the lumped
-    # evaporation rates to fit within `qevp_cap`.
-    evp_total = max(0, -cond) + rain_evap + coat_evap
-    f_evp = sink_limiting_factor(evp_total, qevp_cap, dt_safety, arithmetic)
+    # evaporation rates to fit within `evaporation_capacity`.
+    total_evaporation = max(0, -condensation) + rain_evaporation + coating_evaporation
+    evaporation_factor = sink_limiting_factor(total_evaporation, evaporation_capacity, sink_timescale, arithmetic)
 
-    cond = max(0, cond) * f_cond + min(0, cond) * f_evp
-    rain_evap = rain_evap * f_evp
-    coat_evap = coat_evap * f_evp
+    condensation = max(0, condensation) * condensation_factor + min(0, condensation) * evaporation_factor
+    rain_evaporation = rain_evaporation * evaporation_factor
+    coating_evaporation = coating_evaporation * evaporation_factor
 
-    return (; cond, ccn_activation_mass, ccn_activation_number, rain_cond, rain_evap, coat_cond, coat_evap)
+    return (; condensation, ccn_activation_mass, ccn_activation_number, rain_condensation, rain_evaporation,
+            coating_condensation, coating_evaporation)
 end
 
 # With the subgrid supersaturation correlation Γ, the vapor exchange of cloud liquid (its
 # condensation, its evaporation, and the seed mass `ccn_activation_mass`) is capped by the
 # increment of the vapor excess that cloud liquid sees, δqˡ + Γ / ξˡ. Rain and the liquid coating
 # of ice keep the grid-mean caps, and the ice-phase caps are unchanged.
-@inline function limit_liquid_vapor_rates(cond, ccn_activation_mass, ccn_activation_number,
-                                          rain_cond, rain_evap, coat_cond, coat_evap,
-                                          qᵛ, qᵛ⁺ˡ, T, P, constants, dt_safety,
+@inline function limit_liquid_vapor_rates(condensation, ccn_activation_mass, ccn_activation_number,
+                                          rain_condensation, rain_evaporation, coating_condensation, coating_evaporation,
+                                          qᵛ, qᵛ⁺ˡ, T, P, constants, sink_timescale,
                                           temperature_tendency, pressure_tendency, Γ, arithmetic = IEEEArithmetic())
     FT = typeof(qᵛ)
     Rᵛ = FT(vapor_gas_constant(constants))
@@ -183,32 +187,35 @@ end
 
     Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, temperature_tendency,
                                        pressure_tendency, constants, arithmetic)
-    δqˡ = divide(arithmetic, qᵛ - qᵛ⁺ˡ + Aˡ * dt_safety, ξˡ)
+    δqˡ = divide(arithmetic, qᵛ - qᵛ⁺ˡ + Aˡ * sink_timescale, ξˡ)
     δqˡᶜ = δqˡ + divide(arithmetic, Γ, ξˡ)
 
     # Cloud liquid
-    cloud_source_total = max(0, cond) + ccn_activation_mass
-    f_cloud_cond = sink_limiting_factor(cloud_source_total, max(0, δqˡᶜ), dt_safety, arithmetic)
-    f_cloud_evp = sink_limiting_factor(max(0, -cond), max(0, -δqˡᶜ), dt_safety, arithmetic)
-    ccn_activation_mass = ccn_activation_mass * f_cloud_cond
-    ccn_activation_number = ccn_activation_number * f_cloud_cond
-    cond = max(0, cond) * f_cloud_cond + min(0, cond) * f_cloud_evp
+    cloud_source_total = max(0, condensation) + ccn_activation_mass
+    cloud_condensation_factor = sink_limiting_factor(cloud_source_total, max(0, δqˡᶜ), sink_timescale, arithmetic)
+    cloud_evaporation_factor = sink_limiting_factor(max(0, -condensation), max(0, -δqˡᶜ), sink_timescale, arithmetic)
+    ccn_activation_mass = ccn_activation_mass * cloud_condensation_factor
+    ccn_activation_number = ccn_activation_number * cloud_condensation_factor
+    condensation = max(0, condensation) * cloud_condensation_factor + min(0, condensation) * cloud_evaporation_factor
 
     # Rain and the liquid coating of ice
-    f_cond = sink_limiting_factor(rain_cond + coat_cond, max(0, δqˡ), dt_safety, arithmetic)
-    f_evp = sink_limiting_factor(rain_evap + coat_evap, max(0, -δqˡ), dt_safety, arithmetic)
-    rain_cond = rain_cond * f_cond
-    coat_cond = coat_cond * f_cond
-    rain_evap = rain_evap * f_evp
-    coat_evap = coat_evap * f_evp
+    condensation_factor = sink_limiting_factor(rain_condensation + coating_condensation, max(0, δqˡ),
+                                               sink_timescale, arithmetic)
+    evaporation_factor = sink_limiting_factor(rain_evaporation + coating_evaporation, max(0, -δqˡ),
+                                              sink_timescale, arithmetic)
+    rain_condensation = rain_condensation * condensation_factor
+    coating_condensation = coating_condensation * condensation_factor
+    rain_evaporation = rain_evaporation * evaporation_factor
+    coating_evaporation = coating_evaporation * evaporation_factor
 
-    return (; cond, ccn_activation_mass, ccn_activation_number, rain_cond, rain_evap, coat_cond, coat_evap)
+    return (; condensation, ccn_activation_mass, ccn_activation_number, rain_condensation, rain_evaporation,
+            coating_condensation, coating_evaporation)
 end
 
 # The ice-phase limits of `limit_vapor_rates`, given the liquid-phase rates `liquid` already
 # limited (the result of `limit_liquid_vapor_rates`, or the implicitly relaxed rates on the grid).
 # On the grid the liquid exchange is projected as the stage applies it, over the stage interval
-# `liquid_dt`, from the vapor the stage starts with (the rate state's with `vapor_offset`
+# `liquid_Δt`, from the vapor the stage starts with (the rate state's with `vapor_offset`
 # returned, see `LiquidRelaxationStage`), with no more rain and coating evaporated than
 # `rain_available` and `coating_available`, what the stage leaves of them.
 #
@@ -217,54 +224,55 @@ end
 # liquid exchange leaves decays as x⁺ = x / (1 + ξⁱ ωⁱ Δt), with ωⁱ = ℂᵈⁱᶠᶠ εⁱ / ξⁱ the coefficient of
 # the excess in the deposition rate and ξⁱ the psychrometric correction, so that deposition and
 # sublimation approach ice saturation and never pass it, for any stage interval. The explicit rate
-# `dep` is kept without it (gridless rates, before the first time step).
+# `deposition` is kept without it (gridless rates, before the first time step).
 #
 # Deposition and nucleation draw on the vapor that the liquid exchange leaves plus what every
-# other tendency adds over the stage, `liquid_dt * vapor_tendency`, and are limited by it so that
+# other tendency adds over the stage, `liquid_Δt * vapor_tendency`, and are limited by it so that
 # it stays non-negative; not by its excess over ice saturation. Sublimation is limited by the ice
 # mass, which the per-species budgets of `compute_p3_process_rates` (and on the grid the Patankar
 # fractions of the ice) bound, the ice number following it.
-@inline function limit_ice_vapor_rates(liquid, dep, nucleation_mass, nucleation_number, qᵛ, T, P, qᵗ, constants,
-                                       dt_safety, freezing_temperature,
-                                       temperature_tendency, pressure_tendency, liquid_dt = dt_safety,
+@inline function limit_ice_vapor_rates(liquid, deposition, nucleation_mass, nucleation_number, qᵛ, T, P, qᵗ, constants,
+                                       sink_timescale, freezing_temperature,
+                                       temperature_tendency, pressure_tendency, liquid_Δt = sink_timescale,
                                        vapor_offset = zero(qᵛ),
                                        rain_available = convert(typeof(qᵛ), Inf),
                                        coating_available = convert(typeof(qᵛ), Inf),
                                        vapor_tendency = zero(qᵛ),
                                        ice_relaxation = zero(qᵛ),
                                        parameters = nothing, arithmetic = IEEEArithmetic())
-    (; cond, ccn_activation_mass, ccn_activation_number, rain_cond, rain_evap, coat_cond, coat_evap) = liquid
+    (; condensation, ccn_activation_mass, ccn_activation_number, rain_condensation, rain_evaporation,
+       coating_condensation, coating_evaporation) = liquid
     FT = typeof(qᵛ)
 
     # The vapor and temperature the liquid exchange leaves over the stage
-    evaporated = min(rain_evap * liquid_dt, rain_available) + min(coat_evap * liquid_dt, coating_available)
-    liquid_change = (cond + ccn_activation_mass + rain_cond + coat_cond) * liquid_dt - evaporated - vapor_offset
+    evaporated = min(rain_evaporation * liquid_Δt, rain_available) + min(coating_evaporation * liquid_Δt, coating_available)
+    liquid_change = (condensation + ccn_activation_mass + rain_condensation + coating_condensation) * liquid_Δt - evaporated - vapor_offset
     qᵛ_after = qᵛ - liquid_change
-    dep = implicit_ice_deposition(parameters, dep, ice_relaxation, qᵛ_after, liquid_change, T, P, qᵗ, constants,
-                                  freezing_temperature, liquid_dt, arithmetic)
+    deposition = implicit_ice_deposition(parameters, deposition, ice_relaxation, qᵛ_after, liquid_change,
+                                         T, P, qᵗ, constants, freezing_temperature, liquid_Δt, arithmetic)
 
-    # Deposition and nucleation, over the stage where it is longer than `dt_safety`
-    available_vapor = max(0, qᵛ_after + liquid_dt * vapor_tendency)
-    ice_dt = max(dt_safety, liquid_dt)
-    dep_sink_total = max(0, dep) + nucleation_mass
-    f_dep = sink_limiting_factor(dep_sink_total, available_vapor, ice_dt, arithmetic)
+    # Deposition and nucleation, over the stage where it is longer than `sink_timescale`
+    available_vapor = max(0, qᵛ_after + liquid_Δt * vapor_tendency)
+    ice_Δt = max(sink_timescale, liquid_Δt)
+    total_deposition = max(0, deposition) + nucleation_mass
+    deposition_factor = sink_limiting_factor(total_deposition, available_vapor, ice_Δt, arithmetic)
 
-    nucleation_mass = nucleation_mass * f_dep
-    nucleation_number = nucleation_number * f_dep
-    dep = max(0, dep) * f_dep + min(0, dep)
+    nucleation_mass = nucleation_mass * deposition_factor
+    nucleation_number = nucleation_number * deposition_factor
+    deposition = max(0, deposition) * deposition_factor + min(0, deposition)
 
-    return (; cond, ccn_activation_mass, ccn_activation_number, rain_cond, rain_evap,
-            dep, coat_cond, coat_evap, nucleation_mass, nucleation_number)
+    return (; condensation, ccn_activation_mass, ccn_activation_number, rain_condensation, rain_evaporation,
+            deposition, coating_condensation, coating_evaporation, nucleation_mass, nucleation_number)
 end
 
 # The explicit deposition rate, where no relaxation coefficient is given
-@inline implicit_ice_deposition(::Nothing, dep, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants, freezing_temperature, Δt,
-                                arithmetic = IEEEArithmetic()) = dep
+@inline implicit_ice_deposition(::Nothing, deposition, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants, freezing_temperature, Δt,
+                                arithmetic = IEEEArithmetic()) = deposition
 
 # Deposition onto dry ice relaxed implicitly over the stage `Δt` (see `limit_ice_vapor_rates`), at the
 # state the liquid exchange leaves: its vapor `qᵛ` and the temperature its latent heat sets. A zero
-# coefficient (no dry ice, or no stage) keeps the explicit rate `dep`.
-@inline function implicit_ice_deposition(parameters, dep, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants,
+# coefficient (no dry ice, or no stage) keeps the explicit rate `deposition`.
+@inline function implicit_ice_deposition(parameters, deposition, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants,
                                          freezing_temperature, Δt, arithmetic = IEEEArithmetic())
     FT = typeof(qᵛ)
     Rᵛ = FT(vapor_gas_constant(constants))
@@ -280,7 +288,7 @@ end
     relaxed = divide(arithmetic, ωⁱ * x, 1 + ξⁱ * ωⁱ * Δt)
     # No deposition onto dry ice above freezing, as in `coupled_saturation_adjustment_rates`
     relaxed = ifelse(T_after > freezing_temperature, min(relaxed, zero(FT)), relaxed)
-    return ifelse(εⁱ > 0, relaxed, dep)
+    return ifelse(εⁱ > 0, relaxed, deposition)
 end
 
 """

@@ -121,7 +121,7 @@ where `f1pr28 = ∫_{D≥9mm} m(D) N'(D) dD` (lookup table, Fl-blended mass),
     # Fᶠ is the rime fraction of the ice-only mass, since qⁱ excludes qʷⁱ.
     rate = Fᶠ * f1pr28 * nⁱ₊ * Fˡ
 
-    # Bound by available liquid: qlshd ≤ qwi / dt_safety
+    # Bound by available liquid: qlshd ≤ qwi / sink_limiting_timescale
     rate = max(0, rate)
     τ_safety = p3.process_rates.sink_limiting_timescale
     rate = min(rate, divide(p3.arithmetic, qʷⁱ₊, τ_safety))

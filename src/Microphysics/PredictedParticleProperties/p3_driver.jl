@@ -398,7 +398,7 @@ end
 
     ice_loss = sublimation + rates.partial_melting + rates.complete_melting
 
-    # `ni_limit` is a relaxation, advanced implicitly with the number corrections.
+    # `ice_number_limit` is a relaxation, advanced implicitly with the number corrections.
     ice_number_loss_with_mass = rates.melting_number + rates.sublimation_number
     ice_number_loss = ice_number_loss_with_mass + rates.aggregation
 
@@ -520,12 +520,12 @@ Sources that draw on no prognostic, and the number relaxations, are unchanged.
         (rates.sublimation_number - rates.coating_evaporation_number) * in + coating_number,
         coating_number,
         rates.aggregation * φ.aggregation,
-        rates.ni_limit,
+        rates.ice_number_limit,
         rates.cloud_riming * c,
         rates.cloud_riming_number * cn,
         rates.rain_riming * r,
         rates.rain_riming_number * rn,
-        rates.rime_density_new,
+        rates.new_rime_density,
         rates.shedding * w,
         rates.shedding_number * w,
         rates.refreezing * w,
@@ -741,7 +741,7 @@ end
 
     # Ice: the λ limiter bounds the number per unit of total ice mass (with the liquid coating
     # where it is tracked), and the number density is capped.
-    ice_explicit = ρ * (rates.ice_number_correction - rates.ni_limit)
+    ice_explicit = ρ * (rates.ice_number_correction - rates.ice_number_limit)
     ρq̃ⁱ = max(0, stage_remainder_with(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ), result.tendency_ρqⁱ))
     ρq̃ʷⁱ = max(0, stage_remainder_with(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ), result.tendency_ρqʷⁱ))
     ρq̃ⁱ = ρq̃ⁱ + ifelse(liquid_fraction_routing_active(parameters), ρq̃ʷⁱ, zero(ρ))

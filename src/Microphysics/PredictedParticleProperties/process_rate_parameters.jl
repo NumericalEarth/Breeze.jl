@@ -270,9 +270,9 @@ struct ProcessRate{FT, VE, LF}
     maximum_rain_slope :: FT                # ℂʳ₂, λʳ maximum [1/m]
 
     # Sink-limiting safety timescale [s]
-    # If total sinks for any species × dt_safety exceed available mass,
+    # If total sinks for any species × sink_limiting_timescale exceed available mass,
     # all sink rates for that species are rescaled proportionally.
-    sink_limiting_timescale :: FT            # dt_safety [s]
+    sink_limiting_timescale :: FT            # [s]
 
     # Coupled donor-budget limiter
     # Re-projections of the coupled dry-ice, rain, total-ice,
@@ -580,7 +580,7 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         maximum_rain_slope = 100000.0, # [1/m], D_min ≈ 10 μm
 
         # Sink-limiting safety timescale
-        sink_limiting_timescale = 10.0, # dt_safety [s]
+        sink_limiting_timescale = 10.0, # [s]
 
         # Coupled donor-budget limiter
         coupled_sink_limiting_iterations::Integer = 0,

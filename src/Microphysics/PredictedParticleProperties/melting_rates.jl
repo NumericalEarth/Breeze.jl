@@ -139,7 +139,7 @@ end
     melt_rate = nⁱ₊ * dm_dt_melt
 
     # Limit melting rate: physical heat-transfer rate is the true limiter.
-    # Guard against numerical overflow with a safety timescale (dt_safety).
+    # Guard against numerical overflow with the sink limiting timescale.
     # The driver or time integrator must additionally limit melting to
     # available ice per dt.
     max_melt = divide(p3.arithmetic, qⁱ₊, p3.process_rates.sink_limiting_timescale)
