@@ -305,17 +305,23 @@ function edge_wall_coupling(grid, axis)
     return wall.data
 end
 
-function edge_couplings(grid, axis::Val{D}, ::PointwiseGeometry, level_coupling) where D
-    topology(grid, D === :x ? 1 : 2) === Flat && return nothing
-    levels = D === :x ? XFaceField(grid) : YFaceField(grid)
+edge_field(grid, ::XDirection) = XFaceField(grid)
+edge_field(grid, ::YDirection) = YFaceField(grid)
+
+has_edges(grid, ::XDirection) = topology(grid, 1) !== Flat
+has_edges(grid, ::YDirection) = topology(grid, 2) !== Flat
+
+function edge_couplings(grid, axis, ::PointwiseGeometry, level_coupling)
+    has_edges(grid, axis) || return nothing
+    levels = edge_field(grid, axis)
     launch!(architecture(grid), grid, :xyz, _compute_edge_coupling!, levels, grid, axis)
     fill_halo_regions!(levels)
     wall = edge_wall_coupling(grid, axis)
     return (; levels = levels.data, wall)
 end
 
-function edge_couplings(grid, axis::Val{D}, ::SeparableGeometry, level_coupling) where D
-    topology(grid, D === :x ? 1 : 2) === Flat && return nothing
+function edge_couplings(grid, axis, ::SeparableGeometry, level_coupling)
+    has_edges(grid, axis) || return nothing
     factor = edge_plane(grid, axis)
     launch!(architecture(grid), grid, :xy, _compute_edge_factor!, factor, grid, axis)
     fill_halo_regions!(factor)

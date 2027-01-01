@@ -17,15 +17,13 @@
 #####     transport averages of cell k from the solutions of faces k and k + 1, both in hand.
 #####
 ##### f is never stored. Per level the upward sweep loads each array once, where the face launch loads two
-##### levels, and the downward
-##### sweep does not reload the solution. The expressions are those of the three launches with the
+##### levels, and the downward sweep does not reload the solution. The expressions are those of the three launches with the
 ##### same operands in the same order and types, so the results are identical bit for bit on a CPU.
 ##### A GPU compiler contracts a * b + c differently in the two kernels: there they agree to rounding.
 #####
 ##### Not in the sweeps, because they read what neighbouring columns write in the same launch: the
 ##### predictors (see `ThreeSweepColumn` for a column that takes them in), the open-boundary relaxation, and
-##### the horizontal divergence damping,
-##### which reads the new (ρθ)′ of the neighbours. The implicit vertical damping and the sponge are
+##### the horizontal divergence damping, which reads the new (ρθ)′ of the neighbours. The implicit vertical damping and the sponge are
 ##### in the sweeps: their implicit halves in the factorization, their explicit halves in f.
 #####
 
