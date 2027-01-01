@@ -74,8 +74,7 @@
 
 using Breeze
 using Oceananigans
-using Breeze.TerrainFollowingDiscretization: SlopeInsideInterpolation,
-                                              TerrainFollowingVerticalDiscretization,
+using Breeze.TerrainFollowingDiscretization: TerrainFollowingVerticalDiscretization,
                                               TwoLevelDecay,
                                               materialize_terrain!
 using Oceananigans.Grids: xnodes, znode
@@ -156,8 +155,7 @@ grid = RectilinearGrid(arch, size = (Nx, Nz),
 # Apply the Schär mountain profile to the grid. This materializes the terrain
 # components inside the grid's `TerrainFollowingVerticalDiscretization`. The
 # pressure-gradient stencil ([`TerrainMetrics`](@ref)) is built automatically by
-# `CompressibleDynamics` from the grid; the default is `SlopeOutsideInterpolation`
-# and is overridden below with `terrain_discretization = SlopeInsideInterpolation()`.
+# `CompressibleDynamics` from the grid; here we keep the default, `SlopeOutsideInterpolation`.
 
 materialize_terrain!(grid, hill)
 
@@ -233,8 +231,8 @@ const sponge_damping_rate = 0.1
 # Build a compressible model with split-explicit acoustic substepping, 9th-order WENO
 # advection, and terrain corrections. On a `TerrainFollowingVerticalDiscretization`
 # grid, [`CompressibleDynamics`](@ref) automatically activates the terrain-following
-# physics — contravariant vertical velocity, corrected pressure gradient, terrain-aware
-# divergence — and builds the pressure-gradient stencil with the `terrain_discretization` kwarg.
+# physics: contravariant vertical velocity, corrected pressure gradient and terrain-aware
+# divergence. The `terrain_discretization` kwarg selects the pressure-gradient stencil.
 # The `reference_potential_temperature` enables a perturbation pressure approach for
 # the horizontal pressure gradient that reduces the truncation error inherent in
 # terrain-following coordinates ([Klemp (2011)](@cite Klemp2011)).
@@ -245,7 +243,6 @@ time_discretization = SplitExplicitTimeDiscretization(acoustic_cfl = 0.5,
                                                                            ramp = GaussianRamp()))
 
 dynamics = CompressibleDynamics(time_discretization;
-                                terrain_discretization = SlopeInsideInterpolation(),
                                 base_pressure = p₀,
                                 reference_potential_temperature = potential_temperature_profile)
 

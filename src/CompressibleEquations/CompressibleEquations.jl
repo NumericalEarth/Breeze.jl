@@ -42,7 +42,7 @@ export
     ProportionalSubsteps,
     ConstantSubstepSize,
     MonolithicFirstStage,
-    AcousticColumnSolve,
+    AcousticVerticalUpdate,
     SeparateColumnLaunches,
     TwoSweepColumn,
     ThreeSweepColumn,
@@ -73,7 +73,7 @@ using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceFi
                     KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Fields: AbstractField
-using Oceananigans.Grids: rnode, znode, halo_size
+using Oceananigans.Grids: rnode, znode, halo_size, XDirection, YDirection
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
                               ∂zᶜᶜᶜ, ∂zᶜᶜᶠ, divᶜᶜᶜ
 using Oceananigans.Utils: prettysummary, launch!, KernelParameters, @apply_regionally, construct_regionally

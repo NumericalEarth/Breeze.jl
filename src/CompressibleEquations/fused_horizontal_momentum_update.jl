@@ -30,14 +30,22 @@ launch_horizontal_momentum_update!(config::FusedHorizontalMomentumUpdate, grid, 
 
 # The column kernel carries a window of three levels and reads its horizontal neighbours as the
 # topology-aware operators index them on periodic, bounded and flat directions. It takes two
-# planes of storage from the substepper (`materialize_launch_configuration`).
-supported_column_topology(T) = T === Periodic || T === Flat || T <: TwoSided || T === Bounded
+# planes of storage from the substepper (`materialize_horizontal_momentum_update`).
+const ColumnTopology = Union{Periodic, Flat, TwoSided} # `Bounded` is a `TwoSided`
 
-column_kernel_grid(grid) =
-    grid isa Union{RectilinearGrid, LatitudeLongitudeGrid} && size(grid, 3) ≥ 3 && supported_column_topology(topology(grid, 1)) && supported_column_topology(topology(grid, 2))
+const ColumnKernelGrid = Union{RectilinearGrid{<:Any, <:ColumnTopology, <:ColumnTopology},
+                               LatitudeLongitudeGrid{<:Any, <:ColumnTopology, <:ColumnTopology}}
 
-fused_update_columns(config::FusedHorizontalMomentumUpdate, grid) =
-    !isnothing(config.column_workgroup) && !isnothing(config.storage) && column_kernel_grid(grid)
+supports_column_kernel(grid) = false
+supports_column_kernel(grid::ColumnKernelGrid) = size(grid, 3) ≥ 3
+
+# The update asks for one thread per column where it has a column workgroup, and can take it once its
+# storage is allocated.
+const ColumnMomentumUpdate = FusedHorizontalMomentumUpdate{<:Any, <:Tuple}
+const MaterializedColumnMomentumUpdate = FusedHorizontalMomentumUpdate{<:Any, <:Tuple, <:Any, <:Any, <:NamedTuple}
+
+fused_update_columns(::FusedHorizontalMomentumUpdate, grid) = false
+fused_update_columns(::MaterializedColumnMomentumUpdate, grid) = supports_column_kernel(grid)
 
 #####
 ##### The pressure force of the bottom level, under the ground constraint
@@ -112,10 +120,10 @@ end
 @inline edge_stretching(::Nothing, Az) = nothing
 @inline edge_stretching(ς, Az) = ς / Az
 
-@inline horizontal_edge_area(i, j, grid, ::Val{:x}) = Azᶠᶜᶜ(i, j, 1, grid)
-@inline horizontal_edge_area(i, j, grid, ::Val{:y}) = Azᶜᶠᶜ(i, j, 1, grid)
-@inline edge_inverse_stretching(i, j, grid, ::Val{:x}) = inverse_stretching(i, j, grid, Face(), Center())
-@inline edge_inverse_stretching(i, j, grid, ::Val{:y}) = inverse_stretching(i, j, grid, Center(), Face())
+@inline horizontal_edge_area(i, j, grid, ::XDirection) = Azᶠᶜᶜ(i, j, 1, grid)
+@inline horizontal_edge_area(i, j, grid, ::YDirection) = Azᶜᶠᶜ(i, j, 1, grid)
+@inline edge_inverse_stretching(i, j, grid, ::XDirection) = inverse_stretching(i, j, grid, Face(), Center())
+@inline edge_inverse_stretching(i, j, grid, ::YDirection) = inverse_stretching(i, j, grid, Center(), Face())
 
 # What an edge keeps at all levels, taken once per thread. The horizontal spacings and areas of
 # rectilinear and latitude-longitude grids do not depend on the level.
@@ -192,8 +200,8 @@ end
     return column_window(l, n, m, grid, args...)
 end
 
-@inline left_column_window(i, j, m, grid::XFlatGrid, ::Val{:x}, args...) = nothing
-@inline left_column_window(i, j, m, grid::YFlatGrid, ::Val{:y}, args...) = nothing
+@inline left_column_window(i, j, m, grid::XFlatGrid, ::XDirection, args...) = nothing
+@inline left_column_window(i, j, m, grid::YFlatGrid, ::YDirection, args...) = nothing
 
 @inline advance_left_window(i, j, m, grid, axis, ::Nothing, args...) = nothing
 
@@ -270,14 +278,14 @@ end
 # The value an operator reads at (i′, j′): that of the thread's column, or of its neighbour
 @inline carried_value(i′, j′, k, grid, i, j, here, left) = ifelse((i′ == i) & (j′ == j), here, left)
 
-@inline edge_difference(i, j, k, grid, ::Val{:x}, here, left) = δxTᶠᵃᵃ(i, j, k, grid, carried_value, i, j, here, left)
-@inline edge_difference(i, j, k, grid, ::Val{:y}, here, left) = δyTᵃᶠᵃ(i, j, k, grid, carried_value, i, j, here, left)
-@inline edge_average(i, j, k, grid, ::Val{:x}, here, left) = ℑxTᶠᵃᵃ(i, j, k, grid, carried_value, i, j, here, left)
-@inline edge_average(i, j, k, grid, ::Val{:y}, here, left) = ℑyTᵃᶠᵃ(i, j, k, grid, carried_value, i, j, here, left)
-@inline inverse_edge_spacing(i, j, k, grid, ::Val{:x}) = Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
-@inline inverse_edge_spacing(i, j, k, grid, ::Val{:y}) = Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
-@inline edge_mass_fraction(i, j, k, grid, d, ::Val{:x}) = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, d)
-@inline edge_mass_fraction(i, j, k, grid, d, ::Val{:y}) = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, d)
+@inline edge_difference(i, j, k, grid, ::XDirection, here, left) = δxTᶠᵃᵃ(i, j, k, grid, carried_value, i, j, here, left)
+@inline edge_difference(i, j, k, grid, ::YDirection, here, left) = δyTᵃᶠᵃ(i, j, k, grid, carried_value, i, j, here, left)
+@inline edge_average(i, j, k, grid, ::XDirection, here, left) = ℑxTᶠᵃᵃ(i, j, k, grid, carried_value, i, j, here, left)
+@inline edge_average(i, j, k, grid, ::YDirection, here, left) = ℑyTᵃᶠᵃ(i, j, k, grid, carried_value, i, j, here, left)
+@inline inverse_edge_spacing(i, j, k, grid, ::XDirection) = Δx⁻¹ᶠᶜᶜ(i, j, k, grid)
+@inline inverse_edge_spacing(i, j, k, grid, ::YDirection) = Δy⁻¹ᶜᶠᶜ(i, j, k, grid)
+@inline edge_mass_fraction(i, j, k, grid, d, ::XDirection) = AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, d)
+@inline edge_mass_fraction(i, j, k, grid, d, ::YDirection) = AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, d)
 
 # The coupling of the edge that the terrain flux reads (`pressure_coupling`, zero on the edges the
 # flux skips) over the volume of the edge, as `adjoint_pressure_gradient` takes it. On a
@@ -289,10 +297,10 @@ end
 
 # The slope the divergence damping takes, ∂x z or ∂y z at constant level. It is not zero on the
 # edges the flux skips.
-@inline full_slope(i, j, k, grid, ::Val{:x}) = ∂x_zᶠᶜᶜ(i, j, k, grid)
-@inline full_slope(i, j, k, grid, ::Val{:y}) = ∂y_zᶜᶠᶜ(i, j, k, grid)
-@inline full_slope(i, j, k, grid::XFlatGrid, ::Val{:x}) = zero(grid)
-@inline full_slope(i, j, k, grid::YFlatGrid, ::Val{:y}) = zero(grid)
+@inline full_slope(i, j, k, grid, ::XDirection) = ∂x_zᶠᶜᶜ(i, j, k, grid)
+@inline full_slope(i, j, k, grid, ::YDirection) = ∂y_zᶜᶠᶜ(i, j, k, grid)
+@inline full_slope(i, j, k, grid::XFlatGrid, ::XDirection) = zero(grid)
+@inline full_slope(i, j, k, grid::YFlatGrid, ::YDirection) = zero(grid)
 @inline damping_slope(i, j, k, grid, axis, σ, e) = skip_edge(i, j, grid, axis) ? full_slope(i, j, k, grid, axis) : σ * e.slope
 
 # `adjoint_pressure_gradient` of p′, without a weight: with σ = C / V,
@@ -342,12 +350,12 @@ end
 @inline function update_level_momentum!(i, j, k, grid, position, d, ρu′, ρv′, Δτᵐ, T, ground, Γ, geometry,
                                         x_edge, y_edge, window, west_window, south_window)
     here = column_level(i, j, k, grid, position, window, geometry)
-    west = left_column_level(i, j, k, grid, Val(:x), position, west_window, geometry, here)
-    south = left_column_level(i, j, k, grid, Val(:y), position, south_window, geometry, here)
+    west = left_column_level(i, j, k, grid, XDirection(), position, west_window, geometry, here)
+    south = left_column_level(i, j, k, grid, YDirection(), position, south_window, geometry, here)
     Cx = edge_levels(geometry.x_coupling)
     Cy = edge_levels(geometry.y_coupling)
-    @inbounds ρu′[i, j, k] = updated_momentum(i, j, k, grid, position, d, Val(:x), ρu′, Cx, x_edge, here, west, Γ.x, Δτᵐ, T.x, ground.x)
-    @inbounds ρv′[i, j, k] = updated_momentum(i, j, k, grid, position, d, Val(:y), ρv′, Cy, y_edge, here, south, Γ.y, Δτᵐ, T.y, ground.y)
+    @inbounds ρu′[i, j, k] = updated_momentum(i, j, k, grid, position, d, XDirection(), ρu′, Cx, x_edge, here, west, Γ.x, Δτᵐ, T.x, ground.x)
+    @inbounds ρv′[i, j, k] = updated_momentum(i, j, k, grid, position, d, YDirection(), ρv′, Cy, y_edge, here, south, Γ.y, Δτᵐ, T.y, ground.y)
     return nothing
 end
 
@@ -357,21 +365,21 @@ end
     ρθ′ˢ⁻ = previous_perturbation(damping)
     Γ = damping_coefficients(damping)
     geometry = terrain_workspace(d).geometry
-    x_edge = edge_metrics(i, j, grid, Val(:x), edge_levels(geometry.x_coupling))
-    y_edge = edge_metrics(i, j, grid, Val(:y), edge_levels(geometry.y_coupling))
+    x_edge = edge_metrics(i, j, grid, XDirection(), edge_levels(geometry.x_coupling))
+    y_edge = edge_metrics(i, j, grid, YDirection(), edge_levels(geometry.y_coupling))
 
     # The window of levels 1, 2, 3 serves the bottom level and level 2
     window = column_window(i, j, 2, grid, geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
-    west_window = left_column_window(i, j, 2, grid, Val(:x), geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
-    south_window = left_column_window(i, j, 2, grid, Val(:y), geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    west_window = left_column_window(i, j, 2, grid, XDirection(), geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
+    south_window = left_column_window(i, j, 2, grid, YDirection(), geometry, ρθ′, Cᴸ, ρθ′ˢ⁻)
     update_level_momentum!(i, j, 1, grid, Val(-1), d, ρu′, ρv′, Δτᵐ, T, ground, Γ, geometry,
                            x_edge, y_edge, window, west_window, south_window)
 
     for k in 2:Nz-1
         if k > 2 # the window follows the level
             window = advance_window(i, j, k, grid, window, ρθ′, Cᴸ, ρθ′ˢ⁻)
-            west_window = advance_left_window(i, j, k, grid, Val(:x), west_window, ρθ′, Cᴸ, ρθ′ˢ⁻)
-            south_window = advance_left_window(i, j, k, grid, Val(:y), south_window, ρθ′, Cᴸ, ρθ′ˢ⁻)
+            west_window = advance_left_window(i, j, k, grid, XDirection(), west_window, ρθ′, Cᴸ, ρθ′ˢ⁻)
+            south_window = advance_left_window(i, j, k, grid, YDirection(), south_window, ρθ′, Cᴸ, ρθ′ˢ⁻)
         end
         update_level_momentum!(i, j, k, grid, Val(0), d, ρu′, ρv′, Δτᵐ, T, ground, Γ, geometry,
                                x_edge, y_edge, window, west_window, south_window)
@@ -409,8 +417,8 @@ const FoldedDamping = NamedTuple{(:ΓΔτ, :Δτ⁻¹)}
 @inline edge_tendency(i, j, k, grid, T::UnfoldedTendency) = @inbounds T.Gⁿ[i, j, k] - T.∇pᴸ[i, j, k]
 
 @inline edge_damping(i, j, k, grid, axis, Γ::FoldedDamping) = @inbounds Γ.ΓΔτ[i, j, k] * Γ.Δτ⁻¹
-@inline edge_damping(i, j, k, grid, ::Val{:x}, Γ::UnfoldedDamping) = κˣ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑxᶠᵃᵃ(i, j, k, grid, Γ.θᴸ)
-@inline edge_damping(i, j, k, grid, ::Val{:y}, Γ::UnfoldedDamping) = κʸ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑyᵃᶠᵃ(i, j, k, grid, Γ.θᴸ)
+@inline edge_damping(i, j, k, grid, ::XDirection, Γ::UnfoldedDamping) = κˣ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑxᶠᵃᵃ(i, j, k, grid, Γ.θᴸ)
+@inline edge_damping(i, j, k, grid, ::YDirection, Γ::UnfoldedDamping) = κʸ(i, j, k, grid, Γ.scale, Γ.Δτ) / ℑyᵃᶠᵃ(i, j, k, grid, Γ.θᴸ)
 
 @kernel function _fold_stage_tendency!(T, grid, Gⁿρu, Gⁿρv, d, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
@@ -554,17 +562,17 @@ end
 ##### force of the bottom level, and the state of the damping fold
 #####
 
-materialize_launch_configuration(launch, grid, dynamics) = launch
+materialize_horizontal_momentum_update(update, grid, dynamics) = update
 
 # The planes are allocated only where the column kernel takes the step: for `AdjointPressureFlux`
 # on a grid the kernel supports.
-function materialize_launch_configuration(config::FusedHorizontalMomentumUpdate, grid, dynamics)
-    needed = fused_update_applies(config, dynamics) && !isnothing(config.column_workgroup) && column_kernel_grid(grid)
-    needed || return config
+function materialize_horizontal_momentum_update(config::ColumnMomentumUpdate, grid, dynamics)
+    fused_update_applies(config, dynamics) && supports_column_kernel(grid) || return config
     ground_x = Field{Face, Center, Nothing}(grid)
     ground_y = Field{Center, Face, Nothing}(grid)
     ground = (x = ground_x, y = ground_y)
     damping = LinearizationFold(false)
     storage = (; ground, damping)
-    return FusedHorizontalMomentumUpdate(config.launch_configuration, config.column_workgroup, config.maximum_registers, config.stage_folds, storage)
+    return FusedHorizontalMomentumUpdate(config.launch_configuration, config.column_workgroup,
+                                         config.maximum_registers, config.stage_folds, storage)
 end

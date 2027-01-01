@@ -294,7 +294,7 @@ end
         δw = added_mass_momentum(κ, δτᵐ⁺, qᵈ, inverse_face_spacing(i, j, k, grid, ς), δp′⁻, δp′)
         @inbounds begin
             ρw′[i, j, k] = Fᵏ + δw
-            Σρw′[i, j, k] += Fᵏ + added_mass.old_weight * δw
+            Σρw′[i, j, k] += Fᵏ + added_mass.explicit_weight * δw
         end
     end
     return δp′
@@ -360,9 +360,9 @@ end
     end
 end
 
-function factor_vertical_system!(column_solve::ThreeSweepColumn, solver, args...)
+function factor_vertical_system!(vertical_update::ThreeSweepColumn, solver, args...)
     grid = solver.grid
-    launch_column_sweeps!(column_solve, architecture(grid), grid, _factor_vertical_solver_from_lid!,
+    launch_column_sweeps!(vertical_update, architecture(grid), grid, _factor_vertical_solver_from_lid!,
                           solver.factors.β, solver.factors.a, solver.t, grid, args...)
     return nothing
 end
@@ -412,21 +412,21 @@ end
     end
 end
 
-function factor_implicit_advection_system!(column_solve::ThreeSweepColumn, model, substepper, advection, Δτ)
+function factor_implicit_advection_system!(vertical_update::ThreeSweepColumn, model, substepper, advection, Δτ)
     grid = model.grid
     solver = substepper.implicit_advection_solver
-    launch_column_sweeps!(column_solve, architecture(grid), grid, _factor_implicit_advection_from_ground!,
+    launch_column_sweeps!(vertical_update, architecture(grid), grid, _factor_implicit_advection_from_ground!,
                           solver.factors.β, solver.factors.a, solver.t,
                           grid, advection, substepper.vertical_velocity_cache, substepper.density_cache, Δτ)
     return nothing
 end
 
-function advance_acoustic_columns!(column_solve::ThreeSweepColumn, substepper, model, stage, advection)
-    @apply_regionally launch_three_sweep_column!(column_solve, substepper, model, stage, advection)
+function advance_acoustic_columns!(vertical_update::ThreeSweepColumn, substepper, model, stage, advection)
+    @apply_regionally launch_three_sweep_column!(vertical_update, substepper, model, stage, advection)
     return nothing
 end
 
-function launch_three_sweep_column!(column_solve, substepper, model, stage, advection)
+function launch_three_sweep_column!(vertical_update, substepper, model, stage, advection)
     grid = model.grid
     FT = eltype(grid)
     g = convert(FT, model.thermodynamic_constants.gravitational_acceleration)
@@ -437,7 +437,7 @@ function launch_three_sweep_column!(column_solve, substepper, model, stage, adve
     shares_layout = columns_share_layout(substepper, model, stage, factors)
     kernel! = shares_layout ? _three_sweep_shared_layout_column! : _three_sweep_acoustic_column!
 
-    launch_column_sweeps!(column_solve, architecture(grid), grid, kernel!,
+    launch_column_sweeps!(vertical_update, architecture(grid), grid, kernel!,
                           substepper.momentum_perturbation.w,
                           substepper.density_perturbation,
                           substepper.density_potential_temperature_perturbation,

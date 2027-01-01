@@ -99,7 +99,7 @@ end
     δw = added_mass_momentum(κ, δτᵐ⁺, qᵈ, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), δp′⁻, δp′⁺)
     @inbounds begin
         ρw′[i, j, k] = Fᵏ + δw
-        Σρw′[i, j, k] += added_mass.old_weight * δw
+        Σρw′[i, j, k] += added_mass.explicit_weight * δw
     end
     return nothing
 end
@@ -166,14 +166,14 @@ end
     end
 end
 
-function launch_column_solve!(column_solve::TwoSweepColumn, substepper, model, stage, g, dˢ⁻)
+function launch_column_solve!(vertical_update::TwoSweepColumn, substepper, model, stage, g, dˢ⁻)
     grid = model.grid
     arch = architecture(grid)
     (; Δτ, δτᵐ⁺, δτˢ⁻) = stage
     solver = substepper.vertical_solver
     factors = solver.factors
 
-    launch_column_sweeps!(column_solve, arch, grid, _two_sweep_acoustic_column!,
+    launch_column_sweeps!(vertical_update, arch, grid, _two_sweep_acoustic_column!,
                           substepper.momentum_perturbation.w,
                           substepper.density_perturbation,
                           substepper.density_potential_temperature_perturbation,
@@ -208,10 +208,10 @@ end
 
 # `launch!` takes neither a workgroup nor compiler options, so the launch is configured here.
 # TODO: an Oceananigans `launch!` that takes a workgroup and compiler options would replace this.
-function launch_column_sweeps!(column_solve, arch, grid, kernel!, args...)
+function launch_column_sweeps!(vertical_update, arch, grid, kernel!, args...)
     Nx, Ny, _ = size(grid)
-    workgroup = two_sweep_workgroup(column_solve.workgroup, Nx, Ny)
-    configured_launch!(arch, kernel!, workgroup, (Nx, Ny), column_solve.maximum_registers, args...)
+    workgroup = two_sweep_workgroup(vertical_update.workgroup, Nx, Ny)
+    configured_launch!(arch, kernel!, workgroup, (Nx, Ny), vertical_update.maximum_registers, args...)
     return nothing
 end
 

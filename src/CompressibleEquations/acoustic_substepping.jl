@@ -105,9 +105,9 @@ Fields:
 - `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
   on other grids.
-- `column_solve`: the `AcousticColumnSolve` of the substeps' vertically implicit part
+- `vertical_update`: the `AcousticVerticalUpdate` of the substeps' vertically implicit part
   (`SeparateColumnLaunches`, `TwoSweepColumn` or `ThreeSweepColumn`).
-- `launch_configuration`: the launch configuration of the explicit update of the horizontal momentum:
+- `horizontal_momentum_update`: how a substep launches the explicit update of the horizontal momentum:
   `nothing` (Oceananigans' `launch!`), a `LaunchConfiguration` or a `FusedHorizontalMomentumUpdate`.
 """
 struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, CS, HL, AM}
@@ -160,8 +160,8 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     implicit_advection_solver :: IS               # factorized solver of the (ρθ)′ implicit-advection system, factored per stage; `nothing` without AIVA
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
     stage_pressure_gradient :: PG                 # stage-entry ∂p/∂x, ∂p/∂y, computed once per stage on terrain grids; `nothing` on other grids
-    column_solve :: CS                            # how a substep launches the (ρw)′ rhs, solve and recovery (`AcousticColumnSolve`)
-    launch_configuration :: HL                    # launch of the horizontal momentum update: `nothing`, a `LaunchConfiguration` or a `FusedHorizontalMomentumUpdate`
+    vertical_update :: CS                         # launches of the (ρw)′ rhs, solve and recovery (`AcousticVerticalUpdate`)
+    horizontal_momentum_update :: HL              # launch of the (ρu)′, (ρv)′ update: `nothing`, `LaunchConfiguration` or `FusedHorizontalMomentumUpdate`
     added_mass :: AM                              # `TerrainAddedMass` of the column solve over steep terrain, else `nothing`
 end
 
@@ -201,8 +201,8 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.implicit_advection_solver),
                        adapt(to, a.seam_face_velocities),
                        adapt(to, a.stage_pressure_gradient),
-                       a.column_solve,
-                       a.launch_configuration,
+                       a.vertical_update,
+                       a.horizontal_momentum_update,
                        a.added_mass)
 
 @regional AcousticSubstepper
@@ -450,8 +450,8 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               implicit_advection_solver,
                               seam_face_velocities,
                               stage_pressure_gradient,
-                              split_explicit.column_solve,
-                              materialize_launch_configuration(split_explicit.launch_configuration, grid, dynamics),
+                              split_explicit.vertical_update,
+                              materialize_horizontal_momentum_update(split_explicit.horizontal_momentum_update, grid, dynamics),
                               terrain_added_mass(grid, ω))
 end
 
@@ -522,11 +522,11 @@ $(TYPEDEF)
 
 The added mass of the terrain flux in the column solve:
 `ratio` is θ / ω², which times the squared slope of a face gives κ there (`added_mass_ratio`), and
-`old_weight` is 1 − ω.
+`explicit_weight` is 1 − ω.
 """
 struct TerrainAddedMass{FT}
     ratio :: FT
-    old_weight :: FT
+    explicit_weight :: FT
 end
 
 # Decided once, when the substepper is built: `nothing` without terrain, and over terrain that needs
@@ -671,7 +671,7 @@ function refresh_linearization_basic_state!(substepper::AcousticSubstepper, mode
                         substepper.fixed_composition_sensitivity))
 
     # What `FusedHorizontalMomentumUpdate` folded from the old linearization is stale
-    expire_linearization_folds!(substepper.launch_configuration)
+    expire_linearization_folds!(substepper.horizontal_momentum_update)
 
     return nothing
 end
@@ -1919,9 +1919,9 @@ end
 function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
-    fused_horizontal_momentum_update!(substepper.launch_configuration, nothing, substepper, model, Δτ, Δτᵐ) && return nothing
+    fused_horizontal_momentum_update!(substepper.horizontal_momentum_update, nothing, substepper, model, Δτ, Δτᵐ) && return nothing
     cache_substep_forces!(grid, model.dynamics, substepper)
-    launch_horizontal_momentum_update!(substepper.launch_configuration, grid, _explicit_horizontal_step!,
+    launch_horizontal_momentum_update!(substepper.horizontal_momentum_update, grid, _explicit_horizontal_step!,
                                        substepper.momentum_perturbation.u,
                                        substepper.momentum_perturbation.v,
                                        grid, model.dynamics, Δτᵐ,
@@ -1936,9 +1936,9 @@ function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
     x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid, model.dynamics)
-    fused_horizontal_momentum_update!(substepper.launch_configuration, damping, substepper, model, Δτ, Δτᵐ) && return nothing
+    fused_horizontal_momentum_update!(substepper.horizontal_momentum_update, damping, substepper, model, Δτ, Δτᵐ) && return nothing
     cache_substep_forces!(grid, model.dynamics, substepper)
-    launch_horizontal_momentum_update!(substepper.launch_configuration, grid, _damped_explicit_horizontal_step!,
+    launch_horizontal_momentum_update!(substepper.horizontal_momentum_update, grid, _damped_explicit_horizontal_step!,
                                        substepper.momentum_perturbation.u,
                                        substepper.momentum_perturbation.v,
                                        grid, model.dynamics, Δτ, Δτᵐ,
@@ -2409,7 +2409,7 @@ end
         δw = ifelse(k == 1, zero(δw), δw) # the bottom face is pinned
         Fᵏ = F[i, j, k]
         ρw′[i, j, k] = Fᵏ + δw
-        Σρw′[i, j, k] = (Σρw′[i, j, k] + Fᵏ) + r.added_mass.old_weight * δw
+        Σρw′[i, j, k] = (Σρw′[i, j, k] + Fᵏ) + r.added_mass.explicit_weight * δw
     end
     return nothing
 end
@@ -3139,9 +3139,9 @@ end
 factor_implicit_advection!(model, substepper, advection, Δτ) = nothing
 
 factor_implicit_advection!(model, substepper, advection::AdaptiveImplicitVerticalAdvection, Δτ) =
-    factor_implicit_advection_system!(substepper.column_solve, model, substepper, advection, Δτ)
+    factor_implicit_advection_system!(substepper.vertical_update, model, substepper, advection, Δτ)
 
-function factor_implicit_advection_system!(column_solve, model, substepper, advection, Δτ)
+function factor_implicit_advection_system!(vertical_update, model, substepper, advection, Δτ)
     field = substepper.density_potential_temperature_predictor
     args = implicit_step_solver_arguments(field, nothing, nothing, nothing, model.clock, fields(model),
                                           Δτ, advection, substepper.vertical_velocity_cache, substepper.density_cache)
@@ -3257,11 +3257,11 @@ function factor_vertical_solver!(substepper, grid, dynamics, thermodynamic_const
     args = (substepper.linearization_potential_temperature,
             substepper.linearization_pressure_coefficient, g, δτᵐ⁺, dᵐ⁺,
             substepper.sponge, dynamics, substepper.added_mass)
-    factor_vertical_system!(substepper.column_solve, substepper.vertical_solver, args...)
+    factor_vertical_system!(substepper.vertical_update, substepper.vertical_solver, args...)
     return nothing
 end
 
-factor_vertical_system!(column_solve, solver, args...) = compute_factorization!(solver, args...)
+factor_vertical_system!(vertical_update, solver, args...) = compute_factorization!(solver, args...)
 
 # Substep `n` of the stage, of size `stage.Δτ`. `stage` holds the loop-invariant quantities of the outer
 # stage (Δτ, the Crank–Nicolson weights δτᵐ⁺ and δτˢ⁻, the slow thermodynamic tendency Gˢρᵡ, the
@@ -3294,7 +3294,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # those of the new (ρθ)′ after Step D, before the damping that reads them.)
 
     # Steps B, C and D, all vertical: the predictors, the implicit (ρw)′ solve and the recovery.
-    advance_acoustic_columns!(substepper.column_solve, substepper, model, stage, advection)
+    advance_acoustic_columns!(substepper.vertical_update, substepper, model, stage, advection)
 
     # Per-substep open-boundary enforcement (issue #738): relax the outermost
     # open-boundary cell of ρ′, (ρθ)′ toward the prescribed wall value, before
@@ -3314,7 +3314,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     return nothing
 end
 
-function advance_acoustic_columns!(column_solve, substepper, model, stage, advection)
+function advance_acoustic_columns!(vertical_update, substepper, model, stage, advection)
     # Step B: the predictors ρ′★, ρθ′★, with the implicit half of the thermodynamic perturbation's
     # vertical advection applied to ρθ′★.
     @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection)
@@ -3379,7 +3379,7 @@ function launch_acoustic_column_solve!(substepper, model, stage)
     # `damp_vertical=false`.
     _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
 
-    launch_column_solve!(substepper.column_solve, substepper, model, stage, g, dˢ⁻)
+    launch_column_solve!(substepper.vertical_update, substepper, model, stage, g, dˢ⁻)
 
     return nothing
 end
@@ -3481,7 +3481,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # The column solvers are per region, and so are their factorizations
     @apply_regionally factor_implicit_advection!(model, substepper, advection, Δτ)
     @apply_regionally factor_vertical_solver!(substepper, grid, model.dynamics, constants, δτᵐ⁺)
-    prepare_fused_horizontal_momentum_update!(substepper.launch_configuration, substepper, model, Δτ)
+    prepare_fused_horizontal_momentum_update!(substepper.horizontal_momentum_update, substepper, model, Δτ)
     acoustic_substep_loop!(Nτ, model, substepper, stage, advection)
 
     # Stage-end: convert the accumulated momentum perturbations into a

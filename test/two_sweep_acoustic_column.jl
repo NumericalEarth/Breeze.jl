@@ -14,7 +14,7 @@ using Test
 #####
 ##### `TwoSweepColumn` forms the right-hand side of the (ρw)′ system, eliminates it, substitutes back
 ##### and recovers ρ′ and (ρθ)′ in one column launch, with the expressions of the three launches of
-##### `SeparateColumnLaunches`. Twin models that differ only in `column_solve` must therefore hold the
+##### `SeparateColumnLaunches`. Twin models that differ only in `vertical_update` must therefore hold the
 ##### same fields after every substep, every stage and every step, bit for bit on CPUs and to rounding on GPUs (see `same_up_to_fma`).
 ##### Each comparison records the signed extremes, the root mean square and the mean of the difference.
 #####
@@ -34,15 +34,15 @@ function twin_grid(FT, terrain, bounded; Nx = 8, Ny = 6, Nz = 6)
     return grid
 end
 
-function twin_model(FT, column_solve; terrain, bounded, implicit_advection, damped, launch_configuration = nothing)
+function twin_model(FT, vertical_update; terrain, bounded, implicit_advection, damped, horizontal_momentum_update = nothing)
     grid = twin_grid(FT, terrain, bounded)
 
     # The implicit halves of the vertical damping and of the sponge are in the factorization, their
     # explicit halves in the right-hand side
     damping = damped ? ThermalDivergenceDamping(coefficient = FT(0.1), damp_vertical = true) : NoDivergenceDamping()
     sponge = damped ? UpperSponge(damping_rate = 0.2, depth = 2000) : nothing
-    time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge, column_solve,
-                                                          launch_configuration)
+    time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge, vertical_update,
+                                                          horizontal_momentum_update)
     dynamics = CompressibleDynamics(time_discretization; reference_potential_temperature = 300)
 
     advection = implicit_advection ?
@@ -157,8 +157,8 @@ function compare_twins(FT; Δt = 2, steps = 2, substeps = 4, configuration...)
     separate = twin_model(FT, SeparateColumnLaunches(); configuration...)
     two_sweep = twin_model(FT, TwoSweepColumn(); configuration...)
 
-    @test separate.timestepper.substepper.column_solve isa SeparateColumnLaunches
-    @test two_sweep.timestepper.substepper.column_solve isa TwoSweepColumn
+    @test separate.timestepper.substepper.vertical_update isa SeparateColumnLaunches
+    @test two_sweep.timestepper.substepper.vertical_update isa TwoSweepColumn
 
     # After every stage: `update_state!` runs once the stage has recovered the full state
     stage_states = (separate = [], two_sweep = [])
@@ -234,7 +234,7 @@ end
 
     @test_throws ArgumentError TwoSweepColumn(workgroup = 16)
     @test_throws ArgumentError TwoSweepColumn(maximum_registers = 96.0)
-    @test_throws ArgumentError SplitExplicitTimeDiscretization(column_solve = :two_sweep)
+    @test_throws ArgumentError SplitExplicitTimeDiscretization(vertical_update = :two_sweep)
 end
 
 #####
@@ -245,12 +245,12 @@ end
 
 @testset "LaunchConfiguration matches the default launch [$FT, $configuration]" for FT in all_float_types(),
         configuration in configurations[[1, 2, end - 1, end]]
-    for column_solve in (SeparateColumnLaunches(), TwoSweepColumn())
-        default = twin_model(FT, column_solve; configuration...)
-        configured = twin_model(FT, column_solve; configuration...,
-                                launch_configuration = LaunchConfiguration(workgroup = (3, 2, 1)))
-        @test default.timestepper.substepper.launch_configuration === nothing
-        @test configured.timestepper.substepper.launch_configuration isa LaunchConfiguration
+    for vertical_update in (SeparateColumnLaunches(), TwoSweepColumn())
+        default = twin_model(FT, vertical_update; configuration...)
+        configured = twin_model(FT, vertical_update; configuration...,
+                                horizontal_momentum_update = LaunchConfiguration(workgroup = (3, 2, 1)))
+        @test default.timestepper.substepper.horizontal_momentum_update === nothing
+        @test configured.timestepper.substepper.horizontal_momentum_update isa LaunchConfiguration
         for _ in 1:2
             time_step!(default, 2)
             time_step!(configured, 2)
@@ -267,9 +267,9 @@ end
     @test launch.workgroup == (128, 1, 1)
     @test launch.maximum_registers == 96
     @test LaunchConfiguration(maximum_registers = nothing).maximum_registers === nothing
-    @test SplitExplicitTimeDiscretization().launch_configuration === nothing
+    @test SplitExplicitTimeDiscretization().horizontal_momentum_update === nothing
     @test_throws ArgumentError LaunchConfiguration(workgroup = (128, 1))
     @test_throws ArgumentError LaunchConfiguration(workgroup = (0, 1, 1))
     @test_throws ArgumentError LaunchConfiguration(maximum_registers = 96.0)
-    @test_throws ArgumentError SplitExplicitTimeDiscretization(launch_configuration = (128, 1, 1))
+    @test_throws ArgumentError SplitExplicitTimeDiscretization(horizontal_momentum_update = (128, 1, 1))
 end

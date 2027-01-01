@@ -42,14 +42,14 @@ end
 flat(x, y) = zero(x)
 bump(x, y) = 400 * exp(-((x - 600)^2 + (y + 400)^2) / 2000^2)
 
-function substep_model(FT, grid; pairing, column_solve = SeparateColumnLaunches(), damped = true,
+function substep_model(FT, grid; pairing, vertical_update = SeparateColumnLaunches(), damped = true,
                         implicit_advection = false, timestepper = :AcousticRungeKutta3, moist = false,
-                        forward_weight = 0.65, launch_configuration = nothing, degree = 1,
+                        forward_weight = 0.65, horizontal_momentum_update = nothing, degree = 1,
                         timestepper_kwargs = NamedTuple())
     damping = damped ? ThermalDivergenceDamping(coefficient = FT(0.1), damp_vertical = true) : NoDivergenceDamping()
     sponge = damped ? UpperSponge(damping_rate = 0.2, depth = 2000) : nothing
-    time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge, column_solve, forward_weight,
-                                                          launch_configuration)
+    time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge, vertical_update, forward_weight,
+                                                          horizontal_momentum_update)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization = pairing,
                                     reference_potential_temperature = 300)
     # A cfl this small leaves part of the vertical advection to the implicit solve in most columns
@@ -129,8 +129,8 @@ total_mass(model) = @allowscalar sum(Array(interior(model.dynamics.dry_density))
 
     grid = substep_grid(FT, bump; bounded = name === :default)
     kw = (; pairing = pairings[name], implicit_advection = true)
-    separate = substep_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
-    two_sweep = substep_model(FT, grid; column_solve = TwoSweepColumn(), kw...)
+    separate = substep_model(FT, grid; vertical_update = SeparateColumnLaunches(), kw...)
+    two_sweep = substep_model(FT, grid; vertical_update = TwoSweepColumn(), kw...)
 
     for _ in 1:3
         time_step!(separate, 2)
@@ -157,8 +157,8 @@ push!(three_sweep_cases, (Float64, :inside, true, true))
 
     grid = substep_grid(FT, bump; bounded)
     kw = (; pairing = pairings[name], implicit_advection)
-    separate = substep_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
-    three_sweep = substep_model(FT, grid; column_solve = ThreeSweepColumn(), kw...)
+    separate = substep_model(FT, grid; vertical_update = SeparateColumnLaunches(), kw...)
+    three_sweep = substep_model(FT, grid; vertical_update = ThreeSweepColumn(), kw...)
     start = snapshot(prognostic_state(separate))
 
     for _ in 1:3
@@ -192,9 +192,9 @@ steep_bump(x, y) = 3 * bump(x, y)
 
     grid = substep_grid(FT, steep_bump; bounded)
     kw = (; pairing = pairings[name], implicit_advection = true)
-    separate = substep_model(FT, grid; column_solve = SeparateColumnLaunches(), kw...)
-    two_sweep = substep_model(FT, grid; column_solve = TwoSweepColumn(), kw...)
-    three_sweep = substep_model(FT, grid; column_solve = ThreeSweepColumn(), kw...)
+    separate = substep_model(FT, grid; vertical_update = SeparateColumnLaunches(), kw...)
+    two_sweep = substep_model(FT, grid; vertical_update = TwoSweepColumn(), kw...)
+    three_sweep = substep_model(FT, grid; vertical_update = ThreeSweepColumn(), kw...)
     @test all(model.timestepper.substepper.added_mass isa TerrainAddedMass for model in (separate, two_sweep, three_sweep))
 
     for _ in 1:3, model in (separate, two_sweep, three_sweep)
@@ -299,8 +299,8 @@ fused_update_cases = exhaustive_tests() ? fused_update_cases : fused_update_case
     b = snapshot(prognostic_state(reference))
     @test maximum(abs, b.ρw) > 0.1
 
-    for (form, launch_configuration) in pairs(fused_updates)
-        model = substep_model(FT, grid; launch_configuration, kw...)
+    for (form, horizontal_momentum_update) in pairs(fused_updates)
+        model = substep_model(FT, grid; horizontal_momentum_update, kw...)
         for _ in 1:3
             time_step!(model, 2)
         end
@@ -344,10 +344,10 @@ sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[gpu_or_cpu([5], 
     b = snapshot(prognostic_state(reference))
     @test maximum(abs, b.ρw) > 0.1
 
-    for (form, launch_configuration) in pairs(fused_updates)
-        model = substep_model(FT, grid; launch_configuration, kw...)
+    for (form, horizontal_momentum_update) in pairs(fused_updates)
+        model = substep_model(FT, grid; horizontal_momentum_update, kw...)
         # The column kernel is in use: a fallback to the point kernels fails here
-        launch = model.timestepper.substepper.launch_configuration
+        launch = model.timestepper.substepper.horizontal_momentum_update
         @test fused_update_columns(launch, grid) == (form !== :points)
         for _ in 1:3
             time_step!(model, 2)
@@ -376,34 +376,34 @@ end
     FT = Float64
     grid = substep_grid(FT, bump)
     reference = substep_model(FT, grid; pairing = pairings.default)
-    fused = substep_model(FT, grid; pairing = pairings.default, launch_configuration = fused_updates.columns)
+    fused = substep_model(FT, grid; pairing = pairings.default, horizontal_momentum_update = fused_updates.columns)
     for _ in 1:2
         time_step!(reference, 2)
         time_step!(fused, 2)
     end
     a, b = snapshot(prognostic_state(fused)), snapshot(prognostic_state(reference))
     @test same_arithmetic(a, b, FT)
-    @test isnothing(fused.timestepper.substepper.launch_configuration.storage)
+    @test isnothing(fused.timestepper.substepper.horizontal_momentum_update.storage)
 
     # The column kernel takes two planes of new storage and no three-dimensional field
     model = substep_model(FT, grid; pairing = pairings.adjoint,
-                           launch_configuration = fused_updates.columns)
-    storage = model.timestepper.substepper.launch_configuration.storage
+                           horizontal_momentum_update = fused_updates.columns)
+    storage = model.timestepper.substepper.horizontal_momentum_update.storage
     @test keys(storage) == (:ground, :damping)
     @test all(size(plane, 3) == 1 for plane in storage.ground)
 
     # The damping coefficient is folded when the linearization is refreshed, and lasts until the next refresh
     for timestepper in (:MultirateInfinitesimalStep, :AcousticRungeKutta3)
         model = substep_model(FT, grid; pairing = pairings.adjoint, damped = true,
-                               timestepper, launch_configuration = fused_updates.columns)
+                               timestepper, horizontal_momentum_update = fused_updates.columns)
         s = model.timestepper.substepper
-        fold = s.launch_configuration.storage.damping
+        fold = s.horizontal_momentum_update.storage.damping
         @test !fold.current
         time_step!(model, 2)
         @test fold.current
         Γ = map(F -> Array(interior(F)), fused_stage_damping(model.dynamics))
         @test all(F -> all(isfinite, F) && maximum(abs, F) > 0, Γ)
-        prepare_fused_horizontal_momentum_update!(s.launch_configuration, s, model, FT(1))
+        prepare_fused_horizontal_momentum_update!(s.horizontal_momentum_update, s, model, FT(1))
         @test fold.current
         time_step!(model, 2)
         Γ′ = map(F -> Array(interior(F)), fused_stage_damping(model.dynamics))
@@ -429,8 +429,8 @@ end
 ##### term. Measured on the substep kernels themselves, from random perturbations.
 #####
 
-function acoustic_invariant_model(pairing; three_dimensional, column_solve = SeparateColumnLaunches(),
-                                  launch_configuration = nothing, sphere = false)
+function acoustic_invariant_model(pairing; three_dimensional, vertical_update = SeparateColumnLaunches(),
+                                  horizontal_momentum_update = nothing, sphere = false)
     FT = Float64
     Nx, Nz = 16, 8
     z = TerrainFollowingVerticalDiscretization([8000 * (k / Nz)^1.3 for k in 0:Nz]; formulation = LinearDecay())
@@ -449,7 +449,7 @@ function acoustic_invariant_model(pairing; three_dimensional, column_solve = Sep
     end
     constants = ThermodynamicConstants(FT; gravitational_acceleration = 0)
     time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 4, forward_weight = 0.5, damping = NoDivergenceDamping(),
-                                                          column_solve, launch_configuration)
+                                                          vertical_update, horizontal_momentum_update)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization = pairing, base_pressure = 1e5,
                                     reference_state = nothing)
     model = AtmosphereModel(grid; dynamics, thermodynamic_constants = constants, advection = Centered(order = 2))
@@ -494,7 +494,7 @@ function start_acoustic_stage!(model, Δτ)
                forcing_interval = 4Δτ)
     factor_implicit_advection!(model, s, advection, Δτ)
     factor_vertical_solver!(s, model.grid, model.dynamics, model.thermodynamic_constants, stage.δτᵐ⁺)
-    prepare_fused_horizontal_momentum_update!(s.launch_configuration, s, model, Δτ) # the zeroed tendencies, folded
+    prepare_fused_horizontal_momentum_update!(s.horizontal_momentum_update, s, model, Δτ) # the zeroed tendencies, folded
     return stage, advection
 end
 
@@ -542,9 +542,9 @@ function acoustic_energies(model, stage, advection)
     return E, Ẽ
 end
 
-function invariant_drift(pairing; three_dimensional, column_solve = SeparateColumnLaunches(), substeps = 100, Δτ = 1.0,
-                         launch_configuration = nothing, sphere = false)
-    model = acoustic_invariant_model(pairing; three_dimensional, column_solve, launch_configuration, sphere)
+function invariant_drift(pairing; three_dimensional, vertical_update = SeparateColumnLaunches(), substeps = 100, Δτ = 1.0,
+                         horizontal_momentum_update = nothing, sphere = false)
+    model = acoustic_invariant_model(pairing; three_dimensional, vertical_update, horizontal_momentum_update, sphere)
     stage, advection = start_acoustic_stage!(model, Δτ)
     E₀, Ẽ₀ = acoustic_energies(model, stage, advection)
     ΔE = ΔẼ = 0.0
@@ -572,13 +572,13 @@ if default_arch isa CPU || exhaustive_tests() # these models are on the CPU, or 
     @test ΔE > 1e-3 # E itself oscillates at the order of the Courant number: the invariant is Ẽ
 
     # The same with everything after the horizontal momentum update in one launch
-    ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional, column_solve = ThreeSweepColumn())
+    ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional, vertical_update = ThreeSweepColumn())
     @printf("    three-sweep column: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", ΔE, ΔẼ)
     @test ΔẼ < 1e-12
 
     # The same with the horizontal pressure force formed in the momentum update
-    for (form, launch_configuration) in pairs(fused_updates)
-        ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional, launch_configuration)
+    for (form, horizontal_momentum_update) in pairs(fused_updates)
+        ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional, horizontal_momentum_update)
         @printf("    fused momentum update, %s: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", form, ΔE, ΔẼ)
         @test ΔẼ < 1e-12
     end
@@ -594,8 +594,8 @@ end
     @test ΔẼ < 1e-12
     @test ΔE > 1e-3
 
-    for (form, launch_configuration) in pairs(fused_updates)
-        ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional = true, sphere = true, launch_configuration)
+    for (form, horizontal_momentum_update) in pairs(fused_updates)
+        ΔE, ΔẼ = invariant_drift(pairings.adjoint; three_dimensional = true, sphere = true, horizontal_momentum_update)
         @printf("    sphere, fused momentum update, %s: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", form, ΔE, ΔẼ)
         @test ΔẼ < 1e-12
     end

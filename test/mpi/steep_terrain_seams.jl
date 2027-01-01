@@ -42,8 +42,8 @@ function terrain_grid(arch)
 end
 
 function terrain_model(arch, configuration; stop_iteration=3)
-    (; terrain_discretization, column_solve, launch_configuration) = configuration
-    time_discretization = SplitExplicitTimeDiscretization(; substeps=6, forward_weight, column_solve, launch_configuration)
+    (; terrain_discretization, vertical_update, horizontal_momentum_update) = configuration
+    time_discretization = SplitExplicitTimeDiscretization(; substeps=6, forward_weight, vertical_update, horizontal_momentum_update)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization, reference_potential_temperature=300)
     model = AtmosphereModel(terrain_grid(arch); dynamics, advection=WENO(order=5))
     constants = model.thermodynamic_constants
@@ -59,15 +59,15 @@ function terrain_model(arch, configuration; stop_iteration=3)
     return model
 end
 
-const configurations = ((terrain_discretization = SlopeOutsideInterpolation(), column_solve = SeparateColumnLaunches(), launch_configuration = nothing),
-                        (terrain_discretization = SlopeInsideInterpolation(), column_solve = TwoSweepColumn(), launch_configuration = nothing),
-                        (terrain_discretization = AdjointPressureFlux(), column_solve = ThreeSweepColumn(), launch_configuration = FusedHorizontalMomentumUpdate()))
+const configurations = ((terrain_discretization = SlopeOutsideInterpolation(), vertical_update = SeparateColumnLaunches(), horizontal_momentum_update = nothing),
+                        (terrain_discretization = SlopeInsideInterpolation(), vertical_update = TwoSweepColumn(), horizontal_momentum_update = nothing),
+                        (terrain_discretization = AdjointPressureFlux(), vertical_update = ThreeSweepColumn(), horizontal_momentum_update = FusedHorizontalMomentumUpdate()))
 
 serial_solution(configuration) = host_solution(prognostic_fields(terrain_model(CPU(), configuration)))
 
 function test_configuration(configuration, layout, serial)
     name = nameof(typeof(configuration.terrain_discretization))
-    column = nameof(typeof(configuration.column_solve))
+    column = nameof(typeof(configuration.vertical_update))
     @testset "Steep terrain seams, $name, $column on $(description(layout))" begin
         model = terrain_model(distributed_architecture(layout), configuration)
 

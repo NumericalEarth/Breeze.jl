@@ -9,7 +9,7 @@ using Breeze.CompressibleEquations: compute_contravariant_velocity!, sponge_rhs,
                                     sponge_slow_tendency, materialize_sponge
 using Oceananigans
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Oceananigans.Grids: rnode, xnode, znode
+using Oceananigans.Grids: rnode, xnode, znode, XDirection, YDirection
 using Oceananigans.Operators: divᶜᶜᶜ
 using Test
 
@@ -781,7 +781,7 @@ end
 
 function geometric_mass_flux(i, j, k, grid, u, v)
     flux = 0.0
-    for (axis, momentum) in ((Val(:x), u), (Val(:y), v))
+    for (axis, momentum) in ((XDirection(), u), (YDirection(), v))
         ip, jp = terrain_right(i, j, grid, axis)
         flux += geometric_edge_flux(i, j, k, grid, momentum, axis, false)
         flux += geometric_edge_flux(ip, jp, k, grid, momentum, axis, true)
@@ -944,7 +944,7 @@ end
     flux(geometry) = [adjoint_mass_flux(i, j, k, grid, u.data, v.data, geometry) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
     @test maximum(abs, flux(points) .- flux(factors)) ≤ tolerance * maximum(abs, flux(points))
     value(i, j, k, grid, p) = @inbounds p[i, j, k]
-    for axis in (Val(:x), Val(:y))
+    for axis in (XDirection(), YDirection())
         gradient(form) = [formed_pressure_gradient(i, j, k, grid, form, axis, nothing, value, p.data) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
         old, new = gradient(PointwiseGeometry()), gradient(SeparableGeometry())
         # The terrain correction is the gradient less the difference along the level
@@ -960,7 +960,7 @@ end
     rows = merge(factors, (; wall = map(zero, factors.wall)))
     work = transport = magnitude = 0.0
     for k in 1:Nz, j in 1:Ny, i in 1:Nx
-        for (axis, momentum) in ((Val(:x), u), (Val(:y), v))
+        for (axis, momentum) in ((XDirection(), u), (YDirection(), v))
             skip_edge(i, j, grid, axis) && continue
             l, m = terrain_left(i, j, grid, axis)
             G = Float64(formed_pressure_gradient(i, j, k, grid, SeparableGeometry(), axis, nothing, value, p.data))

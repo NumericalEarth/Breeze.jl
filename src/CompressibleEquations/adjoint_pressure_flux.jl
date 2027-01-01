@@ -67,24 +67,24 @@ end
 @inline wall_depth(i, j, grid) = terrain_center(i, j, 1, grid) - terrain_face(i, j, 1, grid)
 @inline terrain_next(i, n, T) = ifelse(T === Periodic && i == n, 1, i + 1)
 @inline terrain_previous(i, n, T) = ifelse(T === Periodic && i == 1, n, i - 1)
-@inline terrain_left(i, j, grid, ::Val{:x}) = (terrain_previous(i, grid.Nx, topology(grid, 1)), j)
-@inline terrain_left(i, j, grid, ::Val{:y}) = (i, terrain_previous(j, grid.Ny, topology(grid, 2)))
-@inline terrain_right(i, j, grid, ::Val{:x}) = (terrain_next(i, grid.Nx, topology(grid, 1)), j)
-@inline terrain_right(i, j, grid, ::Val{:y}) = (i, terrain_next(j, grid.Ny, topology(grid, 2)))
-@inline edge_span(i, j, k, grid, ::Val{:x}) = Δyᶠᶜᶜ(i, j, k, grid)
-@inline edge_span(i, j, k, grid, ::Val{:y}) = Δxᶜᶠᶜ(i, j, k, grid)
-@inline edge_area(i, j, k, grid, ::Val{:x}) = Axᶠᶜᶜ(i, j, k, grid)
-@inline edge_area(i, j, k, grid, ::Val{:y}) = Ayᶜᶠᶜ(i, j, k, grid)
-@inline edge_volume(i, j, k, grid, ::Val{:x}) = Vᶠᶜᶜ(i, j, k, grid)
-@inline edge_volume(i, j, k, grid, ::Val{:y}) = Vᶜᶠᶜ(i, j, k, grid)
+@inline terrain_left(i, j, grid, ::XDirection) = (terrain_previous(i, grid.Nx, topology(grid, 1)), j)
+@inline terrain_left(i, j, grid, ::YDirection) = (i, terrain_previous(j, grid.Ny, topology(grid, 2)))
+@inline terrain_right(i, j, grid, ::XDirection) = (terrain_next(i, grid.Nx, topology(grid, 1)), j)
+@inline terrain_right(i, j, grid, ::YDirection) = (i, terrain_next(j, grid.Ny, topology(grid, 2)))
+@inline edge_span(i, j, k, grid, ::XDirection) = Δyᶠᶜᶜ(i, j, k, grid)
+@inline edge_span(i, j, k, grid, ::YDirection) = Δxᶜᶠᶜ(i, j, k, grid)
+@inline edge_area(i, j, k, grid, ::XDirection) = Axᶠᶜᶜ(i, j, k, grid)
+@inline edge_area(i, j, k, grid, ::YDirection) = Ayᶜᶠᶜ(i, j, k, grid)
+@inline edge_volume(i, j, k, grid, ::XDirection) = Vᶠᶜᶜ(i, j, k, grid)
+@inline edge_volume(i, j, k, grid, ::YDirection) = Vᶜᶠᶜ(i, j, k, grid)
 
 @inline function closed_edge(i, n, T)
     left, right = closed_sides(T)
     return T === Flat || (left && i == 1) || (right && i == n+1)
 end
 
-@inline skip_edge(i, j, grid, ::Val{:x}) = closed_edge(i, grid.Nx, topology(grid, 1))
-@inline skip_edge(i, j, grid, ::Val{:y}) = closed_edge(j, grid.Ny, topology(grid, 2))
+@inline skip_edge(i, j, grid, ::XDirection) = closed_edge(i, grid.Nx, topology(grid, 1))
+@inline skip_edge(i, j, grid, ::YDirection) = closed_edge(j, grid.Ny, topology(grid, 2))
 
 #####
 ##### The heights enter the gradient and the transport only through three differences: between the
@@ -120,8 +120,8 @@ struct SeparableGeometry end
 @inline secant_distance(i, j, k, grid, ::PointwiseGeometry) = terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
 @inline secant_distance(i, j, k, grid, ::SeparableGeometry) = Δrᵃᵃᶠ(i, j, k, grid) * σⁿ(i, j, k, grid, Center(), Center(), Face())
 
-@inline edge_scaling(i, j, grid, ::Val{:x}) = σⁿ(i, j, 1, grid, Face(), Center(), Center())
-@inline edge_scaling(i, j, grid, ::Val{:y}) = σⁿ(i, j, 1, grid, Center(), Face(), Center())
+@inline edge_scaling(i, j, grid, ::XDirection) = σⁿ(i, j, 1, grid, Face(), Center(), Center())
+@inline edge_scaling(i, j, grid, ::YDirection) = σⁿ(i, j, 1, grid, Center(), Face(), Center())
 
 # The factors of the height difference across an edge at level k
 @inline level_decay(k, grid) = b_linear(rnode(k, grid, Center()), grid.z.formulation.z_top)
@@ -289,8 +289,8 @@ end
     end
 end
 
-edge_plane(grid, ::Val{:x}) = Field{Face, Center, Nothing}(grid)
-edge_plane(grid, ::Val{:y}) = Field{Center, Face, Nothing}(grid)
+edge_plane(grid, ::XDirection) = Field{Face, Center, Nothing}(grid)
+edge_plane(grid, ::YDirection) = Field{Center, Face, Nothing}(grid)
 
 function edge_wall_coupling(grid, axis)
     wall = edge_plane(grid, axis)
@@ -355,8 +355,8 @@ function adjoint_geometry(grid, form=geometry_form(grid))
     fill_halo_regions!(wall)
     rows = secant_rows(grid, form)
     (; row_below, row_above, ground_row, lid_row, level_coupling) = rows
-    x_coupling = edge_couplings(grid, Val(:x), form, level_coupling)
-    y_coupling = edge_couplings(grid, Val(:y), form, level_coupling)
+    x_coupling = edge_couplings(grid, XDirection(), form, level_coupling)
+    y_coupling = edge_couplings(grid, YDirection(), form, level_coupling)
     # Kernels only need the storage, not the fields' grids and boundary conditions.
     wall = map(f -> f.data, wall)
     return (; x_coupling, y_coupling, row_below, row_above, wall, ground_row, lid_row)
@@ -376,12 +376,12 @@ end
 
 # S(k) and S₀ above
 @inline level_slope_momentum(i, j, k, grid, u, v, geometry) =
-    edge_pair_momentum(i, j, k, k, grid, u, Val(:x), edge_levels(geometry.x_coupling)) +
-    edge_pair_momentum(i, j, k, k, grid, v, Val(:y), edge_levels(geometry.y_coupling))
+    edge_pair_momentum(i, j, k, k, grid, u, XDirection(), edge_levels(geometry.x_coupling)) +
+    edge_pair_momentum(i, j, k, k, grid, v, YDirection(), edge_levels(geometry.y_coupling))
 
 @inline wall_slope_momentum(i, j, grid, u, v, geometry) =
-    edge_pair_momentum(i, j, 1, 1, grid, u, Val(:x), edge_wall(geometry.x_coupling)) +
-    edge_pair_momentum(i, j, 1, 1, grid, v, Val(:y), edge_wall(geometry.y_coupling))
+    edge_pair_momentum(i, j, 1, 1, grid, u, XDirection(), edge_wall(geometry.x_coupling)) +
+    edge_pair_momentum(i, j, 1, 1, grid, v, YDirection(), edge_wall(geometry.y_coupling))
 
 # ρ𝒰 at the interior face k from S⁻ = S(k-1) and S⁺ = S(k)
 @inline function interior_adjoint_mass_flux(i, j, k, grid, u, v, geometry, S⁻, S⁺)
@@ -495,9 +495,9 @@ end
 end
 
 @inline AtmosphereModels.x_pressure_gradient(i, j, k, grid, d::AdjointPressureFluxDynamics) =
-    adjoint_model_pressure_gradient(i, j, k, grid, d, Val(:x))
+    adjoint_model_pressure_gradient(i, j, k, grid, d, XDirection())
 @inline AtmosphereModels.y_pressure_gradient(i, j, k, grid, d::AdjointPressureFluxDynamics) =
-    adjoint_model_pressure_gradient(i, j, k, grid, d, Val(:y))
+    adjoint_model_pressure_gradient(i, j, k, grid, d, YDirection())
 
 #####
 ##### Ground constraint. R maps bottom horizontal momentum to wall momentum.
@@ -524,7 +524,7 @@ end
 end
 
 @inline wall_map(i, j, grid, δ) =
-    (wall_pair(i, j, grid, Val(:x), δ) + wall_pair(i, j, grid, Val(:y), δ)) / Azᶜᶜᶠ(i, j, 1, grid)
+    (wall_pair(i, j, grid, XDirection(), δ) + wall_pair(i, j, grid, YDirection(), δ)) / Azᶜᶜᶠ(i, j, 1, grid)
 
 @kernel function _wall_row_sums!(out, grid, ones_field)
     i, j = @index(Global, NTuple)
@@ -550,8 +550,8 @@ end
 
 @kernel function _apply_ground_constraint!(Gu, Gv, grid, δ)
     i, j = @index(Global, NTuple)
-    @inbounds Gu[i, j, 1] -= wall_adjoint(i, j, grid, Val(:x), δ)
-    @inbounds Gv[i, j, 1] -= wall_adjoint(i, j, grid, Val(:y), δ)
+    @inbounds Gu[i, j, 1] -= wall_adjoint(i, j, grid, XDirection(), δ)
+    @inbounds Gv[i, j, 1] -= wall_adjoint(i, j, grid, YDirection(), δ)
 end
 
 function impose_ground_constraint!(grid, d, u, v, f, args...)
@@ -696,8 +696,8 @@ end
 
 @inline function separable_column(i, j, grid, terrain, geometry, row_below::LevelProduct, u, v)
     S₀ = wall_slope_momentum(i, j, grid, u, v, geometry)
-    x_edges = edge_factors(i, j, grid, Val(:x), geometry.x_coupling)
-    y_edges = edge_factors(i, j, grid, Val(:y), geometry.y_coupling)
+    x_edges = edge_factors(i, j, grid, XDirection(), geometry.x_coupling)
+    y_edges = edge_factors(i, j, grid, YDirection(), geometry.y_coupling)
     coupling = level_factors(geometry.x_coupling, geometry.y_coupling)
     @inbounds begin
         column = row_below.plane[i, j, 1]
@@ -716,8 +716,8 @@ end
 @inline level_factors(::Nothing, ::Nothing) = nothing
 
 @inline terrain_level_momentum(i, j, k, grid, t::SeparableColumn, u, v) =
-    @inbounds t.coupling[1, 1, k] * (edge_factor_momentum(i, j, k, grid, u, Val(:x), t.x_edges) +
-                                     edge_factor_momentum(i, j, k, grid, v, Val(:y), t.y_edges))
+    @inbounds t.coupling[1, 1, k] * (edge_factor_momentum(i, j, k, grid, u, XDirection(), t.x_edges) +
+                                     edge_factor_momentum(i, j, k, grid, v, YDirection(), t.y_edges))
 
 @inline function terrain_face_flux(i, j, k, grid, t::SeparableColumn, u, v, S⁻::Number, S⁺::Number)
     @inbounds begin
@@ -772,13 +772,13 @@ end
 end
 
 @inline terrain_x_gradient(i, j, k, grid, ::AdjointPressureFlux, f, args...) =
-    adjoint_pressure_gradient(i, j, k, grid, Val(:x), nothing, f, args...)
+    adjoint_pressure_gradient(i, j, k, grid, XDirection(), nothing, f, args...)
 @inline terrain_y_gradient(i, j, k, grid, ::AdjointPressureFlux, f, args...) =
-    adjoint_pressure_gradient(i, j, k, grid, Val(:y), nothing, f, args...)
+    adjoint_pressure_gradient(i, j, k, grid, YDirection(), nothing, f, args...)
 @inline terrain_x_linearized_pressure_gradient(i, j, k, grid, d, ::AdjointPressureFlux, ρθ′, Cᴸ) =
-    adjoint_pressure_gradient(i, j, k, grid, Val(:x), nothing, δpᴸ, ρθ′, Cᴸ)
+    adjoint_pressure_gradient(i, j, k, grid, XDirection(), nothing, δpᴸ, ρθ′, Cᴸ)
 @inline terrain_y_linearized_pressure_gradient(i, j, k, grid, d, ::AdjointPressureFlux, ρθ′, Cᴸ) =
-    adjoint_pressure_gradient(i, j, k, grid, Val(:y), nothing, δpᴸ, ρθ′, Cᴸ)
+    adjoint_pressure_gradient(i, j, k, grid, YDirection(), nothing, δpᴸ, ρθ′, Cᴸ)
 
 @inline function stage_wall_force(i, j, k, grid, d, g, factor)
     pg = terrain_vertical_pressure_gradient(i, j, k, grid, d.pressure, reference_pressure_field(d.reference_state))

@@ -611,8 +611,8 @@ convert_acoustic_parameter(::Type{FT}, sponge::UpperSponge) where FT =
 $(TYPEDEF)
 
 A launch configuration for the explicit update of the horizontal momentum in the acoustic substep.
-Passed to [`SplitExplicitTimeDiscretization`](@ref) as `launch_configuration`. The kernels are those of the
-default launch (`launch_configuration = nothing`, Oceananigans' `launch!` with its 16 × 16 blocks):
+Passed to [`SplitExplicitTimeDiscretization`](@ref) as `horizontal_momentum_update`. The kernels are those of the
+default launch (`horizontal_momentum_update = nothing`, Oceananigans' `launch!` with its 16 × 16 blocks):
 only the shape of the blocks and the register allocation change, so the results are identical.
 
 Fields:
@@ -646,7 +646,7 @@ $(TYPEDEF)
 
 An opt-in form of the explicit update of the horizontal momentum in the acoustic substep for
 [`AdjointPressureFlux`](@ref), passed to
-[`SplitExplicitTimeDiscretization`](@ref) as `launch_configuration`.
+[`SplitExplicitTimeDiscretization`](@ref) as `horizontal_momentum_update`.
 
 The horizontal pressure force of a substep is read by the update of the
 horizontal momentum alone, and the ground constraint changes its bottom level only. So the update
@@ -715,23 +715,23 @@ end
 """
 $(TYPEDEF)
 
-How an acoustic substep launches its vertically implicit part: the right-hand side of the ``(ρw)′``
+How an acoustic substep launches its vertical update: the right-hand side of the ``(ρw)′``
 tridiagonal system, its solve, and the recovery of ``ρ′`` and ``(ρθ)′`` from the solution.
 """
-abstract type AcousticColumnSolve end
+abstract type AcousticVerticalUpdate end
 
 """
 $(TYPEDEF)
 
-The default [`AcousticColumnSolve`](@ref): one launch over all faces for the right-hand side, one
+The default [`AcousticVerticalUpdate`](@ref): one launch over all faces for the right-hand side, one
 column launch for the tridiagonal substitution, and one launch over all cells for the recovery.
 """
-struct SeparateColumnLaunches <: AcousticColumnSolve end
+struct SeparateColumnLaunches <: AcousticVerticalUpdate end
 
 """
 $(TYPEDEF)
 
-An [`AcousticColumnSolve`](@ref) with one thread per column, which sweeps the column twice. The
+An [`AcousticVerticalUpdate`](@ref) with one thread per column, which sweeps the column twice. The
 upward sweep forms the right-hand side of the ``(ρw)′`` system at each face, carrying the values of
 the level below, and eliminates it with the factorization stored for the stage. The downward sweep
 substitutes back, recovers ``ρ′`` and ``(ρθ)′`` and accumulates the transport average. The
@@ -749,7 +749,7 @@ Fields:
 On a GPU the results differ from those of [`SeparateColumnLaunches`](@ref) in the last bits, since
 the device's compiler contracts multiplications and additions differently in the two kernels.
 """
-struct TwoSweepColumn{W, R} <: AcousticColumnSolve
+struct TwoSweepColumn{W, R} <: AcousticVerticalUpdate
     workgroup :: W
     maximum_registers :: R
 end
@@ -772,7 +772,7 @@ end
 """
 $(TYPEDEF)
 
-An [`AcousticColumnSolve`](@ref) with one thread per column that also takes in the predictors of the
+An [`AcousticVerticalUpdate`](@ref) with one thread per column that also takes in the predictors of the
 substep and their implicit vertical advection, so that everything after the update of the
 horizontal momentum is one launch. It sweeps the column three times: up for the predictors, down for the right-hand side of the
 ``(ρw)′`` system and its elimination, up for the solution and the recovery of ``ρ′`` and ``(ρθ)′``.
@@ -783,7 +783,7 @@ Fields:
 - `workgroup`: the horizontal workgroup `(wx, wy)` of the launch, as in [`TwoSweepColumn`](@ref).
 - `maximum_registers`: a cap on the registers per thread on CUDA devices, as in [`TwoSweepColumn`](@ref).
 """
-struct ThreeSweepColumn{W, R} <: AcousticColumnSolve
+struct ThreeSweepColumn{W, R} <: AcousticVerticalUpdate
     workgroup :: W
     maximum_registers :: R
 end
@@ -804,11 +804,11 @@ The constructor accepts `substeps` or an `acoustic_cfl` for choosing the
 number of acoustic substeps, a `forward_weight` for off-centering the acoustic
 solve, an acoustic `damping` strategy such as
 [`ThermalDivergenceDamping`](@ref), an optional [`UpperSponge`](@ref), a
-`substep_distribution` such as [`ProportionalSubsteps`](@ref), and a `column_solve`, the
-[`AcousticColumnSolve`](@ref) of the vertically implicit part of a substep
+`substep_distribution` such as [`ProportionalSubsteps`](@ref), and a `vertical_update`, the
+[`AcousticVerticalUpdate`](@ref) that launches the vertically implicit part of a substep
 ([`SeparateColumnLaunches`](@ref) by default, [`TwoSweepColumn`](@ref) or
 [`ThreeSweepColumn`](@ref)).
-`launch_configuration` is the launch configuration of the explicit update of the horizontal momentum
+`horizontal_momentum_update` launches the explicit update of the horizontal momentum
 (`nothing`, Oceananigans' `launch!`, by default, a [`LaunchConfiguration`](@ref), or a
 [`FusedHorizontalMomentumUpdate`](@ref)).
 
@@ -825,7 +825,7 @@ docstring for the A-stability argument, sign-handling of the adaptive
 substep count, and the irreversibility caveat for the optional
 [`UpperSponge`](@ref).
 """
-struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution, CS <: AcousticColumnSolve, HL}
+struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution, CS <: AcousticVerticalUpdate, HL}
     substeps :: N
     acoustic_cfl :: FT
     forward_weight :: FT
@@ -837,8 +837,8 @@ struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistri
     sponge :: US
     substep_distribution :: AD
     open_boundary_relaxation :: FT
-    column_solve :: CS
-    launch_configuration :: HL
+    vertical_update :: CS
+    horizontal_momentum_update :: HL
 end
 
 function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
@@ -853,8 +853,8 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
                                          sponge = nothing,
                                          substep_distribution = ProportionalSubsteps(),
                                          open_boundary_relaxation = FT(0.5),
-                                         column_solve = SeparateColumnLaunches(),
-                                         launch_configuration = nothing)
+                                         vertical_update = SeparateColumnLaunches(),
+                                         horizontal_momentum_update = nothing)
 
     damping isa AcousticDampingStrategy ||
         throw(ArgumentError("`damping` must be an `AcousticDampingStrategy`"))
@@ -868,11 +868,11 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
     0 < open_boundary_relaxation ≤ 1 ||
         throw(ArgumentError("`open_boundary_relaxation` must be in (0, 1] (got $(open_boundary_relaxation))"))
 
-    column_solve isa AcousticColumnSolve ||
-        throw(ArgumentError("`column_solve` must be an `AcousticColumnSolve`"))
+    vertical_update isa AcousticVerticalUpdate ||
+        throw(ArgumentError("`vertical_update` must be an `AcousticVerticalUpdate`"))
 
-    launch_configuration isa Union{Nothing, LaunchConfiguration, FusedHorizontalMomentumUpdate} ||
-        throw(ArgumentError("`launch_configuration` must be `nothing`, a `LaunchConfiguration` or a `FusedHorizontalMomentumUpdate`"))
+    horizontal_momentum_update isa Union{Nothing, LaunchConfiguration, FusedHorizontalMomentumUpdate} ||
+        throw(ArgumentError("`horizontal_momentum_update` must be `nothing`, a `LaunchConfiguration` or a `FusedHorizontalMomentumUpdate`"))
 
     return SplitExplicitTimeDiscretization(
         substeps,
@@ -886,8 +886,8 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
         convert_acoustic_parameter(FT, sponge),
         substep_distribution,
         convert(FT, open_boundary_relaxation),
-        column_solve,
-        launch_configuration,
+        vertical_update,
+        horizontal_momentum_update,
     )
 end
 

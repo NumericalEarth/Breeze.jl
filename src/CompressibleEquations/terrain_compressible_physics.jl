@@ -421,7 +421,7 @@ level takes its κ from the reference height of its face alone.
 struct ColumnAddedMass{FT}
     ground :: FT
     inverse_top :: FT
-    old_weight :: FT
+    explicit_weight :: FT
 end
 
 @inline column_added_mass(i, j, grid::TerrainFollowingGrid, a::TerrainAddedMass) =
@@ -432,7 +432,7 @@ end
 @inline function column_added_mass(i, j, grid, formulation::LinearDecay, a::TerrainAddedMass)
     slope_x = ℑxᶜᵃᵃ(i, j, 1, grid, formulation.∂x_h)
     slope_y = ℑyᵃᶜᵃ(i, j, 1, grid, formulation.∂y_h)
-    return ColumnAddedMass(a.ratio * (slope_x^2 + slope_y^2), 1 / formulation.z_top, a.old_weight)
+    return ColumnAddedMass(a.ratio * (slope_x^2 + slope_y^2), 1 / formulation.z_top, a.explicit_weight)
 end
 
 @inline added_mass_ratio(i, j, k, grid::TerrainFollowingGrid, a::ColumnAddedMass) =
