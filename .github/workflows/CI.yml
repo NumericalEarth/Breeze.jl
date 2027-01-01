@@ -58,7 +58,7 @@ jobs:
       - name: "Install Julia"
         uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
         with:
-          version: "1.13.2"
+          version: "1"
       - name: Every test file is in exactly one group
         run: |
           julia --startup-file=no test/test_groups.jl
@@ -82,7 +82,7 @@ jobs:
       matrix:
         version:
           - "min"
-          - "1.13.2"
+          - "1.13.6"
         os:
           - ubuntu-latest
           - macOS-latest
@@ -103,14 +103,14 @@ jobs:
             os: macOS-latest
         include:
           # The distributed tests, on the CPU: `test-distributed-gpu` below runs them on GPUs.
-          - version: "1.13.2"
+          - version: "1.13.6"
             os: ubuntu-latest
             arch: "default"
             check-bounds: "yes"
             group: "distributed"
           # `--check-bounds=auto` is necessary for testing Reactant workloads
           # until https://github.com/EnzymeAD/Reactant.jl/issues/2347 is fixed.
-          - version: "1.13.2"
+          - version: "1.13.6"
             os: aws-linux-nvidia-gpu-l4-4xl
             arch: "default"
             check-bounds: "auto"
@@ -325,7 +325,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PREFIX: "Julia min - ubuntu-latest - default - check-bounds yes - ${{ github.event_name }} - group "
-          DISTRIBUTED: "Julia 1.13.2 - ubuntu-latest - default - check-bounds yes - ${{ github.event_name }} - group distributed"
+          DISTRIBUTED: "Julia 1.13.6 - ubuntu-latest - default - check-bounds yes - ${{ github.event_name }} - group distributed"
         run: |
           gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?filter=latest&per_page=100" \
               --jq ".jobs[] | select((.name | startswith(env.PREFIX)) or .name == env.DISTRIBUTED) | \"\(.conclusion) \(.name)\"" | tee conclusions.txt
@@ -346,7 +346,7 @@ jobs:
       fail-fast: false
       matrix:
         version:
-          - "1.13.2"
+          - "1.13.6"
         os:
           - aws-linux-nvidia-gpu-t4x4
     steps:
