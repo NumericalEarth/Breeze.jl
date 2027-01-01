@@ -1830,6 +1830,22 @@ function store_outer_step_state!(ts::MultirateInfinitesimalStep, model)
 end
 
 #####
+##### Multi-region grids
+#####
+##### The time stepper and everything it forms where it is read reach launches that run region by
+##### region.
+#####
+
+@regional MultirateInfinitesimalStep
+@regional StageStartState
+@regional StartStateResidual
+@regional StateIncrement
+@regional WeightedSum
+@regional PredictedStageForcing
+@regional IncrementFromState
+@regional FastSlowTendencySplit
+
+#####
 ##### Time stepping
 #####
 

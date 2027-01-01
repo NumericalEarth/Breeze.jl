@@ -275,6 +275,8 @@ struct PostLoopScalarTendencies{P}
     previous_tendencies :: P
 end
 
+@regional PostLoopScalarTendencies
+
 PostLoopScalarTendencies() = PostLoopScalarTendencies(nothing)
 
 scalar_tendency_timing(post_loop_scalar_tendencies::Bool) =
