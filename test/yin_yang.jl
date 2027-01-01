@@ -17,7 +17,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: ConservationFixer, fill_bounded_halo_regions!
-using Breeze.CompressibleEquations: seed_time_averaged_velocities!
+using Breeze.CompressibleEquations: AdjointPressureFlux, seed_time_averaged_velocities!
 using Breeze.Thermodynamics: reference_column_grid
 using Breeze.TurbulenceClosures: TKE_NAME
 using GPUArraysCore: @allowscalar
@@ -566,4 +566,15 @@ end
         @test all(isfinite, K)
         @test minimum(K) ≥ 0
     end
+end
+
+#####
+##### Terrain discretizations that are not available on a YinYangGrid
+#####
+
+@testset "AdjointPressureFlux is rejected on a YinYangGrid" begin
+    z = TerrainFollowingVerticalDiscretization(collect(range(0, 10kilometers, length=9)); formulation = LinearDecay())
+    grid = yin_yang_grid(default_arch, Float64; z)
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); terrain_discretization = AdjointPressureFlux())
+    @test_throws "AdjointPressureFlux is not supported on a MultiRegionGrid" AtmosphereModel(grid; dynamics)
 end

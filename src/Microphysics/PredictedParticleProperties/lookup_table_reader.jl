@@ -52,8 +52,8 @@ function read_lookup_tables(directory::AbstractString;
                             FT::DataType = Oceananigans.defaults.FloatType,
                             arch = CPU(),
                             thermodynamic_constants = ThermodynamicConstants(FT),
-                            minimum_mass_mixing_ratio = 1e-14,
-                            minimum_number_mixing_ratio = 1e-16,
+                            minimum_mass_fraction = 1e-14,
+                            minimum_number_per_unit_mass = 1e-16,
                             precipitation_boundary_condition = nothing,
                             negative_moisture_correction = nothing,
                             aerosol = nothing,
@@ -62,7 +62,9 @@ function read_lookup_tables(directory::AbstractString;
                             process_rates = nothing,
                             warm_rain_scheme = KhairoutdinovKogan2000(),
                             condensation = GridMeanCondensation(),
-                            cloud_relaxation = DiffusionalGrowthRelaxation())
+                            cloud_relaxation = DiffusionalGrowthRelaxation(),
+                            conditioning = P3Conditioning(; aerosol),
+                            arithmetic = IEEEArithmetic())
 
     table1_file = joinpath(directory, "p3_lookupTable_1.dat-v6.9-2momI")
     isfile(table1_file) || error("2momI table not found: $table1_file")
@@ -75,8 +77,6 @@ function read_lookup_tables(directory::AbstractString;
     rain_ice_tables = build_table_2_functions(table2_fields, FT, arch)
 
     # Build Ice with tabulated fields
-    ice = build_ice_properties_from_tables(ice_tables_4d, rain_ice_tables, FT;
-                                           thermodynamic_constants)
 
     # Resolved before the rain tabulation below, which needs its floors.
     cloud = isnothing(cloud) ? CloudDroplets(FT) : cloud
@@ -86,6 +86,12 @@ function read_lookup_tables(directory::AbstractString;
         process_rates
     end
 
+    # The ice fall-speed density correction shares the process-rate exponent α.
+    α = input_process_rates.fall_speed_density_correction_exponent
+    ice = build_ice_properties_from_tables(ice_tables_4d, rain_ice_tables, FT;
+                                           thermodynamic_constants,
+                                           density_correction_exponent = α)
+
     # Generate rain 1D tables from Julia quadrature. The supplied skeleton (or the
     # default) carries the empirical fall-speed and ventilation parameters that the
     # tabulation integrates and that the materialized container must keep.
@@ -94,8 +100,8 @@ function read_lookup_tables(directory::AbstractString;
                                                       floors = input_process_rates.floors)
 
     return PredictedParticlePropertiesMicrophysics(
-        FT(minimum_mass_mixing_ratio),
-        FT(minimum_number_mixing_ratio),
+        FT(minimum_mass_fraction),
+        FT(minimum_number_per_unit_mass),
         ice,
         materialized_rain,
         cloud,
@@ -105,7 +111,9 @@ function read_lookup_tables(directory::AbstractString;
         aerosol,
         warm_rain_scheme,
         condensation,
-        cloud_relaxation
+        cloud_relaxation,
+        conditioning,
+        arithmetic
     )
 end
 
@@ -144,7 +152,8 @@ end
 #####
 
 function build_ice_properties_from_tables(ice_4d, rain_ice, FT;
-                                          thermodynamic_constants = ThermodynamicConstants(FT))
+                                          thermodynamic_constants = ThermodynamicConstants(FT),
+                                          density_correction_exponent)
     # Start from default Ice for physical constants
     ice_base = IceParticles(FT; thermodynamic_constants)
 
@@ -152,7 +161,8 @@ function build_ice_properties_from_tables(ice_4d, rain_ice, FT;
     fall_speed = IceFallSpeed(
         ice_base.fall_speed.reference_air_density,
         ice_4d[:number_weighted],
-        ice_4d[:mass_weighted],
+        ice_4d[:mass_weighted];
+        density_correction_exponent,
     )
 
     deposition = IceDeposition(

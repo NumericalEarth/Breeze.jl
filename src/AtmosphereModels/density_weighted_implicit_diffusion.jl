@@ -411,14 +411,9 @@ end
 ##### difference; the mass the content follows is still the mass the tracers' solves moved.
 #####
 
-@inline function implicit_sedimentation_mass_fluxes(i, j, k, grid, advection::AIVA, wᵗ, wˢ, ρq, ρ)
-    w = SumOfArrays{2}(wᵗ, wˢ)
-    F⁻ = (implicit_sedimentation_mass_flux(i, j, k,   grid, advection, w,  ρq, ρ),
-          implicit_sedimentation_mass_flux(i, j, k,   grid, advection, wᵗ, ρq, ρ))
-    F⁺ = (implicit_sedimentation_mass_flux(i, j, k+1, grid, advection, w,  ρq, ρ),
-          implicit_sedimentation_mass_flux(i, j, k+1, grid, advection, wᵗ, ρq, ρ))
-    return F⁻, F⁺
-end
+@inline implicit_sedimentation_mass_fluxes(i, j, k, grid, advection::AIVA, wᵗ, wˢ, ρq, ρ) =
+    (implicit_sedimentation_mass_flux(i, j, k, grid, advection, SumOfArrays{2}(wᵗ, wˢ), ρq, ρ),
+     implicit_sedimentation_mass_flux(i, j, k, grid, advection, wᵗ, ρq, ρ))
 
 # The solve's flux through face k per unit face density, `Az [max(wⁱ, 0) qₖ₋₁ + min(wⁱ, 0) qₖ]`
 # with q = ρq / ρ: the row of cell k couples the cell below only when there is one (k > 1) and
@@ -469,11 +464,11 @@ function implicit_sedimentation_step!(model, Δt, velocities, formulation = mode
     grid = model.grid
     arch = grid.architecture
     φ = thermodynamic_density(model.formulation)
-    launch!(arch, grid, :xyz, _implicit_sedimentation_step!,
-            φ, grid, kernel_time_step(arch, grid, Δt), condensates, velocities.w, ρ,
-            formulation, model.dynamics, model.thermodynamic_constants, model.microphysics,
-            model.microphysical_fields, specific_prognostic_moisture(model),
-            content_temperature(formulation, model.temperature))
+    content_args = (formulation, model.dynamics, model.thermodynamic_constants, model.microphysics,
+                    model.microphysical_fields, specific_prognostic_moisture(model),
+                    content_temperature(formulation, model.temperature))
+    launch_sedimentation!(arch, grid, advection_workgroup(grid), φ, grid, kernel_time_step(arch, grid, Δt), condensates,
+                          velocities.w, implicit_condensate_mass_fluxes, ρ, content_args)
     return nothing
 end
 
@@ -491,19 +486,11 @@ function add_sedimentation_tendency!(G, model, tracer_transport_velocity)
     condensates = values(model.sedimentation)
     isempty(condensates) && return nothing
     grid = model.grid
-    launch!(grid.architecture, grid, :xyz, _add_sedimentation_tendency!,
-            G, grid, condensates, tracer_transport_velocity, model.formulation, model.dynamics,
-            model.thermodynamic_constants, model.microphysics, model.microphysical_fields,
-            specific_prognostic_moisture(model), model.temperature)
+    content_args = (model.formulation, model.dynamics, model.thermodynamic_constants, model.microphysics,
+                    model.microphysical_fields, specific_prognostic_moisture(model), model.temperature)
+    launch_sedimentation!(grid.architecture, grid, advection_workgroup(grid, (32, 2, 4)), G, grid, one(grid), condensates,
+                          tracer_transport_velocity, explicit_condensate_mass_fluxes, total_density(model.dynamics), content_args)
     return nothing
-end
-
-@kernel function _add_sedimentation_tendency!(G, grid, condensates, wᵗ, formulation, dynamics, constants,
-                                              microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
-    i, j, k = @index(Global, NTuple)
-    @inbounds G[i, j, k] += sedimentation_tendency(i, j, k, grid, condensates, wᵗ, formulation, dynamics, constants,
-                                                   microphysics, microphysical_fields, specific_prognostic_moisture,
-                                                   temperature)
 end
 
 """
@@ -515,12 +502,3 @@ Return the temperature argument `implicit_sedimentation_step!` passes to
 which the tracers' solves have moved away from the one the temperature field was diagnosed from.
 """
 content_temperature(formulation, temperature_field) = temperature_field
-
-@kernel function _implicit_sedimentation_step!(φ, grid, Δt, condensates, wᵗ, ρ, formulation, dynamics, constants,
-                                               microphysics, microphysical_fields, specific_prognostic_moisture, temperature)
-    i, j, k = @index(Global, NTuple)
-    tendency = sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, implicit_condensate_mass_fluxes,
-                                              ρ, formulation, dynamics, constants, microphysics, microphysical_fields,
-                                              specific_prognostic_moisture, temperature)
-    @inbounds φ[i, j, k] += Δt * tendency
-end

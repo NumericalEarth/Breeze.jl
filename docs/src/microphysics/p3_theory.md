@@ -492,7 +492,7 @@ reach both the startup quadrature and the runtime kernels. Sixteen scalars in to
 
 `CloudShape` is stored in `CloudDroplets.shape` and read by
 every path that diagnoses ``μ^{cl}`` from a local droplet number: the construction-time
-diagnosis, `diagnose_cloud_dsd`, and `immersion_freezing_cloud_rate`.
+diagnosis, `diagnose_cloud_size_distribution`, and `immersion_freezing_cloud_rate`.
 `RainFallSpeed` and `RainVentilation` are stored in
 `RainDrops.fall_speed` and `RainDrops.ventilation`, and survive the lookup-table
 materialization that fills in the tabulated integrals.
@@ -1583,7 +1583,7 @@ bracket. The λ limiter and mean density are indexed by the pre-limiter number
 and share a second bracket (`diagnostic_ice_bracket`); Table 2, with its extra
 ``\log λ^r`` axis, is bracketed on its own. The mass coordinate is clamped to the
 table's axis (min ≈ 1.56 × 10⁻¹⁵ kg per particle), not to the bulk
-`minimum_mass_mixing_ratio`.
+`minimum_mass_fraction`.
 
 ```@example p3_integrals
 using Breeze
@@ -2306,7 +2306,7 @@ where ``\mathcal{I}_\text{shed}`` is the tabulated mass integral
 ``\int_{D \ge 9\,\text{mm}} m(D)\, N'(D)\, dD / n^i``
 loaded from `p3_lookupTable_1`. The rate is bounded by
 ``q^{wi} / τ_\text{sink}`` (default 10 s) for stability. The shed mass is
-added to rain; the shed number divides by `shed_drop_mass_liqfrac`, which is
+added to rain; the shed number divides by `shed_drop_mass_liquid_fraction`, which is
 carried separately from the `shed_drop_mass` used by cloud and wet-growth
 shedding so the two paths stay independently tunable, but defaults to the same
 1 mm drop.
@@ -2674,7 +2674,7 @@ G_{ρn^r}
   physically one signed rate, so Breeze collapses the two directions before
   the number limiter runs and at most one of them is nonzero.
 - ``\dot{n}_\text{shed} = \dot{q}_\text{shed} / m_{\text{shed},F^l}``, where
-  ``m_{\text{shed},F^l}`` is `shed_drop_mass_liqfrac`.
+  ``m_{\text{shed},F^l}`` is `shed_drop_mass_liquid_fraction`.
 - ``\dot{n}^{cl}_\text{col} = \dot{q}^{cl}_\text{col} / m_\text{shed}``, where
   ``m_\text{shed}`` is `shed_drop_mass`, and only when liquid fraction is *off*.
   Both masses default to a 1 mm drop, ``π/6\, ρ^L D^3 ≈ 5.24 \times 10^{-7}`` kg.
@@ -2877,6 +2877,8 @@ prognostic_field_names(microphysics)
 ```
 
 [`AerosolActivation`](@ref) adds ``ρnᶜˡ``; `prognostic=true` also adds ``ρnᵃ``.
+`number_field=true` instead prescribes the total aerosol number in space through the field
+`microphysical_fields.nᵃ` [kg⁻¹], which is neither transported nor depleted.
 `vapor_excess = PrognosticVaporExcess()` adds ``ρδqᵛ⁺ˡ``.
 
 P3's aerosol distribution is specified **per unit mass of air**: `AerosolMode.number_mixing_ratio`
@@ -2940,7 +2942,8 @@ sink against what is available over `sink_limiting_timescale` and rescales every
 sink for that species proportionally. Because rain, dry ice, total ice, and
 coating water exchange mass with one another, one sequential pass can credit a
 source that a later donor limiter then reduces, so those four budgets are
-re-projected `coupled_sink_limiting_iterations` times (default 4). Every
+re-projected `coupled_sink_limiting_iterations` times (default 0) and then closed by one
+common factor on every transfer among them. Every
 projection only reduces rates, so the loop converges monotonically while staying
 allocation-free and GPU-safe.
 
@@ -2984,8 +2987,14 @@ interval that need not match that timescale:
   that decays includes what the external forcing ``A^l`` adds over the stage, ``A^l Δt``,
   so that in steady ascent it settles at ``A^l / (ε^l + ε^r)`` for any ``Δt``. A stage that
   restarts from the step start adds only the part that the state at which the rates are
-  evaluated does not hold yet. Droplet
-  activation relaxes towards the activated number (or seed mass) in the same way.
+  evaluated does not hold yet.
+  Droplet activation relaxes towards the activated number (or seed mass) in the same way, at
+  a rate ``ω^a``, as a third channel. It takes only the seed mass of the droplets still to
+  activate and not the whole excess, so it slows cloud and rain in proportion to the share
+  ``s^a`` of the excess that this seed mass is: the decay of the cloud channel is
+  ``1 + Δt (ε^l + ε^r + ω^a s^a)``, which is continuous where the droplet number crosses the
+  activated number (`ProportionalActivationSink`, the default with aerosol activation). The
+  original form, `UniformActivationSink`, adds the whole ``ω^a`` as soon as any droplet activates.
   Each update is a convex combination of what the stage leaves of the cloud and a
   non-negative target, applied as the tendency ``(c^+ - c̃) / Δt``, so it neither
   overshoots the target nor depends on `sink_limiting_timescale`, and it reduces to
@@ -3042,9 +3051,19 @@ interval that need not match that timescale:
   `maximum_ice_number_density` as well, whatever the ice mass;
 - rime mass and volume loss is bounded by what the stage leaves of each.
 
-Under a strong-stability-preserving multirate step the stage interval is
-``Δt / C``, with ``C`` the strong-stability coefficient of the coefficient set, so
-P3 keeps every density non-negative over the whole step as long as transport does. The optional ``ρδq^{v+l}`` prognostic is also excluded: subsaturation is
+For multirate infinitesimal steps with diagonal ``β`` and only first-subdiagonal entries
+in ``α`` and ``γ``, the slow stage applies its tendency over ``β_{ii} Δt``. Implicit
+relaxation and sink budgets use that interval and start from
+``(1-ψ_i) U^n + ψ_i Y_{i-1}``, where ``ψ_i = α_{i,i-1} + γ_{i,i-1}`` after stage 1.
+The first stage starts at ``U^n``. The rate state already includes the external forcing
+up to ``c_{i-1} Δt``, so the liquid update adds ``A^l (c_i - c_{i-1}) Δt``.
+This correction can be negative, as in stage 2 of `:ConvexLinearMIS6`.
+
+For other coefficient sets, sinks are budgeted against the rate state over the
+forward-Euler interval ``Δt / C``, where ``C`` is the strong-stability coefficient.
+For ``C = 0`` the fallback is ``Δt`` with no positivity guarantee.
+
+The optional ``ρδq^{v+l}`` prognostic is also excluded: subsaturation is
 legitimately negative. Breeze does not implement a post-step "return small mass
 to vapor" cleanup, because that requires state mutation with a paired ``θ``
 correction.
@@ -3099,8 +3118,8 @@ using Breeze
 
 microphysics = PredictedParticlePropertiesMicrophysics()
 
-(microphysics.minimum_mass_mixing_ratio,     # [kg/kg]
- microphysics.minimum_number_mixing_ratio)   # [1/kg]
+(microphysics.minimum_mass_fraction,     # [kg/kg]
+ microphysics.minimum_number_per_unit_mass)   # [1/kg]
 
 # output
 (1.0e-14, 1.0e-16)
@@ -3176,8 +3195,8 @@ end
 ```@example p3_prognostics
 # Access thresholds
 println("\nNumerical thresholds:")
-println("  Minimum mass mixing ratio: ", p3.minimum_mass_mixing_ratio, " kg/kg")
-println("  Minimum number mixing ratio: ", p3.minimum_number_mixing_ratio, " 1/kg")
+println("  Minimum mass fraction: ", p3.minimum_mass_fraction, " kg/kg")
+println("  Minimum number per unit mass: ", p3.minimum_number_per_unit_mass, " 1/kg")
 ```
 
 ### References for This Section

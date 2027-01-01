@@ -23,16 +23,16 @@ end
 # `rime_density` needs the same mass-weighted speed to form the Cober-List rime-impact
 # parameter, so both call these helpers rather than repeating the arithmetic with their
 # own gravitational acceleration.
-@inline cloud_stokes_prefactor(g, ρᴸ, η, floors) =
-    g * ρᴸ / (18 * max(η, oftype(η, floors.divisor)))
+@inline cloud_stokes_prefactor(g, ρᴸ, η, floors, arithmetic = IEEEArithmetic()) =
+    @withmath arithmetic g * ρᴸ / (18 * max(η, oftype(η, floors.divisor)))
 
-@inline cloud_mass_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ) =
-    stokes_prefactor * (μᶜˡ + 5) * (μᶜˡ + 4) / λᶜˡ^2
+@inline cloud_mass_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ, arithmetic = IEEEArithmetic()) =
+    @withmath arithmetic stokes_prefactor * (μᶜˡ + 5) * (μᶜˡ + 4) / λᶜˡ^2
 
-@inline cloud_number_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ) =
-    stokes_prefactor * (μᶜˡ + 2) * (μᶜˡ + 1) / λᶜˡ^2
+@inline cloud_number_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ, arithmetic = IEEEArithmetic()) =
+    @withmath arithmetic stokes_prefactor * (μᶜˡ + 2) * (μᶜˡ + 1) / λᶜˡ^2
 
-# `μᶜˡ` and `λᶜˡ` are the cloud-DSD shape/slope diagnosed by `diagnose_cloud_dsd`;
+# `μᶜˡ` and `λᶜˡ` are the cloud-DSD shape/slope diagnosed by `diagnose_cloud_size_distribution`;
 # the caller passes the values already computed in `p3_fall_speed_properties`
 # (`properties.μᶜˡ`/`properties.λᶜˡ`) so the fall-speed kernel does not re-diagnose them.
 @inline function cloud_terminal_velocities(p3, qᶜˡ, ρ, ν, μᶜˡ, λᶜˡ, constants)
@@ -40,10 +40,12 @@ end
     η = ν * ρ
     g = p3_gravitational_acceleration(constants, FT)
     stokes_prefactor = cloud_stokes_prefactor(g, p3.process_rates.liquid_water_density, η,
-                                              p3.process_rates.floors)
-    active = qᶜˡ >= p3.minimum_mass_mixing_ratio
-    mass_weighted = cloud_mass_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ)
-    number_weighted = cloud_number_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ)
+                                              p3.process_rates.floors, p3.arithmetic)
+    active = qᶜˡ >= p3.minimum_mass_fraction
+    # The two moments share `a_cn / λᶜˡ²`, so divide once.
+    scaled_prefactor = @withmath p3.arithmetic stokes_prefactor / λᶜˡ^2
+    mass_weighted = scaled_prefactor * (μᶜˡ + 5) * (μᶜˡ + 4)
+    number_weighted = scaled_prefactor * (μᶜˡ + 2) * (μᶜˡ + 1)
     return CloudTerminalVelocities{FT}(ifelse(active, mass_weighted, zero(FT)),
                                        ifelse(active, number_weighted, zero(FT)))
 end
@@ -58,20 +60,21 @@ table lookups.
 # Returns
 - `RainTerminalVelocities` with fields `mass_weighted`, `number_weighted` [m/s] (positive downward)
 """
-@inline function rain_terminal_velocities(p3, qʳ, nʳ, ρ)
+@inline function rain_terminal_velocities(p3, qʳ, nʳ, ρ,
+                                          ρ⁻ᵅ = fall_speed_density_factor(p3.process_rates, ρ))
     FT = typeof(qʳ)
     parameters = p3.process_rates
-    ρ₀ = parameters.reference_air_density
 
     qʳ₊ = max(0, qʳ)
-    ρ_correction = ice_air_density_correction(parameters, ρ₀, ρ)
+    # (ρ₀/ρ)^α = ρ₀^α ρ^(-α), with ρ₀^α stored and ρ^(-α) = `ρ⁻ᵅ`.
+    ρ_correction = rain_air_density_correction(parameters, ρ⁻ᵅ)
 
     # Same λʳ the process rates use.
-    log_slope = log10(rain_slope_parameter(qʳ₊, nʳ, parameters))
+    log_slope = log10(rain_slope_parameter(qʳ₊, nʳ, parameters, p3.arithmetic))
 
     mass_weighted_velocity = p3.rain.velocity_mass(log_slope) * ρ_correction
     number_weighted_velocity = p3.rain.velocity_number(log_slope) * ρ_correction
-    active = qʳ₊ >= p3.minimum_mass_mixing_ratio
+    active = qʳ₊ >= p3.minimum_mass_fraction
 
     return RainTerminalVelocities{FT}(ifelse(active, mass_weighted_velocity, zero(FT)),
                                       ifelse(active, number_weighted_velocity, zero(FT)))
@@ -107,17 +110,17 @@ and [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     ρ₀ = fs.reference_air_density
 
     qⁱ₊ = max(0, qⁱ)
-    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
+    nⁱ₊ = max(nⁱ, p3.minimum_number_per_unit_mass)
 
     # Mean ice particle mass
-    m̄ = qⁱ₊ / nⁱ₊
+    m̄ = @withmath p3.arithmetic qⁱ₊ / nⁱ₊
 
-    ρ_correction = ice_air_density_correction(parameters, ρ₀, ρ)
+    ρ_correction = ice_air_density_correction(parameters, ρ₀, ρ, p3.arithmetic)
 
     # No velocity clamping is applied; the table bounds are sufficient.
     velocity = tabulated_fall_speed(fs.mass_weighted, m̄, Fᶠ, Fˡ,
                                     ρᶠ, ρ_correction, parameters)
-    active = qⁱ₊ >= p3.minimum_mass_mixing_ratio
+    active = qⁱ₊ >= p3.minimum_mass_fraction
     return ifelse(active, velocity, zero(FT))
 end
 
@@ -126,7 +129,7 @@ end
     qⁱ₊ = max(0, qⁱ)
     velocity = tabulated_fall_speed(p3.ice.fall_speed.mass_weighted, lookups.prep,
                                     lookups.ρ_correction)
-    active = qⁱ₊ >= p3.minimum_mass_mixing_ratio
+    active = qⁱ₊ >= p3.minimum_mass_fraction
     return ifelse(active, velocity, zero(FT))
 end
 
@@ -173,23 +176,22 @@ speed framework.
 - `IceTerminalVelocities` with fields `mass_weighted`, `number_weighted` [m/s]
   (both positive downward)
 """
-@inline function ice_terminal_velocities(p3, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ; Fˡ=zero(typeof(qⁱ)))
+@inline function ice_terminal_velocities(p3, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ; Fˡ=zero(typeof(qⁱ)),
+                                         ρ⁻ᵅ = fall_speed_density_factor(p3.process_rates, ρ))
     FT = typeof(qⁱ)
     parameters = p3.process_rates
     fs = p3.ice.fall_speed
 
-    ρ₀ = fs.reference_air_density
-
     # --- Shared computation (done once instead of twice) ---
     qⁱ₊ = max(0, qⁱ)
-    nⁱ₊ = max(nⁱ, p3.minimum_number_mixing_ratio)
-    m̄ = qⁱ₊ / nⁱ₊
+    nⁱ₊ = max(nⁱ, p3.minimum_number_per_unit_mass)
+    m̄ = @withmath p3.arithmetic qⁱ₊ / nⁱ₊
 
-    ρ_correction = ice_air_density_correction(parameters, ρ₀, ρ)
+    ρ_correction = ice_air_density_correction(p3, ρ⁻ᵅ)
 
     velocities = fused_fall_speeds(fs.mass_weighted, fs.number_weighted,
                                     m̄, Fᶠ, Fˡ, ρᶠ, ρ_correction, parameters)
-    active = qⁱ₊ >= p3.minimum_mass_mixing_ratio
+    active = qⁱ₊ >= p3.minimum_mass_fraction
     return IceTerminalVelocities{FT}(
         ifelse(active, velocities.mass_weighted, zero(FT)),
         ifelse(active, velocities.number_weighted, zero(FT)),

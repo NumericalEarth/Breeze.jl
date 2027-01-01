@@ -2,6 +2,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze, Oceananigans, Test
 using Oceananigans.TimeSteppers: update_state!
+using Oceananigans.Utils: launch!
 
 const AM = Breeze.AtmosphereModels
 const TH = Breeze.Thermodynamics
@@ -121,6 +122,47 @@ end
         end
         if speed == 0
             @test maximum(abs, data.rate) < tolerance
+        end
+    end
+end
+
+# One kernel skips the cells through whose faces nothing falls.
+# Rain in part of the domain, with an updraft that outruns its fall in places, takes every branch.
+@testset "Sedimentation of falling cells and of all cells agrees [$FT, $formulation]" for FT in test_float_types(),
+                                                                               formulation in (:LiquidIcePotentialTemperature, :StaticEnergy)
+    Oceananigans.defaults.FloatType = FT
+    grid = RectilinearGrid(default_arch, FT; size=(8, 10), halo=(5, 5), x=(0, 800), z=(0, 200), topology=(Periodic, Flat, Bounded))
+    constants = ThermodynamicConstants(FT)
+    dynamics = AnelasticDynamics(ReferenceState(grid, constants; base_pressure=1e5, potential_temperature=290))
+    advection = WENO(FT; order=5, bounds=(0, 1), time_discretization=AdaptiveVerticallyImplicitDiscretization(FT; cfl=0.5))
+    model = AtmosphereModel(grid; dynamics, formulation, thermodynamic_constants=constants,
+                            microphysics=SedimentationOnly(Val(:liquid), FT(5), false), scalar_advection=(; ρqʳ=advection))
+    rain(x, z) = (x > 200) & (40 < z < 160) ? 1e-3 * (1 + sinpi(z / 100)^2) : 0
+    updraft(x, z) = (x > 500 ? 8 : x > 300 ? -2 : 0) * sinpi(z / 200)
+    set!(model; θ=(x, z) -> 290 + z / 100, qᵛ=0.005, qʳ=rain, w=updraft)
+
+    # The fall alone crosses 2.5 cells in this step, so the tendency and the implicit solve share it
+    Δt = FT(10)
+    Oceananigans.TimeSteppers.time_discretization(model.advection.ρqʳ).Δt[] = Δt
+    content_args = (model.formulation, model.dynamics, constants, model.microphysics, model.microphysical_fields,
+                    AM.specific_prognostic_moisture(model), model.temperature)
+
+    for mass_fluxes in (AM.explicit_condensate_mass_fluxes, AM.implicit_condensate_mass_fluxes)
+        falling, cells = CenterField(grid), CenterField(grid)
+        args = (grid, Δt, values(model.sedimentation), AM.transport_velocities(model).w, mass_fluxes,
+                AM.total_density(model.dynamics), content_args)
+        launch!(default_arch, grid, :xyz, AM._sediment_falling_cells!, falling, args...)
+        launch!(default_arch, grid, :xyz, AM._sediment_cells!, cells, args...)
+        a, b = Array(interior(falling)), Array(interior(cells))
+        @test any(b .!= 0) && any(b .== 0)
+        @test maximum(abs, a .- b) ≤ 1000 * eps(FT) * maximum(abs, b)
+
+        # Julia specializes a kernel on a function that it only passes on if the function has a type parameter
+        if default_arch isa CPU
+            for kernel! in (AM._sediment_falling_cells!, AM._sediment_cells!)
+                allocated = @allocated launch!(default_arch, grid, :xyz, kernel!, falling, args...)
+                @test allocated < 1000 * prod(size(grid)) # a launch alone takes 8 kB
+            end
         end
     end
 end

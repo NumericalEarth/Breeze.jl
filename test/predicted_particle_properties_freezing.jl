@@ -109,6 +109,23 @@ using Oceananigans.Fields: interior
         @test evaluate_at(other, prep) ≈ 2 * evaluate_at(table, prep)
     end
 
+    @testset "Prepared interpolation reproduces the table call exactly" begin
+        # Bracketing once and reading at the bracket must give bit-for-bit what the table's
+        # own call operator gives, including at the axis ends and outside the axis ranges.
+        # Deterministic, well-spread samples from the golden-ratio sequence.
+        weyl(n) = mod(n * 0.6180339887498949, 1)
+        for FT in (Float32, Float64), points in ((50, 4, 4, 5), (7, 3, 2, 5), (11, 30, 4, 4, 5))
+            N = length(points)
+            ranges = ntuple(d -> (FT(-d), FT(2d)), N)
+            data = [FT(weyl(n)) for n in 1:prod(points)]
+            table = make_lookup_table(reshape(data, points), ranges, CPU())
+            # Every 10th sample sits on an axis end, the rest straddle the ranges.
+            coordinate(n, d) = n % 10 == 0 ? ranges[d][1 + (n ÷ 10) % 2] : FT(5d * weyl(N * n + d) - 2d)
+            coordinates = [ntuple(d -> coordinate(n, d), N) for n in 1:1000]
+            @test all(x -> evaluate_at(table, prepare_interpolation(table, x...)) === table(x...), coordinates)
+        end
+    end
+
     @testset "RainMassWeightedVelocity - monotonicity" begin
         evaluator = RainMassWeightedVelocity()
 
@@ -249,7 +266,7 @@ using Oceananigans.Fields: interior
     @testset "ice terminal velocity resolves sub-qmin mean particle mass (issue #6)" begin
         # The lookup coordinate is the mean *particle* mass m̄ = qⁱ/nⁱ [kg], which
         # must not be floored by the bulk mass-mixing-ratio threshold
-        # `minimum_mass_mixing_ratio` (1e-14 kg/kg). The Table-1 mass axis extends
+        # `minimum_mass_fraction` (1e-14 kg/kg). The Table-1 mass axis extends
         # down to ≈1.56e-15 kg, and newly nucleated ice is ≈3.77e-15 kg. The lookup
         # takes the raw m̄ and clamps only the table coordinate, so small ice must fall
         # slower than heavier ice instead of collapsing to a single speed.
@@ -346,7 +363,7 @@ using Oceananigans.Fields: interior
         # freezes homogeneously in the same evaluation, carrying the prescribed droplet
         # number, which is far above `maximum_ice_number_density`. Ice must receive no
         # more than the cap: one limiter interval of the net ice-number tendency cannot
-        # exceed it, and nothing is left for `ni_limit` to relax away afterwards.
+        # exceed it, and nothing is left for `ice_number_limit` to relax away afterwards.
         PPP = Breeze.Microphysics.PredictedParticleProperties
         thermodynamics = Breeze.Thermodynamics
         p3 = PredictedParticlePropertiesMicrophysics(FT)
@@ -660,12 +677,12 @@ using Oceananigans.Fields: interior
             FT(0.0),    # sublimation_number (nisub)
             FT(0.0),    # coating_evaporation_number
             FT(500.0),  # aggregation (positive magnitude)
-            FT(0.0),    # ni_limit (global Nⁱ cap)
+            FT(0.0),    # ice_number_limit (global Nⁱ cap)
             FT(1e-7),   # cloud_riming
             FT(1e4),    # cloud_riming_number (positive magnitude)
             FT(5e-8),   # rain_riming
             FT(500.0),  # rain_riming_number (positive magnitude)
-            FT(300.0),  # rime_density_new
+            FT(300.0),  # new_rime_density
             FT(2e-8),   # shedding
             FT(100.0),  # shedding_number
             FT(1e-8),   # refreezing

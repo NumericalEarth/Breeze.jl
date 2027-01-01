@@ -17,6 +17,9 @@ function multirate_substepper(grid, ::AnelasticDynamics, prognostic_fields; kw..
     return nothing
 end
 
+# No acoustic loop is rolled, so the stage holds a plain index on ReactantState too
+stage_ref_value(::ReactantState, ::TwoRegisterStorage, ::RoundToNearest, ::Nothing, stage) = stage
+
 step_start_storage(grid, ::Nothing, tableau, relinearize_stages) = nothing
 
 multirate_post_loop_scalar_tendencies(::Nothing, post_loop_scalar_tendencies) = false
@@ -55,7 +58,7 @@ function single_column_multirate_stage!(model, Δt, dᵢ)
     Gⁿ = ts.Gⁿ
     prognostic = prognostic_fields(model)
 
-    rounding = stage_rounding(ts, ts.stage[])
+    rounding = stage_rounding(ts, ts.stage[].index)
 
     for (field_number, (u, u⁰, G)) in enumerate(zip(prognostic, U⁰, Gⁿ))
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, field_number)
@@ -80,11 +83,9 @@ Step forward a single-column `model` with anelastic dynamics one time step `Δt`
 method of a multirate infinitesimal step (see `single_column_multirate_stage!`).
 """
 function OceananigansTimeSteppers.time_step!(model::SingleColumnMultirateModel, Δt; callbacks=[])
-    ts = model.timestepper
-    ts.current_Δt[] = Δt
-    ts.next_stage[] = 1
-    maybe_prepare_first_time_step!(model, Δt, callbacks)
+    prepare_multirate_step!(model, Δt, callbacks)
 
+    ts = model.timestepper
     (; c, d) = ts.tableau
     s = length(d)
     tⁿ⁺¹ = next_time(model.clock, Δt)
@@ -92,27 +93,28 @@ function OceananigansTimeSteppers.time_step!(model::SingleColumnMultirateModel, 
     store_outer_step_state!(ts, model)
 
     for i in 1:s
-        ts.stage[] = i
         single_column_multirate_stage!(model, Δt, d[i])
 
         if i < s
-            ts.next_stage[] = i + 1
+            set_multirate_stage!(ts, i + 1, Δt)
             Δc = i == 1 ? c[1] : c[i] - c[i-1]
             tick_stage!(model.clock, Δc * Δt)
-            update_stage_state!(model, callbacks, i)
+            update_state!(model, callbacks; compute_tendencies = true)
             store_stage_increment!(ts, model, i, Δt)
         end
     end
 
-    ts.next_stage[] = 1
+    # The tendencies built at the end of the step feed stage 1 of the next, with the current Δt
+    set_multirate_stage!(ts, 1, Δt)
 
     corrected_Δt = time_difference_in_seconds(tⁿ⁺¹, model.clock.time)
     tick_stage!(model.clock, corrected_Δt, Δt)
 
     step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
-
+    # Apply the operator-split microphysics update exactly once per step, to the post-step state, then
+    # prepare the state the next step starts from, as every time stepper does.
     microphysics_model_update!(model.microphysics, model)
+    update_state!(model, callbacks; compute_tendencies = true)
     step_lagrangian_particles!(model, Δt)
 
     return nothing

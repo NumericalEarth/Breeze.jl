@@ -22,20 +22,20 @@
 ##### the interpolation stencil.
 #####
 
-using Oceananigans: architecture, instantiated_location
+using Oceananigans: architecture
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Utils: MultiRegionObject, getregion
 using Oceananigans.Fields: Field, ZeroField, interior, set!
-using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ,
+using Oceananigans.Operators: ∂xᶠᶜᶜ, ∂yᶜᶠᶜ, δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, ∂zᶜᶜᶠ, Δzᶜᶜᶜ, Δzᶠᶜᶜ, Δzᶜᶠᶜ,
                               ∂x_zᶠᶜᶜ, ∂y_zᶜᶠᶜ
-using Oceananigans.BoundaryConditions: fill_halo_regions!, fill_bottom_and_top_halo!, NormalFlowBoundaryCondition,
-                                      FieldBoundaryConditions, BoundaryCondition, MultiRegionCommunication
+using Oceananigans.BoundaryConditions: fill_halo_regions!, NormalFlowBoundaryCondition,
+                                      FieldBoundaryConditions
 using Oceananigans.Grids: halo_size, inflate_halo_size
 
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics, SlopeOutsideInterpolation,
                                               SlopeInsideInterpolation,
-                                              TerrainFollowingGrid, ∂z∂x, ∂z∂y, ℑzEᵃᵃᶜ
+                                              TerrainFollowingGrid, ∂z∂x, ∂z∂y, ℑzEᵃᵃᶜ, LinearDecay
 using Breeze.Thermodynamics: evaluate_profile, integrate_exner_column!, vertical_distance_to_face,
                              newton_hydrostatic_pressure, moist_reference_constants,
                              moist_hydrostatic_pressure, VaporEquivalentExponent
@@ -172,7 +172,7 @@ function compute_contravariant_velocity!(model::TerrainCompressibleModel)
     @apply_regionally launch!(arch, grid, :xyz,
             _compute_contravariant_velocity!,
             w̃, ρw̃,
-            grid, model.momentum, dynamics.dry_density)
+            grid, dynamics, model.momentum, dynamics.dry_density)
 
     # The terrain kinematic BC (w̃ = 0 at the surface) is enforced declaratively:
     # `ρw` carries a NormalFlow bottom BC ρw|₁ = slopeₓ·ρu + slopeᵧ·ρv (see
@@ -186,22 +186,11 @@ function compute_contravariant_velocity!(model::TerrainCompressibleModel)
     return nothing
 end
 
-@kernel function _compute_contravariant_velocity!(w̃, ρw̃, grid, momentum, density)
+@kernel function _compute_contravariant_velocity!(w̃, ρw̃, grid, dynamics, momentum, density)
     i, j, k = @index(Global, NTuple)
 
-    # Terrain slopes (∂z/∂x, ∂z/∂y)_r at (Center, Center, Face), from the grid
-    # operator (which carries the formulation decay).
-    slope_x = terrain_slope_x_ccf(i, j, k, grid)
-    slope_y = terrain_slope_y_ccf(i, j, k, grid)
-
-    # Momentum interpolated to (Center, Center, Face).
-    # ρu is at (Face, Center, Center) → ℑx then ℑz to (Center, Center, Face)
-    ρu_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, momentum.ρu)
-    ρv_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, momentum.ρv)
-    @inbounds ρw_ccf = momentum.ρw[i, j, k]
-
     # Contravariant vertical momentum (primary quantity)
-    ρw̃_ijk = ρw_ccf - slope_x * ρu_ccf - slope_y * ρv_ccf
+    ρw̃_ijk = transport_ρw(i, j, k, grid, dynamics, momentum.ρu, momentum.ρv, momentum.ρw)
 
     # Diagnose velocity from momentum for discrete consistency: ρ_face · w̃ ≡ ρw̃
     ρ_ccf = ℑzᵃᵃᶠ(i, j, k, grid, density)
@@ -262,6 +251,23 @@ end
     return ∂y_at_r - ∂y_z * ∂z_f
 end
 
+# The damped momentum feeds back on D through the divergence at constant height, A = D_h − D_z 𝒰, whose
+# norm grows with the steepness r = |∂x z| Δx / Δz of the coordinate surfaces: the explicit damping is
+# stable for α Δx² ‖A‖² ≲ 2, and ‖A‖² Δx² ≈ 4 (1 + r²). The scales are therefore limited by 1 / (1 + r²).
+# r is the height a surface changes by across a cell, in layer depths.
+horizontal_damping_scales(damping, grid, ::TerrainCompressibleDynamics) =
+    map(steepness_limited_scale, horizontal_damping_scales(damping, grid))
+
+@inline function κˣ(i, j, k, grid::TerrainFollowingGrid, s::SteepnessLimitedDampingScale, Δτ)
+    r = ∂x_zᶠᶜᶜ(i, j, k, grid) * Δxᶠᶜᶜ(i, j, k, grid) / Δzᶠᶜᶜ(i, j, k, grid)
+    return κˣ(i, j, k, grid, s.scale, Δτ) / (1 + r^2)
+end
+
+@inline function κʸ(i, j, k, grid::TerrainFollowingGrid, s::SteepnessLimitedDampingScale, Δτ)
+    r = ∂y_zᶜᶠᶜ(i, j, k, grid) * Δyᶜᶠᶜ(i, j, k, grid) / Δzᶜᶠᶜ(i, j, k, grid)
+    return κʸ(i, j, k, grid, s.scale, Δτ) / (1 + r^2)
+end
+
 # Divergence damping differentiates at constant physical height.
 @inline x_damping_gradient(i, j, k, grid::TerrainFollowingGrid, args...) = ∂xTᶠᶜᶜ(i, j, k, grid, args...)
 @inline y_damping_gradient(i, j, k, grid::TerrainFollowingGrid, args...) = ∂yTᶜᶠᶜ(i, j, k, grid, args...)
@@ -274,34 +280,84 @@ function initialize_vertical_momentum_perturbation!(substepper, model::TerrainCo
             substepper.momentum_perturbation.w,
             Uᴸ_outer.ρu, Uᴸ_outer.ρv, Uᴸ_outer.ρw,
             model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
-            grid, residual)
+            grid, model.dynamics, residual)
     return nothing
 end
 
-@kernel function _initialize_terrain_vertical_momentum_perturbation!(ρw̃′,
+@kernel function _initialize_terrain_vertical_momentum_perturbation!(ρw′,
                                                                      ρu_outer, ρv_outer, ρw_outer,
                                                                      ρu_stage, ρv_stage, ρw_stage,
-                                                                     grid, residual)
+                                                                     grid, dynamics, residual)
     i, j, k = @index(Global, NTuple)
-    ρw̃_outer = terrain_vertical_transport_momentum(i, j, k, grid,
-                                                    ρu_outer, ρv_outer, ρw_outer)
-    ρw̃_stage = terrain_vertical_transport_momentum(i, j, k, grid,
-                                                    ρu_stage, ρv_stage, ρw_stage)
-    @inbounds ρw̃′[i, j, k] = with_terrain_residual(ρw̃_outer - ρw̃_stage, i, j, k, grid, residual)
+    rewind = loop_vertical_momentum_rewind(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer,
+                                           ρu_stage, ρv_stage, ρw_stage)
+    @inbounds ρw′[i, j, k] = with_terrain_residual(i, j, k, grid, dynamics, rewind, residual)
 end
 
-# What the rounded start state lacks of the exact one (see `start_state_residual`), as a
-# contravariant momentum: the transform is linear.
-@inline with_terrain_residual(ρw̃′, i, j, k, grid, ::Nothing) = ρw̃′
-@inline with_terrain_residual(ρw̃′, i, j, k, grid, residual) =
-    ρw̃′ + terrain_vertical_transport_momentum(i, j, k, grid, residual.ρu, residual.ρv, residual.ρw)
+# The loop's vertical momentum is the Cartesian one. The bottom face holds no perturbation: the flux
+# through the ground is zero.
+@inline loop_vertical_momentum(i, j, k, grid, ::TerrainCompressibleDynamics, ρu, ρv, ρw) =
+    @inbounds ifelse(k == 1, zero(grid), ρw[i, j, k])
+
+# What the rounded start state lacks of the exact one (see `start_state_residual`)
+@inline with_terrain_residual(i, j, k, grid, dynamics, ρw′, ::Nothing) = ρw′
+@inline with_terrain_residual(i, j, k, grid, dynamics, ρw′, residual) =
+    ρw′ + loop_vertical_momentum(i, j, k, grid, dynamics, residual.ρu, residual.ρv, residual.ρw)
+
+@inline function terrain_flux_divergences(i, j, k, grid, dynamics::TerrainCompressibleDynamics, θᴸ, ρu′, ρv′)
+    # The terrain flux of each face once, for both divergences
+    M⁻ = terrain_momentum_flux(i, j, k, grid, dynamics, ρu′, ρv′)
+    M⁺ = terrain_momentum_flux(i, j, k + 1, grid, dynamics, ρu′, ρv′)
+    θ⁻ = ℑbzᵃᵃᶠ(i, j, k, grid, θᴸ)
+    θ⁺ = ℑbzᵃᵃᶠ(i, j, k + 1, grid, θᴸ)
+    Δz⁻¹ = Δz⁻¹ᶜᶜᶜ(i, j, k, grid)
+    ∂z_M = - (M⁺ - M⁻) * Δz⁻¹
+    ∂z_θM = - (θ⁺ * M⁺ - θ⁻ * M⁻) * Δz⁻¹
+    return ∂z_M, ∂z_θM
+end
+
+function integrate_terrain_flux!(::TerrainCompressibleDynamics, substepper, model)
+    fill_integrated_momentum_halos!(substepper, model)
+    Σ = substepper.time_averaged_velocities
+    @apply_regionally launch!(architecture(model.grid), model.grid, :xyz, _subtract_terrain_flux!,
+                              Σ.w, model.grid, model.dynamics, Σ.u, Σ.v)
+    return nothing
+end
+
+@kernel function _subtract_terrain_flux!(Σρw′, grid, dynamics, Σρu′, Σρv′)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Σρw′[i, j, k] -= terrain_momentum_flux(i, j, k, grid, dynamics, Σρu′, Σρv′)
+end
+
+# The terrain flux of the horizontal momentum perturbations at the interior z-faces, read without
+# halos like the rest of the substep loop.
+@inline function terrain_momentum_flux(i, j, k, grid, dynamics::TerrainCompressibleDynamics, ρu′, ρv′)
+    slope_x = terrain_slope_x_ccf(i, j, k, grid)
+    slope_y = terrain_slope_y_ccf(i, j, k, grid)
+    ρu′ᶜᶜᶠ = ℑzTᵃᵃᶠ(i, j, k, grid, ℑxTᶜᵃᵃ, ρu′)
+    ρv′ᶜᶜᶠ = ℑzTᵃᵃᶠ(i, j, k, grid, ℑyTᵃᶜᵃ, ρv′)
+    flux = slope_x * ρu′ᶜᶜᶠ + slope_y * ρv′ᶜᶜᶠ
+    interior_face = (k > 1) & (k < size(grid, 3) + 1)
+    return ifelse(interior_face, flux, zero(flux))
+end
+
+# The same flux at an interior face, from the horizontal averages of the levels below and above
+@inline function terrain_level_momentum(i, j, k, grid, ::TerrainCompressibleDynamics, ρu′, ρv′)
+    ρu′ᶜᶜᶜ = ℑxTᶜᵃᵃ(i, j, k, grid, ρu′)
+    ρv′ᶜᶜᶜ = ℑyTᵃᶜᵃ(i, j, k, grid, ρv′)
+    return (ρu = ρu′ᶜᶜᶜ, ρv = ρv′ᶜᶜᶜ)
+end
+
+@inline terrain_face_flux(i, j, k, grid, ::TerrainCompressibleDynamics, ρu′, ρv′, L⁻::NamedTuple, L⁺::NamedTuple) =
+    terrain_slope_x_ccf(i, j, k, grid) * (L⁻.ρu + L⁺.ρu) / 2 +
+    terrain_slope_y_ccf(i, j, k, grid) * (L⁻.ρv + L⁺.ρv) / 2
 
 fill_residual_halos!(residual::NamedTuple, model::TerrainCompressibleModel) = fill_residual_field_halos!(residual, model.grid)
 
 @inline function ∇ˣp′(i, j, k, grid,
                                                 dynamics::TerrainCompressibleDynamics,
                                                 ρθ′, Cᴸ)
-    stencil = dynamics.terrain_metrics.pressure_gradient_stencil
+    stencil = dynamics.terrain_metrics.terrain_discretization
     return terrain_x_linearized_pressure_gradient(i, j, k, grid, dynamics,
                                                   stencil, ρθ′, Cᴸ)
 end
@@ -309,7 +365,7 @@ end
 @inline function ∇ʸp′(i, j, k, grid,
                                                 dynamics::TerrainCompressibleDynamics,
                                                 ρθ′, Cᴸ)
-    stencil = dynamics.terrain_metrics.pressure_gradient_stencil
+    stencil = dynamics.terrain_metrics.terrain_discretization
     return terrain_y_linearized_pressure_gradient(i, j, k, grid, dynamics,
                                                   stencil, ρθ′, Cᴸ)
 end
@@ -329,6 +385,47 @@ end
 
 @inline terrain_slope_y_ccf(i, j, k, grid::TerrainFollowingGrid) =
     ℑyᵃᶜᵃ(i, j, k, grid, ∂z∂y, Face())
+
+# κ = θ s² / ω² of the added mass at the z-face k (`TerrainAddedMass`), s² the squared slope there
+@inline squared_slope_ccf(i, j, k, grid) = terrain_slope_x_ccf(i, j, k, grid)^2 + terrain_slope_y_ccf(i, j, k, grid)^2
+
+# Over terrain whose z-faces are nowhere steeper than `added_mass_slope_threshold` the column solve
+# takes no added mass, and its kernels are those of flat ground.
+function steep_terrain(grid::TerrainFollowingGrid, ω)
+    squared_slope = KernelFunctionOperation{Center, Center, Face}(squared_slope_ccf, grid)
+    sqrt(maximum(squared_slope)) > added_mass_slope_threshold(ω) || return nothing
+    return SteepTerrain()
+end
+
+@inline added_mass_ratio(i, j, k, grid::TerrainFollowingGrid, a::TerrainAddedMass) =
+    a.ratio * squared_slope_ccf(i, j, k, grid)
+
+"""
+$(TYPEDEF)
+
+The added mass of a column under `LinearDecay`, where the slope of a face is that of the ground
+times 1 − r / H: `ground` is κ for the slope of the ground and `inverse_top` is 1 / H, so a
+level takes its κ from the reference height of its face alone.
+"""
+struct ColumnAddedMass{FT}
+    ground :: FT
+    inverse_top :: FT
+    forward_weight :: FT
+end
+
+@inline column_added_mass(i, j, grid::TerrainFollowingGrid, a::TerrainAddedMass) =
+    column_added_mass(i, j, grid, grid.z.formulation, a)
+
+@inline column_added_mass(i, j, grid, formulation, a::TerrainAddedMass) = a
+
+@inline function column_added_mass(i, j, grid, formulation::LinearDecay, a::TerrainAddedMass)
+    slope_x = ℑxᶜᵃᵃ(i, j, 1, grid, formulation.∂x_h)
+    slope_y = ℑyᵃᶜᵃ(i, j, 1, grid, formulation.∂y_h)
+    return ColumnAddedMass(a.ratio * (slope_x^2 + slope_y^2), 1 / formulation.z_top, a.forward_weight)
+end
+
+@inline added_mass_ratio(i, j, k, grid::TerrainFollowingGrid, a::ColumnAddedMass) =
+    a.ground * (1 - rnode(k, grid, Face()) * a.inverse_top)^2
 
 #####
 ##### Bottom kinematic boundary condition for ρw (declarative, dispatch-selected)
@@ -359,51 +456,23 @@ end
 # grids get the kinematic normal-flow BC; every other grid keeps the BCs it was given
 # (impenetrable bottom by default). The terrain BC sets only the bottom; the top
 # (impenetrable lid) and horizontal sides take their usual regularised defaults.
+terrain_ρw_boundary_conditions(grid, ρw_bcs, dynamics) = terrain_ρw_boundary_conditions(grid, ρw_bcs)
 terrain_ρw_boundary_conditions(grid, ρw_bcs) = ρw_bcs
-terrain_ρw_boundary_conditions(::TerrainFollowingGrid, ρw_bcs) = kinematic_bottom_ρw_boundary_conditions(ρw_bcs)
+terrain_ρw_boundary_conditions(::TerrainFollowingGrid, ρw_bcs) =
+    terrain_bottom_condition(ρw_bcs, terrain_kinematic_bottom_ρw)
 
-kinematic_bottom_ρw_boundary_conditions(ρw_bcs) =
+terrain_bottom_condition(ρw_bcs, condition) =
     FieldBoundaryConditions(; west = ρw_bcs.west, east = ρw_bcs.east,
                               south = ρw_bcs.south, north = ρw_bcs.north,
-                              bottom = NormalFlowBoundaryCondition(terrain_kinematic_bottom_ρw; discrete_form = true),
+                              bottom = NormalFlowBoundaryCondition(condition; discrete_form = true),
                               top = ρw_bcs.top, immersed = ρw_bcs.immersed)
 
-# On a `MultiRegionGrid` (e.g. Yin-Yang panels with terrain) the boundary conditions are held per
-# panel, so the kinematic bottom is installed panel by panel and the panel-seam conditions are kept.
-kinematic_bottom_ρw_boundary_conditions(ρw_bcs::MultiRegionObject) =
-    construct_regionally(kinematic_bottom_ρw_boundary_conditions, ρw_bcs)
-
-# ρw̃ = ρw - slopeₓ·ρu - slopeᵧ·ρv, so the force on ρw̃ collects the horizontal pressure forces *as
-# they act on ρu and ρv*: each gradient is weighted by qᵈ at its own x/y face, then interpolated.
-# Weighting after the interpolation would put the contravariant projection out of step with the
-# ρu and ρv updates.
-@inline dry_mass_weightedᶠᶜᶜ(i, j, k, grid, dynamics, gradient, args...) =
-    AtmosphereModels.dynamics_mass_fractionᶠᶜᶜ(i, j, k, grid, dynamics) * gradient(i, j, k, grid, dynamics, args...)
-
-@inline dry_mass_weightedᶜᶠᶜ(i, j, k, grid, dynamics, gradient, args...) =
-    AtmosphereModels.dynamics_mass_fractionᶜᶠᶜ(i, j, k, grid, dynamics) * gradient(i, j, k, grid, dynamics, args...)
-
-@inline function terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
-    slope_x = terrain_slope_x_ccf(i, j, k, grid)
-    slope_y = terrain_slope_y_ccf(i, j, k, grid)
-    ∂x_p_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, dry_mass_weightedᶠᶜᶜ, dynamics, stage_x_pressure_gradient, ∇pᴸ)
-    ∂y_p_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, dry_mass_weightedᶜᶠᶜ, dynamics, stage_y_pressure_gradient, ∇pᴸ)
-    return slope_x * ∂x_p_ccf + slope_y * ∂y_p_ccf
-end
-
-# The same slope correction for the perturbation pressure, subtracted in `vertical_pressure_force′`.
-@inline function terrain_horizontal_linearized_pressure_gradient_correction(i, j, k, grid,
-                                                                            dynamics::TerrainCompressibleDynamics,
-                                                                            ρθ′, Cᴸ)
-    slope_x = terrain_slope_x_ccf(i, j, k, grid)
-    slope_y = terrain_slope_y_ccf(i, j, k, grid)
-    ∂x_p′_ccf = ℑzTᵃᵃᶠ(i, j, k, grid, ℑxTᶜᵃᵃ, dry_mass_weightedᶠᶜᶜ, dynamics, ∇ˣp′, ρθ′, Cᴸ)
-    ∂y_p′_ccf = ℑzTᵃᵃᶠ(i, j, k, grid, ℑyTᵃᶜᵃ, dry_mass_weightedᶜᶠᶜ, dynamics, ∇ʸp′, ρθ′, Cᴸ)
-    return slope_x * ∂x_p′_ccf + slope_y * ∂y_p′_ccf
-end
+# On a `MultiRegionGrid` the boundary conditions are held per panel.
+terrain_bottom_condition(ρw_bcs::MultiRegionObject, condition) =
+    construct_regionally(terrain_bottom_condition, ρw_bcs, condition)
 
 # The vertical gradient of the perturbation pressure, read without halos like the rest of the
-# substep loop; `vertical_pressure_force′` weights it by qᵈ and subtracts the slope correction.
+# substep loop; `vertical_pressure_force′` weights it by qᵈ.
 @inline ∇ᶻp′(i, j, k, grid, dynamics::TerrainCompressibleDynamics, ρθ′, Cᴸ) =
     ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
 
@@ -466,28 +535,25 @@ end
                                                ρu_stage, ρv_stage, ρw_stage)
 end
 
-# Convert the substepped contravariant momentum ρw̃ᵐ⁺ = ρw̃ᴸ + ρw̃′ back to Cartesian ρw.
-# The stage-base horizontal momenta cancel algebraically, since ℑ is linear:
-#
-#   ρw = (ρw̃ᴸ + ρw̃′) + slopeₓ ℑ(ρuᴸ + ρu′) + slopeᵧ ℑ(ρvᴸ + ρv′)
-#      = (ρwᴸ − slopeₓ ℑρuᴸ − slopeᵧ ℑρvᴸ) + ρw̃′ + slopeₓ ℑ(ρuᴸ + ρu′) + slopeᵧ ℑ(ρvᴸ + ρv′)
-#      = ρwᴸ + ρw̃′ + slopeₓ ℑρu′ + slopeᵧ ℑρv′
-#
-# with ρw̃ᴸ = `terrain_vertical_transport_momentum` of the same stage-entry momenta that
-# `_initialize_terrain_vertical_momentum_perturbation!` used as the base for ρw̃′. The base ρw
-# arrives as a value rather than a field because `_recover_full_state!` writes the same momentum
-# fields it reads as the stage base; keeping them out of this signature keeps them out of reach
-# of a stencil.
-@inline function acoustic_recovered_vertical_momentum(i, j, k, grid,
-                                                      dynamics::TerrainCompressibleDynamics,
-                                                      ρwᴸ_ccf, ρu′, ρv′, ρw̃′)
-    slope_x = terrain_slope_x_ccf(i, j, k, grid)
-    slope_y = terrain_slope_y_ccf(i, j, k, grid)
+# The Cartesian ρw a stage recovers, from the stage-entry value `ρwᴸ_ccf` and the loop's perturbation.
+# At the bottom face, where (ρw)′ = 0, it is the kinematic momentum of the flow along the ground: the
+# terrain flux of the horizontal perturbations is added to the stage-entry value. The base ρw arrives as
+# a value rather than a field because `_recover_full_state!` writes the same momentum fields it reads as
+# the stage base; keeping them out of this signature keeps them out of reach of a stencil.
+@inline function acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics::TerrainCompressibleDynamics,
+                                                      ρwᴸ_ccf, ρu′, ρv′, ρw′)
+    bottom = recovered_bottom_momentum(i, j, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+    return @inbounds ifelse(k == 1, bottom, ρwᴸ_ccf + ρw′[i, j, k])
+end
 
-    ρu′ᶜᶜᶠ = ℑzTᵃᵃᶠ(i, j, k, grid, ℑxTᶜᵃᵃ, ρu′)
-    ρv′ᶜᶜᶠ = ℑzTᵃᵃᶠ(i, j, k, grid, ℑyTᵃᶜᵃ, ρv′)
+@inline function recovered_bottom_momentum(i, j, grid, ::TerrainCompressibleDynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+    slope_x = terrain_slope_x_ccf(i, j, 1, grid)
+    slope_y = terrain_slope_y_ccf(i, j, 1, grid)
 
-    @inbounds return (ρwᴸ_ccf + ρw̃′[i, j, k] + slope_x * ρu′ᶜᶜᶠ + slope_y * ρv′ᶜᶜᶠ)
+    ρu′ᶜᶜᶠ = ℑzTᵃᵃᶠ(i, j, 1, grid, ℑxTᶜᵃᵃ, ρu′)
+    ρv′ᶜᶜᶠ = ℑzTᵃᵃᶠ(i, j, 1, grid, ℑyTᵃᶜᵃ, ρv′)
+
+    @inbounds return ρwᴸ_ccf + ρw′[i, j, 1] + slope_x * ρu′ᶜᶜᶠ + slope_y * ρv′ᶜᶜᶠ
 end
 
 function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubstepper,
@@ -505,56 +571,27 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
         β_stage == 1 ? substepper.final_stage_vertical_pressure_tendency_factor :
         substepper.vertical_pressure_tendency_factor
 
-    # The kernel reads Gⁿρu and Gⁿρv at face i + 1 and j + 1. On periodic dimensions that face is the
-    # image of face 1, so a local halo fill provides it; seams between ranks or Yin-Yang panels are computed
-    # instead (see `horizontal_momentum_tendency_kernel_parameters`), so no halos are communicated here. The fill
-    # comes after the boundary-flux and closure tendencies are added, so the image includes them.
-    fill_local_tendency_halos!(Gⁿ.ρu)
-    fill_local_tendency_halos!(Gⁿ.ρv)
-
-    # The stage-entry pressure gradient, frozen over the stage: computed once here, at the faces
-    # where the momentum tendencies are (including the seams between ranks), and read by this kernel
-    # (at face i + 1, j + 1, with periodic images from a local halo fill) and by every substep.
+    # The stage-entry pressure gradient, frozen over the stage: computed once here and read by every substep.
     ∇pᴸ = substepper.stage_pressure_gradient
-    x_parameters, y_parameters = AtmosphereModels.horizontal_momentum_tendency_kernel_parameters(model)
-    @apply_regionally launch!(arch, grid, x_parameters, _compute_stage_x_pressure_gradient!, ∇pᴸ.x, grid, dynamics)
-    @apply_regionally launch!(arch, grid, y_parameters, _compute_stage_y_pressure_gradient!, ∇pᴸ.y, grid, dynamics)
-    fill_local_tendency_halos!(∇pᴸ.x)
-    fill_local_tendency_halos!(∇pᴸ.y)
+    @apply_regionally launch!(arch, grid, :xyz, _compute_stage_x_pressure_gradient!, ∇pᴸ.x, grid, dynamics)
+    @apply_regionally launch!(arch, grid, :xyz, _compute_stage_y_pressure_gradient!, ∇pᴸ.y, grid, dynamics)
+    impose_ground_constraint_on_stage_forces!(grid, dynamics, ∇pᴸ, g, vertical_pressure_tendency_factor)
 
     @apply_regionally launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
             substepper.slow_vertical_momentum_tendency,
-            Gⁿ.ρu, Gⁿ.ρv, Gⁿ.ρw,
+            Gⁿ.ρw,
             dynamics.pressure,
             dynamics.total_density,
             reference_pressure_field(dynamics.reference_state),
             reference_density_field(dynamics.reference_state),
             model.momentum.ρw,
-            grid, dynamics, g, vertical_pressure_tendency_factor, substepper.sponge, direction, ∇pᴸ)
+            grid, dynamics, g, vertical_pressure_tendency_factor, substepper.sponge, direction)
 
     return nothing
 end
 
-# The local halos of a horizontal momentum tendency, before `_assemble_terrain_slow_vertical_momentum_tendency!` reads it.
-fill_local_tendency_halos!(G) = fill_local_tendency_halos!(G, G.boundary_conditions)
-fill_local_tendency_halos!(G, boundary_conditions) = fill_halo_regions!(G; only_local_halos=true)
-
-# One panel of a connected multi-region grid, such as a Yin-Yang panel: all four horizontal sides are seams with the
-# other panels, held as `MultiRegionCommunication` conditions that only the multi-region fill of the whole field can serve
-# (filled on the panel alone, they index buffers the panel does not have). This function runs panel by panel, and its
-# kernel needs no horizontal halo there: face N + 1 of a seam is computed by the tendency kernels (see
-# `extended_tendency_faces`). So, as the Yin-Yang fill of Oceananigans does for each panel, only the bottom and top are filled.
-const SeamBoundaryCondition = BoundaryCondition{<:MultiRegionCommunication}
-const PanelBoundaryConditions = FieldBoundaryConditions{<:SeamBoundaryCondition, <:SeamBoundaryCondition,
-                                                        <:SeamBoundaryCondition, <:SeamBoundaryCondition}
-
-fill_local_tendency_halos!(G, boundary_conditions::PanelBoundaryConditions) =
-    fill_bottom_and_top_halo!(G.data, boundary_conditions, G.indices, instantiated_location(G), G.grid)
-
-# `_assemble_terrain_slow_vertical_momentum_tendency!` averages Gρu and Gρv onto cell centers, so
-# it reads them at face i + 1 and j + 1. Where that face is a seam between ranks, no interior launch
-# computes it, so the momentum tendencies are computed there too. Periodic images are filled as
-# halos in `assemble_slow_vertical_momentum_tendency!`.
+# The momentum tendencies are also computed at face N + 1 where it is a seam between ranks, so that a
+# rank holds them at both faces of each of its cells. No interior launch computes them there.
 function AtmosphereModels.horizontal_momentum_tendency_kernel_parameters(model::TerrainCompressibleModel)
     grid = model.grid
     return (tendency_kernel_parameters(grid, Face(), Center()),
@@ -598,39 +635,28 @@ end
     @inbounds ∂y_p[i, j, k] = AtmosphereModels.y_pressure_gradient(i, j, k, grid, dynamics)
 end
 
-@kernel function _assemble_terrain_slow_vertical_momentum_tendency!(Gˢρw̃,
-                                                                    Gⁿρu, Gⁿρv, Gⁿρw,
+impose_ground_constraint_on_stage_forces!(grid, dynamics, pressure, g, factor) = nothing
+
+@kernel function _assemble_terrain_slow_vertical_momentum_tendency!(Gˢρw, Gⁿρw,
                                                                     pᴸ, ρᴸ, pᵣ, ρᵣ, ρwᴸ,
                                                                     grid::TerrainFollowingGrid, dynamics, g,
                                                                     vertical_pressure_tendency_factor,
-                                                                    sponge, direction, ∇pᴸ)
+                                                                    sponge, direction)
     i, j, k = @index(Global, NTuple)
-
-    slope_x = terrain_slope_x_ccf(i, j, k, grid)
-    slope_y = terrain_slope_y_ccf(i, j, k, grid)
-    Gⁿρu_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, Gⁿρu)
-    Gⁿρv_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, Gⁿρv)
 
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
     ∂z_p′ = terrain_vertical_pressure_gradient(i, j, k, grid, pᴸ, pᵣ)
     ρ′ᶜᶜᶠ = terrain_vertical_buoyancy_density(i, j, k, grid, ρᴸ, ρᵣ)
-    horizontal_slow_tendency = slope_x * Gⁿρu_ccf + slope_y * Gⁿρv_ccf
-    horizontal_pressure_gradient = terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
-    # Rayleigh damping of the stage-entry momentum; the acoustic perturbation half is in the column
-    # tridiag. The damped variable is the **Cartesian** ρw, even though this tendency drives ρw̃:
-    # ∂t(ρw̃) = ∂t(ρw) − slopeₓ ∂t(ρu) − slopeᵧ ∂t(ρv), so asking for ∂t(ρw) ⊃ −γ ρw puts −γ ρwᴸ
-    # here. Damping ρw̃ᴸ instead would be wrong by the mean flow: a horizontally uniform wind over
-    # sloping coordinate surfaces has ρw = 0 but ρw̃ = −slope·ρu ≠ 0 (0.4 m s⁻¹ of w̃ at 10 km for
-    # the Schär case), so it would drive the mean flow to follow the coordinate surfaces and radiate
-    # a spurious terrain-locked stationary wave out of the sponge layer. The perturbation half is
-    # unaffected: (ρw̃)′ carries no mean-flow offset, since the offset lives entirely in ρw̃ᴸ.
+    # Rayleigh damping of the stage-entry Cartesian momentum; the acoustic perturbation half is in the
+    # column tridiag. Damping the contravariant momentum instead would be wrong by the mean flow: a
+    # horizontally uniform wind over sloping coordinate surfaces has ρw = 0 but ρw̃ = −slope·ρu ≠ 0
+    # (0.4 m s⁻¹ of w̃ at 10 km for the Schär case), so it would drive the mean flow to follow the
+    # coordinate surfaces and radiate a spurious terrain-locked stationary wave out of the sponge layer.
     sponge_tendency = sponge_slow_tendency(i, j, k, grid, sponge, ρwᴸ, direction)
 
-    @inbounds Gˢρw̃[i, j, k] = (Gⁿρw[i, j, k] -
-                                horizontal_slow_tendency -
-                                qᵈ * (vertical_pressure_tendency_factor * ∂z_p′ + g * ρ′ᶜᶜᶠ) +
-                                horizontal_pressure_gradient +
-                                sponge_tendency) * (k > 1)
+    @inbounds Gˢρw[i, j, k] = (Gⁿρw[i, j, k] -
+                               qᵈ * (vertical_pressure_tendency_factor * ∂z_p′ + g * ρ′ᶜᶜᶠ) +
+                               sponge_tendency) * (k > 1)
 end
 
 @inline terrain_vertical_pressure_gradient(i, j, k, grid, p, ::Nothing) =
@@ -676,7 +702,7 @@ end
 @inline reference_density_field(ref::ExnerReferenceState) = ref.density
 
 @inline function AtmosphereModels.x_pressure_gradient(i, j, k, grid, d::TerrainCompressibleDynamics)
-    stencil = d.terrain_metrics.pressure_gradient_stencil
+    stencil = d.terrain_metrics.terrain_discretization
     return terrain_x_pressure_gradient(i, j, k, grid, d, stencil, reference_pressure_field(d.reference_state))
 end
 
@@ -729,7 +755,7 @@ end
 ##### Y-direction pressure gradient
 
 @inline function AtmosphereModels.y_pressure_gradient(i, j, k, grid, d::TerrainCompressibleDynamics)
-    stencil = d.terrain_metrics.pressure_gradient_stencil
+    stencil = d.terrain_metrics.terrain_discretization
     return terrain_y_pressure_gradient(i, j, k, grid, d, stencil, reference_pressure_field(d.reference_state))
 end
 
@@ -788,7 +814,7 @@ end
 @inline remainder_x_gradient(i, j, k, grid, stencil, args...) = terrain_x_gradient(i, j, k, grid, stencil, args...)
 @inline remainder_y_gradient(i, j, k, grid, stencil, args...) = terrain_y_gradient(i, j, k, grid, stencil, args...)
 
-pressure_gradient_stencil(dynamics::TerrainCompressibleDynamics) = dynamics.terrain_metrics.pressure_gradient_stencil
+terrain_discretization(dynamics::TerrainCompressibleDynamics) = dynamics.terrain_metrics.terrain_discretization
 
 @inline remainder_location(::SEFR{Val{:x}}) = (Face(), Center(), Center())
 @inline remainder_location(::SEFR{Val{:y}}) = (Center(), Face(), Center())
@@ -818,6 +844,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::TerrainCompressibleM
     ρw̃ = model.dynamics.contravariant_vertical_momentum
 
     @apply_regionally launch!(arch, grid, :xyz, _compute_terrain_density_tendency!, Gρ, grid, model.momentum, ρw̃)
+    impose_ground_constraint_on_slow_tendencies!(model, model.dynamics)
 
     return nothing
 end

@@ -184,7 +184,7 @@ import Breeze.AtmosphereModels as AM
 
         # Momentum and thermodynamic-variable AIVA with the acoustic substepper: the implicit
         # remainder is applied once per RK stage after the substep loop
-        # (`implicit_substep!`). Below the CFL threshold the flux scale is 1 and the
+        # (`acoustic_stage_implicit_solves!`). Below the CFL threshold the flux scale is 1 and the
         # implicit velocity is 0, so the adaptive scheme must reproduce the explicit one.
         θᵢ(x, y, z) = 300 + 2 * exp(-((x-4kilometers)^2 + (y-4kilometers)^2 + (z-4kilometers)^2) / (2*(1kilometers)^2))
 

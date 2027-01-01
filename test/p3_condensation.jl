@@ -14,7 +14,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, PrescribedStatistics,
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties, GridMeanCondensation,
                                                        SubgridCondensation, P3MicrophysicalState, CloudDroplets,
                                                        compute_p3_process_rates, p3_state_tendencies,
-                                                       p3_phase_relaxation_rates, diagnose_cloud_dsd,
+                                                       p3_phase_relaxation_rates, diagnose_cloud_size_distribution,
                                                        subgrid_vapor_excess_correlation, air_transport_properties
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, saturation_specific_humidity, PlanarLiquidSurface, density
@@ -215,7 +215,7 @@ end
     @test 1 < 1 / ω.ωᶜ < 30
 
     # The formula
-    dsd = diagnose_cloud_dsd(p3, qᶜˡ, N / ρ, ρ)
+    dsd = diagnose_cloud_size_distribution(p3, qᶜˡ, N / ρ, ρ)
     r̄ = (dsd.μᶜˡ + 1) / (2 * dsd.λᶜˡ)
     T = temperature(𝒰, constants)
     Dᵛ = air_transport_properties(T, Breeze.Thermodynamics.air_pressure(𝒰, constants), constants).Dᵛ
@@ -454,8 +454,8 @@ end
     qᵛ⁺ = saturation_specific_humidity(T, 1.1, constants, PlanarLiquidSurface())
     qᵛ = qᵛ⁺ - 3e-4
     Δt = 10.0
-    limit(cond, ccn, rain_cond, rain_evap, Γ...) =
-        limit_vapor_rates(cond, ccn, 0.0, rain_cond, rain_evap, 0.0, 0.0, 0.0, 0.0, 0.0,
+    limit(condensation, ccn, rain_condensation, rain_evaporation, Γ...) =
+        limit_vapor_rates(condensation, ccn, 0.0, rain_condensation, rain_evaporation, 0.0, 0.0, 0.0, 0.0, 0.0,
                           qᵛ, qᵛ⁺, T, P, qᵛ, constants, Δt, 273.15, 0.0, 0.0, Γ...)
 
     # `nothing` is the grid-mean limiter, bitwise
@@ -464,16 +464,16 @@ end
     # Grid mean: no condensation in a subsaturated cell. With Γ: condensation up to the cloud's cap,
     # shared with the seed mass, and rain evaporation capped by the grid-mean deficit as before
     plain = limit(1e-3, 1e-4, 1e-4, 1e-3)
-    @test plain.cond == 0 && plain.ccn_activation_mass == 0 && plain.rain_cond == 0
+    @test plain.condensation == 0 && plain.ccn_activation_mass == 0 && plain.rain_condensation == 0
     subgrid = limit(1e-3, 1e-4, 1e-4, 1e-3, 5e-4)
-    @test subgrid.cond > 0 && subgrid.ccn_activation_mass > 0
-    @test subgrid.cond / subgrid.ccn_activation_mass ≈ 10
-    @test subgrid.rain_cond == 0
-    @test subgrid.rain_evap === plain.rain_evap
+    @test subgrid.condensation > 0 && subgrid.ccn_activation_mass > 0
+    @test subgrid.condensation / subgrid.ccn_activation_mass ≈ 10
+    @test subgrid.rain_condensation == 0
+    @test subgrid.rain_evaporation === plain.rain_evaporation
 
     # Cloud evaporation is capped by the deficit that cloud liquid sees
-    @test limit(-1e-3, 0.0, 0.0, 0.0, 5e-4).cond == 0
-    @test limit(-1e-3, 0.0, 0.0, 0.0, 1e-4).cond ≈ limit(-1e-3, 0.0, 0.0, 0.0).cond * 2 / 3
+    @test limit(-1e-3, 0.0, 0.0, 0.0, 5e-4).condensation == 0
+    @test limit(-1e-3, 0.0, 0.0, 0.0, 1e-4).condensation ≈ limit(-1e-3, 0.0, 0.0, 0.0).condensation * 2 / 3
 end
 
 # Runtime activity: on Julia 1.11 Enzyme cannot prove statically that the rebuilt scheme's constant storage is inactive

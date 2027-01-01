@@ -201,15 +201,21 @@ does not stay uniform. Built after each stage's own loop, from its mean mass flu
 do, their fluxes are exactly ``q / (1 - q)`` times the dry-mass flux the stage applied, and a
 uniform mass fraction stays uniform to round-off. This is the default of
 [`MultirateInfinitesimalStep`](@ref); [`AcousticRungeKutta3`](@ref) builds them between stages
-unless `post_loop_scalar_tendencies = true`. Under
-a multirate infinitesimal step the whole post-loop tendency, advection included, is recombined
+unless `post_loop_scalar_tendencies = true`.
+
+With `post_loop_scalar_tendencies = false`, MIS updates diagnostics at the end of the step
+and builds the first stage's tendencies at the beginning of the next step. This lets
+microphysics use the new step size even when it changes. The tendency callbacks run
+once per stage, after that stage's tendencies are built.
+
+Under a multirate infinitesimal step the whole post-loop tendency, advection included, is recombined
 across stages with the tableau like any other slow tendency. Leaving the advective part at weight
 one from the current stage would keep the fluxes paired with continuity's, but it integrates
 advection with a first-order, anti-diffusive method that amplifies scalars at every Courant
 number. Recombined, the tendencies of earlier stages carry the mass fluxes ``F_j`` of those stages'
 loops, while stage ``i`` moves the dry air with ``d_i F_i``. Each stage therefore transports the
 water and the tracers with the mass flux ``F_j + R_j``,
-``R_j = \sum_{k \le j} W_{jk} F_k``, ``W = β^{-1} \mathrm{diag}(d) - I``, for which the recombined
+``R_j = \sum_{k \le j} Ξ_{jk} F_k``, ``Ξ = β^{-1} \mathrm{diag}(d) - I``, for which the recombined
 fluxes carry the stage's own: ``\sum_j β_{ij} (F_j + R_j) = d_i F_i``. With it the stage applies
 exactly its own mass flux to a uniform mass fraction, which stays uniform to round-off with every
 coefficient set. ``F_j + R_j`` is the slow mass flux that the stages would recombine into the dry
@@ -440,63 +446,57 @@ what makes each stage's substep system linear.
 
 ### Terrain-following fast acoustic system
 
-When [`CompressibleDynamics`](@ref) is given terrain metrics, the acoustic substep loop
-uses the contravariant vertical momentum ``ρ\tilde{w}`` for transport through
-``\zeta``-surfaces. The perturbation stored in the substepper's vertical momentum slot is
+When [`CompressibleDynamics`](@ref) is given terrain metrics, mass and heat cross the
+``\zeta``-surfaces with the contravariant vertical momentum
 
 ```math
-(ρ\tilde{w})' =
-\left[ρw - \left(\frac{\partial z}{\partial x}\right)_\zeta ρu
-          - \left(\frac{\partial z}{\partial y}\right)_\zeta ρv \right]
--
-\left[ρw - \left(\frac{\partial z}{\partial x}\right)_\zeta ρu
-          - \left(\frac{\partial z}{\partial y}\right)_\zeta ρv \right]^L .
+ρ\tilde{w} = ρw - ρ\hat{w} , \qquad
+ρ\hat{w} = \left(\frac{\partial z}{\partial x}\right)_\zeta ρu
+             + \left(\frac{\partial z}{\partial y}\right)_\zeta ρv ,
 ```
 
-The horizontally explicit momentum update still advances Cartesian momenta ``(ρu)'`` and
-``(ρv)'``, but the pressure-gradient operator is the terrain-aware physical gradient
-``(\partial p / \partial x)_z`` and ``(\partial p / \partial y)_z`` described in
-[Terrain-following coordinates](@ref Terrain-following-section). The mass and thermodynamic
-fast equations use the contravariant vertical perturbation flux:
+where ``ρ\hat{w}`` is the terrain momentum flux: what the horizontal momentum carries through the
+sloping surfaces. The acoustic substep loop advances the Cartesian perturbations ``(ρu)'``, ``(ρv)'``
+and ``(ρw)'``, and diagnoses ``ρ\hat{w}`` from the horizontal momentum.
+
+The horizontally explicit update advances ``(ρu)'`` and ``(ρv)'`` first, with the terrain-aware
+physical pressure gradient ``(\partial p / \partial x)_z`` and ``(\partial p / \partial y)_z``
+described in [Terrain-following coordinates](@ref Terrain-following-section). The mass and
+thermodynamic fast equations then take the divergence of the updated horizontal momentum at
+constant height:
 
 ```math
 \begin{aligned}
-∂_τ ρ'    &+ ∂_x(ρu)' + ∂_y(ρv)' + ∂_\zeta (ρ\tilde{w})' = G^s_ρ , \\
+∂_τ ρ'    &+ ∂_x(ρu)' + ∂_y(ρv)' - ∂_\zeta (ρ\hat{w})' + ∂_\zeta (ρw)' = G^s_ρ , \\
 ∂_τ (ρθ)' &+ ∂_x\!\left(θ^L (ρu)'\right)
             + ∂_y\!\left(θ^L (ρv)'\right)
-            + ∂_\zeta\!\left(θ^L (ρ\tilde{w})'\right) = G^s_{ρθ}.
+            - ∂_\zeta\!\left(θ^L (ρ\hat{w})'\right)
+            + ∂_\zeta\!\left(θ^L (ρw)'\right) = G^s_{ρθ} ,
 \end{aligned}
 ```
 
-The vertical acoustic equation is projected onto the same contravariant
-momentum. With static terrain slopes, the pressure part of the fast force is
+where ``(ρ\hat{w})'`` is the terrain momentum flux of ``(ρu)'`` and ``(ρv)'`` at the interior faces.
+It has the weight of the whole substep, like the horizontal divergence, and only ``(ρw)'`` is
+off-centered. The pressure part of the fast vertical force is ``q^d \, \partial_\zeta p'``, as
+without terrain: no horizontal pressure gradient is evaluated at vertical faces. The slow vertical
+tendency is likewise the Cartesian one. The vertically implicit column solve is therefore the
+tridiagonal solve of the height-coordinate system, and a column reads the pressure of its neighbours
+only in the explicit update of the horizontal momentum. With
+`terrain_discretization = AdjointPressureFlux()` and a centered solve (`forward_weight = 0.5`) without
+damping, a substep conserves a discrete acoustic energy.
 
-```math
-q^d \, \partial_\zeta p'
-- \left(\frac{\partial z}{\partial x}\right)_\zeta q^d \, \partial_x p'
-- \left(\frac{\partial z}{\partial y}\right)_\zeta q^d \, \partial_y p' ,
-```
-
-where each ``q^d`` sits at the face of the momentum component whose force it converts — the
-horizontal ones exactly as they enter the ``(ρu)'`` and ``(ρv)'`` updates, so the contravariant
-projection stays in step with them.
-
-The slow vertical tendency is projected consistently as the Cartesian
-vertical-momentum slow tendency minus the slope-weighted horizontal slow
-tendencies, plus the slope-weighted frozen horizontal pressure gradients.
-This prevents the recovery step below from adding a spurious slope times
-horizontal momentum update to the Cartesian ``ρw`` tendency.
-
-The vertically implicit column solve remains a tridiagonal solve in the contravariant
-vertical-momentum perturbation. After the solve, Breeze recovers the Cartesian vertical
-momentum needed by the rest of the model through
-
-```math
-(ρw)^{τ+Δτ} =
-(ρ\tilde{w})^{τ+Δτ}
-+ \left(\frac{\partial z}{\partial x}\right)_\zeta (ρu)^{τ+Δτ}
-+ \left(\frac{\partial z}{\partial y}\right)_\zeta (ρv)^{τ+Δτ}.
-```
+The loop between the horizontal momentum and the pressure is explicit, and over a slope ``s`` it sees the
+horizontal wavenumber ``k - s m`` of a wave with vertical wavenumber ``m``. With the sound speed ``c`` and
+the `forward_weight` ``ω``, such a wave is stable where ``a^2 ≤ 4 + (2ω - 1)^2 b^2``, with
+``a = c Δτ (k - s m)`` and ``b = c Δτ m``: thin layers over steep slopes would limit the substep. Where
+a slope anywhere on the grid exceeds ``(2ω - 1)/2``, the column solve therefore takes a part
+``s^2 b^2 / 2`` of the terrain stiffness implicitly, as an added mass that multiplies the elastic entries of
+its matrix by ``1 + s^2 / (2 ω^2)``. The condition becomes ``a^2 ≤ 4 + \left[(2ω - 1)^2 + 2 s^2\right] b^2``,
+which holds for every ``m`` and ``s`` while the horizontal acoustic Courant number ``c Δτ k`` is at most
+``\sqrt{2}``. The added mass introduces no damping; the discrete acoustic energy gains a term that is
+quadratic in the vertical pressure gradient. The horizontal divergence damping is limited over steep
+coordinate surfaces, by ``1 / (1 + r^2)`` where a surface changes its height by ``r`` layer depths
+across a cell.
 
 At the lower boundary, the no-normal-flow condition is imposed as
 ``\tilde{w} = 0`` and ``ρ\tilde{w} = 0`` on the bottom face. This is the terrain-surface
@@ -674,6 +674,21 @@ toward prescribed scalar values each substep, controlled by `open_boundary_relax
 With moisture, the loop's ``(ρθ)'`` also holds the moisture's part of the pressure, which the end
 of the stage takes off every cell. The target of the relaxation holds the same content, evaluated
 after each substep, so that the boundary cell relaxes toward the prescribed ``ρθ`` itself.
+
+Relaxation changes the dry density without a corresponding flux through a cell face. Thermal
+divergence damping excludes the imposed change in ``(ρθ)'`` and the stage forcing when estimating
+compression. Scalar transport also needs to account for the imposed mass. Let ``Δρᵈ`` be the
+sum of the dry density increments from relaxation over a stage, including both walls at a corner.
+After transport and implicit solves, the model multiplies each scalar density by
+``ρᵈ / (ρᵈ - Δρᵈ)``, where ``ρᵈ`` is the final dry density. This preserves the transported amount
+per unit dry mass for water species, number densities and passive tracers. The correction applies
+only when both dry densities are positive.
+The same factor preserves the amount per unit total mass: with the scalar sum ``S`` transported
+alongside ``ρᵈ - Δρᵈ``, scaling it by ``f`` keeps ``f S / (ρᵈ + f S) = S / (ρᵈ - Δρᵈ + S)`` exactly
+when ``f = ρᵈ / (ρᵈ - Δρᵈ)``. Both time steppers apply it at the end of each stage. With MIS the
+mixing ratios are then preserved to round-off. Acoustic RK3 advects scalars with the preceding
+stage's transport velocity, so its boundary cells keep the second-order time-discretization error
+the interior also has.
 
 ### Recovery
 

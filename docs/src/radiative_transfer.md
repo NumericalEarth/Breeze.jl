@@ -368,8 +368,10 @@ from the model's prognostic moisture, and ozone, from `BackgroundAtmosphere.O₃
 well-mixed and read from the [`BackgroundAtmosphere`](@ref): CO₂, CH₄, N₂O, CFC₁₁ and
 CFC₁₂. Nitrogen and oxygen form the dry air, whose absorption the tables fold in. Gas amounts follow the "dry" column convention the ecCKD tables were derived with:
 the dry-air amount of a layer is its total mass over the dry molar mass, `ρ Δz / mᵈ`
-(`Δp / (g mᵈ)` for a hydrostatic layer), the water vapor `ρ qᵛ Δz / mᵛ` is counted on top of
-it, and the well-mixed gases are their mole fractions times the dry-air amount. The
+(`Δp / (g mᵈ)` for a hydrostatic layer). Water vapor and the well-mixed gases each contribute
+their mole fraction relative to dry air times that amount. For water vapor this fraction is
+`qᵛ / (1 - qᵗ) × mᵈ / mᵛ`. Total moisture `qᵗ` includes all condensate still in the air,
+including precipitation, regardless of which particles contribute to cloud optics. The
 molar masses `mᵈ` and `mᵛ` and the gravitational acceleration `g` are those of the
 `ThermodynamicConstants` passed to `RadiativeTransferModel`; the Stefan–Boltzmann constant
 of the gray Planck source (used by g-points without a Planck source table) is carried by
@@ -404,6 +406,42 @@ absorption only and neglects longwave cloud scattering (ecRad's
 `do_lw_cloud_scattering = false` setting, as RRTMGP's no-scattering longwave solver does).
 With
 `clouds = nothing` (the default) the sky is clear whatever the microphysics holds.
+
+### Faster wavelength integration on a GPU
+
+The fluxes are integrated over wavelength as the weighted sum of the fluxes of the g points. By default
+([`DeferredWavelengthIntegration`](@ref)) the flux of every g point is stored and summed after the sweep
+through the layers. [`InlineWavelengthIntegration`](@ref) sums them inline, as the sweep computes them,
+and solves the longwave response to the surface temperature in the same sweep:
+
+```julia
+optics = EcCKDOptics(wavelength_integration = InlineWavelengthIntegration())
+```
+
+It runs on a single GPU in models that update their radiation between solves; elsewhere the deferred sum runs.
+Its fluxes agree with those of the deferred sum to rounding, but not bitwise, so it is not the default.
+
+### Which particles contribute to cloud optics?
+
+Both ecCKD and RRTMGP obtain cloud properties from the microphysics scheme through
+`Breeze.AtmosphereModels.radiative_cloud_properties`. One-moment schemes supply cloud
+liquid and cloud ice. Rain and snow have no direct optical effect in this approximation.
+The warm two-moment and DCMIP2016 Kessler schemes likewise supply only cloud liquid.
+
+P3 supplies cloud droplets and a single population of ice particles. Liquid coating the
+ice contributes to the particle mass once, together with the frozen mass. P3 diagnoses
+the effective radius from its tabulated mass and projected area using the particle number,
+rime properties and liquid fraction. RRTMGP receives this radius and the full particle
+water path, subject to its optical table bounds. The ecCKD tables use one fixed ice radius,
+so Breeze multiplies the particle water path by the ratio of the configured radius to the
+P3 radius. This preserves projected area per unit horizontal area. It approximates the
+spectral properties of the particles using those at the configured radius.
+
+`InstantaneousPrecipitation` removes condensate before the next radiation solve. By
+default, cloud optics see the liquid and ice removed in the last step. A prescribed
+`cloud_time_scale` (s) multiplies the most recent condensation rate instead of using
+the step duration. A value of zero disables this contribution. This optical condensate
+does not enter the gas amounts or change the model's water budget.
 
 ### Sign and units conventions
 
@@ -476,6 +514,23 @@ tendency, with the vapor-equivalent heat capacity ``\hat{c}ᵖ`` and Exner funct
 (see [Liquid-ice potential temperature](@ref liquid-ice-potential-temperature)). Omitting the upwelling shortwave would bias either tendency wherever
 shortwave radiation scatters or reflects.
 
+### Update schedule
+
+The `schedule` keyword (default `IterationInterval(1)`) sets how often the fluxes are
+recomputed. The full radiative transfer solve runs at most once per time step, in the state
+update that ends a step: the state the next step starts from, after the last Runge-Kutta stage
+and after any operator-split microphysics update such as `DCMIP2016KesslerMicrophysics`. It runs
+there when `schedule` actuates, and at iteration 0 (model construction, `set!` and the
+preparation of the first step) whatever the schedule, so the initial fluxes describe the initial
+state. The tendencies of the next step's first stage are built with the new fluxes. The state
+updates after the other stages of a step never solve; like every state update between solves,
+they correct the fluxes for the surface temperature and the sun (see below). With
+`schedule = IterationInterval(80)` and `Δt = 7.5` s, the fluxes are recomputed every 600 s, from
+the states at iterations 80, 160, ….
+
+Under Reactant the clock is traced, so only a stateless `IterationInterval` schedule is
+accepted on `ReactantState`; the decision to solve is then a traced conditional.
+
 ## Radiation between solves
 
 With a `schedule` other than every iteration, the surface temperature and the sun change between
@@ -492,7 +547,8 @@ solves. Every state update corrects the fluxes for both, following [HoganBozzo20
   the current cosine, keeping the column's transmittance and reflectance while following
   the current sun.
 
-The window runs from the start of the solving step to the start of the next one. When the next
+The window runs from the solve at the end of one step to the solve at the end of the next
+solving step. When the next
 solve time is unknown (an infinite or exhausted schedule, or a custom one), and for custom solar
 positions, the solve uses the current sun instead.
 

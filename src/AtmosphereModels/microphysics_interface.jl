@@ -317,12 +317,15 @@ step (`true`) or from the current state (`false`, as for forward Euler and SSP-R
 """
 @inline stage_starts_from_initial_state(timestepper, clock) = false
 
+# Most schemes select one of the two states. MIS can also supply a weight for the current state.
+@inline stage_start_rule(timestepper, clock) = stage_starts_from_initial_state(timestepper, clock)
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 The prognostic fields at the start of the time step, for time steppers whose stages start
-from them (see [`stage_starts_from_initial_state`](@ref)); otherwise `nothing`, because every
-stage starts from the current fields.
+from them or a blend with the current fields. Return `nothing` when every stage starts
+from the current fields.
 """
 @inline initial_state_fields(timestepper, model) = nothing
 
@@ -361,21 +364,21 @@ starts from to the current one, for kernels that build tendencies. See
 [`stage_start_value`](@ref), [`accumulated_tendency`](@ref) and [`stage_elapsed_time`](@ref).
 """
 struct StageStart{I, C, B, T, S, E}
-    initial :: I       # fields at the start of the time step, or `nothing` if no stage starts from them
+    initial :: I       # fields at the start of the time step, or `nothing` if no stage uses them
     current :: C       # fields now
-    from_initial :: B  # whether the coming stage starts from `initial`
+    rule :: B          # select the initial or current state, or blend them
     Δt :: T            # interval of the coming stage
     separate_tendencies :: S  # tendencies the coming stage applies that `Gⁿ` does not hold, or `nothing`
     elapsed :: E       # time from the state the stage starts from to the current one
 end
 
-StageStart(initial, current, from_initial, Δt, separate_tendencies=nothing) =
-    StageStart(initial, current, from_initial, Δt, separate_tendencies, zero(Δt))
+StageStart(initial, current, rule, Δt, separate_tendencies=nothing) =
+    StageStart(initial, current, rule, Δt, separate_tendencies, zero(Δt))
 
-# `from_initial`, `Δt` and `elapsed` are adapted too: under Reactant they are traced numbers
+# `rule`, `Δt` and `elapsed` are adapted too: under Reactant they are traced numbers
 # that the kernel adaptor must convert.
 Adapt.adapt_structure(to, s::StageStart) =
-    StageStart(adapt(to, s.initial), adapt(to, s.current), adapt(to, s.from_initial), adapt(to, s.Δt),
+    StageStart(adapt(to, s.initial), adapt(to, s.current), adapt(to, s.rule), adapt(to, s.Δt),
                adapt(to, s.separate_tendencies), adapt(to, s.elapsed))
 
 """
@@ -391,7 +394,7 @@ function StageStart(model, select)
     elapsed = kernel_time_step(grid.architecture, grid, stage_elapsed_time(timestepper, model.clock))
     return StageStart(select_fields(select, initial_state_fields(timestepper, model)),
                       select(prognostic_fields(model)),
-                      stage_starts_from_initial_state(timestepper, model.clock),
+                      stage_start_rule(timestepper, model.clock),
                       Δt,
                       select_fields(select, separate_stage_tendencies(timestepper, model)),
                       elapsed)
@@ -408,7 +411,15 @@ The value at `(i, j, k)` of the field `name` at the state the coming stage start
 @inline function stage_start_value(i, j, k, s::StageStart, ::Val{name}) where name
     @inbounds initial = getproperty(s.initial, name)[i, j, k]
     @inbounds current = getproperty(s.current, name)[i, j, k]
-    return ifelse(s.from_initial, initial, current)
+    return combine_stage_values(s.rule, initial, current)
+end
+
+@inline combine_stage_values(from_initial, initial, current) = ifelse(from_initial, initial, current)
+
+@inline function combine_stage_values(rule::NamedTuple{(:current_weight,)}, initial, current)
+    ψ = rule.current_weight
+    # At the first tendency evaluation the stored initial state can still be uninitialized.
+    return ifelse(isone(ψ), current, (1 - ψ) * initial + ψ * current)
 end
 
 # No stage starts from the step-start fields: one load, and no second set of arrays in the kernel.
@@ -486,18 +497,21 @@ Whether the interval of the coming stage is known. It is not before the first ti
 """
 @inline stage_interval_is_known(stage::StageStart) = isfinite(stage.Δt) & (stage.Δt > 0)
 
+# Before the first step the clock can report Inf. No tendency has acted yet.
+@inline stage_duration(stage::StageStart) = ifelse(stage_interval_is_known(stage), stage.Δt, zero(stage.Δt))
+
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 What the state the coming stage starts from and the tendencies accumulated so far (`G` and
 any held apart from it, see [`accumulated_tendency`](@ref)) leave of the field `name` at
 `(i, j, k)`: `c̃ = c⁰ + Δt Gᵒ`. Not clamped, so it is negative where transport has left a
-negative value.
+negative value. Before the first step, return the starting value.
 """
 @inline function stage_remainder(i, j, k, G, stage::StageStart, name)
     c⁰ = stage_start_value(i, j, k, stage, name)
     Gᵒ = accumulated_tendency(i, j, k, G, stage, name)
-    return c⁰ + stage.Δt * Gᵒ
+    return c⁰ + stage_duration(stage) * Gᵒ
 end
 
 # The share of what is left of a species that its sinks can take without being weighted.
@@ -515,8 +529,13 @@ nothing is left to give. `β = 0` is the Patankar weight `c̃ / (c̃ + Δt L)`.
     available = max(0, c̃)
     demand = Δt * max(0, L)
     excess = max(0, demand - β * available)
-    φ = available / (available + excess)
-    return ifelse(available + excess > 0, φ, one(φ))
+    # The weight is exactly one without excess demand, including an empty
+    # reservoir with no sink. Avoid differentiating a quotient of two zeros.
+    weighted = excess > 0
+    total = available + excess
+    numerator = ifelse(weighted, available, one(available))
+    denominator = ifelse(weighted, total, one(total))
+    return numerator / denominator
 end
 
 """
@@ -531,7 +550,7 @@ interval is not known.
 """
 @inline function patankar_sink_fraction(i, j, k, G, stage::StageStart, name, L)
     c̃ = stage_remainder(i, j, k, G, stage, name)
-    φ = patankar_fraction(c̃, stage.Δt, L)
+    φ = patankar_fraction(c̃, stage_duration(stage), L)
     return ifelse(stage_interval_is_known(stage), φ, one(φ))
 end
 
@@ -556,11 +575,13 @@ for any `Δt`. Both are one before the first time step, when the stage
 interval is not known.
 """
 @inline function sequential_sink_fractions(i, j, k, G, stage::StageStart, name, first_loss, other_loss)
-    Δt = stage.Δt
+    Δt = stage_duration(stage)
     c̃ = max(0, stage_remainder(i, j, k, G, stage, name))
     demand = Δt * max(0, first_loss)
     exhausted = demand > c̃
-    κ = ifelse(exhausted, c̃ / demand, one(c̃))
+    numerator = ifelse(exhausted, c̃, one(c̃))
+    denominator = ifelse(exhausted, demand, one(demand))
+    κ = numerator / denominator
     rest = ifelse(exhausted, zero(c̃), c̃ - demand)
     φ = patankar_fraction(rest, Δt, other_loss)
     known = stage_interval_is_known(stage)
@@ -1095,6 +1116,17 @@ end
 # Fallback for Nothing microphysics (no fields to index)
 @inline grid_moisture_fractions(i, j, k, grid, microphysics::Nothing, ρ, qᵛ, μ) = MoistureMassFractions(qᵛ)
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the liquid and ice mass fractions for cloud optics and the effective ice radius (m).
+The default uses the thermodynamic condensate in `q` and the radiation model's ice radius.
+Schemes with precipitation or a diagnosed ice size specialize this function. Gas optics still
+use the full [`grid_moisture_fractions`](@ref), including precipitation, to count dry air.
+"""
+@inline radiative_cloud_properties(i, j, k, grid, microphysics, ρ, μ, q, ice_radius) =
+    (liquid = q.liquid, ice = q.ice, ice_radius = ice_radius)
+
 #####
 ##### Total condensate and total air density (diagnosed from dry density)
 #####
@@ -1405,8 +1437,7 @@ end
 # responses, not exact finite-step thermal reconstructions.
 #
 # The mass fluxes are the ones the tracer tendency actually applies to the cell
-# (`sedimentation_mass_fluxes`, formed per cell because bounds-preserving WENO limits its
-# reconstructions per cell, and at the velocity that tendency transports the tracer with),
+# (`sedimentation_mass_fluxes`, at the velocity that tendency transports the tracer with),
 # weighted like it by the total density; the enthalpy each brings is that of the cell it drains
 # (`condensate_content_fluxes`), the cell above the face when the condensate falls, the cell
 # below when an updraft outruns its fall speed; and the cell's continuity-to-total density ratio
@@ -1489,25 +1520,29 @@ core) turns it into the change of the continuity-density-weighted prognostic.
                                    total_density(dynamics), formulation, dynamics, constants, microphysics,
                                    microphysical_fields, specific_prognostic_moisture, temperature)
 
-# The tendency from the part of each condensate's mass fluxes that `mass_fluxes` selects:
+# `condensates` is a tuple of `SedimentingCondensate`s, and `mass_fluxes` selects the part of their mass fluxes:
 # `explicit_condensate_mass_fluxes` for the part the tracer tendency applies,
 # `implicit_condensate_mass_fluxes` for the remainder the adaptive implicit solve applied. `ρ` is
 # the total density that weighted the mass fluxes: the one the solve was weighted with for the latter.
 @inline sedimentation_content_tendency(i, j, k, grid, ::Tuple{}, args...) = zero(grid)
 
-@inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, formulation, dynamics,
-                                                constants, microphysics, microphysical_fields, specific_prognostic_moisture,
-                                                temperature)
+@inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes::M, ρ, content_args...) where M
+    F⁻ = map(condensate -> mass_fluxes(i, j, k,     grid, condensate, wᵗ, ρ), condensates)
+    F⁺ = map(condensate -> mass_fluxes(i, j, k + 1, grid, condensate, wᵗ, ρ), condensates)
+    return content_tendency(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, ρ, content_args...)
+end
+
+# The tendency from the condensates' mass fluxes through the two faces of the cell
+@inline function content_tendency(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, ρ, formulation, dynamics, content_args...)
     # Content of the cells below, at, and above k; each face draws on the two cells flanking it.
     # At k = 1 and k = Nz the cell's own content replaces the halo (impenetrable bottom; fall speeds
     # vanish at the top). `ifelse` instead of a clamped index keeps Reactant from emitting a gather.
-    args = (grid, formulation, dynamics, constants, microphysics, microphysical_fields,
-            specific_prognostic_moisture, temperature)
+    args = (grid, formulation, dynamics, content_args...)
     c⁰ = condensate_content(i, j, k, args...)
     c⁻ = ifelse(k == 1, c⁰, condensate_content(i, j, k - 1, args...))
     c⁺ = ifelse(k == grid.Nz, c⁰, condensate_content(i, j, k + 1, args...))
     ρᵈ = continuity_density(dynamics)
-    Φ⁻, Φ⁺ = condensate_content_fluxes(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
+    Φ⁻, Φ⁺ = condensate_content_fluxes(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, c⁻, c⁰, c⁺)
     ρᶠ⁻ = densityᶜᶜᶠ(i, j, k,     grid, ρ)
     ρᶠ⁺ = densityᶜᶜᶠ(i, j, k + 1, grid, ρ)
     # anelastic: 1; compressible: qᵈ, provided ρᵈ and ρ are from the same time
@@ -1518,9 +1553,8 @@ end
 # Σᵢ [cᵢ(Wᵢ) Fᵢ(Wᵢ) − cᵢ(wᵗ) Fᵢ(wᵗ)] through the lower and upper faces of cell (i, j, k): the
 # sedimentation part of the advective flux of condensate content the cell receives through each
 # face, per unit density and integrated over the face area, summed over the condensates.
-# `mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)` returns the condensate's `((F⁻(W), F⁻(wᵗ)),
-# (F⁺(W), F⁺(wᵗ)))`. `c⁻`, `c⁰` and `c⁺` are the `(; χ, h, ∂φ∂h)` of the cells below, at and
-# above k.
+# `F⁻` and `F⁺` hold each condensate's mass fluxes `(F(W), F(wᵗ))` through the two faces. `c⁻`, `c⁰`
+# and `c⁺` are the `(; χ, h, ∂φ∂h)` of the cells below, at and above k.
 #
 # An upwind flux at Wᵢ does not decompose into scheme(wᵗ) + first-order(wᵢ), so the difference
 # of the two fluxes is the only form consistent with the mass the tracer tendency moves. Taking
@@ -1531,20 +1565,19 @@ end
 # below). Constituents are binned by their liquid fraction, so P3's liquid on ice contributes
 # its ice-speed flux to the liquid content, and a fraction in between blends the two
 # (`liquid_fraction_content`).
-@inline condensate_content_fluxes(i, j, k, grid, ::Tuple{}, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺) = (zero(grid), zero(grid))
+@inline condensate_content_fluxes(i, j, k, grid, ::Tuple{}, wᵗ, F⁻, F⁺, c⁻, c⁰, c⁺) = (zero(grid), zero(grid))
 
-@inline function condensate_content_fluxes(i, j, k, grid, condensates::Tuple, wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
+@inline function condensate_content_fluxes(i, j, k, grid, condensates::Tuple, wᵗ, F⁻, F⁺, c⁻, c⁰, c⁺)
     condensate = first(condensates)
     w = condensate.velocity
     f = condensate.liquid_fraction
-    F⁻, F⁺ = mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
     χ = liquid_fraction_content(f, c⁰.χ)
     h⁻ = liquid_fraction_content(f, c⁻.h)
     h⁰ = liquid_fraction_content(f, c⁰.h)
     h⁺ = liquid_fraction_content(f, c⁺.h)
-    Φ⁻ = condensate_content_flux(i, j, k,     wᵗ, w, F⁻, χ, c⁰.∂φ∂h, h⁰, h⁻, h⁰)
-    Φ⁺ = condensate_content_flux(i, j, k + 1, wᵗ, w, F⁺, χ, c⁰.∂φ∂h, h⁰, h⁰, h⁺)
-    rest⁻, rest⁺ = condensate_content_fluxes(i, j, k, grid, Base.tail(condensates), wᵗ, mass_fluxes, ρ, c⁻, c⁰, c⁺)
+    Φ⁻ = condensate_content_flux(i, j, k,     wᵗ, w, first(F⁻), χ, c⁰.∂φ∂h, h⁰, h⁻, h⁰)
+    Φ⁺ = condensate_content_flux(i, j, k + 1, wᵗ, w, first(F⁺), χ, c⁰.∂φ∂h, h⁰, h⁰, h⁺)
+    rest⁻, rest⁺ = condensate_content_fluxes(i, j, k, grid, Base.tail(condensates), wᵗ, Base.tail(F⁻), Base.tail(F⁺), c⁻, c⁰, c⁺)
     return Φ⁻ + rest⁻, Φ⁺ + rest⁺
 end
 
@@ -1574,17 +1607,13 @@ end
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return the vertical advective mass fluxes of humidity `q` through the lower and upper faces of
-cell `(i, j, k)`, as `((F⁻(wᵗ + wˢ), F⁻(wᵗ)), (F⁺(wᵗ + wˢ), F⁺(wᵗ)))`: at each face, the flux at
-the combined velocity and at the resolved transport velocity `wᵗ` alone, both with the tracer's
-own `advection` scheme, integrated over the face area and per unit density [m³ s⁻¹]. Their
-difference is the sedimentation part of the mass flux the tracer tendency applies to the cell;
-[`sedimentation_tendency`](@ref) weights each with the content it delivers to the cell. The
-fluxes belong to the cell rather than to a face because bounds-preserving WENO limits its
-reconstructions cell by cell, so the flux through a face differs between the two cells that
-share it. Under adaptive implicit vertical advection these are the CFL-scaled explicit fluxes
-only; the first-order remainder the implicit solve applies is
-[`implicit_sedimentation_mass_fluxes`](@ref).
+Return the vertical advective mass fluxes of humidity `q` through face `k`, as `(F(wᵗ + wˢ), F(wᵗ))`:
+the flux at the combined velocity and at the resolved transport velocity `wᵗ` alone, both with the
+tracer's own `advection` scheme, integrated over the face area and per unit density [m³ s⁻¹]. Their
+difference is the sedimentation part of the mass flux the tracer tendency applies through the face;
+[`sedimentation_tendency`](@ref) weights each with the content it delivers to the cell. Under
+adaptive implicit vertical advection these are the CFL-scaled explicit fluxes only; the first-order
+remainder the implicit solve applies is [`implicit_sedimentation_mass_fluxes`](@ref).
 
 Implemented in `Breeze.Advection`, which owns the flux operators.
 """
@@ -1600,9 +1629,9 @@ a scheme without an adaptive-implicit vertical discretization; the adaptive-impl
 mirrors the solve's coefficients (see `density_weighted_implicit_diffusion.jl`).
 """
 @inline implicit_sedimentation_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, ρq, ρ) =
-    ((zero(grid), zero(grid)), (zero(grid), zero(grid)))
+    (zero(grid), zero(grid))
 
-# A condensate's mass fluxes through the faces of cell (i, j, k): the part the tracer tendency
+# A condensate's mass fluxes through face k: the part the tracer tendency
 # applies, and the first-order remainder the adaptive implicit solve applied at the solved state.
 @inline explicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ) =
     sedimentation_mass_fluxes(i, j, k, grid, condensate.advection, wᵗ, condensate.velocity, condensate.specific_humidity)
@@ -1617,23 +1646,13 @@ Apply the operator-split microphysics update for the given `microphysics` scheme
 
 This is called once per time step by the time-stepper (not from `update_state!`) to
 apply microphysics processes that operate on the full model state by the full `Δt`,
-rather than through the per-stage tendency interface. It runs after the time-stepper's
-`update_state!` has refreshed the diagnostic state it reads. Schemes that mutate
-prognostic fields here are responsible for restoring a consistent model state (halos,
-diagnostics, and tendencies) before returning, by calling `update_state_between_radiation_solves!`.
+rather than through the per-stage tendency interface. It runs after the last stage of a step
+and before the `update_state!` that ends the step, which rebuilds halos, diagnostics,
+radiation and tendencies from the updated prognostics. Schemes that read diagnostics here
+refresh them first with `refresh_for_microphysics!`.
 Defaults to a no-op; specific microphysics schemes extend this function.
 """
 microphysics_model_update!(microphysics::Nothing, model) = nothing
-
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Whether an operator-split microphysics update refreshes halos, diagnostics, and all
-tendencies before returning for a finite positive time step. Such schemes must not
-read the incoming tendencies. The time stepper may omit the preceding tendency pass
-only when no tendency callbacks would be lost. Defaults to `false`.
-"""
-refreshes_state_after_update(microphysics) = false
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -1800,29 +1819,21 @@ function precipitation_flux(model; condensates = keys(model.sedimentation))
                                                          transport_velocities(model).w)
 end
 
-# The flux through face k is formed from the fluxes of the cell below it, except at the top
-# face (k = Nz + 1), which is the upper face of cell Nz; this keeps every evaluation inside the
-# cells whose face reconstructions the tracer tendency uses.
 @inline function precipitation_flux_kernel(i, j, k, grid, condensates, ρ, wᵗ)
-    Nz = size(grid, 3)
-    kᶜ = min(k, Nz)
-    top = k > Nz
-    F = sedimentation_face_flux(i, j, kᶜ, top, grid, condensates, wᵗ, ρ)
     ρᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρ)
-    return -ρᶠ * F / Azᶜᶜᶠ(i, j, k, grid)
+    Az = Azᶜᶜᶠ(i, j, k, grid)
+    F = sedimentation_face_flux(i, j, k, grid, condensates, wᵗ, ρ)
+    return -ρᶠ * F / Az
 end
 
-@inline sedimentation_face_flux(i, j, k, top, grid, ::Tuple{}, wᵗ, ρ) = zero(grid)
+@inline sedimentation_face_flux(i, j, k, grid, ::Tuple{}, wᵗ, ρ) = zero(grid)
 
-@inline function sedimentation_face_flux(i, j, k, top, grid, condensates, wᵗ, ρ)
+@inline function sedimentation_face_flux(i, j, k, grid, condensates, wᵗ, ρ)
     condensate = first(condensates)
-    Fᵉ⁻, Fᵉ⁺ = explicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
-    Fⁱ⁻, Fⁱ⁺ = implicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
     # Each pair is (flux at wᵗ + wˢ, flux at wᵗ); their difference is the sedimentation part.
-    F⁻ = (Fᵉ⁻[1] - Fᵉ⁻[2]) + (Fⁱ⁻[1] - Fⁱ⁻[2])
-    F⁺ = (Fᵉ⁺[1] - Fᵉ⁺[2]) + (Fⁱ⁺[1] - Fⁱ⁺[2])
-    F = ifelse(top, F⁺, F⁻)
-    return F + sedimentation_face_flux(i, j, k, top, grid, Base.tail(condensates), wᵗ, ρ)
+    Fᵉ = explicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
+    Fⁱ = implicit_condensate_mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ)
+    return (Fᵉ[1] - Fᵉ[2]) + (Fⁱ[1] - Fⁱ[2]) + sedimentation_face_flux(i, j, k, grid, Base.tail(condensates), wᵗ, ρ)
 end
 
 #####

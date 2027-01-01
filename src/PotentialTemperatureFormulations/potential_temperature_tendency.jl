@@ -62,7 +62,8 @@ function AtmosphereModels.compute_thermodynamic_tendency!(model::PotentialTemper
         model.temperature)
 
     Gρθ = model.timestepper.Gⁿ.ρθ
-    launch!(arch, grid, :xyz, compute_potential_temperature_tendency!, Gρθ, grid, ρθ_args)
+    launch_advection_kernel!(arch, grid, :xyz, (Center(), Center(), Center()), model.advection.ρθ,
+                             compute_potential_temperature_tendency!, Gρθ, ρθ_args)
     add_sedimentation_tendency!(Gρθ, model, tracer_transport_velocity)
     return nothing
 end
@@ -90,6 +91,13 @@ end
     ρ_field = continuity_density(dynamics)                # continuity density ρᵈ (weights advection/diffusion of ρθ)
     closure_buoyancy = AtmosphereModelBuoyancy(dynamics, formulation, constants, microphysics, microphysical_fields)
 
+    # The transport comes first: operands of the sources computed before it would stay in registers
+    # across the reconstructions, and the GPU kernel would fit fewer threads on a multiprocessor.
+    transport = ( - div_ρUc(i, j, k, grid, advection, ρ_field, velocities, potential_temperature)
+                  + c_div_ρU(i, j, k, grid, dynamics, velocities, potential_temperature)
+                  - ∇_dot_Jᶜ(i, j, k, grid, ρ_field, closure, closure_fields, id, potential_temperature, clock, model_fields, closure_buoyancy)
+                  + ρθ_forcing(i, j, k, grid, clock, model_fields))
+
     @inbounds begin
         ρᵈ = ρ_field[i, j, k]
         ρ = total_density(dynamics)[i, j, k]           # total ρ (mass fractions)
@@ -106,10 +114,7 @@ end
     div_ℐ = radiation_flux_divergence(i, j, k, grid, radiation_flux_divergence_field)
     Dt_ln_p = pressure_logarithm_tendency(i, j, k, grid, dynamics, constants, model_fields.w)
 
-    return ( - div_ρUc(i, j, k, grid, advection, ρ_field, velocities, potential_temperature)
-             + c_div_ρU(i, j, k, grid, dynamics, velocities, potential_temperature)
-             - ∇_dot_Jᶜ(i, j, k, grid, ρ_field, closure, closure_fields, id, potential_temperature, clock, model_fields, closure_buoyancy)
-             + ρθ_forcing(i, j, k, grid, clock, model_fields)
+    return ( transport
              + ρᵈ / ρ * (FρE + div_ℐ) * ∂θ∂h # a volumetric heating Q changes h at Q / ρ, so ρᵈ θˡⁱ at (ρᵈ / ρ) Q ∂θˡⁱ/∂h
              + ρᵈ * expansion_work_source(θ, T, q, formulation.exner_exponent, constants) * Dt_ln_p) # expansion work ρᵈ (Rᵐ T − κ ĉᵖ Π θˡⁱ) / (ĉᵖ Π) D ln p / Dt
 end

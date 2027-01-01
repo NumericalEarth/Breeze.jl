@@ -8,7 +8,7 @@ using Oceananigans.Grids: AbstractGrid
 
 using Breeze.AtmosphereModels: AtmosphereModels, AllSkyOptics, ConstantRadiusParticles,
                                cloud_liquid_effective_radius, cloud_ice_effective_radius,
-                               grid_moisture_fractions, specific_prognostic_moisture
+                               grid_moisture_fractions, radiative_cloud_properties, specific_prognostic_moisture
 using Breeze.Thermodynamics: ThermodynamicConstants
 
 using KernelAbstractions: @kernel, @index
@@ -132,9 +132,10 @@ end
         # Get moisture fractions from microphysics
         q = grid_moisture_fractions(i, j, k, grid, microphysics, ρ, qᵛᵉ, microphysical_fields)
 
-        # Extract liquid and ice mass fractions
-        qˡ = q.liquid
-        qⁱ = q.ice
+        ice_radius = cloud_ice_effective_radius(i, j, k, grid, ice_effective_radius)
+        cloud = radiative_cloud_properties(i, j, k, grid, microphysics, ρ, microphysical_fields, q, ice_radius)
+        qˡ = max(0, cloud.liquid)
+        qⁱ = max(0, cloud.ice)
 
         # Cloud water path in g/m² (RRTMGP convention)
         # Note: cld_path_liq/ice, cld_frac, cld_r_eff_liq/ice are RRTMGP's CloudState field names
@@ -150,8 +151,7 @@ end
         # Effective radii (convert from meters to μm for RRTMGP)
         m_to_μm = convert(FT, 1e6)
         rˡ = cloud_liquid_effective_radius(i, j, k, grid, liquid_effective_radius)
-        rⁱ = cloud_ice_effective_radius(i, j, k, grid, ice_effective_radius)
         cloud_state.cld_r_eff_liq[k, c] = m_to_μm * rˡ
-        cloud_state.cld_r_eff_ice[k, c] = m_to_μm * rⁱ
+        cloud_state.cld_r_eff_ice[k, c] = m_to_μm * cloud.ice_radius
     end
 end

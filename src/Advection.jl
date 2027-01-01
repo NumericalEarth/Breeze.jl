@@ -9,6 +9,9 @@ using Oceananigans.Advection:
     _advective_tracer_flux_y,
     _advective_tracer_flux_z,
     AdaptiveImplicitVerticalAdvection,
+    bias,
+    biased_interpolate_xᶠᶜᶜ,
+    biased_interpolate_yᶜᶠᶜ,
     biased_interpolate_zᶜᶜᶠ,
     BoundsPreservation,
     BoundsPreservingWENO,
@@ -20,24 +23,43 @@ using Oceananigans.Advection:
     bounded_tracer_flux_divergence_x,
     bounded_tracer_flux_divergence_y,
     bounded_tracer_flux_divergence_z,
-    explicit_velocity_scaleᶜᶜᶠ,
+    reconstruction_extrema_x,
+    reconstruction_extrema_y,
+    reconstruction_extrema_z,
+    update_bounds_preserving_limiter!,
+    _ε₂,
+    beta_loop,
+    C★,
+    global_smoothness_indicator,
+    weight_normalization,
+    weno_reconstruction,
+    zweno_ratio_term,
+    zweno_regularization,
     vertical_scheme,
     WENO
 
 using Adapt: Adapt
 using Oceananigans.AbstractOperations: KernelFunctionOperation
+using Oceananigans.Architectures: ReactantState, architecture, child_architecture
+using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!
 using Oceananigans.Fields: Field, ZeroField
-using Oceananigans.Grids: Center
-using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Azᶜᶜᶠ
-using Oceananigans.Utils: SumOfArrays, AdaptiveVerticallyImplicitDiscretization
+using Oceananigans.Grids: AbstractUnderlyingGrid, Center, Face, Flat, Periodic, XFlatGrid, YFlatGrid,
+                           horizontally_extended_interior_kernel_parameters, topology
+using Oceananigans.Operators: V⁻¹ᶜᶜᶜ, δxᶜᵃᵃ, δyᵃᶜᵃ, δzᵃᵃᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Axᶠᶜᶜ, Ayᶜᶠᶜ, Azᶜᶜᶠ
+using Oceananigans.Utils: @apply_regionally, SumOfArrays, AdaptiveVerticallyImplicitDiscretization, KernelParameters, launch!, newton_div, sum_of_velocities
+using KernelAbstractions: @index, @kernel
 using Oceananigans.TimeSteppers: time_discretization
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, WholeStencils, advection_workgroup, launch_advection_kernel!, launch_with_workgroup!
 
-using Breeze.TimeSteppers: MassConsistentVelocity
+using Breeze.TimeSteppers: TimeSteppers, FaceFluxScalarTendencies
 
 using ..AtmosphereModels:
     AtmosphereModels,
+    AtmosphereModel,
+    add_scalar_tendency!,
     div_ρUc,
+    explicit_vertical_velocityᶜᶜᶠ,
+    microphysical_velocities,
     total_density,
     transport_velocities
 
@@ -50,8 +72,8 @@ const AIVA = AdaptiveImplicitVerticalAdvection
 @inline tracer_mass_flux_y(i, j, k, grid, ρ, args...) =
     ℑyᵃᶠᵃ(i, j, k, grid, ρ) * _advective_tracer_flux_y(i, j, k, grid, args...)
 
-@inline tracer_mass_flux_z(i, j, k, grid, ρ, args...) =
-    ℑzᵃᵃᶠ(i, j, k, grid, ρ) * _advective_tracer_flux_z(i, j, k, grid, args...)
+@inline tracer_mass_flux_z(i, j, k, grid, ρ, advection, w, c) =
+    ℑzᵃᵃᶠ(i, j, k, grid, ρ) * _advective_tracer_flux_z(i, j, k, grid, advection, explicit_vertical_velocity(advection, grid, w), c)
 
 # Main operator
 @inline function AtmosphereModels.div_ρUc(i, j, k, grid, advection, ρ, U, c)
@@ -88,27 +110,23 @@ end
 # A bounds-preserving WENO whose vertical time discretization is adaptive-implicit.
 const BoundsPreservingAVIDWENO = WENO{<:Any, <:Any, <:Any, <:AdaptiveVerticallyImplicitDiscretization, <:BoundsPreservation}
 
-# Indexing yields wᵉ = s·w, the explicit fraction of the IMEX split, so the bounded flux
-# functions consume it without duplicating their reconstruction (issue #913).
-struct ExplicitVerticalVelocity{G, S, T, W}
+# Indexing yields wᵉ, the explicitly transported part of the IMEX split, so the flux functions consume it
+# without duplicating their reconstruction (issue #913).
+struct ExplicitVerticalVelocity{G, T, W}
     grid :: G
-    advection_scheme :: S
     time_discretization :: T
     vertical_velocity :: W
 end
 
 Adapt.adapt_structure(to, v::ExplicitVerticalVelocity) =
-    ExplicitVerticalVelocity(Adapt.adapt(to, v.grid), Adapt.adapt(to, v.advection_scheme),
-                             Adapt.adapt(to, v.time_discretization), Adapt.adapt(to, v.vertical_velocity))
+    ExplicitVerticalVelocity(Adapt.adapt(to, v.grid), Adapt.adapt(to, v.time_discretization), Adapt.adapt(to, v.vertical_velocity))
 
 @inline Base.getindex(v::ExplicitVerticalVelocity, i, j, k) =
-    @inbounds explicit_velocity_scaleᶜᶜᶠ(i, j, k, v.grid, v.advection_scheme, v.time_discretization,
-                                         v.vertical_velocity) * v.vertical_velocity[i, j, k]
+    explicit_vertical_velocityᶜᶜᶠ(i, j, k, v.grid, v.time_discretization, v.vertical_velocity)
 
-# A velocity that is the explicitly transported one already is taken as it is: where the explicit
-# fraction is limited, scaling it again would take off what it adds to the limited velocity.
+# Oceananigans' flux functions take the explicitly transported velocity as it is
 @inline OceananigansAdvection.explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, scheme, ::AdaptiveVerticallyImplicitDiscretization,
-                                                        ::ExplicitVerticalVelocity{<:Any, <:Any, <:Any, <:MassConsistentVelocity}) = one(grid)
+                                                        ::ExplicitVerticalVelocity) = one(grid)
 
 # Disambiguates against the `ZeroField` shortcut above.
 @inline AtmosphereModels.div_ρUc(i, j, k, grid, ::BoundsPreservingAVIDWENO, ρ, U, ::ZeroField) = zero(grid)
@@ -116,60 +134,48 @@ Adapt.adapt_structure(to, v::ExplicitVerticalVelocity) =
 # Without the s-scaled velocity the bounded path transported 1 + (1 - s) times: a full
 # explicit flux plus the implicit remainder (issue #913). Horizontal fluxes stay explicit.
 @inline function AtmosphereModels.div_ρUc(i, j, k, grid, advection::BoundsPreservingAVIDWENO, ρ, U, c)
-    wᵉ = ExplicitVerticalVelocity(grid, advection, time_discretization(advection), U.w)
+    wᵉ = explicit_vertical_velocity(advection, grid, U.w)
     div_x = bounded_tracer_flux_divergence_x(i, j, k, grid, advection, ρ, U.u, c)
     div_y = bounded_tracer_flux_divergence_y(i, j, k, grid, advection, ρ, U.v, c)
     div_z = bounded_tracer_flux_divergence_z(i, j, k, grid, advection, ρ, wᵉ, c)
     return V⁻¹ᶜᶜᶜ(i, j, k, grid) * (div_x + div_y + div_z)
 end
 
-# The vertical velocity the bounded flux functions below transport with: the velocity itself
-# for an explicit scheme, its s-scaled explicit fraction under adaptive implicit vertical
-# advection (the same `ExplicitVerticalVelocity` the bounded divergence uses, so the scaling is
-# applied exactly once).
+# The vertical velocity the flux functions transport with: the velocity itself for an explicit scheme, its
+# explicitly transported part under adaptive implicit vertical advection.
 @inline explicit_vertical_velocity(advection, grid, w) = w
-@inline explicit_vertical_velocity(advection::BoundsPreservingAVIDWENO, grid, w) =
-    ExplicitVerticalVelocity(grid, advection, time_discretization(advection), w)
+@inline explicit_vertical_velocity(advection::AIVA, grid, w) =
+    ExplicitVerticalVelocity(grid, time_discretization(vertical_scheme(advection)), w)
 
 #####
 ##### Advective mass fluxes for the sedimentation of condensate content
 #####
 #
-# General method of `AtmosphereModels.sedimentation_mass_fluxes`, consumed by
-# `AtmosphereModels.sedimentation_tendency`: through the two faces
-# of cell (i, j, k), the vertical advective flux of `q` at the combined velocity `wᵗ + wˢ` and at
-# the transport velocity `wᵗ` alone, with the tracer's own advection scheme, so that their
-# difference is by construction the sedimentation part of the mass flux the tracer tendency
-# applies to the cell through `div_ρUc`. For `advection === nothing` every flux vanishes
-# (Oceananigans returns zero), so no mass and no latent heat move, consistently.
+# General method of `AtmosphereModels.sedimentation_mass_fluxes`: through face k, the vertical
+# advective flux of `q` at the combined velocity `wᵗ + wˢ` and at the transport velocity `wᵗ`
+# alone, with the tracer's own advection scheme, so that their difference is by construction the
+# sedimentation part of the mass flux the tracer tendency applies through `div_ρUc`. For
+# `advection === nothing` every flux vanishes (Oceananigans returns zero), so no mass and no latent
+# heat move, consistently.
 #
 # Under adaptive implicit vertical advection these are the CFL-scaled explicit fluxes only,
 # the part of the transport the tendency applies; the first-order remainder the implicit solve
 # applies is moved with its content after the solve, from the solved state
 # (`AtmosphereModels.implicit_sedimentation_mass_fluxes`).
 
-@inline function AtmosphereModels.sedimentation_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q)
-    w = SumOfArrays{2}(wᵗ, wˢ)
-    F⁻ = (_advective_tracer_flux_z(i, j, k,   grid, advection, w,  q),
-          _advective_tracer_flux_z(i, j, k,   grid, advection, wᵗ, q))
-    F⁺ = (_advective_tracer_flux_z(i, j, k+1, grid, advection, w,  q),
-          _advective_tracer_flux_z(i, j, k+1, grid, advection, wᵗ, q))
-    return F⁻, F⁺
-end
+@inline AtmosphereModels.sedimentation_mass_fluxes(i, j, k, grid, advection, wᵗ, wˢ, q) =
+    (_advective_tracer_flux_z(i, j, k, grid, advection, explicit_vertical_velocity(advection, grid, SumOfArrays{2}(wᵗ, wˢ)), q),
+     _advective_tracer_flux_z(i, j, k, grid, advection, explicit_vertical_velocity(advection, grid, wᵗ), q))
 
 # Bounds-preserving WENO rescales its face reconstructions by the cached limiter of the cell
-# each one draws on, so the fluxes of cell k are rebuilt from the same limited reconstructions
+# each one draws on, so the fluxes are rebuilt from the same limited reconstructions
 # `bounded_tracer_flux_divergence_z` forms its mass fluxes from: the latent heat stays with the
 # mass at cloud and precipitation edges, where the limiter acts and the unlimited WENO fluxes
 # would move heat the tracer tendency does not move.
 @inline function AtmosphereModels.sedimentation_mass_fluxes(i, j, k, grid, advection::BoundsPreservingWENO, wᵗ, wˢ, q)
-    w = SumOfArrays{2}(wᵗ, wˢ)
-    c₋ᴸ, c₋ᴿ, c₊ᴸ, c₊ᴿ = bounded_face_reconstructions(i, j, k, grid, advection, q)
-    F⁻ = (bounded_sedimentation_mass_flux(i, j, k,   grid, advection, w,  q, c₋ᴸ, c₋ᴿ),
-          bounded_sedimentation_mass_flux(i, j, k,   grid, advection, wᵗ, q, c₋ᴸ, c₋ᴿ))
-    F⁺ = (bounded_sedimentation_mass_flux(i, j, k+1, grid, advection, w,  q, c₊ᴸ, c₊ᴿ),
-          bounded_sedimentation_mass_flux(i, j, k+1, grid, advection, wᵗ, q, c₊ᴸ, c₊ᴿ))
-    return F⁻, F⁺
+    cᴸ, cᴿ = bounded_face_reconstructions(i, j, k, grid, advection, q)
+    return (bounded_sedimentation_mass_flux(i, j, k, grid, advection, SumOfArrays{2}(wᵗ, wˢ), q, cᴸ, cᴿ),
+            bounded_sedimentation_mass_flux(i, j, k, grid, advection, wᵗ, q, cᴸ, cᴿ))
 end
 
 # Face flux from the limited reconstructions `cᴸ`, `cᴿ`, with the explicit CFL scaling that
@@ -180,26 +186,16 @@ end
     return Azᶜᶜᶠ(i, j, k, grid) * upwind_biased_product(wₑ, cᴸ, cᴿ)
 end
 
-# Reconstructions of `c` at the lower (`k`) and upper (`k + 1`) faces of cell (i, j, k), returned
-# as `(c₋ᴸ, c₋ᴿ, c₊ᴸ, c₊ᴿ)`, each rescaled by the cached bounds-preserving limiter θ of the cell it
-# draws on (k − 1, k, k and k + 1), exactly as `bounded_tracer_flux_divergence_z` forms its face
-# states, so that the two cells sharing a face see the same limited flux through it and the
-# latent heat moves with exactly the mass the tracer tendency moves. The limiter is refreshed by
-# `update_advection!` before the tendencies that consume it (see `update_state!`).
+# Left- and right-biased reconstructions `(cᴸ, cᴿ)` of `c` at face k, each rescaled by the cached
+# bounds-preserving limiter θ of the cell it draws on (k − 1 and k), exactly as
+# `bounded_tracer_flux_divergence_z` forms its face states, so that the latent heat moves with
+# exactly the mass the tracer tendency moves. The limiter is refreshed by `update_advection!`
+# before the tendencies that consume it (see `update_state!`).
 @inline function bounded_face_reconstructions(i, j, k, grid, advection::BoundsPreservingWENO, c)
-    θ = advection.bounds.limiter
-
-    c₊ᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k+1, grid, advection, LeftBias,  c)
-    c₊ᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k+1, grid, advection, RightBias, c)
-    c₋ᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k,   grid, advection, LeftBias,  c)
-    c₋ᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k,   grid, advection, RightBias, c)
-
-    c₊ᴸ = rescaled_reconstruction(c₊ᴸ, i, j, k,   grid, θ, c)
-    c₊ᴿ = rescaled_reconstruction(c₊ᴿ, i, j, k+1, grid, θ, c)
-    c₋ᴸ = rescaled_reconstruction(c₋ᴸ, i, j, k-1, grid, θ, c)
-    c₋ᴿ = rescaled_reconstruction(c₋ᴿ, i, j, k,   grid, θ, c)
-
-    return c₋ᴸ, c₋ᴿ, c₊ᴸ, c₊ᴿ
+    θ = advection.bounds.reconstruction_limiter
+    cᴸ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, LeftBias,  c)
+    cᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, advection, RightBias, c)
+    return rescaled_reconstruction(cᴸ, i, j, k-1, grid, θ, c), rescaled_reconstruction(cᴿ, i, j, k, grid, θ, c)
 end
 
 #####
@@ -224,7 +220,7 @@ high-order explicit flux and its first-order implicit remainder, evaluated at `c
 Returns a positive value for downward (out-of-domain) flux.
 """
 @inline function bottom_advective_tracer_flux(i, j, grid, advection, ρ, w, c)
-    flux_Az = _advective_tracer_flux_z(i, j, 1, grid, advection, w, c)
+    flux_Az = _advective_tracer_flux_z(i, j, 1, grid, advection, explicit_vertical_velocity(advection, grid, w), c)
     ρ_face = ℑzᵃᵃᶠ(i, j, 1, grid, ρ)
     explicit_flux = -ρ_face * flux_Az / Azᶜᶜᶠ(i, j, 1, grid)
     return explicit_flux + implicit_bottom_advective_tracer_flux(i, j, grid, advection, ρ_face, w, c)
@@ -243,7 +239,7 @@ end
 # Bounds-preserving WENO: the bottom face flux of cell 1 as `bounded_tracer_flux_divergence_z`
 # forms it, from the reconstructions rescaled by the cached limiter of each donor cell.
 @inline function bottom_advective_tracer_flux(i, j, grid, advection::BoundsPreservingWENO, ρ, w, c)
-    c₋ᴸ, c₋ᴿ, _, _ = bounded_face_reconstructions(i, j, 1, grid, advection, c)
+    c₋ᴸ, c₋ᴿ = bounded_face_reconstructions(i, j, 1, grid, advection, c)
     explicit_w = explicit_vertical_velocity(advection, grid, w)
     @inbounds w⁻ = explicit_w[i, j, 1]
     ρ_face = ℑzᵃᵃᶠ(i, j, 1, grid, ρ)
@@ -299,5 +295,7 @@ function sedimenting_bottom_flux_field(model, mass_fraction)
                                                                  mass_fraction)
     return Field(operation)
 end
+
+include("face_flux_scalar_advection.jl")
 
 end # module

@@ -86,7 +86,7 @@ end
     end
     𝒰 = thermodynamic_state(qᵛ)
     ρ = density(𝒰, constants)
-    ρqˢ = ρ * FT(p3.minimum_mass_mixing_ratio)
+    ρqˢ = ρ * FT(p3.minimum_mass_fraction)
 
     # The number tendencies of rain, ice and cloud droplets over a stage that starts with the
     # number densities `ρn` and the mass densities `ρq`, with the number sources `S` among the
@@ -107,7 +107,7 @@ end
         processes = (rain = result.tendency_ρnʳ, ice = result.tendency_ρnⁱ, cloud = result.tendency_ρnᶜˡ)
         relaxation = (rain = relaxations.rain, ice = relaxations.ice, cloud = relaxations.cloud)
         explicit = (rain = ρ * limited.rain_number_correction,
-                    ice = ρ * (limited.ice_number_correction - limited.ni_limit),
+                    ice = ρ * (limited.ice_number_correction - limited.ice_number_limit),
                     cloud = ρ * limited.cloud_number_correction)
         return (; total = map(+, processes, relaxation, S), relaxation, explicit)
     end

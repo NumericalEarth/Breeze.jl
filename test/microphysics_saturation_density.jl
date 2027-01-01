@@ -147,6 +147,9 @@ end
     microphysics_model_update!(model.microphysics, model)
     @test minimum(column(model.microphysical_fields.precipitation_rate)) > 0
 
+    # The specific moisture is diagnostic: refresh it from the updated prognostics, as the time steppers do
+    update_state!(model)
+
     qᵛ = column(specific_prognostic_moisture(model))
     qᵛ⁺ = column(SaturationSpecificHumidityField(model))
     @test all(isapprox.(qᵛ, qᵛ⁺; rtol = 1e-3))

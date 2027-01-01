@@ -36,8 +36,8 @@ Fields:
   [`SourceBrackets`](@ref), or `nothing` for a gas optics model without a source table
 - `reflectance`, `transmittance`, `direct_reflectance`, `direct_diffuse_transmittance`,
   `direct_flux`: Shortwave adding-method layer scratch of every g point, `(Ng, Nb, N)`. The
-  longwave solution reuses `transmittance` and `reflectance` for its layer transmittance and
-  upward source.
+  longwave solution reuses `transmittance`, `reflectance` and `direct_reflectance` for its layer
+  transmittance, upward source and the downward flux that enters the layer.
 - `stack_albedo`, `source`: Shortwave adding-method interface scratch of every g point, `(Ng, Nb, N + 1)`
 - `upwelling`, `downwelling`: The fluxes of every g point on the grid's faces, top-down and each
   positive in its own direction, `(Ng, Nb, Nz + 1)`; the longwave and the shortwave solution use
@@ -248,8 +248,12 @@ end
 # Column `c` of the batch, row `jᵇ` of it
 @inline batch_column(i, jᵇ, Nx) = i + (jᵇ - 1) * Nx
 
+# Its inverse: the `i` and the batch row `jᵇ` of batch column `c`
+@inline batch_column_i(c, Nx) = (c - 1) % Nx + 1
+@inline batch_column_row(c, Nx) = (c - 1) ÷ Nx + 1
+
 # The scratch of g point `g` of batch column `c`: the shortwave adding method's, and the longwave
-# solution's transmittance and upward source in two of the same rows
+# solution's transmittance, upward source and entering downward flux in three of the same rows
 @inline shortwave_scratch(g, c, workspace) = ShortwaveColumnScratch(view(workspace.reflectance, g, c, :),
                                                                     view(workspace.transmittance, g, c, :),
                                                                     view(workspace.direct_reflectance, g, c, :),
@@ -258,4 +262,6 @@ end
                                                                     view(workspace.stack_albedo, g, c, :),
                                                                     view(workspace.source, g, c, :))
 
-@inline longwave_scratch(g, c, workspace) = (view(workspace.transmittance, g, c, :), view(workspace.reflectance, g, c, :))
+@inline longwave_scratch(g, c, workspace) = (view(workspace.transmittance, g, c, :),
+                                             view(workspace.reflectance, g, c, :),
+                                             view(workspace.direct_reflectance, g, c, :))

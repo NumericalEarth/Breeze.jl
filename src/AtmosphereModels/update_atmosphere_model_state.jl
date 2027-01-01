@@ -36,30 +36,12 @@ end
 # the operator-split microphysics update (`microphysics_model_update!`), which mutates
 # prognostic fields by a full `Δt` and so must run exactly once per step — the
 # time-steppers invoke it directly. (The tendency-interface microphysics still runs
-# every RK stage as part of `compute_tendencies!`.)
-TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendencies=true) =
-    update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
-
-# `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies)
-
-function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; compute_tendencies)
-    fix_negative_moisture!(model)  # fix negative moisture from advection
-    compute_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)
-    @apply_regionally tracer_density_to_specific!(model) # convert tracer density to specific tracer distribution
-
-    Oceananigans.Models.update_model_field_time_series!(model, model.clock)
-
-    # Synchronous: nothing completes an asynchronous fill here, so on a `Distributed` grid the halos
-    # of every prognostic that is not filled again below (the tracers) would never be received.
-    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
-    # Momentum is a prognostic field, filled just above, and so is the continuity density
-    # unless it is a reference profile (anelastic dynamics).
-    fill_density = !continuity_density_is_prognostic(model.dynamics)
-    compute_auxiliary_variables!(model; fill_momentum = false, fill_density)
+# every RK stage as part of `compute_tendencies!`.) Radiation decides for itself whether
+# to solve (see `update_radiation!`).
+function TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendencies=true)
+    refresh_diagnostic_state!(model)
     update_boundary_conditions!(prognostic_fields(model), model)
-    update_radiation_fluxes!(model.radiation, model)
+    update_radiation!(model.radiation, model)
     compute_forcings!(model)
 
     for callback in callbacks
@@ -74,6 +56,34 @@ function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; co
 
     @apply_regionally tracer_specific_to_density!(model) # convert specific tracer distribution to tracer density
 
+    return nothing
+end
+
+# The part of `update_state!` that diagnoses the state from the prognostic fields: halos and
+# auxiliary variables. Leaves the tracers as specific quantities, for the caller to convert back.
+function refresh_diagnostic_state!(model)
+    fix_negative_moisture!(model)  # fix negative moisture from advection
+    compute_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)
+    @apply_regionally tracer_density_to_specific!(model) # convert tracer density to specific tracer distribution
+
+    Oceananigans.Models.update_model_field_time_series!(model, model.clock)
+
+    # Synchronous: nothing completes an asynchronous fill here, so on a `Distributed` grid the halos
+    # of every prognostic that is not filled again below (the tracers) would never be received.
+    fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
+    # Momentum is a prognostic field, filled just above, and so is the continuity density
+    # unless it is a reference profile (anelastic dynamics).
+    fill_density = !continuity_density_is_prognostic(model.dynamics)
+    compute_auxiliary_variables!(model; fill_momentum = false, fill_density)
+
+    return nothing
+end
+
+# Refresh the halos and diagnostics an operator-split microphysics update reads, without
+# boundary conditions, radiation or tendencies.
+function refresh_for_microphysics!(model)
+    refresh_diagnostic_state!(model)
+    @apply_regionally tracer_specific_to_density!(model)
     return nothing
 end
 
@@ -240,8 +250,9 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
                    model.thermodynamic_constants)
 
     u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
-    launch!(arch, grid, u_parameters, compute_x_momentum_tendency!, Gρu, grid, u_args)
-    launch!(arch, grid, v_parameters, compute_y_momentum_tendency!, Gρv, grid, v_args)
+    advection = model.advection.momentum
+    launch_advection_kernel!(arch, grid, u_parameters, (Face(), Center(), Center()), advection, compute_x_momentum_tendency!, Gρu, u_args)
+    launch_advection_kernel!(arch, grid, v_parameters, (Center(), Face(), Center()), advection, compute_y_momentum_tendency!, Gρv, v_args)
     compute_vertical_momentum_tendency!(model, Gρw, w_args)
 
     return nothing
@@ -280,7 +291,8 @@ end
 # anelastic mass constraint with rigid boundaries forces no resolved vertical velocity in a column.
 function compute_vertical_momentum_tendency!(model::AtmosphereModel, Gρw, w_args)
     grid = model.grid
-    launch!(grid.architecture, grid, :xyz, compute_z_momentum_tendency!, Gρw, grid, w_args)
+    launch_advection_kernel!(grid.architecture, grid, :xyz, (Center(), Center(), Face()), model.advection.momentum,
+                             compute_z_momentum_tendency!, Gρw, w_args)
     return nothing
 end
 
@@ -444,10 +456,13 @@ end
     μ = extract_microphysical_prognostics(i, j, k, microphysics, microphysical_fields)
     𝒰₁ = maybe_adjust_thermodynamic_state(𝒰₀, microphysics, qᵛᵉ, constants, μ, ρ)
 
+    # Temperature is evaluated before the microphysical update, which may need it too
+    # (P3's cloud fall speeds), so the compiler can reuse this evaluation there.
+    T = Thermodynamics.temperature(𝒰₁, constants)
+
     update_microphysical_fields!(microphysical_fields, i, j, k, grid,
                                  microphysics, ρ, 𝒰₁, constants)
 
-    T = Thermodynamics.temperature(𝒰₁, constants)
     @inbounds temperature[i, j, k] = T
 end
 

@@ -1,4 +1,4 @@
-using Oceananigans: CenterField, Field
+using Oceananigans: CenterField, Field, set!
 using Oceananigans.Fields: ZeroField
 using Oceananigans.Grids: Center
 using Oceananigans.Operators: ℑzᵃᵃᶜ
@@ -204,7 +204,7 @@ In the prognostic path (aerosol activation enabled), it returns the advected
 per-mass number `μ.ρnᶜˡ / ρ` as usual.
 """
 @inline effective_cloud_droplet_number(p3::P3, ρnᶜˡ, ρ) =
-    isnothing(p3.aerosol) ? p3.cloud.number_concentration / ρ : ρnᶜˡ / ρ
+    @withmath p3.arithmetic isnothing(p3.aerosol) ? p3.cloud.number_concentration / ρ : ρnᶜˡ / ρ
 
 #####
 ##### Moisture prognostic name
@@ -316,6 +316,12 @@ end
 @inline aerosol_fields(::Nothing, grid) = (;)
 @inline aerosol_fields(::AerosolActivation{<:Any, false}, grid) = (;)
 
+function aerosol_fields(aerosol::AerosolActivation{<:Any, false, <:Any, true}, grid)
+    nᵃ = CenterField(grid)              # Prescribed total aerosol number [kg⁻¹]
+    set!(nᵃ, sum_aerosol_number(aerosol))
+    return (; nᵃ)
+end
+
 @inline aerosol_fields(::AerosolActivation{<:Any, true}, grid) =
     (; ρnᵃ = CenterField(grid),         # Unactivated aerosol number density [1/m³]
      nᵃ = CenterField(grid))            # Unactivated aerosol [kg⁻¹]
@@ -355,23 +361,23 @@ P3 is a non-equilibrium scheme, so all cloud and precipitation variables come
 from the prognostic fields `μ`, not from the thermodynamic state `𝒰`.
 """
 @inline function AM.microphysical_state(p3::P3, ρ, μ, 𝒰, velocities)
-    qᶜˡ = μ.ρqᶜˡ / ρ
+    qᶜˡ = @withmath p3.arithmetic μ.ρqᶜˡ / ρ
     # ρnᶜˡ is absent unless the aerosol-activation path is enabled; the prescribed-Nᶜˡ
     # branch of `effective_cloud_droplet_number` ignores the value it is handed.
     nᶜˡ = effective_cloud_droplet_number(p3, get_or_default(μ, Val(:ρnᶜˡ), 0 * ρ), ρ)
-    qʳ  = μ.ρqʳ / ρ
-    nʳ  = μ.ρnʳ / ρ
-    qⁱ  = μ.ρqⁱ / ρ
-    nⁱ  = μ.ρnⁱ / ρ
+    qʳ  = @withmath p3.arithmetic μ.ρqʳ / ρ
+    nʳ  = @withmath p3.arithmetic μ.ρnʳ / ρ
+    qⁱ  = @withmath p3.arithmetic μ.ρqⁱ / ρ
+    nⁱ  = @withmath p3.arithmetic μ.ρnⁱ / ρ
     FT = typeof(ρ)
-    qʷⁱ = μ.ρqʷⁱ / ρ
-    rime_state = consistent_rime_state(p3, qⁱ, μ.ρqᶠ / ρ, μ.ρbᶠ / ρ)
+    qʷⁱ = @withmath p3.arithmetic μ.ρqʷⁱ / ρ
+    rime_state = @withmath p3.arithmetic consistent_rime_state(p3, qⁱ, μ.ρqᶠ / ρ, μ.ρbᶠ / ρ)
     qᶠ  = rime_state.qᶠ
     bᶠ  = rime_state.bᶠ
     # ρδqᵛ⁺ˡ is absent unless prognostic vapor excess is enabled; default to 0.
-    δqᵛ⁺ˡ = get_or_default(μ, Val(:ρδqᵛ⁺ˡ), 0 * ρ) / ρ
+    δqᵛ⁺ˡ = @withmath p3.arithmetic get_or_default(μ, Val(:ρδqᵛ⁺ˡ), 0 * ρ) / ρ
     # ρnᵃ is absent unless the reservoir is prognostic; default to 0.
-    nᵃ = get_or_default(μ, Val(:ρnᵃ), 0 * ρ) / ρ
+    nᵃ = @withmath p3.arithmetic get_or_default(μ, Val(:ρnᵃ), 0 * ρ) / ρ
     return P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, δqᵛ⁺ˡ, nᵃ,
                                 vertical_velocity(velocities, FT))
 end
@@ -385,9 +391,9 @@ end
 # (see `AM.update_microphysical_fields!`), because writing it back would overwrite the
 # prognostics between the stages of a multistage time step.
 @inline function AM.postprocess_microphysical_prognostics(p3::P3, μ::NamedTuple, ρ)
-    qⁱ = μ.ρqⁱ / ρ
-    qᶠ = μ.ρqᶠ / ρ
-    bᶠ = μ.ρbᶠ / ρ
+    qⁱ = @withmath p3.arithmetic μ.ρqⁱ / ρ
+    qᶠ = @withmath p3.arithmetic μ.ρqᶠ / ρ
+    bᶠ = @withmath p3.arithmetic μ.ρbᶠ / ρ
     rime_state = consistent_rime_state(p3, qⁱ, qᶠ, bᶠ)
     return merge(μ, (; ρqᶠ = ρ * rime_state.qᶠ,
                      ρbᶠ = ρ * rime_state.bᶠ))
@@ -397,40 +403,109 @@ end
 # `p3.aerosol` rather than indexing behind a runtime branch, because in the prescribed-Nᶜˡ
 # path the `ρnᶜˡ`/`ρnᵃ` fields do not exist at all.
 @inline grid_cloud_droplet_number(p3::P3, ::Nothing, μ, i, j, k, ρ) =
-    p3.cloud.number_concentration / ρ
+    @withmath p3.arithmetic p3.cloud.number_concentration / ρ
 @inline grid_cloud_droplet_number(p3::P3, ::AerosolActivation, μ, i, j, k, ρ) =
-    @inbounds μ.ρnᶜˡ[i, j, k] / ρ
+    @inbounds @withmath p3.arithmetic μ.ρnᶜˡ[i, j, k] / ρ
 
-@inline grid_aerosol_number(::Nothing, μ, i, j, k, ρ) = 0 * ρ
-@inline grid_aerosol_number(::AerosolActivation{<:Any, false}, μ, i, j, k, ρ) = 0 * ρ
+@inline grid_aerosol_number(::Nothing, μ, i, j, k, ρ, arithmetic = IEEEArithmetic()) = 0 * ρ
+@inline grid_aerosol_number(::AerosolActivation{<:Any, false}, μ, i, j, k, ρ, arithmetic = IEEEArithmetic()) = 0 * ρ
+@inline grid_aerosol_number(::AerosolActivation{<:Any, false, <:Any, true}, μ, i, j, k, ρ, arithmetic = IEEEArithmetic()) =
+    @inbounds μ.nᵃ[i, j, k]
 
-@inline grid_aerosol_number(::AerosolActivation{<:Any, true}, μ, i, j, k, ρ) = @inbounds μ.ρnᵃ[i, j, k] / ρ
+@inline grid_aerosol_number(::AerosolActivation{<:Any, true}, μ, i, j, k, ρ, arithmetic = IEEEArithmetic()) =
+    @inbounds @withmath arithmetic μ.ρnᵃ[i, j, k] / ρ
 
 # Same for the optional vapor-excess prognostic: absent with prediction
 # disabled, where it collapses to zero anyway.
-@inline grid_vapor_excess(::ProcessRate{FT, DiagnosticVaporExcess}, μ, i, j, k, ρ) where FT = 0 * ρ
-@inline grid_vapor_excess(::ProcessRate{FT, PrognosticVaporExcess}, μ, i, j, k, ρ) where FT =
-    @inbounds μ.ρδqᵛ⁺ˡ[i, j, k] / ρ
+@inline grid_vapor_excess(::ProcessRate{FT, DiagnosticVaporExcess}, μ, i, j, k, ρ, arithmetic = IEEEArithmetic()) where FT = 0 * ρ
+@inline grid_vapor_excess(::ProcessRate{FT, PrognosticVaporExcess}, μ, i, j, k, ρ, arithmetic = IEEEArithmetic()) where FT =
+    @inbounds @withmath arithmetic μ.ρδqᵛ⁺ˡ[i, j, k] / ρ
 
-@inline function AM.grid_microphysical_state(i, j, k, grid, p3::P3, μ, ρ, 𝒰, velocities)
-    nᶜˡ = grid_cloud_droplet_number(p3, p3.aerosol, μ, i, j, k, ρ)
+@inline AM.grid_microphysical_state(i, j, k, grid, p3::P3, μ, ρ, 𝒰, velocities) =
+    first(p3_grid_state_and_rime(i, j, k, grid, p3, μ, ρ, velocities))
+
+# The grid state together with the full consistent rime state (`Fᶠ` and `ρᶠ` as well as
+# the `qᶠ`, `bᶠ` the state carries), so the P3 kernels need not re-derive the rime
+# fraction and density from a state that is already consistent. The specific quantities
+# stay `ρx / ρ` rather than `ρx × (1/ρ)`: the reservoir limiters compare `q / τ × τ` with
+# `q`, so `q` must round exactly as before or cells near those limits re-sort.
+@inline p3_grid_state_and_rime(i, j, k, grid, p3::P3, μ, ρ, velocities) =
+    p3_grid_state_and_rime(ComputedSpecificQuantities(), i, j, k, grid, p3, μ, ρ, velocities)
+
+# Where the grid state takes its specific quantities from
+struct ComputedSpecificQuantities end   # ρx / ρ, from the prognostic fields
+struct StoredSpecificQuantities end     # the specific fields that `p3_update_microphysical_auxiliaries!` wrote
+
+# The tendency kernel reads the stored specific fields: `update_state!` wrote them as ρx / ρ from
+# the prognostic fields and the density that the kernel sees, so they are the quotients the kernel
+# would form, bit for bit, and reading them saves nine divisions in every cell, including the cells
+# the activity gate then skips. With fast math the kernel divides differently than the auxiliary
+# kernel does, so there it keeps dividing; and it keeps dividing with approximate division, whose
+# divisions cost less than reading nine more fields.
+@inline tendency_specific_quantities(arithmetic) = StoredSpecificQuantities()
+@inline tendency_specific_quantities(::FastArithmetic) = ComputedSpecificQuantities()
+@inline tendency_specific_quantities(::ApproximateDivision) = ComputedSpecificQuantities()
+
+@inline stored_cloud_droplet_number(p3::P3, ::Nothing, μ, i, j, k, ρ) = grid_cloud_droplet_number(p3, nothing, μ, i, j, k, ρ)
+@inline stored_cloud_droplet_number(p3::P3, ::AerosolActivation, μ, i, j, k, ρ) = @inbounds μ.nᶜˡ[i, j, k]
+
+@inline stored_aerosol_number(aerosol, μ, i, j, k, ρ) = grid_aerosol_number(aerosol, μ, i, j, k, ρ)
+@inline stored_aerosol_number(::AerosolActivation{<:Any, true}, μ, i, j, k, ρ) = @inbounds μ.nᵃ[i, j, k]
+
+@inline stored_vapor_excess(::ProcessRate{FT, DiagnosticVaporExcess}, μ, i, j, k, ρ) where FT = 0 * ρ
+@inline stored_vapor_excess(::ProcessRate{FT, PrognosticVaporExcess}, μ, i, j, k, ρ) where FT = @inbounds μ.δqᵛ⁺ˡ[i, j, k]
+
+# The grid state before the rime projection: `qᶠ` and `bᶠ` are the raw ratios ρqᶠ / ρ and ρbᶠ / ρ.
+# The activity gate of the tendency kernel reads nothing of the rime, so the kernel builds this
+# state for every cell and projects the rime (`p3_consistent_state`) only in the cells it evaluates.
+@inline function p3_grid_raw_state(::StoredSpecificQuantities, i, j, k, grid, p3::P3, μ, ρ, velocities)
+    nᶜˡ = stored_cloud_droplet_number(p3, p3.aerosol, μ, i, j, k, ρ)
     @inbounds begin
-        qᶜˡ = μ.ρqᶜˡ[i, j, k] / ρ
-        qʳ  = μ.ρqʳ[i, j, k] / ρ
-        nʳ  = μ.ρnʳ[i, j, k] / ρ
-        qⁱ  = μ.ρqⁱ[i, j, k] / ρ
-        nⁱ  = μ.ρnⁱ[i, j, k] / ρ
-        qʷⁱ = μ.ρqʷⁱ[i, j, k] / ρ
+        qᶜˡ = μ.qᶜˡ[i, j, k]
+        qʳ  = μ.qʳ[i, j, k]
+        nʳ  = μ.nʳ[i, j, k]
+        qⁱ  = μ.qⁱ[i, j, k]
+        nⁱ  = μ.nⁱ[i, j, k]
+        qᶠ  = μ.qᶠ[i, j, k]
+        bᶠ  = μ.bᶠ[i, j, k]
+        qʷⁱ = μ.qʷⁱ[i, j, k]
     end
     FT = typeof(ρ)
-    rime_state = consistent_rime_state(p3, qⁱ, @inbounds(μ.ρqᶠ[i, j, k]) / ρ, @inbounds(μ.ρbᶠ[i, j, k]) / ρ)
-    qᶠ  = rime_state.qᶠ
-    bᶠ  = rime_state.bᶠ
-    δqᵛ⁺ˡ = grid_vapor_excess(p3.process_rates, μ, i, j, k, ρ)
-    nᵃ   = grid_aerosol_number(p3.aerosol, μ, i, j, k, ρ)
+    δqᵛ⁺ˡ = stored_vapor_excess(p3.process_rates, μ, i, j, k, ρ)
+    nᵃ = stored_aerosol_number(p3.aerosol, μ, i, j, k, ρ)
     w = interpolate_w_to_center(grid, i, j, k, velocities.w, FT)
     return P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, δqᵛ⁺ˡ, nᵃ, w)
 end
+
+@inline function p3_grid_raw_state(::ComputedSpecificQuantities, i, j, k, grid, p3::P3, μ, ρ, velocities)
+    nᶜˡ = grid_cloud_droplet_number(p3, p3.aerosol, μ, i, j, k, ρ)
+    @inbounds begin
+        qᶜˡ = @withmath p3.arithmetic μ.ρqᶜˡ[i, j, k] / ρ
+        qʳ  = @withmath p3.arithmetic μ.ρqʳ[i, j, k] / ρ
+        nʳ  = @withmath p3.arithmetic μ.ρnʳ[i, j, k] / ρ
+        qⁱ  = @withmath p3.arithmetic μ.ρqⁱ[i, j, k] / ρ
+        nⁱ  = @withmath p3.arithmetic μ.ρnⁱ[i, j, k] / ρ
+        qᶠ  = @withmath p3.arithmetic μ.ρqᶠ[i, j, k] / ρ
+        bᶠ  = @withmath p3.arithmetic μ.ρbᶠ[i, j, k] / ρ
+        qʷⁱ = @withmath p3.arithmetic μ.ρqʷⁱ[i, j, k] / ρ
+    end
+    FT = typeof(ρ)
+    δqᵛ⁺ˡ = grid_vapor_excess(p3.process_rates, μ, i, j, k, ρ, p3.arithmetic)
+    nᵃ = grid_aerosol_number(p3.aerosol, μ, i, j, k, ρ, p3.arithmetic)
+    w = interpolate_w_to_center(grid, i, j, k, velocities.w, FT)
+    return P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, δqᵛ⁺ˡ, nᵃ, w)
+end
+
+# The state with its rime projected onto the consistent rime state, and that rime state
+@inline function p3_consistent_state(p3::P3, ℳ::P3MicrophysicalState)
+    rime_state = consistent_rime_state(p3, ℳ.qⁱ, ℳ.qᶠ, ℳ.bᶠ)
+    consistent = P3MicrophysicalState(ℳ.qᶜˡ, ℳ.nᶜˡ, ℳ.qʳ, ℳ.nʳ, ℳ.qⁱ, ℳ.nⁱ, rime_state.qᶠ, rime_state.bᶠ,
+                                      ℳ.qʷⁱ, ℳ.δqᵛ⁺ˡ, ℳ.nᵃ, ℳ.w)
+    return consistent, rime_state
+end
+
+@inline p3_grid_state_and_rime(source, i, j, k, grid, p3::P3, μ, ρ, velocities) =
+    p3_consistent_state(p3, p3_grid_raw_state(source, i, j, k, grid, p3, μ, ρ, velocities))
 
 # Bounded ice moments plus the Table-1 bracket (`prep`) of the diagnostic population, which
 # the λ-limiter and the mean-density read share.
@@ -454,11 +529,11 @@ end
     mass_scale = FT(floors.mass_scale)
     has_ice_mass = qⁱ_raw > mass_scale
     qⁱ_total = max(qⁱ_raw, mass_scale)
-    nⁱ_global = min(max(0, nⁱ_raw),
-                    p3.process_rates.maximum_ice_number_density / ρ)
-    nⁱ_diagnostic = max(nⁱ_global, p3.minimum_number_mixing_ratio)
+    nⁱ_global = @withmath p3.arithmetic min(max(0, nⁱ_raw),
+                                            p3.process_rates.maximum_ice_number_density / ρ)
+    nⁱ_diagnostic = max(nⁱ_global, p3.minimum_number_per_unit_mass)
     limiter = p3.ice.lambda_limiter
-    prep = diagnostic_ice_bracket(limiter, qⁱ_total, nⁱ_diagnostic, Fᶠ, Fˡ, ρᶠ, floors)
+    prep = diagnostic_ice_bracket(limiter, qⁱ_total, nⁱ_diagnostic, Fᶠ, Fˡ, ρᶠ, floors, p3.arithmetic)
     nⁱ_bounded = bounded_ice_number(limiter, prep, qⁱ_total, nⁱ_diagnostic, floors)
     nⁱ = ifelse(has_ice_mass, nⁱ_bounded, FT(0))
     return P3IceMoments{FT, typeof(prep)}(qⁱ_total, nⁱ_diagnostic, nⁱ, prep)
@@ -492,8 +567,8 @@ end
         # `w` enters P3 solely through the adiabatic temperature tendency, which lives
         # in the tendency kernel.
         velocities = (u = ZeroField(), v = ZeroField(), w = ZeroField())
-        ℳ = AM.grid_microphysical_state(i, j, k, grid, p3, μ, ρ, 𝒰, velocities)
-        AM.update_microphysical_auxiliaries!(μ, i, j, k, grid, p3, ℳ, ρ, 𝒰, constants)
+        ℳ, rime_state = p3_grid_state_and_rime(i, j, k, grid, p3, μ, ρ, velocities)
+        p3_update_microphysical_auxiliaries!(μ, i, j, k, grid, p3, ℳ, rime_state, ρ, 𝒰, constants)
     end
     return nothing
 end
@@ -524,7 +599,14 @@ The diagnostic `qᵛ` field is updated from the thermodynamic state.
 # `compute_microphysical_tendencies!` evaluates them from the current state with an
 # adiabatic-only driver, which also keeps ~1000 lines of P3 process physics out of this
 # kernel. The fall-speed path is small by comparison.
-@inline function AM.update_microphysical_auxiliaries!(μ, i, j, k, grid, p3::P3, ℳ::P3MicrophysicalState, ρ, 𝒰, constants)
+@inline AM.update_microphysical_auxiliaries!(μ, i, j, k, grid, p3::P3, ℳ::P3MicrophysicalState, ρ, 𝒰, constants) =
+    p3_update_microphysical_auxiliaries!(μ, i, j, k, grid, p3, ℳ,
+                                         consistent_rime_state(p3, ℳ.qⁱ, ℳ.qᶠ, ℳ.bᶠ),
+                                         ρ, 𝒰, constants)
+
+# `rime_state` is the consistent rime state of `ℳ` (whose `qᶠ`, `bᶠ` it already carries).
+@inline function p3_update_microphysical_auxiliaries!(μ, i, j, k, grid, p3::P3, ℳ::P3MicrophysicalState,
+                                                      rime_state, ρ, 𝒰, constants)
     @inbounds μ.qᵛ[i, j, k]  = 𝒰.moisture_mass_fractions.vapor
     @inbounds μ.qᶜˡ[i, j, k] = ℳ.qᶜˡ
     @inbounds μ.qʳ[i, j, k]  = ℳ.qʳ
@@ -533,13 +615,13 @@ The diagnostic `qᵛ` field is updated from the thermodynamic state.
     @inbounds μ.nⁱ[i, j, k]  = ℳ.nⁱ
     # The raw prognostic ratios, not the consistent rime state the rates see: these are what
     # transport advects, and they must equal ρqᶠ / ρ and ρbᶠ / ρ.
-    @inbounds μ.qᶠ[i, j, k]  = μ.ρqᶠ[i, j, k] / ρ
-    @inbounds μ.bᶠ[i, j, k]  = μ.ρbᶠ[i, j, k] / ρ
+    @inbounds μ.qᶠ[i, j, k]  = @withmath p3.arithmetic μ.ρqᶠ[i, j, k] / ρ
+    @inbounds μ.bᶠ[i, j, k]  = @withmath p3.arithmetic μ.ρbᶠ[i, j, k] / ρ
     @inbounds μ.qʷⁱ[i, j, k] = ℳ.qʷⁱ
     write_cloud_number_diagnostic!(μ, i, j, k, grid, p3.aerosol, ℳ)
     write_aerosol_diagnostic!(μ, i, j, k, grid, p3.aerosol, ℳ)
     write_vapor_excess_diagnostic!(μ, i, j, k, grid, p3.process_rates, ℳ)
-    p3_compute_fall_speeds!(μ, i, j, k, p3, ρ, ℳ, 𝒰, constants)
+    p3_compute_fall_speeds!(μ, i, j, k, p3, ρ, ℳ, rime_state, 𝒰, constants)
 
     return nothing
 end
@@ -572,7 +654,7 @@ end
 end
 
 # GPU-safe property structs (NamedTuples require jl_f_tuple on GPU).
-struct P3CoreIceProps{FT, P}
+struct P3CoreIceProperties{FT, P}
     qᶠ :: FT
     bᶠ :: FT
     Fᶠ :: FT
@@ -589,7 +671,7 @@ struct P3CoreIceProps{FT, P}
     prep :: P
 end
 
-struct P3FallSpeedProps{FT}
+struct P3FallSpeedProperties{FT}
     Fᶠ :: FT
     Fˡ :: FT
     ρᶠ :: FT
@@ -600,7 +682,7 @@ struct P3FallSpeedProps{FT}
     ν :: FT
 end
 
-struct P3ProcessProps{FT}
+struct P3ProcessProperties{FT}
     qᶠ :: FT
     bᶠ :: FT
     Fᶠ :: FT
@@ -612,7 +694,12 @@ struct P3ProcessProps{FT}
     nⁱ_minimum_per_mass :: FT  # fewest ice particles per unit ice mass: the lower λ bound [1/kg]
     nⁱ_maximum_per_mass :: FT  # most ice particles per unit ice mass: the upper λ bound [1/kg]
     ρ_mean :: FT
-    Nᶜˡ :: FT
+    # Cloud size distribution of `ℳ`, reused by `compute_p3_process_rates` when no
+    # supersaturation adjustment changes the cloud water.
+    Nᶜˡ :: FT  # cloud droplet number per unit volume [1/m³]
+    nᶜˡ :: FT  # cloud droplet number per unit mass of air [1/kg]
+    μᶜˡ :: FT
+    λᶜˡ :: FT
     λʳ :: FT
 end
 
@@ -641,7 +728,7 @@ end
 # process rates need the resolved host tendencies assembled during that step.
 # Keep both computations scalar and return concrete structs for GPU compilation.
 @inline function p3_fall_speed_compute(p3::P3, ρ, ℳ::P3MicrophysicalState,
-                                       properties::P3FallSpeedProps, constants)
+                                       properties::P3FallSpeedProperties, constants)
     Fᶠ = properties.Fᶠ
     ρᶠ = properties.ρᶠ
 
@@ -677,7 +764,7 @@ end
 end
 
 @inline p3_tendency_compute(p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰,
-                            constants, properties::P3ProcessProps,
+                            constants, properties::P3ProcessProperties,
                             surface_temperature, temperature_tendency, pressure_tendency) =
     p3_tendency_compute(p3, ρ, ℳ, 𝒰, constants, properties,
                         surface_temperature, temperature_tendency, pressure_tendency,
@@ -686,7 +773,7 @@ end
 # `subgrid_statistics` are the statistics of the `condensation` option (`nothing`
 # for `GridMeanCondensation`).
 @inline function p3_tendency_compute(p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰,
-                                     constants, properties::P3ProcessProps,
+                                     constants, properties::P3ProcessProperties,
                                      surface_temperature, temperature_tendency,
                                      pressure_tendency, subgrid_statistics)
     # Passing `properties` lets compute_p3_process_rates skip the redundant
@@ -699,7 +786,7 @@ end
 end
 
 # The tendency of every P3 prognostic from one set of process rates.
-@inline function p3_tendencies(p3::P3, ρ, ℳ::P3MicrophysicalState, properties::P3ProcessProps,
+@inline function p3_tendencies(p3::P3, ρ, ℳ::P3MicrophysicalState, properties::P3ProcessProperties,
                                rates::P3ProcessRates, vapor_excess_tendency = tendency_ρδqᵛ⁺ˡ(rates, ρ, p3.process_rates))
     Fᶠ = properties.Fᶠ
     ρᶠ = properties.ρᶠ
@@ -713,7 +800,7 @@ end
     ice_mass_tendency = tendency_ρqⁱ(rates, ρ)
     ice_number_tendency = tendency_ρnⁱ(rates, ρ)
     rime_mass_tendency = tendency_ρqᶠ(rates, ρ, Fᶠ)
-    rime_volume_tendency = tendency_ρbᶠ(rates, ρ, Fᶠ, ρᶠ, ℳ.qⁱ, p3.process_rates)
+    rime_volume_tendency = tendency_ρbᶠ(rates, ρ, Fᶠ, ρᶠ, ℳ.qⁱ, p3.process_rates, p3.arithmetic)
     coating_mass_tendency = tendency_ρqʷⁱ(rates, ρ, p3.process_rates)
     vapor_mass_tendency = tendency_ρqᵛ(rates, ρ)
     # Aerosol depletion: every activated cloud droplet removes one from ρnᵃ. Zero in the
@@ -734,9 +821,9 @@ end
 # forcing on the gridded and parcel paths alike. This deliberately omits resolved transport,
 # turbulent mixing, radiation, and user forcing from the diffusional-growth driver; see
 # `_p3_add_tendencies_kernel!`.
-@inline function p3_adiabatic_temperature_tendency(ℳ::P3MicrophysicalState, 𝒰, constants)
+@inline function p3_adiabatic_temperature_tendency(ℳ::P3MicrophysicalState, 𝒰, constants, arithmetic = IEEEArithmetic())
     cᵖᵐ = mixture_heat_capacity(𝒰.moisture_mass_fractions, constants)
-    return -constants.gravitational_acceleration * ℳ.w / cᵖᵐ
+    return @withmath arithmetic -constants.gravitational_acceleration * ℳ.w / cᵖᵐ
 end
 
 @inline p3_adiabatic_pressure_tendency(ρ, ℳ::P3MicrophysicalState, constants) =
@@ -826,9 +913,57 @@ end
 # The caller supplies `ℳ` rather than a grid and velocities: `update_microphysical_auxiliaries!`
 # has already built the state for this cell, so rebuilding it here would repeat the whole
 # `grid_microphysical_state` read for nothing.
-@inline function p3_compute_fall_speeds!(μ, i, j, k, p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants)
-    properties = p3_fall_speed_properties(p3, ρ, ℳ, 𝒰, constants)
-    result = p3_fall_speed_compute(p3, ρ, ℳ, properties, constants)
+#
+# Each species' fall speeds are gated to zero below its own mass floor, so they are diagnosed
+# only where that species is present: the λ-limiter and fall-speed table reads are skipped
+# outside ice, the cloud size distribution outside cloud. This is the same quantity as
+# `p3_fall_speed_compute` at `p3_fall_speed_properties`, evaluated one species at a time. The
+# branches are deliberate: clear air, warm rain, and ice-only anvil are each spatially
+# coherent, so warps take them together.
+@inline p3_compute_fall_speeds!(μ, i, j, k, p3::P3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants) =
+    p3_compute_fall_speeds!(μ, i, j, k, p3, ρ, ℳ, consistent_rime_state(p3, ℳ.qⁱ, ℳ.qᶠ, ℳ.bᶠ),
+                            𝒰, constants)
+
+@inline function p3_compute_fall_speeds!(μ, i, j, k, p3::P3, ρ, ℳ::P3MicrophysicalState, rime_state,
+                                         𝒰, constants)
+    FT = typeof(ρ)
+    qᵐⁱⁿ = p3.minimum_mass_fraction
+
+    cloud = if ℳ.qᶜˡ ≥ qᵐⁱⁿ
+        cloud_size_distribution = diagnose_cloud_size_distribution(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+        ν = air_kinematic_viscosity(temperature(𝒰, constants), air_pressure(𝒰, constants), constants, p3.arithmetic)
+        cloud_terminal_velocities(p3, ℳ.qᶜˡ, ρ, ν, cloud_size_distribution.μᶜˡ, cloud_size_distribution.λᶜˡ, constants)
+    else
+        CloudTerminalVelocities{FT}(0, 0)
+    end
+
+    # Rain and ice fall speeds share the density power ρ^(-α) of their air-density
+    # corrections; evaluate it once where either species is present.
+    rain_present = max(0, ℳ.qʳ) ≥ qᵐⁱⁿ
+    ice_present = total_ice_mass(ℳ.qⁱ, active_liquid_on_ice(p3, ℳ.qʷⁱ)) ≥ qᵐⁱⁿ
+    ρ⁻ᵅ = if rain_present | ice_present
+        fall_speed_density_factor(p3.process_rates, ρ)
+    else
+        zero(FT)
+    end
+
+    rain = if rain_present
+        rain_terminal_velocities(p3, ℳ.qʳ, ℳ.nʳ, ρ, ρ⁻ᵅ)
+    else
+        RainTerminalVelocities{FT}(0, 0)
+    end
+
+    ice = if ice_present
+        ice_properties = p3_core_ice_properties(p3, ρ, ℳ, rime_state)
+        ice_terminal_velocities(p3, ice_properties.qⁱ_total, ice_properties.nⁱ, ice_properties.Fᶠ, ice_properties.ρᶠ, ρ;
+                                Fˡ = ice_properties.Fˡ, ρ⁻ᵅ)
+    else
+        IceTerminalVelocities{FT}(0, 0)
+    end
+
+    result = P3FallSpeedResult{FT}(cloud.mass_weighted, cloud.number_weighted,
+                                   rain.mass_weighted, rain.number_weighted,
+                                   ice.mass_weighted, ice.number_weighted)
     return write_p3_fall_speeds!(μ, i, j, k, p3, result)
 end
 
@@ -906,43 +1041,74 @@ end
 #   2. Gridless (ParcelModel): microphysical_tendencies builds state and computes rates directly.
 
 # Ice properties shared within each specialized consumer payload.
-@inline function p3_core_ice_properties(p3, ρ, ℳ::P3MicrophysicalState)
+@inline p3_core_ice_properties(p3, ρ, ℳ::P3MicrophysicalState) =
+    p3_core_ice_properties(p3, ρ, ℳ, consistent_rime_state(p3, ℳ.qⁱ, ℳ.qᶠ, ℳ.bᶠ))
+
+# `rime_state` is the consistent rime state of `ℳ`; the grid kernels pass the one
+# `p3_grid_state_and_rime` built, rather than re-deriving it from the consistent state.
+@inline function p3_core_ice_properties(p3, ρ, ℳ::P3MicrophysicalState, rime_state)
     FT = typeof(ρ)
     qʷⁱ = active_liquid_on_ice(p3, ℳ.qʷⁱ)
     qⁱ_raw = total_ice_mass(ℳ.qⁱ, qʷⁱ)
-    rime_state = consistent_rime_state(p3, ℳ.qⁱ, ℳ.qᶠ, ℳ.bᶠ)
-    Fˡ = liquid_fraction_on_ice(ℳ.qⁱ, qʷⁱ, p3.process_rates.floors)
+    Fˡ = liquid_fraction_on_ice(ℳ.qⁱ, qʷⁱ, p3.process_rates.floors, p3.arithmetic)
     moments = p3_ice_moments(p3, ρ, qⁱ_raw, ℳ.nⁱ,
                              rime_state.Fᶠ, Fˡ, rime_state.ρᶠ)
-    return P3CoreIceProps{FT, typeof(moments.prep)}(rime_state.qᶠ, rime_state.bᶠ,
+    return P3CoreIceProperties{FT, typeof(moments.prep)}(rime_state.qᶠ, rime_state.bᶠ,
                                                     rime_state.Fᶠ, Fˡ, rime_state.ρᶠ,
                                                     moments.qⁱ_total, moments.nⁱ,
                                                     moments.nⁱ_diagnostic, moments.prep)
 end
 
+# Ice and its coating share a projected area. Use the same bounded population as the
+# process rates, but its true mass for optics (the moment calculation has a mass floor).
+@inline function AM.radiative_cloud_properties(i, j, k, grid, p3::P3, ρ, μ, q, ice_radius)
+    @inbounds begin
+        qᶜˡ = @withmath p3.arithmetic μ.ρqᶜˡ[i, j, k] / ρ
+        qʷⁱ = @withmath p3.arithmetic active_liquid_on_ice(p3, μ.ρqʷⁱ[i, j, k] / ρ)
+        nⁱ = @withmath p3.arithmetic μ.ρnⁱ[i, j, k] / ρ
+        qᶠ = @withmath p3.arithmetic μ.ρqᶠ[i, j, k] / ρ
+        bᶠ = @withmath p3.arithmetic μ.ρbᶠ[i, j, k] / ρ
+    end
+
+    floors = p3.process_rates.floors
+    qⁱ = total_ice_mass(q.ice, qʷⁱ)
+    rime = consistent_rime_state(p3, q.ice, qᶠ, bᶠ)
+    Fˡ = liquid_fraction_on_ice(q.ice, qʷⁱ, floors, p3.arithmetic)
+    moments = p3_ice_moments(p3, ρ, qⁱ, nⁱ, rime.Fᶠ, Fˡ, rime.ρᶠ)
+    m̄ = mean_total_ice_mass(q.ice, qʷⁱ, moments.nⁱ, floors, p3.arithmetic)
+    table = p3.ice.bulk.effective_radius
+    bracket = ice_table_bracket(table, m̄, rime.Fᶠ, Fˡ, rime.ρᶠ, floors)
+    radius = evaluate_at(table, bracket)
+    radius = ifelse((qⁱ > 0) & (radius > 0), radius, ice_radius)
+    return (liquid = qᶜˡ, ice = qⁱ, ice_radius = radius)
+end
+
 @inline function p3_fall_speed_properties(p3, ρ, ℳ::P3MicrophysicalState, 𝒰, constants)
     FT = typeof(ρ)
     ice = p3_core_ice_properties(p3, ρ, ℳ)
-    cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+    cloud = diagnose_cloud_size_distribution(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
     T = temperature(𝒰, constants)
     P = air_pressure(𝒰, constants)
-    ν = air_kinematic_viscosity(T, P, constants)
-    return P3FallSpeedProps{FT}(ice.Fᶠ, ice.Fˡ, ice.ρᶠ, ice.qⁱ_total, ice.nⁱ,
+    ν = air_kinematic_viscosity(T, P, constants, p3.arithmetic)
+    return P3FallSpeedProperties{FT}(ice.Fᶠ, ice.Fˡ, ice.ρᶠ, ice.qⁱ_total, ice.nⁱ,
                                 cloud.μᶜˡ, cloud.λᶜˡ, ν)
 end
 
-@inline function p3_process_properties(p3, ρ, ℳ::P3MicrophysicalState)
+@inline p3_process_properties(p3, ρ, ℳ::P3MicrophysicalState) =
+    p3_process_properties(p3, ρ, ℳ, consistent_rime_state(p3, ℳ.qⁱ, ℳ.qᶠ, ℳ.bᶠ))
+
+@inline function p3_process_properties(p3, ρ, ℳ::P3MicrophysicalState, rime_state)
     FT = typeof(ρ)
-    ice = p3_core_ice_properties(p3, ρ, ℳ)
-    cloud = diagnose_cloud_dsd(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
-    λʳ = rain_slope_parameter(ℳ.qʳ, ℳ.nʳ, p3.process_rates)
+    ice = p3_core_ice_properties(p3, ρ, ℳ, rime_state)
+    cloud = diagnose_cloud_size_distribution(p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ρ)
+    λʳ = rain_slope_parameter(ℳ.qʳ, ℳ.nʳ, p3.process_rates, p3.arithmetic)
     ρ_mean = ice_mean_density(p3.ice.bulk, ice.prep)
     nⁱ_minimum_per_mass = minimum_ice_number_per_mass(p3.ice.lambda_limiter, ice.prep, ice.qⁱ_total)
     nⁱ_maximum_per_mass = maximum_ice_number_per_mass(p3.ice.lambda_limiter, ice.prep, ice.qⁱ_total)
-    return P3ProcessProps{FT}(ice.qᶠ, ice.bᶠ, ice.Fᶠ, ice.Fˡ, ice.ρᶠ,
+    return P3ProcessProperties{FT}(ice.qᶠ, ice.bᶠ, ice.Fᶠ, ice.Fˡ, ice.ρᶠ,
                               ice.qⁱ_total, ice.nⁱ, ice.nⁱ_diagnostic, nⁱ_minimum_per_mass, nⁱ_maximum_per_mass,
                               ρ_mean,
-                              cloud.Nᶜˡ, λʳ)
+                              cloud.Nᶜˡ, cloud.nᶜˡ, cloud.μᶜˡ, cloud.λᶜˡ, λʳ)
 end
 
 # Every P3 tendency from one process-rate evaluation, for callers with no grid. With no
@@ -953,7 +1119,7 @@ end
     # diagnoses inside compute_p3_process_rates.
     properties = p3_process_properties(p3, ρ, ℳ)
     surface_temperature = temperature(𝒰, constants)
-    temperature_tendency = p3_adiabatic_temperature_tendency(ℳ, 𝒰, constants)
+    temperature_tendency = p3_adiabatic_temperature_tendency(ℳ, 𝒰, constants, p3.arithmetic)
     pressure_tendency = p3_adiabatic_pressure_tendency(ρ, ℳ, constants)
     return p3_tendency_compute(p3, ρ, ℳ, 𝒰, constants, properties,
                                surface_temperature, temperature_tendency, pressure_tendency)

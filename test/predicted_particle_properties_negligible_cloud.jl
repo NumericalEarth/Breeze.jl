@@ -15,7 +15,7 @@ using Breeze.Microphysics.PredictedParticleProperties:
 @testset "P3 cloud number rates with negligible cloud mass [$FT]" for FT in (Float64, Float32)
     constants = ThermodynamicConstants(FT)
     p3 = PredictedParticlePropertiesMicrophysics(FT; aerosol = AerosolActivation(AerosolMode(FT)))
-    qmin = FT(p3.minimum_mass_mixing_ratio)
+    qmin = FT(p3.minimum_mass_fraction)
     ρ = FT(0.9)
 
     for qᶜˡ in (nextfloat(zero(FT)), FT(1e-30), qmin / 2), Nᶜˡ in (zero(FT), FT(1e8))

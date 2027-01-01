@@ -94,7 +94,7 @@ end
 @inline function placement_with_cloud_liquid(d, qᶜˡ, p3, ρ, transport, nᶜˡ,
                                              moments = saturation_excess_moments(d.a, d.m, d.σ))
     q̄ᶜˡ = max(0, qᶜˡ)
-    cloud = diagnose_cloud_dsd(p3, q̄ᶜˡ, nᶜˡ, ρ)
+    cloud = diagnose_cloud_size_distribution(p3, q̄ᶜˡ, nᶜˡ, ρ)
     ωˡ = p3_cloud_phase_relaxation_rate(p3, d.ξˡ, q̄ᶜˡ, ρ, transport, cloud)
     return placed_cloud_liquid(d.placement, d.a, d.m, d.σ, d.mean_excess, d.ξˡ, q̄ᶜˡ, d.qᵛ⁺ˡ, ωˡ, d.ωᵐ, moments)
 end
@@ -459,8 +459,8 @@ end
     ℂᵃᶜᶜʳ₂ = parameters.accretion_exponent
     d.degenerate && return rain_accretion_rate(p3, qᶜˡ, qʳ, ρ)
     qʳ₊ = max(0, qʳ)
-    qʳ₊ >= p3.minimum_mass_mixing_ratio || return zero(FT)   # no rain to accrete
-    moment = departed_liquid_moment(d, ℂᵃᶜᶜʳ₂, p3.minimum_mass_mixing_ratio)
+    qʳ₊ >= p3.minimum_mass_fraction || return zero(FT)   # no rain to accrete
+    moment = departed_liquid_moment(d, ℂᵃᶜᶜʳ₂, p3.minimum_mass_fraction)
     return ℂᵃᶜᶜʳ₁ * moment * qʳ₊^ℂᵃᶜᶜʳ₂
 end
 
@@ -493,24 +493,26 @@ end
               fraction = ifelse(d.degenerate, one(FT), P))
 end
 
-@inline function nucleating_fraction(::Nothing, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation)
+@inline function nucleating_fraction(::Nothing, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation,
+                                     arithmetic = IEEEArithmetic())
     FT = typeof(qᵛ)
-    𝒮ⁱ = (qᵛ - qᵛ⁺ⁱ) / max(qᵛ⁺ⁱ, minimum_saturation)
+    𝒮ⁱ = @withmath arithmetic (qᵛ - qᵛ⁺ⁱ) / max(qᵛ⁺ⁱ, minimum_saturation)
     return ifelse(𝒮ⁱ >= ℂⁿᵘᶜˡ₂, one(FT), zero(FT))
 end
 
-@inline nucleating_fraction(d::NamedTuple{names}, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation) where names =
-    nucleating_fraction(Val(:mⁱ ∈ names), d, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation)
+@inline nucleating_fraction(d::NamedTuple{names}, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation,
+                             arithmetic = IEEEArithmetic()) where names =
+    nucleating_fraction(Val(:mⁱ ∈ names), d, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation, arithmetic)
 
-@inline function nucleating_fraction(::Val{false}, d, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation)
+@inline function nucleating_fraction(::Val{false}, d, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation, arithmetic)
     threshold = ℂⁿᵘᶜˡ₂ * qᵛ⁺ⁱ - qᵛ⁺ˡ + qᵛ⁺ⁱ
     P, _ = vapor_excess_exceedance(d, threshold)
-    return ifelse(d.degenerate, nucleating_fraction(nothing, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation), P)
+    return ifelse(d.degenerate, nucleating_fraction(nothing, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation, arithmetic), P)
 end
 
-@inline function nucleating_fraction(::Val{true}, d, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation)
+@inline function nucleating_fraction(::Val{true}, d, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation, arithmetic)
     P, _ = ice_excess_exceedance(d, ℂⁿᵘᶜˡ₂ * qᵛ⁺ⁱ)
-    return ifelse(d.degenerate, nucleating_fraction(nothing, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation), P)
+    return ifelse(d.degenerate, nucleating_fraction(nothing, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, minimum_saturation, arithmetic), P)
 end
 
 @inline function ice_excess_exceedance(d, threshold)

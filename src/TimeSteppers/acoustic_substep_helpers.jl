@@ -27,7 +27,7 @@ using Breeze.AtmosphereModels:
     tracer_specific_to_density!
 
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
-                                     compute_transport_density_tendency!, scalar_state_dry_density
+                                     compute_transport_density_tendency!, scalar_state_dry_density, open_sides
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics
 
 const TerrainCompressibleAcousticModel =
@@ -112,6 +112,55 @@ function scalar_implicit_request(model, name, velocities)
     return (prognostic_fields(model)[name], closure_scalar_index(model, name), implicit_step_scheme(advection), w)
 end
 
+# The scalar fluxes and their implicit solves do not carry the dry mass imposed by wall
+# relaxation. Scale every scalar density by the same ratio as dry density, preserving the
+# transported mixing ratios without prescribing a wall value for each cloud species.
+rescale_boundary_scalars!(model) =
+    rescale_boundary_scalars!(model.timestepper.substepper.boundary_density_increments, model,
+                              prognostic_fields(model), scalar_prognostic_names(model))
+
+rescale_boundary_scalars!(::Nothing, model, prognostic, names) = nothing
+
+function rescale_boundary_scalars!(δρ, model, prognostic, names)
+    grid = model.grid
+    arch = architecture(grid)
+    Nx, Ny, Nz = size(grid)
+    west, east, south, north = open_sides(model.momentum.ρu, model.momentum.ρv)
+    scalars = Tuple(prognostic[names])
+    args = (scalars, model.dynamics.dry_density, δρ, Nx, Ny)
+
+    # The x strips own shared corners. Each boundary cell takes the sum of the increments once.
+    west && launch!(arch, grid, KernelParameters(1:1, 1:Ny, 1:Nz), _rescale_boundary_scalars!, args...)
+    if east && (!west || Nx > 1)
+        launch!(arch, grid, KernelParameters(Nx:Nx, 1:Ny, 1:Nz), _rescale_boundary_scalars!, args...)
+    end
+    ix = (1 + west):(Nx - east)
+    isempty(ix) && return nothing
+    south && launch!(arch, grid, KernelParameters(ix, 1:1, 1:Nz), _rescale_boundary_scalars!, args...)
+    if north && (!south || Ny > 1)
+        launch!(arch, grid, KernelParameters(ix, Ny:Ny, 1:Nz), _rescale_boundary_scalars!, args...)
+    end
+    return nothing
+end
+
+@kernel function _rescale_boundary_scalars!(scalars, ρᵈ, δρ, Nx, Ny)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        ρ = ρᵈ[i, j, k]
+        Δρ = (ifelse(i == 1,  δρ.west[1, j, k],  zero(ρ)) +
+              ifelse(i == Nx, δρ.east[1, j, k],  zero(ρ)) +
+              ifelse(j == 1,  δρ.south[i, 1, k], zero(ρ)) +
+              ifelse(j == Ny, δρ.north[i, 1, k], zero(ρ)))
+        transported = ρ - Δρ
+        # A mixing ratio is undefined without air. Leave invalid states visible to diagnostics.
+        valid = (transported > 0) & (ρ > 0)
+        factor = ifelse(valid, ρ, one(ρ)) / ifelse(valid, transported, one(ρ))
+        for scalar in scalars
+            scalar[i, j, k] *= factor
+        end
+    end
+end
+
 # The explicit updates u = u⁰ + Δt G of `scalar_substep!`. A function barrier: the start state `U⁰`
 # is of a different type at the first stage of a multirate step than at the others
 # (`stage_start_state`), so the caller can only split on it, and the loop is compiled for each.
@@ -119,17 +168,20 @@ end
 function explicit_scalar_substeps!(model, names, U⁰, kernel_Δt, rounding)
     grid = model.grid
     arch = grid.architecture
-    Gⁿ = model.timestepper.Gⁿ
     prognostic = prognostic_fields(model)
 
     foreach_name(names) do name_val
         name = unval(name_val)
+        G = scalar_stage_forcing(model.timestepper, model, name)
         key = rounding_key(rounding, model.clock.iteration, model.clock.stage, name_position(name, keys(prognostic)))
-        launch_rk3_substep!(rounding, arch, grid, prognostic[name], U⁰[name], Gⁿ[name], kernel_Δt, key)
+        launch_rk3_substep!(rounding, arch, grid, prognostic[name], U⁰[name], G, kernel_Δt, key)
     end
 
     return nothing
 end
+
+# The forcing G of a scalar's explicit update. A time stepper may form part of it where the update reads it.
+scalar_stage_forcing(timestepper, model, name) = timestepper.Gⁿ[name]
 
 function scalar_implicit_steps!(requests, substepper, implicit_solver, closure, closure_fields, clock, model_fields,
                                 Δt, density)
@@ -407,7 +459,7 @@ acoustic_stage_implicit_solves!(model, Δt_stage) =
     acoustic_stage_implicit_solves!(model, model.timestepper.implicit_solver, Δt_stage)
 
 # No implicit solver ⇒ nothing in the model is vertically implicit.
-acoustic_stage_implicit_solves!(model, ::Nothing, Δt_stage) = nothing
+acoustic_stage_implicit_solves!(model, ::Nothing, Δt_stage) = rescale_boundary_scalars!(model)
 
 function acoustic_stage_implicit_solves!(model, implicit_solver, Δt_stage)
     acoustic = acoustic_prognostic_names(model)
@@ -421,8 +473,12 @@ function acoustic_stage_implicit_solves!(model, implicit_solver, Δt_stage)
         isempty(scalars) || @apply_regionally stage_scalar_implicit_steps!(model, implicit_solver, scalars, Δt_stage)
         return nothing
     end
-    sediment!() = @apply_regionally scalar_implicit_sedimentation_step!(model, Δt_stage)
-    implicit_solves_with_closure_hooks!(solve!, solved, sediment!, model, Δt_stage)
+    function after_scalar_solves!()
+        @apply_regionally scalar_implicit_sedimentation_step!(model, Δt_stage)
+        rescale_boundary_scalars!(model)
+        return nothing
+    end
+    implicit_solves_with_closure_hooks!(solve!, solved, after_scalar_solves!, model, Δt_stage)
     return nothing
 end
 
@@ -486,13 +542,3 @@ end
 scalar_implicit_sedimentation_step!(model, Δt_stage) =
     implicit_sedimentation_step!(model, Δt_stage, tendency_transport_velocities(model), model.formulation,
                                  scalar_implicit_density(model))
-
-#####
-##### The state update between the stages of a multistage step
-#####
-
-# The update after the first stage checks the radiation schedule (`update_state!`), and those after the later stages
-# update the radiation between its solves, so that a step checks the schedule once (as in `SSPRungeKutta3`).
-update_stage_state!(model, callbacks, stage) =
-    stage == 1 ? update_state!(model, callbacks; compute_tendencies = true) :
-                 AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)

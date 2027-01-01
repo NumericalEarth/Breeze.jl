@@ -89,3 +89,71 @@ end
         @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψʳ[name])); rtol=1e-7)
     end
 end
+
+set_moist_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.density, u=1, v=1,
+                                       θ=(x, y, z) -> 300 + 0.1 * sin(2π * x / 1e3),
+                                       qᵗ=(x, y, z) -> 0.008 + 0.001 * cos(2π * x / 1e3))
+
+function multirate_model(substeps, arch=ReactantState(); coefficients=:ConvexLinearMIS6)
+    grid = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5), extent=(1e3, 1e3, 1e3),
+                           topology=(Periodic, Periodic, Bounded))
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; substeps);
+                                    reference_potential_temperature=300)
+    microphysics = SaturationAdjustment(; equilibrium=WarmPhaseEquilibrium())
+    model = AtmosphereModel(grid; dynamics, microphysics,
+                            timestepper=:MultirateInfinitesimalStep,
+                            timestepper_kwargs=(; coefficients))
+    if arch isa ReactantState
+        Reactant.@jit set_moist_initial_state!(model)
+    else
+        set_moist_initial_state!(model)
+    end
+    return model
+end
+
+@testset "Traced MultirateInfinitesimalStep stages stay rolled and match CPU" begin
+    Δt = 0.5
+
+    # The first five stages of `:ConvexLinearMIS6` compile as one traced outer loop containing the
+    # inner acoustic loop, and the last stage after it with an acoustic loop of its own (three
+    # `stablehlo.while` ops total); the step matches the unrolled CPU step.
+    cpu_model = multirate_model(6, CPU())
+    time_step!(cpu_model, Δt)
+
+    reactant_model = multirate_model(6)
+    ir = string(Reactant.@code_hlo compile_options=compile_options time_step!(reactant_model, Δt))
+    @test length(collect(eachmatch(r"stablehlo\.while\b", ir))) == 3
+
+    Reactant.@jit compile_options=compile_options time_step!(reactant_model, Δt)
+    @test Reactant.to_number(reactant_model.clock.time) ≈ Δt
+    @test Reactant.to_number(reactant_model.clock.iteration) == 1
+
+    Ψᶜ = Oceananigans.fields(cpu_model)
+    Ψʳ = Oceananigans.fields(reactant_model)
+    for name in keys(Ψᶜ)
+        @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψʳ[name])); rtol=1e-7, atol=1e-12)
+    end
+
+    # Nested `@trace` multi-step loop with traced `Δt` and `substeps = nothing`.
+    function step_twice!(model, dt)
+        Reactant.@trace mincut=true checkpointing=false track_numbers=false for _ in 1:2
+            time_step!(model, dt)
+        end
+        return nothing
+    end
+
+    cpu_multi = multirate_model(nothing, CPU())
+    time_step!(cpu_multi, Δt)
+    time_step!(cpu_multi, Δt)
+
+    reactant_multi = multirate_model(nothing)
+    Reactant.@jit compile_options=compile_options step_twice!(reactant_multi, Reactant.ConcreteRNumber(Δt))
+    @test Reactant.to_number(reactant_multi.clock.time) ≈ 2Δt
+    @test Reactant.to_number(reactant_multi.clock.iteration) == 2
+
+    Ψᶜ₂ = Oceananigans.fields(cpu_multi)
+    Ψʳ₂ = Oceananigans.fields(reactant_multi)
+    for name in keys(Ψᶜ₂)
+        @test isapprox(Array(interior(Ψᶜ₂[name])), Array(interior(Ψʳ₂[name])); rtol=1e-7, atol=1e-12)
+    end
+end

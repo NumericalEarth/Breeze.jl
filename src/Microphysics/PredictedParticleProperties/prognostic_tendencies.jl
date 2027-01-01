@@ -134,7 +134,7 @@ Rain number loses from:
 
     # Phase 1: New drops from autoconversion, at the scheme's seed-drop mass
     # (KK2000 → 25 μm radius).
-    n_from_autoconv = rates.autoconversion / rain_seed_drop_mass(p3)
+    n_from_autoconv = @withmath p3.arithmetic rates.autoconversion / rain_seed_drop_mass(p3)
 
     # Phase 1: New drops from complete melting (conserve number). The process
     # limiter carries this companion explicitly because whole-particle cleanup
@@ -159,8 +159,8 @@ Rain number loses from:
     #      with them for any non-default drop mass. Only in the non-liquid-fraction
     #      path; when liquid fraction is active, collected mass goes to qʷⁱ, not rain.
     # wet_growth_shedding_number → rain drops from excess wet growth
-    cloud_warm_rain_n = ifelse(tracks_liquid_on_ice(parameters), zero(FT),
-                               rates.cloud_warm_collection / parameters.shed_drop_mass)
+    cloud_warm_rain_n = @withmath p3.arithmetic ifelse(tracks_liquid_on_ice(parameters), zero(FT),
+                                                       rates.cloud_warm_collection / parameters.shed_drop_mass)
     n_gain = n_from_autoconv + n_from_melt +
              rates.rain_breakup +
              rates.shedding_number +
@@ -248,8 +248,8 @@ raises `nⁱ` where the tabulated lower bound binds and lowers it where the uppe
            rates.rain_freezing_number + rates.splintering_number + homogeneous_gain
     # Losses (all positive magnitudes)
     # sublimation_number — ice number loss from sublimation
-    # ni_limit: global Nⁱ cap; relaxation sink above Nⁱ_max/ρ.
-    loss = rates.melting_number + rates.sublimation_number + rates.aggregation + rates.ni_limit
+    # ice_number_limit: global Nⁱ cap; relaxation sink above Nⁱ_max/ρ.
+    loss = rates.melting_number + rates.sublimation_number + rates.aggregation + rates.ice_number_limit
     return ρ * (gain - loss + rates.ice_number_correction)
 end
 
@@ -305,17 +305,16 @@ Includes sublimation loss: sublimation removes rime volume proportionally.
 Includes melt-densification: during melting, low-density rime portions melt
 preferentially, driving the remaining rime toward the configured solid-ice density.
 """
-@inline function tendency_ρbᶠ(rates::P3ProcessRates, ρ, Fᶠ, ρᶠ, qⁱ, parameters)
+@inline function tendency_ρbᶠ(rates::P3ProcessRates, ρ, Fᶠ, ρᶠ, qⁱ, parameters, arithmetic = IEEEArithmetic())
     FT = typeof(ρ)
 
     ρᶠ_safe = max(ρᶠ, parameters.minimum_rime_density)
-    ρ_rim_new_safe = max(rates.rime_density_new, parameters.minimum_rime_density)
+    ρ_rim_new_safe = max(rates.new_rime_density, parameters.minimum_rime_density)
 
-    # Rain rime and freezing deposit at the maximum rime density
-    ρ_rimemax = parameters.maximum_rime_density
-    # Homogeneous freezing likewise deposits at the maximum rime density, not at
-    # the solid-ice density.
-    ρ_rim_hom = parameters.maximum_rime_density
+    # Rain rime and freezing deposit at the maximum rime density. Homogeneous freezing
+    # likewise deposits at the maximum rime density, not at the solid-ice density.
+    ρ_rimemax⁻¹ = parameters.inverse_maximum_rime_density
+    ρᶠ_safe⁻¹ = @withmath arithmetic 1 / ρᶠ_safe
 
     # Phase 2: Volume gain from new rime
     # Cloud riming uses the Cober-List computed density; rain riming, immersion
@@ -326,12 +325,11 @@ preferentially, driving the remaining rime toward the configured solid-ice densi
     # collection is already inside `cloud_riming`/`rain_riming` above, carrying the
     # same fresh-rime / maximum-rime-density split, and the soaking densification
     # comes through `wet_growth_densification_volume`.
-    volume_gain = rates.cloud_riming / ρ_rim_new_safe +
-                   rates.rain_riming / ρ_rimemax +
-                   rates.refreezing / ρ_rimemax +
-                   (rates.cloud_freezing_mass + rates.rain_freezing_mass) / ρ_rimemax +
-                   (rates.cloud_homogeneous_mass + rates.rain_homogeneous_mass) / ρ_rim_hom +
-                   rates.wet_growth_densification_volume
+    volume_gain = @withmath arithmetic rates.cloud_riming / ρ_rim_new_safe +
+                                       (rates.rain_riming + rates.refreezing +
+                                        rates.cloud_freezing_mass + rates.rain_freezing_mass +
+                                        rates.cloud_homogeneous_mass + rates.rain_homogeneous_mass) * ρ_rimemax⁻¹ +
+                                       rates.wet_growth_densification_volume
 
     # Ordinary melting and sublimation remove volume proportionally. A whole-
     # particle clip uses the reconstructed companion volume so post-process rime
@@ -340,7 +338,7 @@ preferentially, driving the remaining rime toward the configured solid-ice densi
     ordinary_complete_melting =
         max(0, rates.complete_melting - rates.clipping_dry_mass)
     ordinary_total_melting = rates.partial_melting + ordinary_complete_melting
-    volume_loss = Fᶠ * (ordinary_total_melting + sublimation) / ρᶠ_safe +
+    volume_loss = Fᶠ * (ordinary_total_melting + sublimation) * ρᶠ_safe⁻¹ +
                   rates.clipping_rime_volume
 
     # Melt-densification. Low-density rime portions melt first, so the remaining ice
@@ -350,10 +348,8 @@ preferentially, driving the remaining rime toward the configured solid-ice densi
     # tracked explicitly in qʷⁱ. The densification target is the configured solid-ice
     # density, not the maximum rime density.
     ρ_solid_ice = parameters.pure_ice_density
-    qⁱ_safe = max(qⁱ, FT(parameters.floors.mass_scale))
-    bᶠ = Fᶠ * qⁱ_safe / ρᶠ_safe
-    densification = bᶠ * (ρ_solid_ice - ρᶠ_safe) * ordinary_total_melting /
-                    (ρᶠ_safe * qⁱ_safe)
+    # With bᶠ = Fᶠ qⁱ / ρᶠ the qⁱ cancels: Fᶠ (ρ_solid_ice - ρᶠ) |melt| / ρᶠ².
+    densification = Fᶠ * (ρ_solid_ice - ρᶠ_safe) * ordinary_total_melting * ρᶠ_safe⁻¹^2
     # Apply only below the solid-ice density when liquid fraction is not active.
     apply_densification = (ρᶠ_safe < ρ_solid_ice) & !tracks_liquid_on_ice(parameters)
     densification = ifelse(apply_densification, densification, zero(FT))
@@ -362,7 +358,7 @@ preferentially, driving the remaining rime toward the configured solid-ice densi
 end
 
 @inline function cloud_number_loss(rates, ρ, Nᶜˡ, qᶜˡ, p3)
-    number_per_mass = cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_mixing_ratio)
+    number_per_mass = cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction, p3.arithmetic)
     autoconversion = cloud_number_loss_from_autoconversion(p3, rates.autoconversion, qᶜˡ, Nᶜˡ, ρ)
     return autoconversion + number_per_mass * rates.accretion + rates.cloud_self_collection +
            rates.cloud_riming_number + rates.cloud_freezing_number + rates.cloud_homogeneous_number +
@@ -382,9 +378,9 @@ to the cloud mass they consume.
     FT = typeof(ρ)
     parameters = p3.process_rates
     seed_drop_mass = activated_droplet_mass(parameters, FT)
-    activation_number = ifelse(iszero(rates.ccn_activation_number),
-                               rates.ccn_activation_mass / seed_drop_mass,
-                               rates.ccn_activation_number)
+    activation_number = @withmath p3.arithmetic ifelse(iszero(rates.ccn_activation_number),
+                                                       rates.ccn_activation_mass / seed_drop_mass,
+                                                       rates.ccn_activation_number)
 
     # DSD number correction feedback (the cloud PSD diagnosis writes back a bounded Nᶜˡ)
     return ρ * (activation_number - cloud_number_loss(rates, ρ, Nᶜˡ, qᶜˡ, p3) + rates.cloud_number_correction)
@@ -405,11 +401,11 @@ full budget is:
 
 Gains from:
 - Partial melting (meltwater stays on ice as liquid coating)
-- Above-freezing cloud collection (qccoll: T > T₀, cloud → qʷⁱ)
-- Above-freezing rain collection (qrcoll: T > T₀, rain → qʷⁱ)
+- Above-freezing cloud collection (T > T₀, cloud → qʷⁱ)
+- Above-freezing rain collection (T > T₀, rain → qʷⁱ)
 - Wet growth cloud rerouting (qwgrth1c: excess collection → qʷⁱ)
 - Wet growth rain rerouting (qwgrth1r: excess collection → qʷⁱ)
-- Condensation onto the liquid coating (qcond,coat)
+- Condensation onto the liquid coating
 
 Loses from:
 - Shedding (liquid sheds to rain from D ≥ 9 mm particles)
@@ -463,7 +459,7 @@ When `vapor_excess = PrognosticVaporExcess()`, the G&M one-shot alignment is
 folded into `rates.condensation` (the M&G condensation rate plus the G&M
 contribution, which `rates.prognostic_vapor_excess_adjustment` also carries
 separately so it stays inspectable), so vapor and cloud tendencies pick it up
-automatically when integrated with `dt = sink_limiting_timescale`. See
+automatically when integrated with `Δt = sink_limiting_timescale`. See
 `prognostic_vapor_excess_adjustment`.
 """
 @inline function tendency_ρqᵛ(rates::P3ProcessRates, ρ)

@@ -4,7 +4,7 @@ using Test
 
 using Breeze
 using Breeze.AtmosphereModels: StageStart, accumulated_tendency, patankar_fraction, patankar_sink_fraction,
-                                sequential_sink_fractions, stage_interval_is_known, stage_remainder
+                                sequential_sink_fractions, stage_interval_is_known, stage_remainder, stage_start_value
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions,
                              LiquidIcePotentialTemperatureState, LiquidIceDensityState,
                              PlanarLiquidSurface, PlanarIceSurface,
@@ -427,7 +427,7 @@ one_cell_aerosol_fields(values) = NamedTuple{p3_aerosol_density_names}(map(v -> 
 
         # The droplets' vapor relaxation rate
         transport = PPP.air_transport_properties(T, air_pressure(𝒰, constants), constants)
-        cloud = PPP.diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+        cloud = PPP.diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
         εˡ = PPP.cloud_vapor_relaxation_coefficient(p3, qᶜˡ, ρ, transport.Dᵛ, cloud.μᶜˡ, cloud.λᶜˡ, cloud.nᶜˡ)
 
         # The stage starts from the state the rates see, and nothing else acts on the cloud.
@@ -751,13 +751,13 @@ ice_number_after_sinks(n, Δt, rates) =
             @test rates.aggregation > 0
             @test rates.melting_number == 0
             @test rates.sublimation_number == 0
-            @test abs(rates.ice_number_correction - rates.ni_limit) * τ ≤ 10 * eps(FT) * nⁱ
+            @test abs(rates.ice_number_correction - rates.ice_number_limit) * τ ≤ 10 * eps(FT) * nⁱ
             @test Δt * rates.aggregation > 10 * (nⁱ - nⁱ_min)
             @test nⁱ - Δt * stage.φ.ice_number * rates.aggregation < nⁱ_min
 
             nⁱ⁺ = ice_number_after_sinks(nⁱ, Δt, limited_rates)
             @test limited_rates.aggregation == stage.φ.aggregation * rates.aggregation
-            @test stage.result.tendency_ρnⁱ ≈ ρ * (rates.ice_number_correction - rates.ni_limit - limited_rates.aggregation)
+            @test stage.result.tendency_ρnⁱ ≈ ρ * (rates.ice_number_correction - rates.ice_number_limit - limited_rates.aggregation)
             @test nⁱ⁺ ≥ nⁱ_min * (1 - 10 * eps(FT))
             @test nⁱ⁺ - nⁱ_min ≤ (nⁱ - nⁱ_min)^2 / (Δt * rates.aggregation) + 10 * eps(FT) * nⁱ
             Δt == FT(1e7) && @test nⁱ⁺ ≈ nⁱ_min rtol = 0.02
@@ -1148,17 +1148,16 @@ function rime_stage_write(stage, transport, ice_rate, rime_rate)
     PPP.add_p3_tendencies!(G, 1, 1, 1, nothing, p3, result, (; rain=z, ice=z), limits)
     @test G.ρqⁱ[1] == transport.ρqⁱ[1] + ice_rate
     @test G.ρqᵛ[1] == -ice_rate
-    start = stage.from_initial ? stage.initial : stage.current
-    ice = start.ρqⁱ[1] + stage.Δt * G.ρqⁱ[1]
-    rime = start.ρqᶠ[1] + stage.Δt * G.ρqᶠ[1]
-    volume = start.ρbᶠ[1] + stage.Δt * G.ρbᶠ[1]
+    ice = stage_start_value(1, 1, 1, stage, Val(:ρqⁱ)) + stage.Δt * G.ρqⁱ[1]
+    rime = stage_start_value(1, 1, 1, stage, Val(:ρqᶠ)) + stage.Δt * G.ρqᶠ[1]
+    volume = stage_start_value(1, 1, 1, stage, Val(:ρbᶠ)) + stage.Δt * G.ρbᶠ[1]
     return (; ice, rime, volume, limits)
 end
 
 rime_fields(ice, rime) = (; ρqⁱ = fill(ice, 1, 1, 1), ρqᶠ = fill(rime, 1, 1, 1), ρbᶠ = fill(rime / 512, 1, 1, 1))
 
 @testset "Fully rimed receiver on the first SSPRK3 stage" begin
-    # Bounded WENO5 transport into a fully rimed cell and a common sublimation sink (AEFS-1881).
+    # Bounded WENO5 transport into a fully rimed cell and a common sublimation sink.
     # Each row gives the opening density, ice and rime transport rates, and sublimation rate.
     cases = (
         (0.00006300000000000001, 7.686681399770514e-7, 7.686681399770514e-7, 0.000005948602483014261), # eqRise
@@ -1186,7 +1185,7 @@ end
 
 @testset "Unrimed ice export on the last acoustic RK3 stage [$FT]" for FT in (Float32, Float64)
     # The stage restarts empty even though the intermediate state contains pristine ice.
-    # Common freezing supplies both moments. Only deposition can cover the export (AEFS-1882).
+    # Common freezing supplies both moments. Only deposition can cover the export.
     initial = rime_fields(zero(FT), zero(FT))
     current = rime_fields(FT(4e-8), FT(3e-8))
     stage = StageStart(initial, current, true, one(FT))

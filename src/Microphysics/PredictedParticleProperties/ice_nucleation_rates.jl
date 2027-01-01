@@ -43,18 +43,19 @@ distribution, in which the vapor passed in is the value of the whole cell.
     floors = parameters.floors
 
     # The fraction of the cell at or above the supersaturation threshold over ice (the threshold is inclusive)
-    fraction = nucleating_fraction_below(ℂⁿᵘᶜˡ₁, T, distribution, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂, floors.saturation_mass_fraction)
+    fraction = nucleating_fraction_below(ℂⁿᵘᶜˡ₁, T, distribution, qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, ℂⁿᵘᶜˡ₂,
+                                         floors.saturation_mass_fraction, p3.arithmetic)
     nucleation_active = (T < ℂⁿᵘᶜˡ₁) & (fraction > 0)
 
     # Number density of ice-nucleating particles, Nⁱⁿᵖ = ℂⁿᵘᶜˡ₅ exp(ℂⁿᵘᶜˡ₆ (T₀ - T)) [1/m³]
     # (Cooper 1986, ℂⁿᵘᶜˡ₅ = 5 m⁻³), capped at ℂⁿᵘᶜˡ₃, and per unit mass nⁱⁿᵖ = Nⁱⁿᵖ / ρ [1/kg]
     supercooling = freezing_temperature - T
     Nⁱⁿᵖ = min(ℂⁿᵘᶜˡ₅ * exp(ℂⁿᵘᶜˡ₆ * supercooling), ℂⁿᵘᶜˡ₃)
-    nⁱⁿᵖ = Nⁱⁿᵖ / ρ
+    nⁱⁿᵖ = @withmath p3.arithmetic Nⁱⁿᵖ / ρ
 
-    # Explicit relaxation of the ice number toward nⁱⁿᵖ in the nucleating fraction of the cell; advanced by
-    # backward Euler over the stage in `compute_p3_process_rates`
-    nucleated_number_rate = max(0, nⁱⁿᵖ - nⁱ) / ℂⁿᵘᶜˡ₄ * fraction
+    # Explicit relaxation of the ice number toward nⁱⁿᵖ over ℂⁿᵘᶜˡ₄ (stored inverse) in the nucleating
+    # fraction of the cell; advanced by backward Euler over the stage in `compute_p3_process_rates`
+    nucleated_number_rate = max(0, nⁱⁿᵖ - nⁱ) * parameters.inverse_ice_nucleation_timescale * fraction
 
     # Mass nucleation rate
     nucleated_mass_rate = nucleated_number_rate * ℂᶠᵒʳᵐ₁
@@ -82,7 +83,7 @@ end
                                                      temperature_exponent_coefficient,
                                                      supercooling,
                                                      maximum_multiplier,
-                                                     divisor_floor)
+                                                     divisor_floor, arithmetic = IEEEArithmetic())
     FT = typeof(nucleation_rate_coefficient + droplet_volume +
                 temperature_exponent_coefficient + supercooling + maximum_multiplier)
     # Evaluated in the log domain, and not as `per_drop * exp(a ΔT)`: at large
@@ -95,7 +96,7 @@ end
     # Apply only a common numerical overflow guard. The species-level budget
     # later scales both raw moments together; capping here at 1/τ would prevent
     # newly condensed liquid from participating in the combined budget.
-    maximum_rate = sqrt(floatmax(FT)) / max(maximum_multiplier, one(FT))
+    maximum_rate = @withmath arithmetic sqrt(floatmax(FT)) / max(maximum_multiplier, one(FT))
     return exp(min(log_rate, log(maximum_rate)))
 end
 
@@ -130,18 +131,18 @@ gamma PSD the mass (6th moment) rate carries the correction
     parameters = p3.process_rates
 
     q₊ = max(0, q)
-    psd_correction = psd_correction_spherical_volume(μ)
+    psd_correction = psd_correction_spherical_volume(μ, p3.arithmetic)
     ℂⁱᵐᵐᶠ₁ = parameters.maximum_immersion_freezing_temperature
     ℂⁱᵐᵐᶠ₂ = parameters.immersion_freezing_coefficient
     ℂⁱᵐᵐᶠ₃ = parameters.immersion_freezing_nucleation_coefficient
 
     freezing_active = (T <= ℂⁱᵐᵐᶠ₁) &
-                      (q₊ >= p3.minimum_mass_mixing_ratio)
+                      (q₊ >= p3.minimum_mass_fraction)
 
     supercooling = max(parameters.freezing_temperature - T, zero(FT))
 
     # Individual drop mass and volume (monodisperse assumption)
-    droplet_volume = q₊ / n_for_mass / FT(parameters.liquid_water_density)
+    droplet_volume = @withmath p3.arithmetic (q₊ / n_for_mass) * FT(parameters.inverse_liquid_water_density)
 
     # The per-drop freezing coefficient (NO psd_correction) is a linear per-second
     # rate. Any numerical cap is applied equally before the two moment products so
@@ -151,7 +152,7 @@ gamma PSD the mass (6th moment) rate carries the correction
     maximum_multiplier = max(q₊ * psd_correction, n_for_rate)
     freezing_rate = immersion_freezing_rate_coefficient(
         ℂⁱᵐᵐᶠ₃, droplet_volume, ℂⁱᵐᵐᶠ₂, supercooling,
-        maximum_multiplier, parameters.floors.divisor)
+        maximum_multiplier, parameters.floors.divisor, p3.arithmetic)
 
     return (ifelse(freezing_active, q₊ * psd_correction * freezing_rate, zero(FT)),
             ifelse(freezing_active, n_for_rate * freezing_rate, zero(FT)))
@@ -187,8 +188,8 @@ negligible for small droplets.
     # droplet population. The relation itself is read from `p3.cloud.shape`,
     # the same container the construction-time and prognostic paths use.
     # Nᶜˡ is volumetric; nᶜˡ = Nᶜˡ/ρ is per-mass.
-    nᶜˡ = max(Nᶜˡ / ρ, p3.minimum_number_mixing_ratio)
-    μᶜˡ = liu_daum_shape_parameter(Nᶜˡ, p3.cloud.shape)
+    nᶜˡ = @withmath p3.arithmetic max(Nᶜˡ / ρ, p3.minimum_number_per_unit_mass)
+    μᶜˡ = liu_daum_shape_parameter(Nᶜˡ, p3.cloud.shape, p3.arithmetic)
     return stochastic_immersion_freezing(p3, qᶜˡ, nᶜˡ, nᶜˡ, μᶜˡ, T)
 end
 
@@ -219,7 +220,7 @@ is computed from the actual rain shape parameter ``\\mu_r``, not from a fixed va
     # nʳ is already per-mass. The drop mass needs a floored number to stay finite,
     # but the number rate scales with the unfloored one.
     nʳ₊ = max(0, nʳ)
-    return stochastic_immersion_freezing(p3, qʳ, max(nʳ₊, p3.minimum_number_mixing_ratio),
+    return stochastic_immersion_freezing(p3, qʳ, max(nʳ₊, p3.minimum_number_per_unit_mass),
                                          nʳ₊, μʳ, T)
 end
 
@@ -244,10 +245,11 @@ number per unit mass [1/kg].
 
     q₊ = max(0, q)
     freezing_active = (T < ℂʰᵒᵐᶠ₁) &
-                      (q₊ >= p3.minimum_mass_mixing_ratio)
+                      (q₊ >= p3.minimum_mass_fraction)
 
-    return (ifelse(freezing_active, q₊ / ℂʰᵒᵐᶠ₂, zero(FT)),
-            ifelse(freezing_active, n / ℂʰᵒᵐᶠ₂, zero(FT)))
+    # A reservoir drain, so it keeps the division (see `compute_p3_process_rates`).
+    return @withmath p3.arithmetic (ifelse(freezing_active, q₊ / ℂʰᵒᵐᶠ₂, zero(FT)),
+                                    ifelse(freezing_active, n / ℂʰᵒᵐᶠ₂, zero(FT)))
 end
 
 """
@@ -288,7 +290,7 @@ round.((Q, N), sigdigits=4)
 ```
 """
 @inline homogeneous_freezing_cloud_rate(p3, qᶜˡ, Nᶜˡ, T, ρ) =
-    homogeneous_freezing_rate(p3, qᶜˡ, Nᶜˡ / ρ, T)  # Nᶜˡ is [1/m³]; nᶜˡ = Nᶜˡ/ρ
+    @withmath p3.arithmetic homogeneous_freezing_rate(p3, qᶜˡ, Nᶜˡ / ρ, T)  # Nᶜˡ is [1/m³]; nᶜˡ = Nᶜˡ/ρ
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -368,15 +370,16 @@ See [Hallett and Mossop (1974)](@cite HallettMossop1974).
     # Use the Hallett-Mossop splinter crystal mass (D = 10 μm), NOT the nucleated
     # ice mass (D = 2 μm). Splinters are 125× heavier.
 
-    warm_branch = clamp((T - ℂᴴᴹ₁) / (ℂᴴᴹ₃ - ℂᴴᴹ₁), zero(FT), one(FT))
-    cold_branch = clamp((ℂᴴᴹ₂ - T) / (ℂᴴᴹ₂ - ℂᴴᴹ₃), zero(FT), one(FT))
+    # 1 / (ℂᴴᴹ₃ - ℂᴴᴹ₁) and 1 / (ℂᴴᴹ₂ - ℂᴴᴹ₃) are materialized in `ProcessRate`.
+    warm_branch = clamp((T - ℂᴴᴹ₁) * parameters.inverse_splintering_warm_range, zero(FT), one(FT))
+    cold_branch = clamp((ℂᴴᴹ₂ - T) * parameters.inverse_splintering_cold_range, zero(FT), one(FT))
     efficiency = ifelse(T <= ℂᴴᴹ₃, warm_branch, cold_branch)
 
     # Cloud-riming splintering applies only with a single ice category; with more
     # than one, splintering_cloud_riming_scale = 0 disables it.
     scaled_cloud_riming = max(0, cloud_riming) * FT(parameters.splintering_cloud_riming_scale)
     nonnegative_rain_riming = max(0, rain_riming)
-    has_rime = qᶠ >= p3.minimum_mass_mixing_ratio
+    has_rime = qᶠ >= p3.minimum_mass_fraction
     active = (D_ice ≥ ℂᴴᴹ₆) &
              has_rime &
              (Fˡ < ℂᴴᴹ₇) &
@@ -397,3 +400,18 @@ end
         rime_splintering_rates(p3, cloud_riming, rain_riming, T, D_ice, Fˡ, surface_T, qᶠ)
     return qᶜˡ_splintering_rate + qʳ_splintering_rate, n_splintering_rate
 end
+
+# The numbers of cloud droplets and rain drops (per unit mass) that homogeneous freezing can take: of
+# the number `n` that the other processes leave, no more than the smallest drops the scheme admits
+# (the upper bound of the slope of the size distribution) that carry the mass `q` they leave. That
+# mass is a difference, zero or one unit of round-off where the other sinks take the whole reservoir;
+# without the bound the round-off would switch the freezing of the whole number on and off. Number
+# above the bound stays with the liquid, where `p3_number_relaxations` removes it.
+@inline function freezing_cloud_number(p3, n, q, μᶜˡ)
+    parameters = p3.process_rates
+    _, maximum_slope = cloud_slope_bounds(μᶜˡ, parameters)
+    return min(n, cloud_number_from_slope(q, maximum_slope, μᶜˡ, parameters.liquid_water_density))
+end
+
+@inline freezing_rain_number(p3, n, q) =
+    min(n, rain_number_from_slope(q, p3.process_rates.maximum_rain_slope, p3.process_rates))

@@ -12,11 +12,12 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using Breeze.AtmosphereModels: standard_ozone_profile, top_face_pressure, bottom_face_pressure,
                                dynamics_pressure, total_density, specific_humidity, materialize_background_atmosphere,
-                               _update_radiation!
+                               _update_radiation!, update_radiation!
 using Adapt: adapt
 using Dates
 using GPUArraysCore: @allowscalar
 using Oceananigans
+using Oceananigans.Architectures: on_architecture
 using Oceananigans.Units
 using Test
 
@@ -475,6 +476,69 @@ end
         @test ℐ₂[end] ≈ -S₀[2] * μ₀[2]
     end
 
+    @testset "Dark columns [$(FT)]" for FT in test_float_types()
+        # Columns in the dark are not solved: their shortwave fluxes are stored as zeros. Lit, twilight
+        # and dark columns share the batches (and one batch is all dark), each lit column equals the
+        # model with its sun as a scalar, and a column that turns dark keeps no flux of the solve before.
+        Oceananigans.defaults.FloatType = FT
+        grid = RectilinearGrid(default_arch, FT; size = (4, 3, shared_levels), x = (0, 4), y = (0, 3), z = (0, 3kilometers),
+                               topology = (Periodic, Periodic, Bounded))
+        constants = ThermodynamicConstants()
+        reference_state = ReferenceState(grid, constants; base_pressure = 101325, potential_temperature = 300)
+        dynamics = AnelasticDynamics(reference_state)
+
+        function solved(cos_zenith; column_batches = nothing)
+            rtm = RadiativeTransferModel(grid, EcCKDOptics(), constants;
+                                         surface_temperature = 300, surface_albedo = 0.1,
+                                         solar_position = FixedCosineZenith(cos_zenith), column_batches)
+            atmosphere = AtmosphereModel(grid; dynamics, radiation = rtm)
+            set!(atmosphere; θ = (x, y, z) -> 300 + 0.01 * z / 1000, qᵗ = (x, y, z) -> 0.015 * exp(-z / 2500))
+            return rtm, atmosphere
+        end
+
+        shortwave(rtm) = (Array(interior(rtm.upwelling_shortwave_flux)),
+                          Array(interior(rtm.downwelling_shortwave_flux)))
+
+        # The second row is all dark; the others mix day, twilight and night
+        μ₀ = FT[0.6 0 0.25; 0 -0.3 1f-6; -1f-6 0 0.9; 1f-3 -1 0]
+        dark = μ₀ .<= 0
+        radiation, model = solved(on_architecture(default_arch, copy(μ₀)); column_batches = 3)
+        @test radiation.atmospheric_state.rows == 1
+        ℐ_up, ℐ_dn = shortwave(radiation)
+
+        for i in 1:4, j in 1:3
+            if dark[i, j]
+                @test all(iszero, ℐ_up[i, j, :])
+                @test all(iszero, ℐ_dn[i, j, :])
+            else
+                @test ℐ_dn[i, j, end] < 0
+                @test all(<=(0), ℐ_dn[i, j, :])
+                @test all(>=(0), ℐ_up[i, j, :])
+            end
+        end
+
+        for (i, j) in ((1, 1), (2, 3), (4, 1))
+            up, dn = shortwave(first(solved(μ₀[i, j])))
+            @test ℐ_up[i, j, :] == up[i, j, :]
+            @test ℐ_dn[i, j, :] == dn[i, j, :]
+        end
+
+        @test all(isfinite, Array(interior(radiation.flux_divergence)))
+
+        # Day and night change places in the solver's cosines (a fixed sun is not updated again). The
+        # state is horizontally uniform, so the fluxes change places with them, and every column that
+        # was lit now holds zeros.
+        ℐ_lw = Array(interior(radiation.upwelling_longwave_flux))
+        μ = radiation.atmospheric_state.cos_zenith
+        copyto!(μ, reverse(Array(μ)))
+        _update_radiation!(radiation, model)
+        swapped_up, swapped_dn = shortwave(radiation)
+        @test swapped_up == reverse(ℐ_up, dims = (1, 2))
+        @test swapped_dn == reverse(ℐ_dn, dims = (1, 2))
+        @test all(iszero, swapped_dn[reverse(dark), :])
+        @test Array(interior(radiation.upwelling_longwave_flux)) == ℐ_lw
+    end
+
     @testset "Allocation scaling" begin
         # The update allocates only the fixed overhead of its kernel launches, not per column:
         # 16 and 64 columns allocate the same, within 1 KiB. (A single column is one block of
@@ -549,14 +613,19 @@ end
         @allowscalar @test ℐ_lw_up[1, 1, 1] > 100
         interior(ℐ_lw_up) .= 0
 
-        # Scheduled updates happen in the first-stage update_state! of a step (clock at stage 2)
-        model.clock.stage = 2
+        # Scheduled solves happen once per step, in the update at the start of a step (stage 1);
+        # the updates after intermediate stages never solve
         model.clock.iteration = 1
-        Oceananigans.TimeSteppers.update_state!(model; compute_tendencies = false)
+        update_radiation!(model.radiation, model)
         @allowscalar @test ℐ_lw_up[1, 1, 1] == 0
 
         model.clock.iteration = 3
+        model.clock.stage = 2
         Oceananigans.TimeSteppers.update_state!(model; compute_tendencies = false)
+        @allowscalar @test ℐ_lw_up[1, 1, 1] == 0
+
+        model.clock.stage = 1
+        update_radiation!(model.radiation, model)
         @allowscalar @test ℐ_lw_up[1, 1, 1] > 100
     end
 
@@ -1076,6 +1145,15 @@ end
 
 previous_float_type = Oceananigans.defaults.FloatType
 
+# Exercise the RRTMGP cloud kernel on the same column, without loading a second gas model.
+function rrtmgp_cloud_inputs(model)
+    ext = Base.get_extension(Breeze, :BreezeRRTMGPExt)
+    cloud = ext.rrtmgp_cloud_state(model.grid, 2)
+    radiation = model.radiation
+    ext.update_rrtmgp_cloud_state!(cloud, model, radiation.liquid_effective_radius, radiation.ice_effective_radius)
+    return cloud
+end
+
 @testset "All-sky ecCKD RadiativeTransferModel" begin
 
     @testset "Construction and types [$(FT)]" for FT in test_float_types()
@@ -1238,6 +1316,28 @@ previous_float_type = Oceananigans.defaults.FloatType
         @test -cloudy.ℐ_sw_dn[ALL_SKY_NZ+1] ≈ -clear.ℐ_sw_dn[ALL_SKY_NZ+1] rtol = 1e-2
     end
 
+    @testset "Cloud fields exclude rain and snow [$(FT)]" for FT in test_float_types()
+        # Unit columns with both cloud and precipitation, including diagnosed condensate.
+        grid = all_sky_column_grid(FT)
+        ρ = FT(1.2)
+        liquid, ice = FT(1e-4), FT(2e-5)
+        cell(x) = fill(x, 1, 1, 1)
+        μ = (qᶜˡ = cell(liquid), qᶜⁱ = cell(ice), qʳ = cell(2liquid),
+             ρqᶜˡ = cell(ρ * liquid), ρqʳ = cell(ρ * 2liquid), ρqˢⁿ = cell(ρ * 3ice))
+        warm = SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium())
+        schemes = (OneMomentCloudMicrophysics(FT; cloud_formation = warm),
+                   held_liquid_microphysics(FT), CloudMicrophysicsExt.TwoMomentCloudMicrophysics(FT),
+                   Breeze.Microphysics.DCMIP2016KesslerMicrophysics(FT),
+                   OneMomentCloudMicrophysics(FT; cloud_formation = SaturationAdjustment(FT)))
+        for scheme in schemes
+            q = Breeze.AtmosphereModels.grid_moisture_fractions(1, 1, 1, grid, scheme, ρ, FT(0.01), μ)
+            cloud = Breeze.AtmosphereModels.radiative_cloud_properties(1, 1, 1, grid, scheme, ρ, μ, q, FT(30e-6))
+            @test q.liquid ≈ 3liquid
+            @test cloud.liquid == liquid
+            @test cloud.ice == (scheme === last(schemes) ? ice : zero(FT))
+        end
+    end
+
     @testset "Water vapor amount relative to dry air with liquid and ice [$(FT)]" for FT in test_float_types()
         Oceananigans.defaults.FloatType = FT
         grid = all_sky_column_grid(FT)
@@ -1289,6 +1389,80 @@ previous_float_type = Oceananigans.defaults.FloatType
         qₑ = Array(extension.qᵛ)
         @test ratio[Nₑ:-1:1] ≈ qₑ ./ (1 .- qₑ) .* (mᵈ / mᵛ) rtol = tight
         @test all(layer -> iszero(layer.liquid_water_path) && iszero(layer.ice_water_path), layers[1:Nₑ])
+
+        # Breeze #1413. Transfer all cloud mass to rain and snow without changing the
+        # vapor or dry-air fractions. Only the cloud optical paths should disappear.
+        cloud = rrtmgp_cloud_inputs(model)
+        @test Array(cloud.cld_path_liq)[CLOUD_CELL, 1] ≈ 1000 * cloudy.liquid_water_path
+        @test Array(cloud.cld_path_ice)[CLOUD_CELL, 1] ≈ 1000 * cloudy.ice_water_path
+        reflected = all_sky_column_fluxes(all_sky).ℐ_sw_up[end]
+        set!(model; θ = z -> 300 + 5e-3 * z, qᵗ = z -> 0.010 * exp(-z / 2500),
+             qᶜˡ = 0, qᶜⁱ = 0, qʳ = z -> ifelse(in_cloud(z), CLOUD_LIQUID, 0),
+             qˢⁿ = z -> ifelse(in_cloud(z), CLOUD_LIQUID / 2, 0))
+        precip = @allowscalar NumericalRadiationExt.grid_layer_state(1, 1, CLOUD_CELL, grid, state)
+        @test precip.water_vapor / precip.dry_air ≈ χᵛ[CLOUD_CELL] rtol = tight
+        @test iszero(precip.liquid_water_path) && iszero(precip.ice_water_path)
+        @test all_sky_column_fluxes(all_sky).ℐ_sw_up[end] < reflected
+        rain_and_snow = rrtmgp_cloud_inputs(model)
+        @test all(iszero, Array(rain_and_snow.cld_path_liq))
+        @test all(iszero, Array(rain_and_snow.cld_path_ice))
+        @test all(iszero, Array(rain_and_snow.cld_frac))
+    end
+
+    @testset "P3 wet ice and rain [$(FT)]" for FT in test_float_types()
+        Oceananigans.defaults.FloatType = FT
+        grid = all_sky_column_grid(FT)
+        radiation = all_sky_radiation(grid)
+        microphysics = PredictedParticlePropertiesMicrophysics(FT)
+        model = all_sky_column_model(grid, radiation; microphysics, cloud_liquid = 0)
+        state = NumericalRadiationExt.ColumnState(radiation, model, 0)
+        ρ = Array(interior(total_density(model.dynamics)))[1, 1, CLOUD_CELL]
+        Δz = ALL_SKY_TOP / ALL_SKY_NZ
+        qⁱ, qʷⁱ = FT(1e-4), FT(1e-5)
+        function ice_inputs(nⁱ)
+            set!(model; θ = 280, qᵛ = 0.001, qᶜˡ = 0, qʳ = 1e-4, nʳ = 1e4, qⁱ, qʷⁱ, nⁱ)
+            cloud = rrtmgp_cloud_inputs(model)
+            layer = @allowscalar NumericalRadiationExt.grid_layer_state(1, 1, CLOUD_CELL, grid, state)
+            @test iszero(layer.liquid_water_path)
+            @test all(iszero, Array(cloud.cld_path_liq))
+            radius = Array(cloud.cld_r_eff_ice)[CLOUD_CELL, 1] * FT(1e-6)
+            path = Array(cloud.cld_path_ice)[CLOUD_CELL, 1] / 1000
+            @test path ≈ ρ * (qⁱ + qʷⁱ) * Δz
+            @test layer.ice_water_path / radiation.ice_effective_radius.radius ≈ path / radius
+            return radius, layer.ice_water_path
+        end
+        large_radius, small_path = ice_inputs(1e4)
+        small_radius, large_path = ice_inputs(1e6)
+        @test 0 < small_radius < large_radius
+        @test 0 < small_path < large_path
+        set!(model; qⁱ = 0, qʷⁱ = 0, nⁱ = 0, qʳ = 1e-4)
+        @test all(iszero, Array(rrtmgp_cloud_inputs(model).cld_frac))
+        empty = @allowscalar NumericalRadiationExt.grid_layer_state(1, 1, CLOUD_CELL, grid, state)
+        @test iszero(empty.ice_water_path)
+    end
+
+    @testset "Instantaneous precipitation retains optical condensate [$(FT)]" for FT in test_float_types()
+        Oceananigans.defaults.FloatType = FT
+        grid = all_sky_column_grid(FT)
+        microphysics = InstantaneousPrecipitation(FT; equilibrium = MixedPhaseEquilibrium(FT), cloud_time_scale = 120)
+        radiation = all_sky_radiation(grid)
+        reference = ReferenceState(grid, ThermodynamicConstants(); base_pressure = 101325, potential_temperature = 300)
+        model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference), microphysics, radiation,
+                                clock = Clock(time = DateTime(2024, 6, 21, 12)))
+        set!(model; θ = z -> 300 + 5e-3 * z, qᵗ = z -> ifelse(CLOUD_BOTTOM < z < CLOUD_TOP, 0.03, 0.001))
+        model.clock.last_Δt = 60
+        Breeze.AtmosphereModels.microphysics_model_update!(microphysics, model)
+        state = NumericalRadiationExt.ColumnState(radiation, model, 0)
+        layer = @allowscalar NumericalRadiationExt.grid_layer_state(1, 1, CLOUD_CELL, grid, state)
+        rate = Array(interior(model.microphysical_fields.precipitation_rate))[1, 1, CLOUD_CELL]
+        @test rate > 0
+        @test layer.liquid_water_path ≈ rate * 120 * (ALL_SKY_TOP / ALL_SKY_NZ)
+        @test iszero(layer.ice_water_path)
+        qᵛ = Array(interior(specific_humidity(model)))[1, 1, CLOUD_CELL]
+        @test layer.water_vapor / layer.dry_air ≈ qᵛ / (1 - qᵛ) * state.constants.dry_air.molar_mass / state.constants.vapor.molar_mass
+        set!(model; qᵗ = 0.0001)
+        Breeze.AtmosphereModels.microphysics_model_update!(microphysics, model)
+        @test all(iszero, Array(rrtmgp_cloud_inputs(model).cld_frac))
     end
 
     @testset "Effective radius [$(FT)]" for FT in test_float_types()

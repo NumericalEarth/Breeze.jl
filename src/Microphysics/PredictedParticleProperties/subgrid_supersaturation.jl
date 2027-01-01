@@ -27,28 +27,29 @@ Adapt.adapt_structure(to, condensation::SubgridCondensation) =
 ##### The cell-averaged excess over zero of a Gaussian vapor excess
 #####
 
-@inline function gaussian_excess_correlation(μ, σ)
+@inline function gaussian_excess_correlation(μ, σ, arithmetic = IEEEArithmetic())
     FT = typeof(μ)
     Q = standard_score(μ, zero(FT), σ)
     σ̃ = hypotenuse(σ, eps(FT) * abs(μ) + floatmin(FT))
-    φ = exp(-Q^2 / 2) / sqrt(2 * FT(π))
-    Φ⁻ = erfc(Q / sqrt(FT(2))) / 2
+    φ = @withmath arithmetic exp(-Q^2 / 2) / sqrt(2 * FT(π))
+    Φ⁻ = @withmath arithmetic erfc(Q / sqrt(FT(2))) / 2
     return max(0, σ̃ * (φ - Q * Φ⁻))
 end
 
-@inline subgrid_vapor_excess_correlation(statistics::NamedTuple{names}, μ) where names =
-    subgrid_vapor_excess_correlation(Val(:a ∈ names), statistics, μ)
+@inline subgrid_vapor_excess_correlation(statistics::NamedTuple{names}, μ, arithmetic = IEEEArithmetic()) where names =
+    subgrid_vapor_excess_correlation(Val(:a ∈ names), statistics, μ, arithmetic)
 
-@inline subgrid_vapor_excess_correlation(::Val{false}, statistics, μ) =
-    gaussian_excess_correlation(μ, convert(typeof(μ), statistics.σ))
+@inline subgrid_vapor_excess_correlation(::Val{false}, statistics, μ, arithmetic = IEEEArithmetic()) =
+    gaussian_excess_correlation(μ, convert(typeof(μ), statistics.σ), arithmetic)
 
-@inline function subgrid_vapor_excess_correlation(::Val{true}, statistics, μ)
+@inline function subgrid_vapor_excess_correlation(::Val{true}, statistics, μ, arithmetic = IEEEArithmetic())
     FT = typeof(μ)
     weights = map(x -> convert(FT, x), statistics.a)
     means = map(x -> convert(FT, x), statistics.μ)
     spreads = map(x -> convert(FT, x), statistics.σ)
     mixture_mean = sum(map(*, weights, means))
-    terms = map((aᵢ, μᵢ, σᵢ) -> aᵢ * gaussian_excess_correlation(μ + μᵢ - mixture_mean, σᵢ), weights, means, spreads)
+    terms = map((aᵢ, μᵢ, σᵢ) -> aᵢ * gaussian_excess_correlation(μ + μᵢ - mixture_mean, σᵢ, arithmetic),
+                weights, means, spreads)
     return sum(terms)
 end
 
@@ -94,23 +95,24 @@ validate_p3_condensation(condensation) =
 ##### Γ in the P3 rates
 #####
 
-@inline cloud_condensation_correlation(::GridMeanCondensation, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ, q, T, p, ρ, constants) = nothing
+@inline cloud_condensation_correlation(::GridMeanCondensation, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ, q, T, p, ρ, constants,
+                                       arithmetic = IEEEArithmetic()) = nothing
 
 @inline function cloud_condensation_correlation(condensation::SubgridCondensation, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ,
-                                                q, T, p, ρ, constants)
-    ξˡ = p3_liquid_psychrometric_correction(qᵛ⁺ˡ, q, T, constants)
+                                                q, T, p, ρ, constants, arithmetic = IEEEArithmetic())
+    ξˡ = p3_liquid_psychrometric_correction(qᵛ⁺ˡ, q, T, constants, arithmetic)
     μ = qᵛ - qᵛ⁺ˡ
     s̄ = μ + ξˡ * max(0, qᶜˡ)
-    cell = (; vapor_excess = μ, saturation_excess = s̄, ξˡ, qᵛ, qᵛ⁺ˡ, qᶜˡ, T, p, ρ)
+    cell = (; vapor_excess = μ, saturation_excess = s̄, ξˡ, qᵛ, qᵛ⁺ˡ, qᶜˡ, T, p, ρ, arithmetic)
     return vapor_excess_correlation(condensation.statistics, statistics, cell)
 end
 
 @inline vapor_excess_correlation(source, statistics, cell) =
-    subgrid_vapor_excess_correlation(statistics, cell.saturation_excess)
+    subgrid_vapor_excess_correlation(statistics, cell.saturation_excess, cell.arithmetic)
 
-@inline function p3_liquid_psychrometric_correction(qᵛ⁺ˡ, q, T, constants)
+@inline function p3_liquid_psychrometric_correction(qᵛ⁺ˡ, q, T, constants, arithmetic = IEEEArithmetic())
     ℒˡ = vaporization_latent_heat(constants, T)
     cᵖᵐ = mixture_heat_capacity(q, constants)
     ∂qᵛ⁺ˡ∂T = qᵛ⁺ˡ * saturation_vapor_pressure_log_slope(T, constants, PlanarLiquidSurface())
-    return 1 + ℒˡ * ∂qᵛ⁺ˡ∂T / cᵖᵐ
+    return @withmath arithmetic 1 + ℒˡ * ∂qᵛ⁺ˡ∂T / cᵖᵐ
 end

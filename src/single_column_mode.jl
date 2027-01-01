@@ -24,7 +24,6 @@ using Oceananigans.Fields: AbstractField, interior
 using Oceananigans.Grids: AbstractGrid, Flat, Bounded
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.TurbulenceClosures: AbstractTurbulenceClosure, getclosure
-using Oceananigans.Utils: with_tracers
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel
 using Breeze.AnelasticEquations: AnelasticDynamics
@@ -115,7 +114,7 @@ const ClosureArray = AbstractArray{<:AbstractTurbulenceClosure}
 # array here (mirroring Oceananigans' per-`ISSDVector` methods). See `materialize_closure`/
 # `materialize_coriolis` in `AtmosphereModels`, which pass scalars through unchanged.
 AtmosphereModels.materialize_closure(closures::ClosureArray, scalar_names, arch) =
-    on_architecture(arch, map(closure -> with_tracers(scalar_names, closure), closures))
+    on_architecture(arch, map(closure -> AtmosphereModels.materialize_closure(closure, scalar_names, arch), closures))
 
 AtmosphereModels.materialize_coriolis(coriolis::AbstractArray, arch) = on_architecture(arch, coriolis)
 

@@ -255,6 +255,9 @@ jobs:
           mkdir -vp "${TMPDIR}"
           echo "TMPDIR=${TMPDIR}" | tee -a "${GITHUB_ENV}"
       - name: Start earlyoom
+        # The runner occasionally marks cancelling this background step as a
+        # failure (actions/runner#4971); that must not fail the job.
+        continue-on-error: true
         if:  ${{ runner.os == 'Linux' }}
         id: earlyoom
         run: |

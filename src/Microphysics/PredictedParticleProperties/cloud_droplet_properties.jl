@@ -104,7 +104,7 @@ struct CloudDroplets{FT}
     number_concentration :: FT
     condensation_timescale :: FT
     # Coefficients and bounds of the Liu-Daum relative-dispersion relation. Read by every
-    # path that diagnoses μᶜˡ from a local droplet number: `diagnose_cloud_dsd` and
+    # path that diagnoses μᶜˡ from a local droplet number: `diagnose_cloud_size_distribution` and
     # `immersion_freezing_cloud_rate`, as well as the constructor below.
     shape :: CloudShape{FT}
     # Cloud gamma PSD shape parameter μᶜˡ ∈ [ℂᶜˡ₃, ℂᶜˡ₄] at `number_concentration`,
@@ -131,7 +131,7 @@ The relation is written for the absolute number density, so a specific droplet
 number [kg⁻¹] would first have to be multiplied by ρ. `Nᶜˡ` here is already the
 absolute density [m⁻³], so no ρ is required.
 
-Every model path — construction-time diagnosis, `diagnose_cloud_dsd`, and the
+Every model path — construction-time diagnosis, `diagnose_cloud_size_distribution`, and the
 `immersion_freezing_cloud_rate` PSD correction — passes `p3.cloud.shape`, so a
 custom fit reaches all three.
 
@@ -147,14 +147,14 @@ round(liu_daum_shape_parameter(100e6, shape), digits=1)  # continental default
 8.3
 ```
 """
-@inline function liu_daum_shape_parameter(Nᶜˡ, shape)
+@inline function liu_daum_shape_parameter(Nᶜˡ, shape, arithmetic = IEEEArithmetic())
     FT = typeof(float(Nᶜˡ))
     ℂᶜˡ₁ = FT(shape.relative_dispersion_number_coefficient)
     ℂᶜˡ₂ = FT(shape.relative_dispersion_intercept)
     # χ is the relative dispersion of the droplet spectrum; see `CloudShape`
     # for what the regression means and why the bounds are there.
     χ = ℂᶜˡ₁ * Nᶜˡ + ℂᶜˡ₂
-    μᶜˡ = FT(1) / χ^2 - FT(1)
+    μᶜˡ = @withmath arithmetic FT(1) / χ^2 - FT(1)
     ℂᶜˡ₃ = FT(shape.minimum_shape_parameter)
     ℂᶜˡ₄ = FT(shape.maximum_shape_parameter)
     return clamp(μᶜˡ, ℂᶜˡ₃, ℂᶜˡ₄)
@@ -272,10 +272,9 @@ Slope parameter λᶜˡ [1/m] of the cloud gamma PSD carrying absolute mass
 `qᶜˡ_abs` [kg/m³] at number `Nᶜˡ` [1/m³] and shape `μᶜˡ`, before the
 mean-diameter bounds of [`cloud_slope_bounds`](@ref) are applied.
 """
-@inline function unbounded_cloud_slope_parameter(Nᶜˡ, μᶜˡ, qᶜˡ_abs, ρᴸ)
+@inline function unbounded_cloud_slope_parameter(Nᶜˡ, μᶜˡ, qᶜˡ_abs, ρᴸ, arithmetic = IEEEArithmetic())
     FT = typeof(qᶜˡ_abs)
-    return cbrt(FT(π) * ρᴸ * Nᶜˡ * (μᶜˡ + 3) * (μᶜˡ + 2) * (μᶜˡ + 1) /
-                (FT(6) * qᶜˡ_abs))
+    return @withmath arithmetic cbrt(FT(π) * ρᴸ * Nᶜˡ * (μᶜˡ + 3) * (μᶜˡ + 2) * (μᶜˡ + 1) / (FT(6) * qᶜˡ_abs))
 end
 
 """
@@ -302,16 +301,17 @@ defaults admit mean droplet diameters of 1–40 μm.
 """
 @inline function cloud_slope_bounds(μᶜˡ, parameters)
     FT = typeof(μᶜˡ)
-    ℂᶜˡ₅ = FT(parameters.maximum_mean_droplet_diameter)
-    ℂᶜˡ₆ = FT(parameters.minimum_mean_droplet_diameter)
-    return ((μᶜˡ + 1) / ℂᶜˡ₅, (μᶜˡ + 1) / ℂᶜˡ₆)
+    # (μᶜˡ + 1) / ℂᶜˡ₅ and (μᶜˡ + 1) / ℂᶜˡ₆, with the reciprocals stored in `ProcessRate`.
+    inverse_ℂᶜˡ₅ = FT(parameters.inverse_maximum_mean_droplet_diameter)
+    inverse_ℂᶜˡ₆ = FT(parameters.inverse_minimum_mean_droplet_diameter)
+    return ((μᶜˡ + 1) * inverse_ℂᶜˡ₅, (μᶜˡ + 1) * inverse_ℂᶜˡ₆)
 end
 
 # The droplet number [1/m³] that carries the cloud content `qᶜˡ_abs` [kg/m³] at the slope `λᶜˡ`:
 # N = qᶜˡ_abs × 6 λ³ / (π ρʷ Γ(μ+4)/Γ(μ+1)), with Γ(μ+4)/Γ(μ+1) = (μ+3)(μ+2)(μ+1).
-@inline function cloud_number_from_slope(qᶜˡ_abs, λᶜˡ, μᶜˡ, ρᴸ)
+@inline function cloud_number_from_slope(qᶜˡ_abs, λᶜˡ, μᶜˡ, ρᴸ, arithmetic = IEEEArithmetic())
     FT = typeof(qᶜˡ_abs)
-    return qᶜˡ_abs * FT(6) * λᶜˡ^3 / (FT(π) * ρᴸ * (μᶜˡ + 3) * (μᶜˡ + 2) * (μᶜˡ + 1))
+    return @withmath arithmetic qᶜˡ_abs * FT(6) * λᶜˡ^3 / (FT(π) * ρᴸ * (μᶜˡ + 3) * (μᶜˡ + 2) * (μᶜˡ + 1))
 end
 
 """
@@ -320,9 +320,9 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Bounded cloud PSD slope λᶜˡ [1/m]: [`unbounded_cloud_slope_parameter`](@ref) clamped to
 [`cloud_slope_bounds`](@ref).
 """
-@inline function cloud_slope_parameter(Nᶜˡ, μᶜˡ, qᶜˡ_abs, ρᴸ, parameters)
+@inline function cloud_slope_parameter(Nᶜˡ, μᶜˡ, qᶜˡ_abs, ρᴸ, parameters, arithmetic = IEEEArithmetic())
     minimum_slope, maximum_slope = cloud_slope_bounds(μᶜˡ, parameters)
-    return clamp(unbounded_cloud_slope_parameter(Nᶜˡ, μᶜˡ, qᶜˡ_abs, ρᴸ),
+    return clamp(unbounded_cloud_slope_parameter(Nᶜˡ, μᶜˡ, qᶜˡ_abs, ρᴸ, arithmetic),
                  minimum_slope, maximum_slope)
 end
 
@@ -336,20 +336,25 @@ the given `μᶜˡ`, the slope parameter hits its bounds. The number is then rec
 from the clamped slope to maintain mass-PSD consistency, so that downstream rates
 (autoconversion, immersion freezing) see a physically consistent cloud number.
 """
-@inline function bounded_cloud_number(Nᶜˡ, μᶜˡ, qᶜˡ, ρ, ρᴸ, mass_scale_floor, parameters)
+@inline bounded_cloud_number(Nᶜˡ, μᶜˡ, qᶜˡ, ρ, ρᴸ, mass_scale_floor, parameters, arithmetic = IEEEArithmetic()) =
+    bounded_cloud_number_and_slope(Nᶜˡ, μᶜˡ, qᶜˡ, ρ, ρᴸ, mass_scale_floor, parameters, arithmetic).Nᶜˡ
+
+# The bounded number together with the clamped slope it was built from, which is the
+# slope of the bounded population (`cloud_slope_parameter` of the bounded number).
+@inline function bounded_cloud_number_and_slope(Nᶜˡ, μᶜˡ, qᶜˡ, ρ, ρᴸ, mass_scale_floor, parameters, arithmetic = IEEEArithmetic())
     FT = typeof(qᶜˡ)
     qᶜˡ_abs = max(qᶜˡ * ρ, FT(mass_scale_floor))  # absolute cloud content [kg/m³]
 
-    unbounded_slope = unbounded_cloud_slope_parameter(Nᶜˡ, μᶜˡ, qᶜˡ_abs, ρᴸ)
+    unbounded_slope = unbounded_cloud_slope_parameter(Nᶜˡ, μᶜˡ, qᶜˡ_abs, ρᴸ, arithmetic)
     minimum_slope, maximum_slope = cloud_slope_bounds(μᶜˡ, parameters)
     λᶜˡ = clamp(unbounded_slope, minimum_slope, maximum_slope)
 
     # If the slope was clamped, recompute N from it to maintain mass consistency
-    Nᶜˡ_bounded = cloud_number_from_slope(qᶜˡ_abs, λᶜˡ, μᶜˡ, ρᴸ)
+    Nᶜˡ_bounded = cloud_number_from_slope(qᶜˡ_abs, λᶜˡ, μᶜˡ, ρᴸ, arithmetic)
 
     # Only adjust when clamping was needed; use per-volume [1/m³] convention
     needs_adjustment = (unbounded_slope < minimum_slope) | (unbounded_slope > maximum_slope)
-    return ifelse(needs_adjustment, Nᶜˡ_bounded, Nᶜˡ)
+    return (; Nᶜˡ = ifelse(needs_adjustment, Nᶜˡ_bounded, Nᶜˡ), λᶜˡ)
 end
 
 Base.summary(::CloudDroplets) = "CloudDroplets"
@@ -370,7 +375,7 @@ the prescribed concentration divided by ρ) to an absolute concentration, then
 diagnose `μᶜˡ` via Liu-Daum, apply the slope bounds, and return the adjusted
 cloud number together with the shape and slope parameters `μᶜˡ` and `λᶜˡ`.
 """
-@inline function diagnose_cloud_dsd(p3, qᶜˡ, nᶜˡ, ρ)
+@inline function diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
     FT = typeof(qᶜˡ + nᶜˡ + ρ)
     qᶜˡ₊ = max(0, qᶜˡ)
     parameters = p3.process_rates
@@ -378,16 +383,19 @@ cloud number together with the shape and slope parameters `μᶜˡ` and `λᶜˡ
     # The floor must be `FT`-wrapped: an untyped literal promotes `nᶜˡ₊` and every
     # quantity derived from it to Float64 in a Float32 run, which leaves the returned
     # `nᶜˡ` inferred as `Union{Float32, Float64}` through the `ifelse` below.
-    nᶜˡ₊ = max(nᶜˡ, FT(p3.minimum_number_mixing_ratio))
+    nᶜˡ₊ = max(nᶜˡ, FT(p3.minimum_number_per_unit_mass))
     Nᶜˡ = nᶜˡ₊ * ρ
     ρᴸ = parameters.liquid_water_density
     mass_scale = FT(floors.mass_scale)
 
-    μᶜˡ = liu_daum_shape_parameter(Nᶜˡ, p3.cloud.shape)
-    Nᶜˡ_bounded = bounded_cloud_number(Nᶜˡ, μᶜˡ, qᶜˡ₊, ρ, ρᴸ, mass_scale, parameters)
-    nᶜˡ_bounded = safe_divide(Nᶜˡ_bounded, ρ, zero(FT))
-
-    λᶜˡ = cloud_slope_parameter(Nᶜˡ_bounded, μᶜˡ, max(qᶜˡ₊ * ρ, mass_scale), ρᴸ, parameters)
+    μᶜˡ = liu_daum_shape_parameter(Nᶜˡ, p3.cloud.shape, p3.arithmetic)
+    # The clamped slope is the slope of the bounded population: where the clamp did not
+    # fire the bounded number is the input number, and where it did the number was
+    # rebuilt from the clamped slope, so re-diagnosing it would only round-trip.
+    bounded = bounded_cloud_number_and_slope(Nᶜˡ, μᶜˡ, qᶜˡ₊, ρ, ρᴸ, mass_scale, parameters, p3.arithmetic)
+    Nᶜˡ_bounded = bounded.Nᶜˡ
+    nᶜˡ_bounded = safe_divide(Nᶜˡ_bounded, ρ, zero(FT), p3.arithmetic)
+    λᶜˡ = bounded.λᶜˡ
 
     return (; Nᶜˡ = Nᶜˡ_bounded,
             nᶜˡ = nᶜˡ_bounded,

@@ -102,17 +102,17 @@ using Oceananigans.TimeSteppers: update_state!
         result = aerosol_activation_rate(aerosol, nᶜˡ, qᵛ, qᵛ⁺ˡ, T)
 
         # Supersaturated: should produce positive rates
-        @test result.ncnuc > 0
-        @test result.qcnuc > 0
+        @test result.number > 0
+        @test result.mass > 0
         # Mass = number * seed mass
         seed_mass = 4π/3 * 1000 * (1e-6)^3
-        @test result.qcnuc ≈ result.ncnuc * seed_mass rtol=1e-10
+        @test result.mass ≈ result.number * seed_mass rtol=1e-10
 
         # Subsaturated: should produce zero rates
         qᵛ_sub = FT(0.014)
         result_sub = aerosol_activation_rate(aerosol, nᶜˡ, qᵛ_sub, qᵛ⁺ˡ, T)
-        @test result_sub.ncnuc == 0
-        @test result_sub.qcnuc == 0
+        @test result_sub.number == 0
+        @test result_sub.mass == 0
     end
 
     @testset "Float32 support" begin
@@ -390,13 +390,13 @@ end
         qᵛ, qᵛ⁺ˡ, T, ρ = FT(0.015), FT(0.0145), FT(280), FT(1)
 
         whole_distribution = aerosol_activation_rate(fixed, nᶜˡ, qᵛ, qᵛ⁺ˡ, T)
-        @test whole_distribution.ncnuc > 0
+        @test whole_distribution.number > 0
 
         # `ℳ.nᵃ` is zero on the fixed path, so the dispatch must ignore it and activate
         # against the whole distribution anyway.
         fixed_rate = compute_cloud_droplet_activation(fixed, p3_fixed, qᶜˡ, nᶜˡ, zero(FT),
                                                       qᵛ, qᵛ⁺ˡ, T, ρ, constants)
-        @test fixed_rate.number == whole_distribution.ncnuc
+        @test fixed_rate.number == whole_distribution.number
 
         # The prognostic path reads that same argument as the remaining reservoir, so an
         # exhausted one shuts activation off.
