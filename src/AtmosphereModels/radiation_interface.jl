@@ -18,7 +18,7 @@ due and between solves otherwise; the solve itself is `_update_radiation!(rtm, m
 `update_state!`.
 
 The full solve runs at most once per time step; every other `update_state!` applies the cheap
-update between solves (see [`update_radiation_between_solves!`](@ref)), once per Runge-Kutta stage.
+update between solves (see [`approximate_radiation_update!`](@ref)), once per Runge-Kutta stage.
 Only an `update_state!` at the start of a step (`start_of_step`) can solve: the one that
 ends the previous step, whose state is the one the next step starts from, and any `update_state!`
 between steps (model construction, `set!`, `run!`). It solves
@@ -30,13 +30,17 @@ between steps (model construction, `set!`, `run!`). It solves
 With `schedule = IterationInterval(80)` and `Δt = 7.5` s, the fluxes are computed from the initial
 state and then every 600 s, from the states at iterations 80, 160, ….
 
+Every `update_state!` calls `update_radiation!`, so a radiation type that wraps a
+`RadiativeTransferModel` extends this function, and `initialize_radiation_schedule!` so that a time
+schedule starts at the model's clock.
+
 The decision is a single `ReactantCore.traced_if`: an ordinary conditional natively, and a traced
 conditional under Reactant, where the iteration is traced and the schedule must be stateless, such
 as `IterationInterval`. The stage is not traced, so the stages within a step trace no solve.
 """
 function update_radiation!(rtm, model)
     clock = model.clock
-    start_of_step(clock) || return update_radiation_between_solves!(rtm, model)
+    start_of_step(clock) || return approximate_radiation_update!(rtm, model)
 
     due = (clock.iteration == 0) | rtm.schedule(model) | !radiation_cache_is_valid(rtm)
 
@@ -48,7 +52,7 @@ function update_radiation!(rtm, model)
 end
 
 solve_radiation_branch(args) = (solve_scheduled_radiation!(args.rtm, args.model), )
-update_radiation_branch(args) = (update_radiation_between_solves!(args.rtm, args.model), )
+update_radiation_branch(args) = (approximate_radiation_update!(args.rtm, args.model), )
 
 # The stage is the next one to run; the last stage of a step resets it to 1.
 start_of_step(clock) = clock.stage == 1

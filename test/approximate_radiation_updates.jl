@@ -1,7 +1,7 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: update_radiation_between_solves!, update_radiation!, _update_radiation!,
+using Breeze.AtmosphereModels: approximate_radiation_update!, update_radiation!, _update_radiation!,
                                surface_temperature_bounds
 using Breeze.CelestialMechanics: cos_solar_zenith_angle
 using Dates
@@ -29,6 +29,7 @@ function radiating_column(grid; epoch = nothing,
                           dynamics = nothing,
                           θ = z -> 300 + 5e-6 * z,
                           qᵗ = z -> 0.020 * exp(-z / 3000),
+                          wrap = identity,
                           radiation_options...)
     constants = ThermodynamicConstants()
     if isnothing(dynamics) || dynamics === PrescribedDynamics
@@ -37,13 +38,32 @@ function radiating_column(grid; epoch = nothing,
     end
     radiation = RadiativeTransferModel(grid, optics, constants;
                                        surface_temperature, surface_emissivity = 0.98, surface_albedo = 0.1,
-                                       solar_position, schedule, radiation_options...)
+                                       solar_position, schedule, radiation_options...) |> wrap
 
     microphysics = SaturationAdjustment(equilibrium = WarmPhaseEquilibrium())
     model = AtmosphereModel(grid; dynamics, microphysics, radiation, clock, advection=nothing)
     set!(model; θ, qᵗ)
     return model
 end
+
+# A radiation type that wraps a radiative transfer model extends `update_radiation!`, and
+# `initialize_radiation_schedule!` so that a time schedule starts at the model's clock
+struct WrappedRadiation{F, S, R}
+    flux_divergence :: F
+    schedule :: S
+    radiative_transfer_model :: R
+end
+
+WrappedRadiation(rtm) = WrappedRadiation(rtm.flux_divergence, rtm.schedule, rtm)
+
+Breeze.AtmosphereModels.update_radiation!(radiation::WrappedRadiation, model) =
+    Breeze.AtmosphereModels.update_radiation!(radiation.radiative_transfer_model, model)
+
+Breeze.AtmosphereModels.initialize_radiation_schedule!(radiation::WrappedRadiation, clock) =
+    Breeze.AtmosphereModels.initialize_radiation_schedule!(radiation.radiative_transfer_model, clock)
+
+radiative_transfer_model(radiation) = radiation
+radiative_transfer_model(radiation::WrappedRadiation) = radiation.radiative_transfer_model
 
 solved_cosine(model) = Array(model.radiation.approximate_updates.solved_cos_zenith)
 
@@ -72,7 +92,7 @@ function longwave_update_and_solve(grid, optics, solved_temperature, updated_tem
     before = longwave_columns(radiation)
 
     set!(T₀, updated_temperature)
-    update_radiation_between_solves!(radiation, model)
+    approximate_radiation_update!(radiation, model)
     updated = longwave_columns(radiation)
 
     _update_radiation!(radiation, model)
@@ -97,16 +117,16 @@ drop(nt, names...) = (; (name => value for (name, value) in pairs(nt) if name �
 
     # The same final temperature gives the same fluxes however many updates reach it, even in Float32
     set!(T₀, 301)
-    update_radiation_between_solves!(radiation, model)
+    approximate_radiation_update!(radiation, model)
     single_update = longwave_columns(radiation)
     single_heating = column(radiation.flux_divergence)
     set!(T₀, 300)
-    update_radiation_between_solves!(radiation, model)
+    approximate_radiation_update!(radiation, model)
     @test longwave_columns(radiation) == before
 
     for n in 1:10000
         set!(T₀, FT(300) + FT(n) / FT(10000))
-        update_radiation_between_solves!(radiation, model)
+        approximate_radiation_update!(radiation, model)
     end
     @test longwave_columns(radiation) == single_update
     @test column(radiation.flux_divergence) == single_heating
@@ -138,7 +158,7 @@ end
                                      solar_position = FixedCosineZenith(cos_zenith), column_batches = 2, θ, qᵗ)
             solved = Array(interior(model.radiation.flux_divergence))
             set!(T₀, 305)
-            update_radiation_between_solves!(model.radiation, model)
+            approximate_radiation_update!(model.radiation, model)
             (; model.radiation, solved)
         end
 
@@ -214,7 +234,7 @@ end
         @test top_downwelling_shortwave(radiation) ≈ -S₀ * cos_solar_zenith_angle(epoch, 0, 45) rtol = sqrt(eps(FT))
 
         model.clock.time = 45minutes
-        update_radiation_between_solves!(radiation, model)
+        approximate_radiation_update!(radiation, model)
         @test top_downwelling_shortwave(radiation) ≈ -S₀ * cos_solar_zenith_angle(epoch + Minute(45), 0, 45) rtol = sqrt(eps(FT))
     end
 
@@ -226,7 +246,7 @@ end
         @test all(iszero, column(radiation.downwelling_shortwave_flux))
 
         model.clock.time = 55minutes
-        update_radiation_between_solves!(radiation, model)
+        approximate_radiation_update!(radiation, model)
         μ₀ = cos_solar_zenith_angle(epoch + Minute(55), 0, 45)
         @test μ₀ > 0
         @test top_downwelling_shortwave(radiation) ≈ -radiation.solar_constant * μ₀ rtol = sqrt(eps(FT))
@@ -433,21 +453,22 @@ end
         @test model.radiation.schedule.actuations == 2
     end
 
-    @testset "Fluxes follow every stage and the completed step" for dynamics in
-            (nothing, CompressibleDynamics(SplitExplicitTimeDiscretization()))
+    @testset "Fluxes follow every stage and the completed step ($wrap)" for dynamics in
+            (nothing, CompressibleDynamics(SplitExplicitTimeDiscretization())), wrap in (identity, WrappedRadiation)
         grid = radiation_column_grid(FT, 8, 10kilometers)
         solar_position = DiurnalSolarPosition(FT; latitude=0)
-        model = radiating_column(grid; dynamics, solar_position, clock=Clock(time=FT(5hours)))
+        model = radiating_column(grid; dynamics, solar_position, clock=Clock(time=FT(5hours)), wrap)
+        rtm = radiative_transfer_model(model.radiation)
         stages = Int[]
         function check_sun(model)
             push!(stages, model.clock.stage)
-            expected = -model.radiation.solar_constant * cos(2π * model.clock.time / solar_position.day_length)
-            @test top_downwelling_shortwave(model.radiation) ≈ expected rtol = sqrt(eps(FT))
+            expected = -rtm.solar_constant * cos(2π * model.clock.time / solar_position.day_length)
+            @test top_downwelling_shortwave(rtm) ≈ expected rtol = sqrt(eps(FT))
         end
         callback = Callback(check_sun, IterationInterval(1); callsite=UpdateStateCallsite())
         time_step!(model, 10; callbacks=[callback])
         @test stages == [1, 2, 3, 1]
-        @test model.radiation.schedule.actuations == 0 # every stage updates between solves
+        @test rtm.schedule.actuations == 0 # every stage updates between solves
     end
 
     @testset "Older checkpoints refresh missing radiation caches: $schedule_kind" for schedule_kind in (:hourly, :every_step)

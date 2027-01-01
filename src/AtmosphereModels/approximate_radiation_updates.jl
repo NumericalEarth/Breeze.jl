@@ -257,12 +257,15 @@ Update the fluxes of `radiation` for the current surface temperature and sun and
 divergence, or, at a step boundary, solve again if sunlight arrived that the last solve did not
 average over. A no-op without approximate updates.
 """
-update_radiation_between_solves!(radiation, model) = nothing
+approximate_radiation_update!(radiation, model) = nothing
 
-update_radiation_between_solves!(rtm::RadiativeTransferModel, model) =
-    update_radiation_between_solves!(rtm.approximate_updates, rtm, model)
+approximate_radiation_update!(rtm::RadiativeTransferModel, model) =
+    approximate_radiation_update!(rtm.approximate_updates, rtm, model)
 
-update_radiation_between_solves!(::Nothing, rtm, model) = nothing
+approximate_radiation_update!(::Nothing, rtm, model) = nothing
+
+# The former name, so that packages that extended it still load. TODO: remove at the next breaking release.
+const update_radiation_between_solves! = approximate_radiation_update!
 
 # Within its window the sun stays below 4 μ̄₀; a larger μ₀ is sunlight the solve did not average over,
 # for which μ̄₀ would give far too long a slant path
@@ -270,7 +273,7 @@ const maximum_solar_cosine_ratio = 4
 
 @inline needs_daylight_solve(μ₀, μ̄₀) = μ₀ > maximum_solar_cosine_ratio * μ̄₀
 
-function update_radiation_between_solves!(updates::ApproximateRadiationUpdates, rtm, model)
+function approximate_radiation_update!(updates::ApproximateRadiationUpdates, rtm, model)
     update_cos_zenith!(updates.cos_zenith, rtm.solar_position, model.grid, model.clock)
 
     # One fused reduction, synchronized to the host
@@ -289,7 +292,7 @@ end
 function apply_radiation_updates!(rtm, model)
     grid = model.grid
     updates = rtm.approximate_updates
-    launch!(architecture(grid), grid, :xy, _update_radiation_between_solves!,
+    launch!(architecture(grid), grid, :xy, _approximate_radiation_update!,
             rtm.upwelling_longwave_flux, rtm.downwelling_longwave_flux,
             rtm.upwelling_shortwave_flux, rtm.downwelling_shortwave_flux,
             updates.upwelling_longwave_response, updates.downwelling_longwave_response,
@@ -303,7 +306,7 @@ function apply_radiation_updates!(rtm, model)
     return nothing
 end
 
-@kernel function _update_radiation_between_solves!(ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn,
+@kernel function _approximate_radiation_update!(ℐ_lw_up, ℐ_lw_dn, ℐ_sw_up, ℐ_sw_dn,
                                                    R_lw_up, R_lw_dn, ℐ_lw_up_solved, ℐ_lw_dn_solved,
                                                    ℐ_sw_up_solved, ℐ_sw_dn_solved,
                                                    μ̄₀, μ₀, T₀_solved, T₀, T₀_bounds, grid)
