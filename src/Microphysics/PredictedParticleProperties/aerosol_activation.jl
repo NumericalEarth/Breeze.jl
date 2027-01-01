@@ -333,9 +333,9 @@ Compute cloud droplet activation rates from the aerosol distribution.
 The supplied `nᵃ` limits activation to the remaining aerosol population;
 omitting it uses the full distribution.
 
-Returns a named tuple `(; ncnuc, qcnuc)`:
-- `ncnuc`: Cloud number activation rate [kg⁻¹ s⁻¹]
-- `qcnuc`: Cloud mass activation rate [kg/kg/s]
+Returns a named tuple `(; mass, number)`:
+- `mass`: rate of cloud mass formed by activation [kg/kg/s]
+- `number`: rate of droplets activated [kg⁻¹ s⁻¹]
 
 The equilibrium count ``N_{\\text{act}}(S)`` follows
 [Morrison and Grabowski (2007)](@cite MorrisonGrabowski2007). Capping the target
@@ -364,7 +364,7 @@ droplet of the activated radius, 1 μm by default.
 
     # Only activate when supersaturated. A branch rather than `ifelse`: the activated count costs
     # two logarithms and an error function per mode, and most cells are not supersaturated.
-    S > ℂᶠᵒʳᵐ₃ || return (; ncnuc = zero(FT), qcnuc = zero(FT))
+    S > ℂᶠᵒʳᵐ₃ || return (; mass = zero(FT), number = zero(FT))
 
     # Diagnostic equilibrium activation count from M&G2007.
     N_activated = local_activated_number(aerosol, nᵃ, T, S, arithmetic)
@@ -374,13 +374,13 @@ droplet of the activated radius, 1 μm by default.
     N_target = min(N_activated, nᶜˡ + nᵃ_available)
 
     # Relaxation toward the (capped) equilibrium
-    ncnuc = divide(arithmetic, max(0, N_target - nᶜˡ), ℂᶠᵒʳᵐ₄)
+    number = divide(arithmetic, max(0, N_target - nᶜˡ), ℂᶠᵒʳᵐ₄)
 
     # Seed droplet mass, from the activated-droplet radius (1 μm by default)
     seed_mass = 4 * FT(π) / 3 * aerosol.liquid_water_density * ℂᶠᵒʳᵐ₂^3
-    qcnuc = ncnuc * seed_mass
+    mass = number * seed_mass
 
-    return (; ncnuc = convert(FT, ncnuc), qcnuc = convert(FT, qcnuc))
+    return (; mass = convert(FT, mass), number = convert(FT, number))
 end
 
 # Fixed-population form: with the whole distribution as the pool the cap cannot bind
