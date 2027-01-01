@@ -459,7 +459,8 @@ acoustic_stage_implicit_solves!(model, Δt_stage) =
     acoustic_stage_implicit_solves!(model, model.timestepper.implicit_solver, Δt_stage)
 
 # No implicit solver ⇒ nothing in the model is vertically implicit.
-acoustic_stage_implicit_solves!(model, ::Nothing, Δt_stage) = rescale_boundary_scalars!(model)
+acoustic_stage_implicit_solves!(model, ::Nothing, Δt_stage) =
+    @apply_regionally rescale_boundary_scalars!(model)
 
 function acoustic_stage_implicit_solves!(model, implicit_solver, Δt_stage)
     acoustic = acoustic_prognostic_names(model)
@@ -475,7 +476,7 @@ function acoustic_stage_implicit_solves!(model, implicit_solver, Δt_stage)
     end
     function after_scalar_solves!()
         @apply_regionally scalar_implicit_sedimentation_step!(model, Δt_stage)
-        rescale_boundary_scalars!(model)
+        @apply_regionally rescale_boundary_scalars!(model)
         return nothing
     end
     implicit_solves_with_closure_hooks!(solve!, solved, after_scalar_solves!, model, Δt_stage)
