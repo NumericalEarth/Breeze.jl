@@ -559,7 +559,7 @@ materialize_terrain!(grid, x -> 500 + 250cospi(x/2000))
 td = SplitExplicitTimeDiscretization(; substeps=4)
 dynamics = CompressibleDynamics(td; terrain_discretization=AdjointPressureFlux())
 model = AtmosphereModel(grid; dynamics, timestepper=:MultirateInfinitesimalStep)
-set!(model; ρ=model.dynamics.reference_state.density, θ=300, u=10, w=0)
+set!(model; ρ=HydrostaticallyBalancedDensity(), θ=300, u=10, w=0)
 time_step!(model, 0.25)
 ```
 

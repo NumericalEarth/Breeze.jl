@@ -5,7 +5,7 @@ using Breeze.TerrainFollowingDiscretization: LinearDecay, b_linear
 """
 $(TYPEDEF)
 
-Experimental terrain discretization for [`CompressibleDynamics`](@ref) on stationary
+Terrain discretization for [`CompressibleDynamics`](@ref) on stationary
 terrain. Use `terrain_discretization=AdjointPressureFlux()` after materializing the terrain.
 
 The terrain correction to the mass flux through the coordinate surfaces uses the volume-weighted
@@ -199,10 +199,10 @@ end
 end
 
 #####
-##### The terrain momentum flux ρ𝒰 through the z-face k: the transpose of the pressure
+##### The terrain momentum flux ρ𝓤 through the z-face k: the transpose of the pressure
 ##### reconstruction. Every horizontal edge e of a column c couples to the column's own secant weights,
 #####
-#####   ρ𝒰(k) = Σᵣ W(r, k) S(r) + G(k) S₀,    S(r) = Σₑ Cₑ(r) uₑ(r),    S₀ = Σₑ C⁰ₑ uₑ(1),
+#####   ρ𝓤(k) = Σᵣ W(r, k) S(r) + G(k) S₀,    S(r) = Σₑ Cₑ(r) uₑ(r),    S₀ = Σₑ C⁰ₑ uₑ(1),
 #####
 ##### so the four edges are summed once per level, S(r), and weighted twice, for the faces below and
 ##### above the level. C is `pressure_coupling`, C⁰ `wall_coefficient`, W(r, k) the weight of the
@@ -414,7 +414,7 @@ end
     edge_pair_momentum(i, j, 1, 1, grid, u, XDirection(), edge_wall(geometry.x_coupling)) +
     edge_pair_momentum(i, j, 1, 1, grid, v, YDirection(), edge_wall(geometry.y_coupling))
 
-# ρ𝒰 at the interior face k from S⁻ = S(k-1) and S⁺ = S(k)
+# ρ𝓤 at the interior face k from S⁻ = S(k-1) and S⁺ = S(k)
 @inline function interior_adjoint_mass_flux(i, j, k, grid, u, v, geometry, S⁻, S⁺)
     @inbounds begin
         flux = geometry.row_below[i, j, k] * S⁻ + geometry.row_above[i, j, k] * S⁺
@@ -569,14 +569,16 @@ end
     @inbounds Gv[i, j, 1] -= wall_adjoint(i, j, grid, YDirection(), δ)
 end
 
-function impose_ground_constraint!(grid, d, u, v, f, args...)
+# Constrains the horizontal forces (or tendencies) `Fx`, `Fy` at the ground, where `f(i, j, k, grid, args...)`
+# is the vertical one.
+function impose_ground_constraint!(grid, d, Fx, Fy, f, args...)
     arch = architecture(grid)
     (; rhs, a, b, α, terms) = terrain_workspace(d).surface
     # Only distributed grids need exchanges. Serial periodic neighbors are
     # indexed directly, including within each surface iteration.
-    fill_substep_halos!((u, v), grid)
+    fill_substep_halos!((Fx, Fy), grid)
     iszero(terms) && return nothing
-    launch!(arch, grid, :xy, _wall_rhs!, rhs, grid, u, v, f, args, terrain_workspace(d).geometry)
+    launch!(arch, grid, :xy, _wall_rhs!, rhs, grid, Fx, Fy, f, args, terrain_workspace(d).geometry)
     δ = rhs
     for n in 2:terms
         fill_substep_halos!(δ, grid)
@@ -585,8 +587,8 @@ function impose_ground_constraint!(grid, d, u, v, f, args...)
         δ = out
     end
     fill_substep_halos!(δ, grid)
-    launch!(arch, grid, :xy, _apply_ground_constraint!, u, v, grid, δ)
-    fill_substep_halos!((u, v), grid)
+    launch!(arch, grid, :xy, _apply_ground_constraint!, Fx, Fy, grid, δ)
+    fill_substep_halos!((Fx, Fy), grid)
     return nothing
 end
 

@@ -5,8 +5,9 @@
 ##### advection and a turbulence closure on a `Distributed` grid, and compares the reconstructed
 ##### global solution with the same simulation on a single (serial) grid. Values read across a seam
 ##### between ranks that are neither computed nor exchanged make the two runs differ there:
-##### the horizontal momentum on the face past the interior (read by the terrain flux), the bottom and top flux boundary conditions on that face, and closure fields in the
-##### halos (read by the closure fluxes).
+##### the horizontal momentum on the face past the interior (read by the terrain flux), the bottom
+##### and top flux boundary conditions on that face, and closure fields in the halos (read by the
+##### closure fluxes).
 #####
 ##### Every terrain discretization also runs over steep terrain, with one of the column solves each: the
 ##### ground constraint of `AdjointPressureFlux` iterates across the seams, and all ranks must take or leave
@@ -18,8 +19,8 @@ module TerrainSeams
 using ..DistributedTestSetup
 
 using Breeze
-using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateColumnLaunches,
-                                    ThreeSweepColumn, TerrainAddedMass, added_mass_slope_threshold, squared_slope_ccf
+using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateVerticalKernels,
+                                    ThreeSweepColumn, SteepTerrain, added_mass_slope_threshold, squared_slope_ccf
 using Oceananigans
 using Oceananigans: prognostic_fields
 using Oceananigans.AbstractOperations: KernelFunctionOperation
@@ -82,12 +83,13 @@ momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondit
                          ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
 
 const steep_configurations =
-    ((SlopeOutsideInterpolation(), SeparateColumnLaunches()),
+    ((SlopeOutsideInterpolation(), SeparateVerticalKernels()),
      (SlopeInsideInterpolation(), ThreeSweepColumn()),
      (AdjointPressureFlux(), ThreeSweepColumn()))
 
 # The closures, the discretizations over steep terrain, and, last, the constructor error, which steps nothing
-const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(), steep_configurations..., :halo_too_small)
+const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(), steep_configurations...,
+                       :halo_too_small)
 
 # The case without a closure also carries the bottom momentum fluxes.
 seam_boundary_conditions(closure) = isnothing(closure) ? momentum_flux_bcs() : NamedTuple()
@@ -112,7 +114,7 @@ function test_added_mass(model, ::Tuple, layout)
     steep = sqrt(maximum(Array(interior(squared_slope)))) > added_mass_slope_threshold(forward_weight)
     steep_ranks = MPI.Allreduce(Int(steep), +, layout.communicator)
     @test 0 < steep_ranks < MPI.Comm_size(layout.communicator)
-    @test model.timestepper.substepper.added_mass isa TerrainAddedMass
+    @test model.timestepper.substepper.steep_terrain isa SteepTerrain
     return nothing
 end
 

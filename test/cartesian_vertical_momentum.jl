@@ -2,13 +2,14 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.AtmosphereModels: field_advection_scheme, thermodynamic_density, thermodynamic_density_name
-using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateColumnLaunches, ThreeSweepColumn, ColumnLaunch,
+using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateVerticalKernels, ThreeSweepColumn, ColumnLaunch,
                                     prepare_column_momentum_update!, column_momentum_storage,
                                     substep_forces, refresh_linearization_basic_state!,
                                     acoustic_substep!, acoustic_recovered_vertical_momentum,
                                     factor_implicit_advection!, factor_vertical_solver!,
                                     launch_acoustic_predictors!, regional_substep_view,
-                                    TerrainAddedMass, added_mass_ratio, terrain_added_mass, terrain_added_mass_coefficient,
+                                    TerrainAddedMass, SteepTerrain, steep_terrain, added_mass_ratio,
+                                    terrain_added_mass_coefficient,
                                     added_mass_slope_threshold
 using Breeze.TerrainFollowingDiscretization: SlopeOutsideInterpolation, SlopeInsideInterpolation
 using Breeze.Thermodynamics: dry_air_gas_constant
@@ -29,7 +30,8 @@ using Test
 ##### advanced, for every terrain discretization and every column solve.
 #####
 
-const pairings = (default = SlopeOutsideInterpolation(), inside = SlopeInsideInterpolation(), adjoint = AdjointPressureFlux())
+const pairings = (default = SlopeOutsideInterpolation(), inside = SlopeInsideInterpolation(),
+                  adjoint = AdjointPressureFlux())
 
 function substep_grid(FT, hill; Nx = 8, Ny = 6, Nz = 6, bounded = false, terrain = true, Lx = 10000, Lz = 5000)
     lateral = bounded ? Bounded : Periodic
@@ -44,13 +46,14 @@ end
 flat(x, y) = zero(x)
 bump(x, y) = 400 * exp(-((x - 600)^2 + (y + 400)^2) / 2000^2)
 
-function substep_model(FT, grid; pairing, vertical_update = SeparateColumnLaunches(), damped = true,
+function substep_model(FT, grid; pairing, vertical_update = SeparateVerticalKernels(), damped = true,
                         implicit_advection = false, timestepper = :AcousticRungeKutta3, moist = false,
                         forward_weight = 0.65, degree = 1,
                         timestepper_kwargs = NamedTuple())
     damping = damped ? ThermalDivergenceDamping(coefficient = FT(0.1), damp_vertical = true) : NoDivergenceDamping()
     sponge = damped ? UpperSponge(damping_rate = 0.2, depth = 2000) : nothing
-    time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge, vertical_update, forward_weight)
+    time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 6, damping, sponge,
+                                                          vertical_update, forward_weight)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization = pairing,
                                     reference_potential_temperature = 300)
     # A cfl this small leaves part of the vertical advection to the implicit solve in most columns
@@ -60,21 +63,27 @@ function substep_model(FT, grid; pairing, vertical_update = SeparateColumnLaunch
     bounded = topology(grid, 1) === Bounded
     if bounded
         ρʷ = FT(1.1)
-        all_sides(value) = FieldBoundaryConditions(west  = ValueBoundaryCondition(value), east  = ValueBoundaryCondition(value),
-                                                   south = ValueBoundaryCondition(value), north = ValueBoundaryCondition(value))
-        ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(ρʷ * 10), east = NormalFlowBoundaryCondition(ρʷ * 10))
-        ρv = FieldBoundaryConditions(south = NormalFlowBoundaryCondition(ρʷ * 5), north = NormalFlowBoundaryCondition(ρʷ * 5))
+        all_sides(value) = FieldBoundaryConditions(west  = ValueBoundaryCondition(value),
+                                                   east  = ValueBoundaryCondition(value),
+                                                   south = ValueBoundaryCondition(value),
+                                                   north = ValueBoundaryCondition(value))
+        ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(ρʷ * 10),
+                                     east = NormalFlowBoundaryCondition(ρʷ * 10))
+        ρv = FieldBoundaryConditions(south = NormalFlowBoundaryCondition(ρʷ * 5),
+                                     north = NormalFlowBoundaryCondition(ρʷ * 5))
         boundary_conditions = (; ρu, ρv, ρᵈ = all_sides(ρʷ), ρθ = all_sides(ρʷ * 300))
     else
         boundary_conditions = NamedTuple()
     end
 
     microphysics = moist ? SaturationAdjustment(FT; equilibrium = WarmPhaseEquilibrium()) : nothing
-    model = AtmosphereModel(grid; dynamics, advection, boundary_conditions, timestepper, timestepper_kwargs, microphysics)
+    model = AtmosphereModel(grid; dynamics, advection, boundary_conditions,
+                            timestepper, timestepper_kwargs, microphysics)
 
     # `degree` is the length of a unit of the horizontal coordinates: 1 m, or about 1e5 m for degrees
     Lx, Lz = 10000 / degree, 5000
-    θᵢ(x, y, z) = 300 + 0.01 * z / 1000 + 2 * exp(-((degree * x + 900)^2 + (degree * y - 700)^2 + (z - 1500)^2) / 1200^2)
+    θᵢ(x, y, z) = 300 + 0.01 * z / 1000 + 2 * exp(-((degree * x + 900)^2 + (degree * y - 700)^2 +
+                                              (z - 1500)^2) / 1200^2)
     uᵢ(x, y, z) = 10 + sin(2π * x / Lx) * cos(2π * y / Lx)
     vᵢ(x, y, z) = 5 + cos(2π * x / Lx)
     wᵢ(x, y, z) = 2 * sin(π * z / Lz) * cos(2π * x / Lx)
@@ -115,7 +124,8 @@ end
 gpu_or_cpu(gpu_cases, cpu_cases) = default_arch isa CPU ? cpu_cases : gpu_cases
 
 total_mass(model) = @allowscalar sum(Array(interior(model.dynamics.dry_density)) .*
-                                     [Vᶜᶜᶜ(i, j, k, model.grid) for i in 1:model.grid.Nx, j in 1:model.grid.Ny, k in 1:model.grid.Nz])
+                                     [Vᶜᶜᶜ(i, j, k, model.grid)
+                                      for i in 1:model.grid.Nx, j in 1:model.grid.Ny, k in 1:model.grid.Nz])
 
 # One launch for the predictors, the implicit advection, the (ρw)′ solve and the recovery: the same
 # equations with the (ρw)′ system factored from the lid down, so the results agree to rounding.
@@ -132,7 +142,9 @@ if !exhaustive_tests()
 end
 push!(three_sweep_cases, (Float64, :inside, true, true, true))
 
-@testset "ThreeSweepColumn matches SeparateColumnLaunches [$FT, $name, implicit advection = $implicit_advection, bounded = $bounded, damped = $damped]" for
+@testset "ThreeSweepColumn matches SeparateVerticalKernels [$FT, $name, \
+          implicit advection = $implicit_advection, bounded = $bounded, \
+          damped = $damped]" for
         (FT, name, implicit_advection, bounded, damped) in vcat(three_sweep_cases, flat_cases)
 
     grid = substep_grid(FT, bump; bounded, terrain = name !== :flat)
@@ -161,14 +173,15 @@ end
 steep_bump(x, y) = 3 * bump(x, y)
 
 @testset "Column solves agree with the added mass of steep terrain [$FT, $name, bounded = $bounded]" for
-        (FT, name, bounded) in test_sweep([(Float64, :adjoint, true), (Float64, :default, false), (Float64, :inside, false), (Float32, :adjoint, false)];
+        (FT, name, bounded) in test_sweep([(Float64, :adjoint, true), (Float64, :default, false),
+                                       (Float64, :inside, false), (Float32, :adjoint, false)];
                                           representatives = gpu_or_cpu(1, 3))
 
     grid = substep_grid(FT, steep_bump; bounded)
     kw = (; pairing = pairings[name], implicit_advection = true)
-    separate = substep_model(FT, grid; vertical_update = SeparateColumnLaunches(), kw...)
+    separate = substep_model(FT, grid; vertical_update = SeparateVerticalKernels(), kw...)
     three_sweep = substep_model(FT, grid; vertical_update = ThreeSweepColumn(), kw...)
-    @test all(model.timestepper.substepper.added_mass isa TerrainAddedMass for model in (separate, three_sweep))
+    @test all(model.timestepper.substepper.steep_terrain isa SteepTerrain for model in (separate, three_sweep))
 
     for _ in 1:3, model in (separate, three_sweep)
         time_step!(model, 2)
@@ -232,6 +245,7 @@ end
 ##### update with one thread per grid point, which other grids take.
 #####
 
+const two_level_decay = TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800)
 const column_update = AdjointPressureFlux(workgroup = (3, 2))
 const point_update = AdjointPressureFlux(nothing, nothing)
 
@@ -240,13 +254,16 @@ function column_update_grid(FT, sides, formulation)
     z = TerrainFollowingVerticalDiscretization(FT[5000 * (k / Nz)^1.3 for k in 0:Nz]; formulation)
     TX, TY = sides
     if TY === Flat
-        grid = RectilinearGrid(default_arch, FT; size = (Nx, Nz), halo = (5, 5), x = (-5000, 5000), z, topology = (TX, Flat, Bounded))
+        grid = RectilinearGrid(default_arch, FT; size = (Nx, Nz), halo = (5, 5), x = (-5000, 5000),
+                               z, topology = (TX, Flat, Bounded))
         materialize_terrain!(grid, x -> bump(x, 0))
     elseif TX === Flat
-        grid = RectilinearGrid(default_arch, FT; size = (Ny, Nz), halo = (5, 5), y = (-5000, 5000), z, topology = (Flat, TY, Bounded))
+        grid = RectilinearGrid(default_arch, FT; size = (Ny, Nz), halo = (5, 5), y = (-5000, 5000),
+                               z, topology = (Flat, TY, Bounded))
         materialize_terrain!(grid, y -> bump(0, y))
     else
-        grid = RectilinearGrid(default_arch, FT; size = (Nx, Ny, Nz), halo = (5, 5, 5), x = (-5000, 5000), y = (-5000, 5000), z,
+        grid = RectilinearGrid(default_arch, FT; size = (Nx, Ny, Nz), halo = (5, 5, 5),
+                               x = (-5000, 5000), y = (-5000, 5000), z,
                                topology = (TX, TY, Bounded))
         materialize_terrain!(grid, bump)
     end
@@ -255,18 +272,20 @@ end
 
 column_update_cases = [(FT, sides, formulation, damped, timestepper)
                     for (formulation, damped, timestepper) in ((LinearDecay(), true, :AcousticRungeKutta3),
-                                                              (TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800), false, :MultirateInfinitesimalStep),
-                                                              (TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800), true, :AcousticRungeKutta3)),
+                                                              (two_level_decay, false, :MultirateInfinitesimalStep),
+                                                              (two_level_decay, true, :AcousticRungeKutta3)),
                         sides in ((Periodic, Periodic), (Bounded, Bounded)), FT in (Float64, Float32)][:]
 column_update_cases = exhaustive_tests() ? column_update_cases : column_update_cases[gpu_or_cpu([11], [1, 4, 6, 11])]
 
 # Slices, where one direction has no edges
 slice_cases = [(Float64, sides, formulation, true, :AcousticRungeKutta3)
                for sides in ((Flat, Periodic), (Periodic, Flat)),
-                   formulation in (LinearDecay(), TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800))][:]
+                   formulation in (LinearDecay(), two_level_decay)][:]
 column_update_cases = [column_update_cases; exhaustive_tests() ? slice_cases : slice_cases[gpu_or_cpu([1], 1:4)]]
 
-@testset "AdjointPressureFlux: column and point updates of the momentum agree [$FT, $(join(nameof.(sides), ", ")), $(nameof(typeof(formulation))), damped = $damped, $timestepper]" for
+@testset "AdjointPressureFlux: column and point updates of the momentum agree \
+          [$FT, $(join(nameof.(sides), ", ")), \
+          $(nameof(typeof(formulation))), damped = $damped, $timestepper]" for
         (FT, sides, formulation, damped, timestepper) in column_update_cases
 
     grid = column_update_grid(FT, sides, formulation)
@@ -304,11 +323,12 @@ end
 
 sphere_cases = [(FT, λ_topology, formulation, damped, timestepper)
                 for (formulation, damped, timestepper) in ((LinearDecay(), true, :AcousticRungeKutta3),
-                                                          (TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800), true, :MultirateInfinitesimalStep)),
+                                                          (two_level_decay, true, :MultirateInfinitesimalStep)),
                     λ_topology in (Bounded, Periodic), FT in (Float64, Float32)][:]
 sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[gpu_or_cpu([5], [1, 2, 3, 8])]
 
-@testset "AdjointPressureFlux: column and point updates on a LatitudeLongitudeGrid [$FT, $(nameof(λ_topology)), $(nameof(typeof(formulation))), $timestepper]" for
+@testset "AdjointPressureFlux: column and point updates on a LatitudeLongitudeGrid \
+          [$FT, $(nameof(λ_topology)), $(nameof(typeof(formulation))), $timestepper]" for
         (FT, λ_topology, formulation, damped, timestepper) in sphere_cases
 
     grid, degree = column_update_sphere(FT, λ_topology, formulation)
@@ -381,7 +401,8 @@ end
 ##### term. Measured on the substep kernels themselves, from random perturbations.
 #####
 
-function acoustic_invariant_model(pairing; three_dimensional, vertical_update = SeparateColumnLaunches(), sphere = false)
+function acoustic_invariant_model(pairing; three_dimensional,
+                                  vertical_update = SeparateVerticalKernels(), sphere = false)
     FT = Float64
     Nx, Nz = 16, 8
     z = TerrainFollowingVerticalDiscretization([8000 * (k / Nz)^1.3 for k in 0:Nz]; formulation = LinearDecay())
@@ -399,7 +420,8 @@ function acoustic_invariant_model(pairing; three_dimensional, vertical_update = 
         materialize_terrain!(grid, x -> 500 + 250 * cospi(x / 2000)) # a 4Δx wave
     end
     constants = ThermodynamicConstants(FT; gravitational_acceleration = 0)
-    time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 4, forward_weight = 0.5, damping = NoDivergenceDamping(),
+    time_discretization = SplitExplicitTimeDiscretization(FT; substeps = 4, forward_weight = 0.5,
+                                                          damping = NoDivergenceDamping(),
                                                           vertical_update)
     dynamics = CompressibleDynamics(time_discretization; terrain_discretization = pairing, base_pressure = 1e5,
                                     reference_state = nothing)
@@ -409,7 +431,8 @@ function acoustic_invariant_model(pairing; three_dimensional, vertical_update = 
 end
 
 # Reproducible grid-scale noise of unit variance: quadratic phases of an irrational number
-noise(seed, dims...) = reshape([sqrt(2) * sinpi(2 * mod(seed * sqrt(2) + n^2 * (sqrt(5) - 1) / 2, 1)) for n in 1:prod(dims)], dims)
+noise(seed, dims...) = reshape([sqrt(2) * sinpi(2 * mod(seed * sqrt(2) + n^2 * (sqrt(5) - 1) / 2, 1))
+                              for n in 1:prod(dims)], dims)
 
 # A stage of substeps on a uniform state at rest: no slow tendencies, noise in the perturbations
 function start_acoustic_stage!(model, Δτ)
@@ -467,7 +490,8 @@ function acoustic_energies(model, stage, advection)
     Vc = [Vᶜᶜᶜ(i, j, k, grid) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
     Vu = [Vᶠᶜᶜ(i, j, k, grid) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
     Vv = [Vᶜᶠᶜ(i, j, k, grid) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
-    Vw = [k == 1 ? Vc[i, j, 1] / 2 : k == Nz + 1 ? Vc[i, j, Nz] / 2 : Vᶜᶜᶠ(i, j, k, grid) for i in 1:Nx, j in 1:Ny, k in 1:Nz+1]
+    Vw = [k == 1 ? Vc[i, j, 1] / 2 : k == Nz + 1 ? Vc[i, j, Nz] / 2 : Vᶜᶜᶠ(i, j, k, grid)
+          for i in 1:Nx, j in 1:Ny, k in 1:Nz+1]
 
     U = Array(interior(ρu′))[1:Nx, :, :]
     V = Ny > 1 ? Array(interior(ρv′))[:, 1:Ny, :] : zeros(Nx, Ny, Nz)
@@ -493,7 +517,8 @@ function acoustic_energies(model, stage, advection)
     return E, Ẽ
 end
 
-function invariant_drift(pairing; three_dimensional, vertical_update = SeparateColumnLaunches(), substeps = 100, Δτ = 1.0,
+function invariant_drift(pairing; three_dimensional, vertical_update = SeparateVerticalKernels(),
+                         substeps = 100, Δτ = 1.0,
                          sphere = false)
     model = acoustic_invariant_model(pairing; three_dimensional, vertical_update, sphere)
     stage, advection = start_acoustic_stage!(model, Δτ)
@@ -510,7 +535,8 @@ end
 
 if default_arch isa CPU || exhaustive_tests() # these models are on the CPU, or long to run
 
-@testset "A substep over terrain conserves a discrete acoustic energy with AdjointPressureFlux [3D = $three_dimensional]" for
+@testset "A substep over terrain conserves a discrete acoustic energy with AdjointPressureFlux \
+          [3D = $three_dimensional]" for
         three_dimensional in test_sweep((true, false))
 
     drift = map(pairing -> invariant_drift(pairing; three_dimensional), pairings)
@@ -593,12 +619,14 @@ end
     @test added_mass_slope_threshold(0.65) ≈ 0.15
     gentle(x, y) = 100 * exp(-(x^2 + y^2) / 2000^2) # slope 0.03 on this grid
     steep(x, y) = 1000 * exp(-(x^2 + y^2) / 2000^2) # slope 0.3
-    @test isnothing(terrain_added_mass(substep_grid(Float64, flat), 0.65))
-    @test isnothing(terrain_added_mass(substep_grid(Float64, gentle), 0.65))
-    @test terrain_added_mass(substep_grid(Float64, steep), 0.65) == TerrainAddedMass(0.5 / 0.65^2, 1 - 0.65)
+    @test isnothing(steep_terrain(substep_grid(Float64, flat), 0.65))
+    @test isnothing(steep_terrain(substep_grid(Float64, gentle), 0.65))
+    @test steep_terrain(substep_grid(Float64, steep), 0.65) isa SteepTerrain
+    @test TerrainAddedMass(0.65) == TerrainAddedMass(0.5 / 0.65^2, 1 - 0.65)
     # The centred weight has no off-centring to spare: every slope takes it, and flat ground has none to take
-    @test terrain_added_mass(substep_grid(Float64, gentle), 0.5) == TerrainAddedMass(2.0, 0.5)
-    @test isnothing(terrain_added_mass(substep_grid(Float64, flat), 0.5))
+    @test steep_terrain(substep_grid(Float64, gentle), 0.5) isa SteepTerrain
+    @test TerrainAddedMass(0.5) == TerrainAddedMass(2.0, 0.5)
+    @test isnothing(steep_terrain(substep_grid(Float64, flat), 0.5))
 end
 
 @testset "Resting stratified atmosphere over steep terrain with thin layers [$name]" for name in keys(pairings)
@@ -614,8 +642,9 @@ end
     dynamics = CompressibleDynamics(time_discretization; base_pressure = 1e5, terrain_discretization = pairings[name],
                                     reference_potential_temperature = θ_stratified)
     model = AtmosphereModel(grid; dynamics, advection = WENO(order = 5), timestepper = :MultirateInfinitesimalStep)
-    set!(model; ρ = model.dynamics.reference_state.density, θ = (x, z) -> θ_stratified(z), enforce_mass_conservation = false)
-    @test model.timestepper.substepper.added_mass isa TerrainAddedMass
+    set!(model; ρ = model.dynamics.reference_state.density, θ = (x, z) -> θ_stratified(z),
+         enforce_mass_conservation = false)
+    @test model.timestepper.substepper.steep_terrain isa SteepTerrain
 
     for _ in 1:10
         time_step!(model, 40)
@@ -636,7 +665,8 @@ end
 # (`impose_ground_constraint_on_force_remainder!`). The remainder moves this state by 4e-5 of its
 # change at most and its ground constraint by 2e-6, so the convergence covers that code and does not
 # measure it.
-@testset "AdjointPressureFlux with MultirateInfinitesimalStep over terrain [$coefficients, forward weight $forward_weight]" for
+@testset "AdjointPressureFlux with MultirateInfinitesimalStep over terrain \
+          [$coefficients, forward weight $forward_weight]" for
         coefficients in (:ConvexLinearMIS6, :SSPMIS43), forward_weight in (0.5, 0.65)
 
     FT = Float64 # the errors of the smallest steps are below the rounding of Float32
@@ -652,7 +682,8 @@ end
             time_step!(model, Δt)
         end
         ρu, ρv, ρw = model.momentum
-        implied = @allowscalar [acoustic_recovered_vertical_momentum(i, j, 1, grid, model.dynamics, zero(FT), ρu, ρv, still)
+        implied = @allowscalar [acoustic_recovered_vertical_momentum(i, j, 1, grid, model.dynamics, zero(FT),
+                                                                       ρu, ρv, still)
                                 for i in 1:grid.Nx, j in 1:grid.Ny]
         ground = Array(interior(ρw, :, :, 1))
         return snapshot(prognostic_state(model)), start, maximum(abs, ground .- implied), maximum(abs, implied)
@@ -664,8 +695,10 @@ end
         @test ground_scale > 0.1 # momentum crosses the slope
         @test ground_error < 100 * eps(FT) * ground_scale
         # relative to how far the state has moved
-        error = maximum(maximum(abs, state[n] .- reference[n]) / maximum(abs, reference[n] .- start[n]) for n in (:ρθ, :ρu, :ρw))
-        @printf("    APF, %s, ω = %.2f, Δt = %.2f s: ground |ρw − implied| = %.2e of %.2e, error against Δt = 1/16 s: %.3e\n",
+        error = maximum(maximum(abs, state[n] .- reference[n]) / maximum(abs, reference[n] .- start[n])
+                        for n in (:ρθ, :ρu, :ρw))
+        @printf("    APF, %s, ω = %.2f, Δt = %.2f s: ground |ρw − implied| = %.2e of %.2e, \
+                 error against Δt = 1/16 s: %.3e\n",
                 coefficients, forward_weight, Δt, ground_error, ground_scale, error)
         error
     end

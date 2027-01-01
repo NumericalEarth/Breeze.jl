@@ -653,7 +653,7 @@ $(TYPEDEF)
 The default [`AcousticVerticalUpdate`](@ref): separate launches for the predictors, the right-hand
 side, the tridiagonal substitution and the recovery.
 """
-struct SeparateColumnLaunches <: AcousticVerticalUpdate end
+struct SeparateVerticalKernels <: AcousticVerticalUpdate end
 
 """
 $(TYPEDEF)
@@ -661,7 +661,7 @@ $(TYPEDEF)
 An [`AcousticVerticalUpdate`](@ref) in one launch with one thread per column, which sweeps the column
 three times: up for the predictors and their implicit vertical advection, down for the right-hand
 side of the ``(ρw)′`` system and its elimination, up for the solution and the recovery of ``ρ′`` and
-``(ρθ)′``. The results agree with those of [`SeparateColumnLaunches`](@ref) to rounding.
+``(ρθ)′``. The results agree with those of [`SeparateVerticalKernels`](@ref) to rounding.
 
 Fields:
 - `launch`: the [`ColumnLaunch`](@ref) of the kernels, built from the keyword arguments of the constructor.
@@ -685,7 +685,7 @@ solve, an acoustic `damping` strategy such as
 [`ThermalDivergenceDamping`](@ref), an optional [`UpperSponge`](@ref), a
 `substep_distribution` such as [`ProportionalSubsteps`](@ref), and a `vertical_update`, the
 [`AcousticVerticalUpdate`](@ref) that launches the vertically implicit part of a substep
-([`SeparateColumnLaunches`](@ref) by default, or [`ThreeSweepColumn`](@ref)).
+([`SeparateVerticalKernels`](@ref) by default, or [`ThreeSweepColumn`](@ref)).
 
 Over terrain the substeps advance the Cartesian vertical momentum ``ρw``, which feels vertical
 forces only. The flux through the coordinate surfaces is diagnosed once per substep by applying the
@@ -728,7 +728,7 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
                                          sponge = nothing,
                                          substep_distribution = ProportionalSubsteps(),
                                          open_boundary_relaxation = FT(0.5),
-                                         vertical_update = SeparateColumnLaunches())
+                                         vertical_update = SeparateVerticalKernels())
 
     damping isa AcousticDampingStrategy ||
         throw(ArgumentError("`damping` must be an `AcousticDampingStrategy`"))

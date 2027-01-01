@@ -97,10 +97,10 @@ Keyword Arguments
   and is used with `reference_potential_temperature`.
 - `terrain_discretization`: Select the pressure and transport operators on terrain-following
   grids. Defaults to [`SlopeOutsideInterpolation`](@ref). [`SlopeInsideInterpolation`](@ref)
-  changes where the pressure gradient uses the slope. The experimental
-  `Breeze.CompressibleEquations.AdjointPressureFlux()` also couples the mass flux through the coordinate surfaces
-  and ground boundary condition to the pressure force. Materialize terrain before constructing
-  the model. This option has no effect on height-coordinate grids.
+  changes where the pressure gradient uses the slope.
+  `Breeze.CompressibleEquations.AdjointPressureFlux()` also couples the mass flux through the
+  coordinate surfaces and the ground boundary condition to the pressure force. Materialize
+  terrain before constructing the model. This option has no effect on height-coordinate grids.
 - `terrain_metrics`: Supply pre-built [`TerrainMetrics`](@ref) to bypass automatic construction
   from the grid and `terrain_discretization`.
 - `reference_state`: Whether to carry the single hydrostatic reference state used for the

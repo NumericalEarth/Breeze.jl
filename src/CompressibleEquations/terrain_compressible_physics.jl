@@ -389,10 +389,10 @@ end
 
 # Over terrain whose z-faces are nowhere steeper than `added_mass_slope_threshold` the column solve
 # takes no added mass, and its kernels are those of flat ground.
-function terrain_added_mass(grid::TerrainFollowingGrid, ω)
+function steep_terrain(grid::TerrainFollowingGrid, ω)
     squared_slope = KernelFunctionOperation{Center, Center, Face}(squared_slope_ccf, grid)
     sqrt(maximum(squared_slope)) > added_mass_slope_threshold(ω) || return nothing
-    return TerrainAddedMass(ω)
+    return SteepTerrain()
 end
 
 @inline added_mass_ratio(i, j, k, grid::TerrainFollowingGrid, a::TerrainAddedMass) =

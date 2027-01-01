@@ -43,7 +43,7 @@ export
     ConstantSubstepSize,
     MonolithicFirstStage,
     AcousticVerticalUpdate,
-    SeparateColumnLaunches,
+    SeparateVerticalKernels,
     ThreeSweepColumn,
     ColumnLaunch,
     AcousticDampingStrategy,

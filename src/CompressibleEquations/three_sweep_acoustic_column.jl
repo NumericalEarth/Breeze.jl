@@ -8,7 +8,7 @@
 #####
 ##### The downward sweep substitutes the implicit advection and eliminates the (ρw)′ system at once, so
 ##### that system is factored from the lid down, A = U L (`factor_vertical_system!`), where
-##### `SeparateColumnLaunches` factors it from the ground up.
+##### `SeparateVerticalKernels` factors it from the ground up.
 #####
 
 using Oceananigans.Advection: implicit_vertical_velocityᶜᶜᶠ, vertical_scheme
@@ -17,7 +17,7 @@ using Oceananigans.Operators: Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ, Δr⁻¹ᵃ�
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingGrid, LinearDecay
 
 # What the terrain flux through the z-faces takes from the horizontal momentum of level k, and the
-# flux (ρ𝒰)′ through the interior face k from that of the levels below and above. (ρ𝒰)′ is
+# flux (ρ𝓤)′ through the interior face k from that of the levels below and above. (ρ𝓤)′ is
 # `terrain_momentum_flux`; here each level is evaluated once for the two faces that share it.
 @inline terrain_level_momentum(i, j, k, grid, dynamics, ρu′, ρv′) = nothing
 @inline terrain_face_flux(i, j, k, grid, dynamics, ρu′, ρv′, ::Nothing, ::Nothing) = zero(grid)
@@ -455,7 +455,7 @@ function launch_three_sweep_column!(vertical_update, substepper, model, stage, a
                     substepper.vertical_momentum_tendency_factor,
                     substepper.slow_vertical_momentum_tendency,
                     substepper.sponge,
-                    substepper.added_mass)
+                    substep_added_mass(substepper))
     return nothing
 end
 

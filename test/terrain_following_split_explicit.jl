@@ -5,7 +5,10 @@ using Breeze.AtmosphereModels: dynamics_mass_fractionᶜᶜᶠ, transport_veloci
 
 using CUDA: @allowscalar
 
-using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!, compute_acoustic_substeps, compute_contravariant_velocity!, freeze_linearization_state!, δpᴸ, terrain_slope_x_ccf, terrain_slope_y_ccf, vertical_pressure_force′
+using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!,
+                                    compute_acoustic_substeps, compute_contravariant_velocity!,
+                                    freeze_linearization_state!, δpᴸ, terrain_slope_x_ccf, terrain_slope_y_ccf,
+                                    vertical_pressure_force′
 using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′,
                                     terrain_x_linearized_pressure_gradient, terrain_y_linearized_pressure_gradient,
                                     ∂xTᶠᶜᶜ, ∂yTᶜᶠᶜ, ∂zTᶜᶜᶠ, ℑzTᵃᵃᶠ, ℑxTᶜᵃᵃ, ℑyTᵃᶜᵃ
@@ -508,7 +511,8 @@ const six_substeps_cfl = 0.005
         @test isfinite(maximum(abs, interior(model.dynamics.dry_density)))
     end
 
-    @testset "The vertical acoustic force over terrain is vertical alone [$(nameof(typeof(formulation)))]" for formulation in TERRAIN_FORMULATIONS
+    @testset "The vertical acoustic force over terrain is vertical alone [$(nameof(typeof(formulation)))]" for
+            formulation in TERRAIN_FORMULATIONS
         # The substeps advance the Cartesian (ρw)′, whose acoustic pressure force is qᵈ ∂z(Cᴸ(ρθ)′):
         # no slope projection of the horizontal pressure force, which is not zero over the hill.
         Nx, Nz = 8, 6
@@ -747,15 +751,18 @@ using Oceananigans.Operators: Vᶜᶜᶜ
     # gradients sample the metric correction, the wall solve and the recovery.
     nx, nz = 16, 8
     z = TerrainFollowingVerticalDiscretization([0., 315., 690., 1125., 1620., 2175., 2790., 3465., 4200.];
-                                               formulation=TwoLevelDecay(large_scale_height=2800., small_scale_height=1200.))
+                                               formulation=TwoLevelDecay(large_scale_height=2800.,
+                                                                         small_scale_height=1200.))
     grid = RectilinearGrid(CPU(); size=(nx, nz), x=(0., 8000.), z, halo=(5, 5), topology=(Periodic, Flat, Bounded))
     materialize_terrain!(grid, x -> 210 + 130cospi(x/1000))
     constants = ThermodynamicConstants(Float64; gravitational_acceleration=0)
     ρ₀ = 1e5 / (dry_air_gas_constant(constants) * 300)
     ρ(x, z) = ρ₀ * (1 + 1e-4 * cospi(x/2000) * cospi(z/1350))
     function initialize_acoustic_model(td, timestepper)
-        dynamics = CompressibleDynamics(td; terrain_discretization=AdjointPressureFlux(), base_pressure=1e5, reference_state=nothing)
-        model = AtmosphereModel(grid; dynamics, timestepper, thermodynamic_constants=constants, advection=Centered(order=2))
+        dynamics = CompressibleDynamics(td; terrain_discretization=AdjointPressureFlux(),
+                                        base_pressure=1e5, reference_state=nothing)
+        model = AtmosphereModel(grid; dynamics, timestepper, thermodynamic_constants=constants,
+                                advection=Centered(order=2))
         set!(model; ρ, θ=300., enforce_mass_conservation=false)
         update_state!(model)
         return model

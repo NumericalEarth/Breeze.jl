@@ -137,7 +137,7 @@ end
 # weight W(r, f); so the derivative at level r takes the pressure difference across face f with the
 # same weight and the area of the face,
 #
-#   ρ𝒰(f) = Σᵣ W(r, f) S(r)   ⟺   ∂z p′(r) = Σ_f W(r, f) Az(f) [p′(f) − p′(f − 1)],
+#   ρ𝓤(f) = Σᵣ W(r, f) S(r)   ⟺   ∂z p′(r) = Σ_f W(r, f) Az(f) [p′(f) − p′(f − 1)],
 #
 # with the two faces f = m, m + 1 of the window. W is read from the arrays the flux reads:
 # `row_above[f]` = W(f, f), `row_below[f]` = W(f − 1, f), and next to the ground and the lid
@@ -359,18 +359,23 @@ end
 
 column_momentum_storage(d::AdjointPressureFluxDynamics) = terrain_workspace(d).cache.column_update
 
-function expire_linearization_folds!(d::AdjointPressureFluxDynamics)
-    storage = column_momentum_storage(d)
-    isnothing(storage) || (storage.damping.current = false)
+expire_linearization_folds!(d::AdjointPressureFluxDynamics) = expire_linearization_folds!(column_momentum_storage(d))
+expire_linearization_folds!(::Nothing) = nothing
+
+function expire_linearization_folds!(storage::NamedTuple)
+    storage.damping.current = false
     return nothing
 end
 
 # Called once per stage, after the slow tendencies and the stage pressure gradient are final. A driver
 # that changes them, or that calls `acoustic_substep!` on its own, calls this first. A driver that changes
 # θᴸ other than by `refresh_linearization_basic_state!` calls `expire_linearization_folds!` before it.
-function prepare_column_momentum_update!(d::AdjointPressureFluxDynamics, substepper, model)
-    storage = column_momentum_storage(d)
-    isnothing(storage) && return nothing
+prepare_column_momentum_update!(d::AdjointPressureFluxDynamics, substepper, model) =
+    prepare_column_momentum_update!(column_momentum_storage(d), d, substepper, model)
+
+prepare_column_momentum_update!(::Nothing, d, substepper, model) = nothing
+
+function prepare_column_momentum_update!(storage::NamedTuple, d, substepper, model)
     grid = model.grid
     arch = architecture(grid)
     Gⁿ = model.timestepper.Gⁿ
@@ -392,9 +397,10 @@ end
 ##### The update
 #####
 
-fused_damping(::Nothing, d, substepper, Δτ) = nothing
+# The damping of the substep before, which this update applies first
+previous_substep_damping(::NoDivergenceDamping, d, substepper, Δτ) = nothing
 
-function fused_damping(damping, d, substepper, Δτ)
+function previous_substep_damping(::ThermalDivergenceDamping, d, substepper, Δτ)
     ρθ′ˢ⁻ = substepper.previous_density_potential_temperature_perturbation
     ΓΔτ = substep_forces(d)
     Δτ⁻¹ = 1 / Δτ
@@ -403,15 +409,15 @@ function fused_damping(damping, d, substepper, Δτ)
     return (; ρθ′ˢ⁻, Γ = (x = Γx, y = Γy))
 end
 
-function column_momentum_update!(damping, substepper, model, Δτ, Δτᵐ)
+function explicit_horizontal_step!(storage::NamedTuple, damping, substepper, model, Δτ, Δτᵐ)
     grid = model.grid
     d = model.dynamics
-    ground = column_momentum_storage(d).ground
+    ground = storage.ground
     cache_perturbation_forces!(ground, grid, d, substepper, 1:1)
     launch_columns!(d.terrain_metrics.terrain_discretization.launch, grid, _column_momentum_update!,
                     substepper.momentum_perturbation.u, substepper.momentum_perturbation.v, grid, d, Δτᵐ,
                     substepper.density_potential_temperature_perturbation,
                     substepper.linearization_pressure_coefficient,
-                    stage_forces(d), ground, fused_damping(damping, d, substepper, Δτ))
+                    stage_forces(d), ground, previous_substep_damping(damping, d, substepper, Δτ))
     return nothing
 end

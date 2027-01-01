@@ -105,10 +105,10 @@ Fields:
 - `seam_face_velocities`: the time-averaged velocities at the faces between the panels of a Yin-Yang grid,
   kept across the halo fill of `time_averaged_velocities` (see `compute_seam_face_velocities!`); `nothing`
   on other grids.
-- `added_mass`: the added mass of the terrain flux in the column solve, over steep terrain
-  (see `TerrainAddedMass`); `nothing` elsewhere.
+- `steep_terrain`: `SteepTerrain()` where the column solve needs the added mass of the terrain flux
+  (see `TerrainAddedMass`), `nothing` elsewhere.
 """
-struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, AM}
+struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC, IS, SV, PG, BI, ST}
     substeps :: N
     acoustic_cfl :: FT
     minimum_horizontal_spacing :: FT
@@ -158,7 +158,7 @@ struct AcousticSubstepper{N, FT, D, AD, US, CF, TD, MP, TAV, GT, TS, WC, DC, TWC
     implicit_advection_solver :: IS               # factorized solver of the (ρθ)′ implicit-advection system, factored per stage; `nothing` without AIVA
     seam_face_velocities :: SV                    # acoustic-mean u, v at the east and north faces of Yin-Yang panels; `nothing` on other grids
     stage_pressure_gradient :: PG                 # stage-entry ∂p/∂x, ∂p/∂y, computed once per stage on terrain grids; `nothing` on other grids
-    added_mass :: AM                              # `TerrainAddedMass` over steep terrain, else `nothing`
+    steep_terrain :: ST                           # `SteepTerrain()` where the solve needs an added mass, else `nothing`
 end
 
 Adapt.adapt_structure(to, a::AcousticSubstepper) =
@@ -197,7 +197,7 @@ Adapt.adapt_structure(to, a::AcousticSubstepper) =
                        adapt(to, a.implicit_advection_solver),
                        adapt(to, a.seam_face_velocities),
                        adapt(to, a.stage_pressure_gradient),
-                       a.added_mass)
+                       a.steep_terrain)
 
 @regional AcousticSubstepper
 
@@ -437,7 +437,7 @@ function AcousticSubstepper(grid, split_explicit::SplitExplicitTimeDiscretizatio
                               implicit_advection_solver,
                               seam_face_velocities,
                               stage_pressure_gradient,
-                              terrain_added_mass(grid, ω))
+                              steep_terrain(grid, ω))
 end
 
 # The stage-entry horizontal pressure gradient is frozen over a stage. On terrain grids, where it is
@@ -454,9 +454,9 @@ stage_pressure_gradient_storage(grid) = nothing
 ##### Terrain coupling of the substep
 #####
 ##### Over terrain the loop's vertical momentum (ρw)′ is the Cartesian W at the interior faces, forced by
-##### vertical terms only. The flux through the coordinate surfaces is W − 𝒰 U, with 𝒰 the terrain
+##### vertical terms only. The flux through the coordinate surfaces is W − 𝓤 U, with 𝓤 the terrain
 ##### flux operator on the horizontal momentum the substep has already advanced. With
-##### A = D_h − D_z 𝒰 and forward weight ω a substep is
+##### A = D_h − D_z 𝓤 and forward weight ω a substep is
 #####
 #####   U⁺ = U − Δτ G_h pⁿ
 #####   p★ = pⁿ − Δτ c² A U⁺ − (1 − ω) Δτ c² D_z Wⁿ
@@ -495,9 +495,16 @@ struct TerrainAddedMass{FT}
     explicit_weight :: FT
 end
 
-# Decided once, when the substepper is built: `nothing` without terrain, and over terrain that needs
-# none (see `added_mass_slope_threshold`; the method for terrain is in terrain_compressible_physics.jl).
-terrain_added_mass(grid, ω) = nothing
+# Marks a substepper whose column solve takes the added mass. Decided once, when the substepper is
+# built: `nothing` without terrain, and over terrain that needs none (see `added_mass_slope_threshold`;
+# the method for terrain is in terrain_compressible_physics.jl).
+struct SteepTerrain end
+steep_terrain(grid, ω) = nothing
+
+# The added mass of the kernels, from the forward weight of the substepper
+substep_added_mass(substepper) = substep_added_mass(substepper.steep_terrain, substepper.forward_weight)
+substep_added_mass(::Nothing, ω) = nothing
+substep_added_mass(::SteepTerrain, ω) = TerrainAddedMass(ω)
 
 function TerrainAddedMass(ω)
     θ = convert(typeof(ω), terrain_added_mass_coefficient)
@@ -529,12 +536,12 @@ added_mass_slope_threshold(ω) = (2ω - 1) / 2
 # κ δτᵐ⁺ qᵈ ∂z (p′⁺ − p′ⁿ), from the pressure changes of the cells below and above
 @inline added_mass_momentum(κ, δτᵐ⁺, qᵈ, Δz⁻¹ᶠ, δp′⁻, δp′⁺) = κ * δτᵐ⁺ * qᵈ * ((δp′⁺ - δp′⁻) * Δz⁻¹ᶠ)
 
-# The terrain momentum flux (ρ𝒰)′ of ρu′ and ρv′ at the z-face k: what the horizontal momentum
+# The terrain momentum flux (ρ𝓤)′ of ρu′ and ρv′ at the z-face k: what the horizontal momentum
 # carries through the coordinate surface. Zero without terrain and on the bottom and top faces.
 @inline terrain_momentum_flux(i, j, k, grid, dynamics, ρu′, ρv′) = zero(grid)
 
 # What the terrain flux of the updated horizontal momentum adds to the horizontal divergences of
-# the predictors, − ∂z (ρ𝒰)′ and − ∂z (θᴸ (ρ𝒰)′): with them the divergences are taken
+# the predictors, − ∂z (ρ𝓤)′ and − ∂z (θᴸ (ρ𝓤)′): with them the divergences are taken
 # at constant height. `nothing` without terrain.
 @inline terrain_flux_divergences(i, j, k, grid, dynamics, θᴸ, ρu′, ρv′) = nothing, nothing
 
@@ -1872,11 +1879,14 @@ end
 
 # Step A of a substep, with the damping of the substep before fused in
 # (`fused_divergence_damping`). The momentum is advanced over Δτᵐ, the damping is that of a substep Δτ.
-function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
+# It dispatches on the storage of the column update: the methods for `Nothing` take one thread per
+# grid point, the method for a storage takes one per column (column_momentum_update.jl).
+explicit_horizontal_step!(damping, substepper, model, Δτ, Δτᵐ=Δτ) =
+    explicit_horizontal_step!(column_momentum_storage(model.dynamics), damping, substepper, model, Δτ, Δτᵐ)
+
+function explicit_horizontal_step!(::Nothing, ::NoDivergenceDamping, substepper, model, Δτ, Δτᵐ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
-    isnothing(column_momentum_storage(model.dynamics)) ||
-        return column_momentum_update!(nothing, substepper, model, Δτ, Δτᵐ)
     cache_substep_forces!(grid, model.dynamics, substepper)
     launch!(architecture(grid), grid, :xyz, _explicit_horizontal_step!,
             substepper.momentum_perturbation.u,
@@ -1889,11 +1899,9 @@ function explicit_horizontal_step!(::NoDivergenceDamping, substepper, model, Δ�
     return nothing
 end
 
-function explicit_horizontal_step!(damping::ThermalDivergenceDamping, substepper, model, Δτ, Δτᵐ=Δτ)
+function explicit_horizontal_step!(::Nothing, damping::ThermalDivergenceDamping, substepper, model, Δτ, Δτᵐ)
     grid = model.grid
     Gⁿ = model.timestepper.Gⁿ
-    isnothing(column_momentum_storage(model.dynamics)) ||
-        return column_momentum_update!(damping, substepper, model, Δτ, Δτᵐ)
     cache_substep_forces!(grid, model.dynamics, substepper)
     x_damping_scale, y_damping_scale = horizontal_damping_scales(damping, grid, model.dynamics)
     launch!(architecture(grid), grid, :xyz, _damped_explicit_horizontal_step!,
@@ -3221,7 +3229,7 @@ function factor_vertical_solver!(substepper, grid, dynamics, thermodynamic_const
     dᵐ⁺, _ = implicit_damping_factors(substepper.damping, ω, grid, FT)
     args = (substepper.linearization_potential_temperature,
             substepper.linearization_pressure_coefficient, g, δτᵐ⁺, dᵐ⁺,
-            substepper.sponge, dynamics, substepper.added_mass)
+            substepper.sponge, dynamics, substep_added_mass(substepper))
     factor_vertical_system!(dynamics.time_discretization.vertical_update, substepper.vertical_solver, args...)
     return nothing
 end
@@ -3286,7 +3294,7 @@ function advance_acoustic_columns!(vertical_update, substepper, model, stage, ad
     fill_halo_regions!(substepper.density_potential_temperature_predictor)
 
     # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′.
-    @apply_regionally launch_acoustic_column_solve!(substepper, model, stage)
+    @apply_regionally solve_and_recover!(substepper, model, stage)
     return nothing
 end
 
@@ -3327,7 +3335,7 @@ end
 
 # Steps C and D on one region: the (ρw)′ tridiagonal RHS and solve, and the post-solve recovery,
 # which are local to each column. The caller fills the halos.
-function launch_acoustic_column_solve!(substepper, model, stage)
+function solve_and_recover!(substepper, model, stage)
     grid = model.grid
     arch = architecture(grid)
     FT = eltype(grid)
@@ -3344,17 +3352,17 @@ function launch_acoustic_column_solve!(substepper, model, stage)
     # `damp_vertical=false`.
     _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
 
-    launch_column_solve!(model.dynamics.time_discretization.vertical_update, substepper, model, stage, g, dˢ⁻)
+    launch_solve_and_recovery!(model.dynamics.time_discretization.vertical_update, substepper, model, stage, g, dˢ⁻)
 
     return nothing
 end
 
 # The rhs, the substitution and the recovery as three launches
-function launch_column_solve!(::SeparateColumnLaunches, substepper, model, stage, g, dˢ⁻)
+function launch_solve_and_recovery!(::SeparateVerticalKernels, substepper, model, stage, g, dˢ⁻)
     grid = model.grid
     arch = architecture(grid)
     (; Δτ, δτᵐ⁺, δτˢ⁻) = stage
-    added_mass = substepper.added_mass
+    added_mass = substep_added_mass(substepper)
     F, recovery = flux_recovery(added_mass, substepper)
 
     launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),

@@ -78,7 +78,7 @@ Fields
 - `terrain_discretization`: The terrain discretization selected by
   [`CompressibleDynamics`](@ref Breeze.CompressibleEquations.CompressibleDynamics).
   Options are [`SlopeOutsideInterpolation`](@ref), [`SlopeInsideInterpolation`](@ref)
-  and the experimental `Breeze.CompressibleEquations.AdjointPressureFlux()`.
+  and `Breeze.CompressibleEquations.AdjointPressureFlux()`.
 """
 struct TerrainMetrics{H, SX, SY, FT, PG}
     topography :: H
