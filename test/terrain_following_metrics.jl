@@ -84,6 +84,23 @@ using Test
         end
     end
 
+    @testset "TwoLevelDecay smoothing is the same for x and y slices" begin
+        z() = TerrainFollowingVerticalDiscretization(collect(range(0, 5000, length=9));
+                                                     formulation = TwoLevelDecay(large_scale_height = 4000,
+                                                                                 small_scale_height = 1000))
+        h(ξ) = 300 * exp(-ξ^2 / 800^2)
+        slice = (size = (16, 8), halo = (4, 4))
+        x_slice = RectilinearGrid(default_arch; slice..., x = (-4000, 4000), z = z(), topology = (Periodic, Flat, Bounded))
+        y_slice = RectilinearGrid(default_arch; slice..., y = (-4000, 4000), z = z(), topology = (Flat, Periodic, Bounded))
+        materialize_terrain!(x_slice, h)
+        materialize_terrain!(y_slice, h)
+        x_parts = x_slice.z.formulation
+        y_parts = y_slice.z.formulation
+        @test maximum(parent(x_parts.h₂)) > 1
+        @test vec(Array(parent(y_parts.h₁))) ≈ vec(Array(parent(x_parts.h₁)))
+        @test vec(Array(parent(y_parts.h₂))) ≈ vec(Array(parent(x_parts.h₂)))
+    end
+
     @testset "TwoLevelDecay smoothing separates y-dependent terrain" begin
         Nx, Ny, Nz = 8, 8, 4
         Lx, Ly, Lz = 10000.0, 10000.0, 5000.0
