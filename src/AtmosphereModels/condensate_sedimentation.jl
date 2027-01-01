@@ -2,8 +2,8 @@
 ##### Sedimentation of condensate content
 #####
 
-function launch_sedimentation!(arch, grid, args...)
-    launch!(arch, grid, :xyz, sedimentation_kernel(child_architecture(arch)), args...)
+function launch_sedimentation!(arch, grid, workgroup, args...)
+    launch!(arch, grid, :xyz, sedimentation_kernel(child_architecture(arch)), args...; workgroup)
     return nothing
 end
 

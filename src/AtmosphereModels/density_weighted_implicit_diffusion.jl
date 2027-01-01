@@ -352,8 +352,8 @@ function implicit_sedimentation_step!(model, Δt, velocities, formulation = mode
     content_args = (formulation, model.dynamics, model.thermodynamic_constants, model.microphysics,
                     model.microphysical_fields, specific_prognostic_moisture(model),
                     content_temperature(formulation, model.temperature))
-    launch_sedimentation!(arch, grid, φ, grid, kernel_time_step(arch, grid, Δt), condensates, velocities.w,
-                          implicit_condensate_mass_fluxes, ρ, content_args)
+    launch_sedimentation!(arch, grid, advection_workgroup(grid), φ, grid, kernel_time_step(arch, grid, Δt), condensates,
+                          velocities.w, implicit_condensate_mass_fluxes, ρ, content_args)
     return nothing
 end
 
@@ -373,8 +373,8 @@ function add_sedimentation_tendency!(G, model, tracer_transport_velocity)
     grid = model.grid
     content_args = (model.formulation, model.dynamics, model.thermodynamic_constants, model.microphysics,
                     model.microphysical_fields, specific_prognostic_moisture(model), model.temperature)
-    launch_sedimentation!(grid.architecture, grid, G, grid, one(grid), condensates, tracer_transport_velocity,
-                          explicit_condensate_mass_fluxes, total_density(model.dynamics), content_args)
+    launch_sedimentation!(grid.architecture, grid, advection_workgroup(grid, (32, 2, 4)), G, grid, one(grid), condensates,
+                          tracer_transport_velocity, explicit_condensate_mass_fluxes, total_density(model.dynamics), content_args)
     return nothing
 end
 
