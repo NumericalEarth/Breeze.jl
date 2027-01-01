@@ -66,7 +66,7 @@ using KernelAbstractions: @index, @kernel
 using Oceananigans.TimeSteppers: time_discretization
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, WholeStencils, advection_workgroup, launch_advection_kernel!, launch_with_workgroup!
 
-using Breeze.TimeSteppers: TimeSteppers, FaceFluxScalarTendencies
+using Breeze.TimeSteppers: TimeSteppers as BreezeTimeSteppers, FaceFluxScalarTendencies
 
 using ..AtmosphereModels:
     AtmosphereModels,

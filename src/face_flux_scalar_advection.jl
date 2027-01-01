@@ -67,7 +67,7 @@ end
 # One more face than cells in every direction that is not Flat
 face_parameters(grid) = KernelParameters(size(grid) .+ (topology(grid) .!= Flat), (0, 0, 0))
 
-function TimeSteppers.face_flux_scalar_tendencies(model, fluxes, storage)
+function BreezeTimeSteppers.face_flux_scalar_tendencies(model, fluxes, storage)
     grid = model.grid
     ρ = total_density(model.dynamics)
     U = transport_velocities(model)

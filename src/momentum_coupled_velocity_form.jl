@@ -36,9 +36,15 @@ using Oceananigans.Advection: biased_interpolate_xᶠᶜᶜ, biased_interpolate_
                               densityᶜᶜᶜ, densityᶜᶜᶠ,
                               VectorInvariantUpwindVorticity, biased_interpolate_yᶠᶜᶜ, biased_interpolate_xᶜᶠᶜ
 using Oceananigans.Operators: δxᶜᵃᵃ, δyᵃᶜᵃ, Axᶠᶜᶜ, Ayᶜᶠᶜ, ζ₃ᶠᶠᶜ, Δx_qᶜᶠᶜ, Δy_qᶠᶜᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ
-using Oceananigans.OrthogonalSphericalShellGrids: ConformalCubedSpherePanelGridOfSomeKind, cube_corner_cells,
-                                                  near_cube_vertexᶠᶜ, near_cube_vertexᶜᶠ,
-                                                  total_divergence
+using Oceananigans.OrthogonalSphericalShellGrids: ConformalCubedSpherePanelGridOfSomeKind
+using Oceananigans.Advection: Az_Δr_∂t_σ
+
+@inline total_divergence(i, j, k, grid, u, v) = divergence_smoothness(i, j, k, grid, u, v) + Az_Δr_∂t_σ(i, j, k, grid)
+@inline cube_corner_cells(upwinding) = nothing
+@inline cube_corner_cells(::OnlySelfUpwinding) = 4
+@inline near_cube_vertexᶠᶜ(i, j, grid, cells) = (min(i - 1, grid.Nx + 1 - i) <= cells) & (min(j - 1, grid.Ny - j) <= cells)
+@inline near_cube_vertexᶜᶠ(i, j, grid, cells) = (min(i - 1, grid.Nx - i) <= cells) & (min(j - 1, grid.Ny + 1 - j) <= cells)
+
 using Breeze.AtmosphereModels: advecting_vertical_velocity
 using Breeze.Utils: safe_divide
 
@@ -175,26 +181,24 @@ MomentumCoupledVelocityVectorInvariant(FT::DataType = Oceananigans.defaults.Floa
     momentum_coupled(VelocityVectorInvariant(FT; kw...); time_discretization)
 
 """
-    MomentumCoupledVelocityWENOVectorInvariant(FT; order = nothing, cube_corner_cells = 4, cross_scheme = nothing,
+    MomentumCoupledVelocityWENOVectorInvariant(FT; order = nothing, cross_scheme = nothing,
                                                time_discretization = ExplicitTimeDiscretization(),
                                                vorticity_flux = nothing,
                                                divergence_split = VelocityDifference())
 
 WENO momentum-coupled velocity-form advection. The schemes are those of Oceananigans' `WENOVectorInvariant`, with
 its default orders for `order = nothing` (vorticity 9, the rest 5), which needs horizontal halos of 6. Its vertical
-scheme also advects `w`. Within `cube_corner_cells` cells of a vertex of the conformal cubed sphere the
-kinetic-energy gradient is not upwinded, as in `WENOVectorInvariant`, and the mass divergence takes the treatment of
-`divergence_split`, by default the same self-upwinding as elsewhere (`nothing`: every cell of a panel).
+scheme also advects `w`. Use `reconstruction_geometry = VertexFrames()` for the cubed-sphere reconstruction.
 `cross_scheme` replaces that of `WENOVectorInvariant`, for the cross part of the divergence and `W̃` alike;
 `Centered(order = 2)` preserves a uniform velocity to round-off. `divergence_split` (a `MomentumDifference` or a
 `VelocityDifference`, each with a vertex treatment) and `vorticity_flux` (`MassFluxVorticity()` or
 `PairedVorticity()`) are alternatives under study.
 """
 function MomentumCoupledVelocityWENOVectorInvariant(FT::DataType = Oceananigans.defaults.FloatType; order = nothing,
-                                                    cube_corner_cells = 4, cross_scheme = nothing,
+                                                    cross_scheme = nothing,
                                                     divergence_split = VelocityDifference(), kw...)
-    horizontal = isnothing(cross_scheme) ? WENOVectorInvariant(FT; order, cube_corner_cells) :
-                 WENOVectorInvariant(FT; order, upwinding = OnlySelfUpwinding(; cross_scheme, cube_corner_cells))
+    horizontal = isnothing(cross_scheme) ? WENOVectorInvariant(FT; order) :
+                 WENOVectorInvariant(FT; order, upwinding = OnlySelfUpwinding(; cross_scheme))
     scheme = horizontal.vertical_advection_scheme
     N = max(required_halo_size_x(horizontal), required_halo_size_x(scheme))
     return momentum_coupled(VelocityVectorInvariant{N, FT}(horizontal, scheme); divergence_split, kw...)

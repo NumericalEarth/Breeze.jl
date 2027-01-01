@@ -20,8 +20,7 @@ using Oceananigans.Advection: AbstractAdvectionScheme, materialize_advection
 using Oceananigans.Architectures: Architectures, on_architecture
 using Oceananigans.Grids: Grids, AbstractGrid, required_halo_size_x
 using Oceananigans.TimeSteppers: TimeSteppers, ExplicitTimeDiscretization
-using ..AtmosphereModels: continuity_density, advecting_vertical_velocity
-using ..TerrainFollowingDiscretization: TerrainFollowingGrid
+using ..AtmosphereModels: continuity_density
 using Oceananigans.Advection: VectorInvariant, WENOVectorInvariant, EnstrophyConserving,
                               horizontal_advection_U, horizontal_advection_V, bernoulli_head_U, bernoulli_head_V,
                               U_dot_∇u_metric, U_dot_∇v_metric, U_dot_∇w_metric,
@@ -29,7 +28,7 @@ using Oceananigans.Advection: VectorInvariant, WENOVectorInvariant, EnstrophyCon
                               biased_interpolate_zᶜᶠᶠ, biased_interpolate_zᶜᶜᶜ, bias
 using Oceananigans.Grids: required_halo_size_z, Flat
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ∂xᶠᶜᶠ, ∂yᶜᶠᶠ,
-                              δxᶜᵃᵃ, δyᵃᶜᵃ, δxᶠᶜᶠ, δyᶜᶠᶠ, Δx⁻¹ᶠᶜᶠ, Δy⁻¹ᶜᶠᶠ, Δx⁻¹ᶜᶜᶠ, Δy⁻¹ᶜᶜᶠ, Δz⁻¹ᶜᶜᶠ, Δz⁻¹ᶠᶜᶜ, Δz⁻¹ᶜᶠᶜ
+                              δxᶜᵃᵃ, δyᵃᶜᵃ, Δx⁻¹ᶜᶜᶠ, Δy⁻¹ᶜᶜᶠ, Δz⁻¹ᶜᶜᶠ, Δz⁻¹ᶠᶜᶜ, Δz⁻¹ᶜᶠᶜ
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -64,14 +63,13 @@ function VelocityVectorInvariant(FT::DataType = Oceananigans.defaults.FloatType;
 end
 
 """
-    VelocityWENOVectorInvariant(FT; order = 5, cube_corner_cells = nothing)
+    VelocityWENOVectorInvariant(FT; order = 5)
 
 WENO velocity-form vector-invariant momentum advection: upwinded vorticity and kinetic-energy gradient
 (Oceananigans `WENOVectorInvariant`), upwinded advective vertical terms and `w` advection.
 """
-function VelocityWENOVectorInvariant(FT::DataType = Oceananigans.defaults.FloatType; order = 5,
-                                     cube_corner_cells = nothing)
-    horizontal = WENOVectorInvariant(FT; order, cube_corner_cells)
+function VelocityWENOVectorInvariant(FT::DataType = Oceananigans.defaults.FloatType; order = 5)
+    horizontal = WENOVectorInvariant(FT; order)
     scheme = WENO(FT; order)
     N = max(required_halo_size_x(horizontal), required_halo_size_x(scheme))
     return VelocityVectorInvariant{N, FT}(horizontal, scheme)
@@ -153,50 +151,26 @@ const ZFlatGrid = AbstractGrid{<:Any, <:Any, <:Any, Flat}
 @inline v_∂y_wᶜᶠᶠ(i, j, k, grid, v, w) = ℑzᵃᵃᶠ(i, j, k, grid, v) * ∂yᶜᶠᶠ(i, j, k, grid, w)
 @inline half_w²ᶜᶜᶜ(i, j, k, grid, w) = @inbounds (w[i, j, k]^2 + w[i, j, k+1]^2) / 4
 
-# On terrain-following grids `u·∇w = u ∂x w|ᵣ + v ∂y w|ᵣ + w̃ ∂z w`: the horizontal differences are taken along the
-# coordinate surfaces (not with `∂x`, which is at constant height), and the vertical advection is by the velocity
-# `w̃` that crosses those surfaces, while the differenced quantity is the Cartesian `w`. Elsewhere `w̃ === w`.
-@inline u_δx_wᶠᶜᶠ(i, j, k, grid, u, w) = ℑzᵃᵃᶠ(i, j, k, grid, u) * δxᶠᶜᶠ(i, j, k, grid, w) * Δx⁻¹ᶠᶜᶠ(i, j, k, grid)
-@inline v_δy_wᶜᶠᶠ(i, j, k, grid, v, w) = ℑzᵃᵃᶠ(i, j, k, grid, v) * δyᶜᶠᶠ(i, j, k, grid, w) * Δy⁻¹ᶜᶠᶠ(i, j, k, grid)
-
-@inline w_horizontal(i, j, k, grid, u, v, w) =
-    ℑxᶜᵃᵃ(i, j, k, grid, u_∂x_wᶠᶜᶠ, u, w) + ℑyᵃᶜᵃ(i, j, k, grid, v_∂y_wᶜᶠᶠ, v, w)
-
-@inline w_horizontal(i, j, k, grid::TerrainFollowingGrid, u, v, w) =
-    ℑxᶜᵃᵃ(i, j, k, grid, u_δx_wᶠᶜᶠ, u, w) + ℑyᵃᶜᵃ(i, j, k, grid, v_δy_wᶜᶠᶠ, v, w)
-
-# w̃ ∂z w, with the advecting velocity `w̃` and the advected `w`
-@inline w_vertical(i, j, k, grid, ::CentredVVI, w̃, w) =
+@inline z_advection(i, j, k, grid, ::CentredVVI, u, v, w) =
+    ℑxᶜᵃᵃ(i, j, k, grid, u_∂x_wᶠᶜᶠ, u, w) +
+    ℑyᵃᶜᵃ(i, j, k, grid, v_∂y_wᶜᶠᶠ, v, w) +
     (half_w²ᶜᶜᶜ(i, j, k, grid, w) - half_w²ᶜᶜᶜ(i, j, k-1, grid, w)) * Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
 
-# `w̃ δz w` at centers, averaged to the face; with `w̃ === w` it is the difference of `w² / 2` above
-@inline w̃_δz_wᶜᶜᶜ(i, j, k, grid, w̃, w) = @inbounds (w̃[i, j, k] + w̃[i, j, k+1]) * (w[i, j, k+1] - w[i, j, k]) / 2
-
-@inline w_vertical(i, j, k, grid::TerrainFollowingGrid, ::CentredVVI, w̃, w) =
-    (w̃_δz_wᶜᶜᶜ(i, j, k, grid, w̃, w) + w̃_δz_wᶜᶜᶜ(i, j, k-1, grid, w̃, w)) * Δz⁻¹ᶜᶜᶠ(i, j, k, grid) / 2
-
-@inline function w_vertical(i, j, k, grid, s::VVI, w̃, w)
-    ŵ = @inbounds w̃[i, j, k]
-    δᶻ = reconstructed_zᵃᵃᶜ(i, j, k,   grid, s.scheme, ŵ, w) -
-         reconstructed_zᵃᵃᶜ(i, j, k-1, grid, s.scheme, ŵ, w)
-    return ŵ * δᶻ * Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
-end
-
-@inline z_advection(i, j, k, grid, s::CentredVVI, u, v, w, w̃=w) =
-    w_horizontal(i, j, k, grid, u, v, w) + w_vertical(i, j, k, grid, s, w̃, w)
-
-@inline function z_advection(i, j, k, grid, s::VVI, u, v, w, w̃=w)
+@inline function z_advection(i, j, k, grid, s::VVI, u, v, w)
     scheme = s.scheme
     ũ = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, u)
     ṽ = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, v)
+    w̃ = @inbounds w[i, j, k]
 
     # Difference operators, not explicit indices, so that a `Flat` direction is skipped
     δˣ = δxᶜᵃᵃ(i, j, k, grid, biased_interpolate_xᶠᶜᶠ, scheme, bias(ũ), w)
     δʸ = δyᵃᶜᵃ(i, j, k, grid, biased_interpolate_yᶜᶠᶠ, scheme, bias(ṽ), w)
+    δᶻ = reconstructed_zᵃᵃᶜ(i, j, k,   grid, scheme, w̃, w) -
+         reconstructed_zᵃᵃᶜ(i, j, k-1, grid, scheme, w̃, w)
 
     return ũ * δˣ * Δx⁻¹ᶜᶜᶠ(i, j, k, grid) +
            ṽ * δʸ * Δy⁻¹ᶜᶜᶠ(i, j, k, grid) +
-           w_vertical(i, j, k, grid, s, w̃, w)
+           w̃ * δᶻ * Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
 end
 
 #####
@@ -215,10 +189,10 @@ end
     y_vertical(i, j, k, grid, s, ρ, ρw, velocities.v) +
     U_dot_∇v_metric(i, j, k, grid, s.horizontal, velocities, velocities)
 
-@inline z_velocity_advection(i, j, k, grid::ZFlatGrid, s::VVI, velocities, w̃=velocities.w) = zero(grid)
+@inline z_velocity_advection(i, j, k, grid::ZFlatGrid, s::VVI, velocities) = zero(grid)
 
-@inline z_velocity_advection(i, j, k, grid, s::VVI, velocities, w̃=velocities.w) =
-    z_advection(i, j, k, grid, s, velocities.u, velocities.v, velocities.w, w̃) +
+@inline z_velocity_advection(i, j, k, grid, s::VVI, velocities) =
+    z_advection(i, j, k, grid, s, velocities.u, velocities.v, velocities.w) +
     U_dot_∇w_metric(i, j, k, grid, s.horizontal, velocities, velocities)
 
 #####
@@ -241,6 +215,5 @@ end
 
 @inline function AtmosphereModels.z_momentum_flux_divergence(i, j, k, grid, s::VVI, momentum, velocities, dynamics)
     ρ = continuity_density(dynamics)
-    w̃ = advecting_vertical_velocity(dynamics, velocities)
-    return ℑzᵃᵃᶠ(i, j, k, grid, ρ) * z_velocity_advection(i, j, k, grid, s, velocities, w̃)
+    return ℑzᵃᵃᶠ(i, j, k, grid, ρ) * z_velocity_advection(i, j, k, grid, s, velocities)
 end
