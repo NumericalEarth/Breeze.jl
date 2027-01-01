@@ -387,7 +387,6 @@ end
 # (`total_activated_number` is already capped there), leaving the plain relaxation toward
 # the M&G2007 equilibrium.
 # The arithmetic is typed: with it this method has as many arguments as the one above has without it.
-@inline function aerosol_activation_rate(aerosol::AerosolActivation, nᶜˡ, qᵛ, qᵛ⁺ˡ, T,
-                                         arithmetic::AbstractArithmetic = IEEEArithmetic())
+@inline function aerosol_activation_rate(aerosol::AerosolActivation, nᶜˡ, qᵛ, qᵛ⁺ˡ, T, arithmetic::AbstractArithmetic = IEEEArithmetic())
     return aerosol_activation_rate(aerosol, nᶜˡ, sum_aerosol_number(aerosol), qᵛ, qᵛ⁺ˡ, T, arithmetic)
 end
