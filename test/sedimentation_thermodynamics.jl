@@ -156,5 +156,13 @@ end
         a, b = Array(interior(falling)), Array(interior(cells))
         @test any(b .!= 0) && any(b .== 0)
         @test maximum(abs, a .- b) ≤ 1000 * eps(FT) * maximum(abs, b)
+
+        # Julia specializes a kernel on a function that it only passes on if the function has a type parameter
+        if default_arch isa CPU
+            for kernel! in (AM._sediment_falling_cells!, AM._sediment_cells!)
+                allocated = @allocated launch!(default_arch, grid, :xyz, kernel!, falling, args...)
+                @test allocated < 1000 * prod(size(grid)) # a launch alone takes 8 kB
+            end
+        end
     end
 end
