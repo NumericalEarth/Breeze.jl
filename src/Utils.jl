@@ -104,8 +104,9 @@ safe_divide(1.0, 0.0, -1.0)
     return numerator / denominator
 end
 
-# Reactant 0.2.330 crashes lowering hypot in a kernel. Scale first to avoid overflow
-# and guard 0/0 and Inf/Inf in both the primal and its derivative.
+# In place of `hypot`, which crashes the compiler of Reactant 0.2.331 in a kernel compiled with the default options,
+# as in the construction of a model; with `raise = true` it compiles. Scale first to avoid overflow and guard 0/0
+# and Inf/Inf in both the primal and its derivative.
 @inline function hypotenuse(a, b)
     a⁺ = abs(a)
     b⁺ = abs(b)
