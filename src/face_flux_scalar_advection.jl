@@ -87,8 +87,7 @@ function AtmosphereModels.launch_scalar_tendency!(build::FaceFluxScalarTendencie
         U = sum_of_velocities(velocities, microphysical_velocities(microphysics, microphysical_fields, name))
         launch_advection_kernel!(arch, grid, face_parameters(grid), (Face(), Face(), Face()), advection,
                                  _compute_scalar_mass_fluxes!, build.fluxes, advection, build.air_mass_fluxes,
-                                 total_density(dynamics), U.w, c;
-                                 workgroup = advection_workgroup(grid, (32, 2, 4)))
+                                 total_density(dynamics), U.w, c)
         args = Base.setindex(args, build.fluxes, 5)
     end
 

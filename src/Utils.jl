@@ -183,7 +183,7 @@ end
 #####
 
 # These kernels hold many registers, and a GPU then keeps more threads of them at work in blocks of 128 along x
-# than in the 16 x 16 blocks that Oceananigans launches; kernels that write several fields do better in 32 x 2 x 4.
+# than in the 16 x 16 blocks that Oceananigans launches.
 # `nothing` is Oceananigans' choice.
 # TODO: this belongs in Oceananigans' `workgroup_layout`, which does not know the kernel.
 advection_workgroup(grid, shape=(128, 1)) = advection_workgroup(child_architecture(architecture(grid)), size(grid), shape)
