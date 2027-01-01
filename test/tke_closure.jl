@@ -598,6 +598,7 @@ end
     @testset "skipping the zero divergences of the interior changes nothing" begin
         skipping = TKEBasedTurbulenceClosure(FT; skip_interior_divergence = true)
         @test skipping.skip_interior_divergence === Val(true)
+        @test Breeze.with_parameters(skipping; ℂˢ = 1.2).skip_interior_divergence === Val(true)
         @test TKEBasedTurbulenceClosure(FT).skip_interior_divergence === Val(false)
         @test materialize_closure(skipping, (TKE_NAME,), ReactantState()).skip_interior_divergence === Val(false)
         @test materialize_closure((skipping,), (TKE_NAME,), ReactantState())[1].skip_interior_divergence === Val(false)

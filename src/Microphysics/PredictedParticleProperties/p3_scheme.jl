@@ -147,7 +147,7 @@ PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_pe
     PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                             process_rates, precipitation_boundary_condition,
                                             negative_moisture_correction, aerosol, warm_rain_scheme,
-                                            condensation, P3Conditioning(; aerosol), arithmetic)
+                                            condensation, DiffusionalGrowthRelaxation(), P3Conditioning(; aerosol), arithmetic)
 
 # With the droplets' diffusional-growth relaxation and IEEE arithmetic
 PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
@@ -156,7 +156,7 @@ PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_pe
     PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                             process_rates, precipitation_boundary_condition,
                                             negative_moisture_correction, aerosol, warm_rain_scheme,
-                                            condensation, DiffusionalGrowthRelaxation(), IEEEArithmetic())
+                                            condensation, DiffusionalGrowthRelaxation(), P3Conditioning(; aerosol), IEEEArithmetic())
 
 # And with grid-mean condensation
 PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
@@ -406,7 +406,7 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                               precipitation_boundary_condition,
                               negative_moisture_correction,
                               aerosol, cloud, rain, process_rates, warm_rain_scheme, condensation,
-        cloud_relaxation,
+                              cloud_relaxation,
                               conditioning = P3Conditioning(; activation_vapor_sink),
                               arithmetic)
 end
