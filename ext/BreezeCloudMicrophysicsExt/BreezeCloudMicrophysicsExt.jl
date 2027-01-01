@@ -77,8 +77,14 @@ using Breeze.Microphysics:
     NumberConcentrationKernelFunction,
     condensation_rate,
     deposition_rate,
+    thermodynamic_adjustment_factor,
+    two_phase_adjustment_factors,
+    implicit_condensation_rate,
+    implicit_condensation_deposition_rates,
     adjust_thermodynamic_state,
     equilibrium_moisture_phase_fractions
+
+using Breeze.Microphysics.PredictedParticleProperties: external_vapor_excess_forcing
 
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, TYPEDSIGNATURES_WITH_DEFAULTS_NO_RETURN
 
