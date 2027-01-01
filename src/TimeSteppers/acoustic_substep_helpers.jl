@@ -353,8 +353,6 @@ function cache_post_loop_transport!(model)
     return nothing
 end
 
-@regional AtmosphereModels.SplitScalarTendencies
-
 # Build the scalar tendencies with the loop's time-averaged transport velocity, fire the
 # `TendencyCallsite` callbacks again, keep what the next stage's loop needs of them, freeze the
 # transport velocity and assemble the stage forcing. A time stepper that left part of a scalar's

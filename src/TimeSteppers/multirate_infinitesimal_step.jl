@@ -1864,6 +1864,7 @@ end
 @regional FastSlowTendencySplit
 @regional TransientPartitionedTendencySplit
 @regional MassConsistentScalarTendencies
+@regional SplitScalarTendencies
 
 #####
 ##### Time stepping
