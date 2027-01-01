@@ -10,7 +10,7 @@ module PotentialTemperatureFormulations
 
 export LiquidIcePotentialTemperatureFormulation
 
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, advection_workgroup
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, launch_advection_kernel!
 
 using DocStringExtensions: TYPEDEF
 using Adapt: Adapt, adapt

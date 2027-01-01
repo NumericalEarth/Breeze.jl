@@ -35,7 +35,8 @@ function AtmosphereModels.compute_thermodynamic_tendency!(model::StaticEnergyMod
         model.temperature)
 
     Gρs = model.timestepper.Gⁿ.ρs
-    launch!(arch, grid, :xyz, compute_static_energy_tendency!, Gρs, grid, ρs_args; workgroup=advection_workgroup(grid))
+    launch_advection_kernel!(arch, grid, :xyz, (Center(), Center(), Center()), model.advection.ρs,
+                             compute_static_energy_tendency!, Gρs, ρs_args)
     add_sedimentation_tendency!(Gρs, model, tracer_transport_velocity)
     return nothing
 end

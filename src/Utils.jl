@@ -17,8 +17,11 @@ export sum_properties,
 using Adapt: Adapt
 using DocStringExtensions: DocStringExtensions
 using Oceananigans: Oceananigans
-using Oceananigans.Architectures: GPU, architecture, child_architecture, on_architecture
-using Oceananigans.Utils: getregion, _getregion
+using Oceananigans.Advection: AbstractAdvectionScheme, MinmodExtrapolation, LinearExtrapolation, ContinuedExtrapolation,
+                              BottomExtrapolation, WholeStencils
+using Oceananigans.Architectures: CPU, GPU, architecture, child_architecture, on_architecture
+using Oceananigans.Grids: AbstractUnderlyingGrid, Center, Face, Periodic, Flat, TwoSided, Closed, Open, topology
+using Oceananigans.Utils: KernelParameters, launch!, getregion, _getregion
 
 #####
 ##### Docstring signatures
@@ -176,7 +179,7 @@ Jacobian `dD/dx` of the diameter transform used by [`transform_to_diameter`](@re
 end
 
 #####
-##### Thread blocks of the kernels that reconstruct advective fluxes
+##### Launches of the kernels that reconstruct advective fluxes
 #####
 
 # These kernels hold many registers, and a GPU then keeps more threads of them at work in blocks of 128 along x
@@ -185,6 +188,79 @@ end
 advection_workgroup(grid) = advection_workgroup(child_architecture(architecture(grid)), size(grid)...)
 advection_workgroup(arch, Nx, Ny, Nz) = nothing
 advection_workgroup(::GPU, Nx, Ny, Nz) = Nx ≥ 128 && Ny > 1 ? (128, 1) : nothing
+
+# Every stencil of an advection scheme carries the code that extrapolates it beyond a wall, which only the few cells
+# next to a wall need. `launch_advection_kernel!` launches `kernel!(a, grid, args...)` over the cells whose stencils
+# reach no wall with schemes that take their stencils as they are, and over the shell of other cells as it is.
+
+struct InteriorStencils end
+
+Adapt.adapt_structure(::InteriorStencils, ::Union{MinmodExtrapolation, LinearExtrapolation,
+                                                  ContinuedExtrapolation, BottomExtrapolation}) = WholeStencils()
+
+const Walls = TwoSided{<:Union{Closed, Open}, <:Union{Closed, Open}}
+
+# The indices of `range` at which a stencil of buffer B about the nodes at ℓ of N cells reaches no wall. At a cell
+# centre the stencils of its two faces span the cells i - B to i + B. At a face they span the faces i - B to i + B,
+# and the faces 1 and N + 1 on the walls have data. Other topologies have no interior.
+interior_range(::Type{<:Union{Periodic, Flat}}, ℓ, range, N, B) = range
+interior_range(::Type{<:Walls}, ::Center, range, N, B) = max(first(range), B + 1):min(last(range), N - B)
+interior_range(::Type{<:Walls}, ::Face, range, N, B) = max(first(range), B + 1):min(last(range), N - B + 1)
+interior_range(topology, ℓ, range, N, B) = 1:0
+
+launch_ranges(grid, ::Symbol) = map(N -> 1:N, size(grid))
+launch_ranges(grid, ::KernelParameters{sizes, offsets}) where {sizes, offsets} = map((N, o) -> o+1:o+N, sizes, offsets)
+
+# The ranges of the launch and those of its interior, or `nothing` without an interior or where the launch is not
+# over a box of indices: immersed, distributed and traced grids
+interior_ranges(grid, workspec, ℓ, advection) = nothing
+
+function interior_ranges(grid::AbstractUnderlyingGrid, workspec, ℓ, ::AbstractAdvectionScheme{B}) where B
+    architecture(grid) isa Union{CPU, GPU} || return nothing
+    ranges = launch_ranges(grid, workspec)
+    interior = map((T, ℓ, range, N) -> interior_range(T, ℓ, range, N, B), topology(grid), ℓ, ranges, size(grid))
+    return any(isempty, interior) || interior == ranges ? nothing : (ranges, interior)
+end
+
+# The indices of a box that are not in the box `interior`, as an index map to launch over: the levels below and
+# above, then the rows to the south and north, then the cells to the west and east. It holds no array.
+struct Shell <: AbstractVector{NTuple{3, Int}}
+    firsts :: NTuple{6, NTuple{3, Int32}}
+    sizes :: NTuple{6, NTuple{3, Int32}}
+    ends :: NTuple{6, Int32}
+end
+
+function Shell((x, y, z), (xᵢ, yᵢ, zᵢ))
+    boxes = ((x, y, first(z):first(zᵢ)-1), (x, y, last(zᵢ)+1:last(z)),
+             (x, first(y):first(yᵢ)-1, zᵢ), (x, last(yᵢ)+1:last(y), zᵢ),
+             (first(x):first(xᵢ)-1, yᵢ, zᵢ), (last(xᵢ)+1:last(x), yᵢ, zᵢ))
+    sizes = map(box -> map(Int32 ∘ length, box), boxes)
+    return Shell(map(box -> map(Int32 ∘ first, box), boxes), sizes, cumsum(map(prod, sizes)))
+end
+
+Base.size(shell::Shell) = (Int(last(shell.ends)),)
+
+@inline function Base.getindex(shell::Shell, n::Int)
+    n = n % Int32
+    ends = shell.ends
+    box = 1 + (n > ends[1]) + (n > ends[2]) + (n > ends[3]) + (n > ends[4]) + (n > ends[5])
+    @inbounds begin
+        m = n - 1 - ifelse(box == 1, zero(n), ends[max(box - 1, 1)])
+        (i, j, k), (Nx, Ny, _) = shell.firsts[box], shell.sizes[box]
+    end
+    row, column = m ÷ max(Nx, one(n)), m % max(Nx, one(n))
+    return (Int(i + column), Int(j + row % max(Ny, one(n))), Int(k + row ÷ max(Ny, one(n))))
+end
+
+function launch_advection_kernel!(arch, grid, workspec, ℓ, advection, kernel!, a, args...;
+                                  workgroup = advection_workgroup(grid))
+    split = interior_ranges(grid, workspec, ℓ, advection)
+    isnothing(split) && return launch!(arch, grid, workspec, kernel!, a, grid, args...; workgroup)
+    ranges, interior = split
+    launch!(arch, grid, KernelParameters(interior), kernel!, a, grid, Adapt.adapt(InteriorStencils(), args)...; workgroup)
+    launch!(arch, grid, Shell(ranges, interior), kernel!, a, grid, args...)
+    return nothing
+end
 
 #####
 ##### Architecture transfer for container structs

@@ -30,7 +30,7 @@ using Breeze.AtmosphereModels: AtmosphereModels,
     AtmosphereModelBuoyancy,
     radiation_flux_divergence
 using Breeze.Thermodynamics: StaticEnergyState, LiquidIcePotentialTemperatureState, with_temperature
-using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, advection_workgroup
+using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS, launch_advection_kernel!
 
 # The lowercase c is a singleton instance of Center
 const c = Center()
