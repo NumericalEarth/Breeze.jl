@@ -47,7 +47,7 @@ JLD2 = "0.5.13, 0.6"
 KernelAbstractions = "0.9"
 LazyArtifacts = "<0.0.1, 1"
 NumericalRadiation = "0.2"
-Oceananigans = "0.120.2"
+Oceananigans = "0.121"
 OffsetArrays = "1.4"
 Printf = "1"
 RRTMGP = "0.22, 0.23, 1"
@@ -60,7 +60,7 @@ julia = "1.11.9"
 
 [sources]
 # TEMPORARY, remove before merging: the cubed-sphere code needs the unreleased Oceananigans branch
-Oceananigans = {url = "https://github.com/CliMA/Oceananigans.jl", rev = "glw/cubed-sphere"}
+Oceananigans = {url = "https://github.com/CliMA/Oceananigans.jl", rev = "glw/cube-vertex-frame-star"}
 
 [workspace]
 projects = ["docs", "examples", "test"]
