@@ -572,13 +572,13 @@ end
 #   * before the first time step, when the stage interval is not known, the rates are the
 #     explicit ones.
 
-# The forcing -∂ₜqᵛ⁺ of the vapor excess over the surface with saturation specific humidity
-# `qᵛ⁺` and latent heat `ℒ` in hydrostatic adiabatic ascent at the vertical velocity `w`
-@inline function adiabatic_vapor_excess_forcing(qᵛ⁺, ℒ, T, ρ, w, 𝒰, constants)
+# The forcing -∂ₜqᵛ⁺ of the vapor excess over `surface`, with saturation specific humidity `qᵛ⁺`,
+# in hydrostatic adiabatic ascent at the vertical velocity `w`
+@inline function adiabatic_vapor_excess_forcing(qᵛ⁺, surface, T, ρ, w, 𝒰, constants)
     g = constants.gravitational_acceleration
     cᵖᵐ = mixture_heat_capacity(𝒰.moisture_mass_fractions, constants)
     p = air_pressure(𝒰, constants, T)
-    return external_vapor_excess_forcing(qᵛ⁺, ℒ, T, p, -g * w / cᵖᵐ, -ρ * g * w, constants)
+    return external_vapor_excess_forcing(qᵛ⁺, surface, T, p, -g * w / cᵖᵐ, -ρ * g * w, constants)
 end
 
 @inline liquid_vapor_exchange_rate(::TimescaleSinkBudget, ρ, qᵛ, qᵛ⁺, qᶜˡ, T, 𝒰, τᶜˡ, w, constants) =
@@ -590,7 +590,7 @@ end
     stage = budget.stage
     Δt = AM.stage_duration(stage)
     ξˡ = thermodynamic_adjustment_factor(qᵛ⁺, T, 𝒰, constants)
-    Aˡ = adiabatic_vapor_excess_forcing(qᵛ⁺, liquid_latent_heat(T, constants), T, ρ, w, 𝒰, constants)
+    Aˡ = adiabatic_vapor_excess_forcing(qᵛ⁺, PlanarLiquidSurface(), T, ρ, w, 𝒰, constants)
     Δqᵛ = stage_start_offset(budget, Val(:ρqᵛ), ρ)
     δqᵛ⁺ = qᵛ - qᵛ⁺ + ξˡ * Δqᵛ + stage_forcing_interval(budget) * Aˡ
     c̃ = stage_specific_remainder(budget, Val(:ρqᶜˡ), ρ)
@@ -610,8 +610,8 @@ end
     Δtᶠ = stage_forcing_interval(budget)
 
     ξ = two_phase_adjustment_factors(qᵛ⁺ˡ, qᵛ⁺ⁱ, T, 𝒰, constants)
-    Aˡ = adiabatic_vapor_excess_forcing(qᵛ⁺ˡ, liquid_latent_heat(T, constants), T, ρ, ℳ.w, 𝒰, constants)
-    Aⁱ = adiabatic_vapor_excess_forcing(qᵛ⁺ⁱ, ice_latent_heat(T, constants), T, ρ, ℳ.w, 𝒰, constants)
+    Aˡ = adiabatic_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T, ρ, ℳ.w, 𝒰, constants)
+    Aⁱ = adiabatic_vapor_excess_forcing(qᵛ⁺ⁱ, PlanarIceSurface(), T, ρ, ℳ.w, 𝒰, constants)
 
     # The excess that the stage starts from, and the forcing over the rest of it
     Δqᵛ = stage_start_offset(budget, Val(:ρqᵛ), ρ)
