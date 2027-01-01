@@ -77,7 +77,7 @@ end
     q = MoistureMassFractions(qᵛ, qˡ, qⁱ)
     𝒰₁ = with_moisture(𝒰, q)
     T = temperature(𝒰₁, constants)
-    ρᵗʰ = density(𝒰₁, constants)
+    ρᵗʰ = density(𝒰₁, constants, T)
     qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
     return qᵛ - qᵛ⁺ˡ
 end
@@ -158,6 +158,7 @@ struct P3Phase2Rates{FT}
     whole_particle_clipping :: Bool
     nucleation_mass :: FT
     nucleation_number :: FT
+    nucleation_fraction :: FT  # the nucleating fraction of the cell (0 or 1 without a subgrid distribution)
     cloud_freezing_mass :: FT
     cloud_freezing_number :: FT
     rain_freezing_mass :: FT
@@ -298,7 +299,9 @@ end
 # the rates it skips, so a skipped group returns exactly the zero its own gate would, while
 # warps in an ice-only anvil or in warm rain skip whole groups of lookups.
 @inline function p3_phase1_rates(p3, ρ, ℳ, constants, state::P3DerivedState,
-                                 temperature_tendency, pressure_tendency, Γ = nothing)
+                                 temperature_tendency, pressure_tendency, Γ = nothing,
+                                 distribution = nothing,
+                                 exchange = ice_surface_exchange(p3, state.ρᵗʰ, constants))
     FT = typeof(ρ)
 
     # Unpack derived state (field access on concrete struct — GPU-safe)
@@ -328,20 +331,21 @@ end
                                                       transport, q,
                                                       state.μᶜˡ, state.λᶜˡ, state.nᶜˡ,
                                                       temperature_tendency, pressure_tendency,
-                                                      state.lookups, Γ, rain)
+                                                      state.lookups, Γ, rain, distribution)
     condensation = vapor_rates.condensation
 
     # Cloud droplet activation
+    activating = p3_activation_vapor(p3, Γ, qᵛ, qᵛ⁺ˡ, distribution)
     activation = compute_cloud_droplet_activation(p3.aerosol, p3, ℳ.qᶜˡ, ℳ.nᶜˡ, ℳ.nᵃ,
-                                                  seed_vapor(p3.aerosol, Γ, qᵛ), qᵛ⁺ˡ, T, ρ, constants)
-    ccn_activation_mass = activation.mass
-    ccn_activation_number = activation.number
+                                                  activating.qᵛ, qᵛ⁺ˡ, T, ρ, constants)
+    ccn_activation_mass = activation.mass * activating.fraction
+    ccn_activation_number = activation.number * activating.fraction
 
     # =========================================================================
     # Rain processes
     # =========================================================================
-    autoconversion = rain_autoconversion_rate(p3, ℳ.qᶜˡ, Nᶜˡ, ρ, ℳ.qʳ)
-    accretion = rain_accretion_rate(p3, ℳ.qᶜˡ, ℳ.qʳ, ρ)
+    autoconversion = subgrid_autoconversion_rate(distribution, p3, ℳ.qᶜˡ, Nᶜˡ, ρ, ℳ.qʳ)
+    accretion = subgrid_accretion_rate(distribution, p3, ℳ.qᶜˡ, ℳ.qʳ, ρ)
     cloud_self_collection = cloud_self_collection_rate(p3, ℳ.qᶜˡ, Nᶜˡ, ρ)
     rain_evaporation = vapor_rates.rain_evaporation
     rain_condensation = vapor_rates.rain_condensation
@@ -367,7 +371,8 @@ end
     # Melting is zero at or below freezing, or without ice mass or number.
     melting_possible = (T > p3.process_rates.freezing_temperature) & (nⁱ > 0) & (ℳ.qⁱ > 0)
     partial_melting, complete_melting = if melting_possible
-        melt_rates = ice_melting_rates(p3, ℳ.qⁱ, nⁱ, T, qᵛ, ρ, state.ρᵗʰ, constants, transport, state.lookups)
+        melt_rates = ice_melting_rates(p3, ℳ.qⁱ, nⁱ, T, qᵛ, ρ, state.ρᵗʰ, constants, transport, state.lookups,
+                                       exchange)
         melt_rates.partial_melting, melt_rates.complete_melting
     else
         zero(FT), zero(FT)
@@ -388,7 +393,8 @@ end
 end
 
 @inline function p3_phase2_rates(p3, ρ, ℳ, constants, state::P3DerivedState,
-                                 phase1::P3Phase1Rates)
+                                 phase1::P3Phase1Rates, distribution = nothing,
+                                 exchange = ice_surface_exchange(p3, state.ρᵗʰ, constants))
     FT = typeof(ρ)
     parameters = p3.process_rates
     T₀ = parameters.freezing_temperature
@@ -470,7 +476,7 @@ end
     capacity_needed = (T < T₀) & (nⁱ > 0) & (has_hydrometeors | (qʷⁱ > 0))
     raw_wet_growth_capacity, raw_freezing_capacity = capacity_needed ?
                                                      freezing_capacities(p3, nⁱ, T, qᵛ, ρ, state.ρᵗʰ, constants,
-                                                                         transport, lookups) :
+                                                                         transport, lookups, exchange) :
                                                      (zero(FT), zero(FT))
     wet_growth_capacity = ifelse(has_hydrometeors, raw_wet_growth_capacity, zero(FT))
 
@@ -556,8 +562,8 @@ end
     # Ice nucleation
     # =========================================================================
     nucleation_existing_number = ifelse(whole_particle_clipping, zero(FT), nⁱ)
-    nucleation_mass, nucleation_number = deposition_nucleation_rate(
-        p3, T, qᵛ, qᵛ⁺ⁱ, nucleation_existing_number, ρ)
+    nucleation_mass, nucleation_number, nucleation_fraction = deposition_nucleation_rate(
+        p3, T, qᵛ, qᵛ⁺ⁱ, nucleation_existing_number, ρ, distribution, state.qᵛ⁺ˡ)
     immersion_freezing_possible = T <= parameters.maximum_immersion_freezing_temperature
     cloud_freezing_mass, cloud_freezing_number = immersion_freezing_possible & (max(0, qᶜˡ) >= qᵐⁱⁿ) ?
                                                  immersion_freezing_cloud_rate(p3, qᶜˡ, Nᶜˡ, T, ρ) :
@@ -591,7 +597,7 @@ end
         wet_growth_cloud, wet_growth_rain, wet_growth_shedding, wet_growth_shedding_number,
         wet_growth_densification_mass, wet_growth_densification_volume,
         shedding, shedding_number, refreezing, complete_melting, melting_number, whole_particle_clipping,
-        nucleation_mass, nucleation_number, cloud_freezing_mass, cloud_freezing_number, rain_freezing_mass,
+        nucleation_mass, nucleation_number, nucleation_fraction, cloud_freezing_mass, cloud_freezing_number, rain_freezing_mass,
         rain_freezing_number,
         cloud_warm_collection, cloud_warm_collection_number, rain_warm_collection, rain_warm_collection_number
     )
@@ -655,7 +661,7 @@ end
 
 @inline function p3_saturation_state(p3, 𝒰, constants)
     T = temperature(𝒰, constants)
-    ρᵗʰ = density(𝒰, constants)
+    ρᵗʰ = density(𝒰, constants, T)
     qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
     T₀ = p3.process_rates.freezing_temperature
     qᵛ⁺ⁱ = p3_ice_saturation_specific_humidity(T, ρᵗʰ, constants, T₀, qᵛ⁺ˡ)
@@ -770,13 +776,14 @@ end
                                       qᶠ, bᶠ, qʷⁱ, qᵛ - qᵛ⁺ˡ, ℳ.nᵃ, ℳ.w)
 
     # One Table-1 bracket for the bounded population, shared by every ice-side read below.
-    lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ, ρ)
+    lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ, ρ, T < T₀)
 
     # Build derived state struct (explicit type parameters keep the constructor
     # concrete for GPU compilation). The rate functions that need a heat capacity all use
     # the dry-air `cᵖᵈ` psychrometric convention (`liquid_psychrometric_correction` /
     # `ice_psychrometric_correction`), which is a scheme constant rather than a per-cell
-    # quantity, so no cᵖᵐ is carried here.
+    # quantity, so no cᵖᵐ is carried here. (The subgrid distribution forms its own psychrometric corrections with the
+    # mixture heat capacity of `q`, see `p3_liquid_psychrometric_correction`.)
     # The rain slope's log and inverse and the Schmidt factor are shared by several rates.
     cell = P3CellDerivedState{FT}(P3RainSlope(λʳ),
                                   schmidt_viscosity_factor(transport.ν, transport.Dᵛ,
@@ -791,11 +798,22 @@ end
     # === PHASE 1 & 2 RATES ===
     # Subgrid supersaturation correlation of cloud condensation; `nothing` for `GridMeanCondensation`
     Γ = cloud_condensation_correlation(p3.condensation, subgrid_statistics, qᵛ, qᵛ⁺ˡ,
-                                       ℳ_adjusted.qᶜˡ, T, P, ρ, constants)
+                                       ℳ_adjusted.qᶜˡ, q, T, P, ρ, constants)
 
+    # The placement of cloud liquid that every process reads, at the cloud's phase relaxation rate;
+    # `nothing` unless `processes = AllProcesses()`. It sets the condensation correlation Γ too.
+    # Ice relaxes the vapor from the smallest mass that `p3_vapor_relaxation_coefficients` counts.
+    relaxing_ice = total_ice_mass(qⁱ, qʷⁱ) >= p3.minimum_mass_fraction
+    distribution = subgrid_process_distribution(p3.condensation, subgrid_statistics, qᵛ, qᵛ⁺ˡ,
+                                                ℳ_adjusted.qᶜˡ, q, T, constants, p3, ρ, transport, cloud, qᵛ⁺ⁱ, qⁱ,
+                                                relaxing_ice)
+    Γ = placed_condensation_correlation(distribution, Γ)
+
+    # Melting and freezing read the same exchange at the surface of the ice
+    exchange = ice_surface_exchange(p3, ρᵗʰ, constants)
     phase1 = p3_phase1_rates(p3, ρ, ℳ_adjusted, constants, state,
-                             temperature_tendency, pressure_tendency, Γ)
-    phase2 = p3_phase2_rates(p3, ρ, ℳ_adjusted, constants, state, phase1)
+                             temperature_tendency, pressure_tendency, Γ, distribution, exchange)
+    phase2 = p3_phase2_rates(p3, ρ, ℳ_adjusted, constants, state, phase1, distribution, exchange)
 
     # === EXTRACT RATES INTO LOCAL VARIABLES FOR SINK LIMITING ===
     # Phase 1
@@ -843,13 +861,14 @@ end
     shedding_number = shedding_number + inactive_coating_cleanup * parameters.inverse_shed_drop_mass
     refreezing = phase2.refreezing
     # Deposition nucleation relaxes nⁱ toward the ice-nucleating particle number nⁱⁿᵖ at the
-    # rate (nⁱⁿᵖ - nⁱ) / τⁿᵘᶜ. Advanced by backward Euler over a stage of length Δt it closes
-    # the gap by (nⁱⁿᵖ - nⁱ) Δt / (τⁿᵘᶜ + Δt) and never passes nⁱⁿᵖ, which weights the explicit rate by
-    # τⁿᵘᶜ / (τⁿᵘᶜ + Δt). Without a stage (gridless rates, before the first time step) Δt = 0
+    # rate f (nⁱⁿᵖ - nⁱ) / τⁿᵘᶜ, f the nucleating fraction of the cell. Advanced by backward Euler
+    # over a stage of length Δt it closes the gap by (nⁱⁿᵖ - nⁱ) f Δt / (τⁿᵘᶜ + f Δt) and never passes
+    # nⁱⁿᵖ, which weights the explicit rate by τⁿᵘᶜ / (τⁿᵘᶜ + f Δt) (f = 1 or 0 without a subgrid
+    # distribution). Without a stage (gridless rates, before the first time step) Δt = 0
     # and the explicit rate is kept.
     τⁿᵘᶜ = convert(FT, parameters.ice_nucleation_timescale)
     nucleation_interval = liquid_interval(liquid_stage, zero(FT))
-    nucleation_weight = τⁿᵘᶜ / (τⁿᵘᶜ + nucleation_interval)
+    nucleation_weight = τⁿᵘᶜ / (τⁿᵘᶜ + phase2.nucleation_fraction * nucleation_interval)
     nucleation_mass = nucleation_weight * phase2.nucleation_mass
     nucleation_number = nucleation_weight * phase2.nucleation_number
     cloud_freezing_mass = phase2.cloud_freezing_mass
@@ -922,7 +941,8 @@ end
     liquid_rates = implicit_liquid_vapor_rates(relaxation_stage, liquid_rates, p3, ρ, ℳ_adjusted, state, constants,
                                                vapor_excess_adjustment.cloud_water_adjustment,
                                                phase1.cloud_relaxation, phase1.rain_relaxation, Γ,
-                                               temperature_tendency, pressure_tendency)
+                                               temperature_tendency, pressure_tendency,
+                                               distribution)
     # The ice-phase caps follow whichever liquid rates were chosen, so they are evaluated once.
     vapor_rates = limit_ice_vapor_rates(liquid_rates, deposition, nucleation_mass, nucleation_number, qᵛ, T, P, qᵗ,
                                         constants,
@@ -934,7 +954,7 @@ end
                                         stage_ice_relaxation(relaxation_stage,
                                                              ifelse(whole_particle_clipping, zero(FT),
                                                                     phase1.ice_relaxation)),
-                                        p3.process_rates)
+                                        p3.process_rates, distribution)
     condensation = vapor_rates.cond
     ccn_activation_mass = vapor_rates.ccn_activation_mass
     ccn_activation_number = vapor_rates.ccn_activation_number
@@ -1413,7 +1433,7 @@ end
                     cloud_homogeneous_freezing_mass + rain_homogeneous_freezing_mass + refreezing -
                     complete_melting - partial_melting
     external_forcing = external_vapor_excess_forcing(state.qᵛ⁺ˡ,
-                                                     vaporization_latent_heat(constants, state.T),
+                                                     PlanarLiquidSurface(),
                                                      state.T, state.P,
                                                      temperature_tendency, pressure_tendency,
                                                      constants)

@@ -797,6 +797,10 @@ end
 @inline AM.prognostic_moisture_phase_fractions(i, j, k, grid, bμp::MP1M, μ, q) =
     @inbounds equilibrium_moisture_phase_fractions(μ.qᶜˡ[i, j, k], μ.qᶜⁱ[i, j, k])
 
+@inline AM.distributed_condensate(::WP1M, μ) = AM.DiagnosedCloud(μ.qᶜˡ, nothing)
+@inline AM.distributed_condensate(::MP1M, μ) = AM.DiagnosedCloud(μ.qᶜˡ, μ.qᶜⁱ)
+@inline AM.distributed_condensate(::NonEquilibrium1M, μ) = AM.PrognosticCloudLiquid(μ.ρqᶜˡ)
+
 # Warm-phase non-equilibrium: prognostic stores true vapor; construct fractions directly.
 @inline function AM.grid_moisture_fractions(i, j, k, grid, bμp::WPNE1M, ρ, qᵛ, μ)
     qᶜˡ = @inbounds μ.ρqᶜˡ[i, j, k] / ρ
@@ -865,11 +869,11 @@ end
 # temperature and hence increases the saturation specific humidity, creating a
 # negative feedback that slows the approach to equilibrium.
 #
-# The saturation derivative follows the Clausius-Clapeyron equation at fixed composition.
-# With qᵛ⁺ = pᵛ⁺ / (ρ Rᵛ T),
+# The saturation derivative is that of the model's saturation vapor pressure (`∂T_log_saturation_vapor_pressure`)
+# at fixed composition. With qᵛ⁺ = pᵛ⁺ / (ρ Rᵛ T),
 #
-#   fixed pressure (anelastic, parcel): ∂qᵛ⁺/∂T = qᵛ⁺ ⋅ ℒˡ / (Rᵛ T²),  ∂qᵛ⁺/∂qᶜˡ = -qᵛ⁺ Rᵛ / Rᵐ
-#   fixed density (compressible):       ∂qᵛ⁺/∂T = qᵛ⁺ ⋅ (ℒˡ / (Rᵛ T²) - 1/T),  ∂qᵛ⁺/∂qᶜˡ = 0
+#   fixed pressure (anelastic, parcel): ∂qᵛ⁺/∂T = qᵛ⁺ ⋅ ∂ ln pᵛ⁺/∂T,  ∂qᵛ⁺/∂qᶜˡ = -qᵛ⁺ Rᵛ / Rᵐ
+#   fixed density (compressible):       ∂qᵛ⁺/∂T = qᵛ⁺ ⋅ (∂ ln pᵛ⁺/∂T - 1/T),  ∂qᵛ⁺/∂qᶜˡ = 0
 #
 # The heating response dT/dqᶜˡ follows the state's conserved enthalpy at fixed pressure,
 # or its θ–density relation and temperature solver at fixed density; see

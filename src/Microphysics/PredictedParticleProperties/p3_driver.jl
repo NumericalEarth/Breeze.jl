@@ -207,9 +207,9 @@ end
 
     𝒰ᵃ = with_moisture(𝒰, MoistureMassFractions(qᵛ, qˡ, q.ice))
     T = temperature(𝒰ᵃ, constants)
-    qᵛ⁺ˡ = saturation_specific_humidity(T, density(𝒰ᵃ, constants), constants, PlanarLiquidSurface())
+    qᵛ⁺ˡ = saturation_specific_humidity(T, density(𝒰ᵃ, constants, T), constants, PlanarLiquidSurface())
     initial = qᵛ - qᵛ⁺ˡ
-    forcing = external_vapor_excess_forcing(qᵛ⁺ˡ, vaporization_latent_heat(constants, T), T,
+    forcing = external_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T,
                                             air_pressure(𝒰ᵃ, constants), inputs.temperature_tendency,
                                             inputs.pressure_tendency, constants)
     return ρ * ifelse(known, (final - initial) / Δt + forcing, rates.prognostic_vapor_excess_tendency)
@@ -240,13 +240,14 @@ end
     stage = grid_stage.stage
     active = AM.stage_interval_is_known(stage)
     Δt = ifelse(active, stage.Δt, zero(stage.Δt))
-    qᶜˡ = AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ)) / ρ
-    nᶜˡ = p3_cloud_number_remainder(i, j, k, G, stage, aerosol) / ρ
-    qʳ = AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ)) / ρ
-    qʷⁱ = AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)) / ρ
+    ρ⁻¹ = 1 / ρ
+    qᶜˡ = AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ)) * ρ⁻¹
+    nᶜˡ = p3_cloud_number_remainder(i, j, k, G, stage, aerosol) * ρ⁻¹
+    qʳ = AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ)) * ρ⁻¹
+    qʷⁱ = AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)) * ρ⁻¹
     @inbounds ρqᵛ = stage.current.ρqᵛ[i, j, k]
-    Δqᵛ = (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
-    Gᵛ = AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)) / ρ
+    Δqᵛ = (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) * ρ⁻¹
+    Gᵛ = AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)) * ρ⁻¹
     unbounded = convert(typeof(Δt), Inf)
     return LiquidRelaxationStage(Δt, ifelse(active, qᶜˡ, zero(qᶜˡ)), ifelse(active, nᶜˡ, zero(nᶜˡ)), active,
                                  ifelse(active, Δqᵛ, zero(Δqᵛ)),
@@ -853,11 +854,10 @@ end
     liquid_stage = liquid_relaxation_stage(GridLiquidRelaxationStage(i, j, k, G, stage), p3.aerosol, ρ)
     T = saturation.T
     qᵛ⁺ˡ = saturation.qᵛ⁺ˡ
-    Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
-    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
+    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
     P = air_pressure(𝒰, constants, T)
-    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, states.temperature_tendency,
+    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T, P, states.temperature_tendency,
                                        states.pressure_tendency, constants)
     return ξˡ * stage_vapor_offset(liquid_stage, FT) + liquid_stage.Δtᶠ * Aˡ
 end
@@ -963,7 +963,7 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
             μ, model.formulation, model.dynamics, grid,
             model.thermodynamic_constants, p3, ρ_field,
             model.velocities,
-            subgrid_supersaturation_fields(p3.condensation, model))
+            subgrid_supersaturation_fields(p3.condensation, model; specific_tracers=true))
 
     return nothing
 end
@@ -972,10 +972,21 @@ end
 ##### Phase relaxation rate (see `AtmosphereModels.phase_relaxation_rate`)
 #####
 
+AM.reads_supersaturation_statistics(p3::P3) = p3.condensation isa SubgridCondensation
+
 @inline function AM.phase_relaxation_rate(i, j, k, grid, p3::P3, μ, 𝒰, constants)
     ρ = density(𝒰, constants)
     ℳ = p3_relaxation_microphysical_state(i, j, k, p3, μ, ρ)
     return p3_phase_relaxation_rates(p3, ρ, ℳ, 𝒰, constants).ωᶜ
+end
+
+# The distributed condensate of P3 is its cloud liquid, ωˡ; outside it, filling the cell, vapor deposits on its dry ice,
+# ωᵈⁱ, and condenses on the liquid coating of its ice, ωʷⁱ.
+@inline function AM.phase_relaxation_rates(i, j, k, grid, p3::P3, μ, 𝒰, constants)
+    ρ = density(𝒰, constants)
+    ℳ = p3_relaxation_microphysical_state(i, j, k, p3, μ, ρ)
+    ω = p3_phase_relaxation_rates(p3, ρ, ℳ, 𝒰, constants)
+    return (; ωˡ = ω.ωˡ, ωᵈⁱ = ω.ωᵈⁱ, ωʷⁱ = ω.ωʷⁱ)
 end
 
 # The microphysical state that the phase relaxation rate reads, at density ρ (no velocities).

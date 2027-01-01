@@ -14,7 +14,7 @@ using LazyArtifacts: LazyArtifacts
 The Predicted Particle Properties (P3) microphysics scheme. See the constructor
 [`PredictedParticlePropertiesMicrophysics()`](@ref) for usage and documentation.
 """
-struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NMC, AERO, WRS, SG, ARI}
+struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NMC, AERO, WRS, SG, CR, ARI}
     # Top-level thresholds
     minimum_mass_fraction :: FT
     minimum_number_per_unit_mass :: FT
@@ -34,6 +34,8 @@ struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NM
     warm_rain_scheme :: WRS
     # Condensation of cloud liquid: `GridMeanCondensation()` or `SubgridCondensation(statistics)`
     condensation :: SG
+    # Phase relaxation rate of cloud liquid: `DiffusionalGrowthRelaxation()` or `CondensationTimescaleRelaxation()`
+    cloud_relaxation :: CR
     # Floating-point mode of the P3 tendency kernel: `IEEEArithmetic()` or `FastArithmetic()`
     arithmetic :: ARI
 end
@@ -64,16 +66,16 @@ Other architectures are unaffected. Selected with `fastmath = true` in
 """
 struct FastArithmetic end
 
-# With IEEE arithmetic
+# With the droplets' diffusional-growth relaxation and IEEE arithmetic
 PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                         process_rates, precipitation_boundary_condition,
                                         negative_moisture_correction, aerosol, warm_rain_scheme, condensation) =
     PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                             process_rates, precipitation_boundary_condition,
                                             negative_moisture_correction, aerosol, warm_rain_scheme,
-                                            condensation, IEEEArithmetic())
+                                            condensation, DiffusionalGrowthRelaxation(), IEEEArithmetic())
 
-# With grid-mean condensation and IEEE arithmetic
+# And with grid-mean condensation
 PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                         process_rates, precipitation_boundary_condition,
                                         negative_moisture_correction, aerosol, warm_rain_scheme) =
@@ -190,8 +192,19 @@ condenses its own cloud liquid; a turbulence closure supplies at most statistics
   see [`SubgridCondensation`](@ref Breeze.Microphysics.PredictedParticleProperties.SubgridCondensation).
 
 Here ``ωˡ = 4π Dᵛ Nᶜˡ r̄ / ξˡ`` is the phase relaxation rate of the cloud droplets
-(`AtmosphereModels.phase_relaxation_rate`). Rain, ice, activation and collection keep their
-grid-mean form.
+(`AtmosphereModels.phase_relaxation_rate`). With the default
+`processes = CloudCondensationOnly()` of `SubgridCondensation`, rain, ice, activation and
+collection keep their grid-mean form; with `processes = AllProcesses()` the distribution also
+enters activation, the deposition nucleation of ice, autoconversion, accretion and the vapor exchange
+of the dry ice (see
+[`AllProcesses`](@ref Breeze.Microphysics.PredictedParticleProperties.AllProcesses)).
+
+The `cloud_relaxation` keyword selects ``ωˡ``:
+
+- `DiffusionalGrowthRelaxation()` (default): the size-dependent rate above.
+- `CondensationTimescaleRelaxation()`: the fixed rate ``ωˡ = 1 / τ``, with
+  ``τ`` = `cloud.condensation_timescale`; see
+  [`CondensationTimescaleRelaxation`](@ref Breeze.Microphysics.PredictedParticleProperties.CondensationTimescaleRelaxation).
 
 # Fast-math tendency kernel
 
@@ -276,8 +289,10 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                                                  liquid_fraction = PrognosticLiquidFraction(),
                                                  warm_rain_scheme = KhairoutdinovKogan2000(),
                                                  condensation = GridMeanCondensation(),
+                                                 cloud_relaxation = DiffusionalGrowthRelaxation(),
                                                  fastmath = false)
     condensation = validate_p3_condensation(condensation)
+    cloud_relaxation = validate_p3_cloud_relaxation(cloud_relaxation)
     if isnothing(process_rates)
         process_rates = ProcessRate(FT; thermodynamic_constants,
                                     vapor_excess, liquid_fraction)
@@ -288,6 +303,7 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                               precipitation_boundary_condition,
                               negative_moisture_correction,
                               aerosol, cloud, rain, process_rates, warm_rain_scheme, condensation,
+                              cloud_relaxation,
                               arithmetic = fastmath ? FastArithmetic() : IEEEArithmetic())
 end
 
@@ -314,3 +330,7 @@ end
 
 # Note: prognostic_field_names is implemented in p3_microphysical_state.jl to extend
 # AtmosphereModels.prognostic_field_names
+
+# The condensate of the water a subgrid distribution distributes with P3 (vapor and cloud liquid) is its cloud liquid,
+# which P3 relaxes toward saturation over liquid; P3's ice and rain are not distributed
+@inline Diagnostics.condensate_phase_equilibrium(::PredictedParticlePropertiesMicrophysics) = WarmPhaseEquilibrium()

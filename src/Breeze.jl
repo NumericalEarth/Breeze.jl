@@ -142,6 +142,7 @@ export
     ConstantRateCondensateFormation,
     P3Microphysics,
     PredictedParticlePropertiesMicrophysics,
+    TurbulenceClosureStatistics,
     DiagnosticVaporExcess,
     PrognosticVaporExcess,
     PrognosticLiquidFraction,
@@ -246,9 +247,19 @@ export
     SphericalCoriolis, HydrostaticSphericalCoriolis,
     SmagorinskyLilly, AnisotropicMinimumDissipation, DynamicSmagorinsky,
     TKEBasedTurbulenceClosure, AbstractMixingLength, LocalMinimumMixingLength, IntegralMixingLength,
-    GradientLimitedMixingLength, ConstantStabilityFunctions,
+    GradientLimitedMixingLength,
+    ConstantStabilityFunctions,
     RationalStabilityFunction,
-    DryStaticStability, MoistStaticStability,
+    DryStaticStability, MoistStaticStability, SaturationWeightedStaticStability,
+    GridMeanShear,
+    SimplifiedHigherOrderClosure, SHOC,
+    BlendedMixingLength, ColumnStabilityDamping, DowngradientSecondMoments,
+    AlgebraicThirdMoment,
+    RationalSaturatedStratificationNumber,
+    PolynomialSaturatedSkewness, DoubleGaussianPDF, SmoothClipping,
+    closure_parameters, with_parameters,
+    per_column_closure, set_per_column_coefficients!, PerColumnCoefficient,
+    DoubleGaussian, CondensateFluxFraction,
     LagrangianParticles, ParticleBoundaryConditions, ReflectingBoundary, AbsorbingBoundary,
     conjure_time_step_wizard!,
     time_step!, Simulation, run!, Callback, add_callback!, iteration,
@@ -309,6 +320,9 @@ using .CompressibleEquations: CompressibleDynamics, CompressibleModel, AcousticS
 include("KinematicDriver/KinematicDriver.jl")
 using .KinematicDriver: PrescribedDensity, PrescribedDynamics, KinematicModel
 
+include("single_column_mode.jl")
+using .SingleColumnMode: SingleColumnMode, SingleColumnGrid
+
 include("TimeSteppers/TimeSteppers.jl")
 using .TimeSteppers
 
@@ -329,9 +343,5 @@ using .Forcings
 
 include("VerticalGrids.jl")
 using .VerticalGrids
-
-# Loaded last: single-column / column-ensemble mode extends the dynamics, closure, and model modules.
-include("single_column_mode.jl")
-using .SingleColumnMode: SingleColumnMode, SingleColumnGrid
 
 end # module Breeze

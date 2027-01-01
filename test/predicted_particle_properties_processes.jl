@@ -90,6 +90,7 @@ function p3_with_process_rates(p3, process_rates)
         p3.aerosol,
         p3.warm_rain_scheme,
         p3.condensation,
+        p3.cloud_relaxation,
         p3.arithmetic)
 end
 
@@ -1207,7 +1208,7 @@ end
             ℳ = P3MicrophysicalState(z, z, z, z, qⁱ, FT(2e4), z, z, z, z, z, z)
             qᵛ⁺ˡ = Thermo.saturation_specific_humidity(T, ρ, constants, Thermo.PlanarLiquidSurface())
             rates = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants)
-            implicit = PPP.implicit_ice_deposition(p3.process_rates, z, one(FT), qᵛ, z, T, P, qᵛ + qⁱ,
+            implicit = PPP.implicit_ice_deposition(p3.process_rates, nothing, z, one(FT), qᵛ, z, T, P, qᵛ + qⁱ,
                                                    constants, T₀, one(FT))
             return rates, implicit, qᵛ⁺ˡ
         end
@@ -1324,7 +1325,7 @@ end
 
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
         ℒˡ = Breeze.Thermodynamics.liquid_latent_heat(T, constants)
-        ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
+        ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
 
         # Liquid satadj cap: cond + ccn_activation_mass + rain_cond + coat_cond ≤ qcon_cap/dt_safety
         qcon_cap = max(zero(FT), qᵛ - qᵛ⁺ˡ) / ξˡ
@@ -1371,7 +1372,7 @@ end
 
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
         ℒˡ = Breeze.Thermodynamics.liquid_latent_heat(T, constants)
-        ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
+        ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
         cons7 = FT(4 * FT(π) / 3 * 1000 * (1e-6)^3)
         deficit = Nᶜˡ / ρ * cons7
         @test (qᵛ - qᵛ⁺ˡ) / ξˡ < deficit
@@ -1429,7 +1430,7 @@ end
         # Verify the liquid evaporation cap: |cond_neg| + rain_evap + coat_evap ≤ qevp_cap/dt_safety
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
         ℒˡ = Breeze.Thermodynamics.liquid_latent_heat(T, constants)
-        ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
+        ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
         qevp_cap = max(zero(FT), -(qᵛ - qᵛ⁺ˡ) / ξˡ)
         evp_total = max(zero(FT), -limited.cond) + limited.rain_evap + limited.coat_evap
         @test evp_total * dt_safety <= qevp_cap + FT(10) * eps(FT)
@@ -2720,9 +2721,9 @@ end
         ∂ₜT = -constants.gravitational_acceleration * 2 / constants.dry_air.heat_capacity
         ∂ₜp = -ρ * constants.gravitational_acceleration * 2
         ℒˡ = PPP.vaporization_latent_heat(constants, T)
-        Aˡ = PPP.external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, ∂ₜT, ∂ₜp, constants)
+        Aˡ = PPP.external_vapor_excess_forcing(qᵛ⁺ˡ, Breeze.Thermodynamics.PlanarLiquidSurface(), T, P, ∂ₜT, ∂ₜp, constants)
         Rᵛ = Breeze.Thermodynamics.vapor_gas_constant(constants)
-        ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
+        ξˡ = PPP.liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
 
         @test Aˡ > 0
         @test Aˡ / ξˡ < cond

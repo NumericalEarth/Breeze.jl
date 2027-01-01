@@ -487,6 +487,8 @@ end
 ##### Moisture fraction computation
 #####
 
+@inline AtmosphereModels.distributed_condensate(::WPNE2M, μ) = AtmosphereModels.PrognosticCloudLiquid(μ.ρqᶜˡ)
+
 @inline function AtmosphereModels.grid_moisture_fractions(i, j, k, grid, bμp::WPNE2M, ρ, qᵛ, μ)
     qᶜˡ = @inbounds μ.ρqᶜˡ[i, j, k] / ρ
     qʳ = @inbounds μ.ρqʳ[i, j, k] / ρ

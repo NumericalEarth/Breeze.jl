@@ -24,36 +24,16 @@ const Γ = SF.gamma
 ##### Diffusional growth factor (TRANSLATION: uses Thermodynamics.jl in CloudMicrophysics)
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Compute the thermodynamic factor ``G`` that controls the rate of diffusional
-growth of cloud droplets and rain drops.
-
-The ``G`` factor combines the effects of thermal conductivity and vapor diffusivity
-on phase change. It appears in the Mason equation for droplet growth:
-
-```math
-\\frac{\\mathrm{d}m}{\\mathrm{d}t} = 4π r G 𝒮
-```
-
-where ``𝒮`` is supersaturation and ``r`` is droplet radius.
-
-This is a translation of `CloudMicrophysics.Common.G_func_liquid`
-using Breeze's thermodynamics instead of Thermodynamics.jl.
-
-See Eq. (13.28) by [Pruppacher & Klett (2010)](@cite pruppacher2010microphysics).
-
-# References
-* Pruppacher, H. R., Klett, J. D. (2010). Microphysics of clouds and precipitation. Springer Netherlands. 2nd Edition
-"""
 @inline function diffusional_growth_factor(aps::AirProperties{FT}, T, constants) where {FT}
     (; K_therm, D_vapor) = aps
     Rᵛ = vapor_gas_constant(constants)
     ℒˡ = liquid_latent_heat(T, constants)
     pᵛ⁺ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
 
-    return 1 / (ℒˡ / K_therm / T * (ℒˡ / Rᵛ / T - 1) + Rᵛ * T / D_vapor / pᵛ⁺)
+    # T ∂ ln pᵛ⁺ / ∂T of the model's saturation vapor pressure (ℒˡ / (Rᵛ T) for the Clausius-Clapeyron formula)
+    T∂ln_pᵛ⁺∂T = T * ∂T_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+
+    return 1 / (ℒˡ / K_therm / T * (T∂ln_pᵛ⁺∂T - 1) + Rᵛ * T / D_vapor / pᵛ⁺)
 end
 
 @inline function diffusional_growth_factor_ice(aps::AirProperties{FT}, T, constants) where {FT}
@@ -63,7 +43,9 @@ end
     pᵛ⁺ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
 
     # TODO: notation for the thermal diffusivity K_therm?
-    return 1 / (ℒⁱ / (K_therm * T) * (ℒⁱ / (Rᵛ * T) - 1) + Rᵛ * T / (D_vapor * pᵛ⁺))
+    T∂ln_pᵛ⁺∂T = T * ∂T_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
+
+    return 1 / (ℒⁱ / (K_therm * T) * (T∂ln_pᵛ⁺∂T - 1) + Rᵛ * T / (D_vapor * pᵛ⁺))
 end
 
 """
@@ -577,30 +559,6 @@ Base.summary(::AerosolActivation) = "AerosolActivation"
 #            activation: 2. Multiple aerosol types. J. Geophys. Res., 105(D5), 6837-6844.
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Compute the maximum supersaturation using the [Abdul-Razzak and Ghan (2000)](@cite AbdulRazzakGhan2000)
-parameterization.
-
-This is a translation of `CloudMicrophysics.AerosolActivation.max_supersaturation` that uses
-Breeze's thermodynamics instead of Thermodynamics.jl.
-
-# Arguments
-- `aerosol_activation`: AerosolActivation containing activation parameters and aerosol distribution
-- `aps`: AirProperties (thermal conductivity, vapor diffusivity)
-- `ρ`: Air density [kg/m³]
-- `ℳ`: Microphysical state containing updraft velocity and number concentrations
-- `𝒰`: Thermodynamic state
-- `constants`: Breeze ThermodynamicConstants
-
-# Returns
-Maximum supersaturation (dimensionless, e.g., 0.01 = 1% supersaturation)
-
-# References
-* Abdul-Razzak, H. and Ghan, S.J. (2000). A parameterization of aerosol activation: 2. Multiple
-    aerosol types. J. Geophys. Res., 105(D5), 6837-6844.
-"""
 @inline function max_supersaturation_breeze(
     aerosol_activation::AerosolActivation,
     aps::AirProperties{FT},
@@ -650,9 +608,12 @@ Maximum supersaturation (dimensionless, e.g., 0.01 = 1% supersaturation)
 
     # ARG parameters (Eq. 11, 12 in Abdul-Razzak et al. 1998)
     # α = rate of change of saturation ratio due to adiabatic cooling
-    α = pᵛ / pᵛ⁺ * (ℒˡ * g / (Rᵛ * cᵖᵐ * T^2) - g / (Rᵐ * T))
+    # with ∂ ln pᵛ⁺ / ∂T of the model's saturation vapor pressure over liquid and over ice
+    ∂ln_pᵛ⁺ˡ∂T = ∂T_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    ∂ln_pᵛ⁺ⁱ∂T = ∂T_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
+    α = pᵛ / pᵛ⁺ * (∂ln_pᵛ⁺ˡ∂T * g / cᵖᵐ - g / (Rᵐ * T))
     # γ = thermodynamic factor for condensation
-    γ = Rᵛ * T / pᵛ⁺ + pᵛ / pᵛ⁺ * Rᵐ * ℒˡ^2 / (Rᵛ * cᵖᵐ * T * p)
+    γ = Rᵛ * T / pᵛ⁺ + pᵛ / pᵛ⁺ * Rᵐ * ℒˡ * ∂ln_pᵛ⁺ˡ∂T * T / (cᵖᵐ * p)
 
     # Curvature coefficient (Kelvin effect)
     # Formula: A = 2σ / (ρᴸ * R_v * T)
@@ -669,7 +630,7 @@ Maximum supersaturation (dimensionless, e.g., 0.01 = 1% supersaturation)
     Kˡ = 4 * FT(π) * ρᴸ * Nˡ * rˡ * G * γ
 
     # Ice relaxation
-    γⁱ = Rᵛ * T / pᵛ⁺ + pᵛ / pᵛ⁺ * Rᵐ * ℒˡ * ℒⁱ / (Rᵛ * cᵖᵐ * T * p)
+    γⁱ = Rᵛ * T / pᵛ⁺ + pᵛ / pᵛ⁺ * Rᵐ * ℒˡ * ∂ln_pᵛ⁺ⁱ∂T * T / (cᵖᵐ * p)
     rⁱ = ifelse(Nⁱ > eps(FT), cbrt(ρ * qⁱ / (Nⁱ * ρᴵ * FT(π) * 4 / 3)), zero(FT))
     Gⁱ = diffusional_growth_factor_ice(aps, T, constants)
     Kⁱ = 4 * FT(π) * Nⁱ * rⁱ * Gⁱ * γⁱ

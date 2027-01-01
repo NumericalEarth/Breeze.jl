@@ -258,7 +258,7 @@ on the ice size distribution alone:
 **Aggregation** (ice + ice → larger ice):
 Ice particles collide and stick together to form larger aggregates. This is the
 dominant growth mechanism for snow, and depends on the differential fall speeds of
-particles of different sizes. Consumed by [`ice_aggregation_rate`](@ref).
+particles of different sizes. Consumed by `ice_aggregation_rate`.
 
 **Cloud collection** (ice + cloud droplets → rime on ice):
 The PSD-integrated sweep-out kernel ``\\int \\mathbb{W}(D) A(D) N'(D) \\, dD`` [m³/s] per

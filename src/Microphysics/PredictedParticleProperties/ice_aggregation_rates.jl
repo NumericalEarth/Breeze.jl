@@ -17,42 +17,7 @@ end
 ##### Phase 2: Ice aggregation
 #####
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Compute ice self-collection (aggregation) rate using proper collision kernel.
-
-Ice particles collide and stick together, reducing number concentration
-without changing total mass. The collision kernel is:
-
-```math
-K(D_1, D_2) = E^{ii} × \\frac{π}{4}(D_1 + D_2)^2 × |\\mathbb{W}_1 - \\mathbb{W}_2|
-```
-
-The number tendency is:
-
-```math
-\\frac{dn^i}{dt} = -\\frac{ρ}{2} ∫∫ K(D_1, D_2) N'(D_1) N'(D_2) dD_1 dD_2
-```
-
-The ρ factor converts the volumetric collision kernel [m³/s] to the
-mass-specific number tendency [1/kg/s] when nⁱ is in [1/kg].
-
-The sticking efficiency ``E^{ii}`` increases with temperature (more sticky near 0°C).
-See [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
-
-# Arguments
-- `p3`: P3 microphysics scheme (provides parameters)
-- `qⁱ`: Ice mass fraction [kg/kg]
-- `nⁱ`: Ice number concentration [1/kg]
-- `T`: Temperature [K]
-- `Fᶠ`: Rime fraction [-]
-- `ρᶠ`: Rime density [kg/m³]
-- `ρ`: Air density [kg/m³]
-
-# Returns
-- Rate of ice number loss [1/kg/s] (positive magnitude; sign applied in tendency assembly)
-"""
+# Aggregation removes ice number but conserves ice mass.
 @inline function ice_aggregation_rate(p3, qⁱ, nⁱ, T, Fᶠ, ρᶠ, ρ, qʷⁱ = zero(typeof(qⁱ)),
                                       lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ))
     FT = typeof(qⁱ)
@@ -71,6 +36,7 @@ See [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     # Aggregation is gated on bulk ice mass only, with the number floored at
     # `minimum_number_per_unit_mass` before the collection kernel is evaluated.
     aggregation_active = qⁱ_total >= p3.minimum_mass_fraction
+    aggregation_active || return zero(FT)
 
     # Temperature-dependent sticking efficiency (linear ramp)
     # Cold ice is less sticky, near-melting ice is very sticky
@@ -100,5 +66,5 @@ See [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     # the rain reference; see `p3_ice_lookups`.
     rate = ρ * mean_collection_kernel * nⁱ₊^2 * lookups.ρ_correction
 
-    return ifelse(aggregation_active, rate, zero(FT))
+    return rate
 end

@@ -43,6 +43,23 @@ function initialize_radiation!(radiation, model)
     return nothing
 end
 
+# The single-column multirate infinitesimal step. `time_step!` sets the outer step and the stage
+# that the next tendencies feed before it prepares the first step, so that the stage interval of
+# the first tendencies is known (`AtmosphereModels.stage_time_step`); the same is done here.
+# Without it the first step of a traced loop uses the tendencies of `set!`, which are built
+# before any step is known and so hold the explicit microphysical rates.
+const ReactantSingleColumnMultirateModel =
+    AtmosphereModel{<:AnelasticDynamics, <:Any, <:ReactantState, <:MultirateInfinitesimalStep}
+
+function TimeSteppers.prepare_first_time_step!(model::ReactantSingleColumnMultirateModel, Δt)
+    set_multirate_stage!(model.timestepper, 1, Δt)
+    model.clock.last_Δt = Δt
+    reconcile_state!(model)
+    update_state!(model; compute_tendencies = isnothing(model.radiation))
+    initialize_radiation!(model.radiation, model)
+    return nothing
+end
+
 function OceananigansTimeSteppers.first_time_step!(model::ReactantSSPRungeKutta3Model, Δt)
     initialize!(model)
     TimeSteppers.prepare_first_time_step!(model, Δt)
@@ -179,21 +196,25 @@ end
 # Two-register tableaux (`:ConvexLinearMIS3`–`:ConvexLinearMIS6`, `:LowStorageMIS52`,
 # `:WickerSkamarock3`) with round-to-nearest carry uniform types across every stage once the stage
 # index and coefficients are traced, so all `s` stages trace once as one loop body instead of
-# unrolling `s` copies of the stage.
+# unrolling `s` copies of the stage. A closure that stores its stages (`closure_storage`) unrolls them.
 const ReactantTwoRegisterMISModel =
     AtmosphereModel{<:CompressibleDynamics, <:Any, <:ReactantState,
-                    <:MultirateInfinitesimalStep{<:Any, <:TwoRegisterStorage, <:Any, <:Any, <:Any, <:Any, <:RoundToNearest}}
+                    <:MultirateInfinitesimalStep{<:Any, <:TwoRegisterStorage, <:Any, <:Any, <:Any, <:Any, <:RoundToNearest,
+                                                 <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any,
+                                                 Nothing}}
 
 device_number(x::Number) = ConcreteRNumber(x)
 device_number(x::RNumber) = x
 
 # Every number of the stage is a device number, so the rolled loop can replace the stage with
 # one built from the traced stage index.
-function TimeSteppers.stage_ref_value(::ReactantState, ::TwoRegisterStorage, ::RoundToNearest, stage)
+function TimeSteppers.stage_ref_value(::ReactantState, ::TwoRegisterStorage, ::RoundToNearest, substepper, stage)
     rule = (; current_weight = device_number(stage.rule.current_weight))
     return MultirateStage(device_number(stage.index), device_number(stage.outer_Δt), device_number(stage.fast_Δt),
                           device_number(stage.slow_Δt), device_number(stage.elapsed), rule)
 end
+
+TimeSteppers.stage_ref_value(::ReactantState, ::TwoRegisterStorage, ::RoundToNearest, ::Nothing, stage) = stage
 
 # Each time of a stage is a number of its own. A traced loop matches the numbers of its state before
 # and after its body by their place in the model, so two times of the stage may not be one number

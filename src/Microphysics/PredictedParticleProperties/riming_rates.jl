@@ -38,14 +38,6 @@ read from Table 1 at the ice bracket, and
     return cloud_collection_mass_rate(p3, qᶜˡ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ, below_freezing, qʷⁱ)
 end
 
-"""
-$(TYPEDSIGNATURES_WITH_DEFAULTS)
-
-Ice sweep-out of cloud water, gated by `temperature_active`. Below freezing the
-collected water rimes onto the ice; above freezing it is shed as rain. Both use
-the same kernel, so they differ only in the gate and in what the caller does with
-the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`](@ref).
-"""
 @inline function cloud_collection_mass_rate(p3, qᶜˡ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ,
                                             temperature_active,
                                             qʷⁱ = zero(typeof(qⁱ)),
@@ -62,6 +54,7 @@ the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`
     active = temperature_active &
              (qᶜˡ₊ >= p3.minimum_mass_fraction) &
              (qⁱ_total >= p3.minimum_mass_fraction)
+    active || return zero(FT) # skips the table read
 
     # Number-normalized cloud-water collection kernel ⟨A×𝕎⟩ from the lookup table,
     # ∫ 𝕎(D) A(D) N'(D) dD / ∫ N'(D) dD, with E=1.
@@ -70,7 +63,7 @@ the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`
     # Collection rate = E × qc × ni × ρ × rhofaci × ⟨A×𝕎⟩
     rate = ℂʳⁱᵐᵉ₁ * qᶜˡ₊ * nⁱ₊ * ρ * lookups.ρ_correction * collection_kernel
 
-    return ifelse(active, rate, zero(FT))
+    return rate
 end
 
 """
@@ -210,6 +203,7 @@ PSD-integrated number-weighted kernel.
     active = temperature_active &
              (qʳ₊ >= p3.minimum_mass_fraction) &
              (qⁱ_total >= p3.minimum_mass_fraction)
+    active || return zero(FT), zero(FT) # skips the two reads of a table of five dimensions
 
     density_correction = lookups.ρ_correction
     slope = rain_collection_slope(p3, qʳ₊, nʳ, rain)
@@ -221,8 +215,7 @@ PSD-integrated number-weighted kernel.
     Nʳ₀ = slope.nʳ * slope.λʳ
     prefactor = ℂʳⁱᵐᵉ₂ * Nʳ₀ * nⁱ₊ * ρ * density_correction
 
-    return (ifelse(active, prefactor * mass_kernel, zero(FT)),
-            ifelse(active, prefactor * number_kernel, zero(FT)))
+    return prefactor * mass_kernel, prefactor * number_kernel
 end
 
 # Rain slope, its log, and the slope-consistent number seen by the collection kernel:

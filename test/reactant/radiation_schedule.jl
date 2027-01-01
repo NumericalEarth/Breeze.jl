@@ -29,6 +29,10 @@ using CUDA
 
 Reactant.set_default_backend(default_arch isa GPU ? "gpu" : "cpu")
 
+# The tolerances below are those of double precision, and an earlier test in the same worker may have
+# left another default.
+Oceananigans.defaults.FloatType = Float64
+
 # Keep the traced loop over the three RK3 stages a loop: by default Enzyme-JAX unrolls it, which is
 # slower to compile.
 const compile_options = Reactant.CompileOptions(; unroll_threshold=2)

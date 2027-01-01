@@ -15,7 +15,7 @@ function run_mpi_worker(worker, nranks, arguments...)
 end
 
 # The cases of `all_cases.jl`. Each prints a marker for every layout when it reaches its end. A new case adds its name here.
-const distributed_cases = ("TRACER_TRANSPORT", "TERRAIN_SEAMS", "OPEN_BOUNDARY_SEAMS", "BOMEX", "ACOUSTIC_WAVE")
+const distributed_cases = ("TRACER_TRANSPORT", "TERRAIN_SEAMS", "OPEN_BOUNDARY_SEAMS", "BOMEX", "ACOUSTIC_WAVE", "CLOSURE_HALOS")
 
 # Launch every distributed case once, for every layout that the machine has enough cores, and GPUs if any, for. The
 # partition in x has a direction that is not partitioned, and the one in x and y has the seams of a partition in y too.
