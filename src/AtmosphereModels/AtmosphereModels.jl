@@ -238,6 +238,7 @@ using .Diagnostics
 
 # set_atmosphere_model requires Diagnostics for SaturationSpecificHumidity
 include("set_moisture.jl")
+include("star_mass_fluxes.jl")
 include("set_atmosphere_model.jl")
 include("set_to_mean.jl")
 

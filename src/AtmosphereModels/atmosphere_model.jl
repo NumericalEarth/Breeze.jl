@@ -302,6 +302,8 @@ function AtmosphereModel(grid;
     momentum_advection_tuple = (; momentum = momentum_advection)
     advection = merge(momentum_advection_tuple, scalar_advection_tuple)
     materialized_advection = NamedTuple(name => adapt_advection_order(materialize_advection(scheme, grid), grid) for (name, scheme) in pairs(advection))
+    validate_star_mass_fluxes(grid, materialized_advection.momentum, dynamics)
+    momentum_coriolis(materialized_advection.momentum, coriolis) # refuses a Coriolis force the scheme already holds
 
     # Microphysical fields, including a prognostic aerosol reservoir `ρnᵃ`, start at zero. `ρnᵃ`
     # holds a ρ-weighted count, so it is filled in by `set_default_aerosol_number!` at the end of

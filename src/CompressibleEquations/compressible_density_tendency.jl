@@ -35,7 +35,7 @@ function AtmosphereModels.compute_dynamics_tendency!(model::CompressibleModel)
     grid = model.grid
     arch = grid.architecture
     Gρ = model.timestepper.Gⁿ.ρᵈ
-    momentum = model.momentum
+    momentum = AtmosphereModels.flux_momentum(AtmosphereModels.mass_fluxes(model), model.momentum)
     td = model.dynamics.time_discretization
     launch!(arch, grid, :xyz, _compute_density_tendency!, Gρ, grid, momentum, td)
     return nothing

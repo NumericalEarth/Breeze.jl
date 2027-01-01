@@ -601,7 +601,7 @@ For standard (non-terrain) models, this is `model.momentum`.
 For terrain-following coordinates, the vertical component `ρw` is
 replaced by the contravariant vertical momentum ``\\rho \\tilde{w}``.
 """
-advecting_momentum(model) = model.momentum
+advecting_momentum(model) = flux_momentum(mass_fluxes(model), model.momentum)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

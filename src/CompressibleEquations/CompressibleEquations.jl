@@ -70,6 +70,9 @@ using Oceananigans.Grids: rnode, znode, halo_size
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ,
                               ∂zᶜᶜᶜ, ∂zᶜᶜᶠ, divᶜᶜᶜ
 using Oceananigans.Utils: prettysummary, launch!, KernelParameters, @apply_regionally, construct_regionally
+using Oceananigans.MultiRegion: MultiRegion
+using Oceananigans.Operators: Δxᶠᶜᶠ, Δyᶠᶜᶠ, Δxᶜᶠᶠ, Δyᶜᶠᶠ, Azᶜᶜᶠ
+using Breeze.AtmosphereModels: StarFlux, StarMassFluxes
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, grid_moisture_fractions,
                                base_pressure, standard_pressure, thermodynamic_density,
@@ -96,6 +99,7 @@ using ReactantCore: @trace
 
 include("time_discretizations.jl")
 include("compressible_dynamics.jl")
+AtmosphereModels.supports_star_mass_fluxes(::CompressibleDynamics) = true
 include("compressible_buoyancy.jl")
 
 # Define type alias after CompressibleDynamics is defined
@@ -107,5 +111,6 @@ include("tridiagonal_column_batches.jl")
 include("acoustic_substepping.jl")
 include("velocity_prognostic.jl")
 include("terrain_compressible_physics.jl")
+include("terrain_star_fluxes.jl")
 
 end # module

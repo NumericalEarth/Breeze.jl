@@ -34,7 +34,7 @@ using Breeze.AtmosphereModels:
     withheld_advection_increment
 
 using Breeze.CompressibleEquations: CompressibleDynamics, implicit_steps_in_place!, implicit_step_scratch,
-                                     compute_transport_density_tendency!, scalar_state_dry_density
+                                     compute_transport_density_tendency!, scalar_state_dry_density, refresh_terrain_bottom!
 using Breeze.TerrainFollowingDiscretization: TerrainMetrics
 
 const TerrainCompressibleAcousticModel =
@@ -55,11 +55,10 @@ const TerrainCompressibleAcousticModel =
 ##### substepper's time-averaged velocity.
 #####
 
-slow_thermodynamic_velocities(model) = model.velocities
+slow_thermodynamic_velocities(model) = AtmosphereModels.mass_transport_velocities(model)
 
 function slow_thermodynamic_velocities(model::TerrainCompressibleAcousticModel)
-    u = model.velocities.u
-    v = model.velocities.v
+    (; u, v) = AtmosphereModels.mass_transport_velocities(model)
     w̃ = model.dynamics.contravariant_vertical_velocity
     return (; u, v, w=w̃)
 end
@@ -550,8 +549,11 @@ refresh_bottom_vertical_momentum!(model) = nothing
 # over steep slopes. `fill_horizontal_velocity_halos!`, called outside `@apply_regionally`, first fills
 # `(ρu, ρv)`'s vertical (`k = 0`) and horizontal (including MPI/panel seam `N + 1`) halos and then
 # fills `ρw`, writing `(ρw)₁` via its bottom `NormalFlow` BC.
-refresh_bottom_vertical_momentum!(model::TerrainCompressibleAcousticModel) =
+function refresh_bottom_vertical_momentum!(model::TerrainCompressibleAcousticModel)
     fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
+    refresh_terrain_bottom!(model)
+    return nothing
+end
 
 function implicit_center_requests(model, names, w, diffusion_density)
     prognostic = prognostic_fields(model)

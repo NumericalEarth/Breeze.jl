@@ -505,7 +505,7 @@ function seed_time_averaged_velocities!(substepper::AcousticSubstepper, model)
     return nothing
 end
 
-outer_step_start_transport_velocities(model) = model.velocities
+outer_step_start_transport_velocities(model) = AtmosphereModels.mass_transport_velocities(model)
 
 # Refresh the cached linearization quantities (θᴸ, Cᴸ) from the live model state. Called at
 # outer-step start by `freeze_linearization_state!` and at every RK stage by
@@ -971,8 +971,12 @@ end
 # The arguments of `fast_content_divergence` after the indices, up to the substep size.
 function fast_content_arguments(substepper, model, U⁰)
     M = substepper.time_averaged_velocities
+    terrain = terrain_star(model)
+    ρu⁰, ρv⁰ = slope_pair(terrain, Val(:outer), U⁰.ρu, U⁰.ρv)
+    ρuᴸ, ρvᴸ = slope_pair(terrain, Val(:stage), model.momentum.ρu, model.momentum.ρv)
     return (model.grid, substepper.fixed_composition_sensitivity, model.dynamics,
-            M.u, M.v, M.w, substepper.momentum_perturbation.w, U⁰.ρu, U⁰.ρv, U⁰.ρw, model.momentum)
+            M.u, M.v, M.w, substepper.momentum_perturbation.w, ρu⁰, ρv⁰, U⁰.ρw,
+            (ρu = ρuᴸ, ρv = ρvᴸ, ρw = model.momentum.ρw))
 end
 
 @kernel function _remove_moisture_content!(ϖ, content, grid, Λᴴ, dynamics, Σρu′, Σρv′, Σρw′, ρw′, ρu⁰, ρv⁰, ρw⁰, ρ𝐮ᴸ,
@@ -1509,6 +1513,8 @@ end
 # preserving the invariant. Auxiliary fields (predictors, divergence/damping
 # workspace) reset to zero; they carry no stage-to-stage history.
 function initialize_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual = nothing)
+    store_star_fluxes!(model, Val(:outer), Uᴸ_outer.ρu, Uᴸ_outer.ρv)
+    store_star_fluxes!(model, Val(:stage), model.momentum.ρu, model.momentum.ρv)
     @apply_regionally launch_stage_perturbations!(substepper, model, Uᴸ_outer, forcing_interval, residual)
 
     # The only fill of the ρ′ halos in the stage: no substep kernel reads ρ′ off its own column, and the
@@ -2759,10 +2765,16 @@ function finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ_outer)
     # `model.dynamics.dry_density` and `model.momentum.*` are still the
     # stage-entry (Uᴸ) values here — the substep loop only touched
     # substepper-owned perturbation fields. They serve as ρᴸ and ρu/v/wᴸ.
+    terrain = terrain_star(model)
+    slope_outer = slope_pair(terrain, Val(:outer), Uᴸ_outer.ρu, Uᴸ_outer.ρv)
+    slope_stage = slope_pair(terrain, Val(:stage), model.momentum.ρu, model.momentum.ρv)
+
     @apply_regionally launch_finalize_time_averaged_velocity!(substepper.time_averaged_velocities,
-                                                              model.momentum, model.dynamics.dry_density,
+                                                              AtmosphereModels.flux_momentum(AtmosphereModels.mass_fluxes(model), model.momentum),
+                                                              model.dynamics.dry_density,
                                                               substepper.momentum_perturbation.w,
-                                                              Uᴸ_outer.ρu, Uᴸ_outer.ρv, Uᴸ_outer.ρw,
+                                                              slope_outer[1], slope_outer[2], Uᴸ_outer.ρw,
+                                                              slope_stage[1], slope_stage[2],
                                                               grid, model.dynamics, inv_Nτ, ωˢ⁻)
 
     fill_horizontal_velocity_halos!(substepper.time_averaged_velocities)
@@ -2839,17 +2851,17 @@ end
 # boundary carries the prescribed stage-entry momentum, take its velocity like every other face. The top
 # face, the impermeable lid, keeps the zero the start of the stage gave it.
 function launch_finalize_time_averaged_velocity!(averages, momentum, ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer,
-                                                 grid, dynamics, inv_Nτ, ωˢ⁻)
+                                                 ρu_slope, ρv_slope, grid, dynamics, inv_Nτ, ωˢ⁻)
     launch!(architecture(grid), grid, face_extent(grid), _finalize_time_averaged_velocity!,
             averages.u, averages.v, averages.w, momentum.ρu, momentum.ρv, momentum.ρw,
-            ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, grid, dynamics, inv_Nτ, ωˢ⁻)
+            ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer, ρu_slope, ρv_slope, grid, dynamics, inv_Nτ, ωˢ⁻)
     return nothing
 end
 
 @kernel function _finalize_time_averaged_velocity!(u_avg, v_avg, w_avg,
                                                    ρu_stage, ρv_stage, ρw_stage,
                                                    ρᴸ, ρw′, ρu_outer, ρv_outer, ρw_outer,
-                                                   grid, dynamics, inv_Nτ, ωˢ⁻)
+                                                   ρu_slope, ρv_slope, grid, dynamics, inv_Nτ, ωˢ⁻)
     i, j, k = @index(Global, NTuple)
     _, x_face, y_face, z_face = interior_nodes(i, j, k, grid)
     z_face &= k <= size(grid, 3)
@@ -2870,7 +2882,7 @@ end
         end
 
         if z_face
-            ρwᴸ = transport_ρw(i, j, k, grid, dynamics, ρu_stage, ρv_stage, ρw_stage)
+            ρwᴸ = transport_ρw(i, j, k, grid, dynamics, ρu_slope, ρv_slope, ρw_stage)
             ρw′⁰ = transport_ρw(i, j, k, grid, dynamics, ρu_outer, ρv_outer, ρw_outer) - ρwᴸ
             ρw_total = ρwᴸ + (w_avg[i, j, k] - ωˢ⁻ * (ρw′[i, j, k] - ρw′⁰)) * inv_Nτ
             ρᶜᶜᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρᴸ)
@@ -2905,7 +2917,7 @@ end
 @kernel function _recover_full_state!(ρ, ρθ, m,
                                       ρ′, ρθ′, ρu′, ρv′, ρw′,
                                       ρᴸ, ρuᴸ, ρvᴸ, ρwᴸ, ρθᴸ,
-                                      grid, dynamics, rounding, key, residual)
+                                      grid, dynamics, rounding, key, residual, ρu_slope′, ρv_slope′)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         ρᵐ⁺  = rounded_add(rounding, ρᴸ[i, j, k],  ρ′[i, j, k],  i, j, k, offset_rounding_key(key, 1))
@@ -2913,7 +2925,7 @@ end
         ρuᵐ⁺ = rounded_add(rounding, ρuᴸ[i, j, k], ρu′[i, j, k], i, j, k, offset_rounding_key(key, 3))
         ρvᵐ⁺ = rounded_add(rounding, ρvᴸ[i, j, k], ρv′[i, j, k], i, j, k, offset_rounding_key(key, 4))
         ρwᵐ⁺ = recovered_vertical_momentum(residual.ρw, rounding, i, j, k, grid, dynamics, ρwᴸ[i, j, k],
-                                           ρu′, ρv′, ρw′, offset_rounding_key(key, 5))
+                                           ρu_slope′, ρv_slope′, ρw′, offset_rounding_key(key, 5))
 
         # The residuals are those of round-to-nearest sums: a stage that carries them rounds to nearest.
         store_rounding_error!(residual.ρ,  i, j, k, ρᴸ[i, j, k],  ρ′[i, j, k],  ρᵐ⁺)
@@ -3296,6 +3308,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # Distributed and multi-region exchanges only (`fill_substep_halos!`), here and below: the kernels
     # read no other halos.
     fill_substep_halos!((ρu′, ρv′), model)
+    AtmosphereModels.update_perturbation_fluxes!(AtmosphereModels.mass_fluxes(model), substepper.momentum_perturbation)
 
     # Impenetrability on the wall-normal momentum perturbations, before the
     # predictor takes their horizontal divergence (mass conservation).
@@ -3308,6 +3321,7 @@ function acoustic_substep!(model, substepper, stage, advection, n)
     # vertical advection applied to ρθ′★.
     @apply_regionally launch_acoustic_predictors!(substepper, model, stage, advection, n)
     fill_halo_regions!(substepper.density_potential_temperature_predictor)
+    prepare_slope_pressure_forces!(substepper, model)
 
     # Steps C and D: the implicit (ρw)′ column solve and the recovery of ρ′, (ρθ)′.
     @apply_regionally launch_acoustic_column_solve!(substepper, model, stage)
@@ -3336,7 +3350,8 @@ end
 regional_substep_view(model) =
     (; grid = model.grid, dynamics = model.dynamics, formulation = model.formulation,
        thermodynamic_constants = model.thermodynamic_constants, momentum = model.momentum,
-       timestepper = (; Gⁿ = model.timestepper.Gⁿ))
+       timestepper = (; Gⁿ = model.timestepper.Gⁿ),
+       mass_fluxes = AtmosphereModels.mass_fluxes(model))
 
 # Step B on one region: the column predictors, then the implicit half of the IMEX vertical-advection
 # split for the thermodynamic perturbation, applied to the predictor before Step C so the pressure
@@ -3355,7 +3370,7 @@ function launch_acoustic_predictors!(substepper, model, stage, advection, n)
             substepper.density_perturbation,
             substepper.density_potential_temperature_perturbation,
             substepper.momentum_perturbation.w,
-            substepper.momentum_perturbation.u, substepper.momentum_perturbation.v,
+            AtmosphereModels.flux_perturbation(AtmosphereModels.mass_fluxes(model), substepper.momentum_perturbation)...,
             grid, model.dynamics, Δτ, δτˢ⁻,
             Gⁿ.ρᵈ, Gˢρᵡ, substepper.thermodynamic_tendency_factor,
             substepper.linearization_potential_temperature)
@@ -3384,13 +3399,16 @@ function launch_acoustic_column_solve!(substepper, model, stage)
     # `damp_vertical=false`.
     _, dˢ⁻ = implicit_damping_factors(substepper.damping, ω, grid, FT)
 
+    terrain = terrain_star(model)
+    ρθ′★ = sloped_perturbation(terrain, Val(:new), substepper.density_potential_temperature_predictor)
+    ρθ′ = sloped_perturbation(terrain, Val(:old), substepper.density_potential_temperature_perturbation)
     launch!(arch, grid, KernelParameters(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1),
             _build_vertical_rhs!,
             substepper.vertical_solver_source_term,
             substepper.density_predictor,
-            substepper.density_potential_temperature_predictor,
+            ρθ′★,
             substepper.density_perturbation,
-            substepper.density_potential_temperature_perturbation,
+            ρθ′,
             substepper.momentum_perturbation.w,
             grid, model.dynamics, Δτ, δτᵐ⁺, δτˢ⁻,
             substepper.linearization_pressure_coefficient,
@@ -3461,6 +3479,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     #   Gˢρw = Gⁿρw − ∂z(pᴸ − pᵣ) − g (ρᴸ − ρᵣ)        (with reference state)
     #   Gˢρw = Gⁿρw − ∂z pᴸ − g ρᴸ                     (no reference state)
     # which the per-substep linearized acoustic forces add to.
+    prepare_slope_forces!(substepper, model)
     @apply_regionally assemble_slow_vertical_momentum_tendency!(substepper, model, β_stage, Δτ)
 
     # Initialize perturbations with the SK08 rewind term so the substep
@@ -3482,6 +3501,8 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     # Done BEFORE `_recover_full_state!` so we read the stage-entry
     # `model.momentum.*` (substep loop hasn't touched it) and stage-entry
     # `model.dynamics.dry_density` as the Uᴸ_stage reference.
+    # With a `volume_flux_operator` the accumulated momentum becomes the accumulated mass flux, which both read
+    AtmosphereModels.accumulated_mass_flux!(AtmosphereModels.mass_fluxes(model), substepper.time_averaged_velocities)
     remove_moisture_content!(substepper, model, Uᴸ, Δτ)
     finalize_time_averaged_velocity!(substepper, model, Nτ, Uᴸ)
     if !isnothing(D)
@@ -3501,6 +3522,7 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
     ρᵡ = thermodynamic_density(model.formulation)
     key = rounding_key(rounding, model.clock.iteration, model.clock.stage, 0x8000)
     residual = recovered_state_residual(model.timestepper)
+    ρu_slope′, ρv_slope′ = perturbation_slope_pair(substepper, model)
     @apply_regionally launch!(arch, grid, :xyz, _recover_full_state!,
                               model.dynamics.dry_density, ρᵡ,
                               model.momentum,
@@ -3512,13 +3534,15 @@ function acoustic_rk3_substep_loop!(model::AtmosphereModel, substepper, Δt, β_
                               model.dynamics.dry_density,
                               model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
                               ρᵡ,
-                              grid, model.dynamics, rounding, key, residual_fields(residual))
+                              grid, model.dynamics, rounding, key, residual_fields(residual),
+                              ρu_slope′, ρv_slope′)
     fill_residual_halos!(residual, model)
 
     # Thread clock + model fields so time-dependent Open BCs on the recovered
     # prognostic state dispatch correctly in `getbc` (see #717).
     fill_halo_regions!((model.dynamics.dry_density, ρᵡ), boundary_condition_args(model)...)
     fill_horizontal_velocity_halos!(model.momentum, boundary_condition_args(model)...)
+    refresh_terrain_bottom!(model) # the fill set ρw at the surface from the momentum of an earlier state
     AtmosphereModels.compute_velocities!(model; fill_momentum = false, fill_density = false) # filled just above
 
     return nothing
