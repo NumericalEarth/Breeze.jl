@@ -1,13 +1,17 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
+using Breeze.Advection: _compute_limiter_where_needed!, scalar_mass_flux_x
 using Breeze.AtmosphereModels: add_scalar_tendency!, compute_scalar_tendencies!, total_density, transport_velocities,
                                tracer_density_to_specific!, tracer_specific_to_density!
 using Breeze.TimeSteppers: FaceFluxScalarTendencies, post_loop_scalar_tendency_kernel
 using Oceananigans
-using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, explicit_velocity_scaleᶜᶜᶠ
+using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, explicit_velocity_scaleᶜᶜᶠ, materialize_advection
+using Oceananigans.BoundaryConditions: fill_halo_regions!
+using Oceananigans.Grids: horizontally_extended_interior_kernel_parameters
 using Oceananigans.Operators: Vᶜᶜᶜ
 using Oceananigans.TimeSteppers: time_discretization
+using Oceananigans.Utils: launch!
 using Test
 
 function face_flux_test_grid(FT, kind; x=(0, 8000), z=(0, 6000))
@@ -105,4 +109,34 @@ end
     unbounded = flow_through_open_sides(WENO(FT; order=5))
     @test maximum(abs, unbounded.ρw) > 0
     @test bounded == unbounded
+end
+
+# Rounding leaves cells just beyond a bound. Oceananigans' limiter measures the distance |bound - c| to it, so such
+# a cell still has room to move and drifts away from the bound. Here the distance is max(c - minimum, 0) and it stays.
+@testset "A cell just below its bound does not drift away from it [$FT]" for FT in test_float_types()
+    N = 32
+    grid = RectilinearGrid(CPU(), FT; size=N, halo=5, x=(0, N), topology=(Periodic, Flat, Flat))
+    scheme = materialize_advection(WENO(FT; order=5, bounds=(0, 1)), grid)
+    parameters = horizontally_extended_interior_kernel_parameters(grid)
+    drifting_limiter!(c) = Oceananigans.Advection.update_bounds_preserving_limiter!(scheme, grid, c, nothing, nothing)
+    limiter!(c) = launch!(CPU(), grid, parameters, _compute_limiter_where_needed!, scheme.bounds.reconstruction_limiter, grid,
+                          scheme, c, (true, true, true), (1, 0, 0))
+
+    # The lowest value after 100 Euler steps in a converging flow
+    function lowest_value(update_limiter!)
+        c, M = CenterField(grid), XFaceField(grid)
+        set!(c, x -> 8 < x < 16 ? 1 : -1e-20)
+        set!(M, x -> x < N / 2 ? 1 : -1)
+        fill_halo_regions!(M)
+        for _ in 1:100
+            fill_halo_regions!(c)
+            update_limiter!(c)
+            flux = [scalar_mass_flux_x(i, 1, 1, grid, scheme, M, c) for i in 1:N+1]
+            interior(c) .-= diff(flux) ./ 4
+        end
+        return minimum(c)
+    end
+
+    @test lowest_value(drifting_limiter!) < -1e-15
+    @test lowest_value(limiter!) ≥ -1e-20
 end
