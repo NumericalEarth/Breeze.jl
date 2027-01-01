@@ -18,6 +18,8 @@ The subgrid distribution of [`SubgridCondensation`](@ref) enters every P3 proces
 state: condensation, droplet activation, ice nucleation and vapor growth, autoconversion and accretion. The cloud
 liquid is placed between the saturated and subsaturated parts of the distribution by the balance of mixing and
 evaporation.
+
+This option does not compile under `Reactant.@compile` yet.
 """
 struct AllProcesses{P}
     liquid_placement :: P
