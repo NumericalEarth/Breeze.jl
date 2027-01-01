@@ -171,10 +171,11 @@ function compute_contravariant_velocity!(model::TerrainCompressibleModel)
     w̃ = dynamics.contravariant_vertical_velocity
     ρw̃ = dynamics.contravariant_vertical_momentum
 
+    ρu, ρv = advected_slope_pair(model)
     @apply_regionally launch!(arch, grid, :xyz,
             _compute_contravariant_velocity!,
             w̃, ρw̃,
-            grid, model.momentum, dynamics.dry_density)
+            grid, (; ρu, ρv, ρw = model.momentum.ρw), dynamics.dry_density)
 
     # The terrain kinematic BC (w̃ = 0 at the surface) is enforced declaratively:
     # `ρw` carries a NormalFlow bottom BC ρw|₁ = slopeₓ·ρu + slopeᵧ·ρv (see
@@ -191,19 +192,8 @@ end
 @kernel function _compute_contravariant_velocity!(w̃, ρw̃, grid, momentum, density)
     i, j, k = @index(Global, NTuple)
 
-    # Terrain slopes (∂z/∂x, ∂z/∂y)_r at (Center, Center, Face), from the grid
-    # operator (which carries the formulation decay).
-    slope_x = terrain_slope_x_ccf(i, j, k, grid)
-    slope_y = terrain_slope_y_ccf(i, j, k, grid)
-
-    # Momentum interpolated to (Center, Center, Face).
-    # ρu is at (Face, Center, Center) → ℑx then ℑz to (Center, Center, Face)
-    ρu_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, momentum.ρu)
-    ρv_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, momentum.ρv)
-    @inbounds ρw_ccf = momentum.ρw[i, j, k]
-
     # Contravariant vertical momentum (primary quantity)
-    ρw̃_ijk = ρw_ccf - slope_x * ρu_ccf - slope_y * ρv_ccf
+    ρw̃_ijk = terrain_vertical_transport_momentum(i, j, k, grid, momentum.ρu, momentum.ρv, momentum.ρw)
 
     # Diagnose velocity from momentum for discrete consistency: ρ_face · w̃ ≡ ρw̃
     ρ_ccf = ℑzᵃᵃᶠ(i, j, k, grid, density)
@@ -221,22 +211,19 @@ end
 
 function AtmosphereModels.transport_velocities(model::TerrainCompressibleModel)
     w̃ = model.dynamics.contravariant_vertical_velocity
-    u = model.velocities.u
-    v = model.velocities.v
+    (; u, v) = AtmosphereModels.mass_transport_velocities(model)
     return (; u, v, w=w̃)
 end
 
 function outer_step_start_transport_velocities(model::TerrainCompressibleModel)
     w̃ = model.dynamics.contravariant_vertical_velocity
-    u = model.velocities.u
-    v = model.velocities.v
+    (; u, v) = AtmosphereModels.mass_transport_velocities(model)
     return (; u, v, w=w̃)
 end
 
 function AtmosphereModels.advecting_momentum(model::TerrainCompressibleModel)
     ρw̃ = model.dynamics.contravariant_vertical_momentum
-    ρu = model.momentum.ρu
-    ρv = model.momentum.ρv
+    (; ρu, ρv) = AtmosphereModels.flux_momentum(AtmosphereModels.mass_fluxes(model), model.momentum)
     return (; ρu, ρv, ρw=ρw̃)
 end
 
@@ -276,10 +263,13 @@ function initialize_vertical_momentum_perturbation!(substepper, model::TerrainCo
                                                     residual = nothing)
     grid = model.grid
     arch = architecture(grid)
+    terrain = terrain_star(model)
+    ρu_outer, ρv_outer = slope_pair(terrain, Val(:outer), Uᴸ_outer.ρu, Uᴸ_outer.ρv)
+    ρu_stage, ρv_stage = slope_pair(terrain, Val(:stage), model.momentum.ρu, model.momentum.ρv)
     @apply_regionally launch!(arch, grid, :xyz, _initialize_terrain_vertical_momentum_perturbation!,
             substepper.momentum_perturbation.w,
-            Uᴸ_outer.ρu, Uᴸ_outer.ρv, Uᴸ_outer.ρw,
-            model.momentum.ρu, model.momentum.ρv, model.momentum.ρw,
+            ρu_outer, ρv_outer, Uᴸ_outer.ρw,
+            ρu_stage, ρv_stage, model.momentum.ρw,
             grid, residual)
     return nothing
 end
@@ -366,7 +356,11 @@ end
 # (impenetrable bottom by default). The terrain BC sets only the bottom; the top
 # (impenetrable lid) and horizontal sides take their usual regularised defaults.
 terrain_ρw_boundary_conditions(grid, ρw_bcs) = ρw_bcs
-terrain_ρw_boundary_conditions(::TerrainFollowingGrid, ρw_bcs) = kinematic_bottom_ρw_boundary_conditions(ρw_bcs)
+function terrain_ρw_boundary_conditions(grid::TerrainFollowingGrid, ρw_bcs)
+    bottom = star_bottom_momentum(grid)
+    isnothing(bottom) && return kinematic_bottom_ρw_boundary_conditions(ρw_bcs)
+    return construct_regionally(stored_bottom_boundary_conditions, ρw_bcs, bottom.data)
+end
 
 kinematic_bottom_ρw_boundary_conditions(ρw_bcs) =
     FieldBoundaryConditions(; west = ρw_bcs.west, east = ρw_bcs.east,
@@ -484,6 +478,13 @@ end
 # arrives as a value rather than a field because `_recover_full_state!` writes the same momentum
 # fields it reads as the stage base; keeping them out of this signature keeps them out of reach
 # of a stencil.
+@inline terrain_vertical_transport_momentum(i, j, k, grid::TerrainFollowingGrid, ρu::StarFlux, ρv::StarFlux, ρw) =
+    @inbounds ρw[i, j, k] - star_slope_projection(i, j, k, grid, ρu, ρv)
+
+@inline acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics::TerrainCompressibleDynamics,
+                                             ρwᴸ_ccf, ρu′::StarFlux, ρv′::StarFlux, ρw̃′) =
+    @inbounds ρwᴸ_ccf + ρw̃′[i, j, k] + star_slope_projection(i, j, k, grid, ρu′, ρv′)
+
 @inline function acoustic_recovered_vertical_momentum(i, j, k, grid,
                                                       dynamics::TerrainCompressibleDynamics,
                                                       ρwᴸ_ccf, ρu′, ρv′, ρw̃′)
@@ -528,9 +529,11 @@ function assemble_slow_vertical_momentum_tendency!(substepper::AcousticSubsteppe
     fill_local_tendency_halos!(∇pᴸ.x)
     fill_local_tendency_halos!(∇pᴸ.y)
 
+    Gᵘ, Gᵛ = slope_pair(terrain_star(model), Val(:slow), Gⁿ.ρu, Gⁿ.ρv)
+
     launch!(arch, grid, :xyz, _assemble_terrain_slow_vertical_momentum_tendency!,
             substepper.slow_vertical_momentum_tendency,
-            Gⁿ.ρu, Gⁿ.ρv, Gⁿ.ρw, predicted_vertical_stress(substepper.predicted_stress),
+            Gᵘ, Gᵛ, Gⁿ.ρw, predicted_vertical_stress(substepper.predicted_stress),
             dynamics.pressure,
             dynamics.total_density,
             reference_pressure_field(dynamics.reference_state),
@@ -580,8 +583,13 @@ predicted_vertical_stress(D) = D.ρw
     terrain_slope_x_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, Fᵘ) +
     terrain_slope_y_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, Fᵛ)
 
+@inline slope_projection(i, j, k, grid, Fᵘ::StarFlux, Fᵛ::StarFlux) = star_slope_projection(i, j, k, grid, Fᵘ, Fᵛ)
+
 function predict_vertical_diffusion!(D, model::TerrainCompressibleModel, U⁰, ρ⁰, Gρ, F, Δt)
     fill_halo_regions!((F.u, F.v)) # which the projection reads at face i + 1, j + 1 and below the bottom cell
+    store_star_fluxes!(model, Val(:source), F.u, F.v)
+    isnothing(terrain_star(model)) || fill_halo_regions!((D.ρu, D.ρv))
+    store_star_fluxes!(model, Val(:stress), D.ρu, D.ρv)
     @apply_regionally launch_vertical_diffusion_prediction!(D, model, U⁰, ρ⁰, Gρ, F, Δt)
     return nothing
 end
@@ -591,7 +599,9 @@ function launch_vertical_diffusion_prediction!(D, model, U⁰, ρ⁰, Gρ, F, Δ
     arch = architecture(grid)
     ρ = model.dynamics.dry_density
     ρw = model.momentum.ρw
-    Gϕ = KernelFunctionOperation{Center, Center, Face}(slope_projection, grid, F.u, F.v)
+    Fᵘ, Fᵛ = slope_pair(terrain_star(model), Val(:source), F.u, F.v)
+    Dᵘ, Dᵛ = slope_pair(terrain_star(model), Val(:stress), D.ρu, D.ρv)
+    Gϕ = KernelFunctionOperation{Center, Center, Face}(slope_projection, grid, Fᵘ, Fᵛ)
     state = (; loc=(Center(), Center(), Face()), ρ, ρᵈ⁰=ρ⁰, water=NamedTuple(), ϕ⁰=U⁰.ρw, Gρᵈ=Gρ, Gϕ, Δt,
                withheld=nothing)
     model_fields = Oceananigans.fields(model)
@@ -599,9 +609,9 @@ function launch_vertical_diffusion_prediction!(D, model, U⁰, ρ⁰, Gρ, F, Δ
     args = implicit_step_solver_arguments(ρw, model.closure, model.closure_fields, nothing,
                                           model.clock, model_fields, Δt, scheme, nothing, ρ)
     launch!(arch, grid, :xyz, _vertical_stress_source!, D.ρw, grid, state, args[1], args[2],
-            model.clock, model_fields, D.ρu, D.ρv)
+            model.clock, model_fields, Dᵘ, Dᵛ)
     solve!(D.ρw, model.timestepper.implicit_solver, D.ρw, args...)
-    launch!(arch, grid, :xyz, _project_vertical_stress!, D.ρw, grid, D.ρu, D.ρv)
+    launch!(arch, grid, :xyz, _project_vertical_stress!, D.ρw, grid, Dᵘ, Dᵛ)
     return nothing
 end
 
@@ -674,16 +684,11 @@ end
                                                                     sponge, direction, ∇pᴸ)
     i, j, k = @index(Global, NTuple)
 
-    slope_x = terrain_slope_x_ccf(i, j, k, grid)
-    slope_y = terrain_slope_y_ccf(i, j, k, grid)
-    Gⁿρu_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, Gⁿρu)
-    Gⁿρv_ccf = ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, Gⁿρv)
-
     qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
     ∂z_p′ = terrain_vertical_pressure_gradient(i, j, k, grid, pᴸ, pᵣ)
     ρ′ᶜᶜᶠ = terrain_vertical_buoyancy_density(i, j, k, grid, ρᴸ, ρᵣ)
-    horizontal_slow_tendency = slope_x * Gⁿρu_ccf + slope_y * Gⁿρv_ccf
-    horizontal_pressure_gradient = terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
+    horizontal_slow_tendency = slope_projection(i, j, k, grid, Gⁿρu, Gⁿρv)
+    horizontal_pressure_gradient = stage_pressure_slope_term(i, j, k, grid, dynamics, ∇pᴸ, Gⁿρu)
     # Rayleigh damping of the stage-entry momentum; the acoustic perturbation half is in the column
     # tridiag. The damped variable is the **Cartesian** ρw, even though this tendency drives ρw̃:
     # ∂t(ρw̃) = ∂t(ρw) − slopeₓ ∂t(ρu) − slopeᵧ ∂t(ρv), so asking for ∂t(ρw) ⊃ −γ ρw puts −γ ρwᴸ
@@ -701,6 +706,12 @@ end
                                 sponge_tendency +
                                 predicted_diffusion(i, j, k, grid, D̃ʷ)) * (k > 1)
 end
+
+@inline stage_pressure_slope_term(i, j, k, grid, dynamics, ∇pᴸ, Gⁿρu) =
+    terrain_horizontal_pressure_gradient_correction(i, j, k, grid, dynamics, ∇pᴸ)
+
+# `S` of the tendency less the pressure force is projected as one (see `prepare_slope_forces!`)
+@inline stage_pressure_slope_term(i, j, k, grid, dynamics, ∇pᴸ, ::StarFlux) = zero(grid)
 
 @inline terrain_vertical_pressure_gradient(i, j, k, grid, p, ::Nothing) =
     ∂zᶜᶜᶠ(i, j, k, grid, p)
@@ -886,7 +897,8 @@ function AtmosphereModels.compute_dynamics_tendency!(model::TerrainCompressibleM
     Gρ = model.timestepper.Gⁿ.ρᵈ
     ρw̃ = model.dynamics.contravariant_vertical_momentum
 
-    @apply_regionally launch!(arch, grid, :xyz, _compute_terrain_density_tendency!, Gρ, grid, model.momentum, ρw̃)
+    momentum = AtmosphereModels.advecting_momentum(model)
+    @apply_regionally launch!(arch, grid, :xyz, _compute_terrain_density_tendency!, Gρ, grid, momentum, ρw̃)
 
     return nothing
 end

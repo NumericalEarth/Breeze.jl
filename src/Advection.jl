@@ -9,6 +9,7 @@ export div_ρUc,
        MomentumCoupledVelocityWENOVectorInvariant,
        CompressibleVectorInvariant,
        CompressibleWENOVectorInvariant,
+       NontraditionalSphericalCoriolis,
        SplitVerticalAdvection,
        UnsplitVerticalAdvection,
        CornerVorticityPairing,
@@ -306,6 +307,7 @@ end
 include("velocity_form_vector_invariant.jl")
 include("cubed_sphere_velocity_invariant.jl")
 include("momentum_coupled_velocity_form.jl")
+include("vertex_frame_momentum.jl")
 include("compressible_vector_invariant.jl")
 
 end # module

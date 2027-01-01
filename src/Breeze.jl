@@ -241,7 +241,7 @@ export
     VelocityVectorInvariant, VelocityWENOVectorInvariant, CubedSphereVelocityVectorInvariant,
     MomentumCoupledVelocityVectorInvariant, MomentumCoupledVelocityWENOVectorInvariant,
     CompressibleVectorInvariant, CompressibleWENOVectorInvariant, SplitVerticalAdvection, UnsplitVerticalAdvection,
-    CornerVorticityPairing, UpwindVorticityPairing,
+    CornerVorticityPairing, UpwindVorticityPairing, NontraditionalSphericalCoriolis,
     UnpairedVorticityUpwinding, AveragedVorticityPairing, GradientFormUpwinding,
     MomentumStencil, ScaledSelfStencil,
     FluxBoundaryCondition, ValueBoundaryCondition, GradientBoundaryCondition, ImpenetrableBoundaryCondition,
