@@ -485,13 +485,18 @@ only in the explicit update of the horizontal momentum. With
 `terrain_discretization = AdjointPressureFlux()` and a centered solve (`forward_weight = 0.5`) without
 damping, a substep conserves a discrete acoustic energy.
 
-The explicit loop between the horizontal momentum and the pressure sees the horizontal wavenumber
-``k - s m`` of a wave with vertical wavenumber ``m`` over a slope ``s``, so thin layers over steep
-slopes would limit the substep. Where a slope anywhere on the grid exceeds ``(2ω - 1)/2``, with ``ω``
-the `forward_weight`, the column solve takes a part of the terrain stiffness implicitly, as an
-added mass that multiplies the elastic entries of its matrix by ``1 + s^2 / (2 ω^2)``. The added mass
-introduces no damping. The horizontal divergence damping is limited over steep coordinate surfaces,
-by ``1 / (1 + r^2)`` where a surface changes its height by ``r`` layer depths across a cell.
+The loop between the horizontal momentum and the pressure is explicit, and over a slope ``s`` it sees the
+horizontal wavenumber ``k - s m`` of a wave with vertical wavenumber ``m``. With the sound speed ``c`` and
+the `forward_weight` ``ω``, such a wave is stable where ``a^2 ≤ 4 + (2ω - 1)^2 b^2``, with
+``a = c Δτ (k - s m)`` and ``b = c Δτ m``: thin layers over steep slopes would limit the substep. Where
+a slope anywhere on the grid exceeds ``(2ω - 1)/2``, the column solve therefore takes a part
+``s^2 b^2 / 2`` of the terrain stiffness implicitly, as an added mass that multiplies the elastic entries of
+its matrix by ``1 + s^2 / (2 ω^2)``. The condition becomes ``a^2 ≤ 4 + \left[(2ω - 1)^2 + 2 s^2\right] b^2``,
+which holds for every ``m`` and ``s`` while the horizontal acoustic Courant number ``c Δτ k`` is at most
+``\sqrt{2}``. The added mass introduces no damping; the discrete acoustic energy gains a term that is
+quadratic in the vertical pressure gradient. The horizontal divergence damping is limited over steep
+coordinate surfaces, by ``1 / (1 + r^2)`` where a surface changes its height by ``r`` layer depths
+across a cell.
 
 At the lower boundary, the no-normal-flow condition is imposed as
 ``\tilde{w} = 0`` and ``ρ\tilde{w} = 0`` on the bottom face. This is the terrain-surface
