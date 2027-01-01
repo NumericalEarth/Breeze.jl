@@ -150,7 +150,7 @@ end
 @inline function external_vapor_excess_forcing(qᵛ⁺, surface, T, P, temperature_tendency,
                                                pressure_tendency, constants)
     # ∂qᵛ⁺/∂T at fixed pressure and composition, with the model's saturation vapor pressure over `surface`
-    dqᵛ⁺_dT = qᵛ⁺ * ∂T_log_saturation_vapor_pressure(T, constants, surface)
+    dqᵛ⁺_dT = qᵛ⁺ * ∂ln_pᵛ⁺_∂T(T, constants, surface)
     return qᵛ⁺ * pressure_tendency / P - dqᵛ⁺_dT * temperature_tendency
 end
 
@@ -296,8 +296,8 @@ end
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
     inverse_dry_air_heat_capacity = 1 / cᵖᵈ
 
-    dqᵛ⁺ˡ_dT = qᵛ⁺ˡ * ∂T_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
-    dqᵛ⁺ⁱ_dT = qᵛ⁺ⁱ * ∂T_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
+    dqᵛ⁺ˡ_dT = qᵛ⁺ˡ * ∂ln_pᵛ⁺_∂T(T, constants, PlanarLiquidSurface())
+    dqᵛ⁺ⁱ_dT = qᵛ⁺ⁱ * ∂ln_pᵛ⁺_∂T(T, constants, PlanarIceSurface())
     # Psychrometric correction factors over liquid (ξˡ) and ice (ξⁱ) surfaces.
     ξˡ = 1 + ℒˡ * dqᵛ⁺ˡ_dT * inverse_dry_air_heat_capacity
     ξⁱ = 1 + ℒⁱ * dqᵛ⁺ⁱ_dT * inverse_dry_air_heat_capacity

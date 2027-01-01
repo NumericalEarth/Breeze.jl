@@ -869,7 +869,7 @@ end
 # temperature and hence increases the saturation specific humidity, creating a
 # negative feedback that slows the approach to equilibrium.
 #
-# The saturation derivative is that of the model's saturation vapor pressure (`∂T_log_saturation_vapor_pressure`)
+# The saturation derivative is that of the model's saturation vapor pressure (`∂ln_pᵛ⁺_∂T`)
 # at fixed composition. With qᵛ⁺ = pᵛ⁺ / (ρ Rᵛ T),
 #
 #   fixed pressure (anelastic, parcel): ∂qᵛ⁺/∂T = qᵛ⁺ ⋅ ∂ ln pᵛ⁺/∂T,  ∂qᵛ⁺/∂qᶜˡ = -qᵛ⁺ Rᵛ / Rᵐ

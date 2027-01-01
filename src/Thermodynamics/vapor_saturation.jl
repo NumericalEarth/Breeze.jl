@@ -135,7 +135,7 @@ the supersaturation available to drive a phase change,
 with `ℒ` the latent heat of the phase being formed, `qᵛ⁺` the saturation mass fraction
 against it, `cᵖ` the heat capacity the caller's energy budget is written with, and
 `∂ln_pᵛ⁺∂T` the logarithmic slope of the saturation vapor pressure of the model's own formulation
-over that phase's surface ([`∂T_log_saturation_vapor_pressure`](@ref)). An
+over that phase's surface ([`∂ln_pᵛ⁺_∂T`](@ref)). An
 effective relaxation timescale is `ξ τ`, and an effective supersaturation excess is
 `(qᵛ - qᵛ⁺) / ξ`.
 
@@ -162,7 +162,7 @@ supersaturation ``q^v - q^{v+}`` per unit of condensate ``q^c`` formed from vapo
 The latent heat warms the air by ``ℒ / c^{pm}`` per unit of condensate, which raises ``q^{v+}``; with
 ``q^{v+} = p^{v+} R^m / (p R^v)`` the vapor lost lowers it at ``q^{v+} R^v / R^m``. `qᵛ⁺` is the saturation
 specific humidity over the condensing surface, `ℒ` the latent heat of the condensate, `∂ln_pᵛ⁺∂T` the logarithmic
-slope of the saturation vapor pressure over that surface ([`∂T_log_saturation_vapor_pressure`](@ref)), and `q`
+slope of the saturation vapor pressure over that surface ([`∂ln_pᵛ⁺_∂T`](@ref)), and `q`
 the moisture mass fractions of ``R^m`` and ``c^{pm}``.
 
 This is the one linearization of saturation at fixed pressure: the relaxation of a supersaturation by condensation
