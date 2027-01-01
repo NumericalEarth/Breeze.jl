@@ -101,8 +101,9 @@ function Base.show(io::IO, m::AerosolMode)
     print(io, "σg=", m.geometric_std, ")")
 end
 
-# P selects a prognostic aerosol reservoir at compile time.
-struct AerosolActivation{FT, P, M}
+# P selects a prognostic aerosol reservoir at compile time; F selects a fixed population whose local
+# number is read from the microphysical field `nᵃ`.
+struct AerosolActivation{FT, P, M, F}
     modes :: M                       # Tuple of AerosolMode{FT}
     molecular_weight_water :: FT     # Mw [kg/mol]
     universal_gas_constant :: FT     # R [J/(mol·K)]
@@ -134,6 +135,11 @@ Passing an `AerosolActivation` to P3 makes cloud droplet number prognostic. The
 `prognostic` keyword is separate: `true` carries the unactivated aerosol reservoir
 ``ρn^a``, which activation depletes, while the default `false` holds the population
 fixed at the distribution total.
+
+With `number_field = true` the fixed population varies in space. The microphysical field `nᵃ`
+holds the local total aerosol number [kg⁻¹], and the number of every mode is scaled by the
+ratio of `nᵃ` to the distribution total. The field starts at the distribution total; set it
+with `set!(model.microphysical_fields.nᵃ, ...)`. Activation reads it and does not deplete it.
 
 Everything else the activation physics needs is a keyword here rather than a
 literal in [`activated_number`](@ref): the condensate density and molecular
@@ -184,6 +190,7 @@ summary(AerosolActivation(AerosolMode()))
 """
 function AerosolActivation(mode1::AerosolMode{FT}, rest::AerosolMode{FT}...;
                            prognostic = false,
+                           number_field = false,
                            thermodynamic_constants = ThermodynamicConstants(FT),
                            molecular_weight_water = thermodynamic_constants.vapor.molar_mass,
                            universal_gas_constant = thermodynamic_constants.molar_gas_constant,
@@ -203,7 +210,9 @@ function AerosolActivation(mode1::AerosolMode{FT}, rest::AerosolMode{FT}...;
     modes = (mode1, rest...)
     liquid_water_density = thermodynamic_constants.liquid.density
     prognostic = Bool(prognostic)
-    return AerosolActivation{FT, prognostic, typeof(modes)}(
+    number_field = Bool(number_field)
+    prognostic && number_field && throw(ArgumentError("number_field = true requires prognostic = false"))
+    return AerosolActivation{FT, prognostic, typeof(modes), number_field}(
                              modes, FT(molecular_weight_water),
                              FT(universal_gas_constant), FT(activation_timescale),
                              FT(liquid_water_density),
@@ -223,10 +232,12 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Return whether the aerosol reservoir `ρnᵃ` is prognostic.
 """
 @inline has_prognostic_aerosol(::AerosolActivation{<:Any, P}) where P = P
+@inline has_aerosol_number_field(::AerosolActivation{<:Any, <:Any, <:Any, F}) where F = F
 
 function Base.summary(a::AerosolActivation)
     n = length(a.modes)
-    reservoir = has_prognostic_aerosol(a) ? "prognostic reservoir" : "fixed reservoir"
+    reservoir = has_prognostic_aerosol(a) ? "prognostic reservoir" :
+                has_aerosol_number_field(a) ? "prescribed number field" : "fixed reservoir"
     return "AerosolActivation($n mode$(n == 1 ? "" : "s"), $reservoir)"
 end
 
@@ -259,7 +270,7 @@ s_m = 2 \\left(\\frac{1}{\\beta_{\\text{act}}}\\right)^{1/2}
 and the activated fraction is ``N^a / 2 \\, [1 - \\text{erf}(u)]`` where
 ``u = 2 \\ln(s_m / S) / (4.242 \\ln \\sigma_g)``.
 """
-@inline function activated_number(mode::AerosolMode, aerosol::AerosolActivation, T, S)
+@inline function activated_number(mode::AerosolMode, aerosol::AerosolActivation, T, S, arithmetic = IEEEArithmetic())
     FT = typeof(T)
 
     # Surface tension of the condensate [N/m]
@@ -268,19 +279,19 @@ and the activated fraction is ``N^a / 2 \\, [1 - \\text{erf}(u)]`` where
           (T - aerosol.surface_tension_reference_temperature)
 
     # Kelvin parameter: Aact = 2 Mw σv / (ρᴸ R T)
-    A_act = 2 * aerosol.molecular_weight_water * σ_v /
-            (aerosol.liquid_water_density * aerosol.universal_gas_constant * T)
+    A_act = @withmath arithmetic 2 * aerosol.molecular_weight_water * σ_v /
+                                  (aerosol.liquid_water_density * aerosol.universal_gas_constant * T)
 
     # Critical supersaturation: sm = 2 (1/βact)^{1/2} (Aact / (3 rm))^{3/2}.
     # `sqrt(x)^3` avoids the `pow` call that `x^1.5` compiles to.
-    kelvin_ratio = A_act / (3 * mode.mean_radius)
-    s_m = 2 / sqrt(mode.solute_activity) * sqrt(kelvin_ratio)^3
+    kelvin_ratio = @withmath arithmetic A_act / (3 * mode.mean_radius)
+    s_m = @withmath arithmetic (2 / sqrt(mode.solute_activity)) * sqrt(kelvin_ratio)^3
 
     # Activated fraction via error function
     # Guard against S ≤ 0: argument → large positive → erf → 1 → N_act → 0
     S_safe = max(S, aerosol.minimum_supersaturation)
-    erf_argument = 2 * log(s_m / S_safe) /
-                   (aerosol.lognormal_activation_factor * log(mode.geometric_std))
+    erf_argument = @withmath arithmetic 2 * log(s_m / S_safe) /
+                                         (aerosol.lognormal_activation_factor * log(mode.geometric_std))
 
     return mode.number_mixing_ratio * FT(0.5) * (1 - erf(erf_argument))
 end
@@ -303,11 +314,17 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Total activated number [kg⁻¹] summed across all aerosol modes,
 capped at the total aerosol number.
 """
-@inline function total_activated_number(aerosol::AerosolActivation, T, S)
+@inline function total_activated_number(aerosol::AerosolActivation, T, S, arithmetic = IEEEArithmetic())
     # Unrolled over the mode tuple, in the same summation order as a loop (see sum_aerosol_number).
-    N_act = +(zero(T), map(mode -> activated_number(mode, aerosol, T, S), aerosol.modes)...)
+    N_act = +(zero(T), map(mode -> activated_number(mode, aerosol, T, S, arithmetic), aerosol.modes)...)
     return min(N_act, sum_aerosol_number(aerosol))
 end
+
+# The activated number of the local population: a number field scales every mode by `nᵃ` over the total
+@inline local_activated_number(aerosol, nᵃ, T, S, arithmetic = IEEEArithmetic()) =
+    total_activated_number(aerosol, T, S, arithmetic)
+@inline local_activated_number(aerosol::AerosolActivation{<:Any, false, <:Any, true}, nᵃ, T, S, arithmetic = IEEEArithmetic()) =
+    @withmath arithmetic (max(0, nᵃ) / sum_aerosol_number(aerosol)) * total_activated_number(aerosol, T, S, arithmetic)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -316,9 +333,9 @@ Compute cloud droplet activation rates from the aerosol distribution.
 The supplied `nᵃ` limits activation to the remaining aerosol population;
 omitting it uses the full distribution.
 
-Returns a named tuple `(; ncnuc, qcnuc)`:
-- `ncnuc`: Cloud number activation rate [kg⁻¹ s⁻¹]
-- `qcnuc`: Cloud mass activation rate [kg/kg/s]
+Returns a named tuple `(; mass, number)`:
+- `mass`: rate of cloud mass formed by activation [kg/kg/s]
+- `number`: rate of droplets activated [kg⁻¹ s⁻¹]
 
 The equilibrium count ``N_{\\text{act}}(S)`` follows
 [Morrison and Grabowski (2007)](@cite MorrisonGrabowski2007). Capping the target
@@ -336,40 +353,40 @@ Mass follows as ``q_{\\text{nuc}} = n_{\\text{nuc}} \\times m_{\\text{seed}}``
 where ``m_{\\text{seed}} = (4\\pi/3) \\rho_w (\\mathbb{C}_{\\mathrm{form},2})^3`` is a
 droplet of the activated radius, 1 μm by default.
 """
-@inline function aerosol_activation_rate(aerosol::AerosolActivation, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T)
+@inline function aerosol_activation_rate(aerosol::AerosolActivation, nᶜˡ, nᵃ, qᵛ, qᵛ⁺ˡ, T, arithmetic = IEEEArithmetic())
     FT = typeof(T)
     ℂᶠᵒʳᵐ₂ = aerosol.activated_droplet_radius
     ℂᶠᵒʳᵐ₃ = aerosol.activation_supersaturation_threshold
     ℂᶠᵒʳᵐ₄ = aerosol.activation_timescale
 
     # Environmental supersaturation
-    S = (qᵛ - qᵛ⁺ˡ) / max(qᵛ⁺ˡ, aerosol.minimum_saturation_mass_fraction)
+    S = @withmath arithmetic (qᵛ - qᵛ⁺ˡ) / max(qᵛ⁺ˡ, aerosol.minimum_saturation_mass_fraction)
+
+    # Only activate when supersaturated. A branch rather than `ifelse`: the activated count costs
+    # two logarithms and an error function per mode, and most cells are not supersaturated.
+    S > ℂᶠᵒʳᵐ₃ || return (; mass = zero(FT), number = zero(FT))
 
     # Diagnostic equilibrium activation count from M&G2007.
-    N_activated = total_activated_number(aerosol, T, S)
+    N_activated = local_activated_number(aerosol, nᵃ, T, S, arithmetic)
 
     # Cap by available pool: at most n^a more aerosols can ever activate.
     nᵃ_available = max(0, nᵃ)
     N_target = min(N_activated, nᶜˡ + nᵃ_available)
 
     # Relaxation toward the (capped) equilibrium
-    ncnuc = max(0, N_target - nᶜˡ) / ℂᶠᵒʳᵐ₄
+    number = @withmath arithmetic max(0, N_target - nᶜˡ) / ℂᶠᵒʳᵐ₄
 
     # Seed droplet mass, from the activated-droplet radius (1 μm by default)
     seed_mass = 4 * FT(π) / 3 * aerosol.liquid_water_density * ℂᶠᵒʳᵐ₂^3
-    qcnuc = ncnuc * seed_mass
+    mass = number * seed_mass
 
-    # Only activate when supersaturated
-    is_supersaturated = S > ℂᶠᵒʳᵐ₃
-    ncnuc = ifelse(is_supersaturated, ncnuc, zero(FT))
-    qcnuc = ifelse(is_supersaturated, qcnuc, zero(FT))
-
-    return (; ncnuc, qcnuc)
+    return (; mass = convert(FT, mass), number = convert(FT, number))
 end
 
 # Fixed-population form: with the whole distribution as the pool the cap cannot bind
 # (`total_activated_number` is already capped there), leaving the plain relaxation toward
 # the M&G2007 equilibrium.
-@inline function aerosol_activation_rate(aerosol::AerosolActivation, nᶜˡ, qᵛ, qᵛ⁺ˡ, T)
-    return aerosol_activation_rate(aerosol, nᶜˡ, sum_aerosol_number(aerosol), qᵛ, qᵛ⁺ˡ, T)
+# The arithmetic is typed: with it this method has as many arguments as the one above has without it.
+@inline function aerosol_activation_rate(aerosol::AerosolActivation, nᶜˡ, qᵛ, qᵛ⁺ˡ, T, arithmetic::AbstractArithmetic = IEEEArithmetic())
+    return aerosol_activation_rate(aerosol, nᶜˡ, sum_aerosol_number(aerosol), qᵛ, qᵛ⁺ˡ, T, arithmetic)
 end

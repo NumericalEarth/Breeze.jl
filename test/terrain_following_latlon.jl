@@ -132,12 +132,12 @@ using Test
         damping = ThermalDivergenceDamping(coefficient=0.05, damp_vertical=true)
         dynamics = CompressibleDynamics(
             SplitExplicitTimeDiscretization(acoustic_cfl=0.5; damping=damping);
-            slope_stencil = SlopeInsideInterpolation(),
+            terrain_discretization = SlopeInsideInterpolation(),
             reference_potential_temperature = 300)
         model = AtmosphereModel(grid; dynamics)
         set!(model, θ=300, ρ=model.dynamics.reference_state.density, u=0, w=0)
 
-        @test model.dynamics.terrain_metrics.pressure_gradient_stencil isa SlopeInsideInterpolation
+        @test model.dynamics.terrain_metrics.terrain_discretization isa SlopeInsideInterpolation
         @test model.timestepper.substepper.substeps === nothing  # adaptive
 
         initial_mass = sum(interior(model.dynamics.dry_density))
