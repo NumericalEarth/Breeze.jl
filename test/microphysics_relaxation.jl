@@ -54,7 +54,7 @@ using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMic
         @testset "$name / $(nameof(typeof(𝒰)))" for (name, microphysics, ℳ) in cases, 𝒰 in (𝒰ᵖ, 𝒰ˢ, 𝒰ᵈ)
             qᵛ⁺ = saturation_specific_humidity(𝒰, constants, surface)
 
-            # Γ = 1 + dqᵛ⁺/dqᶜ relaxes the supersaturation over τ. Forming condensate at the actual
+            # ξ = 1 + dqᵛ⁺/dqᶜ relaxes the supersaturation over τ. Forming condensate at the actual
             # state's conserved variables selects fixed pressure or fixed density, and includes
             # the latent heating and, at fixed pressure, the drop in the mixture gas constant.
             δ = FT === Float64 ? FT(1e-6) : FT(5e-4)
@@ -62,9 +62,9 @@ using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMic
             𝒰ᶜ⁻ = with_moisture(𝒰, formed(-δ))
             dqᵛ⁺_dqᶜ = (saturation_specific_humidity(𝒰ᶜ⁺, constants, surface) -
                         saturation_specific_humidity(𝒰ᶜ⁻, constants, surface)) / 2δ
-            Γ = 1 + dqᵛ⁺_dqᶜ
+            ξ = 1 + dqᵛ⁺_dqᶜ
 
-            expected = (qᵛ - qᵛ⁺) / (Γ * τ)
+            expected = (qᵛ - qᵛ⁺) / (ξ * τ)
             ρ = density(𝒰, constants)
             rate = @inferred microphysical_tendency(microphysics, phase, ρ, ℳ, 𝒰, constants)
             vapor = @inferred microphysical_tendency(microphysics, Val(:ρqᵛ), ρ, ℳ, 𝒰, constants)
@@ -109,9 +109,9 @@ end
             𝒰⁻ = with_moisture(𝒰, q⁻)
             dqᵛ⁺_dqᶜ = (saturation_specific_humidity(𝒰⁺, constants, surface) -
                         saturation_specific_humidity(𝒰⁻, constants, surface)) / 2δ
-            Γ = @inferred adjustment_factor(qᵛ⁺, T₀, 𝒰, constants)
+            ξ = @inferred adjustment_factor(qᵛ⁺, T₀, 𝒰, constants)
 
-            @test Γ ≈ 1 + dqᵛ⁺_dqᶜ rtol=tolerance
+            @test ξ ≈ 1 + dqᵛ⁺_dqᶜ rtol=tolerance
         end
     end
 end
@@ -123,7 +123,7 @@ end
 using Breeze.AtmosphereModels: StageStart
 using Breeze.Microphysics: two_phase_adjustment_factors, implicit_condensation_rate,
                            implicit_condensation_deposition_rates, condensation_rate, deposition_rate
-using .BreezeCloudMicrophysicsExt: StageSinkBudget, TimescaleSinkBudget, fused_tendencies, sequential_sink_fractions,
+using .BreezeCloudMicrophysicsExt: CellStageBudget, TimescaleSinkBudget, fused_tendencies, sequential_sink_fractions,
                                    cloud_vapor_exchange_rates, cloud_liquid_freezing_rate,
                                    homogeneous_condensation_temperature, ice_relaxation_timescale,
                                    TemperatureDependentIceFormation
@@ -138,7 +138,7 @@ water_names(::WarmPhaseOneMomentState) = (:ρqᵛ, :ρqᶜˡ, :ρqʳ)
 function stage_budget(microphysics, 𝒰, ℳ, constants, Δt)
     ρ = density(𝒰, constants)
     fields = NamedTuple{water_names(ℳ)}(map(q -> fill(ρ * q, 1, 1, 1), specific_water(𝒰, ℳ)))
-    return StageSinkBudget(1, 1, 1, map(zero, fields), StageStart(fields, fields, false, Δt), microphysics.categories.τⁿᵘᵐ)
+    return CellStageBudget(1, 1, 1, map(zero, fields), StageStart(fields, fields, false, Δt), microphysics.categories.τⁿᵘᵐ)
 end
 
 stage_tendencies(microphysics, 𝒰, ℳ, constants, Δt) =
@@ -196,13 +196,13 @@ end
         formed(wˡ, wⁱ, δ) = with_moisture(𝒰, MoistureMassFractions(qᵛ - δ, q.liquid + wˡ * δ, q.ice + wⁱ * δ))
         response(surface, wˡ, wⁱ) = 1 + (saturation(formed(wˡ, wⁱ, δ), surface) - saturation(formed(wˡ, wⁱ, -δ), surface)) / 2δ
 
-        Γ = @inferred two_phase_adjustment_factors(saturation(𝒰, PlanarLiquidSurface()), saturation(𝒰, PlanarIceSurface()), T₀, 𝒰, constants)
-        @test Γ.Γˡˡ ≈ response(PlanarLiquidSurface(), 1, 0) rtol=tolerance
-        @test Γ.Γˡⁱ ≈ response(PlanarLiquidSurface(), 0, 1) rtol=tolerance
-        @test Γ.Γⁱˡ ≈ response(PlanarIceSurface(), 1, 0) rtol=tolerance
-        @test Γ.Γⁱⁱ ≈ response(PlanarIceSurface(), 0, 1) rtol=tolerance
-        @test Γ.Γˡˡ == thermodynamic_adjustment_factor(saturation(𝒰, PlanarLiquidSurface()), T₀, 𝒰, constants)
-        @test Γ.Γⁱⁱ == ice_thermodynamic_adjustment_factor(saturation(𝒰, PlanarIceSurface()), T₀, 𝒰, constants)
+        ξ = @inferred two_phase_adjustment_factors(saturation(𝒰, PlanarLiquidSurface()), saturation(𝒰, PlanarIceSurface()), T₀, 𝒰, constants)
+        @test ξ.ξˡˡ ≈ response(PlanarLiquidSurface(), 1, 0) rtol=tolerance
+        @test ξ.ξˡⁱ ≈ response(PlanarLiquidSurface(), 0, 1) rtol=tolerance
+        @test ξ.ξⁱˡ ≈ response(PlanarIceSurface(), 1, 0) rtol=tolerance
+        @test ξ.ξⁱⁱ ≈ response(PlanarIceSurface(), 0, 1) rtol=tolerance
+        @test ξ.ξˡˡ == thermodynamic_adjustment_factor(saturation(𝒰, PlanarLiquidSurface()), T₀, 𝒰, constants)
+        @test ξ.ξⁱⁱ == ice_thermodynamic_adjustment_factor(saturation(𝒰, PlanarIceSurface()), T₀, 𝒰, constants)
     end
 end
 
@@ -214,31 +214,31 @@ end
     T = temperature(𝒰, constants)
     qᵛ⁺ˡ = saturation_specific_humidity(𝒰, constants, PlanarLiquidSurface())
     qᵛ⁺ⁱ = saturation_specific_humidity(𝒰, constants, PlanarIceSurface())
-    Γ = two_phase_adjustment_factors(qᵛ⁺ˡ, qᵛ⁺ⁱ, T, 𝒰, constants)
+    ξ = two_phase_adjustment_factors(qᵛ⁺ˡ, qᵛ⁺ⁱ, T, 𝒰, constants)
     scale = qᵛ⁺ˡ / 100
 
     # One phase: the explicit rate at Δt = 0, and the steady excess A τ in steady forcing for any Δt
     for x in (scale, -scale), c in (FT(0), scale / 10, 10 * scale)
-        @test implicit_condensation_rate(x, c, Γ.Γˡˡ, ω, zero(FT)) ≈ max(x, -c) / (Γ.Γˡˡ * τ)
-        @test condensation_rate(qᵛ⁺ˡ + x, qᵛ⁺ˡ, c, T, 𝒰, τ, constants) ≈ max(x, -c) / (Γ.Γˡˡ * τ)
+        @test implicit_condensation_rate(x, c, ξ.ξˡˡ, ω, zero(FT)) ≈ max(x, -c) / (ξ.ξˡˡ * τ)
+        @test condensation_rate(qᵛ⁺ˡ + x, qᵛ⁺ˡ, c, T, 𝒰, τ, constants) ≈ max(x, -c) / (ξ.ξˡˡ * τ)
     end
     A = scale / 100
     for Δt in τ .* FT.((0.01, 1, 100))
-        @test Γ.Γˡˡ * @inferred(implicit_condensation_rate(A * τ + Δt * A, zero(FT), Γ.Γˡˡ, ω, Δt)) ≈ A
+        @test ξ.ξˡˡ * @inferred(implicit_condensation_rate(A * τ + Δt * A, zero(FT), ξ.ξˡˡ, ω, Δt)) ≈ A
     end
 
     # Two phases: each bound, the backward-Euler equation of every phase that is not at a bound,
     # and the vapor never past the saturation it is relaxed toward, for Δt / τ from 0.01 to 100.
     # The end-of-stage excess is that of the linear response the rates are built on.
-    limited = Γ.Γˡˡ * Γ.Γⁱⁱ / Γ.Γⁱˡ
-    Γˡⁱ = min(Γ.Γˡⁱ, limited)
+    limited = ξ.ξˡˡ * ξ.ξⁱⁱ / ξ.ξⁱˡ
+    ξˡⁱ = min(ξ.ξˡⁱ, limited)
     tolerance = 50 * eps(FT) * scale
     for Δt in τ .* FT.((0, 0.01, 0.1, 1, 10, 100)), xˡ in (2scale, scale / 2, -scale / 2, -2scale), Δx in (FT(0), scale, 3scale),
         c̃ˡ in (FT(0), scale / 20, 10 * scale), c̃ⁱ in (FT(0), scale / 20, 10 * scale), ωⁱ in (ω, ω / 100, zero(FT)),
         liquid_grows in (true, false), ice_grows in (true, false)
 
         xⁱ = xˡ + Δx   # saturation over ice is below that over liquid
-        Sˡ, Sⁱ = @inferred implicit_condensation_deposition_rates(xˡ, xⁱ, c̃ˡ, c̃ⁱ, Γ, ω, ωⁱ, Δt, liquid_grows, ice_grows)
+        Sˡ, Sⁱ = @inferred implicit_condensation_deposition_rates(xˡ, xⁱ, c̃ˡ, c̃ⁱ, ξ, ω, ωⁱ, Δt, liquid_grows, ice_grows)
         @test Sˡ isa FT && Sⁱ isa FT
 
         # No more evaporation or sublimation than the stage has, and no growth of a phase that cannot grow
@@ -248,17 +248,17 @@ end
         @test ice_grows || Sⁱ ≤ 0
 
         # The excess that the stage ends with
-        xˡ⁺ = xˡ - Δt * (Γ.Γˡˡ * Sˡ + Γˡⁱ * Sⁱ)
-        xⁱ⁺ = xⁱ - Δt * (Γ.Γⁱˡ * Sˡ + Γ.Γⁱⁱ * Sⁱ)
-        Sˡ⁻ = -c̃ˡ * ω / (Γ.Γˡˡ + ω * Δt)
-        Sⁱ⁻ = -c̃ⁱ * ωⁱ / (Γ.Γⁱⁱ + ωⁱ * Δt)
+        xˡ⁺ = xˡ - Δt * (ξ.ξˡˡ * Sˡ + ξˡⁱ * Sⁱ)
+        xⁱ⁺ = xⁱ - Δt * (ξ.ξⁱˡ * Sˡ + ξ.ξⁱⁱ * Sⁱ)
+        Sˡ⁻ = -c̃ˡ * ω / (ξ.ξˡˡ + ω * Δt)
+        Sⁱ⁻ = -c̃ⁱ * ωⁱ / (ξ.ξⁱⁱ + ωⁱ * Δt)
         liquid_free = (Sˡ > Sˡ⁻) & (liquid_grows | (Sˡ < 0))
         ice_free = (Sⁱ > Sⁱ⁻) & (ice_grows | (Sⁱ < 0))
-        liquid_free && @test Γ.Γˡˡ * τ * Sˡ ≈ xˡ⁺ atol=tolerance
-        ice_free && ωⁱ > 0 && @test Γ.Γⁱⁱ * Sⁱ ≈ ωⁱ * xⁱ⁺ atol=tolerance * ωⁱ
+        liquid_free && @test ξ.ξˡˡ * τ * Sˡ ≈ xˡ⁺ atol=tolerance
+        ice_free && ωⁱ > 0 && @test ξ.ξⁱⁱ * Sⁱ ≈ ωⁱ * xⁱ⁺ atol=tolerance * ωⁱ
         # A phase held at a bound would otherwise go further
-        liquid_free || Sˡ == 0 || @test Γ.Γˡˡ * τ * Sˡ ≥ xˡ⁺ - tolerance
-        ice_free || Sⁱ == 0 || @test Γ.Γⁱⁱ * Sⁱ ≥ ωⁱ * (xⁱ⁺ - tolerance)
+        liquid_free || Sˡ == 0 || @test ξ.ξˡˡ * τ * Sˡ ≥ xˡ⁺ - tolerance
+        ice_free || Sⁱ == 0 || @test ξ.ξⁱⁱ * Sⁱ ≥ ωⁱ * (xⁱ⁺ - tolerance)
 
         # Vapor above both saturations stays at or above ice saturation, and vapor below both
         # stays at or below liquid saturation
@@ -266,16 +266,16 @@ end
         xⁱ < 0 && @test xˡ⁺ ≤ tolerance
 
         if Δt == 0
-            @test Sˡ ≈ clamp(xˡ, -c̃ˡ, liquid_grows ? FT(Inf) : FT(0)) / (Γ.Γˡˡ * τ)
-            @test Sⁱ ≈ clamp(xⁱ, -c̃ⁱ, ice_grows ? FT(Inf) : FT(0)) * ωⁱ / Γ.Γⁱⁱ
+            @test Sˡ ≈ clamp(xˡ, -c̃ˡ, liquid_grows ? FT(Inf) : FT(0)) / (ξ.ξˡˡ * τ)
+            @test Sⁱ ≈ clamp(xⁱ, -c̃ⁱ, ice_grows ? FT(Inf) : FT(0)) * ωⁱ / ξ.ξⁱⁱ
         end
     end
 
     # Liquid saturated and ice supersaturated: the liquid evaporates within the stage while the
     # ice grows (Wegener–Bergeron–Findeisen), which two separate relaxations would not give
-    Sˡ, Sⁱ = implicit_condensation_deposition_rates(zero(FT), qᵛ⁺ˡ - qᵛ⁺ⁱ, scale, zero(FT), Γ, ω, ω, 6τ, true, true)
+    Sˡ, Sⁱ = implicit_condensation_deposition_rates(zero(FT), qᵛ⁺ˡ - qᵛ⁺ⁱ, scale, zero(FT), ξ, ω, ω, 6τ, true, true)
     @test Sˡ < 0 < Sⁱ
-    @test implicit_condensation_rate(zero(FT), scale, Γ.Γˡˡ, ω, 6τ) == 0
+    @test implicit_condensation_rate(zero(FT), scale, ξ.ξˡˡ, ω, 6τ) == 0
 end
 
 @testset "The two-phase rates solve each equation within its limits [$FT]" for FT in test_float_types()
@@ -291,8 +291,8 @@ end
     T = temperature(𝒰, constants)
     qᵛ⁺ˡ = saturation_specific_humidity(𝒰, constants, PlanarLiquidSurface())
     qᵛ⁺ⁱ = saturation_specific_humidity(𝒰, constants, PlanarIceSurface())
-    Γ = two_phase_adjustment_factors(qᵛ⁺ˡ, qᵛ⁺ⁱ, T, 𝒰, constants)
-    Γˡⁱ = min(Γ.Γˡⁱ, Γ.Γˡˡ * Γ.Γⁱⁱ / Γ.Γⁱˡ)
+    ξ = two_phase_adjustment_factors(qᵛ⁺ˡ, qᵛ⁺ⁱ, T, 𝒰, constants)
+    ξˡⁱ = min(ξ.ξˡⁱ, ξ.ξˡˡ * ξ.ξⁱⁱ / ξ.ξⁱˡ)
     scale = qᵛ⁺ˡ / 100
 
     fraction(m, a) = m * a - floor(m * a)       # low-discrepancy sequences
@@ -310,17 +310,17 @@ end
         c̃ˡ, c̃ⁱ = condensate(u[7], u[8]), condensate(u[9], u[10])
         liquid_grows, ice_grows = u[11] < 0.75, u[12] < 0.75
 
-        Sˡ, Sⁱ = implicit_condensation_deposition_rates(xˡ, xⁱ, c̃ˡ, c̃ⁱ, Γ, ω, ωⁱ, Δt, liquid_grows, ice_grows)
+        Sˡ, Sⁱ = implicit_condensation_deposition_rates(xˡ, xⁱ, c̃ˡ, c̃ⁱ, ξ, ω, ωⁱ, Δt, liquid_grows, ice_grows)
 
-        aˡ, aⁱ = Γ.Γˡˡ * (1 + ω * Δt), Γ.Γⁱⁱ * (1 + ωⁱ * Δt)
-        bˡ, bⁱ = ω * Δt * Γˡⁱ, ωⁱ * Δt * Γ.Γⁱˡ
-        Sˡ⁻, Sⁱ⁻ = -c̃ˡ * ω / (Γ.Γˡˡ + ω * Δt), -c̃ⁱ * ωⁱ / (Γ.Γⁱⁱ + ωⁱ * Δt)
+        aˡ, aⁱ = ξ.ξˡˡ * (1 + ω * Δt), ξ.ξⁱⁱ * (1 + ωⁱ * Δt)
+        bˡ, bⁱ = ω * Δt * ξˡⁱ, ωⁱ * Δt * ξ.ξⁱˡ
+        Sˡ⁻, Sⁱ⁻ = -c̃ˡ * ω / (ξ.ξˡˡ + ω * Δt), -c̃ⁱ * ωⁱ / (ξ.ξⁱⁱ + ωⁱ * Δt)
         Sˡ⁺, Sⁱ⁺ = liquid_grows ? FT(Inf) : FT(0), ice_grows ? FT(Inf) : FT(0)
         ownˡ = clamp((ω * xˡ - bˡ * Sⁱ) / aˡ, Sˡ⁻, Sˡ⁺)
         ownⁱ = clamp((ωⁱ * xⁱ - bⁱ * Sˡ) / aⁱ, Sⁱ⁻, Sⁱ⁺)
 
         # Relative to the largest rate either equation could give
-        rate = max(ω * abs(xˡ) / Γ.Γˡˡ, ωⁱ * abs(xⁱ) / Γ.Γⁱⁱ)
+        rate = max(ω * abs(xˡ) / ξ.ξˡˡ, ωⁱ * abs(xⁱ) / ξ.ξⁱⁱ)
         worst = max(worst, abs(Sˡ - ownˡ) / rate, abs(Sⁱ - ownⁱ) / rate)
         limited += (Sˡ == Sˡ⁻) | (Sˡ == Sˡ⁺) | (Sⁱ == Sⁱ⁻) | (Sⁱ == Sⁱ⁺)
     end
@@ -506,11 +506,11 @@ end
         T = temperature(𝒰₀, constants)
         qᵛ⁺ˡ = saturation_specific_humidity(𝒰₀, constants, liquid)
         qᵛ⁺ⁱ = saturation_specific_humidity(𝒰₀, constants, ice)
-        Γ = two_phase_adjustment_factors(qᵛ⁺ˡ, qᵛ⁺ⁱ, T, 𝒰₀, constants)
-        Γˡⁱ = min(Γ.Γˡⁱ, Γ.Γˡˡ * Γ.Γⁱⁱ / Γ.Γⁱˡ)
+        ξ = two_phase_adjustment_factors(qᵛ⁺ˡ, qᵛ⁺ⁱ, T, 𝒰₀, constants)
+        ξˡⁱ = min(ξ.ξˡⁱ, ξ.ξˡˡ * ξ.ξⁱⁱ / ξ.ξⁱˡ)
         ω = 1 / τ
-        matrix = [Γ.Γˡˡ*(1 + ω * Δt)  ω*Δt*Γˡⁱ
-                  ω*Δt*Γ.Γⁱˡ          Γ.Γⁱⁱ*(1 + ω * Δt)]
+        matrix = [ξ.ξˡˡ*(1 + ω * Δt)  ω*Δt*ξˡⁱ
+                  ω*Δt*ξ.ξⁱˡ          ξ.ξⁱⁱ*(1 + ω * Δt)]
         Sˡ, Sⁱ = matrix \ [ω * vapor_excess(𝒰₀, constants, liquid), ω * vapor_excess(𝒰₀, constants, ice)]
         @test Sˡ < 0 < Sⁱ
 
