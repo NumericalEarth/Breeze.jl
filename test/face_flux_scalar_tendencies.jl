@@ -3,9 +3,12 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using Breeze.AtmosphereModels: add_scalar_tendency!, compute_scalar_tendencies!, total_density, transport_velocities,
                                tracer_density_to_specific!, tracer_specific_to_density!
+using Breeze.Advection: _compute_limiter_where_needed!, _compute_scalar_mass_fluxes!, face_parameters
 using Breeze.TimeSteppers: FaceFluxScalarTendencies, post_loop_scalar_tendency_kernel
+using Breeze.Utils: interior_ranges, launch_advection_kernel!
 using Oceananigans
 using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
+using Oceananigans.Grids: horizontally_extended_interior_kernel_parameters
 using Oceananigans.Operators: Vᶜᶜᶜ
 using Test
 
@@ -103,4 +106,46 @@ end
     unbounded = flow_through_open_sides(WENO(FT; order=5))
     @test maximum(abs, unbounded.ρw) > 0
     @test bounded == unbounded
+end
+
+# The kernels that reconstruct run over the cells whose stencils reach no wall without the code for walls, and over
+# the shell of other cells as before. With the range of a scheme whose buffer is one cell smaller the shell is one
+# cell too thin, and stencils at the walls are taken as they are.
+@testset "Interior and shell launches of the limiter and the face fluxes [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    model = face_flux_test_model(FT, :terrain)
+    time_step!(model, 20)
+    grid, c, scheme = model.grid, model.tracers.ρa, model.advection.ρa
+    arch = Oceananigans.Architectures.architecture(grid)
+    set!(c, (x, y, z) -> (1 + sinpi(x / 700) * cospi(y / 900) * sinpi(z / 800)) / 2)
+    Oceananigans.BoundaryConditions.fill_halo_regions!(c)
+    build = post_loop_scalar_tendency_kernel(model.timestepper, model)
+    θ = scheme.bounds.reconstruction_limiter
+    thin = WENO(FT; order=3)
+
+    function limiter(advection)
+        fill!(parent(θ), 0)
+        launch_advection_kernel!(arch, grid, horizontally_extended_interior_kernel_parameters(grid), (Center(), Center(), Center()),
+                                 advection, _compute_limiter_where_needed!, θ, scheme, c, (false, false, false), (1, 1, 1);
+                                 workgroup=nothing)
+        return Array(parent(θ))
+    end
+
+    function fluxes(advection)
+        foreach(F -> fill!(parent(F), 0), build.fluxes)
+        launch_advection_kernel!(arch, grid, face_parameters(grid), (Face(), Face(), Face()), advection,
+                                 _compute_scalar_mass_fluxes!, build.fluxes, scheme, build.air_mass_fluxes,
+                                 total_density(model.dynamics), transport_velocities(model).w, c)
+        return map(F -> Array(parent(F)), build.fluxes)
+    end
+
+    @test !isnothing(interior_ranges(grid, :xyz, (Center(), Center(), Center()), scheme))
+    θˢ = limiter(nothing) # a single launch
+    @test minimum(θˢ) < 1/2
+    @test limiter(scheme) == θˢ
+    @test limiter(thin) != θˢ
+    Fˢ = fluxes(nothing)
+    @test all(F -> maximum(abs, F) > 0, Fˢ)
+    @test fluxes(scheme) == Fˢ
+    @test fluxes(thin) != Fˢ
 end
