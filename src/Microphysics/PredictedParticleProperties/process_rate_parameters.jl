@@ -270,13 +270,13 @@ struct ProcessRate{FT, VE, LF}
     maximum_rain_slope :: FT                # ℂʳ₂, λʳ maximum [1/m]
 
     # Sink-limiting safety timescale [s]
-    # If total sinks for any species × dt_safety exceed available mass,
+    # If total sinks for any species × sink_limiting_timescale exceed available mass,
     # all sink rates for that species are rescaled proportionally.
-    sink_limiting_timescale :: FT            # dt_safety [s]
+    sink_limiting_timescale :: FT            # [s]
 
     # Coupled donor-budget limiter
-    # Fixed re-projection passes for the coupled dry-ice, rain, total-ice,
-    # and coating-water sink budgets. Must be positive.
+    # Re-projections of the coupled dry-ice, rain, total-ice,
+    # and coating-water sink budgets after the first pass. Zero makes a single pass.
     coupled_sink_limiting_iterations :: Int
 
     # Global ice number limiter.
@@ -284,7 +284,7 @@ struct ProcessRate{FT, VE, LF}
     maximum_ice_number_density :: FT         # ℂᵖʰᵃˢ₂ [1/m³]
 
     # Liquid fraction clipping threshold (Milbrandt et al. 2025)
-    # Fl < this: instantly freeze all qwi to rime; Fl > (1 - this): fully melt to rain.
+    # Fl < this: instantly freeze all qʷⁱ to rime; Fl > (1 - this): fully melt to rain.
     # Implemented as a relaxation drain over refreezing_timescale.
     liquid_fraction_clipping_threshold :: FT # ℂᵖʰᵃˢ₃ [-]
 
@@ -413,8 +413,9 @@ ProcessRate{Float64, DiagnosticVaporExcess, PrognosticLiquidFraction}
 ```
 
 All parameters are keyword arguments with physically-based defaults. The coupled
-donor-budget limiter uses four re-projection passes by default; set
-`coupled_sink_limiting_iterations` to tune that count.
+donor-budget limiter makes a single pass, closed by one common factor; set
+`coupled_sink_limiting_iterations` above zero to re-project the budgets that many
+times before closing them.
 """
 function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         # Shared thermodynamic properties. `liquid_water_density`, `pure_ice_density`, and
@@ -579,10 +580,10 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         maximum_rain_slope = 100000.0, # [1/m], D_min ≈ 10 μm
 
         # Sink-limiting safety timescale
-        sink_limiting_timescale = 10.0, # dt_safety [s]
+        sink_limiting_timescale = 10.0, # [s]
 
         # Coupled donor-budget limiter
-        coupled_sink_limiting_iterations::Integer = 4,
+        coupled_sink_limiting_iterations::Integer = 0,
 
         # Global ice number limiter: a relaxation sink drains nⁱ toward the
         # configured maximum divided by ρ.
@@ -613,8 +614,8 @@ function ProcessRate(FT::DataType = Oceananigans.defaults.FloatType;
         # Numerical floors (see `NumericalFloors`)
         floors = NumericalFloors(FT))
 
-    coupled_sink_limiting_iterations > 0 ||
-        throw(ArgumentError("coupled_sink_limiting_iterations must be positive"))
+    coupled_sink_limiting_iterations >= 0 ||
+        throw(ArgumentError("coupled_sink_limiting_iterations must not be negative"))
 
     FT(minimum_rime_impact) <= FT(rime_density_transition_impact) < FT(maximum_rime_impact) ||
         throw(ArgumentError("rime impact bounds must satisfy minimum_rime_impact ≤ rime_density_transition_impact < maximum_rime_impact"))

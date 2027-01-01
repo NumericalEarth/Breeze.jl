@@ -2877,6 +2877,8 @@ prognostic_field_names(microphysics)
 ```
 
 [`AerosolActivation`](@ref) adds ``ρnᶜˡ``; `prognostic=true` also adds ``ρnᵃ``.
+`number_field=true` instead prescribes the total aerosol number in space through the field
+`microphysical_fields.nᵃ` [kg⁻¹], which is neither transported nor depleted.
 `vapor_excess = PrognosticVaporExcess()` adds ``ρδqᵛ⁺ˡ``.
 
 P3's aerosol distribution is specified **per unit mass of air**: `AerosolMode.number_mixing_ratio`
@@ -2940,7 +2942,8 @@ sink against what is available over `sink_limiting_timescale` and rescales every
 sink for that species proportionally. Because rain, dry ice, total ice, and
 coating water exchange mass with one another, one sequential pass can credit a
 source that a later donor limiter then reduces, so those four budgets are
-re-projected `coupled_sink_limiting_iterations` times (default 4). Every
+re-projected `coupled_sink_limiting_iterations` times (default 0) and then closed by one
+common factor on every transfer among them. Every
 projection only reduces rates, so the loop converges monotonically while staying
 allocation-free and GPU-safe.
 
@@ -2984,8 +2987,14 @@ interval that need not match that timescale:
   that decays includes what the external forcing ``A^l`` adds over the stage, ``A^l Δt``,
   so that in steady ascent it settles at ``A^l / (ε^l + ε^r)`` for any ``Δt``. A stage that
   restarts from the step start adds only the part that the state at which the rates are
-  evaluated does not hold yet. Droplet
-  activation relaxes towards the activated number (or seed mass) in the same way.
+  evaluated does not hold yet.
+  Droplet activation relaxes towards the activated number (or seed mass) in the same way, at
+  a rate ``ω^a``, as a third channel. It takes only the seed mass of the droplets still to
+  activate and not the whole excess, so it slows cloud and rain in proportion to the share
+  ``s^a`` of the excess that this seed mass is: the decay of the cloud channel is
+  ``1 + Δt (ε^l + ε^r + ω^a s^a)``, which is continuous where the droplet number crosses the
+  activated number (`ProportionalActivationSink`, the default with aerosol activation). The
+  original form, `UniformActivationSink`, adds the whole ``ω^a`` as soon as any droplet activates.
   Each update is a convex combination of what the stage leaves of the cloud and a
   non-negative target, applied as the tendency ``(c^+ - c̃) / Δt``, so it neither
   overshoots the target nor depends on `sink_limiting_timescale`, and it reduces to

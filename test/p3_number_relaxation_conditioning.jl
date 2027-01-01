@@ -107,7 +107,7 @@ end
         processes = (rain = result.tendency_ρnʳ, ice = result.tendency_ρnⁱ, cloud = result.tendency_ρnᶜˡ)
         relaxation = (rain = relaxations.rain, ice = relaxations.ice, cloud = relaxations.cloud)
         explicit = (rain = ρ * limited.rain_number_correction,
-                    ice = ρ * (limited.ice_number_correction - limited.ni_limit),
+                    ice = ρ * (limited.ice_number_correction - limited.ice_number_limit),
                     cloud = ρ * limited.cloud_number_correction)
         return (; total = map(+, processes, relaxation, S), relaxation, explicit)
     end

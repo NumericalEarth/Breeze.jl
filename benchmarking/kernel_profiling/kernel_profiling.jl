@@ -76,6 +76,7 @@ function profile_kernels(cases)
                         case.time_steps,
                         total_kernel_time_seconds = total_kernel_time,
                         kernel_count = length(kernels),
+                        launches_per_step = sum(k -> k.instances, kernels; init=0) / case.time_steps,
                         top_kernels = first(kernels, TOP_KERNELS),
                         metadata = BenchmarkMetadata(Oceananigans.Architectures.architecture(model.grid))))
 
@@ -107,7 +108,7 @@ function write_kernel_profiles(entries; output_file = "kernel_profile.json")
             gpu = something(entry.metadata.gpu_name, "GPU")
             per_step_ms = 1e3 * entry.total_kernel_time_seconds / entry.time_steps
             println(io, "### $(entry.name) on $gpu\n")
-            println(io, "$(entry.kernel_count) kernels, $(@sprintf("%.3f", per_step_ms)) ms of GPU time per step over $(entry.time_steps) steps. Top $(length(entry.top_kernels)):\n")
+            println(io, "$(entry.kernel_count) kernels, $(entry.launches_per_step) launches/step, $(@sprintf("%.3f", per_step_ms)) ms of GPU time per step over $(entry.time_steps) steps. Top $(length(entry.top_kernels)):\n")
             println(io, "| Kernel | ms/step | Share | Launches | Median (ms) | Min (ms) | Max (ms) |")
             println(io, "|--------|---------|-------|----------|-------------|----------|----------|")
             for k in entry.top_kernels

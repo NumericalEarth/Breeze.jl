@@ -33,28 +33,31 @@ f_{Sc} = \\frac{Sc^{1/3} \\sqrt{\\rho_{fac}}}{\\sqrt{\\nu}}
 
 See `rain_quadrature.jl` for the table storage convention.
 """
-@inline function schmidt_ventilation_correction(ν, Dᵛ, ρ_correction, floors)
+@inline function schmidt_ventilation_correction(ν, Dᵛ, ρ_correction, floors, arithmetic = IEEEArithmetic())
     FT = typeof(ν)
-    Sc = ν / max(Dᵛ, FT(floors.divisor))
-    return cbrt(Sc) * sqrt(ρ_correction) / sqrt(ν)
+    Sc = @withmath arithmetic ν / max(Dᵛ, FT(floors.divisor))
+    return @withmath arithmetic cbrt(Sc) * sqrt(ρ_correction) / sqrt(ν)
 end
 
 # The ρ-independent part `Sc^{1/3} / √ν` of the correction. It depends on the cell's
 # thermodynamic state only, so `compute_p3_process_rates` evaluates it once per cell and
 # carries it in the `transport` tuple of the phase rates, where `schmidt_ventilation_correction`
 # picks it up instead of re-deriving it at each of the ventilated rates.
-@inline function schmidt_viscosity_factor(ν, Dᵛ, floors)
+@inline function schmidt_viscosity_factor(ν, Dᵛ, floors, arithmetic = IEEEArithmetic())
     FT = typeof(ν)
-    return cbrt(ν / max(Dᵛ, FT(floors.divisor))) / sqrt(ν)
+    return @withmath arithmetic cbrt(ν / max(Dᵛ, FT(floors.divisor))) / sqrt(ν)
 end
 
 const TransportWithSchmidtFactor = NamedTuple{(:Dᵛ, :Kᵃ, :ν, :schmidt_factor)}
 
-@inline schmidt_ventilation_correction(transport::TransportWithSchmidtFactor, ρ_correction, floors) =
+# The arithmetic is typed in the methods that take `transport`: with it they have as many
+# arguments as the methods that take `ν` and `Dᵛ` have without it.
+@inline schmidt_ventilation_correction(transport::TransportWithSchmidtFactor, ρ_correction, floors,
+                                       arithmetic::AbstractArithmetic = IEEEArithmetic()) =
     transport.schmidt_factor * sqrt(ρ_correction)
 
-@inline schmidt_ventilation_correction(transport, ρ_correction, floors) =
-    schmidt_ventilation_correction(transport.ν, transport.Dᵛ, ρ_correction, floors)
+@inline schmidt_ventilation_correction(transport, ρ_correction, floors, arithmetic::AbstractArithmetic = IEEEArithmetic()) =
+    schmidt_ventilation_correction(transport.ν, transport.Dᵛ, ρ_correction, floors, arithmetic)
 
 #####
 ##### Shared Table-1 coordinate
@@ -114,7 +117,7 @@ Build the [`P3IceLookups`](@ref) of the ice population `(qⁱ, qʷⁱ, nⁱ, F�
     parameters = p3.process_rates
     floors = parameters.floors
     deposition = p3.ice.deposition
-    m_mean = mean_total_ice_mass(qⁱ, qʷⁱ, nⁱ, floors)
+    m_mean = mean_total_ice_mass(qⁱ, qʷⁱ, nⁱ, floors, p3.arithmetic)
     FT = typeof(m_mean)
     log_m = ice_table_log_mass(m_mean, floors)
     prep = ice_table_bracket_at_log_mass(deposition.ventilation, log_m, Fᶠ, Fˡ, ρᶠ)
@@ -129,16 +132,17 @@ end
 
 # Standalone entry point: diagnose the liquid fraction, then bracket.
 @inline p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ) =
-    p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, liquid_fraction_on_ice(qⁱ, qʷⁱ, p3.process_rates.floors),
+    p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, liquid_fraction_on_ice(qⁱ, qʷⁱ, p3.process_rates.floors, p3.arithmetic),
                    ρᶠ, ρ)
 
 # C(D) fᵛ(D) from its two tabulated terms. The Sc correction is the caller's: the vapor
 # relaxation coefficient uses the thermodynamic air density, wet growth the dynamics density.
-@inline ventilation_from_terms(ventilation, enhanced_ventilation, ν, Dᵛ, ρ_correction, floors) =
-    ventilation + schmidt_ventilation_correction(ν, Dᵛ, ρ_correction, floors) * enhanced_ventilation
+@inline ventilation_from_terms(ventilation, enhanced_ventilation, ν, Dᵛ, ρ_correction, floors, arithmetic = IEEEArithmetic()) =
+    ventilation + schmidt_ventilation_correction(ν, Dᵛ, ρ_correction, floors, arithmetic) * enhanced_ventilation
 
-@inline ventilation_from_terms(ventilation, enhanced_ventilation, transport, ρ_correction, floors) =
-    ventilation + schmidt_ventilation_correction(transport, ρ_correction, floors) * enhanced_ventilation
+@inline ventilation_from_terms(ventilation, enhanced_ventilation, transport, ρ_correction, floors,
+                               arithmetic::AbstractArithmetic = IEEEArithmetic()) =
+    ventilation + schmidt_ventilation_correction(transport, ρ_correction, floors, arithmetic) * enhanced_ventilation
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -148,10 +152,10 @@ using PSD-integrated lookup tables.
 """
 @inline function deposition_ventilation(vent::P3Table4D,
                                         vent_e::P3Table4D,
-                                        m_mean, Fᶠ, Fˡ, ρᶠ, parameters, ν, Dᵛ, ρ_correction)
+                                        m_mean, Fᶠ, Fˡ, ρᶠ, parameters, ν, Dᵛ, ρ_correction, arithmetic = IEEEArithmetic())
     floors = parameters.floors
     # Both tables share Table-1 axes, so the coordinate is bracketed once.
     prep = ice_table_bracket(vent, m_mean, Fᶠ, Fˡ, ρᶠ, floors)
     return ventilation_from_terms(evaluate_at(vent, prep), evaluate_at(vent_e, prep),
-                                  ν, Dᵛ, ρ_correction, floors)
+                                  ν, Dᵛ, ρ_correction, floors, arithmetic)
 end

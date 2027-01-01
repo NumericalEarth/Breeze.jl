@@ -93,7 +93,7 @@ is the mass of a 1 mm drop, ``π/6 ρ^L D³ ≈ 5.24 × 10⁻⁷`` kg.
     mass_rate = cloud_collection_mass_rate(p3, qᶜˡ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ, above_freezing, qʷⁱ)
     # Collected water is shed as 1 mm drops: m = π/6 × 1000 × 0.001³ ≈ 5.2e-7 kg.
     # The gate is already applied to `mass_rate`, so the quotient carries it.
-    return (mass_rate, mass_rate / p3.process_rates.shed_drop_mass)
+    return @withmath p3.arithmetic (mass_rate, mass_rate / p3.process_rates.shed_drop_mass)
 end
 
 """
@@ -136,7 +136,7 @@ number removal proportional to the rimed cloud mass fraction.
 - Rate of cloud number loss [1/kg/s] (positive magnitude; sign applied in tendency assembly)
 """
 @inline function cloud_riming_number_rate(p3, qᶜˡ, Nᶜˡ, ρ, riming_rate)
-    return cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction) * riming_rate
+    return cloud_number_per_cloud_mass(Nᶜˡ, ρ, qᶜˡ, p3.minimum_mass_fraction, p3.arithmetic) * riming_rate
 end
 
 """
@@ -231,7 +231,7 @@ end
 @inline function rain_collection_slope(p3, qʳ₊, nʳ, ::Nothing)
     parameters = p3.process_rates
     nʳ₊ = max(nʳ, p3.minimum_number_per_unit_mass)
-    λʳ = rain_slope_parameter(qʳ₊, nʳ₊, parameters)
+    λʳ = rain_slope_parameter(qʳ₊, nʳ₊, parameters, p3.arithmetic)
     nʳ_bounded = rain_number_from_slope(qʳ₊, λʳ, parameters)
     return (; λʳ, log_λʳ = log10(λʳ), nʳ = nʳ_bounded)
 end

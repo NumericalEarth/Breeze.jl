@@ -4,7 +4,7 @@ include(joinpath(dirname(@__DIR__), "setup.jl"))
 ##### Reactant: scheduled radiation inside traced time stepping, and Kessler microphysics
 #####
 #
-# `update_radiation!` is a traced conditional under Reactant (BreezeReactantExt), which needs a
+# The scheduled radiation solve (`update_radiation!`) is a traced conditional under Reactant, which needs a
 # stateless `IterationInterval`; `validate_schedule` rejects other schedules when the model is
 # built. A stub radiation model, whose update depends on the temperature and counts itself, checks
 # that a traced window updates radiation as often and with the same result as an eager one, with
@@ -20,6 +20,7 @@ using Breeze.Thermodynamics: TetensFormula
 using Oceananigans
 using Oceananigans.Architectures: ReactantState, architecture, on_architecture
 using Oceananigans.TimeSteppers: first_time_step!
+using Oceananigans: TendencyCallsite
 using Oceananigans.Utils: launch!
 using Oceananigans.Utils.KernelAbstractions: @kernel, @index
 using Reactant
@@ -110,7 +111,13 @@ column_state(model) = map(f -> Array(interior(f)), (model.temperature, model.mic
             time_step!(eager, Δt)
         end
         eager_updates = radiation_updates(eager) - before
-        @test eager_updates == 1 + count(n -> n % 4 == 0, 1:steps-1) # initialization, then once per scheduled iteration
+        @test eager_updates == 1 + count(n -> n % 4 == 0, 1:steps) # initialization, then once per step reaching a scheduled iteration
+
+        # The fluxes come from the post-Kessler state the step after the last scheduled one starts from
+        if steps % 4 == 0
+            T = Array(interior(eager.temperature))
+            @test Array(interior(eager.radiation.flux_divergence)) ≈ 1e-2 .* (T .- 285)
+        end
 
         for window! in (prepared_window!, first_step_window!)
             model = scheduled_radiation_column(ReactantState(), schedule)
@@ -123,8 +130,9 @@ column_state(model) = map(f -> Array(interior(f)), (model.temperature, model.mic
         end
     end
 
-    @testset "Missing cache is refreshed at an unscheduled stage" begin
-        model = scheduled_radiation_column(ReactantState(), IterationInterval(1))
+    @testset "Missing cache is refreshed at an unscheduled iteration" begin
+        # IterationInterval(7) does not fire at iteration 10, so only an invalid cache solves
+        model = scheduled_radiation_column(ReactantState(), IterationInterval(7))
         model.clock.iteration = 10
         model.clock.stage = 1
         before = radiation_updates(model)
@@ -142,5 +150,32 @@ column_state(model) = map(f -> Array(interior(f)), (model.temperature, model.mic
         set_radiation_cache_validity!(model.radiation.cache_valid, false)
         update!(model.radiation, model)
         @test radiation_updates(model) == before + 2
+    end
+
+    @testset "Tendency callbacks run once per stage" begin
+        # A device counter, so that a traced callback counts the calls the compiled step runs
+        function callback_steps!(model, callbacks, Δt, steps)
+            @trace mincut=true checkpointing=false track_numbers=false for _ in 1:steps
+                time_step!(model, Δt; callbacks)
+            end
+            return nothing
+        end
+
+        calls(counter) = Int(Array(counter)[1])
+        Δt, steps = 2.0, 3
+        for arch in (CPU(), ReactantState())
+            model = scheduled_radiation_column(arch, IterationInterval(4))
+            prepare_first_time_step!(model, Δt)
+            counter = on_architecture(arch, zeros(1))
+            callbacks = [Callback((model, counter) -> (counter .+= 1; nothing); parameters = counter,
+                                  callsite = TendencyCallsite())]
+            if arch isa CPU
+                time_step!(model, Δt) # an eager first step prepares itself again, with the callbacks
+                callback_steps!(model, callbacks, Δt, steps)
+            else
+                Reactant.@jit compile_options=compile_options callback_steps!(model, callbacks, Δt, steps)
+            end
+            @test calls(counter) == 3steps
+        end
     end
 end

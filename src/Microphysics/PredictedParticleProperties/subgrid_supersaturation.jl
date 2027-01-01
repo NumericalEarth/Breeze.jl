@@ -84,14 +84,14 @@ Adapt.adapt_structure(to, condensation::SubgridCondensation) =
 # Beyond |Q| = 40 the Gaussian tail is below round-off in Float64 (and Float32), and Γ is its limit,
 # max(0, -μ): 0 for Q > 40 and -μ for Q < -40. Q is clamped inside the formula, so that an
 # overflowing Q (σ → 0, or a huge evaporation shift) never forms ∞ ⋅ 0.
-@inline function gaussian_excess_correlation(μ, σ)
+@inline function gaussian_excess_correlation(μ, σ, arithmetic = IEEEArithmetic())
     FT = typeof(μ)
-    σ₊ = max(σ, floatmin(FT) / eps(FT))
-    Q = μ / σ₊
+    σ₊ = @withmath arithmetic max(σ, floatmin(FT) / eps(FT))
+    Q = @withmath arithmetic μ / σ₊
     Qᵐᵃˣ = convert(FT, 40)
     Qᶜ = clamp(Q, -Qᵐᵃˣ, Qᵐᵃˣ)
-    φ = exp(-Qᶜ^2 / 2) / sqrt(2 * FT(π))
-    Φ⁻ = erfc(Qᶜ / sqrt(FT(2))) / 2
+    φ = @withmath arithmetic exp(-Qᶜ^2 / 2) / sqrt(2 * FT(π))
+    Φ⁻ = @withmath arithmetic erfc(Qᶜ / sqrt(FT(2))) / 2
     tail = ifelse(Q > Qᵐᵃˣ, zero(FT), -μ)
     return max(0, ifelse(abs(Q) > Qᵐᵃˣ, tail, σ₊ * (φ - Qᶜ * Φ⁻)))
 end
@@ -110,21 +110,21 @@ julia> subgrid_vapor_excess_correlation((; μ = 0.0, σ = 1.0, skewness = 0.0, f
 true
 ```
 """
-@inline subgrid_vapor_excess_correlation(statistics::NamedTuple{names}, μ) where names =
-    subgrid_vapor_excess_correlation(Val(:a ∈ names), statistics, μ)
+@inline subgrid_vapor_excess_correlation(statistics::NamedTuple{names}, μ, arithmetic = IEEEArithmetic()) where names =
+    subgrid_vapor_excess_correlation(Val(:a ∈ names), statistics, μ, arithmetic)
 
 # One Gaussian: only its spread is read.
-@inline subgrid_vapor_excess_correlation(::Val{false}, statistics, μ) =
-    gaussian_excess_correlation(μ, convert(typeof(μ), statistics.σ))
+@inline subgrid_vapor_excess_correlation(::Val{false}, statistics, μ, arithmetic = IEEEArithmetic()) =
+    gaussian_excess_correlation(μ, convert(typeof(μ), statistics.σ), arithmetic)
 
 # Gaussian plumes, shifted so that their weighted mean is the grid-mean vapor excess μ.
-@inline function subgrid_vapor_excess_correlation(::Val{true}, statistics, μ)
+@inline function subgrid_vapor_excess_correlation(::Val{true}, statistics, μ, arithmetic = IEEEArithmetic())
     FT = typeof(μ)
     a = map(x -> convert(FT, x), statistics.a)
     μᵖ = map(x -> convert(FT, x), statistics.μ)
     σᵖ = map(x -> convert(FT, x), statistics.σ)
     plume_mean = sum(map(*, a, μᵖ))
-    terms = map((aᵢ, μᵢ, σᵢ) -> aᵢ * gaussian_excess_correlation(μ + μᵢ - plume_mean, σᵢ), a, μᵖ, σᵖ)
+    terms = map((aᵢ, μᵢ, σᵢ) -> aᵢ * gaussian_excess_correlation(μ + μᵢ - plume_mean, σᵢ, arithmetic), a, μᵖ, σᵖ)
     return sum(terms)
 end
 
@@ -205,7 +205,8 @@ julia> cloud_vapor_excess(0.5, -1.0)
 -0.5
 ```
 """
-@inline cloud_condensation_correlation(::GridMeanCondensation, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ, T, P, ρ, constants) = nothing
+@inline cloud_condensation_correlation(::GridMeanCondensation, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ, T, P, ρ, constants,
+                                       arithmetic = IEEEArithmetic()) = nothing
 
 # Subgrid condensation. The statistics are those of the saturation excess of total water,
 # s = qᵗ - qᵛ⁺ˡ(Tˡ), which in P3's linearization is s = δqᵛ⁺ˡ + ξˡ qᶜˡ: the vapor excess plus the
@@ -224,19 +225,19 @@ julia> cloud_vapor_excess(0.5, -1.0)
 # the grid-mean rate, with evaporation no faster than ωˡ ξˡ q̄ᶜˡ (all the liquid relaxing at
 # the droplets' rate εˡ = ωˡ ξˡ).
 @inline function cloud_condensation_correlation(::SubgridCondensation, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ,
-                                                T, P, ρ, constants)
-    ξˡ = p3_liquid_psychrometric_correction(qᵛ⁺ˡ, T, constants)
+                                                T, P, ρ, constants, arithmetic = IEEEArithmetic())
+    ξˡ = p3_liquid_psychrometric_correction(qᵛ⁺ˡ, T, constants, arithmetic)
     μ = qᵛ - qᵛ⁺ˡ
     s̄ = μ + ξˡ * max(0, qᶜˡ)
-    return subgrid_vapor_excess_correlation(statistics, s̄)
+    return subgrid_vapor_excess_correlation(statistics, s̄, arithmetic)
 end
 
 # ξˡ = 1 + ℒˡ ∂qᵛ⁺ˡ/∂T / cᵖᵈ, with P3's dry-air heat capacity convention
-@inline function p3_liquid_psychrometric_correction(qᵛ⁺ˡ, T, constants)
+@inline function p3_liquid_psychrometric_correction(qᵛ⁺ˡ, T, constants, arithmetic = IEEEArithmetic())
     FT = typeof(T)
     Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
-    dqᵛ⁺ˡ_dT = qᵛ⁺ˡ * ℒˡ / (Rᵛ * T^2)
-    return 1 + ℒˡ * dqᵛ⁺ˡ_dT / cᵖᵈ
+    dqᵛ⁺ˡ_dT = @withmath arithmetic qᵛ⁺ˡ * ℒˡ / (Rᵛ * T^2)
+    return @withmath arithmetic 1 +  ℒˡ * dqᵛ⁺ˡ_dT / cᵖᵈ
 end
