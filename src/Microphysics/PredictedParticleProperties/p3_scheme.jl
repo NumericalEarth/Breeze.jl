@@ -117,6 +117,10 @@ settles at `A / Σε` whether or not a trace activates; with `UniformActivationS
 Where the stage leaves another cloud than the rate state holds, the cloud channel relaxes at
 the larger of their two coefficients wherever cloud grows, so that the coefficient does not
 change by a finite amount where activation starts (`stage_cloud_relaxes`).
+
+The vapor excess `x` is that of the grid mean. Where the subgrid distribution enters activation
+([`AllProcesses`](@ref)), droplets activate in the saturated part of a cell whose mean is subsaturated;
+this form does not grow them there, and [`UniformActivationSink`](@ref) is the default.
 """
 struct ProportionalActivationSink end
 
@@ -125,18 +129,21 @@ $(TYPEDEF)
 
 How the kernel treats switches that round-off can flip. `activation_vapor_sink` is
 [`ProportionalActivationSink`](@ref), the default where the scheme activates aerosol, or
-[`UniformActivationSink`](@ref), the default where it does not.
+[`UniformActivationSink`](@ref), the default where it does not and where the subgrid distribution of
+`condensation` enters activation ([`AllProcesses`](@ref)).
 """
 struct P3Conditioning{V}
     activation_vapor_sink :: V
 end
 
-P3Conditioning(; aerosol = nothing, activation_vapor_sink = default_activation_vapor_sink(aerosol)) =
+P3Conditioning(; aerosol = nothing, condensation = GridMeanCondensation(),
+                 activation_vapor_sink = default_activation_vapor_sink(aerosol, condensation)) =
     P3Conditioning(activation_vapor_sink)
 
 # Without activation the droplet number is prescribed, and the original form is kept
-default_activation_vapor_sink(::Nothing) = UniformActivationSink()
-default_activation_vapor_sink(aerosol) = ProportionalActivationSink()
+default_activation_vapor_sink(::Nothing, condensation) = UniformActivationSink()
+default_activation_vapor_sink(aerosol, condensation) = default_activation_vapor_sink(condensation)
+default_activation_vapor_sink(condensation) = ProportionalActivationSink()
 
 # With the default conditioning
 PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
@@ -146,7 +153,7 @@ PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_pe
     PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                             process_rates, precipitation_boundary_condition,
                                             negative_moisture_correction, aerosol, warm_rain_scheme,
-                                            condensation, DiffusionalGrowthRelaxation(), P3Conditioning(; aerosol), arithmetic)
+                                            condensation, DiffusionalGrowthRelaxation(), P3Conditioning(; aerosol, condensation), arithmetic)
 
 # With the droplets' diffusional-growth relaxation and IEEE arithmetic
 PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
@@ -155,7 +162,7 @@ PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_pe
     PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
                                             process_rates, precipitation_boundary_condition,
                                             negative_moisture_correction, aerosol, warm_rain_scheme,
-                                            condensation, DiffusionalGrowthRelaxation(), P3Conditioning(; aerosol), IEEEArithmetic())
+                                            condensation, DiffusionalGrowthRelaxation(), P3Conditioning(; aerosol, condensation), IEEEArithmetic())
 
 # And with grid-mean condensation
 PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
@@ -245,7 +252,8 @@ Optional fields are allocated and advected only when enabled.
   relaxation of the liquid vapor exchange. `ProportionalActivationSink()`, the default with aerosol
   activation, is continuous where a channel starts to act, so that a trace of cloud, or a droplet
   number at the activated number, does not change the other rates by a finite amount.
-  `UniformActivationSink()`, the default with prescribed droplet number, is the original form.
+  `UniformActivationSink()`, the default with prescribed droplet number and where the subgrid distribution
+  enters activation (`processes = AllProcesses()` of `SubgridCondensation`), is the original form.
 - `fastmath`: Compile the P3 tendency kernel in fast-math mode (`false` by default); see
   "Fast-math tendency kernel" below.
 - `arithmetic`: Arithmetic of the P3 tendency kernel. `IEEEArithmetic()` (default) is IEEE-compliant;
@@ -390,7 +398,7 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                                                  warm_rain_scheme = KhairoutdinovKogan2000(),
                                                  condensation = GridMeanCondensation(),
                                                  cloud_relaxation = DiffusionalGrowthRelaxation(),
-                                                 activation_vapor_sink = default_activation_vapor_sink(aerosol),
+                                                 activation_vapor_sink = default_activation_vapor_sink(aerosol, condensation),
                                                  fastmath = false,
                                                  arithmetic = fastmath ? FastArithmetic() : IEEEArithmetic())
     condensation = validate_p3_condensation(condensation)
